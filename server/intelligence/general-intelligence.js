@@ -286,8 +286,9 @@ export function installGeneralIntelligenceRoutes(app) {
   app.get(`${base}/lessons`, route((req, res) => res.json({ lessons: listLessons({ status: typeof req.query.status === 'string' ? req.query.status : null, limit: lim(req.query.limit, 50, 200) }) })));
   app.get(`${base}/sample`, route((req, res) => {
     const family = FAMILIES.includes(req.query.family) ? req.query.family : 'arithmetic';
-    const t = generateTask(family, parseInt(req.query.seed, 10) || 1, lim(req.query.level, 1, 2));
-    res.json({ seed: t.seed, level: t.level, ...publicView(t) }); // never the expected answer
+    const seed = Math.min(500, Math.max(1, parseInt(req.query.seed, 10) || 1));
+    const t = generateTask(family, seed, lim(req.query.level, 1, 2));
+    res.json({ seed: t.seed, level: t.level, ...publicView(t) });
   }));
   app.post(`${base}/run`, route(async (req, res) => {
     const b = req.body || {};
