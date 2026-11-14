@@ -4,8 +4,11 @@
  * Absorbed from Vaughn's Nexus Engine (docs/NEXUS-ENGINE-CREATION-METHODS.md, methods 8 and 20): a model wrote world
  * parameters (water level, elevation, fog, palette, landmarks) from a search, and a three.js scene drew them. Here:
  *   spec   — the model pool writes the same kind of JSON; for a real place the opening of its Wikipedia article is
- *            given as FACTS, and a landmark whose name the facts (or the request) do not contain is dropped:
- *            a world of a real place may not invent real landmarks. `checkWorldSpec` clamps every number.
+ *            given as FACTS with the place names the WHOLE article contains (`placeNames`), and a landmark whose name
+ *            the whole article (or the request) does not contain is dropped: a world of a real place may not invent
+ *            real landmarks. Fewer than MIN_LANDMARKS → asked again; a real place still short is topped up from its
+ *            article's names (`topUpLandmarks`). A landmark is drawn as what its name says (`kindFor`). A picture's
+ *            own summits are its landmarks (`pictureSummits`). `checkWorldSpec` clamps every number.
  *   ground — page-kit/terrain.js builds the terrain from the spec (seeded noise, ridges, a peak where a peak is
  *            named, a flat spot under anything built), or from a picture: its brightness is the height, its colours
  *            the ground (`worldFromPicture`, e.g. a background plate from looks.layers).
@@ -33,7 +36,82 @@ const sharp = createRequire(import.meta.url)('sharp');
 const KIT = join(dirname(fileURLToPath(import.meta.url)), 'page-kit', 'terrain.js');
 const clip = (s, n) => String(s ?? '').slice(0, n);
 const now = () => Date.now();
-export const LANDMARK_KINDS = ['tower', 'peak', 'plaza', 'bridge', 'ruin', 'depot'];
+export const LANDMARK_KINDS = ['tower', 'spire', 'castle', 'lighthouse', 'dome', 'arch', 'bridge', 'village', 'ruin', 'monument', 'grove', 'peak', 'plaza', 'depot'];
+export const MIN_LANDMARKS = 3, MAX_LANDMARKS = 6;
+// a name says what a thing is more reliably than a model's kind field ("Canyon Gate" was filed as a peak, glass towers
+// as plain towers); first match wins, so the more specific words come first
+const KIND_WORDS = [
+  ['lighthouse', /\b(lighthouse|beacon)\b/i],
+  ['spire', /\b(spires?|cathedral|church|kirk|abbey|chapel|minaret|needle|glass tower)\b/i],
+  ['castle', /\b(castle|fort|fortress|keep|citadel|palace|stronghold)\b/i],
+  ['dome', /\b(dome|observatory|temple|mosque|planetarium|biodome)\b/i],
+  ['arch', /\b(arch|gate|gateway|portal)\b/i],
+  ['bridge', /\b(bridge|viaduct|aqueduct)\b/i],
+  ['monument', /\b(monument|statue|stone|stones|obelisk|memorial|monolith|cairn)\b/i],
+  ['ruin', /\b(ruins?|remains|broch|dun)\b/i],
+  ['village', /\b(village|town|hamlet|settlement|township|croft)\b/i],
+  ['grove', /\b(forest|wood|woods|grove|garden|orchard|park)\b/i],
+  ['peak', /\b(mount|mountains?|peaks?|hills?|ben|sgurr|summit|ridge|range|storr|crag|cliffs?|canyon|mesa|point|head|headland|dome rock)\b/i],
+  ['plaza', /\b(harbou?r|square|market|quay|pier|plaza|forum)\b/i],
+  ['depot', /\b(depot|station|warehouse|mine|outpost|hangar|factory|base|museum|hall|library|school|hotel|lodge|inn|house|theatre|theater)\b/i],
+  ['tower', /\b(towers?|keep|mast)\b/i],
+];
+/** The kind a name says it is, or null when its words name no kind (a loch, a valley, a person). */
+export function strictKind(name) {
+  for (const [kind, re] of KIND_WORDS) if (re.test(String(name))) return kind;
+  return null;
+}
+// words that only say "a high place", not what stands there: Neist Point is famous for its lighthouse
+const WEAK_KIND_WORDS = /\b(point|head|headland|hills?)\b/i;
+// …it gives way only to something that stands there; a "plaza" on Calton Hill or Neist Point is a worse picture than a peak
+const STANDS_THERE = new Set(['lighthouse', 'castle', 'spire', 'monument', 'tower', 'dome', 'arch', 'ruin', 'village']);
+/**
+ * The kind a landmark should be drawn as: its name decides when it says what it is, else a valid given kind, else a
+ * tower. A name whose only kind word is a weak one (point, head, hill) gives way to a valid kind the writer chose.
+ */
+export function kindFor(name, given, fromArticle = null) {
+  const fromName = strictKind(name), valid = LANDMARK_KINDS.includes(given);
+  if (fromName === 'peak' && STANDS_THERE.has(given) && WEAK_KIND_WORDS.test(String(name)) && !strictKind(String(name).replace(WEAK_KIND_WORDS, ''))) return given;
+  // then what the article says it is ("the Cuillin hills": the writer had called the Cuillin a tower), then the writer
+  return fromName || fromArticle || (valid ? given : 'tower');
+}
+
+// words that make a capitalised phrase a place on the land (Portree Harbour, Dunvegan Castle, the Cuillin mountains)
+const PLACE_WORD = /^(castle|loch|lake|lochs|bay|harbou?r|bridge|tower|mount|mountains?|hills?|point|head|falls|pools|glen|isle|island|lighthouse|church|abbey|cathedral|palace|fort|river|peak|ridge|valley|square|market|museum|station|park|gate|pass|cliffs?|beach|forest|wood|range|summit|ben|sgurr|crag|stones?|monument|quay|pier|garden|gardens|village|old|broch|kirk)$/i;
+const NOT_A_NAME = new Set(['the', 'a', 'an', 'in', 'on', 'it', 'this', 'that', 'there', 'he', 'she', 'they', 'his', 'her', 'its', 'during', 'after', 'before', 'between', 'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december', 'english', 'scottish', 'british', 'gaelic', 'norse', 'european', 'american']);
+// a capitalised word that opens a sentence is not part of a name ("Beyond Loch Snizort" is Loch Snizort)
+const LEAD_WORDS = new Set(['the', 'a', 'an', 'beyond', 'in', 'on', 'at', 'from', 'near', 'to', 'by', 'with', 'after', 'before', 'during', 'when', 'while', 'although', 'since', 'across', 'along', 'above', 'below', 'between', 'north-east', 'south-west', 'both', 'its', 'their', 'today', 'there']);
+// a phrase with one of these is an organisation, a title or a person, not a place on the land
+const NOT_A_PLACE = /\b(service|ranger|rangers|company|society|council|department|association|agency|act|party|board|trust|commission|captain|president|king|queen|lord|sir|general|governor|professor|doctor|records?|census|survey|museum of|university|college|church of|age|century|era|war|battle|music|festival|games|club|league|team)\b/i;
+/**
+ * Real place names in an article, by rule, no model: capitalised phrases that contain a place word ("Portree Harbour",
+ * "Dunvegan Castle", "Isle of Raasay"), or that a place word follows ("the Cuillin mountains" → "Cuillin"). The place
+ * the article is about is left out. Most-mentioned first.
+ */
+export function placeNames(text, { exclude = '' } = {}) {
+  const t = String(text || ''), counts = new Map(), skip = new Set(String(exclude).toLowerCase().split(/\s+/).filter(Boolean));
+  const add = (name, kindHint) => {
+    let parts = name.replace(/\s+/g, ' ').trim().split(' ');
+    while (parts.length > 1 && LEAD_WORDS.has(parts[0].toLowerCase())) parts.shift();
+    const n = parts.join(' ');
+    if (NOT_A_PLACE.test(n)) return;
+    const ws = n.toLowerCase().split(' ').filter(w => !['of', 'the', 'na', 'an', 'de', 'la', 'du'].includes(w));
+    if (!ws.length || ws.every(w => skip.has(w) || NOT_A_NAME.has(w))) return;
+    if (skip.size > 1 && [...skip].every(w => ws.includes(w))) return;  // the subject itself ("Isle of Skye Music")
+    if (ws.every(w => PLACE_WORD.test(w))) return;                       // "Island", "Loch": a word, not a name
+    if (n.length < 4 || n.length > 40) return;
+    const e = counts.get(n) || { name: n, count: 0, kindHint, kind: strictKind(`${n} ${kindHint || ''}`) }; e.count++; counts.set(n, e);
+  };
+  const re = /\b([A-Z][a-z'’]+(?:\s+(?:of|the|na|an|de|la|du)?\s*[A-Z][a-z'’]+){0,3})(?:\s+([a-z]+))?/g;
+  for (let m; (m = re.exec(t));) {
+    const phrase = m[1], next = m[2] || '', before = t.slice(Math.max(0, m.index - 2), m.index);
+    const atSentenceStart = m.index === 0 || /[.!?]\s*$/.test(before) || /^\s*$/.test(before);
+    const hasPlaceWord = phrase.split(/\s+/).some(w => PLACE_WORD.test(w));
+    if (hasPlaceWord) add(phrase);
+    else if (PLACE_WORD.test(next) && !atSentenceStart) add(phrase, next.toLowerCase());
+  }
+  return [...counts.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)).slice(0, 24);
+}
 export const MIN_LAND_IN_VIEW = 0.1, MAX_LAND_IN_VIEW = 0.85;
 /** The place a world request is about, for the Wikipedia lookup: the world words go ("a walkable world of the Isle of Skye" → "Isle of Skye"). */
 export function placeOf(request) {
@@ -47,36 +125,47 @@ if (mayRecoverAtBoot()) db.prepare(`UPDATE worlds SET status = 'error', error = 
 
 // ── the spec ─────────────────────────────────────────────────────────────────────────────────────────
 
-export function worldMessages(request, facts = null, feedback = null) {
+export function worldMessages(request, facts = null, feedback = null, places = []) {
   const sys = [
     'You design a small walkable 3-D world for a browser. Reply with ONE JSON object and nothing else:',
     '{"name": short title, "summary": 1-2 sentences about the place, "seed": integer, "elevation": 0.3-2 (how tall the land is),',
     ' "water": 0-0.6 (share of the land under water), "rugged": 0-1 (0 rolling hills, 1 jagged ridges), "island": true|false,',
     ' "fog": 0-1, "sky": ["#top", "#horizon"], "palette": {"water","shore","ground","rock","snow"} as "#rrggbb" (snow null where it never snows),',
-    ` "landmarks": 3 to 6 of {"name", "kind": one of ${LANDMARK_KINDS.join(' | ')}, "x": -1..1, "z": -1..1, "color": "#rrggbb"}, "start": {"x": -1..1, "z": -1..1}}`,
-    'Colours should match the real place or the mood asked for. Spread landmarks apart; start away from all of them.',
-    facts ? 'FACTS about the place are given. Landmark names must be names that appear in the FACTS; do not invent real places. If the FACTS name none, use descriptive names ("the old harbour").' : 'If the place is imaginary, invent fitting landmark names.',
+    ` "landmarks": ${MIN_LANDMARKS} to ${MAX_LANDMARKS} of {"name", "kind": one of ${LANDMARK_KINDS.join(' | ')}, "x": -1..1, "z": -1..1, "color": "#rrggbb"}, "start": {"x": -1..1, "z": -1..1}}`,
+    `Give AT LEAST ${MIN_LANDMARKS} landmarks. Colours should match the real place or the mood asked for. Spread landmarks apart; start away from all of them.`,
+    facts ? `FACTS about the place are given. Landmark names must be real places named in the FACTS; do not invent real places.${places.length ? ' The PLACES list holds the place names the FACTS contain: choose landmarks from it.' : ' If the FACTS name none, use descriptive names ("the old harbour").'}`
+      : 'The place is imaginary: invent fitting landmark names, and use the kind that matches each (a glass tower is a spire, a gate is an arch).',
   ].join('\n');
-  const user = `${facts ? `FACTS:\n${facts}\n\n` : ''}World to make: ${request}${feedback ? `\n\nYour last answer was not usable: ${feedback}` : ''}`;
+  const list = places.length ? `PLACES named in the facts (most mentioned first): ${places.map(p => p.name).join('; ')}\n\n` : '';
+  const user = `${facts ? `FACTS:\n${clip(facts, 6000)}\n\n` : ''}${list}World to make: ${request}${feedback ? `\n\nYour last answer was not usable: ${feedback}` : ''}`;
   return [{ role: 'system', content: sys }, { role: 'user', content: user }];
 }
 
 const num = (v, lo, hi, d) => { const n = Number(v); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d; };
 const words = s => new Set(String(s || '').toLowerCase().match(/[a-z][a-z'-]{2,}/g) || []);
 const GENERIC = new Set(['the', 'old', 'new', 'great', 'little', 'high', 'low', 'north', 'south', 'east', 'west', 'upper', 'lower']);
+const isPlaceWord = w => PLACE_WORD.test(w) || PLACE_WORD.test(w.replace(/s$/, ''));
 /**
- * Is a landmark name grounded? Every distinctive word of it appears in the facts or in the request. A descriptive
- * name ("the old harbour") made only of ordinary words passes when the facts have none of its own.
+ * Is a landmark name grounded in the facts (the whole article) or the request?
+ *   - a description made of ordinary words ("the old harbour") passes: it names no real place;
+ *   - the whole name appears ("Old Man of Storr", "Portree");
+ *   - or its distinctive words (not place words like Peaks, Castle) appear AND the article names a place of those
+ *     words drawn as the same kind: "Cuillin Peaks" ⇐ "the Cuillin hills" (both peaks), while "Portree Castle" is
+ *     refused unless the article has a castle at Portree. Before this, any name whose capitalised words each appeared
+ *     somewhere passed, and the real Cuillin was dropped because the opening paragraphs do not name it.
  */
-export function nameGrounded(name, facts, request) {
-  const src = words(`${facts || ''} ${request || ''}`), own = [...words(name)].filter(w => !GENERIC.has(w));
-  const capitals = (String(name).match(/\b[A-Z][a-z]+/g) || []).map(w => w.toLowerCase()).filter(w => !GENERIC.has(w));
+export function nameGrounded(name, facts, request, places = []) {
+  const capitals = (String(name).match(/\b[A-Z][a-z'’]+/g) || []).map(w => w.toLowerCase()).filter(w => !GENERIC.has(w));
   if (!capitals.length) return true;                                     // a description, not a proper name
-  return capitals.every(w => src.has(w)) && own.length > 0;
+  const hay = ` ${facts || ''} ${request || ''} `.toLowerCase().replace(/\s+/g, ' ');
+  if (hay.includes(` ${String(name).toLowerCase().replace(/\s+/g, ' ').trim()}`)) return true;
+  const src = words(hay), proper = capitals.filter(w => !isPlaceWord(w)), kind = strictKind(name);
+  if (!proper.length || !kind || !proper.every(w => src.has(w))) return false;
+  return places.some(p => strictKind(`${p.name} ${p.kindHint || ''}`) === kind && proper.every(w => p.name.toLowerCase().split(/\s+/).includes(w)));
 }
 
 /** Clamp and tidy a model's world JSON. Returns { ok, spec, fixes, reason }. */
-export function checkWorldSpec(raw, { facts = null, request = '' } = {}) {
+export function checkWorldSpec(raw, { facts = null, request = '', places = [] } = {}) {
   let o = raw;
   if (typeof raw === 'string') { const a = raw.indexOf('{'), z = raw.lastIndexOf('}'); try { o = a >= 0 && z > a ? JSON.parse(raw.slice(a, z + 1)) : null; } catch (_) { o = null; } }
   if (!o || typeof o !== 'object') return { ok: false, reason: 'not a JSON object' };
@@ -92,11 +181,12 @@ export function checkWorldSpec(raw, { facts = null, request = '' } = {}) {
   for (const L of (Array.isArray(o.landmarks) ? o.landmarks : []).slice(0, 8)) {
     const name = clip(String(L?.name || '').trim(), 40);
     if (!name) continue;
-    if (facts && !nameGrounded(name, facts, request)) { fixes.push(`landmark "${name}" is not in the facts: dropped`); continue; }
-    const kind = LANDMARK_KINDS.includes(L.kind) ? L.kind : 'tower';
-    if (kind !== L.kind) fixes.push(`landmark "${name}" kind "${L.kind}" is not one of ${LANDMARK_KINDS.join(', ')}: tower`);
+    if (facts && !nameGrounded(name, facts, request, places)) { fixes.push(`landmark "${name}" is not in the facts: dropped`); continue; }
+    if (landmarks.some(x => x.name.toLowerCase() === name.toLowerCase())) continue;
+    const kind = kindFor(name, L.kind, places.find(p => p.name.toLowerCase() === name.toLowerCase())?.kind || null);
+    if (kind !== L.kind) fixes.push(`landmark "${name}" drawn as ${kind} (given "${L.kind}")`);
     landmarks.push({ name, kind, x: num(L.x, -1, 1, 0), z: num(L.z, -1, 1, 0), color: HEX.test(String(L.color || '')) ? String(L.color).toLowerCase() : '#f4a261' });
-    if (landmarks.length >= 6) break;
+    if (landmarks.length >= MAX_LANDMARKS) break;
   }
   // landmarks closer than a tenth of the map are pushed apart: two on one spot hide each other
   for (let i = 0; i < landmarks.length; i++) for (let j = 0; j < i; j++) {
@@ -113,7 +203,56 @@ export function checkWorldSpec(raw, { facts = null, request = '' } = {}) {
   return { ok: true, spec, fixes };
 }
 
+const KIND_COLOUR = { tower: '#c9a227', spire: '#a8d8ff', castle: '#8d8478', lighthouse: '#f2f2f2', dome: '#e9e4d4', arch: '#b08968', bridge: '#9c8b7a', village: '#d9a066', ruin: '#9a8f80', monument: '#cfc8b8', grove: '#3f7f3a', peak: '#e63946', plaza: '#e9c46a', depot: '#7a7f86' };
+/**
+ * Spread positions for new landmarks: of 32 points on two rings, the one farthest from everything already placed
+ * (and from the start), one at a time. Pure.
+ */
+export function freeSpots(taken, n) {
+  const pts = [], out = [], all = [...taken];
+  for (let k = 0; k < 16; k++) for (const r of [0.7, 0.4]) { const a = (k / 16) * Math.PI * 2 + (r === 0.4 ? 0.2 : 0); pts.push({ x: +(Math.cos(a) * r).toFixed(3), z: +(Math.sin(a) * r).toFixed(3) }); }
+  for (let i = 0; i < n; i++) {
+    let best = null, bestD = -1;
+    for (const p of pts) { const d = all.length ? Math.min(...all.map(q => Math.hypot(p.x - q.x, p.z - q.z))) : 1; if (d > bestD) { bestD = d; best = p; } }
+    out.push(best); all.push(best);
+  }
+  return out;
+}
+/** A real place with too few landmarks gets them from the place names in its own article — never invented ones. */
+export function topUpLandmarks(spec, places, fixes = []) {
+  const have = new Set(spec.landmarks.map(l => l.name.toLowerCase())), need = MIN_LANDMARKS - spec.landmarks.length;
+  if (need <= 0) return spec;
+  // only places the renderer can draw as what they are: a castle, a bridge, a peak — not a loch or a valley
+  const add = places.filter(p => p.kind && !have.has(p.name.toLowerCase())).slice(0, need);
+  const spots = freeSpots([...spec.landmarks, spec.start], add.length);
+  add.forEach((p, i) => {
+    const kind = kindFor(`${p.name} ${p.kindHint || ''}`, null);
+    spec.landmarks.push({ name: p.name, kind, x: spots[i].x, z: spots[i].z, color: KIND_COLOUR[kind] || '#f4a261' });
+    fixes.push(`landmark "${p.name}" added from the article (${p.count}× mentioned), drawn as ${kind}`);
+  });
+  return spec;
+}
+
 // ── a world from a picture ───────────────────────────────────────────────────────────────────────────
+
+/**
+ * The picture's own summits as landmarks: the highest point, then up to two more at least a quarter of the map
+ * apart, inside the part of the map landmarks can stand on. Descriptive names: a picture names no places. Pure.
+ */
+export function pictureSummits(heights, size) {
+  const lo = Math.round(size * 0.1), hi = Math.round(size * 0.9), found = [];
+  const cells = [];
+  for (let y = lo; y < hi; y += 2) for (let x = lo; x < hi; x += 2) cells.push({ x, y, h: heights[y * size + x] });
+  cells.sort((a, b) => b.h - a.h);
+  for (const c of cells) {
+    if (found.length >= 3) break;
+    if (found.some(f => Math.hypot(f.x - c.x, f.y - c.y) < size / 4)) continue;
+    found.push(c);
+  }
+  const names = ['The high ground', 'The second summit', 'The far summit'];
+  return found.filter(c => c.h > 60).map((c, i) => ({ name: names[i], kind: 'peak', x: +((c.x / size - 0.5) / 0.42).toFixed(3), z: +((c.y / size - 0.5) / 0.42).toFixed(3), color: '#e63946' }))
+    .filter(l => Math.abs(l.x) <= 1 && Math.abs(l.z) <= 1);
+}
 
 /** A picture's brightness becomes the height and its colours the ground, at 256²; blurred so pixels are not cliffs. */
 export async function worldFromPicture(bytes, { size = 256 } = {}) {
@@ -123,7 +262,7 @@ export async function worldFromPicture(bytes, { size = 256 } = {}) {
   // stretch the brightness range to the full height range, so a dim picture is not flat
   let lo = 255, hi = 0; for (const v of grey) { if (v < lo) lo = v; if (v > hi) hi = v; }
   const h = Buffer.from(grey.map(v => Math.round(((v - lo) / Math.max(1, hi - lo)) * 255)));
-  return { size, heights: h.toString('base64'), colours: colours.toString('base64') };
+  return { size, heights: h.toString('base64'), colours: colours.toString('base64'), summits: pictureSummits(h, size) };
 }
 
 // ── the page ─────────────────────────────────────────────────────────────────────────────────────────
@@ -173,7 +312,7 @@ ${kit}
 // ── the check ────────────────────────────────────────────────────────────────────────────────────────
 
 /** Drive a walk through the page: the position must change and the eye must stay on the ground. */
-export async function walkCheck(url) {
+export async function walkCheck(url, { landmarks = 0 } = {}) {
   return withBrowserPage(async page => {
     const errors = [];
     page.on('pageerror', e => errors.push(clip(e.message, 200)));
@@ -192,13 +331,15 @@ export async function walkCheck(url) {
     const walked = Math.hypot(after.x - before.x, after.z - before.z);
     const onGround = Math.abs(after.y - after.ground - 5.5) < 2;
     const problems = firstViewProblem ? [firstViewProblem] : [];
+    // a world with landmarks must show one at the start (7 of 8 worlds before this showed none)
+    if (landmarks > 0 && !(before.landmarksVisible || []).length) problems.push(`none of the ${landmarks} landmark(s) is in sight at the start`);
     if (walked < 3) problems.push(`holding W for 1.2 s moved only ${walked.toFixed(2)} map units`);
     if (!onGround) problems.push(`after walking the eye is ${(after.y - after.ground).toFixed(1)} above the ground, not 5.5`);
     await page.keyboard.press('KeyF'); await new Promise(r => setTimeout(r, 300));
     const fly = await page.evaluate(() => window.__chandraWorld.state());
     if (fly.mode !== 'fly' || fly.y - fly.ground < 20) problems.push('F did not take off');
     for (const e of errors) problems.push(`JavaScript error: ${e}`);
-    return { ok: !problems.length, problems, landInFirstView: before.landShare, walked: +walked.toFixed(1), eyeAboveGround: +(after.y - after.ground).toFixed(2), flewTo: +(fly.y - fly.ground).toFixed(1), landmarksSeen: after.landmarksVisible, errors };
+    return { ok: !problems.length, problems, landInFirstView: before.landShare, walked: +walked.toFixed(1), eyeAboveGround: +(after.y - after.ground).toFixed(2), flewTo: +(fly.y - fly.ground).toFixed(1), landmarksAtStart: before.landmarksVisible, landmarksSeen: after.landmarksVisible, errors };
   });
 }
 
@@ -211,16 +352,29 @@ const rowOut = r => r && ({ id: r.id, request: r.request, sourceFile: r.source_f
 export const getWorld = id => rowOut(db.prepare(`SELECT * FROM worlds WHERE id = ?`).get(String(id)));
 export const listWorlds = (limit = 20) => db.prepare(`SELECT * FROM worlds ORDER BY created_at DESC LIMIT ?`).all(Math.min(100, Math.max(1, parseInt(limit, 10) || 20))).map(rowOut);
 
-async function writeSpec(id, request, facts) {
-  let feedback = null, last = null;
+/**
+ * The spec, ≤ 3 attempts. An answer with fewer than MIN_LANDMARKS that survive the checks is sent back with the reason
+ * (it is kept as the best so far); a real place still short after that is topped up from its article's place names.
+ * `article` is the whole article (names are checked against it, not only the opening), `places` its place names.
+ */
+async function writeSpec(id, request, facts, { article = null, places = [] } = {}) {
+  let feedback = null, last = null, best = null;
+  const groundText = article || facts?.text || null;
   for (let n = 1; n <= 3; n++) {
     setW(id, { stage: `writing the world${n > 1 ? `, attempt ${n}` : ''}` });
-    const raw = await chatOllama(worldMessages(request, facts?.text || null, feedback), { format: 'json', temperature: 0.5, maxTokens: 1400, priority: 'goal', label: 'worlds:spec', timeoutMs: 180_000 });
-    const r = checkWorldSpec(raw, { facts: facts?.text || null, request });
-    if (r.ok) return { ...r, attempts: n };
-    feedback = r.reason; last = r.reason;
+    const raw = await chatOllama(worldMessages(request, facts?.text || null, feedback, places), { format: 'json', temperature: 0.5, maxTokens: 1400, priority: 'goal', label: 'worlds:spec', timeoutMs: 180_000 });
+    const r = checkWorldSpec(raw, { facts: groundText, request, places });
+    if (!r.ok) { feedback = r.reason; last = r.reason; continue; }
+    r.attempts = n;
+    if (!best || r.spec.landmarks.length > best.spec.landmarks.length) best = r;
+    if (r.spec.landmarks.length >= MIN_LANDMARKS) break;
+    const dropped = r.fixes.filter(f => /dropped/.test(f)).slice(0, 4).join('; ');
+    feedback = `only ${r.spec.landmarks.length} landmark(s) were usable${dropped ? ` (${dropped})` : ''}; give ${MIN_LANDMARKS} to ${MAX_LANDMARKS}${places.length ? ', named from the PLACES list' : ''}`;
+    last = feedback;
   }
-  throw new Error(`no usable world description after 3 attempts (${last})`);
+  if (!best) throw new Error(`no usable world description after 3 attempts (${last})`);
+  if (groundText && places.length) topUpLandmarks(best.spec, places, best.fixes);
+  return best;
 }
 
 async function runWorld(id, { request, file }) {
@@ -231,11 +385,19 @@ async function runWorld(id, { request, file }) {
     let data = null, picFacts = null;
     if (file) { setW(id, { stage: 'reading the picture' }); data = await worldFromPicture(readFileSync(shelfFile(file))); }
     const facts = request ? await groundFacts(placeOf(request)) : { text: null, why: 'made from a picture' };
-    setW(id, { facts: { source: facts.source || null, url: facts.url || null, why: facts.why } });
+    // the whole article: landmark names are checked against it (the Cuillin is not in Skye's opening paragraphs) and its
+    // real place names are handed to the writer
+    let article = null, places = [];
+    if (facts.text && facts.article) { setW(id, { stage: 'reading the whole article' }); article = (await facts.article()) || null; places = placeNames(article || facts.text, { exclude: placeOf(request) }); }
+    setW(id, { facts: { source: facts.source || null, url: facts.url || null, why: facts.why, articleChars: article ? article.length : 0, places: places.slice(0, 12).map(p => p.name) } });
     const { spec, fixes, attempts } = request
-      ? await writeSpec(id, request, facts)
-      : { spec: checkWorldSpec({ name: `World from ${file}`, summary: 'A landscape read from a picture: its brightness is the height, its colours the ground.', water: 0.12, landmarks: [] }).spec, fixes: [], attempts: 0 };
-    if (data) { spec.data = data; spec.water = Math.min(spec.water, 0.15); }
+      ? await writeSpec(id, request, facts, { article, places })
+      : { spec: checkWorldSpec({ name: `World from ${file}`, summary: 'A landscape read from a picture: its brightness is the height, its colours the ground.', water: 0.12, landmarks: data?.summits || [] }).spec, fixes: [], attempts: 0 };
+    if (data) {
+      const { summits, ...rest } = data; spec.data = rest; spec.water = Math.min(spec.water, 0.15);
+      // the picture's own summits fill a world from a picture that the words left short
+      for (const s of summits) if (spec.landmarks.length < MIN_LANDMARKS && !spec.landmarks.some(l => l.name === s.name)) { spec.landmarks.push(s); fixes.push(`landmark "${s.name}" taken from the picture's heights`); }
+    }
     setW(id, { stage: 'building the page', spec: { ...spec, data: data ? { size: data.size, fromPicture: file } : undefined } });
     const slug = slugFor(spec.name, id.slice(6));
     dir = join(SITES_DIR, slug);
@@ -245,7 +407,7 @@ async function runWorld(id, { request, file }) {
     setW(id, { stage: 'opening it in a browser' });
     const seen = await verifyPage(url, { motionExpected: true });
     setW(id, { stage: 'walking through it' });
-    const walk = seen.ok ? await walkCheck(url) : null;
+    const walk = seen.ok ? await walkCheck(url, { landmarks: spec.landmarks.length }) : null;
     const check = { inBrowser: seen.ok, problems: [...seen.problems, ...(walk?.problems || [])], colours: seen.colours, movedOnItsOwn: seen.moved, walk };
     if (!seen.ok || !walk?.ok) {
       try { rmSync(dir, { recursive: true, force: true }); } catch (e) { console.error('[worlds] cleanup:', e.message); }

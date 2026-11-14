@@ -62,6 +62,7 @@ export function offlineWikiSource(cfg = offlineWikiConfig()) {
     ready: cfg.ready,
     async search(subject) { return (await run(cfg, ['search', subject, '6'])).map(h => ({ title: h.title, key: h.path })); },
     async intro(key) { return (await run(cfg, ['intro', key])).text || ''; },
+    async article(key) { return (await run(cfg, ['article', key], 60_000)).text || ''; },
     url: key => `zim://${cfg.name}/${encodeURI(key)}`,
   };
 }

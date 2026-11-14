@@ -517,6 +517,10 @@ export const onlineWikiSource = {
     const ex = await (await fetch(`https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exintro=1&format=json&pageids=${key}`, { headers: this.ua, signal: AbortSignal.timeout(15_000) })).json();
     return String(ex?.query?.pages?.[key]?.extract || '');
   },
+  async article(key) {
+    const ex = await (await fetch(`https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&format=json&pageids=${key}`, { headers: this.ua, signal: AbortSignal.timeout(20_000) })).json();
+    return String(ex?.query?.pages?.[key]?.extract || '').slice(0, 40000);
+  },
   url: key => `https://en.wikipedia.org/?curid=${key}`,
 };
 /** Sources in the order to ask: the live API, then the offline ZIM (or the ZIM first with CREATION_GROUNDING_SOURCE=offline). */
@@ -536,7 +540,8 @@ export function groundingSources(env = process.env) {
 export async function groundFacts(request, { sources = groundingSources() } = {}) {
   if (process.env.CREATION_GROUNDING === '0') return { text: null, why: 'switched off (CREATION_GROUNDING=0)' };
   const subject = clip(String(request).replace(NOT_SUBJECT, ' ').replace(/[^A-Za-z0-9' -]/g, ' ').replace(/\s+/g, ' ').trim(), 120);
-  if (subject.split(' ').length < 2) return { text: null, why: 'the request names no subject to look up' };
+  // one word is enough when it is a proper name ("Edinburgh", "Yosemite"); a lone common word is not a subject
+  if (!subject || (subject.split(' ').length < 2 && !/^[A-Z][a-z]{2,}/.test(subject))) return { text: null, why: 'the request names no subject to look up' };
   const unreachable = [];
   for (const src of sources) {
     try {
@@ -548,7 +553,10 @@ export async function groundFacts(request, { sources = groundingSources() } = {}
       const text = clip(String(await src.intro(hit.key)).replace(/\s+/g, ' ').trim(), 2200);
       if (text.length < 200) return { text: null, why: `the article "${hit.title}" had no usable opening` };
       const via = unreachable.length ? ` (${unreachable.join('; ')})` : '';
-      return { text, source: `${src.name}, "${hit.title}"`, url: src.url(hit.key), title: hit.title, why: `looked up "${subject}"${via}` };
+      // the whole article from the same source, for callers that need more than the opening (a world's landmarks);
+      // a function, so it never ends up in a stored record
+      const article = src.article ? () => src.article(hit.key).catch(e => { console.error('[facts] article:', e.message); return ''; }) : async () => '';
+      return { text, source: `${src.name}, "${hit.title}"`, url: src.url(hit.key), title: hit.title, why: `looked up "${subject}"${via}`, article };
     } catch (e) { unreachable.push(`${src.name} could not be reached: ${clip(e.message, 80)}`); }
   }
   return { text: null, why: `${unreachable.length ? unreachable.join('; ') : 'no source is configured'}: written from the model's memory` };

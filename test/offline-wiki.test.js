@@ -38,6 +38,14 @@ test('grounding falls back to the offline copy only when the live source cannot 
   assert.match((await groundFacts('a film about the emu war', { sources: [] })).why, /no source is configured/);
 });
 
+test('a one-word proper name is looked up; a lone common word is not', async () => {
+  const src = fake('Wikipedia', { hits: [{ title: 'Edinburgh', key: 'Edinburgh' }] });
+  const r = await groundFacts('Edinburgh', { sources: [src] });
+  assert.equal(r.title, 'Edinburgh');
+  assert.equal(typeof r.article, 'function', 'the whole article can be fetched from the same source');
+  assert.match((await groundFacts('dogs', { sources: [src] })).why, /names no subject/);
+});
+
 test('the offline source reports what it lacks instead of failing later', () => {
   const c = offlineWikiConfig({});
   assert.equal(c.ready, false);

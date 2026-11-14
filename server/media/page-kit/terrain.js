@@ -9,7 +9,8 @@
  * spec: { name, seed, elevation 0.3–2, water 0–0.6, rugged 0–1, island bool, fog 0–1, sky:[top, bottom],
  *         palette:{ water, shore, ground, rock, snow }, landmarks:[{ name, kind, x, z (-1..1), color }], start:{x,z},
  *         data?:{ size, heights: base64 Uint8 size², colours: base64 RGB size² } (a world read from a picture) }
- * kinds: tower, peak, plaza, bridge, ruin, depot.  Controls: W/S or arrows move, A/D turn, drag to look, F walk/fly,
+ * kinds: tower, spire, castle, lighthouse, dome, arch, bridge, village, ruin, monument, grove, peak, plaza, depot.
+ * The start faces the nearest landmark in plain sight (moving to open land near one if none is visible).  Controls: W/S or arrows move, A/D turn, drag to look, F walk/fly,
  * Space/Shift up/down while flying, on-screen buttons on touch screens.  window.__chandraWorld is the live handle
  * (used by the page check to walk and read the position).
  */
@@ -103,7 +104,28 @@
     bridge: function (u) { return u < 0.08 || u > 0.92 ? [0, 0.55] : [0.42, 0.55]; },
     ruin: function (u) { return u < 0.18 ? [0, 0.7] : u > 0.4 && u < 0.58 ? [0, 1] : u > 0.82 ? [0, 0.45] : u >= 0.18 && u < 0.82 ? [0, 0.12] : null; },
     depot: function (u) { return u > 0.12 && u < 0.88 ? [0, u > 0.3 && u < 0.7 ? 0.62 : 0.5] : null; },
+    // a thin tapering needle on a plinth (a glass tower, a church spire)
+    spire: function (u) { var d = Math.abs(u - 0.5); return d < 0.08 ? [0, 1 - d * 4] : d < 0.16 ? [0, 0.25] : null; },
+    // a curtain wall with battlements between two taller corner towers
+    castle: function (u) { if (u < 0.04 || u > 0.96) return null; if (u < 0.2 || u > 0.8) return [0, (Math.floor(u * 40) % 2 ? 0.92 : 1) * 0.9]; return [0, Math.floor(u * 24) % 2 ? 0.58 : 0.64]; },
+    // a white column narrowing upward, the lamp room on top
+    lighthouse: function (u) { var d = Math.abs(u - 0.5); return d < 0.06 ? [0, 1] : d < 0.12 ? [0, 0.86 - d] : null; },
+    // a half sphere on a low drum
+    dome: function (u) { var d = (u - 0.5) / 0.42; return Math.abs(d) < 1 ? [0, 0.3 + 0.5 * Math.sqrt(1 - d * d)] : null; },
+    // two legs and a curved span: the slice under the curve is left open
+    arch: function (u) { if (u < 0.1 || u > 0.9) return null; if (u < 0.26 || u > 0.74) return [0, 0.9]; var d = (u - 0.5) / 0.24; return [0.42 + 0.3 * (1 - d * d), 0.9]; },
+    // three houses with pitched roofs and gaps between them
+    village: function (u) { var k = Math.floor(u * 3), v = u * 3 - k; if (v < 0.12 || v > 0.92) return null; var wall = 0.32 + 0.08 * (k % 2); return [0, wall + 0.22 * (1 - Math.abs(v - 0.52) * 2.4)]; },
+    // a tall obelisk on a step
+    monument: function (u) { var d = Math.abs(u - 0.5); return d < 0.06 ? [0, 1 - d * 2] : d < 0.14 ? [0, 0.12] : null; },
+    // three round tree crowns on trunks
+    grove: function (u) { var best = null; [0.22, 0.5, 0.78].forEach(function (c, i) { var r = 0.16, d = Math.abs(u - c); if (d < r) { var top = 0.5 + 0.12 * i % 0.24 + Math.sqrt(r * r - d * d) / r * 0.38; best = [d < 0.03 ? 0 : 0.22, top]; } }); return best; },
   };
+  var WIDE = { plaza: [2.4, 0.6], bridge: [2.4, 0.6], castle: [2.2, 0.8], village: [2.3, 0.75], grove: [1.9, 0.8], dome: [1.6, 0.85], arch: [1.4, 0.95] };
+  var LANDMARK_HEIGHT = 2.2;                    // a landmark stands this many `size` units tall (size = landmarkSize(elev))
+  // sized against the walker (eye 5.5 above the ground), not the mountains: a tower ~3–4 eyes tall. It was 9 × elevation
+  // + 6, which made a castle in a tall world (elevation 2) ~53 units high — as tall as the mountains, a wall over the sky
+  function landmarkSize(elev) { return 6 + 2 * elev; }
 
   function mount(canvas, spec, opts) {
     opts = opts || {};
@@ -145,6 +167,40 @@
         if (score > bestScore) { bestScore = score; bestYaw = yaw; }
       }
       cam.yaw = bestYaw;
+      // …but a world with landmarks starts looking at one: the nearest landmark in plain sight (no ground rises above
+      // the line from the eye to its middle), with no wall of slope just ahead. If none is in sight from the start, the
+      // start moves to open land near a landmark from which one is. Before this, 7 of 8 worlds began facing none.
+      if (!marks.length) return;
+      var mid = landmarkSize(elev) * LANDMARK_HEIGHT * 0.5;
+      function onLand(x, z) { return x > 2 && z > 2 && x < N - 3 && z < N - 3 && H8[(z | 0) * N + (x | 0)] > WL + 4; }
+      function sees(x, z, L) {
+        var d = Math.hypot(L.x - x, L.z - z); if (d < 14 || d > N * 0.6) return false;
+        var e = groundAt(x, z) + EYE, tgt = groundAt(L.x, L.z) + mid;
+        for (var s = 1; s < 24; s++) { var f = s / 24, px = x + (L.x - x) * f, pz = z + (L.z - z) * f; if (groundAt(px, pz) > e + (tgt - e) * f) return false; }
+        return true;
+      }
+      function wallAhead(x, z, yaw) {
+        var e = groundAt(x, z) + EYE, fx = -Math.sin(yaw), fz = -Math.cos(yaw), worst = -1e9;
+        for (var d = 4; d <= 30; d += 3) worst = Math.max(worst, (groundAt(x + fx * d, z + fz * d) - e) / d);
+        return worst > 0.25;
+      }
+      function faceFrom(x, z) {
+        var order = marks.slice().sort(function (a, b) { return Math.hypot(a.x - x, a.z - z) - Math.hypot(b.x - x, b.z - z); });
+        for (var m = 0; m < order.length; m++) {
+          if (!sees(x, z, order[m])) continue;
+          var yaw = Math.atan2(-(order[m].x - x), -(order[m].z - z));
+          if (!wallAhead(x, z, yaw)) return yaw;
+        }
+        return null;
+      }
+      // ~100 units off, the landmark stands in its landscape; at 45 (the first version) it filled half the frame
+      var spots = [[cam.x, cam.z]];
+      [100, 70].forEach(function (r) { marks.forEach(function (L) { for (var k = 0; k < 8; k++) { var a = k / 8 * Math.PI * 2; spots.push([L.x + Math.cos(a) * r, L.z + Math.sin(a) * r]); } }); });
+      for (var p = 0; p < spots.length; p++) {
+        if (p > 0 && !onLand(spots[p][0], spots[p][1])) continue;
+        var y = faceFrom(spots[p][0], spots[p][1]);
+        if (y !== null) { cam.x = spots[p][0]; cam.z = spots[p][1]; cam.yaw = y; return; }
+      }
     })();
     cam.y = groundAt(cam.x, cam.z) + EYE;
     var landShare = 0;
@@ -205,8 +261,8 @@
       overlay();
     }
     function drawMark(q, horizon, scaleH, far) {
-      var L = q.L, inv = scaleH / q.depth, size = 9 * elev + 6, hpx = size * 2.2 * inv, wpx = size * 1.4 * inv;
-      if (L.kind === 'plaza' || L.kind === 'bridge') { wpx *= 2.4; hpx *= 0.6; }
+      var L = q.L, inv = scaleH / q.depth, size = landmarkSize(elev), hpx = size * LANDMARK_HEIGHT * inv, wpx = size * 1.4 * inv;
+      if (WIDE[L.kind]) { wpx *= WIDE[L.kind][0]; hpx *= WIDE[L.kind][1]; }
       var baseY = (cam.y - q.base) * inv + horizon, x0 = q.sx - wpx / 2, fog = clamp(q.depth / far, 0, 1) * fogAmt * 1.6, sc = mix(sky[1], sky[0], 0.25);
       var shape = SHAPES[L.kind], seen = false;
       for (var c = Math.max(0, x0 | 0); c < Math.min(Bw, x0 + wpx); c++) {
@@ -222,11 +278,19 @@
     function overlay() {
       var W = canvas.width, H = canvas.height, s = W / 960;
       ctx.font = '600 ' + Math.round(13 * s) + 'px system-ui, sans-serif'; ctx.textAlign = 'center';
-      for (var i = 0; i < visibleLabels.length; i++) {
-        var v = visibleLabels[i], tx = v.x * W, ty = Math.max(18 * s, v.y * H - 8 * s);
-        ctx.fillStyle = 'rgba(10,14,24,0.55)'; var tw = ctx.measureText(v.name).width + 12 * s; ctx.fillRect(tx - tw / 2, ty - 15 * s, tw, 20 * s);
+      // nearest first; a label that would cover one already placed moves down a row (two landmarks in one line of
+      // sight printed their names on top of each other)
+      var placed = [];
+      visibleLabels.slice().sort(function (a, b) { return a.d - b.d; }).forEach(function (v) {
+        var tx = v.x * W, ty = Math.max(18 * s, v.y * H - 8 * s), tw = ctx.measureText(v.name).width + 12 * s, rowH = 22 * s;
+        for (var tries = 0; tries < 6; tries++) {
+          var hit = placed.some(function (p) { return Math.abs(p.x - tx) < (p.w + tw) / 2 && Math.abs(p.y - ty) < rowH; });
+          if (!hit) break; ty += rowH;
+        }
+        placed.push({ x: tx, y: ty, w: tw });
+        ctx.fillStyle = 'rgba(10,14,24,0.55)'; ctx.fillRect(tx - tw / 2, ty - 15 * s, tw, 20 * s);
         ctx.fillStyle = '#fff'; ctx.fillText(v.name, tx, ty);
-      }
+      });
       // minimap: the colour map, the landmarks, you
       var mm = Math.round(Math.min(150, W * 0.16)), mx0 = W - mm - 12 * s, my0 = 12 * s;
       if (!overlay.map) { var mc = document.createElement('canvas'); mc.width = N; mc.height = N; var mctx = mc.getContext('2d'), mi = mctx.createImageData(N, N); for (var k = 0; k < N * N; k++) { mi.data[k * 4] = RGB[k * 3]; mi.data[k * 4 + 1] = RGB[k * 3 + 1]; mi.data[k * 4 + 2] = RGB[k * 3 + 2]; mi.data[k * 4 + 3] = 255; } mctx.putImageData(mi, 0, 0); overlay.map = mc; }
@@ -272,5 +336,6 @@
     return api;
   }
 
-  root.ChandraTerrain = { generate: generate, mount: mount, SHAPES: Object.keys(SHAPES) };
+  root.ChandraTerrain = { generate: generate, mount: mount, SHAPES: Object.keys(SHAPES), shape: function (kind, u) { return SHAPES[kind] ? SHAPES[kind](u) : null; },
+    landmarkHeight: function (elev) { return landmarkSize(elev) * LANDMARK_HEIGHT; }, EYE: 5.5 };
 })(typeof window !== 'undefined' ? window : globalThis);

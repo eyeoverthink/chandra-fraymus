@@ -5,6 +5,8 @@ binding, from PyPI) — no kiwix-serve, no network.
                                                               index, else title suggestions)
   python -I offline-wiki.py <zim> intro <path>             -> JSON {"title", "path", "text"}: the article's opening,
                                                               the paragraphs before its first section heading
+  python -I offline-wiki.py <zim> article <path>           -> the same with the whole article (paragraphs and list
+                                                              items, ≤ 40,000 characters)
   python -I offline-wiki.py <zim> info                      -> JSON {"articles", "fulltext", "title", "date"}
   python -I offline-wiki.py <out.zim> make <articles.json>   -> writes a small ZIM (tests): [{"path","title","html"}]
 
@@ -17,18 +19,21 @@ from html.parser import HTMLParser
 
 
 class Intro(HTMLParser):
-    """Text of the <p> elements before the first <h2>, skipping tables, references and hidden boxes."""
+    """Text of the <p> elements before the first <h2> (whole=True: of the whole article, and list items too),
+    skipping tables, references and hidden boxes."""
     SKIP = {"table", "style", "script", "sup", "figure", "math"}
 
-    def __init__(self):
+    def __init__(self, whole=False):
         super().__init__(convert_charrefs=True)
-        self.paras, self.cur, self.in_p, self.skip, self.done = [], [], False, 0, False
+        self.paras, self.cur, self.in_p, self.skip, self.done, self.whole = [], [], False, 0, False, whole
 
     def handle_starttag(self, tag, attrs):
         if self.done:
             return
-        if tag == "h2":
+        if tag == "h2" and not self.whole:
             self.done = bool(self.paras)
+        elif tag == "li" and self.whole and not self.skip:
+            self.in_p, self.cur = True, []
         elif tag in self.SKIP:
             self.skip += 1
         elif tag == "p" and not self.skip:
@@ -39,10 +44,10 @@ class Intro(HTMLParser):
             return
         if tag in self.SKIP and self.skip:
             self.skip -= 1
-        elif tag == "p" and self.in_p:
+        elif (tag == "p" or (tag == "li" and self.whole)) and self.in_p:
             self.in_p = False
             text = re.sub(r"\s+", " ", "".join(self.cur)).strip()
-            if len(text) > 40:
+            if len(text) > (40 if tag == "p" else 3):
                 self.paras.append(text)
 
     def handle_data(self, data):
@@ -135,16 +140,16 @@ def main(argv):
             if len(hits) >= limit:
                 break
         out(hits)
-    elif cmd == "intro":
+    elif cmd in ("intro", "article"):
         e = arc.get_entry_by_path(argv[3])
         if e.is_redirect:
             e = e.get_redirect_entry()
         item = e.get_item()
         if not item.mimetype.startswith("text/html"):
             raise ValueError(f"{e.path} is {item.mimetype}, not an article")
-        p = Intro()
+        p = Intro(whole=cmd == "article")
         p.feed(bytes(item.content).decode("utf-8", "replace"))
-        out({"title": e.title, "path": e.path, "text": " ".join(p.paras)})
+        out({"title": e.title, "path": e.path, "text": " ".join(p.paras)[:40000]})
     else:
         raise ValueError(f"unknown command {cmd}")
 
