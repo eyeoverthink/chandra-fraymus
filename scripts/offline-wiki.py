@@ -7,6 +7,8 @@ binding, from PyPI) — no kiwix-serve, no network.
                                                               the paragraphs before its first section heading
   python -I offline-wiki.py <zim> article <path>           -> the same with the whole article (paragraphs and list
                                                               items, ≤ 40,000 characters)
+  python -I offline-wiki.py <zim> coords "A;;B"            -> JSON {"A": {"lat", "lon", "title"}, …} for titles whose
+                                                              article carries coordinates
   python -I offline-wiki.py <zim> info                      -> JSON {"articles", "fulltext", "title", "date"}
   python -I offline-wiki.py <out.zim> make <articles.json>   -> writes a small ZIM (tests): [{"path","title","html"}]
 
@@ -140,6 +142,30 @@ def main(argv):
             if len(hits) >= limit:
                 break
         out(hits)
+    elif cmd == "coords":
+        # coords "Title A;;Title B": each title's own coordinates from its article (<span class="geo">lat; lon</span>),
+        # redirects followed ("Old Man of Storr" -> The Storr). Titles with no entry or no coordinates are left out.
+        found = {}
+        for t in [x.strip() for x in argv[3].split(";;") if x.strip()][:40]:
+            e = None
+            for cand in (t, t[:1].upper() + t[1:]):
+                try:
+                    e = arc.get_entry_by_title(cand)
+                    break
+                except KeyError:
+                    pass
+            if e is None:
+                try:
+                    e = arc.get_entry_by_path(t.replace(" ", "_"))
+                except KeyError:
+                    continue
+            if e.is_redirect:
+                e = e.get_redirect_entry()
+            html = bytes(e.get_item().content).decode("utf-8", "replace")
+            m = re.search(r'<span class="geo"[^>]*>\s*(-?\d+(?:\.\d+)?)\s*;\s*(-?\d+(?:\.\d+)?)\s*</span>', html)
+            if m:
+                found[t] = {"lat": float(m.group(1)), "lon": float(m.group(2)), "title": e.title}
+        out(found)
     elif cmd in ("intro", "article"):
         e = arc.get_entry_by_path(argv[3])
         if e.is_redirect:

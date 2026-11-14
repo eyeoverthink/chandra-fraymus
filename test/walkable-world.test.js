@@ -139,6 +139,81 @@ test('a picture becomes a height map: bright is high, dark is low', async () => 
   assert.ok(heights[32 * 64 + 60] > heights[32 * 64 + 4] + 150, 'the bright side is high');
   const world = T.generate({ data: d, water: 0 });
   assert.equal(world.size, 64);
+  assert.equal(d.skyShare, 0, 'a pale band running to the bottom is ground, not sky');
+});
+
+test('a summit is a cairn of stone courses, not a pole with a pennant', () => {
+  const top = u => (T.shape('peak', u) || [0, 0])[1];
+  assert.ok(top(0.5) > 0.95 && top(0.5) <= 1, 'it rises to a point in the middle');
+  assert.ok(top(0.3) > 0.25 && top(0.3) < top(0.5), 'it is broad at the base, not one thin pole');
+  assert.ok(top(0.12) > 0 && top(0.12) < top(0.3), 'each course is narrower than the one below');
+  for (let u = 0.1; u < 0.9; u += 0.02) assert.equal(T.shape('peak', u)[0], 0, 'stones stand on the ground: no flag hanging in the air');
+  assert.ok(Math.abs(top(0.35) - top(0.65)) < 1e-9, 'symmetrical');
+});
+
+test('landmarks of a real place stand at their real coordinates, north up', async () => {
+  const { placeGeographically } = await import('../server/media/geo-terrain.js');
+  const coords = { 'Skye Bridge': { lat: 57.27958, lon: -5.73972 }, 'Dunvegan Castle': { lat: 57.448, lon: -6.59 }, 'The Storr': { lat: 57.50669, lon: -6.18368 },
+    Cuillin: { lat: 57.2, lon: -6.2 }, Portree: { lat: 57.4125, lon: -6.1942 }, Glasgow: { lat: 55.86, lon: -4.25 } };
+  const lms = ['Skye Bridge', 'Dunvegan Castle', 'The Storr', 'Cuillin', 'Portree', 'Glasgow', 'Fairy Glen'].map(name => ({ name, kind: 'tower', x: 0, z: 0 }));
+  const g = placeGeographically(lms, coords, { lat: 57.3, lon: -6.35 });
+  const at = n => g.landmarks.find(l => l.name === n);
+  assert.ok(at('Skye Bridge').x > 0.6, 'the bridge is at the east end');
+  assert.ok(at('Dunvegan Castle').x < -0.2, 'Dunvegan is in the west');
+  assert.ok(at('The Storr').z < at('Portree').z && at('Portree').z < at('Cuillin').z, 'north to south: Storr, Portree, Cuillin');
+  assert.deepEqual(g.outside, ['Glasgow'], 'a city 200 km off is left out, not used to shrink the map');
+  assert.deepEqual(g.unplaced, ['Fairy Glen'], 'a name with no coordinates is reported');
+  assert.ok(g.landmarks.every(l => Math.abs(l.x) <= 1 && Math.abs(l.z) <= 1 && l.geo));
+  assert.ok(g.halfKm > 30 && g.halfKm < 60, `the area is island-sized (${g.halfKm} km)`);
+  assert.equal(placeGeographically(lms, { Portree: coords.Portree }), null, 'one real point is not a real map');
+});
+
+test('real elevation becomes ground whose coast is the real coast', async () => {
+  const sharp = (await import('sharp')).default;
+  const { realElevation, heightsFromElevation, ontoLand } = await import('../server/media/geo-terrain.js');
+  // stand-in tiles: sea (−80 m) west of 0° longitude, land rising east of it
+  let calls = 0;
+  const fetchImpl = async url => {
+    calls++;
+    const [, z, x] = url.match(/terrarium\/(\d+)\/(\d+)\/\d+\.png$/).map(Number);
+    const px = Buffer.alloc(256 * 256 * 3);
+    for (let j = 0; j < 256; j++) for (let i = 0; i < 256; i++) {
+      const lon = ((x + i / 256) / 2 ** z) * 360 - 180, m = lon < 0 ? -80 : 40 + lon * 400, v = m + 32768;
+      px.set([Math.floor(v / 256), Math.floor(v % 256), Math.round((v % 1) * 256)], (j * 256 + i) * 3);
+    }
+    return new Response(new Uint8Array(await sharp(px, { raw: { width: 256, height: 256, channels: 3 } }).png().toBuffer()));   // a bare Buffer is sent as text
+  };
+  const e = await realElevation({ centre: { lat: 10.123, lon: 0.0001 }, halfKm: 8 }, { size: 64, fetchImpl });
+  assert.ok(calls >= 1 && calls <= 16);
+  assert.ok(e.elev[32 * 64 + 5] < 0 && e.elev[32 * 64 + 58] > 0, 'west is sea, east is land');
+  const hh = heightsFromElevation(e.elev);
+  assert.ok(hh.seaShare > 0.4 && hh.seaShare < 0.6, `about half is sea (${hh.seaShare})`);
+  const world = T.generate({ data: { size: 64, heights: hh.heights.toString('base64') }, water: hh.seaShare });
+  const wl = world.water * 255;
+  assert.ok(world.h[32 * 64 + 5] <= wl && world.h[32 * 64 + 58] > wl, "the renderer's water line falls on the real coast");
+  const fixes = [], moved = ontoLand([{ name: 'Pier', x: -0.06, z: 0 }], e.elev, 64, fixes);
+  assert.ok(moved[0].x > -0.06 && fixes.length === 1, 'a landmark in the sea is moved onto the nearest land');
+});
+
+test('the sky of a picture is not high ground', async () => {
+  const sharp = (await import('sharp')).default;
+  const { worldFromPicture, skyMask } = await import('../server/media/world-builder.js');
+  // blue sky with a bright white cloud over darker green hills
+  const w = 64, rgb = Buffer.alloc(w * w * 3);
+  for (let y = 0; y < w; y++) for (let x = 0; x < w; x++) {
+    const o = (y * w + x) * 3, cloud = Math.hypot(x - 40, y - 12) < 7;
+    if (y < 30) rgb.set(cloud ? [250, 250, 252] : [110, 160, 230], o);
+    else rgb.set([40 + (x % 32) * 3, 110 + (x % 32) * 3, 50], o);
+  }
+  const png = await sharp(rgb, { raw: { width: w, height: w, channels: 3 } }).png().toBuffer();
+  const mask = skyMask(rgb, w, w);
+  assert.ok(mask[12 * w + 40] && mask[5 * w + 5], 'the cloud is part of the sky, reached through the blue around it');
+  assert.ok(!mask[50 * w + 20], 'the hills are not');
+  const d = await worldFromPicture(png, { size: 64 }), h = Buffer.from(d.heights, 'base64');
+  assert.ok(d.skyShare > 0.35 && d.skyShare < 0.6, `the sky share is measured (${d.skyShare})`);
+  const land = [...h].filter((_, i) => i >= 34 * w).sort((a, b) => a - b);
+  assert.ok(h[12 * w + 40] <= land[land.length >> 1], 'the bright cloud is no higher than the middle of the land');
+  assert.ok(d.summits.every(s => (s.z * 0.42 + 0.5) * w > 30), 'every summit stands on the land, none in the sky');
 });
 
 test('a built world page opens in a real browser, shows land, walks on the ground and flies', async () => {

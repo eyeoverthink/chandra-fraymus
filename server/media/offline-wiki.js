@@ -63,6 +63,8 @@ export function offlineWikiSource(cfg = offlineWikiConfig()) {
     async search(subject) { return (await run(cfg, ['search', subject, '6'])).map(h => ({ title: h.title, key: h.path })); },
     async intro(key) { return (await run(cfg, ['intro', key])).text || ''; },
     async article(key) { return (await run(cfg, ['article', key], 60_000)).text || ''; },
+    /** Real coordinates of named places: { name: {lat, lon, title} } for those whose article has them. */
+    async coords(names) { return names.length ? run(cfg, ['coords', names.map(n => String(n).replace(/;;/g, ' ')).join(';;')], 90_000) : {}; },
     url: key => `zim://${cfg.name}/${encodeURI(key)}`,
   };
 }

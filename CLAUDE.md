@@ -522,8 +522,36 @@ npm run start        # production server (serves built client)
   - **Landmarks sized against the walker, not the mountains:** `landmarkSize(elev) = 6 + 2·elev`, a tower ~3–4 eye-heights. It was `9·elev + 6`: in a tall world a castle stood ~53 units, as tall as the mountains, and covered the sky like a wall (seen in the first rebuilt Skye and Edinburgh). A test holds it within 2.5–5 eye-heights.
   - **`groundFacts` looks up a one-word proper name** ("Edinburgh" was never looked up: two words were required). A lone lowercase word is still not a subject.
   - **Measured live (qwen3:14b on fraymus-home, every world on its first attempt, no check failing):** Isle of Skye 6 — Dunvegan Castle, Old Man of Storr, Neist Point (lighthouse), Cuillin, Skye Bridge, Armadale Castle; Old Man of Storr and Neist Point in sight at the start. Edinburgh 6 — Edinburgh Castle, Old Town, Pentland Hills, Holyrood Palace, St Giles' Cathedral, Calton Hill. Desert planet 4 — The Prism Spire, Echoing Ruins, Crimson Canyon, Glass Monolith. Picture 3 summits, 2 in sight. 18–51 s each.
-  - **Still not right:** landmark positions are not geographic (the map is invented, so Skye Bridge is not where Skye's bridge is); a peak is marked by a pole and pennant, which reads more like a golf flag than a cairn; a picture's bright clouds become "high ground" (brightness is height). (Cuillin was drawn as a tower before the article-kind rule; rebuilt live after it: peak.)
-  - Tests: `test/walkable-world.test.js` (7: names from a Skye-shaped article and the junk refused, grounding by name and kind, kinds incl. the three seen live, top-up, every shape distinct and in bounds, landmark height, summits, a real browser walk that must start with a landmark in sight); `test/offline-wiki.test.js` (+1: one-word names).
+  - **Was still not right, fixed the same evening (Vaughn: "fix this"):** positions not geographic, peaks drawn as a golf flag, a picture's clouds becoming high ground. See "Real places on real ground" below. (Cuillin was drawn as a tower before the article-kind rule; rebuilt live after it: peak.)
+- **Real places on real ground (2026-11-14, `server/media/geo-terrain.js`).**
+  - **Coordinates:** `groundFacts` gained `coords(names)`. Online: `prop=coordinates&colimit=max&redirects=1`, 50 titles a request. **Without `colimit` the API answers for only 10 pages** (Holyrood Palace came back empty). Offline: `offline-wiki.py coords "A;;B"` reads `<span class="geo">lat; lon</span>` from each article and follows redirects (Old Man of Storr → The Storr); about 8 s for six names over SSH. The reader on fraymus-home must be re-copied after changes (`scp scripts/offline-wiki.py eyeov@100.99.98.101:E:/Offline/offline-wiki.py`).
+  - **`placeGeographically(landmarks, coords, centre)`** (pure): x east, z south (north up), in units of `halfKm`. A landmark beyond 4× the median distance (max 150 km) is left out (Pentland Hills from Edinburgh, Glasgow from Skye). Fewer than two placed returns null: one real point is not a real map. In `runWorld` (`groundGeography`), landmarks with no coordinates are left out and replaced by article places that have them; every choice goes in `fixes`.
+  - **Ground:** the open Terrain Tiles set (Mapzen, AWS Open Data, terrarium PNG: metres = R·256 + G + B/256 − 32768, sea floor included), keyless. The zoom is chosen so the map is 2–4 tiles wide (≤ 16 tiles). Tiles are cached in `data/geo-tiles`, so a place built once rebuilds offline.
+    - Fetching: two tries of 45 s; one 15 s timeout happened while the overnight Wikipedia copy filled the line.
+    - `heightsFromElevation`: the sea floor is squeezed into bytes 0–40 and land is linear above it. `water` = the measured sea share, so the renderer's quantile water line falls exactly on the real coast. The renderer's water clamp was raised from 0.6 to 0.9 for this.
+    - `ontoLand` moves a landmark that falls in the sea, such as Skye Bridge's midpoint, to the nearest land within 3 % of the map.
+    - With no tiles the landmarks keep their real positions on invented ground, and `fixes` says so.
+  - **Scale:**
+    - Relief is drawn at `EXAGGERATION` 3× its true height (`realElevationScale`). The renderer's own default (about 15× on Skye) made the first view 93 % ground, which failed the walk check, and true scale would look flat.
+    - Landmarks on big maps are drawn smaller: `landmarkScale` = √(8 / km across), clamped to 0.4–1; the renderer reads `spec.landmarkScale`. At full size, Dunvegan Castle stood like a wall over the hills of a 107 km map.
+    - The page card says "Real ground, N km across, north up", and the credit names the elevation source.
+  - **Cairn:** `peak` is five stone courses, each narrower than the one below, with rounded corners and darker joints (`BANDS` in terrain.js). It replaced the pole and pennant. A peak is always stone grey `#8f8a80`, whatever colour the writer chose.
+  - **Sky in pictures:** `skyMask(rgb, w, h)` (pure) flood-fills from the top edge through `skyLike` colours (blue sky, or bright pale cloud and haze) in steps of up to 60.
+    - Enclosed non-sky islands become sky: small ones, and sky-coloured ones of any size (a painted cloud with a hard edge).
+    - The region is refused when it runs into the bottom 15 % of the picture (pale ground, not sky) or covers under 3 %.
+    - `worldFromPicture` stretches brightness over the land only, fills the sky's heights and colours from the land around it (`fillHole` push-pull), and caps sky heights at the land's median. Far away reads as low.
+    - On the fox-forest plate: step 30 found 6 % (blue only, so the clouds still stood as summits), step 60 found 35 % (sky, clouds and the hazy valley). Every summit is now on foliage.
+  - **Measured live (rebuilt after each fix):**
+    - **Skye:** real coast (Trotternish, Sleat, Raasay, Rum, Eigg, the mainland), 106.6 km across, 900 m highest, 56 % sea. Six landmarks at their coordinates, two in sight at the start.
+    - **Edinburgh:** 4.8 km across, 223 m. Castle, Holyrood Palace, St Giles', Calton Hill and Greyfriars at their real places; Pentland Hills left out as too far.
+    - **Picture world:** sky 35 %, filled.
+    - One Skye build died once on a 20 s page-load timeout in the headless check and passed rebuilt alone.
+  - **Still not right:**
+    - Brightness is still height in a picture world: bright foliage stands as mountains.
+    - A real map's lowland colours come from the writer's palette bands, so a low shore band can be wide and odd-coloured (Skye's came out bright green on brown).
+    - Ground colours are not real land cover.
+    - Places with no Wikipedia coordinates (Old Town, Princes Street Gardens) cannot be landmarks on a real map.
+  - Tests: `test/walkable-world.test.js` (11 since the geography fix: the cairn, real coordinates north up with an outlier and a missing name, stand-in elevation tiles whose coast becomes the water line, sky not high ground; and before it, names from a Skye-shaped article and the junk refused, grounding by name and kind, kinds incl. the three seen live, top-up, every shape distinct and in bounds, landmark height, summits, a real browser walk that must start with a landmark in sight); `test/offline-wiki.test.js` (+1: one-word names).
   - The full suite passed 998/998 on a quiet machine. One `agent.test.js` timing test failed once under the load of three concurrent world builds and passed 3/3 alone.
 
 ### Platform games — words or a picture as a winnable game page (server/media/game-builder.js + page-kit/platformer.js) — 2026-11-14

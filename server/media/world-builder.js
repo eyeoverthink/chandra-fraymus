@@ -31,6 +31,8 @@ import { chatOllama } from '../commerce/shared.js';
 import { SITES_DIR, verifyPage, withBrowserPage, slugFor } from './page-builder.js';
 import { groundFacts } from './make.js';
 import { shelfFile } from './looks/convert.js';
+import { fillHole, components } from './looks/layers.js';
+import { placeGeographically, realElevation, heightsFromElevation, ontoLand, realElevationScale, landmarkScaleFor } from './geo-terrain.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
 const KIT = join(dirname(fileURLToPath(import.meta.url)), 'page-kit', 'terrain.js');
@@ -185,7 +187,7 @@ export function checkWorldSpec(raw, { facts = null, request = '', places = [] } 
     if (landmarks.some(x => x.name.toLowerCase() === name.toLowerCase())) continue;
     const kind = kindFor(name, L.kind, places.find(p => p.name.toLowerCase() === name.toLowerCase())?.kind || null);
     if (kind !== L.kind) fixes.push(`landmark "${name}" drawn as ${kind} (given "${L.kind}")`);
-    landmarks.push({ name, kind, x: num(L.x, -1, 1, 0), z: num(L.z, -1, 1, 0), color: HEX.test(String(L.color || '')) ? String(L.color).toLowerCase() : '#f4a261' });
+    landmarks.push({ name, kind, x: num(L.x, -1, 1, 0), z: num(L.z, -1, 1, 0), color: kind === 'peak' ? KIND_COLOUR.peak : HEX.test(String(L.color || '')) ? String(L.color).toLowerCase() : '#f4a261' });   // a cairn is stone, whatever colour the writer chose
     if (landmarks.length >= MAX_LANDMARKS) break;
   }
   // landmarks closer than a tenth of the map are pushed apart: two on one spot hide each other
@@ -203,7 +205,7 @@ export function checkWorldSpec(raw, { facts = null, request = '', places = [] } 
   return { ok: true, spec, fixes };
 }
 
-const KIND_COLOUR = { tower: '#c9a227', spire: '#a8d8ff', castle: '#8d8478', lighthouse: '#f2f2f2', dome: '#e9e4d4', arch: '#b08968', bridge: '#9c8b7a', village: '#d9a066', ruin: '#9a8f80', monument: '#cfc8b8', grove: '#3f7f3a', peak: '#e63946', plaza: '#e9c46a', depot: '#7a7f86' };
+const KIND_COLOUR = { tower: '#c9a227', spire: '#a8d8ff', castle: '#8d8478', lighthouse: '#f2f2f2', dome: '#e9e4d4', arch: '#b08968', bridge: '#9c8b7a', village: '#d9a066', ruin: '#9a8f80', monument: '#cfc8b8', grove: '#3f7f3a', peak: '#8f8a80', plaza: '#e9c46a', depot: '#7a7f86' };
 /**
  * Spread positions for new landmarks: of 32 points on two rings, the one farthest from everything already placed
  * (and from the start), one at a time. Pure.
@@ -250,19 +252,75 @@ export function pictureSummits(heights, size) {
     found.push(c);
   }
   const names = ['The high ground', 'The second summit', 'The far summit'];
-  return found.filter(c => c.h > 60).map((c, i) => ({ name: names[i], kind: 'peak', x: +((c.x / size - 0.5) / 0.42).toFixed(3), z: +((c.y / size - 0.5) / 0.42).toFixed(3), color: '#e63946' }))
+  return found.filter(c => c.h > 60).map((c, i) => ({ name: names[i], kind: 'peak', x: +((c.x / size - 0.5) / 0.42).toFixed(3), z: +((c.y / size - 0.5) / 0.42).toFixed(3), color: KIND_COLOUR.peak }))
     .filter(l => Math.abs(l.x) <= 1 && Math.abs(l.z) <= 1);
 }
 
-/** A picture's brightness becomes the height and its colours the ground, at 256²; blurred so pixels are not cliffs. */
+/** Blue sky, or bright pale cloud and haze. Pure. */
+export const skyLike = (r, g, b) => {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), lum = 0.299 * r + 0.587 * g + 0.114 * b, sat = mx ? (mx - mn) / mx : 0;
+  return (b >= r + 8 && b >= g - 12 && lum > 80) || (lum > 175 && sat < 0.28);
+};
+
+/**
+ * The sky of a picture: everything sky-coloured reachable from the top edge through small colour steps (clouds are
+ * reached through the sky around them; a tree's crown is not). Too small a region means the picture has no sky (a
+ * view from above). Returns a 0/1 mask or null. Pure: `rgb` is size² × 3.
+ */
+export function skyMask(rgb, w, h, { step = 60, minShare = 0.03 } = {}) {
+  const at = i => [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]];
+  const sky = new Uint8Array(w * h), queue = [];
+  for (let x = 0; x < w; x++) if (skyLike(...at(x))) { sky[x] = 1; queue.push(x); }
+  if (queue.length < w * 0.08) return null;
+  while (queue.length) {
+    const i = queue.pop(), x = i % w, y = (i / w) | 0, c = at(i);
+    for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1]) {
+      if (j < 0 || sky[j]) continue;
+      const d = at(j);
+      if (skyLike(...d) && Math.abs(d[0] - c[0]) + Math.abs(d[1] - c[1]) + Math.abs(d[2] - c[2]) < step) { sky[j] = 1; queue.push(j); }
+    }
+  }
+  // small islands of non-sky inside the sky (a cloud's bright core, a bird) become sky: left alone, each would stand as
+  // a spike — the first version put a "summit" on one
+  const { label, sizes } = components(sky.map(v => 1 - v), w, h), touches = new Set();
+  for (let x = 0; x < w; x++) { touches.add(label[(h - 1) * w + x]); }
+  for (let y = 0; y < h; y++) { touches.add(label[y * w]); touches.add(label[y * w + w - 1]); }
+  // …and so does a whole cloud with a hard edge (a painted one), however big: enclosed by sky and sky-coloured itself
+  const sum = sizes.map(() => [0, 0, 0]);
+  for (let i = 0; i < sky.length; i++) if (!sky[i]) { const s = sum[label[i]]; s[0] += rgb[i * 3]; s[1] += rgb[i * 3 + 1]; s[2] += rgb[i * 3 + 2]; }
+  const fill = sizes.map((n, k) => k > 0 && !touches.has(k) && (n < w * h * 0.015 || skyLike(...sum[k].map(v => v / n))));
+  for (let i = 0; i < sky.length; i++) if (!sky[i] && fill[label[i]]) sky[i] = 1;
+  // sky is above the land: a pale region running down to the bottom of the picture is snow, sand or mist on the ground
+  let low = 0; for (let i = Math.floor(h * 0.85) * w; i < w * h; i++) low += sky[i];
+  if (low > w * Math.ceil(h * 0.15) * 0.02) return null;
+  let n = 0; for (const v of sky) n += v;
+  return n >= w * h * minShare ? sky : null;
+}
+
+/**
+ * A picture's brightness becomes the height and its colours the ground, at 256²; blurred so pixels are not cliffs.
+ * The sky is not ground: it would make every bright cloud a mountain. Its heights and colours are filled in from the
+ * land around it (push-pull), and its heights are kept no higher than the land's median — far away reads as low.
+ */
 export async function worldFromPicture(bytes, { size = 256 } = {}) {
   const base = sharp(bytes).rotate().flatten({ background: '#808080' }).resize(size, size, { fit: 'cover' });
-  const colours = await base.clone().removeAlpha().raw().toBuffer();
+  let colours = await base.clone().removeAlpha().raw().toBuffer();
   const grey = await base.clone().greyscale().blur(1.6).extractChannel(0).raw().toBuffer();
-  // stretch the brightness range to the full height range, so a dim picture is not flat
-  let lo = 255, hi = 0; for (const v of grey) { if (v < lo) lo = v; if (v > hi) hi = v; }
-  const h = Buffer.from(grey.map(v => Math.round(((v - lo) / Math.max(1, hi - lo)) * 255)));
-  return { size, heights: h.toString('base64'), colours: colours.toString('base64'), summits: pictureSummits(h, size) };
+  const sky = skyMask(colours, size, size);
+  // stretch the brightness range of the LAND to the full height range, so a dim picture is not flat
+  let lo = 255, hi = 0; grey.forEach((v, i) => { if (sky?.[i]) return; if (v < lo) lo = v; if (v > hi) hi = v; });
+  let h = Buffer.from(grey.map(v => Math.max(0, Math.min(255, Math.round(((v - lo) / Math.max(1, hi - lo)) * 255)))));
+  let skyShare = 0;
+  if (sky) {
+    const land = []; sky.forEach((s, i) => { if (s) skyShare++; else land.push(h[i]); });
+    land.sort((a, b) => a - b);
+    const median = land[land.length >> 1] ?? 128;
+    const filled = fillHole({ w: size, h: size, d: Uint8Array.from({ length: size * size * 3 }, (_, k) => h[(k / 3) | 0]) }, sky);
+    h = Buffer.from(h.map((v, i) => (sky[i] ? Math.min(median, Math.round(filled.d[i * 3])) : v)));
+    colours = Buffer.from(fillHole({ w: size, h: size, d: colours }, sky).d);
+    skyShare = +(skyShare / (size * size)).toFixed(3);
+  }
+  return { size, heights: h.toString('base64'), colours: colours.toString('base64'), summits: pictureSummits(h, size), skyShare };
 }
 
 // ── the page ─────────────────────────────────────────────────────────────────────────────────────────
@@ -287,7 +345,7 @@ html,body{margin:0;height:100%;background:#0b0f18;color:#eef2f8;font:15px/1.45 s
 .credit{position:fixed;right:14px;top:auto;bottom:4px;font-size:10px;opacity:.6}
 </style></head><body>
 <canvas id="world" aria-label="${esc(spec.name)}: a walkable world"></canvas>
-<div class="card"><h1>${esc(spec.name)}</h1>${spec.summary ? `<p>${esc(spec.summary)}</p>` : ''}${spec.landmarks.length ? `<ul>${spec.landmarks.map(l => `<li>${esc(l.name)} <span style="opacity:.6">(${esc(l.kind)})</span></li>`).join('')}</ul>` : ''}</div>
+<div class="card"><h1>${esc(spec.name)}</h1>${spec.summary ? `<p>${esc(spec.summary)}</p>` : ''}${spec.geo ? `<p style="font-size:12px">${spec.geo.terrain ? `Real ground, ${esc(spec.geo.kmAcross)} km across, north up` : 'Invented ground'}; landmarks at their real positions.</p>` : ''}${spec.landmarks.length ? `<ul>${spec.landmarks.map(l => `<li>${esc(l.name)} <span style="opacity:.6">(${esc(l.kind)})</span></li>`).join('')}</ul>` : ''}</div>
 <div class="help">W/S or ↑/↓ walk · A/D or ←/→ turn · drag to look · F fly · Space/Shift up/down</div>
 <div class="mode" id="mode">walking</div>
 <div class="pad" id="pad"><span></span><button data-k="up" aria-label="forward">▲</button><span></span><button data-k="left" aria-label="turn left">◀</button><button data-k="fly" aria-label="walk or fly">✈</button><button data-k="right" aria-label="turn right">▶</button><span></span><button data-k="down" aria-label="back">▼</button><span></span></div>
@@ -377,6 +435,45 @@ async function writeSpec(id, request, facts, { article = null, places = [] } = {
   return best;
 }
 
+/**
+ * A real place on a real map: landmarks moved to their Wikipedia coordinates and the ground read from elevation
+ * tiles. Landmarks with no coordinates are replaced by article places that have them (a real map cannot hold an
+ * invented position). Any step that cannot be done leaves the world as written and says why in `fixes`.
+ */
+async function groundGeography(id, spec, facts, places, fixes) {
+  setW(id, { stage: 'looking up real coordinates' });
+  const spare = places.filter(p => p.kind && !spec.landmarks.some(l => l.name.toLowerCase() === p.name.toLowerCase())).slice(0, 16);
+  const coords = await facts.coords([facts.title, ...spec.landmarks.map(l => l.name), ...spare.map(p => p.name)]);
+  const centre = coords[facts.title] || null;
+  // swap landmarks that have no coordinates for article places that do, keeping the count
+  let lms = spec.landmarks.filter(l => coords[l.name]);
+  for (const p of spare) {
+    if (lms.length >= Math.max(MIN_LANDMARKS, spec.landmarks.length) || lms.length >= MAX_LANDMARKS) break;
+    if (!coords[p.name]) continue;
+    const kind = kindFor(`${p.name} ${p.kindHint || ''}`, null);
+    lms.push({ name: p.name, kind, x: 0, z: 0, color: KIND_COLOUR[kind] || '#f4a261' });
+    fixes.push(`landmark "${p.name}" added from the article with its real coordinates, drawn as ${kind}`);
+  }
+  const g = placeGeographically(lms, coords, centre);
+  if (!g) { fixes.push(`positions not geographic: fewer than two landmarks have coordinates in ${facts.source}`); return; }
+  for (const n of spec.landmarks.filter(l => !coords[l.name]).map(l => l.name)) fixes.push(`landmark "${n}" left out: no coordinates in the article to place it by`);
+  for (const n of g.outside) fixes.push(`landmark "${n}" left out: it lies far outside the area the others cover`);
+  spec.landmarks = g.landmarks;
+  spec.geo = { centre: g.centre, halfKm: g.halfKm, kmAcross: +(2 * g.halfKm / 0.84).toFixed(1), positions: `${facts.source}` };
+  setW(id, { stage: 'reading the real ground' });
+  try {
+    const e = await realElevation(g);
+    const hh = heightsFromElevation(e.elev);
+    spec.landmarks = ontoLand(spec.landmarks, e.elev, e.size, fixes);
+    spec.data = { size: e.size, heights: hh.heights.toString('base64') };
+    spec.water = hh.seaShare; spec.island = false; spec.elevation = realElevationScale(hh.maxLandM, e.kmAcross); spec.landmarkScale = landmarkScaleFor(e.kmAcross);
+    Object.assign(spec.geo, { terrain: 'Terrain Tiles (Mapzen, AWS Open Data)', zoom: e.zoom, tiles: e.tiles, highestM: hh.maxLandM, deepestM: hh.minSeaM, kmAcross: e.kmAcross });
+    fixes.push(`ground read from elevation tiles: ${e.kmAcross} km across, highest point ${hh.maxLandM} m, ${Math.round(hh.seaShare * 100)} % sea`);
+  } catch (err) {
+    fixes.push(`landmarks are at their real positions but the ground is invented: elevation tiles unavailable (${clip(err.message, 120)})`);
+  }
+}
+
 async function runWorld(id, { request, file }) {
   const t0 = now();
   setW(id, { status: 'running', stage: 'starting' });
@@ -393,8 +490,10 @@ async function runWorld(id, { request, file }) {
     const { spec, fixes, attempts } = request
       ? await writeSpec(id, request, facts, { article, places })
       : { spec: checkWorldSpec({ name: `World from ${file}`, summary: 'A landscape read from a picture: its brightness is the height, its colours the ground.', water: 0.12, landmarks: data?.summits || [] }).spec, fixes: [], attempts: 0 };
+    if (request && facts.text && facts.coords) await groundGeography(id, spec, facts, places, fixes);
     if (data) {
-      const { summits, ...rest } = data; spec.data = rest; spec.water = Math.min(spec.water, 0.15);
+      const { summits, skyShare, ...rest } = data; spec.data = rest; spec.water = Math.min(spec.water, 0.15);
+      fixes.push(skyShare ? `sky found (${Math.round(skyShare * 100)} % of the picture) and filled in from the land around it, so clouds are not high ground` : 'no sky found in the picture (a view from above, or no sky reaching its top edge)');
       // the picture's own summits fill a world from a picture that the words left short
       for (const s of summits) if (spec.landmarks.length < MIN_LANDMARKS && !spec.landmarks.some(l => l.name === s.name)) { spec.landmarks.push(s); fixes.push(`landmark "${s.name}" taken from the picture's heights`); }
     }
@@ -402,7 +501,7 @@ async function runWorld(id, { request, file }) {
     const slug = slugFor(spec.name, id.slice(6));
     dir = join(SITES_DIR, slug);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'index.html'), worldPage(spec, { credit: facts.source ? `Facts: ${facts.source}` : '' }), 'utf8');
+    writeFileSync(join(dir, 'index.html'), worldPage(spec, { credit: [facts.source ? `Facts: ${facts.source}` : '', spec.geo?.terrain ? `Elevation: ${spec.geo.terrain}` : ''].filter(Boolean).join(' · ') }), 'utf8');
     const url = `http://127.0.0.1:${PORT}/sites/${slug}/`;
     setW(id, { stage: 'opening it in a browser' });
     const seen = await verifyPage(url, { motionExpected: true });

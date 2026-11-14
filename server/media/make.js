@@ -521,6 +521,20 @@ export const onlineWikiSource = {
     const ex = await (await fetch(`https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&format=json&pageids=${key}`, { headers: this.ua, signal: AbortSignal.timeout(20_000) })).json();
     return String(ex?.query?.pages?.[key]?.extract || '').slice(0, 40000);
   },
+  /** Real coordinates of named places, ≤ 50 a request, redirects followed: { name: {lat, lon, title} }. */
+  async coords(names) {
+    const out = {};
+    for (let i = 0; i < names.length; i += 50) {
+      const batch = names.slice(i, i + 50);
+      const j = await (await fetch(`https://en.wikipedia.org/w/api.php?action=query&prop=coordinates&colimit=max&redirects=1&format=json&titles=${encodeURIComponent(batch.join('|'))}`, { headers: this.ua, signal: AbortSignal.timeout(20_000) })).json();
+      // follow the API's own normalisation and redirects back to the name that was asked
+      const to = new Map(batch.map(n => [n, n]));
+      for (const r of [...(j?.query?.normalized || []), ...(j?.query?.redirects || [])]) for (const [k, v] of to) if (v === r.from) to.set(k, r.to);
+      const byTitle = new Map(Object.values(j?.query?.pages || {}).filter(p => p.coordinates?.[0]).map(p => [p.title, p.coordinates[0]]));
+      for (const [asked, title] of to) { const c = byTitle.get(title); if (c) out[asked] = { lat: c.lat, lon: c.lon, title }; }
+    }
+    return out;
+  },
   url: key => `https://en.wikipedia.org/?curid=${key}`,
 };
 /** Sources in the order to ask: the live API, then the offline ZIM (or the ZIM first with CREATION_GROUNDING_SOURCE=offline). */
@@ -556,7 +570,9 @@ export async function groundFacts(request, { sources = groundingSources() } = {}
       // the whole article from the same source, for callers that need more than the opening (a world's landmarks);
       // a function, so it never ends up in a stored record
       const article = src.article ? () => src.article(hit.key).catch(e => { console.error('[facts] article:', e.message); return ''; }) : async () => '';
-      return { text, source: `${src.name}, "${hit.title}"`, url: src.url(hit.key), title: hit.title, why: `looked up "${subject}"${via}`, article };
+      // real coordinates of named places from the same source (a world's landmarks); never throws
+      const coords = src.coords ? names => src.coords(names).catch(e => { console.error('[facts] coords:', e.message); return {}; }) : async () => ({});
+      return { text, source: `${src.name}, "${hit.title}"`, url: src.url(hit.key), title: hit.title, why: `looked up "${subject}"${via}`, article, coords };
     } catch (e) { unreachable.push(`${src.name} could not be reached: ${clip(e.message, 80)}`); }
   }
   return { text: null, why: `${unreachable.length ? unreachable.join('; ') : 'no source is configured'}: written from the model's memory` };

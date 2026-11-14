@@ -39,7 +39,8 @@
     for (k in DEFAULT_PALETTE) pal[k] = hexRgb(P[k] || DEFAULT_PALETTE[k]);
     // a missing ground colour comes from the spec's own shore and rock, not a stock green (a desert came out green)
     if (!P.ground && (P.shore || P.rock)) pal.ground = mix(hexRgb(P.shore || P.rock), hexRgb(P.rock || P.shore), 0.35);
-    var water = clamp(spec.water == null ? 0.28 : +spec.water, 0, 0.6);
+    // up to 0.9: a real coast can be mostly sea (the water share of an elevation map is measured, not chosen)
+    var water = clamp(spec.water == null ? 0.28 : +spec.water, 0, 0.9);
     var N, h, rgb, i, x, y;
     if (spec.data && spec.data.heights) {
       N = spec.data.size; h = b64ToBytes(spec.data.heights);
@@ -99,7 +100,16 @@
   /** Landmark shapes: for a column u (0..1 across the sprite) the [bottom, top] it fills, as fractions of its height. */
   var SHAPES = {
     tower: function (u) { return u > 0.36 && u < 0.64 ? [0, 1] : u > 0.28 && u < 0.72 ? [0.84, 0.96] : null; },
-    peak: function (u) { return u > 0.46 && u < 0.52 ? [0, 1] : u >= 0.52 && u < 0.86 ? [0.62 + (u - 0.52) * 0.3, 1 - (u - 0.52) * 0.3] : null; },
+    // a summit cairn: courses of stones, each narrower than the one below, edges rounded like piled rock (it was a
+    // pole with a pennant, which read as a golf flag)
+    peak: function (u) {
+      var d = Math.abs(u - 0.5), top = 0;
+      for (var i = 0; i < CAIRN.length; i++) {
+        var c = CAIRN[i], e = c[2] - d; if (e <= 0) break;
+        top = c[1] - Math.max(0, 0.035 - e) * 1.6;      // the corner of each course is rounded off
+      }
+      return top > 0 ? [0, top] : null;
+    },
     plaza: function (u) { return u > 0.04 && u < 0.96 ? [0, 0.16 + 0.06 * Math.sin(u * 9)] : null; },
     bridge: function (u) { return u < 0.08 || u > 0.92 ? [0, 0.55] : [0.42, 0.55]; },
     ruin: function (u) { return u < 0.18 ? [0, 0.7] : u > 0.4 && u < 0.58 ? [0, 1] : u > 0.82 ? [0, 0.45] : u >= 0.18 && u < 0.82 ? [0, 0.12] : null; },
@@ -121,7 +131,10 @@
     // three round tree crowns on trunks
     grove: function (u) { var best = null; [0.22, 0.5, 0.78].forEach(function (c, i) { var r = 0.16, d = Math.abs(u - c); if (d < r) { var top = 0.5 + 0.12 * i % 0.24 + Math.sqrt(r * r - d * d) / r * 0.38; best = [d < 0.03 ? 0 : 0.22, top]; } }); return best; },
   };
-  var WIDE = { plaza: [2.4, 0.6], bridge: [2.4, 0.6], castle: [2.2, 0.8], village: [2.3, 0.75], grove: [1.9, 0.8], dome: [1.6, 0.85], arch: [1.4, 0.95] };
+  // the cairn's courses: [bottom, top, half-width], and the joints between them drawn darker
+  var CAIRN = [[0, 0.3, 0.42], [0.3, 0.55, 0.33], [0.55, 0.75, 0.24], [0.75, 0.9, 0.15], [0.9, 1, 0.07]];
+  var BANDS = { peak: [0.3, 0.55, 0.75, 0.9] };
+  var WIDE = { peak: [1.3, 0.8], plaza: [2.4, 0.6], bridge: [2.4, 0.6], castle: [2.2, 0.8], village: [2.3, 0.75], grove: [1.9, 0.8], dome: [1.6, 0.85], arch: [1.4, 0.95] };
   var LANDMARK_HEIGHT = 2.2;                    // a landmark stands this many `size` units tall (size = landmarkSize(elev))
   // sized against the walker (eye 5.5 above the ground), not the mountains: a tower ~3–4 eyes tall. It was 9 × elevation
   // + 6, which made a castle in a tall world (elevation 2) ~53 units high — as tall as the mountains, a wall over the sky
@@ -133,6 +146,9 @@
     // map height byte -> world units. 0.32 made the land a third of the map tall and every first view a wall of slope;
     // 0.13 keeps the tallest land at about an eighth of the map's width (elevation 1)
     var elev = clamp(spec.elevation == null ? 1 : +spec.elevation, 0.3, 2), HS = 0.13 * elev;
+    // a real map tens of km across: a walker-sized castle would stand kilometres tall over the hills, so landmarks are
+    // drawn smaller (landmarkScale from the builder; 1 for invented worlds)
+    var LS = clamp(spec.landmarkScale == null ? 1 : +spec.landmarkScale, 0.3, 1);
     var fogAmt = clamp(spec.fog == null ? 0.35 : +spec.fog, 0, 1), sky = (spec.sky || ['#7fb6ff', '#dfefff']).map(hexRgb);
     var ctx = canvas.getContext('2d'), buf = document.createElement('canvas'), bctx = buf.getContext('2d');
     var Bw = 0, Bh = 0, img, px, ybuf;
@@ -171,7 +187,7 @@
       // the line from the eye to its middle), with no wall of slope just ahead. If none is in sight from the start, the
       // start moves to open land near a landmark from which one is. Before this, 7 of 8 worlds began facing none.
       if (!marks.length) return;
-      var mid = landmarkSize(elev) * LANDMARK_HEIGHT * 0.5;
+      var mid = landmarkSize(elev) * LS * LANDMARK_HEIGHT * 0.5;
       function onLand(x, z) { return x > 2 && z > 2 && x < N - 3 && z < N - 3 && H8[(z | 0) * N + (x | 0)] > WL + 4; }
       function sees(x, z, L) {
         var d = Math.hypot(L.x - x, L.z - z); if (d < 14 || d > N * 0.6) return false;
@@ -261,7 +277,7 @@
       overlay();
     }
     function drawMark(q, horizon, scaleH, far) {
-      var L = q.L, inv = scaleH / q.depth, size = landmarkSize(elev), hpx = size * LANDMARK_HEIGHT * inv, wpx = size * 1.4 * inv;
+      var L = q.L, inv = scaleH / q.depth, size = landmarkSize(elev) * LS, hpx = size * LANDMARK_HEIGHT * inv, wpx = size * 1.4 * inv;
       if (WIDE[L.kind]) { wpx *= WIDE[L.kind][0]; hpx *= WIDE[L.kind][1]; }
       var baseY = (cam.y - q.base) * inv + horizon, x0 = q.sx - wpx / 2, fog = clamp(q.depth / far, 0, 1) * fogAmt * 1.6, sc = mix(sky[1], sky[0], 0.25);
       var shape = SHAPES[L.kind], seen = false;
@@ -270,8 +286,12 @@
         var ya = baseY - span[1] * hpx, yb = baseY - span[0] * hpx, lim = ybuf[c], shade = 0.72 + 0.28 * (1 - Math.abs(u - 0.4) * 1.6);
         var r = L.rgb[0] * shade, g = L.rgb[1] * shade, b = L.rgb[2] * shade, fs = Math.min(1, fog);
         r += (sc[0] - r) * fs; g += (sc[1] - g) * fs; b += (sc[2] - b) * fs;
-        var p = pack(r, g, b);
-        for (var y = Math.max(0, ya | 0); y < Math.min(lim, yb); y++) { px[y * Bw + c] = p; seen = true; }
+        var p = pack(r, g, b), bands = BANDS[L.kind], pd = bands ? pack(r * 0.6, g * 0.6, b * 0.6) : p, jw = Math.max(1, hpx * 0.025);
+        for (var y = Math.max(0, ya | 0); y < Math.min(lim, yb); y++) {
+          var dark = false;
+          if (bands) { var f = (baseY - y) / hpx; for (var bi = 0; bi < bands.length; bi++) if (Math.abs(f - bands[bi]) * hpx < jw) { dark = true; break; } }
+          px[y * Bw + c] = dark ? pd : p; seen = true;
+        }
       }
       if (seen && q.depth < far * 0.7) visibleLabels.push({ name: L.name, x: q.sx / Bw, y: (baseY - hpx) / Bh, d: q.depth });
     }
