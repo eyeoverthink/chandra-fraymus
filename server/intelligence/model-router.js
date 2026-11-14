@@ -236,14 +236,16 @@ export function installModelRouterRoutes(app) {
     res.json(routingStats({ days }));
   });
 
-  app.get('/api/model-router/models', async (req, res) => {
-    try {
-      const models = await getAvailableModels();
-      const enriched = models.map(name => {
-        const tierInfo = getModelTier(name);
-        return { name, tier: tierInfo.tier, costFactor: tierInfo.costFactor };
-      });
-      res.json({ models: enriched });
-    } catch (e) { res.json({ models: [], error: e.message }); }
-  });
+app.get('/api/model-router/models', async (req, res, next) => {
+  try {
+    const models = await getAvailableModels();
+    const enriched = models.map(name => {
+      const tierInfo = getModelTier(name);
+      return { name, tier: tierInfo.tier, costFactor: tierInfo.costFactor };
+    });
+    res.json({ models: enriched });
+  } catch (e) {
+    next(e);
+  }
+});
 }
