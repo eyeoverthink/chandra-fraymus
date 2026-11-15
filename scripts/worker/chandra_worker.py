@@ -22,7 +22,7 @@ Workspace's claim / nonce / acknowledge protocol:
 Kinds: "stills" (SDXL-family checkpoints through a local ComfyUI; an item may name another checkpoint that is on
 disk), "i2v" (a still set in motion by Wan 2.2 TI2V 5B through the same ComfyUI, native nodes only), "mesh" (a
 picture made into a 3-D model, .glb, by Hunyuan3D 2.0 through ComfyUI's native nodes) and "video" (fraymus-video-studio through Chandra's launcher, with the spoken lines
-already recorded by the hub and sent along, so no voice leaves the hub's machine), "matte" (U^2-Net subject mask
+already recorded by the hub and sent along, so no voice leaves the hub's machine), "depth" (Depth Anything V2 Small relative depth on the CPU, from --depth-model), "matte" (U^2-Net subject mask
 on the CPU with onnxruntime, the model rembg uses, from --u2net) and "inpaint" (SDXL repaints the transparent part of
 a picture through a latent noise mask, under the card lock) — the two halves of scene → layers — and "music" (tags +
 lyrics → song.flac by ACE-Step 1.5 turbo through ComfyUI's native nodes, under the card lock).
@@ -50,8 +50,8 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.6.0"
-KINDS = ("stills", "i2v", "mesh", "video", "inpaint", "matte", "music")
+VERSION = "1.7.0"
+KINDS = ("stills", "i2v", "mesh", "video", "inpaint", "matte", "depth", "music")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,60}$")
@@ -282,6 +282,31 @@ def u2net_mask(model_path: str, image_path: str, out_path: str) -> dict:
     mask.save(out_path)
     a = np.asarray(mask, dtype=np.float32) / 255
     return {"engine": "u2net (onnxruntime, CPU)", "width": im.size[0], "height": im.size[1], "share": round(float((a > 0.5).mean()), 4), "seconds": round(time.time() - t0, 2)}
+
+
+def depth_map(model_path: str, image_path: str, out_path: str, long_side: int = 518) -> dict:
+    """Relative depth with Depth Anything V2 (ONNX) on the CPU: the long side to 518 (sides multiples of 14, the
+    model's patch), ImageNet normalisation, output = relative inverse depth (bigger = nearer), min-max to 16 bits at
+    the picture's own size. Relative only: no metres, no fixed scale."""
+    import numpy as np
+    import onnxruntime as ort
+    from PIL import Image
+    t0 = time.time()
+    im = Image.open(image_path).convert("RGB")
+    w, h = im.size
+    s = long_side / max(w, h)
+    tw, th = max(14, round(w * s / 14) * 14), max(14, round(h * s / 14) * 14)
+    x = np.asarray(im.resize((tw, th), Image.BICUBIC), dtype=np.float32) / 255.0
+    mean, std = np.array([0.485, 0.456, 0.406], np.float32), np.array([0.229, 0.224, 0.225], np.float32)
+    x = ((x - mean) / std).transpose(2, 0, 1)[None].astype(np.float32)
+    sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+    pred = np.asarray(sess.run(None, {sess.get_inputs()[0].name: x})[0], dtype=np.float32).reshape(-1, *x.shape[2:])[0]
+    lo, hi = float(pred.min()), float(pred.max())
+    pred = (pred - lo) / max(1e-6, hi - lo)
+    full = np.asarray(Image.fromarray(pred.astype(np.float32), mode="F").resize((w, h), Image.BILINEAR), dtype="<f4")
+    Image.fromarray((np.clip(full, 0, 1) * 65535).astype(np.uint16)).save(out_path)   # to look at
+    full.tofile(os.path.join(os.path.dirname(out_path), "depth.f32"))                 # to use: w*h little-endian float32, row-major
+    return {"engine": "depth-anything-v2-small (onnxruntime, CPU)", "width": w, "height": h, "inputSize": [tw, th], "seconds": round(time.time() - t0, 2)}
 
 
 HUNYUAN3D_CKPT = "hunyuan3d-dit-v2_fp16.safetensors"
@@ -519,7 +544,11 @@ class Worker:
         except Exception as e:
             matte["problems"].append(f"could not check packages: {e.__class__.__name__}")
         matte["ready"] = not matte["problems"]
-        music = {"ready": False, "problems": [], "engine": "ace-step-1.5-turbo"}
+        depth = {"ready": False, "problems": [p for p in matte["problems"] if "U^2-Net" not in p], "engine": "depth-anything-v2-small (onnxruntime, CPU)", "model": self.a.depth_model}
+        if not self.a.depth_model or not os.path.exists(self.a.depth_model):
+            depth["problems"].append(f"the depth model is not at {self.a.depth_model} (--depth-model)")
+        depth["ready"] = not depth["problems"]
+        music ={"ready": False, "problems": [], "engine": "ace-step-1.5-turbo"}
         if not self.a.comfy_dir or not os.path.exists(os.path.join(self.a.comfy_dir, "main.py")):
             music["problems"].append("ComfyUI is not installed here (--comfy-dir)")
         else:
@@ -531,7 +560,7 @@ class Worker:
             if not self.comfy_alive() and not (self.a.comfy_python and os.path.exists(self.a.comfy_python)):
                 music["problems"].append("ComfyUI is not running and --comfy-python is not set to start it")
         music["ready"] = not music["problems"]
-        self._cap = {"stills": stills, "i2v": i2v, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "music": music}
+        self._cap = {"stills": stills, "i2v": i2v, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "depth": depth, "music": music}
         self._cap_at = time.time()
         return self._cap
 
@@ -613,7 +642,7 @@ class Worker:
     def run(self, j):
         t0 = time.time()
         try:
-            {"stills": self.run_stills, "i2v": self.run_i2v, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "music": self.run_music}[j["kind"]](j)
+            {"stills": self.run_stills, "i2v": self.run_i2v, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "depth": self.run_depth, "music": self.run_music}[j["kind"]](j)
             out_dir = os.path.join(self.job_dir(j["id"]), "out")
             j["files"] = [{"name": n, "bytes": os.path.getsize(os.path.join(out_dir, n)), "sha256": sha256_file(os.path.join(out_dir, n))}
                           for n in sorted(os.listdir(out_dir)) if os.path.isfile(os.path.join(out_dir, n)) and SAFE_NAME.match(n)]
@@ -918,6 +947,14 @@ print(json.dumps([{"start": round(s.start, 1), "end": round(s.end, 1), "text": s
             raise ValueError("image.png is missing")
         j["stage"] = "finding the subject (U^2-Net)"
         j["detail"] = u2net_mask(self.a.u2net, src, os.path.join(self.job_dir(j["id"]), "out", "mask.png"))
+
+    def run_depth(self, j):
+        """image.png -> depth.png (16-bit, same size; white = near) + depth.f32 (the same values as float32). CPU only, no card lock."""
+        src = os.path.join(self.job_dir(j["id"]), "in", "image.png")
+        if not os.path.exists(src):
+            raise ValueError("image.png is missing")
+        j["stage"] = "measuring depth (Depth Anything V2)"
+        j["detail"] = depth_map(self.a.depth_model, src, os.path.join(self.job_dir(j["id"]), "out", "depth.png"))
 
     def run_inpaint(self, j):
         """image.png (alpha 0 = repaint) -> plate.png. Holds the card lock like stills."""
@@ -1228,6 +1265,7 @@ def main(argv=None):
     ap.add_argument("--ollama-url", default=os.environ.get("CHANDRA_WORKER_OLLAMA_URL", ""), help="a local Ollama to unload before painting, e.g. http://127.0.0.1:11434")
     ap.add_argument("--gpu-lock", default=os.environ.get("CHANDRA_WORKER_GPU_LOCK", ""), help="the card lock shared with other agents on this machine, e.g. D:/Models/fraymus/gpu.lock (held for every stills job)")
     ap.add_argument("--u2net", default=os.environ.get("CHANDRA_WORKER_U2NET", r"D:\Models\fraymus\rembg\models\u2net\u2net.onnx"), help="U^2-Net ONNX file for the matte kind (rembg's model; never downloaded by the worker)")
+    ap.add_argument("--depth-model", default=os.environ.get("CHANDRA_WORKER_DEPTH", r"D:\Models\depth-anything\2026-11-14-v2-small\model.onnx"), help="Depth Anything V2 Small ONNX for the depth kind (never downloaded by the worker)")
     ap.add_argument("--studio-dir", default=os.environ.get("CHANDRA_WORKER_STUDIO_DIR"))
     ap.add_argument("--studio-python", default=os.environ.get("CHANDRA_WORKER_STUDIO_PYTHON"))
     ap.add_argument("--launcher", default=None)

@@ -546,11 +546,36 @@ npm run start        # production server (serves built client)
     - **Edinburgh:** 4.8 km across, 223 m. Castle, Holyrood Palace, St Giles', Calton Hill and Greyfriars at their real places; Pentland Hills left out as too far.
     - **Picture world:** sky 35 %, filled.
     - One Skye build died once on a 20 s page-load timeout in the headless check and passed rebuilt alone.
-  - **Still not right:**
-    - Brightness is still height in a picture world: bright foliage stands as mountains.
-    - A real map's lowland colours come from the writer's palette bands, so a low shore band can be wide and odd-coloured (Skye's came out bright green on brown).
+  - **Still not right (two of these fixed the next evening; see "Ground from the ground" below):**
+    - ~~Brightness is still height in a picture world: bright foliage stands as mountains.~~
+    - ~~A real map's lowland colours come from the writer's palette bands, so a low shore band can be wide and odd-coloured (Skye's came out bright green on brown).~~
     - Ground colours are not real land cover.
     - Places with no Wikipedia coordinates (Old Town, Princes Street Gardens) cannot be landmarks on a real map.
+- **Ground from the ground (2026-11-14, late; Vaughn: "improvment").**
+  - **Real maps are coloured by their own elevation** (`colourRealGround` in `geo-terrain.js`, pure). Colours come from the measured ground; the writer's palette bands are no longer used.
+    - Sea is shaded by depth.
+    - A beach appears only where land within two cells of the sea is under 4 m and gentle.
+    - Land runs grass → moor → heath → rock by metres, with rock on slopes over about 30°.
+    - Snow lies above `snowLineM(lat)` (5,500 − 70·|lat| m, never under 900).
+    - Lighting is from the north-west at the drawn 3× relief.
+    - The result goes in `spec.data.colours`. On Skye it reads as a relief map.
+    - **Limit:** this is still not land cover. Edinburgh's city is drawn as grass.
+  - **A picture world's height comes from measured depth, not brightness** (`picture-depth.js`, pure).
+    - **Model:** Depth Anything V2 **Small** (`onnx-community/depth-anything-v2-small`, revision `4472b736…`, `onnx/model.onnx`, 99,060,839 bytes, SHA-256 `afb6a5c2…f10c`, **Apache-2.0**; the Base and Large models are non-commercial). Downloaded on Vaughn's standing permission to fraymus-home `D:\Models\depth-anything\2026-11-14-v2-small\`, with a dated README, a folder index and a row in `D:\Models\README.md`. OhGee's registry and `D:\Models` held no depth model.
+    - **Worker 1.7.0, kind `depth`:** runs on the CPU (no card, no lock) and returns `depth.png` (16-bit, for looking) plus `depth.f32` (float32, for use). The hub sends the picture at 512 px on its long side (`pictureDepth()` in world-builder). It never throws: with no worker, the world falls back to brightness and its `fixes` say why.
+    - **`depthToTerrain(rgb, depth, w, h, {size, sky})`:** each land pixel is put back where the camera saw it (60° horizontal field of view; distance = 1 / (d·(1 − 0.06) + 0.06)) and laid on a top-down grid, keeping the highest point per cell and its colour. The camera stands at the bottom middle (`start` z 0.85), so a walk begins where the picture was taken. Five corrections, each found on a real picture:
+      1. **Height above the local ground**, not above the camera: per distance band, the 5th-percentile height is the ground there. A relative depth squashes the far distance, and far ground had stood up as a wall at the back of the map.
+      2. **The far end of the depth range is dropped** (`FAR_CUT` 0.03), together with the **sky by depth** (`depthSkyMask`): reached from the top edge, within 10 % of the depth range from the farthest value. The woodblock lighthouse's sky is black and cream stripes, which the colour test missed, so its clouds had stood as jagged walls. Ground near the horizon goes with the sky; it is as far away and carries no usable distance.
+      3. **Upright things stand up** (`uprightDistances`): going up a column, ground recedes, while a tower or trunk keeps its distance. A row that recedes by less than `UPRIGHT_STEP` (0.4 %) stays at the distance of its run's base; a sudden jump nearer (over `UPRIGHT_JUMP`, 3 % in one row) starts a new thing in front. The model read the lighthouse's top 20 % nearer than its middle, one row at a time.
+      4. **Flying pixels are dropped** (`depthEdges`: a 3×3 depth spread over 0.12). At the spire and the lantern's edges, depth blends the tower with the sky behind it, and those pixels drew a tall streak from the camera to the horizon. **Limit:** something only a few pixels wide (a pole, a spire tip) is removed with them.
+      5. **Heights are filled and smoothed:** empty cells take their neighbours' height and colour by push-pull, and two 3×3 smoothing passes turn sparse far points into slopes. The height range is the 2nd–99th percentile, so a tower is clipped instead of flattening everything else.
+    - **Scale:** relief is drawn at 1× its measured height and capped at elevation 0.9 (`MAX_PICTURE_ELEVATION`). At the renderer's maximum of 2, a forest's first view was a wall. Water is set to 0.02, since a picture shows no sea unless it shows one.
+  - **Measured live** (fraymus-home's CPU, about 2–3 s per depth map):
+    - **Fox-knight forest plate:** 23 % sky left out, 16–24 % of the ground seen directly. It reads as a valley walked up from the camera, orange canopy on both sides and the path between, as in the painting.
+    - **Woodblock lighthouse:** 69 % left out as sky; the lighthouse is a compact peak near the camera. It passes, but stylised art gives odd ground: wave crests become pale hills and most of the map is fill.
+    - **Skye with real colours:** passes.
+    - Before the corrections, the fox world failed (no landmark in sight) and the lighthouse was a wall (98 % land in view).
+  - Tests: `test/walkable-world.test.js` (13). A synthetic level-camera scene checks that the tower stands mid-map in its own colour, rises over flat ground, and is found by depth alone with no colour sky. Real-ground colours are checked for sea, beach, snow line by latitude, and lowland.
   - Tests: `test/walkable-world.test.js` (11 since the geography fix: the cairn, real coordinates north up with an outlier and a missing name, stand-in elevation tiles whose coast becomes the water line, sky not high ground; and before it, names from a Skye-shaped article and the junk refused, grounding by name and kind, kinds incl. the three seen live, top-up, every shape distinct and in bounds, landmark height, summits, a real browser walk that must start with a landmark in sight); `test/offline-wiki.test.js` (+1: one-word names).
   - The full suite passed 998/998 on a quiet machine. One `agent.test.js` timing test failed once under the load of three concurrent world builds and passed 3/3 alone.
 

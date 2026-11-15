@@ -195,6 +195,55 @@ test('real elevation becomes ground whose coast is the real coast', async () => 
   assert.ok(moved[0].x > -0.06 && fixes.length === 1, 'a landmark in the sea is moved onto the nearest land');
 });
 
+test('a picture with measured depth becomes the scene it shows, seen from where the camera stood', async () => {
+  const { depthToTerrain, distanceOf } = await import('../server/media/picture-depth.js');
+  // a level camera over flat ground: rows below the horizon are ground at distance ∝ 1/(row − horizon); a tower stands
+  // in the middle distance, filling a few columns above the horizon at one depth; above that is sky
+  const w = 96, h = 64, hor = 32, rgb = Buffer.alloc(w * h * 3), depth = new Float32Array(w * h), sky = new Uint8Array(w * h);
+  // the tower at 4 of the scene's ~6.5 usable distance: ground nearer the horizon is as far as the sky and is left out with it
+  const towerZ = 4, invOf = Z => Math.min(1, Math.max(0, (1 / Z - 0.06) / 0.94));   // the inverse of distanceOf
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, tower = x >= 40 && x <= 56 && y > 12;   // wide enough that its inside survives the depth-edge filter (a 5-px tower did not)
+    if (tower && y <= hor + 4) { depth[i] = invOf(towerZ); rgb.set([200, 60, 60], i * 3); continue; }
+    if (y <= hor) { sky[i] = 1; rgb.set([120, 170, 230], i * 3); continue; }
+    depth[i] = invOf(Math.min(16, 40 / (y - hor))); rgb.set([70, 130, 60], i * 3);
+  }
+  assert.ok(Math.abs(distanceOf(invOf(towerZ)) - towerZ) < 1e-6, 'distanceOf and its inverse agree');
+  const t = depthToTerrain(rgb, depth, w, h, { size: 64, sky });
+  assert.ok(t && t.coverage > 0.05, `ground was placed (${t?.coverage})`);
+  let top = 0, at = -1;
+  for (let c = 0; c < 64 * 64; c++) if (t.heights[c] > top) { top = t.heights[c]; at = c; }
+  const tx = at % 64, tz = Math.floor(at / 64);
+  assert.ok(Math.abs(tx - 32) <= 4, `the tower stands in the middle of the map (column ${tx})`);
+  assert.ok(tz > 8 && tz < 56, `…in the middle distance, not at the camera or the far edge (row ${tz})`);
+  assert.ok(t.colours[at * 3] > 150 && t.colours[at * 3 + 1] < 110, 'its cell has the tower\'s colour, not the sky\'s or the grass\'s');
+  const ground = t.heights[60 * 64 + 10];
+  assert.ok(top > ground + 100, `the tower rises over the ground (${top} vs ${ground})`);
+  assert.ok(t.start.z > 0.5, 'the walk starts near the camera, at the bottom of the map');
+  assert.equal(depthToTerrain(rgb, depth, w, h, { size: 64, sky: new Uint8Array(w * h).fill(1) }), null, 'all sky: nothing to place');
+  // a sky not drawn blue (the woodblock's stripes): with no colour sky given, depth alone keeps it out of the ground
+  const { depthSkyMask } = await import('../server/media/picture-depth.js');
+  const deep = depthSkyMask(depth, w, h);
+  assert.ok(deep[2 * w + 10] && !deep[20 * w + 48] && !deep[60 * w + 10], 'sky by depth: the far top is sky, the tower and the near ground are not');
+  const t2 = depthToTerrain(rgb, depth, w, h, { size: 64, sky: null });
+  let top2 = 0, at2 = -1; for (let c = 0; c < 64 * 64; c++) if (t2.heights[c] > top2) { top2 = t2.heights[c]; at2 = c; }
+  assert.equal(at2, at, 'the same tower stands in the same place without the colour sky');
+});
+
+test('real ground is coloured by height, slope, coast and snow line', async () => {
+  const { colourRealGround, snowLineM } = await import('../server/media/geo-terrain.js');
+  const N = 32, elev = new Float32Array(N * N);
+  for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) elev[z * N + x] = x < 10 ? -60 + x : x < 12 ? 2 : (x - 12) * 120;   // sea, low shore, a slope to 2,280 m
+  const px = (c, x, z = 16) => [...c.subarray((z * N + x) * 3, (z * N + x) * 3 + 3)];
+  const low = colourRealGround(elev, N, { kmAcross: 30, lat: 57 }), high = colourRealGround(elev, N, { kmAcross: 30, lat: 10 });
+  const [sr, , sb] = px(low, 2); assert.ok(sb > sr + 30, 'the sea is blue');
+  const [br, bg, bb] = px(low, 10); assert.ok(br > 150 && bg > 140 && bb < br, 'low gentle land by the sea is a beach');
+  const top57 = px(low, 31), top10 = px(high, 31);
+  assert.ok(Math.min(...top57) > 200, `at 57° the 2,280 m top is above the snow line (${snowLineM(57)} m) and white`);
+  assert.ok(Math.min(...top10) < 200, `at 10° the same top (snow line ${snowLineM(10)} m) is not`);
+  const mid = px(low, 13); assert.ok(mid[1] > mid[2], 'lowland is green');
+});
+
 test('the sky of a picture is not high ground', async () => {
   const sharp = (await import('sharp')).default;
   const { worldFromPicture, skyMask } = await import('../server/media/world-builder.js');

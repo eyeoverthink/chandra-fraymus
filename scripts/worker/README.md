@@ -77,6 +77,11 @@ Useful options: `--models-dir` (weights outside ComfyUI), `--ollama-url` (unload
 - `matte` (1.5.0): `files: {"image.png"}` → `mask.png` (8-bit, same size, white = subject). U²-Net on the CPU with onnxruntime;
   needs the model file at `--u2net` (default `D:\Models\fraymus\rembg\models\u2net\u2net.onnx`, never downloaded) and onnxruntime,
   numpy and Pillow in the worker's Python. No card, so no GPU lock.
+- `depth` (1.7.0): `files: {"image.png"}` → `depth.png` (16-bit, same size, white = near, to look at) and `depth.f32`
+  (the same values as little-endian float32, width × height, row-major, to use). Depth Anything V2 Small (Apache-2.0)
+  on the CPU with onnxruntime: long side to 518 in multiples of 14, ImageNet normalisation, relative inverse depth
+  min-max scaled to 0–1 (no metres). Needs the model at `--depth-model` (default
+  `D:\Models\depth-anything\2026-11-14-v2-small\model.onnx`, never downloaded). No card, so no GPU lock.
 - `inpaint` (1.5.0): `files: {"image.png"}` (RGBA: alpha 0 = repaint; the colour under it is the hub's prefill), `spec: {prompt?, negative?,
   steps?, cfg?, denoise?, seed?}` → `plate.png`. SDXL with a latent noise mask through ComfyUI; ready whenever `stills` is. Under the GPU lock.
 - `stills` items may name `checkpoint`: used only when that file is in the checkpoints folder (health lists them), otherwise `--checkpoint`.

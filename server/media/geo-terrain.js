@@ -130,6 +130,51 @@ export function realElevationScale(maxLandM, kmAcross) {
   return +Math.min(2, Math.max(0.3, (EXAGGERATION * maxLandM / 1000 / kmAcross) / 0.13)).toFixed(2);
 }
 
+/** Snow line in metres for a latitude: ~4,700 m near the equator, ~1,300 m at 60°, never under 900 m. Pure. */
+export const snowLineM = lat => Math.max(900, 5500 - 70 * Math.abs(lat));
+
+const RAMP = [   // [metres, rgb]: lowland grass → moor → heath → bare rock
+  [0, [96, 138, 66]], [150, [112, 128, 70]], [400, [124, 112, 78]], [700, [128, 116, 104]], [1200, [136, 132, 126]]];
+const mixRgb = (a, b, t) => a.map((v, k) => v + (b[k] - v) * t);
+const rampAt = m => {
+  for (let k = 1; k < RAMP.length; k++) if (m <= RAMP[k][0]) return mixRgb(RAMP[k - 1][1], RAMP[k][1], (m - RAMP[k - 1][0]) / (RAMP[k][0] - RAMP[k - 1][0]));
+  return RAMP[RAMP.length - 1][1];
+};
+
+/**
+ * The ground's colours from the ground itself, not from a palette band: sea by depth (shallow green-blue to deep navy),
+ * a beach only where land within two cells of the sea is under 4 m and gentle, grass → moor → heath → rock by height,
+ * rock on slopes over ~30°, snow above the latitude's snow line, lit from the north-west with the relief at the
+ * drawn exaggeration. Not land cover: forest, fields and towns are not known here. Pure.
+ */
+export function colourRealGround(elev, size, { kmAcross, lat = 50, exaggeration = EXAGGERATION } = {}) {
+  const N = size, cellM = (kmAcross * 1000) / N, out = Buffer.alloc(N * N * 3), snow = snowLineM(lat);
+  const at = (x, z) => elev[Math.min(N - 1, Math.max(0, z)) * N + Math.min(N - 1, Math.max(0, x))];
+  let minSea = -1; for (const v of elev) if (v < minSea) minSea = v;
+  const sun = [-0.55, 0.62, -0.55], sl = Math.hypot(...sun);
+  for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) {
+    const i = z * N + x, m = elev[i];
+    let c;
+    if (m <= 0) {
+      c = mixRgb([70, 140, 150], [14, 38, 74], Math.min(1, Math.sqrt(m / Math.min(-1, minSea))));
+    } else {
+      const dx = (at(x + 1, z) - at(x - 1, z)) / (2 * cellM), dz = (at(x, z + 1) - at(x, z - 1)) / (2 * cellM);
+      const slope = Math.hypot(dx, dz);
+      let coast = false;
+      if (m < 4 && slope < 0.08) for (let k = -2; k <= 2 && !coast; k++) for (let q = -2; q <= 2; q++) if (at(x + q, z + k) <= 0) { coast = true; break; }
+      c = coast ? [196, 182, 140] : rampAt(m);
+      if (slope > 0.45) c = mixRgb(c, [124, 120, 116], Math.min(1, (slope - 0.45) / 0.3));
+      if (m > snow) c = mixRgb(c, [240, 242, 246], Math.min(1, (m - snow) / 250));
+      // light: the normal of the drawn (exaggerated) surface against a north-west sun
+      const nx = -dx * exaggeration, nz = -dz * exaggeration, nl = Math.hypot(nx, 1, nz);
+      const light = Math.min(1.15, Math.max(0.55, 0.62 + 0.55 * (nx * sun[0] + sun[1] + nz * sun[2]) / (nl * sl)));
+      c = c.map(v => v * light);
+    }
+    out[i * 3] = Math.round(Math.min(255, c[0])); out[i * 3 + 1] = Math.round(Math.min(255, c[1])); out[i * 3 + 2] = Math.round(Math.min(255, c[2]));
+  }
+  return out;
+}
+
 /** A landmark that fell in the sea (a coarse coast, a bridge's midpoint) moves to the nearest land within ~3 % of the map. Pure. */
 export function ontoLand(landmarks, elev, size, fixes = []) {
   const reach = Math.max(3, Math.round(size * 0.03));

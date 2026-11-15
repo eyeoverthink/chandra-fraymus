@@ -32,7 +32,9 @@ import { SITES_DIR, verifyPage, withBrowserPage, slugFor } from './page-builder.
 import { groundFacts } from './make.js';
 import { shelfFile } from './looks/convert.js';
 import { fillHole, components } from './looks/layers.js';
-import { placeGeographically, realElevation, heightsFromElevation, ontoLand, realElevationScale, landmarkScaleFor } from './geo-terrain.js';
+import { depthToTerrain } from './picture-depth.js';
+import { pickWorker, runOnWorker } from './workers.js';
+import { placeGeographically, realElevation, heightsFromElevation, ontoLand, realElevationScale, landmarkScaleFor, colourRealGround } from './geo-terrain.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
 const KIT = join(dirname(fileURLToPath(import.meta.url)), 'page-kit', 'terrain.js');
@@ -302,7 +304,17 @@ export function skyMask(rgb, w, h, { step = 60, minShare = 0.03 } = {}) {
  * The sky is not ground: it would make every bright cloud a mountain. Its heights and colours are filled in from the
  * land around it (push-pull), and its heights are kept no higher than the land's median — far away reads as low.
  */
-export async function worldFromPicture(bytes, { size = 256 } = {}) {
+export async function worldFromPicture(bytes, { size = 256, depth = null } = {}) {
+  // with a depth map the picture is rebuilt as the scene it shows (picture-depth.js); brightness is only the fallback
+  if (depth) {
+    const rgb = await sharp(bytes).rotate().flatten({ background: '#808080' }).resize(depth.w, depth.h, { fit: 'fill' }).removeAlpha().raw().toBuffer();
+    const sky = skyMask(rgb, depth.w, depth.h);
+    const t = depthToTerrain(rgb, depth.values, depth.w, depth.h, { size, sky });
+    if (t) {
+      return { size, heights: t.heights.toString('base64'), colours: t.colours.toString('base64'), summits: pictureSummits(t.heights, size),
+        skyShare: t.skyShare, fromDepth: { by: depth.by, elevation: t.elevation, start: t.start, coverage: t.coverage } };
+    }
+  }
   const base = sharp(bytes).rotate().flatten({ background: '#808080' }).resize(size, size, { fit: 'cover' });
   let colours = await base.clone().removeAlpha().raw().toBuffer();
   const grey = await base.clone().greyscale().blur(1.6).extractChannel(0).raw().toBuffer();
@@ -465,12 +477,38 @@ async function groundGeography(id, spec, facts, places, fixes) {
     const e = await realElevation(g);
     const hh = heightsFromElevation(e.elev);
     spec.landmarks = ontoLand(spec.landmarks, e.elev, e.size, fixes);
-    spec.data = { size: e.size, heights: hh.heights.toString('base64') };
+    // the ground's colours come from the ground (height, slope, coast, snow line, light), not from the writer's palette bands
+    spec.data = { size: e.size, heights: hh.heights.toString('base64'), colours: colourRealGround(e.elev, e.size, { kmAcross: e.kmAcross, lat: g.centre.lat }).toString('base64') };
     spec.water = hh.seaShare; spec.island = false; spec.elevation = realElevationScale(hh.maxLandM, e.kmAcross); spec.landmarkScale = landmarkScaleFor(e.kmAcross);
     Object.assign(spec.geo, { terrain: 'Terrain Tiles (Mapzen, AWS Open Data)', zoom: e.zoom, tiles: e.tiles, highestM: hh.maxLandM, deepestM: hh.minSeaM, kmAcross: e.kmAcross });
     fixes.push(`ground read from elevation tiles: ${e.kmAcross} km across, highest point ${hh.maxLandM} m, ${Math.round(hh.seaShare * 100)} % sea`);
   } catch (err) {
     fixes.push(`landmarks are at their real positions but the ground is invented: elevation tiles unavailable (${clip(err.message, 120)})`);
+  }
+}
+
+/**
+ * A picture's relative depth from the worker (Depth Anything V2 Small on its CPU), sent at 512 px on the long side.
+ * Never throws: with no worker or a failed job the world falls back to brightness and `note` says why.
+ */
+async function pictureDepth(id, bytes) {
+  const picked = await pickWorker('depth');
+  if (!picked.worker) return { depth: null, note: `no machine can measure depth (${picked.why})` };
+  try {
+    const png = await sharp(bytes).rotate().flatten({ background: '#808080' }).resize(512, 512, { fit: 'inside' }).png().toBuffer();
+    const { width: w, height: h } = await sharp(png).metadata();
+    const outDir = join(DATA_DIR, 'creations', id); mkdirSync(outDir, { recursive: true });
+    const r = await runOnWorker(picked.worker, { id: `${id}-depth`, kind: 'depth', spec: {}, files: { 'image.png': png }, purpose: `depth of a picture for world ${id}` },
+      { outDir, onProgress: s => setW(id, { stage: `${picked.worker.name}: ${s}` }), timeoutMs: 300_000 });
+    const f = r.outputs.find(o => o.name === 'depth.f32');
+    if (!f) throw new Error('the worker sent no depth values');
+    const raw = readFileSync(f.path);
+    if (raw.length !== w * h * 4) throw new Error(`depth has ${raw.length / 4} values for a ${w}×${h} picture`);
+    const values = new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.length));
+    return { depth: { values, w, h, by: `Depth Anything V2 Small on ${picked.worker.name}` }, note: null };
+  } catch (e) {
+    console.error('[worlds] depth:', e.message);
+    return { depth: null, note: `the depth map failed (${clip(e.message, 160)})` };
   }
 }
 
@@ -480,7 +518,16 @@ async function runWorld(id, { request, file }) {
   let dir = null;
   try {
     let data = null, picFacts = null;
-    if (file) { setW(id, { stage: 'reading the picture' }); data = await worldFromPicture(readFileSync(shelfFile(file))); }
+    let depthNote = null;
+    if (file) {
+      const bytes = readFileSync(shelfFile(file));
+      setW(id, { stage: 'measuring the picture\'s depth' });
+      const dp = await pictureDepth(id, bytes);
+      depthNote = dp.note;
+      setW(id, { stage: 'reading the picture' });
+      data = await worldFromPicture(bytes, { depth: dp.depth });
+      if (dp.depth && !data.fromDepth) depthNote = 'the depth map was measured, but too little of the picture is land to place; brightness was used as the height';
+    }
     const facts = request ? await groundFacts(placeOf(request)) : { text: null, why: 'made from a picture' };
     // the whole article: landmark names are checked against it (the Cuillin is not in Skye's opening paragraphs) and its
     // real place names are handed to the writer
@@ -489,11 +536,16 @@ async function runWorld(id, { request, file }) {
     setW(id, { facts: { source: facts.source || null, url: facts.url || null, why: facts.why, articleChars: article ? article.length : 0, places: places.slice(0, 12).map(p => p.name) } });
     const { spec, fixes, attempts } = request
       ? await writeSpec(id, request, facts, { article, places })
-      : { spec: checkWorldSpec({ name: `World from ${file}`, summary: 'A landscape read from a picture: its brightness is the height, its colours the ground.', water: 0.12, landmarks: data?.summits || [] }).spec, fixes: [], attempts: 0 };
+      : { spec: checkWorldSpec({ name: `World from ${file}`, summary: data?.fromDepth ? 'The scene in a picture, rebuilt from its measured depth: walk into it from where the camera stood.' : 'A landscape read from a picture: its brightness is the height, its colours the ground.', water: 0.12, landmarks: data?.summits || [] }).spec, fixes: [], attempts: 0 };
     if (request && facts.text && facts.coords) await groundGeography(id, spec, facts, places, fixes);
     if (data) {
-      const { summits, skyShare, ...rest } = data; spec.data = rest; spec.water = Math.min(spec.water, 0.15);
-      fixes.push(skyShare ? `sky found (${Math.round(skyShare * 100)} % of the picture) and filled in from the land around it, so clouds are not high ground` : 'no sky found in the picture (a view from above, or no sky reaching its top edge)');
+      const { summits, skyShare, fromDepth, ...rest } = data; spec.data = rest; spec.water = Math.min(spec.water, 0.15);
+      if (fromDepth) {
+        // a picture's scene has no sea unless it shows one; the camera's own place and the scene's own relief
+        Object.assign(spec, { water: 0.02, island: false, elevation: fromDepth.elevation, start: fromDepth.start });
+        fixes.push(`height from measured depth (${fromDepth.by}): each pixel placed where the camera saw it, ${Math.round(fromDepth.coverage * 100)} % of the ground seen directly, the rest filled from around it`);
+      } else fixes.push(`height from brightness: ${depthNote || 'no depth map'}`);
+      fixes.push(fromDepth ? `sky left out (${Math.round((skyShare || 0) * 100)} % of the picture: sky-coloured or as far as the depth map goes, reached from the top edge)` : skyShare ? `sky found (${Math.round(skyShare * 100)} % of the picture) and filled in from the land around it, so clouds are not high ground` : 'no sky found in the picture (a view from above, or no sky reaching its top edge)');
       // the picture's own summits fill a world from a picture that the words left short
       for (const s of summits) if (spec.landmarks.length < MIN_LANDMARKS && !spec.landmarks.some(l => l.name === s.name)) { spec.landmarks.push(s); fixes.push(`landmark "${s.name}" taken from the picture's heights`); }
     }
