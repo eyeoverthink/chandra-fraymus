@@ -389,7 +389,7 @@ export function installSubconsciousRoutes(app) {
       const patterns = getPatterns(req.params.agentId, {
         domain: req.query.domain,
         type: req.query.type,
-        limit: parseInt(req.query.limit) || 20,
+        limit: Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 20)),
       });
       res.json({ patterns });
     } catch (e) { next(e); }
