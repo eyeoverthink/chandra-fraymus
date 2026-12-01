@@ -45,7 +45,8 @@ import { installLooksRoutes } from './looks/index.js';
 import { pixelateBuffer, STYLES } from './pixel-art.js';
 import { renderFlatFilm, checkFilm } from './flat/render.js';
 import { RULES as FLAT_RULES, titleFitsSubject } from './flat/plan.js';
-import { offlineWikiSource } from './offline-wiki.js';
+import { offlineWikiSource, offlineWikiConfig } from './offline-wiki.js';
+import { kiwixHttpSource, kiwixHttpConfig } from './kiwix-http.js';
 import { CAST as FLAT_CAST } from './flat/kit.js';
 import { forgeCast, spritePixels } from './sprite-forge.js';
 import { timedCard, withOrigin, assertCardBudget } from '../intelligence/card-ledger.js';
@@ -537,10 +538,15 @@ export const onlineWikiSource = {
   },
   url: key => `https://en.wikipedia.org/?curid=${key}`,
 };
-/** Sources in the order to ask: the live API, then the offline ZIM (or the ZIM first with CREATION_GROUNDING_SOURCE=offline). */
+/**
+ * Sources in the order to ask. NOMAD's library on the tailnet first when configured (0.02–0.1 s a search, and the
+ * question never leaves the private network), then the live API, then this machine's own ZIM (8–24 s a search).
+ * CREATION_GROUNDING_SOURCE=offline: NOMAD, the ZIM, then the live API. =online: the live API first.
+ */
 export function groundingSources(env = process.env) {
-  const off = offlineWikiSource();
-  const list = env.CREATION_GROUNDING_SOURCE === 'offline' ? [off, onlineWikiSource] : [onlineWikiSource, off];
+  const nomad = kiwixHttpSource(kiwixHttpConfig(env)), off = offlineWikiSource(offlineWikiConfig(env));
+  const mode = env.CREATION_GROUNDING_SOURCE;
+  const list = mode === 'offline' ? [nomad, off, onlineWikiSource] : mode === 'online' ? [onlineWikiSource, nomad, off] : [nomad, onlineWikiSource, off];
   return list.filter(s => s.ready);
 }
 
@@ -563,7 +569,12 @@ export async function groundFacts(request, { sources = groundingSources() } = {}
       // the article must be ABOUT the subject: every word of its title is in the request ("Emu War", "Immune system"), not merely a top search hit
       // (the first search for "immune system fights virus" returned the article on HIV, and the film became a film about treatment)
       const hit = hits.find(h => titleFitsSubject(h.title, subject));
-      if (!hit) return { text: null, why: `no article whose title matches "${subject}" in ${src.name} (closest: ${hits.slice(0, 2).map(h => h.title).join(', ') || 'none'}): written from the model's memory` };
+      if (!hit) {
+        const why = `no article whose title matches "${subject}" in ${src.name} (closest: ${hits.slice(0, 2).map(h => h.title).join(', ') || 'none'})`;
+        // a snapshot (src.final === false: NOMAD's dated edition) may just be older than the subject: ask the next source
+        if (src.final === false) { unreachable.push(why); continue; }
+        return { text: null, why: `${why}: written from the model's memory` };
+      }
       const text = clip(String(await src.intro(hit.key)).replace(/\s+/g, ' ').trim(), 2200);
       if (text.length < 200) return { text: null, why: `the article "${hit.title}" had no usable opening` };
       const via = unreachable.length ? ` (${unreachable.join('; ')})` : '';

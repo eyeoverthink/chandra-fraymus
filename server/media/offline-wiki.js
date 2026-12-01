@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { kiwixHttpConfig, kiwixHttpSource, kiwixHttpInfo } from './kiwix-http.js';
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'offline-wiki.py');
 const clip = (s, n) => String(s ?? '').slice(0, n);
@@ -74,16 +75,27 @@ export async function offlineWikiInfo(cfg = offlineWikiConfig()) {
   try { return { ready: true, zim: cfg.zim, where: cfg.where, ...(await run(cfg, ['info'])) }; } catch (e) { return { ready: false, where: cfg.where, problems: [e.message] }; }
 }
 
-/** GET /api/offline-wiki (is it ready, how many articles) and GET /api/offline-wiki/lookup?q= (what grounding would get). */
+/**
+ * GET /api/offline-wiki (is each copy ready, how many articles) and GET /api/offline-wiki/lookup?q=&source=nomad|zim
+ * (what that copy returns; default NOMAD's library when it is configured, else the ZIM reader).
+ */
 export function installOfflineWikiRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
-  app.get('/api/offline-wiki', route(async (_req, res) => res.json(await offlineWikiInfo())));
+  app.get('/api/offline-wiki', route(async (_req, res) => {
+    const [zim, nomad] = await Promise.all([offlineWikiInfo(), kiwixHttpInfo()]);
+    res.json({ ...zim, nomad });
+  }));
   app.get('/api/offline-wiki/lookup', route(async (req, res) => {
     const q = clip(String(req.query.q || ''), 120).trim();
     if (!q) return res.status(400).json({ error: 'q is required' });
-    const cfg = offlineWikiConfig();
-    if (!cfg.ready) return res.status(503).json({ error: `the offline wiki is not ready: ${cfg.problems.join('; ')}` });
-    const src = offlineWikiSource(cfg), hits = await src.search(q);
-    res.json({ query: q, hits, intro: hits[0] ? clip(await src.intro(hits[0].key), 1200) : null });
+    const want = String(req.query.source || '');
+    const kcfg = kiwixHttpConfig(), zcfg = offlineWikiConfig();
+    const useNomad = want === 'nomad' || (want !== 'zim' && kcfg.ready);
+    const cfg = useNomad ? kcfg : zcfg;
+    if (!cfg.ready) return res.status(503).json({ error: `${useNomad ? "NOMAD's library" : 'the offline wiki'} is not ready: ${cfg.problems.join('; ')}` });
+    const src = useNomad ? kiwixHttpSource(kcfg) : offlineWikiSource(zcfg);
+    const t0 = Date.now(), hits = await src.search(q), searchMs = Date.now() - t0;
+    const intro = hits[0] ? clip(await src.intro(hits[0].key), 1200) : null;
+    res.json({ query: q, source: src.name, searchMs, totalMs: Date.now() - t0, hits, url: hits[0] ? src.url(hits[0].key) : null, intro });
   }));
 }
