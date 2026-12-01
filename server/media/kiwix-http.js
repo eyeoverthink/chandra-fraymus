@@ -86,15 +86,24 @@ const words = s => (String(s).match(/[A-Za-z0-9']+/g) || []).filter(w => w.lengt
 const encodePath = p => String(p).split('/').map(encodeURIComponent).join('/');
 
 /** Run fn over items with at most `n` at once, results in order. */
-async function pool(items, n, fn) {
+export async function pool(items, n, fn) {
   const out = new Array(items.length);
   let i = 0;
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); } }));
   return out;
 }
 
-export function kiwixHttpSource(cfg = kiwixHttpConfig(), { fetchImpl = fetch, resolve = lookup } = {}) {
-  let hostChecked = null, edition = null, editionAt = 0;
+const stripTags = s => decodeEntities(String(s).replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+const SAFE_SEGMENT = /^[^/\\]+$/;
+
+/**
+ * The whole library: its catalog (every book, newest edition first), title suggestions in one book, full-text search
+ * over one or several books (kiwix-serve refuses a search whose books differ in language, so callers pass books of one
+ * language), and pages. Only GET/HEAD, only to the configured host. The grounding source and the nomad.library_* fleet
+ * tools are both built on it.
+ */
+export function kiwixLibrary(cfg = kiwixHttpConfig(), { fetchImpl = fetch, resolve = lookup } = {}) {
+  let hostChecked = null, cat = null, catAt = 0;
 
   // a host NAME is resolved once: every address it gives must be private, loopback or tailnet
   async function checkHost() {
@@ -118,55 +127,94 @@ export function kiwixHttpSource(cfg = kiwixHttpConfig(), { fetchImpl = fetch, re
     return { body, url: res.url };
   }
 
-  /** The dated edition of the configured book (wikipedia_en_all → wikipedia_en_all_maxi_2026-02), newest first. */
-  async function book() {
-    if (edition && Date.now() - editionAt < BOOK_TTL_MS) return edition;
-    const { body } = await get(`/catalog/v2/entries?name=${encodeURIComponent(cfg.book)}&count=20`);
-    const entries = body.split('<entry>').slice(1).map(e => ({
-      name: (e.match(/<name>([^<]+)<\/name>/) || [])[1],
+  /** Every book: {content (dated name), name, title, language, summary, category, articles, fullText, updated}. */
+  async function catalog() {
+    if (cat && Date.now() - catAt < BOOK_TTL_MS) return cat;
+    const { body } = await get('/catalog/v2/entries?count=500');
+    const tag = (e, t) => (e.match(new RegExp(`<${t}>([^<]*)</${t}>`)) || [])[1] || '';
+    cat = body.split('<entry>').slice(1).map(e => ({
       content: (e.match(/href="\/content\/([^"/]+)"/) || [])[1],
-      updated: (e.match(/<updated>([^<]+)<\/updated>/) || [])[1] || '',
-      title: decodeEntities((e.match(/<title>([^<]+)<\/title>/) || [])[1] || ''),
-      articles: Number((e.match(/<articleCount>(\d+)<\/articleCount>/) || [])[1]) || null,
-    })).filter(e => e.content && (e.name === cfg.book || e.content === cfg.book));
-    if (!entries.length) throw new Error(`the library has no book named ${cfg.book}`);
-    entries.sort((a, b) => b.updated.localeCompare(a.updated));
-    edition = entries[0]; editionAt = Date.now();
-    return edition;
+      name: tag(e, 'name'),
+      title: decodeEntities(tag(e, 'title')),
+      language: tag(e, 'language'),
+      summary: decodeEntities(tag(e, 'summary')),
+      category: tag(e, 'category'),
+      articles: Number(tag(e, 'articleCount')) || null,
+      fullText: /_ftindex:yes/.test(tag(e, 'tags')),
+      updated: tag(e, 'updated'),
+    })).filter(e => e.content && SAFE_SEGMENT.test(e.content))
+      .sort((a, b) => b.updated.localeCompare(a.updated));
+    catAt = Date.now();
+    return cat;
   }
 
-  async function suggest(b, q) {
-    const { body } = await get(`/suggest?content=${encodeURIComponent(b.content)}&term=${encodeURIComponent(q)}&count=10`);
+  /** The newest edition of a book named by its dated name, its catalog name, or its title (case ignored); else null. */
+  async function findBook(ref) {
+    const r = String(ref || '').trim(), low = r.toLowerCase();
+    if (!r) return null;
+    const all = await catalog();
+    return all.find(e => e.content === r) || all.find(e => e.name === r) || all.find(e => e.title.toLowerCase() === low)
+      || all.find(e => e.name.toLowerCase() === low) || null;
+  }
+
+  async function edition(name) {
+    const b = await findBook(name);
+    if (!b) throw new Error(`the library has no book named ${name}`);
+    return b;
+  }
+
+  async function suggest(content, q, n = 10) {
+    const { body } = await get(`/suggest?content=${encodeURIComponent(content)}&term=${encodeURIComponent(q)}&count=${n}`);
     let list; try { list = JSON.parse(body); } catch { return []; }
-    return (Array.isArray(list) ? list : []).filter(s => s.kind === 'path' && s.path).map(s => ({ title: decodeEntities(s.value || '').trim(), key: s.path }));
+    return (Array.isArray(list) ? list : []).filter(s => s.kind === 'path' && s.path).map(s => ({ book: content, title: decodeEntities(s.value || '').trim(), key: s.path }));
   }
 
-  async function fullText(b, q, n) {
-    const { body } = await get(`/search?books.name=${encodeURIComponent(b.content)}&pattern=${encodeURIComponent(q)}&pageLength=${n}&format=xml`);
-    const prefix = `/content/${b.content}/`;
-    return [...body.matchAll(/<item>\s*<title>([^<]*)<\/title>\s*<link>([^<]*)<\/link>/g)]
-      .map(m => ({ title: decodeEntities(m[1]).trim(), link: decodeEntities(m[2]) }))
-      .filter(h => h.link.startsWith(prefix))
-      .map(h => ({ title: h.title, key: decodeURIComponent(h.link.slice(prefix.length)) }));
+  /** Full-text search over one or several books of ONE language: [{book, title, key, snippet}], kiwix-serve's ranking. */
+  async function fullText(contents, q, n) {
+    const books = [].concat(contents).filter(Boolean);
+    if (!books.length) return [];
+    const { body } = await get(`/search?${books.map(c => `books.name=${encodeURIComponent(c)}`).join('&')}&pattern=${encodeURIComponent(q)}&pageLength=${n}&format=xml`);
+    return [...body.matchAll(/<item>\s*<title>([^<]*)<\/title>\s*<link>([^<]*)<\/link>\s*(?:<description>([\s\S]*?)<\/description>)?/g)]
+      .map(m => ({ title: decodeEntities(m[1]).trim(), link: decodeEntities(m[2]), snippet: clip(stripTags(m[3] || ''), 280) }))
+      .map(h => { const p = h.link.match(/^\/content\/([^/]+)\/(.+)$/); return p && books.includes(p[1]) ? { book: p[1], title: h.title, key: decodeURIComponent(p[2]), snippet: h.snippet } : null; })
+      .filter(Boolean);
   }
 
   /** A title suggestion may be a redirect ("Immune System", "Great Emu War"): HEAD it, and name the real article. */
-  async function canonical(b, hit) {
+  async function canonical(content, hit) {
     await guard();
-    const prefix = `/content/${b.content}/`;
+    const prefix = `/content/${content}/`;
     const res = await fetchImpl(`${cfg.base}${prefix}${encodePath(hit.key)}`, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT_MS) });
     const loc = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
     if (!loc) return hit;
     const path = new URL(loc, cfg.base).pathname;
     if (!path.startsWith(prefix)) return hit;
     const key = decodeURIComponent(path.slice(prefix.length));
-    return { title: key.replace(/_/g, ' '), key };
+    return { ...hit, title: key.replace(/_/g, ' '), key };
   }
 
-  async function page(key) {
-    const b = await book();
-    return get(`/content/${b.content}/${encodePath(key)}`);
+  /** A page of a book. The key may not climb out of its book ("..", "." or empty segments are refused). */
+  async function page(content, key) {
+    if (!SAFE_SEGMENT.test(content)) throw new Error('not a book name');
+    // a trailing "/" is a real page in the web-archive books (NHS: …/paracetamol-for-adults/); "." , ".." and an empty
+    // segment anywhere else are not
+    const segs = String(key).split('/');
+    if (segs.some((s, i) => s === '.' || s === '..' || (!s && i !== segs.length - 1)) || !segs[0]) throw new Error(`not a page path: ${clip(key, 80)}`);
+    return get(`/content/${content}/${encodePath(key)}`);
   }
+
+  return { cfg, catalog, findBook, edition, suggest, fullText, canonical, page, url: (content, key) => `${cfg.base}/content/${content}/${encodePath(key)}` };
+}
+
+export function kiwixHttpSource(cfg = kiwixHttpConfig(), opts = {}) {
+  const lib = kiwixLibrary(cfg, opts);
+  let edition = null;
+  /** The dated edition of the configured book (wikipedia_en_all → wikipedia_en_all_maxi_2026-02), newest first. */
+  const book = async () => (edition = await lib.edition(cfg.book));
+  const suggest = (b, q) => lib.suggest(b.content, q);
+  const fullText = (b, q, n) => lib.fullText([b.content], q, n);
+  const canonical = (b, h) => lib.canonical(b.content, h);
+  const page = async key => lib.page((await book()).content, key);
 
   return {
     name: `Wikipedia (NOMAD library on ${cfg.host ?? 'an unset host'})`,
@@ -188,7 +236,7 @@ export function kiwixHttpSource(cfg = kiwixHttpConfig(), { fetchImpl = fetch, re
       // kept when the suggestion's own title fitted (it did, above), like the Python reader: "Hong Kong/History" leads
       // to "History of Hong Kong", whose "of" was never asked, and that is still the right article
       const keys = await pool(uniq, PARALLEL, h => canonical(b, h).catch(() => h));
-      if (keys.length) return [...new Map(keys.map(h => [h.key, h])).values()].slice(0, limit);
+      if (keys.length) return [...new Map(keys.map(h => [h.key, { title: h.title, key: h.key }])).values()].slice(0, limit);
       // 2. no title fits: the full-text vote over the phrase, its word pairs and its words (found by more → higher)
       const ft = await pool(tries, PARALLEL, q => fullText(b, q, limit * 2));
       const score = new Map(), first = new Map(), titles = new Map();
@@ -226,7 +274,7 @@ export function kiwixHttpSource(cfg = kiwixHttpConfig(), { fetchImpl = fetch, re
       });
       return found;
     },
-    url: key => `${cfg.base}/content/${edition?.content ?? cfg.book}/${encodePath(key)}`,
+    url: key => lib.url(edition?.content ?? cfg.book, key),
     async info() { const b = await book(); return { ready: true, url: cfg.base, book: b.content, title: b.title, articles: b.articles, updated: b.updated }; },
   };
 }

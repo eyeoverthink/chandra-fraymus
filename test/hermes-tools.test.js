@@ -37,6 +37,8 @@ test('htmlToMarkdown keeps structure and drops scripts, styles and navigation', 
   assert.match(markdown, /\[link\]\(https:\/\/example\.com\/x\)/);
   assert.match(markdown, /^- a$/m);
   assert.ok(!/alert|color:red|menu/.test(markdown));
+  // a code block keeps BOTH fences ("\/p" once matched "</pre" and swallowed the closing one)
+  assert.match(htmlToMarkdown('<p>a</p><pre>x = 1</pre><p>b</p>').markdown, /^a\n\n```\nx = 1\n```\n+b$/);
 });
 
 test('parseFeed reads RSS and Atom', () => {

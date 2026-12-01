@@ -87,7 +87,7 @@ export function htmlToMarkdown(html, baseUrl = '') {
   const abs = href => { try { return new URL(href, baseUrl || undefined).href; } catch (_) { return href; } };
   h = h.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, n, t) => `\n\n${'#'.repeat(+n)} ${t.replace(/<[^>]+>/g, '').trim()}\n\n`)
     .replace(/<a\b[^>]*href=["']([^"'#][^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, t) => { const txt = t.replace(/<[^>]+>/g, '').trim(); return txt ? `[${txt}](${abs(href)})` : ''; })
-    .replace(/<li[^>]*>/gi, '\n- ').replace(/<(br|\/p|\/div|\/tr|\/h\d|\/li|\/section|\/blockquote)[^>]*>/gi, '\n').replace(/<pre[^>]*>/gi, '\n```\n').replace(/<\/pre>/gi, '\n```\n')
+    .replace(/<li[^>]*>/gi, '\n- ').replace(/<(br|\/p|\/div|\/tr|\/h\d|\/li|\/section|\/blockquote)\b[^>]*>/gi, '\n') /* \b: without it "\/p" also ate </pre> and every code block lost its closing fence */.replace(/<pre[^>]*>/gi, '\n```\n').replace(/<\/pre>/gi, '\n```\n')
     .replace(/<[^>]+>/g, ' ');
   const text = decodeEntities(h).split('\n').map(l => l.replace(/[ \t\u00a0]+/g, ' ').trim()).filter((l, i, a) => l || (a[i - 1] && a[i - 1] !== '')).join('\n').replace(/\n{3,}/g, '\n\n').trim();
   return { title, markdown: text };
