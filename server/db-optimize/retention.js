@@ -50,7 +50,13 @@ const DEFAULT_POLICIES = {
   retention_runs:         { column: 'created_at', maxAgeDays: 30, format: 'epoch' },
   circuit_breaker_events: { column: 'created_at', maxAgeDays: 7,  format: 'epoch' },
   recovery_events:        { column: 'created_at', maxAgeDays: 14, format: 'epoch' },
+  // 3.57 M rows on 2026-12-01 and in no policy, though deploy-api/gateway.js declares a 30-day retention
+  gateway_requests:       { column: 'created_at', maxAgeDays: 30, format: 'epoch' },
+  // fraymus_os_requests is deliberately NOT here: its rows are the home screen's all-time privacy totals
 };
+const CHUNK = 5_000;            // rows per DELETE; the loop yields between chunks so the server keeps answering
+const CATCH_UP_DELAY_MS = 120_000;
+const STALE_AFTER_MS = 20 * 3600_000;
 
 let customOverrides = {};
 let retentionTimer = null;
@@ -81,7 +87,16 @@ export function removeRetentionOverride(table) {
   return { table, reset: true };
 }
 
-export function runRetention() {
+// Async and chunked (2026-12-01): one DELETE of ~500 k overdue rows at synchronous=FULL would freeze the event loop
+// for seconds — the same failure as the per-request INSERTs fixed that day. Each chunk is its own small statement,
+// and the loop yields to waiting requests between chunks.
+let running = false;
+export async function runRetention() {
+  if (running) return { skipped: true, reason: 'retention already running' };
+  running = true;
+  try { return await runRetentionChunked(); } finally { running = false; }
+}
+async function runRetentionChunked() {
   const start = Date.now();
   const policies = getRetentionPolicies();
   let totalDeleted = 0;
@@ -101,15 +116,18 @@ export function runRetention() {
     }
 
     try {
-      const result = db.prepare(
-        `DELETE FROM "${table}" WHERE "${policy.column}" < ?`
-      ).run(cutoffValue);
-
-      if (result.changes > 0) {
-        totalDeleted += result.changes;
+      const del = db.prepare(`DELETE FROM "${table}" WHERE rowid IN (SELECT rowid FROM "${table}" WHERE "${policy.column}" < ? LIMIT ${CHUNK})`);
+      let deleted = 0, n;
+      do {
+        n = del.run(cutoffValue).changes;
+        deleted += n;
+        if (n) await new Promise(r => setImmediate(r));
+      } while (n === CHUNK);
+      if (deleted > 0) {
+        totalDeleted += deleted;
         tablesCleaned++;
-        details.push({ table, deleted: result.changes, maxAgeDays: policy.maxAgeDays });
-        log.info('retention cleanup', { table, deleted: result.changes });
+        details.push({ table, deleted, maxAgeDays: policy.maxAgeDays });
+        log.info('retention cleanup', { table, deleted });
       }
     } catch (e) {
       details.push({ table, error: e.message });
@@ -126,15 +144,25 @@ export function runRetention() {
   return { tablesCleaned, totalDeleted, durationMs: ms, details };
 }
 
-export function startScheduledRetention(intervalMs = 86400_000) {
+// The daily timer alone never fired on a server restarted more than once a day (8 restarts on 2026-12-01; last run
+// 2026-11-25). So: a catch-up run 2 min after start when the last recorded run is older than 20 h, then daily.
+let catchUpTimer = null;
+export function lastRetentionRunAt() {
+  try { return db.prepare('SELECT MAX(created_at) t FROM retention_runs').get()?.t || 0; } catch (_) { return 0; }
+}
+export function startScheduledRetention(intervalMs = 86400_000, { catchUpDelayMs = CATCH_UP_DELAY_MS } = {}) {
   if (retentionTimer) return;
-  retentionTimer = setInterval(() => runRetention(), intervalMs);
+  const run = () => runRetention().catch(e => log.error('retention run failed', { err: e.message }));
+  retentionTimer = setInterval(run, intervalMs);
   retentionTimer.unref();
-  log.info('scheduled retention started', { intervalH: intervalMs / 3600_000 });
+  const overdue = Date.now() - lastRetentionRunAt() > STALE_AFTER_MS;
+  if (overdue) { catchUpTimer = setTimeout(run, catchUpDelayMs); catchUpTimer.unref(); }
+  log.info('scheduled retention started', { intervalH: intervalMs / 3600_000, catchUp: overdue ? `in ${Math.round(catchUpDelayMs / 1000)} s` : 'not needed' });
 }
 
 export function stopScheduledRetention() {
   if (retentionTimer) { clearInterval(retentionTimer); retentionTimer = null; }
+  if (catchUpTimer) { clearTimeout(catchUpTimer); catchUpTimer = null; }
 }
 
 export function getRetentionHistory(limit = 20) {
@@ -192,8 +220,8 @@ export function installRetentionRoutes(app) {
     res.json({ preview: getRetentionPreview() });
   }));
 
-  app.post('/api/db-optimize/retention/run', route((_req, res) => {
-    res.json(runRetention());
+  app.post('/api/db-optimize/retention/run', route(async (_req, res) => {
+    res.json(await runRetention());
   }));
 
   app.post('/api/db-optimize/retention/override', route((req, res) => {
