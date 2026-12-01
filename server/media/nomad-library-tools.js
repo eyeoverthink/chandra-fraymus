@@ -12,6 +12,13 @@
  */
 import { kiwixHttpConfig, kiwixLibrary, pool } from './kiwix-http.js';
 import { htmlToMarkdown } from '../hermes/free-tools.js';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+
+// How long finished I/O waits for the event loop in THIS process. Inside the server a search took 3.9–5.0 s against
+// 0.1–1.1 s standalone for the same query; this tells a busy server apart from a slow library.
+const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+loopDelay.enable();
+const loopStats = () => { const out = { meanMs: Math.round(loopDelay.mean / 1e6), p99Ms: Math.round(loopDelay.percentile(99) / 1e6), maxMs: Math.round(loopDelay.max / 1e6) }; loopDelay.reset(); return out; };
 
 const clip = (s, n) => String(s ?? '').slice(0, n);
 const cap = (v, d, lo, hi) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
@@ -77,7 +84,9 @@ export function createNomadLibrary(cfg = kiwixHttpConfig(), opts = {}) {
     if (!asked) return { error: 'query is required' };
     const q = contentWords(asked);
     const n = cap(limit, 8, 1, 20);
+    const tStart = Date.now();
     const all = newest(await lib.catalog());
+    const timing = { catalogMs: Date.now() - tStart };
     let scope, scopeName;
     if (book) {
       const b = await lib.findBook(book);
@@ -90,7 +99,6 @@ export function createNomadLibrary(cfg = kiwixHttpConfig(), opts = {}) {
       scope = all.filter(b => b.language === lang); scopeName = `${scope.length} books (language ${lang})`;
     }
     const indexed = scope.filter(b => b.fullText).map(b => b.content), titleOnly = scope.filter(b => !b.fullText);
-    const t0 = Date.now();
     // Full text as a vote: the content words together, then each neighbouring pair ("stop bleeding", "jumper cables").
     // All five words of "deep cut forearm stop bleeding" together find few pages, and odd ones (Bleeding time, a lab
     // test); a page found by more of the searches ranks higher, ties keep the first search's order.
@@ -106,11 +114,12 @@ export function createNomadLibrary(cfg = kiwixHttpConfig(), opts = {}) {
       }));
       return [...score.keys()].sort((a, b) => score.get(b) - score.get(a) || first.get(a) - first.get(b)).slice(0, n).map(id => hit.get(id));
     };
+    const timed = (key, p) => { const s = Date.now(); return Promise.resolve(p).then(v => { timing[key] = Date.now() - s; return v; }); };
     const [ft, sugg] = await Promise.all([
-      indexed.length ? vote() : [],
+      timed('fullTextMs', indexed.length ? vote() : []),
       // one named book is searched by title as well, so an exact title comes first even in an indexed book; words that
       // name the book itself are dropped for it ("react useEffect" → "useEffect" in React Docs, whose page is "useEffect")
-      pool(book ? scope : titleOnly, 8, b => { const bq = forBook(q, b); return lib.suggest(b.content, bq, 5).then(hs => hs.map(h => ({ ...h, q: bq }))).catch(() => []); }),
+      timed('titlesMs', pool(book ? scope : titleOnly, 8, b => { const bq = forBook(q, b); return lib.suggest(b.content, bq, 5).then(hs => hs.map(h => ({ ...h, q: bq }))).catch(() => []); })),
     ]);
     if (ft.error && !sugg.flat().length) return { error: `the library did not answer: ${clip(ft.error, 160)}` };
     const byTitle = sugg.flat().filter(h => titleMatches(h.title, h.q));
@@ -138,6 +147,7 @@ export function createNomadLibrary(cfg = kiwixHttpConfig(), opts = {}) {
     const overlap = r => { const t = new Set(words(r.title).map(w => w.slice(0, 5))); return qs.filter(w => t.has(w)).length; };
     const order = shown.slice(0, 5).map((r, i) => ({ r, i, o: overlap(r) })).sort((a, b) => b.o - a.o || a.i - b.i).map(x => x.r);
     let best = null;
+    const tBest = Date.now();
     for (const r of order.slice(0, 3)) {
       const page = await read({ path: r.path, maxChars: cap(readChars, 2500, 500, 8000) });
       if (!page.error && page.chars > 200) {
@@ -145,8 +155,10 @@ export function createNomadLibrary(cfg = kiwixHttpConfig(), opts = {}) {
         break;
       }
     }
+    timing.bestPageMs = Date.now() - tBest;
+    timing.eventLoop = loopStats(); // since the previous search (or since the server started)
     return {
-      query: asked, ...(q !== asked ? { searchedFor: q } : {}), scope: scopeName, ms: Date.now() - t0,
+      query: asked, ...(q !== asked ? { searchedFor: q } : {}), scope: scopeName, ms: Date.now() - tStart, timing,
       // Never "cite this" unconditionally: a first-aid question once got Wikipedia "Bleeding time" (a lab test done on
       // the forearm) as its best page, and the agent cited it under an answer it wrote from memory
       ...(best ? { best, instruction: `Read best.text first. Only if it actually answers the question, answer from it and name the source: ${best.cite}. If it does not answer the question, say the offline library had no direct answer, do not cite it, and look at the other results (nomad.library_read) or answer with that caveat.` } : {}), results: shown,

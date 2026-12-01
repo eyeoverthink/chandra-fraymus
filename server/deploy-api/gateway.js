@@ -21,6 +21,30 @@ try {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_gateway_requests_key ON gateway_requests(api_key)`);
 } catch (e) { console.error('[gateway] migration failed (non-fatal):', e.message); }
 
+// One INSERT per HTTP response at synchronous=FULL (~49 ms flush each on this PC) was 7.6 % of the server's CPU time
+// on 2026-12-01 and froze its event loop for every other request; rows are queued and written in one transaction
+// every 5 s (or at 500). A crash loses at most the last few seconds of request log.
+const GATEWAY_FLUSH_MS = 5_000, GATEWAY_FLUSH_AT = 500;
+let gatewayRows = [], gatewayTimer = null;
+export function flushGatewayRows() {
+  if (gatewayTimer) { clearTimeout(gatewayTimer); gatewayTimer = null; }
+  if (!gatewayRows.length) return 0;
+  const rows = gatewayRows; gatewayRows = [];
+  try {
+    const ins = db.prepare(`INSERT OR IGNORE INTO gateway_requests (id, method, path, api_key, status, duration_ms, ip, user_agent, error, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    db.transaction(list => { for (const r of list) ins.run(...r); })(rows);
+  } catch (e) { console.error('[gateway] request log not written:', e.message, rows.length); }
+  return rows.length;
+}
+function queueGatewayRow(...row) {
+  gatewayRows.push(row);
+  if (gatewayRows.length >= GATEWAY_FLUSH_AT) flushGatewayRows();
+  else if (!gatewayTimer) { gatewayTimer = setTimeout(flushGatewayRows, GATEWAY_FLUSH_MS); gatewayTimer.unref?.(); }
+}
+process.once('beforeExit', flushGatewayRows);
+process.prependListener('exit', () => { try { flushGatewayRows(); } catch (_) {} }); // before db.js closes the database
+
 export function gatewayMiddleware() {
   return (req, res, next) => {
     const requestId = randomUUID();
@@ -34,9 +58,7 @@ export function gatewayMiddleware() {
     const origEnd = res.end;
     res.end = function (...args) {
       const duration = Date.now() - start;
-      try {
-        db.prepare(`INSERT INTO gateway_requests (id, method, path, api_key, status, duration_ms, ip, user_agent, error, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      queueGatewayRow(
           requestId,
           req.method,
           req.path,
@@ -47,8 +69,7 @@ export function gatewayMiddleware() {
           (req.headers['user-agent'] || '').slice(0, 200),
           res.statusCode >= 400 ? (res.statusMessage || '').slice(0, 200) : null,
           start,
-        );
-      } catch (_) {}
+      );
       return origEnd.apply(this, args);
     };
 

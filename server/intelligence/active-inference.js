@@ -65,6 +65,8 @@ const INFERENCE_MAP = {
   mesh:            [{ motor: 'communicate', weight: 0.7 }, { motor: 'reflect', weight: 0.2 }],
   git:             [{ motor: 'reflect', weight: 0.5 }, { motor: 'selfAudit', weight: 0.3 }],
   user:            [{ motor: 'communicate', weight: 0.6 }, { motor: 'goalSeek', weight: 0.3 }],
+  // the library going away (or coming back) is a dependency changing: look at it, then plan around it
+  nomad:           [{ motor: 'selfAudit', weight: 0.5 }, { motor: 'reflect', weight: 0.3 }],
 };
 
 const MOTOR_COORDS = {

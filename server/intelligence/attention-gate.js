@@ -45,12 +45,12 @@ const BASE_EMOTION_INFLUENCE = 0.4;
 // (mesh, user), goal-seeking sharpens the market senses (commerce, youtube, web),
 // reflection sharpens awareness of the repository's own change (git).
 const MOTOR_SENSORY_MAP = {
-  reflect:      { primary: ['memory', 'consciousness', 'binary_insight', 'git'], weight: 1.0 },
+  reflect:      { primary: ['memory', 'consciousness', 'binary_insight', 'git', 'nomad'], weight: 1.0 },
   neurogenesis: { primary: ['health', 'consciousness'], weight: 0.8 },
   dream:        { primary: ['emotion', 'memory'],       weight: 0.9 },
   selfAudit:    { primary: ['consciousness', 'health', 'binary_insight', 'git'], weight: 0.7 },
   communicate:  { primary: ['bus', 'agent', 'mesh', 'user'], weight: 0.9 },
-  goalSeek:     { primary: ['goals', 'workflow', 'commerce', 'youtube', 'web'], weight: 1.0 },
+  goalSeek:     { primary: ['goals', 'workflow', 'commerce', 'youtube', 'web', 'nomad'], weight: 1.0 },
 };
 
 let motorReadingsFn = null;

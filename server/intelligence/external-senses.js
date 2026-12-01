@@ -10,6 +10,7 @@
  *   mesh      — agents online/idle on the V13 hub directory + NUDP peers heard
  *   git       — commits in the last hour and dirty files in this repository
  *   user      — the user sensorium's activity/attention/engagement
+ *   nomad     — Project NOMAD's offline library on fraymus-home answering, and agents using it (2026-12-01)
  *
  * Network and shell sources are polled on a 60 s loop into a cache (the sensory bridge
  * is synchronous and ticks every 5 s); DB-backed sources are read live each tick.
@@ -29,6 +30,7 @@ import { DEFAULT_RELAY } from '../fraymus/core/constants.js';
 import { getNode } from '../fraymus/protocol/mesh-node.js';
 import { getFmp1Status } from './fmp1-node.js';
 import { getUserSensoriumStatus } from '../awareness/user-sensorium.js';
+import { kiwixHttpConfig, kiwixLibrary } from '../media/kiwix-http.js';
 
 const execFileP = promisify(execFile);
 const now = () => Date.now();
@@ -44,6 +46,7 @@ const cache = {
   commerce: { value: 0, source: 'unpolled', detail: null, at: 0, error: null },
   mesh:     { value: 0, source: 'unpolled', detail: null, at: 0, error: null },
   git:      { value: 0, source: 'unpolled', detail: null, at: 0, error: null },
+  nomad:    { value: 0, source: 'unpolled', detail: null, at: 0, error: null },
 };
 
 function ensureTable() {
@@ -162,12 +165,55 @@ async function pollGit() {
   return { value: clamp01(commits / 3) * 0.6 + clamp01(dirty / 10) * 0.4, source: 'git', detail: { commitsLastHour: commits, dirtyFiles: dirty } };
 }
 
+// The admin of Project NOMAD (its Command Center) on the same host as its library, port 8085 unless NOMAD_ADMIN_URL says.
+export function nomadAdminUrl(env = process.env) {
+  if (env.NOMAD_ADMIN_URL) return env.NOMAD_ADMIN_URL.replace(/\/+$/, '');
+  const cfg = kiwixHttpConfig(env);
+  if (!cfg.ready) return null;
+  const u = new URL(cfg.base); u.port = '8085';
+  return u.origin;
+}
+
+/**
+ * NOMAD — the offline library on fraymus-home (2026-12-01). Half the signal is "the library answers" (its admin's
+ * /api/health and Kiwix's catalog), half is use: nomad.library_* calls agents made in 24 h. Unconfigured → 0,
+ * source 'unconfigured', so a missing library is never read as a quiet one.
+ */
+async function pollNomad() {
+  const cfg = kiwixHttpConfig();
+  if (!cfg.ready) return { value: 0, source: 'unconfigured', detail: { note: cfg.problems.join('; ') } };
+  const t0 = now();
+  let books = 0, indexed = 0, kiwixMs = null, kiwixError = null;
+  try {
+    const cat = await kiwixLibrary(cfg).catalog();
+    books = new Set(cat.map(b => b.name || b.content)).size; indexed = cat.filter(b => b.fullText).length;
+    kiwixMs = now() - t0;
+  } catch (e) { kiwixError = String(e.message).slice(0, 160); }
+  let admin = null, adminError = null;
+  const adminUrl = nomadAdminUrl();
+  if (adminUrl) {
+    try {
+      const r = await fetch(`${adminUrl}/api/health`, { signal: AbortSignal.timeout(10_000) });
+      admin = r.ok ? ((await r.json().catch(() => ({})))?.status || 'ok') : `http ${r.status}`;
+    } catch (e) { adminError = String(e.cause?.code || e.message).slice(0, 120); }
+  }
+  let calls24h = 0;
+  try { calls24h = db.prepare(`SELECT COUNT(*) as c FROM messages WHERE role = 'tool' AND name LIKE 'nomad.%' AND created_at > ?`).get(now() - DAY)?.c || 0; } catch (_) {}
+  const up = books > 0 ? 1 : 0;
+  return {
+    value: clamp01(up * 0.5 + clamp01(calls24h / 10) * 0.5),
+    source: up ? 'nomad' : 'unreachable',
+    detail: { library: cfg.base, books, indexedBooks: indexed, kiwixMs, admin, adminUrl, libraryCalls24h: calls24h, kiwixError, adminError },
+    error: kiwixError || null,
+  };
+}
+
 export async function pollExternalSenses() {
   if (polling) return { skipped: true, reason: 'poll_in_progress' };
   polling = true;
   const t0 = now();
-  const results = await Promise.allSettled([pollCommerce(), pollMesh(), pollGit()]);
-  const keys = ['commerce', 'mesh', 'git'];
+  const results = await Promise.allSettled([pollCommerce(), pollMesh(), pollGit(), pollNomad()]);
+  const keys = ['commerce', 'mesh', 'git', 'nomad'];
   results.forEach((r, i) => {
     const k = keys[i];
     if (r.status === 'fulfilled') cache[k] = { ...r.value, at: now(), error: r.value.error || null };
@@ -195,6 +241,7 @@ export function getExternalSignals() {
     commerce: cache.commerce.value,
     mesh: cache.mesh.value,
     git: cache.git.value,
+    nomad: cache.nomad.value,
     user: senseUser().value,
   };
 }
@@ -206,6 +253,7 @@ export function getExternalDetails() {
     commerce: cache.commerce,
     mesh: cache.mesh,
     git: cache.git,
+    nomad: cache.nomad,
     user: senseUser(),
   };
 }

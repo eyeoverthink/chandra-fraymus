@@ -10,7 +10,9 @@ binding, from PyPI) — no kiwix-serve, no network.
   python -I offline-wiki.py <zim> coords "A;;B"            -> JSON {"A": {"lat", "lon", "title"}, …} for titles whose
                                                               article carries coordinates
   python -I offline-wiki.py <zim> info                      -> JSON {"articles", "fulltext", "title", "date"}
-  python -I offline-wiki.py <out.zim> make <articles.json>   -> writes a small ZIM (tests): [{"path","title","html"}]
+  python -I offline-wiki.py <out.zim> make <articles.json>   -> writes a ZIM: [{"path","title","html"}] (tests), or
+                                                              {"meta": {...}, "main": path, "pages": [... also
+                                                              {"path","file","mimetype"} for files on disk]}
 
 Errors go to stderr with exit code 1; stdout is always one JSON document.
 """
@@ -66,22 +68,29 @@ def main(argv):
 
     zim, cmd = argv[1], argv[2]
     if cmd == "make":
-        from libzim.writer import Creator, Item, StringProvider, Hint
+        from libzim.writer import Creator, Item, StringProvider, FileProvider, Hint
 
         class Page(Item):
+            # {"path", "title", "html"} — an article; or {"path", "file", "mimetype"} — a file on disk (a picture
+            # beside a game page), stored as it is and not listed as an article
             def __init__(self, a): super().__init__(); self.a = a
             def get_path(self): return self.a["path"]
-            def get_title(self): return self.a["title"]
-            def get_mimetype(self): return "text/html"
-            def get_contentprovider(self): return StringProvider(self.a["html"])
-            def get_hints(self): return {Hint.FRONT_ARTICLE: True}
+            def get_title(self): return self.a.get("title", "")
+            def get_mimetype(self): return self.a.get("mimetype", "text/html")
+            def get_contentprovider(self): return FileProvider(self.a["file"]) if "file" in self.a else StringProvider(self.a["html"])
+            def get_hints(self): return {Hint.FRONT_ARTICLE: "html" in self.a and self.a.get("front", True)}
 
         with open(argv[3], encoding="utf-8") as f:
-            pages = json.load(f)
-        with Creator(zim).config_indexing(True, "eng") as c:
-            c.set_mainpath(pages[0]["path"])
-            for k, v in (("Title", "Chandra test wiki"), ("Language", "eng"), ("Date", "2026-11-14"), ("Creator", "Chandra"), ("Publisher", "Chandra"), ("Description", "test")):
-                c.add_metadata(k, v)
+            doc = json.load(f)
+        # a plain list (the tests' form) or {"meta": {...}, "main": path, "pages": [...]}
+        pages = doc if isinstance(doc, list) else doc["pages"]
+        meta = {"Title": "Chandra test wiki", "Language": "eng", "Date": "2026-11-14", "Creator": "Chandra", "Publisher": "Chandra", "Description": "test"}
+        if isinstance(doc, dict):
+            meta.update(doc.get("meta", {}))
+        with Creator(zim).config_indexing(True, meta.get("Language", "eng")) as c:
+            c.set_mainpath(doc.get("main", pages[0]["path"]) if isinstance(doc, dict) else pages[0]["path"])
+            for k, v in meta.items():
+                c.add_metadata(k, v if isinstance(v, (bytes, str)) else str(v))
             for p in pages:
                 c.add_item(Page(p))
         out({"made": len(pages)})

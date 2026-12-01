@@ -47,6 +47,32 @@ function percentile(sorted, p) {
   return sorted[idx];
 }
 
+// Rows are written in batches, not one per response. With the store at synchronous=FULL one INSERT costs ~49 ms on
+// this PC's disk (a flush), 200 in one transaction ~58 ms in all: at ~113 requests a minute the per-response insert
+// froze the event loop ~5 s a minute, and every other request — NOMAD library searches included (3.9–5.0 s in the
+// server vs 0.1–1.1 s standalone, 2026-12-01) — waited behind it. A crash loses at most the last FLUSH_MS of rows.
+const FLUSH_MS = 5_000, FLUSH_AT = 500;
+let pending = [], flushTimer = null;
+export function flushProfiles() {
+  if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+  if (!pending.length) return 0;
+  const rows = pending; pending = [];
+  try {
+    const ins = db.prepare('INSERT INTO request_profiles (method, path, status, duration_ms, created_at) VALUES (?, ?, ?, ?, ?)');
+    db.transaction(list => { for (const r of list) ins.run(...r); })(rows);
+  } catch (e) { log.error('request profiles not written', { err: e.message, rows: rows.length }); }
+  return rows.length;
+}
+function queueProfile(...row) {
+  pending.push(row);
+  if (pending.length >= FLUSH_AT) flushProfiles();
+  else if (!flushTimer) { flushTimer = setTimeout(flushProfiles, FLUSH_MS); flushTimer.unref?.(); }
+}
+process.once('beforeExit', flushProfiles);
+// db.js closes the database in a prepended 'exit' listener; this module loads after it, so prepending here runs the
+// (synchronous) flush first, while the database is still open — also on SIGINT/SIGTERM, which never emit beforeExit
+process.prependListener('exit', () => { try { flushProfiles(); } catch (_) {} });
+
 export function requestProfiler() {
   return (req, res, next) => {
     const start = process.hrtime.bigint();
@@ -58,11 +84,7 @@ export function requestProfiler() {
       const key = `${req.method} ${normalized}`;
 
       updateStats(key, ms);
-
-      try {
-        db.prepare('INSERT INTO request_profiles (method, path, status, duration_ms, created_at) VALUES (?, ?, ?, ?, ?)')
-          .run(req.method, normalized, res.statusCode, Math.round(ms * 100) / 100, Date.now());
-      } catch (_) {}
+      queueProfile(req.method, normalized, res.statusCode, Math.round(ms * 100) / 100, Date.now());
 
       if (ms >= SLOW_THRESHOLD_MS) {
         log.warn('slow request', { method: req.method, path: req.path, status: res.statusCode, duration: Math.round(ms) });

@@ -31,6 +31,8 @@ export const SENSORY_REGIONS = {
   commerce:      { tx: 11, ty: 7,  sigma: 1.5, label: 'Commerce (Shopify orders)', external: true },
   mesh:          { tx: 11, ty: 10, sigma: 1.5, label: 'Mesh peers (hub + NUDP)',  external: true },
   git:           { tx: 11, ty: 13, sigma: 1.5, label: 'Repository activity',     external: true },
+  // Project NOMAD's offline library (2026-12-01) — row 13 beside the user channel, away from the motor rows
+  nomad:         { tx: 13, ty: 3,  sigma: 1.5, label: 'Offline library (NOMAD)', external: true },
   // The user sensorium already injects at column 15; this channel carries the signal
   // into working memory / prediction / inference without a second injection.
   user:          { tx: 13, ty: 8,  sigma: 1.5, label: 'User presence',           external: true, inject: false },

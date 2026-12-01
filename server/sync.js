@@ -40,12 +40,13 @@ export async function syncTailscale() {
   const result = await runHostCommand(TAILSCALE_BIN, ['status', '--json']);
   if (!result.ok) return;
   let peers; try { peers = Object.values(JSON.parse(result.out).Peer || {}); } catch { return; }
-  for (const peer of peers) {
+  // one transaction, one disk flush: at synchronous=FULL each separate upsert cost ~49 ms of frozen event loop
+  db.transaction(() => { for (const peer of peers) {
     const name = peer.HostName || peer.DNSName?.replace(/\.$/, '') || peer.ID;
     if (!name) continue;
     upsertAgent.run({ id: `ts-${peer.ID || name}`, name, role: `tailnet peer · ${peer.OS || 'unknown'}`,
       host: peer.TailscaleIPs?.[0] || name, status: peer.Online ? 'online' : 'offline', last_seen: Date.now() });
-  }
+  } })();
 }
 export async function syncNode() {
   const result = await runHostCommand(process.env.OPENCLAW_BIN || 'openclaw', ['node', 'status']);
@@ -69,6 +70,8 @@ export async function syncOllama() {
     if (!tagsResponse.ok) throw new Error(`Ollama ${tagsResponse.status}`);
     const tags = await tagsResponse.json(), resident = residentResponse.ok ? await residentResponse.json() : { models: [] };
     const loaded = new Set((resident.models || []).map(model => model.name));
+    // 41 models upserted one by one = ~2 s of frozen event loop per sync (one ~49 ms flush each); one transaction now
+    db.transaction(() => {
     for (const model of tags.models || []) {
       try { assertLocalModel(model.name, model); } catch { continue; }
       upsertAgent.run({ id: model.name, name: model.name, role: 'ollama model', host: OLLAMA_URL,
@@ -76,10 +79,11 @@ export async function syncOllama() {
     }
     putMemory.run('ollama.loaded', JSON.stringify([...loaded]), Date.now());
     putMemory.run('ollama.health', JSON.stringify({ ok: true, endpoint: OLLAMA_URL, observedAt: Date.now() }), Date.now());
+    })();
   } catch (error) {
-    for (const row of db.prepare("SELECT id FROM agents WHERE role='ollama model'").all()) {
+    db.transaction(() => { for (const row of db.prepare("SELECT id FROM agents WHERE role='ollama model'").all()) {
       if (!busyModels.has(row.id)) db.prepare("UPDATE agents SET status='offline' WHERE id=?").run(row.id);
-    }
+    } })();
     putMemory.run('ollama.health', JSON.stringify({ ok: false, endpoint: OLLAMA_URL, error: error.message }), Date.now());
   }
 }
