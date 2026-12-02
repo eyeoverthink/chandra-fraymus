@@ -36,6 +36,7 @@ import { installGameRoutes } from './media/game-builder.js';
 import { installMusicRoutes } from './media/music.js';
 import { installOfflineWikiRoutes } from './media/offline-wiki.js';
 import { installNomadBridgeRoutes } from './media/nomad-bridge.js';
+import { installKolibriRoutes } from './media/kolibri-lessons.js';
 import { installEpisodeRoutes } from './media/episode-builder.js';
 import { installCardLedgerRoutes, backfillCardLedger, pruneCardLedger, withOrigin } from './intelligence/card-ledger.js';
 import { installFleetRoutes } from './fleet/routes.js';
@@ -507,6 +508,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installWorldRoutes(app);         // walkable worlds: a place or a picture as a page you can walk through (world-builder.js)
   installGameRoutes(app);          // platform games: words or a picture as a winnable, played-through game page (game-builder.js)
   installMusicRoutes(app);         // music: words become a song or an instrumental on our own card, measured and mastered (music.js)
+  installKolibriRoutes(app); // NOMAD's Kolibri lessons → explainer films (kolibri-lessons.js)
   installNomadBridgeRoutes(app); // Phase 3: NOMAD's assistant through Chandra, grounded in NOMAD's library (nomad-bridge.js)
   installOfflineWikiRoutes(app);   // offline Wikipedia (a Kiwix ZIM read through libzim) behind fact grounding (offline-wiki.js)
   installEpisodeRoutes(app);       // episodes: a premise as a multi-act film, each act made and checked by Make (episode-builder.js)

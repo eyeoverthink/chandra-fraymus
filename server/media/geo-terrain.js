@@ -145,9 +145,12 @@ const rampAt = m => {
  * The ground's colours from the ground itself, not from a palette band: sea by depth (shallow green-blue to deep navy),
  * a beach only where land within two cells of the sea is under 4 m and gentle, grass → moor → heath → rock by height,
  * rock on slopes over ~30°, snow above the latitude's snow line, lit from the north-west with the relief at the
- * drawn exaggeration. Not land cover: forest, fields and towns are not known here. Pure.
+ * drawn exaggeration. With `cover` (map-ground.js classes on the same grid) forest, fields, town and lochs come from
+ * NOMAD's maps; without it land cover is not known. Pure.
  */
-export function colourRealGround(elev, size, { kmAcross, lat = 50, exaggeration = EXAGGERATION } = {}) {
+// land cover classes from NOMAD's maps (map-ground.js COVER): base colours that replace the height ramp on land
+const COVER_RGB = { 1: [52, 88, 46], 2: [104, 148, 70], 3: [156, 152, 92], 4: [118, 114, 72], 5: [150, 145, 138], 6: [206, 190, 146], 7: [138, 132, 124], 8: [92, 118, 98], 9: [236, 240, 246], 10: [60, 108, 148] };
+export function colourRealGround(elev, size, { kmAcross, lat = 50, exaggeration = EXAGGERATION, cover = null } = {}) {
   const N = size, cellM = (kmAcross * 1000) / N, out = Buffer.alloc(N * N * 3), snow = snowLineM(lat);
   const at = (x, z) => elev[Math.min(N - 1, Math.max(0, z)) * N + Math.min(N - 1, Math.max(0, x))];
   let minSea = -1; for (const v of elev) if (v < minSea) minSea = v;
@@ -162,7 +165,10 @@ export function colourRealGround(elev, size, { kmAcross, lat = 50, exaggeration 
       const slope = Math.hypot(dx, dz);
       let coast = false;
       if (m < 4 && slope < 0.08) for (let k = -2; k <= 2 && !coast; k++) for (let q = -2; q <= 2; q++) if (at(x + q, z + k) <= 0) { coast = true; break; }
-      c = coast ? [196, 182, 140] : rampAt(m);
+      const cls = cover ? cover[i] : 0;
+      // what the map says the ground is (forest, town, fields, a loch) wins over the height ramp; the coast band stays
+      c = coast ? [196, 182, 140] : cls && COVER_RGB[cls] ? (cls === 10 ? COVER_RGB[cls] : mixRgb(rampAt(m), COVER_RGB[cls], 0.8)) : rampAt(m);
+      if (cls === 10) { out[i * 3] = c[0]; out[i * 3 + 1] = c[1]; out[i * 3 + 2] = c[2]; continue; }   // inland water: flat, unlit
       if (slope > 0.45) c = mixRgb(c, [124, 120, 116], Math.min(1, (slope - 0.45) / 0.3));
       if (m > snow) c = mixRgb(c, [240, 242, 246], Math.min(1, (m - snow) / 250));
       // light: the normal of the drawn (exaggerated) surface against a north-west sun

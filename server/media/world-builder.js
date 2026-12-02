@@ -35,6 +35,7 @@ import { fillHole, components } from './looks/layers.js';
 import { depthToTerrain } from './picture-depth.js';
 import { pickWorker, runOnWorker } from './workers.js';
 import { placeGeographically, realElevation, heightsFromElevation, ontoLand, realElevationScale, landmarkScaleFor, colourRealGround } from './geo-terrain.js';
+import { mapGround, matchMapName } from './map-ground.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
 const KIT = join(dirname(fileURLToPath(import.meta.url)), 'page-kit', 'terrain.js');
@@ -466,6 +467,28 @@ async function groundGeography(id, spec, facts, places, fixes) {
     lms.push({ name: p.name, kind, x: 0, z: 0, color: KIND_COLOUR[kind] || '#f4a261' });
     fixes.push(`landmark "${p.name}" added from the article with its real coordinates, drawn as ${kind}`);
   }
+  // NOMAD's offline maps give coordinates to places Wikipedia has none for (a neighbourhood, a park): read the names
+  // in the area the landmarks found so far cover, and place any landmark the map names
+  const around = placeGeographically(lms, coords, centre) || (centre ? { centre, halfKm: 4 } : null);
+  if (around) {
+    const named = await mapGround({ centre: around.centre, halfKm: around.halfKm * 1.3 }, { namesOnly: true });
+    if (named.ok) {
+      const want = [...spec.landmarks.filter(l => !coords[l.name]), ...spare.filter(p => !coords[p.name])];
+      const taken = new Set();   // one map place stands for one landmark ("Giles Cathedral" and "St Giles' Cathedral" are one)
+      for (const w of want) {
+        if (lms.length >= MAX_LANDMARKS && !spec.landmarks.includes(w)) break;
+        const m = matchMapName(w.name, named.names, { placeWords: [facts.title, ...(String(facts.title).split(',')).slice(1)] });
+        if (!m || taken.has(m.name)) continue;
+        taken.add(m.name);
+        coords[w.name] = { lat: m.lat, lon: m.lon };
+        if (!lms.some(l => l.name === w.name)) {
+          if (spec.landmarks.includes(w)) lms.push(w);
+          else { const kind = kindFor(`${w.name} ${w.kindHint || ''}`, null); lms.push({ name: w.name, kind, x: 0, z: 0, color: KIND_COLOUR[kind] || '#f4a261' }); }
+        }
+        fixes.push(`landmark "${w.name}" placed from NOMAD's offline map ("${m.name}", ${m.kind}), which Wikipedia had no coordinates for`);
+      }
+    } else fixes.push(`offline map names not used: ${named.note}`);
+  }
   const g = placeGeographically(lms, coords, centre);
   if (!g) { fixes.push(`positions not geographic: fewer than two landmarks have coordinates in ${facts.source}`); return; }
   for (const n of spec.landmarks.filter(l => !coords[l.name]).map(l => l.name)) fixes.push(`landmark "${n}" left out: no coordinates in the article to place it by`);
@@ -478,7 +501,14 @@ async function groundGeography(id, spec, facts, places, fixes) {
     const hh = heightsFromElevation(e.elev);
     spec.landmarks = ontoLand(spec.landmarks, e.elev, e.size, fixes);
     // the ground's colours come from the ground (height, slope, coast, snow line, light), not from the writer's palette bands
-    spec.data = { size: e.size, heights: hh.heights.toString('base64'), colours: colourRealGround(e.elev, e.size, { kmAcross: e.kmAcross, lat: g.centre.lat }).toString('base64') };
+    setW(id, { stage: 'reading the offline map' });
+    const map = await mapGround(g, { size: e.size });
+    spec.data = { size: e.size, heights: hh.heights.toString('base64'), colours: colourRealGround(e.elev, e.size, { kmAcross: e.kmAcross, lat: g.centre.lat, cover: map.ok ? map.cover : null }).toString('base64') };
+    if (map.ok) {
+      spec.geo.map = { source: `NOMAD offline map ${map.archive} (Protomaps © OpenStreetMap)`, zoom: map.zoom, tiles: map.tiles, coveredShare: map.coveredShare, cover: map.counts };
+      const top = Object.entries(map.counts).sort((x, y) => y[1] - x[1]).slice(0, 4).map(([k, n]) => `${k} ${Math.round(100 * n / (e.size * e.size))} %`).join(', ');
+      fixes.push(`ground coloured by land cover from NOMAD's offline map (${map.archive}, zoom ${map.zoom}, ${map.tiles} tiles): ${top}`);
+    } else fixes.push(`ground coloured by height only: ${map.note}`);
     spec.water = hh.seaShare; spec.island = false; spec.elevation = realElevationScale(hh.maxLandM, e.kmAcross); spec.landmarkScale = landmarkScaleFor(e.kmAcross);
     Object.assign(spec.geo, { terrain: 'Terrain Tiles (Mapzen, AWS Open Data)', zoom: e.zoom, tiles: e.tiles, highestM: hh.maxLandM, deepestM: hh.minSeaM, kmAcross: e.kmAcross });
     fixes.push(`ground read from elevation tiles: ${e.kmAcross} km across, highest point ${hh.maxLandM} m, ${Math.round(hh.seaShare * 100)} % sea`);
@@ -553,7 +583,7 @@ async function runWorld(id, { request, file }) {
     const slug = slugFor(spec.name, id.slice(6));
     dir = join(SITES_DIR, slug);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'index.html'), worldPage(spec, { credit: [facts.source ? `Facts: ${facts.source}` : '', spec.geo?.terrain ? `Elevation: ${spec.geo.terrain}` : ''].filter(Boolean).join(' · ') }), 'utf8');
+    writeFileSync(join(dir, 'index.html'), worldPage(spec, { credit: [facts.source ? `Facts: ${facts.source}` : '', spec.geo?.terrain ? `Elevation: ${spec.geo.terrain}` : '', spec.geo?.map ? 'Land cover and places: Protomaps © OpenStreetMap contributors (NOMAD offline map)' : ''].filter(Boolean).join(' · ') }), 'utf8');
     const url = `http://127.0.0.1:${PORT}/sites/${slug}/`;
     setW(id, { stage: 'opening it in a browser' });
     const seen = await verifyPage(url, { motionExpected: true });

@@ -799,6 +799,44 @@ npm run start        # production server (serves built client)
   - A concurrent NOMAD chat and Chandra agent run on fraymus-home's single Ollama: both completed, and qwen3:14b stayed 100 % on the GPU.
 - **Not verified live:** a film or world built end to end through NOMAD grounding (the lookup they make is the one measured); NOMAD's chat page in a browser (its chat API was used).
 
+### NOMAD lessons → films, NOMAD maps → worlds (server/media/kolibri-lessons.js, pmtiles-reader.js, map-ground.js) — 2026-12-01
+- **Why:** these were the two "Later" ideas in the NOMAD handoff. Vaughn: "both, in order". Report: `F:/Claude-Work/chandra-nomad-integration/REPORT-phase5-lessons-and-maps.md`.
+- **Kolibri content.** NOMAD's Kolibri (`nomad_kolibri_2`, 0.19.4, `http://fraymus-home:8310`) had no channels.
+  - Imported the **metadata only** of Khan Academy English – US (`c9d7f950ab6b5a1199e3d6c10d7f0103`): `docker exec nomad_kolibri_2 kolibri manage importchannel network <id>`, 120 MB. The full channel with videos is 67.8 GB.
+  - Kolibri's content API hides nodes with no files on the device; **`no_available_filtering=true` shows the whole outline, with no login**.
+- **`kolibri-lessons.js`:**
+  - `kolibriLessons(cfg).search` returns lessons (topics), ranked by title words matching the query, then by depth. Kolibri also returns the units above a hit.
+  - `lesson(id)` returns the summary plus its videos' and articles' descriptions; practice-set boilerplate is skipped and a unit is read one level deeper.
+  - `lessonFacts` builds FACTS from the lesson's own words only.
+  - `filmLesson` refuses a lesson with under 160 characters of description (`lesson_too_thin`).
+  - Tools: `kolibri.lesson_search`, `kolibri.lesson_read`, `kolibri.lesson_film` (`ownsReply`; takes `topic` or `id`).
+  - **Seen live:** asked in plain words to "find the lesson … and make a 30 second explainer film of it", concierge (qwen3:14b) searched, read, then **summarised the lesson and stopped**; the film tool was never called. Two fixes:
+    - `kolibri.lesson_film` takes `topic` and films the best match in one call;
+    - `lesson_read` returns `next: "To make a film of this lesson, call kolibri.lesson_film with id …"`.
+    - On the rerun the agent went search → read → film and started the job.
+  - **Second live fault:** asked for "a 30 second film", the agent passed `seconds: 60`, copying "(default 60)" from the parameter description; the film came out at 55 s. The parameter now reads "the length the user asked for … leave it out if they named none", and the reply states the length. Rerun: one call, `{topic: "the water cycle", seconds: 30}`. **Do not put a default value in a tool parameter description; small models copy it.**
+  - **Rule for chains of tools:** give the final tool the user's words, so a small model does not have to carry an id across three steps. Routes: `GET /api/kolibri`, `/api/kolibri/search?q=`, `/api/kolibri/lessons/:id`, `POST /api/kolibri/lessons/:id/film`.
+  - Env `KOLIBRI_URL`; private hosts only, GET only.
+- **Make takes supplied facts:** `createFromRequest({facts: {text, source, url}})`, flat and stick looks only (`facts_need_vector_look`). It replaces the Wikipedia lookup in `makeFlat` (`plan.suppliedFacts`), and the lineage names the source.
+- **Measured:** "The water cycle" → 42.0 s of the 45 asked for, 11/11 film checks, 3.6 min. Every narrated process is in the lesson; one line goes beyond it ("rivers reach the ocean"). Films are drafts until read.
+- **Maps were already there.** NOMAD serves Protomaps extracts itself (`/api/maps/*`, files at `http://fraymus-home:8085/pmtiles/<file>` with byte ranges); there is no separate container.
+  - 13 western US states (~5 GB, 2026-11-27) were present.
+  - Added the UK: `POST /api/maps/extract-preflight {countries:["GB"], maxzoom}` estimated 0.3 GB at zoom 12 and 2.6 GB at zoom 15. `POST /api/maps/extract` produced `gb_20261201_z15.pmtiles`, 2,595,660,310 bytes, in about a minute.
+- **`pmtiles-reader.js`** (no dependencies): PMTiles v3 header, varint directories, Hilbert tile ids, gzip, and the MVT protobuf decoder. It reads by HTTP byte ranges with a per-archive cache and never fetches whole files.
+- **`map-ground.js`:**
+  - `listArchives` reads the archive bounds from each header; `archiveFor` picks the smallest detailed archive holding the point.
+  - `detailZoom` picks a zoom where the map is a few tiles wide (≤ 25 tiles).
+  - `mapGround(frame)` paints z≤7 `landcover` → `landuse` → `water` onto the world grid (10 classes, `COVER`) and collects named `places`/`pois`.
+  - `matchMapName`: exact; or the map name adds words ("Princes Street Gardens" ⇐ "West Princes Street Gardens"); or the landmark adds only the place's own words. **An organisation is not a neighbourhood:** "Edinburgh Old Town Renewal" no longer matches "Old Town" (seen live).
+  - It never throws. Env `NOMAD_MAPS_URL` (default: NOMAD_ADMIN_URL, else the Kiwix host on port 8085).
+- **Worlds:**
+  - `groundGeography` places landmarks Wikipedia has no coordinates for by their map names; one map place stands for one landmark.
+  - `colourRealGround(…, {cover})` mixes the class colour 80 % into the height colour; inland water is flat blue; the coast band, steep rock and snow keep their rules.
+  - `spec.geo.map` records archive, zoom, tiles, cover counts; the page credits "Protomaps © OpenStreetMap contributors" (**required by the OSM licence: keep it**).
+- **Measured:** Edinburgh, zoom 14, 17 tiles, 1.0 s, 99 % classified (town 39 %, grass/parks 54 %, wood 3 %). Old Town and St Giles' were placed from the map. The world built in 64 s and its walk check passed with all 6 landmarks in sight. Skye, zoom 9, 0.6 s; at that scale the map names only towns.
+- Tests: `test/kolibri-lessons.test.js` (4), `test/map-ground.test.js` (8: tile ids per spec, a directory round trip, range reads, MVT from bytes, even-odd fill, name matching incl. the organisation case, archive/zoom choice, colours by class).
+- **Not done:** US worlds have the maps but were not built and checked; there are no buildings or roads in worlds; the Kolibri lessons' own videos are not on the device (Kolibri users see "not available" until content is imported).
+
 ### Memory search — agents recall by meaning, and the gain is a number (server/intelligence/memory-*.js) — 2026-11-11
 - **Why:** the first mechanism absorbed from gbrain (see the ranked list under the flat look). `recallMemories` was `key LIKE '%query%' OR value LIKE '%query%'`: a question in a sentence matched nothing. And `buildPromptContext(agentId, taskText)` **ignored its second argument** — every agent prompt carried its ten newest memories whatever the task was (the caller did not even pass the task).
 - **`memory-rank.js` (pure):** `ftsQuery` (every word quoted, so nothing typed is query syntax; all words, then any word), `rrfFuse` (k = 60), `fuse` = 0.7 · normalised RRF + 0.3 · cosine with near-duplicates dropped (word-set Jaccard > 0.85), and the measures: `precisionAt`, `recallAt`, `reciprocalRank`, `ndcgAt`, `hitAt`, `summarise`, and a seeded paired sign-flip test `signFlipP`.
