@@ -180,6 +180,8 @@ export function mapsConfig(env = process.env) {
 }
 
 const archives = new Map();
+/** The shared reader for a listed archive (same cache as mapGround). */
+export const archiveAt = url => archives.get(url) || null;
 let listing = null, listingAt = 0, hostChecked = null;
 async function guard(cfg, resolve) {
   if (classifyHost(cfg.host) !== 'public') return;
@@ -242,7 +244,7 @@ export async function mapGround({ centre, halfKm }, { size = 256, cfg = mapsConf
     const a = archives.get(arc.url);
     // names come from two small layers, so they are read closer in (Bell Rock is on the Arizona map from z12, not z11)
     const z = namesOnly ? detailZoom(frame, arc.maxZoom, { maxTiles: NAME_TILES, widthTiles: 16 }) : detailZoom(frame, arc.maxZoom), zBase = Math.min(7, z, arc.maxZoom);
-    const cover = new Uint8Array(size * size), names = new Map(), designations = new Set();
+    const cover = new Uint8Array(size * size), names = new Map(), designations = new Set(), roadNames = new Map();
     const layersAt = async (zz, only) => {
       const r = tileRange(frame, zz), out = [];
       for (let ty = r.y0; ty <= r.y1; ty++) for (let tx = r.x0; tx <= r.x1; tx++) {
@@ -294,8 +296,18 @@ export async function mapGround({ centre, halfKm }, { size = 256, cfg = mapsConf
         for (const f of L.features) {
           if (f.type !== 'line') continue;
           const cls = roadClass(f.props.kind);
-          if (!cls || cellM > ROAD_MAX_CELL_M[cls]) continue;
-          for (const line of toRings(f, L.extent, t.tx, t.ty, z)) strokeLine(roads, size, line, cls, ROAD_WIDTH_M[cls] / cellM);
+          if (!cls) continue;
+          const lines = toRings(f, L.extent, t.tx, t.ty, z);
+          // a tile reaches past the map's edge: a road is named only if it passes through the map itself
+          const rn = f.props['name:en'] || f.props.name;
+          if (rn && cls !== ROAD.PATH) {
+            let d = Infinity;
+            for (const l of lines) for (const [i, j] of l) if (i >= 0 && j >= 0 && i < size && j < size) d = Math.min(d, Math.hypot(i - size / 2, j - size / 2));
+            const prev = roadNames.get(String(rn));
+            if (d < Infinity && (!prev || d < prev.d)) roadNames.set(String(rn), { cls: Math.min(prev?.cls || 9, cls), d });
+          }
+          if (cellM > ROAD_MAX_CELL_M[cls]) continue;
+          for (const line of lines) strokeLine(roads, size, line, cls, ROAD_WIDTH_M[cls] / cellM);
         }
       }
       // buildings: complete only at z15; read only for small maps, where a building is at least about a grid cell
@@ -341,6 +353,8 @@ export async function mapGround({ centre, halfKm }, { size = 256, cfg = mapsConf
       names: [...names.values()].sort((x, y) => x.rank - y.rank).slice(0, 400),
       archive: arc.name, zoom: z, baseZoom: zBase, tiles: tilesRead, note: null,
       skippedDesignations: [...designations].slice(0, 8),
+      // nearest the centre first (a tile's order would list the north first and cut the middle off at 40)
+      roadNames: [...roadNames].sort((x, y) => x[1].d - y[1].d).slice(0, 40).map(([name, v]) => ({ name, kind: v.cls === ROAD.MAJOR ? 'major' : v.cls === ROAD.RAIL ? 'rail' : 'minor', km: +(v.d * cellM / 1000).toFixed(2) })),
       roads, roadCells: roads ? roads.reduce((n, v) => n + (v ? 1 : 0), 0) : 0,
       built, buildings, builtCells: built ? built.reduce((n, v) => n + (v > 0 ? 1 : 0), 0) : 0, buildingNote,
     };

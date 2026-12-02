@@ -851,6 +851,31 @@ npm run start        # production server (serves built client)
   - Tests: `test/map-ground.test.js` now has 10 (roads, roofs, the block closing).
 - **Not done:** building walls are not drawn as walls (a heightfield renderer has none; a walker crosses roofs); the Kolibri lessons' own videos are not on the device (Kolibri users see "not available" until content is imported).
 
+### Offline map tools for every agent (server/media/map-tools.js) — 2026-12-01
+- **Why:** Vaughn chose it as the next phase. The map reader built for worlds can also answer "where is …" and "what is around …" with nothing leaving the private network. Report: `F:/Claude-Work/chandra-nomad-integration/REPORT-phase7-map-tools.md`.
+- **`findPlace(name, {near, radiusKm})`**, tried in this order:
+  1. a name like "A, B", "A in B" or "A near B" is searched as A near B;
+  2. with `near` (a place, or "lat,lon"): the map's names within the radius, read names-only (`mapGround(…, {namesOnly})`);
+  3. Wikipedia article coordinates (NOMAD Kiwix `coords`);
+  4. towns anywhere: each archive's `places` at zoom 8, read once per process (`townsOf`, ≤ 400 tiles; 5,110 towns over 14 regions, first scan 4.3 s).
+  - Answers name their source and give the distance and direction from `near` (`bearing`). A miss lists everything it tried; it never guesses.
+- **`describeArea({place | lat+lon, radiusKm})`** returns:
+  - land-cover shares (largest first) and designations not counted as cover;
+  - buildings (up to ~4 km radius);
+  - named roads, nearest first, each with its km from the centre;
+  - neighbourhoods and points of interest with distance and direction.
+  - **There is no road share of the area:** a 2 m footpath fills a whole 19 m cell, so it read 48 %.
+- `map-ground.js` additions:
+  - `roadNames` collects only roads that pass through the map, sorted by distance from the centre. The first version listed tile order: Ferry Road and Granton, kilometres north, came first, and the High Street was cut off at 40.
+  - `archiveAt(url)` exposes the shared archive reader.
+- **Interfaces:**
+  - Tools `map.find_place`, `map.describe_area`, `map.regions` (all safe). Descriptions open with the words people ask with; parameters ask for the place **with its town** ("Old Town, Edinburgh").
+  - Routes `GET /api/offline-map`, `/api/offline-map/find?name=&near=&radiusKm=`, `/api/offline-map/area?place=|lat=&lon=&radiusKm=`.
+- **Live agent tests (concierge, qwen3:14b):**
+  - "How far is Bell Rock from Sedona, and in which direction?" → `map.find_place` → "a peak … approximately 7.7 km south of Sedona".
+  - "What is around the Old Town in Edinburgh? Is it mostly buildings or parks?" The first run failed: the agent passed only "Old Town", which no source can place. After the fixes ("A, B" splitting and the parameter wording) it answered with 53 % grass/parks, 43 % town, 3,846 buildings, neighbourhoods and landmarks.
+- Tests: `test/map-tools.test.js` (4).
+
 ### Memory search — agents recall by meaning, and the gain is a number (server/intelligence/memory-*.js) — 2026-11-11
 - **Why:** the first mechanism absorbed from gbrain (see the ranked list under the flat look). `recallMemories` was `key LIKE '%query%' OR value LIKE '%query%'`: a question in a sentence matched nothing. And `buildPromptContext(agentId, taskText)` **ignored its second argument** — every agent prompt carried its ten newest memories whatever the task was (the caller did not even pass the task).
 - **`memory-rank.js` (pure):** `ftsQuery` (every word quoted, so nothing typed is query syntax; all words, then any word), `rrfFuse` (k = 60), `fuse` = 0.7 · normalised RRF + 0.3 · cosine with near-duplicates dropped (word-set Jaccard > 0.85), and the measures: `precisionAt`, `recallAt`, `reciprocalRank`, `ndcgAt`, `hitAt`, `summarise`, and a seeded paired sign-flip test `signFlipP`.
