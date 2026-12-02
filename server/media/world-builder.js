@@ -35,7 +35,10 @@ import { fillHole, components } from './looks/layers.js';
 import { depthToTerrain } from './picture-depth.js';
 import { pickWorker, runOnWorker } from './workers.js';
 import { placeGeographically, realElevation, heightsFromElevation, ontoLand, realElevationScale, landmarkScaleFor, colourRealGround } from './geo-terrain.js';
-import { mapGround, matchMapName } from './map-ground.js';
+import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-ground.js';
+// buildings stand at their true height while the land under them is drawn EXAGGERATION times taller: true height reads
+// right to a walker in a town and does not turn a street into a canyon
+const BUILDING_SCALE = 1 / 3;   // the renderer draws all relief at geo-terrain EXAGGERATION (3×); a building is shown at its true height
 
 const sharp = createRequire(import.meta.url)('sharp');
 const KIT = join(dirname(fileURLToPath(import.meta.url)), 'page-kit', 'terrain.js');
@@ -498,16 +501,26 @@ async function groundGeography(id, spec, facts, places, fixes) {
   setW(id, { stage: 'reading the real ground' });
   try {
     const e = await realElevation(g);
-    const hh = heightsFromElevation(e.elev);
     spec.landmarks = ontoLand(spec.landmarks, e.elev, e.size, fixes);
-    // the ground's colours come from the ground (height, slope, coast, snow line, light), not from the writer's palette bands
+    // the ground's colours come from the ground (height, slope, coast, snow line, light) and, where NOMAD's offline map
+    // covers the place, from what is on it (land cover, roads, buildings standing at their mapped height)
     setW(id, { stage: 'reading the offline map' });
     const map = await mapGround(g, { size: e.size });
-    spec.data = { size: e.size, heights: hh.heights.toString('base64'), colours: colourRealGround(e.elev, e.size, { kmAcross: e.kmAcross, lat: g.centre.lat, cover: map.ok ? map.cover : null }).toString('base64') };
+    let ground = e.elev;
+    if (map.ok && map.built && map.buildings) {
+      map.built = closeBlocks(map.built, e.size);
+      ground = Float32Array.from(e.elev);
+      for (let i = 0; i < ground.length; i++) if (map.built[i] > 0 && ground[i] > 0) ground[i] += map.built[i] * BUILDING_SCALE;
+    }
+    const hh = heightsFromElevation(ground);
+    spec.data = { size: e.size, heights: hh.heights.toString('base64'), colours: colourRealGround(ground, e.size, { kmAcross: e.kmAcross, lat: g.centre.lat, cover: map.ok ? map.cover : null, roads: map.ok ? map.roads : null, built: map.ok ? map.built : null }).toString('base64') };
     if (map.ok) {
-      spec.geo.map = { source: `NOMAD offline map ${map.archive} (Protomaps © OpenStreetMap)`, zoom: map.zoom, tiles: map.tiles, coveredShare: map.coveredShare, cover: map.counts };
+      spec.geo.map = { source: `NOMAD offline map ${map.archive} (Protomaps © OpenStreetMap)`, zoom: map.zoom, tiles: map.tiles, coveredShare: map.coveredShare, cover: map.counts, roadCells: map.roadCells, buildings: map.buildings, builtCells: map.builtCells, skippedDesignations: map.skippedDesignations };
       const top = Object.entries(map.counts).sort((x, y) => y[1] - x[1]).slice(0, 4).map(([k, n]) => `${k} ${Math.round(100 * n / (e.size * e.size))} %`).join(', ');
       fixes.push(`ground coloured by land cover from NOMAD's offline map (${map.archive}, zoom ${map.zoom}, ${map.tiles} tiles): ${top}`);
+      if (map.skippedDesignations?.length) fixes.push(`not painted as cover (an area designation, not what grows there): ${map.skippedDesignations.join(', ')}`);
+      fixes.push(map.roadCells ? `roads drawn from the map (${map.roadCells} cells)` : 'no roads drawn: the grid is too coarse or the map has none here');
+      fixes.push(map.buildings ? `${map.buildings} buildings raised to their mapped height (${BUILDING_DEFAULT_M} m where the map gives none)` : `no buildings: ${map.buildingNote || 'none on the map here'}`);
     } else fixes.push(`ground coloured by height only: ${map.note}`);
     spec.water = hh.seaShare; spec.island = false; spec.elevation = realElevationScale(hh.maxLandM, e.kmAcross); spec.landmarkScale = landmarkScaleFor(e.kmAcross);
     Object.assign(spec.geo, { terrain: 'Terrain Tiles (Mapzen, AWS Open Data)', zoom: e.zoom, tiles: e.tiles, highestM: hh.maxLandM, deepestM: hh.minSeaM, kmAcross: e.kmAcross });

@@ -835,7 +835,21 @@ npm run start        # production server (serves built client)
   - `spec.geo.map` records archive, zoom, tiles, cover counts; the page credits "Protomaps © OpenStreetMap contributors" (**required by the OSM licence: keep it**).
 - **Measured:** Edinburgh, zoom 14, 17 tiles, 1.0 s, 99 % classified (town 39 %, grass/parks 54 %, wood 3 %). Old Town and St Giles' were placed from the map. The world built in 64 s and its walk check passed with all 6 landmarks in sight. Skye, zoom 9, 0.6 s; at that scale the map names only towns.
 - Tests: `test/kolibri-lessons.test.js` (4), `test/map-ground.test.js` (8: tile ids per spec, a directory round trip, range reads, MVT from bytes, even-odd fill, name matching incl. the organisation case, archive/zoom choice, colours by class).
-- **Not done:** US worlds have the maps but were not built and checked; there are no buildings or roads in worlds; the Kolibri lessons' own videos are not on the device (Kolibri users see "not available" until content is imported).
+- **Phase 6, same night: US maps checked, roads and buildings in worlds.**
+  - **Sedona, Arizona** (NOMAD's Arizona map, 36 km across): built in 24 s, walk check passed. It came out 93 % "forest" because Protomaps tags the **Coconino National Forest designation** as landuse `forest`.
+    - A polygon is cut into one piece per tile, so `map-ground.js` now **adds up a landuse polygon's pieces by MVT feature id** (`pmtiles-reader.js` decodes `id`, field 1) and skips any polygon over `DESIGNATION_SHARE` (0.35) of the map as a designation (`skippedDesignations`, noted in fixes).
+    - Sedona stays mostly green after that because OSM maps its juniper/pinyon woodland as many small `wood` polygons. That is the data, not a bug.
+  - **Names** are now read closer in: names-only reads use up to `NAME_TILES` (64) tiles and a closer zoom. Bell Rock is on the Arizona map from z12 and was missed at z11.
+  - **Roads:** `roadClass` (major/minor/path/rail) and `strokeLine` (width in metres; a narrower class never overwrites a wider one). They are drawn at the detail zoom on grids no coarser than `ROAD_MAX_CELL_M` per class (major and rail 250 m, minor 60 m, path 20 m), so a road across Skye's 420 m cells is not drawn.
+  - **Buildings:** read only at z15 (where they are complete: 1,644 in one Edinburgh tile, a third with `height`), only for maps ≤ `BUILDINGS_MAX_KM` (8 km) and ≤ 64 tiles; fetched 6 at a time. `fillSpans` writes a building's own cells; the first version cleared a full-grid mask per building, which would have been billions of operations on a city.
+  - `colourRealGround(…, {roads, built})` gives roofs four roof tones and roads their class colour; neither is turned to slope-rock.
+  - **Two visual lessons, seen in the browser:**
+    1. Buildings added at full height became 3× spikes. All relief is drawn at `EXAGGERATION` 3×, so `BUILDING_SCALE = 1/3` draws a building at its true height.
+    2. One-cell buildings still made sawtooth spikes, because the renderer blends heights between cells close up. `closeBlocks()` fills an empty cell that has buildings on opposite sides with the lower height, giving flat-topped blocks; streets two cells wide stay open.
+  - Measured: Edinburgh with 11,490 buildings and 28,045 road cells built in 48 s; reading the map takes 1.4–1.7 s. Walk check passed with 6 landmarks in sight at the start.
+  - By eye: town blocks, gardens with Princes Street and the railway valley as dark lines, Castle Rock and Calton Hill in place.
+  - Tests: `test/map-ground.test.js` now has 10 (roads, roofs, the block closing).
+- **Not done:** building walls are not drawn as walls (a heightfield renderer has none; a walker crosses roofs); the Kolibri lessons' own videos are not on the device (Kolibri users see "not available" until content is imported).
 
 ### Memory search — agents recall by meaning, and the gain is a number (server/intelligence/memory-*.js) — 2026-11-11
 - **Why:** the first mechanism absorbed from gbrain (see the ranked list under the flat look). `recallMemories` was `key LIKE '%query%' OR value LIKE '%query%'`: a question in a sentence matched nothing. And `buildPromptContext(agentId, taskText)` **ignored its second argument** — every agent prompt carried its ten newest memories whatever the task was (the caller did not even pass the task).

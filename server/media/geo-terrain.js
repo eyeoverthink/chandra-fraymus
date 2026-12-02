@@ -150,7 +150,9 @@ const rampAt = m => {
  */
 // land cover classes from NOMAD's maps (map-ground.js COVER): base colours that replace the height ramp on land
 const COVER_RGB = { 1: [52, 88, 46], 2: [104, 148, 70], 3: [156, 152, 92], 4: [118, 114, 72], 5: [150, 145, 138], 6: [206, 190, 146], 7: [138, 132, 124], 8: [92, 118, 98], 9: [236, 240, 246], 10: [60, 108, 148] };
-export function colourRealGround(elev, size, { kmAcross, lat = 50, exaggeration = EXAGGERATION, cover = null } = {}) {
+const ROAD_RGB = { 1: [92, 92, 98], 2: [124, 121, 118], 3: [178, 162, 130], 4: [78, 70, 68] };
+const ROOF_RGB = [[176, 158, 146], [160, 150, 142], [150, 128, 116], [186, 176, 164]];
+export function colourRealGround(elev, size, { kmAcross, lat = 50, exaggeration = EXAGGERATION, cover = null, roads = null, built = null } = {}) {
   const N = size, cellM = (kmAcross * 1000) / N, out = Buffer.alloc(N * N * 3), snow = snowLineM(lat);
   const at = (x, z) => elev[Math.min(N - 1, Math.max(0, z)) * N + Math.min(N - 1, Math.max(0, x))];
   let minSea = -1; for (const v of elev) if (v < minSea) minSea = v;
@@ -168,8 +170,11 @@ export function colourRealGround(elev, size, { kmAcross, lat = 50, exaggeration 
       const cls = cover ? cover[i] : 0;
       // what the map says the ground is (forest, town, fields, a loch) wins over the height ramp; the coast band stays
       c = coast ? [196, 182, 140] : cls && COVER_RGB[cls] ? (cls === 10 ? COVER_RGB[cls] : mixRgb(rampAt(m), COVER_RGB[cls], 0.8)) : rampAt(m);
-      if (cls === 10) { out[i * 3] = c[0]; out[i * 3 + 1] = c[1]; out[i * 3 + 2] = c[2]; continue; }   // inland water: flat, unlit
-      if (slope > 0.45) c = mixRgb(c, [124, 120, 116], Math.min(1, (slope - 0.45) / 0.3));
+      if (cls === 10 && !(roads && roads[i])) { out[i * 3] = c[0]; out[i * 3 + 1] = c[1]; out[i * 3 + 2] = c[2]; continue; }   // inland water: flat, unlit
+      const roof = built && built[i] > 0, road = !roof && roads && roads[i];
+      if (roof) c = ROOF_RGB[(x * 7 + z * 13) % ROOF_RGB.length];      // a building's walls are steep but are not rock
+      else if (road) c = ROAD_RGB[roads[i]] || c;
+      if (slope > 0.45 && !roof && !road) c = mixRgb(c, [124, 120, 116], Math.min(1, (slope - 0.45) / 0.3));
       if (m > snow) c = mixRgb(c, [240, 242, 246], Math.min(1, (m - snow) / 250));
       // light: the normal of the drawn (exaggerated) surface against a north-west sun
       const nx = -dx * exaggeration, nz = -dz * exaggeration, nl = Math.hypot(nx, 1, nz);

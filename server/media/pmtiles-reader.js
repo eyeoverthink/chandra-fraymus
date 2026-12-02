@@ -185,17 +185,18 @@ export function decodeMvt(buf, { only = null } = {}) {
     const vals = values.map(v => value(buf, v));
     const features = feats.map(([fs, fe]) => {
       const f = pb(buf, fs, fe);
-      let type = 0, tags = [], geom = [];
+      let type = 0, tags = [], geom = [], id = null;
       while (f.more()) {
         const t = f.tag();
-        if (t.field === 2) tags = packed(buf, f.bytes());
+        if (t.field === 1) id = f.varint();
+        else if (t.field === 2) tags = packed(buf, f.bytes());
         else if (t.field === 3) type = f.varint();
         else if (t.field === 4) geom = packed(buf, f.bytes());
         else f.skip(t.wire);
       }
       const props = {};
       for (let k = 0; k + 1 < tags.length; k += 2) props[keys[tags[k]]] = vals[tags[k + 1]];
-      return { type: TYPES[type] || 'unknown', props, parts: decodeGeometry(geom) };
+      return { id, type: TYPES[type] || 'unknown', props, parts: decodeGeometry(geom) };
     });
     layers[name] = { extent, features };
   }

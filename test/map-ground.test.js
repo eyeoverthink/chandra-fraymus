@@ -113,3 +113,30 @@ test('ground colours follow the map: forest darker than town, inland water blue 
   assert.deepEqual(rgb(map, 35), [60, 108, 148]);
   assert.deepEqual(rgb(map, 60), rgb(plain, 60), 'no class: the height ramp as before');
 });
+
+test('roads: classes, strokes of the right width, a path never overwrites a road; roofs and roads coloured', async () => {
+  const { ROAD, roadClass, strokeLine } = await import('../server/media/map-ground.js');
+  assert.equal(roadClass('major_road'), ROAD.MAJOR); assert.equal(roadClass('path'), ROAD.PATH); assert.equal(roadClass('ferry'), ROAD.NONE);
+  const N = 20, r = new Uint8Array(N * N);
+  strokeLine(r, N, [[2, 10], [18, 10]], ROAD.MAJOR, 3);
+  assert.equal(r[10 * N + 10], ROAD.MAJOR); assert.equal(r[11 * N + 10], ROAD.MAJOR); assert.equal(r[13 * N + 10], 0, 'three cells wide, not more');
+  strokeLine(r, N, [[10, 2], [10, 18]], ROAD.PATH, 1);
+  assert.equal(r[10 * N + 10], ROAD.MAJOR, 'the crossing keeps the road'); assert.equal(r[4 * N + 10], ROAD.PATH);
+  const elev = new Float32Array(N * N).fill(50), built = new Float32Array(N * N); built[5 * N + 5] = 12;
+  const c = colourRealGround(elev, N, { kmAcross: 1, roads: r, built });
+  const rgb = i => [c[i * 3], c[i * 3 + 1], c[i * 3 + 2]], plain = colourRealGround(elev, N, { kmAcross: 1 });
+  assert.notDeepEqual(rgb(10 * N + 3), [plain[(10 * N + 3) * 3], plain[(10 * N + 3) * 3 + 1], plain[(10 * N + 3) * 3 + 2]], 'a road is not grass');
+  assert.notDeepEqual(rgb(5 * N + 5), rgb(5 * N + 6), 'a roof is not the ground beside it');
+});
+
+test('closing joins buildings one cell apart into a block, keeps a two-cell street open', async () => {
+  const { closeBlocks } = await import('../server/media/map-ground.js');
+  const N = 12, b = new Float32Array(N * N);
+  for (const i of [2, 4]) b[5 * N + i] = 10;   // one empty cell between
+  for (const i of [7, 10]) b[5 * N + i] = 8;   // two empty cells between
+  const c = closeBlocks(b, N);
+  assert.equal(c[5 * N + 3], 10, 'the gap of one is filled');
+  assert.equal(c[5 * N + 8], 0, 'a street of two stays open'); assert.equal(c[5 * N + 9], 0);
+  assert.equal(c[5 * N + 7], 8, 'a building keeps its own height');
+  assert.equal(c[0], 0);
+});
