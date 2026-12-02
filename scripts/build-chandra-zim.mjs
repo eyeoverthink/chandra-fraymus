@@ -13,12 +13,13 @@
  *   skills  — active forged skills: what each does, its examples, its code (each passed its own smoke test)
  *   reports — REA reverse-engineering reports, with their PROVEN / LIKELY / UNVERIFIED labels as written
  * Written with scripts/offline-wiki.py make (libzim). File name chandra_en_library_<YYYY-MM>.zim, the shape NOMAD's
- * library expects. Nothing here touches NOMAD: placing the file there is a separate, operator step.
+ * library expects. Nothing here touches NOMAD: server/media/chandra-library-sync.js places it (or an operator does).
  */
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, rmSync } from 'node:fs';
 import { join, dirname, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -116,19 +117,40 @@ ${Object.keys(NAMES).map(list).join('')}`) });
   return { pages, sections, skipped };
 }
 
-function main() {
-  const args = process.argv.slice(2), opt = k => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : null; };
-  const outDir = resolve(opt('--out') || join(ROOT, 'data', 'zim'));
-  const python = opt('--python') || process.env.OFFLINE_WIKI_PYTHON || 'F:/Claude-Work/offline-vault/tools/zim-env/Scripts/python.exe';
-  const db = new Database(join(ROOT, 'data', 'chandra.db'), { readonly: true });
+/**
+ * What the book says, as one hash: every page's path, title and text, and the bytes of every file a page carries.
+ * The ZIM itself differs on every build (its Date), so this is what tells a real change from a rebuild. Pure but for
+ * reading the files pages point at.
+ */
+export function bookSignature(pages) {
+  const h = createHash('sha256');
+  for (const p of [...pages].sort((a, b) => String(a.path).localeCompare(String(b.path)))) {
+    h.update(JSON.stringify([p.path, p.title || '', p.mimetype || '']));
+    if (p.html != null) h.update(String(p.html));
+    else if (p.file) { try { h.update(readFileSync(p.file)); } catch (e) { h.update(`missing:${p.file}`); } }
+    h.update('|');
+  }
+  return h.digest('hex');
+}
+
+export const DEFAULT_PYTHON = process.env.OFFLINE_WIKI_PYTHON || 'F:/Claude-Work/offline-vault/tools/zim-env/Scripts/python.exe';
+
+/**
+ * Collect the book and write it as data/zim/chandra_en_library_<YYYY-MM>.zim. `db` is read only. With `dryRun` only
+ * collects. Returns the file, its size and SHA-256, the content signature and the counts. Throws when libzim fails.
+ */
+export function buildBook({ db, outDir = join(ROOT, 'data', 'zim'), python = DEFAULT_PYTHON, now = new Date(), dryRun = false } = {}) {
   const { pages, sections, skipped } = collectBook({ db });
-  db.close();
-  const now = new Date(), month = now.toISOString().slice(0, 7), date = now.toISOString().slice(0, 10);
+  const month = now.toISOString().slice(0, 7), date = now.toISOString().slice(0, 10);
   const counts = Object.fromEntries(Object.entries(sections).map(([k, v]) => [k, v.length]));
-  console.log(JSON.stringify({ pages: pages.length, ...counts, skipped: skipped.length }));
-  if (args.includes('--dry-run')) { for (const s of skipped) console.log('skipped:', s); return; }
+  const signature = bookSignature(pages);
+  // stamped into the main page after hashing, so whoever places the book can read back what Kiwix really serves
+  const main = pages.find(p => p.path === 'index');
+  if (main) main.html = main.html.replace('<head>', `<head><meta name="chandra-signature" content="${signature}">`);
+  const name = `chandra_en_library_${month}`;
+  if (dryRun) return { name, pages: pages.length, counts, skipped, signature };
   mkdirSync(outDir, { recursive: true });
-  const zim = join(outDir, `chandra_en_library_${month}.zim`), spec = join(outDir, `chandra_en_library_${month}.json`);
+  const zim = join(outDir, `${name}.zim`), spec = join(outDir, `${name}.json`);
   rmSync(zim, { force: true }); // libzim's Creator will not write over an existing file: a rebuild replaces it
   writeFileSync(spec, JSON.stringify({
     main: 'index',
@@ -136,9 +158,21 @@ function main() {
       Description: 'Films, walkable worlds, games, tested programs and reports made by Chandra-FRAYMUS', Tags: '_ftindex:yes;_category:other;chandra' },
     pages,
   }));
-  const r = spawnSync(python, ['-I', join(ROOT, 'scripts', 'offline-wiki.py'), zim, 'make', spec], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-  if (r.status !== 0) { console.error(r.stderr || r.error?.message); process.exit(1); }
+  const r = spawnSync(python, ['-I', join(ROOT, 'scripts', 'offline-wiki.py'), zim, 'make', spec], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+  if (r.status !== 0) throw new Error(`libzim failed: ${String(r.stderr || r.error?.message || '').slice(-400)}`);
   // libzim prints its own progress on stdout first; the reader's JSON is the last line
-  console.log(JSON.stringify({ zim, bytes: statSync(zim).size, made: JSON.parse(r.stdout.trim().split('\n').pop()).made }));
+  const made = JSON.parse(r.stdout.trim().split(/\r?\n/).pop()).made;
+  const sha256 = createHash('sha256').update(readFileSync(zim)).digest('hex');
+  return { name, zim, bytes: statSync(zim).size, sha256, made, pages: pages.length, counts, skipped, signature };
+}
+
+function main() {
+  const args = process.argv.slice(2), opt = k => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : null; };
+  const db = new Database(join(ROOT, 'data', 'chandra.db'), { readonly: true });
+  try {
+    const r = buildBook({ db, outDir: resolve(opt('--out') || join(ROOT, 'data', 'zim')), python: opt('--python') || DEFAULT_PYTHON, dryRun: args.includes('--dry-run') });
+    if (r.dryRun || !r.zim) for (const s of r.skipped) console.log('skipped:', s);
+    console.log(JSON.stringify({ ...r, skipped: r.skipped.length }));
+  } finally { db.close(); }
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

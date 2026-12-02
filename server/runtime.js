@@ -37,6 +37,7 @@ import { installMusicRoutes } from './media/music.js';
 import { installOfflineWikiRoutes } from './media/offline-wiki.js';
 import { installNomadBridgeRoutes } from './media/nomad-bridge.js';
 import { installKolibriRoutes } from './media/kolibri-lessons.js';
+import { installLibrarySyncRoutes } from './media/chandra-library-sync.js';
 import { installMapToolRoutes } from './media/map-tools.js';
 import { installEpisodeRoutes } from './media/episode-builder.js';
 import { installCardLedgerRoutes, backfillCardLedger, pruneCardLedger, withOrigin } from './intelligence/card-ledger.js';
@@ -511,6 +512,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installMusicRoutes(app);         // music: words become a song or an instrumental on our own card, measured and mastered (music.js)
   installMapToolRoutes(app); // offline place lookup and area descriptions from NOMAD's maps (map-tools.js)
   installKolibriRoutes(app); // NOMAD's Kolibri lessons → explainer films (kolibri-lessons.js)
+  installLibrarySyncRoutes(app); // Chandra Library kept current in NOMAD (chandra-library-sync.js)
   installNomadBridgeRoutes(app); // Phase 3: NOMAD's assistant through Chandra, grounded in NOMAD's library (nomad-bridge.js)
   installOfflineWikiRoutes(app);   // offline Wikipedia (a Kiwix ZIM read through libzim) behind fact grounding (offline-wiki.js)
   installEpisodeRoutes(app);       // episodes: a premise as a multi-act film, each act made and checked by Make (episode-builder.js)
