@@ -793,9 +793,11 @@ async function driveRun(runId, depth = 0) {
         break;
       }
       const resultStr = JSON.stringify(result);
-      const bounded = boundResult(resultStr, fn.name);
+      // a tool may declare a larger result bound (attachment.read returns a whole document page); capped at 16,000
+      const limit = Math.min(16000, Math.max(4000, findTool(fn.name)?.maxResultChars || 4000));
+      const bounded = boundResult(resultStr, fn.name, limit);
       addMsg(run.thread_id, runId, {
-        role: 'tool', content: bounded.bounded.slice(0, 8000),
+        role: 'tool', content: bounded.bounded.slice(0, Math.max(8000, limit + 400)),
         tool_call_id: tc.id || fn.name, name: fn.name,
       });
     }

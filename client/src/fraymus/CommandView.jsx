@@ -17,6 +17,18 @@ const SHELF_KINDS = [
   { id: 'image', label: 'Images' }, { id: 'video', label: 'Video' }, { id: 'audio', label: 'Audio' },
 ];
 const MEDIA_KINDS = ['image', 'video', 'audio'];
+// what the command bar takes; the server checks again (server/fraymus-os/attachments.js)
+const MAX_ATTACHMENTS = 8;
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const ATTACH_ACCEPT = 'image/*,video/*,audio/*,.pdf,.docx,.xlsx,.pptx,.odt,.zip,.txt,.md,.csv,.tsv,.json,.jsonl,.html,.htm,.xml,.yaml,.yml,.log,.js,.mjs,.ts,.tsx,.jsx,.py,.java,.c,.cpp,.cs,.go,.rs,.rb,.php,.sh,.ps1,.sql,.css,.srt,.vtt';
+const FILE_ICONS = { image: '🖼', video: '🎞', audio: '🎵', document: '📄', text: '📝' };
+function kindOfFile(file) {
+  const type = file.type || '';
+  if (type.startsWith('image/')) return 'image';
+  if (type.startsWith('video/')) return 'video';
+  if (type.startsWith('audio/')) return 'audio';
+  return /\.(pdf|docx|xlsx|pptx|odt|zip)$/i.test(file.name || '') ? 'document' : 'text';
+}
 
 function ago(ms) {
   const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
@@ -59,6 +71,11 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
   const speakAbort = useRef(null);
   const recorder = useRef(null);
   const skipUpload = useRef(false);
+  // files attached to the next command: uploaded as soon as they are picked, so Send only carries their ids
+  const [attached, setAttached] = useState([]);   // { key, name, size, kind, preview, status: uploading|ready|error, id, error }
+  const [dragging, setDragging] = useState(false);
+  const fileInput = useRef(null);
+  const dragDepth = useRef(0);
 
   useEffect(() => {
     const timer = setInterval(() => setClock(new Date()), 1000);
@@ -154,6 +171,49 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
     recorder.current?.stream?.getTracks().forEach(track => track.stop());
   }, []);
 
+  async function attachFiles(fileList) {
+    const files = [...(fileList || [])];
+    if (!files.length) return;
+    const room = MAX_ATTACHMENTS - attached.length;
+    if (room <= 0) { setBanner(`At most ${MAX_ATTACHMENTS} files per command.`); return; }
+    if (files.length > room) setBanner(`Only the first ${room} file${room === 1 ? '' : 's'} were attached (at most ${MAX_ATTACHMENTS} per command).`);
+    const items = files.slice(0, room).map(file => ({
+      key: `${Date.now()}-${Math.random().toString(36).slice(2)}`, name: file.name || 'pasted.png', size: file.size,
+      kind: kindOfFile(file), preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null, status: 'uploading', file,
+    }));
+    setAttached(prev => [...prev, ...items]);
+    await Promise.all(items.map(async item => {
+      let patch;
+      if (item.size > MAX_ATTACHMENT_BYTES) patch = { status: 'error', error: `larger than ${MAX_ATTACHMENT_BYTES / 1048576} MB` };
+      else {
+        try {
+          const form = new FormData();
+          form.append('files', item.file, item.name);
+          const response = await fetch('/api/fraymus-os/attachments', { method: 'POST', body: form });
+          const body = await response.json().catch(() => ({}));
+          const saved = body.attachments?.[0];
+          patch = response.ok && saved ? { status: 'ready', id: saved.id, kind: saved.kind } : { status: 'error', error: body.refused?.[0]?.error || body.error || response.statusText };
+        } catch (error) { patch = { status: 'error', error: error.message }; }
+      }
+      setAttached(prev => prev.map(a => (a.key === item.key ? { ...a, ...patch, file: undefined } : a)));
+    }));
+  }
+
+  function removeAttached(key) {
+    setAttached(prev => {
+      const gone = prev.find(a => a.key === key);
+      if (gone?.preview) URL.revokeObjectURL(gone.preview);
+      return prev.filter(a => a.key !== key);
+    });
+  }
+
+  const dragHandlers = {
+    onDragEnter: event => { if (!event.dataTransfer?.types?.includes('Files')) return; event.preventDefault(); dragDepth.current += 1; setDragging(true); },
+    onDragOver: event => { if (event.dataTransfer?.types?.includes('Files')) event.preventDefault(); },
+    onDragLeave: () => { dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false); },
+    onDrop: event => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); dragDepth.current = 0; setDragging(false); attachFiles(event.dataTransfer.files); },
+  };
+
   async function refresh(id) {
     const body = await api(`/api/fraymus-os/sessions/${id}`);
     setSession(body);
@@ -162,14 +222,19 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
 
   async function send(value) {
     const clean = (value ?? text).trim();
-    if (!clean) return;
+    // the deck's buttons send their own text and leave the attachments for the next typed command
+    const withFiles = value === undefined ? attached : [];
+    if (withFiles.some(a => a.status === 'uploading')) { setBanner('Wait for the files to finish uploading.'); return; }
+    const ids = withFiles.filter(a => a.status === 'ready').map(a => a.id);
+    if (!clean && !ids.length) return;
     setBanner('');
     setText('');
+    if (value === undefined) { attached.forEach(a => a.preview && URL.revokeObjectURL(a.preview)); setAttached([]); }
     setPhase('thinking');
     try {
       const started = await api('/api/fraymus-os/command', {
         method: 'POST',
-        body: JSON.stringify({ text: clean, sessionId: sessionId.current, mode, ...(mode !== 'quick' && agentModel ? { model: agentModel } : {}) }),
+        body: JSON.stringify({ text: clean, sessionId: sessionId.current, mode, ...(ids.length ? { attachments: ids } : {}), ...(mode !== 'quick' && agentModel ? { model: agentModel } : {}) }),
       });
       sessionId.current = started.sessionId;
       turnId.current = started.turnId;
@@ -447,15 +512,32 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
               ))}
             </div>
           )}
-          <form className="ask" onSubmit={event => { event.preventDefault(); send(); }}>
+          {attached.length > 0 && (
+            <ul className="attach-chips" aria-label="Attached files">
+              {attached.map(a => (
+                <li key={a.key} className={`attach-chip ${a.status}`} title={a.error ? `${a.name}: ${a.error}` : a.name}>
+                  {a.preview ? <img src={a.preview} alt="" /> : <span className="attach-icon" aria-hidden="true">{FILE_ICONS[a.kind] || '📎'}</span>}
+                  <span className="attach-name">{a.name}</span>
+                  <span className="attach-size">{a.status === 'uploading' ? 'uploading…' : a.status === 'error' ? a.error : formatBytes(a.size)}</span>
+                  <button type="button" onClick={() => removeAttached(a.key)} aria-label={`Remove ${a.name}`}>×</button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <form className={`ask${dragging ? ' dragging' : ''}`} onSubmit={event => { event.preventDefault(); send(); }} {...dragHandlers}>
             <button type="button" className={phase === 'listening' ? 'mic live' : 'mic'} onClick={toggleMic}>
               {phase === 'listening' ? 'Stop mic' : 'Talk'}
             </button>
+            <button type="button" className="attach" onClick={() => fileInput.current?.click()} title="Attach files: pictures, video, audio, PDF, Office, text or code (or drop them here)" aria-label="Attach files" disabled={mode === 'quick'}>
+              Attach
+            </button>
+            <input ref={fileInput} type="file" multiple hidden accept={ATTACH_ACCEPT} onChange={event => { attachFiles(event.target.files); event.target.value = ''; }} />
             <input
               value={text}
               onChange={event => setText(event.target.value)}
+              onPaste={event => { const files = [...(event.clipboardData?.files || [])]; if (files.length && mode !== 'quick') { event.preventDefault(); attachFiles(files); } }}
               ref={inputRef}
-              placeholder={mode === 'quick' ? 'Ask F.R.A.Y.M.U.S…' : 'Ask, build, research, create…'}
+              placeholder={dragging ? 'Drop files to attach them…' : attached.length ? 'Say what to do with the files (summarise, remember, make it 8-bit…)' : mode === 'quick' ? 'Ask F.R.A.Y.M.U.S…' : 'Ask, build, research, create…'}
               aria-label="Command"
             />
             {(phase === 'thinking' || phase === 'speaking' || phase === 'listening') && (
@@ -515,7 +597,7 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
             {(session?.turns || []).map(turn => (
               <div key={turn.id} className={`turn ${turn.role}`}>
                 <b>{turn.role === 'user' ? 'You' : 'F.R.A.Y.M.U.S.'}</b>
-                {turn.role === 'user' ? <span>{turn.text}</span> : turn.answer ? <MarkdownText text={turn.answer} /> : <span>{turn.error || turn.state}</span>}
+                {turn.role === 'user' ? <span>{turn.text}{turn.attachments?.length > 0 && <small className="turn-files"> 📎 {turn.attachments.map(f => f.name).join(', ')}</small>}</span> : turn.answer ? <MarkdownText text={turn.answer} /> : <span>{turn.error || turn.state}</span>}
               </div>
             ))}
           </div>

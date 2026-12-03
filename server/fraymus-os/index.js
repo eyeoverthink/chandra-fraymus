@@ -6,6 +6,7 @@ import { createBrainService } from './brain-service.js';
 import { createVoiceService } from './voice-service.js';
 import { createRecipes } from './recipes.js';
 import { createCommandService } from './command-service.js';
+import { createAttachmentStore } from './attachments.js';
 
 import { installFraymusOsRoutes as mountFraymusOsRoutes } from './routes.js';
 
@@ -25,9 +26,10 @@ export function createFraymusOs(options = {}) {
   const graph = createGraphService(options.db, options);
   const voice = createVoiceService({ ...options, telemetry });
   const recipes = createRecipes({ ...options, db: options.db });
+  const attachments = options.attachments || createAttachmentStore({ db: options.db, ...(options.dataDir ? { dataDir: options.dataDir } : {}) });
   const command = createCommandService({
-    db: options.db, registry, graph, recipes, voice, broadcast: options.broadcast, fleet: options.fleet || null,
+    db: options.db, registry, graph, recipes, voice, broadcast: options.broadcast, fleet: options.fleet || null, attachments,
   });
   const brain = createBrainService(options.db);
-  return { db: options.db, telemetry, registry, graph, brain, voice, recipes, command };
+  return { db: options.db, telemetry, registry, graph, brain, voice, recipes, command, attachments };
 }

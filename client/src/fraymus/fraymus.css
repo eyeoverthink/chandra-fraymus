@@ -259,6 +259,19 @@
 
 .ask .mic.live, .stop { border-color: var(--danger); color: var(--danger); }
 .ask button:disabled { opacity: 0.4; cursor: not-allowed; }
+.ask.dragging { outline: 2px dashed var(--accent, #3ee0ff); outline-offset: 6px; border-radius: 14px; }
+
+/* files attached to the next command */
+.attach-chips { width: min(720px, 100%); list-style: none; margin: 0 0 6px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.attach-chip { display: flex; align-items: center; gap: 6px; max-width: 260px; padding: 4px 6px 4px 4px; border: 1px solid var(--line); border-radius: 10px; background: #070d13; font-size: 12px; }
+.attach-chip img { width: 32px; height: 32px; object-fit: cover; border-radius: 6px; }
+.attach-chip .attach-icon { width: 32px; text-align: center; font-size: 18px; }
+.attach-chip .attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 130px; }
+.attach-chip .attach-size { opacity: 0.65; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
+.attach-chip button { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 4px; font-size: 15px; line-height: 1; }
+.attach-chip.uploading { opacity: 0.7; }
+.attach-chip.error { border-color: var(--danger); color: var(--danger); }
+.turn-files { display: block; opacity: 0.7; }
 
 .transcript { display: flex; flex-direction: column; gap: 8px; max-height: 240px; overflow: auto; }
 .transcript p { margin: 0; font-size: 13px; line-height: 1.4; }

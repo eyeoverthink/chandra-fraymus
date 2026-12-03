@@ -89,15 +89,30 @@ export function salvageOnCrash(runId, agentId, error, steps, threadId) {
 // ── Law 4: Bounded Outputs + Spill ──────────────────────────────────────
 // Oversized tool results get head+tail; full text referenced by sha256.
 
-const BOUND_MAX_CHARS = 4000;
+export const BOUND_MAX_CHARS = 4000;
 const BOUND_MAX_LINES = 48;
 
-export function boundResult(text, name) {
+export function boundResult(text, name, maxChars = BOUND_MAX_CHARS) {
   if (typeof text !== 'string') text = JSON.stringify(text, null, 2);
   const lines = text.split('\n');
 
-  if (lines.length <= BOUND_MAX_LINES && text.length <= BOUND_MAX_CHARS) {
+  // within the chars limit: whole (a tool that declares a larger limit is bounded by characters, not lines)
+  if (text.length <= maxChars && (lines.length <= BOUND_MAX_LINES || maxChars > BOUND_MAX_CHARS)) {
     return { bounded: text, spilled: false };
+  }
+
+  // Too few lines to cut by line (a JSON result is one long line): cut by characters instead. Cutting by line here
+  // used to keep the same line as both head and tail, so the model saw the result twice and then truncated.
+  if (lines.length <= BOUND_MAX_LINES) {
+    const headChars = Math.floor(maxChars * 0.6), tailChars = maxChars - headChars;
+    const omitted = text.length - headChars - tailChars;
+    const bounded = [
+      `[${name}] ${text.length} chars -> head ${headChars}/tail ${tailChars}, ${omitted} chars omitted (sha256: ${sha8(text)})`,
+      text.slice(0, headChars),
+      `... ${omitted} chars omitted ...`,
+      text.slice(-tailChars),
+    ].join('\n');
+    return { bounded, spilled: true, fullLength: text.length, fullHash: sha256(text) };
   }
 
   const headCount = Math.floor(BOUND_MAX_LINES / 2);

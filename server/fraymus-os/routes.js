@@ -3,8 +3,10 @@ import { createReadStream, existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import multer from 'multer';
 import { readPulse } from './pulse.js';
+import { ATTACHMENT_LIMITS } from './attachments.js';
 import { getCTRNN } from '../intelligence/ctrnn-instance.js';
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } });
+const attachUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: ATTACHMENT_LIMITS.maxBytes, files: ATTACHMENT_LIMITS.maxFiles } });
 
 function safeParse(value, fallback) {
   try { return JSON.parse(value); } catch { return fallback; }
@@ -22,6 +24,9 @@ const route = fn => (req, res, next) => Promise.resolve()
       ...(error.fallback ? { fallback: error.fallback, available: false } : {}),
     });
   });
+
+// what the browser sees of an attachment: never the server path
+const publicAttachment = row => ({ id: row.id, name: row.name, kind: row.kind, mime: row.mime, bytes: row.bytes, shelfFile: row.shelfFile || null, createdAt: row.createdAt });
 
 export function installFraymusOsRoutes(app, options = {}) {
   const os = options.os;
@@ -105,7 +110,29 @@ export function installFraymusOsRoutes(app, options = {}) {
   }));
 
   app.post('/api/fraymus-os/command', route((req, res) => {
-    res.status(202).json(os.command.start({ text: req.body?.text, sessionId: req.body?.sessionId, mode: req.body?.mode, model: typeof req.body?.model === 'string' ? req.body.model.slice(0, 100) : null }));
+    res.status(202).json(os.command.start({ text: req.body?.text, sessionId: req.body?.sessionId, mode: req.body?.mode, model: typeof req.body?.model === 'string' ? req.body.model.slice(0, 100) : null, attachments: req.body?.attachments }));
+  }));
+
+  // Files for the next command: saved on this machine (pictures and clips on the shelf), returned as ids.
+  app.post('/api/fraymus-os/attachments', (req, res, next) => attachUpload.array('files', ATTACHMENT_LIMITS.maxFiles)(req, res, error => {
+    if (!error) return next();
+    const tooBig = error.code === 'LIMIT_FILE_SIZE', tooMany = error.code === 'LIMIT_FILE_COUNT';
+    res.status(tooBig ? 413 : 400).json({ error: tooBig ? `A file is larger than ${ATTACHMENT_LIMITS.maxBytes / 1048576} MB.` : tooMany ? `At most ${ATTACHMENT_LIMITS.maxFiles} files at once.` : error.message });
+  }), route((req, res) => {
+    const files = req.files || [];
+    if (!files.length) return res.status(400).json({ error: 'no files were sent (field name: files)' });
+    const saved = [], refused = [];
+    for (const file of files) {
+      try { saved.push(publicAttachment(os.attachments.save({ buffer: file.buffer, name: file.originalname }))); }
+      catch (error) { refused.push({ name: file.originalname, error: error.message }); }
+    }
+    res.status(saved.length ? 201 : 415).json({ attachments: saved, refused, ...(saved.length ? {} : { error: refused.map(r => r.error).join(' ') }) });
+  }));
+
+  app.get('/api/fraymus-os/attachments/:id', route((req, res) => {
+    const row = os.attachments.get(req.params.id);
+    if (!row) return res.status(404).json({ error: 'attachment not found' });
+    res.json(publicAttachment(row));
   }));
 
   app.post('/api/fraymus-os/command/voice', upload.single('audio'), route(async (req, res) => {

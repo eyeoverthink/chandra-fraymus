@@ -53,7 +53,7 @@ function throwIfAborted(signal) {
   }
 }
 
-export function createCommandService({ db, registry, graph, recipes, voice, broadcast, fleet = null }) {
+export function createCommandService({ db, registry, graph, recipes, voice, broadcast, fleet = null, attachments = null }) {
   const controllers = new Map();
 
   // ── the brain: fleet-agent bridge ─────────────────────────────────────────
@@ -70,6 +70,9 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
       CREATE TABLE IF NOT EXISTS fraymus_os_agent_approvals (step_id TEXT PRIMARY KEY, approval_id TEXT NOT NULL, run_id TEXT, created_at INTEGER NOT NULL);
     `);
   } catch (error) { console.error('fraymus-os bridge tables:', error.message); }
+  // the files a person attached to a turn (ids into fraymus_os_attachments), shown back in the transcript
+  try { if (!db.prepare('PRAGMA table_info(fraymus_os_turns)').all().some(c => c.name === 'attachments')) db.exec('ALTER TABLE fraymus_os_turns ADD COLUMN attachments TEXT'); }
+  catch (error) { console.error('fraymus-os turn attachments column:', error.message); }
 
   // A turn's watcher lives in this process's memory, so a turn still 'thinking' when the service is created belongs
   // to a process that is gone: it would show a spinner forever. Close it and say why.
@@ -307,10 +310,11 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
     const row = db.prepare('SELECT id, created_at AS createdAt, updated_at AS updatedAt FROM fraymus_os_sessions WHERE id = ?').get(id);
     if (!row) return null;
     const turns = db.prepare(`SELECT id, session_id AS sessionId, role, text, state, model, endpoint,
-      route_class AS routeClass, sources, answer, error, created_at AS createdAt, updated_at AS updatedAt
+      route_class AS routeClass, sources, answer, error, attachments, created_at AS createdAt, updated_at AS updatedAt
       FROM fraymus_os_turns WHERE session_id = ? ORDER BY created_at ASC`).all(id).map(turn => ({
       ...turn,
       sources: turn.sources ? JSON.parse(turn.sources) : [],
+      attachments: turn.attachments ? JSON.parse(turn.attachments) : [],
     }));
     const tools = db.prepare(`SELECT id, session_id AS sessionId, turn_id AS turnId, tool, args, status, result, risk,
       created_at AS createdAt, updated_at AS updatedAt
@@ -346,13 +350,27 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
     return { id, manifest, status: 'review' };
   }
 
-  async function execute(turnId, sessionId, text, signal, mode = 'auto', agentModel = null) {
+  async function execute(turnId, sessionId, text, signal, mode = 'auto', agentModel = null, files = []) {
     const intent = classify(text);
     let sources = [];
     try {
       throwIfAborted(signal);
       sources = await sourcesFor(text);
       throwIfAborted(signal);
+      // Attached files always go to the agent: only it holds the tools that read, absorb, restyle or animate them.
+      // It is told each file's name, type, id and shelf name (never its bytes), and the reading tools are pinned.
+      if (files.length) {
+        if (!fleet) {
+          finish(turnId, { state: 'error', sources, answer: null, error: 'Attached files need the agent runtime, which is not connected here. The files are saved; ask again once it is.', model: null, endpoint: registry.ollama.url, routeClass: registry.ollama.routeClass });
+          return;
+        }
+        const pins = ['attachment.read', 'attachment.absorb'];
+        if (files.some(f => f.kind === 'image' || f.kind === 'video')) pins.push('looks.convert', 'looks.list');
+        await runAgent(turnId, sessionId, `${text}
+
+${attachments.describe(files)}`, signal, sources, agentModel, pins);
+        return;
+      }
       // The brain: anything that is not an instant lookup goes to a tool-holding fleet agent. Its real
       // tool calls are mirrored into this session, and approval-labelled tools pause for a person.
       if (fleet && mode !== 'quick' && (mode === 'agent' || ['chat', 'risky', 'propose_skill'].includes(intent.type))) {
@@ -532,8 +550,10 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
     emit({ type: 'turn', turnId, state: fields.state });
   }
 
-  function start({ text, sessionId, mode, model }) {
-    const clean = String(text || '').trim();
+  function start({ text, sessionId, mode, model, attachments: attachmentIds }) {
+    const files = attachments && attachmentIds?.length ? attachments.resolve(attachmentIds) : [];
+    if (attachmentIds?.length && !attachments) { const error = new Error('attachments are not available on this server'); error.status = 400; throw error; }
+    const clean = String(text || '').trim() || (files.length ? 'Look at the attached file(s) and tell me what they are.' : '');
     if (!clean) {
       const error = new Error('text is required');
       error.status = 400;
@@ -561,11 +581,13 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
     const userTurn = randomUUID();
     const assistantTurn = randomUUID();
     insertTurn.run(userTurn, sid, 'user', clean, 'idle', null, null, null, null, null, null, now, now);
+    if (files.length) db.prepare('UPDATE fraymus_os_turns SET attachments = ? WHERE id = ?')
+      .run(JSON.stringify(files.map(f => ({ id: f.id, name: f.name, kind: f.kind, bytes: f.bytes, shelfFile: f.shelfFile || null }))), userTurn);
     insertTurn.run(assistantTurn, sid, 'assistant', '', 'thinking', null, null, null, '[]', null, null, now + 1, now + 1);
     const controller = new AbortController();
     controllers.set(assistantTurn, controller);
     emit({ type: 'state', sessionId: sid, turnId: assistantTurn, state: 'thinking' });
-    execute(assistantTurn, sid, clean, controller.signal, ['agent', 'quick'].includes(mode) ? mode : 'auto', model).catch(error => {
+    execute(assistantTurn, sid, clean, controller.signal, ['agent', 'quick'].includes(mode) ? mode : 'auto', model, files).catch(error => {
       console.error('fraymus-os command escaped:', error.message);
     });
     return { sessionId: sid, turnId: assistantTurn, state: 'thinking' };
