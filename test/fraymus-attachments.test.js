@@ -7,7 +7,7 @@ import Database from 'better-sqlite3';
 import { DATA_DIR, REAL_DATA_DIR } from '../server/config.js';
 import { createFraymusOs, installFraymusOsRoutes } from '../server/fraymus-os/index.js';
 import { BOUND_MAX_CHARS, boundResult } from '../server/fleet/harness.js';
-import { createAttachmentStore, createAttachmentTools, chunkText, attachmentType, cleanName } from '../server/fraymus-os/attachments.js';
+import { createAttachmentStore, createAttachmentTools, chunkText, attachmentType, cleanName, pdfTextWithOcr } from '../server/fraymus-os/attachments.js';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 // a 1×1 PNG
@@ -146,4 +146,21 @@ test('the harness bounds a long one-line result by characters, without repeating
   assert.equal(boundResult(line, 'big', 12000).spilled, false, 'a tool that declares a larger bound gets its result whole');
   const short = boundResult('{"ok":true}', 't');
   assert.equal(short.spilled, false);
+});
+
+test('PDF pages without a text layer are read by OCR, capped, and the rest keep their own text', async () => {
+  const pageText = ['Page one has a real text layer with plenty of words on it.', '', 'x'];
+  let text = '', spans = [];
+  pageText.forEach((t, i) => { if (!t) return; const start = text.length + (text ? 2 : 0); text += (text ? '\n\n' : '') + t; spans.push({ page: i + 1, start, end: text.length }); });
+  const asked = [];
+  const read = await pdfTextWithOcr({ pages: 3, text, spans }, async n => { asked.push(n); return n === 2 ? 'Scanned words on page two' : ''; });
+  assert.deepEqual(asked, [2, 3], 'only the thin pages are rendered');
+  assert.deepEqual(read.ocrPages, [2]);
+  assert.match(read.text, /^Page one has a real text layer/);
+  assert.match(read.text, /\[Page 2 — read by OCR\]\nScanned words on page two/);
+  const capped = await pdfTextWithOcr({ pages: 5, text: '', spans: [] }, async n => `p${n}`, { maxPages: 2 });
+  assert.deepEqual(capped.ocrPages, [1, 2]);
+  assert.deepEqual(capped.skippedPages, [3, 4, 5]);
+  const whole = await pdfTextWithOcr({ pages: 1, text: pageText[0], spans: [{ page: 1, start: 0, end: pageText[0].length }] }, async () => { throw new Error('should not OCR'); });
+  assert.equal(whole.ocrPages.length, 0);
 });

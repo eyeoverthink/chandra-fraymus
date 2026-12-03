@@ -45,7 +45,39 @@ export function cleanName(name) {
 
 const stampName = (id, ext) => `${Date.now()}-att-${id.slice(4, 12)}.${ext}`;
 
-export function createAttachmentStore({ db, dataDir = DATA_DIR }) {
+// PDF pages with less text than this are pictures of text (scans, slides): render and OCR them, at most this many per file
+export const PDF_OCR_MIN_CHARS = 40;
+export const PDF_OCR_MAX_PAGES = 12;
+
+/**
+ * Join a parsed PDF's pages, reading the ones without a text layer by OCR.
+ * `spans` come from documents/worker.js ({page, start, end} into `text`); `ocrPage(n)` returns that page's OCR text.
+ */
+export async function pdfTextWithOcr(doc, ocrPage, { minChars = PDF_OCR_MIN_CHARS, maxPages = PDF_OCR_MAX_PAGES } = {}) {
+  const pages = typeof doc.pages === 'number' ? doc.pages : 0;
+  const byPage = new Map();
+  for (const span of doc.spans || []) if (span.page) byPage.set(span.page, (byPage.get(span.page) || '') + (doc.text || '').slice(span.start, span.end));
+  const thin = [];
+  for (let n = 1; n <= pages; n += 1) if ((byPage.get(n) || '').replace(/\s+/g, '').length < minChars) thin.push(n);
+  if (!thin.length) return { text: doc.text || '', ocrPages: [], skippedPages: [] };
+  const tried = thin.slice(0, maxPages), ocrPages = [], failures = [];
+  const ocrText = new Map();
+  for (const n of tried) {
+    try { const t = String(await ocrPage(n) || '').trim(); if (t) { ocrText.set(n, t); ocrPages.push(n); } }
+    catch (error) { failures.push(`page ${n}: ${String(error.message).slice(0, 120)}`); }
+  }
+  const parts = [];
+  for (let n = 1; n <= pages; n += 1) {
+    const own = (byPage.get(n) || '').trim();
+    const read = ocrText.get(n);
+    if (read) parts.push(`[Page ${n} — read by OCR]\n${read}${own ? `\n${own}` : ''}`);
+    else if (own) parts.push(own);
+  }
+  return { text: parts.join('\n\n'), ocrPages, skippedPages: thin.slice(maxPages), failures };
+}
+
+export function createAttachmentStore({ db, dataDir = DATA_DIR, renderPdfPage = null, ocrImage = null }) {
+  const cache = new Map();   // id → read result: OCR of a scanned PDF takes seconds a page; paging must not repeat it
   const dirs = { image: join(dataDir, 'media'), video: join(dataDir, 'video'), other: join(dataDir, 'uploads') };
   db.exec(`CREATE TABLE IF NOT EXISTS fraymus_os_attachments (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, mime TEXT NOT NULL, ext TEXT NOT NULL,
@@ -107,6 +139,20 @@ export function createAttachmentStore({ db, dataDir = DATA_DIR }) {
 
   /** The file's text: read for text, parsed for PDF/Office/ZIP, OCR for pictures, transcribed for audio. */
   async function readText(id, { signal } = {}) {
+    if (cache.has(id)) return cache.get(id);
+    const result = await readUncached(id, { signal });
+    cache.set(id, result);
+    if (cache.size > 20) cache.delete(cache.keys().next().value);
+    return result;
+  }
+
+  async function ocrPng(png, mimeType = 'image/png') {
+    if (ocrImage) return ocrImage(png, mimeType);
+    const { ocrRecognize } = await import('../media/ocr-engine.js');
+    return (await ocrRecognize(png, { mimeType })).text || '';
+  }
+
+  async function readUncached(id, { signal } = {}) {
     const row = get(id);
     if (!row || !existsSync(row.path)) throw Object.assign(new Error(`attachment ${id} not found`), { status: 404 });
     const bytes = readFileSync(row.path);
@@ -114,13 +160,19 @@ export function createAttachmentStore({ db, dataDir = DATA_DIR }) {
     if (row.kind === 'document') {
       const { parseDocument } = await import('../documents/parse.js');
       const doc = await parseDocument(bytes, row.mime, { signal });
-      return { row, text: doc.text || '', method: row.mime === 'application/pdf' ? 'pdf' : 'zip', warnings: doc.warnings || [], pages: typeof doc.pages === 'number' ? doc.pages : undefined };
+      const pages = typeof doc.pages === 'number' ? doc.pages : undefined;
+      if (row.mime !== 'application/pdf') return { row, text: doc.text || '', method: 'zip', warnings: doc.warnings || [] };
+      const render = renderPdfPage || (await import('../ocr/pdf.js')).renderPdfPage;
+      const read = await pdfTextWithOcr(doc, async n => ocrPng((await render(bytes, n, { signal })).png));
+      const warnings = (doc.warnings || []).filter(w => !/no OCR is performed|have no extractable text/.test(w));
+      if (read.ocrPages.length) warnings.push(`${read.ocrPages.length === 1 ? 'Page' : 'Pages'} ${read.ocrPages.join(', ')} had no text layer and ${read.ocrPages.length === 1 ? 'was' : 'were'} read by OCR; check names and numbers from ${read.ocrPages.length === 1 ? 'it' : 'them'}.`);
+      if (read.skippedPages.length) warnings.push(`${read.skippedPages.length} more page(s) without a text layer were not read (OCR is limited to ${PDF_OCR_MAX_PAGES} pages per file).`);
+      if (read.failures?.length) warnings.push(`OCR failed on ${read.failures.length} page(s): ${read.failures.slice(0, 2).join('; ')}`);
+      return { row, text: read.text, method: read.ocrPages.length ? 'pdf+ocr' : 'pdf', warnings, pages, ocrPages: read.ocrPages };
     }
     if (row.kind === 'image') {
       if (!['image/png', 'image/jpeg'].includes(row.mime)) throw new Error(`OCR reads PNG and JPEG; ${row.name} is ${row.mime}. Convert it first or describe what you need.`);
-      const { ocrRecognize } = await import('../media/ocr-engine.js');
-      const result = await ocrRecognize(bytes, { mimeType: row.mime });
-      return { row, text: result.text || '', method: 'ocr' };
+      return { row, text: await ocrPng(bytes, row.mime), method: 'ocr' };
     }
     if (row.kind === 'audio') {
       const { sttTranscribe } = await import('../media/stt-engine.js');
