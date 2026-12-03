@@ -96,7 +96,17 @@ export function normStreet(s) {
 
 /** "100 Grand Ave, Oakland, California 94612" → { number: '100', street: 'Grand Ave', town: 'Oakland', region: 'California' }, or null. Pure. */
 export function parseStreetAddress(s) {
-  const parts = String(s ?? '').split(',').map(p => p.trim()).filter(Boolean);
+  let parts = String(s ?? '').split(',').map(p => p.trim()).filter(Boolean);
+  // no commas ("100 grand ave oakland california 95612"): split after the street word, then before a trailing state/ZIP
+  if (parts.length === 1) {
+    const m = parts[0].match(/^(\d{1,6}[A-Za-z]?\s+.*?\b(?:avenue|ave|av|street|st|road|rd|drive|dr|boulevard|blvd|lane|ln|court|ct|place|pl|parkway|pkwy|highway|hwy|way|terrace|ter|circle|cir|square|sq|trail|trl)\b\.?)\s+(.+)$/i);
+    if (m) {
+      const rest = m[2].replace(/\b\d{5}(?:-\d{4})?\b/g, '').trim();
+      const state = Object.values(US_STATES).find(v => new RegExp(`\\s${v}$`, 'i').test(` ${rest}`)) || (rest.match(/\s([A-Z]{2})$/) && US_STATES[rest.match(/\s([A-Z]{2})$/)[1]]);
+      const town = state ? rest.slice(0, rest.length - (rest.match(new RegExp(`\\s?(${state}|[A-Z]{2})$`, 'i'))?.[0].length || 0)).trim() : rest;
+      parts = [m[1], town, ...(state ? [state] : [])].filter(Boolean);
+    }
+  }
   const m = parts[0]?.match(/^(\d{1,6}[A-Za-z]?)(?:-\d+)?\s+([A-Za-z].+)$/);
   if (!m || parts.length < 2) return null;
   // "Grand Ave" names a street; "Broadway" does not say so, but a ZIP code or a US state after it does
@@ -125,8 +135,9 @@ export function pickAddress(buildings, streetPts, number, maxM = 80) {
 }
 
 const ADDRESS_ROAD_ZOOM = 14, ADDRESS_RADIUS_KM = 8, ADDRESS_BUILDING_TILES = 48;
-async function findAddress(addr, deps = {}) {
+export async function findAddress(addr, deps = {}) {
   const tried = [];
+  if (addr.town === addr.town.toLowerCase()) addr = { ...addr, town: addr.town.replace(/\b\w/g, c => c.toUpperCase()) };   // article titles are capitalised
   const wikiCoords = deps.wikiCoords || (async n => (wikiSource() ? wikiSource().coords(n) : {}));
   const towns = deps.towns || (async () => (await Promise.all((await listArchives()).map(a => townsOf(a).catch(() => [])))).flat());
   // 1. the town: its article ("Oakland, California" before "Oakland"), else the map's towns

@@ -101,3 +101,8 @@ test('a same-named place far from where the person said is refused, not returned
   assert.equal(r.found, false);
   assert.ok(r.tried.some(t => /different place of that name/.test(t)));
 });
+
+test('an address typed without commas is still split into street, town and state', () => {
+  assert.deepEqual(parseStreetAddress('100 grand ave oakland california 95612'), { number: '100', street: 'grand ave', town: 'oakland', region: 'California' });
+  assert.deepEqual(parseStreetAddress('100 Grand Ave Oakland CA 94612'), { number: '100', street: 'Grand Ave', town: 'Oakland', region: 'California' });
+});

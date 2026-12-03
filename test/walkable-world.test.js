@@ -287,3 +287,11 @@ test('a built world page opens in a real browser, shows land, walks on the groun
 });
 
 after(async () => { const { closeBrowser } = await import('../server/media/page-builder.js'); await closeBrowser(); });
+
+test('a world request that names a street address is recognised as one ("3d" is not a house number)', async () => {
+  const { addressInRequest } = await import('../server/media/world-builder.js');
+  assert.deepEqual(addressInRequest('build a 3d map of 100 grand ave oakland california 95612'), { number: '100', street: 'grand ave', town: 'oakland', region: 'California' });
+  assert.deepEqual(addressInRequest('creade a 3d map for 100 Grand Ave, Oakland, California 94612'), { number: '100', street: 'Grand Ave', town: 'Oakland', region: 'California' });
+  assert.equal(addressInRequest('a walkable world of the Isle of Skye'), null);
+  assert.equal(addressInRequest('make 3 worlds of Edinburgh'), null);
+});

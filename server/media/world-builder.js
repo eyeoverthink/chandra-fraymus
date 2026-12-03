@@ -36,6 +36,7 @@ import { depthToTerrain } from './picture-depth.js';
 import { pickWorker, runOnWorker } from './workers.js';
 import { placeGeographically, realElevation, heightsFromElevation, ontoLand, realElevationScale, landmarkScaleFor, colourRealGround } from './geo-terrain.js';
 import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-ground.js';
+import { findAddress, parseStreetAddress } from './map-tools.js';
 // buildings stand at their true height while the land under them is drawn EXAGGERATION times taller: true height reads
 // right to a walker in a town and does not turn a street into a canyon
 const BUILDING_SCALE = 1 / 3;   // the renderer draws all relief at geo-terrain EXAGGERATION (3×); a building is shown at its true height
@@ -496,8 +497,64 @@ async function groundGeography(id, spec, facts, places, fixes) {
   if (!g) { fixes.push(`positions not geographic: fewer than two landmarks have coordinates in ${facts.source}`); return; }
   for (const n of spec.landmarks.filter(l => !coords[l.name]).map(l => l.name)) fixes.push(`landmark "${n}" left out: no coordinates in the article to place it by`);
   for (const n of g.outside) fixes.push(`landmark "${n}" left out: it lies far outside the area the others cover`);
+  await realGroundAt(id, spec, g, fixes, `${facts.source}`);
+}
+
+/**
+ * A world around a street address ("a 3d map of 100 Grand Ave, Oakland"): no article describes an address, so the
+ * address itself is placed (map-tools findAddress: the building with that number on that street) and the named places
+ * of NOMAD's map within ADDRESS_LANDMARK_KM become the landmarks. Nothing is written by a model: every name and
+ * position is the map's. Returns { spec, fixes, g, facts }; throws with what was tried when the address cannot be placed.
+ */
+export const ADDRESS_LANDMARK_KM = 0.9;
+const ADDRESS_SKIP_KINDS = new Set(['locality', 'macrohood', 'county', 'region', 'state', 'country', 'city', 'town']);
+export function addressInRequest(request) {
+  // try each number that starts a word ("3d map of 100 grand ave…": "3d" is not a house number, "100" is)
+  const text = String(request || '').replace(/[.?!]+$/, '');
+  for (const m of text.matchAll(/(?:^|\s)(\d{1,6})\s+[A-Za-z]/g)) {
+    const found = parseStreetAddress(text.slice(m.index + m[0].indexOf(m[1])));
+    if (found && !/\b(of|for|at|to|in)\b/i.test(found.street)) return found;
+  }
+  return null;
+}
+async function addressWorld(id, addr) {
+  setW(id, { stage: 'placing the address' });
+  const where = await findAddress(addr);
+  if (!where.found) throw new Error(`could not place ${addr.number} ${addr.street}, ${addr.town}: ${where.tried.join('; ')}`);
+  const fixes = [`placed ${where.name} at ${where.lat}, ${where.lon} (${where.precision === 'building' ? 'its numbered building' : 'the street only'}): ${where.source}`];
+  if (where.note) fixes.push(where.note);
+  const centre = { lat: where.lat, lon: where.lon };
+  const named = await mapGround({ centre, halfKm: ADDRESS_LANDMARK_KM * 1.3 }, { namesOnly: true });
+  if (!named.ok) fixes.push(`no nearby places named: ${named.note}`);
+  const kmTo = n => Math.hypot((n.lat - centre.lat) * 111, (n.lon - centre.lon) * 111 * Math.cos(centre.lat * Math.PI / 180));
+  const near = (named.ok ? named.names : [])
+    .filter(n => !ADDRESS_SKIP_KINDS.has(n.kind))
+    .map(n => ({ ...n, km: kmTo(n) }))
+    .filter(n => n.km <= ADDRESS_LANDMARK_KM && n.km > 0.03)
+    .sort((a, b) => a.rank - b.rank || a.km - b.km)
+    .slice(0, MAX_LANDMARKS - 1);
+  const here = { name: where.name.split(',')[0], kind: 'tower', color: '#e63946', x: 0, z: 0 };
+  // the map says what a place is: a neighbourhood is an area of houses (not a tower; "Adams Point" is not a peak)
+  const MAP_KIND = { neighbourhood: 'village', suburb: 'village', hamlet: 'village', village: 'village', park: 'grove', garden: 'grove', station: 'depot', peak: 'peak', castle: 'castle', monument: 'monument', attraction: 'monument', bridge: 'bridge' };
+  const lms = [here, ...near.map(n => { const kind = MAP_KIND[n.kind] || kindFor(n.name, null); return { name: n.name, kind, color: KIND_COLOUR[kind] || '#f4a261', x: 0, z: 0 }; })];
+  const coords = { [here.name]: centre };
+  for (const n of near) { coords[n.name] = { lat: n.lat, lon: n.lon }; fixes.push(`landmark "${n.name}" (${n.kind}, ${Math.round(n.km * 1000)} m away) from NOMAD's offline map`); }
+  // a real map needs two placed points; with no named neighbour a marker 500 m north keeps the address in the middle
+  if (lms.length < 2) {
+    lms.push({ name: 'North', kind: 'monument', color: KIND_COLOUR.monument, x: 0, z: 0 });
+    coords.North = { lat: centre.lat + 0.0045, lon: centre.lon };
+    fixes.push('no named place within reach on the map: a marker 500 m north keeps the address in the middle');
+  }
+  const { spec } = checkWorldSpec({ name: where.name, summary: `${where.name} on real ground: the streets, the buildings at their mapped height and the places around it, from NOMAD's offline map.`, landmarks: lms });
+  spec.landmarks = lms;   // the map's own names: there is no article to check them against
+  const g = placeGeographically(lms, coords, centre);
+  return { spec, fixes, g, facts: { text: null, source: 'NOMAD offline map (Protomaps © OpenStreetMap contributors)', why: 'a street address: placed from the map, not described by an article' } };
+}
+
+/** The real ground under a placed world: elevation tiles, then NOMAD's offline map (land cover, roads, buildings). */
+async function realGroundAt(id, spec, g, fixes, positions) {
   spec.landmarks = g.landmarks;
-  spec.geo = { centre: g.centre, halfKm: g.halfKm, kmAcross: +(2 * g.halfKm / 0.84).toFixed(1), positions: `${facts.source}` };
+  spec.geo = { centre: g.centre, halfKm: g.halfKm, kmAcross: +(2 * g.halfKm / 0.84).toFixed(1), positions };
   setW(id, { stage: 'reading the real ground' });
   try {
     const e = await realElevation(g);
@@ -571,16 +628,27 @@ async function runWorld(id, { request, file }) {
       data = await worldFromPicture(bytes, { depth: dp.depth });
       if (dp.depth && !data.fromDepth) depthNote = 'the depth map was measured, but too little of the picture is land to place; brightness was used as the height';
     }
-    const facts = request ? await groundFacts(placeOf(request)) : { text: null, why: 'made from a picture' };
-    // the whole article: landmark names are checked against it (the Cuillin is not in Skye's opening paragraphs) and its
-    // real place names are handed to the writer
-    let article = null, places = [];
-    if (facts.text && facts.article) { setW(id, { stage: 'reading the whole article' }); article = (await facts.article()) || null; places = placeNames(article || facts.text, { exclude: placeOf(request) }); }
-    setW(id, { facts: { source: facts.source || null, url: facts.url || null, why: facts.why, articleChars: article ? article.length : 0, places: places.slice(0, 12).map(p => p.name) } });
-    const { spec, fixes, attempts } = request
-      ? await writeSpec(id, request, facts, { article, places })
-      : { spec: checkWorldSpec({ name: `World from ${file}`, summary: data?.fromDepth ? 'The scene in a picture, rebuilt from its measured depth: walk into it from where the camera stood.' : 'A landscape read from a picture: its brightness is the height, its colours the ground.', water: 0.12, landmarks: data?.summits || [] }).spec, fixes: [], attempts: 0 };
-    if (request && facts.text && facts.coords) await groundGeography(id, spec, facts, places, fixes);
+    // a street address is placed from the map, not described by an article
+    const addr = request && !file ? addressInRequest(request) : null;
+    let facts, spec, fixes, attempts = 0;
+    if (addr) {
+      const aw = await addressWorld(id, addr);
+      ({ facts, spec, fixes } = aw);
+      setW(id, { facts: { source: facts.source, url: null, why: facts.why, articleChars: 0, places: spec.landmarks.map(l => l.name) } });
+      if (aw.g) await realGroundAt(id, spec, aw.g, fixes, facts.source);
+      else fixes.push('the address could not be laid out on a map grid; the ground is invented');
+    } else {
+      facts = request ? await groundFacts(placeOf(request)) : { text: null, why: 'made from a picture' };
+      // the whole article: landmark names are checked against it (the Cuillin is not in Skye's opening paragraphs) and its
+      // real place names are handed to the writer
+      let article = null, places = [];
+      if (facts.text && facts.article) { setW(id, { stage: 'reading the whole article' }); article = (await facts.article()) || null; places = placeNames(article || facts.text, { exclude: placeOf(request) }); }
+      setW(id, { facts: { source: facts.source || null, url: facts.url || null, why: facts.why, articleChars: article ? article.length : 0, places: places.slice(0, 12).map(p => p.name) } });
+      ({ spec, fixes, attempts } = request
+        ? await writeSpec(id, request, facts, { article, places })
+        : { spec: checkWorldSpec({ name: `World from ${file}`, summary: data?.fromDepth ? 'The scene in a picture, rebuilt from its measured depth: walk into it from where the camera stood.' : 'A landscape read from a picture: its brightness is the height, its colours the ground.', water: 0.12, landmarks: data?.summits || [] }).spec, fixes: [], attempts: 0 });
+      if (request && facts.text && facts.coords) await groundGeography(id, spec, facts, places, fixes);
+    }
     if (data) {
       const { summits, skyShare, fromDepth, ...rest } = data; spec.data = rest; spec.water = Math.min(spec.water, 0.15);
       if (fromDepth) {
