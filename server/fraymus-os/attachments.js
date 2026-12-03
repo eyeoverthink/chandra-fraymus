@@ -76,7 +76,22 @@ export async function pdfTextWithOcr(doc, ocrPage, { minChars = PDF_OCR_MIN_CHAR
   return { text: parts.join('\n\n'), ocrPages, skippedPages: thin.slice(maxPages), failures };
 }
 
-export function createAttachmentStore({ db, dataDir = DATA_DIR, renderPdfPage = null, ocrImage = null }) {
+/** Audio → text with faster-whisper on a worker machine (kind "transcribe"), or null with a note when none can take it. */
+async function defaultTranscribeOnWorker(row, bytes) {
+  const { pickWorker, runOnWorker } = await import('../media/workers.js');
+  const picked = await pickWorker('transcribe');
+  if (!picked.worker) return { text: null, note: `no machine can run Whisper (${String(picked.why).slice(0, 160)})` };
+  const outDir = join(DATA_DIR, 'uploads', `${row.id}-transcript`);
+  mkdirSync(outDir, { recursive: true });
+  const r = await runOnWorker(picked.worker, { id: `${row.id}-stt`, kind: 'transcribe', spec: {}, files: { [`audio.${row.ext}`]: bytes }, purpose: `transcript of attachment ${row.name}` },
+    { outDir, timeoutMs: 900_000 });
+  const f = r.outputs.find(o => o.name === 'transcript.json');
+  if (!f) throw new Error('the worker sent no transcript');
+  const segs = JSON.parse(readFileSync(f.path, 'utf8'));
+  return { text: segs.map(s => s.text).join(' ').replace(/\s+/g, ' '), by: picked.worker.name };
+}
+
+export function createAttachmentStore({ db, dataDir = DATA_DIR, renderPdfPage = null, ocrImage = null, transcribeOnWorker = null }) {
   const cache = new Map();   // id → read result: OCR of a scanned PDF takes seconds a page; paging must not repeat it
   const dirs = { image: join(dataDir, 'media'), video: join(dataDir, 'video'), other: join(dataDir, 'uploads') };
   db.exec(`CREATE TABLE IF NOT EXISTS fraymus_os_attachments (
@@ -175,9 +190,21 @@ export function createAttachmentStore({ db, dataDir = DATA_DIR, renderPdfPage = 
       return { row, text: await ocrPng(bytes, row.mime), method: 'ocr' };
     }
     if (row.kind === 'audio') {
+      // Whisper on a worker first (fraymus-home has faster-whisper; this PC may only have Windows SAPI, which turned a
+      // clear narration into "Blasted clinically minor you love your" at confidence 0.06), then the local cascade.
+      const notes = [];
+      try {
+        const heard = await (transcribeOnWorker || defaultTranscribeOnWorker)(row, bytes);
+        if (heard?.text?.trim()) return { row, text: heard.text.trim(), method: `whisper:${heard.by}`, warnings: [] };
+        if (heard?.note) notes.push(heard.note);
+      } catch (error) { notes.push(`Whisper on a worker failed (${String(error.message).slice(0, 160)})`); }
       const { sttTranscribe } = await import('../media/stt-engine.js');
       const result = await sttTranscribe(row.path);
-      return { row, text: result.text || '', method: `stt:${result.engine || 'local'}` };
+      const text = String(result.transcript ?? result.text ?? '').trim();
+      const confidence = typeof result.confidence === 'number' ? result.confidence : null;
+      const warnings = notes.map(n => `${n}; used this machine's speech engine instead.`);
+      if (confidence != null && confidence < 0.5) warnings.push(`The local speech engine (${result.engine || 'local'}) is unsure of this transcript (confidence ${confidence.toFixed(2)}): it may be wrong. Say so rather than relying on it.`);
+      return { row, text, method: `stt:${result.engine || 'local'}`, warnings, ...(confidence != null ? { confidence } : {}) };
     }
     throw new Error(`${row.name} is a ${row.kind}; it has no text to read. Use it as shelf file "${row.shelfFile}" with a Looks tool.`);
   }

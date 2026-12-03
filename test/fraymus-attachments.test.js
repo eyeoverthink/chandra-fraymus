@@ -164,3 +164,15 @@ test('PDF pages without a text layer are read by OCR, capped, and the rest keep 
   const whole = await pdfTextWithOcr({ pages: 1, text: pageText[0], spans: [{ page: 1, start: 0, end: pageText[0].length }] }, async () => { throw new Error('should not OCR'); });
   assert.equal(whole.ocrPages.length, 0);
 });
+
+test('audio is transcribed by Whisper on a worker when one can take it', async () => {
+  const db = new Database(':memory:');
+  const asked = [];
+  const store = createAttachmentStore({ db, dataDir: scratchDir('audio'), transcribeOnWorker: async (row, bytes) => { asked.push([row.ext, bytes.length]); return { text: '  Vaughn said the monitor did a good job.  ', by: 'home' }; } });
+  const row = store.save({ buffer: Buffer.from('RIFF....WAVEfmt '), name: 'note.wav' });
+  const read = await store.readText(row.id);
+  assert.deepEqual(asked, [['wav', 16]]);
+  assert.equal(read.method, 'whisper:home');
+  assert.equal(read.text, 'Vaughn said the monitor did a good job.');
+  db.close();
+});

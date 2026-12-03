@@ -50,8 +50,8 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.7.0"
-KINDS = ("stills", "i2v", "mesh", "video", "inpaint", "matte", "depth", "music")
+VERSION = "1.8.0"
+KINDS = ("stills", "i2v", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,60}$")
@@ -560,7 +560,17 @@ class Worker:
             if not self.comfy_alive() and not (self.a.comfy_python and os.path.exists(self.a.comfy_python)):
                 music["problems"].append("ComfyUI is not running and --comfy-python is not set to start it")
         music["ready"] = not music["problems"]
-        self._cap = {"stills": stills, "i2v": i2v, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "depth": depth, "music": music}
+        transcribe = {"ready": False, "problems": [], "engine": "faster-whisper (CPU)", "model": self.studio_env().get("STUDIO_WHISPER")}
+        if not transcribe["model"]:
+            transcribe["problems"].append("no Whisper model is named (--studio-env STUDIO_WHISPER=...)")
+        if not (self.a.studio_python and os.path.exists(self.a.studio_python)):
+            import importlib.util as _u
+            if not _u.find_spec("faster_whisper"):
+                transcribe["problems"].append("no Python with faster-whisper (--studio-python)")
+        if not shutil.which("ffmpeg"):
+            transcribe["problems"].append("ffmpeg is not on PATH")
+        transcribe["ready"] = not transcribe["problems"]
+        self._cap = {"stills": stills, "i2v": i2v, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "depth": depth, "music": music, "transcribe": transcribe}
         self._cap_at = time.time()
         return self._cap
 
@@ -642,7 +652,7 @@ class Worker:
     def run(self, j):
         t0 = time.time()
         try:
-            {"stills": self.run_stills, "i2v": self.run_i2v, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "depth": self.run_depth, "music": self.run_music}[j["kind"]](j)
+            {"stills": self.run_stills, "i2v": self.run_i2v, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "depth": self.run_depth, "music": self.run_music, "transcribe": self.run_transcribe}[j["kind"]](j)
             out_dir = os.path.join(self.job_dir(j["id"]), "out")
             j["files"] = [{"name": n, "bytes": os.path.getsize(os.path.join(out_dir, n)), "sha256": sha256_file(os.path.join(out_dir, n))}
                           for n in sorted(os.listdir(out_dir)) if os.path.isfile(os.path.join(out_dir, n)) and SAFE_NAME.match(n)]
@@ -955,6 +965,19 @@ print(json.dumps([{"start": round(s.start, 1), "end": round(s.end, 1), "text": s
             raise ValueError("image.png is missing")
         j["stage"] = "measuring depth (Depth Anything V2)"
         j["detail"] = depth_map(self.a.depth_model, src, os.path.join(self.job_dir(j["id"]), "out", "depth.png"))
+
+    def run_transcribe(self, j):
+        """audio.<ext> -> transcript.json (segments with start, end, text). Whisper on the CPU, no card lock: the same reader
+        that checks sung lyrics (hear), used for a voice note or recording a person attached on the hub."""
+        src_dir = os.path.join(self.job_dir(j["id"]), "in")
+        names = [n for n in os.listdir(src_dir) if n.startswith("audio.")]
+        if not names:
+            raise ValueError("audio.<ext> is missing")
+        j["stage"] = "transcribing (faster-whisper)"
+        heard = self.hear(os.path.join(src_dir, names[0]), os.path.join(self.job_dir(j["id"]), "out", "transcript.json"))
+        if not heard.get("ok"):
+            raise RuntimeError(heard.get("error") or "transcription failed")
+        j["detail"] = heard
 
     def run_inpaint(self, j):
         """image.png (alpha 0 = repaint) -> plate.png. Holds the card lock like stills."""
