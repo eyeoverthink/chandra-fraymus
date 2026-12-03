@@ -13,7 +13,7 @@
  *   of interest within the radius.
  * map.regions: the areas NOMAD has maps for.
  */
-import { mapGround, listArchives, archiveAt, mapsConfig, matchMapName, normName, COVER_NAMES } from './map-ground.js';
+import { mapGround, listArchives, archiveAt, archiveFor, mapsConfig, matchMapName, normName, COVER_NAMES } from './map-ground.js';
 import { decodeMvt, lonLatToTile, tileToLonLat } from './pmtiles-reader.js';
 import { kiwixHttpConfig, kiwixHttpSource, pool } from './kiwix-http.js';
 import { kmFrom } from './geo-terrain.js';
@@ -70,6 +70,128 @@ async function townsOf(arc) {
   return job;
 }
 
+// ── street addresses: "100 Grand Ave, Oakland, California 94612" ────────────────────────────────────────────────
+// Protomaps names every road and, at z15, gives buildings an addr_housenumber (no street on the building). So an address
+// is placed by: the town → roads with that street's name near it → a building numbered so that lies along that street.
+const SUFFIX = { ave: 'avenue', av: 'avenue', st: 'street', str: 'street', rd: 'road', dr: 'drive', blvd: 'boulevard', bl: 'boulevard', ln: 'lane',
+  ct: 'court', pl: 'place', pkwy: 'parkway', hwy: 'highway', ter: 'terrace', terr: 'terrace', cir: 'circle', sq: 'square', trl: 'trail', wy: 'way', fwy: 'freeway' };
+const DIRS = { n: 'north', s: 'south', e: 'east', w: 'west', ne: 'northeast', nw: 'northwest', se: 'southeast', sw: 'southwest' };
+const STREET_WORD = /\b(avenue|ave|av|street|st|str|road|rd|drive|dr|boulevard|blvd|lane|ln|court|ct|place|pl|parkway|pkwy|highway|hwy|way|terrace|ter|circle|cir|square|sq|trail|trl|row|close|crescent|freeway|fwy)\b\.?/i;
+const US_STATES = { AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California', CO: 'Colorado', CT: 'Connecticut', DE: 'Delaware',
+  FL: 'Florida', GA: 'Georgia', HI: 'Hawaii', ID: 'Idaho', IL: 'Illinois', IN: 'Indiana', IA: 'Iowa', KS: 'Kansas', KY: 'Kentucky', LA: 'Louisiana',
+  ME: 'Maine', MD: 'Maryland', MA: 'Massachusetts', MI: 'Michigan', MN: 'Minnesota', MS: 'Mississippi', MO: 'Missouri', MT: 'Montana', NE: 'Nebraska',
+  NV: 'Nevada', NH: 'New Hampshire', NJ: 'New Jersey', NM: 'New Mexico', NY: 'New York', NC: 'North Carolina', ND: 'North Dakota', OH: 'Ohio',
+  OK: 'Oklahoma', OR: 'Oregon', PA: 'Pennsylvania', RI: 'Rhode Island', SC: 'South Carolina', SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas',
+  UT: 'Utah', VT: 'Vermont', VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming', DC: 'District of Columbia' };
+
+/** "Grand Ave." / "W Grand Av" → "grand avenue" / "west grand avenue". Pure. */
+export function normStreet(s) {
+  const words = String(s ?? '').toLowerCase().replace(/[.,#]/g, ' ').split(/\s+/).filter(Boolean);
+  return words.map((w, i) => {
+    if (i === words.length - 1 && SUFFIX[w]) return SUFFIX[w];          // the street type is the last word
+    if (i === 0 && words.length > 1 && DIRS[w]) return DIRS[w];          // a direction is the first
+    return w;
+  }).join(' ');
+}
+
+/** "100 Grand Ave, Oakland, California 94612" → { number: '100', street: 'Grand Ave', town: 'Oakland', region: 'California' }, or null. Pure. */
+export function parseStreetAddress(s) {
+  const parts = String(s ?? '').split(',').map(p => p.trim()).filter(Boolean);
+  const m = parts[0]?.match(/^(\d{1,6}[A-Za-z]?)(?:-\d+)?\s+([A-Za-z].+)$/);
+  if (!m || parts.length < 2) return null;
+  // "Grand Ave" names a street; "Broadway" does not say so, but a ZIP code or a US state after it does
+  const tail = parts.slice(1).join(', ');
+  if (!STREET_WORD.test(m[2]) && !/\b\d{5}(?:-\d{4})?\b/.test(tail) && !parts.slice(1).some(p => US_STATES[p.toUpperCase()] || Object.values(US_STATES).includes(p) || /\s[A-Z]{2}$/.test(p))) return null;
+  const rest = parts.slice(1).map(p => p.replace(/\b\d{5}(?:-\d{4})?\b/g, '').replace(/\bUSA?\b|\bUnited States\b/gi, '').trim()).filter(Boolean);
+  if (!rest.length) return null;
+  let region = null;
+  const last = rest[rest.length - 1];
+  const abbr = last.match(/^([A-Z]{2})$/) || last.match(/^(.+?)\s+([A-Z]{2})$/);
+  if (rest.length >= 2) region = US_STATES[last.toUpperCase()] || last;
+  else if (abbr && abbr[2] && US_STATES[abbr[2]]) { region = US_STATES[abbr[2]]; rest[0] = abbr[1]; }
+  return { number: m[1], street: m[2].replace(/\.$/, ''), town: rest[0], region };
+}
+
+/** Of the numbered buildings, the one with this number nearest the street (within maxM metres). Pure. */
+export function pickAddress(buildings, streetPts, number, maxM = 80) {
+  let best = null;
+  for (const b of buildings) {
+    if (String(b.number).toLowerCase() !== String(number).toLowerCase()) continue;
+    let d = Infinity;
+    for (const p of streetPts) { const k = kmFrom(b, p); d = Math.min(d, Math.hypot(k.e, k.n) * 1000); }
+    if (d <= maxM && (!best || d < best.m)) best = { ...b, m: Math.round(d) };
+  }
+  return best;
+}
+
+const ADDRESS_ROAD_ZOOM = 14, ADDRESS_RADIUS_KM = 8, ADDRESS_BUILDING_TILES = 48;
+async function findAddress(addr, deps = {}) {
+  const tried = [];
+  const wikiCoords = deps.wikiCoords || (async n => (wikiSource() ? wikiSource().coords(n) : {}));
+  const towns = deps.towns || (async () => (await Promise.all((await listArchives()).map(a => townsOf(a).catch(() => [])))).flat());
+  // 1. the town: its article ("Oakland, California" before "Oakland"), else the map's towns
+  let town = null;
+  const titles = [...new Set([addr.region ? `${addr.town}, ${addr.region}` : null, addr.town].filter(Boolean))];
+  const w = await wikiCoords(titles).catch(e => { tried.push(`Wikipedia: ${e.message}`); return {}; });
+  for (const t of titles) if (w[t]) { town = { name: w[t].title || t, lat: w[t].lat, lon: w[t].lon, by: 'Wikipedia (NOMAD library)' }; break; }
+  if (!town) { const t = matchMapName(addr.town, await towns().catch(() => [])); if (t) town = { name: t.name, lat: t.lat, lon: t.lon, by: 'NOMAD offline map (towns)' }; }
+  if (!town) return { found: false, name: addr.town, tried: [...tried, `the town "${addr.town}" could not be placed`] };
+  // 2. the street: roads with that name within ADDRESS_RADIUS_KM of the town
+  const list = await listArchives();
+  const arc = archiveFor(list, town.lat, town.lon);
+  if (!arc) return { found: false, name: addr.street, tried: [...tried, `no NOMAD map covers ${town.name}`] };
+  const a = archiveAt(arc.url), want = normStreet(addr.street), z = Math.min(ADDRESS_ROAD_ZOOM, arc.maxZoom);
+  const dLat = ADDRESS_RADIUS_KM / 111, dLon = ADDRESS_RADIUS_KM / (111 * Math.cos(town.lat * Math.PI / 180));
+  const p0 = lonLatToTile(town.lon - dLon, town.lat + dLat, z), p1 = lonLatToTile(town.lon + dLon, town.lat - dLat, z);
+  const cells = [];
+  for (let y = Math.floor(p0.y); y <= Math.floor(p1.y); y++) for (let x = Math.floor(p0.x); x <= Math.floor(p1.x); x++) cells.push([x, y]);
+  const pts = [], tilesOf15 = new Set(), similar = new Set();
+  await pool(cells, 8, async ([x, y]) => {
+    const raw = await a.tile(z, x, y);
+    if (!raw) return;
+    const L = decodeMvt(raw, { only: ['roads'] }).roads;
+    for (const f of L?.features || []) {
+      const name = f.props['name:en'] || f.props.name;
+      if (f.type !== 'line' || !name) continue;
+      const n = normStreet(name);
+      if (n !== want) { if (n.includes(want) || want.includes(n.replace(/^(north|south|east|west) /, ''))) similar.add(String(name)); continue; }
+      for (const part of f.parts) for (const [px, py] of part) {
+        const ll = tileToLonLat(x + px / L.extent, y + py / L.extent, z);
+        if (Math.abs(ll.lat - town.lat) > dLat || Math.abs(ll.lon - town.lon) > dLon) continue;
+        pts.push({ lat: ll.lat, lon: ll.lon, name: String(name) });
+        const t15 = lonLatToTile(ll.lon, ll.lat, 15); tilesOf15.add(`${Math.floor(t15.x)}/${Math.floor(t15.y)}`);
+      }
+    }
+  });
+  if (!pts.length) return { found: false, name: addr.street, tried: [...tried, `no road named "${addr.street}" within ${ADDRESS_RADIUS_KM} km of ${town.name}${similar.size ? ` (similar: ${[...similar].slice(0, 4).join(', ')})` : ''}`] };
+  // 3. the house: a z15 building with that number along the street
+  const buildings = [];
+  const t15 = [...tilesOf15].slice(0, ADDRESS_BUILDING_TILES).map(k => k.split('/').map(Number));
+  if (arc.maxZoom >= 15) await pool(t15, 6, async ([x, y]) => {
+    const raw = await a.tile(15, x, y);
+    if (!raw) return;
+    const L = decodeMvt(raw, { only: ['buildings'] }).buildings;
+    for (const f of L?.features || []) {
+      const num = f.props.addr_housenumber;
+      if (num == null || String(num).toLowerCase() !== String(addr.number).toLowerCase() || !f.parts[0]?.length) continue;
+      const ring = f.parts[0], c = ring.reduce((s, [px, py]) => [s[0] + px, s[1] + py], [0, 0]).map(v => v / ring.length);
+      const ll = tileToLonLat(x + c[0] / L.extent, y + c[1] / L.extent, 15);
+      buildings.push({ lat: ll.lat, lon: ll.lon, number: String(num) });
+    }
+  });
+  const streetName = pts[0].name;
+  const hit = pickAddress(buildings, pts, addr.number);
+  const label = `${addr.number} ${streetName}, ${town.name}`;
+  if (hit) return { found: true, name: label, kind: 'address', lat: r5(hit.lat), lon: r5(hit.lon), precision: 'building',
+    source: `NOMAD offline map ${arc.name}: the building numbered ${addr.number}, ${hit.m} m from ${streetName} (Protomaps © OpenStreetMap contributors)`,
+    from: { place: town.name, ...bearing(town, hit) }, tried };
+  // no numbered building: the point of the street nearest the town centre, and say exactly that
+  const near = pts.reduce((b, p) => { const k = kmFrom(town, p), d = Math.hypot(k.e, k.n); return !b || d < b.d ? { ...p, d } : b; }, null);
+  return { found: true, name: `${streetName}, ${town.name}`, kind: 'street', lat: r5(near.lat), lon: r5(near.lon), precision: 'street',
+    note: `The map has no building numbered ${addr.number} along ${streetName}, so this is the street (its point nearest ${town.name}'s centre), not the house itself.`,
+    source: `NOMAD offline map ${arc.name} (Protomaps © OpenStreetMap contributors)`, from: { place: town.name, ...bearing(town, near) }, tried };
+}
+
 let wiki = null;
 const wikiSource = () => { if (wiki === null) { const c = kiwixHttpConfig(); wiki = c.ready ? kiwixHttpSource(c) : false; } return wiki || null; };
 
@@ -79,6 +201,9 @@ export async function findPlace(name, { near = null, radiusKm = 15 } = {}, deps 
   const towns = deps.towns || (async () => (await Promise.all((await listArchives()).map(a => townsOf(a).catch(() => [])))).flat());
   const q = clip(String(name ?? '').trim(), 120);
   if (q.length < 2) throw Object.assign(new Error('say which place'), { status: 400 });
+  // a street address ("100 Grand Ave, Oakland, CA 94612") is placed by street and house number, never split as "X near Y"
+  const addr = parseStreetAddress(near ? `${q}, ${near}` : q);
+  if (addr) return findAddress(addr, deps);
   const tried = [];
   // "Old Town, Edinburgh" / "Bell Rock in Sedona" / "X near Y": the first part near the second
   const split = !near && q.match(/^(.+?)(?:\s*,\s*|\s+(?:in|near|by)\s+)(.+)$/i);
@@ -104,10 +229,14 @@ export async function findPlace(name, { near = null, radiusKm = 15 } = {}, deps 
     } else tried.push(g.note);
   }
   const w = await wikiCoords([q]).catch(e => { tried.push(`Wikipedia: ${e.message}`); return {}; });
+  // an article of that name far from where the person said it is is another place with the same name (1 Broadway in New York, not Oakland)
+  const far = around && w[q] && bearing(around, w[q]).km > Math.max(50, (Number(radiusKm) || 15) * 3);
+  if (far) { tried.push(`Wikipedia's "${w[q].title || q}" is ${bearing(around, w[q]).text} from ${near}: a different place of that name`); delete w[q]; }
   if (w[q]) return { found: true, name: w[q].title || q, kind: 'article', lat: r5(w[q].lat), lon: r5(w[q].lon), source: 'Wikipedia (NOMAD library)', from: around && near ? { place: near, ...bearing(around, w[q]) } : null, tried };
   tried.push('no Wikipedia article with coordinates by that name');
   const all = await towns().catch(e => { tried.push(`map towns: ${e.message}`); return []; });
-  const t = matchMapName(q, all);
+  let t = matchMapName(q, all);
+  if (t && around && bearing(around, t).km > Math.max(50, (Number(radiusKm) || 15) * 3)) { tried.push(`the map's town "${t.name}" is ${bearing(around, t).text} from ${near}: a different place of that name`); t = null; }
   if (t) return { found: true, name: t.name, kind: t.kind, lat: t.lat, lon: t.lon, source: 'NOMAD offline map (towns)', from: around && near ? { place: near, ...bearing(around, t) } : null, tried };
   tried.push(`not among ${all.length} towns on NOMAD's maps`);
   return { found: false, name: q, tried };
@@ -151,9 +280,9 @@ export function createMapTools() {
   return [
     {
       name: 'map.find_place', group: 'map', risk: 'safe',
-      description: 'Where is a place: town, landmark, park, mountain, neighbourhood, street. Gives its coordinates and, with `near`, how far and which direction from another place ("Bell Rock" near "Sedona"). Offline: NOMAD\'s maps and offline Wikipedia, nothing leaves the private network.',
+      description: 'Where is a place or a street address: town, landmark, park, mountain, neighbourhood, street, "100 Grand Ave, Oakland, CA". Gives its coordinates and, with `near`, how far and which direction from another place ("Bell Rock" near "Sedona"). Offline: NOMAD\'s maps and offline Wikipedia, nothing leaves the private network.',
       parameters: { type: 'object', required: ['name'], properties: {
-        name: { type: 'string', description: 'the place to find; add its town or region if it is not a town itself ("Old Town, Edinburgh")' },
+        name: { type: 'string', description: 'the place to find; add its town or region if it is not a town itself ("Old Town, Edinburgh"); a street address goes in whole ("100 Grand Ave, Oakland, California 94612")' },
         near: { type: 'string', description: 'optional: a town or "lat,lon" to search around (finds smaller places the map names)' },
         radiusKm: { type: 'number', description: 'optional: how far around `near` to look, in km (1-40)' },
       } },
