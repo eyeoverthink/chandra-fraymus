@@ -51,7 +51,11 @@ export function parseHosts(spec, { fallbackRemote = '' } = {}) {
     const slots = Math.min(8, Math.max(1, parseInt(o.slots, 10) || (remoteIndex === 0 ? 2 : 1)));
     const slow = Math.min(10, Math.max(1, Number(o.slow) || 1));
     const keep = /^\d{1,3}[smh]$/.test(o.keep || '') ? o.keep : '30m';
-    hosts.push({ name, local: false, url: c.url, host: c.host, model, slots, slow, keep, think: o.think ? o.think !== 'off' : !/^qwen3/i.test(model) });
+    // the context window every call to this machine asks for. Without it Ollama loads a model at 4,096 tokens and silently
+    // cuts a longer prompt from the front (an agent prompt with 24 tool schemas lost its instructions and replied with
+    // nothing). One size per machine: a call asking for another size makes Ollama reload the model.
+    const ctx = Math.min(40960, Math.max(2048, parseInt(o.ctx, 10) || (slow > 1 ? 8192 : 12288)));
+    hosts.push({ name, local: false, url: c.url, host: c.host, model, slots, slow, keep, ctx, think: o.think ? o.think !== 'off' : !/^qwen3/i.test(model) });
     remoteIndex++;
   }
   if (!hosts.some(h => h.local)) hosts.push({ name: 'local', local: true, url: OLLAMA_URL, model: null, slots: Infinity, slow: 1 });
@@ -208,7 +212,7 @@ export async function runOnPool({ model = null, priority = 'goal', label = 'mode
       else {
         if (s.inFlight >= h.slots) await waitForSlot(h, s);
         s.inFlight++;
-        try { result = await charged(() => attempt({ url: h.url, model: c.model, think: h.think ? undefined : false, timeoutMs: t, local: false, name: h.name, keepAlive: h.keep })); }
+        try { result = await charged(() => attempt({ url: h.url, model: c.model, think: h.think ? undefined : false, timeoutMs: t, local: false, name: h.name, keepAlive: h.keep, ctx: h.ctx })); }
         finally { s.inFlight--; wake(h.name); }
       }
       s.calls++; s.totalMs += now() - t0; s.lastOkAt = now();
@@ -230,7 +234,7 @@ function waitForSlot(h, s) { return new Promise(res => { const list = waiting.ge
 function wake(name) { const list = waiting.get(name); if (list?.length) list.shift()(); }
 
 export function modelPoolStatus() {
-  return { hosts: HOSTS.map(h => { const s = state.get(h.name), busy = h.local ? localSkip() : remoteSkip(h); return { name: h.name, local: h.local, address: h.local ? 'this PC' : h.host, defaultModel: h.local ? defaultModel() : h.model, slots: h.local ? 'scheduler' : h.slots, slow: h.slow, keepAlive: h.local ? null : h.keep,
+  return { hosts: HOSTS.map(h => { const s = state.get(h.name), busy = h.local ? localSkip() : remoteSkip(h); return { name: h.name, local: h.local, address: h.local ? 'this PC' : h.host, defaultModel: h.local ? defaultModel() : h.model, slots: h.local ? 'scheduler' : h.slots, slow: h.slow, keepAlive: h.local ? null : h.keep, ctx: h.local ? null : h.ctx,
     healthy: h.local ? !busy : s.ok && now() >= s.restingUntil && !busy, why: now() < s.restingUntil && !h.local ? `resting after: ${s.why}` : busy || s.why, inFlight: s.inFlight, calls: s.calls, failures: s.failures,
     meanSeconds: s.calls ? +(s.totalMs / s.calls / 1000).toFixed(1) : null, lastOkAt: s.lastOkAt, checkedAt: s.checkedAt || null }; }),
     refused: parsed.refused, speeds: poolSpeeds(), ...stats };
@@ -272,9 +276,9 @@ function poolFetch(url, { method = 'GET', headers = {}, body, signal, viaHttp = 
 /** A whole reply at once (what chatOllama does). Returns the reply text. */
 export async function poolChat(messages, { model = null, priority = 'goal', label = 'chat', timeoutMs = 180_000, temperature = 0.7, maxTokens = 2048, format = null } = {}) {
   const promptChars = (messages || []).reduce((n, m) => n + String(m?.content || '').length, 0);
-  return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, local, name }) => {
+  return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, local, name, ctx }) => {
     const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(t),
-      body: JSON.stringify({ model: m, messages, stream: false, options: { temperature, num_predict: maxTokens }, ...(format ? { format } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
+      body: JSON.stringify({ model: m, messages, stream: false, options: { temperature, num_predict: maxTokens, ...(ctx ? { num_ctx: ctx } : {}) }, ...(format ? { format } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
     if (!res.ok) throw new Error(`Ollama ${res.status}: ${(await res.text()).slice(0, 200)}`);
     const data = await res.json();
     learnSpeed(name, m, label, data);
@@ -287,9 +291,9 @@ export async function poolChat(messages, { model = null, priority = 'goal', labe
  * after the reply started and is not retried elsewhere.
  */
 export async function poolStream(body, { model = null, priority = 'agent_run', label = 'stream', timeoutMs = 120_000 } = {}, onResponse) {
-  return runOnPool({ model, priority, label, timeoutMs }, async ({ url, model: m, think, timeoutMs: t, keepAlive, name, local }) => {
+  return runOnPool({ model, priority, label, timeoutMs }, async ({ url, model: m, think, timeoutMs: t, keepAlive, name, local, ctx }) => {
     const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(t),
-      body: JSON.stringify({ ...body, model: m, ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
+      body: JSON.stringify({ ...body, model: m, ...(ctx ? { options: { ...(body.options || {}), num_ctx: body.options?.num_ctx || ctx } } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
     if (!res.ok) throw new Error(`Ollama ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
     try { return await onResponse(res, name, m); } catch (e) { throw Object.assign(e, { started: true }); }
   });

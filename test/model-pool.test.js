@@ -159,3 +159,13 @@ test('background work is not sent to a machine that cannot finish it in time: it
 });
 
 test.after(() => { for (const f of [home, vps, pc]) f.srv.close(); });
+
+test('every call to a machine asks for that machine\'s context window, so Ollama never cuts the prompt at 4,096 tokens', () => {
+  const { hosts } = parseHosts('home=qwen3:14b@http://100.99.98.101:11434, kvm2=qwen3:4b@http://100.72.161.48:11434|slow=3, big=qwen3:14b@http://100.99.98.102:11434|ctx=24576, local');
+  const by = Object.fromEntries(hosts.map(h => [h.name, h]));
+  assert.equal(by.home.ctx, 12288, 'a card machine: 12,288 (an agent prompt with tool schemas is ~10k tokens)');
+  assert.equal(by.kvm2.ctx, 8192, 'a slow CPU machine: 8,192');
+  assert.equal(by.big.ctx, 24576, 'ctx= sets it');
+  assert.equal(by.local.ctx, undefined, 'this PC keeps the size its own model sets');
+  assert.equal(parseHosts('x=m@http://100.99.98.103:11434|ctx=999999').hosts[0].ctx, 40960, 'clamped to what qwen3 supports');
+});
