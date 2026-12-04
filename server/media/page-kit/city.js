@@ -786,9 +786,14 @@
     if (pendingStructures) { applyStructures(pendingStructures); pendingStructures = null; }
     function nearestStructure(maxD) {
       var best = null;
+      // the one you are facing wins over one at your back: distance plus a penalty for how far it is off your heading
+      var fx = Math.sin(state.yaw), fz = -Math.cos(state.yaw);
       town.forEach(function (q) {
         var dx = Math.max(q.x - state.x, 0, state.x - (q.x + q.w)), dz = Math.max(q.z - state.z, 0, state.z - (q.z + q.d)), d = Math.hypot(dx, dz);
-        if (d <= maxD && (!best || d < best.d)) best = { q: q, d: d };
+        if (d > maxD) return;
+        var cx = q.x + q.w / 2 - state.x, cz = q.z + q.d / 2 - state.z, L = Math.hypot(cx, cz) || 1, facing = (cx * fx + cz * fz) / L;
+        var score = d + 8 * (1 - facing);
+        if (!best || score < best.score) best = { q: q, d: d, score: score };
       });
       return best;
     }
@@ -824,7 +829,7 @@
     window.__chandraCity.goToStructure = function (id) {
       var q = town.filter(function (t) { return t.id === id; })[0]; if (!q) return false;
       // stand on its street side (north, where the Town's streets run), facing it (yaw π = facing +z)
-      state.x = q.x + q.w / 2; state.z = q.z - 3; state.yaw = Math.PI; return true;
+      state.x = q.x + q.w / 2; state.z = q.z - 1.2; state.yaw = Math.PI; return true;
     };
 
     // for checks: turn toward the nearest building (its centroid)
