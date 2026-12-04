@@ -31,7 +31,7 @@ export { toEmoji, fromEmoji, encodeEmoji, decodeEmoji, stripEmoji } from './enco
 export { encodeDna, decodeDna, gcPercent, dnaHypervector } from './encoding/dna.js';
 export { wrapWasm, buildWasm, decodeWasm, decodeWasmFile, verifyWasm, transmute, genesisBlock0 } from './encoding/wasm.js';
 export { frayHeader, parseFrayHeader } from './encoding/fray.js';
-export { merkleRoot, merkle41, merkleDivergence } from './encoding/merkle.js';
+export { merkleRoot, merkleTreeHash, merkle41, merkleDivergence } from './encoding/merkle.js';
 export { zipStore } from './encoding/zip.js';
 export { allForms } from './encoding/forms.js';
 

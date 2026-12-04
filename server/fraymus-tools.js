@@ -10,7 +10,7 @@ import { toEmoji, fromEmoji, encodeEmoji, decodeEmoji } from './fraymus/encoding
 import { encodeDna, decodeDna, dnaHypervector } from './fraymus/encoding/dna.js';
 import { buildWasm, decodeWasm, verifyWasm, transmute } from './fraymus/encoding/wasm.js';
 import { frayHeader, parseFrayHeader } from './fraymus/encoding/fray.js';
-import { merkleRoot, merkle41, merkleDivergence } from './fraymus/encoding/merkle.js';
+import { merkleRoot, merkleTreeHash, merkle41, merkleDivergence } from './fraymus/encoding/merkle.js';
 import { zipStore } from './fraymus/encoding/zip.js';
 import { allForms } from './fraymus/encoding/forms.js';
 import { ENDPOINTS, sendCanonical, registerCanonical, inboxCanonical, kuramotoR, kuramotoStep } from './fraymus/protocol/v13.js';
@@ -739,10 +739,11 @@ export function createFraymusTools() {
       description: 'Compute SHA-256 Merkle root and FNV-1a fast Merkle root for a list of items.',
       parameters: object({ items: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 256 } }, ['items']),
       execute: async ({ args }) => {
+        // One leaf per item (RFC 6962 tree); the FNV tree reads the items joined by newlines.
         const bufs = args.items.map(s => new TextEncoder().encode(s));
-        const sha = await merkleRoot(bufs);
-        const fnv = merkle41(args.items);
-        return { sha256Root: sha, fnvRoot: fnv, leafCount: args.items.length };
+        const sha = merkleTreeHash(bufs);
+        const fnv = merkle41(new TextEncoder().encode(args.items.join(String.fromCharCode(10))));
+        return { sha256Root: Buffer.from(sha).toString('hex'), fnvRoot: fnv.root, leafCount: args.items.length, tree: 'RFC 6962 (0x00 leaf / 0x01 node)' };
       },
     },
     {
@@ -751,7 +752,7 @@ export function createFraymusTools() {
       description: 'Encode data in all 7 FRAYMUS formats at once: emoji, DNA, WASM, FRAY header, Merkle, ZIP, steganographic.',
       parameters: object({ data: string(4000, { minLength: 1 }) }, ['data']),
       execute: async ({ args }) => {
-        const forms = await allForms(new TextEncoder().encode(args.data));
+        const forms = await allForms(args.data);
         return { formats: Object.keys(forms), summary: `Encoded ${args.data.length} chars into 7 formats` };
       },
     },

@@ -4,7 +4,7 @@
 
 import { encodeCodon, decodeCodon, codonStats } from './codon.js';
 import { forgePlasmid, digestPlasmid, plasmidToFasta, fastaToPlaymid } from './plasmid.js';
-import { sha256HexSync } from '../core/crypto.js';
+import { sha256HexSync, sha256HexSyncLegacy } from '../core/crypto.js';
 import { encodeDna, decodeDna, gcPercent } from './dna.js';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'fs';
 import { join } from 'path';
@@ -150,6 +150,7 @@ export function loadCheckpoint(filepath) {
   const fasta = readFileSync(filepath, 'utf8');
   const metapath = filepath + '.meta.json';
   let meta = null;
+  let legacyHash = false;
 
   if (existsSync(metapath)) {
     try { meta = JSON.parse(readFileSync(metapath, 'utf8')); } catch { meta = null; }
@@ -157,14 +158,17 @@ export function loadCheckpoint(filepath) {
 
   // Verify integrity if metadata available
   if (meta?.integrity) {
-    const actual = sha256HexSync(new TextEncoder().encode(fasta));
-    if (actual !== meta.integrity) {
+    const bytes = new TextEncoder().encode(fasta);
+    const actual = sha256HexSync(bytes);
+    // Checkpoints saved before 2026-12-03 were hashed with the old, wrong SHA-256 constant.
+    legacyHash = actual !== meta.integrity && sha256HexSyncLegacy(bytes) === meta.integrity;
+    if (actual !== meta.integrity && !legacyHash) {
       throw new Error(`Checkpoint integrity mismatch: expected ${meta.integrity}, got ${actual}`);
     }
   }
 
   const workspace = restoreFromSnapshot(fasta);
-  return { workspace, meta, verified: !!meta?.integrity };
+  return { workspace, meta, verified: !!meta?.integrity, legacyHash };
 }
 
 /**

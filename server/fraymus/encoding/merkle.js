@@ -3,26 +3,43 @@
 // 2. FNV-1a 41-hash tree (fraymusComms.js) — lightweight, 32 blocks + 8 intermediate + 1 root
 import { sha256Sync, fnv1a } from '../core/crypto.js';
 
-// ═══ Binary SHA-256 Merkle (32-byte chunk tree) ═══
+// ═══ Binary SHA-256 Merkle (32-byte chunk tree), RFC 6962 shape ═══
+// Leaf = SHA-256(0x00 || chunk), node = SHA-256(0x01 || left || right), and an odd node at the end of a
+// level is carried up unchanged (the RFC 6962 split at the largest power of two below n). Until
+// 2026-12-03 the tree used no prefixes and paired an odd node with itself, so a payload and the same
+// payload with its last 32-byte chunk repeated had the same root (CVE-2012-2459 style), and a 64-byte
+// chunk equal to two concatenated leaf hashes could stand in for an inner node. Roots made before that
+// date differ from today's for the same data.
+const LEAF = 0x00, NODE = 0x01;
 
-export function merkleRoot(u8) {
-  if (u8.length === 0) return new Uint8Array(32);
-  const leaves = [];
-  for (let i = 0; i < u8.length; i += 32) {
-    leaves.push(sha256Sync(u8.subarray(i, Math.min(i + 32, u8.length))));
-  }
-  let layer = leaves;
+function prefixed(tag, ...parts) {
+  const out = new Uint8Array(1 + parts.reduce((n, x) => n + x.length, 0));
+  out[0] = tag;
+  let at = 1;
+  for (const x of parts) { out.set(x, at); at += x.length; }
+  return out;
+}
+
+// Tree hash over arbitrary leaves (each a Uint8Array). Empty list = SHA-256 of the empty string.
+export function merkleTreeHash(leaves) {
+  if (!Array.isArray(leaves)) throw new TypeError('merkleTreeHash expects an array of Uint8Array leaves');
+  if (leaves.length === 0) return sha256Sync(new Uint8Array(0));
+  let layer = leaves.map(l => sha256Sync(prefixed(LEAF, l)));
   while (layer.length > 1) {
     const next = [];
-    for (let i = 0; i < layer.length; i += 2) {
-      const pair = new Uint8Array(64);
-      pair.set(layer[i], 0);
-      pair.set(layer[i + 1] || layer[i], 32);
-      next.push(sha256Sync(pair));
-    }
+    for (let i = 0; i + 1 < layer.length; i += 2) next.push(sha256Sync(prefixed(NODE, layer[i], layer[i + 1])));
+    if (layer.length % 2) next.push(layer[layer.length - 1]);
     layer = next;
   }
   return layer[0];
+}
+
+// Root of a byte string split into 32-byte chunks (the last may be shorter).
+export function merkleRoot(u8) {
+  if (!(u8 instanceof Uint8Array)) throw new TypeError('merkleRoot expects a Uint8Array');
+  const leaves = [];
+  for (let i = 0; i < u8.length; i += 32) leaves.push(u8.subarray(i, Math.min(i + 32, u8.length)));
+  return merkleTreeHash(leaves);
 }
 
 // ═══ FNV-1a Merkle 41 (32 leaves → 8 intermediate → 1 root) ═══

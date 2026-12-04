@@ -3,7 +3,7 @@
 // Plasmids are transferable skill units — like real biology, they carry genes between organisms
 
 import { encodeCodon, decodeCodon, codonGcContent, START_CODON, STOP_CODONS } from './codon.js';
-import { sha256HexSync, crc32 } from '../core/crypto.js';
+import { sha256HexSync, sha256HexSyncLegacy, crc32 } from '../core/crypto.js';
 import { encodeDna, decodeDna, gcPercent } from './dna.js';
 
 // ═══ Biological Markers ═══
@@ -117,7 +117,9 @@ export function digestPlasmid(circularDna) {
 
   // Verify payload integrity
   const actualHash = sha256HexSync(payloadBytes);
-  if (actualHash !== header.payloadHash) {
+  // Plasmids forged before 2026-12-03 carry a hash made with the old, wrong SHA-256 constant.
+  const legacyHash = actualHash !== header.payloadHash && sha256HexSyncLegacy(payloadBytes) === header.payloadHash;
+  if (actualHash !== header.payloadHash && !legacyHash) {
     throw new Error(`Payload integrity check failed: expected ${header.payloadHash}, got ${actualHash}`);
   }
 
@@ -126,6 +128,7 @@ export function digestPlasmid(circularDna) {
     payload: payloadBytes,
     payloadText: new TextDecoder().decode(payloadBytes),
     verified: true,
+    legacyHash,
   };
 }
 
