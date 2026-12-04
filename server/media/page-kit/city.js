@@ -574,8 +574,18 @@
     // for checks: turn toward the nearest building (its centroid)
     window.__chandraCity.faceNearestBuilding = function () {
       var best = null;
-      // only a building that stands above the ground (not one buried in a hillside)
-      B.forEach(function (b) { var cx = 0, cz = 0; b.ring.forEach(function (p) { cx += p[0]; cz += p[1]; }); cx /= b.ring.length; cz /= b.ring.length; if ((b.base || 0) + b.h < G(cx, cz) + 2) return; var d = Math.hypot(cx - state.x, cz - state.z); if (!best || d < best.d) best = { cx: cx, cz: cz, d: d }; });
+      // the nearest point on the wall of a building that stands above the ground: walking straight at an outline's
+      // closest point always reaches that wall first (aiming at a centre can pass through an L-shape's or courtyard's gap)
+      B.forEach(function (b) {
+        var r = b.ring;
+        for (var i = 0; i < r.length; i++) {
+          var ax = r[i][0], az = r[i][1], bx = r[(i + 1) % r.length][0], bz = r[(i + 1) % r.length][1], dx = bx - ax, dz = bz - az, L2 = dx * dx + dz * dz || 1;
+          var u = Math.max(0, Math.min(1, ((state.x - ax) * dx + (state.z - az) * dz) / L2)), px = ax + u * dx, pz = az + u * dz;
+          if ((b.base || 0) + b.h < G(px, pz) + 2) continue;
+          var d = Math.hypot(px - state.x, pz - state.z);
+          if (d > 0.5 && (!best || d < best.d)) best = { cx: px, cz: pz, d: d };
+        }
+      });
       if (best) { state.yaw = Math.atan2(best.cx - state.x, -(best.cz - state.z)); state.pitch = 0; }
       return best ? +best.d.toFixed(1) : null;
     };
