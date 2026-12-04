@@ -13,6 +13,21 @@ import { db } from '../db.js';
 import { publish } from '../fleet/bus.js';
 import { getCTRNN } from './ctrnn-instance.js';
 import { auditCTRNNConsciousness } from './ctrnn-substrate.js';
+import { Worker } from 'node:worker_threads';
+
+// The proofs run in a worker thread (consciousness-worker.js): ~27 s of synchronous maths on the main thread froze
+// every request. CONSCIOUSNESS_INLINE=1 runs them inline (tests of the maths itself).
+const WORKER_FILE = new URL('./consciousness-worker.js', import.meta.url);
+function auditOffThread(snap, opts) {
+  if (process.env.CONSCIOUSNESS_INLINE === '1') return Promise.resolve(auditCTRNNConsciousness({ snapshot: () => snap }, opts));
+  return new Promise((resolve, reject) => {
+    const w = new Worker(WORKER_FILE, { workerData: { snap, opts } });
+    w.once('message', m => (m.ok ? resolve(m.result) : reject(new Error(m.error))));
+    w.once('error', reject);
+    w.once('exit', code => { if (code !== 0) reject(new Error(`consciousness worker exited with code ${code}`)); });
+  });
+}
+let inFlight = null;
 
 // ─── Schema ────────────────────────────────────────────────────
 
@@ -49,7 +64,14 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 
 // ─── Core Audit ────────────────────────────────────────────────
 
-export function runConsciousnessAudit({ trigger = 'daemon', sampleCount = 4 } = {}) {
+/** One audit at a time: a second caller while one runs gets the same result (single-flight). */
+export function runConsciousnessAudit(opts = {}) {
+  if (inFlight) return inFlight;
+  inFlight = runAudit(opts).finally(() => { inFlight = null; });
+  return inFlight;
+}
+
+async function runAudit({ trigger = 'daemon', sampleCount = 4 } = {}) {
   const ctrnn = getCTRNN();
   const snap = ctrnn.snapshot();
 
@@ -63,7 +85,7 @@ export function runConsciousnessAudit({ trigger = 'daemon', sampleCount = 4 } = 
   // homeostatic network scores Phi > 0 that varies with its structure. imposeAmplitude
   // 0.5 matches the network's operating range (|B| ~ 1-2). clusterSize > 1 switches the
   // unit to coherent neuron clusters (CTRNN_AUDIT_CLUSTER env).
-  const result = auditCTRNNConsciousness(ctrnn, {
+  const result = await auditOffThread(snap, {
     sampleCount,
     samplesPerState: 32,
     stepsPerSample: 3,
@@ -194,9 +216,9 @@ export function installConsciousnessRoutes(app) {
     res.json(audit);
   }));
 
-  app.post('/api/intelligence/consciousness/run', route((req, res) => {
+  app.post('/api/intelligence/consciousness/run', route(async (req, res) => {
     const sampleCount = Math.min(8, Math.max(3, parseInt(req.body?.sampleCount) || 4));
-    const result = runConsciousnessAudit({ trigger: 'api', sampleCount });
+    const result = await runConsciousnessAudit({ trigger: 'api', sampleCount });
     res.json(result);
   }));
 }

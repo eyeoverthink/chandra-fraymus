@@ -136,7 +136,10 @@ export function createMemorySearch({ db, embed = null, model = EMBED_MODEL, minC
     const touchOnly = db.prepare(`UPDATE agent_memory_vectors SET updated_at = ? WHERE memory_id = ?`);
     let done = 0;
     // a memory whose text did not change (only its access count or confidence did) keeps its vector
-    for (const r of todo.filter(r => r.old === r.hash)) touchOnly.run(Date.now(), r.id);
+    // one transaction: each UPDATE on its own is a disk flush (~49 ms on this PC), and up to 3 × max of them held the
+    // server's event loop for seconds on every tick (measured 2026-12-04: /api/health waited 3.2 s)
+    const unchanged = todo.filter(r => r.old === r.hash);
+    if (unchanged.length) { const t = Date.now(); db.transaction(() => unchanged.forEach(r => touchOnly.run(t, r.id)))(); }
     const fresh = todo.filter(r => r.old !== r.hash && r.text.length > 0).slice(0, max);
     for (let i = 0; i < fresh.length; i += batch) {
       const part = fresh.slice(i, i + batch);

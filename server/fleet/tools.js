@@ -267,7 +267,7 @@ export function createFleetTools({ workflowStore }) {
       parameters: object({ sampleCount: { type: 'integer', default: 4, minimum: 3, maximum: 8 } }),
       execute: async ({ args }) => {
         const sampleCount = Math.min(8, Math.max(3, parseInt(args.sampleCount) || 4));
-        const result = runConsciousnessAudit({ trigger: 'fleet', sampleCount });
+        const result = await runConsciousnessAudit({ trigger: 'fleet', sampleCount });
         ledger.record('consciousness.ctrnn_audit.fleet', { verdict: result.verdict, proofsPassed: result.proofsPassed, ei: result.proofs?.effective_information?.ei, phi: result.proofs?.phi_mip?.phi }, 'fleet');
         return result;
       },

@@ -594,7 +594,7 @@ async function runCycle({ trigger = 'scheduled' } = {}) {
 
     // Step 7: CTRNN Consciousness Audit — run 4 mathematical proofs against live neural core
     try {
-      stepResults.consciousness = runConsciousnessAudit({ trigger: `daemon:${trigger}` });
+      stepResults.consciousness = await runConsciousnessAudit({ trigger: `daemon:${trigger}` });
     } catch (e) {
       stepResults.consciousness = { error: e.message };
     }
