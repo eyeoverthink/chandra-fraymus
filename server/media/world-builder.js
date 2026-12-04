@@ -39,6 +39,7 @@ import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-
 import { findAddress, findPlace, parseStreetAddress } from './map-tools.js';
 import { cityData } from './city-data.js';
 import { tuneForCity } from './traffic-tuner-service.js';
+import { machineFacts, machineLayout, machineWeather, machineScript } from './machine-city.js';
 // buildings stand at their true height while the land under them is drawn EXAGGERATION times taller: true height reads
 // right to a walker in a town and does not turn a street into a canyon
 const BUILDING_SCALE = 1 / 3;   // the renderer draws all relief at geo-terrain EXAGGERATION (3×); a building is shown at its true height
@@ -423,7 +424,7 @@ export async function walkCheck(url, { landmarks = 0 } = {}) {
 // ── a street address as a city you walk through (page-kit/city.js) ───────────────────────────────────
 
 const CITY_KIT = join(dirname(fileURLToPath(import.meta.url)), 'page-kit', 'city.js');
-export function cityPage(spec, { credit = '' } = {}) {
+export function cityPage(spec, { credit = '', live = 'weather.js', liveEveryMs = 600000, signals = true } = {}) {
   const kit = readFileSync(CITY_KIT, 'utf8');
   if (/<\/script/i.test(kit)) throw new Error('city.js must not contain a closing script tag');
   const data = JSON.stringify(spec.city).replace(/</g, '\\u003c');
@@ -453,10 +454,10 @@ html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 s
 <script>ChandraCity.mount(document.getElementById('city'), ${data});
 // live weather: weather.js beside this page, re-read every 10 minutes (the page may load scripts from its own address)
 window.__chandraWeather = function (w) { ChandraCity.setWeather(w); };
-(function load() { var s = document.createElement('script'); s.src = 'weather.js?t=' + Date.now(); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(load, 600000); })();
-// traffic lights: the plan Chandra tuned for this place in the simulator (signals.js), when one was kept
+(function load() { var s = document.createElement('script'); s.src = '${live}?t=' + Date.now(); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(load, ${Number(liveEveryMs) || 600000}); })();
+${signals ? `// traffic lights: the plan Chandra tuned for this place in the simulator (signals.js), when one was kept
 window.__chandraSignals = function (p) { ChandraCity.setSignals(p); };
-(function loadSig() { var s = document.createElement('script'); s.src = 'signals.js?t=' + Date.now(); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(loadSig, 600000); })();</script>
+(function loadSig() { var s = document.createElement('script'); s.src = 'signals.js?t=' + Date.now(); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(loadSig, 600000); })();` : ''}</script>
 </body></html>`;
 }
 
@@ -516,6 +517,46 @@ export async function cityWalkCheck(url, { minBuildings = 20 } = {}) {
 }
 
 /** Build, check and keep a street-level city page (shared by addresses and built-up places). Throws when the check fails. */
+// "Chandra as a city", "a city of yourself", "the machine city": the machine city, not a place on the map
+export const MACHINE_CITY = /\b(machine city|city of (chandra|yourself|itself|the machine)|(chandra|yourself|itself) as a city|your own city|city that is (chandra|you))\b/i;
+export const MACHINE_SLUG = 'chandra-machine-city';
+
+/** Build the machine city page, check it like any city, and keep it at /sites/chandra-machine-city/ (rebuilt each time). */
+async function machineCityJob(id, t0) {
+  setW(id, { stage: 'reading Chandra\'s own tables' });
+  const facts = machineFacts();
+  const city = machineLayout(facts);
+  const counts = facts.districts.map(d => `${d.name} ${d.items.length}`).join(', ');
+  const spec = { name: 'Chandra — the machine city', summary: `Chandra drawn as a city from its own tables: each district is a subsystem (${counts}), each building one real thing in it, as tall as its measured activity; signs give the number. The sky is the system's health, re-read every minute.`, landmarks: [], city };
+  setW(id, { stage: 'building the page', spec: { name: spec.name, summary: spec.summary, landmarks: [], city: { stats: city.stats, start: city.start } } });
+  const dir = join(SITES_DIR, MACHINE_SLUG);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'index.html'), cityPage(spec, { credit: 'Built from Chandra\'s own database: every building is a row that exists.', live: 'machine.js', liveEveryMs: 60000, signals: false }), 'utf8');
+  writeFileSync(join(dir, 'machine.json'), JSON.stringify({ machine: true, builtAt: new Date().toISOString() }), 'utf8');
+  const url = `http://127.0.0.1:${PORT}/sites/${MACHINE_SLUG}/`;
+  setW(id, { stage: 'opening it in a browser' });
+  const seen = await verifyPage(url, { motionExpected: false });
+  setW(id, { stage: 'walking the street' });
+  const walk = seen.ok ? await cityWalkCheck(url, { minBuildings: Math.min(20, city.buildings.length) }) : null;
+  const check = { inBrowser: seen.ok, problems: [...seen.problems, ...(walk?.problems || [])], colours: seen.colours, walk, view: 'machine-city' };
+  if (!seen.ok || !walk?.ok) throw Object.assign(new Error(`the machine city failed its check: ${check.problems.slice(0, 3).join('; ')}`), { check });
+  if (seen.screenshot) writeFileSync(join(dir, 'preview.png'), seen.screenshot);
+  writeFileSync(join(dir, 'page.json'), JSON.stringify({ slug: MACHINE_SLUG, title: spec.name, kind: 'world', view: 'machine-city', checked: check, madeAt: new Date().toISOString() }, null, 2), 'utf8');
+  setW(id, { status: 'completed', stage: 'done', slug: MACHINE_SLUG, check_result: { ...check, fixes: [`machine city: ${counts}`], attempts: 0, seconds: +((now() - t0) / 1000).toFixed(1) }, completed_at: now() });
+  emit({ action: 'world_ready', id, slug: MACHINE_SLUG, name: spec.name });
+}
+
+/** Live sky for the machine city: machine.js beside the page. */
+export function installMachineCityRoutes(app) {
+  app.get('/sites/:slug/machine.js', (req, res, next) => {
+    try {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8'); res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (req.params.slug !== MACHINE_SLUG) return res.send(machineScript({ available: false, reason: 'not the machine city' }));
+      res.send(machineScript(machineWeather(machineFacts().health)));
+    } catch (e) { next(e); }
+  });
+}
+
 async function cityPageJob(id, t0, request, spec, fixes, facts, city, label) {
   let dir = null;
     const st = city.stats;
@@ -800,6 +841,8 @@ async function runWorld(id, { request, file }) {
       data = await worldFromPicture(bytes, { depth: dp.depth });
       if (dp.depth && !data.fromDepth) depthNote = 'the depth map was measured, but too little of the picture is land to place; brightness was used as the height';
     }
+    // Chandra itself as a city (machine-city.js): its subsystems as districts, built from its own tables
+    if (request && !file && MACHINE_CITY.test(request)) { await machineCityJob(id, t0); return; }
     // a street address is placed from the map, not described by an article
     const addr = request && !file ? addressInRequest(request) : null;
     let facts, spec, fixes, attempts = 0;
@@ -884,7 +927,7 @@ export function startWorld({ request = '', file = null, source = 'api' } = {}) {
 export function createWorldTools() {
   return [
     { name: 'world.create', group: 'studio', risk: 'safe', ownsReply: true,
-      description: 'Build a 3D map you can walk through, as a web page: a street address in 3D ("a 3d map of 100 Grand Ave, Oakland, CA": the real buildings, streets, shops and signs at street level), a real place ("the Isle of Skye"), an imagined world ("a desert planet with glass towers"), or a picture on the shelf, whose brightness becomes the land. Real places are checked against their Wikipedia article and get no invented landmarks. The page is opened in a real browser and walked through before it is kept; it appears under Sites. Returns a job id; a world takes about a minute.',
+      description: 'Build a 3D map you can walk through, as a web page: a street address in 3D ("a 3d map of 100 Grand Ave, Oakland, CA": the real buildings, streets, shops and signs at street level), a real place ("the Isle of Skye"), an imagined world ("a desert planet with glass towers"), Chandra itself as a city ("Chandra as a city": the machine city, its subsystems as districts built from its live data), or a picture on the shelf, whose brightness becomes the land. Real places are checked against their Wikipedia article and get no invented landmarks. The page is opened in a real browser and walked through before it is kept; it appears under Sites. Returns a job id; a world takes about a minute.',
       parameters: { type: 'object', properties: { request: { type: 'string', description: "The world, in the user's words" }, file: { type: 'string', description: 'Optional: a picture on the shelf to build the land from' } } },
       execute: async ({ args = {} } = {}) => {
         try {
@@ -900,6 +943,7 @@ export function createWorldTools() {
 }
 
 export function installWorldRoutes(app) {
+  installMachineCityRoutes(app);
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
   app.get('/api/worlds', route((req, res) => res.json({ worlds: listWorlds(req.query.limit), kinds: LANDMARK_KINDS })));
   app.post('/api/worlds', route((req, res) => { const r = startWorld({ ...(req.body || {}), source: 'api' }); res.status(202).json({ id: r.id, status: r.status }); }));

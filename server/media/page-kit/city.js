@@ -672,7 +672,7 @@
         wxEl.textContent = '';
         if (w && w.now) {
           var line = document.createElement('span');
-          line.textContent = 'Live weather: ' + w.now.shortForecast + ' · ' + w.now.temperature + '°' + (w.now.unit || 'F') + (w.now.windSpeed ? ' · wind ' + w.now.windSpeed + ' ' + (w.now.windDirection || '') : '');
+          line.textContent = (w.label || 'Live weather') + ': ' + w.now.shortForecast + (w.now.temperature != null ? ' · ' + w.now.temperature + '°' + (w.now.unit || 'F') : '') + (w.now.windSpeed ? (w.label ? ' · ' : ' · wind ') + w.now.windSpeed + (w.now.windDirection ? ' ' + w.now.windDirection : '') : '');
           wxEl.appendChild(line);
           (w.alerts || []).forEach(function (a) { var b = document.createElement('b'); b.textContent = ' ⚠ ' + a.event; wxEl.appendChild(b); });
         }
