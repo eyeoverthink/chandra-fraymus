@@ -106,6 +106,9 @@ const LINES = {
   'system.fleet.retired': p => ({ kind: 'fleet', text: `${p.agentId} retired from autonomous selection after ${p.samples} outcomes averaging ${Number(p.quality).toFixed(2)}.` }),
   'system.fleet.restored': p => ({ kind: 'fleet', text: `${p.agentId} restored to the roster.` }),
   'hive.bridge.chandra': p => ({ kind: 'hive', text: `Digest ${p.seq} posted to the hive: ${p.outcomes ?? 0} outcomes, ${p.findings ?? 0} open findings${p.pushed ? ', pushed' : ''}.` }),
+  'system.weather': p => (p.action === 'alert'
+    ? { kind: 'weather', text: `Weather alert for ${p.place}: ${p.event}${p.ends ? ` until ${new Date(p.ends).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` : ''}.` }
+    : p.action === 'cleared' ? { kind: 'weather', text: `The ${p.event} for ${p.place} has ended.` } : null),
   'system.world.observed': p => (Number(p.newObservations) >= 8 ? { kind: 'world', text: `Scanned the world: ${p.newObservations} new observations across ${p.web} web and ${p.youtube} video queries.` } : null),
   'system.self_audit': p => { const b = Number(p.counts?.blocking ?? p.blocking ?? 0); return b > 0 ? { kind: 'audit', text: `Self-audit found ${b} blocking issue${b === 1 ? '' : 's'}.` } : null; },
   'system.ollama.dropped': p => ({ kind: 'scheduler', text: `Dropped a ${p.class} job after waiting ${Math.round((p.waitedMs || 0) / 1000)} seconds — the inference queue is full.` }),

@@ -1,4 +1,5 @@
 import express from 'express';
+import { installWeatherRoutes } from './intelligence/weather-sense.js';
 import { join } from 'node:path';
 import { migrateWorkspaces } from './db-migrate.js';
 import { createAgentService } from './agent/service.js';
@@ -399,6 +400,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installHiveMeshRoutes(app);
   installOllamaSchedulerRoutes(app);
   installWorldPollerRoutes(app);
+  installWeatherRoutes(app);       // weather sense: forecast + alerts for WEATHER_LOCATION (weather-sense.js)
   installReaRoutes(app);
   installNarratorRoutes(app);
   installSweeperRoutes(app);

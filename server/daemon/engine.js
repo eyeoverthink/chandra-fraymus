@@ -1,4 +1,5 @@
 import { db } from '../db.js';
+import { startWeatherSense, stopWeatherSense } from '../intelligence/weather-sense.js';
 import { randomUUID } from 'node:crypto';
 import { chatOllama } from '../commerce/shared.js';
 import { publish } from '../fleet/bus.js';
@@ -748,6 +749,13 @@ export function startDaemon({ cycleMs = DEFAULT_CYCLE_MS } = {}) {
     } catch (e) {
       console.error('world pollers start error:', e.message);
     }
+    // Weather where the person is (weather-sense.js): needs WEATHER_LOCATION; nothing is sent without it
+    try {
+      const ws = startWeatherSense();
+      console.log(`[weather] ${ws.started ? `every ${ws.intervalMs / 60000} min` : `off (${ws.reason})`}`);
+    } catch (e) {
+      console.error('weather sense start error:', e.message);
+    }
   } catch (e) {
     console.error('external senses start error:', e.message);
   }
@@ -1003,6 +1011,7 @@ export function stopDaemon() {
   try { stopGoalExecutor(); } catch (_) {}
   try { stopExternalSenses(); } catch (_) {}
   try { stopWorldPollers(); } catch (_) {}
+  try { stopWeatherSense(); } catch (_) {}
   try { stopNarrator(); } catch (_) {}
   try { stopTransientSweeper(); } catch (_) {}
   try { stopMemoryIndexer(); } catch (e) { console.error('[daemon] memory indexer stop:', e.message); }

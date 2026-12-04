@@ -49,7 +49,7 @@ const MOTOR_SENSORY_MAP = {
   neurogenesis: { primary: ['health', 'consciousness'], weight: 0.8 },
   dream:        { primary: ['emotion', 'memory'],       weight: 0.9 },
   selfAudit:    { primary: ['consciousness', 'health', 'binary_insight', 'git'], weight: 0.7 },
-  communicate:  { primary: ['bus', 'agent', 'mesh', 'user'], weight: 0.9 },
+  communicate:  { primary: ['bus', 'agent', 'mesh', 'user', 'weather'], weight: 0.9 },
   goalSeek:     { primary: ['goals', 'workflow', 'commerce', 'youtube', 'web', 'nomad'], weight: 1.0 },
 };
 

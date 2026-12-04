@@ -17,6 +17,7 @@
  * Signals are [0, 1] and carry a `source` so a fallback is never mistaken for the real thing.
  */
 
+import { getWeatherSignal, weatherStatus } from './weather-sense.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
@@ -242,6 +243,7 @@ export function getExternalSignals() {
     mesh: cache.mesh.value,
     git: cache.git.value,
     nomad: cache.nomad.value,
+    weather: getWeatherSignal(),
     user: senseUser().value,
   };
 }
@@ -254,6 +256,7 @@ export function getExternalDetails() {
     mesh: cache.mesh,
     git: cache.git,
     nomad: cache.nomad,
+    weather: { value: getWeatherSignal(), source: 'weather-sense', detail: weatherStatus() },
     user: senseUser(),
   };
 }
