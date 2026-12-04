@@ -59,6 +59,7 @@ import { createRSITools } from './vertiso/rsi-tools.js';
 import { installVertisoRoutes } from './vertiso/routes.js';
 import { createYouTubeTools } from './youtube/tools.js';
 import { installYouTubeRoutes } from './youtube/routes.js';
+import { installChannelRoutes } from './youtube/channels.js';
 import { setYouTubeMemoryBridge } from './youtube/service.js';
 import { createCommerceTools } from './commerce/tools.js';
 import { installCommerceRoutes } from './commerce/routes.js';
@@ -505,6 +506,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installExtensionRoutes(app);
   installVertisoRoutes(app, { vertiso, rsi });
   installYouTubeRoutes(app);
+  installChannelRoutes(app);       // watched channels for the Outlier Board, no API key: page + RSS (youtube/channels.js)
   installCommerceRoutes(app, { memoryBridge });
   installCreationRoutes(app, { memoryBridge, broadcast });
   // the home screen's brain: commands go to a fleet agent holding the real tool registry

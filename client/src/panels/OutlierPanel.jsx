@@ -100,8 +100,61 @@ function VideoCard({ video, onSave, onRemove, saved }) {
   );
 }
 
+// Watched channels: no API key needed. The server reads each channel's public page and RSS feed every few hours
+// and puts videos that stand out (against subscribers, or against the channel's own typical views) on the board.
+function ChannelsTab({ onBoardChanged }) {
+  const [data, setData] = useState({ channels: [] });
+  const [entry, setEntry] = useState('');
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState('');
+  const load = useCallback(() => { fetch('/api/youtube/channels').then(r => r.json()).then(setData).catch(() => {}); }, []);
+  useEffect(() => { load(); }, [load]);
+  const call = async (label, url, opts) => {
+    setBusy(label); setMsg('');
+    try {
+      const r = await fetch(url, opts); const d = await r.json();
+      if (!r.ok || d.error) { setMsg(d.error || `failed (${r.status})`); return; }
+      if (d.videos != null) setMsg(`${d.channel?.title || 'Channel'}: ${d.videos} recent videos, ${d.judged} old enough to judge, ${d.standouts} stand out, ${d.added} new on the board.`);
+      else if (d.checked != null) setMsg(`Checked ${d.checked} channels, ${d.added} new videos on the board.`);
+      load(); onBoardChanged();
+    } catch (e) { setMsg(e.message); } finally { setBusy(''); }
+  };
+  const add = () => { if (entry.trim()) call('add', '/api/youtube/channels', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ channel: entry.trim() }) }).then(() => setEntry('')); };
+  const ago = t => { if (!t) return 'never'; const m = Math.round((Date.now() - t) / 60000); return m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`; };
+  return (
+    <div>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+        <input value={entry} onChange={e => setEntry(e.target.value)} onKeyDown={e => e.key === 'Enter' && add()}
+          placeholder="Channel link, @handle, or channel id (UC...)" style={{ ...input, flex: 1 }} />
+        <button onClick={add} disabled={!!busy} style={btnPrimary}>{busy === 'add' ? 'Adding...' : 'Add channel'}</button>
+        <button onClick={() => call('all', '/api/youtube/channels/check', { method: 'POST' })} disabled={!!busy || !data.channels.length} style={btn}>{busy === 'all' ? 'Checking...' : 'Check all now'}</button>
+      </div>
+      <div style={{ color: '#666', fontSize: 11, marginBottom: 12 }}>
+        No API key needed. Checked every {data.everyHours || 6} h; a video is judged once it is {data.minAgeDays || 2} days old and goes on the board when it reaches 3x its channel's subscribers or {data.medianMultiple || 2.5}x the channel's typical views.
+      </div>
+      {msg && <div style={{ ...card, fontSize: 12, color: '#c4b5fd', marginBottom: 12 }}>{msg}</div>}
+      {data.channels.length === 0 ? (
+        <div style={{ color: '#555', fontSize: 13, textAlign: 'center', padding: 40 }}>No channels yet. Add one above.</div>
+      ) : data.channels.map(c => (
+        <div key={c.id} style={{ ...card, display: 'flex', alignItems: 'center', gap: 12 }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <a href={c.url} target="_blank" rel="noreferrer" style={{ color: '#e9d5ff', fontWeight: 600, fontSize: 14 }}>{c.title || c.id}</a>
+            <span style={{ color: '#666', fontSize: 11, marginLeft: 8 }}>{c.handle || ''} · {c.subscribers_text || 'subscribers unknown'}</span>
+            <div style={{ color: '#888', fontSize: 11, marginTop: 4 }}>
+              checked {ago(c.checked_at)} · {c.videos_seen || 0} recent videos · typical {c.median_views ? c.median_views.toLocaleString() : '?'} views · {c.added_to_board || 0} put on the board
+              {c.last_error && <span style={{ color: '#fca5a5' }}> · last check failed: {c.last_error}</span>}
+            </div>
+          </div>
+          <button onClick={() => call(c.id, `/api/youtube/channels/${c.id}/check`, { method: 'POST' })} disabled={!!busy} style={{ ...btn, fontSize: 11, padding: '4px 8px' }}>{busy === c.id ? '...' : 'Check now'}</button>
+          <button onClick={() => call('rm' + c.id, `/api/youtube/channels/${c.id}`, { method: 'DELETE' })} disabled={!!busy} style={{ ...btnDanger, fontSize: 11, padding: '4px 8px' }}>Stop watching</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function OutlierPanel() {
-  const [tab, setTab] = useState('search');
+  const [tab, setTab] = useState('channels');
   const [query, setQuery] = useState('');
   const [url, setUrl] = useState('');
   const [results, setResults] = useState([]);
@@ -203,7 +256,7 @@ export default function OutlierPanel() {
 
       {/* Tabs */}
       <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-        {[{ id: 'search', label: 'Search' }, { id: 'url', label: 'Analyze URL' }, { id: 'board', label: 'My Board' }].map(t => (
+        {[{ id: 'channels', label: 'Channels' }, { id: 'search', label: 'Search' }, { id: 'url', label: 'Analyze URL' }, { id: 'board', label: 'My Board' }].map(t => (
           <button key={t.id} onClick={() => setTab(t.id)} style={{
             ...btn, background: tab === t.id ? '#7c3aed' : '#1a1a2e',
             color: tab === t.id ? '#fff' : '#a78bfa',
@@ -216,6 +269,8 @@ export default function OutlierPanel() {
           {error}
         </div>
       )}
+
+      {tab === 'channels' && <ChannelsTab onBoardChanged={loadBoard} />}
 
       {/* Search tab */}
       {tab === 'search' && (
@@ -303,7 +358,7 @@ export default function OutlierPanel() {
           </div>
           {boardItems.length === 0 ? (
             <div style={{ color: '#555', fontSize: 13, textAlign: 'center', padding: 40 }}>
-              No saved videos yet. Search for outliers and save the best ones here.
+              No saved videos yet. Add a channel to watch, or search for outliers and save the best ones here.
             </div>
           ) : (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 12 }}>
