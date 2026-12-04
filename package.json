@@ -20,14 +20,15 @@
     "skills:check": "node scripts/skills-sync.mjs --check"
   },
   "dependencies": {
+    "@eyeoverthink/sva-gate": "2.0.1",
     "@js-temporal/polyfill": "0.5.1",
+    "@napi-rs/canvas": "^1.0.13",
     "better-sqlite3": "^12.4.1",
     "express": "^4.21.2",
     "multer": "^2.5.0",
     "parse5": "8.0.1",
     "pdfjs-dist": "6.4.299",
     "puppeteer": "^24.0.0",
-    "@napi-rs/canvas": "^1.0.13",
     "sharp": "^0.35.5",
     "ws": "^8.18.3",
     "yauzl": "3.4.0"

@@ -128,6 +128,7 @@ function getManifest(id) {
 import { narratedToolCall, recoverTextToolCall, nudgeMessage, unverifiedMessage, MAX_NARRATION_NUDGES } from './narration-guard.js';
 import { needsApproval, selectToolsForRun, rankTools } from './tool-select.js';
 import { tunable } from '../intelligence/tunables.js';
+import { noteToolCall, receiptForRun, receiptForApproval } from './receipts.js';
 
 // Every agent may use every shared tool: tools, skills and adaptations are shared, that is the point of the app.
 // Until 2026-11-12 a manifest's `tools:` list was also an access boundary, so 75 of 84 agents could reach a median
@@ -460,10 +461,19 @@ function addMsg(threadId, runId, msg) {
   );
 }
 
+const TERMINAL = new Set(['done', 'error', 'cancelled', 'timeout']);
 function setRun(runId, updates) {
   const fields = Object.entries(updates).map(([k]) => `${k} = ?`).join(', ');
   db.prepare(`UPDATE runs SET ${fields}, updated_at = ? WHERE id = ?`)
     .run(...Object.values(updates), now(), runId);
+  // a run that ends gets one signed receipt for every tool call it made, bound to its last reply (receipts.js)
+  if (TERMINAL.has(updates.status)) {
+    try {
+      const reply = db.prepare("SELECT content FROM messages WHERE run_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1").get(runId)?.content || '';
+      const agentId = db.prepare('SELECT model FROM runs WHERE id = ?').get(runId)?.model?.split(':')[0] || null;
+      receiptForRun(runId, { status: updates.status, reply, agentId });
+    } catch (e) { console.error('fleet: run receipt:', e.message); }
+  }
 }
 
 function getHistory(threadId, limit = MAX_HISTORY) {
@@ -507,6 +517,7 @@ async function executeTool(toolName, args, ctx) {
   if (!tool) {
     const sealed = sealRefusal(toolName, `Unknown tool: ${toolName}. Find shared tools with tools.search.`);
     persistEvidence(ctx.runId, ctx.step || 0, sealed);
+    noteToolCall(ctx.runId, { tool: toolName, args, refused: 'unknown tool', agentId: ctx.agent?.id });
     return sealed;
   }
 
@@ -516,6 +527,7 @@ async function executeTool(toolName, args, ctx) {
     if (!perm.allowed) {
       const sealed = sealRefusal(toolName, perm.reason);
       persistEvidence(ctx.runId, ctx.step || 0, sealed);
+      noteToolCall(ctx.runId, { tool: toolName, args, refused: perm.reason, agentId: ctx.agent?.id });
       return sealed;
     }
   }
@@ -526,6 +538,7 @@ async function executeTool(toolName, args, ctx) {
     if (!writ.granted) {
       const sealed = sealRefusal(toolName, `writ denied: ${writ.reason}`);
       persistEvidence(ctx.runId, ctx.step || 0, sealed);
+      noteToolCall(ctx.runId, { tool: toolName, args, refused: `writ denied: ${writ.reason}`, agentId: ctx.agent?.id });
       return sealed;
     }
     if (writ.writ?.id) consumeWrit(writ.writ.id);
@@ -535,6 +548,7 @@ async function executeTool(toolName, args, ctx) {
   if (ctx.inReserve && tool.group !== 'output' && tool.risk !== 'approval') {
     const sealed = sealRefusal(toolName, 'REPORT RESERVE (harness): reads refuse past reserve — produce output or finish');
     persistEvidence(ctx.runId, ctx.step || 0, sealed);
+    noteToolCall(ctx.runId, { tool: toolName, args, refused: 'budget reserve', agentId: ctx.agent?.id });
     return sealed;
   }
 
@@ -557,6 +571,7 @@ async function executeTool(toolName, args, ctx) {
   const sealed = sealToolResult(toolName, args, result, durationMs);
   sealed.evidence.clock_trusted = isClockTrusted();
   persistEvidence(ctx.runId, ctx.step || 0, sealed);
+  noteToolCall(ctx.runId, { tool: toolName, args, result, ms: durationMs, agentId: ctx.agent?.id });
   return sealed;
 }
 
@@ -953,7 +968,10 @@ export async function decideApproval(userId, approvalId, approve) {
   if (a.status !== 'pending') throw new Error('Already decided');
   db.prepare('UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?')
     .run(approve ? 'approved' : 'rejected', now(), approvalId);
+  const decider = userId || 'operator';
   if (!approve) {
+    receiptForApproval({ approvalId, runId: a.run_id, tool: a.tool, args: (() => { try { return JSON.parse(a.args || '{}'); } catch { return {}; } })(), decision: 'rejected', decidedBy: decider, requestedAt: a.created_at });
+    noteToolCall(a.run_id, { tool: a.tool, args: (() => { try { return JSON.parse(a.args || '{}'); } catch { return {}; } })(), refused: 'a person declined it', approvalId, approvedBy: decider });
     addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify({ result: { rejected: true, reason: 'A person declined this action. It did not run.' }, evidence: { executed: false } }) });
     setRun(a.run_id, { status: 'running' });
     drive(a.run_id).catch(e => console.error('fleet: drive after rejection failed:', e.message));
@@ -977,6 +995,8 @@ export async function decideApproval(userId, approvalId, approve) {
   sealed.evidence.approved_by_human = true;
   sealed.evidence.approval_id = approvalId;
   persistEvidence(a.run_id, run?.steps || 0, sealed);
+  noteToolCall(a.run_id, { tool: a.tool, args, result, ms: now() - t0, approvalId, approvedBy: decider, agentId: agent?.id });
+  sealed.evidence.receipt = receiptForApproval({ approvalId, runId: a.run_id, tool: a.tool, args, decision: 'approved', result, ms: now() - t0, decidedBy: decider, agentId: agent?.id, requestedAt: a.created_at });
   ledger.record('fleet.approved_tool_executed', { tool: a.tool, runId: a.run_id, approvalId, ok: !result?.error }, 'fleet');
   addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify(sealed).slice(0, 8000) });
   setRun(a.run_id, { status: 'running' });

@@ -1,6 +1,7 @@
 import express from 'express';
 import { installWeatherRoutes } from './intelligence/weather-sense.js';
 import { installTrafficRoutes } from './media/traffic-tuner-service.js';
+import { installReceiptRoutes } from './fleet/receipts.js';
 import { join } from 'node:path';
 import { migrateWorkspaces } from './db-migrate.js';
 import { createAgentService } from './agent/service.js';
@@ -401,6 +402,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installHiveMeshRoutes(app);
   installOllamaSchedulerRoutes(app);
   installWorldPollerRoutes(app);
+  installReceiptRoutes(app);       // signed SVA-ER/1 receipts of approvals and agent runs (fleet/receipts.js)
   installTrafficRoutes(app);       // traffic tuner: retime a real place's lights in the gated simulator (traffic-tuner-service.js)
   installWeatherRoutes(app);       // weather sense: forecast + alerts for WEATHER_LOCATION (weather-sense.js)
   installReaRoutes(app);
