@@ -376,6 +376,18 @@
       if (!solidAt(bx, bz, 1.7)) { state.x = bx; state.z = bz; break; }
     }
     state.pitch = 0.12;
+    // signs stand on the sidewalk too: step along the street until none is within 4 m (one stood 1 m in front of the eye)
+    var clear = function (x, z) { return !solidAt(x, z, 1.7) && !signs.some(function (s) { return Math.hypot(s.px - x, s.pz - z) < 4; }); };
+    if (!clear(state.x, state.z)) {
+      for (var step = 2; step <= 30; step += 2) {
+        var ok = false;
+        for (var sgn = -1; sgn <= 1 && !ok; sgn += 2) {
+          var nx2 = state.x + Math.sin(state.yaw) * step * sgn, nz2 = state.z - Math.cos(state.yaw) * step * sgn;
+          if (clear(nx2, nz2)) { state.x = nx2; state.z = nz2; ok = true; }
+        }
+        if (ok) break;
+      }
+    }
 
     var keys = {}, held = {};
     function press(key, ms) { held[key] = true; setTimeout(function () { held[key] = false; }, ms || 200); }
