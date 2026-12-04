@@ -20,7 +20,7 @@ Workspace's claim / nonce / acknowledge protocol:
   artifact     every output is listed with its size and SHA-256 in the receipt
 
 Kinds: "stills" (SDXL-family checkpoints through a local ComfyUI; an item may name another checkpoint that is on
-disk), "i2v" (a still set in motion by Wan 2.2 TI2V 5B through the same ComfyUI, native nodes only), "mesh" (a
+disk), "i2v" (a still set in motion by Wan 2.2 TI2V 5B through the same ComfyUI, native nodes only), "control" (a reference picture repainted along a control video — depth from a camera take — by Wan 2.2 Fun Control 5B, 1.9.0), "mesh" (a
 picture made into a 3-D model, .glb, by Hunyuan3D 2.0 through ComfyUI's native nodes) and "video" (fraymus-video-studio through Chandra's launcher, with the spoken lines
 already recorded by the hub and sent along, so no voice leaves the hub's machine), "depth" (Depth Anything V2 Small relative depth on the CPU, from --depth-model), "matte" (U^2-Net subject mask
 on the CPU with onnxruntime, the model rembg uses, from --u2net) and "inpaint" (SDXL repaints the transparent part of
@@ -50,8 +50,8 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.8.0"
-KINDS = ("stills", "i2v", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe")
+VERSION = "1.9.0"
+KINDS = ("stills", "i2v", "control", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,60}$")
@@ -61,6 +61,8 @@ STILL_TIMEOUT_S = 900
 VIDEO_TIMEOUT_S = 3600
 I2V_TIMEOUT_S = 1800
 I2V_FPS = 24
+FUN_CONTROL_UNET = "wan2.2_fun_control_5B_bf16.safetensors"   # Wan 2.2 Fun Control 5B (Apache-2.0); shares the 5B text encoder and VAE
+CONTROL_MAX_FRAMES = 121
 # Wan 2.2 TI2V 5B, as Comfy-Org repackages it (the same three files fraymus-video-studio's studio/i2v.py uses)
 WAN_FILES = {"unet": ("diffusion_models", "wan2.2_ti2v_5B_fp16.safetensors"),
              "clip": ("text_encoders", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
@@ -182,6 +184,44 @@ def clean_i2v(spec: dict, job_id: str) -> dict:
             "steps": min(30, max(8, int(spec.get("steps") or 20))),
             "seed": int(spec["seed"]) if isinstance(spec.get("seed"), int) else int.from_bytes(os.urandom(4), "big"),
             "prefix": f"chandra-i2v-{job_id}"}
+
+
+def fun_control_workflow(ref_name: str, control_name: str, c: dict) -> dict:
+    """Wan 2.2 Fun Control 5B: a reference picture (what it looks like) + a control video (depth: where things are and how the
+    camera moves) -> frames. Native nodes only: LoadVideo -> GetVideoComponents feeds the control video as images."""
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": FUN_CONTROL_UNET, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": WAN_FILES["clip"][1], "type": "wan", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": WAN_FILES["vae"][1]}},
+        "4": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 8.0}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": c["prompt"], "clip": ["2", 0]}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": c["negative"], "clip": ["2", 0]}},
+        "7": {"class_type": "LoadImage", "inputs": {"image": ref_name}},
+        "8": {"class_type": "LoadVideo", "inputs": {"file": control_name}},
+        "9": {"class_type": "GetVideoComponents", "inputs": {"video": ["8", 0]}},
+        "10": {"class_type": "Wan22FunControlToVideo", "inputs": {"positive": ["5", 0], "negative": ["6", 0], "vae": ["3", 0],
+                                                                  "width": c["width"], "height": c["height"], "length": c["frames"],
+                                                                  "batch_size": 1, "ref_image": ["7", 0], "control_video": ["9", 0]}},
+        "11": {"class_type": "KSampler", "inputs": {"model": ["4", 0], "seed": c["seed"], "steps": c["steps"], "cfg": 5.0, "sampler_name": "uni_pc",
+                                                     "scheduler": "simple", "positive": ["10", 0], "negative": ["10", 1], "latent_image": ["10", 2], "denoise": 1.0}},
+        "12": {"class_type": "VAEDecode", "inputs": {"samples": ["11", 0], "vae": ["3", 0]}},
+        "13": {"class_type": "SaveImage", "inputs": {"filename_prefix": c["prefix"], "images": ["12", 0]}},
+    }
+
+
+def clean_control(spec: dict, job_id: str) -> dict:
+    """Like clean_i2v, but the length comes from the control video (frames, 4n+1, at most CONTROL_MAX_FRAMES = 5 s at 24 fps)."""
+    c = clean_i2v({**spec, "seconds": 1}, job_id)
+    try:
+        frames = int(spec.get("frames") or 0)
+    except (TypeError, ValueError):
+        frames = 0
+    if frames < 5:
+        raise ValueError("a control clip needs the control video's frame count (frames >= 5)")
+    frames = min(CONTROL_MAX_FRAMES, frames)
+    c["frames"] = (frames - 1) // 4 * 4 + 1
+    c["prefix"] = f"chandra-control-{job_id}"
+    return c
 
 
 def ace15_workflow(c: dict) -> dict:
@@ -519,6 +559,13 @@ class Worker:
         if not shutil.which("ffmpeg"):
             i2v["problems"].append("ffmpeg is not on PATH")
         i2v["ready"] = not i2v["problems"]
+        control = {"ready": False, "problems": list(i2v["problems"]), "engine": "wan2.2-fun-control-5b"}
+        if self.a.comfy_dir and os.path.exists(os.path.join(self.a.comfy_dir, "main.py")):
+            if FUN_CONTROL_UNET not in self._models("diffusion_models"):
+                control["problems"].append(f"diffusion_models/{FUN_CONTROL_UNET} is missing")
+            if not os.path.exists(os.path.join(self.a.comfy_dir, "comfy_extras", "nodes_video.py")):
+                control["problems"].append("this ComfyUI has no video nodes (comfy_extras/nodes_video.py)")
+        control["ready"] = not control["problems"]
         mesh = {"ready": False, "problems": [], "engine": "hunyuan3d-2.0"}
         if not self.a.comfy_dir or not os.path.exists(os.path.join(self.a.comfy_dir, "main.py")):
             mesh["problems"].append("ComfyUI is not installed here (--comfy-dir)")
@@ -570,7 +617,7 @@ class Worker:
         if not shutil.which("ffmpeg"):
             transcribe["problems"].append("ffmpeg is not on PATH")
         transcribe["ready"] = not transcribe["problems"]
-        self._cap = {"stills": stills, "i2v": i2v, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "depth": depth, "music": music, "transcribe": transcribe}
+        self._cap = {"stills": stills, "i2v": i2v, "control": control, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "depth": depth, "music": music, "transcribe": transcribe}
         self._cap_at = time.time()
         return self._cap
 
@@ -652,7 +699,7 @@ class Worker:
     def run(self, j):
         t0 = time.time()
         try:
-            {"stills": self.run_stills, "i2v": self.run_i2v, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "depth": self.run_depth, "music": self.run_music, "transcribe": self.run_transcribe}[j["kind"]](j)
+            {"stills": self.run_stills, "i2v": self.run_i2v, "control": self.run_control, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "depth": self.run_depth, "music": self.run_music, "transcribe": self.run_transcribe}[j["kind"]](j)
             out_dir = os.path.join(self.job_dir(j["id"]), "out")
             j["files"] = [{"name": n, "bytes": os.path.getsize(os.path.join(out_dir, n)), "sha256": sha256_file(os.path.join(out_dir, n))}
                           for n in sorted(os.listdir(out_dir)) if os.path.isfile(os.path.join(out_dir, n)) and SAFE_NAME.match(n)]
@@ -771,24 +818,42 @@ class Worker:
         start = os.path.join(self.job_dir(j["id"]), "in", "start.png")
         if not os.path.exists(start):
             raise ValueError("start.png is missing")
+        name = f"chandra-i2v-{j['id']}.png"
+        self._wan_clip(j, c, {start: name}, wan_workflow(name, c), "wan2.2-ti2v-5b", f"chandra-worker i2v {j['id']} ({c['frames']} frames, Wan 2.2)")
+
+    def run_control(self, j):
+        """ref.png (the look) + control.mp4 (depth: layout and camera) + a prompt -> clip.mp4 that follows the control video."""
+        c = clean_control(j["spec"], j["id"])
+        d = os.path.join(self.job_dir(j["id"]), "in")
+        ref, ctl = os.path.join(d, "ref.png"), os.path.join(d, "control.mp4")
+        for f in (ref, ctl):
+            if not os.path.exists(f):
+                raise ValueError(f"{os.path.basename(f)} is missing")
+        rn, cn = f"chandra-control-{j['id']}.png", f"chandra-control-{j['id']}.mp4"
+        self._wan_clip(j, c, {ref: rn, ctl: cn}, fun_control_workflow(rn, cn, c), "wan2.2-fun-control-5b",
+                       f"chandra-worker control {j['id']} ({c['frames']} frames, Wan 2.2 Fun Control)")
+
+    def _wan_clip(self, j, c, inputs, workflow, engine, holder):
+        """Shared by i2v and control: copy inputs into ComfyUI, run the graph under the card lock, frames -> clip.mp4, clean up."""
         lock = None
         if self.a.gpu_lock:
             j["stage"] = "waiting for the card"
-            lock = GpuFileLock(self.a.gpu_lock, f"chandra-worker i2v {j['id']} ({c['frames']} frames, Wan 2.2)")
+            lock = GpuFileLock(self.a.gpu_lock, holder)
             lock.acquire(on_wait=lambda seen: j.__setitem__("stage", f"waiting for the card (held by {seen['holder'][:60]}, {seen['ageS']} s)"))
-        made, input_name = [], f"chandra-i2v-{j['id']}.png"
-        input_path = os.path.join(self.a.comfy_dir, "input", input_name)
+        made, placed = [], [os.path.join(self.a.comfy_dir, "input", n) for n in inputs.values()]
         try:
             j["stage"] = "freeing the card"
             freed = self.free_ollama()
             j["stage"] = "starting ComfyUI"
             self.ensure_comfy()
-            os.makedirs(os.path.dirname(input_path), exist_ok=True)
-            shutil.copyfile(start, input_path)
+            for src, name in inputs.items():
+                dst = os.path.join(self.a.comfy_dir, "input", name)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copyfile(src, dst)
             t0 = time.time()
-            pid = http_json(self.a.comfy_url + "/prompt", {"prompt": wan_workflow(input_name, c)}, timeout=60).get("prompt_id")
+            pid = http_json(self.a.comfy_url + "/prompt", {"prompt": workflow}, timeout=60).get("prompt_id")
             if not pid:
-                raise RuntimeError("ComfyUI refused the Wan workflow")
+                raise RuntimeError("ComfyUI refused the workflow")
             images, deadline = None, time.time() + I2V_TIMEOUT_S
             while time.time() < deadline and images is None:
                 time.sleep(2)
@@ -826,10 +891,10 @@ class Worker:
             if enc.returncode != 0:
                 raise RuntimeError("ffmpeg could not encode the frames: " + enc.stderr.strip()[-300:])
             shutil.rmtree(frames_dir, ignore_errors=True)
-            j["detail"] = {"engine": "wan2.2-ti2v-5b", "frames": len(images), "fps": I2V_FPS, "width": c["width"], "height": c["height"],
+            j["detail"] = {"engine": engine, "frames": len(images), "fps": I2V_FPS, "width": c["width"], "height": c["height"],
                            "steps": c["steps"], "seed": c["seed"], "generateSeconds": gen_s, "unloaded": freed, "gpuLock": self.a.gpu_lock or None}
         finally:
-            for p in made + [input_path]:
+            for p in made + placed:
                 try: os.remove(p)
                 except OSError: pass
             try:

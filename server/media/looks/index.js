@@ -15,7 +15,7 @@ import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { DATA_DIR } from '../../config.js';
 import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, CAMERA_MOVE_NAMES, shelfFile, saveUpload, coverPng, measureMotion, shelveClip, MOTION_MIN, containPng, turntableVideo,
-  probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm } from './convert.js';
+  probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm, followScore, greyFrames, FOLLOW, run as runCmd } from './convert.js';
 import { parseGlb, normalize, renderMesh, pictureSampler, coverage } from './mesh3d.js';
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
@@ -41,7 +41,7 @@ const clip = (s, n) => String(s ?? '').slice(0, n);
 const isVideo = p => /\.(mp4|webm|mov|mkv)$/i.test(p);
 
 /** Jobs that put work on a graphics card: an agent over its daily card allowance cannot start one (card-ledger.js). */
-const CARD_JOBS = new Set(['generate', 'motion', 'extend', 'avatar', 'layers']);
+const CARD_JOBS = new Set(['generate', 'motion', 'extend', 'avatar', 'layers', 'from-take']);
 function enqueue(kind, describe, work) {
   if (CARD_JOBS.has(kind)) assertCardBudget();
   const id = `look-${randomUUID().slice(0, 8)}`;
@@ -585,6 +585,76 @@ export function startRig({ file, dataBase64, ext, rig = 'bullet-time', seconds =
 const view = j => ({ id: j.id, kind: j.kind, what: j.describe, status: j.status, stage: j.stage, progress: +j.progress.toFixed(2), result: j.result, error: j.error, partial: j.partial || null, notice: j.notice || null, origin: j.origin || null, card: j.status === 'queued' ? null : jobCardSeconds(j.id) });
 const started = (j, what) => ({ ...view(j), replyToUser: `${what} — not finished yet. It is job ${j.id}; it appears on the shelf when done${j.notice ? `. ${j.notice}` : ''}.` });
 
+// ── a camera take becomes a film (docs/WORLD-TO-FILM-OUTLINE.md step 4) ─────────────────────────────────────────
+
+const TAKE_ID_RE = /^take-[0-9a-f]{8}$/;
+const CONTROL_MAX_FRAMES = 121, CONTROL_FPS = 24;
+/** The folder a rendered camera take left (take-render.js): color.mp4, clay.mp4, depth.mp4, take.json. */
+export function takeFolder(take) {
+  const id = String(take || '').trim();
+  if (!TAKE_ID_RE.test(id)) throw Object.assign(new Error('take must be a rendered take id like "take-69bb621c" (POST /api/worlds/takes)'), { status: 400 });
+  const dir = join(DATA_DIR, 'creations', id);
+  for (const f of ['color.mp4', 'depth.mp4']) if (!existsSync(join(dir, f))) throw Object.assign(new Error(`take ${id} has no ${f} (render it with the colour and depth passes)`), { status: 404 });
+  return { id, dir };
+}
+
+/**
+ * Repaint a camera take as a film: Wan 2.2 Fun Control 5B on a worker's card follows the take's depth video (where
+ * things are and how the camera moves) and takes its look from a reference picture — the take's own first colour frame,
+ * or an anchor picture from the shelf (a restyled screenshot, as in Dan Kieft's method). One run makes at most 5 s
+ * (121 frames at 24 fps); `start` picks where in the take. The result is measured twice before it goes on the shelf:
+ * it must move (MOTION_MIN) and it must follow the take (followScore against the depth video it was given).
+ */
+export function startFromTake({ take, prompt, anchor = null, start = 0, seconds = 5, format = '16:9', steps, seed, look = null, source = 'api' }) {
+  const what = String(prompt || '').trim();
+  if (what.length < 3) throw Object.assign(new Error('say what the film should look like (prompt): the place, light, style'), { status: 400 });
+  if (look && !LOOKS[look]) throw Object.assign(new Error(`unknown look: ${look}`), { status: 400 });
+  const t = takeFolder(take);
+  const anchorPath = anchor ? shelfFile(anchor) : null;
+  if (anchorPath && isVideo(anchorPath)) throw Object.assign(new Error('anchor must be a picture'), { status: 400 });
+  const [w, h] = MOTION_SIZES[format] || MOTION_SIZES['16:9'];
+  const secs = Math.max(1, Math.min(CONTROL_MAX_FRAMES / CONTROL_FPS, Number(seconds) || 5));
+  const from = Math.max(0, Number(start) || 0);
+  return enqueue('from-take', `${t.id} as a film: ${clip(what, 80)}`, async job => {
+    const info = await probe(join(t.dir, 'depth.mp4'));
+    if (from >= info.seconds - 0.2) throw new Error(`start ${from} s is past the end of the take (${info.seconds.toFixed(2)} s)`);
+    const frames = Math.max(5, Math.floor((Math.min(secs, info.seconds - from) * CONTROL_FPS) / 4) * 4 + 1);
+    const picked = await pickWorker('control');
+    if (!picked.worker) throw new Error(`no machine can film a take right now (${picked.why}); it needs Wan 2.2 Fun Control 5B on a worker's card`);
+    const outDir = join(DATA_DIR, 'creations', job.id); mkdirSync(outDir, { recursive: true });
+    job.stage = 'cutting the control video';
+    const control = join(outDir, 'control.mp4');
+    const vf = `fps=${CONTROL_FPS},scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}`;
+    await runCmd('ffmpeg', ['-v', 'error', '-y', '-ss', String(from), '-i', join(t.dir, 'depth.mp4'), '-vf', vf, '-frames:v', String(frames), '-c:v', 'libx264', '-crf', '12', '-pix_fmt', 'yuv420p', control]);
+    let refBytes;
+    if (anchorPath) refBytes = await coverPng(readFileSync(anchorPath), w, h);
+    else {
+      const first = join(outDir, 'first-colour.png');
+      await runCmd('ffmpeg', ['-v', 'error', '-y', '-ss', String(from), '-i', join(t.dir, 'color.mp4'), '-frames:v', '1', first]);
+      refBytes = await coverPng(readFileSync(first), w, h);
+    }
+    writeFileSync(join(outDir, 'ref.png'), refBytes);
+    job.stage = `${picked.worker.name}: sending the take`;
+    const r = await runOnWorker(picked.worker, { id: `${job.id}-control`, kind: 'control', spec: { prompt: what, frames, width: w, height: h, ...(steps ? { steps: Number(steps) } : {}), ...(Number.isInteger(seed) ? { seed } : {}) },
+      files: { 'ref.png': refBytes, 'control.mp4': readFileSync(control) }, purpose: `film from take ${t.id}: ${clip(what, 120)}` },
+      { outDir, onProgress: (s, p) => { job.stage = `${picked.worker.name}: ${s}`; job.progress = Math.min(0.85, Number(p) || 0); }, timeoutMs: 2_400_000 });
+    const out = r.outputs.find(o => o.name === 'clip.mp4');
+    if (!out) throw new Error('the worker finished without a clip');
+    job.stage = 'checking that it moves and follows the take';
+    const motion = await measureMotion(out.path);
+    const follow = followScore(await greyFrames(control), await greyFrames(out.path));
+    if (motion.overall < MOTION_MIN) throw new Error(`the film barely moves (difference ${motion.overall} of at least ${MOTION_MIN}); not put on the shelf. It is in ${outDir}`);
+    if (!follow.ok) throw new Error(`the film does not follow the take (change maps agree ${follow.follow}, against ${follow.baseline} for the take played backwards; needs ≥ ${FOLLOW.min} and a margin of ${FOLLOW.margin}); not put on the shelf. It is in ${outDir}`);
+    const detail = r.receipt.detail || {};
+    const params = { engine: detail.engine || 'wan2.2-fun-control-5b', take: t.id, start: from, frames: detail.frames, size: `${w}x${h}`, steps: detail.steps, seed: detail.seed, anchor: anchorPath ? basename(anchorPath) : 'first colour frame', paintedOn: picked.worker.name, motion: motion.overall, follow };
+    const made = shelveClip(readFileSync(out.path), { op: 'from-take', note: what, params, source: source === 'agent' ? 'agent' : 'looks' });
+    let styled = null;
+    if (look) { job.stage = `finishing in ${LOOKS[look].label}`; styled = await convertVideo(join(DATA_DIR, 'video', made), { look, source: 'looks', note: `${LOOKS[look].label}: ${what}` }); }
+    return { file: styled?.file || made, film: made, styled: styled?.file || null, take: t.id, start: from, seconds: +(detail.frames / CONTROL_FPS).toFixed(2), frames: detail.frames, size: [w, h], seed: detail.seed, steps: detail.steps,
+      anchor: params.anchor, follow, movement: motion, generateSeconds: detail.generateSeconds, workerSeconds: r.seconds, paintedOn: picked.worker.name, folder: outDir };
+  });
+}
+
 export function createLooksTools() {
   const str = (maxLength, description, extra = {}) => ({ type: 'string', maxLength, description, ...extra });
   const lookEnum = { type: 'string', enum: [...LOOK_NAMES], description: 'The look' };
@@ -633,6 +703,10 @@ export function createLooksTools() {
         detail: { type: 'number', minimum: 0.5, maximum: 2 }, maxSeconds: { type: 'integer', minimum: 1, maximum: MAX_VECTOR_SECONDS },
         consent: { type: 'boolean', description: 'The person in it agreed' }, realFace: { type: 'boolean', description: 'It shows a real person' } }, required: ['file'], additionalProperties: false },
       execute: async ({ args }) => started(startVector({ ...args, source: 'agent' }), `Tracing ${args.file} as ${VECTOR_STYLES[args.style || 'cutout']?.label || 'vector art'}`) },
+    { name: 'looks.from_take', group: 'looks', risk: 'safe', ownsReply: true,
+      description: 'Turn a camera take recorded in a walkable city into a film: Wan 2.2 Fun Control follows the take\'s depth video (layout and camera move) and paints it as the prompt says (place, light, style), up to 5 s per run. Pass the take id from a rendered take (take-xxxxxxxx); optionally an anchor picture from the shelf for the look. Runs on fraymus-home\'s card and takes a few minutes; the film is kept only if it moves and follows the take. Returns a job id.',
+      parameters: { type: 'object', properties: { take: str(20, 'Rendered take id, like take-69bb621c', { minLength: 13 }), prompt: str(600, 'What the film should look like: place, light, style', { minLength: 3 }), anchor: str(160, 'Optional shelf picture whose look to follow'), start: { type: 'number', minimum: 0, maximum: 60, description: 'Seconds into the take' }, seconds: { type: 'integer', minimum: 1, maximum: 5 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum }, required: ['take', 'prompt'], additionalProperties: false },
+      execute: async ({ args }) => started(startFromTake({ ...args, source: 'agent' }), `Filming take ${args.take}`) },
     { name: 'looks.status', group: 'looks', risk: 'safe',
       description: 'Progress and result of a looks job (convert, animate, generate): status, stage and the files made.',
       parameters: { type: 'object', properties: { id: str(40, 'Job id', { minLength: 6 }) }, required: ['id'], additionalProperties: false },
@@ -649,6 +723,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/motion', route((req, res) => res.status(202).json(view(startMotion(req.body || {})))));
   app.post('/api/looks/rig', route((req, res) => res.status(202).json(view(startRig(req.body || {})))));
   app.post('/api/looks/extend', route((req, res) => res.status(202).json(view(startExtend(req.body || {})))));
+  app.post('/api/looks/from-take', route((req, res) => res.status(202).json(view(startFromTake(req.body || {})))));
   app.post('/api/looks/vector', route((req, res) => res.status(202).json(view(startVector(req.body || {})))));
   app.post('/api/looks/layers', route((req, res) => res.status(202).json(view(startLayers(req.body || {})))));
   app.post('/api/looks/generate', route((req, res) => res.status(202).json({ ...view(startGenerate(req.body || {})) })));

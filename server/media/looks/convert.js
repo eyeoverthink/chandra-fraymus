@@ -120,7 +120,7 @@ export async function convertImage(input, { look, seed = 7, realFace = false, co
 
 // ── video ────────────────────────────────────────────────────────────────────────────────────────────
 
-function run(cmd, args, { input = null } = {}) {
+export function run(cmd, args, { input = null } = {}) {
   return new Promise((resolve, reject) => {
     const p = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const out = [], err = [];
@@ -443,6 +443,48 @@ export async function measureMotion(path) {
   const scene = shifts.reduce((s, b) => s + b.diff, 0) / shifts.length, last = shifts[shifts.length - 1];
   return { overall: +overall.toFixed(2), step: +step.toFixed(2), scene: +scene.toFixed(2),
     drift: { x: +(100 * last.dx / w).toFixed(1), y: +(100 * last.dy / h).toFixed(1) }, frames: n };
+}
+
+// ── following a camera take: does a generated clip move where and when its control video moves? ─────────────
+
+/**
+ * A clip made from a control video (Wan Fun Control: depth from a camera take) should change where and when the
+ * control changes — building edges slide past while the camera turns, little moves while it pauses. For each frame t,
+ * the change map |f_t − f_{t−gap}| of the output is correlated (Pearson, over pixels) with the control's; `follow` is
+ * the mean over frames. `baseline` is the same against the control played backwards, so a clip that simply moves a lot
+ * everywhere does not score: `margin` = follow − baseline, and it follows when follow ≥ FOLLOW.min and margin ≥
+ * FOLLOW.margin. Frames are grey arrays of the same size; the two lists are resampled to the shorter length.
+ */
+export const FOLLOW = Object.freeze({ min: 0.15, margin: 0.08, gap: 2 });
+function pearson(a, b) {
+  const n = a.length; let sa = 0, sb = 0;
+  for (let i = 0; i < n; i++) { sa += a[i]; sb += b[i]; }
+  const ma = sa / n, mb = sb / n; let num = 0, da = 0, db = 0;
+  for (let i = 0; i < n; i++) { const x = a[i] - ma, y = b[i] - mb; num += x * y; da += x * x; db += y * y; }
+  return da > 1e-9 && db > 1e-9 ? num / Math.sqrt(da * db) : 0;
+}
+const changeMap = (a, b) => { const m = new Float32Array(a.length); for (let i = 0; i < a.length; i++) m[i] = Math.abs(a[i] - b[i]); return m; };
+export function followScore(control, output, { gap = FOLLOW.gap } = {}) {
+  const n = Math.min(control.length, output.length);
+  if (n <= gap + 1) return { follow: 0, baseline: 0, margin: 0, frames: n, ok: false };
+  const pick = (list, i) => list[Math.round(i * (list.length - 1) / (n - 1))];
+  const C = Array.from({ length: n }, (_, i) => pick(control, i)), O = Array.from({ length: n }, (_, i) => pick(output, i));
+  let f = 0, b = 0, k = 0;
+  for (let t = gap; t < n; t++) {
+    const om = changeMap(O[t], O[t - gap]);
+    f += pearson(changeMap(C[t], C[t - gap]), om);
+    const r = n - 1 - t;                                    // the control backwards: same amount of change, wrong time
+    b += pearson(changeMap(C[r], C[r + gap]), om);
+    k++;
+  }
+  const follow = f / k, baseline = b / k, margin = follow - baseline;
+  return { follow: +follow.toFixed(3), baseline: +baseline.toFixed(3), margin: +margin.toFixed(3), frames: n, ok: follow >= FOLLOW.min && margin >= FOLLOW.margin };
+}
+/** Every frame of a clip as 96 px wide grey arrays (for followScore). */
+export async function greyFrames(path, w = 96) {
+  const info = await probe(path), h = Math.max(2, Math.round(w * info.h / info.w / 2) * 2), size = w * h;
+  const raw = await run('ffmpeg', ['-v', 'error', '-i', path, '-vf', `scale=${w}:${h},format=gray`, '-f', 'rawvideo', 'pipe:1']);
+  return Array.from({ length: Math.floor(raw.length / size) }, (_, i) => raw.subarray(i * size, (i + 1) * size));
 }
 
 // ── continuation: a clip that goes on from where another ended ─────────────────────────────────────────
