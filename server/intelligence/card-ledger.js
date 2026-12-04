@@ -29,7 +29,9 @@ export const originStore = new AsyncLocalStorage();
 export const MEDIA_KINDS = Object.freeze(['paint', 'motion', 'mesh', 'inpaint', 'lease', 'voice', 'render', 'music']);
 /** Worker job kind → ledger kind, and whether it runs on the card. */
 export const WORKER_KINDS = Object.freeze({ stills: ['paint', 'gpu'], i2v: ['motion', 'gpu'], mesh: ['mesh', 'gpu'], inpaint: ['inpaint', 'gpu'], matte: ['matte', 'cpu'], depth: ['depth', 'cpu'], video: ['render', 'cpu'], music: ['music', 'gpu'], transcribe: ['transcribe', 'cpu'] });
-export const AGENT_CARD_SECONDS_PER_DAY = Math.max(0, parseInt(process.env.AGENT_CARD_SECONDS_PER_DAY, 10) || 1800);
+// No allowance by default (Vaughn, 2026-12-04: "remove it too"): the ledger still records every agent's card time, and a
+// positive AGENT_CARD_SECONDS_PER_DAY brings the per-agent limit back.
+export const AGENT_CARD_SECONDS_PER_DAY = Math.max(0, parseInt(process.env.AGENT_CARD_SECONDS_PER_DAY, 10) || 0);
 const KEEP_DAYS = 90;
 
 db.exec(`CREATE TABLE IF NOT EXISTS card_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, machine TEXT NOT NULL, card TEXT NOT NULL,
@@ -134,7 +136,7 @@ export function assertCardBudget() {
 export function cardBudgets() {
   const rows = db.prepare(`SELECT origin, SUM(seconds) s FROM card_ledger WHERE origin LIKE 'agent:%' AND card = 'gpu' AND kind IN (${MEDIA_KINDS.map(() => '?').join(', ')}) AND at >= ? GROUP BY origin ORDER BY s DESC`)
     .all(...MEDIA_KINDS, now() - 86_400_000);
-  return { allowance: AGENT_CARD_SECONDS_PER_DAY, agents: rows.map(r => ({ agent: r.origin.slice(6), usedSeconds: +r.s.toFixed(1), left: +Math.max(0, AGENT_CARD_SECONDS_PER_DAY - r.s).toFixed(1) })) };
+  return { allowance: AGENT_CARD_SECONDS_PER_DAY, agents: rows.map(r => ({ agent: r.origin.slice(6), usedSeconds: +r.s.toFixed(1), left: AGENT_CARD_SECONDS_PER_DAY ? +Math.max(0, AGENT_CARD_SECONDS_PER_DAY - r.s).toFixed(1) : null })) };
 }
 
 // ── history and upkeep ───────────────────────────────────────────────────────────────────────────────

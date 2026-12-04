@@ -57,12 +57,16 @@ test('the budget counts an agent\'s media card time only, and refuses that agent
   L.recordCard({ machine: 'home', card: 'gpu', kind: 'model', seconds: allowance * 2, origin: 'agent:ariadne' });   // thinking is not media
   L.recordCard({ machine: 'kvm2', card: 'cpu', kind: 'render', seconds: allowance * 2, origin: 'agent:ariadne' });  // nor CPU time
   assert.equal(L.agentCardSeconds('ariadne'), 0);
-  L.recordCard({ machine: 'home', card: 'gpu', kind: 'paint', seconds: allowance - 10, origin: 'agent:ariadne' });
-  await L.withOrigin({ origin: 'agent:ariadne' }, async () => L.assertCardBudget());               // still under
-  L.recordCard({ machine: 'home', card: 'gpu', kind: 'motion', seconds: 30, origin: 'agent:ariadne' });
-  await L.withOrigin({ origin: 'agent:ariadne' }, async () => assert.throws(() => L.assertCardBudget(), e => e.status === 429 && e.code === 'card_budget'));
+  L.recordCard({ machine: 'home', card: 'gpu', kind: 'paint', seconds: 5000, origin: 'agent:ariadne' });
+  assert.equal(L.agentCardSeconds('ariadne'), 5000, 'media card time is still recorded');
+  if (!allowance) {
+    // the default since 2026-12-04: no allowance, so heavy use is recorded and never refused
+    await L.withOrigin({ origin: 'agent:ariadne' }, async () => L.assertCardBudget());
+    assert.equal(L.cardBudgets().agents.find(a => a.agent === 'ariadne').left, null);
+  } else {
+    await L.withOrigin({ origin: 'agent:ariadne' }, async () => assert.throws(() => L.assertCardBudget(), e => e.status === 429 && e.code === 'card_budget'));
+  }
   await L.withOrigin({ origin: 'api' }, async () => L.assertCardBudget());                         // the operator is never refused
-  assert.equal(L.cardBudgets().agents.find(a => a.agent === 'ariadne').left, 0);
 });
 
 test('a model-pool call is charged to the agent that made it, for the time of the call itself', async () => {
