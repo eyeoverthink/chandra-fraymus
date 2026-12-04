@@ -93,10 +93,11 @@ export function motionPrompts(prompt) {
   const free = asksCameraMove(prompt);
   return { prompt: free ? prompt : `${prompt} Static locked-off camera, steady lighting.`, negative: free ? WAN_NEGATIVE : `${WAN_NEGATIVE}, ${HOLD_NEGATIVE}`, camera: free ? 'free' : 'held' };
 }
-const AGENT_MOTION_PER_DAY = Math.max(0, parseInt(process.env.LOOKS_MOTION_AGENT_PER_DAY, 10) || 6);
+// No daily cap on agents' motion clips by default (Vaughn, 2026-12-04); LOOKS_MOTION_AGENT_PER_DAY > 0 brings one back.
+const AGENT_MOTION_PER_DAY = Math.max(0, parseInt(process.env.LOOKS_MOTION_AGENT_PER_DAY, 10) || 0);
 const agentMotionAt = [];
 // a clip a person asked for through an agent is not the agent's own initiative: no agent cap (card-ledger requesterOf)
-const capped = source => source === 'agent' && requesterOf() === 'agent';
+const capped = source => AGENT_MOTION_PER_DAY > 0 && source === 'agent' && requesterOf() === 'agent';
 
 /**
  * Bring a still to life: Wan 2.2 TI2V 5B on a worker's card (fraymus-home) animates what is in the picture, as the

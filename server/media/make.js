@@ -62,7 +62,9 @@ const ENGINE_DIR = resolve(process.env.CHANDRA_STUDIO_DIR || 'F:/Chandra-Studio'
 const CREATIONS_DIR = join(DATA_DIR, 'creations');
 const RENDER_TIMEOUT_MS = Math.max(120_000, parseInt(process.env.CREATION_RENDER_TIMEOUT_MS, 10) || 2_400_000);
 const MAX_QUEUED = 6;
-const MAX_AGENT_JOBS_PER_DAY = Math.max(0, parseInt(process.env.CREATION_MAX_AGENT_JOBS_PER_DAY, 10) || 8);
+// No daily cap on agents' own films by default (Vaughn, 2026-12-04: the tools are free). Set
+// CREATION_MAX_AGENT_JOBS_PER_DAY to a positive number to bring one back. The same-request dedup and the queue limit stay.
+const MAX_AGENT_JOBS_PER_DAY = Math.max(0, parseInt(process.env.CREATION_MAX_AGENT_JOBS_PER_DAY, 10) || 0);
 const SCRIPT_ATTEMPTS = 3;
 const VOICES = {
   hero: { voice: process.env.CREATION_VOICE_HERO || 'en-US-GuyNeural' },
@@ -755,7 +757,7 @@ export async function createFromRequest({ request, kind, style, seconds, format,
     const recent = db.prepare(`SELECT id, status FROM creation_jobs WHERE request = ? AND style = ? AND status = 'completed' AND created_at > ? ORDER BY created_at DESC LIMIT 1`).get(text, plan.style, now() - 86_400_000);
     if (recent) return { accepted: true, duplicateOf: recent.id, id: recent.id, status: recent.status, plan, summary: describePlan(plan), message: 'This exact request was already made in the last 24 hours; see that job.' };
     const today = db.prepare(`SELECT COUNT(*) n FROM creation_jobs WHERE source = 'agent' AND created_at > ?`).get(now() - 86_400_000).n;
-    if (today >= MAX_AGENT_JOBS_PER_DAY) return { accepted: false, reason: 'daily_cap', message: `Agents have started ${today} creations in 24 hours (cap ${MAX_AGENT_JOBS_PER_DAY}).`, plan, summary: describePlan(plan) };
+    if (MAX_AGENT_JOBS_PER_DAY > 0 && today >= MAX_AGENT_JOBS_PER_DAY) return { accepted: false, reason: 'daily_cap', message: `Agents have started ${today} creations in 24 hours (cap ${MAX_AGENT_JOBS_PER_DAY}).`, plan, summary: describePlan(plan) };
   }
   const queued = db.prepare(`SELECT COUNT(*) n FROM creation_jobs WHERE status = 'queued'`).get().n;
   if (queued >= MAX_QUEUED) return { accepted: false, reason: 'queue_full', message: `${queued} creations are already waiting.`, plan, summary: describePlan(plan) };
