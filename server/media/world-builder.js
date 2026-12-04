@@ -37,6 +37,7 @@ import { pickWorker, runOnWorker } from './workers.js';
 import { placeGeographically, realElevation, heightsFromElevation, ontoLand, realElevationScale, landmarkScaleFor, colourRealGround } from './geo-terrain.js';
 import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-ground.js';
 import { findAddress, parseStreetAddress } from './map-tools.js';
+import { cityData } from './city-data.js';
 // buildings stand at their true height while the land under them is drawn EXAGGERATION times taller: true height reads
 // right to a walker in a town and does not turn a street into a canyon
 const BUILDING_SCALE = 1 / 3;   // the renderer draws all relief at geo-terrain EXAGGERATION (3×); a building is shown at its true height
@@ -418,6 +419,74 @@ export async function walkCheck(url, { landmarks = 0 } = {}) {
   });
 }
 
+// ── a street address as a city you walk through (page-kit/city.js) ───────────────────────────────────
+
+const CITY_KIT = join(dirname(fileURLToPath(import.meta.url)), 'page-kit', 'city.js');
+export function cityPage(spec, { credit = '' } = {}) {
+  const kit = readFileSync(CITY_KIT, 'utf8');
+  if (/<\/script/i.test(kit)) throw new Error('city.js must not contain a closing script tag');
+  const data = JSON.stringify(spec.city).replace(/</g, '\\u003c');
+  const s = spec.city.stats;
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(spec.name)}</title>
+<style>
+html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;overflow:hidden}
+#city{position:fixed;inset:0;width:100vw;height:100vh;display:block;touch-action:none;cursor:grab}
+.card{position:fixed;left:14px;top:14px;max-width:min(380px,calc(100vw - 280px));background:rgba(10,14,24,.62);backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,.12);border-radius:12px;padding:12px 14px}
+.card h1{margin:0 0 4px;font-size:18px} .card p{margin:0 0 6px;font-size:13px;opacity:.85}
+#minimap{position:fixed;right:14px;top:14px;width:220px;height:220px;border-radius:10px;border:1px solid rgba(255,255,255,.25)}
+.help{position:fixed;left:14px;bottom:14px;font-size:12px;background:rgba(10,14,24,.55);border-radius:8px;padding:6px 10px;opacity:.9}
+#mode{position:fixed;right:14px;bottom:14px;font-size:12px;background:rgba(10,14,24,.55);border-radius:8px;padding:6px 10px}
+#near{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);font-size:15px;font-weight:600;background:rgba(10,14,24,.6);border-radius:999px;padding:6px 14px}
+#near:empty{display:none}
+.credit{position:fixed;right:14px;bottom:44px;font-size:10.5px;opacity:.75;max-width:520px;text-align:right;color:#1d2533}
+</style></head><body>
+<canvas id="city"></canvas><canvas id="minimap" width="220" height="220"></canvas>
+<div class="card"><h1>${esc(spec.name)}</h1><p>${esc(spec.summary)}</p><p>${s.buildings} buildings (${s.mappedHeights} at their mapped height), ${s.signs} named shops and places, ${spec.city.radiusM} m around the address. Ground is flat.</p></div>
+<div class="help">W/S walk · A/D step · ←/→ or drag to look · Shift run · F fly (Space/Shift up/down)</div>
+<div id="near"></div><div id="mode">walking</div><div class="credit">${esc(credit)}</div>
+<script>${kit}</script>
+<script>ChandraCity.mount(document.getElementById('city'), ${data});</script>
+</body></html>`;
+}
+
+/** Open a city page, check it draws, walk into the street, and check you cannot walk through a building. */
+export async function cityWalkCheck(url, { minBuildings = 20 } = {}) {
+  return withBrowserPage(async page => {
+    const errors = [];
+    page.on('pageerror', e => errors.push(clip(e.message, 200)));
+    await page.setViewport({ width: 1280, height: 720 });
+    await page.goto(url, { waitUntil: 'load', timeout: 30_000 });
+    await new Promise(r => setTimeout(r, 1500));
+    const before = await page.evaluate(() => window.__chandraCity && window.__chandraCity.state());
+    if (!before) return { ok: false, problems: ['the page has no city handle (the component did not mount)'], errors };
+    const problems = [];
+    if (before.glError) problems.push(`WebGL: ${before.glError}`);
+    if (before.frames < 2) problems.push(`only ${before.frames} frame(s) drawn`);
+    if (before.buildings < minBuildings) problems.push(`only ${before.buildings} buildings`);
+    // walk: turn away from the address building first (it is right in front), so the walk is along the street
+    await page.evaluate(() => window.__chandraCity.press('ArrowLeft', 900));
+    await new Promise(r => setTimeout(r, 1100));
+    const turned = await page.evaluate(() => window.__chandraCity.state());
+    await page.evaluate(() => window.__chandraCity.press('KeyW', 1500));
+    await new Promise(r => setTimeout(r, 1800));
+    const after = await page.evaluate(() => window.__chandraCity.state());
+    const walked = Math.hypot(after.x - turned.x, after.z - turned.z);
+    if (walked < 2 && !after.blocked) problems.push(`holding W for 1.5 s moved only ${walked.toFixed(2)} m and nothing blocked it`);
+    // a building stops you: walk at the address building from the start until something blocks
+    await page.evaluate(() => { const c = window.__chandraCity; c.press('ArrowRight', 900); });
+    await new Promise(r => setTimeout(r, 1100));
+    const b0 = (await page.evaluate(() => window.__chandraCity.state())).blocked;
+    await page.evaluate(() => { window.__chandraCity.press('KeyW', 6000); window.__chandraCity.press('ShiftLeft', 6000); });
+    await new Promise(r => setTimeout(r, 6300));
+    const hit = await page.evaluate(() => window.__chandraCity.state());
+    const walls = hit.blocked > b0;
+    if (!walls) problems.push('running at the address building for 6 s never met a wall: buildings can be walked through');
+    for (const e of errors) problems.push(`JavaScript error: ${e}`);
+    return { ok: !problems.length, problems, triangles: before.triangles, frames: after.frames, walked: +walked.toFixed(1), wallsStopYou: walls, nearestSign: hit.nearest, errors };
+  });
+}
+
 // ── jobs ─────────────────────────────────────────────────────────────────────────────────────────────
 
 const jobsTail = { p: Promise.resolve() };
@@ -548,7 +617,7 @@ async function addressWorld(id, addr) {
   const { spec } = checkWorldSpec({ name: where.name, summary: `${where.name} on real ground: the streets, the buildings at their mapped height and the places around it, from NOMAD's offline map.`, landmarks: lms });
   spec.landmarks = lms;   // the map's own names: there is no article to check them against
   const g = placeGeographically(lms, coords, centre);
-  return { spec, fixes, g, facts: { text: null, source: 'NOMAD offline map (Protomaps © OpenStreetMap contributors)', why: 'a street address: placed from the map, not described by an article' } };
+  return { spec, fixes, g, where, facts: { text: null, source: 'NOMAD offline map (Protomaps © OpenStreetMap contributors)', why: 'a street address: placed from the map, not described by an article' } };
 }
 
 /** The real ground under a placed world: elevation tiles, then NOMAD's offline map (land cover, roads, buildings). */
@@ -635,6 +704,36 @@ async function runWorld(id, { request, file }) {
       const aw = await addressWorld(id, addr);
       ({ facts, spec, fixes } = aw);
       setW(id, { facts: { source: facts.source, url: null, why: facts.why, articleChars: 0, places: spec.landmarks.map(l => l.name) } });
+      // street level first: the buildings, streets and shops around the address (page-kit/city.js)
+      setW(id, { stage: 'reading the streets and buildings' });
+      const city = await cityData({ centre: { lat: aw.where.lat, lon: aw.where.lon }, address: addr });
+      if (city.ok) {
+        const st = city.stats;
+        spec.city = city;
+        spec.summary = `Street level around ${aw.where.name}: every building from NOMAD's offline map extruded from its real outline (${st.mappedHeights} at their mapped height, ${st.estimatedHeights} estimated from their footprint), the streets by type, parks and water, and ${st.signs} named shops and places on signs.`;
+        fixes.push(`city view: ${st.buildings} buildings (${st.mappedHeights} mapped heights, ${st.estimatedHeights} estimated), ${st.roads} street pieces, ${st.signs} signs, ${st.green} parks, ${st.water} water areas from ${st.tiles} z15 tiles of ${city.archive}`);
+        setW(id, { stage: 'building the page', spec: { name: spec.name, summary: spec.summary, landmarks: spec.landmarks, city: { stats: st, start: city.start } } });
+        const slug = slugFor(spec.name, id.slice(6));
+        dir = join(SITES_DIR, slug);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, 'index.html'), cityPage(spec, { credit: 'Buildings, streets and places: Protomaps © OpenStreetMap contributors (NOMAD offline map)' }), 'utf8');
+        const url = `http://127.0.0.1:${PORT}/sites/${slug}/`;
+        setW(id, { stage: 'opening it in a browser' });
+        const seen = await verifyPage(url, { motionExpected: false });
+        setW(id, { stage: 'walking the street' });
+        const walk = seen.ok ? await cityWalkCheck(url) : null;
+        const check = { inBrowser: seen.ok, problems: [...seen.problems, ...(walk?.problems || [])], colours: seen.colours, walk, view: 'city' };
+        if (!seen.ok || !walk?.ok) {
+          try { rmSync(dir, { recursive: true, force: true }); } catch (e) { console.error('[worlds] cleanup:', e.message); }
+          throw Object.assign(new Error(`the city failed its check: ${check.problems.slice(0, 3).join('; ')}`), { check });
+        }
+        if (seen.screenshot) writeFileSync(join(dir, 'preview.png'), seen.screenshot);
+        writeFileSync(join(dir, 'page.json'), JSON.stringify({ slug, title: spec.name, request, kind: 'world', view: 'city', fixes, attempts: 0, facts: { source: facts.source, why: facts.why }, checked: check, madeAt: new Date().toISOString() }, null, 2), 'utf8');
+        setW(id, { status: 'completed', stage: 'done', slug, check_result: { ...check, fixes, attempts: 0, seconds: +((now() - t0) / 1000).toFixed(1) }, completed_at: now() });
+        emit({ action: 'world_ready', id, slug, name: spec.name });
+        return;
+      }
+      fixes.push(`street-level view not available (${city.note}): the ground around the address instead`);
       if (aw.g) await realGroundAt(id, spec, aw.g, fixes, facts.source);
       else fixes.push('the address could not be laid out on a map grid; the ground is invented');
     } else {
@@ -703,7 +802,7 @@ export function startWorld({ request = '', file = null, source = 'api' } = {}) {
 export function createWorldTools() {
   return [
     { name: 'world.create', group: 'studio', risk: 'safe', ownsReply: true,
-      description: 'Make a walkable 3-D world as a web page (walk, look around, fly), from words — a real place ("the Isle of Skye") or an imagined one ("a desert planet with glass towers") — or from a picture on the shelf, whose brightness becomes the land. Real places are checked against their Wikipedia article and get no invented landmarks. The page is opened in a real browser and walked through before it is kept; it appears under Sites. Returns a job id; a world takes about a minute.',
+      description: 'Build a 3D map you can walk through, as a web page: a street address in 3D ("a 3d map of 100 Grand Ave, Oakland, CA": the real buildings, streets, shops and signs at street level), a real place ("the Isle of Skye"), an imagined world ("a desert planet with glass towers"), or a picture on the shelf, whose brightness becomes the land. Real places are checked against their Wikipedia article and get no invented landmarks. The page is opened in a real browser and walked through before it is kept; it appears under Sites. Returns a job id; a world takes about a minute.',
       parameters: { type: 'object', properties: { request: { type: 'string', description: "The world, in the user's words" }, file: { type: 'string', description: 'Optional: a picture on the shelf to build the land from' } } },
       execute: async ({ args = {} } = {}) => {
         try {

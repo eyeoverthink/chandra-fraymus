@@ -1,0 +1,71 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import { ringArea, pointInRing, clipRing, clipLine, estimateHeight, signCategory, roadWidth, startPoint } from '../server/media/city-data.js';
+
+const kit = () => { const ctx = { window: {}, Math, Object }; vm.createContext(ctx); vm.runInContext(readFileSync(new URL('../server/media/page-kit/city.js', import.meta.url), 'utf8'), ctx); return ctx.window.ChandraCity; };
+const triArea = (ring, t) => { let a = 0; for (let i = 0; i < t.length; i += 3) { const [p, q, r] = [ring[t[i]], ring[t[i + 1]], ring[t[i + 2]]]; a += Math.abs((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])) / 2; } return a; };
+
+test('rings: signed area, inside test, clipping to a tile', () => {
+  const sq = [[0, 0], [10, 0], [10, 10], [0, 10]];
+  assert.equal(ringArea(sq), 100, 'counter-clockwise is positive (the convention the walls\' normals rely on)');
+  assert.equal(ringArea([...sq].reverse()), -100);
+  assert.equal(pointInRing([5, 5], sq), true);
+  assert.equal(pointInRing([15, 5], sq), false);
+  const half = clipRing(sq, [0, 0, 5, 20]);
+  assert.equal(Math.abs(ringArea(half)), 50, 'a building crossing a tile edge keeps only its part in this tile');
+  assert.deepEqual(clipLine([[-5, 1], [1, 1], [3, 1], [9, 1]], [0, 0, 5, 5]), [[[1, 1], [3, 1]]]);
+});
+
+test('a building with no mapped height gets the same estimate every time; signs and roads by kind', () => {
+  assert.equal(estimateHeight('b:1', 300), estimateHeight('b:1', 300));
+  assert.ok(estimateHeight('b:1', 80) < estimateHeight('b:1', 3000), 'small footprints are lower');
+  assert.equal(signCategory('restaurant'), 'food');
+  assert.equal(signCategory('bank'), 'money');
+  assert.equal(signCategory('bench'), null, 'street furniture gets no sign');
+  assert.equal(roadWidth('major_road', 'primary'), 15);
+  assert.equal(roadWidth('path', 'footway'), 2.4);
+});
+
+test('the walk starts on the street nearest the address, facing it', () => {
+  const target = { ring: [[0, -20], [10, -20], [10, -10], [0, -10]] };   // north of the street
+  const roads = [{ line: [[-50, 0], [50, 0]], path: false }];
+  const s = startPoint(target, roads);
+  assert.equal(s.z, 0);
+  assert.equal(s.x, 5);
+  assert.ok(Math.abs(s.yaw) < 0.01, `facing north (yaw 0), got ${s.yaw}`);
+});
+
+test('roofs are triangulated without overlap for concave outlines, either winding', () => {
+  const T = kit().triangulate;
+  for (const [ring, area] of [[[[0, 0], [4, 0], [4, 1], [1, 1], [1, 3], [0, 3]], 6], [[[0, 0], [3, 0], [3, 3], [2, 3], [2, 1], [1, 1], [1, 3], [0, 3]], 7]]) {
+    assert.equal(triArea(ring, T(ring)), area);
+    const rev = [...ring].reverse();
+    assert.equal(triArea(rev, T(rev)), area);
+  }
+});
+
+test('a city page draws in a real browser, walks along the street, and its walls stop you', async t => {
+  const { cityPage, cityWalkCheck } = await import('../server/media/world-builder.js');
+  const block = (x, z, w, d, h, extra = {}) => ({ ring: [[x, z], [x + w, z], [x + w, z + d], [x, z + d]], h, kind: 'building', ...extra });
+  const city = {
+    radiusM: 200,
+    buildings: [block(-10, -40, 20, 20, 30, { target: true }), block(20, -40, 15, 15, 12), block(-40, -40, 15, 18, 18), block(-10, 20, 25, 20, 9)],
+    roads: [{ line: [[-150, 0], [150, 0]], w: 12, major: true, path: false }, { line: [[0, -150], [0, -45]], w: 8, major: false, path: false }],
+    green: [[[40, 20], [80, 20], [80, 60], [40, 60]]], water: [],
+    signs: [{ name: '100 Test St', cat: 'address', x: 0, z: -18 }, { name: 'Corner Cafe', cat: 'food', x: 25, z: -22 }],
+    start: { x: 0, z: 0, yaw: 0 }, stats: { buildings: 4, mappedHeights: 4, estimatedHeights: 0, signs: 2, roads: 2, green: 1, water: 0, tiles: 0 },
+  };
+  const html = cityPage({ name: '100 Test St', summary: 'A test street.', city });
+  const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.setHeader('Content-Security-Policy', "default-src 'self' 'unsafe-inline' data:; connect-src 'none'"); res.end(html); });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => server.close(r)));
+  const r = await cityWalkCheck(`http://127.0.0.1:${server.address().port}/`, { minBuildings: 4 });
+  assert.deepEqual(r.problems, [], JSON.stringify(r));
+  assert.ok(r.triangles > 50);
+  assert.equal(r.wallsStopYou, true);
+  const { closeBrowser } = await import('../server/media/page-builder.js');
+  await closeBrowser();
+});
