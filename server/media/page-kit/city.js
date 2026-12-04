@@ -127,7 +127,7 @@
     'void main(){',
     '  vec3 c = vCol; vec3 n = normalize(vNorm); float k = vKind;',
     // render passes for a take: 1 clay (grey forms, sun shading only), 2 depth (near white, far black)
-    '  if (uPass > 1.5) { float dd = 1.0 - clamp(distance(vPos, uEye) / uDepthFar, 0.0, 1.0); gl_FragColor = vec4(vec3(dd), 1.0); return; }',
+    '  if (uPass > 1.5) { float dd = 1.0 - clamp(log(1.0 + distance(vPos, uEye)) / log(1.0 + uDepthFar), 0.0, 1.0); gl_FragColor = vec4(vec3(dd), 1.0); return; }',
     '  if (uPass > 0.5) { float sh = 0.36 + 0.64*max(dot(n, uSun), 0.0); vec3 g = vec3(0.76) * sh; if (k > 2.5 && k < 7.5) g *= 0.82; gl_FragColor = vec4(g, 1.0); return; }',
     '  float light = uAmb + 0.62*uSunAmt*max(dot(n, uSun), 0.0);',
     '  if (k > 0.5 && k < 1.5) {',                      // walls: storeys of windows, a glass shopfront at street level

@@ -5,7 +5,7 @@
  * (page-kit/city.js: R record, P reset pose, O play, "Save take" downloads the JSON). Here the take is replayed in
  * the shared headless browser at a chosen shape and every 1/24 s is drawn three ways:
  *   color — the city as it looks;  clay — grey forms with sun shading (the "block set" an AI video model repaints);
- *   depth — near white, far black (a control signal for depth-guided video models).
+ *   depth — near white, far black on a log scale (10 m ≈ 60 % grey, 50 m ≈ 35 %, 400 m black): street range is where the detail is.
  * Each pass becomes an mp4 on the shelf. Nothing here calls a model: the passes are the reference, not the film.
  */
 import { spawn } from 'node:child_process';
@@ -56,7 +56,15 @@ function encoder(file, fps) {
   let err = '';
   p.stderr.on('data', d => { err += d; });
   const done = new Promise((resolve, reject) => { p.on('error', reject); p.on('close', code => (code === 0 ? resolve() : reject(new Error(`ffmpeg: ${err.trim().slice(0, 300) || `exit ${code}`}`)))); });
-  const write = buf => new Promise((resolve, reject) => { if (p.stdin.write(buf)) resolve(); else p.stdin.once('drain', resolve); p.stdin.once('error', reject); });
+  let pipeErr = null;
+  p.stdin.on('error', e => { pipeErr = e; });   // one listener for the whole film, not one per frame
+  const write = buf => new Promise((resolve, reject) => {
+    if (pipeErr) return reject(pipeErr);
+    if (p.stdin.write(buf)) return resolve();
+    const onDrain = () => { clearInterval(watch); resolve(); };
+    const watch = setInterval(() => { if (pipeErr) { p.stdin.off('drain', onDrain); clearInterval(watch); reject(pipeErr); } }, 50);
+    p.stdin.once('drain', onDrain);
+  });
   return { write, end: () => { p.stdin.end(); return done; }, kill: () => { try { p.kill(); } catch (_) {} } };
 }
 
