@@ -28,11 +28,14 @@ import { recordOutcome, getCurrentSession } from './perspective.js';
 import { isRetired, agentQualityWeight, goalUtility, shouldShelve, shelveGoal, sweepAgentQuality, listRetirements, installAgentQualityRoutes } from './agent-quality.js';
 import { installOutcomeFeedbackRoutes } from './outcome-feedback.js';
 import { autonomyPaused } from '../awareness/protocol-engine.js';
+import { tunable } from './tunables.js';
 
 const now = () => Date.now();
 
 const DEFAULT_INTERVAL_MS = 5 * 60_000;
-const RUN_TIMEOUT_MS = 240_000;
+// How long the executor waits for one goal's agent run (tunable 'goals.run_wait_ms', read at use time). It was a fixed
+// 240 s until 2026-12-03, set while agent prompts were truncated; see tunables.js.
+const runWaitMs = () => tunable('goals.run_wait_ms', 600_000);
 const PROPOSAL_MAX_AGE_MS = 48 * 3600_000;
 const DEFAULT_AGENT = process.env.GOAL_EXECUTOR_AGENT || 'fraymus_prime';
 const MAX_RETRIES = 2;
@@ -154,7 +157,7 @@ export async function executeGoal(goal, { trigger = 'manual' } = {}) {
   // call in front of the agent's first one. We read the framing it chose afterwards.
   let res;
   try {
-    res = await runAgentAndWait('local', agent.id, buildTask(goal, null), null, RUN_TIMEOUT_MS);
+    res = await runAgentAndWait('local', agent.id, buildTask(goal, null), null, runWaitMs());
   } catch (e) {
     res = { status: 'error', error: e.message, lastReply: '' };
   }
@@ -267,7 +270,7 @@ export async function runGoalExecutorCycle({ trigger = 'interval', goalId = null
 
 // Executions left 'running' by a process restart: the goal goes back to the queue
 // (as a retry, so the cap still applies) and the row is closed as 'interrupted'.
-export function sweepStaleExecutions(maxAgeMs = RUN_TIMEOUT_MS * 2) {
+export function sweepStaleExecutions(maxAgeMs = runWaitMs() * 2) {
   const stale = db.prepare(`SELECT id, goal_id FROM goal_executions WHERE status = 'running' AND started_at < ?`).all(now() - maxAgeMs);
   for (const row of stale) {
     db.prepare(`UPDATE goal_executions SET status = 'retry', error = 'interrupted by restart', finished_at = ? WHERE id = ?`).run(now(), row.id);
