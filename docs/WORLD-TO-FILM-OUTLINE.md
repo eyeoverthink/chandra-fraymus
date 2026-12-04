@@ -82,3 +82,16 @@ Each step ends in a Make job, a shelf item and a test, like every other maker.
 - **Real people need consent.** Looks' consent rule applies to character sheets made from photos.
 - **Measure, don't trust the demo.** "Feels more human" is his judgement; a jitter/smoothness measure and a follow-the-reference check say whether ours does it.
 - **Open questions for Vaughn:** which plan you already pay for; whether Blender work should run on fraymus-home (where it is installed) or this PC; whether a control-video model download is approved once its licence and size are checked.
+
+## 7. Step 4 candidates, checked 2026-12-04 (nothing downloaded)
+
+fraymus-home: RTX 5070 12 GB, D: 451 GB free, ComfyUI v0.44.0 with **built-in** `Wan22FunControlToVideo`, `WanVaceToVideo` (no custom nodes). Already on disk there: `wan2.2_ti2v_5B_fp16` (motion clips, measured 120 s for 73 frames at 960×544), `umt5_xxl_fp8_e4m3fn_scaled`, `wan2.2_vae`, Depth Anything V2 Small.
+
+| Candidate | Files | Fits 12 GB? | Licence | Control input | Verdict |
+|---|---|---|---|---|---|
+| **Wan 2.2 Fun Control 5B** | one 10.0 GB file (`wan2.2_fun_control_5B_bf16`, sha prefix `ace4718a`; identical in alibaba-pai and Comfy-Org repos); reuses the text encoder and VAE already there | yes — same size and architecture as the 5B that already runs | **Apache-2.0**, commercial use allowed | depth, canny, pose, MLSD, trajectory as a video + a start image; our depth pass goes in directly, no preprocessor | **recommended** |
+| LTX-Video 13B 0.9.8 dev fp8 | already on **this PC** (15.69 GB, HF cache) — no download for the base; depth control needs the separate IC-LoRA and Lightricks' ComfyUI nodes | no: 15.7 GB in fp8 on a 12 GB card means offloading | LTX Open Weights: free below $10 M yearly revenue, paid licence above | depth/pose/canny via IC-LoRA | second choice, only if Wan fails |
+| Wan 2.2 Fun Control / VACE 14B | two experts, 14.3–17.4 GB each in fp8 | only as GGUF with offload; community reports say 12 GB is tight to failing | Apache-2.0 | same as 5B, better quality | later, if the 5B is not good enough |
+| LTX-2 19B | 20–43 GB | no | LTX-2 community (same $10 M rule) | IC-LoRA union | no |
+
+**Plan for step 4 with the 5B:** copy the one file to `D:\Models\comfyui\diffusion_models` (dated README + index row), add worker kind `control` (start image = first colour frame or a painted anchor; control video = depth pass), hub function and fleet tool `looks.from_take`, all under `gpu.lock`. *Check:* the result's frame-to-frame motion follows the depth video's (per-frame correlation of `bestShift` drift), and the clip is not a still (motion score). Clips are 5 s at most per run (121 frames at 24 fps), so a longer take is cut into pieces whose seams are measured like `looks.extend`.
