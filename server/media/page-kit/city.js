@@ -522,6 +522,59 @@
   }
   var pendingWeather = null, applyWeather = null, pendingSignals = null, applySignals = null;
   function setSignals(p) { if (applySignals) applySignals(p); else pendingSignals = p; }
+  // A route from a to b along the streets (pure): the road segments, cut where they cross each other and where a and b
+  // meet the nearest street, as a graph; Dijkstra over it. Returns [a, onto the street, …corners…, off the street, b],
+  // or the straight line [a, b] when the streets do not connect them.
+  function gridRoute(roads, a, b) {
+    var segs = [];
+    (roads || []).forEach(function (r) { if (r.path || !r.line) return; for (var i = 1; i < r.line.length; i++) segs.push({ p: r.line[i - 1], q: r.line[i], pts: [] }); });
+    if (!segs.length) return [a, b];
+    function onto(pt) {
+      var best = null;
+      segs.forEach(function (sg, si) {
+        var dx = sg.q[0] - sg.p[0], dz = sg.q[1] - sg.p[1], L2 = dx * dx + dz * dz || 1, t = Math.max(0, Math.min(1, ((pt[0] - sg.p[0]) * dx + (pt[1] - sg.p[1]) * dz) / L2));
+        var x = sg.p[0] + t * dx, z = sg.p[1] + t * dz, d = Math.hypot(pt[0] - x, pt[1] - z);
+        if (!best || d < best.d) best = { si: si, t: t, x: x, z: z, d: d };
+      });
+      return best;
+    }
+    for (var i = 0; i < segs.length; i++) for (var j = i + 1; j < segs.length; j++) {
+      var A = segs[i], B = segs[j], r1 = [A.q[0] - A.p[0], A.q[1] - A.p[1]], r2 = [B.q[0] - B.p[0], B.q[1] - B.p[1]], den = r1[0] * r2[1] - r1[1] * r2[0];
+      if (Math.abs(den) < 1e-9) continue;
+      var wx = B.p[0] - A.p[0], wz = B.p[1] - A.p[1], t = (wx * r2[1] - wz * r2[0]) / den, u = (wx * r1[1] - wz * r1[0]) / den;
+      if (t < -1e-6 || t > 1 + 1e-6 || u < -1e-6 || u > 1 + 1e-6) continue;
+      A.pts.push(t); B.pts.push(u);
+    }
+    var sa = onto(a), sb = onto(b);
+    segs[sa.si].pts.push(sa.t); segs[sb.si].pts.push(sb.t);
+    var nodes = {}, key = function (x, z) { return Math.round(x * 2) + ',' + Math.round(z * 2); };
+    function node(x, z) { var k = key(x, z); return nodes[k] || (nodes[k] = { x: x, z: z, k: k, e: [] }); }
+    segs.forEach(function (sg) {
+      var ts = sg.pts.concat([0, 1]).sort(function (m, n) { return m - n; }), prev = null;
+      ts.forEach(function (t) {
+        var nd = node(sg.p[0] + t * (sg.q[0] - sg.p[0]), sg.p[1] + t * (sg.q[1] - sg.p[1]));
+        if (prev && prev !== nd) { var w = Math.hypot(nd.x - prev.x, nd.z - prev.z); prev.e.push([nd, w]); nd.e.push([prev, w]); }
+        prev = nd;
+      });
+    });
+    var start = node(sa.x, sa.z), goal = node(sb.x, sb.z), dist = {}, via = {}, open = [start], done = {};
+    dist[start.k] = 0;
+    while (open.length) {
+      var bi = 0; for (var o = 1; o < open.length; o++) if (dist[open[o].k] < dist[open[bi].k]) bi = o;
+      var cur = open.splice(bi, 1)[0];
+      if (done[cur.k]) continue; done[cur.k] = true;
+      if (cur === goal) break;
+      cur.e.forEach(function (ed) { var nd = ed[0], d = dist[cur.k] + ed[1]; if (dist[nd.k] === undefined || d < dist[nd.k]) { dist[nd.k] = d; via[nd.k] = cur; open.push(nd); } });
+    }
+    if (dist[goal.k] === undefined) return [a, b];
+    var path = [], c = goal; while (c) { path.unshift([c.x, c.z]); c = via[c.k]; }
+    return [a].concat(path, [b]);
+  }
+
+  // couriers: real events travelling the streets between buildings ({events: [{from, to, color, what, at}]})
+  var pendingCouriers = null, applyCouriers = null;
+  function setCouriers(p) { if (applyCouriers) applyCouriers(p); else pendingCouriers = p; }
+
   // structures: buildings added while the page is open, that open something ({items: [{id, x, z, w, d, h, col, label, verb, open}]})
   var pendingStructures = null, applyStructures = null;
   function setStructures(p) { if (applyStructures) applyStructures(p); else pendingStructures = p; }
@@ -825,6 +878,60 @@
       if (e.code === 'Escape') { closePanel(); return; }
       if ((e.code === 'Enter' || e.code === 'NumpadEnter') && !e.repeat) { var n = nearestStructure(12); if (n) openStructure(n.q); }
     });
+    // couriers: each event resolves its two buildings (a district fallback for names without one), routes along the
+    // streets and travels at least 25 m/s, so even the far end of the Town is reached within about 40 s
+    var couriers = [], seen = {}, courierBuf = gl.createBuffer(), courierArr = new Float32Array(120 * 36 * 14);
+    state.couriers = { active: 0, sent: 0, unresolved: 0 };
+    function placeOf(name) {
+      var t = town.filter(function (q) { return q.id === name; })[0];
+      if (t) return { x: t.x + t.w / 2, z: t.z + t.d / 2 };
+      var b = byName[name];
+      if (!b && /:\*$/.test(name)) { var pre = name.slice(0, -1); for (var k in byName) if (k.indexOf(pre) === 0) { b = byName[k]; break; } }
+      if (!b && name.indexOf(':') > 0) { var pre2 = name.split(':')[0] + ':'; for (var k2 in byName) if (k2.indexOf(pre2) === 0) { b = byName[k2]; break; } }
+      if (!b) return null;
+      var cx = 0, cz = 0; b.ring.forEach(function (q) { cx += q[0] / b.ring.length; cz += q[1] / b.ring.length; });
+      return { x: cx, z: cz };
+    }
+    applyCouriers = function (p) {
+      var list = (p && p.events) || [], t0 = performance.now() / 1000, first = list.length ? list[0].at : 0;
+      list.forEach(function (ev) {
+        var k = ev.from + '>' + ev.to + '@' + ev.at; if (seen[k]) return; seen[k] = 1;
+        var A = placeOf(ev.from), Bp = placeOf(ev.to);
+        if (!A || !Bp) { state.couriers.unresolved++; return; }
+        var path = gridRoute(R, [A.x, A.z], [Bp.x, Bp.z]), L = 0, legs = [];
+        for (var i = 1; i < path.length; i++) { var d = Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]); legs.push(d); L += d; }
+        if (couriers.length >= 120) couriers.shift();
+        // spread a minute's events over the next minute in the order they happened
+        couriers.push({ path: path, legs: legs, L: L, speed: Math.max(25, L / 40), start: t0 + Math.min(55, Math.max(0, (ev.at - first) / 1000)), col: ev.color || [1, 1, 1], what: ev.what });
+        state.couriers.sent++;
+      });
+    };
+    if (pendingCouriers) { applyCouriers(pendingCouriers); pendingCouriers = null; }
+    function fillCouriers(tNow) {
+      var o = 0, live = 0;
+      function v(x, y, z, c) { courierArr.set([x, y, z, 0, 1, 0, 0, 0, c[0], c[1], c[2], 11, 0, 0], o); o += 14; }
+      couriers = couriers.filter(function (c) { return tNow - c.start < c.L / c.speed + 1; });
+      couriers.forEach(function (c) {
+        var s = (tNow - c.start) * c.speed; if (s < 0 || s > c.L) return;
+        var i = 0; while (i < c.legs.length - 1 && s > c.legs[i]) { s -= c.legs[i]; i++; }
+        var a = c.path[i], b = c.path[i + 1], f = c.legs[i] ? s / c.legs[i] : 0, x = a[0] + (b[0] - a[0]) * f, z = a[1] + (b[1] - a[1]) * f;
+        var dx = (b[0] - a[0]) / (c.legs[i] || 1), dz = (b[1] - a[1]) / (c.legs[i] || 1), y = G(x, z) + 0.3;
+        live++;
+        // a glowing body 4 m long, 2 m wide, 1.5 m tall, along the street, and a thin 10 m mast of light above it
+        var px = -dz, pz = dx, hl = 2, hw = 1;
+        var P = function (u, w, h) { return [x + dx * u + px * w, y + h, z + dz * u + pz * w]; };
+        var box = [[-hl, -hw], [hl, -hw], [hl, hw], [-hl, hw]];
+        for (var e = 0; e < 4; e++) { var p0 = box[e], p1 = box[(e + 1) % 4], q0 = P(p0[0], p0[1], 0), q1 = P(p1[0], p1[1], 0), q2 = P(p1[0], p1[1], 1.5), q3 = P(p0[0], p0[1], 1.5);
+          v(q0[0], q0[1], q0[2], c.col); v(q1[0], q1[1], q1[2], c.col); v(q2[0], q2[1], q2[2], c.col); v(q0[0], q0[1], q0[2], c.col); v(q2[0], q2[1], q2[2], c.col); v(q3[0], q3[1], q3[2], c.col); }
+        var t0 = P(-hl, -hw, 1.5), t1 = P(hl, -hw, 1.5), t2 = P(hl, hw, 1.5), t3 = P(-hl, hw, 1.5);
+        v(t0[0], t0[1], t0[2], c.col); v(t1[0], t1[1], t1[2], c.col); v(t2[0], t2[1], t2[2], c.col); v(t0[0], t0[1], t0[2], c.col); v(t2[0], t2[1], t2[2], c.col); v(t3[0], t3[1], t3[2], c.col);
+        var m = 0.25, top = y + 11.5, mc = [c.col[0] * 0.8, c.col[1] * 0.8, c.col[2] * 0.8];
+        v(x - px * m, y + 1.5, z - pz * m, mc); v(x + px * m, y + 1.5, z + pz * m, mc); v(x + px * m, top, z + pz * m, mc);
+        v(x - px * m, y + 1.5, z - pz * m, mc); v(x + px * m, top, z + pz * m, mc); v(x - px * m, top, z - pz * m, mc);
+      });
+      state.couriers.active = live;
+      return o / 14;
+    }
     window.__chandraCity.openNearest = function () { var n = nearestStructure(12); if (!n) return null; openStructure(n.q); return state.opened; };
     window.__chandraCity.goToStructure = function (id) {
       var q = town.filter(function (t) { return t.id === id; })[0]; if (!q) return false;
@@ -973,6 +1080,8 @@
       var dynCount = traffic.fill(dynArr, state.x, state.z);
       gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf); gl.bufferData(gl.ARRAY_BUFFER, dynArr.subarray(0, dynCount * 14), gl.DYNAMIC_DRAW);
       bind({ buf: dynBuf }); if (dynCount) gl.drawArrays(gl.TRIANGLES, 0, dynCount);
+      var cc = fillCouriers(performance.now() / 1000);
+      if (cc) { gl.bindBuffer(gl.ARRAY_BUFFER, courierBuf); gl.bufferData(gl.ARRAY_BUFFER, courierArr.subarray(0, cc * 14), gl.DYNAMIC_DRAW); bind({ buf: courierBuf }); gl.drawArrays(gl.TRIANGLES, 0, cc); }
       var bc = fillBeacons(performance.now() / 1000); state.beaconsDrawn = bc / 12;
       if (bc) { gl.disable(gl.CULL_FACE); gl.bindBuffer(gl.ARRAY_BUFFER, beaconBuf); gl.bufferData(gl.ARRAY_BUFFER, beaconArr.subarray(0, bc * 14), gl.DYNAMIC_DRAW); bind({ buf: beaconBuf }); gl.drawArrays(gl.TRIANGLES, 0, bc); }
       var pc = fillPrecip(dt); state.precipDrawn = pc / 6;
@@ -1000,5 +1109,5 @@
     requestAnimationFrame(frame);
   }
 
-  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals, setBeacons: setBeacons, setStructures: setStructures };
+  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals, setBeacons: setBeacons, setStructures: setStructures, setCouriers: setCouriers, gridRoute: gridRoute };
 })();

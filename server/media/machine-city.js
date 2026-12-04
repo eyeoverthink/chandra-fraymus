@@ -171,7 +171,7 @@ export function machineActive(at = now()) {
 
 const js = v => JSON.stringify(v).replace(/</g, '\\u003c');
 /** The live script beside the machine city: the sky, and (when given) the beacons. */
-export const machineScript = (value, active = null, town = null) => `window.__chandraWeather && window.__chandraWeather(${js(value)});` + (active ? `\nwindow.__chandraMachine && window.__chandraMachine(${js({ active })});` : '') + (town ? `\nwindow.__chandraTown && window.__chandraTown(${js({ items: town })});` : '');
+export const machineScript = (value, active = null, town = null, events = null) => `window.__chandraWeather && window.__chandraWeather(${js(value)});` + (active ? `\nwindow.__chandraMachine && window.__chandraMachine(${js({ active })});` : '') + (town ? `\nwindow.__chandraTown && window.__chandraTown(${js({ items: town })});` : '') + (events ? `\nwindow.__chandraEvents && window.__chandraEvents(${js({ events })});` : '');
 export const itemScript = value => `window.__chandraOpenText && window.__chandraOpenText(${js(value)});`;
 
 // ── the Town: every saved thing is a structure (2026-12-04, Vaughn: "every time a file, dream, media, data is saved, it
@@ -271,3 +271,22 @@ export async function townStructures(opts) {
   return all.length > TOWN.maxShown ? [all[0], ...all.slice(-(TOWN.maxShown - 1))] : all;
 }
 export const townRows = n => Math.max(2, Math.ceil(n / (TOWN.side * TOWN.side * TOWN.blocksPerRow)));
+
+// ── couriers: real events travelling between buildings (2026-12-04, "people are processes") ─────────────────────────
+// Each event of the last minute becomes a courier the page drives along the streets from the building that did it to
+// the building it was done to. A name the city has no building for falls back to its district (`fleet:*`).
+export const COURIER = Object.freeze({ model: [0.35, 0.85, 1], receipt: [1, 1, 1], saved: [1, 0.45, 0.9], dream: [0.45, 1, 0.55] });
+
+/** Events since `since` (ms), oldest first, at most 80: {from, to, color, what, at}. */
+export async function machineEvents(since = now() - 60_000) {
+  const out = [];
+  const ev = (from, to, color, what, at) => out.push({ from, to, color, what: short(what, 80), at });
+  if (has('fleet_model_calls')) for (const r of safe(() => db.prepare('SELECT agent_id a, host, at FROM fleet_model_calls WHERE at > ? ORDER BY at LIMIT 60').all(since), []))
+    ev(r.a ? `fleet:${r.a}` : 'fleet:*', `models:${r.host || 'unknown'}`, COURIER.model, `${r.a || 'an agent'} asked ${r.host || 'a model'}`, r.at);
+  if (has('tool_receipts')) for (const r of safe(() => db.prepare('SELECT agent_id a, kind, created_at at FROM tool_receipts WHERE created_at > ? ORDER BY created_at LIMIT 20').all(since), []))
+    ev(r.a ? `fleet:${r.a}` : 'fleet:*', `receipts:${r.kind} receipts`, COURIER.receipt, `${r.a || 'a run'} signed a ${r.kind} receipt`, r.at);
+  for (const it of (await townItems()).filter(i => i.at > since && i.type !== 'radio'))
+    it.type === 'dream' ? ev('intelligence:daemon cycles', it.key, COURIER.dream, 'a dream was kept', it.at)
+      : ev('studio:*', it.key, COURIER.saved, `saved: ${it.title}`, it.at);
+  return out.sort((p, q) => p.at - q.at).slice(-80);
+}
