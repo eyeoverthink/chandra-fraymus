@@ -231,6 +231,8 @@
     var sx0 = start ? start.x : 0, sz0 = start ? start.z : 0;
     function weight(r) { if (r.wt == null) { r.wt = r.L; for (var k = 0; k < r.line.length; k++) if (Math.hypot(r.line[k][0] - sx0, r.line[k][1] - sz0) < 250) { r.wt = r.L * 6; break; } } return r.wt; }
     function pick(list) { var tot = 0; list.forEach(function (r) { tot += weight(r); }); var x = rnd() * tot; for (var i = 0; i < list.length; i++) { x -= weight(list[i]); if (x <= 0) return i; } return list.length - 1; }
+    var BUSPAINT = [[0.85, 0.2, 0.15], [0.15, 0.45, 0.25], [0.95, 0.75, 0.15], [0.2, 0.35, 0.65]];
+    var HAIR = [[0.08, 0.06, 0.05], [0.3, 0.18, 0.1], [0.55, 0.4, 0.22], [0.8, 0.7, 0.45], [0.5, 0.5, 0.52]];
     var PAINT = [[0.85, 0.85, 0.86], [0.12, 0.12, 0.13], [0.55, 0.57, 0.6], [0.72, 0.12, 0.12], [0.15, 0.25, 0.5], [0.95, 0.78, 0.15], [0.3, 0.42, 0.32], [0.9, 0.9, 0.88], [0.4, 0.4, 0.42]];
     var SHIRT = [[0.85, 0.3, 0.25], [0.2, 0.35, 0.7], [0.9, 0.9, 0.88], [0.15, 0.15, 0.17], [0.3, 0.6, 0.35], [0.95, 0.75, 0.2], [0.6, 0.35, 0.6], [0.45, 0.55, 0.65]];
     var PANTS = [[0.15, 0.2, 0.35], [0.12, 0.12, 0.13], [0.45, 0.4, 0.32], [0.3, 0.3, 0.32]];
@@ -240,7 +242,10 @@
     if (drive.length) for (var c = 0, nc = Math.min(140, Math.round(lenD / 55)); c < nc; c++) {
       var ri = pick(drive), major = drive[ri].major;
       var base = major ? 10 + rnd() * 4 : 6 + rnd() * 3;
-      cars.push({ r: ri, s: rnd() * drive[ri].L, dir: rnd() < 0.5 ? 1 : -1, v: base, base: base, col: PAINT[Math.floor(rnd() * PAINT.length)] });
+      var roll = rnd(), type = major && roll < 0.08 ? 'bus' : roll < 0.2 ? 'van' : 'car';
+      if (type === 'bus') base = Math.min(base, 9);
+      cars.push({ r: ri, s: rnd() * drive[ri].L, dir: rnd() < 0.5 ? 1 : -1, v: base, base: base, type: type, len: type === 'bus' ? 11 : type === 'van' ? 5.2 : 4.4,
+        col: type === 'bus' ? BUSPAINT[Math.floor(rnd() * BUSPAINT.length)] : PAINT[Math.floor(rnd() * PAINT.length)] });
     }
     // people: half near a shop or place (on the street nearest it), half anywhere
     var nearShop = [];
@@ -253,7 +258,7 @@
       var spot = nearShop.length && rnd() < 0.5 ? nearShop[Math.floor(rnd() * nearShop.length)] : null;
       var wi = spot ? spot.i : pick(walk);
       people.push({ r: wi, s: spot ? Math.max(0, Math.min(walk[wi].L, spot.s + (rnd() - 0.5) * 30)) : rnd() * walk[wi].L, dir: rnd() < 0.5 ? 1 : -1, v: 1.05 + rnd() * 0.55,
-        side: rnd() < 0.5 ? 1 : -1, phase: rnd() * 6.28, shirt: SHIRT[Math.floor(rnd() * SHIRT.length)], pants: PANTS[Math.floor(rnd() * PANTS.length)], skin: SKIN[Math.floor(rnd() * SKIN.length)] });
+        side: rnd() < 0.5 ? 1 : -1, phase: rnd() * 6.28, hair: HAIR[Math.floor(rnd() * HAIR.length)], tall: 0.92 + rnd() * 0.16, shirt: SHIRT[Math.floor(rnd() * SHIRT.length)], pants: PANTS[Math.floor(rnd() * PANTS.length)], skin: SKIN[Math.floor(rnd() * SKIN.length)] });
     }
     // ── junctions and traffic lights ─────────────────────────────────────────────────────────────────────────────
     // A junction is where two or more drivable streets cross or meet, found by geometry: the map's lines are simplified,
@@ -343,14 +348,16 @@
     }
 
     var T = { cars: cars, people: people, junctions: junctions, carTravel: 0, walkTravel: 0, t: 0, redStopped: 0, redStopSeconds: 0, waiting: 0, waitSeconds: 0, yielding: 0,
-      maxVerts: (cars.length * 36 + people.length * 48 + junctions.reduce(function (n, j) { return n + j.arms.length * 5; }, 0) * 36) * 3 + 3 };
+      maxVerts: (cars.length * 11 * 12 + people.length * 7 * 12 + junctions.reduce(function (n, j) { return n + j.arms.length * 5; }, 0) * 36) * 3 + 3 };
     T.light = function (j, axis) { return light(j, axis, T.t); };
+    // where a person is now (for screenshots): the same placement fill() draws
+    T.personAt = function (a) { var r = walk[a.r], p = at(r, a.s), off = r.path ? 0.6 : r.w / 2 + 1.7; return { x: p.x - p.dz * a.side * off, z: p.z + p.dx * a.side * off, fx: p.dx * a.dir, fz: p.dz * a.dir }; };
     T.update = function (dt, ex, ez) {
       T.t += dt;
       var redNow = 0, yieldNow = 0, waitNow = 0;
       cars.forEach(function (a) {
         var target = a.base, r = drive[a.r];
-        cars.forEach(function (o) { if (o === a || o.r !== a.r || o.dir !== a.dir) return; var ahead = (o.s - a.s) * a.dir; if (ahead > 0 && ahead < 10) target = Math.min(target, Math.max(0, (ahead - 5.5) * 1.6)); });
+        cars.forEach(function (o) { if (o === a || o.r !== a.r || o.dir !== a.dir) return; var ahead = (o.s - a.s) * a.dir, gap = (a.len + o.len) / 2 + 1.5; if (ahead > 0 && ahead < gap + 5) target = Math.min(target, Math.max(0, (ahead - gap) * 1.6)); });
         // red: stop at the line; yellow: stop if there is room, else go through
         var st = stopAhead(r, a.s, a.dir, T.t, 4);
         // braking at a steady 3 m/s² reaches zero at the line (a speed proportional to the distance only creeps up to it)
@@ -393,28 +400,49 @@
       }
       return n;
     }
-    var GLASS = [0.1, 0.13, 0.17], TYRE = [0.06, 0.06, 0.07];
+    var GLASS = [0.1, 0.13, 0.17], TYRE = [0.06, 0.06, 0.07], HEAD = [1, 0.96, 0.82], TAIL = [0.95, 0.08, 0.06];
     T.fill = function (arr, ex, ez) {
       var n = 0;
       cars.forEach(function (a) {
         var r = drive[a.r], p = at(r, a.s), fx = p.dx * a.dir, fz = p.dz * a.dir, off = Math.max(1.6, r.w / 4);
         var x = p.x - fz * off, z = p.z + fx * off;   // the right-hand lane: right of travel is (-fz, fx)
         if (Math.abs(x - ex) > 380 || Math.abs(z - ez) > 380) return;
-        var gy = G(x, z);
-        n = box(arr, n, x, gy + 0.2, z, fx, fz, 2.0, 0.17, 0.82, TYRE, 2);
-        n = box(arr, n, x, gy + 0.72, z, fx, fz, 2.2, 0.36, 0.9, a.col, 9);
-        n = box(arr, n, x - fx * 0.3, gy + 1.36, z - fz * 0.3, fx, fz, 1.15, 0.29, 0.78, GLASS, 9);
+        var gy = G(x, z), rx = -fz, rz = fx, half = a.len / 2;
+        var at2 = function (along, lat) { return [x + fx * along + rx * lat, z + fz * along + rz * lat]; };
+        var hw = a.type === 'bus' ? 1.25 : a.type === 'van' ? 0.95 : 0.9, wr = a.type === 'bus' ? 0.5 : 0.34, q;
+        if (a.type === 'bus') {
+          n = box(arr, n, x, gy + 1.75, z, fx, fz, half, 1.25, hw, a.col, 9);                      // body
+          n = box(arr, n, x, gy + 2.15, z, fx, fz, half - 0.15, 0.45, hw + 0.02, GLASS, 9);          // a band of windows
+        } else {
+          n = box(arr, n, x, gy + 0.74, z, fx, fz, half, 0.32, hw, a.col, 9);                       // body
+          var cl = a.type === 'van' ? half * 0.78 : half * 0.52, ch = a.type === 'van' ? 0.46 : 0.28;
+          n = box(arr, n, x - fx * (a.type === 'van' ? -0.15 : 0.25), gy + 1.06 + ch, z - fz * (a.type === 'van' ? -0.15 : 0.25), fx, fz, cl, ch, hw - 0.1, a.type === 'van' ? a.col : GLASS, 9);   // cabin
+        }
+        // four wheels, a little outside the body
+        [[half - wr - 0.45, 1], [half - wr - 0.45, -1], [-(half - wr - 0.45), 1], [-(half - wr - 0.45), -1]].forEach(function (w) {
+          q = at2(w[0], w[1] * (hw + 0.04)); n = box(arr, n, q[0], gy + wr, q[1], fx, fz, wr, wr, 0.13, TYRE, 2);
+        });
+        // headlights at the front, taillights at the back (lit)
+        var ly = a.type === 'bus' ? gy + 0.9 : gy + 0.8;
+        [1, -1].forEach(function (sd) {
+          q = at2(half + 0.02, sd * (hw - 0.28)); n = box(arr, n, q[0], ly, q[1], fx, fz, 0.03, 0.08, 0.15, HEAD, 10);
+          q = at2(-half - 0.02, sd * (hw - 0.28)); n = box(arr, n, q[0], ly, q[1], fx, fz, 0.03, 0.08, 0.15, TAIL, 10);
+        });
       });
       people.forEach(function (a) {
         var r = walk[a.r], p = at(r, a.s), fx = p.dx * a.dir, fz = p.dz * a.dir;
         var off = r.path ? 0.6 : r.w / 2 + 1.7, nx = -p.dz * a.side * off, nz = p.dx * a.side * off;
         var x = p.x + nx, z = p.z + nz;
         if (Math.abs(x - ex) > 200 || Math.abs(z - ez) > 200) return;
-        var sw = Math.sin(a.phase) * 0.14, rx = -fz, rz = fx, bob = Math.abs(Math.cos(a.phase)) * 0.03 + G(x, z);
-        n = box(arr, n, x + rx * 0.1 + fx * sw, bob + 0.42, z + rz * 0.1 + fz * sw, fx, fz, 0.09, 0.42, 0.08, a.pants, 0);
-        n = box(arr, n, x - rx * 0.1 - fx * sw, bob + 0.42, z - rz * 0.1 - fz * sw, fx, fz, 0.09, 0.42, 0.08, a.pants, 0);
-        n = box(arr, n, x, 1.17 + bob, z, fx, fz, 0.13, 0.32, 0.22, a.shirt, 0);
-        n = box(arr, n, x, 1.62 + bob, z, fx, fz, 0.11, 0.12, 0.1, a.skin, 0);
+        var t = a.tall || 1, sw = Math.sin(a.phase) * 0.14, rx = -fz, rz = fx, bob = Math.abs(Math.cos(a.phase)) * 0.03 + G(x, z);
+        // legs swing one way, arms the other, as people walk
+        n = box(arr, n, x + rx * 0.1 + fx * sw, bob + 0.42 * t, z + rz * 0.1 + fz * sw, fx, fz, 0.09, 0.42 * t, 0.08, a.pants, 0);
+        n = box(arr, n, x - rx * 0.1 - fx * sw, bob + 0.42 * t, z - rz * 0.1 - fz * sw, fx, fz, 0.09, 0.42 * t, 0.08, a.pants, 0);
+        n = box(arr, n, x, bob + 1.15 * t, z, fx, fz, 0.12, 0.3 * t, 0.2, a.shirt, 0);
+        n = box(arr, n, x + rx * 0.27 - fx * sw * 0.8, bob + 1.12 * t, z + rz * 0.27 - fz * sw * 0.8, fx, fz, 0.06, 0.29 * t, 0.06, a.shirt, 0);
+        n = box(arr, n, x - rx * 0.27 + fx * sw * 0.8, bob + 1.12 * t, z - rz * 0.27 + fz * sw * 0.8, fx, fz, 0.06, 0.29 * t, 0.06, a.shirt, 0);
+        n = box(arr, n, x, bob + 1.58 * t, z, fx, fz, 0.11, 0.12, 0.1, a.skin, 0);
+        n = box(arr, n, x - fx * 0.02, bob + 1.58 * t + 0.13, z - fz * 0.02, fx, fz, 0.12, 0.04, 0.11, a.hair || [0.1, 0.08, 0.06], 0);
       });
       // signal heads: one per arm on the right-hand corner, facing the traffic coming in on that arm
       junctions.forEach(function (j) {
@@ -598,6 +626,14 @@
       state.yaw = Math.atan2(j.x - state.x, -(j.z - state.z)); state.pitch = 0.05; state.mode = 'walk';
       return { x: +j.x.toFixed(1), z: +j.z.toFixed(1), arms: j.arms.length };
     };
+    window.__chandraCity.viewPerson = function (d) {
+      var best = null;
+      traffic.people.forEach(function (a) { var q = traffic.personAt(a), dd = Math.hypot(q.x - state.x, q.z - state.z); if (!best || dd < best.dd) best = { q: q, dd: dd }; });
+      if (!best) return null;
+      var q = best.q, k = d || 4;
+      state.x = q.x + q.fx * k; state.z = q.z + q.fz * k; state.yaw = Math.atan2(q.x - state.x, -(q.z - state.z)); state.pitch = -0.12; state.mode = 'walk';
+      return true;
+    };
     var st = spec.start || { x: 0, z: 20, yaw: 0 };
     state.x = st.x; state.z = st.z; state.yaw = st.yaw;
     if (solidAt(state.x, state.z, 1.7)) { state.z += 8; }
@@ -623,7 +659,8 @@
     function press(key, ms) { held[key] = true; setTimeout(function () { held[key] = false; }, ms || 200); }
     addEventListener('keydown', function (e) {
       keys[e.code] = true;
-      if (e.code === 'KeyF') { state.mode = state.mode === 'fly' ? 'walk' : 'fly'; updateMode(); }
+      // a held key repeats keydown: without the repeat test a slightly long press of F flew and landed again at once
+      if (e.code === 'KeyF' && !e.repeat) toggleFly();
     });
     addEventListener('keyup', function (e) { keys[e.code] = false; });
     var drag = null;
@@ -632,6 +669,13 @@
     canvas.addEventListener('pointerup', function () { drag = null; });
     var modeEl = document.getElementById('mode');
     function updateMode() { if (modeEl) modeEl.textContent = state.mode === 'fly' ? 'flying' : 'walking'; }
+    // F: take off 30 m and look down a little (before, F only changed the mode and nothing moved until Space was held)
+    function toggleFly() {
+      if (state.mode === 'fly') { state.mode = 'walk'; }
+      else { state.mode = 'fly'; state.y = G(state.x, state.z) + 30; state.pitch = Math.min(state.pitch, -0.3); }
+      updateMode();
+    }
+    window.__chandraCity.toggleFly = toggleFly;
     updateMode();
 
     // minimap: drawn once, then the walker on top
@@ -653,14 +697,17 @@
       var run = state.mode === 'walk' && (k('ShiftLeft') || k('ShiftRight')), speed = state.mode === 'fly' ? 28 : run ? 11 : 4.5;
       if (k('ArrowLeft')) state.yaw -= 1.6 * dt; if (k('ArrowRight')) state.yaw += 1.6 * dt;
       var fwd = (k('KeyW') || k('ArrowUp') ? 1 : 0) - (k('KeyS') || k('ArrowDown') ? 1 : 0), side = (k('KeyD') ? 1 : 0) - (k('KeyA') ? 1 : 0);
+      // flying, W/S go where you look (up or down too); walking, along the ground
+      var flat = state.mode === 'fly' ? Math.cos(state.pitch) : 1;
+      if (fwd && state.mode === 'fly') state.y += Math.sin(state.pitch) * fwd * speed * dt;
       if (fwd || side) {
-        var dx = (Math.sin(state.yaw) * fwd + Math.cos(state.yaw) * side) * speed * dt, dz = (-Math.cos(state.yaw) * fwd + Math.sin(state.yaw) * side) * speed * dt;
+        var dx = (Math.sin(state.yaw) * fwd * flat + Math.cos(state.yaw) * side) * speed * dt, dz = (-Math.cos(state.yaw) * fwd * flat + Math.sin(state.yaw) * side) * speed * dt;
         // slide along walls: try each axis on its own
         if (!solidAt(state.x + dx, state.z, state.y)) state.x += dx; else state.blocked++;
         if (!solidAt(state.x, state.z + dz, state.y)) state.z += dz; else state.blocked++;
       }
       var gnd = G(state.x, state.z);
-      if (state.mode === 'fly') { if (k('Space')) state.y += 18 * dt; if (k('ShiftLeft') || k('ShiftRight')) state.y -= 18 * dt; state.y = Math.max(gnd + 1.7, state.y); }
+      if (state.mode === 'fly') { if (k('Space') || k('KeyE')) state.y += 18 * dt; if (k('ShiftLeft') || k('ShiftRight') || k('KeyQ')) state.y -= 18 * dt; state.y = Math.max(gnd + 1.7, state.y); }
       else state.y = gnd + 1.7;
       state.ground = gnd;
       var lim = ext * 1.5; state.x = Math.max(-lim, Math.min(lim, state.x)); state.z = Math.max(-lim, Math.min(lim, state.z));

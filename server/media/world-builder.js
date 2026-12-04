@@ -443,7 +443,7 @@ html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 s
 </style></head><body>
 <canvas id="city"></canvas><canvas id="minimap" width="220" height="220"></canvas>
 <div class="card"><h1>${esc(spec.name)}</h1><p>${esc(spec.summary)}</p><p>${s.buildings} buildings (${s.mappedHeights} at their mapped height), ${s.signs} named shops and places, ${spec.city.radiusM} m around it. ${spec.city.ground ? `Real ground: ${spec.city.ground.relief} m from the lowest to the highest point.` : esc(spec.city.groundNote || 'Ground is flat.')}</p></div>
-<div class="help">W/S walk · A/D step · ←/→ or drag to look · Shift run · F fly (Space/Shift up/down)</div>
+<div class="help">W/S walk · A/D step · drag to look · Shift run · F fly · E/Q up/down</div>
 <div id="near"></div><div id="mode">walking</div><div class="credit">${esc(credit)}</div>
 <script>${kit}</script>
 <script>ChandraCity.mount(document.getElementById('city'), ${data});</script>
@@ -475,6 +475,13 @@ export async function cityWalkCheck(url, { minBuildings = 20 } = {}) {
     if (walked < 2 && !after.blocked) problems.push(`holding W for 1.5 s moved only ${walked.toFixed(2)} m and nothing blocked it`);
     // on real ground the eye follows it: 1.7 m above the ground under the walker
     if (typeof after.ground === 'number' && Math.abs(after.y - after.ground - 1.7) > 0.05) problems.push(`after walking the eye is ${(after.y - after.ground).toFixed(2)} m above the ground, not 1.7`);
+    // F with the real keyboard, as a person presses it: take off at least 10 m, then F again lands
+    await page.keyboard.press('KeyF'); await new Promise(r => setTimeout(r, 400));
+    const up = await page.evaluate(() => window.__chandraCity.state());
+    if (up.mode !== 'fly' || !(up.y - up.ground >= 10)) problems.push(`F did not take off (mode ${up.mode}, ${(up.y - up.ground).toFixed(1)} m above the ground)`);
+    await page.keyboard.press('KeyF'); await new Promise(r => setTimeout(r, 400));
+    const down = await page.evaluate(() => window.__chandraCity.state());
+    if (down.mode !== 'walk' || Math.abs(down.y - down.ground - 1.7) > 0.05) problems.push('pressing F again did not land');
     // a building stops you: walk at the address building from the start until something blocks
     await page.evaluate(() => window.__chandraCity.faceNearestBuilding());
     await new Promise(r => setTimeout(r, 200));
@@ -494,7 +501,7 @@ export async function cityWalkCheck(url, { minBuildings = 20 } = {}) {
     hit.redStopSeconds = lit.redStopSeconds; hit.waitSeconds = lit.waitSeconds;
     if (lit.lights && lit.cars && !(lit.redStopSeconds > 0)) problems.push(`${lit.lights} traffic lights, but no car stopped at a red one`);
     for (const e of errors) problems.push(`JavaScript error: ${e}`);
-    return { ok: !problems.length, problems, triangles: before.triangles, frames: after.frames, walked: +walked.toFixed(1), wallsStopYou: walls, nearestSign: hit.nearest, mountMs: before.mountMs, lights: hit.lights, redStopSeconds: hit.redStopSeconds, waitSeconds: hit.waitSeconds, relief: before.relief, eyeAboveGround: typeof after.ground === 'number' ? +(after.y - after.ground).toFixed(2) : null, cars: hit.cars, people: hit.people, carsDrove: +(hit.carTravel - before.carTravel).toFixed(0), peopleWalked: +(hit.walkTravel - before.walkTravel).toFixed(0), errors };
+    return { ok: !problems.length, problems, triangles: before.triangles, frames: after.frames, walked: +walked.toFixed(1), wallsStopYou: walls, nearestSign: hit.nearest, flewTo: +(up.y - up.ground).toFixed(1), mountMs: before.mountMs, lights: hit.lights, redStopSeconds: hit.redStopSeconds, waitSeconds: hit.waitSeconds, relief: before.relief, eyeAboveGround: typeof after.ground === 'number' ? +(after.y - after.ground).toFixed(2) : null, cars: hit.cars, people: hit.people, carsDrove: +(hit.carTravel - before.carTravel).toFixed(0), peopleWalked: +(hit.walkTravel - before.walkTravel).toFixed(0), errors };
   });
 }
 
