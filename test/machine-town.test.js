@@ -78,7 +78,9 @@ test('in a real browser: structures arrive live, block you, and open — picture
       await new Promise(r => setTimeout(r, 300));
       out[id] = await page.evaluate(() => { const s = window.__chandraCity.state(); return { near: s.nearStructure, hud: document.getElementById('near').textContent }; });
       await page.evaluate(() => window.__chandraCity.openNearest());
-      await new Promise(r => setTimeout(r, 600));
+      // wait for what was opened to arrive (a report comes by script, which can be slow on a busy machine)
+      await page.waitForFunction(() => { const o = window.__chandraCity.state().opened; return o && (o.type !== 'script' || o.loaded); }, { timeout: 15000 });
+      await new Promise(r => setTimeout(r, 200));
       out[id].panel = await page.evaluate(() => { const p = document.querySelector('body > div[style*="translate(-50%"]'); return p ? { text: p.textContent, img: !!p.querySelector('img'), loaded: p.querySelector('img')?.naturalWidth || 0 } : null; });
       out[id].opened = await page.evaluate(() => window.__chandraCity.state().opened);
       await page.keyboard.press('Escape');

@@ -575,6 +575,9 @@
   var pendingCouriers = null, applyCouriers = null;
   function setCouriers(p) { if (applyCouriers) applyCouriers(p); else pendingCouriers = p; }
 
+  // the Works: construction sites re-sent whole each minute, drawn with the structures ({items: [...]})
+  var pendingWorks = null, applyWorks = null;
+  function setWorks(p) { if (applyWorks) applyWorks(p); else pendingWorks = p; }
   // structures: buildings added while the page is open, that open something ({items: [{id, x, z, w, d, h, col, label, verb, open}]})
   var pendingStructures = null, applyStructures = null;
   function setStructures(p) { if (applyStructures) applyStructures(p); else pendingStructures = p; }
@@ -747,7 +750,9 @@
     applyBeacons = function (p) {
       beacons = [];
       ((p && p.active) || []).forEach(function (a) {
-        var b = byName[a.name]; if (!b || beacons.length >= BMAX) return;
+        if (beacons.length >= BMAX) return;
+        var b = byName[a.name];
+        if (!b) { var st = (town || []).filter(function (q) { return q.id === a.name; })[0]; if (st) beacons.push({ x: st.x + st.w / 2, z: st.z + st.d / 2, y: (st.base || 0) + st.h, col: a.color || [1, 0.82, 0.3], name: a.name }); return; }
         var cx = 0, cz = 0; b.ring.forEach(function (q) { cx += q[0] / b.ring.length; cz += q[1] / b.ring.length; });
         beacons.push({ x: cx, z: cz, y: (b.base || 0) + b.h, col: a.color || [1, 0.82, 0.3], name: a.name });
       });
@@ -823,7 +828,8 @@
       b.ring.forEach(function (p) { x0 = Math.min(x0, p[0]); z0 = Math.min(z0, p[1]); x1 = Math.max(x1, p[0]); z1 = Math.max(z1, p[1]); });
       return { id: b.name || b.label, x: x0, z: z0, w: x1 - x0, d: z1 - z0, h: b.h, label: b.label || b.name, verb: b.verb || 'open', open: b.open, type: 'district' };
     });
-    var townList = [];
+    var townList = [], worksList = [];
+    applyWorks = function (p) { worksList = (p && p.items) || []; state.works = worksList.length; applyStructures({}); };
     applyStructures = function (p) {
       p = p || {};
       // a delta: the buildings after the last one this page has, then drop the oldest down to the server's total
@@ -832,9 +838,9 @@
       if (p.total != null && townList.length > p.total) townList = townList.slice(townList.length - p.total);
       if (townList.length) window.__chandraTownLast = townList[townList.length - 1].id;
       if (!p.radio && p.items) p.radio = p.items.filter(function (it) { return it.type === 'radio'; })[0] || null;
-      var items = (p.radio ? [p.radio] : town.filter(function (q) { return q.type === 'radio'; }).map(function (q) { return q.src; })).concat(townList);
-      var key = items.length + ':' + (items.length ? items[items.length - 1].id : '');
-      state.structures = items.length;
+      var items = (p.radio ? [p.radio] : town.filter(function (q) { return q.type === 'radio'; }).map(function (q) { return q.src; })).concat(townList, worksList);
+      var key = items.length + ':' + (townList.length ? townList[townList.length - 1].id : '') + ':' + worksList.map(function (w) { return w.id + '=' + w.stage; }).join(',');
+      state.structures = items.length - worksList.length;
       if (key === townKey) {
         // the same buildings: only the radio's latest clip (and its label) can have changed
         if (p.radio) town.forEach(function (q) { if (q.type === 'radio') { q.open = p.radio.open; q.label = p.radio.label; q.src = p.radio; } });
@@ -847,7 +853,7 @@
         var lo = Infinity; ring.forEach(function (q) { lo = Math.min(lo, G(q[0], q[1])); });
         var b = { ring: ring, h: it.h, col: it.col, base: isFinite(lo) ? lo : 0 };
         building(m, b, 'town:' + it.id);
-        town.push({ id: it.id, x: it.x, z: it.z, w: it.w, d: it.d, h: it.h, base: b.base, label: it.label, verb: it.verb || 'open', open: it.open, type: it.type, src: it });
+        town.push({ id: it.id, x: it.x, z: it.z, w: it.w, d: it.d, h: it.h, base: b.base, label: it.label, verb: it.verb || 'open', open: it.open, type: it.type, stage: it.stage, src: it });
         for (var gx = Math.floor(it.x / GRID); gx <= Math.floor((it.x + it.w) / GRID); gx++) for (var gz = Math.floor(it.z / GRID); gz <= Math.floor((it.z + it.d) / GRID); gz++) (townCells[gx + ',' + gz] = townCells[gx + ',' + gz] || []).push(i);
       });
       if (townG) gl.deleteBuffer(townG.buf);
@@ -855,6 +861,7 @@
     };
     state.structures = 0;
     if (pendingStructures) { applyStructures(pendingStructures); pendingStructures = null; }
+    if (pendingWorks) { applyWorks(pendingWorks); pendingWorks = null; }
     function nearestStructure(maxD) {
       var best = null;
       // the one you are facing wins over one at your back: distance plus a penalty for how far it is off your heading
@@ -1136,5 +1143,5 @@
     requestAnimationFrame(frame);
   }
 
-  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals, setBeacons: setBeacons, setStructures: setStructures, setCouriers: setCouriers, gridRoute: gridRoute };
+  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals, setBeacons: setBeacons, setStructures: setStructures, setWorks: setWorks, setCouriers: setCouriers, gridRoute: gridRoute };
 })();

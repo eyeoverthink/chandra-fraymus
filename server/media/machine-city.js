@@ -76,7 +76,7 @@ export function heightOf(value, max) {
 }
 
 /** The city spec the city renderer takes: buildings, streets, parks, signs, a start point and stats. */
-export function machineLayout(facts, { townCount = 0 } = {}) {
+export function machineLayout(facts, { townCount = 0, worksCount = 0 } = {}) {
   const { cols, district: D, street: S, plot: P, gap: G } = LAYOUT;
   const rows = Math.ceil(facts.districts.length / cols);
   const W = cols * D + (cols + 1) * S, H = rows * D + (rows + 1) * S;
@@ -113,6 +113,11 @@ export function machineLayout(facts, { townCount = 0 } = {}) {
     const tr = townRoads(rows, o); roads.push(...tr);
     for (const r of tr) for (const [x, z] of r.line) reach = Math.max(reach, Math.abs(x) + 20, Math.abs(z) + 20);
     signs.push({ name: 'The Town: every saved thing', kind: 'district', cat: 'stay', x: +(ox + 4).toFixed(1), z: +(o.top + 10).toFixed(1) });
+  }
+  if (worksCount > 0) {
+    const wr = worksRoads(worksCount); roads.push(...wr);
+    for (const r of wr) for (const [x, z] of r.line) reach = Math.max(reach, Math.abs(x) + 20, Math.abs(z) + 20);
+    const o = worksOrigin(); signs.push({ name: 'The Works: Chandra improving itself', kind: 'district', cat: 'money', x: +(o.left + 8).toFixed(1), z: +(o.top + 4).toFixed(1) });
   }
   return {
     radiusM: Math.ceil(reach), buildings, roads, green, water: [], signs, start,
@@ -169,12 +174,16 @@ export function machineActive(at = now()) {
     ['consciousness_audits', 'consciousness audits', "created_at > datetime('now', '-5 minutes')", []]];
   for (const [t, name, where, args] of thinking) if (has(t) && count(`SELECT COUNT(*) n FROM ${t} WHERE ${where}`, ...args)) add('intelligence', name, BEACON.thinking, 'working now');
   if (has('tool_receipts')) for (const r of safe(() => db.prepare('SELECT DISTINCT kind FROM tool_receipts WHERE created_at > ?').all(recent), [])) add('receipts', `${r.kind} receipts`, BEACON.receipt, 'signed in the last 5 minutes');
+  // the Works: code waiting for you to inspect (red), an experiment being measured (green)
+  if (has('smk_code_proposals')) for (const r of safe(() => db.prepare("SELECT id FROM smk_code_proposals WHERE status = 'ready'").all(), [])) out.push({ name: `works:code:${r.id}`, color: BEACON.waiting, why: 'ready for you to inspect' });
+  if (has('smk_experiments')) for (const r of safe(() => db.prepare("SELECT id FROM smk_experiments WHERE verdict = 'running'").all(), [])) out.push({ name: `works:exp:${r.id}`, color: BEACON.thinking, why: 'being measured' });
   return out;
 }
 
 const js = v => JSON.stringify(v).replace(/</g, '\\u003c');
 /** The live script beside the machine city: the sky, and (when given) the beacons. */
-export const machineScript = (value, active = null, town = null, events = null) => `window.__chandraWeather && window.__chandraWeather(${js(value)});` + (active ? `\nwindow.__chandraMachine && window.__chandraMachine(${js({ active })});` : '') + (town ? `\nwindow.__chandraTown && window.__chandraTown(${js(Array.isArray(town) ? { items: town } : town)});` : '') + (events ? `\nwindow.__chandraEvents && window.__chandraEvents(${js({ events })});` : '');
+// beacons go last, so a beacon on a Town or Works building finds it on the very first load
+export const machineScript = (value, active = null, town = null, events = null, works = null) => `window.__chandraWeather && window.__chandraWeather(${js(value)});` + (town ? `\nwindow.__chandraTown && window.__chandraTown(${js(Array.isArray(town) ? { items: town } : town)});` : '') + (works ? `\nwindow.__chandraWorks && window.__chandraWorks(${js({ items: works })});` : '') + (events ? `\nwindow.__chandraEvents && window.__chandraEvents(${js({ events })});` : '') + (active ? `\nwindow.__chandraMachine && window.__chandraMachine(${js({ active })});` : '');
 export const itemScript = value => `window.__chandraOpenText && window.__chandraOpenText(${js(value)});`;
 
 // ── the Town: every saved thing is a structure (2026-12-04, Vaughn: "every time a file, dream, media, data is saved, it
@@ -373,4 +382,81 @@ export async function buildingDetail(name) {
       'Newest:', lines(rows.map(r => `· ${r.id}  ${ago(r.created_at).padEnd(12)} ${r.agent_id || ''} ${kind === 'run' ? `${r.tool_calls} tool calls, ${r.decision}` : r.decision}`))].join('\n') };
   }
   return { title: n, text: 'Nothing to show for this building.' };
+}
+
+// ── the Works: Chandra improving itself, as construction sites (2026-12-04, "the dev-test-ship loop") ──────────────
+// East of the districts. One site per self-modification experiment (a tunable tried for an hour, then kept or put
+// back) and per code proposal (built and tested on a branch, then merged or rejected by a person). A site's look is its
+// stage; Enter shows the experiment's numbers or the proposal's tests and diff. Sites change as their stage changes,
+// so the Works are re-sent whole each minute (a few dozen sites, unlike the Town's thousands).
+export const WORKS = Object.freeze({ plot: 16, gap: 6, perRow: 8, street: 12 });
+export const WORKS_LOOK = Object.freeze({
+  // code proposals
+  building: { label: 'Building', h: 7, col: [0.95, 0.75, 0.2] },
+  ready:    { label: 'Ready for you to inspect', h: 16, col: [0.95, 0.95, 0.92] },
+  merged:   { label: 'Merged into Chandra', h: 20, col: [0.25, 0.45, 0.8] },
+  failed:   { label: 'Failed its tests', h: 2, col: [0.25, 0.24, 0.24] },
+  rejected: { label: 'Rejected', h: 3, col: [0.42, 0.4, 0.4] },
+  // tunable experiments
+  running:  { label: 'Experiment running', h: 9, col: [1, 0.55, 0.15] },
+  kept:     { label: 'Experiment kept', h: 12, col: [0.35, 0.8, 0.4] },
+  reverted: { label: 'Experiment put back', h: 4, col: [0.65, 0.3, 0.28] },
+  inconclusive: { label: 'Experiment inconclusive', h: 5, col: [0.55, 0.55, 0.5] },
+});
+/** Where the Works start: east of the districts, level with their top. Pure. */
+export function worksOrigin() {
+  const { cols, district: D, street: S } = LAYOUT, rows = 2;
+  const W = cols * D + (cols + 1) * S, H = rows * D + (rows + 1) * S;
+  return { left: W / 2, top: -H / 2 };
+}
+export function worksPlot(i, o = worksOrigin()) {
+  const { plot: P, gap: G, perRow: N, street: S } = WORKS;
+  return { x: o.left + S + G + (i % N) * (P + G), z: o.top + S + G + Math.floor(i / N) * (P + G), w: P, d: P };
+}
+export function worksRoads(n, o = worksOrigin()) {
+  const { plot: P, gap: G, perRow: N, street: S } = WORKS;
+  const rows = Math.max(1, Math.ceil(n / N)), W = S + N * (P + G) + G + S, H = S + rows * (P + G) + G + S;
+  return [{ line: [[o.left + S / 2, o.top], [o.left + S / 2, o.top + H]], w: S - 2, major: false, path: false, name: 'Works Avenue' },
+    { line: [[o.left, o.top + S / 2], [o.left + W, o.top + S / 2]], w: S - 2, major: false, path: false, name: 'Works Street' },
+    { line: [[o.left, o.top + H - S / 2], [o.left + W, o.top + H - S / 2]], w: S - 2, major: false, path: false, name: 'Works South Street' },
+    { line: [[o.left + W - S / 2, o.top], [o.left + W - S / 2, o.top + H]], w: S - 2, major: false, path: false, name: 'Works East Avenue' }];
+}
+
+/** Every experiment and code proposal, oldest first, as sites. */
+export function worksStructures() {
+  const items = [];
+  if (has('smk_experiments')) for (const r of safe(() => db.prepare('SELECT id, tunable, before_value, after_value, verdict, started_at FROM smk_experiments ORDER BY started_at').all(), []))
+    items.push({ id: `works:exp:${r.id}`, at: r.started_at, stage: r.verdict || 'running', title: `${r.tunable} ${r.before_value} → ${r.after_value}` });
+  if (has('smk_code_proposals')) for (const r of safe(() => db.prepare('SELECT id, title, target_file, status, created_at FROM smk_code_proposals ORDER BY created_at').all(), []))
+    items.push({ id: `works:code:${r.id}`, at: r.created_at, stage: r.status, title: r.title || r.target_file });
+  items.sort((p, q) => (p.at || 0) - (q.at || 0));
+  return items.map((it, i) => {
+    const look = WORKS_LOOK[it.stage] || WORKS_LOOK.inconclusive, p = worksPlot(i);
+    return { id: it.id, type: 'works', x: p.x, z: p.z, w: p.w, d: p.d, h: look.h, col: look.col, label: `${look.label}: ${short(it.title, 60)}`, verb: 'inspect',
+      stage: it.stage, open: { type: 'script', src: `works.js?id=${encodeURIComponent(it.id)}` } };
+  });
+}
+
+/** What a site shows: the experiment's numbers, or the proposal's tests, decision and diff. */
+export async function worksDetail(id) {
+  const m = /^works:(exp|code):(.+)$/.exec(String(id || ''));
+  if (!m) return { title: 'Unknown site', text: 'No such site.' };
+  const smk = await import('../intelligence/self-modification.js');
+  if (m[1] === 'exp') {
+    const e = smk.getExperiment(m[2]);
+    if (!e) return { title: 'Gone', text: 'This experiment is no longer recorded.' };
+    const num = x => (x == null ? '–' : Number(x).toFixed(3));
+    return { title: `Experiment: ${e.tunable}`, text: [`${e.tunable}: ${e.before_value} → ${e.after_value}`, `Verdict: ${e.verdict || 'running'}${e.reason ? ` — ${e.reason}` : ''}`, '',
+      `Hypothesis: ${e.hypothesis || '(none)'}`, `Proposed by: ${e.source || ''}${e.rule ? ` (${e.rule})` : ''}`, '',
+      `Objective before: ${num(e.baseline?.objective ?? e.baseline)}   after: ${num(e.post?.objective ?? e.post)}   change: ${num(e.delta)}`,
+      `Started ${new Date(e.started_at).toISOString().slice(0, 16).replace('T', ' ')}${e.evaluated_at ? `, judged ${new Date(e.evaluated_at).toISOString().slice(0, 16).replace('T', ' ')}` : ''}`].join('\n') };
+  }
+  const c = smk.getCodeProposal(m[2], { diff: true });
+  if (!c) return { title: 'Gone', text: 'This proposal is no longer recorded.' };
+  return { title: `Code: ${c.title || c.target_file}`, text: [`${c.target_file} — ${c.status}${c.decided_by ? ` (decided by ${c.decided_by})` : ''}`, '',
+    c.summary ? `Summary: ${c.summary}` : '', c.rationale ? `Why: ${short(c.rationale, 400)}` : '',
+    `Checks: syntax ${c.check_passed ? 'passed' : 'not passed'}; tests ${c.tests_passed ?? '–'} of ${c.tests_selected ?? '–'} passed${c.diff_stat ? `; ${c.diff_stat}` : ''}`,
+    c.failure ? `Failure: ${short(c.failure, 400)}` : '',
+    c.status === 'ready' ? `Waiting for you. Approve and merge, or reject, on the home screen's Self-Mod panel (proposal ${c.id}).` : '',
+    c.merge_sha ? `Merged as ${c.merge_sha}.` : '', '', c.diff ? `Diff (branch ${c.branch}):\n${c.diff}` : '(no branch to show a diff for)'].filter(x => x !== '').join('\n') };
 }

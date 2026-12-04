@@ -39,7 +39,7 @@ import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-
 import { findAddress, findPlace, parseStreetAddress } from './map-tools.js';
 import { cityData } from './city-data.js';
 import { tuneForCity } from './traffic-tuner-service.js';
-import { machineFacts, machineLayout, machineWeather, machineScript, machineActive, townStructures, itemScript, machineEvents, townDelta, buildingDetail } from './machine-city.js';
+import { machineFacts, machineLayout, machineWeather, machineScript, machineActive, townStructures, itemScript, machineEvents, townDelta, buildingDetail, worksStructures, worksDetail } from './machine-city.js';
 import { readArtifact } from '../hermes/free-tools.js';
 // buildings stand at their true height while the land under them is drawn EXAGGERATION times taller: true height reads
 // right to a walker in a town and does not turn a street into a canyon
@@ -454,7 +454,7 @@ html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 s
 <script>${kit}</script>
 <script>ChandraCity.mount(document.getElementById('city'), ${data});
 // live weather: weather.js beside this page, re-read every 10 minutes (the page may load scripts from its own address)
-window.__chandraWeather = function (w) { ChandraCity.setWeather(w); };${beacons ? '\nwindow.__chandraMachine = function (m) { ChandraCity.setBeacons(m); };' : ''}${town ? '\nwindow.__chandraTown = function (t) { ChandraCity.setStructures(t); };\nwindow.__chandraEvents = function (e) { ChandraCity.setCouriers(e); };' : ''}
+window.__chandraWeather = function (w) { ChandraCity.setWeather(w); };${beacons ? '\nwindow.__chandraMachine = function (m) { ChandraCity.setBeacons(m); };' : ''}${town ? '\nwindow.__chandraTown = function (t) { ChandraCity.setStructures(t); };\nwindow.__chandraEvents = function (e) { ChandraCity.setCouriers(e); };\nwindow.__chandraWorks = function (w) { ChandraCity.setWorks(w); };' : ''}
 (function load() { var s = document.createElement('script'); s.src = '${live}?t=' + Date.now() + (window.__chandraTownLast ? '&after=' + encodeURIComponent(window.__chandraTownLast) : ''); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(load, ${Number(liveEveryMs) || 600000}); })();
 ${signals ? `// traffic lights: the plan Chandra tuned for this place in the simulator (signals.js), when one was kept
 window.__chandraSignals = function (p) { ChandraCity.setSignals(p); };
@@ -528,14 +528,14 @@ async function machineCityJob(id, t0) {
   const facts = machineFacts();
   // the Town's streets are laid for half again as many saved things as there are now; new ones arrive live
   const townNow = (await townStructures({ fresh: true })).length;
-  const city = machineLayout(facts, { townCount: Math.ceil(townNow * 1.5) + 32 });
+  const city = machineLayout(facts, { townCount: Math.ceil(townNow * 1.5) + 32, worksCount: Math.ceil(worksStructures().length * 1.5) + 16 });
   const counts = facts.districts.map(d => `${d.name} ${d.items.length}`).join(', ');
   const spec = { name: 'Chandra — the machine city', summary: `Chandra drawn as a city from its own tables: each district is a subsystem (${counts}), each building one real thing in it, as tall as its measured activity; signs give the number. The sky is the system's health, re-read every minute.`, landmarks: [], city };
   setW(id, { stage: 'building the page', spec: { name: spec.name, summary: spec.summary, landmarks: [], city: { stats: city.stats, start: city.start } } });
   const dir = join(SITES_DIR, MACHINE_SLUG);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'index.html'), cityPage(spec, { credit: 'Built from Chandra\'s own database: every building is a row that exists.', live: 'machine.js', liveEveryMs: 60000, signals: false, beacons: true, town: true,
-    card: `${city.buildings.length} buildings, one per real thing, as tall as its measured activity. A beacon on a roof means it is working right now (amber: an agent running, red: waiting for your approval, blue: a model answering, pink: rendering, green: thinking, white: a receipt signed). The sky is the system's health. South of the districts is the Town: every film, song, picture, site, report and dream Chandra has saved is a building there — walk up to one and press Enter.` }), 'utf8');
+    card: `${city.buildings.length} buildings, one per real thing, as tall as its measured activity. A beacon on a roof means it is working right now (amber: an agent running, red: waiting for your approval, blue: a model answering, pink: rendering, green: thinking, white: a receipt signed). The sky is the system's health. South of the districts is the Town: every film, song, picture, site, report and dream Chandra has saved is a building there — walk up to one and press Enter. East of the districts are the Works: every experiment and code change Chandra tried on itself, as a site that shows its stage (white and red-beaconed: ready for you to inspect).` }), 'utf8');
   writeFileSync(join(dir, 'machine.json'), JSON.stringify({ machine: true, builtAt: new Date().toISOString() }), 'utf8');
   const url = `http://127.0.0.1:${PORT}/sites/${MACHINE_SLUG}/`;
   setW(id, { stage: 'opening it in a browser' });
@@ -557,7 +557,15 @@ export function installMachineCityRoutes(app) {
     try {
       js(res);
       if (req.params.slug !== MACHINE_SLUG) return res.send(machineScript({ available: false, reason: 'not the machine city' }));
-      res.send(machineScript(machineWeather(machineFacts().health), machineActive(), townDelta(await townStructures(), req.query.after), await machineEvents()));
+      res.send(machineScript(machineWeather(machineFacts().health), machineActive(), townDelta(await townStructures(), req.query.after), await machineEvents(), worksStructures()));
+    } catch (e) { next(e); }
+  });
+  // a Works site: an experiment's numbers, or a code proposal's tests and diff
+  app.get('/sites/:slug/works.js', async (req, res, next) => {
+    try {
+      js(res);
+      if (req.params.slug !== MACHINE_SLUG) return res.send(itemScript({ text: 'Nothing to show here.' }));
+      res.send(itemScript(await worksDetail(String(req.query.id || '').slice(0, 200))));
     } catch (e) { next(e); }
   });
   // what a district building stands for, when you press Enter there (an agent's runs, a loop's latest results, …)
