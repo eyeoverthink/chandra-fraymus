@@ -146,6 +146,8 @@
     '    if (fract(vUv.x/6.0) > 0.55) discard; c = vec3(0.95,0.78,0.2); light = 1.0;',
     '  } else if (k > 7.5 && k < 8.5) {',                // sign board face: the name from the atlas
     '    vec4 t = texture2D(uAtlas, vUv); c = t.rgb; light = 1.0;',
+    '  } else if (k > 9.5 && k < 10.5) {',               // a lit lamp: its own colour, not shaded
+    '    light = 1.0;',
     '  } else if (k > 8.5 && k < 9.5) {',                // car paint and glass: a little sky in it
     '    c = mix(c, uSky, 0.1 + 0.22*max(n.y, 0.0));',
     '  } else if (k > 5.5 && k < 6.5) {',                // water
@@ -193,7 +195,7 @@
   // sharing that end (ends snapped to 2 m: tiles cut streets at their borders), else turns back. Cars drive on the
   // right, at a speed by street type, and slow behind the car ahead in their lane. People keep to one side of a street,
   // a sidewalk's width from the kerb, and gather where the shops are.
-  function makeTraffic(R, signs, seed, start, G) {
+  function makeTraffic(R, signs, seed, start, G, lightGreen) {
     G = G || function () { return 0; };
     var st = seed >>> 0 || 1;
     function rnd() { st = (st + 0x6d2b79f5) >>> 0; var t = st; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }
@@ -253,15 +255,124 @@
       people.push({ r: wi, s: spot ? Math.max(0, Math.min(walk[wi].L, spot.s + (rnd() - 0.5) * 30)) : rnd() * walk[wi].L, dir: rnd() < 0.5 ? 1 : -1, v: 1.05 + rnd() * 0.55,
         side: rnd() < 0.5 ? 1 : -1, phase: rnd() * 6.28, shirt: SHIRT[Math.floor(rnd() * SHIRT.length)], pants: PANTS[Math.floor(rnd() * PANTS.length)], skin: SKIN[Math.floor(rnd() * SKIN.length)] });
     }
-    var T = { cars: cars, people: people, carTravel: 0, walkTravel: 0, maxVerts: (cars.length * 36 + people.length * 48) * 3 + 3 };
-    T.update = function (dt) {
+    // ── junctions and traffic lights ─────────────────────────────────────────────────────────────────────────────
+    // A junction is where two or more drivable streets cross or meet, found by geometry: the map's lines are simplified,
+    // so two straight streets usually cross with no shared vertex (a shared-vertex test found 14 junctions in the Union
+    // Square grid). Segments are tested pairwise within 25 m cells; crossings within 8 m are one junction (a divided road
+    // crosses twice). A meeting point with fewer than three arms, or whose arms all run one way (a bend, a fork), gets no
+    // light. Arms are put in two groups by direction relative to the first arm, so a grid turned off north (downtown
+    // Seattle) works like a straight one; the groups take turns: green, yellow, then red while the other has its green.
+    // Only junctions within 450 m of the start get lights (90 at most).
+    var GREEN = lightGreen || 18, YELLOW = 3, CYCLE = 2 * (GREEN + YELLOW), CELL = 25;
+    var cellsJ = {}, segs = [];
+    drive.forEach(function (r, ri) {
+      for (var i = 1; i < r.line.length; i++) {
+        var a = r.line[i - 1], b = r.line[i], sg = { ri: ri, i: i, a: a, b: b };
+        if (Math.min(Math.hypot(a[0] - sx0, a[1] - sz0), Math.hypot(b[0] - sx0, b[1] - sz0)) > 520) continue;
+        segs.push(sg);
+        for (var gx = Math.floor(Math.min(a[0], b[0]) / CELL); gx <= Math.floor(Math.max(a[0], b[0]) / CELL); gx++)
+          for (var gz = Math.floor(Math.min(a[1], b[1]) / CELL); gz <= Math.floor(Math.max(a[1], b[1]) / CELL); gz++) (cellsJ[gx + ',' + gz] = cellsJ[gx + ',' + gz] || []).push(sg);
+      }
+    });
+    var hits = [], seenPair = {};
+    Object.keys(cellsJ).forEach(function (ck) {
+      var list = cellsJ[ck];
+      for (var p = 0; p < list.length; p++) for (var q = p + 1; q < list.length; q++) {
+        var A = list[p], Bs = list[q];
+        if (A.ri === Bs.ri) continue;
+        var pk = A.ri + ':' + A.i + '|' + Bs.ri + ':' + Bs.i;
+        if (seenPair[pk]) continue; seenPair[pk] = 1;
+        var rx = A.b[0] - A.a[0], rz = A.b[1] - A.a[1], sx = Bs.b[0] - Bs.a[0], sz = Bs.b[1] - Bs.a[1], den = rx * sz - rz * sx;
+        if (Math.abs(den) < 1e-6) continue;   // parallel
+        var qx = Bs.a[0] - A.a[0], qz = Bs.a[1] - A.a[1], t = (qx * sz - qz * sx) / den, u = (qx * rz - qz * rx) / den;
+        var la = Math.hypot(rx, rz), lb = Math.hypot(sx, sz), ea = 1 / la, eb = 1 / lb;   // 1 m of slack at the ends (T-junctions)
+        if (t < -ea || t > 1 + ea || u < -eb || u > 1 + eb) continue;
+        t = Math.max(0, Math.min(1, t)); u = Math.max(0, Math.min(1, u));
+        var ra = drive[A.ri], rb = drive[Bs.ri];
+        hits.push({ x: A.a[0] + rx * t, z: A.a[1] + rz * t, occ: [{ ri: A.ri, s: ra.cum[A.i - 1] + la * t }, { ri: Bs.ri, s: rb.cum[Bs.i - 1] + lb * u }] });
+      }
+    });
+    // crossings within 8 m are one junction; each street appears once, at its crossing nearest the junction's centre
+    var junctions = [], used = new Array(hits.length);
+    hits.forEach(function (h, hi) {
+      if (used[hi]) return;
+      var group = [h]; used[hi] = true;
+      for (var k2 = hi + 1; k2 < hits.length; k2++) if (!used[k2] && Math.hypot(hits[k2].x - h.x, hits[k2].z - h.z) < 8) { group.push(hits[k2]); used[k2] = true; }
+      var cx = 0, cz = 0; group.forEach(function (g) { cx += g.x / group.length; cz += g.z / group.length; });
+      var d0 = Math.hypot(cx - sx0, cz - sz0);
+      if (d0 > 450) return;
+      var byRoad = {};
+      group.forEach(function (g) { g.occ.forEach(function (o) { var r = drive[o.ri], pt = at(r, o.s), dd = Math.hypot(pt.x - cx, pt.z - cz); if (!byRoad[o.ri] || dd < byRoad[o.ri].dd) byRoad[o.ri] = { ri: o.ri, s: o.s, dd: dd }; }); });
+      var occ = Object.keys(byRoad).map(function (k3) { return byRoad[k3]; }), arms = [];
+      occ.forEach(function (o) {
+        var r = drive[o.ri], pt = at(r, o.s);
+        if (o.s > 3) arms.push({ dx: -pt.dx, dz: -pt.dz, w: r.w, ri: o.ri });          // the arm back along the street
+        if (o.s < r.L - 3) arms.push({ dx: pt.dx, dz: pt.dz, w: r.w, ri: o.ri });      // the arm on along it
+      });
+      if (arms.length < 3) return;
+      arms.forEach(function (a) { a.ang = Math.atan2(a.dz, a.dx); });
+      arms.forEach(function (a) { var d = Math.abs(((a.ang - arms[0].ang) % Math.PI + Math.PI) % Math.PI); a.axis = d < Math.PI / 4 || d > 3 * Math.PI / 4 ? 0 : 1; });
+      if (!arms.some(function (a) { return a.axis === 1; })) return;
+      junctions.push({ x: cx, z: cz, arms: arms, occ: occ, off: rnd() * CYCLE, d: d0 });
+    });
+    junctions.sort(function (p, q) { return p.d - q.d; }); junctions.length = Math.min(junctions.length, 90);
+    junctions.forEach(function (j, ji) {
+      j.crossW = {};
+      [0, 1].forEach(function (ax) { var w = 0; j.arms.forEach(function (a) { if (a.axis !== ax) w = Math.max(w, a.w); }); j.crossW[ax] = w; });
+      j.occ.forEach(function (o) {
+        var arm = j.arms.filter(function (a) { return a.ri === o.ri; })[0];
+        if (!arm) return;
+        var r = drive[o.ri]; (r.jl = r.jl || []).push({ s: o.s, j: ji, axis: arm.axis, crossW: j.crossW[arm.axis] });
+      });
+    });
+    function light(j, axis, t) {
+      var tt = (t + j.off) % CYCLE;
+      if (axis === 0) return tt < GREEN ? 'g' : tt < GREEN + YELLOW ? 'y' : 'r';
+      return tt < GREEN + YELLOW ? 'r' : tt < 2 * GREEN + YELLOW ? 'g' : 'y';
+    }
+    // the next light ahead on this street: distance to its stop line, and whether to stop there
+    function stopAhead(r, s, dir, t, stopBack) {
+      var best = null;
+      (r.jl || []).forEach(function (it) {
+        var ahead = (it.s - s) * dir;
+        if (ahead <= 0) return;
+        var d = ahead - (it.crossW / 2 + stopBack);
+        if (!best || d < best.d) best = { d: d, state: light(junctions[it.j], it.axis, t) };
+      });
+      return best;
+    }
+
+    var T = { cars: cars, people: people, junctions: junctions, carTravel: 0, walkTravel: 0, t: 0, redStopped: 0, redStopSeconds: 0, waiting: 0, waitSeconds: 0, yielding: 0,
+      maxVerts: (cars.length * 36 + people.length * 48 + junctions.reduce(function (n, j) { return n + j.arms.length * 5; }, 0) * 36) * 3 + 3 };
+    T.light = function (j, axis) { return light(j, axis, T.t); };
+    T.update = function (dt, ex, ez) {
+      T.t += dt;
+      var redNow = 0, yieldNow = 0, waitNow = 0;
       cars.forEach(function (a) {
-        var target = a.base;
+        var target = a.base, r = drive[a.r];
         cars.forEach(function (o) { if (o === a || o.r !== a.r || o.dir !== a.dir) return; var ahead = (o.s - a.s) * a.dir; if (ahead > 0 && ahead < 10) target = Math.min(target, Math.max(0, (ahead - 5.5) * 1.6)); });
+        // red: stop at the line; yellow: stop if there is room, else go through
+        var st = stopAhead(r, a.s, a.dir, T.t, 4);
+        // braking at a steady 3 m/s² reaches zero at the line (a speed proportional to the distance only creeps up to it)
+        if (st && st.d > -1 && st.d < 35 && (st.state === 'r' || (st.state === 'y' && st.d > 6))) { target = Math.min(target, st.d < 0.4 ? 0 : Math.sqrt(6 * st.d)); if (a.v < 1) redNow++; }
+        // you: a car brakes for the walker standing in its lane
+        if (ex != null) {
+          var p = at(r, a.s), fx = p.dx * a.dir, fz = p.dz * a.dir, off = Math.max(1.6, r.w / 4), cx = p.x - fz * off, cz = p.z + fx * off;
+          var vx = ex - cx, vz = ez - cz, along = vx * fx + vz * fz, lat = Math.abs(vx * -fz + vz * fx);
+          if (along > 0 && along < 14 && lat < 2.2) { target = Math.min(target, Math.max(0, (along - 4.5) * 1.2)); yieldNow++; }
+        }
         a.v += (target - a.v) * Math.min(1, dt * 2.5);
         var d = a.v * dt; T.carTravel += d; advance(a, drive, gD, d);
       });
-      people.forEach(function (a) { var d = a.v * dt; T.walkTravel += d; a.phase += dt * a.v * 5.5; advance(a, walk, gW, d); });
+      // people walking along a street cross the side street when their own street's direction is green
+      people.forEach(function (a) {
+        var speed = a.v, r = walk[a.r];
+        var st = r.jl ? stopAhead(r, a.s, a.dir, T.t, 1.5) : null;
+        if (st && st.d > -0.3 && st.d < 1.2 && st.state !== 'g') { speed = 0; waitNow++; }
+        var d = speed * dt; T.walkTravel += d; if (speed) a.phase += dt * speed * 5.5; advance(a, walk, gW, d);
+      });
+      T.redStopped = redNow; T.yielding = yieldNow; T.waiting = waitNow;
+      if (redNow) T.redStopSeconds += dt; if (waitNow) T.waitSeconds += dt;
     };
     // a box around a centre, turned to face (fx, fz)
     var FACES = [[1, 0, 0, [[1, -1, -1], [1, -1, 1], [1, 1, 1], [1, 1, -1]]], [-1, 0, 0, [[-1, -1, -1], [-1, 1, -1], [-1, 1, 1], [-1, -1, 1]]],
@@ -305,8 +416,22 @@
         n = box(arr, n, x, 1.17 + bob, z, fx, fz, 0.13, 0.32, 0.22, a.shirt, 0);
         n = box(arr, n, x, 1.62 + bob, z, fx, fz, 0.11, 0.12, 0.1, a.skin, 0);
       });
+      // signal heads: one per arm on the right-hand corner, facing the traffic coming in on that arm
+      junctions.forEach(function (j) {
+        if (Math.abs(j.x - ex) > 260 || Math.abs(j.z - ez) > 260) return;
+        j.arms.forEach(function (a) {
+          var back = j.crossW[a.axis] / 2 + 2.5, side = a.w / 2 + 1.3;
+          var px = j.x + a.dx * back - a.dz * side, pz = j.z + a.dz * back + a.dx * side, gy = G(px, pz), s = light(j, a.axis, T.t);
+          n = box(arr, n, px, gy + 2.4, pz, a.dx, a.dz, 0.07, 2.4, 0.07, POLE, 2);
+          n = box(arr, n, px, gy + 4.3, pz, a.dx, a.dz, 0.16, 0.56, 0.2, POLE, 2);
+          n = box(arr, n, px + a.dx * 0.17, gy + 4.68, pz + a.dz * 0.17, a.dx, a.dz, 0.03, 0.13, 0.12, s === 'r' ? RED : DIM, 10);
+          n = box(arr, n, px + a.dx * 0.17, gy + 4.32, pz + a.dz * 0.17, a.dx, a.dz, 0.03, 0.13, 0.12, s === 'y' ? AMBER : DIM, 10);
+          n = box(arr, n, px + a.dx * 0.17, gy + 3.96, pz + a.dz * 0.17, a.dx, a.dz, 0.03, 0.13, 0.12, s === 'g' ? GO : DIM, 10);
+        });
+      });
       return n;
     };
+    var POLE = [0.16, 0.17, 0.18], RED = [1, 0.12, 0.08], AMBER = [1, 0.7, 0.05], GO = [0.15, 1, 0.45], DIM = [0.08, 0.08, 0.09];
     return T;
   }
 
@@ -391,7 +516,18 @@
       solidM.quad(post(-0.06, 0, gy - 0.3), post(0.06, 0, gy - 0.3), post(0.06, 0, y0), post(-0.06, 0, y0));
     });
 
-    var traffic = makeTraffic(R, signs, spec.seed || 1, spec.start, G);
+    var traffic = makeTraffic(R, signs, spec.seed || 1, spec.start, G, spec.lightGreen);
+    // zebra crossings on every arm of a junction with lights, just inside the stop line
+    traffic.junctions.forEach(function (j) {
+      j.arms.forEach(function (a) {
+        var mid = j.crossW[a.axis] / 2 + 2, bars = Math.max(2, Math.floor(a.w / 1.2)), px = -a.dz, pz = a.dx;
+        for (var b = 0; b < bars; b++) {
+          var lat = -a.w / 2 + 0.6 + b * (a.w - 1.2) / Math.max(1, bars - 1);
+          var cx = j.x + a.dx * mid + px * lat, cz = j.z + a.dz * mid + pz * lat;
+          strip(overM, [[cx - a.dx * 1.4, cz - a.dz * 1.4], [cx + a.dx * 1.4, cz + a.dz * 1.4]], 0.55, 0.1, [0.9, 0.9, 0.88], 4, G);
+        }
+      });
+    });
 
     var prog = gl.createProgram();
     gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VS)); gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
@@ -434,6 +570,15 @@
       B.forEach(function (b) { var cx = 0, cz = 0; b.ring.forEach(function (p) { cx += p[0]; cz += p[1]; }); cx /= b.ring.length; cz /= b.ring.length; var d = Math.hypot(cx - state.x, cz - state.z); if (!best || d < best.d) best = { cx: cx, cz: cz, d: d }; });
       if (best) { state.yaw = Math.atan2(best.cx - state.x, -(best.cz - state.z)); state.pitch = 0; }
       return best ? +best.d.toFixed(1) : null;
+    };
+    // for checks and screenshots: stand back from the nearest junction with lights, looking at it
+    window.__chandraCity.viewJunction = function (back) {
+      var js = traffic.junctions;
+      if (!js.length) return null;
+      var j = js.slice().sort(function (p, q) { return Math.hypot(p.x - state.x, p.z - state.z) - Math.hypot(q.x - state.x, q.z - state.z); })[0], a = j.arms[0], d = back || 25;
+      state.x = j.x + a.dx * d - a.dz * (a.w / 2 + 2.5); state.z = j.z + a.dz * d + a.dx * (a.w / 2 + 2.5);
+      state.yaw = Math.atan2(j.x - state.x, -(j.z - state.z)); state.pitch = 0.05; state.mode = 'walk';
+      return { x: +j.x.toFixed(1), z: +j.z.toFixed(1), arms: j.arms.length };
     };
     var st = spec.start || { x: 0, z: 20, yaw: 0 };
     state.x = st.x; state.z = st.z; state.yaw = st.yaw;
@@ -518,11 +663,11 @@
       bind(overG); gl.drawArrays(gl.TRIANGLES, 0, overG.count);
       gl.disable(gl.POLYGON_OFFSET_FILL); gl.depthMask(true); gl.depthFunc(gl.LESS);
       // cars and people: moved on the CPU, rebuilt into one dynamic buffer each frame, only those near the eye
-      traffic.update(dt);
+      traffic.update(dt, state.x, state.z);
       var dynCount = traffic.fill(dynArr, state.x, state.z);
       gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf); gl.bufferData(gl.ARRAY_BUFFER, dynArr.subarray(0, dynCount * 14), gl.DYNAMIC_DRAW);
       bind({ buf: dynBuf }); if (dynCount) gl.drawArrays(gl.TRIANGLES, 0, dynCount);
-      state.cars = traffic.cars.length; state.people = traffic.people.length; state.carTravel = traffic.carTravel; state.walkTravel = traffic.walkTravel; state.drawnTraffic = dynCount / 3;
+      state.cars = traffic.cars.length; state.people = traffic.people.length; state.lights = traffic.junctions.length; state.redStopped = traffic.redStopped; state.redStopSeconds = +traffic.redStopSeconds.toFixed(1); state.waiting = traffic.waiting; state.waitSeconds = +traffic.waitSeconds.toFixed(1); state.yielding = traffic.yielding; state.carTravel = traffic.carTravel; state.walkTravel = traffic.walkTravel; state.drawnTraffic = dynCount / 3;
       var err = gl.getError(); if (err) state.glError = 'GL error ' + err;
       state.frames++;
 
@@ -543,5 +688,5 @@
     requestAnimationFrame(frame);
   }
 
-  window.ChandraCity = { mount: mount, triangulate: triangulate };
+  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic };
 })();

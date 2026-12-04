@@ -487,8 +487,14 @@ export async function cityWalkCheck(url, { minBuildings = 20 } = {}) {
     // traffic: cars and people exist where there are streets, and they move
     if (hit.cars && !(hit.carTravel > before.carTravel)) problems.push(`${hit.cars} cars never moved`);
     if (hit.people && !(hit.walkTravel > before.walkTravel)) problems.push(`${hit.people} people never moved`);
+    // living streets: where there are lights and cars, some car stops at a red light. A light cycle is 42 s and the
+    // check's browser draws slowly, so keep watching (up to 20 s more) until a stop is seen
+    let lit = hit;
+    for (let k = 0; k < 20 && lit.lights && lit.cars && !(lit.redStopSeconds > 0); k++) { await new Promise(r => setTimeout(r, 1000)); lit = await page.evaluate(() => window.__chandraCity.state()); }
+    hit.redStopSeconds = lit.redStopSeconds; hit.waitSeconds = lit.waitSeconds;
+    if (lit.lights && lit.cars && !(lit.redStopSeconds > 0)) problems.push(`${lit.lights} traffic lights, but no car stopped at a red one`);
     for (const e of errors) problems.push(`JavaScript error: ${e}`);
-    return { ok: !problems.length, problems, triangles: before.triangles, frames: after.frames, walked: +walked.toFixed(1), wallsStopYou: walls, nearestSign: hit.nearest, mountMs: before.mountMs, relief: before.relief, eyeAboveGround: typeof after.ground === 'number' ? +(after.y - after.ground).toFixed(2) : null, cars: hit.cars, people: hit.people, carsDrove: +(hit.carTravel - before.carTravel).toFixed(0), peopleWalked: +(hit.walkTravel - before.walkTravel).toFixed(0), errors };
+    return { ok: !problems.length, problems, triangles: before.triangles, frames: after.frames, walked: +walked.toFixed(1), wallsStopYou: walls, nearestSign: hit.nearest, mountMs: before.mountMs, lights: hit.lights, redStopSeconds: hit.redStopSeconds, waitSeconds: hit.waitSeconds, relief: before.relief, eyeAboveGround: typeof after.ground === 'number' ? +(after.y - after.ground).toFixed(2) : null, cars: hit.cars, people: hit.people, carsDrove: +(hit.carTravel - before.carTravel).toFixed(0), peopleWalked: +(hit.walkTravel - before.walkTravel).toFixed(0), errors };
   });
 }
 

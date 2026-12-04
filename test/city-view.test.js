@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { ringArea, pointInRing, clipRing, clipLine, estimateHeight, signCategory, roadWidth, startPoint } from '../server/media/city-data.js';
 
-const kit = () => { const ctx = { window: {}, Math, Object }; vm.createContext(ctx); vm.runInContext(readFileSync(new URL('../server/media/page-kit/city.js', import.meta.url), 'utf8'), ctx); return ctx.window.ChandraCity; };
+const kit = () => { const ctx = { window: {}, Math, Object, performance }; vm.createContext(ctx); vm.runInContext(readFileSync(new URL('../server/media/page-kit/city.js', import.meta.url), 'utf8'), ctx); return ctx.window.ChandraCity; };
 const triArea = (ring, t) => { let a = 0; for (let i = 0; i < t.length; i += 3) { const [p, q, r] = [ring[t[i]], ring[t[i + 1]], ring[t[i + 2]]]; a += Math.abs((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])) / 2; } return a; };
 
 test('rings: signed area, inside test, clipping to a tile', () => {
@@ -137,4 +137,39 @@ test('the place sign replaces the map\'s sign of the same name nearby, not one f
   });
   assert.deepEqual(r.city.signs.map(s => `${s.name}:${s.cat}`), ['Lombard Street:address', 'Lombard Street:culture', 'Cafe:food']);
   assert.equal(r.city.signs[1].x, 500, 'only the one far away stays');
+});
+
+test('living streets: lights at a real crossroads, cars stop at red and queue, people wait at the kerb', async t => {
+  const { cityPage, cityWalkCheck } = await import('../server/media/world-builder.js');
+  const block = (x, z, w, d, h) => ({ ring: [[x, z], [x + w, z], [x + w, z + d], [x, z + d]], h, kind: 'building' });
+  // two streets crossing at a shared point (0, 0): one junction with four arms, a 3 s green so the cycle turns quickly
+  const city = { radiusM: 150, lightGreen: 3,
+    buildings: [block(12, -40, 25, 25, 15), block(-37, -40, 25, 25, 12), block(12, 15, 25, 25, 9), block(-37, 15, 25, 25, 18)],
+    roads: [{ line: [[-140, 0], [0, 0], [140, 0]], w: 12, major: true, path: false }, { line: [[0, -140], [0, 0], [0, 140]], w: 10, major: false, path: false }],
+    green: [], water: [], signs: [{ name: 'Corner Shop', cat: 'shop', x: 14, z: 10 }],
+    start: { x: -60, z: 9, yaw: Math.PI / 2 }, stats: { buildings: 4, mappedHeights: 4, estimatedHeights: 0, signs: 1, roads: 2, green: 0, water: 0, tiles: 0 } };
+  const html = cityPage({ name: 'Crossroads', summary: 'A test junction.', city });
+  const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(html); });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => server.close(r)));
+  const r = await cityWalkCheck(`http://127.0.0.1:${server.address().port}/`, { minBuildings: 4 });
+  assert.deepEqual(r.problems, [], JSON.stringify(r));
+  assert.equal(r.lights, 1, 'one junction gets lights');
+  assert.ok(r.redStopSeconds > 0, `cars stopped at red: ${r.redStopSeconds} s`);
+  assert.ok(r.waitSeconds > 0, `people waited at the kerb: ${r.waitSeconds} s`);
+  const { closeBrowser } = await import('../server/media/page-builder.js');
+  await closeBrowser();
+});
+
+test('junctions are found by geometry: a crossing without a shared vertex, a T; a bend gets no light', () => {
+  const T = kit().makeTraffic([
+    { line: [[-140, 0], [140, 0]], w: 12, major: true, path: false },        // two straight streets crossing at (0, 0)
+    { line: [[0, -140], [0, 140]], w: 10, major: false, path: false },       // with no vertex there (simplified lines)
+    { line: [[80, 0], [80, 120]], w: 8, path: false },                       // a T on the first street
+    { line: [[-100, -100], [-60, -100]], w: 8, path: false }, { line: [[-60, -100], [-60, -60]], w: 8, path: false },   // a bend
+  ], [], 1, { x: 0, z: 0 }, () => 0, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(T.junctions.map(j => [Math.round(j.x), Math.round(j.z), j.arms.length]))), [[0, 0, 4], [80, 0, 3]]);
+  for (let i = 0; i < 600; i++) T.update(0.05, null, null);
+  assert.ok(T.redStopSeconds > 0, 'cars stopped at red');
+  assert.ok(T.waitSeconds > 0, 'people waited to cross');
 });
