@@ -180,6 +180,8 @@ test('an agent prompt is measured, so a machine whose window is smaller than it,
 test('this PC is asked for its window when local|ctx= is set', async () => {
   const { parseHosts: ph } = await import('../server/intelligence/model-pool.js');
   assert.equal(ph('home=qwen3:14b@http://100.99.98.101:11434, local|ctx=16384, kvm2=qwen3:4b@http://100.72.161.48:11434|slow=3').hosts.find(h => h.local).ctx, 16384);
+  // the status page shows it too (it used to print null for this PC whatever was set)
+  assert.ok(modelPoolStatus().hosts.some(h => h.local && 'ctx' in h));
 });
 
 test.after(() => { for (const f of [home, vps, pc]) f.srv.close(); });
