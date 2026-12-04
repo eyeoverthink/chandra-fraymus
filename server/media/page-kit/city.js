@@ -817,6 +817,12 @@
 
     // ── structures added live (setStructures): their own mesh, rebuilt when the list changes; Enter opens the nearest ──
     var town = [], townCells = {}, townG = null, townKey = '';
+    // district buildings with something behind them (spec buildings carrying `open`) are openable like the Town's
+    var openables = B.filter(function (b) { return b.open; }).map(function (b) {
+      var x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+      b.ring.forEach(function (p) { x0 = Math.min(x0, p[0]); z0 = Math.min(z0, p[1]); x1 = Math.max(x1, p[0]); z1 = Math.max(z1, p[1]); });
+      return { id: b.name || b.label, x: x0, z: z0, w: x1 - x0, d: z1 - z0, h: b.h, label: b.label || b.name, verb: b.verb || 'open', open: b.open, type: 'district' };
+    });
     var townList = [];
     applyStructures = function (p) {
       p = p || {};
@@ -853,7 +859,7 @@
       var best = null;
       // the one you are facing wins over one at your back: distance plus a penalty for how far it is off your heading
       var fx = Math.sin(state.yaw), fz = -Math.cos(state.yaw);
-      town.forEach(function (q) {
+      openables.concat(town).forEach(function (q) {
         var dx = Math.max(q.x - state.x, 0, state.x - (q.x + q.w)), dz = Math.max(q.z - state.z, 0, state.z - (q.z + q.d)), d = Math.hypot(dx, dz);
         if (d > maxD) return;
         var cx = q.x + q.w / 2 - state.x, cz = q.z + q.d / 2 - state.z, L = Math.hypot(cx, cz) || 1, facing = (cx * fx + cz * fz) / L;
@@ -882,7 +888,16 @@
       state.opened = { id: q.id, type: o.type };
       // long text comes as a script beside the page (pages cannot fetch): item.js?kind=&id= calls __chandraOpenText
       if (o.type === 'script') {
-        window.__chandraOpenText = function (r) { if (panel && state.opened && state.opened.id === q.id) { el.textContent = (r && r.text) || 'Nothing to show.'; state.opened.loaded = true; } };
+        window.__chandraOpenText = function (r) {
+          if (!(panel && state.opened && state.opened.id === q.id)) return;
+          el.textContent = (r && r.text) || 'Nothing to show.'; state.opened.loaded = true;
+          if (r && r.title) h.textContent = r.title;
+          if (r && r.media && /^(video|audio|image)$/.test(r.media.type)) {
+            var me = document.createElement(r.media.type === 'image' ? 'img' : r.media.type); me.src = r.media.src;
+            if (r.media.type !== 'image') { me.controls = true; me.autoplay = true; }
+            me.setAttribute('style', 'max-width:100%;max-height:52vh;display:block;margin-bottom:8px'); panel.insertBefore(me, el); state.opened.media = r.media.type;
+          }
+        };
         var sc = document.createElement('script'); sc.src = o.src; sc.onload = sc.onerror = function () { sc.remove(); }; document.head.appendChild(sc);
       }
     }
@@ -946,7 +961,7 @@
     }
     window.__chandraCity.openNearest = function () { var n = nearestStructure(12); if (!n) return null; openStructure(n.q); return state.opened; };
     window.__chandraCity.goToStructure = function (id) {
-      var q = town.filter(function (t) { return t.id === id; })[0]; if (!q) return false;
+      var q = town.concat(openables).filter(function (t) { return t.id === id; })[0]; if (!q) return false;
       // stand on its street side (north, where the Town's streets run), facing it (yaw π = facing +z)
       state.x = q.x + q.w / 2; state.z = q.z - 1.2; state.yaw = Math.PI; return true;
     };
@@ -1105,7 +1120,7 @@
       // the nearest named place, for the HUD
       var near = null;
       signs.forEach(function (s) { var d = Math.hypot(s.px - state.x, s.pz - state.z); if (!near || d < near.d) near = { name: s.name, cat: s.cat, d: d }; });
-      var ns = town.length ? nearestStructure(12) : null;
+      var ns = town.length || openables.length ? nearestStructure(12) : null;
       state.nearest = ns ? ns.q.label : near && near.d < 60 ? near.name : null;
       state.nearStructure = ns ? ns.q.id : null;
       var hud = document.getElementById('near');

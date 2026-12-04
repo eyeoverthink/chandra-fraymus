@@ -39,7 +39,7 @@ import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-
 import { findAddress, findPlace, parseStreetAddress } from './map-tools.js';
 import { cityData } from './city-data.js';
 import { tuneForCity } from './traffic-tuner-service.js';
-import { machineFacts, machineLayout, machineWeather, machineScript, machineActive, townStructures, itemScript, machineEvents, townDelta } from './machine-city.js';
+import { machineFacts, machineLayout, machineWeather, machineScript, machineActive, townStructures, itemScript, machineEvents, townDelta, buildingDetail } from './machine-city.js';
 import { readArtifact } from '../hermes/free-tools.js';
 // buildings stand at their true height while the land under them is drawn EXAGGERATION times taller: true height reads
 // right to a walker in a town and does not turn a street into a canyon
@@ -558,6 +558,14 @@ export function installMachineCityRoutes(app) {
       js(res);
       if (req.params.slug !== MACHINE_SLUG) return res.send(machineScript({ available: false, reason: 'not the machine city' }));
       res.send(machineScript(machineWeather(machineFacts().health), machineActive(), townDelta(await townStructures(), req.query.after), await machineEvents()));
+    } catch (e) { next(e); }
+  });
+  // what a district building stands for, when you press Enter there (an agent's runs, a loop's latest results, …)
+  app.get('/sites/:slug/place.js', async (req, res, next) => {
+    try {
+      js(res);
+      if (req.params.slug !== MACHINE_SLUG) return res.send(itemScript({ text: 'Nothing to show here.' }));
+      res.send(itemScript(await buildingDetail(String(req.query.name || '').slice(0, 200))));
     } catch (e) { next(e); }
   });
   // the text behind an office, library or workshop in the Town (pages cannot fetch; they load a script)

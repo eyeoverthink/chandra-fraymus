@@ -93,7 +93,8 @@ export function machineLayout(facts, { townCount = 0 } = {}) {
       // plots from the outside in, so the busiest stand on the streets you walk
       const ring = ringOrder(per)[k];
       const x0 = cx0 + G + ring[0] * (P + G), z0 = cz0 + G + ring[1] * (P + G);
-      buildings.push({ ring: [[x0, z0], [x0 + P, z0], [x0 + P, z0 + P], [x0, z0 + P]], h: heightOf(t.value, max), kind: d.id, num: null, name: `${d.id}:${t.name}` });
+      buildings.push({ ring: [[x0, z0], [x0 + P, z0], [x0 + P, z0 + P], [x0, z0 + P]], h: heightOf(t.value, max), kind: d.id, num: null, name: `${d.id}:${t.name}`,
+        label: `${d.name}: ${t.name}`, verb: 'look inside', open: { type: 'script', src: `place.js?name=${encodeURIComponent(`${d.id}:${t.name}`)}` } });
       // the sign stands on the plot's street side
       const onLeft = ring[0] === 0, onTop = ring[1] === 0, onRight = ring[0] === per - 1;
       const sx = onLeft ? x0 - 3 : onRight ? x0 + P + 3 : x0 + P / 2, sz = onTop ? z0 - 3 : onLeft || onRight ? z0 + P / 2 : z0 + P + 3;
@@ -301,4 +302,73 @@ export async function machineEvents(since = now() - 60_000) {
     it.type === 'dream' ? ev('intelligence:daemon cycles', it.key, COURIER.dream, 'a dream was kept', it.at)
       : ev('studio:*', it.key, COURIER.saved, `saved: ${it.title}`, it.at);
   return out.sort((p, q) => p.at - q.at).slice(-80);
+}
+
+// ── every district building opens what it stands for (2026-12-04, "functional in that space") ───────────────────────
+const ago = t => { const s = Math.max(0, (now() - Number(t)) / 1000); return s < 90 ? `${Math.round(s)} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 172800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`; };
+const textAgo = t => { const ms = Date.parse(String(t).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(t)) ? '' : 'Z')); return Number.isFinite(ms) ? ago(ms) : String(t); };
+const lines = rows => rows.length ? rows.join('\n') : '(nothing yet)';
+
+/** What one district building (district:item) shows when you press Enter there: {title, text, media?}. Read-only. */
+export async function buildingDetail(name) {
+  const n = String(name || ''), i = n.indexOf(':'), district = n.slice(0, i), item = n.slice(i + 1);
+  if (i < 0 || !item) return { title: 'Unknown', text: 'No such building.' };
+  const day = now() - 86_400_000;
+  if (district === 'fleet') {
+    let role = '';
+    try { const { getAgent } = await import('../fleet/runtime.js'); const a = getAgent('local', item); role = a ? [a.name || item, a.role, a.description].filter(Boolean).join(' — ') : ''; } catch (e) { role = ''; }
+    const by = has('runs') ? safe(() => db.prepare("SELECT status, COUNT(*) n FROM runs WHERE created_at > ? AND model LIKE ? GROUP BY status").all(day, `${item}:%`), []) : [];
+    const recent = has('runs') ? safe(() => db.prepare("SELECT r.status, r.created_at, (SELECT content FROM messages m WHERE m.thread_id = r.thread_id AND m.role = 'user' AND m.created_at <= r.created_at + 5000 ORDER BY m.id DESC LIMIT 1) task FROM runs r WHERE r.model LIKE ? ORDER BY r.created_at DESC LIMIT 6").all(`${item}:%`), []) : [];
+    const mems = has('agent_memories') ? safe(() => db.prepare('SELECT category, value, created_at FROM agent_memories WHERE agent_id = ? ORDER BY id DESC LIMIT 5').all(item), []) : [];
+    const memN = count('SELECT COUNT(*) n FROM agent_memories WHERE agent_id = ?', item);
+    return { title: `Agent: ${item}`, text: [role || `Agent ${item}`, '', `Today: ${by.map(b => `${b.n} ${b.status}`).join(', ') || 'no runs'}`, '',
+      'Latest runs:', lines(recent.map(r => `· ${r.status.padEnd(9)} ${ago(r.created_at).padEnd(12)} ${short(r.task || '(no task text)', 110)}`)), '',
+      `Memories: ${memN}. Newest:`, lines(mems.map(m => `· [${m.category}] ${short(m.value, 140)}`))].join('\n') };
+  }
+  if (district === 'memory') {
+    const rows = safe(() => db.prepare('SELECT agent_id, value, confidence, created_at FROM agent_memories WHERE category = ? ORDER BY id DESC LIMIT 8').all(item), []);
+    return { title: `Memory: ${item}`, text: [`${count('SELECT COUNT(*) n FROM agent_memories WHERE category = ?', item)} memories in "${item}". Newest:`, '',
+      lines(rows.map(r => `· ${ago(r.created_at).padEnd(12)} ${r.agent_id}: ${short(r.value, 160)}`))].join('\n') };
+  }
+  if (district === 'models') {
+    const s = safe(() => db.prepare('SELECT COUNT(*) n, SUM(ok) ok, AVG(ms) ms FROM fleet_model_calls WHERE host = ? AND at > ?').get(item, day), {}) || {};
+    const ms = safe(() => db.prepare('SELECT model, COUNT(*) n FROM fleet_model_calls WHERE host = ? AND at > ? GROUP BY model ORDER BY n DESC').all(item, day), []);
+    return { title: `Model machine: ${item}`, text: [`Calls today: ${s.n || 0}, answered ${s.n ? Math.round(100 * (s.ok || 0) / s.n) : 0} %, typical ${s.ms ? (s.ms / 1000).toFixed(1) : '–'} s a call.`, '',
+      'Models it ran:', lines(ms.map(m => `· ${m.model}: ${m.n} calls`))].join('\n') };
+  }
+  if (district === 'studio') {
+    const style = item.replace(/ films$/, '');
+    if (item.endsWith(' films') && has('creation_jobs')) {
+      const jobs = safe(() => db.prepare('SELECT request, status, output, created_at FROM creation_jobs WHERE style = ? ORDER BY created_at DESC LIMIT 6').all(style), []);
+      let media = null;
+      for (const j of jobs) { try { const o = JSON.parse(j.output || 'null'); if (o?.url && o.kind === 'video') { media = { type: 'video', src: o.url }; break; } } catch (_) { /* no output */ } }
+      return { title: `Studio: ${item}`, media, text: [media ? 'Playing the newest one.' : 'No finished film to play yet.', '', 'Latest jobs:', lines(jobs.map(j => `· ${j.status.padEnd(9)} ${ago(j.created_at).padEnd(12)} ${short(j.request, 120)}`))].join('\n') };
+    }
+    const t = item === 'songs' ? 'music_jobs' : item === 'walkable worlds' ? 'worlds' : null;
+    const rows = t && has(t) ? safe(() => db.prepare(`SELECT request, status, created_at FROM ${t} ORDER BY created_at DESC LIMIT 8`).all(), []) : [];
+    return { title: `Studio: ${item}`, text: ['Latest:', lines(rows.map(r => `· ${String(r.status).padEnd(9)} ${ago(r.created_at).padEnd(12)} ${short(r.request, 120)}`))].join('\n') };
+  }
+  if (district === 'intelligence') {
+    const q = {
+      'reflection': () => safe(() => db.prepare('SELECT insights x, created_at t FROM reflections ORDER BY created_at DESC LIMIT 5').all(), []).map(r => `· ${ago(r.t)}: ${short(r.x, 200)}`),
+      'goal execution': () => safe(() => db.prepare('SELECT agent_id, status, quality, reply_excerpt, started_at FROM goal_executions ORDER BY started_at DESC LIMIT 6').all(), []).map(r => `· ${ago(r.started_at).padEnd(12)} ${r.agent_id} ${r.status}${r.quality != null ? ` (quality ${Number(r.quality).toFixed(2)})` : ''}: ${short(r.reply_excerpt, 110)}`),
+      'consciousness audits': () => safe(() => db.prepare('SELECT verdict, proofs_passed, ei, phi, created_at FROM consciousness_audits ORDER BY rowid DESC LIMIT 6').all(), []).map(r => `· ${textAgo(r.created_at).padEnd(12)} ${r.verdict} — ${r.proofs_passed}/4 proofs, EI ${Number(r.ei).toFixed(2)}, Φ ${Number(r.phi).toFixed(2)}`),
+      'verifier': () => safe(() => db.prepare('SELECT goal, status, created_at FROM verification_loops ORDER BY created_at DESC LIMIT 6').all(), []).map(r => `· ${String(r.status).padEnd(9)} ${ago(r.created_at).padEnd(12)} ${short(r.goal, 120)}`),
+      'research reading': () => safe(() => db.prepare("SELECT title, status, relevance FROM research_items ORDER BY rowid DESC LIMIT 6").all(), []).map(r => `· ${String(r.status).padEnd(10)} ${Number(r.relevance || 0).toFixed(2)} ${short(r.title, 120)}`),
+      'daemon cycles': () => safe(() => db.prepare('SELECT type, input_summary, duration_ms, created_at FROM daemon_cycles ORDER BY created_at DESC LIMIT 6').all(), []).map(r => `· ${ago(r.created_at).padEnd(12)} ${r.type} ${(Number(r.duration_ms || 0) / 1000).toFixed(0)} s ${short(r.input_summary, 90)}`),
+      'traffic tuning': () => safe(() => db.prepare('SELECT place, status, result, created_at FROM traffic_tunings ORDER BY created_at DESC LIMIT 5').all(), []).map(r => { let why = ''; try { why = JSON.parse(r.result || 'null')?.reason || ''; } catch (_) { why = ''; } return `· ${String(r.status).padEnd(9)} ${ago(r.created_at).padEnd(12)} ${short(r.place, 50)} ${short(why, 90)}`; }),
+      'forged skills': () => safe(() => db.prepare('SELECT name, status, calls, description FROM forged_skills ORDER BY created_at DESC LIMIT 8').all(), []).map(r => `· ${String(r.status).padEnd(8)} ${r.name} (${r.calls || 0} calls): ${short(r.description, 90)}`),
+      'what-ifs': () => safe(() => db.prepare('SELECT place, status, results, created_at FROM traffic_whatifs ORDER BY created_at DESC LIMIT 4').all(), []).map(r => { let v = ''; try { v = (JSON.parse(r.results || '[]') || []).map(x => `${x.what}: ${x.verdict || 'skipped'}`).join('; '); } catch (_) { v = ''; } return `· ${ago(r.created_at).padEnd(12)} ${short(r.place, 40)} ${short(v, 120)}`; }),
+    }[item];
+    return { title: `Thinking: ${item}`, text: ['Latest:', lines(q ? q() : [])].join('\n') };
+  }
+  if (district === 'receipts') {
+    const kind = item.replace(/ receipts$/, '');
+    const rows = has('tool_receipts') ? safe(() => db.prepare('SELECT id, run_id, approval_id, agent_id, tool_calls, decision, created_at FROM tool_receipts WHERE kind = ? ORDER BY created_at DESC LIMIT 6').all(kind), []) : [];
+    let key = '';
+    try { const { publicKey } = await import('../fleet/receipts.js'); key = publicKey().publicKeyHex; } catch (_) { key = '(unavailable)'; }
+    return { title: `Receipts: ${kind}`, text: [`Signed with Chandra's key ${key}`, 'Check one yourself: GET /api/receipts/<id>, save "receipt" and "deliverable", then', `  npx @eyeoverthink/ai-receipt verify receipt.json deliverable.txt --key ${key}`, '',
+      'Newest:', lines(rows.map(r => `· ${r.id}  ${ago(r.created_at).padEnd(12)} ${r.agent_id || ''} ${kind === 'run' ? `${r.tool_calls} tool calls, ${r.decision}` : r.decision}`))].join('\n') };
+  }
+  return { title: n, text: 'Nothing to show for this building.' };
 }
