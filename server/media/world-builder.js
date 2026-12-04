@@ -659,9 +659,19 @@ async function addressWorld(id, addr) {
  */
 export const CITY_MIN_BUILDINGS = 150;
 export const LANDSCAPE_WORDS = /\b(landscape|terrain|island|isle|mountains?|valley|countryside|coast(?:line)?|national park|wilderness|desert|planet|fantasy|imagined|from above)\b/i;
+/**
+ * The place a city request names, kept whole: only the instruction in front goes ("build a 3d map of", "a walkable
+ * world of"). placeOf() also drops words such as "place" and "in", which turned "Pike Place Market in Seattle" into
+ * "Pike Market Seattle" (found nowhere). "in Seattle" is kept: map-tools findPlace reads it as the place to look near.
+ */
+export function cityPlaceName(request) {
+  const t = String(request || '').trim().replace(/[.?!]+$/, '');
+  const m = t.match(/^(?:.*?\b(?:map|world|city|model|version|view|tour|walk-?through)\s+(?:of|for|around)\s+)(.+)$/i);
+  return (m ? m[1] : placeOf(t)).replace(/^(?:the|a|an)\s+/i, '').trim();
+}
 export async function cityPlace(id, request, deps = {}) {
   if (LANDSCAPE_WORDS.test(request)) return null;
-  const name = placeOf(request);
+  const name = cityPlaceName(request);
   if (name.length < 2) return null;
   const find = deps.findPlace || findPlace, read = deps.cityData || cityData;
   setW(id, { stage: 'looking for the place on the map' });

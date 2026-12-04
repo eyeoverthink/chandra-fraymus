@@ -92,3 +92,11 @@ test('a built-up place gets the city view; sparse places, islands and imagined w
   assert.equal(await cityPlace('t', 'a desert planet with glass towers', { findPlace: found, cityData: city(5000) }), null);
   assert.equal(await cityPlace('t', 'a 3d map of Nowhereville', { findPlace: async () => ({ found: false, tried: [] }), cityData: city(5000) }), null, 'a place the maps cannot find: terrain');
 });
+
+test('the place in a city request is kept whole ("Pike Place Market in Seattle" is not "Pike Market Seattle")', async () => {
+  const { cityPlaceName } = await import('../server/media/world-builder.js');
+  assert.equal(cityPlaceName('a 3D map of Pike Place Market in Seattle'), 'Pike Place Market in Seattle');
+  assert.equal(cityPlaceName('build a 3d map of the Ferry Building in San Francisco'), 'Ferry Building in San Francisco');
+  assert.equal(cityPlaceName('a walkable world of Edinburgh'), 'Edinburgh');
+  assert.equal(cityPlaceName('the Royal Mile, Edinburgh'), 'Royal Mile, Edinburgh');
+});
