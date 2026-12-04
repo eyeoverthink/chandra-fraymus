@@ -344,13 +344,35 @@ export const REA_MIN_TEXT = 200;
 /** Why a target cannot be reverse-engineered, or null. Synchronous, so callers that start a run in the background can refuse first. */
 export function reaTargetProblem(target, type = detectTargetType(target), raise = false) {
   const t = String(target || '').trim();
-  if (type === 'text' && t.length < REA_MIN_TEXT) { const e = Object.assign(new Error(`only ${t.length} characters of text: REA needs something to take apart — a file path under ${ROOTS.slice(0, 2).join(' or ')}, a public URL, or at least ${REA_MIN_TEXT} characters of pasted text (code, a log, a document). For an error message, search the code or logs instead.`), { status: 400, code: 'target_too_small' }); if (raise) throw e; return e.message; }
+  const fail = (msg, status, code) => { const e = Object.assign(new Error(msg), { status, code }); if (raise) throw e; return e.message; };
+  if (type === 'text' && t.length < REA_MIN_TEXT) return fail(`only ${t.length} characters of text: REA needs something to take apart — a file path under ${ROOTS.slice(0, 2).join(' or ')}, a public URL, or at least ${REA_MIN_TEXT} characters of pasted text (code, a log, a document). For an error message, search the code or logs instead.`, 400, 'target_too_small');
+  if (type === 'path') {
+    const abs = resolveTargetPath(t);
+    if (!insideRoots(abs)) return fail(`${t} is outside the folders REA may read (${ROOTS.join(', ')})`, 400, 'outside_roots');
+    if (!existsSync(abs)) return fail(`no such file or folder: ${t} (relative paths are read from ${PROJECT_ROOT}). List the folder first and pass a path that exists.`, 404, 'no_such_path');
+  }
   return null;
+}
+/** A single token with a folder separator or a file extension, e.g. "server/mcp/server.js" — not prose. */
+function looksLikeRelativePath(t) {
+  return t.length < 300 && !/\s/.test(t) && !/^[a-z][a-z0-9+.-]*:/i.test(t) && (/[\\/]/.test(t) || /\.[A-Za-z0-9]{1,6}$/.test(t));
+}
+/** Absolute paths as given; relative ones from the project folder, else the first REA root that has them. */
+export function resolveTargetPath(target) {
+  const t = String(target || '').trim();
+  if (/^[A-Za-z]:[\\/]|^\//.test(t)) return resolve(t);
+  const fromProject = resolve(PROJECT_ROOT, t);
+  if (existsSync(fromProject)) return fromProject;
+  for (const root of ROOTS) { const p = resolve(root, t); if (existsSync(p)) return p; }
+  return fromProject;
 }
 export function detectTargetType(target) {
   const t = String(target || '').trim();
   if (/^https?:\/\//i.test(t)) return 'url';
   if (/^[A-Za-z]:[\\/]|^\/|^\.{1,2}[\\/]/.test(t) && t.length < 600 && !/\n/.test(t)) return 'path';
+  // agents pass repo-relative paths ("server/mcp/server.js"); on 2026-12-04 nineteen of them were read as
+  // 20 characters of "pasted text" and produced reports about the file's name, not the file
+  if (looksLikeRelativePath(t)) return 'path';
   return 'text';
 }
 
@@ -360,7 +382,8 @@ export async function runReaProtocol({ target, targetType = null, feature = null
   // a few words are nothing to reverse-engineer: on 2026-12-04 agents chasing a VoiceStudio error ran 13 REA runs in
   // 6 h on targets like "vaughn-one" (6 chars), each a 'PROVEN' report about nothing on the shelf
   reaTargetProblem(target, type, true);
-  const id = 'rea_' + randomUUID().replace(/-/g, '').slice(0, 10);
+  if (type === 'path') target = resolveTargetPath(target);
+  const id ='rea_' + randomUUID().replace(/-/g, '').slice(0, 10);
   const startedAt = now();
   const targetLabel = type === 'text' ? `pasted text (${target.length} chars)` : target.slice(0, 300);
   db.prepare(`INSERT INTO rea_runs (id, target, target_type, feature, question, agent_id, trigger, status, current_stage, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`)

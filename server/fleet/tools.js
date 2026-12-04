@@ -581,7 +581,7 @@ export function createFleetTools({ workflowStore }) {
       description: 'Run the REA protocol (Reverse Engineer Anything, 8 evidence-first stages) on a target: a local path under REA_ROOTS, a public URL, or pasted text. Code collects numbered facts (files, exports, imports, hashes, grep hits, HTTP surface) BEFORE any reasoning; every claim must cite fact ids; only an executed Node check that prints PASS can make a claim PROVEN. Mode "start" (default) begins a run and returns its runId — it takes minutes, so call again with mode "status" and the runId to read stages, claims, checks and the report. Mode "list" shows recent runs. Results are stored as binary_dossier memories for the RE Analyst.',
       parameters: object({
         mode: { type: 'string', description: '"start" (default) | "status" | "list"' },
-        target: string(20000, { description: 'Path, URL, or text to analyse (for mode start)' }),
+        target: string(20000, { description: 'A file or folder path (repo-relative like server/mcp/server.js is fine), a public URL, or at least 200 characters of pasted text (for mode start)' }),
         feature: string(200, { description: 'Optional feature/keyword to trace through the target' }),
         question: string(500, { description: 'Optional question the analysis should answer' }),
         runId: string(40, { description: 'Run id (for mode status)' }),
