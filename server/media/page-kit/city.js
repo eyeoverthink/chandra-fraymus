@@ -615,6 +615,15 @@
         var h = p && p.holdout;
         sigEl.textContent = n ? 'Traffic lights: ' + n + ' of ' + traffic.junctions.length + ' on the plan Chandra tuned' + (h ? ' (delay ' + h.before + ' → ' + h.after + ' s in the simulator)' : '')
           : p && p.pending ? 'Traffic lights: Chandra is still tuning them' : '';
+        // what the look-ahead found: scenarios where the plan does worse than the old timing, and today's weather case
+        var wi = n && p && p.whatif;
+        if (wi && wi.verdicts) {
+          var weak = Object.keys(wi.verdicts).filter(function (k) { return wi.verdicts[k] !== 'holds'; });
+          var line = document.createElement('div');
+          line.textContent = 'What-ifs: ' + (weak.length ? 'weaker with ' + weak.join(', ') : 'holds in every case tried') + (wi.relevantNow ? ' · today: ' + wi.relevantNow.because + ' — rain case ' + (wi.verdicts['rain on the roads'] || 'not run') : '');
+          sigEl.appendChild(line);
+        }
+        state.signals.whatif = wi || null;
       }
     };
     if (pendingSignals) { applySignals(pendingSignals); pendingSignals = null; }

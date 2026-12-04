@@ -4,10 +4,21 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { validateAgainstWebster } from './traffic-lab.js';
 import { buildNetwork, defaultTiming, validateNetwork } from './traffic-network.js';
 import { tuneSignals, edgeDemand } from './traffic-tuner.js';
+import { runWhatIfs } from './traffic-whatif.js';
 
 const { mode, roads, demand = {}, timing = {}, cfg = {} } = workerData || {};
 try {
-  if (mode === 'gates') {
+  if (mode === 'whatif') {
+    // the same streets and demand the plan was tuned on; plans arrive keyed by junction id
+    const net = buildNetwork(roads);
+    const d = edgeDemand(net, demand);
+    const start = defaultTiming(net, { cycle: timing.cycle ?? 60, split: timing.split ?? 0.5, offset: 0 });
+    const kept = workerData.kept || {};
+    const missing = Object.keys(start).filter(k => !kept[k]);
+    if (missing.length) throw new Error(`the kept plan does not match these streets (${missing.length} lights missing): the map changed since tuning`);
+    const results = runWhatIfs(net, { trips: d.trips, start, kept, ...cfg, onProgress: p => parentPort.postMessage({ type: 'progress', ...p }) });
+    parentPort.postMessage({ type: 'done', result: { results } });
+  } else if (mode === 'gates') {
     const lab = validateAgainstWebster();
     parentPort.postMessage({ type: 'progress', stage: 'junction gate done; checking the network gate' });
     const network = await validateNetwork();

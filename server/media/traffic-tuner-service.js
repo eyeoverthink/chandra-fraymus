@@ -16,6 +16,9 @@ import { mayRecoverAtBoot, DATA_DIR } from '../config.js';
 import { publish } from '../fleet/bus.js';
 import { findPlace } from './map-tools.js';
 import { cityData, localFrame } from './city-data.js';
+import { sayWhatIf, SCENARIOS } from './traffic-whatif.js';
+import { weatherForPoint } from '../intelligence/weather-sense.js';
+import { storeMemory } from '../fleet/agent-memory.js';
 
 const WORKER = new URL('./traffic-tuner-worker.js', import.meta.url);
 const now = () => Date.now();
@@ -153,7 +156,9 @@ export function planForPoint(lat, lon) {
     return { x: +x.toFixed(1), z: +z.toFixed(1), axis: s.axis, cycle: s.cycle, split: s.split, offset: s.offset || 0 };
   });
   if (!lights.length) return { available: false, reason: 'the kept plan has no light positions (tuned before positions were stored)' };
-  return { available: true, tuningId: t.id, place: t.place, finishedAt: t.finishedAt, holdout: t.result?.holdout || null, reason: t.result?.reason || null, lights };
+  const w = db.prepare("SELECT results, relevant_now FROM traffic_whatifs WHERE tuning_id = ? AND status = 'done' ORDER BY finished_at DESC LIMIT 1").get(t.id);
+  const whatif = w ? { verdicts: Object.fromEntries(JSON.parse(w.results).filter(r => !r.skipped).map(r => [r.what, r.verdict])), relevantNow: w.relevant_now ? JSON.parse(w.relevant_now) : null } : null;
+  return { available: true, tuningId: t.id, place: t.place, finishedAt: t.finishedAt, holdout: t.result?.holdout || null, reason: t.result?.reason || null, whatif, lights };
 }
 
 export const siteSignalsScript = value => `window.__chandraSignals && window.__chandraSignals(${JSON.stringify(value).replace(/</g, '\u003c')});`;
@@ -166,6 +171,73 @@ export function tuneForCity({ lat, lon, name }, { start = startTuning } = {}) {
     const r = start({ lat, lon, place: name, radiusM: 600, source: 'city' });
     return { started: true, id: r.id };
   } catch (e) { return { started: false, why: e.message }; }
+}
+
+// ── what-ifs: the kept plan asked about rush hour, rain and a closed street ─────────────────────────
+db.exec(`CREATE TABLE IF NOT EXISTS traffic_whatifs (id TEXT PRIMARY KEY, tuning_id TEXT, place TEXT, status TEXT, results TEXT,
+  relevant_now TEXT, error TEXT, source TEXT, created_at INTEGER, finished_at INTEGER)`);
+if (mayRecoverAtBoot()) db.prepare(`UPDATE traffic_whatifs SET status = 'error', error = 'interrupted by restart', finished_at = ? WHERE status = 'running'`).run(now());
+const wview = r => r && { id: r.id, tuningId: r.tuning_id, place: r.place, status: r.status, error: r.error, source: r.source, createdAt: r.created_at, finishedAt: r.finished_at,
+  results: r.results ? JSON.parse(r.results) : null, relevantNow: r.relevant_now ? JSON.parse(r.relevant_now) : null };
+export function listWhatIfs({ tuningId = null, limit = 10 } = {}) {
+  const n = Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
+  return (tuningId ? db.prepare('SELECT * FROM traffic_whatifs WHERE tuning_id = ? ORDER BY created_at DESC LIMIT ?').all(String(tuningId), n)
+    : db.prepare('SELECT * FROM traffic_whatifs ORDER BY created_at DESC LIMIT ?').all(n)).map(wview);
+}
+export const getWhatIf = id => wview(db.prepare('SELECT * FROM traffic_whatifs WHERE id = ?').get(String(id)));
+
+/** Run every scenario for a kept tuning (in the worker). Returns at once; one at a time with the tunings. */
+export function startWhatIf(tuningId, { source = 'api', deps = {} } = {}) {
+  const t = getTuning(tuningId);
+  if (!t) throw Object.assign(new Error('no such tuning'), { status: 404 });
+  if (t.status !== 'kept' || !t.plan?.length) throw Object.assign(new Error('only a kept plan has what-ifs (this one is ' + t.status + ')'), { status: 409 });
+  const id = 'wi-' + randomUUID().slice(0, 8);
+  db.prepare(`INSERT INTO traffic_whatifs (id, tuning_id, place, status, source, created_at) VALUES (?, ?, ?, 'running', ?, ?)`).run(id, t.id, t.place, clip(source, 40), now());
+  chain = chain.then(() => runWhatIf(id, t, deps)).catch(e => console.error('[traffic] what-if:', e.message));
+  return { id, status: 'running' };
+}
+
+async function runWhatIf(id, t, deps) {
+  const set = f => { const k = Object.keys(f); db.prepare(`UPDATE traffic_whatifs SET ${k.map(x => `${x} = ?`).join(', ')} WHERE id = ?`).run(...k.map(x => (f[x] !== null && typeof f[x] === 'object' ? JSON.stringify(f[x]) : f[x])), id); };
+  try {
+    const city = await (deps.cityData || cityData)({ centre: { lat: t.lat, lon: t.lon }, radiusM: t.radiusM }, { elevation: async () => null });
+    if (!city.ok) throw new Error(city.note || 'the map could not be read here');
+    const roads = city.roads.map(r => ({ line: r.line, w: r.w, path: r.path, major: r.major }));
+    const kept = Object.fromEntries(t.plan.map(s => [String(s.junction), { cycle: s.cycle, split: s.split, offset: s.offset || 0 }]));
+    const { results } = await (deps.run || runWorker)({ mode: 'whatif', roads, demand: { vph: t.vph, pairs: 120, seed: 7 }, timing: { cycle: 60 }, kept, cfg: deps.cfg || {} });
+    // live weather at the place: when it is raining now, the rain case is the one that matters today
+    let relevant = null;
+    try {
+      const w = await (deps.weather || weatherForPoint)(t.lat, t.lon);
+      if (w?.available && /rain|shower|storm|drizzle|thunder/i.test(w.now?.shortForecast || '')) relevant = { scenario: 'wet', because: `live weather: ${w.now.shortForecast}` };
+    } catch (e) { console.error('[traffic] what-if weather:', e.message); }
+    set({ status: 'done', results, relevant_now: relevant, finished_at: now() });
+    // what it learned: a plan that breaks under a scenario is worth remembering (holds is the expected case)
+    for (const r of results) {
+      if (r.skipped || r.verdict === 'holds') continue;
+      const line = sayWhatIf(t.place, r);
+      try { (deps.remember || storeMemory)('system', 'world', `whatif:${t.id}:${r.scenario}`, line + (r.assumption ? ` (${r.assumption})` : ''), { confidence: 0.6, source: 'traffic-whatif' }); } catch (e) { console.error('[traffic] what-if memory:', e.message); }
+    }
+    emit({ action: 'whatif_done', id, tuningId: t.id, place: t.place, verdicts: Object.fromEntries(results.map(r => [r.scenario, r.verdict || 'skipped'])), relevantNow: relevant });
+  } catch (e) {
+    set({ status: 'error', error: clip(e.message, 500), finished_at: now() });
+  }
+}
+
+// The background look-ahead: every TRAFFIC_WHATIF_INTERVAL_MS, the newest kept plan with no what-ifs in 24 h.
+let whatIfTimer = null;
+export function whatIfTick({ deps = {} } = {}) {
+  const t = db.prepare(`SELECT id FROM traffic_tunings WHERE status = 'kept' AND plan IS NOT NULL AND id NOT IN
+    (SELECT tuning_id FROM traffic_whatifs WHERE created_at > ? AND status != 'error') ORDER BY finished_at DESC LIMIT 1`).get(now() - 86_400_000);
+  if (!t || open > 0) return null;
+  return startWhatIf(t.id, { source: 'background', deps });
+}
+export function startWhatIfLoop() {
+  if (whatIfTimer || process.env.TRAFFIC_WHATIF === '0' || process.env.NODE_TEST_CONTEXT) return false;
+  const every = Math.max(600_000, Number(process.env.TRAFFIC_WHATIF_INTERVAL_MS) || 7_200_000);
+  whatIfTimer = setInterval(() => { try { whatIfTick(); } catch (e) { console.error('[traffic] what-if tick:', e.message); } }, every);
+  whatIfTimer.unref?.();
+  return true;
 }
 
 export function installTrafficRoutes(app) {
@@ -185,6 +257,10 @@ export function installTrafficRoutes(app) {
     let place; try { place = JSON.parse(readFileSync(file, 'utf8')); } catch { return res.send(siteSignalsScript({ available: false, reason: 'place.json unreadable' })); }
     res.send(siteSignalsScript(planForPoint(place.lat, place.lon)));
   }));
+  app.get('/api/traffic/whatifs', route((req, res) => res.json({ scenarios: SCENARIOS, whatifs: listWhatIfs({ tuningId: req.query.tuningId, limit: req.query.limit }) })));
+  app.get('/api/traffic/whatifs/:id', route((req, res) => { const w = getWhatIf(req.params.id); if (!w) return res.status(404).json({ error: 'no such what-if' }); res.json(w); }));
+  app.post('/api/traffic/whatif', route((req, res) => res.status(202).json(startWhatIf(req.body?.tuningId, { source: 'api' }))));
+  startWhatIfLoop();
   app.get('/api/traffic/plan', route((req, res) => res.json(planForPoint(req.query.lat, req.query.lon))));
   app.get('/api/traffic/tunings/:id', route((req, res) => { const t = getTuning(req.params.id); if (!t) return res.status(404).json({ error: 'no such tuning' }); res.json(t); }));
 }
@@ -203,6 +279,6 @@ export function createTrafficTools() {
     { name: 'traffic.status', group: 'simulation', risk: 'safe',
       description: 'Result of a traffic-light tuning started with traffic.tune: verdict (kept / reverted / refused), delay before and after on fresh runs, the changes made, and whether the simulator passed its gates.',
       parameters: { type: 'object', properties: { id: { type: 'string' } } },
-      execute: async ({ args = {} } = {}) => (args.id ? (getTuning(args.id) || { error: 'no such tuning' }) : { tunings: listTunings(5) }) },
+      execute: async ({ args = {} } = {}) => (args.id ? (getTuning(args.id) ? { ...getTuning(args.id), whatifs: listWhatIfs({ tuningId: args.id, limit: 3 }) } : { error: 'no such tuning' }) : { tunings: listTunings(5), whatifs: listWhatIfs({ limit: 3 }) }) },
   ];
 }
