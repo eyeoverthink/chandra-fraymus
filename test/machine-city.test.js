@@ -108,3 +108,14 @@ test('every building is named district:item, and what is busy is named the same 
   assert.deepEqual(helix.color, BEACON.running); assert.deepEqual(solon.color, BEACON.waiting);
   assert.match(solon.why, /approval/);
 });
+
+test('runs closed by a restart or a sweep are not failures in the sky', async () => {
+  const { db } = await import('../server/db.js');
+  const t = Date.now();
+  for (const [id, err] of [['mc-x1', 'interrupted by restart'], ['mc-x2', 'swept: interrupted by restart'], ['mc-x3', 'model timed out']])
+    db.prepare("INSERT INTO runs (id, thread_id, user_id, status, error, provider, model, steps, created_at, updated_at) VALUES (?, 't', 'local', 'error', ?, 'ollama', 'helix:default', 0, ?, ?)").run(id, err, t, t);
+  const h = machineFacts().health;
+  assert.ok(h.errorsHour >= 1);
+  const real = db.prepare("SELECT COUNT(*) n FROM runs WHERE created_at > ? AND status = 'error' AND error NOT LIKE '%restart%'").get(t - 3_600_000).n;
+  assert.equal(h.errorsHour, real, 'only the real failure counts');
+});

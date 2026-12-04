@@ -44,8 +44,10 @@ export function machineFacts() {
   const receipts = has('tool_receipts') ? safe(() => db.prepare('SELECT kind name, COUNT(*) n FROM tool_receipts GROUP BY kind').all(), [])
     .map(r => ({ name: `${r.name} receipts`, value: r.n, label: `${r.n} signed` })) : [];
   // health
-  const runsHour = count('SELECT COUNT(*) n FROM runs WHERE created_at > ? AND status IN (\'done\', \'error\', \'timeout\')', hour);
-  const errorsHour = count("SELECT COUNT(*) n FROM runs WHERE created_at > ? AND status IN ('error', 'timeout')", hour);
+  // a run closed by a restart or a sweep did not fail: the server stopped under it (every restart would read as a storm)
+  const NOT_A_FAILURE = "AND COALESCE(error, '') NOT LIKE '%restart%' AND COALESCE(error, '') NOT LIKE 'swept%'";
+  const runsHour = count(`SELECT COUNT(*) n FROM runs WHERE created_at > ? AND status IN ('done', 'error', 'timeout') ${NOT_A_FAILURE}`, hour);
+  const errorsHour = count(`SELECT COUNT(*) n FROM runs WHERE created_at > ? AND status IN ('error', 'timeout') ${NOT_A_FAILURE}`, hour);
   const blocking = has('self_audit_findings') ? safe(() => db.prepare("SELECT subject, check_name FROM self_audit_findings WHERE resolved_at IS NULL AND severity = 'BLOCKING' LIMIT 3").all(), []) : [];
   const approvals = has('approvals') ? count("SELECT COUNT(*) n FROM approvals WHERE status = 'pending'") : 0;
   const lastCycle = has('daemon_cycles') ? safe(() => db.prepare('SELECT MAX(created_at) t FROM daemon_cycles').get()?.t, null) : null;
