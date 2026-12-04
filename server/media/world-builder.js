@@ -683,7 +683,10 @@ export async function cityPlace(id, request, deps = {}) {
   const city = await read({ centre: { lat: where.lat, lon: where.lon } });
   if (!city.ok || city.stats.buildings < CITY_MIN_BUILDINGS) return null;
   // the place's own sign where the walk starts
-  city.signs.unshift({ name: String(where.name).split(',')[0].slice(0, 40), kind: 'place', cat: 'address', x: 0, z: 0 });
+  // the place's own sign replaces the map's sign of the same name close by (Lombard Street had both, side by side)
+  const own = String(where.name).split(',')[0].slice(0, 40);
+  city.signs = city.signs.filter(s => !(s.name.toLowerCase() === own.toLowerCase() && Math.hypot(s.x, s.z) < 150));
+  city.signs.unshift({ name: own, kind: 'place', cat: 'address', x: 0, z: 0 });
   const { spec } = checkWorldSpec({ name: where.name, summary: '', landmarks: [] });
   spec.landmarks = [];
   const fixes = [`placed ${where.name} at ${where.lat}, ${where.lon}: ${where.source}`, `a built-up place (${city.stats.buildings} buildings within ${city.radiusM} m): the street-level city view`];

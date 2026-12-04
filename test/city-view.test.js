@@ -127,3 +127,14 @@ test('on a hill the streets, buildings and walker follow the real ground', async
   const { closeBrowser } = await import('../server/media/page-builder.js');
   await closeBrowser();
 });
+
+test('the place sign replaces the map\'s sign of the same name nearby, not one far away', async () => {
+  const { cityPlace } = await import('../server/media/world-builder.js');
+  const r = await cityPlace('t', 'a 3d map of Lombard Street in San Francisco', {
+    findPlace: async () => ({ found: true, name: 'Lombard Street', lat: 37.8, lon: -122.42, source: 'test' }),
+    cityData: async () => ({ ok: true, radiusM: 600, buildings: [], stats: { buildings: 900 },
+      signs: [{ name: 'Lombard Street', cat: 'culture', x: 20, z: 5 }, { name: 'Lombard Street', cat: 'culture', x: 500, z: 0 }, { name: 'Cafe', cat: 'food', x: 3, z: 3 }] }),
+  });
+  assert.deepEqual(r.city.signs.map(s => `${s.name}:${s.cat}`), ['Lombard Street:address', 'Lombard Street:culture', 'Cafe:food']);
+  assert.equal(r.city.signs[1].x, 500, 'only the one far away stays');
+});
