@@ -214,6 +214,12 @@ async function writeScript(plan, onAttempt) {
 const voiceJobs = new Map(); // job id → { lines: Map<text, speaker>, dir, n, engines:Set, voices:Set }
 
 /** Decide once per film which engine speaks, so a film never changes voice half way through. */
+// VoiceStudio can answer /health while every speech request fails (2026-12-04: a display-driver reset left its CUDA
+// context broken; 8 films and dream reels in 2 h failed at their first line). A speech failure is remembered for
+// VS_COOLDOWN_MS and films chosen meanwhile use the backup voice, saying why; the first success clears it.
+const VS_COOLDOWN_MS = Math.max(60_000, Number(process.env.CREATION_VS_COOLDOWN_MS) || 20 * 60_000);
+let vsFailure = null;
+export const voiceStudioFailure = () => vsFailure;
 async function pickVoiceEngine() {
   if (TTS_ENGINE || process.env.CREATION_VOICE_ENGINE === 'cascade') return { engine: 'cascade', why: 'set by configuration' };
   if (!VOICESTUDIO.url) return { engine: 'cascade', why: 'VoiceStudio is not configured' };
@@ -221,6 +227,7 @@ async function pickVoiceEngine() {
   try {
     const r = await fetch(`${VOICESTUDIO.url}/health`, { signal: AbortSignal.timeout(4000) });
     if (!r.ok) return { engine: 'cascade', why: `VoiceStudio answered HTTP ${r.status}` };
+    if (vsFailure && Date.now() - vsFailure.at < VS_COOLDOWN_MS) return { engine: 'cascade', why: `VoiceStudio answers its health check, but its last line failed ${Math.round((Date.now() - vsFailure.at) / 60000)} min ago (${vsFailure.reason}); the backup voice is used until it works again` };
     const h = await r.json().catch(() => ({}));
     return { engine: 'voicestudio', why: 'VoiceStudio is running', device: h.device || null, version: h.version || null };
   } catch (e) { return { engine: 'cascade', why: `VoiceStudio is not answering (${clip(e.message, 60)})` }; }
@@ -238,10 +245,12 @@ async function speakVS(text, voice) {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const buf = Buffer.from(await r.arrayBuffer());
       if (buf.length < 2000) throw new Error(`only ${buf.length} bytes of audio`);
+      vsFailure = null;
       return { buf, ext: (r.headers.get('content-type') || '').includes('mpeg') ? 'mp3' : 'wav' };
     } catch (e) { lastError = e; }
   }
   // No substitute voice: a film that started in the owner's voice does not finish in another one.
+  vsFailure = { at: Date.now(), reason: clip(lastError?.message, 80) };
   throw Object.assign(new Error(`VoiceStudio could not speak a line as ${voice}: ${clip(lastError?.message, 120)}`), { status: 502 });
 }
 
@@ -872,3 +881,6 @@ export function installMakeRoutes(app) {
   app.post('/api/studio/create/:id/cancel', route((req, res) => res.json(cancelCreation(req.params.id))));
   app.get('/api/studio/create/:id', route((req, res) => { const j = getCreation(req.params.id); if (!j) return res.status(404).json({ error: 'no such job' }); res.json(j); }));
 }
+
+// for tests: choosing the film voice and speaking one line through VoiceStudio
+export { pickVoiceEngine as _pickVoiceEngine, speakVS as _speakVS };

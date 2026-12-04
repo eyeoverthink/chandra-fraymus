@@ -340,6 +340,13 @@ function evidence(runId, stage, kind, { claim = null, factIds = [], label = null
   } catch (e) { console.error('[rea] evidence:', e.message); }
 }
 
+export const REA_MIN_TEXT = 200;
+/** Why a target cannot be reverse-engineered, or null. Synchronous, so callers that start a run in the background can refuse first. */
+export function reaTargetProblem(target, type = detectTargetType(target), raise = false) {
+  const t = String(target || '').trim();
+  if (type === 'text' && t.length < REA_MIN_TEXT) { const e = Object.assign(new Error(`only ${t.length} characters of text: REA needs something to take apart — a file path under ${ROOTS.slice(0, 2).join(' or ')}, a public URL, or at least ${REA_MIN_TEXT} characters of pasted text (code, a log, a document). For an error message, search the code or logs instead.`), { status: 400, code: 'target_too_small' }); if (raise) throw e; return e.message; }
+  return null;
+}
 export function detectTargetType(target) {
   const t = String(target || '').trim();
   if (/^https?:\/\//i.test(t)) return 'url';
@@ -350,6 +357,9 @@ export function detectTargetType(target) {
 export async function runReaProtocol({ target, targetType = null, feature = null, question = null, agentId = null, trigger = 'api', priority = 'agent_run' } = {}) {
   if (!target || typeof target !== 'string') throw Object.assign(new Error('target required'), { status: 400 });
   const type = targetType || detectTargetType(target);
+  // a few words are nothing to reverse-engineer: on 2026-12-04 agents chasing a VoiceStudio error ran 13 REA runs in
+  // 6 h on targets like "vaughn-one" (6 chars), each a 'PROVEN' report about nothing on the shelf
+  reaTargetProblem(target, type, true);
   const id = 'rea_' + randomUUID().replace(/-/g, '').slice(0, 10);
   const startedAt = now();
   const targetLabel = type === 'text' ? `pasted text (${target.length} chars)` : target.slice(0, 300);
@@ -468,6 +478,8 @@ export function installReaRoutes(app) {
   app.post('/api/intelligence/rea/run', route((req, res) => {
     const { target, targetType, feature, question, wait } = req.body || {};
     if (!target) return res.status(400).json({ error: 'target required (path under REA_ROOTS, public URL, or text)' });
+    const problem = reaTargetProblem(String(target), targetType ? String(targetType) : undefined);
+    if (problem) return res.status(400).json({ error: problem });
     const p = runReaProtocol({ target: String(target), targetType: targetType ? String(targetType) : null, feature, question, trigger: 'api', priority: 'agent_run' });
     if (wait === true) return p.then(r => res.json(r)).catch(e => res.status(e.status || 500).json({ error: e.message }));
     p.catch(e => console.error('[rea] run failed:', e.message));

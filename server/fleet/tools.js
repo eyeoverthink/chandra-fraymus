@@ -24,7 +24,7 @@ import { getWorkingMemoryStatus, queryWorkingMemory } from '../intelligence/work
 import { getMetacognitiveStatus, getStrategyRecommendation } from '../intelligence/metacognitive-monitor.js';
 import { runSelfAudit, getOpenFindings, getSelfAuditStatus } from '../intelligence/self-audit.js';
 import { getHiveMeshStatus, registerOnHub } from '../intelligence/hive-mesh.js';
-import { runReaProtocol, getReaRun, listReaRuns, getReaStatus } from '../intelligence/rea-protocol.js';
+import { runReaProtocol, getReaRun, listReaRuns, getReaStatus, reaTargetProblem } from '../intelligence/rea-protocol.js';
 import { narrate, getNarratorStatus } from '../intelligence/narrator.js';
 import { getSelfModificationStatus, startExperiment, buildCodeProposal, ruleProposals as smkRuleProposals, listExperiments as smkListExperiments, listCodeProposals as smkListCode } from '../intelligence/self-modification.js';
 import { listTunables } from '../intelligence/tunables.js';
@@ -596,6 +596,8 @@ export function createFleetTools({ workflowStore }) {
           return { ...rest, claims: evidence.filter(e => e.kind === 'claim').map(e => ({ stage: e.stage, label: e.label, claim: e.claim, factIds: e.fact_ids })), checks: evidence.filter(e => e.kind === 'check').map(e => ({ label: e.label, title: e.detail?.title, claim: e.claim, output: e.detail?.output })), reportExcerpt: report ? report.slice(0, 3000) : null };
         }
         if (!params.target) throw new Error('target required');
+        const problem = reaTargetProblem(String(params.target));
+        if (problem) return { started: false, error: problem };
         const agentId = context?.agent?.id || context?.agentId || null;
         const p = runReaProtocol({ target: String(params.target), feature: params.feature || null, question: params.question || null, agentId, trigger: 'fleet', priority: 'agent_run' });
         p.catch(e => console.error('[rea] fleet run failed:', e.message));
