@@ -39,7 +39,7 @@ import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-
 import { findAddress, findPlace, parseStreetAddress } from './map-tools.js';
 import { cityData } from './city-data.js';
 import { tuneForCity } from './traffic-tuner-service.js';
-import { machineFacts, machineLayout, machineWeather, machineScript } from './machine-city.js';
+import { machineFacts, machineLayout, machineWeather, machineScript, machineActive } from './machine-city.js';
 // buildings stand at their true height while the land under them is drawn EXAGGERATION times taller: true height reads
 // right to a walker in a town and does not turn a street into a canyon
 const BUILDING_SCALE = 1 / 3;   // the renderer draws all relief at geo-terrain EXAGGERATION (3×); a building is shown at its true height
@@ -424,7 +424,7 @@ export async function walkCheck(url, { landmarks = 0 } = {}) {
 // ── a street address as a city you walk through (page-kit/city.js) ───────────────────────────────────
 
 const CITY_KIT = join(dirname(fileURLToPath(import.meta.url)), 'page-kit', 'city.js');
-export function cityPage(spec, { credit = '', live = 'weather.js', liveEveryMs = 600000, signals = true } = {}) {
+export function cityPage(spec, { credit = '', live = 'weather.js', liveEveryMs = 600000, signals = true, beacons = false, card = null } = {}) {
   const kit = readFileSync(CITY_KIT, 'utf8');
   if (/<\/script/i.test(kit)) throw new Error('city.js must not contain a closing script tag');
   const data = JSON.stringify(spec.city).replace(/</g, '\\u003c');
@@ -447,13 +447,13 @@ html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 s
 .credit{position:fixed;right:14px;bottom:44px;font-size:10.5px;opacity:.75;max-width:520px;text-align:right;color:#1d2533}
 </style></head><body>
 <canvas id="city"></canvas><canvas id="minimap" width="220" height="220"></canvas>
-<div class="card"><h1>${esc(spec.name)}</h1><p>${esc(spec.summary)}</p><p>${s.buildings} buildings (${s.mappedHeights} at their mapped height), ${s.signs} named shops and places, ${spec.city.radiusM} m around it. ${spec.city.ground ? `Real ground: ${spec.city.ground.relief} m from the lowest to the highest point.` : esc(spec.city.groundNote || 'Ground is flat.')}</p></div>
+<div class="card"><h1>${esc(spec.name)}</h1><p>${esc(spec.summary)}</p><p>${card ? esc(card) : `${s.buildings} buildings (${s.mappedHeights} at their mapped height), ${s.signs} named shops and places, ${spec.city.radiusM} m around it. ${spec.city.ground ? `Real ground: ${spec.city.ground.relief} m from the lowest to the highest point.` : esc(spec.city.groundNote || 'Ground is flat.')}`}</p></div>
 <div class="help">W/S walk · A/D step · drag to look · Shift run · F fly · E/Q up/down</div>
 <div id="near"></div><div id="mode">walking</div><div id="wx"></div><div id="sig"></div><div class="credit">${esc(credit)}</div>
 <script>${kit}</script>
 <script>ChandraCity.mount(document.getElementById('city'), ${data});
 // live weather: weather.js beside this page, re-read every 10 minutes (the page may load scripts from its own address)
-window.__chandraWeather = function (w) { ChandraCity.setWeather(w); };
+window.__chandraWeather = function (w) { ChandraCity.setWeather(w); };${beacons ? '\nwindow.__chandraMachine = function (m) { ChandraCity.setBeacons(m); };' : ''}
 (function load() { var s = document.createElement('script'); s.src = '${live}?t=' + Date.now(); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(load, ${Number(liveEveryMs) || 600000}); })();
 ${signals ? `// traffic lights: the plan Chandra tuned for this place in the simulator (signals.js), when one was kept
 window.__chandraSignals = function (p) { ChandraCity.setSignals(p); };
@@ -531,7 +531,8 @@ async function machineCityJob(id, t0) {
   setW(id, { stage: 'building the page', spec: { name: spec.name, summary: spec.summary, landmarks: [], city: { stats: city.stats, start: city.start } } });
   const dir = join(SITES_DIR, MACHINE_SLUG);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'index.html'), cityPage(spec, { credit: 'Built from Chandra\'s own database: every building is a row that exists.', live: 'machine.js', liveEveryMs: 60000, signals: false }), 'utf8');
+  writeFileSync(join(dir, 'index.html'), cityPage(spec, { credit: 'Built from Chandra\'s own database: every building is a row that exists.', live: 'machine.js', liveEveryMs: 60000, signals: false, beacons: true,
+    card: `${city.buildings.length} buildings, one per real thing, as tall as its measured activity. A beacon on a roof means it is working right now (amber: an agent running, red: waiting for your approval, blue: a model answering, pink: rendering, green: thinking, white: a receipt signed). The sky is the system's health.` }), 'utf8');
   writeFileSync(join(dir, 'machine.json'), JSON.stringify({ machine: true, builtAt: new Date().toISOString() }), 'utf8');
   const url = `http://127.0.0.1:${PORT}/sites/${MACHINE_SLUG}/`;
   setW(id, { stage: 'opening it in a browser' });
@@ -552,7 +553,7 @@ export function installMachineCityRoutes(app) {
     try {
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8'); res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Content-Type-Options', 'nosniff');
       if (req.params.slug !== MACHINE_SLUG) return res.send(machineScript({ available: false, reason: 'not the machine city' }));
-      res.send(machineScript(machineWeather(machineFacts().health)));
+      res.send(machineScript(machineWeather(machineFacts().health), machineActive()));
     } catch (e) { next(e); }
   });
 }

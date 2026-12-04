@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { machineLayout, machineWeather, machineFacts, heightOf, ringOrder, machineScript, LAYOUT } from '../server/media/machine-city.js';
+import { machineLayout, machineWeather, machineFacts, heightOf, ringOrder, machineScript, machineActive, BEACON, LAYOUT } from '../server/media/machine-city.js';
 
 const items = (n, base) => Array.from({ length: n }, (_, i) => ({ name: `${base}${i}`, value: (n - i) * 10, label: `${(n - i) * 10} things` }));
 const FACTS = { districts: [
@@ -66,12 +66,13 @@ test('in a real browser: the machine city draws, walks, and shows its system wea
   const { cityPage, cityWalkCheck } = await import('../server/media/world-builder.js');
   const { closeBrowser, withBrowserPage } = await import('../server/media/page-builder.js');
   const city = machineLayout(FACTS);
-  const html = cityPage({ name: 'Machine', summary: 'test', city }, { live: 'machine.js', liveEveryMs: 60000, signals: false });
+  const html = cityPage({ name: 'Machine', summary: 'test', city }, { live: 'machine.js', liveEveryMs: 60000, signals: false, beacons: true, card: 'One building per real thing.' });
+  assert.ok(html.includes('One building per real thing.') && !html.includes('named shops and places'), 'the machine city has its own card');
   assert.ok(!html.includes('window.__chandraSignals = function'), 'no traffic plan for the machine');
   const sky = machineWeather({ runsHour: 10, errorsHour: 5, lastCycle: Date.now(), approvals: 1, callsHour: 300 });
   const sv = createServer((req, res) => {
     res.setHeader('Content-Security-Policy', "default-src 'self' 'unsafe-inline' data:; connect-src 'none'");
-    if (req.url.startsWith('/machine.js')) { res.setHeader('Content-Type', 'application/javascript'); return res.end(machineScript(sky)); }
+    if (req.url.startsWith('/machine.js')) { res.setHeader('Content-Type', 'application/javascript'); return res.end(machineScript(sky, [{ name: 'fleet:agent0', color: BEACON.running }, { name: 'models:host1', color: BEACON.model }, { name: 'fleet:nobody', color: BEACON.running }])); }
     res.setHeader('Content-Type', 'text/html'); res.end(html);
   });
   await new Promise(r => sv.listen(0, '127.0.0.1', r));
@@ -80,12 +81,30 @@ test('in a real browser: the machine city draws, walks, and shows its system wea
   const seen = await withBrowserPage(async page => {
     await page.goto(url, { waitUntil: 'load' });
     await page.waitForFunction(() => window.__chandraCity?.state().weather?.available, { timeout: 15000 });
-    return page.evaluate(() => ({ w: window.__chandraCity.state().weather, text: document.getElementById('wx').textContent, b: window.__chandraCity.state().buildings }));
+    await page.waitForFunction(() => window.__chandraCity.state().beacons?.lit > 0 && window.__chandraCity.state().beaconsDrawn > 0, { timeout: 15000 });
+    return page.evaluate(() => ({ w: window.__chandraCity.state().weather, text: document.getElementById('wx').textContent, b: window.__chandraCity.state().buildings, beacons: window.__chandraCity.state().beacons }));
   });
   assert.ok(seen.w.thunder, 'a failing system is a thunderstorm');
   assert.match(seen.text, /^System weather: Thunderstorms — 5 of 10 agent runs failed/);
   assert.match(seen.text, /1 approval waiting for you/);
   assert.equal(seen.b, city.buildings.length);
+  assert.deepEqual(seen.beacons.names.sort(), ['fleet:agent0', 'models:host1'], 'beacons only on buildings that exist');
+  assert.equal(seen.beacons.asked, 3);
   const walk = await cityWalkCheck(url, { minBuildings: 20 });
   assert.ok(walk.ok, JSON.stringify(walk.problems));
+});
+
+test('every building is named district:item, and what is busy is named the same way', async () => {
+  const { db } = await import('../server/db.js');
+  const { migrateWorkspaces } = await import('../server/db-migrate.js');
+  migrateWorkspaces();
+  const c = machineLayout(FACTS);
+  assert.ok(c.buildings.every(b => /^[a-z]+:.+/.test(b.name)) && new Set(c.buildings.map(b => b.name)).size === c.buildings.length);
+  const t = Date.now();
+  db.prepare("INSERT INTO runs (id, thread_id, user_id, status, provider, model, steps, created_at, updated_at) VALUES ('mc-r1', 't', 'local', 'running', 'ollama', 'helix:default', 0, ?, ?)").run(t, t);
+  db.prepare("INSERT INTO runs (id, thread_id, user_id, status, provider, model, steps, created_at, updated_at) VALUES ('mc-r2', 't', 'local', 'awaiting_approval', 'ollama', 'solon:default', 0, ?, ?)").run(t, t);
+  const a = machineActive();
+  const helix = a.find(x => x.name === 'fleet:helix'), solon = a.find(x => x.name === 'fleet:solon');
+  assert.deepEqual(helix.color, BEACON.running); assert.deepEqual(solon.color, BEACON.waiting);
+  assert.match(solon.why, /approval/);
 });

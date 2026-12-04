@@ -93,7 +93,7 @@ export function machineLayout(facts) {
       // plots from the outside in, so the busiest stand on the streets you walk
       const ring = ringOrder(per)[k];
       const x0 = cx0 + G + ring[0] * (P + G), z0 = cz0 + G + ring[1] * (P + G);
-      buildings.push({ ring: [[x0, z0], [x0 + P, z0], [x0 + P, z0 + P], [x0, z0 + P]], h: heightOf(t.value, max), kind: d.id, num: null });
+      buildings.push({ ring: [[x0, z0], [x0 + P, z0], [x0 + P, z0 + P], [x0, z0 + P]], h: heightOf(t.value, max), kind: d.id, num: null, name: `${d.id}:${t.name}` });
       // the sign stands on the plot's street side
       const onLeft = ring[0] === 0, onTop = ring[1] === 0, onRight = ring[0] === per - 1;
       const sx = onLeft ? x0 - 3 : onRight ? x0 + P + 3 : x0 + P / 2, sz = onTop ? z0 - 3 : onLeft || onRight ? z0 + P / 2 : z0 + P + 3;
@@ -139,4 +139,27 @@ export function machineWeather(health, at = now()) {
   };
 }
 
-export const machineScript = value => `window.__chandraWeather && window.__chandraWeather(${JSON.stringify(value).replace(/</g, '\\u003c')});`;
+// ── what is busy right now: a beacon on each building whose thing is working (read every minute) ────────────────
+export const BEACON = Object.freeze({ running: [1, 0.82, 0.3], waiting: [1, 0.25, 0.2], model: [0.3, 0.9, 1], studio: [1, 0.4, 0.9], thinking: [0.4, 1, 0.5], receipt: [1, 1, 1] });
+
+/** Names of buildings (district:item, as machineLayout names them) whose thing is working now. */
+export function machineActive(at = now()) {
+  const recent = at - 5 * 60_000, out = [];
+  const add = (district, name, color, why) => out.push({ name: `${district}:${name}`, color, why });
+  if (has('runs')) for (const r of safe(() => db.prepare("SELECT substr(model, 1, instr(model, ':') - 1) a, status FROM runs WHERE status IN ('running', 'queued', 'awaiting_approval') AND instr(model, ':') > 0").all(), []))
+    add('fleet', r.a, r.status === 'awaiting_approval' ? BEACON.waiting : BEACON.running, r.status === 'awaiting_approval' ? 'waiting for your approval' : 'running');
+  if (has('fleet_model_calls')) for (const r of safe(() => db.prepare('SELECT DISTINCT host FROM fleet_model_calls WHERE at > ?').all(recent), [])) add('models', r.host || 'unknown', BEACON.model, 'answered in the last 5 minutes');
+  if (has('creation_jobs')) for (const r of safe(() => db.prepare("SELECT DISTINCT style FROM creation_jobs WHERE status = 'running'").all(), [])) add('studio', `${r.style} films`, BEACON.studio, 'rendering');
+  for (const [t, name] of [['worlds', 'walkable worlds'], ['music_jobs', 'songs']])
+    if (has(t) && count(`SELECT COUNT(*) n FROM ${t} WHERE status = 'running'`)) add('studio', name, BEACON.studio, 'being made');
+  const thinking = [['reflections', 'reflection', 'created_at > ?', [recent]], ['goal_executions', 'goal execution', 'finished_at IS NULL AND started_at > ?', [at - 15 * 60_000]],
+    ['verification_loops', 'verifier', "status = 'running'", []], ['traffic_tunings', 'traffic tuning', "status = 'running'", []], ['traffic_whatifs', 'what-ifs', "status = 'running'", []],
+    ['consciousness_audits', 'consciousness audits', "created_at > datetime('now', '-5 minutes')", []]];
+  for (const [t, name, where, args] of thinking) if (has(t) && count(`SELECT COUNT(*) n FROM ${t} WHERE ${where}`, ...args)) add('intelligence', name, BEACON.thinking, 'working now');
+  if (has('tool_receipts')) for (const r of safe(() => db.prepare('SELECT DISTINCT kind FROM tool_receipts WHERE created_at > ?').all(recent), [])) add('receipts', `${r.kind} receipts`, BEACON.receipt, 'signed in the last 5 minutes');
+  return out;
+}
+
+const js = v => JSON.stringify(v).replace(/</g, '\\u003c');
+/** The live script beside the machine city: the sky, and (when given) the beacons. */
+export const machineScript = (value, active = null) => `window.__chandraWeather && window.__chandraWeather(${js(value)});` + (active ? `\nwindow.__chandraMachine && window.__chandraMachine(${js({ active })});` : '');

@@ -147,7 +147,7 @@
     '    if (fract(vUv.x/6.0) > 0.55) discard; c = vec3(0.95,0.78,0.2); light = 1.0;',
     '  } else if (k > 7.5 && k < 8.5) {',                // sign board face: the name from the atlas
     '    vec4 t = texture2D(uAtlas, vUv); c = t.rgb; light = 1.0;',
-    '  } else if (k > 9.5 && k < 10.5) {',               // a lit lamp: its own colour, not shaded
+    '  } else if (k > 9.5 && k < 11.5) {',               // a lit lamp (10) or a beacon (11): its own colour, not shaded
     '    light = 1.0;',
     '  } else if (k > 8.5 && k < 9.5) {',                // car paint and glass: a little sky in it
     '    c = mix(c, uSky, 0.1 + 0.22*max(n.y, 0.0));',
@@ -156,7 +156,8 @@
     '  }',
     '  c *= light;',
     '  float d = distance(vPos, uEye);',
-    '  c = mix(c, uSky, smoothstep(uFog.x, uFog.y, d));',
+    '  float fogK = smoothstep(uFog.x, uFog.y, d); if (k > 10.5 && k < 11.5) fogK *= 0.3;',   // beacons are seen across the city
+    '  c = mix(c, uSky, fogK);',
     '  gl_FragColor = vec4(c, 1.0);',
     '}'].join('\n');
 
@@ -521,6 +522,9 @@
   }
   var pendingWeather = null, applyWeather = null, pendingSignals = null, applySignals = null;
   function setSignals(p) { if (applySignals) applySignals(p); else pendingSignals = p; }
+  // beacons: a pulsing column of light on each named building that is busy right now ({active: [{name, color?}]})
+  var pendingBeacons = null, applyBeacons = null;
+  function setBeacons(p) { if (applyBeacons) applyBeacons(p); else pendingBeacons = p; }
   function setWeather(w) { if (applyWeather) applyWeather(w); else pendingWeather = w; }
 
   function mount(canvas, spec) {
@@ -681,6 +685,32 @@
     state.weather = { available: false };
     if (pendingWeather) { applyWeather(pendingWeather); pendingWeather = null; }
     // rain and snow: particles in a box around the eye, falling with the wind, drawn as thin unlit streaks
+    // beacons on busy buildings (setBeacons): matched by building name, drawn unlit, pulsing, 45 m tall
+    var BMAX = 64, beacons = [], beaconBuf = gl.createBuffer(), beaconArr = new Float32Array(BMAX * 12 * 14), byName = {};
+    B.forEach(function (b) { if (b.name) byName[b.name] = b; });
+    applyBeacons = function (p) {
+      beacons = [];
+      ((p && p.active) || []).forEach(function (a) {
+        var b = byName[a.name]; if (!b || beacons.length >= BMAX) return;
+        var cx = 0, cz = 0; b.ring.forEach(function (q) { cx += q[0] / b.ring.length; cz += q[1] / b.ring.length; });
+        beacons.push({ x: cx, z: cz, y: (b.base || 0) + b.h, col: a.color || [1, 0.82, 0.3], name: a.name });
+      });
+      state.beacons = { lit: beacons.length, asked: ((p && p.active) || []).length, names: beacons.map(function (q) { return q.name; }) };
+    };
+    state.beacons = { lit: 0, asked: 0, names: [] };
+    if (pendingBeacons) { applyBeacons(pendingBeacons); pendingBeacons = null; }
+    function fillBeacons(t) {
+      var o = 0;
+      function v(x, y, z, c) { beaconArr.set([x, y, z, 0, 1, 0, 0, 0, c[0], c[1], c[2], 11, 0, 0], o); o += 14; }
+      beacons.forEach(function (q, i) {
+        var k = 0.85 + 0.15 * Math.sin(t * 3 + i * 1.7), c = [Math.min(1, q.col[0] * k * 1.15), Math.min(1, q.col[1] * k * 1.15), Math.min(1, q.col[2] * k * 1.15)], w = 2.6, y0 = q.y, y1 = q.y + 60;
+        [[w, 0], [0, w]].forEach(function (d) {
+          v(q.x - d[0], y0, q.z - d[1], c); v(q.x + d[0], y0, q.z + d[1], c); v(q.x + d[0], y1, q.z + d[1], c);
+          v(q.x - d[0], y0, q.z - d[1], c); v(q.x + d[0], y1, q.z + d[1], c); v(q.x - d[0], y1, q.z - d[1], c);
+        });
+      });
+      return o / 14;
+    }
     var PMAX = 1400, DROPS = [], precipBuf = gl.createBuffer(), precipArr = new Float32Array(PMAX * 6 * 14);
     for (var pi = 0; pi < PMAX; pi++) DROPS.push({ x: (Math.random() - 0.5) * 60, y: Math.random() * 24, z: (Math.random() - 0.5) * 60, s: 0.8 + Math.random() * 0.4 });
     function fillPrecip(dt) {
@@ -864,6 +894,8 @@
       var dynCount = traffic.fill(dynArr, state.x, state.z);
       gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf); gl.bufferData(gl.ARRAY_BUFFER, dynArr.subarray(0, dynCount * 14), gl.DYNAMIC_DRAW);
       bind({ buf: dynBuf }); if (dynCount) gl.drawArrays(gl.TRIANGLES, 0, dynCount);
+      var bc = fillBeacons(performance.now() / 1000); state.beaconsDrawn = bc / 12;
+      if (bc) { gl.disable(gl.CULL_FACE); gl.bindBuffer(gl.ARRAY_BUFFER, beaconBuf); gl.bufferData(gl.ARRAY_BUFFER, beaconArr.subarray(0, bc * 14), gl.DYNAMIC_DRAW); bind({ buf: beaconBuf }); gl.drawArrays(gl.TRIANGLES, 0, bc); }
       var pc = fillPrecip(dt); state.precipDrawn = pc / 6;
       if (pc) { gl.depthMask(false); gl.bindBuffer(gl.ARRAY_BUFFER, precipBuf); gl.bufferData(gl.ARRAY_BUFFER, precipArr.subarray(0, pc * 14), gl.DYNAMIC_DRAW); bind({ buf: precipBuf }); gl.drawArrays(gl.TRIANGLES, 0, pc); gl.depthMask(true); }
       state.cars = traffic.cars.length; state.people = traffic.people.length; state.lights = traffic.junctions.length; state.redStopped = traffic.redStopped; state.redStopSeconds = +traffic.redStopSeconds.toFixed(1); state.waiting = traffic.waiting; state.waitSeconds = +traffic.waitSeconds.toFixed(1); state.yielding = traffic.yielding; state.carTravel = traffic.carTravel; state.walkTravel = traffic.walkTravel; state.drawnTraffic = dynCount / 3;
@@ -887,5 +919,5 @@
     requestAnimationFrame(frame);
   }
 
-  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals };
+  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals, setBeacons: setBeacons };
 })();
