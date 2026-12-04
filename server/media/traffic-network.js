@@ -195,6 +195,7 @@ export function simulateNetwork(net, {
   }
   const end = warmup + duration, done = [];
   let t = 0, created = 0, lastMove = 0, stuck = false, idSeq = 0;
+  const nodeWait = {};                            // seconds cars stood (< 1 m/s) on links into each light, after warmup
 
   while (t < end) {
     // Arrivals and entry.
@@ -247,6 +248,7 @@ export function simulateNetwork(net, {
         const a = acc.get(c), v1 = c.v + a * dt;
         if (v1 < 0) { c.x += -(c.v * c.v) / (2 * a); c.v = 0; } else { c.x += c.v * dt + 0.5 * a * dt * dt; c.v = v1; }
         if (c.v > 0.1) moved = true;
+        if (c.v < 1 && t >= warmup && net.nodes[link.to].group) nodeWait[link.to] = (nodeWait[link.to] || 0) + dt;
         if (c.v < 1 && !c.stopped) { c.stopped = true; c.stops++; } else if (c.v > 5) c.stopped = false;
         if (c.x >= link.len) {
           if (net.nodes[link.to].group) c.signals.push({ node: link.to, link: link.id });
@@ -280,6 +282,7 @@ export function simulateNetwork(net, {
     meanTravel: mean(counted.map(c => c.at - c.born)),
     stopsPerTrip: mean(counted.map(c => c.stops)),
     signalsPerTrip: mean(counted.map(c => c.signals.length)),
+    nodeWait,
     finished: counted,
   };
 }
