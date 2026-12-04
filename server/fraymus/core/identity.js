@@ -24,10 +24,21 @@ export async function signText(identity, text) {
   return hex(new Uint8Array(sig));
 }
 
+// Node's WebCrypto Ed25519 is cofactorless and does not refuse small-order public keys: with the
+// key 01 00…00 (the identity point) and the signature R = identity, S = 0, verify() returns true for
+// ANY message (reproduced 2026-12-03 while reviewing the @eyeoverthink packages). Malformed input
+// returns false instead of throwing, because a caller asking "is this signed?" wants an answer.
 export async function verifyText(pubHex, text, sigHex) {
+  if (!/^[0-9a-f]{64}$/i.test(String(pubHex || '')) || !/^[0-9a-f]{128}$/i.test(String(sigHex || ''))) return false;
   const keyData = unhex(pubHex);
-  const key = await crypto.subtle.importKey('raw', keyData, { name: 'Ed25519' }, false, ['verify']);
-  return crypto.subtle.verify('Ed25519', key, unhex(sigHex), new TextEncoder().encode(text));
+  if (isWeakPublicKey(keyData)) return false;
+  try {
+    const key = await crypto.subtle.importKey('raw', keyData, { name: 'Ed25519' }, false, ['verify']);
+    return await crypto.subtle.verify('Ed25519', key, unhex(sigHex), new TextEncoder().encode(String(text)));
+  } catch (e) {
+    console.error('verifyText: key rejected:', e.message);
+    return false;
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -110,9 +121,20 @@ export async function pureSign(secretHex, msg) {
   return hex(cat(R, le32((r + k * a) % q)));
 }
 
+// A public key that is not a point, or whose point has small order (8·A = identity), can sign
+// nothing a verifier should accept: hA vanishes from the check, so R = identity, s = 0 "verifies"
+// every message. Both verifiers refuse such keys (the same rule as libsodium's crypto_sign_verify).
+export function isWeakPublicKey(bytes) {
+  if (!bytes || bytes.length !== 32) return true;
+  const A = decompress(bytes);
+  if (!A) return true;
+  return ptEq(ptMul(8n, A), [0n, 1n, 1n, 0n]);
+}
+
 export async function pureVerify(pubHex, msg, sigHex) {
   const pub = unhex(pubHex), sig = unhex(sigHex);
   if (pub.length !== 32 || sig.length !== 64) return false;
+  if (isWeakPublicKey(pub)) return false;
   const A = decompress(pub), R = decompress(sig.slice(0, 32));
   if (!A || !R) return false;
   const s = le(sig.slice(32)); if (s >= q) return false;

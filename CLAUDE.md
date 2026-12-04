@@ -1436,7 +1436,7 @@ npm run start        # production server (serves built client)
 
 ### FRAYMUS Intelligence Stack (server/fraymus/)
 - `entity-store.js` — SQLite-backed Proxy adapter (replaces Base44 cloud store), auto-creates collections
-- `core/identity.js` — Ed25519 sovereign identity, key generation
+- `core/identity.js` — Ed25519 sovereign identity, key generation. **Both verifiers refuse small-order public keys (2026-12-03):** Node's WebCrypto Ed25519 accepted the identity point `01 00…00` with signature R = identity, S = 0 for *any* message, and the pure-BigInt `pureVerify` did the same (reproduced against the old code). `isWeakPublicKey(bytes)` (not a point, or 8·A = identity) is checked first in `verifyText` and `pureVerify`; malformed hex returns `false` instead of throwing. Found while reviewing the @eyeoverthink npm packages (`F:/Claude-Work/eyeoverthink-npm/REPORT.md`). Same commit: the three `fraymus.identity.*` fleet tools had never worked — `generate` and `sign` read `publicKey`/`privateKey` where the identity has `pubkey`/`priv` (both threw), and `verify` passed message and signature in the wrong order (a real signature read `valid: false`). Test: `test/identity-small-order.test.js`. **Still true:** a verifier that reads the key from the thing it verifies proves integrity, not who signed — check where a caller's `pubHex` comes from
 - `core/crypto.js` — cryptographic primitives
 - `core/signing.js` — message signing/verification
 - `encoding/dna.js` — DNA encoding format

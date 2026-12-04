@@ -669,8 +669,8 @@ export function createFraymusTools() {
       parameters: object({ label: string(100) }),
       execute: async () => {
         const id = await generateIdentity();
-        const num = await numberFromPub(id.publicKey);
-        return { publicKey: id.publicKey, agentNumber: num, algorithm: 'Ed25519-WebCrypto' };
+        const num = await numberFromPub(id.pubkey);
+        return { publicKey: id.pubkey, agentNumber: num, algorithm: 'Ed25519-WebCrypto' };
       },
     },
     {
@@ -680,8 +680,8 @@ export function createFraymusTools() {
       parameters: object({ message: string(16000, { minLength: 1 }) }, ['message']),
       execute: async ({ args }) => {
         const id = await getSystemIdentity();
-        const sig = await signText(id.privateKey, args.message);
-        return { signature: sig, algorithm: 'Ed25519', signerNumber: await numberFromPub(id.publicKey) };
+        const sig = await signText(id, args.message);
+        return { signature: sig, algorithm: 'Ed25519', publicKey: id.pubkey, signerNumber: await numberFromPub(id.pubkey) };
       },
     },
     {
@@ -694,7 +694,7 @@ export function createFraymusTools() {
         publicKey: string(512, { minLength: 1 }),
       }, ['message', 'signature', 'publicKey']),
       execute: async ({ args }) => {
-        const valid = await verifyText(args.publicKey, args.signature, args.message);
+        const valid = await verifyText(args.publicKey, args.message, args.signature);
         return { valid, algorithm: 'Ed25519' };
       },
     },
