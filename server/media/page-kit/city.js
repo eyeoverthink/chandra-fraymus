@@ -560,14 +560,22 @@
     });
     function solidAt(x, z, y) {
       var list = cells[Math.floor(x / GRID) + ',' + Math.floor(z / GRID)] || [];
-      for (var i = 0; i < list.length; i++) { var b = B[list[i]]; if (y < (b.base || 0) + b.h + 0.5 && inRing(x, z, b.ring)) return b; }
+      // walking: a building blocks wherever its roof stands more than a kerb above the ground there (on a steep hill a
+      // small building's roof can be below the eye uphill, and the old 'below the roof' test let you walk over it);
+      // flying: it blocks below its roof
+      var gnd = G(x, z);
+      for (var i = 0; i < list.length; i++) {
+        var b = B[list[i]], top = (b.base || 0) + b.h;
+        if ((state.mode === 'walk' ? top > gnd + 0.3 : y < top + 0.5) && inRing(x, z, b.ring)) return b;
+      }
       return null;
     }
 
     // for checks: turn toward the nearest building (its centroid)
     window.__chandraCity.faceNearestBuilding = function () {
       var best = null;
-      B.forEach(function (b) { var cx = 0, cz = 0; b.ring.forEach(function (p) { cx += p[0]; cz += p[1]; }); cx /= b.ring.length; cz /= b.ring.length; var d = Math.hypot(cx - state.x, cz - state.z); if (!best || d < best.d) best = { cx: cx, cz: cz, d: d }; });
+      // only a building that stands above the ground (not one buried in a hillside)
+      B.forEach(function (b) { var cx = 0, cz = 0; b.ring.forEach(function (p) { cx += p[0]; cz += p[1]; }); cx /= b.ring.length; cz /= b.ring.length; if ((b.base || 0) + b.h < G(cx, cz) + 2) return; var d = Math.hypot(cx - state.x, cz - state.z); if (!best || d < best.d) best = { cx: cx, cz: cz, d: d }; });
       if (best) { state.yaw = Math.atan2(best.cx - state.x, -(best.cz - state.z)); state.pitch = 0; }
       return best ? +best.d.toFixed(1) : null;
     };
