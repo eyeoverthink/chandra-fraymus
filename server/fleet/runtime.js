@@ -945,7 +945,10 @@ export async function runAgentAndWait(userId, agentId, message, threadId, timeou
 // thread before the agent continues. A rejection is written into the thread too, so the agent can
 // say what did not happen instead of the run ending silently.
 export async function decideApproval(userId, approvalId, approve) {
-  const a = db.prepare('SELECT * FROM approvals WHERE id = ? AND user_id = ?').get(approvalId, userId || 'local');
+  // Approvals raised by autonomous runs (goal executor, daemon) are stored under user 'system'. The person running
+  // Chandra decides those too: until 2026-12-04 the home screen's Approve sent no user, the lookup used 'local' only,
+  // and every autonomous approval answered "Approval not found" (three creation.full_pipeline requests waited 9 days).
+  const a = db.prepare("SELECT * FROM approvals WHERE id = ? AND (user_id = ? OR user_id = 'system')").get(approvalId, userId || 'local');
   if (!a) throw new Error('Approval not found');
   if (a.status !== 'pending') throw new Error('Already decided');
   db.prepare('UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?')
