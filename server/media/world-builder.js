@@ -39,7 +39,7 @@ import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-
 import { findAddress, findPlace, parseStreetAddress } from './map-tools.js';
 import { cityData } from './city-data.js';
 import { tuneForCity } from './traffic-tuner-service.js';
-import { machineFacts, machineLayout, machineWeather, machineScript, machineActive, townStructures, itemScript, machineEvents } from './machine-city.js';
+import { machineFacts, machineLayout, machineWeather, machineScript, machineActive, townStructures, itemScript, machineEvents, townDelta } from './machine-city.js';
 import { readArtifact } from '../hermes/free-tools.js';
 // buildings stand at their true height while the land under them is drawn EXAGGERATION times taller: true height reads
 // right to a walker in a town and does not turn a street into a canyon
@@ -455,7 +455,7 @@ html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 s
 <script>ChandraCity.mount(document.getElementById('city'), ${data});
 // live weather: weather.js beside this page, re-read every 10 minutes (the page may load scripts from its own address)
 window.__chandraWeather = function (w) { ChandraCity.setWeather(w); };${beacons ? '\nwindow.__chandraMachine = function (m) { ChandraCity.setBeacons(m); };' : ''}${town ? '\nwindow.__chandraTown = function (t) { ChandraCity.setStructures(t); };\nwindow.__chandraEvents = function (e) { ChandraCity.setCouriers(e); };' : ''}
-(function load() { var s = document.createElement('script'); s.src = '${live}?t=' + Date.now(); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(load, ${Number(liveEveryMs) || 600000}); })();
+(function load() { var s = document.createElement('script'); s.src = '${live}?t=' + Date.now() + (window.__chandraTownLast ? '&after=' + encodeURIComponent(window.__chandraTownLast) : ''); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(load, ${Number(liveEveryMs) || 600000}); })();
 ${signals ? `// traffic lights: the plan Chandra tuned for this place in the simulator (signals.js), when one was kept
 window.__chandraSignals = function (p) { ChandraCity.setSignals(p); };
 (function loadSig() { var s = document.createElement('script'); s.src = 'signals.js?t=' + Date.now(); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(loadSig, 600000); })();` : ''}</script>
@@ -557,7 +557,7 @@ export function installMachineCityRoutes(app) {
     try {
       js(res);
       if (req.params.slug !== MACHINE_SLUG) return res.send(machineScript({ available: false, reason: 'not the machine city' }));
-      res.send(machineScript(machineWeather(machineFacts().health), machineActive(), await townStructures(), await machineEvents()));
+      res.send(machineScript(machineWeather(machineFacts().health), machineActive(), townDelta(await townStructures(), req.query.after), await machineEvents()));
     } catch (e) { next(e); }
   });
   // the text behind an office, library or workshop in the Town (pages cannot fetch; they load a script)

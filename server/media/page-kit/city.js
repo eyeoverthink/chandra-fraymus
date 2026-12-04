@@ -817,11 +817,23 @@
 
     // ── structures added live (setStructures): their own mesh, rebuilt when the list changes; Enter opens the nearest ──
     var town = [], townCells = {}, townG = null, townKey = '';
+    var townList = [];
     applyStructures = function (p) {
-      var items = (p && p.items) || [];
+      p = p || {};
+      // a delta: the buildings after the last one this page has, then drop the oldest down to the server's total
+      if (p.append && townList.length && townList[townList.length - 1].id === p.after) townList = townList.concat(p.append);
+      else if (p.items) townList = p.items.filter(function (it) { return it.type !== 'radio'; });
+      if (p.total != null && townList.length > p.total) townList = townList.slice(townList.length - p.total);
+      if (townList.length) window.__chandraTownLast = townList[townList.length - 1].id;
+      if (!p.radio && p.items) p.radio = p.items.filter(function (it) { return it.type === 'radio'; })[0] || null;
+      var items = (p.radio ? [p.radio] : town.filter(function (q) { return q.type === 'radio'; }).map(function (q) { return q.src; })).concat(townList);
       var key = items.length + ':' + (items.length ? items[items.length - 1].id : '');
       state.structures = items.length;
-      if (key === townKey) return;
+      if (key === townKey) {
+        // the same buildings: only the radio's latest clip (and its label) can have changed
+        if (p.radio) town.forEach(function (q) { if (q.type === 'radio') { q.open = p.radio.open; q.label = p.radio.label; q.src = p.radio; } });
+        return;
+      }
       townKey = key; town = []; townCells = {};
       var m = new Mesh();
       items.forEach(function (it, i) {
@@ -829,7 +841,7 @@
         var lo = Infinity; ring.forEach(function (q) { lo = Math.min(lo, G(q[0], q[1])); });
         var b = { ring: ring, h: it.h, col: it.col, base: isFinite(lo) ? lo : 0 };
         building(m, b, 'town:' + it.id);
-        town.push({ id: it.id, x: it.x, z: it.z, w: it.w, d: it.d, h: it.h, base: b.base, label: it.label, verb: it.verb || 'open', open: it.open, type: it.type });
+        town.push({ id: it.id, x: it.x, z: it.z, w: it.w, d: it.d, h: it.h, base: b.base, label: it.label, verb: it.verb || 'open', open: it.open, type: it.type, src: it });
         for (var gx = Math.floor(it.x / GRID); gx <= Math.floor((it.x + it.w) / GRID); gx++) for (var gz = Math.floor(it.z / GRID); gz <= Math.floor((it.z + it.d) / GRID); gz++) (townCells[gx + ',' + gz] = townCells[gx + ',' + gz] || []).push(i);
       });
       if (townG) gl.deleteBuffer(townG.buf);

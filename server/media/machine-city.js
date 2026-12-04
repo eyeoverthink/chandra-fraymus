@@ -171,7 +171,7 @@ export function machineActive(at = now()) {
 
 const js = v => JSON.stringify(v).replace(/</g, '\\u003c');
 /** The live script beside the machine city: the sky, and (when given) the beacons. */
-export const machineScript = (value, active = null, town = null, events = null) => `window.__chandraWeather && window.__chandraWeather(${js(value)});` + (active ? `\nwindow.__chandraMachine && window.__chandraMachine(${js({ active })});` : '') + (town ? `\nwindow.__chandraTown && window.__chandraTown(${js({ items: town })});` : '') + (events ? `\nwindow.__chandraEvents && window.__chandraEvents(${js({ events })});` : '');
+export const machineScript = (value, active = null, town = null, events = null) => `window.__chandraWeather && window.__chandraWeather(${js(value)});` + (active ? `\nwindow.__chandraMachine && window.__chandraMachine(${js({ active })});` : '') + (town ? `\nwindow.__chandraTown && window.__chandraTown(${js(Array.isArray(town) ? { items: town } : town)});` : '') + (events ? `\nwindow.__chandraEvents && window.__chandraEvents(${js({ events })});` : '');
 export const itemScript = value => `window.__chandraOpenText && window.__chandraOpenText(${js(value)});`;
 
 // ── the Town: every saved thing is a structure (2026-12-04, Vaughn: "every time a file, dream, media, data is saved, it
@@ -269,6 +269,18 @@ export async function townStructures(opts) {
   const items = await townItems(opts), origin = townOrigin();
   const all = items.map((it, i) => townStructure(it, i, origin));
   return all.length > TOWN.maxShown ? [all[0], ...all.slice(-(TOWN.maxShown - 1))] : all;
+}
+/**
+ * What the page needs of the Town (pure): the radio station always (it changes every minute), and either every building
+ * or, when the page names the last building it has (`after`) and that building is still in the list, only the ones
+ * after it plus the total, so the page can drop as many of its oldest as fell off the drawn window. ~650 KB → a few
+ * hundred bytes a minute.
+ */
+export function townDelta(structures, after = null) {
+  const radio = structures.find(s => s.type === 'radio') || null, list = structures.filter(s => s.type !== 'radio');
+  const k = after ? list.findIndex(s => s.id === String(after)) : -1;
+  if (k < 0) return { radio, items: list, total: list.length };
+  return { radio, after: String(after), append: list.slice(k + 1), total: list.length };
 }
 export const townRows = n => Math.max(2, Math.ceil(n / (TOWN.side * TOWN.side * TOWN.blocksPerRow)));
 

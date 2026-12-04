@@ -98,3 +98,42 @@ test('in a real browser: structures arrive live, block you, and open — picture
   assert.equal(seen['report:r.md'].opened.loaded, true, 'long text arrives through item.js');
   assert.ok(seen.blocked, 'a Town building is solid');
 });
+
+test('the Town is sent as a delta: only buildings after the last one the page has, and the page ends with the same list', async t => {
+  const { townDelta } = await import('../server/media/machine-city.js');
+  const mk = n => [{ id: 'radio:narrator', type: 'radio' }, ...Array.from({ length: n }, (_, i) => ({ id: `dream:${i}`, type: 'dream' }))];
+  assert.equal(townDelta(mk(5)).items.length, 5, 'first load: everything');
+  const d = townDelta(mk(7), 'dream:4');
+  assert.deepEqual(d.append.map(x => x.id), ['dream:5', 'dream:6']); assert.equal(d.total, 7); assert.equal(d.radio.id, 'radio:narrator');
+  assert.ok(townDelta(mk(7), 'dream:99').items, 'a page out of step gets the full list');
+
+  // in a real browser: first poll full, second poll only the new building, sizes measured
+  const { cityPage } = await import('../server/media/world-builder.js');
+  const { withBrowserPage, closeBrowser } = await import('../server/media/page-builder.js');
+  const city = machineLayout({ districts: [{ id: 'fleet', name: 'Fleet', cat: 'civic', items: Array.from({ length: 21 }, (_, i) => ({ name: 'a' + i, value: 21 - i, label: 'x' })) }] }, { townCount: 40 });
+  const html = cityPage({ name: 'Delta test', summary: 't', city }, { live: 'machine.js', liveEveryMs: 1500, signals: false, beacons: true, town: true, card: 't' });
+  const o = townOrigin();
+  let count = 6; const sizes = [];
+  const build = n => [{ key: 'radio:narrator', type: 'radio', title: `${n} clips`, at: 0, open: { type: 'text', text: `on air ${n}` } },
+    ...Array.from({ length: n }, (_, i) => ({ key: `dream:${i}`, type: 'dream', title: `lesson ${i}`, at: i + 1, open: { type: 'text', text: `l${i}` } }))].map((it, i) => townStructure(it, i, o));
+  const sv = createServer((req, res) => {
+    res.setHeader('Content-Security-Policy', "default-src 'self' 'unsafe-inline' data:; connect-src 'none'");
+    if (req.url.startsWith('/machine.js')) {
+      const after = new URL(req.url, 'http://x').searchParams.get('after');
+      const body = machineScript({ available: false }, [], townDelta(build(count), after)); sizes.push({ after, bytes: body.length });
+      count++; res.setHeader('Content-Type', 'application/javascript'); return res.end(body);
+    }
+    res.setHeader('Content-Type', 'text/html'); res.end(html);
+  });
+  await new Promise(r => sv.listen(0, '127.0.0.1', r));
+  t.after(async () => { await new Promise(r => sv.close(r)); await closeBrowser(); });
+  const seen = await withBrowserPage(async page => {
+    await page.goto(`http://127.0.0.1:${sv.address().port}/`, { waitUntil: 'load' });
+    await page.waitForFunction(() => window.__chandraCity?.state().structures >= 9, { timeout: 15000 });
+    return page.evaluate(() => ({ n: window.__chandraCity.state().structures, last: window.__chandraTownLast }));
+  });
+  assert.equal(sizes[0].after, null, 'the first poll asks for everything');
+  assert.ok(sizes.slice(1).every(s => s.after), 'later polls name the last building they have');
+  assert.ok(sizes[1].bytes < sizes[0].bytes, `a delta is smaller (${sizes[1].bytes} < ${sizes[0].bytes} bytes)`);
+  assert.equal(seen.last, `dream:${seen.n - 2}`, 'the page holds the radio plus every building in order');
+});
