@@ -24,8 +24,10 @@ import { solve, recordOutcome, runProgram, applicableStrategies, getArms, reason
 
 const ENABLED = process.env.AGI_BENCH_ENABLED !== '0';
 const H = 3_600_000, DAY = 24 * H;
-const LESSON_AB_N = Math.max(4, Math.min(12, parseInt(process.env.AGI_LESSON_AB_N, 10) || 6));
 const LESSON_KEEP_MARGIN = 2;
+const LESSON_AB_MAX = Math.max(8, Math.min(40, parseInt(process.env.AGI_LESSON_AB_MAX, 10) || 24)); // pairs, at most
+const LESSON_DISCORDANT_TARGET = 8; // stop once this many pairs differed
+const LESSON_ALPHA = 0.1;
 const LESSON_MODEL = process.env.REASONER_MODEL || process.env.FRAYMUS_DEFAULT_MODEL || 'fraynix-dreamer-ultimate:8b';
 
 const perFamily = () => Math.round(tunable('agi.bench_per_family', 2));
@@ -158,24 +160,50 @@ async function distilLesson(family) {
   if (!lesson || lesson.length < 20) return { lesson: null, reason: 'no_lesson_produced' };
   const existing = qa(`SELECT text FROM reasoner_lessons WHERE family = ?`, family);
   if (existing.some(e => jaccard(e.text, lesson) >= 0.7)) return { lesson: null, reason: 'duplicate_lesson' };
-  return { lesson, from: fails.length };
+  const levels = fails.map(f => f.level || 1).sort((x, y) => x - y);
+  return { lesson, from: fails.length, level: levels[Math.floor(levels.length / 2)] };
 }
 
-async function executeLessonTest(lessonId, family, text) {
+/** One-sided exact sign test: P(at least `wins` of `discordant` coin flips favour the lesson). */
+export function signTestP(wins, discordant) {
+  if (discordant <= 0) return 1;
+  let p = 0, c = 1;
+  for (let k = 0; k <= discordant; k++) { if (k > 0) c = c * (discordant - k + 1) / k; if (k >= wins) p += c; }
+  return p / 2 ** discordant;
+}
+/** Sequential A/B verdict. Only pairs where exactly one arm was right carry information (discordant).
+ *  Up to 25 lessons were judged on 6 pairs with "wins − losses ≥ 2": usually 1–2 discordant pairs,
+ *  so a lesson that helped could almost never be kept. Now: draw pairs until there is evidence. */
+export function lessonVerdict({ wins, losses, pairs }, { maxPairs = LESSON_AB_MAX, target = LESSON_DISCORDANT_TARGET, alpha = LESSON_ALPHA } = {}) {
+  const d = wins + losses, p = signTestP(wins, d);
+  if (wins - losses >= LESSON_KEEP_MARGIN && p <= alpha) return { done: true, status: 'kept', p };
+  if (losses - wins >= 3) return { done: true, status: 'reverted', p, why: 'worse with the lesson' };
+  // even if every remaining discordant pair were a win, could it still reach alpha? if not, stop
+  const left = Math.max(0, target - d);
+  if (d >= target || pairs >= maxPairs || (signTestP(wins + left, d + left) > alpha || wins - losses + left < LESSON_KEEP_MARGIN)) {
+    return { done: true, status: 'reverted', p, why: d < 3 ? 'too few pairs where the two arms differed' : 'no clear gain' };
+  }
+  return { done: false, p };
+}
+
+async function executeLessonTest(lessonId, family, text, level = 1) {
   const kept = qa(`SELECT text FROM reasoner_lessons WHERE family = ? AND status = 'kept' ORDER BY created_at DESC LIMIT 2`, family).map(r => r.text);
   const seed = now() % 2_000_000_000;
-  const strategy = applicableStrategies(publicView(generateTask(family, seed, 1))).includes('cot') ? 'cot' : 'direct';
-  let base = 0, withLesson = 0, wins = 0, losses = 0, n = 0;
-  for (let i = 0; i < LESSON_AB_N; i++) {
-    const task = generateTask(family, seed + i * 104729, 1);
+  const strategy = applicableStrategies(publicView(generateTask(family, seed, level))).includes('cot') ? 'cot' : 'direct';
+  let base = 0, withLesson = 0, wins = 0, losses = 0, n = 0, verdict = { done: false };
+  for (let i = 0; i < LESSON_AB_MAX * 2 && !verdict.done; i++) {
+    // tested at the level the failures came from: at level 1 most pairs were "both right" and told nothing
+    const task = generateTask(family, seed + i * 104729, level);
     const a = await gradeTask(task, strategy, kept);
     const b = await gradeTask(task, strategy, [text, ...kept]);
-    if (a.skipped || b.skipped) continue; // a pair only counts when both arms actually answered
+    if (a.skipped || b.skipped) continue; // a pair only counts when both arms actually answered; a fresh seed replaces it
     n++; if (a.correct) base++; if (b.correct) withLesson++;
     if (b.correct && !a.correct) wins++; else if (a.correct && !b.correct) losses++;
+    verdict = lessonVerdict({ wins, losses, pairs: n });
   }
-  const status = n >= Math.ceil(LESSON_AB_N / 2) && wins - losses >= LESSON_KEEP_MARGIN ? 'kept' : 'reverted';
-  const note = n < Math.ceil(LESSON_AB_N / 2) ? 'too few scored pairs' : `wins ${wins}, losses ${losses} (need margin ≥ ${LESSON_KEEP_MARGIN})`;
+  if (!verdict.done) verdict = { status: 'reverted', p: signTestP(wins, wins + losses), why: 'too many skipped pairs' };
+  const status = verdict.status;
+  const note = `level ${level}: wins ${wins}, losses ${losses} of ${n} pairs, sign test p=${verdict.p.toFixed(3)}${verdict.why ? ` — ${verdict.why}` : ''}`;
   db.prepare(`UPDATE reasoner_lessons SET status = ?, base_correct = ?, lesson_correct = ?, wins = ?, losses = ?, n = ?, note = ?, completed_at = ? WHERE id = ?`)
     .run(status, base, withLesson, wins, losses, n, note, now(), lessonId);
   emit({ action: status === 'kept' ? 'lesson_kept' : 'lesson_reverted', lessonId, family, base, withLesson, n, wins, losses, lesson: clip(text, 160) });
@@ -195,7 +223,7 @@ export async function runLessonTest({ family = null, trigger = 'api', wait = fal
     const sourceRun = q1(`SELECT id FROM capability_runs WHERE status = 'completed' ORDER BY created_at DESC LIMIT 1`)?.id || null;
     db.prepare(`INSERT INTO reasoner_lessons (id, family, text, status, source_run, note, created_at) VALUES (?, ?, ?, 'testing', ?, ?, ?)`).run(id, fam, d.lesson, sourceRun, clip(trigger, 40), now());
     state.lessonInFlight.lessonId = id;
-    return { started: true, lesson: await executeLessonTest(id, fam, d.lesson) };
+    return { started: true, lesson: await executeLessonTest(id, fam, d.lesson, d.level) };
   })()
     .catch(e => {
       state.lastError = e.message;
@@ -256,7 +284,7 @@ export function getGeneralIntelligenceStatus() {
       runs: q1(`SELECT COUNT(*) c FROM capability_runs WHERE status = 'completed'`).c,
       lessons: Object.fromEntries(lessons.map(l => [l.status, l.c])),
       reasoner: reasonerStats(),
-      config: { families: FAMILIES, perFamily: perFamily(), benchIntervalMs: benchInterval(), lessonsPerDay: lessonsPerDay(), lessonAbN: LESSON_AB_N, keepMargin: LESSON_KEEP_MARGIN },
+      config: { families: FAMILIES, perFamily: perFamily(), benchIntervalMs: benchInterval(), lessonsPerDay: lessonsPerDay(), lessonAbMax: LESSON_AB_MAX, discordantTarget: LESSON_DISCORDANT_TARGET, alpha: LESSON_ALPHA, keepMargin: LESSON_KEEP_MARGIN },
       cycles: state.cycles, lastCycle: state.lastCycle, lastError: state.lastError,
     };
   } catch (e) { return { enabled: ENABLED, error: e.message }; }
