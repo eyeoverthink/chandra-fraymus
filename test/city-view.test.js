@@ -100,3 +100,30 @@ test('the place in a city request is kept whole ("Pike Place Market in Seattle" 
   assert.equal(cityPlaceName('a walkable world of Edinburgh'), 'Edinburgh');
   assert.equal(cityPlaceName('the Royal Mile, Edinburgh'), 'Royal Mile, Edinburgh');
 });
+
+test('on a hill the streets, buildings and walker follow the real ground', async t => {
+  const { cityPage, cityWalkCheck } = await import('../server/media/world-builder.js');
+  const { groundAt } = await import('../server/media/city-data.js');
+  // a slope rising 40 m from south (z = +150) to north (z = -150), on a 31 × 31 grid
+  const n = 31, halfM = 150, h = [];
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) h.push(+(40 * (1 - j / (n - 1))).toFixed(1));
+  const ground = { size: n, halfM, base: 0, relief: 40, h };
+  assert.ok(Math.abs(groundAt(ground, 0, 150)) < 0.01, 'the south edge is the bottom');
+  assert.ok(Math.abs(groundAt(ground, 0, -150) - 40) < 0.01, 'the north edge is 40 m up');
+  assert.ok(Math.abs(groundAt(ground, 0, 0) - 20) < 0.01, 'bilinear in the middle');
+  const block = (x, z, w, d, hh) => ({ ring: [[x, z], [x + w, z], [x + w, z + d], [x, z + d]], h: hh, kind: 'building' });
+  const city = { radiusM: 120, ground, buildings: [block(10, -40, 20, 20, 12), block(-40, 20, 20, 20, 9), block(15, 30, 15, 15, 9), block(-35, -60, 15, 15, 15)],
+    roads: [{ line: [[0, 140], [0, -140]], w: 10, major: true, path: false }], green: [], water: [], signs: [],
+    start: { x: 0, z: 60, yaw: 0 }, stats: { buildings: 4, mappedHeights: 4, estimatedHeights: 0, signs: 0, roads: 1, green: 0, water: 0, tiles: 0, relief: 40 } };
+  const html = cityPage({ name: 'Hill Street', summary: 'A test slope.', city });
+  assert.match(html, /Real ground: 40 m/);
+  const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(html); });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => server.close(r)));
+  const r = await cityWalkCheck(`http://127.0.0.1:${server.address().port}/`, { minBuildings: 4 });
+  assert.deepEqual(r.problems, [], JSON.stringify(r));
+  assert.equal(r.eyeAboveGround, 1.7, 'the eye stays 1.7 m above the slope');
+  assert.equal(r.relief, 40);
+  const { closeBrowser } = await import('../server/media/page-builder.js');
+  await closeBrowser();
+});

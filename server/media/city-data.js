@@ -9,6 +9,9 @@
 import { listArchives, archiveAt, archiveFor } from './map-ground.js';
 import { decodeMvt, lonLatToTile, tileToLonLat } from './pmtiles-reader.js';
 import { pool } from './kiwix-http.js';
+import { cityElevation } from './geo-terrain.js';
+
+export const CITY_GROUND_SIZE = 129;
 
 export const CITY_RADIUS_M = 600, CITY_MAX_BUILDINGS = 5000, CITY_MAX_SIGNS = 160;
 
@@ -102,7 +105,7 @@ const GREEN = new Set(['park', 'grass', 'garden', 'playground', 'pitch', 'golf_c
  * green: [ring], water: [ring], signs: [{name, kind, cat, x, z}], start: {x, z, yaw}, stats } or { ok: false, note }.
  * Never throws.
  */
-export async function cityData({ centre, radiusM = CITY_RADIUS_M, address = null }) {
+export async function cityData({ centre, radiusM = CITY_RADIUS_M, address = null }, { elevation = cityElevation } = {}) {
   try {
     const arc = archiveFor(await listArchives(), centre.lat, centre.lon);
     if (!arc) return { ok: false, note: `NOMAD has no map covering ${centre.lat}, ${centre.lon}` };
@@ -196,8 +199,9 @@ export async function cityData({ centre, radiusM = CITY_RADIUS_M, address = null
       }
       if (best) { const k = Math.min(2, best.d) / (best.d || 1); uniqSigns[0].x = round(best.x + (start.x - best.x) * k); uniqSigns[0].z = round(best.z + (start.z - best.z) * k); }
     }
-    return { ok: true, archive: arc.name, radiusM, buildings, roads, green, water, signs: uniqSigns, start, target: target ? { h: target.h } : null,
-      stats: { buildings: buildings.length, mappedHeights: buildings.length - estimated, estimatedHeights: estimated, roads: roads.length, signs: uniqSigns.length, green: green.length, water: water.length, tiles: tiles.filter(Boolean).length } };
+    const ground = await groundFor(centre, radiusM, elevation);
+    return { ok: true, archive: arc.name, radiusM, ground: ground.grid, groundNote: ground.note, buildings, roads, green, water, signs: uniqSigns, start, target: target ? { h: target.h } : null,
+      stats: { relief: ground.grid ? ground.grid.relief : 0, buildings: buildings.length, mappedHeights: buildings.length - estimated, estimatedHeights: estimated, roads: roads.length, signs: uniqSigns.length, green: green.length, water: water.length, tiles: tiles.filter(Boolean).length } };
   } catch (e) {
     return { ok: false, note: `NOMAD's maps could not be read for the city: ${String(e.message).slice(0, 160)}` };
   }
@@ -226,4 +230,30 @@ export function startPoint(target, roads) {
   // back off the kerb a little toward the far side of the street, and face the building
   const yaw = Math.atan2(c[0] - best.x, -(c[1] - best.z));
   return { x: round(best.x), z: round(best.z), yaw: +yaw.toFixed(3) };
+}
+
+/**
+ * The real ground under the city: metres above its lowest point on a CITY_GROUND_SIZE² grid covering ±1.25 × radius.
+ * Below sea level counts as sea level, so the sea and a lake bed are flat (the renderer levels water too). Never throws:
+ * without elevation tiles (offline, not cached) the city is flat and `note` says why.
+ */
+export async function groundFor(centre, radiusM, elevation = cityElevation) {
+  try {
+    const e = await elevation({ centre, halfM: radiusM * 1.25 }, { size: CITY_GROUND_SIZE });
+    let lo = Infinity, hi = -Infinity;
+    const v = Array.from(e.elev, m => Math.max(0, m));
+    for (const m of v) { if (m < lo) lo = m; if (m > hi) hi = m; }
+    return { grid: { size: e.size, halfM: e.halfM, base: Math.round(lo * 10) / 10, relief: Math.round((hi - lo) * 10) / 10, h: v.map(m => Math.round((m - lo) * 10) / 10) }, note: null };
+  } catch (err) {
+    return { grid: null, note: `the ground is drawn flat: elevation tiles unavailable (${String(err.message).slice(0, 120)})` };
+  }
+}
+
+/** Height of the ground at (x, z) from a grid made by groundFor (bilinear; clamped at the edge). Pure; city.js has the same. */
+export function groundAt(grid, x, z) {
+  if (!grid) return 0;
+  const n = grid.size, step = (2 * grid.halfM) / (n - 1);
+  const fx = Math.max(0, Math.min(n - 1.001, (x + grid.halfM) / step)), fz = Math.max(0, Math.min(n - 1.001, (z + grid.halfM) / step));
+  const i = Math.floor(fx), j = Math.floor(fz), u = fx - i, w = fz - j, h = grid.h;
+  return (h[j * n + i] * (1 - u) + h[j * n + i + 1] * u) * (1 - w) + (h[(j + 1) * n + i] * (1 - u) + h[(j + 1) * n + i + 1] * u) * w;
 }

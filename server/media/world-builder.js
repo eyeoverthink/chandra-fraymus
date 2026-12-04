@@ -442,7 +442,7 @@ html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 s
 .credit{position:fixed;right:14px;bottom:44px;font-size:10.5px;opacity:.75;max-width:520px;text-align:right;color:#1d2533}
 </style></head><body>
 <canvas id="city"></canvas><canvas id="minimap" width="220" height="220"></canvas>
-<div class="card"><h1>${esc(spec.name)}</h1><p>${esc(spec.summary)}</p><p>${s.buildings} buildings (${s.mappedHeights} at their mapped height), ${s.signs} named shops and places, ${spec.city.radiusM} m around it. Ground is flat.</p></div>
+<div class="card"><h1>${esc(spec.name)}</h1><p>${esc(spec.summary)}</p><p>${s.buildings} buildings (${s.mappedHeights} at their mapped height), ${s.signs} named shops and places, ${spec.city.radiusM} m around it. ${spec.city.ground ? `Real ground: ${spec.city.ground.relief} m from the lowest to the highest point.` : esc(spec.city.groundNote || 'Ground is flat.')}</p></div>
 <div class="help">W/S walk · A/D step · ←/→ or drag to look · Shift run · F fly (Space/Shift up/down)</div>
 <div id="near"></div><div id="mode">walking</div><div class="credit">${esc(credit)}</div>
 <script>${kit}</script>
@@ -473,6 +473,8 @@ export async function cityWalkCheck(url, { minBuildings = 20 } = {}) {
     const after = await page.evaluate(() => window.__chandraCity.state());
     const walked = Math.hypot(after.x - turned.x, after.z - turned.z);
     if (walked < 2 && !after.blocked) problems.push(`holding W for 1.5 s moved only ${walked.toFixed(2)} m and nothing blocked it`);
+    // on real ground the eye follows it: 1.7 m above the ground under the walker
+    if (typeof after.ground === 'number' && Math.abs(after.y - after.ground - 1.7) > 0.05) problems.push(`after walking the eye is ${(after.y - after.ground).toFixed(2)} m above the ground, not 1.7`);
     // a building stops you: walk at the address building from the start until something blocks
     await page.evaluate(() => window.__chandraCity.faceNearestBuilding());
     await new Promise(r => setTimeout(r, 200));
@@ -486,7 +488,7 @@ export async function cityWalkCheck(url, { minBuildings = 20 } = {}) {
     if (hit.cars && !(hit.carTravel > before.carTravel)) problems.push(`${hit.cars} cars never moved`);
     if (hit.people && !(hit.walkTravel > before.walkTravel)) problems.push(`${hit.people} people never moved`);
     for (const e of errors) problems.push(`JavaScript error: ${e}`);
-    return { ok: !problems.length, problems, triangles: before.triangles, frames: after.frames, walked: +walked.toFixed(1), wallsStopYou: walls, nearestSign: hit.nearest, cars: hit.cars, people: hit.people, carsDrove: +(hit.carTravel - before.carTravel).toFixed(0), peopleWalked: +(hit.walkTravel - before.walkTravel).toFixed(0), errors };
+    return { ok: !problems.length, problems, triangles: before.triangles, frames: after.frames, walked: +walked.toFixed(1), wallsStopYou: walls, nearestSign: hit.nearest, mountMs: before.mountMs, relief: before.relief, eyeAboveGround: typeof after.ground === 'number' ? +(after.y - after.ground).toFixed(2) : null, cars: hit.cars, people: hit.people, carsDrove: +(hit.carTravel - before.carTravel).toFixed(0), peopleWalked: +(hit.walkTravel - before.walkTravel).toFixed(0), errors };
   });
 }
 

@@ -52,39 +52,63 @@
     var t = triangulate(ring);
     for (var i = 0; i < t.length; i += 3) for (var k = 0; k < 3; k++) { var p = ring[t[i + k]]; mesh.vert(p[0], y, p[1], 0, 1, 0, p[0], p[1], col, kind, 0, 0); }
   }
-  function strip(mesh, line, w, y, col, kind) {
+  // a street-like strip laid on the ground: cut into pieces of at most 5 m so it follows the slope (G gives the ground
+  // height at x, z; y lifts it a little above the ground)
+  function strip(mesh, line, w, y, col, kind, G) {
     var u = 0;
+    G = G || function () { return 0; };
     for (var i = 1; i < line.length; i++) {
       var a = line[i - 1], b = line[i], dx = b[0] - a[0], dz = b[1] - a[1], L = Math.hypot(dx, dz) || 1, nx = -dz / L * w / 2, nz = dx / L * w / 2;
-      var P = function (x, z, uu, vv) { return [x, y, z, 0, 1, 0, uu, vv, col, kind, w, 0]; };
-      mesh.quad(P(a[0] + nx, a[1] + nz, u, 1), P(b[0] + nx, b[1] + nz, u + L, 1), P(b[0] - nx, b[1] - nz, u + L, 0), P(a[0] - nx, a[1] - nz, u, 0));
+      var pieces = Math.max(1, Math.ceil(L / 5));
+      var P = function (x, z, uu, vv) { return [x, G(x, z) + y, z, 0, 1, 0, uu, vv, col, kind, w, 0]; };
+      for (var q0 = 0; q0 < pieces; q0++) {
+        var t0 = q0 / pieces, t1 = (q0 + 1) / pieces, ax = a[0] + dx * t0, az = a[1] + dz * t0, bx = a[0] + dx * t1, bz = a[1] + dz * t1;
+        mesh.quad(P(ax + nx, az + nz, u + L * t0, 1), P(bx + nx, bz + nz, u + L * t1, 1), P(bx - nx, bz - nz, u + L * t1, 0), P(ax - nx, az - nz, u + L * t0, 0));
+      }
       u += L;
     }
     // round the joints and ends so streets meet without gaps
     for (var j = 0; j < line.length; j++) {
       var c = line[j], r = w / 2, s = 8;
       for (var q = 0; q < s; q++) {
-        var t0 = q / s * Math.PI * 2, t1 = (q + 1) / s * Math.PI * 2;
-        mesh.tri([c[0], y, c[1], 0, 1, 0, 0, 0.5, col, kind, w, 0], [c[0] + Math.cos(t0) * r, y, c[1] + Math.sin(t0) * r, 0, 1, 0, 0, 0.5, col, kind, w, 0], [c[0] + Math.cos(t1) * r, y, c[1] + Math.sin(t1) * r, 0, 1, 0, 0, 0.5, col, kind, w, 0]);
+        var a0 = q / s * Math.PI * 2, a1 = (q + 1) / s * Math.PI * 2;
+        var cx0 = c[0] + Math.cos(a0) * r, cz0 = c[1] + Math.sin(a0) * r, cx1 = c[0] + Math.cos(a1) * r, cz1 = c[1] + Math.sin(a1) * r;
+        mesh.tri([c[0], G(c[0], c[1]) + y, c[1], 0, 1, 0, 0, 0.5, col, kind, w, 0], [cx0, G(cx0, cz0) + y, cz0, 0, 1, 0, 0, 0.5, col, kind, w, 0], [cx1, G(cx1, cz1) + y, cz1, 0, 1, 0, 0, 0.5, col, kind, w, 0]);
       }
     }
   }
+  // the ground as a draped grid: heights from the city's elevation grid, parks painted into its colours
+  var PARK = [0.3, 0.47, 0.26], PAVED = [0.42, 0.42, 0.4];
+  function terrain(mesh, grid, greenAt) {
+    var n = grid.size, h = grid.h, step = (2 * grid.halfM) / (n - 1), x0 = -grid.halfM;
+    var H = function (i, j) { return h[Math.max(0, Math.min(n - 1, j)) * n + Math.max(0, Math.min(n - 1, i))]; };
+    var cache = new Array(n * n);
+    var V = function (i, j) {
+      var k = j * n + i;
+      if (cache[k]) return cache[k];
+      var x = x0 + i * step, z = x0 + j * step, nx = H(i - 1, j) - H(i + 1, j), nz = H(i, j - 1) - H(i, j + 1), ny = 2 * step, L = Math.hypot(nx, ny, nz);
+      return (cache[k] = [x, H(i, j), z, nx / L, ny / L, nz / L, x, z, greenAt && greenAt[k] ? PARK : PAVED, 0, 0, 0]);
+    };
+    for (var j = 0; j < n - 1; j++) for (var i = 0; i < n - 1; i++) mesh.quad(V(i, j), V(i + 1, j), V(i + 1, j + 1), V(i, j + 1));
+  }
   var FACADES = [[0.72, 0.69, 0.64], [0.62, 0.6, 0.58], [0.66, 0.46, 0.38], [0.78, 0.74, 0.66], [0.55, 0.57, 0.6], [0.7, 0.62, 0.52], [0.5, 0.52, 0.56], [0.82, 0.8, 0.76]];
+  // a building stands on the lowest ground under its outline (b.base): on a slope its uphill walls go into the ground
+  // instead of leaving a gap downhill; storeys are counted from that base
   function building(mesh, b, id) {
-    var r = b.ring, h = b.h, seed = hash(id);
+    var r = b.ring, h = b.h, base = b.base || 0, seed = hash(id);
     var col = b.target ? [0.74, 0.36, 0.3] : h > 40 ? [0.42 + seed * 0.12, 0.5 + seed * 0.1, 0.58 + seed * 0.08] : FACADES[Math.floor(seed * FACADES.length)];
     var u = 0, n = r.length;
     for (var i = 0; i < n; i++) {
       var a = r[i], c = r[(i + 1) % n], dx = c[0] - a[0], dz = c[1] - a[1], L = Math.hypot(dx, dz);
       if (L < 0.05) continue;
       var nx = dz / L, nz = -dx / L;   // outward for a ring with positive area() (see city-data.js)
-      var V = function (x, y, z, uu) { return [x, y, z, nx, 0, nz, uu, y, col, 1, h, seed]; };
+      var V = function (x, y, z, uu) { return [x, base + y, z, nx, 0, nz, uu, y, col, 1, h, seed]; };
       mesh.quad(V(a[0], 0, a[1], u), V(c[0], 0, c[1], u + L), V(c[0], h, c[1], u + L), V(a[0], h, a[1], u));
       u += L;
     }
     var roof = [col[0] * 0.62, col[1] * 0.62, col[2] * 0.64];
     var t = triangulate(r);
-    for (var k = 0; k < t.length; k += 3) for (var m = 0; m < 3; m++) { var p = r[t[k + m]]; mesh.vert(p[0], h, p[1], 0, 1, 0, p[0], p[1], roof, 2, h, seed); }
+    for (var k = 0; k < t.length; k += 3) for (var m = 0; m < 3; m++) { var p = r[t[k + m]]; mesh.vert(p[0], base + h, p[1], 0, 1, 0, p[0], p[1], roof, 2, h, seed); }
   }
 
   // ── shaders ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -169,7 +193,8 @@
   // sharing that end (ends snapped to 2 m: tiles cut streets at their borders), else turns back. Cars drive on the
   // right, at a speed by street type, and slow behind the car ahead in their lane. People keep to one side of a street,
   // a sidewalk's width from the kerb, and gather where the shops are.
-  function makeTraffic(R, signs, seed, start) {
+  function makeTraffic(R, signs, seed, start, G) {
+    G = G || function () { return 0; };
     var st = seed >>> 0 || 1;
     function rnd() { st = (st + 0x6d2b79f5) >>> 0; var t = st; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }
     var roads = [];
@@ -264,18 +289,19 @@
         var r = drive[a.r], p = at(r, a.s), fx = p.dx * a.dir, fz = p.dz * a.dir, off = Math.max(1.6, r.w / 4);
         var x = p.x - fz * off, z = p.z + fx * off;   // the right-hand lane: right of travel is (-fz, fx)
         if (Math.abs(x - ex) > 380 || Math.abs(z - ez) > 380) return;
-        n = box(arr, n, x, 0.2, z, fx, fz, 2.0, 0.17, 0.82, TYRE, 2);
-        n = box(arr, n, x, 0.72, z, fx, fz, 2.2, 0.36, 0.9, a.col, 9);
-        n = box(arr, n, x - fx * 0.3, 1.36, z - fz * 0.3, fx, fz, 1.15, 0.29, 0.78, GLASS, 9);
+        var gy = G(x, z);
+        n = box(arr, n, x, gy + 0.2, z, fx, fz, 2.0, 0.17, 0.82, TYRE, 2);
+        n = box(arr, n, x, gy + 0.72, z, fx, fz, 2.2, 0.36, 0.9, a.col, 9);
+        n = box(arr, n, x - fx * 0.3, gy + 1.36, z - fz * 0.3, fx, fz, 1.15, 0.29, 0.78, GLASS, 9);
       });
       people.forEach(function (a) {
         var r = walk[a.r], p = at(r, a.s), fx = p.dx * a.dir, fz = p.dz * a.dir;
         var off = r.path ? 0.6 : r.w / 2 + 1.7, nx = -p.dz * a.side * off, nz = p.dx * a.side * off;
         var x = p.x + nx, z = p.z + nz;
         if (Math.abs(x - ex) > 200 || Math.abs(z - ez) > 200) return;
-        var sw = Math.sin(a.phase) * 0.14, rx = -fz, rz = fx, bob = Math.abs(Math.cos(a.phase)) * 0.03;
-        n = box(arr, n, x + rx * 0.1 + fx * sw, 0.42, z + rz * 0.1 + fz * sw, fx, fz, 0.09, 0.42, 0.08, a.pants, 0);
-        n = box(arr, n, x - rx * 0.1 - fx * sw, 0.42, z - rz * 0.1 - fz * sw, fx, fz, 0.09, 0.42, 0.08, a.pants, 0);
+        var sw = Math.sin(a.phase) * 0.14, rx = -fz, rz = fx, bob = Math.abs(Math.cos(a.phase)) * 0.03 + G(x, z);
+        n = box(arr, n, x + rx * 0.1 + fx * sw, bob + 0.42, z + rz * 0.1 + fz * sw, fx, fz, 0.09, 0.42, 0.08, a.pants, 0);
+        n = box(arr, n, x - rx * 0.1 - fx * sw, bob + 0.42, z - rz * 0.1 - fz * sw, fx, fz, 0.09, 0.42, 0.08, a.pants, 0);
         n = box(arr, n, x, 1.17 + bob, z, fx, fz, 0.13, 0.32, 0.22, a.shirt, 0);
         n = box(arr, n, x, 1.62 + bob, z, fx, fz, 0.11, 0.12, 0.1, a.skin, 0);
       });
@@ -290,15 +316,54 @@
     window.__chandraCity = { state: function () { return Object.assign({}, state, { buildings: (spec.buildings || []).length, signs: (spec.signs || []).length }); }, press: press, setMode: function (m) { state.mode = m; if (typeof updateMode === 'function') updateMode(); } };
     if (!gl) { state.glError = 'no WebGL'; return; }
     var B = spec.buildings || [], R = spec.roads || [];
-    // flat layers (drawn first, without writing depth) and solid things (buildings, signs)
-    var flatM = new Mesh(), solidM = new Mesh();
+    // the real ground (spec.ground: heights in metres above the city's lowest point), or flat when there is none
+    var grid = spec.ground && spec.ground.h && spec.ground.size > 1 ? { size: spec.ground.size, halfM: spec.ground.halfM, h: spec.ground.h.slice() } : null;
     var ext = spec.radiusM || 600;
-    flat(flatM, [[-ext * 1.6, -ext * 1.6], [ext * 1.6, -ext * 1.6], [ext * 1.6, ext * 1.6], [-ext * 1.6, ext * 1.6]].reverse(), 0, [0.42, 0.42, 0.4], 0);
-    (spec.green || []).forEach(function (r) { flat(flatM, r, 0, [0.3, 0.47, 0.26], 5); });
-    (spec.water || []).forEach(function (r) { flat(flatM, r, 0, [0.15, 0.35, 0.45], 6); });
-    R.forEach(function (r) { if (!r.path) strip(flatM, r.line, r.w + 4.5, 0, [0.62, 0.61, 0.58], 4); });
-    R.forEach(function (r) { if (r.path) strip(flatM, r.line, r.w, 0, [0.7, 0.68, 0.62], 4); else strip(flatM, r.line, r.w, 0, [0.2, 0.2, 0.22], 3); });
-    R.forEach(function (r) { if (r.major) strip(flatM, r.line, 0.25, 0, [0.95, 0.8, 0.2], 7); });
+    function bbox(r) { var b = [Infinity, Infinity, -Infinity, -Infinity]; r.forEach(function (p) { b[0] = Math.min(b[0], p[0]); b[1] = Math.min(b[1], p[1]); b[2] = Math.max(b[2], p[0]); b[3] = Math.max(b[3], p[1]); }); return b; }
+    function G(x, z) {
+      if (!grid) return 0;
+      var n = grid.size, step = (2 * grid.halfM) / (n - 1);
+      var fx = Math.max(0, Math.min(n - 1.001, (x + grid.halfM) / step)), fz = Math.max(0, Math.min(n - 1.001, (z + grid.halfM) / step));
+      var i = Math.floor(fx), j = Math.floor(fz), u = fx - i, w = fz - j, h = grid.h;
+      return (h[j * n + i] * (1 - u) + h[j * n + i + 1] * u) * (1 - w) + (h[(j + 1) * n + i] * (1 - u) + h[(j + 1) * n + i + 1] * u) * w;
+    }
+    var mountStart = performance.now();
+    // the grid points inside an outline, by scanline (one pass per row; testing every point against a bay's thousands
+    // of vertices kept the Pike Place Market page from loading within 20 s)
+    function eachInside(ring, fn) {
+      var n = grid.size, step = (2 * grid.halfM) / (n - 1), b = bbox(ring);
+      var j0 = Math.max(0, Math.ceil((b[1] + grid.halfM) / step)), j1 = Math.min(n - 1, Math.floor((b[3] + grid.halfM) / step));
+      for (var j = j0; j <= j1; j++) {
+        var z = -grid.halfM + j * step, xs = [];
+        for (var a = 0, c = ring.length - 1; a < ring.length; c = a++) {
+          var za = ring[a][1], zc = ring[c][1];
+          if ((za > z) !== (zc > z)) xs.push(ring[a][0] + (z - za) / (zc - za) * (ring[c][0] - ring[a][0]));
+        }
+        xs.sort(function (p, q) { return p - q; });
+        for (var k = 0; k + 1 < xs.length; k += 2) {
+          var i0 = Math.max(0, Math.ceil((xs[k] + grid.halfM) / step)), i1 = Math.min(n - 1, Math.floor((xs[k + 1] + grid.halfM) / step));
+          for (var i = i0; i <= i1; i++) fn(j * n + i);
+        }
+      }
+    }
+    // water is flat: each lake or bay at the lowest ground on its shore, and the ground under it lowered below that
+    var waters = (spec.water || []).map(function (r) { var lvl = Infinity; r.forEach(function (p) { lvl = Math.min(lvl, G(p[0], p[1])); }); return { ring: r, level: isFinite(lvl) ? lvl : 0 }; });
+    var greenAt = grid ? new Uint8Array(grid.size * grid.size) : null;
+    if (grid) {
+      waters.forEach(function (wtr) { eachInside(wtr.ring, function (k) { grid.h[k] = Math.min(grid.h[k], wtr.level - 0.6); }); });
+      (spec.green || []).forEach(function (r) { eachInside(r, function (k) { greenAt[k] = 1; }); });
+    }
+    var greens = (spec.green || []).map(function (r) { return { ring: r }; });
+    B.forEach(function (b) { var lo = Infinity; b.ring.forEach(function (p) { lo = Math.min(lo, G(p[0], p[1])); }); b.base = isFinite(lo) ? lo : 0; });
+    // solid: the ground, buildings, signs (depth-tested); over: water and streets laid on the ground (drawn after it)
+    var groundM = new Mesh(), solidM = new Mesh(), overM = new Mesh();
+    flat(groundM, [[-ext * 1.6, -ext * 1.6], [ext * 1.6, -ext * 1.6], [ext * 1.6, ext * 1.6], [-ext * 1.6, ext * 1.6]].reverse(), -0.5, [0.42, 0.42, 0.4], 0);
+    if (grid) terrain(groundM, grid, greenAt);
+    else greens.forEach(function (g) { flat(overM, g.ring, 0, [0.3, 0.47, 0.26], 5); });
+    waters.forEach(function (wtr) { flat(overM, wtr.ring, wtr.level + 0.02, [0.15, 0.35, 0.45], 6); });
+    R.forEach(function (r) { if (!r.path) strip(overM, r.line, r.w + 4.5, 0.04, [0.62, 0.61, 0.58], 4, G); });
+    R.forEach(function (r) { if (r.path) strip(overM, r.line, r.w, 0.05, [0.7, 0.68, 0.62], 4, G); else strip(overM, r.line, r.w, 0.06, [0.2, 0.2, 0.22], 3, G); });
+    R.forEach(function (r) { if (r.major) strip(overM, r.line, 0.25, 0.08, [0.95, 0.8, 0.2], 7, G); });
     B.forEach(function (b, i) { building(solidM, b, i + 1); });
     // signs: a two-sided board on a post, facing the nearest street
     var signs = (spec.signs || []).slice(0, 160), atlas = signs.length ? signAtlas(signs) : null;
@@ -315,26 +380,28 @@
       // stand the sign at the kerb side of the place, a little toward the street
       var cx = s.x + fx * Math.min(6, (best ? best.d : 0) * 0.5), cz = s.z + fz * Math.min(6, (best ? best.d : 0) * 0.5);
       s.px = cx; s.pz = cz;
-      var rx = fz, rz = -fx, w = 1.9, y0 = 3.0, y1 = 3.95, uv = s._uv, col = SIGN_COL[s.cat] || [0.3, 0.3, 0.3];
+      var gy = G(cx, cz); s.py = gy;
+      var rx = fz, rz = -fx, w = 1.9, y0 = gy + 3.0, y1 = gy + 3.95, uv = s._uv, col = SIGN_COL[s.cat] || [0.3, 0.3, 0.3];
       for (var side = 0; side < 2; side++) {
         var o = side ? -0.06 : 0.06, nx = side ? -fx : fx, nz = side ? -fz : fz, sx = side ? -1 : 1;
         var P = function (dx, y, uu, vv) { return [cx + rx * dx * sx + fx * o, y, cz + rz * dx * sx + fz * o, nx, 0, nz, uu, vv, col, 8, 0, 0]; };
         solidM.quad(P(-w, y0, uv[0], uv[3]), P(w, y0, uv[2], uv[3]), P(w, y1, uv[2], uv[1]), P(-w, y1, uv[0], uv[1]));
       }
       var post = function (dx, dz2, y) { return [cx + dx, y, cz + dz2, 1, 0, 0, 0, 0, [0.15, 0.15, 0.16], 2, 0, 0]; };
-      solidM.quad(post(-0.06, 0, 0), post(0.06, 0, 0), post(0.06, 0, y0), post(-0.06, 0, y0));
+      solidM.quad(post(-0.06, 0, gy - 0.3), post(0.06, 0, gy - 0.3), post(0.06, 0, y0), post(-0.06, 0, y0));
     });
 
-    var traffic = makeTraffic(R, signs, spec.seed || 1, spec.start);
+    var traffic = makeTraffic(R, signs, spec.seed || 1, spec.start, G);
 
     var prog = gl.createProgram();
     gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VS)); gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { state.glError = gl.getProgramInfoLog(prog); return; }
     gl.useProgram(prog);
     function upload(m) { var buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(m.v), gl.STATIC_DRAW); return { buf: buf, count: m.v.length / 14 }; }
-    var flatG = upload(flatM), solidG = upload(solidM);
+    var groundG = upload(groundM), solidG = upload(solidM), overG = upload(overM);
     var dynBuf = gl.createBuffer(), dynArr = new Float32Array(traffic.maxVerts * 14);
-    state.triangles = (flatG.count + solidG.count) / 3;
+    state.mountMs = Math.round(performance.now() - mountStart);
+    state.triangles = (groundG.count + solidG.count + overG.count) / 3; state.relief = spec.ground ? spec.ground.relief || 0 : 0;
     var attrs = [['aPos', 3, 0], ['aNorm', 3, 3], ['aUv', 2, 6], ['aCol', 3, 8], ['aKind', 1, 11], ['aExtra', 2, 12]].map(function (a) { return [gl.getAttribLocation(prog, a[0]), a[1], a[2]]; });
     function bind(g) { gl.bindBuffer(gl.ARRAY_BUFFER, g.buf); attrs.forEach(function (a) { if (a[0] < 0) return; gl.enableVertexAttribArray(a[0]); gl.vertexAttribPointer(a[0], a[1], gl.FLOAT, false, 56, a[2] * 4); }); }
     var U = {}; ['uProj', 'uView', 'uEye', 'uSun', 'uSky', 'uAtlas', 'uTime'].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
@@ -357,7 +424,7 @@
     });
     function solidAt(x, z, y) {
       var list = cells[Math.floor(x / GRID) + ',' + Math.floor(z / GRID)] || [];
-      for (var i = 0; i < list.length; i++) { var b = B[list[i]]; if (y < b.h + 0.5 && inRing(x, z, b.ring)) return b; }
+      for (var i = 0; i < list.length; i++) { var b = B[list[i]]; if (y < (b.base || 0) + b.h + 0.5 && inRing(x, z, b.ring)) return b; }
       return null;
     }
 
@@ -393,7 +460,7 @@
     function press(key, ms) { held[key] = true; setTimeout(function () { held[key] = false; }, ms || 200); }
     addEventListener('keydown', function (e) {
       keys[e.code] = true;
-      if (e.code === 'KeyF') { state.mode = state.mode === 'fly' ? 'walk' : 'fly'; if (state.mode === 'walk') state.y = 1.7; updateMode(); }
+      if (e.code === 'KeyF') { state.mode = state.mode === 'fly' ? 'walk' : 'fly'; updateMode(); }
     });
     addEventListener('keyup', function (e) { keys[e.code] = false; });
     var drag = null;
@@ -429,7 +496,10 @@
         if (!solidAt(state.x + dx, state.z, state.y)) state.x += dx; else state.blocked++;
         if (!solidAt(state.x, state.z + dz, state.y)) state.z += dz; else state.blocked++;
       }
-      if (state.mode === 'fly') { if (k('Space')) state.y += 18 * dt; if (k('ShiftLeft') || k('ShiftRight')) state.y = Math.max(1.7, state.y - 18 * dt); }
+      var gnd = G(state.x, state.z);
+      if (state.mode === 'fly') { if (k('Space')) state.y += 18 * dt; if (k('ShiftLeft') || k('ShiftRight')) state.y -= 18 * dt; state.y = Math.max(gnd + 1.7, state.y); }
+      else state.y = gnd + 1.7;
+      state.ground = gnd;
       var lim = ext * 1.5; state.x = Math.max(-lim, Math.min(lim, state.x)); state.z = Math.max(-lim, Math.min(lim, state.z));
 
       var w = canvas.clientWidth, h = canvas.clientHeight;
@@ -440,9 +510,13 @@
       gl.uniformMatrix4fv(U.uView, false, lookDir([state.x, state.y, state.z], state.yaw, state.pitch));
       gl.uniform3f(U.uEye, state.x, state.y, state.z); gl.uniform1f(U.uTime, (now - t0) / 1000);
       gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
-      // flat layers in order, not writing depth, so later layers lie on earlier ones without fighting
-      gl.depthMask(false); gl.depthFunc(gl.ALWAYS); bind(flatG); gl.drawArrays(gl.TRIANGLES, 0, flatG.count);
-      gl.depthMask(true); gl.depthFunc(gl.LESS); bind(solidG); gl.drawArrays(gl.TRIANGLES, 0, solidG.count);
+      // the ground and solid things first, writing depth; then water and streets laid on them in order, tested
+      // against that depth (a hill in front hides a street behind it) but not writing it, pulled forward a little
+      gl.depthMask(true); gl.depthFunc(gl.LESS); bind(groundG); gl.drawArrays(gl.TRIANGLES, 0, groundG.count);
+      bind(solidG); gl.drawArrays(gl.TRIANGLES, 0, solidG.count);
+      gl.depthMask(false); gl.depthFunc(gl.LEQUAL); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -6);
+      bind(overG); gl.drawArrays(gl.TRIANGLES, 0, overG.count);
+      gl.disable(gl.POLYGON_OFFSET_FILL); gl.depthMask(true); gl.depthFunc(gl.LESS);
       // cars and people: moved on the CPU, rebuilt into one dynamic buffer each frame, only those near the eye
       traffic.update(dt);
       var dynCount = traffic.fill(dynArr, state.x, state.z);

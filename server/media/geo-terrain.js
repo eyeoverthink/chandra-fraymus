@@ -102,6 +102,33 @@ export async function realElevation({ centre, halfKm }, { size = 256, fetchImpl 
 }
 
 /**
+ * Street-scale elevation for a city: metres on a size×size grid spanning ±halfM around centre in local metres
+ * (x east, z south; node (i, j) at x = -halfM + i·step, z = -halfM + j·step), from terrain tiles at `zoom` (15 is
+ * about 4 m a pixel here). Same tiles and cache as realElevation. Throws when tiles cannot be had.
+ */
+export async function cityElevation({ centre, halfM }, { size = 129, zoom = 15, fetchImpl = fetch } = {}) {
+  const kx = 111320 * Math.cos(centre.lat * Math.PI / 180), kz = 110540, step = (2 * halfM) / (size - 1);
+  const latAt = j => centre.lat - (-halfM + j * step) / kz, lonAt = i => centre.lon + (-halfM + i * step) / kx;
+  const tl = tileOf(latAt(0), lonAt(0), zoom), br = tileOf(latAt(size - 1), lonAt(size - 1), zoom);
+  const tx0 = Math.floor(tl.x), tx1 = Math.floor(br.x), ty0 = Math.floor(tl.y), ty1 = Math.floor(br.y);
+  if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 16) throw new Error('the city would need more than 16 elevation tiles');
+  const tiles = new Map();
+  for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) tiles.set(`${tx},${ty}`, await tile(zoom, tx, ty, fetchImpl));
+  const at = (gx, gy) => {
+    const tx = Math.floor(gx / 256), ty = Math.floor(gy / 256), t = tiles.get(`${tx},${ty}`);
+    if (!t) return 0;
+    return t.m[Math.min(255, Math.max(0, Math.floor(gy - ty * 256))) * t.w + Math.min(255, Math.max(0, Math.floor(gx - tx * 256)))];
+  };
+  const elev = new Float32Array(size * size);
+  for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) {
+    const p = tileOf(latAt(j), lonAt(i), zoom), gx = p.x * 256 - 0.5, gy = p.y * 256 - 0.5;
+    const x0 = Math.floor(gx), y0 = Math.floor(gy), fx = gx - x0, fy = gy - y0;
+    elev[j * size + i] = (at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx) * (1 - fy) + (at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx) * fy;
+  }
+  return { elev, size, halfM, step, zoom, tiles: tiles.size };
+}
+
+/**
  * Metres → the renderer's 0–255 heights, with the sea at a known share of the map so the renderer's water line (a
  * quantile) lands exactly on the real coast. Sea floor is squeezed into the bottom band, land spread above it. Pure.
  */
