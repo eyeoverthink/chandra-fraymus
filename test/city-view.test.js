@@ -66,6 +66,29 @@ test('a city page draws in a real browser, walks along the street, and its walls
   assert.deepEqual(r.problems, [], JSON.stringify(r));
   assert.ok(r.triangles > 50);
   assert.equal(r.wallsStopYou, true);
+  assert.ok(r.cars > 0 && r.carsDrove > 0, `cars drive the streets: ${r.cars} cars, ${r.carsDrove} m`);
+  assert.ok(r.people > 0 && r.peopleWalked > 0, `people walk: ${r.people} people, ${r.peopleWalked} m`);
   const { closeBrowser } = await import('../server/media/page-builder.js');
   await closeBrowser();
+});
+
+test('a named place (no address building) starts on the sidewalk, looking down the street', () => {
+  const s = startPoint(null, [{ line: [[-50, 0], [50, 0]], w: 10, path: false }]);
+  assert.ok(Math.abs(Math.abs(s.z) - 7.5) < 0.01, `on the sidewalk: 5 m to the kerb + 2.5 m, got z ${s.z}`);
+  assert.ok(Math.abs(Math.abs(s.yaw) - Math.PI / 2) < 0.01, `looking along the street (east or west), got yaw ${s.yaw}`);
+});
+
+test('a built-up place gets the city view; sparse places, islands and imagined worlds keep the terrain world', async () => {
+  const { cityPlace, CITY_MIN_BUILDINGS } = await import('../server/media/world-builder.js');
+  const found = async name => ({ found: true, name, lat: 37.788, lon: -122.407, source: 'test map' });
+  const city = n => async () => ({ ok: true, radiusM: 600, buildings: [], signs: [], stats: { buildings: n } });
+  const dense = await cityPlace('t', 'a 3d map of Union Square, San Francisco', { findPlace: found, cityData: city(CITY_MIN_BUILDINGS + 500) });
+  assert.equal(dense.name, 'Union Square, San Francisco');
+  assert.equal(dense.city.signs[0].cat, 'address', 'the place gets its own sign where the walk starts');
+  assert.equal(await cityPlace('t', 'a 3d map of a farm in Montana', { findPlace: found, cityData: city(12) }), null, 'too few buildings: terrain');
+  let asked = false;
+  assert.equal(await cityPlace('t', 'a walkable world of the Isle of Skye', { findPlace: async () => { asked = true; return { found: true }; }, cityData: city(5000) }), null);
+  assert.equal(asked, false, 'landscape words skip the city lookup entirely');
+  assert.equal(await cityPlace('t', 'a desert planet with glass towers', { findPlace: found, cityData: city(5000) }), null);
+  assert.equal(await cityPlace('t', 'a 3d map of Nowhereville', { findPlace: async () => ({ found: false, tried: [] }), cityData: city(5000) }), null, 'a place the maps cannot find: terrain');
 });

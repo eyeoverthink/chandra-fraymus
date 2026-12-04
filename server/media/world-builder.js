@@ -36,7 +36,7 @@ import { depthToTerrain } from './picture-depth.js';
 import { pickWorker, runOnWorker } from './workers.js';
 import { placeGeographically, realElevation, heightsFromElevation, ontoLand, realElevationScale, landmarkScaleFor, colourRealGround } from './geo-terrain.js';
 import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-ground.js';
-import { findAddress, parseStreetAddress } from './map-tools.js';
+import { findAddress, findPlace, parseStreetAddress } from './map-tools.js';
 import { cityData } from './city-data.js';
 // buildings stand at their true height while the land under them is drawn EXAGGERATION times taller: true height reads
 // right to a walker in a town and does not turn a street into a canyon
@@ -442,7 +442,7 @@ html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 s
 .credit{position:fixed;right:14px;bottom:44px;font-size:10.5px;opacity:.75;max-width:520px;text-align:right;color:#1d2533}
 </style></head><body>
 <canvas id="city"></canvas><canvas id="minimap" width="220" height="220"></canvas>
-<div class="card"><h1>${esc(spec.name)}</h1><p>${esc(spec.summary)}</p><p>${s.buildings} buildings (${s.mappedHeights} at their mapped height), ${s.signs} named shops and places, ${spec.city.radiusM} m around the address. Ground is flat.</p></div>
+<div class="card"><h1>${esc(spec.name)}</h1><p>${esc(spec.summary)}</p><p>${s.buildings} buildings (${s.mappedHeights} at their mapped height), ${s.signs} named shops and places, ${spec.city.radiusM} m around it. Ground is flat.</p></div>
 <div class="help">W/S walk · A/D step · ←/→ or drag to look · Shift run · F fly (Space/Shift up/down)</div>
 <div id="near"></div><div id="mode">walking</div><div class="credit">${esc(credit)}</div>
 <script>${kit}</script>
@@ -474,17 +474,48 @@ export async function cityWalkCheck(url, { minBuildings = 20 } = {}) {
     const walked = Math.hypot(after.x - turned.x, after.z - turned.z);
     if (walked < 2 && !after.blocked) problems.push(`holding W for 1.5 s moved only ${walked.toFixed(2)} m and nothing blocked it`);
     // a building stops you: walk at the address building from the start until something blocks
-    await page.evaluate(() => { const c = window.__chandraCity; c.press('ArrowRight', 900); });
-    await new Promise(r => setTimeout(r, 1100));
+    await page.evaluate(() => window.__chandraCity.faceNearestBuilding());
+    await new Promise(r => setTimeout(r, 200));
     const b0 = (await page.evaluate(() => window.__chandraCity.state())).blocked;
     await page.evaluate(() => { window.__chandraCity.press('KeyW', 6000); window.__chandraCity.press('ShiftLeft', 6000); });
     await new Promise(r => setTimeout(r, 6300));
     const hit = await page.evaluate(() => window.__chandraCity.state());
     const walls = hit.blocked > b0;
-    if (!walls) problems.push('running at the address building for 6 s never met a wall: buildings can be walked through');
+    if (!walls) problems.push('running at the nearest building for 6 s never met a wall: buildings can be walked through');
+    // traffic: cars and people exist where there are streets, and they move
+    if (hit.cars && !(hit.carTravel > before.carTravel)) problems.push(`${hit.cars} cars never moved`);
+    if (hit.people && !(hit.walkTravel > before.walkTravel)) problems.push(`${hit.people} people never moved`);
     for (const e of errors) problems.push(`JavaScript error: ${e}`);
-    return { ok: !problems.length, problems, triangles: before.triangles, frames: after.frames, walked: +walked.toFixed(1), wallsStopYou: walls, nearestSign: hit.nearest, errors };
+    return { ok: !problems.length, problems, triangles: before.triangles, frames: after.frames, walked: +walked.toFixed(1), wallsStopYou: walls, nearestSign: hit.nearest, cars: hit.cars, people: hit.people, carsDrove: +(hit.carTravel - before.carTravel).toFixed(0), peopleWalked: +(hit.walkTravel - before.walkTravel).toFixed(0), errors };
   });
+}
+
+/** Build, check and keep a street-level city page (shared by addresses and built-up places). Throws when the check fails. */
+async function cityPageJob(id, t0, request, spec, fixes, facts, city, label) {
+  let dir = null;
+    const st = city.stats;
+    spec.city = city;
+    spec.summary = `Street level around ${label}: every building from NOMAD's offline map extruded from its real outline (${st.mappedHeights} at their mapped height, ${st.estimatedHeights} estimated from their footprint), the streets by type, parks and water, and ${st.signs} named shops and places on signs.`;
+    fixes.push(`city view: ${st.buildings} buildings (${st.mappedHeights} mapped heights, ${st.estimatedHeights} estimated), ${st.roads} street pieces, ${st.signs} signs, ${st.green} parks, ${st.water} water areas from ${st.tiles} z15 tiles of ${city.archive}`);
+    setW(id, { stage: 'building the page', spec: { name: spec.name, summary: spec.summary, landmarks: spec.landmarks, city: { stats: st, start: city.start } } });
+    const slug = slugFor(spec.name, id.slice(6));
+    dir = join(SITES_DIR, slug);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'index.html'), cityPage(spec, { credit: 'Buildings, streets and places: Protomaps © OpenStreetMap contributors (NOMAD offline map)' }), 'utf8');
+    const url = `http://127.0.0.1:${PORT}/sites/${slug}/`;
+    setW(id, { stage: 'opening it in a browser' });
+    const seen = await verifyPage(url, { motionExpected: false });
+    setW(id, { stage: 'walking the street' });
+    const walk = seen.ok ? await cityWalkCheck(url) : null;
+    const check = { inBrowser: seen.ok, problems: [...seen.problems, ...(walk?.problems || [])], colours: seen.colours, walk, view: 'city' };
+    if (!seen.ok || !walk?.ok) {
+      try { rmSync(dir, { recursive: true, force: true }); } catch (e) { console.error('[worlds] cleanup:', e.message); }
+      throw Object.assign(new Error(`the city failed its check: ${check.problems.slice(0, 3).join('; ')}`), { check });
+    }
+    if (seen.screenshot) writeFileSync(join(dir, 'preview.png'), seen.screenshot);
+    writeFileSync(join(dir, 'page.json'), JSON.stringify({ slug, title: spec.name, request, kind: 'world', view: 'city', fixes, attempts: 0, facts: { source: facts.source, why: facts.why }, checked: check, madeAt: new Date().toISOString() }, null, 2), 'utf8');
+    setW(id, { status: 'completed', stage: 'done', slug, check_result: { ...check, fixes, attempts: 0, seconds: +((now() - t0) / 1000).toFixed(1) }, completed_at: now() });
+    emit({ action: 'world_ready', id, slug, name: spec.name });
 }
 
 // ── jobs ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -620,6 +651,33 @@ async function addressWorld(id, addr) {
   return { spec, fixes, g, where, facts: { text: null, source: 'NOMAD offline map (Protomaps © OpenStreetMap contributors)', why: 'a street address: placed from the map, not described by an article' } };
 }
 
+/**
+ * A named place as a city: placed (map-tools findPlace: the map's own names, Wikipedia coordinates, towns), then read
+ * at street level. It is a city when NOMAD's map has at least CITY_MIN_BUILDINGS buildings within the city radius
+ * around it; otherwise (open country, an island, a place the maps do not cover, an imagined world) the caller builds
+ * the terrain world. Words that ask for the land itself skip this. Returns { city, spec, fixes, facts, name } or null.
+ */
+export const CITY_MIN_BUILDINGS = 150;
+export const LANDSCAPE_WORDS = /\b(landscape|terrain|island|isle|mountains?|valley|countryside|coast(?:line)?|national park|wilderness|desert|planet|fantasy|imagined|from above)\b/i;
+export async function cityPlace(id, request, deps = {}) {
+  if (LANDSCAPE_WORDS.test(request)) return null;
+  const name = placeOf(request);
+  if (name.length < 2) return null;
+  const find = deps.findPlace || findPlace, read = deps.cityData || cityData;
+  setW(id, { stage: 'looking for the place on the map' });
+  const where = await find(name).catch(e => { console.error('[worlds] city place:', e.message); return null; });
+  if (!where?.found) return null;
+  setW(id, { stage: 'reading the streets and buildings' });
+  const city = await read({ centre: { lat: where.lat, lon: where.lon } });
+  if (!city.ok || city.stats.buildings < CITY_MIN_BUILDINGS) return null;
+  // the place's own sign where the walk starts
+  city.signs.unshift({ name: String(where.name).split(',')[0].slice(0, 40), kind: 'place', cat: 'address', x: 0, z: 0 });
+  const { spec } = checkWorldSpec({ name: where.name, summary: '', landmarks: [] });
+  spec.landmarks = [];
+  const fixes = [`placed ${where.name} at ${where.lat}, ${where.lon}: ${where.source}`, `a built-up place (${city.stats.buildings} buildings within ${city.radiusM} m): the street-level city view`];
+  return { city, spec, fixes, name: where.name, facts: { text: null, source: 'NOMAD offline map (Protomaps © OpenStreetMap contributors)', why: `a built-up place, placed by ${where.source}` } };
+}
+
 /** The real ground under a placed world: elevation tiles, then NOMAD's offline map (land cover, roads, buildings). */
 async function realGroundAt(id, spec, g, fixes, positions) {
   spec.landmarks = g.landmarks;
@@ -707,36 +765,15 @@ async function runWorld(id, { request, file }) {
       // street level first: the buildings, streets and shops around the address (page-kit/city.js)
       setW(id, { stage: 'reading the streets and buildings' });
       const city = await cityData({ centre: { lat: aw.where.lat, lon: aw.where.lon }, address: addr });
-      if (city.ok) {
-        const st = city.stats;
-        spec.city = city;
-        spec.summary = `Street level around ${aw.where.name}: every building from NOMAD's offline map extruded from its real outline (${st.mappedHeights} at their mapped height, ${st.estimatedHeights} estimated from their footprint), the streets by type, parks and water, and ${st.signs} named shops and places on signs.`;
-        fixes.push(`city view: ${st.buildings} buildings (${st.mappedHeights} mapped heights, ${st.estimatedHeights} estimated), ${st.roads} street pieces, ${st.signs} signs, ${st.green} parks, ${st.water} water areas from ${st.tiles} z15 tiles of ${city.archive}`);
-        setW(id, { stage: 'building the page', spec: { name: spec.name, summary: spec.summary, landmarks: spec.landmarks, city: { stats: st, start: city.start } } });
-        const slug = slugFor(spec.name, id.slice(6));
-        dir = join(SITES_DIR, slug);
-        mkdirSync(dir, { recursive: true });
-        writeFileSync(join(dir, 'index.html'), cityPage(spec, { credit: 'Buildings, streets and places: Protomaps © OpenStreetMap contributors (NOMAD offline map)' }), 'utf8');
-        const url = `http://127.0.0.1:${PORT}/sites/${slug}/`;
-        setW(id, { stage: 'opening it in a browser' });
-        const seen = await verifyPage(url, { motionExpected: false });
-        setW(id, { stage: 'walking the street' });
-        const walk = seen.ok ? await cityWalkCheck(url) : null;
-        const check = { inBrowser: seen.ok, problems: [...seen.problems, ...(walk?.problems || [])], colours: seen.colours, walk, view: 'city' };
-        if (!seen.ok || !walk?.ok) {
-          try { rmSync(dir, { recursive: true, force: true }); } catch (e) { console.error('[worlds] cleanup:', e.message); }
-          throw Object.assign(new Error(`the city failed its check: ${check.problems.slice(0, 3).join('; ')}`), { check });
-        }
-        if (seen.screenshot) writeFileSync(join(dir, 'preview.png'), seen.screenshot);
-        writeFileSync(join(dir, 'page.json'), JSON.stringify({ slug, title: spec.name, request, kind: 'world', view: 'city', fixes, attempts: 0, facts: { source: facts.source, why: facts.why }, checked: check, madeAt: new Date().toISOString() }, null, 2), 'utf8');
-        setW(id, { status: 'completed', stage: 'done', slug, check_result: { ...check, fixes, attempts: 0, seconds: +((now() - t0) / 1000).toFixed(1) }, completed_at: now() });
-        emit({ action: 'world_ready', id, slug, name: spec.name });
-        return;
-      }
+      if (city.ok) { await cityPageJob(id, t0, request, spec, fixes, facts, city, aw.where.name); return; }
       fixes.push(`street-level view not available (${city.note}): the ground around the address instead`);
       if (aw.g) await realGroundAt(id, spec, aw.g, fixes, facts.source);
       else fixes.push('the address could not be laid out on a map grid; the ground is invented');
     } else {
+      // a built-up place ("a 3d map of downtown Oakland", "the Royal Mile, Edinburgh") gets the street-level city too;
+      // open country, an island or an imagined world keeps the terrain world below
+      const place = request && !file ? await cityPlace(id, request) : null;
+      if (place?.city) { await cityPageJob(id, t0, request, place.spec, place.fixes, place.facts, place.city, place.name); return; }
       facts = request ? await groundFacts(placeOf(request)) : { text: null, why: 'made from a picture' };
       // the whole article: landmark names are checked against it (the Cuillin is not in Skye's opening paragraphs) and its
       // real place names are handed to the writer

@@ -122,6 +122,8 @@
     '    if (fract(vUv.x/6.0) > 0.55) discard; c = vec3(0.95,0.78,0.2); light = 1.0;',
     '  } else if (k > 7.5 && k < 8.5) {',                // sign board face: the name from the atlas
     '    vec4 t = texture2D(uAtlas, vUv); c = t.rgb; light = 1.0;',
+    '  } else if (k > 8.5 && k < 9.5) {',                // car paint and glass: a little sky in it
+    '    c = mix(c, uSky, 0.1 + 0.22*max(n.y, 0.0));',
     '  } else if (k > 5.5 && k < 6.5) {',                // water
     '    c = mix(vec3(0.12,0.3,0.42), uSky, 0.18 + 0.08*sin(vPos.x*0.6 + uTime) * sin(vPos.z*0.5 - uTime*0.7)); light = 1.0;',
     '  }',
@@ -160,6 +162,126 @@
       s._uv = [x / W, y / H, (x + cw) / W, (y + ch) / H];
     });
     return cv;
+  }
+
+  // ── traffic: cars on the streets, people on the sidewalks ─────────────────────────────────────────────────────
+  // Moved on the CPU each frame along the real street lines. At a street's end an agent turns onto another street
+  // sharing that end (ends snapped to 2 m: tiles cut streets at their borders), else turns back. Cars drive on the
+  // right, at a speed by street type, and slow behind the car ahead in their lane. People keep to one side of a street,
+  // a sidewalk's width from the kerb, and gather where the shops are.
+  function makeTraffic(R, signs, seed, start) {
+    var st = seed >>> 0 || 1;
+    function rnd() { st = (st + 0x6d2b79f5) >>> 0; var t = st; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }
+    var roads = [];
+    R.forEach(function (r) {
+      var cum = [0];
+      for (var i = 1; i < r.line.length; i++) cum.push(cum[i - 1] + Math.hypot(r.line[i][0] - r.line[i - 1][0], r.line[i][1] - r.line[i - 1][1]));
+      if (cum[cum.length - 1] >= 3) roads.push({ line: r.line, cum: cum, L: cum[cum.length - 1], w: r.w, major: r.major, path: r.path });
+    });
+    var drive = roads.filter(function (r) { return !r.path && r.w >= 5; }), walk = roads;
+    function key(p) { return Math.round(p[0] / 2) + ',' + Math.round(p[1] / 2); }
+    function graph(list) {
+      var g = {};
+      list.forEach(function (r, i) { [0, 1].forEach(function (e) { var k = key(e ? r.line[r.line.length - 1] : r.line[0]); (g[k] = g[k] || []).push({ i: i, end: e }); }); });
+      return g;
+    }
+    var gD = graph(drive), gW = graph(walk);
+    function at(r, s) {
+      var i = 1; while (i < r.cum.length - 1 && r.cum[i] < s) i++;
+      var a = r.line[i - 1], b = r.line[i], seg = r.cum[i] - r.cum[i - 1] || 1, u = Math.max(0, Math.min(1, (s - r.cum[i - 1]) / seg));
+      return { x: a[0] + (b[0] - a[0]) * u, z: a[1] + (b[1] - a[1]) * u, dx: (b[0] - a[0]) / seg, dz: (b[1] - a[1]) / seg };
+    }
+    function advance(a, list, g, dist) {
+      a.s += a.dir * dist;
+      var r = list[a.r];
+      if (a.s >= 0 && a.s <= r.L) return;
+      var atEnd = a.s > r.L, node = key(atEnd ? r.line[r.line.length - 1] : r.line[0]);
+      var opts = (g[node] || []).filter(function (o) { return o.i !== a.r; });
+      if (opts.length) { var o = opts[Math.floor(rnd() * opts.length)]; a.r = o.i; a.dir = o.end === 0 ? 1 : -1; a.s = o.end === 0 ? 0 : list[o.i].L; }
+      else { a.dir = -a.dir; a.s = Math.max(0, Math.min(r.L, a.s)); }
+    }
+    // streets near where the walk starts get six times their share, so the traffic is where you are
+    var sx0 = start ? start.x : 0, sz0 = start ? start.z : 0;
+    function weight(r) { if (r.wt == null) { r.wt = r.L; for (var k = 0; k < r.line.length; k++) if (Math.hypot(r.line[k][0] - sx0, r.line[k][1] - sz0) < 250) { r.wt = r.L * 6; break; } } return r.wt; }
+    function pick(list) { var tot = 0; list.forEach(function (r) { tot += weight(r); }); var x = rnd() * tot; for (var i = 0; i < list.length; i++) { x -= weight(list[i]); if (x <= 0) return i; } return list.length - 1; }
+    var PAINT = [[0.85, 0.85, 0.86], [0.12, 0.12, 0.13], [0.55, 0.57, 0.6], [0.72, 0.12, 0.12], [0.15, 0.25, 0.5], [0.95, 0.78, 0.15], [0.3, 0.42, 0.32], [0.9, 0.9, 0.88], [0.4, 0.4, 0.42]];
+    var SHIRT = [[0.85, 0.3, 0.25], [0.2, 0.35, 0.7], [0.9, 0.9, 0.88], [0.15, 0.15, 0.17], [0.3, 0.6, 0.35], [0.95, 0.75, 0.2], [0.6, 0.35, 0.6], [0.45, 0.55, 0.65]];
+    var PANTS = [[0.15, 0.2, 0.35], [0.12, 0.12, 0.13], [0.45, 0.4, 0.32], [0.3, 0.3, 0.32]];
+    var SKIN = [[0.96, 0.8, 0.66], [0.85, 0.65, 0.48], [0.62, 0.43, 0.3], [0.42, 0.28, 0.19]];
+    var lenD = 0, lenW = 0; drive.forEach(function (r) { lenD += r.L; }); walk.forEach(function (r) { lenW += r.L; });
+    var cars = [], people = [];
+    if (drive.length) for (var c = 0, nc = Math.min(140, Math.round(lenD / 55)); c < nc; c++) {
+      var ri = pick(drive), major = drive[ri].major;
+      var base = major ? 10 + rnd() * 4 : 6 + rnd() * 3;
+      cars.push({ r: ri, s: rnd() * drive[ri].L, dir: rnd() < 0.5 ? 1 : -1, v: base, base: base, col: PAINT[Math.floor(rnd() * PAINT.length)] });
+    }
+    // people: half near a shop or place (on the street nearest it), half anywhere
+    var nearShop = [];
+    signs.forEach(function (s) {
+      var best = null;
+      walk.forEach(function (r, i) { for (var k = 0; k < r.line.length; k++) { var d = Math.hypot(r.line[k][0] - s.x, r.line[k][1] - s.z); if (d < 60 && (!best || d < best.d)) best = { i: i, s: r.cum[k], d: d }; } });
+      if (best) nearShop.push(best);
+    });
+    if (walk.length) for (var p = 0, np = Math.min(360, Math.round(lenW / 18)); p < np; p++) {
+      var spot = nearShop.length && rnd() < 0.5 ? nearShop[Math.floor(rnd() * nearShop.length)] : null;
+      var wi = spot ? spot.i : pick(walk);
+      people.push({ r: wi, s: spot ? Math.max(0, Math.min(walk[wi].L, spot.s + (rnd() - 0.5) * 30)) : rnd() * walk[wi].L, dir: rnd() < 0.5 ? 1 : -1, v: 1.05 + rnd() * 0.55,
+        side: rnd() < 0.5 ? 1 : -1, phase: rnd() * 6.28, shirt: SHIRT[Math.floor(rnd() * SHIRT.length)], pants: PANTS[Math.floor(rnd() * PANTS.length)], skin: SKIN[Math.floor(rnd() * SKIN.length)] });
+    }
+    var T = { cars: cars, people: people, carTravel: 0, walkTravel: 0, maxVerts: (cars.length * 36 + people.length * 48) * 3 + 3 };
+    T.update = function (dt) {
+      cars.forEach(function (a) {
+        var target = a.base;
+        cars.forEach(function (o) { if (o === a || o.r !== a.r || o.dir !== a.dir) return; var ahead = (o.s - a.s) * a.dir; if (ahead > 0 && ahead < 10) target = Math.min(target, Math.max(0, (ahead - 5.5) * 1.6)); });
+        a.v += (target - a.v) * Math.min(1, dt * 2.5);
+        var d = a.v * dt; T.carTravel += d; advance(a, drive, gD, d);
+      });
+      people.forEach(function (a) { var d = a.v * dt; T.walkTravel += d; a.phase += dt * a.v * 5.5; advance(a, walk, gW, d); });
+    };
+    // a box around a centre, turned to face (fx, fz)
+    var FACES = [[1, 0, 0, [[1, -1, -1], [1, -1, 1], [1, 1, 1], [1, 1, -1]]], [-1, 0, 0, [[-1, -1, -1], [-1, 1, -1], [-1, 1, 1], [-1, -1, 1]]],
+      [0, 1, 0, [[-1, 1, -1], [1, 1, -1], [1, 1, 1], [-1, 1, 1]]], [0, -1, 0, [[-1, -1, -1], [-1, -1, 1], [1, -1, 1], [1, -1, -1]]],
+      [0, 0, 1, [[-1, -1, 1], [-1, 1, 1], [1, 1, 1], [1, -1, 1]]], [0, 0, -1, [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1]]]];
+    function box(arr, n, cx, cy, cz, fx, fz, hl, hh, hw, col, kind) {
+      var rx = -fz, rz = fx;
+      for (var f = 0; f < 6; f++) {
+        var F = FACES[f], nx = F[0] * fx + F[2] * rx, ny = F[1], nz = F[0] * fz + F[2] * rz, q = F[3];
+        var order = [0, 1, 2, 0, 2, 3];
+        for (var k = 0; k < 6; k++) {
+          var c = q[order[k]], o = n * 14;
+          arr[o] = cx + fx * hl * c[0] + rx * hw * c[2]; arr[o + 1] = cy + hh * c[1]; arr[o + 2] = cz + fz * hl * c[0] + rz * hw * c[2];
+          arr[o + 3] = nx; arr[o + 4] = ny; arr[o + 5] = nz; arr[o + 6] = 0; arr[o + 7] = 0;
+          arr[o + 8] = col[0]; arr[o + 9] = col[1]; arr[o + 10] = col[2]; arr[o + 11] = kind; arr[o + 12] = 0; arr[o + 13] = 0;
+          n++;
+        }
+      }
+      return n;
+    }
+    var GLASS = [0.1, 0.13, 0.17], TYRE = [0.06, 0.06, 0.07];
+    T.fill = function (arr, ex, ez) {
+      var n = 0;
+      cars.forEach(function (a) {
+        var r = drive[a.r], p = at(r, a.s), fx = p.dx * a.dir, fz = p.dz * a.dir, off = Math.max(1.6, r.w / 4);
+        var x = p.x - fz * off, z = p.z + fx * off;   // the right-hand lane: right of travel is (-fz, fx)
+        if (Math.abs(x - ex) > 380 || Math.abs(z - ez) > 380) return;
+        n = box(arr, n, x, 0.2, z, fx, fz, 2.0, 0.17, 0.82, TYRE, 2);
+        n = box(arr, n, x, 0.72, z, fx, fz, 2.2, 0.36, 0.9, a.col, 9);
+        n = box(arr, n, x - fx * 0.3, 1.36, z - fz * 0.3, fx, fz, 1.15, 0.29, 0.78, GLASS, 9);
+      });
+      people.forEach(function (a) {
+        var r = walk[a.r], p = at(r, a.s), fx = p.dx * a.dir, fz = p.dz * a.dir;
+        var off = r.path ? 0.6 : r.w / 2 + 1.7, nx = -p.dz * a.side * off, nz = p.dx * a.side * off;
+        var x = p.x + nx, z = p.z + nz;
+        if (Math.abs(x - ex) > 200 || Math.abs(z - ez) > 200) return;
+        var sw = Math.sin(a.phase) * 0.14, rx = -fz, rz = fx, bob = Math.abs(Math.cos(a.phase)) * 0.03;
+        n = box(arr, n, x + rx * 0.1 + fx * sw, 0.42, z + rz * 0.1 + fz * sw, fx, fz, 0.09, 0.42, 0.08, a.pants, 0);
+        n = box(arr, n, x - rx * 0.1 - fx * sw, 0.42, z - rz * 0.1 - fz * sw, fx, fz, 0.09, 0.42, 0.08, a.pants, 0);
+        n = box(arr, n, x, 1.17 + bob, z, fx, fz, 0.13, 0.32, 0.22, a.shirt, 0);
+        n = box(arr, n, x, 1.62 + bob, z, fx, fz, 0.11, 0.12, 0.1, a.skin, 0);
+      });
+      return n;
+    };
+    return T;
   }
 
   function mount(canvas, spec) {
@@ -203,12 +325,15 @@
       solidM.quad(post(-0.06, 0, 0), post(0.06, 0, 0), post(0.06, 0, y0), post(-0.06, 0, y0));
     });
 
+    var traffic = makeTraffic(R, signs, spec.seed || 1, spec.start);
+
     var prog = gl.createProgram();
     gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VS)); gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { state.glError = gl.getProgramInfoLog(prog); return; }
     gl.useProgram(prog);
     function upload(m) { var buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(m.v), gl.STATIC_DRAW); return { buf: buf, count: m.v.length / 14 }; }
     var flatG = upload(flatM), solidG = upload(solidM);
+    var dynBuf = gl.createBuffer(), dynArr = new Float32Array(traffic.maxVerts * 14);
     state.triangles = (flatG.count + solidG.count) / 3;
     var attrs = [['aPos', 3, 0], ['aNorm', 3, 3], ['aUv', 2, 6], ['aCol', 3, 8], ['aKind', 1, 11], ['aExtra', 2, 12]].map(function (a) { return [gl.getAttribLocation(prog, a[0]), a[1], a[2]]; });
     function bind(g) { gl.bindBuffer(gl.ARRAY_BUFFER, g.buf); attrs.forEach(function (a) { if (a[0] < 0) return; gl.enableVertexAttribArray(a[0]); gl.vertexAttribPointer(a[0], a[1], gl.FLOAT, false, 56, a[2] * 4); }); }
@@ -236,6 +361,13 @@
       return null;
     }
 
+    // for checks: turn toward the nearest building (its centroid)
+    window.__chandraCity.faceNearestBuilding = function () {
+      var best = null;
+      B.forEach(function (b) { var cx = 0, cz = 0; b.ring.forEach(function (p) { cx += p[0]; cz += p[1]; }); cx /= b.ring.length; cz /= b.ring.length; var d = Math.hypot(cx - state.x, cz - state.z); if (!best || d < best.d) best = { cx: cx, cz: cz, d: d }; });
+      if (best) { state.yaw = Math.atan2(best.cx - state.x, -(best.cz - state.z)); state.pitch = 0; }
+      return best ? +best.d.toFixed(1) : null;
+    };
     var st = spec.start || { x: 0, z: 20, yaw: 0 };
     state.x = st.x; state.z = st.z; state.yaw = st.yaw;
     if (solidAt(state.x, state.z, 1.7)) { state.z += 8; }
@@ -299,6 +431,12 @@
       // flat layers in order, not writing depth, so later layers lie on earlier ones without fighting
       gl.depthMask(false); gl.depthFunc(gl.ALWAYS); bind(flatG); gl.drawArrays(gl.TRIANGLES, 0, flatG.count);
       gl.depthMask(true); gl.depthFunc(gl.LESS); bind(solidG); gl.drawArrays(gl.TRIANGLES, 0, solidG.count);
+      // cars and people: moved on the CPU, rebuilt into one dynamic buffer each frame, only those near the eye
+      traffic.update(dt);
+      var dynCount = traffic.fill(dynArr, state.x, state.z);
+      gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf); gl.bufferData(gl.ARRAY_BUFFER, dynArr.subarray(0, dynCount * 14), gl.DYNAMIC_DRAW);
+      bind({ buf: dynBuf }); if (dynCount) gl.drawArrays(gl.TRIANGLES, 0, dynCount);
+      state.cars = traffic.cars.length; state.people = traffic.people.length; state.carTravel = traffic.carTravel; state.walkTravel = traffic.walkTravel; state.drawnTraffic = dynCount / 3;
       var err = gl.getError(); if (err) state.glError = 'GL error ' + err;
       state.frames++;
 

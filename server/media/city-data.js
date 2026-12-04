@@ -213,10 +213,16 @@ export function startPoint(target, roads) {
       const [ax, az] = r.line[i - 1], [bx, bz] = r.line[i], dx = bx - ax, dz = bz - az, L2 = dx * dx + dz * dz || 1;
       const u = Math.max(0, Math.min(1, ((c[0] - ax) * dx + (c[1] - az) * dz) / L2)), px = ax + u * dx, pz = az + u * dz;
       const d = Math.hypot(px - c[0], pz - c[1]);
-      if (!best || d < best.d) best = { x: px, z: pz, d };
+      if (!best || d < best.d) best = { x: px, z: pz, d, dx, dz, w: r.w };
     }
   }
   if (!best || best.d > 150) best = { x: c[0], z: c[1] + 30, d: 30 };
+  // no building to face (a named place, not an address): look down the street
+  if (!target && best.dx != null) {
+    // on the right-hand sidewalk, not in the traffic lane
+    const L = Math.hypot(best.dx, best.dz) || 1, off = (best.w || 8) / 2 + 2.5;
+    return { x: round(best.x - best.dz / L * off), z: round(best.z + best.dx / L * off), yaw: +Math.atan2(best.dx, -best.dz).toFixed(3) };
+  }
   // back off the kerb a little toward the far side of the street, and face the building
   const yaw = Math.atan2(c[0] - best.x, -(c[1] - best.z));
   return { x: round(best.x), z: round(best.z), yaw: +yaw.toFixed(3) };
