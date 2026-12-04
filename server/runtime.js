@@ -516,8 +516,8 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installStudioRoutes(app);
   installMakeRoutes(app);
   installMakeChainRoutes(app);     // make chains: several makers in a row, each handed the last one's text and file
+  installTakeRoutes(app);          // camera takes in a city: replayed as colour, clay and depth reference videos (take-render.js); before worlds: /api/worlds/:id would swallow /api/worlds/takes
   installWorldRoutes(app);         // walkable worlds: a place or a picture as a page you can walk through (world-builder.js)
-  installTakeRoutes(app);          // camera takes in a city: replayed as colour, clay and depth reference videos (take-render.js)
   installGameRoutes(app);          // platform games: words or a picture as a winnable, played-through game page (game-builder.js)
   installMusicRoutes(app);         // music: words become a song or an instrumental on our own card, measured and mastered (music.js)
   installMapToolRoutes(app); // offline place lookup and area descriptions from NOMAD's maps (map-tools.js)
