@@ -74,7 +74,7 @@ export function heightOf(value, max) {
 }
 
 /** The city spec the city renderer takes: buildings, streets, parks, signs, a start point and stats. */
-export function machineLayout(facts) {
+export function machineLayout(facts, { townCount = 0 } = {}) {
   const { cols, district: D, street: S, plot: P, gap: G } = LAYOUT;
   const rows = Math.ceil(facts.districts.length / cols);
   const W = cols * D + (cols + 1) * S, H = rows * D + (rows + 1) * S;
@@ -102,8 +102,17 @@ export function machineLayout(facts) {
   });
   // start on the first avenue, facing the side of the first district's busiest building (plot 0, the corner plot)
   const start = { x: +(ox + S / 2).toFixed(1), z: +(oz + S + G + P / 2).toFixed(1), yaw: +(Math.PI / 2).toFixed(4) };
+  // the Town's streets, for room to grow (its structures arrive live through machine.js)
+  let reach = Math.max(W, H) / 2;
+  if (townCount > 0) {
+    // the same origin the structures use (townOrigin), so streets and plots always line up
+    const rows = townRows(townCount), o = townOrigin();
+    const tr = townRoads(rows, o); roads.push(...tr);
+    for (const r of tr) for (const [x, z] of r.line) reach = Math.max(reach, Math.abs(x) + 20, Math.abs(z) + 20);
+    signs.push({ name: 'The Town: every saved thing', kind: 'district', cat: 'stay', x: +(ox + 4).toFixed(1), z: +(o.top + 10).toFixed(1) });
+  }
   return {
-    radiusM: Math.ceil(Math.max(W, H) / 2), buildings, roads, green, water: [], signs, start,
+    radiusM: Math.ceil(reach), buildings, roads, green, water: [], signs, start,
     stats: { buildings: buildings.length, mappedHeights: buildings.length, estimatedHeights: 0, signs: signs.length, roads: roads.length, green: green.length, water: 0, tiles: 0 },
   };
 }
@@ -162,4 +171,103 @@ export function machineActive(at = now()) {
 
 const js = v => JSON.stringify(v).replace(/</g, '\\u003c');
 /** The live script beside the machine city: the sky, and (when given) the beacons. */
-export const machineScript = (value, active = null) => `window.__chandraWeather && window.__chandraWeather(${js(value)});` + (active ? `\nwindow.__chandraMachine && window.__chandraMachine(${js({ active })});` : '');
+export const machineScript = (value, active = null, town = null) => `window.__chandraWeather && window.__chandraWeather(${js(value)});` + (active ? `\nwindow.__chandraMachine && window.__chandraMachine(${js({ active })});` : '') + (town ? `\nwindow.__chandraTown && window.__chandraTown(${js({ items: town })});` : '');
+export const itemScript = value => `window.__chandraOpenText && window.__chandraOpenText(${js(value)});`;
+
+// ── the Town: every saved thing is a structure (2026-12-04, Vaughn: "every time a file, dream, media, data is saved, it
+//    should occupy a new business, home, structure … functional in that space") ───────────────────────────────────────
+// Plots are handed out in the order things were saved, so a structure never moves when something new arrives; the
+// page adds new ones live (machine.js, every minute). Walk up to one and press Enter: a cinema plays its film, a record
+// shop its song, a gallery shows its picture, a storefront opens its site, a home reads its dream, an office its text.
+// The narrator's ~1,000 voice clips are ONE radio station (it plays the latest), not a thousand homes.
+export const TOWN = Object.freeze({ plot: 16, gap: 4, side: 4, street: 12, blocksPerRow: 10, maxShown: 1600 });
+
+export const TOWN_KINDS = Object.freeze({
+  radio:   { label: 'Radio station', h: 34, col: [0.85, 0.28, 0.3], verb: 'listen' },
+  video:   { label: 'Cinema',        h: 16, col: [0.55, 0.25, 0.55], verb: 'watch' },
+  song:    { label: 'Record shop',   h: 9,  col: [0.95, 0.55, 0.2], verb: 'play' },
+  image:   { label: 'Gallery',       h: 11, col: [0.9, 0.88, 0.8], verb: 'look' },
+  site:    { label: 'Storefront',    h: 13, col: [0.2, 0.55, 0.85], verb: 'open' },
+  report:  { label: 'Office',        h: 22, col: [0.45, 0.5, 0.55], verb: 'read' },
+  wiki:    { label: 'Library',       h: 18, col: [0.6, 0.5, 0.35], verb: 'read' },
+  draft:   { label: 'Office',        h: 20, col: [0.5, 0.52, 0.6], verb: 'read' },
+  client:  { label: 'Workshop',      h: 8,  col: [0.4, 0.45, 0.3], verb: 'read' },
+  dream:   { label: 'Home',          h: 6,  col: [0.86, 0.76, 0.6], verb: 'read', home: true },
+  upload:  { label: 'Warehouse',     h: 10, col: [0.5, 0.42, 0.36], verb: 'see' },
+});
+
+/** Where plot i of the Town is: blocks of 4×4 plots, six blocks a row, rows going south from `top`. Pure. */
+export function townPlot(i, { left, top }) {
+  const { plot: P, gap: G, side: N, street: S, blocksPerRow: BR } = TOWN;
+  const block = Math.floor(i / (N * N)), k = i % (N * N), bs = N * P + (N + 1) * G;
+  const bx = left + S + (block % BR) * (bs + S), bz = top + S + Math.floor(block / BR) * (bs + S);
+  const x = bx + G + (k % N) * (P + G), z = bz + G + Math.floor(k / N) * (P + G);
+  return { x, z, w: P, d: P };
+}
+/** The Town's streets for `rows` rows of blocks, between and around the blocks. Pure. */
+export function townRoads(rows, { left, top }) {
+  const { plot: P, gap: G, side: N, street: S, blocksPerRow: BR } = TOWN;
+  const bs = N * P + (N + 1) * G, W = BR * bs + (BR + 1) * S, H = rows * bs + (rows + 1) * S, out = [];
+  for (let c = 0; c <= BR; c++) { const x = left + c * (bs + S) + S / 2; out.push({ line: [[x, top], [x, top + H]], w: S - 2, major: false, path: false, name: `Town Avenue ${c + 1}` }); }
+  for (let r = 0; r <= rows; r++) { const z = top + r * (bs + S) + S / 2; out.push({ line: [[left, z], [left + W, z]], w: S - 2, major: r === 0, path: false, name: `Town Street ${r + 1}` }); }
+  return out;
+}
+/** Where the Town starts: just south of the districts, sharing their west edge. Pure. */
+export function townOrigin() {
+  const { cols, district: D, street: S } = LAYOUT, rows = 2;
+  const W = cols * D + (cols + 1) * S, H = rows * D + (rows + 1) * S;
+  return { left: -W / 2, top: -H / 2 + H - TOWN.street / 2 };
+}
+
+const hashOf = s => { let h = 2166136261; for (const ch of String(s)) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; } return h / 2 ** 32; };
+const short = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
+
+/** One structure from one saved thing. Pure (open is what the page does when you press Enter there). */
+export function townStructure(item, index, origin = townOrigin()) {
+  const t = TOWN_KINDS[item.type] || TOWN_KINDS.upload, p = townPlot(index, origin), r = hashOf(item.key);
+  const shade = 0.88 + 0.24 * r;
+  return { id: item.key, type: item.type, x: p.x, z: p.z, w: p.w, d: p.d, h: +(t.h * (t.home ? 1 : 0.8 + 0.5 * r) + (item.boost || 0)).toFixed(1),
+    col: t.col.map(c => +Math.min(1, c * shade).toFixed(3)), home: !!t.home, label: `${t.label}: ${short(item.title, 60)}`, verb: t.verb, at: item.at, open: item.open };
+}
+
+let townCache = { at: 0, value: null };
+/** Every saved thing, oldest first, as {key, type, title, at, open}. Cached 60 s. */
+export async function townItems({ fresh = false } = {}) {
+  if (!fresh && townCache.value && now() - townCache.at < 60_000) return townCache.value;
+  const { listArtifacts } = await import('../hermes/free-tools.js');
+  const items = [];
+  const media = (kind, id) => `/api/hermes/artifacts/media?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`;
+  let narration = { n: 0, latest: null };
+  for (const kind of ['site', 'wiki', 'client', 'report', 'draft', 'image', 'video', 'audio']) {
+    const list = safe(() => listArtifacts({ kind, limit: 5000 }).artifacts, []);
+    for (const a of list) {
+      if (kind === 'audio' && !a.music) { narration.n++; if (!narration.latest || a.at > narration.latest.at) narration.latest = a; continue; }
+      const type = kind === 'audio' ? 'song' : kind;
+      const open = kind === 'site' ? { type: 'link', src: `/sites/${encodeURIComponent(a.id)}/` }
+        : ['image', 'video', 'audio'].includes(kind) ? { type: kind === 'audio' ? 'audio' : kind, src: a.media || media(kind, a.id) }
+        : { type: 'script', src: `item.js?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(a.id)}` };
+      items.push({ key: `${kind}:${a.id}`, type, title: a.title || a.id, at: Number(a.at) || 0, open });
+    }
+  }
+  if (has('agent_memories')) for (const r of safe(() => db.prepare("SELECT id, value, created_at FROM agent_memories WHERE category = 'dream' ORDER BY id").all(), []))
+    items.push({ key: `dream:${r.id}`, type: 'dream', title: short(r.value, 80), at: r.created_at, open: { type: 'text', title: 'A dream', text: String(r.value).slice(0, 2000) } });
+  if (has('fraymus_os_attachments')) for (const r of safe(() => db.prepare('SELECT id, name, kind, bytes, shelf_file, created_at FROM fraymus_os_attachments ORDER BY created_at').all(), []))
+    items.push({ key: `upload:${r.id}`, type: 'upload', title: r.name, at: r.created_at,
+      open: r.shelf_file && r.kind === 'image' ? { type: 'image', src: media('image', r.shelf_file) } : r.shelf_file && r.kind === 'video' ? { type: 'video', src: media('video', r.shelf_file) }
+        : { type: 'text', title: r.name, text: `${r.name}\n${r.kind}, ${Math.round((r.bytes || 0) / 1024)} KB, uploaded ${new Date(r.created_at).toISOString().slice(0, 16).replace('T', ' ')}` } });
+  items.sort((p, q) => p.at - q.at || (p.key < q.key ? -1 : 1));
+  // the radio station takes plot 0 for good; it plays the narrator's latest clip and grows with how many there are
+  const radio = { key: 'radio:narrator', type: 'radio', title: `the narrator (${narration.n} clips)`, at: 0, boost: Math.min(40, Math.log10(1 + narration.n) * 10),
+    open: narration.latest ? { type: 'audio', src: narration.latest.media || media('audio', narration.latest.id), title: narration.latest.title } : { type: 'text', title: 'Radio station', text: 'Nothing on air yet.' } };
+  const value = [radio, ...items];
+  townCache = { at: now(), value };
+  return value;
+}
+
+/** The structures the page draws (the newest TOWN.maxShown, each on the plot its save order gives it). */
+export async function townStructures(opts) {
+  const items = await townItems(opts), origin = townOrigin();
+  const all = items.map((it, i) => townStructure(it, i, origin));
+  return all.length > TOWN.maxShown ? [all[0], ...all.slice(-(TOWN.maxShown - 1))] : all;
+}
+export const townRows = n => Math.max(2, Math.ceil(n / (TOWN.side * TOWN.side * TOWN.blocksPerRow)));

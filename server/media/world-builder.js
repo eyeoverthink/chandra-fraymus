@@ -39,7 +39,8 @@ import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-
 import { findAddress, findPlace, parseStreetAddress } from './map-tools.js';
 import { cityData } from './city-data.js';
 import { tuneForCity } from './traffic-tuner-service.js';
-import { machineFacts, machineLayout, machineWeather, machineScript, machineActive } from './machine-city.js';
+import { machineFacts, machineLayout, machineWeather, machineScript, machineActive, townStructures, itemScript } from './machine-city.js';
+import { readArtifact } from '../hermes/free-tools.js';
 // buildings stand at their true height while the land under them is drawn EXAGGERATION times taller: true height reads
 // right to a walker in a town and does not turn a street into a canyon
 const BUILDING_SCALE = 1 / 3;   // the renderer draws all relief at geo-terrain EXAGGERATION (3×); a building is shown at its true height
@@ -424,7 +425,7 @@ export async function walkCheck(url, { landmarks = 0 } = {}) {
 // ── a street address as a city you walk through (page-kit/city.js) ───────────────────────────────────
 
 const CITY_KIT = join(dirname(fileURLToPath(import.meta.url)), 'page-kit', 'city.js');
-export function cityPage(spec, { credit = '', live = 'weather.js', liveEveryMs = 600000, signals = true, beacons = false, card = null } = {}) {
+export function cityPage(spec, { credit = '', live = 'weather.js', liveEveryMs = 600000, signals = true, beacons = false, town = false, card = null } = {}) {
   const kit = readFileSync(CITY_KIT, 'utf8');
   if (/<\/script/i.test(kit)) throw new Error('city.js must not contain a closing script tag');
   const data = JSON.stringify(spec.city).replace(/</g, '\\u003c');
@@ -453,7 +454,7 @@ html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 s
 <script>${kit}</script>
 <script>ChandraCity.mount(document.getElementById('city'), ${data});
 // live weather: weather.js beside this page, re-read every 10 minutes (the page may load scripts from its own address)
-window.__chandraWeather = function (w) { ChandraCity.setWeather(w); };${beacons ? '\nwindow.__chandraMachine = function (m) { ChandraCity.setBeacons(m); };' : ''}
+window.__chandraWeather = function (w) { ChandraCity.setWeather(w); };${beacons ? '\nwindow.__chandraMachine = function (m) { ChandraCity.setBeacons(m); };' : ''}${town ? '\nwindow.__chandraTown = function (t) { ChandraCity.setStructures(t); };' : ''}
 (function load() { var s = document.createElement('script'); s.src = '${live}?t=' + Date.now(); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(load, ${Number(liveEveryMs) || 600000}); })();
 ${signals ? `// traffic lights: the plan Chandra tuned for this place in the simulator (signals.js), when one was kept
 window.__chandraSignals = function (p) { ChandraCity.setSignals(p); };
@@ -525,14 +526,16 @@ export const MACHINE_SLUG = 'chandra-machine-city';
 async function machineCityJob(id, t0) {
   setW(id, { stage: 'reading Chandra\'s own tables' });
   const facts = machineFacts();
-  const city = machineLayout(facts);
+  // the Town's streets are laid for half again as many saved things as there are now; new ones arrive live
+  const townNow = (await townStructures({ fresh: true })).length;
+  const city = machineLayout(facts, { townCount: Math.ceil(townNow * 1.5) + 32 });
   const counts = facts.districts.map(d => `${d.name} ${d.items.length}`).join(', ');
   const spec = { name: 'Chandra — the machine city', summary: `Chandra drawn as a city from its own tables: each district is a subsystem (${counts}), each building one real thing in it, as tall as its measured activity; signs give the number. The sky is the system's health, re-read every minute.`, landmarks: [], city };
   setW(id, { stage: 'building the page', spec: { name: spec.name, summary: spec.summary, landmarks: [], city: { stats: city.stats, start: city.start } } });
   const dir = join(SITES_DIR, MACHINE_SLUG);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'index.html'), cityPage(spec, { credit: 'Built from Chandra\'s own database: every building is a row that exists.', live: 'machine.js', liveEveryMs: 60000, signals: false, beacons: true,
-    card: `${city.buildings.length} buildings, one per real thing, as tall as its measured activity. A beacon on a roof means it is working right now (amber: an agent running, red: waiting for your approval, blue: a model answering, pink: rendering, green: thinking, white: a receipt signed). The sky is the system's health.` }), 'utf8');
+  writeFileSync(join(dir, 'index.html'), cityPage(spec, { credit: 'Built from Chandra\'s own database: every building is a row that exists.', live: 'machine.js', liveEveryMs: 60000, signals: false, beacons: true, town: true,
+    card: `${city.buildings.length} buildings, one per real thing, as tall as its measured activity. A beacon on a roof means it is working right now (amber: an agent running, red: waiting for your approval, blue: a model answering, pink: rendering, green: thinking, white: a receipt signed). The sky is the system's health. South of the districts is the Town: every film, song, picture, site, report and dream Chandra has saved is a building there — walk up to one and press Enter.` }), 'utf8');
   writeFileSync(join(dir, 'machine.json'), JSON.stringify({ machine: true, builtAt: new Date().toISOString() }), 'utf8');
   const url = `http://127.0.0.1:${PORT}/sites/${MACHINE_SLUG}/`;
   setW(id, { stage: 'opening it in a browser' });
@@ -549,11 +552,22 @@ async function machineCityJob(id, t0) {
 
 /** Live sky for the machine city: machine.js beside the page. */
 export function installMachineCityRoutes(app) {
-  app.get('/sites/:slug/machine.js', (req, res, next) => {
+  const js = res => { res.setHeader('Content-Type', 'application/javascript; charset=utf-8'); res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Content-Type-Options', 'nosniff'); };
+  app.get('/sites/:slug/machine.js', async (req, res, next) => {
     try {
-      res.setHeader('Content-Type', 'application/javascript; charset=utf-8'); res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Content-Type-Options', 'nosniff');
+      js(res);
       if (req.params.slug !== MACHINE_SLUG) return res.send(machineScript({ available: false, reason: 'not the machine city' }));
-      res.send(machineScript(machineWeather(machineFacts().health), machineActive()));
+      res.send(machineScript(machineWeather(machineFacts().health), machineActive(), await townStructures()));
+    } catch (e) { next(e); }
+  });
+  // the text behind an office, library or workshop in the Town (pages cannot fetch; they load a script)
+  app.get('/sites/:slug/item.js', (req, res, next) => {
+    try {
+      js(res);
+      const kind = String(req.query.kind || ''), id = String(req.query.id || '');
+      if (req.params.slug !== MACHINE_SLUG || !['wiki', 'report', 'draft', 'client'].includes(kind)) return res.send(itemScript({ text: 'Nothing to show here.' }));
+      let r = null; try { r = readArtifact(kind, id); } catch (e) { r = null; }
+      res.send(itemScript(r ? { title: r.title, text: String(r.text || '').slice(0, 60000) } : { text: 'This one is gone from the shelf.' }));
     } catch (e) { next(e); }
   });
 }

@@ -96,7 +96,7 @@
   // instead of leaving a gap downhill; storeys are counted from that base
   function building(mesh, b, id) {
     var r = b.ring, h = b.h, base = b.base || 0, seed = hash(id);
-    var col = b.target ? [0.74, 0.36, 0.3] : h > 40 ? [0.42 + seed * 0.12, 0.5 + seed * 0.1, 0.58 + seed * 0.08] : FACADES[Math.floor(seed * FACADES.length)];
+    var col = b.col ? b.col : b.target ? [0.74, 0.36, 0.3] : h > 40 ? [0.42 + seed * 0.12, 0.5 + seed * 0.1, 0.58 + seed * 0.08] : FACADES[Math.floor(seed * FACADES.length)];
     var u = 0, n = r.length;
     for (var i = 0; i < n; i++) {
       var a = r[i], c = r[(i + 1) % n], dx = c[0] - a[0], dz = c[1] - a[1], L = Math.hypot(dx, dz);
@@ -522,6 +522,9 @@
   }
   var pendingWeather = null, applyWeather = null, pendingSignals = null, applySignals = null;
   function setSignals(p) { if (applySignals) applySignals(p); else pendingSignals = p; }
+  // structures: buildings added while the page is open, that open something ({items: [{id, x, z, w, d, h, col, label, verb, open}]})
+  var pendingStructures = null, applyStructures = null;
+  function setStructures(p) { if (applyStructures) applyStructures(p); else pendingStructures = p; }
   // beacons: a pulsing column of light on each named building that is busy right now ({active: [{name, color?}]})
   var pendingBeacons = null, applyBeacons = null;
   function setBeacons(p) { if (applyBeacons) applyBeacons(p); else pendingBeacons = p; }
@@ -751,8 +754,78 @@
         var b = B[list[i]], top = (b.base || 0) + b.h;
         if ((state.mode === 'walk' ? top > gnd + 0.3 : y < top + 0.5) && inRing(x, z, b.ring)) return b;
       }
+      var tl = townCells[Math.floor(x / GRID) + ',' + Math.floor(z / GRID)] || [];
+      for (var t = 0; t < tl.length; t++) {
+        var q = town[tl[t]], qtop = (q.base || 0) + q.h;
+        if ((state.mode === 'walk' ? qtop > gnd + 0.3 : y < qtop + 0.5) && x >= q.x && x <= q.x + q.w && z >= q.z && z <= q.z + q.d) return q;
+      }
       return null;
     }
+
+    // ── structures added live (setStructures): their own mesh, rebuilt when the list changes; Enter opens the nearest ──
+    var town = [], townCells = {}, townG = null, townKey = '';
+    applyStructures = function (p) {
+      var items = (p && p.items) || [];
+      var key = items.length + ':' + (items.length ? items[items.length - 1].id : '');
+      state.structures = items.length;
+      if (key === townKey) return;
+      townKey = key; town = []; townCells = {};
+      var m = new Mesh();
+      items.forEach(function (it, i) {
+        var ring = [[it.x, it.z], [it.x + it.w, it.z], [it.x + it.w, it.z + it.d], [it.x, it.z + it.d]];
+        var lo = Infinity; ring.forEach(function (q) { lo = Math.min(lo, G(q[0], q[1])); });
+        var b = { ring: ring, h: it.h, col: it.col, base: isFinite(lo) ? lo : 0 };
+        building(m, b, 'town:' + it.id);
+        town.push({ id: it.id, x: it.x, z: it.z, w: it.w, d: it.d, h: it.h, base: b.base, label: it.label, verb: it.verb || 'open', open: it.open, type: it.type });
+        for (var gx = Math.floor(it.x / GRID); gx <= Math.floor((it.x + it.w) / GRID); gx++) for (var gz = Math.floor(it.z / GRID); gz <= Math.floor((it.z + it.d) / GRID); gz++) (townCells[gx + ',' + gz] = townCells[gx + ',' + gz] || []).push(i);
+      });
+      if (townG) gl.deleteBuffer(townG.buf);
+      townG = m.v.length ? upload(m) : null;
+    };
+    state.structures = 0;
+    if (pendingStructures) { applyStructures(pendingStructures); pendingStructures = null; }
+    function nearestStructure(maxD) {
+      var best = null;
+      town.forEach(function (q) {
+        var dx = Math.max(q.x - state.x, 0, state.x - (q.x + q.w)), dz = Math.max(q.z - state.z, 0, state.z - (q.z + q.d)), d = Math.hypot(dx, dz);
+        if (d <= maxD && (!best || d < best.d)) best = { q: q, d: d };
+      });
+      return best;
+    }
+    // the open panel: a film plays, a song plays, a picture shows, a site opens in a new tab, text is read
+    var panel = null;
+    function closePanel() { if (panel) { panel.remove(); panel = null; state.opened = null; } }
+    function openStructure(q) {
+      closePanel();
+      var o = q.open || {};
+      if (o.type === 'link') { window.open(o.src, '_blank', 'noopener'); state.opened = { id: q.id, type: 'link' }; return; }
+      panel = document.createElement('div');
+      panel.setAttribute('style', 'position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);max-width:min(860px,92vw);max-height:84vh;overflow:auto;background:rgba(10,14,24,.94);border:1px solid rgba(255,255,255,.2);border-radius:12px;padding:14px 16px;z-index:10;color:#eef2f8');
+      var h = document.createElement('div'); h.textContent = q.label; h.setAttribute('style', 'font-weight:600;margin-bottom:8px'); panel.appendChild(h);
+      var el;
+      if (o.type === 'video' || o.type === 'audio') { el = document.createElement(o.type); el.src = o.src; el.controls = true; el.autoplay = true; el.setAttribute('style', 'max-width:100%;display:block'); }
+      else if (o.type === 'image') { el = document.createElement('img'); el.src = o.src; el.alt = q.label; el.setAttribute('style', 'max-width:100%;max-height:70vh;display:block'); }
+      else { el = document.createElement('pre'); el.setAttribute('style', 'white-space:pre-wrap;font:13px/1.5 ui-monospace,Consolas,monospace;margin:0'); el.textContent = o.text || 'Loading…'; }
+      panel.appendChild(el);
+      var foot = document.createElement('div'); foot.textContent = 'Esc to close'; foot.setAttribute('style', 'opacity:.6;font-size:12px;margin-top:8px'); panel.appendChild(foot);
+      document.body.appendChild(panel);
+      state.opened = { id: q.id, type: o.type };
+      // long text comes as a script beside the page (pages cannot fetch): item.js?kind=&id= calls __chandraOpenText
+      if (o.type === 'script') {
+        window.__chandraOpenText = function (r) { if (panel && state.opened && state.opened.id === q.id) { el.textContent = (r && r.text) || 'Nothing to show.'; state.opened.loaded = true; } };
+        var sc = document.createElement('script'); sc.src = o.src; sc.onload = sc.onerror = function () { sc.remove(); }; document.head.appendChild(sc);
+      }
+    }
+    addEventListener('keydown', function (e) {
+      if (e.code === 'Escape') { closePanel(); return; }
+      if ((e.code === 'Enter' || e.code === 'NumpadEnter') && !e.repeat) { var n = nearestStructure(12); if (n) openStructure(n.q); }
+    });
+    window.__chandraCity.openNearest = function () { var n = nearestStructure(12); if (!n) return null; openStructure(n.q); return state.opened; };
+    window.__chandraCity.goToStructure = function (id) {
+      var q = town.filter(function (t) { return t.id === id; })[0]; if (!q) return false;
+      // stand on its street side (north, where the Town's streets run), facing it (yaw π = facing +z)
+      state.x = q.x + q.w / 2; state.z = q.z - 3; state.yaw = Math.PI; return true;
+    };
 
     // for checks: turn toward the nearest building (its centroid)
     window.__chandraCity.faceNearestBuilding = function () {
@@ -886,6 +959,7 @@
       // against that depth (a hill in front hides a street behind it) but not writing it, pulled forward a little
       gl.depthMask(true); gl.depthFunc(gl.LESS); bind(groundG); gl.drawArrays(gl.TRIANGLES, 0, groundG.count);
       bind(solidG); gl.drawArrays(gl.TRIANGLES, 0, solidG.count);
+      if (townG) { bind(townG); gl.drawArrays(gl.TRIANGLES, 0, townG.count); }
       gl.depthMask(false); gl.depthFunc(gl.LEQUAL); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -6);
       bind(overG); gl.drawArrays(gl.TRIANGLES, 0, overG.count);
       gl.disable(gl.POLYGON_OFFSET_FILL); gl.depthMask(true); gl.depthFunc(gl.LESS);
@@ -905,9 +979,11 @@
       // the nearest named place, for the HUD
       var near = null;
       signs.forEach(function (s) { var d = Math.hypot(s.px - state.x, s.pz - state.z); if (!near || d < near.d) near = { name: s.name, cat: s.cat, d: d }; });
-      state.nearest = near && near.d < 60 ? near.name : null;
+      var ns = town.length ? nearestStructure(12) : null;
+      state.nearest = ns ? ns.q.label : near && near.d < 60 ? near.name : null;
+      state.nearStructure = ns ? ns.q.id : null;
       var hud = document.getElementById('near');
-      if (hud) hud.textContent = near && near.d < 60 ? (SIGN_ICON[near.cat] || '') + ' ' + near.name + ' · ' + Math.round(near.d) + ' m' : '';
+      if (hud) hud.textContent = ns ? ns.q.label + ' · press Enter to ' + ns.q.verb : near && near.d < 60 ? (SIGN_ICON[near.cat] || '') + ' ' + near.name + ' · ' + Math.round(near.d) + ' m' : '';
       if (mctx) {
         mctx.drawImage(base, 0, 0);
         var mx = (state.x + ext) * mscale, mz = (state.z + ext) * mscale;
@@ -919,5 +995,5 @@
     requestAnimationFrame(frame);
   }
 
-  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals, setBeacons: setBeacons };
+  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals, setBeacons: setBeacons, setStructures: setStructures };
 })();
