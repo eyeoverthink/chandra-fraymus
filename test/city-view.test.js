@@ -8,6 +8,16 @@ import { ringArea, pointInRing, clipRing, clipLine, estimateHeight, signCategory
 const kit = () => { const ctx = { window: {}, Math, Object, performance }; vm.createContext(ctx); vm.runInContext(readFileSync(new URL('../server/media/page-kit/city.js', import.meta.url), 'utf8'), ctx); return ctx.window.ChandraCity; };
 const triArea = (ring, t) => { let a = 0; for (let i = 0; i < t.length; i += 3) { const [p, q, r] = [ring[t[i]], ring[t[i + 1]], ring[t[i + 2]]]; a += Math.abs((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])) / 2; } return a; };
 
+// Serves a city page the way /sites does: the page, and weather.js beside it (answered here with no weather, or the
+// forecast a test passes). Same Content-Security-Policy as the real /sites route.
+function sitePage(html, weather = { available: false, reason: 'test page' }) {
+  return (req, res) => {
+    res.setHeader('Content-Security-Policy', "default-src 'self' 'unsafe-inline' data:; connect-src 'none'");
+    if (req.url.startsWith('/weather.js')) { res.setHeader('Content-Type', 'application/javascript'); return res.end(`window.__chandraWeather && window.__chandraWeather(${JSON.stringify(weather)});`); }
+    res.setHeader('Content-Type', 'text/html'); res.end(html);
+  };
+}
+
 test('rings: signed area, inside test, clipping to a tile', () => {
   const sq = [[0, 0], [10, 0], [10, 10], [0, 10]];
   assert.equal(ringArea(sq), 100, 'counter-clockwise is positive (the convention the walls\' normals rely on)');
@@ -59,7 +69,7 @@ test('a city page draws in a real browser, walks along the street, and its walls
     start: { x: 0, z: 0, yaw: 0 }, stats: { buildings: 4, mappedHeights: 4, estimatedHeights: 0, signs: 2, roads: 2, green: 1, water: 0, tiles: 0 },
   };
   const html = cityPage({ name: '100 Test St', summary: 'A test street.', city });
-  const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.setHeader('Content-Security-Policy', "default-src 'self' 'unsafe-inline' data:; connect-src 'none'"); res.end(html); });
+  const server = createServer(sitePage(html));
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   t.after(() => new Promise(r => server.close(r)));
   const r = await cityWalkCheck(`http://127.0.0.1:${server.address().port}/`, { minBuildings: 4 });
@@ -117,7 +127,7 @@ test('on a hill the streets, buildings and walker follow the real ground', async
     start: { x: 0, z: 60, yaw: 0 }, stats: { buildings: 4, mappedHeights: 4, estimatedHeights: 0, signs: 0, roads: 1, green: 0, water: 0, tiles: 0, relief: 40 } };
   const html = cityPage({ name: 'Hill Street', summary: 'A test slope.', city });
   assert.match(html, /Real ground: 40 m/);
-  const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(html); });
+  const server = createServer(sitePage(html));
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   t.after(() => new Promise(r => server.close(r)));
   const r = await cityWalkCheck(`http://127.0.0.1:${server.address().port}/`, { minBuildings: 4 });
@@ -149,7 +159,7 @@ test('living streets: lights at a real crossroads, cars stop at red and queue, p
     green: [], water: [], signs: [{ name: 'Corner Shop', cat: 'shop', x: 14, z: 10 }],
     start: { x: -60, z: 9, yaw: Math.PI / 2 }, stats: { buildings: 4, mappedHeights: 4, estimatedHeights: 0, signs: 1, roads: 2, green: 0, water: 0, tiles: 0 } };
   const html = cityPage({ name: 'Crossroads', summary: 'A test junction.', city });
-  const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(html); });
+  const server = createServer(sitePage(html));
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   t.after(() => new Promise(r => server.close(r)));
   const r = await cityWalkCheck(`http://127.0.0.1:${server.address().port}/`, { minBuildings: 4 });
@@ -172,4 +182,39 @@ test('junctions are found by geometry: a crossing without a shared vertex, a T; 
   for (let i = 0; i < 600; i++) T.update(0.05, null, null);
   assert.ok(T.redStopSeconds > 0, 'cars stopped at red');
   assert.ok(T.waitSeconds > 0, 'people waited to cross');
+});
+
+test('live weather: a thunderstorm forecast brings rain with the wind, lightning, fog and the alert; clear weather none', async t => {
+  const { cityPage } = await import('../server/media/world-builder.js');
+  const { withBrowserPage, closeBrowser } = await import('../server/media/page-builder.js');
+  const block = (x, z, w, d, h) => ({ ring: [[x, z], [x + w, z], [x + w, z + d], [x, z + d]], h, kind: 'building' });
+  const city = { radiusM: 150, buildings: [block(-10, -40, 20, 20, 25), block(20, 10, 15, 15, 12)],
+    roads: [{ line: [[-120, 0], [120, 0]], w: 10, major: true, path: false }], green: [], water: [], signs: [], start: { x: 0, z: 0, yaw: 0 },
+    stats: { buildings: 2, mappedHeights: 2, estimatedHeights: 0, signs: 0, roads: 1, green: 0, water: 0, tiles: 0 } };
+  const html = cityPage({ name: 'Storm Street', summary: 'A test street.', city });
+  const storm = { available: true, place: 'Testville, CA', now: { shortForecast: 'Showers And Thunderstorms', temperature: 54, unit: 'F', isDaytime: false, pop: 90, windSpeed: '20 mph', windDirection: 'SW', windMps: 8.9, windFromDeg: 225 },
+    alerts: [{ event: 'Severe Thunderstorm Warning', severity: 'Severe' }] };
+  const servers = [];
+  const serve = async w => { const sv = createServer(sitePage(html, w)); await new Promise(r => sv.listen(0, '127.0.0.1', r)); servers.push(sv); return `http://127.0.0.1:${sv.address().port}/`; };
+  t.after(async () => { for (const sv of servers) await new Promise(r => sv.close(r)); await closeBrowser(); });
+  const read = url => withBrowserPage(async page => {
+    const errors = []; page.on('pageerror', e => errors.push(e.message));
+    await page.goto(url, { waitUntil: 'load', timeout: 30_000 });
+    await new Promise(r => setTimeout(r, 2500));
+    return { st: await page.evaluate(() => window.__chandraCity.state()), wx: await page.evaluate(() => document.getElementById('wx').textContent), errors };
+  });
+  const s = await read(await serve(storm));
+  assert.deepEqual(s.errors, []);
+  assert.equal(s.st.glError, null);
+  assert.equal(s.st.weather.available, true);
+  assert.ok(s.st.weather.rain > 0.5 && s.st.weather.thunder && s.st.weather.night === 1, JSON.stringify(s.st.weather));
+  assert.ok(s.st.precipDrawn > 300, `rain streaks drawn: ${s.st.precipDrawn}`);
+  assert.ok(s.st.weather.windX > 0 && s.st.weather.windZ < 0, 'a south-west wind blows the rain north-east');
+  assert.match(s.wx, /Showers And Thunderstorms · 54°F · wind 20 mph SW/);
+  assert.match(s.wx, /Severe Thunderstorm Warning/);
+  const c = await read(await serve({ available: true, now: { shortForecast: 'Sunny', temperature: 70, unit: 'F', isDaytime: true, pop: 0, windSpeed: '5 mph', windDirection: 'W', windMps: 2.2, windFromDeg: 270 }, alerts: [] }));
+  assert.equal(c.st.precipDrawn, 0, 'no rain on a sunny day');
+  assert.equal(c.st.weather.thunder, false);
+  const none = await read(await serve({ available: false, reason: 'outside the US' }));
+  assert.equal(none.st.weather.available, false); assert.equal(none.wx, '', 'no weather line when none is known');
 });

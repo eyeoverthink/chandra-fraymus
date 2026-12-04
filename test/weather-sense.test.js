@@ -68,3 +68,30 @@ test('a poll: forecast and alerts read, a new alert announced once, cleared when
     assert.equal(msg.n, 2, 'one alert message, one cleared message');
   } finally { srv.close(); }
 });
+
+test('weather at any point: the current hour, wind, alerts; cached; served as a script a city page can load', async () => {
+  const { weatherForPoint, parseWind, siteWeatherScript } = await import('../server/intelligence/weather-sense.js');
+  assert.deepEqual(parseWind('5 to 15 mph', 'SW'), { mps: 6.7, fromDeg: 225, mph: 15 });
+  let calls = 0;
+  const srv = http.createServer((req, res) => {
+    calls++; const base = `http://127.0.0.1:${srv.address().port}`; res.setHeader('Content-Type', 'application/geo+json');
+    if (req.url.startsWith('/points/')) return res.end(JSON.stringify({ properties: { forecastHourly: `${base}/gridpoints/T/1,1/forecast/hourly`, relativeLocation: { properties: { city: 'Rainton', state: 'WA' } } } }));
+    if (req.url.includes('/hourly')) return res.end(JSON.stringify({ properties: { periods: [{ shortForecast: 'Light Rain', temperature: 48, temperatureUnit: 'F', isDaytime: false, windSpeed: '10 mph', windDirection: 'S', probabilityOfPrecipitation: { value: 80 } }] } }));
+    if (req.url.startsWith('/alerts/')) return res.end(JSON.stringify({ features: [{ properties: { id: 'a1', status: 'Actual', event: 'Wind Advisory', severity: 'Moderate' } }] }));
+    res.statusCode = 404; res.end('{}');
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  try {
+    const env = { WEATHER_API_BASE: `http://127.0.0.1:${srv.address().port}` };
+    const w = await weatherForPoint(47.61234, -122.33456, { env });
+    assert.equal(w.available, true); assert.equal(w.place, 'Rainton, WA');
+    assert.equal(w.now.shortForecast, 'Light Rain'); assert.equal(w.now.isDaytime, false); assert.equal(w.now.windFromDeg, 180);
+    assert.deepEqual(w.alerts.map(a => a.event), ['Wind Advisory']);
+    const before = calls;
+    await weatherForPoint(47.6149, -122.3349, { env });   // same ~1 km cell: from the cache
+    assert.equal(calls, before, 'cached for the same cell');
+    const js = siteWeatherScript({ available: true, now: { shortForecast: '</script><b>x' } });
+    assert.ok(!js.includes('</script>'), 'cannot close the page script');
+    assert.match(js, /^window\.__chandraWeather && window\.__chandraWeather\(/);
+  } finally { srv.close(); }
+});

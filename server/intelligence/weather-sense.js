@@ -13,6 +13,9 @@
 // a share of the chance of storms in the next 12 hours when there is none.
 
 import { randomUUID } from 'node:crypto';
+import { readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { DATA_DIR } from '../config.js';
 import { db } from '../db.js';
 import { publish } from '../fleet/bus.js';
 import { storeMemory } from '../fleet/agent-memory.js';
@@ -196,10 +199,68 @@ export function startWeatherSense() {
 
 export function stopWeatherSense() { if (timer) { clearInterval(timer); timer = null; } }
 
+// ── Weather at any point: what a walkable city shows (2026-12-04) ──────────────────────────────────
+// The current hour (forecastHourly) and active alerts for a point, cached 10 minutes per ~1 km cell so a city page that
+// reloads its weather every 10 minutes costs one request per cell. Same rules as the home sense: rounded coordinates
+// only, a generic user agent, the service's own host only. US only: elsewhere it answers { available: false }.
+const pointCache = new Map(), gridCache = new Map();
+const POINT_TTL = 10 * MIN;
+
+export function parseWind(speed = '', dir = '') {
+  const mph = Math.max(0, ...String(speed).match(/\d+/g)?.map(Number) || [0]);
+  const C = { N: 0, NNE: 22.5, NE: 45, ENE: 67.5, E: 90, ESE: 112.5, SE: 135, SSE: 157.5, S: 180, SSW: 202.5, SW: 225, WSW: 247.5, W: 270, WNW: 292.5, NW: 315, NNW: 337.5 };
+  const from = C[String(dir).toUpperCase().trim()];
+  return { mps: +(mph * 0.44704).toFixed(1), fromDeg: from ?? null, mph };
+}
+
+export async function weatherForPoint(lat, lon, { env = process.env, fetchImpl = fetch } = {}) {
+  const base = weatherConfig(env).base, la = roundCoord(lat), lo = roundCoord(lon), key = `${la},${lo}`;
+  const hit = pointCache.get(key);
+  if (hit && Date.now() - hit.at < POINT_TTL) return hit.value;
+  let value;
+  try {
+    let grid = gridCache.get(key);
+    if (!grid) {
+      const pr = (await nws(base, `/points/${key}`, fetchImpl))?.properties || {};
+      if (!pr.forecastHourly) throw new Error('no forecast for this point (the weather service covers the US only)');
+      const rel = pr.relativeLocation?.properties;
+      grid = { hourly: pr.forecastHourly, place: rel ? `${rel.city}, ${rel.state}` : key };
+      gridCache.set(key, grid);
+    }
+    const [hr, al] = await Promise.all([nws(base, grid.hourly, fetchImpl), nws(base, `/alerts/active?point=${key}`, fetchImpl)]);
+    const p = hr?.properties?.periods?.[0];
+    if (!p) throw new Error('the hourly forecast was empty');
+    const wind = parseWind(p.windSpeed, p.windDirection);
+    value = { available: true, place: grid.place, at: new Date().toISOString(), source: 'api.weather.gov',
+      now: { shortForecast: p.shortForecast, temperature: p.temperature, unit: p.temperatureUnit, isDaytime: p.isDaytime !== false,
+        pop: Number(p.probabilityOfPrecipitation?.value ?? 0), windSpeed: p.windSpeed, windDirection: p.windDirection, windMps: wind.mps, windFromDeg: wind.fromDeg },
+      alerts: (al?.features || []).map(slimAlert).filter(a => a.id && (a.status == null || a.status === 'Actual')).map(a => ({ event: a.event, severity: a.severity, ends: a.ends })) };
+  } catch (e) {
+    value = { available: false, reason: String(e.message).slice(0, 160), at: new Date().toISOString() };
+  }
+  pointCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
+// /sites/<slug>/weather.js — a script the city page re-loads every 10 minutes (pages may load scripts from their own
+// address but not fetch: connect-src 'none'). The point comes from the page's own place.json, written when it was built.
+export function siteWeatherScript(value) {
+  return `window.__chandraWeather && window.__chandraWeather(${JSON.stringify(value).replace(/</g, '\\u003c')});`;
+}
+
 export function installWeatherRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
   app.get('/api/intelligence/weather', route((_req, res) => res.json(weatherStatus())));
   app.post('/api/intelligence/weather/poll', route(async (_req, res) => res.json(await pollWeather({ force: true }))));
+  app.get('/sites/:slug/weather.js', route(async (req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8'); res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Content-Type-Options', 'nosniff');
+    const slug = String(req.params.slug || '');
+    const file = /^[\w.-]{1,120}$/.test(slug) && !slug.startsWith('.') ? join(DATA_DIR, 'sites', slug, 'place.json') : null;
+    if (!file || !existsSync(file)) return res.send(siteWeatherScript({ available: false, reason: 'this page has no place' }));
+    let place; try { place = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { return res.send(siteWeatherScript({ available: false, reason: 'place.json unreadable' })); }
+    if (!Number.isFinite(place.lat) || !Number.isFinite(place.lon)) return res.send(siteWeatherScript({ available: false, reason: 'no coordinates' }));
+    res.send(siteWeatherScript(await weatherForPoint(place.lat, place.lon)));
+  }));
 }
 
 export function createWeatherTools() {

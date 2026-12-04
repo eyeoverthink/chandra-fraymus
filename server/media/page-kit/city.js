@@ -121,10 +121,11 @@
     'precision highp float;',
     'varying vec3 vPos; varying vec3 vNorm; varying vec2 vUv; varying vec3 vCol; varying float vKind; varying vec2 vExtra;',
     'uniform vec3 uEye; uniform vec3 uSun; uniform vec3 uSky; uniform sampler2D uAtlas; uniform float uTime;',
+    'uniform float uAmb; uniform float uSunAmt; uniform vec2 uFog; uniform float uWet; uniform float uNight;',
     'float h21(vec2 p){ p = mod(p, 251.0); vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }',
     'void main(){',
     '  vec3 c = vCol; vec3 n = normalize(vNorm); float k = vKind;',
-    '  float light = 0.42 + 0.62*max(dot(n, uSun), 0.0);',
+    '  float light = uAmb + 0.62*uSunAmt*max(dot(n, uSun), 0.0);',
     '  if (k > 0.5 && k < 1.5) {',                      // walls: storeys of windows, a glass shopfront at street level
     '    float fw = 3.1, fh = 3.4; float y = vUv.y; float H = vExtra.x;',
     '    vec2 cell = vec2(vUv.x/fw, (y-0.4)/fh); vec2 f = fract(cell);',
@@ -133,7 +134,7 @@
     '      if (y > 0.45 && y < 3.1 && mull > 0.5) { c = mix(vec3(0.16,0.2,0.24), vec3(0.95,0.85,0.6), step(0.55, h21(vec2(floor(vUv.x/4.2), floor(vExtra.y*97.0))))*0.45); light = 1.0; }',
     '      else c *= 0.72;',
     '    } else if (y < H - 0.9 && f.x > 0.18 && f.x < 0.82 && f.y > 0.22 && f.y < 0.8) {',
-    '      float lit = step(0.8, h21(floor(cell) + floor(vExtra.y*61.0)));',
+    '      float lit = step(0.8 - 0.45*uNight, h21(floor(cell) + floor(vExtra.y*61.0)));',
     '      vec3 glass = mix(vec3(0.2,0.26,0.32), uSky*0.9, 0.35 + 0.35*n.y + 0.2*h21(floor(cell)));',
     '      c = mix(glass, vec3(1.0,0.86,0.58), lit); if (lit > 0.5) light = 1.0;',
     '    }',
@@ -141,7 +142,7 @@
     '  } else if (k > 1.5 && k < 2.5) {',                // roofs: gravel with vents
     '    c *= 0.92 + 0.08*h21(floor(vUv*1.5));',
     '  } else if (k > 2.5 && k < 3.5) {',                // asphalt
-    '    c = vec3(0.19,0.19,0.21) * (0.92 + 0.08*h21(floor(vUv*2.0)));',
+    '    c = vec3(0.19,0.19,0.21) * (0.92 + 0.08*h21(floor(vUv*2.0))); c = mix(c, c*0.55 + uSky*0.22, uWet);',
     '  } else if (k > 6.5 && k < 7.5) {',                // centre line: dashed yellow
     '    if (fract(vUv.x/6.0) > 0.55) discard; c = vec3(0.95,0.78,0.2); light = 1.0;',
     '  } else if (k > 7.5 && k < 8.5) {',                // sign board face: the name from the atlas
@@ -155,7 +156,7 @@
     '  }',
     '  c *= light;',
     '  float d = distance(vPos, uEye);',
-    '  c = mix(c, uSky, smoothstep(220.0, 760.0, d));',
+    '  c = mix(c, uSky, smoothstep(uFog.x, uFog.y, d));',
     '  gl_FragColor = vec4(c, 1.0);',
     '}'].join('\n');
 
@@ -463,6 +464,36 @@
     return T;
   }
 
+  // What the sky, light, fog and precipitation look like for a forecast (an api.weather.gov hourly period). Pure.
+  function weatherLook(w) {
+    var now = (w && w.available !== false && w.now) || null;
+    var t = String((now && now.shortForecast) || '').toLowerCase(), pop = now ? Number(now.pop || 0) / 100 : 0;
+    var chance = /chance|slight|isolated|scattered/.test(t) ? 0.5 : 1;
+    var thunder = /thunder|t-storm/.test(t);
+    var snow = /blizzard|heavy snow/.test(t) ? 1 : /snow|flurr|sleet|wintry/.test(t) ? 0.6 : 0;
+    var rain = /heavy rain|downpour/.test(t) ? 1 : thunder ? 0.8 : /rain|shower/.test(t) ? 0.45 : /drizzle/.test(t) ? 0.22 : 0;
+    rain *= chance; snow *= chance;
+    if (rain && pop) rain = Math.max(rain * 0.6, rain * Math.min(1, pop + 0.3));
+    var cloud = /overcast/.test(t) ? 0.95 : /mostly cloudy/.test(t) ? 0.75 : /partly/.test(t) ? 0.4 : /cloudy/.test(t) ? 0.85 : /sunny|clear|fair/.test(t) ? 0.05 : 0.3;
+    if (rain || snow || thunder) cloud = Math.max(cloud, 0.85);
+    var fog = /dense fog/.test(t) ? 1 : /patchy fog|areas of fog/.test(t) ? 0.5 : /fog|mist/.test(t) ? 0.8 : /haze|smoke/.test(t) ? 0.4 : 0;
+    var night = now ? (now.isDaytime === false ? 1 : 0) : 0;
+    var lerp = function (a, b, k) { return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]; };
+    var sky = night ? lerp([0.04, 0.06, 0.13], [0.1, 0.11, 0.14], cloud) : lerp([0.55, 0.72, 0.92], [0.62, 0.65, 0.7], cloud);
+    if (!night && thunder) sky = lerp(sky, [0.33, 0.36, 0.42], 0.6);
+    if (fog) sky = lerp(sky, night ? [0.16, 0.17, 0.19] : [0.78, 0.79, 0.81], fog * 0.8);
+    var far = 760 - 620 * fog - 300 * Math.max(rain, snow), near = Math.max(15, 220 - 200 * fog - 140 * Math.max(rain, snow));
+    // wind blows TOWARD (from + 180°); x east, z south
+    var from = now && Number.isFinite(now.windFromDeg) ? now.windFromDeg : null, mps = now ? Number(now.windMps || 0) : 0;
+    var to = from == null ? 0 : (from + 180) * Math.PI / 180;
+    return { available: !!now, night: night, cloud: +cloud.toFixed(2), rain: +rain.toFixed(2), snow: +snow.toFixed(2), fog: +fog.toFixed(2), thunder: thunder,
+      sky: sky, amb: night ? 0.3 : 0.42 + 0.16 * cloud, sunAmt: night ? 0 : 1 - 0.8 * cloud, wet: Math.max(rain, snow * 0.5),
+      fogNear: Math.round(near), fogFar: Math.round(Math.max(near + 60, far)),
+      windX: from == null ? 0 : +(Math.sin(to) * mps).toFixed(2), windZ: from == null ? 0 : +(-Math.cos(to) * mps).toFixed(2) };
+  }
+  var pendingWeather = null, applyWeather = null;
+  function setWeather(w) { if (applyWeather) applyWeather(w); else pendingWeather = w; }
+
   function mount(canvas, spec) {
     var gl = canvas.getContext('webgl', { antialias: true }) || canvas.getContext('experimental-webgl');
     var state = { x: 0, y: 1.7, z: 0, yaw: 0, pitch: -0.04, mode: 'walk', frames: 0, triangles: 0, glError: null, blocked: 0, nearest: null };
@@ -568,7 +599,7 @@
     state.triangles = (groundG.count + solidG.count + overG.count) / 3; state.relief = spec.ground ? spec.ground.relief || 0 : 0;
     var attrs = [['aPos', 3, 0], ['aNorm', 3, 3], ['aUv', 2, 6], ['aCol', 3, 8], ['aKind', 1, 11], ['aExtra', 2, 12]].map(function (a) { return [gl.getAttribLocation(prog, a[0]), a[1], a[2]]; });
     function bind(g) { gl.bindBuffer(gl.ARRAY_BUFFER, g.buf); attrs.forEach(function (a) { if (a[0] < 0) return; gl.enableVertexAttribArray(a[0]); gl.vertexAttribPointer(a[0], a[1], gl.FLOAT, false, 56, a[2] * 4); }); }
-    var U = {}; ['uProj', 'uView', 'uEye', 'uSun', 'uSky', 'uAtlas', 'uTime'].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+    var U = {}; ['uProj', 'uView', 'uEye', 'uSun', 'uSky', 'uAtlas', 'uTime', 'uAmb', 'uSunAmt', 'uFog', 'uWet', 'uNight'].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
     if (atlas) {
       var tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
@@ -576,8 +607,51 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.uniform1i(U.uAtlas, 0);
     }
-    var sky = [0.68, 0.78, 0.9], sun = [0.45, 0.62, 0.38], sl = Math.hypot(sun[0], sun[1], sun[2]);
-    gl.uniform3f(U.uSun, sun[0] / sl, sun[1] / sl, sun[2] / sl); gl.uniform3f(U.uSky, sky[0], sky[1], sky[2]);
+    var sun = [0.45, 0.62, 0.38], sl = Math.hypot(sun[0], sun[1], sun[2]);
+    gl.uniform3f(U.uSun, sun[0] / sl, sun[1] / sl, sun[2] / sl);
+    // weather: a clear day until weather.js answers (then live, re-read every 10 minutes)
+    var look = weatherLook(null), wxRaw = null, flashUntil = 0, nextFlash = 0;
+    look.sky = [0.68, 0.78, 0.9];
+    var wxEl = document.getElementById('wx');
+    applyWeather = function (w) {
+      wxRaw = w; look = weatherLook(w);
+      if (!look.available) look.sky = [0.68, 0.78, 0.9];
+      state.weather = { available: look.available, forecast: w && w.now ? w.now.shortForecast : null, rain: look.rain, snow: look.snow, fog: look.fog, cloud: look.cloud, night: look.night, thunder: look.thunder, windX: look.windX, windZ: look.windZ, alerts: (w && w.alerts || []).length };
+      if (wxEl) {
+        wxEl.textContent = '';
+        if (w && w.now) {
+          var line = document.createElement('span');
+          line.textContent = 'Live weather: ' + w.now.shortForecast + ' · ' + w.now.temperature + '°' + (w.now.unit || 'F') + (w.now.windSpeed ? ' · wind ' + w.now.windSpeed + ' ' + (w.now.windDirection || '') : '');
+          wxEl.appendChild(line);
+          (w.alerts || []).forEach(function (a) { var b = document.createElement('b'); b.textContent = ' ⚠ ' + a.event; wxEl.appendChild(b); });
+        }
+      }
+    };
+    state.weather = { available: false };
+    if (pendingWeather) { applyWeather(pendingWeather); pendingWeather = null; }
+    // rain and snow: particles in a box around the eye, falling with the wind, drawn as thin unlit streaks
+    var PMAX = 1400, DROPS = [], precipBuf = gl.createBuffer(), precipArr = new Float32Array(PMAX * 6 * 14);
+    for (var pi = 0; pi < PMAX; pi++) DROPS.push({ x: (Math.random() - 0.5) * 60, y: Math.random() * 24, z: (Math.random() - 0.5) * 60, s: 0.8 + Math.random() * 0.4 });
+    function fillPrecip(dt) {
+      var amount = Math.max(look.rain, look.snow); if (!(amount > 0)) return 0;
+      var n = Math.min(PMAX, Math.round(PMAX * amount)), snowy = look.snow > look.rain;
+      var fall = snowy ? 1.3 : 9, drift = snowy ? 0.5 : 0.8, rx = Math.cos(state.yaw), rz = Math.sin(state.yaw);
+      var col = snowy ? [0.95, 0.96, 1] : look.night ? [0.42, 0.46, 0.55] : [0.74, 0.78, 0.86], w = snowy ? 0.035 : 0.011, o = 0;
+      function v(x, y, z) { precipArr.set([x, y, z, 0, 1, 0, 0, 0, col[0], col[1], col[2], 10, 0, 0], o); o += 14; }
+      for (var i = 0; i < n; i++) {
+        var p = DROPS[i];
+        p.y -= fall * p.s * dt; p.x += look.windX * drift * dt; p.z += look.windZ * drift * dt;
+        if (snowy) { p.x += Math.sin((p.y + i) * 1.7) * 0.3 * dt; }
+        if (p.y < 0) { p.y += 24; p.x = (Math.random() - 0.5) * 60; p.z = (Math.random() - 0.5) * 60; }
+        if (p.x > 30) p.x -= 60; if (p.x < -30) p.x += 60; if (p.z > 30) p.z -= 60; if (p.z < -30) p.z += 60;
+        var X = state.x + p.x, Y = state.y - 6 + p.y, Z = state.z + p.z;
+        if (p.x * p.x + p.z * p.z < 2.25 && Math.abs(Y - state.y) < 2) continue;   // a drop at the lens would be a giant streak across the view
+        var L = snowy ? 0.05 : 0.5, bx = X - look.windX * drift * 0.05, bz = Z - look.windZ * drift * 0.05, by = Y - L;
+        v(X - rx * w, Y, Z - rz * w); v(X + rx * w, Y, Z + rz * w); v(bx + rx * w, by, bz + rz * w);
+        v(X - rx * w, Y, Z - rz * w); v(bx + rx * w, by, bz + rz * w); v(bx - rx * w, by, bz - rz * w);
+      }
+      return o / 14;
+    }
 
     // collision: buildings by 20 m grid cell
     var GRID = 20, cells = {};
@@ -715,6 +789,13 @@
       var w = canvas.clientWidth, h = canvas.clientHeight;
       if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
       gl.viewport(0, 0, w, h);
+      var sky = look.sky, amb = look.amb;
+      if (look.thunder) {
+        if (now > nextFlash) { flashUntil = now + 110; nextFlash = now + 5000 + Math.random() * 15000; state.flashes = (state.flashes || 0) + 1; }
+        if (now < flashUntil) { sky = [sky[0] * 0.3 + 0.6, sky[1] * 0.3 + 0.62, sky[2] * 0.3 + 0.7]; amb = amb + 0.7; }
+      }
+      gl.uniform3f(U.uSky, sky[0], sky[1], sky[2]); gl.uniform1f(U.uAmb, amb); gl.uniform1f(U.uSunAmt, look.sunAmt);
+      gl.uniform2f(U.uFog, look.fogNear, look.fogFar); gl.uniform1f(U.uWet, look.wet); gl.uniform1f(U.uNight, look.night);
       gl.clearColor(sky[0], sky[1], sky[2], 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.uniformMatrix4fv(U.uProj, false, perspective(1.15, w / Math.max(1, h), 0.3, 3000));
       gl.uniformMatrix4fv(U.uView, false, lookDir([state.x, state.y, state.z], state.yaw, state.pitch));
@@ -732,6 +813,8 @@
       var dynCount = traffic.fill(dynArr, state.x, state.z);
       gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf); gl.bufferData(gl.ARRAY_BUFFER, dynArr.subarray(0, dynCount * 14), gl.DYNAMIC_DRAW);
       bind({ buf: dynBuf }); if (dynCount) gl.drawArrays(gl.TRIANGLES, 0, dynCount);
+      var pc = fillPrecip(dt); state.precipDrawn = pc / 6;
+      if (pc) { gl.depthMask(false); gl.bindBuffer(gl.ARRAY_BUFFER, precipBuf); gl.bufferData(gl.ARRAY_BUFFER, precipArr.subarray(0, pc * 14), gl.DYNAMIC_DRAW); bind({ buf: precipBuf }); gl.drawArrays(gl.TRIANGLES, 0, pc); gl.depthMask(true); }
       state.cars = traffic.cars.length; state.people = traffic.people.length; state.lights = traffic.junctions.length; state.redStopped = traffic.redStopped; state.redStopSeconds = +traffic.redStopSeconds.toFixed(1); state.waiting = traffic.waiting; state.waitSeconds = +traffic.waitSeconds.toFixed(1); state.yielding = traffic.yielding; state.carTravel = traffic.carTravel; state.walkTravel = traffic.walkTravel; state.drawnTraffic = dynCount / 3;
       var err = gl.getError(); if (err) state.glError = 'GL error ' + err;
       state.frames++;
@@ -753,5 +836,5 @@
     requestAnimationFrame(frame);
   }
 
-  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic };
+  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather };
 })();

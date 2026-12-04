@@ -200,7 +200,7 @@ export async function cityData({ centre, radiusM = CITY_RADIUS_M, address = null
       if (best) { const k = Math.min(2, best.d) / (best.d || 1); uniqSigns[0].x = round(best.x + (start.x - best.x) * k); uniqSigns[0].z = round(best.z + (start.z - best.z) * k); }
     }
     const ground = await groundFor(centre, radiusM, elevation);
-    return { ok: true, archive: arc.name, radiusM, ground: ground.grid, groundNote: ground.note, buildings, roads, green, water, signs: uniqSigns, start, target: target ? { h: target.h } : null,
+    return { ok: true, archive: arc.name, radiusM, centre: { lat: +Number(centre.lat).toFixed(4), lon: +Number(centre.lon).toFixed(4) }, ground: ground.grid, groundNote: ground.note, buildings, roads, green, water, signs: uniqSigns, start, target: target ? { h: target.h } : null,
       stats: { relief: ground.grid ? ground.grid.relief : 0, buildings: buildings.length, mappedHeights: buildings.length - estimated, estimatedHeights: estimated, roads: roads.length, signs: uniqSigns.length, green: green.length, water: water.length, tiles: tiles.filter(Boolean).length } };
   } catch (e) {
     return { ok: false, note: `NOMAD's maps could not be read for the city: ${String(e.message).slice(0, 160)}` };

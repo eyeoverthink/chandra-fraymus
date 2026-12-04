@@ -439,14 +439,19 @@ html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 s
 #mode{position:fixed;right:14px;bottom:14px;font-size:12px;background:rgba(10,14,24,.55);border-radius:8px;padding:6px 10px}
 #near{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);font-size:15px;font-weight:600;background:rgba(10,14,24,.6);border-radius:999px;padding:6px 14px}
 #near:empty{display:none}
+#wx{position:fixed;left:14px;top:auto;bottom:52px;font-size:12.5px;background:rgba(10,14,24,.6);border-radius:8px;padding:6px 10px;max-width:420px}
+#wx:empty{display:none} #wx b{color:#ffb4a2}
 .credit{position:fixed;right:14px;bottom:44px;font-size:10.5px;opacity:.75;max-width:520px;text-align:right;color:#1d2533}
 </style></head><body>
 <canvas id="city"></canvas><canvas id="minimap" width="220" height="220"></canvas>
 <div class="card"><h1>${esc(spec.name)}</h1><p>${esc(spec.summary)}</p><p>${s.buildings} buildings (${s.mappedHeights} at their mapped height), ${s.signs} named shops and places, ${spec.city.radiusM} m around it. ${spec.city.ground ? `Real ground: ${spec.city.ground.relief} m from the lowest to the highest point.` : esc(spec.city.groundNote || 'Ground is flat.')}</p></div>
 <div class="help">W/S walk · A/D step · drag to look · Shift run · F fly · E/Q up/down</div>
-<div id="near"></div><div id="mode">walking</div><div class="credit">${esc(credit)}</div>
+<div id="near"></div><div id="mode">walking</div><div id="wx"></div><div class="credit">${esc(credit)}</div>
 <script>${kit}</script>
-<script>ChandraCity.mount(document.getElementById('city'), ${data});</script>
+<script>ChandraCity.mount(document.getElementById('city'), ${data});
+// live weather: weather.js beside this page, re-read every 10 minutes (the page may load scripts from its own address)
+window.__chandraWeather = function (w) { ChandraCity.setWeather(w); };
+(function load() { var s = document.createElement('script'); s.src = 'weather.js?t=' + Date.now(); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(load, 600000); })();</script>
 </body></html>`;
 }
 
@@ -528,6 +533,8 @@ async function cityPageJob(id, t0, request, spec, fixes, facts, city, label) {
       throw Object.assign(new Error(`the city failed its check: ${check.problems.slice(0, 3).join('; ')}`), { check });
     }
     if (seen.screenshot) writeFileSync(join(dir, 'preview.png'), seen.screenshot);
+    // the point the page's live weather is read for (/sites/<slug>/weather.js, weather-sense.js)
+    if (city.centre) writeFileSync(join(dir, 'place.json'), JSON.stringify({ name: spec.name, lat: city.centre.lat, lon: city.centre.lon }), 'utf8');
     writeFileSync(join(dir, 'page.json'), JSON.stringify({ slug, title: spec.name, request, kind: 'world', view: 'city', fixes, attempts: 0, facts: { source: facts.source, why: facts.why }, checked: check, madeAt: new Date().toISOString() }, null, 2), 'utf8');
     setW(id, { status: 'completed', stage: 'done', slug, check_result: { ...check, fixes, attempts: 0, seconds: +((now() - t0) / 1000).toFixed(1) }, completed_at: now() });
     emit({ action: 'world_ready', id, slug, name: spec.name });
