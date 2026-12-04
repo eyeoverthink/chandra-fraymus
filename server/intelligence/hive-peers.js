@@ -69,6 +69,8 @@ try { ensureTables(); } catch (e) { console.error('[hive-peers] schema:', e.mess
 const getState = k => { try { return db.prepare(`SELECT value FROM hive_bridge_state WHERE key = ?`).get(k)?.value ?? null; } catch (_) { return null; } };
 const setState = (k, v) => { try { db.prepare(`INSERT INTO hive_bridge_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(k, String(v)); } catch (_) {} };
 
+const COMMIT_AUTHOR = 'Chandra-FRAYMUS';
+
 async function git(args, { timeout = 60_000 } = {}) {
   const { stdout } = await execFileP('git', ['-C', BRIDGE_REPO_PATH, ...args], { timeout, windowsHide: true });
   return stdout.trim();
@@ -78,9 +80,18 @@ async function pull() {
   if (!PULL) return { pulled: false, reason: 'HIVE_BRIDGE_PULL=0' };
   try {
     const before = await git(['rev-parse', '--short', 'HEAD']);
-    await git(['pull', '--ff-only', '--quiet']);
+    let rebased = false;
+    try {
+      await git(['pull', '--ff-only', '--quiet']);
+    } catch (e) {
+      // Diverged: others pushed while our digests waited locally. --ff-only then fails on every sync and
+      // every push is a non-fast-forward (2026-11-25 → 12-04: 36 digests stuck, 316 commits behind).
+      // Our commits only add new message files, so replay them on top — but only if every local commit is ours.
+      rebased = await replayOwnCommits();
+      if (!rebased) throw e;
+    }
     const after = await git(['rev-parse', '--short', 'HEAD']);
-    const result = { pulled: true, before, after, changed: before !== after };
+    const result = { pulled: true, before, after, changed: before !== after, rebased };
     // Digests committed while push was off (or while a push failed) are still local.
     // With push enabled, deliver them on the next sync rather than waiting for a new digest.
     if (PUSH) {
@@ -93,6 +104,22 @@ async function pull() {
     return result;
   } catch (e) {
     return { pulled: false, error: e.message.slice(0, 200) };
+  }
+}
+
+/** Rebase local-only commits onto the upstream when all of them are Chandra's own digests; abort on any conflict. */
+export async function replayOwnCommits() {
+  await git(['fetch', '--quiet'], { timeout: 120_000 });
+  const authors = (await git(['log', '--format=%an', '@{u}..HEAD'])).split('\n').filter(Boolean);
+  if (!authors.length || authors.some(a => a !== COMMIT_AUTHOR)) return false;
+  try {
+    await git(['rebase', '--quiet', '@{u}'], { timeout: 120_000 });
+    console.log(`[hive-peers] replayed ${authors.length} local digest commit(s) onto the updated bridge`);
+    return true;
+  } catch (e) {
+    console.error('[hive-peers] rebase failed, aborted:', e.message.slice(0, 200));
+    try { await git(['rebase', '--abort']); } catch (_) {}
+    return false;
   }
 }
 
@@ -204,7 +231,7 @@ export async function postDigest({ force = false } = {}) {
   let gitResult = { committed: false, pushed: false };
   try {
     await git(['add', `messages/${posted.filename}`]);
-    await git(['-c', 'user.name=Chandra-FRAYMUS', '-c', 'user.email=chandra@fraymus.local', 'commit', '-q', '-m', `chandra: ${posted.topic}`]);
+    await git(['-c', `user.name=${COMMIT_AUTHOR}`, '-c', 'user.email=chandra@fraymus.local', 'commit', '-q', '-m', `chandra: ${posted.topic}`]);
     gitResult.committed = true;
     if (PUSH) { await git(['push', '--quiet'], { timeout: 120_000 }); gitResult.pushed = true; }
     else gitResult.note = 'not pushed (set HIVE_BRIDGE_PUSH=1 to publish to the fleet)';
