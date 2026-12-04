@@ -455,7 +455,8 @@ export async function worksDetail(id) {
   if (!c) return { title: 'Gone', text: 'This proposal is no longer recorded.' };
   return { title: `Code: ${c.title || c.target_file}`, text: [`${c.target_file} — ${c.status}${c.decided_by ? ` (decided by ${c.decided_by})` : ''}`, '',
     c.summary ? `Summary: ${c.summary}` : '', c.rationale ? `Why: ${short(c.rationale, 400)}` : '',
-    `Checks: syntax ${c.check_passed ? 'passed' : 'not passed'}; tests ${c.tests_passed ?? '–'} of ${c.tests_selected ?? '–'} passed${c.diff_stat ? `; ${c.diff_stat}` : ''}`,
+    // no test covers the file: the change was only syntax-checked, and the panel must say so (it read "tests 1 of 0 passed")
+    `Checks: syntax ${c.check_passed ? 'passed' : 'not passed'}; ${Number(c.tests_selected) > 0 ? `tests ${c.tests_passed ?? '–'} of ${c.tests_selected} passed` : 'NO TEST covers this file — only its syntax was checked'}${c.diff_stat ? `; ${String(c.diff_stat).split('|')[1]?.trim() || c.diff_stat}` : ''}`,
     c.failure ? `Failure: ${short(c.failure, 400)}` : '',
     c.status === 'ready' ? `Waiting for you. Approve and merge, or reject, on the home screen's Self-Mod panel (proposal ${c.id}).` : '',
     c.merge_sha ? `Merged as ${c.merge_sha}.` : '', '', c.diff ? `Diff (branch ${c.branch}):\n${c.diff}` : '(no branch to show a diff for)'].filter(x => x !== '').join('\n') };

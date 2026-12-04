@@ -36,6 +36,8 @@ test('each stage looks different, and details come from the kernel', async () =>
   assert.match(e.text, /goals\.max_pending: 12 → 18/); assert.match(e.text, /Verdict: kept — objective rose/);
   const c = await worksDetail('works:code:wc1');
   assert.match(c.text, /tests 3 of 3 passed/); assert.match(c.text, /Waiting for you/);
+  db.prepare("INSERT INTO smk_code_proposals (id, source, title, target_file, status, check_passed, tests_selected, tests_passed, created_at, updated_at) VALUES ('wc2', 'convention', 'untested', 'server/y.js', 'ready', 1, 0, 1, ?, ?)").run(t, t);
+  assert.match((await worksDetail('works:code:wc2')).text, /NO TEST covers this file/);
   const act = machineActive();
   assert.deepEqual(act.find(a => a.name === 'works:code:wc1').color, BEACON.waiting);
   assert.deepEqual(act.find(a => a.name === 'works:exp:wx2').color, BEACON.thinking);
