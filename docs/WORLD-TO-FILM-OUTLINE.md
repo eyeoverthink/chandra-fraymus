@@ -1,0 +1,84 @@
+# World → film: using Chandra's 3D worlds as the set for well-designed video
+
+2026-12-04. Vaughn's question: Dan Kieft's method (Claude + Blender + an AI video model) uses a 3D scene as the
+*reference* for an AI video, so camera, layout and characters stay under control. Chandra now builds walkable
+worlds and cities, has Blender on fraymus-home, and several free models. Should Chandra absorb the method, free
+or on an existing subscription? This outline is what was read, what it means, and a plan.
+
+## 1. What was read
+
+| Source | What it is |
+|---|---|
+| Dan Kieft, *Claude + Blender Got Even Better for Making AI Videos (NEW Method)*, 4 Dec 2026, 15:12, 15K views (transcript read) | Claude builds a block scene in Blender via MCP; an iPhone becomes the Blender camera through the Higgsfield plugin; the recorded take is the reference for Seedance 2.5 or Magi 2 |
+| Dan Kieft, *Claude + Blender Is The Best Way To Make AI Videos (Full Course)*, 2 weeks old, 639K views (transcript read) | The full workflow: block scene → screenshots restyled into "visual anchors" → reference video + anchors + voice clips → Seedance 2.5 |
+| Dan Kieft, *How To Make Your Own AI Cartoon Show*, 181K views (chapters read) | Series consistency: a project with a "master style" skill, story by dictation, character sheets, location plates, scene assembly |
+| Channel @Dankieft (341K subscribers) | Recent titles: Seedance 2.5 guides (787K), a GTA-style trailer, cinematic ads, a tier list of video generators, a cheaper generator ($0.08/s) vs Seedance |
+| github.com/omidvarnia/Open-Higgsfield-AI | MIT web UI (Vite, vanilla JS) over **Muapi.ai, a paid API** — 200+ hosted models. A fork of Anil-matcha's repo, 33 stars, last commit Feb 2026. Nothing runs locally |
+
+## 2. The method, stripped to its logic
+
+1. **The idea first.** Dictate it, have a model turn it into a scene prompt, iterate before building ("this takes 20–30 minutes, so think first").
+2. **A bare block set.** Low-poly blocks: block bodies, block heads, no arms, few props. Too much detail is *copied* by the video model as blocky texture; the video model fills in detail later. One keyframe only, so the camera can act the take.
+3. **A human camera.** The phone's gyro drives the Blender camera (walk mode, joystick, zoom, focal length, aspect 21:9 / 16:9 / 9:16, reset pose, re-take as often as needed). His claim, shown side by side: a hand-held path feels human; a generated path feels "too perfect … robotic".
+4. **Render the take** as a plain grey (clay) video.
+5. **Visual anchors.** Screenshots of the block set are restyled into realistic or cartoon stills (image edit model); with character sheets they lock the look.
+6. **Generate.** Reference video + anchors + character sheets + voice clips + a prompt saying "follow video 1's camera path, framing and timing" → Seedance 2.5 (or the cheaper, slower Magi 2). Match the duration.
+7. **For series:** a master style skill and per-asset skills (character sheet, location plate) so every episode matches.
+
+What makes it work: **the 3D set carries geometry, camera and timing; the model only paints.** That separation is
+what gives consistency across shots, which prompting alone does not.
+
+## 3. Chandra already has most of the chain
+
+| Step in the method | Chandra today | Gap |
+|---|---|---|
+| Idea → scene prompt | Make writers, chains, episode outlines (qwen3:14b), facts grounding | none |
+| Block set | Walkable worlds (`page-kit/terrain.js`), real-street cities (`page-kit/city.js`: buildings, streets, signs, traffic, weather, lights), Hunyuan3D meshes (`looks.avatar`) | no scene-from-a-story builder; no characters *placed and animated* in a set |
+| Human camera | Pages already walk/fly with keys and drag; `ChandraTerrain`/`ChandraCity` expose state hooks | no **camera path recorder**, no phone gyro |
+| Clay render | Headless Chromium already drives the pages for checks; Blender 5.3 is installed on fraymus-home | no frame export; no depth/edge passes |
+| Visual anchors | SDXL / Animagine stills, inpaint worker, 22 looks, style recipes, Depth Anything V2 | no strong *image edit* model ("make this screenshot realistic") |
+| Characters | Hunyuan3D 3-D figures, flat/stick cast, forged sprites, layers (cut-outs) | no character sheet tool for realistic people |
+| Video from reference | **Wan 2.2 TI2V 5B** (image → video) on fraymus-home | **no video-to-video with a control video** — the core missing piece |
+| Voices | VoiceStudio: `vaughn-one`, `overlord`, cloned | none |
+| Music | ACE-Step 1.5 | none |
+| Series style | Style recipes (`looks/recipes.js`), Make chains, episodes | none |
+| Checks | Film checks, seam check, motion score, card ledger | no check that the output *followed* the reference camera |
+
+## 4. Two paths
+
+### A. Free, local (recommended as the default)
+
+- **Set:** Chandra's worlds and cities for exteriors; **Blender headless** (`blender -b -P script.py` on fraymus-home) for interiors and props, driven by a Chandra script generator, not a paid plugin. Open-source Blender MCP servers exist; a plain bpy script is simpler, testable and needs no extra tool.
+- **Camera:** record the camera path in the page: keyboard/drag today, **phone gyro tomorrow** — the page opened on the phone over the tailnet (`DeviceOrientationEvent`; iOS needs HTTPS, which `tailscale serve` provides). Save the path as JSON (time, position, yaw, pitch, focal length) so a take can be replayed, smoothed, or rendered at another aspect.
+- **Render passes:** replay the path headlessly and write three videos: clay, **depth** (the WebGL depth buffer, or Depth Anything on the clay), and **edges**.
+- **Video from reference — to verify before any download:** a control-video model that fits the RTX 5070 (12 GB). Candidates: Wan 2.2 *Fun Control* 5B (depth/pose/canny control video + reference image), VACE for Wan, LTX-Video with control LoRAs. Check licence, size and VRAM first, check `toolbox/registry.json` and `D:\Models` for a copy, then ask.
+- **Visual anchors:** SDXL img2img/inpaint on the screenshot today; a free image-edit model (e.g. Qwen-Image-Edit, Apache-2.0, needs a quantised build for 12 GB) as an upgrade — verify licence and fit first. Avoid FLUX Kontext *dev* for anything sold: its licence is non-commercial.
+- **Cost:** card time only, logged by the card ledger.
+
+### B. Subscription (the plan you already pay for)
+
+- Chandra builds the set, records the take, renders the reference and the anchors locally, then sends **one** finished package to the paid generator (Seedance / Magi through your plan, Higgsfield's MCP, or similar).
+- **Guard rails, learned today:** a paid call is an approval-gated tool, every call is logged with its price, a daily budget stops agents, and **no scheduled job ever calls a paid model** — Hermes's cron jobs spent ~$300 of Ollama cloud credit in a day.
+- Use it where the local model is not good enough yet (photoreal people, lip-sync), and compare the two on the same reference.
+
+Both paths share steps 1–5; only the generator differs. Build those first.
+
+## 5. Plan, smallest useful piece first
+
+1. **Camera recorder** in `city.js` / `terrain.js`: record, reset pose, re-take, save the path; replay it headlessly; export clay + depth video at 16:9, 9:16, 21:9. *Check:* the replay matches the recorded path frame by frame; the depth video is not flat.
+2. **Phone as camera:** the same page on the phone over the tailnet with gyro; walk mode and joystick like the video. *Check:* a hand-held take has measurable jitter and a smooth path; a keyboard take does not.
+3. **Characters on set:** place Hunyuan3D or block figures with simple actions (walk, turn, look) and one keyframe, as in the method.
+4. **Video from reference:** the free control-video model on fraymus-home under the GPU lock. *Check:* the output's camera motion follows the reference (optical-flow or depth comparison per frame), and the motion score is above the existing minimum.
+5. **Visual anchors and character sheets** from set screenshots; style recipes reuse them per series.
+6. **Blender path** for interiors: story → bpy script → block scene → same recorder via an exported camera.
+7. **Paid generator as an optional last step**, gated as above, side by side with the free result.
+
+Each step ends in a Make job, a shelf item and a test, like every other maker.
+
+## 6. Cautions
+
+- **Copy the method, not the product.** Higgsfield's camera/lens preset names are useful vocabulary (focal length, aperture, lens character) and can live in Chandra's recipes as plain descriptions.
+- **Keep the set bare.** His most repeated tip: detail in the block set leaks into the video as texture.
+- **Real people need consent.** Looks' consent rule applies to character sheets made from photos.
+- **Measure, don't trust the demo.** "Feels more human" is his judgement; a jitter/smoothness measure and a follow-the-reference check say whether ours does it.
+- **Open questions for Vaughn:** which plan you already pay for; whether Blender work should run on fraymus-home (where it is installed) or this PC; whether a control-video model download is approved once its licence and size are checked.
