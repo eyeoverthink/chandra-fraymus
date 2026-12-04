@@ -35,6 +35,7 @@ import { installStudioRoutes } from './media/studio.js';
 import { installMakeRoutes } from './media/make.js';
 import { installMakeChainRoutes } from './media/make-chains-service.js';
 import { installWorldRoutes } from './media/world-builder.js';
+import { installTakeRoutes } from './media/take-render.js';
 import { installGameRoutes } from './media/game-builder.js';
 import { installMusicRoutes } from './media/music.js';
 import { installOfflineWikiRoutes } from './media/offline-wiki.js';
@@ -514,6 +515,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installMakeRoutes(app);
   installMakeChainRoutes(app);     // make chains: several makers in a row, each handed the last one's text and file
   installWorldRoutes(app);         // walkable worlds: a place or a picture as a page you can walk through (world-builder.js)
+  installTakeRoutes(app);          // camera takes in a city: replayed as colour, clay and depth reference videos (take-render.js)
   installGameRoutes(app);          // platform games: words or a picture as a winnable, played-through game page (game-builder.js)
   installMusicRoutes(app);         // music: words become a song or an instrumental on our own card, measured and mastered (music.js)
   installMapToolRoutes(app); // offline place lookup and area descriptions from NOMAD's maps (map-tools.js)

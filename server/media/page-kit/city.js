@@ -122,9 +122,13 @@
     'varying vec3 vPos; varying vec3 vNorm; varying vec2 vUv; varying vec3 vCol; varying float vKind; varying vec2 vExtra;',
     'uniform vec3 uEye; uniform vec3 uSun; uniform vec3 uSky; uniform sampler2D uAtlas; uniform float uTime;',
     'uniform float uAmb; uniform float uSunAmt; uniform vec2 uFog; uniform float uWet; uniform float uNight;',
+    'uniform float uPass; uniform float uDepthFar;',
     'float h21(vec2 p){ p = mod(p, 251.0); vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }',
     'void main(){',
     '  vec3 c = vCol; vec3 n = normalize(vNorm); float k = vKind;',
+    // render passes for a take: 1 clay (grey forms, sun shading only), 2 depth (near white, far black)
+    '  if (uPass > 1.5) { float dd = 1.0 - clamp(distance(vPos, uEye) / uDepthFar, 0.0, 1.0); gl_FragColor = vec4(vec3(dd), 1.0); return; }',
+    '  if (uPass > 0.5) { float sh = 0.36 + 0.64*max(dot(n, uSun), 0.0); vec3 g = vec3(0.76) * sh; if (k > 2.5 && k < 7.5) g *= 0.82; gl_FragColor = vec4(g, 1.0); return; }',
     '  float light = uAmb + 0.62*uSunAmt*max(dot(n, uSun), 0.0);',
     '  if (k > 0.5 && k < 1.5) {',                      // walls: storeys of windows, a glass shopfront at street level
     '    float fw = 3.1, fh = 3.4; float y = vUv.y; float H = vExtra.x;',
@@ -713,7 +717,7 @@
     state.triangles = (groundG.count + solidG.count + overG.count) / 3; state.relief = spec.ground ? spec.ground.relief || 0 : 0;
     var attrs = [['aPos', 3, 0], ['aNorm', 3, 3], ['aUv', 2, 6], ['aCol', 3, 8], ['aKind', 1, 11], ['aExtra', 2, 12]].map(function (a) { return [gl.getAttribLocation(prog, a[0]), a[1], a[2]]; });
     function bind(g) { gl.bindBuffer(gl.ARRAY_BUFFER, g.buf); attrs.forEach(function (a) { if (a[0] < 0) return; gl.enableVertexAttribArray(a[0]); gl.vertexAttribPointer(a[0], a[1], gl.FLOAT, false, 56, a[2] * 4); }); }
-    var U = {}; ['uProj', 'uView', 'uEye', 'uSun', 'uSky', 'uAtlas', 'uTime', 'uAmb', 'uSunAmt', 'uFog', 'uWet', 'uNight'].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+    var U = {}; ['uProj', 'uView', 'uEye', 'uSun', 'uSky', 'uAtlas', 'uTime', 'uAmb', 'uSunAmt', 'uFog', 'uWet', 'uNight', 'uPass', 'uDepthFar'].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
     if (atlas) {
       var tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
@@ -1065,9 +1069,142 @@
     }
 
     var last = performance.now(), t0 = last;
+    var DEPTH_FAR = 400, FOV = 1.15;
+    function draw(now, dt, pass) {
+      var w = canvas.clientWidth, h = canvas.clientHeight;
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+      gl.viewport(0, 0, w, h);
+      var sky = look.sky, amb = look.amb;
+      if (look.thunder) {
+        if (now > nextFlash) { flashUntil = now + 110; nextFlash = now + 5000 + Math.random() * 15000; state.flashes = (state.flashes || 0) + 1; }
+        if (now < flashUntil) { sky = [sky[0] * 0.3 + 0.6, sky[1] * 0.3 + 0.62, sky[2] * 0.3 + 0.7]; amb = amb + 0.7; }
+      }
+      gl.uniform3f(U.uSky, sky[0], sky[1], sky[2]); gl.uniform1f(U.uAmb, amb); gl.uniform1f(U.uSunAmt, look.sunAmt);
+      gl.uniform2f(U.uFog, look.fogNear, look.fogFar); gl.uniform1f(U.uWet, look.wet); gl.uniform1f(U.uNight, look.night);
+      gl.uniform1f(U.uPass, pass); gl.uniform1f(U.uDepthFar, DEPTH_FAR);
+      if (pass === 1) gl.clearColor(0.86, 0.87, 0.88, 1); else if (pass === 2) gl.clearColor(0, 0, 0, 1); else gl.clearColor(sky[0], sky[1], sky[2], 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.uniformMatrix4fv(U.uProj, false, perspective(FOV, w / Math.max(1, h), 0.3, 3000));
+      gl.uniformMatrix4fv(U.uView, false, lookDir([state.x, state.y, state.z], state.yaw, state.pitch));
+      gl.uniform3f(U.uEye, state.x, state.y, state.z); gl.uniform1f(U.uTime, (now - t0) / 1000);
+      gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+      // the ground and solid things first, writing depth; then water and streets laid on them in order, tested
+      // against that depth (a hill in front hides a street behind it) but not writing it, pulled forward a little
+      gl.depthMask(true); gl.depthFunc(gl.LESS); bind(groundG); gl.drawArrays(gl.TRIANGLES, 0, groundG.count);
+      bind(solidG); gl.drawArrays(gl.TRIANGLES, 0, solidG.count);
+      if (townG) { bind(townG); gl.drawArrays(gl.TRIANGLES, 0, townG.count); }
+      gl.depthMask(false); gl.depthFunc(gl.LEQUAL); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -6);
+      bind(overG); gl.drawArrays(gl.TRIANGLES, 0, overG.count);
+      gl.disable(gl.POLYGON_OFFSET_FILL); gl.depthMask(true); gl.depthFunc(gl.LESS);
+      // cars and people: moved on the CPU, rebuilt into one dynamic buffer each frame, only those near the eye
+      traffic.update(dt, state.x, state.z);
+      var dynCount = traffic.fill(dynArr, state.x, state.z);
+      gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf); gl.bufferData(gl.ARRAY_BUFFER, dynArr.subarray(0, dynCount * 14), gl.DYNAMIC_DRAW);
+      bind({ buf: dynBuf }); if (dynCount) gl.drawArrays(gl.TRIANGLES, 0, dynCount);
+      if (pass) { state.frames++; return; }   // a take's clay and depth passes: the set and its traffic only
+      var cc = fillCouriers(performance.now() / 1000);
+      if (cc) { gl.bindBuffer(gl.ARRAY_BUFFER, courierBuf); gl.bufferData(gl.ARRAY_BUFFER, courierArr.subarray(0, cc * 14), gl.DYNAMIC_DRAW); bind({ buf: courierBuf }); gl.drawArrays(gl.TRIANGLES, 0, cc); }
+      var bc = fillBeacons(performance.now() / 1000); state.beaconsDrawn = bc / 12;
+      if (bc) { gl.disable(gl.CULL_FACE); gl.bindBuffer(gl.ARRAY_BUFFER, beaconBuf); gl.bufferData(gl.ARRAY_BUFFER, beaconArr.subarray(0, bc * 14), gl.DYNAMIC_DRAW); bind({ buf: beaconBuf }); gl.drawArrays(gl.TRIANGLES, 0, bc); }
+      var pc = fillPrecip(dt); state.precipDrawn = pc / 6;
+      if (pc) { gl.depthMask(false); gl.bindBuffer(gl.ARRAY_BUFFER, precipBuf); gl.bufferData(gl.ARRAY_BUFFER, precipArr.subarray(0, pc * 14), gl.DYNAMIC_DRAW); bind({ buf: precipBuf }); gl.drawArrays(gl.TRIANGLES, 0, pc); gl.depthMask(true); }
+      state.cars = traffic.cars.length; state.people = traffic.people.length; state.lights = traffic.junctions.length; state.redStopped = traffic.redStopped; state.redStopSeconds = +traffic.redStopSeconds.toFixed(1); state.waiting = traffic.waiting; state.waitSeconds = +traffic.waitSeconds.toFixed(1); state.yielding = traffic.yielding; state.carTravel = traffic.carTravel; state.walkTravel = traffic.walkTravel; state.drawnTraffic = dynCount / 3;
+      var err = gl.getError(); if (err) state.glError = 'GL error ' + err;
+      state.frames++;
+    }
+
+
+    // ── takes: record the camera, reset, re-take, replay; draw any moment of a take as colour, clay or depth ─────
+    // R starts and stops recording, P puts the camera back where the take (or the walk) began, O plays the last take.
+    // A take is JSON: { kind:'chandra-take', version:1, fov, aspect, durationS, frames:[[t, x, y, z, yaw, pitch], …] }.
+    var startPose = { x: state.x, y: state.y, z: state.z, yaw: state.yaw, pitch: state.pitch, mode: state.mode };
+    var take = { recording: null, last: null, playing: null, frozen: false };
+    function pose() { return { x: state.x, y: state.y, z: state.z, yaw: state.yaw, pitch: state.pitch, mode: state.mode }; }
+    function setPose(p) { state.x = p.x; state.y = p.y; state.z = p.z; state.yaw = p.yaw; state.pitch = p.pitch; if (p.mode) state.mode = p.mode; }
+    function recordSample(now) {
+      var r = take.recording, t = (now - r.at) / 1000;
+      if (r.frames.length && t - r.frames[r.frames.length - 1][0] < 1 / 60) return;
+      r.frames.push([+t.toFixed(4), +state.x.toFixed(3), +state.y.toFixed(3), +state.z.toFixed(3), +state.yaw.toFixed(5), +state.pitch.toFixed(5)]);
+    }
+    function startRecording() { take.playing = null; take.recording = { at: performance.now(), from: pose(), frames: [] }; state.recording = true; }
+    function stopRecording() {
+      var r = take.recording; take.recording = null; state.recording = false;
+      if (!r || r.frames.length < 2) return null;
+      var w = canvas.clientWidth, h = canvas.clientHeight;
+      take.last = { kind: 'chandra-take', version: 1, page: location.pathname, fov: FOV, aspect: +(w / Math.max(1, h)).toFixed(4), mode: r.from.mode, durationS: r.frames[r.frames.length - 1][0], frames: r.frames };
+      state.takes = (state.takes || 0) + 1; offerDownload(take.last);
+      return take.last;
+    }
+    function resetPose() { take.playing = null; setPose(take.last ? frameToPose(take.last.frames[0], take.last.mode) : startPose); }
+    function frameToPose(f, mode) { return { x: f[1], y: f[2], z: f[3], yaw: f[4], pitch: f[5], mode: mode }; }
+    // linear between samples; yaw the short way round
+    function sampleTake(tk, t) {
+      var F = tk.frames, i = 0;
+      if (t <= F[0][0]) return frameToPose(F[0], tk.mode);
+      if (t >= F[F.length - 1][0]) return frameToPose(F[F.length - 1], tk.mode);
+      var lo = 0, hi = F.length - 1; while (hi - lo > 1) { i = (lo + hi) >> 1; if (F[i][0] <= t) lo = i; else hi = i; }
+      var a = F[lo], b = F[hi], u = (t - a[0]) / Math.max(1e-6, b[0] - a[0]);
+      var dy = b[4] - a[4]; dy = dy - Math.round(dy / (2 * Math.PI)) * 2 * Math.PI;
+      return { x: a[1] + (b[1] - a[1]) * u, y: a[2] + (b[2] - a[2]) * u, z: a[3] + (b[3] - a[3]) * u, yaw: a[4] + dy * u, pitch: a[5] + (b[5] - a[5]) * u, mode: tk.mode };
+    }
+    var takeEl = document.createElement('div');
+    takeEl.id = 'take';
+    takeEl.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:5;font:13px system-ui,sans-serif;color:#fff;background:rgba(0,0,0,.55);padding:6px 10px;border-radius:8px;pointer-events:auto';
+    document.body.appendChild(takeEl);
+    var takeLink = null;
+    function offerDownload(tk) {
+      try {
+        if (takeLink) URL.revokeObjectURL(takeLink.href);
+        takeLink = document.createElement('a');
+        takeLink.href = URL.createObjectURL(new Blob([JSON.stringify(tk)], { type: 'application/json' }));
+        takeLink.download = 'take-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+        takeLink.textContent = 'Save take (' + tk.durationS.toFixed(1) + ' s)'; takeLink.style.color = '#ffd166'; takeLink.style.marginLeft = '8px';
+      } catch (e) { takeLink = null; }
+    }
+    var hudKey = '';
+    function updateTakeHud(now) {
+      var text = take.recording ? '● REC ' + ((now - take.recording.at) / 1000).toFixed(1) + ' s · R to stop'
+        : take.playing ? '▶ playing take · ' + ((now - take.playing.at) / 1000).toFixed(1) + ' s'
+        : take.last ? 'Take ' + take.last.durationS.toFixed(1) + ' s · O play · P reset · R re-take'
+        : 'R record a camera take · P reset pose';
+      var key = text.replace(/[\d.]+ s/g, '') + (take.recording || take.playing ? Math.floor(now / 100) : '') + (takeLink ? takeLink.href : '');
+      if (key === hudKey) return; hudKey = key;
+      takeEl.textContent = text; if (takeLink && !take.recording) takeEl.appendChild(takeLink);
+    }
+    addEventListener('keydown', function (e) {
+      if (e.repeat) return;
+      if (e.code === 'KeyR') { if (take.recording) stopRecording(); else startRecording(); }
+      else if (e.code === 'KeyP') resetPose();
+      else if (e.code === 'KeyO' && take.last && !take.recording) { setPose(frameToPose(take.last.frames[0], take.last.mode)); take.playing = { take: take.last, at: performance.now() }; }
+    });
+    var PASSES = { color: 0, clay: 1, depth: 2 };
+    Object.assign(window.__chandraCity, {
+      startRecording: startRecording, stopRecording: stopRecording, resetPose: resetPose, lastTake: function () { return take.last; },
+      sampleTake: sampleTake, pose: pose, setPose: setPose,
+      // stop the live loop and draw exactly one moment of a take, returned as an image (used by the take renderer)
+      freeze: function (on) { take.frozen = !!on; },
+      renderFrame: function (o) {
+        var p = o.take ? sampleTake(o.take, o.t || 0) : o.pose;
+        if (p) setPose(p);
+        if (o.take && o.take.fov) FOV = o.take.fov;
+        var tms = (o.time != null ? o.time : (o.t || 0)) * 1000;
+        draw(t0 + tms, o.dt != null ? o.dt : 1 / 24, PASSES[o.pass] || 0);
+        var url = canvas.toDataURL(o.type || 'image/jpeg', o.quality || 0.9);
+        if (!o.stats) return url;
+        // brightness spread of a small copy, read in the same task (the drawing buffer is not kept after it)
+        var sc = document.createElement('canvas'); sc.width = 64; sc.height = 36; var sx = sc.getContext('2d');
+        sx.drawImage(canvas, 0, 0, 64, 36); var d = sx.getImageData(0, 0, 64, 36).data, sum = 0, sq = 0, n = d.length / 4;
+        for (var i = 0; i < d.length; i += 4) { var v = (d[i] + d[i + 1] + d[i + 2]) / 3; sum += v; sq += v * v; }
+        var mean = sum / n; return { url: url, mean: mean, std: Math.sqrt(Math.max(0, sq / n - mean * mean)) };
+      },
+    });
     function frame(now) {
+      if (take.frozen) { requestAnimationFrame(frame); return; }   // a take is being rendered frame by frame
       var dt = Math.min(0.1, (now - last) / 1000); last = now;
-      var k = function (c) { return keys[c] || held[c]; };
+      if (take.playing) {
+        var pt = (now - take.playing.at) / 1000;
+        if (pt > take.playing.take.durationS) take.playing = null; else setPose(sampleTake(take.playing.take, pt));
+      }
+      var k = take.playing ? function () { return false; } : function (c) { return keys[c] || held[c]; };
       var run = state.mode === 'walk' && (k('ShiftLeft') || k('ShiftRight')), speed = state.mode === 'fly' ? 28 : run ? 11 : 4.5;
       if (k('ArrowLeft')) state.yaw -= 1.6 * dt; if (k('ArrowRight')) state.yaw += 1.6 * dt;
       var fwd = (k('KeyW') || k('ArrowUp') ? 1 : 0) - (k('KeyS') || k('ArrowDown') ? 1 : 0), side = (k('KeyD') ? 1 : 0) - (k('KeyA') ? 1 : 0);
@@ -1086,43 +1223,9 @@
       state.ground = gnd;
       var lim = ext * 1.5; state.x = Math.max(-lim, Math.min(lim, state.x)); state.z = Math.max(-lim, Math.min(lim, state.z));
 
-      var w = canvas.clientWidth, h = canvas.clientHeight;
-      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-      gl.viewport(0, 0, w, h);
-      var sky = look.sky, amb = look.amb;
-      if (look.thunder) {
-        if (now > nextFlash) { flashUntil = now + 110; nextFlash = now + 5000 + Math.random() * 15000; state.flashes = (state.flashes || 0) + 1; }
-        if (now < flashUntil) { sky = [sky[0] * 0.3 + 0.6, sky[1] * 0.3 + 0.62, sky[2] * 0.3 + 0.7]; amb = amb + 0.7; }
-      }
-      gl.uniform3f(U.uSky, sky[0], sky[1], sky[2]); gl.uniform1f(U.uAmb, amb); gl.uniform1f(U.uSunAmt, look.sunAmt);
-      gl.uniform2f(U.uFog, look.fogNear, look.fogFar); gl.uniform1f(U.uWet, look.wet); gl.uniform1f(U.uNight, look.night);
-      gl.clearColor(sky[0], sky[1], sky[2], 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      gl.uniformMatrix4fv(U.uProj, false, perspective(1.15, w / Math.max(1, h), 0.3, 3000));
-      gl.uniformMatrix4fv(U.uView, false, lookDir([state.x, state.y, state.z], state.yaw, state.pitch));
-      gl.uniform3f(U.uEye, state.x, state.y, state.z); gl.uniform1f(U.uTime, (now - t0) / 1000);
-      gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
-      // the ground and solid things first, writing depth; then water and streets laid on them in order, tested
-      // against that depth (a hill in front hides a street behind it) but not writing it, pulled forward a little
-      gl.depthMask(true); gl.depthFunc(gl.LESS); bind(groundG); gl.drawArrays(gl.TRIANGLES, 0, groundG.count);
-      bind(solidG); gl.drawArrays(gl.TRIANGLES, 0, solidG.count);
-      if (townG) { bind(townG); gl.drawArrays(gl.TRIANGLES, 0, townG.count); }
-      gl.depthMask(false); gl.depthFunc(gl.LEQUAL); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -6);
-      bind(overG); gl.drawArrays(gl.TRIANGLES, 0, overG.count);
-      gl.disable(gl.POLYGON_OFFSET_FILL); gl.depthMask(true); gl.depthFunc(gl.LESS);
-      // cars and people: moved on the CPU, rebuilt into one dynamic buffer each frame, only those near the eye
-      traffic.update(dt, state.x, state.z);
-      var dynCount = traffic.fill(dynArr, state.x, state.z);
-      gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf); gl.bufferData(gl.ARRAY_BUFFER, dynArr.subarray(0, dynCount * 14), gl.DYNAMIC_DRAW);
-      bind({ buf: dynBuf }); if (dynCount) gl.drawArrays(gl.TRIANGLES, 0, dynCount);
-      var cc = fillCouriers(performance.now() / 1000);
-      if (cc) { gl.bindBuffer(gl.ARRAY_BUFFER, courierBuf); gl.bufferData(gl.ARRAY_BUFFER, courierArr.subarray(0, cc * 14), gl.DYNAMIC_DRAW); bind({ buf: courierBuf }); gl.drawArrays(gl.TRIANGLES, 0, cc); }
-      var bc = fillBeacons(performance.now() / 1000); state.beaconsDrawn = bc / 12;
-      if (bc) { gl.disable(gl.CULL_FACE); gl.bindBuffer(gl.ARRAY_BUFFER, beaconBuf); gl.bufferData(gl.ARRAY_BUFFER, beaconArr.subarray(0, bc * 14), gl.DYNAMIC_DRAW); bind({ buf: beaconBuf }); gl.drawArrays(gl.TRIANGLES, 0, bc); }
-      var pc = fillPrecip(dt); state.precipDrawn = pc / 6;
-      if (pc) { gl.depthMask(false); gl.bindBuffer(gl.ARRAY_BUFFER, precipBuf); gl.bufferData(gl.ARRAY_BUFFER, precipArr.subarray(0, pc * 14), gl.DYNAMIC_DRAW); bind({ buf: precipBuf }); gl.drawArrays(gl.TRIANGLES, 0, pc); gl.depthMask(true); }
-      state.cars = traffic.cars.length; state.people = traffic.people.length; state.lights = traffic.junctions.length; state.redStopped = traffic.redStopped; state.redStopSeconds = +traffic.redStopSeconds.toFixed(1); state.waiting = traffic.waiting; state.waitSeconds = +traffic.waitSeconds.toFixed(1); state.yielding = traffic.yielding; state.carTravel = traffic.carTravel; state.walkTravel = traffic.walkTravel; state.drawnTraffic = dynCount / 3;
-      var err = gl.getError(); if (err) state.glError = 'GL error ' + err;
-      state.frames++;
+      draw(now, dt, 0);
+      if (take.recording) recordSample(now);
+      updateTakeHud(now);
 
       // the nearest named place, for the HUD
       var near = null;
