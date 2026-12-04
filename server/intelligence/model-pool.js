@@ -39,8 +39,15 @@ export function parseHosts(spec, { fallbackRemote = '' } = {}) {
   const hosts = [], refused = [];
   let remoteIndex = 0;
   for (const part of raw.split(',').map(s => s.trim()).filter(Boolean)) {
-    if (part === 'local') { if (!hosts.some(h => h.local)) hosts.push({ name: 'local', local: true, url: OLLAMA_URL, model: null, slots: Infinity, slow: 1 }); continue; }
     const [main, ...opts] = part.split('|').map(s => s.trim());
+    if (main === 'local') {
+      // "local|ctx=16384": this PC's default model is loaded at that window. Without it the model's own Modelfile decides
+      // (fraynix-dna:8b asks for 24,576, which spills half of it onto the CPU of the 8 GB card).
+      const lo = Object.fromEntries(opts.map(x => x.split('=').map(y => y.trim())).filter(([k, v]) => k && v));
+      const lctx = parseInt(lo.ctx, 10);
+      if (!hosts.some(h => h.local)) hosts.push({ name: 'local', local: true, url: OLLAMA_URL, model: null, slots: Infinity, slow: 1, ctx: Number.isFinite(lctx) ? Math.min(40960, Math.max(2048, lctx)) : null });
+      continue;
+    }
     const eq = main.indexOf('='), at = main.lastIndexOf('@');
     if (eq <= 0 || at <= eq + 1) { refused.push({ entry: part, reason: 'expected name=model@url' }); continue; }
     const name = main.slice(0, eq).trim(), model = main.slice(eq + 1, at).trim(), c = classifyUrl(main.slice(at + 1).trim());
@@ -151,7 +158,7 @@ function expectedSeconds(h, s) {
 // costs no card time; interactive and agent calls keep trying, as before.
 const speeds = new Map();      // `${host}|${model}` → { pps: prompt tokens/s, gps: generated tokens/s, n }
 const replyTokens = new Map(); // label → typical generated tokens (EMA), so a short-answer caller is not judged by its cap
-const CHARS_PER_TOKEN = 3.6, SPEED_EMA = 0.3, TOO_SLOW_SHARE = 0.85;
+const CHARS_PER_TOKEN = 3.6, SPEED_EMA = 0.3, TOO_SLOW_SHARE = 0.85, HOPELESS_SHARE = 2;
 /** Learn from one finished reply (Ollama's prompt_eval_* and eval_* fields; durations in ns). */
 export function learnSpeed(host, model, label, data) {
   const pc = Number(data?.prompt_eval_count) || 0, pd = Number(data?.prompt_eval_duration) || 0, ec = Number(data?.eval_count) || 0, ed = Number(data?.eval_duration) || 0;
@@ -186,20 +193,30 @@ const note = (reason) => { stats.fallbacks++; const k = String(reason).replace(/
 export async function runOnPool({ model = null, priority = 'goal', label = 'model', timeoutMs = 180_000, promptChars = 0, maxTokens = 2048 } = {}, attempt) {
   stats.calls++;
   const tried = [];
-  // machines that would overrun this call's limit: left out for background work, tried last for a person or an agent
-  const all = await candidates(model), tooSlowFor = [];
+  // machines that would overrun this call's limit: left out for background work, tried last for a person or an agent,
+  // and left out for everyone when hopeless (estimate over HOPELESS_SHARE of the limit: a 10,000-token agent prompt
+  // on a CPU machine reading 20 tokens/s ran 23 minutes and failed). A machine whose context window is smaller than
+  // the prompt is left out too: Ollama would silently drop the start of the prompt.
+  const all = await candidates(model), tooSlowFor = [], hopeless = new Set();
+  const promptTokens = promptChars / CHARS_PER_TOKEN;
   const fits = all.filter(c => {
+    if (c.h.ctx && promptTokens > c.h.ctx * 0.95) {
+      tooSlowFor.push({ name: c.h.name, why: `context ${c.h.ctx} tokens is smaller than the prompt (~${Math.round(promptTokens)})` });
+      hopeless.add(c); return false;
+    }
     const est = estimateCall(speeds.get(`${c.h.name}|${c.model}`), { promptChars, maxTokens, typicalReply: replyTokens.get(label) ?? null });
     if (!tooSlow(est, Math.round(timeoutMs * c.h.slow))) return true;
     tooSlowFor.push({ name: c.h.name, why: `would need about ${Math.round(est)} s of ${Math.round(timeoutMs * c.h.slow / 1000)} s` });
+    if (est > (timeoutMs * c.h.slow / 1000) * HOPELESS_SHARE) hopeless.add(c);
     return false;
   });
-  if (!fits.length && tooSlowFor.length && deferrable(priority)) {
+  const lastResort = all.filter(c => !fits.includes(c) && !hopeless.has(c));
+  if (!fits.length && tooSlowFor.length && (deferrable(priority) || !lastResort.length)) {
     stats.tooSlow = (stats.tooSlow || 0) + 1;
     note(`too slow right now: ${tooSlowFor.map(x => `${x.name} ${x.why}`).join('; ')}`);
     throw Object.assign(new Error(`no machine can finish this in time right now (${tooSlowFor.map(x => `${x.name}: ${x.why}`).join('; ')}); try again when a faster one is free`), { code: 'model_pool_too_slow', tooSlowFor });
   }
-  const order = deferrable(priority) ? fits : [...fits, ...all.filter(c => !fits.includes(c))];
+  const order = deferrable(priority) ? fits : [...fits, ...lastResort];
   for (const c of order) {
     const { h, s } = c;
     const t = Math.round(timeoutMs * h.slow), t0 = now();
@@ -208,7 +225,7 @@ export async function runOnPool({ model = null, priority = 'goal', label = 'mode
     const charged = fn => timedCard({ machine: h.name, card: h.slow > 1 ? 'cpu' : 'gpu', kind: 'model', label, detail: { model: c.model } }, fn);
     try {
       let result;
-      if (h.local) result = await withOllama(priority, () => charged(() => attempt({ url: h.url, model: c.model, think: undefined, timeoutMs: t, local: true, name: h.name })), { label });
+      if (h.local) result = await withOllama(priority, () => charged(() => attempt({ url: h.url, model: c.model, think: undefined, timeoutMs: t, local: true, name: h.name, ctx: h.ctx || null })), { label });
       else {
         if (s.inFlight >= h.slots) await waitForSlot(h, s);
         s.inFlight++;
@@ -291,7 +308,10 @@ export async function poolChat(messages, { model = null, priority = 'goal', labe
  * after the reply started and is not retried elsewhere.
  */
 export async function poolStream(body, { model = null, priority = 'agent_run', label = 'stream', timeoutMs = 120_000 } = {}, onResponse) {
-  return runOnPool({ model, priority, label, timeoutMs }, async ({ url, model: m, think, timeoutMs: t, keepAlive, name, local, ctx }) => {
+  // An agent prompt is mostly tool schemas; without this the estimate saw an empty prompt and sent 10,000 tokens to a CPU machine.
+  const promptChars = (body?.messages || []).reduce((n, m) => n + String(m?.content || '').length, 0) + (body?.tools ? JSON.stringify(body.tools).length : 0);
+  const maxTokens = Number(body?.options?.num_predict) > 0 ? Number(body.options.num_predict) : 2048;
+  return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, name, local, ctx }) => {
     const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(t),
       body: JSON.stringify({ ...body, model: m, ...(ctx ? { options: { ...(body.options || {}), num_ctx: body.options?.num_ctx || ctx } } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
     if (!res.ok) throw new Error(`Ollama ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);

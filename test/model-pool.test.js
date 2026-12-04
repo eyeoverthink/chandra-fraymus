@@ -158,6 +158,30 @@ test('background work is not sent to a machine that cannot finish it in time: it
   pc.st.speed = null; reset();
 });
 
+test('an agent prompt is measured, so a machine whose window is smaller than it, or that could never finish, is left out', async () => {
+  reset(); await checkAllHosts();
+  // ~10,000 tokens of messages and tool schemas, as an agent run sends
+  const body = { model: undefined, stream: true, messages: [{ role: 'system', content: 'y'.repeat(16000) }, { role: 'user', content: 'go' }],
+    tools: Array.from({ length: 24 }, (_, i) => ({ type: 'function', function: { name: 'tool_' + i, description: 'z'.repeat(800), parameters: { type: 'object', properties: {} } } })) };
+  home.st.mode = 'drive';
+  const vpsBefore = vps.st.chats;
+  const out = await poolStream(body, { label: 'agent', timeoutMs: 120_000 }, (res, host) => readAll(res).then(t => `${host}: ${t}`));
+  assert.match(out, /^local:/, 'answered by this PC');
+  assert.equal(vps.st.chats, vpsBefore, 'the 8,192-token CPU machine never received a ~10k-token prompt it would have cut');
+  // This PC measured hopeless for that prompt (4 tokens/s read): the agent call now fails at once instead of tying it up.
+  pc.st.speed = { prompt_eval_count: 1000, prompt_eval_duration: 250e9, eval_count: 100, eval_duration: 25e9 };
+  await poolChat([{ role: 'user', content: 'x'.repeat(4000) }], { label: 'warm-up' });
+  const pcBefore = pc.st.chats;
+  await assert.rejects(() => poolStream(body, { label: 'agent', timeoutMs: 120_000 }, res => readAll(res)), e => e.code === 'model_pool_too_slow');
+  assert.equal(pc.st.chats, pcBefore, 'nothing was sent');
+  pc.st.speed = null; reset();
+});
+
+test('this PC is asked for its window when local|ctx= is set', async () => {
+  const { parseHosts: ph } = await import('../server/intelligence/model-pool.js');
+  assert.equal(ph('home=qwen3:14b@http://100.99.98.101:11434, local|ctx=16384, kvm2=qwen3:4b@http://100.72.161.48:11434|slow=3').hosts.find(h => h.local).ctx, 16384);
+});
+
 test.after(() => { for (const f of [home, vps, pc]) f.srv.close(); });
 
 test('every call to a machine asks for that machine\'s context window, so Ollama never cuts the prompt at 4,096 tokens', () => {
@@ -166,6 +190,7 @@ test('every call to a machine asks for that machine\'s context window, so Ollama
   assert.equal(by.home.ctx, 12288, 'a card machine: 12,288 (an agent prompt with tool schemas is ~10k tokens)');
   assert.equal(by.kvm2.ctx, 8192, 'a slow CPU machine: 8,192');
   assert.equal(by.big.ctx, 24576, 'ctx= sets it');
-  assert.equal(by.local.ctx, undefined, 'this PC keeps the size its own model sets');
+  assert.equal(by.local.ctx, null, 'this PC keeps the size its own model sets unless local|ctx= is given');
+  assert.equal(parseHosts('local|ctx=16384').hosts[0].ctx, 16384, 'local|ctx= sets the window for this PC');
   assert.equal(parseHosts('x=m@http://100.99.98.103:11434|ctx=999999').hosts[0].ctx, 40960, 'clamped to what qwen3 supports');
 });
