@@ -10,9 +10,10 @@ const triArea = (ring, t) => { let a = 0; for (let i = 0; i < t.length; i += 3) 
 
 // Serves a city page the way /sites does: the page, and weather.js beside it (answered here with no weather, or the
 // forecast a test passes). Same Content-Security-Policy as the real /sites route.
-function sitePage(html, weather = { available: false, reason: 'test page' }) {
+function sitePage(html, weather = { available: false, reason: 'test page' }, signals = { available: false, reason: 'test page' }) {
   return (req, res) => {
     res.setHeader('Content-Security-Policy', "default-src 'self' 'unsafe-inline' data:; connect-src 'none'");
+    if (req.url.startsWith('/signals.js')) { res.setHeader('Content-Type', 'application/javascript'); return res.end(`window.__chandraSignals && window.__chandraSignals(${JSON.stringify(signals)});`); }
     if (req.url.startsWith('/weather.js')) { res.setHeader('Content-Type', 'application/javascript'); return res.end(`window.__chandraWeather && window.__chandraWeather(${JSON.stringify(weather)});`); }
     res.setHeader('Content-Type', 'text/html'); res.end(html);
   };
@@ -217,4 +218,48 @@ test('live weather: a thunderstorm forecast brings rain with the wind, lightning
   assert.equal(c.st.weather.thunder, false);
   const none = await read(await serve({ available: false, reason: 'outside the US' }));
   assert.equal(none.st.weather.available, false); assert.equal(none.wx, '', 'no weather line when none is known');
+});
+
+test('a tuned plan drives the lights it matches, with exactly the simulator\'s timing; the rest keep theirs', async () => {
+  const { signalPlan, lightAt } = await import('../server/media/traffic-lab.js');
+  const roads = [{ line: [[-140, 0], [140, 0]], w: 12, major: true, path: false }, { line: [[0, -140], [0, 140]], w: 10, path: false }, { line: [[80, 0], [80, 120]], w: 8, path: false }];
+  const code = { g: 'green', y: 'amber', r: 'red' };
+  for (const [axis, phase0Along] of [[0, 'x'], [Math.PI / 2, 'z']]) {
+    const T = kit().makeTraffic(roads, [], 1, { x: 0, z: 0 }, () => 0, 3);
+    const n = T.applyPlan([{ x: 3, z: -2, axis, cycle: 45, split: 0.7, offset: 5 }]);
+    assert.equal(n, 1, 'only the junction within 20 m follows the plan');
+    const j = T.junctions.find(q => Math.abs(q.x) < 1), other = T.junctions.find(q => Math.abs(q.x - 80) < 1);
+    assert.ok(j.plan && !other.plan);
+    // which of the page's axes runs along x
+    const axX = j.arms.find(a => Math.abs(Math.sin(a.ang)) < 0.1).axis;
+    const pageAxisOfPhase0 = phase0Along === 'x' ? axX : 1 - axX;
+    const sig = signalPlan({ cycle: 45, split: 0.7, amber: 3, allRed: 1 });
+    for (let t = 0; t < 90; t += 0.5) {
+      assert.equal(code[T.lightAtTime(j, pageAxisOfPhase0, t)], lightAt(sig, 0, t + 5), `phase 0 at t=${t}`);
+      assert.equal(code[T.lightAtTime(j, 1 - pageAxisOfPhase0, t)], lightAt(sig, 1, t + 5), `phase 1 at t=${t}`);
+    }
+    T.applyPlan([]);
+    assert.ok(!j.plan, 'an empty plan puts the fixed timing back');
+  }
+});
+
+test('the page loads signals.js, applies the plan and says so', async t => {
+  const { cityPage } = await import('../server/media/world-builder.js');
+  const { withBrowserPage, closeBrowser } = await import('../server/media/page-builder.js');
+  const block = (x, z, w, d, h) => ({ ring: [[x, z], [x + w, z], [x + w, z + d], [x, z + d]], h, kind: 'building' });
+  const city = { radiusM: 150, buildings: [block(20, 20, 20, 20, 25), block(-40, -40, 15, 15, 12)],
+    roads: [{ line: [[-120, 0], [120, 0]], w: 10, major: true, path: false }, { line: [[0, -120], [0, 120]], w: 10, path: false }], green: [], water: [], signs: [], start: { x: 0, z: 30, yaw: 0 },
+    stats: { buildings: 2, mappedHeights: 2, estimatedHeights: 0, signs: 0, roads: 2, green: 0, water: 0, tiles: 0 } };
+  const html = cityPage({ name: 'Signal Street', summary: 'A test crossing.', city });
+  const plan = { available: true, tuningId: 'tt-test', holdout: { before: 32.3, after: 17.6 }, lights: [{ x: 1, z: 1, axis: 0, cycle: 45, split: 0.6, offset: 0 }] };
+  const sv = createServer(sitePage(html, undefined, plan)); await new Promise(r => sv.listen(0, '127.0.0.1', r));
+  t.after(async () => { await new Promise(r => sv.close(r)); await closeBrowser(); });
+  const seen = await withBrowserPage(async page => {
+    await page.goto(`http://127.0.0.1:${sv.address().port}/`, { waitUntil: 'load' });
+    await page.waitForFunction(() => window.__chandraCity && window.__chandraCity.state().signals && window.__chandraCity.state().signals.tuned > 0, { timeout: 15000 });
+    return page.evaluate(() => ({ s: window.__chandraCity.state().signals, text: document.getElementById('sig').textContent }));
+  });
+  assert.equal(seen.s.tuned, 1);
+  assert.equal(seen.s.tuningId, 'tt-test');
+  assert.match(seen.text, /1 of 1 on the plan Chandra tuned.*32\.3 → 17\.6/);
 });

@@ -79,3 +79,27 @@ test('service: a failed gate refuses the tuning', async () => {
   assert.equal(t.status, 'refused');
   assert.match(t.result.reason, /simulator_not_validated/);
 });
+
+test('service: a kept plan is served for a point inside its area, moved into that point\'s frame; outside it, none', async () => {
+  const svc = await import('../server/media/traffic-tuner-service.js');
+  const { db } = await import('../server/db.js');
+  const { localFrame } = await import('../server/media/city-data.js');
+  const c = { lat: 37.788, lon: -122.4075 };
+  const plan = [{ junction: 1, x: 0, z: 0, axis: 1.5708, cycle: 45, split: 0.6, offset: 7 }, { junction: 2, x: 120, z: -80, axis: 0, cycle: 45, split: 0.5, offset: 0 }];
+  db.prepare(`INSERT INTO traffic_tunings (id, place, lat, lon, radius_m, vph, status, stage, result, plan, created_at, finished_at) VALUES ('tt-frame', 'X', ?, ?, 600, 2400, 'kept', 'done', ?, ?, 1, 2)`)
+    .run(c.lat, c.lon, JSON.stringify({ reason: 'test', holdout: { before: 30, after: 20 } }), JSON.stringify(plan));
+  const p = localFrame(c).toLonLat(100, 0);                     // 100 m east of the tuning's centre
+  const got = svc.planForPoint(p.lat, p.lon);
+  assert.equal(got.available, true); assert.equal(got.tuningId, 'tt-frame');
+  assert.ok(Math.abs(got.lights[0].x + 100) < 0.5 && Math.abs(got.lights[0].z) < 0.5, JSON.stringify(got.lights[0]));
+  assert.ok(Math.abs(got.lights[1].x - 20) < 0.5 && Math.abs(got.lights[1].z + 80) < 0.5);
+  assert.equal(got.lights[0].offset, 7);
+  const far = localFrame(c).toLonLat(400, 0);                   // beyond half the 600 m radius
+  assert.equal(svc.planForPoint(far.lat, far.lon).available, false);
+  assert.match(svc.siteSignalsScript({ a: '</script>' }), /\u003c\/script>/);
+  // a city that already has a kept plan does not start another; one with none does
+  assert.equal(svc.tuneForCity({ lat: p.lat, lon: p.lon, name: 'X' }, { start: () => { throw new Error('should not start'); } }).started, false);
+  let started = null;
+  const r = svc.tuneForCity({ lat: far.lat + 1, lon: far.lon, name: 'Y' }, { start: a => { started = a; return { id: 'tt-new' }; } });
+  assert.equal(r.started, true); assert.equal(started.source, 'city'); assert.equal(started.radiusM, 600);
+});

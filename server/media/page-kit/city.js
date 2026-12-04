@@ -331,7 +331,15 @@
         var r = drive[o.ri]; (r.jl = r.jl || []).push({ s: o.s, j: ji, axis: arm.axis, crossW: j.crossW[arm.axis] });
       });
     });
+    // A tuned plan (Chandra's, from the simulator) replaces a junction's fixed timing: two phases, each green → amber 3 s
+    // → all-red 1 s, the plan's split of the green, its cycle and offset — the simulator's signalPlan()/lightAt().
+    function planLight(pl, axis, t) {
+      var phase = pl.flip ? 1 - axis : axis, u = (((t + pl.offset) % pl.cycle) + pl.cycle) % pl.cycle;
+      for (var i = 0; i < pl.steps.length; i++) { var st = pl.steps[i]; if (u < st.dur) return st.phase === phase ? st.state : 'r'; u -= st.dur; }
+      return 'r';
+    }
     function light(j, axis, t) {
+      if (j.plan) return planLight(j.plan, axis, t);
       var tt = (t + j.off) % CYCLE;
       if (axis === 0) return tt < GREEN ? 'g' : tt < GREEN + YELLOW ? 'y' : 'r';
       return tt < GREEN + YELLOW ? 'r' : tt < 2 * GREEN + YELLOW ? 'g' : 'y';
@@ -348,7 +356,27 @@
       return best;
     }
 
-    var T = { cars: cars, people: people, junctions: junctions, carTravel: 0, walkTravel: 0, t: 0, redStopped: 0, redStopSeconds: 0, waiting: 0, waitSeconds: 0, yielding: 0,
+    // Match the plan's lights to these junctions by position (≤ 20 m); phase 0 goes to whichever of the junction's two
+    // axes lies along the plan's phase-0 street. Junctions with no light in the plan keep their fixed timing.
+    function applyPlan(lights) {
+      var n = 0;
+      junctions.forEach(function (j) {
+        j.plan = null;
+        var best = null;
+        (lights || []).forEach(function (L) { var d = Math.hypot(L.x - j.x, L.z - j.z); if (d <= 20 && (!best || d < best.d)) best = { d: d, L: L }; });
+        if (!best) return;
+        var L = best.L, green = L.cycle - 2 * (3 + 1);
+        if (!(green >= 8)) return;
+        var a0 = j.arms[0].ang, d = Math.abs((((a0 - L.axis) % Math.PI) + Math.PI) % Math.PI), along = d < Math.PI / 4 || d > 3 * Math.PI / 4;
+        var g0 = green * L.split;
+        j.plan = { cycle: L.cycle, offset: L.offset || 0, flip: !along, split: L.split,
+          steps: [{ phase: 0, state: 'g', dur: g0 }, { phase: 0, state: 'y', dur: 3 }, { phase: 0, state: 'r', dur: 1 },
+                  { phase: 1, state: 'g', dur: green - g0 }, { phase: 1, state: 'y', dur: 3 }, { phase: 1, state: 'r', dur: 1 }] };
+        n++;
+      });
+      return n;
+    }
+    var T = { applyPlan: applyPlan, lightAtTime: light, cars: cars, people: people, junctions: junctions, carTravel: 0, walkTravel: 0, t: 0, redStopped: 0, redStopSeconds: 0, waiting: 0, waitSeconds: 0, yielding: 0,
       maxVerts: (cars.length * 11 * 12 + people.length * 7 * 12 + junctions.reduce(function (n, j) { return n + j.arms.length * 5; }, 0) * 36) * 3 + 3 };
     T.light = function (j, axis) { return light(j, axis, T.t); };
     // where a person is now (for screenshots): the same placement fill() draws
@@ -491,7 +519,8 @@
       fogNear: Math.round(near), fogFar: Math.round(Math.max(near + 60, far)),
       windX: from == null ? 0 : +(Math.sin(to) * mps).toFixed(2), windZ: from == null ? 0 : +(-Math.cos(to) * mps).toFixed(2) };
   }
-  var pendingWeather = null, applyWeather = null;
+  var pendingWeather = null, applyWeather = null, pendingSignals = null, applySignals = null;
+  function setSignals(p) { if (applySignals) applySignals(p); else pendingSignals = p; }
   function setWeather(w) { if (applyWeather) applyWeather(w); else pendingWeather = w; }
 
   function mount(canvas, spec) {
@@ -576,6 +605,19 @@
     });
 
     var traffic = makeTraffic(R, signs, spec.seed || 1, spec.start, G, spec.lightGreen);
+    // the tuned light plan (signals.js): which junctions follow it, and a line saying so
+    state.signals = { tuned: 0, of: traffic.junctions.length, reason: 'not loaded' };
+    var sigEl = document.getElementById('sig');
+    applySignals = function (p) {
+      var n = p && p.available ? traffic.applyPlan(p.lights) : traffic.applyPlan([]);
+      state.signals = { tuned: n, of: traffic.junctions.length, reason: p && p.available ? null : (p && p.reason) || 'none', tuningId: p && p.tuningId || null };
+      if (sigEl) {
+        var h = p && p.holdout;
+        sigEl.textContent = n ? 'Traffic lights: ' + n + ' of ' + traffic.junctions.length + ' on the plan Chandra tuned' + (h ? ' (delay ' + h.before + ' → ' + h.after + ' s in the simulator)' : '')
+          : p && p.pending ? 'Traffic lights: Chandra is still tuning them' : '';
+      }
+    };
+    if (pendingSignals) { applySignals(pendingSignals); pendingSignals = null; }
     // zebra crossings on every arm of a junction with lights, just inside the stop line
     traffic.junctions.forEach(function (j) {
       j.arms.forEach(function (a) {
@@ -836,5 +878,5 @@
     requestAnimationFrame(frame);
   }
 
-  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather };
+  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals };
 })();

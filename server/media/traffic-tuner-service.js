@@ -8,13 +8,14 @@
 // status queued | running | kept | reverted | refused | error, stage, result, plan). Rows a dead process left
 // open are closed at boot (behind mayRecoverAtBoot). Bus: system.traffic.
 import { Worker } from 'node:worker_threads';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { db } from '../db.js';
-import { mayRecoverAtBoot } from '../config.js';
+import { mayRecoverAtBoot, DATA_DIR } from '../config.js';
 import { publish } from '../fleet/bus.js';
 import { findPlace } from './map-tools.js';
-import { cityData } from './city-data.js';
+import { cityData, localFrame } from './city-data.js';
 
 const WORKER = new URL('./traffic-tuner-worker.js', import.meta.url);
 const now = () => Date.now();
@@ -129,6 +130,44 @@ async function runTuning(id, { cycle, cfg }, deps) {
   }
 }
 
+// ── the tuned plan for a drawn city ────────────────────────────────────────────────────────────────
+const metresBetween = (a, b) => { const [x, z] = localFrame(a).toLocal(b.lon, b.lat); return Math.hypot(x, z); };
+
+/**
+ * The newest KEPT plan whose tuning area holds this point (its centre within half its radius), with every light moved
+ * into a frame centred on the point (x east, z south, metres) — the frame a city page centred there draws in.
+ */
+export function planForPoint(lat, lon) {
+  const p = { lat: Number(lat), lon: Number(lon) };
+  if (!Number.isFinite(p.lat) || !Number.isFinite(p.lon)) return { available: false, reason: 'no coordinates' };
+  const rows = db.prepare(`SELECT * FROM traffic_tunings WHERE status = 'kept' AND plan IS NOT NULL AND lat IS NOT NULL ORDER BY finished_at DESC LIMIT 50`).all();
+  const row = rows.find(r => metresBetween(p, { lat: r.lat, lon: r.lon }) <= r.radius_m / 2);
+  if (!row) {
+    const pending = db.prepare(`SELECT id, status FROM traffic_tunings WHERE status IN ('queued', 'running') AND lat IS NOT NULL ORDER BY created_at DESC LIMIT 20`).all()
+      .find(r => { const t = getTuning(r.id); return metresBetween(p, { lat: t.lat, lon: t.lon }) <= t.radiusM / 2; });
+    return { available: false, reason: pending ? 'a tuning for this place is still running' : 'no kept plan for this place', pending: pending?.id || null };
+  }
+  const t = view(row), from = localFrame({ lat: row.lat, lon: row.lon }), to = localFrame(p);
+  const lights = (t.plan || []).filter(s => Number.isFinite(s.x) && Number.isFinite(s.axis)).map(s => {
+    const ll = from.toLonLat(s.x, s.z), [x, z] = to.toLocal(ll.lon, ll.lat);
+    return { x: +x.toFixed(1), z: +z.toFixed(1), axis: s.axis, cycle: s.cycle, split: s.split, offset: s.offset || 0 };
+  });
+  if (!lights.length) return { available: false, reason: 'the kept plan has no light positions (tuned before positions were stored)' };
+  return { available: true, tuningId: t.id, place: t.place, finishedAt: t.finishedAt, holdout: t.result?.holdout || null, reason: t.result?.reason || null, lights };
+}
+
+export const siteSignalsScript = value => `window.__chandraSignals && window.__chandraSignals(${JSON.stringify(value).replace(/</g, '\u003c')});`;
+
+/** Start a tuning for a newly built city unless one covering it is kept or running. Never throws. */
+export function tuneForCity({ lat, lon, name }, { start = startTuning } = {}) {
+  try {
+    const have = planForPoint(lat, lon);
+    if (have.available || have.pending) return { started: false, why: have.available ? 'already tuned' : 'already running' };
+    const r = start({ lat, lon, place: name, radiusM: 600, source: 'city' });
+    return { started: true, id: r.id };
+  } catch (e) { return { started: false, why: e.message }; }
+}
+
 export function installTrafficRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
   app.get('/api/traffic', route((req, res) => {
@@ -138,6 +177,15 @@ export function installTrafficRoutes(app) {
   app.get('/api/traffic/gates', route(async (req, res) => res.json(gateView(gateRow(simulatorHash())) || { pass: null })));
   app.post('/api/traffic/gates/check', route(async (req, res) => res.json(await ensureGates({ force: !!req.body?.force }))));
   app.post('/api/traffic/tune', route((req, res) => res.status(202).json(startTuning({ ...(req.body || {}), source: 'api' }))));
+  app.get('/sites/:slug/signals.js', route((req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8'); res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Content-Type-Options', 'nosniff');
+    const slug = String(req.params.slug || '');
+    const file = /^[\w.-]{1,120}$/.test(slug) && !slug.startsWith('.') ? join(DATA_DIR, 'sites', slug, 'place.json') : null;
+    if (!file || !existsSync(file)) return res.send(siteSignalsScript({ available: false, reason: 'this page has no place' }));
+    let place; try { place = JSON.parse(readFileSync(file, 'utf8')); } catch { return res.send(siteSignalsScript({ available: false, reason: 'place.json unreadable' })); }
+    res.send(siteSignalsScript(planForPoint(place.lat, place.lon)));
+  }));
+  app.get('/api/traffic/plan', route((req, res) => res.json(planForPoint(req.query.lat, req.query.lon))));
   app.get('/api/traffic/tunings/:id', route((req, res) => { const t = getTuning(req.params.id); if (!t) return res.status(404).json({ error: 'no such tuning' }); res.json(t); }));
 }
 

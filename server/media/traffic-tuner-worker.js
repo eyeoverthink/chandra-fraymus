@@ -19,7 +19,10 @@ try {
     const result = tuneSignals(net, { trips: d.trips, timing: start, gates: workerData.gates, ...cfg,
       onProgress: p => parentPort.postMessage({ type: 'progress', ...p }) });
     // Junction positions, so a plan can be applied to a drawn city by place, not by internal id.
-    const where = Object.fromEntries(Object.keys(start).map(k => [k, { x: +net.nodes[k].x.toFixed(1), z: +net.nodes[k].z.toFixed(1) }]));
+    // axis: the direction of the street that gets phase 0 (the first arm's line, mod π), so a page can tell which of its
+    // own two axes the plan's phase 0 is.
+    const axisOf = k => { const g = net.nodes[k].group, id = Object.keys(g).find(i => g[i] === 0); const a = net.links[id].arrive; return +(((a % Math.PI) + Math.PI) % Math.PI).toFixed(4); };
+    const where = Object.fromEntries(Object.keys(start).map(k => [k, { x: +net.nodes[k].x.toFixed(1), z: +net.nodes[k].z.toFixed(1), axis: axisOf(k) }]));
     parentPort.postMessage({ type: 'done', result: { ...result, network: { nodes: net.nodes.length, links: net.links.length, signals: Object.keys(start).length }, demand: { vph: demand.vph, entries: d.entries, pairs: d.pairs, trips: d.trips.length }, where } });
   }
 } catch (e) {
