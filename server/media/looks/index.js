@@ -31,7 +31,7 @@ async function animeTags(subject) {
 import { pickWorker, runOnWorker } from '../workers.js';
 import { renderStillBatch } from '../studio.js';
 import { noteMedia } from '../media-meta.js';
-import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds } from '../../intelligence/card-ledger.js';
+import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
 const MEDIA_DIR = join(DATA_DIR, 'media');
@@ -95,6 +95,8 @@ export function motionPrompts(prompt) {
 }
 const AGENT_MOTION_PER_DAY = Math.max(0, parseInt(process.env.LOOKS_MOTION_AGENT_PER_DAY, 10) || 6);
 const agentMotionAt = [];
+// a clip a person asked for through an agent is not the agent's own initiative: no agent cap (card-ledger requesterOf)
+const capped = source => source === 'agent' && requesterOf() === 'agent';
 
 /**
  * Bring a still to life: Wan 2.2 TI2V 5B on a worker's card (fraymus-home) animates what is in the picture, as the
@@ -107,7 +109,7 @@ export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format
   if (what.length < 3) throw Object.assign(new Error('say what should move in the picture (prompt)'), { status: 400 });
   if (look && !LOOKS[look]) throw Object.assign(new Error(`unknown look: ${look}`), { status: 400 });
   if (realFace && consent !== true) throw Object.assign(new Error("a real person's face is only animated with that person's consent: pass consent: true once they agreed"), { status: 422, code: 'consent_required' });
-  if (source === 'agent') {
+  if (capped(source)) {
     const dayAgo = Date.now() - 86_400_000;
     while (agentMotionAt.length && agentMotionAt[0] < dayAgo) agentMotionAt.shift();
     if (agentMotionAt.length >= AGENT_MOTION_PER_DAY) throw Object.assign(new Error(`agents have started ${AGENT_MOTION_PER_DAY} motion clips in the last 24 hours (each holds fraymus-home's card for minutes); try again later or ask a person to start one`), { status: 429 });
@@ -155,7 +157,7 @@ export function startExtend({ file, prompt, seconds = 3, steps, seed, consent = 
   if (realFace && consent !== true) throw Object.assign(new Error("a real person's face is only animated with that person's consent: pass consent: true once they agreed"), { status: 422, code: 'consent_required' });
   const path = shelfFile(file);
   if (!isVideo(path)) throw Object.assign(new Error('extend continues a video clip; to bring a still to life use motion'), { status: 400 });
-  if (source === 'agent') {
+  if (capped(source)) {
     const dayAgo = Date.now() - 86_400_000;
     while (agentMotionAt.length && agentMotionAt[0] < dayAgo) agentMotionAt.shift();
     if (agentMotionAt.length >= AGENT_MOTION_PER_DAY) throw Object.assign(new Error(`agents have started ${AGENT_MOTION_PER_DAY} motion clips in the last 24 hours; try again later or ask a person to start one`), { status: 429 });

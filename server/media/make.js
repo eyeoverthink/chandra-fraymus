@@ -49,7 +49,7 @@ import { offlineWikiSource, offlineWikiConfig } from './offline-wiki.js';
 import { kiwixHttpSource, kiwixHttpConfig } from './kiwix-http.js';
 import { CAST as FLAT_CAST } from './flat/kit.js';
 import { forgeCast, spritePixels } from './sprite-forge.js';
-import { timedCard, withOrigin, assertCardBudget } from '../intelligence/card-ledger.js';
+import { timedCard, withOrigin, assertCardBudget, requesterOf } from '../intelligence/card-ledger.js';
 import { planCreation, settleKind, describePlan, scriptMessages, normalizeScript, buildStudioMarkdown, speakerLines, normalizeLine, stillPrompt, backdropPrompt, backdropNegative, conditionsOf, subjectOf, PACES, bestDraft, extractJson, WIRED_STYLES, PIXEL_STYLES, RECIPES, isVector } from './make-plan.js';
 import { scriptMessagesFor, normalizeFor, buildMarkdownFor, paintsBackdrops, forgePeople } from './make-looks.js';
 
@@ -811,7 +811,8 @@ export function createMakeTools() {
       } },
       execute: async ({ args = {} } = {}, ctx = {}) => {
         try {
-          const r = await createFromRequest({ request: args.request, kind: args.kind, style: args.style, seconds: args.seconds, image: args.image, source: 'agent', agentId: ctx?.agent?.id || ctx?.agentId || null });
+          // a film a person asked for (home screen, chat) is theirs: not counted against the agents' own daily cap
+          const r = await createFromRequest({ request: args.request, kind: args.kind, style: args.style, seconds: args.seconds, image: args.image, source: requesterOf() === 'person' ? 'person' : 'agent', agentId: ctx?.agent?.id || ctx?.agentId || null });
           if (!r.accepted) return { accepted: false, reason: r.reason, message: r.message, replyToUser: `I did not start anything. ${r.message}` };
           const what = r.plan.kind === 'page' ? 'a web page' : r.plan.kind === 'still' ? (r.plan.style === 'comic' ? 'comic pages' : `a ${r.plan.style} still`) : r.plan.kind === 'video' ? `a ${r.plan.style} film` : `something in the ${r.plan.style} look`;
           const where = r.plan.kind === 'page' ? 'under Sites' : r.plan.kind === 'still' ? 'under Images' : 'under Video';

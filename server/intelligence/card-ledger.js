@@ -48,6 +48,16 @@ export function withOrigin({ origin = null, via = null, run = null } = {}, fn) {
   return originStore.run({ origin: cur?.origin || origin || 'system', via: [...(cur?.via || []), ...(via ? [via] : [])], run: cur?.run || run || null }, fn);
 }
 export const currentOrigin = () => originStore.getStore() || null;
+/**
+ * Who is really behind a tool call an agent makes: 'person' when the run was started by someone through the app or API
+ * (origin 'api' — the home screen, the chat, a script), 'agent' when the agent acted on its own initiative (origin
+ * agent:<id> / system:<loop>) or nothing says. Daily caps on agent-started work apply only to 'agent': before
+ * 2026-12-04 a request typed on the home screen was refused because autonomous goal runs had used the films' cap.
+ */
+export function requesterOf(store = originStore.getStore()) {
+  const o = store?.origin || '';
+  return o && !o.startsWith('agent:') && !o.startsWith('system:') ? 'person' : 'agent';
+}
 /** The origin a row is charged to (pure): the store's, else `system:<first word of the label>`. */
 export function originOf(store, label = '') {
   if (store?.origin) return store.origin;

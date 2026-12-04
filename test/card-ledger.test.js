@@ -98,3 +98,19 @@ test('the history already recorded is read in once: worker receipts and leases, 
   assert.deepEqual([rows['look-8-matte'].card, rows['look-8-matte'].ok], ['cpu', 0]);
   assert.deepEqual([rows['gpu-1'].kind, rows['gpu-1'].seconds, rows['gpu-1'].origin], ['lease', 60, 'agent:director']);
 });
+
+test('requesterOf: a run a person started is the person\'s; the agents\' own runs and loops are the agent\'s', async () => {
+  const { withOrigin, requesterOf } = await import('../server/intelligence/card-ledger.js');
+  assert.equal(withOrigin({ origin: 'api' }, () => requesterOf()), 'person');
+  assert.equal(withOrigin({ origin: 'api' }, () => withOrigin({ origin: 'agent:fraymus_prime', via: 'run' }, () => requesterOf())), 'person', 'a person\'s run keeps its origin inside the agent');
+  assert.equal(withOrigin({ origin: 'agent:fraymus_prime' }, () => requesterOf()), 'agent');
+  assert.equal(withOrigin({ origin: 'system:goals' }, () => requesterOf()), 'agent');
+  assert.equal(requesterOf(null), 'agent', 'nothing says: treated as the agent (capped)');
+});
+
+test('the film and motion caps ask who is behind the call', async () => {
+  const { readFileSync } = await import('node:fs');
+  const make = readFileSync(new URL('../server/media/make.js', import.meta.url), 'utf8'), looks = readFileSync(new URL('../server/media/looks/index.js', import.meta.url), 'utf8');
+  assert.match(make, /source: requesterOf\(\) === 'person' \? 'person' : 'agent'/);
+  assert.equal((looks.match(/if \(capped\(source\)\)/g) || []).length, 2);
+});
