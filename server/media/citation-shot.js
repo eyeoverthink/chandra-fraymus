@@ -60,15 +60,21 @@ const HIGHLIGHT = `(text) => {
     const head = text.split(' ').slice(0, 5).join(' ');
     const start = norm(all).indexOf(head);
     if (start < 0) continue;
-    const end = Math.min(all.length, start + text.length);
+    // the end by the sentence's last words: the page text still holds reference marks ([2]) the sentence had removed
+    const tail = text.split(' ').slice(-4).join(' ');
+    const at = norm(all).indexOf(tail, start);
+    const end = Math.min(all.length, at >= 0 ? at + tail.length : start + text.length);
     for (const [node, off] of nodes) {
       const a = Math.max(start, off), b = Math.min(end, off + node.textContent.length);
       if (a >= b) continue;
       const range = document.createRange(); range.setStart(node, a - off); range.setEnd(node, b - off);
-      const mark = document.createElement('mark'); mark.style.cssText = 'background:#ffe066;color:#111;padding:2px 0;box-shadow:0 0 0 3px #ffe066;border-radius:2px';
+      const mark = document.createElement('mark'); mark.style.cssText = 'background:#ffe066;color:#111;padding:3px 0';
       range.surroundContents(mark);
     }
-    p.scrollIntoView({ block: 'center' });
+    // the sentence's first line a little below the top, so a long sentence is read from its start
+    const first = p.querySelector('mark');
+    (first || p).scrollIntoView({ block: 'start' });
+    window.scrollBy(0, -Math.round(window.innerHeight * 0.22));
     return true;
   }
   return false;

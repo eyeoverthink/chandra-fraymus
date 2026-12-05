@@ -45,6 +45,7 @@ import { installLooksRoutes } from './looks/index.js';
 import { installSeriesRoutes, requireSeries, getSeries, withSeries, gradeToSeries } from './series.js';
 import { pixelateBuffer, STYLES } from './pixel-art.js';
 import { renderFlatFilm, checkFilm } from './flat/render.js';
+import { checkLines, sourcesReel } from './fact-check.js';
 import { RULES as FLAT_RULES, titleFitsSubject } from './flat/plan.js';
 import { offlineWikiSource, offlineWikiConfig } from './offline-wiki.js';
 import { kiwixHttpSource, kiwixHttpConfig } from './kiwix-http.js';
@@ -692,11 +693,25 @@ async function makeFlat(id, plan, opts) {
   lineage.output.file = name;
   if (gm.grade) lineage.output.grade = gm.grade;
   lineage.output.morphs = render.morphs || [];
+  // Fact check against the source the writer was given, and a sources reel of citation shots (never fails the film)
+  let factCheck = null, sources = null;
+  if (plan.facts?.text) {
+    factCheck = checkLines(shots.map(s => s.say), plan.facts.text);
+    lineage.factCheck = factCheck;
+    writeFileSync(join(dir, 'fact-check.json'), JSON.stringify(factCheck, null, 1), 'utf8');
+    if (opts.citations !== false && process.env.CREATION_CITATIONS !== '0') {
+      setJob(id, { stage: 'filming the sources', progress: 0.98 });
+      sources = await sourcesReel({ check: factCheck, url: plan.facts.url, format: plan.format, dir, title: script.title }).catch(e => ({ shots: [], note: e.message }));
+      lineage.output.sources = sources;
+    }
+  }
   try { writeFileSync(join(dir, 'lineage.json'), JSON.stringify(lineage, null, 2), 'utf8'); } catch (e) { console.error('[creation] lineage:', e.message); }
   return { kind: 'video', file: name, url: `/api/hermes/artifacts/media?kind=video&id=${name}`, pages: [], pdf: null, title: script.title, seconds: +render.seconds.toFixed(2), renderSeconds: render.renderSeconds, morphs: render.morphs || [],
     scenes: shots.length, words: script.words, scriptAttempts: script.attempts, scriptRefusals: script.refusals || [], scriptBy: script.writtenBy, scriptFixes: script.fixes,
     cast: script.cast.map(n => ({ name: n, look: FLAT_CAST[n]?.title, sprite: 'flat character' })), rules: script.rules, checks: verdict.checks, factsFrom: plan.facts?.source || null, factsNote: plan.factsNote || null,
-    voice: voiced, voiceWhy: picked.why, voices: [...voices], renderedOn: 'this PC (CPU)', folder: dir, files: [basename(master)], grade: gm.grade };
+    voice: voiced, voiceWhy: picked.why, voices: [...voices], renderedOn: 'this PC (CPU)', folder: dir, files: [basename(master)], grade: gm.grade,
+    factCheck: factCheck ? { judged: factCheck.judged, supported: factCheck.supported, unsupported: factCheck.lines.filter(l => l.verdict === 'unsupported').map(l => ({ n: l.n, line: l.line, why: l.why })) } : null,
+    sources: sources ? { file: sources.file || null, note: sources.note } : null };
 }
 
 async function makeStill(id, plan, opts) {
@@ -752,7 +767,7 @@ async function runJob(id, opts) {
  * Accept a typed request. Returns at once; the work happens in the queue.
  * @returns {{ accepted: boolean, id?, status?, plan, summary, reason?, message? }}
  */
-export async function createFromRequest({ request, kind, style, seconds, format, palette, voice, backdrops, image, scenes, cast, title, episode = null, facts = null, series = null, source = 'api', agentId = null } = {}) {
+export async function createFromRequest({ request, kind, style, seconds, format, palette, voice, backdrops, image, scenes, cast, title, episode = null, facts = null, series = null, citations = true, source = 'api', agentId = null } = {}) {
   const text = clip(request, 1500).replace(/\s+/g, ' ').trim();
   if (text.length < 3) throw Object.assign(new Error('request is required: say what to make'), { status: 400 });
   const S = requireSeries(series);   // a series id that does not exist is refused here, with the ones that do
@@ -790,7 +805,7 @@ export async function createFromRequest({ request, kind, style, seconds, format,
   const id = `make-${randomUUID().slice(0, 10)}`;
   db.prepare(`INSERT INTO creation_jobs (id, request, kind, style, status, stage, plan, source, agent_id, created_at) VALUES (?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?)`)
     .run(id, text, plan.kind, plan.style, JSON.stringify(plan), source, agentId, now());
-  const opts = { image: image || null, scenes: Array.isArray(scenes) ? scenes.slice(0, 30) : null, cast: Array.isArray(cast) ? cast.slice(0, 2) : null, title: title ? clip(title, 60) : null };
+  const opts = { image: image || null, scenes: Array.isArray(scenes) ? scenes.slice(0, 30) : null, cast: Array.isArray(cast) ? cast.slice(0, 2) : null, title: title ? clip(title, 60) : null, citations: citations !== false };
   tail = tail.then(() => withOrigin({ via: id }, () => runJob(id, opts))).catch(e => console.error('[creation] queue:', e.message));
   return { accepted: true, id, status: 'queued', plan, summary: describePlan(plan) };
 }
@@ -892,7 +907,7 @@ export function installMakeRoutes(app) {
   app.post('/api/studio/create', route(async (req, res) => {
     const b = req.body || {};
     try {
-      const r = await createFromRequest({ request: b.request, kind: b.kind, style: b.style, seconds: b.seconds, format: b.format, palette: b.palette, voice: b.voice, backdrops: b.backdrops, image: b.image, scenes: b.scenes, cast: b.cast, title: b.title, series: b.series, source: 'api' });
+      const r = await createFromRequest({ request: b.request, kind: b.kind, style: b.style, seconds: b.seconds, format: b.format, palette: b.palette, voice: b.voice, backdrops: b.backdrops, image: b.image, scenes: b.scenes, cast: b.cast, title: b.title, series: b.series, citations: b.citations, source: 'api' });
       res.status(r.accepted ? 202 : r.reason === 'queue_full' ? 429 : 422).json(r);
     } catch (e) { if (e.status === 400 || e.status === 404) return res.status(e.status).json({ error: e.message }); throw e; }
   }));
