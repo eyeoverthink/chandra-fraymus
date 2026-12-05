@@ -811,6 +811,7 @@ async function castSheets(c, job, outDir) {
   const facings = () => new Set(kept.filter(k => k.role === 'body').map(k => k.facing));
   for (let pass = 1; pass <= SHEET_PASSES; pass++) {
     if (kept.length >= VIEW_TARGET && facings().size >= 3) break;
+    if (c.kind === 'character' && pass > 1 && kept.filter(k => k.role === 'body' && k.facing === 'front').length >= 1 && kept.length >= 4) break;
     const seed = Math.floor(Math.random() * 2 ** 31), plan = sheetPrompts(c);
     job.stage = `painting turnaround sheet ${pass} of up to ${SHEET_PASSES}`;
     const got = await paint(plan.map(({ role, ...it }) => ({ ...it, seed })), `turnaround of ${c.name}`, job);
@@ -845,7 +846,43 @@ async function castSheets(c, job, outDir) {
       }
     }
   }
-  writeFileSync(join(outDir, 'views.json'), JSON.stringify({ cast: c.id, description: c.description, kept, rejected, sheets }, null, 1));
+  // the turn: SDXL rarely paints the same person facing away, but Wan turns a person in place well (measured
+  // 2026-12-05: front → three-quarter → back → side in one 5 s clip, same coat, 7 of 9 frames passed). The best
+  // full-body front view is padded (never cropped: cropping cut her head off) and turned; frames that pass are kept.
+  const turnFrom = kept.find(k => k.role === 'body' && k.facing === 'front');
+  let turn = null;
+  if (c.kind === 'character' && turnFrom && facings().size < 3) {
+    const picked = await pickWorker('i2v');
+    if (!picked.worker) turn = { skipped: `no machine can turn the view (${picked.why})` };
+    else {
+      const [w, h] = MOTION_SIZES['9:16'], src = sharp(join(MEDIA_DIR, turnFrom.name));
+      const { data: px } = await src.clone().extract({ left: 0, top: 0, width: 4, height: 4 }).raw().toBuffer({ resolveWithObject: true });
+      const startPng = await src.resize(w, h, { fit: 'contain', background: { r: px[0], g: px[1], b: px[2] } }).png().toBuffer();
+      job.stage = `${picked.worker.name}: turning ${c.name} around`;
+      const r = await runOnWorker(picked.worker, { id: `${job.id}-turn`, kind: 'i2v', spec: { prompt: `The person slowly turns around in place, a full turn: first the left side faces the camera, then the back, then the right side, then the front again. The feet stay on the same spot. ${c.description}. Studio photograph, the camera does not move, the light stays the same.`, negative: 'camera movement, zoom, walking away, changing clothes, different person, morphing, melting, extra limbs, blurry, text', seconds: 5, width: w, height: h }, files: { 'start.png': startPng }, purpose: `turn of ${c.name}` },
+        { outDir: join(outDir, 'turn'), onProgress: st => { job.stage = `${picked.worker.name}: turning ${c.name}: ${st}`; }, timeoutMs: 2_400_000 });
+      const clipOut = r.outputs.find(o => o.name === 'clip.mp4');
+      const got = [];
+      if (clipOut) {
+        const secs = (await probe(clipOut.path)).seconds;
+        for (let k = 1; k < 9; k++) {
+          const at = (secs - 0.05) * k / 8, png = join(outDir, `turn-${k}.png`);
+          await runCmd('ffmpeg', ['-v', 'error', '-y', '-ss', at.toFixed(3), '-i', clipOut.path, '-frames:v', '1', png]);
+          job.stage = `checking turn frame ${k} of 8`;
+          const bytes = readFileSync(png), { seen, note } = await readView(bytes);
+          const verdict = seen ? judgeView(seen, c.description, { kind: c.kind, role: 'body' }) : { ok: false, problems: [note] };
+          const facing = facingOf(seen);
+          if (!verdict.ok) { rejected.push({ pass: 'turn', role: 'body', panel: basename(png), facing, problems: verdict.problems }); continue; }
+          const name = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;
+          writeFileSync(join(MEDIA_DIR, name), bytes);
+          noteMedia(name, 'cast-view', [`${c.name}: body view, ${facing} (turn)`, { cast: c.id, series: c.series, role: 'body', facing, pass: 'turn', at: +at.toFixed(2) }], { source: 'looks' });
+          kept.push({ name, role: 'body', facing, seen, from: 'turn' }); got.push(facing);
+        }
+      }
+      turn = { frames: 8, kept: got.length, facings: [...new Set(got)] };
+    }
+  }
+  writeFileSync(join(outDir, 'views.json'), JSON.stringify({ cast: c.id, description: c.description, kept, rejected, sheets, turn }, null, 1));
   const body = kept.filter(k => k.role === 'body');
   const minFacings = c.kind === 'product' ? 2 : 3;
   if (kept.length < 3 || facings().size < minFacings) {
@@ -860,7 +897,7 @@ async function castSheets(c, job, outDir) {
   // `picture` stays what a person supplied (none here): the front view is views[0], which every maker reads first
   const entry = setCastViews(c.id, { views: [front.name, ...ordered.filter(k => k !== front).map(k => k.name)], sheet: basename(sheet) });
   return { cast: c.id, kind: c.kind, front: front.name, views: entry.views, sheet: entry.sheet, kept: kept.length, rejected: rejected.length,
-    facings: [...facings()], reasons: [...new Set(rejected.flatMap(r => r.problems))].slice(0, 8), folder: `data/creations/${job.id}` };
+    facings: [...facings()], turn, reasons: [...new Set(rejected.flatMap(r => r.problems))].slice(0, 8), folder: `data/creations/${job.id}` };
 }
 
 // ── realistic short films: plan shots → storyboard stills → each still brought to life → joined, graded, sound ──
