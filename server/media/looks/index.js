@@ -1055,7 +1055,7 @@ const tokenFor = c => `${String(c.name).toLowerCase().replace(/[^a-z0-9]+/g, '')
 export function loraCaption(token, c, view) {
   const who = String(c.answers?.presentation || (c.kind === 'product' ? 'product' : 'person')).toLowerCase();
   const framing = view.role === 'head' ? 'head and shoulders portrait' : 'full body';
-  return `${token}, ${who}, ${view.facing && view.facing !== 'other' ? `${view.facing} view, ` : ''}${framing}, plain studio background`;
+  return `${token}, ${who}, ${view.facing && view.facing !== 'other' ? `${view.facing} view, ` : ''}${framing}, grey studio backdrop`;
 }
 /** Is a with-LoRA arm better than the description alone? Matches out of tries, per arm. */
 export function loraVerdict(withLora, without) {
@@ -1072,8 +1072,11 @@ async function compareLora(c, lora, job) {
   const seed = Math.floor(Math.random() * 2 ** 31), base = c.kind === 'product' ? 'product photograph of' : 'photograph of';
   const guard = bleedGuard(c.description), wearing = guard.emphasis.length ? ` wearing ${guard.emphasis.join(', ')},` : '';
   const negative = ['different person, extra people, text, watermark', ...guard.negative].join(', ');
-  const arms = { without: LORA_SCENES.map((s, i) => ({ prompt: `${base} ${c.description},${wearing} ${s}`, negative, width: 832, height: 1216, steps: 28, seed: seed + i })),
-    with: LORA_SCENES.map((s, i) => ({ prompt: `${base} ${lora.token} ${String(c.answers?.presentation || 'person').toLowerCase()}, ${c.description},${wearing} ${s}`, negative, width: 832, height: 1216, steps: 28, seed: seed + i, lora: lora.name, lora_strength: lora.strength })) };
+  // the photoreal recipe on both arms: a bare "photograph of …" with a weighted outfit list drifted to drawings (re-check 1)
+  const real = sub => { const rp = recipePrompt('photoreal', sub); return { prompt: rp.prompt, negative: [rp.negative, negative].join(', ') }; };
+  const who = String(c.answers?.presentation || 'person').toLowerCase();
+  const arms = { without: LORA_SCENES.map((s, i) => ({ ...real(`${c.description},${wearing} ${s}`), width: 832, height: 1216, steps: 28, seed: seed + i })),
+    with: LORA_SCENES.map((s, i) => ({ ...real(`${lora.token} ${who}, ${c.description},${wearing} ${s}`), width: 832, height: 1216, steps: 28, seed: seed + i, lora: lora.name, lora_strength: lora.strength })) };
   const painted = await paint([...arms.without, ...arms.with], `LoRA check for ${c.name}`, job);
   const judged = [];
   for (let i = 0; i < painted.length; i++) {
@@ -1094,11 +1097,11 @@ async function compareLora(c, lora, job) {
 }
 
 /** Compare a cast entry's existing LoRA again (no training): the same fair test, the entry updated with the result. */
-export function startCastLoraCheck({ cast, source = 'api' }) {
+export function startCastLoraCheck({ cast, strength = null, source = 'api' }) {
   const c = getCast(cast);
   if (!c) throw Object.assign(new Error(`no cast entry "${cast}"`), { status: 404 });
   if (!c.lora?.token) throw Object.assign(new Error(`${c.name} has no trained LoRA`), { status: 400 });
-  const lora = { ...c.lora, name: c.lora.name || `chandra-cast-${c.lora.token}.safetensors` };
+  const lora = { ...c.lora, name: c.lora.name || `chandra-cast-${c.lora.token}.safetensors`, ...(strength != null ? { strength: Math.max(0.3, Math.min(1.2, Number(strength))) } : {}) };
   return enqueue('generate', `re-check ${c.name}'s LoRA`, async job => {
     const cmp = await compareLora(c, lora, job);
     const used = cmp.verdict.better || cmp.verdict.same;
@@ -1107,7 +1110,7 @@ export function startCastLoraCheck({ cast, source = 'api' }) {
   });
 }
 
-export function startCastLora({ cast, steps = 1600, rank = 16, strength = 0.9, source = 'api' }) {
+export function startCastLora({ cast, steps = 1600, rank = 16, strength = 0.75, source = 'api' }) {
   const c = getCast(cast);
   if (!c) throw Object.assign(new Error(`no cast entry "${cast}"`), { status: 404 });
   if (c.kind === 'location') throw Object.assign(new Error('a location is not trained; its plates are its references'), { status: 400 });
@@ -1136,7 +1139,7 @@ export function startCastLora({ cast, steps = 1600, rank = 16, strength = 0.9, s
     if (!made) throw new Error('the worker finished without the LoRA file');
     mkdirSync(join(DATA_DIR, 'loras'), { recursive: true });
     copyFileSync(made.path, join(DATA_DIR, 'loras', `${token}.safetensors`));
-    const lora = { name: d.loraName, token, strength: Math.max(0.3, Math.min(1.2, Number(strength) || 0.9)), steps: d.steps, rank: d.rank, pictures: d.pictures, trainSeconds: d.trainSeconds, secondsPerStep: d.secondsPerStep, finalLoss: d.finalLoss, trainedOn: picked.worker.name, trainedAt: new Date().toISOString(), job: job.id };
+    const lora = { name: d.loraName, token, strength: Math.max(0.3, Math.min(1.2, Number(strength) || 0.75)), steps: d.steps, rank: d.rank, pictures: d.pictures, trainSeconds: d.trainSeconds, secondsPerStep: d.secondsPerStep, finalLoss: d.finalLoss, trainedOn: picked.worker.name, trainedAt: new Date().toISOString(), job: job.id };
     job.stage = 'painting the comparison'; job.progress = 0.85;
     const cmp = await compareLora(c, lora, job);
     const verdict = cmp.verdict;

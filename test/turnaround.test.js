@@ -89,7 +89,7 @@ test('LoRA captions tie the outfit to the trigger word; the verdict counts match
   const { castPrompt, castLoraFields, castTrigger } = await import('../server/media/series.js');
   const c = { kind: 'character', answers: { presentation: 'Woman' }, description: MARA };
   const cap = loraCaption('mara_ab12', c, { role: 'body', facing: 'three-quarter' });
-  assert.equal(cap, 'mara_ab12, woman, three-quarter view, full body, plain studio background');
+  assert.equal(cap, 'mara_ab12, woman, three-quarter view, full body, grey studio backdrop');
   assert.ok(!/raincoat|navy/.test(cap), 'the outfit is not captioned, so it is learned as part of the trigger word');
   assert.match(loraCaption('mara_ab12', c, { role: 'head', facing: 'other' }), /^mara_ab12, woman, head and shoulders portrait/);
   const yes = { ok: true }, no = { ok: false };
