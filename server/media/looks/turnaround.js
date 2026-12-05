@@ -56,7 +56,9 @@ export function bleedGuard(description) {
     if (!g.colour) continue;
     const said = g.word || g.colour;
     emphasis.push(`(${said} ${g.noun}:1.3)`);
-    for (const [w, f] of words) if (f !== g.colour && !coloursAgree(f, g.colour)) negative.push(`${w} ${g.noun}`);
+    // a dark garment also keeps off the light look-alikes ("silver watch" painted the navy raincoat silver, re-check 2)
+    const dark = DARK_WORDS.test(g.word || g.colour);
+    for (const [w, f] of words) if (f !== g.colour && (!coloursAgree(f, g.colour) || (dark && LIGHT_FAMILIES.has(f)))) negative.push(`${w} ${g.noun}`);
   }
   return { emphasis, negative: [...new Set(negative)] };
 }
@@ -148,6 +150,7 @@ export function colourFamily(text) {
 const DARK_OK = new Set(['dark', 'black', 'blue', 'grey', 'brown', 'purple']);
 export const coloursAgree = (a, b) => !a || !b || a === b || (a === 'dark' && DARK_OK.has(b)) || (b === 'dark' && DARK_OK.has(a)) || NEAR.some(([x, y]) => (x === a && y === b) || (x === b && y === a));
 const DARK_WORDS = /^(navy|dark|black|charcoal|midnight|deep|jet|ebony|graphite|gunmetal|indigo)$/;
+const LIGHT_FAMILIES = new Set(['grey', 'white', 'beige']);
 /** How exactly a reading matches the described colours: garments in the same family score 2, look-alikes 1. */
 export function colourExactness(seen, description) {
   const said = describedOutfit(description);
@@ -226,7 +229,9 @@ export function judgeView(seen, description, { kind = 'character', role = 'body'
     const got = colourFamily(piece.colour);
     if (!coloursAgree(want.colour, got)) problems.push(`the ${g.noun} is ${piece.colour}, the description says ${want.colour}`);
     // a dark garment painted pale passed as a look-alike (a pale grey-blue coat for a navy raincoat, 2026-12-05)
-    else if (DARK_WORDS.test(want.word || want.colour) && /\b(light|pale|pastel|sky|baby|powder)\b/i.test(String(piece.colour))) problems.push(`the ${g.noun} is ${piece.colour}, the description says ${want.word || want.colour}`);
+    else if (DARK_WORDS.test(want.word || want.colour) && (/\b(light|pale|pastel|sky|baby|powder)\b/i.test(String(piece.colour))
+      // a navy coat read as plain grey, silver or white is not navy (re-check 2 passed grey coats for a navy raincoat)
+      || (got && got !== want.colour && LIGHT_FAMILIES.has(got) && !/\b(dark|charcoal|slate|deep)\b/i.test(String(piece.colour))))) problems.push(`the ${g.noun} is ${piece.colour}, the description says ${want.word || want.colour}`);
   }
   // a described outer garment must be there in a full-body view (the fourth run kept ten views without the raincoat)
   if (kind === 'character' && role === 'body' && said.outer && !clothes.some(pc => garmentOf(pc?.item)?.group === 'outer'))

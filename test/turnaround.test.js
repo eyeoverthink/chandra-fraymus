@@ -143,3 +143,13 @@ test('cast prompts for SDXL carry the bleed guard; Wan prompts stay plain', asyn
   assert.ok(!/:1\.3/.test(castPrompt([c])), 'no weighting syntax for Wan');
   assert.match(castNegative([c]), /olive raincoat/);
 });
+
+test('re-check 2: a navy coat read as plain grey or silver is refused, and the silver watch is kept off the coat', async () => {
+  const { bleedGuard } = await import('../server/media/looks/turnaround.js');
+  const base = { people: 1, age: 35, facing: 'front', style: 'photograph', hair: { colour: 'black', length: 'short' }, clothing: [{ item: 'raincoat', colour: 'navy' }], held: [] };
+  assert.match(judgeView({ ...base, clothing: [{ item: 'coat', colour: 'grey' }] }, MARA).problems.join(), /coat is grey, the description says navy/);
+  assert.match(judgeView({ ...base, clothing: [{ item: 'coat', colour: 'silver' }] }, MARA).problems.join(), /coat is silver/);
+  assert.ok(judgeView({ ...base, clothing: [{ item: 'coat', colour: 'dark grey' }] }, MARA).ok, 'dark grey under studio light may be navy');
+  assert.ok(bleedGuard(MARA).negative.includes('silver raincoat'));
+  assert.ok(!bleedGuard(MARA).negative.includes('grey sweater'), 'the sweater is grey: no guard against its own colour');
+});
