@@ -18,6 +18,7 @@ import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, 
   probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm, followScore, greyFrames, FOLLOW, run as runCmd, planPieces, overlapDrift, crossfadeJoin } from './convert.js';
 import { parseGlb, normalize, renderMesh, pictureSampler, coverage, buildGlb } from './mesh3d.js';
 import { removeFloorSheet, bakeColors, simplify, silhouetteMatch, facingYaw, turned, renderViews, repaintPlan, seenMask, fillUnseen } from './model-prep.js';
+import { findSkeleton, skinWeights, smoothWeights, animations, poseJoints, skinPositions, stretch, buildRiggedGlb } from './character-rig.js';
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
@@ -1244,6 +1245,56 @@ export function startModelPrep({ file, picture = null, targets = [50000, 20000],
 }
 
 /**
+ * Chandra's own character rig (character-rig.js): a two-legged model from the shelf gets a skeleton found from its shape, skin weights
+ * smoothed along the mesh, and walk / wave / idle clips, saved as a standard rigged .glb (plays in Blender, game
+ * engines and the library viewer). Every clip is posed here and measured: how far the worst triangles stretch.
+ * A model that is not two-legged is refused with the reason (UniRig, a trained rigger, takes any shape).
+ */
+export const RIG_STRETCH_OK = { p995: 1.6, idleMax: 2.0 };
+export function startCharacterRig({ file, source = 'api' }) {
+  const modelPath = shelfFile(file);
+  if (!/.glb$/i.test(modelPath)) throw Object.assign(new Error('give a 3-D model (.glb) from the shelf'), { status: 400 });
+  return enqueue('convert', `rig: ${basename(modelPath)}`, async job => {
+    const outDir = join(DATA_DIR, 'creations', job.id); mkdirSync(outDir, { recursive: true });
+    const mesh = parseGlb(readFileSync(modelPath));
+    job.stage = 'finding the skeleton';
+    const sk = findSkeleton(mesh.positions);
+    job.stage = 'weighting the mesh to the bones';
+    const skin = smoothWeights(skinWeights(mesh.positions, sk), mesh.indices), clips = animations(sk);
+    job.stage = 'posing every clip and measuring the stretch';
+    const measured = {}, poses = [];
+    for (const [name, C] of Object.entries(clips)) {
+      let worst = { p995: 1, max: 1 };
+      for (const i of [0, 3, 6, 9, 12, 15, 18, 21].filter(i => i < C.times.length)) {
+        const pose = poseJoints(sk, Object.fromEntries(Object.entries(C.rotations).map(([b, q]) => [b, q[i]])), C.hipsY[i]);
+        const posed = skinPositions(mesh.positions, sk, skin, pose), st = stretch(mesh.positions, posed, mesh.indices);
+        worst = { p995: Math.max(worst.p995, st.p995), max: Math.max(worst.max, st.max) };
+        if (i === 6) poses.push({ name, posed });
+      }
+      measured[name] = worst;
+    }
+    const ok = measured.walk.p995 <= RIG_STRETCH_OK.p995 && measured.idle.max <= RIG_STRETCH_OK.idleMax;
+    job.stage = 'writing the rigged model';
+    const name = `${Date.now()}-${randomUUID().slice(0, 8)}.glb`;
+    writeFileSync(join(MEDIA_DIR, name), buildRiggedGlb(mesh, sk, skin, clips));
+    noteMedia(name, 'rig', [`rigged model (walk, wave, idle): ${basename(modelPath)}`, { from: basename(modelPath), bones: Object.keys(sk.joints).length, clips: Object.keys(clips), stretch: measured }], { source: source === 'agent' ? 'agent' : 'looks' });
+    // a picture of the rest pose and one frame of each clip, front and side
+    const S = 360, nm = normalize(mesh), tiles = [], rows = [{ name: 'rest', posed: mesh.positions }, ...poses];
+    const scale = p => { const q = normalize({ ...mesh, positions: p }); return q.positions; };
+    for (const [c, r] of rows.entries()) for (const [k, yaw] of [[0, 0], [1, Math.PI / 2]]) {
+      const img = renderMesh({ ...nm, positions: r.posed === mesh.positions ? nm.positions : scale(r.posed) }, { w: S, h: S, yaw, pitch: -0.1 });
+      tiles.push({ input: await sharp(Buffer.from(img.d), { raw: { width: S, height: S, channels: 3 } }).png().toBuffer(), left: c * S, top: k * S });
+    }
+    const preview = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;
+    await sharp({ create: { width: S * rows.length, height: S * 2, channels: 3, background: '#181a20' } }).composite(tiles).png().toFile(join(MEDIA_DIR, preview));
+    noteMedia(preview, 'rig-preview', [`rig poses (rest, ${poses.map(p => p.name).join(', ')}): ${basename(modelPath)}`, { from: name }], { source: source === 'agent' ? 'agent' : 'looks' });
+    writeFileSync(join(outDir, 'rig.json'), JSON.stringify({ model: basename(modelPath), rigged: name, joints: sk.joints, notes: sk.notes, stretch: measured, ok }, null, 1));
+    return { model: basename(modelPath), rigged: name, preview, bones: Object.keys(sk.joints).length, clips: Object.keys(clips), notes: sk.notes, stretch: measured, ok,
+      note: ok ? null : 'the model deforms more than a clean rig should (see stretch): fine for a preview, check it before using it in a game' };
+  });
+}
+
+/**
  * A character sheet from a 3-D model (phase 2): the model rendered from 10 angles on a studio backdrop, each view on
  * the shelf, and one sheet. With `cast`, the views become that cast member's reference views (its front view the
  * picture) — the same slot a painted turnaround fills, but every angle is the same geometry.
@@ -1493,6 +1544,10 @@ export function createLooksTools() {
       description: 'Make a 3-D model (.glb) from the shelf ready to use in games, worlds and other tools: cuts away the floor sheet a generated model often stands on, bakes the colours of the picture it was made from into the model, and saves light versions (about 50,000 and 20,000 triangles) beside the full one, each checked against the full model by silhouette. The original is kept. Returns a job id.',
       parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }), picture: str(160, 'Shelf file name of the picture it was made from (only if its record has none)') }, required: ['file'], additionalProperties: false },
       execute: async ({ args }) => started(startModelPrep({ ...args, source: 'agent' }), `Making ${args.file} game-ready`) },
+    { name: 'looks.character_rig', group: 'looks', risk: 'safe', ownsReply: true,
+      description: 'Rig a two-legged 3-D character (.glb) from the shelf so it can move: finds its skeleton (hips, spine, neck, head, arms, legs) from its shape, weights the mesh to the bones, and adds walk, wave and idle animations. Saves a standard rigged .glb (opens in Blender and game engines, plays in the library) and a picture of the poses. Use looks.model_prep first for a clean coloured model. Not for animals or objects. Returns a job id.',
+      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }) }, required: ['file'], additionalProperties: false },
+      execute: async ({ args }) => started(startCharacterRig({ ...args, source: 'agent' }), `Rigging ${args.file}`) },
     { name: 'looks.model_sheet', group: 'looks', risk: 'safe', ownsReply: true,
       description: "Make a character sheet from a 3-D model (.glb) on the shelf: the model rendered from 10 angles (front, three-quarters, sides, back, from above and below) and one sheet of them. Give a cast entry id to make the views that character's reference views. Use looks.model_prep first so the model is coloured. Returns a job id.",
       parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }), cast: str(120, 'Cast entry id to give the views to (optional)'), repaint: { type: 'boolean', description: 'Repaint each view into a finished picture on the graphics card (the shape is kept, the side shown is told to the painter)' }, description: str(300, 'What the figure is, if its record has no description') }, required: ['file'], additionalProperties: false },
@@ -1530,6 +1585,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/sound', route((req, res) => res.status(202).json(view(startSound(req.body || {})))));
   app.post('/api/looks/edit-clip', route((req, res) => res.status(202).json(view(startEditClip(req.body || {})))));
   app.post('/api/looks/model-prep', route((req, res) => res.status(202).json(view(startModelPrep(req.body || {})))));
+  app.post('/api/looks/character-rig', route((req, res) => res.status(202).json(view(startCharacterRig(req.body || {})))));
   app.post('/api/looks/model-sheet', route((req, res) => res.status(202).json(view(startModelSheet(req.body || {})))));
   app.post('/api/looks/cast-faces', route((req, res) => res.status(202).json(view(startCastFaces(req.body || {})))));
   app.post('/api/looks/face-check', route((req, res) => res.status(202).json(view(startFaceCheck(req.body || {})))));
