@@ -9,6 +9,19 @@ import React, { useEffect, useRef, useState } from 'react';
 import { parseGlb, posed } from './glb.js';
 export { parseGlb, posed };
 
+const VS = `#version 300 es
+in vec3 p; in vec3 c; uniform mat4 mvp; uniform mat4 mv; out vec3 vp; out vec3 vc;
+void main() { vp = (mv * vec4(p, 1.0)).xyz; vc = c; gl_Position = mvp * vec4(p, 1.0); }`;
+const FS = `#version 300 es
+precision highp float; in vec3 vp; in vec3 vc; out vec4 o;
+void main() {
+  vec3 n = normalize(cross(dFdx(vp), dFdy(vp)));
+  if (n.z < 0.0) n = -n;                                   // both sides lit alike: the mesh keeps no single winding
+  vec3 key = normalize(vec3(-0.5, 0.7, 0.6)), fill = normalize(vec3(0.6, -0.2, 0.5));
+  float l = 0.3 + 0.62 * max(dot(n, key), 0.0) + 0.22 * max(dot(n, fill), 0.0);
+  o = vec4(min(vc * l + 0.18 * pow(1.0 - n.z, 3.0), 1.0), 1.0);
+}`;
+
 function mat(yaw, pitch, dist, aspect) {
   const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
   // model-view: rotate by yaw (y), then pitch (x), then push back

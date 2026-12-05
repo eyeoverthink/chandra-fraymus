@@ -68,18 +68,7 @@ export function parseGlb(ab) {
   return { positions, indices, colors, triangles: indices.length / 3, skin: skin && skin.clips.length ? { ...skin, rest, mid, scale: s } : null };
 }
 
-const VS = `#version 300 es
-in vec3 p; in vec3 c; uniform mat4 mvp; uniform mat4 mv; out vec3 vp; out vec3 vc;
-void main() { vp = (mv * vec4(p, 1.0)).xyz; vc = c; gl_Position = mvp * vec4(p, 1.0); }`;
-const FS = `#version 300 es
-precision highp float; in vec3 vp; in vec3 vc; out vec4 o;
-void main() {
-  vec3 n = normalize(cross(dFdx(vp), dFdy(vp)));
-  if (n.z < 0.0) n = -n;                                   // both sides lit alike: the mesh keeps no single winding
-  vec3 key = normalize(vec3(-0.5, 0.7, 0.6)), fill = normalize(vec3(0.6, -0.2, 0.5));
-  float l = 0.3 + 0.62 * max(dot(n, key), 0.0) + 0.22 * max(dot(n, fill), 0.0);
-  o = vec4(min(vc * l + 0.18 * pow(1.0 - n.z, 3.0), 1.0), 1.0);
-}`;
+
 
 // ── skinning (glTF: world matrix of each joint × its inverse bind matrix, blended by the vertex weights) ──
 const mul = (a, b) => { const o = new Float32Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3]; return o; };
