@@ -13,7 +13,9 @@
 import { extname } from 'node:path';
 import { db } from '../db.js';
 
-const KIND_BY_EXT = { '.png': 'image', '.jpg': 'image', '.jpeg': 'image', '.webp': 'image', '.gif': 'image', '.mp4': 'video', '.webm': 'video', '.mov': 'video', '.mp3': 'audio', '.wav': 'audio', '.ogg': 'audio' };
+// a file whose extension is not here gets no record at all — .glb and .svg were missing until 2026-12-05, so every 3-D
+// model and vector drawing was made without provenance (a model could not say which picture it came from)
+const KIND_BY_EXT = { '.png': 'image', '.jpg': 'image', '.jpeg': 'image', '.webp': 'image', '.gif': 'image', '.svg': 'image', '.mp4': 'video', '.webm': 'video', '.mov': 'video', '.mp3': 'audio', '.wav': 'audio', '.ogg': 'audio', '.glb': 'model' };
 const MAX_TEXT = 2000;
 
 try {

@@ -65,3 +65,13 @@ test('search finds files by prompt text and by operation, and treats % and _ lit
 test('recording never throws, whatever it is handed', () => {
   assert.doesNotThrow(() => { noteMedia(null, 'x', null); noteMedia(undefined); noteMedia(`${TAG}-z.png`, 'imageResize', { length: 'nope' }); notePromptJob(null, null); notePromptFile(null, null); });
 });
+
+test('3-D models and vector drawings get records too (.glb and .svg were silently skipped)', () => {
+  const glb = `${TAG}-m.glb`, svg = `${TAG}-v.svg`;
+  noteMedia(glb, 'mesh', [`${TAG} a robot`, { from: 'picture.png' }]);
+  noteMedia(svg, 'vector', [`${TAG} drawing`]);
+  const m = mediaMetaFor([glb, svg]);
+  assert.equal(m.get(glb)?.params.from, 'picture.png');
+  assert.equal(db.prepare(`SELECT kind FROM media_meta WHERE file = ?`).get(glb).kind, 'model');
+  assert.equal(db.prepare(`SELECT kind FROM media_meta WHERE file = ?`).get(svg).kind, 'image');
+});
