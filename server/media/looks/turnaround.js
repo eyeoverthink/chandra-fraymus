@@ -43,12 +43,32 @@ export function sheetPrompts(c) {
   ];
 }
 
+/**
+ * Colour bleed: CLIP lets a colour word attach to the wrong object ("warm olive skin" painted the navy raincoat olive in
+ * almost every portrait, 2026-12-05). For each described garment with a colour: weight it in the prompt, and put every
+ * other colour word in the description that is not a look-alike onto that garment in the negative.
+ */
+export function bleedGuard(description) {
+  const outfit = describedOutfit(description), text = ` ${String(description || '').toLowerCase()} `;
+  const words = WORD2FAM.filter(([w]) => new RegExp(`[^a-z]${w.replace(/ /g, '[ -]')}[^a-z]`).test(text));
+  const emphasis = [], negative = [];
+  for (const g of Object.values(outfit)) {
+    if (!g.colour) continue;
+    const said = g.word || g.colour;
+    emphasis.push(`(${said} ${g.noun}:1.3)`);
+    for (const [w, f] of words) if (f !== g.colour && !coloursAgree(f, g.colour)) negative.push(`${w} ${g.noun}`);
+  }
+  return { emphasis, negative: [...new Set(negative)] };
+}
+
 /** One full-body front portrait (one person, one picture): what SDXL paints reliably, and what the turn starts from. */
 export function frontPrompt(c) {
-  const [body] = sheetPrompts(c), hair = describedHair(c.description);
+  const [body] = sheetPrompts(c), hair = describedHair(c.description), guard = bleedGuard(c.description);
   const hairNote = hair?.text ? ` The hair is ${hair.text.replace(/^hair /, '').replace(/ hair$/, '')}.` : '';
-  return { role: 'body', width: 704, height: 1216, steps: 30, negative: body.negative.replace(', frames, borders, panels, split screen, collage, photo prints, grid lines', ', frame, border, several people, two people'),
-    prompt: `full-body studio photograph of ${c.kind === 'product' ? `the ${c.description}` : `one person: ${c.description}`}, a real person, standing straight and facing the camera, arms relaxed, the whole body from head to feet in the frame with space above the head.${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 50mm lens` };
+  const wearing = guard.emphasis.length ? ` Wearing ${guard.emphasis.join(', ')}.` : '';
+  return { role: 'body', width: 704, height: 1216, steps: 30,
+    negative: body.negative.replace(', frames, borders, panels, split screen, collage, photo prints, grid lines', ', frame, border, several people, two people') + (guard.negative.length ? `, ${guard.negative.join(', ')}` : ''),
+    prompt: `full-body studio photograph of ${c.kind === 'product' ? `the ${c.description}` : `one person: ${c.description}`}, a real person, standing straight and facing the camera, arms relaxed, the whole body from head to feet in the frame with space above the head.${wearing}${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 50mm lens` };
 }
 
 // ── cutting a sheet into its figures ─────────────────────────────────────────────────────────────────────────
@@ -167,7 +187,10 @@ export function describedOutfit(description) {
   const out = {}, text = String(description || '').toLowerCase();
   for (const part of text.split(/[,;]| and | over | with /)) {
     const g = garmentOf(part);
-    if (g && !out[g.group]) out[g.group] = { noun: g.noun, colour: colourFamily(part) };
+    if (g && !out[g.group]) {
+      const p = ` ${part} `, w = WORD2FAM.find(([x]) => new RegExp(`[^a-z]${x.replace(/ /g, '[ -]')}[^a-z]`).test(p))?.[0] || (/[^a-z]dark[^a-z]/.test(p) ? 'dark' : null);
+      out[g.group] = { noun: g.noun, colour: colourFamily(part), ...(w ? { word: w } : {}) };
+    }
   }
   return out;
 }

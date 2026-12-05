@@ -32,7 +32,7 @@ test('colours are read as families, and only real look-alikes agree', () => {
   assert.ok(coloursAgree('blue', 'black'), 'navy is often read as black');
   assert.ok(!coloursAgree('blue', 'green'), 'navy is not olive');
   const o = describedOutfit(MARA);
-  assert.deepEqual(o.outer, { noun: 'raincoat', colour: 'blue' });
+  assert.deepEqual(o.outer, { noun: 'raincoat', colour: 'blue', word: 'navy' });
   assert.equal(o.top.colour, 'grey');
   assert.equal(o.feet.colour, 'black');
 });
@@ -118,4 +118,12 @@ test('the fourth run: a missing raincoat and a face twenty years too old are ref
   assert.ok(judgeView(noCoat, MARA, { role: 'head' }).ok, 'a head-and-shoulders view need not show the whole coat');
   assert.match(judgeView({ ...base, age: 55 }, MARA).problems.join(), /looks about 55/);
   assert.ok(judgeView({ ...base, age: 44 }, MARA).ok, 'within twelve years');
+});
+
+test('colour bleed: each garment is weighted with its own colour, and the skin colour is kept off the clothes', async () => {
+  const { bleedGuard } = await import('../server/media/looks/turnaround.js');
+  const g = bleedGuard(MARA);
+  assert.ok(g.emphasis.includes('(navy raincoat:1.3)') && g.emphasis.includes('(grey sweater:1.3)'), JSON.stringify(g.emphasis));
+  assert.ok(g.negative.includes('olive raincoat'), 'the skin\'s "olive" is kept off the coat');
+  assert.ok(!g.negative.includes('black raincoat'), 'black is a look-alike of navy, not a bleed');
 });
