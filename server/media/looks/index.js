@@ -990,7 +990,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     // storyboard: every shot's still, on one base seed, in the photoreal recipe + series + cast (+ its LoRA)
     const base = Number.isInteger(seed) ? seed : (saved?.seed ?? Math.floor(Math.random() * 2 ** 31));
     const [sw, sh] = STILL_SIZES[format];
-    const stills = saved?.stills ? [...saved.stills] : [];
+    const stills = saved?.stills ? [...saved.stills] : [], castChecks = saved?.castChecks ? [...saved.castChecks] : [];
     const todo = plan.shots.map((_, i) => i).filter(i => !stills[i] || redoSet.has(i + 1) || !existsSync(join(MEDIA_DIR, stills[i])));
     if (todo.length) {
       const items = todo.map(i => { const rp = recipePrompt('photoreal', withFraming(plan.shots[i].picture)); const sp = withSeries(rp.prompt + castPrompt(C, { weights: true }), [rp.negative, castNegative(C)].filter(Boolean).join(', '), S);
@@ -998,12 +998,31 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
       job.stage = `painting the storyboard (${todo.length} still${todo.length === 1 ? '' : 's'})`;
       const got = await paint(items, `storyboard: ${clip(what, 60)}`, job);
       got.forEach((r, k) => { if (!r.ok) throw new Error(`shot ${todo[k] + 1}'s still could not be painted: ${r.error}`); stills[todo[k]] = basename(r.path); });
+      // with a cast: every new still is checked against the person's description and repainted (up to twice) when it
+      // drifts — shot 2 of the first Mara film had her in a red raincoat (2026-12-05)
+      const person = C.find(x => x.kind === 'character');
+      if (person) {
+        const castProblems = async file => { const { seen, note } = await readView(readFileSync(join(MEDIA_DIR, file))); if (!seen) return [note]; return judgeView(seen, person.description, { kind: 'character', role: 'head' }).problems.filter(pr => !/people in the panel/.test(pr)); };
+        for (let k = 0; k < todo.length; k++) {
+          const i = todo[k];
+          job.stage = `checking shot ${i + 1}'s still against ${person.name}`;
+          let best = { file: stills[i], problems: await castProblems(stills[i]) };
+          for (let retry = 1; retry <= 2 && best.problems.length; retry++) {
+            job.stage = `repainting shot ${i + 1} (${clip(best.problems[0], 60)})`;
+            const [r] = await paint([{ ...items[k], seed: items[k].seed + 104729 * retry }], `storyboard shot ${i + 1}, try ${retry + 1}`, job);
+            if (!r?.ok) break;
+            const problems = await castProblems(basename(r.path));
+            if (problems.length < best.problems.length) best = { file: basename(r.path), problems };
+          }
+          stills[i] = best.file; castChecks[i] = { shot: i + 1, ok: !best.problems.length, problems: best.problems };
+        }
+      }
     }
     const sheet = join(MEDIA_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}.png`);
     await composeSheet(stills.map(s => join(MEDIA_DIR, s)), plan.shots.map((s, i) => `${i + 1} · ${s.seconds} s · ${clip(s.motion, 26)}`), sheet);
     noteMedia(basename(sheet), 'storyboard', [`${plan.title}: storyboard`, { shots: plan.shots.length, seconds: plan.seconds }], { source: 'looks' });
-    writeFileSync(join(outDir, 'plan.json'), JSON.stringify({ request: what, format, series: S?.id || null, cast: C.map(c => c.id), seconds: secs, seed: base, plan, stills, redos: (saved?.redos || 0) + (redoSet.size ? 1 : 0), tries }, null, 1));
-    if (storyboardOnly) return { id: job.id, title: plan.title, storyboard: basename(sheet), stills, shots: plan.shots, replaced: plan.replaced, next: `look at the storyboard; continue with from: "${job.id}" (add redo: [shot numbers] to repaint some first)` };
+    writeFileSync(join(outDir, 'plan.json'), JSON.stringify({ request: what, format, series: S?.id || null, cast: C.map(c => c.id), seconds: secs, seed: base, plan, stills, castChecks, redos: (saved?.redos || 0) + (redoSet.size ? 1 : 0), tries }, null, 1));
+    if (storyboardOnly) return { id: job.id, title: plan.title, storyboard: basename(sheet), stills, castChecks, shots: plan.shots, replaced: plan.replaced, next: `look at the storyboard; continue with from: "${job.id}" (add redo: [shot numbers] to repaint some first)` };
     // motion: each still set moving on the worker's card
     const picked = await pickWorker('i2v');
     if (!picked.worker) throw new Error(`no machine can bring the stills to life (${picked.why}); the storyboard is ${basename(sheet)}`);
@@ -1040,7 +1059,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     if (sound !== false) { job.stage = 'laying the sound'; soundPass = await addSoundPass(film, join(outDir, 'film-sound.mp4'), { prompt: `${what} ${plan.shots.map(s => s.picture).join(' ')}`, hitAt: null }); film = join(outDir, 'film-sound.mp4'); }
     const made = shelveClip(readFileSync(film), { op: 'short-film', note: `${plan.title}: ${what}`, params: { shots: plan.shots.length, seconds: +durations.reduce((a, b) => a + b, 0).toFixed(2), storyboard: basename(sheet), series: S?.id || null, sound: soundPass?.bed || null, paintedOn: picked.worker.name, folder: outDir }, source: source === 'agent' ? 'agent' : 'looks' });
     const styleMatch = S ? await matchPath(S, join(DATA_DIR, 'video', made)).catch(e => ({ error: e.message })) : null;
-    return { file: made, title: plan.title, storyboard: basename(sheet), stills, shots: plan.shots, moves, stillShots: moves.filter(m => m.still).map(m => m.shot), sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, styleMatch, folder: `data/creations/${job.id}` };
+    return { file: made, title: plan.title, storyboard: basename(sheet), stills, castChecks, shots: plan.shots, moves, stillShots: moves.filter(m => m.still).map(m => m.shot), sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, styleMatch, folder: `data/creations/${job.id}` };
   });
 }
 
