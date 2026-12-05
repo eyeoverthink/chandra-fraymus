@@ -50,9 +50,10 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.11.0"
+VERSION = "1.11.1"
 KINDS = ("stills", "i2v", "control", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe", "lora")
 LORA_TIMEOUT_S = 3 * 3600
+COMFY_SILENCE_S = 300
 SAFE_TOKEN = re.compile(r"^[a-z][a-z0-9_]{2,39}$")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
@@ -801,6 +802,21 @@ class Worker:
             time.sleep(1.5)
         raise RuntimeError("ComfyUI did not answer within 240 s")
 
+    def comfy_history(self, pid):
+        """One poll of ComfyUI's history for a prompt. A poll that times out is not a failure: ComfyUI can stay silent for
+        longer than a poll while it decodes a long clip (a 121-frame Wan clip failed on one missed 10 s poll, 2026-12-05).
+        Returns the entry, or None to ask again; only a run of misses longer than COMFY_SILENCE_S is an error."""
+        try:
+            entry = http_json(f"{self.a.comfy_url}/history/{pid}", timeout=30).get(pid)
+            self._comfy_quiet_since = None
+            return entry
+        except (TimeoutError, socket.timeout, urllib.error.URLError, ConnectionError) as e:
+            now_ = time.time()
+            self._comfy_quiet_since = getattr(self, "_comfy_quiet_since", None) or now_
+            if now_ - self._comfy_quiet_since > COMFY_SILENCE_S:
+                raise RuntimeError(f"ComfyUI has not answered for {int(now_ - self._comfy_quiet_since)} s ({e.__class__.__name__})")
+            return None
+
     def free_ollama(self):
         """Give the card to the render: ask a local Ollama to unload whatever it holds."""
         if not self.a.ollama_url:
@@ -854,7 +870,7 @@ class Worker:
                     image, deadline = None, time.time() + STILL_TIMEOUT_S
                     while time.time() < deadline and not image:
                         time.sleep(1.5)
-                        entry = http_json(f"{self.a.comfy_url}/history/{pid}", timeout=10).get(pid)
+                        entry = self.comfy_history(pid)
                         if not entry:
                             continue
                         if (entry.get("status") or {}).get("status_str") == "error":
@@ -930,7 +946,7 @@ class Worker:
                 time.sleep(2)
                 el = time.time() - t0
                 j["stage"], j["progress"] = f"animating ({round(el)} s)", min(0.9, el / 400)
-                entry = http_json(f"{self.a.comfy_url}/history/{pid}", timeout=10).get(pid)
+                entry = self.comfy_history(pid)
                 if not entry:
                     continue
                 status = entry.get("status") or {}
@@ -1037,7 +1053,7 @@ print(json.dumps([{"start": round(s.start, 1), "end": round(s.end, 1), "text": s
                 time.sleep(2)
                 el = time.time() - t0
                 j["stage"], j["progress"] = f"composing ({round(el)} s)", min(0.9, el / 120)
-                entry = http_json(f"{self.a.comfy_url}/history/{pid}", timeout=10).get(pid)
+                entry = self.comfy_history(pid)
                 if not entry:
                     continue
                 status = entry.get("status") or {}
@@ -1255,7 +1271,7 @@ print(json.dumps([{"start": round(s.start, 1), "end": round(s.end, 1), "text": s
             while time.time() < deadline and not image:
                 time.sleep(1.5)
                 j["stage"] = f"repainting the background ({round(time.time() - t0)} s)"
-                entry = http_json(f"{self.a.comfy_url}/history/{pid}", timeout=10).get(pid)
+                entry = self.comfy_history(pid)
                 if not entry:
                     continue
                 status = entry.get("status") or {}
@@ -1319,7 +1335,7 @@ print(json.dumps([{"start": round(s.start, 1), "end": round(s.end, 1), "text": s
                 time.sleep(2)
                 el = time.time() - t0
                 j["stage"], j["progress"] = f"shaping ({round(el)} s)", min(0.9, el / 180)
-                entry = http_json(f"{self.a.comfy_url}/history/{pid}", timeout=10).get(pid)
+                entry = self.comfy_history(pid)
                 if not entry:
                     continue
                 status = entry.get("status") or {}

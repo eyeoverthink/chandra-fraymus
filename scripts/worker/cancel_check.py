@@ -24,4 +24,15 @@ assert j2["state"] == "error" and j2["error"] == "cancelled by the hub", j2["err
 assert wk.cancel("nope")[0] == 404
 j3 = {**j, "id": "job-ghi", "state": "done"}; wk.jobs["job-ghi"] = j3
 assert wk.cancel("job-ghi")[0] == 409
+# a ComfyUI poll that times out is asked again; only a long silence fails
+import socket as _s
+def slow(*a, **k): raise _s.timeout("timed out")
+real = w.http_json; w.http_json = slow
+assert wk.comfy_history("p1") is None
+w.COMFY_SILENCE_S = 0; wk._comfy_quiet_since = time.time() - 5
+try:
+    wk.comfy_history("p1"); raise AssertionError("a long silence must fail")
+except RuntimeError as e:
+    assert "has not answered" in str(e)
+w.http_json = real
 print("CANCEL OK")

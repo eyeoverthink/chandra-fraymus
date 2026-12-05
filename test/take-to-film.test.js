@@ -67,7 +67,7 @@ print(json.dumps(out))`;
   assert.equal(noFrames, 'refused'); assert.equal(noPrompt, 'refused');
   for (const n of ['UNETLoader', 'CLIPLoader', 'VAELoader', 'LoadImage', 'LoadVideo', 'GetVideoComponents', 'Wan22FunControlToVideo', 'KSampler', 'VAEDecode', 'SaveImage']) assert.ok(classes.includes(n), n);
   assert.deepEqual(ctl, { length: 121, width: 960, height: 544 });
-  assert.equal(version, '1.11.0');
+  assert.equal(version, '1.11.1');
   // no reference picture: the look comes from the prompt alone (a blocky take frame leaks into the film)
   assert.ok(!noRefClasses.includes('LoadImage'), 'no picture is loaded');
   assert.ok(!noRefInputs.includes('ref_image') && noRefInputs.includes('control_video'));
