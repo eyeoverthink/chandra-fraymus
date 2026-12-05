@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { findSkeleton, skinWeights, smoothWeights, animations, poseJoints, skinPositions, stretch, buildRiggedGlb, DEFORM, BONES, PARENT } from '../server/media/looks/character-rig.js';
+import { findSkeleton, skinWeights, smoothWeights, animations, poseJoints, skinPositions, stretch, buildRiggedGlb, DEFORM, BONES, PARENT, readGlbChunks, retargetClips, addAnimations, mapBiped } from '../server/media/looks/character-rig.js';
 import { sphere, parseGlb } from '../server/media/looks/mesh3d.js';
 
 // A box with its faces gridded (the skeleton is read from vertices, so a figure needs them on every face).
@@ -86,4 +86,21 @@ test('the library viewer plays the rigged file exactly as the rig posed it (stan
   }
   posed(v, null, 0, out);   // still: the rest pose
   let rest = 0; for (let k = 0; k < out.length; k++) rest = Math.max(rest, Math.abs(out[k] - v.positions[k])); assert.ok(rest < 1e-4);
+});
+
+test('retargeting: our clips put onto a rigged file with no motion play exactly as on our rig; bones are mapped by structure', async () => {
+  const { parseGlb: viewGlb, posed } = await import('../client/src/fraymus/glb.js');
+  const m = figure(), sk = findSkeleton(m.positions), skin = smoothWeights(skinWeights(m.positions, sk), m.indices), clips = animations(sk);
+  const bare = buildRiggedGlb(m, sk, skin, {}), { json, read } = readGlbChunks(bare);
+  assert.equal(json.animations.length, 0);
+  const ibm = read(json.skins[0].inverseBindMatrices), { map } = mapBiped(json, ibm, sk);
+  for (const b of ['hips', 'spine', 'chest', 'neck', 'head', 'leftUpperArm', 'leftLowerArm', 'leftHand', 'rightUpperLeg', 'rightLowerLeg', 'rightFoot']) assert.equal(json.nodes[map[b]].name, b, `${b} mapped to ${json.nodes[map[b]].name}`);
+  const { animations: anims } = retargetClips(json, ibm, sk, clips), glb = addAnimations(bare, anims);
+  const v = viewGlb(glb.buffer.slice(glb.byteOffset, glb.byteOffset + glb.byteLength)), out = new Float32Array(v.positions.length);
+  for (const [name, C] of Object.entries(clips)) for (const i of [3, 9]) {
+    const ours = skinPositions(m.positions, sk, skin, poseJoints(sk, Object.fromEntries(Object.entries(C.rotations).map(([b, q]) => [b, q[i]])), C.hipsY[i]));
+    posed(v, v.skin.clips.find(c => c.name === name), C.times[i], out);
+    let worst = 0; for (let k = 0; k < out.length; k++) worst = Math.max(worst, Math.abs(out[k] / v.skin.scale + v.skin.mid[k % 3] - ours[k]));
+    assert.ok(worst < 1e-3, `${name} frame ${i}: retargeted differs by ${worst}`);
+  }
 });

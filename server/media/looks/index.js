@@ -18,7 +18,8 @@ import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, 
   probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm, followScore, greyFrames, FOLLOW, run as runCmd, planPieces, overlapDrift, crossfadeJoin } from './convert.js';
 import { parseGlb, normalize, renderMesh, pictureSampler, coverage, buildGlb } from './mesh3d.js';
 import { removeFloorSheet, bakeColors, simplify, silhouetteMatch, facingYaw, turned, renderViews, repaintPlan, seenMask, fillUnseen } from './model-prep.js';
-import { findSkeleton, skinWeights, smoothWeights, animations, poseJoints, skinPositions, stretch, buildRiggedGlb } from './character-rig.js';
+import { findSkeleton, skinWeights, smoothWeights, animations, poseJoints, skinPositions, stretch, buildRiggedGlb, readGlbChunks, retargetClips, addAnimations } from './character-rig.js';
+import { parseGlb as readSkinnedGlb, posed as posedGlb } from '../../../client/src/fraymus/glb.js';
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
@@ -1295,6 +1296,47 @@ export function startCharacterRig({ file, source = 'api' }) {
 }
 
 /**
+ * UniRig (a trained rigger, on a worker's card): any shape gets a predicted skeleton and skin weights. UniRig gives no
+ * motion, so for a two-legged figure our walk / wave / idle are retargeted onto its skeleton (bones matched by
+ * structure, not position) and every clip is measured with the same stretch measure as our own rig. The original is kept.
+ */
+export function startUnirig({ file, clips = true, source = 'api' }) {
+  const modelPath = shelfFile(file);
+  if (!/.glb$/i.test(modelPath)) throw Object.assign(new Error('give a 3-D model (.glb) from the shelf'), { status: 400 });
+  return enqueue('convert', `UniRig: ${basename(modelPath)}`, async job => {
+    const outDir = join(DATA_DIR, 'creations', job.id); mkdirSync(outDir, { recursive: true });
+    job.stage = 'finding a machine for UniRig';
+    const pw = await pickWorker('unirig');
+    if (!pw.worker) throw Object.assign(new Error(`UniRig runs on a worker's card and none can take it now: ${pw.why}`), { status: 503 });
+    const r = await runOnWorker(pw.worker, { id: `${job.id}-unirig`, kind: 'unirig', spec: {}, files: { 'model.glb': readFileSync(modelPath) }, purpose: `UniRig ${basename(modelPath)}` },
+      { outDir, timeoutMs: 2_400_000, onProgress: (st, p) => { job.stage = `${pw.worker.name}: ${st}`; job.progress = Math.min(0.85, Number(p) || 0); } });
+    const made = r.outputs.find(o => o.name === 'rigged.glb');
+    if (!made) throw new Error('UniRig returned no rigged model');
+    let glb = readFileSync(made.path), retarget = null, measured = null;
+    const { json, read } = readGlbChunks(glb);
+    const bones = json.skins?.[0]?.joints?.length || 0;
+    if (clips) {
+      job.stage = 'putting walk, wave and idle on its skeleton';
+      try {
+        const mesh = parseGlb(glb), sk = findSkeleton(mesh.positions), our = animations(sk);
+        const rt = retargetClips(json, read(json.skins[0].inverseBindMatrices), sk, our);
+        glb = addAnimations(glb, rt.animations);
+        retarget = { mapped: Object.keys(rt.map), notes: rt.notes };
+        const v = readSkinnedGlb(glb.buffer.slice(glb.byteOffset, glb.byteOffset + glb.byteLength)), live = new Float32Array(v.positions.length);
+        measured = {};
+        for (const C of v.skin.clips) { let w = { p995: 1, max: 1 }; for (let k = 0; k < 8; k++) { posedGlb(v, C, (k / 8) * C.duration, live); const st = stretch(v.positions, live, v.indices); w = { p995: Math.max(w.p995, st.p995), max: Math.max(w.max, st.max) }; } measured[C.name] = w; }
+      } catch (e) { retarget = { mapped: [], notes: [`no clips: ${e.message}`] }; }
+    }
+    const name = `${Date.now()}-${randomUUID().slice(0, 8)}.glb`;
+    writeFileSync(join(MEDIA_DIR, name), glb);
+    noteMedia(name, 'unirig', [`UniRig rig${measured ? ' (walk, wave, idle)' : ''}: ${basename(modelPath)}`, { from: basename(modelPath), bones, stretch: measured, machine: pw.worker.name }], { source: source === 'agent' ? 'agent' : 'looks' });
+    writeFileSync(join(outDir, 'unirig.json'), JSON.stringify({ model: basename(modelPath), rigged: name, bones, retarget, stretch: measured, worker: r.receipt?.detail || null, seconds: r.seconds }, null, 1));
+    return { model: basename(modelPath), rigged: name, bones, machine: pw.worker.name, seconds: r.seconds, clips: measured ? Object.keys(measured) : [], retarget, stretch: measured,
+      note: measured && measured.walk && measured.walk.p995 > RIG_STRETCH_OK.p995 ? 'the walk deforms more than a clean rig should (see stretch): compare it with looks.character_rig on the same model' : null };
+  });
+}
+
+/**
  * A character sheet from a 3-D model (phase 2): the model rendered from 10 angles on a studio backdrop, each view on
  * the shelf, and one sheet. With `cast`, the views become that cast member's reference views (its front view the
  * picture) — the same slot a painted turnaround fills, but every angle is the same geometry.
@@ -1548,6 +1590,10 @@ export function createLooksTools() {
       description: 'Rig a two-legged 3-D character (.glb) from the shelf so it can move: finds its skeleton (hips, spine, neck, head, arms, legs) from its shape, weights the mesh to the bones, and adds walk, wave and idle animations. Saves a standard rigged .glb (opens in Blender and game engines, plays in the library) and a picture of the poses. Use looks.model_prep first for a clean coloured model. Not for animals or objects. Returns a job id.',
       parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }) }, required: ['file'], additionalProperties: false },
       execute: async ({ args }) => started(startCharacterRig({ ...args, source: 'agent' }), `Rigging ${args.file}`) },
+    { name: 'looks.unirig', group: 'looks', risk: 'safe', ownsReply: true,
+      description: 'Rig any 3-D model (.glb) from the shelf with UniRig, a trained rigger that runs on the graphics card of another machine (a few minutes): predicts a skeleton (fingers, collarbones, tails, any shape) and skin weights. For a two-legged figure it also adds walk, wave and idle, and measures how far each clip stretches the mesh. For two-legged characters looks.character_rig is faster; use this for other shapes or to compare. Returns a job id.',
+      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }) }, required: ['file'], additionalProperties: false },
+      execute: async ({ args }) => started(startUnirig({ ...args, source: 'agent' }), `Rigging ${args.file} with UniRig`) },
     { name: 'looks.model_sheet', group: 'looks', risk: 'safe', ownsReply: true,
       description: "Make a character sheet from a 3-D model (.glb) on the shelf: the model rendered from 10 angles (front, three-quarters, sides, back, from above and below) and one sheet of them. Give a cast entry id to make the views that character's reference views. Use looks.model_prep first so the model is coloured. Returns a job id.",
       parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }), cast: str(120, 'Cast entry id to give the views to (optional)'), repaint: { type: 'boolean', description: 'Repaint each view into a finished picture on the graphics card (the shape is kept, the side shown is told to the painter)' }, description: str(300, 'What the figure is, if its record has no description') }, required: ['file'], additionalProperties: false },
@@ -1585,6 +1631,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/sound', route((req, res) => res.status(202).json(view(startSound(req.body || {})))));
   app.post('/api/looks/edit-clip', route((req, res) => res.status(202).json(view(startEditClip(req.body || {})))));
   app.post('/api/looks/model-prep', route((req, res) => res.status(202).json(view(startModelPrep(req.body || {})))));
+  app.post('/api/looks/unirig', route((req, res) => res.status(202).json(view(startUnirig(req.body || {})))));
   app.post('/api/looks/character-rig', route((req, res) => res.status(202).json(view(startCharacterRig(req.body || {})))));
   app.post('/api/looks/model-sheet', route((req, res) => res.status(202).json(view(startModelSheet(req.body || {})))));
   app.post('/api/looks/cast-faces', route((req, res) => res.status(202).json(view(startCastFaces(req.body || {})))));

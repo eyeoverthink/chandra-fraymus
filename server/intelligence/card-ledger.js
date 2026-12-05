@@ -28,7 +28,7 @@ export const originStore = new AsyncLocalStorage();
 /** The kinds that are media work on a card (what an agent's budget counts); model calls are its thinking, not media. */
 export const MEDIA_KINDS = Object.freeze(['paint', 'motion', 'mesh', 'inpaint', 'lease', 'voice', 'render', 'music']);
 /** Worker job kind → ledger kind, and whether it runs on the card. */
-export const WORKER_KINDS = Object.freeze({ stills: ['paint', 'gpu'], i2v: ['motion', 'gpu'], control: ['motion', 'gpu'], mesh: ['mesh', 'gpu'], inpaint: ['inpaint', 'gpu'], matte: ['matte', 'cpu'], depth: ['depth', 'cpu'], video: ['render', 'cpu'], music: ['music', 'gpu'], transcribe: ['transcribe', 'cpu'] });
+export const WORKER_KINDS = Object.freeze({ stills: ['paint', 'gpu'], i2v: ['motion', 'gpu'], control: ['motion', 'gpu'], mesh: ['mesh', 'gpu'], inpaint: ['inpaint', 'gpu'], matte: ['matte', 'cpu'], depth: ['depth', 'cpu'], video: ['render', 'cpu'], music: ['music', 'gpu'], transcribe: ['transcribe', 'cpu'], unirig: ['rig', 'gpu'] });
 // No allowance by default (Vaughn, 2026-12-04: "remove it too"): the ledger still records every agent's card time, and a
 // positive AGENT_CARD_SECONDS_PER_DAY brings the per-agent limit back.
 export const AGENT_CARD_SECONDS_PER_DAY = Math.max(0, parseInt(process.env.AGENT_CARD_SECONDS_PER_DAY, 10) || 0);

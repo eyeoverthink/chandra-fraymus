@@ -50,8 +50,9 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.11.1"
-KINDS = ("stills", "i2v", "control", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe", "lora")
+VERSION = "1.12.0"
+KINDS = ("stills", "i2v", "control", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe", "lora", "unirig")
+UNIRIG_TIMEOUT_S = 1800
 LORA_TIMEOUT_S = 3 * 3600
 COMFY_SILENCE_S = 300
 SAFE_TOKEN = re.compile(r"^[a-z][a-z0-9_]{2,39}$")
@@ -661,7 +662,21 @@ class Worker:
             lora["problems"].append("--models-dir is not set, so a trained LoRA has nowhere to go")
         lora["ready"] = not lora["problems"]
         stills["loras"] = self._models("loras") if self.a.comfy_dir else []
-        self._cap = {"lora": lora, "stills": stills, "i2v": i2v, "control": control, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "depth": depth, "music": music, "transcribe": transcribe}
+        unirig = {"ready": False, "problems": [], "engine": "UniRig (VAST-AI, MIT) + PR #70, skeleton + skin weights", "dir": self.a.unirig_dir}
+        usrc = os.path.join(self.a.unirig_dir or "", "src")
+        if not os.path.exists(os.path.join(usrc, "launch", "inference", "generate_skeleton.sh")):
+            unirig["problems"].append(f"UniRig is not at {self.a.unirig_dir} (--unirig-dir)")
+        elif not os.path.exists(os.path.join(usrc, ".venv", "Scripts" if sys.platform == "win32" else "bin", "python.exe" if sys.platform == "win32" else "python")):
+            unirig["problems"].append("UniRig's Python environment (src/.venv) is missing")
+        else:
+            for cfg in ("quick_inference_skeleton_articulationxl_ar_256.yaml", "quick_inference_unirig_skin.yaml"):
+                m = re.search(r"^resume_from_checkpoint:\s*(\S+)", open(os.path.join(usrc, "configs", "task", cfg), encoding="utf-8").read(), re.M)
+                if not m or not os.path.exists(m.group(1)):
+                    unirig["problems"].append(f"the checkpoint for {cfg} is missing")
+        if not os.path.exists(self.a.bash):
+            unirig["problems"].append(f"bash is not at {self.a.bash} (--bash)")
+        unirig["ready"] = not unirig["problems"]
+        self._cap = {"unirig": unirig, "lora": lora, "stills": stills, "i2v": i2v, "control": control, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "depth": depth, "music": music, "transcribe": transcribe}
         self._cap_at = time.time()
         return self._cap
 
@@ -766,7 +781,7 @@ class Worker:
     def run(self, j):
         t0 = time.time()
         try:
-            {"stills": self.run_stills, "i2v": self.run_i2v, "control": self.run_control, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "depth": self.run_depth, "music": self.run_music, "transcribe": self.run_transcribe, "lora": self.run_lora}[j["kind"]](j)
+            {"stills": self.run_stills, "i2v": self.run_i2v, "control": self.run_control, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "depth": self.run_depth, "music": self.run_music, "transcribe": self.run_transcribe, "lora": self.run_lora, "unirig": self.run_unirig}[j["kind"]](j)
             out_dir = os.path.join(self.job_dir(j["id"]), "out")
             j["files"] = [{"name": n, "bytes": os.path.getsize(os.path.join(out_dir, n)), "sha256": sha256_file(os.path.join(out_dir, n))}
                           for n in sorted(os.listdir(out_dir)) if os.path.isfile(os.path.join(out_dir, n)) and SAFE_NAME.match(n)]
@@ -1229,6 +1244,63 @@ print(json.dumps([{"start": round(s.start, 1), "end": round(s.end, 1), "text": s
             if lock:
                 lock.release()
 
+    def run_unirig(self, j):
+        """model.glb -> rigged.glb (+ skeleton.fbx, skin.fbx): UniRig predicts a skeleton for any shape, then skin
+        weights, then joins them onto the model, under the card lock. Each step is judged by the file it writes: bpy can
+        crash on interpreter exit after writing it (PR #70 notes exit code 139)."""
+        root = self.job_dir(j["id"])
+        src = os.path.join(root, "in", "model.glb")
+        if not os.path.exists(src):
+            raise ValueError("model.glb is missing")
+        out = os.path.join(root, "out")
+        work = os.path.join(root, "work")
+        os.makedirs(work, exist_ok=True)
+        usrc = os.path.join(self.a.unirig_dir, "src")
+        sl = lambda p: p.replace("\\", "/")
+        steps = [("skeleton", f"bash launch/inference/generate_skeleton.sh --input '{sl(src)}' --output '{sl(work)}/skeleton.fbx'", os.path.join(work, "skeleton.fbx")),
+                 ("skin", f"bash launch/inference/generate_skin.sh --input '{sl(work)}/skeleton.fbx' --output '{sl(work)}/skin.fbx'", os.path.join(work, "skin.fbx")),
+                 ("merge", f"bash launch/inference/merge.sh --source '{sl(work)}/skin.fbx' --target '{sl(src)}' --output '{sl(out)}/rigged.glb'", os.path.join(out, "rigged.glb"))]
+        lock = None
+        if self.a.gpu_lock:
+            j["stage"] = "waiting for the card"
+            lock = GpuFileLock(self.a.gpu_lock, f"chandra-worker unirig {j['id']}")
+            lock.acquire(on_wait=lambda seen: j.__setitem__("stage", f"waiting for the card (held by {seen['holder'][:60]}, {seen['ageS']} s)"))
+        log_path = os.path.join(root, "unirig.log")
+        try:
+            j["stage"] = "freeing the card"
+            freed = self.free_ollama()
+            if self.comfy_alive():
+                try:
+                    http_json(self.a.comfy_url + "/free", {"unload_models": True, "free_memory": True}, timeout=15)
+                except Exception:
+                    pass
+            env = {**os.environ, "ATTN_IMPLEMENTATION": "eager", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1"}
+            t0, timings = time.time(), {}
+            with open(log_path, "w", encoding="utf-8", errors="replace") as log:
+                for k, (name, cmd, made) in enumerate(steps):
+                    j["stage"] = f"UniRig: {name}"
+                    j["progress"] = round(k / len(steps), 2)
+                    s0 = time.time()
+                    proc = subprocess.Popen([self.a.bash, "-lc", cmd], cwd=usrc, stdout=log, stderr=subprocess.STDOUT, env=env)
+                    j["proc"] = proc
+                    while proc.poll() is None:
+                        time.sleep(1)
+                        if j.get("cancelled"):
+                            proc.kill()
+                            raise RuntimeError("cancelled by the hub")
+                        if time.time() - t0 > UNIRIG_TIMEOUT_S:
+                            proc.kill()
+                            raise RuntimeError(f"UniRig did not finish in {UNIRIG_TIMEOUT_S // 60} min")
+                    timings[name] = round(time.time() - s0, 1)
+                    if not os.path.exists(made):
+                        log.flush()
+                        tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-10:]
+                        raise RuntimeError(f"UniRig {name} wrote no file (exit {proc.returncode}): " + " | ".join(tail)[-500:])
+            j["detail"] = {"seconds": timings, "unloaded": freed, "gpuLock": self.a.gpu_lock or None, "bytes": os.path.getsize(os.path.join(out, "rigged.glb"))}
+        finally:
+            if lock:
+                lock.release()
+
     def run_transcribe(self, j):
         """audio.<ext> -> transcript.json (segments with start, end, text). Whisper on the CPU, no card lock: the same reader
         that checks sung lyrics (hear), used for a voice note or recording a person attached on the hub."""
@@ -1555,6 +1627,8 @@ def main(argv=None):
     ap.add_argument("--gpu-lock", default=os.environ.get("CHANDRA_WORKER_GPU_LOCK", ""), help="the card lock shared with other agents on this machine, e.g. D:/Models/fraymus/gpu.lock (held for every stills job)")
     ap.add_argument("--u2net", default=os.environ.get("CHANDRA_WORKER_U2NET", r"D:\Models\fraymus\rembg\models\u2net\u2net.onnx"), help="U^2-Net ONNX file for the matte kind (rembg's model; never downloaded by the worker)")
     ap.add_argument("--depth-model", default=os.environ.get("CHANDRA_WORKER_DEPTH", r"D:\Models\depth-anything\2026-11-14-v2-small\model.onnx"), help="Depth Anything V2 Small ONNX for the depth kind (never downloaded by the worker)")
+    ap.add_argument("--unirig-dir", default=os.environ.get("CHANDRA_WORKER_UNIRIG_DIR", r"E:\Projects\2026-12-05-unirig"), help="UniRig install (src/ with src/.venv) for the unirig kind")
+    ap.add_argument("--bash", default=os.environ.get("CHANDRA_WORKER_BASH", r"C:\Program Files\Git\bin\bash.exe"), help="bash that runs UniRig's launch scripts")
     ap.add_argument("--kohya-dir", default=os.environ.get("CHANDRA_WORKER_KOHYA_DIR", r"E:\Projects\2026-12-05-kohya-sd-scripts"), help="kohya sd-scripts install (sd-scripts/ + venv/) for the lora kind")
     ap.add_argument("--studio-dir", default=os.environ.get("CHANDRA_WORKER_STUDIO_DIR"))
     ap.add_argument("--studio-python", default=os.environ.get("CHANDRA_WORKER_STUDIO_PYTHON"))

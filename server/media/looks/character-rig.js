@@ -323,3 +323,137 @@ export function buildRiggedGlb(mesh, skeleton, skin, clips) {
   const ch = (type, body) => { const h = Buffer.alloc(8); h.writeUInt32LE(body.length, 0); h.writeUInt32LE(type, 4); return Buffer.concat([h, body]); };
   return Buffer.concat([head, ch(0x4e4f534a, jb), ch(0x004e4942, bb)]);
 }
+
+// ── retargeting: our clips onto any rigged .glb with a two-legged skeleton (e.g. UniRig's, which has no motion) ──────
+const m4mul = (a, b) => { const o = new Float64Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3]; return o; };
+function m4inv(m) {
+  const a = Array.from(m), inv = new Float64Array(16);
+  inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+  inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+  inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+  inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+  inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+  inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+  inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+  inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+  inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+  inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+  inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+  inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+  inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+  inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+  inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+  inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+  const det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+  return inv.map(x => x / det);
+}
+const nodeMatrix = n => { if (n.matrix) return Float64Array.from(n.matrix); const [x, y, z, w] = n.rotation || [0, 0, 0, 1], t = n.translation || [0, 0, 0], s = n.scale || [1, 1, 1];
+  return Float64Array.from([(1 - 2 * (y * y + z * z)) * s[0], 2 * (x * y + z * w) * s[0], 2 * (x * z - y * w) * s[0], 0, 2 * (x * y - z * w) * s[1], (1 - 2 * (x * x + z * z)) * s[1], 2 * (y * z + x * w) * s[1], 0, 2 * (x * z + y * w) * s[2], 2 * (y * z - x * w) * s[2], (1 - 2 * (x * x + y * y)) * s[2], 0, t[0], t[1], t[2], 1]); };
+function rotOf(m) { // unit quaternion of a matrix's rotation (scale removed)
+  const sx = Math.hypot(m[0], m[1], m[2]), sy = Math.hypot(m[4], m[5], m[6]), sz = Math.hypot(m[8], m[9], m[10]);
+  const a = [m[0] / sx, m[1] / sx, m[2] / sx, m[4] / sy, m[5] / sy, m[6] / sy, m[8] / sz, m[9] / sz, m[10] / sz], t = a[0] + a[4] + a[8];
+  let q; if (t > 0) { const s = Math.sqrt(t + 1) * 2; q = [(a[5] - a[7]) / s, (a[6] - a[2]) / s, (a[1] - a[3]) / s, s / 4]; }
+  else if (a[0] > a[4] && a[0] > a[8]) { const s = Math.sqrt(1 + a[0] - a[4] - a[8]) * 2; q = [s / 4, (a[3] + a[1]) / s, (a[6] + a[2]) / s, (a[5] - a[7]) / s]; }
+  else if (a[4] > a[8]) { const s = Math.sqrt(1 + a[4] - a[0] - a[8]) * 2; q = [(a[3] + a[1]) / s, s / 4, (a[7] + a[5]) / s, (a[6] - a[2]) / s]; }
+  else { const s = Math.sqrt(1 + a[8] - a[0] - a[4]) * 2; q = [(a[6] + a[2]) / s, (a[7] + a[5]) / s, s / 4, (a[1] - a[3]) / s]; }
+  const l = Math.hypot(...q); return q.map(x => x / l);
+}
+const qinv = q => [-q[0], -q[1], -q[2], q[3]];
+
+/** Pure: the JSON and binary chunk of a .glb, and a way to read an accessor. */
+export function readGlbChunks(buf) {
+  const jl = buf.readUInt32LE(12), json = JSON.parse(buf.subarray(20, 20 + jl).toString('utf8'));
+  const binStart = 20 + jl + 8, binLen = buf.readUInt32LE(20 + jl), bin = buf.subarray(binStart, binStart + binLen);
+  const T = { 5126: Float32Array, 5125: Uint32Array, 5123: Uint16Array, 5121: Uint8Array }, PER = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
+  const read = i => { const a = json.accessors[i], v = json.bufferViews[a.bufferView], C = T[a.componentType], n = a.count * PER[a.type], off = (v.byteOffset || 0) + (a.byteOffset || 0);
+    return new C(bin.buffer.slice(bin.byteOffset + off, bin.byteOffset + off + n * C.BYTES_PER_ELEMENT)); };
+  return { json, bin, read };
+}
+
+/**
+ * Pure: our biped bones on another skeleton, by structure (not by nearest position — a misplaced shoulder would map
+ * the upper arm onto the elbow): a hand/foot = the skin joint nearest our hand/foot, its parent and grandparent the
+ * lower and upper limb; chest = where the two arm chains meet; hips = the skeleton's root; spine = halfway between;
+ * neck and head = the next two joints from the chest toward the highest joint. Joint positions come from the inverse
+ * bind matrices (the mesh's own space, where our skeleton was found). → { map: {ourBone: node}, notes } or throws.
+ */
+export function mapBiped(json, ibm, anatomy) {
+  const skin = json.skins[0], joints = skin.joints, parent = {};
+  json.nodes.forEach((n, i) => (n.children || []).forEach(c => { parent[c] = i; }));
+  const bind = Object.fromEntries(joints.map((n, k) => [n, m4inv(ibm.subarray(k * 16, k * 16 + 16))]));
+  const pos = n => [bind[n][12], bind[n][13], bind[n][14]], isJoint = new Set(joints);
+  const up = n => { const c = []; for (let p = n; p !== undefined && isJoint.has(p); p = parent[p]) c.push(p); return c; };
+  const nearest = (p, exclude = new Set()) => joints.filter(n => !exclude.has(n)).reduce((b, n) => { const q = pos(n), d = Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]); return d < b.d ? { n, d } : b; }, { n: -1, d: Infinity }).n;
+  const J = anatomy.joints, map = {}, used = new Set(), ENDS = [['leftHand', 'leftLowerArm', 'leftUpperArm'], ['rightHand', 'rightLowerArm', 'rightUpperArm'], ['leftFoot', 'leftLowerLeg', 'leftUpperLeg'], ['rightFoot', 'rightLowerLeg', 'rightUpperLeg']];
+  const kids = n => (json.nodes[n].children || []).filter(c => isJoint.has(c)), below = n => { const out = new Set([n]); for (const c of kids(n)) for (const d of below(c)) out.add(d); return out; };
+  const raw = Object.fromEntries(ENDS.map(([e]) => [e, nearest(J[e])]));
+  // a hand with fingers: the nearest joint may be a finger; the hand is where the fingers branch, below the spine
+  const endOf = e => { let h = raw[e]; for (const p of up(raw[e]).slice(1)) { const sub = below(p); if (ENDS.some(([o]) => o !== e && sub.has(raw[o]))) break; if (kids(p).length >= 2) h = p; } return h; };
+  for (const [hand, lower, upper] of ENDS) {
+    const h = endOf(hand), chain = up(h);
+    if (chain.length < 4) throw Object.assign(new Error(`the ${hand.replace(/([A-Z])/g, ' $1').toLowerCase()} has too short a chain to the body (${chain.length} joints)`), { code: 'not_biped' });
+    [map[hand], map[lower], map[upper]] = chain; chain.slice(0, 3).forEach(n => used.add(n));
+  }
+  const L = up(map.leftUpperArm), R = new Set(up(map.rightUpperArm)), chest = L.find(n => R.has(n));
+  const root = up(map.leftUpperLeg).pop();
+  if (chest === undefined || root === undefined) throw Object.assign(new Error('the arms do not meet on one spine'), { code: 'not_biped' });
+  map.chest = chest; map.hips = root;
+  const spineChain = up(chest).reverse();                       // root … chest
+  map.spine = spineChain[Math.floor((spineChain.length - 1) / 2)] ?? chest;
+  if (map.spine === map.hips || map.spine === map.chest) delete map.spine;
+  const top = joints.reduce((b, n) => (pos(n)[1] > pos(b)[1] ? n : b), joints[0]), headChain = up(top).reverse(), at = headChain.indexOf(chest);
+  if (at >= 0 && headChain.length > at + 1) { map.neck = headChain[at + 1]; if (headChain.length > at + 2) map.head = headChain[at + 2]; else { map.head = map.neck; delete map.neck; } }
+  const notes = [];
+  if (map.head === undefined) notes.push('no joint above the chest: the head does not move');
+  return { map, bind, notes };
+}
+
+/**
+ * Pure: our clips as animation channels on another skeleton. Each of our rotations is about axes of the model's space
+ * at the joint; on the target bone it becomes local' = local · B⁻¹ q B (B = that bone's rest rotation in the mesh's
+ * space, from its inverse bind matrix), so chains compose as they do on our rig. The hips lift is turned into the
+ * root's parent frame. → [{name, channels: [{node, path, times, values}]}].
+ */
+export function retargetClips(json, ibm, anatomy, clips) {
+  const { map, bind, notes } = mapBiped(json, ibm, anatomy), out = [];
+  for (const [name, C] of Object.entries(clips)) {
+    const channels = [];
+    for (const [bone, qs] of Object.entries(C.rotations)) {
+      const node = map[bone]; if (node === undefined) continue;
+      const B = rotOf(bind[node]), local = json.nodes[node].rotation || (json.nodes[node].matrix ? rotOf(json.nodes[node].matrix) : [0, 0, 0, 1]);
+      channels.push({ node, path: 'rotation', times: Float32Array.from(C.times), values: Float32Array.from(qs.flatMap(q => qmul(local, qmul(qinv(B), qmul(q, B))))) });
+    }
+    if (C.hipsY?.some(y => y) && map.hips !== undefined) {
+      const n = json.nodes[map.hips], t = n.translation || [0, 0, 0];
+      // the root's parent frame in mesh space: B_parent = B_root · local⁻¹
+      const Bp = m4mul(bind[map.hips], m4inv(nodeMatrix(n))), inv = m4inv(Bp);
+      const d = dy => [inv[4] * dy, inv[5] * dy, inv[6] * dy];
+      channels.push({ node: map.hips, path: 'translation', times: Float32Array.from(C.times), values: Float32Array.from(C.hipsY.flatMap(dy => { const v = d(dy); return [t[0] + v[0], t[1] + v[1], t[2] + v[2]]; })) });
+    }
+    out.push({ name, channels });
+  }
+  return { animations: out, map, notes };
+}
+
+/** Pure: the same .glb with animations appended (their data added to the end of the binary chunk). */
+export function addAnimations(buf, animations) {
+  const { json, bin } = readGlbChunks(buf), extra = [];
+  let off = bin.length + ((4 - (bin.length % 4)) % 4);
+  const pad0 = Buffer.alloc(off - bin.length);
+  const add = (arr, accessor) => { const b = Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength); json.bufferViews.push({ buffer: 0, byteOffset: off, byteLength: b.length }); extra.push(b); const p = (4 - (b.length % 4)) % 4; if (p) extra.push(Buffer.alloc(p)); off += b.length + p; json.accessors.push({ bufferView: json.bufferViews.length - 1, componentType: 5126, ...accessor }); return json.accessors.length - 1; };
+  json.animations = json.animations || [];
+  for (const a of animations) {
+    const samplers = [], channels = [];
+    for (const c of a.channels) {
+      const ti = add(c.times, { count: c.times.length, type: 'SCALAR', min: [c.times[0]], max: [c.times[c.times.length - 1]] });
+      const per = c.path === 'rotation' ? 4 : 3, vi = add(c.values, { count: c.values.length / per, type: per === 4 ? 'VEC4' : 'VEC3' });
+      samplers.push({ input: ti, output: vi, interpolation: 'LINEAR' }); channels.push({ sampler: samplers.length - 1, target: { node: c.node, path: c.path } });
+    }
+    json.animations.push({ name: a.name, samplers, channels });
+  }
+  const nb = Buffer.concat([bin, pad0, ...extra]); json.buffers[0].byteLength = nb.length;
+  const jb0 = Buffer.from(JSON.stringify(json)), jb = jb0.length % 4 ? Buffer.concat([jb0, Buffer.alloc(4 - (jb0.length % 4), 0x20)]) : jb0;
+  const head = Buffer.alloc(12); head.writeUInt32LE(0x46546c67, 0); head.writeUInt32LE(2, 4); head.writeUInt32LE(12 + 8 + jb.length + 8 + nb.length, 8);
+  const ch = (type, body) => { const h = Buffer.alloc(8); h.writeUInt32LE(body.length, 0); h.writeUInt32LE(type, 4); return Buffer.concat([h, body]); };
+  return Buffer.concat([head, ch(0x4e4f534a, jb), ch(0x004e4942, nb)]);
+}
