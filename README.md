@@ -79,6 +79,10 @@ Type these on the home screen (`/`), in **Agent** mode. Each row is a real path 
 | "how far is the system from AGI?" | A tool reads 12 falsifiable requirements from the tables that measure them and the agent answers from those numbers. | `server/intelligence/agi-progress.js` |
 | *(attach a PDF, a scan, a voice note)* "summarise this" | Text, PDF and Office files are read; scanned pages are OCR'd; audio is transcribed by Whisper on a worker. | `server/fraymus-os/attachments.js` |
 | *(paste 30,000 characters)* | A paste over 8,000 characters becomes an attached text file the agent reads in full. | `server/fraymus-os/command-service.js` |
+| "a 20 second realistic film of a woman waiting for the last train in the rain" | The writer plans checked shots, a storyboard of realistic stills is painted first (stop there to look, or continue), each still is brought to life, joined with cross-fades, graded and given a rain bed. | `looks/shortfilm-plan.js`, `looks/index.js` |
+| "show where it says the sky is blue because of Rayleigh scattering" | The source page (offline library or Wikipedia) opens with the supporting sentence highlighted and is filmed; a line the page does not support is refused. | `server/media/citation-shot.js` |
+| "make me a tool that checks whether an ISBN-13 is valid" | The verifier writes a program that must prove itself by running its checks; the Skill Forge turns it into a sandboxed tool every agent can call. | `server/intelligence/skill-make.js` |
+| "add rain sound to this clip" | A synthesised ambience bed (rain, storm, city, wind, sea, forest, night, room), an optional impact hit, and the bed lowered under any voice. | `server/media/sound-pass.js` |
 
 ---
 
@@ -118,7 +122,7 @@ flowchart LR
 | **Database** | One SQLite file, `data/chandra.db`. Request logs and other high-rate writes are batched into transactions (one row per request at full durability cost ~50 ms on this PC). |
 | **Model pool** | `server/intelligence/model-pool.js`. Every model call goes to the machine expected to finish first, measured per machine and model; a machine that fails is rested and the call moves on; a call no machine can finish in time is refused before it is sent. |
 | **Scheduler** | `ollama-scheduler.js`: a priority queue in front of each card (interactive → agent runs → scoring → goals → … → dreams); low-priority work is dropped rather than piled up. |
-| **Worker** | `scripts/worker/chandra_worker.py` on the machine with the big card. The hub calls it through an SSH tunnel; every job returns a receipt binding the request, its content digest and the SHA-256 of every output. It holds one shared GPU lock with the other programs on that machine. |
+| **Worker** | `scripts/worker/chandra_worker.py` on the machine with the big card (a running job can be cancelled from the hub). The hub calls it through an SSH tunnel; every job returns a receipt binding the request, its content digest and the SHA-256 of every output. It holds one shared GPU lock with the other programs on that machine. |
 | **Interface** | Vite + React: the F.R.A.Y.M.U.S. home screen (live orb of real processes, command bar with attachments, artifact library), the Nexus views (Command Center, Constellation, Canvas, Library) and 60 detail drawers. |
 | **Tests** | `npm test` runs 152 test files on throwaway databases; a test can never touch `data/`. Real browsers, real ffmpeg and stand-in model servers are used where it matters. |
 
@@ -151,7 +155,10 @@ sites, worlds, games, camera takes, documents, drafts, reports and skills. Each 
 | `looks.vector` | Pictures and clips traced into real SVG (ink, cutout, comic, neon). |
 | `looks.avatar` | A 3-D model (Hunyuan3D) from a picture or words, filmed turning in any look. |
 | `looks.from_take` / `world.film_take` | A camera take in a 3-D world, repainted as a film that follows the camera. |
-| `looks.cast_views` / `looks.cast_train` | Reference views of a cast member, and a character LoRA trained from them. |
+| `looks.cast_views` / `looks.cast_train` | Reference views of a cast member (single portraits, the best one turned around by Wan, every frame checked), and a character LoRA trained from them. |
+| `looks.short_film` | A realistic short film: planned shots → storyboard stills → each brought to life → joined, graded, given sound. |
+| `looks.sound` | A sound pass on any clip: ambience bed chosen from the words, optional hit, ducking under voice. |
+| `looks.citation` | The source page with the supporting sentence highlighted, filmed; refused when the page does not support the line. |
 
 ### A show's look — the series bible
 A **series** is measured from reference pictures (palette, key, contrast, saturation, warmth in Lab) and described by
