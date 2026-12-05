@@ -59,3 +59,16 @@ test('colours are baked into the model file and read back', () => {
   const acc = json.accessors[json.meshes[0].primitives[0].attributes.COLOR_0];
   assert.equal(acc.componentType, 5121); assert.equal(acc.normalized, true); assert.equal(acc.type, 'VEC4');
 });
+
+test('a turnaround from geometry: every angle draws the figure, the views differ, colours come from the model', async () => {
+  const { renderViews, SHEET_ANGLES } = await import('../server/media/looks/model-prep.js');
+  const s = sphere(24, 16), pos = Array.from(s.positions);
+  for (let i = 0; i < pos.length; i += 3) pos[i] *= 0.6;                                   // an oval, so turning shows
+  const colors = new Uint8Array(pos.length / 3 * 4).map((_, i) => (i % 4 === 0 ? 220 : i % 4 === 3 ? 255 : 30)); // red
+  const views = renderViews({ positions: new Float32Array(pos), indices: s.indices, colors }, { w: 120, h: 150 });
+  assert.equal(views.length, SHEET_ANGLES.length);
+  assert.ok(views.every(v => v.cover > 0.1), views.map(v => v.cover).join(' '));
+  assert.ok(Math.abs(views[0].cover - views[2].cover) > 0.03, 'front and side of an oval cover different areas');
+  const mid = views[0].img.d, q = (75 * 120 + 60) * 3;
+  assert.ok(mid[q] > mid[q + 1] * 2, 'drawn in the model\'s own red');
+});

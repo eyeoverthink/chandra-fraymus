@@ -17,7 +17,7 @@ import { DATA_DIR } from '../../config.js';
 import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, CAMERA_MOVE_NAMES, shelfFile, saveUpload, coverPng, measureMotion, shelveClip, MOTION_MIN, containPng, turntableVideo,
   probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm, followScore, greyFrames, FOLLOW, run as runCmd, planPieces, overlapDrift, crossfadeJoin } from './convert.js';
 import { parseGlb, normalize, renderMesh, pictureSampler, coverage, buildGlb } from './mesh3d.js';
-import { removeFloorSheet, bakeColors, simplify, silhouetteMatch, facingYaw, turned } from './model-prep.js';
+import { removeFloorSheet, bakeColors, simplify, silhouetteMatch, facingYaw, turned, renderViews } from './model-prep.js';
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
@@ -743,8 +743,12 @@ async function composeSheet(paths, labels, outPath) {
   for (let i = 0; i < paths.length; i++) {
     const x = pad + (i % cols) * (tw + pad), y = pad + Math.floor(i / cols) * (th + lh + pad);
     layers.push({ input: await sharp(paths[i]).resize(tw, th, { fit: 'contain', background: '#d9d9d9' }).png().toBuffer(), left: x, top: y });
-    const label = String(labels[i] || '').replace(/[<&>]/g, '');
-    layers.push({ input: Buffer.from(`<svg width="${tw}" height="${lh}" xmlns="http://www.w3.org/2000/svg"><text x="4" y="21" font-family="Segoe UI, Arial" font-size="18" fill="#222">${label}</text></svg>`), left: x, top: y + th + 2 });
+    // labels drawn by Skia: this machine's sharp renders SVG with no fonts, so the SVG labels every sheet had were blank
+    const { createCanvas } = createRequire(import.meta.url)('@napi-rs/canvas');
+    const lc = createCanvas(tw, lh), lx = lc.getContext('2d');
+    lx.fillStyle = '#f2f2f2'; lx.fillRect(0, 0, tw, lh); lx.fillStyle = '#222'; lx.font = '18px "Segoe UI", Arial, sans-serif';
+    lx.fillText(String(labels[i] || '').slice(0, 44), 4, 21);
+    layers.push({ input: lc.toBuffer('image/png'), left: x, top: y + th + 2 });
   }
   await sharp({ create: { width: W, height: H, channels: 3, background: '#f2f2f2' } }).composite(layers).png().toFile(outPath);
   return outPath;
@@ -1235,6 +1239,37 @@ export function startModelPrep({ file, picture = null, targets = [50000, 20000],
   });
 }
 
+/**
+ * A character sheet from a 3-D model (phase 2): the model rendered from 10 angles on a studio backdrop, each view on
+ * the shelf, and one sheet. With `cast`, the views become that cast member's reference views (its front view the
+ * picture) — the same slot a painted turnaround fills, but every angle is the same geometry.
+ */
+export function startModelSheet({ file, cast = null, source = 'api' }) {
+  const modelPath = shelfFile(file);
+  if (!/\.glb$/i.test(modelPath)) throw Object.assign(new Error('give a 3-D model (.glb) from the shelf'), { status: 400 });
+  const C = cast ? getCast(cast) : null;
+  if (cast && !C) throw Object.assign(new Error(`no cast entry "${cast}"`), { status: 404 });
+  return enqueue('convert', `character sheet of ${basename(modelPath)}`, async job => {
+    const mesh = normalize(parseGlb(readFileSync(modelPath)));
+    job.stage = 'rendering the turnaround';
+    const views = renderViews(mesh), files = [];
+    const blank = views.filter(v => v.cover < 0.02);
+    if (blank.length) throw new Error(`the model draws as almost nothing from ${blank.map(v => v.name).join(', ')}`);
+    for (const v of views) {
+      const name = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;
+      await sharp(Buffer.from(v.img.d), { raw: { width: v.img.w, height: v.img.h, channels: 3 } }).png().toFile(join(MEDIA_DIR, name));
+      noteMedia(name, 'model-view', [`${v.name}: ${basename(modelPath)}`, { model: basename(modelPath), angle: v.name, yaw: v.yaw, pitch: v.pitch, coloured: !!mesh.colors }], { source: source === 'agent' ? 'agent' : 'looks' });
+      files.push({ file: name, angle: v.name });
+    }
+    job.stage = 'laying out the sheet';
+    const sheet = join(MEDIA_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+    await composeSheet(files.map(f => join(MEDIA_DIR, f.file)), files.map(f => f.angle), sheet);
+    noteMedia(basename(sheet), 'model-sheet', [`character sheet: ${basename(modelPath)}`, { model: basename(modelPath), views: files.length, coloured: !!mesh.colors }], { source: source === 'agent' ? 'agent' : 'looks' });
+    if (C) setCastViews(C.id, { picture: files[0].file, views: files.map(f => f.file), sheet: basename(sheet) });
+    return { model: basename(modelPath), coloured: !!mesh.colors, views: files, sheet: basename(sheet), cast: C?.id || null, note: mesh.colors ? null : 'the model has no colours yet: run looks.model_prep first for a coloured sheet' };
+  });
+}
+
 /** Edit a shelf clip from plain words (trim, cut, speed, reverse, loop, fade, mute, crop). CPU only, no card. */
 export function startEditClip({ file, edit, source = 'api' }) {
   const path = shelfFile(file);
@@ -1429,6 +1464,10 @@ export function createLooksTools() {
       description: 'Make a 3-D model (.glb) from the shelf ready to use in games, worlds and other tools: cuts away the floor sheet a generated model often stands on, bakes the colours of the picture it was made from into the model, and saves light versions (about 50,000 and 20,000 triangles) beside the full one, each checked against the full model by silhouette. The original is kept. Returns a job id.',
       parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }), picture: str(160, 'Shelf file name of the picture it was made from (only if its record has none)') }, required: ['file'], additionalProperties: false },
       execute: async ({ args }) => started(startModelPrep({ ...args, source: 'agent' }), `Making ${args.file} game-ready`) },
+    { name: 'looks.model_sheet', group: 'looks', risk: 'safe', ownsReply: true,
+      description: "Make a character sheet from a 3-D model (.glb) on the shelf: the model rendered from 10 angles (front, three-quarters, sides, back, from above and below) and one sheet of them. Give a cast entry id to make the views that character's reference views. Use looks.model_prep first so the model is coloured. Returns a job id.",
+      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }), cast: str(120, 'Cast entry id to give the views to (optional)') }, required: ['file'], additionalProperties: false },
+      execute: async ({ args }) => started(startModelSheet({ ...args, source: 'agent' }), `Making a character sheet of ${args.file}`) },
     { name: 'looks.cast_faces', group: 'looks', risk: 'safe', ownsReply: true,
       description: "Make face references for a cast character so Chandra can check it is the same person in pictures and films: paints six close-up portraits (with the character's LoRA if trained), keeps those whose faces agree, and stores their face fingerprints. Short films then repaint a storyboard still whose face is clearly someone else, and report shots where the face drifts in motion. Returns a job id.",
       parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id (series.cast_list)', { minLength: 3 }) }, required: ['cast'], additionalProperties: false },
@@ -1462,6 +1501,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/sound', route((req, res) => res.status(202).json(view(startSound(req.body || {})))));
   app.post('/api/looks/edit-clip', route((req, res) => res.status(202).json(view(startEditClip(req.body || {})))));
   app.post('/api/looks/model-prep', route((req, res) => res.status(202).json(view(startModelPrep(req.body || {})))));
+  app.post('/api/looks/model-sheet', route((req, res) => res.status(202).json(view(startModelSheet(req.body || {})))));
   app.post('/api/looks/cast-faces', route((req, res) => res.status(202).json(view(startCastFaces(req.body || {})))));
   app.post('/api/looks/face-check', route((req, res) => res.status(202).json(view(startFaceCheck(req.body || {})))));
   app.post('/api/looks/cast-check', route((req, res) => res.status(202).json(view(startCastLoraCheck(req.body || {})))));

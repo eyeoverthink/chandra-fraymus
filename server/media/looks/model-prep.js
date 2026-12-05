@@ -202,4 +202,23 @@ export function silhouetteMatch(full, light, { views = 8, size = 256 } = {}) {
   return { min: +Math.min(...ious).toFixed(3), mean: +(ious.reduce((x, y) => x + y, 0) / ious.length).toFixed(3) };
 }
 
+/**
+ * A turnaround from geometry: the same model from every side, which a painted or filmed turnaround cannot promise.
+ * yaw in degrees (0 = the model's front, +z), pitch in renderMesh's sign (positive looks down from above).
+ */
+export const SHEET_ANGLES = [
+  { name: 'front', yaw: 0, pitch: 0.12 }, { name: 'front three-quarter right', yaw: 45, pitch: 0.12 }, { name: 'right side', yaw: 90, pitch: 0.12 },
+  { name: 'back three-quarter right', yaw: 135, pitch: 0.12 }, { name: 'back', yaw: 180, pitch: 0.12 }, { name: 'back three-quarter left', yaw: 225, pitch: 0.12 },
+  { name: 'left side', yaw: 270, pitch: 0.12 }, { name: 'front three-quarter left', yaw: 315, pitch: 0.12 },
+  { name: 'front, from above', yaw: 20, pitch: 0.6 }, { name: 'front, from below', yaw: -20, pitch: -0.3 },
+];
+/** Render a (normalised) mesh from every sheet angle. → [{ ...angle, img (RGB looks image), cover (share of the frame) }]. */
+export function renderViews(mesh, { w = 640, h = 800, background = [214, 214, 220], angles = SHEET_ANGLES, zoom = 1.05 } = {}) {
+  return angles.map(a => {
+    const img = renderMesh(mesh, { w, h, yaw: (a.yaw * Math.PI) / 180, pitch: a.pitch, zoom, background });
+    let n = 0; for (let i = 0; i < w * h; i++) { const y = Math.floor(i / w), t = y / h; if (Math.abs(img.d[i * 3] - background[0] * (1 - 0.35 * t)) > 3) n++; }
+    return { ...a, img, cover: +(n / (w * h)).toFixed(3) };
+  });
+}
+
 export { normalize };

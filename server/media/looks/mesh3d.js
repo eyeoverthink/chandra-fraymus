@@ -34,12 +34,20 @@ export function parseGlb(buf) {
     for (let i = 0; i < acc.count; i++) for (let k = 0; k < per; k++) out[i * per + k] = new T(bin.buffer.slice(bin.byteOffset + start + i * stride + k * size, bin.byteOffset + start + i * stride + (k + 1) * size))[0];
     return out;
   };
-  const pos = [], idx = [];
-  let base = 0;
+  const pos = [], idx = [], cols = [];
+  let base = 0, anyColor = false;
   for (const mesh of json.meshes || []) for (const prim of mesh.primitives || []) {
     if (prim.mode !== undefined && prim.mode !== 4) continue;                     // triangles only
     const p = read(prim.attributes.POSITION), count = p.length / 3;
     pos.push(p);
+    // COLOR_0 (baked by model-prep): back to RGBA bytes whatever the stored type
+    const c = new Uint8Array(count * 4).fill(255);
+    if (prim.attributes.COLOR_0 !== undefined) {
+      const acc = json.accessors[prim.attributes.COLOR_0], raw = read(prim.attributes.COLOR_0), per = COMPONENTS[acc.type], k = acc.componentType === 5121 ? 1 : acc.componentType === 5123 ? 1 / 257 : 255;
+      for (let q = 0; q < count; q++) for (let ch = 0; ch < 3; ch++) c[q * 4 + ch] = Math.round(raw[q * per + ch] * k);
+      anyColor = true;
+    } else for (let q = 0; q < count; q++) { c[q * 4] = 196; c[q * 4 + 1] = 182; c[q * 4 + 2] = 164; }
+    cols.push(c);
     if (prim.indices !== undefined) { const ix = read(prim.indices); const u = new Uint32Array(ix.length); for (let i = 0; i < ix.length; i++) u[i] = ix[i] + base; idx.push(u); }
     else { const u = new Uint32Array(count); for (let i = 0; i < count; i++) u[i] = i + base; idx.push(u); }
     base += count;
@@ -47,7 +55,9 @@ export function parseGlb(buf) {
   if (!base) throw new Error('the .glb has no triangle mesh');
   const positions = new Float32Array(base * 3); let o = 0; for (const p of pos) { positions.set(p, o); o += p.length; }
   const total = idx.reduce((s, a) => s + a.length, 0), indices = new Uint32Array(total); o = 0; for (const a of idx) { indices.set(a, o); o += a.length; }
-  return { positions, indices, vertices: base, triangles: total / 3 };
+  let colors = null;
+  if (anyColor) { colors = new Uint8Array(base * 4); o = 0; for (const c of cols) { colors.set(c, o); o += c.length; } }
+  return { positions, indices, vertices: base, triangles: total / 3, ...(colors ? { colors } : {}) };
 }
 
 /** positions (Float32Array xyz) + indices (Uint32Array) → a minimal .glb buffer (one mesh, one primitive). */
