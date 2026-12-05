@@ -127,3 +127,11 @@ test('colour bleed: each garment is weighted with its own colour, and the skin c
   assert.ok(g.negative.includes('olive raincoat'), 'the skin\'s "olive" is kept off the coat');
   assert.ok(!g.negative.includes('black raincoat'), 'black is a look-alike of navy, not a bleed');
 });
+
+test('a pale coat is not a navy one, and the portrait with the most exact colours is chosen to turn', async () => {
+  const { colourExactness } = await import('../server/media/looks/turnaround.js');
+  const base = { people: 1, age: 35, facing: 'front', style: 'photograph', hair: { colour: 'black', length: 'short' }, clothing: [{ item: 'raincoat', colour: 'navy' }, { item: 'sweater', colour: 'grey' }, { item: 'jeans', colour: 'dark blue' }], held: [] };
+  assert.match(judgeView({ ...base, clothing: [{ item: 'raincoat', colour: 'light grey-blue' }] }, MARA).problems.join(), /raincoat is light grey-blue, the description says navy/);
+  const pale = { ...base, clothing: [{ item: 'raincoat', colour: 'grey' }, { item: 'sweater', colour: 'grey' }] };
+  assert.ok(colourExactness(base, MARA) > colourExactness(pale, MARA));
+});

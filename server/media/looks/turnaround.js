@@ -147,6 +147,19 @@ export function colourFamily(text) {
 }
 const DARK_OK = new Set(['dark', 'black', 'blue', 'grey', 'brown', 'purple']);
 export const coloursAgree = (a, b) => !a || !b || a === b || (a === 'dark' && DARK_OK.has(b)) || (b === 'dark' && DARK_OK.has(a)) || NEAR.some(([x, y]) => (x === a && y === b) || (x === b && y === a));
+const DARK_WORDS = /^(navy|dark|black|charcoal|midnight|deep|jet|ebony|graphite|gunmetal|indigo)$/;
+/** How exactly a reading matches the described colours: garments in the same family score 2, look-alikes 1. */
+export function colourExactness(seen, description) {
+  const said = describedOutfit(description);
+  let score = 0;
+  for (const piece of Array.isArray(seen?.clothing) ? seen.clothing : []) {
+    const g = garmentOf(piece?.item), want = g && said[g.group];
+    if (!want?.colour) continue;
+    const got = colourFamily(piece.colour);
+    if (got === want.colour) score += 2; else if (coloursAgree(want.colour, got)) score += 1;
+  }
+  return score;
+}
 // a skirt or dress where trousers were described (or the other way) is a different garment, whatever its colour
 const SKIRTLIKE = /\b(skirt|dress|kilt|gown)\b/;
 
@@ -212,6 +225,8 @@ export function judgeView(seen, description, { kind = 'character', role = 'body'
     if (!want.colour) continue;
     const got = colourFamily(piece.colour);
     if (!coloursAgree(want.colour, got)) problems.push(`the ${g.noun} is ${piece.colour}, the description says ${want.colour}`);
+    // a dark garment painted pale passed as a look-alike (a pale grey-blue coat for a navy raincoat, 2026-12-05)
+    else if (DARK_WORDS.test(want.word || want.colour) && /\b(light|pale|pastel|sky|baby|powder)\b/i.test(String(piece.colour))) problems.push(`the ${g.noun} is ${piece.colour}, the description says ${want.word || want.colour}`);
   }
   // a described outer garment must be there in a full-body view (the fourth run kept ten views without the raincoat)
   if (kind === 'character' && role === 'body' && said.outer && !clothes.some(pc => garmentOf(pc?.item)?.group === 'outer'))
