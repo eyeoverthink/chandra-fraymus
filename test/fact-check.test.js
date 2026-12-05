@@ -62,3 +62,23 @@ test('words about the film are not looked up as its subject ("narrated", "has")'
   await groundFacts('a 45 second narrated explainer about why the ocean has tides', { sources: [fake] });
   assert.deepEqual(asked, ['ocean tides']);
 });
+
+test('passages from the rest of the article: what it keeps returning to, in order, within budget, not the opening again', async () => {
+  const { relevantPassages } = await import('../server/media/fact-check.js');
+  const opening = 'Tides are the rise and fall of sea level caused by the Moon and the Sun acting on the oceans.';
+  const article = [opening,
+    'The Moon pulls the ocean water toward it and a bulge of water forms on the side facing the Moon.',
+    'A second bulge of water forms on the far side, where the Moon pulls the water less than the Earth.',
+    'Tide gauges were first installed in harbours by port authorities during the nineteenth century.',
+    'As the Earth turns, each coast passes through both bulges of water, which gives two high tides a day.',
+    'The Sun also pulls the water, but its share is about half of the Moon share because it is so far away.',
+    'A famous painting of a harbour at low tide hangs in a gallery in a city by the sea.'].join(' ');
+  const p = relevantPassages(article, 'why the ocean has tides', { opening, budget: 300 });
+  assert.ok(p.length <= 320, String(p.length));
+  assert.doesNotMatch(p, /rise and fall of sea level caused/); // the opening is given separately
+  assert.match(p, /bulge of water/);
+  assert.doesNotMatch(p, /painting/);
+  const order = ['side facing', 'far side', 'two high tides'].map(k => p.indexOf(k)).filter(i => i >= 0);
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  assert.equal(relevantPassages('', 'anything'), '');
+});

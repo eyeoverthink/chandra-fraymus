@@ -45,7 +45,7 @@ import { installLooksRoutes } from './looks/index.js';
 import { installSeriesRoutes, requireSeries, getSeries, withSeries, gradeToSeries } from './series.js';
 import { pixelateBuffer, STYLES } from './pixel-art.js';
 import { renderFlatFilm, checkFilm } from './flat/render.js';
-import { checkLines, sourcesReel } from './fact-check.js';
+import { checkLines, sourcesReel, relevantPassages } from './fact-check.js';
 import { RULES as FLAT_RULES, titleFitsSubject } from './flat/plan.js';
 import { offlineWikiSource, offlineWikiConfig } from './offline-wiki.js';
 import { kiwixHttpSource, kiwixHttpConfig } from './kiwix-http.js';
@@ -623,7 +623,8 @@ export async function groundFacts(request, { sources = groundingSources() } = {}
 /** A film written from a source: judge every narrated line against it, then film the best-supported ones (never throws). */
 async function checkAndCite(id, plan, lines, dir, title, opts, lineage) {
   if (!plan.facts?.text) return { factCheck: null, sources: null };
-  const factCheck = checkLines(lines, plan.facts.text);
+  const factCheck = checkLines(lines, WHOLE_ARTICLE.get(plan.facts) || plan.facts.text);
+  if (WHOLE_ARTICLE.has(plan.facts)) factCheck.against = 'the whole article';
   lineage.factCheck = factCheck;
   try { writeFileSync(join(dir, 'fact-check.json'), JSON.stringify(factCheck, null, 1), 'utf8'); } catch (e) { console.error('[creation] fact-check:', e.message); }
   let sources = null;
@@ -640,8 +641,17 @@ const factSummary = fc => (fc ? { judged: fc.judged, supported: fc.supported, un
 async function withFacts(plan) {
   const facts = plan.episode ? (plan.episode.facts || { text: null, why: 'an act of an episode whose premise had no source' })
     : plan.suppliedFacts ? { ...plan.suppliedFacts, why: `supplied: ${plan.suppliedFacts.source}` } : await groundFacts(plan.request);
-  return { ...plan, facts: facts.text ? { text: facts.text, source: facts.source, url: facts.url } : null, factsNote: facts.why };
+  if (!facts.text) return { ...plan, facts: null, factsNote: facts.why };
+  // the writer gets the opening plus the passages of the whole article most worth having; the check reads the whole article
+  const article = typeof facts.article === 'function' ? await facts.article() : '';
+  const more = article ? relevantPassages(article, plan.request, { opening: facts.text, budget: FACTS_MORE_CHARS }) : '';
+  const out = { text: more ? `${facts.text}\n\nMore from the same article:\n${more}` : facts.text, source: facts.source, url: facts.url };
+  if (article) WHOLE_ARTICLE.set(out, `${facts.text} ${article}`);
+  return { ...plan, facts: out, factsNote: more ? `${facts.why}; opening + ${more.length} characters from the rest of the article` : facts.why };
 }
+/** facts object → the whole article it came from (kept out of the stored plan; a plan's spreads keep the same facts object). */
+const WHOLE_ARTICLE = new WeakMap();
+const FACTS_MORE_CHARS = Math.max(0, Number(process.env.CREATION_FACTS_MORE_CHARS ?? 4000));
 
 /**
  * The flat vector look: plan → check against the numbered rules → record each line → cut the pictures to the

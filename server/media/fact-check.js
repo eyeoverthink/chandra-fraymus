@@ -118,3 +118,39 @@ export async function sourcesReel({ check, url, format = '16:9', dir, title = 'f
     return { shots, note: `the citation shots were made but could not be joined: ${e.message}` };
   }
 }
+
+/**
+ * Pure: the passages of a whole article most worth giving a writer, in article order, within `budget` characters
+ * (the opening is given separately). A sentence scores by the request's words it holds (×3) plus how central its words
+ * are to the article (mean share of sentences each of its words appears in) — a request rarely uses the words of its
+ * answer ("why the ocean has tides" names no Moon), but an article keeps returning to them. Each chosen sentence brings
+ * its neighbour after it, so passages read as prose. Sentences already in the opening are skipped.
+ */
+export function relevantPassages(article, request, { opening = '', budget = 4000 } = {}) {
+  const list = sentences(String(article || '').replace(/\n+/g, ' '));
+  if (!list.length) return '';
+  const seen = new Set(sentences(opening).map(s => s.trim()));
+  const df = new Map();
+  for (const s of list) for (const w of stems(s)) df.set(w, (df.get(w) || 0) + 1);
+  const want = new Set(stems(request));
+  const scored = list.map((s, i) => {
+    const ws = stems(s);
+    if (seen.has(s.trim()) || ws.length < 4 || s.length > 600) return { i, score: -1 };
+    const central = ws.reduce((n, w) => n + (df.get(w) || 0) / list.length, 0) / ws.length;
+    const asked = ws.filter(w => want.has(w)).length;
+    return { i, score: asked * 3 + central * 10 };
+  }).filter(x => x.score > 0).sort((a, b) => b.score - a.score);
+  const pick = new Set(); let used = 0;
+  for (const { i } of scored) {
+    for (const j of [i, i + 1]) {
+      if (j >= list.length || pick.has(j) || seen.has(list[j].trim())) continue;
+      if (used + list[j].length + 1 > budget) continue;
+      pick.add(j); used += list[j].length + 1;
+    }
+    if (used > budget * 0.95) break;
+  }
+  // in article order; a gap between chosen sentences is marked so the writer does not read them as one paragraph
+  let out = '', last = -2;
+  for (const j of [...pick].sort((a, b) => a - b)) { out += (out ? (j === last + 1 ? ' ' : '\n…\n') : '') + list[j]; last = j; }
+  return out;
+}
