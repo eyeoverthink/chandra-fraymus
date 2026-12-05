@@ -18,7 +18,7 @@ import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, 
   probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm, followScore, greyFrames, FOLLOW, run as runCmd, planPieces, overlapDrift, crossfadeJoin } from './convert.js';
 import { parseGlb, normalize, renderMesh, pictureSampler, coverage, buildGlb } from './mesh3d.js';
 import { removeFloorSheet, bakeColors, simplify, silhouetteMatch, facingYaw, turned, renderViews, repaintPlan, seenMask, fillUnseen } from './model-prep.js';
-import { findSkeleton, skinWeights, smoothWeights, animations, poseJoints, skinPositions, stretch, buildRiggedGlb, readGlbChunks, retargetClips, addAnimations } from './character-rig.js';
+import { findSkeleton, skinWeights, smoothWeights, animations, poseJoints, skinPositions, stretch, buildRiggedGlb, readGlbChunks, retargetClips, addAnimations, mapBiped, geodesicWeights, skinBones, replaceSkinWeights, weldIndex, cracks } from './character-rig.js';
 import { parseGlb as readSkinnedGlb, posed as posedGlb } from '../../../client/src/fraymus/glb.js';
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
@@ -1315,23 +1315,40 @@ export function startUnirig({ file, clips = true, source = 'api' }) {
     let glb = readFileSync(made.path), retarget = null, measured = null;
     const { json, read } = readGlbChunks(glb);
     const bones = json.skins?.[0]?.joints?.length || 0;
+    // two sets of weights on UniRig's skeleton — its own, and ours measured along the surface — each given our clips
+    // and measured; the one whose worst clip stretches less is kept, and both measures are reported
+    let weights = 'unirig';
     if (clips) {
       job.stage = 'putting walk, wave and idle on its skeleton';
       try {
-        const mesh = parseGlb(glb), sk = findSkeleton(mesh.positions), our = animations(sk);
-        const rt = retargetClips(json, read(json.skins[0].inverseBindMatrices), sk, our);
-        glb = addAnimations(glb, rt.animations);
+        const ibm = read(json.skins[0].inverseBindMatrices), shape = mapBiped(json, ibm), our = animations({ height: shape.height });
+        const rt = retargetClips(json, ibm, our);
         retarget = { mapped: Object.keys(rt.map), notes: rt.notes };
-        const v = readSkinnedGlb(glb.buffer.slice(glb.byteOffset, glb.byteOffset + glb.byteLength)), live = new Float32Array(v.positions.length);
-        measured = {};
-        for (const C of v.skin.clips) { let w = { p995: 1, max: 1 }; for (let k = 0; k < 8; k++) { posedGlb(v, C, (k / 8) * C.duration, live); const st = stretch(v.positions, live, v.indices); w = { p995: Math.max(w.p995, st.p995), max: Math.max(w.max, st.max) }; } measured[C.name] = w; }
+        const withClips = b => addAnimations(b, rt.animations);
+        const judge = b => {
+          const v = readSkinnedGlb(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)), live = new Float32Array(v.positions.length), out = {};
+          const { node } = weldIndex(v.positions), first = new Int32Array(node.length).fill(-1); for (let i = 0; i < node.length; i++) if (first[node[i]] < 0) first[node[i]] = i;
+          const tri = Uint32Array.from(v.indices, i => first[node[i]]);
+          for (const C of v.skin.clips) { let w = { p995: 1, max: 1, crack: 0 }; for (let k = 0; k < 8; k++) { posedGlb(v, C, (k / 8) * C.duration, live); const st = stretch(v.positions, live, tri); w = { p995: Math.max(w.p995, st.p995), max: Math.max(w.max, st.max), crack: Math.max(w.crack, cracks(v.positions, live)) }; } out[C.name] = w; }
+          return out;
+        };
+        const worst = m => Math.max(...Object.values(m).map(x => x.p995));
+        job.stage = "measuring UniRig's weights";
+        const theirs = withClips(glb), mTheirs = judge(theirs);
+        job.stage = 'weighting along the surface and measuring';
+        const mesh = parseGlb(glb), g = geodesicWeights(mesh.positions, mesh.indices, skinBones(json, ibm));
+        const geo = withClips(replaceSkinWeights(glb, Uint16Array.from(g.joints), g.weights)), mGeo = judge(geo);
+        weights = worst(mGeo) < worst(mTheirs) ? 'surface' : 'unirig';
+        glb = weights === 'surface' ? geo : theirs;
+        measured = weights === 'surface' ? mGeo : mTheirs;
+        retarget.compared = { unirig: mTheirs, surface: mGeo, kept: weights };
       } catch (e) { retarget = { mapped: [], notes: [`no clips: ${e.message}`] }; }
     }
     const name = `${Date.now()}-${randomUUID().slice(0, 8)}.glb`;
     writeFileSync(join(MEDIA_DIR, name), glb);
-    noteMedia(name, 'unirig', [`UniRig rig${measured ? ' (walk, wave, idle)' : ''}: ${basename(modelPath)}`, { from: basename(modelPath), bones, stretch: measured, machine: pw.worker.name }], { source: source === 'agent' ? 'agent' : 'looks' });
+    noteMedia(name, 'unirig', [`UniRig rig${measured ? ' (walk, wave, idle)' : ''}: ${basename(modelPath)}`, { from: basename(modelPath), bones, weights, stretch: measured, machine: pw.worker.name }], { source: source === 'agent' ? 'agent' : 'looks' });
     writeFileSync(join(outDir, 'unirig.json'), JSON.stringify({ model: basename(modelPath), rigged: name, bones, retarget, stretch: measured, worker: r.receipt?.detail || null, seconds: r.seconds }, null, 1));
-    return { model: basename(modelPath), rigged: name, bones, machine: pw.worker.name, seconds: r.seconds, clips: measured ? Object.keys(measured) : [], retarget, stretch: measured,
+    return { model: basename(modelPath), rigged: name, bones, machine: pw.worker.name, seconds: r.seconds, weights, clips: measured ? Object.keys(measured) : [], retarget, stretch: measured,
       note: measured && measured.walk && measured.walk.p995 > RIG_STRETCH_OK.p995 ? 'the walk deforms more than a clean rig should (see stretch): compare it with looks.character_rig on the same model' : null };
   });
 }

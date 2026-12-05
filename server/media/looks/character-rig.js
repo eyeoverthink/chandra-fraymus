@@ -8,6 +8,14 @@
  */
 import { bounds } from './model-prep.js';
 
+/**
+ * Rules calibrated against UniRig's skeletons (2026-12-05, F:/Claude-Work/unirig/calibrate.mjs): a head turns about
+ * its base, 4–7 % of the height above the neck (it had been a quarter of the way up the head: 23 % too high on the
+ * robot); the neck is the thinnest body slice just above the shoulders (searching up to 60 % found narrowings inside
+ * a wide head) — when both arms were found; without them the shoulder line is a guess and the old wide search stays.
+ */
+export const HEAD_ABOVE_NECK = 0.05, NECK_SEARCH = 0.3, NECK_FALLBACK = 0.12;
+
 // ── skeleton ──────────────────────────────────────────────────────────────────────────────────────────────────────
 const SLICES = 100;
 
@@ -117,14 +125,14 @@ export function findSkeleton(positions) {
   const chestZ = L && R ? (L.shoulder[2] + R.shoulder[2]) / 2 : hipZ;
   // the neck: the narrowest body slice (by x width × z depth) between 10 % and 60 % of the way from shoulders to top
   const body = k => S[k].pieces.reduce((a, b) => (b.n > (a?.n || 0) ? b : a), null), span = B.max[1] - chestY;
-  const areas = []; for (let k = 0; k < SLICES; k++) { const y = S[k].y; if (y < chestY + span * 0.1 || y > chestY + span * 0.6) continue; const b = body(k); if (b && b.n > 10) areas.push({ k, a: (b.x1 - b.x0) * (b.z1 - b.z0) }); }
+  const areas = []; for (let k = 0; k < SLICES; k++) { const y = S[k].y; if (L && R ? (y < chestY || y > chestY + span * NECK_SEARCH) : (y < chestY + span * 0.1 || y > chestY + span * 0.6)) continue; const b = body(k); if (b && b.n > 10) areas.push({ k, a: (b.x1 - b.x0) * (b.z1 - b.z0) }); }
   const med = areas.map(a => a.a).sort((a, b) => a - b)[Math.floor(areas.length / 2)] || 0, thin = areas.reduce((a, b) => (b.a < (a?.a ?? Infinity) ? b : a), null);
-  const neckY = thin && thin.a < med * 0.8 ? S[thin.k].y : chestY + span * 0.35;
-  if (!(thin && thin.a < med * 0.8)) notes.push('no clear neck: placed 35 % of the way from the shoulders to the top');
+  const fallback = L && R ? NECK_FALLBACK : 0.35, neckY = thin && thin.a < med * 0.8 ? S[thin.k].y : chestY + span * fallback;
+  if (!(thin && thin.a < med * 0.8)) notes.push(`no clear neck: placed ${Math.round(fallback * 100)} % of the way from the shoulders to the top`);
   const headZ = (() => { let s = 0, c = 0; for (let k = 0; k < SLICES; k++) if (S[k].y > neckY) for (const p of S[k].pieces) { s += p.sz; c += p.n; } return c ? s / c : chestZ; })();
   const j = {};
   j.hips = [cx, hipY, hipZ]; j.spine = [cx, hipY + (chestY - hipY) * 0.5, (hipZ + chestZ) / 2]; j.chest = [cx, chestY, chestZ];
-  j.neck = [cx, neckY, (chestZ + headZ) / 2]; j.head = [cx, neckY + (B.max[1] - neckY) * 0.25, headZ]; j.headEnd = [cx, B.max[1], headZ];
+  j.neck = [cx, neckY, (chestZ + headZ) / 2]; j.head = [cx, Math.min(B.max[1], neckY + H * HEAD_ABOVE_NECK), headZ]; j.headEnd = [cx, B.max[1], headZ];
   for (const [side, top, bot] of [['left', mid(lTop), mid(lBot)], ['right', mid(rTop), mid(rBot)]]) {
     j[`${side}UpperLeg`] = [top[0], hipY - H * 0.02, top[1]];
     j[`${side}Foot`] = [bot[0], groundY + H * 0.07, bot[1]];
@@ -193,8 +201,8 @@ export function skinWeights(positions, skeleton, { power = 4, blend = 0.05 } = {
  * neighbours'), then cut back to the 4 strongest bones. A seam where one vertex follows the arm and the next the body
  * becomes a gradient over a few triangles instead of one torn triangle.
  */
-export function smoothWeights(skin, indices, { passes = 16 } = {}) {
-  const n = skin.joints.length / 4, B = DEFORM.length;
+export function smoothWeights(skin, indices, { passes = 16, bones = DEFORM.length } = {}) {
+  const n = skin.joints.length / 4, B = bones;
   let w = new Float32Array(n * B);
   for (let v = 0; v < n; v++) for (let k = 0; k < 4; k++) w[v * B + skin.joints[v * 4 + k]] += skin.weights[v * 4 + k];
   const deg = new Uint32Array(n), nb = [];
@@ -205,7 +213,7 @@ export function smoothWeights(skin, indices, { passes = 16 } = {}) {
     for (let v = 0; v < n; v++) if (deg[v]) for (let k = 0; k < B; k++) acc[v * B + k] = 0.5 * w[v * B + k] + 0.5 * acc[v * B + k] / deg[v]; else for (let k = 0; k < B; k++) acc[v * B + k] = w[v * B + k];
     w = acc;
   }
-  const joints = new Uint8Array(n * 4), weights = new Float32Array(n * 4);
+  const joints = new Uint16Array(n * 4), weights = new Float32Array(n * 4);
   for (let v = 0; v < n; v++) {
     const top = Array.from({ length: B }, (_, k) => [k, w[v * B + k]]).sort((a, b) => b[1] - a[1]).slice(0, 4), sum = top.reduce((a, b) => a + b[1], 0) || 1;
     top.forEach(([k, x], i) => { joints[v * 4 + i] = k; weights[v * 4 + i] = x / sum; });
@@ -262,6 +270,22 @@ export function skinPositions(positions, skeleton, skin, pose) {
     out[v * 3] = x; out[v * 3 + 1] = y; out[v * 3 + 2] = z;
   }
   return out;
+}
+
+/** Pure: vertex → welded id (same position to 1e-5 of the size), for measures on meshes that repeat corners per triangle. */
+export function weldIndex(positions) {
+  const n = positions.length / 3; let span = 0; for (let i = 0; i < positions.length; i++) span = Math.max(span, Math.abs(positions[i]));
+  const q = 1e5 / (span || 1), map = new Map(), node = new Uint32Array(n); let k = 0;
+  for (let v = 0; v < n; v++) { const key = `${Math.round(positions[v * 3] * q)},${Math.round(positions[v * 3 + 1] * q)},${Math.round(positions[v * 3 + 2] * q)}`; let id = map.get(key); if (id === undefined) { id = k++; map.set(key, id); } node[v] = id; }
+  return { node, count: k };
+}
+
+/** Pure: cracks — the largest distance, after posing, between copies of one corner (0 on a mesh that holds together), as a share of the size. */
+export function cracks(positions, posed) {
+  const { node, count } = weldIndex(positions), first = new Int32Array(count).fill(-1); let span = 0, worst = 0;
+  for (let i = 0; i < positions.length; i++) span = Math.max(span, Math.abs(positions[i]));
+  for (let v = 0; v < node.length; v++) { const f = first[node[v]]; if (f < 0) { first[node[v]] = v; continue; } worst = Math.max(worst, Math.hypot(posed[v * 3] - posed[f * 3], posed[v * 3 + 1] - posed[f * 3 + 1], posed[v * 3 + 2] - posed[f * 3 + 2])); }
+  return +(worst / (2 * span || 1)).toFixed(4);
 }
 
 /** Pure: how much the worst triangle stretched in a pose (longest edge now / at rest), over the 99.5th percentile. */
@@ -371,41 +395,56 @@ export function readGlbChunks(buf) {
 }
 
 /**
- * Pure: our biped bones on another skeleton, by structure (not by nearest position — a misplaced shoulder would map
- * the upper arm onto the elbow): a hand/foot = the skin joint nearest our hand/foot, its parent and grandparent the
- * lower and upper limb; chest = where the two arm chains meet; hips = the skeleton's root; spine = halfway between;
- * neck and head = the next two joints from the chest toward the highest joint. Joint positions come from the inverse
- * bind matrices (the mesh's own space, where our skeleton was found). → { map: {ourBone: node}, notes } or throws.
+ * Pure: our biped bones on another skeleton, read from that skeleton's own tree (not from our skeleton finder, whose
+ * failures it would inherit — on an armoured knight ours finds no arms, UniRig's skeleton has them): the root is the
+ * hips; the root's branches that reach the floor are the legs (left on +x, the character facing +z); the branch that
+ * reaches the top is the spine, and the chest is the first spine joint with three or more branches; its two side
+ * branches are the arms, the hand where fingers branch (else the end of the chain), with its parent and grandparent
+ * the lower and upper arm (a collarbone above stays still); a leg is hip, knee, ankle from the top. Joint positions
+ * come from the inverse bind matrices (the mesh's own space). → { map: {ourBone: node}, bind, notes } or throws.
  */
-export function mapBiped(json, ibm, anatomy) {
-  const skin = json.skins[0], joints = skin.joints, parent = {};
+export function mapBiped(json, ibm) {
+  const skin = json.skins[0], joints = skin.joints, isJoint = new Set(joints), parent = {};
   json.nodes.forEach((n, i) => (n.children || []).forEach(c => { parent[c] = i; }));
   const bind = Object.fromEntries(joints.map((n, k) => [n, m4inv(ibm.subarray(k * 16, k * 16 + 16))]));
-  const pos = n => [bind[n][12], bind[n][13], bind[n][14]], isJoint = new Set(joints);
-  const up = n => { const c = []; for (let p = n; p !== undefined && isJoint.has(p); p = parent[p]) c.push(p); return c; };
-  const nearest = (p, exclude = new Set()) => joints.filter(n => !exclude.has(n)).reduce((b, n) => { const q = pos(n), d = Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]); return d < b.d ? { n, d } : b; }, { n: -1, d: Infinity }).n;
-  const J = anatomy.joints, map = {}, used = new Set(), ENDS = [['leftHand', 'leftLowerArm', 'leftUpperArm'], ['rightHand', 'rightLowerArm', 'rightUpperArm'], ['leftFoot', 'leftLowerLeg', 'leftUpperLeg'], ['rightFoot', 'rightLowerLeg', 'rightUpperLeg']];
-  const kids = n => (json.nodes[n].children || []).filter(c => isJoint.has(c)), below = n => { const out = new Set([n]); for (const c of kids(n)) for (const d of below(c)) out.add(d); return out; };
-  const raw = Object.fromEntries(ENDS.map(([e]) => [e, nearest(J[e])]));
-  // a hand with fingers: the nearest joint may be a finger; the hand is where the fingers branch, below the spine
-  const endOf = e => { let h = raw[e]; for (const p of up(raw[e]).slice(1)) { const sub = below(p); if (ENDS.some(([o]) => o !== e && sub.has(raw[o]))) break; if (kids(p).length >= 2) h = p; } return h; };
-  for (const [hand, lower, upper] of ENDS) {
-    const h = endOf(hand), chain = up(h);
-    if (chain.length < 4) throw Object.assign(new Error(`the ${hand.replace(/([A-Z])/g, ' $1').toLowerCase()} has too short a chain to the body (${chain.length} joints)`), { code: 'not_biped' });
-    [map[hand], map[lower], map[upper]] = chain; chain.slice(0, 3).forEach(n => used.add(n));
+  const pos = n => [bind[n][12], bind[n][13], bind[n][14]], kids = n => (json.nodes[n].children || []).filter(c => isJoint.has(c));
+  const below = n => { const out = [n]; for (const c of kids(n)) out.push(...below(c)); return out; };
+  const fail = m => Object.assign(new Error(m), { code: 'not_biped' });
+  const roots = joints.filter(n => !isJoint.has(parent[n]));
+  if (roots.length !== 1) throw fail(`the skeleton has ${roots.length} roots, not one`);
+  const root = roots[0], ys = joints.map(n => pos(n)[1]), lo = Math.min(...ys), hi = Math.max(...ys), H = hi - lo || 1;
+  const reach = n => { const ys2 = below(n).map(m => pos(m)[1]); return { min: Math.min(...ys2), max: Math.max(...ys2) }; };
+  const branches = kids(root).map(n => ({ n, ...reach(n) }));
+  const legs = branches.filter(b => b.min - lo < H * 0.15 && b.max < pos(root)[1] + H * 0.1);
+  const spineB = branches.filter(b => !legs.includes(b)).sort((x, y) => y.max - x.max)[0];
+  if (legs.length !== 2 || !spineB) throw fail(`the root does not branch into two legs and a spine (${legs.length} branches reach the floor)`);
+  const map = { hips: root }, notes = [];
+  const [L, R] = legs.sort((x, y) => pos(y.n)[0] - pos(x.n)[0]);   // +x first: the character's left
+  for (const [side, b] of [['left', L], ['right', R]]) {
+    const chain = [b.n]; while (kids(chain.at(-1)).length === 1) chain.push(kids(chain.at(-1))[0]);
+    if (chain.length < 3) throw fail(`the ${side} leg has ${chain.length} joints, not hip, knee and ankle`);
+    [map[`${side}UpperLeg`], map[`${side}LowerLeg`], map[`${side}Foot`]] = chain;
   }
-  const L = up(map.leftUpperArm), R = new Set(up(map.rightUpperArm)), chest = L.find(n => R.has(n));
-  const root = up(map.leftUpperLeg).pop();
-  if (chest === undefined || root === undefined) throw Object.assign(new Error('the arms do not meet on one spine'), { code: 'not_biped' });
-  map.chest = chest; map.hips = root;
-  const spineChain = up(chest).reverse();                       // root … chest
-  map.spine = spineChain[Math.floor((spineChain.length - 1) / 2)] ?? chest;
-  if (map.spine === map.hips || map.spine === map.chest) delete map.spine;
-  const top = joints.reduce((b, n) => (pos(n)[1] > pos(b)[1] ? n : b), joints[0]), headChain = up(top).reverse(), at = headChain.indexOf(chest);
-  if (at >= 0 && headChain.length > at + 1) { map.neck = headChain[at + 1]; if (headChain.length > at + 2) map.head = headChain[at + 2]; else { map.head = map.neck; delete map.neck; } }
-  const notes = [];
+  // the spine: from the root toward the highest joint; the chest is where it splits three ways (arms and neck)
+  const top = below(spineB.n).reduce((x, y) => (pos(y)[1] > pos(x)[1] ? y : x)), path = [];
+  for (let n = top; n !== undefined && n !== root; n = parent[n]) path.unshift(n);
+  const ci = path.findIndex(n => kids(n).length >= 3);
+  if (ci < 0) throw fail('no joint on the spine where the arms branch off');
+  map.chest = path[ci];
+  if (ci >= 1) map.spine = path[Math.floor((ci - 1) / 2)];
+  if (path[ci + 1] !== undefined) map.neck = path[ci + 1];
+  if (path[ci + 2] !== undefined) map.head = path[ci + 2]; else if (map.neck !== undefined) { map.head = map.neck; delete map.neck; }
+  const arms = kids(map.chest).filter(n => n !== path[ci + 1]).sort((x, y) => pos(y)[0] - pos(x)[0]);
+  if (arms.length < 2) throw fail('the chest has no arm on one side');
+  for (const [side, start] of [['left', arms[0]], ['right', arms.at(-1)]]) {
+    const chain = [start]; while (kids(chain.at(-1)).length === 1) chain.push(kids(chain.at(-1))[0]);
+    // chain ends where the fingers branch (the hand) or at a leaf
+    if (chain.length < 3) throw fail(`the ${side} arm has ${chain.length} joints, not shoulder, elbow and hand`);
+    const n = chain.length;
+    [map[`${side}UpperArm`], map[`${side}LowerArm`], map[`${side}Hand`]] = [chain[n - 3], chain[n - 2], chain[n - 1]];
+  }
   if (map.head === undefined) notes.push('no joint above the chest: the head does not move');
-  return { map, bind, notes };
+  return { map, bind, notes, height: H };
 }
 
 /**
@@ -414,8 +453,8 @@ export function mapBiped(json, ibm, anatomy) {
  * space, from its inverse bind matrix), so chains compose as they do on our rig. The hips lift is turned into the
  * root's parent frame. → [{name, channels: [{node, path, times, values}]}].
  */
-export function retargetClips(json, ibm, anatomy, clips) {
-  const { map, bind, notes } = mapBiped(json, ibm, anatomy), out = [];
+export function retargetClips(json, ibm, clips) {
+  const { map, bind, notes } = mapBiped(json, ibm), out = [];
   for (const [name, C] of Object.entries(clips)) {
     const channels = [];
     for (const [bone, qs] of Object.entries(C.rotations)) {
@@ -451,6 +490,95 @@ export function addAnimations(buf, animations) {
     }
     json.animations.push({ name: a.name, samplers, channels });
   }
+  const nb = Buffer.concat([bin, pad0, ...extra]); json.buffers[0].byteLength = nb.length;
+  const jb0 = Buffer.from(JSON.stringify(json)), jb = jb0.length % 4 ? Buffer.concat([jb0, Buffer.alloc(4 - (jb0.length % 4), 0x20)]) : jb0;
+  const head = Buffer.alloc(12); head.writeUInt32LE(0x46546c67, 0); head.writeUInt32LE(2, 4); head.writeUInt32LE(12 + 8 + jb.length + 8 + nb.length, 8);
+  const ch = (type, body) => { const h = Buffer.alloc(8); h.writeUInt32LE(body.length, 0); h.writeUInt32LE(type, 4); return Buffer.concat([h, body]); };
+  return Buffer.concat([head, ch(0x4e4f534a, jb), ch(0x004e4942, nb)]);
+}
+
+// ── geodesic weights: distance along the surface, for any skeleton ──────────────────────────────────────────────────
+/**
+ * Pure: skin weights from distance measured along the mesh, not through the air — a backpack an inch from the arm is
+ * far from it along the surface, a tail is nearest the hips. One Dijkstra per bone over the mesh's edges, seeded at the
+ * vertices nearest points along the bone (start cost = that straight distance); the 4 nearest bones by surface
+ * distance weigh distance^-power. Pieces no seed reaches (a model in several parts) fall back to straight distance.
+ * `bones` = [{a: [x,y,z], b: [x,y,z]}] in the mesh's space. → { joints: Uint16Array(n*4), weights: Float32Array(n*4) }.
+ */
+export function geodesicWeights(positions, indices, bones, { power = 4, samples = 6, smoothPasses = 16 } = {}) {
+  const n = positions.length / 3, B = bones.length;
+  // weld: a mesh that repeats each corner per triangle (UniRig's output) has no path from one triangle to the next.
+  // Vertices at the same position (to 1e-5 of the model's size) become one node of the surface graph.
+  let span = 0; for (let i = 0; i < positions.length; i++) span = Math.max(span, Math.abs(positions[i]));
+  const q = 1e5 / (span || 1), weldMap = new Map(), node = new Uint32Array(n); let nodes = 0;
+  for (let v = 0; v < n; v++) { const k = `${Math.round(positions[v * 3] * q)},${Math.round(positions[v * 3 + 1] * q)},${Math.round(positions[v * 3 + 2] * q)}`; let id = weldMap.get(k); if (id === undefined) { id = nodes++; weldMap.set(k, id); } node[v] = id; }
+  const first = new Int32Array(nodes).fill(-1); for (let v = 0; v < n; v++) if (first[node[v]] < 0) first[node[v]] = v;
+  const welded = Uint32Array.from(indices, v => node[v]), raw = geodesicOnGraph(first, welded, nodes, bones, { power, samples, positions });
+  // smoothed on the welded surface, so every copy of a corner keeps the same weights (smoothing copies apart cracks the mesh)
+  const out = smoothPasses ? { ...smoothWeights(raw, welded, { passes: smoothPasses, bones: bones.length }), fallback: raw.fallback } : raw;
+  const joints = new Uint16Array(n * 4), weights = new Float32Array(n * 4);
+  for (let v = 0; v < n; v++) { joints.set(out.joints.subarray(node[v] * 4, node[v] * 4 + 4), v * 4); weights.set(out.weights.subarray(node[v] * 4, node[v] * 4 + 4), v * 4); }
+  return { joints, weights, fallback: out.fallback, welded: n - nodes, weld: node };
+}
+
+function geodesicOnGraph(first, indices, n, bones, { power, samples, positions: allPos }) {
+  const B = bones.length, positions = new Float32Array(n * 3);
+  for (let v = 0; v < n; v++) positions.set(allPos.subarray(first[v] * 3, first[v] * 3 + 3), v * 3);
+  // edges (both ways) with lengths, CSR
+  const deg = new Uint32Array(n + 1);
+  for (let t = 0; t < indices.length; t += 3) for (let e = 0; e < 3; e++) { deg[indices[t + e]] += 2; }
+  const start = new Uint32Array(n + 1); for (let v = 0; v < n; v++) start[v + 1] = start[v] + deg[v];
+  const fill = start.slice(0, n), nb = new Uint32Array(start[n]), len = new Float32Array(start[n]);
+  const P = (v, k) => positions[v * 3 + k], dist = (a, b) => Math.hypot(P(a, 0) - P(b, 0), P(a, 1) - P(b, 1), P(a, 2) - P(b, 2));
+  for (let t = 0; t < indices.length; t += 3) for (let e = 0; e < 3; e++) { const a = indices[t + e], b = indices[t + (e + 1) % 3], d = dist(a, b); nb[fill[a]] = b; len[fill[a]++] = d; nb[fill[b]] = a; len[fill[b]++] = d; }
+  // a coarse grid to find the vertex nearest a point
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (let v = 0; v < n; v++) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], P(v, k)); hi[k] = Math.max(hi[k], P(v, k)); }
+  const G = 32, cell = Math.max(...[0, 1, 2].map(k => hi[k] - lo[k])) / G || 1, grid = new Map(), key = (i, j, k) => (i * 1024 + j) * 1024 + k;
+  for (let v = 0; v < n; v++) { const c = key(...[0, 1, 2].map(k => Math.floor((P(v, k) - lo[k]) / cell))); (grid.get(c) || grid.set(c, []).get(c)).push(v); }
+  const nearestVerts = (p, want = 3) => { // the few vertices nearest p, widening the search until some are found
+    for (let r = 1; r < G; r++) {
+      const ci = [0, 1, 2].map(k => Math.floor((p[k] - lo[k]) / cell)), found = [];
+      for (let i = ci[0] - r; i <= ci[0] + r; i++) for (let j = ci[1] - r; j <= ci[1] + r; j++) for (let k = ci[2] - r; k <= ci[2] + r; k++) for (const v of grid.get(key(i, j, k)) || []) found.push(v);
+      if (found.length >= want) return found.map(v => [v, Math.hypot(P(v, 0) - p[0], P(v, 1) - p[1], P(v, 2) - p[2])]).sort((x, y) => x[1] - y[1]).slice(0, want);
+    }
+    return [];
+  };
+  const D = new Float64Array(n * B).fill(Infinity), heap = [];   // 64-bit: a 32-bit store rounds up, the same distance always looks shorter and the queue never empties
+  const push = (d, v) => { heap.push([d, v]); let i = heap.length - 1; while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; } };
+  const pop = () => { const top = heap[0], last = heap.pop(); if (heap.length) { heap[0] = last; let i = 0; for (;;) { const l = 2 * i + 1, r = l + 1; let m = i; if (l < heap.length && heap[l][0] < heap[m][0]) m = l; if (r < heap.length && heap[r][0] < heap[m][0]) m = r; if (m === i) break; [heap[m], heap[i]] = [heap[i], heap[m]]; i = m; } } return top; };
+  for (let b = 0; b < B; b++) {
+    const { a, b: e } = bones[b];
+    for (let s = 0; s <= samples; s++) { const t = s / samples, p = [0, 1, 2].map(k => a[k] + (e[k] - a[k]) * t); for (const [v, d] of nearestVerts(p)) if (d < D[v * B + b]) { D[v * B + b] = d; push(d, v); } }
+    while (heap.length) { const [d, v] = pop(); if (d > D[v * B + b]) continue; for (let q = start[v]; q < start[v + 1]; q++) { const u = nb[q], nd = d + len[q]; if (nd < D[u * B + b]) { D[u * B + b] = nd; push(nd, u); } } }
+  }
+  const joints = new Uint16Array(n * 4), weights = new Float32Array(n * 4);
+  let fallback = 0;
+  for (let v = 0; v < n; v++) {
+    let ds = []; for (let b = 0; b < B; b++) if (Number.isFinite(D[v * B + b])) ds.push([b, D[v * B + b]]);
+    if (!ds.length) { fallback++; const p = [P(v, 0), P(v, 1), P(v, 2)]; ds = bones.map((bn, b) => [b, segDist(p, bn.a, bn.b)]); }
+    ds.sort((x, y) => x[1] - y[1]); ds = ds.slice(0, 4);
+    const w = ds.map(([, d]) => 1 / (Math.pow(d, power) + 1e-12)), s = w.reduce((x, y) => x + y, 0);
+    ds.forEach(([b], k) => { joints[v * 4 + k] = b; weights[v * 4 + k] = w[k] / s; });
+  }
+  return { joints, weights, fallback };
+}
+
+/** Pure: the bones of a .glb's skin as segments (joint → its child with the most joints below; a leaf → itself). */
+export function skinBones(json, ibm) {
+  const joints = json.skins[0].joints, isJoint = new Set(joints), kids = n => (json.nodes[n].children || []).filter(c => isJoint.has(c));
+  const size = n => 1 + kids(n).reduce((s, c) => s + size(c), 0);
+  const pos = n => { const k = joints.indexOf(n), M = m4inv(ibm.subarray(k * 16, k * 16 + 16)); return [M[12], M[13], M[14]]; };
+  return joints.map(n => { const c = kids(n).sort((x, y) => size(y) - size(x))[0]; return { a: pos(n), b: c !== undefined ? pos(c) : pos(n) }; });
+}
+
+/** Pure: the same .glb with new JOINTS_0 / WEIGHTS_0 (appended; the old data stays unused in the file). */
+export function replaceSkinWeights(buf, joints, weights) {
+  const { json, bin } = readGlbChunks(buf), prim = json.meshes[0].primitives[0], extra = [];
+  let off = bin.length + ((4 - (bin.length % 4)) % 4); const pad0 = Buffer.alloc(off - bin.length);
+  const add = (arr, accessor, target) => { const b = Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength); json.bufferViews.push({ buffer: 0, byteOffset: off, byteLength: b.length, target }); extra.push(b); const p = (4 - (b.length % 4)) % 4; if (p) extra.push(Buffer.alloc(p)); off += b.length + p; json.accessors.push({ bufferView: json.bufferViews.length - 1, ...accessor }); return json.accessors.length - 1; };
+  prim.attributes.JOINTS_0 = add(joints, { componentType: 5123, count: joints.length / 4, type: 'VEC4' }, 34962);
+  prim.attributes.WEIGHTS_0 = add(weights, { componentType: 5126, count: weights.length / 4, type: 'VEC4' }, 34962);
   const nb = Buffer.concat([bin, pad0, ...extra]); json.buffers[0].byteLength = nb.length;
   const jb0 = Buffer.from(JSON.stringify(json)), jb = jb0.length % 4 ? Buffer.concat([jb0, Buffer.alloc(4 - (jb0.length % 4), 0x20)]) : jb0;
   const head = Buffer.alloc(12); head.writeUInt32LE(0x46546c67, 0); head.writeUInt32LE(2, 4); head.writeUInt32LE(12 + 8 + jb.length + 8 + nb.length, 8);
