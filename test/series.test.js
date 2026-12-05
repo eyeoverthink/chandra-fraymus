@@ -85,3 +85,31 @@ test('a series made from shelf pictures, described through a stand-in vision mod
   assert.throws(() => S.requireSeries('missing'), e => e.status === 404 && /night-streets/.test(e.message));
   assert.equal(S.deleteSeries('night-streets-2').deleted, true);
 });
+
+test('the series grade: an identity when nothing has to move, a shift toward the series when it does', async () => {
+  const lab = { mean: [50, 0, 0], std: [20, 10, 10] };
+  const rows = cube => cube.trim().split('\n').filter(l => /^[\d.]+ [\d.]+ [\d.]+$/.test(l)).map(l => l.split(' ').map(Number));
+  const id = rows(S.gradeCube(lab, lab, { size: 9, strength: 1 }));
+  assert.equal(id.length, 9 ** 3);
+  const grid = (r, g, b) => [r, g, b].map(v => v / 8);
+  for (const [i, want] of [[0, grid(0, 0, 0)], [8, grid(8, 0, 0)], [9 ** 3 - 1, grid(8, 8, 8)], [4 + 4 * 9 + 4 * 81, grid(4, 4, 4)]]) assert.ok(id[i].every((v, c) => Math.abs(v - want[c]) < 0.02), `identity at ${i}: ${id[i]} vs ${want}`);
+  // the target is warmer (more red-yellow): mid grey moves warm, and strength 0 changes nothing
+  const warm = rows(S.gradeCube(lab, { mean: [50, 12, 18], std: [20, 10, 10] }, { size: 9, strength: 1 }))[4 + 4 * 9 + 4 * 81];
+  assert.ok(warm[0] > warm[2] + 0.08, `mid grey warmed: ${warm}`);
+  const none = rows(S.gradeCube(lab, { mean: [70, 30, 30], std: [5, 5, 5] }, { size: 9, strength: 0 }))[4 + 4 * 9 + 4 * 81];
+  assert.ok(none.every(v => Math.abs(v - 0.5) < 0.01), 'strength 0 is the identity');
+});
+
+test('a clip in another look, graded to the series, ends closer to it', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const s = S.getSeries('night-streets');
+  assert.ok(s, 'the series from the test above');
+  const src = join(dir, 'video', '1796000000009-mint.mp4');
+  mkdirSync(join(dir, 'video'), { recursive: true });
+  spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0xC8F0DC:s=160x90:r=24', '-f', 'lavfi', '-i', 'color=c=0x5AC8A0:s=160x90:r=24', '-filter_complex', '[0][1]hstack,scale=160:90', '-frames:v', '24', '-pix_fmt', 'yuv420p', src]);
+  const r = await S.gradeToSeries(src, s, join(dir, 'graded.mp4'));
+  assert.ok(r.after.score > r.before.score + 0.1, `before ${r.before.score} after ${r.after.score}`);
+  assert.ok(r.after.keyDiff < r.before.keyDiff, 'the light moved toward the series');
+  const { existsSync, readFileSync } = await import('node:fs');
+  assert.ok(existsSync(r.cube) && /LUT_3D_SIZE 33/.test(readFileSync(r.cube, 'utf8')), 'the grade is kept as a .cube an editor can load');
+});

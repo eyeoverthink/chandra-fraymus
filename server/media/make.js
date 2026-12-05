@@ -42,7 +42,7 @@ import { buildPage } from './page-builder.js';
 import { pickWorker, runOnWorker, workersStatus, workersConfigured, installWorkerRoutes } from './workers.js';
 import { installVideoStudioRoutes } from './video-studio-bridge.js';
 import { installLooksRoutes } from './looks/index.js';
-import { installSeriesRoutes } from './series.js';
+import { installSeriesRoutes, requireSeries, getSeries, withSeries, gradeToSeries } from './series.js';
 import { pixelateBuffer, STYLES } from './pixel-art.js';
 import { renderFlatFilm, checkFilm } from './flat/render.js';
 import { RULES as FLAT_RULES, titleFitsSubject } from './flat/plan.js';
@@ -332,7 +332,8 @@ async function paintBackdrops(id, plan, script) {
   const from = script.places?.length ? 'the script' : 'the request (the script named no place)';
   setJob(id, { stage: 'painting backdrops', progress: 0.04 });
   const conditions = looks.map(look => { const c = conditionsOf(plan, look); return { shown: c.words, fromRequest: c.fromRequest }; });
-  const items = looks.map(look => ({ prompt: backdropPrompt(plan, look), negative: backdropNegative(plan, look), width: 1024, height: 576, steps: 22, seed: Math.floor(Math.random() * 2 ** 31) }));
+  const S = plan.series ? getSeries(plan.series) : null;   // a series paints every backdrop in its look
+  const items = looks.map(look => { const w = withSeries(backdropPrompt(plan, look), backdropNegative(plan, look), S); return { prompt: w.prompt, negative: w.negative, width: 1024, height: 576, steps: 22, seed: Math.floor(Math.random() * 2 ** 31) }; });
   let workerNote = null;
   const picked = await pickWorker('stills');
   if (picked.worker) {
@@ -432,6 +433,15 @@ async function renderOnWorker(worker, id, plan, script, backdropFiles, spritesPa
   return { result: { ok: true, files: r.outputs.map(o => o.path), duration_s: r.receipt.detail?.duration_s, render_s: r.receipt.detail?.render_s }, log: [], receipt: r.receipt };
 }
 
+/** With a series, the finished master is graded to it (one LUT for the whole film, grade cube kept beside it). */
+async function gradeMaster(plan, master, dir) {
+  if (!plan.series || !master) return { path: master, grade: null };
+  const S = getSeries(plan.series);
+  if (!S) return { path: master, grade: { skipped: `series ${plan.series} no longer exists` } };
+  try { const g = await gradeToSeries(master, S, join(dir, 'film-graded.mp4')); return { path: g.out, grade: { series: S.id, before: g.before, after: g.after, cube: basename(g.cube) } }; }
+  catch (e) { console.error('[creation] grade:', e.message); return { path: master, grade: { error: String(e.message).slice(0, 200) } }; }
+}
+
 async function makeVideo(id, plan, opts) {
   const ready = await studioReadiness();
   if (!ready.ready) throw new Error(`the video studio cannot run here: ${ready.problems.join('; ')}`);
@@ -494,7 +504,8 @@ async function makeVideo(id, plan, opts) {
   if (pdfSrc) { pdf = join(dir, basename(pdfSrc)); try { copyFileSync(pdfSrc, pdf); } catch (e) { console.error('[creation] pdf:', e.message); pdf = pdfSrc; } }
   if (pagesOnly && !pages.length) throw new Error('the studio finished without any comic page');
   const name = master ? mediaName('mp4') : pages[0];
-  if (master) copyFileSync(master, join(VIDEO_DIR, name));
+  const gm = await gradeMaster(plan, master, dir);
+  if (master) copyFileSync(gm.path, join(VIDEO_DIR, name));
   const voiced = plan.voice === 'silent' ? 'silent' : [...voice.engines].join('+') || 'none';
   if (master) noteMedia(name, 'create', [plan.request, { style: plan.style, palette: plan.palette, format: plan.format, seconds: done.result.duration_s, scenes: script.scenes.length, backdrops: backdrops.info.made, title: script.title, voice: voiced, job: id, renderer: 'fraymus-video-studio' }], { source: 'creation' });
   try { rmSync(join(outDir, 'work'), { recursive: true, force: true }); } catch (e) { console.error('[creation] cleanup:', e.message); }
@@ -675,15 +686,17 @@ async function makeFlat(id, plan, opts) {
     throw new Error(`the film was made but failed its checks and was not added to the library (${bad}); it is kept for inspection in ${outDir}`);
   }
   const name = mediaName('mp4');
-  copyFileSync(master, join(VIDEO_DIR, name));
-  noteMedia(name, 'create', [plan.request, { style: plan.style, format: plan.format, seconds: +render.seconds.toFixed(1), shots: shots.length, title: script.title, voice: voiced, job: id, renderer: 'chandra flat renderer' }], { source: 'creation' });
+  const gm = await gradeMaster(plan, master, dir);
+  copyFileSync(gm.path, join(VIDEO_DIR, name));
+  noteMedia(name, 'create', [plan.request, { style: plan.style, format: plan.format, seconds: +render.seconds.toFixed(1), shots: shots.length, title: script.title, voice: voiced, job: id, renderer: 'chandra flat renderer', ...(plan.series ? { series: plan.series } : {}) }], { source: 'creation' });
   lineage.output.file = name;
+  if (gm.grade) lineage.output.grade = gm.grade;
   lineage.output.morphs = render.morphs || [];
   try { writeFileSync(join(dir, 'lineage.json'), JSON.stringify(lineage, null, 2), 'utf8'); } catch (e) { console.error('[creation] lineage:', e.message); }
   return { kind: 'video', file: name, url: `/api/hermes/artifacts/media?kind=video&id=${name}`, pages: [], pdf: null, title: script.title, seconds: +render.seconds.toFixed(2), renderSeconds: render.renderSeconds, morphs: render.morphs || [],
     scenes: shots.length, words: script.words, scriptAttempts: script.attempts, scriptRefusals: script.refusals || [], scriptBy: script.writtenBy, scriptFixes: script.fixes,
     cast: script.cast.map(n => ({ name: n, look: FLAT_CAST[n]?.title, sprite: 'flat character' })), rules: script.rules, checks: verdict.checks, factsFrom: plan.facts?.source || null, factsNote: plan.factsNote || null,
-    voice: voiced, voiceWhy: picked.why, voices: [...voices], renderedOn: 'this PC (CPU)', folder: dir, files: [basename(master)] };
+    voice: voiced, voiceWhy: picked.why, voices: [...voices], renderedOn: 'this PC (CPU)', folder: dir, files: [basename(master)], grade: gm.grade };
 }
 
 async function makeStill(id, plan, opts) {
@@ -739,10 +752,12 @@ async function runJob(id, opts) {
  * Accept a typed request. Returns at once; the work happens in the queue.
  * @returns {{ accepted: boolean, id?, status?, plan, summary, reason?, message? }}
  */
-export async function createFromRequest({ request, kind, style, seconds, format, palette, voice, backdrops, image, scenes, cast, title, episode = null, facts = null, source = 'api', agentId = null } = {}) {
+export async function createFromRequest({ request, kind, style, seconds, format, palette, voice, backdrops, image, scenes, cast, title, episode = null, facts = null, series = null, source = 'api', agentId = null } = {}) {
   const text = clip(request, 1500).replace(/\s+/g, ' ').trim();
   if (text.length < 3) throw Object.assign(new Error('request is required: say what to make'), { status: 400 });
+  const S = requireSeries(series);   // a series id that does not exist is refused here, with the ones that do
   let plan = planCreation(text, { kind: image ? 'still' : kind, style, seconds, format, palette, voice, backdrops });
+  if (S) plan = { ...plan, series: S.id };
   if (plan.blocked) return { accepted: false, reason: plan.blocked.reason, message: describePlan(plan), plan, summary: describePlan(plan) };
   // an act of an episode (episode-builder.js): the writer is told which act, its beat and how the story stands
   if (episode) {
@@ -820,11 +835,12 @@ export function createMakeTools() {
         style: { type: 'string', description: 'optional: "8bit", "2bit", "cartoon", "comic", "explainer" or "flat" (only if the user named the look)' },
         seconds: { type: 'integer', description: 'optional video length in seconds (8-180)' },
         image: { type: 'string', description: 'optional: file name of a picture already in data/media to turn into pixel art instead of generating one' },
+        series: { type: 'string', description: 'optional: a series bible id (series.list) — its look is painted into the backdrops and the finished film is colour-graded to it' },
       } },
       execute: async ({ args = {} } = {}, ctx = {}) => {
         try {
           // a film a person asked for (home screen, chat) is theirs: not counted against the agents' own daily cap
-          const r = await createFromRequest({ request: args.request, kind: args.kind, style: args.style, seconds: args.seconds, image: args.image, source: requesterOf() === 'person' ? 'person' : 'agent', agentId: ctx?.agent?.id || ctx?.agentId || null });
+          const r = await createFromRequest({ request: args.request, kind: args.kind, style: args.style, seconds: args.seconds, image: args.image, series: args.series, source: requesterOf() === 'person' ? 'person' : 'agent', agentId: ctx?.agent?.id || ctx?.agentId || null });
           if (!r.accepted) return { accepted: false, reason: r.reason, message: r.message, replyToUser: `I did not start anything. ${r.message}` };
           const what = r.plan.kind === 'page' ? 'a web page' : r.plan.kind === 'still' ? (r.plan.style === 'comic' ? 'comic pages' : `a ${r.plan.style} still`) : r.plan.kind === 'video' ? `a ${r.plan.style} film` : `something in the ${r.plan.style} look`;
           const where = r.plan.kind === 'page' ? 'under Sites' : r.plan.kind === 'still' ? 'under Images' : 'under Video';
@@ -876,9 +892,9 @@ export function installMakeRoutes(app) {
   app.post('/api/studio/create', route(async (req, res) => {
     const b = req.body || {};
     try {
-      const r = await createFromRequest({ request: b.request, kind: b.kind, style: b.style, seconds: b.seconds, format: b.format, palette: b.palette, voice: b.voice, backdrops: b.backdrops, image: b.image, scenes: b.scenes, cast: b.cast, title: b.title, source: 'api' });
+      const r = await createFromRequest({ request: b.request, kind: b.kind, style: b.style, seconds: b.seconds, format: b.format, palette: b.palette, voice: b.voice, backdrops: b.backdrops, image: b.image, scenes: b.scenes, cast: b.cast, title: b.title, series: b.series, source: 'api' });
       res.status(r.accepted ? 202 : r.reason === 'queue_full' ? 429 : 422).json(r);
-    } catch (e) { if (e.status === 400) return res.status(400).json({ error: e.message }); throw e; }
+    } catch (e) { if (e.status === 400 || e.status === 404) return res.status(e.status).json({ error: e.message }); throw e; }
   }));
   app.post('/api/studio/create/:id/cancel', route((req, res) => res.json(cancelCreation(req.params.id))));
   app.get('/api/studio/create/:id', route((req, res) => { const j = getCreation(req.params.id); if (!j) return res.status(404).json({ error: 'no such job' }); res.json(j); }));

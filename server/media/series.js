@@ -14,8 +14,8 @@
  * styleMatch() measures each result against the series (palette distance in Lab, key, saturation, warmth), so a drift
  * shows up as a number on the result instead of only by eye.
  */
-import { readFileSync, existsSync } from 'node:fs';
-import { extname, basename } from 'node:path';
+import { readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { extname, basename, dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { db } from '../db.js';
@@ -46,6 +46,14 @@ export function toLab([r, g, b]) {
   return [116 * f(Y) - 16, 500 * (f(X) - f(Y)), 200 * (f(Y) - f(Z))];
 }
 const dE = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+export function fromLab([L, a, b]) {
+  const fy = (L + 16) / 116, fx = fy + a / 500, fz = fy - b / 200;
+  const inv = t => (t ** 3 > 0.008856 ? t ** 3 : (t - 16 / 116) / 7.787);
+  const X = inv(fx) * 0.95047, Y = inv(fy), Z = inv(fz) * 1.08883;
+  const R = 3.2406 * X - 1.5372 * Y - 0.4986 * Z, G = -0.9689 * X + 1.8758 * Y + 0.0415 * Z, B = 0.0557 * X - 0.2040 * Y + 1.0570 * Z;
+  const gam = v => { v = Math.max(0, Math.min(1, v)); return v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055; };
+  return [gam(R), gam(G), gam(B)];   // 0–1
+}
 
 /** The measured half of a style, from one picture (rgb image from filters.js). */
 export function measureStyle(img) {
@@ -57,12 +65,16 @@ export function measureStyle(img) {
     lum += y; lum2 += y * y; sat += mx ? (mx - mn) / mx : 0; warm += (r - b) / 255;
   }
   const mean = lum / n, sd = Math.sqrt(Math.max(0, lum2 / n - mean * mean));
+  // colour statistics in Lab (every 4th pixel): what a grade moves toward
+  const acc = [0, 0, 0], acc2 = [0, 0, 0]; let m = 0;
+  for (let p = 0; p < d.length; p += 12) { const l = toLab([d[p], d[p + 1], d[p + 2]]); for (let c = 0; c < 3; c++) { acc[c] += l[c]; acc2[c] += l[c] * l[c]; } m++; }
+  const labMean = acc.map(v => +(v / m).toFixed(2)), labStd = acc2.map((v, c) => +Math.sqrt(Math.max(0, v / m - (acc[c] / m) ** 2)).toFixed(2));
   const pal = kmeansPalette(img, PALETTE_K, { step: 5 });
   const counts = pal.map(() => 0);
   for (let p = 0; p < d.length; p += 15) { let bi = 0, bd = Infinity; for (let i = 0; i < pal.length; i++) { const c = pal[i], q = (d[p] - c[0]) ** 2 + (d[p + 1] - c[1]) ** 2 + (d[p + 2] - c[2]) ** 2; if (q < bd) { bd = q; bi = i; } } counts[bi]++; }
   const tot = counts.reduce((a, b) => a + b, 0) || 1;
   const palette = pal.map((c, i) => ({ rgb: c, hex: hex(c), share: +(counts[i] / tot).toFixed(3) })).filter(c => c.share > 0.01).sort((a, b) => b.share - a.share);
-  return { palette, key: +(mean / 255).toFixed(3), contrast: +(sd / 255).toFixed(3), saturation: +(sat / n).toFixed(3), warmth: +(warm / n).toFixed(3) };
+  return { palette, key: +(mean / 255).toFixed(3), contrast: +(sd / 255).toFixed(3), saturation: +(sat / n).toFixed(3), warmth: +(warm / n).toFixed(3), lab: { mean: labMean, std: labStd } };
 }
 /** Several references into one measured style: palettes merged by share, the rest averaged. */
 export function mergeMeasures(list) {
@@ -78,7 +90,10 @@ export function mergeMeasures(list) {
     else out.push({ rgb: [...c.rgb], hex: c.hex, share: c.share });
   }
   const top = out.sort((a, b) => b.share - a.share).slice(0, PALETTE_K), s = top.reduce((a, c) => a + c.share, 0) || 1;
-  return { palette: top.map(c => ({ rgb: c.rgb.map(Math.round), hex: hex(c.rgb), share: +(c.share / s).toFixed(3) })), key: avg('key'), contrast: avg('contrast'), saturation: avg('saturation'), warmth: avg('warmth'), references: list.length };
+  const withLab = list.filter(m => m.lab);
+  const labAvg = k => [0, 1, 2].map(c => +(withLab.reduce((a, m) => a + m.lab[k][c], 0) / withLab.length).toFixed(2));
+  return { palette: top.map(c => ({ rgb: c.rgb.map(Math.round), hex: hex(c.rgb), share: +(c.share / s).toFixed(3) })), key: avg('key'), contrast: avg('contrast'), saturation: avg('saturation'), warmth: avg('warmth'), references: list.length,
+    ...(withLab.length ? { lab: { mean: labAvg('mean'), std: labAvg('std') } } : {}) };
 }
 const word = (v, bands) => bands.find(([max]) => v <= max)[1];
 /** The fixed texts a maker pastes: STYLE, FINISH, EXCLUSIONS. Pure: from the measured half, the described half and the person's notes. */
@@ -232,6 +247,50 @@ export async function matchPath(series, path) {
   const frames = await framesOf(path);
   const m = mergeMeasures(await Promise.all(frames.map(measureBuffer)));
   return styleMatch(m, series.measured);
+}
+
+// ── the series grade: a colour transfer baked into a 3D LUT ─────────────────────────────────────────────────────
+/**
+ * A .cube LUT that moves colour statistics `from` (a film's Lab mean and spread) toward `to` (the series'): per channel
+ * t = μt + (x − μs) · k, k = σt / σs clamped to [0.6, 1.6] so a flat clip is not blown apart, then mixed with the
+ * original by `strength`. Pure; `size` points per side (33 is the common grade size; Resolve and Premiere read it).
+ */
+export function gradeCube(from, to, { size = 33, strength = 0.8, title = 'Chandra series grade' } = {}) {
+  const k = [0, 1, 2].map(c => Math.max(0.6, Math.min(1.6, to.std[c] / Math.max(1e-3, from.std[c]))));
+  const lines = [`TITLE "${title.replace(/"/g, '')}"`, `LUT_3D_SIZE ${size}`, 'DOMAIN_MIN 0 0 0', 'DOMAIN_MAX 1 1 1'];
+  for (let b = 0; b < size; b++) for (let g = 0; g < size; g++) for (let r = 0; r < size; r++) {   // red changes fastest
+    const rgb = [r, g, b].map(v => (v / (size - 1)) * 255), l = toLab(rgb);
+    const t = l.map((v, c) => to.mean[c] + (v - from.mean[c]) * k[c]);
+    const o = fromLab(t), base = rgb.map(v => v / 255);
+    lines.push(o.map((v, c) => (base[c] + (v - base[c]) * strength).toFixed(5)).join(' '));
+  }
+  return lines.join('\n') + '\n';
+}
+const run = (args, cwd) => { const r = spawnSync('ffmpeg', args, { cwd, encoding: 'utf8', maxBuffer: 1 << 24 }); if (r.status !== 0) throw new Error(`ffmpeg: ${(r.stderr || '').trim().slice(-300)}`); };
+/** The series' Lab target; series made before grades carry none, so it is measured from their references once. */
+export async function seriesLab(series) {
+  if (series.measured?.lab) return series.measured.lab;
+  const ms = [];
+  for (const f of series.refs) for (const b of await framesOf(shelfFile(f))) ms.push(await measureBuffer(b));
+  const merged = mergeMeasures(ms);
+  db.prepare(`UPDATE series SET measured = ? WHERE id = ?`).run(JSON.stringify({ ...series.measured, lab: merged.lab }), series.id);
+  return merged.lab;
+}
+/**
+ * Grade a picture or clip to a series: one LUT from the whole input's colour toward the series, written beside the
+ * output as grade.cube (so the same grade can be loaded in an editor), applied with ffmpeg lut3d (sound kept).
+ * Returns { out, cube, before, after } where before/after are styleMatch() against the series.
+ */
+export async function gradeToSeries(inPath, series, outPath, { strength = 0.8 } = {}) {
+  const target = await seriesLab(series);
+  const frames = await framesOf(inPath), ms = await Promise.all(frames.map(measureBuffer)), src = mergeMeasures(ms);
+  const dir = dirname(outPath), cube = join(dir, `${basename(outPath).replace(/\.[^.]+$/, '')}.cube`);
+  writeFileSync(cube, gradeCube(src.lab, target, { strength, title: `${series.name} grade` }));
+  const vid = isVideo(inPath);
+  // ffmpeg reads the LUT by a plain relative name from the output's folder: no drive-letter escaping in the filter
+  run(['-v', 'error', '-y', '-i', inPath, '-vf', `lut3d=${basename(cube)}`, ...(vid ? ['-c:v', 'libx264', '-crf', '17', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart'] : []), outPath], dir);
+  const after = mergeMeasures(await Promise.all((await framesOf(outPath)).map(measureBuffer)));
+  return { out: outPath, cube, before: styleMatch(src, series.measured), after: styleMatch(after, series.measured), strength };
 }
 
 export function createSeriesTools() {
