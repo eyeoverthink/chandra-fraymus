@@ -1,0 +1,100 @@
+/**
+ * Identity checks by face: is the person in a picture (or in frames of a clip) the cast member the references show?
+ *
+ * Models: OpenCV Zoo's YuNet (find the face, MIT) and SFace (128-number face fingerprint, Apache-2.0), run by
+ * scripts/face_id.py through OpenCV — nothing leaves the machine. Folder: FACE_MODELS_DIR (README there).
+ *
+ * Calibrated 2026-12-05 on Mara (F:/Claude-Work/face-id): six close-ups painted with her LoRA scored 0.42–0.47 mean
+ * similarity to the others; six clearly different women of her age 0.25–0.38. So MATCH 0.42, DIFFERENT 0.36, and the
+ * band between is "uncertain" (no action). Provisional: 12 + 6 pictures. What it cannot do: tell her from a near-twin
+ * the image model paints from the same description (those scored 0.25–0.50), or judge a face narrower than
+ * MIN_FACE_PX — her full-body reference views (35–63 px faces) did not even match each other. References must be
+ * close-ups: `buildFaceRefs`.
+ */
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const FACE_MATCH = 0.42, FACE_DIFFERENT = 0.36, MIN_FACE_PX = 100, MIN_REFS = 3;
+const MODELS = process.env.FACE_MODELS_DIR || 'F:/Chandra-Studio/models/face/2026-12-05-opencv-zoo';
+const PYTHON = process.env.FACE_PYTHON || 'C:/Python314/python.exe';
+const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '../../../scripts/face_id.py');
+const DETECTOR = join(MODELS, 'face_detection_yunet_2023mar.onnx'), RECOGNIZER = join(MODELS, 'face_recognition_sface_2021dec.onnx');
+
+export const faceReady = () => (existsSync(DETECTOR) && existsSync(RECOGNIZER) ? { ready: true } : { ready: false, why: `the face models are not in ${MODELS}` });
+
+// ── pure ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+export function cosine(a, b) { let s = 0, x = 0, y = 0; for (let i = 0; i < a.length; i++) { s += a[i] * b[i]; x += a[i] * a[i]; y += b[i] * b[i]; } return x && y ? s / Math.sqrt(x * y) : 0; }
+/** Mean similarity of a face to every reference (the scoring that separated best in calibration). */
+export const meanSimilarity = (feature, refs) => (refs.length ? refs.reduce((n, r) => n + cosine(feature, r), 0) / refs.length : 0);
+
+/** One face result (from faceFeatures) against reference features → {verdict, score?, width?, why}. */
+export function faceVerdict(result, refs, { match = FACE_MATCH, different = FACE_DIFFERENT, minPx = MIN_FACE_PX } = {}) {
+  if (!result || result.error) return { verdict: 'no_face', why: result?.error || 'not read' };
+  if (!result.feature) return { verdict: 'no_face', why: 'no face found' };
+  const width = Math.round(result.box[2]);
+  if (width < minPx) return { verdict: 'too_small', width, why: `the face is ${width} px wide; under ${minPx} px a face cannot be judged` };
+  if (refs.length < MIN_REFS) return { verdict: 'no_references', width, why: `only ${refs.length} reference faces (at least ${MIN_REFS} close-ups are needed)` };
+  const score = +meanSimilarity(result.feature, refs).toFixed(3);
+  const verdict = score >= match ? 'match' : score <= different ? 'different' : 'uncertain';
+  return { verdict, score, width, why: verdict === 'match' ? 'the face matches the references' : verdict === 'different' ? 'a different face from the references' : 'too close to call' };
+}
+
+/** Of several pictures meant to be one person: keep the largest group whose faces agree (each ≥ match with the others' mean). */
+export function consistentSet(results, { match = FACE_MATCH, minPx = MIN_FACE_PX } = {}) {
+  let keep = results.filter(r => r.feature && r.box[2] >= minPx);
+  for (let round = 0; round < results.length && keep.length > MIN_REFS; round++) {
+    const scored = keep.map(r => ({ r, s: meanSimilarity(r.feature, keep.filter(x => x !== r).map(x => x.feature)) })).sort((a, b) => a.s - b.s);
+    if (scored[0].s >= match) break;
+    keep = keep.filter(r => r !== scored[0].r);
+  }
+  return keep;
+}
+
+/** Many frame verdicts → one line: how many frames match, are different, or could not be judged. */
+export function summarise(verdicts) {
+  const n = k => verdicts.filter(v => v.verdict === k).length;
+  const judged = n('match') + n('different') + n('uncertain');
+  const scores = verdicts.filter(v => v.score != null).map(v => v.score);
+  const verdict = !judged ? 'not_judged' : n('different') > 0 && n('different') >= n('match') ? 'different' : n('match') > 0 && !n('different') ? 'match' : n('different') ? 'mixed' : 'uncertain';
+  return { verdict, frames: verdicts.length, match: n('match'), different: n('different'), uncertain: n('uncertain'), tooSmall: n('too_small'), noFace: n('no_face'),
+    min: scores.length ? Math.min(...scores) : null, max: scores.length ? Math.max(...scores) : null };
+}
+
+// ── runs the model ────────────────────────────────────────────────────────────────────────────────────────────────
+/** Face fingerprints for picture files: [{path, faces, box, score, share, feature}]. Throws when the models are missing. */
+export function faceFeatures(paths) {
+  const ok = faceReady(); if (!ok.ready) return Promise.reject(Object.assign(new Error(ok.why), { status: 503 }));
+  return new Promise((resolve, reject) => {
+    const p = spawn(PYTHON, ['-P', SCRIPT], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const out = [], err = [];
+    const t = setTimeout(() => p.kill(), 300_000);
+    p.stdout.on('data', d => out.push(d)); p.stderr.on('data', d => err.push(d));
+    p.on('error', e => { clearTimeout(t); reject(e); });
+    p.on('close', code => {
+      clearTimeout(t);
+      if (code !== 0) return reject(new Error(`face check failed: ${Buffer.concat(err).toString().trim().split('\n').slice(-2).join(' | ').slice(0, 300)}`));
+      try { resolve(JSON.parse(Buffer.concat(out).toString()).results); } catch (e) { reject(new Error(`face check gave no result: ${e.message}`)); }
+    });
+    p.stdin.end(JSON.stringify({ detector: DETECTOR, recognizer: RECOGNIZER, images: paths }));
+  });
+}
+
+/** Evenly spaced frames of a clip as PNGs in `dir` (never the very first or last frame). */
+export async function sampleFrames(clipPath, seconds, dir, count = 6) {
+  mkdirSync(dir, { recursive: true });
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const t = +((seconds * (i + 0.5)) / count).toFixed(2), f = join(dir, `frame-${i}.png`);
+    await new Promise((resolve) => {
+      const p = spawn('ffmpeg', ['-v', 'error', '-y', '-ss', String(t), '-i', clipPath, '-frames:v', '1', f], { windowsHide: true });
+      p.on('close', code => { if (code === 0 && existsSync(f)) out.push({ t, path: f }); resolve(); });
+      p.on('error', () => resolve());
+    });
+  }
+  return out;
+}
+
+/** A cast entry's reference features, or [] when it has none. */
+export const refsOf = cast => (Array.isArray(cast?.faces?.features) ? cast.faces.features : []);

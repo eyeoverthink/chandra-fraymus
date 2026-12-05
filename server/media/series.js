@@ -378,8 +378,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS series_cast (
   id TEXT PRIMARY KEY, series_id TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, answers TEXT NOT NULL, description TEXT NOT NULL,
   picture TEXT, views TEXT, sheet TEXT, voice TEXT, real_person INTEGER NOT NULL DEFAULT 0, consent TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 )`);
-if (!db.prepare(`PRAGMA table_info(series_cast)`).all().some(c => c.name === 'lora')) db.exec(`ALTER TABLE series_cast ADD COLUMN lora TEXT`);
-const castView = r => r && { id: r.id, series: r.series_id, kind: r.kind, name: r.name, answers: parse(r.answers) || {}, description: r.description, picture: r.picture, views: parse(r.views) || [], sheet: r.sheet, voice: r.voice, realPerson: !!r.real_person, consent: parse(r.consent), lora: parse(r.lora), createdAt: r.created_at, updatedAt: r.updated_at };
+for (const col of ['lora', 'faces']) if (!db.prepare(`PRAGMA table_info(series_cast)`).all().some(c => c.name === col)) db.exec(`ALTER TABLE series_cast ADD COLUMN ${col} TEXT`);
+const castView = r => r && { id: r.id, series: r.series_id, kind: r.kind, name: r.name, answers: parse(r.answers) || {}, description: r.description, picture: r.picture, views: parse(r.views) || [], sheet: r.sheet, voice: r.voice, realPerson: !!r.real_person, consent: parse(r.consent), lora: parse(r.lora), faces: parse(r.faces), createdAt: r.created_at, updatedAt: r.updated_at };
 export const getCast = id => castView(db.prepare(`SELECT * FROM series_cast WHERE id = ?`).get(String(id || '')));
 export const listCast = seriesId => db.prepare(`SELECT * FROM series_cast WHERE series_id = ? ORDER BY created_at`).all(String(seriesId)).map(castView);
 /**
@@ -408,6 +408,11 @@ export function setCastViews(id, { picture, views, sheet }) {
 /** A trained character LoRA for a cast entry: {name, token, strength, …}; null removes it (the entry goes back to its description). */
 export function setCastLora(id, lora) {
   db.prepare(`UPDATE series_cast SET lora = ?, updated_at = ? WHERE id = ?`).run(lora ? JSON.stringify(lora) : null, Date.now(), String(id));
+  return getCast(id);
+}
+/** Face references for identity checks (face-id.js): {files, features, …}; null removes them. */
+export function setCastFaces(id, faces) {
+  db.prepare(`UPDATE series_cast SET faces = ?, updated_at = ? WHERE id = ?`).run(faces ? JSON.stringify(faces) : null, Date.now(), String(id));
   return getCast(id);
 }
 /** The trigger word a LoRA was trained on, with the class word, for the front of a prompt. */

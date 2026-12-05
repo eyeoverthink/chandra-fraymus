@@ -20,7 +20,7 @@ import { parseGlb, normalize, renderMesh, pictureSampler, coverage } from './mes
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
-import { requireSeries, withSeries, matchPath, gradeToSeries, getSeries, getCast, requireCast, castPrompt, castNegative, castReference, setCastViews, setCastLora, castTrigger, castLoraFields } from '../series.js';
+import { requireSeries, withSeries, matchPath, gradeToSeries, getSeries, getCast, requireCast, castPrompt, castNegative, castReference, setCastViews, setCastLora, setCastFaces, castTrigger, castLoraFields } from '../series.js';
 
 /** The subject as checked Danbooru-style tags for the anime checkpoint, or null (then the sentence is used). */
 async function animeTags(subject) {
@@ -34,6 +34,7 @@ import { renderStillBatch } from '../studio.js';
 import { noteMedia, mediaMetaFor } from '../media-meta.js';
 import { addSoundPass, BEDS } from '../sound-pass.js';
 import { planEdit, runEdit, describeSteps } from './edit-clip.js';
+import { faceReady, faceFeatures, faceVerdict, consistentSet, summarise, sampleFrames, refsOf, MIN_REFS, FACE_MATCH, FACE_DIFFERENT, MIN_FACE_PX } from './face-id.js';
 import { shotMessages, checkShots, withFraming, shotCount, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
 import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness, bleedGuard } from './turnaround.js';
 import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
@@ -1003,7 +1004,19 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
       // drifts — shot 2 of the first Mara film had her in a red raincoat (2026-12-05)
       const person = C.find(x => x.kind === 'character');
       if (person) {
-        const castProblems = async file => { const { seen, note } = await readView(readFileSync(join(MEDIA_DIR, file))); if (!seen) return [note]; return judgeView(seen, person.description, { kind: 'character', role: 'head' }).problems.filter(pr => !/people in the panel/.test(pr)); };
+        // with face references (looks.cast_faces) the face is checked too: a still with a clearly different face is
+        // repainted like a wrong coat; a face too small to judge is noted, never acted on
+        const refs = faceReady().ready ? refsOf(person) : [], faceOf = new Map();
+        const castProblems = async file => {
+          const { seen, note } = await readView(readFileSync(join(MEDIA_DIR, file)));
+          const problems = seen ? judgeView(seen, person.description, { kind: 'character', role: 'head' }).problems.filter(pr => !/people in the panel/.test(pr)) : [note];
+          if (refs.length >= MIN_REFS) {
+            const v = faceVerdict((await faceFeatures([join(MEDIA_DIR, file)]).catch(e => [{ error: e.message }]))[0], refs);
+            faceOf.set(file, v);
+            if (v.verdict === 'different') problems.push(`a different face from ${person.name}'s (${v.score} against the reference close-ups)`);
+          }
+          return problems;
+        };
         for (let k = 0; k < todo.length; k++) {
           const i = todo[k];
           job.stage = `checking shot ${i + 1}'s still against ${person.name}`;
@@ -1015,7 +1028,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
             const problems = await castProblems(basename(r.path));
             if (problems.length < best.problems.length) best = { file: basename(r.path), problems };
           }
-          stills[i] = best.file; castChecks[i] = { shot: i + 1, ok: !best.problems.length, problems: best.problems };
+          stills[i] = best.file; castChecks[i] = { shot: i + 1, ok: !best.problems.length, problems: best.problems, ...(faceOf.has(best.file) ? { face: faceOf.get(best.file) } : {}) };
         }
       }
     }
@@ -1031,6 +1044,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     // shots already filmed for this storyboard (same still, not redone) are reused: a continuation re-made two
     // finished shots, about six minutes of card time (2026-12-05)
     const filmed = saved?.filmed || [];
+    const person = C.find(x => x.kind === 'character'), faceRefs = person && faceReady().ready ? refsOf(person) : [], faceChecks = [];
     const planFile = join(outDir, 'plan.json'), savePlan = () => { try { const pj = JSON.parse(readFileSync(planFile, 'utf8')); pj.filmed = filmed; writeFileSync(planFile, JSON.stringify(pj, null, 1)); } catch (e) { console.error('[looks] short film plan:', e.message); } };
     for (let i = 0; i < plan.shots.length; i++) {
       const s = plan.shots[i];
@@ -1038,19 +1052,46 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
       if (prior && prior.still === stills[i] && existsSync(prior.clip) && !redoSet.has(i + 1)) {
         const info = await probe(prior.clip);
         clips.push(prior.clip); durations.push(info.seconds); moves.push({ ...prior.move, reused: true });
+        if (prior.face) faceChecks.push({ ...prior.face, reused: true });
         continue;
       }
       job.stage = `shot ${i + 1} of ${plan.shots.length}: ${picked.worker.name} bringing it to life`;
       job.progress = 0.2 + 0.65 * i / plan.shots.length;
       const start = await coverPng(readFileSync(join(MEDIA_DIR, stills[i])), w, h, {});
       const mp = motionPrompts(`${s.motion}. ${s.picture}` + castPrompt(C)), asked = { ...mp, ...withSeries(mp.prompt, mp.negative, S) };
-      const r = await runOnWorker(picked.worker, { id: `${job.id}-shot${i + 1}`, kind: 'i2v', spec: { prompt: asked.prompt, negative: asked.negative, seconds: s.seconds, width: w, height: h, seed: base + i }, files: { 'start.png': start }, purpose: `short film shot ${i + 1}` },
-        { outDir: join(outDir, `shot-${i + 1}`), onProgress: st => { job.stage = `shot ${i + 1} of ${plan.shots.length}: ${st}`; }, timeoutMs: 2_400_000 });
-      const out = r.outputs.find(o => o.name === 'clip.mp4');
-      if (!out) throw new Error(`shot ${i + 1}: the worker finished without a clip`);
-      const m = await measureMotion(out.path), info = await probe(out.path);
-      clips.push(out.path); durations.push(info.seconds); moves.push({ shot: i + 1, motion: m.overall, drift: m.drift, still: m.overall < MOTION_MIN });
-      filmed[i] = { still: stills[i], clip: out.path, move: moves.at(-1) }; savePlan();
+      // the face in motion: Wan cannot load the LoRA, so only the start picture holds the likeness. Shot 3 of Last Tram
+      // turned Mara toward the camera with another woman's face (0.15 against her references) while every clothes check
+      // passed. A shot whose judged frames are a different face is filmed once more on a new seed; the better is kept.
+      const filmOnce = async (seed, tag) => {
+        const r = await runOnWorker(picked.worker, { id: `${job.id}-shot${i + 1}${tag}`, kind: 'i2v', spec: { prompt: asked.prompt, negative: asked.negative, seconds: s.seconds, width: w, height: h, seed }, files: { 'start.png': start }, purpose: `short film shot ${i + 1}` },
+          { outDir: join(outDir, `shot-${i + 1}${tag}`), onProgress: st => { job.stage = `shot ${i + 1} of ${plan.shots.length}: ${st}`; }, timeoutMs: 2_400_000 });
+        const out = r.outputs.find(o => o.name === 'clip.mp4');
+        if (!out) throw new Error(`shot ${i + 1}: the worker finished without a clip`);
+        const info = await probe(out.path);
+        let face = null;
+        if (faceRefs.length >= MIN_REFS) {
+          job.stage = `checking ${person.name}'s face in shot ${i + 1}`;
+          const frames = await sampleFrames(out.path, info.seconds, join(outDir, `faces-${i + 1}${tag}`));
+          const res = frames.length ? await faceFeatures(frames.map(f => f.path)).catch(e => frames.map(() => ({ error: e.message }))) : [];
+          face = { shot: i + 1, seed, ...summarise(res.map(r => faceVerdict(r, faceRefs))) };
+        }
+        return { path: out.path, seconds: info.seconds, face };
+      };
+      let take = await filmOnce(base + i, '');
+      if (take.face && (take.face.verdict === 'different' || take.face.verdict === 'mixed')) {
+        job.stage = `shot ${i + 1}: a different face (${take.face.min}), filming it again`;
+        const again = await filmOnce(base + i + 7907, '-b');
+        const worse = f => f.different - f.match;
+        take = worse(again.face) < worse(take.face) ? { ...again, face: { ...again.face, refilmed: true } } : { ...take, face: { ...take.face, refilmed: true, keptFirst: true } };
+        // measured on Last Tram shot 3: two seeds, both another woman — the still showed her turned away, so the motion
+        // model had no face to keep and invented one. A new seed cannot fix that; a still with her face in it can.
+        const stillFace = castChecks[i]?.face?.verdict;
+        if (take.face.verdict === 'different' && stillFace !== 'match') take.face.fix = `the face is not in shot ${i + 1}'s still${stillFace ? ` (${stillFace.replace('_', ' ')})` : ''}, so the motion model invents one when ${person.name} turns: repaint that still with the face visible (redo: [${i + 1}]) and continue`;
+      }
+      if (take.face) faceChecks.push(take.face);
+      const m = await measureMotion(take.path);
+      clips.push(take.path); durations.push(take.seconds); moves.push({ shot: i + 1, motion: m.overall, drift: m.drift, still: m.overall < MOTION_MIN });
+      filmed[i] = { still: stills[i], clip: take.path, move: moves.at(-1), face: take.face }; savePlan();
     }
     job.stage = 'joining the shots';
     let film = join(outDir, 'film.mp4');
@@ -1060,7 +1101,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     if (sound !== false) { job.stage = 'laying the sound'; soundPass = await addSoundPass(film, join(outDir, 'film-sound.mp4'), { prompt: `${what} ${plan.shots.map(s => s.picture).join(' ')}`, hitAt: null }); film = join(outDir, 'film-sound.mp4'); }
     const made = shelveClip(readFileSync(film), { op: 'short-film', note: `${plan.title}: ${what}`, params: { shots: plan.shots.length, seconds: +durations.reduce((a, b) => a + b, 0).toFixed(2), storyboard: basename(sheet), series: S?.id || null, sound: soundPass?.bed || null, paintedOn: picked.worker.name, folder: outDir }, source: source === 'agent' ? 'agent' : 'looks' });
     const styleMatch = S ? await matchPath(S, join(DATA_DIR, 'video', made)).catch(e => ({ error: e.message })) : null;
-    return { file: made, title: plan.title, storyboard: basename(sheet), stills, castChecks, shots: plan.shots, moves, stillShots: moves.filter(m => m.still).map(m => m.shot), sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, styleMatch, folder: `data/creations/${job.id}` };
+    return { file: made, title: plan.title, storyboard: basename(sheet), stills, castChecks, shots: plan.shots, moves, stillShots: moves.filter(m => m.still).map(m => m.shot), faceChecks, faceDrift: faceChecks.filter(f => f.verdict === 'different' || f.verdict === 'mixed').map(f => f.shot), sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, styleMatch, folder: `data/creations/${job.id}` };
   });
 }
 
@@ -1075,6 +1116,53 @@ export function startSound({ file, prompt = '', bed = null, hit = false, source 
     const s = await addSoundPass(path, join(outDir, 'with-sound.mp4'), { prompt, bed, hitAt: hit ? 0.1 : undefined });
     const made = shelveClip(readFileSync(join(outDir, 'with-sound.mp4')), { op: 'sound', note: `${s.about}: ${basename(path)}`, params: { from: basename(path), bed: s.bed, why: s.why, hitAt: s.hitAt, ducked: s.ducked }, source: source === 'agent' ? 'agent' : 'looks' });
     return { file: made, from: basename(path), bed: s.bed, about: s.about, why: s.why, hitAt: s.hitAt, ducked: s.ducked, seconds: s.seconds };
+  });
+}
+
+/**
+ * Face references for a character: close-up portraits (with the LoRA when one is trained, so they are one person) on
+ * varied scenes, read by the face model; only the largest group whose faces agree is kept (consistentSet). Full-body
+ * views cannot serve: their faces are 35–63 px and did not match each other (face-id.js).
+ */
+const FACE_SCENES = ['plain grey studio backdrop, soft light', 'by a rainy window, evening', 'on a city street at night', 'in a warm kitchen', 'outdoors on an overcast day', 'in a cafe, daylight'];
+export function startCastFaces({ cast, source = 'api' }) {
+  const c = getCast(cast);
+  if (!c) throw Object.assign(new Error(`no cast entry "${cast}"`), { status: 404 });
+  if (c.kind !== 'character') throw Object.assign(new Error('face references are for characters'), { status: 400 });
+  const ok = faceReady(); if (!ok.ready) throw Object.assign(new Error(ok.why), { status: 503 });
+  return enqueue('generate', `face references for ${c.name}`, async job => {
+    const guard = bleedGuard(c.description), who = String(c.answers?.presentation || 'person').toLowerCase(), seed = Math.floor(Math.random() * 2 ** 31);
+    const items = FACE_SCENES.map((s, i) => { const rp = recipePrompt('photoreal', `head and shoulders portrait photograph, face clearly visible, looking toward the camera, ${c.lora?.token ? `${c.lora.token} ${who}, ` : ''}${c.description}, ${s}`);
+      return { prompt: rp.prompt, negative: [rp.negative, 'different person, extra people, text, watermark', ...guard.negative].join(', '), width: 832, height: 1216, steps: 28, seed: seed + i, ...(c.lora?.name ? { lora: c.lora.name, lora_strength: c.lora.strength ?? 0.75 } : {}) }; });
+    job.stage = `painting ${items.length} close-ups of ${c.name}`;
+    const painted = (await paint(items, `face references for ${c.name}`, job)).filter(r => r.ok);
+    if (painted.some(r => r.loraMissing)) throw new Error('the painter did not find the LoRA file, so the close-ups would not be one person');
+    job.stage = 'reading the faces';
+    const res = await faceFeatures(painted.map(r => r.path));
+    const keep = consistentSet(res);
+    if (keep.length < MIN_REFS) throw new Error(`only ${keep.length} of ${painted.length} close-ups agree on one face (at least ${MIN_REFS} are needed)${c.lora?.name ? '' : '; without a trained LoRA the image model may paint different people — train one first (looks.cast_train)'}`);
+    const faces = { files: keep.map(r => basename(r.path)), features: keep.map(r => r.feature), widths: keep.map(r => Math.round(r.box[2])), withLora: !!c.lora?.name, painted: painted.length,
+      thresholds: { match: FACE_MATCH, different: FACE_DIFFERENT, minPx: MIN_FACE_PX }, model: 'SFace 2021dec + YuNet 2023mar (OpenCV Zoo)', madeAt: new Date().toISOString() };
+    setCastFaces(c.id, faces);
+    return { cast: c.id, kept: faces.files, of: painted.length, dropped: painted.filter(r => !keep.some(k => k.path === r.path)).map(r => basename(r.path)), withLora: faces.withLora };
+  });
+}
+
+/** Is the person in this picture or clip the cast member? A clip is judged on 6 sampled frames. */
+export function startFaceCheck({ cast, file, source = 'api' }) {
+  const c = getCast(cast);
+  if (!c) throw Object.assign(new Error(`no cast entry "${cast}"`), { status: 404 });
+  const refs = refsOf(c);
+  if (refs.length < MIN_REFS) throw Object.assign(new Error(`${c.name} has no face references yet: make them first (looks.cast_faces)`), { status: 409, code: 'no_face_references' });
+  const ok = faceReady(); if (!ok.ready) throw Object.assign(new Error(ok.why), { status: 503 });
+  const path = shelfFile(file);
+  return enqueue('convert', `face check: ${file} against ${c.name}`, async job => {
+    if (!isVideo(path)) { const [r] = await faceFeatures([path]); return { cast: c.id, file: basename(path), ...faceVerdict(r, refs) }; }
+    job.stage = 'sampling frames';
+    const info = await probe(path), frames = await sampleFrames(path, info.seconds, join(DATA_DIR, 'creations', job.id));
+    const res = await faceFeatures(frames.map(f => f.path));
+    const verdicts = res.map((r, i) => ({ t: frames[i].t, ...faceVerdict(r, refs) }));
+    return { cast: c.id, file: basename(path), ...summarise(verdicts), frames: verdicts.map(({ t, verdict, score, width }) => ({ t, verdict, score, width })) };
   });
 }
 
@@ -1268,6 +1356,14 @@ export function createLooksTools() {
       description: 'Edit a video clip from the shelf with plain words: cut the first or last seconds, keep or cut a part between two times, slow down or speed up (all or part, e.g. "slow the end down"), play backwards, loop, fade in or out, mute, crop to vertical 9:16 or square. Pass the person’s own words as edit. It cannot see what happens in the clip: an edit like "the part where she turns" needs times. Saves a new clip to the shelf; the original is kept. Returns a job id.',
       parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a video clip', { minLength: 3 }), edit: str(400, 'What to change, in the person’s words', { minLength: 3 }) }, required: ['file', 'edit'], additionalProperties: false },
       execute: async ({ args }) => started(startEditClip({ ...args, source: 'agent' }), `Editing ${args.file}`) },
+    { name: 'looks.cast_faces', group: 'looks', risk: 'safe', ownsReply: true,
+      description: "Make face references for a cast character so Chandra can check it is the same person in pictures and films: paints six close-up portraits (with the character's LoRA if trained), keeps those whose faces agree, and stores their face fingerprints. Short films then repaint a storyboard still whose face is clearly someone else, and report shots where the face drifts in motion. Returns a job id.",
+      parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id (series.cast_list)', { minLength: 3 }) }, required: ['cast'], additionalProperties: false },
+      execute: async ({ args }) => started(startCastFaces({ cast: args.cast, source: 'agent' }), `Making face references for ${args.cast}`) },
+    { name: 'looks.face_check', group: 'looks', risk: 'safe', ownsReply: true,
+      description: "Check whether the person in a picture or video clip on the shelf is a cast character, by face: match, uncertain, a different face, or too small to judge (faces under 100 px wide). A clip is judged on six frames. Needs the character's face references (looks.cast_faces). It cannot tell the character from a near-identical lookalike. Returns a job id.",
+      parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id', { minLength: 3 }), file: str(160, 'Shelf file name of a picture or clip', { minLength: 3 }) }, required: ['cast', 'file'], additionalProperties: false },
+      execute: async ({ args }) => started(startFaceCheck({ ...args, source: 'agent' }), `Checking ${args.file} against ${args.cast}`) },
     { name: 'looks.cast_train', group: 'looks', risk: 'safe', ownsReply: true,
       description: "Train a cast member (a character or product in a series) as a small SDXL LoRA from its checked reference views, so every picture painted with that cast member keeps the same face and outfit. Needs at least 6 views (looks.cast_views). Runs on fraymus-home's card for 20–90 minutes, then paints the same three scenes with and without it and reports which matched the description more often. Returns a job id.",
       parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id (series.cast_list)', { minLength: 3 }), steps: { type: 'integer', minimum: 200, maximum: 3000, description: 'Training steps (default 1600)' } }, required: ['cast'], additionalProperties: false },
@@ -1292,6 +1388,8 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/short-film', route((req, res) => res.status(202).json(view(startShortFilm(req.body || {})))));
   app.post('/api/looks/sound', route((req, res) => res.status(202).json(view(startSound(req.body || {})))));
   app.post('/api/looks/edit-clip', route((req, res) => res.status(202).json(view(startEditClip(req.body || {})))));
+  app.post('/api/looks/cast-faces', route((req, res) => res.status(202).json(view(startCastFaces(req.body || {})))));
+  app.post('/api/looks/face-check', route((req, res) => res.status(202).json(view(startFaceCheck(req.body || {})))));
   app.post('/api/looks/cast-check', route((req, res) => res.status(202).json(view(startCastLoraCheck(req.body || {})))));
   app.post('/api/looks/cast-train', route((req, res) => res.status(202).json(view(startCastLora(req.body || {})))));
   app.post('/api/looks/cast-views', route((req, res) => res.status(202).json(view(startCastViews(req.body || {})))));
