@@ -345,3 +345,30 @@ Source: Dan Kieft, *My AI Avatar Clone is So Realistic It Replaced Me* (18:01, 2
 - Invented people stay invented: no passing an avatar off as a real person, and anything published is marked as AI-made.
   His examples of fake "influencer" accounts are not a pattern Chandra follows.
 - Free local models only; a lip-sync model is a download, so it waits for Vaughn's yes after the licence and fit check.
+
+## 12. Three more Dan Kieft videos (transcripts read 2026-12-04): what is new beyond §9–11
+
+| Video | Length · views | New here |
+|---|---|---|
+| *Seedance 2.0 + Suno V5.5 = INCREDIBLE AI Music Videos* (Apr 2026) | 18:15 · 225 K | lyrics from a concept + structure + BPM; "exclude styles" as the song's negative prompt; a character *trained* from 33–57 pictures beats a sheet; character swap that keeps a pose; a **lip-sync repair pass** on the vocal-only stem; many dance takes, the on-beat ones picked in the edit |
+| *The ONLY way To Create Realistic AI Avatars that look & Sound like You* (Mar 2026) | 19:50 · 198 K | a **20-pose "virtual photo shoot"** prompt set to make a training set from one photo; **start + end frame** video between two stills (the second made by changing the camera angle of the first with an image edit, pose kept); multi-shot in one generation; **green-screen trick**: put the avatar on pure green, animate, key it out, put any video behind |
+| *New Method To Create AI Influencer UGC Ads* (Mar 2026) | 12:07 · 93 K | a **questionnaire** that turns a character idea into a detailed prompt (gender, age, ethnicity, hair, marks, scene, clothes, accessories, product); **voice consistency in post**: describe the voice in every prompt, clean the speech (denoise), convert it to one fixed voice, add ambience; natural motion from a concrete camera + subject + action description (out of the car, the chauffeur shuts the door, walks, winks) |
+
+### Mapped onto Chandra
+| His step | Chandra today | Build |
+|---|---|---|
+| Voice consistency by converting every clip to one voice | **already solved by design**: Chandra never uses a video model's voice; every line is spoken by a fixed VoiceStudio voice (`vaughn-one`, `overlord`) and laid on the picture | an **ambience bed** under every clip (room tone, street, rain) from the series or the take's weather — his last step, and the one Chandra lacks |
+| Character from a questionnaire | flat cast and forged sprites from a short description | the **person / cast entry** of the series bible asks the same questions (age, build, face, hair, marks, clothes, accessories, voice, how they move) and writes the sheet prompt from the answers |
+| 20-pose virtual photo shoot → a trained character | Hunyuan3D from one picture; no training | step 1: the same **multi-view set** made from one reference (a sheet is its first page) and kept as the character's references; step 2 (later, a download): train a small **SDXL character LoRA** on fraymus-home from that set — his finding is that training beats a sheet for likeness |
+| Start + end frame between two stills | Wan i2v from one start frame | ComfyUI on fraymus-home already has **`WanFirstLastFrameToVideo`** (seen in its nodes): a `firstlast` worker kind — both stills painted (or the second made from the first with an angle change), the model fills the motion between. Gives control over where a shot *ends*, which a start frame alone does not |
+| Character swap keeping a pose | layers (cut-outs), Fun Control (depth) | a pose-keeping swap = Fun Control with the **pose** or depth of the source shot and the new character as reference; the take route already does this for camera and layout |
+| Green screen and composite | U²-Net matte (`looks.layers`), plates | a **composite** step: avatar or character clip keyed (painted on green → ffmpeg `colorkey`, or the U²-Net matte per frame) over any plate, take or film; this is also how avatars enter a filmed city street |
+| Lip-sync repair on the vocal stem | no lip-sync, no stems | waits on the lip-sync model check (§11); separating stems also needs a model (ask first) |
+| Many takes, keep the on-beat ones | one seed per job; scores per result | a **best-of-N** mode: N seeds of one shot, ranked by the measured scores Chandra already has (follow, motion, style match, and beat alignment once §10's beat times exist), with card seconds shown before it runs |
+| "Exclude styles" for songs | ACE-Step tags only | an `avoid` list in the music plan checked against the song's own tags (ACE has no negative prompt, so this is a writer rule, not a model input) |
+
+### What this changes in the build order
+The next phase (sheets in the bible) now has a clear shape: a **cast entry from a questionnaire → a multi-view reference set
+from one picture → the set used as references by every maker**, plus a `firstlast` worker kind for shots that must end
+somewhere specific. A trained character LoRA, lip-sync and stems stay behind the "check licence and size, then ask"
+rule.
