@@ -49,13 +49,13 @@ export default function LibraryPanel({ onClose, onOpen }) {
     <div className="viewer-backdrop library-backdrop" onClick={onClose}>
       <div className="viewer library" role="dialog" aria-label="Library" onClick={event => event.stopPropagation()}>
         <div className="viewer-head">
-          <div><strong>Library</strong> <span className="muted">{list.total} things made on this machine</span></div>
+          <div><strong>Library</strong> <span className="muted">{list.total} things made on this machine{list.counts?.audio > 40 ? ' (most of them the narrator’s voice clips, kept under Audio)' : ''}</span></div>
           <div className="viewer-actions"><button type="button" onClick={onClose}>Close</button></div>
         </div>
         <div className="library-tools">
           <input className="shelf-search" type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search titles, prompts and spoken lines…" aria-label="Search the library" />
           <div className="library-kinds">
-            <button type="button" className={!kind ? 'on' : ''} onClick={() => setKind('')}>All {list.total}</button>
+            <button type="button" className={!kind ? 'on' : ''} onClick={() => setKind('')} title="Everything except the narrator's voice clips, which are under Audio">All {!kind && !search ? list.matched : ''}</button>
             {LIBRARY_KINDS.filter(k => list.counts?.[k.id]).map(k => (
               <button type="button" key={k.id} className={kind === k.id ? 'on' : ''} onClick={() => setKind(kind === k.id ? '' : k.id)}>{k.label} {list.counts[k.id]}</button>
             ))}

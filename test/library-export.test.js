@@ -18,6 +18,7 @@ function fill() {
   w('media/1796000000001-aaaa.png', Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'));
   w('media/1796000000002-bbbb.glb', Buffer.from('glTF\x02\x00\x00\x00', 'binary'));
   w('video/1796000000003-cccc.mp4', Buffer.alloc(4096, 7));
+  w('video/1796000000005-eeee.mp4', Buffer.alloc(2048, 9));
   w('music/1796000000004-dddd.mp3', Buffer.alloc(2048, 3));
   w('sites/union-square-test/index.html', '<!doctype html><title>Union Square</title><script>ChandraCity.mount(x)</script>');
   w('sites/union-square-test/place.json', '{"lat":37.78}');
@@ -45,6 +46,7 @@ test('every kind is listed, downloads in its own format, bundles carry how it wa
   db.exec(`CREATE TABLE IF NOT EXISTS creation_jobs (id TEXT PRIMARY KEY, request TEXT, kind TEXT, style TEXT, status TEXT, stage TEXT, progress REAL, plan TEXT, script TEXT, title TEXT, output TEXT, error TEXT, source TEXT, agent_id TEXT, seconds REAL, created_at INTEGER, started_at INTEGER, completed_at INTEGER)`);
   db.prepare(`INSERT OR REPLACE INTO creation_jobs (id, request, kind, status, output, created_at) VALUES (?, ?, 'video', 'completed', ?, 1)`).run('make-11112222-1', 'a comic', JSON.stringify({ file: '1796000000003-cccc.mp4', folder: join(dir, 'creations', 'make-11112222-1') }));
 
+  db.prepare(`INSERT OR REPLACE INTO media_meta (file, kind, op, prompt, params, source, created_at) VALUES (?, 'video', 'from-take', 'a dusk street', ?, 'looks', 1)`).run('1796000000005-eeee.mp4', JSON.stringify({ take: 'take-0123abcd', seed: 7 }));
   const L = listArtifacts({ limit: 100 });
   const kinds = new Set(L.artifacts.map(a => a.kind));
   for (const k of ['site', 'take', 'document', 'wiki', 'image', 'video', 'audio', 'model']) assert.ok(kinds.has(k), `lists ${k}`);
@@ -79,6 +81,11 @@ test('every kind is listed, downloads in its own format, bundles carry how it wa
   z = zipOk(join(dir, 'bundle.zip'));
   assert.equal(z.bad, null);
   for (const n of ['artifact/1796000000003-cccc.mp4', 'provenance.json', 'made-in/make-11112222-1/lineage.json', 'made-in/make-11112222-1/comic.pdf']) assert.ok(z.names.includes(n), `bundle holds ${n}`);
+
+  // a film made from a camera take carries the take: its path and its passes
+  ({ r } = await get('/api/library/bundle?kind=video&id=1796000000005-eeee.mp4', 'from-take.zip'));
+  z = zipOk(join(dir, 'from-take.zip'));
+  for (const n of ['artifact/1796000000005-eeee.mp4', 'provenance.json', 'made-from/take-0123abcd/take.json', 'made-from/take-0123abcd/depth.mp4']) assert.ok(z.names.includes(n), `from-take bundle holds ${n}`);
 
   // the whole library, with an index
   const est = (await (await fetch(`${base}/api/library/export/estimate`)).json());

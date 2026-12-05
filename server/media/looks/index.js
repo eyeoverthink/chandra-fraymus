@@ -134,7 +134,7 @@ export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format
     const motion = await measureMotion(out.path);
     const detail = r.receipt.detail || {};
     if (motion.overall < MOTION_MIN) throw new Error(`the clip barely moves (difference ${motion.overall} of at least ${MOTION_MIN}); not put on the shelf. It is in ${outDir}`);
-    const params = { engine: detail.engine || 'wan2.2-ti2v-5b', seconds: secs, frames: detail.frames, size: `${w}x${h}`, steps: detail.steps, seed: detail.seed, from: basename(path), paintedOn: picked.worker.name, motion: motion.overall, scene: motion.scene, drift: motion.drift, camera: asked.camera };
+    const params = { engine: detail.engine || 'wan2.2-ti2v-5b', seconds: secs, frames: detail.frames, size: `${w}x${h}`, steps: detail.steps, seed: detail.seed, from: basename(path), paintedOn: picked.worker.name, motion: motion.overall, scene: motion.scene, drift: motion.drift, camera: asked.camera, folder: outDir };
     const made = shelveClip(readFileSync(out.path), { op: 'motion', note: what, params, source: source === 'agent' ? 'agent' : 'looks' });
     let styled = null;
     if (look) { job.stage = `finishing in ${LOOKS[look].label}`; styled = await convertVideo(join(DATA_DIR, 'video', made), { look, source: 'looks', note: `${LOOKS[look].label}: ${what}` }); }
@@ -192,7 +192,7 @@ export function startExtend({ file, prompt, seconds = 3, steps, seed, consent = 
     await joinContinuation(path, fitted, joined, { audio: info.audio, extSeconds });
     const total = (await probe(joined)).seconds;
     const detail = r.receipt.detail || {};
-    const made = shelveClip(readFileSync(joined), { op: 'extend', note: what, params: { from: basename(path), engine: detail.engine || 'wan2.2-ti2v-5b', added: +extSeconds.toFixed(2), total: +total.toFixed(2), seed: detail.seed, steps: detail.steps, seam, paintedOn: picked.worker.name, camera: asked.camera }, source: source === 'agent' ? 'agent' : 'looks' });
+    const made = shelveClip(readFileSync(joined), { op: 'extend', note: what, params: { from: basename(path), engine: detail.engine || 'wan2.2-ti2v-5b', added: +extSeconds.toFixed(2), total: +total.toFixed(2), seed: detail.seed, steps: detail.steps, seam, paintedOn: picked.worker.name, camera: asked.camera, folder: outDir }, source: source === 'agent' ? 'agent' : 'looks' });
     return { file: made, from: basename(path), seconds: +total.toFixed(2), added: +extSeconds.toFixed(2), originalSeconds: +info.seconds.toFixed(2), seam, movement: motion, seed: detail.seed, steps: detail.steps,
       generateSeconds: detail.generateSeconds, workerSeconds: r.seconds, paintedOn: picked.worker.name, camera: asked.camera, keptSound: info.audio, folder: outDir };
   });
@@ -681,7 +681,7 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
     const broken = drifts.filter(d => !d.ok);
     const lookNote = broken.length ? `the look may change at ${broken.map(d => `join ${d.join} (difference ${d.diff}, limit ${d.limit})`).join(', ')}` : null;
     const anchorLabel = anchorMode === 'file' ? basename(anchorPath) : anchorMode === 'take' ? "the take's colour frame" : 'none (prompt only)';
-    const params = { engine: detail.engine || 'wan2.2-fun-control-5b', take: t.id, start: from, frames: total, pieces: plan.length, size: `${w}x${h}`, steps: detail.steps, seed: pieceSeed, anchor: anchorLabel, paintedOn: picked.worker.name, motion: motion.overall, follow, joins: drifts };
+    const params = { engine: detail.engine || 'wan2.2-fun-control-5b', take: t.id, start: from, frames: total, pieces: plan.length, size: `${w}x${h}`, steps: detail.steps, seed: pieceSeed, anchor: anchorLabel, paintedOn: picked.worker.name, motion: motion.overall, follow: follow.follow, folder: outDir, joins: drifts };
     const made = shelveClip(readFileSync(film), { op: 'from-take', note: what, params, source: source === 'agent' ? 'agent' : 'looks' });
     let styled = null;
     if (look) { job.stage = `finishing in ${LOOKS[look].label}`; styled = await convertVideo(join(DATA_DIR, 'video', made), { look, source: 'looks', note: `${LOOKS[look].label}: ${what}` }); }

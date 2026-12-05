@@ -487,3 +487,8 @@
 .library-actions a { color: var(--accent, #6aa5ff); }
 .library-foot { display: flex; justify-content: space-between; align-items: center; }
 .command button.library-button { font-weight: 600; }
+/* the home screen's own button and search styles must not reach inside the library */
+.viewer.library .shelf-search { flex: none; height: 34px; min-height: 0; width: 100%; max-width: 520px; border-radius: 8px; padding: 0 12px; }
+.command .viewer.library button.library-open, .viewer.library button.library-open { border: 0; background: none; border-radius: 6px; padding: 0; height: auto; min-height: 0; box-shadow: none; width: 100%; }
+.viewer.library button.library-open:hover strong { text-decoration: underline; }
+.viewer.library .viewer-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }

@@ -105,7 +105,11 @@ export function provenanceOf(kind, id) {
   const pf = p.media?.params?.folder;
   if (!folder && typeof pf === 'string') folder = pf;
   if (kind === 'take') folder = join(CREATIONS_DIR, id);
-  if (folder && existsSync(folder) && relative(CREATIONS_DIR, folder) && !relative(CREATIONS_DIR, folder).startsWith('..')) p.folder = folder;
+  const inside = f => f && existsSync(f) && relative(CREATIONS_DIR, f) && !relative(CREATIONS_DIR, f).startsWith('..');
+  if (inside(folder)) p.folder = folder;
+  // a film made from a camera take: the take (path + colour, clay, depth) is part of how it was made
+  const tk = p.media?.params?.take;
+  if (typeof tk === 'string' && /^take-[0-9a-f]{8}$/.test(tk) && inside(join(CREATIONS_DIR, tk)) && kind !== 'take') p.takeFolder = join(CREATIONS_DIR, tk);
   return p;
 }
 function safeJson(s) { try { return typeof s === 'string' ? JSON.parse(s) : s; } catch (_) { return s; } }
@@ -161,8 +165,9 @@ export function installLibraryRoutes(app) {
       const zip = new ZipWriter(res);
       (async () => {
         await addSource(zip, src, 'artifact/');
-        await zip.addBuffer('provenance.json', Buffer.from(JSON.stringify({ ...prov, folder: prov.folder ? relative(CREATIONS_DIR, prov.folder) : null, exportedAt: new Date().toISOString() }, null, 2)));
+        await zip.addBuffer('provenance.json', Buffer.from(JSON.stringify({ ...prov, folder: prov.folder ? relative(CREATIONS_DIR, prov.folder) : null, takeFolder: prov.takeFolder ? relative(CREATIONS_DIR, prov.takeFolder) : null, exportedAt: new Date().toISOString() }, null, 2)));
         if (prov.folder && !(src.dir && src.dir === prov.folder)) await zip.addDir(`made-in/${basename(prov.folder)}`, prov.folder);
+        if (prov.takeFolder) await zip.addDir(`made-from/${basename(prov.takeFolder)}`, prov.takeFolder);
         await zip.finish();
       })().then(() => res.end(), e => { console.error('[library] bundle:', e.message); res.destroy(e); });
     } catch (e) { next(e); }
