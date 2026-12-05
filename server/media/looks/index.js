@@ -33,6 +33,7 @@ import { pickWorker, runOnWorker } from '../workers.js';
 import { renderStillBatch } from '../studio.js';
 import { noteMedia, mediaMetaFor } from '../media-meta.js';
 import { addSoundPass, BEDS } from '../sound-pass.js';
+import { shotMessages, checkShots, withFraming, shotCount, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
 import { sheetPrompts, splitFigures, cropBox, readView, judgeView, facingOf } from './turnaround.js';
 import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
 
@@ -860,6 +861,101 @@ async function castSheets(c, job, outDir) {
     facings: [...facings()], reasons: [...new Set(rejected.flatMap(r => r.problems))].slice(0, 8), folder: `data/creations/${job.id}` };
 }
 
+// ── realistic short films: plan shots → storyboard stills → each still brought to life → joined, graded, sound ──
+/** Join shot clips with short cross-fades (they share size and frame rate: all Wan 2.2 at one format). */
+async function joinShots(paths, durations, out, fade = 0.35) {
+  if (paths.length === 1) { copyFileSync(paths[0], out); return; }
+  let chain = '', last = '[0:v]', off = 0;
+  for (let i = 1; i < paths.length; i++) {
+    off += durations[i - 1] - fade;
+    const lab = i === paths.length - 1 ? '[v]' : `[x${i}]`;
+    chain += `${last}[${i}:v]xfade=transition=fade:duration=${fade}:offset=${off.toFixed(3)}${lab};`;
+    last = lab;
+  }
+  await runCmd('ffmpeg', ['-y', '-v', 'error', ...paths.flatMap(pth => ['-i', pth]), '-filter_complex', chain.replace(/;$/, ''), '-map', '[v]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', out]);
+}
+const STILL_SIZES = { '16:9': [1216, 704], '9:16': [704, 1216], '1:1': [1024, 1024] };
+
+/**
+ * A realistic short film. New: a writer plans shots (checked; up to 3 tries with the reasons), every shot's still is
+ * painted first as a storyboard. With storyboardOnly the job stops there for a person to look; `from` (that job's id)
+ * continues it, `redo` (shot numbers) repaints those stills first. Then each still is set moving by Wan 2.2 on the
+ * worker, the clips are joined with cross-fades, graded to the series and given a sound bed from the request.
+ */
+export function startShortFilm({ request, seconds = 20, format = '16:9', series = null, cast = null, storyboardOnly = false, from = null, redo = [], seed = null, sound = true, source = 'api' }) {
+  let saved = null;
+  if (from) {
+    const pf = join(DATA_DIR, 'creations', String(from).replace(/[^a-z0-9-]/gi, ''), 'plan.json');
+    if (!existsSync(pf)) throw Object.assign(new Error(`no storyboard "${from}" to continue`), { status: 404 });
+    saved = JSON.parse(readFileSync(pf, 'utf8'));
+    ({ request, format, series, cast } = saved);
+  }
+  const what = String(request || '').trim();
+  if (what.length < 5) throw Object.assign(new Error('say what the film is about (request)'), { status: 400 });
+  const S = requireSeries(series), C = requireCast(cast);
+  const secs = Math.max(FILM_MIN, Math.min(FILM_MAX, Number(saved?.seconds || seconds) || 20));
+  if (!STILL_SIZES[format]) throw Object.assign(new Error('format must be 16:9, 9:16 or 1:1'), { status: 400 });
+  const redoSet = new Set((Array.isArray(redo) ? redo : [redo]).map(Number).filter(n => n >= 1));
+  return enqueue('motion', `short film: ${clip(what, 80)}`, async job => {
+    const outDir = join(DATA_DIR, 'creations', job.id); mkdirSync(outDir, { recursive: true });
+    let plan = saved?.plan || null, tries = [];
+    if (!plan) {
+      let feedback = '';
+      for (let attempt = 1; attempt <= 3 && !plan; attempt++) {
+        job.stage = `planning the shots (try ${attempt})`;
+        const raw = await chatOllama(shotMessages(what, secs, { cast: C, feedback }), { format: 'json', temperature: 0.6, maxTokens: 2400, priority: 'goal', label: 'looks:short-film', timeoutMs: 180_000 });
+        const c = checkShots(raw, secs);
+        tries.push({ attempt, problems: c.problems });
+        if (!c.problems.length) plan = c.plan; else feedback = c.problems.slice(0, 4).join('; ');
+      }
+      if (!plan) throw new Error(`the shot plan was refused three times: ${tries.at(-1).problems.join('; ')}`);
+    }
+    // storyboard: every shot's still, on one base seed, in the photoreal recipe + series + cast (+ its LoRA)
+    const base = Number.isInteger(seed) ? seed : (saved?.seed ?? Math.floor(Math.random() * 2 ** 31));
+    const [sw, sh] = STILL_SIZES[format];
+    const stills = saved?.stills ? [...saved.stills] : [];
+    const todo = plan.shots.map((_, i) => i).filter(i => !stills[i] || redoSet.has(i + 1) || !existsSync(join(MEDIA_DIR, stills[i])));
+    if (todo.length) {
+      const items = todo.map(i => { const rp = recipePrompt('photoreal', withFraming(plan.shots[i].picture)); const sp = withSeries(rp.prompt + castPrompt(C), rp.negative, S);
+        return { prompt: sp.prompt, negative: sp.negative, width: sw, height: sh, steps: 28, seed: base + i + (redoSet.has(i + 1) ? 7919 * (1 + (saved?.redos || 0)) : 0), ...castLoraFields(C) }; });
+      job.stage = `painting the storyboard (${todo.length} still${todo.length === 1 ? '' : 's'})`;
+      const got = await paint(items, `storyboard: ${clip(what, 60)}`, job);
+      got.forEach((r, k) => { if (!r.ok) throw new Error(`shot ${todo[k] + 1}'s still could not be painted: ${r.error}`); stills[todo[k]] = basename(r.path); });
+    }
+    const sheet = join(MEDIA_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+    await composeSheet(stills.map(s => join(MEDIA_DIR, s)), plan.shots.map((s, i) => `${i + 1} · ${s.seconds} s · ${clip(s.motion, 26)}`), sheet);
+    noteMedia(basename(sheet), 'storyboard', [`${plan.title}: storyboard`, { shots: plan.shots.length, seconds: plan.seconds }], { source: 'looks' });
+    writeFileSync(join(outDir, 'plan.json'), JSON.stringify({ request: what, format, series: S?.id || null, cast: C.map(c => c.id), seconds: secs, seed: base, plan, stills, redos: (saved?.redos || 0) + (redoSet.size ? 1 : 0), tries }, null, 1));
+    if (storyboardOnly) return { id: job.id, title: plan.title, storyboard: basename(sheet), stills, shots: plan.shots, replaced: plan.replaced, next: `look at the storyboard; continue with from: "${job.id}" (add redo: [shot numbers] to repaint some first)` };
+    // motion: each still set moving on the worker's card
+    const picked = await pickWorker('i2v');
+    if (!picked.worker) throw new Error(`no machine can bring the stills to life (${picked.why}); the storyboard is ${basename(sheet)}`);
+    const [w, h] = MOTION_SIZES[format], clips = [], durations = [], moves = [];
+    for (let i = 0; i < plan.shots.length; i++) {
+      const s = plan.shots[i];
+      job.stage = `shot ${i + 1} of ${plan.shots.length}: ${picked.worker.name} bringing it to life`;
+      job.progress = 0.2 + 0.65 * i / plan.shots.length;
+      const start = await coverPng(readFileSync(join(MEDIA_DIR, stills[i])), w, h, {});
+      const mp = motionPrompts(`${s.motion}. ${s.picture}` + castPrompt(C)), asked = { ...mp, ...withSeries(mp.prompt, mp.negative, S) };
+      const r = await runOnWorker(picked.worker, { id: `${job.id}-shot${i + 1}`, kind: 'i2v', spec: { prompt: asked.prompt, negative: asked.negative, seconds: s.seconds, width: w, height: h, seed: base + i }, files: { 'start.png': start }, purpose: `short film shot ${i + 1}` },
+        { outDir: join(outDir, `shot-${i + 1}`), onProgress: st => { job.stage = `shot ${i + 1} of ${plan.shots.length}: ${st}`; }, timeoutMs: 2_400_000 });
+      const out = r.outputs.find(o => o.name === 'clip.mp4');
+      if (!out) throw new Error(`shot ${i + 1}: the worker finished without a clip`);
+      const m = await measureMotion(out.path), info = await probe(out.path);
+      clips.push(out.path); durations.push(info.seconds); moves.push({ shot: i + 1, motion: m.overall, drift: m.drift, still: m.overall < MOTION_MIN });
+    }
+    job.stage = 'joining the shots';
+    let film = join(outDir, 'film.mp4');
+    await joinShots(clips, durations, film);
+    let graded = null, soundPass = null;
+    if (S) { job.stage = `grading to ${S.name}`; graded = await gradeToSeries(film, S, join(outDir, 'film-graded.mp4')); film = graded.out; }
+    if (sound !== false) { job.stage = 'laying the sound'; soundPass = await addSoundPass(film, join(outDir, 'film-sound.mp4'), { prompt: `${what} ${plan.shots.map(s => s.picture).join(' ')}`, hitAt: null }); film = join(outDir, 'film-sound.mp4'); }
+    const made = shelveClip(readFileSync(film), { op: 'short-film', note: `${plan.title}: ${what}`, params: { shots: plan.shots.length, seconds: +durations.reduce((a, b) => a + b, 0).toFixed(2), storyboard: basename(sheet), series: S?.id || null, sound: soundPass?.bed || null, paintedOn: picked.worker.name, folder: outDir }, source: source === 'agent' ? 'agent' : 'looks' });
+    const styleMatch = S ? await matchPath(S, join(DATA_DIR, 'video', made)).catch(e => ({ error: e.message })) : null;
+    return { file: made, title: plan.title, storyboard: basename(sheet), stills, shots: plan.shots, moves, stillShots: moves.filter(m => m.still).map(m => m.shot), sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, styleMatch, folder: `data/creations/${job.id}` };
+  });
+}
+
 /** Lay a sound pass (ambience bed, optional opening hit, ducking under any voice) under a clip on the shelf. */
 export function startSound({ file, prompt = '', bed = null, hit = false, source = 'api' }) {
   const path = shelfFile(file);
@@ -1006,6 +1102,10 @@ export function createLooksTools() {
       description: 'Make reference views of a cast entry (a character, product or place in a series): a character or product is turned around by Wan 2.2 and six views are taken (its picture is painted first from its description when it has none); a place gets three empty plates. The views and a sheet page go on the shelf and become what looks.motion and looks.from_take use when given that cast entry. Runs on fraymus-home; a few minutes. Returns a job id.',
       parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id (series.cast_list)', { minLength: 3 }) }, required: ['cast'], additionalProperties: false },
       execute: async ({ args }) => started(startCastViews({ cast: args.cast, source: 'agent' }), `Making reference views of ${args.cast}`) },
+    { name: 'looks.short_film', group: 'looks', risk: 'safe', ownsReply: true,
+      description: "Make a realistic short film (6–60 s) from a sentence: Chandra plans the shots, paints each shot's still as a storyboard (a realistic photograph), brings every still to life with Wan 2.2 on fraymus-home, joins them with cross-fades, adds an ambience sound bed and grades to a series if one is named. Use storyboardOnly: true to see the stills first; then call again with from: <that job id> (and redo: [shot numbers] to repaint some). For stylised looks (8-bit, cartoon, flat) use studio.create instead. Takes 5–30 minutes. Returns a job id.",
+      parameters: { type: 'object', properties: { request: str(600, "What the film is, in the person's words"), seconds: { type: 'integer', minimum: 6, maximum: 60, description: 'Only if the person asked for a length (default 20)' }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, series: str(60, 'A series bible id, if named'), cast: { type: 'array', items: { type: 'string', maxLength: 120 }, description: 'Cast entry ids, if named' }, storyboardOnly: { type: 'boolean', description: 'Stop after the storyboard stills' }, from: str(40, 'Continue this storyboard job id'), redo: { type: 'array', items: { type: 'integer', minimum: 1, maximum: 12 }, description: 'Shot numbers to repaint before continuing' } }, additionalProperties: false },
+      execute: async ({ args }) => started(startShortFilm({ ...args, source: 'agent' }), args.from ? `Continuing the short film from ${args.from}` : `Planning a short film: ${clip(args.request || '', 80)}`) },
     { name: 'looks.sound', group: 'looks', risk: 'safe', ownsReply: true,
       description: `Add sound to a video clip from the shelf: an ambience bed (${Object.keys(BEDS).join(', ')}) chosen from your words or named, an optional impact hit at the start, and the bed lowered under any voice already in the clip. All sound is made on this PC from noise and oscillators. Returns a job id.`,
       parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a video clip', { minLength: 3 }), prompt: str(300, 'What the scene is (the bed is chosen from its words)'), bed: { type: 'string', enum: Object.keys(BEDS) }, hit: { type: 'boolean', description: 'An impact hit at the start' } }, required: ['file'], additionalProperties: false },
@@ -1031,6 +1131,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/rig', route((req, res) => res.status(202).json(view(startRig(req.body || {})))));
   app.post('/api/looks/extend', route((req, res) => res.status(202).json(view(startExtend(req.body || {})))));
   app.post('/api/looks/from-take', route((req, res) => res.status(202).json(view(startFromTake(req.body || {})))));
+  app.post('/api/looks/short-film', route((req, res) => res.status(202).json(view(startShortFilm(req.body || {})))));
   app.post('/api/looks/sound', route((req, res) => res.status(202).json(view(startSound(req.body || {})))));
   app.post('/api/looks/cast-train', route((req, res) => res.status(202).json(view(startCastLora(req.body || {})))));
   app.post('/api/looks/cast-views', route((req, res) => res.status(202).json(view(startCastViews(req.body || {})))));
