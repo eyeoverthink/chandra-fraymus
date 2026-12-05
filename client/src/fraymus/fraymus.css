@@ -471,3 +471,19 @@
 .brain.bx.is-compact .brain-canvas { height: 250px; min-height: 250px; }
 .brain.bx .brain-canvas canvas { cursor: crosshair; }
 @media (max-width: 900px) { .brain.bx .brain-stage { grid-template-columns: minmax(0, 1fr); } .brain.bx .brain-canvas { height: 60vh; } }
+
+/* the full artifact library (LibraryPanel.jsx) */
+.library-backdrop { z-index: 55; }
+.viewer.library { width: min(1180px, 96vw); height: min(860px, 92vh); display: flex; flex-direction: column; gap: 10px; }
+.library-tools { display: flex; flex-direction: column; gap: 8px; }
+.library-kinds { display: flex; flex-wrap: wrap; gap: 6px; }
+.library-kinds button { font-size: 12px; padding: 4px 10px; border-radius: 999px; }
+.library-kinds button.on { background: var(--accent, #3b82f6); color: #fff; }
+.library-export { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: 13px; }
+.library-grid { flex: 1; overflow: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; align-content: start; }
+.library-grid .shelf-card { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 12px; background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); min-width: 0; }
+.library-open { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; text-align: left; background: none; border: 0; padding: 0; color: inherit; cursor: pointer; min-width: 0; height: auto; white-space: normal; }
+.library-actions { display: flex; gap: 10px; font-size: 12px; }
+.library-actions a { color: var(--accent, #6aa5ff); }
+.library-foot { display: flex; justify-content: space-between; align-items: center; }
+.command button.library-button { font-weight: 600; }

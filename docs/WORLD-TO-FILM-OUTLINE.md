@@ -166,3 +166,62 @@ RTX 5090). Their own numbers: about 7 h unattended for the engine and film, 1,83
 
 Not adopted: rented GPUs and image credits (paid; no scheduled or agent job may spend), copying their design or reference
 images (their own rule too).
+
+## 9. More from Dan Kieft (read 2026-12-04): what else to adopt
+
+Sources: *How To Make Your Own AI Cartoon Show* (182 K views) and its public prompt page (cartoon-show-site.vercel.app,
+read in full); the chapter lists of *How I Use Seedance 2.5 & Claude For AI Filmmaking* (87 K) and *Master AI Video
+Editing in 25 Minutes* (184 K); his last 15 uploads from the channel feed. His tools are Higgsfield (Nano Banana 2.1,
+Seedance 2.5) and Fish Audio, all paid; what follows keeps the method and swaps in what Chandra runs for free.
+
+### His series method, step by step
+1. **A master style, written once.** Show Claude ~18 frames from shows you like; it writes one style description, saved
+   as a skill every later prompt reads. Two fixed blocks — STYLE (lines, shapes, eyes, hands, fills) and FINISH (TV
+   softness, grain, compression) — are pasted **unchanged into every image and video prompt**.
+2. **Story by dictation**: premise → story beats → shot list (his: a 36 s sketch in two parts).
+3. **A sheet per character**: front, three-quarter, side (and rear for the robot), same background and scale. Outfit
+   changes are *edits* of the first sheet, describing only the change.
+4. **Location plates**: the empty set, no characters, with a doorway as the scale check, sizes in metres.
+5. **Prop sheets**: two views at the sheets' scale; what it contains, and what it does not.
+6. **The scene still** = character sheets + plate + prop composed into one picture; it is the video's start frame.
+7. **One voice sample per character**, reused for every clip (the sample sets the voice, the script sets the words).
+8. **Video**: start frame + sheets + voice samples + a structured prompt, drafted at 480p, checked, then upscaled.
+   Part 2 starts from a close-up frame of part 1.
+
+His prompt template (images): header · REFERENCES (each image, its role, **what to ignore** in it) · subject block ·
+sheet layout · STYLE · FINISH · EXCLUSIONS. (Video): REFERENCES · CAMERA · ACTION as numbered, timed beats ·
+PERFORMANCE rules · DIALOGUE per beat with speaker + voice tag · STYLE · FINISH · MAINTAIN CONSISTENCY per character ·
+EXCLUSIONS. A robot speaks with **no mouth movement** ("voice from an internal speaker") — lip-sync avoided by design.
+
+From the filmmaking video's chapters: build the scene in Three.js; don't make detailed 3D blocks; build the foundation
+first; **don't generate 30 s shots**; **draft at 480p first**; **remake a scene from a new angle**. From the editing
+course: multiple angles, B-roll, motion graphics, VFX, **colour grading**, **sound design**.
+
+### What Chandra already does of it
+Draft-then-final (480p-class drafts are the free Wan size), short shots (5 s pieces), a scene built in Three.js with a
+recorded camera (takes), one voice per character (VoiceStudio `vaughn-one` / `overlord`), fixed style recipes
+(`looks/recipes.js`), cast forged from descriptions, start frames from a scene (Wan i2v), music (ACE-Step).
+
+### Adopt next, ranked by gain for cost
+1. **A series bible** (`series.json` per show): master STYLE and FINISH blocks, the cast with a sheet each, the plates,
+   the props, the voices. Every maker that paints or films for that show reads it and pastes the blocks unchanged — the
+   single biggest consistency gain in his method, and nothing in Chandra holds a show's look across jobs today.
+2. **Character sheets and location plates as made things**: `looks.sheet` (front / three-quarter / side on one plain
+   background, fixed seed and scale, from words or a photo with consent) and `looks.plate` (an empty set); stored on the
+   shelf as kinds, and used as **references** for film-from-take and motion. *Check:* the same character's face crop
+   across sheet views and across shots stays alike (an image-similarity number), and a plate has no people (the U²-Net
+   matte finds no subject).
+3. **The structured video prompt**: build Wan prompts from REFERENCES / CAMERA / ACTION beats with seconds /
+   PERFORMANCE / STYLE / FINISH / EXCLUSIONS instead of one sentence, including "what to ignore" for each reference.
+4. **Colour grade and sound design as finishing steps** for every film: one grade (a LUT from the series bible) applied
+   to all pieces so joins match; room tone, effects under the dialogue, a loudness target (flat films already meet
+   −14 LUFS; Wan clips have no sound at all today).
+5. **A remake from a new angle**: the same take re-filmed with the camera moved (the city is real 3-D, so this is a
+   second take, not a second generation guess) — his tip 5, which Chandra can do better than he can.
+6. **Speaking characters without lip-sync**: masks, helmets, robots and narrators by default; real lip-sync stays out of
+   scope until a free model is measured.
+
+Not adopted: paid generators and image credits (the paid-model rule), and copying his show, characters or prompts.
+
+### The library (built the same day, Vaughn: "export, download and a complete artifact library")
+Everything Chandra makes is now listed, downloadable and exportable: see CLAUDE.md "Artifact library".

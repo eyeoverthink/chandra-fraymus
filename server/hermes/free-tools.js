@@ -423,10 +423,12 @@ function firstHeading(file, fallback) { try { const m = readFileSync(file, 'utf8
 
 // media the engines wrote: images (data/media, plus GIFs from the video engine), video (data/video), audio (data/tts, and composed music in data/music)
 const MUSIC_DIR = join(DATA_DIR, 'music');
-const MEDIA_DIRS = { image: [join(DATA_DIR, 'media'), join(DATA_DIR, 'video')], video: [join(DATA_DIR, 'video')], audio: [join(DATA_DIR, 'tts'), MUSIC_DIR] };
+const MEDIA_DIRS = { image: [join(DATA_DIR, 'media'), join(DATA_DIR, 'video')], video: [join(DATA_DIR, 'video')], audio: [join(DATA_DIR, 'tts'), MUSIC_DIR], model: [join(DATA_DIR, 'media')] };
+export const CREATIONS_DIR = join(DATA_DIR, 'creations');
 // .svg: vector drawings from looks.vector (our own output, no scripts); served under a no-script policy all the same
-const MEDIA_EXT = { image: /\.(png|jpe?g|webp|gif|svg)$/i, video: /\.(mp4|webm|mov)$/i, audio: /\.(mp3|wav|ogg)$/i };
-const MEDIA_MIME = { '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg' };
+const MEDIA_EXT = { image: /\.(png|jpe?g|webp|gif|svg)$/i, video: /\.(mp4|webm|mov)$/i, audio: /\.(mp3|wav|ogg|flac)$/i, model: /\.glb$/i };
+const MEDIA_MIME = { '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.flac': 'audio/flac', '.glb': 'model/gltf-binary', '.pdf': 'application/pdf' };
+export const ARTIFACT_KINDS = ['site', 'wiki', 'client', 'report', 'draft', 'take', 'document', 'skill', 'image', 'video', 'audio', 'model'];
 const UNFILTERED_AUDIO_CAP = 2; // the narrator speaks every few minutes; unfiltered, audio would bury everything else
 const stamp = name => { const m = /^(\d{13})-/.exec(name); return m ? Number(m[1]) : 0; }; // engines name files <epoch ms>-<id>.<ext>
 const when = ms => new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
@@ -442,19 +444,44 @@ export function mediaFile(kind, id) {
   return null;
 }
 
-/** kinds: site (opens in the browser) · wiki | client | report | draft (read in the viewer) · image | video | audio (played in the viewer). */
-export function listArtifacts({ limit = 24, kind = null, q = '' } = {}) {
+// what a page under /sites is: a walkable city, a terrain world, a game, or another page (read once per change)
+const siteTypeCache = new Map();
+function siteType(dir) {
+  const f = join(dir, 'index.html'), m = mtime(f), hit = siteTypeCache.get(f);
+  if (hit && hit.m === m) return hit.t;
+  let t = 'page';
+  try { const html = readFileSync(f, 'utf8'); t = /ChandraCity\.mount/.test(html) ? 'city' : /ChandraTerrain\.mount/.test(html) ? 'world' : /ChandraPlatformer\.mount/.test(html) ? 'game' : 'page'; } catch (_) { /* unreadable: a page */ }
+  siteTypeCache.set(f, { m, t });
+  return t;
+}
+const SITE_TYPE_LABEL = { city: 'walkable city', world: 'walkable world', game: 'platform game', page: 'web page' };
+function dirBytes(dir) { let n = 0; for (const e of dirEntries(dir)) { const p = join(dir, e.name); n += e.isDirectory() ? dirBytes(p) : (() => { try { return statSync(p).size; } catch (_) { return 0; } })(); } return n; }
+
+/** kinds: site (city | world | game | page, opens in the browser) · wiki | client | report | draft | skill (read in the viewer) ·
+ * take (a camera take: path + its videos) · document (comic PDFs, uploaded files) · image | video | audio | model (shown in the viewer). */
+export function listArtifacts({ limit = 24, offset = 0, kind = null, q = '' } = {}) {
   const out = [];
   const port = SERVER_PORT;
-  for (const d of dirEntries(SITES_DIR)) if (d.isDirectory() && existsSync(join(SITES_DIR, d.name, 'index.html'))) out.push({ kind: 'site', id: d.name, title: firstHeading(join(SITES_DIR, d.name, 'index.html'), d.name), detail: `${dirEntries(join(SITES_DIR, d.name)).length} file(s)`, url: `http://127.0.0.1:${port}/sites/${d.name}/`, at: mtime(join(SITES_DIR, d.name, 'index.html')) });
+  for (const d of dirEntries(SITES_DIR)) if (d.isDirectory() && existsSync(join(SITES_DIR, d.name, 'index.html'))) out.push({ kind: 'site', id: d.name, siteType: siteType(join(SITES_DIR, d.name)), title: firstHeading(join(SITES_DIR, d.name, 'index.html'), d.name), detail: `${SITE_TYPE_LABEL[siteType(join(SITES_DIR, d.name))]} · ${dirEntries(join(SITES_DIR, d.name)).length} file(s)`, url: `http://127.0.0.1:${port}/sites/${d.name}/`, at: mtime(join(SITES_DIR, d.name, 'index.html')) });
   for (const d of dirEntries(WIKI_DIR)) if (d.isDirectory()) for (const f of dirEntries(join(WIKI_DIR, d.name))) if (f.isFile() && f.name.endsWith('.md')) out.push({ kind: 'wiki', id: `${d.name}/${f.name}`, title: firstHeading(join(WIKI_DIR, d.name, f.name), `${d.name} — ${f.name}`), detail: f.name, at: mtime(join(WIKI_DIR, d.name, f.name)) });
   for (const f of dirEntries(HAR_DIR)) if (f.isFile() && f.name.endsWith('.mjs')) out.push({ kind: 'client', id: f.name, title: `API client: ${f.name.replace(/\.mjs$/, '')}`, detail: 'ES module', at: mtime(join(HAR_DIR, f.name)) });
   for (const f of dirEntries(REA_DIR)) if (f.isFile() && f.name.endsWith('.md')) out.push({ kind: 'report', id: f.name, title: firstHeading(join(REA_DIR, f.name), `REA report ${f.name}`), detail: 'reverse-engineering report', at: mtime(join(REA_DIR, f.name)) });
-  try { for (const r of db.prepare(`SELECT id, preset, topic, status, created_at FROM fraymus_os_artifacts ORDER BY created_at DESC LIMIT 40`).all()) out.push({ kind: 'draft', id: r.id, title: r.topic, detail: `${String(r.preset).replace(/-/g, ' ')} · ${r.status}`, at: r.created_at }); } catch (e) { if (!/no such table/.test(e.message)) console.error('[hermes] draft artifacts:', e.message); }
-  const media = { image: mediaItems('image'), video: mediaItems('video'), audio: mediaItems('audio').sort((a, b) => b.at - a.at) };
+  try { for (const r of db.prepare(`SELECT id, preset, topic, status, created_at FROM fraymus_os_artifacts ORDER BY created_at DESC`).all()) out.push({ kind: 'draft', id: r.id, title: r.topic, detail: `${String(r.preset).replace(/-/g, ' ')} · ${r.status}`, at: r.created_at }); } catch (e) { if (!/no such table/.test(e.message)) console.error('[hermes] draft artifacts:', e.message); }
+  // camera takes (take-render.js): the path and its colour, clay and depth videos
+  for (const d of dirEntries(CREATIONS_DIR)) if (d.isDirectory() && /^take-[0-9a-f]{8}$/.test(d.name) && existsSync(join(CREATIONS_DIR, d.name, 'take.json'))) {
+    let secs = null; try { secs = JSON.parse(readFileSync(join(CREATIONS_DIR, d.name, 'take.json'), 'utf8')).durationS; } catch (_) { /* still listed */ }
+    const passes = ['color', 'clay', 'depth'].filter(p => existsSync(join(CREATIONS_DIR, d.name, `${p}.mp4`)));
+    out.push({ kind: 'take', id: d.name, title: `Camera take ${d.name.slice(5)}${secs ? ` · ${Number(secs).toFixed(1)} s` : ''}`, detail: passes.length ? `${passes.join(', ')} video` : 'path only', at: mtime(join(CREATIONS_DIR, d.name, 'take.json')) });
+  }
+  // documents: PDFs a maker wrote (comic books) and files people attached on the home screen that are not pictures or clips
+  for (const d of dirEntries(CREATIONS_DIR)) if (d.isDirectory()) for (const f of dirEntries(join(CREATIONS_DIR, d.name))) if (f.isFile() && /\.pdf$/i.test(f.name)) out.push({ kind: 'document', id: `creations/${d.name}/${f.name}`, title: `${f.name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ')} (PDF)`, detail: `made by ${d.name}`, at: mtime(join(CREATIONS_DIR, d.name, f.name)) });
+  try { for (const r of db.prepare(`SELECT id, name, kind, ext, bytes, created_at FROM fraymus_os_attachments WHERE shelf_file IS NULL ORDER BY created_at DESC`).all()) out.push({ kind: 'document', id: `upload/${r.id}`, title: r.name, detail: `uploaded ${r.kind || r.ext} · ${Math.max(1, Math.round((r.bytes || 0) / 1024))} KB`, at: r.created_at }); } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[hermes] upload artifacts:', e.message); }
+  // skills the forge made from verified code: callable tools, readable as code
+  try { for (const r of db.prepare(`SELECT id, name, description, status, file, created_at FROM forged_skills WHERE status IN ('active','retired') ORDER BY created_at DESC`).all()) if (r.file && existsSync(r.file)) out.push({ kind: 'skill', id: String(r.id), title: `skill.${r.name}`, detail: `${r.status} · ${clip(r.description || '', 80)}`, at: r.created_at }); } catch (e) { if (!/no such table/.test(e.message)) console.error('[hermes] skill artifacts:', e.message); }
+  const media = { image: mediaItems('image'), video: mediaItems('video'), audio: mediaItems('audio').sort((a, b) => b.at - a.at), model: mediaItems('model') };
   const counts = out.reduce((m, a) => (m[a.kind] = (m[a.kind] || 0) + 1, m), {});
   for (const k of Object.keys(media)) if (media[k].length) counts[k] = media[k].length;
-  const total = out.length + media.image.length + media.video.length + media.audio.length;
+  const total = out.length + media.image.length + media.video.length + media.audio.length + media.model.length;
   const needle = String(q || '').trim().toLowerCase().slice(0, 80);
   let pool;
   if (needle) {
@@ -462,24 +489,26 @@ export function listArtifacts({ limit = 24, kind = null, q = '' } = {}) {
     const byMeta = searchMediaFiles(needle);
     let spokenHits = new Set();
     try { const like = `%${needle.replace(/[\\%_]/g, m => `\\${m}`)}%`; spokenHits = new Set(db.prepare(`SELECT audio_url FROM narrations WHERE text LIKE ? ESCAPE '\\' AND audio_url IS NOT NULL ORDER BY created_at DESC LIMIT 500`).all(like).map(r => String(r.audio_url).replace(/^\/tts\//, ''))); } catch (e) { if (!/no such table/.test(e.message)) console.error('[hermes] narration search:', e.message); }
-    const all = [...out, ...media.image, ...media.video, ...media.audio];
+    const all = [...out, ...media.image, ...media.video, ...media.audio, ...media.model];
     pool = (kind ? all.filter(a => a.kind === kind) : all).filter(a => `${a.title} ${a.detail} ${a.id}`.toLowerCase().includes(needle) || byMeta.has(a.id) || spokenHits.has(a.id));
   } else {
     // music is made on purpose and kept in full; only the narrator's clips are capped
-    pool = kind ? (media[kind] || out.filter(a => a.kind === kind)) : [...out, ...media.image, ...media.video, ...media.audio.filter(a => a.music), ...media.audio.filter(a => !a.music).slice(0, UNFILTERED_AUDIO_CAP)];
+    pool = kind ? (media[kind] || out.filter(a => a.kind === kind)) : [...out, ...media.image, ...media.video, ...media.model, ...media.audio.filter(a => a.music), ...media.audio.filter(a => !a.music).slice(0, UNFILTERED_AUDIO_CAP)];
   }
   const matched = pool.length;
   // an engine attempt that failed can leave an empty file behind (edge-tts does): never show those.
   // Only the candidates for this page are stat-ed, not the whole folder.
   const playable = a => { if (!a.media) return true; const f = mediaFile(a.kind, a.id); try { return !!f && statSync(f.path).size > 0; } catch (_) { return false; } };
-  const artifacts = pool.sort((a, b) => b.at - a.at).slice(0, limit * 2 + 4).filter(playable).slice(0, limit);
+  const sorted = pool.sort((a, b) => b.at - a.at), start = Math.max(0, offset | 0);
+  const artifacts = sorted.slice(start, start + limit * 2 + 4).filter(playable).slice(0, limit);
   // what made each media file: the recorded prompt becomes the title, the operation goes in the detail line
   const made = mediaMetaFor(artifacts.filter(a => a.media).map(a => a.id));
   for (const a of artifacts) { const m = made.get(a.id); if (!m) continue; a.op = m.op; a.params = m.params; if (m.prompt) { a.prompt = m.prompt; a.title = clip(m.prompt, 110); } else a.title = `${a.kind[0].toUpperCase()}${a.kind.slice(1)} · ${m.op} · ${when(a.at)}`; a.detail = `${m.op} · ${a.detail}`; }
   // spoken lines get their text as the title (the narrator stores what each file says)
   const spoken = artifacts.filter(a => a.kind === 'audio');
   if (spoken.length) { try { const find = db.prepare(`SELECT text FROM narrations WHERE audio_url = ? LIMIT 1`); for (const a of spoken) { const row = find.get(`/tts/${a.id}`); if (row?.text) { a.title = clip(row.text, 110); a.detail = `narration · ${a.detail}`; } } } catch (e) { if (!/no such table/.test(e.message)) console.error('[hermes] narration titles:', e.message); } }
-  return { total, counts, matched, query: needle || null, artifacts };
+  for (const a of artifacts) a.download = `/api/library/download?kind=${a.kind}&id=${encodeURIComponent(a.id)}`;
+  return { total, counts, matched, offset: start, hasMore: start + limit < matched, query: needle || null, artifacts };
 }
 
 /** Text of one non-site artifact. Names are checked against a strict pattern; nothing outside data/ is readable. */
@@ -502,6 +531,8 @@ export function readArtifact(kind, id) {
   if (kind === 'wiki') { const [name, file] = String(id).split('/'); return safeName(name) && safeName(file) && file.endsWith('.md') ? read(join(WIKI_DIR, name, file), 'markdown') : null; }
   if (kind === 'client') return safeName(id) && String(id).endsWith('.mjs') ? read(join(HAR_DIR, id), 'code') : null;
   if (kind === 'report') return safeName(id) && String(id).endsWith('.md') ? read(join(REA_DIR, id), 'markdown') : null;
+  if (kind === 'skill') { try { const r = db.prepare(`SELECT name, description, file, examples FROM forged_skills WHERE id = ?`).get(String(id)); return r && r.file && existsSync(r.file) ? { kind, id, title: `skill.${r.name}`, format: 'code', text: `// ${r.description || ''}\n// examples: ${r.examples || '[]'}\n\n${readFileSync(r.file, 'utf8').slice(0, MAX)}` } : null; } catch (e) { if (/no such table/.test(e.message)) return null; throw e; } }
+  if (kind === 'take') { const f = /^take-[0-9a-f]{8}$/.test(String(id)) ? join(CREATIONS_DIR, String(id), 'take.json') : null; return f && existsSync(f) ? { kind, id, title: `Camera take ${String(id).slice(5)}`, format: 'code', text: readFileSync(f, 'utf8').slice(0, MAX), path: f } : null; }
   return null;
 }
 
@@ -511,7 +542,7 @@ export function installHermesRoutes(app, { express } = {}) {
   app.get('/api/hermes', route((req, res) => res.json(hermesStatus())));
   app.get('/api/hermes/skills', route((req, res) => res.json({ skills: HERMES_SKILLS })));
   app.get('/api/hermes/brief', route((req, res) => res.json(morningBrief())));
-  app.get('/api/hermes/artifacts', route((req, res) => res.json(listArtifacts({ q: typeof req.query.q === 'string' ? req.query.q : '', limit: Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 24)), kind: ['site', 'wiki', 'client', 'report', 'draft', 'image', 'video', 'audio'].includes(req.query.kind) ? req.query.kind : null }))));
+  app.get('/api/hermes/artifacts', route((req, res) => res.json(listArtifacts({ q: typeof req.query.q === 'string' ? req.query.q : '', limit: Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 24)), offset: Math.max(0, parseInt(req.query.offset, 10) || 0), kind: ARTIFACT_KINDS.includes(req.query.kind) ? req.query.kind : null }))));
   // media bytes go through /api so the dev proxy and the built client both reach them same-origin
   app.get('/api/hermes/artifacts/media', (req, res, next) => { try { const f = mediaFile(String(req.query.kind || ''), String(req.query.id || '')); if (!f) return res.status(404).json({ error: 'media not found' }); res.setHeader('Content-Type', f.mime); res.setHeader('X-Content-Type-Options', 'nosniff'); if (f.mime === 'image/svg+xml') res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox"); res.setHeader('Cache-Control', 'private, max-age=3600'); res.sendFile(f.path, err => { if (err && !res.headersSent) next(err); }); } catch (e) { next(e); } });
   app.get('/api/hermes/artifacts/read', route((req, res) => { const a = readArtifact(String(req.query.kind || ''), String(req.query.id || '')); return a ? res.json(a) : res.status(404).json({ error: 'artifact not found' }); }));

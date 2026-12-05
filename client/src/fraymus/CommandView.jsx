@@ -3,6 +3,7 @@ import Orb from './Orb.jsx';
 import MarkdownText from './MarkdownText.jsx';
 import BrainGraph from './BrainGraph.jsx';
 import { api, formatBytes } from './api.js';
+import LibraryPanel from './LibraryPanel.jsx';
 
 const FALLBACK_PROMPTS = [
   { id: 'health', label: 'System health', text: 'How is the system holding up?' },
@@ -15,7 +16,12 @@ const SHELF_KINDS = [
   { id: 'site', label: 'Sites' }, { id: 'wiki', label: 'Wikis' }, { id: 'draft', label: 'Drafts' },
   { id: 'report', label: 'Reports' }, { id: 'client', label: 'API clients' },
   { id: 'image', label: 'Images' }, { id: 'video', label: 'Video' }, { id: 'audio', label: 'Audio' },
+  { id: 'model', label: '3-D models' }, { id: 'take', label: 'Takes' }, { id: 'document', label: 'Documents' }, { id: 'skill', label: 'Skills' },
 ];
+// kinds with nothing to play or read here: the viewer shows what they are and how to take them away
+const FILE_KINDS = ['model', 'document'];
+const downloadHref = item => `/api/library/download?kind=${encodeURIComponent(item.kind)}&id=${encodeURIComponent(item.id)}`;
+const bundleHref = item => `/api/library/bundle?kind=${encodeURIComponent(item.kind)}&id=${encodeURIComponent(item.id)}`;
 const MEDIA_KINDS = ['image', 'video', 'audio'];
 // what the command bar takes; the server checks again (server/fraymus-os/attachments.js)
 const MAX_ATTACHMENTS = 8;
@@ -61,6 +67,7 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
   const [shelfQuery, setShelfQuery] = useState('');
   const [shelfSearch, setShelfSearch] = useState('');   // debounced copy of shelfQuery
   const [viewer, setViewer] = useState(null);
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const [pulse, setPulse] = useState(null);             // live process rates for the rings (/api/fraymus-os/pulse)
   const [poolModels, setPoolModels] = useState([]);     // every model the pool can reach, with its machines
   const [agentModel, setAgentModel] = useState(() => { try { return localStorage.getItem('fraymus.agentModel') || ''; } catch { return ''; } });   // '' = the pool decides
@@ -157,9 +164,10 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
 
   async function openArtifact(item) {
     if (item.kind === 'site') { window.open(item.url, '_blank', 'noopener'); return; }
-    if (MEDIA_KINDS.includes(item.kind)) { setViewer({ kind: item.kind, title: item.title, format: 'media', media: item.media, detail: item.detail, prompt: item.prompt, op: item.op, params: item.params, file: item.id }); return; }
+    if (MEDIA_KINDS.includes(item.kind)) { setViewer({ kind: item.kind, id: item.id, title: item.title, format: 'media', media: item.media, detail: item.detail, prompt: item.prompt, op: item.op, params: item.params, file: item.id }); return; }
+    if (FILE_KINDS.includes(item.kind)) { setViewer({ kind: item.kind, id: item.id, title: item.title, format: 'file', detail: item.detail, prompt: item.prompt, op: item.op, params: item.params }); return; }
     try {
-      setViewer(await api(`/api/hermes/artifacts/read?kind=${encodeURIComponent(item.kind)}&id=${encodeURIComponent(item.id)}`));
+      setViewer({ ...(await api(`/api/hermes/artifacts/read?kind=${encodeURIComponent(item.kind)}&id=${encodeURIComponent(item.id)}`)), kind: item.kind, id: item.id });
     } catch (error) {
       setBanner(`Could not open ${item.title}: ${error.message}`);
     }
@@ -572,6 +580,7 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
                 <b>Made here</b>
                 <span>{shelfSearch ? `${shelf.matched ?? 0} of ${shelf.total} match` : `${shelf.total} item${shelf.total === 1 ? '' : 's'}`}</span>
                 <input className="shelf-search" type="search" value={shelfQuery} onChange={event => setShelfQuery(event.target.value)} placeholder="Search what was made…" aria-label="Search artifacts" />
+                <button type="button" className="library-button" onClick={() => setLibraryOpen(true)} title="Everything made here: browse, download, export">Library</button>
                 {SHELF_KINDS.filter(k => shelf.counts?.[k.id]).map(k => (
                   <button type="button" key={k.id} className={shelfKind === k.id ? 'on' : ''} onClick={() => setShelfKind(shelfKind === k.id ? '' : k.id)}>{k.label} {shelf.counts[k.id]}</button>
                 ))}
@@ -621,6 +630,7 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
           <BrainGraph compact onOpen={() => onOpenSurface('brain')} />
         </aside>
       </div>
+      {libraryOpen && <LibraryPanel onClose={() => setLibraryOpen(false)} onOpen={item => { openArtifact(item); }} />}
       {viewer && (
         <div className="viewer-backdrop" onClick={() => setViewer(null)}>
           <div className="viewer" role="dialog" aria-label={viewer.title} onClick={event => event.stopPropagation()}>
@@ -629,12 +639,20 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
               <div>
                 {viewer.format !== 'media' && <button type="button" onClick={() => { navigator.clipboard?.writeText(viewer.text).then(() => setBanner('Copied.'), () => setBanner('Copy was blocked by the browser.')); }}>Copy</button>}
                 {viewer.format === 'media' && <a className="viewer-link" href={viewer.media} target="_blank" rel="noopener noreferrer">Open file</a>}
+                {viewer.id && <a className="viewer-link" href={downloadHref(viewer)} download>Download</a>}
+                {viewer.id && <a className="viewer-link" href={bundleHref(viewer)} download title="The file, how it was made, and the folder it was made in">Bundle</a>}
                 <button type="button" onClick={() => { setText(`About "${viewer.title}": `); setViewer(null); inputRef.current?.focus(); }}>Ask about it</button>
                 <button type="button" onClick={() => setViewer(null)}>Close</button>
               </div>
             </header>
             {viewer.path && <p className="muted">{viewer.path}</p>}
-            {viewer.format === 'media' ? (
+            {viewer.format === 'file' ? (
+              <div className="viewer-media">
+                <p>{viewer.kind === 'model' ? 'A 3-D model (.glb). Download it to open in Blender, a 3-D viewer or a game engine.' : 'A document. Download it to open it.'}</p>
+                {viewer.prompt && <p className="viewer-prompt"><b>Made from:</b> {viewer.prompt}</p>}
+                <p className="muted">{viewer.detail}</p>
+              </div>
+            ) : viewer.format === 'media' ? (
               <div className="viewer-media">
                 {viewer.kind === 'image' && <img src={viewer.media} alt={viewer.title} />}
                 {viewer.kind === 'video' && <video src={viewer.media} controls autoPlay playsInline />}
