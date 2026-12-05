@@ -15,6 +15,7 @@
  * shows up as a number on the result instead of only by eye.
  */
 import { readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { bleedGuard } from './looks/turnaround.js';
 import { extname, basename, dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
@@ -420,6 +421,8 @@ export function requireCast(ids) {
   return list.map(id => { const c = getCast(id); if (!c) throw Object.assign(new Error(`no cast entry "${id}"`), { status: 404 }); return c; });
 }
 /** The cast part of a prompt: every entry's description, word for word. */
-export const castPrompt = cast => (cast.length ? ` CAST: ${cast.map(c => (c.lora?.token ? `${castTrigger(c)}, ${c.description}` : c.description)).join(' | ')}.` : '');
+export const castPrompt = (cast, { weights = false } = {}) => (cast.length ? ` CAST: ${cast.map(c => { const d = c.lora?.token ? `${castTrigger(c)}, ${c.description}` : c.description; const g = weights ? bleedGuard(c.description) : null; return g?.emphasis.length ? `${d}, wearing ${g.emphasis.join(', ')}` : d; }).join(' | ')}.` : '');
+/** The colour-bleed negatives for these cast entries (SDXL): each garment kept off the other colour words in its description. */
+export const castNegative = cast => [...new Set((cast || []).flatMap(c => bleedGuard(c.description).negative))].join(', ');
 /** The picture an image-taking maker is given for a cast entry: its front view, else its source picture. */
 export const castReference = c => (c.views && c.views[0]) || c.picture || null;

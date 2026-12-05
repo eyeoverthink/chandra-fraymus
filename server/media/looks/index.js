@@ -20,7 +20,7 @@ import { parseGlb, normalize, renderMesh, pictureSampler, coverage } from './mes
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
-import { requireSeries, withSeries, matchPath, gradeToSeries, getSeries, getCast, requireCast, castPrompt, castReference, setCastViews, setCastLora, castTrigger, castLoraFields } from '../series.js';
+import { requireSeries, withSeries, matchPath, gradeToSeries, getSeries, getCast, requireCast, castPrompt, castNegative, castReference, setCastViews, setCastLora, castTrigger, castLoraFields } from '../series.js';
 
 /** The subject as checked Danbooru-style tags for the anime checkpoint, or null (then the sentence is used). */
 async function animeTags(subject) {
@@ -34,7 +34,7 @@ import { renderStillBatch } from '../studio.js';
 import { noteMedia, mediaMetaFor } from '../media-meta.js';
 import { addSoundPass, BEDS } from '../sound-pass.js';
 import { shotMessages, checkShots, withFraming, shotCount, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
-import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness } from './turnaround.js';
+import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness, bleedGuard } from './turnaround.js';
 import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
@@ -483,7 +483,7 @@ export function startGenerate({ prompt, look = null, count = 1, format = '16:9',
   if (!S && (!recipe || !RECIPES[recipe])) throw Object.assign(new Error(`name a look for the picture. Looks: ${RECIPE_NAMES.join(', ')}`), { status: 400 });
   const { subject, replaced } = cleanSubject(prompt);
   const rp = recipe && RECIPES[recipe] ? recipePrompt(recipe, subject) : { prompt: subject, negative: 'blurry, low quality, text, watermark', post: null };
-  const sp = withSeries(rp.prompt + castPrompt(C), rp.negative, S), p = sp.prompt, negative = sp.negative, post = rp.post;
+  const sp = withSeries(rp.prompt + castPrompt(C, { weights: true }), [rp.negative, castNegative(C)].filter(Boolean).join(', '), S), p = sp.prompt, negative = sp.negative, post = rp.post;
   const [width, height] = { '16:9': [1216, 704], '9:16': [704, 1216], '1:1': [1024, 1024] }[format] || [1216, 704];
   const n = Math.max(1, Math.min(4, Number(count) || 1));
   const alt = rp.checkpoint ? { checkpoint: rp.checkpoint, checkpointPrompt: rp.checkpointPrompt, checkpointNegative: rp.checkpointNegative, cfg: 5 } : {};
@@ -993,7 +993,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     const stills = saved?.stills ? [...saved.stills] : [];
     const todo = plan.shots.map((_, i) => i).filter(i => !stills[i] || redoSet.has(i + 1) || !existsSync(join(MEDIA_DIR, stills[i])));
     if (todo.length) {
-      const items = todo.map(i => { const rp = recipePrompt('photoreal', withFraming(plan.shots[i].picture)); const sp = withSeries(rp.prompt + castPrompt(C), rp.negative, S);
+      const items = todo.map(i => { const rp = recipePrompt('photoreal', withFraming(plan.shots[i].picture)); const sp = withSeries(rp.prompt + castPrompt(C, { weights: true }), [rp.negative, castNegative(C)].filter(Boolean).join(', '), S);
         return { prompt: sp.prompt, negative: sp.negative, width: sw, height: sh, steps: 28, seed: base + i + (redoSet.has(i + 1) ? 7919 * (1 + (saved?.redos || 0)) : 0), ...castLoraFields(C) }; });
       job.stage = `painting the storyboard (${todo.length} still${todo.length === 1 ? '' : 's'})`;
       const got = await paint(items, `storyboard: ${clip(what, 60)}`, job);
@@ -1064,6 +1064,49 @@ export function loraVerdict(withLora, without) {
     note: w > o ? 'the LoRA matched the description more often than the description alone' : w === o ? 'no difference in how often the outfit and colours matched (likeness of the face is not measured)' : 'the description alone matched more often: lower the strength or retrain' };
 }
 
+/**
+ * The same three new scenes on the same seeds, with the LoRA and with the description alone, both with the colour
+ * bleed guard (the first check had none: the skin's "olive" painted the coat olive in both arms, hiding any difference).
+ */
+async function compareLora(c, lora, job) {
+  const seed = Math.floor(Math.random() * 2 ** 31), base = c.kind === 'product' ? 'product photograph of' : 'photograph of';
+  const guard = bleedGuard(c.description), wearing = guard.emphasis.length ? ` wearing ${guard.emphasis.join(', ')},` : '';
+  const negative = ['different person, extra people, text, watermark', ...guard.negative].join(', ');
+  const arms = { without: LORA_SCENES.map((s, i) => ({ prompt: `${base} ${c.description},${wearing} ${s}`, negative, width: 832, height: 1216, steps: 28, seed: seed + i })),
+    with: LORA_SCENES.map((s, i) => ({ prompt: `${base} ${lora.token} ${String(c.answers?.presentation || 'person').toLowerCase()}, ${c.description},${wearing} ${s}`, negative, width: 832, height: 1216, steps: 28, seed: seed + i, lora: lora.name, lora_strength: lora.strength })) };
+  const painted = await paint([...arms.without, ...arms.with], `LoRA check for ${c.name}`, job);
+  const judged = [];
+  for (let i = 0; i < painted.length; i++) {
+    const pr = painted[i];
+    if (!pr.ok) { judged.push({ ok: false, problems: [pr.error || 'not painted'] }); continue; }
+    job.stage = `checking comparison picture ${i + 1} of ${painted.length}`;
+    const { seen, note } = await readView(readFileSync(pr.path));
+    const v = seen ? judgeView(seen, c.description, { kind: c.kind }) : { ok: false, problems: [note] };
+    judged.push({ ...v, file: basename(pr.path), loraMissing: pr.loraMissing });
+  }
+  const without = judged.slice(0, LORA_SCENES.length), withL = judged.slice(LORA_SCENES.length);
+  if (withL.some(x => x.loraMissing)) throw new Error('the painter did not find the LoRA file, so the comparison is not valid');
+  const verdict = loraVerdict(withL, without);
+  const sheet = join(MEDIA_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+  const okPaths = judged.filter(x => x.file).map(x => join(MEDIA_DIR, x.file));
+  if (okPaths.length) await composeSheet(okPaths, judged.filter(x => x.file).map((x, i) => `${i < without.length ? 'description only' : 'with LoRA'} · ${x.ok ? 'matches' : 'off'}`), sheet);
+  return { verdict, check: { ...verdict, seed, sheet: okPaths.length ? basename(sheet) : null, scenes: LORA_SCENES, without, with: withL } };
+}
+
+/** Compare a cast entry's existing LoRA again (no training): the same fair test, the entry updated with the result. */
+export function startCastLoraCheck({ cast, source = 'api' }) {
+  const c = getCast(cast);
+  if (!c) throw Object.assign(new Error(`no cast entry "${cast}"`), { status: 404 });
+  if (!c.lora?.token) throw Object.assign(new Error(`${c.name} has no trained LoRA`), { status: 400 });
+  const lora = { ...c.lora, name: c.lora.name || `chandra-cast-${c.lora.token}.safetensors` };
+  return enqueue('generate', `re-check ${c.name}'s LoRA`, async job => {
+    const cmp = await compareLora(c, lora, job);
+    const used = cmp.verdict.better || cmp.verdict.same;
+    setCastLora(c.id, used ? { ...lora, check: cmp.check, unusedBecause: undefined } : { ...lora, name: null, check: cmp.check, unusedBecause: cmp.verdict.note });
+    return { cast: c.id, token: lora.token, lora: lora.name, used, ...cmp.verdict, sheet: cmp.check.sheet };
+  });
+}
+
 export function startCastLora({ cast, steps = 1600, rank = 16, strength = 0.9, source = 'api' }) {
   const c = getCast(cast);
   if (!c) throw Object.assign(new Error(`no cast entry "${cast}"`), { status: 404 });
@@ -1094,28 +1137,10 @@ export function startCastLora({ cast, steps = 1600, rank = 16, strength = 0.9, s
     mkdirSync(join(DATA_DIR, 'loras'), { recursive: true });
     copyFileSync(made.path, join(DATA_DIR, 'loras', `${token}.safetensors`));
     const lora = { name: d.loraName, token, strength: Math.max(0.3, Math.min(1.2, Number(strength) || 0.9)), steps: d.steps, rank: d.rank, pictures: d.pictures, trainSeconds: d.trainSeconds, secondsPerStep: d.secondsPerStep, finalLoss: d.finalLoss, trainedOn: picked.worker.name, trainedAt: new Date().toISOString(), job: job.id };
-    // measured: the same three new scenes on the same seeds, with the LoRA and with the description alone
     job.stage = 'painting the comparison'; job.progress = 0.85;
-    const seed = Math.floor(Math.random() * 2 ** 31), base = c.kind === 'product' ? 'product photograph of' : 'photograph of';
-    const arms = { without: LORA_SCENES.map((s, i) => ({ prompt: `${base} ${c.description}, ${s}`, negative: 'different person, extra people, text, watermark', width: 832, height: 1216, steps: 28, seed: seed + i })),
-      with: LORA_SCENES.map((s, i) => ({ prompt: `${base} ${token} ${String(c.answers?.presentation || 'person').toLowerCase()}, ${c.description}, ${s}`, negative: 'different person, extra people, text, watermark', width: 832, height: 1216, steps: 28, seed: seed + i, lora: lora.name, lora_strength: lora.strength })) };
-    const painted = await paint([...arms.without, ...arms.with], `LoRA check for ${c.name}`, job);
-    const judged = [];
-    for (let i = 0; i < painted.length; i++) {
-      const pr = painted[i];
-      if (!pr.ok) { judged.push({ ok: false, problems: [pr.error || 'not painted'] }); continue; }
-      job.stage = `checking comparison picture ${i + 1} of ${painted.length}`;
-      const { seen, note } = await readView(readFileSync(pr.path));
-      const v = seen ? judgeView(seen, c.description, { kind: c.kind }) : { ok: false, problems: [note] };
-      judged.push({ ...v, file: basename(pr.path), loraMissing: pr.loraMissing });
-    }
-    const without = judged.slice(0, LORA_SCENES.length), withL = judged.slice(LORA_SCENES.length);
-    if (withL.some(x => x.loraMissing)) throw new Error('the painter did not find the new LoRA file, so the comparison is not valid');
-    const verdict = loraVerdict(withL, without);
-    const sheet = join(MEDIA_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}.png`);
-    const okPaths = judged.filter(x => x.file).map(x => join(MEDIA_DIR, x.file));
-    if (okPaths.length) await composeSheet(okPaths, judged.filter(x => x.file).map((x, i) => `${i < without.length ? 'description only' : 'with LoRA'} · ${x.ok ? 'matches' : 'off'}`), sheet);
-    lora.check = { ...verdict, seed, sheet: okPaths.length ? basename(sheet) : null, scenes: LORA_SCENES, without, with: withL };
+    const cmp = await compareLora(c, lora, job);
+    const verdict = cmp.verdict;
+    lora.check = cmp.check;
     writeFileSync(join(outDir, 'lora-check.json'), JSON.stringify(lora, null, 1));
     // kept on the entry either way; a LoRA that did worse is recorded but not used by the makers
     setCastLora(c.id, verdict.better || verdict.same ? lora : { ...lora, name: null, unusedBecause: verdict.note });
@@ -1210,6 +1235,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/from-take', route((req, res) => res.status(202).json(view(startFromTake(req.body || {})))));
   app.post('/api/looks/short-film', route((req, res) => res.status(202).json(view(startShortFilm(req.body || {})))));
   app.post('/api/looks/sound', route((req, res) => res.status(202).json(view(startSound(req.body || {})))));
+  app.post('/api/looks/cast-check', route((req, res) => res.status(202).json(view(startCastLoraCheck(req.body || {})))));
   app.post('/api/looks/cast-train', route((req, res) => res.status(202).json(view(startCastLora(req.body || {})))));
   app.post('/api/looks/cast-views', route((req, res) => res.status(202).json(view(startCastViews(req.body || {})))));
   app.post('/api/looks/vector', route((req, res) => res.status(202).json(view(startVector(req.body || {})))));

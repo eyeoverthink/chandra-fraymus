@@ -135,3 +135,11 @@ test('a pale coat is not a navy one, and the portrait with the most exact colour
   const pale = { ...base, clothing: [{ item: 'raincoat', colour: 'grey' }, { item: 'sweater', colour: 'grey' }] };
   assert.ok(colourExactness(base, MARA) > colourExactness(pale, MARA));
 });
+
+test('cast prompts for SDXL carry the bleed guard; Wan prompts stay plain', async () => {
+  const { castPrompt, castNegative } = await import('../server/media/series.js');
+  const c = { kind: 'character', answers: { presentation: 'woman' }, description: MARA };
+  assert.match(castPrompt([c], { weights: true }), /wearing \(navy raincoat:1\.3\)/);
+  assert.ok(!/:1\.3/.test(castPrompt([c])), 'no weighting syntax for Wan');
+  assert.match(castNegative([c]), /olive raincoat/);
+});
