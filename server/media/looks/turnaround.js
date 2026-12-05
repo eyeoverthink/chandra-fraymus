@@ -27,15 +27,16 @@ export function sheetPrompts(c) {
   // "turnaround sheet" alone pulls SDXL toward 3-D game-character renders (seen 2026-12-05): ask for photographs of a
   // real person, keep renders out, and say the hair on its own so it is not lost inside a long description
   const notRender = '3d render, cgi, cartoon, anime, illustration, video game character, doll, mannequin, plastic skin';
-  const negative = `different people, different outfits, mismatched clothes, overlapping figures, cropped, cut off, street, outdoors, city, text, labels, watermark, deformed hands, extra limbs, ${notRender}${avoidHeld}`;
+  // "photographs side by side" painted photo prints with borders and empty panels (third run): ONE continuous photograph
+  const negative = `different people, different outfits, mismatched clothes, overlapping figures, cropped, cut off, street, outdoors, city, text, labels, watermark, deformed hands, extra limbs, frames, borders, panels, split screen, collage, photo prints, grid lines, ${notRender}${avoidHeld}`;
   const hair = c.kind === 'character' ? describedHair(c.description) : null;
-  const hairNote = hair?.text ? ` The hair is ${hair.text.replace(/^hair /, '').replace(/ hair$/, '')} in every photograph.` : '';
+  const hairNote = hair?.text ? ` The hair is ${hair.text.replace(/^hair /, '').replace(/ hair$/, '')} every time.` : '';
   const body = c.kind === 'product'
     ? `product reference photographs, ${who} photographed four times side by side with clear gaps between them: front view, three-quarter view, side view, back view; identical colours and details in every view, ${BACKDROP}, realistic product photography`
-    : `four studio photographs side by side of ${who}, a real person, full body head to feet, standing straight, arms relaxed, clear gaps between the ${n}s, left to right: ${BODY_FACINGS.join(', ')}; the same face, hair and outfit in every photograph.${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 50mm lens`;
+    : `one wide studio photograph: ${who}, a real person, appears four times standing in a row on one seamless backdrop with wide empty space between them, full body head to feet, standing straight, arms relaxed, left to right: ${BODY_FACINGS.join(', ')}; the same face, hair and outfit every time.${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 35mm lens`;
   const head = c.kind === 'product'
     ? `close-up product reference photographs of ${who}, four close views side by side with clear gaps: front, three-quarter, side, top; ${BACKDROP}, realistic product photography`
-    : `four head-and-shoulders studio photographs side by side of ${who}, a real person, clear gaps between them, left to right: ${HEAD_FACINGS.join(', ')}; the same face and the same clothes at the shoulders.${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 85mm lens`;
+    : `one wide studio photograph: the head and shoulders of ${who}, a real person, shown four times in a row on one seamless backdrop with empty space between them, left to right: ${HEAD_FACINGS.join(', ')}; the same face and the same clothes at the shoulders every time.${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 85mm lens`;
   return [
     { role: 'body', prompt: body, negative, width: 1536, height: 640, steps: 30 },
     { role: 'head', prompt: head, negative, width: 1536, height: 512, steps: 30 },
@@ -48,7 +49,7 @@ export function sheetPrompts(c) {
  * to a figure when enough of its pixels differ from the backdrop. Runs of such columns, with small gaps closed, are
  * the figures. rgb: Uint8Array (3 or 4 channels). Returns [{x0, x1}] left to right.
  */
-export function splitFigures(rgb, w, h, { channels = 3, minShare = 0.05, diff = 38 } = {}) {
+export function splitFigures(rgb, w, h, { channels = 3, minShare = 0.05, diff = 38, flat = 9 } = {}) {
   const at = (x, y) => (y * w + x) * channels;
   const top = [], rows = Math.max(2, Math.round(h * 0.04));
   for (let y = 0; y < rows; y++) for (let x = 0; x < w; x += 3) { const i = at(x, y); top.push([rgb[i], rgb[i + 1], rgb[i + 2]]); }
@@ -56,9 +57,12 @@ export function splitFigures(rgb, w, h, { channels = 3, minShare = 0.05, diff = 
   const bg = [med(0), med(1), med(2)];
   const y0 = Math.round(h * 0.05), y1 = Math.round(h * 0.95), share = new Float64Array(w);
   for (let x = 0; x < w; x++) {
-    let n = 0;
-    for (let y = y0; y < y1; y += 2) { const i = at(x, y); if (Math.abs(rgb[i] - bg[0]) + Math.abs(rgb[i + 1] - bg[1]) + Math.abs(rgb[i + 2] - bg[2]) > diff) n++; }
-    share[x] = n / Math.ceil((y1 - y0) / 2);
+    let n = 0, sum = 0, cnt = 0;
+    const lum = [];
+    for (let y = y0; y < y1; y += 2) { const i = at(x, y); if (Math.abs(rgb[i] - bg[0]) + Math.abs(rgb[i + 1] - bg[1]) + Math.abs(rgb[i + 2] - bg[2]) > diff) n++; const l = (rgb[i] + rgb[i + 1] + rgb[i + 2]) / 3; lum.push(l); sum += l; cnt++; }
+    // a column that is one flat tone top to bottom is a border line, an empty panel or backdrop, never a person
+    const mean = sum / cnt; let mad = 0; for (const l of lum) mad += Math.abs(l - mean); mad /= cnt;
+    share[x] = mad < flat ? 0 : n / cnt;
   }
   const sm = new Float64Array(w), r = Math.max(1, Math.round(w * 0.004));
   for (let x = 0; x < w; x++) { let s = 0, c = 0; for (let k = -r; k <= r; k++) if (x + k >= 0 && x + k < w) { s += share[x + k]; c++; } sm[x] = s / c; }
@@ -100,7 +104,9 @@ const FAMILIES = {
   yellow: ['yellow', 'mustard', 'gold', 'golden', 'lemon', 'blonde', 'blond'],
 };
 // colours a camera and a small vision model genuinely mix up; a description in one is not contradicted by the other
-const NEAR = [['blue', 'black'], ['grey', 'black'], ['grey', 'white'], ['beige', 'white'], ['beige', 'brown'], ['grey', 'blue'], ['red', 'pink'], ['orange', 'brown'], ['yellow', 'beige'], ['green', 'grey'], ['purple', 'blue']];
+// green–grey is NOT a pair: an olive garment where grey was described is the drift this check exists for (2026-12-05);
+// black–brown is: dark brown hair reads as black under studio light
+const NEAR = [['blue', 'black'], ['grey', 'black'], ['grey', 'white'], ['beige', 'white'], ['beige', 'brown'], ['grey', 'blue'], ['red', 'pink'], ['orange', 'brown'], ['yellow', 'beige'], ['purple', 'blue'], ['black', 'brown']];
 const WORD2FAM = Object.entries(FAMILIES).flatMap(([f, ws]) => ws.map(w => [w, f])).sort((a, b) => b[0].length - a[0].length);
 
 /** The colour family a phrase names, or null. Longest name first ("army green" before "green"). "dark" alone is its own

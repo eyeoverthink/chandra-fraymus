@@ -57,10 +57,11 @@ test('facings are normalised and the prompts ask for one sheet of the same perso
   assert.equal(facingOf({ facing: 'front' }), 'front');
   assert.equal(facingOf(null), 'other');
   const [body, head] = sheetPrompts({ kind: 'character', description: MARA });
-  assert.match(body.prompt, /four studio photographs side by side/);
+  assert.match(body.prompt, /one wide studio photograph/);
+  assert.match(body.negative, /frames, borders, panels/, 'photo prints with borders are kept out');
   assert.match(body.prompt, /45 degrees/);
   assert.match(body.prompt, /navy raincoat/);
-  assert.match(body.prompt, /The hair is short black bob in every photograph/, 'the hair is said on its own');
+  assert.match(body.prompt, /The hair is short black bob every time/, 'the hair is said on its own');
   assert.match(body.negative, /3d render/, 'renders are kept out');
   assert.match(body.negative, /umbrella/, 'props she was not given are kept out');
   assert.ok(!/umbrella/.test(sheetPrompts({ kind: 'character', description: `${MARA}, holding an umbrella` })[0].negative));
