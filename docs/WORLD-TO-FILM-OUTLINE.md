@@ -225,3 +225,71 @@ Not adopted: paid generators and image credits (the paid-model rule), and copyin
 
 ### The library (built the same day, Vaughn: "export, download and a complete artifact library")
 Everything Chandra makes is now listed, downloadable and exportable: see CLAUDE.md "Artifact library".
+
+## 10. Four more Dan Kieft videos, read in full (transcripts, 2026-12-04)
+
+| Video | Length · views | What it is |
+|---|---|---|
+| *I Made A GTA 6 Trailer with Seedance 2.5 + Claude* | 16:11 · 92 K | a trailer with himself as the lead: music first, style trained from real trailers, video character sheets, location and prop sheets, a structured prompt skill, draft → revise → upscale, edit on the beat. Pinned cost: **10–12 K credits ≈ $500–600** for one trailer |
+| *Suno v6 + Seedance 2.5 is NUTS at Making AI Music Videos* | 23:36 · 239 K | a K-pop video: beat first, characters as actors with a backstory (face → outfit → sheet), two ways to build sets, a camera-angle and movement vocabulary, a 15-angle insert sequence, lip-sync on isolated vocal stems |
+| *Master AI Video Editing in 25 Minutes* | 26:38 · 184 K | an agent driving Premiere / Resolve: trim dead air from a transcript, editor notes as markers, generated B-cam and C-cam angles, B-roll at chosen lines, motion graphics, frame-marked VFX, a LUT grade, a generated sound-effects track laid back on the clean video |
+| *Create Cinematic AI Ads with Seedance 2.5* | 16:55 · 223 K | ads: concept first, a scroll-stopper in the first 5 s, comedy and trends, a lookbook turned into one style block, product sheets with label close-ups as the authority for text, timed prompts, an "ad multiplier" that swaps the product or the actor in a proven ad |
+
+### The method underneath all four (his own words, paraphrased)
+- **Do the thinking first; the generator is the expensive step.** "Lock in" style, characters, places and props before
+  any video is made; most of the spend in a trailer is video generation.
+- **Music decides the film**: theme, style, how many scenes, what the intro is. He makes the song first.
+- **Teach the model a style once, then reuse it**: reference trailers (or a lookbook of stills) analysed into
+  categories — scene types, camera language, lighting, colours, rendering, atmosphere, pacing — and saved as a template
+  every later prompt carries. His old work drifted between four colour styles inside one video; this is the fix.
+- **Assets in layers**: a face, then an outfit from references, then a sheet from the face close-up *and* the full body
+  (the close-up carries the face, the full body the clothes); **video character sheets** that also carry the voice,
+  the walk and the attitude; location sheets; prop/product sheets with front, back, side, close-ups and size.
+- **Text in a picture needs its own authority**: a close-up image of the label, named in the prompt as the source of
+  the exact wording, type and layout. Works on close shots, still fails from far away.
+- **One structured prompt shape** (a skill): goal · character references · shots · visual style · camera and
+  performance · audio · exclusions · maintain consistency; actions on a timeline; VFX events at marked **frame numbers**.
+- **Camera vocabulary**: angles — low, high, Dutch (rolled horizon), ground level, overhead, over-the-shoulder, side
+  profile; moves — zoom out, crash zoom, handheld, tracking, orbit. Mix angles between cuts but keep **a visual anchor**
+  where the eye rests, or the cut reads as noise. A "15 hard-cut angles in 15 seconds" prompt is a quick way to harvest
+  shots, then the editor picks.
+- **Draft cheap, read critically, then pay for quality**: he lists what he dislikes in the draft (opening shot, a prop,
+  dialogue, a zoom), feeds that back, regenerates, then upscales.
+- **Editing is where it stops looking like AI**: cut on the beat, a little blur and depth, camera shake and speed
+  ramps added in post, a colour grade, and **sound design** ("sound design is what sells your videos").
+- **Lip-sync**: give the audio as an MP4 with a black picture; use the isolated lead-vocal stem so mouths do not follow
+  ad-libs; put the stems back together in the edit.
+- **Reuse what works**: the ad multiplier swaps the product, flavour or actor in an ad that already performs.
+- **The human checks every prompt before money is spent**; agents that click through an editor are slow (14 min for a
+  trim) and run up costs.
+
+### Mapped onto Chandra — what exists, what to build
+| His step | Chandra today | Build |
+|---|---|---|
+| Music first, scenes from the song | ACE-Step songs with measured tempo and length (`music.js`); flat films cut to narration | **beat and section times** from the song (onsets, downbeats, loud/quiet sections) → a shot plan whose cuts land on beats; the editor cuts there |
+| Style trained from references | style recipes written by hand (`looks/recipes.js`) | **a style block from references**: frames from clips or stills Vaughn gives → a local vision model describes lighting, colour, lens, rendering, pacing in fixed categories → a block stored in the **series bible** (§9 item 1) and pasted into every prompt |
+| Character, location, prop sheets; product sheets with label close-ups | forged sprites, flat cast, Hunyuan3D models | `looks.sheet` (face → outfit → sheet from two references), `looks.plate`, `looks.product` (views + label close-up kept as the text authority); all shelf kinds, all references for films |
+| Video character sheets with voice | VoiceStudio voices per character | a cast entry = sheet + voice sample + a short "how they move" clip (a Wan motion clip of the sheet) |
+| Structured prompt, frame-marked events | one-sentence prompts | the prompt shape as a function every film maker calls; events at frame numbers from the take's timeline (a take already knows its frames) |
+| Camera vocabulary, Dutch angle, 15-angle inserts | takes record yaw/pitch only; one camera per take | **roll in takes** (Dutch angle), named angle presets for takes, and **B-cam / C-cam from one take**: the same instant re-rendered from offset cameras — real geometry, so it is exact where his are guessed |
+| Visual anchor across cuts | — | a check: the salient centre (U²-Net matte or brightest region) moves little across a cut |
+| Draft → critique → final | Wan at one size and 20 steps | a draft mode (fewer steps, smaller size, measured card seconds) and a final mode for the chosen one; the critique step is a person or the blind visual judge (§8 item 3) |
+| Edit on the beat, shake, ramps, grade | concat and cross-fades (`crossfadeJoin`), loudness for flat films | **an edit step**: cuts snapped to beats, ffmpeg camera shake and speed ramps, a **LUT grade** per series (ffmpeg `lut3d`), the same grade on every piece so joins match |
+| Sound design | 10 synthesised effects (`flat/audio.js`), ACE music | an SFX bed timed to on-screen events (car passes, doors, steps from the take's traffic and the edit's cuts), music under dialogue with ducking, a loudness target for every film |
+| Transcript-driven rough cut | STT (faster-whisper on fraymus-home) | for footage people upload: transcript → drop silences and retakes → an EDL / FCPXML timeline and markers for B-roll, so a person finishes it in Resolve or Premiere |
+| Lip-sync on stems | none; stems not produced | out of scope until a free lip-sync model is measured; separating stems needs a model download (ask first) |
+| Ad multiplier | `from_take` with an anchor; looks restyle | "multiply": re-film a kept take or film with another product sheet, cast member or style block, same camera and timing |
+| Inspiration library | Outlier Board with watched channels, world pollers | a **lookbook** kind in the library: saved stills and clips with a note, the source for style blocks |
+
+### Order to build (gain for cost)
+1. **Series bible + style block from references** — the foundation the rest read from.
+2. **Camera vocabulary in takes** (roll, angle presets) and **B-cam / C-cam renders of one take** — cheap, and better
+   than his because Chandra's set is real 3-D.
+3. **Music-first plan + edit on the beat + LUT grade + SFX bed** — the "stops looking like AI" step, all ffmpeg and
+   local audio, no download.
+4. **Sheets** (character from two references, plate, product with label authority) as shelf kinds and film references.
+5. **Draft / final modes** with card seconds measured, and the blind visual judge as the critique.
+6. **Rough cut for uploaded footage** (transcript → timeline file), for Vaughn's own recordings.
+
+Not adopted: paid generators, image credits and the MCP-driven paid editors; copying his trailers, ads, characters or
+prompts; franchise look-alikes (the GTA trailer is a fan piece — Chandra's recipes already refuse franchise names).
