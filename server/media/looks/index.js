@@ -16,7 +16,8 @@ import { randomUUID } from 'node:crypto';
 import { DATA_DIR } from '../../config.js';
 import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, CAMERA_MOVE_NAMES, shelfFile, saveUpload, coverPng, measureMotion, shelveClip, MOTION_MIN, containPng, turntableVideo,
   probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm, followScore, greyFrames, FOLLOW, run as runCmd, planPieces, overlapDrift, crossfadeJoin } from './convert.js';
-import { parseGlb, normalize, renderMesh, pictureSampler, coverage } from './mesh3d.js';
+import { parseGlb, normalize, renderMesh, pictureSampler, coverage, buildGlb } from './mesh3d.js';
+import { removeFloorSheet, bakeColors, simplify, silhouetteMatch, facingYaw, turned } from './model-prep.js';
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
@@ -994,8 +995,14 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     const [sw, sh] = STILL_SIZES[format];
     const stills = saved?.stills ? [...saved.stills] : [], castChecks = saved?.castChecks ? [...saved.castChecks] : [];
     const todo = plan.shots.map((_, i) => i).filter(i => !stills[i] || redoSet.has(i + 1) || !existsSync(join(MEDIA_DIR, stills[i])));
+    // a redone shot whose last film showed another face (filmed[i].face.verdict different or mixed): the still must show the person's own face,
+    // or the motion model invents one when they turn (Last Tram shot 3 asked for "her face in the reflection of the window")
+    const faceFirst = C.find(x => x.kind === 'character');
+    const needFaceMissing = [];
+    const needFace = new Set(todo.filter(i => redoSet.has(i + 1) && ['different', 'mixed'].includes(saved?.filmed?.[i]?.face?.verdict) && faceFirst && refsOf(faceFirst).length >= MIN_REFS));
     if (todo.length) {
-      const items = todo.map(i => { const rp = recipePrompt('photoreal', withFraming(plan.shots[i].picture)); const sp = withSeries(rp.prompt + castPrompt(C, { weights: true }), [rp.negative, castNegative(C)].filter(Boolean).join(', '), S);
+      const items = todo.map(i => { const pic = needFace.has(i) ? `medium shot of ${faceFirst.name} facing the camera, face clearly visible. ${plan.shots[i].picture}` : plan.shots[i].picture;
+        const rp = recipePrompt('photoreal', withFraming(pic)); const sp = withSeries(rp.prompt + castPrompt(C, { weights: true }), [rp.negative, castNegative(C), needFace.has(i) ? 'back turned, seen from behind, face hidden, face only in a reflection, close-up of feet, boots only, legs only, cropped head' : ''].filter(Boolean).join(', '), S);
         return { prompt: sp.prompt, negative: sp.negative, width: sw, height: sh, steps: 28, seed: base + i + (redoSet.has(i + 1) ? 7919 * (1 + (saved?.redos || 0)) : 0), ...castLoraFields(C) }; });
       job.stage = `painting the storyboard (${todo.length} still${todo.length === 1 ? '' : 's'})`;
       const got = await paint(items, `storyboard: ${clip(what, 60)}`, job);
@@ -1007,12 +1014,13 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
         // with face references (looks.cast_faces) the face is checked too: a still with a clearly different face is
         // repainted like a wrong coat; a face too small to judge is noted, never acted on
         const refs = faceReady().ready ? refsOf(person) : [], faceOf = new Map();
-        const castProblems = async file => {
+        const castProblems = async (file, mustShowFace = false) => {
           const { seen, note } = await readView(readFileSync(join(MEDIA_DIR, file)));
           const problems = seen ? judgeView(seen, person.description, { kind: 'character', role: 'head' }).problems.filter(pr => !/people in the panel/.test(pr)) : [note];
           if (refs.length >= MIN_REFS) {
             const v = faceVerdict((await faceFeatures([join(MEDIA_DIR, file)]).catch(e => [{ error: e.message }]))[0], refs);
             faceOf.set(file, v);
+            if (mustShowFace && v.verdict !== 'match' && v.verdict !== 'different') problems.push(`${person.name}'s face must be visible and recognisable in this still (${v.verdict.replace('_', ' ')}${v.score != null ? `, ${v.score}` : ''})`);
             if (v.verdict === 'different') problems.push(`a different face from ${person.name}'s (${v.score} against the reference close-ups)`);
           }
           return problems;
@@ -1020,15 +1028,21 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
         for (let k = 0; k < todo.length; k++) {
           const i = todo[k];
           job.stage = `checking shot ${i + 1}'s still against ${person.name}`;
-          let best = { file: stills[i], problems: await castProblems(stills[i]) };
-          for (let retry = 1; retry <= 2 && best.problems.length; retry++) {
+          if (k === 0) needFaceMissing.length = 0;
+          // the face first (match > uncertain > too small > none), then the picture's own problems; a reading the vision
+          // model failed to give is the checker's fault, not the picture's (it once tied a boots-only still with a good one)
+          const FACE_RANK = { match: 0, uncertain: 1, too_small: 2, different: 4, no_face: 3, no_references: 3 };
+          const rank = (file, problems) => (needFace.has(i) ? (FACE_RANK[faceOf.get(file)?.verdict] ?? 3) * 100 : 0) + problems.filter(pr => !/^no reading/.test(pr)).length;
+          let best = { file: stills[i], problems: await castProblems(stills[i], needFace.has(i)) }; best.rank = rank(best.file, best.problems);
+          for (let retry = 1; retry <= (needFace.has(i) ? 3 : 2) && best.rank > 0; retry++) {
             job.stage = `repainting shot ${i + 1} (${clip(best.problems[0], 60)})`;
             const [r] = await paint([{ ...items[k], seed: items[k].seed + 104729 * retry }], `storyboard shot ${i + 1}, try ${retry + 1}`, job);
             if (!r?.ok) break;
-            const problems = await castProblems(basename(r.path));
-            if (problems.length < best.problems.length) best = { file: basename(r.path), problems };
+            const problems = await castProblems(basename(r.path), needFace.has(i)), score = rank(basename(r.path), problems);
+            if (score < best.rank) best = { file: basename(r.path), problems, rank: score };
           }
           stills[i] = best.file; castChecks[i] = { shot: i + 1, ok: !best.problems.length, problems: best.problems, ...(faceOf.has(best.file) ? { face: faceOf.get(best.file) } : {}) };
+          if (needFace.has(i) && faceOf.get(best.file)?.verdict !== 'match') needFaceMissing.push({ shot: i + 1, still: best.file, face: faceOf.get(best.file)?.verdict || 'not read' });
         }
       }
     }
@@ -1036,6 +1050,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     await composeSheet(stills.map(s => join(MEDIA_DIR, s)), plan.shots.map((s, i) => `${i + 1} · ${s.seconds} s · ${clip(s.motion, 26)}`), sheet);
     noteMedia(basename(sheet), 'storyboard', [`${plan.title}: storyboard`, { shots: plan.shots.length, seconds: plan.seconds }], { source: 'looks' });
     writeFileSync(join(outDir, 'plan.json'), JSON.stringify({ request: what, format, series: S?.id || null, cast: C.map(c => c.id), seconds: secs, seed: base, plan, stills, castChecks, redos: (saved?.redos || 0) + (redoSet.size ? 1 : 0), tries }, null, 1));
+    if (needFaceMissing.length && !storyboardOnly) throw Object.assign(new Error(`not filmed: ${needFaceMissing.map(m => `shot ${m.shot}'s new still does not show ${faceFirst.name}'s face clearly enough to check (${m.face.replace('_', ' ')})`).join('; ')}, and filming it would give another face again. The storyboard is ${basename(sheet)}; change the shot's picture or continue with from: "${job.id}" and redo: [${needFaceMissing.map(m => m.shot).join(', ')}]`), { partial: { storyboard: basename(sheet), stills, castChecks } });
     if (storyboardOnly) return { id: job.id, title: plan.title, storyboard: basename(sheet), stills, castChecks, shots: plan.shots, replaced: plan.replaced, next: `look at the storyboard; continue with from: "${job.id}" (add redo: [shot numbers] to repaint some first)` };
     // motion: each still set moving on the worker's card
     const picked = await pickWorker('i2v');
@@ -1163,6 +1178,60 @@ export function startFaceCheck({ cast, file, source = 'api' }) {
     const res = await faceFeatures(frames.map(f => f.path));
     const verdicts = res.map((r, i) => ({ t: frames[i].t, ...faceVerdict(r, refs) }));
     return { cast: c.id, file: basename(path), ...summarise(verdicts), frames: verdicts.map(({ t, verdict, score, width }) => ({ t, verdict, score, width })) };
+  });
+}
+
+/**
+ * A 3-D model made usable elsewhere (model-prep.js): the floor sheet cut away, colour from its source picture baked into
+ * every vertex (projected from the angle the picture saw it, found by silhouette against a U²-Net matte), and light
+ * versions for games and worlds, each measured by silhouette against the full model. The original is kept.
+ */
+export function startModelPrep({ file, picture = null, targets = [50000, 20000], source = 'api' }) {
+  const modelPath = shelfFile(file);
+  if (!/\.glb$/i.test(modelPath)) throw Object.assign(new Error('give a 3-D model (.glb) from the shelf'), { status: 400 });
+  const from = picture || mediaMetaFor([basename(modelPath)]).get(basename(modelPath))?.params?.from || null;
+  const picPath = from ? shelfFile(from) : null;
+  const sizes = [...new Set((Array.isArray(targets) ? targets : [targets]).map(Number).filter(n => n >= 2000 && n <= 300000))].sort((a, b) => b - a).slice(0, 3);
+  return enqueue('convert', `game-ready model: ${basename(modelPath)}`, async job => {
+    const outDir = join(DATA_DIR, 'creations', job.id); mkdirSync(outDir, { recursive: true });
+    const raw = parseGlb(readFileSync(modelPath));
+    job.stage = 'cutting away the floor sheet';
+    const cut = removeFloorSheet({ positions: raw.positions, indices: raw.indices });
+    let mesh = cut.mesh, colour = { by: 'none', note: 'no source picture is recorded for this model, so it stays clay' };
+    if (picPath) {
+      job.stage = 'finding the angle the picture saw it from';
+      const pic = await sharp(await containPng(readFileSync(picPath), 768, {})).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+      const img = rgbImage(pic.info.width, pic.info.height, new Uint8ClampedArray(pic.data));
+      let figure = null, matteBy = 'backdrop colour';
+      const pw = await pickWorker('matte');
+      if (pw.worker) {
+        try {
+          const r = await runOnWorker(pw.worker, { id: `${job.id}-matte`, kind: 'matte', spec: {}, files: { 'image.png': await sharp(Buffer.from(pic.data), { raw: { width: pic.info.width, height: pic.info.height, channels: 3 } }).png().toBuffer() }, purpose: 'model colour matte' }, { outDir, timeoutMs: 300_000 });
+          const m = r.outputs.find(o => o.name === 'mask.png');
+          if (m) { figure = { mask: await sharp(readFileSync(m.path)).greyscale().resize(pic.info.width, pic.info.height, { fit: 'fill' }).extractChannel(0).raw().toBuffer(), w: pic.info.width, h: pic.info.height }; matteBy = `U^2-Net on ${pw.worker.name}`; }
+        } catch (e) { console.error('[looks] model matte:', e.message); }
+      }
+      const face = facingYaw(img, mesh, { figure });
+      const seen = { ...mesh, positions: turned(mesh.positions, face.yaw) };
+      mesh = { ...bakeColors(seen, pictureSampler(img, seen, figure ? { figureBox: face.box } : {}).sample), positions: mesh.positions };
+      colour = { by: 'picture', picture: basename(picPath), seenFrom: face.degrees, silhouette: face.iou, straightOn: face.straightIou, matte: matteBy };
+    }
+    const shelve = (m, label, extra) => {
+      const name = `${Date.now()}-${randomUUID().slice(0, 8)}.glb`;
+      writeFileSync(join(MEDIA_DIR, name), buildGlb(m.positions, m.indices, m.colors || null));
+      noteMedia(name, 'model-prep', [`${label}: ${basename(modelPath)}`, { from: basename(modelPath), triangles: m.indices.length / 3, colour: colour.by, ...extra }], { source: source === 'agent' ? 'agent' : 'looks' });
+      return name;
+    };
+    job.stage = 'saving the clean model';
+    const clean = shelve(mesh, 'clean model', { floorCut: cut.removedTriangles });
+    const light = [];
+    for (const target of sizes) {
+      job.stage = `making the ${Math.round(target / 1000)}k version`;
+      const s = simplify(mesh, target), match = silhouetteMatch(mesh, s.mesh);
+      light.push({ file: shelve(s.mesh, `${Math.round(target / 1000)}k model`, { target, silhouette: match }), triangles: s.mesh.indices.length / 3, silhouette: match, bytes: null });
+    }
+    writeFileSync(join(outDir, 'model-prep.json'), JSON.stringify({ model: basename(modelPath), floor: { cutTriangles: cut.removedTriangles, sheetShare: cut.sheetShare, pieces: cut.droppedPieces }, colour, clean, light }, null, 1));
+    return { model: basename(modelPath), triangles: raw.triangles, floor: { cutTriangles: cut.removedTriangles, sheetShare: cut.sheetShare }, colour, clean, cleanTriangles: mesh.indices.length / 3, light };
   });
 }
 
@@ -1356,6 +1425,10 @@ export function createLooksTools() {
       description: 'Edit a video clip from the shelf with plain words: cut the first or last seconds, keep or cut a part between two times, slow down or speed up (all or part, e.g. "slow the end down"), play backwards, loop, fade in or out, mute, crop to vertical 9:16 or square. Pass the person’s own words as edit. It cannot see what happens in the clip: an edit like "the part where she turns" needs times. Saves a new clip to the shelf; the original is kept. Returns a job id.',
       parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a video clip', { minLength: 3 }), edit: str(400, 'What to change, in the person’s words', { minLength: 3 }) }, required: ['file', 'edit'], additionalProperties: false },
       execute: async ({ args }) => started(startEditClip({ ...args, source: 'agent' }), `Editing ${args.file}`) },
+    { name: 'looks.model_prep', group: 'looks', risk: 'safe', ownsReply: true,
+      description: 'Make a 3-D model (.glb) from the shelf ready to use in games, worlds and other tools: cuts away the floor sheet a generated model often stands on, bakes the colours of the picture it was made from into the model, and saves light versions (about 50,000 and 20,000 triangles) beside the full one, each checked against the full model by silhouette. The original is kept. Returns a job id.',
+      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }), picture: str(160, 'Shelf file name of the picture it was made from (only if its record has none)') }, required: ['file'], additionalProperties: false },
+      execute: async ({ args }) => started(startModelPrep({ ...args, source: 'agent' }), `Making ${args.file} game-ready`) },
     { name: 'looks.cast_faces', group: 'looks', risk: 'safe', ownsReply: true,
       description: "Make face references for a cast character so Chandra can check it is the same person in pictures and films: paints six close-up portraits (with the character's LoRA if trained), keeps those whose faces agree, and stores their face fingerprints. Short films then repaint a storyboard still whose face is clearly someone else, and report shots where the face drifts in motion. Returns a job id.",
       parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id (series.cast_list)', { minLength: 3 }) }, required: ['cast'], additionalProperties: false },
@@ -1388,6 +1461,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/short-film', route((req, res) => res.status(202).json(view(startShortFilm(req.body || {})))));
   app.post('/api/looks/sound', route((req, res) => res.status(202).json(view(startSound(req.body || {})))));
   app.post('/api/looks/edit-clip', route((req, res) => res.status(202).json(view(startEditClip(req.body || {})))));
+  app.post('/api/looks/model-prep', route((req, res) => res.status(202).json(view(startModelPrep(req.body || {})))));
   app.post('/api/looks/cast-faces', route((req, res) => res.status(202).json(view(startCastFaces(req.body || {})))));
   app.post('/api/looks/face-check', route((req, res) => res.status(202).json(view(startFaceCheck(req.body || {})))));
   app.post('/api/looks/cast-check', route((req, res) => res.status(202).json(view(startCastLoraCheck(req.body || {})))));

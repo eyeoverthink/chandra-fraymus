@@ -31,10 +31,17 @@ export function parseGlb(ab) {
     for (let k = 0; k < acc.count; k++) for (let c = 0; c < per; c++) out[k * per + c] = new T(ab.slice(start + k * stride + c * T.BYTES_PER_ELEMENT, start + k * stride + (c + 1) * T.BYTES_PER_ELEMENT))[0];
     return out;
   };
-  const pos = [], idx = []; let base = 0;
+  const pos = [], idx = [], col = []; let base = 0, anyColor = false;
   for (const m of json.meshes || []) for (const p of m.primitives || []) {
     if (p.mode !== undefined && p.mode !== 4) continue;
     const v = read(p.attributes.POSITION), count = v.length / 3; pos.push(v);
+    // COLOR_0 baked by model-prep: normalised bytes or floats, RGB or RGBA → RGB floats 0–1
+    let c = null;
+    if (p.attributes.COLOR_0 !== undefined) {
+      const acc = json.accessors[p.attributes.COLOR_0], raw = read(p.attributes.COLOR_0), per = PER[acc.type], k = acc.componentType === 5121 ? 255 : acc.componentType === 5123 ? 65535 : 1;
+      c = new Float32Array(count * 3); for (let q = 0; q < count; q++) for (let ch = 0; ch < 3; ch++) c[q * 3 + ch] = raw[q * per + ch] / k; anyColor = true;
+    }
+    col.push(c || new Float32Array(count * 3).fill(0.8));
     const ix = p.indices !== undefined ? read(p.indices) : Uint32Array.from({ length: count }, (_, k) => k);
     const u = new Uint32Array(ix.length); for (let k = 0; k < ix.length; k++) u[k] = ix[k] + base; idx.push(u);
     base += count;
@@ -47,20 +54,21 @@ export function parseGlb(ab) {
   for (let k = 0; k < positions.length; k += 3) for (let c = 0; c < 3; c++) { lo[c] = Math.min(lo[c], positions[k + c]); hi[c] = Math.max(hi[c], positions[k + c]); }
   const mid = lo.map((l, c) => (l + hi[c]) / 2), s = 2 / Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 1e-6);
   for (let k = 0; k < positions.length; k += 3) for (let c = 0; c < 3; c++) positions[k + c] = (positions[k + c] - mid[c]) * s;
-  return { positions, indices, triangles: indices.length / 3 };
+  const colors = anyColor ? new Float32Array(base * 3) : null; if (colors) { o = 0; for (const c of col) { colors.set(c, o); o += c.length; } }
+  return { positions, indices, colors, triangles: indices.length / 3 };
 }
 
 const VS = `#version 300 es
-in vec3 p; uniform mat4 mvp; uniform mat4 mv; out vec3 vp;
-void main() { vp = (mv * vec4(p, 1.0)).xyz; gl_Position = mvp * vec4(p, 1.0); }`;
+in vec3 p; in vec3 c; uniform mat4 mvp; uniform mat4 mv; out vec3 vp; out vec3 vc;
+void main() { vp = (mv * vec4(p, 1.0)).xyz; vc = c; gl_Position = mvp * vec4(p, 1.0); }`;
 const FS = `#version 300 es
-precision highp float; in vec3 vp; out vec4 o;
+precision highp float; in vec3 vp; in vec3 vc; out vec4 o;
 void main() {
   vec3 n = normalize(cross(dFdx(vp), dFdy(vp)));
   if (n.z < 0.0) n = -n;                                   // both sides lit alike: the mesh keeps no single winding
   vec3 key = normalize(vec3(-0.5, 0.7, 0.6)), fill = normalize(vec3(0.6, -0.2, 0.5));
-  float l = 0.22 + 0.68 * max(dot(n, key), 0.0) + 0.25 * max(dot(n, fill), 0.0) + 0.2 * pow(1.0 - n.z, 3.0);
-  o = vec4(vec3(0.78, 0.8, 0.86) * l, 1.0);
+  float l = 0.3 + 0.62 * max(dot(n, key), 0.0) + 0.22 * max(dot(n, fill), 0.0);
+  o = vec4(min(vc * l + 0.18 * pow(1.0 - n.z, 3.0), 1.0), 1.0);
 }`;
 
 function mat(yaw, pitch, dist, aspect) {
@@ -100,10 +108,12 @@ export default function ModelViewer({ src }) {
         gl.useProgram(prog);
         const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, mesh.positions, gl.STATIC_DRAW);
         const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+        const cb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, cb); gl.bufferData(gl.ARRAY_BUFFER, mesh.colors || new Float32Array(mesh.positions.length).fill(0.8), gl.STATIC_DRAW);
+        const cl = gl.getAttribLocation(prog, 'c'); gl.enableVertexAttribArray(cl); gl.vertexAttribPointer(cl, 3, gl.FLOAT, false, 0, 0);
         const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
         const uMvp = gl.getUniformLocation(prog, 'mvp'), uMv = gl.getUniformLocation(prog, 'mv');
         gl.enable(gl.DEPTH_TEST);
-        setState({ status: 'ready', note: `${mesh.triangles.toLocaleString()} triangles · drag to turn, scroll to zoom, double-click to reset` });
+        setState({ status: 'ready', note: `${mesh.triangles.toLocaleString()} triangles${mesh.colors ? ', coloured' : ''} · drag to turn, scroll to zoom, double-click to reset` });
         const frame = () => {
           if (stop) return;
           const w = cv.clientWidth, h = cv.clientHeight, dpr = Math.min(2, window.devicePixelRatio || 1);

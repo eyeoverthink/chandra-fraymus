@@ -51,17 +51,20 @@ export function parseGlb(buf) {
 }
 
 /** positions (Float32Array xyz) + indices (Uint32Array) → a minimal .glb buffer (one mesh, one primitive). */
-export function buildGlb(positions, indices) {
+export function buildGlb(positions, indices, colors = null) {
   const pb = Buffer.from(positions.buffer, positions.byteOffset, positions.byteLength), ib = Buffer.from(indices.buffer, indices.byteOffset, indices.byteLength);
+  const cb = colors ? Buffer.from(colors.buffer, colors.byteOffset, colors.byteLength) : null;   // RGBA bytes, 4-aligned
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < positions.length; i += 3) for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], positions[i + k]); max[k] = Math.max(max[k], positions[i + k]); }
   const json = { asset: { version: '2.0', generator: 'chandra mesh3d' }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }],
-    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, mode: 4 }] }],
-    buffers: [{ byteLength: pb.length + ib.length }],
-    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: pb.length }, { buffer: 0, byteOffset: pb.length, byteLength: ib.length }],
-    accessors: [{ bufferView: 0, componentType: 5126, count: positions.length / 3, type: 'VEC3', min, max }, { bufferView: 1, componentType: 5125, count: indices.length, type: 'SCALAR' }] };
+    meshes: [{ primitives: [{ attributes: { POSITION: 0, ...(cb ? { COLOR_0: 2 } : {}) }, indices: 1, mode: 4 }] }],
+    buffers: [{ byteLength: pb.length + ib.length + (cb ? cb.length : 0) }],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: pb.length }, { buffer: 0, byteOffset: pb.length, byteLength: ib.length },
+      ...(cb ? [{ buffer: 0, byteOffset: pb.length + ib.length, byteLength: cb.length }] : [])],
+    accessors: [{ bufferView: 0, componentType: 5126, count: positions.length / 3, type: 'VEC3', min, max }, { bufferView: 1, componentType: 5125, count: indices.length, type: 'SCALAR' },
+      ...(cb ? [{ bufferView: 2, componentType: 5121, normalized: true, count: positions.length / 3, type: 'VEC4' }] : [])] };
   const pad = (b, fill) => (b.length % 4 ? Buffer.concat([b, Buffer.alloc(4 - (b.length % 4), fill)]) : b);
-  const jb = pad(Buffer.from(JSON.stringify(json)), 0x20), bb = pad(Buffer.concat([pb, ib]), 0);
+  const jb = pad(Buffer.from(JSON.stringify(json)), 0x20), bb = pad(Buffer.concat(cb ? [pb, ib, cb] : [pb, ib]), 0);
   const head = Buffer.alloc(12); head.writeUInt32LE(GLB_MAGIC, 0); head.writeUInt32LE(2, 4); head.writeUInt32LE(12 + 8 + jb.length + 8 + bb.length, 8);
   const ch = (type, body) => { const h = Buffer.alloc(8); h.writeUInt32LE(body.length, 0); h.writeUInt32LE(type, 4); return Buffer.concat([h, body]); };
   return Buffer.concat([head, ch(CHUNK_JSON, jb), ch(CHUNK_BIN, bb)]);
@@ -114,6 +117,7 @@ export function renderMesh(mesh, { w = 960, h = 540, yaw = 0, pitch = -0.18, zoo
     let n = norm(cross(sub(B, A), sub(C, A)));
     if (n[2] < 0) n = [-n[0], -n[1], -n[2]];                                         // two-sided: generated meshes do not keep one winding
     let base = CLAY;
+    if (mesh.colors && !sample) { const C = mesh.colors, ia = ix[t] * 4, ib = ix[t + 1] * 4, ic = ix[t + 2] * 4; base = [(C[ia] + C[ib] + C[ic]) / 3, (C[ia + 1] + C[ib + 1] + C[ic + 1]) / 3, (C[ia + 2] + C[ib + 2] + C[ic + 2]) / 3]; }   // baked into the model
     if (sample) base = sample((p[a] + p[b] + p[c]) / 3, (p[a + 1] + p[b + 1] + p[c + 1]) / 3, (p[a + 2] + p[b + 2] + p[c + 2]) / 3);   // colour from the source picture, seen from the front
     const lam = Math.max(0, n[0] * key[0] + n[1] * key[1] + n[2] * key[2]), lf = Math.max(0, n[0] * fill[0] + n[1] * fill[1] + n[2] * fill[2]);
     const facing = n[0] * view[0] + n[1] * view[1] + n[2] * view[2], rim = Math.pow(1 - Math.abs(facing), 3) * 0.35;
@@ -143,7 +147,7 @@ export function renderMesh(mesh, { w = 960, h = 540, yaw = 0, pitch = -0.18, zoo
  * figure's bounding box in that picture (everything not close to the background colour). `mirror` flips x for a
  * model whose front faces −z. Points outside the figure take the nearest edge pixel.
  */
-export function pictureSampler(img, mesh, { background = 'auto', tolerance = 40, share = 0.04, mirror = false } = {}) {
+export function pictureSampler(img, mesh, { background = 'auto', tolerance = 40, share = 0.04, mirror = false, figureBox = null } = {}) {
   // 'auto': the picture's own background, read from its four corners (a painted "white" studio is often light grey)
   if (background === 'auto') {
     const k = Math.max(2, Math.round(Math.min(img.w, img.h) * 0.04)), acc = [0, 0, 0]; let n = 0;
@@ -160,6 +164,8 @@ export function pictureSampler(img, mesh, { background = 'auto', tolerance = 40,
   const first = (a, lim) => { for (let i = 0; i < a.length; i++) if (a[i] > lim) return i; return -1; }, last = (a, lim) => { for (let i = a.length - 1; i >= 0; i--) if (a[i] > lim) return i; return -1; };
   let x0 = first(cols, img.h * share), x1 = last(cols, img.h * share), y0 = first(rows, img.w * share), y1 = last(rows, img.w * share);
   if (x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0) { x0 = 0; x1 = img.w - 1; y0 = 0; y1 = img.h - 1; }
+  // a box from a matte (model-prep): a white figure on a light studio is found by its outline, not its colour
+  if (figureBox) ({ x0, x1, y0, y1 } = figureBox);
   const p = mesh.positions; let mnx = Infinity, mxx = -Infinity, mny = Infinity, mxy = -Infinity;
   for (let i = 0; i < p.length; i += 3) { mnx = Math.min(mnx, p[i]); mxx = Math.max(mxx, p[i]); mny = Math.min(mny, p[i + 1]); mxy = Math.max(mxy, p[i + 1]); }
   const box = { x0, x1, y0, y1 };
