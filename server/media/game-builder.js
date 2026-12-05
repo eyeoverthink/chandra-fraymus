@@ -285,7 +285,10 @@ async function runGame(id, { request, file, plate, model = null }) {
     writeFileSync(join(dir, 'index.html'), gamePage(spec), 'utf8');
     const url = `http://127.0.0.1:${PORT}/sites/${slug}/`;
     setG(id, { stage: 'opening it in a browser' });
-    const seen = await verifyPage(url, { motionExpected: true });
+    // a platform game stands still until it is played (only its coins bob): the play check below — run 3 tiles, jump
+    // and land — is the proof that it moves. Asking the idle screen to move failed a good game whose first screen held
+    // few coins (0.19 % changed) and passed others only because more coins happened to be in view.
+    const seen = await verifyPage(url, { motionExpected: false });
     setG(id, { stage: 'playing it' });
     const play = seen.ok ? await playCheck(url) : null;
     const check = { inBrowser: seen.ok, problems: [...seen.problems, ...(play?.problems || [])], movedOnItsOwn: seen.moved, play, winnable: { reachedColumn: win.maxCol, of: W, standingCells: win.count } };
