@@ -20,6 +20,7 @@ import { parseGlb, normalize, renderMesh, pictureSampler, coverage } from './mes
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
+import { requireSeries, withSeries, matchPath } from '../series.js';
 
 /** The subject as checked Danbooru-style tags for the anime checkpoint, or null (then the sentence is used). */
 async function animeTags(subject) {
@@ -105,7 +106,8 @@ const capped = source => AGENT_MOTION_PER_DAY > 0 && source === 'agent' && reque
  * with none free the job fails and says why. A clip that barely moves is not put on the shelf (it cost minutes of
  * GPU time and shows a still). A look, if asked, is applied to the moving clip afterwards.
  */
-export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format = '16:9', look = null, steps, seed, consent = false, realFace = false, source = 'api' }) {
+export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format = '16:9', look = null, steps, seed, series = null, consent = false, realFace = false, source = 'api' }) {
+  const S = requireSeries(series);
   const what = String(prompt || '').trim();
   if (what.length < 3) throw Object.assign(new Error('say what should move in the picture (prompt)'), { status: 400 });
   if (look && !LOOKS[look]) throw Object.assign(new Error(`unknown look: ${look}`), { status: 400 });
@@ -125,7 +127,7 @@ export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format
     job.stage = `${picked.worker.name}: sending the picture`;
     const start = await coverPng(readFileSync(path), w, h, { realFace, consent });
     const outDir = join(DATA_DIR, 'creations', job.id);
-    const asked = motionPrompts(what);
+    const mp = motionPrompts(what), asked = { ...mp, ...withSeries(mp.prompt, mp.negative, S) };
     const r = await runOnWorker(picked.worker, { id: `${job.id}-i2v`, kind: 'i2v', spec: { prompt: asked.prompt, negative: asked.negative, seconds: secs, width: w, height: h, ...(steps ? { steps: Number(steps) } : {}), ...(Number.isInteger(seed) ? { seed } : {}) }, files: { 'start.png': start }, purpose: `motion: ${clip(what, 120)}` },
       { outDir, onProgress: (s, p) => { job.stage = `${picked.worker.name}: ${s}`; job.progress = Math.min(0.9, Number(p) || 0); }, timeoutMs: 2_400_000 });
     const out = r.outputs.find(o => o.name === 'clip.mp4');
@@ -138,7 +140,8 @@ export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format
     const made = shelveClip(readFileSync(out.path), { op: 'motion', note: what, params, source: source === 'agent' ? 'agent' : 'looks' });
     let styled = null;
     if (look) { job.stage = `finishing in ${LOOKS[look].label}`; styled = await convertVideo(join(DATA_DIR, 'video', made), { look, source: 'looks', note: `${LOOKS[look].label}: ${what}` }); }
-    return { file: styled?.file || made, motion: made, styled: styled?.file || null, look, seconds: +(detail.frames / 24).toFixed(2), frames: detail.frames, size: [w, h], seed: detail.seed, steps: detail.steps,
+    const styleMatch = S ? await matchPath(S, join(DATA_DIR, 'video', styled?.file || made)).catch(e => ({ error: e.message })) : null;
+    return { file: styled?.file || made, motion: made, styled: styled?.file || null, look, series: S?.id || null, styleMatch, seconds: +(detail.frames / 24).toFixed(2), frames: detail.frames, size: [w, h], seed: detail.seed, steps: detail.steps,
       generateSeconds: detail.generateSeconds, workerSeconds: r.seconds, paintedOn: picked.worker.name, movement: motion, camera: asked.camera, unloaded: detail.unloaded || [] };
   });
 }
@@ -461,35 +464,41 @@ async function layersWork(job, path, { pt = null, context = '', plate = 'paint',
 }
 
 /** Generate new pictures in a look: subject cleaned of franchise characters, recipe prompt, paint, finish with the look's filter. */
-export function startGenerate({ prompt, look = null, count = 1, format = '16:9', seed = null, source = 'api' }) {
-  const recipe = look && RECIPES[look] ? look : recipeFor(prompt) || look;
-  if (!recipe || !RECIPES[recipe]) throw Object.assign(new Error(`name a look for the picture. Looks: ${RECIPE_NAMES.join(', ')}`), { status: 400 });
+export function startGenerate({ prompt, look = null, count = 1, format = '16:9', seed = null, series = null, source = 'api' }) {
+  const S = requireSeries(series);
+  const recipe = look && RECIPES[look] ? look : recipeFor(prompt) || (S?.look && RECIPES[S.look] ? S.look : null) || look;
+  // a series without a recipe paints in its own style alone; otherwise a look is needed
+  if (!S && (!recipe || !RECIPES[recipe])) throw Object.assign(new Error(`name a look for the picture. Looks: ${RECIPE_NAMES.join(', ')}`), { status: 400 });
   const { subject, replaced } = cleanSubject(prompt);
-  const rp = recipePrompt(recipe, subject), { prompt: p, negative, post } = rp;
+  const rp = recipe && RECIPES[recipe] ? recipePrompt(recipe, subject) : { prompt: subject, negative: 'blurry, low quality, text, watermark', post: null };
+  const sp = withSeries(rp.prompt, rp.negative, S), p = sp.prompt, negative = sp.negative, post = rp.post;
   const [width, height] = { '16:9': [1216, 704], '9:16': [704, 1216], '1:1': [1024, 1024] }[format] || [1216, 704];
   const n = Math.max(1, Math.min(4, Number(count) || 1));
   const alt = rp.checkpoint ? { checkpoint: rp.checkpoint, checkpointPrompt: rp.checkpointPrompt, checkpointNegative: rp.checkpointNegative, cfg: 5 } : {};
   // a given seed makes the first picture repeatable (the rest follow it), for comparing a change on the same noise
   const items = Array.from({ length: n }, (_, i) => ({ prompt: p, negative, width, height, steps: 26, seed: Number.isInteger(seed) ? seed + i : Math.floor(Math.random() * 2 ** 31), ...alt }));
-  if (RECIPES[recipe].panels) return startPanels({ recipe, subject, replaced, seed, source });
-  const job = enqueue('generate', `${n} × ${RECIPES[recipe].label}: ${clip(subject, 80)}`, async j => {
+  if (recipe && RECIPES[recipe]?.panels) return startPanels({ recipe, subject, replaced, seed, source });
+  const label = recipe && RECIPES[recipe] ? RECIPES[recipe].label : `${S.name} style`;
+  const job = enqueue('generate', `${n} × ${label}: ${clip(subject, 80)}`, async j => {
     let tagged = null;
     if (rp.checkpoint) {
       j.stage = 'writing the anime tags';
       tagged = await animeTags(subject);
       if (tagged) for (const it of items) { it.checkpointPrompt = taggedPrompt(recipe, tagged); it.checkpointNegative = taggedNegative(recipe, tagged); }
     }
-    const painted = await paint(items, `${RECIPES[recipe].label} pictures`, j);
+    const painted = await paint(items, `${label} pictures`, j);
     const out = [];
     for (const r of painted) {
       if (!r.ok) { out.push({ ok: false, error: r.error }); continue; }
       const finish = r.checkpoint && r.checkpoint === rp.checkpoint ? rp.postWithCheckpoint : post;
       if (!finish) { out.push({ ok: true, file: basename(r.path), paintedOn: r.paintedOn, checkpoint: r.checkpoint }); continue; }
       j.stage = `finishing in ${LOOKS[finish].label}`;
-      const f = await convertImage(readFileSync(r.path), { look: finish, source: 'looks', note: `${RECIPES[recipe].label}: ${subject}` });
+      const f = await convertImage(readFileSync(r.path), { look: finish, source: 'looks', note: `${label}: ${subject}` });
       out.push({ ok: true, file: f.file, painted: basename(r.path), paintedOn: r.paintedOn, checkpoint: r.checkpoint });
     }
-    return { recipe, label: RECIPES[recipe].label, subject, prompt: p, tags: tagged, replacedCharacters: replaced, pictures: out };
+    // with a series, every picture is measured against its look (palette, key, saturation, warmth)
+    if (S) for (const o of out) if (o.ok) { try { o.styleMatch = await matchPath(S, join(MEDIA_DIR, o.file)); } catch (e) { o.styleMatch = { error: e.message }; } }
+    return { recipe, label, series: S?.id || null, subject, prompt: p, tags: tagged, replacedCharacters: replaced, pictures: out };
   });
   job.notice = replaced.length ? `Franchise characters are not drawn: ${replaced.join(', ')} became an original character in this look.` : null;
   return job;
@@ -605,7 +614,8 @@ export function takeFolder(take) {
  * (121 frames at 24 fps); `start` picks where in the take. The result is measured twice before it goes on the shelf:
  * it must move (MOTION_MIN) and it must follow the take (followScore against the depth video it was given).
  */
-export function startFromTake({ take, prompt, anchor = null, start = 0, seconds = 5, format = '16:9', steps, seed, look = null, source = 'api' }) {
+export function startFromTake({ take, prompt, anchor = null, start = 0, seconds = 5, format = '16:9', steps, seed, look = null, series = null, source = 'api' }) {
+  const S = requireSeries(series);
   const what = String(prompt || '').trim();
   if (what.length < 3) throw Object.assign(new Error('say what the film should look like (prompt): the place, light, style'), { status: 400 });
   if (look && !LOOKS[look]) throw Object.assign(new Error(`unknown look: ${look}`), { status: 400 });
@@ -655,7 +665,8 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
       }
       if (ref) writeFileSync(join(outDir, `ref-used-${k + 1}.png`), ref);
       job.stage = `${picked.worker.name}: sending the take${tag}`;
-      const r = await runOnWorker(picked.worker, { id: `${job.id}-control-${k + 1}`, kind: 'control', spec: { prompt: what, frames: pc.frames, width: w, height: h, seed: pieceSeed, ...(steps ? { steps: Number(steps) } : {}) },
+      const sp = withSeries(what, null, S);
+      const r = await runOnWorker(picked.worker, { id: `${job.id}-control-${k + 1}`, kind: 'control', spec: { prompt: sp.prompt, ...(sp.negative ? { negative: `${'static, still image, blurry, low quality, distorted, morphing, melting, text, watermark'}, ${sp.negative}` } : {}), frames: pc.frames, width: w, height: h, seed: pieceSeed, ...(steps ? { steps: Number(steps) } : {}) },
         files: { ...(ref ? { 'ref.png': ref } : {}), 'control.mp4': readFileSync(ctl) }, purpose: `film from take ${t.id}${tag}: ${clip(what, 100)}` },
         { outDir: join(outDir, `piece-${k + 1}`), onProgress: (s, p) => { job.stage = `${picked.worker.name}${tag}: ${s}`; job.progress = Math.min(0.85, (k + Math.min(1, Number(p) || 0)) / plan.length * 0.85); }, timeoutMs: 2_400_000 });
       const out = r.outputs.find(o => o.name === 'clip.mp4');
@@ -685,7 +696,8 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
     const made = shelveClip(readFileSync(film), { op: 'from-take', note: what, params, source: source === 'agent' ? 'agent' : 'looks' });
     let styled = null;
     if (look) { job.stage = `finishing in ${LOOKS[look].label}`; styled = await convertVideo(join(DATA_DIR, 'video', made), { look, source: 'looks', note: `${LOOKS[look].label}: ${what}` }); }
-    return { file: styled?.file || made, film: made, styled: styled?.file || null, take: t.id, start: from, seconds: +(total / CONTROL_FPS).toFixed(2), frames: total, pieces: plan, joins: drifts, size: [w, h], seed: pieceSeed, steps: detail.steps,
+    const styleMatch = S ? await matchPath(S, join(DATA_DIR, 'video', styled?.file || made)).catch(e => ({ error: e.message })) : null;
+    return { file: styled?.file || made, film: made, styled: styled?.file || null, take: t.id, series: S?.id || null, styleMatch, start: from, seconds: +(total / CONTROL_FPS).toFixed(2), frames: total, pieces: plan, joins: drifts, size: [w, h], seed: pieceSeed, steps: detail.steps,
       anchor: anchorLabel, follow, movement: motion, lookNote, generateSeconds: +genSeconds.toFixed(1), workerSeconds: +workerSeconds.toFixed(1), paintedOn: picked.worker.name, folder: outDir };
   });
 }
@@ -712,7 +724,7 @@ export function createLooksTools() {
       execute: async ({ args }) => started(startRig({ ...args, source: 'agent' }), `Filming a ${RIGS[args.rig || 'bullet-time']?.label || 'camera rig'} on ${args.file}`) },
     { name: 'looks.motion', group: 'looks', risk: 'safe', ownsReply: true,
       description: 'Bring a still picture from the shelf to life: Wan 2.2 animates what is in it (a character turns, water flows, hair moves) for 1–5 s, optionally finished in a look. Runs on fraymus-home\'s card and takes a few minutes. For a camera move over a still use looks.animate instead. A real person\'s face needs consent: true. Returns a job id.',
-      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a picture', { minLength: 3 }), prompt: str(600, 'What moves and how, in plain words', { minLength: 3 }), seconds: { type: 'integer', minimum: 1, maximum: 5 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum, consent: { type: 'boolean', description: 'The person in it agreed' }, realFace: { type: 'boolean', description: 'It shows a real person' } }, required: ['file', 'prompt'], additionalProperties: false },
+      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a picture', { minLength: 3 }), prompt: str(600, 'What moves and how, in plain words', { minLength: 3 }), seconds: { type: 'integer', minimum: 1, maximum: 5 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum, series: str(60, 'A series bible id: its style is pasted into the prompt'), consent: { type: 'boolean', description: 'The person in it agreed' }, realFace: { type: 'boolean', description: 'It shows a real person' } }, required: ['file', 'prompt'], additionalProperties: false },
       execute: async ({ args }) => started(startMotion({ ...args, source: 'agent' }), `Bringing ${args.file} to life`) },
     { name: 'looks.extend', group: 'looks', risk: 'safe', ownsReply: true,
       description: 'Continue a video clip from the shelf: its last frame is the start of 1–5 new seconds made by Wan 2.2 (say what happens next), and the two are joined into one longer clip. The join is measured and kept only if it reads as a continuation, not a cut. Runs on fraymus-home\'s card and takes a few minutes. Returns a job id.',
@@ -724,7 +736,7 @@ export function createLooksTools() {
       execute: async ({ args }) => started(startAvatar({ ...args, source: 'agent' }), 'Making a 3-D model') },
     { name: 'looks.generate', group: 'looks', risk: 'safe', ownsReply: true,
       description: `Paint new pictures in a style recipe (${RECIPE_NAMES.map(r => RECIPES[r].label.toLowerCase()).join(', ')}). The four-panel story recipe writes four beats and lays the panels out 2 × 2 with captions. Pass the user's words; style names like "Miyazaki", "Spider-Verse", "Warhol" or "Pixar" pick the recipe. Franchise characters are never drawn — they become original characters. Returns a job id.`,
-      parameters: { type: 'object', properties: { prompt: str(600, "What to paint, in the user's words", { minLength: 3 }), look: { type: 'string', enum: [...RECIPE_NAMES], description: 'Recipe, if the words do not name one' }, count: { type: 'integer', minimum: 1, maximum: 4 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] } }, required: ['prompt'], additionalProperties: false },
+      parameters: { type: 'object', properties: { prompt: str(600, "What to paint, in the user's words", { minLength: 3 }), look: { type: 'string', enum: [...RECIPE_NAMES], description: 'Recipe, if the words do not name one' }, series: str(60, 'A series bible id (series.list): its style is pasted into the prompt'), count: { type: 'integer', minimum: 1, maximum: 4 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] } }, required: ['prompt'], additionalProperties: false },
       execute: async ({ args }) => started(startGenerate({ ...args, source: 'agent' }), 'Painting') },
     { name: 'looks.layers', group: 'looks', risk: 'safe', ownsReply: true,
       description: 'Split a picture from the shelf into layers: the subject on a transparent background (a sprite or cutout), the background with the subject removed and repainted (a clean plate or game backdrop), and a coarse tile level read from that background. The subject is found by U^2-Net on fraymus-home, so a full scene works; with no worker only a plain background can be separated. `point` = [x, y] in 0-1 picks the subject when there are several. A real person needs consent: true. Returns a job id.',
@@ -740,7 +752,7 @@ export function createLooksTools() {
       execute: async ({ args }) => started(startVector({ ...args, source: 'agent' }), `Tracing ${args.file} as ${VECTOR_STYLES[args.style || 'cutout']?.label || 'vector art'}`) },
     { name: 'looks.from_take', group: 'looks', risk: 'safe', ownsReply: true,
       description: 'Turn a camera take recorded in a walkable city into a film: Wan 2.2 Fun Control follows the take\'s depth video (layout and camera move) and paints it as the prompt says (place, light, style), up to 30 s (filmed in 5 s pieces that keep one look). Pass the take id from a rendered take (take-xxxxxxxx); optionally an anchor picture from the shelf for the look. Runs on fraymus-home\'s card and takes a few minutes; the film is kept only if it moves and follows the take. Returns a job id.',
-      parameters: { type: 'object', properties: { take: str(20, 'Rendered take id, like take-69bb621c', { minLength: 13 }), prompt: str(600, 'What the film should look like: place, light, style', { minLength: 3 }), anchor: str(160, 'Optional: a shelf picture whose look to follow, or "take" for the take colour frame; default none = the prompt sets the look'), start: { type: 'number', minimum: 0, maximum: 60, description: 'Seconds into the take' }, seconds: { type: 'integer', minimum: 1, maximum: 30, description: 'How much of the take to film; over 5 s it is filmed in pieces joined into one' }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum }, required: ['take', 'prompt'], additionalProperties: false },
+      parameters: { type: 'object', properties: { take: str(20, 'Rendered take id, like take-69bb621c', { minLength: 13 }), prompt: str(600, 'What the film should look like: place, light, style', { minLength: 3 }), anchor: str(160, 'Optional: a shelf picture whose look to follow, or "take" for the take colour frame; default none = the prompt sets the look'), start: { type: 'number', minimum: 0, maximum: 60, description: 'Seconds into the take' }, seconds: { type: 'integer', minimum: 1, maximum: 30, description: 'How much of the take to film; over 5 s it is filmed in pieces joined into one' }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum, series: str(60, 'A series bible id: its style is pasted into every piece') }, required: ['take', 'prompt'], additionalProperties: false },
       execute: async ({ args }) => started(startFromTake({ ...args, source: 'agent' }), `Filming take ${args.take}`) },
     { name: 'looks.status', group: 'looks', risk: 'safe',
       description: 'Progress and result of a looks job (convert, animate, generate): status, stage and the files made.',
