@@ -33,6 +33,7 @@ import { pickWorker, runOnWorker } from '../workers.js';
 import { renderStillBatch } from '../studio.js';
 import { noteMedia, mediaMetaFor } from '../media-meta.js';
 import { addSoundPass, BEDS } from '../sound-pass.js';
+import { planEdit, runEdit, describeSteps } from './edit-clip.js';
 import { shotMessages, checkShots, withFraming, shotCount, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
 import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness, bleedGuard } from './turnaround.js';
 import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
@@ -1077,6 +1078,24 @@ export function startSound({ file, prompt = '', bed = null, hit = false, source 
   });
 }
 
+/** Edit a shelf clip from plain words (trim, cut, speed, reverse, loop, fade, mute, crop). CPU only, no card. */
+export function startEditClip({ file, edit, source = 'api' }) {
+  const path = shelfFile(file);
+  if (!isVideo(path)) throw Object.assign(new Error('give a video clip from the shelf'), { status: 400 });
+  if (!String(edit || '').trim()) throw Object.assign(new Error('say what to change, e.g. "cut the first 3 seconds and fade out"'), { status: 400 });
+  return enqueue('convert', `edit ${file}: ${clip(edit, 80)}`, async job => {
+    const outDir = join(DATA_DIR, 'creations', job.id); mkdirSync(outDir, { recursive: true });
+    job.stage = 'reading the edit';
+    const info = await probe(path);
+    const plan = await planEdit(edit, info.seconds);
+    job.stage = `editing: ${describeSteps(plan.steps)}`;
+    const r = await runEdit(path, plan.steps, join(outDir, 'edited.mp4'));
+    writeFileSync(join(outDir, 'edit.json'), JSON.stringify({ from: basename(path), edit, plan, timeline: r.timeline, measured: r.measured, seconds: r.seconds }, null, 1), 'utf8');
+    const made = shelveClip(readFileSync(r.out), { op: 'edit', note: `${edit}: ${basename(path)}`, params: { from: basename(path), steps: plan.steps, how: plan.how, seconds: r.seconds }, source: source === 'agent' ? 'agent' : 'looks' });
+    return { file: made, from: basename(path), did: describeSteps(plan.steps), how: plan.how, notes: [...plan.notes, ...plan.fixes, ...r.timeline.fixes], seconds: r.seconds, before: r.from.seconds, size: `${r.measured.w}x${r.measured.h}`, sound: r.measured.audio };
+  });
+}
+
 // ── character LoRA: trained on a cast entry's checked views, then measured against its description alone ──
 const LORA_SCENES = ['sitting at a cafe table by a window, daytime', 'walking along a city pavement, overcast afternoon', 'standing in a kitchen, warm evening light'];
 const tokenFor = c => `${String(c.name).toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 12) || 'cast'}_${randomUUID().replace(/-/g, '').slice(0, 4)}`;
@@ -1245,6 +1264,10 @@ export function createLooksTools() {
       description: `Add sound to a video clip from the shelf: an ambience bed (${Object.keys(BEDS).join(', ')}) chosen from your words or named, an optional impact hit at the start, and the bed lowered under any voice already in the clip. All sound is made on this PC from noise and oscillators. Returns a job id.`,
       parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a video clip', { minLength: 3 }), prompt: str(300, 'What the scene is (the bed is chosen from its words)'), bed: { type: 'string', enum: Object.keys(BEDS) }, hit: { type: 'boolean', description: 'An impact hit at the start' } }, required: ['file'], additionalProperties: false },
       execute: async ({ args }) => started(startSound({ ...args, source: 'agent' }), `Adding sound to ${args.file}`) },
+    { name: 'looks.edit_clip', group: 'looks', risk: 'safe', ownsReply: true,
+      description: 'Edit a video clip from the shelf with plain words: cut the first or last seconds, keep or cut a part between two times, slow down or speed up (all or part, e.g. "slow the end down"), play backwards, loop, fade in or out, mute, crop to vertical 9:16 or square. Pass the person’s own words as edit. It cannot see what happens in the clip: an edit like "the part where she turns" needs times. Saves a new clip to the shelf; the original is kept. Returns a job id.',
+      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a video clip', { minLength: 3 }), edit: str(400, 'What to change, in the person’s words', { minLength: 3 }) }, required: ['file', 'edit'], additionalProperties: false },
+      execute: async ({ args }) => started(startEditClip({ ...args, source: 'agent' }), `Editing ${args.file}`) },
     { name: 'looks.cast_train', group: 'looks', risk: 'safe', ownsReply: true,
       description: "Train a cast member (a character or product in a series) as a small SDXL LoRA from its checked reference views, so every picture painted with that cast member keeps the same face and outfit. Needs at least 6 views (looks.cast_views). Runs on fraymus-home's card for 20–90 minutes, then paints the same three scenes with and without it and reports which matched the description more often. Returns a job id.",
       parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id (series.cast_list)', { minLength: 3 }), steps: { type: 'integer', minimum: 200, maximum: 3000, description: 'Training steps (default 1600)' } }, required: ['cast'], additionalProperties: false },
@@ -1268,6 +1291,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/from-take', route((req, res) => res.status(202).json(view(startFromTake(req.body || {})))));
   app.post('/api/looks/short-film', route((req, res) => res.status(202).json(view(startShortFilm(req.body || {})))));
   app.post('/api/looks/sound', route((req, res) => res.status(202).json(view(startSound(req.body || {})))));
+  app.post('/api/looks/edit-clip', route((req, res) => res.status(202).json(view(startEditClip(req.body || {})))));
   app.post('/api/looks/cast-check', route((req, res) => res.status(202).json(view(startCastLoraCheck(req.body || {})))));
   app.post('/api/looks/cast-train', route((req, res) => res.status(202).json(view(startCastLora(req.body || {})))));
   app.post('/api/looks/cast-views', route((req, res) => res.status(202).json(view(startCastViews(req.body || {})))));
