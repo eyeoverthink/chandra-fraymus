@@ -17,7 +17,7 @@ import { DATA_DIR } from '../../config.js';
 import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, CAMERA_MOVE_NAMES, shelfFile, saveUpload, coverPng, measureMotion, shelveClip, MOTION_MIN, containPng, turntableVideo,
   probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm, followScore, greyFrames, FOLLOW, run as runCmd, planPieces, overlapDrift, crossfadeJoin } from './convert.js';
 import { parseGlb, normalize, renderMesh, pictureSampler, coverage, buildGlb } from './mesh3d.js';
-import { removeFloorSheet, bakeColors, simplify, silhouetteMatch, facingYaw, turned, renderViews } from './model-prep.js';
+import { removeFloorSheet, bakeColors, simplify, silhouetteMatch, facingYaw, turned, renderViews, repaintPlan } from './model-prep.js';
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
@@ -1244,22 +1244,47 @@ export function startModelPrep({ file, picture = null, targets = [50000, 20000],
  * the shelf, and one sheet. With `cast`, the views become that cast member's reference views (its front view the
  * picture) — the same slot a painted turnaround fills, but every angle is the same geometry.
  */
-export function startModelSheet({ file, cast = null, source = 'api' }) {
+export function startModelSheet({ file, cast = null, repaint = false, description = null, source = 'api' }) {
   const modelPath = shelfFile(file);
   if (!/\.glb$/i.test(modelPath)) throw Object.assign(new Error('give a 3-D model (.glb) from the shelf'), { status: 400 });
   const C = cast ? getCast(cast) : null;
   if (cast && !C) throw Object.assign(new Error(`no cast entry "${cast}"`), { status: 404 });
-  return enqueue('convert', `character sheet of ${basename(modelPath)}`, async job => {
+  // what the figure is, for a repaint: given, else the cast entry's description, else the prompt the model (or the model it was prepared from) was made from
+  const meta = mediaMetaFor([basename(modelPath)]).get(basename(modelPath));
+  const origin = meta?.params?.from && /\.glb$/i.test(meta.params.from) ? mediaMetaFor([meta.params.from]).get(meta.params.from) : null;
+  const about = String(description || C?.description || origin?.prompt || meta?.prompt || '').trim();
+  if (repaint && about.length < 8) throw Object.assign(new Error('say what the figure is (description) so the repaint knows what to paint'), { status: 400 });
+  return enqueue(repaint ? 'generate' : 'convert', `character sheet of ${basename(modelPath)}`, async job => {
     const mesh = normalize(parseGlb(readFileSync(modelPath)));
     job.stage = 'rendering the turnaround';
     const views = renderViews(mesh), files = [];
     const blank = views.filter(v => v.cover < 0.02);
     if (blank.length) throw new Error(`the model draws as almost nothing from ${blank.map(v => v.name).join(', ')}`);
+    // repaint (optional): each view through SDXL over the whole picture, the side it shows said in the prompt; the
+    // outline is checked against the render (a repaint that wanders off the geometry is not kept)
+    const painter = repaint ? await pickWorker('stills') : null;
+    if (repaint && !painter.worker) throw new Error(`no machine can repaint the views right now (${painter.why})`);
+    const outline = async buf => { const { data } = await sharp(buf).removeAlpha().resize(160, 200, { fit: 'fill' }).raw().toBuffer({ resolveWithObject: true }); const m = new Uint8Array(160 * 200); for (let q = 0; q < m.length; q++) m[q] = Math.abs(data[q * 3] - 214) + Math.abs(data[q * 3 + 1] - 214) + Math.abs(data[q * 3 + 2] - 220) > 60 ? 1 : 0; return m; };
+    const overlap = (a, b) => { let x = 0, y = 0; for (let q = 0; q < a.length; q++) { if (a[q] && b[q]) x++; if (a[q] || b[q]) y++; } return y ? x / y : 0; };
     for (const v of views) {
       const name = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;
-      await sharp(Buffer.from(v.img.d), { raw: { width: v.img.w, height: v.img.h, channels: 3 } }).png().toFile(join(MEDIA_DIR, name));
-      noteMedia(name, 'model-view', [`${v.name}: ${basename(modelPath)}`, { model: basename(modelPath), angle: v.name, yaw: v.yaw, pitch: v.pitch, coloured: !!mesh.colors }], { source: source === 'agent' ? 'agent' : 'looks' });
-      files.push({ file: name, angle: v.name });
+      let png = await sharp(Buffer.from(v.img.d), { raw: { width: v.img.w, height: v.img.h, channels: 3 } }).png().toBuffer();
+      if (repaint) {
+        job.stage = `repainting the ${v.name} view`;
+        const plan = repaintPlan(v, about);
+        try {
+          const sent = await inpaintInput(v.img, new Uint8Array(v.img.w * v.img.h).fill(1), 832, 1040);
+          const r = await runOnWorker(painter.worker, { id: `${job.id}-v${files.length}`, kind: 'inpaint', spec: { prompt: plan.prompt, negative: plan.negative, denoise: plan.denoise, seed: 4242 + files.length }, files: { 'image.png': sent }, purpose: `character sheet view: ${v.name}` }, { outDir: join(DATA_DIR, 'creations', job.id), timeoutMs: 900_000 });
+          const p = r.outputs.find(o => o.name === 'plate.png');
+          const painted = p ? await sharp(readFileSync(p.path)).resize(v.img.w, v.img.h, { fit: 'fill' }).png().toBuffer() : null;
+          const kept = painted ? overlap(await outline(png), await outline(painted)) : 0;
+          v.repaint = { denoise: plan.denoise, outline: +kept.toFixed(3) };
+          if (painted && kept >= 0.9) png = painted; else v.repaint.rejected = painted ? 'wandered off the model' : 'not painted';
+        } catch (e) { v.repaint = { error: clip(e.message, 160) }; }
+      }
+      writeFileSync(join(MEDIA_DIR, name), png);
+      noteMedia(name, 'model-view', [`${v.name}: ${basename(modelPath)}`, { model: basename(modelPath), angle: v.name, yaw: v.yaw, pitch: v.pitch, coloured: !!mesh.colors, ...(v.repaint ? { repaint: v.repaint } : {}) }], { source: source === 'agent' ? 'agent' : 'looks' });
+      files.push({ file: name, angle: v.name, ...(v.repaint ? { repaint: v.repaint } : {}) });
     }
     job.stage = 'laying out the sheet';
     const sheet = join(MEDIA_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}.png`);
@@ -1466,7 +1491,7 @@ export function createLooksTools() {
       execute: async ({ args }) => started(startModelPrep({ ...args, source: 'agent' }), `Making ${args.file} game-ready`) },
     { name: 'looks.model_sheet', group: 'looks', risk: 'safe', ownsReply: true,
       description: "Make a character sheet from a 3-D model (.glb) on the shelf: the model rendered from 10 angles (front, three-quarters, sides, back, from above and below) and one sheet of them. Give a cast entry id to make the views that character's reference views. Use looks.model_prep first so the model is coloured. Returns a job id.",
-      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }), cast: str(120, 'Cast entry id to give the views to (optional)') }, required: ['file'], additionalProperties: false },
+      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }), cast: str(120, 'Cast entry id to give the views to (optional)'), repaint: { type: 'boolean', description: 'Repaint each view into a finished picture on the graphics card (the shape is kept, the side shown is told to the painter)' }, description: str(300, 'What the figure is, if its record has no description') }, required: ['file'], additionalProperties: false },
       execute: async ({ args }) => started(startModelSheet({ ...args, source: 'agent' }), `Making a character sheet of ${args.file}`) },
     { name: 'looks.cast_faces', group: 'looks', risk: 'safe', ownsReply: true,
       description: "Make face references for a cast character so Chandra can check it is the same person in pictures and films: paints six close-up portraits (with the character's LoRA if trained), keeps those whose faces agree, and stores their face fingerprints. Short films then repaint a storyboard still whose face is clearly someone else, and report shots where the face drifts in motion. Returns a job id.",

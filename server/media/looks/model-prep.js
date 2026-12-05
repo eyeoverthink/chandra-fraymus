@@ -212,6 +212,19 @@ export const SHEET_ANGLES = [
   { name: 'left side', yaw: 270, pitch: 0.12 }, { name: 'front three-quarter left', yaw: 315, pitch: 0.12 },
   { name: 'front, from above', yaw: 20, pitch: 0.6 }, { name: 'front, from below', yaw: -20, pitch: -0.3 },
 ];
+/**
+ * How a rendered view is repainted (img2img over the whole picture): the prompt says which side is seen, and a back
+ * view is repainted lightly. Measured on the robot: at denoise 0.65 the front and three-quarter views became finished
+ * renders with the shape kept (silhouette 0.94–0.96), but the BACK view got a second robot face painted on its
+ * backpack — the outline was right (0.955), so a silhouette check cannot catch it. Back views stay at 0.45.
+ */
+export function repaintPlan(angle, description) {
+  const y = ((angle.yaw % 360) + 360) % 360, back = y > 110 && y < 250, side = !back && y > 60 && y < 300;
+  const seen = back ? 'seen from behind, back view, the back of the figure, no face visible' : side ? 'seen from the side, side view' : 'facing the camera, front view';
+  const pitch = angle.pitch > 0.3 ? ', seen from slightly above' : angle.pitch < -0.1 ? ', seen from slightly below' : '';
+  return { denoise: back ? 0.45 : 0.6, prompt: `${description}, ${seen}${pitch}, full body, studio photograph, soft light, plain grey backdrop, highly detailed`, negative: `blurry, low quality, deformed, extra limbs, text, watermark${back ? ', face, eyes, second face, face on the back' : ''}` };
+}
+
 /** Render a (normalised) mesh from every sheet angle. → [{ ...angle, img (RGB looks image), cover (share of the frame) }]. */
 export function renderViews(mesh, { w = 640, h = 800, background = [214, 214, 220], angles = SHEET_ANGLES, zoom = 1.05 } = {}) {
   return angles.map(a => {
