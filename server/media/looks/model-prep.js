@@ -146,6 +146,94 @@ export function facingYaw(img, mesh, { grid = 96, tolerance = 40, range = 90, st
   return { yaw: best.yaw, degrees: Math.round((best.yaw * 180) / Math.PI), iou: +best.iou.toFixed(3), straightIou: +iouAt(0).toFixed(3), box: { x0, x1, y0, y1 } };
 }
 
+/**
+ * Which vertices the source picture saw: turned to the angle it was taken from (`seenPositions`), a vertex is seen
+ * when it is the front-most surface along its line of sight (within `depth` × the model's size). → Uint8Array 0/1.
+ */
+export function seenMask(seenPositions, { grid = 192, depth = 0.03, indices = null } = {}) {
+  const p = seenPositions, B = bounds(p), D = depth * Math.max(...B.size), n = p.length / 3;
+  const gx = x => Math.min(grid - 1, Math.max(0, Math.floor((x - B.min[0]) / Math.max(1e-9, B.size[0]) * grid)));
+  const gy = y => Math.min(grid - 1, Math.max(0, Math.floor((y - B.min[1]) / Math.max(1e-9, B.size[1]) * grid)));
+  const front = new Float32Array(grid * grid).fill(-Infinity);
+  // the front-most surface by TRIANGLES (each over the cells its outline covers): read by vertices, a side wall seen
+  // edge-on leaves cells with no vertex of its own, and the back face behind showed through as "seen" (5,128 points
+  // on the robot's backpack back, which then coloured it in patches)
+  if (indices) {
+    for (let t = 0; t < indices.length; t += 3) {
+      const a = indices[t] * 3, b = indices[t + 1] * 3, c = indices[t + 2] * 3, z = Math.max(p[a + 2], p[b + 2], p[c + 2]);
+      const x0 = gx(Math.min(p[a], p[b], p[c])), x1 = gx(Math.max(p[a], p[b], p[c])), y0 = gy(Math.min(p[a + 1], p[b + 1], p[c + 1])), y1 = gy(Math.max(p[a + 1], p[b + 1], p[c + 1]));
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) if (z > front[y * grid + x]) front[y * grid + x] = z;
+    }
+  }
+  for (let v = 0; v < n; v++) { const k = gy(p[v * 3 + 1]) * grid + gx(p[v * 3]); if (p[v * 3 + 2] > front[k]) front[k] = p[v * 3 + 2]; }
+  const seen = new Uint8Array(n);
+  for (let v = 0; v < n; v++) if (p[v * 3 + 2] >= front[gy(p[v * 3 + 1]) * grid + gx(p[v * 3])] - D) seen[v] = 1;
+  return seen;
+}
+
+/**
+ * Colours for what the picture never saw. A projected picture paints the hidden side as a blur of the whole figure
+ * (the robot's left-side backpack came out pale grey beside a red right side; its back a red-white smear). Generated
+ * characters are near mirror-symmetric left to right in their own frame (facing +z), so an unseen vertex takes the
+ * colour of the seen vertex nearest its mirror image (x reflected about the figure's middle) when one is within
+ * `reach` × size; otherwise the nearest seen vertex in 3-D (the backpack's back takes the red of its own seen edge).
+ * → { colors (new), filled, mirrored, nearest }.
+ */
+export function fillUnseen(mesh, seen, { reach = 0.04, cells = 96, smoothPasses = 60 } = {}) {
+  const p = mesh.positions, n = p.length / 3, B = bounds(p), S = Math.max(...B.size), cx = (B.min[0] + B.max[0]) / 2, step = S / cells;
+  const key = (x, y, z) => `${Math.floor((x - B.min[0]) / step)},${Math.floor((y - B.min[1]) / step)},${Math.floor((z - B.min[2]) / step)}`;
+  const grid = new Map();
+  for (let v = 0; v < n; v++) if (seen[v]) { const k = key(p[v * 3], p[v * 3 + 1], p[v * 3 + 2]); let a = grid.get(k); if (!a) grid.set(k, a = []); a.push(v); }
+  // nearest seen vertex to a point, searching rings of cells outward up to `maxRing`
+  const nearest = (x, y, z, maxRing) => {
+    const i0 = Math.floor((x - B.min[0]) / step), j0 = Math.floor((y - B.min[1]) / step), k0 = Math.floor((z - B.min[2]) / step);
+    let best = -1, bd = Infinity;
+    for (let r = 0; r <= maxRing; r++) {
+      for (let i = i0 - r; i <= i0 + r; i++) for (let j = j0 - r; j <= j0 + r; j++) for (let k = k0 - r; k <= k0 + r; k++) {
+        if (Math.max(Math.abs(i - i0), Math.abs(j - j0), Math.abs(k - k0)) !== r) continue;   // this ring's shell only
+        const a = grid.get(`${i},${j},${k}`); if (!a) continue;
+        for (const v of a) { const d = (p[v * 3] - x) ** 2 + (p[v * 3 + 1] - y) ** 2 + (p[v * 3 + 2] - z) ** 2; if (d < bd) { bd = d; best = v; } }
+      }
+      if (best >= 0 && Math.sqrt(bd) <= r * step) break;                                          // nothing closer can lie further out
+    }
+    return { v: best, d: Math.sqrt(bd) };
+  };
+  const colors = Uint8Array.from(mesh.colors);
+  const near = Math.max(1, Math.ceil((reach * S) / step));
+  let mirrored = 0, nearestN = 0;
+  const filledBy = new Uint8Array(n);   // 1 = mirrored, 2 = by the surface walk
+  for (let v = 0; v < n; v++) {
+    if (seen[v]) continue;
+    const hit = nearest(2 * cx - p[v * 3], p[v * 3 + 1], p[v * 3 + 2], near);
+    if (hit.v >= 0 && hit.d <= reach * S) { mirrored++; filledBy[v] = 1; colors.set(mesh.colors.subarray(hit.v * 4, hit.v * 4 + 4), v * 4); }
+  }
+  // the rest along the SURFACE: a breadth-first walk over the mesh from every seen or mirrored vertex; each hidden
+  // vertex takes the colour that reaches it first. (Searching 3-D space outward took 7 minutes on the robot once the
+  // seen mask stopped leaking, and jumped through the air between unrelated parts.)
+  const adjAll = Array.from({ length: n }, () => []), ix = mesh.indices;
+  for (let t = 0; t < ix.length; t += 3) for (let a = 0; a < 3; a++) { const u = ix[t + a], w = ix[t + (a + 1) % 3]; adjAll[u].push(w); adjAll[w].push(u); }
+  const done = new Uint8Array(n), queue = new Int32Array(n); let head = 0, tail = 0;
+  for (let v = 0; v < n; v++) if (seen[v] || filledBy[v] === 1) { done[v] = 1; queue[tail++] = v; }
+  while (head < tail) {
+    const u = queue[head++];
+    for (const w of adjAll[u]) if (!done[w]) { done[w] = 1; filledBy[w] = 2; nearestN++; colors.set(colors.subarray(u * 4, u * 4 + 4), w * 4); queue[tail++] = w; }
+  }
+  // a hidden area filled by the walk is a patchwork of the colours at its border: smooth it across the surface (each
+  // such vertex takes the mean of its neighbours; seen and mirrored ones never change), so colour flows in as gradients
+  if (smoothPasses > 0 && nearestN) {
+    const byNearest = Uint8Array.from(filledBy, f => (f === 2 ? 1 : 0));
+    const adj = adjAll;
+    const cur = new Float32Array(n * 3); for (let v = 0; v < n; v++) for (let c = 0; c < 3; c++) cur[v * 3 + c] = colors[v * 4 + c];
+    for (let pass = 0; pass < smoothPasses; pass++) {
+      const next = Float32Array.from(cur);
+      for (let v = 0; v < n; v++) { if (!byNearest[v] || !adj[v].length) continue; let r = 0, g = 0, b = 0; for (const w of adj[v]) { r += cur[w * 3]; g += cur[w * 3 + 1]; b += cur[w * 3 + 2]; } const k = adj[v].length; next[v * 3] = r / k; next[v * 3 + 1] = g / k; next[v * 3 + 2] = b / k; }
+      cur.set(next);
+    }
+    for (let v = 0; v < n; v++) if (byNearest[v]) for (let c = 0; c < 3; c++) colors[v * 4 + c] = Math.round(cur[v * 3 + c]);
+  }
+  return { colors, filled: mirrored + nearestN, mirrored, nearest: nearestN };
+}
+
 /** Colour every vertex from a sampler (mesh3d.pictureSampler): x, y, z → [r, g, b]. */
 export function bakeColors(mesh, sample) {
   const p = mesh.positions, n = p.length / 3, colors = new Uint8Array(n * 4);

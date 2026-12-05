@@ -17,7 +17,7 @@ import { DATA_DIR } from '../../config.js';
 import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, CAMERA_MOVE_NAMES, shelfFile, saveUpload, coverPng, measureMotion, shelveClip, MOTION_MIN, containPng, turntableVideo,
   probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm, followScore, greyFrames, FOLLOW, run as runCmd, planPieces, overlapDrift, crossfadeJoin } from './convert.js';
 import { parseGlb, normalize, renderMesh, pictureSampler, coverage, buildGlb } from './mesh3d.js';
-import { removeFloorSheet, bakeColors, simplify, silhouetteMatch, facingYaw, turned, renderViews, repaintPlan } from './model-prep.js';
+import { removeFloorSheet, bakeColors, simplify, silhouetteMatch, facingYaw, turned, renderViews, repaintPlan, seenMask, fillUnseen } from './model-prep.js';
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
@@ -1218,7 +1218,11 @@ export function startModelPrep({ file, picture = null, targets = [50000, 20000],
       const face = facingYaw(img, mesh, { figure });
       const seen = { ...mesh, positions: turned(mesh.positions, face.yaw) };
       mesh = { ...bakeColors(seen, pictureSampler(img, seen, figure ? { figureBox: face.box } : {}).sample), positions: mesh.positions };
-      colour = { by: 'picture', picture: basename(picPath), seenFrom: face.degrees, silhouette: face.iou, straightOn: face.straightIou, matte: matteBy };
+      // what the picture never saw: from the mirrored side, else along the surface from the nearest seen colour
+      job.stage = 'colouring the sides the picture did not show';
+      const hidden = fillUnseen(mesh, seenMask(seen.positions, { indices: mesh.indices }));
+      mesh = { ...mesh, colors: hidden.colors };
+      colour = { by: 'picture', picture: basename(picPath), seenFrom: face.degrees, silhouette: face.iou, straightOn: face.straightIou, matte: matteBy, hidden: { mirrored: hidden.mirrored, alongSurface: hidden.nearest } };
     }
     const shelve = (m, label, extra) => {
       const name = `${Date.now()}-${randomUUID().slice(0, 8)}.glb`;

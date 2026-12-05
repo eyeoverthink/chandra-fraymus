@@ -72,3 +72,27 @@ test('a turnaround from geometry: every angle draws the figure, the views differ
   const mid = views[0].img.d, q = (75 * 120 + 60) * 3;
   assert.ok(mid[q] > mid[q + 1] * 2, 'drawn in the model\'s own red');
 });
+
+test('what the picture saw: a front face with few vertices still hides what is behind it', async () => {
+  const { seenMask } = await import('../server/media/looks/model-prep.js');
+  // a front square of 2 big triangles (4 vertices) at z 0.5, and a dense back square at z -0.5 behind it
+  const pos = [-1, -1, 0.5, 1, -1, 0.5, 1, 1, 0.5, -1, 1, 0.5], idx = [0, 1, 2, 0, 2, 3], N = 30;
+  for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) pos.push(-0.9 + 1.8 * i / N, -0.9 + 1.8 * j / N, -0.5);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { const a = 4 + j * (N + 1) + i; idx.push(a, a + 1, a + N + 2, a, a + N + 2, a + N + 1); }
+  const P = new Float32Array(pos), I = new Uint32Array(idx);
+  const byVertices = seenMask(P), byTriangles = seenMask(P, { indices: I });
+  const back = m => m.slice(4).reduce((s, x) => s + x, 0);
+  assert.ok(back(byVertices) > 100, 'read by vertices, the back shows through the gaps (the leak)');
+  assert.equal(back(byTriangles), 0, 'read by triangles, nothing behind the front face is seen');
+});
+
+test('hidden colours come from the mirrored side, then along the surface', async () => {
+  const { fillUnseen } = await import('../server/media/looks/model-prep.js');
+  const s = sphere(40, 30), n = s.positions.length / 3, seen = new Uint8Array(n), colors = new Uint8Array(n * 4);
+  // the picture saw only the +x side, which is red; the rest got a pale blur
+  for (let v = 0; v < n; v++) { const x = s.positions[v * 3]; seen[v] = x > 0.05 ? 1 : 0; colors.set(seen[v] ? [220, 30, 30, 255] : [190, 185, 185, 255], v * 4); }
+  const f = fillUnseen({ positions: s.positions, indices: s.indices, colors }, seen);
+  let redLeft = 0, left = 0;
+  for (let v = 0; v < n; v++) if (s.positions[v * 3] < -0.1) { left++; if (f.colors[v * 4] > 180 && f.colors[v * 4 + 1] < 80) redLeft++; }
+  assert.ok(f.mirrored > 0 && redLeft / left > 0.95, `the hidden −x side takes the seen side's red: ${redLeft}/${left}`);
+});
