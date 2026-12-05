@@ -1290,8 +1290,10 @@
     }
     var takeEl = document.createElement('div');
     takeEl.id = 'take';
-    takeEl.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:5;font:13px system-ui,sans-serif;color:#fff;background:rgba(0,0,0,.55);padding:6px 10px;border-radius:8px;pointer-events:auto';
-    document.body.appendChild(takeEl);
+    // in a page with a dock (world-builder's city page) the take bar joins the bottom-left column; else it stands alone
+    var dock = document.getElementById('dock');
+    takeEl.style.cssText = (dock ? 'position:static;' : 'position:fixed;left:12px;bottom:12px;z-index:5;') + 'font:13px system-ui,sans-serif;color:#fff;background:rgba(0,0,0,.55);padding:6px 10px;border-radius:8px;pointer-events:auto';
+    (dock || document.body).appendChild(takeEl);
     var takeLink = null;
     function offerDownload(tk) {
       try {

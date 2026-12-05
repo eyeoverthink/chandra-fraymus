@@ -438,19 +438,22 @@ html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 s
 .card{position:fixed;left:14px;top:14px;max-width:min(380px,calc(100vw - 280px));background:rgba(10,14,24,.62);backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,.12);border-radius:12px;padding:12px 14px}
 .card h1{margin:0 0 4px;font-size:18px} .card p{margin:0 0 6px;font-size:13px;opacity:.85}
 #minimap{position:fixed;right:14px;top:14px;width:220px;height:220px;border-radius:10px;border:1px solid rgba(255,255,255,.25)}
-.help{position:fixed;left:14px;bottom:14px;font-size:12px;background:rgba(10,14,24,.55);border-radius:8px;padding:6px 10px;opacity:.9}
+/* the bottom-left boxes share one column that stacks itself: each takes the height its own text needs, so a long
+   traffic or weather line pushes the others up instead of covering them */
+#dock{position:fixed;left:14px;bottom:14px;display:flex;flex-direction:column;gap:6px;align-items:flex-start;max-width:min(440px,calc(50vw - 110px));z-index:5}
+#dock > div{position:static;font-size:12px;background:rgba(10,14,24,.6);border-radius:8px;padding:5px 10px;max-width:100%}
+#dock > div:empty{display:none}
+.help{opacity:.9} #wx{font-size:12.5px} #wx b{color:#ffb4a2}
 #mode{position:fixed;right:14px;bottom:14px;font-size:12px;background:rgba(10,14,24,.55);border-radius:8px;padding:6px 10px}
-#near{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);font-size:15px;font-weight:600;background:rgba(10,14,24,.6);border-radius:999px;padding:6px 14px}
+#near{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);font-size:15px;font-weight:600;background:rgba(10,14,24,.6);border-radius:999px;padding:6px 14px;max-width:calc(50vw - 40px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #near:empty{display:none}
-#wx{position:fixed;left:14px;top:auto;bottom:52px;font-size:12.5px;background:rgba(10,14,24,.6);border-radius:8px;padding:6px 10px;max-width:420px}
-#wx:empty{display:none} #wx b{color:#ffb4a2}
-#sig{position:fixed;left:14px;bottom:86px;font-size:12px;background:rgba(10,14,24,.6);border-radius:8px;padding:5px 10px;max-width:420px} #sig:empty{display:none}
+@media (max-width:760px){#dock{max-width:calc(100vw - 28px);bottom:56px} #near{left:14px;transform:none;bottom:14px;max-width:calc(100vw - 130px)} #minimap{width:110px;height:110px} .card{box-sizing:border-box;max-width:calc(100vw - 152px);padding:9px 11px} .card h1{font-size:16px} .card p{font-size:12px}}
 .credit{position:fixed;right:14px;bottom:44px;font-size:10.5px;opacity:.75;max-width:520px;text-align:right;color:#1d2533}
 </style></head><body>
 <canvas id="city"></canvas><canvas id="minimap" width="220" height="220"></canvas>
 <div class="card"><h1>${esc(spec.name)}</h1><p>${esc(spec.summary)}</p><p>${card ? esc(card) : `${s.buildings} buildings (${s.mappedHeights} at their mapped height), ${s.signs} named shops and places, ${spec.city.radiusM} m around it. ${spec.city.ground ? `Real ground: ${spec.city.ground.relief} m from the lowest to the highest point.` : esc(spec.city.groundNote || 'Ground is flat.')}`}</p></div>
-<div class="help">W/S walk · A/D step · drag to look · Shift run · F fly · E/Q up/down</div>
-<div id="near"></div><div id="mode">walking</div><div id="wx"></div><div id="sig"></div><div class="credit">${esc(credit)}</div>
+<div id="dock"><div id="sig"></div><div id="wx"></div><div class="help">W/S walk · A/D step · drag to look · Shift run · F fly · E/Q up/down</div></div>
+<div id="near"></div><div id="mode">walking</div><div class="credit">${esc(credit)}</div>
 <script>${kit}</script>
 <script>ChandraCity.mount(document.getElementById('city'), ${data});
 // live weather: weather.js beside this page, re-read every 10 minutes (the page may load scripts from its own address)
