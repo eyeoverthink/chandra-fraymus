@@ -65,7 +65,7 @@ export function parseGlb(ab) {
   const mid = lo.map((l, c) => (l + hi[c]) / 2), s = 2 / Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 1e-6);
   for (let k = 0; k < positions.length; k += 3) for (let c = 0; c < 3; c++) positions[k + c] = (positions[k + c] - mid[c]) * s;
   const colors = anyColor ? new Float32Array(base * 3) : null; if (colors) { o = 0; for (const c of col) { colors.set(c, o); o += c.length; } }
-  return { positions, indices, colors, triangles: indices.length / 3, skin: skin && skin.clips.length ? { ...skin, rest, mid, scale: s } : null };
+  return { positions, indices, colors, triangles: indices.length / 3, skin: skin ? { ...skin, rest, mid, scale: s } : null };
 }
 
 

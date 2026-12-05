@@ -60,15 +60,15 @@ export default function ModelViewer({ src }) {
         const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
         gl.useProgram(prog);
         const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, mesh.positions, mesh.skin ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
-        const live = mesh.skin ? new Float32Array(mesh.positions.length) : null, t0 = performance.now();
-        if (mesh.skin) { setClips(mesh.skin.clips.map(c => c.name)); setPlaying(mesh.skin.clips[0].name); }
+        const live = mesh.skin?.clips.length ? new Float32Array(mesh.positions.length) : null, t0 = performance.now();
+        if (mesh.skin) { setClips(mesh.skin.clips.map(c => c.name)); setPlaying(mesh.skin.clips[0]?.name ?? null); }
         const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
         const cb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, cb); gl.bufferData(gl.ARRAY_BUFFER, mesh.colors || new Float32Array(mesh.positions.length).fill(0.8), gl.STATIC_DRAW);
         const cl = gl.getAttribLocation(prog, 'c'); gl.enableVertexAttribArray(cl); gl.vertexAttribPointer(cl, 3, gl.FLOAT, false, 0, 0);
         const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
         const uMvp = gl.getUniformLocation(prog, 'mvp'), uMv = gl.getUniformLocation(prog, 'mv');
         gl.enable(gl.DEPTH_TEST);
-        setState({ status: 'ready', note: `${mesh.triangles.toLocaleString()} triangles${mesh.colors ? ', coloured' : ''}${mesh.skin ? `, rigged (${mesh.skin.joints.length} bones)` : ''} · drag to turn, scroll to zoom, double-click to reset` });
+        setState({ status: 'ready', note: `${mesh.triangles.toLocaleString()} triangles${mesh.colors ? ', coloured' : ''}${mesh.skin ? `, rigged (${mesh.skin.joints.length} bones${mesh.skin.clips.length ? '' : ', no animations'})` : ''} · drag to turn, scroll to zoom, double-click to reset` });
         const frame = () => {
           if (stop) return;
           const w = cv.clientWidth, h = cv.clientHeight, dpr = Math.min(2, window.devicePixelRatio || 1);
