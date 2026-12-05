@@ -79,7 +79,7 @@ test('the faults of the second Mara sheet are refused: long hair, a 3-D render, 
   assert.match(judgeView({ ...base, style: '3d render' }, MARA).problems.join(), /not a photograph/);
   assert.match(judgeView({ ...base, clothing: [{ item: 'raincoat', colour: 'navy' }, { item: 'skirt', colour: 'olive' }] }, MARA).problems.join(), /wears skirt, the description says jeans/);
   assert.match(judgeView({ ...base, clothing: [{ item: 'jeans', colour: 'olive green' }] }, MARA).problems.join(), /jeans is olive green/, '"dark" jeans are not olive');
-  assert.ok(judgeView({ ...base, clothing: [{ item: 'jeans', colour: 'black' }] }, MARA).ok, '"dark" jeans may read as black');
+  assert.ok(judgeView({ ...base, clothing: [{ item: 'raincoat', colour: 'navy' }, { item: 'jeans', colour: 'black' }] }, MARA).ok, '"dark" jeans may read as black');
   const box = cropBox({ x0: 500, x1: 600 }, 1536, 512, { aspect: 0.8, lo: 470, hi: 640 });
   assert.ok(box.left >= 470 && box.left + box.width - 1 <= 640, JSON.stringify(box));
 });
@@ -102,4 +102,20 @@ test('LoRA captions tie the outfit to the trigger word; the verdict counts match
   assert.deepEqual(castLoraFields([c, trained]), { lora: 'chandra-cast-mara_ab12.safetensors', lora_strength: 0.8 });
   assert.deepEqual(castLoraFields([c]), {});
   assert.deepEqual(castLoraFields([{ ...trained, lora: { ...trained.lora, name: null } }]), {}, 'a LoRA that did worse is not loaded');
+});
+
+test('the fourth run: a missing raincoat and a face twenty years too old are refused; the age is read from the description', async () => {
+  const { describedAge } = await import('../server/media/looks/turnaround.js');
+  assert.equal(describedAge(MARA), 35);
+  assert.equal(describedAge('a man in his late 50s'), 58);
+  assert.equal(describedAge('a 42 year old woman'), 42);
+  assert.equal(describedAge('a teenage boy'), 16);
+  assert.equal(describedAge('a person'), null);
+  const base = { people: 1, age: 34, facing: 'side', style: 'photograph', hair: { colour: 'black', length: 'short' }, clothing: [{ item: 'raincoat', colour: 'navy' }, { item: 'sweater', colour: 'grey' }, { item: 'jeans', colour: 'dark blue' }], held: [] };
+  assert.ok(judgeView(base, MARA).ok);
+  const noCoat = { ...base, clothing: [{ item: 'sweater', colour: 'grey' }, { item: 'jeans', colour: 'dark blue' }] };
+  assert.match(judgeView(noCoat, MARA).problems.join(), /raincoat is missing/);
+  assert.ok(judgeView(noCoat, MARA, { role: 'head' }).ok, 'a head-and-shoulders view need not show the whole coat');
+  assert.match(judgeView({ ...base, age: 55 }, MARA).problems.join(), /looks about 55/);
+  assert.ok(judgeView({ ...base, age: 44 }, MARA).ok, 'within twelve years');
 });

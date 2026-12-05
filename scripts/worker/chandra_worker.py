@@ -50,7 +50,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.10.0"
+VERSION = "1.10.1"
 KINDS = ("stills", "i2v", "control", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe", "lora")
 LORA_TIMEOUT_S = 3 * 3600
 SAFE_TOKEN = re.compile(r"^[a-z][a-z0-9_]{2,39}$")
@@ -1133,7 +1133,8 @@ print(json.dumps([{"start": round(s.start, 1), "end": round(s.end, 1), "text": s
                     pass
             j["stage"] = "loading the base model and caching"
             t0, step_t0, last = time.time(), None, {"step": 0, "loss": None}
-            env = {**os.environ, "PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "0")}
+            # sd-scripts prints Unicode; a piped Python on Windows writes cp1252 and crashed on it (first live run, 2026-12-05)
+            env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "0")}
             with open(log_path, "w", encoding="utf-8", errors="replace") as log:
                 proc = subprocess.Popen(cmd, cwd=kdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
                 buf = b""

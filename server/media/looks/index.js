@@ -822,13 +822,15 @@ async function castSheets(c, job, outDir) {
       const figs = splitFigures(data, info.width, info.height);
       if (figs.length < 2) { rejected.push({ pass, role: plan[s].role, sheet: basename(r.path), problems: [`only ${figs.length} figure(s) could be told apart in the sheet`] }); continue; }
       for (let f = 0; f < figs.length; f++) {
+        // a run wider than ~two-fifths of the sheet is several people run together (one panel held three heads)
+        if (figs[f].x1 - figs[f].x0 > info.width * 0.42) { rejected.push({ pass, role: plan[s].role, sheet: basename(r.path), problems: ['several figures run together in one panel'] }); continue; }
         const lo = f > 0 ? Math.round((figs[f - 1].x1 + figs[f].x0) / 2) : 0, hi = f < figs.length - 1 ? Math.round((figs[f].x1 + figs[f + 1].x0) / 2) : info.width - 1;
         const box = cropBox(figs[f], info.width, info.height, { aspect: plan[s].role === 'body' ? 0.5 : 0.8, lo, hi });
         const scale = PANEL_HEIGHT / info.height;
         const panel = await sharp(r.path).extract(box).resize(Math.round(box.width * scale), PANEL_HEIGHT, { kernel: 'lanczos3' }).png().toBuffer();
         job.stage = `checking panel ${f + 1} of ${figs.length} (${plan[s].role}, sheet ${pass})`;
         const { seen, note } = await readView(panel);
-        const verdict = seen ? judgeView(seen, c.description, { kind: c.kind }) : { ok: false, problems: [note] };
+        const verdict = seen ? judgeView(seen, c.description, { kind: c.kind, role: plan[s].role }) : { ok: false, problems: [note] };
         const facing = facingOf(seen);
         if (verdict.ok) {
           const name = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;

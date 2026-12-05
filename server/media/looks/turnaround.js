@@ -168,7 +168,7 @@ export function describedOutfit(description) {
  * Does a view match the cast description? `seen` is the vision model's reading:
  * {people, facing, clothing: [{item, colour}], held: [..]}. Returns {ok, problems[]}.
  */
-export function judgeView(seen, description, { kind = 'character' } = {}) {
+export function judgeView(seen, description, { kind = 'character', role = 'body' } = {}) {
   const problems = [], said = describedOutfit(description), text = String(description || '').toLowerCase();
   if (!seen || typeof seen !== 'object') return { ok: false, problems: ['the vision model gave no reading'] };
   const people = Number(seen.people);
@@ -182,7 +182,12 @@ export function judgeView(seen, description, { kind = 'character' } = {}) {
     const got = colourFamily(piece.colour);
     if (!coloursAgree(want.colour, got)) problems.push(`the ${g.noun} is ${piece.colour}, the description says ${want.colour}`);
   }
+  // a described outer garment must be there in a full-body view (the fourth run kept ten views without the raincoat)
+  if (kind === 'character' && role === 'body' && said.outer && !clothes.some(pc => garmentOf(pc?.item)?.group === 'outer'))
+    problems.push(`the ${said.outer.noun} is missing`);
   if (kind === 'character') {
+    const age = describedAge(description), seenAge = Number(seen.age);
+    if (age && Number.isFinite(seenAge) && seenAge > 0 && Math.abs(seenAge - age) > AGE_SLACK) problems.push(`the person looks about ${seenAge}, the description says about ${age}`);
     const hair = describedHair(description), seenHair = seen.hair && typeof seen.hair === 'object' ? seen.hair : null;
     if (hair && seenHair) {
       const got = hairLength(seenHair.length);
@@ -201,6 +206,19 @@ export function judgeView(seen, description, { kind = 'character' } = {}) {
   return { ok: problems.length === 0, problems };
 }
 
+/** The age a description gives, as a number: "aged 30s" → 35, "42 years old" → 42, "teenage" → 16; null when none. */
+export const AGE_SLACK = 12;
+export function describedAge(description) {
+  const d = String(description || '').toLowerCase();
+  const decade = d.match(/\b(early|mid|late)?[- ]?(\d)0s\b/);
+  if (decade) { const base = Number(decade[2]) * 10; return decade[1] === 'early' ? base + 2 : decade[1] === 'late' ? base + 8 : base + 5; }
+  const years = d.match(/\b(\d{1,2})\s*(?:years? old|-year-old)\b|\baged?\s+(\d{1,2})\b/);
+  if (years) return Number(years[1] || years[2]);
+  if (/\b(teen|teenage|teenager)\b/.test(d)) return 16;
+  if (/\b(elderly|old (?:wo)?man)\b/.test(d)) return 75;
+  return null;
+}
+
 /** The facing a reading names, normalised: front | three-quarter | side | back | other. */
 export function facingOf(seen) {
   const f = String(seen?.facing || '').toLowerCase();
@@ -213,6 +231,7 @@ export function facingOf(seen) {
 
 const READ_PROMPT = `Look at this one picture and report only what you can see. Answer with one JSON object:
 {"people": number of people visible,
+ "age": the person's apparent age in years (one number),
  "facing": one of "front", "three-quarter left", "three-quarter right", "left side", "right side", "back",
  "style": one of "photograph", "3d render", "illustration", "cartoon",
  "hair": {"colour": in one or two words, "length": one of "bald", "short", "shoulder", "long"},
