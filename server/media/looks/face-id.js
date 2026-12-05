@@ -57,7 +57,11 @@ export function summarise(verdicts) {
   const n = k => verdicts.filter(v => v.verdict === k).length;
   const judged = n('match') + n('different') + n('uncertain');
   const scores = verdicts.filter(v => v.score != null).map(v => v.score);
-  const verdict = !judged ? 'not_judged' : n('different') > 0 && n('different') >= n('match') ? 'different' : n('match') > 0 && !n('different') ? 'match' : n('different') ? 'mixed' : 'uncertain';
+  // a frame that clearly matches shows the start picture kept the person; frames that do not, beside it, were mostly
+  // turned or blurred faces the model reads badly (Last Tram shot 3: a fast turn scored 0.21 one frame after a 0.44
+  // match, same woman by eye — and neither sharpness nor head turn told them apart). So: no match at all = different
+  // (re-filmed), some of each = mixed (reported).
+  const verdict = !judged ? 'not_judged' : n('match') && n('different') ? 'mixed' : n('different') ? 'different' : n('match') ? 'match' : 'uncertain';
   return { verdict, frames: verdicts.length, match: n('match'), different: n('different'), uncertain: n('uncertain'), tooSmall: n('too_small'), noFace: n('no_face'),
     min: scores.length ? Math.min(...scores) : null, max: scores.length ? Math.max(...scores) : null };
 }

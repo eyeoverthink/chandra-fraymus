@@ -38,6 +38,12 @@ def main():
                 best = max(faces, key=lambda f: f[2] * f[3])
                 aligned = rec.alignCrop(img, best)
                 feat = rec.feature(aligned).flatten()
+                # sharpness of the aligned face (variance of the Laplacian): a motion-blurred face cannot be judged
+                item["sharpness"] = round(float(cv2.Laplacian(cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()), 1)
+                # head turn: how far the nose sits off the middle of the eyes, in eye distances (0 = facing the camera)
+                ex, ey = (best[4] + best[6]) / 2, (best[5] + best[7]) / 2
+                eye_dist = max(1e-6, float(np.hypot(best[6] - best[4], best[7] - best[5])))
+                item["turn"] = round(float(abs(best[8] - ex)) / eye_dist, 3)
                 item["box"] = [round(float(v), 1) for v in best[:4]]
                 item["score"] = round(float(best[14]), 3)
                 item["share"] = round(float(best[2] * best[3]) / float(w * h), 4)

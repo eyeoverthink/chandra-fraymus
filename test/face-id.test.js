@@ -30,7 +30,8 @@ test('the reference set keeps the faces that agree and drops the odd one out', (
 
 test('a clip summary says which way the frames went', () => {
   assert.equal(summarise([{ verdict: 'match', score: 0.5 }, { verdict: 'too_small' }]).verdict, 'match');
-  assert.equal(summarise([{ verdict: 'different', score: 0.2 }, { verdict: 'different', score: 0.3 }, { verdict: 'match', score: 0.5 }]).verdict, 'different');
+  assert.equal(summarise([{ verdict: 'different', score: 0.2 }, { verdict: 'different', score: 0.3 }, { verdict: 'match', score: 0.5 }]).verdict, 'mixed'); // a clear match beside off frames: reported, not re-filmed
+  assert.equal(summarise([{ verdict: 'different', score: 0.15 }, { verdict: 'too_small' }]).verdict, 'different');
   assert.equal(summarise([{ verdict: 'too_small' }, { verdict: 'no_face' }]).verdict, 'not_judged');
 });
 

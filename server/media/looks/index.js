@@ -1003,7 +1003,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     // or the motion model invents one when they turn (Last Tram shot 3 asked for "her face in the reflection of the window")
     const faceFirst = C.find(x => x.kind === 'character');
     const needFaceMissing = [];
-    const needFace = new Set(todo.filter(i => redoSet.has(i + 1) && ['different', 'mixed'].includes(saved?.filmed?.[i]?.face?.verdict) && faceFirst && refsOf(faceFirst).length >= MIN_REFS));
+    const needFace = new Set(todo.filter(i => redoSet.has(i + 1) && saved?.filmed?.[i]?.face?.verdict === 'different' && faceFirst && refsOf(faceFirst).length >= MIN_REFS));
     if (todo.length) {
       const items = todo.map(i => { const pic = needFace.has(i) ? `medium shot of ${faceFirst.name} facing the camera, face clearly visible. ${plan.shots[i].picture}` : plan.shots[i].picture;
         const rp = recipePrompt('photoreal', withFraming(pic)); const sp = withSeries(rp.prompt + castPrompt(C, { weights: true }), [rp.negative, castNegative(C), needFace.has(i) ? 'back turned, seen from behind, face hidden, face only in a reflection, close-up of feet, boots only, legs only, cropped head' : ''].filter(Boolean).join(', '), S);
@@ -1097,7 +1097,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
         return { path: out.path, seconds: info.seconds, face };
       };
       let take = await filmOnce(base + i, '');
-      if (take.face && (take.face.verdict === 'different' || take.face.verdict === 'mixed')) {
+      if (take.face && take.face.verdict === 'different') {
         job.stage = `shot ${i + 1}: a different face (${take.face.min}), filming it again`;
         const again = await filmOnce(base + i + 7907, '-b');
         const worse = f => f.different - f.match;
@@ -1120,7 +1120,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     if (sound !== false) { job.stage = 'laying the sound'; soundPass = await addSoundPass(film, join(outDir, 'film-sound.mp4'), { prompt: `${what} ${plan.shots.map(s => s.picture).join(' ')}`, hitAt: null }); film = join(outDir, 'film-sound.mp4'); }
     const made = shelveClip(readFileSync(film), { op: 'short-film', note: `${plan.title}: ${what}`, params: { shots: plan.shots.length, seconds: +durations.reduce((a, b) => a + b, 0).toFixed(2), storyboard: basename(sheet), series: S?.id || null, sound: soundPass?.bed || null, paintedOn: picked.worker.name, folder: outDir }, source: source === 'agent' ? 'agent' : 'looks' });
     const styleMatch = S ? await matchPath(S, join(DATA_DIR, 'video', made)).catch(e => ({ error: e.message })) : null;
-    return { file: made, title: plan.title, storyboard: basename(sheet), stills, castChecks, shots: plan.shots, moves, stillShots: moves.filter(m => m.still).map(m => m.shot), faceChecks, faceDrift: faceChecks.filter(f => f.verdict === 'different' || f.verdict === 'mixed').map(f => f.shot), sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, styleMatch, folder: `data/creations/${job.id}` };
+    return { file: made, title: plan.title, storyboard: basename(sheet), stills, castChecks, shots: plan.shots, moves, stillShots: moves.filter(m => m.still).map(m => m.shot), faceChecks, faceDrift: faceChecks.filter(f => f.verdict === 'different').map(f => f.shot), faceMixed: faceChecks.filter(f => f.verdict === 'mixed').map(f => f.shot), sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, styleMatch, folder: `data/creations/${job.id}` };
   });
 }
 
