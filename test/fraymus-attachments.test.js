@@ -176,3 +176,37 @@ test('audio is transcribed by Whisper on a worker when one can take it', async (
   assert.equal(read.text, 'Vaughn said the monitor did a good job.');
   db.close();
 });
+
+test('a paste longer than the command limit becomes a text attachment the agent reads, not a refusal', async t => {
+  let started = null;
+  const fleet = {
+    startRun: (_user, _agentId, text, threadId, opts) => {
+      started = { text, opts };
+      h.db.prepare("INSERT INTO runs (id, status, error, steps) VALUES ('run-p', 'done', NULL, 1)").run();
+      h.db.prepare("INSERT INTO messages (run_id, role, content) VALUES ('run-p', 'assistant', 'Read it.')").run();
+      return { runId: 'run-p', threadId: threadId || 'thread-p' };
+    },
+    toolNames: () => [], listAgents: () => [], decideApproval: async () => ({}), modelCallsForRun: () => [], lastModelCall: () => null,
+  };
+  const h = await harness(t, fleet);
+  const long = 'Summarise this log.\n' + 'line of a long pasted log with numbers 12345\n'.repeat(400);
+  assert.ok(long.length > 8000);
+  const response = await fetch(`${h.base}/api/fraymus-os/command`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: long }) });
+  assert.equal(response.status, 202);
+  const { sessionId } = await response.json();
+  let session;
+  for (let i = 0; i < 100; i += 1) {
+    session = await (await fetch(`${h.base}/api/fraymus-os/sessions/${sessionId}`)).json();
+    if (session.state !== 'thinking') break;
+    await delay(20);
+  }
+  const user = session.turns.find(turn => turn.role === 'user');
+  assert.ok(user.text.length < 2000, 'the turn keeps only the opening');
+  assert.match(user.text, /^Summarise this log\./);
+  assert.match(user.text, /attached as pasted-text-.*\.txt/);
+  assert.equal(user.attachments.length, 1);
+  assert.equal(user.attachments[0].kind, 'text');
+  assert.equal(user.attachments[0].bytes, Buffer.byteLength(long.trim()), 'the whole paste is in the file');
+  assert.ok(started.opts.pinTools.includes('attachment.read'));
+});

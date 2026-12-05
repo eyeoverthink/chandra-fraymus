@@ -9,6 +9,10 @@ import { isAbort } from './http-error.js';
 import { systemFacts, renderSystemReport } from './system-report.js';
 import { agiProgress, renderAgiProgress } from '../intelligence/agi-progress.js';
 import { mayRecoverAtBoot } from '../config.js';
+import { ATTACHMENT_LIMITS } from './attachments.js';
+
+export const MAX_COMMAND_CHARS = 8000;
+const PASTE_PREVIEW_CHARS = 1200;
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -551,16 +555,26 @@ ${attachments.describe(files)}`, signal, sources, agentModel, pins);
   }
 
   function start({ text, sessionId, mode, model, attachments: attachmentIds }) {
-    const files = attachments && attachmentIds?.length ? attachments.resolve(attachmentIds) : [];
+    let files = attachments && attachmentIds?.length ? attachments.resolve(attachmentIds) : [];
     if (attachmentIds?.length && !attachments) { const error = new Error('attachments are not available on this server'); error.status = 400; throw error; }
-    const clean = String(text || '').trim() || (files.length ? 'Look at the attached file(s) and tell me what they are.' : '');
+    let clean = String(text || '').trim() || (files.length ? 'Look at the attached file(s) and tell me what they are.' : '');
+    // A long paste is not refused: it becomes a text attachment the agent reads with attachment.read,
+    // and the command keeps the opening so the person (and the agent) can see what it is.
+    if (clean.length > MAX_COMMAND_CHARS && attachments && files.length < ATTACHMENT_LIMITS.maxFiles) {
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+      const row = attachments.save({ buffer: Buffer.from(clean, 'utf8'), name: `pasted-text-${stamp}.txt` });
+      files = files.concat(row);
+      clean = `${clean.slice(0, PASTE_PREVIEW_CHARS).trimEnd()}…
+
+[The full text I pasted, ${clean.length.toLocaleString('en-US')} characters, is attached as ${row.name}. Read all of it before answering.]`;
+    }
     if (!clean) {
       const error = new Error('text is required');
       error.status = 400;
       throw error;
     }
-    if (clean.length > 8000) {
-      const error = new Error('text is too long (max 8000 characters)');
+    if (clean.length > MAX_COMMAND_CHARS) {
+      const error = new Error(`text is too long (max ${MAX_COMMAND_CHARS} characters, and no place to attach the rest)`);
       error.status = 400;
       throw error;
     }
