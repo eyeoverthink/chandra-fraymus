@@ -372,3 +372,53 @@ The next phase (sheets in the bible) now has a clear shape: a **cast entry from 
 from one picture → the set used as references by every maker**, plus a `firstlast` worker kind for shots that must end
 somewhere specific. A trained character LoRA, lip-sync and stems stay behind the "check licence and size, then ask"
 rule.
+
+## 13. Nine more Dan Kieft videos (transcripts read 2026-12-05): what is new beyond §9–12
+
+Transcripts: `F:/Claude-Work/yt-transcripts/2026-12-05/` (titles in `titles.txt`). Every tool he uses is paid and
+online (Higgsfield, OpenArt, Arcads, Kling, Veo 3, Sora 2, ElevenLabs, n8n + Blotato); what carries over is the
+method, mapped below onto what Chandra already runs on its own machines.
+
+| Video | New here |
+|---|---|
+| *How to Build a Realistic AI Influencer* (IN7bo1_ZPDg) | prompt order (angle → who → pose + place → outfit → skin detail → background detail → **what must not be in frame** → style); the **BOPA** checklist for consistency: Backgrounds, Outfits, Poses, Angles; **many variants in ONE image** (a 3×3 grid of backgrounds, a 2×2 grid of poses) so light and identity match, then upscale the one you want; outfit edits that say "keep the exact same person, face, skin, pose, framing; change only the outfit"; angles stated in **degrees** ("45° to the left"), not "side view"; **a flat, empty reference background confuses later angle changes** (floor painted the wall's colour); motion control from a reference video of a real person |
+| *AI Videos of Yourself with AI VFX* (5pPRDSkssqA) | **edit one frame, carry it through the clip**: film yourself → screenshot → edit the still (pen → candle, fridge → mini fridge, add two characters on the couch) → video-to-video with the edited still as reference; time-lapse = the same shot re-done per season/time of day and cut together; start + end frame transitions for product shots; to sell a composite: rotoscoped cut-outs scaled by keyframes, **added contact shadows, motion blur, slight camera shake** |
+| *AI Lyric Video From Suno Songs* (4He-MET8fik) | one scene per lyric line; **storyboard stills first** (cheap, one minute) to check and fix each scene — wrong lyric, wrong look — **before** any video is made; per-line image prompts written from one style image so every line looks alike; then animate all, then a timeline edit |
+| *AI UGC Ads That Look Real* (YbztbmMtDZM) | **emotion tags in the script** (happy, curious, laughing) change the delivery; a frame from the talking-head take becomes a B-roll still (product put in her hand), animated and **cut in between the talking head**, captions over all; a product reference = **front + side combined in one picture**; a model that cannot take a real-looking person as a start frame still animates the product alone; "replace actor": your own performance drives the character |
+| *AI Agent Makes YouTube Shorts* (flATQz5klNs) | an agent that researches → **asks you to confirm the script** → gathers real sources (**news articles shown on screen with the quoted line highlighted**) → offers **three hooks** (text match cut, object reveal, slide cut) → edits with captions; matches the hook's energy to the topic |
+| *AI Influencer Automation in n8n* (R9c_JQrEtu8) | **batch first**: one character in several places, scripts written in a batch; a folder watcher picks up each finished video, writes the caption and hashtags from its transcript, schedules one post a day; the loop keeps going as new videos land |
+| *Viral AI Videos Using Veo 3* (ngwrLk9WmBc) | repeatable formats (CCTV animals, food creatures, cats being "baked", ASMR cutting glass fruit, unboxings, Bigfoot vlogs); **structured (JSON) prompts**; **hex codes for colours** and **one distinctive signature detail** (pink nail polish, an emerald knife handle) so every video of a channel matches; dialogue fitted to the clip (~8 s a line); reword when a model refuses |
+| *AI Sound Effects* (qyeEb_4jI5s) | sound design in four moves: an **impact hit with reverb** on the title card, an **ambience bed** for the scene, a **sharp hit on the reveal** (jump scare), an eerie drone under the next beat; each sound has a set duration, several are generated and the best kept; the same picture with and without it shows the difference |
+| *Animated Stories with Lip Sync* (X2JDKlhhPtU) | the script gives, per shot, an image prompt, a motion prompt and one line; **each character speaks in a separate shot**, so lip-sync only ever moves one mouth; still → motion → voice → lip-sync → join |
+
+### Mapped onto Chandra
+| His step | Chandra today | Build |
+|---|---|---|
+| Many variants in one image (grid), then pick | cast views painted one at a time, or turned by Wan — the 2026-12-05 run showed both failing: six identical frames, and a navy coat painted olive | **a turnaround sheet painted as one picture** (front, ¾ left, side, ¾ right, back on one plain-but-lit backdrop; identity holds within one image far better than across seeds), cut into panels; each panel **checked by the local vision model against the cast description** (colours, items that should not be there) before it is kept; angles asked in degrees |
+| A flat reference background confuses later angles | cast entries ask for a plain background | the sheet's backdrop is a lit studio floor and wall, not a flat colour; locations stay their own cast kind |
+| Edit one frame, carry it through the clip | Fun Control (depth of a take) + optional reference; SDXL inpaint worker; U²-Net matte | **`looks.edit_clip`**: a person's own clip → one frame edited (inpaint, or a whole-frame repaint) → the clip's depth drives Wan Fun Control with the edited frame as reference → measured with followScore; a real face needs consent |
+| Storyboard stills before video | Make writes and renders in one go; Looks jobs are one shot | a **storyboard stage** for any multi-shot film: every shot's still first (seconds each), shown for approval or a per-shot redo, only then motion — the card time goes where the picture is already right |
+| Lyric video, one scene per line | ACE-Step songs, and Whisper already hears every line with its time (`heard.json`) | **lyric video**: song → heard lines with times → one shot per line (storyboard first) → motion → captions on the heard times; no timing is guessed |
+| Sound design: hit, ambience, reveal, drone | `flat/audio.js` synthesises ten effects; nothing places ambience or hits | a **sound pass** for every film: a reverb hit on the title card, an ambience bed chosen from the scene (weather, place, mood), a hit on reveals/cuts marked by the shot plan, voice ducked over the bed; procedural first (noise + filters + convolution reverb), ACE-Step instrumental for longer drones |
+| Real sources shown on screen, quoted line highlighted | explainers ground on Wikipedia / NOMAD and say so in the lineage | **citation shots**: the headless browser opens the source page, highlights the sentence the narration quotes, and that screenshot is a shot — grounding the viewer can see |
+| Confirm the script, choose one of three hooks | the writer's script goes straight to render | a confirm step for explainers (the approval card already exists) and **three opening variants** written and offered |
+| Emotion tags in the script | VoiceStudio speaks plain lines | check whether VoiceStudio takes an emotion or style; if not, a writer rule that marks the delivery and a pause/pace change Chandra can do itself |
+| Product front + side in one picture | cast `product` kind | the product sheet is a front + side turnaround from the same one-picture method |
+| Signature detail + hex codes | series palette (measured hexes) | a **signature** field in the series bible (one detail every shot carries), pasted with STYLE |
+| Each character speaks in a separate shot | cartoon/comic writers allow two speakers in one shot | a writer rule for any look that will be lip-synced |
+| Folder → caption → scheduled posting | distribution tools exist; nothing posts by itself | a **posting queue**: a finished film gets a caption and tags from its own narration; posting stays behind a person's approval, and every post says it is AI-made |
+
+### Cautions (in addition to §6)
+- **Presenting AI people as real.** Three of these videos sell AI "influencers" that viewers take for real people and
+  have them endorse real brands. Chandra labels its output as AI-made, and a cast member is never a real person's
+  likeness without that person's consent (the cast entry already refuses it).
+- **Franchise characters and real brands** (Mickey Mouse, the xenomorph, Dior, Prime, AirPods) are in the examples;
+  Chandra's recipes already rewrite franchise names, and real brand logos stay out of generated ads.
+- **Posting is outward-facing**: the queue drafts and schedules; a person approves each post.
+
+### What this changes in the build order
+1. **Fix the cast views with a one-picture turnaround sheet + a vision check** — the direct answer to the failed run.
+2. Then the approved character LoRA, trained on views that passed the check.
+3. Storyboard stage + the sound pass — both make every later film better without a download.
+4. `looks.edit_clip` (frame edit carried through a person's own clip) — all parts are already installed.
+5. Lyric videos and citation shots; the posting queue last, behind approval.
