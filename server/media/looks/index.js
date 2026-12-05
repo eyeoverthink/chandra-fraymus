@@ -34,7 +34,7 @@ import { renderStillBatch } from '../studio.js';
 import { noteMedia, mediaMetaFor } from '../media-meta.js';
 import { addSoundPass, BEDS } from '../sound-pass.js';
 import { shotMessages, checkShots, withFraming, shotCount, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
-import { sheetPrompts, splitFigures, cropBox, readView, judgeView, facingOf } from './turnaround.js';
+import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf } from './turnaround.js';
 import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
@@ -724,7 +724,7 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
 
 // ── cast references: one picture → a set of views (docs/WORLD-TO-FILM-OUTLINE.md §12) ──────────────────────────
 const VIEW_SECONDS = 5, VIEW_COUNT = 6;
-const SHEET_PASSES = Math.max(1, Math.min(5, Number(process.env.CAST_SHEET_PASSES) || 3)), VIEW_TARGET = 10, PANEL_HEIGHT = 1024;
+const SHEET_PASSES = Math.max(1, Math.min(5, Number(process.env.CAST_SHEET_PASSES) || 3)), VIEW_TARGET = 10, PANEL_HEIGHT = 1024, FRONT_TRIES = 4;
 /** Picked frames that differ from their neighbours: mean grey difference on a 96 px copy, as measureMotion uses. */
 async function distinctness(paths) {
   const greys = [];
@@ -809,10 +809,31 @@ export function startCastViews({ cast, source = 'api' }) {
 async function castSheets(c, job, outDir) {
   const kept = [], rejected = [], sheets = [];
   const facings = () => new Set(kept.filter(k => k.role === 'body').map(k => k.facing));
-  for (let pass = 1; pass <= SHEET_PASSES; pass++) {
+  // a character's body views: single front portraits (one person per picture, which SDXL paints reliably) and then the
+  // turn below for the other angles; the sheets only add head-and-shoulders views. Five live runs on 2026-12-05 showed
+  // four-up body sheets rarely give the same person facing away.
+  if (c.kind === 'character') {
+    const fp = frontPrompt(c), base = Math.floor(Math.random() * 2 ** 31);
+    job.stage = 'painting front portraits';
+    const got = await paint(Array.from({ length: FRONT_TRIES }, (_, i) => ({ prompt: fp.prompt, negative: fp.negative, width: fp.width, height: fp.height, steps: fp.steps, seed: base + i })), `front portraits of ${c.name}`, job);
+    for (let i = 0; i < got.length; i++) {
+      const r = got[i];
+      if (!r?.ok) { rejected.push({ pass: 'front', role: 'body', problems: [`not painted: ${r?.error || 'no result'}`] }); continue; }
+      job.stage = `checking front portrait ${i + 1} of ${got.length}`;
+      const bytes = readFileSync(r.path), { seen, note } = await readView(bytes);
+      const verdict = seen ? judgeView(seen, c.description, { kind: c.kind, role: 'body' }) : { ok: false, problems: [note] };
+      const facing = facingOf(seen);
+      if (verdict.ok) {
+        noteMedia(basename(r.path), 'cast-view', [`${c.name}: body view, ${facing} (portrait)`, { cast: c.id, series: c.series, role: 'body', facing, pass: 'front', seed: base + i }], { source: 'looks' });
+        kept.push({ name: basename(r.path), role: 'body', facing, seen, from: 'portrait' });
+      } else rejected.push({ pass: 'front', role: 'body', panel: basename(r.path), facing, problems: verdict.problems });
+    }
+  }
+  const sheetRoles = c.kind === 'character' ? ['head'] : ['body', 'head'];
+  for (let pass = 1; pass <= (c.kind === 'character' ? 1 : SHEET_PASSES); pass++) {
     if (kept.length >= VIEW_TARGET && facings().size >= 3) break;
     if (c.kind === 'character' && pass > 1 && kept.filter(k => k.role === 'body' && k.facing === 'front').length >= 1 && kept.length >= 4) break;
-    const seed = Math.floor(Math.random() * 2 ** 31), plan = sheetPrompts(c);
+    const seed = Math.floor(Math.random() * 2 ** 31), plan = sheetPrompts(c).filter(s => sheetRoles.includes(s.role));
     job.stage = `painting turnaround sheet ${pass} of up to ${SHEET_PASSES}`;
     const got = await paint(plan.map(({ role, ...it }) => ({ ...it, seed })), `turnaround of ${c.name}`, job);
     for (let s = 0; s < plan.length; s++) {
@@ -849,7 +870,7 @@ async function castSheets(c, job, outDir) {
   // the turn: SDXL rarely paints the same person facing away, but Wan turns a person in place well (measured
   // 2026-12-05: front → three-quarter → back → side in one 5 s clip, same coat, 7 of 9 frames passed). The best
   // full-body front view is padded (never cropped: cropping cut her head off) and turned; frames that pass are kept.
-  const turnFrom = kept.find(k => k.role === 'body' && k.facing === 'front');
+  const turnFrom = kept.find(k => k.role === 'body' && k.facing === 'front') || kept.find(k => k.role === 'body');
   let turn = null;
   if (c.kind === 'character' && turnFrom && facings().size < 3) {
     const picked = await pickWorker('i2v');

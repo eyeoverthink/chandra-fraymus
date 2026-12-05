@@ -43,6 +43,14 @@ export function sheetPrompts(c) {
   ];
 }
 
+/** One full-body front portrait (one person, one picture): what SDXL paints reliably, and what the turn starts from. */
+export function frontPrompt(c) {
+  const [body] = sheetPrompts(c), hair = describedHair(c.description);
+  const hairNote = hair?.text ? ` The hair is ${hair.text.replace(/^hair /, '').replace(/ hair$/, '')}.` : '';
+  return { role: 'body', width: 704, height: 1216, steps: 30, negative: body.negative.replace(', frames, borders, panels, split screen, collage, photo prints, grid lines', ', frame, border, several people, two people'),
+    prompt: `full-body studio photograph of ${c.kind === 'product' ? `the ${c.description}` : `one person: ${c.description}`}, a real person, standing straight and facing the camera, arms relaxed, the whole body from head to feet in the frame with space above the head.${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 50mm lens` };
+}
+
 // ── cutting a sheet into its figures ─────────────────────────────────────────────────────────────────────────
 /**
  * Find the figures in a sheet from its columns: the backdrop is the median colour of the top rows; a column belongs
