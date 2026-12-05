@@ -32,6 +32,7 @@ async function animeTags(subject) {
 import { pickWorker, runOnWorker } from '../workers.js';
 import { renderStillBatch } from '../studio.js';
 import { noteMedia, mediaMetaFor } from '../media-meta.js';
+import { addSoundPass, BEDS } from '../sound-pass.js';
 import { sheetPrompts, splitFigures, cropBox, readView, judgeView, facingOf } from './turnaround.js';
 import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
 
@@ -109,7 +110,7 @@ const capped = source => AGENT_MOTION_PER_DAY > 0 && source === 'agent' && reque
  * with none free the job fails and says why. A clip that barely moves is not put on the shelf (it cost minutes of
  * GPU time and shows a still). A look, if asked, is applied to the moving clip afterwards.
  */
-export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format = '16:9', look = null, steps, seed, series = null, cast = null, grade = true, consent = false, realFace = false, source = 'api' }) {
+export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format = '16:9', look = null, steps, seed, series = null, cast = null, grade = true, sound = true, bed = null, consent = false, realFace = false, source = 'api' }) {
   const S = requireSeries(series), C = requireCast(cast);
   // a cast entry's first view is the start picture when none is given; a real person's view carries their recorded consent
   if (!file && !dataBase64 && C[0] && castReference(C[0])) { file = castReference(C[0]); if (C[0].realPerson) { realFace = true; consent = !!C[0].consent?.given; } }
@@ -144,11 +145,14 @@ export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format
     const params = { engine: detail.engine || 'wan2.2-ti2v-5b', seconds: secs, frames: detail.frames, size: `${w}x${h}`, steps: detail.steps, seed: detail.seed, from: basename(path), paintedOn: picked.worker.name, motion: motion.overall, scene: motion.scene, drift: motion.drift, camera: asked.camera, folder: outDir };
     let clipPath = out.path, graded = null;
     if (S && grade !== false) { job.stage = `grading to ${S.name}`; graded = await gradeToSeries(out.path, S, join(outDir, 'clip-graded.mp4')); clipPath = graded.out; Object.assign(params, { graded: true, matchBefore: graded.before.score, matchAfter: graded.after.score }); }
+    // Wan clips are silent: an ambience bed chosen from the words (sound: false keeps it silent)
+    let soundPass = null;
+    if (sound !== false) { job.stage = 'laying the sound'; soundPass = await addSoundPass(clipPath, join(outDir, 'clip-sound.mp4'), { prompt: what, bed, hitAt: null }); clipPath = join(outDir, 'clip-sound.mp4'); Object.assign(params, { sound: soundPass.bed }); }
     const made = shelveClip(readFileSync(clipPath), { op: 'motion', note: what, params, source: source === 'agent' ? 'agent' : 'looks' });
     let styled = null;
     if (look) { job.stage = `finishing in ${LOOKS[look].label}`; styled = await convertVideo(join(DATA_DIR, 'video', made), { look, source: 'looks', note: `${LOOKS[look].label}: ${what}` }); }
     const styleMatch = S ? await matchPath(S, join(DATA_DIR, 'video', styled?.file || made)).catch(e => ({ error: e.message })) : null;
-    return { file: styled?.file || made, motion: made, styled: styled?.file || null, look, series: S?.id || null, styleMatch, grade: graded ? { before: graded.before, after: graded.after, cube: basename(graded.cube) } : null, seconds: +(detail.frames / 24).toFixed(2), frames: detail.frames, size: [w, h], seed: detail.seed, steps: detail.steps,
+    return { file: styled?.file || made, motion: made, styled: styled?.file || null, look, series: S?.id || null, styleMatch, sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, grade: graded ? { before: graded.before, after: graded.after, cube: basename(graded.cube) } : null, seconds: +(detail.frames / 24).toFixed(2), frames: detail.frames, size: [w, h], seed: detail.seed, steps: detail.steps,
       generateSeconds: detail.generateSeconds, workerSeconds: r.seconds, paintedOn: picked.worker.name, movement: motion, camera: asked.camera, unloaded: detail.unloaded || [] };
   });
 }
@@ -621,7 +625,7 @@ export function takeFolder(take) {
  * (121 frames at 24 fps); `start` picks where in the take. The result is measured twice before it goes on the shelf:
  * it must move (MOTION_MIN) and it must follow the take (followScore against the depth video it was given).
  */
-export function startFromTake({ take, prompt, anchor = null, start = 0, seconds = 5, format = '16:9', steps, seed, look = null, series = null, cast = null, grade = true, source = 'api' }) {
+export function startFromTake({ take, prompt, anchor = null, start = 0, seconds = 5, format = '16:9', steps, seed, look = null, series = null, cast = null, grade = true, sound = true, bed = null, hit = false, source = 'api' }) {
   const S = requireSeries(series), C = requireCast(cast);
   if (!anchor && C[0] && castReference(C[0])) anchor = castReference(C[0]);   // the cast's look, from its first view
   const what = String(prompt || '').trim();
@@ -703,13 +707,16 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
     // a series grades the whole film with one LUT (grade.cube beside it), so every piece and join shares one colour
     let finalFilm = film, graded = null;
     if (S && grade !== false) { job.stage = `grading to ${S.name}`; graded = await gradeToSeries(film, S, join(outDir, 'film-graded.mp4')); finalFilm = graded.out; }
+    let soundPass = null;
+    if (sound !== false) { job.stage = 'laying the sound'; soundPass = await addSoundPass(finalFilm, join(outDir, 'film-sound.mp4'), { prompt: what, bed, hitAt: hit ? 0.1 : null }); finalFilm = join(outDir, 'film-sound.mp4'); }
     const params = { engine: detail.engine || 'wan2.2-fun-control-5b', take: t.id, start: from, frames: total, pieces: plan.length, size: `${w}x${h}`, steps: detail.steps, seed: pieceSeed, anchor: anchorLabel, paintedOn: picked.worker.name, motion: motion.overall, follow: follow.follow, folder: outDir, joins: drifts };
     if (graded) Object.assign(params, { graded: true, matchBefore: graded.before.score, matchAfter: graded.after.score });
+    if (soundPass) params.sound = soundPass.bed;
     const made = shelveClip(readFileSync(finalFilm), { op: 'from-take', note: what, params, source: source === 'agent' ? 'agent' : 'looks' });
     let styled = null;
     if (look) { job.stage = `finishing in ${LOOKS[look].label}`; styled = await convertVideo(join(DATA_DIR, 'video', made), { look, source: 'looks', note: `${LOOKS[look].label}: ${what}` }); }
     const styleMatch = S ? await matchPath(S, join(DATA_DIR, 'video', styled?.file || made)).catch(e => ({ error: e.message })) : null;
-    return { file: styled?.file || made, film: made, styled: styled?.file || null, take: t.id, series: S?.id || null, styleMatch, grade: graded ? { before: graded.before, after: graded.after, cube: basename(graded.cube) } : null, start: from, seconds: +(total / CONTROL_FPS).toFixed(2), frames: total, pieces: plan, joins: drifts, size: [w, h], seed: pieceSeed, steps: detail.steps,
+    return { file: styled?.file || made, film: made, styled: styled?.file || null, take: t.id, series: S?.id || null, styleMatch, sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, grade: graded ? { before: graded.before, after: graded.after, cube: basename(graded.cube) } : null, start: from, seconds: +(total / CONTROL_FPS).toFixed(2), frames: total, pieces: plan, joins: drifts, size: [w, h], seed: pieceSeed, steps: detail.steps,
       anchor: anchorLabel, follow, movement: motion, lookNote, generateSeconds: +genSeconds.toFixed(1), workerSeconds: +workerSeconds.toFixed(1), paintedOn: picked.worker.name, folder: outDir };
   });
 }
@@ -853,6 +860,20 @@ async function castSheets(c, job, outDir) {
     facings: [...facings()], reasons: [...new Set(rejected.flatMap(r => r.problems))].slice(0, 8), folder: `data/creations/${job.id}` };
 }
 
+/** Lay a sound pass (ambience bed, optional opening hit, ducking under any voice) under a clip on the shelf. */
+export function startSound({ file, prompt = '', bed = null, hit = false, source = 'api' }) {
+  const path = shelfFile(file);
+  if (!isVideo(path)) throw Object.assign(new Error('give a video clip from the shelf'), { status: 400 });
+  if (bed && !BEDS[bed]) throw Object.assign(new Error(`bed must be one of ${Object.keys(BEDS).join(', ')}`), { status: 400 });
+  return enqueue('convert', `sound for ${file}`, async job => {
+    const outDir = join(DATA_DIR, 'creations', job.id); mkdirSync(outDir, { recursive: true });
+    job.stage = 'laying the sound';
+    const s = await addSoundPass(path, join(outDir, 'with-sound.mp4'), { prompt, bed, hitAt: hit ? 0.1 : undefined });
+    const made = shelveClip(readFileSync(join(outDir, 'with-sound.mp4')), { op: 'sound', note: `${s.about}: ${basename(path)}`, params: { from: basename(path), bed: s.bed, why: s.why, hitAt: s.hitAt, ducked: s.ducked }, source: source === 'agent' ? 'agent' : 'looks' });
+    return { file: made, from: basename(path), bed: s.bed, about: s.about, why: s.why, hitAt: s.hitAt, ducked: s.ducked, seconds: s.seconds };
+  });
+}
+
 // ── character LoRA: trained on a cast entry's checked views, then measured against its description alone ──
 const LORA_SCENES = ['sitting at a cafe table by a window, daytime', 'walking along a city pavement, overcast afternoon', 'standing in a kitchen, warm evening light'];
 const tokenFor = c => `${String(c.name).toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 12) || 'cast'}_${randomUUID().replace(/-/g, '').slice(0, 4)}`;
@@ -985,6 +1006,10 @@ export function createLooksTools() {
       description: 'Make reference views of a cast entry (a character, product or place in a series): a character or product is turned around by Wan 2.2 and six views are taken (its picture is painted first from its description when it has none); a place gets three empty plates. The views and a sheet page go on the shelf and become what looks.motion and looks.from_take use when given that cast entry. Runs on fraymus-home; a few minutes. Returns a job id.',
       parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id (series.cast_list)', { minLength: 3 }) }, required: ['cast'], additionalProperties: false },
       execute: async ({ args }) => started(startCastViews({ cast: args.cast, source: 'agent' }), `Making reference views of ${args.cast}`) },
+    { name: 'looks.sound', group: 'looks', risk: 'safe', ownsReply: true,
+      description: `Add sound to a video clip from the shelf: an ambience bed (${Object.keys(BEDS).join(', ')}) chosen from your words or named, an optional impact hit at the start, and the bed lowered under any voice already in the clip. All sound is made on this PC from noise and oscillators. Returns a job id.`,
+      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a video clip', { minLength: 3 }), prompt: str(300, 'What the scene is (the bed is chosen from its words)'), bed: { type: 'string', enum: Object.keys(BEDS) }, hit: { type: 'boolean', description: 'An impact hit at the start' } }, required: ['file'], additionalProperties: false },
+      execute: async ({ args }) => started(startSound({ ...args, source: 'agent' }), `Adding sound to ${args.file}`) },
     { name: 'looks.cast_train', group: 'looks', risk: 'safe', ownsReply: true,
       description: "Train a cast member (a character or product in a series) as a small SDXL LoRA from its checked reference views, so every picture painted with that cast member keeps the same face and outfit. Needs at least 6 views (looks.cast_views). Runs on fraymus-home's card for 20–90 minutes, then paints the same three scenes with and without it and reports which matched the description more often. Returns a job id.",
       parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id (series.cast_list)', { minLength: 3 }), steps: { type: 'integer', minimum: 200, maximum: 3000, description: 'Training steps (default 1600)' } }, required: ['cast'], additionalProperties: false },
@@ -1006,6 +1031,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/rig', route((req, res) => res.status(202).json(view(startRig(req.body || {})))));
   app.post('/api/looks/extend', route((req, res) => res.status(202).json(view(startExtend(req.body || {})))));
   app.post('/api/looks/from-take', route((req, res) => res.status(202).json(view(startFromTake(req.body || {})))));
+  app.post('/api/looks/sound', route((req, res) => res.status(202).json(view(startSound(req.body || {})))));
   app.post('/api/looks/cast-train', route((req, res) => res.status(202).json(view(startCastLora(req.body || {})))));
   app.post('/api/looks/cast-views', route((req, res) => res.status(202).json(view(startCastViews(req.body || {})))));
   app.post('/api/looks/vector', route((req, res) => res.status(202).json(view(startVector(req.body || {})))));
