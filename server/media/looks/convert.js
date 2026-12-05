@@ -480,6 +480,69 @@ export function followScore(control, output, { gap = FOLLOW.gap } = {}) {
   const follow = f / k, baseline = b / k, margin = follow - baseline;
   return { follow: +follow.toFixed(3), baseline: +baseline.toFixed(3), margin: +margin.toFixed(3), frames: n, ok: follow >= FOLLOW.min && margin >= FOLLOW.margin };
 }
+/**
+ * A take longer than one model run (at most `max` frames, 4n+1) is filmed in pieces that overlap by `overlap` frames, so
+ * the same instants are painted twice and the pieces can be cross-faded. Pure: total frames → [{ start, frames }], each
+ * piece 4n+1 frames and at least 5, the first at 0, each next starting `overlap` frames before the previous one ends, the
+ * last ending at or past the take's last frame (the model's frames past the take's end are trimmed after the join).
+ */
+export function planPieces(total, { max = 121, overlap = 12, minLast = 49 } = {}) {
+  const fit = n => Math.max(5, Math.floor((n - 1) / 4) * 4 + 1);
+  if (total <= max) return [{ start: 0, frames: fit(total) }];
+  const out = [];
+  for (let start = 0; ;) {
+    const left = total - start;
+    if (left <= max) {
+      // a short last piece starts earlier (more overlap), so it is long enough to cross-fade into
+      const frames = Math.min(max, Math.max(minLast, Math.ceil((left - 1) / 4) * 4 + 1));
+      out.push({ start: Math.max(out[out.length - 1].start + 1, total - frames), frames });
+      break;
+    }
+    out.push({ start, frames: max });
+    start += max - overlap;
+  }
+  return out;
+}
+/**
+ * Does a piece look like the one before it? Over the overlap both show the same instants of the take: `diff` is the
+ * mean grey difference between the pieces' frames there, `step` the median change between neighbouring frames inside
+ * them (how much the film moves anyway). The look held when diff ≤ max(LOOK.ratio × step, step + LOOK.slack).
+ */
+export const LOOK = Object.freeze({ ratio: 4, slack: 14 });
+export function overlapDrift(tailA, headB) {
+  const n = Math.min(tailA.length, headB.length);
+  if (!n) return { diff: null, step: null, limit: null, ok: false };
+  let diff = 0;
+  for (let i = 0; i < n; i++) diff += greyDiff(tailA[tailA.length - n + i], headB[i]);
+  diff /= n;
+  const steps = [];
+  for (const L of [tailA, headB]) for (let i = 1; i < L.length; i++) steps.push(greyDiff(L[i - 1], L[i]));
+  steps.sort((x, y) => x - y);
+  const step = steps.length ? steps[Math.floor(steps.length / 2)] : 0, limit = Math.max(LOOK.ratio * step, step + LOOK.slack);
+  return { diff: +diff.toFixed(2), step: +step.toFixed(2), limit: +limit.toFixed(2), ok: diff <= limit };
+}
+/**
+ * Pieces [{ path, start, frames }] laid on the take's own frame timeline and cross-faded over the last `overlap` frames
+ * each shares with the one before (a piece that starts earlier than that is trimmed at its head), cut to `total` frames.
+ */
+export async function crossfadeJoin(pieces, out, { overlap, fps, total }) {
+  const enc = ['-r', String(fps), '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '17', '-movflags', '+faststart', out];
+  if (pieces.length === 1) { await run('ffmpeg', ['-v', 'error', '-y', '-i', pieces[0].path, '-frames:v', String(total), ...enc]); return; }
+  const args = ['-v', 'error', '-y'];
+  for (const p of pieces) args.push('-i', p.path);
+  let chain = '', last = '[0:v]', end = pieces[0].start + pieces[0].frames;
+  for (let k = 1; k < pieces.length; k++) {
+    const p = pieces[k], skip = end - overlap - p.start;
+    if (skip < 0) throw new Error(`piece ${k + 1} starts after the overlap with piece ${k}`);
+    chain += `[${k}:v]trim=start_frame=${skip},setpts=PTS-STARTPTS[p${k}];`;
+    const tag = k === pieces.length - 1 ? '[x]' : `[x${k}]`;
+    chain += `${last}[p${k}]xfade=transition=fade:duration=${(overlap / fps).toFixed(4)}:offset=${((end - overlap) / fps).toFixed(4)}${tag};`;
+    last = tag; end = p.start + p.frames;
+  }
+  args.push('-filter_complex', chain.replace(/;$/, ''), '-map', '[x]', '-frames:v', String(total), ...enc);
+  await run('ffmpeg', args);
+}
+
 /** Every frame of a clip as 96 px wide grey arrays (for followScore). */
 export async function greyFrames(path, w = 96) {
   const info = await probe(path), h = Math.max(2, Math.round(w * info.h / info.w / 2) * 2), size = w * h;

@@ -94,16 +94,19 @@
   var FACADES = [[0.72, 0.69, 0.64], [0.62, 0.6, 0.58], [0.66, 0.46, 0.38], [0.78, 0.74, 0.66], [0.55, 0.57, 0.6], [0.7, 0.62, 0.52], [0.5, 0.52, 0.56], [0.82, 0.8, 0.76]];
   // a building stands on the lowest ground under its outline (b.base): on a slope its uphill walls go into the ground
   // instead of leaving a gap downhill; storeys are counted from that base
-  function building(mesh, b, id) {
+  // aoWall(x, y, z, nx, nz) → 0–1, how much sky a point on a wall sees (baked ambient occlusion), or none (all 1)
+  function building(mesh, b, id, aoWall) {
     var r = b.ring, h = b.h, base = b.base || 0, seed = hash(id);
     var col = b.col ? b.col : b.target ? [0.74, 0.36, 0.3] : h > 40 ? [0.42 + seed * 0.12, 0.5 + seed * 0.1, 0.58 + seed * 0.08] : FACADES[Math.floor(seed * FACADES.length)];
     var u = 0, n = r.length;
+    // a wall is cut at 8 m when taller, so the darkening at its foot is not stretched over its whole height
+    var rows = h > 10 ? [0, 8, h] : [0, h];
     for (var i = 0; i < n; i++) {
       var a = r[i], c = r[(i + 1) % n], dx = c[0] - a[0], dz = c[1] - a[1], L = Math.hypot(dx, dz);
       if (L < 0.05) continue;
       var nx = dz / L, nz = -dx / L;   // outward for a ring with positive area() (see city-data.js)
-      var V = function (x, y, z, uu) { return [x, base + y, z, nx, 0, nz, uu, y, col, 1, h, seed]; };
-      mesh.quad(V(a[0], 0, a[1], u), V(c[0], 0, c[1], u + L), V(c[0], h, c[1], u + L), V(a[0], h, a[1], u));
+      var V = function (x, y, z, uu) { var o = aoWall ? aoWall(x, base + y, z, nx, nz) : 1; return [x, base + y, z, nx * o, 0, nz * o, uu, y, col, 1, h, seed]; };
+      for (var q = 0; q + 1 < rows.length; q++) mesh.quad(V(a[0], rows[q], a[1], u), V(c[0], rows[q], c[1], u + L), V(c[0], rows[q + 1], c[1], u + L), V(a[0], rows[q + 1], a[1], u));
       u += L;
     }
     var roof = [col[0] * 0.62, col[1] * 0.62, col[2] * 0.64];
@@ -114,22 +117,35 @@
   // ── shaders ────────────────────────────────────────────────────────────────────────────────────────────────────
   var VS = [
     'attribute vec3 aPos; attribute vec3 aNorm; attribute vec2 aUv; attribute vec3 aCol; attribute float aKind; attribute vec2 aExtra;',
-    'uniform mat4 uProj; uniform mat4 uView;',
-    'varying vec3 vPos; varying vec3 vNorm; varying vec2 vUv; varying vec3 vCol; varying float vKind; varying vec2 vExtra;',
-    'void main(){ vPos=aPos; vNorm=aNorm; vUv=aUv; vCol=aCol; vKind=aKind; vExtra=aExtra; gl_Position=uProj*uView*vec4(aPos,1.0); }'].join('\n');
+    'uniform mat4 uProj; uniform mat4 uView; uniform mat4 uLight;',
+    'varying vec3 vPos; varying vec3 vNorm; varying vec2 vUv; varying vec3 vCol; varying float vKind; varying vec2 vExtra; varying vec4 vLight;',
+    'void main(){ vPos=aPos; vNorm=aNorm; vUv=aUv; vCol=aCol; vKind=aKind; vExtra=aExtra; vLight=uLight*vec4(aPos,1.0); gl_Position=uProj*uView*vec4(aPos,1.0); }'].join('\n');
+  // the shadow pass: depth seen from the sun, packed into RGBA (WebGL 1 has no depth texture without an extension)
+  var SVS = 'attribute vec3 aPos; uniform mat4 uLight; void main(){ gl_Position = uLight*vec4(aPos,1.0); }';
+  var SFS = ['precision highp float;',
+    'void main(){ vec4 e = fract(gl_FragCoord.z * vec4(1.0, 255.0, 65025.0, 16581375.0)); e -= e.yzww * vec4(1.0/255.0, 1.0/255.0, 1.0/255.0, 0.0); gl_FragColor = e; }'].join('\n');
   var FS = [
     'precision highp float;',
-    'varying vec3 vPos; varying vec3 vNorm; varying vec2 vUv; varying vec3 vCol; varying float vKind; varying vec2 vExtra;',
+    'varying vec3 vPos; varying vec3 vNorm; varying vec2 vUv; varying vec3 vCol; varying float vKind; varying vec2 vExtra; varying vec4 vLight;',
+    'uniform sampler2D uShadow; uniform float uShadowOn; uniform float uShadowTexel;',
+    'float unpackD(vec4 e){ return dot(e, vec4(1.0, 1.0/255.0, 1.0/65025.0, 1.0/16581375.0)); }',
+    // 1 = in sunlight, 0 = in shadow; a 3x3 percentage-closer filter softens the edges
+    'float sunlit(float ndl){ if (uShadowOn < 0.5) return 1.0; vec3 p = vLight.xyz / vLight.w * 0.5 + 0.5; if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 || p.z > 1.0) return 1.0;',
+    '  float bias = 0.0008 + 0.003*(1.0 - ndl); float s = 0.0; for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++) s += step(p.z - bias, unpackD(texture2D(uShadow, p.xy + vec2(float(i), float(j))*uShadowTexel)));',
+    '  return s / 9.0; }',
     'uniform vec3 uEye; uniform vec3 uSun; uniform vec3 uSky; uniform sampler2D uAtlas; uniform float uTime;',
     'uniform float uAmb; uniform float uSunAmt; uniform vec2 uFog; uniform float uWet; uniform float uNight;',
     'uniform float uPass; uniform float uDepthFar;',
     'float h21(vec2 p){ p = mod(p, 251.0); vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }',
     'void main(){',
-    '  vec3 c = vCol; vec3 n = normalize(vNorm); float k = vKind;',
+    // ambient occlusion rides in the normal's length (baked at load: 1 = open sky, less where buildings hide it)
+    '  vec3 c = vCol; float ao = clamp(length(vNorm), 0.0, 1.0); vec3 n = vNorm / max(ao, 0.001); float k = vKind;',
+    '  float ndl = max(dot(n, uSun), 0.0); float sl = sunlit(ndl);',
     // render passes for a take: 1 clay (grey forms, sun shading only), 2 depth (near white, far black)
     '  if (uPass > 1.5) { float dd = 1.0 - clamp(log(1.0 + distance(vPos, uEye)) / log(1.0 + uDepthFar), 0.0, 1.0); gl_FragColor = vec4(vec3(dd), 1.0); return; }',
-    '  if (uPass > 0.5) { float sh = 0.36 + 0.64*max(dot(n, uSun), 0.0); vec3 g = vec3(0.76) * sh; if (k > 2.5 && k < 7.5) g *= 0.82; gl_FragColor = vec4(g, 1.0); return; }',
-    '  float light = uAmb + 0.62*uSunAmt*max(dot(n, uSun), 0.0);',
+    '  if (uPass > 0.5) { float sh = 0.36*ao + 0.64*ndl*sl; vec3 g = vec3(0.76) * sh; if (k > 2.5 && k < 7.5) g *= 0.82; gl_FragColor = vec4(g, 1.0); return; }',
+    // ambient from the sky dome (a little more from above), dimmed where buildings hide the sky; the sun only where it reaches
+    '  float light = uAmb*ao*(0.82 + 0.18*n.y) + 0.62*uSunAmt*ndl*sl;',
     '  if (k > 0.5 && k < 1.5) {',                      // walls: storeys of windows, a glass shopfront at street level
     '    float fw = 3.1, fh = 3.4; float y = vUv.y; float H = vExtra.x;',
     '    vec2 cell = vec2(vUv.x/fw, (y-0.4)/fh); vec2 f = fract(cell);',
@@ -139,7 +155,10 @@
     '      else c *= 0.72;',
     '    } else if (y < H - 0.9 && f.x > 0.18 && f.x < 0.82 && f.y > 0.22 && f.y < 0.8) {',
     '      float lit = step(0.8 - 0.45*uNight, h21(floor(cell) + floor(vExtra.y*61.0)));',
-    '      vec3 glass = mix(vec3(0.2,0.26,0.32), uSky*0.9, 0.35 + 0.35*n.y + 0.2*h21(floor(cell)));',
+    // glass reflects more sky at grazing angles (Fresnel), and the sun where it is lit
+    '      float fres = pow(1.0 - abs(dot(normalize(uEye - vPos), n)), 3.0);',
+    '      vec3 glass = mix(vec3(0.2,0.26,0.32), uSky*0.9, 0.3 + 0.2*h21(floor(cell)) + 0.5*fres);',
+    '      glass += vec3(1.0,0.95,0.85)*0.35*uSunAmt*sl*pow(max(dot(reflect(normalize(vPos - uEye), n), uSun), 0.0), 40.0);',
     '      c = mix(glass, vec3(1.0,0.86,0.58), lit); if (lit > 0.5) light = 1.0;',
     '    }',
     '    if (y > H - 0.6) c *= 0.82;',                    // parapet
@@ -635,6 +654,63 @@
     }
     var greens = (spec.green || []).map(function (r) { return { ring: r }; });
     B.forEach(function (b) { var lo = Infinity; b.ring.forEach(function (p) { lo = Math.min(lo, G(p[0], p[1])); }); b.base = isFinite(lo) ? lo : 0; });
+
+    // ── baked ambient occlusion: how much sky each wall, street and patch of ground sees, once at load ──────────────
+    // A 2 m grid holds the top of the tallest building in each cell. From a point, look out along a few directions
+    // and find the highest angle a building rises to; the sky left over is the light that point gets from the sky.
+    var LIGHTING = spec.lighting !== false;
+    var OC = 2, ON = Math.ceil(ext * 2.6 / OC), OH = ON * OC / 2, occ = new Float32Array(ON * ON).fill(-1e9);
+    if (LIGHTING) B.forEach(function (b) {
+      var top = b.base + b.h, r = b.ring, bb = bbox(r);
+      var j0 = Math.max(0, Math.floor((bb[1] + OH) / OC)), j1 = Math.min(ON - 1, Math.floor((bb[3] + OH) / OC));
+      for (var j = j0; j <= j1; j++) {
+        var z = -OH + (j + 0.5) * OC, xs = [];
+        for (var a = 0, c = r.length - 1; a < r.length; c = a++) { var za = r[a][1], zc = r[c][1]; if ((za > z) !== (zc > z)) xs.push(r[a][0] + (z - za) / (zc - za) * (r[c][0] - r[a][0])); }
+        xs.sort(function (p, q) { return p - q; });
+        for (var k = 0; k + 1 < xs.length; k += 2) {
+          var i0 = Math.max(0, Math.floor((xs[k] + OH) / OC)), i1 = Math.min(ON - 1, Math.floor((xs[k + 1] + OH) / OC));
+          for (var i = i0; i <= i1; i++) { var o = j * ON + i; if (top > occ[o]) occ[o] = top; }
+        }
+      }
+    });
+    function occAt(x, z) { var i = Math.floor((x + OH) / OC), j = Math.floor((z + OH) / OC); return i < 0 || j < 0 || i >= ON || j >= ON ? -1e9 : occ[j * ON + i]; }
+    // sky seen along one direction from (x, y, z): 1 = open to the horizon, 0 = a wall rising straight up
+    function openAlong(x, y, z, dx, dz, start, reach) {
+      var best = 0;
+      for (var d = start; d <= reach; d += d < 12 ? 1.5 : 3) { var hh = occAt(x + dx * d, z + dz * d) - y; if (hh > 0) { var ang = Math.atan2(hh, d); if (ang > best) best = ang; } }
+      return 1 - best / (Math.PI / 2);
+    }
+    var WALL_DIRS = [-0.9, -0.45, 0, 0.45, 0.9];
+    function aoWall(x, y, z, nx, nz) {
+      var s = 0;
+      for (var q = 0; q < WALL_DIRS.length; q++) { var a = WALL_DIRS[q], ca = Math.cos(a), sa = Math.sin(a); s += openAlong(x, y, z, nx * ca - nz * sa, nx * sa + nz * ca, 1.5, 80); }
+      var open = s / WALL_DIRS.length, foot = Math.min(1, 0.72 + 0.28 * Math.min(1, (y - G(x, z)) / 2.5));   // the wall's foot meets the ground
+      return Math.max(0.3, (0.38 + 0.62 * open) * foot);
+    }
+    // the ground: 8 directions round the sky, cached per 2 m cell and blended between cells
+    var groundAo = new Float32Array(ON * ON).fill(-1), GD = [];
+    for (var q8 = 0; q8 < 8; q8++) GD.push([Math.cos(q8 * Math.PI / 4), Math.sin(q8 * Math.PI / 4)]);
+    function aoCell(i, j) {
+      i = Math.max(0, Math.min(ON - 1, i)); j = Math.max(0, Math.min(ON - 1, j));
+      var o = j * ON + i;
+      if (groundAo[o] < 0) {
+        var x = -OH + (i + 0.5) * OC, z = -OH + (j + 0.5) * OC, y = G(x, z) + 0.2, s = 0;
+        for (var q = 0; q < 8; q++) s += openAlong(x, y, z, GD[q][0], GD[q][1], 1, 60);
+        groundAo[o] = Math.max(0.35, 0.3 + 0.7 * s / 8);
+      }
+      return groundAo[o];
+    }
+    function aoGround(x, z) {
+      var fx = (x + OH) / OC - 0.5, fz = (z + OH) / OC - 0.5, i = Math.floor(fx), j = Math.floor(fz), u = fx - i, w = fz - j;
+      return (aoCell(i, j) * (1 - u) + aoCell(i + 1, j) * u) * (1 - w) + (aoCell(i, j + 1) * (1 - u) + aoCell(i + 1, j + 1) * u) * w;
+    }
+    // scale the normals of a finished mesh's ground-lying vertices (water keeps full light)
+    function bakeGround(m) {
+      for (var v = 0; v < m.v.length; v += 14) {
+        var kind = m.v[v + 11]; if (kind > 5.5 && kind < 6.5) continue;
+        var o = aoGround(m.v[v], m.v[v + 2]); m.v[v + 3] *= o; m.v[v + 4] *= o; m.v[v + 5] *= o;
+      }
+    }
     // solid: the ground, buildings, signs (depth-tested); over: water and streets laid on the ground (drawn after it)
     var groundM = new Mesh(), solidM = new Mesh(), overM = new Mesh();
     flat(groundM, [[-ext * 1.6, -ext * 1.6], [ext * 1.6, -ext * 1.6], [ext * 1.6, ext * 1.6], [-ext * 1.6, ext * 1.6]].reverse(), -0.5, [0.42, 0.42, 0.4], 0);
@@ -644,7 +720,7 @@
     R.forEach(function (r) { if (!r.path) strip(overM, r.line, r.w + 4.5, 0.04, [0.62, 0.61, 0.58], 4, G); });
     R.forEach(function (r) { if (r.path) strip(overM, r.line, r.w, 0.05, [0.7, 0.68, 0.62], 4, G); else strip(overM, r.line, r.w, 0.06, [0.2, 0.2, 0.22], 3, G); });
     R.forEach(function (r) { if (r.major) strip(overM, r.line, 0.25, 0.08, [0.95, 0.8, 0.2], 7, G); });
-    B.forEach(function (b, i) { building(solidM, b, i + 1); });
+    B.forEach(function (b, i) { building(solidM, b, i + 1, LIGHTING ? aoWall : null); });
     // signs: a two-sided board on a post, facing the nearest street
     var signs = (spec.signs || []).slice(0, 160), atlas = signs.length ? signAtlas(signs) : null;
     var segs = [];
@@ -706,18 +782,64 @@
       });
     });
 
+    var aoStart = performance.now();
+    if (LIGHTING) { bakeGround(groundM); bakeGround(overM); }
+    state.lighting = { on: LIGHTING, aoMs: Math.round(performance.now() - aoStart), shadows: false, shadowRenders: 0 };
+
     var prog = gl.createProgram();
-    gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VS)); gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
+    gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VS)); gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FS));
+    gl.bindAttribLocation(prog, 0, 'aPos'); gl.linkProgram(prog);   // aPos at 0 in both programs: one set of pointers serves both
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { state.glError = gl.getProgramInfoLog(prog); return; }
     gl.useProgram(prog);
     function upload(m) { var buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(m.v), gl.STATIC_DRAW); return { buf: buf, count: m.v.length / 14 }; }
     var groundG = upload(groundM), solidG = upload(solidM), overG = upload(overM);
+
+    // ── sun shadows: the buildings and signs drawn from the sun into a 2048² map round the walker, redrawn only
+    // when the walker has moved SHADOW_MOVE metres (cars and people are not in it, so it stays valid while they move)
+    var SHADOW_SIZE = 2048, SHADOW_HALF = 240, SHADOW_MOVE = 25, shadow = null;
+    if (LIGHTING) {
+      try {
+        var sprog = gl.createProgram();
+        gl.attachShader(sprog, compile(gl, gl.VERTEX_SHADER, SVS)); gl.attachShader(sprog, compile(gl, gl.FRAGMENT_SHADER, SFS));
+        gl.bindAttribLocation(sprog, 0, 'aPos'); gl.linkProgram(sprog);
+        if (!gl.getProgramParameter(sprog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(sprog));
+        var stex = gl.createTexture(); gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, stex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, SHADOW_SIZE, SHADOW_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        var sfb = gl.createFramebuffer(), srb = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, srb); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, SHADOW_SIZE, SHADOW_SIZE);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, sfb);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, stex, 0);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, srb);
+        var ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.activeTexture(gl.TEXTURE0);
+        if (!ok) throw new Error('shadow framebuffer incomplete');
+        shadow = { prog: sprog, tex: stex, fb: sfb, uLight: gl.getUniformLocation(sprog, 'uLight'), at: null, mat: null };
+        state.lighting.shadows = true;
+      } catch (e) { state.lighting.shadowError = String(e.message || e).slice(0, 200); shadow = null; }
+    }
+    // column-major 4×4 helpers for the sun's camera
+    function mul4(a, b) { var o = new Array(16); for (var c = 0; c < 4; c++) for (var r = 0; r < 4; r++) { var s = 0; for (var k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s; } return o; }
+    function sunMatrix(cx, cy, cz, d) {
+      var R = 900, ex = cx + d[0] * R, ey = cy + d[1] * R, ez = cz + d[2] * R;
+      var fx = -d[0], fy = -d[1], fz = -d[2];                                     // forward: toward the ground
+      var ux0 = 0, uy0 = 1, uz0 = 0; if (Math.abs(fy) > 0.98) { uy0 = 0; uz0 = 1; }
+      var sx = fy * uz0 - fz * uy0, sy = fz * ux0 - fx * uz0, sz = fx * uy0 - fy * ux0, sL = Math.hypot(sx, sy, sz); sx /= sL; sy /= sL; sz /= sL;
+      var ux = sy * fz - sz * fy, uy = sz * fx - sx * fz, uz = sx * fy - sy * fx;
+      var view = [sx, ux, -fx, 0, sy, uy, -fy, 0, sz, uz, -fz, 0, -(sx * ex + sy * ey + sz * ez), -(ux * ex + uy * ey + uz * ez), fx * ex + fy * ey + fz * ez, 1];
+      var l = -SHADOW_HALF, r = SHADOW_HALF, n = 1, f = R * 2;
+      var proj = [2 / (r - l), 0, 0, 0, 0, 2 / (r - l), 0, 0, 0, 0, -2 / (f - n), 0, 0, 0, -(f + n) / (f - n), 1];
+      return mul4(proj, view);
+    }
     var dynBuf = gl.createBuffer(), dynArr = new Float32Array(traffic.maxVerts * 14);
     state.mountMs = Math.round(performance.now() - mountStart);
     state.triangles = (groundG.count + solidG.count + overG.count) / 3; state.relief = spec.ground ? spec.ground.relief || 0 : 0;
     var attrs = [['aPos', 3, 0], ['aNorm', 3, 3], ['aUv', 2, 6], ['aCol', 3, 8], ['aKind', 1, 11], ['aExtra', 2, 12]].map(function (a) { return [gl.getAttribLocation(prog, a[0]), a[1], a[2]]; });
     function bind(g) { gl.bindBuffer(gl.ARRAY_BUFFER, g.buf); attrs.forEach(function (a) { if (a[0] < 0) return; gl.enableVertexAttribArray(a[0]); gl.vertexAttribPointer(a[0], a[1], gl.FLOAT, false, 56, a[2] * 4); }); }
-    var U = {}; ['uProj', 'uView', 'uEye', 'uSun', 'uSky', 'uAtlas', 'uTime', 'uAmb', 'uSunAmt', 'uFog', 'uWet', 'uNight', 'uPass', 'uDepthFar'].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+    var U = {}; ['uProj', 'uView', 'uEye', 'uSun', 'uSky', 'uAtlas', 'uTime', 'uAmb', 'uSunAmt', 'uFog', 'uWet', 'uNight', 'uPass', 'uDepthFar', 'uLight', 'uShadow', 'uShadowOn', 'uShadowTexel'].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+    gl.uniform1i(U.uShadow, 1); gl.uniform1f(U.uShadowTexel, 1 / SHADOW_SIZE); gl.uniform1f(U.uShadowOn, 0);
+    gl.uniformMatrix4fv(U.uLight, false, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
     if (atlas) {
       var tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
@@ -862,6 +984,7 @@
       });
       if (townG) gl.deleteBuffer(townG.buf);
       townG = m.v.length ? upload(m) : null;
+      if (shadow) shadow.at = null;   // new buildings in the Town: redraw the sun's view
     };
     state.structures = 0;
     if (pendingStructures) { applyStructures(pendingStructures); pendingStructures = null; }
@@ -1070,7 +1193,26 @@
 
     var last = performance.now(), t0 = last;
     var DEPTH_FAR = 400, FOV = 1.15;
+    var sunDir = [sun[0] / sl, sun[1] / sl, sun[2] / sl];
+    function updateShadow() {
+      if (!shadow) return;
+      if (!shadow.at || Math.hypot(state.x - shadow.at[0], state.z - shadow.at[1]) > SHADOW_MOVE) {
+        shadow.at = [state.x, state.z];
+        shadow.mat = sunMatrix(state.x, G(state.x, state.z), state.z, sunDir);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, shadow.fb); gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+        gl.clearColor(1, 1, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.useProgram(shadow.prog); gl.uniformMatrix4fv(shadow.uLight, false, shadow.mat);
+        gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.depthFunc(gl.LESS); gl.disable(gl.POLYGON_OFFSET_FILL);
+        bind(solidG); gl.drawArrays(gl.TRIANGLES, 0, solidG.count);
+        if (townG) { bind(townG); gl.drawArrays(gl.TRIANGLES, 0, townG.count); }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.useProgram(prog);
+        state.lighting.shadowRenders++;
+      }
+      gl.uniformMatrix4fv(U.uLight, false, shadow.mat); gl.uniform1f(U.uShadowOn, 1);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, shadow.tex); gl.activeTexture(gl.TEXTURE0);
+    }
     function draw(now, dt, pass) {
+      updateShadow();
       var w = canvas.clientWidth, h = canvas.clientHeight;
       if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
       gl.viewport(0, 0, w, h);

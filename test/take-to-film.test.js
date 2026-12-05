@@ -72,3 +72,45 @@ print(json.dumps(out))`;
   assert.ok(!noRefClasses.includes('LoadImage'), 'no picture is loaded');
   assert.ok(!noRefInputs.includes('ref_image') && noRefInputs.includes('control_video'));
 });
+
+test('a long take is planned as overlapping pieces of at most 121 frames that cover it', async () => {
+  const { planPieces } = await import('../server/media/looks/convert.js');
+  assert.deepEqual(planPieces(121), [{ start: 0, frames: 121 }]);
+  assert.deepEqual(planPieces(30), [{ start: 0, frames: 29 }]);
+  for (const total of [122, 140, 241, 400, 720]) {
+    const plan = planPieces(total);
+    assert.equal(plan[0].start, 0);
+    for (const p of plan) { assert.equal((p.frames - 1) % 4, 0, `${p.frames} is 4n+1`); assert.ok(p.frames <= 121 && p.frames >= 49, `${total}: piece of ${p.frames}`); }
+    for (let k = 1; k < plan.length; k++) assert.ok(plan[k - 1].start + plan[k - 1].frames - plan[k].start >= 12, `${total}: pieces ${k} and ${k + 1} share at least 12 frames`);
+    const last = plan[plan.length - 1];
+    assert.ok(last.start + last.frames >= total, `${total}: covered`);
+  }
+});
+
+test('the look across a join: the same instants painted alike pass, a different look fails', async () => {
+  const { overlapDrift } = await import('../server/media/looks/convert.js');
+  const f = (v, t) => Uint8Array.from({ length: 64 }, (_, i) => Math.max(0, Math.min(255, v + ((i + t) % 8) * 3)));
+  const a = Array.from({ length: 12 }, (_, t) => f(100, t)), same = Array.from({ length: 12 }, (_, t) => f(104, t)), other = Array.from({ length: 12 }, (_, t) => f(180, t));
+  assert.ok(overlapDrift(a, same).ok, JSON.stringify(overlapDrift(a, same)));
+  assert.equal(overlapDrift(a, other).ok, false, JSON.stringify(overlapDrift(a, other)));
+});
+
+test('pieces are cross-faded on the take timeline into one clip of the right length', async t => {
+  const { crossfadeJoin, greyFrames } = await import('../server/media/looks/convert.js');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'chandra-join-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // piece 1 dark (frames 0-120), piece 2 light (frames 91-139): the join fades over frames 109-120
+  const mk = (file, grey, n) => spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `color=c=0x${grey}${grey}${grey}:s=96x54:r=24`, '-frames:v', String(n), '-pix_fmt', 'yuv420p', join(dir, file)]);
+  mk('a.mp4', '20', 121); mk('b.mp4', 'e0', 49);
+  const out = join(dir, 'film.mp4');
+  await crossfadeJoin([{ path: join(dir, 'a.mp4'), start: 0, frames: 121 }, { path: join(dir, 'b.mp4'), start: 91, frames: 49 }], out, { overlap: 12, fps: 24, total: 140 });
+  const frames = await greyFrames(out);
+  assert.equal(frames.length, 140, 'one frame per take frame');
+  const mean = i => frames[i].reduce((s, v) => s + v, 0) / frames[i].length;
+  assert.ok(mean(100) < 60, `before the fade: piece 1 (${mean(100)})`);
+  assert.ok(mean(114) > 60 && mean(114) < 200, `inside the fade: a mix (${mean(114)})`);
+  assert.ok(mean(130) > 200, `after the fade: piece 2 (${mean(130)})`);
+});
