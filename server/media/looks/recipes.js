@@ -138,6 +138,13 @@ export const RECIPES = Object.freeze({
     style: 'mid-century modern superhero family adventure, 1960s retro-futurist architecture, sleek red supersuits with simple emblems, stylised characters with exaggerated proportions, spy-thriller lighting in warm orange and teal',
     negative: 'photo, realistic, gritty, text, watermark, logo', post: null,
   },
+  // the plain realistic picture (2026-12-04, a home-screen request for "a real photograph … cinematic film still"
+  // found no recipe at all and the agent invented a look called "film")
+  photoreal: {
+    label: 'Realistic photograph', aliases: ['photoreal', 'photorealistic', 'realistic', 'real photograph', 'a real photograph', 'photograph', 'photo', 'film still', 'cinematic film still', 'cinematic', 'cinematic still', 'live action', '35mm', '35mm film', 'documentary photo', 'film photo'],
+    style: 'realistic photograph, natural light and true colours, real materials and textures, believable people, 35mm lens, shallow depth of field, subtle film grain, cinematic composition',
+    negative: 'cartoon, anime, illustration, painting, 3d render, cgi, plastic skin, oversaturated, text, watermark, logo, deformed hands, extra fingers', post: null,
+  },
   '8bit': { label: '8-bit', aliases: ['8-bit', '8 bit', 'nes', 'pixel art'], style: 'detailed pixel art scene, video game background', negative: 'photo, blurry, text', post: '8bit' },
   '2bit': { label: '2-bit', aliases: ['2-bit', '2 bit', 'game boy', 'gameboy'], style: 'monochrome pixel art scene, simple shapes', negative: 'photo, blurry, text', post: '2bit' },
   ascii: { label: 'ASCII', aliases: ['ascii', 'ascii art', 'text art'], style: 'high-contrast black and white illustration, strong silhouettes', negative: 'blurry, text', post: 'ascii' },

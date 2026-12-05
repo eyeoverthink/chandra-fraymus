@@ -36,6 +36,8 @@ import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterO
 
 const sharp = createRequire(import.meta.url)('sharp');
 const MEDIA_DIR = join(DATA_DIR, 'media');
+// a look name the agent made up: say what the looks are, and that leaving it out keeps the picture's own look
+const unknownLook = look => Object.assign(new Error(`"${look}" is not a look. Looks: ${LOOK_NAMES.join(', ')}. To keep the picture as it is (a realistic clip of a realistic picture), leave look out; for a realistic picture use looks.generate with the photoreal recipe.`), { status: 400 });
 const jobs = new Map();
 let chain = Promise.resolve();
 const clip = (s, n) => String(s ?? '').slice(0, n);
@@ -77,7 +79,7 @@ export function startConvert({ file, dataBase64, ext, look, consent = false, rea
 /** Start a camera move on a still (optionally in a look). */
 export function startAnimate({ file, dataBase64, ext, move = 'push-in', seconds = 5, look = null, format = '16:9', consent = false, realFace = false, source = 'api' }) {
   if (!CAMERA_MOVE_NAMES.includes(move)) throw Object.assign(new Error(`unknown camera move: ${move}. Moves: ${CAMERA_MOVE_NAMES.join(', ')}`), { status: 400 });
-  if (look && !LOOKS[look]) throw Object.assign(new Error(`unknown look: ${look}`), { status: 400 });
+  if (look && !LOOKS[look]) throw unknownLook(look);
   const path = inputPath({ file, dataBase64, ext });
   if (isVideo(path)) throw Object.assign(new Error('a camera move is made from a still picture; to restyle a video use convert'), { status: 400 });
   return enqueue('animate', `${move} on ${basename(path)}${look ? ` in ${LOOKS[look].label}` : ''}`, () => animateStill(readFileSync(path), { move, seconds, look, format, consent, realFace, source }));
@@ -110,7 +112,7 @@ export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format
   const S = requireSeries(series);
   const what = String(prompt || '').trim();
   if (what.length < 3) throw Object.assign(new Error('say what should move in the picture (prompt)'), { status: 400 });
-  if (look && !LOOKS[look]) throw Object.assign(new Error(`unknown look: ${look}`), { status: 400 });
+  if (look && !LOOKS[look]) throw unknownLook(look);
   if (realFace && consent !== true) throw Object.assign(new Error("a real person's face is only animated with that person's consent: pass consent: true once they agreed"), { status: 422, code: 'consent_required' });
   if (capped(source)) {
     const dayAgo = Date.now() - 86_400_000;
@@ -234,7 +236,7 @@ async function paint(items, purpose, job) {
  * from the picture seen from the front (`colour: 'picture'`) or left as clay (`colour: 'clay'`).
  */
 export function startAvatar({ file, dataBase64, ext, prompt, model = null, look = null, colour = 'picture', seconds = 6, format = '1:1', steps, seed, consent = false, realFace = false, source = 'api' }) {
-  if (look && !LOOKS[look]) throw Object.assign(new Error(`unknown look: ${look}`), { status: 400 });
+  if (look && !LOOKS[look]) throw unknownLook(look);
   if (realFace && consent !== true) throw Object.assign(new Error("a real person's face is only made into a 3-D model with that person's consent: pass consent: true once they agreed"), { status: 422, code: 'consent_required' });
   const words = String(prompt || '').trim();
   const path = file || dataBase64 ? inputPath({ file, dataBase64, ext }) : null;
@@ -566,7 +568,7 @@ export async function composeStrip(paths, captions, { panelW = 800, panelH = 550
  */
 export function startRig({ file, dataBase64, ext, rig = 'bullet-time', seconds = 5, look = null, format = '16:9', consent = false, realFace = false, source = 'api' }) {
   if (!RIGS[rig]) throw Object.assign(new Error(`unknown camera rig: ${rig}. Rigs: ${RIG_NAMES.join(', ')}`), { status: 400 });
-  if (look && !LOOKS[look]) throw Object.assign(new Error(`unknown look: ${look}`), { status: 400 });
+  if (look && !LOOKS[look]) throw unknownLook(look);
   if (realFace && consent !== true) throw Object.assign(new Error("a real person is only cut out of a picture with that person's consent: pass consent: true once they agreed"), { status: 422, code: 'consent_required' });
   const path = inputPath({ file, dataBase64, ext });
   if (isVideo(path)) throw Object.assign(new Error('a camera rig is filmed from a still picture'), { status: 400 });
@@ -620,7 +622,7 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
   const S = requireSeries(series);
   const what = String(prompt || '').trim();
   if (what.length < 3) throw Object.assign(new Error('say what the film should look like (prompt): the place, light, style'), { status: 400 });
-  if (look && !LOOKS[look]) throw Object.assign(new Error(`unknown look: ${look}`), { status: 400 });
+  if (look && !LOOKS[look]) throw unknownLook(look);
   const t = takeFolder(take);
   // anchor: a shelf picture whose look to follow, 'take' = the take's own colour frame, 'none' = the prompt alone
   const anchorMode = !anchor || anchor === 'none' ? 'none' : anchor === 'take' ? 'take' : 'file';
