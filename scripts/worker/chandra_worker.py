@@ -50,7 +50,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.10.1"
+VERSION = "1.11.0"
 KINDS = ("stills", "i2v", "control", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe", "lora")
 LORA_TIMEOUT_S = 3 * 3600
 SAFE_TOKEN = re.compile(r"^[a-z][a-z0-9_]{2,39}$")
@@ -739,6 +739,29 @@ class Worker:
         threading.Thread(target=self.run, args=(j,), daemon=True).start()
         return 202, self.public(j)
 
+    def cancel(self, jid):
+        """Stop a running job: its own subprocess (training, a render) is killed and ComfyUI is interrupted; the job
+        ends as an error that says it was cancelled, and its finally-blocks release the card lock."""
+        j = self.jobs.get(jid)
+        if not j:
+            return 404, {"error": "no such job"}
+        if j["state"] != "running":
+            return 409, {"error": f"the job is {j['state']}", "state": j["state"]}
+        j["cancelled"] = True
+        j["stage"] = "cancelling"
+        proc = j.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            if self.comfy_alive():
+                http_json(self.a.comfy_url + "/interrupt", {}, timeout=10)
+        except Exception:
+            pass
+        return 202, self.public(j)
+
     def run(self, j):
         t0 = time.time()
         try:
@@ -752,7 +775,8 @@ class Worker:
                             "outputs": {f["name"]: f["sha256"] for f in j["files"]}, "detail": j.get("detail"), "finishedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
             j["state"], j["stage"], j["progress"] = "done", "done", 1.0
         except Exception as e:
-            j["state"], j["error"], j["seconds"] = "error", f"{e.__class__.__name__}: {e}"[:600], round(time.time() - t0, 1)
+            msg = "cancelled by the hub" if j.get("cancelled") else f"{e.__class__.__name__}: {e}"[:600]
+            j["state"], j["error"], j["seconds"] = "error", msg, round(time.time() - t0, 1)
         finally:
             with self.lock:
                 self.busy = None
@@ -1137,6 +1161,7 @@ print(json.dumps([{"start": round(s.start, 1), "end": round(s.end, 1), "text": s
             env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "0")}
             with open(log_path, "w", encoding="utf-8", errors="replace") as log:
                 proc = subprocess.Popen(cmd, cwd=kdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+                j["proc"] = proc
                 buf = b""
                 while True:
                     chunk = proc.stdout.read(512)
@@ -1159,6 +1184,9 @@ print(json.dumps([{"start": round(s.start, 1), "end": round(s.end, 1), "text": s
                             last = {"step": step, "loss": float(lm.group(1)) if lm else last["loss"]}
                             j["progress"] = round(step / max(1, total), 3)
                             j["stage"] = f"training {step} of {total} steps" + (f", loss {last['loss']:.4f}" if last["loss"] is not None else "")
+                    if j.get("cancelled"):
+                        proc.kill()
+                        raise RuntimeError("cancelled by the hub")
                     if time.time() - t0 > LORA_TIMEOUT_S:
                         proc.kill()
                         raise RuntimeError(f"training did not finish in {LORA_TIMEOUT_S // 3600} h")
@@ -1473,6 +1501,9 @@ def make_handler(w: Worker):
                 return self.send(400, {"error": f"bad request body: {e}"[:200]})
             if parts == ["jobs"]:
                 code, obj = w.submit(body)
+                return self.send(code, obj)
+            if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "cancel":
+                code, obj = w.cancel(parts[1])
                 return self.send(code, obj)
             if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "ack":
                 code, obj = w.ack(parts[1], body.get("nonce"))

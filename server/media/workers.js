@@ -254,6 +254,14 @@ export function workerCardGuard({ host }) {
   return null;
 }
 
+/** Stop a job running on a worker (worker 1.11+): its process is killed, ComfyUI interrupted, the card lock released. */
+export async function cancelOnWorker(workerName, jobId) {
+  const worker = CONFIG.workers.find(w => w.name === workerName);
+  if (!worker) throw Object.assign(new Error(`no worker named "${workerName}"`), { status: 404 });
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{2,60}$/.test(String(jobId))) throw Object.assign(new Error('not a job id'), { status: 400 });
+  return call(worker, `/jobs/${jobId}/cancel`, { method: 'POST', body: {} });
+}
+
 export function installWorkerRoutes(app) {
   // the model pool skips a machine whose card is rendering for us, or is held by something that is not a language model
   if (CONFIG.workers.length) setHostGuard(workerCardGuard);
@@ -262,4 +270,5 @@ export function installWorkerRoutes(app) {
     configured: CONFIG.workers.map(w => ({ name: w.name, url: w.url, host: w.host, routeClass: w.routeClass, via: w.tunnel ? `ssh tunnel to ${w.tunnel.user}@${w.tunnel.host}:${w.tunnel.remotePort}` : 'direct' })), refused: CONFIG.refused,
     tokenFile: TOKEN_FILE, status: await workersStatus({ fresh: req.query.fresh === '1' }), jobs: workerJobs(req.query.limit),
   })));
+  app.post('/api/studio/workers/:name/jobs/:id/cancel', (req, res, next) => cancelOnWorker(req.params.name, req.params.id).then(r => res.status(202).json(r)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e))));
 }
