@@ -270,11 +270,11 @@ async function runGame(id, { request, file, plate, model = null }) {
       fixes = r.fixes;
       spec = { ...r.spec, tiles: K.level.generate({ seed: r.spec.seed, cols: 64, rows: 14, difficulty: r.spec.difficulty }) };
     }
-    // a 3-D character from the shelf as the hero (its side view), whatever the level came from
+    // a 3-D character from the shelf as the hero (seen three-quarters on), whatever the level came from
     if (model) {
       setG(id, { stage: 'drawing the hero from the 3-D model' });
       spec.hero = await dataUrl(await heroFromModel(readFileSync(shelfFile(model))), { height: 160 });
-      notes.push(`the hero is ${model}, drawn from its side`);
+      notes.push(`the hero is ${model}, drawn three-quarters on`);
     }
     const win = K.level.reachable(spec.tiles), W = spec.tiles[0].length;
     if (win.maxCol < W - 3) throw new Error(`the level cannot be won (the search reaches column ${win.maxCol} of ${W})`);
