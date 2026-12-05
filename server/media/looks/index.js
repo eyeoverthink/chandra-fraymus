@@ -610,7 +610,9 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
   if (what.length < 3) throw Object.assign(new Error('say what the film should look like (prompt): the place, light, style'), { status: 400 });
   if (look && !LOOKS[look]) throw Object.assign(new Error(`unknown look: ${look}`), { status: 400 });
   const t = takeFolder(take);
-  const anchorPath = anchor ? shelfFile(anchor) : null;
+  // anchor: a shelf picture whose look to follow, 'take' = the take's own colour frame, 'none' = the prompt alone
+  const anchorMode = !anchor || anchor === 'none' ? 'none' : anchor === 'take' ? 'take' : 'file';
+  const anchorPath = anchorMode === 'file' ? shelfFile(anchor) : null;
   if (anchorPath && isVideo(anchorPath)) throw Object.assign(new Error('anchor must be a picture'), { status: 400 });
   const [w, h] = MOTION_SIZES[format] || MOTION_SIZES['16:9'];
   const secs = Math.max(1, Math.min(CONTROL_MAX_FRAMES / CONTROL_FPS, Number(seconds) || 5));
@@ -626,17 +628,17 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
     const control = join(outDir, 'control.mp4');
     const vf = `fps=${CONTROL_FPS},scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}`;
     await runCmd('ffmpeg', ['-v', 'error', '-y', '-ss', String(from), '-i', join(t.dir, 'depth.mp4'), '-vf', vf, '-frames:v', String(frames), '-c:v', 'libx264', '-crf', '12', '-pix_fmt', 'yuv420p', control]);
-    let refBytes;
-    if (anchorPath) refBytes = await coverPng(readFileSync(anchorPath), w, h);
-    else {
+    let refBytes = null;
+    if (anchorMode === 'file') refBytes = await coverPng(readFileSync(anchorPath), w, h);
+    else if (anchorMode === 'take') {
       const first = join(outDir, 'first-colour.png');
       await runCmd('ffmpeg', ['-v', 'error', '-y', '-ss', String(from), '-i', join(t.dir, 'color.mp4'), '-frames:v', '1', first]);
       refBytes = await coverPng(readFileSync(first), w, h);
     }
-    writeFileSync(join(outDir, 'ref.png'), refBytes);
+    if (refBytes) writeFileSync(join(outDir, 'ref.png'), refBytes);
     job.stage = `${picked.worker.name}: sending the take`;
     const r = await runOnWorker(picked.worker, { id: `${job.id}-control`, kind: 'control', spec: { prompt: what, frames, width: w, height: h, ...(steps ? { steps: Number(steps) } : {}), ...(Number.isInteger(seed) ? { seed } : {}) },
-      files: { 'ref.png': refBytes, 'control.mp4': readFileSync(control) }, purpose: `film from take ${t.id}: ${clip(what, 120)}` },
+      files: { ...(refBytes ? { 'ref.png': refBytes } : {}), 'control.mp4': readFileSync(control) }, purpose: `film from take ${t.id}: ${clip(what, 120)}` },
       { outDir, onProgress: (s, p) => { job.stage = `${picked.worker.name}: ${s}`; job.progress = Math.min(0.85, Number(p) || 0); }, timeoutMs: 2_400_000 });
     const out = r.outputs.find(o => o.name === 'clip.mp4');
     if (!out) throw new Error('the worker finished without a clip');
@@ -646,7 +648,7 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
     if (motion.overall < MOTION_MIN) throw new Error(`the film barely moves (difference ${motion.overall} of at least ${MOTION_MIN}); not put on the shelf. It is in ${outDir}`);
     if (!follow.ok) throw new Error(`the film does not follow the take (change maps agree ${follow.follow}, against ${follow.baseline} for the take played backwards; needs ≥ ${FOLLOW.min} and a margin of ${FOLLOW.margin}); not put on the shelf. It is in ${outDir}`);
     const detail = r.receipt.detail || {};
-    const params = { engine: detail.engine || 'wan2.2-fun-control-5b', take: t.id, start: from, frames: detail.frames, size: `${w}x${h}`, steps: detail.steps, seed: detail.seed, anchor: anchorPath ? basename(anchorPath) : 'first colour frame', paintedOn: picked.worker.name, motion: motion.overall, follow };
+    const params = { engine: detail.engine || 'wan2.2-fun-control-5b', take: t.id, start: from, frames: detail.frames, size: `${w}x${h}`, steps: detail.steps, seed: detail.seed, anchor: anchorMode === 'file' ? basename(anchorPath) : anchorMode === 'take' ? "the take's colour frame" : 'none (prompt only)', paintedOn: picked.worker.name, motion: motion.overall, follow };
     const made = shelveClip(readFileSync(out.path), { op: 'from-take', note: what, params, source: source === 'agent' ? 'agent' : 'looks' });
     let styled = null;
     if (look) { job.stage = `finishing in ${LOOKS[look].label}`; styled = await convertVideo(join(DATA_DIR, 'video', made), { look, source: 'looks', note: `${LOOKS[look].label}: ${what}` }); }
@@ -705,7 +707,7 @@ export function createLooksTools() {
       execute: async ({ args }) => started(startVector({ ...args, source: 'agent' }), `Tracing ${args.file} as ${VECTOR_STYLES[args.style || 'cutout']?.label || 'vector art'}`) },
     { name: 'looks.from_take', group: 'looks', risk: 'safe', ownsReply: true,
       description: 'Turn a camera take recorded in a walkable city into a film: Wan 2.2 Fun Control follows the take\'s depth video (layout and camera move) and paints it as the prompt says (place, light, style), up to 5 s per run. Pass the take id from a rendered take (take-xxxxxxxx); optionally an anchor picture from the shelf for the look. Runs on fraymus-home\'s card and takes a few minutes; the film is kept only if it moves and follows the take. Returns a job id.',
-      parameters: { type: 'object', properties: { take: str(20, 'Rendered take id, like take-69bb621c', { minLength: 13 }), prompt: str(600, 'What the film should look like: place, light, style', { minLength: 3 }), anchor: str(160, 'Optional shelf picture whose look to follow'), start: { type: 'number', minimum: 0, maximum: 60, description: 'Seconds into the take' }, seconds: { type: 'integer', minimum: 1, maximum: 5 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum }, required: ['take', 'prompt'], additionalProperties: false },
+      parameters: { type: 'object', properties: { take: str(20, 'Rendered take id, like take-69bb621c', { minLength: 13 }), prompt: str(600, 'What the film should look like: place, light, style', { minLength: 3 }), anchor: str(160, 'Optional: a shelf picture whose look to follow, or "take" for the take colour frame; default none = the prompt sets the look'), start: { type: 'number', minimum: 0, maximum: 60, description: 'Seconds into the take' }, seconds: { type: 'integer', minimum: 1, maximum: 5 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum }, required: ['take', 'prompt'], additionalProperties: false },
       execute: async ({ args }) => started(startFromTake({ ...args, source: 'agent' }), `Filming take ${args.take}`) },
     { name: 'looks.status', group: 'looks', risk: 'safe',
       description: 'Progress and result of a looks job (convert, animate, generate): status, stage and the files made.',

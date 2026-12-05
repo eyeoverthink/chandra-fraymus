@@ -50,7 +50,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 KINDS = ("stills", "i2v", "control", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
@@ -186,10 +186,11 @@ def clean_i2v(spec: dict, job_id: str) -> dict:
             "prefix": f"chandra-i2v-{job_id}"}
 
 
-def fun_control_workflow(ref_name: str, control_name: str, c: dict) -> dict:
+def fun_control_workflow(ref_name, control_name: str, c: dict) -> dict:
     """Wan 2.2 Fun Control 5B: a reference picture (what it looks like) + a control video (depth: where things are and how the
-    camera moves) -> frames. Native nodes only: LoadVideo -> GetVideoComponents feeds the control video as images."""
-    return {
+    camera moves) -> frames. Native nodes only: LoadVideo -> GetVideoComponents feeds the control video as images.
+    ref_name None = no reference: the look comes from the prompt alone (a blocky reference picture leaks into the film)."""
+    wf = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": FUN_CONTROL_UNET, "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": WAN_FILES["clip"][1], "type": "wan", "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": WAN_FILES["vae"][1]}},
@@ -207,6 +208,10 @@ def fun_control_workflow(ref_name: str, control_name: str, c: dict) -> dict:
         "12": {"class_type": "VAEDecode", "inputs": {"samples": ["11", 0], "vae": ["3", 0]}},
         "13": {"class_type": "SaveImage", "inputs": {"filename_prefix": c["prefix"], "images": ["12", 0]}},
     }
+    if ref_name is None:
+        del wf["7"]
+        del wf["10"]["inputs"]["ref_image"]
+    return wf
 
 
 def clean_control(spec: dict, job_id: str) -> dict:
@@ -826,11 +831,12 @@ class Worker:
         c = clean_control(j["spec"], j["id"])
         d = os.path.join(self.job_dir(j["id"]), "in")
         ref, ctl = os.path.join(d, "ref.png"), os.path.join(d, "control.mp4")
-        for f in (ref, ctl):
-            if not os.path.exists(f):
-                raise ValueError(f"{os.path.basename(f)} is missing")
+        if not os.path.exists(ctl):
+            raise ValueError("control.mp4 is missing")
         rn, cn = f"chandra-control-{j['id']}.png", f"chandra-control-{j['id']}.mp4"
-        self._wan_clip(j, c, {ref: rn, ctl: cn}, fun_control_workflow(rn, cn, c), "wan2.2-fun-control-5b",
+        has_ref = os.path.exists(ref)                      # no ref.png = the look comes from the prompt alone
+        inputs = {ref: rn, ctl: cn} if has_ref else {ctl: cn}
+        self._wan_clip(j, c, inputs, fun_control_workflow(rn if has_ref else None, cn, c), "wan2.2-fun-control-5b",
                        f"chandra-worker control {j['id']} ({c['frames']} frames, Wan 2.2 Fun Control)")
 
     def _wan_clip(self, j, c, inputs, workflow, engine, holder):

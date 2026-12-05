@@ -55,15 +55,20 @@ out.append(sorted(n["class_type"] for n in g.values()))
 ctl = [n for n in g.values() if n["class_type"] == "Wan22FunControlToVideo"][0]["inputs"]
 out.append({k: ctl[k] for k in ("length", "width", "height")})
 out.append("control" in w.KINDS and w.VERSION)
+g2 = w.fun_control_workflow(None, "control.mp4", out[0])
+out.append([sorted(n["class_type"] for n in g2.values()), sorted([n for n in g2.values() if n["class_type"] == "Wan22FunControlToVideo"][0]["inputs"])])
 print(json.dumps(out))`;
   const r = spawnSync(python, ['-I', '-c', code], { encoding: 'utf8', timeout: 30_000 });
   assert.equal(r.status, 0, r.stderr);
-  const [a, b, noFrames, noPrompt, classes, ctl, version] = JSON.parse(r.stdout.trim().split('\n').pop());
+  const [a, b, noFrames, noPrompt, classes, ctl, version, [noRefClasses, noRefInputs]] = JSON.parse(r.stdout.trim().split('\n').pop());
   assert.equal(a.frames, 121, 'at most 5 s at 24 fps');
   assert.equal(b.frames, 29, 'cut to 4n+1');
   assert.deepEqual([a.width, a.height], [960, 544]);
   assert.equal(noFrames, 'refused'); assert.equal(noPrompt, 'refused');
   for (const n of ['UNETLoader', 'CLIPLoader', 'VAELoader', 'LoadImage', 'LoadVideo', 'GetVideoComponents', 'Wan22FunControlToVideo', 'KSampler', 'VAEDecode', 'SaveImage']) assert.ok(classes.includes(n), n);
   assert.deepEqual(ctl, { length: 121, width: 960, height: 544 });
-  assert.equal(version, '1.9.0');
+  assert.equal(version, '1.9.1');
+  // no reference picture: the look comes from the prompt alone (a blocky take frame leaks into the film)
+  assert.ok(!noRefClasses.includes('LoadImage'), 'no picture is loaded');
+  assert.ok(!noRefInputs.includes('ref_image') && noRefInputs.includes('control_video'));
 });
