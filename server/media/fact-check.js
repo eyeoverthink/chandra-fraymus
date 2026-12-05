@@ -94,7 +94,9 @@ export async function sourcesReel({ check, url, format = '16:9', dir, title = 'f
   const shots = [];
   for (const p of picks) {
     try {
-      const r = await shoot({ url, quote: p.line, seconds, format });
+      // the shot looks for the SOURCE sentence the check found, not the narration: the page holds many sentences that
+      // share the narration's words (the first tides reel highlighted Newton's Principia for a line about the opening)
+      const r = await shoot({ url, quote: p.sentence, seconds, format });
       shots.push({ n: p.n, line: p.line, sentence: r.sentence, score: r.score, png: r.png, clip: r.clip });
     } catch (e) { shots.push({ n: p.n, line: p.line, error: e.message }); }
   }

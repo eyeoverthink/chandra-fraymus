@@ -455,6 +455,8 @@ async function makeVideo(id, plan, opts) {
     if (!script.ok) throw new Error(`the supplied script was refused: ${script.reason}`);
     script.attempts = 0; script.writtenBy = 'supplied by the caller';
   } else {
+    // an explainer states facts, so it is written from a source when one can be found (as the flat look is)
+    if (plan.style === 'explainer') { setJob(id, { stage: 'reading about the subject', progress: 0.01 }); plan = await withFacts(plan); }
     setJob(id, { stage: 'writing', progress: 0.02 });
     script = await writeScript(plan, (attempt, who) => setJob(id, { stage: `writing: ${who}${attempt > 1 ? `, attempt ${attempt}` : ''}` }));
   }
@@ -510,6 +512,8 @@ async function makeVideo(id, plan, opts) {
   const voiced = plan.voice === 'silent' ? 'silent' : [...voice.engines].join('+') || 'none';
   if (master) noteMedia(name, 'create', [plan.request, { style: plan.style, palette: plan.palette, format: plan.format, seconds: done.result.duration_s, scenes: script.scenes.length, backdrops: backdrops.info.made, title: script.title, voice: voiced, job: id, renderer: 'fraymus-video-studio' }], { source: 'creation' });
   try { rmSync(join(outDir, 'work'), { recursive: true, force: true }); } catch (e) { console.error('[creation] cleanup:', e.message); }
+  const cited = { output: {} };
+  const { factCheck, sources } = master && plan.style === 'explainer' ? await checkAndCite(id, plan, script.scenes.map(sc => sc.say), dir, script.title, opts, cited) : { factCheck: null, sources: null };
   // Lineage: everything needed to say how this file came to be, and to make it again or change one line
   try {
     writeFileSync(join(dir, 'lineage.json'), JSON.stringify({ job: id, request: plan.request, plan, cast: castInfo,
@@ -517,17 +521,20 @@ async function makeVideo(id, plan, opts) {
       backdrops: backdrops.info,
       voice: { engine: voiced, voices: [...voice.voices], chosen: picked, synthSeconds: +voice.seconds.toFixed(1), offline: voiced === 'sapi' || voiced === 'piper' || voiced === 'silent' || (voiced === 'voicestudio' && VOICESTUDIO.routeClass === 'local') }, wordTiming: ready.wordTiming,
       renderer: { name: 'fraymus-video-studio', renderedOn, note: renderNote, receipt: done.receipt ? { digest: done.receipt.digest, worker: done.receipt.worker, finishedAt: done.receipt.finishedAt } : null, recipe: plan.style, repo: STUDIO_REPO, python: ready.pythonVersion, workers: 1, renderSeconds: done.result.render_s },
-      output: { file: name, seconds: done.result.duration_s, pages, pdf }, madeAt: new Date().toISOString() }, null, 2), 'utf8');
+      facts: plan.style === 'explainer' ? (plan.facts ? { source: plan.facts.source, url: plan.facts.url, chars: plan.facts.text.length, note: plan.factsNote } : { source: null, note: plan.factsNote || 'a script was supplied', warning: 'written from the model\'s memory: read it before showing it to anyone' }) : undefined,
+      factCheck: cited.factCheck,
+      output: { file: name, seconds: done.result.duration_s, pages, pdf, sources: cited.output.sources }, madeAt: new Date().toISOString() }, null, 2), 'utf8');
   } catch (e) { console.error('[creation] lineage:', e.message); }
   return {
     kind: master ? 'video' : 'pages', file: name, url: `/api/hermes/artifacts/media?kind=${master ? 'video' : 'image'}&id=${name}`, pages, pdf, title: script.title, seconds: done.result.duration_s, renderSeconds: done.result.render_s,
     scenes: script.scenes.length, words: script.words, scriptAttempts: script.attempts, scriptRefusals: script.refusals || [], scriptBy: script.writtenBy, scriptFixes: script.fixes,
     cast: castInfo.map(c => ({ name: c.name, look: c.look, sprite: c.template })), backdrops: backdrops.info, voice: voiced, voiceWhy: picked.why, voices: [...voice.voices], wordTiming: ready.wordTiming, renderedOn, renderNote, folder: dir, files: (done.result.files || []).map(f => basename(f)),
+    factsFrom: plan.facts?.source || null, factsNote: plan.factsNote || null, factCheck: factSummary(factCheck), sources: sources ? { file: sources.file || null, note: sources.note } : null,
   };
 }
 
 /** Words in a request that are about the film, not its subject. */
-const NOT_SUBJECT = /\b(make|create|draw|generate|render|give me|i want|please|me|you|your|an?|the|is|are|does|do|\d+(?:\.\d+)?\s*-?\s*(?:seconds?|secs?|minutes?|mins?)|vertical|square|kurzgesagt|flat|vector|style|styled|animation|animated|motion|graphics?|story|short|shorts|video|film|movie|cartoon|explainer|told to the viewer as you|about|of|on|how|why|in a nutshell)\b/gi;
+const NOT_SUBJECT = /\b(make|create|draw|generate|render|give me|i want|please|me|you|your|an?|the|is|are|does|do|\d+(?:\.\d+)?\s*-?\s*(?:seconds?|secs?|minutes?|mins?)|vertical|square|kurzgesagt|flat|vector|style|styled|animation|animated|motion|graphics?|story|short|shorts|video|film|movie|cartoon|explainer|narrated|narrator|narration|explains?|explained|explaining|has|have|had|what|works?|told to the viewer as you|about|of|on|how|why|in a nutshell)\b/gi;
 
 /** Wikipedia's free, keyless API as a grounding source: search → [{title, key}], intro(key) → the article's opening. */
 export const onlineWikiSource = {
@@ -613,6 +620,29 @@ export async function groundFacts(request, { sources = groundingSources() } = {}
   return { text: null, why: `${unreachable.length ? unreachable.join('; ') : 'no source is configured'}: written from the model's memory` };
 }
 
+/** A film written from a source: judge every narrated line against it, then film the best-supported ones (never throws). */
+async function checkAndCite(id, plan, lines, dir, title, opts, lineage) {
+  if (!plan.facts?.text) return { factCheck: null, sources: null };
+  const factCheck = checkLines(lines, plan.facts.text);
+  lineage.factCheck = factCheck;
+  try { writeFileSync(join(dir, 'fact-check.json'), JSON.stringify(factCheck, null, 1), 'utf8'); } catch (e) { console.error('[creation] fact-check:', e.message); }
+  let sources = null;
+  if (opts.citations !== false && process.env.CREATION_CITATIONS !== '0') {
+    setJob(id, { stage: 'filming the sources', progress: 0.98 });
+    sources = await sourcesReel({ check: factCheck, url: plan.facts.url, format: plan.format, dir, title }).catch(e => ({ shots: [], note: e.message }));
+    lineage.output = { ...(lineage.output || {}), sources };
+  }
+  return { factCheck, sources };
+}
+const factSummary = fc => (fc ? { judged: fc.judged, supported: fc.supported, unsupported: fc.lines.filter(l => l.verdict === 'unsupported').map(l => ({ n: l.n, line: l.line, why: l.why })) } : null);
+
+/** Facts for a film: the caller's, else a lookup of the request's subject. Returns the plan with `facts`/`factsNote`. */
+async function withFacts(plan) {
+  const facts = plan.episode ? (plan.episode.facts || { text: null, why: 'an act of an episode whose premise had no source' })
+    : plan.suppliedFacts ? { ...plan.suppliedFacts, why: `supplied: ${plan.suppliedFacts.source}` } : await groundFacts(plan.request);
+  return { ...plan, facts: facts.text ? { text: facts.text, source: facts.source, url: facts.url } : null, factsNote: facts.why };
+}
+
 /**
  * The flat vector look: plan → check against the numbered rules → record each line → cut the pictures to the
  * words → render on the CPU → measure the film. Nothing here uses the graphics card or the video studio.
@@ -629,9 +659,7 @@ async function makeFlat(id, plan, opts) {
   } else {
     setJob(id, { stage: 'reading about the subject', progress: 0.01 });
     // an act uses the facts looked up once for its episode's premise (its own request is "act 2 of …")
-    const facts = plan.episode ? (plan.episode.facts || { text: null, why: 'an act of an episode whose premise had no source' })
-      : plan.suppliedFacts ? { ...plan.suppliedFacts, why: `supplied: ${plan.suppliedFacts.source}` } : await groundFacts(plan.request);
-    plan = { ...plan, facts: facts.text ? { text: facts.text, source: facts.source, url: facts.url } : null, factsNote: facts.why };
+    plan = await withFacts(plan);
     setJob(id, { stage: 'planning shots', progress: 0.02 });
     script = await writeScript(plan, (attempt, who) => setJob(id, { stage: `planning shots: ${who}${attempt > 1 ? `, attempt ${attempt}` : ''}` }));
   }
@@ -694,24 +722,13 @@ async function makeFlat(id, plan, opts) {
   if (gm.grade) lineage.output.grade = gm.grade;
   lineage.output.morphs = render.morphs || [];
   // Fact check against the source the writer was given, and a sources reel of citation shots (never fails the film)
-  let factCheck = null, sources = null;
-  if (plan.facts?.text) {
-    factCheck = checkLines(shots.map(s => s.say), plan.facts.text);
-    lineage.factCheck = factCheck;
-    writeFileSync(join(dir, 'fact-check.json'), JSON.stringify(factCheck, null, 1), 'utf8');
-    if (opts.citations !== false && process.env.CREATION_CITATIONS !== '0') {
-      setJob(id, { stage: 'filming the sources', progress: 0.98 });
-      sources = await sourcesReel({ check: factCheck, url: plan.facts.url, format: plan.format, dir, title: script.title }).catch(e => ({ shots: [], note: e.message }));
-      lineage.output.sources = sources;
-    }
-  }
+  const { factCheck, sources } = await checkAndCite(id, plan, shots.map(s => s.say), dir, script.title, opts, lineage);
   try { writeFileSync(join(dir, 'lineage.json'), JSON.stringify(lineage, null, 2), 'utf8'); } catch (e) { console.error('[creation] lineage:', e.message); }
   return { kind: 'video', file: name, url: `/api/hermes/artifacts/media?kind=video&id=${name}`, pages: [], pdf: null, title: script.title, seconds: +render.seconds.toFixed(2), renderSeconds: render.renderSeconds, morphs: render.morphs || [],
     scenes: shots.length, words: script.words, scriptAttempts: script.attempts, scriptRefusals: script.refusals || [], scriptBy: script.writtenBy, scriptFixes: script.fixes,
     cast: script.cast.map(n => ({ name: n, look: FLAT_CAST[n]?.title, sprite: 'flat character' })), rules: script.rules, checks: verdict.checks, factsFrom: plan.facts?.source || null, factsNote: plan.factsNote || null,
     voice: voiced, voiceWhy: picked.why, voices: [...voices], renderedOn: 'this PC (CPU)', folder: dir, files: [basename(master)], grade: gm.grade,
-    factCheck: factCheck ? { judged: factCheck.judged, supported: factCheck.supported, unsupported: factCheck.lines.filter(l => l.verdict === 'unsupported').map(l => ({ n: l.n, line: l.line, why: l.why })) } : null,
-    sources: sources ? { file: sources.file || null, note: sources.note } : null };
+    factCheck: factSummary(factCheck), sources: sources ? { file: sources.file || null, note: sources.note } : null };
 }
 
 async function makeStill(id, plan, opts) {
@@ -781,7 +798,7 @@ export async function createFromRequest({ request, kind, style, seconds, format,
   }
   // facts the caller already has (a Kolibri lesson, kolibri-lessons.js): used instead of a Wikipedia lookup
   if (facts && String(facts.text || '').trim()) {
-    if (!isVector(plan.style)) return { accepted: false, reason: 'facts_need_vector_look', message: 'Supplied facts are used by the flat and stick looks only.', plan, summary: describePlan(plan) };
+    if (!isVector(plan.style) && plan.style !== 'explainer') return { accepted: false, reason: 'facts_need_vector_look', message: 'Supplied facts are used by the flat, stick and explainer looks only.', plan, summary: describePlan(plan) };
     plan = { ...plan, suppliedFacts: { text: clip(String(facts.text).trim(), 6000), source: clip(facts.source || 'supplied by the caller', 160), url: facts.url ? clip(facts.url, 400) : null } };
   }
   if (plan.kind) plan = settleKind(plan, plan.kind);

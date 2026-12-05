@@ -167,7 +167,8 @@ function explainerMessages(plan, feedback) {
     '- No emoji, no quotation marks inside a line, plain ASCII punctuation only. "title" is at most 28 characters.',
     '- Stay on what was asked for.',
   ].join('\n');
-  return [{ role: 'system', content: system }, { role: 'user', content: `Request: ${plan.request}` + (feedback ? `\n\nYour previous script was refused: ${feedback} Write it again and fix that.` : '') }];
+  const facts = plan.facts?.text ? `\n\nFACTS from ${plan.facts.source} — explain the idea from these; say nothing that contradicts them; where they give a number, a date or a cause, use that one; do not add claims they do not make:\n${plan.facts.text}` : '';
+  return [{ role: 'system', content: system }, { role: 'user', content: `Request: ${plan.request}${facts}` + (feedback ? `\n\nYour previous script was refused: ${feedback} Write it again and fix that.` : '') }];
 }
 
 const cleanShort = (raw, maxWords) => wordsOf(String(raw ?? '').normalize('NFKD').replace(/[^\x20-\x7E]/g, '').replace(/["#>_`|\\@]/g, ' ').replace(/^(?:\s*[-+x*]\s+)+/i, '').replace(/\s+/g, ' ').trim()).slice(0, maxWords).join(' ');

@@ -71,10 +71,10 @@ const HIGHLIGHT = `(text) => {
       const mark = document.createElement('mark'); mark.style.cssText = 'background:#ffe066;color:#111;padding:3px 0';
       range.surroundContents(mark);
     }
-    // the sentence's first line a little below the top, so a long sentence is read from its start
+    // the sentence's first line in the middle, so a long sentence is read from its start
     const first = p.querySelector('mark');
-    (first || p).scrollIntoView({ block: 'start' });
-    window.scrollBy(0, -Math.round(window.innerHeight * 0.22));
+    // centred works whichever element scrolls (with overflow-x hidden the body does, and window.scrollY stays 0)
+    (first || p).scrollIntoView({ block: 'center', inline: 'nearest' });
     return true;
   }
   return false;
@@ -96,7 +96,7 @@ export async function citationShot({ url, quote, seconds = 5, format = '16:9', f
     const best = bestSentence(paragraphs, quote);
     if (!best || best.score < MATCH_MIN) return { best, shot: null };
     // fixed headers and cookie bars would sit on top of the sentence
-    await page.addStyleTag({ content: 'header,.vector-header-container,.mw-header,#cookie,.cookie,[role=banner]{display:none!important} body{zoom:1.15}' });
+    await page.addStyleTag({ content: 'header,.vector-header-container,.mw-header,#cookie,.cookie,[role=banner]{display:none!important} html{font-size:115%!important;overflow-x:hidden!important} body{max-width:100vw!important;overflow-x:hidden!important;box-sizing:border-box}' });
     const marked = await page.evaluate(`(${HIGHLIGHT})(${JSON.stringify(best.sentence)})`);
     return { best, shot: marked ? await page.screenshot({ type: 'png' }) : null, marked };
   });

@@ -44,3 +44,21 @@ test('topic words alone are no evidence (a real false positive from the first li
   assert.equal(r.lines[1].verdict, 'supported');
   assert.ok(r.topic.includes('emu'));
 });
+
+test('an explainer is written from its facts when it has them', async () => {
+  const { scriptMessagesFor } = await import('../server/media/make-looks.js');
+  const plan = { style: 'explainer', request: 'explain the Emu War', seconds: 40, format: '16:9' };
+  const bare = scriptMessagesFor(plan).at(-1).content;
+  assert.doesNotMatch(bare, /FACTS/);
+  const grounded = scriptMessagesFor({ ...plan, facts: { text: FACTS, source: 'Wikipedia, "Emu War"' } }).at(-1).content;
+  assert.match(grounded, /FACTS from Wikipedia, "Emu War"/);
+  assert.match(grounded, /Lewis guns/);
+});
+
+test('words about the film are not looked up as its subject ("narrated", "has")', async () => {
+  const { groundFacts } = await import('../server/media/make.js');
+  const asked = [];
+  const fake = { name: 'fake', ready: true, search: async q => { asked.push(q); return []; }, intro: async () => '', url: k => k };
+  await groundFacts('a 45 second narrated explainer about why the ocean has tides', { sources: [fake] });
+  assert.deepEqual(asked, ['ocean tides']);
+});
