@@ -4,6 +4,7 @@ import MarkdownText from './MarkdownText.jsx';
 import BrainGraph from './BrainGraph.jsx';
 import { api, formatBytes } from './api.js';
 import LibraryPanel from './LibraryPanel.jsx';
+import ModelViewer from './ModelViewer.jsx';
 
 const FALLBACK_PROMPTS = [
   { id: 'health', label: 'System health', text: 'How is the system holding up?' },
@@ -21,6 +22,9 @@ const SHELF_KINDS = [
 // kinds with nothing to play or read here: the viewer shows what they are and how to take them away
 const FILE_KINDS = ['model', 'document'];
 const downloadHref = item => `/api/library/download?kind=${encodeURIComponent(item.kind)}&id=${encodeURIComponent(item.id)}`;
+// a document the browser can show itself: a PDF in its viewer, a text file as plain text (server: inline=1)
+const TEXT_EXT = /\.(txt|md|markdown|csv|tsv|json|log|ya?ml|xml|m?js|ts|py|java|c|cpp|h|cs|go|rs|rb|sh|ps1|sql|ini|toml|html?|css)$/i;
+const inlineDoc = v => (v.kind !== 'document' ? null : /\.pdf$/i.test(v.id) || /\.pdf$/i.test(v.title || '') ? 'pdf' : TEXT_EXT.test(v.title || '') ? 'text' : null);
 const bundleHref = item => `/api/library/bundle?kind=${encodeURIComponent(item.kind)}&id=${encodeURIComponent(item.id)}`;
 const MEDIA_KINDS = ['image', 'video', 'audio'];
 // what the command bar takes; the server checks again (server/fraymus-os/attachments.js)
@@ -637,7 +641,7 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
             <header>
               <div><span className="shelf-kind">{viewer.kind}</span><strong>{viewer.title}</strong></div>
               <div>
-                {viewer.format !== 'media' && <button type="button" onClick={() => { navigator.clipboard?.writeText(viewer.text).then(() => setBanner('Copied.'), () => setBanner('Copy was blocked by the browser.')); }}>Copy</button>}
+                {viewer.format !== 'media' && viewer.format !== 'file' && <button type="button" onClick={() => { navigator.clipboard?.writeText(viewer.text).then(() => setBanner('Copied.'), () => setBanner('Copy was blocked by the browser.')); }}>Copy</button>}
                 {viewer.format === 'media' && <a className="viewer-link" href={viewer.media} target="_blank" rel="noopener noreferrer">Open file</a>}
                 {viewer.id && <a className="viewer-link" href={downloadHref(viewer)} download>Download</a>}
                 {viewer.id && <a className="viewer-link" href={bundleHref(viewer)} download title="The file, how it was made, and the folder it was made in">Bundle</a>}
@@ -648,7 +652,9 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
             {viewer.path && <p className="muted">{viewer.path}</p>}
             {viewer.format === 'file' ? (
               <div className="viewer-media">
-                <p>{viewer.kind === 'model' ? 'A 3-D model (.glb). Download it to open in Blender, a 3-D viewer or a game engine.' : 'A document. Download it to open it.'}</p>
+                {viewer.kind === 'model' && <ModelViewer src={`/api/hermes/artifacts/media?kind=model&id=${encodeURIComponent(viewer.id)}`} />}
+                {inlineDoc(viewer) && <iframe title={viewer.title} src={`${downloadHref(viewer)}&inline=1`} style={{ width: '100%', height: inlineDoc(viewer) === 'pdf' ? '70vh' : '50vh', border: 0, borderRadius: 8, background: '#fff' }} />}
+                <p>{viewer.kind === 'model' ? 'A 3-D model (.glb): Download opens it in Blender, a 3-D viewer or a game engine.' : inlineDoc(viewer) ? 'Download keeps a copy.' : 'This kind of document cannot be shown here. Download it to open it.'}</p>
                 {viewer.prompt && <p className="viewer-prompt"><b>Made from:</b> {viewer.prompt}</p>}
                 <p className="muted">{viewer.detail}</p>
               </div>

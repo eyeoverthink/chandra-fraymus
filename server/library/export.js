@@ -115,6 +115,8 @@ export function provenanceOf(kind, id) {
 function safeJson(s) { try { return typeof s === 'string' ? JSON.parse(s) : s; } catch (_) { return s; } }
 
 // ── responses ───────────────────────────────────────────────────────────────────────────────────────────────────
+const INLINE_TEXT = new Set(['.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.log', '.yaml', '.yml', '.xml', '.js', '.mjs', '.ts', '.py', '.java', '.c', '.cpp', '.h', '.cs', '.go', '.rs', '.rb', '.sh', '.ps1', '.sql', '.ini', '.toml', '.html', '.htm', '.css']);
+export const inlineDocument = name => { const e = extname(String(name)).toLowerCase(); return e === '.pdf' ? 'pdf' : INLINE_TEXT.has(e) ? 'text' : null; };
 function attachment(res, name, type) {
   const ascii = String(name).replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
   res.setHeader('Content-Type', type);
@@ -149,6 +151,17 @@ export function installLibraryRoutes(app) {
     try {
       const kind = String(req.query.kind || ''), id = String(req.query.id || ''), src = artifactSource(kind, id);
       if (!src) return res.status(404).json({ error: 'artifact not found' });
+      // inline=1 (documents only): a PDF opens in the browser's viewer, a text file as plain text — never as HTML, so an
+      // uploaded page cannot run; anything else still downloads
+      if (src.file && req.query.inline === '1' && kind === 'document') {
+        const ext = extname(src.name).toLowerCase(), type = ext === '.pdf' ? 'application/pdf' : INLINE_TEXT.has(ext) ? 'text/plain; charset=utf-8' : null;
+        if (type) {
+          res.setHeader('Content-Type', type); res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Content-Disposition', `inline; filename="${String(src.name).replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_')}"`);
+          if (type.startsWith('text/')) res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+          return res.sendFile(src.file, err => { if (err && !res.headersSent) next(err); });
+        }
+      }
       if (src.file) { attachment(res, src.name, mediaFile(kind, id)?.mime || (extname(src.name) === '.pdf' ? 'application/pdf' : 'application/octet-stream')); return res.sendFile(src.file, err => { if (err && !res.headersSent) next(err); }); }
       if (src.text != null) { attachment(res, src.name, 'text/markdown; charset=utf-8'); return res.end(src.text); }
       attachment(res, `${src.name}.zip`, 'application/zip');

@@ -103,3 +103,12 @@ test('every kind is listed, downloads in its own format, bundles carry how it wa
   assert.ok(z.names.every(n => n.startsWith('site/') || n.startsWith('index.')), 'a kind export holds only that kind');
   assert.ok(existsSync(join(dir, 'sites.zip')));
 });
+
+test('documents the browser can show inline: PDFs and text, never anything else', async () => {
+  const { inlineDocument } = await import('../server/library/export.js');
+  assert.equal(inlineDocument('bread_guardians_comic.pdf'), 'pdf');
+  assert.equal(inlineDocument('notes.MD'), 'text');
+  assert.equal(inlineDocument('page.html'), 'text'); // served as text/plain, so it cannot run
+  assert.equal(inlineDocument('deck.pptx'), null);
+  assert.equal(inlineDocument('clip.mp3'), null);
+});
