@@ -95,3 +95,74 @@ fraymus-home: RTX 5070 12 GB, D: 451 GB free, ComfyUI v0.44.0 with **built-in** 
 | LTX-2 19B | 20–43 GB | no | LTX-2 community (same $10 M rule) | IC-LoRA union | no |
 
 **Plan for step 4 with the 5B:** download the one file (10.0 GB, hash checked) to `D:\Models\comfyui\diffusion_models` (dated README + index row), add worker kind `control` (start image = first colour frame or a painted anchor; control video = depth pass), hub function and fleet tool `looks.from_take`, all under `gpu.lock`. *Check:* the result's frame-to-frame motion follows the depth video's (per-frame correlation of `bestShift` drift), and the clip is not a still (motion score). Clips are 5 s at most per run (121 frames at 24 fps), so a longer take is cut into pieces whose seams are measured like `looks.extend`.
+
+## 8. Second source: Chase AI, *The Secret Workflow That Makes Claude a 3D Genius* (read 2026-12-04)
+
+15:06 video (16 K views; sponsored by Higgsfield) and its MIT repo **cth9191/blender-to-web** (256 stars, two Claude skills, read
+as data in `F:/Claude-Work/blender-to-web-video/repo/`, nothing run). Claude built a 252-part jet engine in Blender with a team
+of agents, rendered a 22 s film on rented GPUs, and put the same model live in a Three.js page (1.66 M triangles, 61 fps on an
+RTX 5090). Their own numbers: about 7 h unattended for the engine and film, 1,836 credits; a person at ~6 checkpoints.
+
+### The method in six steps
+1. **A gallery** of 8 concept images, one idea changed in each; pick the one easiest to build from measurable parts.
+2. **Flat views → `parts.json`**: every part's size, position, material, count, in metres; named *stations* along the main axis;
+   per-section *envelopes* (a box and radii the section must stay inside) and *interfaces* (where sections meet).
+   **Where a picture disagrees with the file, the file wins.**
+3. **A team build**: a lead that never models, one builder agent per section writing one bpy file, all in parallel (7 builders,
+   59 min). A shared kit (lathe, ring, radial, polar, worn-metal materials) and a one-render-at-a-time lock.
+4. **Checks nobody can argue with**: a parts inspector checks the file **by arithmetic before anything is built** (found 14
+   real clashes); after the build a script reports anything floating, overlapping or outside its envelope; then **two fresh
+   blind judges** see the render beside a professional reference labelled only A/B, with the **pass rule written before round 1**.
+   "Nobody marks their own work."
+5. **Final frames**: time one frame, know the bill, render (they rented GPUs).
+6. **To the web**: measure by section; cut only what cannot be seen (unreachable faces, pieces < 1.5 mm); **bake the real
+   materials** per section; vertex AO; meshopt; a manifest the page reads; a **bright studio environment map** (their dark
+   hangar map made the metal black); view modes (metal / by section / blueprint), a teardown; **prove it**: original and web
+   file side by side, same camera, same light, before a page is built on it.
+
+### Lessons of theirs that apply to Chandra as they are
+- **Judges named light, lens and the big moment, never the modelling.** Lowering the camera to just above the wing moved
+  scores more than any set change. → Camera height and lens matter more than geometry for our takes too.
+- **"Passing checks, wrong picture"**: 28 state checks passed while the page showed black on black. → Chandra's page checks
+  prove behaviour (draws, moves, walls stop you); none looks at the picture against a reference.
+- **A blind pass is "ready to show the owner", not approval**, and their own final round leaned their way (compressed
+  reference vs clean renders). Judges read frames: they cannot judge motion or sound.
+- **Every number on a page comes from the manifest** (the page said 588 parts; it was 252). Chandra's machine city already
+  works this way.
+- **A rules file named CLAUDE.md loads into every agent in the folder, including blind judges.** Relevant if Chandra ever
+  spawns judges inside a repo folder.
+
+### Where Chandra stands against it
+| Their piece | Chandra today |
+|---|---|
+| parts file as the one source of truth | the flat kit and world specs are assembled from fixed vocabularies; no parts file for 3-D objects |
+| bpy builders on Blender | Blender 5.3 on fraymus-home, unused; 3-D objects come from Hunyuan3D as **one mesh** (no parts, cannot move) |
+| checks by arithmetic, then by numbers | the same habit everywhere (checkWorldSpec, film checks, follow score) |
+| blind A/B judges with a fixed pass rule | text judges (outcome scorer, Gemini referee); **no visual judge** |
+| one-render-at-a-time lock | `gpu.lock` on fraymus-home |
+| rented GPU farm | not adopted: paid, and fraymus-home's card is the farm |
+| web: baked PBR, studio env map, AO, view modes, teardown | city kit: ambient + one sun term (`city.js` shader), **no shadows, no AO, no reflections**, flat colours; clay and depth exist only as take passes |
+| proof: original vs web, same camera | none (and now possible: a take gives the exact camera) |
+| film hero that dissolves into live 3D from the same camera | possible here and nowhere else: a take's last pose is known exactly |
+
+### Improvements, ranked by gain for cost
+1. **Light the city properly** (`page-kit/city.js`, no download): a sun **shadow map**, **baked ambient occlusion** per vertex
+   (wall feet, street canyons), a bright-sky reflection term on glass, a key + rim set by eye. Check: render the same take
+   before and after; a blind visual judge prefers the after; frame time on the check browser stays within budget.
+   This also feeds the films: the depth pass does not change, but `anchor: 'take'` and the clay pass improve.
+2. **Proof by picture for pages**: the page check also renders a fixed camera and compares it with a stored reference image
+   (edge correlation, as the anchor probe measured), so "passing checks, wrong picture" is caught by a number.
+3. **A blind visual judge** (local vision model, `qwen3-vl` on this PC or a larger one on fraymus-home): pairs labelled A/B,
+   pass rule fixed before the first round, used for films from takes, worlds and looks. Limit from their own lesson: frames
+   only, no motion or sound.
+4. **Film → live dissolve**: a city page (or the shelf viewer) plays the film made from a take, then cross-fades into the live
+   city **at the take's last camera pose**, so the viewer can walk on from where the film ends.
+5. **Blender by parts** (outline step 6), for props and characters on set: Chandra writes `parts.json` with envelopes and
+   interfaces, an arithmetic inspector runs before any build, section builders write bpy files (in sequence on one card, or
+   in parallel with the render lock), headless Blender on fraymus-home builds and checks (floating, overlap, envelope),
+   exports `.glb` per section. Parts can move (their nozzle has 18 petals on one controller), which Hunyuan3D meshes cannot.
+   Largest piece of work here; worth it once characters and props are needed on sets.
+6. **View modes on city pages** (clay, depth, by district/kind), the take passes exposed as toggles.
+
+Not adopted: rented GPUs and image credits (paid; no scheduled or agent job may spend), copying their design or reference
+images (their own rule too).
