@@ -1008,8 +1008,18 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     const picked = await pickWorker('i2v');
     if (!picked.worker) throw new Error(`no machine can bring the stills to life (${picked.why}); the storyboard is ${basename(sheet)}`);
     const [w, h] = MOTION_SIZES[format], clips = [], durations = [], moves = [];
+    // shots already filmed for this storyboard (same still, not redone) are reused: a continuation re-made two
+    // finished shots, about six minutes of card time (2026-12-05)
+    const filmed = saved?.filmed || [];
+    const planFile = join(outDir, 'plan.json'), savePlan = () => { try { const pj = JSON.parse(readFileSync(planFile, 'utf8')); pj.filmed = filmed; writeFileSync(planFile, JSON.stringify(pj, null, 1)); } catch (e) { console.error('[looks] short film plan:', e.message); } };
     for (let i = 0; i < plan.shots.length; i++) {
       const s = plan.shots[i];
+      const prior = filmed[i];
+      if (prior && prior.still === stills[i] && existsSync(prior.clip) && !redoSet.has(i + 1)) {
+        const info = await probe(prior.clip);
+        clips.push(prior.clip); durations.push(info.seconds); moves.push({ ...prior.move, reused: true });
+        continue;
+      }
       job.stage = `shot ${i + 1} of ${plan.shots.length}: ${picked.worker.name} bringing it to life`;
       job.progress = 0.2 + 0.65 * i / plan.shots.length;
       const start = await coverPng(readFileSync(join(MEDIA_DIR, stills[i])), w, h, {});
@@ -1020,6 +1030,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
       if (!out) throw new Error(`shot ${i + 1}: the worker finished without a clip`);
       const m = await measureMotion(out.path), info = await probe(out.path);
       clips.push(out.path); durations.push(info.seconds); moves.push({ shot: i + 1, motion: m.overall, drift: m.drift, still: m.overall < MOTION_MIN });
+      filmed[i] = { still: stills[i], clip: out.path, move: moves.at(-1) }; savePlan();
     }
     job.stage = 'joining the shots';
     let film = join(outDir, 'film.mp4');
