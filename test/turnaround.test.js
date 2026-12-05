@@ -1,0 +1,104 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { splitFigures, cropBox, colourFamily, coloursAgree, describedOutfit, describedHair, judgeView, facingOf, sheetPrompts } from '../server/media/looks/turnaround.js';
+
+const MARA = 'Mara: woman, aged 30s; slim, average height; warm olive skin; hair short black bob; a small scar over the left brow; wearing navy raincoat over a grey sweater, dark jeans, black boots; with a silver watch';
+
+// a synthetic sheet: pale grey backdrop, four dark figures with gaps between them
+function sheet(w, h, figures) {
+  const rgb = new Uint8Array(w * h * 3).fill(205);
+  for (const [x0, x1] of figures) for (let y = Math.round(h * 0.1); y < Math.round(h * 0.92); y++) for (let x = x0; x <= x1; x++) { const i = (y * w + x) * 3; rgb[i] = 40; rgb[i + 1] = 50; rgb[i + 2] = 90; }
+  return rgb;
+}
+
+test('the figures in a sheet are found by their columns, left to right', () => {
+  const w = 1536, h = 640, figs = [[120, 300], [480, 640], [820, 950], [1180, 1380]];
+  const found = splitFigures(sheet(w, h, figs), w, h);
+  assert.equal(found.length, 4);
+  found.forEach((f, i) => { assert.ok(Math.abs(f.x0 - figs[i][0]) <= 8 && Math.abs(f.x1 - figs[i][1]) <= 8, JSON.stringify(f)); });
+  // two figures touching across a tiny gap are one figure; a thin speck is not a figure
+  const joined = splitFigures(sheet(w, h, [[100, 400], [410, 700], [1000, 1010]]), w, h);
+  assert.equal(joined.length, 1);
+  const box = cropBox(found[2], w, h, { aspect: 0.5 });
+  assert.ok(box.width >= h * 0.5 - 1 && box.left <= figs[2][0] && box.left + box.width - 1 >= figs[2][1]);
+});
+
+test('colours are read as families, and only real look-alikes agree', () => {
+  assert.equal(colourFamily('navy raincoat'), 'blue');
+  assert.equal(colourFamily('olive green'), 'green');
+  assert.equal(colourFamily('army green coat'), 'green');
+  assert.equal(colourFamily('a silver watch'), 'grey');
+  assert.equal(colourFamily('a coat'), null);
+  assert.ok(coloursAgree('blue', 'black'), 'navy is often read as black');
+  assert.ok(!coloursAgree('blue', 'green'), 'navy is not olive');
+  const o = describedOutfit(MARA);
+  assert.deepEqual(o.outer, { noun: 'raincoat', colour: 'blue' });
+  assert.equal(o.top.colour, 'grey');
+  assert.equal(o.feet.colour, 'black');
+});
+
+test('the failed Mara view is refused; a matching one is kept', () => {
+  const bad = { people: 1, facing: 'front', clothing: [{ item: 'coat', colour: 'olive green' }, { item: 'boots', colour: 'black' }], held: ['an umbrella'] };
+  const v = judgeView(bad, MARA);
+  assert.equal(v.ok, false);
+  assert.ok(v.problems.some(p => /coat is olive green/.test(p)));
+  assert.ok(v.problems.some(p => /umbrella/.test(p)));
+  const good = { people: 1, facing: 'three-quarter left', clothing: [{ item: 'raincoat', colour: 'dark navy' }, { item: 'sweater', colour: 'grey' }, { item: 'jeans', colour: 'dark blue' }], held: [] };
+  assert.deepEqual(judgeView(good, MARA), { ok: true, problems: [] });
+  assert.equal(judgeView({ ...good, people: 2 }, MARA).ok, false, 'two people in one panel');
+  assert.equal(judgeView(null, MARA).ok, false);
+  assert.ok(judgeView({ ...good, held: ['umbrella'] }, `${MARA}, holding a red umbrella`).ok, 'a described umbrella is fine');
+});
+
+test('facings are normalised and the prompts ask for one sheet of the same person', () => {
+  assert.equal(facingOf({ facing: 'three-quarter left' }), 'three-quarter');
+  assert.equal(facingOf({ facing: 'left side' }), 'side');
+  assert.equal(facingOf({ facing: 'back' }), 'back');
+  assert.equal(facingOf({ facing: 'front' }), 'front');
+  assert.equal(facingOf(null), 'other');
+  const [body, head] = sheetPrompts({ kind: 'character', description: MARA });
+  assert.match(body.prompt, /four studio photographs side by side/);
+  assert.match(body.prompt, /45 degrees/);
+  assert.match(body.prompt, /navy raincoat/);
+  assert.match(body.prompt, /The hair is short black bob in every photograph/, 'the hair is said on its own');
+  assert.match(body.negative, /3d render/, 'renders are kept out');
+  assert.match(body.negative, /umbrella/, 'props she was not given are kept out');
+  assert.ok(!/umbrella/.test(sheetPrompts({ kind: 'character', description: `${MARA}, holding an umbrella` })[0].negative));
+  assert.equal(body.width, 1536); assert.equal(head.height, 512);
+});
+
+test('the faults of the second Mara sheet are refused: long hair, a 3-D render, a skirt for jeans; crops stop short of the neighbour', () => {
+  assert.deepEqual(describedHair(MARA), { text: 'hair short black bob', length: 'short', colour: 'black' });
+  assert.equal(describedHair('a man with long red hair, in a grey suit').length, 'long');
+  const base = { people: 1, facing: 'front', style: 'photograph', hair: { colour: 'black', length: 'short' }, clothing: [{ item: 'raincoat', colour: 'navy' }, { item: 'jeans', colour: 'dark blue' }], held: [] };
+  assert.ok(judgeView(base, MARA).ok, JSON.stringify(judgeView(base, MARA)));
+  assert.ok(judgeView({ ...base, hair: { colour: 'black', length: 'shoulder' } }, MARA).ok, 'shoulder length is not far from a bob');
+  assert.match(judgeView({ ...base, hair: { colour: 'black', length: 'long' } }, MARA).problems.join(), /hair is long/);
+  assert.match(judgeView({ ...base, hair: { colour: 'blonde', length: 'short' } }, MARA).problems.join(), /hair is blonde/);
+  assert.match(judgeView({ ...base, style: '3d render' }, MARA).problems.join(), /not a photograph/);
+  assert.match(judgeView({ ...base, clothing: [{ item: 'raincoat', colour: 'navy' }, { item: 'skirt', colour: 'olive' }] }, MARA).problems.join(), /wears skirt, the description says jeans/);
+  assert.match(judgeView({ ...base, clothing: [{ item: 'jeans', colour: 'olive green' }] }, MARA).problems.join(), /jeans is olive green/, '"dark" jeans are not olive');
+  assert.ok(judgeView({ ...base, clothing: [{ item: 'jeans', colour: 'black' }] }, MARA).ok, '"dark" jeans may read as black');
+  const box = cropBox({ x0: 500, x1: 600 }, 1536, 512, { aspect: 0.8, lo: 470, hi: 640 });
+  assert.ok(box.left >= 470 && box.left + box.width - 1 <= 640, JSON.stringify(box));
+});
+
+test('LoRA captions tie the outfit to the trigger word; the verdict counts matches per arm; cast prompts carry the trigger', async () => {
+  const { loraCaption, loraVerdict } = await import('../server/media/looks/index.js');
+  const { castPrompt, castLoraFields, castTrigger } = await import('../server/media/series.js');
+  const c = { kind: 'character', answers: { presentation: 'Woman' }, description: MARA };
+  const cap = loraCaption('mara_ab12', c, { role: 'body', facing: 'three-quarter' });
+  assert.equal(cap, 'mara_ab12, woman, three-quarter view, full body, plain studio background');
+  assert.ok(!/raincoat|navy/.test(cap), 'the outfit is not captioned, so it is learned as part of the trigger word');
+  assert.match(loraCaption('mara_ab12', c, { role: 'head', facing: 'other' }), /^mara_ab12, woman, head and shoulders portrait/);
+  const yes = { ok: true }, no = { ok: false };
+  assert.equal(loraVerdict([yes, yes, no], [no, yes, no]).better, true);
+  assert.equal(loraVerdict([no, no, no], [yes, no, no]).better, false);
+  assert.equal(loraVerdict([yes, no, no], [no, yes, no]).same, true);
+  const trained = { ...c, lora: { name: 'chandra-cast-mara_ab12.safetensors', token: 'mara_ab12', strength: 0.8 } };
+  assert.equal(castTrigger(trained), 'mara_ab12 woman');
+  assert.match(castPrompt([trained]), /CAST: mara_ab12 woman, Mara: woman/);
+  assert.deepEqual(castLoraFields([c, trained]), { lora: 'chandra-cast-mara_ab12.safetensors', lora_strength: 0.8 });
+  assert.deepEqual(castLoraFields([c]), {});
+  assert.deepEqual(castLoraFields([{ ...trained, lora: { ...trained.lora, name: null } }]), {}, 'a LoRA that did worse is not loaded');
+});

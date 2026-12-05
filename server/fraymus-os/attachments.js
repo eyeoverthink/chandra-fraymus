@@ -9,7 +9,7 @@
  * engine for pictures, the STT cascade for audio). Nothing here leaves the machine.
  */
 import { randomUUID, createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, statSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join, extname, basename } from 'node:path';
 import { DATA_DIR } from '../config.js';
 
@@ -91,6 +91,13 @@ async function defaultTranscribeOnWorker(row, bytes) {
   return { text: segs.map(s => s.text).join(' ').replace(/\s+/g, ' '), by: picked.worker.name };
 }
 
+/** A camera take saved from a walkable world ("Save take"): JSON whose kind is "chandra-take". Read from the file's start only. */
+export function isTakeFile(row) {
+  if (!row || row.kind !== 'text' || !/\.json$/i.test(row.name || '')) return false;
+  try { const fd = openSync(row.path, 'r'), buf = Buffer.alloc(400); const n = readSync(fd, buf, 0, 400, 0); closeSync(fd); return /"kind"\s*:\s*"chandra-take"/.test(buf.subarray(0, n).toString('utf8')); }
+  catch (e) { console.error('[attachments] isTakeFile:', e.message); return false; }
+}
+
 export function createAttachmentStore({ db, dataDir = DATA_DIR, renderPdfPage = null, ocrImage = null, transcribeOnWorker = null }) {
   const cache = new Map();   // id → read result: OCR of a scanned PDF takes seconds a page; paging must not repeat it
   const dirs = { image: join(dataDir, 'media'), video: join(dataDir, 'video'), other: join(dataDir, 'uploads') };
@@ -147,6 +154,7 @@ export function createAttachmentStore({ db, dataDir = DATA_DIR, renderPdfPage = 
         document: 'attachment.read returns its text; attachment.absorb stores it in your memory',
         text: 'attachment.read returns its text; attachment.absorb stores it in your memory',
       }[row.kind];
+      if (isTakeFile(row)) return `- ${row.name} (a CAMERA TAKE recorded in a walkable world, ${size}) — attachment id ${row.id}; it is a camera path, not data to summarise: to make a video from it call world.film_take with {"attachment": "${row.id}", "prompt": what the film should look like}.`;
       return `- ${row.name} (${row.kind}, ${row.mime}, ${size}) — attachment id ${row.id}; ${how}.`;
     });
     return `[Attached files — the person attached these to this message. Use the attachment id or shelf file named; never invent file contents, read them with a tool.]\n${lines.join('\n')}`;

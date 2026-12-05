@@ -20,7 +20,7 @@ import { parseGlb, normalize, renderMesh, pictureSampler, coverage } from './mes
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
-import { requireSeries, withSeries, matchPath, gradeToSeries, getSeries, getCast, requireCast, castPrompt, castReference, setCastViews } from '../series.js';
+import { requireSeries, withSeries, matchPath, gradeToSeries, getSeries, getCast, requireCast, castPrompt, castReference, setCastViews, setCastLora, castTrigger, castLoraFields } from '../series.js';
 
 /** The subject as checked Danbooru-style tags for the anime checkpoint, or null (then the sentence is used). */
 async function animeTags(subject) {
@@ -31,7 +31,8 @@ async function animeTags(subject) {
 }
 import { pickWorker, runOnWorker } from '../workers.js';
 import { renderStillBatch } from '../studio.js';
-import { noteMedia } from '../media-meta.js';
+import { noteMedia, mediaMetaFor } from '../media-meta.js';
+import { sheetPrompts, splitFigures, cropBox, readView, judgeView, facingOf } from './turnaround.js';
 import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
@@ -223,7 +224,7 @@ async function paint(items, purpose, job) {
         const name = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;
         copyFileSync(o.path, join(MEDIA_DIR, name));
         noteMedia(name, 'generate', [items[i].prompt, { seed: d.seed, width: d.width, height: d.height, steps: d.steps, model: d.checkpoint || 'sd_xl_base_1.0.safetensors', paintedOn: picked.worker.name }], { source: 'looks' });
-        return { ok: true, path: join(MEDIA_DIR, name), paintedOn: picked.worker.name, checkpoint: d.checkpoint || null };
+        return { ok: true, path: join(MEDIA_DIR, name), paintedOn: picked.worker.name, checkpoint: d.checkpoint || null, lora: d.lora || null, loraMissing: !!d.loraMissing };
       });
     } catch (e) { console.error('[looks] worker paint:', e.message); job.stage = 'the worker could not paint; painting on this PC'; }
   }
@@ -482,7 +483,7 @@ export function startGenerate({ prompt, look = null, count = 1, format = '16:9',
   const n = Math.max(1, Math.min(4, Number(count) || 1));
   const alt = rp.checkpoint ? { checkpoint: rp.checkpoint, checkpointPrompt: rp.checkpointPrompt, checkpointNegative: rp.checkpointNegative, cfg: 5 } : {};
   // a given seed makes the first picture repeatable (the rest follow it), for comparing a change on the same noise
-  const items = Array.from({ length: n }, (_, i) => ({ prompt: p, negative, width, height, steps: 26, seed: Number.isInteger(seed) ? seed + i : Math.floor(Math.random() * 2 ** 31), ...alt }));
+  const items = Array.from({ length: n }, (_, i) => ({ prompt: p, negative, width, height, steps: 26, seed: Number.isInteger(seed) ? seed + i : Math.floor(Math.random() * 2 ** 31), ...alt, ...castLoraFields(C) }));
   if (recipe && RECIPES[recipe]?.panels) return startPanels({ recipe, subject, replaced, seed, source });
   const label = recipe && RECIPES[recipe] ? RECIPES[recipe].label : `${S.name} style`;
   const job = enqueue('generate', `${n} × ${label}: ${clip(subject, 80)}`, async j => {
@@ -715,6 +716,7 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
 
 // ── cast references: one picture → a set of views (docs/WORLD-TO-FILM-OUTLINE.md §12) ──────────────────────────
 const VIEW_SECONDS = 5, VIEW_COUNT = 6;
+const SHEET_PASSES = Math.max(1, Math.min(5, Number(process.env.CAST_SHEET_PASSES) || 3)), VIEW_TARGET = 10, PANEL_HEIGHT = 1024;
 /** Picked frames that differ from their neighbours: mean grey difference on a 96 px copy, as measureMotion uses. */
 async function distinctness(paths) {
   const greys = [];
@@ -761,16 +763,10 @@ export function startCastViews({ cast, source = 'api' }) {
       const entry = setCastViews(c.id, { picture: basename(got[0].path), views: got.map(g => basename(g.path)), sheet: basename(sheet) });
       return { cast: c.id, kind: c.kind, views: entry.views, sheet: entry.sheet, distinct: await distinctness(got.map(g => g.path)) };
     }
-    // a character or product: its own picture, or one painted from its description
+    // a character or product with no picture of its own: turnaround sheets painted as one picture each, cut into
+    // panels, every panel read by the vision model and kept only when it matches the description
     let picture = c.picture ? join(c.picture.endsWith('.mp4') ? join(DATA_DIR, 'video') : MEDIA_DIR, c.picture) : null;
-    if (!picture || !existsSync(picture)) {
-      job.stage = 'painting the reference picture';
-      const base = c.kind === 'character' ? `full-body photograph of ${c.description}, standing facing the camera, arms relaxed, plain light grey studio background, even soft light` : `product photograph of ${c.description}, centred, front view, plain light grey background, soft studio light`;
-      const w = withSeries(base, 'cropped, cut off, multiple people, text, watermark, deformed hands', S);
-      const [r] = await paint([{ prompt: w.prompt, negative: w.negative, width: c.kind === 'character' ? 704 : 1024, height: c.kind === 'character' ? 1216 : 1024, steps: 28, seed: Math.floor(Math.random() * 2 ** 31) }], `picture of ${c.name}`, job);
-      if (!r?.ok) throw new Error(`the reference picture could not be painted: ${r?.error || 'no result'}`);
-      picture = r.path;
-    }
+    if (!picture || !existsSync(picture)) return castSheets(c, job, outDir);
     const picked = await pickWorker('i2v');
     if (!picked.worker) throw new Error(`no machine can turn the picture (${picked.why}); the views need Wan 2.2 on a worker's card`);
     const [w, h] = c.kind === 'character' ? MOTION_SIZES['9:16'] : MOTION_SIZES['1:1'];
@@ -790,6 +786,7 @@ export function startCastViews({ cast, source = 'api' }) {
       views.push(name);
     }
     const distinct = await distinctness(views.map(v => join(MEDIA_DIR, v)));
+    if (distinct.filter(d => d > 6).length < 2) throw new Error(`the camera did not turn around ${c.name} (${distinct.join(', ')}: the views are nearly the same picture); give the cast entry no picture to have views painted as a turnaround sheet, or more photographs`);
     const sheet = join(MEDIA_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}.png`);
     await composeSheet(views.map(v => join(MEDIA_DIR, v)), views.map((_, i) => `${c.name} · view ${i + 1}`), sheet);
     noteMedia(basename(sheet), 'sheet', [`${c.name}: reference sheet`, { cast: c.id, series: c.series }], { source: 'looks' });
@@ -797,6 +794,138 @@ export function startCastViews({ cast, source = 'api' }) {
     // views that barely differ mean the model did not turn the subject: say so, keep them anyway
     const turned = distinct.filter(d => d > 6).length;
     return { cast: c.id, kind: c.kind, picture: entry.picture, views: entry.views, sheet: entry.sheet, distinct, turned: `${turned} of ${distinct.length} steps changed the view`, paintedOn: picked.worker.name, generateSeconds: r.receipt.detail?.generateSeconds };
+  });
+}
+
+/** Turnaround sheets → checked panels → the cast entry's views (see turnaround.js for why). */
+async function castSheets(c, job, outDir) {
+  const kept = [], rejected = [], sheets = [];
+  const facings = () => new Set(kept.filter(k => k.role === 'body').map(k => k.facing));
+  for (let pass = 1; pass <= SHEET_PASSES; pass++) {
+    if (kept.length >= VIEW_TARGET && facings().size >= 3) break;
+    const seed = Math.floor(Math.random() * 2 ** 31), plan = sheetPrompts(c);
+    job.stage = `painting turnaround sheet ${pass} of up to ${SHEET_PASSES}`;
+    const got = await paint(plan.map(({ role, ...it }) => ({ ...it, seed })), `turnaround of ${c.name}`, job);
+    for (let s = 0; s < plan.length; s++) {
+      const r = got[s];
+      if (!r?.ok) { rejected.push({ pass, role: plan[s].role, problems: [`not painted: ${r?.error || 'no result'}`] }); continue; }
+      sheets.push(basename(r.path));
+      const { data, info } = await sharp(r.path).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+      const figs = splitFigures(data, info.width, info.height);
+      if (figs.length < 2) { rejected.push({ pass, role: plan[s].role, sheet: basename(r.path), problems: [`only ${figs.length} figure(s) could be told apart in the sheet`] }); continue; }
+      for (let f = 0; f < figs.length; f++) {
+        const lo = f > 0 ? Math.round((figs[f - 1].x1 + figs[f].x0) / 2) : 0, hi = f < figs.length - 1 ? Math.round((figs[f].x1 + figs[f + 1].x0) / 2) : info.width - 1;
+        const box = cropBox(figs[f], info.width, info.height, { aspect: plan[s].role === 'body' ? 0.5 : 0.8, lo, hi });
+        const scale = PANEL_HEIGHT / info.height;
+        const panel = await sharp(r.path).extract(box).resize(Math.round(box.width * scale), PANEL_HEIGHT, { kernel: 'lanczos3' }).png().toBuffer();
+        job.stage = `checking panel ${f + 1} of ${figs.length} (${plan[s].role}, sheet ${pass})`;
+        const { seen, note } = await readView(panel);
+        const verdict = seen ? judgeView(seen, c.description, { kind: c.kind }) : { ok: false, problems: [note] };
+        const facing = facingOf(seen);
+        if (verdict.ok) {
+          const name = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;
+          writeFileSync(join(MEDIA_DIR, name), panel);
+          noteMedia(name, 'cast-view', [`${c.name}: ${plan[s].role} view, ${facing}`, { cast: c.id, series: c.series, role: plan[s].role, facing, pass, seed }], { source: 'looks' });
+          kept.push({ name, role: plan[s].role, facing, seen });
+        } else {
+          const name = `rejected-${pass}-${plan[s].role}-${f + 1}.png`;
+          writeFileSync(join(outDir, name), panel);
+          rejected.push({ pass, role: plan[s].role, panel: name, facing, problems: verdict.problems });
+        }
+      }
+    }
+  }
+  writeFileSync(join(outDir, 'views.json'), JSON.stringify({ cast: c.id, description: c.description, kept, rejected, sheets }, null, 1));
+  const body = kept.filter(k => k.role === 'body');
+  const minFacings = c.kind === 'product' ? 2 : 3;
+  if (kept.length < 3 || facings().size < minFacings) {
+    const why = [...new Set(rejected.flatMap(r => r.problems))].slice(0, 4).join('; ');
+    throw new Error(`only ${kept.length} view(s) of ${c.name} matched the description, facing ${[...facings()].join(', ') || 'nothing'} (need ${minFacings} directions); rejected because: ${why || 'no reason recorded'}. The rejected panels are in data/creations/${job.id}`);
+  }
+  const ordered = [...body.sort((a, b) => ['front', 'three-quarter', 'side', 'back', 'other'].indexOf(a.facing) - ['front', 'three-quarter', 'side', 'back', 'other'].indexOf(b.facing)), ...kept.filter(k => k.role !== 'body')];
+  const sheet = join(MEDIA_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+  await composeSheet(ordered.slice(0, 12).map(k => join(MEDIA_DIR, k.name)), ordered.slice(0, 12).map(k => `${k.role} · ${k.facing}`), sheet);
+  noteMedia(basename(sheet), 'sheet', [`${c.name}: reference sheet`, { cast: c.id, series: c.series }], { source: 'looks' });
+  const front = ordered.find(k => k.facing === 'front') || ordered[0];
+  // `picture` stays what a person supplied (none here): the front view is views[0], which every maker reads first
+  const entry = setCastViews(c.id, { views: [front.name, ...ordered.filter(k => k !== front).map(k => k.name)], sheet: basename(sheet) });
+  return { cast: c.id, kind: c.kind, front: front.name, views: entry.views, sheet: entry.sheet, kept: kept.length, rejected: rejected.length,
+    facings: [...facings()], reasons: [...new Set(rejected.flatMap(r => r.problems))].slice(0, 8), folder: `data/creations/${job.id}` };
+}
+
+// ── character LoRA: trained on a cast entry's checked views, then measured against its description alone ──
+const LORA_SCENES = ['sitting at a cafe table by a window, daytime', 'walking along a city pavement, overcast afternoon', 'standing in a kitchen, warm evening light'];
+const tokenFor = c => `${String(c.name).toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 12) || 'cast'}_${randomUUID().replace(/-/g, '').slice(0, 4)}`;
+/** Training captions: the trigger word, the class, and what changes between views (facing, framing) — never the outfit,
+ *  so the LoRA ties the outfit and face to the trigger word. */
+export function loraCaption(token, c, view) {
+  const who = String(c.answers?.presentation || (c.kind === 'product' ? 'product' : 'person')).toLowerCase();
+  const framing = view.role === 'head' ? 'head and shoulders portrait' : 'full body';
+  return `${token}, ${who}, ${view.facing && view.facing !== 'other' ? `${view.facing} view, ` : ''}${framing}, plain studio background`;
+}
+/** Is a with-LoRA arm better than the description alone? Matches out of tries, per arm. */
+export function loraVerdict(withLora, without) {
+  const w = withLora.filter(x => x.ok).length, o = without.filter(x => x.ok).length, n = withLora.length;
+  return { withLora: `${w} of ${n}`, without: `${o} of ${n}`, better: w > o, same: w === o,
+    note: w > o ? 'the LoRA matched the description more often than the description alone' : w === o ? 'no difference in how often the outfit and colours matched (likeness of the face is not measured)' : 'the description alone matched more often: lower the strength or retrain' };
+}
+
+export function startCastLora({ cast, steps = 1600, rank = 16, strength = 0.9, source = 'api' }) {
+  const c = getCast(cast);
+  if (!c) throw Object.assign(new Error(`no cast entry "${cast}"`), { status: 404 });
+  if (c.kind === 'location') throw Object.assign(new Error('a location is not trained; its plates are its references'), { status: 400 });
+  const viewsFile = (c.views || []).filter(v => existsSync(join(MEDIA_DIR, v)));
+  if (viewsFile.length < 6) throw Object.assign(new Error(`${c.name} has ${viewsFile.length} checked views; make at least 6 first (looks.cast_views)`), { status: 400 });
+  if (c.realPerson && !c.consent?.given) throw Object.assign(new Error('a real person is only trained with their consent'), { status: 422, code: 'consent_required' });
+  return enqueue('generate', `train ${c.name}`, async job => {
+    const outDir = join(DATA_DIR, 'creations', job.id); mkdirSync(outDir, { recursive: true });
+    const picked = await pickWorker('lora');
+    if (!picked.worker) throw new Error(`no machine can train a LoRA (${picked.why})`);
+    // each view's facing and framing come from its provenance (cast-view notes); unknown ones are captioned plainly
+    const token = tokenFor(c), files = {}, views = [];
+    const meta = new Map([...mediaMetaFor(viewsFile)].map(([f, m]) => [f, m.params || {}]));
+    viewsFile.slice(0, 40).forEach((v, i) => {
+      const m = meta.get(v) || {}, view = { role: m.role || 'body', facing: m.facing || 'other' };
+      const n = String(i + 1).padStart(2, '0');
+      files[`img_${n}.png`] = readFileSync(join(MEDIA_DIR, v));
+      files[`img_${n}.txt`] = Buffer.from(loraCaption(token, c, view));
+      views.push({ file: v, ...view });
+    });
+    writeFileSync(join(outDir, 'training-set.json'), JSON.stringify({ cast: c.id, token, views, steps, rank }, null, 1));
+    job.stage = `${picked.worker.name}: sending ${views.length} pictures`;
+    const r = await runOnWorker(picked.worker, { id: `${job.id}-lora`, kind: 'lora', spec: { token, steps, rank, resolution: 1024 }, files, purpose: `character LoRA for ${c.name}` },
+      { outDir, onProgress: (st, pr) => { job.stage = `${picked.worker.name}: ${st}`; job.progress = Math.min(0.8, (Number(pr) || 0) * 0.8); }, timeoutMs: 4 * 3600_000 });
+    const d = r.receipt.detail || {}, made = r.outputs.find(o => o.name === `${token}.safetensors`);
+    if (!made) throw new Error('the worker finished without the LoRA file');
+    mkdirSync(join(DATA_DIR, 'loras'), { recursive: true });
+    copyFileSync(made.path, join(DATA_DIR, 'loras', `${token}.safetensors`));
+    const lora = { name: d.loraName, token, strength: Math.max(0.3, Math.min(1.2, Number(strength) || 0.9)), steps: d.steps, rank: d.rank, pictures: d.pictures, trainSeconds: d.trainSeconds, secondsPerStep: d.secondsPerStep, finalLoss: d.finalLoss, trainedOn: picked.worker.name, trainedAt: new Date().toISOString(), job: job.id };
+    // measured: the same three new scenes on the same seeds, with the LoRA and with the description alone
+    job.stage = 'painting the comparison'; job.progress = 0.85;
+    const seed = Math.floor(Math.random() * 2 ** 31), base = c.kind === 'product' ? 'product photograph of' : 'photograph of';
+    const arms = { without: LORA_SCENES.map((s, i) => ({ prompt: `${base} ${c.description}, ${s}`, negative: 'different person, extra people, text, watermark', width: 832, height: 1216, steps: 28, seed: seed + i })),
+      with: LORA_SCENES.map((s, i) => ({ prompt: `${base} ${token} ${String(c.answers?.presentation || 'person').toLowerCase()}, ${c.description}, ${s}`, negative: 'different person, extra people, text, watermark', width: 832, height: 1216, steps: 28, seed: seed + i, lora: lora.name, lora_strength: lora.strength })) };
+    const painted = await paint([...arms.without, ...arms.with], `LoRA check for ${c.name}`, job);
+    const judged = [];
+    for (let i = 0; i < painted.length; i++) {
+      const pr = painted[i];
+      if (!pr.ok) { judged.push({ ok: false, problems: [pr.error || 'not painted'] }); continue; }
+      job.stage = `checking comparison picture ${i + 1} of ${painted.length}`;
+      const { seen, note } = await readView(readFileSync(pr.path));
+      const v = seen ? judgeView(seen, c.description, { kind: c.kind }) : { ok: false, problems: [note] };
+      judged.push({ ...v, file: basename(pr.path), loraMissing: pr.loraMissing });
+    }
+    const without = judged.slice(0, LORA_SCENES.length), withL = judged.slice(LORA_SCENES.length);
+    if (withL.some(x => x.loraMissing)) throw new Error('the painter did not find the new LoRA file, so the comparison is not valid');
+    const verdict = loraVerdict(withL, without);
+    const sheet = join(MEDIA_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+    const okPaths = judged.filter(x => x.file).map(x => join(MEDIA_DIR, x.file));
+    if (okPaths.length) await composeSheet(okPaths, judged.filter(x => x.file).map((x, i) => `${i < without.length ? 'description only' : 'with LoRA'} · ${x.ok ? 'matches' : 'off'}`), sheet);
+    lora.check = { ...verdict, seed, sheet: okPaths.length ? basename(sheet) : null, scenes: LORA_SCENES, without, with: withL };
+    writeFileSync(join(outDir, 'lora-check.json'), JSON.stringify(lora, null, 1));
+    // kept on the entry either way; a LoRA that did worse is recorded but not used by the makers
+    setCastLora(c.id, verdict.better || verdict.same ? lora : { ...lora, name: null, unusedBecause: verdict.note });
+    return { cast: c.id, token, lora: lora.name, used: verdict.better || verdict.same, ...verdict, sheet: lora.check.sheet, trainSeconds: d.trainSeconds, secondsPerStep: d.secondsPerStep, finalLoss: d.finalLoss, folder: `data/creations/${job.id}` };
   });
 }
 
@@ -856,6 +985,10 @@ export function createLooksTools() {
       description: 'Make reference views of a cast entry (a character, product or place in a series): a character or product is turned around by Wan 2.2 and six views are taken (its picture is painted first from its description when it has none); a place gets three empty plates. The views and a sheet page go on the shelf and become what looks.motion and looks.from_take use when given that cast entry. Runs on fraymus-home; a few minutes. Returns a job id.',
       parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id (series.cast_list)', { minLength: 3 }) }, required: ['cast'], additionalProperties: false },
       execute: async ({ args }) => started(startCastViews({ cast: args.cast, source: 'agent' }), `Making reference views of ${args.cast}`) },
+    { name: 'looks.cast_train', group: 'looks', risk: 'safe', ownsReply: true,
+      description: "Train a cast member (a character or product in a series) as a small SDXL LoRA from its checked reference views, so every picture painted with that cast member keeps the same face and outfit. Needs at least 6 views (looks.cast_views). Runs on fraymus-home's card for 20–90 minutes, then paints the same three scenes with and without it and reports which matched the description more often. Returns a job id.",
+      parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id (series.cast_list)', { minLength: 3 }), steps: { type: 'integer', minimum: 200, maximum: 3000, description: 'Training steps (default 1600)' } }, required: ['cast'], additionalProperties: false },
+      execute: async ({ args }) => started(startCastLora({ cast: args.cast, steps: args.steps, source: 'agent' }), `Training ${args.cast}`) },
     { name: 'looks.status', group: 'looks', risk: 'safe',
       description: 'Progress and result of a looks job (convert, animate, generate): status, stage and the files made.',
       parameters: { type: 'object', properties: { id: str(40, 'Job id', { minLength: 6 }) }, required: ['id'], additionalProperties: false },
@@ -873,6 +1006,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/rig', route((req, res) => res.status(202).json(view(startRig(req.body || {})))));
   app.post('/api/looks/extend', route((req, res) => res.status(202).json(view(startExtend(req.body || {})))));
   app.post('/api/looks/from-take', route((req, res) => res.status(202).json(view(startFromTake(req.body || {})))));
+  app.post('/api/looks/cast-train', route((req, res) => res.status(202).json(view(startCastLora(req.body || {})))));
   app.post('/api/looks/cast-views', route((req, res) => res.status(202).json(view(startCastViews(req.body || {})))));
   app.post('/api/looks/vector', route((req, res) => res.status(202).json(view(startVector(req.body || {})))));
   app.post('/api/looks/layers', route((req, res) => res.status(202).json(view(startLayers(req.body || {})))));

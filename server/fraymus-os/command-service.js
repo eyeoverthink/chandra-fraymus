@@ -9,7 +9,7 @@ import { isAbort } from './http-error.js';
 import { systemFacts, renderSystemReport } from './system-report.js';
 import { agiProgress, renderAgiProgress } from '../intelligence/agi-progress.js';
 import { mayRecoverAtBoot } from '../config.js';
-import { ATTACHMENT_LIMITS } from './attachments.js';
+import { ATTACHMENT_LIMITS, isTakeFile } from './attachments.js';
 
 export const MAX_COMMAND_CHARS = 8000;
 const PASTE_PREVIEW_CHARS = 1200;
@@ -370,6 +370,7 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
         }
         const pins = ['attachment.read', 'attachment.absorb'];
         if (files.some(f => f.kind === 'image' || f.kind === 'video')) pins.push('looks.convert', 'looks.list');
+        if (files.some(isTakeFile)) pins.unshift('world.film_take');
         await runAgent(turnId, sessionId, `${text}
 
 ${attachments.describe(files)}`, signal, sources, agentModel, pins);

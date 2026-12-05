@@ -439,3 +439,30 @@ Mapped onto Chandra (ACE-Step 1.5 on fraymus-home, `music.js`):
 | Stretch a section | `checkSongPlan` sizes lyrics to the length | stretching a section asks the writer for lines to fill it (the same lines-per-second rule), never pads with silence |
 | Include / exclude styles | tags only; ACE has no negative prompt | `avoid` checked against the tags (already planned in §12) |
 | Looping beds under a voice | instrumentals, mastered to −14 LUFS as songs | **beds**: instrumental cut to whole bars at the measured tempo with the end cross-faded into the start so it loops without a seam; mixed under narration with ducking — the music layer of the §13 sound pass, and a channel intro jingle with the narrator's line on top |
+
+## 14. Brahma Evo (Buildonaut, *This AI Can Rewrite Its Own Code, Evolve and even control your device*, cmxuv5JuvlA) — 2026-12-05
+
+Read from the video's own description and disclaimer only: the transcript and caption services refused this PC
+after the morning's fetches, and that block was not worked around. Brahma Evo is a personal assistant (Android APK +
+Windows app) on paid model APIs. Its own disclaimer: "self-improvement" means **generating and modifying project or
+skill code, not retraining the model**, and "website recreation" does **not** reach a site's source or backend.
+
+| Brahma Evo feature | Chandra today | Missing → add |
+|---|---|---|
+| Generates new skills, modifies its own project code | **Skill Forge** (a verifier-passed program → a sandboxed tool, measured per call, retired on failure) and the **self-modification kernel** (tested branches, a person merges) — stronger: nothing it writes is used unproven | **a skill on request**: "make me a tool that does X" from chat is two hops today (verifier loop, then crystallize); one tool that runs both and reports the tool or the failure |
+| Self-healing, error recovery | sweepers, self-audit, narration guard, tool deadlines, pool failover | a **retry-with-diagnosis** step inside a run: a tool error the agent can fix (wrong argument, missing field) is retried once with the error shown, before the run gives up |
+| PC control, browser automation | browser tools (public pages only); the Windows UIA desktop tools exist but are bound to the durable agent, **not the fleet** | the home agent cannot touch the desktop: expose a small set (screenshot, list windows, click/type in a named window) to the fleet **behind approval** |
+| Screen intelligence, file handling | OCR, qwen3-vl reading, attachments of every kind | a **screen read** tool (capture → OCR + vision) for "what's on my screen" |
+| Android phone control | none | ADB over the tailnet from fraymus-home or this PC (free, no app to sideload): screenshot, tap, type, open app — **every action behind approval**, a phone only after its owner enables USB debugging |
+| Website reverse engineering / rebuilding | REA (facts, claims, executed checks), `hermes.scrape`, `hermes.har_to_client`, the page builder | **rebuild a page from a URL as a local study copy**: screenshot + DOM → the page builder writes a self-contained page → the browser check plus a picture-similarity score against the screenshot; for study and for sites the person owns, never published as the original |
+| Persistent memory, task planning | hybrid memory search, facts, goals, the goal executor | — |
+| Arduino and sensor workflows | the Pi mesh (fmp1), the firmware skill, nothing that talks to a serial port | **serial device tools** (list ports, read lines, send a command) on a machine with the board attached; sending is behind approval |
+| Many AI models | the model pool across four machines, all local | — (Chandra never calls a paid model) |
+
+### Also found the same day: a camera take was not usable from chat
+Vaughn recorded a take in Union Square ("Save take" → a `chandra-take` .json), attached it and asked for a video. The
+agent read it as "a complex data structure" and summarised the numbers: nothing told it what a take is, and the two
+steps (render the take's passes, then repaint them) were routes no agent was given. **Fixed**: an attached take is
+described to the agent as a camera path with the tool that films it, and **`world.film_take`** renders the take in
+its world, trims the still seconds at either end, and repaints it with Wan Fun Control in one call
+(`server/media/take-film.js`, `POST /api/worlds/takes/film`).

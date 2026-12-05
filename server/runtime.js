@@ -37,6 +37,7 @@ import { installMakeRoutes } from './media/make.js';
 import { installMakeChainRoutes } from './media/make-chains-service.js';
 import { installWorldRoutes } from './media/world-builder.js';
 import { installTakeRoutes } from './media/take-render.js';
+import { installTakeFilmRoutes } from './media/take-film.js';
 import { installGameRoutes } from './media/game-builder.js';
 import { installMusicRoutes } from './media/music.js';
 import { installOfflineWikiRoutes } from './media/offline-wiki.js';
@@ -518,6 +519,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installStudioRoutes(app);
   installMakeRoutes(app);
   installMakeChainRoutes(app);     // make chains: several makers in a row, each handed the last one's text and file
+  installTakeFilmRoutes(app);     // a take attached as .json → rendered passes → a film (take-film.js); before takes/worlds routes
   installTakeRoutes(app);          // camera takes in a city: replayed as colour, clay and depth reference videos (take-render.js); before worlds: /api/worlds/:id would swallow /api/worlds/takes
   installWorldRoutes(app);         // walkable worlds: a place or a picture as a page you can walk through (world-builder.js)
   installGameRoutes(app);          // platform games: words or a picture as a winnable, played-through game page (game-builder.js)

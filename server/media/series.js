@@ -377,7 +377,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS series_cast (
   id TEXT PRIMARY KEY, series_id TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, answers TEXT NOT NULL, description TEXT NOT NULL,
   picture TEXT, views TEXT, sheet TEXT, voice TEXT, real_person INTEGER NOT NULL DEFAULT 0, consent TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 )`);
-const castView = r => r && { id: r.id, series: r.series_id, kind: r.kind, name: r.name, answers: parse(r.answers) || {}, description: r.description, picture: r.picture, views: parse(r.views) || [], sheet: r.sheet, voice: r.voice, realPerson: !!r.real_person, consent: parse(r.consent), createdAt: r.created_at, updatedAt: r.updated_at };
+if (!db.prepare(`PRAGMA table_info(series_cast)`).all().some(c => c.name === 'lora')) db.exec(`ALTER TABLE series_cast ADD COLUMN lora TEXT`);
+const castView = r => r && { id: r.id, series: r.series_id, kind: r.kind, name: r.name, answers: parse(r.answers) || {}, description: r.description, picture: r.picture, views: parse(r.views) || [], sheet: r.sheet, voice: r.voice, realPerson: !!r.real_person, consent: parse(r.consent), lora: parse(r.lora), createdAt: r.created_at, updatedAt: r.updated_at };
 export const getCast = id => castView(db.prepare(`SELECT * FROM series_cast WHERE id = ?`).get(String(id || '')));
 export const listCast = seriesId => db.prepare(`SELECT * FROM series_cast WHERE series_id = ? ORDER BY created_at`).all(String(seriesId)).map(castView);
 /**
@@ -403,6 +404,15 @@ export function setCastViews(id, { picture, views, sheet }) {
   db.prepare(`UPDATE series_cast SET picture = COALESCE(?, picture), views = ?, sheet = ?, updated_at = ? WHERE id = ?`).run(picture || null, JSON.stringify(views || []), sheet || null, Date.now(), String(id));
   return getCast(id);
 }
+/** A trained character LoRA for a cast entry: {name, token, strength, …}; null removes it (the entry goes back to its description). */
+export function setCastLora(id, lora) {
+  db.prepare(`UPDATE series_cast SET lora = ?, updated_at = ? WHERE id = ?`).run(lora ? JSON.stringify(lora) : null, Date.now(), String(id));
+  return getCast(id);
+}
+/** The trigger word a LoRA was trained on, with the class word, for the front of a prompt. */
+export const castTrigger = c => (c?.lora?.token ? `${c.lora.token} ${String(c.answers?.presentation || (c.kind === 'product' ? 'product' : 'person')).toLowerCase()}` : '');
+/** The LoRA a still loads for these cast entries: the first one that has one (SDXL stills load one LoRA). */
+export const castLoraFields = cast => { const c = (cast || []).find(x => x.lora?.name); return c ? { lora: c.lora.name, lora_strength: c.lora.strength ?? 0.9 } : {}; };
 export function deleteCast(id) { return { deleted: db.prepare(`DELETE FROM series_cast WHERE id = ?`).run(String(id)).changes > 0 }; }
 /** Cast entries for a maker: one or several ids, each must exist. */
 export function requireCast(ids) {
@@ -410,6 +420,6 @@ export function requireCast(ids) {
   return list.map(id => { const c = getCast(id); if (!c) throw Object.assign(new Error(`no cast entry "${id}"`), { status: 404 }); return c; });
 }
 /** The cast part of a prompt: every entry's description, word for word. */
-export const castPrompt = cast => (cast.length ? ` CAST: ${cast.map(c => c.description).join(' | ')}.` : '');
+export const castPrompt = cast => (cast.length ? ` CAST: ${cast.map(c => (c.lora?.token ? `${castTrigger(c)}, ${c.description}` : c.description)).join(' | ')}.` : '');
 /** The picture an image-taking maker is given for a cast entry: its front view, else its source picture. */
 export const castReference = c => (c.views && c.views[0]) || c.picture || null;

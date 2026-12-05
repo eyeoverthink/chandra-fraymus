@@ -50,8 +50,10 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.9.1"
-KINDS = ("stills", "i2v", "control", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe")
+VERSION = "1.10.0"
+KINDS = ("stills", "i2v", "control", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe", "lora")
+LORA_TIMEOUT_S = 3 * 3600
+SAFE_TOKEN = re.compile(r"^[a-z][a-z0-9_]{2,39}$")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,60}$")
@@ -123,6 +125,13 @@ def sdxl_workflow(item: dict, checkpoint: str, vae: str | None) -> dict:
     }
     if vae:
         wf["10"] = {"class_type": "VAELoader", "inputs": {"vae_name": vae}}
+    if item.get("lora"):
+        # a cast member's trained LoRA: on the model and the text encoder, at the asked strength
+        wf["11"] = {"class_type": "LoraLoader", "inputs": {"model": ["4", 0], "clip": ["4", 1], "lora_name": item["lora"],
+                                                           "strength_model": item["lora_strength"], "strength_clip": item["lora_strength"]}}
+        wf["6"]["inputs"]["clip"] = ["11", 1]
+        wf["7"]["inputs"]["clip"] = ["11", 1]
+        wf["3"]["inputs"]["model"] = ["11", 0]
     return wf
 
 
@@ -140,7 +149,24 @@ def clean_still(item: dict) -> dict:
             "width": even64(item.get("width"), 1024), "height": even64(item.get("height"), 1024),
             "steps": min(60, max(8, int(item.get("steps") or 28))), "cfg": min(15.0, max(1.0, float(item.get("cfg") or 6.5))),
             "seed": int(item["seed"]) if isinstance(item.get("seed"), int) else int.from_bytes(os.urandom(4), "big"),
-            "checkpoint": str(item["checkpoint"]) if SAFE_NAME.match(str(item.get("checkpoint") or "")) else None}
+            "checkpoint": str(item["checkpoint"]) if SAFE_NAME.match(str(item.get("checkpoint") or "")) else None,
+            "lora": str(item["lora"]) if SAFE_NAME.match(str(item.get("lora") or "")) and str(item["lora"]).endswith(".safetensors") else None,
+            "lora_strength": min(1.5, max(0.0, float(item.get("lora_strength") or 0.9)))}
+
+
+def clean_lora(spec: dict, job_id: str) -> dict:
+    token = str(spec.get("token") or "").strip().lower()
+    if not SAFE_TOKEN.match(token):
+        raise ValueError("token must be 3-40 lower-case letters, digits or _ and start with a letter")
+    def num(k, d, lo, hi, cast=int):
+        try:
+            v = cast(spec.get(k, d))
+        except (TypeError, ValueError):
+            v = d
+        return min(hi, max(lo, v))
+    return {"token": token, "steps": num("steps", 1600, 100, 4000), "rank": num("rank", 16, 4, 64), "alpha": num("alpha", 8, 1, 64),
+            "lr": num("lr", 1e-4, 1e-5, 1e-3, float), "resolution": 1024 if int(spec.get("resolution") or 1024) >= 1024 else 768,
+            "repeats": num("repeats", 10, 1, 40), "seed": num("seed", 42, 0, 2**31 - 1)}
 
 
 def wan_workflow(image_name: str, c: dict) -> dict:
@@ -622,7 +648,19 @@ class Worker:
         if not shutil.which("ffmpeg"):
             transcribe["problems"].append("ffmpeg is not on PATH")
         transcribe["ready"] = not transcribe["problems"]
-        self._cap = {"stills": stills, "i2v": i2v, "control": control, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "depth": depth, "music": music, "transcribe": transcribe}
+        lora = {"ready": False, "problems": [], "engine": "kohya sd-scripts sdxl_train_network (SDXL LoRA, UNet only)", "dir": self.a.kohya_dir}
+        kpy = os.path.join(self.a.kohya_dir or "", "venv", "Scripts" if sys.platform == "win32" else "bin", "python.exe" if sys.platform == "win32" else "python")
+        if not self.a.kohya_dir or not os.path.exists(os.path.join(self.a.kohya_dir, "sd-scripts", "sdxl_train_network.py")):
+            lora["problems"].append(f"kohya sd-scripts is not at {self.a.kohya_dir} (--kohya-dir)")
+        elif not os.path.exists(kpy):
+            lora["problems"].append(f"the training Python is missing ({kpy})")
+        if not self.base_checkpoint_path():
+            lora["problems"].append(f"the base checkpoint {self.a.checkpoint} was not found to train on")
+        if not self.a.models_dir:
+            lora["problems"].append("--models-dir is not set, so a trained LoRA has nowhere to go")
+        lora["ready"] = not lora["problems"]
+        stills["loras"] = self._models("loras") if self.a.comfy_dir else []
+        self._cap = {"lora": lora, "stills": stills, "i2v": i2v, "control": control, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "depth": depth, "music": music, "transcribe": transcribe}
         self._cap_at = time.time()
         return self._cap
 
@@ -704,7 +742,7 @@ class Worker:
     def run(self, j):
         t0 = time.time()
         try:
-            {"stills": self.run_stills, "i2v": self.run_i2v, "control": self.run_control, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "depth": self.run_depth, "music": self.run_music, "transcribe": self.run_transcribe}[j["kind"]](j)
+            {"stills": self.run_stills, "i2v": self.run_i2v, "control": self.run_control, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "depth": self.run_depth, "music": self.run_music, "transcribe": self.run_transcribe, "lora": self.run_lora}[j["kind"]](j)
             out_dir = os.path.join(self.job_dir(j["id"]), "out")
             j["files"] = [{"name": n, "bytes": os.path.getsize(os.path.join(out_dir, n)), "sha256": sha256_file(os.path.join(out_dir, n))}
                           for n in sorted(os.listdir(out_dir)) if os.path.isfile(os.path.join(out_dir, n)) and SAFE_NAME.match(n)]
@@ -776,12 +814,15 @@ class Worker:
         out_dir = os.path.join(self.job_dir(j["id"]), "out")
         detail = {"unloaded": freed, "checkpoint": cap["checkpoint"], "gpuLock": self.a.gpu_lock or None, "items": []}
         on_disk = set(self._models("checkpoints"))
+        loras_on_disk = set(self._models("loras"))
         try:
             for i, item in enumerate(items):
                 j["stage"], j["progress"] = f"painting {i + 1} of {len(items)}", i / len(items)
                 s0 = time.time()
                 # an item may ask for another SDXL-family checkpoint; only a file that is really on disk is used
                 ckpt = item["checkpoint"] if item.get("checkpoint") in on_disk else cap["checkpoint"]
+                if item.get("lora") and item["lora"] not in loras_on_disk:
+                    item = {**item, "lora": None, "lora_missing": True}
                 try:
                     pid = http_json(self.a.comfy_url + "/prompt", {"prompt": sdxl_workflow(item, ckpt, cap["vae"])}, timeout=60).get("prompt_id")
                     if not pid:
@@ -804,7 +845,7 @@ class Worker:
                     name = f"still-{i:02d}.png"
                     with open(os.path.join(out_dir, name), "wb") as f:
                         f.write(data)
-                    detail["items"].append({"ok": True, "file": name, "checkpoint": ckpt, "seed": item["seed"], "width": item["width"], "height": item["height"], "steps": item["steps"], "seconds": round(time.time() - s0, 1)})
+                    detail["items"].append({"ok": True, "file": name, "checkpoint": ckpt, "lora": item.get("lora"), "loraMissing": bool(item.get("lora_missing")), "seed": item["seed"], "width": item["width"], "height": item["height"], "steps": item["steps"], "seconds": round(time.time() - s0, 1)})
                 except Exception as e:
                     detail["items"].append({"ok": False, "error": f"{e.__class__.__name__}: {e}"[:300], "seconds": round(time.time() - s0, 1)})
         finally:
@@ -1036,6 +1077,112 @@ print(json.dumps([{"start": round(s.start, 1), "end": round(s.end, 1), "text": s
             raise ValueError("image.png is missing")
         j["stage"] = "measuring depth (Depth Anything V2)"
         j["detail"] = depth_map(self.a.depth_model, src, os.path.join(self.job_dir(j["id"]), "out", "depth.png"))
+
+    def base_checkpoint_path(self):
+        for base in (self.a.models_dir, os.path.join(self.a.comfy_dir or "", "models")):
+            p = os.path.join(base or "", "checkpoints", self.a.checkpoint)
+            if base and os.path.exists(p):
+                return p
+        return None
+
+    def run_lora(self, j):
+        """img_NN.png + img_NN.txt (caption) -> <token>.safetensors: a small SDXL LoRA (UNet only) trained by kohya
+        sd-scripts under the card lock, copied to <models-dir>/loras/chandra-cast-<token>.safetensors for the stills kind."""
+        c = clean_lora(j["spec"], j["id"])
+        root = self.job_dir(j["id"])
+        src = os.path.join(root, "in")
+        pics = sorted(n for n in os.listdir(src) if re.match(r"^img_\d{2,3}\.(png|jpg)$", n))
+        if len(pics) < 4:
+            raise ValueError(f"at least 4 training pictures are needed, got {len(pics)}")
+        data = os.path.join(root, "data", f"{c['repeats']}_{c['token']}")
+        os.makedirs(data, exist_ok=True)
+        for n in pics:
+            shutil.copyfile(os.path.join(src, n), os.path.join(data, n))
+            cap_name = os.path.splitext(n)[0] + ".txt"
+            caption = open(os.path.join(src, cap_name), encoding="utf-8").read().strip() if os.path.exists(os.path.join(src, cap_name)) else c["token"]
+            if c["token"] not in caption:
+                caption = f"{c['token']}, {caption}"
+            with open(os.path.join(data, cap_name), "w", encoding="utf-8") as f:
+                f.write(caption[:500])
+        model_dir = os.path.join(root, "model")
+        os.makedirs(model_dir, exist_ok=True)
+        kdir = os.path.join(self.a.kohya_dir, "sd-scripts")
+        kpy = os.path.join(self.a.kohya_dir, "venv", "Scripts" if sys.platform == "win32" else "bin", "python.exe" if sys.platform == "win32" else "python")
+        cmd = [kpy, "sdxl_train_network.py", "--pretrained_model_name_or_path", self.base_checkpoint_path(),
+               "--train_data_dir", os.path.join(root, "data"), "--output_dir", model_dir, "--output_name", c["token"],
+               "--caption_extension", ".txt", "--resolution", f"{c['resolution']},{c['resolution']}", "--enable_bucket",
+               "--min_bucket_reso", "512", "--max_bucket_reso", "1536", "--bucket_no_upscale",
+               "--network_module", "networks.lora", "--network_dim", str(c["rank"]), "--network_alpha", str(c["alpha"]),
+               "--network_train_unet_only", "--cache_latents", "--cache_text_encoder_outputs", "--gradient_checkpointing",
+               "--optimizer_type", "AdamW8bit", "--learning_rate", str(c["lr"]), "--lr_scheduler", "cosine", "--lr_warmup_steps", str(max(10, c["steps"] // 20)),
+               "--mixed_precision", "bf16", "--save_precision", "fp16", "--train_batch_size", "1", "--max_train_steps", str(c["steps"]),
+               "--sdpa", "--save_model_as", "safetensors", "--seed", str(c["seed"]), "--max_data_loader_n_workers", "0", "--min_snr_gamma", "5"]
+        lock = None
+        if self.a.gpu_lock:
+            j["stage"] = "waiting for the card"
+            lock = GpuFileLock(self.a.gpu_lock, f"chandra-worker lora {j['id']} ({c['token']}, {c['steps']} steps)")
+            lock.acquire(on_wait=lambda seen: j.__setitem__("stage", f"waiting for the card (held by {seen['holder'][:60]}, {seen['ageS']} s)"))
+        log_path = os.path.join(root, "train.log")
+        try:
+            j["stage"] = "freeing the card"
+            freed = self.free_ollama()
+            if self.comfy_alive():
+                try:
+                    http_json(self.a.comfy_url + "/free", {"unload_models": True, "free_memory": True}, timeout=15)
+                except Exception:
+                    pass
+            j["stage"] = "loading the base model and caching"
+            t0, step_t0, last = time.time(), None, {"step": 0, "loss": None}
+            env = {**os.environ, "PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "0")}
+            with open(log_path, "w", encoding="utf-8", errors="replace") as log:
+                proc = subprocess.Popen(cmd, cwd=kdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+                buf = b""
+                while True:
+                    chunk = proc.stdout.read(512)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    parts = re.split(rb"[\r\n]", buf)
+                    buf = parts.pop()
+                    for raw_line in parts:
+                        line = raw_line.decode("utf-8", "replace").strip()
+                        if not line:
+                            continue
+                        log.write(line + "\n")
+                        m = re.search(r"steps:\s*\d+%.*?\|\s*(\d+)/(\d+)", line)
+                        if m:
+                            step, total = int(m.group(1)), int(m.group(2))
+                            if step_t0 is None and step > 0:
+                                step_t0 = (time.time(), step)
+                            lm = re.search(r"avr_loss=([0-9.]+)", line)
+                            last = {"step": step, "loss": float(lm.group(1)) if lm else last["loss"]}
+                            j["progress"] = round(step / max(1, total), 3)
+                            j["stage"] = f"training {step} of {total} steps" + (f", loss {last['loss']:.4f}" if last["loss"] is not None else "")
+                    if time.time() - t0 > LORA_TIMEOUT_S:
+                        proc.kill()
+                        raise RuntimeError(f"training did not finish in {LORA_TIMEOUT_S // 3600} h")
+                code = proc.wait()
+            if code != 0:
+                tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-12:]
+                raise RuntimeError(f"sd-scripts exited with {code}: " + " | ".join(tail)[-500:])
+            made = os.path.join(model_dir, c["token"] + ".safetensors")
+            if not os.path.exists(made):
+                raise RuntimeError("training finished without a LoRA file")
+            shutil.copyfile(made, os.path.join(root, "out", c["token"] + ".safetensors"))
+            lora_name = f"chandra-cast-{c['token']}.safetensors"
+            dest_dir = os.path.join(self.a.models_dir, "loras")
+            os.makedirs(dest_dir, exist_ok=True)
+            shutil.copyfile(made, os.path.join(dest_dir, lora_name + ".part"))
+            os.replace(os.path.join(dest_dir, lora_name + ".part"), os.path.join(dest_dir, lora_name))
+            secs = time.time() - t0
+            per_step = (time.time() - step_t0[0]) / max(1, last["step"] - step_t0[1]) if step_t0 and last["step"] > step_t0[1] else None
+            j["detail"] = {"token": c["token"], "loraName": lora_name, "pictures": len(pics), "steps": c["steps"], "rank": c["rank"], "lr": c["lr"],
+                           "trainSeconds": round(secs, 1), "secondsPerStep": round(per_step, 3) if per_step else None, "finalLoss": last["loss"],
+                           "bytes": os.path.getsize(made), "unloaded": freed, "gpuLock": self.a.gpu_lock or None}
+            self._cap = None
+        finally:
+            if lock:
+                lock.release()
 
     def run_transcribe(self, j):
         """audio.<ext> -> transcript.json (segments with start, end, text). Whisper on the CPU, no card lock: the same reader
@@ -1360,6 +1507,7 @@ def main(argv=None):
     ap.add_argument("--gpu-lock", default=os.environ.get("CHANDRA_WORKER_GPU_LOCK", ""), help="the card lock shared with other agents on this machine, e.g. D:/Models/fraymus/gpu.lock (held for every stills job)")
     ap.add_argument("--u2net", default=os.environ.get("CHANDRA_WORKER_U2NET", r"D:\Models\fraymus\rembg\models\u2net\u2net.onnx"), help="U^2-Net ONNX file for the matte kind (rembg's model; never downloaded by the worker)")
     ap.add_argument("--depth-model", default=os.environ.get("CHANDRA_WORKER_DEPTH", r"D:\Models\depth-anything\2026-11-14-v2-small\model.onnx"), help="Depth Anything V2 Small ONNX for the depth kind (never downloaded by the worker)")
+    ap.add_argument("--kohya-dir", default=os.environ.get("CHANDRA_WORKER_KOHYA_DIR", r"E:\Projects\2026-12-05-kohya-sd-scripts"), help="kohya sd-scripts install (sd-scripts/ + venv/) for the lora kind")
     ap.add_argument("--studio-dir", default=os.environ.get("CHANDRA_WORKER_STUDIO_DIR"))
     ap.add_argument("--studio-python", default=os.environ.get("CHANDRA_WORKER_STUDIO_PYTHON"))
     ap.add_argument("--launcher", default=None)
