@@ -14,6 +14,7 @@
  *                  the search. A game that fails is removed from Sites.
  */
 import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { parseGlb, renderMesh, normalize } from './looks/mesh3d.js';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -82,6 +83,28 @@ export function levelFromImage(img, { cols = 64, rows = 14, seed = 7 } = {}) {
   const raw = levelFromPicture(img, { cols, rows }).tiles;
   const fixed = K.level.makePlayable(raw);
   return { tiles: K.level.decorate(fixed.tiles, seed), fixes: fixed.fixes, reachable: fixed.reachable };
+}
+
+/**
+ * A hero sprite from a 3-D model: seen three-quarters on (front toward screen right; the game flips it when running left),
+ * rendered twice — on black and on white — so the figure is exactly the pixels that do not change (a colour key
+ * would punch holes in the figure's own black parts), cropped to the figure, as a PNG with transparency.
+ */
+// three-quarters, not a pure side view: side-on, the robot's face hid behind its headphone
+const HERO_YAW = (60 * Math.PI) / 180;
+export async function heroFromModel(glbBytes, { size = 512 } = {}) {
+  const mesh = normalize(parseGlb(glbBytes));
+  const a = renderMesh(mesh, { w: size, h: size, yaw: HERO_YAW, pitch: 0.05, background: [0, 0, 0] });
+  const b = renderMesh(mesh, { w: size, h: size, yaw: HERO_YAW, pitch: 0.05, background: [255, 255, 255] });
+  const out = Buffer.alloc(size * size * 4); let x0 = size, x1 = -1, y0 = size, y1 = -1;
+  for (let i = 0; i < size * size; i++) {
+    const same = Math.abs(a.d[i * 3] - b.d[i * 3]) + Math.abs(a.d[i * 3 + 1] - b.d[i * 3 + 1]) + Math.abs(a.d[i * 3 + 2] - b.d[i * 3 + 2]) < 6;
+    if (!same) continue;
+    out[i * 4] = a.d[i * 3]; out[i * 4 + 1] = a.d[i * 3 + 1]; out[i * 4 + 2] = a.d[i * 3 + 2]; out[i * 4 + 3] = 255;
+    const x = i % size, y = Math.floor(i / size); if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  if (x1 < 0) throw new Error('the model draws as nothing from the side');
+  return sharp(out, { raw: { width: size, height: size, channels: 4 } }).extract({ left: x0, top: y0, width: x1 - x0 + 1, height: y1 - y0 + 1 }).png().toBuffer();
 }
 
 async function dataUrl(bytes, { height, format = 'png' }) {
@@ -206,7 +229,7 @@ async function waitLayers(job, onStage) {
   }
 }
 
-async function runGame(id, { request, file, plate }) {
+async function runGame(id, { request, file, plate, model = null }) {
   const t0 = now(), K = platformerKit();
   setG(id, { status: 'running', stage: 'starting' });
   let dir = null;
@@ -247,6 +270,12 @@ async function runGame(id, { request, file, plate }) {
       fixes = r.fixes;
       spec = { ...r.spec, tiles: K.level.generate({ seed: r.spec.seed, cols: 64, rows: 14, difficulty: r.spec.difficulty }) };
     }
+    // a 3-D character from the shelf as the hero (its side view), whatever the level came from
+    if (model) {
+      setG(id, { stage: 'drawing the hero from the 3-D model' });
+      spec.hero = await dataUrl(await heroFromModel(readFileSync(shelfFile(model))), { height: 160 });
+      notes.push(`the hero is ${model}, drawn from its side`);
+    }
     const win = K.level.reachable(spec.tiles), W = spec.tiles[0].length;
     if (win.maxCol < W - 3) throw new Error(`the level cannot be won (the search reaches column ${win.maxCol} of ${W})`);
     setG(id, { stage: 'building the page', spec: { ...spec, hero: spec.hero ? '(sprite)' : null, backdrop: spec.backdrop ? '(picture)' : null } });
@@ -276,13 +305,14 @@ async function runGame(id, { request, file, plate }) {
 }
 
 /** Start a game from words (`request`) or a shelf picture (`file`; `plate: 'paint'` repaints its background on the card). */
-export function startGame({ request = '', file = null, plate = 'fill', source = 'api' } = {}) {
+export function startGame({ request = '', file = null, model = null, plate = 'fill', source = 'api' } = {}) {
   const text = clip(request, 600).replace(/\s+/g, ' ').trim();
   if (!text && !file) throw Object.assign(new Error('say what game to make (request) or name a picture on the shelf (file)'), { status: 400 });
   if (file) shelfFile(file);
+  if (model && !/\.glb$/i.test(shelfFile(model))) throw Object.assign(new Error('model must be a 3-D model (.glb) on the shelf'), { status: 400 });
   const id = `game-${randomUUID().slice(0, 10)}`;
   db.prepare(`INSERT INTO games (id, request, source_file, status, stage, created_at) VALUES (?, ?, ?, 'queued', 'queued', ?)`).run(id, text, file, now());
-  const done = tail.p.then(() => withOrigin({ via: id }, () => runGame(id, { request: text, file, plate })));
+  const done = tail.p.then(() => withOrigin({ via: id }, () => runGame(id, { request: text, file, plate, model })));
   tail.p = done.catch(e => console.error('[games] queue:', e.message));
   return { id, status: 'queued', done };
 }
@@ -293,10 +323,10 @@ export function createGameTools() {
   return [
     { name: 'game.create', group: 'studio', risk: 'safe', ownsReply: true,
       description: 'Make a playable side-scrolling platform game as a web page (run, jump, collect coins, reach the flag), from words (a theme: "a candy world at night") or from a picture on the shelf — its subject becomes the hero, its background the backdrop and the level. Every level is checked to be winnable, and the page is opened in a real browser and played before it is kept under Sites. Returns a job id.',
-      parameters: { type: 'object', properties: { request: { type: 'string', description: "The game's theme, in the user's words" }, file: { type: 'string', description: 'Optional: a picture on the shelf to make the game from' } } },
+      parameters: { type: 'object', properties: { request: { type: 'string', description: "The game's theme, in the user's words" }, file: { type: 'string', description: 'Optional: a picture on the shelf to make the game from' }, model: { type: 'string', description: 'Optional: a 3-D character (.glb on the shelf) to play as' } } },
       execute: async ({ args = {} } = {}) => {
         try {
-          const r = startGame({ request: args.request, file: args.file, source: 'agent' });
+          const r = startGame({ request: args.request, file: args.file, model: args.model, source: 'agent' });
           return { jobId: r.id, status: r.status, replyToUser: `I have started the game. It is not finished yet: the level is checked to be winnable, then the page is opened in a real browser and played, and it appears under Sites only if that works. Job ${r.id}.` };
         } catch (e) { return { error: clip(e.message, 300), replyToUser: `I did not start the game. ${clip(e.message, 300)}` }; }
       } },

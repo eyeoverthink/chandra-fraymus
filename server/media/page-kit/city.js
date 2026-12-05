@@ -605,6 +605,9 @@
   var pendingStructures = null, applyStructures = null;
   function setStructures(p) { if (applyStructures) applyStructures(p); else pendingStructures = p; }
   // beacons: a pulsing column of light on each named building that is busy right now ({active: [{name, color?}]})
+  // figures: 3-D characters placed in the city ([{id, name, about, height, tris, cols, at?, yaw?}])
+  var pendingFigures = null, applyFigures = null;
+  function setFigures(list) { if (applyFigures) applyFigures(list); else pendingFigures = list; }
   var pendingBeacons = null, applyBeacons = null;
   function setBeacons(p) { if (applyBeacons) applyBeacons(p); else pendingBeacons = p; }
   function setWeather(w) { if (applyWeather) applyWeather(w); else pendingWeather = w; }
@@ -943,6 +946,7 @@
         var q = town[tl[t]], qtop = (q.base || 0) + q.h;
         if ((state.mode === 'walk' ? qtop > gnd + 0.3 : y < qtop + 0.5) && x >= q.x && x <= q.x + q.w && z >= q.z && z <= q.z + q.d) return q;
       }
+      for (var fi = 0; fi < (figures || []).length; fi++) { var fg = figures[fi]; if ((state.mode === 'walk' || y < fg.base + fg.h + 0.3) && Math.hypot(x - fg.cx, z - fg.cz) < fg.r * 0.8) return fg; }
       return null;
     }
 
@@ -993,7 +997,7 @@
       var best = null;
       // the one you are facing wins over one at your back: distance plus a penalty for how far it is off your heading
       var fx = Math.sin(state.yaw), fz = -Math.cos(state.yaw);
-      openables.concat(town).forEach(function (q) {
+      openables.concat(town, figures || []).forEach(function (q) {
         var dx = Math.max(q.x - state.x, 0, state.x - (q.x + q.w)), dz = Math.max(q.z - state.z, 0, state.z - (q.z + q.d)), d = Math.hypot(dx, dz);
         if (d > maxD) return;
         var cx = q.x + q.w / 2 - state.x, cz = q.z + q.d / 2 - state.z, L = Math.hypot(cx, cz) || 1, facing = (cx * fx + cz * fz) / L;
@@ -1205,6 +1209,7 @@
         gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.depthFunc(gl.LESS); gl.disable(gl.POLYGON_OFFSET_FILL);
         bind(solidG); gl.drawArrays(gl.TRIANGLES, 0, solidG.count);
         if (townG) { bind(townG); gl.drawArrays(gl.TRIANGLES, 0, townG.count); }
+        if (figG) { bind(figG); gl.drawArrays(gl.TRIANGLES, 0, figG.count); }
         gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.useProgram(prog);
         state.lighting.shadowRenders++;
       }
@@ -1234,6 +1239,7 @@
       gl.depthMask(true); gl.depthFunc(gl.LESS); bind(groundG); gl.drawArrays(gl.TRIANGLES, 0, groundG.count);
       bind(solidG); gl.drawArrays(gl.TRIANGLES, 0, solidG.count);
       if (townG) { bind(townG); gl.drawArrays(gl.TRIANGLES, 0, townG.count); }
+      if (figG) { bind(figG); gl.drawArrays(gl.TRIANGLES, 0, figG.count); }
       gl.depthMask(false); gl.depthFunc(gl.LEQUAL); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -6);
       bind(overG); gl.drawArrays(gl.TRIANGLES, 0, overG.count);
       gl.disable(gl.POLYGON_OFFSET_FILL); gl.depthMask(true); gl.depthFunc(gl.LESS);
@@ -1259,6 +1265,42 @@
     // R starts and stops recording, P puts the camera back where the take (or the walk) began, O plays the last take.
     // A take is JSON: { kind:'chandra-take', version:1, fov, aspect, durationS, frames:[[t, x, y, z, yaw, pitch], …] }.
     var startPose = { x: state.x, y: state.y, z: state.z, yaw: state.yaw, pitch: state.pitch, mode: state.mode };
+
+    // ── characters: 3-D models placed in the city (setFigures, from figures.js beside the page). Each stands on the
+    // ground, faces the walker's start, casts a shadow, blocks walking, and Enter shows its card. Triangles arrive as
+    // base64 Float32 (9 numbers each, metres, feet at y 0) with one RGB colour per triangle; drawn flat-shaded, each
+    // normal turned outward from the figure's middle (generated meshes keep no single winding).
+    var figures = [], figG = null;
+    function b64(s, T) { var bin = atob(s), u = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new T(u.buffer); }
+    applyFigures = function (list) {
+      list = Array.isArray(list) ? list : [];
+      var m = new Mesh(); figures = [];
+      list.forEach(function (f, n) {
+        var tris = b64(f.tris, Float32Array), cols = b64(f.cols, Uint8Array);
+        // where: given in the city's metres, else beside the walk's start, a few metres ahead and spread sideways
+        var fx = Math.sin(startPose.yaw), fz = -Math.cos(startPose.yaw), side = (n % 2 ? 1 : -1) * Math.ceil(n / 2) * 2.6;
+        var x = f.at ? f.at[0] : startPose.x + fx * 7 - fz * side, z = f.at ? f.at[1] : startPose.z + fz * 7 + fx * side, gy = G(x, z);
+        var face = f.yaw != null ? f.yaw : Math.atan2(startPose.x - x, startPose.z - z);   // turned toward the start
+        var c = Math.cos(face), s = Math.sin(face), r = 0;
+        for (var t = 0; t < tris.length; t += 9) {
+          var P = [0, 1, 2].map(function (k) { var px = tris[t + k * 3], py = tris[t + k * 3 + 1], pz = tris[t + k * 3 + 2]; return [x + px * c + pz * s, gy + py, z - px * s + pz * c]; });
+          for (var k2 = 0; k2 < 3; k2++) r = Math.max(r, Math.hypot(P[k2][0] - x, P[k2][2] - z));
+          var ux = P[1][0] - P[0][0], uy = P[1][1] - P[0][1], uz = P[1][2] - P[0][2], vx = P[2][0] - P[0][0], vy = P[2][1] - P[0][1], vz = P[2][2] - P[0][2];
+          var nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, nl = Math.hypot(nx, ny, nz) || 1;
+          var mx = (P[0][0] + P[1][0] + P[2][0]) / 3 - x, my = (P[0][1] + P[1][1] + P[2][1]) / 3 - gy - (f.height || 1.7) / 2, mz = (P[0][2] + P[1][2] + P[2][2]) / 3 - z;
+          if (nx * mx + ny * my + nz * mz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+          var col = [cols[t / 3] / 255, cols[t / 3 + 1] / 255, cols[t / 3 + 2] / 255];
+          for (var k3 = 0; k3 < 3; k3++) m.vert(P[k3][0], P[k3][1], P[k3][2], nx / nl, ny / nl, nz / nl, 0, 0, col, 0, 0, 0);
+        }
+        figures.push({ id: 'figure:' + (f.id || n), x: x - r, z: z - r, w: 2 * r, d: 2 * r, cx: x, cz: z, r: r, h: f.height || 1.7, base: gy, label: f.name || 'A character', verb: 'meet', open: { type: 'text', text: f.about || f.name || '' }, type: 'figure' });
+      });
+      if (figG) gl.deleteBuffer(figG.buf);
+      figG = m.v.length ? upload(m) : null;
+      state.figures = figures.map(function (q) { return { name: q.label, x: +q.cx.toFixed(1), z: +q.cz.toFixed(1), r: +q.r.toFixed(2) }; });
+      if (shadow) shadow.at = null;
+    };
+    state.figures = [];
+    if (pendingFigures) { applyFigures(pendingFigures); pendingFigures = null; }
     var take = { recording: null, last: null, playing: null, frozen: false };
     function pose() { return { x: state.x, y: state.y, z: state.z, yaw: state.yaw, pitch: state.pitch, mode: state.mode }; }
     function setPose(p) { state.x = p.x; state.y = p.y; state.z = p.z; state.yaw = p.yaw; state.pitch = p.pitch; if (p.mode) state.mode = p.mode; }
@@ -1374,7 +1416,7 @@
       // the nearest named place, for the HUD
       var near = null;
       signs.forEach(function (s) { var d = Math.hypot(s.px - state.x, s.pz - state.z); if (!near || d < near.d) near = { name: s.name, cat: s.cat, d: d }; });
-      var ns = town.length || openables.length ? nearestStructure(12) : null;
+      var ns = town.length || openables.length || (figures && figures.length) ? nearestStructure(12) : null;
       state.nearest = ns ? ns.q.label : near && near.d < 60 ? near.name : null;
       state.nearStructure = ns ? ns.q.id : null;
       var hud = document.getElementById('near');
@@ -1390,5 +1432,5 @@
     requestAnimationFrame(frame);
   }
 
-  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals, setBeacons: setBeacons, setStructures: setStructures, setWorks: setWorks, setCouriers: setCouriers, gridRoute: gridRoute };
+  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals, setBeacons: setBeacons, setStructures: setStructures, setFigures: setFigures, setWorks: setWorks, setCouriers: setCouriers, gridRoute: gridRoute };
 })();
