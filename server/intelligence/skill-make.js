@@ -29,7 +29,7 @@ export function startSkillMake({ need, source = 'api' }) {
   jobs.set(job.id, job);
   while (jobs.size > 100) jobs.delete(jobs.keys().next().value);
   (async () => {
-    const loop = await runVerifierLoop(skillGoal(n), { language: 'javascript', triggeredBy: `skill-make:${source}` });
+    const loop = await runVerifierLoop(skillGoal(n), { language: 'javascript', maxIterations: 5, triggeredBy: `skill-make:${source}` });
     job.loopId = loop.loopId;
     if (loop.status !== 'passed') { job.status = 'failed'; job.reason = `the program was not proved (${loop.status}${loop.reason ? `: ${loop.reason}` : ''}, ${loop.iterations ?? 0} tries)`; return; }
     job.stage = 'the Skill Forge is making it a tool';
