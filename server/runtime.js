@@ -151,6 +151,7 @@ import { installSelfModificationRoutes } from './intelligence/self-modification.
 import { installResearchRoutes } from './intelligence/research-scout.js';
 import { installDreamBridgeRoutes } from './intelligence/dream-bridge.js';
 import { installSkillForgeRoutes } from './intelligence/skill-forge.js';
+import { installSkillMakeRoutes } from './intelligence/skill-make.js';
 import { installGeneralIntelligenceRoutes } from './intelligence/general-intelligence.js';
 import { installHivePeersRoutes } from './intelligence/hive-peers.js';
 import { installDebateRoutes } from './intelligence/debate.js';
@@ -417,6 +418,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installSelfModificationRoutes(app);
   installResearchRoutes(app);
   installDreamBridgeRoutes(app);
+  installSkillMakeRoutes(app);    // "make me a tool": verifier then Skill Forge in one call (skill-make.js); before the forge's /:id routes
   installSkillForgeRoutes(app);
   installGeneralIntelligenceRoutes(app);
   installHivePeersRoutes(app);
