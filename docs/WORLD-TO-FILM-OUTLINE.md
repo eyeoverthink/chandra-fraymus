@@ -422,3 +422,20 @@ method, mapped below onto what Chandra already runs on its own machines.
 3. Storyboard stage + the sound pass — both make every later film better without a download.
 4. `looks.edit_clip` (frame edit carried through a person's own clip) — all parts are already installed.
 5. Lyric videos and citation shots; the posting queue last, behind approval.
+
+### 13b. One more: *NEW AI Music Generator BEATS SUNO AI? ElevenLabs Music* (j7_ibwqKKao, read 2026-12-05)
+New beyond §10 and §12 (stems, exclude styles):
+- **The song as sections you edit one at a time**: verse, pre-chorus, chorus, bridge are separate blocks; one block's
+  lyrics or style can be changed and **only that block regenerated**; a block can be **stretched or shortened** by
+  dragging it (with too few lyrics for the new length it drags — the words must fit the time).
+- A **global style with include and exclude lists**, plus a style per section ("fast-paced" on verse 1 only).
+- **Short looping beds**: a 15 s channel intro with no vocals, a tutorial background, a perfume-ad bed — music made to
+  sit *under* a voice, not to be the song.
+
+Mapped onto Chandra (ACE-Step 1.5 on fraymus-home, `music.js`):
+| His step | Chandra today | Build |
+|---|---|---|
+| Regenerate one section | a song is one generation; the plan already has `[verse]`/`[chorus]` lyrics, a planned BPM and a **measured** tempo | **section edit**: regenerate one section as its own clip with the song's tags, BPM, key and seed, cut both at whole bars of the measured tempo, cross-fade on the downbeat; the whole song re-checked (length, tempo, words heard). First check whether ComfyUI's ACE 1.5 nodes expose ACE's own repaint/extend tasks — if they do, use those instead of stitching |
+| Stretch a section | `checkSongPlan` sizes lyrics to the length | stretching a section asks the writer for lines to fill it (the same lines-per-second rule), never pads with silence |
+| Include / exclude styles | tags only; ACE has no negative prompt | `avoid` checked against the tags (already planned in §12) |
+| Looping beds under a voice | instrumentals, mastered to −14 LUFS as songs | **beds**: instrumental cut to whole bars at the measured tempo with the end cross-faded into the start so it loops without a seam; mixed under narration with ducking — the music layer of the §13 sound pass, and a channel intro jingle with the narrator's line on top |
