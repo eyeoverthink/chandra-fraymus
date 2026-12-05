@@ -20,7 +20,7 @@ import { parseGlb, normalize, renderMesh, pictureSampler, coverage } from './mes
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
-import { requireSeries, withSeries, matchPath, gradeToSeries } from '../series.js';
+import { requireSeries, withSeries, matchPath, gradeToSeries, getSeries, getCast, requireCast, castPrompt, castReference, setCastViews } from '../series.js';
 
 /** The subject as checked Danbooru-style tags for the anime checkpoint, or null (then the sentence is used). */
 async function animeTags(subject) {
@@ -108,8 +108,10 @@ const capped = source => AGENT_MOTION_PER_DAY > 0 && source === 'agent' && reque
  * with none free the job fails and says why. A clip that barely moves is not put on the shelf (it cost minutes of
  * GPU time and shows a still). A look, if asked, is applied to the moving clip afterwards.
  */
-export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format = '16:9', look = null, steps, seed, series = null, grade = true, consent = false, realFace = false, source = 'api' }) {
-  const S = requireSeries(series);
+export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format = '16:9', look = null, steps, seed, series = null, cast = null, grade = true, consent = false, realFace = false, source = 'api' }) {
+  const S = requireSeries(series), C = requireCast(cast);
+  // a cast entry's first view is the start picture when none is given; a real person's view carries their recorded consent
+  if (!file && !dataBase64 && C[0] && castReference(C[0])) { file = castReference(C[0]); if (C[0].realPerson) { realFace = true; consent = !!C[0].consent?.given; } }
   const what = String(prompt || '').trim();
   if (what.length < 3) throw Object.assign(new Error('say what should move in the picture (prompt)'), { status: 400 });
   if (look && !LOOKS[look]) throw unknownLook(look);
@@ -129,7 +131,7 @@ export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format
     job.stage = `${picked.worker.name}: sending the picture`;
     const start = await coverPng(readFileSync(path), w, h, { realFace, consent });
     const outDir = join(DATA_DIR, 'creations', job.id);
-    const mp = motionPrompts(what), asked = { ...mp, ...withSeries(mp.prompt, mp.negative, S) };
+    const mp = motionPrompts(what + castPrompt(C)), asked = { ...mp, ...withSeries(mp.prompt, mp.negative, S) };
     const r = await runOnWorker(picked.worker, { id: `${job.id}-i2v`, kind: 'i2v', spec: { prompt: asked.prompt, negative: asked.negative, seconds: secs, width: w, height: h, ...(steps ? { steps: Number(steps) } : {}), ...(Number.isInteger(seed) ? { seed } : {}) }, files: { 'start.png': start }, purpose: `motion: ${clip(what, 120)}` },
       { outDir, onProgress: (s, p) => { job.stage = `${picked.worker.name}: ${s}`; job.progress = Math.min(0.9, Number(p) || 0); }, timeoutMs: 2_400_000 });
     const out = r.outputs.find(o => o.name === 'clip.mp4');
@@ -468,14 +470,14 @@ async function layersWork(job, path, { pt = null, context = '', plate = 'paint',
 }
 
 /** Generate new pictures in a look: subject cleaned of franchise characters, recipe prompt, paint, finish with the look's filter. */
-export function startGenerate({ prompt, look = null, count = 1, format = '16:9', seed = null, series = null, source = 'api' }) {
-  const S = requireSeries(series);
+export function startGenerate({ prompt, look = null, count = 1, format = '16:9', seed = null, series = null, cast = null, source = 'api' }) {
+  const S = requireSeries(series), C = requireCast(cast);
   const recipe = look && RECIPES[look] ? look : recipeFor(prompt) || (S?.look && RECIPES[S.look] ? S.look : null) || look;
   // a series without a recipe paints in its own style alone; otherwise a look is needed
   if (!S && (!recipe || !RECIPES[recipe])) throw Object.assign(new Error(`name a look for the picture. Looks: ${RECIPE_NAMES.join(', ')}`), { status: 400 });
   const { subject, replaced } = cleanSubject(prompt);
   const rp = recipe && RECIPES[recipe] ? recipePrompt(recipe, subject) : { prompt: subject, negative: 'blurry, low quality, text, watermark', post: null };
-  const sp = withSeries(rp.prompt, rp.negative, S), p = sp.prompt, negative = sp.negative, post = rp.post;
+  const sp = withSeries(rp.prompt + castPrompt(C), rp.negative, S), p = sp.prompt, negative = sp.negative, post = rp.post;
   const [width, height] = { '16:9': [1216, 704], '9:16': [704, 1216], '1:1': [1024, 1024] }[format] || [1216, 704];
   const n = Math.max(1, Math.min(4, Number(count) || 1));
   const alt = rp.checkpoint ? { checkpoint: rp.checkpoint, checkpointPrompt: rp.checkpointPrompt, checkpointNegative: rp.checkpointNegative, cfg: 5 } : {};
@@ -618,8 +620,9 @@ export function takeFolder(take) {
  * (121 frames at 24 fps); `start` picks where in the take. The result is measured twice before it goes on the shelf:
  * it must move (MOTION_MIN) and it must follow the take (followScore against the depth video it was given).
  */
-export function startFromTake({ take, prompt, anchor = null, start = 0, seconds = 5, format = '16:9', steps, seed, look = null, series = null, grade = true, source = 'api' }) {
-  const S = requireSeries(series);
+export function startFromTake({ take, prompt, anchor = null, start = 0, seconds = 5, format = '16:9', steps, seed, look = null, series = null, cast = null, grade = true, source = 'api' }) {
+  const S = requireSeries(series), C = requireCast(cast);
+  if (!anchor && C[0] && castReference(C[0])) anchor = castReference(C[0]);   // the cast's look, from its first view
   const what = String(prompt || '').trim();
   if (what.length < 3) throw Object.assign(new Error('say what the film should look like (prompt): the place, light, style'), { status: 400 });
   if (look && !LOOKS[look]) throw unknownLook(look);
@@ -669,7 +672,7 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
       }
       if (ref) writeFileSync(join(outDir, `ref-used-${k + 1}.png`), ref);
       job.stage = `${picked.worker.name}: sending the take${tag}`;
-      const sp = withSeries(what, null, S);
+      const sp = withSeries(what + castPrompt(C), null, S);
       const r = await runOnWorker(picked.worker, { id: `${job.id}-control-${k + 1}`, kind: 'control', spec: { prompt: sp.prompt, ...(sp.negative ? { negative: `${'static, still image, blurry, low quality, distorted, morphing, melting, text, watermark'}, ${sp.negative}` } : {}), frames: pc.frames, width: w, height: h, seed: pieceSeed, ...(steps ? { steps: Number(steps) } : {}) },
         files: { ...(ref ? { 'ref.png': ref } : {}), 'control.mp4': readFileSync(ctl) }, purpose: `film from take ${t.id}${tag}: ${clip(what, 100)}` },
         { outDir: join(outDir, `piece-${k + 1}`), onProgress: (s, p) => { job.stage = `${picked.worker.name}${tag}: ${s}`; job.progress = Math.min(0.85, (k + Math.min(1, Number(p) || 0)) / plan.length * 0.85); }, timeoutMs: 2_400_000 });
@@ -710,6 +713,93 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
   });
 }
 
+// ── cast references: one picture → a set of views (docs/WORLD-TO-FILM-OUTLINE.md §12) ──────────────────────────
+const VIEW_SECONDS = 5, VIEW_COUNT = 6;
+/** Picked frames that differ from their neighbours: mean grey difference on a 96 px copy, as measureMotion uses. */
+async function distinctness(paths) {
+  const greys = [];
+  for (const p of paths) greys.push(await sharp(p).resize(96, 96, { fit: 'fill' }).greyscale().raw().toBuffer());
+  const d = [];
+  for (let i = 1; i < greys.length; i++) { let s = 0; for (let k = 0; k < greys[i].length; k++) s += Math.abs(greys[i][k] - greys[i - 1][k]); d.push(+(s / greys[i].length).toFixed(1)); }
+  return d;
+}
+/** One sheet page: the views side by side on grey, each labelled. */
+async function composeSheet(paths, labels, outPath) {
+  const tw = 360, th = 480, cols = Math.min(paths.length, 3), rows = Math.ceil(paths.length / cols), pad = 16, lh = 30;
+  const W = cols * (tw + pad) + pad, H = rows * (th + lh + pad) + pad, layers = [];
+  for (let i = 0; i < paths.length; i++) {
+    const x = pad + (i % cols) * (tw + pad), y = pad + Math.floor(i / cols) * (th + lh + pad);
+    layers.push({ input: await sharp(paths[i]).resize(tw, th, { fit: 'contain', background: '#d9d9d9' }).png().toBuffer(), left: x, top: y });
+    const label = String(labels[i] || '').replace(/[<&>]/g, '');
+    layers.push({ input: Buffer.from(`<svg width="${tw}" height="${lh}" xmlns="http://www.w3.org/2000/svg"><text x="4" y="21" font-family="Segoe UI, Arial" font-size="18" fill="#222">${label}</text></svg>`), left: x, top: y + th + 2 });
+  }
+  await sharp({ create: { width: W, height: H, channels: 3, background: '#f2f2f2' } }).composite(layers).png().toFile(outPath);
+  return outPath;
+}
+/**
+ * Reference views for a cast entry. A character or product: its picture (painted first from its description, in the
+ * series look, when it has none) is set turning by Wan 2.2 on fraymus-home with the camera orbiting a still subject;
+ * VIEW_COUNT frames at even steps are its views. A location: three empty plates painted on one seed from three angles.
+ * The views and a sheet page go on the shelf; the entry records them; every maker given `cast` uses its first view.
+ */
+export function startCastViews({ cast, source = 'api' }) {
+  const c = getCast(cast);
+  if (!c) throw Object.assign(new Error(`no cast entry "${cast}"`), { status: 404 });
+  const S = getSeries(c.series);
+  return enqueue('generate', `views of ${c.name}`, async job => {
+    const outDir = join(DATA_DIR, 'creations', job.id); mkdirSync(outDir, { recursive: true });
+    const subject = c.kind === 'product' ? `the ${c.answers.what || c.name}` : c.kind === 'character' ? 'the person' : 'the place';
+    if (c.kind === 'location') {
+      const angles = ['wide establishing view', 'view from the left side', 'view from the right side'], seed = Math.floor(Math.random() * 2 ** 31);
+      const items = angles.map(a => { const w = withSeries(`empty location plate, ${c.description}, ${a}, nobody in it`, 'people, person, crowd, character, text, watermark', S); return { prompt: w.prompt, negative: w.negative, width: 1216, height: 704, steps: 26, seed }; });
+      job.stage = 'painting the plates';
+      const got = (await paint(items, `plates of ${c.name}`, job)).filter(r => r.ok);
+      if (!got.length) throw new Error('no plate could be painted');
+      const sheet = join(MEDIA_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+      await composeSheet(got.map(g => g.path), angles, sheet);
+      noteMedia(basename(sheet), 'sheet', [`${c.name}: location plates`, { cast: c.id, series: c.series }], { source: 'looks' });
+      const entry = setCastViews(c.id, { picture: basename(got[0].path), views: got.map(g => basename(g.path)), sheet: basename(sheet) });
+      return { cast: c.id, kind: c.kind, views: entry.views, sheet: entry.sheet, distinct: await distinctness(got.map(g => g.path)) };
+    }
+    // a character or product: its own picture, or one painted from its description
+    let picture = c.picture ? join(c.picture.endsWith('.mp4') ? join(DATA_DIR, 'video') : MEDIA_DIR, c.picture) : null;
+    if (!picture || !existsSync(picture)) {
+      job.stage = 'painting the reference picture';
+      const base = c.kind === 'character' ? `full-body photograph of ${c.description}, standing facing the camera, arms relaxed, plain light grey studio background, even soft light` : `product photograph of ${c.description}, centred, front view, plain light grey background, soft studio light`;
+      const w = withSeries(base, 'cropped, cut off, multiple people, text, watermark, deformed hands', S);
+      const [r] = await paint([{ prompt: w.prompt, negative: w.negative, width: c.kind === 'character' ? 704 : 1024, height: c.kind === 'character' ? 1216 : 1024, steps: 28, seed: Math.floor(Math.random() * 2 ** 31) }], `picture of ${c.name}`, job);
+      if (!r?.ok) throw new Error(`the reference picture could not be painted: ${r?.error || 'no result'}`);
+      picture = r.path;
+    }
+    const picked = await pickWorker('i2v');
+    if (!picked.worker) throw new Error(`no machine can turn the picture (${picked.why}); the views need Wan 2.2 on a worker's card`);
+    const [w, h] = c.kind === 'character' ? MOTION_SIZES['9:16'] : MOTION_SIZES['1:1'];
+    const start = await coverPng(readFileSync(picture), w, h, { realFace: c.realPerson, consent: c.realPerson ? !!c.consent?.given : false });
+    const prompt = `The camera slowly orbits a full circle around ${subject}, who stays completely still in the same pose. ${c.description}. Plain background, steady even light, the same outfit and look from every side.`;
+    job.stage = `${picked.worker.name}: turning ${c.name}`;
+    const r = await runOnWorker(picked.worker, { id: `${job.id}-i2v`, kind: 'i2v', spec: { prompt, negative: 'the person moves, walking, gesturing, changing clothes, morphing, melting, extra limbs, blurry, text', seconds: VIEW_SECONDS, width: w, height: h }, files: { 'start.png': start }, purpose: `views of ${c.name}` },
+      { outDir, onProgress: (st, p) => { job.stage = `${picked.worker.name}: ${st}`; job.progress = Math.min(0.85, Number(p) || 0); }, timeoutMs: 2_400_000 });
+    const out = r.outputs.find(o => o.name === 'clip.mp4');
+    if (!out) throw new Error('the worker finished without a clip');
+    job.stage = 'picking the views';
+    const info = await probe(out.path), views = [];
+    for (let i = 0; i < VIEW_COUNT; i++) {
+      const t = (info.seconds - 0.05) * i / (VIEW_COUNT - 1), name = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;
+      await runCmd('ffmpeg', ['-v', 'error', '-y', '-ss', t.toFixed(3), '-i', out.path, '-frames:v', '1', join(MEDIA_DIR, name)]);
+      noteMedia(name, 'cast-view', [`${c.name}: view ${i + 1} of ${VIEW_COUNT}`, { cast: c.id, series: c.series, at: +t.toFixed(2) }], { source: 'looks' });
+      views.push(name);
+    }
+    const distinct = await distinctness(views.map(v => join(MEDIA_DIR, v)));
+    const sheet = join(MEDIA_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+    await composeSheet(views.map(v => join(MEDIA_DIR, v)), views.map((_, i) => `${c.name} · view ${i + 1}`), sheet);
+    noteMedia(basename(sheet), 'sheet', [`${c.name}: reference sheet`, { cast: c.id, series: c.series }], { source: 'looks' });
+    const entry = setCastViews(c.id, { picture: basename(picture), views, sheet: basename(sheet) });
+    // views that barely differ mean the model did not turn the subject: say so, keep them anyway
+    const turned = distinct.filter(d => d > 6).length;
+    return { cast: c.id, kind: c.kind, picture: entry.picture, views: entry.views, sheet: entry.sheet, distinct, turned: `${turned} of ${distinct.length} steps changed the view`, paintedOn: picked.worker.name, generateSeconds: r.receipt.detail?.generateSeconds };
+  });
+}
+
 export function createLooksTools() {
   const str = (maxLength, description, extra = {}) => ({ type: 'string', maxLength, description, ...extra });
   const lookEnum = { type: 'string', enum: [...LOOK_NAMES], description: 'The look' };
@@ -732,7 +822,7 @@ export function createLooksTools() {
       execute: async ({ args }) => started(startRig({ ...args, source: 'agent' }), `Filming a ${RIGS[args.rig || 'bullet-time']?.label || 'camera rig'} on ${args.file}`) },
     { name: 'looks.motion', group: 'looks', risk: 'safe', ownsReply: true,
       description: 'Bring a still picture from the shelf to life: Wan 2.2 animates what is in it (a character turns, water flows, hair moves) for 1–5 s, optionally finished in a look. Runs on fraymus-home\'s card and takes a few minutes. For a camera move over a still use looks.animate instead. A real person\'s face needs consent: true. Returns a job id.',
-      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a picture', { minLength: 3 }), prompt: str(600, 'What moves and how, in plain words', { minLength: 3 }), seconds: { type: 'integer', minimum: 1, maximum: 5 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum, series: str(60, 'A series bible id: its style is pasted into the prompt and the clip is colour-graded to it'), grade: { type: 'boolean', description: 'With a series: grade the clip to it (default true)' }, consent: { type: 'boolean', description: 'The person in it agreed' }, realFace: { type: 'boolean', description: 'It shows a real person' } }, required: ['file', 'prompt'], additionalProperties: false },
+      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a picture', { minLength: 3 }), prompt: str(600, 'What moves and how, in plain words', { minLength: 3 }), seconds: { type: 'integer', minimum: 1, maximum: 5 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum, series: str(60, 'A series bible id: its style is pasted into the prompt and the clip is colour-graded to it'), cast: { type: 'array', items: { type: 'string', maxLength: 120 }, description: 'Cast entry ids: the first one\'s reference view is the start picture when no file is given' }, grade: { type: 'boolean', description: 'With a series: grade the clip to it (default true)' }, consent: { type: 'boolean', description: 'The person in it agreed' }, realFace: { type: 'boolean', description: 'It shows a real person' } }, required: ['file', 'prompt'], additionalProperties: false },
       execute: async ({ args }) => started(startMotion({ ...args, source: 'agent' }), `Bringing ${args.file} to life`) },
     { name: 'looks.extend', group: 'looks', risk: 'safe', ownsReply: true,
       description: 'Continue a video clip from the shelf: its last frame is the start of 1–5 new seconds made by Wan 2.2 (say what happens next), and the two are joined into one longer clip. The join is measured and kept only if it reads as a continuation, not a cut. Runs on fraymus-home\'s card and takes a few minutes. Returns a job id.',
@@ -744,7 +834,7 @@ export function createLooksTools() {
       execute: async ({ args }) => started(startAvatar({ ...args, source: 'agent' }), 'Making a 3-D model') },
     { name: 'looks.generate', group: 'looks', risk: 'safe', ownsReply: true,
       description: `Paint new pictures in a style recipe (${RECIPE_NAMES.map(r => RECIPES[r].label.toLowerCase()).join(', ')}). The four-panel story recipe writes four beats and lays the panels out 2 × 2 with captions. Pass the user's words; style names like "Miyazaki", "Spider-Verse", "Warhol" or "Pixar" pick the recipe. Franchise characters are never drawn — they become original characters. Returns a job id.`,
-      parameters: { type: 'object', properties: { prompt: str(600, "What to paint, in the user's words", { minLength: 3 }), look: { type: 'string', enum: [...RECIPE_NAMES], description: 'Recipe, if the words do not name one' }, series: str(60, 'A series bible id (series.list): its style is pasted into the prompt'), count: { type: 'integer', minimum: 1, maximum: 4 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] } }, required: ['prompt'], additionalProperties: false },
+      parameters: { type: 'object', properties: { prompt: str(600, "What to paint, in the user's words", { minLength: 3 }), look: { type: 'string', enum: [...RECIPE_NAMES], description: 'Recipe, if the words do not name one' }, series: str(60, 'A series bible id (series.list): its style is pasted into the prompt'), cast: { type: 'array', items: { type: 'string', maxLength: 120 }, description: 'Cast entry ids (series.cast_list): their descriptions are pasted into the prompt' }, count: { type: 'integer', minimum: 1, maximum: 4 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] } }, required: ['prompt'], additionalProperties: false },
       execute: async ({ args }) => started(startGenerate({ ...args, source: 'agent' }), 'Painting') },
     { name: 'looks.layers', group: 'looks', risk: 'safe', ownsReply: true,
       description: 'Split a picture from the shelf into layers: the subject on a transparent background (a sprite or cutout), the background with the subject removed and repainted (a clean plate or game backdrop), and a coarse tile level read from that background. The subject is found by U^2-Net on fraymus-home, so a full scene works; with no worker only a plain background can be separated. `point` = [x, y] in 0-1 picks the subject when there are several. A real person needs consent: true. Returns a job id.',
@@ -760,8 +850,12 @@ export function createLooksTools() {
       execute: async ({ args }) => started(startVector({ ...args, source: 'agent' }), `Tracing ${args.file} as ${VECTOR_STYLES[args.style || 'cutout']?.label || 'vector art'}`) },
     { name: 'looks.from_take', group: 'looks', risk: 'safe', ownsReply: true,
       description: 'Turn a camera take recorded in a walkable city into a film: Wan 2.2 Fun Control follows the take\'s depth video (layout and camera move) and paints it as the prompt says (place, light, style), up to 30 s (filmed in 5 s pieces that keep one look). Pass the take id from a rendered take (take-xxxxxxxx); optionally an anchor picture from the shelf for the look. Runs on fraymus-home\'s card and takes a few minutes; the film is kept only if it moves and follows the take. Returns a job id.',
-      parameters: { type: 'object', properties: { take: str(20, 'Rendered take id, like take-69bb621c', { minLength: 13 }), prompt: str(600, 'What the film should look like: place, light, style', { minLength: 3 }), anchor: str(160, 'Optional: a shelf picture whose look to follow, or "take" for the take colour frame; default none = the prompt sets the look'), start: { type: 'number', minimum: 0, maximum: 60, description: 'Seconds into the take' }, seconds: { type: 'integer', minimum: 1, maximum: 30, description: 'How much of the take to film; over 5 s it is filmed in pieces joined into one' }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum, series: str(60, 'A series bible id: its style is pasted into every piece and the film is colour-graded to it'), grade: { type: 'boolean', description: 'With a series: grade the film to it (default true)' } }, required: ['take', 'prompt'], additionalProperties: false },
+      parameters: { type: 'object', properties: { take: str(20, 'Rendered take id, like take-69bb621c', { minLength: 13 }), prompt: str(600, 'What the film should look like: place, light, style', { minLength: 3 }), anchor: str(160, 'Optional: a shelf picture whose look to follow, or "take" for the take colour frame; default none = the prompt sets the look'), start: { type: 'number', minimum: 0, maximum: 60, description: 'Seconds into the take' }, seconds: { type: 'integer', minimum: 1, maximum: 30, description: 'How much of the take to film; over 5 s it is filmed in pieces joined into one' }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum, series: str(60, 'A series bible id: its style is pasted into every piece and the film is colour-graded to it'), cast: { type: 'array', items: { type: 'string', maxLength: 120 }, description: 'Cast entry ids: their descriptions go into the prompt; the first one\'s view is the reference picture when no anchor is given' }, grade: { type: 'boolean', description: 'With a series: grade the film to it (default true)' } }, required: ['take', 'prompt'], additionalProperties: false },
       execute: async ({ args }) => started(startFromTake({ ...args, source: 'agent' }), `Filming take ${args.take}`) },
+    { name: 'looks.cast_views', group: 'looks', risk: 'safe', ownsReply: true,
+      description: 'Make reference views of a cast entry (a character, product or place in a series): a character or product is turned around by Wan 2.2 and six views are taken (its picture is painted first from its description when it has none); a place gets three empty plates. The views and a sheet page go on the shelf and become what looks.motion and looks.from_take use when given that cast entry. Runs on fraymus-home; a few minutes. Returns a job id.',
+      parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id (series.cast_list)', { minLength: 3 }) }, required: ['cast'], additionalProperties: false },
+      execute: async ({ args }) => started(startCastViews({ cast: args.cast, source: 'agent' }), `Making reference views of ${args.cast}`) },
     { name: 'looks.status', group: 'looks', risk: 'safe',
       description: 'Progress and result of a looks job (convert, animate, generate): status, stage and the files made.',
       parameters: { type: 'object', properties: { id: str(40, 'Job id', { minLength: 6 }) }, required: ['id'], additionalProperties: false },
@@ -779,6 +873,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/rig', route((req, res) => res.status(202).json(view(startRig(req.body || {})))));
   app.post('/api/looks/extend', route((req, res) => res.status(202).json(view(startExtend(req.body || {})))));
   app.post('/api/looks/from-take', route((req, res) => res.status(202).json(view(startFromTake(req.body || {})))));
+  app.post('/api/looks/cast-views', route((req, res) => res.status(202).json(view(startCastViews(req.body || {})))));
   app.post('/api/looks/vector', route((req, res) => res.status(202).json(view(startVector(req.body || {})))));
   app.post('/api/looks/layers', route((req, res) => res.status(202).json(view(startLayers(req.body || {})))));
   app.post('/api/looks/generate', route((req, res) => res.status(202).json({ ...view(startGenerate(req.body || {})) })));

@@ -303,6 +303,18 @@ export function createSeriesTools() {
     { name: 'series.list', group: 'looks', risk: 'safe', description: 'The series bibles there are, with their style text and palette.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       execute: async () => ({ series: listSeries().map(s => ({ id: s.id, name: s.name, about: s.about, palette: s.measured?.palette.map(c => c.hex), style: s.style })) }) },
+    { name: 'series.cast_add', group: 'looks', risk: 'safe',
+      description: 'Add a character, product or place to a series from questionnaire answers (series.cast_questions lists the questions). The answers become one fixed description every maker repeats; then looks.cast_views makes its reference views. A real person (realPerson: true) is only stored with their consent: { given: true, who, purpose }.',
+      parameters: { type: 'object', properties: { series: str(60, 'Series id', { minLength: 2 }), kind: { type: 'string', enum: [...CAST_KINDS] }, name: str(60, 'Name', { minLength: 2 }),
+        answers: { type: 'object', description: 'Answers keyed by question (character: age, presentation, build, skin, face, hair, facial_hair, marks, outfit, accessories, voice, manner; product: what, size, materials, colours, label, shape, not; location: place, time, light, weather, landmarks, scale, mood)', additionalProperties: { type: 'string' } },
+        picture: str(160, 'Optional shelf picture of it'), realPerson: { type: 'boolean', description: 'It is a real, identifiable person' },
+        consent: { type: 'object', properties: { given: { type: 'boolean' }, who: { type: 'string', maxLength: 120 }, purpose: { type: 'string', maxLength: 300 } }, additionalProperties: false } }, required: ['series', 'name', 'answers'], additionalProperties: false },
+      execute: async ({ args }) => { const c = createCast(args); return { id: c.id, description: c.description, next: `Call looks.cast_views with cast "${c.id}" to make its reference views.` }; } },
+    { name: 'series.cast_questions', group: 'looks', risk: 'safe', description: 'The questions to answer for a character, product or place in a series.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false }, execute: async () => ({ questions: QUESTIONS }) },
+    { name: 'series.cast_list', group: 'looks', risk: 'safe', description: 'The cast of a series: characters, products and places with their descriptions and reference views.',
+      parameters: { type: 'object', properties: { series: str(60, 'Series id', { minLength: 2 }) }, required: ['series'], additionalProperties: false },
+      execute: async ({ args }) => { requireSeries(args.series); return { cast: listCast(args.series).map(c => ({ id: c.id, kind: c.kind, name: c.name, description: c.description, views: c.views.length, sheet: c.sheet })) }; } },
     { name: 'series.check', group: 'looks', risk: 'safe', description: 'Measure whether a picture or clip on the shelf keeps a series\' look (palette, light, saturation, warmth): a score from 0 to 1 and what differs.',
       parameters: { type: 'object', properties: { series: str(60, 'Series id', { minLength: 2 }), file: str(160, 'Shelf file name', { minLength: 3 }) }, required: ['series', 'file'], additionalProperties: false },
       execute: async ({ args }) => matchFile(args.series, args.file) },
@@ -312,9 +324,92 @@ export function createSeriesTools() {
 export function installSeriesRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
   app.get('/api/series', route((req, res) => res.json({ series: listSeries(), visionModel: VISION_MODEL, matchMin: MATCH_MIN })));
+  app.get('/api/cast/questions', route((req, res) => res.json({ kinds: CAST_KINDS, questions: QUESTIONS })));
+  app.get('/api/cast/:id', route((req, res) => { const c = getCast(req.params.id); return c ? res.json(c) : res.status(404).json({ error: 'no such cast entry' }); }));
+  app.delete('/api/cast/:id', route((req, res) => res.json(deleteCast(req.params.id))));
+  app.get('/api/series/:id/cast', route((req, res) => { requireSeries(req.params.id); res.json({ cast: listCast(req.params.id) }); }));
+  app.post('/api/series/:id/cast', route((req, res) => res.status(201).json(createCast({ ...(req.body || {}), series: req.params.id }))));
   app.post('/api/series', route(async (req, res) => res.status(201).json(await createSeries(req.body || {}))));
   app.get('/api/series/:id/match', route(async (req, res) => res.json(await matchFile(req.params.id, String(req.query.file || '')))));
   app.get('/api/series/:id', route((req, res) => { const s = getSeries(req.params.id); return s ? res.json(s) : res.status(404).json({ error: 'no such series' }); }));
   app.put('/api/series/:id', route(async (req, res) => res.json(await updateSeries(req.params.id, req.body || {}))));
   app.delete('/api/series/:id', route((req, res) => res.json(deleteSeries(req.params.id))));
 }
+
+// ── the cast: characters, products and places that belong to a series ──────────────────────────────────────────
+// After Dan Kieft's questionnaire (docs/WORLD-TO-FILM-OUTLINE.md §12): a character is described by answering fixed
+// questions, the answers become one description every maker repeats word for word, and a set of reference views made
+// from one picture (looks.cast_views) is what image-taking makers are given. A real person needs a consent record.
+export const CAST_KINDS = ['character', 'product', 'location'];
+export const QUESTIONS = {
+  character: [
+    { key: 'age', ask: 'Age or age range', required: true }, { key: 'presentation', ask: 'Woman, man, girl, boy, or other', required: true },
+    { key: 'build', ask: 'Build and height' }, { key: 'skin', ask: 'Skin tone' }, { key: 'face', ask: 'Face: shape, eyes, brows, nose' },
+    { key: 'hair', ask: 'Hair: colour, length, style', required: true }, { key: 'facial_hair', ask: 'Facial hair' },
+    { key: 'marks', ask: 'Marks that make them them: freckles, scars, glasses, tattoos' },
+    { key: 'outfit', ask: 'Outfit, with colours', required: true }, { key: 'accessories', ask: 'Accessories' },
+    { key: 'voice', ask: 'Voice (a VoiceStudio voice id, e.g. vaughn-one, overlord)' }, { key: 'manner', ask: 'How they move and talk: pauses, gestures, posture' },
+  ],
+  product: [
+    { key: 'what', ask: 'What it is', required: true }, { key: 'size', ask: 'Real size in cm', required: true },
+    { key: 'materials', ask: 'Materials and finish' }, { key: 'colours', ask: 'Colours', required: true },
+    { key: 'label', ask: 'Exact text on the label (wording, as printed)' }, { key: 'shape', ask: 'Shape and parts' }, { key: 'not', ask: 'What it is NOT (no lid, no second box…)' },
+  ],
+  location: [
+    { key: 'place', ask: 'What the place is', required: true }, { key: 'time', ask: 'Time of day' }, { key: 'light', ask: 'Light sources' },
+    { key: 'weather', ask: 'Weather' }, { key: 'landmarks', ask: 'Things that must be there' }, { key: 'scale', ask: 'Scale check (a doorway, a car)' }, { key: 'mood', ask: 'Mood' },
+  ],
+};
+/** One description from the answers, in a fixed order (pure). Returns { description, missing } — missing = required unanswered. */
+export function describeCast(kind, name, answers = {}) {
+  const qs = QUESTIONS[kind];
+  if (!qs) throw Object.assign(new Error(`kind must be one of ${CAST_KINDS.join(', ')}`), { status: 400 });
+  const a = k => String(answers[k] ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  const missing = qs.filter(q => q.required && !a(q.key)).map(q => q.key);
+  let d;
+  if (kind === 'character') d = [`${name}: ${[a('presentation'), a('age') && `aged ${a('age')}`].filter(Boolean).join(', ')}`, a('build'), a('skin') && `${a('skin')} skin`, a('face'), a('hair') && `hair ${a('hair')}`, a('facial_hair'), a('marks'), a('outfit') && `wearing ${a('outfit')}`, a('accessories') && `with ${a('accessories')}`].filter(Boolean).join('; ');
+  else if (kind === 'product') d = [`${name}: ${a('what')}`, a('size') && `${a('size')} in real size`, a('materials'), a('colours') && `colours ${a('colours')}`, a('shape'), a('label') && `label reads exactly "${a('label')}"`, a('not') && `not: ${a('not')}`].filter(Boolean).join('; ');
+  else d = [`${name}: ${a('place')}`, a('time'), a('light') && `lit by ${a('light')}`, a('weather'), a('landmarks') && `with ${a('landmarks')}`, a('scale') && `scale: ${a('scale')}`, a('mood')].filter(Boolean).join('; ');
+  return { description: cleanSubject(d).subject.slice(0, 700), missing };
+}
+
+db.exec(`CREATE TABLE IF NOT EXISTS series_cast (
+  id TEXT PRIMARY KEY, series_id TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, answers TEXT NOT NULL, description TEXT NOT NULL,
+  picture TEXT, views TEXT, sheet TEXT, voice TEXT, real_person INTEGER NOT NULL DEFAULT 0, consent TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+)`);
+const castView = r => r && { id: r.id, series: r.series_id, kind: r.kind, name: r.name, answers: parse(r.answers) || {}, description: r.description, picture: r.picture, views: parse(r.views) || [], sheet: r.sheet, voice: r.voice, realPerson: !!r.real_person, consent: parse(r.consent), createdAt: r.created_at, updatedAt: r.updated_at };
+export const getCast = id => castView(db.prepare(`SELECT * FROM series_cast WHERE id = ?`).get(String(id || '')));
+export const listCast = seriesId => db.prepare(`SELECT * FROM series_cast WHERE series_id = ? ORDER BY created_at`).all(String(seriesId)).map(castView);
+/**
+ * Add a character, product or location to a series from questionnaire answers. A real person (realPerson: true) is
+ * only stored with consent: { given: true, who, purpose } — recorded with the entry and its date.
+ */
+export function createCast({ series, kind = 'character', name, answers = {}, picture = null, realPerson = false, consent = null }) {
+  const s = requireSeries(series);
+  if (!s) throw Object.assign(new Error('give the series this belongs to'), { status: 400 });
+  const nm = String(name || '').trim().slice(0, 60);
+  if (nm.length < 2) throw Object.assign(new Error('name the character, product or place'), { status: 400 });
+  const { description, missing } = describeCast(kind, nm, answers);
+  if (missing.length) throw Object.assign(new Error(`answer these first: ${missing.map(k => QUESTIONS[kind].find(q => q.key === k).ask).join('; ')}`), { status: 400, missing });
+  if (realPerson && !(consent && consent.given === true && String(consent.who || '').trim())) throw Object.assign(new Error("a real person's likeness is only stored with their consent: consent: { given: true, who, purpose }"), { status: 422, code: 'consent_required' });
+  if (picture) shelfFile(picture);
+  let id = `${s.id}--${slug(nm)}`; for (let k = 2; getCast(id); k++) id = `${s.id}--${slug(nm)}-${k}`;
+  const t = Date.now();
+  db.prepare(`INSERT INTO series_cast (id, series_id, kind, name, answers, description, picture, voice, real_person, consent, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(id, s.id, kind, nm, JSON.stringify(answers), description, picture, kind === 'character' ? (String(answers.voice || '').trim() || null) : null, realPerson ? 1 : 0, realPerson ? JSON.stringify({ ...consent, recordedAt: new Date(t).toISOString() }) : null, t, t);
+  return getCast(id);
+}
+export function setCastViews(id, { picture, views, sheet }) {
+  db.prepare(`UPDATE series_cast SET picture = COALESCE(?, picture), views = ?, sheet = ?, updated_at = ? WHERE id = ?`).run(picture || null, JSON.stringify(views || []), sheet || null, Date.now(), String(id));
+  return getCast(id);
+}
+export function deleteCast(id) { return { deleted: db.prepare(`DELETE FROM series_cast WHERE id = ?`).run(String(id)).changes > 0 }; }
+/** Cast entries for a maker: one or several ids, each must exist. */
+export function requireCast(ids) {
+  const list = (Array.isArray(ids) ? ids : ids ? [ids] : []).map(String).slice(0, 4);
+  return list.map(id => { const c = getCast(id); if (!c) throw Object.assign(new Error(`no cast entry "${id}"`), { status: 404 }); return c; });
+}
+/** The cast part of a prompt: every entry's description, word for word. */
+export const castPrompt = cast => (cast.length ? ` CAST: ${cast.map(c => c.description).join(' | ')}.` : '');
+/** The picture an image-taking maker is given for a cast entry: its front view, else its source picture. */
+export const castReference = c => (c.views && c.views[0]) || c.picture || null;

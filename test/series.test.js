@@ -113,3 +113,29 @@ test('a clip in another look, graded to the series, ends closer to it', async ()
   const { existsSync, readFileSync } = await import('node:fs');
   assert.ok(existsSync(r.cube) && /LUT_3D_SIZE 33/.test(readFileSync(r.cube, 'utf8')), 'the grade is kept as a .cube an editor can load');
 });
+
+test('the cast: questionnaire answers become one fixed description; required answers and a real person\'s consent are checked', async () => {
+  const d = S.describeCast('character', 'Mara', { age: '30s', presentation: 'woman', hair: 'short black bob', outfit: 'navy raincoat over a grey sweater', marks: 'a small scar over the left brow', voice: 'vaughn-one' });
+  assert.deepEqual(d.missing, []);
+  assert.match(d.description, /^Mara: woman, aged 30s; hair short black bob; a small scar over the left brow; wearing navy raincoat over a grey sweater$/);
+  assert.deepEqual(S.describeCast('product', 'Zest', { what: 'chips bag' }).missing.sort(), ['colours', 'size']);
+  assert.match(S.describeCast('product', 'Zest', { what: 'chips bag', size: '30 x 20', colours: 'lime and red', label: 'ZESTA lime & chili' }).description, /label reads exactly "ZESTA lime & chili"/);
+  const s = S.getSeries('night-streets');
+  const mara = S.createCast({ series: s.id, name: 'Mara', answers: { age: '30s', presentation: 'woman', hair: 'short black bob', outfit: 'navy raincoat', voice: 'vaughn-one' } });
+  assert.equal(mara.id, 'night-streets--mara'); assert.equal(mara.voice, 'vaughn-one'); assert.equal(mara.realPerson, false);
+  assert.throws(() => S.createCast({ series: s.id, name: 'Xan', answers: { age: '30' } }), e => e.status === 400 && /Hair/.test(e.message), 'unanswered required questions are named');
+  assert.throws(() => S.createCast({ series: s.id, name: 'Vaughn', realPerson: true, answers: { age: '40s', presentation: 'man', hair: 'short', outfit: 'black tee' } }), e => e.code === 'consent_required');
+  const v = S.createCast({ series: s.id, name: 'Vaughn', realPerson: true, consent: { given: true, who: 'Vaughn', purpose: 'his own avatar' }, answers: { age: '40s', presentation: 'man', hair: 'short', outfit: 'black tee' } });
+  assert.equal(v.realPerson, true); assert.equal(v.consent.who, 'Vaughn'); assert.ok(v.consent.recordedAt, 'the consent is dated');
+  // what the makers get
+  assert.match(S.castPrompt([mara]), / CAST: Mara: woman, aged 30s/);
+  assert.equal(S.castReference(mara), null, 'no views yet: nothing to hand an image model');
+  const withViews = S.setCastViews(mara.id, { picture: 'p.png', views: ['v1.png', 'v2.png'], sheet: 's.png' });
+  assert.equal(S.castReference(withViews), 'v1.png', 'the first view is the reference');
+  assert.throws(() => S.requireCast(['night-streets--nobody']), e => e.status === 404);
+  assert.deepEqual(S.listCast(s.id).map(c => c.name).sort(), ['Mara', 'Vaughn']);
+  // a maker refuses an unknown cast before anything runs
+  const L = await import('../server/media/looks/index.js');
+  assert.throws(() => L.startCastViews({ cast: 'night-streets--nobody' }), e => e.status === 404);
+  assert.throws(() => L.startGenerate({ prompt: 'a street', look: 'photoreal', cast: ['night-streets--nobody'] }), e => e.status === 404);
+});
