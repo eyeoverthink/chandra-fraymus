@@ -293,3 +293,55 @@ Everything Chandra makes is now listed, downloadable and exportable: see CLAUDE.
 
 Not adopted: paid generators, image credits and the MCP-driven paid editors; copying his trailers, ads, characters or
 prompts; franchise look-alikes (the GTA trailer is a fan piece — Chandra's recipes already refuse franchise names).
+
+## 11. Avatars: Vaughn's, Chandra's, and people for the worlds (planned 2026-12-04, to build once the app is settled)
+
+Source: Dan Kieft, *My AI Avatar Clone is So Realistic It Replaced Me* (18:01, 233 K views, transcript read in full).
+
+### His method
+- **Reference = one good selfie**, plus a full-length photo for the outfit. A selfie beat a character sheet for realism:
+  sheets come out smoother and lose skin detail (pores, freckles, bags under the eyes). Without an outfit photo the
+  clothes drift between shots (black trousers became beige).
+- **Voice**: best is his own recording (≤ 13 s as the reference); else a cloned voice (a 2-minute sample).
+- **What sells it**: skin detail, natural dialogue with **micro-pauses**, looking away while thinking, hand gestures —
+  the old avatar tools failed on exactly those.
+- **Timeline prompt**: format and length (one continuous 9–13 s shot) · subject = image 1 · wardrobe and environment
+  "exact as image 1" · style anchor (podcast studio, handheld vlog…) · shot · delivery (conversational, mid-tempo,
+  micro-pauses, lip-sync driven, mic sound) · logic rules (no cuts, no zooms) · negative (no music, no captions) ·
+  actions on a timeline (0–9 s: points right on "this", turns back to the lens).
+- Draft at 720p, final at 1080p. Clips stop at ~13 s; longer means stitching. His Uniqlo-style ad: ~500 credits (~$25).
+- Uses he shows: talking heads, vlogs, ads, podcasts, and wholly invented "people" running social accounts.
+
+### What Chandra already has
+- **Vaughn's voice is already cloned**: VoiceStudio `vaughn-one` (and `overlord`), local, used by films and the narrator.
+- Consent rule for real faces (looks: `realFace` needs `consent: true`), Hunyuan3D 3-D figures from one picture,
+  turntables, Wan 2.2 image-to-video and control-video on fraymus-home, the series bible for a fixed look.
+- **Missing: speech-driven video (lip-sync).** Wan 5B animates a face but does not move the mouth to an audio track.
+
+### The plan
+1. **Avatar bible** — a `person` entry beside a series: reference selfie(s) + an outfit photo, the voice id, a few
+   lines on how they talk and move (pauses, looks away, gestures), and **a consent record** (who, when, for what).
+   Vaughn's first, from his own photos; never anyone else's face without theirs.
+2. **Talking-head maker** — script → `vaughn-one` speech → speech-driven video from the selfie, built with his
+   timeline-prompt shape. Needs one free lip-sync model; **candidates to check (licence, size, fit on the 12 GB card)
+   before any download**: Wan 2.2 S2V 14B (speech-to-video, Comfy-Org repack exists, fp8 16.4 GB — over the card, would
+   need offloading or a GGUF), LatentSync (dubs a mouth onto existing video), MuseTalk, and LivePortrait (head and face
+   motion from a driving clip, no audio). *Check:* a lip-sync measure (mouth opening against the speech envelope over
+   time) and the existing motion score.
+3. **Chandra's own avatar** — an *original* face (painted with a series look, not a real person) with `overlord` or a
+   new VoiceStudio voice; first use: the narrator speaking on the stream overlay as a face, not only a voice.
+4. **People in the worlds — two different problems:**
+   - **In films** (take → Wan): the model already paints the take's block people as people. To make them *specific*,
+     recurring characters: put a named marker in the take where a character stands, give the film their sheet as the
+     reference, and measure that the same face holds across pieces. This is the realistic route and it fits what is built.
+   - **In the live walkable city**: video avatars cannot walk around a real-time WebGL street. Real-looking people
+     there need either rigged 3-D models (Hunyuan3D meshes are unrigged statues; free rigging is Blender's Rigify —
+     the "Blender by parts" step) or **impostors**: each person pre-rendered walking from 8 directions as a sprite
+     sheet, drawn as camera-facing cards in `city.js`. Impostors look right at street distance, cost almost nothing per
+     frame, and fit how the city already draws 360 people. Up close they read as flat; that is the honest limit.
+
+### Rules that come with it
+- A real person's face and voice only with that person's consent, recorded with the avatar; Vaughn's own first.
+- Invented people stay invented: no passing an avatar off as a real person, and anything published is marked as AI-made.
+  His examples of fake "influencer" accounts are not a pattern Chandra follows.
+- Free local models only; a lip-sync model is a download, so it waits for Vaughn's yes after the licence and fit check.
