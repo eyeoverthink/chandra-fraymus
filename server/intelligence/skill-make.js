@@ -35,7 +35,7 @@ export function startSkillMake({ need, source = 'api' }) {
     job.stage = 'the Skill Forge is making it a tool';
     const c = await crystallize({ loopId: loop.loopId, force: true, trigger: `skill-make:${source}` });
     if (!c.crystallized) { job.status = 'failed'; job.reason = `the proved program could not be made a tool (${c.reason || 'see the Skill Forge'})`; return; }
-    job.status = 'done'; job.skill = { id: c.id, tool: `skill.${c.name}`, deterministic: c.deterministic };
+    job.status = 'done'; job.skill = { id: c.id, tool: String(c.name).startsWith('skill.') ? c.name : `skill.${c.name}`, deterministic: c.deterministic };
   })().catch(e => { job.status = 'failed'; job.reason = clip(e.message, 300); })
     .finally(() => { job.stage = job.status; job.seconds = Math.round((Date.now() - job.startedAt) / 1000); });
   return view(job);
