@@ -128,7 +128,8 @@ export function exportEntity(id, dir) {
     }
   }
   const json = join(dir, 'entity.json');
-  writeFileSync(json, JSON.stringify({ format: 'cast-entity/1', kind: e.kind, name: e.name, agentId: e.agentId, status: e.status, components: e.components, files }, null, 2));
+  writeFileSync(json, JSON.stringify({ format: 'cast-entity/1', kind: e.kind, name: e.name, agentId: e.agentId, status: e.status, components: e.components, files,
+    log: db.prepare('SELECT component, action, detail, job, at FROM entity_log WHERE entity_id = ? ORDER BY id').all(id) }, null, 2));
   return { json, files };
 }
 
@@ -155,6 +156,10 @@ export function importEntity(dir) {
   const { id } = createEntity({ kind: doc.kind, name: doc.name, agentId: doc.agentId });
   for (const [name, data] of Object.entries(doc.components || {})) setComponent(id, name, data);
   if (STATUSES.includes(doc.status) && doc.status !== 'proposed') setStatus(id, doc.status);
+  // replace the rows the rebuild just wrote with the original log (original action and time), then note the import
+  if (Array.isArray(doc.log) && doc.log.length) db.prepare('DELETE FROM entity_log WHERE entity_id = ?').run(id);
+  const ins = db.prepare('INSERT INTO entity_log (entity_id, component, action, detail, job, at) VALUES (?, ?, ?, ?, ?, ?)');
+  for (const r of doc.log || []) ins.run(id, r.component ?? null, r.action, r.detail ?? null, r.job ?? null, Number(r.at) || Date.now());
   logEntity(id, { action: 'imported', detail: { files: (doc.files || []).length } });
   return { id };
 }
