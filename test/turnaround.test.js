@@ -153,3 +153,16 @@ test('re-check 2: a navy coat read as plain grey or silver is refused, and the s
   assert.ok(bleedGuard(MARA).negative.includes('silver raincoat'));
   assert.ok(!bleedGuard(MARA).negative.includes('grey sweater'), 'the sweater is grey: no guard against its own colour');
 });
+
+test('first cast build (Saoirse Doherty): grey is dark enough for "dark trousers", and an open blazer read as a cardigan is the blazer', () => {
+  const SAOIRSE = 'a woman in her 30s, long dark brown hair tied back in a loose braid, round black glasses; a simple black blouse with a gray blazer and dark trousers';
+  const base = { people: 1, age: 34, facing: 'side', style: 'photograph', hair: { colour: 'dark brown', length: 'long' }, held: [] };
+  const seenThen = { ...base, clothing: [{ item: 'cardigan', colour: 'grey' }, { item: 'trousers', colour: 'grey' }] };
+  assert.deepEqual(judgeView(seenThen, SAOIRSE).problems, []);
+  // still refused: a skirt, a light-coloured blazer, a cardigan in the wrong colour, no outer layer at all
+  assert.match(judgeView({ ...base, clothing: [{ item: 'blazer', colour: 'grey' }, { item: 'skirt', colour: 'black' }] }, SAOIRSE).problems.join(), /skirt/);
+  assert.match(judgeView({ ...base, clothing: [{ item: 'cardigan', colour: 'red' }, { item: 'trousers', colour: 'black' }] }, SAOIRSE).problems.join(), /cardigan is red/);
+  assert.match(judgeView({ ...base, clothing: [{ item: 'blouse', colour: 'black' }, { item: 'trousers', colour: 'black' }] }, SAOIRSE).problems.join(), /blazer is missing/);
+  // a navy garment read as plain grey is still refused (the rule this one narrows)
+  assert.match(judgeView({ ...base, clothing: [{ item: 'coat', colour: 'grey' }] }, MARA).problems.join(), /the description says navy/);
+});

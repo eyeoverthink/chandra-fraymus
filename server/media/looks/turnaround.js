@@ -221,8 +221,15 @@ export function judgeView(seen, description, { kind = 'character', role = 'body'
   const people = Number(seen.people);
   if (kind === 'character' && people !== 1) problems.push(`${Number.isFinite(people) ? people : 'an unknown number of'} people in the panel, not one`);
   const clothes = Array.isArray(seen.clothing) ? seen.clothing : [];
+  // An open blazer or jacket seen from the side or back is often read as a "cardigan" (cast person Saoirse Doherty,
+  // 2026-12-06: grey blazer read as a grey cardigan, then compared with her black blouse and the blazer called missing).
+  // When the description has an outer layer and no cardigan of its own, a cardigan is read as that outer layer.
+  const garmentSeen = item => {
+    const g = garmentOf(item);
+    return g && g.noun === 'cardigan' && said.outer && said.top?.noun !== 'cardigan' ? { group: 'outer', noun: 'cardigan' } : g;
+  };
   for (const piece of clothes) {
-    const g = garmentOf(piece?.item); if (!g) continue;
+    const g = garmentSeen(piece?.item); if (!g) continue;
     const want = said[g.group]; if (!want) continue;
     if (g.group === 'legs' && SKIRTLIKE.test(String(piece.item).toLowerCase()) !== SKIRTLIKE.test(want.noun)) { problems.push(`it wears ${piece.item}, the description says ${want.noun}`); continue; }
     if (!want.colour) continue;
@@ -230,11 +237,13 @@ export function judgeView(seen, description, { kind = 'character', role = 'body'
     if (!coloursAgree(want.colour, got)) problems.push(`the ${g.noun} is ${piece.colour}, the description says ${want.colour}`);
     // a dark garment painted pale passed as a look-alike (a pale grey-blue coat for a navy raincoat, 2026-12-05)
     else if (DARK_WORDS.test(want.word || want.colour) && (/\b(light|pale|pastel|sky|baby|powder)\b/i.test(String(piece.colour))
-      // a navy coat read as plain grey, silver or white is not navy (re-check 2 passed grey coats for a navy raincoat)
-      || (got && got !== want.colour && LIGHT_FAMILIES.has(got) && !/\b(dark|charcoal|slate|deep)\b/i.test(String(piece.colour))))) problems.push(`the ${g.noun} is ${piece.colour}, the description says ${want.word || want.colour}`);
+      // a navy coat read as plain grey, silver or white is not navy (re-check 2 passed grey coats for a navy raincoat).
+      // Not for the generic word "dark": grey is one of the colours "dark trousers" may be (DARK_OK), and this rule
+      // refused grey trousers for "dark trousers" (Saoirse Doherty, 2026-12-06).
+      || (want.colour !== 'dark' && got && got !== want.colour && LIGHT_FAMILIES.has(got) && !/\b(dark|charcoal|slate|deep)\b/i.test(String(piece.colour))))) problems.push(`the ${g.noun} is ${piece.colour}, the description says ${want.word || want.colour}`);
   }
   // a described outer garment must be there in a full-body view (the fourth run kept ten views without the raincoat)
-  if (kind === 'character' && role === 'body' && said.outer && !clothes.some(pc => garmentOf(pc?.item)?.group === 'outer'))
+  if (kind === 'character' && role === 'body' && said.outer && !clothes.some(pc => garmentSeen(pc?.item)?.group === 'outer'))
     problems.push(`the ${said.outer.noun} is missing`);
   if (kind === 'character') {
     const age = describedAge(description), seenAge = Number(seen.age);
