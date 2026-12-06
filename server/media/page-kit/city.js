@@ -1249,7 +1249,7 @@
       traffic.update(dt, state.x, state.z);
       var dynCount = traffic.fill(dynArr, state.x, state.z);
       gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf); gl.bufferData(gl.ARRAY_BUFFER, dynArr.subarray(0, dynCount * 14), gl.DYNAMIC_DRAW);
-      bind({ buf: dynBuf }); if (dynCount) gl.drawArrays(gl.TRIANGLES, 0, dynCount);
+      bind({ buf: dynBuf }); if (dynCount && !trafficHidden) gl.drawArrays(gl.TRIANGLES, 0, dynCount);
       if (pass) { state.frames++; return; }   // a take's clay and depth passes: the set and its traffic only
       var cc = fillCouriers(performance.now() / 1000);
       if (cc) { gl.bindBuffer(gl.ARRAY_BUFFER, courierBuf); gl.bufferData(gl.ARRAY_BUFFER, courierArr.subarray(0, cc * 14), gl.DYNAMIC_DRAW); bind({ buf: courierBuf }); gl.drawArrays(gl.TRIANGLES, 0, cc); }
@@ -1273,6 +1273,9 @@
     // base64 Float32 (9 numbers each, metres, feet at y 0) with one RGB colour per triangle; drawn flat-shaded, each
     // normal turned outward from the figure's middle (generated meshes keep no single winding).
     var figures = [], figG = null, figuresHidden = false;   // renderFrame({hideFigures}) draws a moment without them
+    // renderFrame({hideTraffic}): cars and people advance frame by frame from page load, so a measurement of the city's
+    // characters (take-render figureTimeline) draws without them to get the same answer every time
+    var trafficHidden = false;
     // characters that move (a rigged clip baked by the server: figures.js animatedPayload) are rebuilt every frame
     var animFigs = [], animArr = new Float32Array(0), animBuf = gl.createBuffer();
     function b64(s, T) { var bin = atob(s), u = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new T(u.buffer); }
@@ -1415,9 +1418,9 @@
         if (p) setPose(p);
         if (o.take && o.take.fov) FOV = o.take.fov;
         var tms = (o.time != null ? o.time : (o.t || 0)) * 1000;
-        figuresHidden = !!o.hideFigures;
+        figuresHidden = !!o.hideFigures; trafficHidden = !!o.hideTraffic;
         draw(t0 + tms, o.dt != null ? o.dt : 1 / 24, PASSES[o.pass] || 0);
-        figuresHidden = false;
+        figuresHidden = false; trafficHidden = false;
         var url = canvas.toDataURL(o.type || 'image/jpeg', o.quality || 0.9);
         if (!o.stats) return url;
         // brightness spread of a small copy, read in the same task (the drawing buffer is not kept after it)

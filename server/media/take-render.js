@@ -99,7 +99,7 @@ export async function figureTimeline({ url, take, times = [0], aspect = '16:9', 
       // thumb: the depth picture WITH the characters at 160x90 grey, to compare with a take rendered earlier
       if (doThumb) for (const r of out) { const im = await grab(r.t, false); const c = document.createElement('canvas'); c.width = 160; c.height = 90; const x = c.getContext('2d'); x.drawImage(im, 0, 0, 160, 90); const d = x.getImageData(0, 0, 160, 90).data; const g = new Array(160 * 90); for (let i = 0; i < g.length; i++) g[i] = Math.round((d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3); r.thumb = g; }
       return out;
-      function grab(t, hide) { const C = window.__chandraCity; return new Promise(res => { const img = new Image(); img.onload = () => res(img); img.src = C.renderFrame({ take: tk, t, pass: 'depth', time: t, dt: 0, hideFigures: hide, type: 'image/png' }); }); }
+      function grab(t, hide) { const C = window.__chandraCity; return new Promise(res => { const img = new Image(); img.onload = () => res(img); img.src = C.renderFrame({ take: tk, t, pass: 'depth', time: t, dt: 0, hideFigures: hide, hideTraffic: true, type: 'image/png' }); }); }
       async function measure(t) {
       const a = await grab(t, false), b = await grab(t, true);
       const W = a.width, H = a.height, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
@@ -118,10 +118,15 @@ export async function figureTimeline({ url, take, times = [0], aspect = '16:9', 
  * and not cut off at the left or right edge. null when they never are.
  */
 export function firstFullView(timeline) {
+  return fullViews(timeline)[0] || null;
+}
+
+/** Every moment of a figureTimeline at which the character is fully in view, in time order (see firstFullView). */
+export function fullViews(timeline) {
   const seen = timeline.filter(r => r.box);
-  if (!seen.length) return null;
+  if (!seen.length) return [];
   const tallest = Math.max(...seen.map(r => r.box.h));
-  return seen.find(r => r.box.h >= 0.8 * tallest && r.box.x > 0.01 && r.box.x + r.box.w < 0.99) || null;
+  return seen.filter(r => r.box.h >= 0.8 * tallest && r.box.x > 0.01 && r.box.x + r.box.w < 0.99);
 }
 
 /**

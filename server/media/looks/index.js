@@ -14,7 +14,7 @@ import { join, basename } from 'node:path';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { DATA_DIR, PORT } from '../../config.js';
-import { figureTimeline, firstFullView, boxAgrees } from '../take-render.js';
+import { figureTimeline, fullViews, boxAgrees } from '../take-render.js';
 import { spawn } from 'node:child_process';
 import { refreshCityKit } from '../figures.js';
 import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, CAMERA_MOVE_NAMES, shelfFile, saveUpload, coverPng, measureMotion, shelveClip, MOTION_MIN, containPng, turntableVideo,
@@ -656,18 +656,23 @@ async function locateCast({ job, t, site, from, startGiven, seconds }) {
   const times = startGiven ? [from] : Array.from({ length: Math.max(1, Math.min(40, Math.floor((seconds - 0.5) / 0.25) + 1)) }, (_, i) => +(i * 0.25).toFixed(2));
   let line; try { line = await figureTimeline({ url: `http://127.0.0.1:${PORT}/sites/${slug}/`, take: takeJson, times, aspect: takeJson.aspect || '16:9', thumb: true }); }
   catch (e) { return { box: null, from, why: `could not open the page (${clip(e.message, 120)})` }; }
-  const pick = startGiven ? (line[0].box ? line[0] : null) : firstFullView(line);
-  if (!pick) return { box: null, from, why: startGiven ? `no character in view at ${from} s` : 'the character is never fully in view in this take' };
-  // the take's own depth frame at that moment, at the same small size
-  const takeThumb = await new Promise((res, rej) => {
-    const p = spawn('ffmpeg', ['-v', 'error', '-ss', String(pick.t), '-i', join(t.dir, 'depth.mp4'), '-frames:v', '1', '-vf', 'scale=160:90,format=gray', '-f', 'rawvideo', 'pipe:1']);
+  const candidates = startGiven ? (line[0].box ? [line[0]] : []) : fullViews(line);
+  if (!candidates.length) return { box: null, from, why: startGiven ? `no character in view at ${from} s` : 'the character is never fully in view in this take' };
+  // The take's own depth frame must show the character there: a take rendered before walkers were timed by the take
+  // has them elsewhere, and the take's traffic (not repeatable, so not drawn while measuring) may pass in front of them.
+  // Candidates are tried in time order; the first the take agrees with starts the film.
+  const takeThumb = at => new Promise((res, rej) => {
+    const p = spawn('ffmpeg', ['-v', 'error', '-ss', String(at), '-i', join(t.dir, 'depth.mp4'), '-frames:v', '1', '-vf', 'scale=160:90,format=gray', '-f', 'rawvideo', 'pipe:1']);
     const parts = []; p.stdout.on('data', c => parts.push(c)); p.on('error', rej); p.on('close', code => code === 0 ? res(Buffer.concat(parts)) : rej(new Error(`ffmpeg ${code}`)));
   }).catch(() => null);
-  if (takeThumb && takeThumb.length === 160 * 90) {
-    const agree = boxAgrees(pick.thumb, takeThumb, pick.box);
-    if (!agree.ok) return { box: null, from, why: `the take shows the character elsewhere than the page draws them now (difference ${agree.diff} in their box, limit ${agree.limit}): it was rendered before characters were timed by the take — render the take again` };
+  let last = null;
+  for (const c of candidates) {
+    const tt = await takeThumb(c.t);
+    if (!tt || tt.length !== 160 * 90) return { box: c.box, from: c.t, moved: !startGiven && c.t !== from };   // nothing to compare with: trust the page
+    last = boxAgrees(c.thumb, tt, c.box);
+    if (last.ok) return { box: c.box, from: c.t, moved: !startGiven && c.t !== from };
   }
-  return { box: pick.box, from: pick.t, moved: !startGiven && pick.t !== from };
+  return { box: null, from, why: `the take never shows the character where the page draws them (difference ${last?.diff} in their box at the last moment tried, limit ${last?.limit}): something stands in front of them, or the take was rendered before characters were timed by the take — render it again` };
 }
 
 /**
