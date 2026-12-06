@@ -522,9 +522,17 @@ export function stopCastBuilder() { if (timer) clearInterval(timer); timer = nul
 export const castBuilderStatus = () => ({ running: !!timer, busy, ...(cfg || {}) });
 
 /** What the panel shows about the builder: running, who is next, and how many builds tonight. */
-export async function castBuilderInfo({ next = nextToBuild } = {}) {
+// "Who is next" ranks every person (embeddings + each agent's run history): 2.7–4.2 s a call, measured 2026-12-06, and
+// the panel asks on every load. The status shows a cached answer up to 2 min old; the builder's own pick is never cached.
+const NEXT_CACHE_MS = 2 * MIN;
+let nextCache = null;
+export async function castBuilderInfo({ next = nextToBuild, cacheMs = NEXT_CACHE_MS } = {}) {
   let nextUp = null;
-  try { const id = await next(); if (id) nextUp = { id, name: getEntity(id)?.name || id }; }
-  catch (err) { console.error(`[cast-build] next to build: ${err.message}`); }
+  if (nextCache && next === nextToBuild && Date.now() - nextCache.at < cacheMs) nextUp = nextCache.value;
+  else {
+    try { const id = await next(); if (id) nextUp = { id, name: getEntity(id)?.name || id }; }
+    catch (err) { console.error(`[cast-build] next to build: ${err.message}`); }
+    if (next === nextToBuild) nextCache = { at: Date.now(), value: nextUp };
+  }
   return { ...castBuilderStatus(), buildsTonight: buildsTonight(Date.now()), next: nextUp };
 }
