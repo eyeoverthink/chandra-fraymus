@@ -42,7 +42,7 @@ import { addSoundPass, BEDS } from '../sound-pass.js';
 import { planEdit, runEdit, describeSteps } from './edit-clip.js';
 import { faceReady, faceFeatures, faceVerdict, consistentSet, summarise, sampleFrames, refsOf, MIN_REFS, FACE_MATCH, FACE_DIFFERENT, MIN_FACE_PX } from './face-id.js';
 import { shotMessages, checkShots, withFraming, shotCount, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
-import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness, bleedGuard, readScene, sceneAgrees } from './turnaround.js';
+import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness, bleedGuard, readScene, sceneAgrees, turnPrompt, turnSeed } from './turnaround.js';
 import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
@@ -119,6 +119,9 @@ const capped = source => AGENT_MOTION_PER_DAY > 0 && source === 'agent' && reque
  * with none free the job fails and says why. A clip that barely moves is not put on the shelf (it cost minutes of
  * GPU time and shows a still). A look, if asked, is applied to the moving clip afterwards.
  */
+// rounds of turning (left + right each) before the views step gives up for want of a side or back view
+const TURN_ATTEMPTS = Math.max(1, parseInt(process.env.CAST_TURN_ATTEMPTS, 10) || 3);
+
 export function startMotion({ file, dataBase64, ext, prompt, seconds = 2, format = '16:9', look = null, steps, seed, series = null, cast = null, grade = true, sound = true, bed = null, consent = false, realFace = false, source = 'api' }) {
   const S = requireSeries(series), C = requireCast(cast);
   // a cast entry's first view is the start picture when none is given; a real person's view carries their recorded consent
@@ -1072,16 +1075,23 @@ async function castSheets(c, job, outDir) {
       const seenGreys = [await greyOf(startPng)];
       const tooClose = g => seenGreys.some(s => { let d = 0; for (let i = 0; i < g.length; i++) d += Math.abs(g[i] - s[i]); return d / g.length < 6; });
       const got = [], dupes = { n: 0 };
-      // two turns, one each way: a single turn stalled around the side and back (six near-identical frames)
-      for (const [way, words] of [['left', 'turns to the left in place: first the left side faces the camera, then the back, then the right side, then the front again'], ['right', 'turns to the right in place: first the right side faces the camera, then the back, then the left side, then the front again']]) {
-        job.stage = `${picked.worker.name}: turning ${c.name} to the ${way}`;
-        const r = await runOnWorker(picked.worker, { id: `${job.id}-turn-${way}`, kind: 'i2v', spec: { prompt: `The person slowly ${words}, a full turn at an even pace. The feet stay on the same spot. ${c.description}. Studio photograph, the camera does not move, the light stays the same.`, negative: 'camera movement, zoom, walking away, changing clothes, different person, morphing, melting, extra limbs, blurry, text', seconds: 5, width: w, height: h, seed: way === 'left' ? 1101 : 2203 }, files: { 'start.png': startPng }, purpose: `turn of ${c.name}` },
-          { outDir: join(outDir, `turn-${way}`), onProgress: st => { job.stage = `${picked.worker.name}: turning ${c.name} to the ${way}: ${st}`; }, timeoutMs: 2_400_000 });
+      // two turns, one each way, with a motion-only prompt (turnPrompt: the description in the prompt made Wan barely
+      // turn and change clothes mid-turn) and a new seed each round; another round while no side or back view came out
+      // (2026-12-06: fixed seeds made Jinwei, Lan and Quinn fail the same way on every retry)
+      let attempts = 0;
+      const sideOrBack = () => got.some(f => f === 'side' || f === 'back');
+      for (let attempt = 0; attempt < TURN_ATTEMPTS && (attempt === 0 || !sideOrBack()); attempt++) {
+      attempts = attempt + 1;
+      for (const way of ['left', 'right']) {
+        const tag = attempt ? `${way}-${attempt + 1}` : way;
+        job.stage = `${picked.worker.name}: turning ${c.name} to the ${way}${attempt ? ` (round ${attempt + 1})` : ''}`;
+        const r = await runOnWorker(picked.worker, { id: `${job.id}-turn-${tag}`, kind: 'i2v', spec: { prompt: turnPrompt(way, c.description), negative: 'camera movement, zoom, walking away, changing clothes, different person, morphing, melting, extra limbs, blurry, text', seconds: 5, width: w, height: h, seed: turnSeed(job.id, way, attempt) }, files: { 'start.png': startPng }, purpose: `turn of ${c.name}` },
+          { outDir: join(outDir, `turn-${tag}`), onProgress: st => { job.stage = `${picked.worker.name}: turning ${c.name} to the ${way}: ${st}`; }, timeoutMs: 2_400_000 });
         const clipOut = r.outputs.find(o => o.name === 'clip.mp4');
         if (!clipOut) continue;
         const secs = (await probe(clipOut.path)).seconds;
         for (let k = 1; k < 9; k++) {
-          const at = (secs - 0.05) * k / 8, png = join(outDir, `turn-${way}-${k}.png`);
+          const at = (secs - 0.05) * k / 8, png = join(outDir, `turn-${tag}-${k}.png`);
           await runCmd('ffmpeg', ['-v', 'error', '-y', '-ss', at.toFixed(3), '-i', clipOut.path, '-frames:v', '1', png]);
           const bytes = readFileSync(png), grey = await greyOf(bytes);
           if (tooClose(grey)) { dupes.n++; continue; }
@@ -1089,15 +1099,16 @@ async function castSheets(c, job, outDir) {
           const { seen, note } = await readView(bytes);
           const verdict = seen ? judgeView(seen, c.description, { kind: c.kind, role: 'body' }) : { ok: false, problems: [note] };
           const facing = facingOf(seen);
-          if (!verdict.ok) { rejected.push({ pass: `turn-${way}`, role: 'body', panel: basename(png), facing, problems: verdict.problems }); continue; }
+          if (!verdict.ok) { rejected.push({ pass: `turn-${tag}`, role: 'body', panel: basename(png), facing, problems: verdict.problems }); continue; }
           seenGreys.push(grey);
           const name = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;
           writeFileSync(join(MEDIA_DIR, name), bytes);
-          noteMedia(name, 'cast-view', [`${c.name}: body view, ${facing} (turn ${way})`, { cast: c.id, series: c.series, role: 'body', facing, pass: `turn-${way}`, at: +at.toFixed(2) }], { source: 'looks' });
+          noteMedia(name, 'cast-view', [`${c.name}: body view, ${facing} (turn ${way})`, { cast: c.id, series: c.series, role: 'body', facing, pass: `turn-${tag}`, at: +at.toFixed(2) }], { source: 'looks' });
           kept.push({ name, role: 'body', facing, seen, from: 'turn' }); got.push(facing);
         }
       }
-      turn = { from: turnFrom.name, kept: got.length, nearDuplicates: dupes.n, facings: [...new Set(got)] };
+      }
+      turn = { from: turnFrom.name, kept: got.length, nearDuplicates: dupes.n, facings: [...new Set(got)], rounds: attempts };
     }
   }
   writeFileSync(join(outDir, 'views.json'), JSON.stringify({ cast: c.id, description: c.description, kept, rejected, sheets, turn, alternates }, null, 1));

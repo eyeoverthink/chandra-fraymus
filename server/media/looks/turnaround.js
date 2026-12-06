@@ -185,7 +185,7 @@ export function hairLength(text) {
 }
 
 export const GARMENTS = {
-  outer: ['raincoat', 'trench coat', 'overcoat', 'coat', 'jacket', 'parka', 'blazer', 'anorak', 'cape', 'poncho'],
+  outer: ['raincoat', 'trench coat', 'overcoat', 'coat', 'jacket', 'parka', 'blazer', 'suit', 'tuxedo', 'anorak', 'cape', 'poncho'],
   top: ['sweater', 'jumper', 'cardigan', 'hoodie', 't-shirt', 'tee', 'shirt', 'blouse', 'top', 'vest', 'turtleneck', 'dress'],
   legs: ['jeans', 'trousers', 'pants', 'skirt', 'shorts', 'leggings', 'slacks', 'chinos'],
   feet: ['boots', 'boot', 'shoes', 'sneakers', 'trainers', 'heels', 'sandals', 'loafers'],
@@ -242,6 +242,9 @@ export function judgeView(seen, description, { kind = 'character', role = 'body'
       // refused grey trousers for "dark trousers" (Saoirse Doherty, 2026-12-06).
       || (want.colour !== 'dark' && got && got !== want.colour && LIGHT_FAMILIES.has(got) && !/\b(dark|charcoal|slate|deep)\b/i.test(String(piece.colour))))) problems.push(`the ${g.noun} is ${piece.colour}, the description says ${want.word || want.colour}`);
   }
+  // a full-body view must show the whole person: Lan Duong's portrait was cut at the thighs (2026-12-06), and a view
+  // without feet cannot teach the body or anchor a turn; a reading without the field is not judged on it
+  if (role === 'body' && seen?.feet === false) problems.push('the feet are cut off: a full-body view must show the whole person');
   // a described outer garment must be there in a full-body view (the fourth run kept ten views without the raincoat)
   if (kind === 'character' && role === 'body' && said.outer && !clothes.some(pc => garmentSeen(pc?.item)?.group === 'outer'))
     problems.push(`the ${said.outer.noun} is missing`);
@@ -296,7 +299,8 @@ const READ_PROMPT = `Look at this one picture and report only what you can see. 
  "style": one of "photograph", "3d render", "illustration", "cartoon",
  "hair": {"colour": in one or two words, "length": one of "bald", "short", "shoulder", "long"},
  "clothing": [{"item": garment name, "colour": its main colour in one or two words}],
- "held": [things the person holds or carries; [] if none]}`;
+ "held": [things the person holds or carries; [] if none],
+ "feet": true if both of the person's feet are inside the picture, false if the picture cuts the person off above the feet}`;
 /** The vision model's reading of one panel (PNG/JPEG bytes); null with a reason when it cannot be had. */
 export async function readView(bytes, { model = VISION_MODEL, fetchImpl = fetch, tries = 3, waitMs = 20_000 } = {}) {
   // The vision model shares this PC's 8 GB card with VoiceStudio and other models; when another model is loaded it is
@@ -350,4 +354,23 @@ export function sceneAgrees(now, was) {
   if (!!now.city_lights !== !!was.city_lights) problems.push(now.city_lights ? 'city lights appeared that the shot did not have' : 'the city lights of the shot are gone');
   if (timeBand(now.time) !== timeBand(was.time)) problems.push(`the time of day moved from ${was.time} to ${now.time}`);
   return { ok: !problems.length, problems };
+}
+
+// ── turning a person for the side and back views ─────────────────────────────────────────────────────────────
+/**
+ * The prompt for Wan to turn a person in place. Motion only: the start picture carries who they are. Measured
+ * 2026-12-06 on Lan Duong, same seed: the old prompt (motion + the whole description) barely turned him and painted
+ * a navy suit jacket on mid-turn; this one turned him front → three-quarter → side → back in the same clothes.
+ */
+export function turnPrompt(way, description = '') {
+  const d = String(description).toLowerCase();
+  const who = /\b(woman|girl|female|lady)\b/.test(d) ? ['woman', 'her'] : /\b(man|boy|male|gentleman)\b/.test(d) ? ['man', 'his'] : ['person', 'their'];
+  const near = way === 'left' ? 'left' : 'right', far = way === 'left' ? 'right' : 'left';
+  return `The ${who[0]} turns ${who[1]} whole body slowly to the ${way} on the spot until ${who[1]} ${near} side faces the camera, then the back, then the ${far} side. Studio photograph, plain grey wall.`;
+}
+/** A different seed for every job, way and attempt (fixed seeds made every retry repeat the same failed turn). */
+export function turnSeed(jobId, way, attempt = 0) {
+  let h = 2166136261;
+  for (const ch of `${jobId}|${way}|${attempt}`) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
+  return (h >>> 0) % 2_000_000_000;
 }

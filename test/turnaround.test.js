@@ -178,3 +178,35 @@ test('a vision reading that fails on a busy card is tried again; a non-JSON answ
   const p = await readView(Buffer.from('x'), { fetchImpl: prose, waitMs: 1 });
   assert.equal(calls, 1); assert.equal(p.seen, null);
 });
+
+test('a suit is an outer layer: Lan Duong shown in shirt and tie without the navy suit jacket is refused (2026-12-06)', () => {
+  const LAN = 'Man, aged 40s; Light brown skin; Black hair, medium length; wearing Dark navy blue suit with a white dress shirt and a light gray tie';
+  const base = { people: 1, age: 45, facing: 'front', style: 'photograph', hair: { colour: 'black', length: 'short' }, held: [] };
+  const seenThen = { ...base, clothing: [{ item: 'shirt', colour: 'white' }, { item: 'tie', colour: 'grey' }, { item: 'trousers', colour: 'grey' }, { item: 'belt', colour: 'black' }] };
+  assert.match(judgeView(seenThen, LAN).problems.join(), /suit is missing/);
+  const suited = { ...base, clothing: [{ item: 'suit jacket', colour: 'navy' }, { item: 'shirt', colour: 'white' }, { item: 'tie', colour: 'grey' }, { item: 'trousers', colour: 'navy' }] };
+  assert.deepEqual(judgeView(suited, LAN).problems, []);
+});
+
+test('a full-body view must show the feet: Lan Duong\'s portrait cut at the thighs is refused; a head view is not judged on feet', () => {
+  const LAN = 'Man, aged 40s; Black hair, medium length; wearing a white dress shirt and a light gray tie';
+  const base = { people: 1, age: 45, facing: 'front', style: 'photograph', hair: { colour: 'black', length: 'short' }, held: [], clothing: [{ item: 'shirt', colour: 'white' }, { item: 'tie', colour: 'grey' }] };
+  assert.match(judgeView({ ...base, feet: false }, LAN).problems.join(), /feet are cut off/);
+  assert.deepEqual(judgeView({ ...base, feet: true }, LAN).problems, []);
+  assert.deepEqual(judgeView(base, LAN).problems, [], 'a reading without the field is judged as before');
+  assert.deepEqual(judgeView({ ...base, feet: false }, LAN, { role: 'head' }).problems, []);
+});
+
+test('the turn prompt carries only the motion, never the description; seeds differ by job and attempt (2026-12-06)', async () => {
+  const { turnPrompt, turnSeed } = await import('../server/media/looks/turnaround.js');
+  const LAN = 'Man, aged 40s; wearing Dark navy blue suit with a white dress shirt and a light gray tie';
+  const left = turnPrompt('left', LAN);
+  assert.match(left, /^The man turns his whole body slowly to the left on the spot/);
+  assert.match(left, /then the back/);
+  assert.doesNotMatch(left, /navy|suit|tie|aged/i, 'Wan painted a suit jacket on mid-turn when the description was in the prompt');
+  assert.match(turnPrompt('right', 'a woman in her 30s'), /^The woman turns her whole body slowly to the right/);
+  assert.match(turnPrompt('left', 'a robot courier'), /^The person turns/);
+  const seeds = new Set(['look-a', 'look-b'].flatMap(id => [0, 1, 2].flatMap(n => ['left', 'right'].map(w => turnSeed(id, w, n)))));
+  assert.equal(seeds.size, 12, 'every job, way and attempt gets its own seed');
+  assert.equal(turnSeed('look-a', 'left', 0), turnSeed('look-a', 'left', 0), 'and the same inputs give the same seed');
+});
