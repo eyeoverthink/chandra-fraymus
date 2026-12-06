@@ -12,7 +12,8 @@ export function installSocialRoutes(app) {
   app.post('/api/social/close', route(async (_req, res) => res.json(await closeSocial())));
   app.get('/api/social/tabs/:id/view', route(async (req, res) => {
     const v = await viewSocial(req.params.id);
-    res.set('Content-Type', 'image/jpeg').set('Cache-Control', 'no-store').send(v.jpeg);
+    // puppeteer ≥ 22 returns a Uint8Array, which Express would send as a JSON list of numbers: make it a Buffer
+    res.set('Content-Type', 'image/jpeg').set('Cache-Control', 'no-store').end(Buffer.from(v.jpeg));
   }));
   app.get('/api/social/tabs/:id/text', route(async (req, res) => res.json(await readSocial(req.params.id))));
 }
