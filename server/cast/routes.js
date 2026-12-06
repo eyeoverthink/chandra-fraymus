@@ -2,7 +2,7 @@
 import { join } from 'node:path';
 import { DATA_DIR } from '../config.js';
 import { listEntities, getEntity, entityLog, exportEntity } from './store.js';
-import { startNaming, namingJob, approveIdentities, leaveOut } from './service.js';
+import { startNaming, namingJob, approveIdentities, leaveOut, withProblems } from './service.js';
 import { duplicateGroups, applyMerge, undoMerge } from './merge.js';
 
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => { if (e.status) res.status(e.status).json({ error: e.message }); else next(e); });
@@ -10,7 +10,7 @@ const fail = (status, message) => Object.assign(new Error(message), { status });
 
 export function installCastRoutes(app, deps = {}) {
   const naming = deps.startNaming || startNaming;
-  app.get('/api/cast', route(async (req, res) => res.json({ entities: listEntities({ status: req.query.status ? String(req.query.status) : undefined, kind: req.query.kind ? String(req.query.kind) : undefined }) })));
+  app.get('/api/cast', route(async (req, res) => res.json({ entities: listEntities({ status: req.query.status ? String(req.query.status) : undefined, kind: req.query.kind ? String(req.query.kind) : undefined }).map(withProblems) })));
   app.get('/api/cast/merges', route(async (_req, res) => res.json({ groups: await duplicateGroups(deps.embed ? { embed: deps.embed, agents: deps.agents } : {}) })));
   app.post('/api/cast/merges/apply', route(async (req, res) => {
     const groups = req.body?.groups;

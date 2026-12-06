@@ -65,7 +65,7 @@ test('approve: rename to the other name is refused for that item, the other is n
   assert.equal(e.name, 'Jonas Reed II'); assert.equal(e.components.identity.profession, 'cartographer'); assert.equal(e.components.look.hair, 'short grey');
 });
 
-test('two items in one request cannot take the same name', () => {
+test('an entity with no drafted identity is refused on approve, and leave-out works', () => {
   const bad = listEntities().find(e => e.agentId === 'ag-bad');
   assert.equal(approveIdentities([{ id: bad.id }]).refused.length, 1); // no identity
   assert.equal(leaveOut(bad.id).status, 'left_out');
@@ -92,4 +92,51 @@ test('routes: order, merges with injected embed, approve, 404, tools', async () 
     assert.equal((await tools[0].execute({ args: {} })).cast.length, 3);
     assert.equal((await tools[1].execute({ args: { id: one.id } })).agentId, 'ag-one');
   } finally { srv.close(); }
+});
+
+test('a left-out agent is never drafted again', async () => {
+  const before = listEntities().length;
+  const r = startNaming({ chat, isRealPerson: no, agents });
+  await r.done;
+  assert.equal(listEntities().length, before);
+  const bad = listEntities().filter(e => e.agentId === 'ag-bad');
+  assert.equal(bad.length, 1);
+  assert.equal(bad[0].status, 'left_out');
+});
+
+test('the approval list carries why a draft failed', async () => {
+  const more = [{ id: 'ag-fail2', name: 'Fail Two', role: 'r', description: 'x' }];
+  await startNaming({ chat: async () => 'nope', isRealPerson: no, agents: more }).done;
+  const p = pendingIdentities().find(e => e.agentId === 'ag-fail2');
+  assert.ok(Array.isArray(p.problems) && p.problems.length > 0);
+  assert.match(p.problems.join(' '), /JSON/);
+  const app = express(); app.use(express.json()); installCastRoutes(app, {});
+  const srv = await new Promise(r => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  try {
+    const l = await (await fetch(`http://127.0.0.1:${srv.address().port}/api/cast?status=proposed`)).json();
+    assert.ok(l.entities.find(e => e.agentId === 'ag-fail2').problems.length > 0);
+  } finally { srv.close(); }
+});
+
+test('two proposed items edited to the same new name in ONE request: exactly one is named', async () => {
+  const mk = [{ id: 'ag-p1', name: 'P1', role: 'r', description: 'x' }, { id: 'ag-p2', name: 'P2', role: 'r', description: 'y' }];
+  const names = ['Ida Bloom', 'Otto Vale'];
+  let i = 0;
+  await startNaming({ chat: async () => JSON.stringify(draft(names[i++])), isRealPerson: no, agents: mk }).done;
+  const ids = ['ag-p1', 'ag-p2'].map(a => listEntities().find(e => e.agentId === a).id);
+  const r = approveIdentities(ids.map(id => ({ id, edits: { name: 'Twin Name' } })));
+  assert.equal(r.named, 1);
+  assert.equal(r.refused.length, 1);
+  assert.match(r.refused[0].reason, /taken/);
+  assert.equal(ids.filter(id => getEntity(id).status === 'named').length, 1);
+});
+
+test('the shared takenNames set: the same name proposed for two agents is never kept twice', async () => {
+  const mk = [{ id: 'ag-s1', name: 'S1', role: 'r', description: 'x' }, { id: 'ag-s2', name: 'S2', role: 'r', description: 'y' }];
+  // always proposes "Zed Moon" until told the name is taken, then "Zane Moon"
+  const stubborn = async msgs => JSON.stringify(draft(/taken/.test(msgs.map(m => m.content).join(' ')) ? 'Zane Moon' : 'Zed Moon'));
+  await startNaming({ chat: stubborn, isRealPerson: no, agents: mk }).done;
+  const names = ['ag-s1', 'ag-s2'].map(a => listEntities().find(e => e.agentId === a).components.identity?.name).filter(Boolean);
+  assert.equal(names.length, 2);
+  assert.equal(new Set(names.map(n => n.toLowerCase())).size, 2);
 });

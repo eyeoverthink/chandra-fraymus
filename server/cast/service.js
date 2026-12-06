@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { db } from '../db.js';
 import { QUESTIONS } from '../media/series.js';
 import { eligibleAgents } from './agents.js';
-import { createEntity, getEntity, listEntities, setComponent, setStatus, logEntity } from './store.js';
+import { createEntity, getEntity, listEntities, setComponent, setStatus, logEntity, entityLog } from './store.js';
 import { draftSelf } from './self-design.js';
 
 const norm = s => String(s ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -55,7 +55,7 @@ export function startNaming({ chat, isRealPerson, agents } = {}) {
   if (running) return { jobId: running.id, done: running.promise, already: true };
   const all = agents; // undefined = the live fleet
   const eligible = eligibleAgents(all);
-  const have = new Set(listEntities().filter(e => e.status !== 'left_out' && !(e.status === 'proposed' && !e.components?.identity)).map(e => e.agentId).filter(Boolean));
+  const have = new Set(listEntities().filter(e => !(e.status === 'proposed' && !e.components?.identity)).map(e => e.agentId).filter(Boolean));
   const todo = eligible.filter(a => !have.has(a.id));
   const job = { id: `naming-${randomUUID().slice(0, 8)}`, status: 'running', done: 0, total: todo.length, startedAt: Date.now(), results: [] };
   jobs.set(job.id, job);
@@ -73,7 +73,18 @@ export function namingJob(id) {
   return rest;
 }
 
-export function pendingIdentities() { return listEntities({ status: 'proposed' }); }
+/** For a proposed entity: why its latest draft failed (empty when it did not). A left-out agent still counts as having an entity. */
+export function withProblems(e) {
+  if (!e || e.status !== 'proposed') return e;
+  let problems = [];
+  const last = entityLog(e.id, { limit: 50 }).find(l => l.action === 'draft_failed' || l.action === 'drafted');
+  if (last && last.action === 'draft_failed') {
+    try { const d = JSON.parse(last.detail); if (Array.isArray(d.problems)) problems = d.problems.map(String); } catch (err) { console.error(`[cast-service] bad draft_failed detail for ${e.id}: ${err.message}`); }
+  }
+  return { ...e, problems };
+}
+
+export function pendingIdentities() { return listEntities({ status: 'proposed' }).map(withProblems); }
 
 /** items: [{id, edits?}]. edits: identity fields, and `look` (answers by question key). Returns {named, refused}. */
 export function approveIdentities(items) {
