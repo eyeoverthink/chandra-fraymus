@@ -142,6 +142,18 @@ test('the shared takenNames set: the same name proposed for two agents is never 
   assert.equal(new Set(names.map(n => n.toLowerCase())).size, 2);
 });
 
+test('a failed redraft clears the old draft and its name (seen live: old colliding names stayed in the list)', async () => {
+  const mk = [{ id: 'ag-rd1', name: 'Redraft One', role: 'r', description: 'x' }];
+  await startNaming({ chat: async () => JSON.stringify(draft('Odile Ferrand')), isRealPerson: no, agents: mk }).done;
+  const e1 = listEntities().find(e => e.agentId === 'ag-rd1');
+  assert.equal(e1.components.identity.name, 'Odile Ferrand');
+  await startNaming({ chat: async () => 'not json', isRealPerson: no, agents: mk, redraft: true }).done;
+  const e2 = getEntity(e1.id);
+  assert.equal(e2.components.identity, null);
+  assert.equal(e2.name, 'Redraft One');
+  assert.equal(e2.status, 'proposed');
+});
+
 test('approval edits keep each field in its shape: lists stay lists, objects never land in a scalar', () => {
   const { id } = createEntity({ kind: 'person', name: 'Ida Shape', agentId: 'ag-shape' });
   setComponent(id, 'identity', draft('Ida Shape').identity);

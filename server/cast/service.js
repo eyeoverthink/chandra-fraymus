@@ -54,6 +54,11 @@ async function runJob(job, agents, opts) {
         setComponent(id, 'look', res.lookAnswers);
         logEntity(id, { component: 'identity', action: 'drafted', detail: { attempts: res.attempts }, job: job.id });
       } else {
+        // a failed redraft must not leave the old draft standing (seen live: old colliding names stayed in the list)
+        if (prior && opts.redraft && prior.components?.identity) {
+          setComponent(id, 'identity', null);
+          db.prepare('UPDATE entities SET name = ?, updated_at = ? WHERE id = ?').run(a.name || a.id, Date.now(), id);
+        }
         logEntity(id, { component: 'identity', action: 'draft_failed', detail: { problems: res.problems, attempts: res.attempts }, job: job.id });
       }
       job.results.push({ agentId: a.id, entityId: id, ok: !!res.ok, problems: res.problems || [] });

@@ -3,6 +3,25 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { nameClash, selfDesignMessages } from '../server/cast/self-design.js';
+import { suggestNames, NAME_GROUPS } from '../server/cast/name-pool.js';
+
+test('name ideas never clash with the cast or with each other, change per key, and come from several groups', () => {
+  const taken = ['Aoife Byrne', 'Kenji Takahashi', 'Ximena Castillo'];
+  const a = suggestNames(taken, 'cantor:1'), b = suggestNames(taken, 'cantor:2');
+  assert.equal(a.length, 6);
+  for (const n of a) assert.equal(nameClash(n, taken), null, n);
+  for (let i = 0; i < a.length; i++) assert.equal(nameClash(a[i], a.filter((_, j) => j !== i)), null, a[i]);
+  assert.notDeepEqual(a, b);
+  assert.deepEqual(suggestNames(taken, 'cantor:1'), a); // deterministic
+  const groupOf = n => Object.keys(NAME_GROUPS).find(g => NAME_GROUPS[g].first.includes(n.split(' ')[0]));
+  assert.ok(new Set(a.map(groupOf)).size >= 4);
+});
+
+test('ideas are still offered for a cast of 66', () => {
+  const taken = [];
+  for (let i = 0; i < 66; i++) { const [n] = suggestNames(taken, `agent-${i}:1`, 1); assert.ok(n, `agent ${i} got no idea`); taken.push(n); }
+  assert.equal(suggestNames(taken, 'one-more:1').length > 0, true);
+});
 
 const firstRun = ['Ariana Voss', 'Elyra Voss', 'Elara Venn', 'Mira Solen', 'Soren Vale'];
 

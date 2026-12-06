@@ -5,6 +5,7 @@ import { listEntities } from './store.js';
 import { QUESTIONS, describeCast } from '../media/series.js';
 import { chatOllama } from '../commerce/shared.js';
 import { kiwixHttpSource, kiwixHttpConfig } from '../media/kiwix-http.js';
+import { suggestNames } from './name-pool.js';
 
 const MAX_ATTEMPTS = 3;
 const HISTORY_MAX_WORDS = 120;
@@ -72,7 +73,7 @@ export async function isRealPerson(name, { source } = {}) {
 }
 
 /** Messages for one self-design call. `feedback` = problems from the last attempt. */
-export function selfDesignMessages(facts, feedback = [], taken = []) {
+export function selfDesignMessages(facts, feedback = [], taken = [], ideas = []) {
   const keys = QUESTIONS.character.map(q => `"${q.key}" (${q.ask})`).join(', ');
   const system = [
     `You are ${facts.name}, an agent in the Chandra fleet. Your role: ${facts.role || 'unspecified'}. ${facts.description || ''}`.trim(),
@@ -80,6 +81,7 @@ export function selfDesignMessages(facts, feedback = [], taken = []) {
     'the profession and skills come from what you actually do. Cite the facts you used in "grounded_in".',
     'Invent a new human name that is not a real person and not an agent id. Clothing must be generic: no brand names.',
     'The cast is many different people: take your name from any culture or language, and choose an age anywhere from 20 to 70 that fits your history.',
+    ...(ideas.length ? [`Name ideas nobody in the cast has yet, from different cultures: ${ideas.join(', ')}. Take one, adapt it, or invent your own in the same spirit (an ordinary human name, not a fantasy one).`] : []),
     ...(taken.length ? [`Names already in the cast. Your first name and your surname must each differ from every one of these, and not be a one-letter variation of them: ${taken.slice(-120).join(', ')}.`] : []),
     'Answer with ONE JSON object only:',
     `{"identity":{"name","age","presentation","history" (at most ${HISTORY_MAX_WORDS} words),"profession","skills" (3 to 8),"temperament","interests" (list)},`,
@@ -162,7 +164,8 @@ export async function draftSelf(agentId, { chat = chatOllama, isRealPerson: real
     for (attempts = 1; attempts <= MAX_ATTEMPTS; attempts++) {
       let draft;
       try {
-        const reply = await chat(selfDesignMessages(f, problems, [...shared].filter(Boolean)), { format: 'json', priority: 'goal', label: 'cast:self-design' });
+        const inUse = [...shared].filter(Boolean);
+        const reply = await chat(selfDesignMessages(f, problems, inUse, suggestNames(inUse, `${agentId}:${attempts}`)), { format: 'json', priority: 'goal', label: 'cast:self-design' });
         draft = parseDraft(reply);
       } catch (e) {
         problems = [`the draft could not be read: ${e.message}`];
