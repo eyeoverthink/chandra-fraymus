@@ -28,6 +28,8 @@ const DEADLINE = { views: 60 * MIN, likeness: 60 * MIN, faces: 30 * MIN, avatar:
 const deadlineOf = step => DEADLINE[step] || 15 * MIN;
 const LOOK_KEYS = QUESTIONS.character.map(q => q.key);
 const RETRY_AFTER_MS = 6 * 3600_000;     // a build that failed for a passing reason (a busy worker) is tried again by the builder after this
+const SAME_FAILURE_CAP = 3;              // the same step failing for the same reason this many times: the next failure is not retried
+const CARD_STEPS = new Set(['views', 'likeness', 'faces', 'avatar', 'model_prep', 'rig', 'poses', 'intro']);
 const INTRO_MAX_CLIP = 5;                // one Wan clip; longer speech is covered with startExtend
 const slug = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'person';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -77,6 +79,7 @@ const DEFAULT_MAKERS = {
   skeletonOf, startModelSheet: looks.startModelSheet,
   introLines, speak, startMotion: looks.startMotion, startExtend: looks.startExtend, mux,
   now: () => Date.now(),
+  constrained: () => isResourceConstrained(),
 };
 
 // ── helpers ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -132,6 +135,16 @@ function faceClash(entityId, castId, m) {
     }
   }
   return null;
+}
+
+/** How many times this step has already failed for exactly this reason. */
+function sameFailures(id, step, why) {
+  let n = 0;
+  for (const r of db.prepare(`SELECT detail FROM entity_log WHERE entity_id = ? AND action = 'build_failed'`).all(id)) {
+    let d = {}; try { d = JSON.parse(r.detail || '{}'); } catch (e) { console.error(`[cast-build] bad log detail for ${id}: ${e.message}`); }
+    if (d.step === step && d.why === why) n++;
+  }
+  return n;
 }
 
 class StepError extends Error { constructor(step, why) { super(why); this.step = step; } }
@@ -233,15 +246,17 @@ const STEPS = {
       const seconds = wavSeconds(wav);
       const prompt = `${e.name} looks at the camera and speaks, introducing themself, small natural head and mouth movements, static camera, steady light`;
       const first = Math.min(INTRO_MAX_CLIP, Math.max(1, Math.ceil(seconds)));
-      let { result } = await awaitJob(m, m.startMotion({ file: c.look.views.views[0], prompt, seconds: first, sound: false, source: 'cast' }), 'intro');
+      // start from a face close-up (a full-body portrait cover-cropped to 9:16 would lose the head)
+      const face = c.look.faces?.kept?.[0] || c.look.views.views[0];
+      let { result } = await awaitJob(m, m.startMotion({ file: face, prompt, seconds: first, format: '9:16', sound: false, source: 'cast' }), 'intro');
       let clipFile = result.file, covered = first;
       for (let k = 0; covered < seconds && k < 4; k++) {
         const more = Math.min(INTRO_MAX_CLIP, Math.max(1, Math.ceil(seconds - covered)));
-        ({ result } = await awaitJob(m, m.startExtend({ file: clipFile, prompt, seconds: more, source: 'cast' }), 'intro'));
+        ({ result } = await awaitJob(m, m.startExtend({ file: clipFile, prompt, seconds: more, format: '9:16', source: 'cast' }), 'intro'));
         clipFile = result.file; covered += more;
       }
       mkdirSync(join(DATA_DIR, 'video'), { recursive: true });
-      const name = `${Date.now()}-cast-intro-${slug(e.name)}.mp4`;
+      const name = `${m.now()}-cast-intro-${slug(e.name)}.mp4`;
       await m.mux(clipFile, wavPath, join(DATA_DIR, 'video', name));
       noteMedia(name, 'cast-intro', [text, { entity: e.id, voice: c.voice.name, seconds: +seconds.toFixed(2), clip: clipFile }], { source: 'cast' });
       return { patch: { intro: { file: name, text, seconds: +seconds.toFixed(2), clip: clipFile, voice: c.voice.name } } };
@@ -288,6 +303,7 @@ export async function buildPerson(entityId, { makers = {}, by = 'api' } = {}) {
         }
         const S = STEPS[step];
         if (!S.done(c)) {
+          if (CARD_STEPS.has(step) && m.constrained()) throw new Error('resource pressure');
           const { patch } = await S.run(e, c, m);
           record(entityId, S.component, patch);
           logEntity(entityId, { component: S.component, action: 'step_done', detail: { step, job: Object.values(patch).find(v => v && v.job)?.job || null } });
@@ -295,7 +311,12 @@ export async function buildPerson(entityId, { makers = {}, by = 'api' } = {}) {
         if (S.check) S.check(e, getEntity(entityId).components, m);
       } catch (err) {
         const why = String(err.message || err).slice(0, 400);
-        logEntity(entityId, { action: 'build_failed', detail: { step, why, retry: !(err instanceof StepError) } });
+        let retry = !(err instanceof StepError);
+        if (retry && why !== 'resource pressure' && sameFailures(entityId, step, why) >= SAME_FAILURE_CAP) {
+          retry = false;
+          logEntity(entityId, { action: 'build_giving_up', detail: { step, why, times: SAME_FAILURE_CAP + 1 } });
+        }
+        logEntity(entityId, { action: 'build_failed', detail: { step, why, retry } });
         return { status: 'failed', step, why };
       }
     }

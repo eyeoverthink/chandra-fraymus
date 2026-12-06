@@ -4,7 +4,7 @@ import http from 'node:http';
 import { writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_DIR } from '../server/config.js';
-import { QUESTIONS, getCast, setCastFaces, setCastViews, getSeries } from '../server/media/series.js';
+import { QUESTIONS, getCast, setCastFaces, setCastViews, getSeries, ensureCastSeries, styleMatch, matchPath, gradeToSeries } from '../server/media/series.js';
 import { BONES } from '../server/media/looks/character-rig.js';
 import { writeWav } from '../server/media/flat/audio.js';
 import { createEntity, setComponent, setStatus, getEntity, getComponent, entityLog } from '../server/cast/store.js';
@@ -45,12 +45,14 @@ const uniqueFaces = () => { const d = dim++ % 128, out = []; for (let k = 0; k <
 const fullJoints = () => Object.fromEntries(BONES.map((b, i) => [b, [((i % 5) - 2) * 0.1, 0.05 + i * 0.08, 0]]));
 
 /** Stand-in makers: every card job is a job id whose lookJob is done; counts every call. */
-function makers({ faces = uniqueFaces, avatarFails = false, skeleton = fullJoints, speechSeconds = 7 } = {}) {
+function makers({ constrained = () => false, faces = uniqueFaces, avatarFails = false, skeleton = fullJoints, speechSeconds = 7 } = {}) {
   const jobs = new Map(), calls = {};
   const job = (name, result) => (args) => { calls[name] = (calls[name] || 0) + 1; const id = `job-${name}-${calls[name]}-${Math.random().toString(36).slice(2, 6)}`; jobs.set(id, { id, status: 'done', result: typeof result === 'function' ? result(args) : result }); return { id }; };
   return {
     calls,
     pollMs: 1,
+    constrained,
+    now: () => Date.now(),
     lookJob: id => jobs.get(id) || null,
     startCastViews: job('views', ({ cast }) => { setCastViews(cast, { views: ['front.png', 'side.png'], sheet: 'sheet.png' }); return { cast, views: ['front.png', 'side.png'], sheet: 'sheet.png' }; }),
     startCastLora: job('likeness', ({ cast }) => ({ cast, lora: 'chandra-cast-x.safetensors', used: true, token: 'tok' })),
@@ -63,7 +65,7 @@ function makers({ faces = uniqueFaces, avatarFails = false, skeleton = fullJoint
     startModelSheet: job('poses', { sheet: 'poses.png', views: [{ file: 'p1.png', angle: 'front' }] }),
     introLines: async () => { calls.intro = (calls.intro || 0) + 1; return 'Hello, I am a person. I study maps.'; },
     speak: async () => writeWav(new Float32Array(Math.round(48000 * speechSeconds)), 48000),
-    startMotion: job('motion', ({ seconds }) => ({ file: 'clip.mp4', seconds })),
+    startMotion: job('motion', (a) => { (calls.motionArgs ||= []).push(a); return { file: 'clip.mp4', seconds: a.seconds }; }),
     startExtend: job('extend', ({ seconds }) => ({ file: 'clip-long.mp4', seconds: 5 + seconds })),
     mux: async (_video, _wav, out) => { writeFileSync(out, Buffer.from('not really a film')); },
   };
@@ -177,4 +179,57 @@ test('nextToBuild picks the scientist-matching person first, then the trend anal
 
 test('the builder timer never starts under the test runner', () => {
   assert.equal(startCastBuilder().started, false);
+});
+
+test('the introduction starts from the face close-up in 9:16', async () => {
+  const id = person('Iris Vale');
+  const m = makers();
+  await buildPerson(id, { makers: m });
+  await chooseVoice(id, 1, { base });
+  assert.equal((await buildPerson(id, { makers: m })).status, 'ready');
+  assert.equal(m.calls.motionArgs[0].file, 'f1.png');
+  assert.equal(m.calls.motionArgs[0].format, '9:16');
+});
+
+test('resource pressure stops a build as a retryable failure', async () => {
+  const id = person('Kit Moss');
+  const m = makers();
+  await buildPerson(id, { makers: m });
+  await chooseVoice(id, 1, { base });
+  let busy = false;
+  const m2 = makers({ constrained: () => busy });
+  const realAvatar = m2.startAvatar;
+  m2.startAvatar = (a) => { busy = true; return realAvatar(a); };   // pressure arrives once the body begins
+  const r = await buildPerson(id, { makers: m2 });
+  assert.equal(r.status, 'failed'); assert.equal(r.step, 'model_prep'); assert.equal(r.why, 'resource pressure');
+  const log = entityLog(id, { limit: 500 }).filter(l => l.action === 'build_failed');
+  assert.equal(JSON.parse(log[0].detail).retry, true);
+  assert.equal(m2.calls.model_prep, undefined);
+});
+
+test('the same step failing for the same reason three times is not retried the fourth time', async () => {
+  const id = person('Dov Tay');
+  await buildPerson(id, { makers: makers() });
+  await chooseVoice(id, 1, { base });
+  const flags = [];
+  for (let i = 0; i < 4; i++) {
+    const r = await buildPerson(id, { makers: makers({ avatarFails: true }) });
+    assert.equal(r.step, 'avatar');
+    flags.push(JSON.parse(entityLog(id, { limit: 500 }).filter(l => l.action === 'build_failed')[0].detail).retry);
+  }
+  assert.deepEqual(flags, [true, true, true, false]);
+  assert.ok(entityLog(id, { limit: 500 }).some(l => l.action === 'build_giving_up'));
+});
+
+test('a series with no measured style does not throw when matched or graded', async () => {
+  const s = ensureCastSeries();
+  assert.equal(s.measured, null);
+  const miss = styleMatch({ palette: [{ rgb: [1, 2, 3], share: 1 }], key: 0.5, saturation: 0.5, warmth: 0 }, s.measured || {});
+  assert.equal(miss.ok, false); assert.match(miss.note, /no measured style/);
+  const inFile = join(DATA_DIR, 'nomeasure-in.bin'), outFile = join(DATA_DIR, 'nomeasure-out.bin');
+  writeFileSync(inFile, 'x');
+  const g = await gradeToSeries(inFile, s, outFile);
+  assert.equal(g.skipped, true); assert.equal(g.before.ok, false); assert.ok(existsSync(outFile));
+  const none = await matchPath(s, inFile);
+  assert.equal(none.ok, false);
 });
