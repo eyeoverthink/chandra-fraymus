@@ -224,21 +224,23 @@ export function smoothWeights(skin, indices, { passes = 16, bones = DEFORM.lengt
 // ── animation ─────────────────────────────────────────────────────────────────────────────────────────────────────
 const quat = (ax, ay, az, deg) => { const r = (deg * Math.PI) / 360, l = Math.hypot(ax, ay, az) || 1, s = Math.sin(r); return [(ax / l) * s, (ay / l) * s, (az / l) * s, Math.cos(r)]; };
 /** Pure: key frames {name: {times, rotations: {bone: [[x,y,z,w]…]}, hipsY: [dy…]}} for walk, wave and idle. */
-export function animations(skeleton, { frames = 24, wave = 'right' } = {}) {
+export function animations(skeleton, { frames = 24, wave = 'right', stride = 1, armSwing = 1, noWave = false } = {}) {
   const H = skeleton.height, out = {};
   const times = Array.from({ length: frames + 1 }, (_, i) => +(i / frames).toFixed(4));
   const make = (seconds, fn) => { const r = {}, hy = []; times.forEach((t, i) => { const pose = fn(t * 2 * Math.PI); for (const [b, q] of Object.entries(pose.rot)) (r[b] = r[b] || []).push(q); hy.push(pose.hipsY || 0); }); return { times: times.map(t => t * seconds), rotations: r, hipsY: hy }; };
   // walk: legs swing ±24° about the side-to-side axis, the trailing knee bends, arms swing against the legs
-  out.walk = make(1.0, a => ({ hipsY: Math.abs(Math.sin(a)) * H * 0.015,
-    rot: { leftUpperLeg: quat(1, 0, 0, -24 * Math.sin(a)), rightUpperLeg: quat(1, 0, 0, 24 * Math.sin(a)),
-      leftLowerLeg: quat(1, 0, 0, 30 * Math.max(0, Math.sin(a + 1.2))), rightLowerLeg: quat(1, 0, 0, 30 * Math.max(0, Math.sin(a + 1.2 + Math.PI))),
-      leftUpperArm: quat(1, 0, 0, 18 * Math.sin(a)), rightUpperArm: quat(1, 0, 0, -18 * Math.sin(a)),
+  // (stride and armSwing scale the leg and arm angles, for figures whose feet touch or whose hands rest on the body)
+  out.walk = make(1.0, a => ({ hipsY: Math.abs(Math.sin(a)) * H * 0.015 * stride,
+    rot: { leftUpperLeg: quat(1, 0, 0, -24 * stride * Math.sin(a)), rightUpperLeg: quat(1, 0, 0, 24 * stride * Math.sin(a)),
+      leftLowerLeg: quat(1, 0, 0, 30 * stride * Math.max(0, Math.sin(a + 1.2))), rightLowerLeg: quat(1, 0, 0, 30 * stride * Math.max(0, Math.sin(a + 1.2 + Math.PI))),
+      leftUpperArm: quat(1, 0, 0, 18 * armSwing * Math.sin(a)), rightUpperArm: quat(1, 0, 0, -18 * armSwing * Math.sin(a)),
       spine: quat(0, 1, 0, 4 * Math.sin(a)), head: quat(0, 1, 0, -3 * Math.sin(a)) } }));
   // wave: the right arm raised out to the side, the forearm swinging
   // (wave: 'left' mirrors it: the character's left is +x, so the raise turns the other way about z)
   const sd = wave === 'left' ? -1 : 1, side = wave === 'left' ? 'left' : 'right';
   out.wave = make(1.2, a => ({ rot: { [side + 'UpperArm']: quat(0, 0, 1, -130 * sd), [side + 'LowerArm']: quat(0, 0, 1, (-25 + 22 * Math.sin(a * 2)) * sd), head: quat(0, 0, 1, 5 * Math.sin(a)) } }));
   // idle: breathing and a slow look around
+  if (noWave) delete out.wave;
   out.idle = make(3.0, a => ({ hipsY: Math.sin(a) * H * 0.004, rot: { chest: quat(1, 0, 0, 2 * Math.sin(a)), head: quat(0, 1, 0, 8 * Math.sin(a)), leftUpperArm: quat(0, 0, 1, 3 * Math.sin(a)), rightUpperArm: quat(0, 0, 1, -3 * Math.sin(a)) } }));
   return out;
 }
@@ -586,4 +588,40 @@ export function replaceSkinWeights(buf, joints, weights) {
   const head = Buffer.alloc(12); head.writeUInt32LE(0x46546c67, 0); head.writeUInt32LE(2, 4); head.writeUInt32LE(12 + 8 + jb.length + 8 + nb.length, 8);
   const ch = (type, body) => { const h = Buffer.alloc(8); h.writeUInt32LE(body.length, 0); h.writeUInt32LE(type, 4); return Buffer.concat([h, body]); };
   return Buffer.concat([head, ch(0x4e4f534a, jb), ch(0x004e4942, nb)]);
+}
+
+/**
+ * Fit the clips to the figure (pure: `measure(options)` poses and measures the clips built with
+ * animations(sk, options) and returns {clip: {p995, …}}). Where the mesh is joined — hands resting on the hips,
+ * feet that touch — some motions must tear it, and no weighting can prevent that, so the motion is changed:
+ * a wave over WAVE_TEAR is tried with the other arm, then left out; a walk over WALK_TEAR first holds the arms still,
+ * then shortens the stride, and keeps the first version that passes (else the calmest). Clean clips are untouched.
+ * Measured on the fox 2026-12-05: wave 13.2 / 11.7 (left out); walk 4.33 → arms still 3.47 → stride 0.7 2.55.
+ */
+export const WAVE_TEAR = 6, WALK_TEAR = 3;
+export function adaptClips(measure, { waveTear = WAVE_TEAR, walkTear = WALK_TEAR } = {}) {
+  let options = {}, measured = measure(options);
+  const notes = [], report = {};
+  if (measured.wave && measured.wave.p995 > waveTear) {
+    const left = measure({ ...options, wave: 'left' });
+    report.wave = { right: measured.wave.p995, left: left.wave?.p995 ?? null };
+    if (left.wave && left.wave.p995 <= waveTear && left.wave.p995 < measured.wave.p995) { options = { ...options, wave: 'left' }; measured = left; report.wave.kept = 'left'; }
+    else {
+      options = { ...options, noWave: true }; measured = measure(options); report.wave.kept = null;
+      notes.push(`no wave: raising either arm tears the body (stretch ${report.wave.right} right, ${report.wave.left} left; above ${waveTear}) — the hands are probably joined to the body`);
+    }
+  }
+  if (measured.walk && measured.walk.p995 > walkTear) {
+    const before = measured.walk.p995, tried = [];
+    let best = { options, measured };
+    for (const t of [{ armSwing: 0 }, { armSwing: 0, stride: 0.85 }, { armSwing: 0, stride: 0.7 }, { armSwing: 0, stride: 0.5 }]) {
+      const o = { ...options, ...t }, m = measure(o); tried.push({ ...t, p995: m.walk.p995 });
+      if (m.walk.p995 < best.measured.walk.p995) best = { options: o, measured: m };
+      if (m.walk.p995 <= walkTear) break;
+    }
+    ({ options, measured } = best);
+    report.walk = { before, tried, kept: { armSwing: options.armSwing ?? 1, stride: options.stride ?? 1 } };
+    notes.push(`walk calmed (stretch ${before} → ${measured.walk.p995}): ${options.armSwing === 0 ? 'arms held still' : ''}${options.stride ? `${options.armSwing === 0 ? ', ' : ''}stride ${options.stride}×` : ''} — parts of the mesh are joined (hands on the body, feet touching)`);
+  }
+  return { options, measured, notes, report };
 }

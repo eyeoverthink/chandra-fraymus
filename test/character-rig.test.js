@@ -126,3 +126,20 @@ test('wave: "left" raises the left hand (+x) above the head and leaves the right
   assert.ok(up('right', {})[1] > head, 'default: right hand up');
   assert.ok(up('left', {})[1] < sk.joints.chest[1], 'default: left hand down');
 });
+
+test('adaptClips: a tearing wave tries the other arm then goes; a tearing walk holds the arms, then shortens the stride; clean clips are left alone', async () => {
+  const { adaptClips, WAVE_TEAR, WALK_TEAR } = await import('../server/media/looks/character-rig.js');
+  // the fox, measured 2026-12-05: both waves tear; arms still 3.47, stride 0.7 + arms still 2.55
+  const fox = o => ({ walk: { p995: o.armSwing === 0 ? (o.stride === 0.7 ? 2.55 : o.stride === 0.5 ? 1.96 : 3.47) : 4.33 }, idle: { p995: 1.29 }, ...(o.noWave ? {} : { wave: { p995: o.wave === 'left' ? 11.7 : 13.24 } }) });
+  const a = adaptClips(fox);
+  assert.equal(a.options.noWave, true); assert.equal(a.options.armSwing, 0); assert.equal(a.options.stride, 0.7);
+  assert.equal(a.measured.walk.p995, 2.55); assert.equal(a.measured.wave, undefined);
+  assert.ok(a.notes.some(n => /no wave/.test(n)) && a.notes.some(n => /walk/.test(n)));
+  // the knight: nothing changes and the measure is called once
+  let calls = 0; const knight = () => (calls++, { walk: { p995: 2.8 }, wave: { p995: 2.99 }, idle: { p995: 1.09 } });
+  const k = adaptClips(knight); assert.deepEqual(k.options, {}); assert.equal(calls, 1); assert.equal(k.notes.length, 0);
+  // a figure whose left arm is free waves with it
+  const l = adaptClips(o => ({ walk: { p995: 2 }, wave: { p995: o.wave === 'left' ? 3.2 : 9 } }));
+  assert.equal(l.options.wave, 'left');
+  assert.ok(WAVE_TEAR > 3.6 && WALK_TEAR >= 2.8);
+});
