@@ -130,17 +130,43 @@ export function createReaClient({ bin = reaBinary(), spawnImpl = spawn } = {}) {
   };
 }
 
+// REA's schemas total ~200,000 characters (inspect_artifact alone 4,838: byte limits nested four deep). Sent as they
+// are, the REA agent's first prompt was ~15,700 tokens and no machine's 16K window could take it (first live run,
+// 2026-12-06). Agents get a compact form: top-level options only, short descriptions, small enums, nested objects
+// flattened to {type: object}, and OPTIONAL tuning blocks (limits, budgets, policies) left out. REA validates the
+// call itself, so nothing an agent sends is lost — it only is not advertised.
+const TUNING = /(limit|limits|budget|policy|max_|_max|timeout|retention|cache|digest_algorithm|integrity)/i;
+export function compactSchema(schema) {
+  if (!schema || schema.type !== 'object') return { type: 'object', properties: {} };
+  const required = new Set(schema.required || []);
+  const props = {};
+  for (const [k, v] of Object.entries(schema.properties || {})) {
+    if (!required.has(k) && TUNING.test(k)) continue;
+    const p = {};
+    const t = Array.isArray(v?.type) ? v.type.find(x => x !== 'null') : v?.type;
+    p.type = t || (v?.enum ? 'string' : v?.properties ? 'object' : v?.items ? 'array' : 'string');
+    if (v?.description) p.description = String(v.description).slice(0, 160);
+    if (Array.isArray(v?.enum) && v.enum.length <= 12) p.enum = v.enum;
+    if (p.type === 'array') { const it = v?.items?.type; p.items = { type: Array.isArray(it) ? it.find(x => x !== 'null') || 'string' : it || 'string' }; }
+    props[k] = p;
+  }
+  const out = { type: 'object', properties: props };
+  const req = [...required].filter(k => props[k]);
+  if (req.length) out.required = req;
+  return out;
+}
+
 const textOf = r => (r?.content || []).map(c => c.type === 'text' ? c.text : JSON.stringify(c).slice(0, 2000)).join('\n');
 
 /** Fleet tools for every REA tool. `client` defaults to a real REA child process. */
 export function reaFleetTools(mcpTools, { client, roots } = {}) {
   return mcpTools.map(t => {
     const ask = needsAskFirst(t.name, t.annotations);
-    const params = t.inputSchema && t.inputSchema.type === 'object' ? t.inputSchema : { type: 'object', properties: {} };
+    const params = compactSchema(t.inputSchema);
     return {
       name: `rea.${t.name}`.slice(0, 64),
       group: 'rea',
-      description: `[REA reverse engineering] ${String(t.description || t.name).slice(0, 700)}${ask ? ' (asks a person first: it runs or attaches to a live program)' : ''}`,
+      description: `[REA] ${String(t.description || t.name).slice(0, 320)}${ask ? ' (asks a person first: it runs or attaches to a live program)' : ''}`,
       risk: ask ? 'approval' : 'safe',
       parameters: params,
       maxResultChars: 14_000,

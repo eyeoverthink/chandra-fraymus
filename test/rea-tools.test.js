@@ -52,3 +52,15 @@ test('Chandra\'s REA protocol gets facts about a binary from the toolkit, each n
   assert.match(text, /imports \d+ functions from \d+ DLLs: ADVAPI32\.dll/);
   assert.match(text, /hardening: .*nx_compat=enabled/);
 });
+
+test('agents get a compact schema: tuning blocks dropped, required kept, nested objects flattened', async () => {
+  const { compactSchema } = await import('../server/rea/rea-tools.js');
+  const s = compactSchema({ type: 'object', required: ['path'], properties: {
+    path: { type: 'string', description: 'file' }, detail: { type: ['string', 'null'], enum: ['summary', 'full'] },
+    artifact_limits: { type: 'object', properties: { bun: { type: 'object', properties: { payload_bytes: { type: 'integer' } } } } },
+    integrity_policy: { type: 'string', enum: ['fail'] }, sources: { type: 'array', items: { type: ['string', 'null'] } } } });
+  assert.deepEqual(Object.keys(s.properties), ['path', 'detail', 'sources']);
+  assert.deepEqual(s.required, ['path']);
+  assert.equal(s.properties.detail.type, 'string');
+  assert.deepEqual(s.properties.sources.items, { type: 'string' });
+});
