@@ -52,13 +52,14 @@ export default function SelfModificationPanel({ wsEvent }) {
   const [diff, setDiff] = useState('');
   const [busy, setBusy] = useState(false);
   const [mergeAsk, setMergeAsk] = useState(null); // merging into master asks first, inside the panel
+  const [pileAsk, setPileAsk] = useState(null);   // rejecting a pile of branches for one file asks first
   const [error, setError] = useState('');
   const [msg, setMsg] = useState('');
   const [form, setForm] = useState({ tunable: '', value: '', hypothesis: '' });
 
   const load = useCallback(async () => {
     try {
-      const [s, e, c, t, r, ri, rp, sk, skl] = await Promise.all([fetch(B), fetch(`${B}/experiments?limit=40`), fetch(`${B}/code?limit=40`), fetch('/api/intelligence/tunables'), fetch('/api/intelligence/research'), fetch('/api/intelligence/research/items?limit=25&minRelevance=0.2'), fetch('/api/intelligence/research/proposals?limit=25'), fetch('/api/intelligence/skills'), fetch('/api/intelligence/skills/list?limit=40')]);
+      const [s, e, c, t, r, ri, rp, sk, skl] = await Promise.all([fetch(B), fetch(`${B}/experiments?limit=40`), fetch(`${B}/code?limit=150`), fetch('/api/intelligence/tunables'), fetch('/api/intelligence/research'), fetch('/api/intelligence/research/items?limit=25&minRelevance=0.2'), fetch('/api/intelligence/research/proposals?limit=25'), fetch('/api/intelligence/skills'), fetch('/api/intelligence/skills/list?limit=40')]);
       const [sj, ej, cj, tj, rj, rij, rpj, skj, sklj] = await Promise.all([s.json(), e.json(), c.json(), t.json(), r.json(), ri.json(), rp.json(), sk.json(), skl.json()]);
       setStatus({ ...sj, tunablesFull: tj.tunables || [], research: { ...rj, itemsList: rij.items || [], proposalsList: rpj.proposals || [] }, skills: { ...skj, list: sklj.skills || [] } }); setExperiments(ej.experiments || []); setCode(cj.proposals || []); setError('');
     } catch (e) { setError(e.message); }
@@ -356,6 +357,37 @@ export default function SelfModificationPanel({ wsEvent }) {
 
       {tab === 'code' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {(() => {
+            // Waiting branches grouped by file: two branches that rewrite one file conflict on merge, so only one can
+            // ever be kept. Agents once stacked 22 on server/mcp/server.js; the builder now refuses that, and this
+            // clears a pile in one step (keep the best one: tests passed, then newest).
+            const groups = {};
+            for (const p of code) if (p.status === 'ready') (groups[p.target_file] ||= []).push(p);
+            const piles = Object.entries(groups).filter(([, ps]) => ps.length > 1);
+            if (!piles.length) return null;
+            return piles.map(([file, ps]) => {
+              const keep = [...ps].sort((a, b) => (b.tests_passed ? 1 : 0) - (a.tests_passed ? 1 : 0) || b.created_at - a.created_at)[0];
+              const rest = ps.filter(p => p.id !== keep.id);
+              const rejectRest = async () => {
+                setPileAsk(null); setBusy(true); let n = 0;
+                for (const p of rest) {
+                  try { const r = await fetch(`${B}/code/${p.id}/reject`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ by: 'nexus' }) }); if (r.ok) n++; } catch (e) { setError(e.message); }
+                }
+                setBusy(false); setMsg(`rejected ${n} of ${rest.length} branches for ${file}; kept ${keep.id}`); load();
+              };
+              return (
+                <div key={file} style={{ background: '#1a1408', border: `1px solid ${C.amber}`, borderRadius: 10, padding: 10, fontSize: 12 }}>
+                  <div style={{ fontWeight: 600, color: C.amber }}>{ps.length} branches wait for one file: {file}</div>
+                  <div style={{ color: C.dim, margin: '4px 0' }}>Only one can be merged (they rewrite the same file). Suggested keep: <b style={{ color: C.text }}>{keep.title}</b> ({keep.id}{keep.tests_passed ? ', tests passed' : ''}). Look at its diff below before merging.</div>
+                  {pileAsk !== file
+                    ? <button disabled={busy} style={btn(C.red, true)} onClick={() => setPileAsk(file)}>Reject the other {rest.length}…</button>
+                    : <span>Delete {rest.length} branches for {file} and keep {keep.id}? This cannot be undone.{' '}
+                        <button disabled={busy} style={btn(C.red, true)} onClick={rejectRest}>Yes, reject {rest.length}</button>{' '}
+                        <button style={btn(C.dim)} onClick={() => setPileAsk(null)}>No</button></span>}
+                </div>
+              );
+            });
+          })()}
           {code.length === 0 && <div style={{ color: C.dim }}>No code proposals yet. The daemon builds at most one per cycle from the Ouroboros backlog, bounded by {status?.config?.maxReady ?? 3} unreviewed branches.</div>}
           {code.map(p => (
             <div key={p.id} style={{ background: C.card, border: `1px solid ${p.status === 'ready' ? C.cyan : C.border}`, borderRadius: 10, padding: 10 }}>

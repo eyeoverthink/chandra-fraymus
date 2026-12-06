@@ -586,12 +586,53 @@ Hard constraints:
 
 const isConvention = (src) => String(src || '').startsWith('convention');
 
+// ── Duplicate guard (2026-12-06) ─────────────────────────────────────────────────────────────────────────────────
+// Agents call buildCodeProposal through the self_modify tool, which skipped the review-backlog gate of
+// maybeBuildFromBacklog(): 22 branches piled up for one file (server/mcp/server.js), most of them the same "retry with
+// exponential backoff" change asked for by seven agents, and the builder stalled behind them. Two rules now:
+//   - nobody (except a person: api/manual/nexus) builds a change a waiting branch already describes for that file;
+//   - an agent's build waits while MAX_READY branches already wait for review, like the backlog loop does.
+const TITLE_FILLER = new Set(['implement', 'implementation', 'add', 'adds', 'fix', 'fixes', 'improve', 'update', 'the', 'a', 'an', 'and', 'or', 'of', 'for', 'to', 'in', 'on', 'with', 'into', 'by', 'from', 'server', 'js', 'mcp']);
+export function titleWords(title) {
+  return new Set(String(title || '').toLowerCase().replace(/[^a-z0-9_ ]+/g, ' ').split(/\s+/)
+    .filter(w => w.length > 1 && !TITLE_FILLER.has(w) && !/^p\d+$/.test(w)));
+}
+/** Two titles describe the same change when their content words overlap by half or more (Jaccard). Pure. */
+export function sameChange(a, b) {
+  const A = titleWords(a), B = titleWords(b);
+  if (!A.size || !B.size) return false;
+  let inter = 0; for (const w of A) if (B.has(w)) inter++;
+  return inter / (A.size + B.size - inter) >= 0.5;
+}
+const PERSON_SOURCES = /^(api|manual|nexus)$/;
+/** Why this build must not start, or null. Reads the waiting (ready/building) branches. */
+export function buildRefusal({ source, title, targetRel, readyCount = null, waiting = null }) {
+  const person = PERSON_SOURCES.test(String(source || ''));
+  const rows = waiting ?? db.prepare(`SELECT id, title, target_file, status FROM smk_code_proposals WHERE status IN ('ready', 'building')`).all();
+  if (!person) {
+    // one waiting branch per file: two branches that rewrite the same file conflict when merged anyway, and the
+    // 22 piled-up branches were one idea ("retry") in a dozen wordings that no title comparison groups
+    const same = rows.find(r => r.target_file === targetRel);
+    if (same) return {
+      reason: sameChange(same.title, title) ? 'duplicate_waiting' : 'file_has_waiting_branch', duplicateOf: same.id,
+      note: `branch ${same.id} ("${String(same.title).slice(0, 80)}") already changes ${targetRel} and waits for review; merge or reject it first`,
+    };
+  }
+  if (String(source || '').startsWith('agent:')) {
+    const ready = readyCount ?? rows.filter(r => r.status === 'ready').length;
+    if (ready >= MAX_READY) return { reason: 'review_backlog_full', ready, max: MAX_READY, note: `${ready} code branches already wait for review; new agent builds wait until a person merges or rejects them` };
+  }
+  return null;
+}
+
 export async function buildCodeProposal({ source = 'manual', originId = null, title, targetFile, line = null, sketch = '', rationale = '', model = CODE_MODEL } = {}) {
   if (!ENABLED) return { built: false, reason: 'disabled' };
   if (!title || !targetFile) return { built: false, reason: 'title_and_targetFile_required' };
   if (state.building) return { built: false, reason: 'build_in_progress' };
   const tgt = resolveTarget(targetFile);
   if (tgt.error) return { built: false, reason: tgt.error };
+  const refused = buildRefusal({ source, title, targetRel: tgt.rel });
+  if (refused) return { built: false, ...refused };
   const original = readFileSync(tgt.abs, 'utf8');
   const linesBefore = original.split('\n').length;
   // Span mode (Phase Z): a line of interest → patch only its enclosing function. Whole-file mode stays for small files.
