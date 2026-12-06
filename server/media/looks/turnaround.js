@@ -298,7 +298,20 @@ const READ_PROMPT = `Look at this one picture and report only what you can see. 
  "clothing": [{"item": garment name, "colour": its main colour in one or two words}],
  "held": [things the person holds or carries; [] if none]}`;
 /** The vision model's reading of one panel (PNG/JPEG bytes); null with a reason when it cannot be had. */
-export async function readView(bytes, { model = VISION_MODEL, fetchImpl = fetch } = {}) {
+export async function readView(bytes, { model = VISION_MODEL, fetchImpl = fetch, tries = 3, waitMs = 20_000 } = {}) {
+  // The vision model shares this PC's 8 GB card with VoiceStudio and other models; when another model is loaded it is
+  // pushed out and answers 500 or times out (Lan Duong's side views went unread, 2026-12-06). A failed call is tried
+  // again after a wait; a reply that is not JSON is not (that is the model's answer, not the card).
+  let last = null;
+  for (let i = 0; i < tries; i++) {
+    if (i) await new Promise(r => setTimeout(r, waitMs));
+    const r = await readViewOnce(bytes, { model, fetchImpl });
+    if (r.seen || !/answered 5\d\d|aborted|timeout|fetch failed|ECONN/i.test(r.note || '')) return r;
+    last = r;
+  }
+  return last;
+}
+async function readViewOnce(bytes, { model, fetchImpl }) {
   const run = async () => {
     const res = await fetchImpl(`${OLLAMA}/api/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(180_000),
       body: JSON.stringify({ model, stream: false, format: 'json', think: false, options: { temperature: 0, num_ctx: 4096 }, messages: [{ role: 'user', content: READ_PROMPT, images: [Buffer.from(bytes).toString('base64')] }] }) });

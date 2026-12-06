@@ -166,3 +166,15 @@ test('first cast build (Saoirse Doherty): grey is dark enough for "dark trousers
   // a navy garment read as plain grey is still refused (the rule this one narrows)
   assert.match(judgeView({ ...base, clothing: [{ item: 'coat', colour: 'grey' }] }, MARA).problems.join(), /the description says navy/);
 });
+
+test('a vision reading that fails on a busy card is tried again; a non-JSON answer is not', async () => {
+  const { readView } = await import('../server/media/looks/turnaround.js');
+  let calls = 0;
+  const flaky = async () => { calls++; return calls < 3 ? { ok: false, status: 500 } : { ok: true, json: async () => ({ message: { content: '{"people":1}' } }) }; };
+  const r = await readView(Buffer.from('x'), { fetchImpl: flaky, waitMs: 1 });
+  assert.equal(calls, 3); assert.equal(r.seen.people, 1);
+  calls = 0;
+  const prose = async () => { calls++; return { ok: true, json: async () => ({ message: { content: 'I see a woman' } }) }; };
+  const p = await readView(Buffer.from('x'), { fetchImpl: prose, waitMs: 1 });
+  assert.equal(calls, 1); assert.equal(p.seen, null);
+});
