@@ -139,7 +139,7 @@ function scoredHistory() {
     const rows = db.prepare(
       `SELECT e.goal_id, e.quality, e.status, e.agent_id, g.objective
        FROM goal_executions e JOIN goal_proposals g ON g.id = e.goal_id
-       WHERE e.quality IS NOT NULL AND e.started_at > ? ORDER BY e.started_at DESC LIMIT 400`
+       WHERE e.quality IS NOT NULL AND e.started_at > ? AND e.agent_id NOT LIKE 'band:%' ORDER BY e.started_at DESC LIMIT 400`
     ).all(now() - 30 * DAY);
     historyCache = { at: now(), rows: rows.map(r => ({ ...r, tokens: keyTokens(r.objective) })) };
   } catch (_) { historyCache = { at: now(), rows: [] }; }

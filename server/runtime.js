@@ -148,6 +148,7 @@ import { installHiveMeshRoutes } from './intelligence/hive-mesh.js';
 import { installOllamaSchedulerRoutes } from './intelligence/ollama-scheduler.js';
 import { installWorldPollerRoutes } from './intelligence/world-pollers.js';
 import { installReaRoutes } from './intelligence/rea-protocol.js';
+import { installBandRoutes } from './bands/routes.js';
 import { installNarratorRoutes } from './intelligence/narrator.js';
 import { installSweeperRoutes } from './intelligence/transient-sweeper.js';
 import { installTunableRoutes } from './intelligence/tunables.js';
@@ -416,6 +417,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installTrafficRoutes(app);       // traffic tuner: retime a real place's lights in the gated simulator (traffic-tuner-service.js)
   installWeatherRoutes(app);       // weather sense: forecast + alerts for WEATHER_LOCATION (weather-sense.js)
   installReaRoutes(app);
+  installBandRoutes(app); // /api/bands — agents playing work together round robin
   installNarratorRoutes(app);
   installSweeperRoutes(app);
   installTunableRoutes(app);
