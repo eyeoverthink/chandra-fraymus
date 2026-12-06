@@ -5,6 +5,15 @@ import {
 } from './runtime.js';
 import { poolModels } from '../intelligence/model-pool.js';
 
+/** An approval decision from a request body: true, false, or null when it does not say clearly (then nothing runs). */
+export function approvalDecision(body) {
+  if (body && typeof body.approve === 'boolean') return body.approve;
+  const d = String(body?.decision ?? '').trim().toLowerCase();
+  if (['approve', 'approved', 'yes', 'allow'].includes(d)) return true;
+  if (['reject', 'rejected', 'deny', 'denied', 'no', 'decline', 'declined'].includes(d)) return false;
+  return null;
+}
+
 export function installFleetRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
 
@@ -55,7 +64,11 @@ export function installFleetRoutes(app) {
   }));
 
   app.post('/api/fleet/approvals/:id', route(async (req, res) => {
-    const result = await decideApproval(req.body?.userId || 'local', req.params.id, req.body?.approve !== false);
+    // fail closed: only an explicit yes runs the tool (it used to be `approve !== false`, so an empty body, a typo or
+    // {"decision":"reject"} approved — found 2026-12-05 when a "reject" executed an agent's email.send)
+    const approve = approvalDecision(req.body);
+    if (approve === null) return res.status(400).json({ error: 'say approve: true or approve: false (or decision: "approve" / "reject")' });
+    const result = await decideApproval(req.body?.userId || 'local', req.params.id, approve);
     res.json(result);
   }));
 

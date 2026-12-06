@@ -94,3 +94,16 @@ test('the real nodemailer builds the message with the shelf file attached (JSON 
   assert.ok(built.attachments[0].content.length > 1000, 'the file content is in the message');
   db.prepare("DELETE FROM email_drafts WHERE id = ?").run(d.id);
 });
+
+test('email.send asks a person only about a send that can happen; anything else is refused without an approval card', async () => {
+  const { createEmailTools, sendable } = await import('../server/email/routes.js');
+  const m = createMail({ env, dataDir, connectImap: fakeImap });
+  const d = m.saveDraft({ to: 'ana@example.org', subject: 'Real', body: 'x' });
+  assert.equal(sendable({ draftId: d.id, to: ['ana@example.org'], subject: 'Real' }, m), true);
+  assert.equal(sendable({ draftId: 'draft_12345', to: ['ana@example.org'], subject: 'Real' }, m), false, 'an invented draft id');
+  assert.equal(sendable({ draftId: d.id, to: ['other@example.org'], subject: 'Real' }, m), false, 'other recipients');
+  assert.equal(sendable({ draftId: d.id, to: ['ana@example.org'], subject: 'Changed' }, m), false, 'other subject');
+  const tool = createEmailTools().find(t => t.name === 'email.send');
+  assert.equal(tool.risk, 'approval'); assert.equal(typeof tool.approvalWhen, 'function');
+  db.prepare("DELETE FROM email_drafts WHERE id = ?").run(d.id);
+});

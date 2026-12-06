@@ -25,6 +25,16 @@ export function installEmailRoutes(app) {
   app.post('/api/email/drafts/:id/send', route(async (req, res) => res.json(await getMail().sendDraft(req.params.id))));
 }
 
+/** Would this email.send actually send something? (the draft exists, is unsent, recipients and subject match) */
+export function sendable(args, m = getMail()) {
+  const d = args?.draftId ? m.getDraft(String(args.draftId)) : null;
+  if (!d || d.status === 'sent') return false;
+  try {
+    const want = (Array.isArray(args.to) ? args.to : String(args.to || '').split(/[,;]/)).map(x => x.trim()).filter(Boolean).sort().join(',');
+    return want === [...d.to].sort().join(',') && String(args.subject || '').trim() === d.subject;
+  } catch { return false; }
+}
+
 const str = (max, description) => ({ type: 'string', maxLength: max, description });
 const list = description => ({ type: 'array', items: { type: 'string', maxLength: 200 }, maxItems: 20, description });
 
@@ -47,7 +57,11 @@ export function createEmailTools() {
     { name: 'email.drafts', group: 'email', risk: 'safe', description: 'List saved drafts (and ones already sent or that failed).',
       parameters: { type: 'object', properties: { status: { type: 'string', enum: ['draft', 'sent', 'error'] } }, additionalProperties: false },
       execute: async ({ args }) => ({ drafts: getMail().listDrafts({ status: args.status || null, limit: 30 }) }) },
-    { name: 'email.send', group: 'email', risk: 'approval', description: 'Send a saved draft. Asks a person first. Give the draft id and repeat its recipients and subject exactly — the approval shows them, and a mismatch is refused.',
+    { name: 'email.send', group: 'email', risk: 'approval',
+      // a person is asked only about a send that can happen: a draft that exists, is unsent and matches the repeated
+      // recipients and subject. Anything else goes straight to execute, which refuses and sends nothing — so no approval
+      // card ever names a draft that does not exist (an agent invented "draft_12345" before its draft was saved, 2026-12-05)
+      approvalWhen: args => sendable(args), description: 'Send a saved draft. Asks a person first. Give the draft id and repeat its recipients and subject exactly — the approval shows them, and a mismatch is refused.',
       parameters: { type: 'object', properties: { draftId: str(60, 'The draft id from email.draft'), to: list('The draft\'s recipients, exactly'), subject: str(300, 'The draft\'s subject, exactly') }, required: ['draftId', 'to', 'subject'], additionalProperties: false },
       execute: async ({ args }) => getMail().sendDraft(args.draftId, { expectTo: args.to, expectSubject: args.subject }) },
   ];
