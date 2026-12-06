@@ -14,7 +14,8 @@ import { join, basename } from 'node:path';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { DATA_DIR, PORT } from '../../config.js';
-import { figureBox } from '../take-render.js';
+import { figureTimeline, firstFullView, boxAgrees } from '../take-render.js';
+import { spawn } from 'node:child_process';
 import { refreshCityKit } from '../figures.js';
 import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, CAMERA_MOVE_NAMES, shelfFile, saveUpload, coverPng, measureMotion, shelveClip, MOTION_MIN, containPng, turntableVideo,
   probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm, followScore, greyFrames, FOLLOW, run as runCmd, planPieces, overlapDrift, crossfadeJoin } from './convert.js';
@@ -640,15 +641,39 @@ export function takeFolder(take) {
  * cut-out (U²-Net) is placed there, dimmed toward the night street's light. Falls back to the bare cast picture,
  * saying why, when any step cannot be done.
  */
-async function castSceneReference({ job, outDir, t, from, w, h, worker, control, castPath, site, spec }) {
-  const bare = async why => ({ bytes: await coverPng(readFileSync(castPath), w, h), how: 'the cast picture as it is', why });
-  let takeJson; try { takeJson = JSON.parse(readFileSync(join(t.dir, 'take.json'), 'utf8')); } catch { return bare('the take has no take.json'); }
+/**
+ * Where the city's character stands in a take, for the composed reference. With no start given, the film begins at
+ * the first moment the character is fully in view (firstFullView). The page's picture at that moment must agree with
+ * the take's own depth frame there (boxAgrees): a take rendered before walkers were timed by the take has them
+ * elsewhere. Returns {box, from, moved, why} — box null with why when it cannot be used.
+ */
+async function locateCast({ job, t, site, from, startGiven, seconds }) {
+  let takeJson; try { takeJson = JSON.parse(readFileSync(join(t.dir, 'take.json'), 'utf8')); } catch { return { box: null, from, why: 'the take has no take.json' }; }
   const slug = String(site || takeJson.site || '').replace(/^\/?sites\//, '').replace(/\/.*$/, '');
-  if (!slug) return bare('the take does not say which page it was filmed in (pass site)');
+  if (!slug) return { box: null, from, why: 'the take does not say which page it was filmed in (pass site)' };
   job.stage = 'finding where the character stands';
   try { refreshCityKit(slug); } catch (e) { console.error('[looks] city kit refresh:', e.message); }
-  let fb; try { fb = await figureBox({ url: `http://127.0.0.1:${PORT}/sites/${slug}/`, take: takeJson, t: from, aspect: takeJson.aspect || '16:9' }); } catch (e) { return bare(`could not open the page (${clip(e.message, 120)})`); }
-  if (!fb.box) return bare('no character in view at the first moment of the take');
+  const times = startGiven ? [from] : Array.from({ length: Math.max(1, Math.min(40, Math.floor((seconds - 0.5) / 0.25) + 1)) }, (_, i) => +(i * 0.25).toFixed(2));
+  let line; try { line = await figureTimeline({ url: `http://127.0.0.1:${PORT}/sites/${slug}/`, take: takeJson, times, aspect: takeJson.aspect || '16:9', thumb: true }); }
+  catch (e) { return { box: null, from, why: `could not open the page (${clip(e.message, 120)})` }; }
+  const pick = startGiven ? (line[0].box ? line[0] : null) : firstFullView(line);
+  if (!pick) return { box: null, from, why: startGiven ? `no character in view at ${from} s` : 'the character is never fully in view in this take' };
+  // the take's own depth frame at that moment, at the same small size
+  const takeThumb = await new Promise((res, rej) => {
+    const p = spawn('ffmpeg', ['-v', 'error', '-ss', String(pick.t), '-i', join(t.dir, 'depth.mp4'), '-frames:v', '1', '-vf', 'scale=160:90,format=gray', '-f', 'rawvideo', 'pipe:1']);
+    const parts = []; p.stdout.on('data', c => parts.push(c)); p.on('error', rej); p.on('close', code => code === 0 ? res(Buffer.concat(parts)) : rej(new Error(`ffmpeg ${code}`)));
+  }).catch(() => null);
+  if (takeThumb && takeThumb.length === 160 * 90) {
+    const agree = boxAgrees(pick.thumb, takeThumb, pick.box);
+    if (!agree.ok) return { box: null, from, why: `the take shows the character elsewhere than the page draws them now (difference ${agree.diff} in their box, limit ${agree.limit}): it was rendered before characters were timed by the take — render the take again` };
+  }
+  return { box: pick.box, from: pick.t, moved: !startGiven && pick.t !== from };
+}
+
+async function castSceneReference({ job, outDir, w, h, worker, control, castPath, located, spec }) {
+  const bare = async why => ({ bytes: await coverPng(readFileSync(castPath), w, h), how: 'the cast picture as it is', why });
+  if (!located?.box) return bare(located?.why || 'no character found in the take');
+  const fb = { box: located.box };
   // the first second of the shot, with no reference
   job.stage = `${worker.name}: a first second of the shot, to build the reference`;
   const ctl1 = join(outDir, 'control-ref.mp4');
@@ -679,7 +704,7 @@ async function castSceneReference({ job, outDir, t, from, w, h, worker, control,
   return { bytes, how: 'the cast member placed where their character stands, in a first pass of this shot', box: b };
 }
 
-export function startFromTake({ take, prompt, anchor = null, start = 0, seconds = 5, format = '16:9', steps, seed, look = null, series = null, cast = null, grade = true, sound = true, bed = null, hit = false, site = null, source = 'api' }) {
+export function startFromTake({ take, prompt, anchor = null, start = null, seconds = 5, format = '16:9', steps, seed, look = null, series = null, cast = null, grade = true, sound = true, bed = null, hit = false, site = null, source = 'api' }) {
   const S = requireSeries(series), C = requireCast(cast);
   // with a cast member and no picture given, the reference is composed: the cast member placed where their character
   // stands in a first, reference-free pass of this very shot ('cast'). The bare studio picture as reference turned the
@@ -696,10 +721,14 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
   if (anchorPath && isVideo(anchorPath)) throw Object.assign(new Error('anchor must be a picture'), { status: 400 });
   const [w, h] = MOTION_SIZES[format] || MOTION_SIZES['16:9'];
   const secs = Math.max(1, Math.min(FROM_TAKE_MAX_SECONDS, Number(seconds) || 5));
-  const from = Math.max(0, Number(start) || 0);
+  const startGiven = start != null && start !== '';
+  let from = Math.max(0, Number(start) || 0);
   const pieceSeed = Number.isInteger(seed) ? seed : Math.floor(Math.random() * 2 ** 31);   // one seed for every piece
   return enqueue('from-take', `${t.id} as a film: ${clip(what, 80)}`, async job => {
     const info = await probe(join(t.dir, 'depth.mp4'));
+    // with a cast member, find where (and, with no start given, when) the character stands first: the film may begin later
+    const located = anchorMode === 'cast' ? await locateCast({ job, t, site, from, startGiven, seconds: info.seconds }) : null;
+    if (located?.box) from = located.from;
     if (from >= info.seconds - 0.2) throw new Error(`start ${from} s is past the end of the take (${info.seconds.toFixed(2)} s)`);
     const total = Math.max(5, Math.round(Math.min(secs, info.seconds - from) * CONTROL_FPS));
     const plan = planPieces(total, { max: CONTROL_MAX_FRAMES, overlap: PIECE_OVERLAP });
@@ -715,7 +744,7 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
     if (anchorMode === 'file') refBytes = await coverPng(readFileSync(anchorPath), w, h);
     else if (anchorMode === 'cast') {
       const sp0 = withSeries(what + castPrompt(C), null, S);
-      castScene = await castSceneReference({ job, outDir, t, from, w, h, worker: picked.worker, control, castPath: shelfFile(castRef), site,
+      castScene = await castSceneReference({ job, outDir, w, h, worker: picked.worker, control, castPath: shelfFile(castRef), located,
         spec: { prompt: sp0.prompt, ...(sp0.negative ? { negative: `static, still image, blurry, low quality, distorted, morphing, melting, text, watermark, ${sp0.negative}` } : {}), width: w, height: h, seed: pieceSeed, ...(steps ? { steps: Number(steps) } : {}) } });
       refBytes = castScene.bytes;
     }
@@ -781,7 +810,7 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
     if (look) { job.stage = `finishing in ${LOOKS[look].label}`; styled = await convertVideo(join(DATA_DIR, 'video', made), { look, source: 'looks', note: `${LOOKS[look].label}: ${what}` }); }
     const styleMatch = S ? await matchPath(S, join(DATA_DIR, 'video', styled?.file || made)).catch(e => ({ error: e.message })) : null;
     return { file: styled?.file || made, film: made, styled: styled?.file || null, take: t.id, series: S?.id || null, styleMatch, sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, grade: graded ? { before: graded.before, after: graded.after, cube: basename(graded.cube) } : null, start: from, seconds: +(total / CONTROL_FPS).toFixed(2), frames: total, pieces: plan, joins: drifts, size: [w, h], seed: pieceSeed, steps: detail.steps,
-      anchor: anchorLabel, follow, movement: motion, lookNote, generateSeconds: +genSeconds.toFixed(1), workerSeconds: +workerSeconds.toFixed(1), paintedOn: picked.worker.name, folder: outDir };
+      anchor: anchorLabel, startMoved: located?.moved ? `the film starts at ${from} s, the first moment the character is fully in view` : null, follow, movement: motion, lookNote, generateSeconds: +genSeconds.toFixed(1), workerSeconds: +workerSeconds.toFixed(1), paintedOn: picked.worker.name, folder: outDir };
   });
 }
 

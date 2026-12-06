@@ -1282,7 +1282,9 @@
       if (!animFigs.length) return 0;
       var total = 0; animFigs.forEach(function (a) { total += a.ix.length; });
       if (animArr.length < total * 14) animArr = new Float32Array(total * 14);
-      var o = 0, sec = now / 1000;
+      // time since the page started, not the page's absolute clock: renderFrame draws moment t as t0 + t, so a take's
+      // moment puts every walker in the same place however long after loading it is drawn
+      var o = 0, sec = Math.max(0, now - t0) / 1000;
       animFigs.forEach(function (a) {
         var A = a.A, k = A.verts, F = A.frameCount, tt = sec * A.fps, i = Math.floor(tt) % F, j = (i + 1) % F, u = tt - Math.floor(tt), q = A.q;
         var bx = a.x, bz = a.z, head = a.face;

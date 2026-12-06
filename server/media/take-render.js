@@ -74,24 +74,68 @@ function encoder(file, fps) {
  * of the frame {x, y, w, h, feetY, cx} (null when no character is in view), and the frame size it was measured at.
  */
 export async function figureBox({ url, take, t = 0, aspect = '16:9' }) {
+  const [one] = await figureTimeline({ url, take, times: [t], aspect });
+  return one;
+}
+
+/** figureBox at several moments of a take on one page load: [{t, box, pixels, width, height}]. */
+export async function figureTimeline({ url, take, times = [0], aspect = '16:9', thumb = false }) {
   const [w, h] = ASPECTS[aspect] || ASPECTS['16:9'];
   return withBrowserPage(async page => {
     await page.setViewport({ width: w, height: h });
+    // the page may have just been rewritten (its kit refreshed): never let the shared browser answer from its cache,
+    // or the old kit ignores hideFigures, both pictures match and the character is "not in view" (seen live)
+    await page.setCacheEnabled(false);
     await page.goto(url, { waitUntil: 'load', timeout: 60_000 });
     await page.waitForFunction(() => window.__chandraCity && typeof window.__chandraCity.renderFrame === 'function', { timeout: 60_000 });
+    // characters arrive from figures.js: wait for them (a city with none answers after 8 s)
+    await page.waitForFunction(() => (window.__chandraCity.state().figures || []).length > 0, { timeout: 8_000 }).catch(() => {});
+    const kitOk = await page.evaluate(() => /figuresHidden/.test(document.documentElement.innerHTML));
+    if (!kitOk) throw new Error('the page carries a city kit without the hide-figures switch');
     await page.evaluate(() => window.__chandraCity.freeze(true));
-    return page.evaluate(async (tk, t) => {
-      const C = window.__chandraCity;
-      const grab = hide => new Promise(res => { const img = new Image(); img.onload = () => res(img); img.src = C.renderFrame({ take: tk, t, pass: 'depth', time: t, dt: 0, hideFigures: hide, type: 'image/png' }); });
-      const a = await grab(false), b = await grab(true);
+    return page.evaluate(async (tk, times, doThumb) => {
+      const out = [];
+      for (const t of times) out.push({ t, ...(await measure(t)) });
+      // thumb: the depth picture WITH the characters at 160x90 grey, to compare with a take rendered earlier
+      if (doThumb) for (const r of out) { const im = await grab(r.t, false); const c = document.createElement('canvas'); c.width = 160; c.height = 90; const x = c.getContext('2d'); x.drawImage(im, 0, 0, 160, 90); const d = x.getImageData(0, 0, 160, 90).data; const g = new Array(160 * 90); for (let i = 0; i < g.length; i++) g[i] = Math.round((d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3); r.thumb = g; }
+      return out;
+      function grab(t, hide) { const C = window.__chandraCity; return new Promise(res => { const img = new Image(); img.onload = () => res(img); img.src = C.renderFrame({ take: tk, t, pass: 'depth', time: t, dt: 0, hideFigures: hide, type: 'image/png' }); }); }
+      async function measure(t) {
+      const a = await grab(t, false), b = await grab(t, true);
       const W = a.width, H = a.height, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
       const g = cv.getContext('2d'); g.drawImage(a, 0, 0); const da = g.getImageData(0, 0, W, H).data; g.drawImage(b, 0, 0); const db = g.getImageData(0, 0, W, H).data;
       let x0 = W, y0 = H, x1 = -1, y1 = -1, n = 0;
       for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 4; if (Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]) > 24) { n++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } }
       if (n < 30) return { box: null, width: W, height: H };
       return { box: { x: x0 / W, y: y0 / H, w: (x1 - x0 + 1) / W, h: (y1 - y0 + 1) / H, feetY: (y1 + 1) / H, cx: (x0 + x1 + 1) / 2 / W }, pixels: n, width: W, height: H };
-    }, take, t);
+      }
+    }, take, times, thumb);
   });
+}
+
+/**
+ * The first moment a character is fully in view, from a figureTimeline: at least 80 % of their tallest height on screen
+ * and not cut off at the left or right edge. null when they never are.
+ */
+export function firstFullView(timeline) {
+  const seen = timeline.filter(r => r.box);
+  if (!seen.length) return null;
+  const tallest = Math.max(...seen.map(r => r.box.h));
+  return seen.find(r => r.box.h >= 0.8 * tallest && r.box.x > 0.01 && r.box.x + r.box.w < 0.99) || null;
+}
+
+/**
+ * Does a take rendered earlier show the character where the page draws them now? Mean grey difference inside the box
+ * between the page's depth picture (with characters, 160x90 grey) and the take's depth frame at the same moment.
+ * Walkers in takes rendered before 2026-12-05 stand wherever the page's load time put them, so this catches those.
+ */
+export function boxAgrees(pageThumb, takeThumb, box, limit = 12) {
+  const x0 = Math.max(0, Math.floor(box.x * 160)), x1 = Math.min(160, Math.ceil((box.x + box.w) * 160));
+  const y0 = Math.max(0, Math.floor(box.y * 90)), y1 = Math.min(90, Math.ceil((box.y + box.h) * 90));
+  let sum = 0, n = 0;
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { sum += Math.abs(pageThumb[y * 160 + x] - takeThumb[y * 160 + x]); n++; }
+  const diff = n ? sum / n : 255;
+  return { ok: diff <= limit, diff: +diff.toFixed(1), limit };
 }
 
 /**
