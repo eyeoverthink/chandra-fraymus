@@ -309,7 +309,9 @@ const httpError = (status, message) => Object.assign(new Error(message), { statu
 export function restartBuild(entityId, { redo = null, acceptFace = false, makers = {}, by = 'retry' } = {}) {
   const e = getEntity(entityId);
   if (!e) throw httpError(404, 'no such person');
-  if (!['named', 'building'].includes(e.status)) throw httpError(409, `${e.name} is ${e.status}; only people who are named or being built can be built again`);
+  // a ready person may be sent back for a redo of one step and what follows (Saoirse Doherty's body, 2026-12-06)
+  if (!(['named', 'building'].includes(e.status) || (e.status === 'ready' && redo != null)))
+    throw httpError(409, `${e.name} is ${e.status}; only people who are named or being built can be built again${e.status === 'ready' ? ' (a ready person can redo a step: give redo)' : ''}`);
   if (redo != null && !BUILD_STEPS.includes(redo)) throw httpError(400, `unknown step ${redo}; one of ${BUILD_STEPS.join(', ')}`);
   if (inFlight.has(entityId)) throw httpError(409, `${e.name} is already being built`);
   let accepted = null;
@@ -340,6 +342,7 @@ export function restartBuild(entityId, { redo = null, acceptFace = false, makers
         if (steps.includes('faces')) setCastFaces(castId, null);
       }
       logEntity(entityId, { action: 'build_redo', detail: { from: redo, cleared: steps } });
+      if (e.status === 'ready') setStatus(entityId, 'building');
     }
     if (accepted) logEntity(entityId, { component: 'look', action: 'face_accepted', detail: { with: accepted } });
     logEntity(entityId, { action: 'build_retry', detail: { redo, acceptFace: !!accepted, by } });

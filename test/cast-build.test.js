@@ -330,6 +330,15 @@ test('redo views re-runs views and every step after it; the chosen voice survive
   await buildPerson(id, { makers: m });
   await chooseVoice(id, 1, { base });
   assert.equal((await buildPerson(id, { makers: m })).status, 'ready');
+  // a ready person may be sent back to redo one step; without a redo it is refused (Saoirse Doherty's body, 2026-12-06)
+  assert.throws(() => restartBuild(id, { makers: makers() }), /ready.*give redo/);
+  {
+    const m3 = makers();
+    restartBuild(id, { redo: 'avatar', makers: m3 });
+    assert.equal(getEntity(id).status, 'building');
+    assert.equal(await settle(id), 'build_ready');
+    assert.equal(m3.calls.views, undefined, 'pictures kept'); assert.equal(m3.calls.avatar, 1, 'body made again');
+  }
   setStatus(id, 'building');   // as a person whose look Vaughn wants painted again
   const voice = getComponent(id, 'voice');
   const castId = getComponent(id, 'look').cast;
