@@ -814,6 +814,24 @@ async function runJob(id, opts) {
  * Accept a typed request. Returns at once; the work happens in the queue.
  * @returns {{ accepted: boolean, id?, status?, plan, summary, reason?, message? }}
  */
+/**
+ * A look studio.create does not draw but another tool makes: the tool to call instead, in words an agent can act on.
+ * null when nothing else makes it (then the refusal is the answer).
+ */
+export function betterToolFor(style, request = '') {
+  const s = String(style || '').toLowerCase(), r = String(request || '').toLowerCase();
+  if (s === '3d') {
+    if (/\b(world|city|town|place|map|landscape|island|terrain|street|open[\s-]world|walk)/.test(r)) return 'call world.create with the request — it builds a walkable 3-D world or city page';
+    return 'call looks.avatar for a 3-D character or object (a model you can turn), or world.create for a walkable 3-D place';
+  }
+  if (s === 'song') return 'call music.create with the request — it writes and sings a song on the local music model';
+  if (s === 'music video') return 'call music.create for the song first, then make the film from it';
+  if (s === 'photoreal') return 'call looks.short_film (a realistic film from storyboard stills) or looks.generate (one realistic picture)';
+  if (s === 'anime') return 'call looks.generate with the request — it paints anime pictures with the anime recipes; looks.short_film makes a film from such stills';
+  if (s === 'talking avatar') return 'call looks.avatar for the character, then looks.motion to bring it to life';
+  return null;
+}
+
 export async function createFromRequest({ request, kind, style, seconds, format, palette, voice, backdrops, image, scenes, cast, title, episode = null, facts = null, series = null, citations = true, source = 'api', agentId = null } = {}) {
   const text = clip(request, 1500).replace(/\s+/g, ' ').trim();
   if (text.length < 3) throw Object.assign(new Error('request is required: say what to make'), { status: 400 });
@@ -903,6 +921,11 @@ export function createMakeTools() {
         try {
           // a film a person asked for (home screen, chat) is theirs: not counted against the agents' own daily cap
           const r = await createFromRequest({ request: args.request, kind: args.kind, style: args.style, seconds: args.seconds, image: args.image, series: args.series, source: requesterOf() === 'person' ? 'person' : 'agent', agentId: ctx?.agent?.id || ctx?.agentId || null });
+          // A look this tool does not draw, but another tool makes: return a correctable error, NOT an owned reply, so the
+          // agent can call the right tool. Measured 2026-12-06: a pasted paper about "an interactive 3D open world" made the
+          // agent call studio.create, whose owned refusal ("3D is not wired") ended the run — world.create builds exactly that.
+          const instead = r.reason === 'style_not_wired' ? betterToolFor(r.plan?.blocked?.style || args.style, args.request) : null;
+          if (!r.accepted && instead) return { accepted: false, reason: r.reason, message: r.message, useInstead: instead, next: `Do not tell the person this is impossible: ${instead}` };
           if (!r.accepted) return { accepted: false, reason: r.reason, message: r.message, replyToUser: `I did not start anything. ${r.message}` };
           const what = r.plan.kind === 'page' ? 'a web page' : r.plan.kind === 'still' ? (r.plan.style === 'comic' ? 'comic pages' : `a ${r.plan.style} still`) : r.plan.kind === 'video' ? `a ${r.plan.style} film` : `something in the ${r.plan.style} look`;
           const where = r.plan.kind === 'page' ? 'under Sites' : r.plan.kind === 'still' ? 'under Images' : 'under Video';

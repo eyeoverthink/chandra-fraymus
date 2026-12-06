@@ -57,6 +57,22 @@ function throwIfAborted(signal) {
   }
 }
 
+// A long message that only pastes material (an article, a paper's abstract) asks nothing. Left alone, the agent invents a
+// task from it — a pasted paper about 3-D worlds became a refused film request. Such a message gets a note: say what it
+// is and how it relates to Chandra, ask what is wanted, make nothing.
+export const PASTE_MIN_CHARS = 600;
+const W = (s) => `(?<![a-z])(?:${s})(?![a-z])`;
+const REQUEST_CUE = new RegExp(["(can|could|would|will) you", "please", "i (want|need|would like)", "help me", "make|build|create|summari[sz]e|explain|analy[sz]e|tell me|implement", "what do you think", "thoughts", "how (do|does|can|would|should)"].map(W).join("|"), "i");
+export function framePastedMaterial(text) {
+  const t = String(text || '');
+  if (t.length < PASTE_MIN_CHARS) return t;
+  const ends = t.slice(0, 160) + " … " + t.slice(-160);
+  if (REQUEST_CUE.test(ends)) return t;
+  return `${t}
+
+[Note from the home screen: this message is pasted material with no request in it. Read it, say in a few sentences what it is and how it relates to Chandra (what already exists here and what does not), then ask what the person wants done with it. Do not start making, building or running anything.]`;
+}
+
 export function createCommandService({ db, registry, graph, recipes, voice, broadcast, fleet = null, attachments = null }) {
   const controllers = new Map();
 
@@ -379,7 +395,7 @@ ${attachments.describe(files)}`, signal, sources, agentModel, pins);
       // The brain: anything that is not an instant lookup goes to a tool-holding fleet agent. Its real
       // tool calls are mirrored into this session, and approval-labelled tools pause for a person.
       if (fleet && mode !== 'quick' && (mode === 'agent' || ['chat', 'risky', 'propose_skill'].includes(intent.type))) {
-        await runAgent(turnId, sessionId, text, signal, sources, agentModel);
+        await runAgent(turnId, sessionId, framePastedMaterial(text), signal, sources, agentModel);
         return;
       }
       // Status and AGI questions are answered by the agent in its own words, with the measuring tool pinned into its
