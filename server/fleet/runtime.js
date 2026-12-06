@@ -32,6 +32,12 @@ import { originStore, currentOrigin } from '../intelligence/card-ledger.js';
 const MAX_STEPS = 8;
 const MAX_HISTORY = 40;
 const MAX_DEPTH = 2;
+// Delegation is bounded in width as well as depth. Measured 2026-12-05: one home question fanned out into ~30 runs in
+// ten minutes (each child delegating again, the same task re-sent after an empty answer), every one queueing on the
+// one model slot. A top-level run and all its descendants may start at most this many delegated runs.
+const MAX_DELEGATIONS_PER_ROOT = Math.max(1, parseInt(process.env.FLEET_MAX_DELEGATIONS, 10) || 4);
+const delegationRoot = new Map();          // delegated runId → top-level runId
+const delegationsByRoot = new Map();       // top-level runId → { count, tasks: Set('agent|task') }
 const now = () => Date.now();
 
 let manifests = null;
@@ -645,6 +651,8 @@ async function driveRun(runId, depth = 0) {
 
   let narrationNudges = 0, loadNudged = false;
   for (let step = run.steps || 0; step < MAX_STEPS; step++) {
+    // a run cancelled from outside (cancelRun, or a parent that gave up on its delegate) stops at its next step
+    if (step > (run.steps || 0) && db.prepare('SELECT status FROM runs WHERE id = ?').get(runId)?.status !== 'running') return;
     // Harness Law 3: Budget bands — fire warnings at 60/75/85%
     const { firedNow, inReserve, newFired } = budgetBands(step + 1, MAX_STEPS, envelope.budget.fired);
     envelope.budget.fired = newFired;
@@ -756,7 +764,7 @@ async function driveRun(runId, depth = 0) {
         step, agent, inReserve,
         delegate: async (agentId, task) => {
           if (depth >= MAX_DEPTH) throw new Error('Delegation depth limit reached');
-          return await delegateRun(userId, agentId, task, depth + 1);
+          return await delegateRun(userId, agentId, task, depth + 1, runId);
         },
       };
 
@@ -837,6 +845,19 @@ async function driveRun(runId, depth = 0) {
     }
   }
 
+  // Out of steps with every step spent on tool calls: the run would end with no reply at all (a delegating parent then
+  // reads "[No response from agent]" — seen on every child of the 2026-12-05 storm). One last call with no tools offered
+  // asks for the answer from what the run found.
+  if (db.prepare('SELECT status FROM runs WHERE id = ?').get(runId)?.status === 'running') {
+    const last = db.prepare("SELECT content FROM messages WHERE run_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1").get(runId);
+    if (!String(last?.content || '').trim()) {
+      addMsg(run.thread_id, runId, { role: 'system', content: '[HARNESS] You have used all your steps. Write your answer now, in plain words, from what the tool results above show. Say plainly what you could not do. No more tool calls.' });
+      try {
+        const fin = await chat([{ role: 'system', content: await systemPrompt(agent, userId, '') }, ...getHistory(run.thread_id)], [], runModel, { runId, agentId: agent.id });
+        if (String(fin.content || '').trim()) addMsg(run.thread_id, runId, { role: 'assistant', content: fin.content });
+      } catch (e) { console.error(`[fleet] final answer for ${runId}:`, e.message); }
+    }
+  }
   setRun(runId, { status: 'done' });
   try { replayRecord(agent.id, 'max_steps_reached', agent.model, envelope.steps, 0.3, MAX_STEPS); } catch (_) {}
   if (depth === 0) try { recordOutcome({ success: true, summary: `${agent.id} hit max steps (${MAX_STEPS})` }); } catch (_) {}
@@ -921,7 +942,41 @@ export function getQueueStatus() {
   return { queued: runQueue.length, processing: queueProcessing };
 }
 
-async function delegateRun(userId, agentId, task, depth) {
+/**
+ * Stop a fleet run: status `cancelled` (it stops at its next step) and any approval it is waiting on withdrawn, so no
+ * card is left asking a person to approve work nobody will read. Returns false when the run had already ended.
+ */
+export function cancelRun(runId, reason = 'cancelled') {
+  const run = db.prepare('SELECT status FROM runs WHERE id = ?').get(runId);
+  if (!run || TERMINAL.has(run.status)) return false;
+  db.prepare("UPDATE approvals SET status = 'cancelled', decided_at = ? WHERE run_id = ? AND status = 'pending'").run(now(), runId);
+  setRun(runId, { status: 'cancelled', error: String(reason).slice(0, 300) });
+  broadcastFn('fleet', { type: 'done', runId, status: 'cancelled', error: reason });
+  return true;
+}
+
+/** The width rule for delegation, exported for tests: may `parentRunId` start a delegate for (agentId, task)? */
+export function delegationAllowed(parentRunId, agentId, task) {
+  const root = delegationRoot.get(parentRunId) || parentRunId;
+  const used = delegationsByRoot.get(root) || { count: 0, tasks: new Set() };
+  const key = `${agentId}|${String(task).trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 300)}`;
+  if (used.tasks.has(key)) return { ok: false, root, reason: `${agentId} was already given this task in this conversation; do not send it again. Use what it answered, or do the work yourself.` };
+  if (used.count >= MAX_DELEGATIONS_PER_ROOT) return { ok: false, root, reason: `this conversation has already delegated ${used.count} times (limit ${MAX_DELEGATIONS_PER_ROOT}); answer with what you have.` };
+  return { ok: true, root, key, used };
+}
+
+/** Count a delegation that delegationAllowed let through (the tally the width rule reads). */
+export function recordDelegation(allowed) {
+  allowed.used.count++; allowed.used.tasks.add(allowed.key);
+  delegationsByRoot.set(allowed.root, allowed.used);
+  while (delegationsByRoot.size > 500) delegationsByRoot.delete(delegationsByRoot.keys().next().value);
+}
+
+async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
+  const allowed = delegationAllowed(parentRunId, agentId, task);
+  if (!allowed.ok) return `[Not delegated: ${allowed.reason}]`;
+  if (!getManifest(agentId)) return `[Not delegated: there is no agent called ${agentId}. List agents with fleet tools, or do the work yourself.]`;
+  recordDelegation(allowed);
   const tid = randomUUID();
   db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
     .run(tid, userId, agentId, `Delegated: ${task.slice(0, 80)}`, now(), now());
@@ -932,10 +987,34 @@ async function delegateRun(userId, agentId, task, depth) {
   db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(runId, tid, userId, 'running', `${agentId}:${agent?.model || 'default'}`, now(), now());
 
-  await drive(runId, depth);
+  delegationRoot.set(runId, allowed.root);
+  while (delegationRoot.size > 2000) delegationRoot.delete(delegationRoot.keys().next().value);
 
-  const lastMsg = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1").get(tid);
-  return lastMsg?.content || '[No response from agent]';
+  // the child gets a little less time than the tool call that waits for it, and is stopped — not abandoned — when it runs
+  // out: an abandoned child kept running (and delegating) after its parent had moved on
+  const limit = Math.max(30_000, TOOL_TIMEOUT_MS - 20_000);
+  let timer;
+  const outOfTime = await Promise.race([
+    drive(runId, depth).then(() => false),
+    new Promise(res => { timer = setTimeout(() => res(true), limit); timer.unref?.(); }),
+  ]).finally(() => clearTimeout(timer));
+  if (outOfTime) {
+    cancelRun(runId, `delegated by another agent and stopped after ${Math.round(limit / 1000)} s`);
+    return `[${agentId} did not finish within ${Math.round(limit / 1000)} s and was stopped. Do not send the task again; answer with what you have.]`;
+  }
+
+  // A delegated run that stops for a person's approval cannot finish inside this tool call: before this, the parent read
+  // the child's empty step at once ("[No response from agent]") while the approval card stayed up, and approving it
+  // restarted a child nobody was waiting for. Stop it and say what it needed.
+  const status = db.prepare('SELECT status FROM runs WHERE id = ?').get(runId)?.status;
+  if (status === 'awaiting_approval') {
+    const pending = db.prepare("SELECT tool FROM approvals WHERE run_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 1").get(runId);
+    cancelRun(runId, `delegated run stopped: it needed approval for ${pending?.tool || 'a tool'}`);
+    return `[${agentId} stopped: it wanted to use ${pending?.tool || 'a tool'}, which needs a person's approval, and a delegated task cannot wait for one. If that step is really needed, call the tool yourself so the person sees the request.]`;
+  }
+
+  const lastMsg = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
+  return lastMsg?.content || `[${agentId} finished without writing an answer]`;
 }
 
 export async function runAgentAndWait(userId, agentId, message, threadId, timeoutMs = 120_000) {

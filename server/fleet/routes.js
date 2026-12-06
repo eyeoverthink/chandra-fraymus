@@ -1,5 +1,5 @@
 import {
-  startRun, decideApproval, listAgents, getAgent,
+  startRun, decideApproval, cancelRun, listAgents, getAgent,
   saveAgentManifest, resetAgentManifest, listThreads, getThread,
   getQueueStatus, reloadManifests, fleetToolNames, modelPoolStatus, searchSharedTools, listSharedTools, lastModelCall,
 } from './runtime.js';
@@ -61,6 +61,12 @@ export function installFleetRoutes(app) {
     // model (optional): run this agent on a named model; the pool sends each call to a machine that has it
     const result = startRun(req.body.userId || 'local', agentId, message, threadId, { model, interactive: req.body.interactive === true });
     res.status(201).json(result);
+  }));
+
+  // stop a run (it ends at its next step) and withdraw any approval it is waiting on
+  app.post('/api/fleet/runs/:id/cancel', route(async (req, res) => {
+    const stopped = cancelRun(req.params.id, String(req.body?.reason || 'cancelled by a person').slice(0, 200));
+    res.json({ runId: req.params.id, stopped, note: stopped ? 'stops at its next step' : 'the run had already ended (or does not exist)' });
   }));
 
   app.post('/api/fleet/approvals/:id', route(async (req, res) => {
