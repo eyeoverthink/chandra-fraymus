@@ -27,6 +27,7 @@ import LeaderboardPanel from '../panels/LeaderboardPanel.jsx';
 import CollabPanel from '../panels/CollabPanel.jsx';
 import CreationStudio from '../panels/CreationStudio.jsx';
 import EmailPanel from '../panels/EmailPanel.jsx';
+import CastPanel from '../panels/CastPanel.jsx';
 import SocialPanel from '../panels/SocialPanel.jsx';
 import DistributionPanel from '../panels/DistributionPanel.jsx';
 import AnalyticsPanel from '../panels/AnalyticsPanel.jsx';
@@ -91,6 +92,7 @@ const PANELS = {
   collab: { component: CollabPanel, label: 'Agent Collaboration' },
   creation: { component: CreationStudio, label: 'Creation Studio' },
   email: { component: EmailPanel, label: 'Email' },
+  cast: { component: CastPanel, label: 'The Cast' },
   social: { component: SocialPanel, label: 'Social' },
   distribution: { component: DistributionPanel, label: 'Social Distribution' },
   analytics: { component: AnalyticsPanel, label: 'Analytics Feedback' },

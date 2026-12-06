@@ -40,6 +40,7 @@ import { installTakeRoutes } from './media/take-render.js';
 import { installFigureRoutes } from './media/figures.js';
 import { installEmailRoutes } from './email/routes.js';
 import { installSocialRoutes } from './browser/social-routes.js';
+import { installCastRoutes } from './cast/routes.js';
 import { installTakeFilmRoutes } from './media/take-film.js';
 import { installCitationRoutes } from './media/citation-shot.js';
 import { installGameRoutes } from './media/game-builder.js';
@@ -528,6 +529,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installCitationRoutes(app);     // citation shots: a source page with the supporting sentence highlighted (citation-shot.js)
   installTakeFilmRoutes(app);     // a take attached as .json → rendered passes → a film (take-film.js); before takes/worlds routes
   installSocialRoutes(app);       // the social browser: a visible window with its own saved profile (server/browser/social.js)
+  installCastRoutes(app);         // the Cast: agents as people (server/cast/)
   installEmailRoutes(app);        // email: read/search over IMAP, local drafts, send over SMTP (an app password)
   installFigureRoutes(app);       // characters placed in city pages (figures.js); before worlds: /api/worlds/:id would swallow /api/worlds/place-character
   installTakeRoutes(app);          // camera takes in a city: replayed as colour, clay and depth reference videos (take-render.js); before worlds: /api/worlds/:id would swallow /api/worlds/takes

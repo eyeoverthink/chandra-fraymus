@@ -165,3 +165,12 @@ export function installChannelRoutes(app) {
 }
 
 function decode(s) { return String(s).replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>'); }
+
+/** Agent tool: the YouTube channels being watched and the videos that stood out on each. */
+export function createChannelReportTools() {
+  return [{ name: 'youtube.channels_report', group: 'youtube', risk: 'safe',
+    description: 'Which YouTube channels are being watched and which of their videos are doing unusually well (outliers, standout videos, what is trending on those channels).',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    execute: async () => ({ channels: listChannels().map(c => ({ id: c.id, handle: c.handle, title: c.title, subscribers: c.subscribers, medianViews: c.median_views, checkedAt: c.checked_at, error: c.last_error,
+      standouts: db.prepare(`SELECT video_id AS videoId, title, view_count AS views, outlier_ratio AS ratio, outlier_tier AS tier FROM outlier_board WHERE user_id = 'local' AND channel_id = ? ORDER BY outlier_ratio DESC LIMIT 5`).all(c.id) })) }) }];
+}

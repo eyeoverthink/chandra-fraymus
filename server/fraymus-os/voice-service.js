@@ -11,9 +11,9 @@ import { promisify } from 'node:util';
 import { DATA_DIR } from '../config.js';
 import { classifyUrl } from './registry.js';
 import { isAbort } from './http-error.js';
+import { allowedVoices } from '../media/voices.js';
 
 const execFileAsync = promisify(execFile);
-const ALLOWED_VOICES = new Set(['vaughn-one', 'overlord']);
 
 async function defaultPiperAvailable() {
   try {
@@ -36,8 +36,8 @@ export function createVoiceService(options = {}) {
 
   function resolveVoice(requested) {
     const voice = requested || configuredVoice;
-    if (!ALLOWED_VOICES.has(voice)) {
-      const error = new Error('Voice must be vaughn-one or overlord. F.R.A.Y.M.U.S. will not substitute another voice and call it the owner voice.');
+    if (!allowedVoices().has(voice)) {
+      const error = new Error(`Voice must be one of: ${[...allowedVoices()].join(', ')}. F.R.A.Y.M.U.S. will not substitute another voice and call it the owner voice.`);
       error.status = 400;
       throw error;
     }
@@ -220,9 +220,9 @@ export function createVoiceService(options = {}) {
       voiceStudio: studio.url
         ? { configured: true, url: studio.url, host: studio.host, routeClass: studio.routeClass }
         : { configured: false, url: null, routeClass: 'unconfigured' },
-      voiceId: ALLOWED_VOICES.has(configuredVoice) ? configuredVoice : null,
+      voiceId: allowedVoices().has(configuredVoice) ? configuredVoice : null,
       piper: { available, offline: true, checked: true },
-      allowedVoices: [...ALLOWED_VOICES],
+      allowedVoices: [...allowedVoices()],
     };
   }
 

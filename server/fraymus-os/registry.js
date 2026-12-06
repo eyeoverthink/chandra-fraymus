@@ -5,6 +5,7 @@
 
 import os from 'node:os';
 import { OLLAMA_URL } from '../config.js';
+import { allowedVoices } from '../media/voices.js';
 
 const REASONING_NAMES = ['fraynix-gpt'];
 const FAST_NAMES = ['fraynix-dna'];
@@ -288,7 +289,7 @@ export function createRegistry(options = {}) {
         fastInstalled: !!nameMatches(installed.map(model => model.name), FAST_NAMES),
       },
       voice: {
-        voiceId: ['vaughn-one', 'overlord'].includes(voiceId) ? voiceId : null,
+        voiceId: allowedVoices().has(voiceId) ? voiceId : null,
         voiceStudio: voice.url ? { ...voice, configured: true } : { configured: false, url: null, host: null, routeClass: 'unconfigured' },
       },
       host: sampleHost(),

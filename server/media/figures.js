@@ -12,6 +12,7 @@ import { SITES_DIR } from './page-builder.js';
 import { parseGlb } from './looks/mesh3d.js';
 import { simplify, bounds } from './looks/model-prep.js';
 import { shelfFile } from './looks/convert.js';
+import { getEntity as getCastPerson } from '../cast/store.js';
 import { mediaMetaFor } from './media-meta.js';
 import { parseGlb as parseRigged, posed } from '../../client/src/fraymus/glb.js';
 import { blockers, freeSpot, citySpecFromPage, walkStart, defaultSpot, facing, COMPASS, angleDiff } from './placement.js';
@@ -100,7 +101,15 @@ export function withCurrentKit(html, kit) {
 }
 
 /** Place (or replace) a character from the shelf in a city page. */
-export function placeCharacter({ site, model, name = null, about = null, height = 1.7, at = null, clip = null, walkM = 6 }) {
+export function placeCharacter({ site, model = null, person = null, name = null, about = null, height = 1.7, at = null, clip = null, walkM = 6 }) {
+  if (person) {
+    const e = getCastPerson(String(person));
+    if (!e) throw Object.assign(new Error(`no person "${person}"`), { status: 404 });
+    if (e.status !== 'ready') throw Object.assign(new Error(`${e.name} is not ready to be placed (status ${e.status})`), { status: 409 });
+    model = e.components?.body?.rig?.rigged || e.components?.body?.model_prep?.clean || null;
+    if (!model) throw Object.assign(new Error(`${e.name} has no body model yet (status ${e.status})`), { status: 409 });
+    name = name || e.name;
+  }
   const slug = SLUG_OF(site);
   if (!SLUG.test(slug)) throw Object.assign(new Error('give the city page (its /sites/<name> address)'), { status: 400 });
   const dir = join(SITES_DIR, slug), page = join(dir, 'index.html');

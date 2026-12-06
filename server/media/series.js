@@ -14,7 +14,7 @@
  * styleMatch() measures each result against the series (palette distance in Lab, key, saturation, warmth), so a drift
  * shows up as a number on the result instead of only by eye.
  */
-import { readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, copyFileSync } from 'node:fs';
 import { bleedGuard } from './looks/turnaround.js';
 import { extname, basename, dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -24,6 +24,7 @@ import { withOllama } from '../intelligence/ollama-scheduler.js';
 import { shelfFile } from './looks/convert.js';
 import { image as rgbImage, kmeansPalette } from './looks/filters.js';
 import { cleanSubject } from './looks/recipes.js';
+import { getEntity as getCastPerson } from '../cast/store.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
 const VISION_MODEL = process.env.SERIES_VISION_MODEL || 'qwen3-vl:4b';
@@ -121,7 +122,9 @@ export function styleBlock({ measured, described = null, notes = '', exclusions 
 // was made from scored 0.97; the block-city film from the same take, visibly another look, 0.59; one that starts blocky
 // and turns realistic 0.62. One series is a start, not a calibration: move it when more films say so.
 export const MATCH_MIN = 0.7;
+export const NO_MEASURE = 'series has no measured style';
 export function styleMatch(picture, series) {
+  if (!series?.palette || !picture?.palette) return { ok: false, score: null, note: NO_MEASURE };
   const sp = series.palette.map(c => toLab(c.rgb));
   let pd = 0, ws = 0;
   for (const c of picture.palette) { const l = toLab(c.rgb); pd += c.share * Math.min(...sp.map(s => dE(l, s))); ws += c.share; }
@@ -209,6 +212,19 @@ export async function createSeries({ name, about = '', refs = [], notes = '', ex
     .run(id, nm, String(about).slice(0, 600), JSON.stringify(files), JSON.stringify(measured), described ? JSON.stringify(described) : null, note, block.style, block.finish, block.exclusions, String(notes).slice(0, 600), look, t, t);
   return getSeries(id);
 }
+/**
+ * The neutral `cast` series Chandra's people are made in: no references, no style, no vision call; the photoreal recipe
+ * is its look. Written directly in the shape createSeries stores, once.
+ */
+export const CAST_SERIES_ID = 'cast';
+export function ensureCastSeries() {
+  const have = getSeries(CAST_SERIES_ID);
+  if (have) return have;
+  const t = Date.now();
+  db.prepare(`INSERT OR IGNORE INTO series (id, name, about, refs, measured, described, describe_note, style, finish, exclusions, notes, look, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(CAST_SERIES_ID, 'Cast', "Chandra's people: a neutral series with no style of its own", '[]', null, null, 'no references: a neutral series, nothing to describe', '', '', '', '', 'photoreal', t, t);
+  return getSeries(CAST_SERIES_ID);
+}
 /** Change notes, exclusions, look, name, or the references (then the style is derived again). */
 export async function updateSeries(id, patch = {}) {
   const s = getSeries(id);
@@ -224,11 +240,16 @@ export async function updateSeries(id, patch = {}) {
       block.style, block.finish, patch.exclusions != null ? block.exclusions : s.exclusions, notes, patch.look !== undefined ? patch.look : s.look, Date.now(), s.id);
   return getSeries(s.id);
 }
-export function deleteSeries(id) { return { deleted: db.prepare(`DELETE FROM series WHERE id = ?`).run(String(id)).changes > 0 }; }
+export function deleteSeries(id) {
+  // 'cast' holds the Cast's people (server/cast/); deleting it would orphan every person's look
+  if (String(id) === 'cast') throw Object.assign(new Error("the 'cast' series belongs to the Cast and cannot be deleted"), { status: 409 });
+  return { deleted: db.prepare(`DELETE FROM series WHERE id = ?`).run(String(id)).changes > 0 };
+}
 
 /** What a maker pastes: the prompt with STYLE and FINISH after it, and the negative with EXCLUSIONS. */
 export function withSeries(prompt, negative, series) {
-  if (!series) return { prompt, negative };
+  // a series with no style of its own (the neutral `cast` series) adds nothing to a prompt
+  if (!series || (!series.style && !series.finish && !series.exclusions)) return { prompt, negative };
   return { prompt: `${prompt}. STYLE: ${series.style}. FINISH: ${series.finish}.`, negative: [negative, series.exclusions].filter(Boolean).join(', ') };
 }
 /** A series by id for a maker, or a 404 that names the ones there are. */
@@ -254,8 +275,10 @@ export async function sceneMatch(pathA, pathB) {
   return ab.score <= ba.score ? ab : ba;
 }
 export async function matchPath(series, path) {
+  if (!series?.measured) return { ok: false, score: null, note: NO_MEASURE };
   const frames = await framesOf(path);
   const m = mergeMeasures(await Promise.all(frames.map(measureBuffer)));
+  if (!series?.measured) return { ok: false, score: null, note: NO_MEASURE };
   return styleMatch(m, series.measured);
 }
 
@@ -279,7 +302,8 @@ export function gradeCube(from, to, { size = 33, strength = 0.8, title = 'Chandr
 const run = (args, cwd) => { const r = spawnSync('ffmpeg', args, { cwd, encoding: 'utf8', maxBuffer: 1 << 24 }); if (r.status !== 0) throw new Error(`ffmpeg: ${(r.stderr || '').trim().slice(-300)}`); };
 /** The series' Lab target; series made before grades carry none, so it is measured from their references once. */
 export async function seriesLab(series) {
-  if (series.measured?.lab) return series.measured.lab;
+  if (!series.measured) return null;
+  if (series.measured.lab) return series.measured.lab;
   const ms = [];
   for (const f of series.refs) for (const b of await framesOf(shelfFile(f))) ms.push(await measureBuffer(b));
   const merged = mergeMeasures(ms);
@@ -292,6 +316,11 @@ export async function seriesLab(series) {
  * Returns { out, cube, before, after } where before/after are styleMatch() against the series.
  */
 export async function gradeToSeries(inPath, series, outPath, { strength = 0.8 } = {}) {
+  if (!series?.measured) {   // a neutral series (the cast's) has no look to grade toward: the input passes through unchanged
+    copyFileSync(inPath, outPath);
+    const none = { ok: false, score: null, note: NO_MEASURE };
+    return { out: outPath, cube: '', before: none, after: none, strength, skipped: true, note: NO_MEASURE };
+  }
   const target = await seriesLab(series);
   const frames = await framesOf(inPath), ms = await Promise.all(frames.map(measureBuffer)), src = mergeMeasures(ms);
   const dir = dirname(outPath), cube = join(dir, `${basename(outPath).replace(/\.[^.]+$/, '')}.cube`);
@@ -335,7 +364,9 @@ export function installSeriesRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
   app.get('/api/series', route((req, res) => res.json({ series: listSeries(), visionModel: VISION_MODEL, matchMin: MATCH_MIN })));
   app.get('/api/cast/questions', route((req, res) => res.json({ kinds: CAST_KINDS, questions: QUESTIONS })));
-  app.get('/api/cast/:id', route((req, res) => { const c = getCast(req.params.id); return c ? res.json(c) : res.status(404).json({ error: 'no such cast entry' }); }));
+  // not a series cast entry: fall through, so the Cast's own routes (server/cast/routes.js: /api/cast/merges, /api/cast/builder,
+  // /api/cast/<person id>) are reached — this route is installed first and used to answer 404 for all of them
+  app.get('/api/cast/:id', (req, res, next) => { try { const c = getCast(req.params.id); return c ? res.json(c) : next(); } catch (e) { return next(e); } });
   app.delete('/api/cast/:id', route((req, res) => res.json(deleteCast(req.params.id))));
   app.get('/api/series/:id/cast', route((req, res) => { requireSeries(req.params.id); res.json({ cast: listCast(req.params.id) }); }));
   app.post('/api/series/:id/cast', route((req, res) => res.status(201).json(createCast({ ...(req.body || {}), series: req.params.id }))));
@@ -444,10 +475,21 @@ export const castTrigger = c => (c?.lora?.token ? `${c.lora.token} ${String(c.an
 /** The LoRA a still loads for these cast entries: the first one that has one (SDXL stills load one LoRA). */
 export const castLoraFields = cast => { const c = (cast || []).find(x => x.lora?.name); return c ? { lora: c.lora.name, lora_strength: c.lora.strength ?? 0.9 } : {}; };
 export function deleteCast(id) { return { deleted: db.prepare(`DELETE FROM series_cast WHERE id = ?`).run(String(id)).changes > 0 }; }
-/** Cast entries for a maker: one or several ids, each must exist. */
+/** The cast entry id for an id: a `person--…` id (a person of the Cast) resolves to the cast entry of their look; anything else is itself. */
+export function castIdFor(idOrPerson) {
+  const id = String(idOrPerson);
+  if (!id.startsWith('person--')) return id;
+  const e = getCastPerson(id);
+  if (!e) throw Object.assign(new Error(`no person "${id}"`), { status: 404 });
+  // any person status with a look is accepted for films on purpose: a film needs the look, not a finished person
+  const cast = e.components?.look?.cast;
+  if (!cast) throw Object.assign(new Error(`${e.name} has no look yet (status ${e.status})`), { status: 409 });
+  return cast;
+}
+/** Cast entries for a maker: one or several ids (cast entries or people), each must exist. */
 export function requireCast(ids) {
   const list = (Array.isArray(ids) ? ids : ids ? [ids] : []).map(String).slice(0, 4);
-  return list.map(id => { const c = getCast(id); if (!c) throw Object.assign(new Error(`no cast entry "${id}"`), { status: 404 }); return c; });
+  return list.map(id => { const c = getCast(castIdFor(id)); if (!c) throw Object.assign(new Error(`no cast entry "${id}"`), { status: 404 }); return c; });
 }
 /** The cast part of a prompt: every entry's description, word for word. */
 export const castPrompt = (cast, { weights = false } = {}) => (cast.length ? ` CAST: ${cast.map(c => { const d = c.lora?.token ? `${castTrigger(c)}, ${c.description}` : c.description; const g = weights ? bleedGuard(c.description) : null; return g?.emphasis.length ? `${d}, wearing ${g.emphasis.join(', ')}` : d; }).join(' | ')}.` : '');

@@ -29,6 +29,7 @@ import { chatOllama } from '../commerce/shared.js';
 import { classifyUrl } from '../fraymus-os/registry.js';
 import { getProtocolModifiers } from '../awareness/protocol-engine.js';
 import { timedCard } from './card-ledger.js';
+import { allowedVoices } from '../media/voices.js';
 
 const now = () => Date.now();
 const AGENT = 'narrator';
@@ -46,9 +47,9 @@ const ALWAYS = process.env.NARRATOR_AUDIO_WITH_OVERLAY_ONLY !== '1' || process.e
 // in en-US-GuyNeural all the time and nothing said so.
 const VOICE = process.env.NARRATOR_VOICE || 'en-US-GuyNeural';
 const VOICESTUDIO = classifyUrl(process.env.FRAYMUS_VOICESTUDIO_URL || '');
-const VS_ALLOWED = new Set(['vaughn-one', 'overlord']);
-const VS_VOICE = VS_ALLOWED.has(process.env.NARRATOR_VS_VOICE) ? process.env.NARRATOR_VS_VOICE
-  : VS_ALLOWED.has(process.env.FRAYMUS_VOICE_ID) ? process.env.FRAYMUS_VOICE_ID : 'vaughn-one';
+const vsAllowed = v => allowedVoices().has(v);
+const vsNarratorVoice = () => (vsAllowed(process.env.NARRATOR_VS_VOICE) ? process.env.NARRATOR_VS_VOICE
+  : vsAllowed(process.env.FRAYMUS_VOICE_ID) ? process.env.FRAYMUS_VOICE_ID : 'vaughn-one');
 const VS_USABLE = !!VOICESTUDIO.url && VOICESTUDIO.routeClass !== 'public' && process.env.NARRATOR_VOICE_ENGINE !== 'cascade';
 // Lines are said by a model from the event's facts (NARRATOR_PHRASING=0 keeps the plain line).
 const PHRASING = process.env.NARRATOR_PHRASING !== '0';
@@ -305,14 +306,14 @@ async function voiceStudioSay(text) {
 }
 async function voiceStudioSayInner(text) {
   const r = await fetch(`${VOICESTUDIO.url}/v1/audio/speech`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: 'tts-1', input: text, voice: VS_VOICE, response_format: 'wav' }), signal: AbortSignal.timeout(60_000) });
+    body: JSON.stringify({ model: 'tts-1', input: text, voice: vsNarratorVoice(), response_format: 'wav' }), signal: AbortSignal.timeout(60_000) });
   if (!r.ok) throw new Error(`VoiceStudio HTTP ${r.status}`);
   const buf = Buffer.from(await r.arrayBuffer());
   if (buf.length < 2000) throw new Error(`VoiceStudio sent only ${buf.length} bytes`);
   const name = `${now()}-${randomUUID().slice(0, 8)}.wav`;
   writeFileSync(join(TTS_DIR, name), buf);
   // 16-bit mono WAV at 24 kHz is 48,000 bytes a second; close enough to size the overlay card
-  return { url: `/tts/${name}`, engine: `voicestudio:${VS_VOICE}`, durationEstimate: Math.max(2, Math.round(buf.length / 48_000)) };
+  return { url: `/tts/${name}`, engine: `voicestudio:${vsNarratorVoice()}`, durationEstimate: Math.max(2, Math.round(buf.length / 48_000)) };
 }
 
 export async function voiceLine(text) {
@@ -469,7 +470,7 @@ export function getNarratorStatus() {
   try { overlayClients = getObsBridge().clients.size; } catch (_) {}
   const last24 = db.prepare(`SELECT COUNT(*) n, SUM(audio_url IS NOT NULL) spoken FROM narrations WHERE created_at > ?`).get(now() - 86400_000);
   return { enabled: ENABLED, running, overlayClients, audioOnlyWithOverlay: !ALWAYS,
-    voice: VS_USABLE ? `${VS_VOICE} (VoiceStudio), fallback ${VOICE}` : `${VOICE} (VoiceStudio not usable)`, phrasingEnabled: PHRASING, minGapMs: minGapMs(), queued: queue.length, topics: TOPICS, ...state, last24h: { lines: last24?.n || 0, spoken: last24?.spoken || 0 }, recent: listNarrations({ limit: 8 }) };
+    voice: VS_USABLE ? `${vsNarratorVoice()} (VoiceStudio), fallback ${VOICE}` : `${VOICE} (VoiceStudio not usable)`, phrasingEnabled: PHRASING, minGapMs: minGapMs(), queued: queue.length, topics: TOPICS, ...state, last24h: { lines: last24?.n || 0, spoken: last24?.spoken || 0 }, recent: listNarrations({ limit: 8 }) };
 }
 
 export function installNarratorRoutes(app) {
