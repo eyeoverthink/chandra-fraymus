@@ -38,6 +38,7 @@ import { VIDEO_DIR } from './video-engine.js';
 import { ttsSpeak } from './tts-engine.js';
 import { renderStill, renderStillBatch } from './studio.js';
 import { classifyUrl } from '../fraymus-os/registry.js';
+import { allowedVoices } from './voices.js';
 import { buildPage } from './page-builder.js';
 import { pickWorker, runOnWorker, workersStatus, workersConfigured, installWorkerRoutes } from './workers.js';
 import { installVideoStudioRoutes } from './video-studio-bridge.js';
@@ -77,8 +78,7 @@ const TTS_ENGINE = process.env.CREATION_TTS_ENGINE || null;
 // VoiceStudio (OpenAI-style /v1/audio/speech) holds Vaughn's cloned voices. Used for film lines when it is configured, not on a public host and answering.
 // CREATION_VOICE_ENGINE=cascade opts out. Only the voices the home screen allows are used; nothing else is ever labelled as his voice.
 const VOICESTUDIO = classifyUrl(process.env.FRAYMUS_VOICESTUDIO_URL || '');
-const VS_ALLOWED = new Set(['vaughn-one', 'overlord']);
-const vsVoice = (v, d) => (VS_ALLOWED.has(v) ? v : d);
+const vsVoice = (v, d) => (allowedVoices().has(v) ? v : d);
 const VS_VOICES = { hero: vsVoice(process.env.CREATION_VS_VOICE_HERO || process.env.FRAYMUS_VOICE_ID, 'vaughn-one'), robot: vsVoice(process.env.CREATION_VS_VOICE_ROBOT, 'overlord') };
 const VS_LINE_TIMEOUT_MS = 240_000;
 const now = () => Date.now();

@@ -4,6 +4,7 @@ import { DATA_DIR } from '../config.js';
 import { listEntities, getEntity, entityLog, exportEntity } from './store.js';
 import { startNaming, namingJob, approveIdentities, leaveOut, withProblems } from './service.js';
 import { duplicateGroups, applyMerge, undoMerge } from './merge.js';
+import { designCandidates, chooseVoice } from './voice.js';
 
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => { if (e.status) res.status(e.status).json({ error: e.message }); else next(e); });
 const fail = (status, message) => Object.assign(new Error(message), { status });
@@ -35,6 +36,21 @@ export function installCastRoutes(app, deps = {}) {
     const items = req.body?.items;
     if (!Array.isArray(items)) throw fail(400, 'items must be a list');
     res.json(approveIdentities(items));
+  }));
+  app.post('/api/cast/:id/voice/candidates', route(async (req, res) => {
+    const id = String(req.params.id);
+    if (!getEntity(id)) throw fail(404, 'no such entity');
+    const n = Math.min(6, Math.max(1, parseInt(req.body?.n) || 3));
+    const r = await (deps.designCandidates || designCandidates)(id, { n });
+    if (r.error) throw fail(502, r.error);
+    res.json({ candidates: r.map(c => ({ k: c.k, seed: c.seed, text: c.text, instruct: c.instruct })) });
+  }));
+  app.post('/api/cast/:id/voice/choose', route(async (req, res) => {
+    const id = String(req.params.id);
+    if (!getEntity(id)) throw fail(404, 'no such entity');
+    const k = parseInt(req.body?.k);
+    if (!Number.isFinite(k) || k < 1) throw fail(400, 'k must be a candidate number');
+    try { res.json(await (deps.chooseVoice || chooseVoice)(id, k)); } catch (e) { throw fail(400, e.message); }
   }));
   app.get('/api/cast/:id', route(async (req, res) => {
     const e = getEntity(String(req.params.id));
