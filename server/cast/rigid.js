@@ -1,6 +1,6 @@
 // Rigid bodies as data, computed from a character's skeleton. Pure: no DB, no I/O. Nothing simulates this yet;
 // a future physics step reads it. Joints map and parent map come from server/media/looks/character-rig.js.
-import { PARENT as RIG_PARENT } from '../media/looks/character-rig.js';
+import { PARENT as RIG_PARENT, BONES } from '../media/looks/character-rig.js';
 
 // Segment mass fractions: Dempster, as tabulated by Winter (Biomechanics and Motor Control of Human Movement).
 // Per side for limbs; head+neck and trunk (hips+spine+chest) are single shares.
@@ -17,6 +17,8 @@ const classOf = b => {
   if (/UpperLeg$/.test(b)) return 'thigh'; if (/LowerLeg$/.test(b)) return 'shank'; if (/Foot$/.test(b)) return 'foot';
   return null;
 };
+// Joints with several children name their main line explicitly (arms and legs are their own bones).
+const PRIMARY = { hips: 'spine', chest: 'neck' };
 const isEnd = b => /End$|Toe$/.test(b);
 const BALL_LIMITS = {
   trunk: { cone: 25, twist: 20 }, neck: { cone: 45, twist: 60 }, head: { cone: 45, twist: 60 },
@@ -27,12 +29,15 @@ const BALL_LIMITS = {
 export function rigidBodies(joints, { heightM, build = 'average', parent = RIG_PARENT, modelHeight } = {}) {
   if (!(heightM > 0)) throw new Error('heightM must be positive');
   if (!BMI[build]) throw new Error(`unknown build "${build}"`);
-  const top = modelHeight ?? Math.max(...Object.values(joints).map(p => p[1]));
-  const k = heightM / top, S = p => p.map(v => v * k);
+  const missing = BONES.filter(n => !Array.isArray(joints[n]) || joints[n].length < 3);
+  if (missing.length) throw new Error(`missing joints: ${missing.join(', ')}`);
+  const ys = BONES.map(n => joints[n][1]), low = Math.min(...ys), top = modelHeight ?? Math.max(...ys) - low;
+  if (!(top > 0)) throw new Error(`height must be positive, got ${top}`);
+  const k = heightM / top, S = p => [p[0] * k, (p[1] - low) * k, p[2] * k];
   const kids = {}; for (const [c, p] of Object.entries(parent)) if (p) (kids[p] ||= []).push(c);
-  const names = Object.keys(parent).filter(n => joints[n] && !isEnd(n) && kids[n]?.length);
+  const names = BONES.filter(n => !isEnd(n) && kids[n]?.length);
   const bones = names.map(n => {
-    const child = kids[n].find(c => joints[c]); // first child in parent-map order is the main line
+    const child = PRIMARY[n] ?? kids[n][0];
     const from = S(joints[n]), to = S(joints[child]);
     return { bone: n, cls: classOf(n), from, to, len: Math.hypot(...to.map((v, i) => v - from[i])), child };
   });
