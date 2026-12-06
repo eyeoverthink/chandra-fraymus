@@ -30,9 +30,17 @@ const PRODUCT_TYPES = [
   'mug', 'sticker-sheet', 'poster',
 ];
 
+// The panel and API callers may send "tee, hoodie" (string) or ["tee","hoodie"] (array).
+export function normalizeProductTypes(v) {
+  const list = Array.isArray(v) ? v : typeof v === 'string' ? v.split(',') : [];
+  const out = list.map(x => String(x).trim()).filter(Boolean).slice(0, 20);
+  return out.length ? out : null;
+}
+
 // ── Stage 1: Trend Scout ──────────────────────────────────────────
 export async function runTrendScout(input, opts = {}) {
-  const { niche, season, productTypes } = input;
+  const { niche, season } = input;
+  const productTypes = normalizeProductTypes(input.productTypes);
 
   let outlierData = '';
   try {
@@ -387,7 +395,7 @@ async function createSmartCollection(headers, base, title) {
     await fetch(`${base}/smart_collections.json`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ smart_collection: { title, rules, disjunctive: true } }),
+      body: JSON.stringify({ smart_collection: { title, rules, disjunctive: true, published: false } }), // products are drafts; their collections stay hidden too until a person publishes
       signal: AbortSignal.timeout(15_000),
     });
   } catch (e) { console.error('apparel: collection create failed:', e.message); }
@@ -509,7 +517,8 @@ Return JSON:
 }
 
 // ── Full Apparel Pipeline Orchestrator ────────────────────────────
-export async function runApparelPipeline(input, opts = {}) {
+export async function runApparelPipeline(rawInput, opts = {}) {
+  const input = { ...(rawInput || {}), productTypes: normalizeProductTypes(rawInput?.productTypes) };
   const t0 = Date.now();
   const runId = randomUUID();
   const stages = {};

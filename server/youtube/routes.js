@@ -27,6 +27,9 @@ export function installYouTubeRoutes(app) {
     res.status(201).json(result);
   }));
 
+  // Whether the keyed search is usable — the panel says so before anyone tries (the key itself is never sent).
+  app.get('/api/youtube/config', (_req, res) => res.json({ apiKey: Boolean(process.env.YOUTUBE_API_KEY) }));
+
   app.get('/api/youtube/board', route((req, res) => {
     const { tier, search, sort, limit } = req.query;
     const clampedLimit = Math.min(500, Math.max(1, Number(limit) || 100));

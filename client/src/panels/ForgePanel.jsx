@@ -12,10 +12,13 @@ export default function ForgePanel({ wsEvent }) {
   const [synthesizing, setSynthesizing] = useState(false);
   const [synthResult, setSynthResult] = useState(null);
   const [synthesized, setSynthesized] = useState([]);
+  const [cap, setCap] = useState(null);   // the forge cap, known once the server has reported it in a refusal
+  const [openGoal, setOpenGoal] = useState({});
+  const [loadErr, setLoadErr] = useState(null);
 
   const loadHistory = useCallback(() => {
-    fetch('/api/fleet/forge/history').then(r => r.json()).then(d => setForgedAgents(d.forged || [])).catch(() => {});
-    fetch('/api/workflows/synthesized').then(r => r.json()).then(d => setSynthesized(d.synthesized || [])).catch(() => {});
+    fetch('/api/fleet/forge/history').then(r => r.json()).then(d => { setForgedAgents(d.forged || []); setLoadErr(null); }).catch(e => setLoadErr(`Forged agents: ${e.message}`));
+    fetch('/api/workflows/synthesized').then(r => r.json()).then(d => setSynthesized(d.synthesized || [])).catch(e => setLoadErr(`Synthesized workflows: ${e.message}`));
   }, []);
 
   useEffect(() => { loadHistory(); }, [loadHistory]);
@@ -33,9 +36,9 @@ export default function ForgePanel({ wsEvent }) {
         body: JSON.stringify({ goal: goal.trim(), context: context.trim() || undefined }),
       });
       const data = await res.json();
-      setForgeResult(data);
-      setGoal('');
-      setContext('');
+      if (data.cap) setCap(data.cap);
+      setForgeResult(res.ok || data.forged ? data : { ...data, error: data.error || (data.reason ? undefined : `HTTP ${res.status}`) });
+      if (data.forged) { setGoal(''); setContext(''); }
       loadHistory();
     } catch (e) {
       setForgeResult({ error: e.message });
@@ -67,9 +70,11 @@ export default function ForgePanel({ wsEvent }) {
 
   const removeForged = async (agentId) => {
     try {
-      await fetch(`/api/fleet/forge/${agentId}`, { method: 'DELETE' });
+      const r = await fetch(`/api/fleet/forge/${agentId}`, { method: 'DELETE' });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || d.error) throw new Error(d.error || `HTTP ${r.status}`);
       loadHistory();
-    } catch {}
+    } catch (e) { setLoadErr(`Remove ${agentId}: ${e.message}`); }
   };
 
   const TABS = [
@@ -135,7 +140,17 @@ export default function ForgePanel({ wsEvent }) {
             </button>
           </div>
 
-          {forgeResult && (
+          {forgeResult && forgeResult.forged === false && (
+            <div data-forge-refused style={{ background: '#f59e0b15', borderRadius: 12, padding: 16, marginBottom: 20, border: '1px solid #f59e0b40' }}>
+              <div style={{ fontSize: 14, fontWeight: 600, color: '#f59e0b', marginBottom: 6 }}>Nothing was forged</div>
+              <div style={{ fontSize: 13, color: '#e0e0e8', lineHeight: 1.5 }}>
+                {forgeResult.reason === 'forge_cap_reached' && `The forge is full: ${forgeResult.total} forged agents exist and the cap is ${forgeResult.cap}. Remove one below to make room.`}
+                {forgeResult.reason === 'duplicate_goal' && <>An agent was already forged for this same goal in the last 7 days{forgeResult.existingAgentId ? <>: <b>{forgeResult.existingAgentId}</b></> : ''}{forgeResult.forgedAt ? ` (${new Date(forgeResult.forgedAt).toLocaleString()})` : ''}. Use that agent, or change the goal.</>}
+                {forgeResult.reason !== 'forge_cap_reached' && forgeResult.reason !== 'duplicate_goal' && `The server refused: ${forgeResult.reason || 'no reason given'}.`}
+              </div>
+            </div>
+          )}
+          {forgeResult && forgeResult.forged !== false && (
             <div style={{
               background: forgeResult.error ? '#ef444415' : '#22c55e15',
               borderRadius: 12, padding: 16, marginBottom: 20,
@@ -146,10 +161,10 @@ export default function ForgePanel({ wsEvent }) {
               ) : (
                 <div>
                   <div style={{ fontSize: 14, fontWeight: 600, color: '#22c55e', marginBottom: 8 }}>
-                    Agent Forged: {forgeResult.name || forgeResult.agentId}
+                    Agent Forged: {forgeResult.agent?.name || forgeResult.name || forgeResult.agent?.id || forgeResult.agentId}
                   </div>
-                  {forgeResult.role && (
-                    <div style={{ fontSize: 12, color: '#888', marginBottom: 4 }}>Role: {forgeResult.role}</div>
+                  {(forgeResult.agent?.role || forgeResult.role) && (
+                    <div style={{ fontSize: 12, color: '#888', marginBottom: 4 }}>Role: {forgeResult.agent?.role || forgeResult.role}</div>
                   )}
                   {forgeResult.tools && (
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 8 }}>
@@ -167,8 +182,10 @@ export default function ForgePanel({ wsEvent }) {
 
           <div>
             <h3 style={{ fontSize: 15, fontWeight: 600, color: '#888', marginBottom: 12 }}>
-              Forged Agents ({forgedAgents.length})
+              Forged Agents ({forgedAgents.length}{cap ? ` of ${cap} allowed` : ''})
             </h3>
+            <div style={{ fontSize: 11, color: '#666', marginBottom: 10 }}>The forge refuses a goal already forged in the last 7 days, and stops at a fixed cap on forged agents (the number appears here once the server reports it).</div>
+            {loadErr && <div style={{ color: '#ef4444', fontSize: 12, marginBottom: 8 }}>{loadErr}</div>}
             {forgedAgents.length === 0 && (
               <div style={{ color: '#555', fontSize: 13 }}>No forged agents yet. Create one above.</div>
             )}
@@ -178,13 +195,15 @@ export default function ForgePanel({ wsEvent }) {
                 border: '1px solid #222', display: 'flex', justifyContent: 'space-between', alignItems: 'center',
               }}>
                 <div>
-                  <div style={{ fontSize: 13, fontWeight: 600, color: '#e0e0e8' }}>{a.name || a.id || a.agentId}</div>
-                  <div style={{ fontSize: 11, color: '#888', marginTop: 2 }}>{a.role || a.goal || 'Forged agent'}</div>
-                  {a.forgedAt && (
-                    <div style={{ fontSize: 10, color: '#555', marginTop: 4 }}>{new Date(a.forgedAt).toLocaleString()}</div>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: '#e0e0e8' }}>{a.name || a.agent_id || a.id || a.agentId}</div>
+                  <div style={{ fontSize: 11, color: '#888', marginTop: 2, whiteSpace: 'pre-wrap', maxWidth: 560 }}>
+                    {(() => { const t = a.role || a.goal || 'Forged agent'; const k = a.id || a.agentId; return t.length > 140 && !openGoal[k] ? <>{t.slice(0, 140)}… <a href="#" onClick={e => { e.preventDefault(); setOpenGoal(o => ({ ...o, [k]: true })); }} style={{ color: '#f59e0b' }}>more</a></> : t; })()}
+                  </div>
+                  {(a.created_at || a.forgedAt) && (
+                    <div style={{ fontSize: 10, color: '#555', marginTop: 4 }}>{new Date(a.created_at || a.forgedAt).toLocaleString()}{a.forged_by ? ` · by ${a.forged_by}` : ''}</div>
                   )}
                 </div>
-                <button onClick={() => removeForged(a.id || a.agentId)} style={{
+                <button onClick={() => removeForged(a.agent_id || a.agentId || a.id)} style={{
                   background: '#ef444420', border: '1px solid #ef444440', borderRadius: 6,
                   padding: '4px 12px', color: '#ef4444', cursor: 'pointer', fontSize: 11,
                 }}>Remove</button>
@@ -282,6 +301,11 @@ export default function ForgePanel({ wsEvent }) {
                 <div style={{ fontSize: 11, color: '#888', marginTop: 2 }}>
                   {w.goal || 'Synthesized workflow'}
                 </div>
+                {w.node_count != null && !w.nodes && <div style={{ fontSize: 10, color: '#555', marginTop: 4 }}>{w.node_count} nodes{w.created_at ? ` · ${new Date(w.created_at).toLocaleString()}` : ''}</div>}
+                {w.trial_status && (() => { const TS = { passed: ['#22c55e', 'trial passed'], queued: ['#60a5fa', 'queued for a trial run'], needs_operator: ['#f59e0b', 'needs you: has steps that change things outside Chandra'], duplicate: ['#888', 'duplicate of another workflow'], failed: ['#ef4444', 'trial failed'] }; const [c, t] = TS[w.trial_status] || ['#aaa', w.trial_status]; return (
+                  <div data-trial={w.trial_status} style={{ fontSize: 11.5, marginTop: 6, color: c }}>
+                    <span style={{ border: `1px solid ${c}`, borderRadius: 10, padding: '1px 8px', marginRight: 8 }}>{w.trial_status.replace('_', ' ')}</span>{t}{w.trial_reason ? <span style={{ color: '#999' }}> — {w.trial_reason}</span> : ''}
+                  </div>); })()}
                 {w.nodes && (
                   <div style={{ fontSize: 10, color: '#555', marginTop: 4 }}>
                     {w.nodes.length} nodes · {w.edges?.length || 0} edges

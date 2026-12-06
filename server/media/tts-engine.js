@@ -95,6 +95,27 @@ export async function ttsStatus() {
 }
 
 // ── List Voices ───────────────────────────────
+// edge-tts --list-voices printed "Name: …/Gender: …" blocks until it switched to a table
+// ("Name  Gender  ContentCategories  VoicePersonalities" + a dashed rule), which made every count 0. Read both.
+export function parseEdgeVoices(stdout) {
+  const lines = String(stdout || '').replace(/\r/g, '').split('\n');
+  const voices = [];
+  if (lines.some(l => l.startsWith('Name:'))) {
+    let current = {};
+    for (const line of lines) {
+      if (line.startsWith('Name:')) { if (current.name) voices.push(current); current = { name: line.slice(5).trim() }; }
+      else if (line.startsWith('Gender:')) current.gender = line.slice(7).trim();
+      else if (line.startsWith('Locale:')) current.locale = line.slice(7).trim();
+    }
+    if (current.name) voices.push(current);
+    return voices;
+  }
+  for (const line of lines) {
+    const m = /^([a-z]{2,3}-[A-Za-z0-9-]+Neural)\s+(Male|Female|Neutral)?/.exec(line.trim());
+    if (m) voices.push({ name: m[1], gender: m[2] || null, locale: m[1].split('-').slice(0, 2).join('-') });
+  }
+  return voices;
+}
 export async function ttsVoices(engine) {
   const eng = engine || (await detectEngine());
   if (!eng) return { voices: [], engine: null, error: 'No TTS engine available' };
@@ -103,19 +124,7 @@ export async function ttsVoices(engine) {
     try {
       const cmd = eng === 'edge-tts' ? ['edge-tts', ['--list-voices']] : ['python', ['-m', 'edge_tts', '--list-voices']];
       const { stdout } = await execFileAsync(cmd[0], cmd[1], { timeout: 15000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 });
-      const voices = [];
-      let current = {};
-      for (const line of stdout.split('\n')) {
-        if (line.startsWith('Name:')) {
-          if (current.name) voices.push(current);
-          current = { name: line.replace('Name: ', '').trim() };
-        } else if (line.startsWith('Gender:')) {
-          current.gender = line.replace('Gender: ', '').trim();
-        } else if (line.startsWith('Locale:')) {
-          current.locale = line.replace('Locale: ', '').trim();
-        }
-      }
-      if (current.name) voices.push(current);
+      const voices = parseEdgeVoices(stdout);
       return { voices, engine: 'edge-tts', count: voices.length };
     } catch (e) { return { voices: [], engine: 'edge-tts', error: e.message }; }
   }

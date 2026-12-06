@@ -21,7 +21,7 @@ const WIDGETS = [
   { id: 'email', label: 'Email', icon: '✉', color: '#60a5fa', panel: 'email' },
   { id: 'cast', label: 'Cast', icon: '☺', color: '#f472b6', panel: 'cast' },
   { id: 'social', label: 'Social', icon: '◍', color: '#c084fc', panel: 'social' },
-  { id: 'distribution', label: 'Distribution', icon: '⊕', color: '#3b82f6', panel: 'distribution' },
+  { id: 'distribution', label: 'Outbox', icon: '⊕', color: '#3b82f6', panel: 'distribution' },
   { id: 'analytics', label: 'Analytics', icon: '◎', color: '#10b981', panel: 'analytics' },
   { id: 'nerve-center', label: 'Nerve Center', icon: '◈', color: '#ef4444', panel: 'nerve-center' },
   { id: 'learning-loop', label: 'Learning Loop', icon: '◆', color: '#10b981', panel: 'learning-loop' },
@@ -36,7 +36,7 @@ const WIDGETS = [
   { id: 'goals', label: 'Goals', icon: '🎯', color: '#16a34a', panel: 'goals' },
   { id: 'feedback', label: 'Rate Outcomes', icon: '👍', color: '#f59e0b', panel: 'feedback' },
   { id: 'selfmod', label: 'Self-Mod', icon: '🧬', color: '#22d3ee', panel: 'selfmod' },
-  { id: 'model-router', label: 'Model Router', icon: '🔀', color: '#2563eb', panel: 'model-router' },
+  { id: 'model-router', label: 'Model Pool', icon: '🔀', color: '#2563eb', panel: 'model-router' },
   { id: 'perspective', label: 'Perspective', icon: '🔮', color: '#8b5cf6', panel: 'perspective' },
   { id: 'swarm', label: 'Swarm', icon: '🐝', color: '#f59e0b', panel: 'swarm' },
   { id: 'strategy', label: 'Strategy', icon: '🧭', color: '#0d9488', panel: 'strategy' },
@@ -219,7 +219,7 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
       case 'observatory': return 'Intel Report';
       case 'debate': return data.debateCount != null ? `${data.debateCount} debate${data.debateCount === 1 ? '' : 's'}` : '—';
       case 'goals': return data.goalCount != null ? `${data.goalCount}${data.goalCount >= 100 ? '+' : ''} waiting` : '—';
-      case 'model-router': return data.routingCount != null ? `${data.routingCount} routed` : '—';
+      case 'model-router': return 'Which machine answers';
       case 'deploy': return data.deployData ? `${data.deployData.length} deployed` : '—';
       case 'bus': return data.busStats ? `${data.busStats.topics || 0} topics` : '—';
       case 'health': return data.healthStats != null ? (data.healthStats.activeAlerts ? `${data.healthStats.activeAlerts} alerts` : 'All Clear') : '—';
@@ -228,17 +228,14 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
       case 'cast': { if (!Array.isArray(data.cast)) return '—'; const n = st => data.cast.filter(e => e.status === st).length; return `${n('ready')} ready · ${n('named')} named · ${n('proposed')} proposed`; }
       case 'email': return data.email ? (data.email.ready ? data.email.address : 'Set up') : '—';
       case 'creation': return Array.isArray(data.streamingData) ? `${data.streamingData.length} artifacts` : 'Streaming + Mint';
-      case 'distribution': return data.deployData ? `${data.deployData.length} endpoints` : 'Multi-channel';
-      case 'analytics': return data.busStats ? `${data.busStats.total || 0} events` : 'System Metrics';
-      case 'learning-loop': {
-        const rCount = data.reflectionData?.reflections?.length ?? data.reflectionData?.total;
-        return rCount != null ? `${rCount} reflection${rCount === 1 ? '' : 's'}` : (data.daemonStatus?.running ? 'Active' : 'Idle');
-      }
-      case 'calendar': return `${(data.automations || []).length} scheduled`;
-      case 'ab-testing': return data.verifyLoops ? `${data.verifyLoops.length} loops` : '—';
-      case 'trend-radar': return 'Outlier Intel';
+      case 'distribution': return 'Drafts you post';
+      case 'analytics': return 'Results & views';
+      case 'learning-loop': return 'Measured outcomes';
+      case 'calendar': return 'Content plan';
+      case 'ab-testing': return 'Experiments';
+      case 'trend-radar': return 'Model-read trends';
       case 'audience': return 'Audience Intel';
-      case 'repurpose': return 'Content Remix';
+      case 'repurpose': return 'Text → posts & media';
       case 'chain': return 'FRAYMUS Logic';
       case 'ouroboros-cycle': return data.ouroborosStats?.cycles ? `${data.ouroborosStats.cycles.total || 0} cycles` : '—';
       case 'ouroboros-lineage': return data.ouroborosStats?.proposals ? `${data.ouroborosStats.proposals.total || 0} proposals` : '—';

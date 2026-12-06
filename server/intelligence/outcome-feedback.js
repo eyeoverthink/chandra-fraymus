@@ -129,7 +129,7 @@ export function listFeedback({ limit = 50 } = {}) {
 /** Finished executions with a reply that nobody has rated yet — the review queue. */
 export function pendingForReview({ limit = 30, windowMs = 7 * DAY } = {}) {
   return db.prepare(
-    `SELECT e.id AS exec_id, e.goal_id, e.agent_id, e.status, e.quality, e.quality_machine, e.quality_human, e.reply_excerpt, e.duration_ms, e.finished_at, e.quality_detail, g.objective, g.priority
+    `SELECT e.id AS exec_id, e.goal_id, e.agent_id, e.status, e.quality, e.quality_machine, e.quality_human, e.reply_excerpt, e.thread_id, e.run_id, e.duration_ms, e.finished_at, e.quality_detail, g.objective, g.priority
      FROM goal_executions e LEFT JOIN goal_proposals g ON g.id = e.goal_id
      WHERE e.status IN ('completed', 'failed') AND e.finished_at > ?
        AND NOT EXISTS (SELECT 1 FROM outcome_feedback f WHERE f.exec_id = e.id)

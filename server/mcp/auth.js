@@ -43,7 +43,7 @@ export function verifyBearer(header) {
   const row = db.prepare('SELECT id, user_id, name, scopes, expires_at FROM access_tokens WHERE hash = ?').get(sha(tok));
   if (!row || (row.expires_at && row.expires_at < now())) return null;
   db.prepare('UPDATE access_tokens SET last_used = ? WHERE id = ?').run(now(), row.id);
-  return { userId: row.user_id, scopes: row.scopes.split(' '), via: row.name };
+  return { userId: row.user_id, scopes: row.scopes.split(' '), via: row.name, tokenId: row.id };
 }
 
 export const can = (p, scope) => p.scopes.includes('admin') || p.scopes.includes(scope);

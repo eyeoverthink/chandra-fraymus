@@ -25,7 +25,7 @@ import { Readable } from 'node:stream';
 import { classifyUrl } from '../fraymus-os/registry.js';
 import { OLLAMA_URL } from '../config.js';
 import { withOllama, ollamaPaused, getSchedulerStatus } from './ollama-scheduler.js';
-import { timedCard } from './card-ledger.js';
+import { timedCard, modelCalls } from './card-ledger.js';
 
 const now = () => Date.now();
 const HEALTH_TTL_MS = 30_000, REST_MS = 60_000;
@@ -348,4 +348,5 @@ export function installModelPoolRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
   app.get('/api/intelligence/model-pool', route((_req, res) => res.json(modelPoolStatus())));
   app.post('/api/intelligence/model-pool/check', route(async (_req, res) => res.json(await checkAllHosts())));
+  app.get('/api/intelligence/model-pool/calls', route((req, res) => res.json(modelCalls({ hours: req.query.hours, recent: req.query.recent }))));
 }

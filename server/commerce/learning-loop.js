@@ -1,5 +1,28 @@
 import { db } from '../db.js';
-import { chatOllama, parseJSON, shopifyHeaders, shopifyBase } from './shared.js';
+import { chatOllama, shopifyHeaders, shopifyBase } from './shared.js';
+import {
+  measureAll, ruleDecisions, modelNotes, storeDecisions, listDecisions, applyDecision, ensureDecisionColumns,
+  ATTRIBUTED_METHODS,
+} from './learning-loop-measure.js';
+
+const TAG_KEYS = ['chandra_dist', 'utm_source', 'utm_campaign', 'utm_medium'];
+
+/**
+ * Read Chandra's tags from an order: chandra_dist=<draftId> (added by the Distribution outbox to links in its
+ * drafts) and utm_source / utm_campaign, from landing_site / referring_site query strings, note_attributes
+ * (Shopify cart attributes, [{name, value}]), the note and the tags. Values keep their case.
+ */
+export function readOrderTags(order = {}) {
+  const found = {};
+  const take = (k, v) => { k = String(k || '').trim().toLowerCase(); v = String(v ?? '').trim(); if (TAG_KEYS.includes(k) && v && !found[k]) found[k] = v; };
+  for (const a of Array.isArray(order.note_attributes) ? order.note_attributes : []) take(a?.name ?? a?.key, a?.value);
+  const text = [order.landing_site, order.referring_site, order.note, order.tags].filter(Boolean).join(' ');
+  for (const m of text.matchAll(/\b(chandra_dist|utm_source|utm_campaign|utm_medium)[=:]([^&\s,;#]+)/gi)) {
+    let v = m[2]; try { v = decodeURIComponent(v.replace(/\+/g, ' ')); } catch (e) { console.error('[learning-loop] tag decode:', e.message); }
+    take(m[1], v);
+  }
+  return { chandraDist: found.chandra_dist || null, source: found.utm_source || null, campaign: found.utm_campaign || null, medium: found.utm_medium || null };
+}
 
 export function initLearningLoopTables() {
   db.exec(`
@@ -48,7 +71,7 @@ export function attributeRevenue({ orderId, orderTotal, currency, topic, platfor
     .run(id, orderId || null, orderTotal || 0, currency || 'USD', topic || null, platform || null,
       distributionRunId || null, creationRunId || null, confidence || 0.5, method || 'utm',
       customerEmail || null, JSON.stringify(products || []), JSON.stringify(rawOrder || {}), now, now);
-  return { id, orderTotal, confidence };
+  return { id, orderTotal, confidence, method: method || 'utm' };
 }
 
 export function getRevenueByTopic(limit = 20) {
@@ -76,7 +99,15 @@ export function getRevenueSummary() {
     COUNT(*) as orders, SUM(order_total) as revenue
     FROM revenue_attributions GROUP BY day ORDER BY day DESC LIMIT 14`).all();
   const decisions = db.prepare('SELECT COUNT(*) as total, SUM(CASE WHEN applied = 1 THEN 1 ELSE 0 END) as applied FROM learning_loop_decisions').get();
-  return { totalOrders: total?.orders || 0, totalRevenue: total?.revenue || 0, byTopic, byPlatform, recent, decisions };
+  const methods = db.prepare(`SELECT attribution_method AS method, COUNT(*) AS n FROM revenue_attributions GROUP BY 1`).all();
+  const attributedOrders = methods.filter(m => ATTRIBUTED_METHODS.includes(m.method)).reduce((a, m) => a + m.n, 0);
+  const conf = db.prepare('SELECT AVG(attribution_confidence) AS c FROM revenue_attributions').get()?.c;
+  return {
+    totalOrders: total?.orders || 0, totalRevenue: total?.revenue || 0,
+    attributedOrders, unattributedOrders: (total?.orders || 0) - attributedOrders,
+    avgConfidence: total?.orders ? conf : null, byMethod: methods,
+    byTopic, byPlatform, recent, decisions: { total: decisions?.total || 0, applied: decisions?.applied || 0 },
+  };
 }
 
 export async function processShopifyWebhook(order, { broadcast, memoryBridge } = {}) {
@@ -84,31 +115,17 @@ export async function processShopifyWebhook(order, { broadcast, memoryBridge } =
     title: li.title, quantity: li.quantity, price: parseFloat(li.price),
   }));
 
-  let topic = null;
-  let platform = null;
-  let distributionRunId = null;
+  const tag = readOrderTags(order);
+  let topic = tag.campaign;
+  let platform = tag.source;
+  let distributionRunId = tag.chandraDist;
   let confidence = 0.3;
   let method = 'heuristic';
+  if (tag.chandraDist) { confidence = 0.9; method = 'chandra_tag'; }
+  else if (tag.campaign || tag.source) { confidence = 0.85; method = 'utm'; }
 
   const refUrl = order.referring_site || '';
-  const landingUrl = order.landing_site || '';
-  const note = order.note || '';
-  const tags = order.tags || '';
-  const allText = `${refUrl} ${landingUrl} ${note} ${tags}`.toLowerCase();
-
-  if (allText.includes('utm_source=') || allText.includes('utm_campaign=')) {
-    const utmMatch = allText.match(/utm_campaign=([^&\s]+)/);
-    const utmSource = allText.match(/utm_source=([^&\s]+)/);
-    if (utmMatch) { topic = decodeURIComponent(utmMatch[1]); confidence = 0.85; method = 'utm'; }
-    if (utmSource) platform = decodeURIComponent(utmSource[1]);
-  }
-
-  if (!topic && allText.includes('chandra_dist=')) {
-    const distMatch = allText.match(/chandra_dist=([^&\s]+)/);
-    if (distMatch) { distributionRunId = distMatch[1]; confidence = 0.9; method = 'chandra_tag'; }
-  }
-
-  if (!topic) {
+  if (method === 'heuristic') {
     const refPlatforms = { 'youtube.com': 'youtube', 'tiktok.com': 'tiktok', 'instagram.com': 'instagram', 'x.com': 'x', 'twitter.com': 'x' };
     for (const [domain, plat] of Object.entries(refPlatforms)) {
       if (refUrl.includes(domain)) { platform = plat; confidence = 0.5; method = 'referrer'; break; }
@@ -117,13 +134,14 @@ export async function processShopifyWebhook(order, { broadcast, memoryBridge } =
 
   if (distributionRunId && !topic) {
     try {
-      const run = db.prepare('SELECT * FROM distribution_runs WHERE id = ?').get(distributionRunId);
+      const run = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'distribution_runs'`).get()
+        ? db.prepare('SELECT * FROM distribution_runs WHERE id = ?').get(distributionRunId) : null;
       if (run) {
         const content = JSON.parse(run.optimized_content || '{}');
         topic = content.topic || content.content_topic || null;
         platform = platform || run.platform;
       }
-    } catch {}
+    } catch (e) { console.error('[learning-loop] distribution lookup:', e.message); }
   }
 
   const result = attributeRevenue({
@@ -133,7 +151,7 @@ export async function processShopifyWebhook(order, { broadcast, memoryBridge } =
     topic, platform, distributionRunId, confidence, method,
     customerEmail: order.email || null,
     products,
-    rawOrder: { id: order.id, total_price: order.total_price, referring_site: order.referring_site, landing_site: order.landing_site, tags: order.tags },
+    rawOrder: { id: order.id, total_price: order.total_price, referring_site: order.referring_site, landing_site: order.landing_site, tags: order.tags, note_attributes: order.note_attributes },
   });
 
   if (memoryBridge) {
@@ -142,7 +160,7 @@ export async function processShopifyWebhook(order, { broadcast, memoryBridge } =
       feeling: { primary: 'satisfaction', intensity: Math.min(1, (parseFloat(order.total_price) || 0) / 100) },
       response: `Revenue attribution: $${order.total_price} via ${method} (${(confidence * 100).toFixed(0)}% conf) — topic: ${topic || 'unknown'}`,
       durationMs: 0,
-    }).catch(() => {});
+    }).catch(e => console.error('[learning-loop] memory:', e.message));
   }
 
   if (broadcast) {
@@ -152,84 +170,89 @@ export async function processShopifyWebhook(order, { broadcast, memoryBridge } =
   return result;
 }
 
-export async function generateDecisions({ memoryBridge, broadcast } = {}) {
-  const summary = getRevenueSummary();
-  if (summary.totalOrders < 2) return { decisions: [], note: 'need at least 2 attributed orders for recommendations' };
-
-  let analyticsOverview = null;
-  try {
-    analyticsOverview = db.prepare(`SELECT content_topic, platform, AVG(engagement_rate) as avg_engagement,
-      SUM(views) as total_views FROM content_analytics
-      WHERE content_topic IS NOT NULL GROUP BY content_topic, platform ORDER BY avg_engagement DESC LIMIT 15`).all();
-  } catch {}
-
-  const system = `You are a Commerce Learning Loop engine. Analyze revenue attribution data combined with content analytics to generate strategic recommendations.
-Return JSON array: [{ "type": "content_strategy|platform_focus|pricing|timing|topic_priority", "recommendation": "...", "confidence": 0.0-1.0, "expectedImpact": "...", "data": {} }]
-Max 5 decisions. Base every recommendation on actual numbers from the data.`;
-
-  const data = { revenueSummary: summary, contentAnalytics: analyticsOverview || [] };
-  const raw = await chatOllama([{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(data) }]);
-  const parsed = parseJSON(raw);
-  if (!Array.isArray(parsed)) return { decisions: [], raw };
-
-  const now = Date.now();
-  const decisions = [];
-  for (const d of parsed.slice(0, 5)) {
-    const id = `lld_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    db.prepare('INSERT INTO learning_loop_decisions (id, decision_type, input_data, recommendation, confidence, created_at) VALUES (?,?,?,?,?,?)')
-      .run(id, d.type || 'content_strategy', JSON.stringify(d.data || {}), d.recommendation, d.confidence || 0.5, now);
-    decisions.push({ id, ...d });
+/**
+ * Decisions from measured outcomes (learning-loop-measure.js). Rules always run; with useModel the local model
+ * may add up to 3 notes, each refused unless every number it states is in the measurements.
+ */
+export async function generateDecisions({ memoryBridge, broadcast, useModel = false, chat = chatOllama, tunables = null } = {}) {
+  const m = measureAll();
+  if (!tunables) {
+    try {
+      const t = await import('../intelligence/tunables.js');
+      tunables = { get: n => t.tunable(n), registry: t.REGISTRY };
+    } catch (e) { console.error('[learning-loop] tunables:', e.message); }
   }
+  const rules = ruleDecisions(m, { tunables });
+  let model = { notes: [], refused: [] };
+  if (useModel) {
+    try { model = await modelNotes(m, rules, { chat: msgs => chat(msgs, { priority: 'scoring', label: 'learning-loop' }) }); }
+    catch (e) { model = { notes: [], refused: [{ reason: `model call failed: ${e.message}` }] }; }
+  }
+  const { stored, skipped } = storeDecisions([...rules, ...model.notes]);
 
   if (memoryBridge) {
-    for (const d of decisions) {
+    for (const d of stored) {
       memoryBridge.storeCognitionResult({
-        phase: 'learning_loop_decision',
-        feeling: { primary: 'determination', intensity: d.confidence || 0.5 },
-        response: `[${d.type}] ${d.recommendation}`,
-        durationMs: 0,
-      }).catch(() => {});
+        phase: 'learning_loop_decision', feeling: { primary: 'determination', intensity: 0.6 },
+        response: `[${d.type}] ${d.title}: ${d.recommendation}`, durationMs: 0,
+      }).catch(e => console.error('[learning-loop] memory:', e.message));
     }
   }
-
-  if (broadcast) broadcast('commerce', { type: 'learning_loop', decisionCount: decisions.length });
-
-  return { decisions };
+  if (broadcast) broadcast('commerce', { type: 'learning_loop', decisionCount: stored.length });
+  return {
+    decisions: stored, skipped, refused: model.refused,
+    note: stored.length ? null : (skipped.length ? `${skipped.length} decision(s) the data supports are already waiting below.` : 'The measurements support no decision right now.'),
+  };
 }
 
 export function getDecisions(limit = 20) {
-  return db.prepare('SELECT * FROM learning_loop_decisions ORDER BY created_at DESC LIMIT ?').all(limit);
+  return listDecisions({ limit });
 }
 
-export function markDecisionApplied(id, outcome) {
-  db.prepare('UPDATE learning_loop_decisions SET applied = 1, outcome = ? WHERE id = ?').run(outcome || 'applied', id);
+/** Apply a decision for real: a goal proposal or a self-modification experiment (notes cannot be applied). */
+export async function markDecisionApplied(id) {
+  let startExperiment = null;
+  try { ({ startExperiment } = await import('../intelligence/self-modification.js')); }
+  catch (e) { console.error('[learning-loop] self-modification:', e.message); }
+  return applyDecision(id, { startExperiment });
 }
 
-export async function pollShopifyOrders({ broadcast, memoryBridge } = {}) {
+function recordPoll(trigger, r) {
+  try {
+    ensureDecisionColumns(db);
+    db.prepare(`INSERT INTO learning_loop_polls (at, trigger, polled, new_orders, attributed, error) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(Date.now(), trigger, r.polled || 0, r.newOrders || 0, r.attributed || 0, r.error || null);
+  } catch (e) { console.error('[learning-loop] poll record:', e.message); }
+  return r;
+}
+
+/** Read recent Shopify orders (read-only: GET /orders.json) and attribute the new ones. Every poll is recorded. */
+export async function pollShopifyOrders({ broadcast, memoryBridge, trigger = 'manual' } = {}) {
   const headers = shopifyHeaders();
   const base = shopifyBase();
-  if (!headers || !base) return { error: 'Shopify credentials not configured', polled: 0 };
+  if (!headers || !base) return recordPoll(trigger, { error: 'Shopify credentials not configured (SHOPIFY_ACCESS_TOKEN / SHOPIFY_STORE_DOMAIN)', polled: 0 });
 
   try {
     const since = db.prepare('SELECT MAX(attributed_at) as latest FROM revenue_attributions').get()?.latest;
-    const sinceParam = since ? `&created_at_min=${new Date(since).toISOString()}` : '';
+    // look back a day before the last attribution so an order created just before the last poll is not missed
+    const sinceParam = since ? `&created_at_min=${new Date(since - 86_400_000).toISOString()}` : '';
     const res = await fetch(`${base}/orders.json?status=any&limit=50${sinceParam}`, {
       headers, signal: AbortSignal.timeout(15_000),
     });
-    if (!res.ok) return { error: `Shopify ${res.status}`, polled: 0 };
+    if (!res.ok) return recordPoll(trigger, { error: `Shopify answered HTTP ${res.status}`, polled: 0 });
     const data = await res.json();
     const orders = data.orders || [];
 
-    let attributed = 0;
+    let newOrders = 0, attributed = 0;
     for (const order of orders) {
       const existing = db.prepare('SELECT id FROM revenue_attributions WHERE order_id = ?').get(String(order.id));
       if (existing) continue;
-      await processShopifyWebhook(order, { broadcast, memoryBridge });
-      attributed++;
+      const r = await processShopifyWebhook(order, { broadcast, memoryBridge });
+      newOrders++;
+      if (r.method && ATTRIBUTED_METHODS.includes(r.method)) attributed++;
     }
-
-    return { polled: orders.length, attributed };
+    return recordPoll(trigger, { polled: orders.length, newOrders, attributed });
   } catch (e) {
-    return { error: e.message, polled: 0 };
+    return recordPoll(trigger, { error: e.message, polled: 0 });
   }
 }

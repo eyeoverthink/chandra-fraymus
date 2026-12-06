@@ -51,6 +51,7 @@ export default function SelfModificationPanel({ wsEvent }) {
   const [open, setOpen] = useState(null);     // code proposal id with diff open
   const [diff, setDiff] = useState('');
   const [busy, setBusy] = useState(false);
+  const [mergeAsk, setMergeAsk] = useState(null); // merging into master asks first, inside the panel
   const [error, setError] = useState('');
   const [msg, setMsg] = useState('');
   const [form, setForm] = useState({ tunable: '', value: '', hypothesis: '' });
@@ -102,6 +103,10 @@ export default function SelfModificationPanel({ wsEvent }) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14, color: C.text, fontSize: 13 }}>
+      <div>
+        <div style={{ fontSize: 16, fontWeight: 700 }}>Self-Improvement</div>
+        <div style={{ fontSize: 11, color: C.dim }}>Tabs: kernel experiments, tunables, code proposals, conventions, research, skills, capability.</div>
+      </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <Stat label="kept" value={v.kept || 0} color={C.green} />
         <Stat label="reverted" value={v.reverted || 0} color={C.red} />
@@ -172,7 +177,9 @@ export default function SelfModificationPanel({ wsEvent }) {
 
       {tab === 'experiments' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {experiments.length === 0 && <div style={{ color: C.dim }}>No experiments yet. The kernel proposes from rules every 5 minutes when the objective window has enough data; the LLM proposer runs at most every 2 h.</div>}
+          {experiments.length === 0 && <div style={{ color: C.dim }}>No experiments yet. The kernel proposes from rules every 5 minutes when the objective window has enough data; the LLM proposer runs at most every 2 h.
+            {status?.skipped && Object.keys(status.skipped).length > 0 && <div style={{ marginTop: 6 }}>Why nothing started ({status.cycles ?? '?'} cycles): {Object.entries(status.skipped).map(([k, n]) => `${k} ×${n}`).join(', ')}.</div>}
+          </div>}
           {experiments.map(e => (
             <div key={e.id} style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 10, padding: 10 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
@@ -372,7 +379,13 @@ export default function SelfModificationPanel({ wsEvent }) {
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                   {p.status === 'ready' && <button disabled={busy} style={btn(C.dim, true)} onClick={() => showDiff(p.id)}>{open === p.id ? 'hide diff' : 'diff'}</button>}
-                  {p.status === 'ready' && <button disabled={busy} style={btn(C.green, true)} title="git merge --no-ff into master; restart to run it" onClick={() => act(`${B}/code/${p.id}/approve`, { by: 'nexus' }, j => `merged ${j.sha?.slice(0, 8)} — restart the server to run it`)}>approve & merge</button>}
+                  {p.status === 'ready' && mergeAsk !== p.id && <button disabled={busy} style={btn(C.green, true)} title="git merge --no-ff into master; restart to run it" onClick={() => setMergeAsk(p.id)}>approve & merge…</button>}
+                  {p.status === 'ready' && mergeAsk === p.id && (
+                    <span style={{ fontSize: 11 }}>Merge this branch into master? It runs after the next restart.{' '}
+                      <button disabled={busy} style={btn(C.green, true)} onClick={() => { setMergeAsk(null); act(`${B}/code/${p.id}/approve`, { by: 'nexus' }, j => `merged ${j.sha?.slice(0, 8)} — restart the server to run it`); }}>Yes, merge</button>{' '}
+                      <button style={btn(C.dim)} onClick={() => setMergeAsk(null)}>No</button>
+                    </span>
+                  )}
                   {(p.status === 'ready' || p.status === 'failed') && <button disabled={busy} style={btn(C.red, true)} onClick={() => act(`${B}/code/${p.id}/reject`, { by: 'nexus' }, () => 'rejected, branch deleted')}>reject</button>}
                 </div>
               </div>

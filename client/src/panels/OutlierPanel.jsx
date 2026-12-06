@@ -8,7 +8,7 @@ const input = { padding: '8px 12px', borderRadius: 6, border: '1px solid #333', 
 const label = { fontSize: 11, color: '#666', marginBottom: 4, display: 'block' };
 
 const TIER_COLORS = { big: '#22c55e', mid: '#eab308', none: '#666', unknown: '#444' };
-const TIER_LABELS = { big: 'BIG OUTLIER', mid: 'MID OUTLIER', none: 'Normal', unknown: '—' };
+const TIER_LABELS = { big: 'BIG OUTLIER', mid: 'MID OUTLIER', none: 'Below outlier bar', unknown: '—' };
 const SORT_OPTIONS = [
   { value: 'recent', label: 'Recent First' },
   { value: 'outlier', label: 'Outlier Ratio' },
@@ -167,16 +167,23 @@ export default function OutlierPanel() {
   const [boardSearch, setBoardSearch] = useState('');
   const [boardSort, setBoardSort] = useState('recent');
   const [analyzed, setAnalyzed] = useState(null);
+  const [keyMissing, setKeyMissing] = useState(false);
 
   const loadBoard = useCallback(() => {
     const params = new URLSearchParams({ sort: boardSort });
     if (tierFilter !== 'all') params.set('tier', tierFilter);
     if (boardSearch) params.set('search', boardSearch);
-    fetch(`/api/youtube/board?${params}`).then(r => r.json()).then(d => setBoardItems(d.items || [])).catch(() => {});
-    fetch('/api/youtube/board/stats').then(r => r.json()).then(setStats).catch(() => {});
+    fetch(`/api/youtube/board?${params}`).then(r => r.json()).then(d => setBoardItems(d.items || [])).catch(e => setError(`Could not load the board: ${e.message}`));
+    fetch('/api/youtube/board/stats').then(r => r.json()).then(setStats).catch(e => setError(`Could not load board stats: ${e.message}`));
   }, [tierFilter, boardSearch, boardSort]);
 
   useEffect(() => { loadBoard(); }, [loadBoard]);
+  useEffect(() => { fetch('/api/youtube/config').then(r => r.ok ? r.json() : null).then(c => { if (c && c.apiKey === false) setKeyMissing(true); }).catch(() => {}); }, []);
+
+  const noteError = (msg) => {
+    if (/YOUTUBE_API_KEY/.test(msg)) setKeyMissing(true);
+    setError(msg);
+  };
 
   const doSearch = async () => {
     if (!query.trim()) return;
@@ -187,7 +194,7 @@ export default function OutlierPanel() {
         body: JSON.stringify({ query: query.trim(), maxResults: 20 }),
       });
       const data = await r.json();
-      if (data.error) { setError(data.error); return; }
+      if (!r.ok || data.error) { noteError(data.error || `HTTP ${r.status}`); return; }
       setResults(data.results || []);
     } catch (e) { setError(e.message); }
     finally { setSearching(false); }
@@ -202,7 +209,7 @@ export default function OutlierPanel() {
         body: JSON.stringify({ url: url.trim() }),
       });
       const data = await r.json();
-      if (data.error) { setError(data.error); return; }
+      if (!r.ok || data.error) { noteError(data.error || `HTTP ${r.status}`); return; }
       setAnalyzed(data);
     } catch (e) { setError(e.message); }
     finally { setAnalyzing(false); }
@@ -233,7 +240,7 @@ export default function OutlierPanel() {
     <div style={{ padding: 24, maxWidth: 1100 }}>
       <h2 style={{ color: '#a78bfa', fontSize: 20, marginBottom: 4 }}>Outlier Board</h2>
       <p style={{ color: '#666', fontSize: 12, marginBottom: 16 }}>
-        Find YouTube videos that outperform their channel's subscriber count — proven demand signals
+        Videos that beat their channel's subscribers or its own typical views — proven demand signals. Watching channels needs no key; keyword Search and Analyze URL need a YouTube API key.
       </p>
 
       {/* Stats bar */}
@@ -270,6 +277,14 @@ export default function OutlierPanel() {
         </div>
       )}
 
+      {(tab === 'search' || tab === 'url') && (
+        <div style={{ ...card, fontSize: 12, color: keyMissing ? '#fca5a5' : '#c4b5fd', borderColor: keyMissing ? '#7f1d1d' : '#222' }}>
+          {keyMissing
+            ? 'Off: the server has no YOUTUBE_API_KEY, so Search and Analyze URL cannot work. Add the key to .env and restart Chandra. Use the Channels tab meanwhile: it needs no key.'
+            : 'Search and Analyze URL need YOUTUBE_API_KEY in .env on the server. Without it they fail; the Channels tab works without a key.'}
+        </div>
+      )}
+
       {tab === 'channels' && <ChannelsTab onBoardChanged={loadBoard} />}
 
       {/* Search tab */}
@@ -282,7 +297,7 @@ export default function OutlierPanel() {
               placeholder="Search by topic, interest, or keyword..."
               style={{ ...input, flex: 1 }}
             />
-            <button onClick={doSearch} disabled={searching} style={btnPrimary}>
+            <button onClick={doSearch} disabled={searching || keyMissing} style={btnPrimary}>
               {searching ? 'Searching...' : 'Search'}
             </button>
           </div>
@@ -318,7 +333,7 @@ export default function OutlierPanel() {
               placeholder="Paste a YouTube URL..."
               style={{ ...input, flex: 1 }}
             />
-            <button onClick={doAnalyzeUrl} disabled={analyzing} style={btnPrimary}>
+            <button onClick={doAnalyzeUrl} disabled={analyzing || keyMissing} style={btnPrimary}>
               {analyzing ? 'Analyzing...' : 'Analyze'}
             </button>
           </div>

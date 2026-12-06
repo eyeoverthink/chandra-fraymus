@@ -61,7 +61,10 @@ export function scheduleItem({ topic, format, platforms, scheduledAt, priority, 
   return { id, scheduledAt: scheduledAt || now + 86400000 };
 }
 
+export const ITEM_STATUSES = ['scheduled', 'completed', 'cancelled', 'skipped'];
+
 export function updateItemStatus(id, status, { creationRunId, distributionRunId, outcome } = {}) {
+  if (!ITEM_STATUSES.includes(status)) throw Object.assign(new Error(`status must be one of: ${ITEM_STATUSES.join(', ')}`), { status: 400 });
   const sets = ['status = ?'];
   const params = [status];
   if (creationRunId) { sets.push('creation_run_id = ?'); params.push(creationRunId); }
@@ -83,7 +86,14 @@ export function getCalendarStats() {
   const bySource = db.prepare('SELECT source, COUNT(*) as c FROM smart_calendar GROUP BY source').all();
   const upcoming = db.prepare("SELECT * FROM smart_calendar WHERE status = 'scheduled' AND scheduled_at > ? ORDER BY scheduled_at ASC LIMIT 5").all(Date.now());
   const patterns = db.prepare('SELECT * FROM calendar_patterns ORDER BY confidence DESC LIMIT 10').all();
-  return { total, scheduled, completed, bySource, upcoming, patterns };
+  const patternCount = db.prepare('SELECT COUNT(*) as c FROM calendar_patterns').get()?.c || 0;
+  const overdue = db.prepare("SELECT COUNT(*) as c FROM smart_calendar WHERE status = 'scheduled' AND scheduled_at <= ?").get(Date.now())?.c || 0;
+  // Timing patterns are learned only from content_analytics (engagement of posted content). Say how much there is.
+  let analyticsRows = 0;
+  try { analyticsRows = db.prepare('SELECT COUNT(*) as c FROM content_analytics').get()?.c || 0; }
+  catch (e) { if (!/no such table/.test(e.message)) console.error('[calendar] analytics count:', e.message); }
+  // Nothing in the server reads this calendar to make or post anything at an item's time: items are reminders.
+  return { total, scheduled, completed, overdue, bySource, upcoming, patterns, patternCount, analyticsRows, executes: false };
 }
 
 export async function learnTimingPatterns() {
@@ -95,7 +105,10 @@ export async function learnTimingPatterns() {
       AVG(engagement_rate) as avg_eng, COUNT(*) as samples
       FROM content_analytics GROUP BY platform, dow, hour
       HAVING samples >= 2 ORDER BY avg_eng DESC`).all();
-  } catch { return { patterns: 0, note: 'no analytics data yet' }; }
+  } catch (e) {
+    if (!/no such table/.test(e.message)) console.error('[calendar] learn patterns:', e.message);
+    return { patterns: 0, note: 'no analytics data yet' };
+  }
 
   if (!analytics || analytics.length === 0) return { patterns: 0, note: 'no analytics data yet' };
 
@@ -125,26 +138,26 @@ export async function suggestSchedule({ count, daysAhead, memoryBridge } = {}) {
     topTopics = db.prepare(`SELECT content_topic, AVG(engagement_rate) as engagement, COUNT(*) as posts
       FROM content_analytics WHERE content_topic IS NOT NULL
       GROUP BY content_topic ORDER BY engagement DESC LIMIT 10`).all();
-  } catch {}
+  } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[calendar] top topics:', e.message); }
 
   let revenueTopics = [];
   try {
     revenueTopics = db.prepare(`SELECT source_content_topic as topic, SUM(order_total) as revenue, COUNT(*) as orders
       FROM revenue_attributions WHERE source_content_topic IS NOT NULL
       GROUP BY source_content_topic ORDER BY revenue DESC LIMIT 10`).all();
-  } catch {}
+  } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[calendar] revenue topics:', e.message); }
 
   let dreamInsights = [];
   try {
     dreamInsights = db.prepare(`SELECT value FROM agent_memories
       WHERE category = 'dream' AND agent_id = 'system'
       ORDER BY updated_at DESC LIMIT 3`).all().map(r => r.value);
-  } catch {}
+  } catch (e) { console.error('[calendar] dream insights:', e.message); }
 
   let analyticsInsights = [];
   try {
     analyticsInsights = db.prepare('SELECT insight, insight_type, confidence FROM analytics_insights ORDER BY created_at DESC LIMIT 5').all();
-  } catch {}
+  } catch (e) { if (!/no such table/.test(e.message)) console.error('[calendar] analytics insights:', e.message); }
 
   const system = `You are an Intelligent Content Calendar AI. Suggest ${numSuggestions} content items to schedule over the next ${days} days.
 Consider: timing patterns (day/hour with best engagement), top-performing topics, revenue-generating topics, daemon dream insights, and analytics recommendations.
@@ -186,7 +199,7 @@ Return JSON array: [{ "topic": "...", "format": "short_video|long_video|article|
       feeling: { primary: 'anticipation', intensity: 0.6 },
       response: `Suggested ${suggestions.length} calendar items for next ${days} days`,
       durationMs: 0,
-    }).catch(() => {});
+    }).catch(e => console.error('[calendar] memory bridge:', e.message));
   }
 
   return { suggestions };

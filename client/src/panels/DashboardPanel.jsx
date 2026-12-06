@@ -9,12 +9,14 @@ export default function DashboardPanel({ health, wsEvent }) {
   const [autonomy, setAutonomy] = useState(null);
   const [memBridge, setMemBridge] = useState(null);
   const [runtimeIntel, setRuntimeIntel] = useState(null);
+  const [toolCount, setToolCount] = useState(null);
 
   const load = () => {
     fetch('/api/fleet/agents').then(r => r.json()).then(d => setAgents(d.agents || [])).catch(() => {});
     fetch('/api/events?limit=15').then(r => r.json()).then(d => setEvents(Array.isArray(d) ? d : [])).catch(() => {});
     fetch('/api/workflows').then(r => r.json()).then(d => setWorkflows(d.workflows || [])).catch(() => {});
     fetch('/api/mcp/servers').then(r => r.json()).then(d => setMcpServers(d.servers || d || [])).catch(() => {});
+    fetch('/api/fleet/tools').then(r => r.json()).then(d => setToolCount(Array.isArray(d.tools) ? d.tools.length : (d.total ?? null))).catch(() => setToolCount(null));
     fetch('/api/fraymus/health').then(r => r.json()).then(d => {
       setIntel(d.intelligence || null);
       setAutonomy({ running: d.autonomous, generation: d.generation, fitness: d.fitness, phaseSync: d.phaseSync });
@@ -55,7 +57,7 @@ export default function DashboardPanel({ health, wsEvent }) {
         {card('Workflows', workflows.length, '#6366f1')}
         {card('MCP Servers', mcpServers.length, '#10b981')}
         {card('Features', features.length, '#ec4899')}
-        {card('FRAYMUS Tools', fraymusFeatures.length * 3, '#f59e0b')}
+        {card('Shared Tools', toolCount ?? '—', '#f59e0b')}
       </div>
 
       {intel && (
@@ -89,7 +91,7 @@ export default function DashboardPanel({ health, wsEvent }) {
             <div style={{ fontSize: 18, fontWeight: 700, color: memBridge?.available ? '#14b8a6' : '#666' }}>
               {memBridge?.available ? 'Active' : 'Standby'}
             </div>
-            <div style={{ fontSize: 11, color: '#555' }}>{memBridge?.stored || 0} memories stored</div>
+            <div style={{ fontSize: 11, color: '#555' }}>{memBridge?.totalMemories ?? 0} memories stored</div>
           </div>
           <div style={{ background: '#111118', borderRadius: 12, padding: 16, border: '1px solid #222' }}>
             <div style={{ fontSize: 11, color: '#666', marginBottom: 4 }}>Autonomy Engine</div>
@@ -97,7 +99,7 @@ export default function DashboardPanel({ health, wsEvent }) {
               {autonomy?.running ? 'Active' : 'Standby'}
             </div>
             <div style={{ fontSize: 11, color: '#555' }}>
-              gen {autonomy?.generation || 0} · R={typeof autonomy?.phaseSync === 'number' ? autonomy.phaseSync.toFixed(2) : '—'}
+              gen {autonomy?.generation || 0} · R={typeof autonomy?.phaseSync?.R === 'number' ? autonomy.phaseSync.R.toFixed(3) : '—'} · {autonomy?.phaseSync?.locked ? 'locked' : 'not locked'}
             </div>
           </div>
         </div>

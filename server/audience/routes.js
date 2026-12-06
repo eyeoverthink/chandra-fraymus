@@ -2,7 +2,7 @@ import { Router } from 'express';
 import {
   initAudienceTables, getSegments, getSegment, getSegmentSignals,
   getSegmentPredictions, recordSignal, createSegment, getAudienceStats,
-  discoverSegments, predictEngagement, generatePersona,
+  discoverSegments, predictEngagement, generatePersona, realAudienceSources,
 } from './audience-engine.js';
 
 export function installAudienceRoutes(app, { memoryBridge, broadcast } = {}) {
@@ -12,7 +12,7 @@ export function installAudienceRoutes(app, { memoryBridge, broadcast } = {}) {
   router.get('/api/audience/segments', (req, res, next) => {
     try {
       const { status, limit } = req.query;
-      res.json({ segments: getSegments({ status, limit: parseInt(limit) || 20 }) });
+      res.json({ segments: getSegments({ status: typeof status === 'string' && status ? status : undefined, limit: Math.min(100, Math.max(1, parseInt(limit, 10) || 20)) }) });
     } catch (e) { next(e); }
   });
 
@@ -42,6 +42,13 @@ export function installAudienceRoutes(app, { memoryBridge, broadcast } = {}) {
     } catch (e) { next(e); }
   });
 
+  // Real sources only: watched YouTube channels and posts Chandra really published (nothing estimated).
+  router.get('/api/audience/sources', (_req, res, next) => {
+    try {
+      res.json(realAudienceSources());
+    } catch (e) { next(e); }
+  });
+
   router.get('/api/audience/stats', (req, res, next) => {
     try {
       res.json(getAudienceStats());
@@ -50,7 +57,7 @@ export function installAudienceRoutes(app, { memoryBridge, broadcast } = {}) {
 
   router.post('/api/audience/discover', async (req, res, next) => {
     try {
-      const result = await discoverSegments({ memoryBridge });
+      const result = await discoverSegments({ memoryBridge, force: req.body?.force === true });
       if (broadcast) broadcast('audience', { type: 'segments_discovered', count: result.segments.length });
       res.json(result);
     } catch (e) { next(e); }
@@ -58,7 +65,7 @@ export function installAudienceRoutes(app, { memoryBridge, broadcast } = {}) {
 
   router.post('/api/audience/segments/:id/predict', async (req, res, next) => {
     try {
-      const { contentTopic } = req.body;
+      const { contentTopic } = req.body || {};
       if (!contentTopic) return res.status(400).json({ error: 'contentTopic required' });
       const result = await predictEngagement(req.params.id, contentTopic, { memoryBridge });
       if (result.error) return res.status(404).json(result);

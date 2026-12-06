@@ -162,6 +162,8 @@ function RunDetail({ runId, onBack }) {
   const [doc, setDoc] = useState('');
   const [reviewing, setReviewing] = useState(false);
   const [executing, setExecuting] = useState(false);
+  const [err, setErr] = useState('');
+  const [language, setLanguage] = useState('javascript');
 
   const load = useCallback(() => {
     fetch(`/api/chain/runs/${runId}`).then(r => r.json()).then(setRun).catch(() => {});
@@ -175,21 +177,21 @@ function RunDetail({ runId, onBack }) {
     }
   }, [tab, runId, doc]);
 
+  const post = async (url, body) => {
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    if (!res.ok) { let m = `HTTP ${res.status}`; try { m = (await res.json()).error || m; } catch (_) {} throw new Error(m); }
+  };
   const triggerReview = async () => {
-    setReviewing(true);
-    try {
-      await fetch(`/api/chain/runs/${runId}/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
-      setTimeout(load, 2000);
-    } catch (e) {}
+    setReviewing(true); setErr('');
+    try { await post(`/api/chain/runs/${runId}/review`); setTimeout(load, 2000); }
+    catch (e) { setErr(`Review failed: ${e.message}`); }
     setReviewing(false);
   };
 
   const triggerExecute = async () => {
-    setExecuting(true);
-    try {
-      await fetch(`/api/chain/runs/${runId}/execute`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ language: 'javascript' }) });
-      setTab('executions');
-    } catch (e) {}
+    setExecuting(true); setErr('');
+    try { await post(`/api/chain/runs/${runId}/execute`, { language }); setTab('executions'); }
+    catch (e) { setErr(`Execute failed: ${e.message}`); }
     setExecuting(false);
   };
 
@@ -224,6 +226,7 @@ function RunDetail({ runId, onBack }) {
         </div>
       </div>
 
+      {err && <p style={{ color: '#ef4444', fontSize: 12, margin: '0 0 10px' }}>{err}</p>}
       <div style={{ display: 'flex', gap: 2, marginBottom: 16, borderBottom: '1px solid #222' }}>
         {tabs.map(t => (
           <button key={t.id} onClick={() => setTab(t.id)} style={{
@@ -256,6 +259,14 @@ function RunDetail({ runId, onBack }) {
       {tab === 'executions' && (
         <div>
           {run.status === 'completed' && hasVerifiedSteps && (
+            <label style={{ fontSize: 12, color: '#888', marginRight: 10 }}>Language{' '}
+              <select value={language} onChange={e => setLanguage(e.target.value)} style={{ background: '#12121f', color: '#ccc', border: '1px solid #333', borderRadius: 4, padding: '3px 6px' }}>
+                <option value="javascript">JavaScript (Node)</option>
+                <option value="python">Python</option>
+              </select>
+            </label>
+          )}
+          {run.status === 'completed' && hasVerifiedSteps && (
             <button onClick={triggerExecute} disabled={executing} style={{
               marginBottom: 16, background: '#6d28d9', border: 'none', borderRadius: 6, color: '#fff', padding: '8px 20px', cursor: 'pointer', fontSize: 13, fontWeight: 600, opacity: executing ? 0.6 : 1,
             }}>{executing ? 'Executing...' : '⚡ Execute Verified Steps → Code'}</button>
@@ -282,9 +293,10 @@ export default function ChainPanel({ wsEvent }) {
   const [objective, setObjective] = useState('');
   const [launching, setLaunching] = useState(false);
   const [slots, setSlots] = useState([]);
+  const [err, setErr] = useState('');
 
   const loadRuns = useCallback(() => {
-    fetch('/api/chain/runs').then(r => r.json()).then(d => setRuns(d.runs || [])).catch(() => {});
+    fetch('/api/chain/runs').then(r => r.json()).then(d => { setRuns(d.runs || []); }).catch(e => setErr(`Could not load runs: ${e.message}`));
   }, []);
 
   useEffect(() => { loadRuns(); }, [loadRuns]);
@@ -305,19 +317,21 @@ export default function ChainPanel({ wsEvent }) {
         body: JSON.stringify({ objective: objective.trim() }),
       });
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       setObjective('');
       if (data.id && data.id !== 'pending') setSelectedRun(data.id);
       loadRuns();
-    } catch (e) {}
+    } catch (e) { setErr(`Launch failed: ${e.message}`); }
     setLaunching(false);
   };
 
   const deleteRun = async (id, e) => {
     e.stopPropagation();
     try {
-      await fetch(`/api/chain/runs/${id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/chain/runs/${id}`, { method: 'DELETE' });
+      if (!res.ok) { let m = `HTTP ${res.status}`; try { m = (await res.json()).error || m; } catch (_) {} throw new Error(m); }
       loadRuns();
-    } catch (e) {}
+    } catch (e2) { setErr(`Delete failed: ${e2.message}`); }
   };
 
   if (selectedRun) return <RunDetail runId={selectedRun} onBack={() => { setSelectedRun(null); loadRuns(); }} />;
@@ -357,6 +371,7 @@ export default function ChainPanel({ wsEvent }) {
         </div>
       )}
 
+      {err && <p style={{ color: '#ef4444', fontSize: 12, margin: '0 0 10px' }}>{err}</p>}
       <div>
         <h4 style={{ fontSize: 13, color: '#888', margin: '0 0 10px', fontWeight: 600 }}>Chain Runs ({runs.length})</h4>
         {runs.length === 0 && <p style={{ color: '#555', fontSize: 12 }}>No chain runs yet — launch one above</p>}
@@ -373,6 +388,8 @@ export default function ChainPanel({ wsEvent }) {
               </div>
               <div style={{ fontSize: 11, color: '#555', marginTop: 2 }}>
                 {r.id} · {new Date(r.createdAt).toLocaleString()}
+                {r.updatedAt > r.createdAt && r.status !== 'running' ? ` · took ${Math.max(1, Math.round((r.updatedAt - r.createdAt) / 60000))} min` : ''}
+                {r.stopReason ? ` · stop: ${r.stopReason}` : ''}
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>

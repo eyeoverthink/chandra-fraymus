@@ -76,7 +76,14 @@ export default function SocialPanel() {
           {frame ? <img src={frame} alt="Live picture of the social browser window" style={{ width: '100%', display: 'block' }} /> : <div style={{ padding: 40, textAlign: 'center', color: '#666' }}>Loading the picture…</div>}
         </div>
       )}
-      {!status.running && <div style={{ color: '#888', fontSize: 13, marginTop: 6 }}>The window is closed. Pick a site to open it.</div>}
+      {!status.running && status.lastExit && (
+        <div data-last-exit style={{ color: status.lastExit.immediate ? '#fca5a5' : '#fbbf24', fontSize: 13, marginTop: 6, lineHeight: 1.5 }}>
+          {status.lastExit.reason}
+          <div style={{ color: '#888', fontSize: 11.5 }}>Closed {new Date(status.lastExit.at).toLocaleTimeString()} · exit code {status.lastExit.code ?? 'unknown'}{status.lastExit.signal ? ` · signal ${status.lastExit.signal}` : ''}{status.lastExit.lock ? ' · profile lock was present before launch' : ''}</div>
+        </div>
+      )}
+      {!status.running && status.profileLocked && !status.lastExit && <div style={{ color: '#fbbf24', fontSize: 12.5, marginTop: 6 }}>Another Chrome seems to be using the social profile (data/social-profile has a lock). Close it before opening, or the new window will hand off and quit.</div>}
+      {!status.running && <div style={{ color: '#888', fontSize: 13, marginTop: 6 }}>{status.lastExit ? 'Pick a site to open the window again.' : 'The window is not open. Pick a site to open it. (Logins show here only while it is open.)'}</div>}
     </div>
   );
 }

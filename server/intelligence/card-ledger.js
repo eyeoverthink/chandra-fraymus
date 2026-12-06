@@ -103,6 +103,18 @@ export function cardLedger({ days = 1, by = 'origin', limit = 30 } = {}) {
   return { days: d, by: BY[by] ? by : 'origin', since, total: { gpuSeconds: +gpu.toFixed(1), cpuSeconds: +(tot.cpu || 0).toFixed(1), uses: tot.n },
     rows: rows.map(r => ({ key: r.key ?? '(none)', gpuSeconds: +(r.gpu || 0).toFixed(1), cpuSeconds: +(r.cpu || 0).toFixed(1), uses: r.n, failed: r.failed, share: gpu ? +((r.gpu || 0) / gpu).toFixed(3) : 0 })) };
 }
+/** Model calls over the last `hours`, from the ledger's kind='model' rows (every pool call is one): by machine, by
+ *  caller label, and the newest calls. This is what really answered — the Model Pool panel reads it. */
+export function modelCalls({ hours = 24, recent = 25 } = {}) {
+  const h = Math.min(24 * 30, Math.max(1, Number(hours) || 24)), since = now() - h * 3_600_000;
+  const byMachine = db.prepare(`SELECT machine, COUNT(*) calls, SUM(ok) ok, ROUND(AVG(seconds), 1) meanSeconds, ROUND(SUM(seconds), 0) seconds
+    FROM card_ledger WHERE kind = 'model' AND at >= ? GROUP BY machine ORDER BY calls DESC`).all(since);
+  const byCaller = db.prepare(`SELECT label, COUNT(*) calls, SUM(ok) ok, ROUND(AVG(seconds), 1) meanSeconds
+    FROM card_ledger WHERE kind = 'model' AND at >= ? GROUP BY label ORDER BY calls DESC LIMIT 15`).all(since);
+  const last = db.prepare(`SELECT at, machine, label, origin, ROUND(seconds, 1) seconds, ok, detail FROM card_ledger
+    WHERE kind = 'model' AND at >= ? ORDER BY at DESC LIMIT ?`).all(since, Math.min(100, Math.max(1, parseInt(recent, 10) || 25)));
+  return { hours: h, byMachine, byCaller, recent: last };
+}
 /** Everything one job used: rows whose job or via names it. */
 export function jobCardSeconds(jobId) {
   const id = String(jobId || ''); if (!id) return null;

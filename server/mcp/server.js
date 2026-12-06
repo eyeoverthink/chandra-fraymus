@@ -39,6 +39,13 @@ function buildToolHandlers(principal) {
 export function installMcpEndpoint(app) {
   const issuer = req => process.env.PUBLIC_URL || `${req.protocol}://${req.headers.host}`;
 
+  // The real tool list for the panel (names, scopes, descriptions only; nothing is run and no token is needed).
+  app.get('/api/mcp/tools', (_req, res) => {
+    const tools = Object.entries(buildToolHandlers({ userId: 'local', scopes: [] }))
+      .map(([name, h]) => ({ name, scope: h.scope, description: h.description }));
+    res.json({ endpoint: '/mcp', tools });
+  });
+
   app.post('/mcp', async (req, res) => {
     const principal = verifyBearer(req.headers.authorization);
     if (!principal) {

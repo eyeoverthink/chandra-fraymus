@@ -7,6 +7,9 @@ const CATEGORY_COLORS = {
 const PRIORITY_COLORS = { critical: '#ef4444', high: '#f59e0b', medium: '#3b82f6', low: '#6b7280' };
 const STATUS_COLORS = { proposed: '#6b7280', accepted: '#22c55e', rejected: '#ef4444', needs_revision: '#f59e0b', implemented: '#8b5cf6' };
 
+const statusColor = (st) => st === 'complete' ? '#22c55e' : st === 'failed' ? '#ef4444' : '#f59e0b';
+const when = (iso) => (iso ? new Date(iso).toLocaleString() : '—');
+
 function StatCard({ label, value, sub, color }) {
   return (
     <div style={{ background: '#1e1b2e', borderRadius: 8, padding: '12px 16px', minWidth: 100 }}>
@@ -33,18 +36,22 @@ export default function OuroborosCyclePanel({ wsEvent }) {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState('');
   const [outline, setOutline] = useState(null);
+  const [runNote, setRunNote] = useState('');
 
   const loadStats = useCallback(async () => {
     try {
       const res = await fetch('/api/intelligence/ouroboros-cycle/stats');
-      setStats(await res.json());
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `stats: HTTP ${res.status}`);
+      setStats(data);
     } catch (e) { setError(e.message); }
   }, []);
 
   const loadCycles = useCallback(async () => {
     try {
-      const res = await fetch('/api/intelligence/ouroboros-cycle/cycles?limit=20');
+      const res = await fetch('/api/intelligence/ouroboros-cycle/cycles?limit=50');
       const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `cycles: HTTP ${res.status}`);
       setCycles(data.cycles || []);
     } catch (e) { setError(e.message); }
   }, []);
@@ -55,38 +62,52 @@ export default function OuroborosCyclePanel({ wsEvent }) {
   }, [wsEvent, loadStats, loadCycles]);
 
   const runCycle = async () => {
-    setRunning(true); setError('');
+    setRunning(true); setError(''); setRunNote('');
     try {
       const res = await fetch('/api/intelligence/ouroboros-cycle/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       const data = await res.json();
-      if (data.error) { setError(data.error); return; }
-      await loadStats(); await loadCycles();
-      if (data.cycleId) loadCycleDetail(data.cycleId);
+      if (!res.ok || data.error) { setError(`Cycle failed: ${data.error || `HTTP ${res.status}`}`); return; }
+      if (data.skipped) {
+        setRunNote(`Not run: ${data.reason === 'failing_backoff' ? `waiting after ${data.failures} failures in a row; next allowed ${when(data.nextAt)}` : (data.reason || 'skipped')}.`);
+        return;
+      }
+      if (data.cycleId) {
+        setRunNote(`Cycle ${data.cycleId.slice(0, 8)} finished: ${data.proposalsGenerated ?? 0} proposals, ${data.accepted ?? 0} accepted.`);
+        loadCycleDetail(data.cycleId);
+      } else {
+        setRunNote('The server answered without a cycle id; see Recent Cycles.');
+      }
     } catch (e) { setError(e.message); }
-    finally { setRunning(false); }
+    finally { setRunning(false); await loadStats(); await loadCycles(); }
   };
 
   const runAbsorb = async () => {
     setError('');
     try {
       const res = await fetch('/api/intelligence/ouroboros-cycle/absorb', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      setOutline(await res.json());
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `absorb: HTTP ${res.status}`);
+      setOutline(data);
     } catch (e) { setError(e.message); }
   };
 
   const loadCycleDetail = async (id) => {
     try {
       const res = await fetch(`/api/intelligence/ouroboros-cycle/cycle/${id}`);
-      setSelectedCycle(await res.json());
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `cycle: HTTP ${res.status}`);
+      setSelectedCycle(data);
     } catch (e) { setError(e.message); }
   };
 
   const updateProposalStatus = async (proposalId, status) => {
     try {
-      await fetch(`/api/intelligence/ouroboros-cycle/proposal/${proposalId}/status`, {
+      const res = await fetch(`/api/intelligence/ouroboros-cycle/proposal/${proposalId}/status`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),
       });
+      const data = await res.json().catch(e => ({ error: `unreadable reply: ${e.message}` }));
+      if (!res.ok || data.error) throw new Error(data.error || `proposal: HTTP ${res.status}`);
       if (selectedCycle) loadCycleDetail(selectedCycle.id);
     } catch (e) { setError(e.message); }
   };
@@ -106,9 +127,18 @@ export default function OuroborosCyclePanel({ wsEvent }) {
         </button>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
           <h3 style={{ margin: 0, color: '#059669' }}>Cycle {c.id}</h3>
-          <Badge text={c.status} color={c.status === 'complete' ? '#22c55e' : c.status === 'failed' ? '#ef4444' : '#f59e0b'} />
+          <Badge text={c.status} color={statusColor(c.status)} />
         </div>
-        <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 12 }}>{c.phase} — {new Date(c.created_at + 'Z').toLocaleString()}</div>
+        <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 12 }}>{c.phase} — {new Date(String(c.created_at).replace(' ', 'T') + 'Z').toLocaleString()}</div>
+        {error && <div style={{ background: '#1a0a0a', color: '#fca5a5', padding: 8, borderRadius: 6, fontSize: 12, marginBottom: 12 }}>{error}</div>}
+        {c.status === 'failed' && c.insights?.error && (
+          <div style={{ background: '#1a0a0a', color: '#fca5a5', padding: 8, borderRadius: 6, fontSize: 12, marginBottom: 12 }}>Why it failed: {c.insights.error}</div>
+        )}
+        <div style={{ fontSize: 11, color: '#a0a0b8', background: '#14121f', padding: 8, borderRadius: 6, marginBottom: 12, lineHeight: 1.5 }}>
+          Accepted proposals are not implemented by hand here. The Self-Modification kernel takes buildable accepted proposals
+          into its build queue, builds and tests each one on its own branch, and a person merges it — see the Self-Mod panel, Code tab.
+          A proposal marked "implemented" means the kernel built it (its note says which branch), not that someone clicked a button.
+        </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 16 }}>
           <StatCard label="Proposals" value={c.proposal_count} color="#059669" />
@@ -144,12 +174,6 @@ export default function OuroborosCyclePanel({ wsEvent }) {
               </div>
             )}
             <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
-              {p.status !== 'implemented' && (
-                <button onClick={() => updateProposalStatus(p.id, 'implemented')}
-                  style={{ background: '#059669', color: '#fff', border: 'none', borderRadius: 4, padding: '3px 8px', fontSize: 10, cursor: 'pointer' }}>
-                  Mark Implemented
-                </button>
-              )}
               {p.status === 'proposed' && (
                 <>
                   <button onClick={() => updateProposalStatus(p.id, 'accepted')}
@@ -187,11 +211,34 @@ export default function OuroborosCyclePanel({ wsEvent }) {
         <>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 16 }}>
             <StatCard label="Total Cycles" value={stats?.cycles?.total || 0} color="#059669" />
-            <StatCard label="Completed" value={stats?.cycles?.completed || 0} color="#22c55e" />
+            <StatCard label="Completed" value={stats?.cycles?.completed || 0} color="#22c55e" sub={`last ${when(stats?.lastSuccessAt)}`} />
+            <StatCard label="Failed" value={stats?.cycles?.failed || 0} color="#ef4444"
+              sub={stats?.cycles?.total ? `${Math.round(100 * (stats.cycles.failed || 0) / stats.cycles.total)} % · last ${when(stats?.lastFailureAt)}` : null} />
+            {stats?.cycles?.running > 0 && <StatCard label="Running" value={stats.cycles.running} color="#f59e0b" />}
             <StatCard label="Proposals" value={stats?.proposals?.total || 0} color="#c4b5fd" />
             <StatCard label="Accepted" value={stats?.proposals?.accepted || 0} color="#34d399" />
             <StatCard label="Implemented" value={stats?.proposals?.implemented || 0} color="#8b5cf6" />
           </div>
+
+          {stats && (
+            <div style={{ background: '#14121f', borderRadius: 6, padding: '10px 12px', marginBottom: 12, fontSize: 12, color: '#c0c0d0', lineHeight: 1.6 }}>
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>Is the loop running on its own?</div>
+              {stats.backoff?.waiting
+                ? <div style={{ color: '#fcd34d' }}>Waiting: the last {stats.backoff.failures} cycles failed in a row, so the daemon holds off until {when(stats.backoff.nextAt)} (30 min × 2^(n−1), at most 24 h).</div>
+                : stats.backoff?.failures > 0
+                  ? <div>The last {stats.backoff.failures} cycles failed; the wait has passed ({when(stats.backoff.nextAt)}), so the daemon may try again.</div>
+                  : <div>The latest finished cycle completed; no failure wait.</div>}
+              {stats.lastError && <div style={{ color: '#fca5a5' }}>Last failure: {stats.lastError}</div>}
+              {stats.gate
+                ? (stats.gate.allowed
+                  ? <div>Kernel backlog gate: open ({stats.gate.buildable ?? '?'} buildable accepted proposals waiting, limit {stats.gate.max}).</div>
+                  : <div style={{ color: '#fcd34d' }}>Kernel backlog gate: closed — {stats.gate.reason === 'unbuildable_pile' ? `${stats.gate.accepted} accepted proposals are piled up (limit ${stats.gate.max})` : `${stats.gate.buildable} buildable proposals still wait for the kernel (limit ${stats.gate.max})`}. The daemon will not start a new cycle until the Self-Modification kernel works through them.</div>)
+                : stats.gateError && <div style={{ color: '#fca5a5' }}>Could not read the kernel gate: {stats.gateError}</div>}
+              <div style={{ color: '#6b7280', marginTop: 4 }}>A manual Run below ignores both the wait and the gate. It takes 1–11 minutes and calls the local model several times.</div>
+            </div>
+          )}
+
+          {runNote && <div style={{ background: '#0f1f17', color: '#86efac', padding: 8, borderRadius: 6, fontSize: 12, marginBottom: 12 }}>{runNote}</div>}
 
           <button onClick={runCycle} disabled={running}
             style={{ background: running ? '#374151' : '#059669', color: '#fff', border: 'none', borderRadius: 6, padding: '10px 20px', cursor: running ? 'default' : 'pointer', fontSize: 14, fontWeight: 700, marginBottom: 16, width: '100%' }}>
@@ -221,7 +268,7 @@ export default function OuroborosCyclePanel({ wsEvent }) {
                   style={{ background: '#1e1b2e', borderRadius: 6, padding: '8px 12px', marginBottom: 4, cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <div>
                     <span style={{ fontSize: 12, fontWeight: 600, color: '#e0e0f0' }}>Cycle {c.id.slice(0, 8)}</span>
-                    <Badge text={c.status} color={c.status === 'complete' ? '#22c55e' : '#ef4444'} />
+                    <Badge text={c.status} color={statusColor(c.status)} />
                   </div>
                   <div style={{ fontSize: 11, color: '#6b7280' }}>
                     {c.proposal_count} proposals, {c.accepted_count} accepted
@@ -236,14 +283,14 @@ export default function OuroborosCyclePanel({ wsEvent }) {
 
       {tab === 'cycles' && (
         <>
-          <div style={{ fontSize: 13, color: '#a0a0b8', marginBottom: 8 }}>All RSI Cycles</div>
+          <div style={{ fontSize: 13, color: '#a0a0b8', marginBottom: 8 }}>Latest {cycles.length} RSI cycles (newest first; the server returns at most 50)</div>
           {cycles.length === 0 && <div style={{ fontSize: 12, color: '#6b7280' }}>No cycles yet. Run one from the Overview tab.</div>}
           {cycles.map((c, i) => (
             <div key={i} onClick={() => loadCycleDetail(c.id)}
               style={{ background: '#1e1b2e', borderRadius: 6, padding: '10px 12px', marginBottom: 4, cursor: 'pointer' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                 <span style={{ fontSize: 13, fontWeight: 600, color: '#e0e0f0' }}>Cycle {c.id}</span>
-                <Badge text={c.status} color={c.status === 'complete' ? '#22c55e' : c.status === 'failed' ? '#ef4444' : '#f59e0b'} />
+                <Badge text={c.status} color={statusColor(c.status)} />
               </div>
               <div style={{ display: 'flex', gap: 12, fontSize: 11, color: '#6b7280' }}>
                 <span>Phase: {c.phase}</span>
@@ -251,7 +298,7 @@ export default function OuroborosCyclePanel({ wsEvent }) {
                 <span style={{ color: '#22c55e' }}>{c.accepted_count} accepted</span>
                 <span style={{ color: '#ef4444' }}>{c.rejected_count} rejected</span>
                 {c.duration_ms && <span>{(c.duration_ms / 1000).toFixed(1)}s</span>}
-                <span>{new Date(c.created_at + 'Z').toLocaleString()}</span>
+                <span>{new Date(String(c.created_at).replace(' ', 'T') + 'Z').toLocaleString()}</span>
               </div>
             </div>
           ))}

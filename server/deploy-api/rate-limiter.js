@@ -6,9 +6,16 @@ const buckets = new Map();
 
 const DEFAULT_RATE = { maxTokens: 60, refillPerSec: 1 };
 
+// Buckets are keyed by token id (rateKeyOf). Until 2026-12-06 the middleware passed the token's NAME while this
+// looked it up by id, so an admin key never got the admin rate and two keys with one name shared a bucket.
+export function rateKeyOf(principal) {
+  return principal?.tokenId ?? principal?.via ?? 'anonymous';
+}
+
 export function getRateConfig(keyId) {
+  if (keyId === 'env-admin-token') return { maxTokens: 600, refillPerSec: 10 };
   const override = db.prepare('SELECT scopes FROM access_tokens WHERE id = ?').get(keyId);
-  if (override && override.scopes.includes('admin')) return { maxTokens: 600, refillPerSec: 10 };
+  if (override && String(override.scopes).split(' ').includes('admin')) return { maxTokens: 600, refillPerSec: 10 };
   return DEFAULT_RATE;
 }
 

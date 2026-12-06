@@ -8,6 +8,10 @@ export default function AbTestingPanel({ wsEvent }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [form, setForm] = useState({ name: '', hypothesis: '', dimension: 'topic', variantA: '', variantB: '' });
+  const [autoOpen, setAutoOpen] = useState(false);
+  const [autoTopic, setAutoTopic] = useState('');
+  const [note, setNote] = useState('');
+  const [ev, setEv] = useState({ variant: 'a', eventType: 'impression', value: '1', count: '1' });
 
   const load = useCallback(async () => {
     try {
@@ -28,6 +32,7 @@ export default function AbTestingPanel({ wsEvent }) {
       setLoading(true);
       const res = await fetch(`/api/ab/experiments/${id}/results`);
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       setResults(data);
       setSelected(id);
       setTab('results');
@@ -38,7 +43,8 @@ export default function AbTestingPanel({ wsEvent }) {
   const concludeExperiment = async (id) => {
     try {
       setLoading(true);
-      await fetch(`/api/ab/experiments/${id}/conclude`, { method: 'POST' });
+      const res = await fetch(`/api/ab/experiments/${id}/conclude`, { method: 'POST' });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Conclude failed: HTTP ${res.status}`);
       await load();
       await viewResults(id);
     } catch (e) { setError(e.message); }
@@ -62,18 +68,43 @@ export default function AbTestingPanel({ wsEvent }) {
   };
 
   const autoGenerate = async () => {
+    const topic = autoTopic.trim();
+    if (!topic) return;
     try {
       setLoading(true);
-      setError('');
-      const topic = prompt('Enter a content topic for auto-experiment:');
-      if (!topic) return;
+      setError(''); setNote('');
       const res = await fetch('/api/ab/experiments/auto', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ topic }),
       });
-      if (!res.ok) throw new Error((await res.json()).error || 'Auto-generate failed');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Auto-generate failed');
+      if (!data.id) throw new Error(data.error || 'The model did not return an experiment');
+      setNote(`Created "${data.name || data.id}". It has no data until results are recorded.`);
+      setAutoTopic(''); setAutoOpen(false);
       await load();
     } catch (e) { setError(e.message); }
+    finally { setLoading(false); }
+  };
+
+  // Record results by hand: POST /api/ab/events once per event (count times).
+  const recordEvents = async () => {
+    if (!selected) return;
+    const n = Math.min(500, Math.max(1, parseInt(ev.count, 10) || 1));
+    const value = parseFloat(ev.value);
+    try {
+      setLoading(true); setError(''); setNote('');
+      for (let i = 0; i < n; i++) {
+        const res = await fetch('/api/ab/events', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ experimentId: selected, variant: ev.variant, eventType: ev.eventType, value: Number.isFinite(value) ? value : 1 }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.recorded === false) throw new Error(data.error || data.reason || `HTTP ${res.status}`);
+      }
+      setNote(`Recorded ${n} ${ev.eventType} event(s) for variant ${ev.variant.toUpperCase()}.`);
+      await viewResults(selected);
+    } catch (e) { setError(`Recording failed: ${e.message}`); }
     finally { setLoading(false); }
   };
 
@@ -95,19 +126,38 @@ export default function AbTestingPanel({ wsEvent }) {
     barFill: (pct, c) => ({ height: '100%', width: `${Math.min(100, pct)}%`, background: c || '#6366f1', borderRadius: '4px', transition: 'width 0.3s' }),
   };
 
+  const noEvents = !!results && ['variantA', 'variantB'].every(k => {
+    const v = results[k] || {};
+    return !v.impressions && !v.conversions && !v.engagements && !v.revenueCount;
+  });
+
   const statusColor = (st) => st === 'running' ? '#22c55e' : st === 'concluded' ? '#6366f1' : '#888';
 
   return (
     <div style={s.panel}>
-      <h3 style={{ margin: '0 0 0.5rem' }}>A/B Testing Engine</h3>
+      <h3 style={{ margin: '0 0 0.25rem' }}>A/B Testing Engine</h3>
+      <p style={{ margin: '0 0 0.6rem', fontSize: '0.8rem', color: '#888' }}>
+        Two variants, counted impressions and conversions, and a two-proportion z-test. Nothing in Chandra records events
+        automatically yet: an experiment has data only when results are recorded (in Results, or by POST /api/ab/events).
+      </p>
       {error && <div style={{ color: '#ef4444', marginBottom: '0.5rem', fontSize: '0.85rem' }}>{error}</div>}
+      {note && <div style={{ color: '#22c55e', marginBottom: '0.5rem', fontSize: '0.85rem' }}>{note}</div>}
 
       <div style={s.tabs}>
         {tabs.map(t => <button key={t} style={s.tab(tab === t)} onClick={() => setTab(t)}>{t === 'list' ? 'Experiments' : t === 'create' ? 'New' : 'Results'}</button>)}
-        <button style={{ ...s.btn, marginLeft: 'auto', background: '#8b5cf6' }} onClick={autoGenerate} disabled={loading}>
-          {loading ? '...' : 'AI Generate'}
+        <button style={{ ...s.btn, marginLeft: 'auto', background: '#8b5cf6' }} onClick={() => setAutoOpen(o => !o)} disabled={loading}>
+          AI Generate
         </button>
       </div>
+
+      {autoOpen && (
+        <div style={{ ...s.card, display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+          <input style={{ ...s.input, marginBottom: 0 }} placeholder="Content topic, e.g. tides explainer" value={autoTopic}
+            onChange={e => setAutoTopic(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') autoGenerate(); }} />
+          <button style={s.btn} onClick={autoGenerate} disabled={loading || !autoTopic.trim()}>{loading ? 'Asking the model…' : 'Create'}</button>
+          <button style={{ ...s.btn, background: '#333' }} onClick={() => setAutoOpen(false)}>Cancel</button>
+        </div>
+      )}
 
       {tab === 'list' && (
         <div>
@@ -163,21 +213,30 @@ export default function AbTestingPanel({ wsEvent }) {
                 <span style={s.label}>Status</span>
                 <span style={s.stat(statusColor(results.experiment?.status))}>{results.experiment?.status}</span>
               </div>
-              {results.winner && <div>
+              {results.experiment?.winner && <div>
                 <span style={s.label}>Winner</span>
-                <span style={s.stat('#22c55e')}>Variant {results.winner.toUpperCase()}</span>
+                <span style={s.stat(results.experiment.winner === 'inconclusive' ? '#f59e0b' : '#22c55e')}>
+                  {results.experiment.winner === 'inconclusive' ? 'Inconclusive' : `Variant ${results.experiment.winner.toUpperCase()}`}
+                </span>
               </div>}
-              {results.significant !== undefined && <div>
+              {results.statistics && <div>
                 <span style={s.label}>Significant?</span>
-                <span style={s.stat(results.significant ? '#22c55e' : '#f59e0b')}>{results.significant ? 'Yes (p < 0.05)' : 'Not yet'}</span>
+                <span style={s.stat(results.statistics.significant ? '#22c55e' : '#f59e0b')}>{results.statistics.significant ? 'Yes (p < 0.05)' : 'Not yet'}</span>
               </div>}
             </div>
           </div>
 
-          {results.stats && (
+          {noEvents && (
+            <div style={{ ...s.card, color: '#f59e0b', fontSize: '0.85rem' }}>
+              No events recorded yet — nothing records impressions automatically. Record results below
+              {results.experiment?.status === 'running' ? '' : ' (only while the experiment is running)'}, or send POST /api/ab/events {'{experimentId, variant, eventType, value}'}.
+            </div>
+          )}
+
+          {(results.variantA || results.variantB) && (
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
               {['a', 'b'].map(v => {
-                const st = results.stats?.[v] || {};
+                const st = (v === 'a' ? results.variantA : results.variantB) || {};
                 const convRate = st.impressions ? ((st.conversions / st.impressions) * 100).toFixed(1) : '0.0';
                 return (
                   <div key={v} style={{ ...s.card, borderLeft: `3px solid ${v === 'a' ? '#3b82f6' : '#f59e0b'}` }}>
@@ -192,7 +251,8 @@ export default function AbTestingPanel({ wsEvent }) {
                       <div style={s.bar()}>
                         <div style={s.barFill(parseFloat(convRate), v === 'a' ? '#3b82f6' : '#f59e0b')} />
                       </div>
-                      <div>Revenue: <strong>${(st.revenue || 0).toFixed(2)}</strong></div>
+                      <div>Engagements: <strong>{st.engagements || 0}</strong></div>
+                      <div>Revenue: <strong>${Number(st.revenue || 0).toFixed(2)}</strong></div>
                     </div>
                   </div>
                 );
@@ -200,15 +260,39 @@ export default function AbTestingPanel({ wsEvent }) {
             </div>
           )}
 
-          {results.zScore !== undefined && (
+          {results.statistics && (
             <div style={s.card}>
               <strong>Statistical Analysis</strong>
               <div style={{ fontSize: '0.85rem', marginTop: '0.3rem', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.3rem' }}>
-                <div>Z-Score: <strong>{results.zScore?.toFixed(4)}</strong></div>
-                <div>P-Value: <strong>{results.pValue?.toFixed(6)}</strong></div>
-                <div>Confidence: <strong>{results.confidence ? (results.confidence * 100).toFixed(1) + '%' : 'N/A'}</strong></div>
-                <div>Recommendation: <strong style={{ color: results.significant ? '#22c55e' : '#f59e0b' }}>{results.recommendation || 'Gather more data'}</strong></div>
+                <div>Z-Score: <strong>{Number(results.statistics.zScore).toFixed(3)}</strong></div>
+                <div>P-Value: <strong>{Number(results.statistics.pValue).toFixed(4)}</strong></div>
+                <div>Lift (B vs A): <strong>{results.statistics.lift}</strong></div>
+                <div>Confidence at conclusion: <strong>{results.experiment?.confidence != null && results.experiment?.status === 'concluded' ? (results.experiment.confidence * 100).toFixed(1) + '%' : 'N/A'}</strong></div>
+                <div style={{ gridColumn: '1 / -1' }}>Recommendation: <strong style={{ color: results.statistics.significant ? '#22c55e' : '#f59e0b' }}>{results.recommendation || 'Gather more data'}</strong></div>
               </div>
+              <div style={{ fontSize: '0.75rem', color: '#888', marginTop: '0.3rem' }}>The z-test needs at least 5 impressions per variant; below that it reads 0.</div>
+            </div>
+          )}
+
+          {results.experiment?.status === 'running' && (
+            <div style={s.card}>
+              <strong>Record results</strong>
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'flex-end', marginTop: '0.4rem' }}>
+                <label><span style={s.label}>Variant</span>
+                  <select style={s.select} value={ev.variant} onChange={e => setEv(x => ({ ...x, variant: e.target.value }))}>
+                    <option value="a">A</option><option value="b">B</option>
+                  </select></label>
+                <label><span style={s.label}>Event</span>
+                  <select style={s.select} value={ev.eventType} onChange={e => setEv(x => ({ ...x, eventType: e.target.value }))}>
+                    {['impression', 'conversion', 'engagement', 'revenue'].map(t => <option key={t} value={t}>{t}</option>)}
+                  </select></label>
+                <label><span style={s.label}>Value</span>
+                  <input style={{ ...s.input, width: '6rem' }} value={ev.value} onChange={e => setEv(x => ({ ...x, value: e.target.value }))} /></label>
+                <label><span style={s.label}>How many</span>
+                  <input style={{ ...s.input, width: '5rem' }} value={ev.count} onChange={e => setEv(x => ({ ...x, count: e.target.value }))} /></label>
+                <button style={{ ...s.btn, marginBottom: '0.5rem' }} onClick={recordEvents} disabled={loading}>{loading ? 'Recording…' : 'Record'}</button>
+              </div>
+              <div style={{ fontSize: '0.75rem', color: '#888' }}>Each event is one row. Value is the amount for revenue events; for others leave 1.</div>
             </div>
           )}
         </div>

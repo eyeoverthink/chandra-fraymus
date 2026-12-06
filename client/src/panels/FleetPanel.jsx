@@ -9,10 +9,13 @@ export default function FleetPanel({ wsEvent }) {
   const [sending, setSending] = useState(false);
   const [activeThread, setActiveThread] = useState(null);
   const [threadDetail, setThreadDetail] = useState(null);
+  const [error, setError] = useState(null);
+  const [confirmApproval, setConfirmApproval] = useState(null); // {id, tool, args, approve}
+  const [deciding, setDeciding] = useState(false);
 
   const load = useCallback(() => {
-    fetch('/api/fleet/agents').then(r => r.json()).then(d => setAgents(d.agents || [])).catch(() => {});
-    fetch('/api/fleet/threads').then(r => r.json()).then(d => setThreads(d.threads || [])).catch(() => {});
+    fetch('/api/fleet/agents').then(r => r.json()).then(d => setAgents(d.agents || [])).catch(e => setError(`Could not load agents: ${e.message}`));
+    fetch('/api/fleet/threads').then(r => r.json()).then(d => setThreads(d.threads || [])).catch(e => setError(`Could not load threads: ${e.message}`));
   }, []);
 
   useEffect(() => { load(); }, [load]);
@@ -27,7 +30,7 @@ export default function FleetPanel({ wsEvent }) {
       const res = await fetch(`/api/fleet/agents/${id}`);
       const data = await res.json();
       setAgentDetail(data);
-    } catch {}
+    } catch (e) { setError(`Could not load agent: ${e.message}`); }
   };
 
   const openThread = async (id) => {
@@ -37,7 +40,42 @@ export default function FleetPanel({ wsEvent }) {
       const res = await fetch(`/api/fleet/threads/${id}`);
       const data = await res.json();
       setThreadDetail(data);
-    } catch {}
+    } catch (e) { setError(`Could not load thread: ${e.message}`); }
+  };
+
+  // Keep an open thread fresh while a run is going or an approval is waiting.
+  useEffect(() => {
+    if (!activeThread || !threadDetail) return undefined;
+    const live = (threadDetail.runs || []).some(r => r.status === 'running' || r.status === 'queued' || r.status === 'awaiting_approval')
+      || (threadDetail.approvals || []).length > 0;
+    if (!live) return undefined;
+    const t = setInterval(() => {
+      fetch(`/api/fleet/threads/${activeThread}`).then(r => r.json()).then(setThreadDetail).catch(e => setError(`Refresh failed: ${e.message}`));
+    }, 2000);
+    return () => clearInterval(t);
+  }, [activeThread, threadDetail]);
+
+  const decide = async () => {
+    if (!confirmApproval) return;
+    setDeciding(true);
+    try {
+      const res = await fetch(`/api/fleet/approvals/${confirmApproval.id}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approve: confirmApproval.approve }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setConfirmApproval(null);
+      if (activeThread) await openThreadKeep(activeThread);
+    } catch (e) { setError(`Could not record the decision: ${e.message}`); }
+    finally { setDeciding(false); }
+  };
+
+  const openThreadKeep = async (id) => {
+    try {
+      const res = await fetch(`/api/fleet/threads/${id}`);
+      setThreadDetail(await res.json());
+    } catch (e) { setError(`Could not refresh thread: ${e.message}`); }
   };
 
   const sendMessage = async () => {
@@ -53,7 +91,7 @@ export default function FleetPanel({ wsEvent }) {
       if (data.threadId) openThread(data.threadId);
       setTimeout(load, 2000);
     } catch (e) {
-      console.error(e);
+      setError(`Send failed: ${e.message}`);
     } finally {
       setSending(false);
     }
@@ -68,7 +106,13 @@ export default function FleetPanel({ wsEvent }) {
 
   return (
     <div style={{ padding: 24 }}>
-      <h2 style={{ fontSize: 20, fontWeight: 700, color: '#a78bfa', marginBottom: 20 }}>Agent Fleet — {agents.length} Specialist Agents</h2>
+      <h2 style={{ fontSize: 20, fontWeight: 700, color: '#a78bfa', marginBottom: 20 }}>Agent Fleet — {agents.length} Agents</h2>
+      {error && (
+        <div style={{ background: '#2d1b1b', border: '1px solid #5b2b2b', padding: '8px 12px', color: '#f87171', fontSize: 13, marginBottom: 12, display: 'flex', justifyContent: 'space-between' }}>
+          <span>{error}</span>
+          <button onClick={() => setError(null)} style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer' }}>×</button>
+        </div>
+      )}
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 12, marginBottom: 24 }}>
         {agents.map(a => (
@@ -176,7 +220,7 @@ export default function FleetPanel({ wsEvent }) {
                   <div key={r.id} style={{ fontSize: 10, color: '#666', padding: '4px 8px', borderRadius: 4,
                     background: r.status === 'done' ? '#22c55e10' : r.status === 'running' ? '#f59e0b10' : '#ef444410',
                     marginBottom: 4, display: 'inline-block', marginRight: 6 }}>
-                    Run: {r.status} {r.model && `· ${r.model}`}
+                    Run: {r.status} {Array.isArray(r.modelsUsed) && r.modelsUsed.length ? `· ${r.modelsUsed.map(m => (typeof m === 'string' ? m : `${m.model || ''}${m.host ? ' on ' + m.host : ''}`)).join(', ')}` : (r.model ? `· ${r.model}` : '')}
                   </div>
                 ))}
               </div>
@@ -185,9 +229,33 @@ export default function FleetPanel({ wsEvent }) {
             {threadDetail.approvals && threadDetail.approvals.length > 0 && (
               <div style={{ background: '#f59e0b15', borderRadius: 8, padding: 12, marginBottom: 12, border: '1px solid #f59e0b30' }}>
                 <div style={{ fontSize: 12, fontWeight: 600, color: '#f59e0b', marginBottom: 6 }}>Pending Approvals</div>
-                {threadDetail.approvals.map(a => (
-                  <div key={a.id} style={{ fontSize: 11, color: '#888' }}>{a.tool_name}: {a.description || 'Awaiting approval'}</div>
-                ))}
+                {threadDetail.approvals.map(a => {
+                  let args = a.args;
+                  try { args = JSON.stringify(typeof a.args === 'string' ? JSON.parse(a.args) : a.args, null, 2); } catch { /* show raw text */ }
+                  const asking = confirmApproval?.id === a.id;
+                  return (
+                    <div key={a.id} style={{ fontSize: 11, color: '#aaa', marginBottom: 8 }}>
+                      <div><b style={{ color: '#f59e0b' }}>{a.tool}</b> is waiting for a yes or no</div>
+                      <pre style={{ margin: '4px 0', maxHeight: 100, overflow: 'auto', background: '#0a0a14', padding: 6, borderRadius: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{String(args || '(no arguments)').slice(0, 1500)}</pre>
+                      {!asking ? (
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button onClick={() => setConfirmApproval({ id: a.id, tool: a.tool, args, approve: true })} style={{ background: '#22c55e', border: 'none', borderRadius: 6, padding: '4px 12px', color: '#fff', fontSize: 11, cursor: 'pointer' }}>Approve</button>
+                          <button onClick={() => setConfirmApproval({ id: a.id, tool: a.tool, args, approve: false })} style={{ background: '#ef4444', border: 'none', borderRadius: 6, padding: '4px 12px', color: '#fff', fontSize: 11, cursor: 'pointer' }}>Deny</button>
+                        </div>
+                      ) : (
+                        <div style={{ background: '#1a1a2e', border: '1px solid #f59e0b50', borderRadius: 6, padding: 8 }}>
+                          {confirmApproval.approve
+                            ? <>Run <b>{a.tool}</b> with the arguments above? It will really execute.</>
+                            : <>Decline <b>{a.tool}</b>? The agent is told it was declined.</>}
+                          <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                            <button disabled={deciding} onClick={decide} style={{ background: confirmApproval.approve ? '#22c55e' : '#ef4444', border: 'none', borderRadius: 6, padding: '4px 12px', color: '#fff', fontSize: 11, cursor: 'pointer' }}>{deciding ? 'Working...' : (confirmApproval.approve ? 'Yes, approve' : 'Yes, deny')}</button>
+                            <button disabled={deciding} onClick={() => setConfirmApproval(null)} style={{ background: '#444', border: 'none', borderRadius: 6, padding: '4px 12px', color: '#fff', fontSize: 11, cursor: 'pointer' }}>Back</button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -200,14 +268,9 @@ export default function FleetPanel({ wsEvent }) {
                   <div style={{ fontSize: 12, color: '#ccc', lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
                     {(m.content || '').slice(0, 1000)}{(m.content || '').length > 1000 ? '...' : ''}
                   </div>
-                  {m.tool_calls && m.tool_calls.length > 0 && (
+                  {m.role === 'tool' && m.name && (
                     <div style={{ marginTop: 4 }}>
-                      {m.tool_calls.map((tc, j) => (
-                        <span key={j} style={{ fontSize: 9, padding: '2px 6px', borderRadius: 3,
-                          background: '#10b98115', color: '#10b981', marginRight: 4 }}>
-                          {tc.function?.name || tc.name || 'tool'}
-                        </span>
-                      ))}
+                      <span style={{ fontSize: 9, padding: '2px 6px', borderRadius: 3, background: '#10b98115', color: '#10b981' }}>tool: {m.name}</span>
                     </div>
                   )}
                 </div>

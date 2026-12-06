@@ -28,9 +28,34 @@ function Stat({ label, value, color }) {
   );
 }
 
+const EXCERPT = 600;
+
 function PendingCard({ item, onRate, busy }) {
   const [note, setNote] = useState('');
   const [open, setOpen] = useState(false);
+  const [reply, setReply] = useState(item.reply_excerpt || '');
+  const [replyErr, setReplyErr] = useState('');
+  const [more, setMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  // reply_excerpt is often empty; the run's last assistant message is on its thread.
+  const toggle = async () => {
+    const next = !open; setOpen(next);
+    if (!next || reply || loading) return;
+    setLoading(true); setReplyErr('');
+    try {
+      if (!item.thread_id) throw new Error('this execution has no thread recorded');
+      const res = await fetch(`/api/fleet/threads/${encodeURIComponent(item.thread_id)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const t = await res.json();
+      const msgs = (t.messages || []).filter(m => m.role === 'assistant' && m.content);
+      const last = msgs[msgs.length - 1];
+      if (!last) throw new Error('the thread has no assistant reply');
+      setReply(String(last.content));
+    } catch (e) { setReplyErr(e.message); }
+    finally { setLoading(false); }
+  };
+  const shown = more || reply.length <= EXCERPT ? reply : reply.slice(0, EXCERPT) + '…';
   return (
     <div style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 10, padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'flex-start' }}>
@@ -50,8 +75,11 @@ function PendingCard({ item, onRate, busy }) {
         </div>
       </div>
       {item.critique && <div style={{ fontSize: 11, color: C.amber, fontStyle: 'italic' }}>Judge: {item.critique}</div>}
-      <button onClick={() => setOpen(o => !o)} style={{ ...btn(C.dim), alignSelf: 'flex-start', padding: '2px 8px', fontSize: 11 }}>{open ? 'hide reply' : 'show reply'}</button>
-      {open && <pre style={{ fontSize: 11, whiteSpace: 'pre-wrap', color: C.text, background: '#0a0a0f', border: `1px solid ${C.border}`, borderRadius: 6, padding: 8, maxHeight: 220, overflow: 'auto', margin: 0 }}>{item.reply_excerpt || '(no reply recorded)'}</pre>}
+      <button onClick={toggle} style={{ ...btn(C.dim), alignSelf: 'flex-start', padding: '2px 8px', fontSize: 11 }}>{open ? 'hide reply' : 'show reply'}</button>
+      {open && loading && <div style={{ fontSize: 11, color: C.dim }}>loading reply…</div>}
+      {open && replyErr && <div style={{ fontSize: 11, color: C.red }}>Could not load the reply: {replyErr}</div>}
+      {open && !loading && !replyErr && <pre style={{ fontSize: 11, whiteSpace: 'pre-wrap', color: C.text, background: '#0a0a0f', border: `1px solid ${C.border}`, borderRadius: 6, padding: 8, maxHeight: more ? 480 : 220, overflow: 'auto', margin: 0 }}>{shown || '(no reply recorded)'}</pre>}
+      {open && reply.length > EXCERPT && <button onClick={() => setMore(m => !m)} style={{ ...btn(C.dim), alignSelf: 'flex-start', padding: '2px 8px', fontSize: 11 }}>{more ? 'show less' : 'show more'}</button>}
       <input value={note} onChange={e => setNote(e.target.value)} placeholder="optional note — the agent will see it in its memory"
         style={{ background: '#0a0a0f', border: `1px solid ${C.border}`, borderRadius: 6, padding: '6px 8px', color: C.text, fontSize: 12 }} />
     </div>
@@ -73,9 +101,14 @@ export default function FeedbackPanel({ wsEvent }) {
 
   const load = useCallback(async () => {
     try {
-      const [p, h] = await Promise.all([fetch('/api/goal-executor/feedback/pending?limit=40'), fetch('/api/goal-executor/feedback?limit=50')]);
+      const [p, h, hx, st] = await Promise.all([fetch('/api/goal-executor/feedback/pending?limit=40'), fetch('/api/goal-executor/feedback?limit=50'), fetch('/api/goal-executor/history?limit=200'), fetch('/api/goal-executor/feedback/stats')]);
+      if (!p.ok || !h.ok) throw new Error(`HTTP ${p.ok ? h.status : p.status}`);
       const pj = await p.json(); const hj = await h.json();
-      setPending(pj.pending || []); setHistory(hj.feedback || []); setStats(hj.stats || null); setError('');
+      // the pending list carries no thread id; the execution history does
+      const threads = {};
+      if (hx.ok) for (const e of (await hx.json()).executions || []) if (e.thread_id) threads[e.id] = e.thread_id;
+      if (st.ok) hj.stats = await st.json();
+      setPending((pj.pending || []).map(it => ({ ...it, thread_id: it.thread_id || threads[it.exec_id] || null }))); setHistory(hj.feedback || []); setStats(hj.stats || null); setError('');
     } catch (e) { setError(e.message); }
   }, []);
 
@@ -121,6 +154,18 @@ export default function FeedbackPanel({ wsEvent }) {
           <Stat label="👎" value={stats.down} color={C.red} />
           <Stat label="judge agreed with you" value={stats.machineAgreement == null ? '—' : `${Math.round(stats.machineAgreement * 100)}%`} color={C.amber} />
         </div>
+      )}
+      {stats?.byAgent?.length > 0 && (
+        <details style={{ fontSize: 12 }}>
+          <summary style={{ cursor: 'pointer', color: C.dim }}>Votes per agent (30d)</summary>
+          <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 6, fontSize: 11 }}>
+            <thead><tr style={{ color: C.dim, textAlign: 'left' }}><th>Agent</th><th>Rated</th><th>👍</th><th>👎</th><th>Approval</th></tr></thead>
+            <tbody>{stats.byAgent.map(a => (
+              <tr key={a.agent_id} style={{ borderTop: `1px solid ${C.border}` }}>
+                <td style={{ color: C.purple, padding: '3px 0' }}>{a.agent_id}</td><td>{a.n}</td><td style={{ color: C.green }}>{a.up}</td><td style={{ color: C.red }}>{a.down}</td><td>{a.n ? Math.round(a.up / a.n * 100) + '%' : '—'}</td>
+              </tr>))}</tbody>
+          </table>
+        </details>
       )}
       {flash && <div style={{ fontSize: 12, color: C.green }}>{flash}</div>}
       {error && <div style={{ fontSize: 12, color: C.red }}>{error}</div>}

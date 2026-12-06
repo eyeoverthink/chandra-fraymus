@@ -110,7 +110,7 @@ export default function ObservatoryPanel({ wsEvent }) {
   (data.chains?.runs || []).forEach(r => { chainStatusCounts[r.status] = (chainStatusCounts[r.status] || 0) + 1; });
   const memoryItems = (data.memory?.categories || []).map(c => ({ label: c.category, value: c.count }));
   const nsItems = (data.memory?.vertisoNamespaces || []).map(n => ({ label: n.namespace, value: n.count }));
-  const verifierData = (data.verifier?.loops || []).map(v => ({ value: v.status === 'approved' ? 1 : 0 }));
+  const verifierData = (data.verifier?.loops || []).map(v => ({ value: v.status === 'passed' ? 1 : 0 }));
 
   return (
     <div style={{ padding: '16px 20px', fontFamily: 'system-ui, -apple-system, sans-serif', color: C.text, maxHeight: '100%', overflowY: 'auto' }}>
@@ -140,12 +140,27 @@ export default function ObservatoryPanel({ wsEvent }) {
         <StatPill label="Heart Readings" value={data.heart?.timeline?.length || 0} color={C.pink} />
         <StatPill label="Dreams" value={data.dreams?.count || 0} color={C.purple} />
         <StatPill label="Consciousness" value={data.consciousness?.passRate != null ? `${data.consciousness.passRate}%` : '—'} color={C.teal} sub="pass rate" />
-        <StatPill label="Chain Success" value={data.chains?.successRate != null ? `${data.chains.successRate}%` : '—'} color={C.green} sub={`${data.chains?.runs?.length || 0} runs`} />
+        <StatPill label="Chain Success" value={data.chains?.successRate != null ? `${data.chains.successRate}%` : '—'} color={C.green} sub={`n=${data.chains?.n ?? data.chains?.runs?.length ?? 0} in ${days}d`} />
         <StatPill label="Verifier" value={data.verifier?.successRate != null ? `${data.verifier.successRate}%` : '—'} color={C.blue} sub={`${data.verifier?.loops?.length || 0} loops`} />
         <StatPill label="Goals" value={data.goals?.proposals?.length || 0} color={C.amber} />
         <StatPill label="Forged" value={data.evolution?.forgedAgents || 0} color={C.accent} sub="agents" />
         <StatPill label="Synthesized" value={data.evolution?.synthesizedWorkflows || 0} color={C.accent} sub="workflows" />
       </div>
+
+      {/* Scorecard: what the system measures about itself */}
+      {data.scorecard && (() => {
+        const sc = data.scorecard, qt = sc.qualityTrend;
+        const sev = (sc.findings || []).map(f => `${f.c} ${String(f.severity).toLowerCase()}`).join(', ') || 'none open';
+        const last = qt?.daily?.length ? qt.daily[qt.daily.length - 1] : null;
+        return (
+          <div style={{ display: 'flex', gap: 10, marginBottom: 16, flexWrap: 'wrap' }}>
+            <StatPill label="Capability g (auto)" value={sc.gAuto?.g_score != null ? sc.gAuto.g_score.toFixed(2) : '—'} color={C.teal} sub={sc.gDirect?.g_score != null ? `direct ${sc.gDirect.g_score.toFixed(2)}` : 'no direct run'} />
+            <StatPill label="Goal quality" value={last?.mean != null ? last.mean.toFixed(2) : '—'} color={C.green} sub={qt?.slope != null ? `slope ${qt.slope > 0 ? '+' : ''}${qt.slope}/day` : 'trend n/a'} />
+            <StatPill label="Self-audit open" value={(sc.findings || []).reduce((a, f) => a + f.c, 0)} color={C.amber} sub={sev} />
+            <StatPill label="Dreams waiting" value={sc.dreamsWaiting ?? '—'} color={C.purple} sub="dream bridge" />
+          </div>
+        );
+      })()}
 
       {/* Grid of temporal cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 12 }}>
@@ -187,8 +202,22 @@ export default function ObservatoryPanel({ wsEvent }) {
         <TimelineCard title="Verifier Loops" color={C.blue} icon="🔬">
           <MiniSparkline data={verifierData} color={C.blue} width={270} height={35} />
           <div style={{ marginTop: 6, fontSize: 11, color: C.dim }}>
-            {data.verifier?.loops?.length || 0} total, {data.verifier?.loops?.filter(v => v.status === 'approved').length || 0} approved
+            {data.verifier?.loops?.length || 0} total, {data.verifier?.loops?.filter(v => v.status === 'passed').length || 0} passed
           </div>
+        </TimelineCard>
+
+        <TimelineCard title="Model Calls (card ledger)" color={C.blue} icon="🖥">
+          {data.modelRouting?.total > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+              <div style={{ color: C.dim }}>{data.modelRouting.total} calls in {Math.round(data.modelRouting.hours / 24)}d, {data.modelRouting.successRate}% ok</div>
+              {data.modelRouting.byMachine.map(m => (
+                <div key={m.machine} style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: C.text }}>{m.machine}</span>
+                  <span style={{ color: C.dim }}>{m.calls} calls · {m.meanSeconds ?? '—'}s avg · {m.calls - (m.ok || 0)} failed</span>
+                </div>
+              ))}
+            </div>
+          ) : <div style={{ color: C.dim, fontSize: 11 }}>No model calls recorded in this period. Source: card_ledger.</div>}
         </TimelineCard>
 
         <TimelineCard title="Goal Proposals" color={C.amber} icon="🎯">

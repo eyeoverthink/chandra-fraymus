@@ -36,6 +36,10 @@ export const SITES = [
 let browser = null, starting = null;
 const tabs = new Map();          // id -> page
 let nextId = 1;
+let profileDir = PROFILE_DIR;
+let launcher = opts => puppeteer.default.launch(opts);
+let lastExit = null;             // why the window last went away: { at, ageMs, code, signal, lock, immediate, reason }
+let openedAt = 0;
 
 /** Pure: is this cookie list proof of a login on that site? (true / false, or null when no cookie can tell) */
 export function loggedInFrom(cookies, site) {
@@ -51,28 +55,82 @@ export function chromePath(env = process.env) {
   return null;
 }
 
+/** Chrome keeps one lock in its profile while it runs (SingletonLock on Linux/macOS, lockfile on Windows). */
+export function profileLockPresent(dir = profileDir) {
+  return ['SingletonLock', 'lockfile', 'SingletonSocket'].some(f => { try { return existsSync(join(dir, f)); } catch { return false; } });
+}
+
+/** Pure: say in plain words why the window went away. `immediate` = it went within IMMEDIATE_MS of opening. */
+export const IMMEDIATE_MS = 8000;
+export function explainExit({ ageMs, code = null, signal = null, lock = false, closedByUs = false }) {
+  if (closedByUs) return 'The window was closed from Chandra (Close window).';
+  const how = signal ? `signal ${signal}` : code != null ? `exit ${code}` : 'exit unknown';
+  if (ageMs < IMMEDIATE_MS) {
+    return lock
+      ? `Chrome closed right after opening (${how}). Another Chrome was already using the social profile (a profile lock was present), so the new window handed off to it and quit. Close the other Chrome that uses data/social-profile and open again.`
+      : `Chrome closed right after opening (${how}) - usually another Chrome is using the profile or Chrome crashed.`;
+  }
+  return `The window closed after ${Math.round(ageMs / 1000)} s (${how}): someone closed it, or Chrome exited.`;
+}
+
+/** Keep one blank tab open at all times: closing the last site tab must not end the browser. */
+async function keepSpare(b) {
+  try {
+    if (closing) return;
+    // closing the window with its X closes every tab one by one before the browser disconnects: wait a moment, so a
+    // closing window is not reopened by its own last tab (review 2026-12-06, S2)
+    await new Promise(r => setTimeout(r, 400));
+    if (closing || !b.connected) return;
+    const open = [...tabs.values()].filter(p => !p.isClosed());
+    if (open.length === 0) { await b.newPage(); }
+  } catch (e) { console.error('[social] spare tab:', e.message); }
+}
+const isBlank = p => /^about:blank$|^chrome:\/\/newtab/.test(p.url());
+
 async function ensureBrowser() {
   if (browser?.connected) return browser;
   if (starting) return starting;
   if (!puppeteer) throw Object.assign(new Error('puppeteer is not installed'), { status: 503 });
-  mkdirSync(PROFILE_DIR, { recursive: true });
+  mkdirSync(profileDir, { recursive: true });
   starting = (async () => {
     const exe = chromePath();
-    const b = await puppeteer.default.launch({
-      headless: false, userDataDir: PROFILE_DIR, defaultViewport: null, ...(exe ? { executablePath: exe } : {}),
+    const lock = profileLockPresent();
+    const b = await launcher({
+      headless: false, userDataDir: profileDir, defaultViewport: null, ...(exe ? { executablePath: exe } : {}),
       // no automation banner or flag: sites often refuse sign-in in a browser that announces it is automated
       ignoreDefaultArgs: ['--enable-automation'],
       args: ['--window-size=1280,900', '--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
     });
-    b.on('disconnected', () => { browser = null; tabs.clear(); });
+    openedAt = Date.now(); lastExit = null;
+    let exit = null;
+    const proc = typeof b.process === 'function' ? b.process() : null;
+    proc?.once?.('exit', (code, signal) => { exit = { code, signal }; });
+    b.on('disconnected', () => {
+      const ageMs = Date.now() - openedAt, closedByUs = closing;
+      // the child's exit event can land a moment after the socket drops
+      setTimeout(() => {
+        const e = exit || { code: proc?.exitCode ?? null, signal: proc?.signalCode ?? null };
+        lastExit = { at: Date.now(), ageMs, code: e.code, signal: e.signal, lock, immediate: ageMs < IMMEDIATE_MS && !closedByUs, reason: explainExit({ ageMs, code: e.code, signal: e.signal, lock, closedByUs }) };
+        console.error(`[social] browser disconnected after ${Math.round(ageMs / 1000)} s (code ${e.code}, signal ${e.signal}, profile lock before launch: ${lock}): ${lastExit.reason}`);
+      }, 250).unref?.();
+      browser = null; tabs.clear();
+    });
     // keep track of tabs, including ones the person opens
-    const track = async target => { if (target.type() !== 'page') return; const page = await target.page().catch(() => null); if (page && ![...tabs.values()].includes(page)) { const id = `t${nextId++}`; tabs.set(id, page); page.once('close', () => tabs.delete(id)); } };
+    const track = async target => { if (target.type() !== 'page') return; const page = await target.page().catch(() => null); if (page && ![...tabs.values()].includes(page)) { const id = `t${nextId++}`; tabs.set(id, page); page.once('close', () => { tabs.delete(id); keepSpare(b); }); } };
     b.on('targetcreated', track);
     for (const t of b.targets()) await track(t);
     browser = b; starting = null;
     return b;
   })().catch(e => { starting = null; throw e; });
   return starting;
+}
+let closing = false;
+
+/** For tests only: swap the launcher and profile folder, and forget state. */
+export function __testHooks({ launch, dir } = {}) {
+  if (launch) launcher = launch;
+  if (dir) profileDir = dir;
+  browser = null; starting = null; tabs.clear(); lastExit = null; closing = false;
 }
 
 const tabOf = id => { const p = tabs.get(id); if (!p || p.isClosed()) throw Object.assign(new Error(`no tab ${id} (it may have been closed)`), { status: 404 }); return p; };
@@ -85,7 +143,9 @@ export async function socialStatus() {
   return {
     available: !!puppeteer, running, browser: chromePath() ? 'Chrome (installed)' : 'Chromium (puppeteer)', profile: 'data/social-profile',
     sites: SITES.map(s => ({ id: s.id, label: s.label, url: s.url, loggedIn: running ? loggedInFrom(cookies, s) : null })),
-    tabs: running ? await Promise.all([...tabs.entries()].filter(([, p]) => !p.isClosed()).map(([id, p]) => tabInfo(id, p))) : [],
+    // the spare blank tab that keeps the window alive is not shown
+    tabs: running ? await Promise.all([...tabs.entries()].filter(([, p]) => !p.isClosed() && !isBlank(p)).map(([id, p]) => tabInfo(id, p))) : [],
+    lastExit, profileLocked: profileLockPresent(), error: !running && lastExit?.reason ? lastExit.reason : null,
   };
 }
 
@@ -104,6 +164,8 @@ export async function openSocial(target) {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(e => console.error('[social] open:', e.message));
   }
   await page.bringToFront().catch(() => {});
+  // opening a site used the blank tab: put a new spare in the background so the window never has zero tabs
+  if (![...tabs.values()].some(p => p !== page && !p.isClosed() && isBlank(p))) { try { await b.newPage(); } catch (e) { console.error('[social] spare tab:', e.message); } }
   let id = [...tabs.entries()].find(([, p]) => p === page)?.[0];
   if (!id) { id = `t${nextId++}`; tabs.set(id, page); page.once('close', () => tabs.delete(id)); }   // the created-tab event may not have arrived yet
   return tabInfo(id, page);
@@ -147,4 +209,4 @@ export async function typeSocial(id, { text, selector = null }) {
   return { typed: String(text || '').length, url: page.url() };
 }
 
-export async function closeSocial() { if (browser) { await browser.close().catch(() => {}); browser = null; tabs.clear(); } return { running: false }; }
+export async function closeSocial() { if (browser) { closing = true; await browser.close().catch(() => {}); browser = null; tabs.clear(); setTimeout(() => { closing = false; }, 1000).unref?.(); } return { running: false }; }

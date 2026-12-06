@@ -1,12 +1,19 @@
 import { useState, useEffect, useCallback } from 'react';
 
+const platformsOf = (v) => {
+  if (Array.isArray(v)) return v;
+  try { const x = JSON.parse(v || '[]'); return Array.isArray(x) ? x : []; } catch (e) { console.warn('[calendar] unreadable platforms:', e.message); return String(v || '').split(',').map(s => s.trim()).filter(Boolean); }
+};
+const readJson = async (res) => { const d = await res.json().catch(() => ({})); if (!res.ok) throw new Error(d.error || res.statusText); return d; };
+
 export default function CalendarPanel({ wsEvent }) {
   const [items, setItems] = useState([]);
   const [stats, setStats] = useState(null);
   const [tab, setTab] = useState('upcoming');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [scheduleForm, setScheduleForm] = useState({ topic: '', format: 'short_video', platforms: 'youtube,tiktok,instagram' });
+  const [scheduleForm, setScheduleForm] = useState({ topic: '', format: 'short_video', platforms: 'youtube,tiktok,instagram', when: '' });
+  const [note, setNote] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -15,9 +22,9 @@ export default function CalendarPanel({ wsEvent }) {
         fetch('/api/calendar?limit=50'),
         fetch('/api/calendar/stats'),
       ]);
-      const calData = await calRes.json();
+      const calData = await readJson(calRes);
       setItems(calData.items || []);
-      setStats(await statsRes.json());
+      setStats(await readJson(statsRes));
     } catch (e) { setError(e.message); }
   }, []);
 
@@ -34,7 +41,8 @@ export default function CalendarPanel({ wsEvent }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ count: 5, daysAhead: 7 }),
       });
-      const data = await res.json();
+      const data = await readJson(res);
+      setNote(data.suggestions?.length ? `The model added ${data.suggestions.length} suggestions as reminders.` : 'The model returned no usable suggestions.');
       if (data.suggestions?.length) await load();
     } catch (e) { setError(e.message); }
     setLoading(false);
@@ -44,8 +52,9 @@ export default function CalendarPanel({ wsEvent }) {
     setLoading(true);
     try {
       const res = await fetch('/api/calendar/learn-patterns', { method: 'POST' });
-      const data = await res.json();
-      if (data.patterns !== undefined) await load();
+      const data = await readJson(res);
+      setNote(data.patterns ? `Learned ${data.patterns} timing patterns from analytics.` : `No patterns learned: ${data.note || 'no analytics data'}.`);
+      await load();
     } catch (e) { setError(e.message); }
     setLoading(false);
   };
@@ -54,16 +63,18 @@ export default function CalendarPanel({ wsEvent }) {
     if (!scheduleForm.topic.trim()) return;
     setLoading(true);
     try {
-      await fetch('/api/calendar/schedule', {
+      const when = scheduleForm.when ? new Date(scheduleForm.when).getTime() : undefined;
+      await readJson(await fetch('/api/calendar/schedule', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           topic: scheduleForm.topic,
           format: scheduleForm.format,
           platforms: scheduleForm.platforms.split(',').map(s => s.trim()).filter(Boolean),
+          ...(when && !Number.isNaN(when) ? { scheduledAt: when } : {}),
         }),
-      });
-      setScheduleForm({ topic: '', format: 'short_video', platforms: 'youtube,tiktok,instagram' });
+      }));
+      setScheduleForm({ topic: '', format: 'short_video', platforms: 'youtube,tiktok,instagram', when: '' });
       await load();
     } catch (e) { setError(e.message); }
     setLoading(false);
@@ -71,8 +82,15 @@ export default function CalendarPanel({ wsEvent }) {
 
   const cancelItem = async (id) => {
     try {
-      await fetch(`/api/calendar/${id}`, { method: 'DELETE' });
-      setItems(prev => prev.filter(i => i.id !== id));
+      await readJson(await fetch(`/api/calendar/${id}`, { method: 'DELETE' }));
+      await load();
+    } catch (e) { setError(e.message); }
+  };
+
+  const markDone = async (id) => {
+    try {
+      await readJson(await fetch(`/api/calendar/${id}/status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'completed', outcome: 'marked done by hand' }) }));
+      await load();
     } catch (e) { setError(e.message); }
   };
 
@@ -98,7 +116,12 @@ export default function CalendarPanel({ wsEvent }) {
   return (
     <div style={{ padding: 16, color: '#e2e8f0' }}>
       <h2 style={{ margin: '0 0 4px', fontSize: 20, color: '#f59e0b' }}>Intelligent Content Calendar</h2>
-      <p style={{ margin: '0 0 16px', fontSize: 13, color: '#94a3b8' }}>AI-powered scheduling from analytics, revenue, and daemon dreams</p>
+      <p style={{ margin: '0 0 8px', fontSize: 13, color: '#94a3b8' }}>A list of planned content with dates. You add items, or a local model suggests some from dream notes and analytics.</p>
+      <div style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: 6, padding: '8px 12px', marginBottom: 12, fontSize: 12, color: '#cbd5e1' }}>
+        Items here are <strong>reminders</strong>: nothing makes or posts them when their time comes, and "Completed" only changes when you mark an item done.
+        To make something now, use Content Repurposing or Make. The Distribution panel keeps its own schedule that writes drafts when an entry is due.
+      </div>
+      {note && <div style={{ fontSize: 12, color: '#fcd34d', marginBottom: 10 }}>{note}</div>}
 
       {error && <div style={{ background: '#7f1d1d', border: '1px solid #dc2626', borderRadius: 6, padding: '8px 12px', marginBottom: 12, fontSize: 13 }}>{error}</div>}
 
@@ -107,8 +130,14 @@ export default function CalendarPanel({ wsEvent }) {
           <StatCard label="Scheduled" value={stats.scheduled || 0} color="#f59e0b" />
           <StatCard label="Completed" value={stats.completed || 0} color="#10b981" />
           <StatCard label="Total" value={stats.total || 0} color="#6366f1" />
-          <StatCard label="Patterns" value={stats.patterns?.length || 0} color="#8b5cf6" />
+          <StatCard label="Past due, not done" value={stats.overdue || 0} color="#ef4444" />
+          <StatCard label="Timing patterns" value={stats.patternCount ?? stats.patterns?.length ?? 0} color="#8b5cf6" />
         </div>
+      )}
+      {stats && !(stats.patternCount > 0) && (
+        <p style={{ fontSize: 12, color: '#64748b', margin: '-8px 0 12px' }}>
+          Timing patterns are learned only from engagement analytics of posted content ({stats.analyticsRows || 0} rows so far){stats.analyticsRows ? '; at least 2 posts in the same day and hour are needed for a pattern' : ', so there is nothing to learn from yet'}.
+        </p>
       )}
 
       <div style={{ display: 'flex', gap: 6, marginBottom: 12, flexWrap: 'wrap' }}>
@@ -124,18 +153,18 @@ export default function CalendarPanel({ wsEvent }) {
       <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
         <button onClick={suggest} disabled={loading}
           style={{ padding: '8px 16px', borderRadius: 6, border: 'none', cursor: 'pointer', background: '#f59e0b', color: '#000', fontSize: 13 }}>
-          {loading ? 'Suggesting...' : 'AI Suggest'}
+          {loading ? 'Working...' : 'Model suggestions'}
         </button>
         <button onClick={learnPatterns} disabled={loading}
           style={{ padding: '8px 16px', borderRadius: 6, border: 'none', cursor: 'pointer', background: '#8b5cf6', color: '#fff', fontSize: 13 }}>
-          {loading ? 'Learning...' : 'Learn Patterns'}
+          {loading ? 'Working...' : 'Learn timing patterns'}
         </button>
       </div>
 
       {(tab === 'upcoming' || tab === 'past') && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {(tab === 'upcoming' ? upcoming : past).length === 0 && (
-            <p style={{ color: '#64748b', fontSize: 13 }}>{tab === 'upcoming' ? 'No upcoming items. Try AI Suggest!' : 'No past items yet.'}</p>
+            <p style={{ color: '#64748b', fontSize: 13 }}>{tab === 'upcoming' ? 'No upcoming items. Add one under Schedule.' : 'No past items yet.'}</p>
           )}
           {(tab === 'upcoming' ? upcoming : past).map(item => (
             <div key={item.id} style={{ background: '#1e293b', borderRadius: 8, padding: 12, borderLeft: `3px solid ${priorityColor(item.priority)}` }}>
@@ -144,7 +173,7 @@ export default function CalendarPanel({ wsEvent }) {
                 <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 4,
                   background: item.status === 'scheduled' ? '#1e3a5f' : item.status === 'completed' ? '#065f46' : '#7f1d1d',
                   color: item.status === 'scheduled' ? '#93c5fd' : item.status === 'completed' ? '#6ee7b7' : '#fca5a5' }}>
-                  {item.status}
+                  {item.status === 'scheduled' && item.scheduled_at <= now ? 'past due' : item.status}
                 </span>
               </div>
               <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 4 }}>
@@ -152,14 +181,21 @@ export default function CalendarPanel({ wsEvent }) {
               </div>
               {item.reasoning && <div style={{ fontSize: 12, color: '#64748b', fontStyle: 'italic', marginBottom: 6 }}>{item.reasoning}</div>}
               <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                {JSON.parse(item.platforms || '[]').map(p => (
+                {platformsOf(item.platforms).map(p => (
                   <span key={p} style={{ fontSize: 11, padding: '1px 6px', borderRadius: 3, background: '#334155', color: '#cbd5e1' }}>{p}</span>
                 ))}
+                {item.outcome && <span style={{ fontSize: 11, color: '#64748b' }}>{item.outcome}</span>}
                 {item.status === 'scheduled' && (
-                  <button onClick={() => cancelItem(item.id)}
-                    style={{ marginLeft: 'auto', padding: '2px 10px', borderRadius: 4, border: '1px solid #dc2626', background: 'transparent', color: '#dc2626', cursor: 'pointer', fontSize: 11 }}>
-                    Cancel
-                  </button>
+                  <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+                    <button onClick={() => markDone(item.id)}
+                      style={{ padding: '2px 10px', borderRadius: 4, border: '1px solid #10b981', background: 'transparent', color: '#10b981', cursor: 'pointer', fontSize: 11 }}>
+                      Mark done
+                    </button>
+                    <button onClick={() => cancelItem(item.id)}
+                      style={{ padding: '2px 10px', borderRadius: 4, border: '1px solid #dc2626', background: 'transparent', color: '#dc2626', cursor: 'pointer', fontSize: 11 }}>
+                      Cancel
+                    </button>
+                  </span>
                 )}
               </div>
             </div>
@@ -193,6 +229,11 @@ export default function CalendarPanel({ wsEvent }) {
                 style={{ width: '100%', padding: '8px 12px', borderRadius: 6, border: '1px solid #334155', background: '#0f172a', color: '#e2e8f0', fontSize: 13, boxSizing: 'border-box' }} />
             </div>
           </div>
+          <div style={{ marginBottom: 12 }}>
+            <label style={{ display: 'block', fontSize: 12, color: '#94a3b8', marginBottom: 4 }}>When (empty = this time tomorrow)</label>
+            <input type="datetime-local" value={scheduleForm.when} onChange={e => setScheduleForm(p => ({ ...p, when: e.target.value }))}
+              style={{ padding: '8px 12px', borderRadius: 6, border: '1px solid #334155', background: '#0f172a', color: '#e2e8f0', fontSize: 13 }} />
+          </div>
           <button onClick={scheduleItem} disabled={loading || !scheduleForm.topic.trim()}
             style={{ padding: '8px 20px', borderRadius: 6, border: 'none', cursor: 'pointer', background: '#f59e0b', color: '#000', fontSize: 13 }}>
             Schedule
@@ -203,7 +244,7 @@ export default function CalendarPanel({ wsEvent }) {
       {tab === 'patterns' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {(!stats?.patterns || stats.patterns.length === 0) && (
-            <p style={{ color: '#64748b', fontSize: 13 }}>No timing patterns learned yet. Click "Learn Patterns" to analyze your analytics data.</p>
+            <p style={{ color: '#64748b', fontSize: 13 }}>No timing patterns learned yet. They come from engagement analytics of posted content ({stats?.analyticsRows || 0} rows exist).</p>
           )}
           {stats?.patterns?.map((p, i) => (
             <div key={p.id || i} style={{ background: '#1e293b', borderRadius: 8, padding: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>

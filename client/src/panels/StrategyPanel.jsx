@@ -10,6 +10,14 @@ const PATH_ICONS = {
   decompose: '◎', verify_loop: '✓', fallback: '?',
 };
 
+// created_at is UTC text 'YYYY-MM-DD HH:MM:SS' (or epoch ms); parse text as UTC
+const when = (v) => {
+  if (v == null) return '';
+  const d = typeof v === 'number' ? new Date(v) : new Date(String(v).replace(' ', 'T') + 'Z');
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+};
+const errorOf = (s) => (s?.result && typeof s.result === 'object' && s.result.error) ? String(s.result.error) : '';
+
 function StatCard({ label, value, sub }) {
   return (
     <div style={{ background: '#1a1a2e', borderRadius: 8, padding: '14px 16px', minWidth: 100 }}>
@@ -111,7 +119,12 @@ export default function StrategyPanel({ wsEvent }) {
     return (
       <div style={{ padding: 20, color: '#e0e0e0', fontFamily: 'system-ui' }}>
         <button onClick={() => setDetail(null)} style={{ background: 'none', border: 'none', color: '#0d9488', cursor: 'pointer', marginBottom: 12, fontSize: 13 }}>← Back</button>
-        <h3 style={{ margin: 0, color: '#0d9488' }}>Strategy: {detail.task?.slice(0, 80)}</h3>
+        <h3 style={{ margin: 0, color: '#0d9488' }}>Strategy</h3>
+        <div style={{ fontSize: 13, marginTop: 6, whiteSpace: 'pre-wrap', lineHeight: 1.5 }}>{detail.task}</div>
+        {detail.context && <div style={{ fontSize: 12, color: '#888', marginTop: 4, whiteSpace: 'pre-wrap' }}>Context: {detail.context}</div>}
+        <div style={{ fontSize: 11, color: '#666', marginTop: 4 }}>{when(detail.created_at)}</div>
+        {errorOf(detail) && <div style={{ marginTop: 10, background: '#200a0a', borderLeft: '3px solid #ef4444', padding: '8px 10px', fontSize: 12, color: '#fca5a5', borderRadius: '0 4px 4px 0' }}>Why it failed: {errorOf(detail)}</div>}
+        {detail.status === 'error' && !errorOf(detail) && <div style={{ marginTop: 10, fontSize: 12, color: '#ef4444' }}>Status is error but the row holds no reason.</div>}
         <div style={{ display: 'flex', gap: 12, marginTop: 12, flexWrap: 'wrap' }}>
           <StatCard label="Path" value={detail.execution_path?.replace(/_/g, ' ') || 'pending'} />
           <StatCard label="Quality" value={detail.outcome_score != null ? Math.round(detail.outcome_score * 100) + '%' : '—'} />
@@ -174,6 +187,9 @@ export default function StrategyPanel({ wsEvent }) {
         <span style={{ fontSize: 22 }}>🧭</span>
         <h2 style={{ margin: 0, color: '#0d9488' }}>Strategy Engine</h2>
       </div>
+      <div style={{ fontSize: 12, color: '#777', marginBottom: 12 }}>
+        Analyzes a task and picks how to run it (one agent, swarm, debate, pipeline...). Rows come from this panel and the command bar only; nothing runs it on its own. Source: /api/intelligence/strategies.
+      </div>
 
       <div style={{ display: 'flex', gap: 4, marginBottom: 16 }}>
         {TABS.map(t => (
@@ -192,6 +208,7 @@ export default function StrategyPanel({ wsEvent }) {
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 16 }}>
             <StatCard label="Total" value={stats.total} />
             <StatCard label="Completed" value={stats.completed} />
+            <StatCard label="Errors" value={sessions.filter(x => x.status === 'error').length} sub={`in the last ${sessions.length} sessions`} />
             <StatCard label="Avg Quality" value={stats.avgQuality != null ? Math.round(stats.avgQuality * 100) + '%' : '—'} />
             <StatCard label="Avg Duration" value={stats.avgDurationMs ? (stats.avgDurationMs / 1000).toFixed(1) + 's' : '—'} />
           </div>
@@ -237,17 +254,18 @@ export default function StrategyPanel({ wsEvent }) {
               borderLeft: `3px solid ${s.status === 'completed' ? '#10b981' : s.status === 'planned' ? '#0d9488' : s.status === 'executing' ? '#f59e0b' : '#ef4444'}`,
             }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div style={{ fontSize: 13, fontWeight: 600 }}>{s.task?.slice(0, 60)}</div>
+                <div style={{ fontSize: 13, fontWeight: 600, whiteSpace: 'pre-wrap' }}>{s.task}</div>
                 <span style={{
                   padding: '2px 8px', borderRadius: 10, fontSize: 10, fontWeight: 600, color: '#fff',
                   background: s.status === 'completed' ? '#10b981' : s.status === 'planned' ? '#0d9488' : s.status === 'executing' ? '#f59e0b' : '#ef4444',
                 }}>{s.status}</span>
               </div>
+              {errorOf(s) && <div style={{ fontSize: 11, color: '#fca5a5', marginTop: 6 }}>{errorOf(s).slice(0, 220)}</div>}
               <div style={{ display: 'flex', gap: 12, marginTop: 6, fontSize: 11, color: '#888', alignItems: 'center' }}>
                 {s.execution_path && <PathBadge path={s.execution_path} />}
                 {s.outcome_score != null && <span>quality: {Math.round(s.outcome_score * 100)}%</span>}
                 {s.duration_ms && <span>{(s.duration_ms / 1000).toFixed(1)}s</span>}
-                <span>{new Date(s.created_at).toLocaleString()}</span>
+                <span>{when(s.created_at)}</span>
               </div>
             </div>
           ))}
@@ -275,7 +293,7 @@ export default function StrategyPanel({ wsEvent }) {
             <label style={{ fontSize: 12, color: '#888', display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
               <input type="checkbox" checked={autoExecute} onChange={e => setAutoExecute(e.target.checked)}
                 style={{ accentColor: '#0d9488' }} />
-              Auto-execute (analyze + run through recommended path)
+              Auto-execute (analyze + run through recommended path; this starts real agent runs and costs model time)
             </label>
           </div>
 

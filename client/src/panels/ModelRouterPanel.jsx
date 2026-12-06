@@ -1,230 +1,146 @@
 import React, { useState, useEffect, useCallback } from 'react';
 
+// Model Pool (2026-12-06). This drawer used to read model_routing_log, which only the Needle GPU queue writes, so it
+// showed 0 forever while every model call really went through the model pool (server/intelligence/model-pool.js).
+// It now shows the pool itself: the machines in MODEL_HOSTS order, whether each can take a call now and why not,
+// measured speeds, and what the calls of the last hours were (card_ledger kind='model': one row per pool call).
+
 const C = {
-  bg: '#0a0a0f', card: '#111118', border: '#1e1e2a',
-  text: '#e0e0e0', dim: '#666', accent: '#2563eb',
-  green: '#10b981', red: '#ef4444', amber: '#f59e0b',
-  purple: '#a78bfa', teal: '#14b8a6', cyan: '#06b6d4',
+  card: '#111118', border: '#1e1e2a', text: '#e0e0e0', dim: '#777', accent: '#2563eb',
+  green: '#10b981', red: '#ef4444', amber: '#f59e0b', teal: '#14b8a6',
 };
 
-const TIER_COLORS = { light: C.teal, standard: C.accent, heavy: C.purple, premium: C.amber };
+const Th = ({ children, right }) => <th style={{ textAlign: right ? 'right' : 'left', fontWeight: 500, color: C.dim, padding: '4px 6px', fontSize: 10 }}>{children}</th>;
+const Td = ({ children, right, color }) => <td style={{ textAlign: right ? 'right' : 'left', padding: '4px 6px', color: color || C.text, fontSize: 11, verticalAlign: 'top' }}>{children}</td>;
+const ago = t => { if (!t) return '—'; const s = Math.round((Date.now() - t) / 1000); return s < 90 ? `${s} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`; };
+const modelOf = d => { try { return JSON.parse(d || '{}').model || ''; } catch { return ''; } };
+const pct = (ok, n) => n ? `${Math.round((ok / n) * 100)}%` : '—';
 
-function StatCard({ label, value, color, suffix }) {
+function Section({ title, note, children }) {
   return (
-    <div style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 8, padding: '10px 14px', textAlign: 'center', flex: 1 }}>
-      <div style={{ fontSize: 22, fontWeight: 700, color }}>{value}{suffix && <span style={{ fontSize: 12, fontWeight: 400 }}>{suffix}</span>}</div>
-      <div style={{ fontSize: 10, color: C.dim, marginTop: 2 }}>{label}</div>
+    <div style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 8, padding: 12, marginBottom: 12 }}>
+      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: note ? 2 : 8 }}>{title}</div>
+      {note && <div style={{ fontSize: 10, color: C.dim, marginBottom: 8 }}>{note}</div>}
+      {children}
     </div>
   );
 }
 
-function BarChart({ items, maxVal, colorFn }) {
-  if (!items || items.length === 0) return null;
-  const max = maxVal || Math.max(...items.map(i => i.value), 1);
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-      {items.map((item, i) => (
-        <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <div style={{ width: 90, fontSize: 11, color: C.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'right' }}>{item.label}</div>
-          <div style={{ flex: 1, height: 16, background: '#0d0d15', borderRadius: 4, overflow: 'hidden', position: 'relative' }}>
-            <div style={{ width: `${(item.value / max) * 100}%`, height: '100%', background: colorFn ? colorFn(item) : C.accent, borderRadius: 4, transition: 'width 0.3s' }} />
-            <span style={{ position: 'absolute', right: 6, top: 1, fontSize: 10, color: C.dim }}>{item.value}</span>
-          </div>
-          {item.suffix && <span style={{ fontSize: 10, color: C.dim, width: 40 }}>{item.suffix}</span>}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-export default function ModelRouterPanel({ wsEvent }) {
-  const [stats, setStats] = useState(null);
-  const [models, setModels] = useState([]);
-  const [days, setDays] = useState(7);
-  const [testPrompt, setTestPrompt] = useState('');
-  const [testResult, setTestResult] = useState(null);
-  const [testing, setTesting] = useState(false);
+export default function ModelRouterPanel() {
+  const [pool, setPool] = useState(null);
+  const [calls, setCalls] = useState(null);
+  const [hours, setHours] = useState(24);
+  const [checking, setChecking] = useState(false);
   const [error, setError] = useState('');
 
-  const loadStats = useCallback(async () => {
+  const load = useCallback(async () => {
     try {
-      const res = await fetch(`/api/model-router/stats?days=${days}`);
-      const data = await res.json();
-      setStats(data);
+      const [p, c] = await Promise.all([
+        fetch('/api/intelligence/model-pool').then(r => r.json()),
+        fetch(`/api/intelligence/model-pool/calls?hours=${hours}&recent=25`).then(r => r.json()),
+      ]);
+      setPool(p); setCalls(c); setError('');
     } catch (e) { setError(e.message); }
-  }, [days]);
+  }, [hours]);
 
-  const loadModels = useCallback(async () => {
-    try {
-      const res = await fetch('/api/model-router/models');
-      const data = await res.json();
-      setModels(data.models || []);
-    } catch (e) { /* non-critical */ }
-  }, []);
+  useEffect(() => { load(); const t = setInterval(load, 10000); return () => clearInterval(t); }, [load]);
 
-  useEffect(() => { loadStats(); loadModels(); }, [loadStats, loadModels]);
-  useEffect(() => {
-    if (wsEvent?.type === 'system.model_routing') loadStats();
-  }, [wsEvent, loadStats]);
-
-  const testRoute = async () => {
-    if (!testPrompt.trim()) return;
-    setTesting(true);
-    setError('');
-    try {
-      const res = await fetch('/api/model-router/select', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: testPrompt.trim(), type: 'test' }),
-      });
-      const data = await res.json();
-      if (data.error) throw new Error(data.error);
-      setTestResult(data);
-      loadStats();
-    } catch (e) { setError(e.message); }
-    setTesting(false);
+  const checkNow = async () => {
+    setChecking(true);
+    try { await fetch('/api/intelligence/model-pool/check', { method: 'POST' }); await load(); } catch (e) { setError(e.message); }
+    setChecking(false);
   };
 
-  const totalRouted = stats?.totalRouted || 0;
-  const byModel = stats?.byModel || [];
-  const byComplexity = stats?.byComplexity || [];
-
-  const overallSuccess = byModel.length > 0
-    ? Math.round(byModel.reduce((s, m) => s + m.successes, 0) / byModel.reduce((s, m) => s + m.total, 0) * 100)
-    : 0;
-
-  const avgDuration = byModel.length > 0
-    ? Math.round(byModel.reduce((s, m) => s + (m.avgDuration || 0) * m.total, 0) / byModel.reduce((s, m) => s + m.total, 0))
-    : 0;
-
-  const DAY_OPTIONS = [1, 7, 14, 30];
-
+  const hosts = pool?.hosts || [];
   return (
     <div style={{ padding: '16px 20px', fontFamily: 'system-ui, -apple-system, sans-serif', color: C.text, maxHeight: '100%', overflowY: 'auto' }}>
-      <h2 style={{ margin: '0 0 4px', fontSize: 18, fontWeight: 700 }}>Adaptive Model Router</h2>
-      <p style={{ fontSize: 11, color: C.dim, margin: '0 0 16px' }}>Intelligent model selection based on task complexity, cost, and historical performance</p>
-
+      <h2 style={{ margin: '0 0 4px', fontSize: 18, fontWeight: 700 }}>Model Pool</h2>
+      <p style={{ fontSize: 11, color: C.dim, margin: '0 0 14px', lineHeight: 1.5 }}>
+        Every model call (agents, goals, dreams, debates, the narrator…) goes to the first machine below that can finish it in
+        time, in the order set by MODEL_HOSTS. A machine is passed over while it is down, busy rendering on its card, or too
+        slow for the call; this page says which and why.
+      </p>
       {error && <div style={{ color: C.red, fontSize: 12, marginBottom: 8 }}>{error}</div>}
 
-      <div style={{ display: 'flex', gap: 4, marginBottom: 12 }}>
-        {DAY_OPTIONS.map(d => (
-          <button key={d} onClick={() => setDays(d)} style={{
-            background: days === d ? C.accent + '30' : 'transparent', border: `1px solid ${days === d ? C.accent : C.border}`,
-            borderRadius: 4, padding: '3px 8px', fontSize: 10, color: days === d ? C.accent : C.dim, cursor: 'pointer',
-          }}>{d}d</button>
-        ))}
-      </div>
-
-      <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-        <StatCard label="Total Routed" value={totalRouted} color={C.text} />
-        <StatCard label="Success Rate" value={overallSuccess} color={overallSuccess > 80 ? C.green : overallSuccess > 50 ? C.amber : C.red} suffix="%" />
-        <StatCard label="Avg Duration" value={avgDuration} color={C.cyan} suffix="ms" />
-        <StatCard label="Models Known" value={models.length} color={C.purple} />
-      </div>
-
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 16 }}>
-        <div style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 10, padding: 14 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, color: C.accent, marginBottom: 10 }}>Routing by Model</div>
-          {byModel.length > 0 ? (
-            <BarChart
-              items={byModel.map(m => ({
-                label: m.model?.split(':')[0] || m.model,
-                value: m.total,
-                suffix: `${Math.round((m.successes / m.total) * 100)}%`,
-                tier: m.tier,
-              }))}
-              colorFn={item => TIER_COLORS[item.tier] || C.accent}
-            />
-          ) : (
-            <div style={{ color: C.dim, fontSize: 11, textAlign: 'center', padding: 16 }}>No routing data</div>
-          )}
-        </div>
-
-        <div style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 10, padding: 14 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, color: C.purple, marginBottom: 10 }}>Routing by Complexity</div>
-          {byComplexity.length > 0 ? (
-            <BarChart
-              items={byComplexity.map(c => ({
-                label: c.complexity,
-                value: c.total,
-                suffix: `${Math.round((c.successes / c.total) * 100)}%`,
-                complexity: c.complexity,
-              }))}
-              colorFn={item => {
-                const m = { simple: C.teal, moderate: C.accent, complex: C.purple, expert: C.amber };
-                return m[item.complexity] || C.accent;
-              }}
-            />
-          ) : (
-            <div style={{ color: C.dim, fontSize: 11, textAlign: 'center', padding: 16 }}>No complexity data</div>
-          )}
-        </div>
-      </div>
-
-      {models.length > 0 && (
-        <div style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 10, padding: 14, marginBottom: 16 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, color: C.teal, marginBottom: 10 }}>Available Models</div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {models.map((m, i) => (
-              <div key={i} style={{
-                background: '#0d0d15', border: `1px solid ${C.border}`, borderRadius: 6,
-                padding: '4px 10px', fontSize: 11, color: C.text, display: 'flex', gap: 6, alignItems: 'center',
-              }}>
-                <span>{m.name}</span>
-                <span style={{ background: (TIER_COLORS[m.tier] || C.dim) + '20', color: TIER_COLORS[m.tier] || C.dim, padding: '0 4px', borderRadius: 3, fontSize: 9, fontWeight: 600 }}>{m.tier}</span>
-                <span style={{ color: C.dim, fontSize: 9 }}>×{m.costFactor}</span>
-              </div>
+      <Section title="Machines (in order of preference)">
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead><tr><Th>Machine</Th><Th>Default model</Th><Th>State</Th><Th right>Calls</Th><Th right>Failed</Th><Th right>Typical</Th><Th>Last answer</Th></tr></thead>
+          <tbody>
+            {hosts.map(h => (
+              <tr key={h.name} style={{ borderTop: `1px solid ${C.border}` }}>
+                <Td><b>{h.name}</b><div style={{ color: C.dim, fontSize: 10 }}>{h.address}{h.slow > 1 ? ` · CPU (×${h.slow} slower)` : ''}</div></Td>
+                <Td>{h.defaultModel}<div style={{ color: C.dim, fontSize: 10 }}>window {h.ctx} tokens</div></Td>
+                <Td color={h.healthy ? C.green : C.amber}>
+                  {h.healthy ? (h.inFlight ? `answering (${h.inFlight})` : 'ready') : 'passed over'}
+                  {!h.healthy && h.why && <div style={{ color: C.dim, fontSize: 10, maxWidth: 220 }}>{h.why}</div>}
+                </Td>
+                <Td right>{h.calls}</Td>
+                <Td right color={h.failures ? C.red : C.dim}>{h.failures}</Td>
+                <Td right>{h.meanSeconds != null ? `${h.meanSeconds} s` : '—'}</Td>
+                <Td color={C.dim}>{ago(h.lastOkAt)}</Td>
+              </tr>
             ))}
-          </div>
+          </tbody>
+        </table>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
+          <button onClick={checkNow} disabled={checking} style={{ background: C.accent, color: '#fff', border: 'none', borderRadius: 5, padding: '4px 12px', fontSize: 11, cursor: 'pointer' }}>
+            {checking ? 'Checking…' : 'Check machines now'}
+          </button>
+          <span style={{ fontSize: 10, color: C.dim }}>Calls/failed/typical count since the server started.{pool?.tooSlow ? ` ${pool.tooSlow} background calls skipped as too slow for every machine.` : ''}</span>
         </div>
-      )}
+        {(pool?.refused || []).length > 0 && <div style={{ fontSize: 10, color: C.red, marginTop: 6 }}>Refused (public address): {pool.refused.join(', ')}</div>}
+      </Section>
 
-      <div style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 10, padding: 14 }}>
-        <div style={{ fontSize: 12, fontWeight: 600, color: C.amber, marginBottom: 8 }}>Test Model Selection</div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <input value={testPrompt} onChange={e => setTestPrompt(e.target.value)} placeholder="Enter a prompt to test routing..."
-            style={{ flex: 1, background: '#0d0d15', border: `1px solid ${C.border}`, borderRadius: 6, padding: '6px 10px', color: C.text, fontSize: 12, boxSizing: 'border-box' }}
-            onKeyDown={e => e.key === 'Enter' && testRoute()} />
-          <button onClick={testRoute} disabled={testing || !testPrompt.trim()} style={{
-            background: testing ? C.dim : C.accent, color: '#fff', border: 'none', borderRadius: 6,
-            padding: '6px 14px', fontSize: 11, cursor: testing ? 'default' : 'pointer', fontWeight: 600, whiteSpace: 'nowrap',
-          }}>{testing ? 'Routing...' : 'Test Route'}</button>
+      <Section title="Measured speed" note="Tokens per second from the machines' own replies. Reading is the prompt; writing is the answer.">
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead><tr><Th>Machine</Th><Th>Model</Th><Th right>Reads/s</Th><Th right>Writes/s</Th><Th right>Replies</Th></tr></thead>
+          <tbody>
+            {(pool?.speeds || []).map((s, i) => (
+              <tr key={i} style={{ borderTop: `1px solid ${C.border}` }}>
+                <Td>{s.machine}</Td><Td>{s.model}</Td>
+                <Td right>{Math.round(s.readTokensPerSecond)}</Td><Td right>{s.writeTokensPerSecond}</Td><Td right color={C.dim}>{s.replies}</Td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Section>
+
+      <Section title={`Calls in the last ${hours} h`} note="From the card ledger: one row per model call, whoever made it.">
+        <div style={{ display: 'flex', gap: 4, marginBottom: 8 }}>
+          {[1, 6, 24, 168].map(n => (
+            <button key={n} onClick={() => setHours(n)} style={{ background: hours === n ? C.accent + '30' : 'transparent', border: `1px solid ${hours === n ? C.accent : C.border}`, color: hours === n ? C.text : C.dim, borderRadius: 4, padding: '2px 8px', fontSize: 10, cursor: 'pointer' }}>
+              {n < 24 ? `${n} h` : `${n / 24} d`}
+            </button>
+          ))}
         </div>
-        {testResult && (
-          <div style={{ marginTop: 10, background: '#0d0d15', border: `1px solid ${C.accent}30`, borderRadius: 8, padding: 10 }}>
-            <div style={{ display: 'flex', gap: 12, marginBottom: 6, flexWrap: 'wrap' }}>
-              <div style={{ fontSize: 12 }}>
-                <span style={{ color: C.dim }}>Selected:</span>{' '}
-                <span style={{ color: C.green, fontWeight: 600 }}>{testResult.model}</span>
-              </div>
-              <div style={{ fontSize: 12 }}>
-                <span style={{ color: C.dim }}>Tier:</span>{' '}
-                <span style={{ color: TIER_COLORS[testResult.tier] || C.dim, fontWeight: 600 }}>{testResult.tier}</span>
-              </div>
-              <div style={{ fontSize: 12 }}>
-                <span style={{ color: C.dim }}>Complexity:</span>{' '}
-                <span style={{ color: C.text }}>{testResult.complexity}</span>
-              </div>
-              <div style={{ fontSize: 12 }}>
-                <span style={{ color: C.dim }}>Score:</span>{' '}
-                <span style={{ color: C.amber }}>{testResult.score}</span>
-              </div>
-            </div>
-            {testResult.candidates && testResult.candidates.length > 1 && (
-              <div>
-                <div style={{ fontSize: 10, color: C.dim, marginBottom: 4 }}>Candidates considered:</div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {testResult.candidates.map((c, i) => (
-                    <span key={i} style={{ fontSize: 10, color: i === 0 ? C.green : C.dim, background: i === 0 ? C.green + '15' : '#0d0d15', padding: '1px 6px', borderRadius: 3, border: `1px solid ${i === 0 ? C.green + '30' : C.border}` }}>
-                      {c.model} ({c.score})
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <thead><tr><Th>Machine</Th><Th right>Calls</Th><Th right>Answered</Th><Th right>Typical</Th></tr></thead>
+            <tbody>{(calls?.byMachine || []).map(r => (
+              <tr key={r.machine} style={{ borderTop: `1px solid ${C.border}` }}><Td>{r.machine}</Td><Td right>{r.calls}</Td><Td right>{pct(r.ok, r.calls)}</Td><Td right>{r.meanSeconds} s</Td></tr>
+            ))}</tbody>
+          </table>
+          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <thead><tr><Th>Who called</Th><Th right>Calls</Th><Th right>Answered</Th></tr></thead>
+            <tbody>{(calls?.byCaller || []).map(r => (
+              <tr key={r.label} style={{ borderTop: `1px solid ${C.border}` }}><Td>{r.label || '(no label)'}</Td><Td right>{r.calls}</Td><Td right>{pct(r.ok, r.calls)}</Td></tr>
+            ))}</tbody>
+          </table>
+        </div>
+      </Section>
+
+      <Section title="Newest calls">
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead><tr><Th>When</Th><Th>Machine</Th><Th>Caller</Th><Th>For</Th><Th right>Seconds</Th><Th>Result</Th></tr></thead>
+          <tbody>{(calls?.recent || []).map((r, i) => (
+            <tr key={i} style={{ borderTop: `1px solid ${C.border}` }}>
+              <Td color={C.dim}>{new Date(r.at).toLocaleTimeString()}</Td><Td>{r.machine}<div style={{ color: C.dim, fontSize: 10 }}>{modelOf(r.detail)}</div></Td><Td>{r.label}</Td><Td color={C.dim}>{r.origin}</Td>
+              <Td right>{r.seconds}</Td><Td color={r.ok ? C.green : C.red}>{r.ok ? 'answered' : 'failed'}</Td>
+            </tr>
+          ))}</tbody>
+        </table>
+        {calls && !calls.recent?.length && <div style={{ fontSize: 11, color: C.dim }}>No model calls in this window.</div>}
+      </Section>
     </div>
   );
 }

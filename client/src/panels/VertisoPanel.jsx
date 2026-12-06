@@ -5,7 +5,32 @@ const btn = { padding: '6px 14px', borderRadius: 6, border: '1px solid #333', ba
 const input = { padding: '6px 10px', borderRadius: 6, border: '1px solid #333', background: '#0d0d14', color: '#ccc', fontSize: 12, flex: 1 };
 const label = { fontSize: 11, color: '#666', marginBottom: 4, display: 'block' };
 
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  const text = await r.text();
+  let data;
+  try { data = JSON.parse(text); } catch { throw new Error(`HTTP ${r.status}: ${text.slice(0, 160) || 'empty reply'}`); }
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+const post = (url, body) => api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+function AgentSelect({ value, onChange, agents, width }) {
+  if (!agents.length) return <input style={{ ...input, width }} value={value} onChange={e => onChange(e.target.value)} />;
+  const ids = agents.some(a => a.id === value) ? agents : [{ id: value, name: value }, ...agents];
+  return (
+    <select style={{ ...input, width }} value={value} onChange={e => onChange(e.target.value)}>
+      {ids.map(a => <option key={a.id} value={a.id}>{a.name && a.name !== a.id ? `${a.name} (${a.id})` : a.id}</option>)}
+    </select>
+  );
+}
+
 export default function VertisoPanel({ wsEvent }) {
+  const [agents, setAgents] = useState([]);
+  const [error, setError] = useState(null);
+  const [history, setHistory] = useState(null);
+  const [realMetrics, setRealMetrics] = useState(null);
+  const [busy, setBusy] = useState(null);
   const [memStats, setMemStats] = useState(null);
   const [rsiStatus, setRsiStatus] = useState(null);
   const [storeAgent, setStoreAgent] = useState('concierge');
@@ -19,53 +44,73 @@ export default function VertisoPanel({ wsEvent }) {
   const [result, setResult] = useState(null);
 
   const load = () => {
-    fetch('/api/vertiso/stats').then(r => r.json()).then(setMemStats).catch(() => {});
-    fetch('/api/rsi/status').then(r => r.json()).then(setRsiStatus).catch(() => {});
+    api('/api/vertiso/stats').then(setMemStats).catch(e => setError(`Memory stats: ${e.message}`));
+    api('/api/rsi/status').then(setRsiStatus).catch(e => setError(`RSI status: ${e.message}`));
   };
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    load();
+    api('/api/fleet/agents').then(d => setAgents((d.agents || []).map(a => ({ id: a.id, name: a.name })))).catch(e => setError(`Agent list: ${e.message}`));
+  }, []);
+  // the agent's real outcome stats (judged goal executions, last 7 days) are the only honest source for Evolve
+  useEffect(() => {
+    setRealMetrics(null);
+    api(`/api/goal-executor/quality/${encodeURIComponent(evolveAgent)}`).then(setRealMetrics).catch(e => setRealMetrics({ error: e.message }));
+  }, [evolveAgent]);
+  const guard = (name, fn) => async () => {
+    setBusy(name); setError(null);
+    try { await fn(); } catch (e) { setError(`${name}: ${e.message}`); } finally { setBusy(null); }
+  };
   useEffect(() => {
     if (wsEvent?.type && ['memory', 'rsi', 'v3'].includes(wsEvent.type)) load();
   }, [wsEvent]);
 
-  const doStore = async () => {
+  const doStore = guard('Store', async () => {
     if (!storeContent.trim()) return;
-    const r = await fetch('/api/vertiso/store', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ agentId: storeAgent, content: storeContent }) });
-    setResult(await r.json());
+    setResult(await post('/api/vertiso/store', { agentId: storeAgent, content: storeContent }));
     setStoreContent('');
     load();
-  };
+  });
 
-  const doRecall = async () => {
+  const doRecall = guard('Recall', async () => {
     if (!recallQuery.trim()) return;
-    const r = await fetch('/api/vertiso/recall', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ agentId: recallAgent, query: recallQuery, limit: 8 }) });
-    const data = await r.json();
+    const data = await post('/api/vertiso/recall', { agentId: recallAgent, query: recallQuery, limit: 8 });
     setMemories(data.memories || []);
-  };
+  });
 
-  const doEvolve = async () => {
-    const r = await fetch('/api/rsi/evolve', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ agentId: evolveAgent, metrics: { taskCompletion: 0.7, responseQuality: 0.6, toolEfficiency: 0.5, memoryUtilization: 0.4 } }) });
-    setResult(await r.json());
+  // Two of the four fitness inputs have a real source: completion rate and mean judged quality of this agent's goal
+  // executions. The other two (tool efficiency, memory use) are not measured anywhere, so they are not sent; the RSI
+  // engine then scores them at its neutral 0.5 and the panel says so.
+  const enoughData = realMetrics && !realMetrics.error && realMetrics.n >= 3 && realMetrics.mean != null;
+  const doEvolve = guard('Evolve', async () => {
+    if (!enoughData) throw new Error('not enough measured outcomes for this agent yet');
+    const metrics = { taskCompletion: realMetrics.completionRate, responseQuality: realMetrics.mean };
+    setResult(await post('/api/rsi/evolve', { agentId: evolveAgent, metrics }));
     load();
-  };
+    setHistory((await api(`/api/rsi/history/${encodeURIComponent(evolveAgent)}`)).history || []);
+  });
 
-  const doReflect = async () => {
-    const r = await fetch('/api/rsi/reflect', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ agentId: evolveAgent }) });
-    setReflection(await r.json());
-  };
+  const doReflect = guard('Reflect', async () => {
+    setReflection(await post('/api/rsi/reflect', { agentId: evolveAgent }));
+  });
 
-  const doGetGenome = async () => {
-    const r = await fetch(`/api/rsi/genome/${evolveAgent}`);
-    setGenome(await r.json());
-  };
+  const doGetGenome = guard('Genome', async () => {
+    setGenome(await api(`/api/rsi/genome/${encodeURIComponent(evolveAgent)}`));
+  });
+
+  const doHistory = guard('History', async () => {
+    setHistory((await api(`/api/rsi/history/${encodeURIComponent(evolveAgent)}`)).history || []);
+  });
 
   return (
     <div style={{ padding: 24, maxWidth: 900 }}>
       <h2 style={{ color: '#a78bfa', fontSize: 20, marginBottom: 8 }}>Vertiso Memory + RSI</h2>
-      <p style={{ color: '#666', fontSize: 12, marginBottom: 20 }}>Vector-similarity episodic memory & recursive self-improvement for all agents</p>
+      <p style={{ color: '#666', fontSize: 12, marginBottom: 8 }}>Vector-similarity episodic memory & recursive self-improvement for all agents</p>
+      <p style={{ color: '#888', fontSize: 12, marginBottom: 16 }}>
+        The Vertiso store is separate from the agent memories agents recall from (about 12,000 notes): it holds only what the intelligence stack
+        and this panel write, so its count is not the system's whole memory. To browse the notes agents actually use, open the Memory Browser panel
+        (Detail Drawer, "Memory").
+      </p>
+      {error && <div style={{ color: '#f87171', fontSize: 12, marginBottom: 12 }}>{error}</div>}
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 20 }}>
         <div style={card}>
@@ -74,7 +119,7 @@ export default function VertisoPanel({ wsEvent }) {
             <>
               <div style={{ color: '#ccc', fontSize: 24, fontWeight: 700 }}>{memStats.totalMemories}</div>
               <div style={{ color: '#666', fontSize: 11 }}>total memories · {memStats.totalConsolidations} consolidations</div>
-              {Object.entries(memStats.byAgent || {}).map(([a, n]) => (
+              {Object.entries(memStats.byAgent || {}).sort((x, y) => y[1] - x[1]).map(([a, n]) => (
                 <div key={a} style={{ color: '#888', fontSize: 11, marginTop: 4 }}>{a}: {n} memories</div>
               ))}
             </>
@@ -101,7 +146,7 @@ export default function VertisoPanel({ wsEvent }) {
         <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
           <div>
             <span style={label}>Agent ID</span>
-            <input style={{ ...input, width: 120 }} value={storeAgent} onChange={e => setStoreAgent(e.target.value)} />
+            <AgentSelect width={160} agents={agents} value={storeAgent} onChange={setStoreAgent} />
           </div>
           <div style={{ flex: 1 }}>
             <span style={label}>Content</span>
@@ -116,7 +161,7 @@ export default function VertisoPanel({ wsEvent }) {
         <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
           <div>
             <span style={label}>Agent ID</span>
-            <input style={{ ...input, width: 120 }} value={recallAgent} onChange={e => setRecallAgent(e.target.value)} />
+            <AgentSelect width={160} agents={agents} value={recallAgent} onChange={setRecallAgent} />
           </div>
           <div style={{ flex: 1 }}>
             <span style={label}>Query</span>
@@ -141,14 +186,35 @@ export default function VertisoPanel({ wsEvent }) {
         <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
           <div>
             <span style={label}>Agent ID</span>
-            <input style={{ ...input, width: 140 }} value={evolveAgent} onChange={e => setEvolveAgent(e.target.value)} />
+            <AgentSelect width={200} agents={agents} value={evolveAgent} onChange={setEvolveAgent} />
           </div>
           <div style={{ alignSelf: 'flex-end', display: 'flex', gap: 6 }}>
-            <button style={btn} onClick={doEvolve}>Evolve</button>
-            <button style={btn} onClick={doReflect}>Reflect</button>
-            <button style={btn} onClick={doGetGenome}>Genome</button>
+            <button style={{ ...btn, opacity: enoughData ? 1 : 0.4 }} disabled={!enoughData || !!busy} onClick={doEvolve}>Evolve</button>
+            <button style={btn} disabled={!!busy} onClick={doReflect}>Reflect</button>
+            <button style={btn} disabled={!!busy} onClick={doGetGenome}>Genome</button>
+            <button style={btn} disabled={!!busy} onClick={doHistory}>History</button>
           </div>
         </div>
+        <div style={{ fontSize: 11, color: '#888', marginBottom: 12 }}>
+          {!realMetrics ? 'Reading this agent\'s measured outcomes...'
+            : realMetrics.error ? <span style={{ color: '#f87171' }}>Could not read outcomes: {realMetrics.error}</span>
+            : realMetrics.n == null || realMetrics.n === 0 ? 'No judged goal executions for this agent in the last 7 days, so Evolve is off: a generation is only recorded from measured results.'
+            : <>Evolve will record a generation from this agent&apos;s last {realMetrics.n} judged goal executions (7 days): completion {(realMetrics.completionRate * 100).toFixed(0)}%, mean quality {Number(realMetrics.mean).toFixed(2)}.
+                Tool efficiency and memory use are not measured anywhere, so the engine scores them at its neutral 0.5.{!enoughData && ' Needs at least 3 outcomes.'}</>}
+        </div>
+
+        {history && (
+          <div style={{ padding: 8, background: '#0d0d14', borderRadius: 6, marginBottom: 8 }}>
+            <div style={{ color: '#a78bfa', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>Generations ({history.length})</div>
+            {history.length === 0 && <div style={{ color: '#555', fontSize: 11 }}>No generations recorded for this agent.</div>}
+            {history.map(h => (
+              <div key={h.id} style={{ color: '#888', fontSize: 11, marginTop: 4 }}>
+                gen {h.generation} · fitness {Number(h.fitness).toFixed(3)} · {new Date(h.created_at).toLocaleString()}
+                {(h.mutations || []).length > 0 && ` · ${(h.mutations || []).map(m => `${m.key} ${m.before}→${m.after}`).join(', ')}`}
+              </div>
+            ))}
+          </div>
+        )}
 
         {genome && (
           <div style={{ padding: 8, background: '#0d0d14', borderRadius: 6, marginBottom: 8 }}>

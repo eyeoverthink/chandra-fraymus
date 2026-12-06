@@ -7,6 +7,8 @@ let broadcastFn = () => {};
 let ollamaUrl = 'http://127.0.0.1:11434';
 
 const ALERT_COOLDOWN_MS = 300_000;
+// An error spike is more than this many agent-run errors in the last hour.
+export const ERROR_SPIKE_THRESHOLD = 10;
 const lastAlertTimes = new Map();
 
 function shouldAlert(ruleKey) {
@@ -89,12 +91,17 @@ async function collectMetrics() {
     metrics.agent_runs_1h = db.prepare(`SELECT COUNT(*) as c FROM runs WHERE created_at > ?`).get(ts - 3600000).c;
     metrics.agent_errors_1h = db.prepare(`SELECT COUNT(*) as c FROM runs WHERE status = 'error' AND created_at > ?`).get(ts - 3600000).c;
 
-    if (metrics.agent_errors_1h > 10 && shouldAlert('error_spike')) {
-      const msg = `Error spike: ${metrics.agent_errors_1h} agent errors in last hour`;
-      recordAlert('error_spike', 'warning', msg);
-      publish('system', 'system.alert', { rule: 'error_spike', severity: 'warning', message: msg });
+    if (metrics.agent_errors_1h > ERROR_SPIKE_THRESHOLD) {
+      if (shouldAlert('error_spike')) {
+        const msg = `Error spike: ${metrics.agent_errors_1h} agent errors in last hour`;
+        recordAlert('error_spike', 'warning', msg);
+        publish('system', 'system.alert', { rule: 'error_spike', severity: 'warning', message: msg });
+      }
+    } else {
+      resolveClearedErrorSpikes(metrics.agent_errors_1h);
     }
-  } catch {
+  } catch (e) {
+    console.error('health-monitor agent activity:', e.message);
     metrics.agent_runs_1h = 0;
     metrics.agent_errors_1h = 0;
   }
@@ -142,6 +149,25 @@ function recordAlert(rule, severity, message) {
     `INSERT INTO health_alerts (rule, severity, message, resolved, created_at) VALUES (?, ?, ?, 0, ?)`
   ).run(rule, severity, message, now());
   broadcastFn('health', { event: 'alert', rule, severity, message });
+}
+
+/**
+ * error_spike alerts used to stay open forever (43 of them pinned the Alerts card red for a day).
+ * When the error count for the last hour is back at or under the threshold, every open
+ * error_spike alert is resolved. Returns how many were closed.
+ */
+export function resolveClearedErrorSpikes(errorsLastHour) {
+  const n = Number(errorsLastHour);
+  if (!Number.isFinite(n) || n > ERROR_SPIKE_THRESHOLD) return 0;
+  const cleared = db.prepare(`UPDATE health_alerts SET resolved = 1 WHERE rule = 'error_spike' AND resolved = 0`).run().changes;
+  if (cleared > 0) {
+    broadcastFn('health', { event: 'alert_resolved', rule: 'error_spike', count: cleared });
+    publish('system', 'system.alert', {
+      rule: 'error_spike', severity: 'info',
+      message: `Agent errors back to ${n} in the last hour (limit ${ERROR_SPIKE_THRESHOLD}); resolved ${cleared} open alert(s)`,
+    });
+  }
+  return cleared;
 }
 
 export function resolveAlert(id) {

@@ -26,6 +26,11 @@ function PerspectiveBadge({ name }) {
   );
 }
 
+const STALE_MS = 30 * 60 * 1000;
+const isStale = (s) => s?.status === 'running' && s.created_at && Date.now() - s.created_at > STALE_MS;
+const statusLabel = (s) => (isStale(s) ? 'running (stale)' : s.status);
+const statusColor = (s) => (s.status === 'completed' ? '#10b981' : isStale(s) ? '#ef4444' : s.status === 'running' ? '#f59e0b' : '#ef4444');
+
 function QualityBar({ score }) {
   if (score == null) return <span style={{ color: '#555' }}>—</span>;
   const pct = Math.round(score * 100);
@@ -55,6 +60,7 @@ export default function SwarmPanel({ wsEvent }) {
   const [perspectiveMode, setPerspectiveMode] = useState('diverse');
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState(null);
+  const [notice, setNotice] = useState('');
 
   const loadStats = useCallback(async () => {
     try {
@@ -81,6 +87,12 @@ export default function SwarmPanel({ wsEvent }) {
   }, []);
 
   useEffect(() => { loadStats(); loadSessions(); }, [loadStats, loadSessions]);
+  const anyRunning = sessions.some(s => s.status === 'running' && !isStale(s));
+  useEffect(() => {
+    if (!anyRunning) return undefined;
+    const t = setInterval(() => { loadStats(); loadSessions(); }, 8000);
+    return () => clearInterval(t);
+  }, [anyRunning, loadStats, loadSessions]);
   useEffect(() => {
     if (wsEvent?.type === 'system.swarm') { loadStats(); loadSessions(); }
   }, [wsEvent, loadStats, loadSessions]);
@@ -88,16 +100,20 @@ export default function SwarmPanel({ wsEvent }) {
   const initiate = async () => {
     if (!task.trim()) return;
     setRunning(true); setResult(null); setError('');
-    try {
-      const res = await fetch('/api/intelligence/swarm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task, context, agentCount, perspectiveMode }),
-      });
-      const data = await res.json();
-      if (data.error) { setError(data.error); } else { setResult(data); loadStats(); loadSessions(); }
-    } catch (e) { setError(e.message); }
-    setRunning(false);
+    // The route waits for the whole run (minutes). Do not block the panel: fire it, show it as running, poll the list.
+    fetch('/api/intelligence/swarm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task, context, agentCount, perspectiveMode }),
+    }).then(async res => {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) setError(data.error || `swarm: HTTP ${res.status}`);
+      else setResult(data);
+      loadStats(); loadSessions();
+    }).catch(e => setError(`swarm: ${e.message}`));
+    setNotice('Swarm started. It appears under Sessions as running; the list refreshes while it works.');
+    setTask(''); setContext('');
+    setTimeout(() => { setRunning(false); loadSessions(); setTab('Sessions'); }, 2500);
   };
 
   if (detail) {
@@ -113,6 +129,26 @@ export default function SwarmPanel({ wsEvent }) {
           <StatCard label="Mode" value={detail.perspective_mode} />
         </div>
 
+        {isStale(detail) && <div style={{ marginTop: 12, color: '#ef4444', fontSize: 12 }}>Running for over 30 minutes: probably interrupted. The hourly sweep closes these.</div>}
+        {detail.status === 'failed' && !synth.synthesis && <div style={{ marginTop: 12, color: '#ef4444', fontSize: 12 }}>No agent answered, so nothing was synthesized.</div>}
+        {synth.error && <div style={{ marginTop: 12, color: '#ef4444', fontSize: 12 }}>{synth.error}</div>}
+
+        {(detail.contributions_parsed || []).length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 12, color: '#f59e0b', fontWeight: 600, marginBottom: 6 }}>Who answered</div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {detail.contributions_parsed.map((c, i) => {
+                const ok = c.status === 'done';
+                return (
+                  <span key={i} title={c.status} style={{ fontSize: 11, padding: '3px 8px', borderRadius: 10, background: ok ? '#10b98122' : '#ef444422', color: ok ? '#10b981' : '#ef4444', border: `1px solid ${ok ? '#10b98155' : '#ef444455'}` }}>
+                    {c.agent || c.agentId} · {c.perspective} · {c.status === 'timeout' ? 'timed out' : c.status}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {synth.synthesis && (
           <div style={{ marginTop: 16, background: '#1a1a2e', borderRadius: 8, padding: 14 }}>
             <div style={{ fontSize: 12, color: '#f59e0b', fontWeight: 600, marginBottom: 6 }}>Synthesis</div>
@@ -125,6 +161,17 @@ export default function SwarmPanel({ wsEvent }) {
             <div style={{ fontSize: 12, color: '#f59e0b', fontWeight: 600, marginBottom: 6 }}>Key Insights</div>
             {synth.keyInsights.map((ins, i) => (
               <div key={i} style={{ background: '#111', borderRadius: 6, padding: '6px 10px', marginBottom: 4, fontSize: 12 }}>• {ins}</div>
+            ))}
+          </div>
+        )}
+
+        {(synth.conflicts || []).length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 12, color: '#ef4444', fontWeight: 600, marginBottom: 6 }}>Conflicts between agents</div>
+            {synth.conflicts.map((c, i) => (
+              <div key={i} style={{ background: '#200a0a', borderRadius: 6, padding: '6px 10px', marginBottom: 4, fontSize: 12, color: '#fca5a5' }}>
+                {typeof c === 'string' ? c : JSON.stringify(c)}
+              </div>
             ))}
           </div>
         )}
@@ -214,14 +261,14 @@ export default function SwarmPanel({ wsEvent }) {
           {sessions.map(s => (
             <div key={s.id} onClick={() => loadDetail(s.id)} style={{
               background: '#1a1a2e', borderRadius: 8, padding: 12, marginBottom: 8, cursor: 'pointer',
-              borderLeft: `3px solid ${s.status === 'completed' ? '#10b981' : s.status === 'running' ? '#f59e0b' : '#ef4444'}`,
+              borderLeft: `3px solid ${statusColor(s)}`,
             }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <div style={{ fontSize: 13, fontWeight: 600 }}>{s.task?.slice(0, 60)}</div>
                 <span style={{
                   padding: '2px 8px', borderRadius: 10, fontSize: 10, fontWeight: 600, color: '#fff',
-                  background: s.status === 'completed' ? '#10b981' : s.status === 'running' ? '#f59e0b' : '#ef4444',
-                }}>{s.status}</span>
+                  background: statusColor(s),
+                }}>{statusLabel(s)}</span>
               </div>
               <div style={{ display: 'flex', gap: 12, marginTop: 6, fontSize: 11, color: '#888' }}>
                 <span>{s.agent_count} agents</span>
@@ -276,6 +323,7 @@ export default function SwarmPanel({ wsEvent }) {
             padding: '10px 24px', fontWeight: 700, fontSize: 14, cursor: running ? 'wait' : 'pointer',
           }}>{running ? 'Running Swarm...' : 'Initiate Swarm'}</button>
 
+          {notice && <div style={{ marginTop: 10, color: '#10b981', fontSize: 12 }}>{notice}</div>}
           {result && (
             <div style={{ marginTop: 16, background: '#1a1a2e', borderRadius: 8, padding: 14 }}>
               <div style={{ fontSize: 12, color: '#10b981', fontWeight: 600, marginBottom: 6 }}>Swarm Complete — {result.agentCount} agents, {result.keyInsights?.length || 0} insights</div>

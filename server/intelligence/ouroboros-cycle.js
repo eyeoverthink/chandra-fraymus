@@ -784,7 +784,14 @@ export function getStats() {
   const cycles = db.prepare(`SELECT COUNT(*) as total, SUM(CASE WHEN status='complete' THEN 1 ELSE 0 END) as completed, SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) as failed, AVG(duration_ms) as avgDuration FROM ouroboros_cycles`).get();
   const proposals = db.prepare(`SELECT COUNT(*) as total, SUM(CASE WHEN status='accepted' THEN 1 ELSE 0 END) as accepted, SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) as rejected, SUM(CASE WHEN status='implemented' THEN 1 ELSE 0 END) as implemented FROM ouroboros_proposals`).get();
   const byCategory = db.prepare(`SELECT category, COUNT(*) as count, SUM(CASE WHEN status='accepted' THEN 1 ELSE 0 END) as accepted FROM ouroboros_proposals GROUP BY category ORDER BY count DESC`).all();
-  return { cycles, proposals, byCategory };
+  cycles.running = db.prepare(`SELECT COUNT(*) AS n FROM ouroboros_cycles WHERE status = 'running'`).get().n;
+  const lastOk = db.prepare(`SELECT created_at FROM ouroboros_cycles WHERE status = 'complete' ORDER BY created_at DESC LIMIT 1`).get();
+  const lastFail = db.prepare(`SELECT created_at, insights FROM ouroboros_cycles WHERE status = 'failed' ORDER BY created_at DESC LIMIT 1`).get();
+  let lastError = null;
+  try { lastError = lastFail?.insights ? JSON.parse(lastFail.insights)?.error || null : null; } catch (e) { lastError = `unreadable insights: ${e.message}`; }
+  // created_at is TEXT 'YYYY-MM-DD HH:MM:SS' UTC — returned as ISO so the client never guesses the zone.
+  const iso = t => (t ? new Date(`${String(t).replace(' ', 'T')}Z`).toISOString() : null);
+  return { cycles, proposals, byCategory, lastSuccessAt: iso(lastOk?.created_at), lastFailureAt: iso(lastFail?.created_at), lastError: lastError ? String(lastError).slice(0, 500) : null };
 }
 
 export function getOutline(cycleId) {
@@ -810,45 +817,88 @@ export function getLineage(cycleId, maxDepth = 50) {
   return chain;
 }
 
-export function getFullLineageTree() {
+/**
+ * The lineage as a light list. Until 2026-12-06 every cycle carried its whole genome (one query per cycle), so the
+ * route answered ~25 MB for 340 cycles and the panel re-fetched it on every WebSocket event. Now: per-cycle gene
+ * counts from one grouped query, only the insight fields the panel draws, and a page of the newest cycles
+ * (offset counts back from the newest; the page is returned oldest first, as the graph expects). The genes of one
+ * cycle come from GET /genome/:id, or ?full=1&id=<cycle> on the lineage route.
+ */
+export const LINEAGE_MAX_LIMIT = 1000;
+export function getFullLineageTree({ limit = 500, offset = 0, status = 'all' } = {}) {
+  limit = Math.min(LINEAGE_MAX_LIMIT, Math.max(1, parseInt(limit) || 500));
+  offset = Math.max(0, parseInt(offset) || 0);
+  const statusFilter = ['complete', 'failed', 'running'].includes(status) ? status : null;
+  const where = statusFilter ? `WHERE status = ?` : '';
+  const args = statusFilter ? [statusFilter] : [];
+
+  const counts = db.prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN status='complete' THEN 1 ELSE 0 END) AS complete,
+    SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed, SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS running,
+    MAX(generation) AS maxGeneration FROM ouroboros_cycles`).get();
+  const matching = statusFilter ? (counts[statusFilter] || 0) : (counts.total || 0);
+
   const cycles = db.prepare(
-    `SELECT id, parent_cycle_id, generation, genome_hash, status, phase, proposal_count, accepted_count, rejected_count, implemented_count, duration_ms, insights, created_at FROM ouroboros_cycles ORDER BY created_at ASC`
-  ).all();
+    `SELECT id, parent_cycle_id, generation, genome_hash, status, phase, proposal_count, accepted_count, rejected_count, implemented_count, duration_ms, insights, created_at
+     FROM ouroboros_cycles ${where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`
+  ).all(...args, limit, offset).reverse();
+
+  // Gene counts for every cycle in one query (parents may sit outside this page; drift needs their size too).
+  const geneCounts = new Map();
+  for (const r of db.prepare(
+    `SELECT g.cycle_id, COUNT(*) AS size, SUM(CASE WHEN g.gene_type='mutation' THEN 1 ELSE 0 END) AS mutations,
+            SUM(CASE WHEN g.gene_type='inherited' THEN 1 ELSE 0 END) AS inherited
+     FROM ouroboros_genome g JOIN ouroboros_proposals p ON g.proposal_id = p.id
+     WHERE g.active = 1 GROUP BY g.cycle_id`
+  ).all()) geneCounts.set(r.cycle_id, r);
+  const generationOf = new Map(db.prepare(`SELECT id, generation FROM ouroboros_cycles`).all().map(r => [r.id, r.generation]));
 
   for (const c of cycles) {
-    try { c.insights = c.insights ? JSON.parse(c.insights) : null; } catch { c.insights = null; }
-    const genes = db.prepare(
-      `SELECT g.gene_type, g.generation_acquired, g.origin_cycle_id, p.title, p.category, p.status as proposal_status
-       FROM ouroboros_genome g JOIN ouroboros_proposals p ON g.proposal_id = p.id
-       WHERE g.cycle_id = ? AND g.active = 1`
-    ).all(c.id);
-    c.genome = genes;
-    c.genomeSize = genes.length;
-    c.mutations = genes.filter(g => g.gene_type === 'mutation').length;
-    c.inherited = genes.filter(g => g.gene_type === 'inherited').length;
+    let ins = null;
+    try { ins = c.insights ? JSON.parse(c.insights) : null; } catch (e) { ins = { error: `unreadable insights: ${e.message}` }; }
+    // Keep only what the panel shows: categories, an error, and the headline numbers.
+    c.insights = ins ? {
+      categories: Array.isArray(ins.categories) ? ins.categories : undefined,
+      error: ins.error ? String(ins.error).slice(0, 300) : undefined,
+      gateTier: ins.gateTier, proposalsGenerated: ins.proposalsGenerated,
+    } : null;
+    const g = geneCounts.get(c.id);
+    c.genomeSize = g?.size || 0;
+    c.mutations = g?.mutations || 0;
+    c.inherited = g?.inherited || 0;
+    if (c.parent_cycle_id) {
+      const pg = geneCounts.get(c.parent_cycle_id);
+      c.genomeDrift = c.genomeSize - (pg?.size || 0);
+      c.parentGeneration = generationOf.get(c.parent_cycle_id) ?? null;
+    }
   }
 
-  // Build adjacency: parent → children
   const children = {};
   for (const c of cycles) {
-    if (c.parent_cycle_id) {
-      if (!children[c.parent_cycle_id]) children[c.parent_cycle_id] = [];
-      children[c.parent_cycle_id].push(c.id);
-    }
+    if (c.parent_cycle_id) (children[c.parent_cycle_id] ||= []).push(c.id);
   }
 
-  // Compute cumulative genome drift: how much the genome changed from parent
-  for (const c of cycles) {
-    if (c.parent_cycle_id) {
-      const parent = cycles.find(p => p.id === c.parent_cycle_id);
-      if (parent) {
-        c.genomeDrift = c.genomeSize - parent.genomeSize;
-        c.parentGeneration = parent.generation;
-      }
-    }
-  }
+  return {
+    cycles, children,
+    totalGenerations: counts.maxGeneration || 0,
+    counts: { total: counts.total || 0, complete: counts.complete || 0, failed: counts.failed || 0, running: counts.running || 0 },
+    page: { limit, offset, status: statusFilter || 'all', returned: cycles.length, matching, hasMore: offset + cycles.length < matching },
+  };
+}
 
-  return { cycles, children, totalGenerations: cycles.length > 0 ? Math.max(...cycles.map(c => c.generation || 1)) : 0 };
+/** One cycle with its full genome (the old per-cycle shape), for ?full=1&id=. */
+export function getLineageCycleFull(cycleId) {
+  const c = db.prepare(`SELECT id, parent_cycle_id, generation, genome_hash, status, phase, proposal_count, accepted_count, rejected_count, implemented_count, duration_ms, insights, created_at FROM ouroboros_cycles WHERE id = ?`).get(cycleId);
+  if (!c) return null;
+  try { c.insights = c.insights ? JSON.parse(c.insights) : null; } catch (e) { c.insights = { error: `unreadable insights: ${e.message}` }; }
+  c.genome = db.prepare(
+    `SELECT g.gene_type, g.generation_acquired, g.origin_cycle_id, p.title, p.category, p.status as proposal_status
+     FROM ouroboros_genome g JOIN ouroboros_proposals p ON g.proposal_id = p.id
+     WHERE g.cycle_id = ? AND g.active = 1`
+  ).all(c.id);
+  c.genomeSize = c.genome.length;
+  c.mutations = c.genome.filter(g => g.gene_type === 'mutation').length;
+  c.inherited = c.genome.filter(g => g.gene_type === 'inherited').length;
+  return c;
 }
 
 export function getGenomeForCycle(cycleId) {
@@ -1239,8 +1289,16 @@ export async function instantiateTemplate(templateId, rootDir) {
 // ─── Routes ─────────────────────────────────────────────────────────
 
 export function installOuroborosCycleRoutes(app) {
-  app.get('/api/intelligence/ouroboros-cycle/stats', (_req, res, next) => {
-    try { res.json(getStats()); } catch (e) { next(e); }
+  app.get('/api/intelligence/ouroboros-cycle/stats', async (_req, res, next) => {
+    try {
+      const out = { ...getStats(), backoff: ouroborosBackoff() };
+      // The kernel's backlog gate decides whether the daemon may run a cycle (manual runs ignore it).
+      try {
+        const { checkOuroborosAllowed } = await import('./self-modification.js');
+        out.gate = checkOuroborosAllowed();
+      } catch (e) { out.gate = null; out.gateError = e.message; }
+      res.json(out);
+    } catch (e) { next(e); }
   });
 
   app.get('/api/intelligence/ouroboros-cycle/cycles', (req, res, next) => {
@@ -1295,8 +1353,20 @@ export function installOuroborosCycleRoutes(app) {
 
   // ── Lineage endpoints ──
 
-  app.get('/api/intelligence/ouroboros-cycle/lineage', (_req, res, next) => {
-    try { res.json(getFullLineageTree()); } catch (e) { next(e); }
+  app.get('/api/intelligence/ouroboros-cycle/lineage', (req, res, next) => {
+    try {
+      if (req.query.full === '1' || req.query.full === 'true') {
+        if (!req.query.id) return res.status(400).json({ error: 'full=1 needs id=<cycle id> (one cycle with its genome)' });
+        const c = getLineageCycleFull(String(req.query.id));
+        if (!c) return res.status(404).json({ error: 'Cycle not found' });
+        return res.json({ cycle: c });
+      }
+      res.json(getFullLineageTree({
+        limit: Math.min(LINEAGE_MAX_LIMIT, Math.max(1, parseInt(req.query.limit) || 500)),
+        offset: Math.min(1_000_000, Math.max(0, parseInt(req.query.offset) || 0)),
+        status: String(req.query.status || 'all'),
+      }));
+    } catch (e) { next(e); }
   });
 
   app.get('/api/intelligence/ouroboros-cycle/lineage/:id', (req, res, next) => {

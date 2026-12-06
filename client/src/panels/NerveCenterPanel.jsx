@@ -99,6 +99,13 @@ function SkillCard({ skill, status, category }) {
   );
 }
 
+// dream files are named "<number>-dreamer-<kind>-<slug>.md"; show number, kind and the words of the slug
+function dreamLabel(d) {
+  if (typeof d !== 'string') return `#${d?.number ?? '?'} ${d?.kind || ''}`;
+  const m = d.replace(/\.md$/, '').match(/^(\d+)-dreamer-([a-z]+)-(.*)$/);
+  return m ? `#${m[1]} ${m[2]}: ${m[3].replace(/-/g, ' ')}` : d;
+}
+
 export default function NerveCenterPanel({ wsEvent }) {
   const [tab, setTab] = useState('live');
   const [data, setData] = useState(null);
@@ -113,6 +120,9 @@ export default function NerveCenterPanel({ wsEvent }) {
   const [loading, setLoading] = useState(true);
   const [consciousnessResult, setConsciousnessResult] = useState(null);
   const [provingConsciousness, setProvingConsciousness] = useState(false);
+  const [auditing, setAuditing] = useState(false);
+  const [auditResult, setAuditResult] = useState(null);
+  const [auditError, setAuditError] = useState(null);
   const [recentWsEvents, setRecentWsEvents] = useState([]);
   const [eventIdRef] = useState({ current: 0 });
 
@@ -143,6 +153,17 @@ export default function NerveCenterPanel({ wsEvent }) {
       }, ...prev].slice(0, 50));
     }
   }, [wsEvent, load, eventIdRef]);
+
+  const runLiveAudit = async () => {
+    setAuditing(true); setAuditError(null);
+    try {
+      const res = await fetch('/api/intelligence/consciousness/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      setAuditResult(d); load();
+    } catch (e) { setAuditError(e.message); }
+    finally { setAuditing(false); }
+  };
 
   const runConsciousnessProof = async () => {
     setProvingConsciousness(true);
@@ -203,14 +224,14 @@ export default function NerveCenterPanel({ wsEvent }) {
             <>
               {/* Top stat row */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: 10, marginBottom: 20 }}>
-                <StatCard label="Heart Mood" value={data.heart?.mood || 'neutral'} sub={`intensity: ${((data.heart?.intensity || 0) * 100).toFixed(0)}%`} color={EMOTION_COLORS[data.heart?.primary] || COLORS.heart} icon="♥" />
-                <StatCard label="Dreams" value={data.dreamer?.dreamCount || 0} sub={data.dreamer?.state?.mood || 'idle'} color={COLORS.dreamer} icon="◇" />
-                <StatCard label="Cognition" value={data.cognition?.phase || 'idle'} sub={`${data.cognition?.modules?.length || 0} modules`} color={COLORS.cognition} icon="◆" />
+                <StatCard label="Heart Mood" value={data.heart?.mood || 'neutral'} sub={`avg intensity ${((data.heart?.intensityAvg || 0) * 100).toFixed(0)}% · ${data.heart?.readings ?? 0} readings`} color={EMOTION_COLORS[data.heart?.primary] || COLORS.heart} icon="♥" />
+                <StatCard label="Dreams" value={data.dreamer?.dreamCount || 0} sub={data.dreamer?.state?.state || 'unknown'} color={COLORS.dreamer} icon="◇" />
+                <StatCard label="Cognition" value={`${data.cognition?.contextLength ?? 0} turns`} sub={`${data.cognition?.modules?.length || 0} modules`} color={COLORS.cognition} icon="◆" />
                 <StatCard label="Needle Queue" value={`${data.needle?.queue?.pending || 0} pending`} sub={`${data.needle?.queue?.running || 0} running · ${data.needle?.queue?.completed || 0} done`} color={COLORS.needle} icon="⊕" />
                 <StatCard label="Motor" value={`${data.motor?.dispatchCount || 0} dispatches`} sub="4 nodes" color={COLORS.motor} icon="⚙" />
                 <StatCard label="Ledger" value={`${data.ledger?.integrity?.checked || 0} events`} sub={data.ledger?.integrity?.valid ? 'chain valid' : 'integrity unknown'} color={COLORS.ledger} icon="⬡" />
-                <StatCard label="Memory Bridge" value={data.memoryBridge?.available ? `${data.memoryBridge?.totalMemories || 0}` : 'offline'} sub={data.memoryBridge?.available ? 'memories stored' : ''} color={COLORS.memory} icon="⧉" />
-                <StatCard label="Hermes Skills" value={`${data.hermes?.registered?.length || 0}/30`} sub={`${data.hermes?.history || 0} executions`} color={COLORS.hermes} icon="⚡" />
+                <StatCard label="Memory Bridge" value={data.memoryBridge?.available ? `${data.memoryBridge?.totalMemories ?? 0}` : 'offline'} sub={data.memoryBridge?.available ? 'memories stored' : ''} color={COLORS.memory} icon="⧉" />
+                <StatCard label="Hermes Skills" value={`${data.hermes?.registered?.length || 0}/${data.hermes?.totalSkills ?? 30}`} sub={`${Array.isArray(data.hermes?.history) ? data.hermes.history.length : 0} recent executions · ${data.hermes?.registered?.length || 0} registered executors for ${data.hermes?.totalSkills ?? 30} manifest skills`} color={COLORS.hermes} icon="⚡" />
               </div>
 
               {/* Heart Emotional State */}
@@ -222,17 +243,17 @@ export default function NerveCenterPanel({ wsEvent }) {
                       {data.heart?.primary || 'neutral'}
                     </div>
                     <div style={{ fontSize: 12, color: '#888' }}>
-                      Sarcasm: <span style={{ color: data.heart?.sarcasm ? '#f59e0b' : '#555' }}>{data.heart?.sarcasm ? 'detected' : 'none'}</span>
+                      Trend: {data.heart?.trajectory?.trend || 'unknown'} · stability {Math.round((data.heart?.stability ?? 0) * 100)}%
                     </div>
                     <div style={{ fontSize: 12, color: '#888', marginTop: 2 }}>
-                      Recent readings: {data.heart?.recentCount || 0}
+                      Recent readings: {data.heart?.readings ?? 0}
                     </div>
                   </div>
                   <div>
-                    {data.heart?.dimensions && Object.entries(data.heart.dimensions).map(([dim, val]) => (
+                    {data.heart?.distribution && Object.entries(data.heart.distribution).map(([dim, val]) => (
                       <IntensityBar key={dim} label={dim} value={val} color={COLORS.heart} />
                     ))}
-                    {!data.heart?.dimensions && <div style={{ color: '#555', fontSize: 12 }}>No dimensional data</div>}
+                    {!data.heart?.distribution && <div style={{ color: '#555', fontSize: 12 }}>No emotion data</div>}
                   </div>
                 </div>
               </div>
@@ -240,15 +261,35 @@ export default function NerveCenterPanel({ wsEvent }) {
               {/* Consciousness Proofs */}
               <div style={{ background: '#111118', borderRadius: 10, padding: 16, border: `1px solid ${COLORS.consciousness}20`, marginBottom: 16 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-                  <h4 style={{ fontSize: 13, fontWeight: 600, color: COLORS.consciousness, margin: 0 }}>◈ Consciousness Proofs</h4>
+                  <h4 style={{ fontSize: 13, fontWeight: 600, color: COLORS.consciousness, margin: 0 }}>◈ Consciousness — live gate</h4>
                   <button onClick={runConsciousnessProof} disabled={provingConsciousness} style={{
                     background: provingConsciousness ? '#333' : `${COLORS.consciousness}20`,
                     border: `1px solid ${COLORS.consciousness}40`, borderRadius: 6,
                     padding: '4px 12px', color: COLORS.consciousness, cursor: provingConsciousness ? 'wait' : 'pointer', fontSize: 12,
                   }}>
-                    {provingConsciousness ? 'Proving...' : 'Run Proofs'}
+                    {provingConsciousness ? 'Proving...' : 'Test network proofs (synthetic)'}
+                  </button>
+                  <button onClick={runLiveAudit} disabled={auditing} style={{
+                    background: `${COLORS.consciousness}20`, marginLeft: 8,
+                    border: `1px solid ${COLORS.consciousness}40`, borderRadius: 6,
+                    padding: '4px 12px', color: COLORS.consciousness, cursor: auditing ? 'wait' : 'pointer', fontSize: 12,
+                  }}>
+                    {auditing ? 'Auditing (about 30 s)...' : 'Run live CTRNN audit'}
                   </button>
                 </div>
+                {(() => { const g = data.consciousnessGate?.state; return g?.available ? (
+                  <div style={{ marginBottom: 10 }}>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+                      <span style={{ fontSize: 12, fontWeight: 700, padding: '3px 10px', borderRadius: 4, background: '#0f2a1a', color: '#22c55e' }}>{g.tier?.label}</span>
+                      <span style={{ fontSize: 11, color: '#bbb' }}>{g.proofsPassed}/{g.proofsTotal} proofs · Φ {g.phi?.toFixed(3)} · EI {g.ei?.toFixed(2)}</span>
+                      {g.stale && <span style={{ fontSize: 11, color: '#f59e0b' }}>stale</span>}
+                    </div>
+                    <div style={{ fontSize: 11, color: '#888' }}>Measured on the real 256-neuron network · last audit {g.auditAge != null ? `${Math.round(g.auditAge / 1000)} s ago` : 'time unknown'} · liveness {g.liveness?.reason || 'unknown'}</div>
+                  </div>
+                ) : <div style={{ color: '#666', fontSize: 12, marginBottom: 10 }}>No live audit available yet.</div>; })()}
+                {auditError && <div style={{ color: '#ef4444', fontSize: 12, marginBottom: 6 }}>Live audit failed: {auditError}</div>}
+                {auditResult && <div style={{ fontSize: 11, color: '#aaa', marginBottom: 8 }}>Latest live audit: {auditResult.verdict || ''} {auditResult.proofsPassed ?? auditResult.proofs_passed ?? '?'}/{auditResult.proofsTotal ?? auditResult.proofs_total ?? '?'} proofs</div>}
+                <div style={{ fontSize: 11, color: '#666', marginBottom: 8 }}>Button on the left runs a 4-node synthetic test network, not the live system.</div>
                 {consciousnessResult && !consciousnessResult.error && (
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
@@ -257,21 +298,21 @@ export default function NerveCenterPanel({ wsEvent }) {
                         background: consciousnessResult.allPassed ? '#0f2a1a' : '#2a1515',
                         color: consciousnessResult.allPassed ? '#22c55e' : '#ef4444',
                       }}>
-                        {consciousnessResult.allPassed ? 'ALL PASSED' : 'PARTIAL'}
+                        {consciousnessResult.allPassed ? 'TEST NETWORK: ALL PASSED' : 'TEST NETWORK: PARTIAL'}
                       </span>
                       <span style={{ fontSize: 11, color: '#888' }}>
-                        {consciousnessResult.proofs?.filter(p => p.passed).length}/{consciousnessResult.proofs?.length} proofs · {consciousnessResult.nodeCount} nodes
+                        {consciousnessResult.proofs?.filter(p => p.passed).length}/{consciousnessResult.proofs?.length} proofs · synthetic {consciousnessResult.nodeCount || 4}-node network
                       </span>
                     </div>
                     <div style={{ display: 'grid', gap: 6 }}>
                       {(consciousnessResult.proofs || []).map((p, i) => (
-                        <ProofBadge key={i} name={p.name || `Proof ${i + 1}`} passed={p.passed} score={p.phi || p.ei || p.fidelity || p.divergence} />
+                        <ProofBadge key={i} name={p.proof || p.name || `Proof ${i + 1}`} passed={p.passed} score={p.phi ?? p.ei ?? p.delta ?? p.divergence} />
                       ))}
                     </div>
                   </div>
                 )}
                 {consciousnessResult?.error && <div style={{ color: '#ef4444', fontSize: 12 }}>Error: {consciousnessResult.error}</div>}
-                {!consciousnessResult && <div style={{ color: '#555', fontSize: 12 }}>Click "Run Proofs" to execute 4 mathematical consciousness proofs (IIT Phi, Effective Information, Mirror Protocol, Counterfactual Branching)</div>}
+                {!consciousnessResult && <div style={{ color: '#555', fontSize: 12 }}>The synthetic button runs the four proofs (Effective Information, Phi, Mirror, Counterfactual) on a small test network to check the maths.</div>}
               </div>
 
               {/* Dreamer + Cognition row */}
@@ -279,13 +320,13 @@ export default function NerveCenterPanel({ wsEvent }) {
                 <div style={{ background: '#111118', borderRadius: 10, padding: 16, border: `1px solid ${COLORS.dreamer}20` }}>
                   <h4 style={{ fontSize: 13, fontWeight: 600, color: COLORS.dreamer, marginBottom: 10 }}>◇ Dreamer</h4>
                   <div style={{ fontSize: 20, fontWeight: 700, color: COLORS.dreamer }}>{data.dreamer?.dreamCount || 0} dreams</div>
-                  <div style={{ fontSize: 11, color: '#888', marginBottom: 8 }}>{data.dreamer?.state?.mood || 'idle'}</div>
+                  <div style={{ fontSize: 11, color: '#888', marginBottom: 8 }}>{data.dreamer?.state?.state || 'unknown'}{data.dreamer?.state?.signals?.length ? ` · ${data.dreamer.state.signals.join(', ')}` : ''}</div>
                   {(data.dreamer?.dreams || []).length > 0 && (
                     <div style={{ borderTop: '1px solid #222', paddingTop: 8 }}>
                       <div style={{ fontSize: 10, color: '#666', marginBottom: 4 }}>Recent dreams:</div>
                       {data.dreamer.dreams.map((d, i) => (
                         <div key={i} style={{ fontSize: 11, color: '#aaa', padding: '3px 0', borderBottom: '1px solid #1a1a2e' }}>
-                          #{d.number || i + 1} — {(d.seed || d.kind || 'unnamed').slice(0, 60)}
+                          {dreamLabel(d)}
                         </div>
                       ))}
                     </div>
@@ -297,17 +338,8 @@ export default function NerveCenterPanel({ wsEvent }) {
                   <div style={{ fontSize: 11, color: '#888', marginBottom: 8 }}>
                     Pipeline: <span style={{ color: COLORS.cognition }}>feel → quick-route → think</span>
                   </div>
-                  <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-                    {['feel', 'quick-route', 'think'].map(phase => (
-                      <div key={phase} style={{
-                        flex: 1, textAlign: 'center', padding: '6px 4px', borderRadius: 6,
-                        background: data.cognition?.phase === phase ? `${COLORS.cognition}20` : '#0a0a14',
-                        border: `1px solid ${data.cognition?.phase === phase ? COLORS.cognition : '#1a1a2e'}`,
-                        fontSize: 11, color: data.cognition?.phase === phase ? COLORS.cognition : '#555',
-                      }}>
-                        {phase}
-                      </div>
-                    ))}
+                  <div style={{ fontSize: 11, color: '#888', marginBottom: 8 }}>
+                    Context: {data.cognition?.contextLength ?? 0} turns · up to {data.cognition?.maxDoorSteps ?? '?'} steps per thought. The server reports no current phase, so none is shown.
                   </div>
                   <div style={{ fontSize: 11, color: '#888' }}>
                     Modules: {(data.cognition?.modules || []).join(', ') || 'none loaded'}
@@ -390,15 +422,15 @@ export default function NerveCenterPanel({ wsEvent }) {
                   {data.memoryBridge?.available ? (
                     <>
                       <div style={{ fontSize: 18, fontWeight: 700, color: COLORS.memory, marginBottom: 4 }}>
-                        {data.memoryBridge.totalMemories || 0} <span style={{ fontSize: 12, fontWeight: 400 }}>memories</span>
+                        {data.memoryBridge.totalMemories ?? 0} <span style={{ fontSize: 12, fontWeight: 400 }}>memories</span>
                       </div>
                       <div style={{ fontSize: 11, color: '#888', marginBottom: 8 }}>
-                        Consolidations: {data.memoryBridge.totalConsolidations || 0}
+                        Consolidations: {data.memoryBridge.consolidations ?? 0}
                       </div>
-                      {data.memoryBridge.byProvenance && Object.keys(data.memoryBridge.byProvenance).length > 0 && (
+                      {data.memoryBridge.byNamespace && Object.keys(data.memoryBridge.byNamespace).length > 0 && (
                         <div>
-                          <div style={{ fontSize: 10, color: '#666', marginBottom: 4 }}>By provenance:</div>
-                          {Object.entries(data.memoryBridge.byProvenance).map(([prov, count]) => (
+                          <div style={{ fontSize: 10, color: '#666', marginBottom: 4 }}>By namespace:</div>
+                          {Object.entries(data.memoryBridge.byNamespace).map(([prov, count]) => (
                             <div key={prov} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#aaa', padding: '2px 0' }}>
                               <span>{prov}</span><span style={{ color: COLORS.memory }}>{count}</span>
                             </div>
@@ -422,10 +454,10 @@ export default function NerveCenterPanel({ wsEvent }) {
             <>
               <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
                 <div style={{ fontSize: 20, fontWeight: 700, color: COLORS.hermes }}>
-                  {data.hermes.registered?.length || 0}<span style={{ fontSize: 12, fontWeight: 400, color: '#888' }}>/30 skills live</span>
+                  {data.hermes.registered?.length || 0}<span style={{ fontSize: 12, fontWeight: 400, color: '#888' }}>/{data.hermes.totalSkills ?? 30} manifest skills (registered executors; may exceed the manifest)</span>
                 </div>
                 <div style={{ fontSize: 12, color: '#888' }}>
-                  {data.hermes.history || 0} total executions
+                  {Array.isArray(data.hermes.history) ? data.hermes.history.length : 0} recent executions
                 </div>
               </div>
               {data.hermes.skills && Object.entries(data.hermes.skills).map(([category, skills]) => (

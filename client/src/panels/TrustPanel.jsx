@@ -39,6 +39,22 @@ function DomainBadge({ domain, runs }) {
   );
 }
 
+const utc = (v) => (v == null ? null : new Date(String(v).replace(' ', 'T') + (String(v).endsWith('Z') ? '' : 'Z')));
+
+function WriterNote({ lastWrote, total }) {
+  return (
+    <div style={{ background: '#1e1b2e', borderRadius: 8, padding: 12, marginBottom: 14, fontSize: 12, color: '#a0a0b8', lineHeight: 1.5 }}>
+      <div style={{ color: '#c4b5fd', fontWeight: 600, marginBottom: 4 }}>What fills this panel</div>
+      Trust events are written only by the agent tool <code>trust_record</code> and by <code>POST /api/intelligence/trust/record</code>.
+      Nothing records them automatically (goal outcomes feed agent quality elsewhere, not here), so this is a short list of whatever was recorded by hand.
+      <div style={{ marginTop: 6, color: '#8b8ba8' }}>
+        {total ? `${total} event(s) recorded.` : 'No events recorded.'}{' '}
+        {lastWrote && !Number.isNaN(lastWrote.getTime()) ? `Last written ${lastWrote.toLocaleString()}.` : 'Last written: never.'}
+      </div>
+    </div>
+  );
+}
+
 export default function TrustPanel({ wsEvent }) {
   const [tab, setTab] = useState('overview');
   const [stats, setStats] = useState(null);
@@ -47,6 +63,10 @@ export default function TrustPanel({ wsEvent }) {
   const [agentDetail, setAgentDetail] = useState(null);
   const [agentHistory, setAgentHistory] = useState([]);
   const [error, setError] = useState('');
+  const [lastWrote, setLastWrote] = useState(null);
+  const [recDomain, setRecDomain] = useState('general');
+  const [recs, setRecs] = useState(null);
+  const [recBusy, setRecBusy] = useState(false);
 
   const loadStats = useCallback(async () => {
     try {
@@ -59,7 +79,17 @@ export default function TrustPanel({ wsEvent }) {
     try {
       const res = await fetch('/api/intelligence/trust/leaderboard?limit=20');
       const data = await res.json();
-      setLeaderboard(data.leaderboard || []);
+      const lb = data.leaderboard || [];
+      setLeaderboard(lb);
+      let latest = null;
+      for (const a of lb.slice(0, 5)) {
+        const h = await fetch(`/api/intelligence/trust/agent/${encodeURIComponent(a.agent_id)}/history?limit=1`);
+        if (!h.ok) continue;
+        const ev = (await h.json()).events?.[0];
+        const d = ev ? utc(ev.created_at) : null;
+        if (d && (!latest || d > latest)) latest = d;
+      }
+      setLastWrote(latest);
     } catch (e) { setError(e.message); }
   }, []);
 
@@ -84,10 +114,22 @@ export default function TrustPanel({ wsEvent }) {
     if (selectedAgent) loadAgentDetail(selectedAgent);
   }, [selectedAgent, loadAgentDetail]);
 
+  const recommend = async () => {
+    setRecBusy(true); setError('');
+    try {
+      const r = await fetch(`/api/intelligence/trust/recommend?domain=${encodeURIComponent(recDomain.trim() || 'general')}&count=5`);
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      setRecs(d.recommendations || []);
+    } catch (e) { setError(e.message); }
+    setRecBusy(false);
+  };
+
   const tabs = [
     { id: 'overview', label: 'Overview' },
     { id: 'leaderboard', label: 'Leaderboard' },
     { id: 'domains', label: 'Domains' },
+    { id: 'recommend', label: 'Recommend' },
   ];
 
   if (selectedAgent && agentDetail) {
@@ -162,6 +204,7 @@ export default function TrustPanel({ wsEvent }) {
 
       {tab === 'overview' && stats && (
         <>
+          <WriterNote lastWrote={lastWrote} total={stats.totalEvents} />
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 16 }}>
             <StatCard label="Tracked Agents" value={stats.totalAgents} color="#dc2626" />
             <StatCard label="Total Events" value={stats.totalEvents} color="#c4b5fd" />
@@ -205,7 +248,7 @@ export default function TrustPanel({ wsEvent }) {
       {tab === 'leaderboard' && (
         <>
           <div style={{ fontSize: 13, color: '#a0a0b8', marginBottom: 8 }}>Agent Trust Rankings</div>
-          {leaderboard.length === 0 && <div style={{ fontSize: 12, color: '#6b7280' }}>No trust data yet. Run some agents to build the leaderboard.</div>}
+          {leaderboard.length === 0 && <div style={{ fontSize: 12, color: '#6b7280' }}>No trust data yet. Only the trust_record tool or POST /trust/record writes events; running agents does not.</div>}
           {leaderboard.map((a, i) => (
             <div key={i} onClick={() => setSelectedAgent(a.agent_id)}
               style={{ background: '#1e1b2e', borderRadius: 6, padding: '10px 12px', marginBottom: 4, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -221,6 +264,30 @@ export default function TrustPanel({ wsEvent }) {
                 <div style={{ fontSize: 11, color: '#22c55e' }}>{a.successes || 0}W</div>
                 <div style={{ fontSize: 11, color: '#ef4444' }}>{a.failures || 0}L</div>
               </div>
+            </div>
+          ))}
+        </>
+      )}
+
+      {tab === 'recommend' && (
+        <>
+          <div style={{ fontSize: 13, color: '#a0a0b8', marginBottom: 8 }}>Which agent has earned the most trust in a domain? This only reads recorded events; it starts nothing.</div>
+          <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+            <input value={recDomain} onChange={e => setRecDomain(e.target.value)} placeholder="Domain (e.g. analysis, general)"
+              style={{ flex: 1, background: '#1e1b2e', border: '1px solid #3a3650', borderRadius: 6, padding: '8px 12px', color: '#e0e0f0', fontSize: 13, outline: 'none' }} />
+            <button onClick={recommend} disabled={recBusy} style={{ background: '#dc2626', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 16px', cursor: 'pointer', fontSize: 13, fontWeight: 600, opacity: recBusy ? 0.5 : 1 }}>
+              {recBusy ? 'Asking...' : 'Recommend'}
+            </button>
+          </div>
+          {recs && recs.length === 0 && <div style={{ fontSize: 12, color: '#6b7280' }}>No agent has enough recorded events in that domain.</div>}
+          {recs?.map((r, i) => (
+            <div key={i} onClick={() => setSelectedAgent(r.agentId)} style={{ background: '#1e1b2e', borderRadius: 6, padding: '8px 12px', marginBottom: 4, cursor: 'pointer' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: 13, fontWeight: 600 }}>{r.agentId}</span>
+                <span style={{ fontSize: 11, color: '#6b7280' }}>{r.totalRuns} runs</span>
+              </div>
+              <TrustBar score={r.score} confidence={r.confidence} size="sm" />
+              {r.reasoning && <div style={{ fontSize: 11, color: '#8b8ba8', marginTop: 4 }}>{r.reasoning}</div>}
             </div>
           ))}
         </>

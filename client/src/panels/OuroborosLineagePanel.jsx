@@ -376,26 +376,41 @@ export default function OuroborosLineagePanel({ wsEvent }) {
   const [instantiating, setInstantiating] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [showFailed, setShowFailed] = useState(false);
+  const [stale, setStale] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
+  // The lineage route returns a light list (gene counts, no genomes; newest 500 cycles). It is loaded when the panel
+  // opens and when you press Refresh — not on every WebSocket event (it used to be 25 MB, fetched on each one).
   const loadLineage = useCallback(async () => {
+    setRefreshing(true);
     try {
-      const res = await fetch('/api/intelligence/ouroboros-cycle/lineage');
-      setLineage(await res.json());
+      const qs = showFailed ? 'limit=500' : 'limit=500&status=complete';
+      const res = await fetch(`/api/intelligence/ouroboros-cycle/lineage?${qs}`);
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `lineage: HTTP ${res.status}`);
+      setLineage(data);
+      setStale(false);
     } catch (e) { setError(e.message); }
-  }, []);
+    finally { setRefreshing(false); }
+  }, [showFailed]);
 
   const loadTemplates = useCallback(async () => {
     try {
       const res = await fetch('/api/intelligence/ouroboros-cycle/templates');
       const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `templates: HTTP ${res.status}`);
       setTemplates(data.templates || []);
-    } catch {}
+    } catch (e) { setError(e.message); }
   }, []);
 
-  useEffect(() => { loadLineage(); loadTemplates(); }, [loadLineage, loadTemplates]);
+  useEffect(() => { loadLineage(); }, [loadLineage]);
+  useEffect(() => { loadTemplates(); }, [loadTemplates]);
+  // A cycle finished somewhere: say so, but let the reader choose when to reload.
   useEffect(() => {
-    if (wsEvent?.type === 'ouroboros' || wsEvent?.type === 'evolution') { loadLineage(); loadTemplates(); }
-  }, [wsEvent, loadLineage, loadTemplates]);
+    if (wsEvent?.type === 'ouroboros' || wsEvent?.type === 'evolution') setStale(true);
+  }, [wsEvent]);
+  const refreshAll = () => { setError(''); loadLineage(); loadTemplates(); };
 
   const selectCycle = async (id) => {
     setSelectedId(id);
@@ -560,10 +575,30 @@ export default function OuroborosLineagePanel({ wsEvent }) {
       {/* Header stats */}
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
         <StatPill label="Generations" value={totalGens} color="#059669" />
-        <StatPill label="Total Cycles" value={cycles.length} color="#c4b5fd" />
+        <StatPill label={showFailed ? 'Cycles shown' : 'Complete cycles'} value={cycles.length} color="#c4b5fd" />
         {latest && <StatPill label="Latest Gen" value={latest.generation || 1} color="#22c55e" />}
         {latest && <StatPill label="Genome Size" value={latest.genomeSize || 0} color="#f59e0b" />}
         {latest?.genome_hash && <StatPill label="Hash" value={latest.genome_hash?.slice(0, 8)} color="#6366f1" />}
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 12, fontSize: 11, color: '#a0a0b8' }}>
+        <button onClick={refreshAll} disabled={refreshing}
+          style={{ padding: '4px 12px', borderRadius: 6, border: '1px solid #059669', background: stale ? '#059669' : 'transparent', color: stale ? '#fff' : '#34d399', cursor: refreshing ? 'wait' : 'pointer', fontSize: 11, fontWeight: 600 }}>
+          {refreshing ? 'Loading…' : 'Refresh'}
+        </button>
+        {stale && <span style={{ color: '#fcd34d' }}>A cycle finished since this was loaded — press Refresh.</span>}
+        <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+          <input type="checkbox" checked={showFailed} onChange={e => setShowFailed(e.target.checked)} />
+          Show failed cycles
+        </label>
+        {lineage?.counts && (
+          <span>
+            {lineage.counts.total} cycles recorded: {lineage.counts.complete} complete, {lineage.counts.failed} failed
+            {lineage.counts.running ? `, ${lineage.counts.running} running` : ''}.
+            {!showFailed && ' Showing complete cycles only — failed ones never produced a generation.'}
+            {lineage.page?.hasMore && ` Showing the newest ${lineage.page.returned} of ${lineage.page.matching}.`}
+          </span>
+        )}
       </div>
 
       {/* Tabs */}

@@ -14,6 +14,8 @@ export default function EmailPanel() {
   const [tab, setTab] = useState('inbox');
   const [inbox, setInbox] = useState(null);
   const [query, setQuery] = useState('');
+  const [folder, setFolder] = useState('INBOX');
+  const [waited, setWaited] = useState(0);
   const [open, setOpen] = useState(null);
   const [drafts, setDrafts] = useState([]);
   const [draft, setDraft] = useState({ id: null, to: '', cc: '', subject: '', body: '', attachments: [] });
@@ -28,11 +30,14 @@ export default function EmailPanel() {
 
   const loadStatus = useCallback(() => json('/api/email/status').then(setStatus).catch(e => say(e.message, true)), []);
   const loadDrafts = useCallback(() => json('/api/email/drafts').then(d => setDrafts(d.drafts || [])).catch(() => {}), []);
-  const loadInbox = useCallback(async (q = '') => {
+  const loadInbox = useCallback(async (q = '', f = 'INBOX') => {
     setBusy(true); setMsg(null);
-    try { setInbox(await json(q ? `/api/email/search?q=${encodeURIComponent(q)}` : '/api/email/inbox?limit=30')); }
+    const fq = `folder=${encodeURIComponent(f)}`;
+    try { setInbox(await json(q ? `/api/email/search?q=${encodeURIComponent(q)}&${fq}` : `/api/email/inbox?limit=30&${fq}`)); }
     catch (e) { say(e.message, true); } finally { setBusy(false); }
   }, []);
+  // a big mailbox can take 20+ seconds on the first read: count the seconds so it is clear it is working
+  useEffect(() => { if (!busy) { setWaited(0); return undefined; } const t = setInterval(() => setWaited(w => w + 1), 1000); return () => clearInterval(t); }, [busy]);
   useEffect(() => { loadStatus(); loadDrafts(); }, [loadStatus, loadDrafts]);
   useEffect(() => { if (status?.ready && tab === 'inbox' && !inbox) loadInbox(); }, [status, tab, inbox, loadInbox]);
   useEffect(() => {
@@ -41,7 +46,7 @@ export default function EmailPanel() {
       .then(all => setShelf(all.flatMap(a => a.artifacts || []).filter(i => /^\d{13}-/.test(i.id)).map(i => ({ id: i.id, label: `${i.kind}: ${(i.title || i.id).slice(0, 60)}` }))));
   }, [tab, shelf.length]);
 
-  const readMessage = async uid => { setBusy(true); try { setOpen(await json(`/api/email/messages/${uid}`)); } catch (e) { say(e.message, true); } finally { setBusy(false); } };
+  const readMessage = async uid => { setBusy(true); try { setOpen(await json(`/api/email/messages/${uid}?folder=${encodeURIComponent(folder)}`)); } catch (e) { say(e.message, true); } finally { setBusy(false); } };
   const reply = m => { setDraft({ id: null, to: (m.from.match(/<([^>]+)>/) || [null, m.from])[1], cc: '', subject: /^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`, body: `\n\n— On ${m.date ? new Date(m.date).toLocaleString() : ''}, ${m.from} wrote:\n> ${(m.text || '').slice(0, 2000).split('\n').join('\n> ')}`, attachments: [], inReplyTo: m.messageId }); setTab('compose'); };
   const saveDraft = async () => {
     setBusy(true); setMsg(null);
@@ -91,7 +96,10 @@ export default function EmailPanel() {
 
       {tab === 'inbox' && (status.ready ? (
         <div>
-          <form onSubmit={e => { e.preventDefault(); setOpen(null); loadInbox(query.trim()); }} style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+          <form onSubmit={e => { e.preventDefault(); setOpen(null); loadInbox(query.trim(), folder); }} style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+            <select name="folder" value={folder} onChange={e => { setFolder(e.target.value); setOpen(null); loadInbox(query.trim(), e.target.value); }} style={{ ...box, width: 'auto' }} title="Mailbox folder (Gmail names: [Gmail]/Sent Mail, [Gmail]/Spam)">
+              {['INBOX', '[Gmail]/Sent Mail', '[Gmail]/Drafts', '[Gmail]/Spam', '[Gmail]/Starred', '[Gmail]/All Mail'].filter(f => status.provider === 'gmail' || !f.startsWith('[Gmail]')).concat(status.provider === 'gmail' ? [] : ['Sent', 'Drafts', 'Spam']).map(f => <option key={f} value={f}>{f.replace('[Gmail]/', '')}</option>)}
+            </select>
             <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search subject, sender or text" style={box} />
             <button type="submit" style={btn()} disabled={busy}>{query.trim() ? 'Search' : 'Refresh'}</button>
           </form>
@@ -105,8 +113,9 @@ export default function EmailPanel() {
             </div>
           ) : (
             <div>
-              {busy && !inbox && <div style={{ color: '#888', fontSize: 13 }}>Reading the inbox…</div>}
-              {inbox && !inbox.messages.length && <div style={{ color: '#888', fontSize: 13 }}>No messages{inbox.query ? ` match "${inbox.query}"` : ''}.</div>}
+              {busy && <div data-loading style={{ color: '#93c5fd', fontSize: 13, marginBottom: 8 }}>{inbox ? 'Loading…' : 'Reading the mailbox…'} {waited} s{waited >= 8 ? ' — a large mailbox can take 20 s or more the first time. Search is faster than browsing.' : ''}</div>}
+              {inbox && !busy && !inbox.messages.length && <div style={{ color: '#888', fontSize: 13 }}>No messages in {inbox.folder || folder}{inbox.query ? ` match "${inbox.query}"` : ''}.</div>}
+              {inbox && inbox.total != null && !inbox.query && <div style={{ fontSize: 11.5, color: '#777', marginBottom: 6 }}>{inbox.total.toLocaleString()} messages in {inbox.folder}; showing the newest {inbox.messages.length}. {inbox.total > 5000 ? 'Use search to find older mail.' : ''}</div>}
               {inbox?.messages.map(m => (
                 <button key={m.uid} onClick={() => readMessage(m.uid)} style={{ display: 'block', width: '100%', textAlign: 'left', background: '#111', border: '1px solid #222', borderRadius: 8, padding: '9px 12px', marginBottom: 6, cursor: 'pointer', color: '#e0e0e8' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, fontSize: 13 }}>

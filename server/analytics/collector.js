@@ -37,9 +37,27 @@ export function initAnalyticsTables() {
     );
     CREATE INDEX IF NOT EXISTS idx_insight_type ON analytics_insights(insight_type, created_at DESC);
   `);
+  // where a number came from (2026-12-06): 'manual' = a person typed it, 'youtube-rss' = read from YouTube's public feed
+  const have = new Set(db.prepare('PRAGMA table_info(content_analytics)').all().map(c => c.name));
+  for (const [c, t] of [['source', "TEXT DEFAULT 'manual'"], ['url', 'TEXT'], ['video_id', 'TEXT']]) if (!have.has(c)) db.exec(`ALTER TABLE content_analytics ADD COLUMN ${c} ${t}`);
 }
 
-export function recordMetrics({ distributionRunId, creationRunId, platform, topic, metrics }) {
+const count = v => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? Math.min(n, 1e12) : 0; };
+const httpUrl = s => { try { const u = new URL(String(s)); return /^https?:$/.test(u.protocol) ? u.href : null; } catch { return null; } };
+
+/** Check a record request. Pure. Returns { ok, error?, value? }. The source is set by the caller, never by the body. */
+export function checkRecord(body = {}, source = 'manual') {
+  const platform = String(body.platform || '').trim().toLowerCase().slice(0, 30);
+  if (!platform) return { ok: false, error: 'platform required' };
+  const m = body.metrics && typeof body.metrics === 'object' ? body.metrics : null;
+  if (!m) return { ok: false, error: 'metrics required (views, likes, shares, comments …)' };
+  const metrics = { views: count(m.views), likes: count(m.likes), shares: count(m.shares), comments: count(m.comments), ctr: count(m.ctr), watchTimeAvg: count(m.watchTimeAvg), revenue: count(m.revenue) };
+  if (!Object.values(metrics).some(v => v > 0)) return { ok: false, error: 'give at least one number above zero' };
+  if (body.url && !httpUrl(body.url)) return { ok: false, error: 'the link must be an http(s) address' };
+  return { ok: true, value: { platform, topic: body.topic ? String(body.topic).slice(0, 500) : null, distributionRunId: body.distributionRunId ? String(body.distributionRunId).slice(0, 100) : null, creationRunId: body.creationRunId ? String(body.creationRunId).slice(0, 100) : null, metrics, source, url: body.url ? httpUrl(body.url) : null, videoId: body.videoId ? String(body.videoId).slice(0, 20) : null } };
+}
+
+export function recordMetrics({ distributionRunId, creationRunId, platform, topic, metrics, source = 'manual', url = null, videoId = null }) {
   const id = `anl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const now = Date.now();
   const { views = 0, likes = 0, shares = 0, comments = 0, ctr = 0, watchTimeAvg = 0 } = metrics;
@@ -47,11 +65,11 @@ export function recordMetrics({ distributionRunId, creationRunId, platform, topi
 
   db.prepare(`INSERT INTO content_analytics
     (id, distribution_run_id, creation_run_id, platform, content_topic, views, likes, shares, comments,
-     click_through_rate, watch_time_avg, engagement_rate, revenue_attributed, raw_metrics, collected_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+     click_through_rate, watch_time_avg, engagement_rate, revenue_attributed, raw_metrics, collected_at, created_at, source, url, video_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(id, distributionRunId || null, creationRunId || null, platform, topic || null,
       views, likes, shares, comments, ctr, watchTimeAvg, engagementRate, metrics.revenue || 0,
-      JSON.stringify(metrics), now, now);
+      JSON.stringify(metrics), now, now, source, url, videoId);
   return { id, engagementRate };
 }
 
@@ -78,7 +96,8 @@ export function getAnalyticsOverview() {
   const recentTrend = db.prepare(`SELECT date(collected_at/1000, 'unixepoch') as day, COUNT(*) as posts,
     SUM(views) as views, AVG(engagement_rate) as engagement
     FROM content_analytics GROUP BY day ORDER BY day DESC LIMIT 14`).all();
-  return { total, byPlatform, topTopics, recentTrend };
+  const bySource = db.prepare(`SELECT COALESCE(source, 'manual') AS source, COUNT(*) AS c FROM content_analytics GROUP BY COALESCE(source, 'manual')`).all();
+  return { total, byPlatform, topTopics, recentTrend, bySource };
 }
 
 export async function generateInsights(memoryBridge) {
@@ -106,7 +125,7 @@ Max 5 insights. Be specific — reference actual numbers and topics from the dat
     if (memoryBridge?.store) {
       try {
         memoryBridge.store(`analytics_insight:${item.type}:${id}`, item.insight, { provenance: 'measured', type: 'analytics' });
-      } catch {}
+      } catch (e) { console.error('[analytics] store insight:', e.message); }
     }
   }
 

@@ -30,6 +30,9 @@ export default function CastPanel() {
   const [logFor, setLogFor] = useState('');
   const [log, setLog] = useState(null);
   const [builder, setBuilder] = useState(null);
+  const [colab, setColab] = useState(null);
+  const [exported, setExported] = useState(null);
+  const [importing, setImporting] = useState({});
   // In-panel confirm: window.confirm is blocked silently in some browser panes (the Claude app's), which made every
   // changing button look dead (Vaughn, 2026-12-06). askFirst shows the question here and resolves on Confirm/Cancel.
   const [ask, setAsk] = useState(null);
@@ -42,6 +45,8 @@ export default function CastPanel() {
     json('/api/cast/builder').then(setBuilder).catch(e => { console.error(`[cast panel] builder: ${e.message}`); setBuilder(null); }),
   ]).catch(e => say(e.message, true)), []);
   useEffect(() => { load(); }, [load]);
+  const loadColab = useCallback(() => json('/api/cast/colab').then(setColab).catch(e => { setColab({ error: e.message }); }), []);
+  useEffect(() => { if (tab === 'colab') loadColab(); }, [tab, loadColab]);
   useEffect(() => {
     if (tab !== 'merges' || merges) return;
     json('/api/cast/merges').then(d => setMerges(d.groups || [])).catch(e => { setMerges([]); say(e.message, true); });
@@ -106,12 +111,13 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
       </p>
 
       <div style={{ display: 'flex', gap: 6, marginBottom: 12, flexWrap: 'wrap' }}>
-        {[['people', 'People'], ['approve', `Approve names (${proposed.length})`], ['merges', 'Merges'], ['voices', `Voices (${voices.length})`], ['log', 'Log']].map(([t, l]) =>
+        {[['people', 'People'], ['approve', `Approve names (${proposed.length})`], ['merges', 'Merges'], ['voices', `Voices (${voices.length})`], ['colab', 'Likeness (Colab)'], ['log', 'Log']].map(([t, l]) =>
           <button key={t} data-tab={t} style={btn(tab === t, '#ec4899')} onClick={() => { setTab(t); setMsg(null); }}>{l}</button>)}
         <button style={btn()} onClick={() => { load(); setMerges(null); }} disabled={busy}>Refresh</button>
       </div>
       {builder && <div data-builder style={{ fontSize: 11.5, color: '#888', marginBottom: 8 }}>
         Builder {builder.running ? (builder.busy ? 'building now' : 'on') : 'off'} · {builder.buildsTonight} build{builder.buildsTonight === 1 ? '' : 's'} tonight{builder.perNight != null ? ` of ${builder.perNight}` : ''} · next: {builder.next ? builder.next.name : 'nobody'}
+        {builder.perNight != null && builder.buildsTonight >= builder.perNight && <span data-cap-reached style={{ color: '#fbbf24' }}> · tonight's build limit is reached, so people waiting stay waiting until the next night</span>}
       </div>}
       {ask && <div data-ask style={{ border: '1px solid #ec4899', borderRadius: 8, padding: 10, marginBottom: 10, background: '#1a0f16' }}>
         <div style={{ fontSize: 13, color: '#eee', whiteSpace: 'pre-wrap', marginBottom: 8 }}>{ask.text}</div>
@@ -202,6 +208,52 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
                   <button style={btn(true, '#ec4899')} disabled={busy} onClick={() => chooseVoice(e, c.k)}>Choose</button>
                 </div>))}
             </div>))}
+        </div>)}
+
+      {tab === 'colab' && (
+        <div data-colab>
+          <p style={{ fontSize: 12, color: '#888', margin: '0 0 10px', lineHeight: 1.5 }}>
+            With likeness set to Colab, a person's pictures wait here for a batch. Export a batch, run its notebook in Google Colab (<code>scripts/colab/chandra-cast-lora.ipynb</code>), unzip the results back into the batch folder, then import. Each file's hash is checked on import.
+          </p>
+          {!colab && <div style={{ color: '#888', fontSize: 13 }}>Reading Colab status…</div>}
+          {colab?.error && <div style={{ color: '#f87171', fontSize: 13 }}>{colab.error}</div>}
+          {colab && !colab.error && (<>
+            <div style={{ fontSize: 12.5, color: '#bbb', marginBottom: 8 }}>
+              Colab likeness is <b style={{ color: colab.on ? '#34d399' : '#f87171' }}>{colab.on ? 'on' : 'off'}</b>{colab.on ? '' : ' (set CAST_LIKENESS=colab in .env; people then train locally)'} · folder <code>{colab.folder}</code>
+            </div>
+            <div style={card}>
+              <b style={{ fontSize: 13 }}>Waiting for a likeness ({(colab.waiting || []).length})</b>
+              {!(colab.waiting || []).length && <div style={{ fontSize: 12.5, color: '#888', marginTop: 4 }}>Nobody is waiting.</div>}
+              {(colab.waiting || []).map(p => <div key={p.id} style={{ fontSize: 12.5, color: '#ddd', marginTop: 4 }}>{p.name} <span style={{ color: '#666' }}>{p.id}</span></div>)}
+              <div style={{ marginTop: 8 }}>
+                <button data-colab-export style={btn(true, '#ec4899')} disabled={busy || !(colab.waiting || []).length} onClick={async () => {
+                  if (!await askFirst(`Export a batch for ${(colab.waiting || []).length} person(s)? Their pictures and captions are copied into a new folder and zip in ${colab.folder}. Nothing leaves this machine until you upload the zip to Colab yourself.`)) return;
+                  const r = await act(() => post('/api/cast/colab/export', { max: 20 }), x => x.zip ? `Batch exported: ${x.people.length} person(s), ${x.files} files.` : (x.note || 'Nothing to export.'));
+                  if (r) { setExported(r); loadColab(); }
+                }}>Export batch…</button>
+              </div>
+              {exported?.zip && (
+                <div data-exported style={{ fontSize: 12, color: '#bbb', marginTop: 10, lineHeight: 1.6, wordBreak: 'break-all' }}>
+                  Zip: <code>{exported.zip}</code><br />SHA-256: <code>{exported.zipSha256}</code><br />Folder: <code>{exported.dir}</code>
+                </div>)}
+            </div>
+            <div style={card}>
+              <b style={{ fontSize: 13 }}>Batches ({(colab.batches || []).length})</b>
+              {!(colab.batches || []).length && <div style={{ fontSize: 12.5, color: '#888', marginTop: 4 }}>No batches yet. Export one above.</div>}
+              {(colab.batches || []).map(b => (
+                <div key={b.batch} data-batch={b.batch} style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8, fontSize: 12.5 }}>
+                  <span style={{ flex: 1, wordBreak: 'break-all' }}>{b.batch} <span style={{ color: '#777' }}>· {when(b.at)}</span></span>
+                  <span style={{ color: b.results ? '#34d399' : '#777' }}>{b.results ? 'results found' : 'no results yet'}</span>
+                  <button data-colab-import style={btn(b.results, '#ec4899')} disabled={busy || !b.results} title={b.results ? '' : 'Unzip the Colab results into this batch folder first'} onClick={async () => {
+                    if (!await askFirst(`Import results for ${b.batch}? Each LoRA's hash is checked, copied to the worker machine, then compared against the description-only look. A mismatch is refused and that person keeps waiting.`)) return;
+                    const r = await act(() => post('/api/cast/colab/import', { batch: b.batch }), x => `Import of ${x.batch} started in the background. Refresh in a few minutes; each person's log shows the outcome.`);
+                    if (r) setImporting(x => ({ ...x, [b.batch]: Date.now() }));
+                  }}>Import results…</button>
+                  {importing[b.batch] && <span style={{ color: '#fbbf24', fontSize: 11.5 }}>started {when(importing[b.batch])}</span>}
+                </div>))}
+              <div style={{ marginTop: 10 }}><button style={btn()} disabled={busy} onClick={loadColab}>Refresh</button></div>
+            </div>
+          </>)}
         </div>)}
 
       {tab === 'log' && (

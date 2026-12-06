@@ -2,7 +2,7 @@ import { db } from '../db.js';
 import { runPipeline } from '../workflow/engine.js';
 import { requireApiKey, optionalApiKey } from './middleware.js';
 import { logInvocation, usageBySlug, usageStats, globalStats } from './usage.js';
-import { bucketStatus } from './rate-limiter.js';
+import { bucketStatus, rateKeyOf } from './rate-limiter.js';
 
 const now = () => Date.now();
 
@@ -92,6 +92,6 @@ export function installDeployRoutes(app, { broadcast, memoryBridge }) {
   app.get('/api/deploy/rate-status', optionalApiKey(), route((req, res) => {
     const principal = req.apiPrincipal;
     if (!principal) return res.json({ note: 'No API key provided — rate limit applies per key' });
-    res.json(bucketStatus(principal.via));
+    res.json(bucketStatus(rateKeyOf(principal)));
   }));
 }

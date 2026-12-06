@@ -1,108 +1,74 @@
-import { PLATFORMS, platformAvailable, chatOllama, parseJSON } from './shared.js';
+/**
+ * Draft writing for the outbox. There are NO publishers here on purpose (2026-12-06): the old ones returned
+ * "queued" without calling any API, so a row could say a post was on its way when nothing had been sent. A draft is
+ * written by the local model (pool), cut to the platform's real limits by code, and a person posts it.
+ */
+import { PLATFORMS, parseJSON } from './shared.js';
+import { sanitizeOllamaContent } from '../fraymus/intelligence/ollama-sanitize.js';
+import { poolChat } from '../intelligence/model-pool.js';
 
-export async function optimizeForPlatform(content, platformId) {
-  const cfg = PLATFORMS[platformId];
-  if (!cfg) throw new Error(`Unknown platform: ${platformId}`);
+const clip = (s, n) => { const t = String(s || '').trim(); return n > 0 && t.length > n ? `${t.slice(0, Math.max(0, n - 1)).trimEnd()}…` : t; };
+const tag = h => `#${String(h).replace(/^#+/, '').replace(/[^\p{L}\p{N}_]/gu, '')}`;
 
-  const system = `You are a social media optimization expert. Adapt content for ${cfg.name}.
-Rules:
-- Title max ${cfg.maxTitle} chars (0 = no title field)
-- Description max ${cfg.maxDesc} chars
-- Tags max ${cfg.maxTags} (0 = no tags, use hashtags in description)
-- Platform voice: ${platformId === 'youtube' ? 'searchable, keyword-rich, hook in first line' :
-    platformId === 'tiktok' ? 'casual, trend-aware, hook in 3 seconds, hashtag heavy' :
-    platformId === 'instagram' ? 'visual-first, story-driven, hashtag clusters' :
-    platformId === 'x' ? 'punchy, provocative, thread-aware, under 280 chars' :
-    'professional, SEO-optimized'}
-Return JSON: { "title": "...", "description": "...", "tags": [...], "hashtags": [...], "hook": "first 5 seconds script", "cta": "call to action", "bestPostTime": "HH:MM UTC" }`;
-
-  const raw = await chatOllama(system, JSON.stringify(content));
-  const optimized = parseJSON(raw);
-  if (!optimized) return { title: content.topic?.slice(0, cfg.maxTitle) || '', description: content.topic || '', tags: [], hashtags: [], hook: '', cta: '', bestPostTime: '14:00' };
-  return optimized;
+/** The prompt for one platform. Pure. */
+export function draftMessages({ topic, content, file }, platformId) {
+  const p = PLATFORMS[platformId];
+  if (!p) throw Object.assign(new Error(`unknown platform: ${platformId}`), { status: 400 });
+  const system = `You write ONE draft post for ${p.name}. A person will read it, edit it and post it themselves.
+Voice: ${p.voice}.
+Limits: ${p.title ? `title at most ${p.title} characters; ` : 'no title (leave "title" empty); '}text at most ${p.text} characters including hashtags; ${p.hashtags ? `at most ${p.hashtags} hashtags` : 'no hashtags'}.
+Use only what the person gave you. Do not invent numbers, quotes, links, prices, dates or claims. Do not say the post was published.
+Answer JSON only: {"title": "...", "text": "...", "hashtags": ["word", ...]}`;
+  const user = [topic ? `Topic: ${topic}` : '', content ? `What the person wrote:\n${content}` : '', file ? `Attached file (the person attaches it when posting): ${file.title || file.id}` : ''].filter(Boolean).join('\n\n');
+  return [{ role: 'system', content: system }, { role: 'user', content: user || 'Write a short post.' }];
 }
 
-export async function publishToYouTube(pkg) {
-  const key = process.env.YOUTUBE_API_KEY;
-  const token = process.env.YOUTUBE_OAUTH_TOKEN;
-  if (!key && !token) return { status: 'skipped', reason: 'no YouTube credentials', platform: 'youtube' };
-
-  return {
-    status: 'queued',
-    platform: 'youtube',
-    title: pkg.title,
-    description: pkg.description?.slice(0, 5000),
-    tags: pkg.tags?.slice(0, 15),
-    scheduledFor: pkg.scheduledFor || null,
-    note: 'YouTube Data API v3 upload requires OAuth2 token with youtube.upload scope — set YOUTUBE_OAUTH_TOKEN',
-  };
-}
-
-export async function publishToTikTok(pkg) {
-  const token = process.env.TIKTOK_ACCESS_TOKEN;
-  if (!token) return { status: 'skipped', reason: 'no TikTok credentials', platform: 'tiktok' };
-
-  return {
-    status: 'queued',
-    platform: 'tiktok',
-    title: pkg.title?.slice(0, 150),
-    description: `${pkg.description || ''}\n${(pkg.hashtags || []).map(h => `#${h}`).join(' ')}`.slice(0, 2200),
-    scheduledFor: pkg.scheduledFor || null,
-    note: 'TikTok Content Posting API requires approved app with video.publish scope',
-  };
-}
-
-export async function publishToInstagram(pkg) {
-  const token = process.env.INSTAGRAM_ACCESS_TOKEN;
-  if (!token) return { status: 'skipped', reason: 'no Instagram credentials', platform: 'instagram' };
-
-  return {
-    status: 'queued',
-    platform: 'instagram',
-    caption: `${pkg.description || ''}\n\n${(pkg.hashtags || []).slice(0, 30).map(h => `#${h}`).join(' ')}`.slice(0, 2200),
-    scheduledFor: pkg.scheduledFor || null,
-    note: 'Instagram Graph API requires Facebook Page with linked Instagram Business account',
-  };
-}
-
-export async function publishToX(pkg) {
-  const token = process.env.X_BEARER_TOKEN;
-  if (!token) return { status: 'skipped', reason: 'no X credentials', platform: 'x' };
-
-  return {
-    status: 'queued',
-    platform: 'x',
-    text: pkg.description?.slice(0, 280) || pkg.title?.slice(0, 280) || '',
-    scheduledFor: pkg.scheduledFor || null,
-    note: 'X API v2 requires OAuth 2.0 with tweet.write scope',
-  };
-}
-
-const PUBLISHERS = {
-  youtube: publishToYouTube,
-  tiktok: publishToTikTok,
-  instagram: publishToInstagram,
-  x: publishToX,
-};
-
-export async function distributeToAll(content, platforms = null) {
-  const targets = platforms || Object.keys(PLATFORMS).filter(platformAvailable);
-  const results = [];
-
-  for (const platformId of targets) {
+/** Tag every http(s) link in a draft with utm_source=chandra, utm_medium=<platform>, utm_campaign=<draft id>, so a
+ *  store order that came through it can be traced back by the Learning Loop. A link that already carries utm_source
+ *  is left alone; if tagging would push the text past the platform's limit, the text is returned untagged. Pure. */
+export function tagLinks(text, draftId, platformId) {
+  const p = PLATFORMS[platformId];
+  const out = String(text || '').replace(/https?:\/\/[^\s<>"')\]]+/g, link => {
     try {
-      const optimized = await optimizeForPlatform(content, platformId);
-      const publisher = PUBLISHERS[platformId];
-      if (!publisher) {
-        results.push({ platform: platformId, status: 'skipped', reason: 'no publisher' });
-        continue;
-      }
-      const result = await publisher({ ...content, ...optimized });
-      results.push(result);
-    } catch (e) {
-      results.push({ platform: platformId, status: 'error', error: e.message });
-    }
-  }
+      const u = new URL(link);
+      if (u.searchParams.has('utm_source')) return link;
+      u.searchParams.set('utm_source', 'chandra'); u.searchParams.set('utm_medium', platformId); u.searchParams.set('utm_campaign', draftId);
+      return u.toString();
+    } catch { return link; }
+  });
+  return p?.text > 0 && out.length > p.text ? String(text || '') : out;
+}
 
-  return results;
+/** Turn a model reply (or anything) into a draft that fits the platform. Pure. `trimmed` says when code had to cut. */
+export function fitDraft(raw, platformId) {
+  const p = PLATFORMS[platformId];
+  const title = p.title ? String(raw?.title || '').trim() : '';
+  const tags = p.hashtags ? (Array.isArray(raw?.hashtags) ? raw.hashtags : []).map(tag).filter(t => t.length > 1).slice(0, p.hashtags) : [];
+  let text = String(raw?.text || raw?.description || raw?.caption || '').trim();
+  if (!p.hashtags) text = text.replace(/(^|\s)#[\p{L}\p{N}_]+/gu, '$1').replace(/[ \t]{2,}/g, ' ').trim();
+  const tagLine = tags.filter(t => !text.includes(t)).join(' ');
+  let full = tagLine ? `${text}\n\n${tagLine}` : text;
+  let trimmed = false;
+  if (full.length > p.text) {
+    trimmed = true;
+    const room = p.text - (tagLine ? tagLine.length + 2 : 0);
+    full = room > 40 ? `${clip(text, room)}${tagLine ? `\n\n${tagLine}` : ''}` : clip(full, p.text);
+  }
+  const t = clip(title, p.title);
+  if (t.length < title.length) trimmed = true;
+  return { title: t, text: full, hashtags: tags, chars: full.length, limit: p.text, trimmed };
+}
+
+/** The default writer: the model pool, JSON mode. Throws on failure (the outbox records why). */
+export async function modelWriter(input, platformId) {
+  const reply = sanitizeOllamaContent(await poolChat(draftMessages(input, platformId), { label: 'distribution:draft', priority: 'interactive', format: 'json', temperature: 0.6, maxTokens: 1200, timeoutMs: 120_000 }));
+  const parsed = parseJSON(reply);
+  if (!parsed || typeof parsed !== 'object') throw new Error('the model did not answer in the draft shape');
+  return parsed;
+}
+
+/** Kept name for the optimize route and tool: one platform's draft, not saved. */
+export async function optimizeForPlatform(content, platformId, { write = modelWriter } = {}) {
+  const input = typeof content === 'string' ? { content } : { topic: content?.topic, content: content?.content || content?.description, file: content?.file };
+  return fitDraft(await write(input, platformId), platformId);
 }

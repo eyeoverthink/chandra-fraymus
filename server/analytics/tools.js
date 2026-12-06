@@ -5,6 +5,7 @@ import {
   getAnalyticsOverview,
   generateInsights,
   getInsights,
+  checkRecord,
 } from './collector.js';
 
 const string = (maxLength, extra = {}) => ({ type: 'string', maxLength, ...extra });
@@ -16,7 +17,7 @@ export function createAnalyticsTools({ memoryBridge } = {}) {
       name: 'analytics.record',
       group: 'analytics',
       risk: 'safe',
-      description: 'Record engagement metrics for a piece of distributed content (views, likes, shares, CTR, watch time).',
+      description: 'Record engagement metrics you have read from a real source for a posted piece of content (views, likes, shares, CTR, watch time). Stored with source "agent"; never record numbers you did not read.',
       parameters: object({
         platform: string(30, { description: 'Platform (youtube, tiktok, instagram, x)' }),
         topic: string(500),
@@ -24,7 +25,7 @@ export function createAnalyticsTools({ memoryBridge } = {}) {
         creationRunId: string(100),
         metrics: { type: 'object', description: 'Metrics object: views, likes, shares, comments, ctr, watchTimeAvg, revenue', items: { type: 'object' } },
       }, ['platform', 'metrics']),
-      execute: async ({ args }) => recordMetrics(args),
+      execute: async ({ args }) => { const c = checkRecord(args, 'agent'); if (!c.ok) return { error: c.error }; return { ...recordMetrics(c.value), source: 'agent' }; },
     },
     {
       name: 'analytics.overview',

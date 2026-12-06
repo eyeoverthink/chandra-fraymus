@@ -990,7 +990,7 @@ export async function runPipeline(nodes, edges, opts = {}) {
           });
           const data = await res.json();
           r.data = data;
-          r.text = `Published to ${platforms.length} platforms`;
+          r.text = `Drafted for ${platforms.length} platforms (a person posts them from the Outbox)`;
           texts[id] = JSON.stringify(data);
         } catch (e) {
           throw new Error(`social_publish failed: ${e.message}`);

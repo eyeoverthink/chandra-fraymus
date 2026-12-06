@@ -132,7 +132,7 @@ export default function DebatePanel({ wsEvent }) {
   return (
     <div style={{ padding: '16px 20px', fontFamily: 'system-ui, -apple-system, sans-serif', color: C.text, maxHeight: '100%', overflowY: 'auto' }}>
       <h2 style={{ margin: '0 0 4px', fontSize: 18, fontWeight: 700 }}>Debate Protocol</h2>
-      <p style={{ fontSize: 11, color: C.dim, margin: '0 0 16px' }}>Adversarial multi-agent reasoning: proponent vs opponent, judged across 3 rounds</p>
+      <p style={{ fontSize: 11, color: C.dim, margin: '0 0 16px' }}>Adversarial multi-agent reasoning: proponent vs opponent, opening, one or more rebuttal rounds (more when the consciousness tier is high), then a judged synthesis</p>
 
       {error && <div style={{ color: C.red, fontSize: 12, marginBottom: 8 }}>{error}</div>}
 
@@ -188,13 +188,18 @@ export default function DebatePanel({ wsEvent }) {
                 <RoundCard title="Opening" side="Opponent" data={detail.rounds.opening?.opponent} color={C.red} />
               </div>
 
-              <div style={{ fontSize: 12, fontWeight: 600, color: C.dim }}>Round 2: Rebuttals</div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <RoundCard title="Rebuttal" side="Proponent" data={detail.rounds.rebuttal?.proponent} color={C.green} />
-                <RoundCard title="Rebuttal" side="Opponent" data={detail.rounds.rebuttal?.opponent} color={C.red} />
-              </div>
+              {(Array.isArray(detail.rounds.rebuttals) ? detail.rounds.rebuttals
+                : detail.rounds.rebuttal ? [detail.rounds.rebuttal] : []).map((rb, i) => (
+                <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: C.dim }}>Round {i + 2}: Rebuttal</div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <RoundCard title="Rebuttal" side="Proponent" data={rb.proponent} color={C.green} />
+                    <RoundCard title="Rebuttal" side="Opponent" data={rb.opponent} color={C.red} />
+                  </div>
+                </div>
+              ))}
 
-              <div style={{ fontSize: 12, fontWeight: 600, color: C.dim }}>Round 3: Synthesis & Verdict</div>
+              <div style={{ fontSize: 12, fontWeight: 600, color: C.dim }}>Final round: Synthesis & Verdict</div>
               <SynthesisCard synthesis={detail.rounds.synthesis} />
             </div>
           ) : (

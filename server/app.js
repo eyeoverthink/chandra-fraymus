@@ -47,7 +47,6 @@ import { createEpisodeTools } from './media/episode-builder.js';
 import { createCardLedgerTools } from './intelligence/card-ledger.js';
 import { createFactTools } from './intelligence/facts-service.js';
 import { initMcp, mcpServers, importServers, removeServer } from './mcp/client.js';
-import { createToken } from './mcp/auth.js';
 import { initScheduler, startScheduler, stopScheduler, listAutomations, saveAutomation, deleteAutomation, runAutomation, automationRuns } from './automations/scheduler.js';
 import { DATA_DIR } from './config.js';
 import { handleExtensionWs } from './browser/extension-bridge.js';
@@ -351,22 +350,7 @@ app.delete('/api/mcp/servers/:name', (req, res) => {
   res.json({ ok: true });
 });
 
-// ---------- Access tokens REST ----------
-app.get('/api/access', (_req, res) => {
-  try {
-    const rows = db.prepare('SELECT id, name, kind, scopes, last_used FROM access_tokens ORDER BY created_at DESC').all();
-    res.json({ tokens: rows, clients: [] });
-  } catch { res.json({ tokens: [], clients: [] }); }
-});
-app.post('/api/access/tokens', (req, res) => {
-  try {
-    const { name = 'default', scopes = 'read run' } = req.body || {};
-    if (typeof name !== 'string' || name.length > 100) return res.status(400).json({ error: 'name must be a string under 100 chars' });
-    if (typeof scopes !== 'string' || scopes.length > 200) return res.status(400).json({ error: 'scopes must be a string under 200 chars' });
-    const result = createToken('local', name, scopes);
-    res.status(201).json(result);
-  } catch (e) { res.status(400).json({ error: e.message }); }
-});
+// Access tokens and OAuth clients: /api/access* lives in server/mcp/auth.js (installAccessRoutes, mounted by installRuntime).
 
 // ---------- Static (production) ----------
 installStatic(app);

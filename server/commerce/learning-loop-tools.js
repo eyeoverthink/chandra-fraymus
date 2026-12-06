@@ -39,7 +39,7 @@ export function createLearningLoopTools({ memoryBridge, broadcast } = {}) {
     },
     {
       name: 'commerce.generate_decisions',
-      description: 'Run the learning loop to generate strategic recommendations from revenue + analytics data',
+      description: 'Run the learning loop: decisions built from measured goal quality, human votes, maker jobs and card time, store orders and YouTube outliers',
       safety: 'safe',
       parameters: { type: 'object', properties: {} },
       handler: async () => generateDecisions({ memoryBridge, broadcast }),
@@ -53,14 +53,14 @@ export function createLearningLoopTools({ memoryBridge, broadcast } = {}) {
     },
     {
       name: 'commerce.apply_decision',
-      description: 'Mark a learning loop decision as applied with outcome',
+      description: 'Apply a learning loop decision: it creates a goal proposal or starts a bounded self-modification experiment (notes cannot be applied)',
       safety: 'approval_required',
       parameters: {
         type: 'object',
-        properties: { id: { type: 'string' }, outcome: { type: 'string' } },
+        properties: { id: { type: 'string' } },
         required: ['id'],
       },
-      handler: async ({ id, outcome }) => { markDecisionApplied(id, outcome); return { applied: true }; },
+      handler: async ({ id }) => markDecisionApplied(id),
     },
     {
       name: 'commerce.poll_shopify',

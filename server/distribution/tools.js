@@ -1,92 +1,73 @@
-import { heart } from '../fraymus-tools.js';
-import { createDistributionIntel, availablePlatforms, PLATFORMS } from './shared.js';
-import { optimizeForPlatform, distributeToAll } from './social.js';
-import {
-  scheduleContent,
-  listScheduled,
-  listDistributionRuns,
-  getDistributionStats,
-  runDistributionPipeline,
-} from './scheduler.js';
+/**
+ * Distribution agent tools (2026-12-06): agents can write drafts into the outbox and read it. No tool posts, and no
+ * tool marks a draft posted — only a person does that, from the panel, after posting it themselves.
+ */
+import { allPlatforms, PLATFORM_IDS } from './shared.js';
+import { optimizeForPlatform } from './social.js';
+import { outbox } from './scheduler.js';
 
 const string = (maxLength, extra = {}) => ({ type: 'string', maxLength, ...extra });
 const object = (properties, required = []) => ({ type: 'object', properties, required });
+const platformList = { type: 'array', items: { type: 'string' }, description: `Platform ids: ${PLATFORM_IDS.join(', ')}` };
 
-export function createDistributionTools({ memoryBridge, broadcast } = {}) {
-  const intel = createDistributionIntel(memoryBridge, heart);
+export function createDistributionTools({ broadcast } = {}) {
   return [
     {
-      name: 'distribution.platforms',
-      group: 'distribution',
-      risk: 'safe',
-      description: 'List available social distribution platforms and their credential status.',
+      name: 'distribution.platforms', group: 'distribution', risk: 'safe',
+      description: 'List the platforms the outbox can draft for (X, Instagram, Facebook, TikTok, YouTube, LinkedIn, Reddit, Threads, Bluesky, Pinterest, Podcast RSS) with their length limits.',
       parameters: object({}),
-      execute: async () => ({ platforms: availablePlatforms(), all: Object.keys(PLATFORMS) }),
+      execute: async () => ({ platforms: allPlatforms() }),
     },
     {
-      name: 'distribution.optimize',
-      group: 'distribution',
-      risk: 'safe',
-      description: 'Optimize content metadata (title, description, tags, hook, CTA) for a specific platform using LLM analysis.',
+      name: 'distribution.optimize', group: 'distribution', risk: 'safe',
+      description: 'Write one platform-shaped draft (title, text, hashtags within the platform limits) without saving it.',
       parameters: object({
-        content: { type: 'object', description: 'Content object with topic, description, format fields', items: { type: 'object' } },
-        platform: string(30, { enum: Object.keys(PLATFORMS), description: 'Target platform' }),
-      }, ['content', 'platform']),
-      execute: async ({ args }) => optimizeForPlatform(args.content, args.platform),
+        topic: string(500), content: string(8000, { description: 'What the post is about, in the person\'s words' }),
+        platform: string(30, { enum: PLATFORM_IDS, description: 'Target platform' }),
+      }, ['platform']),
+      execute: async ({ args }) => optimizeForPlatform({ topic: args.topic, content: args.content }, args.platform),
     },
     {
-      name: 'distribution.publish',
-      group: 'distribution',
-      risk: 'approval',
-      description: 'Publish content to one or all available social platforms. Optimizes per-platform then queues for posting.',
+      name: 'distribution.draft', group: 'distribution', risk: 'safe',
+      description: 'Write social post drafts into the outbox, one per platform. Nothing is posted: a person reads each draft, posts it from their own logged-in window, and marks it posted.',
       parameters: object({
-        content: { type: 'object', description: 'Content with topic, description, format, thumbnailUrl', items: { type: 'object' } },
-        platforms: { type: 'array', items: { type: 'string' }, description: 'Platform IDs to post to (null = all available)' },
-        creationRunId: string(100, { description: 'Link back to the creation pipeline run' }),
-      }, ['content']),
-      execute: async ({ args }) => runDistributionPipeline(args.content, { intel, broadcast, creationRunId: args.creationRunId }),
+        topic: string(500), content: string(8000),
+        platforms: platformList,
+        creationRunId: string(100, { description: 'Link back to the creation that made the content' }),
+      }, ['platforms']),
+      execute: async ({ args }) => {
+        const out = await outbox().makeDrafts(args);
+        if (out.drafts.length) broadcast?.('creation', { type: 'distribution', action: 'drafted', count: out.drafts.length });
+        return { drafts: out.drafts.map(d => ({ id: d.id, platform: d.platform, title: d.title, text: d.draft_text, chars: d.draft_text?.length, trimmed: d.trimmed })), failed: out.failed, posted: 0, note: out.note };
+      },
     },
     {
-      name: 'distribution.schedule',
-      group: 'distribution',
-      risk: 'safe',
-      description: 'Schedule a content creation + distribution run for a future time.',
+      name: 'distribution.schedule', group: 'distribution', risk: 'safe',
+      description: 'Schedule drafts for later: when the time comes the outbox writes the drafts and shows them as due. It never posts.',
       parameters: object({
-        topic: string(500, { description: 'Topic for the creation pipeline' }),
-        format: string(50, { enum: ['short_video', 'long_video', 'podcast', 'social_post', 'hyperframes'] }),
-        style: string(100),
-        platforms: { type: 'array', items: { type: 'string' }, description: 'Target platforms' },
-        scheduledAt: { type: 'number', description: 'Unix timestamp (ms) for when to run' },
-      }, ['topic']),
-      execute: async ({ args }) => scheduleContent(args),
+        topic: string(500), content: string(8000),
+        platforms: platformList,
+        scheduledAt: { type: 'number', description: 'Unix time in milliseconds' },
+      }, ['topic', 'platforms', 'scheduledAt']),
+      execute: async ({ args }) => outbox().schedule(args),
     },
     {
-      name: 'distribution.calendar',
-      group: 'distribution',
-      risk: 'safe',
-      description: 'List scheduled content calendar entries.',
-      parameters: object({
-        limit: { type: 'number', description: 'Max entries to return' },
-      }),
-      execute: async ({ args }) => ({ entries: listScheduled(args.limit || 50) }),
+      name: 'distribution.calendar', group: 'distribution', risk: 'safe',
+      description: 'List scheduled outbox entries and their status (scheduled, due, drafted, cancelled).',
+      parameters: object({ limit: { type: 'number', description: 'Max entries to return' } }),
+      execute: async ({ args }) => ({ entries: outbox().listCalendar(args.limit || 50) }),
     },
     {
-      name: 'distribution.runs',
-      group: 'distribution',
-      risk: 'safe',
-      description: 'List recent distribution runs with platform results.',
-      parameters: object({
-        limit: { type: 'number', description: 'Max entries to return' },
-      }),
-      execute: async ({ args }) => ({ runs: listDistributionRuns(args.limit || 100) }),
+      name: 'distribution.runs', group: 'distribution', risk: 'safe',
+      description: 'List the outbox: drafts, and which ones a person has marked posted (with the post link when given).',
+      parameters: object({ limit: { type: 'number', description: 'Max entries to return' }, status: string(20, { enum: ['draft', 'posted', 'discarded', 'not_sent'] }) }),
+      execute: async ({ args }) => ({ drafts: outbox().listOutbox({ status: args.status || null, limit: args.limit || 100 }) }),
     },
     {
-      name: 'distribution.stats',
-      group: 'distribution',
-      risk: 'safe',
-      description: 'Get distribution statistics — totals by platform, status breakdown, scheduled count.',
+      name: 'distribution.stats', group: 'distribution', risk: 'safe',
+      description: 'Outbox counts: drafts waiting, posted (marked by a person), platforms used, scheduled and due.',
       parameters: object({}),
-      execute: async () => getDistributionStats(),
+      execute: async () => outbox().stats(),
     },
   ];
 }

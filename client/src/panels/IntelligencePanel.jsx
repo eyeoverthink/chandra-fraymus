@@ -46,6 +46,9 @@ export default function IntelligencePanel({ wsEvent }) {
   const [cycleText, setCycleText] = useState('');
   const [cycleResult, setCycleResult] = useState(null);
   const [loading, setLoading] = useState({});
+  const [gate, setGate] = useState(null);
+  const [auditResult, setAuditResult] = useState(null);
+  const [errors, setErrors] = useState({});
 
   const load = useCallback(async () => {
     try {
@@ -57,6 +60,8 @@ export default function IntelligencePanel({ wsEvent }) {
         fetch('/api/fraymus/cognition/status').then(r => r.json()).catch(() => null),
         fetch('/api/fraymus/memory/stats').then(r => r.json()).catch(() => null),
       ]);
+      fetch('/api/intelligence/consciousness/gate').then(r => r.json()).then(setGate)
+        .catch(e => setErrors(x => ({ ...x, gate: e.message })));
       if (m) setMood(m);
       if (l) setLedgerStats(l);
       if (d) setDreamerState(d);
@@ -68,7 +73,7 @@ export default function IntelligencePanel({ wsEvent }) {
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
-    if (['heart', 'ledger', 'dreamer', 'cognition', 'consciousness', 'intelligence'].includes(wsEvent?.channel)) load();
+    if (['heart', 'ledger', 'dreamer', 'cognition', 'consciousness', 'intelligence'].includes(wsEvent?.type)) load();
   }, [wsEvent, load]);
 
   const doFeel = async () => {
@@ -114,6 +119,21 @@ export default function IntelligencePanel({ wsEvent }) {
       setProofs(r);
     } catch (_) {}
     setLoading(l => ({ ...l, proofs: false }));
+  };
+
+  const doLiveAudit = async () => {
+    setLoading(l => ({ ...l, audit: true }));
+    setErrors(x => ({ ...x, audit: null }));
+    try {
+      const r = await fetch('/api/intelligence/consciousness/run', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      setAuditResult(d);
+      fetch('/api/intelligence/consciousness/gate').then(r => r.json()).then(setGate).catch(() => {});
+    } catch (e) { setErrors(x => ({ ...x, audit: e.message })); }
+    setLoading(l => ({ ...l, audit: false }));
   };
 
   const doCognition = async () => {
@@ -254,20 +274,47 @@ export default function IntelligencePanel({ wsEvent }) {
 
         {/* Consciousness Proofs */}
         <div style={card}>
-          <h3 style={{ fontSize: 15, fontWeight: 600, color: '#ec4899', marginBottom: 12 }}>◈ Consciousness Proofs</h3>
-          <button onClick={doProofs} disabled={loading.proofs} style={{ ...btn('#ec4899'), marginBottom: 12 }}>
-            {loading.proofs ? 'Running...' : 'Run 4 Mathematical Proofs'}
+          <h3 style={{ fontSize: 15, fontWeight: 600, color: '#ec4899', marginBottom: 12 }}>◈ Consciousness — live gate</h3>
+          <div style={{ fontSize: 11, color: '#666', marginBottom: 8 }}>Measured on the real 256-neuron CTRNN, from the newest audit.</div>
+          {gate?.state?.available ? (
+            <div style={{ marginBottom: 12 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
+                <span style={badge('#ec4899')}>{gate.state.tier?.label}</span>
+                <span style={badge('#333')}>{gate.state.proofsPassed}/{gate.state.proofsTotal} proofs</span>
+                <span style={badge('#333')}>Φ {gate.state.phi?.toFixed(3)}</span>
+                <span style={badge('#333')}>EI {gate.state.ei?.toFixed(2)}</span>
+                {gate.state.stale && <span style={badge('#f59e0b')}>stale</span>}
+              </div>
+              <div style={{ fontSize: 11, color: '#888' }}>
+                last audit {gate.state.auditAge != null ? `${Math.round(gate.state.auditAge / 1000)} s ago` : 'time unknown'} (trigger: {gate.state.trigger || 'unknown'}) · liveness: {gate.state.liveness?.reason || 'unknown'}
+              </div>
+            </div>
+          ) : <div style={{ fontSize: 12, color: '#666', marginBottom: 12 }}>{errors.gate ? `Could not read the gate: ${errors.gate}` : 'No live audit yet.'}</div>}
+          <button onClick={doLiveAudit} disabled={loading.audit} style={{ ...btn('#ec4899'), marginBottom: 8 }}>
+            {loading.audit ? 'Auditing (about 30 s)...' : 'Run live CTRNN audit'}
+          </button>
+          {errors.audit && <div style={{ color: '#ef4444', fontSize: 12, marginBottom: 6 }}>Audit failed: {errors.audit}</div>}
+          {auditResult && !errors.audit && (
+            <div style={{ fontSize: 11, color: '#aaa', marginBottom: 12 }}>
+              Audit {auditResult.verdict || ''}: {auditResult.proofsPassed ?? auditResult.proofs_passed ?? '?'}/{auditResult.proofsTotal ?? auditResult.proofs_total ?? '?'} proofs
+            </div>
+          )}
+          <h4 style={{ fontSize: 13, fontWeight: 600, color: '#ec4899', margin: '12px 0 4px' }}>Test network proofs (synthetic)</h4>
+          <div style={{ fontSize: 11, color: '#666', marginBottom: 8 }}>Runs the 4-node test network, not the live system. Shown to check the maths, not to describe Chandra.</div>
+          <button onClick={doProofs} disabled={loading.proofs} style={{ ...btn('#7c3a62'), marginBottom: 12 }}>
+            {loading.proofs ? 'Running...' : 'Test network proofs (synthetic)'}
           </button>
           {proofs && (
             <div>
               <div style={{ marginBottom: 8 }}>
                 <span style={badge(proofs.allPassed ? '#22c55e' : '#ef4444')}>
-                  {proofs.allPassed ? 'ALL PASSED — FraymusStrangeLoop' : 'SOME FAILED'}
+                  {proofs.allPassed ? 'ALL PASSED — synthetic test network' : 'SOME FAILED'}
                 </span>
               </div>
               {proofs.proofs.map((p, i) => (
                 <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, padding: '4px 0', borderBottom: '1px solid #1a1a2e' }}>
                   <span style={{ color: '#ddd', fontFamily: 'monospace' }}>{p.proof}</span>
+                  <span style={{ color: '#888', fontSize: 11 }}>{['ei', 'phi', 'delta', 'divergence'].filter(k => typeof p[k] === 'number').map(k => `${k} ${p[k].toFixed(3)}`).join(' ')}{p.threshold != null ? ` (min ${p.threshold})` : ''}</span>
                   <span style={badge(p.passed ? '#22c55e' : '#ef4444')}>{p.passed ? 'PASS' : 'FAIL'}</span>
                 </div>
               ))}
@@ -291,7 +338,7 @@ export default function IntelligencePanel({ wsEvent }) {
           {memoryStats?.available && (
             <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
               <span style={badge('#14b8a6')}>Bridge Active</span>
-              {memoryStats.stored != null && <span style={badge('#333')}>{memoryStats.stored} stored</span>}
+              {memoryStats.totalMemories != null && <span style={badge('#333')}>{memoryStats.totalMemories} stored</span>}
             </div>
           )}
           {memoryStats && !memoryStats.available && (

@@ -12,6 +12,44 @@ const NODE_CATEGORIES = [
     { type: 'code', label: 'Code Sandbox', color: '#a855f7', icon: '💻' },
     { type: 'web_search', label: 'Web Search', color: '#3b82f6', icon: '🔎' },
     { type: 'preview', label: 'HTML Preview', color: '#10b981', icon: '🖼️' },
+    { type: 'sandbox', label: 'Sandbox (same as Code)', color: '#a855f7', icon: '📦' },
+  ]},
+  { id: 'image-tools', label: 'Image Tools', color: '#f472b6', types: [
+    { type: 'image_resize', label: 'Image Resize', color: '#f472b6', icon: '📐' },
+    { type: 'image_crop', label: 'Image Crop', color: '#f472b6', icon: '✂️' },
+    { type: 'image_convert', label: 'Image Convert', color: '#f472b6', icon: '🔁' },
+    { type: 'image_effects', label: 'Image Effects', color: '#f472b6', icon: '🪄' },
+    { type: 'image_watermark', label: 'Image Watermark', color: '#f472b6', icon: '💧' },
+    { type: 'image_thumbnail', label: 'Image Thumbnail', color: '#f472b6', icon: '🖼️' },
+  ]},
+  { id: 'video-tools', label: 'Video Tools', color: '#fb7185', types: [
+    { type: 'video_trim', label: 'Video Trim', color: '#fb7185', icon: '✂️' },
+    { type: 'video_resize', label: 'Video Resize', color: '#fb7185', icon: '📐' },
+    { type: 'video_convert', label: 'Video Convert', color: '#fb7185', icon: '🔁' },
+    { type: 'video_thumbnail', label: 'Video Thumbnail', color: '#fb7185', icon: '🖼️' },
+    { type: 'video_gif', label: 'Video to GIF', color: '#fb7185', icon: '🎞️' },
+  ]},
+  { id: 'speech-vision', label: 'Speech & Text Reading', color: '#22d3ee', types: [
+    { type: 'tts_speak', label: 'Text to Speech', color: '#22d3ee', icon: '🔊' },
+    { type: 'stt_transcribe', label: 'Speech to Text', color: '#22d3ee', icon: '🎙️' },
+    { type: 'ocr_recognize', label: 'OCR Read Image', color: '#22d3ee', icon: '👁️' },
+  ]},
+  { id: 'creative', label: 'Creative Pipeline', color: '#f97316', types: [
+    { type: 'creative_brief', label: 'Creative Brief', color: '#f97316', icon: '📝' },
+    { type: 'script_writer', label: 'Script Writer', color: '#f97316', icon: '📜' },
+    { type: 'voice_synth', label: 'Voice Synth', color: '#f97316', icon: '🗣️' },
+    { type: 'visual_assembly', label: 'Visual Assembly', color: '#f97316', icon: '🎬' },
+    { type: 'commerce_bridge', label: 'Commerce Bridge', color: '#f97316', icon: '🌉' },
+  ]},
+  { id: 'streaming', label: 'Streaming', color: '#a3e635', types: [
+    { type: 'stream_capture', label: 'Stream Capture', color: '#a3e635', icon: '📥' },
+    { type: 'stream_mint', label: 'Stream Mint', color: '#a3e635', icon: '🪙' },
+    { type: 'stream_deliver', label: 'Stream Deliver', color: '#a3e635', icon: '📤' },
+  ]},
+  { id: 'carbon', label: 'Carbon', color: '#94a3b8', types: [
+    { type: 'carbon_encode', label: 'Carbon Encode', color: '#94a3b8', icon: '🧬' },
+    { type: 'carbon_plasmid', label: 'Carbon Plasmid', color: '#94a3b8', icon: '⭕' },
+    { type: 'carbon_checkpoint', label: 'Carbon Checkpoint', color: '#94a3b8', icon: '💾' },
   ]},
   { id: 'agents', label: 'Agents', color: '#06b6d4', types: [
     { type: 'researcher', label: 'Researcher', color: '#06b6d4', icon: '🔬' },
@@ -227,6 +265,10 @@ export default function WorkflowCanvas({ wsEvent }) {
   const [name, setName] = useState('New Workflow');
   const [editingNode, setEditingNode] = useState(null);
   const [palletteCollapsed, setPaletteCollapsed] = useState(false);
+  const [runInput, setRunInput] = useState('');
+  const [deployAsk, setDeployAsk] = useState(false);
+  const [deploySlug, setDeploySlug] = useState('');
+  const [deployInfo, setDeployInfo] = useState(null);
   const reactFlowWrapper = useRef(null);
 
   const loadWorkflows = useCallback(() => {
@@ -307,6 +349,7 @@ export default function WorkflowCanvas({ wsEvent }) {
     })));
   }, [definitions, setNodes, setEdges]);
 
+  // Saves the canvas shown and returns the id it was saved under (null on failure).
   const saveWorkflow = useCallback(async () => {
     try {
       setError(null);
@@ -315,15 +358,21 @@ export default function WorkflowCanvas({ wsEvent }) {
         nodes: nodes.map(n => ({ id: n.id, type: n.data.type, data: n.data, position: n.position })),
         edges: edges.map(e => ({ id: e.id, source: e.source, target: e.target })),
       };
+      let id = currentId;
       if (currentId) {
-        await fetch(`/api/workflows/${currentId}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        const res = await fetch(`/api/workflows/${currentId}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       } else {
         const res = await fetch('/api/workflows', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-        const data = await res.json();
-        setCurrentId(data.id);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.id) throw new Error(data.error || `HTTP ${res.status}`);
+        id = data.id;
+        setCurrentId(id);
       }
       loadWorkflows();
-    } catch (e) { setError(`Save failed: ${e.message}`); }
+      return id;
+    } catch (e) { setError(`Save failed: ${e.message}`); return null; }
   }, [nodes, edges, name, currentId, loadWorkflows]);
 
   const applyNodeStatuses = useCallback((statusMap) => {
@@ -337,18 +386,20 @@ export default function WorkflowCanvas({ wsEvent }) {
     })));
   }, [setNodes]);
 
+  // Runs exactly the canvas shown: it is saved first, and the run uses the id that save returned.
   const runWorkflow = useCallback(async () => {
-    if (!currentId) { await saveWorkflow(); }
+    if (nodes.length === 0) { setError('The canvas is empty - add a node first.'); return; }
+    const id = await saveWorkflow();
+    if (!id) return;
     setRunning(true);
     setResult(null);
     const allRunning = {};
     nodes.forEach(n => { allRunning[n.id] = { status: 'running' }; });
     applyNodeStatuses(allRunning);
     try {
-      const id = currentId || workflows[0]?.id;
-      if (!id) return;
-      const res = await fetch(`/api/workflows/${id}/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: 'Run this workflow' }) });
+      const res = await fetch(`/api/workflows/${id}/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: runInput.trim() || undefined }) });
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       setResult(data);
       if (data.results) {
         const statusMap = {};
@@ -363,7 +414,22 @@ export default function WorkflowCanvas({ wsEvent }) {
     } finally {
       setRunning(false);
     }
-  }, [currentId, saveWorkflow, workflows, nodes, applyNodeStatuses]);
+  }, [saveWorkflow, nodes, runInput, applyNodeStatuses]);
+
+  const currentWf = workflows.find(w => w.id === currentId);
+
+  const deployCurrent = useCallback(async () => {
+    const id = await saveWorkflow();
+    if (!id) return;
+    try {
+      const res = await fetch(`/api/workflows/${id}/deploy`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(deploySlug.trim() ? { slug: deploySlug.trim() } : {}) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setDeployInfo(data);
+      setDeployAsk(false);
+      loadWorkflows();
+    } catch (e) { setError(`Deploy failed: ${e.message}`); }
+  }, [saveWorkflow, deploySlug, loadWorkflows]);
 
   const loadWorkflow = useCallback(async (id) => {
     try {
@@ -395,7 +461,13 @@ export default function WorkflowCanvas({ wsEvent }) {
           {nodes.length} nodes / {edges.length} edges
         </span>
         <button onClick={saveWorkflow} style={btnStyle('#6366f1')}>Save</button>
-        <button onClick={runWorkflow} disabled={running} style={btnStyle('#10b981')}>{running ? 'Running...' : 'Run ▶'}</button>
+        <input value={runInput} onChange={e => setRunInput(e.target.value)} placeholder="Run input (the prompt sent to the first node)"
+          onKeyDown={e => e.key === 'Enter' && !running && runWorkflow()}
+          style={{ background: '#1a1a2e', border: '1px solid #333', borderRadius: 6, padding: '6px 12px', color: '#e0e0e8', fontSize: 12, width: 260 }} />
+        <button onClick={runWorkflow} disabled={running} title="Saves the canvas, then runs it" style={btnStyle('#10b981')}>{running ? 'Running...' : 'Run ▶'}</button>
+        <button onClick={() => { setDeploySlug(currentWf?.deploy_slug || ''); setDeployAsk(a => !a); }} disabled={nodes.length === 0} style={btnStyle('#0ea5e9')}>
+          {currentWf?.is_deployed ? `Deployed: ${currentWf.deploy_slug}` : 'Deploy'}
+        </button>
         <button onClick={autoLayout} disabled={nodes.length === 0} style={btnStyle('#3b82f6')}>Layout</button>
         <button onClick={deleteSelected} style={btnStyle('#ef4444')}>Delete</button>
         <button onClick={() => { setNodes([]); setEdges([]); setCurrentId(null); setName('New Workflow'); setResult(null); setEditingNode(null); }} style={btnStyle('#666')}>New</button>
@@ -413,6 +485,22 @@ export default function WorkflowCanvas({ wsEvent }) {
           </select>
         )}
       </div>
+
+      {deployAsk && (
+        <div style={{ background: '#0c1a2b', borderBottom: '1px solid #0ea5e940', padding: '10px 20px', fontSize: 12, color: '#bcd', display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span>Deploying saves this canvas and makes it callable as <code>POST /api/run/&lt;slug&gt;</code> by anyone holding an API key with the "run" scope.</span>
+          <input value={deploySlug} onChange={e => setDeploySlug(e.target.value)} placeholder="slug (optional)" style={{ background: '#0a0a14', border: '1px solid #333', borderRadius: 6, padding: '4px 8px', color: '#e0e0e8', fontSize: 12 }} />
+          <button onClick={deployCurrent} style={btnStyle('#0ea5e9')}>Yes, deploy</button>
+          <button onClick={() => setDeployAsk(false)} style={btnStyle('#444')}>Cancel</button>
+        </div>
+      )}
+      {deployInfo && (
+        <div style={{ background: '#0f2417', borderBottom: '1px solid #22c55e40', padding: '10px 20px', fontSize: 12, color: '#9d9' }}>
+          Deployed at <code>{deployInfo.endpoint}</code>. Try it, manage keys and see usage in the Deploy-as-API panel.
+          <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: '#8b8' }}>{deployInfo.curl}</pre>
+          <button onClick={() => setDeployInfo(null)} style={{ ...btnStyle('#444'), marginTop: 6 }}>Dismiss</button>
+        </div>
+      )}
 
       <div style={{ flex: 1, display: 'flex', position: 'relative' }}>
         <CategorizedPalette onAdd={addNode} collapsed={palletteCollapsed} />
@@ -441,6 +529,7 @@ export default function WorkflowCanvas({ wsEvent }) {
                 <div style={{ fontWeight: 600, color: result.status === 'success' ? '#10b981' : '#f43f5e', marginBottom: 8 }}>
                   {result.status === 'success' ? 'OK' : result.error ? 'ERR' : 'FAIL'} · {result.durationMs || 0}ms
                 </div>
+                {result.error && <div style={{ color: '#f43f5e', marginBottom: 4 }}>{result.error}</div>}
                 {result.results && Object.entries(result.results).map(([id, r]) => (
                   <div key={id} style={{ color: r.error ? '#f43f5e' : '#888', marginBottom: 4 }}>
                     {r.type}: {r.error || r.text?.slice(0, 80) || 'ok'} ({r.durationMs}ms)

@@ -15,7 +15,7 @@ export function installCalendarRoutes(app, { memoryBridge, broadcast } = {}) {
         status: status || undefined,
         from: from ? parseInt(from) : undefined,
         to: to ? parseInt(to) : undefined,
-        limit: parseInt(limit) || 50,
+        limit: Math.min(200, Math.max(1, parseInt(limit, 10) || 50)),
       });
       res.json({ items });
     } catch (e) { next(e); }
@@ -29,7 +29,9 @@ export function installCalendarRoutes(app, { memoryBridge, broadcast } = {}) {
 
   router.post('/api/calendar/schedule', (req, res, next) => {
     try {
-      const result = scheduleItem(req.body);
+      const b = req.body || {};
+      if (!b.topic || typeof b.topic !== 'string') return res.status(400).json({ error: 'topic required' });
+      const result = scheduleItem({ ...b, topic: b.topic.slice(0, 300), scheduledAt: Number.isFinite(Number(b.scheduledAt)) ? Number(b.scheduledAt) : undefined, platforms: Array.isArray(b.platforms) ? b.platforms.map(String).slice(0, 10) : undefined });
       if (broadcast) broadcast('calendar', { type: 'scheduled', id: result.id, topic: req.body.topic });
       res.json(result);
     } catch (e) { next(e); }
@@ -37,9 +39,14 @@ export function installCalendarRoutes(app, { memoryBridge, broadcast } = {}) {
 
   router.post('/api/calendar/:id/status', (req, res, next) => {
     try {
-      const ok = updateItemStatus(req.params.id, req.body.status, req.body);
-      res.json({ updated: ok });
-    } catch (e) { next(e); }
+      const body = req.body || {};
+      const ok = updateItemStatus(req.params.id, body.status, { outcome: typeof body.outcome === 'string' ? body.outcome.slice(0, 500) : undefined });
+      if (ok && broadcast) broadcast('calendar', { type: 'status', id: req.params.id, status: body.status });
+      res.status(ok ? 200 : 404).json({ updated: ok, ...(ok ? {} : { error: 'calendar item not found' }) });
+    } catch (e) {
+      if (e.status === 400) return res.status(400).json({ error: e.message });
+      next(e);
+    }
   });
 
   router.delete('/api/calendar/:id', (req, res, next) => {
@@ -59,7 +66,7 @@ export function installCalendarRoutes(app, { memoryBridge, broadcast } = {}) {
 
   router.post('/api/calendar/suggest', async (req, res, next) => {
     try {
-      const { count, daysAhead } = req.body;
+      const { count, daysAhead } = req.body || {};
       const result = await suggestSchedule({ count, daysAhead, memoryBridge });
       if (broadcast) broadcast('calendar', { type: 'suggestions', count: result.suggestions?.length || 0 });
       res.json(result);

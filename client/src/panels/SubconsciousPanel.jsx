@@ -39,6 +39,20 @@ function StrengthBar({ value, color }) {
   );
 }
 
+function WriterNote({ lastWrote, total }) {
+  return (
+    <div style={{ background: '#1e1b2e', borderRadius: 8, padding: 12, marginBottom: 14, fontSize: 12, color: '#a0a0b8', lineHeight: 1.5 }}>
+      <div style={{ color: '#c4b5fd', fontWeight: 600, marginBottom: 4 }}>What fills this panel</div>
+      Thought streams are written only by the agent tool <code>subconscious_capture</code> and by <code>POST /api/intelligence/subconscious/capture</code>.
+      No agent is told to use it and nothing calls it automatically, so an empty panel means nobody has captured a thought yet.
+      <div style={{ marginTop: 6, color: '#8b8ba8' }}>
+        {total ? `${total} thought stream(s) captured.` : 'No thought streams captured.'}{' '}
+        {lastWrote && !Number.isNaN(lastWrote.getTime()) ? `Last captured ${lastWrote.toLocaleString()}.` : 'Last captured: never.'}
+      </div>
+    </div>
+  );
+}
+
 export default function SubconsciousPanel({ wsEvent }) {
   const [tab, setTab] = useState('overview');
   const [stats, setStats] = useState(null);
@@ -47,6 +61,10 @@ export default function SubconsciousPanel({ wsEvent }) {
   const [introspection, setIntrospection] = useState(null);
   const [introspectAgent, setIntrospectAgent] = useState('');
   const [error, setError] = useState('');
+  const [toolAgent, setToolAgent] = useState('');
+  const [toolTask, setToolTask] = useState('');
+  const [toolOut, setToolOut] = useState(null);
+  const [toolBusy, setToolBusy] = useState('');
 
   const loadStats = useCallback(async () => {
     try {
@@ -84,10 +102,30 @@ export default function SubconsciousPanel({ wsEvent }) {
     } catch (e) { setError(e.message); }
   };
 
+  const callTool = async (kind) => {
+    const agent = toolAgent.trim();
+    if (!agent) { setError('Enter an agent id first.'); return; }
+    setError(''); setToolBusy(kind); setToolOut(null);
+    try {
+      let r;
+      if (kind === 'patterns') r = await fetch(`/api/intelligence/subconscious/patterns/${encodeURIComponent(agent)}?limit=20`);
+      else if (kind === 'context') {
+        if (!toolTask.trim()) throw new Error('Context needs a task.');
+        r = await fetch(`/api/intelligence/subconscious/context?agentId=${encodeURIComponent(agent)}&task=${encodeURIComponent(toolTask.trim())}`);
+      } else r = await fetch('/api/intelligence/subconscious/distill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ agentId: agent }) });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      setToolOut({ kind, data: d });
+      loadStats();
+    } catch (e) { setError(e.message); }
+    setToolBusy('');
+  };
+
   const tabs = [
     { id: 'overview', label: 'Overview' },
     { id: 'streams', label: 'Thought Streams' },
     { id: 'introspect', label: 'Introspect' },
+    { id: 'tools', label: 'Patterns & context' },
   ];
 
   if (selectedThought) {
@@ -176,6 +214,7 @@ export default function SubconsciousPanel({ wsEvent }) {
 
       {tab === 'overview' && stats && (
         <>
+          <WriterNote lastWrote={thoughts[0] ? new Date(String(thoughts[0].created_at).replace(' ', 'T') + (String(thoughts[0].created_at).endsWith('Z') ? '' : 'Z')) : null} total={stats.totalThoughts} />
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 16 }}>
             <StatCard label="Thought Streams" value={stats.totalThoughts} color="#7c3aed" />
             <StatCard label="Patterns Found" value={stats.totalPatterns} color="#c4b5fd" />
@@ -232,7 +271,7 @@ export default function SubconsciousPanel({ wsEvent }) {
       {tab === 'streams' && (
         <>
           <div style={{ fontSize: 13, color: '#a0a0b8', marginBottom: 8 }}>Captured Reasoning Traces</div>
-          {thoughts.length === 0 && <div style={{ fontSize: 12, color: '#6b7280' }}>No thought streams captured yet. Run agent tasks with reasoning capture enabled.</div>}
+          {thoughts.length === 0 && <div style={{ fontSize: 12, color: '#6b7280' }}>No thought streams captured. Only the subconscious_capture tool or POST /capture writes them; running agents does not.</div>}
           {thoughts.map((t, i) => (
             <div key={i} onClick={() => loadThoughtDetail(t.id)}
               style={{ background: '#1e1b2e', borderRadius: 6, padding: '10px 12px', marginBottom: 4, cursor: 'pointer' }}>
@@ -254,6 +293,31 @@ export default function SubconsciousPanel({ wsEvent }) {
               </div>
             </div>
           ))}
+        </>
+      )}
+
+      {tab === 'tools' && (
+        <>
+          <div style={{ fontSize: 13, color: '#a0a0b8', marginBottom: 8 }}>
+            Read what the engine has learned about an agent. "Distill" asks the local model to extract patterns from that agent's captured thoughts (it needs captured thoughts to work).
+          </div>
+          <input value={toolAgent} onChange={e => setToolAgent(e.target.value)} placeholder="Agent ID"
+            style={{ width: '100%', boxSizing: 'border-box', background: '#1e1b2e', border: '1px solid #3a3650', borderRadius: 6, padding: '8px 12px', color: '#e0e0f0', fontSize: 13, outline: 'none', marginBottom: 8 }} />
+          <input value={toolTask} onChange={e => setToolTask(e.target.value)} placeholder="Task (only for Context)"
+            style={{ width: '100%', boxSizing: 'border-box', background: '#1e1b2e', border: '1px solid #3a3650', borderRadius: 6, padding: '8px 12px', color: '#e0e0f0', fontSize: 13, outline: 'none', marginBottom: 8 }} />
+          <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+            {[['patterns', 'Show patterns'], ['context', 'Context for task'], ['distill', 'Distill patterns']].map(([k, label]) => (
+              <button key={k} disabled={!!toolBusy} onClick={() => callTool(k)}
+                style={{ background: '#7c3aed', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px', cursor: 'pointer', fontSize: 12, fontWeight: 600, opacity: toolBusy ? 0.5 : 1 }}>
+                {toolBusy === k ? 'Working...' : label}
+              </button>
+            ))}
+          </div>
+          {toolOut && (
+            <pre style={{ background: '#1e1b2e', borderRadius: 8, padding: 12, fontSize: 11, color: '#c0c0d0', whiteSpace: 'pre-wrap', maxHeight: 360, overflow: 'auto' }}>
+              {JSON.stringify(toolOut.data, null, 2)}
+            </pre>
+          )}
         </>
       )}
 

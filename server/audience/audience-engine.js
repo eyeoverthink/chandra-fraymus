@@ -112,6 +112,68 @@ export function createSegment({ name, description, criteria, preferredFormats, p
   return { id, name, created: true };
 }
 
+const countOr0 = (sql, ...args) => {
+  try { return db.prepare(sql).get(...args)?.c || 0; }
+  catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience] count:', e.message); return 0; }
+};
+
+/** What measured evidence about the audience exists (counts only). */
+export function audienceEvidence() {
+  return {
+    signals: countOr0('SELECT COUNT(*) as c FROM audience_signals'),
+    revenueRows: countOr0('SELECT COUNT(*) as c FROM revenue_attributions'),
+    modelDrafted: countOr0("SELECT COUNT(*) as c FROM audience_segments WHERE source = 'llm-discovery'"),
+    manual: countOr0("SELECT COUNT(*) as c FROM audience_segments WHERE source = 'manual'"),
+  };
+}
+
+function firstUrl(v) {
+  if (!v) return null;
+  try {
+    const o = typeof v === 'string' ? JSON.parse(v) : v;
+    const walk = (x, d = 0) => {
+      if (d > 4 || x == null) return null;
+      if (typeof x === 'string') return /^https?:\/\//i.test(x) ? x : null;
+      if (typeof x === 'object') for (const k of ['url', 'link', 'permalink', 'postUrl', ...Object.keys(x)]) { const r = walk(x[k], d + 1); if (r) return r; }
+      return null;
+    };
+    return walk(o);
+  } catch (e) {
+    const m = String(v).match(/https?:\/\/\S+/);
+    return m ? m[0].replace(/[",}\]]+$/, '') : null;
+  }
+}
+
+/**
+ * The real sources this machine already holds about audiences. Nothing is estimated here:
+ * - youtube: channels watched in the Outlier Board (other people's channels: what audiences there respond to, not yours);
+ * - distribution: posts Chandra really published, with their links and any engagement recorded.
+ */
+export function realAudienceSources() {
+  let channels = [];
+  try {
+    channels = db.prepare(`SELECT id, handle, title, url, subscribers, subscribers_text, median_views, videos_seen, added_to_board, checked_at, last_error
+      FROM youtube_channels WHERE active = 1 ORDER BY subscribers DESC LIMIT 50`).all();
+  } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience] youtube channels:', e.message); }
+
+  let published = [], publishedCount = 0;
+  try {
+    publishedCount = db.prepare("SELECT COUNT(*) as c FROM distribution_runs WHERE status IN ('posted', 'published')").get()?.c || 0;
+    published = db.prepare("SELECT id, platform, publish_result, engagement, published_at, last_checked_at FROM distribution_runs WHERE status IN ('posted', 'published') ORDER BY published_at DESC LIMIT 25").all()
+      .map(r => {
+        let engagement = null;
+        try { engagement = r.engagement ? JSON.parse(r.engagement) : null; } catch (e) { engagement = r.engagement; }
+        return { id: r.id, platform: r.platform, url: firstUrl(r.publish_result), engagement, publishedAt: r.published_at, checkedAt: r.last_checked_at };
+      });
+  } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience] distribution:', e.message); }
+
+  return {
+    youtube: { channels, note: 'Channels you watch on the Outlier Board. These are other creators\' audiences, read from public pages; they say what works there, not who watches you.' },
+    distribution: { publishedCount, published, note: publishedCount ? 'Posts Chandra published, with whatever engagement the Distribution panel has checked.' : 'Nothing has been published through Distribution yet, so there is no audience response of your own to read.' },
+    evidence: audienceEvidence(),
+  };
+}
+
 export function getAudienceStats() {
   const total = db.prepare('SELECT COUNT(*) as c FROM audience_segments').get()?.c || 0;
   const active = db.prepare("SELECT COUNT(*) as c FROM audience_segments WHERE status = 'active'").get()?.c || 0;
@@ -123,8 +185,13 @@ export function getAudienceStats() {
   return { total, active, signals, predictions, avgAccuracy, topSegments, recentSignals };
 }
 
-export async function discoverSegments({ memoryBridge } = {}) {
+export async function discoverSegments({ memoryBridge, force = false } = {}) {
   const startTime = Date.now();
+  // With no measured signals and no attributed revenue the model has nothing but trend titles to go on: say so first.
+  const evidence = audienceEvidence();
+  if (!force && evidence.signals === 0 && evidence.revenueRows === 0) {
+    return { segments: [], refused: 'no_data', evidence, message: 'No audience signals and no attributed revenue exist, so any segment would be a guess by the model from trend titles. Send force to draft guesses anyway.' };
+  }
 
   let engagementData = [];
   try {
@@ -132,7 +199,7 @@ export async function discoverSegments({ memoryBridge } = {}) {
       COUNT(*) as interactions FROM audience_signals WHERE recorded_at > ?
       GROUP BY content_topic, platform ORDER BY avg_eng DESC LIMIT 30`)
       .all(Date.now() - 30 * 86400000);
-  } catch {}
+  } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience]', e.message); }
 
   let revenueData = [];
   try {
@@ -140,17 +207,17 @@ export async function discoverSegments({ memoryBridge } = {}) {
       FROM revenue_attributions WHERE attributed_at > ?
       GROUP BY source_content_topic, source_platform ORDER BY total_rev DESC LIMIT 20`)
       .all(Date.now() - 30 * 86400000);
-  } catch {}
+  } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience]', e.message); }
 
   let existingSegments = [];
   try {
     existingSegments = db.prepare("SELECT name, description FROM audience_segments WHERE status = 'active'").all();
-  } catch {}
+  } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience]', e.message); }
 
   let trendTopics = [];
   try {
     trendTopics = db.prepare("SELECT topic, category FROM trend_signals WHERE status IN ('emerging', 'trending') ORDER BY relevance_score DESC LIMIT 10").all();
-  } catch {}
+  } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience]', e.message); }
 
   const system = `You are an audience intelligence analyst for a content creator / entrepreneur. Analyze the data and discover distinct audience segments.
 
@@ -198,7 +265,7 @@ Return JSON array of 3-5 NEW segments:
       feeling: { primary: 'curiosity', intensity: 0.7 },
       response: `Discovered ${created.length} audience segments from behavioral data`,
       durationMs: Date.now() - startTime,
-    }).catch(() => {});
+    }).catch(e => console.error('[audience] memory bridge:', e.message));
   }
 
   return { segments: created, total: parsed.length, duration: Date.now() - startTime };
@@ -213,14 +280,14 @@ export async function predictEngagement(segmentId, contentTopic, { memoryBridge 
     pastPerformance = db.prepare(`SELECT content_topic, AVG(engagement_rate) as avg_eng, AVG(conversion_rate) as avg_conv, COUNT(*) as cnt
       FROM audience_signals WHERE segment_id = ? AND content_topic IS NOT NULL
       GROUP BY content_topic ORDER BY avg_eng DESC LIMIT 15`).all(segmentId);
-  } catch {}
+  } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience]', e.message); }
 
   let pastPredictions = [];
   try {
     pastPredictions = db.prepare(`SELECT content_topic, predicted_engagement, actual_engagement, accuracy_score
       FROM audience_predictions WHERE segment_id = ? AND accuracy_score IS NOT NULL
       ORDER BY created_at DESC LIMIT 10`).all(segmentId);
-  } catch {}
+  } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience]', e.message); }
 
   const system = `You are a predictive analytics engine. Given an audience segment and content topic, predict engagement.
 
@@ -233,9 +300,9 @@ Return JSON: {
 }`;
 
   let prefs = [];
-  try { prefs = JSON.parse(segment.preferred_formats || '[]'); } catch {}
+  try { prefs = JSON.parse(segment.preferred_formats || '[]'); } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience]', e.message); }
   let platforms = [];
-  try { platforms = JSON.parse(segment.preferred_platforms || '[]'); } catch {}
+  try { platforms = JSON.parse(segment.preferred_platforms || '[]'); } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience]', e.message); }
 
   const raw = await chatOllama([
     { role: 'system', content: system },
@@ -261,7 +328,7 @@ export async function generatePersona(segmentId, { memoryBridge } = {}) {
 
   const signals = getSegmentSignals(segmentId, 30);
   let criteria = {};
-  try { criteria = JSON.parse(segment.criteria || '{}'); } catch {}
+  try { criteria = JSON.parse(segment.criteria || '{}'); } catch (e) { if (!/no such table|no such column/.test(e.message)) console.error('[audience]', e.message); }
 
   const system = `You are a marketing persona architect. Create a vivid, actionable persona for this audience segment.
 
@@ -296,7 +363,7 @@ Return JSON: {
       feeling: { primary: 'empathy', intensity: 0.6 },
       response: `Generated persona "${parsed.persona_name}" for segment "${segment.name}"`,
       durationMs: 0,
-    }).catch(() => {});
+    }).catch(e => console.error('[audience] memory bridge:', e.message));
   }
 
   return { segment: { id: segment.id, name: segment.name }, persona: parsed };

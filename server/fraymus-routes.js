@@ -281,7 +281,7 @@ export function installFraymusRoutes(app, { autonomy, broadcast, memoryBridge })
 
   app.get('/api/fraymus/memory/stats', route(async (_req, res) => {
     if (!memoryBridge) return res.json({ available: false });
-    res.json({ available: true, ...memoryBridge.stats() });
+    res.json({ available: true, ...(await memoryBridge.stats()) });
   }));
 
   // ── Intelligence Cycle (full stack in one call) ──
@@ -408,7 +408,7 @@ export function installFraymusRoutes(app, { autonomy, broadcast, memoryBridge })
     const needleStatus = needleWorker.status();
     const needleJobs = await bounded(needle.listJobs(null), 3000, []);
     const motorStatus = motor.status();
-    const memStats = memoryBridge ? { available: true, ...memoryBridge.stats() } : { available: false };
+    const memStats = memoryBridge ? { available: true, ...(await memoryBridge.stats()) } : { available: false };
     const hermesManifest = hermes.manifest();
 
     const pending = needleJobs.filter(j => j.status === 'pending').length;
@@ -418,7 +418,7 @@ export function installFraymusRoutes(app, { autonomy, broadcast, memoryBridge })
 
     res.json({
       ts: Date.now(),
-      heart: { mood: mood.mood, primary: mood.primary, intensity: mood.intensity, dimensions: mood.dimensions, sarcasm: mood.sarcasm, recentCount: mood.recentCount },
+      heart: { mood: mood.mood, primary: mood.primary, readings: mood.readings, distribution: mood.distribution, intensityAvg: mood.intensityAvg, stability: mood.stability, trajectory: mood.trajectory },
       dreamer: { state: dreamerState, dreams: dreams.slice(0, 5), dreamCount: dreamerState.dreamCount },
       remembered: remembered.stats(),
       cognition: { ...cogStatus, modules: Object.keys(cogStatus.modules || {}) },
@@ -479,7 +479,7 @@ export function installFraymusRoutes(app, { autonomy, broadcast, memoryBridge })
         motorDispatch: motor.status(),
       },
       memoryBridge: memoryBridge
-        ? { available: true, ...memoryBridge.stats() }
+        ? { available: true, ...(await memoryBridge.stats()) }
         : { available: false },
       runtimeIntelligence: memoryBridge
         ? memoryBridge.recentCognitionTypes()

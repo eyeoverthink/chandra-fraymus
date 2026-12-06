@@ -1,4 +1,6 @@
 import { db } from './db.js';
+import { modelCalls } from './intelligence/card-ledger.js';
+import { qualityTrend } from './intelligence/agent-quality.js';
 
 const now = () => Date.now();
 const DAY = 86400_000;
@@ -84,15 +86,22 @@ export default function observatoryRouter(req, res) {
     ? Math.round(debates.filter(d => d.confidence > 0.6).length / debates.length * 100)
     : null;
 
-  const modelRouting = safe(() =>
-    db.prepare(
-      `SELECT task_type, complexity, model_selected, model_tier, success, created_at as ts FROM model_routing_log WHERE created_at > ? ORDER BY created_at DESC LIMIT 50`
-    ).all(since)
-  );
+  // model_routing_log is written only by motor.js; the real routing is the model pool, recorded per call in card_ledger.
+  const calls = safe(() => modelCalls({ hours: Math.min(24 * 30, days * 24), recent: 20 }), { hours: days * 24, byMachine: [], byCaller: [], recent: [] });
+  const callTotal = calls.byMachine.reduce((a, m) => a + (m.calls || 0), 0);
+  const callOk = calls.byMachine.reduce((a, m) => a + (m.ok || 0), 0);
+  const routingSuccessRate = callTotal > 0 ? Math.round(callOk / callTotal * 100) : null;
 
-  const routingSuccessRate = modelRouting.length > 0
-    ? Math.round(modelRouting.filter(r => r.success).length / modelRouting.length * 100)
-    : null;
+  // Scorecard row: capability g-score, goal quality trend, open self-audit findings, dreams waiting.
+  const gScore = (strategy) => safe(() => db.prepare(`SELECT g_score, brier, n, created_at FROM capability_runs WHERE status = 'completed' AND g_score IS NOT NULL AND strategy_mode = ? ORDER BY created_at DESC LIMIT 1`).get(strategy) || null, null);
+  const scorecard = {
+    gAuto: gScore('auto'), gDirect: gScore('direct'),
+    findings: safe(() => db.prepare(`SELECT severity, COUNT(*) c FROM self_audit_findings WHERE resolved_at IS NULL GROUP BY severity`).all(), []),
+    dreamsWaiting: safe(() => db.prepare(`SELECT COUNT(*) c FROM research_items WHERE source = 'dream' AND status = 'dream_new'`).get()?.c ?? 0, null),
+  };
+  const qTrend = safe(() => qualityTrend({ days }), null);
+
+  const chainAllTime = safe(() => db.prepare(`SELECT status, COUNT(*) c FROM chain_runs GROUP BY status`).all(), []);
 
   const forgedAgents = safe(() =>
     db.prepare(`SELECT COUNT(*) as c FROM forged_agents`).get()?.c || 0, 0
@@ -107,7 +116,7 @@ export default function observatoryRouter(req, res) {
     : null;
 
   const verifierSuccessRate = verifierLoops.length > 0
-    ? Math.round(verifierLoops.filter(r => r.status === 'approved').length / verifierLoops.length * 100)
+    ? Math.round(verifierLoops.filter(r => r.status === 'passed').length / verifierLoops.length * 100)
     : null;
 
   const consciousnessPassRate = consciousnessProofs.length > 0
@@ -119,14 +128,15 @@ export default function observatoryRouter(req, res) {
     heart: { timeline: heartTimeline },
     dreams: { count: dreamCount },
     consciousness: { proofs: consciousnessProofs, passRate: consciousnessPassRate },
-    chains: { runs: chainRuns, successRate: chainSuccessRate },
+    chains: { runs: chainRuns, successRate: chainSuccessRate, n: chainRuns.length, allTime: chainAllTime },
     daemon: { cycles: daemonCycles },
     memory: { categories: memoryGrowth, vertisoNamespaces },
     verifier: { loops: verifierLoops, successRate: verifierSuccessRate },
     goals: { proposals: goalProposals },
     reflections: { recent: reflections },
     debates: { recent: debates, successRate: debateSuccessRate },
-    modelRouting: { recent: modelRouting, successRate: routingSuccessRate },
+    modelRouting: { source: 'card_ledger (kind=model)', hours: calls.hours, total: callTotal, byMachine: calls.byMachine, byCaller: calls.byCaller, recent: calls.recent, successRate: routingSuccessRate },
+    scorecard: { ...scorecard, qualityTrend: qTrend },
     perspective: safe(() => {
       const totalSessions = db.prepare('SELECT COUNT(*) as c FROM perspective_sessions').get()?.c || 0;
       const totalShifts = db.prepare('SELECT COUNT(*) as c FROM perspective_shifts').get()?.c || 0;

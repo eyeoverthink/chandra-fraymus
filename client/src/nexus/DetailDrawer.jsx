@@ -94,10 +94,10 @@ const PANELS = {
   email: { component: EmailPanel, label: 'Email' },
   cast: { component: CastPanel, label: 'The Cast' },
   social: { component: SocialPanel, label: 'Social' },
-  distribution: { component: DistributionPanel, label: 'Social Distribution' },
+  distribution: { component: DistributionPanel, label: 'Distribution — Outbox' },
   analytics: { component: AnalyticsPanel, label: 'Analytics Feedback' },
   'nerve-center': { component: NerveCenterPanel, label: 'Intelligence Nerve Center' },
-  'learning-loop': { component: LearningLoopPanel, label: 'Commerce Learning Loop' },
+  'learning-loop': { component: LearningLoopPanel, label: 'Learning Loop' },
   calendar: { component: CalendarPanel, label: 'Content Calendar' },
   'ab-testing': { component: AbTestingPanel, label: 'A/B Testing Engine' },
   'trend-radar': { component: TrendRadarPanel, label: 'Trend Radar' },
@@ -109,7 +109,7 @@ const PANELS = {
   goals: { component: GoalsPanel, label: 'Autonomous Goals' },
   feedback: { component: FeedbackPanel, label: 'Outcome Feedback' },
   selfmod: { component: SelfModificationPanel, label: 'Self-Modification Kernel' },
-  'model-router': { component: ModelRouterPanel, label: 'Adaptive Model Router' },
+  'model-router': { component: ModelRouterPanel, label: 'Model Pool' },
   perspective: { component: PerspectivePanel, label: 'Perspective Engine' },
   swarm: { component: SwarmPanel, label: 'Swarm Protocol' },
   strategy: { component: StrategyPanel, label: 'Strategy Engine' },
@@ -134,8 +134,8 @@ export default function DetailDrawer({ panel, title, onClose, wsEvent, health, o
   if (!panel || !PANELS[panel]) return null;
   const cfg = PANELS[panel];
   const Component = cfg.component;
-  const props = { wsEvent };
-  if (panel === 'content-nexus') props.onOpenPanel = onOpenPanel;
+  // every panel may open another ("see Model Pool", "open Social") — panels that do not use it ignore it
+  const props = { wsEvent, onOpenPanel };
   if (cfg.needsHealth) props.health = health;
 
   return (

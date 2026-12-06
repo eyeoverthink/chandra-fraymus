@@ -250,8 +250,11 @@ export async function runShopifyApplier(pages, collections, descriptions, prices
     }
   }
 
-  // Apply price adjustments
-  if (prices?.adjustments?.length) {
+  // Apply price adjustments. A price has no draft state on Shopify — a PUT is live at once — so in draft mode
+  // nothing is sent; the adjustments come back as 'queued' for a person to apply (review 2026-12-06, blocker B1).
+  if (prices?.adjustments?.length && opts.draft) {
+    for (const adj of prices.adjustments) applied.prices.push({ product: adj.product, status: 'queued', note: 'draft mode: prices are never changed; apply to live store to change them' });
+  } else if (prices?.adjustments?.length) {
     try {
       const productsRes = await fetch(`${base}/products.json?limit=250`, { headers, signal: AbortSignal.timeout(15_000) });
       const { products } = await productsRes.json();

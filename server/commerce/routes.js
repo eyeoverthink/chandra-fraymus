@@ -38,7 +38,51 @@ function safeParse(str, fallback) {
   try { return JSON.parse(str); } catch { return fallback; }
 }
 
-export function installCommerceRoutes(app, { memoryBridge, runPipeline = runContentCommercePipeline } = {}) {
+// Start-and-poll registry for the pipelines that take minutes (apparel, shopper, fixer). In memory on purpose: the
+// pipelines write their own history rows; this only remembers launches, so a failure that happens before or instead of
+// a row (a thrown error, a pipeline that returns status 'error') still shows up. A restart forgets it.
+const jobs = new Map();
+const MAX_JOBS = 30;
+
+function startJob(pipeline, label, work) {
+  const job = { id: randomUUID(), pipeline, label: String(label || pipeline).slice(0, 120), status: 'running', startedAt: now(), endedAt: null, runId: null, error: null, summary: null };
+  jobs.set(job.id, job);
+  while (jobs.size > MAX_JOBS) jobs.delete(jobs.keys().next().value);
+  Promise.resolve().then(work).then(r => {
+    job.endedAt = now();
+    job.runId = r?.runId || null;
+    if (r?.status === 'error') { job.status = 'error'; job.error = String(r.error || 'pipeline failed').slice(0, 500); console.error(`[commerce] ${pipeline} failed:`, job.error); }
+    else { job.status = 'done'; job.summary = r?.summary || (r?.overallGrade ? { grade: r.overallGrade } : r?.productsCreated != null ? { products: r.productsCreated } : null); }
+  }).catch(e => {
+    job.endedAt = now(); job.status = 'error'; job.error = String(e?.message || e).slice(0, 500);
+    console.error(`[commerce] ${pipeline} crashed:`, job.error);
+  });
+  return job;
+}
+
+// Accept an audit report as an object or as pasted JSON text; null when it is neither.
+export function parseAuditReport(v) {
+  if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+  if (typeof v === 'string' && v.trim()) {
+    try { const o = JSON.parse(v); return o && typeof o === 'object' && !Array.isArray(o) ? o : null; } catch { return null; }
+  }
+  return null;
+}
+
+function latestAuditReport() {
+  const r = db.prepare('SELECT * FROM mystery_shopper_runs ORDER BY created_at DESC LIMIT 1').get();
+  if (!r) return null;
+  return {
+    runId: r.id, store_domain: r.store_domain, overall_store_grade: r.overall_grade,
+    scores: safeParse(r.scores, {}), automated_fixes: safeParse(r.automated_fixes, []),
+    manual_fixes: safeParse(r.manual_fixes, []), strategic: safeParse(r.strategic, []),
+  };
+}
+
+export function installCommerceRoutes(app, { memoryBridge, runPipeline = runContentCommercePipeline, pipelines = {} } = {}) {
+  const runApparel = pipelines.apparel || runApparelPipeline;
+  const runShopper = pipelines.shopper || runMysteryShopperPipeline;
+  const runFixer = pipelines.fixer || runStoreFixerPipeline;
   const intel = createCommerceIntel(memoryBridge, heart);
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
 
@@ -107,10 +151,22 @@ export function installCommerceRoutes(app, { memoryBridge, runPipeline = runCont
   }));
 
   // ── Apparel Pipeline ────────────────────────────────────────────
+  // What is set up, and the launches this server remembers (running ones included).
+  app.get('/api/commerce/config', route((_req, res) => {
+    res.json({
+      shopify: !!(process.env.SHOPIFY_STORE_DOMAIN && process.env.SHOPIFY_ACCESS_TOKEN),
+      printify: !!(process.env.PRINTIFY_ACCESS_TOKEN && process.env.PRINTIFY_SHOP_ID),
+    });
+  }));
+  app.get('/api/commerce/jobs', route((_req, res) => res.json({ jobs: [...jobs.values()].reverse() })));
+
+  // Start-and-poll: 202 + job; the run row appears in Run History and the panel refreshes it.
   app.post('/api/apparel/pipeline', route(async (req, res) => {
-    const { niche, season, productTypes } = req.body;
-    const result = await runApparelPipeline({ niche, season, productTypes }, { intel });
-    res.json(result);
+    const { niche, season, productTypes, wait } = req.body || {};
+    const input = { niche: typeof niche === 'string' ? niche.slice(0, 200) : undefined, season: typeof season === 'string' ? season.slice(0, 100) : undefined, productTypes };
+    if (wait === true) return res.json(await runApparel(input, { intel }));
+    const job = startJob('apparel', input.niche || 'streetwear', () => runApparel(input, { intel }));
+    res.status(202).json({ jobId: job.id, status: 'running', message: 'Started: the run is in Run History and updates when it finishes.' });
   }));
 
   app.post('/api/apparel/trends', route(async (req, res) => {
@@ -142,8 +198,11 @@ export function installCommerceRoutes(app, { memoryBridge, runPipeline = runCont
 
   // ── Mystery Shopper ─────────────────────────────────────────────
   app.post('/api/shopper/audit', route(async (req, res) => {
-    const result = await runMysteryShopperPipeline(req.body, { autoApply: req.body.autoApply, intel });
-    res.json(result);
+    const body = req.body || {};
+    const autoApply = body.autoApply === true; // writes fixes to the live store: only an explicit true
+    if (body.wait === true) return res.json(await runShopper(body, { autoApply, intel }));
+    const job = startJob('shopper', body.storeUrl || process.env.SHOPIFY_STORE_DOMAIN || 'store audit', () => runShopper(body, { autoApply, intel }));
+    res.status(202).json({ jobId: job.id, status: 'running', autoApply, message: 'Started: the audit is in Run History when it finishes.' });
   }));
 
   app.post('/api/shopper/browse', route(async (req, res) => {
@@ -175,8 +234,20 @@ export function installCommerceRoutes(app, { memoryBridge, runPipeline = runCont
 
   // ── Store Fixer ─────────────────────────────────────────────────
   app.post('/api/fixer/pipeline', route(async (req, res) => {
-    const result = await runStoreFixerPipeline(req.body.auditReport || req.body, { draft: req.body.draft, intel });
-    res.json(result);
+    const body = req.body || {};
+    // Draft unless the caller says draft:false — pages and collections are created unpublished, a person publishes them.
+    const draft = body.draft !== false;
+    let report = body.useLatestAudit === true ? latestAuditReport() : parseAuditReport(body.auditReport);
+    if (!report && body.auditReport === undefined && body.useLatestAudit !== true) report = parseAuditReport(body);
+    if (!report) return res.status(400).json({ error: body.useLatestAudit === true ? 'No Mystery Shopper audit exists yet: run one first.' : 'Audit report must be a JSON object (paste the JSON or use the latest audit).' });
+    if (body.wait === true) return res.json(await runFixer(report, { draft, intel }));
+    const job = startJob('fixer', `${draft ? 'draft' : 'LIVE'} fix from audit ${String(report.runId || 'manual').slice(0, 8)}`, () => runFixer(report, { draft, intel }));
+    res.status(202).json({ jobId: job.id, status: 'running', draft, message: draft ? 'Started in draft mode: nothing is published.' : 'Started: changes go to the live store.' });
+  }));
+  app.get('/api/fixer/latest-audit', route((_req, res) => {
+    const r = latestAuditReport();
+    if (!r) return res.status(404).json({ error: 'No Mystery Shopper audit exists yet.' });
+    res.json(r);
   }));
 
   app.post('/api/fixer/pages', route(async (req, res) => {

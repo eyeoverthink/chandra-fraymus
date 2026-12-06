@@ -65,8 +65,12 @@ export function sweepStaleTransients({ maxAgeMs = MAX_AGE_MS, trigger = 'manual'
   try {
     result.memory_experiments = db.prepare("UPDATE memory_experiments SET status = 'error', error = 'swept: never finished', finished_at = ? WHERE status = 'running' AND started_at < ?").run(t, Math.min(cutoff, t - 4 * 3600_000)).changes;
   } catch (e) { if (!/no such table/.test(e.message)) result.errors.push('memory_experiments: ' + e.message.slice(0, 100)); result.memory_experiments = 0; }
-  for (const k of ['capability_runs', 'reasoner_lessons', 'creation_jobs', 'memory_experiments']) state.totals[k] = (state.totals[k] || 0) + (result[k] || 0);
-  const total = result.runs + result.verification_loops + result.opeg_proposals + (result.debates || 0) + (result.capability_runs || 0) + (result.reasoner_lessons || 0) + (result.creation_jobs || 0) + (result.worker_jobs || 0);
+  // swarm sessions run in-process (POST awaits the whole run); a row still 'running' after the cutoff has no process behind it
+  try {
+    result.swarm_sessions = db.prepare("UPDATE swarm_sessions SET status = 'error', synthesis = COALESCE(synthesis, ?), duration_ms = COALESCE(duration_ms, ? - created_at) WHERE status = 'running' AND created_at < ?").run(JSON.stringify({ synthesis: null, error: 'swept: interrupted' }), t, cutoff).changes;
+  } catch (e) { if (!/no such table/.test(e.message)) result.errors.push('swarm_sessions: ' + e.message.slice(0, 100)); result.swarm_sessions = 0; }
+  for (const k of ['capability_runs', 'reasoner_lessons', 'creation_jobs', 'memory_experiments', 'swarm_sessions']) state.totals[k] = (state.totals[k] || 0) + (result[k] || 0);
+  const total = result.runs + result.verification_loops + result.opeg_proposals + (result.debates || 0) + (result.capability_runs || 0) + (result.reasoner_lessons || 0) + (result.creation_jobs || 0) + (result.worker_jobs || 0) + (result.memory_experiments || 0) + (result.swarm_sessions || 0);
   state.sweeps++; state.lastAt = t; state.lastResult = result;
   state.totals.debates = state.totals.debates || 0;
   for (const k of ['runs', 'verification_loops', 'opeg_proposals', 'debates']) state.totals[k] += result[k] || 0;
@@ -84,7 +88,7 @@ const PROCESS_STARTED = Date.now();
  * stuck_transient after every restart (2026-11-13; two Ouroboros cycles had said 'running' since the day before).
  */
 export function sweepOrphansFromPreviousProcess() {
-  const out = { verification_loops: 0, ouroboros_cycles: 0, chain_runs: 0, commerce_pipeline_runs: 0 };
+  const out = { verification_loops: 0, ouroboros_cycles: 0, chain_runs: 0, commerce_pipeline_runs: 0, swarm_sessions: 0 };
   try { out.verification_loops = db.prepare(`UPDATE verification_loops SET status = 'error', error = COALESCE(error, 'interrupted by restart'), completed_at = ? WHERE status = 'running' AND created_at < ?`).run(now(), PROCESS_STARTED).changes; }
   catch (e) { if (!/no such table/.test(e.message)) console.error('[sweeper] orphan loops:', e.message); }
   try { out.ouroboros_cycles = db.prepare(`UPDATE ouroboros_cycles SET status = 'failed', insights = COALESCE(insights, '{"error":"interrupted by restart"}') WHERE status = 'running' AND created_at < datetime(? / 1000, 'unixepoch')`).run(PROCESS_STARTED).changes; }
@@ -96,14 +100,16 @@ export function sweepOrphansFromPreviousProcess() {
   // Content-to-Commerce runs are recorded as 'running' when launched and run in-process (2026-12-05)
   try { out.commerce_pipeline_runs = db.prepare(`UPDATE commerce_pipeline_runs SET status = 'error', issues = '["interrupted by restart"]' WHERE status = 'running' AND created_at < ?`).run(PROCESS_STARTED).changes; }
   catch (e) { if (!/no such table/.test(e.message)) console.error('[sweeper] orphan commerce runs:', e.message); }
+  try { out.swarm_sessions = db.prepare(`UPDATE swarm_sessions SET status = 'error', synthesis = COALESCE(synthesis, ?) WHERE status = 'running' AND created_at < ?`).run(JSON.stringify({ synthesis: null, error: 'swept: interrupted by restart' }), PROCESS_STARTED).changes; }
+  catch (e) { if (!/no such table/.test(e.message)) console.error('[sweeper] orphan swarms:', e.message); }
   return out;
 }
 
 export function startTransientSweeper() {
   stopTransientSweeper();
   state.running = true;
-  const orphans = mayRecoverAtBoot() ? sweepOrphansFromPreviousProcess() : { verification_loops: 0, ouroboros_cycles: 0, chain_runs: 0, commerce_pipeline_runs: 0 };
-  if (orphans.verification_loops || orphans.ouroboros_cycles || orphans.chain_runs || orphans.commerce_pipeline_runs) console.log('[sweeper] closed work interrupted by the last restart:', JSON.stringify(orphans));
+  const orphans = mayRecoverAtBoot() ? sweepOrphansFromPreviousProcess() : { verification_loops: 0, ouroboros_cycles: 0, chain_runs: 0, commerce_pipeline_runs: 0, swarm_sessions: 0 };
+  if (orphans.verification_loops || orphans.ouroboros_cycles || orphans.chain_runs || orphans.commerce_pipeline_runs || orphans.swarm_sessions) console.log('[sweeper] closed work interrupted by the last restart:', JSON.stringify(orphans));
   const boot = sweepStaleTransients({ trigger: 'boot' });
   timer = setInterval(() => { try { sweepStaleTransients({ trigger: 'interval' }); } catch (e) { console.error('[sweeper]', e.message); } }, INTERVAL_MS);
   return { started: true, intervalMs: INTERVAL_MS, maxAgeMs: MAX_AGE_MS, boot };
@@ -123,6 +129,7 @@ export function getSweeperStatus() {
   try { stuck.debates = db.prepare(`SELECT COUNT(*) c FROM debates WHERE status = 'running' AND created_at < ?`).get(now() - MAX_AGE_MS).c; } catch (_) {}
   try { stuck.capability_runs = db.prepare(`SELECT COUNT(*) c FROM capability_runs WHERE status = 'running' AND created_at < ?`).get(now() - MAX_AGE_MS).c; } catch (e) { stuck.capability_runs = null; }
   try { stuck.reasoner_lessons = db.prepare(`SELECT COUNT(*) c FROM reasoner_lessons WHERE status = 'testing' AND created_at < ?`).get(now() - MAX_AGE_MS).c; } catch (e) { stuck.reasoner_lessons = null; }
+  try { stuck.swarm_sessions = db.prepare(`SELECT COUNT(*) c FROM swarm_sessions WHERE status = 'running' AND created_at < ?`).get(now() - MAX_AGE_MS).c; } catch (e) { stuck.swarm_sessions = null; }
   return { ...state, intervalMs: INTERVAL_MS, maxAgeMs: MAX_AGE_MS, currentlyStuck: stuck };
 }
 
