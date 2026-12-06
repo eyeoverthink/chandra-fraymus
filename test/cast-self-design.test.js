@@ -78,3 +78,45 @@ test('isRealPerson reads a library article; never throws', async () => {
   const bad = { search: async () => { throw new Error('unreachable'); }, intro: async () => '' };
   assert.equal(await isRealPerson('Mara Quinn', { source: bad }), false);
 });
+
+test('ordinary words are not brands, outside clothing nothing is checked, a Nike hoodie still fails', async () => {
+  const ok = good(); ok.look.accessories = 'an apple-green scarf'; ok.look.build = "a champion swimmer's build"; ok.look.manner = 'moves like a supreme court judge';
+  assert.equal((await checkSelfDesign(ok, { takenNames: [], isRealPerson: no })).ok, true);
+  const bad = good(); bad.look.outfit = 'a Nike hoodie';
+  assert.ok((await checkSelfDesign(bad, { takenNames: [], isRealPerson: no })).problems.some(p => /brand/i.test(p)));
+  const bad2 = good(); bad2.look.build = 'tall'; bad2.look.accessories = 'Rolex watch';
+  assert.ok((await checkSelfDesign(bad2, { takenNames: [], isRealPerson: no })).problems.some(p => /brand/i.test(p)));
+});
+test('a person name equal to the agent id passes; id-shaped names are refused', async () => {
+  const d = good(); d.identity.name = 'Ariadne';
+  assert.equal((await checkSelfDesign(d, { takenNames: [], isRealPerson: no, agentId: 'ariadne' })).ok, true);
+  for (const n of ['pattern-detector-v1', 'forge_keeper', 'helix-v2', 'data-serializer']) {
+    const e = good(); e.identity.name = n;
+    assert.ok((await checkSelfDesign(e, { takenNames: [], isRealPerson: no })).problems.some(p => /agent id/.test(p)), n);
+  }
+});
+test('two draftSelf calls sharing one Set cannot pick the same name', async () => {
+  const shared = new Set();
+  const chat = async (messages) => {
+    const text = messages.map(m => m.content).join('\n'); const d = good();
+    d.identity.name = /taken/.test(text) ? 'Nora Vale' : 'Mara Quinn';
+    return JSON.stringify(d);
+  };
+  const a = await draftSelf('ariadne', { facts, takenNames: shared, isRealPerson: no, chat });
+  const b = await draftSelf('cantor', { facts: { ...facts, id: 'cantor' }, takenNames: shared, isRealPerson: no, chat });
+  assert.equal(a.identity.name, 'Mara Quinn'); assert.equal(a.attempts, 1);
+  assert.equal(b.ok, true); assert.equal(b.identity.name, 'Nora Vale'); assert.equal(b.attempts, 2);
+  assert.deepEqual([...shared].sort(), ['Mara Quinn', 'Nora Vale']);
+});
+test('malformed replies fail with a reason and never throw', async () => {
+  for (const reply of ['sorry, I cannot', '[1,2,3]', '{"look":{}}', JSON.stringify({ identity: {}, look: {}, grounded_in: [] })]) {
+    let calls = 0;
+    const r = await draftSelf('ariadne', { facts, takenNames: new Set(), isRealPerson: no, chat: async () => { calls++; return reply; } });
+    assert.equal(r.ok, false, reply); assert.equal(calls, 2); assert.equal(r.attempts, 2);
+    assert.ok(r.problems.length > 0 && r.problems.every(p => typeof p === 'string' && p), reply);
+  }
+});
+test('parsed but invalid twice (not only thrown errors) returns the problems', async () => {
+  const r = await draftSelf('ariadne', { facts, takenNames: new Set(['Mara Quinn']), isRealPerson: no, chat: async () => JSON.stringify(good()) });
+  assert.equal(r.ok, false); assert.equal(r.attempts, 2); assert.ok(r.problems.some(p => /is taken/.test(p)));
+});

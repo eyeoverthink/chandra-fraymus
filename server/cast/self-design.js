@@ -8,9 +8,11 @@ import { kiwixHttpSource, kiwixHttpConfig } from '../media/kiwix-http.js';
 
 const MAX_ATTEMPTS = 2;
 const HISTORY_MAX_WORDS = 120;
-const BRANDS = ['nike', 'adidas', 'gucci', 'prada', 'apple', "levi's", 'levis', 'north face', 'patagonia', 'supreme', 'chanel', 'rolex', 'ray-ban', 'ray ban',
-  'puma', 'reebok', 'under armour', 'lululemon', 'zara', 'h&m', 'burberry', 'louis vuitton', 'versace', 'converse', 'vans', 'carhartt', 'uniqlo', 'timberland',
-  'new balance', 'champion', 'fila', 'diesel', 'calvin klein', 'tommy hilfiger', 'ralph lauren', 'dr. martens', 'dr martens', 'hermes', 'cartier', 'omega', 'casio', 'fitbit'];
+const BRANDS = ['nike', 'adidas', 'gucci', 'prada', "levi's", 'levis', 'north face', 'patagonia', 'chanel', 'rolex', 'ray-ban', 'ray ban',
+  'reebok', 'under armour', 'lululemon', 'h&m', 'burberry', 'louis vuitton', 'versace', 'carhartt', 'uniqlo', 'timberland',
+  'new balance', 'calvin klein', 'tommy hilfiger', 'ralph lauren', 'dr. martens', 'dr martens', 'cartier', 'casio', 'fitbit'];
+// Brands are checked only where clothing is described (outfit, accessories); build, skin, hair and manner may use ordinary words.
+const CLOTHING_KEYS = ['outfit', 'accessories'];
 const PROFESSION_RE = /(singer|actor|actress|scientist|politician|musician|footballer|writer|author|painter|rapper|comedian|director|businessman|businesswoman|athlete|economist|philosopher|poet|model|journalist|engineer|inventor|entrepreneur|chef|mathematician)/i;
 
 const words = s => String(s ?? '').trim().split(/\s+/).filter(Boolean);
@@ -74,7 +76,8 @@ export async function checkSelfDesign(draft, { takenNames = [], isRealPerson: re
   if (!name) problems.push('no name');
   else {
     if (norm(takenNames.join('\n')) && takenNames.some(t => norm(t) === norm(name))) problems.push(`the name "${name}" is taken: choose another`);
-    if (/[_]/.test(name) || /-v\d+\b/i.test(name) || (agentId && norm(agentId) === norm(name))) problems.push(`"${name}" looks like an agent id: a person's name, not an agent id`);
+    // id-shaped only: hand-written agents (ariadne, helix...) already have person names and may keep them
+    if (/_/.test(name) || /-v\d+$/i.test(name) || (name.includes('-') && !/\s/.test(name))) problems.push(`"${name}" looks like an agent id: a person's name, not an agent id`);
     let real = false;
     try { real = !!(await realCheck(name)); } catch (e) { console.error(`[cast-self-design] real-person check failed for "${name}": ${e.message}`); }
     if (real) problems.push(`"${name}" is a real person: invent a name that is nobody`);
@@ -91,7 +94,7 @@ export async function checkSelfDesign(draft, { takenNames = [], isRealPerson: re
   for (const q of QUESTIONS.character) { const v = lookIn[q.key]; if (v != null && String(v).trim()) lookAnswers[q.key] = String(v).trim().slice(0, 160); }
   const missing = describeCast('character', name || 'x', lookAnswers).missing;
   if (missing.length) problems.push(`look is missing: ${missing.join(', ')}`);
-  const brands = brandsIn(Object.values(lookAnswers));
+  const brands = brandsIn(CLOTHING_KEYS.map(k => lookAnswers[k]).filter(Boolean));
   if (brands.length) problems.push(`brand names in the look (${brands.join(', ')}): keep clothing generic`);
 
   const grounded = Array.isArray(d.grounded_in) ? d.grounded_in.map(s => String(s).trim()).filter(Boolean) : [];
@@ -120,7 +123,9 @@ export async function draftSelf(agentId, { chat = chatOllama, isRealPerson: real
   let problems = [], attempts = 0;
   try {
     const f = facts || (agents ? agentFacts(agentId, agents) : agentFacts(agentId));
-    const taken = takenNames || takenFromStore();
+    // takenNames: pass ONE shared Set (or array) for a whole batch (the naming job, Task 5); an accepted name is added to it
+    // so the next agent in the batch cannot pick it. With none given, the names already in the store are used.
+    const shared = takenNames || new Set(takenFromStore());
     for (attempts = 1; attempts <= MAX_ATTEMPTS; attempts++) {
       let draft;
       try {
@@ -131,8 +136,11 @@ export async function draftSelf(agentId, { chat = chatOllama, isRealPerson: real
         console.error(`[cast-self-design] ${agentId} attempt ${attempts}: ${e.message}`);
         continue;
       }
-      const r = await checkSelfDesign(draft, { takenNames: taken, isRealPerson: realCheck, agentId });
-      if (r.ok) return { ok: true, identity: r.identity, lookAnswers: r.lookAnswers, problems: [], attempts };
+      const r = await checkSelfDesign(draft, { takenNames: [...shared], isRealPerson: realCheck, agentId });
+      if (r.ok) {
+        if (typeof shared.add === 'function') shared.add(r.identity.name); else if (Array.isArray(shared)) shared.push(r.identity.name);
+        return { ok: true, identity: r.identity, lookAnswers: r.lookAnswers, problems: [], attempts };
+      }
       problems = r.problems;
     }
   } catch (e) {
