@@ -1381,7 +1381,7 @@ async function unirigWork(job, modelPath, outDir, worker, { clips = true, source
   noteMedia(name, 'unirig', [`UniRig rig${measured ? ' (walk, wave, idle)' : ''}: ${basename(modelPath)}`, { from: basename(modelPath), bones, weights, stretch: measured, machine: pw.worker.name }], { source: source === 'agent' ? 'agent' : 'looks' });
   writeFileSync(join(outDir, 'unirig.json'), JSON.stringify({ model: basename(modelPath), rigged: name, bones, retarget, stretch: measured, worker: r.receipt?.detail || null, seconds: r.seconds }, null, 1));
   return { model: basename(modelPath), rigged: name, bones, machine: pw.worker.name, seconds: r.seconds, weights, clips: measured ? Object.keys(measured) : [], retarget, stretch: measured,
-    note: measured && measured.walk && measured.walk.p995 > RIG_STRETCH_OK.p995 ? 'the walk deforms more than a clean rig should (see stretch): compare it with looks.character_rig on the same model' : null };
+    note: measured && measured.walk && measured.walk.p995 > RIG_STRETCH_OK.p995 ? 'the walk deforms more than a clean rig should (see stretch; retarget.compared has both sets of weights): fine for a preview, check it before using it in a game' : null };
 }
 
 /**
