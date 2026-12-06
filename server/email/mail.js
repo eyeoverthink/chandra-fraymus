@@ -38,9 +38,12 @@ export function mailConfig(env = process.env) {
   let password = env.EMAIL_APP_PASSWORD || '';
   let passwordFrom = password ? 'EMAIL_APP_PASSWORD' : null;
   if (!password && env.EMAIL_APP_PASSWORD_FILE) {
-    try { password = readFileSync(env.EMAIL_APP_PASSWORD_FILE, 'utf8').trim(); passwordFrom = 'EMAIL_APP_PASSWORD_FILE'; }
+    // the file may hold only the key, or a line EMAIL_APP_PASSWORD=<key> (people write it like the .env line)
+    try { const text = readFileSync(env.EMAIL_APP_PASSWORD_FILE, 'utf8'); const line = text.match(/^\s*EMAIL_APP_PASSWORD\s*=\s*(.+?)\s*$/mi); password = (line ? line[1] : text).trim().replace(/^["']|["']$/g, ''); passwordFrom = 'EMAIL_APP_PASSWORD_FILE'; }
     catch (e) { passwordFrom = `EMAIL_APP_PASSWORD_FILE could not be read (${e.code || e.message})`; password = ''; }
   }
+  // Google shows app passwords as four groups of four letters; the key itself has no spaces
+  if (provider === 'gmail') password = password.replace(/\s+/g, '');
   const imap = [env.EMAIL_IMAP_HOST || preset?.imap[0] || '', Number(env.EMAIL_IMAP_PORT) || preset?.imap[1] || 993];
   const smtp = [env.EMAIL_SMTP_HOST || preset?.smtp[0] || '', Number(env.EMAIL_SMTP_PORT) || preset?.smtp[1] || 465];
   const address = String(env.EMAIL_ADDRESS || '').trim();
@@ -48,7 +51,13 @@ export function mailConfig(env = process.env) {
   return { address, provider: preset ? provider : (provider || 'custom'), imap: { host: imap[0], port: imap[1] }, smtp: { host: smtp[0], port: smtp[1] }, password, passwordFrom, ready: !missing.length, missing, appPasswords: preset?.appPasswords || null };
 }
 /** Never let the app password reach a log or a reply. */
-const scrub = (text, cfg) => { let s = String(text || ''); if (cfg?.password && cfg.password.length >= 4) s = s.split(cfg.password).join('[app password]'); return s.slice(0, 400); };
+// matched with or without whitespace between its characters (Gmail keys are shown in spaced groups, used without them)
+const scrub = (text, cfg) => {
+  let s = String(text || '');
+  const key = String(cfg?.password || '').replace(/\s+/g, '');
+  if (key.length >= 4) s = s.replace(new RegExp(key.split('').map(ch => ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), 'g'), '[app password]');
+  return s.slice(0, 400);
+};
 
 export function ensureMailTables(database = db) {
   database.exec(`CREATE TABLE IF NOT EXISTS email_drafts (

@@ -111,3 +111,11 @@ test('email.send asks a person only about a send that can happen; anything else 
   assert.equal(needsApproval(tool), true, 'unknown arguments: assume the sending case');
   db.prepare("DELETE FROM email_drafts WHERE id = ?").run(d.id);
 });
+
+test('the key file may hold KEY=value; Gmail keys lose the spaces Google shows them with', () => {
+  const f = join(dataDir, 'pw2.txt'); writeFileSync(f, 'EMAIL_APP_PASSWORD=wxyz abcd efgh ijkl\n');
+  const c = mailConfig({ EMAIL_ADDRESS: 'me@example.com', EMAIL_PROVIDER: 'gmail', EMAIL_APP_PASSWORD_FILE: f });
+  assert.equal(c.password, 'wxyzabcdefghijkl'); assert.equal(c.ready, true);
+  writeFileSync(f, 'plainkey1234\n');
+  assert.equal(mailConfig({ EMAIL_ADDRESS: 'me@example.com', EMAIL_PROVIDER: 'yahoo', EMAIL_APP_PASSWORD_FILE: f }).password, 'plainkey1234');
+});
