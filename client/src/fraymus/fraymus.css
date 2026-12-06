@@ -492,3 +492,21 @@
 .command .viewer.library button.library-open, .viewer.library button.library-open { border: 0; background: none; border-radius: 6px; padding: 0; height: auto; min-height: 0; box-shadow: none; width: 100%; }
 .viewer.library button.library-open:hover strong { text-decoration: underline; }
 .viewer.library .viewer-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+
+/* Catalogue: everything Chandra can do, from the live tool registry */
+.catalogue { width: 100%; display: flex; flex-direction: column; gap: 8px; }
+.catalogue-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; }
+.catalogue-head b { font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--cyan); }
+.catalogue-head span { font-size: 12px; opacity: 0.65; }
+.catalogue-head input { flex: 1 1 220px; min-width: 0; background: transparent; border: 1px solid rgba(255,255,255,0.14); border-radius: 999px; padding: 6px 12px; color: inherit; font: inherit; font-size: 13px; }
+.catalogue-sections { display: flex; flex-wrap: wrap; gap: 6px; }
+.catalogue-sections button { padding: 4px 12px; font-size: 12px; }
+.catalogue-sections button.on { border-color: var(--cyan); color: var(--cyan); }
+.catalogue-sections small { opacity: 0.55; margin-left: 3px; }
+.catalogue-tools { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px; max-height: 320px; overflow: auto; padding-right: 2px; }
+.catalogue-tools button { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; text-align: left; padding: 8px 10px; border-radius: 10px; white-space: normal; }
+.catalogue-tools button:disabled { opacity: 0.4; cursor: not-allowed; }
+.catalogue-name { font-size: 13px; font-weight: 600; display: flex; gap: 6px; align-items: center; }
+.catalogue-name em { font-style: normal; font-size: 10px; font-weight: 500; padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(251,191,36,0.5); color: #fbbf24; }
+.catalogue-about { font-size: 11.5px; opacity: 0.7; line-height: 1.35; }
+.catalogue-note { font-size: 12px; opacity: 0.7; margin: 0; }

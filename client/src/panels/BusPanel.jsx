@@ -68,19 +68,23 @@ function ComposeSection({ agents, onSent }) {
   const [to, setTo] = useState('');
   const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
+  const [note, setNote] = useState(null);
 
+  // Send used to do nothing, silently, without a sender or a message, and ignored a refused reply
   const send = async () => {
-    if (!from || !message) return;
-    setSending(true);
+    const missing = [!from && 'who it is from', !message && 'a message', mode === 'dm' ? !to && 'who it is to' : !topic && 'a topic'].filter(Boolean);
+    if (missing.length) { setNote({ bad: true, text: `Choose ${missing.join(' and ')} first.` }); return; }
+    setSending(true); setNote(null);
     try {
       const url = mode === 'dm' ? '/api/fleet/bus/dm' : '/api/fleet/bus/publish';
       const body = mode === 'dm'
         ? { from, to, payload: message }
         : { from, topic, payload: message };
-      await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      setMessage('');
-      onSent();
-    } catch (e) { console.error('bus send:', e.message); }
+      const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) { setNote({ bad: true, text: data.error || `HTTP ${res.status}` }); }
+      else { setMessage(''); setNote({ bad: false, text: mode === 'dm' ? `Sent to ${to}.` : `Published on ${topic}.` }); onSent(); }
+    } catch (e) { setNote({ bad: true, text: `Could not reach Chandra (${e.message})` }); }
     setSending(false);
   };
 
@@ -107,6 +111,7 @@ function ComposeSection({ agents, onSent }) {
         <input style={S.input} placeholder="Message..." value={message} onChange={e => setMessage(e.target.value)}
           onKeyDown={e => e.key === 'Enter' && send()} />
         <button style={S.btnPrimary} onClick={send} disabled={sending}>{sending ? '...' : 'Send'}</button>
+        {note && <span style={{ fontSize: 12, color: note.bad ? '#fca5a5' : '#86efac', alignSelf: 'center' }}>{note.text}</span>}
       </div>
     </div>
   );

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import Orb from './Orb.jsx';
+import Catalogue from './Catalogue.jsx';
 import MarkdownText from './MarkdownText.jsx';
 import BrainGraph from './BrainGraph.jsx';
 import { api, formatBytes } from './api.js';
@@ -64,7 +65,6 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
   const [banner, setBanner] = useState('');
   const [clock, setClock] = useState(() => new Date());
   const [mode, setMode] = useState('auto');       // 'auto' = agent with tools, 'quick' = instant lookups + plain chat
-  const [deckTab, setDeckTab] = useState('create');
   const inputRef = useRef(null);
   const [shelf, setShelf] = useState({ total: 0, counts: {}, artifacts: [] });
   const [shelfKind, setShelfKind] = useState('');
@@ -396,13 +396,7 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
 
   const prompts = status?.suggestedPrompts || FALLBACK_PROMPTS;
   const brain = status?.brain;
-  const deck = status?.deck || [];
-  const deckItems = (deck.find(group => group.id === deckTab) || deck[0])?.items || [];
   const waiting = (session?.tools || []).filter(step => step.status === 'awaiting_approval').length;
-  function pickDeckItem(item) {
-    if (item.fill) { setText(item.text); inputRef.current?.focus(); return; }
-    send(item.text);
-  }
   const models = status?.ollama?.models || [];
   const telemetry = status?.telemetry;
   const memoryPct = status?.host?.memoryTotalBytes
@@ -558,26 +552,8 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
             <button type="button" onClick={() => speak(assistant?.answer)} disabled={!assistant?.answer}>Speak</button>
             <button type="submit">Send</button>
           </form>
-          {deck.length > 0 ? (
-            <div className="deck">
-              <div className="deck-tabs" role="tablist">
-                {deck.map(group => (
-                  <button type="button" role="tab" aria-selected={deckTab === group.id} key={group.id} className={deckTab === group.id ? 'on' : ''} onClick={() => setDeckTab(group.id)}>{group.label}</button>
-                ))}
-              </div>
-              <div className="prompts">
-                {deckItems.map(item => (
-                  <button type="button" key={item.id} onClick={() => pickDeckItem(item)} title={item.text} disabled={phase === 'thinking'}>{item.label}{item.fill ? ' …' : ''}</button>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <div className="prompts">
-              {prompts.map(prompt => (
-                <button type="button" key={prompt.id} onClick={() => send(prompt.text)}>{prompt.label}</button>
-              ))}
-            </div>
-          )}
+          {/* what it can do, read live from the tool registry (the hand-written deck of 17 prompts is gone) */}
+          <Catalogue disabled={phase === 'thinking'} onPick={starter => { setText(starter); inputRef.current?.focus(); }} />
           {(shelf.total > 0 || shelfSearch) && (
             <div className="shelf" aria-label="Made on this machine">
               <div className="shelf-head">
