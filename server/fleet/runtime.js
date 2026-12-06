@@ -139,6 +139,7 @@ function getManifest(id) {
 
 import { narratedToolCall, recoverTextToolCall, nudgeMessage, unverifiedMessage, MAX_NARRATION_NUDGES } from './narration-guard.js';
 import { needsApproval, selectToolsForRun, rankTools } from './tool-select.js';
+import { glossaryPins, glossaryBlock } from './glossary.js';
 import { tunable } from '../intelligence/tunables.js';
 import { noteToolCall, receiptForRun, receiptForApproval } from './receipts.js';
 
@@ -307,6 +308,8 @@ async function systemPrompt(agent, userId, taskText = '') {
   } catch (_) {}
   // Known facts: what is currently true about the things this task names (replaced versions are not shown)
   try { agentMemBlock += factsPromptContext(taskText); } catch (e) { console.error('fleet facts block:', e.message); }
+  // what Vaughn's words mean in Chandra, for the words this task uses (glossary.js)
+  try { agentMemBlock += glossaryBlock(taskText); } catch (e) { console.error('fleet glossary block:', e.message); }
 
   // Akashic Record — cross-agent structured knowledge (decisions, entities, verified modules)
   let akashicBlock = '';
@@ -645,7 +648,10 @@ async function driveRun(runId, depth = 0) {
   const envelope = createRunEnvelope(runId, agent.id, lastUserMsg?.content || '');
   // Every agent may use every shared tool; the model is offered the most relevant few for this task (the
   // manifest's own list is pinned ahead), plus tools.search / tools.load to reach the rest. Rebuilt each step.
-  const baseTools = selectToolsForRun(permitted, lastUserMsg?.content || '', { max: Math.round(tunable('fleet.max_tools_per_run', 24)), pinned: Array.isArray(agent.tools) ? agent.tools.filter(n => !n.includes('*')) : [] });
+  // Vaughn's own words for what was built pin the tools that do it (glossary.js), ahead of the manifest's list
+  let wordPins = [];
+  try { wordPins = glossaryPins(lastUserMsg?.content || '').filter(n => permitted.some(t => t.name === n)); } catch (e) { console.error('fleet glossary pins:', e.message); }
+  const baseTools = selectToolsForRun(permitted, lastUserMsg?.content || '', { max: Math.round(tunable('fleet.max_tools_per_run', 24)), pinned: [...wordPins, ...(Array.isArray(agent.tools) ? agent.tools.filter(n => !n.includes('*')) : [])] });
   if (baseTools.length < permitted.length) ledger.record('fleet.tools_offered', { agent: agent.id, runId, offered: baseTools.map(t => t.name), permitted: permitted.length }, 'fleet');
 
   // Perspective auto-assess: frame the run before the agent starts (top-level only)
