@@ -13,6 +13,7 @@ import { parseGlb } from './looks/mesh3d.js';
 import { simplify, bounds } from './looks/model-prep.js';
 import { shelfFile } from './looks/convert.js';
 import { mediaMetaFor } from './media-meta.js';
+import { blockers, freeSpot, citySpecFromPage, walkStart, defaultSpot, facing, COMPASS, angleDiff } from './placement.js';
 
 export const FIGURE_TRIANGLES = 20000, MAX_FIGURES = 12;
 const CITY_KIT = join(fileURLToPath(new URL('.', import.meta.url)), 'page-kit', 'city.js');
@@ -32,7 +33,8 @@ export function figurePayload(mesh, { height = 1.7, maxTriangles = FIGURE_TRIANG
     }
     cols[t * 3] = rgb[0]; cols[t * 3 + 1] = rgb[1]; cols[t * 3 + 2] = rgb[2];
   }
-  return { tris: Buffer.from(tris.buffer).toString('base64'), cols: Buffer.from(cols.buffer).toString('base64'), triangles: n, height, coloured: !!m.colors };
+  let r = 0; for (let i = 0; i < tris.length; i += 3) r = Math.max(r, Math.hypot(tris[i], tris[i + 2]));
+  return { tris: Buffer.from(tris.buffer).toString('base64'), cols: Buffer.from(cols.buffer).toString('base64'), triangles: n, height, coloured: !!m.colors, r: +r.toFixed(2) };
 }
 
 /** Pure: index.html with the city kit's inline block replaced by `kit` (the block that defines window.ChandraCity). */
@@ -46,7 +48,7 @@ export function withCurrentKit(html, kit) {
 
 /** Place (or replace) a character from the shelf in a city page. */
 export function placeCharacter({ site, model, name = null, about = null, height = 1.7, at = null }) {
-  const slug = String(site || '').replace(/^\/?sites\//, '').replace(/\/.*$/, '');
+  const slug = SLUG_OF(site);
   if (!SLUG.test(slug)) throw Object.assign(new Error('give the city page (its /sites/<name> address)'), { status: 400 });
   const dir = join(SITES_DIR, slug), page = join(dir, 'index.html');
   if (!existsSync(page)) throw Object.assign(new Error(`no page at /sites/${slug}`), { status: 404 });
@@ -58,28 +60,158 @@ export function placeCharacter({ site, model, name = null, about = null, height 
   const meta = mediaMetaFor([basename(path)]).get(basename(path));
   const payload = figurePayload(parseGlb(readFileSync(path)), { height: h });
   const fig = { id: basename(path).replace(/\.glb$/i, ''), name: String(name || meta?.prompt || 'A character').slice(0, 80), about: String(about || meta?.prompt || '').slice(0, 600), height: h,
-    ...(Array.isArray(at) && at.length === 2 && at.every(Number.isFinite) ? { at } : {}), tris: payload.tris, cols: payload.cols };
-  // the list lives in figures.json; figures.js is written from it
-  const listFile = join(dir, 'figures.json');
-  let list = []; try { list = existsSync(listFile) ? JSON.parse(readFileSync(listFile, 'utf8')) : []; } catch (e) { console.error('[figures] list:', e.message); }
-  list = list.filter(f => f.id !== fig.id).concat(fig).slice(-MAX_FIGURES);
-  writeFileSync(listFile, JSON.stringify(list));
-  writeFileSync(join(dir, 'figures.js'), `(function(){var f=${JSON.stringify(list)};window.__chandraFigures=f;if(window.ChandraCity&&ChandraCity.setFigures)ChandraCity.setFigures(f);})();\n`);
+    r: payload.r, ...(Array.isArray(at) && at.length === 2 && at.every(Number.isFinite) ? { at } : {}), tris: payload.tris, cols: payload.cols };
+  const city = cityOf(html);
+  let list = readFigures(dir);
+  list = list.filter(f => f.id !== fig.id);
+  // every character gets a spot of its own that runs into nothing (the page used to guess one and never checked):
+  // the one asked for (or the page's old default), else the nearest free spot, and the result says how far it moved
+  const placed = placeAll(city, list);
+  const asked = fig.at ? { x: fig.at[0], z: fig.at[1] } : defaultSpot(city.start, placed.length);
+  const spot = freeSpot(asked.x, asked.z, fig.r, contextFor(city, placed));
+  if (!spot) throw Object.assign(new Error(`no free spot within 40 m of [${asked.x.toFixed(1)}, ${asked.z.toFixed(1)}]: buildings or other characters fill it`), { status: 409 });
+  fig.at = [+spot.x.toFixed(2), +spot.z.toFixed(2)];
+  list = placed.concat(fig).slice(-MAX_FIGURES);
+  writeFigures(dir, list);
   // the page: the current city kit (older pages carry one without characters) and the figures script, once
   const kit = readFileSync(CITY_KIT, 'utf8'), fresh = withCurrentKit(html, kit);
   if (fresh) html = fresh;
   if (!html.includes('src="figures.js"')) html = html.replace(/<\/body>/i, '<script src="figures.js"></script>\n</body>');
   writeFileSync(page, html);
-  return { site: `/sites/${slug}/`, figure: fig.name, model: basename(path), triangles: payload.triangles, coloured: payload.coloured, height: h, figures: list.length, kitRefreshed: !!fresh };
+  return { site: `/sites/${slug}/`, figure: fig.name, model: basename(path), triangles: payload.triangles, coloured: payload.coloured, height: h, figures: list.length, kitRefreshed: !!fresh,
+    at: fig.at, asked: [+asked.x.toFixed(2), +asked.z.toFixed(2)], movedM: spot.moved,
+    placement: spot.moved ? `the spot asked for was blocked (${blockers(asked.x, asked.z, fig.r, contextFor(city, placed)).map(b => b.what).join(', ')}); it stands ${spot.moved} m away` : 'stands where asked, clear of buildings, water and other characters' };
+}
+
+// ── the city and its characters, read and written
+
+const SLUG_OF = site => String(site || '').replace(/^\/?sites\//, '').replace(/\/.*$/, '');
+function cityOf(html) {
+  const spec = citySpecFromPage(html);
+  if (!spec) throw Object.assign(new Error('could not read the city from the page'), { status: 422 });
+  return { spec, start: walkStart(spec) };
+}
+function readFigures(dir) {
+  const file = join(dir, 'figures.json');
+  try { return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : []; } catch (e) { console.error('[figures] list:', e.message); return []; }
+}
+function writeFigures(dir, list) {
+  writeFileSync(join(dir, 'figures.json'), JSON.stringify(list));
+  writeFileSync(join(dir, 'figures.js'), `(function(){var f=${JSON.stringify(list)};window.__chandraFigures=f;if(window.ChandraCity&&ChandraCity.setFigures)ChandraCity.setFigures(f);})();\n`);
+}
+const radiusOf = f => f.r ?? figurePayloadRadius(f);
+function figurePayloadRadius(f) { const t = new Float32Array(Buffer.from(f.tris, 'base64').buffer.slice(0)); let r = 0; for (let i = 0; i < t.length; i += 3) r = Math.max(r, Math.hypot(t[i], t[i + 2])); return +r.toFixed(2); }
+export function contextFor(city, figures, except = null) {
+  return { buildings: city.spec.buildings || [], water: city.spec.water || [], others: figures.filter(f => f !== except && f.at).map(f => ({ name: f.name, x: f.at[0], z: f.at[1], r: radiusOf(f) })) };
+}
+/** Characters placed before this had no stored spot (the page chose it): give each its old spot, checked, in order. */
+export function placeAll(city, list) {
+  const out = [];
+  for (const [n, f0] of list.entries()) {
+    const f = { ...f0, r: radiusOf(f0) };
+    if (!f.at) { const d = defaultSpot(city.start, n), sp = freeSpot(d.x, d.z, f.r, contextFor(city, out)) || { x: d.x, z: d.z }; f.at = [+sp.x.toFixed(2), +sp.z.toFixed(2)]; }
+    out.push(f);
+  }
+  return out;
+}
+
+// ── world.edit: precise edits of the characters in a city, checked exactly before anything is written
+
+/**
+ * Pure: the figure list after one edit, or an error. Edits: {op: 'move', name, east?, north?} (metres; north is −z) or
+ * {op: 'move', name, to: [x, z]}; {op: 'turn', name, degrees} (clockwise seen from above) or {op: 'turn', name, face:
+ * 'north'|'east'|'south'|'west'}; {op: 'remove', name}.
+ */
+export function applyEdit(city, list, edit) {
+  const named = String(edit.name || '').trim().toLowerCase();
+  const hits = list.filter(f => f.name.toLowerCase() === named);
+  const target = hits.length === 1 ? hits[0] : (hits.length ? null : (() => { const p = list.filter(f => f.name.toLowerCase().includes(named)); return named && p.length === 1 ? p[0] : null; })());
+  if (!target) return { error: `no single character called "${edit.name}" — there are: ${list.map(f => f.name).join('; ') || 'none'}` };
+  const i = list.indexOf(target), next = list.slice();
+  if (edit.op === 'remove') { next.splice(i, 1); return { list: next, target, change: { removed: target.name } }; }
+  if (edit.op === 'move') {
+    const to = Array.isArray(edit.to) && edit.to.length === 2 && edit.to.every(Number.isFinite) ? edit.to
+      : [target.at[0] + (Number(edit.east) || 0), target.at[1] - (Number(edit.north) || 0)];
+    if (Math.hypot(to[0] - target.at[0], to[1] - target.at[1]) < 0.01) return { error: 'that move does not move it: give east/north metres or a destination' };
+    const ctx = contextFor(city, list, target), r = radiusOf(target), hit = blockers(to[0], to[1], r, ctx);
+    if (hit.length) {
+      const near = freeSpot(to[0], to[1], r, ctx);
+      return { error: `${target.name} would stand in ${hit.map(h => `${h.what} (${h.name}, ${h.depth} m in)`).join(', ')}${near ? `; the nearest free spot is [${near.x}, ${near.z}], ${near.moved} m from there` : ''}` };
+    }
+    next[i] = { ...target, at: [+to[0].toFixed(2), +to[1].toFixed(2)] };
+    return { list: next, target, change: { from: target.at, to: next[i].at } };
+  }
+  if (edit.op === 'turn') {
+    const now = facing(target, city.start);
+    const want = edit.face ? COMPASS[String(edit.face).toLowerCase()] : now - (Number(edit.degrees) || 0) * Math.PI / 180;
+    if (want == null || !Number.isFinite(want)) return { error: 'turn needs degrees or a face of north, east, south or west' };
+    next[i] = { ...target, yaw: +Math.atan2(Math.sin(want), Math.cos(want)).toFixed(4) };
+    return { list: next, target, change: { from: +now.toFixed(4), to: next[i].yaw } };
+  }
+  return { error: `unknown edit "${edit.op}": move, turn or remove` };
+}
+
+/**
+ * Pure: is `after` exactly `before` with only the asked edit made? Every other character unchanged, field for field;
+ * a move lands within 0.1 m of where it was sent (so a reversed direction fails); a turn within 5°; a removal removes
+ * one; and nothing in the city now overlaps anything. Returns {ok, problems}.
+ */
+export function verifyEdit(city, before, after, edit, target) {
+  const problems = [], others = l => l.filter(f => f.id !== target.id).map(f => JSON.stringify(f));
+  const bo = others(before), ao = others(after);
+  if (bo.length !== ao.length || bo.some((s, k) => s !== ao[k])) problems.push('another character changed');
+  const t = after.find(f => f.id === target.id);
+  if (edit.op === 'remove') { if (t) problems.push('the character is still there'); if (after.length !== before.length - 1) problems.push('more than one character went'); }
+  else if (!t) problems.push('the character disappeared');
+  else {
+    const untouched = Object.keys({ ...target, ...t }).filter(k => !['at', 'yaw'].includes(k) && JSON.stringify(target[k]) !== JSON.stringify(t[k]));
+    if (untouched.length) problems.push(`its ${untouched.join(', ')} changed`);
+    if (edit.op === 'move') {
+      const want = Array.isArray(edit.to) ? edit.to : [target.at[0] + (Number(edit.east) || 0), target.at[1] - (Number(edit.north) || 0)];
+      const off = Math.hypot(t.at[0] - want[0], t.at[1] - want[1]);
+      if (off > 0.1) problems.push(`it is ${off.toFixed(2)} m from where it was sent`);
+      if (JSON.stringify(t.yaw) !== JSON.stringify(target.yaw)) problems.push('a move turned it');
+    }
+    if (edit.op === 'turn') {
+      const want = edit.face ? COMPASS[String(edit.face).toLowerCase()] : facing(target, city.start) - (Number(edit.degrees) || 0) * Math.PI / 180;
+      if (angleDiff(facing(t, city.start), want) > 5 * Math.PI / 180) problems.push('it faces more than 5° from where it was turned');
+      if (JSON.stringify(t.at) !== JSON.stringify(target.at)) problems.push('a turn moved it');
+    }
+  }
+  for (const f of after) { const hit = blockers(f.at[0], f.at[1], radiusOf(f), contextFor(city, after, f)); if (hit.length) problems.push(`${f.name} overlaps ${hit.map(h => h.what).join(', ')}`); }
+  return { ok: !problems.length, problems };
+}
+
+/** world.edit: list, move, turn or remove a character in a city page; written only if the exact check passes. */
+export function editCity({ site, op = 'list', name, east, north, to, degrees, face }) {
+  const slug = SLUG_OF(site);
+  if (!SLUG.test(slug)) throw Object.assign(new Error('give the city page (its /sites/<name> address)'), { status: 400 });
+  const dir = join(SITES_DIR, slug), page = join(dir, 'index.html');
+  if (!existsSync(page)) throw Object.assign(new Error(`no page at /sites/${slug}`), { status: 404 });
+  const city = cityOf(readFileSync(page, 'utf8'));
+  const before = placeAll(city, readFigures(dir));
+  if (op === 'list') return { site: `/sites/${slug}/`, figures: before.map(f => ({ name: f.name, at: f.at, facing: +(facing(f, city.start) * 180 / Math.PI).toFixed(0), height: f.height, radius: radiusOf(f) })), start: { x: +city.start.x.toFixed(2), z: +city.start.z.toFixed(2) } };
+  const edit = { op, name, east, north, to, degrees, face };
+  const r = applyEdit(city, before, edit);
+  if (r.error) throw Object.assign(new Error(r.error), { status: 422 });
+  const check = verifyEdit(city, before, r.list, edit, r.target);
+  if (!check.ok) throw Object.assign(new Error(`the edit was not saved: ${check.problems.join('; ')}`), { status: 422, problems: check.problems });
+  writeFigures(dir, r.list);
+  return { site: `/sites/${slug}/`, op, figure: r.target.name, change: r.change, checked: 'only that character changed, exactly as asked, and nothing overlaps', figures: r.list.length };
 }
 
 export function createFigureTools() {
   return [{ name: 'world.place_character', group: 'world', risk: 'safe', ownsReply: true,
     description: 'Put a 3-D character (a .glb model from the shelf, best after looks.model_prep) into a walkable city page, so you meet it when you walk there: it stands on the ground near where the walk starts (or at given city coordinates in metres), casts a shadow, blocks your way, and Enter shows its name and description. Up to 12 characters a city.',
     parameters: { type: 'object', properties: { site: { type: 'string', maxLength: 120, description: 'The city page, e.g. /sites/union-square-ab12cd' }, model: { type: 'string', maxLength: 160, description: 'Shelf file name of the .glb' }, name: { type: 'string', maxLength: 80 }, about: { type: 'string', maxLength: 600 }, height: { type: 'number', minimum: 0.3, maximum: 30, description: 'How tall it stands, in metres (default 1.7)' } }, required: ['site', 'model'], additionalProperties: false },
-    execute: async ({ args }) => { const r = placeCharacter(args); return { ...r, replyToUser: `${r.figure} now stands in ${r.site} (${r.triangles.toLocaleString()} triangles, ${r.height} m tall${r.coloured ? '' : ', uncoloured — run looks.model_prep for colour'}). Walk there; Enter near it shows its card.` }; } }];
+    execute: async ({ args }) => { const r = placeCharacter(args); return { ...r, replyToUser: `${r.figure} now stands in ${r.site} (${r.triangles.toLocaleString()} triangles, ${r.height} m tall${r.coloured ? '' : ', uncoloured — run looks.model_prep for colour'}). ${r.movedM ? `The spot asked for was blocked, so it stands ${r.movedM} m away. ` : ''}Walk there; Enter near it shows its card.` }; } },
+  { name: 'world.edit', group: 'world', risk: 'safe',
+    description: 'Edit the characters standing in a walkable city page: list them (op list), move one by metres east/north or to city coordinates (op move), turn it by degrees clockwise or to face north/east/south/west (op turn), or remove it (op remove). Every edit is checked before it is saved: only that character changes, it lands exactly where it was sent, and it does not stand in a building, on water or in another character — otherwise nothing is saved and the reason (and the nearest free spot) is returned. Put characters in with world.place_character.',
+    parameters: { type: 'object', properties: { site: { type: 'string', maxLength: 120, description: 'The city page, e.g. /sites/union-square-ab12cd' }, op: { type: 'string', enum: ['list', 'move', 'turn', 'remove'] }, name: { type: 'string', maxLength: 80, description: 'The character, as op list names it' }, east: { type: 'number', minimum: -500, maximum: 500, description: 'Metres east (negative = west)' }, north: { type: 'number', minimum: -500, maximum: 500, description: 'Metres north (negative = south)' }, to: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2, description: 'City coordinates [x east, z south] in metres' }, degrees: { type: 'number', minimum: -360, maximum: 360, description: 'Turn clockwise seen from above (negative = anticlockwise)' }, face: { type: 'string', enum: ['north', 'east', 'south', 'west'] } }, required: ['site'], additionalProperties: false },
+    execute: async ({ args }) => { try { return editCity(args); } catch (e) { return { error: e.message, problems: e.problems }; } } }];
 }
 
 export function installFigureRoutes(app) {
   app.post('/api/worlds/place-character', (req, res, next) => { try { res.json(placeCharacter(req.body || {})); } catch (e) { if (e.status) res.status(e.status).json({ error: e.message }); else next(e); } });
+  app.post('/api/worlds/edit', (req, res, next) => { try { res.json(editCity(req.body || {})); } catch (e) { if (e.status) res.status(e.status).json({ error: e.message, problems: e.problems }); else next(e); } });
 }
