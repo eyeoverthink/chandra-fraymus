@@ -12,9 +12,16 @@ import { runAgentAndWait, cancelRun } from '../fleet/runtime.js';
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => { if (e.status) res.status(e.status).json({ error: e.message }); else next(e); });
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
+// Voice candidates carry an absolute file path on disk; the client plays them through the audio route instead.
+function withoutFilePaths(e) {
+  const v = e?.components?.voice;
+  if (!v || !Array.isArray(v.candidates)) return e;
+  return { ...e, components: { ...e.components, voice: { ...v, candidates: v.candidates.map(({ file, ...c }) => c) } } }; // eslint-disable-line no-unused-vars
+}
+
 export function installCastRoutes(app, deps = {}) {
   const naming = deps.startNaming || startNaming;
-  app.get('/api/cast', route(async (req, res) => res.json({ entities: listEntities({ status: req.query.status ? String(req.query.status) : undefined, kind: req.query.kind ? String(req.query.kind) : undefined }).map(withProblems) })));
+  app.get('/api/cast', route(async (req, res) => res.json({ entities: listEntities({ status: req.query.status ? String(req.query.status) : undefined, kind: req.query.kind ? String(req.query.kind) : undefined }).map(withProblems).map(withoutFilePaths) })));
   app.get('/api/cast/merges', route(async (_req, res) => res.json({ groups: await duplicateGroups(deps.embed ? { embed: deps.embed, agents: deps.agents } : {}) })));
   app.post('/api/cast/merges/apply', route(async (req, res) => {
     const groups = req.body?.groups;
@@ -62,9 +69,10 @@ export function installCastRoutes(app, deps = {}) {
     const k = parseInt(req.params.k, 10);
     if (!Number.isFinite(k) || k < 1 || k > 8) throw fail(400, 'k must be a candidate number');
     const dir = join(DATA_DIR, 'cast', id);
-    const file = ['wav', 'mp3', 'ogg'].map(x => join(dir, `voice-${k}.${x}`)).find(f => existsSync(f));
-    if (!file) throw fail(404, `no candidate ${k} for ${id}`);
-    res.sendFile(file);
+    const name = ['wav', 'mp3', 'ogg'].map(x => `voice-${k}.${x}`).find(f => existsSync(join(dir, f)));
+    if (!name) throw fail(404, `no candidate ${k} for ${id}`);
+    res.set('Cache-Control', 'no-store');
+    res.sendFile(name, { root: dir });
   }));
   app.get('/api/cast/:id', route(async (req, res) => {
     const e = getEntity(String(req.params.id));

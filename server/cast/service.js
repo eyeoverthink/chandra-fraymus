@@ -10,6 +10,20 @@ const norm = s => String(s ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 const IDENTITY_FIELDS = ['name', 'age', 'presentation', 'history', 'profession', 'skills', 'temperament', 'interests'];
 const LOOK_KEYS = QUESTIONS.character.map(q => q.key);
 const TAKEN_STATUSES = ['named', 'building', 'ready'];
+const LIST_FIELDS = new Set(['skills', 'interests']);
+const LIST_MAX = 8, ITEM_MAX = 80, SCALAR_MAX = { history: 1200 }, SCALAR_DEFAULT_MAX = 160;
+
+/** An approval edit in the field's own shape; undefined = ignore it. Lists stay lists (a typed "a, b" is split). */
+export function normIdentityEdit(k, v) {
+  if (v === undefined || v === null) return undefined;
+  if (LIST_FIELDS.has(k)) {
+    const items = Array.isArray(v) ? v : (typeof v === 'string' ? v.split(',') : null);
+    if (!items) return undefined;
+    return items.filter(x => typeof x === 'string' || typeof x === 'number').map(x => String(x).trim().slice(0, ITEM_MAX)).filter(Boolean).slice(0, LIST_MAX);
+  }
+  if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') return undefined;
+  return String(v).trim().slice(0, SCALAR_MAX[k] || SCALAR_DEFAULT_MAX);
+}
 
 const jobs = new Map();
 let running = null;
@@ -102,7 +116,7 @@ export function approveIdentities(items) {
       if (!cur) { refused.push({ id, reason: 'no identity was drafted for this agent' }); continue; }
       const edits = it.edits && typeof it.edits === 'object' ? it.edits : {};
       const identity = { ...cur };
-      for (const k of IDENTITY_FIELDS) if (edits[k] !== undefined) identity[k] = edits[k];
+      for (const k of IDENTITY_FIELDS) { const v = normIdentityEdit(k, edits[k]); if (v !== undefined) identity[k] = v; }
       const look = { ...(e.components.look || {}) };
       if (edits.look && typeof edits.look === 'object') for (const k of LOOK_KEYS) if (edits.look[k] !== undefined) look[k] = String(edits.look[k]).trim().slice(0, 160);
       const nm = String(identity.name ?? '').trim();

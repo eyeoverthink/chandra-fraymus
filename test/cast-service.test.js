@@ -4,8 +4,8 @@ import express from 'express';
 import { db } from '../server/db.js';
 import { ensureGoalExecutionsTable } from '../server/intelligence/goal-executions-schema.js';
 import { QUESTIONS } from '../server/media/series.js';
-import { listEntities, getEntity, entityLog } from '../server/cast/store.js';
-import { startNaming, approveIdentities, pendingIdentities, leaveOut } from '../server/cast/service.js';
+import { listEntities, getEntity, entityLog, createEntity, setComponent, setStatus } from '../server/cast/store.js';
+import { startNaming, approveIdentities, pendingIdentities, leaveOut, normIdentityEdit } from '../server/cast/service.js';
 import { installCastRoutes, createCastTools } from '../server/cast/routes.js';
 
 db.exec(`CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, run_id TEXT, role TEXT NOT NULL, content TEXT, tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at INTEGER);
@@ -139,4 +139,45 @@ test('the shared takenNames set: the same name proposed for two agents is never 
   const names = ['ag-s1', 'ag-s2'].map(a => listEntities().find(e => e.agentId === a).components.identity?.name).filter(Boolean);
   assert.equal(names.length, 2);
   assert.equal(new Set(names.map(n => n.toLowerCase())).size, 2);
+});
+
+test('approval edits keep each field in its shape: lists stay lists, objects never land in a scalar', () => {
+  const { id } = createEntity({ kind: 'person', name: 'Ida Shape', agentId: 'ag-shape' });
+  setComponent(id, 'identity', draft('Ida Shape').identity);
+  const r = approveIdentities([{ id, edits: { interests: 'maps, tides , ,boats', skills: ['x', ' y ', ''], profession: { evil: true }, temperament: '  steady  ' } }]);
+  assert.equal(r.named, 1);
+  const idn = getEntity(id).components.identity;
+  assert.deepEqual(idn.interests, ['maps', 'tides', 'boats']);
+  assert.deepEqual(idn.skills, ['x', 'y']);
+  assert.equal(idn.profession, 'librarian'); // the object was ignored, the drafted value kept
+  assert.equal(idn.temperament, 'steady');
+  assert.equal(normIdentityEdit('interests', { a: 1 }), undefined);
+  assert.equal(normIdentityEdit('skills', 'a,b,c,d,e,f,g,h,i,j').length, 8);
+  assert.equal(normIdentityEdit('age', 'x'.repeat(500)).length, 160);
+});
+
+test('GET /api/cast never sends voice candidate file paths; the audio route serves the sample', async () => {
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { DATA_DIR } = await import('../server/config.js');
+  const { id } = createEntity({ kind: 'person', name: 'Vera Voice', agentId: 'ag-voice' });
+  const dir = join(DATA_DIR, 'cast', id);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'voice-1.wav'), 'RIFFtest');
+  setComponent(id, 'voice', { candidates: [{ k: 1, seed: 7, file: join(dir, 'voice-1.wav') }] });
+  setStatus(id, 'named'); setStatus(id, 'building');
+  const app = express(); app.use(express.json());
+  installCastRoutes(app, { agents });
+  app.use((e, _req, res, _next) => res.status(500).json({ error: e.message }));
+  const srv = await new Promise(r => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const l = await (await fetch(`${base}/api/cast`)).json();
+    const v = l.entities.find(e => e.id === id).components.voice.candidates[0];
+    assert.deepEqual(v, { k: 1, seed: 7 });
+    const a = await fetch(`${base}/api/cast/${id}/voice/candidates/1/audio`);
+    assert.equal(a.status, 200); assert.equal(a.headers.get('cache-control'), 'no-store'); assert.equal(await a.text(), 'RIFFtest');
+    assert.equal((await fetch(`${base}/api/cast/${id}/voice/candidates/2/audio`)).status, 404);
+    assert.equal((await fetch(`${base}/api/cast/${id}/voice/candidates/x/audio`)).status, 400);
+  } finally { srv.close(); }
 });

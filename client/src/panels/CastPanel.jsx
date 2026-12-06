@@ -12,6 +12,7 @@ const json = async (url, opts) => { const r = await fetch(url, opts); const d = 
 const post = (url, body) => json(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
 const when = t => (t ? new Date(t).toLocaleString() : '—');
 const STATUS_COLOR = { proposed: '#fbbf24', named: '#60a5fa', building: '#a78bfa', ready: '#34d399', merged: '#888', left_out: '#666' };
+const LIST_FIELDS = new Set(['skills', 'interests']);
 const EDIT_FIELDS = ['name', 'profession', 'age', 'presentation', 'temperament', 'interests'];
 const waitingVoice = e => e.status === 'building' && Array.isArray(e.components?.voice?.candidates) && e.components.voice.candidates.length > 0 && !e.components.voice.profileId;
 const tick = (ok, label) => <span style={{ fontSize: 11.5, color: ok ? '#34d399' : '#555', marginRight: 10 }}>{ok ? '✔' : '○'} {label}</span>;
@@ -40,7 +41,7 @@ export default function CastPanel() {
   useEffect(() => { if (tab === 'log') loadLog(logFor); }, [tab, logFor, loadLog]);
   useEffect(() => {
     if (!naming || naming.status !== 'running') return undefined;
-    const t = setInterval(() => json(`/api/cast/naming/${naming.id}`).then(j => { setNaming(j); if (j.status !== 'running') load(); }).catch(() => {}), 3000);
+    const t = setInterval(() => json(`/api/cast/naming/${naming.id}`).then(j => { setNaming(j); if (j.status !== 'running') load(); }).catch(e => console.error(`[cast panel] naming poll: ${e.message}`)), 3000);
     return () => clearInterval(t);
   }, [naming, load]);
 
@@ -59,7 +60,8 @@ export default function CastPanel() {
     if (!ids.length) { say('Tick at least one person to approve.', true); return; }
     const names = ids.map(id => edited(proposed.find(e => e.id === id), 'name')).join(', ');
     if (!window.confirm(`Approve ${ids.length} name(s): ${names}? They become named and can be built.`)) return;
-    const items = ids.map(id => ({ id, edits: Object.fromEntries(Object.entries(edits[id] || {}).filter(([, v]) => v !== undefined)) }));
+    const items = ids.map(id => ({ id, edits: Object.fromEntries(Object.entries(edits[id] || {}).filter(([, v]) => v !== undefined)
+      .map(([k, v]) => [k, LIST_FIELDS.has(k) ? String(v).split(',').map(s => s.trim()).filter(Boolean) : v])) }));
     act(() => post('/api/cast/approve', { items }), r => `${r.named} named${r.refused.length ? `; refused: ${r.refused.map(x => `${x.id} (${x.reason})`).join(', ')}` : ''}.`)
       .then(r => { if (r) { setPicked({}); setEdits({}); } });
   };
