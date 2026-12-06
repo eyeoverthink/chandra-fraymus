@@ -64,3 +64,17 @@ test('agents get a compact schema: tuning blocks dropped, required kept, nested 
   assert.equal(s.properties.detail.type, 'string');
   assert.deepEqual(s.properties.sources.items, { type: 'string' });
 });
+
+test('a REA evidence record reaches the agent as a short digest that keeps the evidence id and the names', async () => {
+  const { digestEvidence } = await import('../server/rea/rea-tools.js');
+  const imports = Array.from({ length: 12 }, (_, i) => ({ index: i, name: `LIB${i}.dll`, name_rva: 1, functions: [{ name: 'f', hint: 1, iat_rva: 2 }], location: { offset: 1 } }));
+  const ev = { evidence_id: 'ev_abc', operation: 'inspect_pe_imports', subject: { name: 'x.exe', identity: { format: 'pe', architecture: 'x86_64', sha256: 'aa' } },
+    provider: { id: 'p', name: 'n' }, raw_result: { huge: 'x'.repeat(20000) },
+    normalized_result: { format: 'pe32-plus', imports, rows: [{ property: 'nx_compat', state: 'enabled', basis: 'long text', location: {} }] } };
+  const d = JSON.parse(digestEvidence(JSON.stringify(ev)));
+  assert.equal(d.evidence_id, 'ev_abc');
+  assert.equal(d.findings.imports.length, 12);
+  assert.equal(d.findings.imports[0], 'LIB0.dll (1)');
+  assert.deepEqual(d.findings.rows, ['nx_compat=enabled']);
+  assert.ok(JSON.stringify(d).length < 3500, 'the raw result never reaches the agent');
+});

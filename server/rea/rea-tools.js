@@ -22,7 +22,6 @@ import { isAbsolute, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 
 const CALL_TIMEOUT_MS = Math.max(10_000, parseInt(process.env.REA_CALL_TIMEOUT_MS, 10) || 600_000);
-const MAX_RESULT = 30_000;
 
 export function reaBinary(env = process.env) {
   if (env.REA_BIN && existsSync(env.REA_BIN)) return env.REA_BIN;
@@ -156,6 +155,50 @@ export function compactSchema(schema) {
   return out;
 }
 
+// A REA result is a full signed Evidence record: 14,000–24,000 characters for one PE file (provider, profile, raw and
+// normalized results, limitations). Three of them filled a 16K window (live run, 2026-12-06). Agents get a digest:
+// the evidence id (so every claim stays traceable), the subject, and the normalized findings with long arrays cut to
+// their first items and deep objects summarised. `digestEvidence` keeps it under DIGEST_CHARS.
+const DIGEST_CHARS = 3500;
+function shrink(v, depth = 0) {
+  if (Array.isArray(v)) {
+    const head = v.slice(0, depth <= 1 ? 20 : 8).map(x => shrink(x, depth + 1));
+    return v.length > head.length ? [...head, `…${v.length - head.length} more`] : head;
+  }
+  if (v && typeof v === 'object') {
+    // an item that names itself is shown by its name (a DLL with its function count, a flag with its state)
+    if (depth >= 2 && typeof v.name === 'string') return Array.isArray(v.functions) ? `${v.name} (${v.functions.length})` : v.name;
+    if (depth >= 2 && v.property != null && v.state != null) return `${v.property}=${v.state}`;
+    if (depth >= 3) return `{${Object.keys(v).slice(0, 6).join(', ')}${Object.keys(v).length > 6 ? ', …' : ''}}`;
+    const out = {};
+    for (const [k, x] of Object.entries(v)) {
+      if (x == null || /^(location|raw|thunk_hex|ilt_rva|iat_rva|iat_va|name_rva|original_first_thunk_rva|first_thunk_rva|time_date_stamp|forwarder_chain|basis|next_probe|confidence)$/.test(k)) continue;
+      out[k] = shrink(x, depth + 1);
+    }
+    return out;
+  }
+  return typeof v === 'string' && v.length > 200 ? `${v.slice(0, 200)}…` : v;
+}
+export function digestEvidence(text) {
+  let j; try { j = JSON.parse(text); } catch { return text.length > DIGEST_CHARS * 2 ? `${text.slice(0, DIGEST_CHARS * 2)}…` : text; }
+  if (j && typeof j.result === 'string') { try { j = JSON.parse(j.result); } catch { /* not nested */ } }
+  if (!j || typeof j !== 'object' || !j.evidence_id) {
+    const s = JSON.stringify(shrink(j));
+    return s.length > DIGEST_CHARS * 2 ? `${s.slice(0, DIGEST_CHARS * 2)}…` : s;
+  }
+  const id = j.subject?.identity || {};
+  const digest = {
+    evidence_id: j.evidence_id, operation: j.operation,
+    subject: { name: j.subject?.name, format: id.format, architecture: id.architecture, sha256: id.sha256 },
+    findings: shrink(j.normalized_result),
+    limitations: (j.limitations || j.normalized_result?.limitations || []).slice(0, 3).map(l => typeof l === 'string' ? l.slice(0, 160) : shrink(l, 2)),
+    note: 'Digest of a REA evidence record; cite evidence_id. Ask with detail options for more of one part.',
+  };
+  let s = JSON.stringify(digest);
+  if (s.length > DIGEST_CHARS) { digest.findings = shrink(j.normalized_result, 1); s = JSON.stringify(digest); }
+  return s.length > DIGEST_CHARS * 2 ? `${s.slice(0, DIGEST_CHARS * 2)}…` : s;
+}
+
 const textOf = r => (r?.content || []).map(c => c.type === 'text' ? c.text : JSON.stringify(c).slice(0, 2000)).join('\n');
 
 /** Fleet tools for every REA tool. `client` defaults to a real REA child process. */
@@ -176,7 +219,7 @@ export function reaFleetTools(mcpTools, { client, roots } = {}) {
         const r = await client.call(t.name, args);
         const text = textOf(r);
         if (r?.isError) return { error: text.slice(0, 2000) || 'REA tool error' };
-        return text.length > MAX_RESULT ? `${text.slice(0, MAX_RESULT)}\n…[truncated; ask for a narrower part]` : text;
+        return digestEvidence(text);
       },
     };
   });
