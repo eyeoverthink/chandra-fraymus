@@ -377,7 +377,7 @@ async function runChainTopology(members, task, input, { timeout, userId = 'local
   for (const member of sorted) {
     const prompt = `${member.prompt_override || ''}\n\nTeam task: ${task}\n\nPrior output from chain:\n${lastOutput || '(you are first in the chain)'}`;
     try {
-      const result = await runAgentAndWait(userId, member.agent_id, prompt, null, timeout);
+      const result = await runAgentAndWait(userId, member.agent_id, prompt, null, timeout, { fanout: true });
       lastOutput = result?.lastReply || (typeof result === 'string' ? result : JSON.stringify(result));
       contributions.push({ agent_id: member.agent_id, role: member.role, output: lastOutput.slice(0, 4000) });
     } catch (e) {
@@ -395,7 +395,7 @@ async function runMeshTopology(members, task, input, { timeout, userId = 'local'
   const independent = await Promise.allSettled(
     members.filter(m => m.role !== 'synthesizer').map(async member => {
       const prompt = `${member.prompt_override || ''}\n\nTeam task: ${task}`;
-      const result = await runAgentAndWait(userId, member.agent_id, prompt, null, timeout);
+      const result = await runAgentAndWait(userId, member.agent_id, prompt, null, timeout, { fanout: true });
       const output = result?.lastReply || (typeof result === 'string' ? result : JSON.stringify(result));
       return { agent_id: member.agent_id, role: member.role, output: output.slice(0, 3000) };
     })
@@ -412,7 +412,7 @@ async function runMeshTopology(members, task, input, { timeout, userId = 'local'
   const synthPrompt = `${synthesizer.prompt_override || ''}\n\nYou are synthesizing outputs from your team on: ${task}\n\nTeam contributions:\n${meshSummary}\n\nProvide a unified synthesis that combines the best insights from all contributions.`;
 
   try {
-    const result = await runAgentAndWait(userId, synthesizer.agent_id, synthPrompt, null, timeout);
+    const result = await runAgentAndWait(userId, synthesizer.agent_id, synthPrompt, null, timeout, { fanout: true });
     const synthesis = result?.lastReply || (typeof result === 'string' ? result : JSON.stringify(result));
     contributions.push({ agent_id: synthesizer.agent_id, role: 'synthesizer', output: synthesis.slice(0, 4000) });
     return { contributions, synthesis, quality: estimateQuality(contributions) };
@@ -431,7 +431,7 @@ async function runHubSpokeTopology(members, task, input, { timeout, userId = 'lo
 
   let subtasks = [];
   try {
-    const result = await runAgentAndWait(userId, lead.agent_id, decomposePrompt, null, timeout);
+    const result = await runAgentAndWait(userId, lead.agent_id, decomposePrompt, null, timeout, { fanout: true });
     const output = result?.lastReply || (typeof result === 'string' ? result : JSON.stringify(result));
     contributions.push({ agent_id: lead.agent_id, role: 'lead', output: `[decomposition] ${output.slice(0, 2000)}` });
     const parsed = parseJSON(output);
@@ -446,7 +446,7 @@ async function runHubSpokeTopology(members, task, input, { timeout, userId = 'lo
     spokes.map(async (spoke, i) => {
       const sub = subtasks.find(st => st.agent_id === spoke.agent_id)?.subtask || subtasks[i]?.subtask || task;
       const prompt = `${spoke.prompt_override || ''}\n\nYour lead assigned you this sub-task: ${sub}\n\nFull team task context: ${task}`;
-      const result = await runAgentAndWait(userId, spoke.agent_id, prompt, null, timeout);
+      const result = await runAgentAndWait(userId, spoke.agent_id, prompt, null, timeout, { fanout: true });
       const output = result?.lastReply || (typeof result === 'string' ? result : JSON.stringify(result));
       return { agent_id: spoke.agent_id, role: spoke.role, output: output.slice(0, 3000) };
     })
@@ -461,7 +461,7 @@ async function runHubSpokeTopology(members, task, input, { timeout, userId = 'lo
   const spokeOutputs = contributions.filter(c => c.role !== 'lead').map(c => `[${c.agent_id}]: ${c.output}`).join('\n\n');
   const synthPrompt = `${lead.prompt_override || ''}\n\nYour team has completed their sub-tasks. Synthesize into a final output:\n\nTask: ${task}\n\nTeam outputs:\n${spokeOutputs}`;
   try {
-    const result = await runAgentAndWait(userId, lead.agent_id, synthPrompt, null, timeout);
+    const result = await runAgentAndWait(userId, lead.agent_id, synthPrompt, null, timeout, { fanout: true });
     const synthesis = result?.lastReply || (typeof result === 'string' ? result : JSON.stringify(result));
     return { contributions, synthesis, quality: estimateQuality(contributions) };
   } catch (e) {
@@ -485,7 +485,7 @@ async function runPipelineTopology(members, task, input, { timeout, userId = 'lo
     const results = await Promise.allSettled(
       stageMembers.map(async member => {
         const prompt = `${member.prompt_override || ''}\n\nStage ${stageNum} of pipeline.\nTeam task: ${task}\n\nInput from previous stage:\n${stageInput || '(first stage)'}`;
-        const result = await runAgentAndWait(userId, member.agent_id, prompt, null, timeout);
+        const result = await runAgentAndWait(userId, member.agent_id, prompt, null, timeout, { fanout: true });
         const output = result?.lastReply || (typeof result === 'string' ? result : JSON.stringify(result));
         return { agent_id: member.agent_id, role: member.role, stage: stageNum, output: output.slice(0, 3000) };
       })

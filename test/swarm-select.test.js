@@ -46,3 +46,18 @@ test('by meaning: a stand-in embedding ties "filming" to a video maker that shar
   const fallback = await selectAgentsByMeaning('qwzx plorb', 1, { agents: [...pool, { id: 'fraymus_prime', name: 'Fraymus Prime' }], embed: null, retired: () => false });
   assert.equal(fallback[0].id, 'fraymus_prime');
 });
+
+test('strategy turns the names its analysis uses into agent ids', async () => {
+  const { resolveAgentId } = await import('../server/intelligence/strategy.js');
+  const ag = [{ id: 'cantor', name: 'Cantor' }, { id: 'video_director', name: 'Video Director' }, { id: 'fraymus_prime', name: 'Fraymus Prime' }];
+  assert.equal(resolveAgentId('Cantor', ag), 'cantor');
+  assert.equal(resolveAgentId('Video Director', ag), 'video_director');
+  assert.equal(resolveAgentId('fraymus-prime', ag), 'fraymus_prime');
+  assert.equal(resolveAgentId('Nobody', ag), 'fraymus_prime');
+});
+
+test('fan-out tools are the ones that start groups of agents', async () => {
+  const { FANOUT_TOOLS } = await import('../server/fleet/runtime.js');
+  for (const t of ['swarm_initiate', 'cipher_run', 'arena_challenge', 'strategy_execute', 'delegate_to_agent']) assert.ok(FANOUT_TOOLS.has(t), t);
+  assert.ok(!FANOUT_TOOLS.has('swarm_status'), 'reading a swarm is not starting one');
+});

@@ -107,7 +107,7 @@ export async function analyzeTask(task, context = '') {
       complexity: 'medium',
       domain: 'general',
       recommended_path: 'single_agent',
-      recommended_agents: ['fraymus-prime'],
+      recommended_agents: ['fraymus_prime'],
       reasoning: 'Analysis parsing failed, defaulting to single agent execution.',
       confidence: 0.3,
       parameters: { agentCount: 1, timeoutMs: 60000 },
@@ -200,15 +200,25 @@ export async function executeStrategy({ task, context = '', autoExecute = false 
   };
 }
 
+/** An agent named by the analysis, as an id: the id itself, or the agent whose name matches; otherwise fraymus_prime. */
+export function resolveAgentId(named, agents) {
+  const want = String(named || '').trim().toLowerCase();
+  if (!want) return 'fraymus_prime';
+  const norm = t => String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  const hit = agents.find(a => String(a.id).toLowerCase() === want) || agents.find(a => norm(a.name) === norm(want) || norm(a.id) === norm(want));
+  return hit?.id || 'fraymus_prime';
+}
+
 async function dispatchExecution(task, context, analysis) {
   const path = analysis.recommended_path;
 
   if (path === 'single_agent') {
-    const agentId = analysis.recommended_agents?.[0] || 'fraymus-prime';
     try {
-      const { runAgentAndWait } = await import('../fleet/runtime.js');
-      const result = await runAgentAndWait('system', agentId, task, null, analysis.parameters?.timeoutMs || 60000);
-      return { type: 'single_agent', agentId, runId: result.runId, reply: result.lastReply, quality: result.status === 'completed' ? 0.7 : 0.3 };
+      const { runAgentAndWait, listAgents } = await import('../fleet/runtime.js');
+      // the analysis names agents the way people do ("Cantor", "Video Director"); runs need ids (cantor, video_director)
+      const agentId = resolveAgentId(analysis.recommended_agents?.[0], listAgents('local'));
+      const result = await runAgentAndWait('system', agentId, task, null, analysis.parameters?.timeoutMs || 60000, { fanout: true });
+      return { type: 'single_agent', agentId, runId: result.runId, reply: result.lastReply, quality: result.status === 'done' ? 0.7 : 0.3 };
     } catch (e) { return { type: 'single_agent', error: e.message }; }
   }
 
@@ -258,7 +268,7 @@ async function dispatchExecution(task, context, analysis) {
   // Fallback: single agent
   try {
     const { runAgentAndWait } = await import('../fleet/runtime.js');
-    const result = await runAgentAndWait('system', 'fraymus-prime', task, null, 60000);
+    const result = await runAgentAndWait('system', 'fraymus_prime', task, null, 60000, { fanout: true });
     return { type: 'fallback', reply: result.lastReply, quality: 0.5 };
   } catch (e) { return { type: 'fallback', error: e.message }; }
 }

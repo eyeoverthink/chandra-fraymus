@@ -38,6 +38,12 @@ const MAX_DEPTH = 2;
 const MAX_DELEGATIONS_PER_ROOT = Math.max(1, parseInt(process.env.FLEET_MAX_DELEGATIONS, 10) || 4);
 const delegationRoot = new Map();          // delegated runId → top-level runId
 const delegationsByRoot = new Map();       // top-level runId → { count, tasks: Set('agent|task') }
+// A run that is one voice of a fan-out (a swarm, cipher, arena or strategy agent) answers its part; it may not start
+// another fan-out. Measured 2026-12-05: all three agents of a swarm called swarm_initiate on the same task (3 × 3),
+// stopped only by the swarm's timeout.
+export const FANOUT_TOOLS = new Set(['swarm_initiate', 'cipher_run', 'cipher_nest', 'arena_challenge', 'strategy_execute', 'chain.run', 'chain_run', 'delegate_to_agent']);
+const fanoutRuns = new Set();
+export const isFanoutRun = runId => fanoutRuns.has(runId);
 const now = () => Date.now();
 
 let manifests = null;
@@ -550,6 +556,13 @@ async function executeTool(toolName, args, ctx) {
     if (writ.writ?.id) consumeWrit(writ.writ.id);
   }
 
+  if (FANOUT_TOOLS.has(toolName) && fanoutRuns.has(ctx.runId)) {
+    const sealed = sealRefusal(toolName, `this run is one voice of a group of agents (a swarm, cipher, arena or strategy run): it may not start another group. Answer the task yourself, in plain words.`);
+    persistEvidence(ctx.runId, ctx.step || 0, sealed);
+    noteToolCall(ctx.runId, { tool: toolName, args, refused: 'fan-out inside a fan-out', agentId: ctx.agent?.id });
+    return sealed;
+  }
+
   // Budget reserve check — past 85%, only output tools allowed
   if (ctx.inReserve && tool.group !== 'output' && tool.risk !== 'approval') {
     const sealed = sealRefusal(toolName, 'REPORT RESERVE (harness): reads refuse past reserve — produce output or finish');
@@ -1017,8 +1030,9 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
   return lastMsg?.content || `[${agentId} finished without writing an answer]`;
 }
 
-export async function runAgentAndWait(userId, agentId, message, threadId, timeoutMs = 120_000) {
+export async function runAgentAndWait(userId, agentId, message, threadId, timeoutMs = 120_000, opts = {}) {
   const { runId, threadId: tid } = startRun(userId, agentId, message, threadId);
+  if (opts.fanout) { fanoutRuns.add(runId); while (fanoutRuns.size > 2000) fanoutRuns.delete(fanoutRuns.values().next().value); }
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {

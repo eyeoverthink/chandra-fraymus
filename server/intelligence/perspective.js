@@ -653,7 +653,7 @@ export async function arenaChallenge({ task, context = '', agentCount = 3, timeo
   // Run all contestants in parallel
   const promises = assignments.map(({ agent, perspective }) => {
     const framedTask = `[Arena challenge — ${PERSPECTIVES[perspective]?.label || perspective} perspective]\n${PERSPECTIVES[perspective]?.approach || ''}\n\nTask: ${task}${context ? `\nContext: ${context}` : ''}`;
-    return runAgentAndWait('local', agent.id, framedTask, undefined, timeoutMs)
+    return runAgentAndWait('local', agent.id, framedTask, undefined, timeoutMs, { fanout: true })
       .then(result => ({ agentId: agent.id, perspective, output: result.lastReply || '[no output]', status: result.status, durationMs: now() - t0 }))
       .catch(e => ({ agentId: agent.id, perspective, output: `[error: ${e.message}]`, status: 'error', durationMs: now() - t0 }));
   });

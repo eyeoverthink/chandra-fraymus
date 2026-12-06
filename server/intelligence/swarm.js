@@ -187,7 +187,7 @@ export async function initiateSwarm({ task, context = '', agentCount = 3, perspe
     const perspective = perspectives[i];
     const framedTask = `[Swarm task — ${perspective} perspective]\nApproach this from the ${perspective} perspective. ${getPerspectiveInstruction(perspective)}\n\nTask: ${task}${context ? `\n\nContext: ${context}` : ''}`;
 
-    return runAgentAndWait('local', agent.id, framedTask, undefined, timeoutMs)
+    return runAgentAndWait('local', agent.id, framedTask, undefined, timeoutMs, { fanout: true })
       .then(result => ({ agentId: agent.id, runId: result.runId, perspective, output: result.lastReply || '[no output]', status: result.status, durationMs: now() - t0 }))
       .catch(e => ({ agentId: agent.id, perspective, output: `[error: ${e.message}]`, status: 'error', durationMs: now() - t0 }));
   });
