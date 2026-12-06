@@ -48,7 +48,7 @@ export function installCastRoutes(app, deps = {}) {
     res.json({ applied: results });
   }));
   app.post('/api/cast/naming', route(async (req, res) => {
-    const r = naming({ chat: deps.chat, isRealPerson: deps.isRealPerson, agents: deps.agents });
+    const r = naming({ chat: deps.chat, isRealPerson: deps.isRealPerson, agents: deps.agents, redraft: req.body?.redraft === true });
     res.status(202).json({ jobId: r.jobId, already: !!r.already });
   }));
   app.get('/api/cast/naming/:jobId', route(async (req, res) => {

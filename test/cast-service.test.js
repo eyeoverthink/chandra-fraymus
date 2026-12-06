@@ -133,8 +133,9 @@ test('two proposed items edited to the same new name in ONE request: exactly one
 
 test('the shared takenNames set: the same name proposed for two agents is never kept twice', async () => {
   const mk = [{ id: 'ag-s1', name: 'S1', role: 'r', description: 'x' }, { id: 'ag-s2', name: 'S2', role: 'r', description: 'y' }];
-  // always proposes "Zed Moon" until told the name is taken, then "Zane Moon"
-  const stubborn = async msgs => JSON.stringify(draft(/taken/.test(msgs.map(m => m.content).join(' ')) ? 'Zane Moon' : 'Zed Moon'));
+  // always proposes "Zed Moon" until told the name is taken or too close, then "Ula Brandt" (a surname shared with
+  // anyone in the cast is refused since 2026-12-06, so the retry must change both parts)
+  const stubborn = async msgs => JSON.stringify(draft(/taken|too close/.test(msgs.map(m => m.content).join(' ')) ? 'Ula Brandt' : 'Zed Moon'));
   await startNaming({ chat: stubborn, isRealPerson: no, agents: mk }).done;
   const names = ['ag-s1', 'ag-s2'].map(a => listEntities().find(e => e.agentId === a).components.identity?.name).filter(Boolean);
   assert.equal(names.length, 2);

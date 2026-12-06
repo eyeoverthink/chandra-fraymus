@@ -50,10 +50,10 @@ test('a throwing isRealPerson does not throw out of the check', async () => {
 
 const facts = { id: 'ariadne', name: 'Ariadne', role: 'guide', description: 'threads', handWritten: true, topTools: [{ name: 'web.search', count: 3 }], runs: { total: 3, done: 2, error: 1 }, qualityMean: 0.5, memoryThemes: ['insight'] };
 
-test('draftSelf fails twice without throwing', async () => {
+test('draftSelf fails on every try without throwing', async () => {
   let calls = 0;
   const r = await draftSelf('ariadne', { facts, takenNames: [], isRealPerson: no, chat: async () => { calls++; throw new Error('model down'); } });
-  assert.equal(r.ok, false); assert.equal(calls, 2); assert.equal(r.attempts, 2); assert.ok(r.problems.length);
+  assert.equal(r.ok, false); assert.equal(calls, 3); assert.equal(r.attempts, 3); assert.ok(r.problems.length);
 });
 test('draftSelf succeeds on the second attempt when feedback fixes it', async () => {
   const seen = [];
@@ -112,13 +112,13 @@ test('malformed replies fail with a reason and never throw', async () => {
   for (const reply of ['sorry, I cannot', '[1,2,3]', '{"look":{}}', JSON.stringify({ identity: {}, look: {}, grounded_in: [] })]) {
     let calls = 0;
     const r = await draftSelf('ariadne', { facts, takenNames: new Set(), isRealPerson: no, chat: async () => { calls++; return reply; } });
-    assert.equal(r.ok, false, reply); assert.equal(calls, 2); assert.equal(r.attempts, 2);
+    assert.equal(r.ok, false, reply); assert.equal(calls, 3); assert.equal(r.attempts, 3);
     assert.ok(r.problems.length > 0 && r.problems.every(p => typeof p === 'string' && p), reply);
   }
 });
-test('parsed but invalid twice (not only thrown errors) returns the problems', async () => {
+test('parsed but invalid on every try (not only thrown errors) returns the problems', async () => {
   const r = await draftSelf('ariadne', { facts, takenNames: new Set(['Mara Quinn']), isRealPerson: no, chat: async () => JSON.stringify(good()) });
-  assert.equal(r.ok, false); assert.equal(r.attempts, 2); assert.ok(r.problems.some(p => /is taken/.test(p)));
+  assert.equal(r.ok, false); assert.equal(r.attempts, 3); assert.ok(r.problems.some(p => /is taken/.test(p)));
 });
 test('hyphenated person names pass', async () => {
   for (const n of ['Mary-Jane', 'Jean-Luc Moreau']) {

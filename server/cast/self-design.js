@@ -6,7 +6,7 @@ import { QUESTIONS, describeCast } from '../media/series.js';
 import { chatOllama } from '../commerce/shared.js';
 import { kiwixHttpSource, kiwixHttpConfig } from '../media/kiwix-http.js';
 
-const MAX_ATTEMPTS = 2;
+const MAX_ATTEMPTS = 3;
 const HISTORY_MAX_WORDS = 120;
 const BRANDS = ['nike', 'adidas', 'gucci', 'prada', "levi's", 'levis', 'north face', 'patagonia', 'chanel', 'rolex', 'ray-ban', 'ray ban',
   'reebok', 'under armour', 'lululemon', 'h&m', 'burberry', 'louis vuitton', 'versace', 'carhartt', 'uniqlo', 'timberland',
@@ -17,6 +17,36 @@ const PROFESSION_RE = /(singer|actor|actress|scientist|politician|musician|footb
 
 const words = s => String(s ?? '').trim().split(/\s+/).filter(Boolean);
 const norm = s => String(s ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+const letters = s => String(s ?? '').toLowerCase().normalize('NFKD').replace(/[^a-z]/g, '');
+function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+// A one-letter variation that keeps the start (Venn/Ven, Elyra/Elira, Voss/Vos). Different starts are different names
+// (Lira/Mira), and names of three letters or fewer count only when equal (Kai/Kat).
+const alike = (a, b) => a === b || (Math.max(a.length, b.length) >= 4 && a.slice(0, 2) === b.slice(0, 2) && editDistance(a, b) <= 1);
+
+/**
+ * Why `name` is too close to a name already in the cast, or null. Measured on the first live run (66 drafts): the model
+ * reached for the same few names (nine Voss, eight Venn, three Mira Solen), so each first name and each surname may be used
+ * once in the whole cast, and a one-letter variation (Venn/Ven, Elyra/Elira) counts as the same.
+ */
+export function nameClash(name, taken = []) {
+  const raw = words(name), parts = raw.map(letters).filter(Boolean);
+  if (!parts.length) return null;
+  const first = parts[0], last = parts.length > 1 ? parts[parts.length - 1] : null;
+  for (const t of taken) {
+    const tp = words(t).map(letters).filter(Boolean);
+    if (!tp.length) continue;
+    if (tp.join(' ') === parts.join(' ')) return `the name "${name}" is taken: choose another`;
+    if (alike(first, tp[0])) return `the first name "${raw[0]}" is too close to "${t}", already in the cast: choose a different first name`;
+    const tl = tp.length > 1 ? tp[tp.length - 1] : null;
+    if (last && tl && alike(last, tl)) return `the surname "${raw[raw.length - 1]}" is too close to "${t}", already in the cast: choose a different surname`;
+  }
+  return null;
+}
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** Brand names found in any of the strings (whole words, case-insensitive). */
@@ -42,13 +72,15 @@ export async function isRealPerson(name, { source } = {}) {
 }
 
 /** Messages for one self-design call. `feedback` = problems from the last attempt. */
-export function selfDesignMessages(facts, feedback = []) {
+export function selfDesignMessages(facts, feedback = [], taken = []) {
   const keys = QUESTIONS.character.map(q => `"${q.key}" (${q.ask})`).join(', ');
   const system = [
     `You are ${facts.name}, an agent in the Chandra fleet. Your role: ${facts.role || 'unspecified'}. ${facts.description || ''}`.trim(),
     'You are designing yourself as a fictional person who will represent you in films and worlds. Ground every choice in your facts:',
     'the profession and skills come from what you actually do. Cite the facts you used in "grounded_in".',
     'Invent a new human name that is not a real person and not an agent id. Clothing must be generic: no brand names.',
+    'The cast is many different people: take your name from any culture or language, and choose an age anywhere from 20 to 70 that fits your history.',
+    ...(taken.length ? [`Names already in the cast. Your first name and your surname must each differ from every one of these, and not be a one-letter variation of them: ${taken.slice(-120).join(', ')}.`] : []),
     'Answer with ONE JSON object only:',
     `{"identity":{"name","age","presentation","history" (at most ${HISTORY_MAX_WORDS} words),"profession","skills" (3 to 8),"temperament","interests" (list)},`,
     `"look":{${keys}},"grounded_in":[short quotes of your facts]}`,
@@ -75,7 +107,8 @@ export async function checkSelfDesign(draft, { takenNames = [], isRealPerson: re
 
   if (!name) problems.push('no name');
   else {
-    if (norm(takenNames.join('\n')) && takenNames.some(t => norm(t) === norm(name))) problems.push(`the name "${name}" is taken: choose another`);
+    const clash = nameClash(name, takenNames);
+    if (clash) problems.push(clash);
     // id-shaped only: hand-written agents (ariadne, helix...) already have person names and may keep them
     if (/_/.test(name) || /-v\d+$/i.test(name) || /^[a-z0-9]+(-[a-z0-9]+)+$/.test(name)) problems.push(`"${name}" looks like an agent id: a person's name, not an agent id`);
     let real = false;
@@ -129,7 +162,7 @@ export async function draftSelf(agentId, { chat = chatOllama, isRealPerson: real
     for (attempts = 1; attempts <= MAX_ATTEMPTS; attempts++) {
       let draft;
       try {
-        const reply = await chat(selfDesignMessages(f, problems), { format: 'json', priority: 'goal', label: 'cast:self-design' });
+        const reply = await chat(selfDesignMessages(f, problems, [...shared].filter(Boolean)), { format: 'json', priority: 'goal', label: 'cast:self-design' });
         draft = parseDraft(reply);
       } catch (e) {
         problems = [`the draft could not be read: ${e.message}`];
