@@ -1240,6 +1240,8 @@
       bind(solidG); gl.drawArrays(gl.TRIANGLES, 0, solidG.count);
       if (townG) { bind(townG); gl.drawArrays(gl.TRIANGLES, 0, townG.count); }
       if (figG) { bind(figG); gl.drawArrays(gl.TRIANGLES, 0, figG.count); }
+      var afc = animFigures(now);
+      if (afc) { gl.bindBuffer(gl.ARRAY_BUFFER, animBuf); gl.bufferData(gl.ARRAY_BUFFER, animArr.subarray(0, afc * 14), gl.DYNAMIC_DRAW); bind({ buf: animBuf }); gl.drawArrays(gl.TRIANGLES, 0, afc); }
       gl.depthMask(false); gl.depthFunc(gl.LEQUAL); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -6);
       bind(overG); gl.drawArrays(gl.TRIANGLES, 0, overG.count);
       gl.disable(gl.POLYGON_OFFSET_FILL); gl.depthMask(true); gl.depthFunc(gl.LESS);
@@ -1271,16 +1273,53 @@
     // base64 Float32 (9 numbers each, metres, feet at y 0) with one RGB colour per triangle; drawn flat-shaded, each
     // normal turned outward from the figure's middle (generated meshes keep no single winding).
     var figures = [], figG = null;
+    // characters that move (a rigged clip baked by the server: figures.js animatedPayload) are rebuilt every frame
+    var animFigs = [], animArr = new Float32Array(0), animBuf = gl.createBuffer();
     function b64(s, T) { var bin = atob(s), u = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new T(u.buffer); }
+    // the moving characters at time `now` (ms): blend the two nearest baked frames; a walker goes walkM metres along its
+    // facing and back at 1.2 m/s. Writes the triangles into animArr; returns the vertex count.
+    function animFigures(now) {
+      if (!animFigs.length) return 0;
+      var total = 0; animFigs.forEach(function (a) { total += a.ix.length; });
+      if (animArr.length < total * 14) animArr = new Float32Array(total * 14);
+      var o = 0, sec = now / 1000;
+      animFigs.forEach(function (a) {
+        var A = a.A, k = A.verts, F = A.frameCount, tt = sec * A.fps, i = Math.floor(tt) % F, j = (i + 1) % F, u = tt - Math.floor(tt), q = A.q;
+        var bx = a.x, bz = a.z, head = a.face;
+        if (a.walkM > 0) {
+          var L = a.walkM, sp = 1.2, per = 2 * L / sp, ph = sec % per, out = ph < L / sp, d = out ? ph * sp : 2 * L - ph * sp;
+          bx = a.x + Math.sin(a.face) * d; bz = a.z + Math.cos(a.face) * d; if (!out) head = a.face + Math.PI;
+        }
+        a.cx = bx; a.cz = bz;
+        var gy = G(bx, bz), c = Math.cos(head), s = Math.sin(head), fr = a.fr, I0 = i * k * 3, I1 = j * k * 3;
+        var P = function (v) { var b = v * 3, px = (fr[I0 + b] * (1 - u) + fr[I1 + b] * u) * q, py = (fr[I0 + b + 1] * (1 - u) + fr[I1 + b + 1] * u) * q, pz = (fr[I0 + b + 2] * (1 - u) + fr[I1 + b + 2] * u) * q; return [bx + px * c + pz * s, gy + py, bz - px * s + pz * c]; };
+        for (var t = 0; t < a.ix.length; t += 3) {
+          var p0 = P(a.ix[t]), p1 = P(a.ix[t + 1]), p2 = P(a.ix[t + 2]);
+          var ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2], vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+          var nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, nl = Math.hypot(nx, ny, nz) || 1;
+          var mx = (p0[0] + p1[0] + p2[0]) / 3 - bx, my = (p0[1] + p1[1] + p2[1]) / 3 - gy - a.h / 2, mz = (p0[2] + p1[2] + p2[2]) / 3 - bz;
+          if (nx * mx + ny * my + nz * mz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+          var r = a.cols[t] / 255, g = a.cols[t + 1] / 255, bl = a.cols[t + 2] / 255;
+          [p0, p1, p2].forEach(function (p) { animArr[o++] = p[0]; animArr[o++] = p[1]; animArr[o++] = p[2]; animArr[o++] = nx / nl; animArr[o++] = ny / nl; animArr[o++] = nz / nl; animArr[o++] = 0; animArr[o++] = 0; animArr[o++] = r; animArr[o++] = g; animArr[o++] = bl; animArr[o++] = 0; animArr[o++] = 0; animArr[o++] = 0; });
+        }
+      });
+      return o / 14;
+    }
     applyFigures = function (list) {
       list = Array.isArray(list) ? list : [];
-      var m = new Mesh(); figures = [];
+      var m = new Mesh(); figures = []; animFigs = [];
       list.forEach(function (f, n) {
-        var tris = b64(f.tris, Float32Array), cols = b64(f.cols, Uint8Array);
         // where: given in the city's metres, else beside the walk's start, a few metres ahead and spread sideways
         var fx = Math.sin(startPose.yaw), fz = -Math.cos(startPose.yaw), side = (n % 2 ? 1 : -1) * Math.ceil(n / 2) * 2.6;
         var x = f.at ? f.at[0] : startPose.x + fx * 7 - fz * side, z = f.at ? f.at[1] : startPose.z + fz * 7 + fx * side, gy = G(x, z);
         var face = f.yaw != null ? f.yaw : Math.atan2(startPose.x - x, startPose.z - z);   // turned toward the start
+        if (f.anim) {
+          animFigs.push({ x: x, z: z, face: face, h: f.height || 1.7, walkM: f.walkM || 0, A: f.anim, fr: b64(f.anim.frames, Int16Array), ix: b64(f.anim.indices, Uint32Array), cols: b64(f.anim.cols, Uint8Array) });
+          var ra = f.r || 0.5;
+          figures.push({ id: 'figure:' + (f.id || n), x: x - ra, z: z - ra, w: 2 * ra, d: 2 * ra, cx: x, cz: z, r: ra, h: f.height || 1.7, base: gy, label: f.name || 'A character', verb: 'meet', open: { type: 'text', text: f.about || f.name || '' }, type: 'figure', moving: f.anim.clip });
+          return;
+        }
+        var tris = b64(f.tris, Float32Array), cols = b64(f.cols, Uint8Array);
         var c = Math.cos(face), s = Math.sin(face), r = 0;
         for (var t = 0; t < tris.length; t += 9) {
           var P = [0, 1, 2].map(function (k) { var px = tris[t + k * 3], py = tris[t + k * 3 + 1], pz = tris[t + k * 3 + 2]; return [x + px * c + pz * s, gy + py, z - px * s + pz * c]; });
@@ -1296,7 +1335,8 @@
       });
       if (figG) gl.deleteBuffer(figG.buf);
       figG = m.v.length ? upload(m) : null;
-      state.figures = figures.map(function (q) { return { name: q.label, x: +q.cx.toFixed(1), z: +q.cz.toFixed(1), r: +q.r.toFixed(2) }; });
+      state.figures = figures.map(function (q) { return { name: q.label, x: +q.cx.toFixed(1), z: +q.cz.toFixed(1), r: +q.r.toFixed(2), moving: q.moving || null }; });
+      state.animFigures = animFigs.length;
       if (shadow) shadow.at = null;
     };
     state.figures = [];

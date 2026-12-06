@@ -13,6 +13,7 @@ import { parseGlb } from './looks/mesh3d.js';
 import { simplify, bounds } from './looks/model-prep.js';
 import { shelfFile } from './looks/convert.js';
 import { mediaMetaFor } from './media-meta.js';
+import { parseGlb as parseRigged, posed } from '../../client/src/fraymus/glb.js';
 import { blockers, freeSpot, citySpecFromPage, walkStart, defaultSpot, facing, COMPASS, angleDiff } from './placement.js';
 
 export const FIGURE_TRIANGLES = 20000, MAX_FIGURES = 12;
@@ -37,6 +38,58 @@ export function figurePayload(mesh, { height = 1.7, maxTriangles = FIGURE_TRIANG
   return { tris: Buffer.from(tris.buffer).toString('base64'), cols: Buffer.from(cols.buffer).toString('base64'), triangles: n, height, coloured: !!m.colors, r: +r.toFixed(2) };
 }
 
+/**
+ * Pure: a rigged model (.glb with a skin and clips) baked into a clip the city page can play without skinning: the
+ * clip is posed on the full model at `frames` moments, the model is slimmed by the same grid clustering as
+ * model-prep.simplify (each cell's vertices averaged, so the slim figure moves exactly as the full one), positions are
+ * metres (feet at 0 in the rest pose, centred) stored as 16-bit integers. → { anim, r, triangles } or { error }.
+ */
+export const ANIM_TRIANGLES = 8000, ANIM_FRAMES = 24;
+export function animatedPayload(buf, { clip = 'walk', height = 1.7, maxTriangles = ANIM_TRIANGLES, frames = ANIM_FRAMES } = {}) {
+  const v = parseRigged(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+  if (!v.skin) return { error: 'this model is not rigged: rig it first (looks.character_rig)' };
+  const C = v.skin.clips.find(c => c.name === clip);
+  if (!C) return { error: `this model has no "${clip}" clip (it has ${v.skin.clips.map(c => c.name).join(', ') || 'none'})` };
+  const P = v.positions, n = P.length / 3;
+  // the slimming grid: the cell size model-prep.simplify would choose, applied to vertices so every frame is averaged per cell
+  const { cells } = simplify({ positions: P, indices: v.indices }, maxTriangles);
+  const B = bounds(P), of = new Int32Array(n); let k = n;
+  if (cells) {
+    const step = Math.max(...B.size) / cells, key = new Map();
+    for (let i = 0; i < n; i++) {
+      const kk = `${Math.floor((P[i * 3] - B.min[0]) / step)},${Math.floor((P[i * 3 + 1] - B.min[1]) / step)},${Math.floor((P[i * 3 + 2] - B.min[2]) / step)}`;
+      let id = key.get(kk); if (id === undefined) { id = key.size; key.set(kk, id); } of[i] = id;
+    }
+    k = key.size;
+  } else for (let i = 0; i < n; i++) of[i] = i;
+  const count = new Uint32Array(k); for (let i = 0; i < n; i++) count[of[i]]++;
+  const seen = new Set(), idx = [];
+  for (let t = 0; t < v.indices.length; t += 3) {
+    const a = of[v.indices[t]], b = of[v.indices[t + 1]], c = of[v.indices[t + 2]];
+    if (a === b || b === c || a === c) continue;
+    const key = [a, b, c].sort((x, y) => x - y).join(','); if (seen.has(key)) continue; seen.add(key); idx.push(a, b, c);
+  }
+  // metres: from the rest pose, feet at 0, centred on x/z, `height` tall
+  const sc = height / Math.max(1e-6, B.size[1]), cx = (B.min[0] + B.max[0]) / 2, cz = (B.min[2] + B.max[2]) / 2;
+  const out = new Float32Array(P.length), frame = new Float32Array(k * 3), all = new Float32Array(frames * k * 3);
+  for (let f = 0; f < frames; f++) {
+    posed(v, C, (f / frames) * C.duration, out);
+    frame.fill(0);
+    for (let i = 0; i < n; i++) { const c = of[i]; frame[c * 3] += out[i * 3]; frame[c * 3 + 1] += out[i * 3 + 1]; frame[c * 3 + 2] += out[i * 3 + 2]; }
+    for (let c = 0; c < k; c++) { const m = count[c] || 1, o = (f * k + c) * 3; all[o] = (frame[c * 3] / m - cx) * sc; all[o + 1] = (frame[c * 3 + 1] / m - B.min[1]) * sc; all[o + 2] = (frame[c * 3 + 2] / m - cz) * sc; }
+  }
+  let maxAbs = 1e-6; for (const x of all) maxAbs = Math.max(maxAbs, Math.abs(x));
+  const q = maxAbs / 32767, ints = Int16Array.from(all, x => Math.round(x / q));
+  // one colour a triangle, from the model's vertex colours (or a plain clay)
+  const col = new Float32Array(k * 3);
+  if (v.colors) { for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) col[of[i] * 3 + c] += v.colors[i * 3 + c]; for (let c = 0; c < k; c++) for (let d = 0; d < 3; d++) col[c * 3 + d] /= count[c] || 1; }
+  const tc = new Uint8Array(idx.length);
+  for (let t = 0; t < idx.length; t += 3) for (let d = 0; d < 3; d++) tc[t + d] = v.colors ? Math.round(255 * (col[idx[t] * 3 + d] + col[idx[t + 1] * 3 + d] + col[idx[t + 2] * 3 + d]) / 3) : [196, 182, 164][d];
+  let r = 0; for (let c = 0; c < k; c++) r = Math.max(r, Math.hypot(all[c * 3], all[c * 3 + 2]));
+  const b64 = a => Buffer.from(a.buffer, a.byteOffset, a.byteLength).toString('base64');
+  return { anim: { clip, fps: +(frames / C.duration).toFixed(3), frameCount: frames, verts: k, q, frames: b64(ints), indices: b64(Uint32Array.from(idx)), cols: b64(tc) }, r: +r.toFixed(2), triangles: idx.length / 3, coloured: !!v.colors };
+}
+
 /** Pure: index.html with the city kit's inline block replaced by `kit` (the block that defines window.ChandraCity). */
 export function withCurrentKit(html, kit) {
   const mark = html.indexOf('window.ChandraCity = {');
@@ -47,7 +100,7 @@ export function withCurrentKit(html, kit) {
 }
 
 /** Place (or replace) a character from the shelf in a city page. */
-export function placeCharacter({ site, model, name = null, about = null, height = 1.7, at = null }) {
+export function placeCharacter({ site, model, name = null, about = null, height = 1.7, at = null, clip = null, walkM = 6 }) {
   const slug = SLUG_OF(site);
   if (!SLUG.test(slug)) throw Object.assign(new Error('give the city page (its /sites/<name> address)'), { status: 400 });
   const dir = join(SITES_DIR, slug), page = join(dir, 'index.html');
@@ -58,9 +111,13 @@ export function placeCharacter({ site, model, name = null, about = null, height 
   if (!/\.glb$/i.test(path)) throw Object.assign(new Error('give a 3-D model (.glb) from the shelf'), { status: 400 });
   const h = Math.max(0.3, Math.min(30, Number(height) || 1.7));
   const meta = mediaMetaFor([basename(path)]).get(basename(path));
-  const payload = figurePayload(parseGlb(readFileSync(path)), { height: h });
+  // a clip (walk, wave, idle) needs a rigged model and is baked for the page; without one the figure stands still
+  const wantClip = clip ? String(clip).toLowerCase() : null;
+  const payload = wantClip ? animatedPayload(readFileSync(path), { clip: wantClip, height: h }) : figurePayload(parseGlb(readFileSync(path)), { height: h });
+  if (payload.error) throw Object.assign(new Error(payload.error), { status: 422 });
   const fig = { id: basename(path).replace(/\.glb$/i, ''), name: String(name || meta?.prompt || 'A character').slice(0, 80), about: String(about || meta?.prompt || '').slice(0, 600), height: h,
-    r: payload.r, ...(Array.isArray(at) && at.length === 2 && at.every(Number.isFinite) ? { at } : {}), tris: payload.tris, cols: payload.cols };
+    r: payload.r, ...(Array.isArray(at) && at.length === 2 && at.every(Number.isFinite) ? { at } : {}),
+    ...(payload.anim ? { anim: payload.anim, ...(wantClip === 'walk' ? { walkM: Math.max(0, Math.min(30, Number(walkM) || 6)) } : {}) } : { tris: payload.tris, cols: payload.cols }) };
   const city = cityOf(html);
   let list = readFigures(dir);
   list = list.filter(f => f.id !== fig.id);
@@ -203,7 +260,7 @@ export function editCity({ site, op = 'list', name, east, north, to, degrees, fa
 export function createFigureTools() {
   return [{ name: 'world.place_character', group: 'world', risk: 'safe', ownsReply: true,
     description: 'Put a 3-D character (a .glb model from the shelf, best after looks.model_prep) into a walkable city page, so you meet it when you walk there: it stands on the ground near where the walk starts (or at given city coordinates in metres), casts a shadow, blocks your way, and Enter shows its name and description. Up to 12 characters a city.',
-    parameters: { type: 'object', properties: { site: { type: 'string', maxLength: 120, description: 'The city page, e.g. /sites/union-square-ab12cd' }, model: { type: 'string', maxLength: 160, description: 'Shelf file name of the .glb' }, name: { type: 'string', maxLength: 80 }, about: { type: 'string', maxLength: 600 }, height: { type: 'number', minimum: 0.3, maximum: 30, description: 'How tall it stands, in metres (default 1.7)' } }, required: ['site', 'model'], additionalProperties: false },
+    parameters: { type: 'object', properties: { site: { type: 'string', maxLength: 120, description: 'The city page, e.g. /sites/union-square-ab12cd' }, model: { type: 'string', maxLength: 160, description: 'Shelf file name of the .glb' }, name: { type: 'string', maxLength: 80 }, about: { type: 'string', maxLength: 600 }, height: { type: 'number', minimum: 0.3, maximum: 30, description: 'How tall it stands, in metres (default 1.7)' }, clip: { type: 'string', enum: ['walk', 'wave', 'idle'], description: 'Make it move with one of its animations (the model must be rigged: looks.character_rig)' }, walkM: { type: 'number', minimum: 0, maximum: 30, description: 'For walk: how far it walks before turning back, in metres (default 6)' } }, required: ['site', 'model'], additionalProperties: false },
     execute: async ({ args }) => { const r = placeCharacter(args); return { ...r, replyToUser: `${r.figure} now stands in ${r.site} (${r.triangles.toLocaleString()} triangles, ${r.height} m tall${r.coloured ? '' : ', uncoloured — run looks.model_prep for colour'}). ${r.movedM ? `The spot asked for was blocked, so it stands ${r.movedM} m away. ` : ''}Walk there; Enter near it shows its card.` }; } },
   { name: 'world.edit', group: 'world', risk: 'safe',
     description: 'Edit the characters standing in a walkable city page: list them (op list), move one by metres east/north or to city coordinates (op move), turn it by degrees clockwise or to face north/east/south/west (op turn), or remove it (op remove). Every edit is checked before it is saved: only that character changes, it lands exactly where it was sent, and it does not stand in a building, on water or in another character — otherwise nothing is saved and the reason (and the nearest free spot) is returned. Put characters in with world.place_character.',
