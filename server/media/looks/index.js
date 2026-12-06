@@ -15,6 +15,7 @@ import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { DATA_DIR, PORT } from '../../config.js';
 import { figureBox } from '../take-render.js';
+import { refreshCityKit } from '../figures.js';
 import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, CAMERA_MOVE_NAMES, shelfFile, saveUpload, coverPng, measureMotion, shelveClip, MOTION_MIN, containPng, turntableVideo,
   probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm, followScore, greyFrames, FOLLOW, run as runCmd, planPieces, overlapDrift, crossfadeJoin } from './convert.js';
 import { parseGlb, normalize, renderMesh, pictureSampler, coverage, buildGlb } from './mesh3d.js';
@@ -645,6 +646,7 @@ async function castSceneReference({ job, outDir, t, from, w, h, worker, control,
   const slug = String(site || takeJson.site || '').replace(/^\/?sites\//, '').replace(/\/.*$/, '');
   if (!slug) return bare('the take does not say which page it was filmed in (pass site)');
   job.stage = 'finding where the character stands';
+  try { refreshCityKit(slug); } catch (e) { console.error('[looks] city kit refresh:', e.message); }
   let fb; try { fb = await figureBox({ url: `http://127.0.0.1:${PORT}/sites/${slug}/`, take: takeJson, t: from, aspect: takeJson.aspect || '16:9' }); } catch (e) { return bare(`could not open the page (${clip(e.message, 120)})`); }
   if (!fb.box) return bare('no character in view at the first moment of the take');
   // the first second of the shot, with no reference

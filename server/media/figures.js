@@ -140,6 +140,17 @@ export function placeCharacter({ site, model, name = null, about = null, height 
     placement: spot.moved ? `the spot asked for was blocked (${blockers(asked.x, asked.z, fig.r, contextFor(city, placed)).map(b => b.what).join(', ')}); it stands ${spot.moved} m away` : 'stands where asked, clear of buildings, water and other characters' };
 }
 
+/** Bring a city page's inlined kit up to date (a page carries the kit it was built with). Returns true when it changed. */
+export function refreshCityKit(site) {
+  const slug = SLUG_OF(site);
+  const page = join(SITES_DIR, slug, 'index.html');
+  if (!slug || !existsSync(page)) return false;
+  const fresh = withCurrentKit(readFileSync(page, 'utf8'), readFileSync(CITY_KIT, 'utf8'));
+  if (!fresh) return false;
+  writeFileSync(page, fresh);
+  return true;
+}
+
 // ── the city and its characters, read and written
 
 const SLUG_OF = site => String(site || '').replace(/^\/?sites\//, '').replace(/\/.*$/, '');
