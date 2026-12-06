@@ -22,6 +22,7 @@ import { buildEvidence, triage, fingerprint, dreamMessages, checkLesson, already
 import { startSelfModification, stopSelfModification, getSelfModificationStatus, selfModificationCycle, maybeBuildFromBacklog, checkOuroborosAllowed } from '../intelligence/self-modification.js';
 import { startResearchScout, stopResearchScout, getResearchStatus, runResearchDemos } from '../intelligence/research-scout.js';
 import { startDreamBridge, stopDreamBridge, dreamBridgeStatus } from '../intelligence/dream-bridge.js';
+import { startCastBuilder, stopCastBuilder } from '../cast/build.js';
 import { startWorkflowTrials, stopWorkflowTrials, trialStats } from '../workflow/trials.js';
 import { startSkillForge, stopSkillForge, getSkillForgeStatus, skillForgeCycle } from '../intelligence/skill-forge.js';
 import { startGeneralIntelligence, stopGeneralIntelligence, getGeneralIntelligenceStatus, generalIntelligenceCycle } from '../intelligence/general-intelligence.js';
@@ -834,6 +835,14 @@ export function startDaemon({ cycleMs = DEFAULT_CYCLE_MS } = {}) {
     console.error('dream bridge start error:', e.message);
   }
 
+  // the Cast, phase 2: named people built one at a time (look, voice, body, introduction), a few a night
+  try {
+    const cb = startCastBuilder();
+    if (cb.started) console.log(`[cast] builder started: every ${Math.round(cb.intervalMs / 60000)} min, at most ${cb.perNight} a night`);
+  } catch (e) {
+    console.error('cast builder start error:', e.message);
+  }
+
   // the consumer synthesized workflows never had: triage, then one safe trial every 10 min
   try { startWorkflowTrials(); } catch (e) { console.error('workflow trials start error:', e.message); }
 
@@ -1019,6 +1028,7 @@ export function stopDaemon() {
   try { stopSelfModification(); } catch (_) {}
   try { stopResearchScout(); } catch (_) {}
   try { stopDreamBridge(); } catch (e) { console.error('[daemon] dream bridge stop:', e.message); }
+  try { stopCastBuilder(); } catch (e) { console.error('[daemon] cast builder stop:', e.message); }
   try { stopWorkflowTrials(); } catch (e) { console.error('[daemon] workflow trials stop:', e.message); }
   try { stopSkillForge(); } catch (_) {}
   try { stopGeneralIntelligence(); } catch (e) { console.error('general intelligence stop error:', e.message); }

@@ -1,0 +1,180 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { writeFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { DATA_DIR } from '../server/config.js';
+import { QUESTIONS, getCast, setCastFaces, setCastViews, getSeries } from '../server/media/series.js';
+import { BONES } from '../server/media/looks/character-rig.js';
+import { writeWav } from '../server/media/flat/audio.js';
+import { createEntity, setComponent, setStatus, getEntity, getComponent, entityLog } from '../server/cast/store.js';
+import { designCandidates, chooseVoice } from '../server/cast/voice.js';
+import { BUILD_STEPS, BODY_SOURCE, buildPerson, nextToBuild, startCastBuilder } from '../server/cast/build.js';
+
+// a stand-in VoiceStudio: candidates and profiles
+let server, base;
+before(async () => {
+  server = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      if (req.url === '/generate') { res.writeHead(200, { 'content-type': 'audio/wav' }); res.end(writeWav(new Float32Array(4800), 48000)); }
+      else if (req.url === '/profiles') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'prof-1' })); }
+      else { res.writeHead(404); res.end(); }
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+after(() => server.close());
+
+const lookAnswers = () => Object.fromEntries(QUESTIONS.character.map(q => [q.key, {
+  age: '40', presentation: 'woman', hair: 'short black bob', outfit: 'a navy wool coat over a grey sweater', build: 'average build, 170 cm', voice: 'none',
+}[q.key] || 'none']));
+
+function person(name, profession = 'librarian') {
+  const { id } = createEntity({ kind: 'person', name, agentId: `ag-${name.toLowerCase().replace(/\W+/g, '-')}` });
+  setComponent(id, 'identity', { name, age: '40', presentation: 'woman', history: 'Grew up by the sea.', profession, skills: ['a'], temperament: 'calm', interests: ['maps'] });
+  setComponent(id, 'look', lookAnswers());
+  setStatus(id, 'named');
+  return id;
+}
+
+let dim = 0;
+// one person's references agree with each other (as consistentSet keeps them); another person's point elsewhere
+const uniqueFaces = () => { const d = dim++ % 128, out = []; for (let k = 0; k < 3; k++) { const v = new Array(128).fill(0); v[d] = 1; v[(d + 1 + k) % 128] = 0.2; out.push(v); } return out; };
+const fullJoints = () => Object.fromEntries(BONES.map((b, i) => [b, [((i % 5) - 2) * 0.1, 0.05 + i * 0.08, 0]]));
+
+/** Stand-in makers: every card job is a job id whose lookJob is done; counts every call. */
+function makers({ faces = uniqueFaces, avatarFails = false, skeleton = fullJoints, speechSeconds = 7 } = {}) {
+  const jobs = new Map(), calls = {};
+  const job = (name, result) => (args) => { calls[name] = (calls[name] || 0) + 1; const id = `job-${name}-${calls[name]}-${Math.random().toString(36).slice(2, 6)}`; jobs.set(id, { id, status: 'done', result: typeof result === 'function' ? result(args) : result }); return { id }; };
+  return {
+    calls,
+    pollMs: 1,
+    lookJob: id => jobs.get(id) || null,
+    startCastViews: job('views', ({ cast }) => { setCastViews(cast, { views: ['front.png', 'side.png'], sheet: 'sheet.png' }); return { cast, views: ['front.png', 'side.png'], sheet: 'sheet.png' }; }),
+    startCastLora: job('likeness', ({ cast }) => ({ cast, lora: 'chandra-cast-x.safetensors', used: true, token: 'tok' })),
+    startCastFaces: job('faces', ({ cast }) => { const f = faces(); setCastFaces(cast, { files: ['f1.png', 'f2.png', 'f3.png'], features: f, widths: [200, 200, 200] }); return { cast, kept: ['f1.png', 'f2.png', 'f3.png'] }; }),
+    designCandidates: (id) => { calls.voice = (calls.voice || 0) + 1; return designCandidates(id, { base }); },
+    startAvatar: (args) => { if (avatarFails) { calls.avatar = (calls.avatar || 0) + 1; throw new Error('no machine can make a 3-D model right now'); } return job('avatar', { model: 'model.glb', film: 'turn.mp4' })(args); },
+    startModelPrep: job('model_prep', { clean: 'clean.glb', light: [{ file: 'light.glb' }] }),
+    startCharacterRig: job('rig', { rigged: 'rigged.glb', engine: 'unirig', engineWhy: 'UniRig on home', bones: 34, clips: ['walk', 'wave', 'idle'] }),
+    skeletonOf: () => { calls.rigid = (calls.rigid || 0) + 1; return skeleton(); },
+    startModelSheet: job('poses', { sheet: 'poses.png', views: [{ file: 'p1.png', angle: 'front' }] }),
+    introLines: async () => { calls.intro = (calls.intro || 0) + 1; return 'Hello, I am a person. I study maps.'; },
+    speak: async () => writeWav(new Float32Array(Math.round(48000 * speechSeconds)), 48000),
+    startMotion: job('motion', ({ seconds }) => ({ file: 'clip.mp4', seconds })),
+    startExtend: job('extend', ({ seconds }) => ({ file: 'clip-long.mp4', seconds: 5 + seconds })),
+    mux: async (_video, _wav, out) => { writeFileSync(out, Buffer.from('not really a film')); },
+  };
+}
+
+test('a person goes through every step to waiting_voice, then after chooseVoice to ready', async () => {
+  const id = person('Mara Quinn');
+  const m = makers();
+  const r1 = await buildPerson(id, { makers: m });
+  assert.equal(r1.status, 'waiting_voice', JSON.stringify(r1));
+  assert.equal(r1.step, 'voice');
+  assert.equal(getEntity(id).status, 'building');
+  assert.ok(getSeries('cast'), 'the neutral cast series exists');
+  const look = getComponent(id, 'look');
+  assert.ok(look.cast && getCast(look.cast));
+  assert.ok(look.views && look.likeness && look.faces);
+  assert.ok(getComponent(id, 'voice').candidates.length >= 1);
+  assert.equal(m.calls.avatar, undefined, 'the body waits for the voice');
+
+  await chooseVoice(id, 1, { base });
+  const r2 = await buildPerson(id, { makers: m });
+  assert.equal(r2.status, 'ready', JSON.stringify(r2));
+  assert.equal(getEntity(id).status, 'ready');
+  const body = getComponent(id, 'body');
+  for (const k of ['avatar', 'model_prep', 'rig', 'poses']) assert.ok(body[k], `body.${k}`);
+  assert.ok(body.rigid && body.rigid.bodies.length > 0);
+  assert.equal(body.source, BODY_SOURCE);
+  assert.equal(BODY_SOURCE, 'Hunyuan3D 2.0 (licence: not EU/UK/South Korea; Tencent licence above 1M MAU) + UniRig');
+  const mind = getComponent(id, 'mind');
+  assert.ok(mind.intro.file && existsSync(join(DATA_DIR, 'video', mind.intro.file)));
+  assert.equal(m.calls.extend, 1, 'a 7 s introduction is extended past the 5 s clip');
+  const log = entityLog(id, { limit: 1000 });
+  assert.ok(log.some(l => l.action === 'body_source' && l.detail.includes(BODY_SOURCE)));
+  const done = log.filter(l => l.action === 'step_done').map(l => JSON.parse(l.detail).step);
+  for (const s of BUILD_STEPS) assert.ok(done.includes(s), `step_done ${s}`);
+  for (const k of ['views', 'likeness', 'faces', 'avatar', 'model_prep', 'rig', 'poses', 'motion']) assert.equal(m.calls[k], 1, `${k} ran once`);
+});
+
+test('after a restart no finished step runs again; a step that failed runs again; rigid is not fatal', async () => {
+  const id = person('Jonas Reed');
+  const first = makers({ avatarFails: true });
+  const r1 = await buildPerson(id, { makers: first });
+  assert.equal(r1.status, 'waiting_voice');
+  // simulated restart before the voice was chosen: nothing runs
+  const second = makers();
+  assert.equal((await buildPerson(id, { makers: second })).status, 'waiting_voice');
+  assert.deepEqual(second.calls, {});
+  await chooseVoice(id, 2, { base });
+  // the body fails at the avatar
+  const r2 = await buildPerson(id, { makers: first });
+  assert.equal(r2.status, 'failed'); assert.equal(r2.step, 'avatar'); assert.match(r2.why, /3-D model/);
+  assert.equal(getEntity(id).status, 'building');
+  // restart again with working makers and a skeleton the rigid step cannot use
+  const third = makers({ skeleton: () => { throw new Error('missing joints: leftHand'); } });
+  const r3 = await buildPerson(id, { makers: third });
+  assert.equal(r3.status, 'ready', JSON.stringify(r3));
+  for (const k of ['views', 'likeness', 'faces', 'voice']) assert.equal(third.calls[k], undefined, `${k} not run again`);
+  for (const k of ['avatar', 'model_prep', 'rig', 'poses', 'motion']) assert.equal(third.calls[k], 1, `${k} ran`);
+  const body = getComponent(id, 'body');
+  assert.equal(body.rigid, null); assert.match(body.rigidWhy, /missing joints/);
+  // ready: nothing more to do
+  const fourth = makers();
+  assert.equal((await buildPerson(id, { makers: fourth })).status, 'ready');
+  assert.deepEqual(fourth.calls, {});
+});
+
+test('a face that matches another ready person fails the build at faces with "looks like"', async () => {
+  const shared = uniqueFaces();
+  const a = person('Ada Wells');
+  const ma = makers({ faces: () => shared });
+  await buildPerson(a, { makers: ma });
+  await chooseVoice(a, 1, { base });
+  assert.equal((await buildPerson(a, { makers: ma })).status, 'ready');
+
+  const b = person('Nell Fox');
+  const mb = makers({ faces: () => shared });
+  const r = await buildPerson(b, { makers: mb });
+  assert.equal(r.status, 'failed'); assert.equal(r.step, 'faces'); assert.match(r.why, /looks like Ada Wells/);
+  assert.equal(getEntity(b).status, 'building');
+  assert.ok(entityLog(b, { limit: 200 }).some(l => l.action === 'build_failed' && /looks like Ada Wells/.test(l.detail)));
+  assert.equal(mb.calls.voice, undefined, 'stops before the voice');
+  // a retry does not paint the faces again, and still refuses
+  const mc = makers({ faces: () => shared });
+  const again = await buildPerson(b, { makers: mc });
+  assert.equal(again.step, 'faces'); assert.match(again.why, /looks like Ada Wells/);
+  assert.equal(mc.calls.faces, undefined);
+});
+
+test('nextToBuild picks the scientist-matching person first, then the trend analyst, then hand-written and busy', async () => {
+  const ids = {
+    baker: person('Pia Bakes', 'baker'),
+    sci: person('Rhea Lab', 'research scientist in physics'),
+    trend: person('Tom Trend', 'trend analyst for video'),
+    clerk: person('Ola Clerk', 'clerk'),
+  };
+  const mine = new Set(Object.values(ids));
+  const list = () => [...mine].map(getEntity);
+  const facts = agentId => ({ handWritten: agentId.includes('pia') || agentId.includes('ola'), runs: { total: agentId.includes('pia') ? 900 : agentId.includes('ola') ? 50 : 1 } });
+  const words = ['scientist', 'research', 'physics', 'trend', 'analyst', 'video', 'baker', 'clerk'];
+  const embed = async texts => texts.map(t => words.map(w => (String(t).toLowerCase().includes(w) ? 1 : 0)));
+  const opts = { list, facts, embed };
+  assert.equal(await nextToBuild(opts), ids.sci);
+  setStatus(ids.sci, 'ready');
+  assert.equal(await nextToBuild(opts), ids.trend);
+  setStatus(ids.trend, 'ready');
+  assert.equal(await nextToBuild(opts), ids.baker, 'hand-written with most runs next');
+  // a person waiting on the voice is not picked; one whose build died is resumed before new ones
+  setStatus(ids.baker, 'building'); setComponent(ids.baker, 'voice', { candidates: [{ k: 1 }] });
+  assert.equal(await nextToBuild(opts), ids.clerk);
+});
+
+test('the builder timer never starts under the test runner', () => {
+  assert.equal(startCastBuilder().started, false);
+});

@@ -209,6 +209,19 @@ export async function createSeries({ name, about = '', refs = [], notes = '', ex
     .run(id, nm, String(about).slice(0, 600), JSON.stringify(files), JSON.stringify(measured), described ? JSON.stringify(described) : null, note, block.style, block.finish, block.exclusions, String(notes).slice(0, 600), look, t, t);
   return getSeries(id);
 }
+/**
+ * The neutral `cast` series Chandra's people are made in: no references, no style, no vision call; the photoreal recipe
+ * is its look. Written directly in the shape createSeries stores, once.
+ */
+export const CAST_SERIES_ID = 'cast';
+export function ensureCastSeries() {
+  const have = getSeries(CAST_SERIES_ID);
+  if (have) return have;
+  const t = Date.now();
+  db.prepare(`INSERT OR IGNORE INTO series (id, name, about, refs, measured, described, describe_note, style, finish, exclusions, notes, look, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(CAST_SERIES_ID, 'Cast', "Chandra's people: a neutral series with no style of its own", '[]', null, null, 'no references: a neutral series, nothing to describe', '', '', '', '', 'photoreal', t, t);
+  return getSeries(CAST_SERIES_ID);
+}
 /** Change notes, exclusions, look, name, or the references (then the style is derived again). */
 export async function updateSeries(id, patch = {}) {
   const s = getSeries(id);
@@ -228,7 +241,8 @@ export function deleteSeries(id) { return { deleted: db.prepare(`DELETE FROM ser
 
 /** What a maker pastes: the prompt with STYLE and FINISH after it, and the negative with EXCLUSIONS. */
 export function withSeries(prompt, negative, series) {
-  if (!series) return { prompt, negative };
+  // a series with no style of its own (the neutral `cast` series) adds nothing to a prompt
+  if (!series || (!series.style && !series.finish && !series.exclusions)) return { prompt, negative };
   return { prompt: `${prompt}. STYLE: ${series.style}. FINISH: ${series.finish}.`, negative: [negative, series.exclusions].filter(Boolean).join(', ') };
 }
 /** A series by id for a maker, or a 404 that names the ones there are. */
