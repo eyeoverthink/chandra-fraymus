@@ -57,7 +57,7 @@ export function createEmailTools() {
     { name: 'email.drafts', group: 'email', risk: 'safe', description: 'List saved drafts (and ones already sent or that failed).',
       parameters: { type: 'object', properties: { status: { type: 'string', enum: ['draft', 'sent', 'error'] } }, additionalProperties: false },
       execute: async ({ args }) => ({ drafts: getMail().listDrafts({ status: args.status || null, limit: 30 }) }) },
-    { name: 'email.send', group: 'email', risk: 'approval',
+    { name: 'email.send', group: 'email', risk: 'medium',   // approval decided by approvalWhen (fleet needsApproval checks risk 'approval' first and would skip it)
       // a person is asked only about a send that can happen: a draft that exists, is unsent and matches the repeated
       // recipients and subject. Anything else goes straight to execute, which refuses and sends nothing — so no approval
       // card ever names a draft that does not exist (an agent invented "draft_12345" before its draft was saved, 2026-12-05)

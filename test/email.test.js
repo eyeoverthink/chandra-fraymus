@@ -103,7 +103,11 @@ test('email.send asks a person only about a send that can happen; anything else 
   assert.equal(sendable({ draftId: 'draft_12345', to: ['ana@example.org'], subject: 'Real' }, m), false, 'an invented draft id');
   assert.equal(sendable({ draftId: d.id, to: ['other@example.org'], subject: 'Real' }, m), false, 'other recipients');
   assert.equal(sendable({ draftId: d.id, to: ['ana@example.org'], subject: 'Changed' }, m), false, 'other subject');
-  const tool = createEmailTools().find(t => t.name === 'email.send');
-  assert.equal(tool.risk, 'approval'); assert.equal(typeof tool.approvalWhen, 'function');
+  // the real rule the fleet and the durable agent apply: a sendable draft stops for a person; anything else does not reach one
+  const { needsApproval } = await import('../server/fleet/tool-select.js');
+  const tool = { ...createEmailTools().find(t => t.name === 'email.send'), approvalWhen: a => sendable(a, m) };
+  assert.equal(needsApproval(tool, { draftId: d.id, to: ['ana@example.org'], subject: 'Real' }), true, 'a real send asks a person');
+  assert.equal(needsApproval(tool, { draftId: 'draft_12345', to: ['ana@example.org'], subject: 'Real' }), false, 'an invented id never reaches an approval card');
+  assert.equal(needsApproval(tool), true, 'unknown arguments: assume the sending case');
   db.prepare("DELETE FROM email_drafts WHERE id = ?").run(d.id);
 });
