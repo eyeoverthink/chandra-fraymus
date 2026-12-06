@@ -42,7 +42,7 @@ import { addSoundPass, BEDS } from '../sound-pass.js';
 import { planEdit, runEdit, describeSteps } from './edit-clip.js';
 import { faceReady, faceFeatures, faceVerdict, consistentSet, summarise, sampleFrames, refsOf, MIN_REFS, FACE_MATCH, FACE_DIFFERENT, MIN_FACE_PX } from './face-id.js';
 import { shotMessages, checkShots, withFraming, shotCount, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
-import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness, bleedGuard, readScene, sceneAgrees, turnPrompt, turnSeed } from './turnaround.js';
+import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness, bleedGuard, readScene, sceneAgrees, turnPrompt, turnSeed, turnRounds } from './turnaround.js';
 import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
@@ -1078,15 +1078,15 @@ async function castSheets(c, job, outDir) {
       // two turns, one each way, with a motion-only prompt (turnPrompt: the description in the prompt made Wan barely
       // turn and change clothes mid-turn) and a new seed each round; another round while no side or back view came out
       // (2026-12-06: fixed seeds made Jinwei, Lan and Quinn fail the same way on every retry)
-      let attempts = 0;
-      const sideOrBack = () => got.some(f => f === 'side' || f === 'back');
-      for (let attempt = 0; attempt < TURN_ATTEMPTS && (attempt === 0 || !sideOrBack()); attempt++) {
-      attempts = attempt + 1;
+      // turnRounds: another round only while no side or back view came out; a failed round keeps what came before
+      const rounds = await turnRounds({ maxRounds: TURN_ATTEMPTS, runRound: async attempt => {
+      const before = got.length;
+      try {
       for (const way of ['left', 'right']) {
         const tag = attempt ? `${way}-${attempt + 1}` : way;
         job.stage = `${picked.worker.name}: turning ${c.name} to the ${way}${attempt ? ` (round ${attempt + 1})` : ''}`;
         const r = await runOnWorker(picked.worker, { id: `${job.id}-turn-${tag}`, kind: 'i2v', spec: { prompt: turnPrompt(way, c.description), negative: 'camera movement, zoom, walking away, changing clothes, different person, morphing, melting, extra limbs, blurry, text', seconds: 5, width: w, height: h, seed: turnSeed(job.id, way, attempt) }, files: { 'start.png': startPng }, purpose: `turn of ${c.name}` },
-          { outDir: join(outDir, `turn-${tag}`), onProgress: st => { job.stage = `${picked.worker.name}: turning ${c.name} to the ${way}: ${st}`; }, timeoutMs: 2_400_000 });
+          { outDir: join(outDir, `turn-${tag}`), onProgress: st => { job.stage = `${picked.worker.name}: turning ${c.name} to the ${way}${attempt ? ` (round ${attempt + 1})` : ''}: ${st}`; }, timeoutMs: 2_400_000 });
         const clipOut = r.outputs.find(o => o.name === 'clip.mp4');
         if (!clipOut) continue;
         const secs = (await probe(clipOut.path)).seconds;
@@ -1107,8 +1107,10 @@ async function castSheets(c, job, outDir) {
           kept.push({ name, role: 'body', facing, seen, from: 'turn' }); got.push(facing);
         }
       }
-      }
-      turn = { from: turnFrom.name, kept: got.length, nearDuplicates: dupes.n, facings: [...new Set(got)], rounds: attempts };
+      } catch (e) { e.partial = got.slice(before); throw e; }
+      return got.slice(before);
+      } });
+      turn = { from: turnFrom.name, kept: got.length, nearDuplicates: dupes.n, facings: [...new Set(got)], rounds: rounds.rounds, ...(rounds.error ? { roundError: rounds.error } : {}) };
     }
   }
   writeFileSync(join(outDir, 'views.json'), JSON.stringify({ cast: c.id, description: c.description, kept, rejected, sheets, turn, alternates }, null, 1));

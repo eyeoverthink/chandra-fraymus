@@ -210,3 +210,38 @@ test('the turn prompt carries only the motion, never the description; seeds diff
   assert.equal(seeds.size, 12, 'every job, way and attempt gets its own seed');
   assert.equal(turnSeed('look-a', 'left', 0), turnSeed('look-a', 'left', 0), 'and the same inputs give the same seed');
 });
+
+test('facing is read from eyes and shoulders: the 4B model called clear profiles "three-quarter" (Lan Duong, 2026-12-06)', () => {
+  const said = 'three-quarter left';
+  assert.equal(facingOf({ facing: said, eyes_visible: 1, shoulders: 'seen edge-on, one behind the other', nose: 'seen in outline against the background' }), 'side');
+  assert.equal(facingOf({ facing: said, eyes_visible: 1, shoulders: 'one shoulder is nearer the camera', nose: 'seen in outline against the background' }), 'three-quarter', 'one eye without edge-on shoulders stays three-quarter');
+  assert.equal(facingOf({ facing: said, eyes_visible: 2, shoulders: 'one shoulder is nearer the camera' }), 'three-quarter');
+  assert.equal(facingOf({ facing: 'three-quarter right', eyes_visible: 0, shoulders: 'the back faces the camera' }), 'back');
+  assert.equal(facingOf({ facing: 'front' }), 'front', 'a reading without the new fields is read as before');
+});
+
+test('age is not judged from behind: Lan\'s back view was refused as "about 28"', () => {
+  const D = 'Man, aged 40s; wearing a navy suit with a white shirt';
+  const back = { people: 1, age: 28, facing: 'back', eyes_visible: 0, shoulders: 'the back faces the camera', style: 'photograph', hair: { colour: 'black', length: 'short' }, held: [], feet: true, clothing: [{ item: 'suit jacket', colour: 'navy' }, { item: 'trousers', colour: 'navy' }] };
+  assert.deepEqual(judgeView(back, D).problems, []);
+  assert.match(judgeView({ ...back, facing: 'front', eyes_visible: 2, shoulders: 'both shoulders face the camera' }, D).problems.join(), /about 28/);
+});
+
+test('turn rounds: another round only while no side or back view came out; a failed later round keeps what came before', async () => {
+  const { turnRounds } = await import('../server/media/looks/turnaround.js');
+  const plan = outcomes => { let n = 0; return async () => { const o = outcomes[n++]; if (o instanceof Error) throw o; return o; }; };
+  let r = await turnRounds({ maxRounds: 3, runRound: plan([['front', 'side']]) });
+  assert.deepEqual(r, { facings: ['front', 'side'], rounds: 1, error: null }, 'a side view in round 1 ends it');
+  r = await turnRounds({ maxRounds: 3, runRound: plan([['front', 'three-quarter'], ['back']]) });
+  assert.equal(r.rounds, 2); assert.deepEqual(r.facings, ['front', 'three-quarter', 'back']);
+  // Lan Duong, 2026-12-06: round 2 hit a ComfyUI fault and the whole step failed, losing round 1's frames
+  r = await turnRounds({ maxRounds: 3, runRound: plan([['front', 'three-quarter'], new Error('ComfyUI reported an error: Fault failed: 2')]) });
+  assert.deepEqual(r.facings, ['front', 'three-quarter']); assert.equal(r.rounds, 2); assert.match(r.error, /Fault failed/);
+  await assert.rejects(() => turnRounds({ maxRounds: 3, runRound: plan([new Error('no machine')]) }), /no machine/, 'a first round that fails with nothing made still fails');
+});
+
+test('turn rounds: a round that fails halfway keeps the frames it already made (the left turn before a failed right)', async () => {
+  const { turnRounds } = await import('../server/media/looks/turnaround.js');
+  const r = await turnRounds({ maxRounds: 3, runRound: async () => { throw Object.assign(new Error('right turn failed'), { partial: ['front', 'side'] }); } });
+  assert.deepEqual(r.facings, ['front', 'side']); assert.equal(r.rounds, 1); assert.match(r.error, /right turn failed/);
+});

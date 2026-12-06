@@ -250,7 +250,8 @@ export function judgeView(seen, description, { kind = 'character', role = 'body'
     problems.push(`the ${said.outer.noun} is missing`);
   if (kind === 'character') {
     const age = describedAge(description), seenAge = Number(seen.age);
-    if (age && Number.isFinite(seenAge) && seenAge > 0 && Math.abs(seenAge - age) > AGE_SLACK) problems.push(`the person looks about ${seenAge}, the description says about ${age}`);
+    // age is read from a face: a back view has none (Lan Duong's back was refused as 'about 28', 2026-12-06)
+    if (age && facingOf(seen) !== 'back' && Number.isFinite(seenAge) && seenAge > 0 && Math.abs(seenAge - age) > AGE_SLACK) problems.push(`the person looks about ${seenAge}, the description says about ${age}`);
     const hair = describedHair(description), seenHair = seen.hair && typeof seen.hair === 'object' ? seen.hair : null;
     if (hair && seenHair) {
       const got = hairLength(seenHair.length);
@@ -284,6 +285,13 @@ export function describedAge(description) {
 
 /** The facing a reading names, normalised: front | three-quarter | side | back | other. */
 export function facingOf(seen) {
+  // the 4B vision model calls a clear profile "three-quarter" (Lan Duong, 2026-12-06), but counts eyes and reads the
+  // shoulders well: one eye with the shoulders edge-on is a side view; the back to the camera is a back view. Strict on
+  // purpose: a three-quarter view must never count as the side a reference set needs. Readings without these fields
+  // are read from 'facing' as before.
+  const eyes = Number(seen?.eyes_visible), sh = String(seen?.shoulders || '').toLowerCase();
+  if (/back faces|back is to|back to the camera/.test(sh)) return 'back';
+  if (eyes === 1 && /edge-on|one behind the other/.test(sh)) return 'side';
   const f = String(seen?.facing || '').toLowerCase();
   if (/back|behind|rear/.test(f)) return 'back';
   if (/three|3\/4|45|quarter|angled/.test(f)) return 'three-quarter';
@@ -300,7 +308,10 @@ const READ_PROMPT = `Look at this one picture and report only what you can see. 
  "hair": {"colour": in one or two words, "length": one of "bald", "short", "shoulder", "long"},
  "clothing": [{"item": garment name, "colour": its main colour in one or two words}],
  "held": [things the person holds or carries; [] if none],
- "feet": true if both of the person's feet are inside the picture, false if the picture cuts the person off above the feet}`;
+ "feet": true if both of the person's feet are inside the picture, false if the picture cuts the person off above the feet,
+ "eyes_visible": how many of the person's eyes you can see (0, 1 or 2),
+ "nose": one of "pointing at the camera", "pointing partly sideways", "seen in outline against the background", "not visible",
+ "shoulders": one of "both shoulders face the camera", "one shoulder is nearer the camera", "seen edge-on, one behind the other", "the back faces the camera"}`;
 /** The vision model's reading of one panel (PNG/JPEG bytes); null with a reason when it cannot be had. */
 export async function readView(bytes, { model = VISION_MODEL, fetchImpl = fetch, tries = 3, waitMs = 20_000 } = {}) {
   // The vision model shares this PC's 8 GB card with VoiceStudio and other models; when another model is loaded it is
@@ -373,4 +384,21 @@ export function turnSeed(jobId, way, attempt = 0) {
   let h = 2166136261;
   for (const ch of `${jobId}|${way}|${attempt}`) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
   return (h >>> 0) % 2_000_000_000;
+}
+/**
+ * Rounds of turning: runRound(attempt) turns the person (left then right) and resolves to the facings it kept. Another
+ * round runs only while no side or back view has come out. A later round that fails ends the rounds and keeps what came
+ * before (Lan Duong, 2026-12-06: a ComfyUI fault in round 2 failed the whole step and lost round 1's good frames); a
+ * first round that fails with nothing made still fails.
+ */
+export async function turnRounds({ maxRounds = 3, runRound }) {
+  const facings = [];
+  let rounds = 0, error = null;
+  for (let attempt = 0; attempt < maxRounds; attempt++) {
+    if (attempt > 0 && facings.some(f => f === 'side' || f === 'back')) break;
+    rounds = attempt + 1;
+    try { facings.push(...(await runRound(attempt)) || []); }
+    catch (e) { facings.push(...(Array.isArray(e.partial) ? e.partial : [])); if (!facings.length) throw e; error = e.message; break; }
+  }
+  return { facings, rounds, error };
 }
