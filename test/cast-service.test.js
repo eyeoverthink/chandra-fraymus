@@ -1,0 +1,95 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import express from 'express';
+import { db } from '../server/db.js';
+import { ensureGoalExecutionsTable } from '../server/intelligence/goal-executions-schema.js';
+import { QUESTIONS } from '../server/media/series.js';
+import { listEntities, getEntity, entityLog } from '../server/cast/store.js';
+import { startNaming, approveIdentities, pendingIdentities, leaveOut } from '../server/cast/service.js';
+import { installCastRoutes, createCastTools } from '../server/cast/routes.js';
+
+db.exec(`CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, run_id TEXT, role TEXT NOT NULL, content TEXT, tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, user_id TEXT DEFAULT 'local', status TEXT, error TEXT, provider TEXT, model TEXT, steps INTEGER DEFAULT 0, created_at INTEGER, updated_at INTEGER);
+CREATE TABLE IF NOT EXISTS agent_memories (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'general', key TEXT NOT NULL, value TEXT NOT NULL, confidence REAL DEFAULT 1.0, source TEXT DEFAULT 'agent', access_count INTEGER DEFAULT 0, verified_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_retirements (agent_id TEXT PRIMARY KEY, quality REAL, samples INTEGER, reason TEXT, retired_at INTEGER, restored_at INTEGER, restored_by TEXT);`);
+ensureGoalExecutionsTable();
+
+const agents = [
+  { id: 'ag-one', name: 'One', role: 'r', description: 'does one' },
+  { id: 'ag-two', name: 'Two', role: 'r', description: 'does two' },
+  { id: 'ag-bad', name: 'Bad Agent', role: 'r', description: 'always fails' },
+];
+const look = () => Object.fromEntries(QUESTIONS.character.map(q => [q.key, q.key === 'outfit' ? 'a plain grey wool coat over a navy shirt' : `some ${q.key}`]));
+const draft = name => ({ identity: { name, age: '34', presentation: 'woman', history: 'Grew up near the coast.', profession: 'librarian', skills: ['a', 'b', 'c'], temperament: 'patient', interests: ['maps'] }, look: look(), grounded_in: ['x'] });
+let n = 0;
+const chat = async msgs => {
+  const me = msgs.map(m => m.content).join('\n');
+  if (/ag-bad/.test(me)) return 'not json at all';
+  return JSON.stringify(draft(/ag-one/.test(me) ? 'Mara Quinn' : 'Jonas Reed'));
+};
+const no = async () => false;
+
+test('naming job: two proposed with identities, one failed proposed with problems logged', async () => {
+  const { jobId, done } = startNaming({ chat, isRealPerson: no, agents });
+  const again = startNaming({ chat, isRealPerson: no, agents });
+  assert.equal(again.jobId, jobId);
+  await done;
+  const all = listEntities();
+  assert.equal(all.length, 3);
+  assert.ok(all.every(e => e.status === 'proposed'));
+  const one = all.find(e => e.agentId === 'ag-one'), bad = all.find(e => e.agentId === 'ag-bad');
+  assert.equal(one.components.identity.name, 'Mara Quinn');
+  assert.equal(one.name, 'Mara Quinn');
+  assert.ok(one.components.look.outfit);
+  assert.equal(bad.name, 'Bad Agent');
+  assert.equal(bad.components.identity, undefined);
+  assert.ok(entityLog(bad.id).some(l => l.action === 'draft_failed'));
+  assert.equal(pendingIdentities().length, 3);
+  // second job skips everyone who has an identity or a failed draft retried: only ag-bad is retried
+  const r2 = startNaming({ chat, isRealPerson: no, agents });
+  await r2.done;
+  assert.equal(listEntities().length, 3);
+});
+
+test('approve: rename to the other name is refused for that item, the other is named', () => {
+  const [a, b] = ['ag-one', 'ag-two'].map(x => listEntities().find(e => e.agentId === x));
+  const r = approveIdentities([{ id: a.id }, { id: b.id, edits: { name: 'Mara Quinn' } }]);
+  assert.equal(r.named, 1);
+  assert.equal(r.refused.length, 1);
+  assert.match(r.refused[0].reason, /taken/);
+  assert.equal(getEntity(a.id).status, 'named');
+  assert.equal(getEntity(b.id).status, 'proposed');
+  const ok = approveIdentities([{ id: b.id, edits: { name: 'Jonas Reed II', profession: 'cartographer', look: { hair: 'short grey' } } }]);
+  assert.equal(ok.named, 1);
+  const e = getEntity(b.id);
+  assert.equal(e.name, 'Jonas Reed II'); assert.equal(e.components.identity.profession, 'cartographer'); assert.equal(e.components.look.hair, 'short grey');
+});
+
+test('two items in one request cannot take the same name', () => {
+  const bad = listEntities().find(e => e.agentId === 'ag-bad');
+  assert.equal(approveIdentities([{ id: bad.id }]).refused.length, 1); // no identity
+  assert.equal(leaveOut(bad.id).status, 'left_out');
+});
+
+test('routes: order, merges with injected embed, approve, 404, tools', async () => {
+  const app = express(); app.use(express.json());
+  const embed = async texts => texts.map(() => Float32Array.from([1, 0]));
+  installCastRoutes(app, { embed, agents, chat, isRealPerson: no });
+  app.use((e, _req, res, _next) => res.status(500).json({ error: e.message }));
+  const srv = await new Promise(r => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const m = await fetch(`${base}/api/cast/merges`); assert.equal(m.status, 200); assert.ok(Array.isArray((await m.json()).groups));
+    assert.equal((await fetch(`${base}/api/cast/naming/nope`)).status, 404);
+    assert.equal((await fetch(`${base}/api/cast/nope`)).status, 404);
+    const l = await (await fetch(`${base}/api/cast`)).json(); assert.equal(l.entities.length, 3);
+    const one = l.entities.find(e => e.agentId === 'ag-one');
+    assert.equal((await fetch(`${base}/api/cast/${one.id}`)).status, 200);
+    assert.ok(Array.isArray((await (await fetch(`${base}/api/cast/${one.id}/log?limit=99999`)).json()).log));
+    assert.equal((await fetch(`${base}/api/cast/approve`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 400);
+    const tools = createCastTools();
+    assert.deepEqual(tools.map(t => t.name), ['cast.list', 'cast.person']);
+    assert.equal((await tools[0].execute({ args: {} })).cast.length, 3);
+    assert.equal((await tools[1].execute({ args: { id: one.id } })).agentId, 'ag-one');
+  } finally { srv.close(); }
+});

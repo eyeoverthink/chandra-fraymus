@@ -1,0 +1,77 @@
+// The Cast: REST routes and agent tools. Route order matters: fixed paths before /api/cast/:id.
+import { join } from 'node:path';
+import { DATA_DIR } from '../config.js';
+import { listEntities, getEntity, entityLog, exportEntity } from './store.js';
+import { startNaming, namingJob, approveIdentities, leaveOut } from './service.js';
+import { duplicateGroups, applyMerge, undoMerge } from './merge.js';
+
+const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => { if (e.status) res.status(e.status).json({ error: e.message }); else next(e); });
+const fail = (status, message) => Object.assign(new Error(message), { status });
+
+export function installCastRoutes(app, deps = {}) {
+  const naming = deps.startNaming || startNaming;
+  app.get('/api/cast', route(async (req, res) => res.json({ entities: listEntities({ status: req.query.status ? String(req.query.status) : undefined, kind: req.query.kind ? String(req.query.kind) : undefined }) })));
+  app.get('/api/cast/merges', route(async (_req, res) => res.json({ groups: await duplicateGroups(deps.embed ? { embed: deps.embed, agents: deps.agents } : {}) })));
+  app.post('/api/cast/merges/apply', route(async (req, res) => {
+    const groups = req.body?.groups;
+    if (!Array.isArray(groups) || !groups.length) throw fail(400, 'groups must be a non-empty list');
+    const results = [];
+    for (const g of groups) {
+      if (!g || typeof g.keep !== 'string' || !Array.isArray(g.merge) || !g.merge.length) throw fail(400, 'each group needs keep and merge');
+      results.push(applyMerge(g, deps.agents));
+    }
+    res.json({ applied: results });
+  }));
+  app.post('/api/cast/naming', route(async (req, res) => {
+    const r = naming({ chat: deps.chat, isRealPerson: deps.isRealPerson, agents: deps.agents });
+    res.status(202).json({ jobId: r.jobId, already: !!r.already });
+  }));
+  app.get('/api/cast/naming/:jobId', route(async (req, res) => {
+    const j = namingJob(String(req.params.jobId));
+    if (!j) throw fail(404, 'no such job');
+    res.json(j);
+  }));
+  app.post('/api/cast/approve', route(async (req, res) => {
+    const items = req.body?.items;
+    if (!Array.isArray(items)) throw fail(400, 'items must be a list');
+    res.json(approveIdentities(items));
+  }));
+  app.get('/api/cast/:id', route(async (req, res) => {
+    const e = getEntity(String(req.params.id));
+    if (!e) throw fail(404, 'no such entity');
+    res.json(e);
+  }));
+  app.get('/api/cast/:id/log', route(async (req, res) => {
+    if (!getEntity(String(req.params.id))) throw fail(404, 'no such entity');
+    const limit = Math.min(1000, Math.max(1, parseInt(req.query.limit) || 100));
+    res.json({ log: entityLog(String(req.params.id), { limit }) });
+  }));
+  app.post('/api/cast/:id/undo-merge', route(async (req, res) => {
+    const agentId = req.body?.agentId;
+    if (typeof agentId !== 'string' || !agentId) throw fail(400, 'agentId is required');
+    if (!getEntity(String(req.params.id))) throw fail(404, 'no such entity');
+    try { res.json(undoMerge(String(req.params.id), agentId)); } catch (e) { throw fail(400, e.message); }
+  }));
+  app.post('/api/cast/:id/leave-out', route(async (req, res) => {
+    if (!getEntity(String(req.params.id))) throw fail(404, 'no such entity');
+    res.json(leaveOut(String(req.params.id)));
+  }));
+  app.get('/api/cast/:id/export', route(async (req, res) => {
+    const id = String(req.params.id);
+    if (!getEntity(id)) throw fail(404, 'no such entity');
+    res.json(exportEntity(id, join(DATA_DIR, 'cast-exports', id)));
+  }));
+}
+
+const str = (max, description) => ({ type: 'string', maxLength: max, description });
+
+export function createCastTools() {
+  return [
+    { name: 'cast.list', group: 'cast', risk: 'safe', description: "The Cast: Chandra's agents as people. Lists everyone, with name, status (proposed, named, building, ready, merged, left_out) and the agent each one is.",
+      parameters: { type: 'object', properties: { status: str(20, 'Only people with this status') }, additionalProperties: false },
+      execute: async ({ args }) => ({ cast: listEntities({ status: args?.status || undefined }).map(e => ({ id: e.id, name: e.name, status: e.status, agentId: e.agentId, profession: e.components?.identity?.profession || null })) }) },
+    { name: 'cast.person', group: 'cast', risk: 'safe', description: 'One person of the Cast: identity, look, and every other component built so far.',
+      parameters: { type: 'object', properties: { id: str(120, 'The cast id, e.g. person--mara-quinn') }, required: ['id'], additionalProperties: false },
+      execute: async ({ args }) => getEntity(String(args.id)) || { error: 'no such person' } },
+  ];
+}
