@@ -1289,24 +1289,32 @@ async function ownRigWork(job, modelPath, outDir, source) {
   job.stage = 'finding the skeleton';
   const sk = findSkeleton(mesh.positions);
   job.stage = 'weighting the mesh to the bones';
-  const skin = smoothWeights(skinWeights(mesh.positions, sk), mesh.indices), clips = animations(sk);
+  const skin = smoothWeights(skinWeights(mesh.positions, sk), mesh.indices);
   job.stage = 'posing every clip and measuring the stretch';
-  const measured = {}, poses = [];
-  for (const [name, C] of Object.entries(clips)) {
-    let worst = { p995: 1, max: 1 };
-    for (const i of [0, 3, 6, 9, 12, 15, 18, 21].filter(i => i < C.times.length)) {
-      const pose = poseJoints(sk, Object.fromEntries(Object.entries(C.rotations).map(([b, q]) => [b, q[i]])), C.hipsY[i]);
-      const posed = skinPositions(mesh.positions, sk, skin, pose), st = stretch(mesh.positions, posed, mesh.indices);
-      worst = { p995: Math.max(worst.p995, st.p995), max: Math.max(worst.max, st.max) };
-      if (i === 6) poses.push({ name, posed });
+  // every clip is posed and measured; where the mesh is joined (hands on the hips, feet touching) the clips are fitted
+  // to the figure the same way as on UniRig's skeletons (adaptClips): a tearing wave tries the other arm then goes,
+  // a tearing walk holds the arms and shortens the stride
+  const tried = new Map(), measure = o => {
+    const key = JSON.stringify(o); if (tried.has(key)) return tried.get(key).measured;
+    const clips = animations(sk, o), measured = {}, poses = [];
+    for (const [name, C] of Object.entries(clips)) {
+      let worst = { p995: 1, max: 1 };
+      for (const i of [0, 3, 6, 9, 12, 15, 18, 21].filter(i => i < C.times.length)) {
+        const pose = poseJoints(sk, Object.fromEntries(Object.entries(C.rotations).map(([b, q]) => [b, q[i]])), C.hipsY[i]);
+        const posed = skinPositions(mesh.positions, sk, skin, pose), st = stretch(mesh.positions, posed, mesh.indices);
+        worst = { p995: Math.max(worst.p995, st.p995), max: Math.max(worst.max, st.max) };
+        if (i === 6) poses.push({ name, posed });
+      }
+      measured[name] = worst;
     }
-    measured[name] = worst;
-  }
+    tried.set(key, { clips, measured, poses }); return measured;
+  };
+  const fit = adaptClips(measure), { clips, measured, poses } = tried.get(JSON.stringify(fit.options));
   const ok = measured.walk.p995 <= RIG_STRETCH_OK.p995 && measured.idle.max <= RIG_STRETCH_OK.idleMax;
   job.stage = 'writing the rigged model';
   const name = `${Date.now()}-${randomUUID().slice(0, 8)}.glb`;
   writeFileSync(join(MEDIA_DIR, name), buildRiggedGlb(mesh, sk, skin, clips));
-  noteMedia(name, 'rig', [`rigged model (walk, wave, idle): ${basename(modelPath)}`, { from: basename(modelPath), bones: Object.keys(sk.joints).length, clips: Object.keys(clips), stretch: measured }], { source: source === 'agent' ? 'agent' : 'looks' });
+  noteMedia(name, 'rig', [`rigged model (${Object.keys(clips).join(", ")}): ${basename(modelPath)}`, { from: basename(modelPath), bones: Object.keys(sk.joints).length, clips: Object.keys(clips), stretch: measured }], { source: source === 'agent' ? 'agent' : 'looks' });
   // a picture of the rest pose and one frame of each clip, front and side
   const S = 360, nm = normalize(mesh), tiles = [], rows = [{ name: 'rest', posed: mesh.positions }, ...poses];
   const scale = p => { const q = normalize({ ...mesh, positions: p }); return q.positions; };
@@ -1317,8 +1325,8 @@ async function ownRigWork(job, modelPath, outDir, source) {
   const preview = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;
   await sharp({ create: { width: S * rows.length, height: S * 2, channels: 3, background: '#181a20' } }).composite(tiles).png().toFile(join(MEDIA_DIR, preview));
   noteMedia(preview, 'rig-preview', [`rig poses (rest, ${poses.map(p => p.name).join(', ')}): ${basename(modelPath)}`, { from: name }], { source: source === 'agent' ? 'agent' : 'looks' });
-  writeFileSync(join(outDir, 'rig.json'), JSON.stringify({ model: basename(modelPath), rigged: name, joints: sk.joints, notes: sk.notes, stretch: measured, ok }, null, 1));
-  return { model: basename(modelPath), rigged: name, preview, bones: Object.keys(sk.joints).length, clips: Object.keys(clips), notes: sk.notes, stretch: measured, ok,
+  writeFileSync(join(outDir, 'rig.json'), JSON.stringify({ model: basename(modelPath), rigged: name, joints: sk.joints, notes: sk.notes, stretch: measured, ok, fitted: fit.report }, null, 1));
+  return { model: basename(modelPath), rigged: name, preview, bones: Object.keys(sk.joints).length, clips: Object.keys(clips), notes: [...sk.notes, ...fit.notes], fitted: fit.report, stretch: measured, ok,
     note: ok ? null : 'the model deforms more than a clean rig should (see stretch): fine for a preview, check it before using it in a game' };
 }
 
