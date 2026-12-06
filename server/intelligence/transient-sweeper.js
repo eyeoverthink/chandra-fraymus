@@ -15,6 +15,7 @@
  * (agent runs cap at 4 min, verifier loops at ~10 model calls, OPEG at one execute).
  */
 
+import { sweepInterruptedGigs } from '../bands/gig.js';
 import { mayRecoverAtBoot } from '../config.js';
 import { db } from '../db.js';
 import { publish } from '../fleet/bus.js';
@@ -30,6 +31,7 @@ export function sweepStaleTransients({ maxAgeMs = MAX_AGE_MS, trigger = 'manual'
   const cutoff = now() - maxAgeMs;
   const t = now();
   const result = { trigger, maxAgeMs, runs: 0, verification_loops: 0, opeg_proposals: 0, errors: [] };
+  try { const b = sweepInterruptedGigs({ before: cutoff, claimedOlderThan: now() - 2 * 3_600_000 }); result.band_gigs = b.gigs; result.band_dreams = b.dreams; } catch (e) { result.errors.push(`band_gigs: ${e.message.slice(0, 100)}`); }
   try {
     result.runs = db.prepare(`UPDATE runs SET status = 'error', error = COALESCE(error, 'swept: interrupted by restart'), updated_at = ? WHERE status IN ('running', 'queued') AND created_at < ?`).run(t, cutoff).changes;
   } catch (e) { result.errors.push(`runs: ${e.message.slice(0, 100)}`); }
@@ -100,6 +102,8 @@ export function sweepOrphansFromPreviousProcess() {
   // Content-to-Commerce runs are recorded as 'running' when launched and run in-process (2026-12-05)
   try { out.commerce_pipeline_runs = db.prepare(`UPDATE commerce_pipeline_runs SET status = 'error', issues = '["interrupted by restart"]' WHERE status = 'running' AND created_at < ?`).run(PROCESS_STARTED).changes; }
   catch (e) { if (!/no such table/.test(e.message)) console.error('[sweeper] orphan commerce runs:', e.message); }
+  // band gigs play in-process too (bands design): close them, free the band, return the goal and claimed dreams
+  try { out.band_gigs = sweepInterruptedGigs({ before: PROCESS_STARTED }).gigs; } catch (e) { console.error('[sweeper] orphan gigs:', e.message); }
   try { out.swarm_sessions = db.prepare(`UPDATE swarm_sessions SET status = 'error', synthesis = COALESCE(synthesis, ?) WHERE status = 'running' AND created_at < ?`).run(JSON.stringify({ synthesis: null, error: 'swept: interrupted by restart' }), PROCESS_STARTED).changes; }
   catch (e) { if (!/no such table/.test(e.message)) console.error('[sweeper] orphan swarms:', e.message); }
   return out;

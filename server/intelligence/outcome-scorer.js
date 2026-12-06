@@ -134,7 +134,7 @@ export function agentQualityStats(agentId, { windowMs = 7 * 86400_000, limit = 2
 export function fleetQualityStats({ windowMs = 7 * 86400_000 } = {}) {
   return db.prepare(
     `SELECT agent_id, COUNT(*) as n, AVG(quality) as mean, SUM(status = 'completed') as completed
-     FROM goal_executions WHERE quality IS NOT NULL AND started_at > ? GROUP BY agent_id ORDER BY mean DESC`
+     FROM goal_executions WHERE quality IS NOT NULL AND started_at > ? AND agent_id NOT LIKE 'band:%' GROUP BY agent_id ORDER BY mean DESC`
   ).all(now() - windowMs);
 }
 

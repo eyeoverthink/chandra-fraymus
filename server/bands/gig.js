@@ -131,3 +131,21 @@ export async function playGig(gigId, injected = {}) {
     return { status: anyDone ? 'scored' : 'failed', quality, ...review };
   } finally { playing = null; }
 }
+
+/** Close gigs a dead process left playing (or older than `before`), free their bands, return their goals to the queue
+ *  and their claimed dreams to waiting. The gig this process is playing right now is never touched. */
+export function sweepInterruptedGigs({ before = Date.now(), claimedOlderThan = before } = {}) {
+  const out = { gigs: 0, dreams: 0 };
+  let stuck = [];
+  try { stuck = db.prepare(`SELECT id, band_id, work_kind, work_id FROM band_gigs WHERE status = 'playing' AND COALESCE(started_at, created_at) < ?`).all(before).filter(g => g.id !== playing); }
+  catch (e) { if (!/no such table/.test(e.message)) console.error('[bands] sweep:', e.message); return out; }
+  for (const g of stuck) {
+    db.prepare(`UPDATE band_gigs SET status = 'failed', result = 'interrupted by restart', finished_at = ? WHERE id = ?`).run(now(), g.id);
+    db.prepare(`UPDATE bands SET status = 'ready' WHERE id = ? AND status = 'playing'`).run(g.band_id);
+    if (g.work_kind === 'goal') { try { db.prepare(`UPDATE goal_proposals SET status = 'proposed' WHERE id = ? AND status = 'executing'`).run(g.work_id); } catch (e) { console.error('[bands] sweep goal:', e.message); } }
+    out.gigs++;
+  }
+  try { out.dreams = db.prepare(`UPDATE research_items SET status = 'dream_new' WHERE source = 'dream' AND status = 'band_claimed' AND fetched_at < ?`).run(claimedOlderThan).changes; }
+  catch (e) { if (!/no such table/.test(e.message)) console.error('[bands] sweep dreams:', e.message); }
+  return out;
+}

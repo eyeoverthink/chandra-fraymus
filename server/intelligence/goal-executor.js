@@ -13,6 +13,7 @@
  * is constrained or the adaptive strategy suppresses goal-seeking.
  */
 
+import { isGigPlaying } from '../bands/gig.js';
 import { mayRecoverAtBoot } from '../config.js';
 import { randomUUID } from 'node:crypto';
 import { db } from '../db.js';
@@ -237,6 +238,8 @@ export async function executeGoal(goal, { trigger = 'manual' } = {}) {
 // adaptive suppression). Autonomous triggers never pass it.
 export async function runGoalExecutorCycle({ trigger = 'interval', goalId = null, force = false } = {}) {
   if (inFlight) return { executed: false, reason: 'in_flight', goalId: inFlight.goalId };
+  // a band gig and a goal run never share the one model slot (bands design, decision 7)
+  if (isGigPlaying()) return { executed: false, reason: 'band_playing' };
   if (!force) {
     try {
       if (isResourceConstrained()) {
