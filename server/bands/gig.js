@@ -10,6 +10,7 @@ import { db } from '../db.js';
 import { getGig, getBand, getTemplate, listInstruments, updateGig, recordTurn } from './store.js';
 import { scoreGig, reviewGig } from './review.js';
 import { ensureGoalExecutionsTable } from '../intelligence/goal-executions-schema.js';
+import { mayRecoverAtBoot } from '../config.js';
 
 export const HANDOFF_CHARS = 5000;
 const now = () => Date.now();
@@ -136,6 +137,7 @@ export async function playGig(gigId, injected = {}) {
  *  and their claimed dreams to waiting. The gig this process is playing right now is never touched. */
 export function sweepInterruptedGigs({ before = Date.now(), claimedOlderThan = before } = {}) {
   const out = { gigs: 0, dreams: 0 };
+  if (!mayRecoverAtBoot()) return out;   // a test process on the real data folder never closes live gigs
   let stuck = [];
   try { stuck = db.prepare(`SELECT id, band_id, work_kind, work_id FROM band_gigs WHERE status = 'playing' AND COALESCE(started_at, created_at) < ?`).all(before).filter(g => g.id !== playing); }
   catch (e) { if (!/no such table/.test(e.message)) console.error('[bands] sweep:', e.message); return out; }
