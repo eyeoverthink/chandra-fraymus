@@ -285,6 +285,57 @@ export function startDreamBridge() {
 }
 export function stopDreamBridge() { if (timer) clearInterval(timer); timer = null; }
 
+// ── Tools for the dream team (2026-12-06, Vaughn: "forge a dream team") ─────────────────────────────────────────────
+// 716 kept dreams waited while the bridge translated at most 8 a day. These tools let agents work the backlog
+// through the same checks (translateItem validates every experiment and code answer) — translate never posts,
+// merges or changes anything itself: an experiment is run and judged by the kernel, code goes to a branch a person
+// merges. Batches are single-flight (the bridge refuses a second batch while one runs), so a team cannot overload
+// the model pool. `dreams.skip` sets aside a dream that adds nothing (a repeat, or only "agent X scored low" —
+// agent quality already steers selection and retirement), recording who and why; it never deletes.
+export function createDreamBridgeTools() {
+  const waitingCount = () => db.prepare("SELECT COUNT(*) n FROM research_items WHERE source = 'dream' AND status = 'dream_new'").get().n;
+  return [
+    {
+      name: 'dreams.status', group: 'dreams', risk: 'safe',
+      description: 'The dream backlog: how many kept dreams wait to be turned into experiments, code or ideas, how many were translated or set aside, and the oldest waiting ones (id and lesson).',
+      parameters: { type: 'object', properties: { limit: { type: 'number', description: 'how many waiting dreams to list (1-40, default 15)' } } },
+      execute: async ({ args = {} } = {}) => {
+        const limit = Math.min(40, Math.max(1, parseInt(args.limit, 10) || 15));
+        const by = Object.fromEntries(db.prepare("SELECT status, COUNT(*) n FROM research_items WHERE source = 'dream' GROUP BY status").all().map(r => [r.status, r.n]));
+        const oldest = db.prepare("SELECT id, title FROM research_items WHERE source = 'dream' AND status = 'dream_new' ORDER BY published_at ASC LIMIT ?").all(limit);
+        return { waiting: by.dream_new || 0, translated: by.translated || 0, setAside: by.ignored || 0, batchRunning: bridging, oldest };
+      },
+    },
+    {
+      name: 'dreams.translate', group: 'dreams', risk: 'safe',
+      description: 'Translate the next batch of waiting dreams (oldest first, 1-10) into a kernel experiment, a code proposal, an idea for the verifier, or none — the same validated path the hourly bridge uses. One batch at a time.',
+      parameters: { type: 'object', properties: { max: { type: 'number', description: 'dreams in this batch, 1-10 (default 5)' } } },
+      execute: async ({ args = {} } = {}) => {
+        if (bridging) return { ran: false, reason: 'a batch is already running; check dreams.status and try again later' };
+        if (isResourceConstrained()) return { ran: false, reason: 'the machines are under pressure right now; try again in a few minutes' };
+        const max = Math.min(10, Math.max(1, parseInt(args.max, 10) || 5));
+        const r = await runDreamBridge({ max, force: true });
+        return { ...r, stillWaiting: waitingCount() };
+      },
+    },
+    {
+      name: 'dreams.skip', group: 'dreams', risk: 'safe',
+      description: 'Set aside waiting dreams that add nothing (a repeat of another dream, or only "agent X did well/badly on a goal" — agent quality is already handled elsewhere). Give the dream ids from dreams.status and one reason. Nothing is deleted.',
+      parameters: { type: 'object', properties: { ids: { type: 'array', items: { type: 'string' }, description: 'dream ids like dream:12947 (at most 40)' }, reason: { type: 'string', description: 'why these add nothing' } }, required: ['ids', 'reason'] },
+      execute: async ({ args = {} } = {}, ctx) => {
+        const ids = (Array.isArray(args.ids) ? args.ids : []).map(String).filter(id => /^dream:\d+$/.test(id)).slice(0, 40);
+        const reason = String(args.reason || '').trim().slice(0, 200);
+        if (!ids.length || !reason) return { error: 'give dream ids (dream:<n>) and a reason' };
+        const who = ctx?.agentId || ctx?.agent?.id || 'agent';
+        const upd = db.prepare("UPDATE research_items SET status = 'ignored', translate_note = ?, fetched_at = ? WHERE id = ? AND source = 'dream' AND status = 'dream_new'");
+        let n = 0;
+        for (const id of ids) n += upd.run(`set aside by ${who}: ${reason}`, now(), id).changes;
+        return { setAside: n, notWaiting: ids.length - n, stillWaiting: waitingCount() };
+      },
+    },
+  ];
+}
+
 export function installDreamBridgeRoutes(app) {
   const route = fn => async (req, res, next) => { try { await fn(req, res); } catch (e) { next(e); } };
   app.get('/api/intelligence/dreams/bridge', route((_req, res) => res.json(dreamBridgeStatus())));
