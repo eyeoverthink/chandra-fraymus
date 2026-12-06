@@ -13,7 +13,8 @@ import { vectorImage, vectorVideo, MAX_VECTOR_SECONDS } from './vector-render.js
 import { join, basename } from 'node:path';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
-import { DATA_DIR } from '../../config.js';
+import { DATA_DIR, PORT } from '../../config.js';
+import { figureBox } from '../take-render.js';
 import { LOOKS, LOOK_NAMES, lookInfo, convertImage, convertVideo, animateStill, CAMERA_MOVE_NAMES, shelfFile, saveUpload, coverPng, measureMotion, shelveClip, MOTION_MIN, containPng, turntableVideo,
   probe, frameRate, lastFramePng, fitExtension, joinContinuation, greyEnds, seamScore, SEAM, RIGS, RIG_NAMES, rigFilm, followScore, greyFrames, FOLLOW, run as runCmd, planPieces, overlapDrift, crossfadeJoin } from './convert.js';
 import { parseGlb, normalize, renderMesh, pictureSampler, coverage, buildGlb } from './mesh3d.js';
@@ -631,15 +632,64 @@ export function takeFolder(take) {
  * (121 frames at 24 fps); `start` picks where in the take. The result is measured twice before it goes on the shelf:
  * it must move (MOTION_MIN) and it must follow the take (followScore against the depth video it was given).
  */
-export function startFromTake({ take, prompt, anchor = null, start = 0, seconds = 5, format = '16:9', steps, seed, look = null, series = null, cast = null, grade = true, sound = true, bed = null, hit = false, source = 'api' }) {
+/**
+ * A reference picture that is both the shot and the cast member: a one-second, reference-free pass of the shot gives
+ * a realistic first frame; the take's own page, drawn with and without its characters, says where the character
+ * stands; the figure Wan drew there is erased (each row blended from the street either side) and the cast member's
+ * cut-out (U²-Net) is placed there, dimmed toward the night street's light. Falls back to the bare cast picture,
+ * saying why, when any step cannot be done.
+ */
+async function castSceneReference({ job, outDir, t, from, w, h, worker, control, castPath, site, spec }) {
+  const bare = async why => ({ bytes: await coverPng(readFileSync(castPath), w, h), how: 'the cast picture as it is', why });
+  let takeJson; try { takeJson = JSON.parse(readFileSync(join(t.dir, 'take.json'), 'utf8')); } catch { return bare('the take has no take.json'); }
+  const slug = String(site || takeJson.site || '').replace(/^\/?sites\//, '').replace(/\/.*$/, '');
+  if (!slug) return bare('the take does not say which page it was filmed in (pass site)');
+  job.stage = 'finding where the character stands';
+  let fb; try { fb = await figureBox({ url: `http://127.0.0.1:${PORT}/sites/${slug}/`, take: takeJson, t: from, aspect: takeJson.aspect || '16:9' }); } catch (e) { return bare(`could not open the page (${clip(e.message, 120)})`); }
+  if (!fb.box) return bare('no character in view at the first moment of the take');
+  // the first second of the shot, with no reference
+  job.stage = `${worker.name}: a first second of the shot, to build the reference`;
+  const ctl1 = join(outDir, 'control-ref.mp4');
+  await runCmd('ffmpeg', ['-v', 'error', '-y', '-i', control, '-frames:v', '25', '-c:v', 'libx264', '-crf', '12', '-pix_fmt', 'yuv420p', ctl1]);
+  let first;
+  try {
+    const r = await runOnWorker(worker, { id: `${job.id}-ref`, kind: 'control', spec: { ...spec, frames: 25 }, files: { 'control.mp4': readFileSync(ctl1) }, purpose: `reference pass for ${job.id}` },
+      { outDir: join(outDir, 'ref-pass'), onProgress: s => { job.stage = `${worker.name}: reference pass: ${s}`; }, timeoutMs: 1_200_000 });
+    const c = r.outputs.find(o => o.name === 'clip.mp4'); if (!c) return bare('the reference pass made no clip');
+    first = join(outDir, 'ref-first.png');
+    await runCmd('ffmpeg', ['-v', 'error', '-y', '-i', c.path, '-frames:v', '1', first]);
+  } catch (e) { return bare(`the reference pass failed (${clip(e.message, 160)})`); }
+  // the cast member, cut out
+  job.stage = 'cutting the cast member out of their picture';
+  let cutPath;
+  try { const lw = await layersWork({ id: `${job.id}-cut` }, castPath, { plate: 'fill', source: 'from-take' }); cutPath = join(MEDIA_DIR, lw.subject); } catch (e) { return bare(`could not cut the cast member out (${clip(e.message, 160)})`); }
+  // compose at the film's size
+  const base = await sharp(first).resize(w, h, { fit: 'cover' }).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  const W = base.info.width, H = base.info.height, px = base.data, b = fb.box;
+  const bx0 = Math.max(0, Math.floor((b.x - b.w * 0.15) * W)), bx1 = Math.min(W - 1, Math.ceil((b.x + b.w * 1.15) * W)), by0 = Math.max(0, Math.floor((b.y - b.h * 0.08) * H)), by1 = Math.min(H, Math.ceil((b.y + b.h * 1.04) * H));
+  for (let y = by0; y < by1; y++) for (let x = bx0 + 1; x < bx1; x++) { const u = (x - bx0) / (bx1 - bx0); for (let c = 0; c < 3; c++) px[(y * W + x) * 3 + c] = Math.round(px[(y * W + bx0) * 3 + c] * (1 - u) + px[(y * W + bx1) * 3 + c] * u); }
+  const trimmed = await sharp(cutPath).trim().toBuffer();
+  const figH = Math.max(8, Math.round(b.h * H * 1.08));
+  const fig = await sharp(trimmed).resize({ height: figH }).modulate({ brightness: 0.75 }).png().toBuffer();
+  const fm = await sharp(fig).metadata();
+  const bytes = await sharp(px, { raw: { width: W, height: H, channels: 3 } }).composite([{ input: fig, left: Math.round(b.cx * W - fm.width / 2), top: Math.round(b.feetY * H - figH) }]).png().toBuffer();
+  writeFileSync(join(outDir, 'cast-reference.png'), bytes);
+  return { bytes, how: 'the cast member placed where their character stands, in a first pass of this shot', box: b };
+}
+
+export function startFromTake({ take, prompt, anchor = null, start = 0, seconds = 5, format = '16:9', steps, seed, look = null, series = null, cast = null, grade = true, sound = true, bed = null, hit = false, site = null, source = 'api' }) {
   const S = requireSeries(series), C = requireCast(cast);
-  if (!anchor && C[0] && castReference(C[0])) anchor = castReference(C[0]);   // the cast's look, from its first view
+  // with a cast member and no picture given, the reference is composed: the cast member placed where their character
+  // stands in a first, reference-free pass of this very shot ('cast'). The bare studio picture as reference turned the
+  // whole film into a drawing (series match 0.90 → 0.74); the composed one kept it real (0.93) — 2026-12-05.
+  const castRef = C[0] && castReference(C[0]) ? castReference(C[0]) : null;
+  if (!anchor && castRef) anchor = 'cast';
   const what = String(prompt || '').trim();
   if (what.length < 3) throw Object.assign(new Error('say what the film should look like (prompt): the place, light, style'), { status: 400 });
   if (look && !LOOKS[look]) throw unknownLook(look);
   const t = takeFolder(take);
   // anchor: a shelf picture whose look to follow, 'take' = the take's own colour frame, 'none' = the prompt alone
-  const anchorMode = !anchor || anchor === 'none' ? 'none' : anchor === 'take' ? 'take' : 'file';
+  const anchorMode = !anchor || anchor === 'none' ? 'none' : anchor === 'take' ? 'take' : anchor === 'cast' ? (castRef ? 'cast' : 'none') : 'file';
   const anchorPath = anchorMode === 'file' ? shelfFile(anchor) : null;
   if (anchorPath && isVideo(anchorPath)) throw Object.assign(new Error('anchor must be a picture'), { status: 400 });
   const [w, h] = MOTION_SIZES[format] || MOTION_SIZES['16:9'];
@@ -659,8 +709,14 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
     const control = join(outDir, 'control.mp4');
     const vf = `fps=${CONTROL_FPS},scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}`;
     await runCmd('ffmpeg', ['-v', 'error', '-y', '-ss', String(from), '-i', join(t.dir, 'depth.mp4'), '-vf', vf, '-frames:v', String(total), '-c:v', 'libx264', '-crf', '12', '-pix_fmt', 'yuv420p', control]);
-    let refBytes = null;
+    let refBytes = null, castScene = null;
     if (anchorMode === 'file') refBytes = await coverPng(readFileSync(anchorPath), w, h);
+    else if (anchorMode === 'cast') {
+      const sp0 = withSeries(what + castPrompt(C), null, S);
+      castScene = await castSceneReference({ job, outDir, t, from, w, h, worker: picked.worker, control, castPath: shelfFile(castRef), site,
+        spec: { prompt: sp0.prompt, ...(sp0.negative ? { negative: `static, still image, blurry, low quality, distorted, morphing, melting, text, watermark, ${sp0.negative}` } : {}), width: w, height: h, seed: pieceSeed, ...(steps ? { steps: Number(steps) } : {}) } });
+      refBytes = castScene.bytes;
+    }
     else if (anchorMode === 'take') {
       const first = join(outDir, 'first-colour.png');
       await runCmd('ffmpeg', ['-v', 'error', '-y', '-ss', String(from), '-i', join(t.dir, 'color.mp4'), '-frames:v', '1', first]);
@@ -709,13 +765,13 @@ export function startFromTake({ take, prompt, anchor = null, start = 0, seconds 
     // the look across joins is reported, not yet a gate: LOOK's limit is not calibrated on real films
     const broken = drifts.filter(d => !d.ok);
     const lookNote = broken.length ? `the look may change at ${broken.map(d => `join ${d.join} (difference ${d.diff}, limit ${d.limit})`).join(', ')}` : null;
-    const anchorLabel = anchorMode === 'file' ? basename(anchorPath) : anchorMode === 'take' ? "the take's colour frame" : 'none (prompt only)';
+    const anchorLabel = anchorMode === 'file' ? basename(anchorPath) : anchorMode === 'take' ? "the take's colour frame" : anchorMode === 'cast' ? `${castScene?.how}${castScene?.why ? ` (${castScene.why})` : ''}` : 'none (prompt only)';
     // a series grades the whole film with one LUT (grade.cube beside it), so every piece and join shares one colour
     let finalFilm = film, graded = null;
     if (S && grade !== false) { job.stage = `grading to ${S.name}`; graded = await gradeToSeries(film, S, join(outDir, 'film-graded.mp4')); finalFilm = graded.out; }
     let soundPass = null;
     if (sound !== false) { job.stage = 'laying the sound'; soundPass = await addSoundPass(finalFilm, join(outDir, 'film-sound.mp4'), { prompt: what, bed, hitAt: hit ? 0.1 : null }); finalFilm = join(outDir, 'film-sound.mp4'); }
-    const params = { engine: detail.engine || 'wan2.2-fun-control-5b', take: t.id, start: from, frames: total, pieces: plan.length, size: `${w}x${h}`, steps: detail.steps, seed: pieceSeed, anchor: anchorLabel, paintedOn: picked.worker.name, motion: motion.overall, follow: follow.follow, folder: outDir, joins: drifts };
+    const params = { engine: detail.engine || 'wan2.2-fun-control-5b', take: t.id, start: from, frames: total, pieces: plan.length, size: `${w}x${h}`, steps: detail.steps, seed: pieceSeed, anchor: anchorLabel, castReference: castScene?.box ? 'cast-reference.png' : null, paintedOn: picked.worker.name, motion: motion.overall, follow: follow.follow, folder: outDir, joins: drifts };
     if (graded) Object.assign(params, { graded: true, matchBefore: graded.before.score, matchAfter: graded.after.score });
     if (soundPass) params.sound = soundPass.bed;
     const made = shelveClip(readFileSync(finalFilm), { op: 'from-take', note: what, params, source: source === 'agent' ? 'agent' : 'looks' });
@@ -1631,7 +1687,7 @@ export function createLooksTools() {
       execute: async ({ args }) => started(startVector({ ...args, source: 'agent' }), `Tracing ${args.file} as ${VECTOR_STYLES[args.style || 'cutout']?.label || 'vector art'}`) },
     { name: 'looks.from_take', group: 'looks', risk: 'safe', ownsReply: true,
       description: 'Turn a camera take recorded in a walkable city into a film: Wan 2.2 Fun Control follows the take\'s depth video (layout and camera move) and paints it as the prompt says (place, light, style), up to 30 s (filmed in 5 s pieces that keep one look). Pass the take id from a rendered take (take-xxxxxxxx); optionally an anchor picture from the shelf for the look. Runs on fraymus-home\'s card and takes a few minutes; the film is kept only if it moves and follows the take. Returns a job id.',
-      parameters: { type: 'object', properties: { take: str(20, 'Rendered take id, like take-69bb621c', { minLength: 13 }), prompt: str(600, 'What the film should look like: place, light, style', { minLength: 3 }), anchor: str(160, 'Optional: a shelf picture whose look to follow, or "take" for the take colour frame; default none = the prompt sets the look'), start: { type: 'number', minimum: 0, maximum: 60, description: 'Seconds into the take' }, seconds: { type: 'integer', minimum: 1, maximum: 30, description: 'How much of the take to film; over 5 s it is filmed in pieces joined into one' }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum, series: str(60, 'A series bible id: its style is pasted into every piece and the film is colour-graded to it'), cast: { type: 'array', items: { type: 'string', maxLength: 120 }, description: 'Cast entry ids: their descriptions go into the prompt; the first one\'s view is the reference picture when no anchor is given' }, grade: { type: 'boolean', description: 'With a series: grade the film to it (default true)' } }, required: ['take', 'prompt'], additionalProperties: false },
+      parameters: { type: 'object', properties: { take: str(20, 'Rendered take id, like take-69bb621c', { minLength: 13 }), prompt: str(600, 'What the film should look like: place, light, style', { minLength: 3 }), anchor: str(160, 'Optional: a shelf picture whose look to follow, "take" for the take colour frame, or "cast" (the default when a cast member is given) = the cast member placed where their character stands in a first pass of the shot; otherwise none = the prompt sets the look'), site: str(120, 'Optional: the /sites/<slug>/ page the take was filmed in, for takes recorded before takes saved it'), start: { type: 'number', minimum: 0, maximum: 60, description: 'Seconds into the take' }, seconds: { type: 'integer', minimum: 1, maximum: 30, description: 'How much of the take to film; over 5 s it is filmed in pieces joined into one' }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] }, look: lookEnum, series: str(60, 'A series bible id: its style is pasted into every piece and the film is colour-graded to it'), cast: { type: 'array', items: { type: 'string', maxLength: 120 }, description: 'Cast entry ids: their descriptions go into the prompt; the first one\'s view is the reference picture when no anchor is given' }, grade: { type: 'boolean', description: 'With a series: grade the film to it (default true)' } }, required: ['take', 'prompt'], additionalProperties: false },
       execute: async ({ args }) => started(startFromTake({ ...args, source: 'agent' }), `Filming take ${args.take}`) },
     { name: 'looks.cast_views', group: 'looks', risk: 'safe', ownsReply: true,
       description: 'Make reference views of a cast entry (a character, product or place in a series): a character or product is turned around by Wan 2.2 and six views are taken (its picture is painted first from its description when it has none); a place gets three empty plates. The views and a sheet page go on the shelf and become what looks.motion and looks.from_take use when given that cast entry. Runs on fraymus-home; a few minutes. Returns a job id.',

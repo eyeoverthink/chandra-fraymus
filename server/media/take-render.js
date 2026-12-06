@@ -69,6 +69,32 @@ function encoder(file, fps) {
 }
 
 /**
+ * Where the city's characters stand on screen at moment `t` of a take: the depth pass drawn with and without them
+ * (same moment, traffic held still) — the pixels that differ are exactly the characters. Returns the box as fractions
+ * of the frame {x, y, w, h, feetY, cx} (null when no character is in view), and the frame size it was measured at.
+ */
+export async function figureBox({ url, take, t = 0, aspect = '16:9' }) {
+  const [w, h] = ASPECTS[aspect] || ASPECTS['16:9'];
+  return withBrowserPage(async page => {
+    await page.setViewport({ width: w, height: h });
+    await page.goto(url, { waitUntil: 'load', timeout: 60_000 });
+    await page.waitForFunction(() => window.__chandraCity && typeof window.__chandraCity.renderFrame === 'function', { timeout: 60_000 });
+    await page.evaluate(() => window.__chandraCity.freeze(true));
+    return page.evaluate(async (tk, t) => {
+      const C = window.__chandraCity;
+      const grab = hide => new Promise(res => { const img = new Image(); img.onload = () => res(img); img.src = C.renderFrame({ take: tk, t, pass: 'depth', time: t, dt: 0, hideFigures: hide, type: 'image/png' }); });
+      const a = await grab(false), b = await grab(true);
+      const W = a.width, H = a.height, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+      const g = cv.getContext('2d'); g.drawImage(a, 0, 0); const da = g.getImageData(0, 0, W, H).data; g.drawImage(b, 0, 0); const db = g.getImageData(0, 0, W, H).data;
+      let x0 = W, y0 = H, x1 = -1, y1 = -1, n = 0;
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 4; if (Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]) > 24) { n++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } }
+      if (n < 30) return { box: null, width: W, height: H };
+      return { box: { x: x0 / W, y: y0 / H, w: (x1 - x0 + 1) / W, h: (y1 - y0 + 1) / H, feetY: (y1 + 1) / H, cx: (x0 + x1 + 1) / 2 / W }, pixels: n, width: W, height: H };
+    }, take, t);
+  });
+}
+
+/**
  * Replay `take` on the page at `url`; write one mp4 per pass into `outDir`.
  * Returns { files: {pass: path}, frames, seconds, stats: {pass: {first, last, meanStd}} }.
  */
@@ -130,7 +156,8 @@ async function runJob(job, take) {
   const outDir = join(DATA_DIR, 'creations', job.id);
   try {
     mkdirSync(outDir, { recursive: true });
-    writeFileSync(join(outDir, 'take.json'), JSON.stringify(take));
+    // the site travels with the take, so later steps (a film's cast reference) can open the same page
+    writeFileSync(join(outDir, 'take.json'), JSON.stringify({ ...take, site: job.site, aspect: job.aspect }));
     const r = await renderTake({ url: `http://127.0.0.1:${PORT}/sites/${job.site}/`, take, aspect: job.aspect, passes: job.passes, outDir, onProgress: p => { job.progress = +p.toFixed(2); } });
     const shelf = {};
     for (const [pass, file] of Object.entries(r.files)) {

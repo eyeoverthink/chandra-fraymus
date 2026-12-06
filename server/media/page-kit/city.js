@@ -1239,8 +1239,8 @@
       gl.depthMask(true); gl.depthFunc(gl.LESS); bind(groundG); gl.drawArrays(gl.TRIANGLES, 0, groundG.count);
       bind(solidG); gl.drawArrays(gl.TRIANGLES, 0, solidG.count);
       if (townG) { bind(townG); gl.drawArrays(gl.TRIANGLES, 0, townG.count); }
-      if (figG) { bind(figG); gl.drawArrays(gl.TRIANGLES, 0, figG.count); }
-      var afc = animFigures(now);
+      if (figG && !figuresHidden) { bind(figG); gl.drawArrays(gl.TRIANGLES, 0, figG.count); }
+      var afc = figuresHidden ? 0 : animFigures(now);
       if (afc) { gl.bindBuffer(gl.ARRAY_BUFFER, animBuf); gl.bufferData(gl.ARRAY_BUFFER, animArr.subarray(0, afc * 14), gl.DYNAMIC_DRAW); bind({ buf: animBuf }); gl.drawArrays(gl.TRIANGLES, 0, afc); }
       gl.depthMask(false); gl.depthFunc(gl.LEQUAL); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -6);
       bind(overG); gl.drawArrays(gl.TRIANGLES, 0, overG.count);
@@ -1272,7 +1272,7 @@
     // ground, faces the walker's start, casts a shadow, blocks walking, and Enter shows its card. Triangles arrive as
     // base64 Float32 (9 numbers each, metres, feet at y 0) with one RGB colour per triangle; drawn flat-shaded, each
     // normal turned outward from the figure's middle (generated meshes keep no single winding).
-    var figures = [], figG = null;
+    var figures = [], figG = null, figuresHidden = false;   // renderFrame({hideFigures}) draws a moment without them
     // characters that move (a rigged clip baked by the server: figures.js animatedPayload) are rebuilt every frame
     var animFigs = [], animArr = new Float32Array(0), animBuf = gl.createBuffer();
     function b64(s, T) { var bin = atob(s), u = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new T(u.buffer); }
@@ -1413,7 +1413,9 @@
         if (p) setPose(p);
         if (o.take && o.take.fov) FOV = o.take.fov;
         var tms = (o.time != null ? o.time : (o.t || 0)) * 1000;
+        figuresHidden = !!o.hideFigures;
         draw(t0 + tms, o.dt != null ? o.dt : 1 / 24, PASSES[o.pass] || 0);
+        figuresHidden = false;
         var url = canvas.toDataURL(o.type || 'image/jpeg', o.quality || 0.9);
         if (!o.stats) return url;
         // brightness spread of a small copy, read in the same task (the drawing buffer is not kept after it)
