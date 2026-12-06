@@ -303,3 +303,28 @@ test('a builder resume after a voice pick is not a new night build', async () =>
   const started = entityLog(id, { limit: 200 }).filter(l => l.action === 'build_started').map(l => JSON.parse(l.detail));
   assert.ok(started.some(d => d.resume === 'voice'));
 });
+
+test('redo views re-runs views and every step after it; the chosen voice survives; old face references are cleared', async () => {
+  const id = person('Gil Redo');
+  const m = makers();
+  await buildPerson(id, { makers: m });
+  await chooseVoice(id, 1, { base });
+  assert.equal((await buildPerson(id, { makers: m })).status, 'ready');
+  setStatus(id, 'building');   // as a person whose look Vaughn wants painted again
+  const voice = getComponent(id, 'voice');
+  const castId = getComponent(id, 'look').cast;
+  const m2 = makers();
+  const realFaces = m2.startCastFaces;
+  let facesAtRerun = 'not called';
+  m2.startCastFaces = args => { facesAtRerun = getCast(castId).faces; return realFaces(args); };
+  restartBuild(id, { redo: 'views', makers: m2 });
+  assert.equal(getComponent(id, 'look').views, undefined);
+  assert.equal(getComponent(id, 'body').avatar, undefined);
+  assert.equal(getCast(castId).lora, null);
+  assert.equal(await settle(id), 'build_ready');
+  for (const k of ['views', 'likeness', 'faces', 'avatar', 'model_prep', 'rig', 'rigid', 'poses', 'motion']) assert.equal(m2.calls[k], 1, `${k} ran again`);
+  assert.equal(m2.calls.voice, undefined, 'no new voice candidates');
+  assert.equal(facesAtRerun, null, 'the old face references were cleared before faces ran again');
+  assert.deepEqual(getComponent(id, 'voice'), voice);
+  assert.equal(getEntity(id).status, 'ready');
+});

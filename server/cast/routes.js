@@ -2,7 +2,8 @@
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { DATA_DIR } from '../config.js';
-import { listEntities, getEntity, entityLog, exportEntity } from './store.js';
+import { listEntities, getEntity, entityLog, exportEntity, importEntity } from './store.js';
+import { ensureCastSeries } from '../media/series.js';
 import { startNaming, namingJob, approveIdentities, leaveOut, withProblems } from './service.js';
 import { duplicateGroups, applyMerge, undoMerge } from './merge.js';
 import { designCandidates, chooseVoice } from './voice.js';
@@ -108,7 +109,7 @@ export function installCastRoutes(app, deps = {}) {
     const agentId = req.body?.agentId;
     if (typeof agentId !== 'string' || !agentId) throw fail(400, 'agentId is required');
     if (!getEntity(String(req.params.id))) throw fail(404, 'no such entity');
-    try { res.json(undoMerge(String(req.params.id), agentId)); } catch (e) { throw fail(400, e.message); }
+    try { res.json(undoMerge(String(req.params.id), agentId)); } catch (e) { throw fail(e.status || 400, e.message); }
   }));
   app.post('/api/cast/:id/leave-out', route(async (req, res) => {
     if (!getEntity(String(req.params.id))) throw fail(404, 'no such entity');
@@ -119,6 +120,16 @@ export function installCastRoutes(app, deps = {}) {
     if (!getEntity(id)) throw fail(404, 'no such entity');
     res.json(exportEntity(id, join(DATA_DIR, 'cast-exports', id)));
   }));
+}
+
+/**
+ * Bring an exported person back. The 'cast' series is made sure of first (here, not in store.js, which series.js
+ * reaches through voices.js — importing series.js there would make a cycle), so a re-inserted series_cast row is
+ * never left without its series.
+ */
+export function importCastPerson(dir) {
+  ensureCastSeries();
+  return importEntity(dir);
 }
 
 const str = (max, description) => ({ type: 'string', maxLength: max, description });

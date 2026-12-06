@@ -11,7 +11,7 @@ import { getEntity, listEntities, setStatus, getComponent, setComponent, logEnti
 import { designCandidates } from './voice.js';
 import { rigidBodies } from './rigid.js';
 import { agentFacts } from './agents.js';
-import { QUESTIONS, createCast, getCast, ensureCastSeries } from '../media/series.js';
+import { QUESTIONS, createCast, getCast, ensureCastSeries, setCastViews, setCastLora, setCastFaces } from '../media/series.js';
 import { refsOf, faceVerdict, MIN_FACE_PX } from '../media/looks/face-id.js';
 import { shelfFile } from '../media/looks/convert.js';
 import { parseGlb } from '../media/looks/mesh3d.js';
@@ -282,8 +282,11 @@ const STEP_KEYS = { look_entry: ['look', 'cast'], views: ['look', 'views'], like
 const httpError = (status, message) => Object.assign(new Error(message), { status });
 
 /**
- * Start a stopped build again (Vaughn's call from the panel). `redo` clears one step's recorded result so that step
- * runs again (only that step: later steps keep what they made); `acceptFace` accepts the face clash the last build
+ * Start a stopped build again (Vaughn's call from the panel). `redo` clears that step's recorded result and the result
+ * of every step after it (they were made from the old one: a LoRA trained on old views, face references, the avatar…),
+ * so all of them run again; the chosen voice is kept unless the redo is the voice itself (a voice does not depend on
+ * the look). The series cast entry's views / LoRA / face references are cleared the same way, so the faces check
+ * compares against fresh references. `acceptFace` accepts the face clash the last build
  * stopped on. The build runs in the background; buildPerson logs build_started before its first await, so the last
  * outcome resets at once. → {started: true, id}
  */
@@ -300,12 +303,27 @@ export function restartBuild(entityId, { redo = null, acceptFace = false, makers
     accepted = last.clash;
   }
   db.transaction(() => {
-    if (redo === 'voice') setComponent(entityId, 'voice', {});
-    else if (redo) {
-      const [comp, key] = STEP_KEYS[redo];
-      const data = { ...(getComponent(entityId, comp) || {}) };
-      delete data[key];
-      setComponent(entityId, comp, data);
+    if (redo) {
+      const from = BUILD_STEPS.indexOf(redo);
+      const steps = BUILD_STEPS.slice(from).filter(st => st !== 'voice' || redo === 'voice');
+      const castId = getComponent(entityId, 'look')?.cast;   // read before look_entry's key is cleared
+      const byComp = {};
+      for (const st of steps) {
+        if (st === 'voice') { setComponent(entityId, 'voice', {}); continue; }
+        const [comp, key] = STEP_KEYS[st];
+        (byComp[comp] ||= []).push(key);
+      }
+      for (const [comp, keys] of Object.entries(byComp)) {
+        const data = { ...(getComponent(entityId, comp) || {}) };
+        for (const k of keys) delete data[k];
+        setComponent(entityId, comp, data);
+      }
+      if (castId && getCast(castId)) {
+        if (steps.includes('views')) setCastViews(castId, { views: [], sheet: null });
+        if (steps.includes('likeness')) setCastLora(castId, null);
+        if (steps.includes('faces')) setCastFaces(castId, null);
+      }
+      logEntity(entityId, { action: 'build_redo', detail: { from: redo, cleared: steps } });
     }
     if (accepted) logEntity(entityId, { component: 'look', action: 'face_accepted', detail: { with: accepted } });
     logEntity(entityId, { action: 'build_retry', detail: { redo, acceptFace: !!accepted, by } });

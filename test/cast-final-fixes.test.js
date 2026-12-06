@@ -14,7 +14,7 @@ import { createEntity, getEntity, setComponent, setStatus, exportEntity, importE
 import { duplicateGroups, applyMerge, undoMerge } from '../server/cast/merge.js';
 import { designCandidates } from '../server/cast/voice.js';
 import { castBuilderInfo } from '../server/cast/build.js';
-import { installCastRoutes, createCastTools } from '../server/cast/routes.js';
+import { installCastRoutes, createCastTools, importCastPerson } from '../server/cast/routes.js';
 import { createCast, getCast, setCastLora, deleteSeries, ensureCastSeries, installSeriesRoutes } from '../server/media/series.js';
 
 db.exec(`CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, run_id TEXT, role TEXT NOT NULL, content TEXT, tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at INTEGER);
@@ -100,6 +100,19 @@ test('a merged-away agent\'s person becomes merged, and undo gives back their st
   assert.equal(isRetired('twin-quiet'), false);
 });
 
+test('undo-merge route maps undoMerge statuses', async () => {
+  const p = createEntity({ name: 'Busy Twin Person', agentId: 'twin-busy' });
+  const { entityId } = applyMerge({ keep: 'twin-hand', merge: ['twin-busy'], similarity: 0.99 }, agents);
+  let r = await post(`/api/cast/${entityId}/undo-merge`, { agentId: 'not-merged' });
+  assert.equal(r.status, 400);
+  r = await post(`/api/cast/person--nobody-x/undo-merge`, { agentId: 'twin-busy' });
+  assert.equal(r.status, 404);
+  r = await post(`/api/cast/${entityId}/undo-merge`, { agentId: 'twin-busy' });
+  assert.equal(r.status, 200);
+  assert.equal(getEntity(p.id).status, 'proposed');
+  assert.throws(() => undoMerge('person--nobody-x', 'twin-busy'), e => e.status === 404);
+});
+
 test('import refuses unsafe file entries and touches nothing', () => {
   const cases = [
     [{ ref: 'a.png', kind: 'shelf', stored: 'sub/a.png' }, /bad stored file name/],
@@ -142,7 +155,9 @@ test('export carries the series cast row and its LoRA; import brings both back u
   assert.ok(out.files.some(f => f.kind === 'lora' && f.ref === `${token}.safetensors`));
   db.prepare('DELETE FROM series_cast WHERE id = ?').run(entry.id);
   rmSync(join(DATA_DIR, 'loras', `${token}.safetensors`));
-  const imp = importEntity(dir);
+  db.prepare("DELETE FROM series WHERE id = 'cast'").run();   // a fresh install: the import makes sure of the series
+  const imp = importCastPerson(dir);
+  assert.ok(db.prepare("SELECT 1 FROM series WHERE id = 'cast'").get(), 'the cast series exists, so the row is not orphaned');
   assert.equal(imp.seriesCast, entry.id);
   assert.equal(getCast(entry.id).lora.token, token);
   assert.equal(readFileSync(join(DATA_DIR, 'loras', `${token}.safetensors`), 'utf8'), 'LORA');
