@@ -169,39 +169,54 @@ Return a JSON response:
 
 Return ONLY valid JSON, no markdown fences.`;
 
+  // The review repeats the whole revised content, so it needs room: at the old 2,048-token cap the reply was cut off
+  // mid-JSON and every run scored 0 ("Failed to parse review") even when the reviewer had approved it 9/10 (2026-12-05).
   const raw = await chatOllama([
     { role: 'system', content: 'You are a QA editor. Return only valid JSON.' },
     { role: 'user', content: reviewPrompt },
-  ], { temperature: 0.2 });
+  ], { temperature: 0.2, maxTokens: 6144, format: 'json', timeoutMs: 300_000, label: 'commerce:review' });
 
   let review;
   try {
     review = JSON.parse(raw.replace(/```json\n?|```/g, '').trim());
   } catch {
-    review = { approved: false, score: 0, issues: ['Failed to parse review'], raw_response: raw };
+    review = salvageReview(raw);
   }
 
   const finalContent = review.revised_content || content;
   return { stage: 'reviewer', review, finalContent, approved: review.approved !== false, topic };
 }
 
+/**
+ * A review whose JSON was cut off still says its verdict first: keep "approved", "score" and the issues it wrote, and
+ * the creator's content (the revision is lost). Nothing readable → not approved, score 0, and the reason.
+ */
+export function salvageReview(raw) {
+  const text = String(raw || '');
+  const approved = /"approved"\s*:\s*(true|false)/.exec(text), score = /"score"\s*:\s*(\d+(?:\.\d+)?)/.exec(text);
+  if (!approved || !score) return { approved: false, score: 0, issues: ['Failed to parse review'], raw_response: text };
+  const issuesBlock = /"issues"\s*:\s*\[([\s\S]*?)\]/.exec(text);
+  const issues = issuesBlock ? [...issuesBlock[1].matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(m => m[1]) : [];
+  return { approved: approved[1] === 'true', score: Number(score[1]), issues: [...issues, 'review reply was cut off: the revised content was not kept'], salvaged: true, raw_response: text };
+}
+
 // ── Stage 4: CEO Logger ─────────────────────────────────────────────
 export async function runCeoLogger(reviewerOutput, opts = {}) {
   const { review, finalContent, approved, topic } = reviewerOutput;
-  const runId = randomUUID();
-
-  db.prepare(`INSERT INTO commerce_pipeline_runs
-    (id, topic, content_type, status, score, issues, final_content, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
-    runId,
-    topic,
-    finalContent?.product ? 'product' : finalContent?.blog ? 'blog' : 'mixed',
-    approved ? 'approved' : 'needs_revision',
-    review?.score || 0,
-    JSON.stringify(review?.issues || []),
-    JSON.stringify(finalContent),
-    now(),
-  );
+  const runId = opts.runId || randomUUID();
+  const kind = finalContent?.product ? 'product' : finalContent?.blog ? 'blog' : 'mixed';
+  if (opts.runId) {
+    // the run was recorded as 'running' when it was launched
+    db.prepare(`UPDATE commerce_pipeline_runs SET content_type = ?, status = ?, score = ?, issues = ?, final_content = ? WHERE id = ?`)
+      .run(kind, approved ? 'approved' : 'needs_revision', review?.score || 0, JSON.stringify(review?.issues || []), JSON.stringify(finalContent), runId);
+  } else {
+    db.prepare(`INSERT INTO commerce_pipeline_runs
+      (id, topic, content_type, status, score, issues, final_content, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      runId, topic, kind, approved ? 'approved' : 'needs_revision', review?.score || 0,
+      JSON.stringify(review?.issues || []), JSON.stringify(finalContent), now(),
+    );
+  }
 
   return {
     stage: 'ceo_logger',
@@ -331,6 +346,10 @@ export async function runContentCommercePipeline(input, opts = {}) {
   const stages = {};
   const { intel } = opts;
 
+  if (opts.runId) {
+    db.prepare(`INSERT INTO commerce_pipeline_runs (id, topic, content_type, status, score, issues, created_at) VALUES (?, ?, ?, 'running', 0, '[]', ?)`)
+      .run(opts.runId, input.topic, input.contentType || 'both', now());
+  }
   try {
     // Recall past commerce insights before research
     let priorInsights = [];
@@ -397,6 +416,10 @@ export async function runContentCommercePipeline(input, opts = {}) {
       runId: logged.runId,
     };
   } catch (e) {
+    if (opts.runId) {
+      try { db.prepare(`UPDATE commerce_pipeline_runs SET status = 'error', issues = ? WHERE id = ? AND status = 'running'`).run(JSON.stringify([String(e.message).slice(0, 300)]), opts.runId); }
+      catch (err) { console.error('[commerce] could not record the failed run:', err.message); }
+    }
     return {
       status: 'error',
       error: e.message,

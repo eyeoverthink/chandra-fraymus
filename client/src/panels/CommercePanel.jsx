@@ -28,6 +28,13 @@ export default function CommercePanel({ wsEvent }) {
   }, []);
 
   useEffect(() => { loadRuns(); }, [loadRuns]);
+  // a launched run keeps going on the server: refresh the history every 5 s while any run says 'running'
+  const anyRunning = Object.values(runs).some(list => list.some(r => r.status === 'running'));
+  useEffect(() => {
+    if (!anyRunning) return undefined;
+    const t = setInterval(loadRuns, 5000);
+    return () => clearInterval(t);
+  }, [anyRunning, loadRuns]);
   useEffect(() => {
     if (wsEvent?.type && ['commerce', 'event'].includes(wsEvent.type)) loadRuns();
   }, [wsEvent, loadRuns]);
@@ -46,17 +53,21 @@ export default function CommercePanel({ wsEvent }) {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      const data = await res.json();
+      const text = await res.text();
+      let data;
+      try { data = JSON.parse(text); } catch { data = { error: `HTTP ${res.status}: ${text.slice(0, 200) || 'empty reply'}` }; }
+      if (!res.ok && res.status !== 202 && !data.error) data = { error: `HTTP ${res.status}`, ...data };
       setResult(data);
       loadRuns();
     } catch (e) {
-      setResult({ error: e.message });
+      // the browser got no answer at all: the server was unreachable or restarting
+      setResult({ error: `Could not reach Chandra (${e.message}). If it was restarting, check Run History, then launch again.` });
     } finally {
       setRunning(null);
     }
   };
 
-  const statusColor = s => s === 'done' ? '#22c55e' : s === 'error' ? '#ef4444' : s === 'running' ? '#f59e0b' : '#666';
+  const statusColor = s => ['done', 'approved', 'published_draft', 'success'].includes(s) ? '#22c55e' : s === 'needs_revision' ? '#f59e0b' : s === 'error' ? '#ef4444' : s === 'running' ? '#f59e0b' : '#666';
 
   return (
     <div style={{ padding: 24 }}>
@@ -176,11 +187,15 @@ export default function CommercePanel({ wsEvent }) {
       {result && (
         <div style={{ background: '#111118', borderRadius: 12, padding: 20, border: `1px solid ${result.error ? '#ef4444' : '#22c55e'}30` }}>
           <h3 style={{ fontSize: 14, fontWeight: 600, color: result.error ? '#ef4444' : '#22c55e', marginBottom: 10 }}>
-            {result.error ? 'Pipeline Error' : 'Pipeline Result'}
+            {result.error ? 'Pipeline Error' : result.status === 'running' ? 'Pipeline Started' : 'Pipeline Result'}
           </h3>
-          <pre style={{ fontSize: 11, color: '#888', whiteSpace: 'pre-wrap', maxHeight: 300, overflow: 'auto' }}>
-            {JSON.stringify(result, null, 2)}
-          </pre>
+          {result.error && <p style={{ fontSize: 12, color: '#fca5a5', marginBottom: 8 }}>{result.error}</p>}
+          {result.status === 'running' && <p style={{ fontSize: 12, color: '#a5b4fc', marginBottom: 8 }}>{result.message} It takes a few minutes; the run below updates by itself.</p>}
+          {!result.error && result.status !== 'running' && (
+            <pre style={{ fontSize: 11, color: '#888', whiteSpace: 'pre-wrap', maxHeight: 300, overflow: 'auto' }}>
+              {JSON.stringify(result, null, 2)}
+            </pre>
+          )}
         </div>
       )}
     </div>

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { db } from '../db.js';
 import { heart } from '../fraymus-tools.js';
 import { createCommerceIntel } from './shared.js';
@@ -37,19 +38,26 @@ function safeParse(str, fallback) {
   try { return JSON.parse(str); } catch { return fallback; }
 }
 
-export function installCommerceRoutes(app, { memoryBridge } = {}) {
+export function installCommerceRoutes(app, { memoryBridge, runPipeline = runContentCommercePipeline } = {}) {
   const intel = createCommerceIntel(memoryBridge, heart);
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
 
   // Run the full 5-stage pipeline
+  // Four model calls in a row take minutes; a browser request held open that long is lost to any restart or dropped
+  // connection, and the run used to be recorded only at stage 4 ("Failed to fetch", empty history — 2026-12-05).
+  // Now the run is recorded at launch and the reply is immediate (202 + runId); `wait: true` keeps the old behaviour.
   app.post('/api/commerce/pipeline', route(async (req, res) => {
-    const { topic, contentType, sources, autoPublish } = req.body;
-    if (!topic) return res.status(400).json({ error: 'topic required' });
-    const result = await runContentCommercePipeline(
-      { topic, contentType: contentType || 'both', sources: sources || 'both' },
-      { autoPublish: autoPublish !== false, intel },
+    const { topic, contentType, sources, autoPublish, wait } = req.body || {};
+    if (!topic || typeof topic !== 'string') return res.status(400).json({ error: 'topic required' });
+    const runId = randomUUID();
+    const go = () => runPipeline(
+      { topic: topic.slice(0, 300), contentType: ['both', 'digital', 'physical'].includes(contentType) ? contentType : 'both', sources: sources || 'both' },
+      { autoPublish: autoPublish !== false, intel, runId },
     );
-    res.json(result);
+    if (wait === true) return res.json(await go());
+    go().then(r => { if (r.status === 'error') console.error('[commerce] pipeline failed:', r.error); })
+      .catch(e => console.error('[commerce] pipeline crashed:', e.message));
+    res.status(202).json({ runId, status: 'running', topic, message: 'Started: the run is in Run History and updates when each stage finishes.' });
   }));
 
   // Run individual stages

@@ -84,7 +84,7 @@ const PROCESS_STARTED = Date.now();
  * stuck_transient after every restart (2026-11-13; two Ouroboros cycles had said 'running' since the day before).
  */
 export function sweepOrphansFromPreviousProcess() {
-  const out = { verification_loops: 0, ouroboros_cycles: 0, chain_runs: 0 };
+  const out = { verification_loops: 0, ouroboros_cycles: 0, chain_runs: 0, commerce_pipeline_runs: 0 };
   try { out.verification_loops = db.prepare(`UPDATE verification_loops SET status = 'error', error = COALESCE(error, 'interrupted by restart'), completed_at = ? WHERE status = 'running' AND created_at < ?`).run(now(), PROCESS_STARTED).changes; }
   catch (e) { if (!/no such table/.test(e.message)) console.error('[sweeper] orphan loops:', e.message); }
   try { out.ouroboros_cycles = db.prepare(`UPDATE ouroboros_cycles SET status = 'failed', insights = COALESCE(insights, '{"error":"interrupted by restart"}') WHERE status = 'running' AND created_at < datetime(? / 1000, 'unixepoch')`).run(PROCESS_STARTED).changes; }
@@ -93,14 +93,17 @@ export function sweepOrphansFromPreviousProcess() {
   // them as running, and the home screen's logic ring counted them as work in flight.
   try { out.chain_runs = db.prepare(`UPDATE chain_runs SET status = 'crashed', stop_reason = COALESCE(stop_reason, 'interrupted by restart'), updated_at = ? WHERE status = 'running' AND created_at < ?`).run(now(), PROCESS_STARTED).changes; }
   catch (e) { if (!/no such table/.test(e.message)) console.error('[sweeper] orphan chains:', e.message); }
+  // Content-to-Commerce runs are recorded as 'running' when launched and run in-process (2026-12-05)
+  try { out.commerce_pipeline_runs = db.prepare(`UPDATE commerce_pipeline_runs SET status = 'error', issues = '["interrupted by restart"]' WHERE status = 'running' AND created_at < ?`).run(PROCESS_STARTED).changes; }
+  catch (e) { if (!/no such table/.test(e.message)) console.error('[sweeper] orphan commerce runs:', e.message); }
   return out;
 }
 
 export function startTransientSweeper() {
   stopTransientSweeper();
   state.running = true;
-  const orphans = mayRecoverAtBoot() ? sweepOrphansFromPreviousProcess() : { verification_loops: 0, ouroboros_cycles: 0, chain_runs: 0 };
-  if (orphans.verification_loops || orphans.ouroboros_cycles || orphans.chain_runs) console.log('[sweeper] closed work interrupted by the last restart:', JSON.stringify(orphans));
+  const orphans = mayRecoverAtBoot() ? sweepOrphansFromPreviousProcess() : { verification_loops: 0, ouroboros_cycles: 0, chain_runs: 0, commerce_pipeline_runs: 0 };
+  if (orphans.verification_loops || orphans.ouroboros_cycles || orphans.chain_runs || orphans.commerce_pipeline_runs) console.log('[sweeper] closed work interrupted by the last restart:', JSON.stringify(orphans));
   const boot = sweepStaleTransients({ trigger: 'boot' });
   timer = setInterval(() => { try { sweepStaleTransients({ trigger: 'interval' }); } catch (e) { console.error('[sweeper]', e.message); } }, INTERVAL_MS);
   return { started: true, intervalMs: INTERVAL_MS, maxAgeMs: MAX_AGE_MS, boot };
