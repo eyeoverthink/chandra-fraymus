@@ -58,7 +58,7 @@ test('chooseVoice posts the chosen WAV, fixes the component, and the name become
   const r = await chooseVoice(id, 2, { base });
   assert.equal(r.profileId, 'prof-123'); assert.match(r.name, /^cast-ada-wells-[0-9a-f]{6}$/); assert.equal(r.existed, false);
   const p = posts.find(x => x.url === '/profiles');
-  assert.match(p.body, /name="kind"\r\n\r\ndesign/);
+  assert.match(p.body, /name="kind"\r\n\r\nclone/);   // design profiles need vd_states (VoiceStudio 422, 2026-12-06)
   assert.match(p.body, /cast-ada-wells-/);
   const v = getComponent(id, 'voice');
   assert.equal(v.profileId, 'prof-123'); assert.equal(v.name, r.name); assert.ok(v.seed); assert.ok(v.instruct); assert.ok(v.sample);

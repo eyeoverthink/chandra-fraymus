@@ -106,7 +106,11 @@ export async function chooseVoice(entityId, k, { fetchImpl = fetch, base } = {})
   if (!cand) throw httpError(400, `no candidate ${k} for ${entityId}`);
   const name = profileName(entityId, e.name);
   const form = new FormData();
-  form.append('name', name); form.append('kind', 'design'); form.append('instruct', cand.instruct); form.append('seed', String(cand.seed));
+  // A 'design' profile needs the voice designer's internal states (vd_states), which the candidates never had: VoiceStudio
+  // answered 422 "design profiles require vd_states" on the first real pick (Saoirse Doherty, 2026-12-06). The profile is
+  // made as a clone of the chosen sample instead: the sample is a synthetic voice, so it clones no real person, and the
+  // voice is reproduced from that sample from now on. Seed and instruction are kept on our side for the record.
+  form.append('name', name); form.append('kind', 'clone'); form.append('instruct', cand.instruct); form.append('seed', String(cand.seed));
   form.append('language', 'en'); form.append('ref_text', cand.text);
   form.append('ref_audio', new Blob([readFileSync(cand.file)], { type: cand.ext === 'mp3' ? 'audio/mpeg' : 'audio/wav' }), `voice-${wanted}.${cand.ext}`);
   let res;
@@ -114,8 +118,11 @@ export async function chooseVoice(entityId, k, { fetchImpl = fetch, base } = {})
   catch (err) { throw httpError(502, `VoiceStudio could not be reached: ${err.message}`); }
   let profileId = name, existed = false;
   if (res.status === 409) existed = true;        // a profile with this name is already there (an earlier pick that was not recorded): it is the chosen one
-  else if (!res.ok) throw httpError(502, `VoiceStudio answered HTTP ${res.status}`);
-  else {
+  else if (!res.ok) {
+    let why = '';
+    try { why = String((await res.json())?.detail ?? '').slice(0, 200); } catch (err) { console.error(`cast voice: error reply for ${entityId} was not JSON: ${err.message}`); }
+    throw httpError(502, `VoiceStudio answered HTTP ${res.status}${why ? `: ${why}` : ''}`);
+  } else {
     let body = {};
     try { body = await res.json(); } catch (err) { console.error(`cast voice: profile reply for ${entityId} was not JSON: ${err.message}`); }
     profileId = body.id ?? body.profile_id ?? body.profile?.id ?? name;
