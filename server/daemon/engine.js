@@ -23,6 +23,7 @@ import { startSelfModification, stopSelfModification, getSelfModificationStatus,
 import { startResearchScout, stopResearchScout, getResearchStatus, runResearchDemos } from '../intelligence/research-scout.js';
 import { startDreamBridge, stopDreamBridge, dreamBridgeStatus } from '../intelligence/dream-bridge.js';
 import { startCastBuilder, stopCastBuilder } from '../cast/build.js';
+import { startStudy, stopStudy } from '../cast/study.js';
 import { startWorkflowTrials, stopWorkflowTrials, trialStats } from '../workflow/trials.js';
 import { startSkillForge, stopSkillForge, getSkillForgeStatus, skillForgeCycle } from '../intelligence/skill-forge.js';
 import { startGeneralIntelligence, stopGeneralIntelligence, getGeneralIntelligenceStatus, generalIntelligenceCycle } from '../intelligence/general-intelligence.js';
@@ -842,6 +843,12 @@ export function startDaemon({ cycleMs = DEFAULT_CYCLE_MS } = {}) {
   } catch (e) {
     console.error('cast builder start error:', e.message);
   }
+  try {
+    const cs = startStudy();
+    if (cs.started) console.log(`[cast] study started: every ${Math.round(cs.intervalMs / 60000)} min, each ready person once a day`);
+  } catch (e) {
+    console.error('cast study start error:', e.message);
+  }
 
   // the consumer synthesized workflows never had: triage, then one safe trial every 10 min
   try { startWorkflowTrials(); } catch (e) { console.error('workflow trials start error:', e.message); }
@@ -1029,6 +1036,7 @@ export function stopDaemon() {
   try { stopResearchScout(); } catch (_) {}
   try { stopDreamBridge(); } catch (e) { console.error('[daemon] dream bridge stop:', e.message); }
   try { stopCastBuilder(); } catch (e) { console.error('[daemon] cast builder stop:', e.message); }
+  try { stopStudy(); } catch (e) { console.error('[daemon] cast study stop:', e.message); }
   try { stopWorkflowTrials(); } catch (e) { console.error('[daemon] workflow trials stop:', e.message); }
   try { stopSkillForge(); } catch (_) {}
   try { stopGeneralIntelligence(); } catch (e) { console.error('general intelligence stop error:', e.message); }
