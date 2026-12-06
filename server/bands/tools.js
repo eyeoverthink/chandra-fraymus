@@ -36,6 +36,7 @@ export function createBandTools(injected = {}) {
         const me = who(ctx);
         const today = db.prepare(`SELECT COUNT(*) n FROM bands WHERE formed_by = ? AND formed_at > ?`).get(`agent:${me}`, Date.now() - DAY).n;
         if (today >= AGENT_FORMS_PER_DAY) return { error: `you formed ${today} bands today; the limit is ${AGENT_FORMS_PER_DAY}` };
+        if (a.work != null && String(a.work).trim().length < 8) return { error: 'say what the band should do first in at least a few words, or leave work out' };
         const d = await deps();
         const band = await formBand({ template: a.template, name: a.name, formedBy: `agent:${me}`, deps: d, require: [me] });
         let gig = null;

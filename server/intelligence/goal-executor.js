@@ -239,7 +239,7 @@ export async function executeGoal(goal, { trigger = 'manual' } = {}) {
 export async function runGoalExecutorCycle({ trigger = 'interval', goalId = null, force = false } = {}) {
   if (inFlight) return { executed: false, reason: 'in_flight', goalId: inFlight.goalId };
   // a band gig and a goal run never share the one model slot (bands design, decision 7)
-  if (isGigPlaying()) return { executed: false, reason: 'band_playing' };
+  if (!force && isGigPlaying()) return { executed: false, reason: 'band_playing' };   // a person's forced run is never refused
   if (!force) {
     try {
       if (isResourceConstrained()) {

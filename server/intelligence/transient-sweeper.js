@@ -31,7 +31,7 @@ export function sweepStaleTransients({ maxAgeMs = MAX_AGE_MS, trigger = 'manual'
   const cutoff = now() - maxAgeMs;
   const t = now();
   const result = { trigger, maxAgeMs, runs: 0, verification_loops: 0, opeg_proposals: 0, errors: [] };
-  try { const b = sweepInterruptedGigs({ before: cutoff, claimedOlderThan: now() - 2 * 3_600_000 }); result.band_gigs = b.gigs; result.band_dreams = b.dreams; } catch (e) { result.errors.push(`band_gigs: ${e.message.slice(0, 100)}`); }
+  try { const b = sweepInterruptedGigs({ before: cutoff, claimedOlderThan: now() - 2 * 3_600_000, staleQueuedBefore: now() - 3_600_000 }); result.band_gigs = b.gigs; result.band_dreams = b.dreams; } catch (e) { result.errors.push(`band_gigs: ${e.message.slice(0, 100)}`); }
   try {
     result.runs = db.prepare(`UPDATE runs SET status = 'error', error = COALESCE(error, 'swept: interrupted by restart'), updated_at = ? WHERE status IN ('running', 'queued') AND created_at < ?`).run(t, cutoff).changes;
   } catch (e) { result.errors.push(`runs: ${e.message.slice(0, 100)}`); }

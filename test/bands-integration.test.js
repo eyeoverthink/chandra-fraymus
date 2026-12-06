@@ -15,12 +15,12 @@ db.exec(`CREATE TABLE IF NOT EXISTS goal_proposals (id TEXT PRIMARY KEY, objecti
 db.exec(`CREATE TABLE IF NOT EXISTS research_items (id TEXT PRIMARY KEY, source TEXT NOT NULL, ext_id TEXT, title TEXT NOT NULL, abstract TEXT, url TEXT,
   published_at INTEGER, topic TEXT, relevance REAL, relevance_terms TEXT, status TEXT NOT NULL DEFAULT 'new', fetched_at INTEGER NOT NULL, translate_note TEXT)`);
 
-test('the executor skips while a gig plays', async () => {
+test('the executor skips its own cycle while a gig plays (a forced run is not refused: bands-fixes M5)', async () => {
   const b = createBand({ name: 'Hold', templateId: 'fix-it-duo', members: [{ agentId: 'h1', instrument: 'builder' }, { agentId: 'h2', instrument: 'checker' }] });
   db.prepare(`INSERT INTO goal_proposals (id, objective, status, created_at) VALUES ('g-hold', 'x', 'proposed', ?)`).run(Date.now());
   const g = createGig({ bandId: b.id, workKind: 'goal', workId: 'g-hold', objective: 'x' });
   let seen = null;
-  const run = async () => { seen = await runGoalExecutorCycle({ trigger: 'test', force: true }); return { runId: 'r', threadId: 't', status: 'done', lastReply: 'ok' }; };
+  const run = async () => { seen = await runGoalExecutorCycle({ trigger: 'test' }); return { runId: 'r', threadId: 't', status: 'done', lastReply: 'ok' }; };
   await playGig(g.id, { runAgent: run, cancel: () => {}, score: async () => ({ quality: 0.6, detail: {} }), solo: () => 0.5, translate: async () => ({}), memory: () => {}, timeoutMs: 1000 });
   assert.equal(seen.executed, false); assert.equal(seen.reason, 'band_playing');
 });

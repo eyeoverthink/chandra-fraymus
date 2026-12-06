@@ -40,11 +40,11 @@ export function soloExpected(goal) {
 }
 
 /** Store the gig's quality, baseline and lift; credit pair chemistry (rated gigs only); decide the band's status. */
-export async function reviewGig(gigId, { quality, detail = null, solo = soloExpected } = {}) {
+export async function reviewGig(gigId, { quality, detail = null, solo = soloExpected, rated = true } = {}) {
   const gig = getGig(gigId);
   if (!gig) throw new Error(`no such gig: ${gigId}`);
   let expected = null, lift = null;
-  if (gig.work_kind === 'goal') {
+  if (gig.work_kind === 'goal' && rated) {
     let goal = null;
     try { goal = db.prepare(`SELECT * FROM goal_proposals WHERE id = ?`).get(gig.work_id); } catch (e) { if (!/no such table/.test(e.message)) console.error('[bands] goal lookup:', e.message); }
     goal ||= { id: gig.work_id, objective: gig.objective };
@@ -57,7 +57,8 @@ export async function reviewGig(gigId, { quality, detail = null, solo = soloExpe
     const pool = members.length >= 2 ? members : getBand(gig.band_id).members.map(m => m.agent_id);
     addChemistry(pool, lift);
   }
-  return { quality, soloExpected: expected, lift, decision: decideStatus(gig.band_id) };
+  // only a rated gig can change the stay / rest / break-up decision; an unrated one leaves the band as it is
+  return { quality, soloExpected: expected, lift, decision: lift != null ? decideStatus(gig.band_id) : (getBand(gig.band_id)?.status || 'broken_up') };
 }
 
 export function decideStatus(bandId, { now = Date.now() } = {}) {

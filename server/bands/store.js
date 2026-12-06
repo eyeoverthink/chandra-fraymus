@@ -125,6 +125,7 @@ export function breakUp(bandId, reason) {
   const t = now();
   db.prepare(`UPDATE bands SET status = 'broken_up', broken_up_at = ?, break_reason = ? WHERE id = ? AND status <> 'broken_up'`).run(t, String(reason || '').slice(0, 300), bandId);
   db.prepare(`UPDATE band_members SET left_at = ? WHERE band_id = ? AND left_at IS NULL`).run(t, bandId);
+  db.prepare(`UPDATE band_gigs SET status = 'failed', result = 'the band broke up before it played', finished_at = ? WHERE band_id = ? AND status = 'queued'`).run(t, bandId);
 }
 export function bandsOfAgent(agentId) {
   ensureBandSchema();

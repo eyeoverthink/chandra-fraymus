@@ -1,7 +1,8 @@
 /**
  * Bands — the manager (2026-12-06). One loop, one gig at a time across the whole system. Each tick:
  *   gates (protocol lockdown, resource pressure, strategy suppression, the goal executor busy, a gig playing)
- *   → gigs handed in by a person or an agent play first (never refused by the budget)
+ *   → a gig a PERSON handed in plays first (never refused by the budget, pressure or strategy)
+ *   → resource pressure and strategy gates; then a gig an AGENT handed in (counted against the budget)
  *   → the daily budget for gigs the manager starts (tunable band.gigs_per_day)
  *   → the BANDLEADER: an agent chosen by meaning for the waiting work sees the templates, instruments, candidate agents
  *     and waiting work, and answers which work, which band (existing or new), which members and what name — or pass
@@ -10,7 +11,8 @@
  * The agents decide; code keeps them inside the limits learned this week (no storms, no unbounded fan-out).
  */
 import { db } from '../db.js';
-import { listTemplates, listInstruments, listBands, createBand, createGig, getBand, getTemplate, chemistryOf } from './store.js';
+import { listTemplates, listInstruments, listBands, createBand, createGig, getBand, getTemplate, chemistryOf, updateGig, breakUp } from './store.js';
+import { BAND_IDLE_MS } from './review.js';
 import { pickMembers, validateLeaderAnswer, MAX_BANDS_PER_AGENT } from './recruit.js';
 import { playGig, isGigPlaying } from './gig.js';
 
@@ -79,22 +81,51 @@ async function defaultDeps() {
   };
 }
 
+let ticking = false;
+/** Bands that have not played for BAND_IDLE_MS break up, so they do not hold their members' three band slots forever. */
+export function breakUpIdleBands({ at = now() } = {}) {
+  let n = 0;
+  for (const b of db.prepare(`SELECT b.id, b.formed_at, (SELECT MAX(COALESCE(finished_at, created_at)) FROM band_gigs g WHERE g.band_id = b.id) last FROM bands b WHERE b.status NOT IN ('broken_up', 'playing')`).all()) {
+    if (at - (b.last || b.formed_at) > BAND_IDLE_MS) { breakUp(b.id, 'idle: no gig for 7 days'); n++; }
+  }
+  return n;
+}
+
 export async function managerTick(injected = {}) {
+  if (ticking) return { skipped: 'tick_in_flight' };
+  ticking = true;
+  try { return await tickOnce(injected); } finally { ticking = false; }
+}
+
+async function playSafely(d, gigId) {
+  try { return await d.play(gigId); }
+  catch (e) {   // a gig that throws is failed, so it cannot stay first in the queue and block every later tick
+    try { updateGig(gigId, { status: 'failed', result: `could not be played: ${e.message}`.slice(0, 500), finished_at: now() }); } catch (e2) { console.error('[bands] fail gig:', e2.message); }
+    return { error: e.message };
+  }
+}
+
+async function tickOnce(injected) {
   const d = { play: playGig, retired: isRetiredDb, ...(injected.chat ? {} : await defaultDeps()), ...injected };
   const result = r => { state.last = { at: now(), ...r }; return r; };
   const g = d.gates;
+  try { state.idleBrokenUp = (state.idleBrokenUp || 0) + breakUpIdleBands(); } catch (e) { console.error('[bands] idle sweep:', e.message); }
   if (g.paused()) return result({ skipped: 'protocol_lockdown' });
   if (isGigPlaying()) return result({ skipped: 'gig_playing' });
   if (g.executorBusy()) return result({ skipped: 'executor_busy' });
 
-  // a gig someone handed in plays first, whatever the budget
-  const handed = db.prepare(`SELECT id FROM band_gigs WHERE status = 'queued' AND handed_by IS NOT NULL ORDER BY created_at LIMIT 1`).get();
-  if (handed) { await d.play(handed.id); return result({ played: handed.id, handedIn: true }); }
+  // a gig a person handed in plays first, whatever the budget, pressure or strategy
+  const person = db.prepare(`SELECT id FROM band_gigs WHERE status = 'queued' AND handed_by = 'person' ORDER BY created_at LIMIT 1`).get();
+  if (person) { const r = await playSafely(d, person.id); return result({ played: person.id, handedIn: true, ...(r?.error ? { error: r.error } : {}) }); }
 
   if (g.constrained()) return result({ skipped: 'resource_constrained' });
   if (g.suppressed()) return result({ skipped: 'suppressed_by_strategy' });
-  const spent = db.prepare(`SELECT COUNT(*) n FROM band_gigs WHERE handed_by IS NULL AND created_at > ?`).get(now() - DAY).n;
+  // the budget counts every gig started in 24 h that a person did not hand in (the manager's and agents')
+  const spent = db.prepare(`SELECT COUNT(*) n FROM band_gigs WHERE COALESCE(handed_by, '') <> 'person' AND started_at > ?`).get(now() - DAY).n;
   if (spent >= d.budget()) return result({ skipped: 'daily_budget_spent', spent });
+
+  const byAgent = db.prepare(`SELECT id FROM band_gigs WHERE status = 'queued' AND handed_by LIKE 'agent:%' ORDER BY created_at LIMIT 1`).get();
+  if (byAgent) { const r = await playSafely(d, byAgent.id); return result({ played: byAgent.id, handedIn: true, ...(r?.error ? { error: r.error } : {}) }); }
 
   const work = waitingWork();
   if (!work.length) return result({ skipped: 'no_work' });
@@ -120,6 +151,8 @@ export async function managerTick(injected = {}) {
   fixes.push(...checked.fixes);
   const plan = checked.plan;
 
+  // the bandleader's answer took time: someone may have started work meanwhile
+  if (isGigPlaying() || g.executorBusy()) return result({ skipped: 'busy_after_choosing', fixes });
   let band = answer?.bandId ? ready.find(b => b.id === answer.bandId) : null;
   if (answer?.bandId && !band) fixes.push(`band ${answer.bandId} is not ready; forming a new one`);
   let formed = null;
@@ -136,8 +169,8 @@ export async function managerTick(injected = {}) {
   }
   const piece = plan.work;
   const gig = createGig({ bandId: band.id, workKind: piece.kind, workId: piece.kind === 'dream' ? piece.ids.join(',') : piece.id, objective: piece.objective });
-  await d.play(gig.id);
-  return result({ played: gig.id, formed, band: band.id, leader, fixes });
+  const r = await playSafely(d, gig.id);
+  return result({ played: gig.id, formed, band: band.id, leader, fixes, ...(r?.error ? { error: r.error } : {}) });
 }
 
 export function startBandManager() {

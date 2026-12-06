@@ -70,20 +70,29 @@ export async function playGig(gigId, injected = {}) {
   const gig = getGig(gigId);
   if (!gig) throw new Error(`no such gig: ${gigId}`);
   if (playing) return { status: 'queued', reason: `gig ${playing} is playing` };
-  const d = { score: scoreGig, ...(injected.runAgent ? {} : await defaults()), ...injected };
-  const band = getBand(gig.band_id);
-  const template = getTemplate(band.template_id);
-  const instruments = Object.fromEntries(listInstruments().map(i => [i.id, i]));
-  const brokenUp = d.isBrokenUp || (() => getBand(band.id)?.status === 'broken_up');
-
-  const claim = claimWork({ kind: gig.work_kind, id: gig.work_id, ids: gig.work_kind === 'dream' ? dreamIds(gig) : [] });
-  if (!claim.ok) { updateGig(gigId, { status: 'failed', result: claim.reason, finished_at: now() }); return { status: 'failed', reason: claim.reason }; }
-
-  playing = gigId;
-  const started = now();
-  updateGig(gigId, { status: 'playing', started_at: started });
-  const turns = [], workSoFar = [];
+  playing = gigId;                         // taken before any await: two callers can never both pass the check above
+  let band = null, prior = null;
+  const restore = () => { if (band && prior) { try { db.prepare(`UPDATE bands SET status = ? WHERE id = ? AND status = 'playing'`).run(prior, band.id); } catch (e) { console.error('[bands] restore status:', e.message); } } };
   try {
+    const d = { score: scoreGig, ...(injected.runAgent ? {} : await defaults()), ...injected };
+    band = getBand(gig.band_id);
+    if (!band || band.status === 'broken_up' || band.members.length < 2) {
+      const reason = 'the band broke up before it played';
+      updateGig(gigId, { status: 'failed', result: reason, finished_at: now() });
+      return { status: 'failed', reason };
+    }
+    const template = getTemplate(band.template_id);
+    const instruments = Object.fromEntries(listInstruments().map(i => [i.id, i]));
+    const brokenUp = d.isBrokenUp || (() => getBand(band.id)?.status === 'broken_up');
+
+    const claim = claimWork({ kind: gig.work_kind, id: gig.work_id, ids: gig.work_kind === 'dream' ? dreamIds(gig) : [] });
+    if (!claim.ok) { updateGig(gigId, { status: 'failed', result: claim.reason, finished_at: now() }); return { status: 'failed', reason: claim.reason }; }
+
+    prior = band.status === 'playing' ? 'ready' : band.status;
+    db.prepare(`UPDATE bands SET status = 'playing' WHERE id = ? AND status <> 'broken_up'`).run(band.id);
+    const started = now();
+    updateGig(gigId, { status: 'playing', started_at: started });
+    const turns = [], workSoFar = [];
     for (let round = 1; round <= template.rounds; round++) {
       for (let pos = 0; pos < template.instruments.length; pos++) {
         if (brokenUp()) break;
@@ -104,22 +113,26 @@ export async function playGig(gigId, injected = {}) {
           }
         } catch (e) { status = 'error'; text = `turn failed: ${e.message}`; }
         recordTurn(gigId, { round, position: pos, agentId: member.agent_id, instrument: insId, runId: res?.runId || null, threadId: res?.threadId || null, status, ms: now() - t0, excerpt: text });
-        turns.push({ agentId: member.agent_id, instrument: insId, threadId: res?.threadId || null, reply: text, status });
+        turns.push({ agentId: member.agent_id, instrument: insId, round, threadId: res?.threadId || null, reply: text, status });
         workSoFar.push({ member: member.agent_id, instrument: instruments[insId].name, status, text: text.slice(0, 2000) });
       }
       if (brokenUp()) break;
     }
 
-    const { quality, detail } = await d.score({ objective: gig.objective, turns });
+    let { quality, detail } = await d.score({ objective: gig.objective, turns });
     const finished = now();
     const anyDone = turns.some(t => t.status === 'done');
+    // done = the last instrument of the last round finished; an early member's notes are not the deliverable
+    const lastIns = template.instruments[template.instruments.length - 1];
+    const completed = turns.some(t => t.round === template.rounds && t.instrument === lastIns && t.status === 'done');
+    if (!completed && quality > 0.2) { detail = { ...(detail || {}), cappedFrom: quality, cap: 'the last instrument did not finish' }; quality = 0.2; }
     const last = [...turns].reverse().find(t => t.status === 'done') || turns[turns.length - 1];
     if (gig.work_kind === 'goal') {
       ensureExecColumns();
       db.prepare(`INSERT INTO goal_executions (id, goal_id, agent_id, thread_id, status, trigger, reply_excerpt, started_at, finished_at, duration_ms, quality, quality_detail)
-        VALUES (?, ?, ?, ?, ?, 'band', ?, ?, ?, ?, ?, ?)`).run(`gx_band_${gigId}`, gig.work_id, `band:${band.id}`, last?.threadId || null, anyDone ? 'completed' : 'failed',
+        VALUES (?, ?, ?, ?, ?, 'band', ?, ?, ?, ?, ?, ?)`).run(`gx_band_${gigId}`, gig.work_id, `band:${band.id}`, last?.threadId || null, completed ? 'completed' : 'failed',
         String(last?.reply || '').slice(0, 2000), started, finished, finished - started, quality, JSON.stringify(detail || {}).slice(0, 8000));
-      try { db.prepare(`UPDATE goal_proposals SET status = ?, acted_at = ? WHERE id = ?`).run(anyDone ? 'completed' : 'failed', finished, gig.work_id); } catch (e) { console.error('[bands] goal status:', e.message); }
+      try { db.prepare(`UPDATE goal_proposals SET status = ?, acted_at = ? WHERE id = ?`).run(completed ? 'completed' : 'failed', finished, gig.work_id); } catch (e) { console.error('[bands] goal status:', e.message); }
     } else if (gig.work_kind === 'dream') {
       try { await d.translate(dreamIds(gig)); } catch (e) { console.error('[bands] dream translate:', e.message); }
     }
@@ -127,15 +140,17 @@ export async function playGig(gigId, injected = {}) {
       try { d.memory(t.agentId, 'outcome', `band:${gigId}:${t.instrument}`, `In band "${band.name}" I played ${t.instrument} on: ${gig.objective.slice(0, 200)}. My part (${t.status}): ${String(t.reply).slice(0, 400)}. The gig scored ${quality.toFixed(2)}.`, { confidence: Math.max(0.05, Math.min(0.99, quality)), source: 'bands' }); }
       catch (e) { console.error('[bands] memory:', e.message); }
     }
-    updateGig(gigId, { status: anyDone ? 'scored' : 'failed', finished_at: finished, thread_id: last?.threadId || null, result: String(last?.reply || '').slice(0, 4000) });
-    const review = await reviewGig(gigId, { quality, detail, solo: d.solo });
-    return { status: anyDone ? 'scored' : 'failed', quality, ...review };
-  } finally { playing = null; }
+    updateGig(gigId, { status: completed ? 'scored' : 'failed', finished_at: finished, thread_id: last?.threadId || null, result: String(last?.reply || '').slice(0, 4000) });
+    restore();                             // back to its earlier status before the review decides the next one
+    // no turn finished (the model pool down, every turn timed out): not the band's fault, so no lift
+    const review = await reviewGig(gigId, { quality, detail, solo: d.solo, rated: anyDone });
+    return { status: completed ? 'scored' : 'failed', quality, ...review };
+  } finally { restore(); playing = null; }
 }
 
 /** Close gigs a dead process left playing (or older than `before`), free their bands, return their goals to the queue
  *  and their claimed dreams to waiting. The gig this process is playing right now is never touched. */
-export function sweepInterruptedGigs({ before = Date.now(), claimedOlderThan = before } = {}) {
+export function sweepInterruptedGigs({ before = Date.now(), claimedOlderThan = before, staleQueuedBefore = null } = {}) {
   const out = { gigs: 0, dreams: 0 };
   if (!mayRecoverAtBoot()) return out;   // a test process on the real data folder never closes live gigs
   let stuck = [];
@@ -146,6 +161,10 @@ export function sweepInterruptedGigs({ before = Date.now(), claimedOlderThan = b
     db.prepare(`UPDATE bands SET status = 'ready' WHERE id = ? AND status = 'playing'`).run(g.band_id);
     if (g.work_kind === 'goal') { try { db.prepare(`UPDATE goal_proposals SET status = 'proposed' WHERE id = ? AND status = 'executing'`).run(g.work_id); } catch (e) { console.error('[bands] sweep goal:', e.message); } }
     out.gigs++;
+  }
+  if (staleQueuedBefore) {   // a gig the manager created but never played (two ticks overlapped); handed-in gigs wait their turn
+    try { out.queued = db.prepare(`UPDATE band_gigs SET status = 'failed', result = 'never played: queued by the manager and left behind', finished_at = ? WHERE status = 'queued' AND handed_by IS NULL AND created_at < ?`).run(now(), staleQueuedBefore).changes; }
+    catch (e) { if (!/no such table/.test(e.message)) console.error('[bands] sweep queued:', e.message); }
   }
   try { out.dreams = db.prepare(`UPDATE research_items SET status = 'dream_new' WHERE source = 'dream' AND status = 'band_claimed' AND fetched_at < ?`).run(claimedOlderThan).changes; }
   catch (e) { if (!/no such table/.test(e.message)) console.error('[bands] sweep dreams:', e.message); }

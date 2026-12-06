@@ -78,6 +78,7 @@ export function installBandRoutes(app, injected = {}) {
     res.json({ bands: listBands({ status: req.query.status || null }), manager: bandManagerStatus() });
   }));
   app.post('/api/bands', wrap(async (req, res) => {
+    if (req.body?.work != null && String(req.body.work).trim().length < 8) throw bad('say what the band should do first in at least a few words, or leave work out');
     const band = await formBand({ template: req.body?.template, name: req.body?.name, formedBy: 'person', deps: await deps() });
     let gig = null;
     if (req.body?.work) { gig = queueGig(band.id, { objective: req.body.work, handedBy: 'person' }); (await deps()).kick(); }
