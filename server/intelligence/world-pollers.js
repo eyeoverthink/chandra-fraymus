@@ -300,3 +300,15 @@ export function installWorldPollerRoutes(app) {
   app.get('/api/intelligence/world/observations', route((req, res) => res.json({ observations: listObservations({ kind: req.query.kind ? String(req.query.kind).slice(0, 20) : null, limit: parseInt(req.query.limit) || 50 }) })));
   app.post('/api/intelligence/world/poll', route(async (req, res) => res.json(await pollWorld({ trigger: 'api', force: req.body?.force === true }))));
 }
+
+/** Agent tool: what the world pollers have seen lately (web finds and YouTube videos), newest first. */
+export function createWorldObservationTools() {
+  return [{ name: 'world.observations', group: 'world', risk: 'safe',
+    description: 'What is new out in the world: recent web finds and YouTube videos Chandra noticed, news, trends and things people are talking about, newest first.',
+    parameters: { type: 'object', properties: { kind: { type: 'string', enum: ['web', 'youtube'], description: 'Only this kind' }, limit: { type: 'integer', description: 'How many, 1 to 50' } }, additionalProperties: false },
+    execute: async ({ args }) => {
+      const limit = Math.min(50, Math.max(1, parseInt(args?.limit) || 10));
+      const kind = args?.kind === 'web' || args?.kind === 'youtube' ? args.kind : null;
+      return { observations: listObservations({ kind, limit }).map(o => ({ kind: o.kind, title: o.title, url: o.url, snippet: o.snippet, source: o.source, query: o.query, observedAt: o.observed_at })) };
+    } }];
+}

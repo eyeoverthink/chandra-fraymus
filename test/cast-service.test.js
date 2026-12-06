@@ -88,7 +88,7 @@ test('routes: order, merges with injected embed, approve, 404, tools', async () 
     assert.ok(Array.isArray((await (await fetch(`${base}/api/cast/${one.id}/log?limit=99999`)).json()).log));
     assert.equal((await fetch(`${base}/api/cast/approve`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 400);
     const tools = createCastTools();
-    assert.deepEqual(tools.map(t => t.name), ['cast.list', 'cast.person']);
+    assert.deepEqual(tools.map(t => t.name), ['cast.list', 'cast.person', 'cast.place', 'cast.ask']);
     assert.equal((await tools[0].execute({ args: {} })).cast.length, 3);
     assert.equal((await tools[1].execute({ args: { id: one.id } })).agentId, 'ag-one');
   } finally { srv.close(); }

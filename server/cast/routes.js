@@ -5,6 +5,8 @@ import { listEntities, getEntity, entityLog, exportEntity } from './store.js';
 import { startNaming, namingJob, approveIdentities, leaveOut, withProblems } from './service.js';
 import { duplicateGroups, applyMerge, undoMerge } from './merge.js';
 import { designCandidates, chooseVoice } from './voice.js';
+import { placeCharacter } from '../media/figures.js';
+import { runAgentAndWait, cancelRun } from '../fleet/runtime.js';
 
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => { if (e.status) res.status(e.status).json({ error: e.message }); else next(e); });
 const fail = (status, message) => Object.assign(new Error(message), { status });
@@ -81,7 +83,7 @@ export function installCastRoutes(app, deps = {}) {
 
 const str = (max, description) => ({ type: 'string', maxLength: max, description });
 
-export function createCastTools() {
+export function createCastTools({ runner = runAgentAndWait, canceller = cancelRun, place = placeCharacter } = {}) {
   return [
     { name: 'cast.list', group: 'cast', risk: 'safe', description: "The Cast: Chandra's agents as people. Lists everyone, with name, status (proposed, named, building, ready, merged, left_out) and the agent each one is.",
       parameters: { type: 'object', properties: { status: str(20, 'Only people with this status') }, additionalProperties: false },
@@ -89,5 +91,19 @@ export function createCastTools() {
     { name: 'cast.person', group: 'cast', risk: 'safe', description: 'One person of the Cast: identity, look, and every other component built so far.',
       parameters: { type: 'object', properties: { id: str(120, 'The cast id, e.g. person--mara-quinn') }, required: ['id'], additionalProperties: false },
       execute: async ({ args }) => getEntity(String(args.id)) || { error: 'no such person' } },
+    { name: 'cast.place', group: 'cast', risk: 'safe', description: 'Put a person of the Cast into a walkable city page, standing there as a character you can walk up to. Only people who are ready.',
+      parameters: { type: 'object', properties: { person: str(120, 'The cast id, e.g. person--mara-quinn'), site: str(120, 'The city page, /sites/<name>'), clip: str(10, 'walk, wave or idle (optional)') }, required: ['person', 'site'], additionalProperties: false },
+      execute: async ({ args }) => { try { const r = place({ site: args.site, person: String(args.person), ...(args.clip ? { clip: args.clip } : {}) }); return { placed: r.figure, site: r.site, movedM: r.movedM || 0 }; } catch (e) { return { error: e.message }; } } },
+    { name: 'cast.ask', group: 'cast', risk: 'safe', description: 'Ask a person of the Cast a question: it goes to the agent they are, who answers as themselves. Only people who are ready.',
+      parameters: { type: 'object', properties: { person: str(120, 'The cast id, e.g. person--mara-quinn'), question: str(2000, 'What to ask') }, required: ['person', 'question'], additionalProperties: false },
+      execute: async ({ args }) => {
+        const e = getEntity(String(args.person));
+        if (!e) return { error: 'no such person' };
+        if (e.status !== 'ready') return { error: `${e.name} is not ready to answer (status ${e.status})` };
+        if (!e.agentId) return { error: `${e.name} has no agent` };
+        const r = await runner('local', e.agentId, String(args.question), undefined, 300_000, { fanout: true });
+        if (r.status !== 'done') { try { canceller(r.runId, 'cast.ask: not finished'); } catch (_) { /* already over */ } return { error: `${e.name} did not finish (${r.status}); the run was stopped`, partial: r.lastReply || '' }; }
+        return { person: e.name, reply: r.lastReply };
+      } },
   ];
 }

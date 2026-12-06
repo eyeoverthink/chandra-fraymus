@@ -24,6 +24,7 @@ import { withOllama } from '../intelligence/ollama-scheduler.js';
 import { shelfFile } from './looks/convert.js';
 import { image as rgbImage, kmeansPalette } from './looks/filters.js';
 import { cleanSubject } from './looks/recipes.js';
+import { getEntity as getCastPerson } from '../cast/store.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
 const VISION_MODEL = process.env.SERIES_VISION_MODEL || 'qwen3-vl:4b';
@@ -468,10 +469,20 @@ export const castTrigger = c => (c?.lora?.token ? `${c.lora.token} ${String(c.an
 /** The LoRA a still loads for these cast entries: the first one that has one (SDXL stills load one LoRA). */
 export const castLoraFields = cast => { const c = (cast || []).find(x => x.lora?.name); return c ? { lora: c.lora.name, lora_strength: c.lora.strength ?? 0.9 } : {}; };
 export function deleteCast(id) { return { deleted: db.prepare(`DELETE FROM series_cast WHERE id = ?`).run(String(id)).changes > 0 }; }
-/** Cast entries for a maker: one or several ids, each must exist. */
+/** The cast entry id for an id: a `person--…` id (a person of the Cast) resolves to the cast entry of their look; anything else is itself. */
+export function castIdFor(idOrPerson) {
+  const id = String(idOrPerson);
+  if (!id.startsWith('person--')) return id;
+  const e = getCastPerson(id);
+  if (!e) throw Object.assign(new Error(`no person "${id}"`), { status: 404 });
+  const cast = e.components?.look?.cast;
+  if (!cast) throw Object.assign(new Error(`${e.name} has no look yet (status ${e.status})`), { status: 409 });
+  return cast;
+}
+/** Cast entries for a maker: one or several ids (cast entries or people), each must exist. */
 export function requireCast(ids) {
   const list = (Array.isArray(ids) ? ids : ids ? [ids] : []).map(String).slice(0, 4);
-  return list.map(id => { const c = getCast(id); if (!c) throw Object.assign(new Error(`no cast entry "${id}"`), { status: 404 }); return c; });
+  return list.map(id => { const c = getCast(castIdFor(id)); if (!c) throw Object.assign(new Error(`no cast entry "${id}"`), { status: 404 }); return c; });
 }
 /** The cast part of a prompt: every entry's description, word for word. */
 export const castPrompt = (cast, { weights = false } = {}) => (cast.length ? ` CAST: ${cast.map(c => { const d = c.lora?.token ? `${castTrigger(c)}, ${c.description}` : c.description; const g = weights ? bleedGuard(c.description) : null; return g?.emphasis.length ? `${d}, wearing ${g.emphasis.join(', ')}` : d; }).join(' | ')}.` : '');
