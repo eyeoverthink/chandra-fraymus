@@ -354,7 +354,9 @@ export function isResourceConstrained() {
   const r = envelopeState.lastResources;
   if (!r || typeof r !== 'object') return false;
   if (r.heapMB >= RESOURCE_BUDGETS.heapMB.critical) return true;
-  if (r.dbSizeMB >= RESOURCE_BUDGETS.dbSizeMB.critical) return true;
+  // Database file size is a warning, not a stop (Vaughn, 2026-12-06): at 1,801 MB it crossed the 1,800 MB "critical" mark
+  // and silently paused every autonomous action (goals, builder, study, motor, pollers) while pressure read LOW. The file
+  // sits on a 12 TB drive and uses no card or CPU; it still adds up to 0.10 to aggregate pressure and shows in status.
   if (r.concurrentRuns >= RESOURCE_BUDGETS.concurrentRuns.critical) return true;
   if (r.ollamaLatencyMs >= RESOURCE_BUDGETS.ollamaLatencyMs.critical) return true;
   if (r.busMessagesPerMin >= RESOURCE_BUDGETS.busBacklog.critical) return true;

@@ -50,3 +50,14 @@ test('the model is shown the names already in the cast', () => {
   const [bare] = selfDesignMessages(facts, [], []);
   assert.doesNotMatch(bare.content, /Names already in the cast/);
 });
+
+test('a person is never handed a voice id: the voice question is not asked, and a bare id in the answer is dropped', async () => {
+  const { checkSelfDesign } = await import('../server/cast/self-design.js');
+  const facts = { id: 'x', name: 'x', role: 'r', description: '', runs: { total: 0, done: 0, error: 0 }, topTools: [], qualityMean: null, memoryThemes: [], handWritten: false };
+  const [system] = selfDesignMessages(facts, [], []);
+  assert.doesNotMatch(system.content, /vaughn-one|VoiceStudio/);
+  const look = { age: '30s', presentation: 'Woman', build: 'lean', skin: 'fair', hair: 'brown, long', outfit: 'black blouse, grey blazer, dark trousers', manner: 'calm' };
+  const draft = v => ({ identity: { name: 'Ines Duarte', age: 34, presentation: 'calm', history: 'a life', profession: 'analyst', skills: ['a', 'b', 'c'], temperament: 'calm', interests: ['x'] }, look: { ...look, voice: v } });
+  assert.equal((await checkSelfDesign(draft('vaughn-one'), { isRealPerson: async () => false })).lookAnswers.voice, undefined);
+  assert.equal((await checkSelfDesign(draft('low, warm, unhurried'), { isRealPerson: async () => false })).lookAnswers.voice, 'low, warm, unhurried');
+});

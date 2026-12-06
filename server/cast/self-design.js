@@ -74,7 +74,8 @@ export async function isRealPerson(name, { source } = {}) {
 
 /** Messages for one self-design call. `feedback` = problems from the last attempt. */
 export function selfDesignMessages(facts, feedback = [], taken = [], ideas = []) {
-  const keys = QUESTIONS.character.map(q => `"${q.key}" (${q.ask})`).join(', ');
+  // not the voice question: it asks for a VoiceStudio id ("e.g. vaughn-one"), and a person's voice is designed later
+  const keys = QUESTIONS.character.filter(q => q.key !== 'voice').map(q => `"${q.key}" (${q.ask})`).join(', ');
   const system = [
     `You are ${facts.name}, an agent in the Chandra fleet. Your role: ${facts.role || 'unspecified'}. ${facts.description || ''}`.trim(),
     'You are designing yourself as a fictional person who will represent you in films and worlds. Ground every choice in your facts:',
@@ -127,6 +128,9 @@ export async function checkSelfDesign(draft, { takenNames = [], isRealPerson: re
 
   const lookAnswers = {};
   for (const q of QUESTIONS.character) { const v = lookIn[q.key]; if (v != null && String(v).trim()) lookAnswers[q.key] = String(v).trim().slice(0, 160); }
+  // The voice answer describes how they sound; a bare id (seen live: "vaughn-one", Vaughn's cloned voice) is not a
+  // description and must not travel with the person. Their real voice is designed later and chosen by Vaughn.
+  if (lookAnswers.voice && !/\s/.test(lookAnswers.voice)) delete lookAnswers.voice;
   const missing = describeCast('character', name || 'x', lookAnswers).missing;
   if (missing.length) problems.push(`look is missing: ${missing.join(', ')}`);
   const brands = brandsIn(CLOTHING_KEYS.map(k => lookAnswers[k]).filter(Boolean));
