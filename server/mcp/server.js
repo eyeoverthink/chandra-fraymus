@@ -36,6 +36,26 @@ function buildToolHandlers(principal) {
   };
 }
 
+function adjustTestTimeout(testTimeout, baseTimeout = 5000) {
+  return testTimeout + baseTimeout;
+}
+
+async function fetchWithRetry(url, options, retries = 3, delay = 1000) {
+  for (let i = 0; i <= retries; i++) {
+    try {
+      const response = await fetch(url, options);
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`);
+      }
+      return response;
+    } catch (error) {
+      if (i === retries) throw error;
+      await new Promise(resolve => setTimeout(resolve, delay));
+      delay *= 2;
+    }
+  }
+}
+
 export function installMcpEndpoint(app) {
   const issuer = req => process.env.PUBLIC_URL || `${req.protocol}://${req.headers.host}`;
 
