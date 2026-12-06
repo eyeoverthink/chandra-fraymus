@@ -2,7 +2,7 @@
 // so the instruction is built from those and nothing else (temperament words would be ignored or misread).
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { randomInt } from 'node:crypto';
+import { randomInt, createHash } from 'node:crypto';
 import { DATA_DIR } from '../config.js';
 import { getEntity, getComponent, setComponent, logEntity } from './store.js';
 
@@ -79,25 +79,49 @@ export async function designCandidates(entityId, { n = 3, base, fetchImpl = fetc
   }
 }
 
+const httpError = (status, message) => Object.assign(new Error(message), { status });
+
+/** The VoiceStudio profile name for a person: their name plus a short tag from the entity id, so two people whose
+ *  names differ only in punctuation ("Ann-Lee" / "Ann Lee") never share a profile. */
+export function profileName(entityId, name) {
+  return `cast-${slug(name)}-${createHash('sha1').update(String(entityId)).digest('hex').slice(0, 6)}`;
+}
+
+/**
+ * Keep candidate k as the person's voice: a VoiceStudio profile. Only for someone being built and waiting for a pick.
+ * Errors carry .status: 404 no such person, 409 not waiting for a voice, 400 no candidates / no such candidate,
+ * 502 VoiceStudio answered with an error or could not be reached.
+ */
 export async function chooseVoice(entityId, k, { fetchImpl = fetch, base } = {}) {
   const e = getEntity(entityId);
-  if (!e) throw new Error(`no such person ${entityId}`);
+  if (!e) throw httpError(404, `no such person ${entityId}`);
+  const current = getComponent(entityId, 'voice') || {};
+  if (e.status !== 'building') throw httpError(409, `${e.name} is ${e.status}; a voice is chosen while they are being built`);
+  if (current.profileId) throw httpError(409, `${e.name} already has a voice (${current.name})`);
   let list;
   try { list = JSON.parse(readFileSync(join(DATA_DIR, 'cast', entityId, 'voice-candidates.json'), 'utf8')); }
-  catch (err) { throw new Error(`no candidates for ${entityId}; design them first (${err.message})`); }
+  catch (err) { throw httpError(400, `no candidates for ${entityId}; design them first (${err.message})`); }
   const wanted = parseInt(k, 10);
-  const cand = list.find(c => c.k === wanted);
-  if (!cand) throw new Error(`no candidate ${k} for ${entityId}`);
-  const name = `cast-${slug(e.name)}`;
+  const cand = Array.isArray(list) ? list.find(c => c.k === wanted) : null;
+  if (!cand) throw httpError(400, `no candidate ${k} for ${entityId}`);
+  const name = profileName(entityId, e.name);
   const form = new FormData();
   form.append('name', name); form.append('kind', 'design'); form.append('instruct', cand.instruct); form.append('seed', String(cand.seed));
   form.append('language', 'en'); form.append('ref_text', cand.text);
   form.append('ref_audio', new Blob([readFileSync(cand.file)], { type: cand.ext === 'mp3' ? 'audio/mpeg' : 'audio/wav' }), `voice-${wanted}.${cand.ext}`);
-  const res = await post(fetchImpl, `${baseUrl(base)}/profiles`, form);
-  const body = await res.json().catch(() => ({}));
-  const profileId = body.id ?? body.profile_id ?? body.profile?.id ?? name;
+  let res;
+  try { res = await fetchImpl(`${baseUrl(base)}/profiles`, { method: 'POST', body: form, signal: AbortSignal.timeout(TIMEOUT_MS) }); }
+  catch (err) { throw httpError(502, `VoiceStudio could not be reached: ${err.message}`); }
+  let profileId = name, existed = false;
+  if (res.status === 409) existed = true;        // a profile with this name is already there (an earlier pick that was not recorded): it is the chosen one
+  else if (!res.ok) throw httpError(502, `VoiceStudio answered HTTP ${res.status}`);
+  else {
+    let body = {};
+    try { body = await res.json(); } catch (err) { console.error(`cast voice: profile reply for ${entityId} was not JSON: ${err.message}`); }
+    profileId = body.id ?? body.profile_id ?? body.profile?.id ?? name;
+  }
   const voice = { profileId, name, seed: cand.seed, instruct: cand.instruct, sample: relative(DATA_DIR, cand.file).split('\\').join('/'), ext: cand.ext, text: cand.text };
   setComponent(entityId, 'voice', voice);
-  logEntity(entityId, { component: 'voice', action: 'voice_chosen', detail: { k: wanted, name, profileId } });
-  return { profileId, name };
+  logEntity(entityId, { component: 'voice', action: 'voice_chosen', detail: { k: wanted, name, profileId, existed } });
+  return { profileId, name, existed };
 }

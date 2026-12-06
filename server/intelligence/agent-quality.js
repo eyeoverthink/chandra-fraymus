@@ -96,18 +96,19 @@ export function restoreAgent(agentId, { by = 'operator' } = {}) {
 function castMemberAgents() {
   try {
     return new Set(db.prepare(`SELECT agent_id FROM entities WHERE agent_id IS NOT NULL AND status IN ('ready','building','named')`).all().map(r => r.agent_id));
-  } catch (_) { return new Set(); }   // no entities table: nobody is exempt
+  } catch (e) { console.error(`[agent-quality] cast members: ${e.message}`); return new Set(); }   // no entities table: nobody is exempt
 }
 
 export function sweepAgentQuality({ agents = null, minSamples = RETIRE_MIN_SAMPLES, threshold = retireThreshold(), windowMs = WINDOW_MS } = {}) {
   const bySource = new Map((agents || []).map(a => [a.id, a.source || 'unknown']));
   const stats = fleetQualityStats({ windowMs });
   const retired = [], exempt = [], kept = [];
+  const castMembers = castMemberAgents();   // once per sweep, not once per agent
   for (const s of stats) {
     if (s.n < minSamples) { kept.push({ agentId: s.agent_id, reason: 'too_few_samples', n: s.n }); continue; }
     if (s.mean >= threshold) { kept.push({ agentId: s.agent_id, reason: 'above_threshold', mean: +s.mean.toFixed(3) }); continue; }
     if (bySource.get(s.agent_id) === 'default') { exempt.push({ agentId: s.agent_id, mean: +s.mean.toFixed(3), n: s.n, reason: 'hand_written_manifest' }); continue; }
-    if (castMemberAgents().has(s.agent_id)) { exempt.push({ agentId: s.agent_id, mean: +s.mean.toFixed(3), n: s.n, reason: 'cast_member' }); continue; }
+    if (castMembers.has(s.agent_id)) { exempt.push({ agentId: s.agent_id, mean: +s.mean.toFixed(3), n: s.n, reason: 'cast_member' }); continue; }
     if (isRetired(s.agent_id)) continue;
     retired.push(retireAgent(s.agent_id, { quality: s.mean, samples: s.n, reason: 'low_quality', by: 'sweep' }));
   }

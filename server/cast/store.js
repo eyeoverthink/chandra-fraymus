@@ -101,16 +101,27 @@ function* strings(v) {
   else if (v && typeof v === 'object') for (const x of Object.values(v)) yield* strings(x);
 }
 
-// A string refers to a file when it is a shelf name, or a path under data/ that exists.
+// A string refers to a file when it is a shelf name, or a path under data/cast/ that exists.
+// (Only data/cast/ — that is the only path an import accepts back.)
+const CAST_PATH = /^cast\/[\w.-]{1,160}(\/[\w.-]{1,160}){0,4}$/;
+const SAFE_NAME = /^[\w.-]{1,160}$/;
 function fileRef(s) {
   try { return { kind: 'shelf', path: shelfFile(s) }; } catch { /* not a shelf name */ }
-  if (s.includes('/') && !s.includes('..') && !isAbsolute(s) && s.length < 300) {
+  if (CAST_PATH.test(s) && !s.split('/').includes('..') && !s.split('/').includes('.')) {
     const p = resolve(DATA_DIR, s);
-    if (p.startsWith(resolve(DATA_DIR) + sep) && existsSync(p) && statSync(p).isFile()) return { kind: 'path', path: p };
+    if (p.startsWith(resolve(DATA_DIR, 'cast') + sep) && existsSync(p) && statSync(p).isFile()) return { kind: 'path', path: p };
   }
   return null;
 }
 
+const httpError = (status, message) => Object.assign(new Error(message), { status });
+const tableExists = name => !!db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name);
+function seriesCastRow(castId) {
+  if (!castId || !tableExists('series_cast')) return null;
+  return db.prepare('SELECT * FROM series_cast WHERE id = ?').get(String(castId)) || null;
+}
+
+/** Write the person to `dir`: entity.json, their files, their series cast entry and its LoRA. */
 export function exportEntity(id, dir) {
   const e = getEntity(id);
   if (!e) throw new Error(`no entity ${id}`);
@@ -127,39 +138,95 @@ export function exportEntity(id, dir) {
       files.push({ ref: s, kind: ref.kind, stored: basename(dest) });
     }
   }
-  const json = join(dir, 'entity.json');
-  writeFileSync(json, JSON.stringify({ format: 'cast-entity/1', kind: e.kind, name: e.name, agentId: e.agentId, status: e.status, components: e.components, files,
-    log: db.prepare('SELECT component, action, detail, job, at FROM entity_log WHERE entity_id = ? ORDER BY id').all(id) }, null, 2));
-  return { json, files };
-}
-
-export function importEntity(dir) {
-  const doc = JSON.parse(readFileSync(join(dir, 'entity.json'), 'utf8'));
-  if (doc.format !== 'cast-entity/1') throw new Error('not a cast entity export');
-  for (const f of doc.files || []) {
-    const src = join(dir, 'files', f.stored);
-    if (!existsSync(src)) throw new Error(`export is missing ${f.stored}`);
-    if (f.kind === 'shelf') {
-      if (!/^[\w.-]{1,160}$/.test(f.ref)) throw new Error(`bad file name ${f.ref}`);
-      const folder = /\.(mp4|webm|mov|mkv)$/i.test(f.ref) ? 'video' : 'media';
-      mkdirSync(join(DATA_DIR, folder), { recursive: true });
-      const dest = join(DATA_DIR, folder, f.ref);
-      if (!existsSync(dest)) copyFileSync(src, dest);
-    } else {
-      if (f.ref.includes('..') || isAbsolute(f.ref)) throw new Error(`bad path ${f.ref}`);
-      const dest = resolve(DATA_DIR, f.ref);
-      if (!dest.startsWith(resolve(DATA_DIR) + sep)) throw new Error(`bad path ${f.ref}`);
-      mkdirSync(dirname(dest), { recursive: true });
-      if (!existsSync(dest)) copyFileSync(src, dest);
+  // the series cast entry (look answers, views, LoRA record, face references) and the trained LoRA file
+  const castRow = seriesCastRow(e.components?.look?.cast);
+  if (castRow) {
+    let lora = null;
+    try { lora = castRow.lora ? JSON.parse(castRow.lora) : null; } catch (err) { console.error(`cast export: bad lora JSON on ${castRow.id}: ${err.message}`); }
+    const loraFile = lora?.token ? `${lora.token}.safetensors` : null;
+    if (loraFile && SAFE_NAME.test(loraFile) && existsSync(join(DATA_DIR, 'loras', loraFile))) {
+      const stored = `lora__${loraFile}`;
+      copyFileSync(join(DATA_DIR, 'loras', loraFile), join(dir, 'files', stored));
+      files.push({ ref: loraFile, kind: 'lora', stored });
     }
   }
-  const { id } = createEntity({ kind: doc.kind, name: doc.name, agentId: doc.agentId });
-  for (const [name, data] of Object.entries(doc.components || {})) setComponent(id, name, data);
-  if (STATUSES.includes(doc.status) && doc.status !== 'proposed') setStatus(id, doc.status);
-  // replace the rows the rebuild just wrote with the original log (original action and time), then note the import
-  if (Array.isArray(doc.log) && doc.log.length) db.prepare('DELETE FROM entity_log WHERE entity_id = ?').run(id);
-  const ins = db.prepare('INSERT INTO entity_log (entity_id, component, action, detail, job, at) VALUES (?, ?, ?, ?, ?, ?)');
-  for (const r of doc.log || []) ins.run(id, r.component ?? null, r.action, r.detail ?? null, r.job ?? null, Number(r.at) || Date.now());
-  logEntity(id, { action: 'imported', detail: { files: (doc.files || []).length } });
-  return { id };
+  const v = e.components?.voice;
+  // VoiceStudio keeps the profile itself; recreating it on import is not done yet, so the export says what it would need
+  const voiceProfile = v?.name ? { name: v.name, seed: v.seed ?? null, sample: v.sample || null, needsRecreate: true } : null;
+  const json = join(dir, 'entity.json');
+  writeFileSync(json, JSON.stringify({ format: 'cast-entity/1', kind: e.kind, name: e.name, agentId: e.agentId, status: e.status, components: e.components, files,
+    seriesCast: castRow, voiceProfile,
+    log: db.prepare('SELECT component, action, detail, job, at FROM entity_log WHERE entity_id = ? ORDER BY id').all(id) }, null, 2));
+  return { dir, json, files, seriesCast: castRow ? castRow.id : null, voiceProfile };
+}
+
+/** Where an export's file goes back to, or an error naming what is wrong. Nothing is touched. */
+function importTarget(dir, f) {
+  if (!f || typeof f !== 'object') throw httpError(400, 'a file entry is not an object');
+  const { stored, ref, kind } = f;
+  if (typeof stored !== 'string' || stored !== basename(stored) || !SAFE_NAME.test(stored) || stored === '.' || stored === '..') throw httpError(400, `bad stored file name ${String(stored)}`);
+  if (typeof ref !== 'string') throw httpError(400, `bad file reference for ${stored}`);
+  const src = join(dir, 'files', stored);
+  if (!existsSync(src)) throw httpError(400, `export is missing ${stored}`);
+  if (kind === 'shelf') {
+    if (!SAFE_NAME.test(ref) || ref === '.' || ref === '..') throw httpError(400, `bad file name ${ref}`);
+    const folder = /\.(mp4|webm|mov|mkv)$/i.test(ref) ? 'video' : 'media';
+    return { src, dest: join(DATA_DIR, folder, ref) };
+  }
+  if (kind === 'lora') {
+    if (!SAFE_NAME.test(ref) || !/\.safetensors$/i.test(ref)) throw httpError(400, `bad LoRA name ${ref}`);
+    return { src, dest: join(DATA_DIR, 'loras', ref) };
+  }
+  if (kind === 'path') {
+    const parts = ref.split('/');
+    if (!CAST_PATH.test(ref) || parts.includes('..') || parts.includes('.') || isAbsolute(ref)) throw httpError(400, `bad path ${ref}; only files under cast/ come back`);
+    const dest = resolve(DATA_DIR, ref);
+    if (!dest.startsWith(resolve(DATA_DIR, 'cast') + sep)) throw httpError(400, `bad path ${ref}`);
+    return { src, dest };
+  }
+  throw httpError(400, `unknown file kind ${String(kind)}`);
+}
+
+/**
+ * Bring an exported person back. Everything is checked before any file is copied or any row written; the rows go in
+ * one transaction. The series cast entry comes back under its own id (409 if that id is taken).
+ */
+export function importEntity(dir) {
+  let doc;
+  try { doc = JSON.parse(readFileSync(join(dir, 'entity.json'), 'utf8')); }
+  catch (err) { throw httpError(400, `cannot read the export: ${err.message}`); }
+  if (doc.format !== 'cast-entity/1') throw httpError(400, 'not a cast entity export');
+  if (!doc.name || !String(doc.name).trim()) throw httpError(400, 'the export has no name');
+  const comps = doc.components || {};
+  if (typeof comps !== 'object' || Array.isArray(comps)) throw httpError(400, 'components must be an object');
+  for (const name of Object.keys(comps)) if (!COMPONENTS.includes(name)) throw httpError(400, `unknown component ${name}`);
+  if (doc.status != null && !STATUSES.includes(doc.status)) throw httpError(400, `unknown status ${doc.status}`);
+  if (!Array.isArray(doc.files || [])) throw httpError(400, 'files must be a list');
+  const targets = (doc.files || []).map(f => importTarget(dir, f));
+  const sc = doc.seriesCast;
+  if (sc != null) {
+    if (typeof sc !== 'object' || typeof sc.id !== 'string' || !sc.id) throw httpError(400, 'bad series cast entry');
+    if (!tableExists('series_cast')) throw httpError(400, 'this install has no series cast table to put the entry back into');
+    if (seriesCastRow(sc.id)) throw httpError(409, `series cast entry ${sc.id} already exists`);
+  }
+  // all checked: copy files (never over an existing one), then write the rows together
+  for (const t of targets) {
+    mkdirSync(dirname(t.dest), { recursive: true });
+    if (!existsSync(t.dest)) copyFileSync(t.src, t.dest);
+  }
+  return db.transaction(() => {
+    const { id } = createEntity({ kind: doc.kind || 'person', name: doc.name, agentId: doc.agentId ?? null });
+    for (const [name, data] of Object.entries(comps)) setComponent(id, name, data);
+    if (doc.status && doc.status !== 'proposed') setStatus(id, doc.status);
+    // replace the rows the rebuild just wrote with the original log (original action and time), then note the import
+    if (Array.isArray(doc.log) && doc.log.length) db.prepare('DELETE FROM entity_log WHERE entity_id = ?').run(id);
+    const ins = db.prepare('INSERT INTO entity_log (entity_id, component, action, detail, job, at) VALUES (?, ?, ?, ?, ?, ?)');
+    for (const r of Array.isArray(doc.log) ? doc.log : []) ins.run(id, r.component ?? null, String(r.action || 'unknown'), r.detail ?? null, r.job ?? null, Number(r.at) || Date.now());
+    if (sc) {
+      const cols = db.prepare('PRAGMA table_info(series_cast)').all().map(c => c.name).filter(c => Object.prototype.hasOwnProperty.call(sc, c));
+      db.prepare(`INSERT INTO series_cast (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...cols.map(c => sc[c]));
+    }
+    logEntity(id, { action: 'imported', detail: { files: targets.length, seriesCast: sc ? sc.id : null, voiceProfile: doc.voiceProfile || null } });
+    return { id, seriesCast: sc ? sc.id : null, voiceProfile: doc.voiceProfile || null };
+  })();
 }

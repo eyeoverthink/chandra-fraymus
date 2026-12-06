@@ -351,7 +351,7 @@ test('speech uses VoiceStudio, falls back to Piper, and does not fall back after
 
   const rejected = await request('POST', '/api/fraymus-os/speak', { text: 'Hello', voice: 'aria' });
   assert.equal(rejected.status, 400);
-  assert.match(rejected.json.error, /vaughn-one or overlord/);
+  assert.match(rejected.json.error, /one of: vaughn-one, overlord/);
 
   let fallbackCalls = 0;
   const hanging = await harness(t, {

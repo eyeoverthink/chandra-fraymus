@@ -56,14 +56,14 @@ test('chooseVoice posts the chosen WAV, fixes the component, and the name become
   await designCandidates(id, { base });
   posts.length = 0;
   const r = await chooseVoice(id, 2, { base });
-  assert.deepEqual(r, { profileId: 'prof-123', name: 'cast-ada-wells' });
+  assert.equal(r.profileId, 'prof-123'); assert.match(r.name, /^cast-ada-wells-[0-9a-f]{6}$/); assert.equal(r.existed, false);
   const p = posts.find(x => x.url === '/profiles');
   assert.match(p.body, /name="kind"\r\n\r\ndesign/);
-  assert.match(p.body, /cast-ada-wells/);
+  assert.match(p.body, /cast-ada-wells-/);
   const v = getComponent(id, 'voice');
-  assert.equal(v.profileId, 'prof-123'); assert.equal(v.name, 'cast-ada-wells'); assert.ok(v.seed); assert.ok(v.instruct); assert.ok(v.sample);
+  assert.equal(v.profileId, 'prof-123'); assert.equal(v.name, r.name); assert.ok(v.seed); assert.ok(v.instruct); assert.ok(v.sample);
   assert.ok(existsSync(join(DATA_DIR, v.sample)));
-  assert.ok(allowedVoices().has('cast-ada-wells'));
+  assert.ok(allowedVoices().has(r.name));
   assert.ok(allowedVoices().has('vaughn-one') && allowedVoices().has('overlord'));
 });
 

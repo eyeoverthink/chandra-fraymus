@@ -29,9 +29,13 @@ export default function CastPanel() {
   const [naming, setNaming] = useState(null);
   const [logFor, setLogFor] = useState('');
   const [log, setLog] = useState(null);
+  const [builder, setBuilder] = useState(null);
   const say = (text, bad = false) => setMsg({ text, bad });
 
-  const load = useCallback(() => json('/api/cast').then(d => setPeople(d.entities || [])).catch(e => say(e.message, true)), []);
+  const load = useCallback(() => Promise.all([
+    json('/api/cast').then(d => setPeople(d.entities || [])),
+    json('/api/cast/builder').then(setBuilder).catch(e => { console.error(`[cast panel] builder: ${e.message}`); setBuilder(null); }),
+  ]).catch(e => say(e.message, true)), []);
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
     if (tab !== 'merges' || merges) return;
@@ -70,7 +74,22 @@ export default function CastPanel() {
     if (!window.confirm('Start naming? Each agent without a person drafts its own name and identity with the local model (one model call or more per agent). Nothing is approved without you.')) return;
     act(() => post('/api/cast/naming'), r => { setNaming({ id: r.jobId, status: 'running', done: 0, total: '?' }); return r.already ? 'A naming job is already running; following it.' : 'Naming started.'; });
   };
-  const applyMerge = g => { if (window.confirm(`Merge ${g.merge.join(', ')} into ${g.keep}? The others are retired (reversibly) and their memories copied to ${g.keep}.`)) act(() => post('/api/cast/merges/apply', { groups: [g] }), () => `Merged into ${g.keep}.`).then(r => { if (r) setMerges(null); }); };
+  const applyMerge = g => {
+    const hand = (g.handWritten || []).filter(id => g.merge.includes(id));
+    const warn = hand.length ? `
+
+${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be retired too.` : '';
+    if (!window.confirm(`Merge ${g.merge.join(', ')} into ${g.keep}? The others are retired (reversibly) and their memories copied to ${g.keep}.${warn}`)) return;
+    act(() => post('/api/cast/merges/apply', { groups: [{ keep: g.keep, merge: g.merge, similarity: g.similarity }], ...(hand.length ? { allowHandWritten: true } : {}) }), () => `Merged into ${g.keep}.`).then(r => { if (r) setMerges(null); });
+  };
+  const retryBuild = (e, acceptFace = false) => {
+    const f = e.lastBuild || {};
+    const q = acceptFace
+      ? `Accept that ${e.name} looks like another person (${f.why}) and build on?`
+      : `Build ${e.name} again? The last build stopped at "${f.step}": ${f.why}`;
+    if (window.confirm(q)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/build`, acceptFace ? { acceptFace: true } : {}), () => `${e.name}: build started again.`);
+  };
+  const exportPerson = e => { if (window.confirm(`Export ${e.name}? Their record and files are copied into a folder on this machine.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/export`), r => `Exported ${e.name} to ${r.dir} (${r.files.length} file${r.files.length === 1 ? '' : 's'}).`); };
   const undoMerge = (e, agentId) => { if (window.confirm(`Undo merging ${agentId} into ${e.name}? It is restored and its copied memories removed.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/undo-merge`, { agentId }), r => `${r.restored} restored; ${r.memoriesRemoved} copied memories removed.`); };
   const chooseVoice = (e, k) => { if (window.confirm(`Choose voice ${k} for ${e.name}? It is saved as their voice in VoiceStudio.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/voice/choose`, { k }), r => `${e.name}'s voice is ${r.name}.`); };
 
@@ -86,6 +105,9 @@ export default function CastPanel() {
           <button key={t} data-tab={t} style={btn(tab === t, '#ec4899')} onClick={() => { setTab(t); setMsg(null); }}>{l}</button>)}
         <button style={btn()} onClick={() => { load(); setMerges(null); }} disabled={busy}>Refresh</button>
       </div>
+      {builder && <div data-builder style={{ fontSize: 11.5, color: '#888', marginBottom: 8 }}>
+        Builder {builder.running ? (builder.busy ? 'building now' : 'on') : 'off'} · {builder.buildsTonight} build{builder.buildsTonight === 1 ? '' : 's'} tonight{builder.perNight != null ? ` of ${builder.perNight}` : ''} · next: {builder.next ? builder.next.name : 'nobody'}
+      </div>}
       {msg && <div data-msg style={{ fontSize: 12.5, color: msg.bad ? '#f87171' : '#86efac', marginBottom: 10 }}>{msg.text}</div>}
 
       {tab === 'people' && (people.length ? people.map(e => {
@@ -101,8 +123,15 @@ export default function CastPanel() {
             {Array.isArray(c.merge?.merged) && c.merge.merged.length > 0 && (
               <div style={{ fontSize: 11.5, color: '#999', marginTop: 6 }}>Merged in: {c.merge.merged.map(m => <span key={m.agentId} style={{ marginRight: 8 }}>{m.name || m.agentId} <button style={{ ...btn(), padding: '1px 6px', fontSize: 11 }} disabled={busy} onClick={() => undoMerge(e, m.agentId)}>undo</button></span>)}</div>
             )}
+            {e.lastBuild && (
+              <div data-build-failed style={{ fontSize: 12, color: '#f87171', marginTop: 6 }}>
+                Build stopped at {e.lastBuild.step || '—'}: {e.lastBuild.why}
+                {e.lastBuild.retry === false && <> <button style={{ ...btn(), padding: '1px 8px', fontSize: 11.5 }} disabled={busy} data-retry onClick={() => retryBuild(e)}>Retry build</button></>}
+                {e.lastBuild.step === 'faces' && e.lastBuild.clash && <> <button style={{ ...btn(), padding: '1px 8px', fontSize: 11.5 }} disabled={busy} data-accept-face onClick={() => retryBuild(e, true)}>Accept face</button></>}
+              </div>)}
             <div style={{ marginTop: 8, display: 'flex', gap: 6 }}>
               <button style={btn()} onClick={() => openLog(e.id)}>Log</button>
+              <button style={btn()} disabled={busy} data-export onClick={() => exportPerson(e)}>Export</button>
               <a href={`/api/cast/${encodeURIComponent(e.id)}`} target="_blank" rel="noopener noreferrer" style={{ ...btn(), textDecoration: 'none' }}>All data</a>
             </div>
           </div>);
@@ -143,7 +172,7 @@ export default function CastPanel() {
           {merges && !merges.length && <div style={{ color: '#888', fontSize: 13 }}>No near-duplicate agents found.</div>}
           {merges && merges.map(g => (
             <div key={g.keep} style={card}>
-              <div style={{ fontSize: 13 }}>Keep <b>{g.keep}</b>; merge {g.merge.join(', ')}</div>
+              <div style={{ fontSize: 13 }}>Keep <b>{g.keep}</b>{(g.handWritten || []).includes(g.keep) && <span data-hand style={{ color: '#fbbf24', fontSize: 11 }}> (hand-written)</span>}; merge {g.merge.map((id, i) => <span key={id}>{i ? ', ' : ''}{id}{(g.handWritten || []).includes(id) && <span data-hand style={{ color: '#f87171', fontSize: 11 }}> (hand-written)</span>}</span>)}</div>
               <div style={{ fontSize: 11.5, color: '#888', margin: '4px 0 8px' }}>weakest similarity {Number(g.similarity).toFixed(3)}</div>
               <button style={btn(true, '#ec4899')} disabled={busy} onClick={() => applyMerge(g)}>Apply</button>
             </div>))}

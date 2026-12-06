@@ -9,7 +9,7 @@ import { BONES } from '../server/media/looks/character-rig.js';
 import { writeWav } from '../server/media/flat/audio.js';
 import { createEntity, setComponent, setStatus, getEntity, getComponent, entityLog } from '../server/cast/store.js';
 import { designCandidates, chooseVoice } from '../server/cast/voice.js';
-import { BUILD_STEPS, BODY_SOURCE, buildPerson, nextToBuild, startCastBuilder } from '../server/cast/build.js';
+import { BUILD_STEPS, BODY_SOURCE, buildPerson, nextToBuild, startCastBuilder, restartBuild, latestBuildOutcome, buildsTonight } from '../server/cast/build.js';
 
 // a stand-in VoiceStudio: candidates and profiles
 let server, base;
@@ -232,4 +232,74 @@ test('a series with no measured style does not throw when matched or graded', as
   assert.equal(g.skipped, true); assert.equal(g.before.ok, false); assert.ok(existsSync(outFile));
   const none = await matchPath(s, inFile);
   assert.equal(none.ok, false);
+});
+
+// ── final review fixes: restart a stopped build, accept a face, nightly count ──
+const settle = async (id, ms = 5000) => {
+  const until = Date.now() + ms;
+  for (;;) {
+    const last = entityLog(id, { limit: 5 })[0]?.action;
+    if (['waiting_voice', 'build_ready', 'build_failed'].includes(last)) return last;
+    if (Date.now() > until) throw new Error(`build of ${id} did not settle (last ${last})`);
+    await new Promise(r => setTimeout(r, 10));
+  }
+};
+
+test('restartBuild: unknown step 400, wrong status 409, accept-face only after a clash', async () => {
+  const id = person('Una Step');
+  assert.throws(() => restartBuild(id, { redo: 'nope' }), e => e.status === 400 && /unknown step nope/.test(e.message));
+  assert.throws(() => restartBuild(id, { acceptFace: true }), e => e.status === 409 && /face clash/.test(e.message));
+  setStatus(id, 'ready');
+  assert.throws(() => restartBuild(id, {}), e => e.status === 409 && /is ready/.test(e.message));
+  assert.throws(() => restartBuild('person--nobody-here', {}), e => e.status === 404);
+});
+
+test('accepting a face clash lets the build go on past faces; the clash is logged once', async () => {
+  const shared = uniqueFaces();
+  const a = person('Bea Twin');
+  const ma = makers({ faces: () => shared });
+  await buildPerson(a, { makers: ma });
+  await chooseVoice(a, 1, { base });
+  assert.equal((await buildPerson(a, { makers: ma })).status, 'ready');
+  const b = person('Cora Twin');
+  const r = await buildPerson(b, { makers: makers({ faces: () => shared }) });
+  assert.equal(r.step, 'faces');
+  assert.equal(latestBuildOutcome(b).clash, a);
+  const out = restartBuild(b, { acceptFace: true, makers: makers({ faces: () => shared }) });
+  assert.equal(out.started, true); assert.equal(out.acceptedFace, a);
+  assert.equal(latestBuildOutcome(b), null, 'build_started is logged at once, so the last outcome resets');
+  assert.equal(await settle(b), 'waiting_voice');
+  assert.equal(entityLog(b, { limit: 200 }).filter(l => l.action === 'face_accepted').length, 1);
+});
+
+test('redo clears one step and only that step runs again; a give-up is lifted by a retry', async () => {
+  const id = person('Dee Redo');
+  const m = makers();
+  await buildPerson(id, { makers: m });
+  await chooseVoice(id, 1, { base });
+  // stop before ready: avatar always fails the same way until the build gives up
+  const bad = makers({ avatarFails: true });
+  for (let i = 0; i < 4; i++) await buildPerson(id, { makers: bad });
+  assert.equal(latestBuildOutcome(id).retry, false, 'gave up after the same failure');
+  const views = getComponent(id, 'look').views;
+  const m2 = makers();
+  restartBuild(id, { redo: 'likeness', makers: m2 });
+  assert.equal(await settle(id), 'build_ready');
+  assert.equal(m2.calls.likeness, 1, 'likeness ran again');
+  assert.equal(m2.calls.views, undefined, 'views kept');
+  assert.deepEqual(getComponent(id, 'look').views, views);
+  assert.equal(getEntity(id).status, 'ready');
+});
+
+test('a builder resume after a voice pick is not a new night build', async () => {
+  const before = buildsTonight();
+  const id = person('Eve Night');
+  const m = makers();
+  await buildPerson(id, { makers: m, by: 'builder' });
+  assert.equal(buildsTonight(), before + 1);
+  await chooseVoice(id, 1, { base });
+  assert.equal((await buildPerson(id, { makers: m, by: 'builder' })).status, 'ready');
+  assert.equal(buildsTonight(), before + 1, 'the resume did not count');
+  const started = entityLog(id, { limit: 200 }).filter(l => l.action === 'build_started').map(l => JSON.parse(l.detail));
+  assert.ok(started.some(d => d.resume === 'voice'));
 });

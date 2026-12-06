@@ -240,7 +240,11 @@ export async function updateSeries(id, patch = {}) {
       block.style, block.finish, patch.exclusions != null ? block.exclusions : s.exclusions, notes, patch.look !== undefined ? patch.look : s.look, Date.now(), s.id);
   return getSeries(s.id);
 }
-export function deleteSeries(id) { return { deleted: db.prepare(`DELETE FROM series WHERE id = ?`).run(String(id)).changes > 0 }; }
+export function deleteSeries(id) {
+  // 'cast' holds the Cast's people (server/cast/); deleting it would orphan every person's look
+  if (String(id) === 'cast') throw Object.assign(new Error("the 'cast' series belongs to the Cast and cannot be deleted"), { status: 409 });
+  return { deleted: db.prepare(`DELETE FROM series WHERE id = ?`).run(String(id)).changes > 0 };
+}
 
 /** What a maker pastes: the prompt with STYLE and FINISH after it, and the negative with EXCLUSIONS. */
 export function withSeries(prompt, negative, series) {
@@ -360,7 +364,9 @@ export function installSeriesRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
   app.get('/api/series', route((req, res) => res.json({ series: listSeries(), visionModel: VISION_MODEL, matchMin: MATCH_MIN })));
   app.get('/api/cast/questions', route((req, res) => res.json({ kinds: CAST_KINDS, questions: QUESTIONS })));
-  app.get('/api/cast/:id', route((req, res) => { const c = getCast(req.params.id); return c ? res.json(c) : res.status(404).json({ error: 'no such cast entry' }); }));
+  // not a series cast entry: fall through, so the Cast's own routes (server/cast/routes.js: /api/cast/merges, /api/cast/builder,
+  // /api/cast/<person id>) are reached — this route is installed first and used to answer 404 for all of them
+  app.get('/api/cast/:id', (req, res, next) => { try { const c = getCast(req.params.id); return c ? res.json(c) : next(); } catch (e) { return next(e); } });
   app.delete('/api/cast/:id', route((req, res) => res.json(deleteCast(req.params.id))));
   app.get('/api/series/:id/cast', route((req, res) => { requireSeries(req.params.id); res.json({ cast: listCast(req.params.id) }); }));
   app.post('/api/series/:id/cast', route((req, res) => res.status(201).json(createCast({ ...(req.body || {}), series: req.params.id }))));

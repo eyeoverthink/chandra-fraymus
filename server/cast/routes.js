@@ -6,8 +6,9 @@ import { listEntities, getEntity, entityLog, exportEntity } from './store.js';
 import { startNaming, namingJob, approveIdentities, leaveOut, withProblems } from './service.js';
 import { duplicateGroups, applyMerge, undoMerge } from './merge.js';
 import { designCandidates, chooseVoice } from './voice.js';
+import { restartBuild, castBuilderInfo, latestBuildOutcome } from './build.js';
 import { placeCharacter } from '../media/figures.js';
-import { runAgentAndWait, cancelRun } from '../fleet/runtime.js';
+import { runAgentAndWait, cancelRun, listAgents } from '../fleet/runtime.js';
 
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => { if (e.status) res.status(e.status).json({ error: e.message }); else next(e); });
 const fail = (status, message) => Object.assign(new Error(message), { status });
@@ -21,16 +22,28 @@ function withoutFilePaths(e) {
 
 export function installCastRoutes(app, deps = {}) {
   const naming = deps.startNaming || startNaming;
-  app.get('/api/cast', route(async (req, res) => res.json({ entities: listEntities({ status: req.query.status ? String(req.query.status) : undefined, kind: req.query.kind ? String(req.query.kind) : undefined }).map(withProblems).map(withoutFilePaths) })));
+  const withBuild = e => ({ ...e, lastBuild: ['named', 'building'].includes(e.status) ? latestBuildOutcome(e.id) : null });
+  app.get('/api/cast', route(async (req, res) => res.json({ entities: listEntities({ status: req.query.status ? String(req.query.status) : undefined, kind: req.query.kind ? String(req.query.kind) : undefined }).map(withProblems).map(withoutFilePaths).map(withBuild) })));
   app.get('/api/cast/merges', route(async (_req, res) => res.json({ groups: await duplicateGroups(deps.embed ? { embed: deps.embed, agents: deps.agents } : {}) })));
+  app.get('/api/cast/builder', route(async (_req, res) => res.json(await (deps.builderInfo || castBuilderInfo)())));
   app.post('/api/cast/merges/apply', route(async (req, res) => {
     const groups = req.body?.groups;
     if (!Array.isArray(groups) || !groups.length) throw fail(400, 'groups must be a non-empty list');
-    const results = [];
+    const agents = deps.agents || listAgents();
+    const known = new Set(agents.map(a => a.id));
+    // every group is checked before any is applied
     for (const g of groups) {
-      if (!g || typeof g.keep !== 'string' || !Array.isArray(g.merge) || !g.merge.length) throw fail(400, 'each group needs keep and merge');
-      results.push(applyMerge(g, deps.agents));
+      if (!g || typeof g.keep !== 'string' || !g.keep) throw fail(400, 'each group needs a keep agent id');
+      if (!Array.isArray(g.merge) || !g.merge.length) throw fail(400, `the group keeping ${g.keep} has no agents to merge`);
+      if (g.merge.some(id => typeof id !== 'string' || !id)) throw fail(400, 'merge must be a list of agent ids');
+      if (g.merge.includes(g.keep)) throw fail(400, `${g.keep} cannot be both kept and merged`);
+      if (new Set(g.merge).size !== g.merge.length) throw fail(400, `the group keeping ${g.keep} names an agent twice`);
+      const unknown = [g.keep, ...g.merge].filter(id => !known.has(id));
+      if (unknown.length) throw fail(400, `no such agent: ${unknown.join(', ')}`);
     }
+    const allowHandWritten = req.body?.allowHandWritten === true;
+    const results = [];
+    for (const g of groups) results.push(applyMerge({ keep: g.keep, merge: g.merge, similarity: Number(g.similarity) || null }, agents, { allowHandWritten }));
     res.json({ applied: results });
   }));
   app.post('/api/cast/naming', route(async (req, res) => {
@@ -59,8 +72,9 @@ export function installCastRoutes(app, deps = {}) {
     const id = String(req.params.id);
     if (!getEntity(id)) throw fail(404, 'no such entity');
     const k = parseInt(req.body?.k);
-    if (!Number.isFinite(k) || k < 1) throw fail(400, 'k must be a candidate number');
-    try { res.json(await (deps.chooseVoice || chooseVoice)(id, k)); } catch (e) { throw fail(400, e.message); }
+    if (!Number.isFinite(k) || k < 1 || k > 8) throw fail(400, 'k must be a candidate number');
+    try { res.json(await (deps.chooseVoice || chooseVoice)(id, k)); }
+    catch (e) { console.error(`[cast-routes] choose voice for ${id}: ${e.message}`); throw fail(e.status || 502, e.message); }
   }));
   // A voice candidate's sample, so the panel can play it. Only voice-<k>.<wav|mp3|ogg> inside the person's own folder.
   app.get('/api/cast/:id/voice/candidates/:k/audio', route(async (req, res) => {
@@ -74,10 +88,16 @@ export function installCastRoutes(app, deps = {}) {
     res.set('Cache-Control', 'no-store');
     res.sendFile(name, { root: dir });
   }));
+  app.post('/api/cast/:id/build', route(async (req, res) => {
+    const id = String(req.params.id);
+    const redo = req.body?.redo == null || req.body.redo === '' ? null : String(req.body.redo);
+    const r = (deps.restartBuild || restartBuild)(id, { redo, acceptFace: req.body?.acceptFace === true, ...(deps.makers ? { makers: deps.makers } : {}) });
+    res.status(202).json(r);
+  }));
   app.get('/api/cast/:id', route(async (req, res) => {
     const e = getEntity(String(req.params.id));
     if (!e) throw fail(404, 'no such entity');
-    res.json(e);
+    res.json(withoutFilePaths(e));
   }));
   app.get('/api/cast/:id/log', route(async (req, res) => {
     if (!getEntity(String(req.params.id))) throw fail(404, 'no such entity');
@@ -94,7 +114,7 @@ export function installCastRoutes(app, deps = {}) {
     if (!getEntity(String(req.params.id))) throw fail(404, 'no such entity');
     res.json(leaveOut(String(req.params.id)));
   }));
-  app.get('/api/cast/:id/export', route(async (req, res) => {
+  app.post('/api/cast/:id/export', route(async (req, res) => {
     const id = String(req.params.id);
     if (!getEntity(id)) throw fail(404, 'no such entity');
     res.json(exportEntity(id, join(DATA_DIR, 'cast-exports', id)));
@@ -110,7 +130,7 @@ export function createCastTools({ runner = runAgentAndWait, canceller = cancelRu
       execute: async ({ args }) => ({ cast: listEntities({ status: args?.status || undefined }).map(e => ({ id: e.id, name: e.name, status: e.status, agentId: e.agentId, profession: e.components?.identity?.profession || null })) }) },
     { name: 'cast.person', group: 'cast', risk: 'safe', description: 'One person of the Cast: identity, look, and every other component built so far.',
       parameters: { type: 'object', properties: { id: str(120, 'The cast id, e.g. person--mara-quinn') }, required: ['id'], additionalProperties: false },
-      execute: async ({ args }) => getEntity(String(args.id)) || { error: 'no such person' } },
+      execute: async ({ args }) => { const e = getEntity(String(args.id)); return e ? withoutFilePaths(e) : { error: 'no such person' }; } },
     { name: 'cast.place', group: 'cast', risk: 'safe', description: 'Put a person of the Cast into a walkable city page, standing there as a character you can walk up to. Only people who are ready.',
       parameters: { type: 'object', properties: { person: str(120, 'The cast id, e.g. person--mara-quinn'), site: str(120, 'The city page, /sites/<name>'), clip: str(10, 'walk, wave or idle (optional)') }, required: ['person', 'site'], additionalProperties: false },
       execute: async ({ args }) => { try { const r = place({ site: args.site, person: String(args.person), ...(args.clip ? { clip: args.clip } : {}) }); return { placed: r.figure, site: r.site, movedM: r.movedM || 0 }; } catch (e) { return { error: e.message }; } } },

@@ -37,7 +37,7 @@ export function createVoiceService(options = {}) {
   function resolveVoice(requested) {
     const voice = requested || configuredVoice;
     if (!allowedVoices().has(voice)) {
-      const error = new Error('Voice must be vaughn-one or overlord. F.R.A.Y.M.U.S. will not substitute another voice and call it the owner voice.');
+      const error = new Error(`Voice must be one of: ${[...allowedVoices()].join(', ')}. F.R.A.Y.M.U.S. will not substitute another voice and call it the owner voice.`);
       error.status = 400;
       throw error;
     }

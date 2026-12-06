@@ -122,11 +122,21 @@ async function awaitJob(m, started, step) {
   }
 }
 
+/** People whose face clash with this person Vaughn has accepted ('face_accepted' in the log). */
+function acceptedClashes(entityId) {
+  const out = new Set();
+  for (const r of db.prepare(`SELECT detail FROM entity_log WHERE entity_id = ? AND action = 'face_accepted'`).all(entityId)) {
+    try { const d = JSON.parse(r.detail || '{}'); if (d.with) out.add(d.with); } catch (e) { console.error(`[cast-build] bad face_accepted detail for ${entityId}: ${e.message}`); }
+  }
+  return out;
+}
+
 /** Another ready person whose face references this person's references match (faceVerdict 'match'), or null. */
 function faceClash(entityId, castId, m) {
   const mine = m.getCast(castId), refs = refsOf(mine), widths = mine?.faces?.widths || [];
+  const accepted = acceptedClashes(entityId);
   for (const o of listEntities({ status: 'ready' })) {
-    if (o.id === entityId || !o.components?.look?.cast) continue;
+    if (o.id === entityId || accepted.has(o.id) || !o.components?.look?.cast) continue;
     const theirs = refsOf(m.getCast(o.components.look.cast));
     if (!theirs.length) continue;
     for (let i = 0; i < refs.length; i++) {
@@ -137,17 +147,18 @@ function faceClash(entityId, castId, m) {
   return null;
 }
 
-/** How many times this step has already failed for exactly this reason. */
+/** How many times this step has already failed for exactly this reason (since Vaughn last asked for a retry). */
 function sameFailures(id, step, why) {
   let n = 0;
-  for (const r of db.prepare(`SELECT detail FROM entity_log WHERE entity_id = ? AND action = 'build_failed'`).all(id)) {
+  const since = db.prepare(`SELECT MAX(id) AS i FROM entity_log WHERE entity_id = ? AND action = 'build_retry'`).get(id)?.i || 0;
+  for (const r of db.prepare(`SELECT detail FROM entity_log WHERE entity_id = ? AND action = 'build_failed' AND id > ?`).all(id, since)) {
     let d = {}; try { d = JSON.parse(r.detail || '{}'); } catch (e) { console.error(`[cast-build] bad log detail for ${id}: ${e.message}`); }
     if (d.step === step && d.why === why) n++;
   }
   return n;
 }
 
-class StepError extends Error { constructor(step, why) { super(why); this.step = step; } }
+class StepError extends Error { constructor(step, why, extra = {}) { super(why); this.step = step; this.extra = extra; } }
 
 // ── the steps ────────────────────────────────────────────────────────────────────────────────────────────────────
 // Each: where its result lives (done), and how it is made (run → the record to keep).
@@ -185,7 +196,7 @@ const STEPS = {
     // runs every time the step is passed, recorded or not: a face like another person's stops the build until Vaughn decides
     check: (e, c, m) => {
       const clash = faceClash(e.id, c.look.cast, m);
-      if (clash) throw new StepError('faces', `looks like ${clash.name} (face similarity ${clash.score} against their references)`);
+      if (clash) throw new StepError('faces', `looks like ${clash.name} (face similarity ${clash.score} against their references)`, { clash: clash.id });
     },
   },
   avatar: {
@@ -264,6 +275,45 @@ const STEPS = {
   },
 };
 
+// where each step keeps its result: clearing it makes the step run again
+const STEP_KEYS = { look_entry: ['look', 'cast'], views: ['look', 'views'], likeness: ['look', 'likeness'], faces: ['look', 'faces'],
+  avatar: ['body', 'avatar'], model_prep: ['body', 'model_prep'], rig: ['body', 'rig'], rigid: ['body', 'rigid'], poses: ['body', 'poses'], intro: ['mind', 'intro'] };
+
+const httpError = (status, message) => Object.assign(new Error(message), { status });
+
+/**
+ * Start a stopped build again (Vaughn's call from the panel). `redo` clears one step's recorded result so that step
+ * runs again (only that step: later steps keep what they made); `acceptFace` accepts the face clash the last build
+ * stopped on. The build runs in the background; buildPerson logs build_started before its first await, so the last
+ * outcome resets at once. → {started: true, id}
+ */
+export function restartBuild(entityId, { redo = null, acceptFace = false, makers = {}, by = 'retry' } = {}) {
+  const e = getEntity(entityId);
+  if (!e) throw httpError(404, 'no such person');
+  if (!['named', 'building'].includes(e.status)) throw httpError(409, `${e.name} is ${e.status}; only people who are named or being built can be built again`);
+  if (redo != null && !BUILD_STEPS.includes(redo)) throw httpError(400, `unknown step ${redo}; one of ${BUILD_STEPS.join(', ')}`);
+  if (inFlight.has(entityId)) throw httpError(409, `${e.name} is already being built`);
+  let accepted = null;
+  if (acceptFace) {
+    const last = latestBuildOutcome(entityId);
+    if (!last || last.step !== 'faces' || !last.clash) throw httpError(409, `the last build of ${e.name} did not stop on a face clash`);
+    accepted = last.clash;
+  }
+  db.transaction(() => {
+    if (redo === 'voice') setComponent(entityId, 'voice', {});
+    else if (redo) {
+      const [comp, key] = STEP_KEYS[redo];
+      const data = { ...(getComponent(entityId, comp) || {}) };
+      delete data[key];
+      setComponent(entityId, comp, data);
+    }
+    if (accepted) logEntity(entityId, { component: 'look', action: 'face_accepted', detail: { with: accepted } });
+    logEntity(entityId, { action: 'build_retry', detail: { redo, acceptFace: !!accepted, by } });
+  })();
+  buildPerson(entityId, { makers, by }).catch(err => console.error(`[cast-build] retry of ${entityId}: ${err.message}`));
+  return { started: true, id: entityId, redo, acceptedFace: accepted };
+}
+
 function record(id, component, patch) {
   setComponent(id, component, { ...(getComponent(id, component) || {}), ...patch });
 }
@@ -284,7 +334,9 @@ export async function buildPerson(entityId, { makers = {}, by = 'api' } = {}) {
   inFlight.add(entityId);
   try {
     if (e0.status === 'named') setStatus(entityId, 'building');
-    logEntity(entityId, { action: 'build_started', detail: { by } });
+    // a build that picks up after Vaughn chose a voice is the same night's build going on, not a new one
+    const lastMark = db.prepare(`SELECT action FROM entity_log WHERE entity_id = ? AND action IN ('build_started', 'waiting_voice', 'voice_chosen') ORDER BY id DESC LIMIT 1`).get(entityId)?.action;
+    logEntity(entityId, { action: 'build_started', detail: lastMark === 'voice_chosen' ? { by, resume: 'voice' } : { by } });
     for (const step of BUILD_STEPS) {
       const e = getEntity(entityId), c = e.components;
       try {
@@ -316,7 +368,7 @@ export async function buildPerson(entityId, { makers = {}, by = 'api' } = {}) {
           retry = false;
           logEntity(entityId, { action: 'build_giving_up', detail: { step, why, times: SAME_FAILURE_CAP + 1 } });
         }
-        logEntity(entityId, { action: 'build_failed', detail: { step, why, retry } });
+        logEntity(entityId, { action: 'build_failed', detail: { step, why, retry, ...(err instanceof StepError ? err.extra : {}) } });
         return { status: 'failed', step, why };
       }
     }
@@ -360,7 +412,7 @@ async function rolePicks(people, embed) {
   return picks;
 }
 
-function latestBuildOutcome(id) {
+export function latestBuildOutcome(id) {
   const r = db.prepare(`SELECT action, detail, at FROM entity_log WHERE entity_id = ? AND action IN ('build_started', 'build_failed') ORDER BY id DESC LIMIT 1`).get(id);
   if (!r || r.action !== 'build_failed') return null;
   let d = {}; try { d = JSON.parse(r.detail || '{}'); } catch (e) { console.error(`[cast-build] bad log detail for ${id}: ${e.message}`); }
@@ -404,7 +456,8 @@ export function nightStart(now = Date.now()) {
   const start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12, 0, 0, 0).getTime();
   return now >= start ? start : start - 24 * 3600_000;
 }
-const buildsTonight = now => db.prepare(`SELECT COUNT(*) AS n FROM entity_log WHERE action = 'build_started' AND detail LIKE '%"by":"builder"%' AND at >= ?`).get(nightStart(now)).n;
+// resumes after a voice pick ('"resume":"voice"') are the same build going on and do not count
+export const buildsTonight = (now = Date.now()) => db.prepare(`SELECT COUNT(*) AS n FROM entity_log WHERE action = 'build_started' AND detail LIKE '%"by":"builder"%' AND detail NOT LIKE '%"resume":"voice"%' AND at >= ?`).get(nightStart(now)).n;
 
 export async function castBuilderTick() {
   if (busy || !cfg) return { ran: false, why: busy ? 'a build is running' : 'not started' };
@@ -433,3 +486,11 @@ export function startCastBuilder({ intervalMs = 30 * MIN, perNight = 3 } = {}) {
 }
 export function stopCastBuilder() { if (timer) clearInterval(timer); timer = null; cfg = null; }
 export const castBuilderStatus = () => ({ running: !!timer, busy, ...(cfg || {}) });
+
+/** What the panel shows about the builder: running, who is next, and how many builds tonight. */
+export async function castBuilderInfo({ next = nextToBuild } = {}) {
+  let nextUp = null;
+  try { const id = await next(); if (id) nextUp = { id, name: getEntity(id)?.name || id }; }
+  catch (err) { console.error(`[cast-build] next to build: ${err.message}`); }
+  return { ...castBuilderStatus(), buildsTonight: buildsTonight(Date.now()), next: nextUp };
+}

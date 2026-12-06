@@ -36,8 +36,8 @@ test('export and import round-trip', () => {
   const mediaDir = join(DATA_DIR, 'media'); mkdirSync(mediaDir, { recursive: true });
   const fname = `${Date.now()}-cast-test.png`;
   writeFileSync(join(mediaDir, fname), 'PNGDATA');
-  const rel = `cast-test-files/${Date.now()}-note.txt`;
-  mkdirSync(join(DATA_DIR, 'cast-test-files'), { recursive: true });
+  const rel = `cast/test-files/${Date.now()}-note.txt`;
+  mkdirSync(join(DATA_DIR, 'cast', 'test-files'), { recursive: true });
   writeFileSync(join(DATA_DIR, rel), 'RELDATA');
   const a = createEntity({ name: 'Export Person' });
   setComponent(a.id, 'look', { picture: fname, views: [fname], note: 'plain text', doc: rel });
