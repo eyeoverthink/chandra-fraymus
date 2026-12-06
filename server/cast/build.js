@@ -24,7 +24,9 @@ import * as looks from '../media/looks/index.js';
 export const BUILD_STEPS = ['look_entry', 'views', 'likeness', 'faces', 'voice', 'avatar', 'model_prep', 'rig', 'rigid', 'poses', 'intro'];
 export const BODY_SOURCE = 'Hunyuan3D 2.0 (licence: not EU/UK/South Korea; Tencent licence above 1M MAU) + UniRig';
 const MIN = 60_000;
-const DEADLINE = { views: 60 * MIN, likeness: 60 * MIN, faces: 30 * MIN, avatar: 20 * MIN };
+// intro: each Wan clip (motion, then extend) can take over 15 min when fraymus-home's card is nearly full (Saoirse
+// Doherty's extend ran past 15 min on 11.8 of 12.2 GB, 2026-12-06, and the build gave up on a job still working)
+const DEADLINE = { views: 60 * MIN, likeness: 60 * MIN, faces: 30 * MIN, avatar: 20 * MIN, intro: 45 * MIN };
 const deadlineOf = step => DEADLINE[step] || 15 * MIN;
 const LOOK_KEYS = QUESTIONS.character.map(q => q.key);
 const RETRY_AFTER_MS = 6 * 3600_000;     // a build that failed for a passing reason (a busy worker) is tried again by the builder after this
