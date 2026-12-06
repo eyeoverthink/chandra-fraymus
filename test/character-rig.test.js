@@ -93,9 +93,9 @@ test('retargeting: our clips put onto a rigged file with no motion play exactly 
   const m = figure(), sk = findSkeleton(m.positions), skin = smoothWeights(skinWeights(m.positions, sk), m.indices), clips = animations(sk);
   const bare = buildRiggedGlb(m, sk, skin, {}), { json, read } = readGlbChunks(bare);
   assert.equal(json.animations.length, 0);
-  const ibm = read(json.skins[0].inverseBindMatrices), { map } = mapBiped(json, ibm, sk);
+  const ibm = read(json.skins[0].inverseBindMatrices), { map } = mapBiped(json, ibm);
   for (const b of ['hips', 'spine', 'chest', 'neck', 'head', 'leftUpperArm', 'leftLowerArm', 'leftHand', 'rightUpperLeg', 'rightLowerLeg', 'rightFoot']) assert.equal(json.nodes[map[b]].name, b, `${b} mapped to ${json.nodes[map[b]].name}`);
-  const { animations: anims } = retargetClips(json, ibm, sk, clips), glb = addAnimations(bare, anims);
+  const { animations: anims } = retargetClips(json, ibm, clips), glb = addAnimations(bare, anims);
   const v = viewGlb(glb.buffer.slice(glb.byteOffset, glb.byteOffset + glb.byteLength)), out = new Float32Array(v.positions.length);
   for (const [name, C] of Object.entries(clips)) for (const i of [3, 9]) {
     const ours = skinPositions(m.positions, sk, skin, poseJoints(sk, Object.fromEntries(Object.entries(C.rotations).map(([b, q]) => [b, q[i]])), C.hipsY[i]));
@@ -103,4 +103,16 @@ test('retargeting: our clips put onto a rigged file with no motion play exactly 
     let worst = 0; for (let k = 0; k < out.length; k++) worst = Math.max(worst, Math.abs(out[k] / v.skin.scale + v.skin.mid[k % 3] - ours[k]));
     assert.ok(worst < 1e-3, `${name} frame ${i}: retargeted differs by ${worst}`);
   }
+});
+
+test('which rigger: UniRig whenever a worker is free, our own otherwise; "unirig" never falls back silently', async () => {
+  const { chooseRigEngine } = await import('../server/media/looks/index.js');
+  const free = { name: 'home' };
+  assert.equal(chooseRigEngine({ worker: free }).engine, 'unirig');
+  assert.match(chooseRigEngine({ worker: free }).why, /home is free/);
+  const none = chooseRigEngine({ worker: null, why: 'home: busy' });
+  assert.equal(none.engine, 'own'); assert.match(none.why, /home: busy/);
+  assert.equal(chooseRigEngine({ engine: 'own', worker: free }).engine, 'own');
+  const insist = chooseRigEngine({ engine: 'unirig', worker: null, why: 'home: busy' });
+  assert.equal(insist.engine, null); assert.match(insist.why, /home: busy/);
 });

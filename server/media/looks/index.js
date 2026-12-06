@@ -1250,49 +1250,76 @@ export function startModelPrep({ file, picture = null, targets = [50000, 20000],
  * smoothed along the mesh, and walk / wave / idle clips, saved as a standard rigged .glb (plays in Blender, game
  * engines and the library viewer). Every clip is posed here and measured: how far the worst triangles stretch.
  * A model that is not two-legged is refused with the reason (UniRig, a trained rigger, takes any shape).
+ * startCharacterRig uses UniRig's skeleton whenever a worker can take it (its hips and arms are right where our rules
+ * fail: calibrate.mjs, 2026-12-05), falls back to our own rig when none is free or UniRig fails, and says which.
  */
 export const RIG_STRETCH_OK = { p995: 1.6, idleMax: 2.0 };
-export function startCharacterRig({ file, source = 'api' }) {
+/** Which rigger a character-rig job uses: UniRig's skeleton when a worker can take it now, our own rules otherwise. Pure. */
+export function chooseRigEngine({ engine = 'auto', worker = null, why = '' } = {}) {
+  if (engine === 'own') return { engine: 'own', why: 'our own rig was asked for' };
+  if (worker) return { engine: 'unirig', why: `UniRig on ${worker.name} (${worker.name} is free)` };
+  if (engine === 'unirig') return { engine: null, why: `UniRig was asked for and no worker can take it now: ${why}` };
+  return { engine: 'own', why: `no worker can run UniRig now (${why || 'none configured'}), so our own rig` };
+}
+export function startCharacterRig({ file, engine = 'auto', source = 'api' }) {
   const modelPath = shelfFile(file);
   if (!/.glb$/i.test(modelPath)) throw Object.assign(new Error('give a 3-D model (.glb) from the shelf'), { status: 400 });
+  if (!['auto', 'own', 'unirig'].includes(engine)) throw Object.assign(new Error('engine is auto, own or unirig'), { status: 400 });
   return enqueue('convert', `rig: ${basename(modelPath)}`, async job => {
     const outDir = join(DATA_DIR, 'creations', job.id); mkdirSync(outDir, { recursive: true });
-    const mesh = parseGlb(readFileSync(modelPath));
-    job.stage = 'finding the skeleton';
-    const sk = findSkeleton(mesh.positions);
-    job.stage = 'weighting the mesh to the bones';
-    const skin = smoothWeights(skinWeights(mesh.positions, sk), mesh.indices), clips = animations(sk);
-    job.stage = 'posing every clip and measuring the stretch';
-    const measured = {}, poses = [];
-    for (const [name, C] of Object.entries(clips)) {
-      let worst = { p995: 1, max: 1 };
-      for (const i of [0, 3, 6, 9, 12, 15, 18, 21].filter(i => i < C.times.length)) {
-        const pose = poseJoints(sk, Object.fromEntries(Object.entries(C.rotations).map(([b, q]) => [b, q[i]])), C.hipsY[i]);
-        const posed = skinPositions(mesh.positions, sk, skin, pose), st = stretch(mesh.positions, posed, mesh.indices);
-        worst = { p995: Math.max(worst.p995, st.p995), max: Math.max(worst.max, st.max) };
-        if (i === 6) poses.push({ name, posed });
+    job.stage = 'finding a machine for UniRig';
+    const pw = engine === 'own' ? { worker: null, why: '' } : await pickWorker('unirig');
+    const pick = chooseRigEngine({ engine, ...pw });
+    if (!pick.engine) throw Object.assign(new Error(pick.why), { status: 503 });
+    if (pick.engine === 'unirig') {
+      try { return { engine: 'unirig', engineWhy: pick.why, ...await unirigWork(job, modelPath, outDir, pw.worker, { clips: true, source }) }; }
+      catch (e) {
+        if (engine === 'unirig') throw e;
+        console.warn('[character-rig] UniRig failed, using our own rig:', e.message);
+        return { engine: 'own', engineWhy: `UniRig failed (${String(e.message).slice(0, 200)}), so our own rig`, ...await ownRigWork(job, modelPath, outDir, source) };
       }
-      measured[name] = worst;
     }
-    const ok = measured.walk.p995 <= RIG_STRETCH_OK.p995 && measured.idle.max <= RIG_STRETCH_OK.idleMax;
-    job.stage = 'writing the rigged model';
-    const name = `${Date.now()}-${randomUUID().slice(0, 8)}.glb`;
-    writeFileSync(join(MEDIA_DIR, name), buildRiggedGlb(mesh, sk, skin, clips));
-    noteMedia(name, 'rig', [`rigged model (walk, wave, idle): ${basename(modelPath)}`, { from: basename(modelPath), bones: Object.keys(sk.joints).length, clips: Object.keys(clips), stretch: measured }], { source: source === 'agent' ? 'agent' : 'looks' });
-    // a picture of the rest pose and one frame of each clip, front and side
-    const S = 360, nm = normalize(mesh), tiles = [], rows = [{ name: 'rest', posed: mesh.positions }, ...poses];
-    const scale = p => { const q = normalize({ ...mesh, positions: p }); return q.positions; };
-    for (const [c, r] of rows.entries()) for (const [k, yaw] of [[0, 0], [1, Math.PI / 2]]) {
-      const img = renderMesh({ ...nm, positions: r.posed === mesh.positions ? nm.positions : scale(r.posed) }, { w: S, h: S, yaw, pitch: -0.1 });
-      tiles.push({ input: await sharp(Buffer.from(img.d), { raw: { width: S, height: S, channels: 3 } }).png().toBuffer(), left: c * S, top: k * S });
-    }
-    const preview = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;
-    await sharp({ create: { width: S * rows.length, height: S * 2, channels: 3, background: '#181a20' } }).composite(tiles).png().toFile(join(MEDIA_DIR, preview));
-    noteMedia(preview, 'rig-preview', [`rig poses (rest, ${poses.map(p => p.name).join(', ')}): ${basename(modelPath)}`, { from: name }], { source: source === 'agent' ? 'agent' : 'looks' });
-    writeFileSync(join(outDir, 'rig.json'), JSON.stringify({ model: basename(modelPath), rigged: name, joints: sk.joints, notes: sk.notes, stretch: measured, ok }, null, 1));
-    return { model: basename(modelPath), rigged: name, preview, bones: Object.keys(sk.joints).length, clips: Object.keys(clips), notes: sk.notes, stretch: measured, ok,
-      note: ok ? null : 'the model deforms more than a clean rig should (see stretch): fine for a preview, check it before using it in a game' };
+    try { return { engine: 'own', engineWhy: pick.why, ...await ownRigWork(job, modelPath, outDir, source) }; }
+    catch (e) { e.message = `${e.message} (${pick.why}; UniRig takes any shape when a worker is free)`; throw e; }
   });
+}
+
+async function ownRigWork(job, modelPath, outDir, source) {
+  const mesh = parseGlb(readFileSync(modelPath));
+  job.stage = 'finding the skeleton';
+  const sk = findSkeleton(mesh.positions);
+  job.stage = 'weighting the mesh to the bones';
+  const skin = smoothWeights(skinWeights(mesh.positions, sk), mesh.indices), clips = animations(sk);
+  job.stage = 'posing every clip and measuring the stretch';
+  const measured = {}, poses = [];
+  for (const [name, C] of Object.entries(clips)) {
+    let worst = { p995: 1, max: 1 };
+    for (const i of [0, 3, 6, 9, 12, 15, 18, 21].filter(i => i < C.times.length)) {
+      const pose = poseJoints(sk, Object.fromEntries(Object.entries(C.rotations).map(([b, q]) => [b, q[i]])), C.hipsY[i]);
+      const posed = skinPositions(mesh.positions, sk, skin, pose), st = stretch(mesh.positions, posed, mesh.indices);
+      worst = { p995: Math.max(worst.p995, st.p995), max: Math.max(worst.max, st.max) };
+      if (i === 6) poses.push({ name, posed });
+    }
+    measured[name] = worst;
+  }
+  const ok = measured.walk.p995 <= RIG_STRETCH_OK.p995 && measured.idle.max <= RIG_STRETCH_OK.idleMax;
+  job.stage = 'writing the rigged model';
+  const name = `${Date.now()}-${randomUUID().slice(0, 8)}.glb`;
+  writeFileSync(join(MEDIA_DIR, name), buildRiggedGlb(mesh, sk, skin, clips));
+  noteMedia(name, 'rig', [`rigged model (walk, wave, idle): ${basename(modelPath)}`, { from: basename(modelPath), bones: Object.keys(sk.joints).length, clips: Object.keys(clips), stretch: measured }], { source: source === 'agent' ? 'agent' : 'looks' });
+  // a picture of the rest pose and one frame of each clip, front and side
+  const S = 360, nm = normalize(mesh), tiles = [], rows = [{ name: 'rest', posed: mesh.positions }, ...poses];
+  const scale = p => { const q = normalize({ ...mesh, positions: p }); return q.positions; };
+  for (const [c, r] of rows.entries()) for (const [k, yaw] of [[0, 0], [1, Math.PI / 2]]) {
+    const img = renderMesh({ ...nm, positions: r.posed === mesh.positions ? nm.positions : scale(r.posed) }, { w: S, h: S, yaw, pitch: -0.1 });
+    tiles.push({ input: await sharp(Buffer.from(img.d), { raw: { width: S, height: S, channels: 3 } }).png().toBuffer(), left: c * S, top: k * S });
+  }
+  const preview = `${Date.now()}-${randomUUID().slice(0, 8)}.png`;
+  await sharp({ create: { width: S * rows.length, height: S * 2, channels: 3, background: '#181a20' } }).composite(tiles).png().toFile(join(MEDIA_DIR, preview));
+  noteMedia(preview, 'rig-preview', [`rig poses (rest, ${poses.map(p => p.name).join(', ')}): ${basename(modelPath)}`, { from: name }], { source: source === 'agent' ? 'agent' : 'looks' });
+  writeFileSync(join(outDir, 'rig.json'), JSON.stringify({ model: basename(modelPath), rigged: name, joints: sk.joints, notes: sk.notes, stretch: measured, ok }, null, 1));
+  return { model: basename(modelPath), rigged: name, preview, bones: Object.keys(sk.joints).length, clips: Object.keys(clips), notes: sk.notes, stretch: measured, ok,
+    note: ok ? null : 'the model deforms more than a clean rig should (see stretch): fine for a preview, check it before using it in a game' };
 }
 
 /**
@@ -1308,49 +1335,53 @@ export function startUnirig({ file, clips = true, source = 'api' }) {
     job.stage = 'finding a machine for UniRig';
     const pw = await pickWorker('unirig');
     if (!pw.worker) throw Object.assign(new Error(`UniRig runs on a worker's card and none can take it now: ${pw.why}`), { status: 503 });
-    const r = await runOnWorker(pw.worker, { id: `${job.id}-unirig`, kind: 'unirig', spec: {}, files: { 'model.glb': readFileSync(modelPath) }, purpose: `UniRig ${basename(modelPath)}` },
-      { outDir, timeoutMs: 2_400_000, onProgress: (st, p) => { job.stage = `${pw.worker.name}: ${st}`; job.progress = Math.min(0.85, Number(p) || 0); } });
-    const made = r.outputs.find(o => o.name === 'rigged.glb');
-    if (!made) throw new Error('UniRig returned no rigged model');
-    let glb = readFileSync(made.path), retarget = null, measured = null;
-    const { json, read } = readGlbChunks(glb);
-    const bones = json.skins?.[0]?.joints?.length || 0;
-    // two sets of weights on UniRig's skeleton — its own, and ours measured along the surface — each given our clips
-    // and measured; the one whose worst clip stretches less is kept, and both measures are reported
-    let weights = 'unirig';
-    if (clips) {
-      job.stage = 'putting walk, wave and idle on its skeleton';
-      try {
-        const ibm = read(json.skins[0].inverseBindMatrices), shape = mapBiped(json, ibm), our = animations({ height: shape.height });
-        const rt = retargetClips(json, ibm, our);
-        retarget = { mapped: Object.keys(rt.map), notes: rt.notes };
-        const withClips = b => addAnimations(b, rt.animations);
-        const judge = b => {
-          const v = readSkinnedGlb(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)), live = new Float32Array(v.positions.length), out = {};
-          const { node } = weldIndex(v.positions), first = new Int32Array(node.length).fill(-1); for (let i = 0; i < node.length; i++) if (first[node[i]] < 0) first[node[i]] = i;
-          const tri = Uint32Array.from(v.indices, i => first[node[i]]);
-          for (const C of v.skin.clips) { let w = { p995: 1, max: 1, crack: 0 }; for (let k = 0; k < 8; k++) { posedGlb(v, C, (k / 8) * C.duration, live); const st = stretch(v.positions, live, tri); w = { p995: Math.max(w.p995, st.p995), max: Math.max(w.max, st.max), crack: Math.max(w.crack, cracks(v.positions, live)) }; } out[C.name] = w; }
-          return out;
-        };
-        const worst = m => Math.max(...Object.values(m).map(x => x.p995));
-        job.stage = "measuring UniRig's weights";
-        const theirs = withClips(glb), mTheirs = judge(theirs);
-        job.stage = 'weighting along the surface and measuring';
-        const mesh = parseGlb(glb), g = geodesicWeights(mesh.positions, mesh.indices, skinBones(json, ibm));
-        const geo = withClips(replaceSkinWeights(glb, Uint16Array.from(g.joints), g.weights)), mGeo = judge(geo);
-        weights = worst(mGeo) < worst(mTheirs) ? 'surface' : 'unirig';
-        glb = weights === 'surface' ? geo : theirs;
-        measured = weights === 'surface' ? mGeo : mTheirs;
-        retarget.compared = { unirig: mTheirs, surface: mGeo, kept: weights };
-      } catch (e) { retarget = { mapped: [], notes: [`no clips: ${e.message}`] }; }
-    }
-    const name = `${Date.now()}-${randomUUID().slice(0, 8)}.glb`;
-    writeFileSync(join(MEDIA_DIR, name), glb);
-    noteMedia(name, 'unirig', [`UniRig rig${measured ? ' (walk, wave, idle)' : ''}: ${basename(modelPath)}`, { from: basename(modelPath), bones, weights, stretch: measured, machine: pw.worker.name }], { source: source === 'agent' ? 'agent' : 'looks' });
-    writeFileSync(join(outDir, 'unirig.json'), JSON.stringify({ model: basename(modelPath), rigged: name, bones, retarget, stretch: measured, worker: r.receipt?.detail || null, seconds: r.seconds }, null, 1));
-    return { model: basename(modelPath), rigged: name, bones, machine: pw.worker.name, seconds: r.seconds, weights, clips: measured ? Object.keys(measured) : [], retarget, stretch: measured,
-      note: measured && measured.walk && measured.walk.p995 > RIG_STRETCH_OK.p995 ? 'the walk deforms more than a clean rig should (see stretch): compare it with looks.character_rig on the same model' : null };
+    return unirigWork(job, modelPath, outDir, pw.worker, { clips, source });
   });
+}
+async function unirigWork(job, modelPath, outDir, worker, { clips = true, source = 'api' } = {}) {
+  const pw = { worker };
+  const r = await runOnWorker(pw.worker, { id: `${job.id}-unirig`, kind: 'unirig', spec: {}, files: { 'model.glb': readFileSync(modelPath) }, purpose: `UniRig ${basename(modelPath)}` },
+    { outDir, timeoutMs: 2_400_000, onProgress: (st, p) => { job.stage = `${pw.worker.name}: ${st}`; job.progress = Math.min(0.85, Number(p) || 0); } });
+  const made = r.outputs.find(o => o.name === 'rigged.glb');
+  if (!made) throw new Error('UniRig returned no rigged model');
+  let glb = readFileSync(made.path), retarget = null, measured = null;
+  const { json, read } = readGlbChunks(glb);
+  const bones = json.skins?.[0]?.joints?.length || 0;
+  // two sets of weights on UniRig's skeleton — its own, and ours measured along the surface — each given our clips
+  // and measured; the one whose worst clip stretches less is kept, and both measures are reported
+  let weights = 'unirig';
+  if (clips) {
+    job.stage = 'putting walk, wave and idle on its skeleton';
+    try {
+      const ibm = read(json.skins[0].inverseBindMatrices), shape = mapBiped(json, ibm), our = animations({ height: shape.height });
+      const rt = retargetClips(json, ibm, our);
+      retarget = { mapped: Object.keys(rt.map), notes: rt.notes };
+      const withClips = b => addAnimations(b, rt.animations);
+      const judge = b => {
+        const v = readSkinnedGlb(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)), live = new Float32Array(v.positions.length), out = {};
+        const { node } = weldIndex(v.positions), first = new Int32Array(node.length).fill(-1); for (let i = 0; i < node.length; i++) if (first[node[i]] < 0) first[node[i]] = i;
+        const tri = Uint32Array.from(v.indices, i => first[node[i]]);
+        for (const C of v.skin.clips) { let w = { p995: 1, max: 1, crack: 0 }; for (let k = 0; k < 8; k++) { posedGlb(v, C, (k / 8) * C.duration, live); const st = stretch(v.positions, live, tri); w = { p995: Math.max(w.p995, st.p995), max: Math.max(w.max, st.max), crack: Math.max(w.crack, cracks(v.positions, live)) }; } out[C.name] = w; }
+        return out;
+      };
+      const worst = m => Math.max(...Object.values(m).map(x => x.p995));
+      job.stage = "measuring UniRig's weights";
+      const theirs = withClips(glb), mTheirs = judge(theirs);
+      job.stage = 'weighting along the surface and measuring';
+      const mesh = parseGlb(glb), g = geodesicWeights(mesh.positions, mesh.indices, skinBones(json, ibm));
+      const geo = withClips(replaceSkinWeights(glb, Uint16Array.from(g.joints), g.weights)), mGeo = judge(geo);
+      weights = worst(mGeo) < worst(mTheirs) ? 'surface' : 'unirig';
+      glb = weights === 'surface' ? geo : theirs;
+      measured = weights === 'surface' ? mGeo : mTheirs;
+      retarget.compared = { unirig: mTheirs, surface: mGeo, kept: weights };
+    } catch (e) { retarget = { mapped: [], notes: [`no clips: ${e.message}`] }; }
+  }
+  const name = `${Date.now()}-${randomUUID().slice(0, 8)}.glb`;
+  writeFileSync(join(MEDIA_DIR, name), glb);
+  noteMedia(name, 'unirig', [`UniRig rig${measured ? ' (walk, wave, idle)' : ''}: ${basename(modelPath)}`, { from: basename(modelPath), bones, weights, stretch: measured, machine: pw.worker.name }], { source: source === 'agent' ? 'agent' : 'looks' });
+  writeFileSync(join(outDir, 'unirig.json'), JSON.stringify({ model: basename(modelPath), rigged: name, bones, retarget, stretch: measured, worker: r.receipt?.detail || null, seconds: r.seconds }, null, 1));
+  return { model: basename(modelPath), rigged: name, bones, machine: pw.worker.name, seconds: r.seconds, weights, clips: measured ? Object.keys(measured) : [], retarget, stretch: measured,
+    note: measured && measured.walk && measured.walk.p995 > RIG_STRETCH_OK.p995 ? 'the walk deforms more than a clean rig should (see stretch): compare it with looks.character_rig on the same model' : null };
 }
 
 /**
@@ -1604,11 +1635,11 @@ export function createLooksTools() {
       parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }), picture: str(160, 'Shelf file name of the picture it was made from (only if its record has none)') }, required: ['file'], additionalProperties: false },
       execute: async ({ args }) => started(startModelPrep({ ...args, source: 'agent' }), `Making ${args.file} game-ready`) },
     { name: 'looks.character_rig', group: 'looks', risk: 'safe', ownsReply: true,
-      description: 'Rig a two-legged 3-D character (.glb) from the shelf so it can move: finds its skeleton (hips, spine, neck, head, arms, legs) from its shape, weights the mesh to the bones, and adds walk, wave and idle animations. Saves a standard rigged .glb (opens in Blender and game engines, plays in the library) and a picture of the poses. Use looks.model_prep first for a clean coloured model. Not for animals or objects. Returns a job id.',
-      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }) }, required: ['file'], additionalProperties: false },
+      description: 'Rig a 3-D character (.glb) from the shelf so it can move: gives it a skeleton, weights the mesh to the bones, and adds walk, wave and idle animations. Uses UniRig (a trained rigger on another machine, a few minutes) whenever that machine is free, otherwise finds the skeleton of a two-legged figure from its shape here; the result says which. Saves a standard rigged .glb (opens in Blender and game engines, plays in the library). Use looks.model_prep first for a clean coloured model. Returns a job id.',
+      parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }), engine: { type: 'string', enum: ['auto', 'own', 'unirig'], description: 'auto (UniRig when free, else our own), own, or unirig only' } }, required: ['file'], additionalProperties: false },
       execute: async ({ args }) => started(startCharacterRig({ ...args, source: 'agent' }), `Rigging ${args.file}`) },
     { name: 'looks.unirig', group: 'looks', risk: 'safe', ownsReply: true,
-      description: 'Rig any 3-D model (.glb) from the shelf with UniRig, a trained rigger that runs on the graphics card of another machine (a few minutes): predicts a skeleton (fingers, collarbones, tails, any shape) and skin weights. For a two-legged figure it also adds walk, wave and idle, and measures how far each clip stretches the mesh. For two-legged characters looks.character_rig is faster; use this for other shapes or to compare. Returns a job id.',
+      description: 'Rig any 3-D model (.glb) from the shelf with UniRig, a trained rigger that runs on the graphics card of another machine (a few minutes): predicts a skeleton (fingers, collarbones, tails, any shape) and skin weights. For a two-legged figure it also adds walk, wave and idle, and measures how far each clip stretches the mesh. looks.character_rig already uses it when the machine is free; call this to insist on UniRig (it fails rather than fall back). Returns a job id.',
       parameters: { type: 'object', properties: { file: str(160, 'Shelf file name of a .glb model', { minLength: 5 }) }, required: ['file'], additionalProperties: false },
       execute: async ({ args }) => started(startUnirig({ ...args, source: 'agent' }), `Rigging ${args.file} with UniRig`) },
     { name: 'looks.model_sheet', group: 'looks', risk: 'safe', ownsReply: true,
