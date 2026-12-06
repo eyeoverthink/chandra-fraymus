@@ -30,6 +30,11 @@ export default function CastPanel() {
   const [logFor, setLogFor] = useState('');
   const [log, setLog] = useState(null);
   const [builder, setBuilder] = useState(null);
+  // In-panel confirm: window.confirm is blocked silently in some browser panes (the Claude app's), which made every
+  // changing button look dead (Vaughn, 2026-12-06). askFirst shows the question here and resolves on Confirm/Cancel.
+  const [ask, setAsk] = useState(null);
+  const askFirst = text => new Promise(resolve => setAsk({ text, resolve }));
+  const answer = yes => { if (ask) ask.resolve(yes); setAsk(null); };
   const say = (text, bad = false) => setMsg({ text, bad });
 
   const load = useCallback(() => Promise.all([
@@ -59,39 +64,39 @@ export default function CastPanel() {
   const edited = (e, k) => (edits[e.id]?.[k] !== undefined ? edits[e.id][k] : show(e.components?.identity?.[k]));
   const setEdit = (id, k, v) => setEdits(x => ({ ...x, [id]: { ...(x[id] || {}), [k]: v } }));
 
-  const approveSelected = () => {
+  const approveSelected = async () => {
     const ids = proposed.filter(e => picked[e.id]).map(e => e.id);
     if (!ids.length) { say('Tick at least one person to approve.', true); return; }
     const names = ids.map(id => edited(proposed.find(e => e.id === id), 'name')).join(', ');
-    if (!window.confirm(`Approve ${ids.length} name(s): ${names}? They become named and can be built.`)) return;
+    if (!await askFirst(`Approve ${ids.length} name(s): ${names}? They become named and can be built.`)) return;
     const items = ids.map(id => ({ id, edits: Object.fromEntries(Object.entries(edits[id] || {}).filter(([, v]) => v !== undefined)
       .map(([k, v]) => [k, LIST_FIELDS.has(k) ? String(v).split(',').map(s => s.trim()).filter(Boolean) : v])) }));
     act(() => post('/api/cast/approve', { items }), r => `${r.named} named${r.refused.length ? `; refused: ${r.refused.map(x => `${x.id} (${x.reason})`).join(', ')}` : ''}.`)
       .then(r => { if (r) { setPicked({}); setEdits({}); } });
   };
-  const leave = e => { if (window.confirm(`Leave ${e.name} out of the Cast? Their agent keeps working; they are just not a person.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/leave-out`), () => `${e.name} left out.`); };
-  const startNaming = () => {
-    if (!window.confirm('Start naming? Each agent without a person drafts its own name and identity with the local model (one model call or more per agent). Nothing is approved without you.')) return;
+  const leave = async e => { if (await askFirst(`Leave ${e.name} out of the Cast? Their agent keeps working; they are just not a person.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/leave-out`), () => `${e.name} left out.`); };
+  const startNaming = async () => {
+    if (!await askFirst('Start naming? Each agent without a person drafts its own name and identity with the local model (one model call or more per agent). Nothing is approved without you.')) return;
     act(() => post('/api/cast/naming'), r => { setNaming({ id: r.jobId, status: 'running', done: 0, total: '?' }); return r.already ? 'A naming job is already running; following it.' : 'Naming started.'; });
   };
-  const applyMerge = g => {
+  const applyMerge = async g => {
     const hand = (g.handWritten || []).filter(id => g.merge.includes(id));
     const warn = hand.length ? `
 
 ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be retired too.` : '';
-    if (!window.confirm(`Merge ${g.merge.join(', ')} into ${g.keep}? The others are retired (reversibly) and their memories copied to ${g.keep}.${warn}`)) return;
+    if (!await askFirst(`Merge ${g.merge.join(', ')} into ${g.keep}? The others are retired (reversibly) and their memories copied to ${g.keep}.${warn}`)) return;
     act(() => post('/api/cast/merges/apply', { groups: [{ keep: g.keep, merge: g.merge, similarity: g.similarity }], ...(hand.length ? { allowHandWritten: true } : {}) }), () => `Merged into ${g.keep}.`).then(r => { if (r) setMerges(null); });
   };
-  const retryBuild = (e, acceptFace = false) => {
+  const retryBuild = async (e, acceptFace = false) => {
     const f = e.lastBuild || {};
     const q = acceptFace
       ? `Accept that ${e.name} looks like another person (${f.why}) and build on?`
       : `Build ${e.name} again? The last build stopped at "${f.step}": ${f.why}`;
-    if (window.confirm(q)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/build`, acceptFace ? { acceptFace: true } : {}), () => `${e.name}: build started again.`);
+    if (await askFirst(q)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/build`, acceptFace ? { acceptFace: true } : {}), () => `${e.name}: build started again.`);
   };
-  const exportPerson = e => { if (window.confirm(`Export ${e.name}? Their record and files are copied into a folder on this machine.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/export`), r => `Exported ${e.name} to ${r.dir} (${r.files.length} file${r.files.length === 1 ? '' : 's'}).`); };
-  const undoMerge = (e, agentId) => { if (window.confirm(`Undo merging ${agentId} into ${e.name}? It is restored and its copied memories removed.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/undo-merge`, { agentId }), r => `${r.restored} restored; ${r.memoriesRemoved} copied memories removed.`); };
-  const chooseVoice = (e, k) => { if (window.confirm(`Choose voice ${k} for ${e.name}? It is saved as their voice in VoiceStudio.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/voice/choose`, { k }), r => `${e.name}'s voice is ${r.name}.`); };
+  const exportPerson = async e => { if (await askFirst(`Export ${e.name}? Their record and files are copied into a folder on this machine.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/export`), r => `Exported ${e.name} to ${r.dir} (${r.files.length} file${r.files.length === 1 ? '' : 's'}).`); };
+  const undoMerge = async (e, agentId) => { if (await askFirst(`Undo merging ${agentId} into ${e.name}? It is restored and its copied memories removed.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/undo-merge`, { agentId }), r => `${r.restored} restored; ${r.memoriesRemoved} copied memories removed.`); };
+  const chooseVoice = async (e, k) => { if (await askFirst(`Choose voice ${k} for ${e.name}? It is saved as their voice in VoiceStudio.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/voice/choose`, { k }), r => `${e.name}'s voice is ${r.name}.`); };
 
   return (
     <div style={{ padding: 20, color: '#e0e0e8' }}>
@@ -107,6 +112,11 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
       </div>
       {builder && <div data-builder style={{ fontSize: 11.5, color: '#888', marginBottom: 8 }}>
         Builder {builder.running ? (builder.busy ? 'building now' : 'on') : 'off'} · {builder.buildsTonight} build{builder.buildsTonight === 1 ? '' : 's'} tonight{builder.perNight != null ? ` of ${builder.perNight}` : ''} · next: {builder.next ? builder.next.name : 'nobody'}
+      </div>}
+      {ask && <div data-ask style={{ border: '1px solid #ec4899', borderRadius: 8, padding: 10, marginBottom: 10, background: '#1a0f16' }}>
+        <div style={{ fontSize: 13, color: '#eee', whiteSpace: 'pre-wrap', marginBottom: 8 }}>{ask.text}</div>
+        <button data-confirm style={btn(true, '#ec4899')} onClick={() => answer(true)}>Confirm</button>{' '}
+        <button data-cancel style={btn()} onClick={() => answer(false)}>Cancel</button>
       </div>}
       {msg && <div data-msg style={{ fontSize: 12.5, color: msg.bad ? '#f87171' : '#86efac', marginBottom: 10 }}>{msg.text}</div>}
 
@@ -140,6 +150,7 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
       {tab === 'approve' && (
         <div>
           <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 10 }}>
+            <button style={btn()} data-select-all disabled={busy || !proposed.length} onClick={() => setPicked(Object.fromEntries(proposed.map(e => [e.id, true])))}>Select all</button>{' '}
             <button style={btn(true, '#ec4899')} data-approve disabled={busy || !proposed.length} onClick={approveSelected}>Approve selected</button>
             <button style={btn()} disabled={busy || naming?.status === 'running'} onClick={startNaming}>Start naming</button>
             {naming && <span style={{ fontSize: 12, color: '#aaa' }}>naming {naming.status}: {naming.done}/{naming.total}{naming.error ? ` — ${naming.error}` : ''}</span>}
