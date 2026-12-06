@@ -80,7 +80,23 @@ const DEFAULT_MAKERS = {
   introLines, speak, startMotion: looks.startMotion, startExtend: looks.startExtend, mux,
   now: () => Date.now(),
   constrained: () => isResourceConstrained(),
+  sleep: ms => new Promise(r => setTimeout(r, ms)),
+  pressureWaitMs: 10 * 60_000,
+  pressureCheckMs: 30_000,
 };
+
+// Pressure is often a moment (two or three model calls queued on this PC), and a build that gave up on it waited 30 min
+// for the next tick (Saoirse Doherty, 2026-12-06: refused at "faces" right after a 47-min LoRA). Wait for it to clear,
+// rechecking, and give up only if it lasts `pressureWaitMs`.
+async function pressureClears(m) {
+  const every = Math.max(1, m.pressureCheckMs ?? 30_000);
+  const checks = Math.ceil(Math.max(0, m.pressureWaitMs ?? 0) / every); // counted, not timed: a stand-in clock may stand still
+  for (let i = 0; ; i++) {
+    if (!m.constrained()) return true;
+    if (i >= checks) return false;
+    await (m.sleep || (ms => new Promise(r => setTimeout(r, ms))))(every);
+  }
+}
 
 // ── helpers ──────────────────────────────────────────────────────────────────────────────────────────────────────
 /** Seconds of a WAV from its header (any PCM width). */
@@ -373,7 +389,7 @@ export async function buildPerson(entityId, { makers = {}, by = 'api' } = {}) {
         }
         const S = STEPS[step];
         if (!S.done(c)) {
-          if (CARD_STEPS.has(step) && m.constrained()) throw new Error('resource pressure');
+          if (CARD_STEPS.has(step) && !(await pressureClears(m))) throw new Error('resource pressure');
           const { patch } = await S.run(e, c, m);
           record(entityId, S.component, patch);
           logEntity(entityId, { component: S.component, action: 'step_done', detail: { step, job: Object.values(patch).find(v => v && v.job)?.job || null } });

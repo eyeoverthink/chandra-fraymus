@@ -53,6 +53,7 @@ function makers({ constrained = () => false, faces = uniqueFaces, avatarFails = 
     pollMs: 1,
     constrained,
     now: () => Date.now(),
+    sleep: async () => {},          // pressure rechecks run instantly in tests
     lookJob: id => jobs.get(id) || null,
     startCastViews: job('views', ({ cast }) => { setCastViews(cast, { views: ['front.png', 'side.png'], sheet: 'sheet.png' }); return { cast, views: ['front.png', 'side.png'], sheet: 'sheet.png' }; }),
     startCastLora: job('likeness', ({ cast }) => ({ cast, lora: 'chandra-cast-x.safetensors', used: true, token: 'tok' })),
@@ -205,6 +206,25 @@ test('resource pressure stops a build as a retryable failure', async () => {
   const log = entityLog(id, { limit: 500 }).filter(l => l.action === 'build_failed');
   assert.equal(JSON.parse(log[0].detail).retry, true);
   assert.equal(m2.calls.model_prep, undefined);
+});
+
+test('a moment of pressure is waited out; pressure that lasts still stops the build', async () => {
+  const id = person('Rhea Lund');
+  const m = makers();
+  await buildPerson(id, { makers: m });
+  await chooseVoice(id, 1, { base });
+  let checks = 0, sleeps = 0;
+  const m2 = makers({ constrained: () => (checks++ < 3) });   // busy for the first three checks, then clear
+  m2.sleep = async () => { sleeps++; };
+  const r = await buildPerson(id, { makers: m2 });
+  assert.equal(r.status, 'ready', JSON.stringify(r));
+  assert.equal(sleeps, 3);
+  const m3 = makers({ constrained: () => true });
+  let waited = 0; m3.sleep = async () => { waited++; }; m3.pressureWaitMs = 90_000; m3.pressureCheckMs = 30_000;
+  const id2 = person('Odo Brandt');
+  const r2 = await buildPerson(id2, { makers: m3 });
+  assert.equal(r2.why, 'resource pressure');
+  assert.equal(waited, 3);   // 90 s / 30 s, then it gives up
 });
 
 test('the same step failing for the same reason three times is not retried the fourth time', async () => {
