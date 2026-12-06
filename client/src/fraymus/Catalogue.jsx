@@ -11,6 +11,7 @@ const SECTIONS = [
   { id: 'make', label: 'Make', about: 'films, pictures, music, 3-D, worlds, games, pages', groups: ['studio', 'looks', 'world', 'creation', 'videostudio', 'video', 'media', 'tts', 'simulation'] },
   { id: 'research', label: 'Research & read', about: 'the web, offline library and maps, files, YouTube, trends', groups: ['hermes', 'nomad', 'kolibri', 'map', 'weather', 'browser', 'youtube', 'trends', 'attachment', 'stt', 'ocr'] },
   { id: 'store', label: 'Store & sell', about: 'Shopify products, apparel, store audits and fixes', groups: ['commerce', 'apparel', 'shopper', 'fixer'] },
+  { id: 'email', label: 'Email', about: 'read, search, draft and send mail (sending asks you first)', groups: ['email'] },
   { id: 'publish', label: 'Publish & audience', about: 'distribution, calendar, A/B tests, repurposing, streaming, analytics', groups: ['distribution', 'audience', 'analytics', 'calendar', 'ab-testing', 'repurpose', 'streaming'] },
   { id: 'think', label: 'Think & decide', about: 'reasoning, logic chains, debates, goals, the intelligence stack', groups: ['intelligence', 'chain', 'fraymus-mind', 'fraymus-dreams', 'fraymus-autonomy', 'fraymus-protocol', 'cross-tab', 'nexus'] },
   { id: 'improve', label: 'Improve itself', about: 'skills it made, self-modification, evolution, verification', groups: ['skill', 'evolution', 'rsi', 'fraymus-ouroboros', 'fraymus-immune', 'replay'] },
