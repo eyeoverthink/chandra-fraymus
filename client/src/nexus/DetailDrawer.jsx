@@ -43,6 +43,7 @@ import ObservatoryPanel from '../panels/ObservatoryPanel.jsx';
 import DebatePanel from '../panels/DebatePanel.jsx';
 import GoalsPanel from '../panels/GoalsPanel.jsx';
 import FeedbackPanel from '../panels/FeedbackPanel.jsx';
+import BandsPanel from '../panels/BandsPanel.jsx';
 import SelfModificationPanel from '../panels/SelfModificationPanel.jsx';
 import ModelRouterPanel from '../panels/ModelRouterPanel.jsx';
 import PerspectivePanel from '../panels/PerspectivePanel.jsx';
@@ -108,6 +109,7 @@ const PANELS = {
   debate: { component: DebatePanel, label: 'Debate Protocol' },
   goals: { component: GoalsPanel, label: 'Autonomous Goals' },
   feedback: { component: FeedbackPanel, label: 'Outcome Feedback' },
+  bands: { component: BandsPanel, label: 'Bands' },
   selfmod: { component: SelfModificationPanel, label: 'Self-Modification Kernel' },
   'model-router': { component: ModelRouterPanel, label: 'Model Pool' },
   perspective: { component: PerspectivePanel, label: 'Perspective Engine' },

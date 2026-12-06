@@ -20,6 +20,7 @@ const WIDGETS = [
   { id: 'creation', label: 'Creation', icon: '✦', color: '#a78bfa', panel: 'creation' },
   { id: 'email', label: 'Email', icon: '✉', color: '#60a5fa', panel: 'email' },
   { id: 'cast', label: 'Cast', icon: '☺', color: '#f472b6', panel: 'cast' },
+  { id: 'bands', label: 'Bands', icon: '♫', color: '#a78bfa', panel: 'bands' },
   { id: 'social', label: 'Social', icon: '◍', color: '#c084fc', panel: 'social' },
   { id: 'distribution', label: 'Outbox', icon: '⊕', color: '#3b82f6', panel: 'distribution' },
   { id: 'analytics', label: 'Analytics', icon: '◎', color: '#10b981', panel: 'analytics' },
@@ -159,6 +160,7 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
     fetch('/api/social/status').then(r => r.json()).then(d => setData(p => ({ ...p, social: d }))).catch(() => {});
     fetch('/api/email/status').then(r => r.json()).then(d => setData(p => ({ ...p, email: d }))).catch(() => {});
     fetch('/api/cast').then(r => r.json()).then(d => setData(p => ({ ...p, cast: d.entities || [] }))).catch(() => {});
+    fetch('/api/bands').then(r => r.json()).then(d => setData(p => ({ ...p, bands: d.bands || [], bandGigsToday: d.manager?.gigsToday ?? 0 }))).catch(() => {});
     fetch('/api/goals?status=proposed&limit=100').then(r => r.json()).then(d => setData(p => ({ ...p, goalCount: (d.proposals || []).length }))).catch(() => {});
     fetch('/api/model-router/stats').then(r => r.json()).then(d => setData(p => ({ ...p, routingCount: d.totalRouted || 0 }))).catch(() => {});
     fetch('/api/fleet/bus/stats').then(r => r.json()).then(d => setData(p => ({ ...p, busStats: d }))).catch(() => {});
@@ -225,6 +227,7 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
       case 'health': return data.healthStats != null ? (data.healthStats.activeAlerts ? `${data.healthStats.activeAlerts} alerts` : 'All Clear') : '—';
       case 'forge': return data.forgeData ? `${data.forgeData.length} forged` : '—';
       case 'social': return data.social ? (data.social.running ? `${data.social.sites.filter(s => s.loggedIn).length} logged in` : 'Window closed') : '—';
+      case 'bands': { if (!Array.isArray(data.bands)) return '—'; const n = st => data.bands.filter(b => b.status === st).length; return `${n('ready') + n('playing') + n('resting')} together · ${data.bandGigsToday} gigs today`; }
       case 'cast': { if (!Array.isArray(data.cast)) return '—'; const n = st => data.cast.filter(e => e.status === st).length; return `${n('ready')} ready · ${n('named')} named · ${n('proposed')} proposed`; }
       case 'email': return data.email ? (data.email.ready ? data.email.address : 'Set up') : '—';
       case 'creation': return Array.isArray(data.streamingData) ? `${data.streamingData.length} artifacts` : 'Streaming + Mint';
