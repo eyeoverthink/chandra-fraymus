@@ -22,6 +22,7 @@ import { buildEvidence, triage, fingerprint, dreamMessages, checkLesson, already
 import { startSelfModification, stopSelfModification, getSelfModificationStatus, selfModificationCycle, maybeBuildFromBacklog, checkOuroborosAllowed } from '../intelligence/self-modification.js';
 import { startResearchScout, stopResearchScout, getResearchStatus, runResearchDemos } from '../intelligence/research-scout.js';
 import { startDreamBridge, stopDreamBridge, dreamBridgeStatus } from '../intelligence/dream-bridge.js';
+import { startBandManager, stopBandManager, bandManagerStatus } from '../bands/manager.js';
 import { startCastBuilder, stopCastBuilder } from '../cast/build.js';
 import { startStudy, stopStudy } from '../cast/study.js';
 import { startWorkflowTrials, stopWorkflowTrials, trialStats } from '../workflow/trials.js';
@@ -871,6 +872,7 @@ export function startDaemon({ cycleMs = DEFAULT_CYCLE_MS } = {}) {
     const swept = sweepStaleDebates();
     if (swept) console.log(`[daemon] closed ${swept} debates left 'running' by crashed runs`);
     startGoalExecutor();
+    try { startBandManager(); } catch (e) { console.error('[daemon] band manager failed to start:', e.message); }
   } catch (e) {
     console.error('goal executor start error:', e.message);
   }
@@ -1025,6 +1027,7 @@ export function stopDaemon() {
   // Phase 14: Stop metacognitive monitor with daemon
   try { stopMetacognitiveMonitor(); } catch (_) {}
   try { stopGoalExecutor(); } catch (_) {}
+  try { stopBandManager(); } catch (e) { console.error('[daemon] band manager stop:', e.message); }
   try { stopExternalSenses(); } catch (_) {}
   try { stopWorldPollers(); } catch (_) {}
   try { stopWeatherSense(); } catch (_) {}
@@ -1095,6 +1098,7 @@ export function getDaemonStatus() {
     workingMemory: getWorkingMemoryStatus(),
     metacognitive: getMetacognitiveStatus(),
     goalExecutor: getGoalExecutorStatus(),
+    bands: (() => { try { return bandManagerStatus(); } catch (e) { return { error: e.message }; } })(),
     externalSenses: getExternalSensesStatus(),
     modelPool: (() => { const m = modelPoolStatus(); return { hosts: m.hosts.map(h => ({ name: h.name, healthy: h.healthy, calls: h.calls, failures: h.failures, meanSeconds: h.meanSeconds, why: h.why })), calls: m.calls, fallbacks: m.fallbacks, noHost: m.noHost }; })(),
     facts: (() => { const f = factsStatus(); return f.error ? { error: f.error } : { total: f.total, current: f.current, superseded: f.superseded, entities: f.entities, memoriesRead: f.reader.read, accepted: f.reader.accepted, dropped: f.reader.dropped, memoriesWaiting: f.reader.memoriesWaiting }; })(),

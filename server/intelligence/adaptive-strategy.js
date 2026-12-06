@@ -75,7 +75,7 @@ const STRATEGY_PARAMS = {
     reflectionCap: 2,
     opegToleranceScale: 0.7,
     preferredActions: ['goal_execute'],
-    suppressedActions: ['forge', 'synthesize', 'neurogenesis', 'goal_generate', 'debate', 'verify', 'dream', 'self_modify'],
+    suppressedActions: ['forge', 'synthesize', 'neurogenesis', 'goal_generate', 'debate', 'verify', 'dream', 'self_modify', 'band'],
     neurogenesisFloorAdjust: 0.05,
     description: 'Low effectiveness — stop generating cognition (debates, verifier loops, forges, new goals, dreams); keep draining the goal queue so outcomes can recover',
   },
