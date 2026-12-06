@@ -452,6 +452,31 @@ export function mapBiped(json, ibm) {
 }
 
 /**
+ * Pure: every one of our BONES as a point, read from another skeleton (UniRig's) through mapBiped. Our own skeleton
+ * finder refuses figures whose legs touch (the first cast person, 2026-12-06: "no clear gap between two legs"); UniRig's
+ * skeleton has the legs. Bones mapBiped does not give are placed from their neighbours: spine halfway hips→chest, neck
+ * halfway chest→head, the head's end at the top of the skeleton, each hand's end 40 % of the forearm beyond the hand,
+ * each toe 4 % of the height in front of the foot (+z, the way the figure faces). → {[bone]: [x, y, z]}
+ */
+export function jointsFromSkin(json, ibm) {
+  const { map, bind, height } = mapBiped(json, ibm);
+  const at = n => [bind[n][12], bind[n][13], bind[n][14]];
+  const J = Object.fromEntries(Object.entries(map).map(([b, n]) => [b, at(n)]));
+  const mid = (a, b) => a.map((v, i) => (v + b[i]) / 2);
+  const beyond = (from, to, k) => to.map((v, i) => v + (v - from[i]) * k);
+  if (!J.spine) J.spine = mid(J.hips, J.chest);
+  if (!J.neck) J.neck = mid(J.chest, J.head || J.chest);
+  if (!J.head) J.head = beyond(J.chest, J.neck, 1);
+  const topY = Math.max(...Object.values(bind).map(m => m[13]));
+  J.headEnd = [J.head[0], Math.max(topY, J.head[1] + height * 0.08), J.head[2]];
+  for (const s of ['left', 'right']) {
+    J[`${s}HandEnd`] = beyond(J[`${s}LowerArm`], J[`${s}Hand`], 0.4);
+    const f = J[`${s}Foot`]; J[`${s}Toe`] = [f[0], f[1], f[2] + height * 0.04];
+  }
+  return J;
+}
+
+/**
  * Pure: our clips as animation channels on another skeleton. Each of our rotations is about axes of the model's space
  * at the joint; on the target bone it becomes local' = local · B⁻¹ q B (B = that bone's rest rotation in the mesh's
  * space, from its inverse bind matrix), so chains compose as they do on our rig. The hips lift is turned into the

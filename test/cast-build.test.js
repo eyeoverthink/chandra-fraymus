@@ -127,6 +127,7 @@ test('after a restart no finished step runs again; a step that failed runs again
   for (const k of ['avatar', 'model_prep', 'rig', 'poses', 'motion']) assert.equal(third.calls[k], 1, `${k} ran`);
   const body = getComponent(id, 'body');
   assert.equal(body.rigid, null); assert.match(body.rigidWhy, /missing joints/);
+  assert.match(body.rigidWhy, /the rig's skeleton/, 'the rig was tried too, and why it failed is kept');
   // ready: nothing more to do
   const fourth = makers();
   assert.equal((await buildPerson(id, { makers: fourth })).status, 'ready');
@@ -206,6 +207,20 @@ test('resource pressure stops a build as a retryable failure', async () => {
   const log = entityLog(id, { limit: 500 }).filter(l => l.action === 'build_failed');
   assert.equal(JSON.parse(log[0].detail).retry, true);
   assert.equal(m2.calls.model_prep, undefined);
+});
+
+test("when our skeleton rules refuse a figure, the rigid bodies come from the rig's own skeleton", async () => {
+  const id = person('Tess Okoro');
+  await buildPerson(id, { makers: makers() });
+  await chooseVoice(id, 1, { base });
+  const m = makers({ skeleton: () => { throw new Error('this model has no clear gap between two legs'); } });
+  let asked = null;
+  m.skinJointsOf = file => { asked = file; return fullJoints(); };
+  assert.equal((await buildPerson(id, { makers: m })).status, 'ready');
+  const body = getComponent(id, 'body');
+  assert.equal(asked, 'rigged.glb');
+  assert.ok(body.rigid && body.rigid.bodies.length > 10, 'bodies made');
+  assert.match(body.rigidFrom, /rig's skeleton \(unirig\).*no clear gap/);
 });
 
 test('a moment of pressure is waited out; pressure that lasts still stops the build', async () => {

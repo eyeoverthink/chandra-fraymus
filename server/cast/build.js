@@ -15,7 +15,7 @@ import { QUESTIONS, createCast, getCast, ensureCastSeries, setCastViews, setCast
 import { refsOf, faceVerdict, MIN_FACE_PX } from '../media/looks/face-id.js';
 import { shelfFile } from '../media/looks/convert.js';
 import { parseGlb } from '../media/looks/mesh3d.js';
-import { findSkeleton } from '../media/looks/character-rig.js';
+import { findSkeleton, readGlbChunks, jointsFromSkin } from '../media/looks/character-rig.js';
 import { noteMedia } from '../media/media-meta.js';
 import { isResourceConstrained } from '../intelligence/resource-envelope.js';
 import { chatOllama } from '../commerce/shared.js';
@@ -68,6 +68,7 @@ function mux(videoFile, wavPath, outPath) {
 }
 
 const skeletonOf = modelFile => findSkeleton(parseGlb(readFileSync(shelfFile(modelFile))).positions).joints;
+const skinJointsOf = modelFile => { const { json, read } = readGlbChunks(readFileSync(shelfFile(modelFile))); return jointsFromSkin(json, read(json.skins[0].inverseBindMatrices)); };
 
 const DEFAULT_MAKERS = {
   pollMs: 10_000,
@@ -76,7 +77,7 @@ const DEFAULT_MAKERS = {
   startCastViews: looks.startCastViews, startCastLora: looks.startCastLora, startCastFaces: looks.startCastFaces,
   designCandidates: id => designCandidates(id),
   startAvatar: looks.startAvatar, startModelPrep: looks.startModelPrep, startCharacterRig: looks.startCharacterRig,
-  skeletonOf, startModelSheet: looks.startModelSheet,
+  skeletonOf, skinJointsOf, startModelSheet: looks.startModelSheet,
   introLines, speak, startMotion: looks.startMotion, startExtend: looks.startExtend, mux,
   now: () => Date.now(),
   constrained: () => isResourceConstrained(),
@@ -246,13 +247,20 @@ const STEPS = {
     // not fatal: some figures give no full skeleton; the person is still built and the reason kept
     run: async (e, c, m) => {
       const measure = bodyMeasure(c.look);
+      let own;
       try {
         const joints = m.skeletonOf(c.body.model_prep.clean);
-        return { patch: { rigid: rigidBodies(joints, measure), rigidWhy: null, measure } };
-      } catch (err) {
-        logEntity(e.id, { component: 'body', action: 'rigid_skipped', detail: err.message });
-        return { patch: { rigid: null, rigidWhy: err.message, measure } };
+        return { patch: { rigid: rigidBodies(joints, measure), rigidWhy: null, rigidFrom: 'our skeleton', measure } };
+      } catch (err) { own = err.message; }
+      // our skeleton rules refuse figures whose legs touch; the rig's own skeleton (UniRig) usually has them
+      if (c.body.rig?.rigged) {
+        try {
+          const joints = m.skinJointsOf(c.body.rig.rigged);
+          return { patch: { rigid: rigidBodies(joints, measure), rigidWhy: null, rigidFrom: `the rig's skeleton (${c.body.rig.engine || 'rig'}); ours: ${own}`, measure } };
+        } catch (err) { own = `${own}; the rig's skeleton: ${err.message}`; }
       }
+      logEntity(e.id, { component: 'body', action: 'rigid_skipped', detail: own });
+      return { patch: { rigid: null, rigidWhy: own, measure } };
     },
   },
   poses: {
