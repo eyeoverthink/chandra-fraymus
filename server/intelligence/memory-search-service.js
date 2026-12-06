@@ -32,6 +32,8 @@ function embedder(priority) {
 const embed = ENABLED ? (texts, { kind } = {}) => embedder(kind === 'query' ? 'agent_run' : 'background')(texts) : null;
 
 export const memorySearch = createMemorySearch({ db, embed });
+/** The local embedding model (null when vectors are off), for other modules that rank text by meaning. */
+export const embedTexts = embed;
 let ready = null, timer = null, indexing = false, lastIndex = null;
 
 function ensure() {

@@ -4,6 +4,7 @@ import { chatOllama } from '../commerce/shared.js';
 import { publish } from '../fleet/bus.js';
 import { runAgentAndWait, listAgents, cancelRun } from '../fleet/runtime.js';
 import { assessSituation } from './perspective.js';
+import { embedTexts } from './memory-search-service.js';
 
 const now = () => Date.now();
 
@@ -64,7 +65,7 @@ function getPerspectiveInstruction(perspective) {
 // inside forged agents' descriptions, ties broken by list order) sent a question about filming to three monitoring
 // agents, all of which timed out. Whole words only, content words only, retired agents left out, hand-written agents
 // preferred on a tie, and empty places filled by general hand-written agents rather than whatever is first in the list.
-const SWARM_STOP = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'when', 'which', 'into', 'about', 'name', 'list', 'give', 'make', 'some', 'more', 'most', 'there', 'their', 'have', 'your', 'them', 'they', 'were', 'will', 'would', 'should', 'could', 'each', 'other', 'than', 'then', 'also', 'only', 'just', 'like', 'over', 'under', 'between', 'member', 'thing', 'things', 'risk', 'risks', 'three', 'four']);
+const SWARM_STOP = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'when', 'which', 'into', 'about', 'name', 'list', 'give', 'make', 'some', 'more', 'most', 'there', 'their', 'have', 'your', 'them', 'they', 'were', 'will', 'would', 'should', 'could', 'each', 'other', 'than', 'then', 'also', 'only', 'just', 'like', 'over', 'under', 'between', 'member', 'thing', 'things', 'risk', 'risks', 'three', 'four', 'take', 'takes', 'taken']);
 const SWARM_GENERAL = ['fraymus_prime', 'concierge', 'director', 'helix', 'lumen', 'solon'];
 export function selectAgents(task, count, { agents = listAgents('local'), forged = null, retired = null } = {}) {
   const words = [...new Set((String(task).toLowerCase().match(/[a-z]{4,}/g) || []).filter(w => !SWARM_STOP.has(w)))];
@@ -85,6 +86,33 @@ export function selectAgents(task, count, { agents = listAgents('local'), forged
     if (a && !selected.includes(a)) selected.push(a);
   }
   return selected.slice(0, count);
+}
+
+// By meaning first: words alone cannot tie "filming a cast member from a camera take" to "Short-form video maker".
+// Measured on the 84 agents (nomic-embed-text): director, youtube_researcher, video_director on top for that task, where
+// word matching picked monitoring agents. Each real word match adds a little; retired agents are left out; with no
+// embedding model the word rule (selectAgents) decides.
+const agentVectors = new Map();   // agent text → vector
+const cosine = (x, y) => { let d = 0, a = 0, b = 0; for (let i = 0; i < x.length; i++) { d += x[i] * y[i]; a += x[i] * x[i]; b += y[i] * y[i]; } return a && b ? d / Math.sqrt(a * b) : 0; };
+export async function selectAgentsByMeaning(task, count, { agents = listAgents('local'), embed = embedTexts, retired = null } = {}) {
+  if (!embed) return selectAgents(task, count, { agents, retired });
+  try {
+    const isOut = retired || (id => { try { return !!db.prepare('SELECT 1 FROM agent_retirements WHERE agent_id = ? AND restored_at IS NULL').get(id); } catch { return false; } });
+    const pool = agents.filter(a => a?.id && !isOut(a.id));
+    const docText = a => `search_document: ${a.name || a.id}. ${a.role || ''}. ${a.description || ''}`;
+    const missing = [...new Set(pool.map(docText).filter(t => !agentVectors.has(t)))];
+    if (missing.length) { const vs = await embed(missing, { kind: 'document' }); missing.forEach((t, i) => agentVectors.set(t, vs[i])); }
+    const [q] = await embed([`search_query: ${task}`], { kind: 'query' });
+    const words = [...new Set((String(task).toLowerCase().match(/[a-z]{4,}/g) || []).filter(w => !SWARM_STOP.has(w)))];
+    const ranked = pool.map(a => {
+      const text = ` ${a.id} ${a.name || ''} ${a.role || ''} ${a.description || ''} `.toLowerCase().replace(/[^a-z]+/g, ' ');
+      return { agent: a, score: cosine(q, agentVectors.get(docText(a))) + 0.02 * words.filter(w => text.includes(` ${w}`)).length };
+    }).sort((x, y) => y.score - x.score);
+    return ranked.slice(0, count).map(r => r.agent);
+  } catch (e) {
+    console.error('[swarm] meaning ranking failed, using words:', e.message);
+    return selectAgents(task, count, { agents, retired });
+  }
 }
 
 // ─── Synthesis ───────────────────────────────────────────────
@@ -131,7 +159,7 @@ export async function initiateSwarm({ task, context = '', agentCount = 3, perspe
   const t0 = now();
   const count = Math.min(6, Math.max(2, agentCount));
 
-  const agents = selectAgents(task, count);
+  const agents = await selectAgentsByMeaning(task, count);
   let perspectives;
 
   if (perspectiveMode === 'auto') {
