@@ -73,27 +73,39 @@ function entityFor(agentId, name) {
   return found ? found.id : createEntity({ kind: 'person', name, agentId }).id;
 }
 
-/** Merge the group into its keeper's person. `agents` is injectable for tests. */
+/**
+ * Merge the group into its keeper's person. `agents` is injectable for tests.
+ * One transaction: memory copies, retirements (retireAgent writes through the same db handle,
+ * so it nests as a savepoint) and the merge record commit together or not at all, and one
+ * flush covers them. Applying the same group again changes nothing: memory keys are upserted,
+ * an already-retired agent is skipped, and the merge list keeps one entry per agent.
+ */
 export function applyMerge(group, agents = listAgents()) {
   const keeper = agents.find(a => a.id === group.keep);
-  const entityId = entityFor(group.keep, keeper?.name || group.keep);
-  const prior = getComponent(entityId, 'merge') || { keep: group.keep, merged: [] };
-  const merged = prior.merged.filter(m => !group.merge.includes(m.agentId));
-  for (const id of group.merge) {
-    const facts = agentFacts(id, agents);
-    let copied = 0;
-    for (const m of recallMemories(id, { limit: 1000 })) {
-      if (String(m.source || '').startsWith('merge:')) continue;
-      storeMemory(group.keep, m.category, `merge:${id}:${m.key}`, m.value, { confidence: m.confidence, source: `merge:${id}` });
-      copied += 1;
+  const facts = new Map(group.merge.map(id => [id, agentFacts(id, agents)]));
+  const copies = new Map(group.merge.map(id => [id, recallMemories(id, { limit: 1000 })]));
+  const retiredNote = m => m.category === 'outcome' && String(m.key).startsWith('retired:');
+  return db.transaction(() => {
+    const entityId = entityFor(group.keep, keeper?.name || group.keep);
+    const prior = getComponent(entityId, 'merge') || { keep: group.keep, merged: [] };
+    const known = new Map(prior.merged.map(m => [m.agentId, m]));
+    for (const id of group.merge) {
+      let copied = 0;
+      for (const m of known.has(id) ? [] : copies.get(id)) { // an already-merged agent was copied once
+        if (String(m.source || '').startsWith('merge:') || retiredNote(m)) continue;
+        storeMemory(group.keep, m.category, `merge:${id}:${m.key}`, m.value, { confidence: m.confidence, source: `merge:${id}` });
+        copied += 1;
+      }
+      const r = retireAgent(id, { reason: 'merged_duplicate', by: 'merge' });
+      if (!r.retired && r.reason !== 'already_retired') console.error(`[cast-merge] could not retire ${id}`);
+      if (!known.has(id)) {
+        known.set(id, { agentId: id, name: facts.get(id).name, runs: facts.get(id).runs.total, memoriesCopied: copied, mergedAt: Date.now() });
+        logEntity(entityId, { component: 'merge', action: 'merged', detail: { agentId: id, memoriesCopied: copied, similarity: group.similarity } });
+      }
     }
-    const r = retireAgent(id, { reason: 'merged_duplicate', by: 'merge' });
-    if (!r.retired && r.reason !== 'already_retired') console.error(`[cast-merge] could not retire ${id}`);
-    merged.push({ agentId: id, name: facts.name, runs: facts.runs.total, memoriesCopied: copied, mergedAt: Date.now() });
-    logEntity(entityId, { component: 'merge', action: 'merged', detail: { agentId: id, memoriesCopied: copied, similarity: group.similarity } });
-  }
-  setComponent(entityId, 'merge', { keep: group.keep, merged });
-  return { entityId };
+    setComponent(entityId, 'merge', { keep: group.keep, merged: [...known.values()] });
+    return { entityId };
+  })();
 }
 
 /** Put one merged agent back: restore it, drop its copied memories, shrink the merge list. */

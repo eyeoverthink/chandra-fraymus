@@ -66,3 +66,24 @@ test('apply then undo one', async () => {
   assert.equal(recallMemories('bridge-comm-v1', { query: 'relays' }).length, 0);
   assert.equal(listEntities().filter(x => x.agentId === 'bridge-comm-v1').length, 1);
 });
+
+test('applying the same group twice is idempotent', async () => {
+  const dup = [
+    { id: 'dup-a', name: 'Dup A', role: 'r', description: 'd' },
+    { id: 'dup-b', name: 'Dup B', role: 'r', description: 'd' },
+  ];
+  run('d1', 'dup-a'); run('d2', 'dup-a'); run('d3', 'dup-b');
+  storeMemory('dup-b', 'insight', 'only', 'one fact');
+  storeMemory('dup-b', 'insight', 'two', 'another fact');
+  const g = { keep: 'dup-a', merge: ['dup-b'], similarity: 0.99 };
+  const first = applyMerge(g, dup);
+  const second = applyMerge(g, dup);
+  assert.equal(first.entityId, second.entityId);
+  const copies = db.prepare(`SELECT COUNT(*) n FROM agent_memories WHERE agent_id='dup-a' AND source='merge:dup-b'`).get().n;
+  assert.equal(copies, 2);
+  assert.equal(db.prepare(`SELECT COUNT(*) n FROM agent_retirements WHERE agent_id='dup-b'`).get().n, 1);
+  assert.equal(listEntities().filter(x => x.agentId === 'dup-a').length, 1);
+  assert.deepEqual(getEntity(first.entityId).components.merge.merged.map(m => m.agentId), ['dup-b']);
+  const logged = db.prepare(`SELECT COUNT(*) n FROM entity_log WHERE entity_id=? AND action='merged'`).get(first.entityId).n;
+  assert.equal(logged, 1);
+});
