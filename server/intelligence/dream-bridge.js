@@ -180,6 +180,43 @@ export function enqueueDreams() {
 
 let bridging = false;
 /** Translate up to `max` waiting dreams (the daily cap counts what was translated in 24 h). */
+// One dream at a time through translateItem (validated experiment / code / idea / none). Shared by the hourly bridge,
+// the dreams.* tools and band gigs. Stops at the first dropped model call so the rest are tried again later.
+async function translateRows(rows) {
+  const files = serverModules();
+  const mapped = moduleList();
+  const out = [];
+  for (const it of rows) {
+    const related = relatedModules(it.abstract, files);
+    const modules = [...new Set([...related, ...mapped])];
+    const extra = { functionsByModule: functionsByModule(related.slice(0, 6)) };
+    let r;
+    try { r = await translateItem(it.id, { system: DREAM_TRANSLATE_SYSTEM, modules, extra }); }
+    catch (e) { r = { ok: false, error: e.message }; }
+    if (!r?.ok) { console.error('[dream-bridge] translate:', it.id, r?.error); break; }
+    db.prepare('UPDATE research_items SET fetched_at = ? WHERE id = ?').run(now(), it.id);
+    out.push({ itemId: it.id, kind: r.kind, proposalId: r.proposalId, reason: r.reason });
+    try { publish('dream-bridge', 'system.dream', JSON.stringify({ action: 'dream_translated', itemId: it.id, kind: r.kind, proposalId: r.proposalId, lesson: it.title })); } catch (e) { console.error('[dream-bridge] publish:', e.message); }
+  }
+  return out;
+}
+
+/** Bands (2026-12-06): translate exactly the dreams a band claimed (status band_claimed). Any the translation did not
+ *  reach (a dropped model call) go back to dream_new, so no dream is stranded. */
+export async function translateDreamsByIds(ids) {
+  const list = (Array.isArray(ids) ? ids : []).map(String).filter(id => /^dream:\d+$/.test(id));
+  if (!list.length) return { translated: [] };
+  while (bridging) await new Promise(r => setTimeout(r, 500));
+  bridging = true;
+  try {
+    const rows = list.map(id => db.prepare("SELECT id, title, abstract FROM research_items WHERE id = ? AND source = 'dream' AND status = 'band_claimed'").get(id)).filter(Boolean);
+    // translateItem only takes items it may translate: let it see them as waiting for the call, then judge the result
+    for (const r of rows) db.prepare("UPDATE research_items SET status = 'dream_new' WHERE id = ?").run(r.id);
+    const out = await translateRows(rows);
+    return { translated: out, untouched: rows.length - out.length };
+  } finally { bridging = false; }
+}
+
 export async function runDreamBridge({ max = TRANSLATE_PER_RUN, force = false } = {}) {
   if (bridging) return { ran: false, reason: 'already running' };
   if (!force && isResourceConstrained()) return { ran: false, reason: 'resource_constrained' };
@@ -189,23 +226,7 @@ export async function runDreamBridge({ max = TRANSLATE_PER_RUN, force = false } 
     const today = db.prepare("SELECT COUNT(*) n FROM research_items WHERE source = 'dream' AND status IN ('translated', 'ignored') AND fetched_at > ?").get(now() - 24 * H).n;
     const room = force ? max : Math.max(0, Math.min(max, TRANSLATE_PER_DAY - today));
     const waiting = db.prepare("SELECT id, title, abstract FROM research_items WHERE source = 'dream' AND status = 'dream_new' ORDER BY published_at ASC LIMIT ?").all(room);
-    const files = serverModules();
-    const mapped = moduleList();
-    const out = [];
-    for (const it of waiting) {
-      // the files the lesson names come first, so a "code" answer can point at the module that really holds the fault
-      const related = relatedModules(it.abstract, files);
-      const modules = [...new Set([...related, ...mapped])];
-      // and the real function names in those files: a code answer must name one of them or it is refused
-      const extra = { functionsByModule: functionsByModule(related.slice(0, 6)) };
-      let r;
-      try { r = await translateItem(it.id, { system: DREAM_TRANSLATE_SYSTEM, modules, extra }); }
-      catch (e) { r = { ok: false, error: e.message }; }
-      if (!r?.ok) { console.error('[dream-bridge] translate:', it.id, r?.error); break; }      // a dropped call: try again next run
-      db.prepare('UPDATE research_items SET fetched_at = ? WHERE id = ?').run(now(), it.id);   // when it was decided, for the daily cap
-      out.push({ itemId: it.id, kind: r.kind, proposalId: r.proposalId, reason: r.reason });
-      try { publish('dream-bridge', 'system.dream', JSON.stringify({ action: 'dream_translated', itemId: it.id, kind: r.kind, proposalId: r.proposalId, lesson: it.title })); } catch (e) { console.error('[dream-bridge] publish:', e.message); }
-    }
+    const out = await translateRows(waiting);
     return { ran: true, ...queued, translatedToday: today, translated: out };
   } finally { bridging = false; }
 }
