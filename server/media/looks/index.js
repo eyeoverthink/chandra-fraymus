@@ -670,6 +670,31 @@ async function locateCast({ job, t, site, from, startGiven, seconds }) {
   return { box: pick.box, from: pick.t, moved: !startGiven && pick.t !== from };
 }
 
+/**
+ * The walker a first Wan pass drew near `box` (fractions of the frame): U^2-Net on a crop around the box, the piece under
+ * the box's middle kept, grown 3 px. Returns { mask (W*H, 1 = walker), box (pixels) } or { note } when it is not found.
+ */
+async function walkerInFrame({ job, worker, outDir, px, W, H, box }) {
+  const cx0 = Math.max(0, Math.floor((box.x - box.w * 1.5) * W)), cx1 = Math.min(W, Math.ceil((box.x + box.w * 2.5) * W));
+  const cy0 = Math.max(0, Math.floor((box.y - box.h * 0.2) * H)), cy1 = Math.min(H, Math.ceil((box.y + box.h * 1.6) * H));
+  const cw = cx1 - cx0, ch = cy1 - cy0;
+  if (cw < 16 || ch < 16) return { note: 'the box is too small to look for the walker' };
+  const crop = await sharp(px, { raw: { width: W, height: H, channels: 3 } }).extract({ left: cx0, top: cy0, width: cw, height: ch }).png().toBuffer();
+  const r = await runOnWorker(worker, { id: `${job.id}-walker`, kind: 'matte', spec: {}, files: { 'image.png': crop }, purpose: 'the walker in the reference pass' }, { outDir: join(outDir, 'walker-matte'), timeoutMs: 300_000 });
+  const m = r.outputs.find(o => o.name === 'mask.png');
+  if (!m) return { note: 'the worker sent no matte' };
+  const soft = await sharp(readFileSync(m.path)).greyscale().resize(cw, ch, { fit: 'fill' }).extractChannel(0).raw().toBuffer();
+  const point = [((box.x + box.w / 2) * W - cx0) / cw, ((box.y + box.h / 2) * H - cy0) / ch];
+  const fm = finishMask(Uint8Array.from(soft, v => (v > 127 ? 1 : 0)), cw, ch, { point, minShare: 0.005, maxShare: 0.6 });
+  if (!fm.ok) return { note: `no walker found near the box (${fm.reason})` };
+  const grown = morph(fm.mask, cw, ch, 3);
+  const mask = new Uint8Array(W * H);
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) if (grown[y * cw + x]) mask[(y + cy0) * W + x + cx0] = 1;
+  const mb = maskBox(fm.mask, cw, ch);
+  if (!mb || mb.h < box.h * H * 0.5) return { note: 'the matte found something much smaller than the walker' };
+  return { mask, box: { x: mb.x + cx0, y: mb.y + cy0, w: mb.w, h: mb.h } };
+}
+
 async function castSceneReference({ job, outDir, w, h, worker, control, castPath, located, spec }) {
   const bare = async why => ({ bytes: await coverPng(readFileSync(castPath), w, h), how: 'the cast picture as it is', why });
   if (!located?.box) return bare(located?.why || 'no character found in the take');
@@ -692,16 +717,29 @@ async function castSceneReference({ job, outDir, w, h, worker, control, castPath
   try { const lw = await layersWork({ id: `${job.id}-cut` }, castPath, { plate: 'fill', source: 'from-take' }); cutPath = join(MEDIA_DIR, lw.subject); } catch (e) { return bare(`could not cut the cast member out (${clip(e.message, 160)})`); }
   // compose at the film's size
   const base = await sharp(first).resize(w, h, { fit: 'cover' }).removeAlpha().raw().toBuffer({ resolveWithObject: true });
-  const W = base.info.width, H = base.info.height, px = base.data, b = fb.box;
-  const bx0 = Math.max(0, Math.floor((b.x - b.w * 0.15) * W)), bx1 = Math.min(W - 1, Math.ceil((b.x + b.w * 1.15) * W)), by0 = Math.max(0, Math.floor((b.y - b.h * 0.08) * H)), by1 = Math.min(H, Math.ceil((b.y + b.h * 1.04) * H));
-  for (let y = by0; y < by1; y++) for (let x = bx0 + 1; x < bx1; x++) { const u = (x - bx0) / (bx1 - bx0); for (let c = 0; c < 3; c++) px[(y * W + x) * 3 + c] = Math.round(px[(y * W + bx0) * 3 + c] * (1 - u) + px[(y * W + bx1) * 3 + c] * u); }
+  const W = base.info.width, H = base.info.height, b = fb.box;
+  let px = base.data;
+  // Where Wan really drew the walker: it does not follow the depth box exactly (film 5 drew it larger and lower, and a
+  // box erase left its legs under the cast member). The matte of a crop around the box, pointed at the box's middle,
+  // gives the walker's own pixels: those are filled from the street around them, and she stands on its feet.
+  const fig0 = await walkerInFrame({ job, worker, outDir, px, W, H, box: b }).catch(e => ({ note: `walker matte failed (${clip(e.message, 120)})` }));
+  let place;
+  if (fig0.mask) {
+    px = Buffer.from(fillHole(rgbImage(W, H, new Uint8ClampedArray(px)), fig0.mask).d);
+    place = { feetY: (fig0.box.y + fig0.box.h) / H, h: fig0.box.h / H, cx: (fig0.box.x + fig0.box.w / 2) / W };
+  } else {
+    // fallback: blend each row across the depth box from the street either side
+    const bx0 = Math.max(0, Math.floor((b.x - b.w * 0.15) * W)), bx1 = Math.min(W - 1, Math.ceil((b.x + b.w * 1.15) * W)), by0 = Math.max(0, Math.floor((b.y - b.h * 0.08) * H)), by1 = Math.min(H, Math.ceil((b.y + b.h * 1.04) * H));
+    for (let y = by0; y < by1; y++) for (let x = bx0 + 1; x < bx1; x++) { const u = (x - bx0) / (bx1 - bx0); for (let c = 0; c < 3; c++) px[(y * W + x) * 3 + c] = Math.round(px[(y * W + bx0) * 3 + c] * (1 - u) + px[(y * W + bx1) * 3 + c] * u); }
+    place = { feetY: b.feetY, h: b.h * 1.08, cx: b.cx };
+  }
   const trimmed = await sharp(cutPath).trim().toBuffer();
-  const figH = Math.max(8, Math.round(b.h * H * 1.08));
+  const figH = Math.max(8, Math.round(place.h * H));
   const fig = await sharp(trimmed).resize({ height: figH }).modulate({ brightness: 0.75 }).png().toBuffer();
   const fm = await sharp(fig).metadata();
-  const bytes = await sharp(px, { raw: { width: W, height: H, channels: 3 } }).composite([{ input: fig, left: Math.round(b.cx * W - fm.width / 2), top: Math.round(b.feetY * H - figH) }]).png().toBuffer();
+  const bytes = await sharp(px, { raw: { width: W, height: H, channels: 3 } }).composite([{ input: fig, left: Math.round(place.cx * W - fm.width / 2), top: Math.round(place.feetY * H - figH) }]).png().toBuffer();
   writeFileSync(join(outDir, 'cast-reference.png'), bytes);
-  return { bytes, how: 'the cast member placed where their character stands, in a first pass of this shot', box: b };
+  return { bytes, how: `the cast member placed where their character stands, in a first pass of this shot (${fig0.mask ? 'on the walker Wan drew, found by its matte' : `on the depth box; ${fig0.note}`})`, box: b };
 }
 
 export function startFromTake({ take, prompt, anchor = null, start = null, seconds = 5, format = '16:9', steps, seed, look = null, series = null, cast = null, grade = true, sound = true, bed = null, hit = false, site = null, source = 'api' }) {
