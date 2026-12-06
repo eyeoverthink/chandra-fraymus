@@ -251,6 +251,38 @@ async function paint(items, purpose, job) {
  * mesh3d.js and restyled in any look (ascii, 8bit, 2bit, brick, woodblock…). The model has shape only; it is coloured
  * from the picture seen from the front (`colour: 'picture'`) or left as clay (`colour: 'clay'`).
  */
+/**
+ * The figure in `png` on a white background, cut out by U^2-Net on a worker (soft edges kept). Never throws: with no
+ * worker, a failed matte or a matte that keeps almost nothing or almost everything, the picture comes back unchanged
+ * and `by` says why. → {png, by}
+ */
+export async function cutOutOnWhite(png, job, { pick = pickWorker, run = runOnWorker } = {}) {
+  try {
+    const pic = await sharp(png).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    const { width: w, height: h } = pic.info;
+    const pw = await pick('matte');
+    if (!pw.worker) return { png, by: `none (no matte worker: ${pw.why})` };
+    const outDir = join(DATA_DIR, 'creations', job.id, 'cutout');
+    const r = await run(pw.worker, { id: `${job.id}-cutout`, kind: 'matte', spec: {}, files: { 'image.png': await sharp(Buffer.from(pic.data), { raw: { width: w, height: h, channels: 3 } }).png().toBuffer() }, purpose: 'avatar figure cut-out' }, { outDir, timeoutMs: 300_000 });
+    const m = r.outputs.find(o => o.name === 'mask.png');
+    if (!m) return { png, by: 'none (the matte made no mask)' };
+    const mask = await sharp(readFileSync(m.path)).greyscale().resize(w, h, { fit: 'fill' }).extractChannel(0).raw().toBuffer();
+    let kept = 0;
+    for (let i = 0; i < mask.length; i++) if (mask[i] > 127) kept++;
+    const share = kept / mask.length;
+    if (share < 0.02 || share > 0.9) return { png, by: `none (the matte kept ${(share * 100).toFixed(0)} % of the picture)` };
+    const out = Buffer.alloc(w * h * 3);
+    for (let i = 0, p = 0; i < mask.length; i++, p += 3) {
+      const a = mask[i] / 255;
+      for (let c = 0; c < 3; c++) out[p + c] = Math.round(pic.data[p + c] * a + 255 * (1 - a));
+    }
+    return { png: await sharp(out, { raw: { width: w, height: h, channels: 3 } }).png().toBuffer(), by: `U^2-Net on ${pw.worker.name} (${(share * 100).toFixed(0)} % kept)` };
+  } catch (e) {
+    console.error('[looks] avatar cut-out:', e.message);
+    return { png, by: `none (${e.message})` };
+  }
+}
+
 export function startAvatar({ file, dataBase64, ext, prompt, model = null, look = null, colour = 'picture', seconds = 6, format = '1:1', steps, seed, consent = false, realFace = false, source = 'api' }) {
   if (look && !LOOKS[look]) throw unknownLook(look);
   if (realFace && consent !== true) throw Object.assign(new Error("a real person's face is only made into a 3-D model with that person's consent: pass consent: true once they agreed"), { status: 422, code: 'consent_required' });
@@ -282,7 +314,16 @@ export function startAvatar({ file, dataBase64, ext, prompt, model = null, look 
       if (!r.ok) throw new Error(`could not paint the character: ${r.error}`);
       src = r.path; painted = basename(r.path);
     }
-    const start = await containPng(readFileSync(src), 768, { realFace, consent });
+    let start = await containPng(readFileSync(src), 768, { realFace, consent });
+    // A given picture keeps its background (a grey studio, a street), and Hunyuan3D models everything it is shown: the
+    // first cast body (Saoirse Doherty, 2026-12-06) came back as a thin figure in front of a slab made of the studio
+    // backdrop. The figure is cut out with U^2-Net on a worker and put on white first; without a worker it goes as it is.
+    let cutout = painted ? 'painted on white' : 'none (no matte worker)';
+    if (!painted) {
+      j.stage = 'cutting the figure out of its background';
+      const cut = await cutOutOnWhite(start, j);
+      start = cut.png; cutout = cut.by;
+    }
     const picked = await pickWorker('mesh');
     if (!picked.worker) throw new Error(`no machine can make a 3-D model right now (${picked.why})`);
     const r = await runOnWorker(picked.worker, { id: `${j.id}-mesh`, kind: 'mesh', spec: { ...(steps ? { steps: Number(steps) } : {}), ...(Number.isInteger(seed) ? { seed } : {}) }, files: { 'start.png': start }, purpose: `avatar: ${clip(words || basename(src), 120)}` },
@@ -300,7 +341,7 @@ export function startAvatar({ file, dataBase64, ext, prompt, model = null, look 
     const check = coverage(draw(Math.PI / 5, 320, 320));
     if (check < 0.02) throw new Error(`the model draws as almost nothing (${(check * 100).toFixed(1)} % of the frame); it is kept as ${modelFile}`);
     const t = await turntableVideo(draw, { seconds, look, format, source: source === 'agent' ? 'agent' : 'looks', note: words || basename(src), params: { model: modelFile } });
-    return { model: modelFile, film: t.file, still: t.still, painted, look, triangles: mesh.triangles, coverage: +check.toFixed(3), colour,
+    return { model: modelFile, film: t.file, still: t.still, painted, cutout, look, triangles: mesh.triangles, coverage: +check.toFixed(3), colour,
       generateSeconds: r.receipt.detail?.generateSeconds, workerSeconds: r.seconds, drawSeconds: +(t.ms / 1000).toFixed(1), paintedOn: picked.worker.name, replacedCharacters: replaced };
   });
   job.notice = replaced.length ? `Franchise characters are not drawn: ${replaced.join(', ')} became an original character.` : null;
