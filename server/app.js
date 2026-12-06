@@ -46,6 +46,7 @@ import { createMusicTools } from './media/music.js';
 import { createEpisodeTools } from './media/episode-builder.js';
 import { createCardLedgerTools } from './intelligence/card-ledger.js';
 import { createFactTools } from './intelligence/facts-service.js';
+import { startReaTools, stopReaTools, installReaRoutes } from './rea/rea-tools.js';
 import { initMcp, mcpServers, importServers, removeServer } from './mcp/client.js';
 import { initScheduler, startScheduler, stopScheduler, listAutomations, saveAutomation, deleteAutomation, runAutomation, automationRuns } from './automations/scheduler.js';
 import { DATA_DIR } from './config.js';
@@ -354,6 +355,7 @@ app.delete('/api/mcp/servers/:name', (req, res) => {
 
 // ---------- Static (production) ----------
 installStatic(app);
+installReaRoutes(app); // GET /api/rea: is REA running, how many tools, which folders it may read
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Unknown API route' }));
 app.use(apiError);
 
@@ -389,6 +391,7 @@ async function stop() {
   try { stopScheduler(); } catch (e) { console.error('shutdown: scheduler stop failed:', e.message); }
   try { stopDaemon(); } catch (e) { console.error('shutdown: daemon stop failed:', e.message); }
   try { getCTRNN().stop(); } catch (e) { console.error('shutdown: ctrnn stop failed:', e.message); }
+  try { stopReaTools(); } catch (e) { console.error('shutdown: REA stop failed:', e.message); }
   try { await closeBrowser(); } catch (e) { console.error('shutdown: browser close failed:', e.message); }
   try { stopNomadBridge(); } catch (e) { console.error('shutdown: NOMAD bridge stop failed:', e.message); }
   try { stopLibrarySync(); } catch (e) { console.error('shutdown: Library sync stop failed:', e.message); }
@@ -420,7 +423,7 @@ listenThenInitialize(server,{host:HOST,port:PORT,initialize:async()=>{
   // 2026-11-10, Vaughn's decision: the fleet gets every tool (FLEET_ALL_TOOLS=0 restores skills only).
   // Approval-labelled tools still stop for a human, and each run is offered only the most relevant
   // fleet.max_tools_per_run schemas (fleet/tool-select.js) — the registry is not the prompt.
-  try { const all = process.env.FLEET_ALL_TOOLS !== '0'; addFleetTools(all ? (runtime.fleetLoopTools || []) : (runtime.fleetTools || []).filter(t => t.group === 'skill' && t.forAllAgents)); addFleetTools(createHermesTools()); addFleetTools(createMakeTools()); addFleetTools(createMakeChainTools()); addFleetTools(createWorldTools()); addFleetTools(createTakeFilmTools()); addFleetTools(createCitationTools()); addFleetTools(createSkillMakeTools()); addFleetTools(createGameTools()); addFleetTools(createMusicTools()); addFleetTools(createEpisodeTools()); addFleetTools(createCardLedgerTools());addFleetTools(createFraynixContinuityTools()); addFleetTools(createVideoStudioTools()); addFleetTools(createNomadLibraryTools()); addFleetTools(createKolibriTools()); addFleetTools(createMapTools()); addFleetTools(createWeatherTools()); addFleetTools(createTrafficTools()); addFleetTools(createReceiptTools()); try { startNomadBridge(); } catch (e) { console.error(`NOMAD bridge: ${e.message}`); } if (!process.env.NODE_TEST_CONTEXT && process.env.CHANDRA_NO_LOOPS !== '1') { try { const s = startLibrarySync(); console.log(`Chandra Library sync: ${s.on ? 'on' : `off (${s.why})`}`); } catch (e) { console.error(`Chandra Library sync: ${e.message}`); } } addFleetTools(createLooksTools()); addFleetTools(createFigureTools()); addFleetTools(createEmailTools()); addFleetTools(createSocialTools()); addFleetTools(createCastTools()); addFleetTools(createWorldObservationTools()); addFleetTools(createChannelReportTools()); addFleetTools(createSeriesTools()); addFleetTools(createAttachmentTools(createAttachmentStore({ db }), { storeMemory: storeAgentMemory })); const n = addFleetTools(createFactTools()); console.log(`fleet: ${n} tool(s) in the run-loop registry after static skill tools`); } catch(e) { console.error(`Fleet static skill tools: ${e.message}`); }
+  try { const all = process.env.FLEET_ALL_TOOLS !== '0'; addFleetTools(all ? (runtime.fleetLoopTools || []) : (runtime.fleetTools || []).filter(t => t.group === 'skill' && t.forAllAgents)); addFleetTools(createHermesTools()); addFleetTools(createMakeTools()); addFleetTools(createMakeChainTools()); addFleetTools(createWorldTools()); addFleetTools(createTakeFilmTools()); addFleetTools(createCitationTools()); addFleetTools(createSkillMakeTools()); addFleetTools(createGameTools()); addFleetTools(createMusicTools()); addFleetTools(createEpisodeTools()); addFleetTools(createCardLedgerTools());addFleetTools(createFraynixContinuityTools()); addFleetTools(createVideoStudioTools()); addFleetTools(createNomadLibraryTools()); addFleetTools(createKolibriTools()); addFleetTools(createMapTools()); addFleetTools(createWeatherTools()); addFleetTools(createTrafficTools()); addFleetTools(createReceiptTools()); try { startNomadBridge(); } catch (e) { console.error(`NOMAD bridge: ${e.message}`); } if (!process.env.NODE_TEST_CONTEXT && process.env.CHANDRA_NO_LOOPS !== '1') { try { const s = startLibrarySync(); console.log(`Chandra Library sync: ${s.on ? 'on' : `off (${s.why})`}`); } catch (e) { console.error(`Chandra Library sync: ${e.message}`); } } addFleetTools(createLooksTools()); addFleetTools(createFigureTools()); addFleetTools(createEmailTools()); addFleetTools(createSocialTools()); addFleetTools(createCastTools()); addFleetTools(createWorldObservationTools()); addFleetTools(createChannelReportTools()); addFleetTools(createSeriesTools()); addFleetTools(createAttachmentTools(createAttachmentStore({ db }), { storeMemory: storeAgentMemory })); const n = addFleetTools(createFactTools()); console.log(`fleet: ${n} tool(s) in the run-loop registry after static skill tools`); startReaTools({ addFleetTools }).then(r => console.log(`REA: ${r.state}${r.tools ? ` — ${r.tools} tools (${r.askFirst} ask first)` : ''}${r.error ? ` (${r.error})` : ''}`)); } catch(e) { console.error(`Fleet static skill tools: ${e.message}`); }
   if (runtime.memoryBridge) setBrainMemoryBridge(runtime.memoryBridge);
   try { await initMcp(join(DATA_DIR, 'mcp-servers.json')); } catch(e) { console.error(`MCP client deferred: ${e.message}`); }
   try {

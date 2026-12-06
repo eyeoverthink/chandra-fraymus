@@ -32,6 +32,7 @@ import { chatOllama, parseJSON } from '../commerce/shared.js';
 import { requestPublicPage } from '../web/request.js';
 import { executeCode, nonBuiltinImports } from './verifier-loop.js';
 import { PROJECT_ROOT, DATA_DIR } from '../config.js';
+import { reaFactsFor, reaBinary, BINARY_EXT } from '../rea/rea-tools.js';
 
 const now = () => Date.now();
 const RE_AGENT_ID = 're-analyst';
@@ -398,6 +399,18 @@ export async function runReaProtocol({ target, targetType = null, feature = null
     else if (type === 'url') collected = await collectUrlFacts(target, ctx.feature);
     else collected = collectTextFacts(target, ctx.feature);
     ctx.facts = collected.facts;
+    // Binary files get facts from the REA toolkit (rea-agents) when it is installed: identification, PE imports,
+    // hardening — each naming REA's evidence id. At most REA_PROTOCOL_BINARIES (3) files, so a run stays quick.
+    if (type === 'path' && process.env.REA_PROTOCOL_TOOLKIT !== '0' && reaBinary()) {
+      const st = statSync(collected.targetPath);
+      const base = st.isDirectory() ? collected.targetPath : resolve(collected.targetPath, '..');
+      const bins = (st.isDirectory()
+        ? collected.facts.filter(f => f.kind === 'hash' && f.data?.file && f.data.lines == null).map(f => resolve(base, f.data.file))
+        : [collected.targetPath]).filter(f => BINARY_EXT.has(extname(f).toLowerCase()));
+      for (const f of bins.slice(0, Math.max(0, parseInt(process.env.REA_PROTOCOL_BINARIES, 10) || 3))) {
+        for (const x of await reaFactsFor(f)) addFact(ctx.facts, x.kind, x.text, x.data);
+      }
+    }
     if (type === 'path') ctx.checkTarget = collected.targetPath;
     else { const dir = join(tmpdir(), 'chandra-rea'); mkdirSync(dir, { recursive: true }); ctx.checkTarget = join(dir, `${id}.${type === 'url' ? 'html' : 'txt'}`); writeFileSync(ctx.checkTarget, collected.text || '', 'utf8'); }
     for (const f of ctx.facts) evidence(id, 'evidence_collection', 'fact', { claim: f.text, label: 'MEASURED', detail: { factId: f.id, kind: f.kind, ...f.data } });

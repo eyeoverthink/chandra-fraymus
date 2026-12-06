@@ -1,0 +1,220 @@
+/**
+ * REA (github.com/morluto/rea, npm rea-agents, MIT) for the whole fleet — 2026-12-06, Vaughn: "add this agent to the
+ * bunch in full". REA is a reverse-engineering toolkit with an MCP server over stdio (274 tools at 7.0.0). Chandra's
+ * MCP client speaks HTTP only, so this adapter runs REA's own server as a child process, lists its tools once, and
+ * registers each as a fleet tool `rea.<name>` every agent can reach (tools.search / tools.load).
+ *
+ * Two guards, because every agent can call these:
+ *  1. ASK FIRST for anything that runs, attaches to, launches or captures a live program, drives a device or a
+ *     browser, or sends raw debugger/Rizin commands (those can reach a shell) — `needsAskFirst(name, annotations)`.
+ *     REA marks only 9 tools read-only, so its annotations alone cannot decide; the name rule is the decision and
+ *     REA's destructiveHint is honoured on top. Reading and inspecting files (decompile, disassemble, xrefs,
+ *     strings, PE/ELF/Mach-O/firmware inspection) runs freely.
+ *  2. PATHS: every string argument that names a file must sit under REA_ROOTS and must not look like a secret
+ *     (.env, keys, tokens, credentials, ssh, Chandra's database) — `pathProblem(args)`. Without this an agent could
+ *     point read_bytes at .env.
+ * Deep analysis (decompiling) needs a provider such as Ghidra 12.2+ (GHIDRA_INSTALL_DIR); without one those tools
+ * answer `provider_unavailable` and the file inspectors still work.
+ */
+import { spawn } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, resolve, sep } from 'node:path';
+import { homedir } from 'node:os';
+
+const CALL_TIMEOUT_MS = Math.max(10_000, parseInt(process.env.REA_CALL_TIMEOUT_MS, 10) || 600_000);
+const MAX_RESULT = 30_000;
+
+export function reaBinary(env = process.env) {
+  if (env.REA_BIN && existsSync(env.REA_BIN)) return env.REA_BIN;
+  const tries = [
+    env.APPDATA && join(env.APPDATA, 'npm', 'node_modules', 'rea-agents', 'scripts', 'rea.mjs'),
+    '/usr/local/lib/node_modules/rea-agents/scripts/rea.mjs',
+    '/usr/lib/node_modules/rea-agents/scripts/rea.mjs',
+  ].filter(Boolean);
+  return tries.find(p => existsSync(p)) || null;
+}
+
+export function reaRoots(env = process.env) {
+  if (env.REA_ROOTS) return env.REA_ROOTS.split(/[;,]/).map(s => s.trim()).filter(Boolean).map(p => resolve(p));
+  return [
+    process.cwd(), 'F:/Claude-Work', 'F:/Fraymus-Skill-Lab', join(homedir(), 'Downloads'),
+    'C:/Program Files', 'C:/Program Files (x86)', 'C:/Windows/System32',
+  ].map(p => resolve(p));
+}
+
+// Runs/attaches/launches/captures/drives something live, or sends raw commands → a person says yes first.
+const ASK_FIRST = /(gdb|rizin_debug|execute_rizin|cutter_command|frida|adb|capture|observe_|start_build|act_on_build|build_capture|record_build|close_build|measure_build|check_build|export_build|build_computer|launch|trace_native_ui_action|electron_scenario|browser_scenario|process_scenario|correlate_static_and_runtime|reconcile_javascript_runtime|javascript_runtime|web_screenshot|web_execution|analyze_web_bundle|instrument|attach|spawn|kill|install|uninstall|start_adb|stop_adb|push_adb)/i;
+export function needsAskFirst(name, annotations = {}) {
+  return ASK_FIRST.test(String(name)) || (annotations?.destructiveHint === true && !/^(set_|unset_|annotate_|define_|open_|close_binary|reset_investigation|record_unknown|export_evidence)/.test(String(name)));
+}
+
+const SECRETY = /(^|[\\/])(\.env(\..*)?|\.ssh|\.gnupg|\.aws|id_(rsa|ed25519|ecdsa)[^\\/]*|[^\\/]*\.(pem|key|p12|pfx|kdbx)|[^\\/]*(token|secret|credential|password)[^\\/]*|chandra\.db[^\\/]*|identity\.key|control\.token)$/i;
+const PATHY_KEY = /(path|file|binary|target|bundle|dir|directory|apk|archive|artifact|evidence|image|left|right|input|output|source)/i;
+const looksLikePath = s => /^[a-zA-Z]:[\\/]/.test(s) || s.startsWith('/') || s.startsWith('\\\\') || /^\.\.?[\\/]/.test(s);
+
+/** Why these arguments may not be used, or null. Pure apart from resolving real paths. */
+export function pathProblem(args, roots = reaRoots()) {
+  const found = [];
+  const walk = (v, key = '') => {
+    if (typeof v === 'string') { if (looksLikePath(v) || (PATHY_KEY.test(key) && /[\\/]/.test(v) && !/^https?:/i.test(v))) found.push(v); }
+    else if (Array.isArray(v)) v.forEach(x => walk(x, key));
+    else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, k);
+  };
+  walk(args);
+  for (const raw of found) {
+    let abs = isAbsolute(raw) ? resolve(raw) : resolve(process.cwd(), raw);
+    try { abs = realpathSync(abs); } catch { /* a path that does not exist yet: judge the name */ }
+    if (SECRETY.test(abs)) return `refused: ${raw} looks like a secret (keys, tokens, .env, credentials or Chandra's database are never read by REA tools)`;
+    const low = abs.toLowerCase();
+    if (!roots.some(r => low === r.toLowerCase() || low.startsWith(r.toLowerCase() + sep) || low.startsWith(r.toLowerCase() + '/')))
+      return `refused: ${raw} is outside the folders REA may read (${roots.join(', ')}); set REA_ROOTS to change them`;
+  }
+  return null;
+}
+
+/** A REA MCP server over stdio: newline-delimited JSON-RPC, started lazily, restarted after it dies. */
+export function createReaClient({ bin = reaBinary(), spawnImpl = spawn } = {}) {
+  let child = null, buf = '', nextId = 0, ready = null;
+  const pending = new Map();
+  const fail = err => { for (const [, p] of pending) p.reject(err); pending.clear(); };
+  function start() {
+    if (!bin) throw new Error('REA is not installed (npm i -g rea-agents, or set REA_BIN)');
+    child = spawnImpl(process.execPath, [bin, 'mcp'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, NO_COLOR: '1' } });
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', d => {
+      buf += d; let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line) continue;
+        let m; try { m = JSON.parse(line); } catch { continue; }
+        const p = pending.get(m.id); if (!p) continue;
+        pending.delete(m.id); clearTimeout(p.timer);
+        m.error ? p.reject(new Error(m.error.message || 'REA error')) : p.resolve(m.result);
+      }
+    });
+    child.stderr.on('data', () => {}); // REA logs JSON lines on stderr; not needed here
+    child.on('exit', code => { child = null; ready = null; fail(new Error(`REA exited (${code})`)); });
+    child.on('error', e => { child = null; ready = null; fail(e); });
+  }
+  function rpc(method, params, timeoutMs = 60_000) {
+    return new Promise((res, rej) => {
+      const id = ++nextId;
+      const timer = setTimeout(() => { pending.delete(id); rej(new Error(`REA ${method} timed out after ${Math.round(timeoutMs / 1000)} s`)); }, timeoutMs);
+      pending.set(id, { resolve: res, reject: rej, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  }
+  async function ensure() {
+    if (ready) return ready;
+    start();
+    ready = (async () => {
+      await rpc('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'chandra-fraymus', version: '1.0.0' }, capabilities: {} });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    })();
+    try { await ready; } catch (e) { ready = null; throw e; }
+    return ready;
+  }
+  return {
+    async listTools() {
+      await ensure();
+      const tools = []; let cursor;
+      do { const r = await rpc('tools/list', cursor ? { cursor } : {}); tools.push(...(r?.tools || [])); cursor = r?.nextCursor; } while (cursor);
+      return tools;
+    },
+    async call(name, args) {
+      await ensure();
+      return rpc('tools/call', { name, arguments: args || {} }, CALL_TIMEOUT_MS);
+    },
+    stop() { try { child?.kill(); } catch {} child = null; ready = null; },
+    get running() { return !!child; },
+  };
+}
+
+const textOf = r => (r?.content || []).map(c => c.type === 'text' ? c.text : JSON.stringify(c).slice(0, 2000)).join('\n');
+
+/** Fleet tools for every REA tool. `client` defaults to a real REA child process. */
+export function reaFleetTools(mcpTools, { client, roots } = {}) {
+  return mcpTools.map(t => {
+    const ask = needsAskFirst(t.name, t.annotations);
+    const params = t.inputSchema && t.inputSchema.type === 'object' ? t.inputSchema : { type: 'object', properties: {} };
+    return {
+      name: `rea.${t.name}`.slice(0, 64),
+      group: 'rea',
+      description: `[REA reverse engineering] ${String(t.description || t.name).slice(0, 700)}${ask ? ' (asks a person first: it runs or attaches to a live program)' : ''}`,
+      risk: ask ? 'approval' : 'safe',
+      parameters: params,
+      maxResultChars: 14_000,
+      execute: async ({ args = {} } = {}) => {
+        const bad = pathProblem(args, roots);
+        if (bad) return { error: bad };
+        const r = await client.call(t.name, args);
+        const text = textOf(r);
+        if (r?.isError) return { error: text.slice(0, 2000) || 'REA tool error' };
+        return text.length > MAX_RESULT ? `${text.slice(0, MAX_RESULT)}\n…[truncated; ask for a narrower part]` : text;
+      },
+    };
+  });
+}
+
+// ── Facts for Chandra's own REA protocol (rea-protocol.js) ──────────────────────────────────────────────────────
+// Chandra's 8-stage protocol collects facts by code before any model reasons, but it only read text: a binary got a
+// hash and nothing else. For binary files it now asks the REA toolkit — file identification, and for PE images the
+// imported DLLs/functions and the hardening flags — and each fact names REA's evidence id, so a claim built on it
+// can be traced to a signed REA evidence record. Needs no decompiler.
+export const BINARY_EXT = new Set(['.exe', '.dll', '.sys', '.ocx', '.so', '.dylib', '.o', '.a', '.elf', '.bin', '.img', '.apk', '.aab', '.ipa', '.jar', '.class', '.dex', '.wasm', '.asar', '.msi', '.node', '.efi', '.fw', '.hex']);
+const parseJson = r => { try { return JSON.parse(textOf(r)); } catch { return null; } };
+
+export async function reaFactsFor(absPath, { client = shared } = {}) {
+  let own = null;
+  const c = client || (own = createReaClient());
+  const facts = [];
+  try {
+    if (pathProblem({ path: absPath })) return facts;
+    const art = parseJson(await c.call('inspect_artifact', { path: absPath }));
+    const id = art?.subject?.identity;
+    if (!id) return facts;
+    facts.push({ kind: 'rea', text: `REA identifies ${art.subject.name} as format ${id.format || '?'}, architecture ${id.architecture || '?'}, sha256 ${String(id.sha256 || '').slice(0, 16)}… (REA evidence ${art.evidence_id})`, data: { file: absPath, evidence: art.evidence_id, format: id.format, architecture: id.architecture, sha256: id.sha256 } });
+    if (id.format === 'pe') {
+      const imp = parseJson(await c.call('inspect_pe_imports', { path: absPath }))?.normalized_result;
+      if (imp?.imports) {
+        const fnCount = imp.imports.reduce((n, d) => n + (d.functions?.length || 0), 0);
+        facts.push({ kind: 'rea', text: `${art.subject.name} imports ${fnCount} functions from ${imp.imports.length} DLLs: ${imp.imports.slice(0, 12).map(d => `${d.name}(${d.functions?.length || 0})`).join(', ')} (REA inspect_pe_imports)`, data: { file: absPath, dlls: imp.imports.map(d => d.name), functions: fnCount } });
+        const notable = imp.imports.flatMap(d => (d.functions || []).map(f => f.name)).filter(Boolean).slice(0, 40);
+        if (notable.length) facts.push({ kind: 'rea', text: `${art.subject.name} imported function names (first ${notable.length}): ${notable.join(', ')}`, data: { file: absPath, names: notable } });
+      }
+      const hard = parseJson(await c.call('inspect_binary_hardening', { path: absPath }));
+      const rows = hard?.normalized_result?.images?.[0]?.rows;
+      if (rows?.length) facts.push({ kind: 'rea', text: `${art.subject.name} hardening: ${rows.map(r => `${r.property}=${r.state}`).join(', ')} (REA evidence ${hard.evidence_id})`, data: { file: absPath, hardening: Object.fromEntries(rows.map(r => [r.property, r.state])) } });
+    }
+  } catch (e) {
+    facts.push({ kind: 'rea', text: `REA could not inspect ${absPath}: ${String(e.message).slice(0, 160)}`, data: { file: absPath, error: true } });
+  } finally { own?.stop(); }
+  return facts;
+}
+
+let shared = null;
+const status = { state: 'off', tools: 0, askFirst: 0, error: null, bin: null };
+export const reaStatus = () => ({ ...status, roots: reaRoots(), running: !!shared?.running });
+
+/** Start REA at boot and hand its tools to the fleet. Never throws; off under the test runner or REA_ENABLED=0. */
+export async function startReaTools({ addFleetTools }) {
+  if (process.env.REA_ENABLED === '0' || process.env.NODE_TEST_CONTEXT) { status.state = 'off'; return status; }
+  status.bin = reaBinary();
+  if (!status.bin) { status.state = 'not_installed'; status.error = 'rea-agents is not installed globally (npm i -g rea-agents)'; return status; }
+  try {
+    shared = createReaClient({ bin: status.bin });
+    const list = await shared.listTools();
+    const tools = reaFleetTools(list, { client: shared });
+    addFleetTools(tools);
+    Object.assign(status, { state: 'ready', tools: tools.length, askFirst: tools.filter(t => t.risk === 'approval').length, error: null });
+  } catch (e) {
+    Object.assign(status, { state: 'error', error: e.message });
+  }
+  return status;
+}
+
+export function stopReaTools() { shared?.stop(); }
+
+export function installReaRoutes(app) {
+  app.get('/api/rea', (_req, res) => res.json(reaStatus()));
+}
