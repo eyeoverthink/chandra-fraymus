@@ -365,7 +365,8 @@ export const QUESTIONS = {
 export function describeCast(kind, name, answers = {}) {
   const qs = QUESTIONS[kind];
   if (!qs) throw Object.assign(new Error(`kind must be one of ${CAST_KINDS.join(', ')}`), { status: 400 });
-  const a = k => String(answers[k] ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  // "none", "no", "n/a" mean nothing to describe: left out, not written into the description as a word
+  const a = k => { const v = String(answers[k] ?? '').replace(/\s+/g, ' ').trim().slice(0, 160); return /^(none|no|n\/?a|nothing|-)\.?$/i.test(v) ? '' : v; };
   const missing = qs.filter(q => q.required && !a(q.key)).map(q => q.key);
   let d;
   if (kind === 'character') d = [`${name}: ${[a('presentation'), a('age') && `aged ${a('age')}`].filter(Boolean).join(', ')}`, a('build'), a('skin') && `${a('skin')} skin`, a('face'), a('hair') && `hair ${a('hair')}`, a('facial_hair'), a('marks'), a('outfit') && `wearing ${a('outfit')}`, a('accessories') && `with ${a('accessories')}`].filter(Boolean).join('; ');
