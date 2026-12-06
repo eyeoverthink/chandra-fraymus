@@ -13,9 +13,9 @@ const FILE_RE = /\b\d{13}-[\w-]+\.(png|jpe?g|gif|webp|svg|mp4|webm|mov|mp3|wav|f
 const KIND_OF = ext => /png|jpe?g|gif|webp|svg/.test(ext) ? 'image' : /mp4|webm|mov/.test(ext) ? 'video' : /mp3|wav|flac|ogg/.test(ext) ? 'audio' : ext === 'glb' ? 'model' : 'document';
 const mediaUrl = (kind, id) => `/api/hermes/artifacts/media?kind=${kind}&id=${encodeURIComponent(id)}`;
 
-/** Every shelf file and page a finished job names, wherever in its record it sits. */
-function outputsOf(job) {
-  const text = JSON.stringify(job || {}), files = [...new Set((text.match(FILE_RE) || []))];
+/** Every shelf file and page a finished job names, wherever in its record it sits — except the files it was given. */
+function outputsOf(job, inputs = []) {
+  const text = JSON.stringify(job || {}), files = [...new Set((text.match(FILE_RE) || []))].filter(f => !inputs.includes(f));
   const sites = [...new Set([...(text.match(/\/sites\/[a-z0-9][a-z0-9-]*\//g) || []), ...(job?.slug ? [`/sites/${job.slug}/`] : [])])];
   return { files: files.map(f => ({ id: f, kind: KIND_OF(f.split('.').pop().toLowerCase()) })), sites };
 }
@@ -174,7 +174,7 @@ export default function CreationStudio() {
       const text = await res.text(); let data; try { data = JSON.parse(text); } catch { data = { error: `HTTP ${res.status}: ${text.slice(0, 160)}` }; }
       if (!res.ok || data.error) { setErr(data.error || `HTTP ${res.status}`); return; }
       const id = data.id || data.job?.id || data.runId;
-      setJobs(j => [{ maker: maker.id, label: maker.label, id, request: body.request || body.prompt || body.premise || body.input || body.edit || body.file, status: data.status || 'queued', stage: data.stage || '', record: data }, ...j].slice(0, 30));
+      setJobs(j => [{ maker: maker.id, label: maker.label, id, request: body.request || body.prompt || body.premise || body.input || body.edit || body.file, status: data.status || 'queued', stage: data.stage || '', record: data, inputs: [body.file].filter(Boolean) }, ...j].slice(0, 30));
     } catch (e) { setErr(`Could not reach Chandra (${e.message})`); }
   };
 
@@ -211,7 +211,7 @@ export default function CreationStudio() {
           <div style={{ fontSize: 11, color: '#666', textTransform: 'uppercase', letterSpacing: 0.6, marginBottom: 4 }}>{g}</div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
             {MAKERS.filter(m => m.group === g).map(m => (
-              <button key={m.id} onClick={() => { setMakerId(m.id); setErr(null); }} style={{
+              <button key={m.id} data-maker={m.id} onClick={() => { setMakerId(m.id); setErr(null); }} style={{
                 background: makerId === m.id ? '#7c3aed22' : 'transparent', border: `1px solid ${makerId === m.id ? '#7c3aed' : '#333'}`,
                 borderRadius: 6, padding: '5px 11px', cursor: 'pointer', color: makerId === m.id ? '#c4b5fd' : '#999', fontSize: 12.5 }}>{m.label}</button>
             ))}
@@ -227,14 +227,14 @@ export default function CreationStudio() {
           {maker.fields.map(f => (
             <div key={f.key} style={{ gridColumn: f.type === 'area' || f.type === 'shelf' ? '1 / -1' : undefined }}>
               {f.type !== 'bool' && <label style={lab}>{f.label}{f.required ? ' *' : ''}</label>}
-              {f.type === 'area' && <textarea rows={2} value={form[f.key] || ''} placeholder={f.placeholder} onChange={e => setField(f.key, e.target.value)} style={{ ...box, resize: 'vertical' }} />}
-              {f.type === 'text' && <input value={form[f.key] || ''} placeholder={f.placeholder} onChange={e => setField(f.key, e.target.value)} style={box} />}
-              {f.type === 'number' && <input type="number" min={f.min} max={f.max} value={form[f.key] ?? ''} placeholder={f.min !== undefined ? `${f.min}–${f.max}` : ''} onChange={e => setField(f.key, e.target.value)} style={box} />}
-              {f.type === 'select' && <select value={form[f.key] ?? ''} onChange={e => setField(f.key, e.target.value)} style={box}>
+              {f.type === 'area' && <textarea name={f.key} rows={2} value={form[f.key] || ''} placeholder={f.placeholder} onChange={e => setField(f.key, e.target.value)} style={{ ...box, resize: 'vertical' }} />}
+              {f.type === 'text' && <input name={f.key} value={form[f.key] || ''} placeholder={f.placeholder} onChange={e => setField(f.key, e.target.value)} style={box} />}
+              {f.type === 'number' && <input name={f.key} type="number" min={f.min} max={f.max} value={form[f.key] ?? ''} placeholder={f.min !== undefined ? `${f.min}–${f.max}` : ''} onChange={e => setField(f.key, e.target.value)} style={box} />}
+              {f.type === 'select' && <select name={f.key} value={form[f.key] ?? ''} onChange={e => setField(f.key, e.target.value)} style={box}>
                 {optionsFor(f).map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</select>}
               {f.type === 'bool' && <label style={{ fontSize: 13, color: '#bbb', display: 'flex', gap: 6, alignItems: 'center', marginTop: 18 }}>
-                <input type="checkbox" checked={!!form[f.key]} onChange={e => setField(f.key, e.target.checked)} />{f.label}</label>}
-              {f.type === 'shelf' && <select value={form[f.key] || ''} onChange={e => setField(f.key, e.target.value)} style={box}>
+                <input name={f.key} type="checkbox" checked={!!form[f.key]} onChange={e => setField(f.key, e.target.checked)} />{f.label}</label>}
+              {f.type === 'shelf' && <select name={f.key} value={form[f.key] || ''} onChange={e => setField(f.key, e.target.value)} style={box}>
                 <option value="">{f.required ? 'choose a file…' : 'none'}</option>
                 {f.kinds.flatMap(k => (shelf[k] || []).map(o => <option key={k + o.value} value={o.value}>{k}: {o.label}</option>))}</select>}
             </div>
@@ -247,13 +247,13 @@ export default function CreationStudio() {
           </div>
         )}
         {err && <div style={{ marginTop: 10, color: '#fca5a5', fontSize: 13 }}>{err}</div>}
-        <button onClick={launch} style={{ marginTop: 12, width: '100%', border: 'none', borderRadius: 8, padding: '10px 0', fontWeight: 600, fontSize: 14, color: '#fff', cursor: 'pointer', background: 'linear-gradient(135deg, #7c3aed, #a78bfa)' }}>▶ Make it</button>
+        <button data-launch onClick={launch} style={{ marginTop: 12, width: '100%', border: 'none', borderRadius: 8, padding: '10px 0', fontWeight: 600, fontSize: 14, color: '#fff', cursor: 'pointer', background: 'linear-gradient(135deg, #7c3aed, #a78bfa)' }}>▶ Make it</button>
       </div>
 
       <h3 style={{ fontSize: 14, color: '#bbb', margin: '18px 0 8px' }}>Jobs started here ({jobs.length})</h3>
       {!jobs.length && <div style={{ color: '#555', fontSize: 13 }}>Nothing started yet. Finished work is also in the Library view.</div>}
       {jobs.map(j => {
-        const out = outputsOf(j.record);
+        const out = outputsOf(j.record, j.inputs);
         return (
           <div key={j.maker + j.id} style={{ background: '#111', border: '1px solid #222', borderRadius: 8, padding: 12, marginBottom: 8 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
