@@ -1,5 +1,6 @@
 // The Cast: REST routes and agent tools. Route order matters: fixed paths before /api/cast/:id.
 import { join } from 'node:path';
+import { existsSync } from 'node:fs';
 import { DATA_DIR } from '../config.js';
 import { listEntities, getEntity, entityLog, exportEntity } from './store.js';
 import { startNaming, namingJob, approveIdentities, leaveOut, withProblems } from './service.js';
@@ -53,6 +54,17 @@ export function installCastRoutes(app, deps = {}) {
     const k = parseInt(req.body?.k);
     if (!Number.isFinite(k) || k < 1) throw fail(400, 'k must be a candidate number');
     try { res.json(await (deps.chooseVoice || chooseVoice)(id, k)); } catch (e) { throw fail(400, e.message); }
+  }));
+  // A voice candidate's sample, so the panel can play it. Only voice-<k>.<wav|mp3|ogg> inside the person's own folder.
+  app.get('/api/cast/:id/voice/candidates/:k/audio', route(async (req, res) => {
+    const id = String(req.params.id);
+    if (!getEntity(id)) throw fail(404, 'no such entity');
+    const k = parseInt(req.params.k, 10);
+    if (!Number.isFinite(k) || k < 1 || k > 8) throw fail(400, 'k must be a candidate number');
+    const dir = join(DATA_DIR, 'cast', id);
+    const file = ['wav', 'mp3', 'ogg'].map(x => join(dir, `voice-${k}.${x}`)).find(f => existsSync(f));
+    if (!file) throw fail(404, `no candidate ${k} for ${id}`);
+    res.sendFile(file);
   }));
   app.get('/api/cast/:id', route(async (req, res) => {
     const e = getEntity(String(req.params.id));

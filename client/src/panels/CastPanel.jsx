@@ -1,0 +1,181 @@
+import React, { useCallback, useEffect, useState } from 'react';
+
+/**
+ * The Cast: Chandra's agents as named people. People, the names waiting for approval, near-duplicate merges,
+ * voices waiting for a pick, and each person's log. Every button that changes something asks first.
+ * Server: server/cast/ (routes.js).
+ */
+const box = { width: '100%', background: '#111', border: '1px solid #333', borderRadius: 6, padding: '6px 8px', color: '#e0e0e8', fontSize: 12.5, boxSizing: 'border-box' };
+const btn = (on = false, tone = '#3b82f6') => ({ background: on ? `${tone}22` : 'transparent', border: `1px solid ${on ? tone : '#333'}`, borderRadius: 6, padding: '5px 12px', color: on ? '#f9a8d4' : '#bbb', fontSize: 12.5, cursor: 'pointer' });
+const card = { background: '#14141a', border: '1px solid #2a2a33', borderRadius: 8, padding: 12, marginBottom: 10 };
+const json = async (url, opts) => { const r = await fetch(url, opts); const d = await r.json().catch(() => ({})); if (!r.ok || d.error) throw new Error(d.error || `HTTP ${r.status}`); return d; };
+const post = (url, body) => json(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+const when = t => (t ? new Date(t).toLocaleString() : '—');
+const STATUS_COLOR = { proposed: '#fbbf24', named: '#60a5fa', building: '#a78bfa', ready: '#34d399', merged: '#888', left_out: '#666' };
+const EDIT_FIELDS = ['name', 'profession', 'age', 'presentation', 'temperament', 'interests'];
+const waitingVoice = e => e.status === 'building' && Array.isArray(e.components?.voice?.candidates) && e.components.voice.candidates.length > 0 && !e.components.voice.profileId;
+const tick = (ok, label) => <span style={{ fontSize: 11.5, color: ok ? '#34d399' : '#555', marginRight: 10 }}>{ok ? '✔' : '○'} {label}</span>;
+const show = v => (Array.isArray(v) ? v.join(', ') : v == null ? '' : String(v));
+
+export default function CastPanel() {
+  const [tab, setTab] = useState('people');
+  const [people, setPeople] = useState(null);
+  const [msg, setMsg] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [edits, setEdits] = useState({});
+  const [picked, setPicked] = useState({});
+  const [merges, setMerges] = useState(null);
+  const [naming, setNaming] = useState(null);
+  const [logFor, setLogFor] = useState('');
+  const [log, setLog] = useState(null);
+  const say = (text, bad = false) => setMsg({ text, bad });
+
+  const load = useCallback(() => json('/api/cast').then(d => setPeople(d.entities || [])).catch(e => say(e.message, true)), []);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (tab !== 'merges' || merges) return;
+    json('/api/cast/merges').then(d => setMerges(d.groups || [])).catch(e => { setMerges([]); say(e.message, true); });
+  }, [tab, merges]);
+  const loadLog = useCallback(id => { if (!id) { setLog(null); return; } json(`/api/cast/${encodeURIComponent(id)}/log?limit=200`).then(d => setLog(d.log || [])).catch(e => say(e.message, true)); }, []);
+  useEffect(() => { if (tab === 'log') loadLog(logFor); }, [tab, logFor, loadLog]);
+  useEffect(() => {
+    if (!naming || naming.status !== 'running') return undefined;
+    const t = setInterval(() => json(`/api/cast/naming/${naming.id}`).then(j => { setNaming(j); if (j.status !== 'running') load(); }).catch(() => {}), 3000);
+    return () => clearInterval(t);
+  }, [naming, load]);
+
+  const act = async (fn, done) => { setBusy(true); setMsg(null); try { const r = await fn(); done && say(done(r)); await load(); return r; } catch (e) { say(e.message, true); return null; } finally { setBusy(false); } };
+  const openLog = id => { setLogFor(id); setTab('log'); };
+
+  if (!people) return <div style={{ padding: 20, color: '#888' }}>Reading the Cast…</div>;
+  const proposed = people.filter(e => e.status === 'proposed');
+  const voices = people.filter(waitingVoice);
+  const count = s => people.filter(e => e.status === s).length;
+  const edited = (e, k) => (edits[e.id]?.[k] !== undefined ? edits[e.id][k] : show(e.components?.identity?.[k]));
+  const setEdit = (id, k, v) => setEdits(x => ({ ...x, [id]: { ...(x[id] || {}), [k]: v } }));
+
+  const approveSelected = () => {
+    const ids = proposed.filter(e => picked[e.id]).map(e => e.id);
+    if (!ids.length) { say('Tick at least one person to approve.', true); return; }
+    const names = ids.map(id => edited(proposed.find(e => e.id === id), 'name')).join(', ');
+    if (!window.confirm(`Approve ${ids.length} name(s): ${names}? They become named and can be built.`)) return;
+    const items = ids.map(id => ({ id, edits: Object.fromEntries(Object.entries(edits[id] || {}).filter(([, v]) => v !== undefined)) }));
+    act(() => post('/api/cast/approve', { items }), r => `${r.named} named${r.refused.length ? `; refused: ${r.refused.map(x => `${x.id} (${x.reason})`).join(', ')}` : ''}.`)
+      .then(r => { if (r) { setPicked({}); setEdits({}); } });
+  };
+  const leave = e => { if (window.confirm(`Leave ${e.name} out of the Cast? Their agent keeps working; they are just not a person.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/leave-out`), () => `${e.name} left out.`); };
+  const startNaming = () => {
+    if (!window.confirm('Start naming? Each agent without a person drafts its own name and identity with the local model (one model call or more per agent). Nothing is approved without you.')) return;
+    act(() => post('/api/cast/naming'), r => { setNaming({ id: r.jobId, status: 'running', done: 0, total: '?' }); return r.already ? 'A naming job is already running; following it.' : 'Naming started.'; });
+  };
+  const applyMerge = g => { if (window.confirm(`Merge ${g.merge.join(', ')} into ${g.keep}? The others are retired (reversibly) and their memories copied to ${g.keep}.`)) act(() => post('/api/cast/merges/apply', { groups: [g] }), () => `Merged into ${g.keep}.`).then(r => { if (r) setMerges(null); }); };
+  const undoMerge = (e, agentId) => { if (window.confirm(`Undo merging ${agentId} into ${e.name}? It is restored and its copied memories removed.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/undo-merge`, { agentId }), r => `${r.restored} restored; ${r.memoriesRemoved} copied memories removed.`); };
+  const chooseVoice = (e, k) => { if (window.confirm(`Choose voice ${k} for ${e.name}? It is saved as their voice in VoiceStudio.`)) act(() => post(`/api/cast/${encodeURIComponent(e.id)}/voice/choose`, { k }), r => `${e.name}'s voice is ${r.name}.`); };
+
+  return (
+    <div style={{ padding: 20, color: '#e0e0e8' }}>
+      <h2 style={{ fontSize: 19, fontWeight: 700, color: '#f472b6', margin: '0 0 4px' }}>The Cast</h2>
+      <p style={{ fontSize: 12, color: '#777', margin: '0 0 12px' }}>
+        {count('ready')} ready · {count('building')} building · {count('named')} named · {count('proposed')} proposed · {count('merged') + count('left_out')} out — every name is yours to approve.
+      </p>
+
+      <div style={{ display: 'flex', gap: 6, marginBottom: 12, flexWrap: 'wrap' }}>
+        {[['people', 'People'], ['approve', `Approve names (${proposed.length})`], ['merges', 'Merges'], ['voices', `Voices (${voices.length})`], ['log', 'Log']].map(([t, l]) =>
+          <button key={t} data-tab={t} style={btn(tab === t, '#ec4899')} onClick={() => { setTab(t); setMsg(null); }}>{l}</button>)}
+        <button style={btn()} onClick={() => { load(); setMerges(null); }} disabled={busy}>Refresh</button>
+      </div>
+      {msg && <div data-msg style={{ fontSize: 12.5, color: msg.bad ? '#f87171' : '#86efac', marginBottom: 10 }}>{msg.text}</div>}
+
+      {tab === 'people' && (people.length ? people.map(e => {
+        const c = e.components || {}, id = c.identity || {};
+        return (
+          <div key={e.id} style={card} data-person={e.id}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+              <div><b style={{ fontSize: 14 }}>{e.name}</b> <span style={{ color: '#999', fontSize: 12 }}>{id.profession || ''}</span></div>
+              <span data-status style={{ fontSize: 11.5, color: STATUS_COLOR[e.status] || '#aaa', border: `1px solid ${STATUS_COLOR[e.status] || '#444'}`, borderRadius: 10, padding: '1px 8px' }}>{waitingVoice(e) ? 'waiting for voice' : e.status.replace('_', ' ')}</span>
+            </div>
+            <div style={{ fontSize: 11.5, color: '#777', margin: '4px 0' }}>agent {e.agentId || '—'} · {e.id}</div>
+            <div>{tick(!!c.look?.faces, 'face')}{tick(!!c.voice?.profileId, 'voice')}{tick(!!c.body?.rig, 'body')}<span style={{ fontSize: 11.5, color: '#888' }}>last study: {when(c.mind?.last_study)}</span></div>
+            {Array.isArray(c.merge?.merged) && c.merge.merged.length > 0 && (
+              <div style={{ fontSize: 11.5, color: '#999', marginTop: 6 }}>Merged in: {c.merge.merged.map(m => <span key={m.agentId} style={{ marginRight: 8 }}>{m.name || m.agentId} <button style={{ ...btn(), padding: '1px 6px', fontSize: 11 }} disabled={busy} onClick={() => undoMerge(e, m.agentId)}>undo</button></span>)}</div>
+            )}
+            <div style={{ marginTop: 8, display: 'flex', gap: 6 }}>
+              <button style={btn()} onClick={() => openLog(e.id)}>Log</button>
+              <a href={`/api/cast/${encodeURIComponent(e.id)}`} target="_blank" rel="noopener noreferrer" style={{ ...btn(), textDecoration: 'none' }}>All data</a>
+            </div>
+          </div>);
+      }) : <div style={{ color: '#888', fontSize: 13 }}>Nobody yet. Start naming under "Approve names".</div>)}
+
+      {tab === 'approve' && (
+        <div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 10 }}>
+            <button style={btn(true, '#ec4899')} data-approve disabled={busy || !proposed.length} onClick={approveSelected}>Approve selected</button>
+            <button style={btn()} disabled={busy || naming?.status === 'running'} onClick={startNaming}>Start naming</button>
+            {naming && <span style={{ fontSize: 12, color: '#aaa' }}>naming {naming.status}: {naming.done}/{naming.total}{naming.error ? ` — ${naming.error}` : ''}</span>}
+          </div>
+          {!proposed.length && <div style={{ color: '#888', fontSize: 13 }}>No names waiting.</div>}
+          {proposed.map(e => (
+            <div key={e.id} style={card} data-proposed={e.id}>
+              <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, marginBottom: 6 }}>
+                <input type="checkbox" checked={!!picked[e.id]} disabled={!e.components?.identity} onChange={ev => setPicked(p => ({ ...p, [e.id]: ev.target.checked }))} />
+                <b>{e.name}</b><span style={{ color: '#777', fontSize: 11.5 }}>agent {e.agentId || '—'}</span>
+              </label>
+              {!e.components?.identity && <div style={{ fontSize: 12, color: '#fbbf24' }}>No identity drafted yet — nothing to approve.</div>}
+              {e.problems?.length > 0 && <div style={{ fontSize: 12, color: '#f87171', marginBottom: 6 }}>Last draft failed: {e.problems.join('; ')}</div>}
+              {e.components?.identity && (
+                <div style={{ display: 'grid', gridTemplateColumns: '110px 1fr', gap: 6, alignItems: 'center' }}>
+                  {EDIT_FIELDS.map(k => (
+                    <React.Fragment key={k}>
+                      <span style={{ fontSize: 12, color: '#999' }}>{k}</span>
+                      <input style={box} name={k} value={edited(e, k)} onChange={ev => setEdit(e.id, k, ev.target.value)} />
+                    </React.Fragment>))}
+                  {e.components.identity.history && <><span style={{ fontSize: 12, color: '#999' }}>history</span><span style={{ fontSize: 12, color: '#bbb' }}>{show(e.components.identity.history)}</span></>}
+                </div>)}
+              <div style={{ marginTop: 8 }}><button style={btn()} disabled={busy} onClick={() => leave(e)}>Leave out</button></div>
+            </div>))}
+        </div>)}
+
+      {tab === 'merges' && (
+        <div>
+          {merges == null && <div style={{ color: '#888', fontSize: 13 }}>Comparing agents (uses the local embedding model)…</div>}
+          {merges && !merges.length && <div style={{ color: '#888', fontSize: 13 }}>No near-duplicate agents found.</div>}
+          {merges && merges.map(g => (
+            <div key={g.keep} style={card}>
+              <div style={{ fontSize: 13 }}>Keep <b>{g.keep}</b>; merge {g.merge.join(', ')}</div>
+              <div style={{ fontSize: 11.5, color: '#888', margin: '4px 0 8px' }}>weakest similarity {Number(g.similarity).toFixed(3)}</div>
+              <button style={btn(true, '#ec4899')} disabled={busy} onClick={() => applyMerge(g)}>Apply</button>
+            </div>))}
+        </div>)}
+
+      {tab === 'voices' && (
+        <div>
+          {!voices.length && <div style={{ color: '#888', fontSize: 13 }}>Nobody is waiting for a voice.</div>}
+          {voices.map(e => (
+            <div key={e.id} style={card}>
+              <b>{e.name}</b> <span style={{ color: '#999', fontSize: 12 }}>{e.components?.identity?.profession || ''}</span>
+              {e.components.voice.candidates.map(c => (
+                <div key={c.k} style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
+                  <span style={{ fontSize: 12, width: 70 }}>Voice {c.k}</span>
+                  <audio controls preload="none" src={`/api/cast/${encodeURIComponent(e.id)}/voice/candidates/${c.k}/audio`} style={{ height: 30 }} />
+                  <button style={btn(true, '#ec4899')} disabled={busy} onClick={() => chooseVoice(e, c.k)}>Choose</button>
+                </div>))}
+            </div>))}
+        </div>)}
+
+      {tab === 'log' && (
+        <div>
+          <select style={{ ...box, marginBottom: 10 }} value={logFor} onChange={ev => setLogFor(ev.target.value)}>
+            <option value="">Choose a person…</option>
+            {people.map(e => <option key={e.id} value={e.id}>{e.name} ({e.status})</option>)}
+          </select>
+          {log && !log.length && <div style={{ color: '#888', fontSize: 13 }}>Nothing logged.</div>}
+          {log && log.map(l => (
+            <div key={l.id} data-log-row style={{ fontSize: 12, borderBottom: '1px solid #222', padding: '5px 0', display: 'grid', gridTemplateColumns: '150px 110px 1fr', gap: 8 }}>
+              <span style={{ color: '#777' }}>{when(l.at)}</span>
+              <span style={{ color: '#f9a8d4' }}>{l.action}{l.component ? ` · ${l.component}` : ''}</span>
+              <span style={{ color: '#bbb', wordBreak: 'break-word' }}>{l.detail || ''}</span>
+            </div>))}
+        </div>)}
+    </div>
+  );
+}
