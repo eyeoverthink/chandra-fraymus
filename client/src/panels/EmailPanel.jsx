@@ -20,6 +20,10 @@ export default function EmailPanel() {
   const [shelf, setShelf] = useState([]);
   const [msg, setMsg] = useState(null);
   const [busy, setBusy] = useState(false);
+  // In-panel confirm: window.confirm is blocked silently in some browser panes (the Claude app's), so Send did nothing.
+  const [ask, setAsk] = useState(null);
+  const askFirst = text => new Promise(resolve => setAsk({ text, resolve }));
+  const answer = yes => { if (ask) ask.resolve(yes); setAsk(null); };
   const say = (text, bad = false) => setMsg({ text, bad });
 
   const loadStatus = useCallback(() => json('/api/email/status').then(setStatus).catch(e => say(e.message, true)), []);
@@ -49,7 +53,7 @@ export default function EmailPanel() {
     } catch (e) { say(e.message, true); return null; } finally { setBusy(false); }
   };
   const send = async d => {
-    if (!window.confirm(`Send "${d.subject}" to ${d.to.join(', ')}${d.attachments.length ? ` with ${d.attachments.length} attachment(s)` : ''}?`)) return;
+    if (!(await askFirst(`Send "${d.subject}" to ${d.to.join(', ')}${d.attachments.length ? ` with ${d.attachments.length} attachment(s)` : ''}?`))) return;
     setBusy(true); setMsg(null);
     try { const r = await post(`/api/email/drafts/${d.id}/send`); say(`Sent to ${r.accepted.join(', ') || d.to.join(', ')}.`); loadDrafts(); if (draft.id === d.id) setDraft({ id: null, to: '', cc: '', subject: '', body: '', attachments: [] }); }
     catch (e) { say(e.message, true); loadDrafts(); } finally { setBusy(false); }
@@ -78,6 +82,11 @@ export default function EmailPanel() {
         {['inbox', 'compose', 'drafts'].map(t => <button key={t} data-tab={t} style={btn(tab === t)} onClick={() => { setTab(t); setMsg(null); }}>{t === 'inbox' ? 'Inbox' : t === 'compose' ? (draft.id ? 'Edit draft' : 'Write') : `Drafts (${drafts.filter(d => d.status !== 'sent').length})`}</button>)}
         {status.ready && <button style={btn()} onClick={() => post('/api/email/check').then(r => say(`Connected: ${r.inbox} messages in the inbox.`)).catch(e => say(e.message, true))}>Test connection</button>}
       </div>
+      {ask && <div data-ask style={{ border: '1px solid #3b82f6', borderRadius: 8, padding: 10, marginBottom: 10, background: '#0f1626' }}>
+        <div style={{ fontSize: 13, color: '#eee', marginBottom: 8 }}>{ask.text}</div>
+        <button data-confirm style={btn(true)} onClick={() => answer(true)}>Confirm</button>{' '}
+        <button data-cancel style={btn()} onClick={() => answer(false)}>Cancel</button>
+      </div>}
       {msg && <div style={{ fontSize: 13, color: msg.bad ? '#fca5a5' : '#86efac', marginBottom: 10 }}>{msg.text}</div>}
 
       {tab === 'inbox' && (status.ready ? (
