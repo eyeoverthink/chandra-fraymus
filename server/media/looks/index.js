@@ -1098,7 +1098,7 @@ const STILL_SIZES = { '16:9': [1216, 704], '9:16': [704, 1216], '1:1': [1024, 10
  * continues it, `redo` (shot numbers) repaints those stills first. Then each still is set moving by Wan 2.2 on the
  * worker, the clips are joined with cross-fades, graded to the series and given a sound bed from the request.
  */
-export function startShortFilm({ request, seconds = 20, format = '16:9', series = null, cast = null, storyboardOnly = false, from = null, redo = [], seed = null, sound = true, source = 'api' }) {
+export function startShortFilm({ request, seconds = 20, format = '16:9', series = null, cast = null, storyboardOnly = false, from = null, redo = [], seed = null, sound = true, autoFix = true, source = 'api' }) {
   let saved = null;
   if (from) {
     const pf = join(DATA_DIR, 'creations', String(from).replace(/[^a-z0-9-]/gi, ''), 'plan.json');
@@ -1252,7 +1252,16 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     if (sound !== false) { job.stage = 'laying the sound'; soundPass = await addSoundPass(film, join(outDir, 'film-sound.mp4'), { prompt: `${what} ${plan.shots.map(s => s.picture).join(' ')}`, hitAt: null }); film = join(outDir, 'film-sound.mp4'); }
     const made = shelveClip(readFileSync(film), { op: 'short-film', note: `${plan.title}: ${what}`, params: { shots: plan.shots.length, seconds: +durations.reduce((a, b) => a + b, 0).toFixed(2), storyboard: basename(sheet), series: S?.id || null, sound: soundPass?.bed || null, paintedOn: picked.worker.name, folder: outDir }, source: source === 'agent' ? 'agent' : 'looks' });
     const styleMatch = S ? await matchPath(S, join(DATA_DIR, 'video', made)).catch(e => ({ error: e.message })) : null;
-    return { file: made, title: plan.title, storyboard: basename(sheet), stills, castChecks, shots: plan.shots, moves, stillShots: moves.filter(m => m.still).map(m => m.shot), faceChecks, faceDrift: faceChecks.filter(f => f.verdict === 'different').map(f => f.shot), faceMixed: faceChecks.filter(f => f.verdict === 'mixed').map(f => f.shot), sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, styleMatch, folder: `data/creations/${job.id}` };
+    // A shot whose film shows another face because its still never showed hers (`fix` above) is repaired without a
+    // person: the same film is continued with redo on those shots — their stills repainted with her face visible, only
+    // those shots filmed again, every other shot reused. Once: the follow-up runs with autoFix off.
+    const fixShots = faceChecks.filter(f => f.fix && !f.reused).map(f => f.shot);
+    let faceFix = null;
+    if (fixShots.length && autoFix !== false && !storyboardOnly) {
+      try { const next = startShortFilm({ from: job.id, redo: fixShots, seed, sound, autoFix: false, source }); faceFix = { job: next.id, shots: fixShots, note: `repainting shot${fixShots.length > 1 ? 's' : ''} ${fixShots.join(', ')} with ${person.name}'s face visible and filming ${fixShots.length > 1 ? 'them' : 'it'} again as ${next.id}; this film is kept as it is` }; }
+      catch (e) { faceFix = { error: e.message, shots: fixShots }; console.error('[looks] short film face fix:', e.message); }
+    }
+    return { file: made, title: plan.title, storyboard: basename(sheet), stills, castChecks, shots: plan.shots, moves, faceFix, stillShots: moves.filter(m => m.still).map(m => m.shot), faceChecks, faceDrift: faceChecks.filter(f => f.verdict === 'different').map(f => f.shot), faceMixed: faceChecks.filter(f => f.verdict === 'mixed').map(f => f.shot), sound: soundPass && { bed: soundPass.bed, why: soundPass.why }, styleMatch, folder: `data/creations/${job.id}` };
   });
 }
 

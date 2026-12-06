@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { db } from '../db.js';
 import { chatOllama } from '../commerce/shared.js';
 import { publish } from '../fleet/bus.js';
-import { runAgentAndWait, listAgents } from '../fleet/runtime.js';
+import { runAgentAndWait, listAgents, cancelRun } from '../fleet/runtime.js';
 import { assessSituation } from './perspective.js';
 
 const now = () => Date.now();
@@ -60,25 +60,30 @@ function getPerspectiveInstruction(perspective) {
 // ─── Agent Selection ─────────────────────────────────────────
 // Scores agents by keyword overlap with the task, picks the most relevant
 
-function selectAgents(task, count) {
-  const agents = listAgents('local');
-  const taskLower = task.toLowerCase();
-  const words = taskLower.match(/[a-z]{3,}/g) || [];
-
-  const scored = agents.map(a => {
-    const text = `${a.id} ${a.name} ${a.role || ''} ${a.description || ''}`.toLowerCase();
-    const score = words.reduce((s, w) => s + (text.includes(w) ? 1 : 0), 0);
-    return { agent: a, score };
-  });
-
+// Agents for a swarm, by what the task is about. Measured 2026-12-05: substring matching ("two", "risks" and "member"
+// inside forged agents' descriptions, ties broken by list order) sent a question about filming to three monitoring
+// agents, all of which timed out. Whole words only, content words only, retired agents left out, hand-written agents
+// preferred on a tie, and empty places filled by general hand-written agents rather than whatever is first in the list.
+const SWARM_STOP = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'when', 'which', 'into', 'about', 'name', 'list', 'give', 'make', 'some', 'more', 'most', 'there', 'their', 'have', 'your', 'them', 'they', 'were', 'will', 'would', 'should', 'could', 'each', 'other', 'than', 'then', 'also', 'only', 'just', 'like', 'over', 'under', 'between', 'member', 'thing', 'things', 'risk', 'risks', 'three', 'four']);
+const SWARM_GENERAL = ['fraymus_prime', 'concierge', 'director', 'helix', 'lumen', 'solon'];
+export function selectAgents(task, count, { agents = listAgents('local'), forged = null, retired = null } = {}) {
+  const words = [...new Set((String(task).toLowerCase().match(/[a-z]{4,}/g) || []).filter(w => !SWARM_STOP.has(w)))];
+  let forgedIds = forged;
+  if (!forgedIds) { try { forgedIds = new Set(db.prepare('SELECT agent_id FROM forged_agents').all().map(r => r.agent_id)); } catch { forgedIds = new Set(); } }
+  const isOut = retired || (id => { try { return !!db.prepare('SELECT 1 FROM agent_retirements WHERE agent_id = ? AND restored_at IS NULL').get(id); } catch { return false; } });
+  const pool = agents.filter(a => a?.id && !isOut(a.id));
+  const scored = pool.map(a => {
+    const text = ` ${a.id} ${a.name || ''} ${a.role || ''} ${a.description || ''} `.toLowerCase().replace(/[^a-z]+/g, ' ');
+    const hits = words.filter(w => text.includes(` ${w}`)).length;   // the word at the start of a word (text is space-separated)
+    return { agent: a, score: hits + (hits && !forgedIds.has(a.id) ? 0.5 : 0) };
+  }).filter(s => s.score >= 1);
   scored.sort((a, b) => b.score - a.score);
   const selected = scored.slice(0, count).map(s => s.agent);
-
-  if (selected.length < count) {
-    const remaining = agents.filter(a => !selected.find(s => s.id === a.id));
-    selected.push(...remaining.slice(0, count - selected.length));
+  for (const id of SWARM_GENERAL) {
+    if (selected.length >= count) break;
+    const a = pool.find(x => x.id === id);
+    if (a && !selected.includes(a)) selected.push(a);
   }
-
   return selected.slice(0, count);
 }
 
@@ -155,7 +160,7 @@ export async function initiateSwarm({ task, context = '', agentCount = 3, perspe
     const framedTask = `[Swarm task — ${perspective} perspective]\nApproach this from the ${perspective} perspective. ${getPerspectiveInstruction(perspective)}\n\nTask: ${task}${context ? `\n\nContext: ${context}` : ''}`;
 
     return runAgentAndWait('local', agent.id, framedTask, undefined, timeoutMs)
-      .then(result => ({ agentId: agent.id, perspective, output: result.lastReply || '[no output]', status: result.status, durationMs: now() - t0 }))
+      .then(result => ({ agentId: agent.id, runId: result.runId, perspective, output: result.lastReply || '[no output]', status: result.status, durationMs: now() - t0 }))
       .catch(e => ({ agentId: agent.id, perspective, output: `[error: ${e.message}]`, status: 'error', durationMs: now() - t0 }));
   });
 
@@ -168,7 +173,18 @@ export async function initiateSwarm({ task, context = '', agentCount = 3, perspe
     ).run(randomUUID().slice(0, 12), swarmId, contrib.agentId, contrib.perspective, contrib.output?.slice(0, 8000), contrib.durationMs, now());
   }
 
-  const synthesis = await synthesizeContributions(task, contributions);
+  // Only answers are synthesized. Measured 2026-12-05: all three agents timed out and the synthesizer still wrote a
+  // confident "swarm" answer from nothing. A contribution stopped for approval is cancelled (a swarm cannot wait for a
+  // person); with no answer at all the swarm fails and says so.
+  for (const c of contributions) if (c.status === 'awaiting_approval' && c.runId) { try { cancelRun(c.runId, 'swarm contributions cannot wait for an approval'); } catch (_) {} }
+  const answered = contributions.filter(c => c.status === 'done' && String(c.output || '').trim() && !/^\[(no output|error|promise rejected)/.test(c.output));
+  if (!answered.length) {
+    const why = contributions.map(c => `${c.agentId}: ${c.status}`).join(', ');
+    db.prepare(`UPDATE swarm_sessions SET status = 'failed', contributions = ?, synthesis = ?, duration_ms = ? WHERE id = ?`)
+      .run(JSON.stringify(contributions.map(c => ({ agentId: c.agentId, perspective: c.perspective, status: c.status }))), null, now() - t0, swarmId);
+    return { swarmId, task, agentCount: agents.length, perspectives, contributions: contributions.map(c => ({ agent: c.agentId, perspective: c.perspective, status: c.status })), status: 'failed', synthesis: null, error: `no agent answered (${why}); nothing was synthesized` };
+  }
+  const synthesis = await synthesizeContributions(task, answered);
 
   for (const score of (synthesis.contributionScores || [])) {
     try {

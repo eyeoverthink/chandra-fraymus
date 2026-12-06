@@ -1029,7 +1029,11 @@ export async function runAgentAndWait(userId, agentId, message, threadId, timeou
     }
     await new Promise(r => setTimeout(r, 500));
   }
-  return { runId, threadId: tid, status: 'timeout' };
+  // The caller has stopped waiting: stop the run too. Left going it kept the model busy for nobody (a swarm's three timed-
+  // out agents, a goal the executor already requeued) — the same orphan as the 2026-12-05 delegation storm.
+  cancelRun(runId, `stopped: the caller waited ${Math.round(timeoutMs / 1000)} s`);
+  const partial = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
+  return { runId, threadId: tid, status: 'timeout', lastReply: partial?.content || '' };
 }
 
 // Approving executes the stored call. Before 2026-11-10 an approval only flipped the run back to
