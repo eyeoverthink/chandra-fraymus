@@ -19,6 +19,7 @@ const WIDGETS = [
   { id: 'forge', label: 'Forge + Synth', icon: '⚡', color: '#f59e0b', panel: 'forge' },
   { id: 'creation', label: 'Creation', icon: '✦', color: '#a78bfa', panel: 'creation' },
   { id: 'email', label: 'Email', icon: '✉', color: '#60a5fa', panel: 'email' },
+  { id: 'social', label: 'Social', icon: '◍', color: '#c084fc', panel: 'social' },
   { id: 'distribution', label: 'Distribution', icon: '⊕', color: '#3b82f6', panel: 'distribution' },
   { id: 'analytics', label: 'Analytics', icon: '◎', color: '#10b981', panel: 'analytics' },
   { id: 'nerve-center', label: 'Nerve Center', icon: '◈', color: '#ef4444', panel: 'nerve-center' },
@@ -154,6 +155,7 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
     fetch('/api/automations').then(r => r.json()).then(d => setData(p => ({ ...p, automations: d.automations || d || [] }))).catch(() => {});
     fetch('/api/debates?limit=1').then(r => r.json()).then(d => setData(p => ({ ...p, debateCount: d.total ?? (d.debates || []).length }))).catch(() => {});
     // waiting goal proposals (there is no /api/goals/proposals route: this 404'd on every refresh until 2026-12-05)
+    fetch('/api/social/status').then(r => r.json()).then(d => setData(p => ({ ...p, social: d }))).catch(() => {});
     fetch('/api/email/status').then(r => r.json()).then(d => setData(p => ({ ...p, email: d }))).catch(() => {});
     fetch('/api/goals?status=proposed&limit=100').then(r => r.json()).then(d => setData(p => ({ ...p, goalCount: (d.proposals || []).length }))).catch(() => {});
     fetch('/api/model-router/stats').then(r => r.json()).then(d => setData(p => ({ ...p, routingCount: d.totalRouted || 0 }))).catch(() => {});
@@ -220,6 +222,7 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
       case 'bus': return data.busStats ? `${data.busStats.topics || 0} topics` : '—';
       case 'health': return data.healthStats != null ? (data.healthStats.activeAlerts ? `${data.healthStats.activeAlerts} alerts` : 'All Clear') : '—';
       case 'forge': return data.forgeData ? `${data.forgeData.length} forged` : '—';
+      case 'social': return data.social ? (data.social.running ? `${data.social.sites.filter(s => s.loggedIn).length} logged in` : 'Window closed') : '—';
       case 'email': return data.email ? (data.email.ready ? data.email.address : 'Set up') : '—';
       case 'creation': return Array.isArray(data.streamingData) ? `${data.streamingData.length} artifacts` : 'Streaming + Mint';
       case 'distribution': return data.deployData ? `${data.deployData.length} endpoints` : 'Multi-channel';

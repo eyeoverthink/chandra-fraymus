@@ -27,6 +27,7 @@ import LeaderboardPanel from '../panels/LeaderboardPanel.jsx';
 import CollabPanel from '../panels/CollabPanel.jsx';
 import CreationStudio from '../panels/CreationStudio.jsx';
 import EmailPanel from '../panels/EmailPanel.jsx';
+import SocialPanel from '../panels/SocialPanel.jsx';
 import DistributionPanel from '../panels/DistributionPanel.jsx';
 import AnalyticsPanel from '../panels/AnalyticsPanel.jsx';
 import NerveCenterPanel from '../panels/NerveCenterPanel.jsx';
@@ -90,6 +91,7 @@ const PANELS = {
   collab: { component: CollabPanel, label: 'Agent Collaboration' },
   creation: { component: CreationStudio, label: 'Creation Studio' },
   email: { component: EmailPanel, label: 'Email' },
+  social: { component: SocialPanel, label: 'Social' },
   distribution: { component: DistributionPanel, label: 'Social Distribution' },
   analytics: { component: AnalyticsPanel, label: 'Analytics Feedback' },
   'nerve-center': { component: NerveCenterPanel, label: 'Intelligence Nerve Center' },
