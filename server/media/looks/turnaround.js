@@ -301,3 +301,31 @@ export async function readView(bytes, { model = VISION_MODEL, fetchImpl = fetch 
     return { seen: JSON.parse(String(raw).replace(/^```(json)?|```$/g, '').trim()), note: null };
   } catch (e) { return { seen: null, note: `no reading: ${String(e.message).slice(0, 160)}` }; }
 }
+
+// ── the setting of a still: did a repaint keep the shot's scene? ────────────────────────────────────────────────────
+// Measured 2026-12-05: a still repainted so the hiker faces the camera moved from a night city street to "a road outside
+// town at dusk"; colour statistics could not tell (0.75 against 0.74-0.81 for stills of the same scene). The vision model
+// sorts the setting into fixed categories and code compares them; night and dusk are one band (the model called two night
+// stills "dusk"), and a plaza is a city street.
+const SCENE_PROMPT = 'Look at this picture and answer only JSON: {"place": one of ["city street", "plaza", "road outside town", "countryside", "park", "indoors", "other"], "time": one of ["night", "dusk", "dawn", "day"], "city_lights": true or false (lit buildings, shop or office windows, or a city\'s street lights in view), "what": "at most 12 words describing the setting"}';
+export async function readScene(bytes, { model = VISION_MODEL, fetchImpl = fetch } = {}) {
+  const run = async () => {
+    const res = await fetchImpl(`${OLLAMA}/api/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(180_000),
+      body: JSON.stringify({ model, stream: false, format: 'json', think: false, options: { temperature: 0, num_ctx: 4096 }, messages: [{ role: 'user', content: SCENE_PROMPT, images: [Buffer.from(bytes).toString('base64')] }] }) });
+    if (!res.ok) throw new Error(`the vision model answered ${res.status}`);
+    return (await res.json()).message?.content || '';
+  };
+  try { return { scene: JSON.parse(String(await withOllama('goal', run, { label: 'cast:read-scene' })).replace(/^```(json)?|```$/g, '').trim()), note: null }; }
+  catch (e) { return { scene: null, note: `no reading: ${String(e.message).slice(0, 160)}` }; }
+}
+const placeBand = p => (p === 'plaza' ? 'city street' : String(p || 'other'));
+const timeBand = t => (t === 'day' ? 'day' : 'dark');
+/** Does `now` (a repainted still's reading) keep the setting of `was` (the still it replaces)? Pure. */
+export function sceneAgrees(now, was) {
+  if (!now || !was) return { ok: true, problems: [], note: 'no reading to compare' };
+  const problems = [];
+  if (placeBand(now.place) !== placeBand(was.place)) problems.push(`the setting moved from ${was.place} to ${now.place} (${now.what || ''})`);
+  if (!!now.city_lights !== !!was.city_lights) problems.push(now.city_lights ? 'city lights appeared that the shot did not have' : 'the city lights of the shot are gone');
+  if (timeBand(now.time) !== timeBand(was.time)) problems.push(`the time of day moved from ${was.time} to ${now.time}`);
+  return { ok: !problems.length, problems };
+}

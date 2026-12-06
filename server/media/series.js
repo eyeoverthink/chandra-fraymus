@@ -244,6 +244,15 @@ export async function matchFile(seriesId, file) {
   const m = mergeMeasures(await Promise.all(frames.map(measureBuffer)));
   return { series: s.id, file: basename(file), ...styleMatch(m, s.measured), palette: m.palette.map(c => c.hex) };
 }
+/**
+ * How alike two pictures (or clips) look: one measured against the other with the series scoring (palette, key,
+ * saturation, warmth), both ways, the lower kept. Used to tell a repainted still that kept its scene from one that drifted.
+ */
+export async function sceneMatch(pathA, pathB) {
+  const [a, b] = await Promise.all([pathA, pathB].map(async p => mergeMeasures(await Promise.all((await framesOf(p)).map(measureBuffer)))));
+  const ab = styleMatch(a, b), ba = styleMatch(b, a);
+  return ab.score <= ba.score ? ab : ba;
+}
 export async function matchPath(series, path) {
   const frames = await framesOf(path);
   const m = mergeMeasures(await Promise.all(frames.map(measureBuffer)));

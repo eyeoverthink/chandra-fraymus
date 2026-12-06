@@ -42,7 +42,7 @@ import { addSoundPass, BEDS } from '../sound-pass.js';
 import { planEdit, runEdit, describeSteps } from './edit-clip.js';
 import { faceReady, faceFeatures, faceVerdict, consistentSet, summarise, sampleFrames, refsOf, MIN_REFS, FACE_MATCH, FACE_DIFFERENT, MIN_FACE_PX } from './face-id.js';
 import { shotMessages, checkShots, withFraming, shotCount, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
-import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness, bleedGuard } from './turnaround.js';
+import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness, bleedGuard, readScene, sceneAgrees } from './turnaround.js';
 import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
 
 const sharp = createRequire(import.meta.url)('sharp');
@@ -1136,8 +1136,11 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     const faceFirst = C.find(x => x.kind === 'character');
     const needFaceMissing = [];
     const needFace = new Set(todo.filter(i => redoSet.has(i + 1) && saved?.filmed?.[i]?.face?.verdict === 'different' && faceFirst && refsOf(faceFirst).length >= MIN_REFS));
+    // the setting each face-repair still must keep: read from the still it replaces (the shot's own scene)
+    const keepScene = new Map();
+    for (const i of todo) if (needFace.has(i) && stills[i] && existsSync(join(MEDIA_DIR, stills[i]))) { const r = await readScene(readFileSync(join(MEDIA_DIR, stills[i]))); if (r.scene) keepScene.set(i, r.scene); }
     if (todo.length) {
-      const items = todo.map(i => { const pic = needFace.has(i) ? `medium shot of ${faceFirst.name} facing the camera, face clearly visible. ${plan.shots[i].picture}` : plan.shots[i].picture;
+      const items = todo.map(i => { const pic = needFace.has(i) ? `${plan.shots[i].picture}. ${faceFirst.name} faces the camera, her face clearly visible` : plan.shots[i].picture;
         const rp = recipePrompt('photoreal', withFraming(pic)); const sp = withSeries(rp.prompt + castPrompt(C, { weights: true }), [rp.negative, castNegative(C), needFace.has(i) ? 'back turned, seen from behind, face hidden, face only in a reflection, close-up of feet, boots only, legs only, cropped head' : ''].filter(Boolean).join(', '), S);
         return { prompt: sp.prompt, negative: sp.negative, width: sw, height: sh, steps: 28, seed: base + i + (redoSet.has(i + 1) ? 7919 * (1 + (saved?.redos || 0)) : 0), ...castLoraFields(C) }; });
       job.stage = `painting the storyboard (${todo.length} still${todo.length === 1 ? '' : 's'})`;
@@ -1150,7 +1153,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
         // with face references (looks.cast_faces) the face is checked too: a still with a clearly different face is
         // repainted like a wrong coat; a face too small to judge is noted, never acted on
         const refs = faceReady().ready ? refsOf(person) : [], faceOf = new Map();
-        const castProblems = async (file, mustShowFace = false) => {
+        const castProblems = async (file, mustShowFace = false, shot = -1) => {
           const { seen, note } = await readView(readFileSync(join(MEDIA_DIR, file)));
           const problems = seen ? judgeView(seen, person.description, { kind: 'character', role: 'head' }).problems.filter(pr => !/people in the panel/.test(pr)) : [note];
           if (refs.length >= MIN_REFS) {
@@ -1158,6 +1161,11 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
             faceOf.set(file, v);
             if (mustShowFace && v.verdict !== 'match' && v.verdict !== 'different') problems.push(`${person.name}'s face must be visible and recognisable in this still (${v.verdict.replace('_', ' ')}${v.score != null ? `, ${v.score}` : ''})`);
             if (v.verdict === 'different') problems.push(`a different face from ${person.name}'s (${v.score} against the reference close-ups)`);
+          }
+          if (keepScene.has(shot)) {
+            const { scene } = await readScene(readFileSync(join(MEDIA_DIR, file)));
+            const agree = sceneAgrees(scene, keepScene.get(shot));
+            if (!agree.ok) problems.push(...agree.problems);
           }
           return problems;
         };
@@ -1169,12 +1177,12 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
           // model failed to give is the checker's fault, not the picture's (it once tied a boots-only still with a good one)
           const FACE_RANK = { match: 0, uncertain: 1, too_small: 2, different: 4, no_face: 3, no_references: 3 };
           const rank = (file, problems) => (needFace.has(i) ? (FACE_RANK[faceOf.get(file)?.verdict] ?? 3) * 100 : 0) + problems.filter(pr => !/^no reading/.test(pr)).length;
-          let best = { file: stills[i], problems: await castProblems(stills[i], needFace.has(i)) }; best.rank = rank(best.file, best.problems);
+          let best = { file: stills[i], problems: await castProblems(stills[i], needFace.has(i), i) }; best.rank = rank(best.file, best.problems);
           for (let retry = 1; retry <= (needFace.has(i) ? 3 : 2) && best.rank > 0; retry++) {
             job.stage = `repainting shot ${i + 1} (${clip(best.problems[0], 60)})`;
             const [r] = await paint([{ ...items[k], seed: items[k].seed + 104729 * retry }], `storyboard shot ${i + 1}, try ${retry + 1}`, job);
             if (!r?.ok) break;
-            const problems = await castProblems(basename(r.path), needFace.has(i)), score = rank(basename(r.path), problems);
+            const problems = await castProblems(basename(r.path), needFace.has(i), i), score = rank(basename(r.path), problems);
             if (score < best.rank) best = { file: basename(r.path), problems, rank: score };
           }
           stills[i] = best.file; castChecks[i] = { shot: i + 1, ok: !best.problems.length, problems: best.problems, ...(faceOf.has(best.file) ? { face: faceOf.get(best.file) } : {}) };
