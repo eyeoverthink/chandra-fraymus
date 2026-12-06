@@ -381,6 +381,20 @@ db.exec(`CREATE TABLE IF NOT EXISTS series_cast (
 )`);
 for (const col of ['lora', 'faces']) if (!db.prepare(`PRAGMA table_info(series_cast)`).all().some(c => c.name === col)) db.exec(`ALTER TABLE series_cast ADD COLUMN ${col} TEXT`);
 const castView = r => r && { id: r.id, series: r.series_id, kind: r.kind, name: r.name, answers: parse(r.answers) || {}, description: r.description, picture: r.picture, views: parse(r.views) || [], sheet: r.sheet, voice: r.voice, realPerson: !!r.real_person, consent: parse(r.consent), lora: parse(r.lora), faces: parse(r.faces), createdAt: r.created_at, updatedAt: r.updated_at };
+/**
+ * A cast description is derived from its answers alone, so a fix to describeCast must reach entries made before it
+ * (the hiker kept "…worn down; none; wearing…" after "none" answers were dropped). Re-derived once when this loads.
+ */
+export function refreshCastDescriptions() {
+  let changed = 0;
+  for (const r of db.prepare(`SELECT id, kind, name, answers, description FROM series_cast`).all()) {
+    try {
+      const { description } = describeCast(r.kind, r.name, parse(r.answers) || {});
+      if (description && description !== r.description) { db.prepare(`UPDATE series_cast SET description = ?, updated_at = ? WHERE id = ?`).run(description, Date.now(), r.id); changed++; }
+    } catch (e) { console.error(`[series] cast ${r.id}: description not refreshed (${e.message})`); }
+  }
+  return changed;
+}
 export const getCast = id => castView(db.prepare(`SELECT * FROM series_cast WHERE id = ?`).get(String(id || '')));
 export const listCast = seriesId => db.prepare(`SELECT * FROM series_cast WHERE series_id = ? ORDER BY created_at`).all(String(seriesId)).map(castView);
 /**
@@ -432,3 +446,6 @@ export const castPrompt = (cast, { weights = false } = {}) => (cast.length ? ` C
 export const castNegative = cast => [...new Set((cast || []).flatMap(c => bleedGuard(c.description).negative))].join(', ');
 /** The picture an image-taking maker is given for a cast entry: its front view, else its source picture. */
 export const castReference = c => (c.views && c.views[0]) || c.picture || null;
+
+// derived descriptions follow the current rules (see refreshCastDescriptions)
+try { const n = refreshCastDescriptions(); if (n) console.log(`[series] refreshed ${n} cast description(s)`); } catch (e) { console.error(`[series] cast description refresh: ${e.message}`); }
