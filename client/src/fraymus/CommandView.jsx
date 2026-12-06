@@ -427,9 +427,9 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
         <div className="brain-strip" aria-label="What the agent can reach">
           <span className={brain.connected ? 'pill route-local' : 'pill'}>{brain.connected ? `Brain: ${brain.agentId}` : 'Brain not connected'}</span>
           <span><b>{brain.tools}</b> tools</span>
-          <span><b>{brain.hermesTools}</b> Hermes</span>
-          <span><b>{brain.agents ?? '—'}</b> agents</span>
-          <span><b>{brain.skills ?? '—'}</b> forged skills</span>
+          <span title="Hermes skills built into Chandra as tools (hermes.* and spore.read). Hermes's manifest lists 34 skills: 15 built here, 4 already existed, 6 covered by other tools, 8 not built (need a token, paid API or binary), 1 declined. Your Hermes agents' own skills are on their machines."><b>{brain.hermesTools}</b> Hermes tools</span>
+          <span title={`Every agent in the fleet: hand-written ones plus ${brain.forgedAgents ?? '?'} forged ones. ${brain.retiredAgents ?? 0} of them are retired from goal work (they scored poorly) but can still be asked directly. A person's forge request is never refused by the 30-agent cap.`}><b>{brain.agents ?? '—'}</b> agents{brain.forgedAgents != null ? ` (${brain.forgedAgents} forged)` : ''}</span>
+          <span title={(() => { const b = brain.skillsByStatus || {}; const all = Object.values(b).reduce((x, y) => x + y, 0); return `Skills the forge made from proved programs and that agents can call now. ${all} forged in all: ${Object.entries(b).map(([k, v]) => `${v} ${k}`).join(', ')}. Stored in the database; a restart does not change them.`; })()}><b>{brain.skills ?? '—'}</b> active skills{brain.skillsByStatus ? ` of ${Object.values(brain.skillsByStatus).reduce((x, y) => x + y, 0)}` : ''}</span>
           <span><b>{brain.gScore != null ? brain.gScore.toFixed(2) : '—'}</b> g-score</span>
           <span><b>{brain.agentRuns24h ?? '—'}</b> runs today</span>
           <button type="button" className={`waiting-toggle ${brain.pendingApprovals ? 'needs-you' : ''}`} onClick={() => setShowWaiting(v => !v)}

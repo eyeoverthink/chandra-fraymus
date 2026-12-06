@@ -1066,7 +1066,11 @@ export function createFleetTools({ workflowStore }) {
       }, ['goal']),
       execute: async ({ args }, ctx) => {
         const forgedBy = ctx?.agentId || 'unknown';
-        return forgeAgent(String(args.goal), { context: args.context ? String(args.context) : undefined, forgedBy });
+        // This tool always stops for a person's approval, so when it runs a person said yes. The 30-agent cap and the
+        // 7-day duplicate rule exist to stop the system's own loops (reflection, neurogenesis call forgeAgent directly
+        // and stay capped); they must not refuse a person — on 2026-12-06 Vaughn's "add a new agent or create a dream
+        // team" was refused with forge_cap_reached and never told.
+        return forgeAgent(String(args.goal), { context: args.context ? String(args.context) : undefined, forgedBy, force: true });
       },
     },
     {

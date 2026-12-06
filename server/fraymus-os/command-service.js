@@ -161,6 +161,10 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
       hermesTools: names.filter(name => name.startsWith('hermes.') || name === 'spore.read').length,
       agents: fleet?.listAgents ? fleet.listAgents('local').length : null,
       skills: count(`SELECT COUNT(*) c FROM forged_skills WHERE status = 'active'`),
+      // what the three small numbers count, for the strip's hover text (Vaughn read them as "resets on restart")
+      skillsByStatus: (() => { try { return Object.fromEntries(db.prepare(`SELECT status, COUNT(*) n FROM forged_skills GROUP BY status`).all().map(r => [r.status, r.n])); } catch { return {}; } })(),
+      forgedAgents: count(`SELECT COUNT(*) c FROM forged_agents`),
+      retiredAgents: count(`SELECT COUNT(*) c FROM agent_retirements WHERE restored_at IS NULL`),
       pendingApprovals: count(`SELECT COUNT(*) c FROM approvals WHERE status = 'pending'`),
       agentRuns24h: count(`SELECT COUNT(*) c FROM runs WHERE created_at > ?`, Date.now() - 86_400_000),
       // the approvals the counter counts, so "waiting on you" can say what is waiting and be answered from here

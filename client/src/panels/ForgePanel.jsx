@@ -33,7 +33,7 @@ export default function ForgePanel({ wsEvent }) {
     try {
       const res = await fetch('/api/fleet/forge', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ goal: goal.trim(), context: context.trim() || undefined }),
+        body: JSON.stringify({ goal: goal.trim(), context: context.trim() || undefined, force: true }), // a person's forge is never capped
       });
       const data = await res.json();
       if (data.cap) setCap(data.cap);
