@@ -2517,12 +2517,11 @@ export function createFleetTools({ workflowStore }) {
       name: 'workspace.generate_docs',
       group: 'fleet',
       risk: 'safe',
-      description: 'Generate sequenced README documentation from live system state. Queries DB for agents, workflows, runs, bus messages, intelligence stats, and produces markdown files + JSON snapshot. Specify outputDir or uses default data/workspace.',
+      description: 'Generate sequenced README documentation from live system state. Queries DB for agents, workflows, runs, bus messages, intelligence stats, and produces markdown files + JSON snapshot in data/workspace. outputDir may name a subfolder of data/workspace (e.g. "components"); any other path is refused.',
       parameters: object({ outputDir: string(500) }, []),
       execute: async ({ args }) => {
-        const { generateWorkspaceDocs } = await import('../workspace/doc-generator.js');
-        const outputDir = args.outputDir || './data/workspace';
-        return generateWorkspaceDocs(outputDir);
+        const { generateWorkspaceDocs, workspaceDocsDir } = await import('../workspace/doc-generator.js');
+        return generateWorkspaceDocs(workspaceDocsDir(args.outputDir));
       },
     },
 

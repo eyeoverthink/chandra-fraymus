@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, relative, isAbsolute } from 'node:path';
+import { DATA_DIR } from '../config.js';
 import { db } from '../db.js';
 import { listAgents } from '../fleet/runtime.js';
 
@@ -287,6 +288,23 @@ Emotional Feedback (10s), Metacognitive (30s), Resource Envelope (10s) run in pa
 
 **Fraynix — By Vaughn Scott**
 `;
+}
+
+/**
+ * The only folder these docs may be written to: <data>/workspace, or a subfolder of it named by a relative path.
+ * Any agent can call workspace.generate_docs, so a path that leaves that folder (absolute, a drive, "..") is refused
+ * — on 2026-12-05 an agent sent "system/components" and five files landed in the repo root.
+ */
+export function workspaceDocsDir(requested) {
+  const base = resolve(DATA_DIR, 'workspace');
+  const raw = String(requested ?? '').trim();
+  if (!raw || /^(\.\/)?data\/workspace\/?$/.test(raw.replaceAll(String.fromCharCode(92), '/'))) return base;
+  const refuse = () => Object.assign(new Error(`docs may only be written inside ${base} — give a subfolder name such as "components"`), { status: 400 });
+  if (isAbsolute(raw) || /^[A-Za-z]:/.test(raw)) throw refuse();
+  const dir = resolve(base, raw);
+  const rel = relative(base, dir);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw refuse();
+  return dir;
 }
 
 export function generateWorkspaceDocs(outputDir) {

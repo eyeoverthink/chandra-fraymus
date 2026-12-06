@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { generateWorkspaceDocs, collectSystemSnapshot } from './doc-generator.js';
+import { generateWorkspaceDocs, collectSystemSnapshot, workspaceDocsDir } from './doc-generator.js';
 
 const DATA_DIR = process.env.CHANDRA_DATA_DIR || './data';
 const DEFAULT_OUTPUT = join(DATA_DIR, 'workspace');
@@ -7,7 +7,8 @@ const DEFAULT_OUTPUT = join(DATA_DIR, 'workspace');
 export function installWorkspaceRoutes(app, { broadcast }) {
   app.post('/api/workspace/generate', async (req, res, next) => {
     try {
-      const outputDir = req.body?.outputDir || DEFAULT_OUTPUT;
+      let outputDir;
+      try { outputDir = workspaceDocsDir(req.body?.outputDir); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
       const result = generateWorkspaceDocs(outputDir);
       broadcast('event', { source: 'workspace', action: 'generated', files: result.filesGenerated });
       res.json(result);
