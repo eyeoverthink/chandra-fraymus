@@ -750,9 +750,29 @@ async function makeStill(id, plan, opts) {
   } else {
     setJob(id, { stage: 'generating', progress: 0.1 });
     const [w, h] = plan.format === '9:16' ? [768, 1344] : plan.format === '1:1' ? [1024, 1024] : [1344, 768];
-    const prompt = stillPrompt(plan);
-    const still = await renderStill({ prompt, negative: 'photo, photograph, blurry, gradient, watermark, text, letters, deformed', width: w, height: h, steps: 24, source: 'creation' });
-    srcPath = still.path; from = { source: 'sdxl', file: basename(still.path), prompt, seed: still.seed, seconds: still.seconds };
+    const prompt = stillPrompt(plan), negative = 'photo, photograph, blurry, gradient, watermark, text, letters, deformed';
+    // painted on fraymus-home's card when its worker is free, like the film backdrops; this PC's 8 GB card (shared
+    // with Ollama and VoiceStudio) only when no worker takes it — a still from the Creation Studio timed out here waiting
+    // for ComfyUI to start (2026-12-05)
+    const picked = await pickWorker('stills');
+    let workerNote = null;
+    if (picked.worker) {
+      try {
+        const seed = Math.floor(Math.random() * 2 ** 31);
+        const r = await runOnWorker(picked.worker, { id: `${id}-still`, kind: 'stills', spec: { items: [{ prompt, negative, width: w, height: h, steps: 24, seed }] }, purpose: `still for ${id}` },
+          { outDir: join(CREATIONS_DIR, id, 'from-worker'), onProgress: stage => setJob(id, { stage: `${picked.worker.name}: ${stage}` }), timeoutMs: 900_000 });
+        const d = r.receipt.detail?.items?.[0], o = d?.ok ? r.outputs.find(x => x.name === d.file) : null;
+        if (!o) throw new Error(d?.error || 'the worker returned no picture');
+        const name = mediaName('png');
+        copyFileSync(o.path, join(MEDIA_DIR, name));
+        noteMedia(name, 'generate', [prompt, { seed: d.seed, width: d.width, height: d.height, steps: d.steps, model: 'sdxl-base-1.0', paintedOn: picked.worker.name, job: id }], { source: 'creation' });
+        srcPath = join(MEDIA_DIR, name); from = { source: 'sdxl', file: name, prompt, seed: d.seed, seconds: d.seconds, paintedOn: picked.worker.name };
+      } catch (e) { workerNote = `${clip(e.message, 200)}; painted on this PC instead`; console.error('[creation] worker still:', e.message); }
+    } else if (workersConfigured()) workerNote = `no worker took it (${clip(picked.why, 200)}); painted on this PC`;
+    if (!srcPath) {
+      const still = await renderStill({ prompt, negative, width: w, height: h, steps: 24, source: 'creation' });
+      srcPath = still.path; from = { source: 'sdxl', file: basename(still.path), prompt, seed: still.seed, seconds: still.seconds, paintedOn: 'this PC', workerNote };
+    }
   }
   setJob(id, { stage: 'pixelating', progress: 0.9 });
   const px = await pixelateBuffer(readFileSync(srcPath), { style: plan.style, palette: plan.palette, format: plan.format });

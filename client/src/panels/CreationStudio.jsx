@@ -122,10 +122,17 @@ export default function CreationStudio() {
   const maker = MAKERS.find(m => m.id === makerId);
   const timer = useRef(null);
 
-  // what the system can make, read from the system
+  // what the system can make, read from the system; while the server is restarting the reads fail, so they are
+  // tried again every 4 s (up to a minute) instead of leaving the lists empty
+  const [loadNote, setLoadNote] = useState(null);
   useEffect(() => {
+    let tries = 0, stop = false, t = null;
     const get = u => fetch(u).then(r => r.ok ? r.json() : null).catch(() => null);
-    Promise.all([get('/api/studio/create'), get('/api/looks'), get('/api/episodes'), get('/api/make-chains'), get('/api/series')]).then(([make, looks, ep, ch, se]) => setChoices({
+    const load = () => Promise.all([get('/api/studio/create'), get('/api/looks'), get('/api/episodes'), get('/api/make-chains'), get('/api/series')]).then(([make, looks, ep, ch, se]) => {
+      if (stop) return;
+      if (!make || !looks) { tries++; setLoadNote(tries < 15 ? 'Waiting for Chandra to answer…' : 'Chandra is not answering: the lists below are empty until it does.'); if (tries < 15) t = setTimeout(load, 4000); return; }
+      setLoadNote(null);
+      setChoices({
       makeStyles: make?.wired?.styles || [],
       looks: (looks?.looks || []).map(l => ({ value: l.id, label: l.label })),
       recipes: (looks?.recipes || []).map(r => ({ value: r.id, label: r.label })),
@@ -135,8 +142,11 @@ export default function CreationStudio() {
       episodeLooks: ep?.looks || ['flat', 'stick'],
       chains: (ch?.chains || []).map(c => ({ value: c.id, label: c.name })),
       series: (se?.series || []).map(s => ({ value: s.id, label: s.name })),
-    }));
-    for (const k of ['image', 'video']) get(`/api/hermes/artifacts?kind=${k}&limit=60`).then(d => setShelf(p => ({ ...p, [k]: (d?.artifacts || []).map(i => ({ value: i.id, label: `${(i.title || i.id).slice(0, 60)} — ${i.id}` })) })));
+      });
+      for (const k of ['image', 'video']) get(`/api/hermes/artifacts?kind=${k}&limit=60`).then(d => setShelf(p => ({ ...p, [k]: (d?.artifacts || []).map(i => ({ value: i.id, label: `${(i.title || i.id).slice(0, 60)} — ${i.id}` })) })));
+    });
+    load();
+    return () => { stop = true; clearTimeout(t); };
   }, []);
 
   const form = forms[makerId] || Object.fromEntries(maker.fields.filter(f => f.value !== undefined).map(f => [f.key, f.value]));
@@ -194,6 +204,7 @@ export default function CreationStudio() {
     <div style={{ padding: 20, color: '#e0e0e8' }}>
       <h2 style={{ fontSize: 19, fontWeight: 700, color: '#a78bfa', margin: '0 0 4px' }}>Creation Studio</h2>
       <p style={{ fontSize: 12, color: '#777', margin: '0 0 14px' }}>Every maker Chandra has. Each runs as a job; what it makes lands on the shelf (Library) and is linked here when it is done.</p>
+      {loadNote && <p style={{ fontSize: 12, color: '#f59e0b', margin: '0 0 10px' }}>{loadNote}</p>}
 
       {GROUPS.map(g => (
         <div key={g} style={{ marginBottom: 8 }}>
