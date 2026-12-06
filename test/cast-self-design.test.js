@@ -90,7 +90,7 @@ test('ordinary words are not brands, outside clothing nothing is checked, a Nike
 test('a person name equal to the agent id passes; id-shaped names are refused', async () => {
   const d = good(); d.identity.name = 'Ariadne';
   assert.equal((await checkSelfDesign(d, { takenNames: [], isRealPerson: no, agentId: 'ariadne' })).ok, true);
-  for (const n of ['pattern-detector-v1', 'forge_keeper', 'helix-v2', 'data-serializer']) {
+  for (const n of ['pattern-detector-v1', 'forge_keeper', 'helix-v2', 'data-serializer', 'pattern-detector', 'bridge-comm-v1', 'bridge-comm']) {
     const e = good(); e.identity.name = n;
     assert.ok((await checkSelfDesign(e, { takenNames: [], isRealPerson: no })).problems.some(p => /agent id/.test(p)), n);
   }
@@ -119,4 +119,10 @@ test('malformed replies fail with a reason and never throw', async () => {
 test('parsed but invalid twice (not only thrown errors) returns the problems', async () => {
   const r = await draftSelf('ariadne', { facts, takenNames: new Set(['Mara Quinn']), isRealPerson: no, chat: async () => JSON.stringify(good()) });
   assert.equal(r.ok, false); assert.equal(r.attempts, 2); assert.ok(r.problems.some(p => /is taken/.test(p)));
+});
+test('hyphenated person names pass', async () => {
+  for (const n of ['Mary-Jane', 'Jean-Luc Moreau']) {
+    const d = good(); d.identity.name = n;
+    assert.equal((await checkSelfDesign(d, { takenNames: [], isRealPerson: no })).ok, true, n);
+  }
 });

@@ -77,7 +77,7 @@ export async function checkSelfDesign(draft, { takenNames = [], isRealPerson: re
   else {
     if (norm(takenNames.join('\n')) && takenNames.some(t => norm(t) === norm(name))) problems.push(`the name "${name}" is taken: choose another`);
     // id-shaped only: hand-written agents (ariadne, helix...) already have person names and may keep them
-    if (/_/.test(name) || /-v\d+$/i.test(name) || (name.includes('-') && !/\s/.test(name))) problems.push(`"${name}" looks like an agent id: a person's name, not an agent id`);
+    if (/_/.test(name) || /-v\d+$/i.test(name) || /^[a-z0-9]+(-[a-z0-9]+)+$/.test(name)) problems.push(`"${name}" looks like an agent id: a person's name, not an agent id`);
     let real = false;
     try { real = !!(await realCheck(name)); } catch (e) { console.error(`[cast-self-design] real-person check failed for "${name}": ${e.message}`); }
     if (real) problems.push(`"${name}" is a real person: invent a name that is nobody`);
