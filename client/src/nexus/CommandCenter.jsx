@@ -15,7 +15,7 @@ const WIDGETS = [
   { id: 'bus', label: 'Agent Bus', icon: '↔', color: '#22d3ee', panel: 'bus' },
   { id: 'outlier', label: 'Outlier Board', icon: '◎', color: '#eab308', panel: 'outlier' },
   { id: 'health', label: 'Health Monitor', icon: '♥', color: '#ef4444', panel: 'health' },
-  { id: 'media', label: 'Media Hub', icon: '▶', color: '#14b8a6', panel: 'media' },
+  { id: 'media', label: 'Media tools', icon: '▶', color: '#14b8a6', panel: 'media' },
   { id: 'forge', label: 'Forge + Synth', icon: '⚡', color: '#f59e0b', panel: 'forge' },
   { id: 'creation', label: 'Creation', icon: '✦', color: '#a78bfa', panel: 'creation' },
   { id: 'email', label: 'Email', icon: '✉', color: '#60a5fa', panel: 'email' },
@@ -214,7 +214,7 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
       case 'automations': return `${(data.automations || []).length} active`;
       case 'browser': return 'Headless + Ext';
       case 'outlier': return 'YouTube Research';
-      case 'media': return '5 engines';
+      case 'media': return 'Tools + machines';
       case 'nerve-center': return f?.intelligence?.mood?.mood || 'neutral';
       case 'observatory': return 'Intel Report';
       case 'debate': return data.debateCount != null ? `${data.debateCount} debate${data.debateCount === 1 ? '' : 's'}` : '—';
