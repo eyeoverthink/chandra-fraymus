@@ -67,20 +67,18 @@ function ProofBadge({ name, passed, score }) {
   );
 }
 
-function NodeHealth({ node, status }) {
-  const isUp = status === 'up' || status === 'healthy' || status === true;
+function NodeHealth({ node, status, detail }) {
+  // status: true = answered, false = did not answer, null = not checked yet (shown grey, never guessed)
+  const c = status === null || status === undefined ? '#6b7280' : status ? '#22c55e' : '#ef4444';
+  const word = status === null || status === undefined ? 'not checked' : (detail || (status ? 'up' : 'down')).toUpperCase();
   return (
     <div style={{
       display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px',
-      background: '#0a0a14', borderRadius: 6, border: `1px solid ${isUp ? '#1a4a2a' : '#4a2020'}`,
+      background: '#0a0a14', borderRadius: 6, border: `1px solid ${c}40`,
     }}>
-      <span style={{
-        width: 8, height: 8, borderRadius: '50%',
-        background: isUp ? '#22c55e' : '#ef4444',
-        boxShadow: isUp ? '0 0 6px #22c55e60' : 'none',
-      }} />
+      <span style={{ width: 8, height: 8, borderRadius: '50%', background: c, boxShadow: status ? `0 0 6px ${c}60` : 'none' }} />
       <span style={{ fontSize: 12, color: '#e0e0e8', flex: 1 }}>{node}</span>
-      <span style={{ fontSize: 10, color: isUp ? '#22c55e' : '#ef4444' }}>{isUp ? 'UP' : 'DOWN'}</span>
+      <span style={{ fontSize: 10, color: c }}>{word}</span>
     </div>
   );
 }
@@ -104,6 +102,14 @@ function SkillCard({ skill, status, category }) {
 export default function NerveCenterPanel({ wsEvent }) {
   const [tab, setTab] = useState('live');
   const [data, setData] = useState(null);
+  const [motorHealth, setMotorHealth] = useState(null);
+  const [motorChecking, setMotorChecking] = useState(false);
+  const checkMotor = async () => {
+    setMotorChecking(true);
+    try { const r = await fetch('/api/fraymus/motor/health'); const d = await r.json(); setMotorHealth(d.nodes || {}); }
+    catch (e) { setMotorHealth({}); }
+    finally { setMotorChecking(false); }
+  };
   const [loading, setLoading] = useState(true);
   const [consciousnessResult, setConsciousnessResult] = useState(null);
   const [provingConsciousness, setProvingConsciousness] = useState(false);
@@ -342,16 +348,15 @@ export default function NerveCenterPanel({ wsEvent }) {
                 <div style={{ background: '#111118', borderRadius: 10, padding: 16, border: `1px solid ${COLORS.motor}20` }}>
                   <h4 style={{ fontSize: 13, fontWeight: 600, color: COLORS.motor, marginBottom: 10 }}>⚙ Motor Dispatch</h4>
                   <div style={{ display: 'grid', gap: 6 }}>
-                    {(data.motor?.nodes || []).length > 0 ? (
-                      data.motor.nodes.map((n, i) => (
-                        <NodeHealth key={i} node={n.name || n.node || `Node ${i}`} status={n.status || n.healthy} />
-                      ))
-                    ) : (
-                      ['WINDOWS_GPU', 'VPS_HOSTINGER', 'GITHUB', 'BASE44_CLOUD'].map(n => (
-                        <NodeHealth key={n} node={n} status={false} />
-                      ))
-                    )}
+                    {/* node names come from the live feed (motor.status.nodes); their state is only shown once checked —
+                        the panel used to read motor.nodes (always empty) and mark a hard-coded list DOWN */}
+                    {(data.motor?.status?.nodes || []).map(n => (
+                      <NodeHealth key={n} node={n} status={motorHealth ? ['online', 'available'].includes(motorHealth[n]?.status) : null} detail={motorHealth?.[n]?.status} />
+                    ))}
                   </div>
+                  <button onClick={checkMotor} disabled={motorChecking} style={{ marginTop: 8, background: 'transparent', border: '1px solid #333', borderRadius: 6, color: '#bbb', fontSize: 12, padding: '4px 10px', cursor: 'pointer' }}>
+                    {motorChecking ? 'Checking…' : motorHealth ? 'Check nodes again' : 'Check nodes'}
+                  </button>
                   <div style={{ fontSize: 11, color: '#888', marginTop: 8 }}>
                     Total dispatches: {data.motor?.dispatchCount || 0}
                   </div>

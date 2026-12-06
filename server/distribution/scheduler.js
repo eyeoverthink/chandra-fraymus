@@ -67,7 +67,7 @@ export function listDistributionRuns(limit = 100) {
 
 export function getDistributionStats() {
   const total = db.prepare('SELECT COUNT(*) as c FROM distribution_runs').get()?.c || 0;
-  const byPlatform = db.prepare('SELECT platform, COUNT(*) as c, SUM(CASE WHEN status = "published" THEN 1 ELSE 0 END) as published FROM distribution_runs GROUP BY platform').all();
+  const byPlatform = db.prepare("SELECT platform, COUNT(*) as c, SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) as published FROM distribution_runs GROUP BY platform").all();
   const byStatus = db.prepare('SELECT status, COUNT(*) as c FROM distribution_runs GROUP BY status').all();
   const scheduled = db.prepare("SELECT COUNT(*) as c FROM content_calendar WHERE status = 'scheduled'").get()?.c || 0;
   return { total, byPlatform, byStatus, scheduled };

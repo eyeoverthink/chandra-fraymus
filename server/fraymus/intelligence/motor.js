@@ -1,5 +1,5 @@
 // Sovereign Motor Dispatcher — cross-node task routing with live connections
-import { execSync } from 'node:child_process';
+import { execSync, execFile } from 'node:child_process';
 import { COMPUTE_NODES } from '../core/constants.js';
 import { chatOllama } from '../../commerce/shared.js';
 import { selectModel, logRouting } from '../../intelligence/model-router.js';
@@ -176,6 +176,7 @@ export class MotorDispatcher {
   }
 
   async nodeHealth() {
+    const runQuiet = (cmd, args, timeout) => new Promise((resolve, reject) => execFile(cmd, args, { timeout, encoding: 'utf8', windowsHide: true }, (e, stdout) => e ? reject(e) : resolve(stdout)));
     const results = {};
     for (const [name, meta] of Object.entries(COMPUTE_NODES)) {
       try {
@@ -187,14 +188,11 @@ export class MotorDispatcher {
         } else if (name === 'VPS_HOSTINGER') {
           const host = process.env.VPS_HOST || 'srv1944678.hstgr.cloud';
           const user = process.env.VPS_USER || 'root';
-          const out = execSync(`ssh -o ConnectTimeout=5 ${user}@${host} echo ok`, {
-            timeout: 10_000, encoding: 'utf8',
-          });
+          // asynchronous: the synchronous ssh froze the whole server for up to 10 s on every check (2026-12-05)
+          const out = await runQuiet('ssh', ['-o', 'ConnectTimeout=5', '-o', 'BatchMode=yes', `${user}@${host}`, 'echo', 'ok'], 10_000);
           results[name] = { status: out.trim() === 'ok' ? 'online' : 'degraded', ...meta };
         } else if (name === 'GITHUB') {
-          const out = execSync('git rev-parse --is-inside-work-tree 2>&1', {
-            timeout: 5_000, encoding: 'utf8',
-          });
+          const out = await runQuiet('git', ['rev-parse', '--is-inside-work-tree'], 5_000);
           results[name] = { status: out.trim() === 'true' ? 'online' : 'offline', ...meta };
         } else {
           results[name] = { status: 'available', ...meta };

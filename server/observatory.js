@@ -11,30 +11,23 @@ export default function observatoryRouter(req, res) {
   const days = Math.min(30, Math.max(1, parseInt(req.query.days) || 7));
   const since = now() - days * DAY;
 
+  // These three read the live tables (2026-12-05). They used to read namespaces of vertiso_memories that nothing
+  // writes, by a "timestamp" column that table does not have — the error was swallowed and the panel showed 0.
+  // consciousness_audits.created_at is TEXT (UTC datetime), so it is compared as text, not as epoch ms.
   const heartTimeline = safe(() =>
     db.prepare(
-      `SELECT importance as intensity, timestamp as ts, metadata FROM vertiso_memories WHERE namespace = 'heart' AND timestamp > ? ORDER BY timestamp ASC LIMIT 200`
-    ).all(since).map(r => {
-      let meta = {};
-      try { meta = JSON.parse(r.metadata || '{}'); } catch {}
-      return { ts: r.ts, intensity: r.intensity, primary: meta.primary || 'neutral' };
-    })
+      `SELECT intensity, created_at as ts, primary_emotion as "primary" FROM emotional_feedback_events WHERE created_at > ? ORDER BY created_at ASC LIMIT 200`
+    ).all(since).map(r => ({ ts: r.ts, intensity: r.intensity, primary: r.primary || 'neutral' }))
   );
 
   const dreamCount = safe(() =>
-    db.prepare(
-      `SELECT COUNT(*) as c FROM vertiso_memories WHERE namespace = 'dreams' AND timestamp > ?`
-    ).get(since)?.c || 0, 0
+    db.prepare(`SELECT COUNT(*) as c FROM agent_memories WHERE category = 'dream' AND created_at > ?`).get(since)?.c || 0, 0
   );
 
   const consciousnessProofs = safe(() =>
     db.prepare(
-      `SELECT importance, timestamp as ts, metadata FROM vertiso_memories WHERE namespace = 'consciousness' AND timestamp > ? ORDER BY timestamp DESC LIMIT 50`
-    ).all(since).map(r => {
-      let meta = {};
-      try { meta = JSON.parse(r.metadata || '{}'); } catch {}
-      return { ts: r.ts, passed: meta.allPassed ?? (r.importance > 0.5), proofCount: meta.proofs?.length || 0 };
-    })
+      `SELECT proofs_passed, proofs_total, verdict, created_at FROM consciousness_audits WHERE created_at > datetime(? / 1000, 'unixepoch') ORDER BY id DESC LIMIT 50`
+    ).all(since).map(r => ({ ts: Date.parse(String(r.created_at).replace(' ', 'T') + 'Z'), passed: r.proofs_total > 0 && r.proofs_passed === r.proofs_total, proofCount: r.proofs_total, proofsPassed: r.proofs_passed, verdict: r.verdict }))
   );
 
   const chainRuns = safe(() =>

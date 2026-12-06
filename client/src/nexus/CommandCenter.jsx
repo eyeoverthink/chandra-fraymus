@@ -152,7 +152,8 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
     fetch('/api/vertiso/stats').then(r => r.json()).then(d => setData(p => ({ ...p, memory: d }))).catch(() => {});
     fetch('/api/automations').then(r => r.json()).then(d => setData(p => ({ ...p, automations: d.automations || d || [] }))).catch(() => {});
     fetch('/api/debates?limit=1').then(r => r.json()).then(d => setData(p => ({ ...p, debateCount: d.total ?? (d.debates || []).length }))).catch(() => {});
-    fetch('/api/goals/proposals?limit=1').then(r => r.json()).then(d => setData(p => ({ ...p, goalCount: d.total ?? (d.proposals || []).length }))).catch(() => {});
+    // waiting goal proposals (there is no /api/goals/proposals route: this 404'd on every refresh until 2026-12-05)
+    fetch('/api/goals?status=proposed&limit=100').then(r => r.json()).then(d => setData(p => ({ ...p, goalCount: (d.proposals || []).length }))).catch(() => {});
     fetch('/api/model-router/stats').then(r => r.json()).then(d => setData(p => ({ ...p, routingCount: d.totalRouted || 0 }))).catch(() => {});
     fetch('/api/fleet/bus/stats').then(r => r.json()).then(d => setData(p => ({ ...p, busStats: d }))).catch(() => {});
     fetch('/api/health/stats').then(r => r.json()).then(d => setData(p => ({ ...p, healthStats: d }))).catch(() => {});
@@ -211,7 +212,7 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
       case 'nerve-center': return f?.intelligence?.mood?.mood || 'neutral';
       case 'observatory': return 'Intel Report';
       case 'debate': return data.debateCount != null ? `${data.debateCount} debate${data.debateCount === 1 ? '' : 's'}` : '—';
-      case 'goals': return data.goalCount != null ? `${data.goalCount} proposals` : '—';
+      case 'goals': return data.goalCount != null ? `${data.goalCount}${data.goalCount >= 100 ? '+' : ''} waiting` : '—';
       case 'model-router': return data.routingCount != null ? `${data.routingCount} routed` : '—';
       case 'deploy': return data.deployData ? `${data.deployData.length} deployed` : '—';
       case 'bus': return data.busStats ? `${data.busStats.topics || 0} topics` : '—';
