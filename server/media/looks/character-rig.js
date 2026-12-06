@@ -224,7 +224,7 @@ export function smoothWeights(skin, indices, { passes = 16, bones = DEFORM.lengt
 // ── animation ─────────────────────────────────────────────────────────────────────────────────────────────────────
 const quat = (ax, ay, az, deg) => { const r = (deg * Math.PI) / 360, l = Math.hypot(ax, ay, az) || 1, s = Math.sin(r); return [(ax / l) * s, (ay / l) * s, (az / l) * s, Math.cos(r)]; };
 /** Pure: key frames {name: {times, rotations: {bone: [[x,y,z,w]…]}, hipsY: [dy…]}} for walk, wave and idle. */
-export function animations(skeleton, { frames = 24 } = {}) {
+export function animations(skeleton, { frames = 24, wave = 'right' } = {}) {
   const H = skeleton.height, out = {};
   const times = Array.from({ length: frames + 1 }, (_, i) => +(i / frames).toFixed(4));
   const make = (seconds, fn) => { const r = {}, hy = []; times.forEach((t, i) => { const pose = fn(t * 2 * Math.PI); for (const [b, q] of Object.entries(pose.rot)) (r[b] = r[b] || []).push(q); hy.push(pose.hipsY || 0); }); return { times: times.map(t => t * seconds), rotations: r, hipsY: hy }; };
@@ -235,7 +235,9 @@ export function animations(skeleton, { frames = 24 } = {}) {
       leftUpperArm: quat(1, 0, 0, 18 * Math.sin(a)), rightUpperArm: quat(1, 0, 0, -18 * Math.sin(a)),
       spine: quat(0, 1, 0, 4 * Math.sin(a)), head: quat(0, 1, 0, -3 * Math.sin(a)) } }));
   // wave: the right arm raised out to the side, the forearm swinging
-  out.wave = make(1.2, a => ({ rot: { rightUpperArm: quat(0, 0, 1, -130), rightLowerArm: quat(0, 0, 1, -25 + 22 * Math.sin(a * 2)), head: quat(0, 0, 1, 5 * Math.sin(a)) } }));
+  // (wave: 'left' mirrors it: the character's left is +x, so the raise turns the other way about z)
+  const sd = wave === 'left' ? -1 : 1, side = wave === 'left' ? 'left' : 'right';
+  out.wave = make(1.2, a => ({ rot: { [side + 'UpperArm']: quat(0, 0, 1, -130 * sd), [side + 'LowerArm']: quat(0, 0, 1, (-25 + 22 * Math.sin(a * 2)) * sd), head: quat(0, 0, 1, 5 * Math.sin(a)) } }));
   // idle: breathing and a slow look around
   out.idle = make(3.0, a => ({ hipsY: Math.sin(a) * H * 0.004, rot: { chest: quat(1, 0, 0, 2 * Math.sin(a)), head: quat(0, 1, 0, 8 * Math.sin(a)), leftUpperArm: quat(0, 0, 1, 3 * Math.sin(a)), rightUpperArm: quat(0, 0, 1, -3 * Math.sin(a)) } }));
   return out;

@@ -1327,6 +1327,8 @@ async function ownRigWork(job, modelPath, outDir, source) {
  * motion, so for a two-legged figure our walk / wave / idle are retargeted onto its skeleton (bones matched by
  * structure, not position) and every clip is measured with the same stretch measure as our own rig. The original is kept.
  */
+/** A wave whose worst-frame p99.5 stretch is above this tears the body (the fox: 13.2; clean waves measured 3.0–3.6). */
+export const WAVE_TEAR = 6;
 export function startUnirig({ file, clips = true, source = 'api' }) {
   const modelPath = shelfFile(file);
   if (!/.glb$/i.test(modelPath)) throw Object.assign(new Error('give a 3-D model (.glb) from the shelf'), { status: 400 });
@@ -1374,6 +1376,23 @@ async function unirigWork(job, modelPath, outDir, worker, { clips = true, source
       glb = weights === 'surface' ? geo : theirs;
       measured = weights === 'surface' ? mGeo : mTheirs;
       retarget.compared = { unirig: mTheirs, surface: mGeo, kept: weights };
+      // a wave that tears the body (hands joined to the hips, as the fox's are) is tried with the other arm; if that
+      // tears too, the wave is left out and the result says why — a broken clip is worse than none
+      if (measured.wave && measured.wave.p995 > WAVE_TEAR) {
+        job.stage = 'the wave tears the mesh: trying the other arm';
+        const base = weights === 'surface' ? replaceSkinWeights(readFileSync(made.path), Uint16Array.from(g.joints), g.weights) : readFileSync(made.path);
+        const left = retargetClips(json, ibm, animations({ height: shape.height }, { wave: 'left' }));
+        const lGlb = addAnimations(base, left.animations), mLeft = judge(lGlb);
+        retarget.wave = { right: measured.wave.p995, left: mLeft.wave?.p995 ?? null };
+        if (mLeft.wave && mLeft.wave.p995 <= WAVE_TEAR && mLeft.wave.p995 < measured.wave.p995) {
+          glb = lGlb; measured = mLeft; retarget.wave.kept = 'left';
+        } else {
+          const noWave = { ...our }; delete noWave.wave;
+          glb = addAnimations(base, retargetClips(json, ibm, noWave).animations); measured = judge(glb);
+          retarget.wave.kept = null;
+          retarget.notes.push(`no wave: raising either arm tears the body (stretch ${retarget.wave.right} right, ${retarget.wave.left} left; above ${WAVE_TEAR}) — the hands are probably joined to the body`);
+        }
+      }
     } catch (e) { retarget = { mapped: [], notes: [`no clips: ${e.message}`] }; }
   }
   const name = `${Date.now()}-${randomUUID().slice(0, 8)}.glb`;

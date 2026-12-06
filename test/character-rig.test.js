@@ -116,3 +116,13 @@ test('which rigger: UniRig whenever a worker is free, our own otherwise; "unirig
   const insist = chooseRigEngine({ engine: 'unirig', worker: null, why: 'home: busy' });
   assert.equal(insist.engine, null); assert.match(insist.why, /home: busy/);
 });
+
+test('wave: "left" raises the left hand (+x) above the head and leaves the right arm down; the default stays the right', () => {
+  const m = figure(), sk = findSkeleton(m.positions);
+  const up = (side, opt) => { const C = animations(sk, opt).wave, i = 6; const pose = poseJoints(sk, Object.fromEntries(Object.entries(C.rotations).map(([b, q]) => [b, q[i]])), C.hipsY[i]); return pose[side + 'Hand'].pos; };
+  const head = sk.joints.head[1];
+  assert.ok(up('left', { wave: 'left' })[1] > head, 'left hand above the head');
+  assert.ok(up('right', { wave: 'left' })[1] < sk.joints.chest[1], 'right hand stays down');
+  assert.ok(up('right', {})[1] > head, 'default: right hand up');
+  assert.ok(up('left', {})[1] < sk.joints.chest[1], 'default: left hand down');
+});
