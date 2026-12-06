@@ -84,6 +84,7 @@ const DEFAULT_MAKERS = {
   now: () => Date.now(),
   constrained: () => isResourceConstrained(),
   sleep: ms => new Promise(r => setTimeout(r, ms)),
+  likenessElsewhere: () => process.env.CAST_LIKENESS === 'colab',
   pressureWaitMs: 10 * 60_000,
   pressureCheckMs: 30_000,
 };
@@ -401,6 +402,12 @@ export async function buildPerson(entityId, { makers = {}, by = 'api' } = {}) {
           return { status: 'waiting_voice', step: 'voice' };
         }
         const S = STEPS[step];
+        // likeness trained elsewhere (Vaughn, 2026-12-06: Colab batches, `CAST_LIKENESS=colab`): the person waits for an
+        // imported LoRA (POST /api/cast/colab/import) and the builder takes the next person's pictures meanwhile
+        if (step === 'likeness' && !S.done(c) && m.likenessElsewhere()) {
+          logEntity(entityId, { component: 'look', action: 'waiting_likeness', detail: { where: 'colab' } });
+          return { status: 'waiting_likeness', step };
+        }
         if (!S.done(c)) {
           if (CARD_STEPS.has(step) && !(await pressureClears(m))) throw new Error('resource pressure');
           const { patch } = await S.run(e, c, m);
@@ -459,6 +466,11 @@ async function rolePicks(people, embed) {
   return picks;
 }
 
+/** True when the person's last build stopped to wait for a likeness trained elsewhere (and nothing started since). */
+export function waitingLikeness(id) {
+  return db.prepare(`SELECT action FROM entity_log WHERE entity_id = ? AND action IN ('build_started', 'waiting_likeness') ORDER BY id DESC LIMIT 1`).get(id)?.action === 'waiting_likeness';
+}
+
 export function latestBuildOutcome(id) {
   const r = db.prepare(`SELECT action, detail, at FROM entity_log WHERE entity_id = ? AND action IN ('build_started', 'build_failed') ORDER BY id DESC LIMIT 1`).get(id);
   if (!r || r.action !== 'build_failed') return null;
@@ -477,6 +489,8 @@ export async function nextToBuild({ list = listEntities, facts = agentFacts, emb
   const free = p => {
     const v = p.components?.voice;
     if (p.status === 'building' && Array.isArray(v?.candidates) && !v.profileId) return false;
+    // waiting for a likeness from a Colab batch: nothing to do until it is imported
+    if (p.status === 'building' && p.components?.look?.views && !p.components?.look?.likeness && waitingLikeness(p.id)) return false;
     const f = latestBuildOutcome(p.id);
     if (f && (f.retry === false || now - f.at < RETRY_AFTER_MS)) return false;
     return true;

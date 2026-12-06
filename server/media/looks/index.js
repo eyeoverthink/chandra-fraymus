@@ -1667,7 +1667,7 @@ export function startEditClip({ file, edit, source = 'api' }) {
 
 // ── character LoRA: trained on a cast entry's checked views, then measured against its description alone ──
 const LORA_SCENES = ['sitting at a cafe table by a window, daytime', 'walking along a city pavement, overcast afternoon', 'standing in a kitchen, warm evening light'];
-const tokenFor = c => `${String(c.name).toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 12) || 'cast'}_${randomUUID().replace(/-/g, '').slice(0, 4)}`;
+export const tokenFor = c => `${String(c.name).toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 12) || 'cast'}_${randomUUID().replace(/-/g, '').slice(0, 4)}`;
 /** Training captions: the trigger word, the class, and what changes between views (facing, framing) — never the outfit,
  *  so the LoRA ties the outfit and face to the trigger word. */
 export function loraCaption(token, c, view) {

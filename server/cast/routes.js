@@ -9,6 +9,7 @@ import { duplicateGroups, applyMerge, undoMerge } from './merge.js';
 import { designCandidates, chooseVoice } from './voice.js';
 import { restartBuild, castBuilderInfo, latestBuildOutcome } from './build.js';
 import { placeCharacter } from '../media/figures.js';
+import { COLAB_DIR, exportBatch, importBatch, listBatches, waitingForLikeness } from './colab.js';
 import { runAgentAndWait, cancelRun, listAgents } from '../fleet/runtime.js';
 
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => { if (e.status) res.status(e.status).json({ error: e.message }); else next(e); });
@@ -27,6 +28,19 @@ export function installCastRoutes(app, deps = {}) {
   app.get('/api/cast', route(async (req, res) => res.json({ entities: listEntities({ status: req.query.status ? String(req.query.status) : undefined, kind: req.query.kind ? String(req.query.kind) : undefined }).map(withProblems).map(withoutFilePaths).map(withBuild) })));
   app.get('/api/cast/merges', route(async (_req, res) => res.json({ groups: await duplicateGroups(deps.embed ? { embed: deps.embed, agents: deps.agents } : {}) })));
   app.get('/api/cast/builder', route(async (_req, res) => res.json(await (deps.builderInfo || castBuilderInfo)())));
+  // likeness training in Colab batches (server/cast/colab.js)
+  app.get('/api/cast/colab', route(async (_req, res) => res.json({ on: process.env.CAST_LIKENESS === 'colab', folder: COLAB_DIR,
+    waiting: waitingForLikeness().map(p => ({ id: p.id, name: p.name })), batches: listBatches() })));
+  app.post('/api/cast/colab/export', route(async (req, res) => res.json(await exportBatch({ max: req.body?.max }))));
+  app.post('/api/cast/colab/import', route(async (req, res) => {
+    // only a batch folder inside the Colab folder: no other path on this machine is read
+    const name = String(req.body?.batch || '');
+    if (!/^cast-lora-[\w-]{1,60}$/.test(name)) throw fail(400, 'give batch: the name of a results folder in the Colab folder');
+    const dir = join(COLAB_DIR, name, 'results');
+    if (!existsSync(dir)) throw fail(404, `no ${name}/results folder in ${COLAB_DIR}: unzip the downloaded results there`);
+    importBatch(dir).then(r => console.log(`[cast-colab] ${name}: ${r.imported.length} imported, ${r.refused.length} refused`), e => console.error(`[cast-colab] import ${name}: ${e.message}`));
+    res.status(202).json({ started: true, batch: name, from: dir });
+  }));
   app.post('/api/cast/merges/apply', route(async (req, res) => {
     const groups = req.body?.groups;
     if (!Array.isArray(groups) || !groups.length) throw fail(400, 'groups must be a non-empty list');
