@@ -475,6 +475,7 @@ export function castIdFor(idOrPerson) {
   if (!id.startsWith('person--')) return id;
   const e = getCastPerson(id);
   if (!e) throw Object.assign(new Error(`no person "${id}"`), { status: 404 });
+  // any person status with a look is accepted for films on purpose: a film needs the look, not a finished person
   const cast = e.components?.look?.cast;
   if (!cast) throw Object.assign(new Error(`${e.name} has no look yet (status ${e.status})`), { status: 409 });
   return cast;

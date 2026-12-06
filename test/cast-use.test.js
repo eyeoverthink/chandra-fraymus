@@ -68,3 +68,43 @@ test('youtube.channels_report answers with a list', async () => {
   const r = await createChannelReportTools()[0].execute({ args: {} });
   assert.ok(Array.isArray(r.channels));
 });
+
+test('cast.ask is a fan-out tool: a fan-out run cannot ask another person', async () => {
+  const { FANOUT_TOOLS } = await import('../server/fleet/runtime.js');
+  assert.ok(FANOUT_TOOLS.has('cast.ask'));
+});
+
+test('a person with no look is a 409 naming the status', () => {
+  const p = createEntity({ name: 'Nolook Person' });
+  assert.throws(() => requireCast([p.id]), e => e.status === 409 && /status proposed/.test(e.message));
+});
+
+test('cast.place picks the rigged model, else the clean one, name defaults, 409 without a body', async () => {
+  const seen = [];
+  const tools = createCastTools({ place: a => { seen.push(a); return { figure: 'x', site: 's' }; } });
+  const place = tools.find(t => t.name === 'cast.place');
+  // the tool passes the person through; the real placeCharacter resolves the model, so check it with a stand-in site
+  const { mkdirSync, writeFileSync, copyFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { SITES_DIR } = await import('../server/media/page-builder.js');
+  mkdirSync(join(SITES_DIR, 'castuse'), { recursive: true });
+  writeFileSync(join(SITES_DIR, 'castuse', 'index.html'), '<html>ChandraCity.mount</html>');
+  const mk = (name, body) => { const p = createEntity({ name }); setComponent(p.id, 'body', body); setStatus(p.id, 'ready'); return p; };
+  const none = mk('Body None', {});
+  assert.throws(() => placeCharacter({ site: '/sites/castuse', person: none.id }), e => e.status === 409 && /no body model/.test(e.message));
+  const tried = [];
+  for (const [name, body, want] of [['Body Rig', { rig: { rigged: 'rig.glb' }, model_prep: { clean: 'clean.glb' } }, 'rig.glb'], ['Body Clean', { model_prep: { clean: 'clean.glb' } }, 'clean.glb']]) {
+    const p = mk(name, body);
+    try { placeCharacter({ site: '/sites/castuse', person: p.id }); } catch (e) { tried.push([want, e.message]); }
+  }
+  // the shelf has neither file, so shelfFile names the file it tried: that is the chosen model
+  assert.match(tried[0][1], /rig\.glb/); assert.match(tried[1][1], /clean\.glb/);
+  const r = await place.execute({ args: { person: 'person--x', site: '/sites/castuse' } });
+  assert.equal(seen[0].person, 'person--x'); assert.equal(r.placed, 'x');
+});
+
+test('youtube.channels_report returns a watched channel', async () => {
+  db.prepare(`INSERT OR REPLACE INTO youtube_channels (id, handle, title, url, subscribers, added_at, active) VALUES ('UCtest', '@t', 'Test Chan', 'u', 10, 1, 1)`).run();
+  const r = await createChannelReportTools()[0].execute({ args: {} });
+  assert.equal(r.channels.find(c => c.id === 'UCtest')?.title, 'Test Chan');
+});

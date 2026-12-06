@@ -41,7 +41,7 @@ const delegationsByRoot = new Map();       // top-level runId → { count, tasks
 // A run that is one voice of a fan-out (a swarm, cipher, arena or strategy agent) answers its part; it may not start
 // another fan-out. Measured 2026-12-05: all three agents of a swarm called swarm_initiate on the same task (3 × 3),
 // stopped only by the swarm's timeout.
-export const FANOUT_TOOLS = new Set(['swarm_initiate', 'cipher_run', 'cipher_nest', 'arena_challenge', 'strategy_execute', 'chain.run', 'chain_run', 'delegate_to_agent']);
+export const FANOUT_TOOLS = new Set(['swarm_initiate', 'cipher_run', 'cipher_nest', 'arena_challenge', 'strategy_execute', 'chain.run', 'chain_run', 'delegate_to_agent', 'cast.ask']);
 const fanoutRuns = new Set();
 export const isFanoutRun = runId => fanoutRuns.has(runId);
 const now = () => Date.now();
