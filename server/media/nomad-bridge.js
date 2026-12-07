@@ -66,10 +66,11 @@ export function bridgeToken(file) {
 }
 
 /** Is this request a user chat worth grounding? NOMAD's own housekeeping (titles) is non-streaming with a `format`. */
-export function shouldGround(path, body) {
+export function shouldGround(path, body, headers = {}) {
   if (!body || !Array.isArray(body.messages)) return false;
   if (path !== '/api/chat' && path !== '/v1/chat/completions') return false;
-  if (body.stream !== true || body.format || body.response_format || (Array.isArray(body.tools) && body.tools.length)) return false;
+  const forceGround = String(headers?.['x-fraymus-ground'] || '').trim() === '1';
+  if (!forceGround && (body.stream !== true || body.format || body.response_format || (Array.isArray(body.tools) && body.tools.length))) return false;
   const last = [...body.messages].reverse().find(m => m.role === 'user');
   return !!last && typeof last.content === 'string' && last.content.trim().length >= 8;
 }
@@ -105,7 +106,7 @@ export function createBridgeHandler({ token, upstream, library, fetchImpl = fetc
     let body = Buffer.concat(chunks), grounding = 'passthrough';
     if (req.method === 'POST' && body.length) {
       let json = null; try { json = JSON.parse(body.toString('utf8')); } catch { /* not JSON: pass through */ }
-      if (json && shouldGround(path, json)) {
+      if (json && shouldGround(path, json, req.headers)) {
         stats.chats++;
         const last = [...json.messages].reverse().find(x => x.role === 'user').content;
         try {

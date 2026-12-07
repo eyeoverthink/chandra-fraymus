@@ -303,6 +303,10 @@ export function buildFraymusOsMcpConfig({
       'scene_list_all',
       'scene_load_editable',
       'wasm_transmute_verify',
+      'mender_world_oracle',
+      'nomad_offline_search',
+      'epistemic_ground_claim',
+      'proof_export_sva_er1',
     ],
   };
 }
