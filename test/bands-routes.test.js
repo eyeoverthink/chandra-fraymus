@@ -69,3 +69,16 @@ test('agents form bands through the tool, within their own daily limit', async (
   const list = await tools['band.list'].execute({ args: {} }, {});
   assert.ok(list.bands.length >= 3);
 });
+
+test('band.list takes a comma list of statuses, ignores unknown words, and band.record "all" reads every band (live agent run, 2026-12-06)', async () => {
+  const tools = Object.fromEntries(createBandTools(deps).map(t => [t.name, t]));
+  await post('/api/bands', { template: 'fix-it-duo', name: 'Listed Duo' });
+  const all = await tools['band.list'].execute({ args: {} }, {});
+  assert.ok(all.bands.length > 0);
+  const listed = await tools['band.list'].execute({ args: { status: 'ready, resting, playing, broken_up' } }, {});
+  assert.equal(listed.bands.length, Math.min(all.bands.length, 30), 'every band is in one of those four');
+  const vague = await tools['band.list'].execute({ args: { status: 'any' } }, {});
+  assert.equal(vague.bands.length, Math.min(all.bands.length, 30), 'an unknown word does not filter everything out');
+  const rec = await tools['band.record'].execute({ args: { bandId: 'all' } }, {});
+  assert.ok(Array.isArray(rec.bands) && rec.bands.length > 0, JSON.stringify(rec).slice(0, 200));
+});
