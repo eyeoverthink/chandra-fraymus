@@ -1110,7 +1110,8 @@ export async function runAgentAndWait(userId, agentId, message, threadId, timeou
 // exactly the call that was shown to them — same tool, same arguments — and the result goes into the
 // thread before the agent continues. A rejection is written into the thread too, so the agent can
 // say what did not happen instead of the run ending silently.
-export async function decideApproval(userId, approvalId, approve) {
+// `auth` (optional): { via, tokenId } of the bearer token that decided it; recorded in the signed receipt.
+export async function decideApproval(userId, approvalId, approve, auth = null) {
   // Approvals raised by autonomous runs (goal executor, daemon) are stored under user 'system'. The person running
   // Chandra decides those too: until 2026-12-04 the home screen's Approve sent no user, the lookup used 'local' only,
   // and every autonomous approval answered "Approval not found" (three creation.full_pipeline requests waited 9 days).
@@ -1120,8 +1121,9 @@ export async function decideApproval(userId, approvalId, approve) {
   db.prepare('UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?')
     .run(approve ? 'approved' : 'rejected', now(), approvalId);
   const decider = userId || 'operator';
+  const decidedVia = auth ? { via: auth.via || null, tokenId: auth.tokenId || null } : null;
   if (!approve) {
-    receiptForApproval({ approvalId, runId: a.run_id, tool: a.tool, args: (() => { try { return JSON.parse(a.args || '{}'); } catch { return {}; } })(), decision: 'rejected', decidedBy: decider, requestedAt: a.created_at });
+    receiptForApproval({ approvalId, runId: a.run_id, tool: a.tool, args: (() => { try { return JSON.parse(a.args || '{}'); } catch { return {}; } })(), decision: 'rejected', decidedBy: decider, decidedVia, requestedAt: a.created_at });
     noteToolCall(a.run_id, { tool: a.tool, args: (() => { try { return JSON.parse(a.args || '{}'); } catch { return {}; } })(), refused: 'a person declined it', approvalId, approvedBy: decider });
     addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify({ result: { rejected: true, reason: 'A person declined this action. It did not run.' }, evidence: { executed: false } }) });
     setRun(a.run_id, { status: 'running' });
@@ -1147,7 +1149,7 @@ export async function decideApproval(userId, approvalId, approve) {
   sealed.evidence.approval_id = approvalId;
   persistEvidence(a.run_id, run?.steps || 0, sealed);
   noteToolCall(a.run_id, { tool: a.tool, args, result, ms: now() - t0, approvalId, approvedBy: decider, agentId: agent?.id });
-  sealed.evidence.receipt = receiptForApproval({ approvalId, runId: a.run_id, tool: a.tool, args, decision: 'approved', result, ms: now() - t0, decidedBy: decider, agentId: agent?.id, requestedAt: a.created_at });
+  sealed.evidence.receipt = receiptForApproval({ approvalId, runId: a.run_id, tool: a.tool, args, decision: 'approved', result, ms: now() - t0, decidedBy: decider, decidedVia, agentId: agent?.id, requestedAt: a.created_at });
   ledger.record('fleet.approved_tool_executed', { tool: a.tool, runId: a.run_id, approvalId, ok: !result?.error }, 'fleet');
   addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify(sealed).slice(0, 8000) });
   setRun(a.run_id, { status: 'running' });

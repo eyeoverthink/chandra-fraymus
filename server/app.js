@@ -11,7 +11,7 @@ import { db, logEvent } from './db.js';
 import { syncAll, readNodeLog, TAILSCALE_BIN } from './sync.js';
 import { HOST, PORT, OLLAMA_URL } from './config.js';
 import { localBoundary, allowedRequest } from './local-http.js';
-import { requireApiAuth } from './mcp/auth.js';
+import { requireScopedApiAuth } from './mcp/auth.js';
 import { installRuntime, apiError } from './runtime.js';
 import { installStatic } from './static.js';
 import { listenThenInitialize } from './lifecycle.js';
@@ -87,7 +87,7 @@ app.use((_req,res,next)=>ready?next():res.status(503).json({error:'Local runtime
 app.use(localBoundary);
 app.use('/api', (req, res, next) => {
   if (req.path === '/health' && req.method === 'GET') return next();
-  return requireApiAuth()(req, res, next);
+  return requireScopedApiAuth()(req, res, next); // read / run / admin by method and route (server/mcp/auth.js)
 });
 app.use('/api/agent/assets', express.json({ limit: '6mb' }));
 app.use('/api/voice/listen', express.json({ limit: '6mb' }));

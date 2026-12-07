@@ -74,6 +74,51 @@ export function requireApiAuth({ requiredScope = null } = {}) {
   };
 }
 
+/**
+ * Writes that need the 'admin' scope on /api (2026-12-07). Before this any valid token — a read-only PAT included —
+ * could approve a waiting tool call, rewrite agents, settings or MCP servers. Patterns are matched against the full
+ * path, case-insensitively, because Express routes match case-insensitively and with or without a trailing slash.
+ * Safe methods are always 'read' (the /api/access GETs keep their own admin gate in installAccessRoutes).
+ * The MCP tool table in server/mcp/server.js uses the same split (approvals, agents, MCP servers, automations = admin).
+ */
+export const ADMIN_API_ROUTES = [
+  // approvals: a human's yes runs a held tool call
+  /^\/api\/fleet\/approvals(\/|$)/i,
+  /^\/api\/fraymus-os\/approvals(\/|$)/i,
+  /^\/api\/agent\/runs\/[^/]+\/approve\/?$/i,
+  /^\/api\/cast\/approve\/?$/i,
+  /^\/api\/intelligence\/self-modification\/code\/[^/]+\/(approve|reject)\/?$/i,
+  // agent create / update / delete
+  /^\/api\/fleet\/agents(\/|$)/i,
+  /^\/api\/agents(\/|$)/i,
+  /^\/api\/fleet\/forge(\/|$)/i,
+  // tokens and OAuth clients
+  /^\/api\/access(\/|$)/i,
+  // settings, config, keys, policy
+  /^\/api\/settings(\/|$)/i,
+  /^\/api\/config-mgr(\/|$)/i,
+  /^\/api\/streaming\/keys(\/|$)/i,
+  /^\/api\/gateway\/rate-limiter\/configure\/?$/i,
+  /^\/api\/integrity\/strix\/policy\/?$/i,
+  // MCP server config and standing scheduled automations
+  /^\/api\/mcp(\/|$)/i,
+  /^\/api\/automations(\/|$)/i,
+];
+
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+/** The scope an /api request needs: read for safe methods, admin for ADMIN_API_ROUTES writes, run for every other write. */
+export function apiScopeFor(method, path) {
+  if (SAFE_METHODS.has(String(method || '').toUpperCase())) return 'read';
+  const p = String(path || '').replace(/\/{2,}/g, '/');
+  return ADMIN_API_ROUTES.some(re => re.test(p)) ? 'admin' : 'run';
+}
+
+/** requireApiAuth with the scope chosen per request by apiScopeFor. Unauthenticated loopback stays open as before. */
+export function requireScopedApiAuth() {
+  return (req, res, next) => requireApiAuth({ requiredScope: apiScopeFor(req.method, (req.baseUrl || '') + req.path) })(req, res, next);
+}
+
 const failures = new Map();
 const throttled = ip => { const f = failures.get(ip); return !!f && f.n >= 10 && now() - f.t < 60_000; };
 const fail = ip => { const f = failures.get(ip); failures.set(ip, { n: f && now() - f.t < 60_000 ? f.n + 1 : 1, t: now() }); };

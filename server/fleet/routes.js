@@ -74,7 +74,12 @@ export function installFleetRoutes(app) {
     // {"decision":"reject"} approved — found 2026-12-05 when a "reject" executed an agent's email.send)
     const approve = approvalDecision(req.body);
     if (approve === null) return res.status(400).json({ error: 'say approve: true or approve: false (or decision: "approve" / "reject")' });
-    const result = await decideApproval(req.body?.userId || 'local', req.params.id, approve);
+    // A token's caller is the token's user: body.userId is ignored then (it let a caller sign the receipt as anyone).
+    // With no principal (unauthenticated loopback, the local operator) the body still names the user, as before.
+    const p = req.principal;
+    const result = p
+      ? await decideApproval(p.userId, req.params.id, approve, { via: p.via, tokenId: p.tokenId || null })
+      : await decideApproval(req.body?.userId || 'local', req.params.id, approve);
     res.json(result);
   }));
 
