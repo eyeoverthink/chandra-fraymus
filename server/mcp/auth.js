@@ -1,5 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { IS_LOOPBACK_BIND, PRODUCTION } from '../config.js';
 import { db } from '../db.js';
+import { isLoopbackRemote } from '../local-http.js';
 
 export const SCOPES = ['read', 'run', 'admin'];
 const now = () => Date.now();
@@ -36,9 +38,10 @@ export function createClient(userId, name, scopes) {
 export function verifyBearer(header) {
   const tok = String(header || '').replace(/^Bearer\s+/i, '').trim();
   if (!tok) return null;
-  const admin = process.env.MCP_ADMIN_TOKEN;
-  if (admin && admin.length >= 24 && eq(tok, admin)) {
-    return { userId: process.env.MCP_ADMIN_USER || 'local', scopes: [...SCOPES], via: 'env-admin-token' };
+  for (const [envName, envVal] of [['MCP_ADMIN_TOKEN', process.env.MCP_ADMIN_TOKEN], ['CHANDRA_API_TOKEN', process.env.CHANDRA_API_TOKEN]]) {
+    if (envVal && envVal.length >= 24 && eq(tok, envVal)) {
+      return { userId: process.env.MCP_ADMIN_USER || 'local', scopes: [...SCOPES], via: envName.toLowerCase() };
+    }
   }
   const row = db.prepare('SELECT id, user_id, name, scopes, expires_at FROM access_tokens WHERE hash = ?').get(sha(tok));
   if (!row || (row.expires_at && row.expires_at < now())) return null;
@@ -47,6 +50,29 @@ export function verifyBearer(header) {
 }
 
 export const can = (p, scope) => p.scopes.includes('admin') || p.scopes.includes(scope);
+
+/**
+ * Fail-closed Bearer auth middleware for network-exposed deployments (PRODUCTION on non-loopback HOST,
+ * any non-loopback client socket, or when CHANDRA_REQUIRE_API_AUTH=1).
+ */
+export function requireApiAuth({ requiredScope = null } = {}) {
+  return (req, res, next) => {
+    const mustAuth =
+      process.env.CHANDRA_REQUIRE_API_AUTH === '1'
+      || (PRODUCTION && !IS_LOOPBACK_BIND)
+      || !isLoopbackRemote(req);
+    if (!mustAuth) return next();
+    const principal = verifyBearer(req.headers.authorization);
+    if (!principal) {
+      return res.status(401).setHeader('WWW-Authenticate', 'Bearer').json({ error: 'Authentication required' });
+    }
+    if (requiredScope && !can(principal, requiredScope)) {
+      return res.status(403).json({ error: `Token lacks the "${requiredScope}" scope` });
+    }
+    req.principal = principal;
+    next();
+  };
+}
 
 const failures = new Map();
 const throttled = ip => { const f = failures.get(ip); return !!f && f.n >= 10 && now() - f.t < 60_000; };
@@ -99,32 +125,33 @@ export function installOAuthRoutes(app) {
 
 export function installAccessRoutes(app) {
   const uid = () => 'local';
+  const adminGate = requireApiAuth({ requiredScope: 'admin' });
 
-  app.get('/api/access', (_req, res) => res.json({
+  app.get('/api/access', adminGate, (_req, res) => res.json({
     tokens: db.prepare("SELECT id, name, kind, scopes, expires_at, created_at, last_used FROM access_tokens WHERE user_id = ? AND (kind = 'pat' OR expires_at > ?) ORDER BY created_at DESC").all(uid(), now()),
     clients: db.prepare('SELECT client_id, name, scopes, created_at FROM oauth_clients WHERE user_id = ? ORDER BY created_at DESC').all(uid()),
-    envAdminToken: !!process.env.MCP_ADMIN_TOKEN,
+    envAdminToken: !!(process.env.MCP_ADMIN_TOKEN || process.env.CHANDRA_API_TOKEN),
   }));
 
-  app.post('/api/access/tokens', (req, res) => {
+  app.post('/api/access/tokens', adminGate, (req, res) => {
     try {
       const b = req.body || {};
       res.json(createToken(uid(), b.name, b.scopes, b.ttlDays ? Math.min(Number(b.ttlDays), 365) * 86400 : undefined));
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 
-  app.post('/api/access/clients', (req, res) => {
+  app.post('/api/access/clients', adminGate, (req, res) => {
     try {
       const b = req.body || {};
       res.json(createClient(uid(), b.name, b.scopes));
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 
-  app.delete('/api/access/tokens/:id', (req, res) => {
+  app.delete('/api/access/tokens/:id', adminGate, (req, res) => {
     res.json({ ok: Number(db.prepare('DELETE FROM access_tokens WHERE id = ? AND user_id = ?').run(req.params.id, uid()).changes) > 0 });
   });
 
-  app.delete('/api/access/clients/:id', (req, res) => {
+  app.delete('/api/access/clients/:id', adminGate, (req, res) => {
     const id = req.params.id;
     const r = db.prepare('DELETE FROM oauth_clients WHERE client_id = ? AND user_id = ?').run(id, uid());
     if (Number(r.changes)) db.prepare('DELETE FROM access_tokens WHERE client_id = ?').run(id);

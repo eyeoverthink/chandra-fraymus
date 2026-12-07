@@ -54,8 +54,24 @@ if (!PRODUCTION && !['localhost', '127.0.0.1', '::1'].includes(HOST)) throw new 
 export const PORT = Number(process.env.CHANDRA_PORT || process.env.PORT || 8787);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) throw new Error('Invalid PORT');
 const ALLOWED_ORIGINS_ENV = process.env.ALLOWED_ORIGINS;
+const PUBLIC_URL_ENV = process.env.PUBLIC_URL;
+const PUBLIC_ORIGIN = (() => {
+  if (!PUBLIC_URL_ENV) return null;
+  try { return new URL(PUBLIC_URL_ENV).origin; } catch { return null; }
+})();
+const PUBLIC_HOST = (() => {
+  if (!PUBLIC_URL_ENV) return null;
+  try { return new URL(PUBLIC_URL_ENV).host.toLowerCase(); } catch { return null; }
+})();
+export const ALLOWED_HOSTS = new Set([
+  ...[PORT].flatMap(port => [`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]),
+  ...(PUBLIC_HOST ? [PUBLIC_HOST] : []),
+  ...(process.env.ALLOWED_HOSTS ? process.env.ALLOWED_HOSTS.split(',').map(s => s.trim().toLowerCase()).filter(Boolean) : []),
+]);
 export const LOCAL_ORIGINS = new Set([
   ...[PORT, 5173, 4178].flatMap(port =>
     [`http://localhost:${port}`, `http://127.0.0.1:${port}`, `http://[::1]:${port}`]),
-  ...(ALLOWED_ORIGINS_ENV ? ALLOWED_ORIGINS_ENV.split(',').map(s => s.trim()) : []),
+  ...(PUBLIC_ORIGIN ? [PUBLIC_ORIGIN] : []),
+  ...(ALLOWED_ORIGINS_ENV ? ALLOWED_ORIGINS_ENV.split(',').map(s => s.trim()).filter(Boolean) : []),
 ]);
+export const IS_LOOPBACK_BIND = ['localhost', '127.0.0.1', '::1'].includes(HOST);

@@ -1,17 +1,21 @@
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DATA_DIR } from '../config.js';
-import { setFleetTools } from '../fleet/runtime.js';
 
-const subst = s => s.replace(/\$\{ENV:([A-Z0-9_]+)\}/g, (_m, k) => process.env[k] || '');
+const subst = s => String(s ?? '').replace(/\$\{ENV:([A-Z0-9_]+)\}/g, (_m, k) => process.env[k] || '');
 const withTimeout = (p, ms, what) =>
-  Promise.race([p, new Promise((_r, rej) => setTimeout(() => rej(new Error(`${what} timed out after ${ms}ms`)), ms))]);
+  Promise.race([p, new Promise((_r, rej) => {
+    const t = setTimeout(() => rej(new Error(`${what} timed out after ${ms}ms`)), ms);
+    t.unref?.();
+  })]);
 
 const MAX_INLINE = 200_000;
-const clip = (s, n = MAX_INLINE) => s.length > n ? s.slice(0, n) + '...[truncated]' : s;
+const clip = (s, n = MAX_INLINE) => (s.length > n ? s.slice(0, n) + '...[truncated]' : s);
 
 const state = [];
 const defs = new Map();
+const stdioClients = new Map(); // serverName -> StdioMcpConnection
 const importedFile = () => join(DATA_DIR, 'mcp-servers.json');
 const registeredTools = [];
 
@@ -20,6 +24,15 @@ export const mcpServers = () => state.map(s => {
   const d = defs.get(s.name);
   return { ...s, transport: d?.url ? 'http' : 'stdio', target: d?.url || d?.command, imported: !!d?.imported };
 });
+
+function formatMcpCallResult(result) {
+  if (result?.isError) {
+    const msg = (result.content || []).map(c => c.text || '').join('\n') || 'tool error';
+    throw new Error(msg.slice(0, 1000));
+  }
+  const parts = (result?.content || []).map(c => (c.type === 'text' ? c.text : JSON.stringify(c).slice(0, 500)));
+  return clip(parts.join('\n'));
+}
 
 async function connectHttp(def) {
   const headers = {};
@@ -64,20 +77,230 @@ async function connectHttp(def) {
         signal: AbortSignal.timeout(600_000),
       });
       const data = await res.json();
-      const result = data.result;
-      if (result?.isError) {
-        const msg = (result.content || []).map(c => c.text || '').join('\n') || 'tool error';
-        throw new Error(msg.slice(0, 1000));
-      }
-      const parts = (result?.content || []).map(c => c.type === 'text' ? c.text : JSON.stringify(c).slice(0, 500));
-      return clip(parts.join('\n'));
+      if (data.error) throw new Error(String(data.error.message || 'MCP error').slice(0, 1000));
+      return formatMcpCallResult(data.result);
     },
   }));
 }
 
+/**
+ * Hardened newline-delimited JSON-RPC 2.0 Stdio MCP client (shell: false, clean shutdown, ref/unref while busy).
+ */
+class StdioMcpConnection {
+  constructor(def) {
+    this.def = def;
+    this.child = null;
+    this.buf = '';
+    this.stderrTail = '';
+    this.nextId = 1;
+    this.pending = new Map(); // id -> { resolve, reject, timer }
+  }
+
+  _setRef(active) {
+    if (!this.child) return;
+    try {
+      if (active) {
+        this.child.ref?.();
+        this.child.stdout?.ref?.();
+      } else {
+        this.child.unref?.();
+        this.child.stdout?.unref?.();
+        this.child.stderr?.unref?.();
+        this.child.stdin?.unref?.();
+      }
+    } catch { /* ignore */ }
+  }
+
+  start() {
+    const command = subst(this.def.command);
+    const args = (this.def.args || []).map(a => subst(a));
+    const extraEnv = {};
+    for (const [k, v] of Object.entries(this.def.env || {})) extraEnv[k] = subst(v);
+    const child = spawn(command, args, {
+      cwd: this.def.cwd ? subst(this.def.cwd) : undefined,
+      env: { ...process.env, ...extraEnv },
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.child = child;
+    child.stdin.on('error', () => {});
+    child.stdout.on('data', chunk => {
+      this.buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = this.buf.indexOf('\n')) >= 0) {
+        const line = this.buf.slice(0, nl).trim();
+        this.buf = this.buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id !== undefined && this.pending.has(msg.id)) {
+          const p = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          clearTimeout(p.timer);
+          if (this.pending.size === 0) this._setRef(false);
+          if (msg.error) p.reject(new Error(String(msg.error.message || `MCP error ${msg.error.code}`)));
+          else p.resolve(msg.result);
+        }
+      }
+    });
+    child.stderr.on('data', chunk => {
+      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-4096);
+    });
+    child.on('close', code => {
+      const detail = (this.stderrTail || `stdio MCP process exited (${code})`).trim().slice(-500);
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error(detail));
+      }
+      this.pending.clear();
+      this.child = null;
+    });
+    child.on('error', err => {
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error(`stdio MCP spawn error: ${err.message}`));
+      }
+      this.pending.clear();
+      this.child = null;
+    });
+    this._setRef(false);
+  }
+
+  request(method, params = {}, timeoutMs = 15_000) {
+    if (!this.child || this.child.exitCode !== null) {
+      return Promise.reject(new Error(`stdio MCP server "${this.def.name}" is not running`));
+    }
+    const id = this.nextId++;
+    return new Promise((resolveReq, rejectReq) => {
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          if (this.pending.size === 0) this._setRef(false);
+          rejectReq(new Error(`${this.def.name} ${method} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, { resolve: resolveReq, reject: rejectReq, timer });
+      this._setRef(true);
+      try {
+        this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`, 'utf8');
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        if (this.pending.size === 0) this._setRef(false);
+        rejectReq(err);
+      }
+    });
+  }
+
+  notify(method, params = {}) {
+    if (!this.child || this.child.exitCode !== null) return;
+    try {
+      this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`, 'utf8');
+    } catch { /* ignore */ }
+  }
+
+  close() {
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`stdio MCP server "${this.def.name}" disconnected`));
+    }
+    this.pending.clear();
+    if (this.child && this.child.exitCode === null) {
+      try { this.child.stdin.end(); } catch { /* ignore */ }
+      try { this.child.kill('SIGTERM'); } catch { /* ignore */ }
+    }
+    this.child = null;
+  }
+}
+
+async function connectStdio(def) {
+  const prev = stdioClients.get(def.name);
+  if (prev) {
+    prev.close();
+    stdioClients.delete(def.name);
+  }
+  const conn = new StdioMcpConnection(def);
+  conn.start();
+  try {
+    await conn.request('initialize', {
+      protocolVersion: '2025-03-26',
+      clientInfo: { name: 'chandra-fraymus', version: '1.0.0' },
+      capabilities: {},
+    }, 15_000);
+    conn.notify('notifications/initialized', {});
+    const listResult = await conn.request('tools/list', {}, 15_000);
+    const listed = listResult?.tools || [];
+    const safe = new Set(def.safeTools || []);
+    stdioClients.set(def.name, conn);
+
+    return listed.map(t => ({
+      name: `${def.name}__${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64),
+      group: `mcp:${def.name}`,
+      description: `[${def.name}] ${t.description || t.name}`.slice(0, 1000),
+      risk: safe.has(t.name) ? 'safe' : 'approval',
+      parameters: t.inputSchema || { type: 'object', properties: {} },
+      _mcpServer: def.name,
+      _mcpTool: t.name,
+      _mcpTransport: 'stdio',
+      execute: async ({ args }) => {
+        const result = await conn.request('tools/call', { name: t.name, arguments: args || {} }, 600_000);
+        return formatMcpCallResult(result);
+      },
+    }));
+  } catch (err) {
+    conn.close();
+    throw err;
+  }
+}
+
+export function shutdownMcpClients() {
+  for (const conn of stdioClients.values()) conn.close();
+  stdioClients.clear();
+}
+
+process.on('exit', shutdownMcpClients);
+
+/**
+ * Helper to build a ready-to-import stdio MCP config pointing at eyeoverthink/fraymus-unified-os.
+ */
+export function buildFraymusOsMcpConfig({
+  fraymusOsDir,
+  workspaceDir = '',
+  keyDir = '',
+  name = 'fraymus-os',
+} = {}) {
+  if (!fraymusOsDir) throw new Error('fraymusOsDir is required');
+  const hubPath = join(resolve(fraymusOsDir), 'gateway', 'mcp-hub.mjs');
+  const env = {};
+  if (workspaceDir) env.FRAYMUS_WORKSPACE_DIR = resolve(workspaceDir);
+  if (keyDir) env.FRAYMUS_KEY_DIR = resolve(keyDir);
+  return {
+    name,
+    description: 'FRAYMUS OS zero-dependency media, WASM DSP, ASCII 9-square video, 3D Block-Proxy previz & REA forensics hub',
+    command: process.execPath,
+    args: [hubPath],
+    env,
+    safeTools: [
+      'band_meet_members',
+      'tape_list_devices',
+      'ascii_list_library',
+      'ascii_verify_chain',
+      'rea_inspect_artifact',
+      'rea_audit_exposure',
+      'proof_verify_ledger',
+      'mender_list_scenes',
+      'mender_inspect_scene',
+      'block_proxy_lint_scene',
+      'block_proxy_compile_prompt',
+    ],
+  };
+}
+
 function readFile(path) {
   if (!existsSync(path)) return [];
-  try { return JSON.parse(readFileSync(path, 'utf8').replace(/^﻿/, '')); } catch { return []; }
+  try { return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')); } catch { return []; }
 }
 
 const NAME_RE = /^[a-z][a-z0-9-]{0,30}$/;
@@ -91,12 +314,12 @@ async function startServer(def) {
     return set({ name: def.name, status: 'skipped', tools: 0, detail: def.disabled ? 'disabled' : `set ${missing.join(', ')}` });
   }
 
-  if (!def.url) {
-    return set({ name: def.name, status: 'skipped', tools: 0, detail: 'only HTTP transport supported in this build' });
+  if (!def.url && !def.command) {
+    return set({ name: def.name, status: 'skipped', tools: 0, detail: 'needs url (HTTP) or command (stdio)' });
   }
 
   try {
-    const tools = await connectHttp(def);
+    const tools = def.url ? await connectHttp(def) : await connectStdio(def);
     registeredTools.push(...tools);
     set({ name: def.name, status: 'connected', tools: tools.length });
   } catch (e) {
@@ -105,6 +328,7 @@ async function startServer(def) {
 }
 
 export async function initMcp(configPath) {
+  shutdownMcpClients();
   state.length = 0;
   registeredTools.length = 0;
   const path = configPath || process.env.MCP_SERVERS_FILE || join(DATA_DIR, '..', 'config', 'mcp-servers.json');
@@ -129,7 +353,7 @@ export function parseImport(input) {
   const add = (name, d) => out.push({
     name, description: d.description, url: d.url || d.serverUrl,
     command: d.command, args: Array.isArray(d.args) ? d.args.map(String) : undefined,
-    env: d.env, headers: d.headers,
+    cwd: d.cwd, env: d.env, headers: d.headers,
     safeTools: Array.isArray(d.safeTools) ? d.safeTools.map(String) : undefined,
   });
   if (input?.mcpServers && typeof input.mcpServers === 'object') {
@@ -147,7 +371,7 @@ export async function importServers(input) {
   const results = [];
   for (const d of list) {
     if (!NAME_RE.test(d.name)) throw new Error(`Invalid server name "${d.name}"`);
-    if (!d.url) throw new Error(`${d.name}: needs url (only HTTP transport supported)`);
+    if (!d.url && !d.command) throw new Error(`${d.name}: needs url (HTTP) or command (stdio)`);
     if (defs.has(d.name) && !defs.get(d.name).imported) throw new Error(`${d.name}: name used by built-in config`);
   }
   for (const d of list) {
@@ -162,6 +386,11 @@ export async function importServers(input) {
 export async function removeServer(name, save = true) {
   const d = defs.get(name);
   if (d && !d.imported) throw new Error('Built-in config servers must be edited in config file');
+  const stdio = stdioClients.get(name);
+  if (stdio) {
+    stdio.close();
+    stdioClients.delete(name);
+  }
   for (let i = registeredTools.length - 1; i >= 0; i--) {
     if (registeredTools[i].name.startsWith(`${name}__`)) registeredTools.splice(i, 1);
   }

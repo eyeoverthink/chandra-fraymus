@@ -9,11 +9,9 @@ mkdirSync(dataDir, { recursive: true });
 
 export const db = new Database(join(dataDir, 'chandra.db'));
 db.pragma('journal_mode = WAL');
-// A test's throwaway store is deleted at exit, so durability buys nothing there — and on a fresh store every module's
-// CREATE TABLE is a real commit, hundreds of fsyncs per test process. (These were once blamed for the sandbox-docker
-// flakes; measured on 2026-11-13, 16 parallel fsync loops caused none — the cause was event-loop pauses against a
-// 100 ms margin, fixed in that test.) The real store is always FULL.
-db.pragma(TEST_SCRATCH_DATA ? 'synchronous = OFF' : 'synchronous = FULL');
+// WAL mode + synchronous = NORMAL is SQLite's recommended durable/fast setting (eliminates ~49 ms per-INSERT
+// fsync stalls on the event loop while remaining safe against application crashes and WAL checkpoints).
+db.pragma(TEST_SCRATCH_DATA ? 'synchronous = OFF' : 'synchronous = NORMAL');
 
 // Checkpoint any leftover WAL from a previous unclean shutdown.
 // Without this, a stale WAL left by a killed process corrupts on recovery.

@@ -1,0 +1,22 @@
+[
+  {
+    "name": "fraymus-os",
+    "description": "FRAYMUS OS zero-dependency media, WASM DSP, ASCII 9-square video, 3D Block-Proxy previz & REA forensics hub",
+    "command": "node",
+    "args": ["${ENV:FRAYMUS_OS_DIR}/gateway/mcp-hub.mjs"],
+    "requires": ["FRAYMUS_OS_DIR"],
+    "safeTools": [
+      "band_meet_members",
+      "tape_list_devices",
+      "ascii_list_library",
+      "ascii_verify_chain",
+      "rea_inspect_artifact",
+      "rea_audit_exposure",
+      "proof_verify_ledger",
+      "mender_list_scenes",
+      "mender_inspect_scene",
+      "block_proxy_lint_scene",
+      "block_proxy_compile_prompt"
+    ]
+  }
+]
