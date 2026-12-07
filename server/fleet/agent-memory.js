@@ -114,9 +114,10 @@ export function memoryContextPreview(agentId, taskText, mode = null, { maxId = n
 
 export function buildPromptContext(agentId, taskText) {
   const { relevant, recent } = pickContext(agentId, taskText);
-  const up = db.prepare(`UPDATE agent_memories SET access_count = access_count + 1 WHERE id = ?`);
-  for (const m of [...relevant, ...recent]) up.run(m.id);
   const memories = [...relevant, ...recent];
+  // One statement, not one per memory: each separate write is its own disk flush (synchronous=FULL, ~49 ms here)
+  // plus the FTS triggers, and ten of them held the main thread ~0.8 s on every agent prompt (profiled 2026-12-06).
+  if (memories.length) db.prepare(`UPDATE agent_memories SET access_count = access_count + 1 WHERE id IN (${memories.map(() => '?').join(',')})`).run(...memories.map(m => m.id));
   if (memories.length === 0) return '';
 
   const line = m => `- [${m.category}] ${m.key}: ${String(m.value).slice(0, 300)}${m.verified_at ? ' [verified]' : ' [unverified]'}`;
