@@ -1,6 +1,7 @@
 import { db } from '../db.js';
 import { randomUUID } from 'node:crypto';
 import { chatOllama, shopifyHeaders, shopifyBase } from './shared.js';
+import { reviewClaims } from './claims-check.js';
 
 const now = () => Date.now();
 
@@ -184,6 +185,10 @@ Return ONLY valid JSON, no markdown fences.`;
   }
 
   const finalContent = review.revised_content || content;
+  // Grounded-claims check (claims-check.js): regulated words always; numbers/superlatives only against a product sheet.
+  try {
+    review = reviewClaims(review, finalContent, opts.productSheet || creatorOutput.productSheet || '');
+  } catch (e) { console.error('[commerce] claims check failed:', e.message); }
   return { stage: 'reviewer', review, finalContent, approved: review.approved !== false, topic };
 }
 

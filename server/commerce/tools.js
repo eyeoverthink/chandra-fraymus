@@ -1,5 +1,6 @@
 import { heart } from '../fraymus-tools.js';
 import { createCommerceIntel } from './shared.js';
+import { claimsToolDefinition } from './claims-check.js';
 import {
   runContentCommercePipeline,
   runResearcher,
@@ -17,6 +18,7 @@ const object = (properties, required = []) => ({ type: 'object', properties, req
 export function createCommerceTools({ memoryBridge } = {}) {
   const intel = createCommerceIntel(memoryBridge, heart);
   return [
+    claimsToolDefinition(),
     {
       name: 'commerce.research',
       group: 'commerce',
