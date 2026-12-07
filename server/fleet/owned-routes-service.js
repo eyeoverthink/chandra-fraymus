@@ -62,6 +62,18 @@ export function resultFailed(content) {
   return null;
 }
 
+/** The reply a crystallized skill gives by itself: its answer, said plainly, with where it came from. Null if unusable. */
+export function skillReply(toolName, content) {
+  if (resultFailed(content)) return null;
+  const r = parse(content, null);
+  const v = r && typeof r === 'object' && 'result' in r ? r.result : r;
+  const answer = v && typeof v === 'object' && 'result' in v ? v.result : v;
+  if (answer == null || (typeof answer === 'object' && !Array.isArray(answer))) return null;
+  return `${Array.isArray(answer) ? answer.join(', ') : answer}
+
+(Answered by Chandra's own skill ${toolName}, proved against past answers; no model was used.)`;
+}
+
 const emit = (data) => { try { publish('system.routes', 'owned-routes', data); } catch (e) { console.error('[owned-routes] bus:', e.message); } };
 const retired = () => new Set(db.prepare('SELECT route_key FROM route_retired').all().map(r => r.route_key));
 const exampleRows = () => db.prepare('SELECT run_id AS run, task, tool, args FROM route_examples ORDER BY id').all().map(r => ({ ...r, args: parse(r.args, {}) }));
@@ -175,15 +187,16 @@ export function routeFor(task, { permitted } = {}) {
   try {
     if (!state.loadedAt) return null; // still loading (startOwnedRoutes): never learn on a run's path
     const allowed = (tool) => !permitted || permitted.has(tool);
-    const ex = state.exact.get(taskKey(task));
-    if (ex && allowed(ex.tool)) return { kind: 'exact', routeKey: ex.routeKey, tool: ex.tool, args: ex.args, why: `the same words were answered by ${ex.tool} ${ex.support} times` };
-    // a frame whose calculation was crystallized into a skill goes to the skill: no model at all
+    // a frame whose calculation was crystallized into a skill goes to the skill first — it outranks an exact route that
+    // still points at the model (measured: "What is 17 times 23?" kept going to 'reason' after the skill was adopted)
     const sm = bestMatch(state.frames.filter(f => state.skills.has(f.key)), task);
     if (sm) {
       const sk = state.skills.get(sm.frame.key);
       const routeKey = `skill|${sm.frame.key}`;
       if (allowed(sk.skill) && !retired().has(routeKey)) return { kind: 'skill', routeKey, tool: sk.skill, args: { text: sm.slot }, why: `fits "${frameText(sm.frame)}"; crystallized into ${sk.skill} (evidence ${sk.tier}); slot = "${sm.slot}"` };
     }
+    const ex = state.exact.get(taskKey(task));
+    if (ex && allowed(ex.tool)) return { kind: 'exact', routeKey: ex.routeKey, tool: ex.tool, args: ex.args, why: `the same words were answered by ${ex.tool} ${ex.support} times` };
     const m = bestMatch(state.frames.filter(f => allowed(f.tool)), task);
     if (m && grounded(m.args, task)) return { kind: 'frame', routeKey: m.frame.routeKey, tool: m.tool, args: m.args, why: `fits "${frameText(m.frame)}" (learned from ${m.frame.support} different values); slot = "${m.slot}"` };
     return null;
@@ -306,3 +319,5 @@ export function installRoutesRoutes(app) {
 }
 
 export { match };
+/** For tests: the live frames. */
+export const __frames = () => state.frames;

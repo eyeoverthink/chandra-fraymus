@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { routeFor, recordDecision, settleRun, resultFailed } from './owned-routes-service.js';
+import { routeFor, recordDecision, settleRun, resultFailed, skillReply } from './owned-routes-service.js';
 import { watch, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DATA_DIR, OLLAMA_URL, mayRecoverAtBoot } from '../config.js';
@@ -674,12 +674,13 @@ async function driveRun(runId, depth = 0) {
   // Owned routes (eyeoverthink-agency skill-first routing): a request Chandra already owns is answered by its learned
   // tool call instead of the model's first reply. Top-level, non-group runs only; the call still runs through
   // approvals, receipts and deadlines below. Every top-level decision is recorded with its reason.
-  let ownedCall = null, routedThisRun = false;
+  let ownedCall = null, routedThisRun = false, routedSkill = null;
   if (depth === 0 && !(run.steps > 0) && !fanoutRuns.has(runId) && lastUserMsg?.content) {
     const route = routeFor(lastUserMsg.content, { permitted: new Set(permitted.map(t => t.name)) });
     recordDecision({ runId, agentId: agent.id, threadId: run.thread_id, task: lastUserMsg.content, decision: route ? 'routed' : 'no_route', route, why: route ? route.why : 'no owned route fits these words' });
     if (route) {
       routedThisRun = true;
+      if (route.kind === 'skill') routedSkill = route.tool;
       ownedCall = { content: null, tool_calls: [{ id: `route_${runId.slice(0, 8)}`, function: { name: route.tool, arguments: route.args } }] };
       ledger.record('fleet.owned_route', { agent: agent.id, runId, tool: route.tool, kind: route.kind, why: route.why }, 'fleet');
       broadcastFn('fleet', { type: 'owned_route', runId, agentId: agent.id, tool: route.tool, kind: route.kind, why: route.why });
@@ -725,6 +726,20 @@ async function driveRun(runId, depth = 0) {
       + `\n\nTools: you may use any of the ${permitted.length} tools Chandra shares; ${tools.length} are attached to this step. If you need one that is not attached, call tools.search, then tools.load, then call it. Never describe a tool result you did not get from a real call.`;
     const messages = [{ role: 'system', content: sysContent }, ...getHistory(run.thread_id)];
 
+    // a crystallized skill's result is the answer: reply with it directly — a model copying a number can garble it
+    // (measured: the right 7006652 from the tool came back as "70066512" in the model's wording)
+    if (routedSkill && !ownedCall) {
+      const toolMsg = db.prepare("SELECT content FROM messages WHERE run_id = ? AND role = 'tool' ORDER BY id DESC LIMIT 1").get(runId);
+      const direct = toolMsg?.content ? skillReply(routedSkill, toolMsg.content) : null;
+      routedSkill = null;
+      if (direct) {
+        addMsg(run.thread_id, runId, { role: 'assistant', content: direct });
+        ledger.record('fleet.owned_skill_reply', { agent: agent.id, runId }, 'fleet');
+        setRun(runId, { status: 'done', steps: step + 1 });
+        broadcastFn('fleet', { type: 'done', runId, status: 'done' });
+        return;
+      }
+    }
     let res;
     if (ownedCall) { res = ownedCall; ownedCall = null; } else try {
       res = await chat(messages, tools, runModel, { runId, agentId: agent.id });

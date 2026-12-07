@@ -57,3 +57,13 @@ test('a reason route with proved answers becomes a skill only when the skill rep
   assert.deepEqual(r.args, { text: '6 times 7' });
   assert.equal((await svc.crystallizeCycle({ deps: fakeDeps(times) })).skipped, 'no reason route has enough proved answers yet', 'one try per frame');
 });
+
+test('an adopted skill outranks an exact route to the model, and replies by itself', () => {
+  reasonRun('What is 2 times 2?', 4); reasonRun('What is 2 times 2?', 4); // the same words twice: an exact route to 'reason'
+  svc.backfillExamples(); svc.relearn();
+  const r = svc.routeFor('What is 2 times 2?');
+  assert.equal(r.kind, 'skill', 'the skill wins over the exact route');
+  assert.match(svc.skillReply('skill.times', JSON.stringify({ result: { result: 7006652 } })), /^7006652\n\n\(Answered by Chandra's own skill skill\.times/);
+  assert.equal(svc.skillReply('skill.times', JSON.stringify({ result: { product: 4, steps: [] } })), null, 'an answer it cannot say plainly goes to the model');
+  assert.equal(svc.skillReply('skill.times', '{"error":"boom"}'), null);
+});

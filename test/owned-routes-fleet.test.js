@@ -75,6 +75,19 @@ test('two runs teach a route; the third is answered by it with one model call in
   assert.equal(r4.status, 'done');
   assert.match(r4.lastReply, /Answered by Chandra's owned route \(test\.echo\)/);
   assert.match(r4.lastReply, /zeta/);
+
+  // a crystallized skill answers with no model call at all
+  fleet.addFleetTools([{ name: 'skill.echo_skill', group: 'skill', forAllAgents: true, description: 'echo', parameters: { type: 'object', properties: { text: { type: 'string' } } }, risk: 'safe', execute: async ({ args }) => ({ result: `ECHO ${args.text}` }) }]);
+  const { db } = await import('../server/db.js');
+  const f = routes.routesStatus().owned.frames.find(x => x.frame === 'please echo {x}');
+  const key = routes.__frames().find(x => x.tool === 'test.echo').key;
+  db.prepare("INSERT INTO route_crystallizations (frame_key, frame, status, skill, tier, created_at) VALUES (?, ?, 'adopted', 'skill.echo_skill', 'T4', ?)").run(key, f.frame, Date.now());
+  routes.relearn();
+  const before5 = calls.length;
+  const r5 = await fleet.runAgentAndWait('local', 'concierge', 'please echo omega', null, 30_000);
+  assert.equal(r5.status, 'done');
+  assert.equal(calls.length - before5, 0, 'no model call at all');
+  assert.match(r5.lastReply, /^ECHO omega/);
   server.close(); server.closeAllConnections();
   // the folder (chandra-test-data-*) is swept by scripts/run-tests.mjs: deleting it here, with the database still open, blocks on Windows
 });
