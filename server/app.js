@@ -11,7 +11,8 @@ import { db, logEvent } from './db.js';
 import { syncAll, readNodeLog, TAILSCALE_BIN } from './sync.js';
 import { HOST, PORT, OLLAMA_URL } from './config.js';
 import { localBoundary, allowedRequest } from './local-http.js';
-import { requireScopedApiAuth } from './mcp/auth.js';
+import { requireScopedApiAuth, selectWsProtocol } from './mcp/auth.js';
+import { createUpgradeHandler } from './ws-upgrade.js';
 import { installRuntime, apiError } from './runtime.js';
 import { installStatic } from './static.js';
 import { listenThenInitialize } from './lifecycle.js';
@@ -94,17 +95,13 @@ app.use('/api/voice/listen', express.json({ limit: '6mb' }));
 app.use(express.json({ limit: '1mb' }));
 
 const server = createServer(app);
-const wss = new WebSocketServer({ noServer: true });
-server.on('upgrade', (req, socket, head) => {
-  if (!ready || !allowedRequest(req)) { socket.destroy(); return; }
-  if (req.url === '/ws/extension') {
-    wss.handleUpgrade(req, socket, head, ws => handleExtensionWs(ws, req));
-  } else if (req.url === '/ws/obs') {
-    wss.handleUpgrade(req, socket, head, ws => getObsBridge().addClient(ws));
-  } else if (req.url === '/ws') {
-    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
-  } else { socket.destroy(); }
-});
+const wss = new WebSocketServer({ noServer: true, handleProtocols: selectWsProtocol });
+// Boundary + token rule on every upgrade (server/ws-upgrade.js; same rule as /api, extension needs its pairing key)
+server.on('upgrade', createUpgradeHandler({ wss, isReady: () => ready, routes: {
+  '/ws/extension': (ws, req) => handleExtensionWs(ws, req),
+  '/ws/obs': ws => getObsBridge().addClient(ws),
+  '/ws': (ws, req) => wss.emit('connection', ws, req),
+} }));
 const broadcast = (type, payload) => {
   const s = JSON.stringify({ type, payload });
   for (const c of wss.clients) if (c.readyState === 1) c.send(s);

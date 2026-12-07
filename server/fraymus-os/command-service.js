@@ -299,17 +299,19 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
 
   const agentApprovalFor = stepId => { try { return db.prepare('SELECT approval_id AS approvalId, run_id AS runId FROM fraymus_os_agent_approvals WHERE step_id = ?').get(stepId) || null; } catch { return null; } };
 
-  async function decideAgentApproval(stepId, approval, decision) {
+  // fraymus-os runs belong to 'local' and fleet.decideApproval finds the approval by its owner, so the owner stays
+  // 'local'; the token that decided goes into the signed receipt (auth) and the person is recorded as decidedBy.
+  async function decideAgentApproval(stepId, approval, decision, { by = 'local', auth = null } = {}) {
     if (!['approve', 'deny'].includes(decision)) { const error = new Error('decision must be approve or deny'); error.status = 400; throw error; }
-    const outcome = await fleet.decideApproval('local', approval.approvalId, decision === 'approve');
+    const outcome = await fleet.decideApproval('local', approval.approvalId, decision === 'approve', auth);
     followUpAfterDecision(stepId, approval.runId).catch(error => console.error('fraymus-os follow-up:', error.message));
     if (decision === 'deny') {
-      updateTool.run('denied', JSON.stringify({ executed: false, reason: 'You declined. Nothing ran.' }), Date.now(), stepId);
-      return { id: stepId, status: 'denied', executed: false };
+      updateTool.run('denied', JSON.stringify({ executed: false, reason: 'You declined. Nothing ran.', decidedBy: by }), Date.now(), stepId);
+      return { id: stepId, status: 'denied', executed: false, decidedBy: by };
     }
     const failed = !!outcome.error;
-    updateTool.run(failed ? 'error' : 'ok', JSON.stringify({ executed: true, approvedByHuman: true, reason: failed ? String(outcome.error).slice(0, 300) : undefined, preview: JSON.stringify(outcome.result ?? null).slice(0, 700) }), Date.now(), stepId);
-    return { id: stepId, status: failed ? 'error' : 'ok', executed: true, result: outcome.result ?? null };
+    updateTool.run(failed ? 'error' : 'ok', JSON.stringify({ executed: true, approvedByHuman: true, decidedBy: by, reason: failed ? String(outcome.error).slice(0, 300) : undefined, preview: JSON.stringify(outcome.result ?? null).slice(0, 700) }), Date.now(), stepId);
+    return { id: stepId, status: failed ? 'error' : 'ok', executed: true, decidedBy: by, result: outcome.result ?? null };
   }
 
 
@@ -643,7 +645,7 @@ ${attachments.describe(files)}`, signal, sources, agentModel, pins);
     return { cancelled: true, turnId };
   }
 
-  function decide(stepId, decision) {
+  function decide(stepId, decision, { by = 'local', auth = null } = {}) {
     const step = db.prepare('SELECT id, tool, status FROM fraymus_os_tool_steps WHERE id = ?').get(stepId);
     if (!step) {
       const error = new Error('approval not found');
@@ -656,10 +658,10 @@ ${attachments.describe(files)}`, signal, sources, agentModel, pins);
       throw error;
     }
     const agentApproval = agentApprovalFor(stepId);
-    if (agentApproval) return decideAgentApproval(stepId, agentApproval, decision);
+    if (agentApproval) return decideAgentApproval(stepId, agentApproval, decision, { by, auth });
     if (decision === 'deny') {
-      updateTool.run('denied', JSON.stringify({ executed: false }), Date.now(), stepId);
-      return { id: stepId, status: 'denied', executed: false };
+      updateTool.run('denied', JSON.stringify({ executed: false, decidedBy: by }), Date.now(), stepId);
+      return { id: stepId, status: 'denied', executed: false, decidedBy: by };
     }
     if (decision !== 'approve') {
       const error = new Error('decision must be approve or deny');
@@ -669,8 +671,8 @@ ${attachments.describe(files)}`, signal, sources, agentModel, pins);
     const reason = step.tool === 'enable_generated_skill'
       ? 'Execution and installation of generated skills are blocked in this MVP. Nothing was installed.'
       : 'Publishing, sending, and spending are outside the F.R.A.Y.M.U.S. MVP permission set. Nothing was sent.';
-    updateTool.run('blocked', JSON.stringify({ executed: false, reason }), Date.now(), stepId);
-    return { id: stepId, status: 'blocked', executed: false, reason };
+    updateTool.run('blocked', JSON.stringify({ executed: false, reason, decidedBy: by }), Date.now(), stepId);
+    return { id: stepId, status: 'blocked', executed: false, reason, decidedBy: by };
   }
 
   return { start, cancel, decide, session, suggest: SUGGESTED_PROMPTS, classify, proposeSkill, brain, deck: CAPABILITY_DECK, agentId: AGENT_ID };
