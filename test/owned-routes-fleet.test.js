@@ -14,6 +14,7 @@ copyFileSync(new URL('../agents/concierge.md', import.meta.url), join(root, 'age
 process.env.CHANDRA_DATA_DIR = join(root, 'data');
 
 const calls = []; // streamed agent chat calls: { user, hadToolResult }
+let failReplies = false;
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', c => { body += c; });
@@ -28,6 +29,7 @@ const server = http.createServer((req, res) => {
       message = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'test.echo', arguments: { text: user.match(/echo (.+)$/i)[1] } } }] };
     } else message = { role: 'assistant', content: 'done' };
     if (b.stream) calls.push({ user, hadToolResult: last.role === 'tool' });
+    if (b.stream && failReplies && last.role === 'tool') { res.statusCode = 500; return res.end('{"error":"model busy"}'); }
     res.setHeader('content-type', 'application/x-ndjson');
     if (b.stream) { res.write(JSON.stringify({ message }) + '\n'); res.end(JSON.stringify({ message: { role: 'assistant', content: '' }, done: true }) + '\n'); }
     else res.end(JSON.stringify({ message, done: true }));
@@ -65,6 +67,14 @@ test('two runs teach a route; the third is answered by it with one model call in
   assert.equal(d.decision, 'routed');
   assert.equal(d.outcome, 'ok');
   assert.match(d.why, /please echo \{x\}/);
+
+  // no machine free to word the reply: the routed run answers from the tool's own result instead of failing
+  failReplies = true;
+  const r4 = await fleet.runAgentAndWait('local', 'concierge', 'please echo zeta', null, 30_000);
+  failReplies = false;
+  assert.equal(r4.status, 'done');
+  assert.match(r4.lastReply, /Answered by Chandra's owned route \(test\.echo\)/);
+  assert.match(r4.lastReply, /zeta/);
   server.close(); server.closeAllConnections();
   // the folder (chandra-test-data-*) is swept by scripts/run-tests.mjs: deleting it here, with the database still open, blocks on Windows
 });

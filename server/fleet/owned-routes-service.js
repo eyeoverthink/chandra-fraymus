@@ -44,6 +44,20 @@ export function ensureRunIndex(database = db) {
   catch (e) { console.error('[owned-routes] run index:', e.message); return false; }
 }
 
+/** A tool result that did not do the job: an error, or it found nothing (found:false, ok:false, an empty result list). */
+export function resultFailed(content) {
+  const text = String(content || '');
+  if (/"error"\s*:/.test(text.slice(0, 400))) return 'tool_error';
+  const r = parse(text, null);
+  const v = r && typeof r === 'object' && 'result' in r ? r.result : r;
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    if (v.found === false || v.ok === false) return 'empty';
+    for (const k of ['results', 'matches', 'items', 'hits']) if (Array.isArray(v[k]) && v[k].length === 0) return 'empty';
+  }
+  if (Array.isArray(v) && v.length === 0) return 'empty';
+  return null;
+}
+
 const emit = (data) => { try { publish('system.routes', 'owned-routes', data); } catch (e) { console.error('[owned-routes] bus:', e.message); } };
 const retired = () => new Set(db.prepare('SELECT route_key FROM route_retired').all().map(r => r.route_key));
 const exampleRows = () => db.prepare('SELECT run_id AS run, task, tool, args FROM route_examples ORDER BY id').all().map(r => ({ ...r, args: parse(r.args, {}) }));
@@ -81,7 +95,7 @@ export function recordExample(runId, { database = db, fanout = false } = {}) {
     const run = database.prepare('SELECT id, thread_id, status FROM runs WHERE id = ?').get(runId);
     if (!run || run.status !== 'done') return false;
     const tools = database.prepare("SELECT content, name FROM messages WHERE run_id = ? AND role = 'tool'").all(runId);
-    if (tools.length !== 1 || /"error"\s*:/.test(String(tools[0].content || '').slice(0, 400))) return false;
+    if (tools.length !== 1 || resultFailed(tools[0].content)) return false; // found nothing is not something to own
     const call = database.prepare("SELECT id, tool_calls FROM messages WHERE run_id = ? AND role = 'assistant' AND tool_calls IS NOT NULL ORDER BY id LIMIT 1").get(runId);
     const calls = parse(call?.tool_calls, []);
     if (calls.length !== 1) return false;
@@ -169,6 +183,7 @@ export function recordDecision({ runId, agentId, task, decision, route, why }) {
   try {
     const key = taskKey(task || '');
     const recent = db.prepare(`SELECT id, route_key FROM route_decisions WHERE task_key = ? AND decision = 'routed' AND outcome = 'ok' AND created_at > ? ORDER BY id DESC LIMIT 1`).get(key, now() - ASKED_AGAIN_MS);
+    // (a trial or a script asking the same words on purpose is not a person dissatisfied: callers can pass askedAgain: false)
     if (recent) strike(recent.id, recent.route_key, 'asked_again');
     db.prepare(`INSERT INTO route_decisions (run_id, agent_id, task, task_key, decision, kind, route_key, tool, args, why, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(runId, agentId || null, String(task || '').slice(0, 1000), key, decision, route?.kind || null, route?.routeKey || null, route?.tool || null, route ? JSON.stringify(route.args) : null, why || route?.why || null, now());
@@ -178,7 +193,7 @@ export function recordDecision({ runId, agentId, task, decision, route, why }) {
 
 function strike(decisionId, routeKey, outcome) {
   db.prepare('UPDATE route_decisions SET outcome = ?, settled_at = ? WHERE id = ?').run(outcome, now(), decisionId);
-  const strikes = db.prepare(`SELECT COUNT(*) c FROM route_decisions WHERE route_key = ? AND outcome IN ('tool_error', 'run_error', 'asked_again')`).get(routeKey).c;
+  const strikes = db.prepare(`SELECT COUNT(*) c FROM route_decisions WHERE route_key = ? AND outcome IN ('tool_error', 'run_error', 'asked_again', 'empty')`).get(routeKey).c;
   emit({ action: 'route_strike', routeKey, outcome, strikes });
   if (strikes >= STRIKES_TO_RETIRE) {
     db.prepare('INSERT OR IGNORE INTO route_retired (route_key, reason, strikes, retired_at) VALUES (?, ?, ?, ?)').run(routeKey, outcome, strikes, now());
@@ -191,11 +206,14 @@ function strike(decisionId, routeKey, outcome) {
 /** Called when a run ends: settles a routed decision (ok or a strike) and learns from decisive runs. */
 export function settleRun(runId, { status, fanout = false } = {}) {
   try {
-    const d = db.prepare(`SELECT id, route_key FROM route_decisions WHERE run_id = ? AND decision = 'routed' AND outcome IS NULL`).get(runId);
+    const d = db.prepare(`SELECT id, route_key, kind FROM route_decisions WHERE run_id = ? AND decision = 'routed' AND outcome IS NULL`).get(runId);
     if (d) {
-      const res = db.prepare("SELECT content FROM messages WHERE run_id = ? AND role = 'tool' ORDER BY id LIMIT 1").get(runId)?.content || '';
-      const outcome = status !== 'done' ? 'run_error' : /"error"\s*:/.test(String(res).slice(0, 400)) ? 'tool_error' : 'ok';
-      if (outcome === 'ok') db.prepare('UPDATE route_decisions SET outcome = ?, settled_at = ? WHERE id = ?').run('ok', now(), d.id);
+      const res = db.prepare("SELECT content FROM messages WHERE run_id = ? AND role = 'tool' ORDER BY id LIMIT 1").get(runId)?.content;
+      const failed = res == null ? null : resultFailed(res);
+      // what counts against a route is what the route did: its tool call. A run that died afterwards (no machine free
+      // to write the reply) is not the route's fault. A frame that found nothing is right about the words, short of data.
+      const outcome = res == null ? 'run_error' : failed === 'tool_error' ? 'tool_error' : failed === 'empty' ? (d.kind === 'exact' ? 'empty' : 'empty_value') : status !== 'done' ? 'reply_failed' : 'ok';
+      if (['ok', 'empty_value', 'reply_failed'].includes(outcome)) db.prepare('UPDATE route_decisions SET outcome = ?, settled_at = ? WHERE id = ?').run(outcome, now(), d.id);
       else strike(d.id, d.route_key, outcome);
     }
     if (status === 'done') recordExample(runId, { fanout });

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { routeFor, recordDecision, settleRun } from './owned-routes-service.js';
+import { routeFor, recordDecision, settleRun, resultFailed } from './owned-routes-service.js';
 import { watch, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DATA_DIR, OLLAMA_URL, mayRecoverAtBoot } from '../config.js';
@@ -674,11 +674,12 @@ async function driveRun(runId, depth = 0) {
   // Owned routes (eyeoverthink-agency skill-first routing): a request Chandra already owns is answered by its learned
   // tool call instead of the model's first reply. Top-level, non-group runs only; the call still runs through
   // approvals, receipts and deadlines below. Every top-level decision is recorded with its reason.
-  let ownedCall = null;
+  let ownedCall = null, routedThisRun = false;
   if (depth === 0 && !(run.steps > 0) && !fanoutRuns.has(runId) && lastUserMsg?.content) {
     const route = routeFor(lastUserMsg.content, { permitted: new Set(permitted.map(t => t.name)) });
     recordDecision({ runId, agentId: agent.id, task: lastUserMsg.content, decision: route ? 'routed' : 'no_route', route, why: route ? route.why : 'no owned route fits these words' });
     if (route) {
+      routedThisRun = true;
       ownedCall = { content: null, tool_calls: [{ id: `route_${runId.slice(0, 8)}`, function: { name: route.tool, arguments: route.args } }] };
       ledger.record('fleet.owned_route', { agent: agent.id, runId, tool: route.tool, kind: route.kind, why: route.why }, 'fleet');
       broadcastFn('fleet', { type: 'owned_route', runId, agentId: agent.id, tool: route.tool, kind: route.kind, why: route.why });
@@ -728,6 +729,21 @@ async function driveRun(runId, depth = 0) {
     if (ownedCall) { res = ownedCall; ownedCall = null; } else try {
       res = await chat(messages, tools, runModel, { runId, agentId: agent.id });
     } catch (e) {
+      // An owned route already did the work: when no machine is free to word the reply, answer from the tool's own result
+      // instead of failing the run (measured 2026-12-07: five routed runs died this way while fraymus-home was busy).
+      if (routedThisRun) {
+        const toolMsg = db.prepare("SELECT name, content FROM messages WHERE run_id = ? AND role = 'tool' ORDER BY id DESC LIMIT 1").get(runId);
+        if (toolMsg?.content && !resultFailed(toolMsg.content)) {
+          let body = toolMsg.content; try { const j = JSON.parse(toolMsg.content); body = JSON.stringify(j.result ?? j, null, 1); } catch {}
+          addMsg(run.thread_id, runId, { role: 'assistant', content: `Answered by Chandra's owned route (${toolMsg.name}). No model was free to word the reply (${String(e.message).slice(0, 120)}), so here is the result as the tool gave it:
+
+${body.slice(0, 3000)}` });
+          ledger.record('fleet.owned_route_reply_fallback', { agent: agent.id, runId, tool: toolMsg.name, error: String(e.message).slice(0, 200) }, 'fleet');
+          setRun(runId, { status: 'done', steps: step + 1 });
+          broadcastFn('fleet', { type: 'done', runId, status: 'done' });
+          return;
+        }
+      }
       // Harness Law 2: Salvage on crash — persist partial history before death
       salvageOnCrash(runId, agent.id, e, step, run.thread_id);
       setRun(runId, { status: 'error', error: e.message });

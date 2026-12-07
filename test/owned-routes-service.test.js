@@ -80,3 +80,31 @@ test('the history pass only looks at messages newer than the last pass', () => {
   assert.equal(svc.backfillExamples(), 1, 'a run after the watermark is picked up');
   assert.equal(svc.backfillExamples(), 0);
 });
+
+test('found-nothing results are failures: never examples, a strike on exact routes, none on frames or a lost reply', () => {
+  assert.equal(svc.resultFailed('{"result":{"found":false,"name":"Emu War"}}'), 'empty');
+  assert.equal(svc.resultFailed('{"result":{"results":[]}}'), 'empty');
+  assert.equal(svc.resultFailed('{"error":"boom"}'), 'tool_error');
+  assert.equal(svc.resultFailed('{"result":{"found":true,"lat":1}}'), null);
+  // the agent's own call that found nothing is not learned (the trial's "Emu War" misroute)
+  fakeRun('where exactly did the emu war happen and why', 'map.find_place', { name: 'Emu War' }, { result: '{"result":{"found":false}}' });
+  fakeRun('where exactly did the emu war happen and why', 'map.find_place', { name: 'Emu War' }, { result: '{"result":{"found":false}}' });
+  svc.backfillExamples(); svc.relearn();
+  assert.equal(svc.routeFor('Where exactly did the Emu War happen, and why?'), null);
+
+  // a frame that found nothing for one value is not struck; nor is a run whose reply could not be written
+  const frameTask = 'Where exactly is Nowhere Street, Oakland?';
+  const fr = svc.routeFor(frameTask);
+  assert.equal(fr.kind, 'frame');
+  for (let i = 0; i < 2; i++) {
+    const id = fakeRun(frameTask, fr.tool, fr.args, { result: '{"result":{"found":false}}' });
+    svc.recordDecision({ runId: id, task: `${frameTask} ${i}`, decision: 'routed', route: fr });
+    svc.settleRun(id, { status: 'done' });
+  }
+  const lost = fakeRun(frameTask, fr.tool, fr.args, { status: 'error' });
+  svc.recordDecision({ runId: lost, task: `${frameTask} x`, decision: 'routed', route: fr });
+  svc.settleRun(lost, { status: 'error' });
+  assert.ok(svc.routeFor(frameTask), 'still owned');
+  const outcomes = svc.routesStatus({ limit: 10 }).recent.map(d => d.outcome);
+  assert.ok(outcomes.includes('empty_value') && outcomes.includes('reply_failed'));
+});
