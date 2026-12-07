@@ -64,13 +64,13 @@ export function noteToolCall(runId, { tool, args, result, ms = null, refused = n
 }
 
 /** A decision on an approval, minted at once. Never throws; returns the receipt id or null. */
-export function receiptForApproval({ approvalId, runId, tool, args, decision, result = null, ms = null, decidedBy = 'operator', agentId = null, requestedAt = null }) {
+export function receiptForApproval({ approvalId, runId, tool, args, decision, result = null, ms = null, decidedBy = 'operator', decidedVia = null, agentId = null, requestedAt = null }) {
   try {
     const k = signingKey(), t = now();
     const argsSha256 = sha(args ?? {});
     const events = [
       { kind: 'approval.requested', ts: iso(requestedAt || t), actor: agentId || 'chandra', data: { approvalId, runId, tool, argsSha256 } },
-      { kind: 'approval.decided', ts: iso(t), actor: decidedBy, data: { approvalId, decision } },
+      { kind: 'approval.decided', ts: iso(t), actor: decidedBy, data: { approvalId, decision, ...(decidedVia ? { via: decidedVia.via, tokenId: decidedVia.tokenId } : {}) } },
     ];
     const rSan = { approvalId, runId, tool, argsSha256, decision, executed: decision === 'approved' };
     if (decision === 'approved') {

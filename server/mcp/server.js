@@ -95,7 +95,7 @@ function buildToolHandlers(principal) {
     run_agent: { ...schemas.run_agent, handler: guard('run', a => runAgentAndWait(uid, a.agentId, a.message, a.threadId, (a.waitSeconds || 120) * 1000)) },
     list_threads: { ...schemas.list_threads, handler: guard('read', () => listThreads(uid)) },
     get_thread: { ...schemas.get_thread, handler: guard('read', ({ id }) => { const t = getThread(uid, id); if (!t) throw new Error('thread not found'); return t; }) },
-    decide_approval: { ...schemas.decide_approval, handler: guard('admin', ({ approvalId, approve }) => decideApproval(uid, approvalId, approve)) },
+    decide_approval: { ...schemas.decide_approval, handler: guard('admin', ({ approvalId, approve }) => decideApproval(uid, approvalId, approve, { via: principal.via, tokenId: principal.tokenId || null })) },
     call_tool: { ...schemas.call_tool, handler: guard('admin', ({ name, arguments: args }) => callToolDirect(uid, name, args)) },
     list_mcp_servers: { ...schemas.list_mcp_servers, handler: guard('read', () => mcpServers()) },
     import_mcp_server: { ...schemas.import_mcp_server, handler: guard('admin', a => importServers(a)) },
