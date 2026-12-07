@@ -33,7 +33,18 @@ export function flatBudget(seconds, pace = FLAT_PACE) {
   const shots = Math.min(28, Math.max(4, Math.round(total / pace.lineWords)));
   return { shots, minShots: Math.max(4, shots - 2), maxShots: shots + 3, words: total };
 }
-export const flatSeconds = (shots, pace = FLAT_PACE) => +(pace.tail + shots.reduce((s, x) => s + String(x.say || '').replace(/[^A-Za-z0-9]/g, '').length / pace.cps, 0)).toFixed(1);
+/**
+ * The length the request itself named (explicitly or in its words), or null when the plan only carries the default.
+ * A named length is a promise: the film is conformed to it and rule 12 is never waived for it.
+ */
+export function askedSeconds(plan) {
+  if (!plan || !(Number(plan.seconds) > 0)) return null;
+  if (plan.lengthAsked === true) return Number(plan.seconds);
+  if (plan.lengthAsked === false) return null;
+  const why = String(plan.decided?.seconds?.why || '');
+  return why && !/^default/i.test(why) ? Number(plan.seconds) : null;
+}
+export const flatSeconds =(shots, pace = FLAT_PACE) => +(pace.tail + shots.reduce((s, x) => s + String(x.say || '').replace(/[^A-Za-z0-9]/g, '').length / pace.cps, 0)).toFixed(1);
 
 /** The rules, numbered. `hard` rules send a plan back; the others are reported with the film. */
 export const RULES = Object.freeze([
@@ -279,6 +290,9 @@ export function normalizeFlat(raw, plan, { final = false } = {}) {
   // an act telling the wrong story is told so first: fixing its props or its length would not help
   const failed = rules.filter(r => r.hard && !r.ok).sort((a, b) => (b.n === 18) - (a.n === 18));
   if (failed.length && !final) return { ...base, ok: false, reason: failed.slice(0, 2).map(r => `Rule ${r.n}: ${reasons[r.n]}`).join(' ') };
+  // a length the request named is not waived on the last attempt: a 30 s spot that runs 20 s is refused, not padded
+  // with ten seconds of a held frame (the Lumo commercial, 2026-12-07: 19.87 s for 30 asked, rule 12 failed, kept)
+  if (failed.some(r => r.n === 12) && askedSeconds(plan)) return { ...base, ok: false, reason: `Rule 12 (the length was asked for): ${reasons[12]}` };
   // last resort: repair what can be repaired without the writer, and say so
   if (failed.some(r => r.n === 7)) { for (const s of shots) if (!s.cast.some(c => c.who === LEAD) && s.cast.length < 3 && shots.filter(x => x.cast.some(c => c.who === LEAD)).length < Math.ceil(shots.length / 2)) s.cast.unshift({ who: LEAD, feel: 'curious', at: null, act: 'idle' }); fixes.push(`${LEAD} added to shots to keep the lead on screen`); }
   if (failed.some(r => r.n === 17)) { const key = x => new Set(words(x.say.toLowerCase().replace(/[^a-z0-9 ]/g, ' ')).filter(w => w.length > 2)); const alike = (o, t) => { const inter = [...o].filter(w => t.has(w)).length, uni = new Set([...o, ...t]).size; return uni && inter / uni >= 0.5; }; const kept = []; for (let i = shots.length - 1; i >= 0; i--) { const k = key(shots[i]); if (kept.some(o => alike(o, k))) shots.splice(i, 1); else kept.push(k); } fixes.push('lines that repeated an earlier line were removed'); }
