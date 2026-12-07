@@ -9,6 +9,7 @@
  * two strikes retire the route.
  * Design: docs/superpowers/specs/2026-12-06-owned-routes-design.md
  */
+import { Worker } from 'node:worker_threads';
 import { db } from '../db.js';
 import { publish } from './bus.js';
 import { learnExact, learnFrames, induce, frameKey, frameText, bestMatch, taskKey, grounded, match } from './owned-routes.js';
@@ -36,6 +37,12 @@ function ensureTables() {
 }
 try { ensureTables(); } catch (e) { console.error('[owned-routes] table setup failed:', e.message); }
 
+/** Every per-run lookup here is by messages.run_id, which had no index: one full scan of messages per run. */
+export function ensureRunIndex(database = db) {
+  try { database.exec('CREATE INDEX IF NOT EXISTS idx_msg_run ON messages(run_id, role)'); return true; }
+  catch (e) { console.error('[owned-routes] run index:', e.message); return false; }
+}
+
 const emit = (data) => { try { publish('system.routes', 'owned-routes', data); } catch (e) { console.error('[owned-routes] bus:', e.message); } };
 const retired = () => new Set(db.prepare('SELECT route_key FROM route_retired').all().map(r => r.route_key));
 const exampleRows = () => db.prepare('SELECT run_id AS run, task, tool, args FROM route_examples ORDER BY id').all().map(r => ({ ...r, args: parse(r.args, {}) }));
@@ -45,12 +52,14 @@ const exampleRows = () => db.prepare('SELECT run_id AS run, task, tool, args FRO
  * Decisive = top-level run, done, exactly one tool call in the whole run, its result not an error.
  */
 export function backfillExamples(database = db) {
+  ensureRunIndex(database);
+  // one pass over messages, grouped (a per-run COUNT subquery scanned the whole table once per run and froze the server)
+  const have = new Set(database.prepare('SELECT run_id FROM route_examples').all().map(r => r.run_id));
   const rows = database.prepare(`
-    SELECT r.id, r.thread_id, r.created_at FROM runs r WHERE r.status = 'done'
-      AND (SELECT COUNT(*) FROM messages m WHERE m.run_id = r.id AND m.role = 'tool') = 1
-      AND NOT EXISTS (SELECT 1 FROM route_examples e WHERE e.run_id = r.id)`).all();
+    SELECT m.run_id AS id FROM messages m JOIN runs r ON r.id = m.run_id
+      WHERE m.role = 'tool' AND r.status = 'done' GROUP BY m.run_id HAVING COUNT(*) = 1`).all().filter(r => !have.has(r.id));
   let added = 0;
-  const tx = database.transaction(() => { for (const r of rows) if (recordExample(r.id, { database, quiet: true })) added++; });
+  const tx = database.transaction(() => { for (const r of rows) if (recordExample(r.id, { database })) added++; });
   tx();
   return added;
 }
@@ -88,6 +97,27 @@ export function relearn() {
   return { exact: state.exact.size, frames: state.frames.length, examples: examples.length };
 }
 
+/** relearn() off the main thread: the pairwise frame search takes seconds on the real store. Single-flight. */
+let relearning = null;
+export function relearnAsync() {
+  if (relearning) return relearning;
+  const examples = exampleRows(), gone = [...retired()];
+  relearning = new Promise((resolve, reject) => {
+    const w = new Worker(new URL('./owned-routes-worker.js', import.meta.url), { workerData: { examples } });
+    w.once('message', (m) => {
+      if (m.error) return reject(new Error(m.error));
+      const g = new Set(gone);
+      state.exact = new Map(m.exact.filter(e => !NEVER_ROUTE.has(e.tool)).map(e => [e.key, { ...e, routeKey: `exact|${e.tool}|${e.key}` }]).filter(([, e]) => !g.has(e.routeKey)));
+      state.frames = m.frames.filter(f => !NEVER_ROUTE.has(f.tool) && !g.has(`frame|${f.key}`)).map(f => ({ ...f, routeKey: `frame|${f.key}` }));
+      state.loadedAt = now(); state.examples = examples.length;
+      resolve({ exact: state.exact.size, frames: state.frames.length, examples: examples.length, ms: m.ms });
+    });
+    w.once('error', reject);
+    w.once('exit', (code) => { if (code) reject(new Error(`route worker exited ${code}`)); });
+  }).finally(() => { relearning = null; });
+  return relearning;
+}
+
 function learnIncrementally(e) {
   if (!state.loadedAt) return;
   const k = taskKey(e.task);
@@ -114,7 +144,7 @@ function learnIncrementally(e) {
 export function routeFor(task, { permitted } = {}) {
   if (!state.enabled || typeof task !== 'string' || !task.trim()) return null;
   try {
-    if (!state.loadedAt) relearn();
+    if (!state.loadedAt) return null; // still loading (startOwnedRoutes): never learn on a run's path
     const allowed = (tool) => !permitted || permitted.has(tool);
     const ex = state.exact.get(taskKey(task));
     if (ex && allowed(ex.tool)) return { kind: 'exact', routeKey: ex.routeKey, tool: ex.tool, args: ex.args, why: `the same words were answered by ${ex.tool} ${ex.support} times` };
@@ -163,11 +193,11 @@ export function settleRun(runId, { status, fanout = false } = {}) {
 }
 
 export function routesStatus({ limit = 30 } = {}) {
-  if (!state.loadedAt) relearn();
   const q = (sql, ...a) => db.prepare(sql).all(...a);
   const since = now() - 24 * 3600_000;
   return {
     enabled: state.enabled,
+    loaded: !!state.loadedAt,
     examples: state.examples,
     owned: {
       exact: [...state.exact.values()].map(e => ({ tool: e.tool, words: e.key.slice(0, 120), support: e.support })),
@@ -183,9 +213,12 @@ export function routesStatus({ limit = 30 } = {}) {
 /** Load the store a minute after start (from history once), so boot is not slowed. */
 export function startOwnedRoutes() {
   if (!state.enabled) return { on: false, why: 'OWNED_ROUTES=0' };
-  const t = setTimeout(() => {
-    try { const added = backfillExamples(); const r = relearn(); console.log(`owned routes: ${r.exact} exact, ${r.frames} frames from ${r.examples} examples (${added} added from history)`); }
-    catch (e) { console.error('[owned-routes] start:', e.message); }
+  const t = setTimeout(async () => {
+    try {
+      const t0 = now(); const added = backfillExamples(); const backfillMs = now() - t0;
+      const r = await relearnAsync();
+      console.log(`owned routes: ${r.exact} exact, ${r.frames} frames from ${r.examples} examples (${added} added from history in ${backfillMs} ms; learned in a worker in ${r.ms} ms)`);
+    } catch (e) { console.error('[owned-routes] start:', e.message); }
   }, 60_000);
   t.unref?.();
   return { on: true };
@@ -205,7 +238,7 @@ export function createRoutesTools() {
 export function installRoutesRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
   app.get('/api/routes', route((req, res) => res.json(routesStatus({ limit: Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 30)) }))));
-  app.post('/api/routes/relearn', route((req, res) => res.json(relearn())));
+  app.post('/api/routes/relearn', route(async (req, res) => res.json(await relearnAsync())));
   app.post('/api/routes/test', route((req, res) => {
     const task = String(req.body?.task || '');
     if (!task) return res.status(400).json({ error: 'task (string) is required' });
