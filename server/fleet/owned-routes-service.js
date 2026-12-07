@@ -33,6 +33,7 @@ function ensureTables() {
     CREATE INDEX IF NOT EXISTS idx_route_decisions_created ON route_decisions(created_at);
     CREATE INDEX IF NOT EXISTS idx_route_decisions_run ON route_decisions(run_id);
     CREATE TABLE IF NOT EXISTS route_retired (route_key TEXT PRIMARY KEY, reason TEXT, strikes INTEGER, retired_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS route_state (key TEXT PRIMARY KEY, value INTEGER);
   `);
 }
 try { ensureTables(); } catch (e) { console.error('[owned-routes] table setup failed:', e.message); }
@@ -54,12 +55,21 @@ const exampleRows = () => db.prepare('SELECT run_id AS run, task, tool, args FRO
 export function backfillExamples(database = db) {
   ensureRunIndex(database);
   // one pass over messages, grouped (a per-run COUNT subquery scanned the whole table once per run and froze the server)
+  // watermark: each boot looks only at messages newer than the last pass (re-scanning the whole live store took 3.9 s
+  // on the main thread even when nothing was new). recordExample re-counts a run's tool messages through the index.
+  const since = database.prepare("SELECT value FROM route_state WHERE key = 'backfill_msg_id'").get()?.value
+    // a store filled before the watermark existed starts from its newest example (an indexed lookup), not from zero
+    ?? database.prepare('SELECT MAX(m.id) m FROM route_examples e JOIN messages m ON m.run_id = e.run_id').get()?.m ?? 0;
+  const top = database.prepare('SELECT MAX(id) m FROM messages').get()?.m || 0;
   const have = new Set(database.prepare('SELECT run_id FROM route_examples').all().map(r => r.run_id));
   const rows = database.prepare(`
-    SELECT m.run_id AS id FROM messages m JOIN runs r ON r.id = m.run_id
-      WHERE m.role = 'tool' AND r.status = 'done' GROUP BY m.run_id HAVING COUNT(*) = 1`).all().filter(r => !have.has(r.id));
+    SELECT DISTINCT m.run_id AS id FROM messages m JOIN runs r ON r.id = m.run_id
+      WHERE m.id > ? AND m.id <= ? AND m.role = 'tool' AND r.status = 'done'`).all(since, top).filter(r => !have.has(r.id));
   let added = 0;
-  const tx = database.transaction(() => { for (const r of rows) if (recordExample(r.id, { database })) added++; });
+  const tx = database.transaction(() => {
+    for (const r of rows) if (recordExample(r.id, { database })) added++;
+    database.prepare("INSERT INTO route_state (key, value) VALUES ('backfill_msg_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(top);
+  });
   tx();
   return added;
 }

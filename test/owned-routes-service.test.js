@@ -72,3 +72,11 @@ test('a new decisive run teaches a frame without a full relearn', () => {
   assert.equal(r?.tool, 'map.find_place');
   assert.deepEqual(r.args, { name: '500 Market Street, Oakland' });
 });
+
+test('the history pass only looks at messages newer than the last pass', () => {
+  const before = svc.backfillExamples();
+  assert.equal(before, 0, 'nothing new since the last pass');
+  fakeRun('where exactly is 9 Main St, Oakland', 'map.find_place', { name: '9 Main St, Oakland' });
+  assert.equal(svc.backfillExamples(), 1, 'a run after the watermark is picked up');
+  assert.equal(svc.backfillExamples(), 0);
+});
