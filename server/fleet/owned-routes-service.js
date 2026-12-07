@@ -12,6 +12,7 @@
 import { Worker } from 'node:worker_threads';
 import { db } from '../db.js';
 import { publish } from './bus.js';
+import { adoptedSkills, candidates as crystalCandidates, crystallizeOne, liveDeps, crystallizationStatus } from './route-crystallizer.js';
 import { learnExact, learnFrames, induce, frameKey, frameText, bestMatch, taskKey, grounded, match } from './owned-routes.js';
 
 export const ASKED_AGAIN_MS = 10 * 60_000;
@@ -20,7 +21,8 @@ export const NEVER_ROUTE = new Set(['tools.search', 'tools.load', 'perspective_s
 
 const now = () => Date.now();
 const parse = (s, d) => { try { return s ? JSON.parse(s) : d; } catch { return d; } };
-const state = { exact: new Map(), frames: [], loadedAt: 0, examples: 0, enabled: process.env.OWNED_ROUTES !== '0' };
+const state = { exact: new Map(), frames: [], skills: new Map(), loadedAt: 0, examples: 0, enabled: process.env.OWNED_ROUTES !== '0', crystallizing: null };
+const loadSkills = () => { try { state.skills = adoptedSkills(); } catch (e) { console.error('[owned-routes] adopted skills:', e.message); } };
 
 function ensureTables() {
   db.exec(`
@@ -119,7 +121,7 @@ export function relearn() {
   const gone = retired();
   state.exact = new Map(learnExact(examples).filter(e => !NEVER_ROUTE.has(e.tool)).map(e => [e.key, { ...e, routeKey: `exact|${e.tool}|${e.key}` }]).filter(([, e]) => !gone.has(e.routeKey)));
   state.frames = learnFrames(examples).filter(f => !NEVER_ROUTE.has(f.tool) && !gone.has(`frame|${f.key}`)).map(f => ({ ...f, routeKey: `frame|${f.key}` }));
-  state.loadedAt = now(); state.examples = examples.length;
+  state.loadedAt = now(); state.examples = examples.length; loadSkills();
   return { exact: state.exact.size, frames: state.frames.length, examples: examples.length };
 }
 
@@ -135,7 +137,7 @@ export function relearnAsync() {
       const g = new Set(gone);
       state.exact = new Map(m.exact.filter(e => !NEVER_ROUTE.has(e.tool)).map(e => [e.key, { ...e, routeKey: `exact|${e.tool}|${e.key}` }]).filter(([, e]) => !g.has(e.routeKey)));
       state.frames = m.frames.filter(f => !NEVER_ROUTE.has(f.tool) && !g.has(`frame|${f.key}`)).map(f => ({ ...f, routeKey: `frame|${f.key}` }));
-      state.loadedAt = now(); state.examples = examples.length;
+      state.loadedAt = now(); state.examples = examples.length; loadSkills();
       resolve({ exact: state.exact.size, frames: state.frames.length, examples: examples.length, ms: m.ms });
     });
     w.once('error', reject);
@@ -174,6 +176,13 @@ export function routeFor(task, { permitted } = {}) {
     const allowed = (tool) => !permitted || permitted.has(tool);
     const ex = state.exact.get(taskKey(task));
     if (ex && allowed(ex.tool)) return { kind: 'exact', routeKey: ex.routeKey, tool: ex.tool, args: ex.args, why: `the same words were answered by ${ex.tool} ${ex.support} times` };
+    // a frame whose calculation was crystallized into a skill goes to the skill: no model at all
+    const sm = bestMatch(state.frames.filter(f => state.skills.has(f.key)), task);
+    if (sm) {
+      const sk = state.skills.get(sm.frame.key);
+      const routeKey = `skill|${sm.frame.key}`;
+      if (allowed(sk.skill) && !retired().has(routeKey)) return { kind: 'skill', routeKey, tool: sk.skill, args: { text: sm.slot }, why: `fits "${frameText(sm.frame)}"; crystallized into ${sk.skill} (evidence ${sk.tier}); slot = "${sm.slot}"` };
+    }
     const m = bestMatch(state.frames.filter(f => allowed(f.tool)), task);
     if (m && grounded(m.args, task)) return { kind: 'frame', routeKey: m.frame.routeKey, tool: m.tool, args: m.args, why: `fits "${frameText(m.frame)}" (learned from ${m.frame.support} different values); slot = "${m.slot}"` };
     return null;
@@ -235,10 +244,25 @@ export function routesStatus({ limit = 30 } = {}) {
       frames: state.frames.map(f => ({ tool: f.tool, frame: frameText(f), support: f.support })),
     },
     last24h: q(`SELECT decision, outcome, COUNT(*) n FROM route_decisions WHERE created_at > ? GROUP BY decision, outcome`, since),
+    skills: [...state.skills.entries()].map(([k, v]) => ({ frame: state.frames.find(f => f.key === k) ? frameText(state.frames.find(f => f.key === k)) : k, ...v })),
+    crystallizations: crystallizationStatus(),
     retired: q('SELECT route_key, reason, strikes, retired_at FROM route_retired ORDER BY retired_at DESC LIMIT 20'),
     recent: q('SELECT run_id, agent_id, decision, kind, tool, args, why, outcome, substr(task, 1, 160) AS task, created_at FROM route_decisions ORDER BY id DESC LIMIT ?', limit)
       .map(r => ({ ...r, args: parse(r.args, null) })),
   };
+}
+
+/**
+ * Turn one `reason` route with enough proved answers into a skill (route-crystallizer.js). Single-flight; at most one
+ * candidate per call. deps for tests.
+ */
+export async function crystallizeCycle({ deps } = {}) {
+  if (!state.loadedAt) return { skipped: 'routes not loaded' };
+  if (state.crystallizing) return { skipped: 'already crystallizing' };
+  const c = crystalCandidates(state.frames)[0];
+  if (!c) return { skipped: 'no reason route has enough proved answers yet' };
+  state.crystallizing = crystallizeOne(c, deps || await liveDeps());
+  try { const r = await state.crystallizing; loadSkills(); return r; } finally { state.crystallizing = null; }
 }
 
 /** Load the store a minute after start (from history once), so boot is not slowed. */
@@ -248,6 +272,8 @@ export function startOwnedRoutes() {
     try {
       const t0 = now(); const added = backfillExamples(); const backfillMs = now() - t0;
       const r = await relearnAsync();
+      const iv = setInterval(() => { crystallizeCycle().then(r => { if (!r.skipped) console.log(`route crystallizer: ${r.status} ${r.frame} ${r.skill || ''} ${r.reason || ''}`); }).catch(e => console.error('[owned-routes] crystallize:', e.message)); }, 30 * 60_000);
+      iv.unref?.();
       console.log(`owned routes: ${r.exact} exact, ${r.frames} frames from ${r.examples} examples (${added} added from history in ${backfillMs} ms; learned in a worker in ${r.ms} ms)`);
     } catch (e) { console.error('[owned-routes] start:', e.message); }
   }, 60_000);
@@ -270,6 +296,7 @@ export function installRoutesRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
   app.get('/api/routes', route((req, res) => res.json(routesStatus({ limit: Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 30)) }))));
   app.post('/api/routes/relearn', route(async (req, res) => res.json(await relearnAsync())));
+  app.post('/api/routes/crystallize', route(async (req, res) => res.json(await crystallizeCycle())));
   app.post('/api/routes/test', route((req, res) => {
     const task = String(req.body?.task || '');
     if (!task) return res.status(400).json({ error: 'task (string) is required' });
