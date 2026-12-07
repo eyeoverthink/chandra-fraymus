@@ -173,7 +173,7 @@ export function runSkillProcess(file, input, { timeoutMs = CALL_TIMEOUT_MS } = {
         if (unsafe) parseError = `result holds an integer beyond 2^53 (${unsafe}) as a JSON number, so it is not exact; return big integers as strings`;
         const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
         const ok = exitCode === 0 && output !== null && typeof output === 'object' && !unsafe;
-        resolvePromise({ ok, exitCode, timedOut: !!error?.killed, stdout: out.slice(0, 4000), stderr: String(stderr || '').slice(0, 2000), output, parseError, ms });
+        resolvePromise({ ok, exitCode, timedOut: !!error?.killed, stdout: out.slice(0, 4000), stderr: String(stderr || '').slice(0, 2000), output, parseError, ms, ...(unsafe ? { limit: 'unsafe_integer' } : {}) });
       });
     } catch (e) { return resolvePromise({ ok: false, exitCode: -1, timedOut: false, stdout: '', stderr: e.message, output: null, parseError: null, ms: now() - t0 }); }
     try { child.stdin.on('error', () => {}); child.stdin.end(JSON.stringify(input ?? {})); } catch (_) {}
@@ -479,7 +479,7 @@ export async function invokeSkill(id, input, ctx = {}) {
     db.prepare(`UPDATE forged_skills SET calls = calls + 1, failures = failures + ?, total_ms = total_ms + ?, last_called_at = ?, updated_at = ? WHERE id = ?`).run(r.ok ? 0 : 1, r.ms, t, t, id);
   } catch (e) { console.error('[skills] record call:', e.message); }
   if (!r.ok) maybeAutoRetire(id);
-  return r.ok ? { skill: row.name, output: r.output, ms: r.ms } : { skill: row.name, error: err, exitCode: r.exitCode, timedOut: r.timedOut, stderr: r.stderr.slice(0, 500), ms: r.ms };
+  return r.ok ? { skill: row.name, output: r.output, ms: r.ms } : { skill: row.name, error: err, ...(r.limit ? { limit: r.limit } : {}), exitCode: r.exitCode, timedOut: r.timedOut, stderr: r.stderr.slice(0, 500), ms: r.ms };
 }
 
 function maybeAutoRetire(id) {
