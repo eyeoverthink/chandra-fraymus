@@ -83,6 +83,28 @@ async function connectHttp(def) {
   }));
 }
 
+// Variables a child process needs to start and find its runtime. Nothing else from the server's environment
+// (provider API keys, MCP_ADMIN_TOKEN, CHANDRA_API_TOKEN, ...) reaches a stdio MCP server unless its config names
+// it in `env` (use "${ENV:NAME}" to forward a parent value deliberately).
+export const STDIO_BASE_ENV = Object.freeze(['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'HOME',
+  'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'COMSPEC', 'NODE_OPTIONS']);
+
+export function buildStdioChildEnv(defEnv = {}, parentEnv = process.env) {
+  const lookup = name => {
+    if (parentEnv[name] !== undefined) return parentEnv[name];
+    if (process.platform !== 'win32') return undefined;
+    const key = Object.keys(parentEnv).find(k => k.toUpperCase() === name); // Windows names are case-insensitive
+    return key === undefined ? undefined : parentEnv[key];
+  };
+  const env = {};
+  for (const name of STDIO_BASE_ENV) {
+    const value = lookup(name);
+    if (typeof value === 'string' && value !== '') env[name] = value;
+  }
+  for (const [k, v] of Object.entries(defEnv || {})) env[k] = subst(v);
+  return env;
+}
+
 /**
  * Hardened newline-delimited JSON-RPC 2.0 Stdio MCP client (shell: false, clean shutdown, ref/unref while busy).
  */
@@ -114,11 +136,9 @@ export class StdioMcpConnection {
   start() {
     const command = subst(this.def.command);
     const args = (this.def.args || []).map(a => subst(a));
-    const extraEnv = {};
-    for (const [k, v] of Object.entries(this.def.env || {})) extraEnv[k] = subst(v);
     const child = spawn(command, args, {
       cwd: this.def.cwd ? subst(this.def.cwd) : undefined,
-      env: { ...process.env, ...extraEnv },
+      env: buildStdioChildEnv(this.def.env),
       shell: false,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
