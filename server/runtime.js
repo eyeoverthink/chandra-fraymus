@@ -159,6 +159,7 @@ import { installSkillForgeRoutes } from './intelligence/skill-forge.js';
 import { installSkillMakeRoutes } from './intelligence/skill-make.js';
 import { installGeneralIntelligenceRoutes } from './intelligence/general-intelligence.js';
 import { installChandraTransformerRoutes } from './intelligence/chandra-transformer/service.js';
+import { installRoutesRoutes, startOwnedRoutes } from './fleet/owned-routes-service.js';
 import { installHivePeersRoutes } from './intelligence/hive-peers.js';
 import { installDebateRoutes } from './intelligence/debate.js';
 import { installModelRouterRoutes } from './intelligence/model-router.js';
@@ -429,6 +430,8 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installSkillForgeRoutes(app);
   installGeneralIntelligenceRoutes(app);
   installChandraTransformerRoutes(app);
+  installRoutesRoutes(app);
+  if (!process.env.NODE_TEST_CONTEXT && process.env.CHANDRA_NO_LOOPS !== '1') try { startOwnedRoutes(); } catch (e) { console.error('owned routes:', e.message); }
   installHivePeersRoutes(app);
   installDebateRoutes(app);
   installModelRouterRoutes(app);

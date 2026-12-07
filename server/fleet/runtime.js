@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { routeFor, recordDecision, settleRun } from './owned-routes-service.js';
 import { watch, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DATA_DIR, OLLAMA_URL, mayRecoverAtBoot } from '../config.js';
@@ -488,6 +489,8 @@ function setRun(runId, updates) {
       const agentId = db.prepare('SELECT model FROM runs WHERE id = ?').get(runId)?.model?.split(':')[0] || null;
       receiptForRun(runId, { status: updates.status, reply, agentId });
     } catch (e) { console.error('fleet: run receipt:', e.message); }
+    // owned routes: settle a routed run (ok or a strike) and learn from a run whose whole job was one tool call
+    settleRun(runId, { status: updates.status, fanout: fanoutRuns.has(runId) });
   }
 }
 
@@ -668,6 +671,20 @@ async function driveRun(runId, depth = 0) {
     } catch (_) {}
   }
 
+  // Owned routes (eyeoverthink-agency skill-first routing): a request Chandra already owns is answered by its learned
+  // tool call instead of the model's first reply. Top-level, non-group runs only; the call still runs through
+  // approvals, receipts and deadlines below. Every top-level decision is recorded with its reason.
+  let ownedCall = null;
+  if (depth === 0 && !(run.steps > 0) && !fanoutRuns.has(runId) && lastUserMsg?.content) {
+    const route = routeFor(lastUserMsg.content, { permitted: new Set(permitted.map(t => t.name)) });
+    recordDecision({ runId, agentId: agent.id, task: lastUserMsg.content, decision: route ? 'routed' : 'no_route', route, why: route ? route.why : 'no owned route fits these words' });
+    if (route) {
+      ownedCall = { content: null, tool_calls: [{ id: `route_${runId.slice(0, 8)}`, function: { name: route.tool, arguments: route.args } }] };
+      ledger.record('fleet.owned_route', { agent: agent.id, runId, tool: route.tool, kind: route.kind, why: route.why }, 'fleet');
+      broadcastFn('fleet', { type: 'owned_route', runId, agentId: agent.id, tool: route.tool, kind: route.kind, why: route.why });
+    }
+  }
+
   let narrationNudges = 0, loadNudged = false;
   for (let step = run.steps || 0; step < MAX_STEPS; step++) {
     // a run cancelled from outside (cancelRun, or a parent that gave up on its delegate) stops at its next step
@@ -708,7 +725,7 @@ async function driveRun(runId, depth = 0) {
     const messages = [{ role: 'system', content: sysContent }, ...getHistory(run.thread_id)];
 
     let res;
-    try {
+    if (ownedCall) { res = ownedCall; ownedCall = null; } else try {
       res = await chat(messages, tools, runModel, { runId, agentId: agent.id });
     } catch (e) {
       // Harness Law 2: Salvage on crash — persist partial history before death

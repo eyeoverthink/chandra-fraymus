@@ -1,0 +1,216 @@
+/**
+ * Owned routes — live store, decisions and strikes. The pure learning lives in owned-routes.js.
+ *
+ * Every finished top-level run whose whole job was one tool call that worked becomes an example. Examples give
+ * exact routes (same wording, same tool, twice) and frames (two wordings that differ in one stretch). At the start of
+ * a run the fleet asks routeFor(task): a hit replaces the model's FIRST reply with the owned tool call, which then
+ * runs through the normal path (approvals, receipts, deadlines). Every decision is a row saying why. A routed run
+ * that fails — the tool errors, the run errors, or the same words are asked again within minutes — is a strike;
+ * two strikes retire the route.
+ * Design: docs/superpowers/specs/2026-12-06-owned-routes-design.md
+ */
+import { db } from '../db.js';
+import { publish } from './bus.js';
+import { learnExact, learnFrames, induce, frameKey, frameText, bestMatch, taskKey, grounded, match } from './owned-routes.js';
+
+export const ASKED_AGAIN_MS = 10 * 60_000;
+export const STRIKES_TO_RETIRE = 2;
+export const NEVER_ROUTE = new Set(['tools.search', 'tools.load', 'perspective_shift', 'agent_remember', 'agent_recall', 'memory_search', 'cognition_process', 'intelligence_cycle', 'delegate_to_agent', 'swarm_initiate', 'arena_challenge']);
+
+const now = () => Date.now();
+const parse = (s, d) => { try { return s ? JSON.parse(s) : d; } catch { return d; } };
+const state = { exact: new Map(), frames: [], loadedAt: 0, examples: 0, enabled: process.env.OWNED_ROUTES !== '0' };
+
+function ensureTables() {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS route_examples (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT UNIQUE, task TEXT NOT NULL, task_key TEXT NOT NULL,
+      tool TEXT NOT NULL, args TEXT, created_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_route_examples_tool ON route_examples(tool);
+    CREATE INDEX IF NOT EXISTS idx_route_examples_key ON route_examples(task_key);
+    CREATE TABLE IF NOT EXISTS route_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, agent_id TEXT, task TEXT, task_key TEXT,
+      decision TEXT NOT NULL, kind TEXT, route_key TEXT, tool TEXT, args TEXT, why TEXT, outcome TEXT, created_at INTEGER NOT NULL, settled_at INTEGER);
+    CREATE INDEX IF NOT EXISTS idx_route_decisions_created ON route_decisions(created_at);
+    CREATE INDEX IF NOT EXISTS idx_route_decisions_run ON route_decisions(run_id);
+    CREATE TABLE IF NOT EXISTS route_retired (route_key TEXT PRIMARY KEY, reason TEXT, strikes INTEGER, retired_at INTEGER NOT NULL);
+  `);
+}
+try { ensureTables(); } catch (e) { console.error('[owned-routes] table setup failed:', e.message); }
+
+const emit = (data) => { try { publish('system.routes', 'owned-routes', data); } catch (e) { console.error('[owned-routes] bus:', e.message); } };
+const retired = () => new Set(db.prepare('SELECT route_key FROM route_retired').all().map(r => r.route_key));
+const exampleRows = () => db.prepare('SELECT run_id AS run, task, tool, args FROM route_examples ORDER BY id').all().map(r => ({ ...r, args: parse(r.args, {}) }));
+
+/**
+ * Copy decisive runs from history into route_examples (once; the UNIQUE run_id makes it idempotent).
+ * Decisive = top-level run, done, exactly one tool call in the whole run, its result not an error.
+ */
+export function backfillExamples(database = db) {
+  const rows = database.prepare(`
+    SELECT r.id, r.thread_id, r.created_at FROM runs r WHERE r.status = 'done'
+      AND (SELECT COUNT(*) FROM messages m WHERE m.run_id = r.id AND m.role = 'tool') = 1
+      AND NOT EXISTS (SELECT 1 FROM route_examples e WHERE e.run_id = r.id)`).all();
+  let added = 0;
+  const tx = database.transaction(() => { for (const r of rows) if (recordExample(r.id, { database, quiet: true })) added++; });
+  tx();
+  return added;
+}
+
+/** If this finished run was decisive, store it as an example. Returns true when stored. */
+export function recordExample(runId, { database = db, fanout = false } = {}) {
+  if (fanout) return false;
+  try {
+    const run = database.prepare('SELECT id, thread_id, status FROM runs WHERE id = ?').get(runId);
+    if (!run || run.status !== 'done') return false;
+    const tools = database.prepare("SELECT content, name FROM messages WHERE run_id = ? AND role = 'tool'").all(runId);
+    if (tools.length !== 1 || /"error"\s*:/.test(String(tools[0].content || '').slice(0, 400))) return false;
+    const call = database.prepare("SELECT id, tool_calls FROM messages WHERE run_id = ? AND role = 'assistant' AND tool_calls IS NOT NULL ORDER BY id LIMIT 1").get(runId);
+    const calls = parse(call?.tool_calls, []);
+    if (calls.length !== 1) return false;
+    const task = database.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' AND id < ? ORDER BY id DESC LIMIT 1").get(run.thread_id, call.id)?.content;
+    if (!task || typeof task !== 'string') return false;
+    let args = calls[0].function?.arguments; if (typeof args === 'string') args = parse(args, {});
+    const tool = calls[0].function?.name;
+    if (!tool || NEVER_ROUTE.has(tool) || !args || typeof args !== 'object') return false;
+    const info = database.prepare('INSERT OR IGNORE INTO route_examples (run_id, task, task_key, tool, args, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(runId, task.slice(0, 4000), taskKey(task), tool, JSON.stringify(args), now());
+    if (info.changes && database === db) learnIncrementally({ run: runId, task, tool, args });
+    return info.changes > 0;
+  } catch (e) { console.error('[owned-routes] recordExample:', e.message); return false; }
+}
+
+/** Rebuild every exact route and frame from the stored examples. */
+export function relearn() {
+  const examples = exampleRows();
+  const gone = retired();
+  state.exact = new Map(learnExact(examples).filter(e => !NEVER_ROUTE.has(e.tool)).map(e => [e.key, { ...e, routeKey: `exact|${e.tool}|${e.key}` }]).filter(([, e]) => !gone.has(e.routeKey)));
+  state.frames = learnFrames(examples).filter(f => !NEVER_ROUTE.has(f.tool) && !gone.has(`frame|${f.key}`)).map(f => ({ ...f, routeKey: `frame|${f.key}` }));
+  state.loadedAt = now(); state.examples = examples.length;
+  return { exact: state.exact.size, frames: state.frames.length, examples: examples.length };
+}
+
+function learnIncrementally(e) {
+  if (!state.loadedAt) return;
+  const k = taskKey(e.task);
+  const same = db.prepare('SELECT run_id AS run, task, tool, args FROM route_examples WHERE task_key = ? ORDER BY id').all(k).map(r => ({ ...r, args: parse(r.args, {}) }));
+  const [ex] = learnExact(same);
+  const gone = retired();
+  if (ex && !NEVER_ROUTE.has(ex.tool) && !gone.has(`exact|${ex.tool}|${ex.key}`)) state.exact.set(ex.key, { ...ex, routeKey: `exact|${ex.tool}|${ex.key}` });
+  const peers = db.prepare('SELECT run_id AS run, task, tool, args FROM route_examples WHERE tool = ? ORDER BY id DESC LIMIT 200').all(e.tool).map(r => ({ ...r, args: parse(r.args, {}) }));
+  const have = new Set(state.frames.map(f => f.key));
+  for (const p of peers) {
+    const f = induce(p, e); if (!f) continue;
+    const key = frameKey(f);
+    if (have.has(key) || gone.has(`frame|${key}`)) continue;
+    have.add(key);
+    state.frames.push({ ...f, key, support: 2, runs: [p.run, e.run], routeKey: `frame|${key}` });
+    emit({ action: 'frame_learned', tool: f.tool, frame: frameText(f) });
+  }
+}
+
+/**
+ * The owned call for a task, or null. Never throws. `permitted` (tool names) limits it to tools this agent may use.
+ * Returns { kind, routeKey, tool, args, why }.
+ */
+export function routeFor(task, { permitted } = {}) {
+  if (!state.enabled || typeof task !== 'string' || !task.trim()) return null;
+  try {
+    if (!state.loadedAt) relearn();
+    const allowed = (tool) => !permitted || permitted.has(tool);
+    const ex = state.exact.get(taskKey(task));
+    if (ex && allowed(ex.tool)) return { kind: 'exact', routeKey: ex.routeKey, tool: ex.tool, args: ex.args, why: `the same words were answered by ${ex.tool} ${ex.support} times` };
+    const m = bestMatch(state.frames.filter(f => allowed(f.tool)), task);
+    if (m && grounded(m.args, task)) return { kind: 'frame', routeKey: m.frame.routeKey, tool: m.tool, args: m.args, why: `fits "${frameText(m.frame)}" (learned from ${m.frame.support} different values); slot = "${m.slot}"` };
+    return null;
+  } catch (e) { console.error('[owned-routes] routeFor:', e.message); return null; }
+}
+
+/** Record a decision; when the same words were routed minutes ago and are asked again, strike that route. */
+export function recordDecision({ runId, agentId, task, decision, route, why }) {
+  try {
+    const key = taskKey(task || '');
+    const recent = db.prepare(`SELECT id, route_key FROM route_decisions WHERE task_key = ? AND decision = 'routed' AND outcome = 'ok' AND created_at > ? ORDER BY id DESC LIMIT 1`).get(key, now() - ASKED_AGAIN_MS);
+    if (recent) strike(recent.id, recent.route_key, 'asked_again');
+    db.prepare(`INSERT INTO route_decisions (run_id, agent_id, task, task_key, decision, kind, route_key, tool, args, why, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(runId, agentId || null, String(task || '').slice(0, 1000), key, decision, route?.kind || null, route?.routeKey || null, route?.tool || null, route ? JSON.stringify(route.args) : null, why || route?.why || null, now());
+    if (decision === 'routed') emit({ action: 'routed', runId, tool: route.tool, kind: route.kind, why: route.why });
+  } catch (e) { console.error('[owned-routes] recordDecision:', e.message); }
+}
+
+function strike(decisionId, routeKey, outcome) {
+  db.prepare('UPDATE route_decisions SET outcome = ?, settled_at = ? WHERE id = ?').run(outcome, now(), decisionId);
+  const strikes = db.prepare(`SELECT COUNT(*) c FROM route_decisions WHERE route_key = ? AND outcome IN ('tool_error', 'run_error', 'asked_again')`).get(routeKey).c;
+  emit({ action: 'route_strike', routeKey, outcome, strikes });
+  if (strikes >= STRIKES_TO_RETIRE) {
+    db.prepare('INSERT OR IGNORE INTO route_retired (route_key, reason, strikes, retired_at) VALUES (?, ?, ?, ?)').run(routeKey, outcome, strikes, now());
+    for (const [k, e] of state.exact) if (e.routeKey === routeKey) state.exact.delete(k);
+    state.frames = state.frames.filter(f => f.routeKey !== routeKey);
+    emit({ action: 'route_retired', routeKey, reason: outcome, strikes });
+  }
+}
+
+/** Called when a run ends: settles a routed decision (ok or a strike) and learns from decisive runs. */
+export function settleRun(runId, { status, fanout = false } = {}) {
+  try {
+    const d = db.prepare(`SELECT id, route_key FROM route_decisions WHERE run_id = ? AND decision = 'routed' AND outcome IS NULL`).get(runId);
+    if (d) {
+      const res = db.prepare("SELECT content FROM messages WHERE run_id = ? AND role = 'tool' ORDER BY id LIMIT 1").get(runId)?.content || '';
+      const outcome = status !== 'done' ? 'run_error' : /"error"\s*:/.test(String(res).slice(0, 400)) ? 'tool_error' : 'ok';
+      if (outcome === 'ok') db.prepare('UPDATE route_decisions SET outcome = ?, settled_at = ? WHERE id = ?').run('ok', now(), d.id);
+      else strike(d.id, d.route_key, outcome);
+    }
+    if (status === 'done') recordExample(runId, { fanout });
+  } catch (e) { console.error('[owned-routes] settleRun:', e.message); }
+}
+
+export function routesStatus({ limit = 30 } = {}) {
+  if (!state.loadedAt) relearn();
+  const q = (sql, ...a) => db.prepare(sql).all(...a);
+  const since = now() - 24 * 3600_000;
+  return {
+    enabled: state.enabled,
+    examples: state.examples,
+    owned: {
+      exact: [...state.exact.values()].map(e => ({ tool: e.tool, words: e.key.slice(0, 120), support: e.support })),
+      frames: state.frames.map(f => ({ tool: f.tool, frame: frameText(f), support: f.support })),
+    },
+    last24h: q(`SELECT decision, outcome, COUNT(*) n FROM route_decisions WHERE created_at > ? GROUP BY decision, outcome`, since),
+    retired: q('SELECT route_key, reason, strikes, retired_at FROM route_retired ORDER BY retired_at DESC LIMIT 20'),
+    recent: q('SELECT run_id, agent_id, decision, kind, tool, args, why, outcome, substr(task, 1, 160) AS task, created_at FROM route_decisions ORDER BY id DESC LIMIT ?', limit)
+      .map(r => ({ ...r, args: parse(r.args, null) })),
+  };
+}
+
+/** Load the store a minute after start (from history once), so boot is not slowed. */
+export function startOwnedRoutes() {
+  if (!state.enabled) return { on: false, why: 'OWNED_ROUTES=0' };
+  const t = setTimeout(() => {
+    try { const added = backfillExamples(); const r = relearn(); console.log(`owned routes: ${r.exact} exact, ${r.frames} frames from ${r.examples} examples (${added} added from history)`); }
+    catch (e) { console.error('[owned-routes] start:', e.message); }
+  }, 60_000);
+  t.unref?.();
+  return { on: true };
+}
+
+export function createRoutesTools() {
+  return [{
+    name: 'routes.status',
+    group: 'skill',
+    risk: 'safe',
+    description: 'What Chandra owns and how it decided: requests it can answer by a learned tool call with no model, every routing decision with its reason, and routes retired after failing. Use it to see why a request was or was not routed.',
+    parameters: { type: 'object', properties: { limit: { type: 'number', description: 'recent decisions to list (default 20)' } } },
+    execute: async ({ args } = {}) => routesStatus({ limit: Math.min(100, Math.max(1, Number(args?.limit) || 20)) }),
+  }];
+}
+
+export function installRoutesRoutes(app) {
+  const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
+  app.get('/api/routes', route((req, res) => res.json(routesStatus({ limit: Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 30)) }))));
+  app.post('/api/routes/relearn', route((req, res) => res.json(relearn())));
+  app.post('/api/routes/test', route((req, res) => {
+    const task = String(req.body?.task || '');
+    if (!task) return res.status(400).json({ error: 'task (string) is required' });
+    res.json({ task, route: routeFor(task) });
+  }));
+}
+
+export { match };

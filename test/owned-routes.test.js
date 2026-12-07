@@ -1,0 +1,55 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { induce, match, bestMatch, learnFrames, sameCall, frameText, MAX_SLOT_TOKENS } from '../server/fleet/owned-routes.js';
+
+const ex = (task, tool, args) => ({ task, tool, args });
+
+test('two map requests give a frame whose argument is a template over the slot', () => {
+  const f = induce(
+    ex('build a 3d map of downtown Seattle', 'world.create', { request: 'a 3d map of downtown Seattle' }),
+    ex('build a 3d map of Pike Place Market in Seattle', 'world.create', { request: 'a 3d map of Pike Place Market in Seattle' }));
+  assert.ok(f);
+  // conservative: both examples end in Seattle, so the frame keeps it; it does not guess wider
+  assert.equal(frameText(f), 'build a 3d map of {x} seattle');
+  assert.equal(match(f, 'build a 3d map of Lombard Street in San Francisco'), null);
+  // a third example that varies the ending gives the general frame
+  const g = induce(
+    ex('build a 3d map of downtown Seattle', 'world.create', { request: 'a 3d map of downtown Seattle' }),
+    ex('build a 3d map of Union Square, San Francisco', 'world.create', { request: 'a 3d map of Union Square, San Francisco' }));
+  assert.equal(frameText(g), 'build a 3d map of {x}');
+  const m = match(g, 'Build a 3D map of Lombard Street in San Francisco');
+  assert.deepEqual(m, { tool: 'world.create', args: { request: 'a 3d map of Lombard Street in San Francisco' }, slot: 'Lombard Street in San Francisco' });
+});
+
+test('values are never invented: no frame when the argument is not in the task, constants must agree', () => {
+  assert.equal(induce(ex('weather in Oakland now', 'weather.now', { place: 'OAK' }), ex('weather in Seattle now', 'weather.now', { place: 'SEA' })), null);
+  const f = induce(ex('where exactly is 100 Grand Ave', 'map.find_place', { name: '100 Grand Ave', radiusKm: 1 }), ex('where exactly is 1 Broadway', 'map.find_place', { name: '1 Broadway', radiusKm: 1 }));
+  assert.deepEqual(f.constants, { radiusKm: 1 });
+  assert.equal(induce(ex('where exactly is 100 Grand Ave', 'map.find_place', { name: '100 Grand Ave', radiusKm: 1 }), ex('where exactly is 1 Broadway', 'map.find_place', { name: '1 Broadway', radiusKm: 5 })), null);
+});
+
+test('a look-alike that does not fit word for word is not routed; long slots are refused', () => {
+  const f = induce(ex('build a 3d map of downtown Seattle', 'world.create', { request: 'downtown Seattle' }), ex('build a 3d map of Union Square', 'world.create', { request: 'Union Square' }));
+  assert.equal(match(f, 'build a 3d model of a teapot'), null);
+  assert.equal(match(f, 'build a 3d map of'), null, 'an empty slot is not a value');
+  const long = Array.from({ length: MAX_SLOT_TOKENS + 1 }, (_, i) => `w${i}`).join(' ');
+  assert.equal(match(f, `build a 3d map of ${long}`), null);
+  // goal sentences share a prefix but their varying part is a whole objective
+  assert.equal(induce(
+    ex('Autonomous objective (priority 2): check whether the ComfyUI job finishes within 180 s and report the cause', 'perspective_shift', { topic: 'check whether the ComfyUI job finishes within 180 s and report the cause' }),
+    ex('Autonomous objective (priority 2): find why agent autonomy-snapshot-analyzer-v1 scores low over five goals in seven days', 'perspective_shift', { topic: 'find why agent autonomy-snapshot-analyzer-v1 scores low over five goals in seven days' })), null);
+});
+
+test('learnFrames needs two different values, and the most specific frame wins', () => {
+  const same = [ex('build a 3d map of Seattle', 'world.create', { request: 'Seattle' }), ex('build a 3d map of Seattle', 'world.create', { request: 'Seattle' })];
+  assert.equal(learnFrames(same).length, 0);
+  const frames = learnFrames([
+    ex('build a 3d map of Seattle', 'world.create', { request: 'Seattle' }), ex('build a 3d map of Oakland', 'world.create', { request: 'Oakland' }),
+    ex('build a walkable city of Seattle', 'world.create', { request: 'a walkable city of Seattle' }), ex('build a walkable city of Oakland', 'world.create', { request: 'a walkable city of Oakland' }),
+  ]).map((f, i) => ({ ...f, id: i }));
+  assert.equal(frames.length, 2);
+  const m = bestMatch(frames, 'build a walkable city of Denver');
+  assert.equal(m.args.request, 'a walkable city of Denver');
+  assert.ok(sameCall({ tool: 't', args: { a: 'X ' } }, { tool: 't', args: { a: 'x' } }));
+  assert.ok(!sameCall({ tool: 't', args: { a: 'x' } }, { tool: 'u', args: { a: 'x' } }));
+});
