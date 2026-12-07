@@ -36,6 +36,25 @@ function buildToolHandlers(principal) {
   };
 }
 
+async function retryWithExponentialBackoff(fn, maxRetries = 5, initialDelay = 1000) {
+  let retries = 0;
+  while (retries < maxRetries) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (error.message.includes('CUDA')) {
+        retries++;
+        const delay = initialDelay * Math.pow(2, retries - 1);
+        console.error(`CUDA error encountered. Retrying in ${delay}ms...`);
+        await new Promise(resolve => setTimeout(resolve, delay));
+      } else {
+        throw error;
+      }
+    }
+  }
+  throw new Error('Max retries exceeded');
+}
+
 export function installMcpEndpoint(app) {
   const issuer = req => process.env.PUBLIC_URL || `${req.protocol}://${req.headers.host}`;
 
@@ -87,7 +106,7 @@ export function installMcpEndpoint(app) {
         if (!handler) {
           return res.json({ jsonrpc: '2.0', id: body.id, result: { isError: true, ...out(`Unknown tool: ${name}`) } });
         }
-        const result = await handler.handler(args || {});
+        const result = await retryWithExponentialBackoff(() => handler.handler(args || {}));
         return res.json({ jsonrpc: '2.0', id: body.id, result });
       }
 
