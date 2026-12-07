@@ -300,6 +300,9 @@ export function buildFraymusOsMcpConfig({
       'filmmaking_style_block',
       'filmmaking_asset_sheet',
       'filmmaking_seedance_compile',
+      'scene_list_all',
+      'scene_load_editable',
+      'wasm_transmute_verify',
     ],
   };
 }

@@ -55,7 +55,7 @@ test('MCP server schema builder and validator enforce real inputSchemas', () => 
   assert.doesNotMatch(src, /inputSchema:\s*\{\s*type:\s*'object',\s*properties:\s*\{\}\s*\}/);
 });
 
-test('Stdio MCP Client mounts live fraymus-unified-os hub, lists 31 tools with schemas, and executes filmmaking + band tools end-to-end', async () => {
+test('Stdio MCP Client mounts live fraymus-unified-os hub, lists 36 tools with schemas, and executes filmmaking + band tools end-to-end', async () => {
   const siblingFraymus = resolve(CHANDRA_ROOT, '..', 'fraymus-os');
   if (!existsSync(join(siblingFraymus, 'gateway', 'mcp-hub.mjs'))) {
     // Skip gracefully if sibling fraymus-os checkout is not present on CI
@@ -75,14 +75,14 @@ test('Stdio MCP Client mounts live fraymus-unified-os hub, lists 31 tools with s
     const res = await importServers(cfg);
     assert.equal(res.length, 1);
     assert.equal(res[0].status, 'connected', `expected connected, got: ${JSON.stringify(res[0])}`);
-    assert.equal(res[0].tools, 31, 'expected all 31 fraymus-os MCP tools');
+    assert.equal(res[0].tools, 36, 'expected all 36 fraymus-os MCP tools');
 
     const servers = mcpServers();
     const entry = servers.find(s => s.name === 'fraymus-os');
     assert.equal(entry?.transport, 'stdio');
 
     const tools = getImportedTools().filter(t => t._mcpServer === 'fraymus-os');
-    assert.equal(tools.length, 31);
+    assert.equal(tools.length, 36);
 
     // 1. Call safe read-only tool: band_meet_members
     const rosterTool = tools.find(t => t._mcpTool === 'band_meet_members');
