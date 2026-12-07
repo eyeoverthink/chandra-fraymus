@@ -67,6 +67,5 @@ test('an adopted skill outranks an exact route to the model, and replies by itse
   assert.equal(svc.skillReply('skill.times', JSON.stringify({ result: { product: 4, steps: [] } })), null, 'an answer it cannot say plainly goes to the model');
   assert.equal(svc.skillReply('skill.times', '{"error":"boom"}'), null);
   // the shape invokeSkill really returns (seen live: the direct reply never fired on it)
-  assert.match(svc.skillReply('skill.multiply_numbers', JSON.stringify({ result: { skill: 'skill.multiply_numbers', output: { result: 3349076 }, ms: 168 } })), /^3349076
-/);
+  assert.match(svc.skillReply('skill.multiply_numbers', JSON.stringify({ result: { skill: 'skill.multiply_numbers', output: { result: 3349076 }, ms: 168 } })), /^3349076\s/);
 });
