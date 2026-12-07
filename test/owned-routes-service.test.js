@@ -95,7 +95,7 @@ test('found-nothing results are failures: never examples, a strike on exact rout
   assert.equal(svc.routeFor('Where exactly did the Emu War happen, and why?'), null);
 
   // a frame that found nothing for one value is not struck; nor is a run whose reply could not be written
-  const frameTask = 'Where exactly is Nowhere Street, Oakland?';
+  const frameTask = 'Where exactly is 9 Nowhere Street, Oakland?'; // the learned shape: an Oakland address with one number
   const fr = svc.routeFor(frameTask);
   assert.equal(fr.kind, 'frame');
   for (let i = 0; i < 2; i++) {

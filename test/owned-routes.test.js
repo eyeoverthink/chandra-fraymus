@@ -53,3 +53,19 @@ test('learnFrames needs two different values, and the most specific frame wins',
   assert.ok(sameCall({ tool: 't', args: { a: 'X ' } }, { tool: 't', args: { a: 'x' } }));
   assert.ok(!sameCall({ tool: 't', args: { a: 'x' } }, { tool: 'u', args: { a: 'x' } }));
 });
+
+test('a frame learns the shape of its slot: "what is {x}" for sums does not take a capital city', async () => {
+  const { slotShape, fitsShape } = await import('../server/fleet/owned-routes.js');
+  const frames = learnFrames([
+    ex('What is 17 times 23?', 'reason', { problem: 'What is 17 times 23?' }),
+    ex('What is 46 times 12?', 'reason', { problem: 'What is 46 times 12?' }),
+    ex('What is 389 times 47?', 'reason', { problem: 'What is 389 times 47?' }),
+  ]);
+  const f = frames.find(x => frameText(x) === 'what is {x}');
+  assert.deepEqual(f.shape, { words: ['times'], numbers: 2 });
+  assert.equal(match(f, 'What is 96 times 31?').args.problem, 'What is 96 times 31?');
+  assert.equal(match(f, 'What is the capital of Australia?'), null);
+  assert.equal(match(f, 'What is 5 times 6 times 7?'), null, 'three numbers is another shape');
+  assert.equal(slotShape(['downtown', 'pike place market in']).words.length, 0);
+  assert.ok(fitsShape(null, 'anything'));
+});

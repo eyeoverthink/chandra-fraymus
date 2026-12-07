@@ -13,7 +13,7 @@ import { Worker } from 'node:worker_threads';
 import { db } from '../db.js';
 import { publish } from './bus.js';
 import { adoptedSkills, candidates as crystalCandidates, crystallizeOne, liveDeps, crystallizationStatus } from './route-crystallizer.js';
-import { learnExact, learnFrames, induce, frameKey, frameText, bestMatch, taskKey, grounded, match } from './owned-routes.js';
+import { learnExact, learnFrames, induce, frameKey, frameText, bestMatch, taskKey, grounded, match, slotShape } from './owned-routes.js';
 
 export const ASKED_AGAIN_MS = 10 * 60_000;
 export const STRIKES_TO_RETIRE = 2;
@@ -160,7 +160,8 @@ function learnIncrementally(e) {
     const key = frameKey(f);
     if (have.has(key) || gone.has(`frame|${key}`)) continue;
     have.add(key);
-    state.frames.push({ ...f, key, support: 2, runs: [p.run, e.run], routeKey: `frame|${key}` });
+    const slots = [match(f, p.task)?.slot, match(f, e.task)?.slot].filter(Boolean);
+    state.frames.push({ ...f, key, support: 2, slots, shape: slotShape(slots), runs: [p.run, e.run], routeKey: `frame|${key}` });
     emit({ action: 'frame_learned', tool: f.tool, frame: frameText(f) });
   }
 }

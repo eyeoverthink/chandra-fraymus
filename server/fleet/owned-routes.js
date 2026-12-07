@@ -67,6 +67,32 @@ export function induce(e1, e2) {
 export const frameKey = (f) => `${f.tool}|${f.prefix.join(' ')}|{x}|${f.suffix.join(' ')}|${JSON.stringify(f.templates)}|${JSON.stringify(f.constants)}`;
 export const frameText = (f) => [...f.prefix, '{x}', ...f.suffix].join(' ');
 
+/**
+ * The shape a frame's slot takes in its examples (agency Phase 11's structural gates): the words every example's slot
+ * shares, and how many numbers each holds when they all hold the same count. Measured 2026-12-07: "what is {x}" learned
+ * from "17 times 23", "46 times 12"… also took "the capital of Australia" to the calculator — the shape (the word
+ * "times", two numbers) tells them apart. Null with fewer than two slots.
+ */
+export function slotShape(slots) {
+  const list = (slots || []).filter(Boolean);
+  if (list.length < 2) return null;
+  const parts = list.map(s => tokens(s).map(t => t.w));
+  const isNum = (w) => /^\d+(?:[.,]\d+)*$/.test(w);
+  let words = new Set(parts[0].filter(w => !isNum(w)));
+  for (const p of parts.slice(1)) words = new Set([...words].filter(w => p.includes(w)));
+  const counts = parts.map(p => p.filter(isNum).length);
+  const numbers = counts.every(c => c === counts[0]) && counts[0] > 0 ? counts[0] : null;
+  return { words: [...words], numbers };
+}
+
+export function fitsShape(shape, slot) {
+  if (!shape) return true;
+  const w = tokens(slot).map(t => t.w);
+  if (!shape.words.every(x => w.includes(x))) return false;
+  if (shape.numbers != null && w.filter(x => /^\d+(?:[.,]\d+)*$/.test(x)).length !== shape.numbers) return false;
+  return true;
+}
+
 /** If the task fits the frame, the tool call it implies: { tool, args, slot }. Else null. */
 export function match(frame, task) {
   const t = tokens(task), w = t.map(x => x.w), { prefix, suffix } = frame;
@@ -75,6 +101,7 @@ export function match(frame, task) {
   for (let i = 0; i < prefix.length; i++) if (w[i] !== prefix[i]) return null;
   for (let i = 0; i < suffix.length; i++) if (w[w.length - suffix.length + i] !== suffix[i]) return null;
   const slot = spanText(task, t, prefix.length, prefix.length + n);
+  if (!fitsShape(frame.shape, slot)) return null;
   const args = { ...frame.constants };
   for (const [k, tpl] of Object.entries(frame.templates)) args[k] = `${tpl.before}${slot}${tpl.after}`;
   return { tool: frame.tool, args, slot };
@@ -109,12 +136,13 @@ export function learnFrames(examples, { minSupport = 2 } = {}) {
     for (let i = 0; i < recent.length; i++) for (let j = i + 1; j < recent.length; j++) {
       const f = induce(recent[i], recent[j]); if (!f) continue;
       const key = frameKey(f);
-      if (!frames.has(key)) frames.set(key, { ...f, key, support: new Set(), runs: new Set() });
+      if (!frames.has(key)) frames.set(key, { ...f, key, support: new Set(), slots: new Map(), runs: new Set() });
       const fr = frames.get(key);
-      for (const e of [recent[i], recent[j]]) { const m = match(fr, e.task); if (m && sameCall(m, e)) { fr.support.add(m.slot.toLowerCase()); if (e.run) fr.runs.add(e.run); } }
+      for (const e of [recent[i], recent[j]]) { const m = match(fr, e.task); if (m && sameCall(m, e)) { fr.support.add(m.slot.toLowerCase()); fr.slots.set(m.slot.toLowerCase(), m.slot); if (e.run) fr.runs.add(e.run); } }
     }
   }
-  return [...frames.values()].filter(f => f.support.size >= minSupport).map(f => ({ ...f, support: f.support.size, runs: [...f.runs] }));
+  return [...frames.values()].filter(f => f.support.size >= minSupport)
+    .map(f => ({ ...f, support: f.support.size, slots: [...f.slots.values()].slice(0, 20), shape: slotShape([...f.slots.values()]), runs: [...f.runs] }));
 }
 
 export const MAX_CONSTANT_CHARS = 24;
