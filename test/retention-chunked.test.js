@@ -34,3 +34,12 @@ test('the catch-up run after start-up is scheduled only when the last run is sta
   startScheduledRetention(86400_000, { catchUpDelayMs: 60_000 });
   stopScheduledRetention();
 });
+
+test('chunk size follows the time budget: halves when slow, doubles when fast, stays inside its bounds', async () => {
+  const { nextChunk, CHUNK_MAX, CHUNK_MIN, CHUNK_BUDGET_MS } = await import('../server/db-optimize/retention.js');
+  assert.equal(nextChunk(200, CHUNK_BUDGET_MS * 200), 100, 'a 30 s statement halves the next one');
+  assert.equal(nextChunk(CHUNK_MIN, 30_000), CHUNK_MIN, 'never below the floor');
+  assert.equal(nextChunk(200, 1), 400, 'a fast statement doubles the next one');
+  assert.equal(nextChunk(CHUNK_MAX, 1), CHUNK_MAX, 'never above the ceiling');
+  assert.equal(nextChunk(200, CHUNK_BUDGET_MS / 2), 200, 'inside the budget: unchanged');
+});

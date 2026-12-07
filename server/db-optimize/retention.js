@@ -54,7 +54,15 @@ const DEFAULT_POLICIES = {
   gateway_requests:       { column: 'created_at', maxAgeDays: 30, format: 'epoch' },
   // fraymus_os_requests is deliberately NOT here: its rows are the home screen's all-time privacy totals
 };
-const CHUNK = 5_000;            // rows per DELETE; the loop yields between chunks so the server keeps answering
+// Rows per DELETE, sized to time: the data lives on a spinning disk (F:, 2 GB), where one 5,000-row DELETE on a
+// 4-million-row table with indexes held the main thread 30-38 s per statement on the catch-up run of 2026-12-07
+// (profiled). Each chunk now aims for CHUNK_BUDGET_MS: halve after a slow one, double after a fast one.
+export const CHUNK_MAX = 5_000, CHUNK_MIN = 20, CHUNK_START = 200, CHUNK_BUDGET_MS = 150;
+export function nextChunk(size, ms) {
+  if (ms > CHUNK_BUDGET_MS) return Math.max(CHUNK_MIN, Math.floor(size / 2));
+  if (ms < CHUNK_BUDGET_MS / 4) return Math.min(CHUNK_MAX, size * 2);
+  return size;
+}
 const CATCH_UP_DELAY_MS = 120_000;
 const STALE_AFTER_MS = 20 * 3600_000;
 
@@ -116,13 +124,16 @@ async function runRetentionChunked() {
     }
 
     try {
-      const del = db.prepare(`DELETE FROM "${table}" WHERE rowid IN (SELECT rowid FROM "${table}" WHERE "${policy.column}" < ? LIMIT ${CHUNK})`);
-      let deleted = 0, n;
-      do {
-        n = del.run(cutoffValue).changes;
+      const del = db.prepare(`DELETE FROM "${table}" WHERE rowid IN (SELECT rowid FROM "${table}" WHERE "${policy.column}" < ? LIMIT ?)`);
+      let deleted = 0, n, size = CHUNK_START;
+      for (;;) {
+        const asked = size, t0 = Date.now();
+        n = del.run(cutoffValue, asked).changes;
         deleted += n;
-        if (n) await new Promise(r => setImmediate(r));
-      } while (n === CHUNK);
+        size = nextChunk(asked, Date.now() - t0);
+        if (n < asked) break;                       // fewer than asked: nothing overdue is left
+        await new Promise(r => setImmediate(r));
+      }
       if (deleted > 0) {
         totalDeleted += deleted;
         tablesCleaned++;
