@@ -50,6 +50,7 @@ import { createEpisodeTools } from './media/episode-builder.js';
 import { createCardLedgerTools } from './intelligence/card-ledger.js';
 import { createFactTools } from './intelligence/facts-service.js';
 import { startReaTools, stopReaTools, installReaRoutes } from './rea/rea-tools.js';
+import { installYangYinRoutes } from './routes-yang-yin.js';
 import { createDreamBridgeTools } from './intelligence/dream-bridge.js';
 import { createBandTools } from './bands/tools.js';
 import { initMcp, mcpServers, importServers, removeServer } from './mcp/client.js';
@@ -365,6 +366,7 @@ app.delete('/api/mcp/servers/:name', (req, res) => {
 // ---------- Static (production) ----------
 installStatic(app);
 installReaRoutes(app); // GET /api/rea: is REA running, how many tools, which folders it may read
+installYangYinRoutes(app); // Yin ↔ Yang Sovereign Bridge routes (Walkie-Talkie, Cartridge v2, Tier-W Skills)
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Unknown API route' }));
 app.use(apiError);
 

@@ -13,6 +13,7 @@ import CommandCenter from './nexus/CommandCenter.jsx';
 import ConstellationView from './nexus/ConstellationView.jsx';
 import LibraryView from './nexus/LibraryView.jsx';
 import DetailDrawer from './nexus/DetailDrawer.jsx';
+import YinStudioDock from './nexus/YinStudioDock.jsx';
 import FraymusApp from './fraymus/FraymusApp.jsx';
 import orbLogo from './assets/fraymus-orb-96.png';
 
@@ -24,6 +25,7 @@ const VIEWS = [
   { id: 'constellation', label: 'Constellation', icon: '✦' },
   { id: 'canvas', label: 'Canvas', icon: '⬡' },
   { id: 'library', label: 'Library', icon: '▤' },
+  { id: 'yin-studio', label: 'Yin Studio', icon: '☯' },
   { id: 'manifold', label: 'Manifold', icon: '◬' },
 ];
 
@@ -342,6 +344,11 @@ export default function App() {
         {view === 'library' && (
           <ErrorBoundary label="Library">
             <LibraryView wsEvent={wsEvent} onOpenDrawer={openDrawer} />
+          </ErrorBoundary>
+        )}
+        {view === 'yin-studio' && (
+          <ErrorBoundary label="Yin Studio">
+            <YinStudioDock />
           </ErrorBoundary>
         )}
         {view === 'manifold' && (

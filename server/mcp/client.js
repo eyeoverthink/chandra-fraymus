@@ -86,7 +86,7 @@ async function connectHttp(def) {
 /**
  * Hardened newline-delimited JSON-RPC 2.0 Stdio MCP client (shell: false, clean shutdown, ref/unref while busy).
  */
-class StdioMcpConnection {
+export class StdioMcpConnection {
   constructor(def) {
     this.def = def;
     this.child = null;

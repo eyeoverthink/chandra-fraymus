@@ -29,6 +29,7 @@ import { DATA_DIR } from '../config.js';
 import { classifyHost } from '../fraymus-os/registry.js';
 import { kiwixHttpConfig } from './kiwix-http.js';
 import { createNomadLibrary } from './nomad-library-tools.js';
+import { buildClaimCompiledSystemNote } from './epistemic-grounder.js';
 
 const clip = (s, n) => String(s ?? '').slice(0, n);
 const BLOCKED = /^\/api\/(pull|push|delete|create|copy|blobs)(\/|$)/;
@@ -76,16 +77,18 @@ export function shouldGround(path, body, headers = {}) {
 }
 
 /** The messages with the library's best page placed before the last user message, and what was used. */
-export function groundMessages(messages, best) {
+export function groundMessages(messages, best, { claimCompiled = false } = {}) {
   if (!best?.text) return { messages, grounded: null };
   const i = messages.map(m => m.role).lastIndexOf('user');
   const note = {
     role: 'system',
-    content: `Reference from the offline library (Project NOMAD), ${best.cite}:\n<<<\n${clip(best.text, 4000)}\n>>>\n` +
-      `If this reference answers the user's question, answer from it and end with the line "Source: ${best.cite}". ` +
-      `If it does not answer the question, answer as you normally would and do not mention it.`,
+    content: claimCompiled
+      ? buildClaimCompiledSystemNote(best)
+      : `Reference from the offline library (Project NOMAD), ${best.cite}:\n<<<\n${clip(best.text, 4000)}\n>>>\n` +
+        `If this reference answers the user's question, answer from it and end with the line "Source: ${best.cite}". ` +
+        `If it does not answer the question, answer as you normally would and do not mention it.`,
   };
-  return { messages: [...messages.slice(0, i), note, ...messages.slice(i)], grounded: { cite: best.cite, path: best.path } };
+  return { messages: [...messages.slice(0, i), note, ...messages.slice(i)], grounded: { cite: best.cite, path: best.path, claimCompiled } };
 }
 
 const stats = { requests: 0, chats: 0, grounded: 0, ungrounded: 0, blocked: 0, rejected: 0, errors: 0, lastGrounded: null, lastError: null, startedAt: null };
@@ -111,7 +114,8 @@ export function createBridgeHandler({ token, upstream, library, fetchImpl = fetc
         const last = [...json.messages].reverse().find(x => x.role === 'user').content;
         try {
           const r = await Promise.race([library.search({ query: clip(last, 200), readChars: 2500 }), new Promise((_, rej) => setTimeout(() => rej(new Error('library timeout')), GROUND_TIMEOUT_MS))]);
-          const g = groundMessages(json.messages, r.best);
+          const claimCompiled = String(req.headers?.['x-fraymus-claim-compile'] || '').trim() === '1';
+          const g = groundMessages(json.messages, r.best, { claimCompiled });
           if (g.grounded) { json.messages = g.messages; body = Buffer.from(JSON.stringify(json)); stats.grounded++; stats.lastGrounded = { ...g.grounded, at: new Date().toISOString() }; grounding = `grounded: ${g.grounded.cite}`; }
           else { stats.ungrounded++; grounding = 'no library page'; }
         } catch (e) { stats.ungrounded++; grounding = `library unavailable: ${clip(e.message, 80)}`; }

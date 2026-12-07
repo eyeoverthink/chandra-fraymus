@@ -20,6 +20,9 @@ export const INSTRUMENTS = [
   { id: 'writer', name: 'Writer', part: 'Turn the work into the deliverable: a clear answer, report or text a person can use.', description: 'write, summarise, explain, document, report, communicate clearly' },
   { id: 'narrator', name: 'Narrator', part: 'Tell it to a person: a short spoken or written account of what was done and why it matters.', description: 'narrate, present, storytelling, speak, summarise for an audience, voice' },
   { id: 'producer', name: 'Producer', part: 'Make the media: pictures, films, music or pages with the makers, from what the band produced.', description: 'produce media, video, film, music, images, design, studio, creative production' },
+  { id: 'director', name: '3D Director', part: 'Block 3D scenes, enforce physics & 8-rule cinematography linting, and compile Seedance prompts via FRAYMUS OS (Yin).', description: 'direct, 3d blocking, camera moves, seedance, physics oracle, previz' },
+  { id: 'editor', name: 'Cut Editor', part: 'Evaluate 9-square MPC boards, plan B/C-Cam >=4s markers, grade Rec.709 LUTs, and export .otio timelines.', description: 'edit video, multicam, lut, storyboard, mpc deck, otio' },
+  { id: 'auditor', name: 'Proof Auditor', part: 'Seal Ed25519 SVA-ER/1 Merkle receipts, verify Hollow Control tiers, and counter-sign .wasm relay batons.', description: 'audit, cryptography, ed25519, sva-er1, wasm verify, forensic' },
 ];
 
 export const TEMPLATES = [
@@ -27,6 +30,7 @@ export const TEMPLATES = [
   { id: 'build-crew', name: 'Build crew', instruments: ['architect', 'builder', 'checker'], rounds: 1, kinds: ['goal', 'request'], lesson: 'Use when something has to be made or changed: plan it, build it, test it.' },
   { id: 'fix-it-duo', name: 'Fix-it duo', instruments: ['builder', 'checker'], rounds: 2, kinds: ['goal', 'dream'], lesson: 'Use for a known fault: fix, check, then fix what the check found and check again.' },
   { id: 'studio-band', name: 'Studio band', instruments: ['writer', 'producer', 'narrator'], rounds: 1, kinds: ['request', 'studio'], lesson: 'Use for something people will watch or hear: write it, make it, present it.' },
+  { id: 'studio-film-crew', name: 'Studio Film Crew (Yin ↔ Yang)', instruments: ['researcher', 'director', 'editor', 'auditor'], rounds: 1, kinds: ['studio', 'film', 'goal', 'request'], lesson: 'NOMAD Researcher grounds lore -> Yin 3D Director blocks & compiles Seedance -> Editor cuts 9-square MPC board -> Auditor seals Ed25519 SVA-ER/1 proof.' },
 ];
 
 let ready = false;

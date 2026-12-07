@@ -1,7 +1,39 @@
-// WASM container — lightweight (single section) + full 5-section transmuter
+// WASM container — lightweight (single section), legacy 5-section transmuter, AND Sovereign Cartridge v2 (Yin ↔ Yang wire-compatible)
+import crypto from 'node:crypto';
 import { WASM_MAGIC, PHI, PHI_SEAL } from '../core/constants.js';
 import { sha256hex, concat, bytesToBase64, base64ToBytes } from '../core/crypto.js';
+import { isWeakPublicKey } from '../core/identity.js';
 import { dnaHypervector } from './dna.js';
+
+const WASM_HEADER_BYTES = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+
+export function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+}
+
+function sha256HexNode(bufOrStr) {
+  return crypto.createHash('sha256').update(bufOrStr).digest('hex');
+}
+
+function rawEd25519PubFromPem(pem) {
+  const keyObj = crypto.createPublicKey(pem);
+  const spki = keyObj.export({ type: 'spki', format: 'der' });
+  return new Uint8Array(spki.subarray(spki.length - 32));
+}
+
+export function generateCartridgeIdentity(label = 'chandra-yang') {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const public_key_pem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const private_key_pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const rawPub = rawEd25519PubFromPem(public_key_pem);
+  const public_key_hex = Buffer.from(rawPub).toString('hex');
+  const h = sha256HexNode(rawPub).slice(0, 16);
+  const fx_id = `FX-${h.slice(0, 4).toUpperCase()}-${h.slice(4, 8).toUpperCase()}-${h.slice(8, 12).toUpperCase()}-${h.slice(12, 16).toUpperCase()}`;
+  return { label, fx_id, public_key_hex, public_key_pem, private_key_pem };
+}
 
 function u8(arr) { return new Uint8Array(arr); }
 
@@ -203,4 +235,323 @@ export async function decodeWasmFile(file) {
   const r = await decodeWasm(buf);
   const sha = r.original ? await sha256hex(r.original) : null;
   return { ...r, sha256: sha };
+}
+
+// ═══ Sovereign Cartridge v2 (Yin ↔ Yang Wire-Compatible, Zero Base64 Bloat, Multi-Studio Relay Chain) ═══
+
+function buildCustomSec(name, payloadBytes) {
+  const payload = payloadBytes instanceof Uint8Array ? payloadBytes : new TextEncoder().encode(String(payloadBytes));
+  const body = concat([encodeString(name), payload]);
+  return section(0x00, body);
+}
+
+/**
+ * Parse every section of a WebAssembly 1.0 binary, preserving repeated custom sections
+ * (such as append-only `fraymus.relay` counter-signature chains) and tracking byte offsets.
+ */
+export function parseCartridgeSections(buf) {
+  const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  if (u.length < 8 || u[0] !== 0x00 || u[1] !== 0x61 || u[2] !== 0x73 || u[3] !== 0x6d) {
+    throw new Error('Invalid WebAssembly 1.0 header (expected \\0asm v1).');
+  }
+  const sections = [];
+  let pos = 8;
+  while (pos < u.length) {
+    const startOffset = pos;
+    const sectionId = u[pos++];
+    let size = 0, shift = 0;
+    while (pos < u.length) {
+      const b = u[pos++];
+      size |= (b & 0x7f) << shift;
+      shift += 7;
+      if (!(b & 0x80)) break;
+      if (shift > 35) throw new Error('ULEB128 overflow in WASM section size.');
+    }
+    if (pos + size > u.length) throw new Error('Truncated WebAssembly section.');
+    const body = u.subarray(pos, pos + size);
+    pos += size;
+    if (sectionId === 0x00) {
+      let nameLen = 0, ns = 0, ni = 0;
+      while (ni < body.length) {
+        const b = body[ni++];
+        nameLen |= (b & 0x7f) << ns;
+        ns += 7;
+        if (!(b & 0x80)) break;
+        if (ns > 35) throw new Error('ULEB128 overflow in custom section name.');
+      }
+      if (ni + nameLen > body.length) throw new Error('Invalid custom section name length.');
+      const name = new TextDecoder().decode(body.subarray(ni, ni + nameLen));
+      const payload = body.subarray(ni + nameLen);
+      sections.push({ sectionId, name, payload, startOffset, endOffset: pos });
+    } else {
+      sections.push({ sectionId, name: null, payload: body, startOffset, endOffset: pos });
+    }
+  }
+  return sections;
+}
+
+/**
+ * Build a Sovereign `.wasm` Cartridge v2 storing raw binary `fraymus.data` (no base64 bloat),
+ * optional zero-import executable WASM 1.0 core module, extra `fraymus.*` sections
+ * (`fraymus.route`, `fraymus.evidence`, `fraymus.ecs`, `fraymus.source`), and an Ed25519-signed `fraymus.baseline`
+ * that is 100% wire-compatible with FRAYMUS OS (`engines/media/wasmTransmuter.js`).
+ */
+export function buildCartridgeV2({
+  dataBytes,
+  filename = 'artifact.bin',
+  kind = 'artifact',
+  declaredActions = [],
+  note = '',
+  codeModuleBytes = null,
+  extraSections = {},
+  identity = null,
+} = {}) {
+  const raw = dataBytes instanceof Uint8Array
+    ? dataBytes
+    : new TextEncoder().encode(typeof dataBytes === 'string' ? dataBytes : JSON.stringify(dataBytes ?? {}));
+  const id = identity || generateCartridgeIdentity('chandra-yang');
+  const dataSha = sha256HexNode(raw);
+  const ext = (String(filename).split('.').pop() || 'bin').toLowerCase();
+
+  let baseModule = WASM_HEADER_BYTES;
+  if (codeModuleBytes) {
+    const modU8 = codeModuleBytes instanceof Uint8Array ? codeModuleBytes : new Uint8Array(codeModuleBytes);
+    if (!WebAssembly.validate(modU8)) {
+      throw new Error('Embedded codeModuleBytes failed WebAssembly.validate().');
+    }
+    baseModule = modU8;
+  }
+
+  const meta = {
+    format: 'fraymus-wasm-container-v1',
+    cartridge_version: 2,
+    filename: String(filename),
+    kind: String(kind),
+    ext,
+    bytes: raw.length,
+    data_sha256: dataSha,
+    declared_actions: Array.isArray(declaredActions) ? declaredActions.slice(0, 32) : [],
+    note: String(note || '').slice(0, 280),
+    has_executable_wasm: Boolean(codeModuleBytes),
+    extra_sections: Object.keys(extraSections || {}),
+    created_at: new Date().toISOString(),
+  };
+  const metaBuf = Buffer.from(canonicalJson(meta), 'utf8');
+  const baselineClaim = {
+    fx_id: id.fx_id,
+    data_sha256: dataSha,
+    meta_sha256: sha256HexNode(metaBuf),
+    bytes: raw.length,
+    filename: meta.filename,
+  };
+  const sigHex = crypto
+    .sign(null, Buffer.from(canonicalJson(baselineClaim), 'utf8'), crypto.createPrivateKey(id.private_key_pem))
+    .toString('hex');
+  const baseline = {
+    ...baselineClaim,
+    public_key_pem: id.public_key_pem,
+    signature_hex: sigHex,
+  };
+  const baselineBuf = Buffer.from(canonicalJson(baseline), 'utf8');
+
+  const chunks = [
+    baseModule,
+    buildCustomSec('fraymus.meta', metaBuf),
+    buildCustomSec('fraymus.data', raw),
+  ];
+  for (const [secName, secVal] of Object.entries(extraSections || {})) {
+    if (!secName.startsWith('fraymus.')) continue;
+    const secBytes = secVal instanceof Uint8Array
+      ? secVal
+      : Buffer.from(typeof secVal === 'string' ? secVal : canonicalJson(secVal), 'utf8');
+    chunks.push(buildCustomSec(secName, secBytes));
+  }
+  chunks.push(buildCustomSec('fraymus.baseline', baselineBuf));
+
+  const wasm = concat(chunks);
+  if (!WebAssembly.validate(wasm)) {
+    throw new Error('Constructed Cartridge v2 failed WebAssembly.validate().');
+  }
+  return {
+    ok: true,
+    wasm,
+    wasm_sha256: sha256HexNode(wasm),
+    data_sha256: dataSha,
+    bytes: wasm.length,
+    fx_id: id.fx_id,
+    public_key_pem: id.public_key_pem,
+    meta,
+    sections: parseCartridgeSections(wasm).filter((s) => s.name).map((s) => s.name),
+  };
+}
+
+/**
+ * Verify a Sovereign `.wasm` Cartridge (produced by EITHER FRAYMUS OS Yin or Chandra Yang),
+ * enforcing WebAssembly.validate(), Curve25519 small-order torsion guards, SHA-256 digests,
+ * Ed25519 baseline signature, AND full append-only `fraymus.relay` counter-signature chain!
+ */
+export function verifyCartridgeV2(buf, { expectedPublicKeyPem = '', allowUntrustedSigner = true } = {}) {
+  const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const wasmValid = WebAssembly.validate(u);
+  if (!wasmValid) {
+    return { ok: false, wasm_valid: false, error: 'Binary failed WebAssembly.validate().' };
+  }
+  const sections = parseCartridgeSections(u);
+  const byName = new Map();
+  const relaySections = [];
+  for (const s of sections) {
+    if (s.name === 'fraymus.relay') relaySections.push(s);
+    else if (s.name) byName.set(s.name, s.payload);
+  }
+  const metaBuf = byName.get('fraymus.meta');
+  const dataBuf = byName.get('fraymus.data');
+  const baseBuf = byName.get('fraymus.baseline');
+  if (!metaBuf || !dataBuf || !baseBuf) {
+    return {
+      ok: false,
+      wasm_valid: wasmValid,
+      error: 'Missing required fraymus.meta / fraymus.data / fraymus.baseline sections.',
+      section_names: sections.filter((s) => s.name).map((s) => s.name),
+    };
+  }
+
+  const meta = JSON.parse(new TextDecoder().decode(metaBuf));
+  const baseline = JSON.parse(new TextDecoder().decode(baseBuf));
+  const actualDataSha = sha256HexNode(dataBuf);
+  const actualMetaSha = sha256HexNode(metaBuf);
+  const bytesOk = Number(baseline.bytes) === dataBuf.length;
+  const dataOk = actualDataSha === baseline.data_sha256 && actualDataSha === meta.data_sha256 && bytesOk;
+  const metaOk = actualMetaSha === baseline.meta_sha256;
+
+  const verifyPem = expectedPublicKeyPem || (allowUntrustedSigner ? String(baseline.public_key_pem || '') : '');
+  let sigOk = false;
+  let weakKey = false;
+  try {
+    const rawPub = rawEd25519PubFromPem(verifyPem);
+    weakKey = isWeakPublicKey(rawPub);
+    if (!weakKey) {
+      const claimCanonical = canonicalJson({
+        fx_id: baseline.fx_id,
+        data_sha256: baseline.data_sha256,
+        meta_sha256: baseline.meta_sha256,
+        bytes: baseline.bytes,
+        filename: baseline.filename,
+      });
+      sigOk = crypto.verify(
+        null,
+        Buffer.from(claimCanonical, 'utf8'),
+        crypto.createPublicKey(verifyPem),
+        Buffer.from(baseline.signature_hex || '', 'hex')
+      );
+    }
+  } catch {
+    sigOk = false;
+  }
+
+  // Verify every append-only `fraymus.relay` hop sequentially against the exact prefix bytes before it
+  const relayHops = [];
+  let relayChainOk = true;
+  for (let i = 0; i < relaySections.length; i++) {
+    const rs = relaySections[i];
+    const prefixSha = sha256HexNode(u.subarray(0, rs.startOffset));
+    let hopOk = false;
+    let hopParsed = null;
+    try {
+      hopParsed = JSON.parse(new TextDecoder().decode(rs.payload));
+      const rawHopPub = rawEd25519PubFromPem(hopParsed.public_key_pem || '');
+      const hopWeak = isWeakPublicKey(rawHopPub);
+      const claim = canonicalJson({
+        prev_wasm_sha256: hopParsed.prev_wasm_sha256,
+        fx_id: hopParsed.fx_id,
+        note: hopParsed.note,
+        at: hopParsed.at,
+      });
+      const hopSigOk = !hopWeak && crypto.verify(
+        null,
+        Buffer.from(claim, 'utf8'),
+        crypto.createPublicKey(hopParsed.public_key_pem),
+        Buffer.from(hopParsed.signature_hex || '', 'hex')
+      );
+      hopOk = hopSigOk && hopParsed.prev_wasm_sha256 === prefixSha;
+    } catch {
+      hopOk = false;
+    }
+    if (!hopOk) relayChainOk = false;
+    relayHops.push({
+      hop: i + 1,
+      fx_id: hopParsed?.fx_id || 'unknown',
+      note: hopParsed?.note || '',
+      at: hopParsed?.at || null,
+      prev_sha_ok: hopParsed?.prev_wasm_sha256 === prefixSha,
+      verified: hopOk,
+    });
+  }
+
+  const hasCodeSection = sections.some((s) => s.sectionId === 0x0a);
+  const hasImportSection = sections.some((s) => s.sectionId === 0x02);
+  const extraSections = {};
+  for (const [k, v] of byName.entries()) {
+    if (!['fraymus.meta', 'fraymus.data', 'fraymus.baseline'].includes(k)) {
+      const txt = new TextDecoder().decode(v);
+      try { extraSections[k] = JSON.parse(txt); } catch { extraSections[k] = { bytes: v.length }; }
+    }
+  }
+
+  return {
+    ok: Boolean(wasmValid && dataOk && metaOk && sigOk && !weakKey && relayChainOk),
+    wasm_valid: wasmValid,
+    data_sha_ok: dataOk,
+    meta_sha_ok: metaOk,
+    signature_ok: sigOk,
+    weak_key_rejected: weakKey,
+    relay_chain_ok: relayChainOk,
+    relay_hops: relayHops,
+    has_executable_wasm: hasCodeSection,
+    zero_import_safe: !hasImportSection,
+    fx_id: baseline.fx_id || '',
+    public_key_pem: baseline.public_key_pem || '',
+    meta,
+    data_bytes: dataBuf,
+    extra_sections: extraSections,
+    wasm_sha256: sha256HexNode(u),
+  };
+}
+
+/**
+ * Append a cryptographically chained `fraymus.relay` counter-signature hop (Multi-Studio Relay Baton).
+ * Wire-compatible with `fraymus-os/engines/media/wasmTransmuter.js#cosignRelayWasmCore`.
+ */
+export function cosignRelayCartridge(buf, { identity = null, note = 'chandra-yang relay hop' } = {}) {
+  const existing = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const checked = verifyCartridgeV2(existing, { allowUntrustedSigner: true });
+  if (!checked.ok) {
+    throw new Error(`Refusing to counter-sign invalid or tampered .wasm cartridge (${checked.error || 'verification failed'}).`);
+  }
+  const id = identity || generateCartridgeIdentity('chandra-yang');
+  const prevSha = sha256HexNode(existing);
+  const claim = {
+    prev_wasm_sha256: prevSha,
+    fx_id: id.fx_id,
+    note: String(note || 'relay hop').slice(0, 240),
+    at: new Date().toISOString(),
+  };
+  const sigHex = crypto
+    .sign(null, Buffer.from(canonicalJson(claim), 'utf8'), crypto.createPrivateKey(id.private_key_pem))
+    .toString('hex');
+  const relayPayload = Buffer.from(
+    canonicalJson({ ...claim, public_key_pem: id.public_key_pem, signature_hex: sigHex }),
+    'utf8'
+  );
+  const nextWasm = concat([existing, buildCustomSec('fraymus.relay', relayPayload)]);
+  if (!WebAssembly.validate(nextWasm)) {
+    throw new Error('Counter-signed relay cartridge failed WebAssembly.validate().');
+  }
+  return {
+    ok: true,
+    wasm: nextWasm,
+    hop_count: checked.relay_hops.length + 1,
+    signer_fx_id: id.fx_id,
+    prev_wasm_sha256: prevSha,
+    new_wasm_sha256: sha256HexNode(nextWasm),
+  };
 }
