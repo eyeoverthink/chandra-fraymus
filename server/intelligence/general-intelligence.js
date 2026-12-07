@@ -96,7 +96,7 @@ async function executeBenchmark(runId, { tasks, strategy }) {
  */
 export async function runBenchmark({ perFamily: pf, strategy = 'auto', trigger = 'api', level = 1, families, baseSeed, wait = false } = {}) {
   if (state.benchInFlight) return { started: false, reason: 'benchmark_in_progress', runId: state.benchInFlight.runId };
-  const mode = strategy === 'auto' || STRATEGIES.includes(strategy) ? strategy : 'auto';
+  const mode = ['auto', 'bandit', 'learned'].includes(strategy) || STRATEGIES.includes(strategy) ? strategy : 'auto';
   const fams = (Array.isArray(families) && families.length ? families : FAMILIES).filter(f => FAMILIES.includes(f));
   if (!fams.length) return { started: false, reason: 'no_valid_families' };
   const count = Math.max(1, Math.min(6, parseInt(pf, 10) || perFamily()));

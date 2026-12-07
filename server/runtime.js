@@ -158,6 +158,7 @@ import { installDreamBridgeRoutes } from './intelligence/dream-bridge.js';
 import { installSkillForgeRoutes } from './intelligence/skill-forge.js';
 import { installSkillMakeRoutes } from './intelligence/skill-make.js';
 import { installGeneralIntelligenceRoutes } from './intelligence/general-intelligence.js';
+import { installChandraTransformerRoutes } from './intelligence/chandra-transformer/service.js';
 import { installHivePeersRoutes } from './intelligence/hive-peers.js';
 import { installDebateRoutes } from './intelligence/debate.js';
 import { installModelRouterRoutes } from './intelligence/model-router.js';
@@ -427,6 +428,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installSkillMakeRoutes(app);    // "make me a tool": verifier then Skill Forge in one call (skill-make.js); before the forge's /:id routes
   installSkillForgeRoutes(app);
   installGeneralIntelligenceRoutes(app);
+  installChandraTransformerRoutes(app);
   installHivePeersRoutes(app);
   installDebateRoutes(app);
   installModelRouterRoutes(app);

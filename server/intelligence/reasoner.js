@@ -28,6 +28,7 @@ import { chatOllama } from '../commerce/shared.js';
 import { SKILL_DIR, runSkillProcess } from './skill-forge.js';
 import { codeHarness, extractFunction, toPlain } from './capability-bench.js';
 import { hasDomainModel, searchSource } from './search-harness.js';
+import { chooseLearned } from './chandra-transformer/router.js';
 
 const MODEL = process.env.REASONER_MODEL || process.env.FRAYMUS_DEFAULT_MODEL || 'fraynix-dreamer-ultimate:8b';
 const CODE_MODEL = process.env.REASONER_CODE_MODEL || process.env.SMK_CODE_MODEL || 'qwen2.5-coder:7b';
@@ -297,7 +298,15 @@ export async function solve(problem, { strategy = 'auto', lessons } = {}) {
   const p = { family: 'general', answerType: 'string', ...problem };
   if (!p.prompt || typeof p.prompt !== 'string') return { answer: null, confidence: 0, strategy: null, trace: [], ms: 0, error: 'prompt is required' };
   const applicable = applicableStrategies(p);
-  const chosen = strategy === 'auto' ? chooseStrategy(p.family, applicable) : (applicable.includes(strategy) ? strategy : 'cot');
+  // 'bandit' = Thompson sampling per family; 'learned' = the Chandra Transformer's per-problem prediction
+  // (newest trained model); 'auto' = the transformer only once a person or its A/B test adopted it, else bandit.
+  let chosen, router = null;
+  if (strategy === 'learned' || strategy === 'auto') {
+    const pick = chooseLearned(p, applicable, { latest: strategy === 'learned' });
+    if (pick) { chosen = pick.strategy; router = { runId: pick.runId, predicted: pick.p }; }
+    else { chosen = chooseStrategy(p.family, applicable); router = strategy === 'learned' ? 'bandit-fallback' : null; }
+  } else if (strategy === 'bandit') chosen = chooseStrategy(p.family, applicable);
+  else chosen = applicable.includes(strategy) ? strategy : 'cot';
   const useLessons = lessons === undefined ? activeLessons(p.family) : lessons;
   const t0 = now();
   try {
@@ -306,11 +315,12 @@ export async function solve(problem, { strategy = 'auto', lessons } = {}) {
     // (baseline Brier 0.615), so blend it with this strategy's measured success rate for the family
     const arm = getArms(p.family).find(a => a.strategy === chosen);
     const stated = r.confidence ?? 0.5;
-    const confidence = r.answer == null ? 0 : arm && arm.pulls >= 3 ? (stated + arm.mean) / 2 : stated;
-    return { answer: r.answer ?? null, confidence, statedConfidence: stated, strategy: chosen, requested: strategy, lessonsUsed: useLessons.length, trace: r.trace || [], ms: now() - t0 };
+    const track = router && typeof router === 'object' ? router.predicted : arm && arm.pulls >= 3 ? arm.mean : null;
+    const confidence = r.answer == null ? 0 : track != null ? (stated + track) / 2 : stated;
+    return { answer: r.answer ?? null, confidence, statedConfidence: stated, strategy: chosen, requested: strategy, router, lessonsUsed: useLessons.length, trace: r.trace || [], ms: now() - t0 };
   } catch (e) {
     // infrastructure failure (scheduler drop, Ollama timeout) — not a wrong answer
-    return { answer: null, confidence: 0, strategy: chosen, requested: strategy, trace: [], ms: now() - t0, skipped: true, error: clip(e.code === 'scheduler_dropped' ? 'scheduler_dropped' : e.message, 200) };
+    return { answer: null, confidence: 0, strategy: chosen, requested: strategy, router, trace: [], ms: now() - t0, skipped: true, error: clip(e.code === 'scheduler_dropped' ? 'scheduler_dropped' : e.message, 200) };
   }
 }
 
