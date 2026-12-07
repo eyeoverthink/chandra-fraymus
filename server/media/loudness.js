@@ -74,3 +74,87 @@ export function judgeLoudness(measured, target = null, tol = LOUDNESS_TOLERANCE_
   const ok = Number.isFinite(I) && Math.abs(I - t.I) <= tol;
   return { ok, target: t, measured, detail: Number.isFinite(I) ? `${I.toFixed(1)} LUFS measured, ${t.I} asked (±${tol} LU), true peak ${Number.isFinite(measured.truePeak) ? measured.truePeak.toFixed(1) : '?'} dBTP` : 'no loudness could be measured' };
 }
+
+// ── mastering: two-pass, linear, under a true-peak ceiling ────────────────────────────────────────────────────────
+//
+// The music master was single-pass loudnorm (dynamic mode, a slow AGC): shelf files measured −13.0 to −16.0 LUFS and
+// −1.0 to −1.4 dBTP against −14 / −1.5, and a dynamic instrumental went from LRA 11.4 to 4.6 (audit 2026-12-07).
+// loudnorm keeps to linear mode only when the gain it needs fits under the TP ceiling AND the measured LRA is within
+// its LRA target; otherwise it silently falls back to dynamic. So: the LRA target is set above the programme's own
+// range (nothing to compress), and when the gain would push the peaks over the ceiling a lookahead limiter (run at
+// 4× the rate, so it sees inter-sample peaks) takes the peaks off first. The second pass is then a near-unity linear
+// gain, and the file written is measured again and judged.
+
+/** The music delivery target: −14 LUFS integrated, −1.5 dBTP ceiling (streaming). */
+export const MUSIC_MASTER = Object.freeze({ name: 'music', I: -14, TP: -1.5, LRA: 11 });
+
+const dbToLin = d => 10 ** (d / 20);
+
+/** A master is on target: integrated within ±tol LU and true peak at or under the ceiling. */
+export function judgeMaster(measured, target = MUSIC_MASTER, tol = LOUDNESS_TOLERANCE_LU) {
+  const t = loudnessTarget(target), I = measured?.integrated, TP = measured?.truePeak;
+  const problems = [];
+  if (!Number.isFinite(I)) problems.push('no loudness could be measured');
+  else if (Math.abs(I - t.I) > tol) problems.push(`${I.toFixed(1)} LUFS is outside ${t.I} ±${tol} LU`);
+  if (Number.isFinite(TP) && TP > t.TP + 0.005) problems.push(`true peak ${TP.toFixed(2)} dBTP is over the ${t.TP} dBTP ceiling`);
+  return { ok: problems.length === 0, problems, target: t, measured,
+    detail: Number.isFinite(I) ? `${I.toFixed(1)} LUFS (target ${t.I} ±${tol}), true peak ${Number.isFinite(TP) ? TP.toFixed(2) : '?'} dBTP (ceiling ${t.TP}), LRA ${Number.isFinite(measured.lra) ? measured.lra.toFixed(1) : '?'} LU` : 'no loudness could be measured' };
+}
+
+/**
+ * Master `input` to `output` (a 24-bit 48 kHz WAV) at `target`, keeping its dynamics.
+ * `preFilter`: an audio filter chain applied first (trim, fade), or null. `scratch`: a path for the limited
+ * intermediate (the caller removes it with its folder).
+ * @returns {{ file, firstPass, limiter, secondPass, measured, judged, method }}
+ */
+export async function masterAudio({ input, output, scratch, preFilter = null, target = MUSIC_MASTER }) {
+  const base = loudnessTarget(target);
+  const src = preFilter ? { inputs: ['-i', input], graph: `[0:a]${preFilter}` } : { inputs: ['-i', input] };
+  const m1 = await measureLoudnorm({ ...src, target: base });
+  if (!Number.isFinite(m1.input_i) || m1.input_i < -69) throw new Error('the audio is silent: nothing to master');
+  // the LRA target sits above the programme's own range, so loudnorm never needs to compress it (linear mode)
+  const lraFor = m => Math.min(50, Math.max(base.LRA, Math.ceil((m.input_lra || 0) + 1)));
+  let t = { ...base, LRA: lraFor(m1) }, measuredIn = m1, from = input, fromFilter = preFilter, limiter = null;
+  if (m1.input_tp + (t.I - m1.input_i) > t.TP - 0.1) {
+    if (!scratch) throw new Error('masterAudio needs a scratch path for the limiter stage');
+    let gain = t.I - m1.input_i, margin = 0.35, m = null, n = 0;
+    for (n = 1; n <= 5; n++) {
+      const chain = [preFilter, `volume=${gain.toFixed(2)}dB`, 'aresample=192000', `alimiter=limit=${dbToLin(t.TP - margin).toFixed(5)}:level=0:attack=5:release=60:asc=1`, 'aresample=48000'].filter(Boolean).join(',');
+      await runFfmpeg(['-hide_banner', '-nostats', '-y', '-i', input, '-af', chain, '-c:a', 'pcm_f32le', scratch]);
+      m = await measureLoudnorm({ inputs: ['-i', scratch], target: base });
+      const offI = t.I - m.input_i, overTp = m.input_tp + offI - (t.TP - 0.1);
+      if (Math.abs(offI) <= 0.2 && overTp <= 0) break;
+      gain += offI;
+      if (overTp > 0) margin += overTp + 0.05;
+    }
+    limiter = { gainDb: +gain.toFixed(2), ceilingDb: +(t.TP - margin).toFixed(2), passes: Math.min(n, 5), after: { integrated: m.input_i, truePeak: m.input_tp, lra: m.input_lra } };
+    measuredIn = m; from = scratch; fromFilter = null;
+    t = { ...t, LRA: lraFor(m) };
+  }
+  const chain = [fromFilter, loudnormSecondPass(t, measuredIn), 'aresample=48000'].filter(Boolean).join(',');
+  const err = await runFfmpeg(['-hide_banner', '-nostats', '-y', '-i', from, '-af', chain, '-c:a', 'pcm_s24le', '-ar', '48000', output]);
+  let secondPass = null; try { secondPass = parseLoudnormJson(err); } catch (_) { /* anull prints nothing */ }
+  const measured = await measureFileLoudness(output);
+  return { file: output, firstPass: { integrated: m1.input_i, truePeak: m1.input_tp, lra: m1.input_lra }, limiter,
+    secondPass: secondPass && { mode: secondPass.normalization_type, outputI: secondPass.output_i, outputTp: secondPass.output_tp },
+    measured, judged: judgeMaster(measured, base), method: `two-pass loudnorm, linear${limiter ? ', after a 4x oversampled lookahead limiter' : ''}` };
+}
+
+/**
+ * Encode a master to a lossy delivery file (`codec` = ffmpeg output args) and hold the ceiling: a lossy encoder
+ * overshoots the true peak (the MP3 shelf files did, by up to 0.5 dB; ffmpeg's AAC once put a 0 dBTP spike into a
+ * −2.2 dBTP master, and 0.5 dB less gain removed it entirely); when it does, the encode is redone a little quieter
+ * in steps of at most 0.5 dB (the overshoot is not linear in the gain), up to four encodes. Returns the file as measured.
+ */
+export async function encodeUnderCeiling(master, output, codec, target = MUSIC_MASTER) {
+  const t = loudnessTarget(target);
+  let trim = 0, measured = null, n = 0;
+  for (n = 1; n <= 4; n++) {
+    await runFfmpeg(['-hide_banner', '-nostats', '-y', '-i', master, ...(trim < 0 ? ['-af', `volume=${trim.toFixed(2)}dB`] : []), ...codec, output]);
+    measured = await measureFileLoudness(output);
+    const over = measured.truePeak - t.TP;
+    if (!(over > 0) || n === 4) break;
+    trim -= Math.min(0.5, over + 0.1);
+  }
+  return { file: output, trimDb: +trim.toFixed(2), encodes: n, measured, judged: judgeMaster(measured, t) };
+}

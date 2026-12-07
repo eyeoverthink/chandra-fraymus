@@ -78,67 +78,41 @@ Format: ${format}`;
   }
 }
 
+/**
+ * The one paid fallback left is fal.ai MiniMax, and only on explicit opt-in: CHANDRA_MUSIC_CLOUD=fal AND FAL_API_KEY.
+ * A key in the environment alone no longer sends a prompt anywhere. The Suno call that was here POSTed to
+ * https://api.suno.ai/v1/generation, which is not a published Suno API (audit 2026-12-07, client 6): it was removed,
+ * not gated, because there is nothing real behind it to opt in to.
+ */
+export const cloudMusicOptIn = (env = process.env) => String(env.CHANDRA_MUSIC_CLOUD || '').toLowerCase() === 'fal' && !!env.FAL_API_KEY;
+
 export async function generateMusic(prompt, options = {}) {
-  // our own card first (ACE-Step 1.5 on a worker, music.js); the paid services below only if the local path fails
+  // our own card (ACE-Step 1.5 on a worker, music.js); a paid service only if the operator opted in and the local path failed
   try {
     const started = startMusic({ request: prompt.prompt || prompt, seconds: options.durationSeconds || 30, instrumental: options.instrumental !== false, source: 'music-engine' });
     await started.done;
     const song = getSong(started.id);
     if (song.status === 'completed') return { status: 'generated', engine: 'ace-step-1.5', id: song.id, file: song.file, url: song.media, title: song.plan?.title, prompt: prompt.prompt || prompt };
     console.error('[music] local:', song.error);
-    if (!process.env.FAL_API_KEY && !process.env.SUNO_API_KEY) return { status: 'failed', engine: 'ace-step-1.5', id: song.id, error: song.error, prompt: prompt.prompt || prompt };
-  } catch (e) { console.error('[music] local:', e.message); }
-  const falToken = process.env.FAL_API_KEY;
-  const sunoToken = process.env.SUNO_API_KEY;
-
-  if (falToken) {
-    try {
-      const res = await fetch('https://queue.fal.run/fal-ai/minimax-music', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Key ${falToken}` },
-        body: JSON.stringify({
-          prompt: prompt.prompt || prompt,
-          duration: options.durationSeconds || 30,
-        }),
-        signal: AbortSignal.timeout(120_000),
-      });
-      const data = await res.json();
-      if (data.audio_url || data.audio?.url) {
-        const url = data.audio_url || data.audio.url;
-        return { status: 'generated', engine: 'fal-minimax', url, prompt: prompt.prompt || prompt };
-      }
-      return { status: 'queued', engine: 'fal-minimax', requestId: data.request_id, prompt: prompt.prompt || prompt };
-    } catch (e) {
-      console.error('[music] FAL.AI failed:', e.message);
-    }
+    if (!cloudMusicOptIn()) return { status: 'failed', engine: 'ace-step-1.5', id: song.id, error: song.error, prompt: prompt.prompt || prompt };
+  } catch (e) {
+    console.error('[music] local:', e.message);
+    if (!cloudMusicOptIn()) return { status: 'failed', engine: 'ace-step-1.5', error: e.message, prompt: prompt.prompt || prompt, params: prompt.params || {} };
   }
-
-  if (sunoToken) {
-    try {
-      const res = await fetch('https://api.suno.ai/v1/generation', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sunoToken}` },
-        body: JSON.stringify({
-          prompt: prompt.prompt || prompt,
-          duration: options.durationSeconds || 30,
-          make_instrumental: options.instrumental !== false,
-        }),
-        signal: AbortSignal.timeout(120_000),
-      });
-      const data = await res.json();
-      return { status: 'queued', engine: 'suno', id: data.id, prompt: prompt.prompt || prompt };
-    } catch (e) {
-      console.error('[music] Suno failed:', e.message);
-    }
+  try {
+    const res = await fetch('https://queue.fal.run/fal-ai/minimax-music', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Key ${process.env.FAL_API_KEY}` },
+      body: JSON.stringify({ prompt: prompt.prompt || prompt, duration: options.durationSeconds || 30 }),
+      signal: AbortSignal.timeout(120_000),
+    });
+    const data = await res.json();
+    if (data.audio_url || data.audio?.url) return { status: 'generated', engine: 'fal-minimax', url: data.audio_url || data.audio.url, prompt: prompt.prompt || prompt };
+    return { status: 'queued', engine: 'fal-minimax', requestId: data.request_id, prompt: prompt.prompt || prompt };
+  } catch (e) {
+    console.error('[music] FAL.AI failed:', e.message);
+    return { status: 'failed', engine: 'fal-minimax', error: e.message, prompt: prompt.prompt || prompt, params: prompt.params || {} };
   }
-
-  return {
-    status: 'prompt_only',
-    engine: 'none',
-    prompt: prompt.prompt || prompt,
-    params: prompt.params || {},
-    note: 'No music API configured. Set FAL_API_KEY (MiniMax via FAL.AI) or SUNO_API_KEY. The prompt is ready for manual generation.',
-  };
 }
 
 export async function runMusicPipeline(topic, emotion, format = 'short_video', options = {}) {

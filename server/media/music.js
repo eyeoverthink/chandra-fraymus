@@ -11,13 +11,16 @@
  *   check    — measured from the audio, no model: how long the MUSIC lasts (the model fills the asked length as a
  *              budget and often pads silence at the end), how much of it is sound, clipping, and the tempo by
  *              autocorrelating an onset envelope (half / double tempo count as the same beat). Too short or mostly
- *              silent → one retry with a new seed, then the job fails; a tempo that differs is a note, not a failure.
+ *              silent → retried with a new seed (MAX_TRIES takes in all), then the job fails and lists every take; a
+ *              length the caller named must be met to 90 % (never padded with silence); a tempo that differs is a note.
  *              A song's words are heard back: the worker runs Whisper on its CPU and `lyricRecall` counts how much of
  *              the lyrics was sung; under 40 % fails the attempt (mumbling), under 70 % is a note.
- *   master   — trailing silence cut, loudness to −14 LUFS with a −1.5 dB true-peak ceiling, 320k MP3 on the shelf
- *              (data/music) with provenance; the lossless FLAC and lineage stay in data/creations/<id>/.
+ *   master   — trailing silence cut, two-pass LINEAR loudness to −14 LUFS under a −1.5 dBTP ceiling (loudness.js
+ *              masterAudio: a 4× oversampled limiter only when the gain needs one, so the dynamics stay), written as a
+ *              24-bit 48 kHz WAV, a 320k MP3 and an AAC on the shelf (data/music); each file is measured again and a
+ *              file outside ±1 LU or over the ceiling fails the job. The raw FLAC and lineage stay in data/creations/<id>/.
  */
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -28,6 +31,7 @@ import { publish } from '../fleet/bus.js';
 import { chatOllama } from '../commerce/shared.js';
 import { pickWorker, runOnWorker } from './workers.js';
 import { noteMedia } from './media-meta.js';
+import { masterAudio, encodeUnderCeiling, MUSIC_MASTER } from './loudness.js';
 
 const clip = (s, n) => String(s ?? '').slice(0, n);
 const now = () => Date.now();
@@ -206,7 +210,10 @@ export function lyricRecall(lyrics, segments) {
 export const MIN_RECALL = 0.4, GOOD_RECALL = 0.7;
 
 /** Hard problems fail an attempt; notes are kept with the song. `heard`: lyricRecall's result, or { error } when the words could not be checked. */
-export function songCheck(a, { seconds, bpm, instrumental = true }, heard = null) {
+export const MIN_LENGTH_SHARE = 0.9;
+/** Attempts at composing one piece before the job fails (each a new seed). */
+export const MAX_TRIES = 3;
+export function songCheck(a, { seconds, bpm, instrumental = true, lengthAsked = false }, heard = null) {
   const problems = [], notes = [];
   if (!instrumental) {
     if (heard?.recall != null) {
@@ -214,7 +221,10 @@ export function songCheck(a, { seconds, bpm, instrumental = true }, heard = null
       else if (heard.recall < GOOD_RECALL) notes.push(`${Math.round(heard.recall * 100)} % of the lyrics were heard back (some words are unclear)`);
     } else notes.push(`the sung words were not checked${heard?.error ? ` (${clip(heard.error, 120)})` : ''}`);
   }
-  if (a.musicSeconds < seconds * 0.5) problems.push(`only ${a.musicSeconds} s of music for ${seconds} s asked`);
+  // a length the person named is a promise: under 90 % of it fails the attempt (12.35 s for 20 s asked once shipped
+  // as "completed", audit 2026-12-07). Nothing is padded to pass — the music itself has to last.
+  if (lengthAsked && a.musicSeconds < seconds * MIN_LENGTH_SHARE) problems.push(`only ${a.musicSeconds} s of music for ${seconds} s asked (at least ${Math.round(MIN_LENGTH_SHARE * 100)} % = ${+(seconds * MIN_LENGTH_SHARE).toFixed(1)} s is needed)`);
+  else if (a.musicSeconds < seconds * 0.5) problems.push(`only ${a.musicSeconds} s of music for ${seconds} s asked`);
   else if (a.musicSeconds < seconds * 0.8) notes.push(`${a.musicSeconds} s of music for ${seconds} s asked (the model ended early)`);
   if (a.soundShare < 0.6) problems.push(`mostly silence (${Math.round(a.soundShare * 100)} % of it is sound)`);
   if (a.clippedShare > 0.001) notes.push(`${(a.clippedShare * 100).toFixed(2)} % of samples were at full scale before mastering`);
@@ -239,6 +249,53 @@ export async function analyseFile(path) {
   const mono = new Float32Array(both.length / 2);
   for (let i = 0; i < mono.length; i++) mono[i] = 0.5 * (both[2 * i] + both[2 * i + 1]);
   return analyseSamples(mono, rate, both);
+}
+
+/**
+ * Compose until a take passes its check, at most `maxTries` takes. `attempt(n)` resolves to
+ * { check, analysis, heard, made, try }. Returns the passing take (or the last one) with every try recorded.
+ */
+export async function composeUntilGood(attempt, maxTries = MAX_TRIES) {
+  const tries = []; let last = null;
+  for (let n = 1; n <= maxTries; n++) {
+    last = await attempt(n);
+    tries.push(last.try || { problems: last.check.problems });
+    if (last.check.ok) break;
+  }
+  return { ...last, tries };
+}
+
+const probeAudio = path => new Promise((res, rej) => {
+  const p = spawn('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name,sample_rate,channels,bits_per_raw_sample,bits_per_sample:format=duration', '-of', 'json', path], { windowsHide: true });
+  let out = ''; p.stdout.on('data', d => { out += d; }); p.on('error', rej);
+  p.on('close', c => { if (c !== 0) return rej(new Error(`ffprobe exited ${c}`)); try { const j = JSON.parse(out), s = j.streams?.[0] || {}; res({ codec: s.codec_name, rate: +s.sample_rate, channels: s.channels, bits: +(s.bits_per_raw_sample || s.bits_per_sample) || null, seconds: +j.format?.duration || 0 }); } catch (e) { rej(e); } });
+});
+
+/**
+ * The song's masters: `<base>.wav` (24-bit 48 kHz, the reference), `<base>.mp3` (320k) and `<base>.m4a` (AAC 256k)
+ * in `outDir`. Trailing silence cut, two-pass linear loudness to −14 LUFS under a −1.5 dBTP ceiling (a limiter only
+ * when the gain needs one), every file measured again and judged: outside ±1 LU or over the ceiling is a failure.
+ */
+export async function masterSong(input, { seconds, musicSeconds, outDir, base, workDir, target = MUSIC_MASTER }) {
+  const length = Math.max(0.5, Math.min(seconds, musicSeconds + 0.4));
+  const preFilter = `atrim=0:${length.toFixed(3)},afade=t=out:st=${Math.max(0, length - 0.4).toFixed(3)}:d=0.4`;
+  const tag = randomUUID().slice(0, 6), scratch = join(workDir, `limited-${tag}.wav`), aacFeed = join(workDir, `aac-feed-${tag}.wav`);
+  try {
+    const wav = await masterAudio({ input, output: join(outDir, `${base}.wav`), scratch, preFilter, target });
+    const mp3 = await encodeUnderCeiling(wav.file, join(outDir, `${base}.mp3`), ['-c:a', 'libmp3lame', '-b:a', '320k'], target);
+    // ffmpeg's AAC overshoots peaks by up to ~1.3 dB (Forest Whispers: a −1.79 dBTP master encoded at −0.74 at 256k,
+    // and turning the whole file down to fix it cost 1.4 LU). So AAC gets its own feed, limited 1 dB lower (the
+    // limiter takes peaks, the loudness stays), encoded at 320k.
+    const feed = await masterAudio({ input, output: aacFeed, scratch, preFilter, target: { ...target, TP: target.TP - 1 } });
+    const aac = await encodeUnderCeiling(feed.file, join(outDir, `${base}.m4a`), ['-c:a', 'aac', '-b:a', '320k', '-movflags', '+faststart'], target);
+    const format = await probeAudio(wav.file);
+    const problems = [...wav.judged.problems.map(p => `WAV: ${p}`), ...mp3.judged.problems.map(p => `MP3: ${p}`), ...aac.judged.problems.map(p => `AAC: ${p}`)];
+    if (format.bits !== 24 || format.rate !== 48000) problems.push(`the WAV master is ${format.bits}-bit ${format.rate} Hz, not 24-bit 48 kHz`);
+    const brief = r => ({ integrated: r.measured.integrated, truePeak: r.measured.truePeak, lra: r.measured.lra });
+    return { ok: problems.length === 0, problems, method: wav.method, target, before: wav.firstPass, limiter: wav.limiter, secondPass: wav.secondPass,
+      files: { wav: `${base}.wav`, mp3: `${base}.mp3`, aac: `${base}.m4a` }, wavFormat: format,
+      measured: { wav: brief(wav), mp3: { ...brief(mp3), trimDb: mp3.trimDb }, aac: { ...brief(aac), trimDb: aac.trimDb } } };
+  } finally { rmSync(scratch, { force: true }); rmSync(aacFeed, { force: true }); }
 }
 
 // ── jobs ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -284,36 +341,37 @@ async function runSong(id, opts) {
     if (!worker) throw new Error(`no machine can make music now (${why})`);
     const dir = join(CREATIONS, id);
     mkdirSync(dir, { recursive: true });
-    let made = null, check = null, analysis = null, heard = null, tries = [];
-    for (let n = 1; n <= 2 && !check?.ok; n++) {
+    const checkPlan = { ...plan, lengthAsked: !!opts.lengthAsked };
+    const composed = await composeUntilGood(async n => {
       const seed = (opts.seed != null && n === 1) ? opts.seed : Math.floor(Math.random() * 2 ** 31);
       const spec = { tags: plan.tags, lyrics: plan.lyrics, seconds: plan.seconds, bpm: plan.bpm, keyscale: plan.keyscale, timesignature: plan.timesignature, language: plan.language, seed };
-      setM(id, { stage: `composing on ${worker.name}${n > 1 ? ' (second try, new seed)' : ''}` });
+      setM(id, { stage: `composing on ${worker.name}${n > 1 ? ` (try ${n} of ${MAX_TRIES}, new seed)` : ''}` });
       const res = await runOnWorker(worker, { id: `${id}-${n}`, kind: 'music', spec, purpose: `music: ${clip(plan.title, 80)}` },
         { outDir: join(dir, `try-${n}`), timeoutMs: 25 * 60_000, onProgress: s => s && setM(id, { stage: `${worker.name}: ${s}` }) });
       const flac = res.outputs.find(o => o.name === 'song.flac');
       if (!flac) throw new Error('the worker returned no song.flac');
       setM(id, { stage: 'listening to it' });
-      analysis = await analyseFile(flac.path);
+      const analysis = await analyseFile(flac.path);
       // the words the worker heard sung (Whisper on its CPU), compared with the lyrics
       const heardFile = res.outputs.find(o => o.name === 'heard.json');
-      heard = plan.instrumental ? null : heardFile ? { ...lyricRecall(plan.lyrics, JSON.parse(readFileSync(heardFile.path, 'utf8'))), transcript: JSON.parse(readFileSync(heardFile.path, 'utf8')) }
+      const heard = plan.instrumental ? null : heardFile ? { ...lyricRecall(plan.lyrics, JSON.parse(readFileSync(heardFile.path, 'utf8'))), transcript: JSON.parse(readFileSync(heardFile.path, 'utf8')) }
         : { error: res.receipt?.detail?.heard?.error || 'the worker sent no transcript' };
-      check = songCheck(analysis, plan, heard);
-      tries.push({ seed, seconds: res.seconds, generateSeconds: res.receipt?.detail?.generateSeconds ?? null, musicSeconds: analysis.musicSeconds, recall: heard?.recall ?? null, problems: check.problems });
-      made = { flac: flac.path, sha256: flac.sha256, receipt: res.receipt, seed };
-    }
-    if (!check.ok) throw Object.assign(new Error(`the music failed its check: ${check.problems.join('; ')}`), { check: { analysis, tries } });
-    // master: cut what follows the music, even the loudness out, keep a ceiling under full scale
+      const check = songCheck(analysis, checkPlan, heard);
+      return { check, analysis, heard, made: { flac: flac.path, sha256: flac.sha256, receipt: res.receipt, seed },
+        try: { seed, seconds: res.seconds, generateSeconds: res.receipt?.detail?.generateSeconds ?? null, musicSeconds: analysis.musicSeconds, recall: heard?.recall ?? null, problems: check.problems } };
+    });
+    const { check, analysis, heard, made, tries } = composed;
+    if (!check.ok) throw Object.assign(new Error(`the music failed its check on all ${tries.length} tries: ${tries.map((t, i) => `try ${i + 1}: ${t.problems.join('; ')}`).join(' | ')}`), { check: { analysis, tries } });
+    // master: cut what follows the music, two-pass linear loudness under the true-peak ceiling, measured and judged
     setM(id, { stage: 'mastering' });
     mkdirSync(MUSIC_DIR, { recursive: true });
-    const name = `${now()}-${id}.mp3`, out = join(MUSIC_DIR, name);
-    const length = Math.min(analysis.seconds, analysis.musicSeconds + 0.4);
-    await ffmpeg(['-i', made.flac, '-t', length.toFixed(2), '-af', `afade=t=out:st=${Math.max(0, length - 0.4).toFixed(2)}:d=0.4,loudnorm=I=-14:TP=-1.5:LRA=11`, '-ar', '48000', '-c:a', 'libmp3lame', '-b:a', '320k', out]);
+    const base = `${now()}-${id}`, name = `${base}.mp3`;
+    const master = await masterSong(made.flac, { seconds: analysis.seconds, musicSeconds: analysis.musicSeconds, outDir: MUSIC_DIR, base, workDir: dir });
     copyFileSync(made.flac, join(dir, 'song.flac'));
-    const mastered = await analyseFile(out);
+    if (!master.ok) throw Object.assign(new Error(`the master missed its target: ${master.problems.join('; ')}`), { check: { analysis, tries, master } });
+    const mastered = await analyseFile(join(MUSIC_DIR, name));
     noteMedia(name, 'compose', [`${plan.title} — ${plan.tags}`, { bpm: plan.bpm, key: plan.keyscale, seconds: mastered.seconds, instrumental: plan.instrumental, seed: made.seed, engine: 'ace-step-1.5-turbo', machine: made.receipt?.worker || worker.name }], { source: opts.source });
-    const result = { ...check, analysis, heard, mastered: { seconds: mastered.seconds, peak: mastered.peak }, tries, fixes, writer, attempts, refused, machine: worker.name, seconds: +((now() - t0) / 1000).toFixed(1) };
+    const result = { ...check, analysis, heard, mastered: { seconds: mastered.seconds, peak: mastered.peak, ...master }, tries, fixes, writer, attempts, refused, machine: worker.name, seconds: +((now() - t0) / 1000).toFixed(1) };
     writeFileSync(join(dir, 'lineage.json'), JSON.stringify({ id, request: opts.request, plan, result, file: name, sha256: made.sha256, madeAt: new Date().toISOString() }, null, 2));
     setM(id, { status: 'completed', stage: 'done', file: name, check_result: result, completed_at: now() });
     emit({ action: 'music_ready', id, file: name, title: plan.title });
@@ -331,11 +389,12 @@ export function startMusic({ request = '', seconds, vocals, instrumental, tags =
   const text = clip(request, 800).replace(/\s+/g, ' ').trim();
   if (!text && !tags) throw Object.assign(new Error('say what music to make (request), or describe its sound (tags)'), { status: 400 });
   assertCardBudget();
-  const secs = Math.round(Math.min(MAX_SECONDS, Math.max(MIN_SECONDS, Number(seconds) || secondsAsked(text) || DEFAULT_SECONDS)));
+  const named = Number(seconds) || secondsAsked(text) || null;   // a length the caller or the sentence named is held to (≥ 90 %)
+  const secs = Math.round(Math.min(MAX_SECONDS, Math.max(MIN_SECONDS, named || DEFAULT_SECONDS)));
   const voc = instrumental === true ? false : vocals != null ? !!vocals : (!!String(lyrics).trim() || wantsVocals(text));
   const id = `music-${randomUUID().slice(0, 10)}`;
   db.prepare(`INSERT INTO music_jobs (id, request, source, status, stage, created_at) VALUES (?, ?, ?, 'queued', 'queued', ?)`).run(id, text || clip(tags, 300), source, now());
-  const opts = { request: text, seconds: secs, vocals: voc, tags: clip(tags, 1200), lyrics: clip(lyrics, 4000), bpm, keyscale, timesignature, language, seed: Number.isInteger(seed) ? seed : null, source };
+  const opts = { request: text, seconds: secs, vocals: voc, tags: clip(tags, 1200), lyrics: clip(lyrics, 4000), bpm, keyscale, timesignature, language, seed: Number.isInteger(seed) ? seed : null, source, lengthAsked: !!named };
   const done = tail.p.then(() => withOrigin({ via: id }, () => runSong(id, opts)));
   tail.p = done.catch(e => console.error('[music] queue:', e.message));
   return { id, status: 'queued', seconds: secs, vocals: voc, done };
