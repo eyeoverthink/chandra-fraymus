@@ -52,10 +52,12 @@ test('a routed run that fails, or is asked again, gets a strike; two strikes ret
   assert.ok(svc.routeFor(task), 'one strike keeps it');
 
   const b = fakeRun(task, route.tool, route.args);
-  svc.recordDecision({ runId: b, agentId: 'concierge', task, decision: 'routed', route });
+  svc.recordDecision({ runId: b, agentId: 'concierge', threadId: 'conv-1', task, decision: 'routed', route });
   svc.settleRun(b, { status: 'done' });
   // the same words again within minutes: the last answer did not satisfy
-  svc.recordDecision({ runId: 'run-x', agentId: 'concierge', task, decision: 'no_route', route: null, why: 'test' });
+  svc.recordDecision({ runId: 'run-y', agentId: 'concierge', threadId: 'another-conversation', task, decision: 'no_route', route: null, why: 'test' });
+  assert.ok(svc.routeFor(task), 'the same words in another conversation are not a complaint');
+  svc.recordDecision({ runId: 'run-x', agentId: 'concierge', threadId: 'conv-1', task, decision: 'no_route', route: null, why: 'test' });
   assert.equal(svc.routeFor(task), null, 'retired after two strikes');
   const st = svc.routesStatus();
   assert.equal(st.retired.length, 1);

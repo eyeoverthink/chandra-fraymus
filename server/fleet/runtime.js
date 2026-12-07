@@ -677,7 +677,7 @@ async function driveRun(runId, depth = 0) {
   let ownedCall = null, routedThisRun = false;
   if (depth === 0 && !(run.steps > 0) && !fanoutRuns.has(runId) && lastUserMsg?.content) {
     const route = routeFor(lastUserMsg.content, { permitted: new Set(permitted.map(t => t.name)) });
-    recordDecision({ runId, agentId: agent.id, task: lastUserMsg.content, decision: route ? 'routed' : 'no_route', route, why: route ? route.why : 'no owned route fits these words' });
+    recordDecision({ runId, agentId: agent.id, threadId: run.thread_id, task: lastUserMsg.content, decision: route ? 'routed' : 'no_route', route, why: route ? route.why : 'no owned route fits these words' });
     if (route) {
       routedThisRun = true;
       ownedCall = { content: null, tool_calls: [{ id: `route_${runId.slice(0, 8)}`, function: { name: route.tool, arguments: route.args } }] };

@@ -37,6 +37,8 @@ function ensureTables() {
   `);
 }
 try { ensureTables(); } catch (e) { console.error('[owned-routes] table setup failed:', e.message); }
+try { if (!db.prepare('PRAGMA table_info(route_decisions)').all().some(c => c.name === 'thread_id')) db.exec('ALTER TABLE route_decisions ADD COLUMN thread_id TEXT'); }
+catch (e) { console.error('[owned-routes] thread column:', e.message); }
 
 /** Every per-run lookup here is by messages.run_id, which had no index: one full scan of messages per run. */
 export function ensureRunIndex(database = db) {
@@ -179,14 +181,15 @@ export function routeFor(task, { permitted } = {}) {
 }
 
 /** Record a decision; when the same words were routed minutes ago and are asked again, strike that route. */
-export function recordDecision({ runId, agentId, task, decision, route, why }) {
+export function recordDecision({ runId, agentId, threadId = null, task, decision, route, why }) {
   try {
     const key = taskKey(task || '');
-    const recent = db.prepare(`SELECT id, route_key FROM route_decisions WHERE task_key = ? AND decision = 'routed' AND outcome = 'ok' AND created_at > ? ORDER BY id DESC LIMIT 1`).get(key, now() - ASKED_AGAIN_MS);
-    // (a trial or a script asking the same words on purpose is not a person dissatisfied: callers can pass askedAgain: false)
+    // a person asking the same words again in the same conversation soon after a routed answer was not satisfied.
+    // Only the same thread counts: the swarm trial asked its list every round in new threads and retired two good routes.
+    const recent = threadId && db.prepare(`SELECT id, route_key FROM route_decisions WHERE task_key = ? AND thread_id = ? AND decision = 'routed' AND outcome = 'ok' AND created_at > ? ORDER BY id DESC LIMIT 1`).get(key, threadId, now() - ASKED_AGAIN_MS);
     if (recent) strike(recent.id, recent.route_key, 'asked_again');
-    db.prepare(`INSERT INTO route_decisions (run_id, agent_id, task, task_key, decision, kind, route_key, tool, args, why, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(runId, agentId || null, String(task || '').slice(0, 1000), key, decision, route?.kind || null, route?.routeKey || null, route?.tool || null, route ? JSON.stringify(route.args) : null, why || route?.why || null, now());
+    db.prepare(`INSERT INTO route_decisions (run_id, agent_id, thread_id, task, task_key, decision, kind, route_key, tool, args, why, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(runId, agentId || null, threadId, String(task || '').slice(0, 1000), key, decision, route?.kind || null, route?.routeKey || null, route?.tool || null, route ? JSON.stringify(route.args) : null, why || route?.why || null, now());
     if (decision === 'routed') emit({ action: 'routed', runId, tool: route.tool, kind: route.kind, why: route.why });
   } catch (e) { console.error('[owned-routes] recordDecision:', e.message); }
 }
