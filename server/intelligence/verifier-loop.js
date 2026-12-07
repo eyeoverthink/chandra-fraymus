@@ -1,7 +1,7 @@
 import { db } from '../db.js';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { writeFile, unlink, mkdir } from 'node:fs/promises';
+import { writeFile, unlink, mkdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { chatOllama } from '../commerce/shared.js';
@@ -185,6 +185,20 @@ export function proofOf(execResult) {
   return { proved: false, how: null };
 }
 
+// Node's permission model (--permission / --allow-fs-read), present when the running node lists the flag.
+const NODE_PERMISSION = process.allowedNodeEnvironmentFlags?.has('--permission') ?? false;
+
+/** The only environment model-written code sees: enough to start node/python, no secrets. */
+export function sandboxEnv(tmpDir) {
+  const env = { NODE_NO_WARNINGS: '1', TEMP: tmpDir, TMP: tmpDir, TMPDIR: tmpDir };
+  const p = process.env.PATH ?? process.env.Path;
+  if (p) env.PATH = p;
+  if (process.platform === 'win32') {
+    for (const k of ['SYSTEMROOT', 'PATHEXT']) if (process.env[k]) env[k] = process.env[k];
+  }
+  return env;
+}
+
 export async function executeCode(code, language) {
   const tmpDir = path.join(os.tmpdir(), 'chandra-verify-' + randomUUID().slice(0, 8));
   await mkdir(tmpDir, { recursive: true });
@@ -210,6 +224,13 @@ export async function executeCode(code, language) {
 
   const filePath = path.join(tmpDir, 'verify' + ext);
   await writeFile(filePath, code, 'utf8');
+  // 2026-12-07: model-written code used to inherit {...process.env} — every API key the server holds. It now gets a
+  // minimal environment, and node runs under the permission model with fs access limited to its own temp dir, so it
+  // cannot read the repo or .env either.
+  if (cmd === process.execPath && NODE_PERMISSION) {
+    const realTmp = await realpath(tmpDir);
+    args.push('--permission', `--allow-fs-read=${realTmp}`, `--allow-fs-write=${realTmp}`);
+  }
   args.push(filePath);
 
   return new Promise(resolve => {
@@ -217,7 +238,7 @@ export async function executeCode(code, language) {
       timeout: EXEC_TIMEOUT,
       maxBuffer: 64 * 1024,
       cwd: tmpDir,
-      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+      env: sandboxEnv(tmpDir),
     }, (error, stdout, stderr) => {
       unlink(filePath).catch(() => {});
       resolve({

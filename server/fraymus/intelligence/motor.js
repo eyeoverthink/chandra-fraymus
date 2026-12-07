@@ -1,8 +1,44 @@
 // Sovereign Motor Dispatcher — cross-node task routing with live connections
-import { execSync, execFile } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { COMPUTE_NODES } from '../core/constants.js';
 import { chatOllama } from '../../commerce/shared.js';
 import { selectModel, logRouting } from '../../intelligence/model-router.js';
+import { runFile, runNpm, tokenize, sshArgv, NPM_CI, ExecRefused } from '../../safe-exec.js';
+
+// GITHUB node (2026-12-07): the command used to go to execSync whole, so 'git status && x' ran x. Now it is split into
+// argv (shell metacharacters refused outright) and run with execFile, shell:false. 'node' is gone (it ran any code);
+// npm runs only the exact CI commands. git and gh keep their write verbs (push, commit, pr …) but lose the options and
+// subcommands that make them run an arbitrary program.
+const GIT_SUBCOMMANDS = new Set(['status', 'log', 'diff', 'show', 'branch', 'rev-parse', 'remote', 'tag', 'fetch', 'pull',
+  'push', 'add', 'commit', 'checkout', 'switch', 'restore', 'stash', 'ls-files', 'describe', 'clone', 'merge', 'init', 'reset']);
+// options that name a program to run, a config to inject or a file to write
+const GIT_DENY_ARG = /^--(upload-pack|receive-pack|exec|extcmd|output|config|config-env|ext-diff|textconv|template|separate-git-dir)\b/;
+// clone's short forms of the same: -u <upload-pack>, -c <key=value> (core.sshCommand …)
+const GIT_CLONE_DENY = /^-[uc]/;
+const GH_DENY = new Set(['alias', 'extension', 'extensions', 'ext', 'config']);
+
+export function githubJobArgv(command) {
+  const t = tokenize(command);
+  const [bin, ...args] = t;
+  if (bin === 'npm') {
+    const fixed = t.join(' ');
+    if (!Object.hasOwn(NPM_CI, fixed)) throw new ExecRefused(`GITHUB: only ${Object.keys(NPM_CI).join(', ')} are allowed for npm`);
+    return { npm: { kind: 'npm', fixed, args: NPM_CI[fixed] } };
+  }
+  if (bin === 'git') {
+    const sub = args[0] || '';
+    if (!GIT_SUBCOMMANDS.has(sub)) throw new ExecRefused(`GITHUB: git '${sub}' not allowed`);
+    for (const a of args) {
+      if (GIT_DENY_ARG.test(a) || (sub === 'clone' && GIT_CLONE_DENY.test(a)) || /ext::|fd::/i.test(a)) throw new ExecRefused(`GITHUB: git argument '${a}' not allowed`);
+    }
+    return { bin: 'git', args: ['-c', 'core.fsmonitor=false', ...args] };
+  }
+  if (bin === 'gh') {
+    if (!args.length || GH_DENY.has(args[0])) throw new ExecRefused(`GITHUB: gh '${args[0] || ''}' not allowed`);
+    return { bin: 'gh', args };
+  }
+  throw new ExecRefused(`GITHUB: '${bin}' not in allowed commands (git, gh, npm)`);
+}
 
 export const JOB_STATES = ['queued', 'claimed', 'running', 'completed', 'failed', 'cancelled'];
 
@@ -51,24 +87,21 @@ const NODE_EXECUTORS = {
     const user = process.env.VPS_USER || 'root';
     const command = job.command || job.prompt;
     if (!command) throw new Error('VPS_HOSTINGER: command required');
-    const sshCmd = `ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new ${user}@${host} ${JSON.stringify(command)}`;
-    const output = execSync(sshCmd, { timeout: 60_000, encoding: 'utf8', maxBuffer: 1024 * 1024 });
-    return { output: output.trim(), node: 'VPS_HOSTINGER', host };
+    // 2026-12-07: argv, no local shell; the remote command runs in the VPS's shell, which is this node's purpose.
+    if (!/^[A-Za-z0-9._-]+$/.test(user)) throw new Error('VPS_HOSTINGER: invalid VPS_USER');
+    const { stdout } = await runFile('ssh', sshArgv(`${user}@${host}`, String(command)), { timeout: 60_000 });
+    return { output: stdout.trim(), node: 'VPS_HOSTINGER', host };
   },
 
   async GITHUB(job) {
     const command = job.command || job.prompt;
     if (!command) throw new Error('GITHUB: command required');
-    const allowed = ['git', 'gh', 'npm', 'node'];
-    const bin = command.split(/\s+/)[0];
-    if (!allowed.includes(bin)) throw new Error(`GITHUB: '${bin}' not in allowed commands`);
-    const output = execSync(command, {
-      timeout: 120_000,
-      encoding: 'utf8',
-      maxBuffer: 1024 * 1024,
-      cwd: process.env.FRAYMUS_WORKSPACE || process.cwd(),
-    });
-    return { output: output.trim(), node: 'GITHUB' };
+    const argv = githubJobArgv(command);
+    const cwd = process.env.FRAYMUS_WORKSPACE || process.cwd();
+    const { stdout } = argv.npm
+      ? await runNpm(argv.npm, { cwd, timeout: 120_000 })
+      : await runFile(argv.bin, argv.args, { cwd, timeout: 120_000 });
+    return { output: stdout.trim(), node: 'GITHUB' };
   },
 
   async BASE44_CLOUD(job) {
