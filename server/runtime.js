@@ -34,6 +34,7 @@ import { installLibraryRoutes } from './library/export.js';
 import { installGpuLeaseRoutes } from './media/gpu-lease.js';
 import { installStudioRoutes } from './media/studio.js';
 import { installMakeRoutes } from './media/make.js';
+import { installDeliverRoutes } from './media/deliverables.js';
 import { installMakeChainRoutes } from './media/make-chains-service.js';
 import { installWorldRoutes } from './media/world-builder.js';
 import { installTakeRoutes } from './media/take-render.js';
@@ -534,6 +535,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installGpuLeaseRoutes(app);
   installStudioRoutes(app);
   installMakeRoutes(app);
+  installDeliverRoutes(app);       // deliverables: loudness presets (two-pass, measured), end card, ProRes 422 HQ master (deliverables.js)
   installMakeChainRoutes(app);     // make chains: several makers in a row, each handed the last one's text and file
   installCitationRoutes(app);     // citation shots: a source page with the supporting sentence highlighted (citation-shot.js)
   installTakeFilmRoutes(app);     // a take attached as .json → rendered passes → a film (take-film.js); before takes/worlds routes
