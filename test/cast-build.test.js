@@ -372,3 +372,19 @@ test('redo views re-runs views and every step after it; the chosen voice survive
   assert.deepEqual(getComponent(id, 'voice'), voice);
   assert.equal(getEntity(id).status, 'ready');
 });
+
+test('a step\'s deadline starts when its job leaves the queue (Quinn Delgado waited behind Jinwei Li, 2026-12-07)', async () => {
+  const { awaitJob } = await import('../server/cast/build.js');
+  const MIN = 60_000;
+  let clock = 0;
+  const fake = (phases) => ({ pollMs: 1, now: () => clock, lookJob: () => { clock += MIN; const p = phases.find(x => clock <= x.until); return p ? { status: p.status, result: { ok: true }, error: p.error } : { status: 'done', result: { ok: true } }; } });
+  // queued 70 min, then 10 min running: inside the views deadline once it is counted from the start of running
+  const r = await awaitJob(fake([{ until: 70 * MIN, status: 'queued' }, { until: 80 * MIN, status: 'running' }]), { id: 'look-q' }, 'views');
+  assert.deepEqual(r, { result: { ok: true }, job: 'look-q' });
+  // running past the deadline still fails
+  clock = 0;
+  await assert.rejects(() => awaitJob(fake([{ until: 5 * MIN, status: 'queued' }, { until: 200 * MIN, status: 'running' }]), { id: 'look-r' }, 'views'), /did not finish within 60 minutes/);
+  // a job that never leaves the queue gives up after the queue limit
+  clock = 0;
+  await assert.rejects(() => awaitJob(fake([{ until: 10_000 * MIN, status: 'queued' }]), { id: 'look-s' }, 'views'), /waited .* in the queue/);
+});

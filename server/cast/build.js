@@ -128,16 +128,25 @@ export function bodyMeasure(look = {}) {
   return { heightM: +heightM.toFixed(2), build };
 }
 
-async function awaitJob(m, started, step) {
+// Looks jobs run one at a time: a step's deadline counts from when its job leaves the queue (Quinn Delgado's views,
+// 2026-12-07, waited behind Jinwei Li's and was failed at 60 min while it was still turning); the queue has its own limit
+export const QUEUE_LIMIT_MS = 3 * 60 * MIN;
+export async function awaitJob(m, started, step) {
   const id = started?.id;
   if (!id) throw new Error(`the ${step} maker returned no job`);
-  const until = m.now() + deadlineOf(step);
+  const queuedUntil = m.now() + QUEUE_LIMIT_MS;
+  let until = null;
   for (;;) {
     const j = m.lookJob(id);
     if (!j) throw new Error(`the ${step} job ${id} was lost (the server restarted while it ran)`);
     if (j.status === 'done') return { result: j.result || {}, job: id };
     if (j.status === 'error') throw new Error(j.error || `the ${step} job failed`);
-    if (m.now() > until) throw new Error(`the ${step} job did not finish within ${Math.round(deadlineOf(step) / MIN)} minutes`);
+    if (j.status === 'queued') {
+      if (m.now() > queuedUntil) throw new Error(`the ${step} job waited ${Math.round(QUEUE_LIMIT_MS / MIN)} minutes in the queue without starting`);
+    } else {
+      until ??= m.now() + deadlineOf(step);
+      if (m.now() > until) throw new Error(`the ${step} job did not finish within ${Math.round(deadlineOf(step) / MIN)} minutes`);
+    }
     await sleep(m.pollMs);
   }
 }
