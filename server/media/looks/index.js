@@ -39,6 +39,7 @@ import { pickWorker, runOnWorker } from '../workers.js';
 import { renderStillBatch } from '../studio.js';
 import { noteMedia, mediaMetaFor } from '../media-meta.js';
 import { addSoundPass, BEDS } from '../sound-pass.js';
+import { conformLength, probeDuration, CONFORM_TOLERANCE } from '../conform.js';
 import { planEdit, runEdit, describeSteps } from './edit-clip.js';
 import { faceReady, faceFeatures, faceVerdict, consistentSet, summarise, sampleFrames, refsOf, MIN_REFS, FACE_MATCH, FACE_DIFFERENT, MIN_FACE_PX } from './face-id.js';
 import { shotMessages, checkShots, withFraming, shotCount, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
@@ -1132,17 +1133,29 @@ async function castSheets(c, job, outDir) {
 }
 
 // ── realistic short films: plan shots → storyboard stills → each still brought to life → joined, graded, sound ──
-/** Join shot clips with short cross-fades (they share size and frame rate: all Wan 2.2 at one format). */
-async function joinShots(paths, durations, out, fade = 0.35) {
-  if (paths.length === 1) { copyFileSync(paths[0], out); return; }
-  let chain = '', last = '[0:v]', off = 0;
-  for (let i = 1; i < paths.length; i++) {
-    off += durations[i - 1] - fade;
-    const lab = i === paths.length - 1 ? '[v]' : `[x${i}]`;
-    chain += `${last}[${i}:v]xfade=transition=fade:duration=${fade}:offset=${off.toFixed(3)}${lab};`;
-    last = lab;
+/**
+ * Join shot clips with short cross-fades (they share size and frame rate: all Wan 2.2 at one format). With `target`
+ * the joined film is conformed to exactly that length (last frame held, or the end cut with a fade): each cross-fade
+ * eats `fade` seconds, which is how Last Tram's record said 10.13 s while the file held 9.46 s. A conform that does not
+ * land within CONFORM_TOLERANCE is an error. Returns { seconds (measured on disk), conform }.
+ */
+async function joinShots(paths, durations, out, { fade = 0.35, target = null } = {}) {
+  const joined = target ? out.replace(/\.mp4$/i, '-joined.mp4') : out;
+  if (paths.length === 1) copyFileSync(paths[0], joined);
+  else {
+    let chain = '', last = '[0:v]', off = 0;
+    for (let i = 1; i < paths.length; i++) {
+      off += durations[i - 1] - fade;
+      const lab = i === paths.length - 1 ? '[v]' : `[x${i}]`;
+      chain += `${last}[${i}:v]xfade=transition=fade:duration=${fade}:offset=${off.toFixed(3)}${lab};`;
+      last = lab;
+    }
+    await runCmd('ffmpeg', ['-y', '-v', 'error', ...paths.flatMap(pth => ['-i', pth]), '-filter_complex', chain.replace(/;$/, ''), '-map', '[v]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', joined]);
   }
-  await runCmd('ffmpeg', ['-y', '-v', 'error', ...paths.flatMap(pth => ['-i', pth]), '-filter_complex', chain.replace(/;$/, ''), '-map', '[v]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', out]);
+  if (!target) return { seconds: await probeDuration(out), conform: null };
+  const c = await conformLength(joined, out, target);
+  if (!c.ok) throw new Error(`the joined film is ${c.after} s and ${target} s were asked (conform missed by more than ${CONFORM_TOLERANCE} s)`);
+  return { seconds: c.after, conform: c };
 }
 const STILL_SIZES = { '16:9': [1216, 704], '9:16': [704, 1216], '1:1': [1024, 1024] };
 
@@ -1308,11 +1321,15 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     }
     job.stage = 'joining the shots';
     let film = join(outDir, 'film.mp4');
-    await joinShots(clips, durations, film);
+    const joined = await joinShots(clips, durations, film, { target: secs });
     let graded = null, soundPass = null;
     if (S) { job.stage = `grading to ${S.name}`; graded = await gradeToSeries(film, S, join(outDir, 'film-graded.mp4')); film = graded.out; }
-    if (sound !== false) { job.stage = 'laying the sound'; soundPass = await addSoundPass(film, join(outDir, 'film-sound.mp4'), { prompt: `${what} ${plan.shots.map(s => s.picture).join(' ')}`, hitAt: null }); film = join(outDir, 'film-sound.mp4'); }
-    const made = shelveClip(readFileSync(film), { op: 'short-film', note: `${plan.title}: ${what}`, params: { shots: plan.shots.length, seconds: +durations.reduce((a, b) => a + b, 0).toFixed(2), storyboard: basename(sheet), series: S?.id || null, sound: soundPass?.bed || null, paintedOn: picked.worker.name, folder: outDir }, source: source === 'agent' ? 'agent' : 'looks' });
+    // the finished short is a deliverable: its bed goes to the delivery level (−14 LUFS), not the −23 ambience level
+    if (sound !== false) { job.stage = 'laying the sound'; soundPass = await addSoundPass(film, join(outDir, 'film-sound.mp4'), { prompt: `${what} ${plan.shots.map(s => s.picture).join(' ')}`, hitAt: null, loudness: 'web' }); film = join(outDir, 'film-sound.mp4'); }
+    // the length recorded is the one on disk after every pass, and it must still be the one asked
+    const onDisk = await probeDuration(film);
+    if (Math.abs(onDisk - secs) > CONFORM_TOLERANCE) throw new Error(`the finished film is ${onDisk.toFixed(3)} s and ${secs} s were asked`);
+    const made = shelveClip(readFileSync(film), { op: 'short-film', note: `${plan.title}: ${what}`, params: { shots: plan.shots.length, seconds: +onDisk.toFixed(3), askedSeconds: secs, clipSeconds: +durations.reduce((a, b) => a + b, 0).toFixed(2), conform: joined.conform && { before: joined.conform.before, padded: joined.conform.padded, trimmed: joined.conform.trimmed }, loudness: soundPass?.loudness ? { integrated: soundPass.loudness.measured?.integrated ?? null, target: soundPass.loudness.target.I, ok: soundPass.loudness.ok } : null, storyboard: basename(sheet), series: S?.id || null, sound: soundPass?.bed || null, paintedOn: picked.worker.name, folder: outDir }, source: source === 'agent' ? 'agent' : 'looks' });
     const styleMatch = S ? await matchPath(S, join(DATA_DIR, 'video', made)).catch(e => ({ error: e.message })) : null;
     // A shot whose film shows another face because its still never showed hers (`fix` above) is repaired without a
     // person: the same film is continued with redo on those shots — their stills repainted with her face visible, only

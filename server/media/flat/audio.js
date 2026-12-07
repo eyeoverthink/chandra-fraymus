@@ -82,6 +82,37 @@ export function buildSoundtrack(lines, sfx = [], { rate = RATE, gap = 0.22, lead
   return { mix, starts, ends, seconds: total / rate, longestGap };
 }
 
+/**
+ * Exactly `target` seconds of `samples`: quiet added at the end, or the end cut with a `fade`-second fade-out. Pure.
+ */
+export function conformSamples(samples, target, { rate = RATE, fade = 0.25 } = {}) {
+  const n = Math.round(target * rate), out = new Float32Array(n);
+  out.set(samples.subarray(0, Math.min(n, samples.length)));
+  if (samples.length > n) { const f = Math.min(n, Math.round(fade * rate)); for (let i = 0; i < f; i++) out[n - f + i] *= 1 - (i + 1) / f; }
+  return out;
+}
+
+/**
+ * The soundtrack conformed to an asked length (`conformLength` for the flat look). A short track first spreads the
+ * extra time into the gaps between lines (each at most `maxGap`, so no gap reads as a hole), then holds the end; a
+ * long one has its gaps tightened to `minGap` and only then its end cut with a short fade. Without a target it is
+ * buildSoundtrack unchanged. Pure.
+ * @returns buildSoundtrack's result plus { conform: { target, natural, gap, hold, trimmed, wordsCut } | null }
+ */
+export function conformSoundtrack(lines, sfx, target, { rate = RATE, gap = 0.22, maxGap = 0.7, minGap = 0.12, fade = 0.25, ...opts } = {}) {
+  const base = buildSoundtrack(lines, sfx, { rate, gap, ...opts });
+  if (!(target > 0)) return { ...base, conform: null };
+  let g = gap;
+  const spare = target - base.seconds, joins = Math.max(0, lines.length - 1);
+  if (joins && spare > 0) g = Math.min(maxGap, gap + spare / joins);
+  else if (joins && spare < 0) g = Math.max(minGap, gap + spare / joins);
+  const track = g !== gap ? buildSoundtrack(lines, sfx, { rate, gap: g, ...opts }) : base;
+  const mix = conformSamples(track.mix, target, { rate, fade });
+  const lastEnd = track.ends.length ? track.ends[track.ends.length - 1] : 0;
+  return { ...track, mix, seconds: mix.length / rate,
+    conform: { target, natural: +base.seconds.toFixed(3), gap: +g.toFixed(3), hold: +Math.max(0, target - track.seconds).toFixed(3), trimmed: +Math.max(0, track.seconds - target).toFixed(3), wordsCut: lastEnd > target - fade } };
+}
+
 /** The longest stretch quieter than `threshold`, in seconds: a film with a two-second hole feels slow. */
 export function longestSilence(samples, rate = RATE, threshold = 0.01) {
   let run = 0, best = 0; const win = Math.round(rate * 0.02);

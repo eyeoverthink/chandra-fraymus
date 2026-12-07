@@ -10,6 +10,7 @@
 import { spawn } from 'node:child_process';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { loudnessTarget, measureLoudnorm, loudnormSecondPass, measureFileLoudness, judgeLoudness } from './loudness.js';
 
 export const SR = 48000;
 export const BEDS = {
@@ -138,7 +139,7 @@ async function info(path) {
  * default: a hit at the start when the film has no voice), seed. A film with its own sound keeps it on top and the bed
  * is ducked under it; a silent film gets the bed at ambience level. Returns what was done.
  */
-export async function addSoundPass(inPath, outPath, { prompt = '', bed = null, hitAt, seed = 7 } = {}) {
+export async function addSoundPass(inPath, outPath, { prompt = '', bed = null, hitAt, seed = 7, loudness = null } = {}) {
   const v = await info(inPath);
   if (!v.seconds) throw new Error('the video has no length');
   const chosen = bed && BEDS[bed] ? { bed, why: 'asked for' } : bedFor(prompt);
@@ -151,16 +152,21 @@ export async function addSoundPass(inPath, outPath, { prompt = '', bed = null, h
   const dir = dirname(outPath); mkdirSync(dir, { recursive: true });
   const wav = join(dir, `sound-bed-${chosen.bed}.wav`);
   writeFileSync(wav, writeWavStereo(bedSamples));
-  const args = v.audio
-    // the film's own sound on top; the bed ducked under it whenever it plays, then the whole mix to -14 LUFS
-    ? ['-y', '-v', 'error', '-i', inPath, '-i', wav, '-filter_complex',
-      '[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[voice][key];[1:a]volume=0.5[bed];[bed][key]sidechaincompress=threshold=0.02:ratio=10:attack=15:release=450[ducked];[voice][ducked]amix=inputs=2:normalize=0:duration=first,loudnorm=I=-14:TP=-1.5[a]',
-      '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-shortest', outPath]
-    // a silent film: the bed (and hit) alone, at an ambience level a viewer can talk over
-    : ['-y', '-v', 'error', '-i', inPath, '-i', wav, '-filter_complex', '[1:a]loudnorm=I=-23:TP=-2[a]',
-      '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-shortest', outPath];
-  await run('ffmpeg', args);
+  // the film's own sound on top with the bed ducked under it (to −14 LUFS); a silent film's bed alone at an ambience
+  // level a viewer can talk over (−23) unless a delivery level is asked (`loudness`: 'web' | 'broadcast' | {I, TP, LRA}).
+  // Two passes: the mix is measured first, then one linear gain applied (single-pass loudnorm undershot short clips).
+  const graph = v.audio
+    ? '[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[voice][key];[1:a]volume=0.5[bed];[bed][key]sidechaincompress=threshold=0.02:ratio=10:attack=15:release=450[ducked];[voice][ducked]amix=inputs=2:normalize=0:duration=first'
+    : `[1:a]atrim=duration=${v.seconds.toFixed(3)}`;
+  const target = loudnessTarget(loudness || (v.audio ? 'web' : 'ambience'));
+  const inputs = ['-i', inPath, '-i', wav];
+  const pass1 = await measureLoudnorm({ inputs, graph, target });
+  await run('ffmpeg', ['-y', '-v', 'error', ...inputs, '-filter_complex', `${graph},${loudnormSecondPass(target, pass1)},aresample=48000[a]`,
+    '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-shortest', outPath]);
   const after = await info(outPath);
   if (!after.audio) throw new Error('the sound pass produced no audio track');
-  return { bed: chosen.bed, about: BEDS[chosen.bed], why: chosen.why, hitAt: hit, ducked: v.audio, seconds: after.seconds, wav };
+  let measured = null; try { measured = await measureFileLoudness(outPath); } catch (e) { console.error('[sound-pass] loudness:', e.message); }
+  const judged = judgeLoudness(measured, target);
+  return { bed: chosen.bed, about: BEDS[chosen.bed], why: chosen.why, hitAt: hit, ducked: v.audio, seconds: after.seconds, wav,
+    loudness: { target, measured, ok: judged.ok, detail: judged.detail, method: 'two-pass loudnorm, linear' } };
 }

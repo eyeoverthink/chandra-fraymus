@@ -47,7 +47,8 @@ import { installSeriesRoutes, requireSeries, getSeries, withSeries, gradeToSerie
 import { pixelateBuffer, STYLES } from './pixel-art.js';
 import { renderFlatFilm, checkFilm } from './flat/render.js';
 import { checkLines, sourcesReel, relevantPassages } from './fact-check.js';
-import { RULES as FLAT_RULES, titleFitsSubject } from './flat/plan.js';
+import { RULES as FLAT_RULES, titleFitsSubject, askedSeconds } from './flat/plan.js';
+import { voiceBreaker, withVoiceRetry } from './voice-breaker.js';
 import { offlineWikiSource, offlineWikiConfig } from './offline-wiki.js';
 import { kiwixHttpSource, kiwixHttpConfig } from './kiwix-http.js';
 import { CAST as FLAT_CAST } from './flat/kit.js';
@@ -229,6 +230,7 @@ async function pickVoiceEngine() {
   try {
     const r = await fetch(`${VOICESTUDIO.url}/health`, { signal: AbortSignal.timeout(4000) });
     if (!r.ok) return { engine: 'cascade', why: `VoiceStudio answered HTTP ${r.status}` };
+    if (voiceBreaker.isOpen()) { const b = voiceBreaker.status(); return { engine: 'cascade', why: `VoiceStudio answers its health check, but its last line failed (${b.reason}) after ${b.failures || b.threshold} failures in a row; it is marked down until ${new Date(b.until).toISOString().slice(11, 16)} UTC and the backup voice is used until then`, breaker: b }; }
     if (vsFailure && Date.now() - vsFailure.at < VS_COOLDOWN_MS) return { engine: 'cascade', why: `VoiceStudio answers its health check, but its last line failed ${Math.round((Date.now() - vsFailure.at) / 60000)} min ago (${vsFailure.reason}); the backup voice is used until it works again` };
     const h = await r.json().catch(() => ({}));
     return { engine: 'voicestudio', why: 'VoiceStudio is running', device: h.device || null, version: h.version || null };
@@ -240,20 +242,23 @@ async function speakWithVoiceStudio(text, voice) {
   return timedCard({ machine: 'this PC', card: 'gpu', kind: 'voice', label: `voice: ${voice}` }, () => speakVS(text, voice));
 }
 async function speakVS(text, voice) {
-  let lastError = null;
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
+  // Each line: one try and up to three more after 2, 6 and 18 s. Every failure is reported to the shared breaker
+  // (voice-breaker.js); once it opens, no more tries are made and the dream reel stops starting films into the voice.
+  try {
+    const out = await withVoiceRetry(async () => {
       const r = await fetch(`${VOICESTUDIO.url}/v1/audio/speech`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'tts-1', input: text, voice, response_format: 'wav' }), signal: AbortSignal.timeout(VS_LINE_TIMEOUT_MS) });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const buf = Buffer.from(await r.arrayBuffer());
       if (buf.length < 2000) throw new Error(`only ${buf.length} bytes of audio`);
-      vsFailure = null;
       return { buf, ext: (r.headers.get('content-type') || '').includes('mpeg') ? 'mp3' : 'wav' };
-    } catch (e) { lastError = e; }
+    }, { probeWhenOpen: true });   // a film already in this voice gets one try (no retries) while the breaker is open
+    vsFailure = null;
+    return out;
+  } catch (lastError) {
+    // No substitute voice: a film that started in the owner's voice does not finish in another one.
+    vsFailure = { at: Date.now(), reason: clip(lastError?.message, 80) };
+    throw Object.assign(new Error(`VoiceStudio could not speak a line as ${voice}: ${clip(lastError?.message, 120)}`), { status: 502, breakerOpen: voiceBreaker.isOpen() });
   }
-  // No substitute voice: a film that started in the owner's voice does not finish in another one.
-  vsFailure = { at: Date.now(), reason: clip(lastError?.message, 80) };
-  throw Object.assign(new Error(`VoiceStudio could not speak a line as ${voice}: ${clip(lastError?.message, 120)}`), { status: 502 });
 }
 
 async function speakLine(jobId, text) {
@@ -705,7 +710,9 @@ async function makeFlat(id, plan, opts) {
 
   setJob(id, { stage: 'drawing', progress: 0.28 });
   const master = join(outDir, `${script.title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'film'}_master.mp4`);
+  // a length the request named is met exactly (padded or trimmed); a default length is only a guide for the writer
   const render = await renderFlatFilm({ shots, lineWavs, format: plan.format, outPath: master, workDir: dir, figures: plan.style === 'stick' ? 'stick' : 'flat', isCancelled: () => cancelled.has(id),
+    targetSeconds: askedSeconds(plan), loudness: plan.loudness || null,
     onProgress: (p, k) => setJob(id, { stage: `drawing shot ${k + 1} of ${shots.length}`, progress: 0.28 + 0.66 * p }) });
   setJob(id, { stage: 'checking the film', progress: 0.96 });
   const verdict = await checkFilm({ shots, format: plan.format, render });
@@ -718,7 +725,7 @@ async function makeFlat(id, plan, opts) {
     voice: { engine: voiced, voices: [...voices], chosen: picked, synthSeconds, offline: voiced === 'silent' || voiced === 'sapi' || voiced === 'piper' || (voiced === 'voicestudio' && VOICESTUDIO.routeClass === 'local') },
     timeline: { cuts: render.timeline.cuts.map(c => +c.toFixed(2)), lines: render.timeline.spans.map(s => [+s.lineStart.toFixed(2), +s.lineEnd.toFixed(2)]) },
     renderer: { name: 'chandra flat renderer', renderedOn: 'this PC (CPU)', fps: render.fps, frames: render.frames, size: `${render.width}x${render.height}`, renderSeconds: render.renderSeconds, gpu: false },
-    output: { file: null, seconds: +render.seconds.toFixed(2), pages: [], pdf: null }, madeAt: new Date().toISOString() };
+    output: { file: null, seconds: +render.seconds.toFixed(2), plannedSeconds: render.plannedSeconds, targetSeconds: render.targetSeconds, conform: render.conform, loudness: render.loudness, pages: [], pdf: null }, madeAt: new Date().toISOString() };
   if (!verdict.passed) {
     try { writeFileSync(join(dir, 'lineage.json'), JSON.stringify(lineage, null, 2), 'utf8'); } catch (e) { console.error('[creation] lineage:', e.message); }
     const bad = verdict.checks.filter(c => c.hard && !c.ok).map(c => `${c.name}: ${c.detail}`).join('; ');
@@ -832,12 +839,14 @@ export function betterToolFor(style, request = '') {
   return null;
 }
 
-export async function createFromRequest({ request, kind, style, seconds, format, palette, voice, backdrops, image, scenes, cast, title, episode = null, facts = null, series = null, citations = true, source = 'api', agentId = null } = {}) {
+export async function createFromRequest({ request, kind, style, seconds, format, palette, voice, backdrops, image, scenes, cast, title, episode = null, facts = null, series = null, citations = true, source = 'api', agentId = null, lengthAsked = null } = {}) {
   const text = clip(request, 1500).replace(/\s+/g, ' ').trim();
   if (text.length < 3) throw Object.assign(new Error('request is required: say what to make'), { status: 400 });
   const S = requireSeries(series);   // a series id that does not exist is refused here, with the ones that do
   let plan = planCreation(text, { kind: image ? 'still' : kind, style, seconds, format, palette, voice, backdrops });
   if (S) plan = { ...plan, series: S.id };
+  // a length worked out by an internal loop (a reel sized to its lessons, an act's share of an episode) is a guide, not a promise
+  { const la = typeof lengthAsked === 'boolean' ? lengthAsked : ['dream-reel', 'episode'].includes(source) ? false : null; if (la != null) plan = { ...plan, lengthAsked: la }; }
   if (plan.blocked) return { accepted: false, reason: plan.blocked.reason, message: describePlan(plan), plan, summary: describePlan(plan) };
   // an act of an episode (episode-builder.js): the writer is told which act, its beat and how the story stands
   if (episode) {

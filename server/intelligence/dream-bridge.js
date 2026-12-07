@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { translateItem, moduleList, functionsByModule } from './research-scout.js';
 import { isResourceConstrained } from './resource-envelope.js';
 import { flatSeconds } from '../media/flat/plan.js';
+import { voiceBreaker, shouldStartDreamReel } from '../media/voice-breaker.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const now = () => Date.now();
@@ -232,8 +233,15 @@ export async function runDreamBridge({ max = TRANSLATE_PER_RUN, force = false } 
 }
 
 /** Make today's reel if enough new lessons wait and the last one is older than the gap (or force). */
-export async function makeDreamReel({ force = false, createFromRequest = null } = {}) {
+export async function makeDreamReel({ force = false, createFromRequest = null, breaker = voiceBreaker } = {}) {
   migrateDreamBridge();
+  // 2026-11-19..25: the voice answered every line with HTTP 500 and this loop started 24 reels a day into it. While the
+  // shared voice breaker is open no reel is started (a person pressing the button still can).
+  if (!force && !shouldStartDreamReel(breaker)) {
+    const b = breaker.status();
+    console.log(`[dream-bridge] reel not started: the voice is marked down until ${new Date(b.until).toISOString()} (${b.reason})`);
+    return { made: false, reason: 'voice down', until: b.until, voice: b.reason };
+  }
   const last = db.prepare("SELECT MAX(created_at) t FROM dream_reels WHERE status IN ('rendering', 'done')").get().t || 0;
   if (!force && now() - last < REEL_GAP_MS) return { made: false, reason: 'made recently', last };
   const used = new Set(db.prepare("SELECT memory_ids FROM dream_reels WHERE status IN ('rendering', 'done')").all().flatMap(r => JSON.parse(r.memory_ids)));

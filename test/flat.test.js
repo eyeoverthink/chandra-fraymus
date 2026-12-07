@@ -183,7 +183,8 @@ test('a real film: three shots are rendered, encoded with sound, and pass their 
     const wavs = shots.map((_, i) => { const p = join(dir, `l${i}.wav`); writeFileSync(p, writeWav(voice(1.1 + i * 0.2, 180 + i * 40))); return p; });
     const out = join(dir, 'film.mp4');
     const render = await renderFlatFilm({ shots, lineWavs: wavs, format: '1:1', outPath: out, workDir: dir, fps: 12 });
-    assert.ok(existsSync(out)); assert.equal(render.width, 1080); assert.equal(render.frames, Math.ceil(render.seconds * 12));
+    assert.ok(existsSync(out)); assert.equal(render.width, 1080); assert.equal(render.frames, Math.ceil(render.plannedSeconds * 12));
+    assert.ok(Math.abs(render.seconds - render.plannedSeconds) < 0.2, 'the recorded length is the one measured on disk');
     assert.ok(render.seconds > 3.5 && render.seconds < 6, `${render.seconds}`);                             // the half second of quiet around each line was trimmed
     const verdict = await checkFilm({ shots, format: '1:1', render });
     assert.equal(verdict.passed, true, JSON.stringify(verdict.checks.filter(c => !c.ok)));
