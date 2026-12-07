@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { DATA_DIR } from '../config.js';
+import { runPowerShell, argPath } from '../safe-exec.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -192,8 +193,9 @@ async function edgeTtsSpeak(text, opts, mode) {
   const out = savePath(name);
 
   const args = mode === 'edge-tts'
-    ? ['--voice', voice, '--rate', rate, '--pitch', pitch, '--text', text, '--write-media', out]
-    : ['-m', 'edge_tts', '--voice', voice, '--rate', rate, '--pitch', pitch, '--text', text, '--write-media', out];
+    // --opt=value: a value starting with '-' stays a value, never a flag
+    ? [`--voice=${voice}`, `--rate=${rate}`, `--pitch=${pitch}`, `--text=${text}`, `--write-media=${out}`]
+    : ['-m', 'edge_tts', `--voice=${voice}`, `--rate=${rate}`, `--pitch=${pitch}`, `--text=${text}`, `--write-media=${out}`];
   const cmd = mode === 'edge-tts' ? 'edge-tts' : 'python';
 
   await execFileAsync(cmd, args, { timeout: 30000, windowsHide: true, maxBuffer: 1024 * 1024 });
@@ -215,6 +217,7 @@ async function piperSpeak(text, opts) {
   writeFileSync(tmpInput, text);
 
   try {
+    argPath(model, 'piper model');   // one argv entry; a value starting with '-' is not read as a flag
     await execFileAsync('piper', [
       '--model', model, '--output_file', out,
     ], { timeout: 60000, windowsHide: true, input: text });
@@ -228,27 +231,25 @@ async function piperSpeak(text, opts) {
 }
 
 // ── Windows SAPI Engine ───────────────────────
-async function sapiSpeak(text, opts) {
-  const voice = opts.voice || '';
-  const rate = opts.rate != null ? parseInt(opts.rate) : 0;
+// The script is a constant: text, voice, rate and output path arrive as data ($in) on stdin, never as script text
+// (red-team R1: a U+2019 quote used to close the '...' literal and run the rest as PowerShell).
+const SAPI_SPEAK_PS = 'Add-Type -AssemblyName System.Speech; '
+  + '$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; '
+  + 'if ($in.voice) { $synth.SelectVoice([string]$in.voice) }; '
+  + '$synth.Rate = [int]$in.rate; '
+  + '$synth.SetOutputToWaveFile([string]$in.out); '
+  + '$synth.Speak([string]$in.text); '
+  + '$synth.Dispose()';
+
+export async function sapiSpeak(text, opts = {}) {
+  const voice = typeof opts.voice === 'string' ? opts.voice.slice(0, 200) : '';
+  const r = parseInt(opts.rate, 10);
+  const rate = Number.isFinite(r) ? Math.max(-10, Math.min(10, r)) : 0;
   const name = outName('wav');
   noteMedia(name, 'sapiSpeak', arguments);
   const out = savePath(name);
-  const escaped = text.replace(/'/g, "''").replace(/`/g, '``');
 
-  const script = `
-Add-Type -AssemblyName System.Speech
-$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
-${voice ? `$synth.SelectVoice('${voice.replace(/'/g, "''")}')` : ''}
-$synth.Rate = ${Math.max(-10, Math.min(10, rate))}
-$synth.SetOutputToWaveFile('${out.replace(/\\/g, '\\\\')}')
-$synth.Speak('${escaped}')
-$synth.Dispose()
-`.trim();
-
-  await execFileAsync('powershell', ['-NoProfile', '-Command', script], {
-    timeout: 60000, windowsHide: true,
-  });
+  await runPowerShell(SAPI_SPEAK_PS, { text: String(text), voice, rate, out }, { timeout: 60000 });
   const s = statSync(out);
   return {
     url: ttsUrl(name), path: out, size: s.size, format: 'wav',

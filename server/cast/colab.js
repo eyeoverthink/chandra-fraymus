@@ -65,6 +65,10 @@ export async function exportBatch({ max = 20, dir = COLAB_DIR, now = new Date() 
 
 /** Copy a file to the worker machine's LoRA folder over SSH and check its hash there. Never throws: → {ok, why} */
 export function sendToWorkerLoras(file, name, { target = process.env.CAST_LORA_SSH || 'eyeov@100.99.98.101', dir = process.env.CAST_LORA_REMOTE_DIR || 'D:/Models/comfyui/loras', run = runCmd } = {}) {
+  // name and dir end up inside a remote PowerShell '...' literal: plain path characters only (no quotes of any kind)
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(String(name)) || !/^[A-Za-z0-9:._/\\ -]{1,260}$/.test(String(dir))) {
+    return Promise.resolve({ ok: false, why: 'refused: LoRA name or remote folder has characters outside [A-Za-z0-9:._/\\ -]' });
+  }
   const want = sha256(readFileSync(file));
   return run('scp', ['-o', 'BatchMode=yes', file, `${target}:${dir}/${name}`])
     .then(() => run('ssh', ['-o', 'BatchMode=yes', target, `powershell -NoProfile -Command "(Get-FileHash -Algorithm SHA256 '${dir}/${name}').Hash"`]))

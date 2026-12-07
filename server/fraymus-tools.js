@@ -938,14 +938,17 @@ export function createFraymusTools() {
     {
       name: 'fraymus.openclaw.execute',
       group: 'fraymus-dispatch',
-      description: 'Execute one of 23 OpenClaw gateway actions (deploy, scan, audit, bridge, sync, etc.).',
+      description: 'Disabled: OpenClaw gateway actions are not available to agents (use fraymus.openclaw.actions to list them).',
       parameters: object({
         action: string(100, { minLength: 1 }),
         payload: { type: 'object' },
       }, ['action']),
+      // Red-team R11 (2026-12-07): this used to call openclaw.execute(), which does not exist (the class has
+      // handle()), so it threw. "Fixing" the name would hand every agent, with no approval, execute_native_skill →
+      // Hermes vps_command (ssh anything) and db_query (tokens, messages). It now refuses explicitly and never
+      // reaches the gateway; wiring it up needs its own per-action approval design first.
       execute: async ({ args }) => {
-        const result = openclaw.execute(args.action, args.payload || {});
-        return result;
+        throw Object.assign(new Error(`fraymus.openclaw.execute is disabled for agents: action "${String(args?.action || '').slice(0, 60)}" was not run`), { refused: true });
       },
     },
     {

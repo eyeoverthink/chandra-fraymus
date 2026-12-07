@@ -51,6 +51,7 @@ test('both real tries now prove themselves when run as what they are', async () 
   assert.equal(proofOf(js).proved, true, js.stderr);
   const py = await executeCode(PY_UNITTEST_TRY, 'python');
   if (py.exitCode !== 0 && /not found|not recognized|ENOENT/i.test(py.stderr)) return;   // no Python on this machine
+  if (!py.executed && /sandbox unavailable/.test(py.stderr)) return;                     // Python runs only in the Docker sandbox (R8)
   assert.deepEqual(proofOf(py), { proved: true, how: 'unittest' }, py.stderr);
 });
 

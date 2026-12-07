@@ -4,6 +4,8 @@ import { writeFileSync, mkdirSync } from 'node:fs';
 import dns from 'node:dns/promises';
 import { DATA_DIR } from '../config.js';
 import { classifyHost } from '../fraymus-os/registry.js';
+import { chromiumSandboxArgs } from './sandbox-flags.js';
+import { startEgressProxy } from './egress-proxy.js';
 
 let puppeteer;
 try { puppeteer = await import('puppeteer'); } catch { puppeteer = null; }
@@ -50,6 +52,35 @@ async function guardPage(page) {
     if (!['http:', 'https:'].includes(u.protocol)) return settle(request.abort('blockedbyclient'));
     settle(hostIsPublic(u.hostname).then(ok => (ok ? request.continue() : request.abort('blockedbyclient'))));
   });
+  await guardWebSockets(page);
+}
+
+// Red-team R6 (2026-12-07): request interception (the Fetch domain) never sees WebSocket handshakes (nor does CDP
+// request blocking — measured), so script on an agent page could open ws://127.0.0.1:… or a LAN device. Agent pages
+// therefore live in their own browser context whose every connection goes through the public-only egress proxy
+// (egress-proxy.js; it also pins the checked address, closing the DNS-rebinding window R9). Backstop: a WebSocket to a
+// non-public host that is still created closes the page at once.
+let agentContext = null, egress = null;
+async function agentPageContext() {
+  if (agentContext) return agentContext;
+  egress ||= await startEgressProxy();
+  agentContext = await browser.createBrowserContext({ proxyServer: `http://127.0.0.1:${egress.port}`, proxyBypassList: ['<-loopback>'] });
+  return agentContext;
+}
+export const guardOptions = { wsBackstop: true };   // tests turn the backstop off to prove the proxy alone holds
+async function guardWebSockets(page) {
+  if (!guardOptions.wsBackstop) return;
+  const cdp = await page.createCDPSession();
+  await cdp.send('Network.enable');
+  cdp.on('Network.webSocketCreated', ({ url }) => {
+    let host = '';
+    try { host = new URL(url).hostname; } catch { /* unparsable: treat as non-public */ }
+    settle((host ? hostIsPublic(host) : Promise.resolve(false)).then(ok => {
+      if (ok) return;
+      console.error('browser: closed an agent page that opened a WebSocket to a non-public host:', String(url).slice(0, 120));
+      return page.close().catch(() => {});
+    }));
+  });
 }
 
 export async function launchBrowser() {
@@ -57,15 +88,17 @@ export async function launchBrowser() {
   if (browser && browser.connected) return;
   browser = await puppeteer.default.launch({
     headless: 'new',
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+    // Chromium's sandbox stays on (red-team R7); off only with CHANDRA_BROWSER_NO_SANDBOX=1 (sandbox-flags.js)
+    args: [...chromiumSandboxArgs(), '--disable-dev-shm-usage',
            '--disable-gpu', '--window-size=1280,900'],
     defaultViewport: { width: 1280, height: 900 },
   });
-  browser.on('disconnected', () => { browser = null; pages.clear(); });
+  browser.on('disconnected', () => { browser = null; agentContext = null; pages.clear(); });
 }
 
 export async function closeBrowser() {
-  if (browser) { await browser.close().catch(() => {}); browser = null; pages.clear(); }
+  if (browser) { await browser.close().catch(() => {}); browser = null; agentContext = null; pages.clear(); }
+  if (egress) { await egress.close().catch(() => {}); egress = null; }
 }
 
 export function browserStatus() {
@@ -79,7 +112,7 @@ export function browserStatus() {
 export async function openPage(url, opts = {}) {
   if (opts.publicOnly && url) url = await assertPublicPageUrl(url);
   await launchBrowser();
-  const page = await browser.newPage();
+  const page = opts.publicOnly ? await (await agentPageContext()).newPage() : await browser.newPage();
   if (opts.publicOnly) await guardPage(page);
   if (opts.userAgent) await page.setUserAgent(opts.userAgent);
   await page.setViewport({ width: opts.width || 1280, height: opts.height || 900 });

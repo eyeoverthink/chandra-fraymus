@@ -20,6 +20,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
 
 export class SiteBuildError extends Error {
   constructor(problems) { super(`site build failed:\n- ${problems.join('\n- ')}`); this.name = 'SiteBuildError'; this.problems = problems; }
@@ -888,8 +889,8 @@ function sitePages(dir) {
 
 async function launchBrowser() {
   const puppeteer = (await import('puppeteer')).default;
-  const args = process.platform === 'linux' && process.getuid?.() === 0 ? ['--no-sandbox'] : [];   // the sandbox stays on except as root on Linux
-  return puppeteer.launch({ headless: true, args });
+  // the sandbox stays on; off only with the explicit CHANDRA_BROWSER_NO_SANDBOX=1 opt-in (server/browser/sandbox-flags.js)
+  return puppeteer.launch({ headless: true, args: chromiumSandboxArgs() });
 }
 
 // options: lighthouse (true), axe (true), pages (all), lighthousePages (all), thresholds, baseUrl (from site.json)

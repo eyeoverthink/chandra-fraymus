@@ -11,6 +11,7 @@ import { db, logEvent } from './db.js';
 import { syncAll, readNodeLog, TAILSCALE_BIN } from './sync.js';
 import { HOST, PORT, OLLAMA_URL } from './config.js';
 import { localBoundary, allowedRequest } from './local-http.js';
+import { sitesSandbox } from './sites-sandbox.js';
 import { requireScopedApiAuth, selectWsProtocol } from './mcp/auth.js';
 import { createUpgradeHandler } from './ws-upgrade.js';
 import { installRuntime, apiError } from './runtime.js';
@@ -86,6 +87,7 @@ function background(work) {
 }
 app.use((_req,res,next)=>ready?next():res.status(503).json({error:'Local runtime is starting or stopping'}));
 app.use(localBoundary);
+app.use('/sites', sitesSandbox); // agent-published pages run as an opaque origin (server/sites-sandbox.js)
 app.use('/api', (req, res, next) => {
   if (req.path === '/health' && req.method === 'GET') return next();
   return requireScopedApiAuth()(req, res, next); // read / run / admin by method and route (server/mcp/auth.js)
