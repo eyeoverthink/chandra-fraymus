@@ -43,6 +43,7 @@ import { installSocialRoutes } from './browser/social-routes.js';
 import { installCastRoutes } from './cast/routes.js';
 import { installTakeFilmRoutes } from './media/take-film.js';
 import { installCitationRoutes } from './media/citation-shot.js';
+import { installUpscaleRoutes } from './media/upscale.js';
 import { installGameRoutes } from './media/game-builder.js';
 import { installMusicRoutes } from './media/music.js';
 import { installOfflineWikiRoutes } from './media/offline-wiki.js';
@@ -535,6 +536,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installStudioRoutes(app);
   installMakeRoutes(app);
   installMakeChainRoutes(app);     // make chains: several makers in a row, each handed the last one's text and file
+  installUpscaleRoutes(app);      // upscale a shelf picture or clip to 1080p: Real-ESRGAN under the GPU lease, lanczos fallback (upscale.js)
   installCitationRoutes(app);     // citation shots: a source page with the supporting sentence highlighted (citation-shot.js)
   installTakeFilmRoutes(app);     // a take attached as .json → rendered passes → a film (take-film.js); before takes/worlds routes
   installSocialRoutes(app);       // the social browser: a visible window with its own saved profile (server/browser/social.js)
