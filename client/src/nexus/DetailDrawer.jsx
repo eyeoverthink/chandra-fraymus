@@ -10,6 +10,7 @@ import BrowserPanel from '../panels/BrowserPanel.jsx';
 import VertisoPanel from '../panels/VertisoPanel.jsx';
 import OutlierPanel from '../panels/OutlierPanel.jsx';
 import DeployPanel from '../panels/DeployPanel.jsx';
+import SiteCms from '../panels/SiteCms.jsx';
 import BusPanel from '../panels/BusPanel.jsx';
 import HealthPanel from '../panels/HealthPanel.jsx';
 import MediaPanel from '../panels/MediaPanel.jsx';
@@ -72,6 +73,7 @@ const PANELS = {
   bus: { component: BusPanel, label: 'Agent Live Bus' },
   commerce: { component: CommercePanel, label: 'Commerce Pipelines' },
   deploy: { component: DeployPanel, label: 'Deploy-as-API' },
+  'site-cms': { component: SiteCms, label: 'Site CMS' },
   automations: { component: AutomationsPanel, label: 'Automations' },
   mcp: { component: McpPanel, label: 'MCP Gateway' },
   browser: { component: BrowserPanel, label: 'Browser' },

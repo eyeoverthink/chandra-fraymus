@@ -1,0 +1,318 @@
+// Static-site deploy: a built site folder → a static target, only after a person approves, with a signed receipt.
+//
+//   requestDeploy({ siteDir, target })   → a pending request holding the site's Merkle root (sha256 over every file)
+//   approveDeploy(id, { approver })      → re-hashes the folder (refuses if it changed since the request), runs the
+//                                          adapter, and mints an SVA-ER/1 receipt with Chandra's key: site root, file
+//                                          count, every file's sha256 as a Merkle entry, target, approver and time
+//   rejectDeploy(id, { approver })       → closes the request; nothing is written
+//   verifyDeploy(id)                     → the receipt verifies with the pinned key, and (folder / git-local) the
+//                                          target still holds exactly the files that were hashed
+//
+// Adapters (pluggable: registerAdapter({ name, local, describe, check(target), deploy(ctx) })):
+//   folder      — real, offline: copies the site into a folder (a "dist" export) and writes <folder>.zip beside it
+//   git-local   — real, offline: commits the site as the tree of a branch in a LOCAL bare repository (no network;
+//                 URLs are refused). The repo can then be pushed or served by a static host that watches it.
+//   netlify, cloudflare-pages — documented stubs. Each needs an explicit token in the environment AND the approval;
+//                 even then this version refuses to call out (see describe()) — no external service is ever contacted.
+//
+// HTTP: installSiteDeployRoutes(app) mounts /api/sites/deploy*. Every write there needs the 'admin' scope:
+// add /^\/api\/sites\/deploy(\/|$)/i to ADMIN_API_ROUTES in server/mcp/auth.js (owned by another change).
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { mintSvaEr1 } from '@eyeoverthink/sva-gate/receipt';
+import { db } from '../db.js';
+import { DATA_DIR } from '../config.js';
+import { signingKey, verifyReceipt } from '../fleet/receipts.js';
+
+export class DeployError extends Error { constructor(msg, status = 400) { super(msg); this.status = status; } }
+
+db.exec(`CREATE TABLE IF NOT EXISTS site_deploys (id TEXT PRIMARY KEY, site_dir TEXT NOT NULL, adapter TEXT NOT NULL, target TEXT NOT NULL,
+  site_root TEXT NOT NULL, files INTEGER, bytes INTEGER, status TEXT NOT NULL, requested_by TEXT, approver TEXT, note TEXT, meta TEXT,
+  result TEXT, error TEXT, receipt_id TEXT, created_at INTEGER NOT NULL, decided_at INTEGER)`);
+db.exec('CREATE INDEX IF NOT EXISTS idx_site_deploys_created ON site_deploys(created_at)');
+// tool_receipts is made by server/fleet/receipts.js on import; site deploys add rows of kind 'site_deploy' to it
+
+// ── hashing ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+const sha256 = b => createHash('sha256').update(b).digest();
+const SKIP = new Set(['.git', '.chandra-deploy.json']);
+function walk(dir, out = [], root = dir) {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    if (SKIP.has(e.name)) continue;
+    const f = join(dir, e.name);
+    if (e.isDirectory()) walk(f, out, root);
+    else if (e.isFile()) out.push(relative(root, f).split(sep).join('/'));
+  }
+  return out;
+}
+/**
+ * Merkle root over a folder: leaf = sha256(0x00 ‖ path ‖ 0x00 ‖ sha256(bytes)), node = sha256(0x01 ‖ left ‖ right),
+ * an odd node is promoted. Paths are sorted, so the root depends only on names and contents.
+ */
+export function hashSite(dir) {
+  dir = resolve(dir);
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) throw new DeployError(`site folder not found: ${dir}`, 404);
+  const files = walk(dir).sort().map(path => { const buf = readFileSync(join(dir, path)); return { path, sha256: sha256(buf).toString('hex'), bytes: buf.length }; });
+  if (!files.length) throw new DeployError(`site folder is empty: ${dir}`);
+  let level = files.map(f => sha256(Buffer.concat([Buffer.from([0]), Buffer.from(f.path, 'utf8'), Buffer.from([0]), Buffer.from(f.sha256, 'hex')])));
+  while (level.length > 1) {
+    const next = [];
+    for (let i = 0; i < level.length; i += 2) next.push(i + 1 < level.length ? sha256(Buffer.concat([Buffer.from([1]), level[i], level[i + 1]])) : level[i]);
+    level = next;
+  }
+  return { root: level[0].toString('hex'), files, count: files.length, bytes: files.reduce((s, f) => s + f.bytes, 0) };
+}
+
+// ── stored zip (PKZIP, no compression, CRC-32) ───────────────────────────────────────────────────────────────────────
+const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = b => { let c = 0xffffffff; for (const x of b) c = CRC[(c ^ x) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+export function zipFolder(dir, files) {
+  const parts = [], central = [];
+  let offset = 0;
+  for (const f of files) {
+    const data = readFileSync(join(dir, f.path)), name = Buffer.from(f.path, 'utf8'), crc = crc32(data);
+    const local = Buffer.alloc(30); local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(0x0800, 6); local.writeUInt16LE(0, 8);
+    local.writeUInt32LE(0, 10); local.writeUInt32LE(crc, 14); local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(name.length, 26); local.writeUInt16LE(0, 28);
+    const cen = Buffer.alloc(46); cen.writeUInt32LE(0x02014b50, 0); cen.writeUInt16LE(20, 4); cen.writeUInt16LE(20, 6); cen.writeUInt16LE(0x0800, 8); cen.writeUInt16LE(0, 10);
+    cen.writeUInt32LE(0, 12); cen.writeUInt32LE(crc, 16); cen.writeUInt32LE(data.length, 20); cen.writeUInt32LE(data.length, 24); cen.writeUInt16LE(name.length, 28);
+    cen.writeUInt32LE(offset, 42);
+    parts.push(local, name, data); central.push(cen, name);
+    offset += 30 + name.length + data.length;
+  }
+  const cd = Buffer.concat(central), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10); end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...parts, cd, end]);
+}
+
+// ── adapters ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+const isUrlish = s => /^[a-z][a-z0-9+.-]*:\/\//i.test(s) || /^[^/\\]+@[^:]+:/.test(s);
+const git = (args, opts = {}) => execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+const MARKER = '.chandra-deploy.json';
+
+const folderAdapter = {
+  name: 'folder', local: true,
+  describe: 'Copy the site into a local folder (a dist export any static host or CDN upload can use) and write <folder>.zip beside it. Offline.',
+  check(target) {
+    const p = [];
+    if (!target.path || !isAbsolute(String(target.path))) p.push('folder target needs an absolute path');
+    else if (existsSync(target.path) && readdirSync(target.path).length && !existsSync(join(target.path, MARKER))) p.push(`folder ${target.path} is not empty and was not made by a site deploy; refusing to replace its contents`);
+    return p;
+  },
+  async deploy({ siteDir, target, hash, id }) {
+    const out = resolve(target.path);
+    if (existsSync(out)) for (const e of readdirSync(out)) rmSync(join(out, e), { recursive: true, force: true });
+    for (const f of hash.files) { const to = join(out, f.path); mkdirSync(dirname(to), { recursive: true }); copyFileSync(join(siteDir, f.path), to); }
+    writeFileSync(join(out, MARKER), JSON.stringify({ deployId: id, siteRoot: hash.root, files: hash.count, at: new Date().toISOString() }, null, 1));
+    const result = { location: out };
+    if (target.zip !== false) {
+      const zipPath = target.zipPath ? resolve(target.zipPath) : `${out}.zip`;
+      const zip = zipFolder(siteDir, hash.files);
+      writeFileSync(zipPath, zip);
+      Object.assign(result, { zip: zipPath, zipSha256: sha256(zip).toString('hex'), zipBytes: zip.length });
+    }
+    return result;
+  },
+  verify({ target, hash }) { return existsSync(target.path) ? hashSite(target.path).root === hash : false; },
+};
+
+const gitLocalAdapter = {
+  name: 'git-local', local: true,
+  describe: 'Commit the site as the whole tree of a branch (default gh-pages) in a LOCAL bare git repository. Offline; repository URLs are refused.',
+  check(target) {
+    const p = [];
+    if (!target.repo || isUrlish(String(target.repo)) || !isAbsolute(String(target.repo))) p.push('git-local target needs an absolute local path in repo (URLs are refused: this adapter never touches the network)');
+    else if (!existsSync(target.repo) && !target.create) p.push(`no repository at ${target.repo} (pass create: true to make a bare one)`);
+    if (target.branch && !/^[A-Za-z0-9._/-]{1,100}$/.test(target.branch)) p.push('branch name has characters git refs do not allow');
+    return p;
+  },
+  async deploy({ siteDir, target, hash, id, approver }) {
+    const repo = resolve(target.repo), branch = target.branch || 'gh-pages';
+    if (!existsSync(repo)) { mkdirSync(repo, { recursive: true }); git(['init', '--bare', '-q', repo]); }
+    if (git(['--git-dir', repo, 'rev-parse', '--is-bare-repository']) !== 'true') throw new DeployError(`${repo} is not a bare repository`);
+    const tmp = join(DATA_DIR, 'deploy-site', 'tmp'); mkdirSync(tmp, { recursive: true });
+    const index = join(tmp, `index-${id}`);
+    const env = { ...process.env, GIT_INDEX_FILE: index, GIT_AUTHOR_NAME: 'Chandra site deploy', GIT_AUTHOR_EMAIL: 'deploy@chandra.local', GIT_COMMITTER_NAME: 'Chandra site deploy', GIT_COMMITTER_EMAIL: 'deploy@chandra.local' };
+    try {
+      git(['--git-dir', repo, '--work-tree', siteDir, 'add', '-A', '--', '.'], { env });
+      const tree = git(['--git-dir', repo, 'write-tree'], { env });
+      let parent = null; try { parent = git(['--git-dir', repo, 'rev-parse', '--verify', '-q', `refs/heads/${branch}`], { env }); } catch { /* new branch */ }
+      const commit = git(['--git-dir', repo, 'commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', `site deploy ${id}\n\nsite-root: ${hash.root}\nfiles: ${hash.count}\napproved-by: ${approver}`], { env });
+      git(['--git-dir', repo, 'update-ref', `refs/heads/${branch}`, commit, ...(parent ? [parent] : [])], { env });
+      return { location: repo, branch, commit, tree, parent };
+    } finally { rmSync(index, { force: true }); }
+  },
+  verify({ target, result }) {
+    try { return git(['--git-dir', resolve(target.repo), 'rev-parse', `refs/heads/${result.branch}^{tree}`]) === result.tree; } catch { return false; }
+  },
+};
+
+// A hosted target: token from the environment only (never from a request body), approval as for any deploy. This
+// version stops before the network: it validates, then refuses with the documented call it would make.
+const hostedStub = (name, envs, needs, api) => ({
+  name, local: false, stub: true,
+  describe: `STUB. Needs ${envs.join(' + ')} in the server environment, target fields ${needs.join(', ')}, and an approval. Would call: ${api}. This version never contacts the service.`,
+  check(target) {
+    const p = envs.filter(e => !process.env[e]).map(e => `${name} needs ${e} in the server environment (tokens are never taken from a request)`);
+    for (const k of needs) if (!target[k]) p.push(`${name} target needs ${k}`);
+    return p;
+  },
+  async deploy() { throw new DeployError(`${name} adapter is a stub in this version: nothing was sent. Use the folder or git-local target, then upload with the host's CLI.`, 501); },
+});
+
+const ADAPTERS = new Map();
+export function registerAdapter(a) {
+  if (!a?.name || typeof a.check !== 'function' || typeof a.deploy !== 'function') throw new Error('an adapter needs name, check(target) and deploy(ctx)');
+  ADAPTERS.set(a.name, a);
+}
+registerAdapter(folderAdapter);
+registerAdapter(gitLocalAdapter);
+registerAdapter(hostedStub('netlify', ['NETLIFY_AUTH_TOKEN'], ['siteId'], 'POST https://api.netlify.com/api/v1/sites/{siteId}/deploys with a {path: sha1} file digest, then PUT each missing file'));
+registerAdapter(hostedStub('cloudflare-pages', ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'], ['project'], 'POST https://api.cloudflare.com/client/v4/accounts/{account}/pages/projects/{project}/deployments (Direct Upload manifest)'));
+export const listAdapters = () => [...ADAPTERS.values()].map(a => ({ name: a.name, local: !!a.local, stub: !!a.stub, describe: a.describe }));
+
+// ── requests, approvals, receipts ────────────────────────────────────────────────────────────────────────────────────
+const cleanTarget = t => JSON.parse(JSON.stringify(t, (k, v) => (/token|secret|password|key$/i.test(k) ? undefined : v)));
+const view = (r, full = false) => r && {
+  id: r.id, siteDir: r.site_dir, adapter: r.adapter, target: JSON.parse(r.target), siteRoot: r.site_root, files: r.files, bytes: r.bytes,
+  status: r.status, requestedBy: r.requested_by, approver: r.approver, note: r.note, meta: r.meta ? JSON.parse(r.meta) : null,
+  result: r.result ? JSON.parse(r.result) : null, error: r.error, receiptId: r.receipt_id, createdAt: r.created_at, decidedAt: r.decided_at,
+  ...(full && r.receipt_id ? (() => { const x = db.prepare('SELECT receipt, deliverable FROM tool_receipts WHERE id = ?').get(r.receipt_id); return x ? { receipt: JSON.parse(x.receipt), deliverable: x.deliverable } : {}; })() : {}),
+};
+export const getDeploy = (id, full = true) => view(db.prepare('SELECT * FROM site_deploys WHERE id = ?').get(String(id)), full);
+export const listDeploys = ({ limit = 30, status = null } = {}) =>
+  db.prepare(`SELECT * FROM site_deploys ${status ? 'WHERE status = ?' : ''} ORDER BY created_at DESC LIMIT ?`).all(...(status ? [String(status)] : []), Math.min(200, Math.max(1, parseInt(limit, 10) || 30))).map(r => view(r));
+
+/** A pending deploy. Validates the target now (a stub without its token is refused here), hashes the site. */
+export function requestDeploy({ siteDir, target, requestedBy = 'operator', note = null, meta = null } = {}) {
+  if (!siteDir) throw new DeployError('siteDir is required');
+  const a = ADAPTERS.get(target?.adapter);
+  if (!a) throw new DeployError(`unknown adapter ${JSON.stringify(target?.adapter)} (have: ${[...ADAPTERS.keys()].join(', ')})`);
+  const problems = a.check(target);
+  if (problems.length) throw new DeployError(`deploy refused: ${problems.join('; ')}`);
+  const hash = hashSite(siteDir);
+  const id = 'sd-' + randomUUID().slice(0, 12);
+  db.prepare(`INSERT INTO site_deploys (id, site_dir, adapter, target, site_root, files, bytes, status, requested_by, note, meta, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`).run(id, resolve(siteDir), a.name, JSON.stringify(cleanTarget(target)), hash.root, hash.count, hash.bytes, String(requestedBy).slice(0, 120), note ? String(note).slice(0, 500) : null, meta ? JSON.stringify(meta) : null, Date.now());
+  return getDeploy(id, false);
+}
+
+/** A person's yes: deploy exactly the files that were hashed at request time, then sign what happened. */
+export async function approveDeploy(id, { approver } = {}) {
+  if (!approver || !String(approver).trim()) throw new DeployError('approver is required (who said yes)');
+  approver = String(approver).trim().slice(0, 120);
+  const row = db.prepare('SELECT * FROM site_deploys WHERE id = ?').get(String(id));
+  if (!row) throw new DeployError('no such deploy request', 404);
+  if (row.status !== 'pending') throw new DeployError(`deploy ${id} is ${row.status}, not pending`, 409);
+  const target = JSON.parse(row.target), a = ADAPTERS.get(row.adapter);
+  const problems = a.check(target);
+  const hash = hashSite(row.site_dir);
+  const t = Date.now();
+  if (hash.root !== row.site_root) {
+    db.prepare("UPDATE site_deploys SET status = 'stale', approver = ?, decided_at = ?, error = ? WHERE id = ?").run(approver, t, 'the site changed after the request; request again', id);
+    throw new DeployError(`the site changed after deploy ${id} was requested (root ${row.site_root.slice(0, 12)}… → ${hash.root.slice(0, 12)}…); request a new deploy`, 409);
+  }
+  let result = null, error = null;
+  if (problems.length) error = problems.join('; ');
+  else { try { result = await a.deploy({ siteDir: row.site_dir, target, hash, id, approver }); } catch (e) { error = e.message; } }
+  const outcome = error ? 'failed' : 'deployed';
+  const iso = x => new Date(x).toISOString();
+  const rSan = {
+    kind: 'site.deploy', deployId: id, outcome,
+    site: { merkleRoot: hash.root, files: hash.count, bytes: hash.bytes, hashing: 'sha256; leaf=H(0x00|path|0x00|H(file)), node=H(0x01|L|R)' },
+    target: { adapter: a.name, ...cleanTarget(target), ...(result ? { location: result.location, ...(result.commit ? { commit: result.commit, branch: result.branch } : {}), ...(result.zipSha256 ? { zipSha256: result.zipSha256 } : {}) } : {}) },
+    approver, approvedAt: iso(t), requestedBy: row.requested_by, requestedAt: iso(row.created_at), ...(error ? { error } : {}),
+  };
+  const events = [
+    { kind: 'deploy.requested', ts: iso(row.created_at), actor: row.requested_by || 'operator', data: { deployId: id, siteRoot: row.site_root, adapter: a.name } },
+    { kind: 'deploy.approved', ts: iso(t), actor: approver, data: { deployId: id } },
+    ...hash.files.slice(0, 5000).map(f => ({ kind: 'site.file', ts: iso(t), actor: 'chandra', data: { path: f.path, sha256: f.sha256, bytes: f.bytes } })),
+    { kind: error ? 'deploy.failed' : 'deploy.done', ts: iso(Date.now()), actor: 'chandra', data: { deployId: id, outcome } },
+  ];
+  const { receipt, deliverable } = mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `site_deploy_${id}`, rSan, events, keypair: signingKey() });
+  const receiptId = 'rc-' + randomUUID().slice(0, 12);
+  db.prepare(`INSERT INTO tool_receipts (id, kind, run_id, approval_id, agent_id, tool_calls, approvals, refusals, decision, receipt, deliverable, created_at)
+    VALUES (?, 'site_deploy', NULL, ?, NULL, 1, 1, 0, ?, ?, ?, ?)`).run(receiptId, id, outcome, JSON.stringify(receipt), deliverable, Date.now());
+  db.prepare('UPDATE site_deploys SET status = ?, approver = ?, decided_at = ?, result = ?, error = ?, receipt_id = ? WHERE id = ?')
+    .run(outcome, approver, t, result ? JSON.stringify(result) : null, error, receiptId, id);
+  return getDeploy(id, true);
+}
+
+export function rejectDeploy(id, { approver = 'operator', reason = '' } = {}) {
+  const row = db.prepare('SELECT status FROM site_deploys WHERE id = ?').get(String(id));
+  if (!row) throw new DeployError('no such deploy request', 404);
+  if (row.status !== 'pending') throw new DeployError(`deploy ${id} is ${row.status}, not pending`, 409);
+  db.prepare("UPDATE site_deploys SET status = 'rejected', approver = ?, decided_at = ?, error = ? WHERE id = ?").run(String(approver).slice(0, 120), Date.now(), reason ? `rejected: ${String(reason).slice(0, 300)}` : 'rejected', id);
+  return getDeploy(id, false);
+}
+
+/** The receipt checks out with Chandra's pinned key, binds this deploy's root, and the target still matches it. */
+export function verifyDeploy(id) {
+  const d = getDeploy(id, true);
+  if (!d) throw new DeployError('no such deploy', 404);
+  if (!d.receipt) return { ok: false, why: `deploy is ${d.status}; no receipt yet` };
+  const check = verifyReceipt(d.receipt, d.deliverable);
+  let bound = false;
+  try { const r = JSON.parse(d.deliverable); bound = r.site?.merkleRoot === d.siteRoot && r.deployId === d.id; } catch { /* not ours */ }
+  const a = ADAPTERS.get(d.adapter);
+  const targetMatches = d.status === 'deployed' && a.verify ? a.verify({ target: d.target, hash: d.siteRoot, result: d.result }) : null;
+  return { ok: check.outcome === 'verified' && bound && targetMatches !== false, receipt: check.outcome, boundToSite: bound, targetMatches, siteRoot: d.siteRoot };
+}
+
+// ── HTTP ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// Where routes may read sites from and write targets to. Module callers (tests, the CMS) pass absolute paths directly.
+export const SITES_ROOT = join(DATA_DIR, 'sites');
+export const EXPORT_ROOT = join(DATA_DIR, 'site-exports');
+export const REPO_ROOT = join(DATA_DIR, 'site-repos');
+const slug = s => String(s || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+const inside = (root, p) => { const r = relative(resolve(root), resolve(p)); return r && !r.startsWith('..') && !isAbsolute(r); };
+
+/** Turn a route body's { site, target: { adapter, name, branch, … } } into confined absolute paths. */
+export function routeTarget(body = {}) {
+  const site = slug(body.site);
+  if (!site) throw new DeployError('site (a slug under data/sites) is required');
+  const siteDir = body.siteDir && inside(DATA_DIR, body.siteDir) ? resolve(body.siteDir) : join(SITES_ROOT, site);
+  const t = { ...(body.target || {}) };
+  const name = slug(t.name || site);
+  if (t.adapter === 'folder') { delete t.zipPath; t.path = join(EXPORT_ROOT, name); }
+  else if (t.adapter === 'git-local') { t.repo = join(REPO_ROOT, `${name}.git`); t.create = true; }
+  for (const k of Object.keys(t)) if (/token|secret|password/i.test(k)) delete t[k];
+  return { siteDir, target: t };
+}
+
+const who = req => req.principal?.name || req.principal?.sub || req.principal?.tokenId || req.principal?.id || (req.body?.approver ? String(req.body.approver) : null);
+
+export function installSiteDeployRoutes(app) {
+  const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
+  // ADMIN SCOPE: every POST below must be listed in ADMIN_API_ROUTES (server/mcp/auth.js): /^\/api\/sites\/deploy(\/|$)/i
+  app.get('/api/sites/deploy/adapters', route((req, res) => res.json({ adapters: listAdapters() })));
+  app.get('/api/sites/deploy', route((req, res) => res.json({ deploys: listDeploys({ limit: req.query.limit, status: req.query.status }) })));
+  app.get('/api/sites/deploy/:id', route((req, res) => { const d = getDeploy(req.params.id); if (!d) return res.status(404).json({ error: 'no such deploy' }); res.json({ ...d, check: d.receipt ? verifyDeploy(d.id) : null }); }));
+  app.post('/api/sites/deploy', route((req, res) => {
+    const { siteDir, target } = routeTarget(req.body || {});
+    res.status(201).json(requestDeploy({ siteDir, target, requestedBy: who(req) || 'operator', note: req.body?.note }));
+  }));
+  app.post('/api/sites/deploy/:id/approve', route(async (req, res) => {
+    const approver = who(req);
+    if (!approver) return res.status(400).json({ error: 'send { approver } (or use a token whose user is recorded)' });
+    const d = await approveDeploy(req.params.id, { approver });
+    res.json({ ...d, check: verifyDeploy(d.id) });
+  }));
+  app.post('/api/sites/deploy/:id/reject', route((req, res) => res.json(rejectDeploy(req.params.id, { approver: who(req) || 'operator', reason: req.body?.reason }))));
+}
+
+/** Agent tool: agents may ASK for a deploy; only a person's approval (route or Site CMS panel) runs it. */
+export function createSiteDeployTools() {
+  return [{
+    name: 'sites.deploy_request', group: 'skill', risk: 'low',
+    description: 'Ask to deploy a built static site (data/sites/<site>) to a target: "folder" (export + zip under data/site-exports) or "git-local" (a branch in a local bare repo under data/site-repos); netlify/cloudflare-pages are stubs. This only creates a PENDING request with the site\'s Merkle root: a person must approve it (Site CMS panel or POST /api/sites/deploy/<id>/approve) before anything is written, and the deploy is then receipted (signed SVA-ER/1).',
+    parameters: { type: 'object', properties: { site: { type: 'string', description: 'site slug under data/sites' }, adapter: { type: 'string', enum: ['folder', 'git-local', 'netlify', 'cloudflare-pages'] }, name: { type: 'string', description: 'export folder / repo name (default: the site slug)' }, branch: { type: 'string' }, note: { type: 'string' } }, required: ['site', 'adapter'] },
+    execute: async ({ args = {}, agentId = null } = {}) => {
+      try {
+        const { siteDir, target } = routeTarget({ site: args.site, target: { adapter: args.adapter, name: args.name, branch: args.branch, siteId: args.siteId, project: args.project } });
+        const d = requestDeploy({ siteDir, target, requestedBy: agentId ? `agent:${agentId}` : 'agent', note: args.note });
+        return { ...d, next: `Pending. A person approves at POST /api/sites/deploy/${d.id}/approve or in the Site CMS panel.` };
+      } catch (e) { return { error: e.message }; }
+    },
+  }];
+}
