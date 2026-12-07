@@ -157,6 +157,7 @@ import { installResearchRoutes } from './intelligence/research-scout.js';
 import { installDreamBridgeRoutes } from './intelligence/dream-bridge.js';
 import { installSkillForgeRoutes } from './intelligence/skill-forge.js';
 import { installSkillMakeRoutes } from './intelligence/skill-make.js';
+import { installSkillEvidenceRoutes } from './intelligence/skill-evidence.js';
 import { installGeneralIntelligenceRoutes } from './intelligence/general-intelligence.js';
 import { installChandraTransformerRoutes } from './intelligence/chandra-transformer/service.js';
 import { installRoutesRoutes, startOwnedRoutes } from './fleet/owned-routes-service.js';
@@ -426,6 +427,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installSelfModificationRoutes(app);
   installResearchRoutes(app);
   installDreamBridgeRoutes(app);
+  installSkillEvidenceRoutes(app); // evidence tiers (hollow control); before the forge's /:id routes
   installSkillMakeRoutes(app);    // "make me a tool": verifier then Skill Forge in one call (skill-make.js); before the forge's /:id routes
   installSkillForgeRoutes(app);
   installGeneralIntelligenceRoutes(app);
