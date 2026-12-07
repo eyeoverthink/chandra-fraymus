@@ -54,6 +54,7 @@ import { getSystemIdentity } from './fraymus/core/system-identity.js';
 
 import { entityStore } from './fraymus/entity-store.js';
 import { chatOllama } from './commerce/shared.js';
+import { runFile, gitReadOnlyArgv, resolveCiCommand, runCi, argPath, validateFilter, sshArgv, LANG_TOKEN } from './safe-exec.js';
 
 // Wire all intelligence modules to SQLite-backed entity store
 const ouroboros = new OuroborosEngine(entityStore, { chat: chatOllama });
@@ -193,14 +194,14 @@ function buildHermesExecutors() {
     },
 
     // ── Code: 4 missing executors ──
+    // 2026-12-07: no shell anywhere in these executors — see server/safe-exec.js for why and for the allowlists.
     github_ops: async ({ action, repo, args: gitArgs }) => {
-      const { execSync } = await import('child_process');
-      const safe = ['status', 'log', 'branch', 'diff', 'remote', 'tag', 'stash list'];
-      const act = String(action || 'status').toLowerCase();
-      if (!safe.some(s => act.startsWith(s))) return { error: `Only read-only git ops allowed: ${safe.join(', ')}` };
+      let argv;
+      try { argv = gitReadOnlyArgv(action || 'status', gitArgs); } catch (e) { return { error: e.message }; }
+      const act = argv.slice(3).join(' ');
       try {
-        const out = execSync(`git ${act}`, { encoding: 'utf8', timeout: 15_000, cwd: repo || process.cwd() });
-        return { action: act, output: out.slice(0, 4000) };
+        const { stdout } = await runFile('git', argv, { timeout: 15_000, cwd: repo || process.cwd() });
+        return { action: act, output: stdout.slice(0, 4000) };
       } catch (e) {
         return { error: e.message };
       }
@@ -216,13 +217,13 @@ function buildHermesExecutors() {
       return { audit };
     },
     ci_runner: async ({ command, cwd }) => {
-      const { execSync } = await import('child_process');
-      const allowed = ['npm test', 'npm run build', 'npm run lint', 'node --check'];
-      const cmd = String(command || 'npm test');
-      if (!allowed.some(a => cmd.startsWith(a))) return { error: `Only safe CI commands: ${allowed.join(', ')}` };
+      const cmd = String(command || 'npm test').trim();
+      const dir = cwd || process.cwd();
+      let resolved;
+      try { resolved = resolveCiCommand(cmd, dir); } catch (e) { return { error: e.message }; }
       try {
-        const out = execSync(cmd, { encoding: 'utf8', timeout: 60_000, cwd: cwd || process.cwd() });
-        return { command: cmd, output: out.slice(0, 4000), status: 'passed' };
+        const { stdout } = await runCi(resolved, { cwd: dir, timeout: 60_000 });
+        return { command: cmd, output: stdout.slice(0, 4000), status: 'passed' };
       } catch (e) {
         return { command: cmd, output: (e.stdout || '').slice(0, 2000), error: e.message, status: 'failed' };
       }
@@ -230,16 +231,16 @@ function buildHermesExecutors() {
 
     // ── Media: 6 missing executors (ALL FREE — no paid APIs) ──
     text_to_speech: async ({ text, voice, outputPath }) => {
-      const { execSync } = await import('child_process');
       const safeText = String(text || '').slice(0, 2000);
-      // Try piper (fast local neural TTS) → espeak (fallback) → Ollama describe
-      const out = outputPath || `data/tts-${Date.now()}.wav`;
+      // Try piper (fast local neural TTS) → espeak (fallback) → Ollama describe. The text goes in on stdin, never argv.
+      let out;
+      try { out = argPath(outputPath || `data/tts-${Date.now()}.wav`, 'outputPath'); } catch (e) { return { error: e.message }; }
       try {
-        execSync(`piper --model en_US-lessac-medium --output_file "${out}" <<< "${safeText.replace(/"/g, '\\"')}"`, { timeout: 30_000 });
+        await runFile('piper', ['--model', 'en_US-lessac-medium', '--output_file', out], { timeout: 30_000, input: safeText });
         return { engine: 'piper', path: out, chars: safeText.length };
       } catch {
         try {
-          execSync(`espeak -w "${out}" "${safeText.replace(/"/g, '\\"')}"`, { timeout: 15_000 });
+          await runFile('espeak', ['-w', out, '--stdin'], { timeout: 15_000, input: safeText });
           return { engine: 'espeak', path: out, chars: safeText.length };
         } catch {
           const prompt = [{ role: 'user', content: `Convert to SSML speech markup for offline TTS: ${safeText.slice(0, 500)}` }];
@@ -268,25 +269,32 @@ function buildHermesExecutors() {
       }
     },
     video_render: async ({ inputPath, outputPath, format, filters }) => {
-      const { execSync } = await import('child_process');
-      const input = String(inputPath || '');
-      const output = outputPath || `data/render-${Date.now()}.mp4`;
-      const fmt = format || 'mp4';
-      const filterStr = filters ? `-vf "${filters}"` : '';
+      let input, output, vf;
       try {
-        execSync(`ffmpeg -i "${input}" ${filterStr} -c:v libx264 -preset fast "${output}" -y`, { timeout: 120_000 });
+        input = argPath(inputPath, 'inputPath');
+        output = argPath(outputPath || `data/render-${Date.now()}.mp4`, 'outputPath');
+        vf = filters ? ['-vf', validateFilter(filters)] : [];
+      } catch (e) { return { error: e.message }; }
+      const fmt = format || 'mp4';
+      try {
+        await runFile('ffmpeg', ['-y', '-i', input, ...vf, '-c:v', 'libx264', '-preset', 'fast', output], { timeout: 120_000 });
         return { engine: 'ffmpeg', input, output, format: fmt };
       } catch (e) {
         return { error: e.message, note: 'Install ffmpeg for video rendering' };
       }
     },
     audio_mix: async ({ tracks, outputPath, format }) => {
-      const { execSync } = await import('child_process');
-      const inputs = (tracks || []).map(t => `-i "${t}"`).join(' ');
-      const output = outputPath || `data/mix-${Date.now()}.${format || 'wav'}`;
+      const list = Array.isArray(tracks) ? tracks : [];
+      let inputs, output;
       try {
-        execSync(`ffmpeg ${inputs} -filter_complex amix=inputs=${(tracks || []).length}:duration=longest "${output}" -y`, { timeout: 60_000 });
-        return { engine: 'ffmpeg', tracks: (tracks || []).length, output };
+        if (!list.length || list.length > 32) throw new Error('tracks: 1 to 32 files');
+        inputs = list.flatMap(t => ['-i', argPath(t, 'track')]);
+        if (format != null && !/^[a-z0-9]{2,5}$/i.test(String(format))) throw new Error('invalid format');
+        output = argPath(outputPath || `data/mix-${Date.now()}.${format || 'wav'}`, 'outputPath');
+      } catch (e) { return { error: e.message }; }
+      try {
+        await runFile('ffmpeg', ['-y', ...inputs, '-filter_complex', `amix=inputs=${list.length}:duration=longest`, output], { timeout: 60_000 });
+        return { engine: 'ffmpeg', tracks: list.length, output };
       } catch (e) {
         return { error: e.message, note: 'Install ffmpeg for audio mixing' };
       }
@@ -297,12 +305,16 @@ function buildHermesExecutors() {
       return { engine: 'ollama-svg', title, svg };
     },
     subtitle_gen: async ({ audioPath, language }) => {
-      const { execSync } = await import('child_process');
       const lang = language || 'en';
+      let audio;
+      try {
+        audio = argPath(audioPath, 'audioPath');
+        if (!LANG_TOKEN.test(lang)) throw new Error('invalid language');
+      } catch (e) { return { error: e.message }; }
       try {
         // Use local Whisper for transcription → SRT subtitles
         const out = `data/subs-${Date.now()}.srt`;
-        execSync(`whisper "${audioPath}" --language ${lang} --output_format srt --output_dir data/`, { timeout: 120_000 });
+        await runFile('whisper', [audio, '--language', lang, '--output_format', 'srt', '--output_dir', 'data/'], { timeout: 120_000 });
         return { engine: 'whisper-local', language: lang, output: out };
       } catch {
         const prompt = [{ role: 'user', content: `Generate subtitle timing hints for a ${lang} audio file at "${audioPath}". Suggest an SRT template structure.` }];
@@ -313,22 +325,28 @@ function buildHermesExecutors() {
 
     // ── System: 3 missing executors ──
     vps_command: async ({ host, command }) => {
-      const { execSync } = await import('child_process');
       const safeHost = String(host || '');
       const safeCmd = String(command || 'uptime');
       const blocked = ['rm -rf /', 'mkfs', 'dd if=', ':(){', 'fork bomb'];
       if (blocked.some(b => safeCmd.includes(b))) return { error: 'Blocked destructive command' };
+      // The remote command is this tool's purpose (it runs in the VPS's shell); locally nothing passes through a
+      // shell, and neither host nor command can be read as an ssh option.
+      let argv;
+      try { argv = sshArgv(safeHost, safeCmd); } catch (e) { return { error: e.message, host: safeHost }; }
       try {
-        const out = execSync(`ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new ${safeHost} "${safeCmd.replace(/"/g, '\\"')}"`, { encoding: 'utf8', timeout: 30_000 });
+        const { stdout: out } = await runFile('ssh', argv, { timeout: 30_000 });
         return { host: safeHost, command: safeCmd, output: out.slice(0, 4000) };
       } catch (e) {
         return { error: e.message, host: safeHost };
       }
     },
     deploy_app: async ({ target, buildCmd, deployCmd }) => {
-      const { execSync } = await import('child_process');
+      let build = null;
+      if (buildCmd) {
+        try { build = resolveCiCommand(buildCmd); } catch (e) { return { error: `buildCmd: ${e.message}` }; }
+      }
       try {
-        if (buildCmd) execSync(buildCmd, { encoding: 'utf8', timeout: 60_000 });
+        if (build) await runCi(build, { timeout: 60_000 });
         const prompt = [{ role: 'user', content: `Generate a deployment script for target: ${target || 'local'}. Build: ${buildCmd || 'npm run build'}. Deploy: ${deployCmd || 'serve'}. Return shell commands.` }];
         const plan = await chatOllama(prompt);
         return { target: target || 'local', buildCmd, plan };
