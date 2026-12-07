@@ -143,6 +143,14 @@ const parse = (s, d) => { try { return JSON.parse(s); } catch (_) { return d; } 
 
 const state = { running: false, crystallizing: false, composing: false, cycles: 0, lastCycleAt: 0, lastCycle: null, registered: 0, lastError: null };
 
+/** The first integer-valued number in a parsed value whose magnitude is past Number.MAX_SAFE_INTEGER, or null. */
+export function unsafeIntegers(v, depth = 0) {
+  if (typeof v === 'number') return Number.isInteger(v) && !Number.isSafeInteger(v) ? String(v) : null;
+  if (!v || typeof v !== 'object' || depth > 20) return null;
+  for (const x of Array.isArray(v) ? v : Object.values(v)) { const u = unsafeIntegers(x, depth + 1); if (u) return u; }
+  return null;
+}
+
 // ─── Sandbox runner ──────────────────────────────────────────────
 export function runSkillProcess(file, input, { timeoutMs = CALL_TIMEOUT_MS } = {}) {
   return new Promise(resolvePromise => {
@@ -158,8 +166,13 @@ export function runSkillProcess(file, input, { timeoutMs = CALL_TIMEOUT_MS } = {
         const lastLine = out.trim().split('\n').filter(Boolean).pop() || '';
         let output = null, parseError = null;
         try { output = JSON.parse(lastLine); } catch (e) { parseError = lastLine ? `last stdout line is not JSON: ${e.message}` : 'no stdout'; }
+        // An integer past 2^53 written as a JSON number is not exact: a double cannot hold every such integer, and
+        // JSON.parse rounds it anyway. skill.multiply_numbers answered 123456789 × 987654321 as …260 (exact: …269) on
+        // 2026-12-07 — its answer key held only small sums. Exact big results must come back as strings (BigInt).
+        const unsafe = output !== null && unsafeIntegers(output);
+        if (unsafe) parseError = `result holds an integer beyond 2^53 (${unsafe}) as a JSON number, so it is not exact; return big integers as strings`;
         const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
-        const ok = exitCode === 0 && output !== null && typeof output === 'object';
+        const ok = exitCode === 0 && output !== null && typeof output === 'object' && !unsafe;
         resolvePromise({ ok, exitCode, timedOut: !!error?.killed, stdout: out.slice(0, 4000), stderr: String(stderr || '').slice(0, 2000), output, parseError, ms });
       });
     } catch (e) { return resolvePromise({ ok: false, exitCode: -1, timedOut: false, stdout: '', stderr: e.message, output: null, parseError: null, ms: now() - t0 }); }
