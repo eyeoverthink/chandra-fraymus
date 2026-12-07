@@ -77,7 +77,8 @@ const stats = { calls: 0, fallbacks: 0, reasons: {}, lastFallback: null, noHost:
 /** Forget the measured speed of every machine (choice falls back to the priors). For tests: one test's timings must not
  *  decide which machine the next test sees — two pool tests flaked about one run in three on exactly that (2026-11-12). */
 export function resetPoolMeasurements() {
-  for (const s of state.values()) Object.assign(s, { calls: 0, failures: 0, totalMs: 0, inFlight: 0, restingUntil: 0 });
+  for (const s of state.values()) Object.assign(s, { calls: 0, failures: 0, totalMs: 0, inFlight: 0, restingUntil: 0, lastFailAt: 0 });
+  ctxCache.clear();
   speeds.clear(); replyTokens.clear();
 }
 
@@ -158,7 +159,8 @@ function expectedSeconds(h, s) {
 // costs no card time; interactive and agent calls keep trying, as before.
 const speeds = new Map();      // `${host}|${model}` → { pps: prompt tokens/s, gps: generated tokens/s, n }
 const replyTokens = new Map(); // label → typical generated tokens (EMA), so a short-answer caller is not judged by its cap
-const CHARS_PER_TOKEN = 3.6, SPEED_EMA = 0.3, TOO_SLOW_SHARE = 0.85, HOPELESS_SHARE = 2;
+export const CHARS_PER_TOKEN = 3.6;
+const SPEED_EMA = 0.3, TOO_SLOW_SHARE = 0.85, HOPELESS_SHARE = 2;
 /** Learn from one finished reply (Ollama's prompt_eval_* and eval_* fields; durations in ns). */
 export function learnSpeed(host, model, label, data) {
   const pc = Number(data?.prompt_eval_count) || 0, pd = Number(data?.prompt_eval_duration) || 0, ec = Number(data?.eval_count) || 0, ed = Number(data?.eval_duration) || 0;
@@ -233,17 +235,42 @@ export async function runOnPool({ model = null, priority = 'goal', label = 'mode
         finally { s.inFlight--; wake(h.name); }
       }
       s.calls++; s.totalMs += now() - t0; s.lastOkAt = now();
+      if (h.local && s.lastFailAt) { s.lastFailAt = 0; ctxCache.clear(); }
       if (tried.length) note(`${tried.map(x => `${x.name}: ${x.why}`).join('; ')} → answered by ${h.name}`);
       return result;
     } catch (e) {
       if (e?.started || e?.code === 'scheduler_dropped') throw e;          // half a reply, or this PC's queue chose to drop it: not ours to redirect
       s.failures++; if (!h.local) { s.restingUntil = now() + REST_MS; s.ok = false; s.why = String(e.message).slice(0, 140); s.checkedAt = now(); }
+      else s.lastFailAt = now();
+      ctxCache.clear();
       tried.push({ name: h.name, why: String(e.message).slice(0, 90) });
     }
   }
   stats.noHost++;
   const skipped = tooSlowFor.filter(x => !tried.some(t => t.name === x.name)).map(x => `${x.name}: ${x.why} (left out)`);
   throw Object.assign(new Error(`no machine could answer (${[...tried.map(x => `${x.name}: ${x.why}`), ...skipped].join('; ') || 'none has the model'})`), { code: 'model_pool_exhausted', tried });
+}
+
+/**
+ * The largest context window among the machines that could take a call for `model` right now, so a caller can build its
+ * prompt to fit (2026-12-07: with this PC's Ollama down every agent prompt, ~8,600 tokens, met only kvm2's 8,192 window
+ * and every run failed "no machine could answer"). Uses candidates() — the same health checks a call makes, no extra
+ * requests — and treats this PC as unreachable for a minute after its last call failed (nothing else checks it).
+ * Returns { ctx, hosts } where ctx is null when a reachable machine has no fixed window (Ollama then uses the model's
+ * own) or nothing is reachable: the caller should not trim against a guess. Cached for a few seconds.
+ */
+const ctxCache = new Map();
+const CTX_CACHE_MS = 5_000;
+export async function promptContext({ model = null } = {}) {
+  const key = model || '';
+  const hit = ctxCache.get(key);
+  if (hit && now() - hit.at < CTX_CACHE_MS) return hit.value;
+  const all = await candidates(model);
+  const usable = all.filter(c => !(c.h.local && c.s.lastFailAt && now() - c.s.lastFailAt < REST_MS));
+  const value = !usable.length || usable.some(c => !c.h.ctx) ? { ctx: null, hosts: usable.map(c => c.h.name) }
+    : { ctx: Math.max(...usable.map(c => c.h.ctx)), hosts: usable.map(c => c.h.name) };
+  ctxCache.set(key, { at: now(), value });
+  return value;
 }
 
 const waiting = new Map();

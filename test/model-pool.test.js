@@ -184,6 +184,21 @@ test('this PC is asked for its window when local|ctx= is set', async () => {
   assert.ok(modelPoolStatus().hosts.some(h => h.local && 'ctx' in h));
 });
 
+test('promptContext: the largest window among the machines that can take a call now, without this PC after it failed', async () => {
+  const { promptContext } = await import('../server/intelligence/model-pool.js');
+  reset(); await checkAllHosts();
+  assert.deepEqual(await promptContext(), { ctx: null, hosts: ['home', 'local', 'vps'] }, 'this PC has no fixed window: nothing to trim against');
+  // the 2026-12-07 case: this PC down, the card machine resting: only the 8,192-token CPU machine is left
+  home.st.mode = 'drive'; pc.st.mode = 'down';
+  assert.equal(await poolChat([{ role: 'user', content: 'hi' }]), 'from vps (qwen3:4b)');
+  assert.deepEqual(await promptContext(), { ctx: 8192, hosts: ['vps'] });
+  const before = home.st.chats + vps.st.chats;
+  await promptContext(); assert.equal(home.st.chats + vps.st.chats, before, 'asking makes no model call');
+  assert.equal((await promptContext({ model: 'qwen3:14b' })).ctx, null, 'a model nobody reachable holds: no window to fit');
+  reset(); await checkAllHosts();
+  assert.deepEqual(await promptContext(), { ctx: null, hosts: ['home', 'local', 'vps'] }, 'back once the machines are');
+});
+
 test.after(() => { for (const f of [home, vps, pc]) f.srv.close(); });
 
 test('every call to a machine asks for that machine\'s context window, so Ollama never cuts the prompt at 4,096 tokens', () => {

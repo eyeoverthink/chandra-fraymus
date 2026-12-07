@@ -263,7 +263,7 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
     let answer = last ? String(last.content).trim() : '';
     if (run?.status === 'awaiting_approval') answer = `${answer ? `${answer}\n\n` : ''}I need your approval for the step marked below before I can continue.`;
     if (unverified) answer += '\n\n⚠ The agent described a tool result without calling the tool. Treat that part as unverified.';
-    if (run?.status === 'incomplete') answer = `${answer ? `${answer}\n\n` : ''}⚠ The agent ran out of steps before finishing, so this answer may be partial.`;
+    if (run?.status === 'incomplete') answer = `${answer ? `${answer}\n\n` : ''}${/^tool error not recovered/.test(run.error || '') ? `⚠ A tool the agent used failed (${String(run.error).replace(/^tool error not recovered: /, '').slice(0, 200)}), so this answer may be incomplete.` : '⚠ The agent ran out of steps before finishing, so this answer may be partial.'}`;
     const failed = !run || run.status === 'error';
     finish(turnId, {
       state: failed ? 'error' : 'idle', sources,

@@ -3,7 +3,8 @@ import { routeFor, recordDecision, settleRun, resultFailed, skillReply } from '.
 import { watch, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DATA_DIR, OLLAMA_URL, mayRecoverAtBoot } from '../config.js';
-import { poolStream, modelPoolStatus } from '../intelligence/model-pool.js';
+import { poolStream, modelPoolStatus, promptContext } from '../intelligence/model-pool.js';
+import { fitPrompt, promptBudget } from './prompt-budget.js';
 import { withOllama } from '../intelligence/ollama-scheduler.js';
 import { db } from '../db.js';
 import { loadManifests, writeOverride, removeOverride } from './manifest.js';
@@ -235,7 +236,8 @@ function searchMemories(userId, query, limit = 8) {
     .map(x => ({ id: x.r.id, text: x.r.text, agent: x.r.agent_id }));
 }
 
-async function systemPrompt(agent, userId, taskText = '') {
+/** The system prompt as named parts, in order, so prompt-budget.js can drop optional ones by name when it does not fit. */
+async function systemPromptParts(agent, userId, taskText = '') {
   const memories = searchMemories(userId, agent.name + ' ' + (agent.role || ''), 5);
   const memBlock = memories.length
     ? `\n\nRelevant memories:\n${memories.map(m => `- ${m.text}`).join('\n')}`
@@ -303,14 +305,14 @@ async function systemPrompt(agent, userId, taskText = '') {
   }
 
   // Agent Persistent Memory — per-agent knowledge store (inspired by Niles Continuity Plasmid verified/against pattern)
-  let agentMemBlock = '';
+  let agentMemBlock = '', factsBlock = '', glossBlock = '';
   try {
     agentMemBlock = buildPromptContext(agent.id, taskText);
   } catch (_) {}
   // Known facts: what is currently true about the things this task names (replaced versions are not shown)
-  try { agentMemBlock += factsPromptContext(taskText); } catch (e) { console.error('fleet facts block:', e.message); }
+  try { factsBlock = factsPromptContext(taskText); } catch (e) { console.error('fleet facts block:', e.message); }
   // what Vaughn's words mean in Chandra, for the words this task uses (glossary.js)
-  try { agentMemBlock += glossaryBlock(taskText); } catch (e) { console.error('fleet glossary block:', e.message); }
+  try { glossBlock = glossaryBlock(taskText); } catch (e) { console.error('fleet glossary block:', e.message); }
 
   // Akashic Record — cross-agent structured knowledge (decisions, entities, verified modules)
   let akashicBlock = '';
@@ -364,7 +366,14 @@ async function systemPrompt(agent, userId, taskText = '') {
     }
   } catch (_) {}
 
-  return `${agent.systemPrompt}${memBlock}${rosterBlock}${vertisoBlock}${genomeBlock}${intelligenceBlock}${bridgeBlock}${agentMemBlock}${akashicBlock}${perspectiveBlock}${consciousnessBlock}${selfModelBlock}${lineageBlock}${graphBlock}`;
+  return [
+    { id: 'rules', text: agent.systemPrompt || '' }, { id: 'memory.fleet', text: memBlock }, { id: 'roster', text: rosterBlock },
+    { id: 'vertiso', text: vertisoBlock }, { id: 'genome', text: genomeBlock }, { id: 'intelligence', text: intelligenceBlock },
+    { id: 'bridge', text: bridgeBlock }, { id: 'memory.agent', text: agentMemBlock }, { id: 'memory.facts', text: factsBlock },
+    { id: 'memory.glossary', text: glossBlock }, { id: 'akashic', text: akashicBlock }, { id: 'perspective', text: perspectiveBlock },
+    { id: 'consciousness', text: consciousnessBlock }, { id: 'selfModel', text: selfModelBlock }, { id: 'lineage', text: lineageBlock },
+    { id: 'graph', text: graphBlock },
+  ].map(p => ({ id: p.id, text: String(p.text || '') }));
 }
 
 // Which machine and model really answered each agent call. A run row only says `default` (the pool decides per
@@ -391,6 +400,44 @@ export function lastModelCall() {
   try { return db.prepare(`SELECT host, model, agent_id AS agentId, run_id AS runId, ms, at FROM fleet_model_calls WHERE ok = 1 ORDER BY id DESC LIMIT 1`).get() || null; }
   catch (e) { console.error('fleet: last model call:', e.message); return null; }
 }
+
+// What was left out of an agent prompt to fit the machines that could take it (prompt-budget.js), one row per trimmed call.
+try {
+  db.exec(`CREATE TABLE IF NOT EXISTS fleet_prompt_trims (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, agent_id TEXT, step INTEGER,
+    ctx INTEGER, budget INTEGER, before_tokens INTEGER, after_tokens INTEGER, over_budget INTEGER, dropped TEXT, at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_fleet_prompt_trims_run ON fleet_prompt_trims(run_id);`);
+} catch (e) { console.error('fleet: prompt-trim table:', e.message); }
+/** Every trim of one run's prompts: `[{ step, ctx, budget, beforeTokens, afterTokens, overBudget, dropped: [] }]`. */
+export function promptTrimsForRun(runId) {
+  try {
+    return db.prepare('SELECT step, ctx, budget, before_tokens, after_tokens, over_budget, dropped FROM fleet_prompt_trims WHERE run_id = ? ORDER BY id').all(runId)
+      .map(r => ({ step: r.step, ctx: r.ctx, budget: r.budget, beforeTokens: r.before_tokens, afterTokens: r.after_tokens, overBudget: !!r.over_budget, dropped: JSON.parse(r.dropped || '[]') }));
+  } catch (e) { console.error('fleet: prompt trims for run:', e.message); return []; }
+}
+
+// Agent calls ask for no num_predict, so the pool reserves its default reply size; the budget leaves the same room.
+const AGENT_REPLY_TOKENS = 2048;
+/**
+ * The system prompt and history for one agent call, fitted to the largest context window among the machines that can
+ * take it right now (model-pool promptContext). Unchanged when it fits or no machine has a fixed window. A trimmed
+ * prompt is recorded (fleet_prompt_trims, ledger, broadcast) so what the model did not see is visible.
+ */
+async function fittedPrompt({ agent, userId, taskText = '', tail = '', history, tools = [], selected = null, model = null, runId, step }) {
+  const parts = await systemPromptParts(agent, userId, taskText);
+  let ctx = null;
+  try { ctx = (await promptContext({ model: model || null }))?.ctx ?? null; } catch (e) { console.error('fleet: prompt context:', e.message); }
+  const fit = fitPrompt({ parts, tail, history, tools, selected, budgetTokens: promptBudget(ctx, AGENT_REPLY_TOKENS) });
+  if (fit.trimmed || fit.overBudget) {
+    try {
+      db.prepare('INSERT INTO fleet_prompt_trims (run_id, agent_id, step, ctx, budget, before_tokens, after_tokens, over_budget, dropped, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(runId || null, agent?.id || null, step ?? null, ctx, fit.budgetTokens, fit.beforeTokens, fit.afterTokens, fit.overBudget ? 1 : 0, JSON.stringify(fit.dropped), now());
+    } catch (e) { console.error('fleet: prompt trim record:', e.message); }
+    try { ledger.record('fleet.prompt_trimmed', { agent: agent?.id, runId, step, ctx, budget: fit.budgetTokens, before: fit.beforeTokens, after: fit.afterTokens, overBudget: fit.overBudget, dropped: fit.dropped }, 'fleet'); } catch (_) {}
+    broadcastFn('fleet', { type: 'prompt_trimmed', runId, agentId: agent?.id, step, ctx, before: fit.beforeTokens, after: fit.afterTokens, dropped: fit.dropped });
+  }
+  return fit;
+}
+const contextTooSmall = e => e?.code === 'model_pool_exhausted' && /is smaller than the prompt/.test(String(e.message));
 
 async function chat(messages, tools, model, { runId, agentId } = {}) {
   const ollamaTools = tools.map(t => ({
@@ -614,6 +661,31 @@ function persistEvidence(runId, step, sealed) {
   }
 }
 
+/** The error a stored tool message reports, or null: a result with an `error`, a timeout, or a tool crash. A refusal by
+ *  policy (permission, writ, reserve, a person declining) is a decision, not a tool error. */
+export function toolErrorOf(content) {
+  let j = null;
+  try { j = JSON.parse(content); } catch { /* bounded or clipped: fall back to the text */ }
+  if (j && typeof j === 'object') {
+    if (j.evidence?.refused) return /^tool crash:/.test(String(j.evidence.refused)) ? String(j.evidence.refused) : null;
+    const r = j.result;
+    if (r && typeof r === 'object' && !Array.isArray(r) && r.error) return String(typeof r.error === 'string' ? r.error : (r.error.message || JSON.stringify(r.error))).slice(0, 200);
+    return null;
+  }
+  return resultFailed(content) === 'tool_error' ? 'tool error' : null;
+}
+
+/** The tool errors of a run that no later call of the same tool recovered from ("name: error; ..."), or null. */
+export function unrecoveredToolError(runId, exclude = new Set()) {
+  const open = new Map();
+  for (const m of db.prepare("SELECT id, name, content FROM messages WHERE run_id = ? AND role = 'tool' ORDER BY id").all(runId)) {
+    if (exclude.has(m.id)) continue;
+    const err = toolErrorOf(m.content);
+    if (err) open.set(m.name || 'tool', err); else open.delete(m.name || 'tool');
+  }
+  return open.size ? [...open].map(([n, e]) => `${n}: ${e}`).join('; ') : null;
+}
+
 /**
  * Every step of a run happens with its card-ledger origin set explicitly (never inherited: a queued run may be started
  * from another run's completion, inside that other agent's context).
@@ -689,7 +761,8 @@ async function driveRun(runId, depth = 0) {
     }
   }
 
-  let narrationNudges = 0, loadNudged = false;
+  let narrationNudges = 0, loadNudged = false, skillFallback = null;
+  const selectedNames = new Set([...baseTools, ...DISCOVERY_TOOLS].map(t => t.name));
   for (let step = run.steps || 0; step < MAX_STEPS; step++) {
     // a run cancelled from outside (cancelRun, or a parent that gave up on its delegate) stops at its next step
     if (step > (run.steps || 0) && db.prepare('SELECT status FROM runs WHERE id = ?').get(runId)?.status !== 'running') return;
@@ -723,17 +796,33 @@ async function driveRun(runId, depth = 0) {
       } catch (_) {}
     }
 
-    const tools = offeredTools(baseTools, permitted, runId);
-    const sysContent = (await systemPrompt(agent, userId, typeof lastUser?.content === 'string' ? lastUser.content : '')) + emotionNote
+    const tools = offeredTools(baseTools, permitted, runId).filter(t => !skillFallback || t.name !== skillFallback.tool);
+    const tail = emotionNote
       + `\n\nTools: you may use any of the ${permitted.length} tools Chandra shares; ${tools.length} are attached to this step. If you need one that is not attached, call tools.search, then tools.load, then call it. Never describe a tool result you did not get from a real call.`;
-    const messages = [{ role: 'system', content: sysContent }, ...getHistory(run.thread_id)];
+    // fitted to the machines that can take it: a prompt larger than every reachable window is never sent to be cut
+    const fitArgs = { agent, userId, taskText: typeof lastUser?.content === 'string' ? lastUser.content : '', tail, tools, selected: selectedNames, model: runModel, runId, step };
+    let fit = ownedCall ? null : await fittedPrompt({ ...fitArgs, history: getHistory(run.thread_id) });
 
     // a crystallized skill's result is the answer: reply with it directly — a model copying a number can garble it
     // (measured: the right 7006652 from the tool came back as "70066512" in the model's wording)
     if (routedSkill && !ownedCall) {
       const toolMsg = db.prepare("SELECT content FROM messages WHERE run_id = ? AND role = 'tool' ORDER BY id DESC LIMIT 1").get(runId);
       const direct = toolMsg?.content ? skillReply(routedSkill, toolMsg.content) : null;
+      const failedSkill = routedSkill;
       routedSkill = null;
+      if (!direct) {
+        // The skill could not answer (since d79653b a result holding an integer past 2^53 is refused, ok:false): the model
+        // answers this run instead, on the normal path, without the skill. Its failed call is the route's business
+        // (settleRun), not this run's: the run is not marked unfinished for it.
+        const failed = db.prepare("SELECT id, content FROM messages WHERE run_id = ? AND role = 'tool' AND name = ? ORDER BY id DESC LIMIT 1").get(runId, failedSkill);
+        skillFallback = { tool: failedSkill, msgId: failed?.id ?? null };
+        const why = (() => { try { const j = JSON.parse(failed?.content || ''); return String(j?.result?.error || j?.evidence?.refused || 'no usable answer'); } catch { return 'no usable answer'; } })();
+        addMsg(run.thread_id, runId, { role: 'system', content: `[harness] Chandra's skill ${failedSkill} could not answer this (${why.slice(0, 200)}). Answer the request yourself; do not call ${failedSkill} again.` });
+        ledger.record('fleet.owned_skill_fallback', { agent: agent.id, runId, tool: failedSkill, why: why.slice(0, 200) }, 'fleet');
+        broadcastFn('fleet', { type: 'owned_skill_fallback', runId, agentId: agent.id, tool: failedSkill });
+        fitArgs.tools = tools.filter(t => t.name !== failedSkill);
+        fit = await fittedPrompt({ ...fitArgs, history: getHistory(run.thread_id) });
+      }
       if (direct) {
         addMsg(run.thread_id, runId, { role: 'assistant', content: direct });
         ledger.record('fleet.owned_skill_reply', { agent: agent.id, runId }, 'fleet');
@@ -744,7 +833,16 @@ async function driveRun(runId, depth = 0) {
     }
     let res;
     if (ownedCall) { res = ownedCall; ownedCall = null; } else try {
-      res = await chat(messages, tools, runModel, { runId, agentId: agent.id });
+      try { res = await chat(fit.messages, fit.tools, runModel, { runId, agentId: agent.id }); }
+      catch (e) {
+        // the pool found every reachable window smaller than the prompt (it may only now know this PC is down): fit the
+        // prompt again against what is reachable and try once more
+        if (!contextTooSmall(e)) throw e;
+        const again = await fittedPrompt({ ...fitArgs, history: getHistory(run.thread_id) });
+        if (again.afterTokens >= fit.afterTokens) throw e;
+        fit = again;
+        res = await chat(fit.messages, fit.tools, runModel, { runId, agentId: agent.id });
+      }
     } catch (e) {
       // An owned route already did the work: when no machine is free to word the reply, answer from the tool's own result
       // instead of failing the run (measured 2026-12-07: five routed runs died this way while fraymus-home was busy).
@@ -806,6 +904,17 @@ ${body.slice(0, 3000)}` });
           addMsg(run.thread_id, runId, { role: 'system', content: `[harness] You attached ${[...loaded].join(', ')} but called none of them, so the task is not done. Call the one that answers the request now with real arguments, or say plainly that none of them can.` });
           continue;
         }
+      }
+      // A reply written after a tool failed, with no later call of that tool working, did not do what was asked: it
+      // ends 'incomplete' (terminal, like a step-capped run) with the error noted, and success:false. Until 2026-12-07
+      // such runs were 'done' / success:true because the model wrote something afterwards.
+      const toolError = unrecoveredToolError(runId, skillFallback?.msgId != null ? new Set([skillFallback.msgId]) : new Set());
+      if (toolError) {
+        setRun(runId, { status: 'incomplete', error: `tool error not recovered: ${toolError}`.slice(0, 500) });
+        broadcastFn('fleet', { type: 'done', runId, status: 'incomplete', error: toolError, harness: { steps: envelope.steps.length, evidence: true } });
+        ledger.record('fleet.tool_error_unrecovered', { agent: agent.id, runId, step, error: toolError.slice(0, 300) }, 'fleet');
+        if (depth === 0) try { recordOutcome({ success: false, summary: `${agent.id} replied after a tool error it did not recover from: ${toolError.slice(0, 200)}` }); } catch (_) {}
+        return;
       }
       setRun(runId, { status: 'done' });
       broadcastFn('fleet', { type: 'done', runId, status: 'done', harness: { steps: envelope.steps.length, evidence: true } });
@@ -922,7 +1031,8 @@ ${body.slice(0, 3000)}` });
     if (!String(last?.content || '').trim()) {
       addMsg(run.thread_id, runId, { role: 'system', content: '[HARNESS] You have used all your steps. Write your answer now, in plain words, from what the tool results above show. Say plainly what you could not do. No more tool calls.' });
       try {
-        const fin = await chat([{ role: 'system', content: await systemPrompt(agent, userId, '') }, ...getHistory(run.thread_id)], [], runModel, { runId, agentId: agent.id });
+        const finFit = await fittedPrompt({ agent, userId, history: getHistory(run.thread_id), model: runModel, runId, step: MAX_STEPS });
+        const fin = await chat(finFit.messages, [], runModel, { runId, agentId: agent.id });
         if (String(fin.content || '').trim()) addMsg(run.thread_id, runId, { role: 'assistant', content: fin.content });
       } catch (e) { console.error(`[fleet] final answer for ${runId}:`, e.message); }
     }
@@ -1088,7 +1198,11 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
   }
 
   const lastMsg = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
-  if (status === 'incomplete') return `[${agentId} ran out of steps before finishing; what it found so far:]\n${lastMsg?.content || '(no answer written)'}`;
+  if (status === 'incomplete') {
+    const why = db.prepare('SELECT error FROM runs WHERE id = ?').get(runId)?.error || '';
+    const what = /^tool error not recovered/.test(why) ? `stopped after a tool failed (${why.replace(/^tool error not recovered: /, '').slice(0, 200)})` : 'ran out of steps before finishing';
+    return `[${agentId} ${what}; what it found so far:]\n${lastMsg?.content || '(no answer written)'}`;
+  }
   return lastMsg?.content || `[${agentId} finished without writing an answer]`;
 }
 

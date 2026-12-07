@@ -230,6 +230,9 @@ function strike(decisionId, routeKey, outcome) {
   }
 }
 
+/** A crystallized skill that refused for a capability limit (skill-forge: an integer past 2^53 is not exact), not a fault. */
+export const skillLimit = content => /"limit"\s*:\s*"unsafe_integer"/.test(String(content || '')) || /integer beyond 2\^53/.test(String(content || ''));
+
 /** Called when a run ends: settles a routed decision (ok or a strike) and learns from decisive runs. */
 export function settleRun(runId, { status, fanout = false } = {}) {
   try {
@@ -239,8 +242,11 @@ export function settleRun(runId, { status, fanout = false } = {}) {
       const failed = res == null ? null : resultFailed(res);
       // what counts against a route is what the route did: its tool call. A run that died afterwards (no machine free
       // to write the reply) is not the route's fault. A frame that found nothing is right about the words, short of data.
-      const outcome = res == null ? 'run_error' : failed === 'tool_error' ? 'tool_error' : failed === 'empty' ? (d.kind === 'exact' ? 'empty' : 'empty_value') : status !== 'done' ? 'reply_failed' : 'ok';
-      if (['ok', 'empty_value', 'reply_failed'].includes(outcome)) db.prepare('UPDATE route_decisions SET outcome = ?, settled_at = ? WHERE id = ?').run(outcome, now(), d.id);
+      // A skill that refused a result it could not give exactly (an integer past 2^53) hit a limit of what it can do; the
+      // model answered that run instead (runtime.js). Not a strike: two such questions would otherwise retire a route
+      // that is right for every smaller number (multiplication, 2026-12-07).
+      const outcome = res == null ? 'run_error' : (d.kind === 'skill' && failed && skillLimit(res)) ? 'skill_limit' : failed === 'tool_error' ? 'tool_error' : failed === 'empty' ? (d.kind === 'exact' ? 'empty' : 'empty_value') : status !== 'done' ? 'reply_failed' : 'ok';
+      if (['ok', 'empty_value', 'reply_failed', 'skill_limit'].includes(outcome)) db.prepare('UPDATE route_decisions SET outcome = ?, settled_at = ? WHERE id = ?').run(outcome, now(), d.id);
       else strike(d.id, d.route_key, outcome);
     }
     if (status === 'done') recordExample(runId, { fanout });
