@@ -163,6 +163,14 @@ export default function BrainGraph({ compact = false, initialQuery = '', onOpen 
     }
   }
 
+  // a failed read (the server restarting answers 503) is tried again by itself, so the panel heals without a click
+  useEffect(() => {
+    if (!error) return undefined;
+    const handle = setTimeout(() => { load(); }, 10_000);
+    return () => clearTimeout(handle);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [error]);
+
   // live: ids touched since the last look flash and glow
   useEffect(() => {
     let since = Date.now() - 60_000, stop = false;

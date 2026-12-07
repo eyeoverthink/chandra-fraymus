@@ -233,8 +233,14 @@ export default function App() {
 
   useKeyboardShortcuts({ onAction: handleShortcut });
 
+  // health: asked again every 10 s until a real answer comes (a restart answers 503 for a while), then every minute,
+  // so the header never stays on '0 features' after the server comes back
   useEffect(() => {
-    fetch('/api/health').then(r => r.json()).then(setHealth).catch(() => {});
+    let stop = false, handle = null;
+    const ask = () => fetch('/api/health').then(r => r.json()).then(h => { if (stop) return; setHealth(h); handle = setTimeout(ask, Array.isArray(h?.features) ? 60_000 : 10_000); })
+      .catch(() => { if (!stop) handle = setTimeout(ask, 10_000); });
+    ask();
+    return () => { stop = true; clearTimeout(handle); };
   }, []);
 
   const openDrawer = (panel, title) => setDrawer({ panel, title });
