@@ -231,6 +231,11 @@ export default function App() {
     }
   }, []);
 
+  // every view opens at its top: <main> is one scroll area shared by all views, so a view opened after scrolling
+  // another one appeared scrolled down — the home page then hid its tab row and looked like an older page (2026-12-06)
+  const mainRef = useRef(null);
+  useEffect(() => { if (mainRef.current) mainRef.current.scrollTop = 0; }, [view]);
+
   useKeyboardShortcuts({ onAction: handleShortcut });
 
   // health: asked again every 10 s until a real answer comes (a restart answers 503 for a while), then every minute,
@@ -313,7 +318,7 @@ export default function App() {
 
       <ActivityPulseStrip wsEvent={wsEvent} />
 
-      <main style={{ flex: 1, overflow: 'auto', background: '#0a0a0f', position: 'relative' }}>
+      <main ref={mainRef} style={{ flex: 1, overflow: 'auto', background: '#0a0a0f', position: 'relative' }}>
         {view === 'fraymus' && (
           <ErrorBoundary label="F.R.A.Y.M.U.S.">
             <FraymusApp wsStatus={wsStatus} />
