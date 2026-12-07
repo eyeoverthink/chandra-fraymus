@@ -287,6 +287,8 @@ export function buildFraymusOsMcpConfig({
       'tape_list_devices',
       'ascii_list_library',
       'ascii_verify_chain',
+      'ascii_plan_multicam',
+      'ascii_compile_sfx_cues',
       'rea_inspect_artifact',
       'rea_audit_exposure',
       'proof_verify_ledger',
@@ -294,6 +296,10 @@ export function buildFraymusOsMcpConfig({
       'mender_inspect_scene',
       'block_proxy_lint_scene',
       'block_proxy_compile_prompt',
+      'filmmaking_camera_vault',
+      'filmmaking_style_block',
+      'filmmaking_asset_sheet',
+      'filmmaking_seedance_compile',
     ],
   };
 }

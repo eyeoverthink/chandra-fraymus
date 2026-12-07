@@ -55,7 +55,7 @@ test('MCP server schema builder and validator enforce real inputSchemas', () => 
   assert.doesNotMatch(src, /inputSchema:\s*\{\s*type:\s*'object',\s*properties:\s*\{\}\s*\}/);
 });
 
-test('Stdio MCP Client mounts live fraymus-unified-os hub, lists 25 tools with schemas, and executes tools end-to-end', async () => {
+test('Stdio MCP Client mounts live fraymus-unified-os hub, lists 31 tools with schemas, and executes filmmaking + band tools end-to-end', async () => {
   const siblingFraymus = resolve(CHANDRA_ROOT, '..', 'fraymus-os');
   if (!existsSync(join(siblingFraymus, 'gateway', 'mcp-hub.mjs'))) {
     // Skip gracefully if sibling fraymus-os checkout is not present on CI
@@ -75,14 +75,14 @@ test('Stdio MCP Client mounts live fraymus-unified-os hub, lists 25 tools with s
     const res = await importServers(cfg);
     assert.equal(res.length, 1);
     assert.equal(res[0].status, 'connected', `expected connected, got: ${JSON.stringify(res[0])}`);
-    assert.equal(res[0].tools, 25, 'expected all 25 fraymus-os MCP tools');
+    assert.equal(res[0].tools, 31, 'expected all 31 fraymus-os MCP tools');
 
     const servers = mcpServers();
     const entry = servers.find(s => s.name === 'fraymus-os');
     assert.equal(entry?.transport, 'stdio');
 
     const tools = getImportedTools().filter(t => t._mcpServer === 'fraymus-os');
-    assert.equal(tools.length, 25);
+    assert.equal(tools.length, 31);
 
     // 1. Call safe read-only tool: band_meet_members
     const rosterTool = tools.find(t => t._mcpTool === 'band_meet_members');
@@ -110,6 +110,24 @@ test('Stdio MCP Client mounts live fraymus-unified-os hub, lists 25 tools with s
     const lint = JSON.parse(lintRaw);
     assert.equal(lint.passed, false, '5-rule linter must flag 2 camera moves');
     assert.ok(lint.errors.some(e => e.rule === 'SINGLE_CAMERA_MOVE'));
+
+    // 2b. Call 46-move Camera Vault + Style-Block Leakage Linter + SFX Cue Sheet over stdio MCP
+    const vaultTool = tools.find(t => t._mcpTool === 'filmmaking_camera_vault');
+    assert.equal(vaultTool?.risk, 'safe');
+    const vault = JSON.parse(await vaultTool.execute({ args: {} }));
+    assert.equal(vault.total, 46);
+
+    const styleTool = tools.find(t => t._mcpTool === 'filmmaking_style_block');
+    assert.equal(styleTool?.risk, 'safe');
+    const styleRes = JSON.parse(await styleTool.execute({ args: { preset_id: 'golden_hour_anamorphic', camera_move_id: 'crane_up' } }));
+    assert.equal(styleRes.ok, true);
+    assert.equal(styleRes.lint.passed, true);
+
+    const sfxTool = tools.find(t => t._mcpTool === 'ascii_compile_sfx_cues');
+    assert.equal(sfxTool?.risk, 'safe');
+    const sfxRes = JSON.parse(await sfxTool.execute({ args: {} }));
+    assert.equal(sfxRes.ok, true);
+    assert.match(sfxRes.prompt, /SYNCHRONIZED CUE SEQUENCE/);
 
     // 3. Clean disconnect
     const removed = await removeServer('fraymus-os');
