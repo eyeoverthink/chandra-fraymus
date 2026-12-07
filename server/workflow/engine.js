@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DATA_DIR } from '../config.js';
+import { configuredCodeExecutor } from '../sandbox/config.js';
 import {
   imageResize, imageCrop, imageConvert, imageEffects,
   imageWatermark, imageThumbnail, imageUpscale as sharpUpscale,
@@ -72,6 +73,49 @@ export function topoSort(nodes, edges) {
   }
   if (out.length !== nodes.length) throw new Error('Workflow graph has a cycle');
   return out;
+}
+
+// Seam for the server-owned executor of workflow code nodes (runtime and tests). undefined = build one from
+// server/sandbox/config.js on each run, so finishing operator sandbox setup takes effect without a restart.
+let workflowCodeExecutor;
+export function setWorkflowCodeExecutor(executor) { workflowCodeExecutor = executor; }
+
+const NOT_CONFIGURED = new Set(['sandbox_config_missing', 'sandbox_config_invalid', 'sandbox_host_not_authorized', 'sandbox_mode_invalid', 'sandbox_not_configured']);
+export async function runWorkflowCode({ language, code, timeoutMs }, opts = {}) {
+  const unavailable = (reasonCode, reason) => {
+    const what = NOT_CONFIGURED.has(reasonCode) ? 'sandbox not configured' : 'sandbox unavailable';
+    const msg = `code execution unavailable: ${what}${reason ? ` (${String(reason).slice(0, 300)})` : ''}`;
+    return { text: msg, error: msg, fields: { sandbox: { available: false, reasonCode: reasonCode || 'sandbox_unavailable' } } };
+  };
+  let executor = opts.codeExecutor !== undefined ? opts.codeExecutor : workflowCodeExecutor;
+  if (executor === undefined) {
+    try { executor = configuredCodeExecutor(); } catch (e) { return unavailable('sandbox_config_invalid', e.message); }
+  }
+  // configuredCodeExecutor() returns undefined for operator-authorized host mode; workflows never run code on the host.
+  if (!executor || executor.kind !== 'docker' || typeof executor.run !== 'function' || typeof executor.health !== 'function') {
+    return unavailable('sandbox_not_configured', 'workflow code nodes require the Docker sandbox; host execution is never used');
+  }
+  let health;
+  try { health = await executor.health(); } catch (e) { return unavailable('sandbox_unavailable', e.message); }
+  if (!health?.available) return unavailable(health?.reasonCode || 'sandbox_unavailable', health?.reason);
+  const t = Number.isInteger(timeoutMs) ? Math.min(Math.max(timeoutMs, 1), 15_000) : 10_000;
+  let receipt;
+  try { receipt = await executor.run({ language, code, timeoutMs: t }); }
+  catch (e) {
+    if (e?.code === 'sandbox_unavailable') return unavailable('sandbox_unavailable', e.message);
+    const msg = `Code error: ${String(e?.message || e).slice(0, 500)}`;
+    return { text: msg, error: msg, fields: { sandbox: { available: true, failed: true, code: e?.code || 'sandbox_failed' } } };
+  }
+  if (!receipt || receipt.sandboxed !== true || receipt.engine !== 'docker' || receipt.network !== false || receipt.hostMounts !== false
+    || typeof receipt.stdout !== 'string' || typeof receipt.stderr !== 'string') {
+    const msg = 'Code error: sandbox did not return a verified isolated execution receipt';
+    return { text: msg, error: msg, fields: {} };
+  }
+  const fields = { sandboxed: true, stderr: receipt.stderr,
+    sandbox: { engine: 'docker', isolation: receipt.isolation, network: false, hostMounts: false, exitCode: receipt.exitCode ?? null, termination: receipt.termination || 'exit' } };
+  if (receipt.ok) return { text: receipt.stdout.trim() || 'Code executed (no output)', fields };
+  const msg = `Code error: ${(receipt.stderr.trim() || `exit code ${receipt.exitCode}`).slice(0, 2000)}`;
+  return { text: receipt.stdout.trim() ? `${receipt.stdout.trim()}\n${msg}` : msg, error: msg, fields };
 }
 
 async function callOllama(prompt, systemPrompt) {
@@ -476,25 +520,24 @@ export async function runPipeline(nodes, edges, opts = {}) {
         r.text = `[FRAYMUS tool "${toolName}" executed with args: ${JSON.stringify(node.data?.args || {})}]`;
         texts[id] = r.text;
       } else if (k === 'code') {
-        const code = node.data?.code || upstreamText || '';
+        // Only code authored in the workflow itself runs. Upstream text (prompts, model output, web pages) is data
+        // and is never executed. JavaScript runs only in the configured Docker sandbox; there is no host fallback.
+        const code = typeof node.data?.code === 'string' ? node.data.code : '';
         const language = node.data?.language || 'javascript';
-        if (language === 'javascript' && code) {
-          try {
-            const { runInNewContext } = await import('node:vm');
-            const sandbox = { console: { log: (...a) => { output.push(a.map(String).join(' ')); } }, result: null };
-            const output = [];
-            const script = `(async () => { ${code} })().then(r => { result = r; })`;
-            await runInNewContext(script, sandbox, { timeout: 10_000 });
-            r.text = output.join('\n') || (sandbox.result != null ? String(sandbox.result) : 'Code executed (no output)');
-          } catch (e) {
-            r.text = `Code error: ${e.message}`;
-          }
+        if (!code.trim()) {
+          r.text = 'code: no code authored in this node (upstream text is never executed)';
+        } else if (language === 'javascript') {
+          const out = await runWorkflowCode({ language, code, timeoutMs: node.data?.timeoutMs }, opts);
+          Object.assign(r, out.fields);
+          r.text = out.text;
+          if (out.error) { texts[id] = r.text; throw new Error(out.error); }
         } else {
           const out = await callOllama(
             `Execute this ${language} code mentally and return the output:\n\`\`\`${language}\n${code}\n\`\`\``,
             'You simulate code execution. Return only the expected output, no explanation.'
           );
-          r.text = out.text;
+          r.simulated = true;
+          r.text = `[simulated by a language model; not executed]\n${out.text}`;
         }
         texts[id] = r.text;
       } else if (k === 'web_search') {
