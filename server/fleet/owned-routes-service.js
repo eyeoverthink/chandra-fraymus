@@ -66,7 +66,8 @@ export function resultFailed(content) {
 export function skillReply(toolName, content) {
   if (resultFailed(content)) return null;
   const r = parse(content, null);
-  const v = r && typeof r === 'object' && 'result' in r ? r.result : r;
+  let v = r && typeof r === 'object' && 'result' in r ? r.result : r;
+  if (v && typeof v === 'object' && v.output && typeof v.output === 'object') v = v.output; // invokeSkill: {skill, output, ms}
   const answer = v && typeof v === 'object' && 'result' in v ? v.result : v;
   if (answer == null || (typeof answer === 'object' && !Array.isArray(answer))) return null;
   return `${Array.isArray(answer) ? answer.join(', ') : answer}
