@@ -60,6 +60,10 @@ export function validateLeaderAnswer(answer, { agents, templates = listTemplates
   if (!tpl) {
     tpl = templates.find(t => t.kinds.includes(piece.kind)) || templates[0];
     fixes.push(`template ${answer.template} does not exist; used ${tpl.id} for ${piece.kind} work`);
+  } else if (!tpl.kinds.includes(piece.kind)) {
+    // a line-up is for the kinds of work its template names (live 2026-12-06: dream work went to the studio band)
+    const fit = templates.find(t => t.kinds.includes(piece.kind));
+    if (fit) { fixes.push(`template ${tpl.id} does not play ${piece.kind} work; used ${fit.id}`); tpl = fit; }
   }
   const known = new Map(agents.map(a => [a.id, a]));
   const members = [], used = new Set();

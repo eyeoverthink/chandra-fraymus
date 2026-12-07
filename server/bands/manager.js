@@ -164,8 +164,17 @@ async function tickOnce(injected) {
     const rest = await pickMembers({ ...tpl, instruments: tpl.instruments.filter(i => !have.has(i)) }, { agents: candidates, score: d.score, retired: d.retired, full, exclude: plan.members.map(m => m.agentId) });
     const members = [...plan.members, ...rest.members.map(m => ({ agentId: m.agentId, instrument: m.instrument }))];
     if (rest.missing.length) return result({ skipped: 'no_players', missing: rest.missing, fixes });
-    band = createBand({ name: plan.name, templateId: tpl.id, formedBy: usedFallback ? 'manager' : 'bandleader', members });
-    formed = band.id;
+    // the same line-up already playing together is that band, never a duplicate (live 2026-12-06: two identical
+    // "Dream Translator Band"s, which also used up their members' three band slots)
+    const key = ms => ms.map(m => `${m.agentId || m.agent_id}:${m.instrument}`).sort().join('|');
+    const same = listBands().find(b => b.status !== 'broken_up' && b.template_id === tpl.id && key(b.members) === key(members));
+    if (same) {
+      if (same.status === 'ready' || (same.status === 'resting' && (same.rest_until || 0) <= now())) { band = same; fixes.push(`the same line-up already plays as ${same.name}; it gets the gig`); }
+      else return result({ skipped: 'same_band_busy', band: same.id, fixes });
+    } else {
+      band = createBand({ name: plan.name, templateId: tpl.id, formedBy: usedFallback ? 'manager' : 'bandleader', members });
+      formed = band.id;
+    }
   }
   const piece = plan.work;
   const gig = createGig({ bandId: band.id, workKind: piece.kind, workId: piece.kind === 'dream' ? piece.ids.join(',') : piece.id, objective: piece.objective });

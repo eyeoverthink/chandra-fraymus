@@ -72,3 +72,21 @@ test('waiting work lists goals and a batch of dreams', () => {
   assert.ok(w.some(x => x.kind === 'goal' && x.id === 'g1'));
   const d = w.find(x => x.kind === 'dream'); assert.deepEqual(d.ids, ['dream:5']);
 });
+
+test('the bandleader naming the same line-up as a ready band gets that band, not a duplicate (live, 2026-12-06)', async () => {
+  const b = createBand({ name: 'Patch Kit', templateId: 'fix-it-duo', formedBy: 'bandleader', members: [{ agentId: 'coder', instrument: 'builder' }, { agentId: 'tester', instrument: 'checker' }] });
+  const chat = async () => JSON.stringify({ workId: 'g1', template: 'fix-it-duo', name: 'Patch Kit', members: [{ agentId: 'coder', instrument: 'builder' }, { agentId: 'tester', instrument: 'checker' }] });
+  const before = listBands().length;
+  const r = await managerTick(base({ chat }));
+  assert.equal(r.band, b.id); assert.equal(r.formed, null); assert.equal(listBands().length, before);
+});
+
+test('a template that does not fit the work is replaced by one that does: dream work never goes to the studio band', async () => {
+  const { validateLeaderAnswer } = await import('../server/bands/recruit.js');
+  const { listTemplates } = await import('../server/bands/store.js');
+  const work = [{ id: 'dreams-1', kind: 'dream', objective: 'translate waiting dreams', ids: ['dream:1'] }];
+  const v = validateLeaderAnswer({ workId: 'dreams-1', template: 'studio-band', members: [] }, { agents, templates: listTemplates(), work, retired: () => false, full: () => false });
+  assert.ok(v.ok); assert.notEqual(v.plan.templateId, 'studio-band');
+  assert.ok(listTemplates().find(t => t.id === v.plan.templateId).kinds.includes('dream'));
+  assert.match(v.fixes.join(' '), /does not play dream work/);
+});
