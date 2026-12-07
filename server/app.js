@@ -23,7 +23,7 @@ import { modelForAgent, replyWithModel, setBrainMemoryBridge } from './brain.js'
 import { ingestFleetSnapshot } from './fleet.js';
 import { migrateWorkspaces } from './db-migrate.js';
 import { join } from 'node:path';
-import { initFleet, setFleetTools, addFleetTools, startRun, callToolDirect } from './fleet/runtime.js';
+import { initFleet, setFleetTools, addFleetTools, removeFleetTools, startRun, callToolDirect } from './fleet/runtime.js';
 import { createHermesTools } from './hermes/free-tools.js';
 import { createAttachmentStore, createAttachmentTools } from './fraymus-os/attachments.js';
 import { storeMemory as storeAgentMemory } from './fleet/agent-memory.js';
@@ -57,9 +57,8 @@ import { startReaTools, stopReaTools, installReaRoutes } from './rea/rea-tools.j
 import { installYangYinRoutes } from './routes-yang-yin.js';
 import { createDreamBridgeTools } from './intelligence/dream-bridge.js';
 import { createBandTools } from './bands/tools.js';
-import { initMcp, mcpServers, importServers, removeServer } from './mcp/client.js';
+import { initMcp, mcpServers, importServers, removeServer, wireMcpToFleet } from './mcp/client.js';
 import { initScheduler, startScheduler, stopScheduler, listAutomations, saveAutomation, deleteAutomation, runAutomation, automationRuns } from './automations/scheduler.js';
-import { DATA_DIR } from './config.js';
 import { handleExtensionWs } from './browser/extension-bridge.js';
 import { getObsBridge } from './streaming/overlay.js';
 import { closeBrowser } from './browser/service.js';
@@ -442,7 +441,9 @@ listenThenInitialize(server,{host:HOST,port:PORT,initialize:async()=>{
   // fleet.max_tools_per_run schemas (fleet/tool-select.js) — the registry is not the prompt.
   try { const all = process.env.FLEET_ALL_TOOLS !== '0'; addFleetTools(all ? (runtime.fleetLoopTools || []) : (runtime.fleetTools || []).filter(t => t.group === 'skill' && t.forAllAgents)); addFleetTools(createHermesTools()); addFleetTools(createMakeTools()); addFleetTools(createMakeChainTools()); addFleetTools(createWorldTools()); addFleetTools(createTakeFilmTools()); addFleetTools(createCitationTools()); addFleetTools(createSkillMakeTools()); addFleetTools(createGameTools()); addFleetTools(createMusicTools()); addFleetTools(createEpisodeTools()); addFleetTools(createCardLedgerTools());addFleetTools(createFraynixContinuityTools()); addFleetTools(createVideoStudioTools()); addFleetTools(createNomadLibraryTools()); addFleetTools(createKolibriTools()); addFleetTools(createMapTools()); addFleetTools(createWeatherTools()); addFleetTools(createTrafficTools()); addFleetTools(createReceiptTools()); addFleetTools(createSiteDeployTools()); try { startNomadBridge(); } catch (e) { console.error(`NOMAD bridge: ${e.message}`); } if (!process.env.NODE_TEST_CONTEXT && process.env.CHANDRA_NO_LOOPS !== '1') { try { const s = startLibrarySync(); console.log(`Chandra Library sync: ${s.on ? 'on' : `off (${s.why})`}`); } catch (e) { console.error(`Chandra Library sync: ${e.message}`); } } addFleetTools(createLooksTools()); addFleetTools(createFigureTools()); addFleetTools(createEmailTools()); addFleetTools(createSocialTools()); addFleetTools(createCastTools()); addFleetTools(createWorldObservationTools()); addFleetTools(createChannelReportTools()); addFleetTools(createSeriesTools()); addFleetTools(createAttachmentTools(createAttachmentStore({ db }), { storeMemory: storeAgentMemory })); addFleetTools(createDreamBridgeTools()); addFleetTools(createBandTools()); addFleetTools([createChandraTransformerTool()]); addFleetTools(createRoutesTools()); const n = addFleetTools(createFactTools()); console.log(`fleet: ${n} tool(s) in the run-loop registry after static skill tools`); startReaTools({ addFleetTools }).then(r => console.log(`REA: ${r.state}${r.tools ? ` — ${r.tools} tools (${r.askFirst} ask first)` : ''}${r.error ? ` (${r.error})` : ''}`)); } catch(e) { console.error(`Fleet static skill tools: ${e.message}`); }
   if (runtime.memoryBridge) setBrainMemoryBridge(runtime.memoryBridge);
-  try { await initMcp(join(DATA_DIR, 'mcp-servers.json')); } catch(e) { console.error(`MCP client deferred: ${e.message}`); }
+  // MCP tools reach the fleet registry (with their approval labels) on connect, import and removal; the config is
+  // config/mcp-servers.json (MCP_SERVERS_FILE) plus data/mcp-servers.json (imported), each server started once
+  try { wireMcpToFleet({ addFleetTools, removeFleetTools }); await initMcp(); } catch(e) { console.error(`MCP client deferred: ${e.message}`); }
   try {
     initScheduler({ runAgent: (uid, aid, msg) => startRun(uid, aid, msg), runTool: (uid, tool, args) => callToolDirect(uid, tool, args), broadcast, memoryBridge: runtime.memoryBridge });
     startScheduler();
