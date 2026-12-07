@@ -13,6 +13,7 @@
 // Values are replaced by reversible placeholders (⟦NAME_1⟧ …); one session per run keeps them stable across steps.
 // The model's reply is unsealed before it reaches tools or people. Nothing here logs a value.
 import { detect, SealSession, MEMBRANE_NOTE } from '@eyeoverthink/sva-gate/membrane';
+import { ALL_MEDS, CONDITIONS } from './med-terms.js';
 
 /** Common diagnoses and medications. Extend with extendClinicalTerms() or a manifest's `phi_terms:` list. */
 const CLINICAL_TERMS = new Set([
@@ -36,6 +37,9 @@ const CLINICAL_TERMS = new Set([
   'adderall', 'methylphenidate', 'ritalin', 'zolpidem', 'amoxicillin', 'azithromycin', 'doxycycline', 'ciprofloxacin', 'penicillin',
   'prep', 'truvada', 'antiretroviral', 'chemotherapy', 'radiation therapy', 'birth control', 'contraceptive', 'viagra', 'sildenafil',
 ]);
+// the ~300 most used medicines (generic, brand, Spanish) and common conditions (EN/ES), round-3 audit 2026-12-07:
+// hydroxychloroquine and other unlisted medicines reached the model
+for (const t of [...ALL_MEDS, ...CONDITIONS]) CLINICAL_TERMS.add(t);
 export function extendClinicalTerms(terms = []) {
   let added = 0;
   for (const t of terms) { const s = String(t || '').trim().toLowerCase(); if (s.length >= 3 && !CLINICAL_TERMS.has(s)) { CLINICAL_TERMS.add(s); added++; } }
@@ -46,14 +50,21 @@ export const clinicalTerms = () => [...CLINICAL_TERMS];
 const MONTHS = 'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?';
 const DATE_SRC = [
   String.raw`(?<!\d)(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])(?!\d)`,         // 1984-03-07, 2026-12-08T10:00
-  String.raw`(?<![\d.])(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|[12]\d|3[01])[-/.](?:19|20)?\d{2}(?![\d.])`, // 03/07/1984, 7.3.84
+  String.raw`(?<![\d.])(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|[12]\d|3[01])[-/.](?:19|20)?\d{2}(?!\d|\.\d)`, // 03/07/1984, 7.3.84
   String.raw`\b(?:${MONTHS})\.?\s+(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}\b`,      // March 7, 1984
   String.raw`\b(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\s+(?:of\s+)?(?:${MONTHS})\.?,?\s+(?:19|20)\d{2}\b`, // 7 March 1984
 ];
 const DATE_RE = () => new RegExp(DATE_SRC.join('|'), 'gi');
-const DOB_CTX = /\b(?:dob|d\.o\.b\.?|born(?:\s+on)?|birth\s*date|date\s+of\s+birth|birthday)\b[\s:#-]*$/i;
+const DOB_CTX = /(?:\b(?:dob|d\.o\.b\.?|born(?:\s+on)?|birth\s*date|date\s+of\s+birth|birthday|fecha\s+de\s+nacimiento|nacimiento)\b|naci(?:ó|o)?\s+el|nací\s+el|"(?:dob|birth_?date|date_?of_?birth|birthday)"\s*)[\s:#"-]*$/i;
 
 const EXTRA = [
+  // SSNs written with spaces or dots (the membrane wants dashes or a bare run); detection runs on NFKC-folded text
+  ['SSN', /(?<![\d])\d{3}[\s. ]+\d{2}[\s. ]+\d{4}(?!\d)/g],
+  // insurance / member / policy / group / subscriber ids with or without "id" (round-3: "Insurance ABC1234567")
+  ['MRN', /\b(?:insurance|insurer|member|policy|group|subscriber|medicaid|medicare|seguro|póliza|poliza|afiliado|carnet)\b(?:\s+(?:id|number|no\.?|#|card|número|numero|n[úu]m\.?))?\s*(?:is\s+|es\s+|:|#|-)?\s*([A-Z0-9][A-Z0-9-]{4,19})\b/gi, 1],
+  // a Medicare MBI (1EG4-TE5-MK73) and a bare letters+digits member id (ABC1234567, XJH123456789)
+  ['MRN', /\b\d[A-Z][A-Z0-9]\d-?[A-Z][A-Z0-9]\d-?[A-Z]{2}\d{2}\b/g],
+  ['MRN', /\b[A-Z]{1,4}\d{6,12}\b/g],
   // medical record / member / chart / insurance numbers, keyword included
   ['MRN', /\b(?:MRN|medical\s+record(?:\s+(?:number|no\.?|#))?|record\s+(?:number|no\.?|#)|chart\s*(?:number|no\.?|#)|member\s*(?:id|number|no\.?|#)|insurance\s*(?:id|number|no\.?|#)|policy\s*(?:id|number|no\.?|#)|patient\s*(?:id|number|no\.?|#))\s*[:#]?\s*[A-Z]{0,3}\d[\d-]{3,}\b/gi],
   // a bare 10–11 digit phone number (not a 13-digit millisecond timestamp)
@@ -65,6 +76,67 @@ const EXTRA = [
 // (the lead-in is matched in either case, the name only when capitalised, so no `i` flag)
 const INTRO = /\b(?:[Mm]y\s+[Nn]ame\s+[Ii]s|[Ii]\s*['’]?\s*[Mm]|[Ii]\s+[Aa]m|[Tt]his\s+[Ii]s|[Nn]ame\s*:|[Pp]atient\s*:|[Pp]atient\s+[Nn]ame\s*:?)\s+((?:[A-Z][a-z'’-]+|[A-Z]\.?)(?:\s+(?:[A-Z][a-z'’-]+|[A-Z]\.?)){0,3})/g;
 const NOT_NAME = new Set(['Sorry', 'Not', 'Just', 'Here', 'Calling', 'Looking', 'Trying', 'Writing', 'Having', 'Feeling', 'Still', 'So', 'Very', 'Also', 'The', 'A', 'An', 'In', 'On', 'At', 'Back', 'Fine', 'Good', 'Ok', 'Okay', 'Ready', 'Able', 'Going', 'Interested', 'New', 'Hi', 'Hello']);
+
+// Words that are not (part of) a person's name, English and Spanish, lower case. Used to find where a name ends when it
+// is written in lower case ("this is maria elena gonzalez, born ...") or after a relative ("my wife Aiko also ..."),
+// and to keep capitalised pairs that are not names ("Follow Up", "Main Street") out of the seal.
+const COMMON = new Set(`a about above after again against all almost also am an and any appointment are as at available away back bad be because been before being
+below best better between book booked booking both but by call calling came can cannot care check clinic come coming could day days did do does doing done down
+during each early either else even every few fine first follow for from full get getting give go going good got had has have having he her here hers him his home
+how i if in into is it its just know last late later like little long look looking made make many may maybe me might mine more morning most much must my need needs
+never new next night no none nor not now of off often ok okay old on once one only or other our out over own please really right same see she should sick since
+so some soon still such sure take than thank thanks that the their them then there these they thing think this those though through time to today tomorrow too
+up us very visit want wants was way we week well were what when where which while who why will with without would yes yesterday yet you your
+calling writing trying hoping feeling having getting asking checking wondering needing hurting sorry hi hello hey dear also patient doctor nurse office
+monday tuesday wednesday thursday friday saturday sunday january february march april june july august september october november december
+mr mrs ms miss dr doctor sir madam team staff front desk reception hospital center centre medical health care insurance plan street st avenue ave road rd lane ln drive dr
+boulevard blvd court ct way place pl suite apt unit north south east west new york city county state united states blue cross shield aetna cigna humana kaiser
+free held hold open closed busy room follow-up followup consult refill prescription pharmacy lab results test tests scan x-ray mri ct visit visits slot slots
+he she it is was are be has had also and or but with without about not sure here there yes no ok fine good great sick ill well tired urgent emergency
+el la los las un una unos unas y o pero con sin de del al en por para que qué como cómo cuando cuándo donde dónde quien quién soy es son está estoy estás tengo tiene
+hola buenos buenas días dias tardes noches gracias favor quiero quisiera necesito puedo puede mi mis su sus tu tus yo él ella usted nosotros también tambien muy más mas
+cita citas hoy mañana manana ayer semana lunes martes miércoles jueves viernes sábado domingo enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre
+llamo llama llamando escribo escribiendo paciente doctor doctora médico medico enfermera clínica clinica seguro receta farmacia`.split(/\s+/).filter(Boolean));
+// common words that are also given names: accepted as a name where the context says it is one
+const NAME_LIKE_COMMON = new Set('april june may august summer autumn dawn grace faith hope joy mercy rose rosa will bill mark pat sue rob jack frank lily daisy ruby pearl sky river angel dolores luz paz rocio sol'.split(' '));
+const isNameWord = w => { const x = String(w || '').toLowerCase().replace(/[.,;:!?'’]+$/, ''); return x.length >= 2 && /^[\p{L}][\p{L}'’-]*$/u.test(x) && !COMMON.has(x) && !CLINICAL_TERMS.has(x); };
+
+// "this is maria elena gonzalez", "me llamo ana ruiz", "my name is bob" — lower case or not. Two or more name words, or
+// one after an explicit "my name is" / "me llamo" / "mi nombre es".
+const INTRO_ANY = /(?<![\p{L}])(my\s+name\s+is|my\s+name['’]s|i\s*['’]?\s*m|i\s+am|this\s+is|it['’]?s|me\s+llamo|mi\s+nombre\s+es|soy|habla|le\s+habla)\s+((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,3})/giu;
+// "my wife Aiko", "my son john", "mi hija Sofía" — a relative's name after the relation word
+const RELATION = 'wife|husband|spouse|partner|son|daughter|child|kid|baby|mother|mom|mum|mama|father|dad|papa|brother|sister|grandmother|grandma|grandfather|grandpa|grandson|granddaughter|aunt|uncle|cousin|niece|nephew|fiancée?|girlfriend|boyfriend|stepson|stepdaughter|stepmom|stepdad|caregiver|esposa|esposo|marido|mujer|pareja|hijo|hija|bebé|madre|mamá|padre|papá|hermano|hermana|abuela|abuelo|nieto|nieta|tía|tío|tia|tio|primo|prima|sobrino|sobrina|novia|novio';
+const RELATIVE = new RegExp(String.raw`(?<![\p{L}])(?:my|our|mi|mis|nuestr[oa])\s+(?:${RELATION})(?:\s*,\s*|\s+)(?:(?:is\s+)?(?:named|called)\s+|se\s+llama\s+|llamad[oa]\s+)?((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,2})`, 'giu');
+// two or three capitalised words in a row ("Priya Raman", "Mary J. Blige") — in tool results and people's messages
+const CAP_RUN = /(?<![\p{L}\p{N}])(\p{Lu}\p{Ll}*(?:['’-]\p{Lu}?\p{Ll}+)*(?:\s+(?:\p{Lu}\.|\p{Lu}\p{Ll}*(?:['’-]\p{Lu}?\p{Ll}+)*)){1,2})(?![\p{L}\p{N}])/gu;
+// structured records: the value of a name-like key in a tool result ("customer": "Dana Whitfield")
+const NAME_KEY = /"((?:first|last|full|given|family|middle|display|contact|patient|customer|client|member|guest|caller|requester|holder|subscriber|attendee|owner|recipient|sender|from|organizer|provider)?_?name|patient|customer|client|contact|attendee|attendees|guest|caller|requester|holder|subscriber|member|organizer|recipient|nombre|paciente|cliente)"\s*:\s*"([^"\\]{2,80})"/gi;
+
+// structured records: ids and birth dates under their keys ("mrn": "3047860", "dob": "06/03/1975")
+const ID_KEY = /"((?:mrn|medical_?record(?:_?(?:number|no|id))?|chart_?(?:number|no|id)|member_?(?:id|number|no)|insurance_?(?:id|number|no)|policy_?(?:id|number|no)|subscriber_?(?:id|number)|patient_?(?:id|number)|ssn|social_?security(?:_?number)?|medicare_?(?:id|number)|medicaid_?(?:id|number)|mbi|nhs_?(?:number|no))|(dob|birth_?date|date_?of_?birth|birthday))"\s*:\s*"?([^",}\\]{4,40})/gi;
+/** `s` with each character folded by NFKC where that keeps it one character (full-width digits, odd spaces), so spans
+ *  found on the folded text line up with the original. */
+function foldNfkc(s) {
+  let out = '';
+  for (const ch of s) { const f = ch.normalize('NFKC'); out += (f.length === ch.length ? f : ch); }
+  return out.replace(/[\u00a0\u2000-\u200b\u202f\u205f\u3000]/g, ' ');
+}
+/** The name words at the start of `words` (stop at the first word that is not a name). */
+// a capitalised word right after an introduction or a relation word is a name even when it is also a common word
+// ("my daughter June", "this is Will Park"), unless it is a function word
+const FUNCTION_WORDS = new Set('a an the and or but so is was are be been has have had am i me my we our you your he she it they them his her their this that these those also too not no yes just only very here there then now please thanks thank to of in on at for with from by about as if el la los las y o pero es son mi su de del en con por para que also'.split(' '));
+const leadingNames = text => { const ws = String(text || '').split(/\s+/); const out = []; for (const w of ws) { const clean = w.replace(/[.,;:!?)]+$/, ''); const capOk = /^\p{Lu}[\p{Ll}'’-]+$/u.test(clean) && !FUNCTION_WORDS.has(clean.toLowerCase()) && !CLINICAL_TERMS.has(clean.toLowerCase()); if (!isNameWord(clean) && !capOk && !NAME_LIKE_COMMON.has(clean.toLowerCase())) break; out.push(clean); if (clean !== w) break; } return out; };
+
+let clinicalRe = null, clinicalReSize = 0;
+function clinicalSpans(text, extra = []) {
+  if (!clinicalRe || clinicalReSize !== CLINICAL_TERMS.size) {
+    clinicalRe = new RegExp(`(?<![\\p{L}\\p{N}])(?:${[...CLINICAL_TERMS].sort((a, b) => b.length - a.length).map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![\\p{L}\\p{N}])`, 'giu');
+    clinicalReSize = CLINICAL_TERMS.size;
+  }
+  const out = [];
+  for (const m of text.matchAll(clinicalRe)) out.push({ start: m.index, end: m.index + m[0].length, type: 'CLINICAL', value: m[0] });
+  return extra.length ? [...out, ...termSpans(text, extra, 'CLINICAL')] : out;
+}
 
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** A literal value as a whole word: a value that starts / ends with a digit only needs no digit beside it there
@@ -104,10 +176,60 @@ export function subjectTerms(subject) {
  * @param mode   'pii' | 'phi' — phi adds every full date and the clinical term list
  * @param terms  extra literal values to seal as NAME (the run's subject)
  */
-export function detectPhi(text, { mode = 'pii', terms = [], clinical = [] } = {}) {
-  const s = String(text ?? '');
-  const spans = detect(s).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp);
-  for (const [type, re] of EXTRA) { re.lastIndex = 0; for (const m of s.matchAll(re)) spans.push({ start: m.index, end: m.index + m[0].length, type, value: m[0] }); }
+export function detectPhi(text, { mode = 'pii', terms = [], clinical = [], names = true } = {}) {
+  const orig = String(text ?? '');
+  // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
+  const s = foldNfkc(orig);
+  const spans = (s === orig ? detect(s) : detect(s).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }))).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp);
+  for (const [type, re, group] of EXTRA) {
+    re.lastIndex = 0;
+    for (const m of s.matchAll(re)) {
+      if (group) {
+        const v = m[group];
+        if (!v || !/\d/.test(v) || !/[A-Za-z]|\d{5,}/.test(v)) continue;
+        const start = m.index + m[0].lastIndexOf(v);
+        spans.push({ start, end: start + v.length, type, value: v });
+      } else spans.push({ start: m.index, end: m.index + m[0].length, type, value: m[0] });
+    }
+  }
+  // names written in any case after an introduction or a relation word
+  for (const m of s.matchAll(INTRO_ANY)) {
+    const lead = m[1].toLowerCase();
+    const explicit = /name|llamo|nombre/.test(lead);
+    const words = leadingNames(m[2]);
+    const capitalised = words.length && words.every(w => /^\p{Lu}/u.test(w));
+    if (!words.length || (words.length < 2 && !explicit && !(capitalised && /^(?:soy|habla|le habla)$/.test(lead)))) continue;
+    const value = words.join(' ');
+    const start = m.index + m[0].length - m[2].length + m[2].indexOf(words[0]);
+    if (s.slice(start, start + value.length) === value) spans.push({ start, end: start + value.length, type: 'NAME', value });
+  }
+  for (const m of s.matchAll(RELATIVE)) {
+    const words = leadingNames(m[1]);
+    if (!words.length) continue;
+    const value = words.join(' ');
+    const start = m.index + m[0].length - m[1].length + m[1].indexOf(words[0]);
+    if (s.slice(start, start + value.length) === value) spans.push({ start, end: start + value.length, type: 'NAME', value });
+  }
+  if (names) {
+    for (const m of s.matchAll(CAP_RUN)) {
+      const ws = m[1].split(/\s+/);
+      const nameish = w => isNameWord(w) || NAME_LIKE_COMMON.has(w.toLowerCase());
+      if (ws.filter(nameish).length < 2 || !nameish(ws[0]) || !isNameWord(ws.at(-1))) continue;
+      spans.push({ start: m.index, end: m.index + m[1].length, type: 'NAME', value: m[1] });
+    }
+    for (const m of s.matchAll(ID_KEY)) {
+      const v = m[3].trim();
+      if (v.length < 4 || !/\d/.test(v)) continue;
+      const start = m.index + m[0].lastIndexOf(m[3]) + m[3].indexOf(v);
+      spans.push({ start, end: start + v.length, type: m[2] ? 'DOB' : 'MRN', value: v });
+    }
+    for (const m of s.matchAll(NAME_KEY)) {
+      const v = m[2].trim();
+      if (!/\p{L}/u.test(v) || /@|https?:/.test(v) || v.split(/\s+/).length > 5) continue;
+      const start = m.index + m[0].lastIndexOf(m[2]) + m[2].indexOf(v);
+      spans.push({ start, end: start + v.length, type: 'NAME', value: v });
+    }
+  }
   for (const m of s.matchAll(DATE_RE())) {
     const dob = DOB_CTX.test(s.slice(Math.max(0, m.index - 24), m.index));
     if (dob || mode === 'phi') spans.push({ start: m.index, end: m.index + m[0].length, type: dob ? 'DOB' : 'DATE', value: m[0] });
@@ -122,7 +244,7 @@ export function detectPhi(text, { mode = 'pii', terms = [], clinical = [] } = {}
     spans.push({ start, end: start + value.length, type: 'NAME', value });
   }
   spans.push(...termSpans(s, terms, 'NAME'));
-  if (mode === 'phi') spans.push(...termSpans(s, [...CLINICAL_TERMS, ...clinical], 'CLINICAL'));
+  if (mode === 'phi') spans.push(...clinicalSpans(s, clinical));
   spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
   const out = [];
   for (const sp of spans) {
@@ -130,7 +252,7 @@ export function detectPhi(text, { mode = 'pii', terms = [], clinical = [] } = {}
     if (last && sp.start < last.end) { if (sp.end > last.end && sp.end - sp.start > last.end - last.start) out[out.length - 1] = sp; continue; }
     out.push(sp);
   }
-  return out;
+  return s === orig ? out : out.map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }));
 }
 
 /** The privacy mode a manifest asks for: 'phi' | 'pii' | null. CHANDRA_SEAL_ALL=1 seals every agent (pii at least). */
@@ -150,12 +272,15 @@ export function privacyMode(agent, env = process.env) {
 export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinical = [] } = {}) {
   const session = new SealSession();
   const nameTerms = [...subjectTerms(subject), ...terms];
-  const sealText = text => {
+  const sealText = (text, { role = null } = {}) => {
     const s = String(text ?? '');
     if (!s) return s;
-    // values already sealed in this run are sealed again wherever they reappear, even where no pattern would find them
-    const known = session.values().map(v => v.value);
-    const spans = detectPhi(s, { mode, terms: [...nameTerms, ...known], clinical });
+    // values already sealed in this run are sealed again wherever they reappear, even where no pattern would find them,
+    // in any case; a sealed name's parts too ("Dana Whitfield" sealed, then "Hi dana")
+    const vals = session.values();
+    const known = vals.map(v => v.value);
+    const parts = vals.filter(v => v.type === 'NAME').flatMap(v => subjectTerms(v.value)).filter(p => p.length >= 3 && !FUNCTION_WORDS.has(p.toLowerCase()));
+    const spans = detectPhi(s, { mode, terms: [...nameTerms, ...known, ...parts], clinical, names: role !== 'system' });
     return spans.length ? session.apply(s, spans) : s;
   };
   const sealDeep = v => typeof v === 'string' ? sealText(v)
@@ -174,7 +299,7 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
     sealMessages(messages) {
       const out = (messages || []).map(m => {
         const c = { ...m };
-        if (typeof c.content === 'string') c.content = sealText(c.content);
+        if (typeof c.content === 'string') c.content = sealText(c.content, { role: c.role });
         if (Array.isArray(c.tool_calls)) c.tool_calls = c.tool_calls.map(tc => ({ ...tc, function: tc.function ? { ...tc.function, arguments: sealDeep(tc.function.arguments) } : tc.function }));
         return c;
       });
@@ -191,7 +316,7 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
      * word "archive" and stop a clean call.)
      */
     audit(payload) {
-      const p = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      const p = foldNfkc(typeof payload === 'string' ? payload : JSON.stringify(payload));
       const squeezed = p.replace(/(?<=\d)[\s.\-()/]+(?=\d)/g, '');
       const leaks = [];
       for (const { type, value } of session.values()) {
@@ -202,10 +327,13 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
       return { clean: leaks.length === 0, leaks };
     },
     unsealText: t => session.unseal(t),
-    unsealReply(reply) {
+    /** The reply with real values back. `keepSealed(toolName)`: calls whose arguments keep their placeholders (a call
+     *  that could carry data off the machine - round-3 sec V4: an outbound URL carried the real name, DOB and MRN). */
+    unsealReply(reply, { keepSealed = null } = {}) {
       if (!reply) return reply;
+      const keep = tc => { try { return typeof keepSealed === 'function' && !!keepSealed(tc?.function?.name); } catch { return true; } };
       return { ...reply, content: typeof reply.content === 'string' ? session.unseal(reply.content) : reply.content,
-        tool_calls: Array.isArray(reply.tool_calls) ? reply.tool_calls.map(tc => ({ ...tc, function: tc.function ? { ...tc.function, arguments: unsealDeep(tc.function.arguments) } : tc.function })) : reply.tool_calls };
+        tool_calls: Array.isArray(reply.tool_calls) ? reply.tool_calls.map(tc => keep(tc) ? tc : ({ ...tc, function: tc.function ? { ...tc.function, arguments: unsealDeep(tc.function.arguments) } : tc.function })) : reply.tool_calls };
     },
   };
 }

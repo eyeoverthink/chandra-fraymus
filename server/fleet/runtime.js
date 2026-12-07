@@ -12,8 +12,8 @@ import { heart, ledger, dreamer, cognition } from '../fraymus-tools.js';
 import { sanitizeOllamaContent, sanitizeDeep } from '../fraymus/intelligence/ollama-sanitize.js';
 import { setMemoryBridgeRef } from './tools.js';
 import { buildPromptContext, autoStoreFromCompletion, subjectKey } from './agent-memory.js';
-import { createPhiSeal, privacyMode } from '../privacy/phi-seal.js';
-import { checkInbound, checkOutbound, isClinical, CLINICAL_REFERRAL } from './policy/clinical.js';
+import { createPhiSeal, privacyMode, detectPhi } from '../privacy/phi-seal.js';
+import { checkInbound, checkOutbound, isClinical, referralFor, emergencyReferralFor } from './policy/clinical.js';
 import { factsPromptContext } from '../intelligence/facts-service.js';
 import { getActiveFraming, assessSituation, recordOutcome } from '../intelligence/perspective.js';
 import {
@@ -173,12 +173,26 @@ function sealFor(runId, agent) {
   if (!s) { s = createPhiSeal({ mode, subject: runSubjectName.get(runId) || null, clinical: agent?.phiTerms || [] }); runSeals.set(runId, s); trimMap(runSeals, 500); }
   return s;
 }
-/** Remember a finished run, unless the agent keeps no memory; never the reply of a run that read untrusted sources. */
+/** The memory scope of a run with no subject: its own thread (a key, never shared with another caller). */
+function threadScopeKey(runId) {
+  try { const t = db.prepare('SELECT thread_id FROM runs WHERE id = ?').get(runId)?.thread_id; return t ? subjectKey({ id: `thread:${t}` }) : null; }
+  catch { return null; }
+}
+/** Which memories a run reads: its subject's, or with no subject its own thread's (plus general ones, per manifest). */
+function memoryScopeKey(runId) { return runId ? (runSubjectKey(runId) || threadScopeKey(runId)) : null; }
+// identifiers that tie a memory to a person (a date or a diagnosis alone does not)
+const personal = text => { try { return detectPhi(String(text || ''), { mode: 'phi' }).some(sp => sp.type !== 'DATE' && sp.type !== 'CLINICAL'); } catch { return false; } };
+/** Remember a finished run, unless the agent keeps no memory; never the reply of a run that read untrusted sources.
+ *  A run with no subject stores a memory that names a person under its own thread, not as a general memory: until
+ *  2026-12-07 (round-3 P3) a caller's name, DOB and diagnosis came back in every later caller's prompt. */
 function autoRemember(agent, runId, task, result) {
   if (!agent || agent.memory === 'off' || inheritedPrivacy.get(runId) === 'phi') return 0;
   let untrusted = false;
   try { untrusted = db.prepare("SELECT DISTINCT name FROM messages WHERE run_id = ? AND role = 'tool'").all(runId).some(r => isUntrustedSource(findTool(r.name) || { name: r.name })); } catch (_) {}
-  return autoStoreFromCompletion(agent.id, task, result, { subject: runSubjectKey(runId), storeResult: !untrusted });
+  let subject = runSubjectKey(runId);
+  if (!subject && (personal(task) || personal(result))) subject = threadScopeKey(runId);
+  if (!subject && (personal(task) || personal(result))) return 0;
+  return autoStoreFromCompletion(agent.id, task, result, { subject, storeResult: !untrusted });
 }
 /** A clinical-policy block: one receipt event (rule id only) and one ledger line. */
 function noteClinicalBlock(runId, agent, direction, rule, where = null) {
@@ -193,7 +207,7 @@ function getManifest(id) {
 }
 
 import { narratedToolCall, recoverTextToolCall, nudgeMessage, unverifiedMessage, MAX_NARRATION_NUDGES } from './narration-guard.js';
-import { needsApproval, selectToolsForRun, rankTools, isUntrustedSource } from './tool-select.js';
+import { needsApproval, selectToolsForRun, rankTools, isUntrustedSource, carriesDataOut, wrapUntrusted } from './tool-select.js';
 import { glossaryPins, glossaryBlock } from './glossary.js';
 import { tunable } from '../intelligence/tunables.js';
 import { noteToolCall, noteRunEvent, receiptForRun, receiptForApproval } from './receipts.js';
@@ -206,8 +220,32 @@ import { noteToolCall, noteRunEvent, receiptForRun, receiptForApproval } from '.
 function agentTools(agent) {
   return toolRegistry.filter(t => checkPermission(agent, t.name, t).allowed);
 }
-/** Does this agent need a person's yes for this call? The tool's own label, or the manifest's `permissions.ask`. */
-const callNeedsApproval = (agent, tool, args) => needsApproval(tool, args) || (!!agent && permissionAsks(agent, tool?.name, tool));
+/** Does this agent need a person's yes for this call? The tool's own label, the manifest's `permissions.ask`, or the
+ *  run's taint: once a run has read untrusted content (web, mail, browser page text, messages, uploads, external MCP
+ *  results), every call that could carry data out asks for the rest of the run (round-3 audit P4a: an injected email
+ *  had web_search send the customer's card number and address out with no person). */
+const callNeedsApproval = (agent, tool, args, runId = null) => needsApproval(tool, args) || (!!agent && permissionAsks(agent, tool?.name, tool))
+  || (!!runId && isRunTainted(runId) && carriesDataOut(tool, args || {}));
+
+// Taint: runId -> the untrusted tool that tainted it. Held in memory for calls in the same step, and read back from the
+// run's stored tool messages otherwise (a run resumed after an approval or a restart stays tainted).
+const runTaint = new Map();
+function markTainted(runId, toolName) { if (runId && !runTaint.has(runId)) { runTaint.set(runId, toolName); while (runTaint.size > 2000) runTaint.delete(runTaint.keys().next().value); } }
+export function isRunTainted(runId) {
+  if (!runId) return false;
+  if (runTaint.has(runId)) return true;
+  try {
+    const hit = db.prepare("SELECT DISTINCT name FROM messages WHERE run_id = ? AND role = 'tool'").all(runId)
+      .find(r => r.name && isUntrustedSource(findTool(r.name) || { name: r.name }));
+    if (hit) { markTainted(runId, hit.name); return true; }
+  } catch (_) {}
+  return false;
+}
+/** Untrusted tool output, as the model sees it: delimited and marked as data (the stored message is unchanged). */
+function wrapUntrustedHistory(messages) {
+  return (messages || []).map(m => m?.role === 'tool' && m.name && isUntrustedSource(findTool(m.name) || { name: m.name })
+    ? { ...m, content: wrapUntrusted(m.name, m.content) } : m);
+}
 
 // A run is offered the ~24 tools most relevant to its task (a small model cannot take 360 schemas). These two
 // built-ins let the agent reach the rest: find a shared tool, attach it, call it from the next step on.
@@ -495,7 +533,7 @@ const AGENT_REPLY_TOKENS = 2048;
  * prompt is recorded (fleet_prompt_trims, ledger, broadcast) so what the model did not see is visible.
  */
 async function fittedPrompt({ agent, userId, taskText = '', tail = '', history, tools = [], selected = null, model = null, runId, step }) {
-  const parts = await systemPromptParts(agent, userId, taskText, { subject: runId ? runSubjectKey(runId) : null });
+  const parts = await systemPromptParts(agent, userId, taskText, { subject: memoryScopeKey(runId) });
   let ctx = null;
   try { ctx = (await promptContext({ model: model || null }))?.ctx ?? null; } catch (e) { console.error('fleet: prompt context:', e.message); }
   const fit = fitPrompt({ parts, tail, history, tools, selected, budgetTokens: promptBudget(ctx, AGENT_REPLY_TOKENS) });
@@ -523,6 +561,7 @@ async function chat(messages, tools, model, { runId, agentId, agent = null } = {
   }));
 
   const seal = sealFor(runId, agent || (agentId ? getManifest(agentId) : null));
+  messages = wrapUntrustedHistory(messages);
   let outgoing = messages, sealedCount = null;
   if (seal) {
     outgoing = seal.sealMessages(messages);
@@ -552,7 +591,9 @@ async function chat(messages, tools, model, { runId, agentId, agent = null } = {
     const out = await poolStream(body, { model: model || null, priority: 'agent_run', label: `agent:${agentId || 'unknown'}`, timeoutMs: 120_000 },
       (res, host, usedModel) => { answeredBy = { host, model: usedModel }; return readChatStream(res, { runId, agentId }); });
     recordModelCall({ runId, agentId, host: answeredBy?.host, model: answeredBy?.model, ms: now() - t0, ok: true, sealed: sealedCount });
-    return seal ? seal.unsealReply(out) : out;
+    // placeholders stay in the arguments of a call that could carry data off the machine (round-3 sec V4: an outbound
+    // URL carried the real name, DOB and MRN); the reply a person reads and local tools' arguments get the real values
+    return seal ? seal.unsealReply(out, { keepSealed: name => { const t = findTool(name); return !!t && carriesDataOut(t, { x: 'xx' }); } }) : out;
   } catch (e) {
     recordModelCall({ runId, agentId, host: answeredBy?.host || null, model: answeredBy?.model || model || null, ms: now() - t0, ok: false, error: String(e.message).slice(0, 300), sealed: sealedCount });
     throw e;
@@ -724,7 +765,7 @@ async function executeTool(toolName, args, ctx) {
     return sealed;
   }
 
-  if (callNeedsApproval(ctx.agent, tool, args || {})) {
+  if (callNeedsApproval(ctx.agent, tool, args || {}, ctx.runId)) {
     const approvalId = randomUUID();
     db.prepare(`INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`).run(
@@ -740,6 +781,7 @@ async function executeTool(toolName, args, ctx) {
     : (tool.run ? tool.run(args, ctx) : { error: 'tool has no executor' }));
   const durationMs = now() - t0;
 
+  if (isUntrustedSource(tool)) markTainted(ctx.runId, toolName);
   const sealed = sealToolResult(toolName, args, result, durationMs);
   sealed.evidence.clock_trusted = isClockTrusted();
   persistEvidence(ctx.runId, ctx.step || 0, sealed);
@@ -835,7 +877,13 @@ async function driveRun(runId, depth = 0) {
     const chk = checkInbound(lastUserMsg.content);
     if (chk.blocked) {
       noteClinicalBlock(runId, agent, 'inbound', chk.rule);
-      addMsg(run.thread_id, runId, { role: 'assistant', content: CLINICAL_REFERRAL });
+      // an emergency is answered with the emergency referral (911 / 988) and raised to staff, never a silent block
+      if (chk.emergency) {
+        noteRunEvent(runId, 'policy.clinical.emergency', { rule: chk.rule }, agent?.id);
+        try { ledger.record('fleet.clinical_emergency', { agent: agent?.id, runId, rule: chk.rule }, 'fleet'); } catch (_) {}
+        broadcastFn('fleet', { type: 'emergency_referral', runId, agentId: agent?.id, threadId: run.thread_id, rule: chk.rule, priority: 'urgent' });
+      }
+      addMsg(run.thread_id, runId, { role: 'assistant', content: chk.emergency ? emergencyReferralFor(lastUserMsg.content) : referralFor(lastUserMsg.content) });
       setRun(runId, { status: 'done', steps: 1 });
       broadcastFn('fleet', { type: 'done', runId, status: 'done', policy: 'clinical' });
       return;
@@ -999,7 +1047,7 @@ ${body.slice(0, 3000)}` });
       const chk = checkOutbound(res.content, res.tool_calls);
       if (chk.blocked) {
         noteClinicalBlock(runId, agent, 'outbound', chk.rule, chk.where);
-        res = { content: CLINICAL_REFERRAL, tool_calls: [] };
+        res = { content: referralFor(lastUserMsg?.content), tool_calls: [] };
       }
     }
     addMsg(run.thread_id, runId, { role: 'assistant', content: res.content, tool_calls: res.tool_calls.length ? res.tool_calls : undefined });
@@ -1059,7 +1107,7 @@ ${body.slice(0, 3000)}` });
     const canParallel = res.tool_calls.length > 1 &&
       res.tool_calls.every(tc => {
         const t = findTool(tc.function?.name);
-        return t && !callNeedsApproval(agent, t, tc.function?.arguments || {});
+        return t && !callNeedsApproval(agent, t, tc.function?.arguments || {}, runId) && !isUntrustedSource(t);
       });
 
     const executeOne = async (tc) => {
@@ -1138,7 +1186,7 @@ ${body.slice(0, 3000)}` });
       const { fn, result } = toolResults[0];
       const def = tools.find(t => t.name === fn.name);
       let reply = def?.ownsReply === true && result?.evidence?.executed !== false ? result?.result?.replyToUser : null;
-      if (clinical && typeof reply === 'string' && checkOutbound(reply).blocked) { noteClinicalBlock(runId, agent, 'outbound', checkOutbound(reply).rule, 'tool_reply'); reply = CLINICAL_REFERRAL; }
+      if (clinical && typeof reply === 'string' && checkOutbound(reply).blocked) { noteClinicalBlock(runId, agent, 'outbound', checkOutbound(reply).rule, 'tool_reply'); reply = referralFor(lastUserMsg?.content); }
       if (typeof reply === 'string' && reply.trim()) {
         addMsg(run.thread_id, runId, { role: 'assistant', content: reply.trim().slice(0, 4000) });
         setRun(runId, { status: 'done', steps: step + 1 });
@@ -1161,7 +1209,7 @@ ${body.slice(0, 3000)}` });
       try {
         const finFit = await fittedPrompt({ agent, userId, history: getHistory(run.thread_id), model: runModel, runId, step: MAX_STEPS });
         const fin = await chat(finFit.messages, [], runModel, { runId, agentId: agent.id, agent });
-        if (clinical && checkOutbound(fin.content).blocked) { noteClinicalBlock(runId, agent, 'outbound', checkOutbound(fin.content).rule, 'final'); fin.content = CLINICAL_REFERRAL; }
+        if (clinical && checkOutbound(fin.content).blocked) { noteClinicalBlock(runId, agent, 'outbound', checkOutbound(fin.content).rule, 'final'); fin.content = referralFor(lastUserMsg?.content); }
         if (String(fin.content || '').trim()) addMsg(run.thread_id, runId, { role: 'assistant', content: fin.content });
       } catch (e) { console.error(`[fleet] final answer for ${runId}:`, e.message); }
     }
@@ -1427,6 +1475,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   } catch (e) {
     result = { error: String(e.message || e).slice(0, 400) };
   }
+  if (tool && isUntrustedSource(tool)) markTainted(a.run_id, a.tool);
   const sealed = sealToolResult(a.tool, args, result, now() - t0);
   sealed.evidence.approved_by_human = true;
   sealed.evidence.approval_id = approvalId;

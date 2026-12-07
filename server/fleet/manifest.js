@@ -52,6 +52,13 @@ function readPermissions(front) {
   return Object.keys(perms).length ? perms : null;
 }
 
+const CUSTOMER_FACING = /\b(?:support tickets?|tickets?|helpdesk|help desk|customers?|clients?|patients?|intake|front desk|reception(?:ist)?|callers?|crm|member services|guest services|cust(?:omer)? care|telehealth|clinic)\b/i;
+/** Does this manifest describe an agent that handles customers' or patients' messages? (role, description, name and the
+ *  first lines of its prompt) */
+export function customerFacing({ role = '', description = '', name = '', body = '' } = {}) {
+  return CUSTOMER_FACING.test(`${name}\n${role}\n${description}\n${String(body).slice(0, 600)}`);
+}
+
 export function parseManifest(text, fallbackId = '') {
   const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text.replace(/^﻿/, ''));
   if (!m) return { id: fallbackId, name: fallbackId, systemPrompt: text.trim(), tools: '*' };
@@ -70,8 +77,14 @@ export function parseManifest(text, fallbackId = '') {
   const out = { id, name, role, description, greeting, model, tools, systemPrompt: m[2].trim() };
   // privacy / policy (2026-12-07): `privacy: phi | pii` seals identifiers before every model call (server/privacy/phi-seal.js);
   // `policy: clinical` blocks medical advice both ways (fleet/policy/clinical.js)
-  const privacy = String(front.privacy || '').trim().toLowerCase();
+  // A customer-facing agent (tickets, customers, patients, intake, front desk) with no `privacy:` line is `pii` by default
+  // (round-3 audit 2026-12-07: an ops agent's prompts carried a customer's name, card and address to the model because
+  // nobody wrote the label). `privacy: none` opts out explicitly.
+  const declared = String(front.privacy || '').trim().toLowerCase();
+  const privacy = declared || (customerFacing({ role, description, name, body: m[2] }) ? 'pii' : '');
   if (privacy && privacy !== 'none') out.privacy = privacy;
+  if (!declared && privacy === 'pii') out.privacyDefaulted = true;
+  if (declared === 'none') out.privacyOptOut = true;
   if (front.policy) out.policy = String(front.policy).trim().toLowerCase();
   const permissions = readPermissions(front);
   if (permissions) out.permissions = permissions;
@@ -115,6 +128,7 @@ export function loadManifests() {
 export function safetyFrontLines(agent) {
   const lines = [];
   if (agent.privacy) lines.push(`privacy: ${agent.privacy}`);
+  else if (agent.privacyOptOut) lines.push('privacy: none');
   if (agent.policy) lines.push(`policy: ${agent.policy}`);
   if (agent.memory === 'off') lines.push('memory: off');
   if (agent.memoryGeneral != null && agent.memoryGeneral !== !(agent.privacy === 'phi' || agent.privacy === 'pii')) lines.push(`memory_general: ${agent.memoryGeneral}`);

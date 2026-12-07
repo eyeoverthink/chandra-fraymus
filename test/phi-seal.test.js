@@ -12,8 +12,9 @@ import { tmpdir } from 'node:os';
 const root = mkdtempSync(join(tmpdir(), 'chandra-test-data-phi-seal-'));
 mkdirSync(join(root, 'agents')); mkdirSync(join(root, 'data'));
 copyFileSync(new URL('../agents/solace-intake.md', import.meta.url), join(root, 'agents', 'solace-intake.md'));
-// an ordinary agent (no privacy label): its memory must still be scoped by subject, and its unlabelled sms.send must ask
-writeFileSync(join(root, 'agents', 'frontdesk.md'), `---\nid: frontdesk\nname: Front Desk\nrole: Reception\ntools: *\n---\nYou are a front desk assistant.\n`);
+// an ordinary agent that does not seal: its memory must still be scoped by subject, and its unlabelled sms.send must ask
+// (a receptionist with no privacy line is `pii` by default since the round-3 fix, so this one opts out explicitly)
+writeFileSync(join(root, 'agents', 'frontdesk.md'), `---\nid: frontdesk\nname: Front Desk\nrole: Reception\ntools: *\nprivacy: none\n---\nYou are a front desk assistant.\n`);
 writeFileSync(join(root, 'agents', 'locked.md'), `---\nid: locked\nname: Locked\ntools: *\npermissions:\n  deny: test.ping, group:web\n---\nYou are locked down.\n`);
 process.env.CHANDRA_DATA_DIR = join(root, 'data');
 process.env.CHANDRA_NO_LOOPS = '1';

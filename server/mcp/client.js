@@ -19,6 +19,23 @@ const stdioClients = new Map(); // serverName -> StdioMcpConnection
 const importedFile = () => join(DATA_DIR, 'mcp-servers.json');
 const registeredTools = [];
 
+// The fleet run loop's registry is filled by addFleetTools; MCP tools are connected after the registry is built
+// (server/runtime.js snapshots getImportedTools() before app.js calls initMcp), so until 2026-12-07 no MCP tool ever
+// reached an agent (round-3 audit: 0 of 4 CRM tools). wireMcpToFleet() keeps the fleet in step with every connect,
+// import and removal. Each tool keeps its approval label: `safeTools` run freely, everything else asks a person, and
+// fleet/tool-select.js asks for write / money / destructive verbs whatever the label says.
+let fleetSink = null;
+export function wireMcpToFleet({ addFleetTools, removeFleetTools } = {}) {
+  fleetSink = typeof addFleetTools === 'function' ? { add: addFleetTools, remove: typeof removeFleetTools === 'function' ? removeFleetTools : null } : null;
+  if (fleetSink && registeredTools.length) fleetSink.add([...registeredTools]);
+  return !!fleetSink;
+}
+function toFleet(added = [], removed = []) {
+  if (!fleetSink) return;
+  try { if (removed.length && fleetSink.remove) fleetSink.remove(removed); if (added.length) fleetSink.add(added); }
+  catch (e) { console.error('[mcp] fleet registry update failed:', e.message); }
+}
+
 export const mcpStatus = () => [...state];
 export const mcpServers = () => state.map(s => {
   const d = defs.get(s.name);
@@ -64,6 +81,8 @@ async function connectHttp(def) {
     group: `mcp:${def.name}`,
     description: `[${def.name}] ${t.description || t.name}`.slice(0, 1000),
     risk: safe.has(t.name) ? 'safe' : 'approval',
+    // results from an MCP server are untrusted content (the run is tainted after one) unless the config says `trusted`
+    untrusted: def.trusted !== true,
     parameters: t.inputSchema || { type: 'object', properties: {} },
     _mcpServer: def.name,
     _mcpTool: t.name,
@@ -260,6 +279,7 @@ async function connectStdio(def) {
       group: `mcp:${def.name}`,
       description: `[${def.name}] ${t.description || t.name}`.slice(0, 1000),
       risk: safe.has(t.name) ? 'safe' : 'approval',
+      untrusted: def.trusted !== true,
       parameters: t.inputSchema || { type: 'object', properties: {} },
       _mcpServer: def.name,
       _mcpTool: t.name,
@@ -354,6 +374,7 @@ async function startServer(def) {
   try {
     const tools = def.url ? await connectHttp(def) : await connectStdio(def);
     registeredTools.push(...tools);
+    toFleet(tools);
     set({ name: def.name, status: 'connected', tools: tools.length });
   } catch (e) {
     set({ name: def.name, status: 'error', tools: 0, detail: String(e?.message || e).slice(0, 300) });
@@ -363,11 +384,18 @@ async function startServer(def) {
 export async function initMcp(configPath) {
   shutdownMcpClients();
   state.length = 0;
+  toFleet([], registeredTools.map(t => t.name));
   registeredTools.length = 0;
   const path = configPath || process.env.MCP_SERVERS_FILE || join(DATA_DIR, '..', 'config', 'mcp-servers.json');
-  const base = readFile(path);
-  const imported = readFile(importedFile()).map(d => ({ ...d, imported: true }));
-  await Promise.all([...base, ...imported].map(startServer));
+  // the imported-servers file is read below; passed as the config too (app.js did until 2026-12-07) every server in it
+  // started twice and listed every tool twice
+  const sameFile = resolve(path) === resolve(importedFile());
+  const base = sameFile ? [] : readFile(path);
+  const names = new Set(base.map(d => d.name));
+  const imported = readFile(importedFile()).filter(d => d?.name && !names.has(d.name)).map(d => ({ ...d, imported: true }));
+  const seen = new Set();
+  const all = [...base, ...imported].filter(d => d?.name && !seen.has(d.name) && seen.add(d.name));
+  await Promise.all(all.map(startServer));
   return state;
 }
 
@@ -388,6 +416,7 @@ export function parseImport(input) {
     command: d.command, args: Array.isArray(d.args) ? d.args.map(String) : undefined,
     cwd: d.cwd, env: d.env, headers: d.headers,
     safeTools: Array.isArray(d.safeTools) ? d.safeTools.map(String) : undefined,
+    ...(d.trusted === true ? { trusted: true } : {}),
   });
   if (input?.mcpServers && typeof input.mcpServers === 'object') {
     for (const [n, d] of Object.entries(input.mcpServers)) add(n, d || {});
@@ -424,9 +453,11 @@ export async function removeServer(name, save = true) {
     stdio.close();
     stdioClients.delete(name);
   }
+  const gone = [];
   for (let i = registeredTools.length - 1; i >= 0; i--) {
-    if (registeredTools[i].name.startsWith(`${name}__`)) registeredTools.splice(i, 1);
+    if (registeredTools[i]._mcpServer === name || registeredTools[i].name.startsWith(`${name}__`)) gone.push(...registeredTools.splice(i, 1).map(t => t.name));
   }
+  toFleet([], gone);
   defs.delete(name);
   const idx = state.findIndex(s => s.name === name);
   if (idx >= 0) state.splice(idx, 1);
