@@ -245,3 +245,18 @@ test('turn rounds: a round that fails halfway keeps the frames it already made (
   const r = await turnRounds({ maxRounds: 3, runRound: async () => { throw Object.assign(new Error('right turn failed'), { partial: ['front', 'side'] }); } });
   assert.deepEqual(r.facings, ['front', 'side']); assert.equal(r.rounds, 1); assert.match(r.error, /right turn failed/);
 });
+
+test('a full-body view must be standing: Jinwei Li\'s set was all seated on a stool (2026-12-07)', () => {
+  const D = 'Man, aged 30s; wearing a navy long-sleeve top and blue jeans';
+  const base = { people: 1, age: 32, facing: 'front', style: 'photograph', hair: { colour: 'black', length: 'short' }, held: [], feet: true, clothing: [{ item: 'top', colour: 'navy' }, { item: 'jeans', colour: 'blue' }] };
+  assert.match(judgeView({ ...base, pose: 'sitting' }, D).problems.join(), /sitting/);
+  assert.deepEqual(judgeView({ ...base, pose: 'standing' }, D).problems, []);
+  assert.deepEqual(judgeView(base, D).problems, [], 'a reading without the field is judged as before');
+  assert.deepEqual(judgeView({ ...base, pose: 'sitting' }, D, { role: 'head' }).problems, [], 'a head view is not judged on pose');
+});
+
+test('the portrait painter is told not to seat the person', async () => {
+  const { frontPrompt } = await import('../server/media/looks/turnaround.js');
+  const p = frontPrompt({ kind: 'character', description: 'Man, aged 30s; wearing a navy top and blue jeans' });
+  assert.match(p.negative, /sitting/); assert.match(p.negative, /stool/); assert.match(p.negative, /chair/);
+});

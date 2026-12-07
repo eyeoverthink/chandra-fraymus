@@ -69,7 +69,7 @@ export function frontPrompt(c) {
   const hairNote = hair?.text ? ` The hair is ${hair.text.replace(/^hair /, '').replace(/ hair$/, '')}.` : '';
   const wearing = guard.emphasis.length ? ` Wearing ${guard.emphasis.join(', ')}.` : '';
   return { role: 'body', width: 704, height: 1216, steps: 30,
-    negative: body.negative.replace(', frames, borders, panels, split screen, collage, photo prints, grid lines', ', frame, border, several people, two people') + (guard.negative.length ? `, ${guard.negative.join(', ')}` : ''),
+    negative: body.negative.replace(', frames, borders, panels, split screen, collage, photo prints, grid lines', ', frame, border, several people, two people, sitting, seated, chair, stool, kneeling') + (guard.negative.length ? `, ${guard.negative.join(', ')}` : ''),
     prompt: `full-body studio photograph of ${c.kind === 'product' ? `the ${c.description}` : `one person: ${c.description}`}, a real person, standing straight and facing the camera, arms relaxed, the whole body from head to feet in the frame with space above the head.${wearing}${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 50mm lens` };
 }
 
@@ -245,6 +245,8 @@ export function judgeView(seen, description, { kind = 'character', role = 'body'
   // a full-body view must show the whole person: Lan Duong's portrait was cut at the thighs (2026-12-06), and a view
   // without feet cannot teach the body or anchor a turn; a reading without the field is not judged on it
   if (role === 'body' && seen?.feet === false) problems.push('the feet are cut off: a full-body view must show the whole person');
+  // a full-body reference stands: Jinwei Li's whole set was seated on a stool (2026-12-07), no use for a likeness or a 3-D body
+  if (role === 'body' && seen?.pose && !/stand/i.test(String(seen.pose))) problems.push(`the person is ${String(seen.pose).toLowerCase()}: a full-body view must show the person standing`);
   // a described outer garment must be there in a full-body view (the fourth run kept ten views without the raincoat)
   if (kind === 'character' && role === 'body' && said.outer && !clothes.some(pc => garmentSeen(pc?.item)?.group === 'outer'))
     problems.push(`the ${said.outer.noun} is missing`);
@@ -309,6 +311,7 @@ const READ_PROMPT = `Look at this one picture and report only what you can see. 
  "clothing": [{"item": garment name, "colour": its main colour in one or two words}],
  "held": [things the person holds or carries; [] if none],
  "feet": true if both of the person's feet are inside the picture, false if the picture cuts the person off above the feet,
+ "pose": one of "standing", "sitting", "kneeling", "lying", "other",
  "eyes_visible": how many of the person's eyes you can see (0, 1 or 2),
  "nose": one of "pointing at the camera", "pointing partly sideways", "seen in outline against the background", "not visible",
  "shoulders": one of "both shoulders face the camera", "one shoulder is nearer the camera", "seen edge-on, one behind the other", "the back faces the camera"}`;
