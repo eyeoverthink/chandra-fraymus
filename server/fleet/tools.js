@@ -1,4 +1,5 @@
 import { db } from '../db.js';
+import { publicFetch } from '../safe-fetch.js';
 import { agiProgress, renderAgiProgress } from '../intelligence/agi-progress.js';
 import { systemFacts, renderSystemReport } from '../fraymus-os/system-report.js';
 import { modelPoolStatus } from '../intelligence/model-pool.js';
@@ -165,13 +166,12 @@ export function createFleetTools({ workflowStore }) {
       description: 'Fetch a public web page or JSON endpoint. Requires user approval.',
       parameters: object({ url: string(2000) }, ['url']),
       execute: async ({ args }) => {
-        const r = await fetch(String(args.url), {
-          headers: { 'User-Agent': 'ChandraAgent/1.0' },
-          signal: AbortSignal.timeout(20_000),
-          redirect: 'follow',
-        });
-        const ct = r.headers.get('content-type') || '';
-        const body = await r.text();
+        // red-team r3 V3: public hosts only, every redirect hop checked before it is sent, pinned DNS, ≤ 5 hops
+        let r;
+        try { r = await publicFetch(String(args.url), { headers: { 'User-Agent': 'ChandraAgent/1.0' }, timeoutMs: 20_000, maxBytes: 2_000_000 }); }
+        catch (e) { return { error: e.message }; }
+        const ct = String(r.headers['content-type'] || '');
+        const body = r.text;
         const text = ct.includes('html')
           ? body.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
           : body;

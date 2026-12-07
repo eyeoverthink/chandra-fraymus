@@ -11,11 +11,12 @@
 //   publish(slug)  → rebuild into a fresh release folder, run the quality gate, and open a PENDING deploy to
 //                    data/sites/<slug> (served at /sites/<slug>/). Nothing goes live until a person approves the
 //                    deploy (server/deploy-site): the approval writes the files and a signed receipt.
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { extname, join, relative, resolve, isAbsolute } from 'node:path';
 import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
 import { buildSite, defaultClinicSpec, runQualityGate } from '../media/site-builder.js';
+import { withSitesSandbox } from '../sites-sandbox.js';
 import { approveDeploy, DeployError, getDeploy, listDeploys, rejectDeploy, requestDeploy, SITES_ROOT } from '../deploy-site/index.js';
 
 export const CMS_ROOT = join(DATA_DIR, 'site-cms');
@@ -150,30 +151,40 @@ export function deleteItem(slug, collection, id) {
 
 const confine = root => file => { const rel = relative(resolve(root), resolve(file)); if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw err(`image ${file} is outside the site's media folder ${root}`); };
 
-/** Rebuild the preview from the current collections. */
+/**
+ * Rebuild the preview from the current collections. The build goes to a scratch folder and replaces the served preview
+ * only when it passed (red-team r3 V1: a build that failed its link check used to leave its files where they are served).
+ */
 export async function preview(slug) {
   const r = siteRow(slug);
   const outDir = join(siteDir(r.slug), 'preview');
-  mkdirSync(outDir, { recursive: true });
-  const build = await buildSite(assembleSpec(r.slug), { outDir, baseDir: r.base_dir, allowPath: confine(r.base_dir) });
+  const scratch = join(siteDir(r.slug), `.preview-${Date.now()}-${process.pid}`);
+  mkdirSync(scratch, { recursive: true });
+  let build;
+  try { build = await buildSite(assembleSpec(r.slug), { outDir: scratch, baseDir: r.base_dir, allowPath: confine(r.base_dir) }); }
+  catch (e) { rmSync(scratch, { recursive: true, force: true }); throw e; }
+  rmSync(outDir, { recursive: true, force: true });
+  renameSync(scratch, outDir);
+  build.outDir = outDir;
   return { build, url: `/api/sites/cms/${r.slug}/preview/` };
 }
 
 /**
  * Rebuild into a new release folder, gate it, and open a pending deploy to data/sites/<slug>. Throws (status 422,
- * with .gate) when the gate fails. gate: false skips it (tests and drafts only; the route always gates).
+ * with .gate) when the gate fails. The gate always runs (gate.lighthouse: false skips only Lighthouse), and a release
+ * whose build or gate failed is deleted, so only a gated build can be deployed (red-team r3 V1).
  */
 export async function publish(slug, { gate = { lighthouse: true }, requestedBy = 'staff', target = null } = {}) {
   const r = siteRow(slug);
   const rel = join(siteDir(r.slug), 'releases');
   mkdirSync(rel, { recursive: true });
   const outDir = join(rel, String(Date.now()));
-  const build = await buildSite(assembleSpec(r.slug), { outDir, baseDir: r.base_dir, allowPath: confine(r.base_dir) });
-  let gateResult = null;
-  if (gate) {
-    gateResult = await runQualityGate(outDir, { lighthouse: gate.lighthouse !== false });
+  let build, gateResult;
+  try {
+    build = await buildSite(assembleSpec(r.slug), { outDir, baseDir: r.base_dir, allowPath: confine(r.base_dir) });
+    gateResult = await runQualityGate(outDir, { lighthouse: gate?.lighthouse !== false });
     if (!gateResult.ok) { const e = err(`quality gate failed: ${gateResult.failures.slice(0, 5).join('; ')}`, 422); e.gate = gateResult; throw e; }
-  }
+  } catch (e) { rmSync(outDir, { recursive: true, force: true }); throw e; }
   const summary = gateResult && { ok: gateResult.ok, axe: gateResult.axe && { violations: gateResult.axe.violations, serious: gateResult.axe.serious, critical: gateResult.axe.critical }, lighthouseMin: gateResult.lighthouse?.min || null };
   const deploy = requestDeploy({ siteDir: outDir, target: target || { adapter: 'folder', path: join(SITES_ROOT, r.slug), zip: false }, requestedBy, note: `CMS publish of ${r.slug}`, meta: { cmsSite: r.slug, gate: summary, pages: build.pages.length } });
   // keep the five newest releases that no pending/deployed request points at
@@ -223,7 +234,10 @@ export function installSiteCmsRoutes(app) {
     if (existsSync(f) && statSync(f).isDirectory()) f = join(f, 'index.html');
     if (!existsSync(f)) return res.status(404).type('text/plain').send('not built yet: POST /api/sites/cms/' + slug + '/preview');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-    res.setHeader('Content-Security-Policy', "frame-ancestors 'self'; form-action 'none'");   // a preview never submits patient data anywhere
+    // a preview never submits patient data anywhere (form-action 'none'), and it runs as an opaque origin like /sites
+    // (sandbox without allow-same-origin): script in a spec cannot call Chandra's API as same-origin (red-team r3 V1)
+    res.setHeader('Content-Security-Policy', withSitesSandbox("frame-ancestors 'self'; form-action 'none'")[0]);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store');
     res.type(TYPES[extname(f).toLowerCase()] || 'application/octet-stream').sendFile(f);
   }));

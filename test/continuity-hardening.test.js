@@ -195,7 +195,7 @@ test('signing identity and vault authentication survive a fresh process', async 
   }));
   assert.equal(restored.pubkey, firstIdentity.pubkey);
   assert.equal(restored.authenticated, true);
-  const file = join(directory, 'fraymus-identity.json');
+  const file = join(directory, 'keys', 'fraymus-identity.json');   // moved into data/keys (red-team r3 V2)
   const original = readFileSync(file);
   try {
     writeFileSync(file, 'invalid stored key');

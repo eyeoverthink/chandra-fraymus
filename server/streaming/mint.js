@@ -11,23 +11,31 @@ import { signMessage } from '../fraymus/core/signing.js';
 import { generateIdentity } from '../fraymus/core/identity.js';
 import { sha256hex, bytesToBase64 } from '../fraymus/core/crypto.js';
 import { encodeRgbaPng } from '../transport/rgba.js';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { ensureKeysDir, KEYS_DIR, migrateLegacyFile, restrictToOwner, writeSecretFile } from '../key-store.js';
 
 let _identity = null;
 
 export async function getServerIdentity(dataDir) {
   if (_identity) return _identity;
-  const idPath = join(dataDir, 'streaming-identity.json');
+  // 2026-12-07 (red-team r3 V2): the private key lives in <data>/keys (owner-only ACL, denied to agent file tools); an
+  // existing <data>/streaming-identity.json is moved there unchanged on first use.
+  const keysDir = join(dataDir, 'keys');
+  const idPath = join(keysDir, 'streaming-identity.json');
+  const inDefaultData = resolve(keysDir) === resolve(KEYS_DIR);
+  const legacy = join(dataDir, 'streaming-identity.json');
+  if (inDefaultData) { ensureKeysDir(); migrateLegacyFile(legacy, 'streaming-identity.json'); }
+  else if (!existsSync(idPath) && existsSync(legacy)) { mkdirSync(keysDir, { recursive: true }); writeFileSync(idPath, readFileSync(legacy), { mode: 0o600 }); restrictToOwner(idPath); }
   if (existsSync(idPath)) {
     try {
       _identity = JSON.parse(readFileSync(idPath, 'utf8'));
       return _identity;
-    } catch (e) { console.error('streaming: failed to load identity:', e.message); }
+    } catch (e) { console.error('streaming: failed to load identity:', e.name); }   // the message can quote the key
   }
   _identity = await generateIdentity('fraymus-streaming-server');
-  mkdirSync(dataDir, { recursive: true });
-  writeFileSync(idPath, JSON.stringify(_identity, null, 2));
+  if (inDefaultData) writeSecretFile('streaming-identity.json', JSON.stringify(_identity, null, 2));
+  else { mkdirSync(keysDir, { recursive: true }); writeFileSync(idPath, JSON.stringify(_identity, null, 2), { mode: 0o600 }); restrictToOwner(idPath); }
   return _identity;
 }
 

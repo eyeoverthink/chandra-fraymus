@@ -26,7 +26,7 @@ const CRITICAL_DIRS = [
 
 const CRITICAL_FILES = [
   'chandra.db',
-  'streaming-identity.json',
+  'keys/streaming-identity.json',
 ];
 
 const CRITICAL_GLOBS = [

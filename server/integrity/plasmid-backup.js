@@ -267,7 +267,7 @@ export function installPlasmidRoutes(app) {
   app.post('/api/integrity/plasmid/auto-backup', (_req, res) => {
     const critical = [];
     const dbPath = join(DATA_DIR, 'chandra.db');
-    const idPath = join(DATA_DIR, 'streaming-identity.json');
+    const idPath = join(DATA_DIR, 'keys', 'streaming-identity.json');
     const manifestPath = join(DATA_DIR, 'integrity-manifest.json');
     if (existsSync(dbPath)) critical.push(dbPath);
     if (existsSync(idPath)) critical.push(idPath);

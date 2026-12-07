@@ -23,6 +23,7 @@ import os from 'node:os';
 import { db } from '../db.js';
 import { chatOllama, parseJSON } from '../commerce/shared.js';
 import { classifyHost } from '../fraymus-os/registry.js';
+import { publicFetch } from '../safe-fetch.js';
 import { mediaMetaFor, searchMediaFiles } from '../media/media-meta.js';
 import { PORT as SERVER_PORT } from '../config.js'; // CHANDRA_PORT first: a dev launcher may set PORT to the client's port
 
@@ -59,13 +60,13 @@ export async function assertPublicUrl(raw) {
   return u;
 }
 
+// red-team r3 V3 (2026-12-07): redirects are followed by publicFetch (server/safe-fetch.js), which checks every hop
+// BEFORE sending to it, connects to the address it checked (no second DNS answer), caps hops at 5 and never replays a
+// body to another origin. Before, fetch() followed a 307 to loopback with the body and res.url was checked afterwards.
 async function fetchPublic(raw, { method = 'GET', headers = {}, body, timeoutMs = 15_000, maxBytes = MAX_BYTES } = {}) {
-  const u = await assertPublicUrl(raw);
   const t0 = now();
-  const res = await fetch(u, { method, headers: { 'User-Agent': UA, Accept: '*/*', ...headers }, body, redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
-  if (res.url && res.url !== u.href) await assertPublicUrl(res.url); // a redirect must not land somewhere private
-  const buf = Buffer.from(await res.arrayBuffer());
-  return { status: res.status, ok: res.ok, url: res.url || u.href, headers: Object.fromEntries(res.headers.entries()), text: buf.subarray(0, maxBytes).toString('utf8'), bytes: buf.length, truncated: buf.length > maxBytes, ms: now() - t0 };
+  const r = await publicFetch(raw, { method, headers: { 'User-Agent': UA, Accept: '*/*', ...headers }, body, timeoutMs, maxBytes });
+  return { status: r.status, ok: r.ok, url: r.url, headers: r.headers, text: r.text, bytes: r.bytes, truncated: r.truncated, ms: now() - t0 };
 }
 async function fetchJson(raw, opts) { const r = await fetchPublic(raw, opts); let json = null; try { json = JSON.parse(r.text); } catch (_) { /* caller reports non-JSON */ } return { ...r, json }; }
 

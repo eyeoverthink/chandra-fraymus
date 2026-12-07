@@ -27,6 +27,19 @@ export function createToken(userId, name, scopes, ttlSec, kind = 'pat', clientId
   return { id, token };
 }
 
+/**
+ * Lifetime of a new personal access token, in seconds (red-team r3, 2026-12-07). Before, a PAT never expired unless
+ * ttlDays was given, and ttlDays:"abc" became NaN — which also meant never. Now: no value → 90 days; a whole or
+ * decimal number of days from 1/24 (an hour) to 365; anything else is refused.
+ */
+export const DEFAULT_PAT_TTL_DAYS = 90;
+export function patTtlSeconds(ttlDays) {
+  if (ttlDays === undefined || ttlDays === null || ttlDays === '') return DEFAULT_PAT_TTL_DAYS * 86400;
+  const n = typeof ttlDays === 'number' ? ttlDays : (typeof ttlDays === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(ttlDays) ? Number(ttlDays) : NaN);
+  if (!Number.isFinite(n) || n < 1 / 24 || n > 365) throw new Error('ttlDays must be a number of days between 1/24 and 365');
+  return Math.round(n * 86400);
+}
+
 export function createClient(userId, name, scopes) {
   const clientId = `cfc_${randomBytes(9).toString('hex')}`;
   const secret = `cfs_${randomBytes(32).toString('base64url')}`;
@@ -206,6 +219,13 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/resilience\/backups(\/|$)/i,        // full database copies
   /^\/api\/fraymus-os\/skills\/[^/]+\/enable\/?$/i,          // a standing new capability for every agent
   /^\/api\/cast\/colab\/import\/?$/i,          // reads a caller-named folder, scp/ssh to the worker
+  // red-team r3 V5 (2026-12-07): sending, publishing and deploying act outside Chandra; restore reads a caller path
+  /^\/api\/email\/drafts\/[^/]+\/send\/?$/i,   // sends mail from the owner's account
+  /^\/api\/commerce\/publish\/?$/i,            // creates products on the Shopify store
+  /^\/api\/distribution\/publish\/?$/i,        // old name of the drafts route; kept admin in case it ever posts
+  /^\/api\/workflows\/[^/]+\/(deploy|undeploy)\/?$/i,   // exposes a workflow as a public /api/run endpoint
+  /^\/api\/chain\/runs\/[^/]+\/execute\/?$/i,  // executes a reviewed chain's actions
+  /^\/api\/carbon\/restore\/?$/i,              // restores state from a caller-named file (also a file-exists oracle)
 ];
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -284,7 +304,7 @@ export function installAccessRoutes(app) {
   app.post('/api/access/tokens', adminGate, (req, res) => {
     try {
       const b = req.body || {};
-      res.json(createToken(uid(), b.name, b.scopes, b.ttlDays ? Math.min(Number(b.ttlDays), 365) * 86400 : undefined));
+      res.json(createToken(uid(), b.name, b.scopes, patTtlSeconds(b.ttlDays)));
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 

@@ -245,7 +245,7 @@ export function getStatus() {
 
 export function autoTrackCriticalFiles() {
   const critical = [
-    join(DATA_DIR, 'streaming-identity.json'),
+    join(DATA_DIR, 'keys', 'streaming-identity.json'),
   ];
   const tracked = [];
   for (const f of critical) {

@@ -7,41 +7,74 @@
 //   run      — minted when an agent run ends: one signed Merkle entry per tool call (refusals included), and the
 //              deliverable is the SHA-256 of the reply the person saw.
 // Receipts hold hashes, never arguments or results, so one can be handed to anyone without leaking what was in it.
-// The signing key is Chandra's own (data/receipts/signing-key.json, never logged); only the public key is served.
+// The signing key is Chandra's own (data/keys/receipt-signing-key.json, DPAPI-wrapped on Windows, never logged); only the public key is served.
 // A receipt proves what Chandra's process recorded and signed; it cannot prove the process was honest before signing.
 //
 // Tool calls are collected in memory per run and written once, when the run ends (one INSERT, not one per call);
 // calls of a run that is in flight when the server stops are not receipted.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { KEYS_DIR, sealSecret, shredFile, unsealSecret, writeSecretFile } from '../key-store.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mintSvaEr1, verifyAnyReceipt, keypairFromSeedHex, generateEd25519Keypair, canonical } from '@eyeoverthink/sva-gate/receipt';
 import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
 
-const DIR = join(DATA_DIR, 'receipts');
-const KEY_FILE = join(DIR, 'signing-key.json');
+// 2026-12-07 (red-team r3 V2): the seed moved from data/receipts/signing-key.json (readable by every local user and by
+// the agent's workspace.read) to data/keys/receipt-signing-key.json: owner-only ACL, and DPAPI-wrapped on Windows.
+// The old file is migrated on first use with the same seed (receipts signed before still verify), then deleted.
+const LEGACY_KEY_FILE = join(DATA_DIR, 'receipts', 'signing-key.json');
+const KEY_NAME = 'receipt-signing-key.json';
 const sha = s => createHash('sha256').update(typeof s === 'string' ? s : canonical(s ?? null)).digest('hex');
 const now = () => Date.now();
 
 db.exec(`CREATE TABLE IF NOT EXISTS tool_receipts (id TEXT PRIMARY KEY, kind TEXT, run_id TEXT, approval_id TEXT, agent_id TEXT,
   tool_calls INTEGER, approvals INTEGER, refusals INTEGER, decision TEXT, receipt TEXT, deliverable TEXT, created_at INTEGER)`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_tool_receipts_run ON tool_receipts(run_id)`);
+// V7 (2026-12-07): receipts are chained. Each new row stores the SHA-256 of the previous row's receipt (prev_hash) and
+// its own (hash), and the hash is also signed inside the receipt (rSan.prevHash), so deleting or reordering a row is
+// detected by verifyChain(). Rows from before the chain have NULL here and still verify one by one.
+for (const col of ['prev_hash TEXT', 'hash TEXT', 'seq INTEGER']) {
+  try { db.exec(`ALTER TABLE tool_receipts ADD COLUMN ${col}`); } catch (e) { if (!/duplicate column/i.test(e.message)) throw e; }
+}
+db.exec(`CREATE INDEX IF NOT EXISTS idx_tool_receipts_seq ON tool_receipts(seq)`);
 
 let kp = null;
-/** Chandra's receipt signing key: made once, kept beside the database. */
+/** Chandra's receipt signing key: made once (or migrated from the old file), kept in data/keys. */
 export function signingKey() {
   if (kp) return kp;
-  mkdirSync(DIR, { recursive: true });
-  if (existsSync(KEY_FILE)) {
-    const k = JSON.parse(readFileSync(KEY_FILE, 'utf8'));
-    kp = keypairFromSeedHex(k.seedHex);
-  } else {
-    kp = generateEd25519Keypair();
-    writeFileSync(KEY_FILE, JSON.stringify({ seedHex: kp.seedHex, publicKeyHex: kp.publicKeyHex, fxId: kp.fxId, createdAt: new Date().toISOString(),
-      note: 'Chandra tool-call receipt signing key. Private: never share this file. The public key is served at /api/receipts/key.' }, null, 1), { encoding: 'utf8', mode: 0o600 });
+  const file = join(KEYS_DIR, KEY_NAME);
+  if (existsSync(file)) {
+    const k = JSON.parse(readFileSync(file, 'utf8'));
+    const next = keypairFromSeedHex(unsealSecret(k.seed).toString('hex'));
+    if (k.publicKeyHex && next.publicKeyHex !== k.publicKeyHex) throw new Error('receipt signing key does not match its stored public key');
+    kp = next;
+    if (existsSync(LEGACY_KEY_FILE)) shredFile(LEGACY_KEY_FILE);   // an interrupted migration left the old copy
+    return kp;
   }
+  let seedHex, createdAt = new Date().toISOString(), migratedFrom = null;
+  if (existsSync(LEGACY_KEY_FILE)) {
+    const old = JSON.parse(readFileSync(LEGACY_KEY_FILE, 'utf8'));
+    if (!/^[0-9a-f]{64}$/i.test(old.seedHex || '')) throw new Error('legacy receipt signing key is malformed; left in place');
+    seedHex = old.seedHex; createdAt = old.createdAt || createdAt; migratedFrom = 'data/receipts/signing-key.json';
+  } else seedHex = generateEd25519Keypair().seedHex;
+  const next = keypairFromSeedHex(seedHex);
+  writeSecretFile(KEY_NAME, JSON.stringify({ v: 2, publicKeyHex: next.publicKeyHex, fxId: next.fxId, createdAt, ...(migratedFrom ? { migratedFrom, migratedAt: new Date().toISOString() } : {}),
+    seed: sealSecret(Buffer.from(seedHex, 'hex')),
+    note: 'Chandra tool-call receipt signing key. Private: never share this file. The public key is served at /api/receipts/key.' }, null, 1));
+  // read it back through the same path before the old copy goes
+  const back = JSON.parse(readFileSync(file, 'utf8'));
+  if (unsealSecret(back.seed).toString('hex') !== seedHex.toLowerCase()) throw new Error('receipt signing key did not round-trip; old key left in place');
+  if (migratedFrom) shredFile(LEGACY_KEY_FILE);
+  kp = next;
   return kp;
+}
+/** Where the key lives and how it is protected (no secret). */
+export function signingKeyInfo() {
+  const file = join(KEYS_DIR, KEY_NAME);
+  signingKey();
+  const k = JSON.parse(readFileSync(file, 'utf8'));
+  return { file, protection: k.seed?.protection, publicKeyHex: k.publicKeyHex, migratedFrom: k.migratedFrom || null };
 }
 export const publicKey = () => ({ publicKeyHex: signingKey().publicKeyHex, fxId: signingKey().fxId, spec: 'sva-er/1', library: '@eyeoverthink/sva-gate 2.0.1' });
 
@@ -91,11 +124,8 @@ export function receiptForApproval({ approvalId, runId, tool, args, decision, re
       rSan.resultSha256 = sha(result ?? null); rSan.ok = !result?.error;
       events.push({ kind: 'tool.call', ts: iso(now()), actor: agentId || 'chandra', data: { tool, argsSha256, resultSha256: rSan.resultSha256, ok: rSan.ok, ...(ms != null ? { ms } : {}), approvedBy: 'human' } });
     }
-    const { receipt, deliverable } = mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `approval_${approvalId}`, rSan, events, keypair: k });
-    const id = 'rc-' + randomUUID().slice(0, 12);
-    db.prepare(`INSERT INTO tool_receipts (id, kind, run_id, approval_id, agent_id, tool_calls, approvals, refusals, decision, receipt, deliverable, created_at)
-      VALUES (?, 'approval', ?, ?, ?, ?, 1, 0, ?, ?, ?, ?)`).run(id, runId || null, approvalId, agentId, decision === 'approved' ? 1 : 0, decision, JSON.stringify(receipt), deliverable, t);
-    return id;
+    return insertChained({ kind: 'approval', runId: runId || null, approvalId, agentId, toolCalls: decision === 'approved' ? 1 : 0, approvals: 1, refusals: 0, decision, t },
+      chain => mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `approval_${approvalId}`, rSan: { ...rSan, chain }, events, keypair: k }));
   } catch (e) { console.error('[receipts] approval:', e.message); return null; }
 }
 
@@ -115,12 +145,57 @@ export function receiptForRun(runId, { status = 'done', reply = '', agentId = nu
     const blocks = p.events.filter(e => e.kind === 'policy.clinical.blocked').length;
     if (sealed) rSan.redactions = sealed;
     if (blocks) rSan.policyBlocks = blocks;
-    const { receipt, deliverable } = mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `run_${runId}`, rSan, events: p.events, keypair: k });
-    const id = 'rc-' + randomUUID().slice(0, 12);
-    db.prepare(`INSERT INTO tool_receipts (id, kind, run_id, approval_id, agent_id, tool_calls, approvals, refusals, decision, receipt, deliverable, created_at)
-      VALUES (?, 'run', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, runId, rSan.agent, calls.length, approvals, refusals, status, JSON.stringify(receipt), deliverable, t);
-    return id;
+    return insertChained({ kind: 'run', runId, approvalId: null, agentId: rSan.agent, toolCalls: calls.length, approvals, refusals, decision: status, t },
+      chain => mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `run_${runId}`, rSan: { ...rSan, chain }, events: p.events, keypair: k }));
   } catch (e) { console.error('[receipts] run:', e.message); return null; }
+}
+
+// ── chain (V7) ──────────────────────────────────────────────────────────────────────────────────────────────────────
+export const GENESIS_HASH = '0'.repeat(64);
+const receiptHash = text => createHash('sha256').update(String(text)).digest('hex');
+/**
+ * Mint and insert one receipt as the next link: in one transaction, read the newest link, sign { seq, prevHash } into
+ * the receipt (rSan.chain, so a row cannot be re-pointed without the key), store prev_hash/hash/seq. Returns the id.
+ */
+const insertChained = (row, mint) => db.transaction(() => {
+  const last = db.prepare('SELECT seq, hash FROM tool_receipts WHERE seq IS NOT NULL ORDER BY seq DESC LIMIT 1').get();
+  const chain = { seq: (last?.seq || 0) + 1, prevHash: last?.hash || GENESIS_HASH };
+  const { receipt, deliverable } = mint(chain);
+  const text = JSON.stringify(receipt), id = 'rc-' + randomUUID().slice(0, 12);
+  db.prepare(`INSERT INTO tool_receipts (id, kind, run_id, approval_id, agent_id, tool_calls, approvals, refusals, decision, receipt, deliverable, created_at, prev_hash, hash, seq)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, row.kind, row.runId, row.approvalId, row.agentId, row.toolCalls, row.approvals, row.refusals, row.decision,
+    text, deliverable, row.t, chain.prevHash, receiptHash(text), chain.seq);
+  return id;
+}).immediate();
+
+/**
+ * Walk the chain oldest → newest. Detects a deleted row (seq gap / prev_hash that names no row), a reordered or
+ * re-pointed row (prev_hash ≠ previous hash, or ≠ the signed rSan.chain), and an edited row (hash or signature).
+ * Rows from before the chain (no seq) are not part of it; check those one by one with verifyReceipt. A deleted
+ * NEWEST row cannot be seen from the chain alone: compare head.hash with a copy kept elsewhere.
+ */
+export function verifyChain({ signatures = true } = {}) {
+  const rows = db.prepare('SELECT id, seq, prev_hash, hash, receipt, deliverable FROM tool_receipts WHERE seq IS NOT NULL ORDER BY seq ASC').all();
+  const problems = [];
+  let prev = null;
+  for (const r of rows) {
+    const where = `${r.id} (seq ${r.seq})`;
+    const expectSeq = prev ? prev.seq + 1 : r.seq;
+    if (prev && r.seq !== expectSeq) problems.push(`${where}: seq jumps from ${prev.seq} — ${r.seq - prev.seq - 1} receipt(s) missing`);
+    const expectPrev = prev ? prev.hash : (r.seq === 1 ? GENESIS_HASH : r.prev_hash);
+    if (r.prev_hash !== expectPrev) problems.push(`${where}: prev_hash does not match the receipt before it (deleted or reordered)`);
+    if (receiptHash(r.receipt) !== r.hash) problems.push(`${where}: receipt text does not match its stored hash (edited)`);
+    let signed = null;
+    try { signed = JSON.parse(r.deliverable)?.chain; } catch {}
+    if (!signed || signed.seq !== r.seq || signed.prevHash !== r.prev_hash) problems.push(`${where}: signed chain link does not match the row`);
+    if (signatures) {
+      const v = verifyReceipt(JSON.parse(r.receipt), r.deliverable);
+      if (v.outcome !== 'verified') problems.push(`${where}: signature check ${v.outcome}`);
+    }
+    if (!prev && r.seq !== 1) problems.push(`${where}: chain starts at seq ${r.seq}, not 1 — the first receipt(s) are missing`);
+    prev = r;
+  }
+  return { ok: problems.length === 0, length: rows.length, head: prev ? { id: prev.id, seq: prev.seq, hash: prev.hash } : null, problems };
 }
 
 /** Verify a receipt against Chandra's own key (pinned): ok only when intact AND signed by this Chandra. */
@@ -162,6 +237,7 @@ export function installReceiptRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
   app.get('/api/receipts/key', route((req, res) => res.json(publicKey())));
   app.get('/api/receipts/stats', route((req, res) => res.json(receiptStats())));
+  app.get('/api/receipts/chain', route((req, res) => res.json(verifyChain({ signatures: req.query.signatures !== '0' }))));
   app.get('/api/receipts', route((req, res) => res.json({ receipts: listReceipts({ limit: req.query.limit, kind: req.query.kind, runId: req.query.runId }) })));
   app.post('/api/receipts/verify', route((req, res) => {
     const { receipt, deliverable = null } = req.body || {};
