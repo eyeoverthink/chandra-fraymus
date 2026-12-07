@@ -40,6 +40,7 @@ export const STEP_KINDS = {
   rig:     { needs: 'image', gives: 'video', fields: [],          required: [],                 about: 'a camera rig with depth over the newest picture (rig: bullet-time, fpv-dive, crane-up): its subject is cut out and moved apart from the background' },
   extend:  { needs: 'video', gives: 'video', fields: ['prompt'],  required: ['prompt'],         about: 'continue the newest clip from its last frame with Wan 2.2 (what happens next); kept only if the join reads as a continuation' },
   episode: { needs: null,    gives: 'video', fields: ['prompt'],  required: [],                 about: 'a multi-act flat (or stick) episode from a premise (`prompt`, default the running summary); `acts` 3–8, `secondsPerAct`' },
+  commercial: { needs: null, gives: 'video', fields: ['prompt'],  required: [],                 about: 'a commercial package from a brief (`prompt`, default the running summary): 16:9, 9:16 and 1:1 in one job, a 15 s cut-down of each, SRT + VTT captions, a music bed ducked under the voice (the newest song when a music step came before, else synthesised), stereo, exact length, −14 LUFS ≤ −1 dBTP; `seconds` (default 30), `logo` (a picture in data/media for the end card), `brand`' },
 };
 export const STEP_KIND_NAMES = Object.keys(STEP_KINDS);
 /** What a make step produces, by its "as" field (Make's own kinds). */
@@ -136,6 +137,13 @@ export const BUILTIN_CHAINS = [
       { kind: 'paint', label: 'Paint', prompt: '{{input}}', look: 'pastoral-anime' },
       { kind: 'restyle', label: 'Restyle', look: 'comic-hybrid' },
       { kind: 'motion', label: 'Bring it to life', prompt: 'gentle natural movement of what is in the picture: {{input}}', seconds: 3 },
+    ],
+  },
+  {
+    id: 'brief-to-commercial', name: 'Brief → commercial package',
+    description: 'Turn a brief into a 30 s commercial in every shape (16:9, 9:16, 1:1), each with a 15 s cut-down, captions files and a music bed under the voice — one job.',
+    steps: [
+      { kind: 'commercial', label: 'Make the commercial package', prompt: '{{input}}', seconds: 30 },
     ],
   },
   {

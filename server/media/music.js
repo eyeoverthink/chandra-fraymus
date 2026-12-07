@@ -32,6 +32,7 @@ import { chatOllama } from '../commerce/shared.js';
 import { pickWorker, runOnWorker } from './workers.js';
 import { noteMedia } from './media-meta.js';
 import { masterAudio, encodeUnderCeiling, MUSIC_MASTER } from './loudness.js';
+import { buildClearance } from './clearance.js';
 
 const clip = (s, n) => String(s ?? '').slice(0, n);
 const now = () => Date.now();
@@ -207,7 +208,9 @@ export function lyricRecall(lyrics, segments) {
   for (const w of want) { const n = heard.get(w) || 0; if (n > 0) { found++; heard.set(w, n - 1); } else missed.push(w); }
   return { recall: +(found / want.length).toFixed(3), lyricWords: want.length, heardWords: wordsOf((segments || []).map(s => s.text).join(' ')).length, missed: [...new Set(missed)].slice(0, 12) };
 }
-export const MIN_RECALL = 0.4, GOOD_RECALL = 0.7;
+// a vocal take must be heard singing at least 60 % of its lyric words (0.4 until the R3 audit, 2026-12-07: a take a
+// listener could follow for only 40 % of its words still passed; the audited song measured 0.66)
+export const MIN_RECALL = 0.6, GOOD_RECALL = 0.7;
 
 /** Hard problems fail an attempt; notes are kept with the song. `heard`: lyricRecall's result, or { error } when the words could not be checked. */
 export const MIN_LENGTH_SHARE = 0.9;
@@ -373,6 +376,16 @@ async function runSong(id, opts) {
     noteMedia(name, 'compose', [`${plan.title} — ${plan.tags}`, { bpm: plan.bpm, key: plan.keyscale, seconds: mastered.seconds, instrumental: plan.instrumental, seed: made.seed, engine: 'ace-step-1.5-turbo', machine: made.receipt?.worker || worker.name }], { source: opts.source });
     const result = { ...check, analysis, heard, mastered: { seconds: mastered.seconds, peak: mastered.peak, ...master }, tries, fixes, writer, attempts, refused, machine: worker.name, seconds: +((now() - t0) / 1000).toFixed(1) };
     writeFileSync(join(dir, 'lineage.json'), JSON.stringify({ id, request: opts.request, plan, result, file: name, sha256: made.sha256, madeAt: new Date().toISOString() }, null, 2));
+    // clearance.json: model, seed, lineage hash, file hashes, lyric originality, signed (clearance.js); never fails the song
+    try {
+      const index = db.prepare(`SELECT id, plan FROM music_jobs WHERE id != ? AND plan IS NOT NULL ORDER BY created_at DESC LIMIT 500`).all(id).map(r => ({ id: r.id, lyrics: parse(r.plan)?.lyrics || '' })).filter(r => r.lyrics && !/^\s*\[instrumental\]\s*$/i.test(r.lyrics));
+      const c = buildClearance({ song: { id, title: plan.title }, model: { name: 'ace-step-1.5-turbo', licence: 'as published with the ACE-Step 1.5 weights (read the model card before release)' }, seed: made.seed,
+        files: [{ path: join(MUSIC_DIR, `${base}.wav`), role: 'master' }, { path: join(MUSIC_DIR, `${base}.mp3`), role: 'mp3' }, { path: join(MUSIC_DIR, `${base}.m4a`), role: 'aac' }, { path: join(dir, 'song.flac'), role: 'generated' }],
+        lineage: join(dir, 'lineage.json'), lyrics: plan.lyrics, instrumental: !!plan.instrumental, recall: heard?.recall ?? null, index });
+      writeFileSync(join(dir, 'clearance.json'), JSON.stringify(c, null, 2));
+      writeFileSync(join(MUSIC_DIR, `${base}.clearance.json`), JSON.stringify(c, null, 2));
+      result.clearance = { file: `${base}.clearance.json`, lyricsOriginal: c.lyrics.originality.ok, worstShare: c.lyrics.originality.worst?.share ?? 0, files: c.files.length };
+    } catch (e) { console.error('[music] clearance:', e.message); result.clearance = { error: clip(e.message, 200) }; }
     setM(id, { status: 'completed', stage: 'done', file: name, check_result: result, completed_at: now() });
     emit({ action: 'music_ready', id, file: name, title: plan.title });
   } catch (e) {

@@ -8,9 +8,9 @@
  * samples, `writeWavStereo`. `addSoundPass(in, out, opts)` lays them under a video with ffmpeg.
  */
 import { spawn } from 'node:child_process';
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { loudnessTarget, measureLoudnorm, loudnormSecondPass, measureFileLoudness, judgeLoudness } from './loudness.js';
+import { loudnessTarget, measureFileLoudness, judgeLoudness, deliverAudio } from './loudness.js';
 
 export const SR = 48000;
 export const BEDS = {
@@ -159,14 +159,20 @@ export async function addSoundPass(inPath, outPath, { prompt = '', bed = null, h
     ? '[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[voice][key];[1:a]volume=0.5[bed];[bed][key]sidechaincompress=threshold=0.02:ratio=10:attack=15:release=450[ducked];[voice][ducked]amix=inputs=2:normalize=0:duration=first'
     : `[1:a]atrim=duration=${v.seconds.toFixed(3)}`;
   const target = loudnessTarget(loudness || (v.audio ? 'web' : 'ambience'));
-  const inputs = ['-i', inPath, '-i', wav];
-  const pass1 = await measureLoudnorm({ inputs, graph, target });
-  await run('ffmpeg', ['-y', '-v', 'error', ...inputs, '-filter_complex', `${graph},${loudnormSecondPass(target, pass1)},aresample=48000[a]`,
-    '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-shortest', outPath]);
+  // the mix is written out, then delivered like every other soundtrack (loudness.js deliverAudio): a limiter when the
+  // gain needs one, a linear second pass, stereo AAC held under the true-peak ceiling. The bare second pass this replaced
+  // shipped −14.0 LUFS at −0.8 dBTP over a −1 dBTP ceiling (R3 audit 2026-12-07).
+  const premix = join(dir, `sound-premix-${process.pid}-${Date.now()}.wav`), aac = join(dir, `sound-mix-${process.pid}-${Date.now()}.m4a`);
+  let d;
+  try {
+    await run('ffmpeg', ['-y', '-v', 'error', '-i', inPath, '-i', wav, '-filter_complex', `${graph},aresample=48000[a]`, '-map', '[a]', '-c:a', 'pcm_f32le', premix]);
+    d = await deliverAudio({ input: premix, output: aac, workDir: dir, target });
+    await run('ffmpeg', ['-y', '-v', 'error', '-i', inPath, '-i', aac, '-map', '0:v', '-map', '1:a', '-c', 'copy', '-shortest', '-movflags', '+faststart', outPath]);
+  } finally { for (const f of [premix, aac, d?.masterWav, d?.scratch]) if (f) rmSync(f, { force: true }); }
   const after = await info(outPath);
   if (!after.audio) throw new Error('the sound pass produced no audio track');
   let measured = null; try { measured = await measureFileLoudness(outPath); } catch (e) { console.error('[sound-pass] loudness:', e.message); }
   const judged = judgeLoudness(measured, target);
-  return { bed: chosen.bed, about: BEDS[chosen.bed], why: chosen.why, hitAt: hit, ducked: v.audio, seconds: after.seconds, wav,
-    loudness: { target, measured, ok: judged.ok, detail: judged.detail, method: 'two-pass loudnorm, linear' } };
+  return { bed: chosen.bed, about: BEDS[chosen.bed], why: chosen.why, hitAt: hit, ducked: v.audio, seconds: after.seconds, wav, channels: 2,
+    loudness: { target, measured, ok: judged.ok, problems: judged.problems, detail: judged.detail, limiter: d.master.limiter, method: d.method } };
 }

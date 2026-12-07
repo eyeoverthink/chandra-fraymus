@@ -12,7 +12,7 @@
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { FORMATS, LAYOUT, SETTINGS } from './kit.js';
 import { alignLoops, lerpHex } from './morph.js';
@@ -20,7 +20,8 @@ import { silhouetteOf } from './silhouette.js';
 import { shotSvg, layoutOf } from './scene.js';
 import { RATE, readWav, writeWav, trimSilence, conformSoundtrack, synthSfx, longestSilence, captionTimeline } from './audio.js';
 import { FLAT_PACE } from './plan.js';
-import { loudnessTarget, measureLoudnorm, loudnormSecondPass, measureFileLoudness, judgeLoudness } from '../loudness.js';
+import { loudnessTarget, measureFileLoudness, judgeLoudness, deliverAudio } from '../loudness.js';
+import { rmSync } from 'node:fs';
 import { CONFORM_TOLERANCE } from '../conform.js';
 
 const execFileAsync = promisify(execFile);
@@ -61,13 +62,62 @@ function signature(data, w, h) {
 const sigDiff = (a, b) => { let d = 0; for (let i = 0; i < a.length; i++) d += Math.abs(a[i] - b[i]); return d / a.length; };
 const sigSpread = a => { let mn = 255, mx = 0; for (const v of a) { mn = Math.min(mn, v); mx = Math.max(mx, v); } return mx - mn; };
 
+const runFf = args => new Promise((res, rej) => {
+  const p = spawn('ffmpeg', args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }); let err = '';
+  p.stderr.on('data', d => { err = (err + d).slice(-3000); }); p.on('error', rej);
+  p.on('close', c => (c === 0 ? res() : rej(new Error(`ffmpeg exited ${c}: ${err.trim().slice(-300)}`))));
+});
+
+/**
+ * The ffmpeg graph that lays stems under the voice (input 0, mono): each stem stereo at 48 kHz, its gain applied, and
+ * (`duck: true`) sidechain-compressed by the voice so a music bed dips while words are spoken. Pure.
+ * @param under [{ gainDb = 0, duck = false }]   in input order 1..n
+ */
+export function underGraph(under) {
+  const ducked = under.map((u, i) => (u.duck ? i : -1)).filter(i => i >= 0);
+  const parts = [`[0:a]aresample=48000,pan=stereo|c0=c0|c1=c0,asplit=${1 + ducked.length}[v]${ducked.map(i => `[k${i}]`).join('')}`];
+  under.forEach((u, i) => {
+    const g = Number.isFinite(u.gainDb) ? u.gainDb : 0;
+    parts.push(`[${i + 1}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${g.toFixed(2)}dB${u.duck ? `[b${i}];[b${i}][k${i}]sidechaincompress=threshold=0.02:ratio=8:attack=25:release=450:makeup=1` : ''}[s${i}]`);
+  });
+  parts.push(`[v]${under.map((_, i) => `[s${i}]`).join('')}amix=inputs=${1 + under.length}:normalize=0:duration=first[mix]`);
+  return parts.join(';');
+}
+
+/**
+ * The film's soundtrack as delivered (stereo AAC, −14 LUFS, true peak under the ceiling, measured): the voice track,
+ * any stems laid under it (a music bed ducked under the voice, an impact), mastered with loudness.js deliverAudio.
+ */
+export async function deliverSoundtrack({ voiceWav, under = [], workDir, target = null, out = null }) {
+  const lt = loudnessTarget(target), output = out || join(workDir, 'soundtrack.m4a');
+  let input = voiceWav, premix = null;
+  if (under.length) {
+    premix = join(workDir, 'soundtrack-premix.wav');
+    await runFf(['-hide_banner', '-nostats', '-y', '-i', voiceWav, ...under.flatMap(u => ['-i', u.file]), '-filter_complex', underGraph(under), '-map', '[mix]', '-c:a', 'pcm_f32le', '-ar', '48000', premix]);
+    input = premix;
+  }
+  const d = await deliverAudio({ input, output, workDir, target: lt, preFilter: under.length ? null : 'aresample=48000,pan=stereo|c0=c0|c1=c0' });
+  for (const f of [d.masterWav, d.scratch, premix]) if (f) rmSync(f, { force: true });
+  return { file: output, target: lt, firstPass: d.master.firstPass, limiter: d.master.limiter, secondPass: d.master.secondPass, measured: d.measured, judged: d.judged, encode: d.encode, channels: 2, under: under.map(u => ({ file: basename(u.file), gainDb: u.gainDb ?? 0, duck: !!u.duck })), method: d.method };
+}
+
+/** The brand logo for shots that show it (`shot.logo`): drawn over the frame above the cast, popping in. */
+function logoBox(format, w, h, t) {
+  const L = LAYOUT[format] || LAYOUT['16:9'], size = Math.min(w, h) * (format === '16:9' ? 0.42 : 0.45);
+  const x = t < 0.1 ? 0 : Math.min(1, (t - 0.1) / 0.45), c = x - 1, k = 1 + c * c * (2.7 * c + 1.7);
+  return { cx: w / 2, cy: h * (L.label + 0.16), size: size * Math.max(0, k) };
+}
+
 /**
  * Render the film.
  * @param shots     checked shots from plan.js
  * @param lineWavs  one WAV file per shot (any 16-bit PCM rate; resampled by the caller to 24 kHz mono)
- * @returns {{ file, seconds, frames, renderSeconds, timeline, audio: {seconds, longestGap, longestSilence}, signatures }}
+ * @param under     stems laid under the voice: [{ file, gainDb, duck }] (a music bed ducked under the words, a hit)
+ * @param audio     a soundtrack another shape of the same film already delivered (deliverSoundtrack's result): reused
+ * @param brand     { logo: path to a PNG/JPEG, name } — drawn in every shot with `logo: true`
+ * @returns {{ file, seconds, frames, renderSeconds, timeline, audio: {seconds, longestGap, longestSilence}, signatures, loudness }}
  */
-export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null }) {
+export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null, under = [], audio = null, brand = null }) {
   const [w, h] = FORMATS[format] || FORMATS['16:9'];
   const lines = lineWavs.map((p, k) => { const { samples, rate } = readWav(readFileSync(p)); if (rate !== RATE) throw new Error(`line ${k + 1} is ${rate} Hz; the soundtrack is built at ${RATE}`); return { samples: trimSilence(samples, rate) }; });
   if (lines.length !== shots.length) throw new Error(`${lines.length} recorded lines for ${shots.length} shots`);
@@ -81,13 +131,23 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
   const total = target ? Math.round(target * fps) : Math.ceil(tl.seconds * fps);
   const t0 = Date.now();
 
-  // two-pass loudness: the soundtrack is measured first, then one linear gain brings it to the target (−14 LUFS, −1 dBTP
-  // unless broadcast is asked). Single-pass loudnorm left a 20 s spot at −17.2 LUFS while claiming −14.
+  // the soundtrack as delivered, before a frame is drawn: stereo, mastered to the target (−14 LUFS unless broadcast is
+  // asked) with a limiter when the gain needs one, then a linear second pass, the AAC held under the true-peak ceiling.
+  // A bare loudnorm second pass over the peak-normalised voice fell back to dynamic mode and left every film at −16.3.
+  // Silence (a silent film) is not mastered: there is nothing to bring up.
   const lt = loudnessTarget(loudness);
-  const pass1 = await measureLoudnorm({ inputs: ['-i', audioPath], target: lt });
-  const af = `${loudnormSecondPass(lt, pass1)},aresample=48000`;
-  const ff = spawn('ffmpeg', ['-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-r', String(fps), '-i', 'pipe:0', '-i', audioPath,
-    '-af', af, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-shortest', ...(target ? ['-t', String(target)] : []), outPath], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
+  let delivered = audio;
+  if (!delivered) {
+    const silent = !track.mix.some(x => Math.abs(x) > 1e-4) && !under.length;
+    if (silent) {
+      const file = join(workDir, 'soundtrack.m4a');
+      await runFf(['-hide_banner', '-nostats', '-y', '-i', audioPath, '-af', 'aresample=48000,pan=stereo|c0=c0|c1=c0', '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000', file]);
+      delivered = { file, target: lt, firstPass: { integrated: null }, measured: null, silent: true, method: 'silent: not mastered' };
+    } else delivered = await deliverSoundtrack({ voiceWav: audioPath, under, workDir, target: lt });
+  }
+  const logo = brand?.logo && existsSync(brand.logo) ? await loadImage(readFileSync(brand.logo)) : null;
+  const ff = spawn('ffmpeg', ['-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-r', String(fps), '-i', 'pipe:0', '-i', delivered.file,
+    '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'copy', '-shortest', ...(target ? ['-t', String(target)] : []), outPath], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
   let ffErr = ''; ff.stderr.on('data', d => { ffErr = (ffErr + d).slice(-2000); });
   const done = new Promise((res, rej) => { ff.on('error', rej); ff.on('close', code => (code === 0 ? res() : rej(new Error(`ffmpeg ended with code ${code}: ${ffErr.trim().slice(-300)}`)))); });
   ff.stdin.on('error', () => { /* reported through the close code */ });
@@ -113,6 +173,10 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
       const svg = shotSvg(shots[k], t - span.from, { format, dur: span.to - span.from, caption: showing ? { words: cap.words, hot } : null, figures, morph: morphs[k] });
       const img = await loadImage(Buffer.from(svg));
       ctx.drawImage(img, 0, 0, w, h);
+      if (logo && shots[k].logo) {
+        const b = logoBox(format, w, h, t - span.from), r = Math.min(b.size / logo.width, b.size / logo.height);
+        if (r > 0) ctx.drawImage(logo, b.cx - logo.width * r / 2, b.cy - logo.height * r / 2, logo.width * r, logo.height * r);
+      }
       const data = ctx.getImageData(0, 0, w, h).data;
       const local = t - span.from, len = span.to - span.from, s = sigs[k];
       if (!s.first && local >= Math.min(0.2, len * 0.3)) s.first = signature(data, w, h);
@@ -132,7 +196,8 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
   // the held end is not a hole in the narration: silence is measured over the spoken part only
   const spokenSeconds = track.conform ? track.conform.target - track.conform.hold : track.seconds;
   return { file: outPath, seconds: +onDisk.toFixed(3), plannedSeconds: +tl.seconds.toFixed(3), targetSeconds: target, conform: track.conform, frames: total, fps, width: w, height: h, renderSeconds: +((Date.now() - t0) / 1000).toFixed(1), timeline: tl,
-    loudness: { target: lt, firstPass: { integrated: pass1.input_i, truePeak: pass1.input_tp, lra: pass1.input_lra }, measured, method: 'two-pass loudnorm, linear' },
+    loudness: { target: lt, firstPass: delivered.firstPass, limiter: delivered.limiter || null, measured, soundtrack: delivered.measured, channels: 2, method: delivered.method },
+    delivered,
     audio: { seconds: track.seconds, longestGap: +track.longestGap.toFixed(2), longestSilence: +longestSilence(track.mix.subarray(0, Math.round(spokenSeconds * RATE))).toFixed(2), path: audioPath }, signatures: sigs,
     morphs: morphs.map((m, k) => (m ? { shot: k + 1, from: shots[k].morphFrom, to: shots[k].morphTo } : null)).filter(Boolean) };
 }
@@ -144,10 +209,11 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
 export async function checkFilm({ shots, format, render }) {
   const out = [], add = (name, ok, detail, hard = true) => out.push({ name, ok: !!ok, detail, hard });
   let probed = null;
-  try { const { stdout } = await execFileAsync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,width,height', '-of', 'json', render.file], { timeout: 30_000, windowsHide: true }); probed = JSON.parse(stdout); } catch (e) { add('the file opens', false, e.message.slice(0, 120)); }
+  try { const { stdout } = await execFileAsync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,width,height,channels', '-of', 'json', render.file], { timeout: 30_000, windowsHide: true }); probed = JSON.parse(stdout); } catch (e) { add('the file opens', false, e.message.slice(0, 120)); }
   if (probed) {
     const dur = Number(probed.format?.duration), v = (probed.streams || []).find(s => s.codec_type === 'video'), a = (probed.streams || []).find(s => s.codec_type === 'audio');
     add('the file opens', !!v && !!a, `${v ? `${v.width}x${v.height} video` : 'no video'}, ${a ? 'sound' : 'no sound'}`);
+    if (a) add('the sound is stereo', Number(a.channels) === 2, `${a.channels} channel${Number(a.channels) === 1 ? '' : 's'}`);
     const planned = render.plannedSeconds ?? render.seconds;
     add('length matches the soundtrack', Math.abs(dur - planned) <= 0.35, `${dur.toFixed(2)} s on disk, ${planned.toFixed(2)} s planned`);
     if (render.targetSeconds) {

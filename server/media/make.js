@@ -51,6 +51,9 @@ import { RULES as FLAT_RULES, titleFitsSubject, askedSeconds } from './flat/plan
 import { voiceBreaker, withVoiceRetry } from './voice-breaker.js';
 import { getSong, MUSIC_DIR } from './music.js';
 import { renderLyricVideo, lyricSections } from './lyric-video.js';
+import { commercialPlan, commercialScript, finishCommercial, makeCommercial, SHAPES } from './commercial.js';
+/** "a 30 second commercial" → 30; null when the sentence names no length. */
+const askedFromText = text => { const m = /\b(\d{1,3})\s*(?:-|\s)?(?:s|sec|secs|second|seconds)\b/i.exec(String(text || '')); return m ? Number(m[1]) : null; };
 import { offlineWikiSource, offlineWikiConfig } from './offline-wiki.js';
 import { kiwixHttpSource, kiwixHttpConfig } from './kiwix-http.js';
 import { CAST as FLAT_CAST } from './flat/kit.js';
@@ -660,6 +663,34 @@ async function withFacts(plan) {
 const WHOLE_ARTICLE = new WeakMap();
 const FACTS_MORE_CHARS = Math.max(0, Number(process.env.CREATION_FACTS_MORE_CHARS ?? 4000));
 
+/** The narrator: one line per shot (one engine for the whole film), each a 24 kHz mono WAV, so every line's start is known exactly. */
+async function voiceShots(id, shots, dir, picked) {
+  const t0 = now(), lineWavs = [], engines = new Set(), voices = new Set();
+  for (const [i, s] of shots.entries()) {
+    if (cancelled.has(id)) throw new Error('cancelled');
+    setJob(id, { stage: `voicing line ${i + 1} of ${shots.length}`, progress: 0.06 + 0.2 * i / shots.length });
+    const wav = join(dir, `line-${String(i + 1).padStart(2, '0')}.wav`);
+    if (picked.engine === 'silent') {
+      // a silent film still needs time for each caption to be read: quiet of the length the words would take
+      const secs = Math.max(1.2, s.say.split(/\s+/).length / 2.75);
+      await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono', '-t', secs.toFixed(2), '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
+      engines.add('silent');
+    } else if (picked.engine === 'voicestudio') {
+      const { buf, ext } = await speakWithVoiceStudio(s.say, VS_VOICES.hero);
+      const raw = wav.replace(/\.wav$/, `.src.${ext}`); writeFileSync(raw, buf);
+      await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', raw, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
+      try { rmSync(raw, { force: true }); } catch (_) { /* the converted copy is what matters */ }
+      engines.add('voicestudio'); voices.add(`narrator: ${VS_VOICES.hero}`);
+    } else {
+      const spoken = await ttsSpeak(s.say, TTS_ENGINE ? { ...VOICES.hero, engine: TTS_ENGINE } : VOICES.hero);
+      await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', spoken.path, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
+      engines.add(spoken.engine || 'unknown'); if (spoken.voice) voices.add(`narrator: ${spoken.voice}`);
+    }
+    lineWavs.push(wav);
+  }
+  return { lineWavs, engines, voices, synthSeconds: +((now() - t0) / 1000).toFixed(1) };
+}
+
 /**
  * The flat vector look: plan → check against the numbered rules → record each line → cut the pictures to the
  * words → render on the CPU → measure the film. Nothing here uses the graphics card or the video studio.
@@ -684,31 +715,7 @@ async function makeFlat(id, plan, opts) {
   writeFileSync(join(dir, 'shots.json'), JSON.stringify({ title: script.title, shots, rules: script.rules }, null, 1), 'utf8');
   setJob(id, { script: shots.map((s, i) => `${i + 1}. ${s.say}`).join('\n'), title: script.title, stage: 'voicing', progress: 0.06 });
 
-  // The voice: one narrator, one line per shot, so the start of every line is known exactly.
-  const t0 = now(), lineWavs = [], engines = new Set(), voices = new Set();
-  for (const [i, s] of shots.entries()) {
-    if (cancelled.has(id)) throw new Error('cancelled');
-    setJob(id, { stage: `voicing line ${i + 1} of ${shots.length}`, progress: 0.06 + 0.2 * i / shots.length });
-    const wav = join(dir, `line-${String(i + 1).padStart(2, '0')}.wav`);
-    if (picked.engine === 'silent') {
-      // a silent film still needs time for each caption to be read: quiet of the length the words would take
-      const secs = Math.max(1.2, s.say.split(/\s+/).length / 2.75);
-      await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono', '-t', secs.toFixed(2), '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
-      engines.add('silent');
-    } else if (picked.engine === 'voicestudio') {
-      const { buf, ext } = await speakWithVoiceStudio(s.say, VS_VOICES.hero);
-      const raw = wav.replace(/\.wav$/, `.src.${ext}`); writeFileSync(raw, buf);
-      await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', raw, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
-      try { rmSync(raw, { force: true }); } catch (_) { /* the converted copy is what matters */ }
-      engines.add('voicestudio'); voices.add(`narrator: ${VS_VOICES.hero}`);
-    } else {
-      const spoken = await ttsSpeak(s.say, TTS_ENGINE ? { ...VOICES.hero, engine: TTS_ENGINE } : VOICES.hero);
-      await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', spoken.path, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
-      engines.add(spoken.engine || 'unknown'); if (spoken.voice) voices.add(`narrator: ${spoken.voice}`);
-    }
-    lineWavs.push(wav);
-  }
-  const synthSeconds = +((now() - t0) / 1000).toFixed(1);
+  const { lineWavs, engines, voices, synthSeconds } = await voiceShots(id, shots, dir, picked);
 
   setJob(id, { stage: 'drawing', progress: 0.28 });
   const master = join(outDir, `${script.title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'film'}_master.mp4`);
@@ -806,7 +813,7 @@ async function runJob(id, opts) {
   try {
     if (!plan.kind) { const k = await decideKind(plan.request); plan = settleKind(plan, k.kind, k.why); setJob(id, { plan: JSON.stringify(plan), kind: plan.kind }); }
     emit({ action: 'creation_started', id, kind: plan.kind, style: plan.style });
-    const output = plan.kind === 'page' ? await makePage(id, plan) : plan.style === LYRIC_STYLE ? await makeLyricVideo(id, plan) : isVector(plan.style) ? await makeFlat(id, plan, opts) : plan.kind === 'still' && plan.style !== 'comic' ? await makeStill(id, plan, opts) : await makeVideo(id, plan, opts);
+    const output = plan.kind === 'page' ? await makePage(id, plan) : plan.commercial ? await makeCommercialJob(id, plan, opts) : plan.style === LYRIC_STYLE ? await makeLyricVideo(id, plan) : isVector(plan.style) ? await makeFlat(id, plan, opts) : plan.kind === 'still' && plan.style !== 'comic' ? await makeStill(id, plan, opts) : await makeVideo(id, plan, opts);
     if (cancelled.has(id)) throw new Error('cancelled');
     const seconds = +((now() - t0) / 1000).toFixed(1);
     // error cleared: a job another process wrongly closed and that then finished must not read "completed" + an error
@@ -848,7 +855,12 @@ async function makeLyricVideo(id, plan) {
   setJob(id, { stage: 'timing the words and rendering both sizes', progress: 0.1 });
   const segments = Array.isArray(s.check?.heard?.transcript) ? s.check.heard.transcript : null;
   const dir = join(CREATIONS_DIR, id); mkdirSync(dir, { recursive: true });
-  const v = await renderLyricVideo({ audio: join(MUSIC_DIR, s.file), lyrics: s.plan.lyrics, segments, outDir: dir, base: 'lyric', title: s.plan.title || '', sizes: plan.sizes });
+  const v = await renderLyricVideo({ audio: join(MUSIC_DIR, s.file), lyrics: s.plan.lyrics, segments, outDir: dir, base: 'lyric', title: s.plan.title || '', sizes: plan.sizes, unsung: plan.unsung === 'grey' ? 'grey' : 'hide' });
+  // the words on screen must be the words sung at that time: a video that fails the check is not put on the shelf
+  if (v.sync.ok === false) {
+    writeFileSync(join(dir, 'lineage.json'), JSON.stringify({ id, song: s.id, songFile: s.file, render: v, kept: false }, null, 2), 'utf8');
+    throw new Error(`the lyric video was made but its words are not in sync with the singing (${v.sync.detail}); it was not added to the library and is kept for inspection in ${dir}`);
+  }
   const names = {};
   for (const [key, f] of Object.entries(v.files)) {
     const name = mediaName('mp4'); copyFileSync(join(dir, f.file), join(VIDEO_DIR, name)); names[key] = name;
@@ -856,7 +868,72 @@ async function makeLyricVideo(id, plan) {
   }
   writeFileSync(join(dir, 'lineage.json'), JSON.stringify({ id, song: s.id, songFile: s.file, render: v, files: names }, null, 2), 'utf8');
   const main = names[plan.format] || names['16:9'];
-  return { kind: 'video', file: main, url: `/api/hermes/artifacts/media?kind=video&id=${main}`, files: names, title: s.plan.title, seconds: v.seconds, timing: v.timing, note: v.note, lines: v.lines.length };
+  return { kind: 'video', file: main, url: `/api/hermes/artifacts/media?kind=video&id=${main}`, files: names, title: s.plan.title, seconds: v.seconds, timing: v.timing, note: v.note, lines: v.lines.length,
+    sung: v.anchored, written: v.written, unsung: v.unsung, sync: v.sync };
+}
+
+// ── commercial package (commercial.js) ──────────────────────────────────────────────────────────────
+const COMMERCIAL_STYLE = 'commercial';
+
+/** Queue a commercial: one brief → three shapes + 15 s cut-downs + SRT/VTT in one job. Refused with a reason when an asset is missing. */
+function queueCommercial({ text, seconds, format, commercial = {}, scenes = null, title = null, source, agentId }) {
+  const secs = Math.round(Math.min(120, Math.max(10, Number(seconds) || 30)));
+  const c = commercial || {};
+  const logo = c.logo ? String(c.logo) : null, brandName = c.brand ? clip(String(c.brand), 60) : null;
+  let music = c.music ? String(c.music) : null;
+  const base = { request: text, kind: 'video', style: 'flat', format: ['9:16', '1:1'].includes(format) ? format : '16:9', voice: c.voice || null, decided: { style: { value: COMMERCIAL_STYLE, why: 'a commercial was asked for' } }, notes: [] };
+  const plan0 = { ...base, seconds: secs };
+  const no = (reason, message) => ({ accepted: false, reason, message, plan: plan0, summary: message });
+  if (logo && (!/^[\w.-]{1,120}\.(png|jpe?g|webp)$/i.test(logo) || !existsSync(join(MEDIA_DIR, logo)))) return no('no_logo', 'logo must be the file name of a picture already in data/media (the brand kit)');
+  if (music && /^music-[\w-]+$/.test(music)) { const s = getSong(music); if (!s?.file || s.status !== 'completed') return no('song_not_ready', `Song ${music} is not a finished song.`); music = s.file; }
+  if (music && (!/^[\w.-]{1,160}\.(mp3|m4a|wav|flac)$/i.test(music) || !existsSync(join(MUSIC_DIR, music)))) return no('no_music', `music must be a finished music job id or a file in data/music (${clip(music, 60)} is neither)`);
+  const brand = { name: brandName, logo, props: Array.isArray(c.props) ? c.props.map(p => clip(String(p), 30)).slice(0, 8) : [] };
+  const plan = { ...commercialPlan(base, { seconds: secs, brand: logo ? { ...brand } : brand, briefText: text }), commercial: { brand, music, shapes: SHAPES, cutSeconds: secs > 15 ? 15 : null } };
+  const id = `make-${randomUUID().slice(0, 10)}`;
+  db.prepare(`INSERT INTO creation_jobs (id, request, kind, style, status, stage, plan, source, agent_id, created_at) VALUES (?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?)`)
+    .run(id, text, 'video', COMMERCIAL_STYLE, JSON.stringify(plan), source, agentId, now());
+  const opts = { scenes: Array.isArray(scenes) ? scenes.slice(0, 30) : null, title: title ? clip(title, 60) : null };
+  tail = tail.then(() => withOrigin({ via: id }, () => runJob(id, opts))).catch(e => console.error('[creation] queue:', e.message));
+  const summary = `a ${secs} s commercial package: 16:9, 9:16 and 1:1${plan.commercial.cutSeconds ? ', a 15 s cut-down of each' : ''}, SRT and VTT captions, ${music ? `the song ${music} under the voice` : 'a music bed synthesised on this PC'} (ducked), −14 LUFS, true peak ≤ −1 dBTP${logo ? ', the brand logo on the end card' : ''}`;
+  return { accepted: true, id, status: 'queued', plan, summary };
+}
+
+async function makeCommercialJob(id, plan, opts) {
+  const dir = join(CREATIONS_DIR, id), outDir = join(dir, 'out'); mkdirSync(outDir, { recursive: true });
+  const c = plan.commercial, brand = c.brand?.logo ? { ...c.brand, logo: join(MEDIA_DIR, c.brand.logo) } : c.brand;
+  const picked = plan.voice === 'silent' ? { engine: 'silent', why: 'asked for no voice' } : await pickVoiceEngine();
+  let script;
+  if (Array.isArray(opts.scenes) && opts.scenes.length) {
+    script = commercialScript({ title: opts.title, shots: opts.scenes }, { seconds: plan.seconds, brand, briefText: plan.request });
+    if (!script.ok) throw new Error(`the supplied shot list was refused: ${script.reason}`);
+    Object.assign(script, { attempts: 0, writtenBy: 'supplied by the caller', refusals: [] });
+  } else {
+    setJob(id, { stage: 'writing the spot', progress: 0.02 });
+    script = finishCommercial(await writeScript(plan, (attempt, who) => setJob(id, { stage: `writing the spot: ${who}${attempt > 1 ? `, attempt ${attempt}` : ''}` })), brand);
+  }
+  const shots = script.shots;
+  writeFileSync(join(dir, 'shots.json'), JSON.stringify({ title: script.title, shots, rules: script.rules, fixes: script.fixes }, null, 1), 'utf8');
+  setJob(id, { script: shots.map((s, i) => `${i + 1}. ${s.say}`).join('\n'), title: script.title, stage: 'voicing', progress: 0.06 });
+  const { lineWavs, engines, voices, synthSeconds } = await voiceShots(id, shots, dir, picked);
+  const r = await makeCommercial({ title: script.title, shots, lineWavs, seconds: plan.seconds, shapes: c.shapes || SHAPES, outDir, music: c.music ? join(MUSIC_DIR, c.music) : null, brand, cutSeconds: c.cutSeconds,
+    onProgress: (stage, p) => setJob(id, { stage, progress: 0.28 + 0.7 * p }), isCancelled: () => cancelled.has(id) });
+  const voiced = [...engines].join('+') || 'none';
+  const lineage = { job: id, request: plan.request, plan, method: 'commercial: brief, rules (props only from the brief and brand kit), voice, music bed ducked under it, three shapes, captions, cut-down, measured', script: { title: script.title, shots, fixes: script.fixes, writtenBy: script.writtenBy }, voice: { engine: voiced, voices: [...voices], chosen: picked, synthSeconds }, result: r, madeAt: new Date().toISOString() };
+  writeFileSync(join(dir, 'lineage.json'), JSON.stringify(lineage, null, 2), 'utf8');
+  if (!r.ok) throw new Error(`the commercial was made but failed its checks and was not added to the library (${r.problems.slice(0, 4).join('; ')}); it is kept for inspection in ${outDir}`);
+  const files = {};
+  for (const [shape, s] of Object.entries(r.shapes)) {
+    const name = mediaName('mp4'); copyFileSync(join(outDir, s.file), join(VIDEO_DIR, name)); files[shape] = name;
+    noteMedia(name, 'create', [plan.request, { style: COMMERCIAL_STYLE, format: shape, seconds: s.seconds, title: script.title, voice: voiced, job: id, renderer: 'chandra flat renderer (commercial)' }], { source: 'creation' });
+  }
+  const cuts = {};
+  for (const [shape, s] of Object.entries(r.cutdown?.shapes || {})) {
+    const name = mediaName('mp4'); copyFileSync(join(outDir, s.file), join(VIDEO_DIR, name)); cuts[shape] = name;
+    noteMedia(name, 'create', [plan.request, { style: COMMERCIAL_STYLE, format: shape, seconds: s.seconds, cutdown: true, title: script.title, job: id, renderer: 'chandra flat renderer (commercial cut-down)' }], { source: 'creation' });
+  }
+  const main = files[plan.format] || files['16:9'];
+  return { kind: 'video', file: main, url: `/api/hermes/artifacts/media?kind=video&id=${main}`, title: script.title, seconds: r.seconds, files, cutdowns: cuts, captions: { ...r.captions, folder: outDir, cutdown: r.cutdown?.captions || null },
+    music: r.music, soundtrack: r.soundtrack, voice: voiced, folder: dir, renderedOn: 'this PC (CPU)' };
 }
 
 /**
@@ -877,9 +954,11 @@ export function betterToolFor(style, request = '') {
   return null;
 }
 
-export async function createFromRequest({ request, kind, style, seconds, format, palette, voice, backdrops, image, scenes, cast, title, episode = null, facts = null, series = null, citations = true, source = 'api', agentId = null, lengthAsked = null, song = null } = {}) {
+export async function createFromRequest({ request, kind, style, seconds, format, palette, voice, backdrops, image, scenes, cast, title, episode = null, facts = null, series = null, citations = true, source = 'api', agentId = null, lengthAsked = null, song = null, commercial = null } = {}) {
   const text = clip(request, 1500).replace(/\s+/g, ' ').trim();
   if (text.length < 3) throw Object.assign(new Error('request is required: say what to make'), { status: 400 });
+  // a commercial package (commercial.js): the brief is the request; one job makes every shape, the cut-downs and captions
+  if (commercial || String(style || '').toLowerCase() === COMMERCIAL_STYLE) return queueCommercial({ text, seconds: seconds || askedFromText(text) || 30, format, commercial: commercial || {}, scenes, title, source, agentId });
   const S = requireSeries(series);   // a series id that does not exist is refused here, with the ones that do
   let plan = planCreation(text, { kind: image ? 'still' : kind, style, seconds, format, palette, voice, backdrops });
   // a lyric / music video of a song that exists: the lyric-video maker (lyric-video.js), no studio or card needed
@@ -961,16 +1040,19 @@ export function createMakeTools() {
       parameters: { type: 'object', required: ['request'], properties: {
         request: { type: 'string', description: 'what to make, in the user\'s words, e.g. "a 40 second 8-bit short about a robot who finds a lighthouse"' },
         kind: { type: 'string', description: 'optional: "page", "still" or "video" (only if the user said so explicitly)' },
-        style: { type: 'string', description: 'optional: "8bit", "2bit", "cartoon", "comic", "explainer" or "flat" (only if the user named the look)' },
+        style: { type: 'string', description: 'optional: "8bit", "2bit", "cartoon", "comic", "explainer" or "flat" (only if the user named the look), or "commercial" for an advert package (three shapes, a 15 s cut-down, captions, music under the voice, in one job)' },
         seconds: { type: 'integer', description: 'optional video length in seconds (8-180)' },
         image: { type: 'string', description: 'optional: file name of a picture already in data/media to turn into pixel art instead of generating one' },
         series: { type: 'string', description: 'optional: a series bible id (series.list) — its look is painted into the backdrops and the finished film is colour-graded to it' },
         song: { type: 'string', description: 'optional: a finished music job id (music.create) — with a lyric or music video request, makes a lyric video of that song (16:9 and 9:16)' },
+        brand: { type: 'string', description: 'optional, commercial: the brand name' },
+        logo: { type: 'string', description: 'optional, commercial (style "commercial"): file name of the brand logo or product picture in data/media — shown on the end card and wherever the brief says "logo"' },
+        music: { type: 'string', description: 'optional, commercial: a finished music job id or a file in data/music to cut under the voice (default: a bed synthesised on this PC)' },
       } },
       execute: async ({ args = {} } = {}, ctx = {}) => {
         try {
           // a film a person asked for (home screen, chat) is theirs: not counted against the agents' own daily cap
-          const r = await createFromRequest({ request: args.request, kind: args.kind, style: args.style, seconds: args.seconds, image: args.image, series: args.series, song: args.song, source: requesterOf() === 'person' ? 'person' : 'agent', agentId: ctx?.agent?.id || ctx?.agentId || null });
+          const r = await createFromRequest({ request: args.request, kind: args.kind, style: args.style, seconds: args.seconds, image: args.image, series: args.series, song: args.song, commercial: args.style === 'commercial' || args.logo || args.music ? { logo: args.logo, music: args.music, brand: args.brand } : null, source: requesterOf() === 'person' ? 'person' : 'agent', agentId: ctx?.agent?.id || ctx?.agentId || null });
           // A look this tool does not draw, but another tool makes: return a correctable error, NOT an owned reply, so the
           // agent can call the right tool. Measured 2026-12-06: a pasted paper about "an interactive 3D open world" made the
           // agent call studio.create, whose owned refusal ("3D is not wired") ended the run — world.create builds exactly that.
@@ -1027,7 +1109,7 @@ export function installMakeRoutes(app) {
   app.post('/api/studio/create', route(async (req, res) => {
     const b = req.body || {};
     try {
-      const r = await createFromRequest({ request: b.request, kind: b.kind, style: b.style, seconds: b.seconds, format: b.format, palette: b.palette, voice: b.voice, backdrops: b.backdrops, image: b.image, scenes: b.scenes, cast: b.cast, title: b.title, series: b.series, citations: b.citations, facts: b.facts, song: b.song, source: 'api' });
+      const r = await createFromRequest({ request: b.request, kind: b.kind, style: b.style, seconds: b.seconds, format: b.format, palette: b.palette, voice: b.voice, backdrops: b.backdrops, image: b.image, scenes: b.scenes, cast: b.cast, title: b.title, series: b.series, citations: b.citations, facts: b.facts, song: b.song, commercial: b.commercial && typeof b.commercial === 'object' ? b.commercial : null, source: 'api' });
       res.status(r.accepted ? 202 : r.reason === 'queue_full' ? 429 : 422).json(r);
     } catch (e) { if (e.status === 400 || e.status === 404) return res.status(e.status).json({ error: e.message }); throw e; }
   }));

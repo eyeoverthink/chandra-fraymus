@@ -16,7 +16,9 @@ import { CAST, LEAD, FEELINGS, ACTS, CAMERAS, SETTINGS, SETTING_NAMES, ALREADY_T
 import { PROPS, PROP_NAMES, findProp, lineNamesProp, phraseSaid } from './props.js';
 import { actBrief, checkActNarration } from '../episode-plan.js';
 
-export const SFX_NAMES = Object.freeze(['none', 'whoosh', 'pop', 'ding', 'thud', 'boom', 'zap', 'tick', 'sparkle', 'rumble', 'splash']);
+/** What a brief calls the brand's own picture (drawn from the brand kit's file, not from the prop kit). */
+const LOGO_WORDS = /^(logo|brand|brand logo|product|product shot|packshot)$/i;
+export const SFX_NAMES =Object.freeze(['none', 'whoosh', 'pop', 'ding', 'thud', 'boom', 'zap', 'tick', 'sparkle', 'rumble', 'splash']);
 /** A prop that is on screen suggests its own sound when the planner names none. */
 const PROP_SFX = { cannon: 'boom', fire: 'rumble', bolt: 'zap', rocket: 'whoosh', comet: 'whoosh', plane: 'whoosh', coin: 'ding', lightbulb: 'ding', trophy: 'sparkle', star: 'sparkle', clock: 'tick', ship: 'splash', fish: 'splash', drop: 'splash', rock: 'thud', crate: 'thud', skull: 'thud', exclaim: 'pop', question: 'pop', factory: 'rumble', car: 'whoosh' };
 
@@ -145,7 +147,7 @@ const FEEL_ACT = Object.freeze({ scared: 'shake', angry: 'shake', happy: 'hop', 
  * decisions, so code makes them, deterministically, and records each one in `fixes`.
  * Mutates `shots`.
  */
-export function direct(shots, fixes = []) {
+export function direct(shots, fixes = [], { addProps = true } = {}) {
   const n = shots.length; if (!n) return shots;
   const note = m => { if (!fixes.includes(m)) fixes.push(m); };
   const said = s => new Set(words(String(s.say).toLowerCase().replace(/[^a-z ]/g, ' ')));
@@ -158,7 +160,9 @@ export function direct(shots, fixes = []) {
     note(`staging: "${p}" was in too many shots; kept in ${count[p]} of ${n}`);
   }
   // the picture shows what the words say: a shot whose props are none of the things its line names gets the named thing added
-  for (const s of shots) if (!s.props.some(p => lineNamesProp(s.say, p))) { const add = propsFromLine(s.say).filter(p => !s.props.includes(p) && (count[p] || 0) < cap).slice(0, 3 - s.props.length); if (add.length) { s.props = [...add, ...s.props]; for (const p of add) count[p] = (count[p] || 0) + 1; } }
+  // (not in a commercial: "Start saving today" put an egg on Sparkline's end card, R3 audit 2026-12-07 — props there
+  // come only from the brief and the brand kit)
+  if (addProps) for (const s of shots) if (!s.props.some(p => lineNamesProp(s.say, p))) { const add = propsFromLine(s.say).filter(p => !s.props.includes(p) && (count[p] || 0) < cap).slice(0, 3 - s.props.length); if (add.length) { s.props = [...add, ...s.props]; for (const p of add) count[p] = (count[p] || 0) + 1; } }
   // 2. the parts in the story go to the cast: a line about a commander shows the baron, soldiers show bru
   for (const s of shots) { const w = said(s); for (const [who, list] of Object.entries(ROLE_WORDS)) if (s.cast.length < 2 && !s.cast.some(c => c.who === who) && list.some(x => w.has(x))) { s.cast.push({ who, feel: s.cast[0]?.feel === 'scared' ? 'angry' : 'neutral', at: null, act: 'idle' }); note(`staging: ${who} plays a part the words name`); break; } }
   // 2b. the same pair standing side by side shot after shot is a slideshow: in a long run, every third shot is one of them alone, turn about
@@ -210,11 +214,19 @@ export function normalizeFlat(raw, plan, { final = false } = {}) {
     const st = settingFor(it.where ?? it.setting ?? it.place, say, prevSetting); if (st.how) fixes.push(`shot ${shots.length + 1}: ${st.how}`);
     prevSetting = st.setting;
     const rawProps = it.show ?? it.props;
-    const asked = (Array.isArray(rawProps) ? rawProps : typeof rawProps === 'string' ? rawProps.split(',') : []).map(p => String(p));
+    const askedAll = (Array.isArray(rawProps) ? rawProps : typeof rawProps === 'string' ? rawProps.split(',') : []).map(p => String(p));
+    // the brand's own logo or product picture (a commercial's brand kit) is a prop too, drawn from its file by render.js
+    const logo = !!plan.brand?.logo && (it.logo === true || askedAll.some(p => LOGO_WORDS.test(p.trim())));
+    const asked = askedAll.filter(p => !LOGO_WORDS.test(p.trim()));
     let props = [...new Set(asked.map(findProp).filter(Boolean))].slice(0, 3);
     const unknown = asked.filter(p => p.trim() && !findProp(p));
     if (unknown.length) fixes.push(`shot ${shots.length + 1}: not in the kit, left out: ${unknown.slice(0, 3).join(', ')}`);
-    if (!props.length) { props = propsFromLine(say); if (props.length) fixes.push(`shot ${shots.length + 1}: props chosen from the words (${props.join(', ')})`); }
+    if (plan.strictProps && Array.isArray(plan.allowedProps)) {
+      const off = props.filter(p => !plan.allowedProps.includes(p));
+      if (off.length) { props = props.filter(p => plan.allowedProps.includes(p)); fixes.push(`shot ${shots.length + 1}: not in the brief or brand kit, left out: ${off.join(', ')}`); }
+    }
+    // a commercial (plan.strictProps) shows only what the brief or brand kit asked for: nothing is added from the words
+    if (!props.length && !plan.strictProps) { props = propsFromLine(say); if (props.length) fixes.push(`shot ${shots.length + 1}: props chosen from the words (${props.join(', ')})`); }
     const rawCast = Array.isArray(it.cast) ? it.cast : Array.isArray(it.who) ? it.who : typeof it.who === 'string' && it.who.trim() ? it.who.split(',') : [];
     const shotFeel = String(it.feel || '').toLowerCase();
     const cast = rawCast.map(c => (typeof c === 'string' ? { who: c } : c || {})).map(c => {
@@ -227,11 +239,11 @@ export function normalizeFlat(raw, plan, { final = false } = {}) {
     if (label && !labelIsSaid(label, say)) { fixes.push(`shot ${shots.length + 1}: label "${label}" is not something the line says; removed`); label = ''; }
     const camera = CAMERAS.includes(String(it.camera).toLowerCase()) ? String(it.camera).toLowerCase() : null;
     const sfx = SFX_NAMES.includes(String(it.sfx).toLowerCase()) ? String(it.sfx).toLowerCase() : null;
-    shots.push({ say, setting: st.setting, props, cast: unique.slice(0, 3), camera, label, sfx });
+    shots.push({ say, setting: st.setting, props, cast: unique.slice(0, 3), camera, label, sfx, ...(logo ? { logo: true } : {}) });
   });
   // a plan that runs long is cut before its ending when no further attempt is coming
   if (final) { let cutN = 0; while (shots.length > 4 && flatSeconds(shots) > seconds * 1.15) { shots.splice(shots.length - 2, 1); cutN++; } if (cutN) fixes.push(`${cutN} shots cut before the ending to fit ${seconds} seconds`); }
-  direct(shots, fixes);
+  direct(shots, fixes, { addProps: !plan.strictProps });
 
   const total = shots.reduce((n, s) => n + words(s.say).length, 0), est = flatSeconds(shots);
   const withLead = shots.filter(s => s.cast.some(c => c.who === LEAD)).length;
