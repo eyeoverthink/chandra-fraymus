@@ -8,8 +8,38 @@
  * is not a permission: safety comes from approvals, writ tiers and an explicit `permissions.deny`.
  */
 
+// Outbound / side-effecting tools ask a person by default (audit 2026-12-07: 647 of 760 tools never asked, and an
+// unlabelled `sms.send` sent with no human). `risk: 'safe'` was the registry's historical default label, not a
+// statement that a tool is read-only, so it does not exempt a tool that sends, posts or calls an arbitrary URL.
+// A tool is exempt only when it says so explicitly: `readOnly: true`, or `effect: 'read' | 'internal'`.
+// (a plain `fetch` from one fixed, configured host — videostudio.fetch_file — is not an arbitrary URL; a tool that takes a
+// URL is caught by its parameter instead)
+const EGRESS_VERB = /(?:^|[._-])(?:send|sends|post|publish|tweet|sms|dm|reply|forward|notify|webhook|dispatch|upload|share|deploy|invite|book|purchase|checkout|pay|api_get|api_post|api_call|parallel_fetch|fetch_url|http|http_get|http_post|broadcast|email_send|text_send|call_phone)(?:$|[._-])/i;
+const EGRESS_GROUPS = new Set(['messaging', 'sms', 'webhook', 'outbound', 'telephony', 'chat-out']);
+const URL_PARAMS = new Set(['url', 'urls', 'endpoint', 'webhook', 'webhookurl', 'webhook_url', 'href', 'baseurl', 'base_url']);
+const RECIPIENT_PARAMS = new Set(['to', 'recipient', 'recipients', 'phone', 'phonenumber', 'phone_number', 'cc', 'bcc', 'chat_id', 'chatid']);
+const READ_LEAD = new Set(['list', 'get', 'read', 'search', 'status', 'stats', 'inspect', 'verify', 'check', 'find', 'lookup', 'show', 'view', 'describe', 'count', 'preview', 'health', 'analyze', 'trace', 'decode', 'extract']);
+const READ_ONLY_NAME =/(?:^|[._-])(?:list|get|read|search|status|stats|inspect|verify|check|find|lookup|show|view|describe|count|preview|health)(?:$|[._-])/i;
+
+/** Why a tool counts as outbound / side-effecting ('verb' | 'group' | 'url-param' | 'recipient-param' | 'declared'), or null. */
+export function egressReason(tool) {
+  if (!tool) return null;
+  if (tool.readOnly === true || tool.effect === 'read' || tool.effect === 'internal') return null;
+  if (['send', 'write', 'egress', 'external'].includes(tool.effect)) return 'declared';
+  const name = String(tool.name || '');
+  // the leading verb of the last name part decides: rea.inspect_native_dispatch_metadata reads, fraymus.mesh.post posts
+  const lead = name.split('.').pop().split(/[_-]/)[0].toLowerCase();
+  if (name && EGRESS_VERB.test(name) && !READ_LEAD.has(lead)) return 'verb';
+  if (tool.group && EGRESS_GROUPS.has(String(tool.group).toLowerCase()) && !READ_ONLY_NAME.test(name)) return 'group';
+  const props = Object.keys(tool.parameters?.properties || {}).map(k => k.toLowerCase());
+  if (props.some(p => URL_PARAMS.has(p))) return 'url-param';
+  if (props.some(p => RECIPIENT_PARAMS.has(p)) && !READ_ONLY_NAME.test(name)) return 'recipient-param';
+  return null;
+}
+
 /** Tools label risk four ways across the codebase; anything that asks for approval gets it. A tool whose effect
- *  depends on its arguments (shopper.audit only writes to the store with autoApply) declares `approvalWhen(args)`. */
+ *  depends on its arguments (shopper.audit only writes to the store with autoApply) declares `approvalWhen(args)`.
+ *  A tool with neither that sends, posts or calls arbitrary URLs (egressReason) asks too. */
 export function needsApproval(tool, args = undefined) {
   if (!tool) return false;
   if (tool.risk === 'approval' || tool.risk === 'approval_required' || tool.safety === 'approval_required') return true;
@@ -17,7 +47,18 @@ export function needsApproval(tool, args = undefined) {
     if (args === undefined) return true;   // unknown arguments: assume the effectful case
     try { return !!tool.approvalWhen(args || {}); } catch (e) { console.error('[tool-select] approvalWhen:', e.message); return true; }
   }
-  return false;
+  return egressReason(tool) !== null;
+}
+
+// Results that come from outside (mail, the web, scraped pages, other people's posts) are never auto-stored as an
+// agent's memory: an injected instruction or someone else's data would come back in every later prompt.
+const UNTRUSTED_GROUPS = new Set(['email', 'mail', 'web', 'browser', 'hermes', 'social', 'rss', 'trends', 'youtube', 'scrape', 'search']);
+const UNTRUSTED_NAME = /^(?:web[._-]|browser|email\.|mail\.|rss|scrape)|(?:^|[._-])(?:fetch|api_get|parallel_fetch|web_search|search_web|inbox|read_mail)(?:$|[._-])/i;
+export function isUntrustedSource(tool) {
+  if (!tool) return false;
+  if (tool.untrusted === true) return true;
+  if (tool.untrusted === false) return false;
+  return UNTRUSTED_GROUPS.has(String(tool.group || '').toLowerCase()) || UNTRUSTED_NAME.test(String(tool.name || ''));
 }
 
 const STOP = new Set(['the', 'and', 'for', 'with', 'this', 'that', 'from', 'your', 'you', 'use', 'using', 'tool', 'tools', 'then', 'into', 'have', 'what', 'will', 'are', 'was', 'not', 'now', 'run', 'get', 'all', 'any', 'its', 'can']);

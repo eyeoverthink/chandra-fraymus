@@ -11,12 +11,14 @@ import { loadManifests, writeOverride, removeOverride } from './manifest.js';
 import { heart, ledger, dreamer, cognition } from '../fraymus-tools.js';
 import { sanitizeOllamaContent, sanitizeDeep } from '../fraymus/intelligence/ollama-sanitize.js';
 import { setMemoryBridgeRef } from './tools.js';
-import { buildPromptContext, autoStoreFromCompletion } from './agent-memory.js';
+import { buildPromptContext, autoStoreFromCompletion, subjectKey } from './agent-memory.js';
+import { createPhiSeal, privacyMode } from '../privacy/phi-seal.js';
+import { checkInbound, checkOutbound, isClinical, CLINICAL_REFERRAL } from './policy/clinical.js';
 import { factsPromptContext } from '../intelligence/facts-service.js';
 import { getActiveFraming, assessSituation, recordOutcome } from '../intelligence/perspective.js';
 import {
   sealToolResult, sealRefusal, budgetBands, bandDirective,
-  salvageOnCrash, boundResult, checkPermission, createRunEnvelope, recordStep,
+  salvageOnCrash, boundResult, checkPermission, permissionAsks, createRunEnvelope, recordStep,
 } from './harness.js';
 import { append as chainAppend } from '../intelligence/record-chain.js';
 import { compactHistory } from '../integrity/strix-laws.js';
@@ -134,16 +136,67 @@ export function removeFleetTools(names) {
   return toolRegistry.length;
 }
 
+// ── Privacy (2026-12-07) ─────────────────────────────────────────────────
+// A run's subject (the patient / customer it is about) scopes its memories, and its name is sealed out of every model
+// call when the agent is private (`privacy: phi | pii`, or CHANDRA_SEAL_ALL=1). The DB keeps only a hash of the subject
+// (runs.subject); the name itself is held in memory for the life of the run, for the seal.
+let runPrivacyCols = false;
+function ensureRunPrivacyColumns() {
+  if (runPrivacyCols) return;
+  try {
+    const cols = db.prepare('PRAGMA table_info(runs)').all().map(c => c.name);
+    if (!cols.length) return;
+    if (!cols.includes('subject')) db.exec('ALTER TABLE runs ADD COLUMN subject TEXT');
+    if (!cols.includes('redactions')) db.exec('ALTER TABLE runs ADD COLUMN redactions INTEGER');
+    const mc = db.prepare('PRAGMA table_info(fleet_model_calls)').all().map(c => c.name);
+    if (mc.length && !mc.includes('sealed')) db.exec('ALTER TABLE fleet_model_calls ADD COLUMN sealed INTEGER');
+    runPrivacyCols = true;
+  } catch (e) { console.error('fleet: privacy columns:', e.message); }
+}
+const runSubjectName = new Map();   // runId -> the subject as given (name / { name, aliases }), in memory only
+const threadSubjectName = new Map();   // threadId -> the same, so a later run on the thread keeps sealing the name
+const runSeals = new Map();         // runId -> phi seal session (stable placeholders across the run's calls)
+const inheritedPrivacy = new Map(); // delegated runId -> 'phi' | 'pii' from a private parent
+const isPrivate = agent => !!privacyMode(agent);
+const trimMap = (m, n = 2000) => { while (m.size > n) m.delete(m.keys().next().value); };
+
+function runSubjectKey(runId) {
+  try { ensureRunPrivacyColumns(); return db.prepare('SELECT subject FROM runs WHERE id = ?').get(runId)?.subject || null; }
+  catch { return null; }
+}
+/** The run's seal, or null when the agent is not private. */
+function sealFor(runId, agent) {
+  const own = privacyMode(agent), inherited = runId ? inheritedPrivacy.get(runId) : null;
+  const mode = own === 'phi' || inherited === 'phi' ? 'phi' : (own || inherited);
+  if (!mode || !runId) return null;
+  let s = runSeals.get(runId);
+  if (!s) { s = createPhiSeal({ mode, subject: runSubjectName.get(runId) || null, clinical: agent?.phiTerms || [] }); runSeals.set(runId, s); trimMap(runSeals, 500); }
+  return s;
+}
+/** Remember a finished run, unless the agent keeps no memory; never the reply of a run that read untrusted sources. */
+function autoRemember(agent, runId, task, result) {
+  if (!agent || agent.memory === 'off' || inheritedPrivacy.get(runId) === 'phi') return 0;
+  let untrusted = false;
+  try { untrusted = db.prepare("SELECT DISTINCT name FROM messages WHERE run_id = ? AND role = 'tool'").all(runId).some(r => isUntrustedSource(findTool(r.name) || { name: r.name })); } catch (_) {}
+  return autoStoreFromCompletion(agent.id, task, result, { subject: runSubjectKey(runId), storeResult: !untrusted });
+}
+/** A clinical-policy block: one receipt event (rule id only) and one ledger line. */
+function noteClinicalBlock(runId, agent, direction, rule, where = null) {
+  noteRunEvent(runId, 'policy.clinical.blocked', { direction, rule, ...(where ? { where } : {}) }, agent?.id);
+  try { ledger.record('fleet.clinical_block', { agent: agent?.id, runId, direction, rule, where }, 'fleet'); } catch (_) {}
+  broadcastFn('fleet', { type: 'policy_block', runId, agentId: agent?.id, policy: 'clinical', direction, rule });
+}
+
 function getManifest(id) {
   if (!manifests) manifests = loadManifests();
   return manifests.get(id);
 }
 
 import { narratedToolCall, recoverTextToolCall, nudgeMessage, unverifiedMessage, MAX_NARRATION_NUDGES } from './narration-guard.js';
-import { needsApproval, selectToolsForRun, rankTools } from './tool-select.js';
+import { needsApproval, selectToolsForRun, rankTools, isUntrustedSource } from './tool-select.js';
 import { glossaryPins, glossaryBlock } from './glossary.js';
 import { tunable } from '../intelligence/tunables.js';
-import { noteToolCall, receiptForRun, receiptForApproval } from './receipts.js';
+import { noteToolCall, noteRunEvent, receiptForRun, receiptForApproval } from './receipts.js';
 
 // Every agent may use every shared tool: tools, skills and adaptations are shared, that is the point of the app.
 // Until 2026-11-12 a manifest's `tools:` list was also an access boundary, so 75 of 84 agents could reach a median
@@ -151,8 +204,10 @@ import { noteToolCall, receiptForRun, receiptForApproval } from './receipts.js';
 // What still stops a call is safety, not membership: an explicit `permissions.deny` in a manifest, approvals for
 // risky tools, the writ tiers and the budget reserve.
 function agentTools(agent) {
-  return toolRegistry.filter(t => checkPermission(agent, t.name).allowed);
+  return toolRegistry.filter(t => checkPermission(agent, t.name, t).allowed);
 }
+/** Does this agent need a person's yes for this call? The tool's own label, or the manifest's `permissions.ask`. */
+const callNeedsApproval = (agent, tool, args) => needsApproval(tool, args) || (!!agent && permissionAsks(agent, tool?.name, tool));
 
 // A run is offered the ~24 tools most relevant to its task (a small model cannot take 360 schemas). These two
 // built-ins let the agent reach the rest: find a shared tool, attach it, call it from the next step on.
@@ -211,10 +266,11 @@ export function searchSharedTools(query, limit = 10) {
 }
 
 /** The schemas offered at one step: the task's selection, what the agent attached, and the discovery tools. */
-function offeredTools(base, permitted, runId) {
+function offeredTools(base, permitted, runId, agent = null) {
   const loaded = runLoaded.get(runId);
   const extra = loaded?.size ? permitted.filter(t => loaded.has(t.name) && !base.includes(t)) : [];
-  return [...base, ...extra, ...DISCOVERY_TOOLS];
+  // an agent with an allow list gets tools.search / tools.load only when the list names them
+  return [...base, ...extra, ...DISCOVERY_TOOLS.filter(t => !agent || checkPermission(agent, t.name, t).allowed)];
 }
 
 function agentRoster(currentId) {
@@ -237,7 +293,18 @@ function searchMemories(userId, query, limit = 8) {
 }
 
 /** The system prompt as named parts, in order, so prompt-budget.js can drop optional ones by name when it does not fit. */
-async function systemPromptParts(agent, userId, taskText = '') {
+async function systemPromptParts(agent, userId, taskText = '', { subject = null } = {}) {
+  // `context_blocks:` in a manifest keeps only the named parts (rules always): a clinical or ops agent opts out of the
+  // mood / consciousness / roster / lineage blocks, and of cross-agent stores that could carry other people's data
+  if (Array.isArray(agent.contextBlocks)) {
+    const keep = new Set(agent.contextBlocks);
+    const parts = [{ id: 'rules', text: agent.systemPrompt || '' }];
+    if (keep.has('memory.agent')) { try { parts.push({ id: 'memory.agent', text: buildPromptContext(agent.id, taskText, { subject, allowGeneral: agent.memoryGeneral !== false }) }); } catch (_) {} }
+    if (keep.has('memory.facts')) { try { parts.push({ id: 'memory.facts', text: factsPromptContext(taskText) }); } catch (_) {} }
+    if (keep.has('memory.glossary')) { try { parts.push({ id: 'memory.glossary', text: glossaryBlock(taskText) }); } catch (_) {} }
+    if (keep.has('roster')) { const r = agentRoster(agent.id); parts.push({ id: 'roster', text: r ? `\n\nAvailable agents for delegation:\n${r}` : '' }); }
+    return parts.map(p => ({ id: p.id, text: String(p.text || '') }));
+  }
   const memories = searchMemories(userId, agent.name + ' ' + (agent.role || ''), 5);
   const memBlock = memories.length
     ? `\n\nRelevant memories:\n${memories.map(m => `- ${m.text}`).join('\n')}`
@@ -307,7 +374,8 @@ async function systemPromptParts(agent, userId, taskText = '') {
   // Agent Persistent Memory — per-agent knowledge store (inspired by Niles Continuity Plasmid verified/against pattern)
   let agentMemBlock = '', factsBlock = '', glossBlock = '';
   try {
-    agentMemBlock = buildPromptContext(agent.id, taskText);
+    // only this run's subject's memories (and subject-less ones the manifest allows): no other patient's or customer's
+    agentMemBlock = buildPromptContext(agent.id, taskText, { subject, allowGeneral: agent.memoryGeneral !== false });
   } catch (_) {}
   // Known facts: what is currently true about the things this task names (replaced versions are not shown)
   try { factsBlock = factsPromptContext(taskText); } catch (e) { console.error('fleet facts block:', e.message); }
@@ -386,7 +454,11 @@ try {
 } catch (e) { console.error('fleet: model-call table:', e.message); }
 const insertModelCall = (() => { try { return db.prepare('INSERT INTO fleet_model_calls (run_id, agent_id, host, model, ms, ok, error, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'); } catch (e) { console.error('fleet: model-call insert:', e.message); return null; } })();
 function recordModelCall(row) {
-  try { insertModelCall?.run(row.runId || null, row.agentId || null, row.host || null, row.model || null, row.ms ?? null, row.ok ? 1 : 0, row.error || null, now()); }
+  try {
+    const info = insertModelCall?.run(row.runId || null, row.agentId || null, row.host || null, row.model || null, row.ms ?? null, row.ok ? 1 : 0, row.error || null, now());
+    // how many distinct values the privacy seal had replaced by this call (a count, never the values)
+    if (row.sealed != null && info?.lastInsertRowid) { ensureRunPrivacyColumns(); db.prepare('UPDATE fleet_model_calls SET sealed = ? WHERE id = ?').run(row.sealed, info.lastInsertRowid); }
+  }
   catch (e) { console.error('fleet: model-call record:', e.message); }
   broadcastFn('fleet', { type: 'model_call', runId: row.runId, agentId: row.agentId, host: row.host, model: row.model, ok: !!row.ok, ms: row.ms });
 }
@@ -423,7 +495,7 @@ const AGENT_REPLY_TOKENS = 2048;
  * prompt is recorded (fleet_prompt_trims, ledger, broadcast) so what the model did not see is visible.
  */
 async function fittedPrompt({ agent, userId, taskText = '', tail = '', history, tools = [], selected = null, model = null, runId, step }) {
-  const parts = await systemPromptParts(agent, userId, taskText);
+  const parts = await systemPromptParts(agent, userId, taskText, { subject: runId ? runSubjectKey(runId) : null });
   let ctx = null;
   try { ctx = (await promptContext({ model: model || null }))?.ctx ?? null; } catch (e) { console.error('fleet: prompt context:', e.message); }
   const fit = fitPrompt({ parts, tail, history, tools, selected, budgetTokens: promptBudget(ctx, AGENT_REPLY_TOKENS) });
@@ -439,16 +511,34 @@ async function fittedPrompt({ agent, userId, taskText = '', tail = '', history, 
 }
 const contextTooSmall = e => e?.code === 'model_pool_exhausted' && /is smaller than the prompt/.test(String(e.message));
 
-async function chat(messages, tools, model, { runId, agentId } = {}) {
+/**
+ * The one place a fleet agent's prompt goes to a model. A private agent's prompt is sealed here (identifiers replaced by
+ * placeholders, server/privacy/phi-seal.js), checked for anything left over (fail closed), and the reply is unsealed
+ * before it is returned — so tools get real arguments and people see real values, and no path reaches the model unsealed.
+ */
+async function chat(messages, tools, model, { runId, agentId, agent = null } = {}) {
   const ollamaTools = tools.map(t => ({
     type: 'function',
     function: { name: t.name, description: t.description, parameters: t.parameters },
   }));
 
+  const seal = sealFor(runId, agent || (agentId ? getManifest(agentId) : null));
+  let outgoing = messages, sealedCount = null;
+  if (seal) {
+    outgoing = seal.sealMessages(messages);
+    const left = seal.audit(outgoing);
+    if (!left.clean) {
+      const err = new Error(`privacy seal: ${left.leaks.length} sensitive value(s) would have reached the model (${[...new Set(left.leaks)].join(', ')}); the call was not sent`);
+      recordModelCall({ runId, agentId, host: null, model: model || null, ms: 0, ok: false, error: err.message, sealed: seal.size });
+      throw err;
+    }
+    sealedCount = seal.size;
+  }
+
   const resolvedModel = model || process.env.FRAYMUS_DEFAULT_MODEL || 'fraynix-dreamer-ultimate:8b';
   const body = {
     model: resolvedModel,
-    messages,
+    messages: outgoing,
     ...(ollamaTools.length ? { tools: ollamaTools } : {}),
     stream: true,
   };
@@ -461,10 +551,10 @@ async function chat(messages, tools, model, { runId, agentId } = {}) {
   try {
     const out = await poolStream(body, { model: model || null, priority: 'agent_run', label: `agent:${agentId || 'unknown'}`, timeoutMs: 120_000 },
       (res, host, usedModel) => { answeredBy = { host, model: usedModel }; return readChatStream(res, { runId, agentId }); });
-    recordModelCall({ runId, agentId, host: answeredBy?.host, model: answeredBy?.model, ms: now() - t0, ok: true });
-    return out;
+    recordModelCall({ runId, agentId, host: answeredBy?.host, model: answeredBy?.model, ms: now() - t0, ok: true, sealed: sealedCount });
+    return seal ? seal.unsealReply(out) : out;
   } catch (e) {
-    recordModelCall({ runId, agentId, host: answeredBy?.host || null, model: answeredBy?.model || model || null, ms: now() - t0, ok: false, error: String(e.message).slice(0, 300) });
+    recordModelCall({ runId, agentId, host: answeredBy?.host || null, model: answeredBy?.model || model || null, ms: now() - t0, ok: false, error: String(e.message).slice(0, 300), sealed: sealedCount });
     throw e;
   }
 }
@@ -534,8 +624,16 @@ function setRun(runId, updates) {
     try {
       const reply = db.prepare("SELECT content FROM messages WHERE run_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1").get(runId)?.content || '';
       const agentId = db.prepare('SELECT model FROM runs WHERE id = ?').get(runId)?.model?.split(':')[0] || null;
+      // the privacy seal's count for the run (never the values) goes on the run row and into its receipt
+      const seal = runSeals.get(runId);
+      if (seal) {
+        runSeals.delete(runId);
+        try { ensureRunPrivacyColumns(); db.prepare('UPDATE runs SET redactions = ? WHERE id = ?').run(seal.size, runId); } catch (e) { console.error('fleet: run redactions:', e.message); }
+        if (seal.size) noteRunEvent(runId, 'privacy.sealed', { redactions: seal.size, types: seal.counts(), mode: seal.mode }, agentId);
+      }
       receiptForRun(runId, { status: updates.status, reply, agentId });
     } catch (e) { console.error('fleet: run receipt:', e.message); }
+    runSubjectName.delete(runId); inheritedPrivacy.delete(runId);
     // owned routes: settle a routed run (ok or a strike) and learn from a run whose whole job was one tool call
     settleRun(runId, { status: updates.status, fanout: fanoutRuns.has(runId) });
   }
@@ -588,9 +686,9 @@ async function executeTool(toolName, args, ctx) {
     return sealed;
   }
 
-  // Permission check (harness-enforced): an explicit `permissions.deny` / `allow` in the manifest
+  // Permission check (harness-enforced): an explicit `permissions.deny` / `allow` in the manifest (names, prefixes, groups)
   if (ctx.agent) {
-    const perm = checkPermission(ctx.agent, toolName);
+    const perm = checkPermission(ctx.agent, toolName, tool);
     if (!perm.allowed) {
       const sealed = sealRefusal(toolName, perm.reason);
       persistEvidence(ctx.runId, ctx.step || 0, sealed);
@@ -626,7 +724,7 @@ async function executeTool(toolName, args, ctx) {
     return sealed;
   }
 
-  if (needsApproval(tool, args || {})) {
+  if (callNeedsApproval(ctx.agent, tool, args || {})) {
     const approvalId = randomUUID();
     db.prepare(`INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`).run(
@@ -731,8 +829,22 @@ async function driveRun(runId, depth = 0) {
   const baseTools = selectToolsForRun(permitted, lastUserMsg?.content || '', { max: Math.round(tunable('fleet.max_tools_per_run', 24)), pinned: [...wordPins, ...(Array.isArray(agent.tools) ? agent.tools.filter(n => !n.includes('*')) : [])] });
   if (baseTools.length < permitted.length) ledger.record('fleet.tools_offered', { agent: agent.id, runId, offered: baseTools.map(t => t.name), permitted: permitted.length }, 'fleet');
 
-  // Perspective auto-assess: frame the run before the agent starts (top-level only)
-  if (depth === 0 && lastUserMsg?.content) {
+  // Clinical guardrail, inbound: a request for medical advice never reaches the model; the person gets the fixed referral
+  const clinical = isClinical(agent), privateAgent = isPrivate(agent) || inheritedPrivacy.has(runId);
+  if (clinical && !(run.steps > 0) && lastUserMsg?.content) {
+    const chk = checkInbound(lastUserMsg.content);
+    if (chk.blocked) {
+      noteClinicalBlock(runId, agent, 'inbound', chk.rule);
+      addMsg(run.thread_id, runId, { role: 'assistant', content: CLINICAL_REFERRAL });
+      setRun(runId, { status: 'done', steps: 1 });
+      broadcastFn('fleet', { type: 'done', runId, status: 'done', policy: 'clinical' });
+      return;
+    }
+  }
+
+  // Perspective auto-assess: frame the run before the agent starts (top-level only). Not for a private agent: it would
+  // hand the person's words to another store unsealed.
+  if (depth === 0 && lastUserMsg?.content && !privateAgent) {
     try {
       const assessment = await Promise.race([
         assessSituation({ task: lastUserMsg.content, agentId: agent.id, context: `agent=${agent.name}, role=${agent.role || 'general'}` }),
@@ -748,8 +860,10 @@ async function driveRun(runId, depth = 0) {
   // Owned routes (eyeoverthink-agency skill-first routing): a request Chandra already owns is answered by its learned
   // tool call instead of the model's first reply. Top-level, non-group runs only; the call still runs through
   // approvals, receipts and deadlines below. Every top-level decision is recorded with its reason.
+  // A private or clinical agent is never answered by a learned route: the route's decision log keeps the task text, and a
+  // route's reply would skip the clinical check on the model's words.
   let ownedCall = null, routedThisRun = false, routedSkill = null;
-  if (depth === 0 && !(run.steps > 0) && !fanoutRuns.has(runId) && lastUserMsg?.content) {
+  if (depth === 0 && !(run.steps > 0) && !fanoutRuns.has(runId) && lastUserMsg?.content && !privateAgent && !clinical) {
     const route = routeFor(lastUserMsg.content, { permitted: new Set(permitted.map(t => t.name)) });
     recordDecision({ runId, agentId: agent.id, threadId: run.thread_id, task: lastUserMsg.content, decision: route ? 'routed' : 'no_route', route, why: route ? route.why : 'no owned route fits these words' });
     if (route) {
@@ -785,7 +899,8 @@ async function driveRun(runId, depth = 0) {
     // Intelligence: feel the last user message before each LLM call
     let emotionNote = '';
     const lastUser = [...hist].reverse().find(m => m.role === 'user');
-    if (lastUser?.content) {
+    // (not for a private agent or one that opted out of the mood blocks: a heart reading is stored elsewhere)
+    if (lastUser?.content && !privateAgent && !Array.isArray(agent.contextBlocks)) {
       try {
         const feeling = heart.feel(lastUser.content);
         if (feeling.intensity > 0.1) {
@@ -796,9 +911,12 @@ async function driveRun(runId, depth = 0) {
       } catch (_) {}
     }
 
-    const tools = offeredTools(baseTools, permitted, runId).filter(t => !skillFallback || t.name !== skillFallback.tool);
+    const tools = offeredTools(baseTools, permitted, runId, agent).filter(t => !skillFallback || t.name !== skillFallback.tool);
+    const canDiscover = tools.some(t => t.name === 'tools.search');
     const tail = emotionNote
-      + `\n\nTools: you may use any of the ${permitted.length} tools Chandra shares; ${tools.length} are attached to this step. If you need one that is not attached, call tools.search, then tools.load, then call it. Never describe a tool result you did not get from a real call.`;
+      + (canDiscover
+        ? `\n\nTools: you may use any of the ${permitted.length} tools Chandra shares; ${tools.length} are attached to this step. If you need one that is not attached, call tools.search, then tools.load, then call it. Never describe a tool result you did not get from a real call.`
+        : `\n\nTools: only the ${tools.length} tools attached to this step are allowed for you. Never describe a tool result you did not get from a real call.`);
     // fitted to the machines that can take it: a prompt larger than every reachable window is never sent to be cut
     const fitArgs = { agent, userId, taskText: typeof lastUser?.content === 'string' ? lastUser.content : '', tail, tools, selected: selectedNames, model: runModel, runId, step };
     let fit = ownedCall ? null : await fittedPrompt({ ...fitArgs, history: getHistory(run.thread_id) });
@@ -833,7 +951,7 @@ async function driveRun(runId, depth = 0) {
     }
     let res;
     if (ownedCall) { res = ownedCall; ownedCall = null; } else try {
-      try { res = await chat(fit.messages, fit.tools, runModel, { runId, agentId: agent.id }); }
+      try { res = await chat(fit.messages, fit.tools, runModel, { runId, agentId: agent.id, agent }); }
       catch (e) {
         // the pool found every reachable window smaller than the prompt (it may only now know this PC is down): fit the
         // prompt again against what is reachable and try once more
@@ -841,7 +959,7 @@ async function driveRun(runId, depth = 0) {
         const again = await fittedPrompt({ ...fitArgs, history: getHistory(run.thread_id) });
         if (again.afterTokens >= fit.afterTokens) throw e;
         fit = again;
-        res = await chat(fit.messages, fit.tools, runModel, { runId, agentId: agent.id });
+        res = await chat(fit.messages, fit.tools, runModel, { runId, agentId: agent.id, agent });
       }
     } catch (e) {
       // An owned route already did the work: when no machine is free to word the reply, answer from the tool's own result
@@ -873,6 +991,15 @@ ${body.slice(0, 3000)}` });
       if (recovered) {
         res.tool_calls = [recovered];
         ledger.record('fleet.text_tool_call_recovered', { agent: agent.id, tool: recovered.function.name, step, runId }, 'fleet');
+      }
+    }
+    // Clinical guardrail, outbound: a reply (or a message a tool call would send) that gives medical advice is replaced
+    // by the fixed referral, and no tool call of that step runs
+    if (clinical) {
+      const chk = checkOutbound(res.content, res.tool_calls);
+      if (chk.blocked) {
+        noteClinicalBlock(runId, agent, 'outbound', chk.rule, chk.where);
+        res = { content: CLINICAL_REFERRAL, tool_calls: [] };
       }
     }
     addMsg(run.thread_id, runId, { role: 'assistant', content: res.content, tool_calls: res.tool_calls.length ? res.tool_calls : undefined });
@@ -921,8 +1048,8 @@ ${body.slice(0, 3000)}` });
       // a reply flagged as invented tool output is never remembered: the first fabricated answer
       // (4211) was stored as an `outcome` memory and came back verbatim in a later, unrelated run
       if (!narrated) {
-        try { autoStoreFromCompletion(agent.id, lastUser?.content, res.content); } catch (_) {}
-        try { replayRecord(agent.id, lastUser?.content || '', agent.model, envelope.steps, 0.5, step + 1); } catch (_) {}
+        try { autoRemember(agent, runId, lastUser?.content, res.content); } catch (e) { console.error('fleet: auto memory:', e.message); }
+        if (!privateAgent) try { replayRecord(agent.id, lastUser?.content || '', agent.model, envelope.steps, 0.5, step + 1); } catch (_) {}
       }
       if (depth === 0) try { recordOutcome({ success: true, summary: `${agent.id} completed in ${step + 1} steps`, effectivePerspectives: null }); } catch (_) {}
       return;
@@ -932,7 +1059,7 @@ ${body.slice(0, 3000)}` });
     const canParallel = res.tool_calls.length > 1 &&
       res.tool_calls.every(tc => {
         const t = findTool(tc.function?.name);
-        return t && !needsApproval(t, tc.function?.arguments || {});
+        return t && !callNeedsApproval(agent, t, tc.function?.arguments || {});
       });
 
     const executeOne = async (tc) => {
@@ -1010,13 +1137,14 @@ ${body.slice(0, 3000)}` });
     if (toolResults.length === 1) {
       const { fn, result } = toolResults[0];
       const def = tools.find(t => t.name === fn.name);
-      const reply = def?.ownsReply === true && result?.evidence?.executed !== false ? result?.result?.replyToUser : null;
+      let reply = def?.ownsReply === true && result?.evidence?.executed !== false ? result?.result?.replyToUser : null;
+      if (clinical && typeof reply === 'string' && checkOutbound(reply).blocked) { noteClinicalBlock(runId, agent, 'outbound', checkOutbound(reply).rule, 'tool_reply'); reply = CLINICAL_REFERRAL; }
       if (typeof reply === 'string' && reply.trim()) {
         addMsg(run.thread_id, runId, { role: 'assistant', content: reply.trim().slice(0, 4000) });
         setRun(runId, { status: 'done', steps: step + 1 });
         ledger.record('fleet.tool_owned_reply', { agent: agent.id, tool: fn.name, runId }, 'fleet');
         broadcastFn('fleet', { type: 'done', runId, status: 'done', harness: { steps: envelope.steps.length, evidence: true, replyFrom: fn.name } });
-        try { autoStoreFromCompletion(agent.id, lastUser?.content, reply.trim()); } catch (_) {}
+        try { autoRemember(agent, runId, lastUser?.content, reply.trim()); } catch (e) { console.error('fleet: auto memory:', e.message); }
         if (depth === 0) try { recordOutcome({ success: true, summary: `${agent.id} completed in ${step + 1} steps (reply from ${fn.name})`, effectivePerspectives: null }); } catch (_) {}
         return;
       }
@@ -1032,7 +1160,8 @@ ${body.slice(0, 3000)}` });
       addMsg(run.thread_id, runId, { role: 'system', content: '[HARNESS] You have used all your steps. Write your answer now, in plain words, from what the tool results above show. Say plainly what you could not do. No more tool calls.' });
       try {
         const finFit = await fittedPrompt({ agent, userId, history: getHistory(run.thread_id), model: runModel, runId, step: MAX_STEPS });
-        const fin = await chat(finFit.messages, [], runModel, { runId, agentId: agent.id });
+        const fin = await chat(finFit.messages, [], runModel, { runId, agentId: agent.id, agent });
+        if (clinical && checkOutbound(fin.content).blocked) { noteClinicalBlock(runId, agent, 'outbound', checkOutbound(fin.content).rule, 'final'); fin.content = CLINICAL_REFERRAL; }
         if (String(fin.content || '').trim()) addMsg(run.thread_id, runId, { role: 'assistant', content: fin.content });
       } catch (e) { console.error(`[fleet] final answer for ${runId}:`, e.message); }
     }
@@ -1043,7 +1172,7 @@ ${body.slice(0, 3000)}` });
   // only), and callers that wait still get the reply it wrote.
   setRun(runId, { status: 'incomplete', error: `ran out of steps (${MAX_STEPS})` });
   broadcastFn('fleet', { type: 'done', runId, status: 'incomplete', harness: { steps: envelope.steps.length, maxSteps: MAX_STEPS } });
-  try { replayRecord(agent.id, 'max_steps_reached', agent.model, envelope.steps, 0.3, MAX_STEPS); } catch (_) {}
+  if (!privateAgent) try { replayRecord(agent.id, 'max_steps_reached', agent.model, envelope.steps, 0.3, MAX_STEPS); } catch (_) {}
   if (depth === 0) try { recordOutcome({ success: false, summary: `${agent.id} hit max steps (${MAX_STEPS}) without finishing` }); } catch (_) {}
 }
 
@@ -1058,8 +1187,9 @@ export function startRun(userId, agentId, message, threadId, opts = {}) {
 
   const tid = threadId || randomUUID();
   if (!threadId) {
+    // a private agent's thread is not titled with the person's own words (the title is listed everywhere)
     db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(tid, userId || 'local', agentId, message.slice(0, 100), now(), now());
+      .run(tid, userId || 'local', agentId, isPrivate(agent) ? `${agent.name || agentId} conversation` : message.slice(0, 100), now(), now());
   }
 
   addMsg(tid, null, { role: 'user', content: message });
@@ -1067,6 +1197,17 @@ export function startRun(userId, agentId, message, threadId, opts = {}) {
   const runId = randomUUID();
   db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(runId, tid, userId || 'local', 'running', `${agentId}:${model || agent.model || 'default'}`, now(), now());
+
+  // opts.subject: who this run is about (a patient / customer name, or { id, name, aliases }). It scopes the run's
+  // memories (only a hash is stored) and, for a private agent, its name is sealed out of every model call. A later run on
+  // the same thread keeps the thread's subject.
+  ensureRunPrivacyColumns();
+  let subject = opts.subject ?? null;
+  if (subject == null && threadId && threadSubjectName.has(threadId)) subject = threadSubjectName.get(threadId);
+  let sKey = subjectKey(subject);
+  if (!sKey && threadId) { try { sKey = db.prepare('SELECT subject FROM runs WHERE thread_id = ? AND subject IS NOT NULL ORDER BY created_at DESC LIMIT 1').get(threadId)?.subject || null; } catch (_) {} }
+  if (sKey) { try { db.prepare('UPDATE runs SET subject = ? WHERE id = ?').run(sKey, runId); } catch (e) { console.error('fleet: run subject:', e.message); } }
+  if (subject != null) { runSubjectName.set(runId, subject); threadSubjectName.set(tid, subject); trimMap(runSubjectName); trimMap(threadSubjectName); }
 
   // Phase D: resource-aware scheduling — queue runs when system is under pressure
   // opts.pinTools: tools this run must have in reach from its first step (the caller knows the question needs them —
@@ -1174,6 +1315,23 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
   delegationRoot.set(runId, allowed.root);
   while (delegationRoot.size > 2000) delegationRoot.delete(delegationRoot.keys().next().value);
 
+  // A private parent's work stays private in the child: same subject (memory scope and sealed name), and the child is
+  // sealed at least as strictly as the parent, whatever the child's own manifest says.
+  if (parentRunId) {
+    try {
+      const parentAgent = getManifest(db.prepare('SELECT model FROM runs WHERE id = ?').get(parentRunId)?.model?.split(':')[0] || '');
+      const sKey = runSubjectKey(parentRunId);
+      if (sKey) db.prepare('UPDATE runs SET subject = ? WHERE id = ?').run(sKey, runId);
+      if (runSubjectName.has(parentRunId)) runSubjectName.set(runId, runSubjectName.get(parentRunId));
+      const mode = privacyMode(parentAgent);
+      if (mode) {
+        inheritedPrivacy.set(runId, mode === 'phi' || privacyMode(agent) === 'phi' ? 'phi' : 'pii');
+        db.prepare('UPDATE threads SET title = ? WHERE id = ?').run(`Delegated by ${parentAgent?.name || 'a private agent'}`, tid);
+      }
+      trimMap(inheritedPrivacy);
+    } catch (e) { console.error('fleet: delegated privacy:', e.message); }
+  }
+
   // the child gets a little less time than the tool call that waits for it, and is stopped — not abandoned — when it runs
   // out: an abandoned child kept running (and delegating) after its parent had moved on
   const limit = Math.max(30_000, TOOL_TIMEOUT_MS - 20_000);
@@ -1207,7 +1365,7 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
 }
 
 export async function runAgentAndWait(userId, agentId, message, threadId, timeoutMs = 120_000, opts = {}) {
-  const { runId, threadId: tid } = startRun(userId, agentId, message, threadId);
+  const { runId, threadId: tid } = startRun(userId, agentId, message, threadId, opts.subject != null ? { subject: opts.subject } : {});
   if (opts.fanout) { fanoutRuns.add(runId); while (fanoutRuns.size > 2000) fanoutRuns.delete(fanoutRuns.values().next().value); }
   const deadline = Date.now() + timeoutMs;
 
@@ -1260,7 +1418,10 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   const t0 = now();
   let result;
   try {
+    const perm = agent ? checkPermission(agent, a.tool, tool) : { allowed: true };
     if (!tool) result = { error: `tool ${a.tool} is no longer registered` };
+    // the manifest is checked again at call time: a deny added after the request was raised still stops it
+    else if (!perm.allowed) result = { error: perm.reason };
     else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args }, { runId: a.run_id, threadId: a.thread_id, userId: a.user_id, agent, agentId: agent?.id, approvedBy: 'human', approvalId })
       : (tool.run ? tool.run(args, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
   } catch (e) {

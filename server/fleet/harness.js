@@ -136,25 +136,36 @@ export function boundResult(text, name, maxChars = BOUND_MAX_CHARS) {
 //   permissions: { allow: [...], deny: [...] }
 // The harness checks before execution.
 
-export function checkPermission(agent, toolName) {
-  const perms = agent.permissions;
+// A pattern is a tool name, a prefix ending in `*`, or `group:<name>` (needs the tool object to match).
+function permMatches(p, toolName, tool) {
+  p = String(p || '').trim();
+  if (!p) return false;
+  if (p === '*' || p === toolName) return true;
+  if (p.startsWith('group:')) return !!tool?.group && String(tool.group).toLowerCase() === p.slice(6).trim().toLowerCase();
+  return p.endsWith('*') && toolName.startsWith(p.slice(0, -1));
+}
+
+export function checkPermission(agent, toolName, tool = null) {
+  const perms = agent?.permissions;
   if (!perms) return { allowed: true };
 
   if (perms.deny && Array.isArray(perms.deny)) {
-    const denied = perms.deny.some(p =>
-      p === toolName || (p.endsWith('*') && toolName.startsWith(p.slice(0, -1)))
-    );
+    const denied = perms.deny.some(p => permMatches(p, toolName, tool));
     if (denied) return { allowed: false, reason: `tool '${toolName}' denied by agent permissions` };
   }
 
   if (perms.allow && Array.isArray(perms.allow)) {
-    const allowed = perms.allow.some(p =>
-      p === '*' || p === toolName || (p.endsWith('*') && toolName.startsWith(p.slice(0, -1)))
-    );
+    const allowed = perms.allow.some(p => permMatches(p, toolName, tool));
     if (!allowed) return { allowed: false, reason: `tool '${toolName}' not in agent allow list` };
   }
 
   return { allowed: true };
+}
+
+/** `permissions.ask` in a manifest: tools this agent may only use with a person's approval, whatever the tool's own label. */
+export function permissionAsks(agent, toolName, tool = null) {
+  const ask = agent?.permissions?.ask;
+  return Array.isArray(ask) && ask.some(p => permMatches(p, toolName, tool));
 }
 
 // ── Chain Verification ──────────────────────────────────────────────────

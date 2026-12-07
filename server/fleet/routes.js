@@ -59,7 +59,9 @@ export function installFleetRoutes(app) {
     const { agentId, message, threadId, model } = req.body;
     if (!agentId || !message) return res.status(400).json({ error: 'agentId and message required' });
     // model (optional): run this agent on a named model; the pool sends each call to a machine that has it
-    const result = startRun(req.body.userId || 'local', agentId, message, threadId, { model, interactive: req.body.interactive === true });
+    // subject (optional): who the run is about (patient / customer name or { id, name }): scopes memory, sealed for private agents
+    const subject = typeof req.body.subject === 'string' || (req.body.subject && typeof req.body.subject === 'object') ? req.body.subject : null;
+    const result = startRun(req.body.userId || 'local', agentId, message, threadId, { model, interactive: req.body.interactive === true, ...(subject ? { subject } : {}) });
     res.status(201).json(result);
   }));
 
