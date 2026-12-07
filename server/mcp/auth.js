@@ -51,17 +51,43 @@ export function verifyBearer(header) {
 
 export const can = (p, scope) => p.scopes.includes('admin') || p.scopes.includes(scope);
 
+// A same-host reverse proxy or tunnel (nginx, cloudflared, tailscale serve) connects from 127.0.0.1, so a loopback
+// socket alone does not mean the local operator. A request carrying any of these headers came through a proxy.
+const PROXY_HEADERS = ['x-forwarded-for', 'forwarded', 'x-real-ip'];
+
+/**
+ * True when the request is the local operator on this machine: a loopback socket, no proxy headers, and
+ * CHANDRA_LOOPBACK_TRUST is not '0'. Only then may a request skip the Bearer token.
+ */
+export function loopbackTrusted(req) {
+  if (process.env.CHANDRA_LOOPBACK_TRUST === '0') return false;
+  if (!isLoopbackRemote(req)) return false;
+  const h = req?.headers || {};
+  return !PROXY_HEADERS.some(name => h[name] != null);
+}
+
+/** The one rule for "must this request carry a token?", shared by /api and WebSocket upgrades. */
+export function authRequired(req) {
+  return process.env.CHANDRA_REQUIRE_API_AUTH === '1'
+    || (PRODUCTION && !IS_LOOPBACK_BIND)
+    || !loopbackTrusted(req);
+}
+
 /**
  * Fail-closed Bearer auth middleware for network-exposed deployments (PRODUCTION on non-loopback HOST,
- * any non-loopback client socket, or when CHANDRA_REQUIRE_API_AUTH=1).
+ * any non-loopback client socket, a proxied loopback request, CHANDRA_LOOPBACK_TRUST=0, or CHANDRA_REQUIRE_API_AUTH=1).
+ * A trusted loopback request with no token passes as before; one that does send a valid token (with the scope)
+ * gets req.principal, so the approver recorded downstream is the token's user.
  */
 export function requireApiAuth({ requiredScope = null } = {}) {
   return (req, res, next) => {
-    const mustAuth =
-      process.env.CHANDRA_REQUIRE_API_AUTH === '1'
-      || (PRODUCTION && !IS_LOOPBACK_BIND)
-      || !isLoopbackRemote(req);
-    if (!mustAuth) return next();
+    if (!authRequired(req)) {
+      if (req.headers.authorization) {
+        const p = verifyBearer(req.headers.authorization);
+        if (p && (!requiredScope || can(p, requiredScope))) req.principal = p;
+      }
+      return next();
+    }
     const principal = verifyBearer(req.headers.authorization);
     if (!principal) {
       return res.status(401).setHeader('WWW-Authenticate', 'Bearer').json({ error: 'Authentication required' });
@@ -72,6 +98,45 @@ export function requireApiAuth({ requiredScope = null } = {}) {
     req.principal = principal;
     next();
   };
+}
+
+/** Subprotocol entries a browser can use to carry credentials on a WebSocket (it cannot set Authorization). */
+export const WS_BEARER_PREFIX = 'bearer.';
+export const WS_PAIR_PREFIX = 'pair.';
+
+const wsProtocols = req => String(req.headers['sec-websocket-protocol'] || '').split(',').map(s => s.trim()).filter(Boolean);
+
+/** Bearer principal for an upgrade: the Authorization header, else a `bearer.<token>` Sec-WebSocket-Protocol entry. */
+export function wsBearer(req) {
+  if (req.headers.authorization) return verifyBearer(req.headers.authorization);
+  const entry = wsProtocols(req).find(p => p.startsWith(WS_BEARER_PREFIX));
+  return entry ? verifyBearer(entry.slice(WS_BEARER_PREFIX.length)) : null;
+}
+
+/** Extension pairing key (CHANDRA_EXTENSION_KEY): X-Chandra-Extension-Key header or a `pair.<key>` subprotocol, constant-time. */
+export function extensionKeyOk(req) {
+  const key = process.env.CHANDRA_EXTENSION_KEY || '';
+  if (key.length < 16) return false; // unset or too short: no extension may pair while auth is required
+  const entry = wsProtocols(req).find(p => p.startsWith(WS_PAIR_PREFIX));
+  const given = String(req.headers['x-chandra-extension-key'] || (entry ? entry.slice(WS_PAIR_PREFIX.length) : ''));
+  return !!given && eq(sha(given), sha(key));
+}
+
+/**
+ * Decide a WebSocket upgrade: { ok: true, principal } or { ok: false, status }. Same rule as requireApiAuth;
+ * /ws/extension needs the pairing key (not a Bearer token) whenever auth is required.
+ */
+export function authorizeUpgrade(req, pathname) {
+  if (!authRequired(req)) return { ok: true, principal: wsBearer(req) || null };
+  if (pathname === '/ws/extension') return extensionKeyOk(req) ? { ok: true, principal: null } : { ok: false, status: 401 };
+  const principal = wsBearer(req);
+  return principal ? { ok: true, principal } : { ok: false, status: 401 };
+}
+
+/** The subprotocol to echo: a non-credential one if offered, so a token is not reflected back needlessly. */
+export function selectWsProtocol(protocols) {
+  const list = [...protocols];
+  return list.find(p => !p.startsWith(WS_BEARER_PREFIX) && !p.startsWith(WS_PAIR_PREFIX)) || list[0] || false;
 }
 
 /**

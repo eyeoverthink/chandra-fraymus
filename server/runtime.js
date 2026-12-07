@@ -635,7 +635,16 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
     res.json({ events: agent.events(run.id, after), run });
   }));
   app.post('/api/agent/runs/:id/cancel', route((req, res) => { known(req.params.id); res.json(agent.cancel(req.params.id)); }));
-  app.post('/api/agent/runs/:id/approve', route((req, res) => { known(req.params.id); res.json(agent.approve(req.params.id, req.body)); }));
+  // Record who decided: the token's user, or 'local' for the unauthenticated local operator (agent/service.js keeps
+  // no approver, so the column is added and written here).
+  try { if (!db.prepare('PRAGMA table_info(agent_approvals)').all().some(c => c.name === 'decided_by')) db.exec('ALTER TABLE agent_approvals ADD COLUMN decided_by TEXT'); } catch (e) { console.error('agent_approvals.decided_by:', e.message); }
+  app.post('/api/agent/runs/:id/approve', route((req, res) => {
+    known(req.params.id);
+    const result = agent.approve(req.params.id, req.body);
+    const by = req.principal?.userId || 'local';
+    try { db.prepare('UPDATE agent_approvals SET decided_by = ?, decided_at = COALESCE(decided_at, ?) WHERE id = ? AND run_id = ?').run(by, Date.now(), req.body.approvalId, req.params.id); } catch (e) { console.error('agent approve: decided_by not recorded:', e.message); }
+    res.json(result);
+  }));
   app.post('/api/agent/assets', route(async (req, res) => {
     const controller = new AbortController();
     const abort = () => { if (!res.writableEnded) controller.abort(new Error('Upload disconnected')); };

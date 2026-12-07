@@ -1022,6 +1022,8 @@ export function installSelfModificationRoutes(app) {
     res.status(r.built ? 201 : 409).json(r);
   }));
   app.post(`${B}/code/backlog`, route(async (_req, res) => res.json(await maybeBuildFromBacklog({ trigger: 'api' }))));
-  app.post(`${B}/code/:id/approve`, route((req, res) => { const r = approveCodeProposal(req.params.id, { by: req.body?.by || 'operator' }); res.status(r.ok ? 200 : 409).json(r); }));
-  app.post(`${B}/code/:id/reject`, route((req, res) => { const r = rejectCodeProposal(req.params.id, { by: req.body?.by || 'operator', reason: req.body?.reason || '' }); res.status(r.ok ? 200 : 409).json(r); }));
+  // A token's caller is the token's user; body.by is honoured only for the unauthenticated local operator.
+  const decider = req => req.principal?.userId || String(req.body?.by || 'operator').slice(0, 80);
+  app.post(`${B}/code/:id/approve`, route((req, res) => { const r = approveCodeProposal(req.params.id, { by: decider(req) }); res.status(r.ok ? 200 : 409).json(r); }));
+  app.post(`${B}/code/:id/reject`, route((req, res) => { const r = rejectCodeProposal(req.params.id, { by: decider(req), reason: req.body?.reason || '' }); res.status(r.ok ? 200 : 409).json(r); }));
 }

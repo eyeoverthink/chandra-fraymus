@@ -136,7 +136,7 @@ async function fixture(t, chatHandler = () => completion(), fixtureOptions = {})
     assert.equal(response.status, 200);
     return TERMINAL.has(response.json.status) && response.json;
   });
-  return { request, start, terminal, calls, chatCalls, broadcasts };
+  return { request, start, terminal, calls, chatCalls, broadcasts, db };
 }
 
 test('HTTP local boundary denies hostile origins/hosts and permits the explicit development origin', async t => {
@@ -366,6 +366,7 @@ test('HTTP native web research pauses twice for exact URLs and reuses one retain
   const first = await until(async () => { const response = await f.request('GET', `/api/agent/runs/${id}`); assert.ok(!TERMINAL.has(response.json.status), JSON.stringify(response.json.error)); return response.json.status === 'awaiting_approval' && response.json; });
   assert.equal(first.pendingApproval.preview.url, 'https://example.com/reference'); assert.equal(network.length, 0);
   assert.equal((await f.request('POST', `/api/agent/runs/${id}/approve`, { approvalId: first.pendingApproval.approvalId, approved: true })).status, 200);
+  assert.equal(f.db.prepare('SELECT decided_by FROM agent_approvals WHERE id = ?').get(first.pendingApproval.approvalId).decided_by, 'local', 'the approver is recorded');
   const second = await until(async () => { const response = await f.request('GET', `/api/agent/runs/${id}`); assert.ok(!TERMINAL.has(response.json.status), JSON.stringify(response.json.error)); return response.json.status === 'awaiting_approval' && response.json.pendingApproval.approvalId !== first.pendingApproval.approvalId && response.json; });
   assert.equal(second.pendingApproval.name, 'web.follow'); assert.equal(second.pendingApproval.preview.url, 'https://example.com/child');
   assert.equal(second.pendingApproval.preview.parentSourceId, sourceId); assert.equal(second.pendingApproval.preview.parentSnapshotSha256.length, 64);
