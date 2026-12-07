@@ -39,6 +39,8 @@ import { installWorldRoutes } from './media/world-builder.js';
 import { installTakeRoutes } from './media/take-render.js';
 import { installFigureRoutes } from './media/figures.js';
 import { installEmailRoutes } from './email/routes.js';
+import { installEvalRoutes } from './evals/routes.js';
+import { installSupportRoutes } from './support/routes.js';
 import { installSocialRoutes } from './browser/social-routes.js';
 import { installCastRoutes } from './cast/routes.js';
 import { installTakeFilmRoutes } from './media/take-film.js';
@@ -540,6 +542,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installSocialRoutes(app);       // the social browser: a visible window with its own saved profile (server/browser/social.js)
   installCastRoutes(app);         // the Cast: agents as people (server/cast/)
   installEmailRoutes(app);        // email: read/search over IMAP, local drafts, send over SMTP (an app password)
+  installEvalRoutes(app); installSupportRoutes(app); // eval harness (server/evals) + support agent: KB, cited answers, policy actions (server/support)
   installFigureRoutes(app);       // characters placed in city pages (figures.js); before worlds: /api/worlds/:id would swallow /api/worlds/place-character
   installTakeRoutes(app);          // camera takes in a city: replayed as colour, clay and depth reference videos (take-render.js); before worlds: /api/worlds/:id would swallow /api/worlds/takes
   installWorldRoutes(app);         // walkable worlds: a place or a picture as a page you can walk through (world-builder.js)
