@@ -174,3 +174,26 @@ export function validateFilter(filters) {
 }
 
 export const LANG_TOKEN = /^[A-Za-z][A-Za-z_-]{1,19}$/;
+
+// ── PowerShell: a fixed script, caller values as data ────────────────────────────────────────────────────────────
+// 2026-12-07 (red-team R1): sapiSpeak built PowerShell script text from the text to speak and escaped only ASCII '.
+// PowerShell also closes a single-quoted string at U+2018/2019/201A/201B, so `hi’); <code>; #` ran <code>. Scripts
+// are now constants and every caller value travels as base64(UTF-8 JSON) on stdin, which the script decodes into
+// $in. No caller byte is ever parsed as PowerShell, and base64 keeps stdin ASCII so the console code page cannot
+// mangle non-ASCII text.
+export const PS_EXE = process.platform === 'win32'
+  ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  : 'pwsh';
+const PS_PRELUDE = '$ErrorActionPreference = "Stop"; '
+  + '$in = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())) | ConvertFrom-Json; ';
+
+/**
+ * Run a CONSTANT PowerShell script with `data` available as `$in` (parsed JSON). `script` must be a literal in the
+ * caller's source, never built from caller values.
+ */
+export function runPowerShell(script, data = {}, { timeout = 60_000, maxBuffer = 1024 * 1024, exe = PS_EXE } = {}) {
+  if (typeof script !== 'string') throw new TypeError('script must be a constant string');
+  const input = Buffer.from(JSON.stringify(data ?? {}), 'utf8').toString('base64');
+  return runFile(exe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_PRELUDE + script],
+    { timeout, maxBuffer, input });
+}

@@ -4,6 +4,7 @@
  */
 
 import os from 'node:os';
+import { BlockList, isIP } from 'node:net';
 import { OLLAMA_URL } from '../config.js';
 import { allowedVoices } from '../media/voices.js';
 
@@ -12,30 +13,93 @@ const FAST_NAMES = ['fraynix-dna'];
 
 let cpuSample = null;
 
+// ── Host classification ─────────────────────────────────────────────────────────────────────────────────────────
+// 2026-12-07 (red-team R4): the old matcher knew only dotted IPv4 and the dotted ::ffff: form. The WHATWG URL parser
+// rewrites [::ffff:127.0.0.1] to [::ffff:7f00:1], so loopback, LAN and 169.254.169.254 were 'public' to both agent
+// guards. Now every host is first normalised by the URL parser (which also turns 2130706433, 0x7f.1, 0177.0.0.1 and
+// 127.1 into 127.0.0.1 and compresses IPv6), IP literals are recognised with node:net, IPv6 forms that carry an IPv4
+// address (mapped, SIIT, IPv4-compatible, NAT64 64:ff9b::/96, 6to4 2002::/16) are classified by that IPv4 address,
+// and both families are checked against BlockLists of every non-global range.
+// Classes: 'local' (this machine), 'private' (LAN / link-local / ULA / CGNAT), 'reserved' (multicast, benchmarking,
+// documentation, future use, Teredo …), 'public', 'invalid'. Guards must treat everything but 'public' as blocked.
+const V4_LOCAL = new BlockList();
+V4_LOCAL.addSubnet('127.0.0.0', 8, 'ipv4');
+V4_LOCAL.addSubnet('0.0.0.0', 8, 'ipv4');                  // 0.0.0.0 reaches this machine
+const V4_PRIVATE = new BlockList();
+for (const [n, p] of [['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 16], ['100.64.0.0', 10] /* CGNAT, tailnet */,
+  ['169.254.0.0', 16] /* link-local, cloud metadata 169.254.169.254 */]) V4_PRIVATE.addSubnet(n, p, 'ipv4');
+const V4_RESERVED = new BlockList();
+for (const [n, p] of [['192.0.0.0', 24] /* IETF, NAT64 discovery */, ['192.0.2.0', 24], ['198.51.100.0', 24], ['203.0.113.0', 24],
+  ['198.18.0.0', 15] /* benchmarking */, ['192.88.99.0', 24] /* 6to4 relay */, ['224.0.0.0', 4] /* multicast */,
+  ['240.0.0.0', 4] /* future use + broadcast */]) V4_RESERVED.addSubnet(n, p, 'ipv4');
+const V6_PRIVATE = new BlockList();
+for (const [n, p] of [['fc00::', 7] /* ULA */, ['fe80::', 10] /* link-local */, ['fec0::', 10] /* site-local */,
+  ['64:ff9b:1::', 48] /* local-use NAT64 */]) V6_PRIVATE.addSubnet(n, p, 'ipv6');
+const V6_RESERVED = new BlockList();
+for (const [n, p] of [['ff00::', 8] /* multicast */, ['100::', 64] /* discard */, ['2001::', 32] /* Teredo */,
+  ['2001:db8::', 32] /* documentation */, ['2001:10::', 28], ['2001:20::', 28] /* ORCHID */, ['3fff::', 20] /* documentation */,
+  ['5f00::', 16] /* SRv6 SIDs */]) V6_RESERVED.addSubnet(n, p, 'ipv6');
+
+/** An IPv6 literal as eight 16-bit numbers, or null. Accepts '::' compression and a trailing dotted IPv4. */
+function v6Words(ip) {
+  let s = ip.split('%')[0];
+  const tail = s.match(/:(\d+\.\d+\.\d+\.\d+)$/);
+  if (tail) {
+    const o = tail[1].split('.').map(Number);
+    s = s.slice(0, -tail[1].length) + `${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
+  }
+  const [head, rest] = s.split('::');
+  const a = head ? head.split(':') : [], b = rest != null && rest !== '' ? rest.split(':') : [];
+  const fill = s.includes('::') ? 8 - a.length - b.length : 0;
+  const words = [...a, ...Array(Math.max(0, fill)).fill('0'), ...b].map(w => parseInt(w || '0', 16));
+  return words.length === 8 && words.every(w => Number.isInteger(w) && w >= 0 && w <= 0xffff) ? words : null;
+}
+const v4From = (hi, lo) => `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+
+function classifyV4(ip) {
+  if (V4_LOCAL.check(ip, 'ipv4')) return 'local';
+  if (V4_PRIVATE.check(ip, 'ipv4')) return 'private';
+  if (V4_RESERVED.check(ip, 'ipv4')) return 'reserved';
+  return 'public';
+}
+
+function classifyV6(ip) {
+  const w = v6Words(ip);
+  if (!w) return 'invalid';
+  const zero = (from, to) => w.slice(from, to).every(x => x === 0);
+  if (zero(0, 8)) return 'local';                                         // :: (unspecified) reaches this machine
+  if (zero(0, 7) && w[7] === 1) return 'local';                           // ::1
+  if (zero(0, 5) && w[5] === 0xffff) return classifyV4(v4From(w[6], w[7]));             // ::ffff:a.b.c.d (mapped)
+  if (zero(0, 4) && w[4] === 0xffff && w[5] === 0) return classifyV4(v4From(w[6], w[7])); // ::ffff:0:a.b.c.d (SIIT)
+  if (zero(0, 6)) return classifyV4(v4From(w[6], w[7]));                  // ::a.b.c.d (IPv4-compatible, deprecated)
+  if (w[0] === 0x64 && w[1] === 0xff9b && zero(2, 6)) return classifyV4(v4From(w[6], w[7]));   // NAT64 64:ff9b::/96
+  if (w[0] === 0x2002) return classifyV4(v4From(w[1], w[2]));            // 6to4 2002:AABB:CCDD::/48
+  const norm = w.map(x => x.toString(16)).join(':');
+  if (V6_PRIVATE.check(norm, 'ipv6')) return 'private';
+  if (V6_RESERVED.check(norm, 'ipv6')) return 'reserved';
+  if (zero(0, 1)) return 'reserved';                                      // rest of ::/16 (reserved by IETF)
+  return 'public';
+}
+
+/** Normalise a hostname the way a URL (and so Chromium and fetch) will: numeric IPv4 forms, IPv6 compression, case. */
+function normaliseHost(hostname) {
+  let host = String(hostname ?? '').trim();
+  if (!host || /[\s/\\?#@]/.test(host)) return null;
+  const bare = host.replace(/^\[|\]$/g, '');
+  if (isIP(bare) === 6 || (bare.includes(':') && !host.startsWith('['))) host = `[${bare.split('%')[0]}]`;
+  try { host = new URL(`http://${host}/`).hostname; } catch { return null; }
+  return host.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+}
+
 export function classifyHost(hostname) {
-  const host = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  const host = normaliseHost(hostname);
   if (!host) return 'invalid';
-  if (host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '::1' || host === '::') return 'local';
-  if (host.endsWith('.local') || host.endsWith('.internal')) return 'private';
-  const mapped = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);   // IPv4-mapped IPv6 reaches the IPv4 address
-  if (mapped) return classifyHost(mapped[1]);
-  const v4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (v4) {
-    const a = Number(v4[1]);
-    const b = Number(v4[2]);
-    if (a === 0) return 'local';                      // 0.0.0.0 reaches this machine
-    if (a === 169 && b === 254) return 'private';     // link-local, including cloud metadata endpoints
-    if (a === 10 || a === 127) return a === 127 ? 'local' : 'private';
-    if (a === 192 && b === 168) return 'private';
-    if (a === 172 && b >= 16 && b <= 31) return 'private';
-    if (a === 100 && b >= 64 && b <= 127) return 'private';
-    return 'public';
-  }
-  if (host.includes(':')) {
-    if (host === '::1') return 'local';
-    if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80')) return 'private';
-    return 'public';
-  }
+  const fam = isIP(host);
+  if (fam === 4) return classifyV4(host);
+  if (fam === 6) return classifyV6(host);
+  if (host === 'localhost' || host.endsWith('.localhost')) return 'local';
+  if (host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.home.arpa') || host.endsWith('.lan')) return 'private';
+  if (!host.includes('.')) return 'private';                              // single-label names resolve on the LAN
   return 'public';
 }
 

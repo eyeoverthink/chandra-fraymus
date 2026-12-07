@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { DATA_DIR } from '../config.js';
+import { runPowerShell } from '../safe-exec.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -184,7 +185,7 @@ async function sapiTranscribe(wavBuf, originalBuf, opts) {
   const tmpWav = writeTempInput(wavBuf, 'wav');
 
   try {
-    const escaped = tmpWav.replace(/\\/g, '\\\\').replace(/'/g, "''");
+    // Constant script; the wave path arrives as data ($in.wav), never as script text (red-team R1).
     const script = `
 Add-Type -AssemblyName System.Speech
 $recognizer = New-Object System.Speech.Recognition.SpeechRecognitionEngine
@@ -192,7 +193,7 @@ $recognizer.InitialSilenceTimeout = [TimeSpan]::FromSeconds(5)
 $recognizer.BabbleTimeout = [TimeSpan]::FromSeconds(3)
 $recognizer.EndSilenceTimeout = [TimeSpan]::FromSeconds(1)
 $recognizer.EndSilenceTimeoutAmbiguous = [TimeSpan]::FromSeconds(1)
-$recognizer.SetInputToWaveFile('${escaped}')
+$recognizer.SetInputToWaveFile([string]$in.wav)
 $grammar = New-Object System.Speech.Recognition.DictationGrammar
 $recognizer.LoadGrammar($grammar)
 $result = $recognizer.Recognize([TimeSpan]::FromSeconds(30))
@@ -210,9 +211,7 @@ $recognizer.Dispose()
 ConvertTo-Json -Depth 3 $out -Compress
 `.trim();
 
-    const { stdout } = await execFileAsync('powershell', ['-NoProfile', '-Command', script], {
-      timeout: 60000, windowsHide: true, maxBuffer: 10 * 1024 * 1024,
-    });
+    const { stdout } = await runPowerShell(script, { wav: tmpWav }, { timeout: 60000, maxBuffer: 10 * 1024 * 1024 });
 
     const result = JSON.parse(stdout.trim());
     if (!result.transcript) throw new Error('No speech recognized in audio');
@@ -250,11 +249,13 @@ async function whisperTranscribe(wavBuf, originalBuf, opts) {
   const tmpWav = writeTempInput(wavBuf, 'wav');
 
   try {
+    // Constant script: model, wave path and language arrive as argv entries, never as Python source (a `"` in
+    // opts.model or opts.language used to end the string literal and run the rest as Python).
     const pyScript = `
 import json, sys
 from faster_whisper import WhisperModel
-model = WhisperModel("${model}", device="cpu", compute_type="int8")
-segments, info = model.transcribe("${tmpWav.replace(/\\/g, '/')}", language="${language}")
+model = WhisperModel(sys.argv[1], device="cpu", compute_type="int8")
+segments, info = model.transcribe(sys.argv[2], language=(sys.argv[3] or None))
 result = {"transcript": "", "segments": [], "confidence": 0}
 total_conf = 0
 count = 0
@@ -272,7 +273,7 @@ print(json.dumps(result))
     const tmpPy = writeTempInput(Buffer.from(pyScript), 'py');
 
     try {
-      const { stdout } = await execFileAsync('python', ['-I', tmpPy], {
+      const { stdout } = await execFileAsync('python', ['-I', tmpPy, String(model), tmpWav, String(language || '')], {
         timeout: 120000, windowsHide: true, maxBuffer: 2 * 1024 * 1024,
       });
 

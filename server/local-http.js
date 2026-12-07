@@ -26,6 +26,9 @@ export function allowedHost(host) {
 
 export function allowedRequest(req) {
   if (!allowedHost(req.headers.host)) return false;
+  // `Origin: null` is an opaque origin (a sandboxed /sites page, a data: URL, a file:// page): never trusted, even if
+  // someone lists "null" in ALLOWED_ORIGINS (red-team R2).
+  if (req.headers.origin != null && String(req.headers.origin).trim().toLowerCase() === 'null') return false;
   if (req.headers.origin && !LOCAL_ORIGINS.has(req.headers.origin)) return false;
   if (req.headers['sec-fetch-site'] === 'cross-site') return false;
   return true;

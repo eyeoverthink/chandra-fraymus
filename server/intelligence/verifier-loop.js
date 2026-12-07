@@ -10,6 +10,7 @@ import { storeMemory } from '../fleet/agent-memory.js';
 import { getAutonomyModifiers } from './consciousness-gate.js';
 import { isActionSuppressed } from './adaptive-strategy.js';
 import { builtinModules } from 'node:module';
+import { configuredCodeExecutor } from '../sandbox/config.js';
 
 const now = () => Date.now();
 const BASE_MAX_ITERATIONS = 5;
@@ -199,7 +200,39 @@ export function sandboxEnv(tmpDir) {
   return env;
 }
 
-export async function executeCode(code, language) {
+// Red-team R8 (2026-12-07): Node runs under the permission model, but Python on the host got nothing — it could read
+// any file (data/receipts/signing-key.json, .env) and open sockets, and autonomous 'reflection' loops run it with no
+// human. Python now runs only in the Docker sandbox (same rule as workflow code nodes, server/workflow/engine.js
+// runWorkflowCode: no network, no host mounts, verified receipt). Without the sandbox it is refused, never run here.
+const PY_SANDBOX_TIMEOUT = 15_000;
+async function executePythonSandboxed(code, { codeExecutor } = {}) {
+  const refused = (reasonCode, reason) => ({ exitCode: -1, stdout: '', executed: false, timedOut: false,
+    stderr: `not executed: Python runs only in the Docker sandbox — sandbox unavailable (${reasonCode}${reason ? `: ${String(reason).slice(0, 200)}` : ''})`,
+    sandbox: { available: false, reasonCode } });
+  let executor = codeExecutor;
+  if (executor === undefined) {
+    try { executor = configuredCodeExecutor(); } catch (e) { return refused('sandbox_config_invalid', e.message); }
+  }
+  if (!executor || executor.kind !== 'docker' || typeof executor.run !== 'function' || typeof executor.health !== 'function')
+    return refused('sandbox_not_configured', 'host execution is never used for Python');
+  let health;
+  try { health = await executor.health(); } catch (e) { return refused('sandbox_unavailable', e.message); }
+  if (!health?.available) return refused(health?.reasonCode || 'sandbox_unavailable', health?.reason);
+  let receipt;
+  try { receipt = await executor.run({ language: 'python', code, timeoutMs: PY_SANDBOX_TIMEOUT }); }
+  catch (e) {
+    if (e?.code === 'sandbox_unavailable') return refused('sandbox_unavailable', e.message);
+    return { exitCode: 1, stdout: '', stderr: `sandbox error: ${String(e?.message || e).slice(0, 500)}`, executed: false, timedOut: false };
+  }
+  if (!receipt || receipt.sandboxed !== true || receipt.engine !== 'docker' || receipt.network !== false || receipt.hostMounts !== false
+    || typeof receipt.stdout !== 'string' || typeof receipt.stderr !== 'string')
+    return { exitCode: 1, stdout: '', stderr: 'not executed: the sandbox did not return a verified isolated execution receipt', executed: false, timedOut: false };
+  return { exitCode: receipt.exitCode ?? (receipt.ok ? 0 : 1), stdout: receipt.stdout.slice(0, 8000), stderr: receipt.stderr.slice(0, 8000),
+    executed: true, sandboxed: true, timedOut: receipt.termination === 'timeout' };
+}
+
+export async function executeCode(code, language, opts = {}) {
+  if (language === 'python' || language === 'py') return executePythonSandboxed(code, opts);
   const tmpDir = path.join(os.tmpdir(), 'chandra-verify-' + randomUUID().slice(0, 8));
   await mkdir(tmpDir, { recursive: true });
 
@@ -211,12 +244,6 @@ export async function executeCode(code, language) {
       ext = '.mjs';
       cmd = process.execPath;
       args = [];
-      break;
-    case 'python':
-    case 'py':
-      ext = '.py';
-      cmd = 'python';
-      args = ['-I'];
       break;
     default:
       return { exitCode: -1, stdout: '', stderr: `Unsupported language: ${language}`, executed: false };

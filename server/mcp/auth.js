@@ -66,6 +66,23 @@ export function loopbackTrusted(req) {
   return !PROXY_HEADERS.some(name => h[name] != null);
 }
 
+/**
+ * Red-team R2 (2026-12-07): loopback trust is for the operator, not for every page the operator's browser renders.
+ * An unauthenticated loopback admin write is refused when it visibly came from a browser context that is not
+ * Chandra's own page: an opaque origin (`Origin: null`, e.g. a sandboxed /sites page) or any Sec-Fetch-Site other
+ * than same-origin (cross-site, same-site — another local port — or none). Non-browser clients (CLI, scripts) send
+ * neither header and keep working; the home screen fetches relative /api URLs, so it sends same-origin (also through
+ * the Vite dev proxy, which forwards the browser's headers). Returns the reason, or null when the write may pass.
+ */
+export function untrustedBrowserWrite(req) {
+  if (SAFE_METHODS.has(String(req?.method || '').toUpperCase())) return null;
+  const h = req?.headers || {};
+  if (h.origin != null && String(h.origin).trim().toLowerCase() === 'null') return 'opaque origin';
+  const site = h['sec-fetch-site'];
+  if (site != null && String(site).toLowerCase() !== 'same-origin') return `Sec-Fetch-Site: ${String(site).slice(0, 20)}`;
+  return null;
+}
+
 /** The one rule for "must this request carry a token?", shared by /api and WebSocket upgrades. */
 export function authRequired(req) {
   return process.env.CHANDRA_REQUIRE_API_AUTH === '1'
@@ -85,6 +102,10 @@ export function requireApiAuth({ requiredScope = null } = {}) {
       if (req.headers.authorization) {
         const p = verifyBearer(req.headers.authorization);
         if (p && (!requiredScope || can(p, requiredScope))) req.principal = p;
+      }
+      if (!req.principal && requiredScope === 'admin') {
+        const why = untrustedBrowserWrite(req);
+        if (why) return res.status(403).json({ error: `Admin writes without a token must come from Chandra's own page (${why}). Send a Bearer token with the admin scope.` });
       }
       return next();
     }
@@ -168,6 +189,18 @@ export const ADMIN_API_ROUTES = [
   // MCP server config and standing scheduled automations
   /^\/api\/mcp(\/|$)/i,
   /^\/api\/automations(\/|$)/i,
+  // red-team R3 (2026-12-07): writes that run host commands or read secrets are not 'run'
+  /^\/api\/hermes\/execute\/?$/i,              // vps_command (ssh), db_query (any SELECT on chandra.db: tokens, messages)
+  /^\/api\/fraymus\/motor(\/|$)/i,             // Motor execute/dispatch: shell, GitHub and VPS nodes
+  /^\/api\/tts(\/|$)/i,                        // local speech engines (PowerShell / Python processes)
+  /^\/api\/voice(\/|$)/i,
+  /^\/api\/extension\/[^/]+\/eval\/?$/i,       // JavaScript in the owner's own signed-in browser tabs
+  /^\/api\/desktop(\/|$)/i,                    // desktop control sessions
+  /^\/api\/db-optimize(\/|$)/i,                // caller SQL (explain), schema changes, retention deletes, vacuum
+  /^\/api\/(integrity|perspective)\/plasmid\/restore\/?$/i,   // overwrite state from a caller-named file
+  /^\/api\/resilience\/backups(\/|$)/i,        // full database copies
+  /^\/api\/fraymus-os\/skills\/[^/]+\/enable\/?$/i,          // a standing new capability for every agent
+  /^\/api\/cast\/colab\/import\/?$/i,          // reads a caller-named folder, scp/ssh to the worker
 ];
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);

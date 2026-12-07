@@ -24,6 +24,7 @@ import { join } from 'node:path';
 import sharp from 'sharp';
 import { DATA_DIR, PORT } from '../config.js';
 import { kitBrief, applyKits } from './page-kit.js';
+import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
 
 export const SITES_DIR = join(DATA_DIR, 'sites');
 export const MAX_PAGE_BYTES = 300_000;
@@ -134,7 +135,7 @@ async function getBrowser() {
   browserPromise = (async () => {
     const puppeteer = (await import('puppeteer')).default;
     // software GL so raw WebGL pages can be judged on a machine whose card is busy or absent
-    const b = await puppeteer.launch({ headless: 'new', args: ['--no-sandbox', '--disable-dev-shm-usage', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--window-size=1280,800'], defaultViewport: { width: 1280, height: 800 } });
+    const b = await puppeteer.launch({ headless: 'new', args: [...chromiumSandboxArgs(), '--disable-dev-shm-usage', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--window-size=1280,800'], defaultViewport: { width: 1280, height: 800 } });
     b.on('disconnected', () => { browserPromise = null; });
     return b;
   })();

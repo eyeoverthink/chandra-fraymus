@@ -16,6 +16,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
+# The container runs as root, where Chromium cannot use its own sandbox; the container is the boundary here.
+# Explicit opt-in, logged at launch (server/browser/sandbox-flags.js). Never set this on a desktop host.
+ENV CHANDRA_BROWSER_NO_SANDBOX=1
 
 WORKDIR /app
 COPY package.json package-lock.json ./
