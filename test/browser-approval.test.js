@@ -45,9 +45,16 @@ test('navigation: same site and allow-listed origins are free, another origin as
 });
 
 test('read-only browser tools never ask, and the tool list shows the three as conditional', () => {
-  for (const name of ['browser_open', 'browser_extract_text', 'browser_extract_links', 'browser_extract_images', 'browser_screenshot', 'browser_scroll', 'browser_wait', 'browser_status', 'browser_close'])
+  // browser_open requests an arbitrary URL: it follows browser_navigate's origin rule (2026-12-07)
+  const saved = process.env.BROWSER_AGENT_ORIGINS;
+  process.env.BROWSER_AGENT_ORIGINS = 'https://en.wikipedia.org';
+  try {
+    assert.equal(ask('browser_open', { url: 'https://en.wikipedia.org/wiki/Moon' }), false, 'an allow-listed origin is free');
+    assert.equal(ask('browser_open', { url: 'https://evil.example/?d=secret' }), true, 'any other origin asks');
+  } finally { if (saved === undefined) delete process.env.BROWSER_AGENT_ORIGINS; else process.env.BROWSER_AGENT_ORIGINS = saved; }
+  for (const name of ['browser_extract_text', 'browser_extract_links', 'browser_extract_images', 'browser_screenshot', 'browser_scroll', 'browser_wait', 'browser_status', 'browser_close'])
     assert.equal(ask(name, { pageId: 'p', url: 'https://example.com', selector: '#x' }), false, name);
-  for (const name of ['browser_fill', 'browser_click', 'browser_navigate']) {
+  for (const name of ['browser_fill', 'browser_click', 'browser_navigate', 'browser_open']) {
     assert.equal(typeof tools[name].approvalWhen, 'function', name);
     assert.equal(needsApproval(tools[name], {}), false, `${name} with no risky argument is free`);
   }

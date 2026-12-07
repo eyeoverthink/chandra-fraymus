@@ -1,10 +1,42 @@
 import { db } from '../db.js';
 import { relevantMemories } from '../intelligence/memory-search-service.js';
 import { isTaskEcho } from '../intelligence/memory-rank.js';
+import { createHash } from 'node:crypto';
 
 const now = () => Date.now();
 
-export function storeMemory(agentId, category, key, value, { confidence = 1.0, source = 'agent' } = {}) {
+// Memories are scoped by subject (the patient, customer or tenant a run is about) since 2026-12-07: before, every memory
+// was keyed by agent only, and a new thread for patient B was shown patient A's name, DOB and diagnosis. The column holds
+// a hash of the subject, never the name. Added in place (ALTER TABLE ADD COLUMN only changes the schema in SQLite: no
+// table rewrite on the 2 GB live database), with an index for the scoped lookups.
+let subjectReady = false;
+export function ensureSubjectColumn() {
+  if (subjectReady) return true;
+  try {
+    const cols = db.prepare('PRAGMA table_info(agent_memories)').all();
+    if (!cols.length) return false;   // table not created yet (db-migrate runs first in the server)
+    if (!cols.some(c => c.name === 'subject')) db.exec('ALTER TABLE agent_memories ADD COLUMN subject TEXT');
+    // partial: only rows that have a subject are indexed, so building it on the live table writes next to nothing
+    // (subject-less lookups keep using idx_agentmem_agent)
+    db.exec('CREATE INDEX IF NOT EXISTS idx_agentmem_subject ON agent_memories(agent_id, subject, updated_at DESC) WHERE subject IS NOT NULL');
+    subjectReady = true;
+  } catch (e) { console.error('[agent-memory] subject column:', e.message); }
+  return subjectReady;
+}
+
+/** The stored form of a subject: a short hash of the normalised name / id (null for none). */
+export function subjectKey(subject) {
+  if (subject == null || subject === '') return null;
+  const raw = typeof subject === 'object' ? (subject.id ?? subject.name ?? '') : subject;
+  const norm = String(raw).trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!norm) return null;
+  if (/^subj_[0-9a-f]{24}$/.test(norm)) return norm;   // already a key
+  return 'subj_' + createHash('sha256').update(norm).digest('hex').slice(0, 24);
+}
+
+export function storeMemory(agentId, category, key, value, { confidence = 1.0, source = 'agent', subject = null } = {}) {
+  const subj = subjectKey(subject);
+  if (subj) ensureSubjectColumn();
   const existing = db.prepare(
     `SELECT id FROM agent_memories WHERE agent_id = ? AND key = ?`
   ).get(agentId, key);
@@ -16,10 +48,12 @@ export function storeMemory(agentId, category, key, value, { confidence = 1.0, s
     return { stored: true, updated: true, id: existing.id };
   }
 
-  const info = db.prepare(
-    `INSERT INTO agent_memories (agent_id, category, key, value, confidence, source, access_count, verified_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`
-  ).run(agentId, category, key, typeof value === 'string' ? value : JSON.stringify(value), confidence, source, now(), now());
+  const v = typeof value === 'string' ? value : JSON.stringify(value);
+  const info = subj
+    ? db.prepare(`INSERT INTO agent_memories (agent_id, category, key, value, confidence, source, access_count, verified_at, created_at, updated_at, subject)
+       VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`).run(agentId, category, key, v, confidence, source, now(), now(), subj)
+    : db.prepare(`INSERT INTO agent_memories (agent_id, category, key, value, confidence, source, access_count, verified_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`).run(agentId, category, key, v, confidence, source, now(), now());
   return { stored: true, updated: false, id: info.lastInsertRowid };
 }
 
@@ -97,12 +131,27 @@ export function setMemoryContextMode(agentId, mode, { maxId = null } = {}) {
   return { agentId, ...contextOverride.get(agentId) };
 }
 
-function pickContext(agentId, taskText, override = contextOverride.get(agentId)) {
+/**
+ * Which memories a run may see. With a subject: that subject's memories, plus subject-less ones when `allowGeneral`.
+ * Without one: subject-less memories only, so one patient's memories never reach a run that is not about them.
+ * Before the column exists every memory is subject-less, which is what it was.
+ */
+function scopeOf({ subject = null, allowGeneral = true } = {}) {
+  const key = subjectKey(subject);
+  if (!ensureSubjectColumn()) return { sql: '', args: [], ok: () => true };
+  if (!key) return { sql: ' AND subject IS NULL', args: [], ok: m => m.subject == null };
+  return allowGeneral
+    ? { sql: ' AND (subject = ? OR subject IS NULL)', args: [key], ok: m => m.subject == null || m.subject === key }
+    : { sql: ' AND subject = ?', args: [key], ok: m => m.subject === key };
+}
+
+function pickContext(agentId, taskText, override = contextOverride.get(agentId), scope = {}) {
   const task = String(taskText || '').trim(), mode = override?.mode || 'relevant', maxId = override?.maxId ?? null;
-  const visible = m => maxId == null || m.id <= maxId;
+  const sc = scopeOf(scope);
+  const visible = m => (maxId == null || m.id <= maxId) && sc.ok(m);
   const relevant = task && mode === 'relevant' ? relevantMemories(agentId, task, { limit: 14 }).filter(m => visible(m) && !isTaskEcho(m, task)).slice(0, 6) : [];
   const seen = new Set(relevant.map(m => m.id));
-  const newest = db.prepare(`SELECT * FROM agent_memories WHERE agent_id = ?${maxId == null ? '' : ' AND id <= ?'} ORDER BY updated_at DESC LIMIT 10`).all(...(maxId == null ? [agentId] : [agentId, maxId]));
+  const newest = db.prepare(`SELECT * FROM agent_memories WHERE agent_id = ?${sc.sql}${maxId == null ? '' : ' AND id <= ?'} ORDER BY updated_at DESC LIMIT 10`).all(agentId, ...sc.args, ...(maxId == null ? [] : [maxId]));
   const recent = newest.filter(m => !seen.has(m.id)).slice(0, 10 - relevant.length);
   return { relevant, recent, mode };
 }
@@ -113,8 +162,9 @@ export function memoryContextPreview(agentId, taskText, mode = null, { maxId = n
   return { mode: c.mode, aboutTask: c.relevant.length, shown: c.relevant.length + c.recent.length, ids: [...c.relevant, ...c.recent].map(m => m.id) };
 }
 
-export function buildPromptContext(agentId, taskText) {
-  const { relevant, recent } = pickContext(agentId, taskText);
+/** `scope`: the run's { subject, allowGeneral } (see scopeOf). */
+export function buildPromptContext(agentId, taskText, scope = {}) {
+  const { relevant, recent } = pickContext(agentId, taskText, undefined, scope);
   const memories = [...relevant, ...recent];
   // One statement, not one per memory: each separate write is its own disk flush (synchronous=FULL, ~49 ms here)
   // plus the FTS triggers, and ten of them held the main thread ~0.8 s on every agent prompt (profiled 2026-12-06).
@@ -128,17 +178,21 @@ export function buildPromptContext(agentId, taskText) {
   return `\n--- Agent Memory (${memories.length} entries) ---\n${body}\n--- End Memory ---\n`;
 }
 
-export function autoStoreFromCompletion(agentId, task, result) {
+/**
+ * Remember a finished run's task and reply, under the run's subject. `storeResult: false` keeps the reply out (it was
+ * built from untrusted tool output: mail, the web). The caller skips this entirely for `memory: off` agents.
+ */
+export function autoStoreFromCompletion(agentId, task, result, { subject = null, storeResult = true } = {}) {
   if (!result || !task) return 0;
   let stored = 0;
 
   const taskSlice = String(task).slice(0, 200);
-  storeMemory(agentId, 'interaction', `task:${Date.now()}`, taskSlice, { confidence: 1.0, source: 'auto' });
+  storeMemory(agentId, 'interaction', `task:${Date.now()}`, taskSlice, { confidence: 1.0, source: 'auto', subject });
   stored++;
 
   const resultSlice = String(result).slice(0, 500);
-  if (resultSlice.length > 20) {
-    storeMemory(agentId, 'outcome', `result:${Date.now()}`, resultSlice, { confidence: 0.8, source: 'auto' });
+  if (storeResult && resultSlice.length > 20) {
+    storeMemory(agentId, 'outcome', `result:${Date.now()}`, resultSlice, { confidence: 0.8, source: 'auto', subject });
     stored++;
   }
 

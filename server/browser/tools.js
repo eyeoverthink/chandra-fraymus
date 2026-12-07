@@ -19,6 +19,9 @@ export function createBrowserTools() {
     {
       name: 'browser_open',
       group: 'browser',
+      // opening a page is a request to an arbitrary URL (the URL itself can carry data out): the same origin rule as
+      // browser_navigate — an origin in BROWSER_AGENT_ORIGINS is free, anywhere else asks a person (2026-12-07)
+      approvalWhen: args => navigateNeedsApproval(args, {}),
       description: 'Open a new headless browser page at the given URL. Returns a pageId for subsequent operations.',
       parameters: {
         type: 'object',

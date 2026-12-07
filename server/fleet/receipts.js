@@ -48,6 +48,20 @@ export const publicKey = () => ({ publicKeyHex: signingKey().publicKeyHex, fxId:
 const iso = t => new Date(t).toISOString();
 const pending = new Map();     // runId -> { agentId, events: [] }
 
+/**
+ * A policy event of a run (a clinical-advice block, the privacy seal's count), for the run's receipt. `data` must hold
+ * counts, rule ids and hashes only, never the text that was blocked or sealed. Never throws.
+ */
+export function noteRunEvent(runId, kind, data = {}, agentId = null) {
+  try {
+    if (!runId || !kind) return;
+    const p = pending.get(runId) || { agentId, events: [] };
+    if (agentId && !p.agentId) p.agentId = agentId;
+    p.events.push({ kind: String(kind), ts: iso(now()), actor: p.agentId || 'chandra', data });
+    if (p.events.length <= 500) pending.set(runId, p);
+  } catch (e) { console.error('[receipts] event:', e.message); }
+}
+
 /** One tool call (or refusal) of a run, by hash. Never throws. */
 export function noteToolCall(runId, { tool, args, result, ms = null, refused = null, approvalId = null, approvedBy = null, agentId = null } = {}) {
   try {
@@ -92,9 +106,15 @@ export function receiptForRun(runId, { status = 'done', reply = '', agentId = nu
     pending.delete(runId);
     if (!p || !p.events.length) return null;
     const k = signingKey(), t = now();
-    const calls = p.events.filter(e => e.kind === 'tool.call'), refusals = p.events.length - calls.length;
+    const calls = p.events.filter(e => e.kind === 'tool.call'), refusals = p.events.filter(e => e.kind === 'tool.refused').length;
     const approvals = calls.filter(e => e.data.approvalId).length;
     const rSan = { runId, agent: agentId || p.agentId || null, status, toolCalls: calls.length, refusals, approvals, replySha256: sha(String(reply || '')) };
+    // policy events (2026-12-07): counts only — how many values the privacy seal replaced, how many replies or requests
+    // the clinical guardrail blocked
+    const sealed = p.events.filter(e => e.kind === 'privacy.sealed').reduce((n, e) => n + (Number(e.data?.redactions) || 0), 0);
+    const blocks = p.events.filter(e => e.kind === 'policy.clinical.blocked').length;
+    if (sealed) rSan.redactions = sealed;
+    if (blocks) rSan.policyBlocks = blocks;
     const { receipt, deliverable } = mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `run_${runId}`, rSan, events: p.events, keypair: k });
     const id = 'rc-' + randomUUID().slice(0, 12);
     db.prepare(`INSERT INTO tool_receipts (id, kind, run_id, approval_id, agent_id, tool_calls, approvals, refusals, decision, receipt, deliverable, created_at)

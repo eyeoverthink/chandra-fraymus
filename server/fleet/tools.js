@@ -961,6 +961,7 @@ export function createFleetTools({ workflowStore }) {
       name: 'bus_publish',
       group: 'fleet',
       risk: 'safe',
+      effect: 'internal',   // the in-process agent bus: nothing leaves Chandra
       description: 'Publish a message to a topic on the Agent Live Bus. All agents subscribed to that topic will receive it.',
       parameters: object({
         topic: string(200, { description: 'Topic name, e.g. "commerce.done", "analysis.ready"' }),
@@ -975,6 +976,7 @@ export function createFleetTools({ workflowStore }) {
       name: 'bus_dm',
       group: 'fleet',
       risk: 'safe',
+      effect: 'internal',   // the in-process agent bus: nothing leaves Chandra
       description: 'Send a direct message to another agent on the Agent Live Bus.',
       parameters: object({
         toAgentId: string(100, { description: 'Target agent ID' }),
