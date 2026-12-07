@@ -1,5 +1,6 @@
 import { db } from '../db.js';
 import { chatOllama, parseJSON } from '../commerce/shared.js';
+import { decide, plannedSampleSize, resolvePlan } from './sequential.js';
 
 export function initAbTestingTables() {
   db.exec(`
@@ -30,15 +31,36 @@ export function initAbTestingTables() {
     );
     CREATE INDEX IF NOT EXISTS idx_ab_events_exp ON ab_events(experiment_id, variant, event_type);
   `);
+  // peeking guard (2026-12-07, sequential.js): the plan an experiment is judged against, and how often it was checked
+  const have = new Set(db.prepare('PRAGMA table_info(ab_experiments)').all().map(c => c.name));
+  for (const [col, type] of [['baseline_rate', 'REAL'], ['mde', 'REAL'], ['alpha', 'REAL'], ['power', 'REAL'],
+    ['planned_per_arm', 'INTEGER'], ['looks', 'INTEGER DEFAULT 0'], ['min_avp', 'REAL']]) {
+    if (!have.has(col)) db.exec(`ALTER TABLE ab_experiments ADD COLUMN ${col} ${type}`);
+  }
 }
 
-export function createExperiment({ name, hypothesis, dimension, variantA, variantB }) {
+/** The plan stored on a row (absolute MDE), or the default plan for rows made before the guard. */
+function planOf(exp) {
+  return resolvePlan(exp?.baseline_rate != null && exp?.mde != null
+    ? { baselineRate: exp.baseline_rate, mde: exp.mde, relative: false, alpha: exp.alpha ?? 0.05, power: exp.power ?? 0.8 }
+    : {});
+}
+
+/**
+ * `baselineRate` (expected conversion rate of A), `mde` (smallest lift worth finding: absolute, or
+ * relative with `relative: true`), `alpha`, `power` fix the planned sample size before any data.
+ */
+export function createExperiment({ name, hypothesis, dimension, variantA, variantB, baselineRate, mde, relative, alpha, power }) {
   const id = `abx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const now = Date.now();
-  db.prepare(`INSERT INTO ab_experiments (id, name, hypothesis, dimension, variant_a, variant_b, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, 'running', ?)`)
-    .run(id, name, hypothesis || null, dimension || 'topic', variantA, variantB, now);
-  return { id, name, status: 'running' };
+  const plan = resolvePlan({ baselineRate, mde, relative, alpha, power });
+  const plannedPerArm = plannedSampleSize({ baselineRate: plan.baselineRate, mde: plan.mdeAbsolute, relative: false, alpha: plan.alpha, power: plan.power });
+  db.prepare(`INSERT INTO ab_experiments (id, name, hypothesis, dimension, variant_a, variant_b, status, created_at,
+      baseline_rate, mde, alpha, power, planned_per_arm, looks)
+    VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, 0)`)
+    .run(id, name, hypothesis || null, dimension || 'topic', variantA, variantB, now,
+      plan.baselineRate, plan.mdeAbsolute, plan.alpha, plan.power, plannedPerArm);
+  return { id, name, status: 'running', plannedPerArm, plan };
 }
 
 export function listExperiments({ status, limit } = {}) {
@@ -76,23 +98,38 @@ export function getResults(experimentId) {
   const statsA = getVariantStats(experimentId, 'a');
   const statsB = getVariantStats(experimentId, 'b');
 
+  // every check counts as a look; the always-valid p is a running minimum over looks
+  const looks = (exp.looks || 0) + 1;
+  const guard = decide({
+    nA: statsA.impressions, cA: statsA.conversions, nB: statsB.impressions, cB: statsB.conversions,
+    plan: planOf(exp), previousP: exp.min_avp ?? 1, looks,
+  });
+  db.prepare('UPDATE ab_experiments SET looks = ?, min_avp = ? WHERE id = ?').run(looks, guard.alwaysValidP, experimentId);
+
   const zScore = calculateZScore(statsA, statsB);
   const pValue = zScoreToPValue(zScore);
-  const significant = pValue < 0.05;
   const lift = statsA.conversionRate > 0
     ? ((statsB.conversionRate - statsA.conversionRate) / statsA.conversionRate * 100).toFixed(1)
     : 0;
+  const label = v => (v === 'b' ? `Variant B (${exp.variant_b})` : `Variant A (${exp.variant_a})`);
 
   return {
     experiment: exp,
     variantA: { ...statsA, label: exp.variant_a },
     variantB: { ...statsB, label: exp.variant_b },
-    statistics: { zScore: zScore.toFixed(3), pValue: pValue.toFixed(4), significant, lift: `${lift}%` },
-    recommendation: significant
-      ? (statsB.conversionRate > statsA.conversionRate
-        ? `Variant B (${exp.variant_b}) wins with ${lift}% lift`
-        : `Variant A (${exp.variant_a}) wins`)
-      : `Not yet significant (p=${pValue.toFixed(3)}, need more data)`,
+    statistics: {
+      zScore: zScore.toFixed(3),
+      pValue: pValue.toFixed(4),                       // fixed-horizon: informational only, never decides
+      alwaysValidP: guard.alwaysValidP.toFixed(4),
+      significant: !!guard.winner,
+      lift: `${lift}%`,
+      liftInterval: guard.lift,
+      minimumDetectableEffect: guard.minimumDetectableEffect,
+      plannedPerArm: guard.plannedPerArm,
+      looks,
+    },
+    guard,
+    recommendation: guard.winner ? `${label(guard.winner)} wins with ${lift}% lift. ${guard.message}` : guard.message,
   };
 }
 
@@ -153,16 +190,23 @@ function zScoreToPValue(z) {
   return 1 - erf;
 }
 
-export function concludeExperiment(id) {
+/**
+ * Conclude an experiment. Refused (`concluded: false`) while the peeking guard allows no winner,
+ * unless `force` — a forced stop is recorded as inconclusive, never as a win.
+ */
+export function concludeExperiment(id, { force = false } = {}) {
   const results = getResults(id);
   if (!results) return null;
+  const { guard } = results;
 
-  const winner = results.statistics.significant
-    ? (results.variantB.conversionRate > results.variantA.conversionRate ? 'b' : 'a')
-    : 'inconclusive';
+  if (!guard.winner && !force) {
+    return { ...results, concluded: false, refused: true, reason: guard.reason,
+      message: `${guard.message} Pass force to stop it anyway; it will be recorded as inconclusive.` };
+  }
+  const winner = guard.winner || 'inconclusive';
 
   db.prepare('UPDATE ab_experiments SET status = ?, winner = ?, confidence = ?, concluded_at = ? WHERE id = ?')
-    .run('concluded', winner, 1 - parseFloat(results.statistics.pValue), Date.now(), id);
+    .run('concluded', winner, guard.winner ? 1 - guard.alwaysValidP : 0, Date.now(), id);
 
   return { ...results, winner, concluded: true };
 }

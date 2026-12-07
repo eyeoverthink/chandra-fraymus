@@ -28,6 +28,10 @@ export function createAbTestingTools({ memoryBridge, broadcast } = {}) {
           name: { type: 'string' }, hypothesis: { type: 'string' },
           dimension: { type: 'string', enum: ['topic', 'format', 'hook', 'thumbnail', 'timing'] },
           variantA: { type: 'string' }, variantB: { type: 'string' },
+          baselineRate: { type: 'number', description: 'expected conversion rate of variant A, 0–1 (default 0.05)' },
+          mde: { type: 'number', description: 'smallest lift worth finding; absolute (0.02 = 2 points) unless relative is true' },
+          relative: { type: 'boolean', description: 'read mde as a share of the baseline (0.2 = 20 % lift)' },
+          alpha: { type: 'number' }, power: { type: 'number' },
         },
         required: ['name', 'variantA', 'variantB'],
       },
@@ -65,7 +69,7 @@ export function createAbTestingTools({ memoryBridge, broadcast } = {}) {
     },
     {
       name: 'ab.get_results',
-      description: 'Get statistical results for an A/B experiment including z-score, p-value, and winner recommendation',
+      description: 'Get results for an A/B experiment: planned sample size, minimum detectable effect, lift interval, always-valid p-value and whether a winner may be called yet',
       safety: 'safe',
       parameters: {
         type: 'object',
@@ -76,16 +80,16 @@ export function createAbTestingTools({ memoryBridge, broadcast } = {}) {
     },
     {
       name: 'ab.conclude',
-      description: 'Conclude an A/B experiment and declare a winner',
+      description: 'Conclude an A/B experiment. Refused while the peeking guard allows no winner (below the planned sample size, or the always-valid p-value is not significant); force stops it as inconclusive',
       safety: 'approval_required',
       parameters: {
         type: 'object',
-        properties: { experimentId: { type: 'string' } },
+        properties: { experimentId: { type: 'string' }, force: { type: 'boolean' } },
         required: ['experimentId'],
       },
-      handler: async ({ experimentId }) => {
-        const result = concludeExperiment(experimentId);
-        if (result && broadcast) broadcast('ab_testing', { type: 'experiment_concluded', id: experimentId, winner: result.winner });
+      handler: async ({ experimentId, force }) => {
+        const result = concludeExperiment(experimentId, { force: force === true });
+        if (result?.concluded && broadcast) broadcast('ab_testing', { type: 'experiment_concluded', id: experimentId, winner: result.winner });
         return result;
       },
     },
