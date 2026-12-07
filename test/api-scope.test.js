@@ -119,3 +119,10 @@ test('unauthenticated loopback (auth not required) still works and keeps body.us
     assert.equal(decided.actor, 'local');
   } finally { process.env.CHANDRA_REQUIRE_API_AUTH = '1'; }
 });
+
+test('approving or cancelling an app build needs admin; creating one needs run', async () => {
+  const { apiScopeFor } = await import('../server/mcp/auth.js');
+  assert.equal(apiScopeFor('POST', '/api/agent/apps/abc123/approve'), 'admin');
+  assert.equal(apiScopeFor('POST', '/api/agent/apps/abc123/cancel/'), 'admin');
+  assert.equal(apiScopeFor('POST', '/api/agent/apps'), 'run');
+});

@@ -192,6 +192,8 @@ export const ADMIN_API_ROUTES = [
   // site deploys and CMS publish: they put content on a host (2026-12-07)
   /^\/api\/sites\/deploy(\/|$)/i,
   /^\/api\/sites\/cms\/[^/]+\/publish(\/|$)/i,
+  // approving an app build runs model-written code and `npm test` on the host (round-3 audit, 2026-12-07)
+  /^\/api\/agent\/apps\/[^/]+\/(approve|cancel)\/?$/i,
   // red-team R3 (2026-12-07): writes that run host commands or read secrets are not 'run'
   /^\/api\/hermes\/execute\/?$/i,              // vps_command (ssh), db_query (any SELECT on chandra.db: tokens, messages)
   /^\/api\/fraymus\/motor(\/|$)/i,             // Motor execute/dispatch: shell, GitHub and VPS nodes
