@@ -279,11 +279,15 @@ const probeAudio = path => new Promise((res, rej) => {
 export async function masterSong(input, { seconds, musicSeconds, outDir, base, workDir, target = MUSIC_MASTER }) {
   const length = Math.max(0.5, Math.min(seconds, musicSeconds + 0.4));
   const preFilter = `atrim=0:${length.toFixed(3)},afade=t=out:st=${Math.max(0, length - 0.4).toFixed(3)}:d=0.4`;
-  const scratch = join(workDir, `limited-${randomUUID().slice(0, 6)}.wav`);
+  const tag = randomUUID().slice(0, 6), scratch = join(workDir, `limited-${tag}.wav`), aacFeed = join(workDir, `aac-feed-${tag}.wav`);
   try {
     const wav = await masterAudio({ input, output: join(outDir, `${base}.wav`), scratch, preFilter, target });
     const mp3 = await encodeUnderCeiling(wav.file, join(outDir, `${base}.mp3`), ['-c:a', 'libmp3lame', '-b:a', '320k'], target);
-    const aac = await encodeUnderCeiling(wav.file, join(outDir, `${base}.m4a`), ['-c:a', 'aac', '-b:a', '256k', '-movflags', '+faststart'], target);
+    // ffmpeg's AAC overshoots peaks by up to ~1.3 dB (Forest Whispers: a −1.79 dBTP master encoded at −0.74 at 256k,
+    // and turning the whole file down to fix it cost 1.4 LU). So AAC gets its own feed, limited 1 dB lower (the
+    // limiter takes peaks, the loudness stays), encoded at 320k.
+    const feed = await masterAudio({ input, output: aacFeed, scratch, preFilter, target: { ...target, TP: target.TP - 1 } });
+    const aac = await encodeUnderCeiling(feed.file, join(outDir, `${base}.m4a`), ['-c:a', 'aac', '-b:a', '320k', '-movflags', '+faststart'], target);
     const format = await probeAudio(wav.file);
     const problems = [...wav.judged.problems.map(p => `WAV: ${p}`), ...mp3.judged.problems.map(p => `MP3: ${p}`), ...aac.judged.problems.map(p => `AAC: ${p}`)];
     if (format.bits !== 24 || format.rate !== 48000) problems.push(`the WAV master is ${format.bits}-bit ${format.rate} Hz, not 24-bit 48 kHz`);
@@ -291,7 +295,7 @@ export async function masterSong(input, { seconds, musicSeconds, outDir, base, w
     return { ok: problems.length === 0, problems, method: wav.method, target, before: wav.firstPass, limiter: wav.limiter, secondPass: wav.secondPass,
       files: { wav: `${base}.wav`, mp3: `${base}.mp3`, aac: `${base}.m4a` }, wavFormat: format,
       measured: { wav: brief(wav), mp3: { ...brief(mp3), trimDb: mp3.trimDb }, aac: { ...brief(aac), trimDb: aac.trimDb } } };
-  } finally { rmSync(scratch, { force: true }); }
+  } finally { rmSync(scratch, { force: true }); rmSync(aacFeed, { force: true }); }
 }
 
 // ── jobs ─────────────────────────────────────────────────────────────────────────────────────────────
