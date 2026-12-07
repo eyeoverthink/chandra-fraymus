@@ -1,0 +1,273 @@
+/**
+ * Commercial — one brief becomes a delivery package in one job: a flat film with a music bed ducked under the voice,
+ * a sound pass (the shots' own effects plus an impact on the end card), all three shapes (16:9, 9:16, 1:1), SRT and
+ * VTT captions, and a 15 s cut-down of each shape: picture and voice cut on the same points (shot cuts, which sit in
+ * the pauses between lines), the music cut to 15 s by cutdown.js (on downbeats, into its own ending) and ducked under
+ * the cut voice again. Every file is stereo, exactly as long as asked, and measured:
+ * −14 LUFS ±1, true peak ≤ −1 dBTP (ebur128), or the package says which file missed and why.
+ *
+ * Why (R3 audit 2026-12-07, client 4): there was no commercial maker. Music was not wired into the flat path, each
+ * aspect ratio was a separate job, there were no caption files, the master was mono at −16.3 LUFS, and the art
+ * director put an egg nobody asked for on the end card. Props here come only from the brief and the brand kit
+ * (plan.strictProps); the brand's logo or product picture is drawn from its own file on the shots that ask for it
+ * and always on the end card.
+ *
+ * Music: an on-disk song (a music.js master) is cut to the spot's length with cutdown.js (a musical edit on downbeats
+ * into the song's own ending); without one, a bed is synthesised here on the CPU (drums, bass, chords, a pluck — seeded
+ * arithmetic, no model, no download).
+ */
+import { spawn } from 'node:child_process';
+import { writeFileSync, mkdirSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { join, basename } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { normalizeFlat, FLAT_PACE, propsFromLine } from './flat/plan.js';
+import { renderFlatFilm, checkFilm, deliverSoundtrack, FPS } from './flat/render.js';
+import { RATE as VOICE_RATE, readWav, writeWav, trimSilence, conformSoundtrack, synthSfx } from './flat/audio.js';
+import { synthHit, writeWavStereo, SR } from './sound-pass.js';
+import { makeCutdown } from './cutdown.js';
+import { measureEbur128, measureFileLoudness, judgeLoudness, loudnessTarget } from './loudness.js';
+import { probeMedia, CONFORM_TOLERANCE } from './conform.js';
+
+export const SHAPES = Object.freeze(['16:9', '9:16', '1:1']);
+/** The bed sits this far (integrated, LU) under the voice before ducking. */
+export const BED_UNDER_VOICE_LU = 10;
+
+const ff = args => new Promise((res, rej) => {
+  const p = spawn('ffmpeg', ['-hide_banner', '-nostats', '-y', ...args], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }); let err = '';
+  p.stderr.on('data', d => { err = (err + d).slice(-3000); }); p.on('error', rej);
+  p.on('close', c => (c === 0 ? res() : rej(new Error(`ffmpeg exited ${c}: ${err.trim().slice(-300)}`))));
+});
+
+// ── the brief ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * A brief's shot list, checked like any flat film but as a commercial: the length is a promise, props only from the
+ * brief (its own `show` lists, the words of `brief.text`) and the brand kit (`brand.props`), the logo on the end card.
+ * @param raw    { title, shots: [{ say, where, show, who, camera, label, sfx }] } (the writer's or the client's)
+ * @returns normalizeFlat's result
+ */
+export function commercialScript(raw, { seconds = 30, brand = null, briefText = '' } = {}) {
+  const asked = (raw?.shots || []).flatMap(s => (Array.isArray(s?.show) ? s.show : Array.isArray(s?.props) ? s.props : [])).map(String);
+  const allowedProps = [...new Set([...propsFromLine(briefText, 12), ...(brand?.props || []), ...asked.map(p => p.toLowerCase())])];
+  const plan = { seconds, lengthAsked: true, strictProps: true, allowedProps, brand: brand ? { name: brand.name || null, logo: brand.logo || null } : null };
+  return { ...finishCommercial(normalizeFlat(raw, plan, { final: true }), brand), allowedProps };
+}
+
+/** The plan a commercial's writer and checker work from (Make: the brief is the request). Pure. */
+export function commercialPlan(base, { seconds = 30, brand = null, briefText = '' } = {}) {
+  return { ...base, seconds, lengthAsked: true, strictProps: true, allowedProps: [...new Set([...propsFromLine(briefText, 12), ...(brand?.props || [])])], brand: brand ? { name: brand.name || null, logo: brand.logo || null } : null };
+}
+
+/** A checked script made a commercial: the logo on the end card (no label over it), the cast of logo shots to its sides. Mutates and returns `s`. */
+export function finishCommercial(s, brand) {
+  if (s.ok && brand?.logo && s.shots.length) {
+    const end = s.shots[s.shots.length - 1];
+    if (!end.logo) { end.logo = true; s.fixes.push('end card: the brand logo is shown'); }
+    if (end.label) { end.label = ''; s.fixes.push('end card: the label gives way to the logo'); }
+  }
+  // the logo is drawn in the middle, above the ground: the cast of a logo shot stands to its sides
+  for (const sh of s.shots || []) if (sh.logo) sh.cast = sh.cast.slice(0, 2).map((c, i) => ({ ...c, at: i ? 'right' : 'left' }));
+  return s;
+}
+
+// ── music ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+function rng(seed) { let a = (seed >>> 0) || 1; return () => { a ^= a << 13; a >>>= 0; a ^= a >> 17; a ^= a << 5; a >>>= 0; return a / 2147483648 - 1; }; }
+const midi = n => 440 * 2 ** ((n - 69) / 12);
+
+/**
+ * An upbeat music bed synthesised on the CPU: four-on-the-floor kick, clap on 2 and 4, eighth hats, a bass on the
+ * root, a pad and a sixteenth pluck over I–V–vi–IV, the last bar on the tonic with a ring-out. `bpm` 128 makes a bar
+ * 1.875 s, so 15 s and 30 s are whole bars (the cut-down cuts on downbeats). Stereo {L, R} at 48 kHz, peak 0.9. Pure.
+ */
+export function synthMusicBed(seconds, { bpm = 128, seed = 5, root = 60 } = {}) {
+  const n = Math.round(seconds * SR), L = new Float32Array(n), R = new Float32Array(n), nz = rng(seed);
+  const beat = 60 / bpm, bar = beat * 4, bars = Math.ceil(seconds / bar);
+  const prog = [[0, 4, 7], [7, 11, 14], [9, 12, 16], [5, 9, 12]];
+  const chordAt = b => (b >= bars - 1 ? [0, 4, 7] : prog[b % 4]);
+  const add = (at, len, fn, pan = 0) => { const a = Math.round(at * SR), z = Math.min(n, a + Math.round(len * SR)); for (let i = Math.max(0, a); i < z; i++) { const v = fn((i - a) / SR); L[i] += v * (1 - pan) * 0.5; R[i] += v * (1 + pan) * 0.5; } };
+  for (let b = 0; b < bars; b++) {
+    const t0 = b * bar, ch = chordAt(b), last = b === bars - 1;
+    // pad: three detuned saws per note, softened, the chord held for the bar
+    for (const iv of ch) for (const det of [-0.08, 0, 0.08]) {
+      const f = midi(root + iv + det); let lp = 0;
+      add(t0, last ? Math.min(bar * 1.5, seconds - t0) : bar, t => { const saw = 2 * ((t * f) % 1) - 1; lp += 0.06 * (saw - lp); return lp * 0.045 * Math.min(1, t / 0.05) * (last ? Math.exp(-t * 0.9) : 1); }, det * 6);
+    }
+    for (let q = 0; q < 4; q++) {
+      const tb = t0 + q * beat; if (tb >= seconds) break;
+      if (!last || q === 0) add(tb, 0.32, t => Math.sin(2 * Math.PI * (48 + 90 * Math.exp(-t * 28)) * t) * Math.exp(-t * 9) * 0.55);      // kick
+      if ((q === 1 || q === 3) && !last) { const nn = rng(seed + b * 4 + q); let hp = 0; add(tb, 0.22, t => { const x = nn(); hp += 0.5 * (x - hp); return (x - hp) * Math.exp(-t * 22) * 0.32; }, 0.1); }   // clap
+      if (!last) for (const e of [0, 0.5]) { const nn = rng(seed * 7 + b * 8 + q * 2 + e * 2); let p = 0; add(tb + e * beat, 0.06, t => { const x = nn(); const h = x - p; p = x; return h * Math.exp(-t * 70) * 0.16; }, e ? 0.35 : -0.35); }  // hats
+      // bass: the chord's root, eighth-note pulse
+      for (const e of [0, 0.5]) { if (last && (q > 0 || e)) continue; const f = midi(root - 24 + ch[0]); add(tb + e * beat, beat * 0.45, t => (Math.sin(2 * Math.PI * f * t) * 0.7 + Math.sin(4 * Math.PI * f * t) * 0.15) * Math.min(1, t / 0.005) * Math.exp(-t * 3) * 0.32); }
+      // pluck: sixteenth arpeggio over the chord
+      if (!last) for (let s = 0; s < 4; s++) { const iv = ch[(q * 4 + s) % 3] + 12 * (s === 3 ? 1 : 0), f = midi(root + 12 + iv); add(tb + s * beat / 4, 0.25, t => (Math.sin(2 * Math.PI * f * t) + 0.3 * Math.sin(4 * Math.PI * f * t)) * Math.exp(-t * 14) * 0.08, ((s % 2) ? 0.4 : -0.4)); }
+    }
+  }
+  // gentle fade at the very end, then the peak brought to 0.9
+  const fo = Math.round(Math.min(1.2, seconds / 4) * SR); for (let i = 0; i < fo; i++) { const g = 1 - (i + 1) / fo; L[n - fo + i] *= g; R[n - fo + i] *= g; }
+  let m = 1e-9; for (let i = 0; i < n; i++) m = Math.max(m, Math.abs(L[i]), Math.abs(R[i]));
+  for (let i = 0; i < n; i++) { L[i] *= 0.9 / m; R[i] *= 0.9 / m; }
+  return { L, R, bpm, bar, firstDownbeat: 0 };
+}
+
+/** The bed: a song cut to `seconds` with cutdown.js (its downbeat grid kept), or the synthesised bed. */
+async function musicBed({ music, seconds, bpm, seed, workDir }) {
+  if (music) {
+    if (!existsSync(music)) throw new Error(`the music file ${basename(music)} is not on disk`);
+    const cut = await makeCutdown(music, workDir, { seconds, bpm, sfx: false, base: 'bed' });
+    if (!cut.ok) throw new Error(`the song could not be cut to ${seconds} s: ${cut.problems.join('; ')}`);
+    return { file: join(workDir, cut.files.wav), kind: 'song', source: basename(music), bpm: cut.grid.bpm, bar: cut.grid.bar, firstDownbeat: cut.edit.firstDownbeatAt, edit: cut.edit };
+  }
+  const b = synthMusicBed(seconds + 0.02, { bpm: bpm || 128, seed });
+  const file = join(workDir, 'bed-synth.wav'); writeFileSync(file, writeWavStereo(b));
+  return { file, kind: 'synth', source: `synthesised on the CPU (${b.bpm} BPM, I–V–vi–IV, seed ${seed})`, bpm: b.bpm, bar: b.bar, firstDownbeat: 0 };
+}
+
+// ── captions ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+const stamp = (t, sep) => { const ms = Math.max(0, Math.round(t * 1000)), h = Math.floor(ms / 3600000), m = Math.floor(ms / 60000) % 60, s = Math.floor(ms / 1000) % 60; return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}${sep}${String(ms % 1000).padStart(3, '0')}`; };
+/** Caption cues ([{ at, until, words }]) → SRT and WebVTT text. Cues never overlap; each lasts at least 0.5 s where room allows. Pure. */
+export function captionFiles(cues, { end = Infinity } = {}) {
+  const list = cues.map(c => ({ at: c.at, until: Math.min(end, Math.max(c.until + 0.15, c.at + 0.5)), text: c.words.join(' ') }));
+  for (let i = 0; i + 1 < list.length; i++) list[i].until = Math.min(list[i].until, list[i + 1].at);
+  const srt = list.map((c, i) => `${i + 1}\n${stamp(c.at, ',')} --> ${stamp(c.until, ',')}\n${c.text}\n`).join('\n');
+  const vtt = `WEBVTT\n\n${list.map(c => `${stamp(c.at, '.')} --> ${stamp(c.until, '.')}\n${c.text}\n`).join('\n')}`;
+  return { srt, vtt, cues: list };
+}
+/** Parse SRT back into cues (for the check: the file says what the narration says). Pure. */
+export function parseSrt(text) {
+  const t = s => { const [h, m, rest] = s.split(':'); const [sec, ms] = rest.split(','); return +h * 3600 + +m * 60 + +sec + +ms / 1000; };
+  return String(text).trim().split(/\r?\n\r?\n/).map(b => { const l = b.split(/\r?\n/); const [a, z] = l[1].split(' --> '); return { at: t(a), until: t(z), text: l.slice(2).join(' ') }; });
+}
+
+// ── the cut-down ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Where to cut a `full`-second spot to `target` seconds: the opening up to a shot cut B, then the spot's own ending
+ * from the end card's cut E, so the picture cuts where it already cut, the voice cuts in the pause between two lines
+ * (a shot cut sits in that pause: it comes 0.1 s before its line), and the last line and at least `minHold` s of the
+ * end card are kept. Without a shot cut that fits, any pause between lines is used. Pure.
+ * @param cuts   where each shot starts; `lines`: [[start, end]] of each spoken line
+ * @returns {{ join: B, body: { from: 0, to: B }, tail: { from: E, to }, onShotCuts, bodyLines, tailLines }}
+ */
+export function planSpotCut({ cuts, lines, full, target, guard = 0.05, minHold = 0.8 }) {
+  if (!(full > target)) throw new Error(`a ${target} s cut-down needs a spot longer than ${target} s`);
+  const quiet = t => lines.every(([a, z]) => t <= a - guard || t >= z + guard);
+  const lastEnd = Math.max(...lines.map(l => l[1])), E0 = cuts[cuts.length - 1];
+  const gaps = []; { let from = 0; for (const [a, z] of [...lines].sort((x, y) => x[0] - y[0])) { for (let t = from + guard; t <= a - guard + 1e-9; t += 0.02) gaps.push(+t.toFixed(3)); from = z; } }
+  // the tail starts at the end card's cut (or the latest pause before the last line) and keeps the last line whole
+  const Es = [E0, ...gaps.filter(t => t < E0).sort((x, y) => y - x)].filter(E => quiet(E) || E === E0);
+  for (const onShotCuts of [true, false]) {
+    for (const E of Es) {
+      const lo = Math.max(0.8, E - (full - target)), hi = target - (lastEnd - E + minHold);
+      const Bs = (onShotCuts ? cuts.slice(1) : gaps).filter(b => b >= lo - 1e-6 && b <= hi + 1e-6 && b <= E && quiet(b));
+      if (!Bs.length) continue;
+      const B = Math.max(...Bs);
+      return { join: +B.toFixed(4), body: { from: 0, to: +B.toFixed(4) }, tail: { from: +E.toFixed(4), to: +(E + target - B).toFixed(4) }, onShotCuts: onShotCuts && E === E0,
+        bodyLines: lines.filter(([, z]) => z <= B).length, tailLines: lines.filter(([s]) => s >= E).length };
+    }
+  }
+  throw new Error(`no ${target} s cut keeps whole lines and the end card`);
+}
+
+/** Cut one rendered shape on the cut-down's points (by frames) and lay the cut-down's own soundtrack under it. */
+async function cutShape({ film, cutAudio, plan, target, out, fps }) {
+  const N = Math.round(target * fps), bodyF = Math.round(plan.join * fps), tailFrom = Math.round(plan.tail.from * fps);
+  const graph = `[0:v]trim=start_frame=0:end_frame=${bodyF},setpts=PTS-STARTPTS[a];[0:v]trim=start_frame=${tailFrom}:end_frame=${tailFrom + (N - bodyF)},setpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=1:a=0[v]`;
+  await ff(['-i', film, '-i', cutAudio, '-filter_complex', graph, '-map', '[v]', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-r', String(fps), '-c:a', 'copy', '-t', String(target), '-movflags', '+faststart', out]);
+}
+
+// ── the package ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Make the whole package. `shots`: a checked commercial script (commercialScript); `lineWavs`: one 16-bit WAV per
+ * shot at 24 kHz mono (the voice). `music`: an on-disk song to cut under it, or null for the synthesised bed.
+ * @returns {{ ok, problems, files, shapes: {[shape]: {...}}, cutdown: {...}, captions, music, seconds }}
+ */
+export async function makeCommercial({ title = 'commercial', shots, lineWavs, seconds = 30, shapes = SHAPES, outDir, base = null, music = null, bpm = null, seed = 5, brand = null, cutSeconds = 15, fps = FPS, loudness = 'web', onProgress = null, isCancelled = () => false }) {
+  if (!shots?.length || shots.length !== lineWavs?.length) throw new Error(`${lineWavs?.length || 0} recorded lines for ${shots?.length || 0} shots`);
+  const name = base || (String(title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'commercial');
+  mkdirSync(outDir, { recursive: true });
+  const work = join(outDir, `.work-${randomUUID().slice(0, 8)}`); mkdirSync(work, { recursive: true });
+  const t0 = Date.now(), target = loudnessTarget(loudness), problems = [], step = (s, p) => onProgress?.(s, p);
+  try {
+    // the soundtrack the renderer will lay out (same functions, same pace), to know where the end card begins
+    const lines = lineWavs.map(p => { const { samples, rate } = readWav(readFileSync(p)); if (rate !== VOICE_RATE) throw new Error(`a voice line is ${rate} Hz, not ${VOICE_RATE}`); return { samples: trimSilence(samples, rate) }; });
+    const track = conformSoundtrack(lines, shots.map((s, k) => (s.sfx && s.sfx !== 'none' ? { samples: synthSfx(s.sfx, k + 1) } : null)), seconds, { gap: FLAT_PACE.gap });
+    if (track.conform?.wordsCut) throw new Error(`the narration runs past ${seconds} s (${track.conform.natural} s at the tightest gaps): the script is too long`);
+    const endCard = Math.max(track.ends[track.ends.length - 2] ?? 0, track.starts[track.starts.length - 1] - 0.1);
+    step('music bed', 0.02);
+    const bed = await musicBed({ music, seconds, bpm, seed, workDir: work });
+    // the bed under the voice by BED_UNDER_VOICE_LU (before ducking), an impact on the end card
+    const voiceOnly = join(work, 'voice.wav'); writeFileSync(voiceOnly, writeWav(track.mix));
+    const [vI, bI] = [(await measureEbur128({ inputs: ['-i', voiceOnly] })).integrated, (await measureEbur128({ inputs: ['-i', bed.file] })).integrated];
+    const bedGain = +((vI - BED_UNDER_VOICE_LU) - bI).toFixed(2);
+    const hitL = new Float32Array(Math.round((seconds + 0.1) * SR)), hitR = new Float32Array(hitL.length), h = synthHit({ seed: seed + 11 }), at = Math.round(endCard * SR);
+    for (let i = 0; i < h.L.length && at + i < hitL.length; i++) { hitL[at + i] = h.L[i]; hitR[at + i] = h.R[i]; }
+    const hitFile = join(work, 'hit.wav'); writeFileSync(hitFile, writeWavStereo({ L: hitL, R: hitR }));
+    const under = [{ file: bed.file, gainDb: bedGain, duck: true }, { file: hitFile, gainDb: -6, duck: false }];
+
+    // three shapes, one soundtrack: the first render delivers it, the others reuse it
+    const out = { shapes: {}, cutdown: {} };
+    let delivered = null, timeline = null;
+    for (const [i, shape] of shapes.entries()) {
+      if (isCancelled()) throw new Error('cancelled');
+      const tag = shape.replace(':', 'x'), file = join(outDir, `${name}-${tag}.mp4`), dir = join(work, tag); mkdirSync(dir, { recursive: true });
+      const r0 = Date.now();
+      const render = await renderFlatFilm({ shots, lineWavs, format: shape, outPath: file, workDir: dir, fps, targetSeconds: seconds, loudness: target, under: delivered ? [] : under, audio: delivered, brand,
+        onProgress: p => step(`drawing ${shape}`, 0.05 + 0.6 * (i + p) / shapes.length), isCancelled });
+      if (!delivered) { delivered = render.delivered; timeline = render.timeline; }
+      const verdict = await checkFilm({ shots, format: shape, render });
+      const bad = verdict.checks.filter(c => c.hard && !c.ok).map(c => `${shape}: ${c.name}: ${c.detail}`);
+      problems.push(...bad);
+      out.shapes[shape] = { file: basename(file), seconds: render.seconds, frames: render.frames, renderSeconds: +((Date.now() - r0) / 1000).toFixed(1), measured: render.loudness.measured, passed: verdict.passed, checks: verdict.checks };
+    }
+
+    // captions: the narration, word groups as they are spoken
+    const cap = captionFiles(timeline.captions, { end: seconds });
+    writeFileSync(join(outDir, `${name}.srt`), cap.srt, 'utf8'); writeFileSync(join(outDir, `${name}.vtt`), cap.vtt, 'utf8');
+    const said = shots.map(s => s.say.split(/\s+/).filter(Boolean).join(' ')).join(' '), shown = parseSrt(cap.srt).map(c => c.text).join(' ');
+    if (said !== shown) problems.push('the caption file does not carry the narration word for word');
+    out.captions = { srt: `${name}.srt`, vtt: `${name}.vtt`, cues: cap.cues.length, matchesNarration: said === shown };
+
+    // the cut-down: the picture and the voice cut on the same points (shot cuts, in the pauses between lines); the music
+    // is not chopped at those points but cut to the new length by cutdown.js (a musical edit on downbeats into its own
+    // ending), ducked under the cut voice again, the end-card impact moved with the end card, then delivered and measured
+    if (cutSeconds && cutSeconds < seconds) {
+      step('cut-down', 0.9);
+      const spans = timeline.spans.map(s => [s.lineStart, s.lineEnd]);
+      const raw = planSpotCut({ cuts: timeline.spans.map(s => s.from), lines: spans, full: seconds, target: cutSeconds });
+      // on whole frames, so picture and sound cut on the same instant
+      const B = Math.round(raw.join * fps) / fps, E = Math.round(raw.tail.from * fps) / fps;
+      const plan = { ...raw, join: +B.toFixed(4), body: { from: 0, to: +B.toFixed(4) }, tail: { from: +E.toFixed(4), to: +(E + cutSeconds - B).toFixed(4) } };
+      const vr = VOICE_RATE, vc = new Float32Array(Math.round(cutSeconds * vr)), b = Math.round(B * vr), e = Math.round(E * vr);
+      vc.set(track.mix.subarray(0, b)); vc.set(track.mix.subarray(e, e + (vc.length - b)), b);
+      const voiceCut = join(work, 'voice-cut.wav'); writeFileSync(voiceCut, writeWav(vc));
+      const bedCut = await makeCutdown(bed.file, work, { seconds: cutSeconds, bpm: bed.bpm, sfx: false, base: 'bed-cut' });
+      if (!bedCut.ok) throw new Error(`the music could not be cut to ${cutSeconds} s: ${bedCut.problems.join('; ')}`);
+      const hitAt = Math.round((endCard - E + B) * SR), hL = new Float32Array(Math.round((cutSeconds + 0.1) * SR)), hR = new Float32Array(hL.length);
+      for (let i = 0; i < h.L.length && hitAt + i < hL.length; i++) if (hitAt + i >= 0) { hL[hitAt + i] = h.L[i]; hR[hitAt + i] = h.R[i]; }
+      const hitCut = join(work, 'hit-cut.wav'); writeFileSync(hitCut, writeWavStereo({ L: hL, R: hR }));
+      const cutAudio = join(work, 'cut.m4a');
+      const d = await deliverSoundtrack({ voiceWav: voiceCut, under: [{ file: join(work, bedCut.files.wav), gainDb: bedGain, duck: true }, { file: hitCut, gainDb: -6, duck: false }], workDir: work, target, out: cutAudio });
+      plan.music = { edit: bedCut.edit, bpm: bedCut.grid.bpm };
+      const cutCaps = captionFiles(timeline.captions.filter(c => c.until <= plan.join + 0.05 || c.at >= plan.tail.from - 0.05).map(c => (c.at >= plan.tail.from - 0.05 ? { ...c, at: c.at - plan.tail.from + plan.join, until: c.until - plan.tail.from + plan.join } : c)), { end: cutSeconds });
+      writeFileSync(join(outDir, `${name}-${cutSeconds}s.srt`), cutCaps.srt, 'utf8'); writeFileSync(join(outDir, `${name}-${cutSeconds}s.vtt`), cutCaps.vtt, 'utf8');
+      out.cutdown = { seconds: cutSeconds, plan, captions: { srt: `${name}-${cutSeconds}s.srt`, vtt: `${name}-${cutSeconds}s.vtt`, cues: cutCaps.cues.length }, shapes: {}, limiter: d.limiter, soundtrack: d.measured };
+      for (const shape of shapes) {
+        const tag = shape.replace(':', 'x'), file = join(outDir, `${name}-${tag}-${cutSeconds}s.mp4`);
+        await cutShape({ film: join(outDir, out.shapes[shape].file), cutAudio, plan, target: cutSeconds, out: file, fps });
+        const [p, m] = [await probeMedia(file), await measureFileLoudness(file)];
+        const j = judgeLoudness(m, target), lenOk = Math.abs(p.seconds - cutSeconds) <= CONFORM_TOLERANCE;
+        if (!j.ok) problems.push(`${shape} ${cutSeconds} s: ${j.detail}`);
+        if (!lenOk) problems.push(`${shape} ${cutSeconds} s: ${p.seconds.toFixed(3)} s on disk, not ${cutSeconds}`);
+        out.cutdown.shapes[shape] = { file: basename(file), seconds: +p.seconds.toFixed(3), measured: m, loudnessOk: j.ok, lengthOk: lenOk };
+      }
+    }
+    return { ok: problems.length === 0, problems, title, name, seconds, shapes: out.shapes, cutdown: out.cutdown, captions: out.captions,
+      music: { kind: bed.kind, source: bed.source, bpm: bed.bpm, bar: +bed.bar.toFixed(4), bedGainDb: bedGain, ducked: true, underVoiceLU: BED_UNDER_VOICE_LU },
+      soundtrack: { measured: delivered.measured, limiter: delivered.limiter, method: delivered.method, channels: 2, endCardHitAt: +endCard.toFixed(3) },
+      brand: brand ? { name: brand.name || null, logo: brand.logo ? basename(brand.logo) : null } : null, wallSeconds: +((Date.now() - t0) / 1000).toFixed(1) };
+  } finally { rmSync(work, { recursive: true, force: true }); }
+}

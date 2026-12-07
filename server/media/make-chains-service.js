@@ -176,6 +176,18 @@ export const ADAPTERS = {
     if (!r2.ok) throw new Error(`cutdown: ${r2.cuts.flatMap(c => c.problems).join('; ')}`);
     return { file: fileFrom(r2.cuts[0].files.aac, 'audio'), detail: { cuts: r2.cuts.map(c => ({ seconds: c.seconds, files: c.files, lengths: c.lengths, start: c.edit.start, joins: c.edit.joins, loudness: { integrated: c.loudness.aac.integrated, truePeak: c.loudness.aac.truePeak }, bpm: c.grid.bpm })) } };
   },
+  async commercial(step, r, ctx, report) {
+    const brief = clip(r.prompt || ctx.previousSummary || '', 1500);
+    if (brief.length < 10) throw new Error('a commercial step needs a brief (prompt) or a running summary before it');
+    // a song a music step made just before is the bed; otherwise commercial.js synthesises one
+    const music = ctx.previousFile?.kind === 'audio' && existsSync(join(MUSIC_DIR, basename(String(ctx.previousFile.file)))) ? basename(String(ctx.previousFile.file)) : null;
+    const started = await createFromRequest({ request: brief, style: 'commercial', seconds: step.seconds || 30, commercial: { logo: step.logo || null, brand: step.brand || null, music }, source: source(ctx), agentId: ctx.agentId || null });
+    if (!started.accepted) throw new Error(`Make refused it: ${started.message || started.reason}`);
+    const job = await waitCreation(started.id, report);
+    const out = job.output || {};
+    return { file: fileFrom(out.file, 'video'), summary: String(job.script || '').split('\n').map(l => l.replace(/^\d+\.\s+/, '')).join(' ') || null,
+      detail: { job: job.id, files: out.files, cutdowns: out.cutdowns, captions: out.captions, music: out.music, loudness: out.soundtrack?.measured } };
+  },
   async voice(step, r) {
     const text = spokenText(r.text);
     if (text.length < 2) throw new Error('nothing to say');
@@ -210,6 +222,8 @@ export function createMakeChainTools() {
     seconds: { type: 'integer' },
     instrumental: { type: 'boolean', description: 'music: no voice even if the prompt mentions a song' },
     sfx: { type: 'boolean', description: 'cutdown: riser and impact at the edit (default true)' },
+    logo: { type: 'string', description: 'commercial: file name of the brand logo / product picture in data/media' },
+    brand: { type: 'string', description: 'commercial: the brand name' },
   }, required: ['kind'] };
   return [
     { name: 'make_chain.list', group: 'studio', risk: 'safe',

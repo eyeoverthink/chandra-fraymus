@@ -47,43 +47,188 @@ export function soundSpan(mono, rate, floorDb = 30) {
   return { start: a * 0.05, end: (z + 1) * 0.05 };
 }
 
+// ── timing to what was sung ────────────────────────────────────────────────────────────────────────────────────
+//
+// R3 audit (2026-12-07): the song opened with its chorus and never sang the written first verse, yet "I wobbled, I
+// fell" sat on screen from 2 s to 37 s, and only 12 of 24 lines were anchored (each line was matched to "the segment
+// sharing most words", in written order, and every unmatched line was spread into the gaps). Now the heard words are
+// the timeline: every lyric line is aligned to a window of the words Whisper heard (a monotonic dynamic programme
+// with fuzzy word matching, so "two wheels in the sky" still matches "two wheels and the sky"), a line that matches
+// no window was not sung and is not shown (or shown grey with `unsung: 'grey'`), heard lines the written order skips
+// (a chorus sung first) are placed where they were heard, and the result is checked: the words on screen must be the
+// words heard at that time (SYNC_MIN of them), or the job says the timing could not be trusted.
+
+/** Share of on-screen words that must be heard at the time they are shown. */
+export const SYNC_MIN = 0.8;
+/** A window of heard words must match a lyric line at least this well (F1 of a fuzzy word LCS) to place it. */
+export const LINE_MATCH_MIN = 0.5;
+
+/** Edit distance, capped (only ≤ 1 matters here). Pure. */
+function lev1(a, b) {
+  if (a === b) return 0; if (Math.abs(a.length - b.length) > 1) return 2;
+  let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  const ra = a.slice(i + 1), rb = b.slice(i + 1);
+  return ra === rb || a.slice(i + 1) === b.slice(i) || a.slice(i) === b.slice(i + 1) ? 1 : 2;
+}
+/** Two words are the same sung word: equal, one edit apart (4+ letters), or a contraction of it ("ive" / "i"). Pure. */
+export function sameWord(a, b) {
+  if (a === b) return true;
+  if (a.length >= 4 && b.length >= 4 && lev1(a, b) <= 1) return true;
+  const [s, l] = a.length < b.length ? [a, b] : [b, a];
+  return s.length >= 1 && l.length - s.length <= 2 && l.startsWith(s) && /^(ve|ll|re|d|m|s|nt)$/.test(l.slice(s.length));
+}
+/** Longest common subsequence of two word lists under sameWord, with the matched index pairs. Pure. */
+function lcs(a, b) {
+  const n = a.length, m = b.length, d = Array.from({ length: n + 1 }, () => new Int16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) d[i][j] = sameWord(a[i], b[j]) ? d[i + 1][j + 1] + 1 : Math.max(d[i + 1][j], d[i][j + 1]);
+  const pairs = []; let i = 0, j = 0;
+  while (i < n && j < m) { if (sameWord(a[i], b[j]) && d[i][j] === d[i + 1][j + 1] + 1) { pairs.push([i, j]); i++; j++; } else if (d[i + 1][j] >= d[i][j + 1]) i++; else j++; }
+  return { n: d[0][0], pairs };
+}
+/** How well a lyric line matches a window of heard words: F1 of the fuzzy LCS. Pure. */
+export function lineMatch(lineWords, heardWords) {
+  if (!lineWords.length || !heardWords.length) return { f1: 0, pairs: [] };
+  const r = lcs(lineWords, heardWords);
+  return { f1: (2 * r.n) / (lineWords.length + heardWords.length), pairs: r.pairs };
+}
+
 /**
- * Line times. `segments` (Whisper's, optional) anchor the lines they match; the rest are spread by words.
- * @returns {{ lines: [{ text, section, at, until, words: [{ word, at, until }] }], timing: 'segments' | 'even' , anchored }}
+ * Whisper's segments → one timed entry per heard word. Word timestamps are used when a segment has them
+ * (`words: [{ word, start, end }]`); otherwise the words are spread over the segment by length, and a segment far
+ * longer than its words could take (Whisper often stretches the first segment over the intro: 0–28.6 s for ten
+ * words) is taken to end on its end time at the song's own sung pace. Pure.
  */
-export function lineTimings(lyrics, { start, end, segments = null, introShare = 0.08, maxIntro = 8 } = {}) {
-  const lines = lyricSections(lyrics);
-  if (!lines.length) return { lines: [], timing: 'none', anchored: 0 };
+export function heardWords(segments) {
+  const segs = (Array.isArray(segments) ? segments : []).filter(s => Number.isFinite(+s.start) && Number.isFinite(+s.end) && +s.end > +s.start && wordsOf(s.text).length);
+  const paces = segs.map(s => wordsOf(s.text).length / (+s.end - +s.start)).sort((a, b) => a - b);
+  const pace = paces.length ? paces[Math.floor(paces.length / 2)] : 2;
+  const out = [];
+  segs.forEach((s, si) => {
+    const a = +s.start, z = +s.end;
+    if (Array.isArray(s.words) && s.words.length && s.words.every(w => Number.isFinite(+w.start) && Number.isFinite(+w.end))) {
+      for (const w of s.words) for (const x of wordsOf(w.word)) out.push({ w: x, at: +w.start, until: +w.end, seg: si, timed: 'word' });
+      return;
+    }
+    const ws = wordsOf(s.text), need = ws.length / pace * 1.25, from = z - a > need * 1.6 ? z - need : a;
+    const weight = x => Math.max(2, x.length) + 1, tot = ws.reduce((n, x) => n + weight(x), 0); let acc = 0;
+    for (const x of ws) { const at = from + (z - from) * acc / tot; acc += weight(x); out.push({ w: x, at, until: from + (z - from) * acc / tot, seg: si, timed: 'segment' }); }
+  });
+  return out;
+}
+
+/**
+ * Align lyric lines (in written order) to heard words: each line takes a window of heard words or is unsung; heard
+ * words may be left over (ad-libs). Maximises the words matched. Pure.
+ * @returns [{ line: index, from, to, f1, pairs }] in written order
+ */
+export function alignLines(lineWords, heard) {
+  const L = lineWords.length, N = heard.length, H = heard.map(h => h.w);
+  const NEG = -1e9, dp = Array.from({ length: L + 1 }, () => new Float64Array(N + 1).fill(NEG)), back = Array.from({ length: L + 1 }, () => new Array(N + 1).fill(null));
+  dp[0][0] = 0;
+  for (let i = 0; i <= L; i++) for (let j = 0; j <= N; j++) {
+    const v = dp[i][j]; if (v === NEG) continue;
+    if (i < L && v > dp[i + 1][j]) { dp[i + 1][j] = v; back[i + 1][j] = { i, j, kind: 'skip-line' }; }
+    if (j < N && v > dp[i][j + 1]) { dp[i][j + 1] = v; back[i][j + 1] = { i, j, kind: 'skip-word' }; }
+    if (i < L) {
+      const n = lineWords[i].length;
+      for (let k = Math.max(1, n - 3); k <= n + 3 && j + k <= N; k++) {
+        const m = lineMatch(lineWords[i], H.slice(j, j + k));
+        if (m.f1 < LINE_MATCH_MIN) continue;
+        const s = v + m.f1 * n;
+        if (s > dp[i + 1][j + k]) { dp[i + 1][j + k] = s; back[i + 1][j + k] = { i, j, kind: 'match', f1: m.f1, pairs: m.pairs }; }
+      }
+    }
+  }
+  let bi = L, bj = 0; for (let j = 0; j <= N; j++) if (dp[L][j] > dp[L][bj]) bj = j;
+  const out = [];
+  while (bi > 0 || bj > 0) { const b = back[bi][bj]; if (!b) break; if (b.kind === 'match') out.push({ line: b.i, from: b.j, to: bj, f1: b.f1, pairs: b.pairs }); bi = b.i; bj = b.j; }
+  return out.reverse();
+}
+
+/**
+ * The share of on-screen words that were heard while they are on screen (±0.5 s), over the sung lines shown. Pure.
+ * @returns {{ score, ok, words, heardWords, threshold }} — score null when nothing was heard to check against
+ */
+export function syncCheck(lines, heard, threshold = SYNC_MIN) {
+  if (!heard?.length) return { score: null, ok: null, words: 0, threshold, detail: 'no transcript: the words on screen could not be checked against what was sung' };
+  let words = 0, found = 0;
+  for (const l of lines.filter(x => x.sung !== false)) {
+    const lw = wordsOf(l.text), near = heard.filter(h => h.until >= l.at - 0.5 && h.at <= l.until + 0.5).map(h => h.w);
+    words += lw.length; found += lcs(lw, near).n;
+  }
+  const score = words ? +(found / words).toFixed(3) : 0;
+  return { score, ok: score >= threshold, words, heardWords: found, threshold, detail: `${found} of ${words} words on screen were heard at that time (${Math.round(score * 100)} %, at least ${Math.round(threshold * 100)} % needed)` };
+}
+
+/**
+ * Line times. With Whisper's `segments`, lines are timed to the words heard (see above); `unsung`: 'hide' (default)
+ * leaves a line nobody sang off the screen, 'grey' shows it greyed in a gap of its written place when there is room.
+ * Without segments the lines are spread by words over the part of the song with sound (an estimate, said so).
+ * @returns {{ lines: [{ text, section, at, until, sung, words: [{ word, at, until }] }], timing: 'heard' | 'even', anchored, unsung: [{ text, section }], sync }}
+ */
+export function lineTimings(lyrics, { start, end, segments = null, introShare = 0.08, maxIntro = 8, unsung = 'hide' } = {}) {
+  const written = lyricSections(lyrics);
+  if (!written.length) return { lines: [], timing: 'none', anchored: 0, unsung: [], sync: syncCheck([], []) };
   const weight = l => Math.max(2, wordsOf(l.text).length) + 1;
-  const t0 = start + Math.min(maxIntro, (end - start) * introShare), t1 = Math.max(t0 + lines.length, end - 0.5);
   const spread = (ls, a, z) => { const tot = ls.reduce((s, l) => s + weight(l), 0); let acc = 0; for (const l of ls) { l.at = a + (z - a) * acc / tot; acc += weight(l); l.until = a + (z - a) * acc / tot; } };
-  let anchored = 0;
-  const segs = Array.isArray(segments) ? segments.filter(s => Number.isFinite(+s.start) && Number.isFinite(+s.end) && wordsOf(s.text).length) : [];
-  if (segs.length) {
-    // in order: each line to the segment (at or after the last one used) that shares most of its words
-    let j = 0;
-    for (const l of lines) {
-      const lw = new Set(wordsOf(l.text)); let best = -1, bestScore = 0;
-      for (let k = j; k < Math.min(segs.length, j + 4); k++) { const sw = wordsOf(segs[k].text), hit = sw.filter(w => lw.has(w)).length / Math.max(1, lw.size); if (hit > bestScore) { bestScore = hit; best = k; } }
-      if (best >= 0 && bestScore >= 0.34) { l.seg = best; j = best; anchored++; }
-    }
-    // lines sharing a segment split it by words; runs of unmatched lines fill the gap between their neighbours
-    for (let k = 0; k < segs.length; k++) { const ls = lines.filter(l => l.seg === k); if (ls.length) spread(ls, +segs[k].start, +segs[k].end); }
-    for (let i = 0; i < lines.length;) {
-      if (lines[i].seg != null) { i++; continue; }
-      let z = i; while (z < lines.length && lines[z].seg == null) z++;
-      const a = i > 0 ? lines[i - 1].until : t0, b = z < lines.length ? lines[z].at : t1;
-      spread(lines.slice(i, z), a, Math.max(a + 0.5 * (z - i), b)); i = z;
-    }
-  }
-  if (!anchored) spread(lines, t0, t1);
-  for (const l of lines) {
+  const finish = l => {
     l.until = Math.max(l.at + 0.6, l.until);
-    const g = captionTimeline(l.text, l.at, l.until, { perGroup: 999, maxChars: 9999 })[0];
-    l.words = g ? g.words.map((w, i) => ({ word: w, at: g.times[i], until: g.times[i + 1] ?? l.until })) : [];
-    delete l.seg;
+    if (!l.words) { const g = captionTimeline(l.text, l.at, l.until, { perGroup: 999, maxChars: 9999 })[0]; l.words = g ? g.words.map((w, i) => ({ word: w, at: g.times[i], until: g.times[i + 1] ?? l.until })) : []; }
+    return l;
+  };
+  const heard = heardWords(segments);
+  if (!heard.length) {
+    const lines = written.map(l => ({ ...l, sung: null }));
+    const t0 = start + Math.min(maxIntro, (end - start) * introShare), t1 = Math.max(t0 + lines.length, end - 0.5);
+    spread(lines, t0, t1); lines.forEach(finish);
+    return { lines, timing: 'even', anchored: 0, unsung: [], sync: syncCheck(lines, []) };
   }
-  return { lines, timing: anchored ? 'segments' : 'even', anchored };
+  const lw = written.map(l => wordsOf(l.text));
+  const matched = alignLines(lw, heard);
+  const placed = matched.map(m => {
+    const win = heard.slice(m.from, m.to), l = { ...written[m.line], line: m.line, sung: true, f1: +m.f1.toFixed(2), at: win[0].at, until: win[win.length - 1].until };
+    // karaoke: the text's own words, each timed by the heard word it matched (the others between their neighbours)
+    const shown = String(l.text).split(/\s+/).filter(Boolean), keys = shown.map(w => wordsOf(w)[0] || '');
+    const pos = new Map(lcs(keys.filter(Boolean), win.map(h => h.w)).pairs.map(([a, b]) => [a, b]));
+    let ki = -1; const idx = keys.map(k => (k ? ++ki : null));
+    const g = captionTimeline(l.text, l.at, l.until, { perGroup: 999, maxChars: 9999 })[0];
+    l.words = shown.map((w, i) => { const h = idx[i] != null && pos.has(idx[i]) ? win[pos.get(idx[i])] : null; return { word: w, at: h ? h.at : g.times[i], until: h ? h.until : (g.times[i + 1] ?? l.until) }; });
+    for (let i = 1; i < l.words.length; i++) if (l.words[i].at < l.words[i - 1].at) l.words[i].at = l.words[i - 1].at;
+    return l;
+  });
+  // heard lines the written order could not take (sung in another order): runs of left-over heard words matched to any lyric line
+  const used = new Uint8Array(heard.length); for (const m of matched) for (let j = m.from; j < m.to; j++) used[j] = 1;
+  for (let j = 0; j < heard.length;) {
+    if (used[j]) { j++; continue; }
+    let z = j; while (z < heard.length && !used[z]) z++;
+    let a = j;
+    while (z - a >= 3) {
+      let best = null;
+      for (let li = 0; li < lw.length; li++) { const n = lw[li].length; for (let s = a; s < z; s++) for (let k = Math.max(1, n - 3); k <= n + 3 && s + k <= z; k++) { const m = lineMatch(lw[li], heard.slice(s, s + k).map(h => h.w)); if (m.f1 >= 0.6 && (!best || m.f1 * n > best.score)) best = { li, s, k, f1: m.f1, score: m.f1 * n }; } }
+      if (!best) break;
+      const win = heard.slice(best.s, best.s + best.k);
+      placed.push({ ...written[best.li], line: best.li, sung: true, reordered: true, f1: +best.f1.toFixed(2), at: win[0].at, until: win[win.length - 1].until });
+      a = best.s + best.k;
+    }
+    j = z;
+  }
+  placed.sort((x, y) => x.at - y.at);
+  // two lines heard in one stretch never overlap on screen
+  for (let i = 1; i < placed.length; i++) if (placed[i].at < placed[i - 1].until) placed[i - 1].until = Math.max(placed[i - 1].at + 0.3, placed[i].at);
+  const sungIdx = new Set(placed.map(l => l.line));
+  const missing = written.map((l, i) => ({ ...l, line: i })).filter(l => !sungIdx.has(l.line));
+  const lines = placed.map(finish);
+  if (unsung === 'grey') {
+    // an unsung line is shown grey in the gap where its written neighbours were heard, when the gap has room for it
+    for (const u of missing) {
+      const before = lines.filter(l => l.sung && l.line < u.line).pop(), after = lines.find(l => l.sung && l.line > u.line && (!before || l.at >= before.until));
+      const a = before ? before.until + 0.2 : start, z = after ? after.at - 0.2 : end;
+      if (z - a >= 1.2 && !lines.some(l => l.at < z && l.until > a)) lines.push(finish({ ...u, sung: false, at: a, until: Math.min(z, a + Math.max(1.5, wordsOf(u.text).length * 0.45)) }));
+    }
+    lines.sort((x, y) => x.at - y.at);
+  }
+  for (const l of lines) delete l.line;
+  return { lines, timing: 'heard', anchored: placed.length, unsung: missing.map(u => ({ text: u.text, section: u.section })), sync: syncCheck(lines, heard), heardWords: heard.length };
 }
 
 const assTime = t => { const cs = Math.max(0, Math.round(t * 100)), h = Math.floor(cs / 360000), m = Math.floor(cs / 6000) % 60, s = Math.floor(cs / 100) % 60; return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs % 100).padStart(2, '0')}`; };
@@ -107,6 +252,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Lyric,Arial,${size},&H0000E5FF,&H00FFFFFF,&H00201010,&H64000000,-1,0,0,0,100,100,1,0,1,${Math.max(3, Math.round(size / 14))},${Math.max(2, Math.round(size / 24))},${align},${mL},${mR},${mV},1
+Style: Unsung,Arial,${Math.round(size * 0.8)},&H00909090,&H00909090,&H00201010,&H64000000,0,-1,0,0,100,100,1,0,1,${Math.max(2, Math.round(size / 18))},1,${align},${mL},${mR},${mV},1
 Style: Title,Arial,${Math.round(size * 1.2)},&H00FFFFFF,&H00FFFFFF,&H00201010,&H64000000,-1,0,0,0,100,100,2,0,1,${Math.max(3, Math.round(size / 12))},2,5,${mL},${mR},${mV},1
 
 [Events]
@@ -116,6 +262,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   const first = timed.lines[0]?.at ?? 0;
   if (title && first >= 2) ev.push(`Dialogue: 0,${assTime(0.3)},${assTime(first - 0.4)},Title,,0,0,0,,{\\fad(300,300)}${assText(title)}`);
   for (const l of timed.lines) {
+    if (l.sung === false) { ev.push(`Dialogue: 0,${assTime(l.at)},${assTime(l.until)},Unsung,,0,0,0,,{\\fad(150,200)}${assText(l.text)}`); continue; }
     const karaoke = l.words.map(x => `{\\kf${Math.max(1, Math.round((x.until - x.at) * 100))}}${assText(x.word)}`).join(' ');
     ev.push(`Dialogue: 0,${assTime(l.at - 0.15)},${assTime(l.until + 0.25)},Lyric,,0,0,0,,{\\fad(150,200)}${karaoke}`);
   }
@@ -140,13 +287,13 @@ const GRADIENT = ['0x141432', '0x3a1c5c', '0x0f4c5c', '0x5c1c3a'];
  * `seconds`: render only the first so many (a preview / a test). Writes `<base>-16x9.mp4` and `<base>-9x16.mp4`
  * (or the `sizes` asked) and their .ass files into `outDir`.
  */
-export async function renderLyricVideo({ audio, lyrics, outDir, base = 'lyric', segments = null, seconds = null, title = '', sizes = ['16:9', '9:16'], fps = 30 }) {
+export async function renderLyricVideo({ audio, lyrics, outDir, base = 'lyric', segments = null, seconds = null, title = '', sizes = ['16:9', '9:16'], fps = 30, unsung = 'hide' }) {
   const lines = lyricSections(lyrics);
   if (!lines.length) throw new Error('a lyric video needs lyrics (an instrumental has none)');
   const media = await probeMedia(audio);
   if (!media.audio || !(media.seconds > 0)) throw new Error('the song has no sound to put the lyrics to');
   const rate = 16000, span = soundSpan(await decodeMono(audio, rate), rate);
-  const timed = lineTimings(lyrics, { start: span.start, end: span.end, segments });
+  const timed = lineTimings(lyrics, { start: span.start, end: span.end, segments, unsung });
   const D = +(seconds > 0 ? Math.min(seconds, media.seconds) : media.seconds).toFixed(3);
   const out = resolve(outDir); mkdirSync(out, { recursive: true });
   const work = join(out, `.lyric-${randomUUID().slice(0, 8)}`); mkdirSync(work, { recursive: true });
@@ -168,7 +315,12 @@ export async function renderLyricVideo({ audio, lyrics, outDir, base = 'lyric', 
       files[key] = { file: `${base}-${tag}.mp4`, ass: `${base}-${tag}.ass`, width: S.w, height: S.h, seconds: +p.seconds.toFixed(3) };
     }
   } finally { rmSync(work, { recursive: true, force: true }); }
-  return { files, seconds: D, songSeconds: +media.seconds.toFixed(3), timing: timed.timing, anchored: timed.anchored, sound: span,
-    lines: timed.lines.map(l => ({ text: l.text, section: l.section, at: +l.at.toFixed(2), until: +l.until.toFixed(2) })),
-    note: timed.timing === 'segments' ? `${timed.anchored} of ${timed.lines.length} lines placed on Whisper segments (coarse on sung audio), the rest spread between them` : 'lines spread evenly over the part of the song with sound: no word timing was available' };
+  const sync = timed.sync;
+  const note = timed.timing === 'heard'
+    ? `${timed.anchored} of ${lines.length} written lines placed on the words Whisper heard; ${timed.unsung.length} never heard sung ${unsung === 'grey' ? 'shown grey where there was room' : 'left off the screen'}. ${sync.ok ? 'Checked' : 'NOT in sync'}: ${sync.detail}`
+    : 'lines spread evenly over the part of the song with sound: no transcript, so the words on screen were not checked against what was sung';
+  return { files, seconds: D, songSeconds: +media.seconds.toFixed(3), timing: timed.timing, anchored: timed.anchored, written: lines.length, sound: span,
+    unsung: timed.unsung, sync, ok: sync.ok !== false,
+    lines: timed.lines.map(l => ({ text: l.text, section: l.section, at: +l.at.toFixed(2), until: +l.until.toFixed(2), sung: l.sung, ...(l.reordered ? { reordered: true } : {}) })),
+    note };
 }

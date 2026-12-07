@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_DIR, REAL_DATA_DIR } from '../server/config.js';
-import { renderLyricVideo, lineTimings, buildAss, lyricSections, assText, SIZES } from '../server/media/lyric-video.js';
+import { renderLyricVideo, lineTimings, buildAss, lyricSections, assText, SIZES, heardWords, syncCheck, sameWord, lineMatch } from '../server/media/lyric-video.js';
 import { betterToolFor, createFromRequest, getCreation } from '../server/media/make.js';
 import { MUSIC_DIR } from '../server/media/music.js';
 import { VIDEO_DIR } from '../server/media/video-engine.js';
@@ -29,12 +29,73 @@ test('line timing: even over the sound without segments, anchored on Whisper seg
   assert.ok(even.lines[0].at >= 2 && even.lines[3].until <= 30);
   for (let i = 1; i < 4; i++) assert.ok(even.lines[i].at >= even.lines[i - 1].at, 'in order');
   assert.equal(even.lines[0].section, 'Verse'); assert.equal(even.lines[2].section, 'Chorus');
+  assert.equal(even.sync.ok, null, 'without a transcript the sync is reported as not checked, not as passed');
   const segs = [{ start: 4, end: 8, text: 'two wheels on a gravel road' }, { start: 15, end: 19, text: 'every scrape a lesson in motion' }];
-  const anchored = lineTimings(LYRICS, { start: 2, end: 30, segments: segs });
-  assert.equal(anchored.timing, 'segments'); assert.equal(anchored.anchored, 2);
-  assert.ok(Math.abs(anchored.lines[0].at - 4) < 0.01 && Math.abs(anchored.lines[2].at - 15) < 0.01);
-  assert.ok(anchored.lines[1].at >= 8 && anchored.lines[1].until <= 15.01, 'the unmatched line sits between its neighbours');
-  for (const l of anchored.lines) assert.equal(l.words.length, l.text.split(/\s+/).length);
+  const heard = lineTimings(LYRICS, { start: 2, end: 30, segments: segs });
+  assert.equal(heard.timing, 'heard'); assert.equal(heard.anchored, 2);
+  assert.equal(heard.lines.length, 2, 'the two lines nobody sang are not on screen');
+  assert.ok(Math.abs(heard.lines[0].at - 4) < 0.01 && Math.abs(heard.lines[1].at - 15) < 0.01);
+  assert.deepEqual(heard.unsung.map(u => u.text), ['Wobbled, fell, but kept on going', 'Ride on, ride on into the light']);
+  for (const l of heard.lines) assert.equal(l.words.length, l.text.split(/\s+/).length);
+  assert.equal(heard.sync.ok, true, heard.sync.detail);
+});
+
+// R3 audit (2026-12-07): the song opened with its chorus and never sang its first verse, yet the verse sat on screen for
+// 35 s and only 12 of 24 lines were anchored. Synthetic Whisper segments of that shape: chorus first, a verse, the
+// chorus again, the bridge never sung, words a little off ("in the sky" for "and the sky", "I found" for "I've found").
+const SONG = `[Verse]
+I wobbled, I fell,
+But I kept on going,
+[Chorus]
+Now I'm flying, I'm free,
+Two wheels and the sky,
+[Verse]
+My hands on the handle,
+Is the music I've found.
+[Chorus]
+Now I'm flying, I'm free,
+Two wheels and the sky,
+[Bridge]
+No more fear, no more doubt,
+I'm finding my sound.`;
+const SUNG = [
+  { start: 0, end: 14, text: "Now I'm flying, I'm free Two wheels in the sky" },          // Whisper stretched over the intro
+  { start: 16, end: 22, text: 'My hands on the handle Is the music I found' },
+  { start: 24, end: 30, text: "Now I'm flying, I'm free Two wheels in the sky" },
+  { start: 31, end: 33, text: 'Thank you for watching' },                                   // a hallucinated outro
+];
+
+test('lyric alignment: lines are timed to the words heard; unsung lines are not shown (or grey under the flag); the sync is checked', () => {
+  const t = lineTimings(SONG, { start: 0, end: 34, segments: SUNG });
+  assert.equal(t.timing, 'heard');
+  assert.deepEqual(t.lines.map(l => l.text), ["Now I'm flying, I'm free,", 'Two wheels and the sky,', 'My hands on the handle,', "Is the music I've found.", "Now I'm flying, I'm free,", 'Two wheels and the sky,']);
+  assert.equal(t.anchored, 6); assert.equal(t.unsung.length, 4);
+  assert.deepEqual(t.unsung.map(u => u.section), ['Verse', 'Verse', 'Bridge', 'Bridge'], 'the written first verse and the bridge were never sung');
+  assert.ok(t.lines[0].at > 5, `the first line starts where it was sung, not at the segment's stretched start (${t.lines[0].at.toFixed(2)})`);
+  assert.ok(t.lines[0].until <= 14.01 && t.lines[2].at >= 16 - 0.01 && t.lines[4].at >= 24 - 0.01);
+  for (let i = 1; i < t.lines.length; i++) assert.ok(t.lines[i].at >= t.lines[i - 1].until - 1e-6, 'no two lines on screen at once');
+  assert.ok(t.sync.ok && t.sync.score >= 0.8, t.sync.detail);
+  assert.ok(!t.lines.some(l => /wobbled|fear/i.test(l.text)), 'no unsung line on screen');
+  // the flag: unsung lines shown grey where their written place left room (the verse before the first chorus)
+  const g = lineTimings(SONG, { start: 0, end: 34, segments: SUNG, unsung: 'grey' });
+  const grey = g.lines.filter(l => l.sung === false);
+  assert.ok(grey.length >= 1 && grey.every(l => !g.lines.some(o => o.sung && o.at < l.until && o.until > l.at)), 'grey lines sit in gaps');
+  const ass = buildAss(g, { ...SIZES['16:9'] });
+  assert.match(ass, /^Dialogue: 0,.*,Unsung,/m);
+  // a sung order the written order cannot take (the chorus heard first, then the first verse) still places the verse
+  const reord = lineTimings('[Verse]\nI wobbled I fell\nBut I kept on going\n[Chorus]\nNow I am flying free', { start: 0, end: 20, segments: [{ start: 1, end: 4, text: 'now I am flying free' }, { start: 5, end: 9, text: 'I wobbled I fell but I kept on going' }] });
+  assert.equal(reord.anchored, 3, JSON.stringify(reord.lines.map(l => l.text)));
+  assert.ok(reord.lines[0].text.startsWith('Now'), 'shown in the order it was heard');
+});
+
+test('lyric sync check: text on screen that was not being sung fails it', () => {
+  const heard = heardWords([{ start: 0, end: 4, text: 'the wind in my hair' }, { start: 10, end: 14, text: 'two wheels and the sky' }]);
+  const right = syncCheck([{ text: 'The wind in my hair', at: 0, until: 4 }, { text: 'Two wheels and the sky', at: 10, until: 14 }], heard);
+  assert.equal(right.ok, true, right.detail);
+  const wrong = syncCheck([{ text: 'The wind in my hair', at: 10, until: 14 }, { text: 'Two wheels and the sky', at: 0, until: 4 }], heard);
+  assert.equal(wrong.ok, false, wrong.detail);
+  assert.ok(sameWord('ive', 'i') && sameWord('wheels', 'wheel') && !sameWord('and', 'in'));
+  assert.ok(lineMatch(['two', 'wheels', 'and', 'the', 'sky'], ['two', 'wheels', 'in', 'the', 'sky']).f1 >= 0.8);
 });
 
 test('ASS: every line, karaoke sweeps, no caller braces, margins inside the title-safe area', () => {
