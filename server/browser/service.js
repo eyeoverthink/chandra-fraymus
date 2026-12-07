@@ -194,3 +194,27 @@ function getPage(id) {
   if (!page) throw Object.assign(new Error(`No browser page with id "${id}"`), { status: 404, code: 'page_not_found' });
   return page;
 }
+
+/** The page's current URL, or null when there is no such page. Synchronous: used by approval rules before a call runs. */
+export function pageUrl(pageId) {
+  try { return pages.get(pageId)?.url() || null; } catch { return null; }
+}
+
+/** What an element is, for the agent approval rules in browser/risk.js: its kind, names and visible label, and whether
+ *  clicking it would submit a form. Null when the selector matches nothing. */
+export async function describeElement(pageId, selector) {
+  const page = getPage(pageId);
+  return page.$eval(selector, el => {
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const form = el.form || el.closest('form');
+    const isSubmit = (tag === 'button' && (type === '' || type === 'submit') && !!form) || (tag === 'input' && (type === 'submit' || type === 'image'));
+    const labelEl = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : el.closest('label');
+    return {
+      tag, type, isSubmit, name: el.getAttribute('name') || '', id: el.id || '', autocomplete: el.getAttribute('autocomplete') || '',
+      placeholder: el.getAttribute('placeholder') || '', ariaLabel: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '',
+      value: tag === 'input' && ['submit', 'button', 'image'].includes(type) ? el.value || '' : '',
+      label: (labelEl?.innerText || '').slice(0, 120), text: (el.innerText || '').trim().slice(0, 120),
+    };
+  }).catch(() => null);
+}
