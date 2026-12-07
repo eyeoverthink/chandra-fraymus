@@ -5,7 +5,7 @@
 // `status && x`, `npm test & x`, a host of `-oProxyCommand=…` or text holding `"; x; "` ran x. Everything here runs
 // with execFile/spawn and shell:false: a caller value is one argv entry and never meets a shell. On top of that, the
 // accepted forms are allowlists (read-only git, exact CI commands, strict host and filter patterns).
-import { execFile, exec } from 'node:child_process';
+import { execFile, execFileSync, exec } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 
@@ -196,4 +196,16 @@ export function runPowerShell(script, data = {}, { timeout = 60_000, maxBuffer =
   const input = Buffer.from(JSON.stringify(data ?? {}), 'utf8').toString('base64');
   return runFile(exe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_PRELUDE + script],
     { timeout, maxBuffer, input });
+}
+
+/** runFile, synchronous: same rules (argv array, shell:false). For one-off work such as loading a key. Returns stdout. */
+export function runFileSync(bin, args, { cwd, timeout = 30_000, input, maxBuffer = 1024 * 1024, env } = {}) {
+  return execFileSync(bin, args, { cwd, timeout, maxBuffer, env, input: input ?? '', encoding: 'utf8', shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+}
+
+/** runPowerShell, synchronous: a CONSTANT script, caller data only as base64 JSON on stdin. Returns stdout. */
+export function runPowerShellSync(script, data = {}, { timeout = 30_000, maxBuffer = 1024 * 1024, exe = PS_EXE } = {}) {
+  if (typeof script !== 'string') throw new TypeError('script must be a constant string');
+  const input = Buffer.from(JSON.stringify(data ?? {}), 'utf8').toString('base64');
+  return runFileSync(exe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_PRELUDE + script], { timeout, maxBuffer, input });
 }

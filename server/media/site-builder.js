@@ -39,7 +39,25 @@ const slugify = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const paragraphs = v => (Array.isArray(v) ? v : String(v || '').split(/\n\s*\n/)).map(s => String(s).trim()).filter(Boolean);
 const sha8 = buf => createHash('sha256').update(buf).digest('hex').slice(0, 8);
-const jsonLd = obj => `<script type="application/ld+json">${JSON.stringify(obj).replace(/</g, '\\u003c')}</script>`;
+// JSON-LD sits inside <script>: escape <, > and & (no "</script>" or "<!--" can form) and the JS line separators.
+const jsonLd = obj => `<script type="application/ld+json">${JSON.stringify(obj).replace(/[<>&\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))}</script>`;
+
+// Font stacks are written into <style>. Each family must be a plain name (letters, digits, spaces, hyphens), optionally
+// quoted; the stack is re-serialised from the parsed names, so no spec value reaches the CSS verbatim (red-team r3 V1:
+// fonts.display = `x}</style><script src=…>` broke out of the style block).
+const FONT_FAMILY = /^[A-Za-z0-9 \-]+$/;
+const GENERIC_FONTS = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong']);
+/** A safe CSS font-family list from a spec value, or null when any family is not a plain name. */
+export function fontStack(v) {
+  if (typeof v !== 'string' || !v.trim() || v.length > 300) return null;
+  const out = [];
+  for (const raw of v.split(',')) {
+    const name = raw.trim().replace(/^(["'])(.*)\1$/, '$2').trim();
+    if (!name || !FONT_FAMILY.test(name)) return null;
+    out.push(GENERIC_FONTS.has(name.toLowerCase()) ? name.toLowerCase() : `"${name}"`);
+  }
+  return out.join(',');
+}
 
 // ── colour and contrast (WCAG 2.x) ──────────────────────────────────────────────────────────────────────────────────
 export function parseHex(hex) {
@@ -239,8 +257,19 @@ function normaliseSpec(raw) {
     if ((p.sections || [])[0]?.type !== 'hero') problems.push(`page ${p.id}: the first section must be a hero (it carries the page's one h1)`);
     if ((p.sections || []).filter(s => s.type === 'hero').length > 1) problems.push(`page ${p.id}: only one hero per page (one h1 per page)`);
   });
+  // fonts and basePath end up in <style> and in href attributes: allow-list them (red-team r3 V1)
+  if (spec.fonts != null && !isObj(spec.fonts)) problems.push('fonts must be an object { display, body }');
+  for (const k of ['display', 'body']) {
+    const v = isObj(spec.fonts) ? spec.fonts[k] : null;
+    if (v == null || v === '') continue;
+    const stack = fontStack(v);
+    if (!stack) problems.push(`fonts.${k} must be a comma-separated list of font family names (letters, digits, spaces and hyphens, optionally quoted)`);
+    else spec.fonts[k] = stack;
+  }
+  if (spec.basePath != null && !/^\/[A-Za-z0-9._~/-]{0,200}$/.test(String(spec.basePath))) problems.push('basePath must be a URL path like /sites/<slug>/ (letters, digits, . _ ~ - and slashes)');
   spec.palette = spec.palette || {};
   spec.booking = { method: 'get', params: {}, hidden: {}, maxAdults: 6, maxChildren: 4, maxRooms: 4, ...(spec.booking || {}) };
+  for (const [k, d] of [['maxAdults', 6], ['maxChildren', 4], ['maxRooms', 4]]) spec.booking[k] = Math.max(1, Math.min(20, Math.floor(Number(spec.booking[k])) || d));
   spec.booking.params = { arrival: 'arrival', departure: 'departure', adults: 'adults', children: 'children', rooms: 'rooms', roomType: 'room', promo: 'promo', lang: 'lang', ...spec.booking.params };
   if ((spec.pages || []).some(p => (p.sections || []).some(s => s.type === 'booking'))) {
     const hp = httpsProblem(spec.booking.engineUrl, 'booking.engineUrl (needed when a page has a booking section)');
@@ -360,8 +389,9 @@ const icon = name => `<svg class="ico" viewBox="0 0 24 24" width="28" height="28
 
 // ── theme (CSS) ─────────────────────────────────────────────────────────────────────────────────────────────────────
 function themeCss(p, scrim, fonts = {}) {
-  const display = fonts.display || '"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua","URW Palladio L",Georgia,serif';
-  const body = fonts.body || '"Avenir Next","Segoe UI","Helvetica Neue",Helvetica,Arial,system-ui,sans-serif';
+  // checked in normaliseSpec; re-checked here so a direct caller cannot write raw CSS either
+  const display = fontStack(fonts?.display) || '"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua","URW Palladio L",Georgia,serif';
+  const body = fontStack(fonts?.body) || '"Avenir Next","Segoe UI","Helvetica Neue",Helvetica,Arial,system-ui,sans-serif';
   const scrimRgb = parseHex(p.dark).join(',');
   return `:root{--bg:${p.bg};--surface:${p.surface};--text:${p.text};--muted:${p.muted};--accent:${p.accent};--on-accent:${p.onAccent};--dark:${p.dark};--on-dark:${p.onDark};--muted-dark:${p.mutedOnDark};--accent-dark:${p.accentOnDark};--line:${p.line};--display:${display};--body:${body};--wrap:min(76rem,100% - 2*clamp(1.25rem,5vw,4rem));--sec:clamp(4.5rem,11vw,9.5rem);color-scheme:light}
 *,*::before,*::after{box-sizing:border-box}html{-webkit-text-size-adjust:100%;text-size-adjust:100%;scroll-padding-top:5.5rem}
@@ -883,7 +913,7 @@ ${footer}
   const notFound = `<!doctype html>
 <html lang="${spec.defaultLocale}">
 <head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${esc(ctx.csp)}"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(nf[0].ui.notFound)} — ${esc(t(brand.name, spec.defaultLocale))}</title><meta name="robots" content="noindex"><meta name="description" content="${esc(nf[0].ui.notFoundText)}"><style>${ctx.css}</style></head>
-<body><main id="main" class="sec"><div class="wrap"><p class="eyebrow">404</p><h1 style="margin-bottom:2rem">${esc(nf[0].ui.notFound)}</h1>${nf.map(({ l, ui }) => `<div lang="${l.code}" style="margin-bottom:2rem"><p class="lede">${esc(ui.notFoundText)}</p><a class="link" href="${base}${l.code}/">${esc(ui.backHome)}</a></div>`).join('')}</div></main></body></html>
+<body><main id="main" class="sec"><div class="wrap"><p class="eyebrow">404</p><h1 style="margin-bottom:2rem">${esc(nf[0].ui.notFound)}</h1>${nf.map(({ l, ui }) => `<div lang="${l.code}" style="margin-bottom:2rem"><p class="lede">${esc(ui.notFoundText)}</p><a class="link" href="${esc(base)}${l.code}/">${esc(ui.backHome)}</a></div>`).join('')}</div></main></body></html>
 `;
 
   // ---- sitemap with hreflang alternates
@@ -897,7 +927,7 @@ ${footer}
 }
 
 function faviconSvg(name, palette) {
-  const letter = esc(String(name || 'A').trim()[0] || 'A').toUpperCase();
+  const letter = esc((String(name || 'A').trim()[0] || 'A').toUpperCase());   // upper-case BEFORE escaping: '&lt;' → '&LT;' is not XML
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="${palette.dark}"/><text x="32" y="44" text-anchor="middle" font-family="Georgia,serif" font-size="38" fill="${palette.accentOnDark}">${letter}</text></svg>`;
 }
 

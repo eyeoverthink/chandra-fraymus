@@ -5,7 +5,12 @@ import { join } from 'node:path';
 import { DATA_DIR } from '../../config.js';
 import { generateIdentity, signText, verifyText } from './identity.js';
 
-const identityFile = join(DATA_DIR, 'fraymus-identity.json');
+import { ensureKeysDir, KEYS_DIR, migrateLegacyFile, restrictToOwner } from '../../key-store.js';
+
+// 2026-12-07 (red-team r3 V2): the private key lives in data/keys (owner-only ACL, denied to agent file tools); an
+// existing data/fraymus-identity.json is moved there unchanged on first use, so the public key stays the same.
+const legacyIdentityFile = join(DATA_DIR, 'fraymus-identity.json');
+export const identityFile = join(KEYS_DIR, 'fraymus-identity.json');
 let pending;
 
 async function validate(identity) {
@@ -21,7 +26,8 @@ async function validate(identity) {
 }
 
 async function loadOrCreate() {
-  mkdirSync(DATA_DIR, { recursive: true });
+  ensureKeysDir();
+  migrateLegacyFile(legacyIdentityFile, 'fraymus-identity.json');
   if (existsSync(identityFile)) return validate(JSON.parse(readFileSync(identityFile, 'utf8')));
   const identity = await generateIdentity('CHANDRA-FRAYMUS');
   let descriptor;
@@ -35,6 +41,7 @@ async function loadOrCreate() {
     writeFileSync(descriptor, JSON.stringify(identity) + '\n');
     fsyncSync(descriptor);
   } finally { closeSync(descriptor); }
+  restrictToOwner(identityFile);
   return validate(identity);
 }
 

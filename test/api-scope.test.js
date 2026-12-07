@@ -126,3 +126,38 @@ test('approving or cancelling an app build needs admin; creating one needs run',
   assert.equal(apiScopeFor('POST', '/api/agent/apps/abc123/cancel/'), 'admin');
   assert.equal(apiScopeFor('POST', '/api/agent/apps'), 'run');
 });
+
+// red-team r3 V5 (PoC 4a, F:\Claude-Work\chandra-gauntlet\r3-sec\poc4-scope-phi-host.mjs): these writes act outside
+// Chandra (mail, store, public endpoints, chain actions) or read a caller-named file; they needed only 'run'.
+test('r3 V5: send, publish, deploy, chain execute and carbon restore need admin', async () => {
+  for (const p of ['/api/email/drafts/x/send', '/api/commerce/publish', '/api/distribution/publish', '/api/workflows/x/deploy',
+    '/api/workflows/x/undeploy', '/api/chain/runs/x/execute', '/api/carbon/restore', '/API/Email/Drafts/x/Send/', '/api//carbon//restore'])
+    assert.equal(apiScopeFor('POST', p), 'admin', p);
+  // neighbours that stay 'run'
+  for (const p of ['/api/email/drafts', '/api/email/drafts/x', '/api/chain/run', '/api/chain/runs/x/review', '/api/distribution/drafts'])
+    assert.equal(apiScopeFor('POST', p), 'run', p);
+  // over HTTP with a run token: refused before any handler
+  assert.equal((await call('POST', '/api/email/drafts/x/send', run, {})).status, 403);
+  assert.equal((await call('POST', '/api/carbon/restore', run, { path: 'C:/Windows/win.ini' })).status, 403);
+});
+
+test('r3: new PATs expire in 90 days by default; a non-numeric ttlDays is refused', async () => {
+  const { patTtlSeconds, DEFAULT_PAT_TTL_DAYS, installAccessRoutes } = await import('../server/mcp/auth.js');
+  assert.equal(DEFAULT_PAT_TTL_DAYS, 90);
+  assert.equal(patTtlSeconds(undefined), 90 * 86400);
+  assert.equal(patTtlSeconds(''), 90 * 86400);
+  assert.equal(patTtlSeconds(7), 7 * 86400);
+  assert.equal(patTtlSeconds('30'), 30 * 86400);
+  for (const bad of ['abc', '7d', NaN, Infinity, -1, 0, 366, '1e3', {}, [], true]) assert.throws(() => patTtlSeconds(bad), /ttlDays/, String(bad));
+  const a2 = express(); a2.use(express.json()); installAccessRoutes(a2);
+  const s2 = await new Promise(r => { const s = a2.listen(0, '127.0.0.1', () => r(s)); });
+  try {
+    const post = body => fetch(`http://127.0.0.1:${s2.address().port}/api/access/tokens`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin.token}` }, body: JSON.stringify({ name: NAME, scopes: ['read'], ...body }) });
+    const bad = await post({ ttlDays: 'abc' });
+    assert.equal(bad.status, 400); assert.match((await bad.json()).error, /ttlDays/);
+    const t0 = Date.now();
+    const ok = await (await post({})).json();
+    const row = db.prepare('SELECT expires_at FROM access_tokens WHERE id = ?').get(ok.id);
+    assert.ok(row.expires_at >= t0 + 90 * 86400_000 - 5000 && row.expires_at <= Date.now() + 90 * 86400_000, 'expires in ~90 days');
+  } finally { s2.closeAllConnections?.(); s2.close(); }
+});

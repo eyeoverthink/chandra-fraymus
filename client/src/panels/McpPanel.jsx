@@ -133,7 +133,7 @@ export default function McpPanel() {
           <h3 style={{ fontSize: 15, fontWeight: 600, color: '#e0e0e8', marginBottom: 12 }}>Access Tokens</h3>
           <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
             <input placeholder="Token name" value={tokenForm.name} onChange={e => setTokenForm(f => ({ ...f, name: e.target.value }))} style={{ ...inputStyle, flex: 1 }} />
-            <input placeholder="Days (blank = no expiry)" title="Valid for this many days, at most 365" value={tokenForm.ttlDays} onChange={e => setTokenForm(f => ({ ...f, ttlDays: e.target.value.replace(/[^0-9]/g, '') }))} style={{ ...inputStyle, width: 150 }} />
+            <input placeholder="Days (blank = 90)" title="Valid for this many days, at most 365" value={tokenForm.ttlDays} onChange={e => setTokenForm(f => ({ ...f, ttlDays: e.target.value.replace(/[^0-9]/g, '') }))} style={{ ...inputStyle, width: 150 }} />
           </div>
           <ScopePicker form={tokenForm} setForm={setTokenForm} />
           <button onClick={createToken} style={{ background: '#6366f1', border: 'none', borderRadius: 6, padding: '8px 14px', color: '#fff', fontSize: 12, cursor: 'pointer', marginBottom: 12 }}>Create token</button>
