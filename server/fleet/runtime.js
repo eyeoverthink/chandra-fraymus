@@ -477,7 +477,7 @@ function addMsg(threadId, runId, msg) {
   );
 }
 
-const TERMINAL = new Set(['done', 'error', 'cancelled', 'timeout']);
+const TERMINAL = new Set(['done', 'incomplete', 'error', 'cancelled', 'timeout']);
 function setRun(runId, updates) {
   const fields = Object.entries(updates).map(([k]) => `${k} = ?`).join(', ');
   db.prepare(`UPDATE runs SET ${fields}, updated_at = ? WHERE id = ?`)
@@ -505,7 +505,9 @@ function getHistory(threadId, limit = MAX_HISTORY) {
       ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
       ...(m.name ? { name: m.name } : {}),
     }));
-  if (raw.length > 20) return compactHistory(raw);
+  // compactHistory returns { compacted, history, … }, not an array: returned whole, every thread past 20 messages broke
+  // `...getHistory()` ("not iterable") — found 2026-12-07 when every step-capped run lost its closing answer this way
+  if (raw.length > 20) return compactHistory(raw)?.history || raw;
   return raw;
 }
 
@@ -925,9 +927,14 @@ ${body.slice(0, 3000)}` });
       } catch (e) { console.error(`[fleet] final answer for ${runId}:`, e.message); }
     }
   }
-  setRun(runId, { status: 'done' });
+  // Out of steps is not success, even with a closing reply: until 2026-12-07 these runs ended 'done' with
+  // recordOutcome success:true, so the fleet's "done" rate (55 of 60) overstated what was finished. 'incomplete' is
+  // terminal (receipt, approvals), is never learned as an owned-route example (settleRun / recordExample take 'done'
+  // only), and callers that wait still get the reply it wrote.
+  setRun(runId, { status: 'incomplete', error: `ran out of steps (${MAX_STEPS})` });
+  broadcastFn('fleet', { type: 'done', runId, status: 'incomplete', harness: { steps: envelope.steps.length, maxSteps: MAX_STEPS } });
   try { replayRecord(agent.id, 'max_steps_reached', agent.model, envelope.steps, 0.3, MAX_STEPS); } catch (_) {}
-  if (depth === 0) try { recordOutcome({ success: true, summary: `${agent.id} hit max steps (${MAX_STEPS})` }); } catch (_) {}
+  if (depth === 0) try { recordOutcome({ success: false, summary: `${agent.id} hit max steps (${MAX_STEPS}) without finishing` }); } catch (_) {}
 }
 
 const runQueue = [];
@@ -1081,6 +1088,7 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
   }
 
   const lastMsg = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
+  if (status === 'incomplete') return `[${agentId} ran out of steps before finishing; what it found so far:]\n${lastMsg?.content || '(no answer written)'}`;
   return lastMsg?.content || `[${agentId} finished without writing an answer]`;
 }
 
@@ -1091,7 +1099,7 @@ export async function runAgentAndWait(userId, agentId, message, threadId, timeou
 
   while (Date.now() < deadline) {
     const run = db.prepare('SELECT status FROM runs WHERE id = ?').get(runId);
-    if (!run || run.status === 'done' || run.status === 'error' || run.status === 'awaiting_approval') {
+    if (!run || run.status === 'done' || run.status === 'incomplete' || run.status === 'error' || run.status === 'awaiting_approval') {
       const msgs = db.prepare("SELECT role, content FROM messages WHERE thread_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1").all(tid);
       return { runId, threadId: tid, status: run?.status || 'unknown', lastReply: msgs[0]?.content || '' };
     }

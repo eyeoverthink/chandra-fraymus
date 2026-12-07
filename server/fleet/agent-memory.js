@@ -23,7 +23,9 @@ export function storeMemory(agentId, category, key, value, { confidence = 1.0, s
   return { stored: true, updated: false, id: info.lastInsertRowid };
 }
 
-export function recallMemories(agentId, { category, limit = 20, query } = {}) {
+/** `touch: false` reads without counting an access: a person looking at an agent's memory (GET /api/fleet/memory/:id)
+ *  is not the agent using it, and a GET must not write (audit 2026-12-07). */
+export function recallMemories(agentId, { category, limit = 20, query, touch = true } = {}) {
   let sql = `SELECT * FROM agent_memories WHERE agent_id = ?`;
   const params = [agentId];
 
@@ -42,9 +44,8 @@ export function recallMemories(agentId, { category, limit = 20, query } = {}) {
   params.push(Math.min(100, Math.max(1, limit)));
 
   const rows = db.prepare(sql).all(...params);
-  for (const r of rows) {
-    db.prepare(`UPDATE agent_memories SET access_count = access_count + 1 WHERE id = ?`).run(r.id);
-  }
+  // one statement for the whole batch, as buildPromptContext does (it was one UPDATE per row)
+  if (touch && rows.length) db.prepare(`UPDATE agent_memories SET access_count = access_count + 1 WHERE id IN (${rows.map(() => '?').join(',')})`).run(...rows.map(r => r.id));
   return rows;
 }
 
@@ -157,6 +158,7 @@ export function installAgentMemoryRoutes(app) {
       category: req.query.category || undefined,
       query: req.query.q || undefined,
       limit,
+      touch: false,
     });
     res.json({ memories, count: memories.length });
   }));

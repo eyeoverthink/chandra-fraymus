@@ -218,7 +218,7 @@ export default function FleetPanel({ wsEvent }) {
               <div style={{ marginBottom: 12 }}>
                 {threadDetail.runs.map(r => (
                   <div key={r.id} style={{ fontSize: 10, color: '#666', padding: '4px 8px', borderRadius: 4,
-                    background: r.status === 'done' ? '#22c55e10' : r.status === 'running' ? '#f59e0b10' : '#ef444410',
+                    background: r.status === 'done' ? '#22c55e10' : r.status === 'running' || r.status === 'incomplete' ? '#f59e0b10' : '#ef444410',
                     marginBottom: 4, display: 'inline-block', marginRight: 6 }}>
                     Run: {r.status} {Array.isArray(r.modelsUsed) && r.modelsUsed.length ? `· ${r.modelsUsed.map(m => (typeof m === 'string' ? m : `${m.model || ''}${m.host ? ' on ' + m.host : ''}`)).join(', ')}` : (r.model ? `· ${r.model}` : '')}
                   </div>
