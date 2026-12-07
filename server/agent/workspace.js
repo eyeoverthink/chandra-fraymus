@@ -10,16 +10,44 @@ export function textLineEndings(text) {
   const crlf = (text.match(/\r\n/g) || []).length;
   return {lf:(text.match(/\n/g) || []).length-crlf,crlf,cr:(text.match(/\r/g) || []).length-crlf};
 }
-const denied = /^(?:\.git(?:config|modules)?|\.env(?:\..*)?|\.ssh|\.aws|\.azure|\.gnupg|\.npmrc|\.netrc|credentials?(?:[._-].*)?|secrets?(?:[._-].*)?|tokens?(?:[._-].*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..*)?)$/i;
-const keyFile = /\.(?:pem|key|p12|pfx|kdbx|keystore)$/i;
-const credentialFile = /^(?:\.git-credentials|api[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|client[_-]?secrets?|service[_-]?account(?:[_-]?keys?)?|authorized_keys|known_hosts)(?:[._-].*)?$/i;
+// Secret files are refused by exact name or extension, never by substring (gauntlet r2 client #9, 2026-12-07: the old
+// pattern refused any component starting with token/secret/credential, so tokens.js, secrets.js, token-service.ts and
+// .env.example — ordinary app files — could not be written). What is refused now:
+//   folders   .git .ssh .aws .azure .gnupg .kube
+//   names     .env and .env.<anything> except .env.example/.sample/.template/.dist/.defaults; .envrc; .gitconfig;
+//             .gitmodules; .git-credentials; .netrc/_netrc; .pgpass; .htpasswd; authorized_keys; known_hosts; id_rsa*,
+//             id_dsa*, id_ecdsa*, id_ed25519*
+//   data      credentials/secrets/tokens/api-keys/access-tokens/refresh-tokens with no extension or a data extension
+//             (.json .yaml .yml .txt .ini .toml .cfg .conf .env .xml .properties); client_secret*.json;
+//             service-account*.json
+//   keys      *.pem *.key *.p12 *.pfx *.kdbx *.keystore *.jks *.ppk
+// .npmrc, .yarnrc.yml and .pypirc are allowed by name but refused on read or write when they hold credentials
+// (see secretContent).
+const deniedDirs = new Set(['.git', '.ssh', '.aws', '.azure', '.gnupg', '.kube']);
+const deniedNames = new Set(['.envrc', '.gitconfig', '.gitmodules', '.git-credentials', '.netrc', '_netrc', '.pgpass', '.htpasswd', 'authorized_keys', 'known_hosts']);
+const envFile = /^\.env(?:\.(?!(?:example|sample|template|dist|defaults)$).+)?$/i;
+const sshKey = /^id_(?:rsa|dsa|ecdsa|ed25519)(?:[._-].*)?$/i;
+const secretData = /^(?:credentials?|secrets?|tokens?|api[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|auth[_-]?tokens?)(?:\.(?:json|ya?ml|txt|ini|toml|cfg|conf|env|xml|properties))?$/i;
+const cloudKeyFile = /^(?:client[_-]?secrets?|service[_-]?account(?:[_-]?keys?)?)(?:[_.-].*)?\.json$/i;
+const keyFile = /\.(?:pem|key|p12|pfx|kdbx|keystore|jks|ppk)$/i;
 const device = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+/** True when one path component names a secret file or folder (exact name/extension rules above). */
+export function secretName(part) {
+  const lower = String(part).toLowerCase();
+  return deniedDirs.has(lower) || deniedNames.has(lower) || envFile.test(part) || sshKey.test(part) || secretData.test(part) || cloudKeyFile.test(part) || keyFile.test(part);
+}
+const credentialContent = { '.npmrc': /(?:^|[\s:])(?:_auth(?:token)?|_password)\s*=/im, '.yarnrc.yml': /npmAuth(?:Token|Ident)\s*:/i, '.yarnrc': /_auth(?:token)?\s/i, '.pypirc': /^\s*password\s*[=:]/im };
+/** Package-manager config files are ordinary until they hold a token or password. */
+export function secretContent(relative, text) {
+  const re = credentialContent[path.posix.basename(String(relative)).toLowerCase()];
+  return Boolean(re && re.test(String(text)));
+}
 export function allowedRelative(input, allowRoot = false) {
   if (allowRoot && (input === '.' || input === '')) return [];
   if (typeof input !== 'string' || !input || !input.isWellFormed() || input.length > 1024 || path.isAbsolute(input) || /^[a-z]:/i.test(input)) fail('path_denied', 'A workspace-relative path is required');
   const parts = input.split(/[\\/]/);
   for (const part of parts) {
-    if (!part || part === '.' || part === '..' || /[<>:"|?*\x00-\x1f]/.test(part) || /[. ]$/.test(part) || denied.test(part) || keyFile.test(part) || credentialFile.test(part) || device.test(part)) fail('path_denied', 'Path contains a forbidden component');
+    if (!part || part === '.' || part === '..' || /[<>:"|?*\x00-\x1f]/.test(part) || /[. ]$/.test(part) || secretName(part) || device.test(part)) fail('path_denied', 'Path contains a forbidden component');
   }
   return parts;
 }
@@ -79,6 +107,7 @@ export function createWorkspacePolicy(workspace) {
       if (content.includes(0)) fail('binary_file', 'Use a modality adapter for binary files');
       let text;
       try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(content); } catch { fail('binary_file', 'File is not valid UTF-8 text'); }
+      if (secretContent(target.relative, text)) fail('path_denied', 'This package-manager config holds credentials');
       return { path: target.relative, text, sha256: hash(content), bytes: bytesRead, utf8Bom:content.length>=3&&content[0]===239&&content[1]===187&&content[2]===191,lineEndings:textLineEndings(text) };
     } finally { await handle.close(); }
   }
@@ -91,8 +120,8 @@ export function createWorkspacePolicy(workspace) {
       return hash('workspace-file-identity-v1\n'+(process.platform==='win32'?base.toLowerCase():base)+'\n'+opened.dev+'\n'+opened.ino);
     }finally{await handle.close();}
   }
-  async function canonicalWriteKey(input,{allowMissing=false}={}) {
-    const target=await resolve(input,{allowMissing}),canonical=target.exists?await fs.realpath(target.path):path.join(target.parentReal,path.basename(target.path));
+  async function canonicalWriteKey(input,{allowMissing=false,directory=false}={}) {
+    const target=await resolve(input,{allowMissing,directory}),canonical=target.exists?await fs.realpath(target.path):path.join(target.parentReal,path.basename(target.path));
     return process.platform==='win32'?canonical.toLowerCase():canonical;
   }
   function queueWrite(key) {
@@ -124,15 +153,152 @@ export function createWorkspacePolicy(workspace) {
     if (typeof args.content!=='string'||!args.content.isWellFormed()||args.content.includes('\0')) fail('invalid_text','Workspace content must be well-formed UTF-8 text without NUL');
     if ((args.createOnly === true) === Boolean(args.expectedHash)) fail('write_precondition', 'Supply exactly one of createOnly:true or expectedHash');
     if (Buffer.byteLength(args.content, 'utf8') > MAX_FILE_BYTES) fail('file_too_large', 'Write exceeds file size limit');
-    const target = await resolve(args.path, { allowMissing: true });
-    let previousHash = null;
+    if (secretContent(args.path, args.content)) fail('path_denied', 'Package-manager config with credentials cannot be written');
+    const parts = allowedRelative(args.path);
+    let createsDirectories = [];
+    if (args.createParents === true && parts.length > 1) createsDirectories = (await previewMkdir(parts.slice(0, -1).join('/'))).creates;
+    const target = createsDirectories.length ? { relative: parts.join('/'), exists: false } : await resolve(args.path, { allowMissing: true });
+    let previousHash = null, previousLines = null;
     if (args.createOnly && target.exists) fail('write_conflict', 'createOnly target already exists');
     if (args.expectedHash) {
       if (!target.exists) fail('write_conflict', 'Expected existing file is missing');
-      previousHash = (await read(args.path)).sha256;
+      const previous = await read(args.path);
+      previousHash = previous.sha256; previousLines = previous.text.split(/\r\n|\n|\r/).length;
       if (previousHash !== args.expectedHash) fail('write_conflict', 'File hash does not match expectedHash');
     }
-    return { path: target.relative, createOnly: args.createOnly === true, previousHash, newHash: hash(args.content), bytes: Buffer.byteLength(args.content), content: args.content.slice(0, 12000), previewTruncated: args.content.length > 12000 };
+    const bytes = Buffer.byteLength(args.content), lines = args.content.split(/\r\n|\n|\r/).length;
+    // plain language first: the hashes stay for the exact check, the person reads the summary (gauntlet r2 #9: approvals showed only hashes)
+    const summary = (args.createOnly ? `Create new file ${target.relative} (${bytes} bytes, ${lines} lines)` : `Replace ${target.relative} (${previousLines} lines → ${lines} lines, ${bytes} bytes)`)
+      + (createsDirectories.length ? `, first creating folder${createsDirectories.length > 1 ? 's' : ''} ${createsDirectories.join(', ')}` : '');
+    return { kind: 'workspace_write', summary, path: target.relative, createOnly: args.createOnly === true, ...(createsDirectories.length ? { createsDirectories } : {}), previousHash, newHash: hash(args.content), bytes, content: args.content.slice(0, 12000), previewTruncated: args.content.length > 12000 };
+  }
+  /** Which folders mkdir would create; nothing is created. Every existing component must be a real directory inside the root. */
+  async function previewMkdir(input) {
+    const parts = allowedRelative(input);
+    if (parts.length > 24) fail('path_denied', 'Folder path is too deep');
+    const base = await root(); let current = base; const creates = [];
+    for (let i = 0; i < parts.length; i++) {
+      current = path.join(current, parts[i]);
+      let stat = null;
+      if (!creates.length) { try { stat = await fs.lstat(current); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+      if (!stat) { creates.push(parts.slice(0, i + 1).join('/')); continue; }
+      if (stat.isSymbolicLink()) fail('path_denied', 'Symlinks and junctions are not allowed');
+      if (!stat.isDirectory()) fail('path_denied', `${parts.slice(0, i + 1).join('/')} exists and is not a folder`);
+      if (!inside(base, await fs.realpath(current))) fail('path_denied', 'Path resolves outside workspace');
+    }
+    const relative = parts.join('/');
+    return { kind: 'workspace_mkdir', path: relative, creates, summary: creates.length ? `Create folder${creates.length > 1 ? 's' : ''} ${creates.join(', ')}` : `Folder ${relative} already exists (no change)` };
+  }
+  /** Create a folder and any missing parents one level at a time, re-checking every level (no symlink, real path inside root). */
+  async function mkdir(input, { signal } = {}) {
+    const parts = allowedRelative(input);
+    if (parts.length > 24) fail('path_denied', 'Folder path is too deep');
+    const base = await root(); let current = base; const created = [];
+    for (let i = 0; i < parts.length; i++) {
+      signal?.throwIfAborted();
+      current = path.join(current, parts[i]);
+      let stat = null;
+      try { stat = await fs.lstat(current); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (!stat) {
+        if (!inside(base, await fs.realpath(path.dirname(current)))) fail('path_denied', 'Path resolves outside workspace');
+        try { await fs.mkdir(current); created.push(parts.slice(0, i + 1).join('/')); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+        stat = await fs.lstat(current);
+      }
+      if (stat.isSymbolicLink()) fail('path_denied', 'Symlinks and junctions are not allowed');
+      if (!stat.isDirectory()) fail('path_denied', `${parts.slice(0, i + 1).join('/')} exists and is not a folder`);
+      if (!inside(base, await fs.realpath(current))) fail('path_denied', 'Path resolves outside workspace');
+    }
+    return { ok: true, receipt: { op: 'mkdir', path: parts.join('/'), created, verified: true } };
+  }
+  /** SHA-256 of a regular file's raw bytes (any content, up to 16 MB), checked against the resolved identity. */
+  async function rawHash(input) {
+    const target = await resolve(input);
+    if (target.stat.size > 16 * 1024 * 1024) fail('file_too_large', 'File is too large to delete or rename by hash');
+    const handle = await fs.open(target.path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    try {
+      const opened = await handle.stat(), checked = await resolve(input);
+      if (opened.dev !== checked.stat.dev || opened.ino !== checked.stat.ino) fail('path_changed', 'File changed while opening');
+      const data = await handle.readFile();
+      return { target: checked, sha256: hash(data), bytes: data.length };
+    } finally { await handle.close(); }
+  }
+  async function kindOf(input) {
+    const parts = allowedRelative(input), base = await root();
+    let stat;
+    try { stat = await fs.lstat(path.join(base, ...parts)); } catch (error) { if (error.code === 'ENOENT') fail('not_found', `${parts.join('/')} does not exist`); throw error; }
+    if (stat.isSymbolicLink()) fail('path_denied', 'Symlinks and junctions are not allowed');
+    if (stat.isDirectory()) return 'directory';
+    if (stat.isFile()) return 'file';
+    fail('path_denied', 'Only files and folders are supported');
+  }
+  /** A file needs the SHA-256 the model last saw; a folder must be empty. Nothing is deleted. */
+  async function previewDelete(args) {
+    const kind = await kindOf(args.path);
+    if (kind === 'directory') {
+      const target = await resolve(args.path, { directory: true });
+      if ((await fs.readdir(target.path)).length) fail('directory_not_empty', 'Only empty folders can be deleted; delete the files in it first');
+      return { kind: 'workspace_delete', type: 'directory', path: target.relative, summary: `Delete empty folder ${target.relative}` };
+    }
+    if (typeof args.expectedHash !== 'string') fail('write_precondition', 'Deleting a file requires its current SHA-256 as expectedHash');
+    const file = await rawHash(args.path);
+    if (file.sha256 !== args.expectedHash) fail('write_conflict', 'File hash does not match expectedHash');
+    return { kind: 'workspace_delete', type: 'file', path: file.target.relative, previousHash: file.sha256, bytes: file.bytes, summary: `Delete file ${file.target.relative} (${file.bytes} bytes)` };
+  }
+  async function remove(args, { signal } = {}) {
+    const preview = await previewDelete(args), directory = preview.type === 'directory';
+    const lock = queueWrite(await canonicalWriteKey(args.path, { directory }));
+    await lock.wait;
+    try {
+      signal?.throwIfAborted();
+      const again = await previewDelete(args);
+      if (again.type !== preview.type || again.previousHash !== preview.previousHash) fail('path_changed', 'Delete target changed');
+      const target = await resolve(args.path, { directory });
+      if (directory) await fs.rmdir(target.path); else await fs.unlink(target.path);
+      let gone = false;
+      try { await fs.lstat(target.path); } catch (error) { gone = error.code === 'ENOENT'; }
+      if (!gone) fail('delete_unverified', 'The target still exists after deletion');
+      return { ok: true, receipt: { op: 'delete', type: preview.type, path: preview.path, previousHash: preview.previousHash ?? null, verifiedAbsent: true } };
+    } finally { lock.release(); }
+  }
+  async function previewRename(args) {
+    if (args.from === args.to) fail('invalid_arguments', 'from and to are the same path');
+    const kind = await kindOf(args.from), directory = kind === 'directory';
+    const source = await resolve(args.from, { directory });
+    let previousHash = null;
+    if (!directory && args.expectedHash !== undefined) {
+      previousHash = (await rawHash(args.from)).sha256;
+      if (previousHash !== args.expectedHash) fail('write_conflict', 'File hash does not match expectedHash');
+    }
+    const toParts = allowedRelative(args.to), to = toParts.join('/');
+    if (directory && (to + '/').toLowerCase().startsWith(source.relative.toLowerCase() + '/')) fail('path_denied', 'A folder cannot be moved inside itself');
+    let createsDirectories = [];
+    if (args.createParents === true && toParts.length > 1) createsDirectories = (await previewMkdir(toParts.slice(0, -1).join('/'))).creates;
+    if (!createsDirectories.length) {
+      let exists = true;
+      try { await fs.lstat(path.join(await root(), ...toParts)); } catch (error) { if (error.code !== 'ENOENT') throw error; exists = false; }
+      if (exists) fail('rename_conflict', `${to} already exists`);
+      await resolve(args.to, { allowMissing: true });
+    }
+    return { kind: 'workspace_rename', type: kind, from: source.relative, to, previousHash, ...(createsDirectories.length ? { createsDirectories } : {}),
+      summary: `Rename ${directory ? 'folder' : 'file'} ${source.relative} to ${to}` + (createsDirectories.length ? `, first creating ${createsDirectories.join(', ')}` : '') };
+  }
+  async function rename(args, { signal } = {}) {
+    const preview = await previewRename(args), directory = preview.type === 'directory';
+    if (preview.createsDirectories) await mkdir(allowedRelative(args.to).slice(0, -1).join('/'), { signal });
+    const keys = [await canonicalWriteKey(args.from, { directory }), await canonicalWriteKey(args.to, { allowMissing: true })].sort();
+    const locks = [];
+    try {
+      for (const key of keys) { const lock = queueWrite(key); locks.push(lock); await lock.wait; }
+      signal?.throwIfAborted();
+      const again = await previewRename({ ...args, createParents: false });
+      if (again.type !== preview.type || again.previousHash !== preview.previousHash) fail('path_changed', 'Rename source changed');
+      const source = await resolve(args.from, { directory }), target = await resolve(args.to, { allowMissing: true });
+      if (target.exists) fail('rename_conflict', `${args.to} already exists`);
+      await fs.rename(source.path, target.path);
+      const moved = await fs.lstat(target.path);
+      if (moved.isSymbolicLink() || !inside(await root(), await fs.realpath(target.path))) fail('path_changed', 'Rename destination is not a plain path inside the workspace');
+      return { ok: true, receipt: { op: 'rename', type: preview.type, from: preview.from, to: preview.to, previousHash: preview.previousHash, verified: true } };
+    } finally { for (const lock of locks.reverse()) lock.release(); }
   }
   async function write(args, {signal,beforeDispatch,lease} = {}) {
     if(lease!==undefined){
@@ -148,6 +314,7 @@ export function createWorkspacePolicy(workspace) {
       return operation;
     }
     signal?.throwIfAborted();
+    if(args.createParents===true){const parts=allowedRelative(args.path);if(parts.length>1)await mkdir(parts.slice(0,-1).join('/'),{signal});}
     const key=await canonicalWriteKey(args.path,{allowMissing:true}),lock=queueWrite(key);await lock.wait;
     try { signal?.throwIfAborted();return await writeOwned(args,{signal,beforeDispatch}); }
     finally {lock.release();}
@@ -206,5 +373,5 @@ export function createWorkspacePolicy(workspace) {
     }
     return { matches, filesScanned, bytesScanned, bounded: true };
   }
-  return { root, resolve, identity,withWriteLocks,read,write,previewWrite,list,search };
+  return { root, resolve, identity,withWriteLocks,read,write,previewWrite,previewMkdir,mkdir,previewDelete,remove,previewRename,rename,list,search };
 }

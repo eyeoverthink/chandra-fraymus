@@ -20,6 +20,20 @@ test('software goals select the coding group', () => {
   ]) assert.equal(wantsCodingTools(goal), true, goal);
 });
 
+test('ops-console, container, dashboard-for, internal-tool and spec-to-product goals select the coding group (gauntlet r2 #9)', () => {
+  for (const goal of [
+    'Quanta needs an ops console: dispatchers see shipments on a map, import CSV manifests and review an audit log',
+    'Containerize the shipment tracker and add GitHub Actions',
+    'Write the spec in SPEC.md into a working product',
+    'We want a dashboard for dispatchers showing late shipments',
+    'an internal tool for the finance team to approve refunds',
+    'Put the tracker in Docker with a compose file',
+    'set up CI/CD for the warehouse service',
+    'turn these requirements into a working prototype',
+    'an admin panel for support staff',
+  ]) assert.equal(wantsCodingTools(goal), true, goal);
+});
+
 test('everyday goals do not', () => {
   for (const goal of [
     'build a 3d map of downtown Seattle',
@@ -30,6 +44,9 @@ test('everyday goals do not', () => {
     'summarize this email',
     'what is the weather in Paris',
     'express my thanks to the team',
+    'my car dashboard light is on',
+    'play a game on the console tonight',
+    'read the spec sheet for this blender',
     '',
   ]) assert.equal(wantsCodingTools(goal), false, goal);
 });

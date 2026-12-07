@@ -5,6 +5,8 @@ import { installReceiptRoutes } from './fleet/receipts.js';
 import { join } from 'node:path';
 import { migrateWorkspaces } from './db-migrate.js';
 import { createAgentService } from './agent/service.js';
+import { createPoolProvider } from './agent/pool-provider.js';
+import { createAppBuilder, createAppBuilderTools } from './agent/app-builder.js';
 import { createArtifactStore, MAX_ASSET_BYTES, ASSET_MIME_TYPES } from './artifacts.js';
 import { createExtensionTools, transportBenchmark } from './extension-tools.js';
 import { vectorBenchmark } from './transport/vectors.js';
@@ -131,7 +133,7 @@ import { installMemorySearchRoutes } from './intelligence/memory-search-service.
 import { installMemoryExperimentRoutes } from './intelligence/memory-experiment.js';
 import { installFactsRoutes } from './intelligence/facts-service.js';
 import { installDistillRoutes } from './intelligence/distill-service.js';
-import { installModelPoolRoutes, modelPoolStatus } from './intelligence/model-pool.js';
+import { installModelPoolRoutes, modelPoolStatus, runOnPool, promptContext, learnSpeed } from './intelligence/model-pool.js';
 import { initHealthMonitor, installHealthRoutes } from './health/monitor.js';
 import { installForgeRoutes } from './fleet/forge.js';
 import { installHarnessRoutes } from './fleet/harness-routes.js';
@@ -242,7 +244,10 @@ export function cloudConfig() {
 }
 export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT, dataDir = DATA_DIR,
   ollamaUrl = OLLAMA_URL, voiceUrl = VOICE_URL, cloud = cloudConfig(), fetchImpl = fetch,
-  codeExecutor = configuredCodeExecutor({ dataDir }), webRequestImpl, desktopDriver = configuredDesktopDriver({dataDir}), taskClock=Date.now, embeddingProvider, localVisionProvider, localOcrProvider }) {
+  codeExecutor = configuredCodeExecutor({ dataDir }), webRequestImpl, desktopDriver = configuredDesktopDriver({dataDir}), taskClock=Date.now, embeddingProvider, localVisionProvider, localOcrProvider,
+  // The durable agent's model-pool provider (agent/pool-provider.js). On with the real fetch; off when the caller (a test)
+  // supplies its own fetch, so a test whose fake Ollama is down never reaches real machines. CHANDRA_AGENT_POOL=0 turns it off.
+  agentPool = fetchImpl === fetch && process.env.CHANDRA_AGENT_POOL !== '0' ? createPoolProvider({ runOnPool, promptContext, learnSpeed }) : null }) {
   // The shared store (db.js) must have its base tables before any module writes to it. Only app.js ran this, so a
   // runtime built by anything else — every test — worked only because the real store already had them.
   try { migrateWorkspaces(); } catch (e) { console.error('runtime: base schema migration failed:', e.message); }
@@ -253,7 +258,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   const embeddings=embeddingProvider??createEmbeddingProvider({url:ollamaUrl,fetchImpl});
   const localVision=localVisionProvider??createLocalVisionProvider({url:ollamaUrl,fetchImpl});
   const localOcr=localOcrProvider??createLocalOcrProvider();
-  let agent;
+  let agent, appBuilder;
   const tasks=createTaskScheduler({db,autoStart:false,now:taskClock,onEvent:event=>broadcast('tasks',event),agent:{
     start:input=>agent.startScheduled(input),get:id=>agent.get(id),getByRequestId:id=>agent.getByRequestId(id),
     cancel:id=>agent.cancel(id),isBusy:()=>agent.isBusy()
@@ -313,11 +318,11 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   const withApproval = t => (t.approvalRequired || !labelledApproval(t) ? t : { ...t, approvalRequired: true });
   const normTool = t => grouped(withApproval(t.handler && !t.execute ? { ...t, execute: ({ args }, ctx) => t.handler(args || {}, ctx) } : t));
   const normTools = arr => arr.map(normTool);
-  agent = createAgentService({ db, workspace, ollamaUrl, fetchImpl,
+  agent = createAgentService({ db, workspace, ollamaUrl, fetchImpl, pool: agentPool,
     cloud, codeExecutor, desktopBroker:desktop, extraTools: normTools([...createExtensionTools(artifacts, web),...desktop.tools(),
       ...createTaskTools({scheduler:tasks,db,now:taskClock,onReceipt:(id,receipt)=>agent?.recordTaskReceipt(id,receipt)}),
       ...createSemanticTools({artifacts,store:semanticStore,embedder:embeddings}),...createVisionTools({artifacts,provider:localVision}),...createOcrTools({artifacts,provider:localOcr}),...createFraymusTools(),
-      ...fleetTools, ...mcpImported, ...browserTools, ...vertisoTools, ...youtubeTools, ...commerceTools, ...streamingTools, ...creationTools, ...distributionTools, ...analyticsTools, ...learningLoopTools, ...calendarTools, ...abTestingTools, ...trendRadarTools, ...audienceTools, ...repurposeTools, ...chainTools]),
+      ...fleetTools, ...mcpImported, ...browserTools, ...vertisoTools, ...youtubeTools, ...commerceTools, ...streamingTools, ...creationTools, ...distributionTools, ...analyticsTools, ...learningLoopTools, ...calendarTools, ...abTestingTools, ...trendRadarTools, ...audienceTools, ...repurposeTools, ...chainTools, ...createAppBuilderTools(() => appBuilder)]),
     resolveAttachments: (ids, options) => artifacts.resolve(ids, options),
     onEvent: event => {
       if(agent&&['usage','auxiliary_usage'].includes(event.type)) {
@@ -334,6 +339,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
       }
       broadcast('agent',event);
     } });
+  appBuilder = createAppBuilder({ db, agent, onEvent: event => broadcast('agent', event) });
   const autonomy = createAutonomyEngine({ db, broadcast, agent: { get: id => agent.get(id) }, tasks, memoryBridge, logEvent: (kind, actor, detail) => {
     try { db.prepare('INSERT INTO events (kind, actor, detail, created_at) VALUES (?, ?, ?, ?)').run(kind, actor, detail, Date.now()); } catch (e) { console.error('runtime: event insert failed:', e.message); }
   }});
@@ -645,6 +651,13 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
     try { db.prepare('UPDATE agent_approvals SET decided_by = ?, decided_at = COALESCE(decided_at, ?) WHERE id = ? AND run_id = ?').run(by, Date.now(), req.body.approvalId, req.params.id); } catch (e) { console.error('agent approve: decided_by not recorded:', e.message); }
     res.json(result);
   }));
+  // Milestone app builds (agent/app-builder.js): plan from a spec, ONE approval of the whole build, then milestone runs.
+  const knownBuild = id => { const build = appBuilder.get(id); if (!build) throw Object.assign(new Error('Unknown app build'), { code: 'build_not_found', status: 404 }); return build; };
+  app.get('/api/agent/apps', (_req, res) => res.json({ builds: appBuilder.list() }));
+  app.post('/api/agent/apps', route(async (req, res) => res.status(201).json(await appBuilder.create(req.body))));
+  app.get('/api/agent/apps/:id', route((req, res) => res.json(knownBuild(req.params.id))));
+  app.post('/api/agent/apps/:id/approve', route((req, res) => { knownBuild(req.params.id); res.json(appBuilder.approve(req.params.id, req.body, { decidedBy: req.principal?.userId || 'local' })); }));
+  app.post('/api/agent/apps/:id/cancel', route((req, res) => { knownBuild(req.params.id); res.json(appBuilder.cancel(req.params.id)); }));
   app.post('/api/agent/assets', route(async (req, res) => {
     const controller = new AbortController();
     const abort = () => { if (!res.writableEnded) controller.abort(new Error('Upload disconnected')); };
@@ -716,7 +729,9 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
     autonomy.stop();
     const scheduling=await tasks.close();
     if(!scheduling.cleanupConfirmed)return {safeToCloseDatabase:false,scheduling};
+    const buildsClosing=appBuilder.close();
     const results=await Promise.allSettled([agent.close(),desktop.close(),localOcr.close?.()]);
+    await buildsClosing.catch(()=>{});
     const ocrSettled=results[2].status==='fulfilled'&&results[2].value?.callbacksSettled!==false;
     return {safeToCloseDatabase:results[0].status==='fulfilled'&&results[0].value.callbacksSettled&&results[1].status==='fulfilled'&&ocrSettled,
       scheduling,agent:results[0].status==='fulfilled'?results[0].value:{callbacksSettled:false},desktopCallbacksSettled:results[1].status==='fulfilled',ocrCallbacksSettled:ocrSettled};
