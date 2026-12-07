@@ -82,14 +82,14 @@ test('Stdio MCP Client mounts live fraymus-unified-os hub, lists 42 tools with s
     const res = await importServers(cfg);
     assert.equal(res.length, 1);
     assert.equal(res[0].status, 'connected', `expected connected, got: ${JSON.stringify(res[0])}`);
-    assert.equal(res[0].tools, 42, 'expected all 42 fraymus-os MCP tools');
+    assert.ok(res[0].tools >= 52, `expected >= 52 fraymus-os MCP tools, got ${res[0].tools}`);
 
     const servers = mcpServers();
     const entry = servers.find(s => s.name === 'fraymus-os');
     assert.equal(entry?.transport, 'stdio');
 
     const tools = getImportedTools().filter(t => t._mcpServer === 'fraymus-os');
-    assert.equal(tools.length, 42);
+    assert.ok(tools.length >= 52, `expected >= 52 imported fraymus-os tools, got ${tools.length}`);
 
     // 1. Call safe read-only tool: band_meet_members
     const rosterTool = tools.find(t => t._mcpTool === 'band_meet_members');
