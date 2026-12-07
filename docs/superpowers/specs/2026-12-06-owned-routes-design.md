@@ -66,4 +66,10 @@ model call; "build a 3d map of X" was asked about ten times and each time a mode
 - **Learning:** at boot (backfill from history, once) and after every finished run.
 - **Crystallizer:** a finished run whose task is a computation (numbers in, a number out), answered and confirmed by a
   second agent, is sent to `skill-make` (`skillGoal` → verifier → `crystallize`); the new skill is a route target.
+- **Crystallizer evidence (from Vaughn's fraymus-agency-engine, pasted 2026-12-06):** a skill's tests must fail on a
+  **hollow control** (the same tests against the code with every function body emptied); tests that still pass do
+  not test the code. Each skill records its evidence tier: T1 ran, T2 tests that fail when hollowed, T4 clean rerun
+  from its own files. Only T2 or higher may become a route target.
+- **Replays (from Vaughn's Fraymus-Mender):** a saved run can be checked again without the model. An owned route is
+  exactly such a replay of the decisive call; the decision log keeps the call, its reason and its outcome.
 - **Tools:** `routes.status` (what is owned, what was decided and why); the trial script is operator-side.
