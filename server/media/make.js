@@ -49,6 +49,8 @@ import { renderFlatFilm, checkFilm } from './flat/render.js';
 import { checkLines, sourcesReel, relevantPassages } from './fact-check.js';
 import { RULES as FLAT_RULES, titleFitsSubject, askedSeconds } from './flat/plan.js';
 import { voiceBreaker, withVoiceRetry } from './voice-breaker.js';
+import { getSong, MUSIC_DIR } from './music.js';
+import { renderLyricVideo, lyricSections } from './lyric-video.js';
 import { offlineWikiSource, offlineWikiConfig } from './offline-wiki.js';
 import { kiwixHttpSource, kiwixHttpConfig } from './kiwix-http.js';
 import { CAST as FLAT_CAST } from './flat/kit.js';
@@ -804,7 +806,7 @@ async function runJob(id, opts) {
   try {
     if (!plan.kind) { const k = await decideKind(plan.request); plan = settleKind(plan, k.kind, k.why); setJob(id, { plan: JSON.stringify(plan), kind: plan.kind }); }
     emit({ action: 'creation_started', id, kind: plan.kind, style: plan.style });
-    const output = plan.kind === 'page' ? await makePage(id, plan) : isVector(plan.style) ? await makeFlat(id, plan, opts) : plan.kind === 'still' && plan.style !== 'comic' ? await makeStill(id, plan, opts) : await makeVideo(id, plan, opts);
+    const output = plan.kind === 'page' ? await makePage(id, plan) : plan.style === LYRIC_STYLE ? await makeLyricVideo(id, plan) : isVector(plan.style) ? await makeFlat(id, plan, opts) : plan.kind === 'still' && plan.style !== 'comic' ? await makeStill(id, plan, opts) : await makeVideo(id, plan, opts);
     if (cancelled.has(id)) throw new Error('cancelled');
     const seconds = +((now() - t0) / 1000).toFixed(1);
     // error cleared: a job another process wrongly closed and that then finished must not read "completed" + an error
@@ -821,6 +823,42 @@ async function runJob(id, opts) {
  * Accept a typed request. Returns at once; the work happens in the queue.
  * @returns {{ accepted: boolean, id?, status?, plan, summary, reason?, message? }}
  */
+// ── lyric video of a finished song (lyric-video.js) ─────────────────────────────────────────────────
+const LYRIC_STYLE = 'lyric video';
+
+/** Queue a lyric video of music job `song`; refused with a reason when the song is missing, unfinished or has no words. */
+function queueLyricVideo({ text, song, format, source, agentId }) {
+  const s = getSong(String(song));
+  const plan = { request: text, kind: 'video', style: LYRIC_STYLE, song: String(song), format: format === '9:16' ? '9:16' : '16:9', sizes: ['16:9', '9:16'], decided: { style: { value: LYRIC_STYLE, why: 'a song was given' } }, notes: [] };
+  const no = (reason, message) => ({ accepted: false, reason, message, plan, summary: message });
+  if (!s) return no('no_song', `There is no music job ${clip(song, 60)}. Make the song with music.create first.`);
+  if (s.status !== 'completed' || !s.file) return no('song_not_ready', `Song ${s.id} is ${s.status}${s.error ? ` (${clip(s.error, 160)})` : ''}; a lyric video needs a finished song.`);
+  if (s.plan?.instrumental || !lyricSections(s.plan?.lyrics).length) return no('no_lyrics', `Song ${s.id} is an instrumental: it has no lyrics to show.`);
+  const summary = `a lyric video of "${s.plan?.title || s.id}" (1920×1080 and 1080×1920, words timed ${s.check?.heard?.transcript ? 'on what Whisper heard, estimated' : 'evenly over the music, estimated'})`;
+  const id = `make-${randomUUID().slice(0, 10)}`;
+  db.prepare(`INSERT INTO creation_jobs (id, request, kind, style, status, stage, plan, source, agent_id, created_at) VALUES (?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?)`)
+    .run(id, text, 'video', LYRIC_STYLE, JSON.stringify(plan), source, agentId, now());
+  tail = tail.then(() => withOrigin({ via: id }, () => runJob(id, {}))).catch(e => console.error('[creation] queue:', e.message));
+  return { accepted: true, id, status: 'queued', plan, summary };
+}
+
+async function makeLyricVideo(id, plan) {
+  const s = getSong(plan.song);
+  if (!s?.file) throw new Error(`the song ${plan.song} is gone`);
+  setJob(id, { stage: 'timing the words and rendering both sizes', progress: 0.1 });
+  const segments = Array.isArray(s.check?.heard?.transcript) ? s.check.heard.transcript : null;
+  const dir = join(CREATIONS_DIR, id); mkdirSync(dir, { recursive: true });
+  const v = await renderLyricVideo({ audio: join(MUSIC_DIR, s.file), lyrics: s.plan.lyrics, segments, outDir: dir, base: 'lyric', title: s.plan.title || '', sizes: plan.sizes });
+  const names = {};
+  for (const [key, f] of Object.entries(v.files)) {
+    const name = mediaName('mp4'); copyFileSync(join(dir, f.file), join(VIDEO_DIR, name)); names[key] = name;
+    noteMedia(name, 'create', [plan.request, { style: LYRIC_STYLE, format: key, seconds: f.seconds, song: s.id, title: s.plan.title, timing: v.timing, job: id, renderer: 'chandra lyric video (ffmpeg + ASS)' }], { source: 'creation' });
+  }
+  writeFileSync(join(dir, 'lineage.json'), JSON.stringify({ id, song: s.id, songFile: s.file, render: v, files: names }, null, 2), 'utf8');
+  const main = names[plan.format] || names['16:9'];
+  return { kind: 'video', file: main, url: `/api/hermes/artifacts/media?kind=video&id=${main}`, files: names, title: s.plan.title, seconds: v.seconds, timing: v.timing, note: v.note, lines: v.lines.length };
+}
+
 /**
  * A look studio.create does not draw but another tool makes: the tool to call instead, in words an agent can act on.
  * null when nothing else makes it (then the refusal is the answer).
@@ -832,18 +870,20 @@ export function betterToolFor(style, request = '') {
     return 'call looks.avatar for a 3-D character or object (a model you can turn), or world.create for a walkable 3-D place';
   }
   if (s === 'song') return 'call music.create with the request — it writes and sings a song on the local music model';
-  if (s === 'music video') return 'call music.create for the song first, then make the film from it';
+  if (s === 'music video') return 'make the song with music.create first (with lyrics), then call studio.create again with the same request and `song` set to the music job id — it makes a lyric video of that song';
   if (s === 'photoreal') return 'call looks.short_film (a realistic film from storyboard stills) or looks.generate (one realistic picture)';
   if (s === 'anime') return 'call looks.generate with the request — it paints anime pictures with the anime recipes; looks.short_film makes a film from such stills';
   if (s === 'talking avatar') return 'call looks.avatar for the character, then looks.motion to bring it to life';
   return null;
 }
 
-export async function createFromRequest({ request, kind, style, seconds, format, palette, voice, backdrops, image, scenes, cast, title, episode = null, facts = null, series = null, citations = true, source = 'api', agentId = null, lengthAsked = null } = {}) {
+export async function createFromRequest({ request, kind, style, seconds, format, palette, voice, backdrops, image, scenes, cast, title, episode = null, facts = null, series = null, citations = true, source = 'api', agentId = null, lengthAsked = null, song = null } = {}) {
   const text = clip(request, 1500).replace(/\s+/g, ' ').trim();
   if (text.length < 3) throw Object.assign(new Error('request is required: say what to make'), { status: 400 });
   const S = requireSeries(series);   // a series id that does not exist is refused here, with the ones that do
   let plan = planCreation(text, { kind: image ? 'still' : kind, style, seconds, format, palette, voice, backdrops });
+  // a lyric / music video of a song that exists: the lyric-video maker (lyric-video.js), no studio or card needed
+  if (song && (plan.blocked?.style === 'music video' || String(style || '').toLowerCase().replace(/[\s-]/g, '') === 'lyricvideo')) return queueLyricVideo({ text, song, format, source, agentId });
   if (S) plan = { ...plan, series: S.id };
   // a length worked out by an internal loop (a reel sized to its lessons, an act's share of an episode) is a guide, not a promise
   { const la = typeof lengthAsked === 'boolean' ? lengthAsked : ['dream-reel', 'episode'].includes(source) ? false : null; if (la != null) plan = { ...plan, lengthAsked: la }; }
@@ -925,11 +965,12 @@ export function createMakeTools() {
         seconds: { type: 'integer', description: 'optional video length in seconds (8-180)' },
         image: { type: 'string', description: 'optional: file name of a picture already in data/media to turn into pixel art instead of generating one' },
         series: { type: 'string', description: 'optional: a series bible id (series.list) — its look is painted into the backdrops and the finished film is colour-graded to it' },
+        song: { type: 'string', description: 'optional: a finished music job id (music.create) — with a lyric or music video request, makes a lyric video of that song (16:9 and 9:16)' },
       } },
       execute: async ({ args = {} } = {}, ctx = {}) => {
         try {
           // a film a person asked for (home screen, chat) is theirs: not counted against the agents' own daily cap
-          const r = await createFromRequest({ request: args.request, kind: args.kind, style: args.style, seconds: args.seconds, image: args.image, series: args.series, source: requesterOf() === 'person' ? 'person' : 'agent', agentId: ctx?.agent?.id || ctx?.agentId || null });
+          const r = await createFromRequest({ request: args.request, kind: args.kind, style: args.style, seconds: args.seconds, image: args.image, series: args.series, song: args.song, source: requesterOf() === 'person' ? 'person' : 'agent', agentId: ctx?.agent?.id || ctx?.agentId || null });
           // A look this tool does not draw, but another tool makes: return a correctable error, NOT an owned reply, so the
           // agent can call the right tool. Measured 2026-12-06: a pasted paper about "an interactive 3D open world" made the
           // agent call studio.create, whose owned refusal ("3D is not wired") ended the run — world.create builds exactly that.
@@ -986,7 +1027,7 @@ export function installMakeRoutes(app) {
   app.post('/api/studio/create', route(async (req, res) => {
     const b = req.body || {};
     try {
-      const r = await createFromRequest({ request: b.request, kind: b.kind, style: b.style, seconds: b.seconds, format: b.format, palette: b.palette, voice: b.voice, backdrops: b.backdrops, image: b.image, scenes: b.scenes, cast: b.cast, title: b.title, series: b.series, citations: b.citations, facts: b.facts, source: 'api' });
+      const r = await createFromRequest({ request: b.request, kind: b.kind, style: b.style, seconds: b.seconds, format: b.format, palette: b.palette, voice: b.voice, backdrops: b.backdrops, image: b.image, scenes: b.scenes, cast: b.cast, title: b.title, series: b.series, citations: b.citations, facts: b.facts, song: b.song, source: 'api' });
       res.status(r.accepted ? 202 : r.reason === 'queue_full' ? 429 : 422).json(r);
     } catch (e) { if (e.status === 400 || e.status === 404) return res.status(e.status).json({ error: e.message }); throw e; }
   }));

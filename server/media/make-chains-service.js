@@ -4,12 +4,14 @@
  *   write   → the model pool (chatOllama), the text becomes the running summary
  *   paint / restyle / move / motion / avatar → Looks jobs (looks/index.js), waited on until done
  *   make    → Make (make.js createFromRequest), waited on until the job row completes
+ *   cutdown → cutdown.js: 15 s / 30 s musical edits of the song the music step made
  *   voice   → the narrator's voice path: VoiceStudio `vaughn-one`, the TTS cascade if it is down
  *
  * Every file a step makes is already on the shelf with its provenance; the chain only records which file each step
  * was handed and which it made. Fleet tools make_chain.* and routes under /api/make-chains.
  */
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
+import { existsSync } from 'node:fs';
 import { db } from '../db.js';
 import { mayRecoverAtBoot } from '../config.js';
 import { publish } from '../fleet/bus.js';
@@ -21,7 +23,8 @@ import { createFromRequest, getCreation } from './make.js';
 import { voiceLine } from '../intelligence/narrator.js';
 import { startWorld, getWorld } from './world-builder.js';
 import { startGame, getGame } from './game-builder.js';
-import { startMusic, getSong } from './music.js';
+import { startMusic, getSong, MUSIC_DIR } from './music.js';
+import { makeCutdowns } from './cutdown.js';
 
 const clip = (s, n) => String(s ?? '').slice(0, n);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -161,6 +164,18 @@ export const ADAPTERS = {
     if (song.status !== 'completed') throw new Error(`music: ${song.error || song.status}`);
     return { file: fileFrom(song.file, 'audio'), detail: { title: song.plan?.title, seconds: song.check?.mastered?.seconds, bpm: song.plan?.bpm, key: song.plan?.keyscale, instrumental: song.plan?.instrumental } };
   },
+  async cutdown(step, r, ctx, report) {
+    const name = basename(String(ctx.previousFile?.file || ''));
+    const path = join(MUSIC_DIR, name);
+    if (!name || !existsSync(path)) throw new Error('cutdown works on a song made by a music step (data/music); the newest file is not one');
+    const song = db.prepare(`SELECT plan FROM music_jobs WHERE file = ?`).get(name);
+    let bpm = null; try { bpm = JSON.parse(song?.plan || 'null')?.bpm || null; } catch (_) { /* measured instead */ }
+    const lengths = [15, 30].includes(Number(step.seconds)) ? [Number(step.seconds)] : [15, 30];
+    report(`cutdown: ${lengths.join(' s and ')} s`);
+    const r2 = await makeCutdowns(path, MUSIC_DIR, { lengths, bpm, sfx: step.sfx !== false, base: name.replace(/\.[^.]+$/, '') });
+    if (!r2.ok) throw new Error(`cutdown: ${r2.cuts.flatMap(c => c.problems).join('; ')}`);
+    return { file: fileFrom(r2.cuts[0].files.aac, 'audio'), detail: { cuts: r2.cuts.map(c => ({ seconds: c.seconds, files: c.files, lengths: c.lengths, start: c.edit.start, joins: c.edit.joins, loudness: { integrated: c.loudness.aac.integrated, truePeak: c.loudness.aac.truePeak }, bpm: c.grid.bpm })) } };
+  },
   async voice(step, r) {
     const text = spokenText(r.text);
     if (text.length < 2) throw new Error('nothing to say');
@@ -194,6 +209,7 @@ export function createMakeChainTools() {
     context: { type: 'string', description: 'layers: what the scene is, to guide the repainted background' },
     seconds: { type: 'integer' },
     instrumental: { type: 'boolean', description: 'music: no voice even if the prompt mentions a song' },
+    sfx: { type: 'boolean', description: 'cutdown: riser and impact at the edit (default true)' },
   }, required: ['kind'] };
   return [
     { name: 'make_chain.list', group: 'studio', risk: 'safe',

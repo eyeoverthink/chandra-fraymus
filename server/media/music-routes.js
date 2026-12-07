@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { generateMusicPrompt, generateMusic, runMusicPipeline, emotionToMusicParams } from './music-engine.js';
+import { generateMusicPrompt, generateMusic, runMusicPipeline, emotionToMusicParams, cloudMusicOptIn } from './music-engine.js';
 
 const router = Router();
 
@@ -39,11 +39,10 @@ router.get('/api/media/music/status', (_req, res) => {
   res.json({
     engines: {
       ace_step_local: true,
-      fal_minimax: !!process.env.FAL_API_KEY,
-      suno: !!process.env.SUNO_API_KEY,
+      fal_minimax: cloudMusicOptIn(),   // opt-in only; the dead Suno call was removed (2026-12-07)
     },
     available: true,
-    note: 'Music is composed on our own card (ACE-Step 1.5 on a worker; POST /api/music). Paid services are used only if set and the local path fails.',
+    note: 'Music is composed on our own card (ACE-Step 1.5 on a worker; POST /api/music). No cloud service is called unless the operator opts in (CHANDRA_MUSIC_CLOUD=fal with FAL_API_KEY) and the local path fails.',
   });
 });
 
