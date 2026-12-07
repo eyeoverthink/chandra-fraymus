@@ -206,23 +206,31 @@ function securityHeaderFindings(h) {
   return f;
 }
 
-function scrollPageHtml({ title, tagline, sections, cta, accent }) {
+export function scrollPageHtml({ title, tagline, sections, cta, accent }) {
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const a = /^#[0-9a-f]{3,8}$/i.test(accent || '') ? accent : '#22d3ee';
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>
+  // A CTA pointing at a fragment ("#book") used to be a dead link: nothing carried that id. The footer that holds the
+  // CTA now carries it. A CTA with no href points at the top of the page instead of "#".
+  const frag = /^#([A-Za-z][\w-]{0,60})$/.exec(cta?.href || '');
+  const ctaAnchor = frag ? frag[1] : '';
+  const ctaHref = cta?.href || '#top';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>${tagline ? `<meta name="description" content="${esc(tagline)}">` : ''}<script>document.documentElement.classList.add('js')</script><style>
 :root{--a:${a};--bg:#07080c;--fg:#e8ecf3;--dim:#8b93a7}*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:hidden}
 .bar{position:fixed;inset:0 0 auto 0;height:3px;background:var(--a);transform-origin:0 50%;transform:scaleX(0);z-index:9}
 header{min-height:100vh;display:grid;place-items:center;text-align:center;padding:24px;position:relative}
 header h1{font-size:clamp(2.4rem,8vw,6rem);line-height:1.02;margin:0;letter-spacing:-.03em;text-wrap:balance}header p{color:var(--dim);font-size:clamp(1rem,2.4vw,1.4rem);max-width:60ch;margin:18px auto 0}
 .orb{position:absolute;width:60vmin;height:60vmin;border-radius:50%;background:radial-gradient(circle at 30% 30%,var(--a),transparent 62%);opacity:.22;filter:blur(30px);will-change:transform}
-section{min-height:86vh;display:grid;align-items:center;padding:8vh max(16px,6vw)}section .in{max-width:72ch;opacity:0;transform:translateY(48px) scale(.98);transition:opacity .9s ease,transform .9s cubic-bezier(.2,.7,.2,1)}
-section:nth-of-type(even) .in{margin-left:auto}section.on .in{opacity:1;transform:none}section h2{font-size:clamp(1.6rem,4.4vw,3.2rem);line-height:1.1;margin:0 0 14px;text-wrap:balance}section h2 span{color:var(--a)}section p{color:var(--dim);font-size:1.1rem;margin:0}
+section{min-height:86vh;display:grid;align-items:center;padding:8vh max(16px,6vw)}section .in{max-width:72ch}.js section .in{opacity:0;transform:translateY(48px) scale(.98);transition:opacity .9s ease,transform .9s cubic-bezier(.2,.7,.2,1)}
+section:nth-of-type(even) .in{margin-left:auto}.js section.on .in{opacity:1;transform:none}section h2{font-size:clamp(1.6rem,4.4vw,3.2rem);line-height:1.1;margin:0 0 14px;text-wrap:balance}section h2 span{color:var(--a)}section p{color:var(--dim);font-size:1.1rem;margin:0}
 .num{font:600 .8rem/1 ui-monospace,monospace;color:var(--a);letter-spacing:.2em;margin-bottom:14px}
 footer{padding:14vh 24px;text-align:center}footer a{display:inline-block;padding:14px 26px;border-radius:999px;background:var(--a);color:#05060a;font-weight:700;text-decoration:none}
-@media (prefers-reduced-motion:reduce){section .in{opacity:1;transform:none;transition:none}.orb{display:none}}
-</style></head><body><div class="bar" id="bar"></div><header><div class="orb" id="orb"></div><div><h1>${esc(title)}</h1><p>${esc(tagline)}</p></div></header>
+@media (prefers-reduced-motion:reduce){.js section .in{opacity:1;transform:none;transition:none}.orb{display:none}}
+.skip{position:absolute;left:12px;top:-60px;background:var(--a);color:#05060a;padding:10px 14px;z-index:10}.skip:focus{top:12px}:focus-visible{outline:3px solid var(--a);outline-offset:3px}
+</style></head><body><a class="skip" href="#main">Skip to content</a><div class="bar" id="bar" aria-hidden="true"></div><header id="top"><div class="orb" id="orb" aria-hidden="true"></div><div><h1>${esc(title)}</h1><p>${esc(tagline)}</p></div></header>
+<main id="main" tabindex="-1">
 ${sections.map((s, i) => `<section><div class="in"><div class="num">${String(i + 1).padStart(2, '0')} / ${String(sections.length).padStart(2, '0')}</div><h2>${esc(s.heading)}</h2><p>${esc(s.body)}</p></div></section>`).join('\n')}
-<footer>${cta?.label ? `<a href="${esc(cta.href || '#')}">${esc(cta.label)}</a>` : ''}</footer>
+</main>
+<footer${ctaAnchor ? ` id="${esc(ctaAnchor)}"` : ''}>${cta?.label ? `<a href="${esc(ctaHref)}">${esc(cta.label)}</a>` : ''}</footer>
 <script>const io=new IntersectionObserver(es=>es.forEach(e=>e.isIntersecting&&e.target.classList.add('on')),{threshold:.25});document.querySelectorAll('section').forEach(s=>io.observe(s));const bar=document.getElementById('bar'),orb=document.getElementById('orb');let t=false;addEventListener('scroll',()=>{if(t)return;t=true;requestAnimationFrame(()=>{const m=document.documentElement.scrollHeight-innerHeight,p=m>0?scrollY/m:0;bar.style.transform='scaleX('+p+')';if(orb)orb.style.transform='translate3d('+(p*18)+'vw,'+(scrollY*.35)+'px,0) scale('+(1+p)+')';t=false})},{passive:true});</script></body></html>`;
 }
 
@@ -352,6 +360,23 @@ export function createHermesTools() {
     { name: 'hermes.scrollpage', description: 'Build a scroll-driven landing page (full-height hero, sections that reveal as you scroll, progress bar, parallax glow, call-to-action) from a title, tagline and a list of sections, and publish it locally at /sites/<slug>/. One self-contained HTML file, no libraries, respects reduced-motion.',
       parameters: obj({ slug: S('site name'), title: S('headline'), tagline: S('one sentence under the headline'), sections: { type: 'array', maxItems: 12, items: { type: 'object', properties: { heading: { type: 'string' }, body: { type: 'string' } } }, description: 'sections: [{heading, body}]' }, cta_label: S('button text'), cta_href: S('button link'), accent: S('accent colour as hex, e.g. #22d3ee') }, ['slug', 'title', 'sections']),
       run: async a => { const sections = (Array.isArray(a.sections) ? a.sections : []).filter(s => s && s.heading).slice(0, 12); if (!sections.length) return { error: 'sections must be a non-empty array of {heading, body}' }; const html = scrollPageHtml({ title: clip(a.title, 120), tagline: clip(a.tagline, 240), sections: sections.map(s => ({ heading: clip(s.heading, 120), body: clip(s.body, 600) })), cta: { label: clip(a.cta_label, 40), href: clip(a.cta_href, 300) }, accent: a.accent }); return { ...writeSite(a.slug, [{ path: 'index.html', content: html }]), sections: sections.length }; } },
+    { name: 'hermes.site_build', description: 'Build a complete multi-page, multi-language static website (hotel, restaurant, venue) from a typed site spec: hero, rooms/cards, gallery, amenities, testimonials, location, FAQ and a booking form that hands off to a booking-engine URL. Emits semantic HTML, meta/Open Graph/canonical/hreflang, JSON-LD, sitemap.xml, robots.txt, a 404 page and responsive images, enforces WCAG AA contrast and alt text, and publishes locally at /sites/<slug>/. With gate=true it also runs axe-core and mobile Lighthouse (each category must reach 95). Without a spec it builds a starter site from brand_name and city with placeholder photos. No model is needed; use_model lets the local model rewrite the copy only.',
+      parameters: obj({ slug: S('site name'), spec: { type: 'object', description: 'site spec: { brand, locales, baseUrl, palette, contact, booking: { engineUrl }, pages: [{ id, title, description, sections: [{ type, ... }] }] }' }, spec_path: S('absolute path of a spec JSON file (images resolve relative to it); use this OR spec'), brand_name: S('starter site only: the brand name'), city: S('starter site only: the city'), tagline: S('starter site only: one sentence'), booking_url: S('starter site only: booking-engine URL the form sends dates to'), gate: { type: 'boolean', description: 'run the axe + Lighthouse gate (slow: about 15 s per page)' }, use_model: { type: 'boolean', description: 'let the local model rewrite the copy strings (structure never changes)' } }, ['slug']),
+      run: async a => {
+        const sb = await import('../media/site-builder.js');
+        const slug = slugify(a.slug); if (!slug) return { error: 'slug is required' };
+        let spec = a.spec, baseDir = REPO_ROOT;
+        if (!spec && a.spec_path) { const file = underRoots(a.spec_path); try { spec = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { return { error: `cannot read spec: ${clip(e.message, 120)}` }; } baseDir = dirname(file); }
+        if (!spec) { if (!a.brand_name) return { error: 'give spec, spec_path or brand_name' }; const imageDir = join(DATA_DIR, 'site-sources', slug); spec = await sb.defaultHotelSpec({ name: clip(a.brand_name, 80), city: clip(a.city, 80), tagline: a.tagline ? clip(a.tagline, 200) : undefined, bookingUrl: a.booking_url || undefined, imageDir }); baseDir = imageDir; }
+        let copy = { used: false, changed: 0 };
+        if (a.use_model) { const r = await sb.writeCopy(spec, msgs => chatOllama(msgs, { priority: 'goal', label: 'hermes:site_build', temperature: 0.5, maxTokens: 3000, format: 'json' })); spec = r.spec; copy = { used: r.used, changed: r.changed }; }
+        const outDir = join(SITES_DIR, slug);
+        try {
+          const build = await sb.buildSite(spec, { outDir, baseDir, allowPath: a.spec || a.spec_path ? underRoots : undefined });   // caller-named images must sit under the allowed roots
+          const gate = a.gate ? await sb.runQualityGate(outDir) : null;
+          return { slug, url: `http://127.0.0.1:${SERVER_PORT}/sites/${slug}/`, dir: outDir, pages: build.pages.length, locales: build.locales, images: build.images, contrastAdjustments: build.contrast.adjustments, notes: build.notes, copy, gate: gate ? { ok: gate.ok, lighthouseMin: gate.lighthouse?.min, axe: gate.axe && { violations: gate.axe.violations, serious: gate.axe.serious, critical: gate.axe.critical }, failures: gate.failures } : 'not run (pass gate: true)', note: 'Served locally only. Nothing was published to the internet.' };
+        } catch (e) { return { error: clip(e.message, 1500), problems: e.problems }; }
+      } },
     { name: 'hermes.morning_brief', description: 'One-page status of the whole organism from live data: goals executed and their quality, agent run errors, capability g-score, open self-audit findings, what is waiting on Vaughn (approvals, code branches), active skills, and what was seen in the world. Facts only, no model call.',
       parameters: obj({}), run: async () => morningBrief() },
     { name: 'spore.read', description: 'Open a FRAYMUS lazarus-spore-v1 container (*.spore.wasm): verify it is intact (SHA-256 of the payload against the embedded baseline), and return its topic, agent, generation, winning lane, consciousness-proof summary and the fork titles. Read-only; the WASM is parsed, never executed.',

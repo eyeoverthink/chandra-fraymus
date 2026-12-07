@@ -36,7 +36,9 @@
     "yauzl": "3.4.0"
   },
   "devDependencies": {
-    "concurrently": "^9.2.1"
+    "axe-core": "4.14.1",
+    "concurrently": "^9.2.1",
+    "lighthouse": "12.8.2"
   },
   "allowScripts": {
     "better-sqlite3@12.11.1": true
