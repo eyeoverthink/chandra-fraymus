@@ -69,3 +69,10 @@ test('a frame learns the shape of its slot: "what is {x}" for sums does not take
   assert.equal(slotShape(['downtown', 'pike place market in']).words.length, 0);
   assert.ok(fitsShape(null, 'anything'));
 });
+
+test('one stray example does not erase a shape learned from many', async () => {
+  const { slotShape } = await import('../server/fleet/owned-routes.js');
+  const shape = slotShape(['17 times 23', '46 times 12', '389 times 47', '1234 times 5678', '96 times 31', 'the capital of Australia']);
+  assert.deepEqual(shape, { words: ['times'], numbers: 2 });
+  assert.deepEqual(slotShape(['a times 2', 'the capital']), { words: [], numbers: null }, 'two slots: only what both share');
+});

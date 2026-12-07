@@ -10,6 +10,7 @@
 
 export const MAX_SLOT_TOKENS = 12;   // a slot binds a value (a place, an address), not a whole request
 export const MIN_LITERAL_TOKENS = 2; // a frame must say something of its own besides the slot
+export const SHAPE_SHARE = 0.75;     // a slot feature is part of the shape when this share of the examples have it
 
 /** Words with their character spans; lowercase for matching, original text kept for arguments. */
 export function tokens(text) {
@@ -78,11 +79,17 @@ export function slotShape(slots) {
   if (list.length < 2) return null;
   const parts = list.map(s => tokens(s).map(t => t.w));
   const isNum = (w) => /^\d+(?:[.,]\d+)*$/.test(w);
-  let words = new Set(parts[0].filter(w => !isNum(w)));
-  for (const p of parts.slice(1)) words = new Set([...words].filter(w => p.includes(w)));
-  const counts = parts.map(p => p.filter(isNum).length);
-  const numbers = counts.every(c => c === counts[0]) && counts[0] > 0 ? counts[0] : null;
-  return { words: [...words], numbers };
+  // a word or a number count belongs to the shape when at least SHAPE_SHARE of the slots have it (all of them with two
+  // or three slots): one stray example — "the capital of Australia" under the sums — must not erase the gate
+  const need = Math.max(2, Math.ceil(list.length * SHAPE_SHARE));
+  const tally = new Map();
+  for (const p of parts) for (const w of new Set(p.filter(w => !isNum(w)))) tally.set(w, (tally.get(w) || 0) + 1);
+  const words = [...tally].filter(([, c]) => c >= need).map(([w]) => w);
+  const counts = new Map();
+  for (const p of parts) { const c = p.filter(isNum).length; counts.set(c, (counts.get(c) || 0) + 1); }
+  const [top, topN] = [...counts].sort((a, b) => b[1] - a[1])[0];
+  const numbers = top > 0 && topN >= need ? top : null;
+  return { words, numbers };
 }
 
 export function fitsShape(shape, slot) {
