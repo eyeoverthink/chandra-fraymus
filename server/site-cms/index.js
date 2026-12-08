@@ -111,7 +111,7 @@ export async function createClinicSite(slug, { name, city, region, requestUrl, b
 }
 
 /** A site from a short brief (server/media/site-spec.js): starter per vertical, the model fills copy when one answers. */
-export async function createSiteFromBrief(slug, brief, { by = 'brief', chat = null, useModel = false, strictTranslations = false } = {}) {
+export async function createSiteFromBrief(slug, brief, { by = 'brief', chat = null, useModel = 'auto', strictTranslations = false } = {}) {
   slug = slugOf(slug);
   if (!slug) throw err('slug is required');
   const { briefToSpec } = await import('../media/site-spec.js');
@@ -676,7 +676,7 @@ export function installSiteCmsRoutes(app) {
     const { slug, spec, starter, brief, name, city, region, requestUrl, baseUrl } = req.body || {};
     if (!slugOf(slug)) return res.status(400).json({ error: 'slug is required' });
     if (starter === 'clinic') return res.status(201).json(await createClinicSite(slug, { name, city, region, requestUrl, baseUrl }));
-    if (brief) return res.status(201).json(await createSiteFromBrief(slug, brief, { by: who(req), useModel: req.body?.useModel === true }));
+    if (brief) return res.status(201).json(await createSiteFromBrief(slug, brief, { by: who(req), useModel: req.body?.useModel === false ? false : req.body?.useModel === true ? true : 'auto' }));
     if (!spec) return res.status(400).json({ error: 'send { slug, spec }, { slug, brief } or { slug, starter: "clinic", name, city }' });
     res.status(201).json(importSite(slug, spec, { by: who(req) }));   // images must be under data/site-cms/<slug>/media
   }));

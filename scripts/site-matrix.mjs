@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Site brief matrix: 22 short, varied briefs (5 verticals × 4, plus the round-5 alpine group and Houston clinics: different locales, cities in different countries,
+// Site brief matrix: 29 short, varied briefs (5 verticals × 4, the round-5 alpine group and Houston clinics, the six round-6 audit briefs and a
+// 40-character brand; briefs live in site-matrix-briefs.mjs: different locales, cities in different countries,
 // missing optional facts, brand names with accents and punctuation) → briefToSpec → buildSite → runQualityGate,
 // offline (no model), in a scratch data folder. Reports the first-try pass rate, the gate minimums and every failure
 // message. A brief passes when the spec, the preview build and the gate all pass; placeholder facts and untranslated
@@ -8,7 +9,9 @@
 //   node scripts/site-matrix.mjs --out <folder> [--only <name,…>] [--lh-all]
 //
 // Lighthouse runs on each site's home page (--lh-all: every page); axe, the no-JS check and the header/footer layout
-// check (1440/1024/390) run on every page.
+// check (1440/1024/390, including "desktop navigation on screen" at 1440/1024) run on every page. Round-6 briefs also run
+// the R6 regression checks in CHECKS below (art setting, copy, room type, distance sort in a browser, RTL and lang).
+// No model is used (CHANDRA_SITE_MODEL=off) unless --model is given.
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -16,42 +19,65 @@ const arg = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? proces
 const OUT = resolve(arg('--out', 'site-matrix-out'));
 const ONLY = arg('--only', '') ? new Set(arg('--only').split(',')) : null;
 const LH_ALL = process.argv.includes('--lh-all');
+if (!process.argv.includes('--model')) process.env.CHANDRA_SITE_MODEL = 'off';
 mkdirSync(OUT, { recursive: true });
 const DATA = join(OUT, 'data'); rmSync(DATA, { recursive: true, force: true }); mkdirSync(DATA, { recursive: true });
 process.env.CHANDRA_DATA_DIR = DATA; process.env.CHANDRA_NO_LOOPS = '1';
 const { briefToSpec } = await import('../server/media/site-spec.js');
-const { buildSite, runQualityGate } = await import('../server/media/site-builder.js');
+const { buildSite, runQualityGate, serveStatic } = await import('../server/media/site-builder.js');
+const { artSvg } = await import('../server/media/site-art.js');
+const { readFileSync, existsSync } = await import('node:fs');
 
-const addr = (street, city, postalCode, country, region) => ({ street, city, postalCode, country, ...(region ? { region } : {}) });
-export const BRIEFS = {
-  // hospitality
-  'aurelia-group': { vertical: 'hotel', brand: { name: 'Aurelia Hotels', tagline: 'Three houses on the Mediterranean, kept like homes.' }, locales: ['en', 'fr', 'es'], currency: 'EUR', bookingUrl: 'https://book.aurelia.example/availability', contact: { phone: '+33 4 93 00 00 00', email: 'stay@aurelia.example', address: addr('12 Promenade du Soleil', 'Nice', '06000', 'FR') }, properties: [{ id: 'nice', name: 'Aurelia Nice', city: 'Nice', country: 'FR' }, { id: 'amalfi', name: 'Aurelia Amalfi', city: 'Amalfi', country: 'IT' }, { id: 'deia', name: 'Aurelia Deià', city: 'Deià', country: 'ES' }] },
-  'ecrins-chamonix': { vertical: 'hospitality', brand: { name: 'Hôtel Les Écrins & Spa' }, locales: ['fr', 'en'], bookingUrl: 'https://resa.ecrins.example/', contact: { email: 'bonjour@ecrins.example', address: addr('7 rue du Lac', 'Chamonix-Mont-Blanc', '74400', 'FR') } },
-  'ryokan-kyoto': { vertical: 'hotel', brand: { name: 'Ryokan Ōkami — 大神' }, locales: ['en', 'ja'], currency: 'JPY', bookingUrl: 'https://book.okami.example/', contact: { phone: '+81 75 000 0000', address: addr('12 Gionmachi', 'Kyoto', '605-0073', 'JP') } },
-  // round 5: an alpine group (the art must show mountains, not the sea) and a Houston clinic group (one urban, one suburban)
-  'valsorda-alpine': { vertical: 'hotel', brand: { name: 'Valsorda Alpine Houses', tagline: 'Three mountain houses, one quiet standard.' }, locales: ['en', 'it', 'de'], currency: 'CHF', bookingUrl: 'https://book.valsorda.example/', contact: { phone: '+41 27 000 00 00', email: 'stay@valsorda.example', address: addr('Bahnhofstrasse 4', 'Zermatt', '3920', 'CH') }, properties: [{ id: 'zermatt', name: 'Valsorda Zermatt', city: 'Zermatt', country: 'CH' }, { id: 'cortina', name: 'Valsorda Cortina', city: "Cortina d'Ampezzo", country: 'IT' }, { id: 'lech', name: 'Valsorda Lech', city: 'Lech am Arlberg', country: 'AT' }], rooms: [{ type: 'alpine', price: { from: 420 }, sleeps: 2, sizeM2: 32 }] },
-  'bayou-family-houston': { vertical: 'healthcare', brand: { name: 'Bayou Family Clinics' }, locales: ['en', 'es', 'vi'], requestUrl: 'https://intake.bayou.example/request', contact: { phone: '+1 713 555 0123', address: addr('1200 Travis St', 'Houston', '77002', 'US', 'TX') }, clinics: [{ id: 'midtown', name: 'Midtown', street: '1200 Travis St', city: 'Houston', region: 'TX', postalCode: '77002', services: ['family', 'lab'] }, { id: 'alief', name: 'Alief', street: '11000 Bellaire Blvd', city: 'Houston', region: 'TX', postalCode: '77072', services: ['pediatrics'], hours: 'saturday' }, { id: 'pasadena', name: 'Pasadena', street: '300 Southmore Ave', city: 'Pasadena', region: 'TX', postalCode: '77502' }], providers: [{ name: 'Dr. Minh Tran', credentials: 'MD', specialty: 'family', languages: ['en', 'vi'], clinic: 'alief' }, { name: 'Rosa Delgado', credentials: 'PA-C', languages: ['en', 'es'], clinic: 'midtown' }], nearby: true },
-  'casa-doro': { vertical: 'hotel', brand: { name: "Casa d'Oro" }, locales: ['it', 'en'], bookingUrl: 'https://prenota.casadoro.example/', contact: { address: addr("Via de' Tornabuoni 3", 'Firenze', '50123', 'IT', 'FI') }, rooms: [{ type: 'classic', price: { from: 180 }, sleeps: 2, sizeM2: 20 }, { type: 'city', price: { from: 320 } }] },
-  // clinic
-  'meridian-portland': { vertical: 'healthcare', brand: { name: 'Meridian Health' }, locales: ['en', 'es'], requestUrl: 'https://intake.meridian.example/request', contact: { phone: '+1 503 555 0140', address: addr('400 SW Main St', 'Portland', '97204', 'US', 'OR') }, clinics: [{ id: 'downtown', name: 'Downtown', street: '400 SW Main St', city: 'Portland', region: 'OR', postalCode: '97204', services: ['family', 'lab'] }, { id: 'gresham', name: 'Gresham', street: '25 NE Division St', city: 'Gresham', region: 'OR', postalCode: '97030', services: ['pediatrics'] }, { id: 'beaverton', name: 'Beaverton', street: '9 SW Canyon Rd', city: 'Beaverton', region: 'OR', postalCode: '97005' }], providers: [{ name: 'Dr. Ana Ruiz', credentials: 'MD', specialty: 'family', languages: ['en', 'es'], clinic: 'downtown' }, { name: 'Lee Park', credentials: 'FNP', languages: ['en', 'ko'], clinic: 'beaverton' }] },
-  'sun-valley-phoenix': { vertical: 'clinic', brand: { name: 'Sun Valley Care' }, locales: ['en', 'es'], requestUrl: 'https://intake.sunvalley.example/r', contact: { phone: '+1 602 555 0100', address: addr('1 Main St', 'Phoenix', '85004', 'US', 'AZ') }, clinics: [{ id: 'central', name: 'Central', street: '1 Main St', city: 'Phoenix', region: 'AZ', postalCode: '85004', services: ['family'], hours: 'extended' }, { id: 'east', name: 'East', street: '9 E Rd', city: 'Mesa', region: 'AZ', postalCode: '85201', services: ['pediatrics'], hours: 'saturday' }] },
-  'sao-jose-lisboa': { vertical: 'clinic', brand: { name: 'Clínica São José' }, locales: ['pt', 'en'], emergencyNumber: '112', requestUrl: 'https://marcacoes.saojose.example/pedido', contact: { phone: '+351 21 000 0000', address: addr('Rua Augusta 100', 'Lisboa', '1100-053', 'PT') }, clinics: [{ id: 'baixa', name: 'Baixa', street: 'Rua Augusta 100', city: 'Lisboa', postalCode: '1100-053', country: 'PT' }] },
-  'aerztehaus-berlin': { vertical: 'clinic', brand: { name: 'Ärztehaus Müller-Lüdenscheidt' }, locales: ['de', 'en'], emergencyNumber: '112', requestUrl: 'https://termine.mueller.example/anfrage', contact: { address: addr('Torstraße 12', 'Berlin', '10119', 'DE') } },
-  // restaurant
-  'marrow-london': { vertical: 'restaurant', brand: { name: 'Marrow' }, locales: ['en'], reservationsUrl: 'https://tables.marrow.example/book', contact: { phone: '+44 20 7946 0000', address: addr('1 Exmouth Market', 'London', 'EC1R 4QL', 'GB') } },
-  'chez-lami-jean': { vertical: 'restaurant', brand: { name: "Chez L'Ami Jean" }, locales: ['fr', 'en'], contact: { phone: '+33 1 47 05 86 89', address: addr('27 rue Malar', 'Paris', '75007', 'FR') } },
-  'taqueria-guero': { vertical: 'food', brand: { name: 'Taquería El Güero!' }, locales: ['es', 'en'], contact: { address: addr('Calle Durango 200', 'Ciudad de México', '06700', 'MX') } },
-  'goldene-gans': { vertical: 'restaurant', brand: { name: 'Zur Goldenen Gans' }, locales: ['de', 'en'], contact: { address: addr('Torstraße 1', 'Berlin', '10119', 'DE') } },
-  // professional
-  'ledger-lane': { vertical: 'professional', brand: { name: 'Ledger & Lane' }, locales: ['en', 'es'], contact: { email: 'hello@ledger.example', address: addr('1 High Street', 'Bath', 'BA1 1AA', 'GB') } },
-  'obrien-son': { vertical: 'law', brand: { name: "O'Brien + Søn Advokater" }, locales: ['en', 'da'], contact: { phone: '+45 33 00 00 00', address: addr('Bredgade 30', 'København', '1260', 'DK') }, services: [{ title: 'Employment law', text: 'Contracts, dismissals and disputes.' }] },
-  'dupre-leveque': { vertical: 'consulting', brand: { name: 'Cabinet Dupré-Lévêque' }, locales: ['fr'], contact: { email: 'contact@dupre.example', address: addr('5 place Bellecour', 'Lyon', '69002', 'FR') } },
-  'nakamura-kk': { vertical: 'professional', brand: { name: 'Nakamura & Partners K.K.' }, locales: ['en'] },
-  // retail
-  'common-goods': { vertical: 'retail', brand: { name: 'Common Goods' }, locales: ['en'], currency: 'GBP', contact: { address: addr('4 Walcot Street', 'Bath', 'BA1 5BG', 'GB') } },
-  'fabrica-7': { vertical: 'shop', brand: { name: 'Fábrica №7' }, locales: ['es', 'en'], currency: 'EUR', contact: { address: addr('Calle de Fuencarral 7', 'Madrid', '28004', 'ES') }, products: [{ title: 'Botijo', text: 'Barro de Talavera.', price: 34 }] },
-  'atelier-the': { vertical: 'store', brand: { name: "L'Atelier du Thé" }, locales: ['fr', 'en'], currency: 'CAD', contact: { phone: '+1 514 555 0199', address: addr('300 rue Saint-Paul O', 'Montréal', 'H2Y 2A3', 'CA', 'QC') } },
-  'hardig-co': { vertical: 'retail', brand: { name: 'Härdig & Co.' }, locales: ['sv', 'en'], currency: 'SEK', contact: { address: addr('Götgatan 9', 'Stockholm', '116 46', 'SE') } },
+import { BRIEFS } from './site-matrix-briefs.mjs';
+export { BRIEFS };
+
+// ── round-6 regression checks (each returns a list of failure messages) ─────────────────────────────────────────────
+const html = (site, p) => (existsSync(join(site, p)) ? readFileSync(join(site, p), 'utf8') : '');
+const pagesOf = (site, build) => build.pages.map(p => join(p.path || '', 'index.html')).map(p => html(site, p));
+const artsOf = spec => { const a = []; JSON.stringify(spec, (k, v) => { if (k === 'art') a.push(v); return v; }); return a; };
+const heroArt = spec => spec.pages[0].sections[0].image?.art || '';
+const noDistanceWarning = build => (build.warnings.some(w => /sort by distance is off/.test(w)) ? ['distance sort is off: ' + build.warnings.find(w => /sort by distance/.test(w))] : []);
+const footerProblems = pages => pages.some(h => /<footer[\s\S]*<h2>[^<]*<\/h2><ul><\/ul>/.test(h)) ? ['a footer heading sits over an empty list'] : [];
+const noSaguaro = spec => artsOf(spec).filter(a => /^(medina|aegean|canal|texture):/.test(a)).map(a => { const [setting, subject, seed] = a.split(':'); return /saguaro/.test(artSvg({ setting, subject, seed: Number(seed) })) ? `saguaro in ${a}` : null; }).filter(Boolean);
+async function zipOrder(site, path, zip) {
+  const puppeteer = (await import('puppeteer')).default;
+  const { chromiumSandboxArgs } = await import('../server/browser/sandbox-flags.js');
+  const srv = await serveStatic(site); const browser = await puppeteer.launch({ headless: true, args: chromiumSandboxArgs() });
+  try {
+    const tab = await browser.newPage(); await tab.goto(srv.origin + path, { waitUntil: 'load' });
+    await tab.type('[data-finder-near] input', zip); await tab.click('[data-finder-near] button');
+    await tab.waitForFunction(() => /\S/.test(document.querySelector('[data-finder-status]').textContent), { timeout: 5000 });
+    return await tab.evaluate(() => [...document.querySelectorAll('.clinics [data-clinic]')].map(li => li.id));
+  } finally { await browser.close(); await srv.close(); }
+}
+const CHECKS = {
+  'kyma-santorini': ({ spec, build, site }) => [
+    ...(/^aegean:/.test(heroArt(spec)) ? [] : [`hero art is ${heroArt(spec)}, not aegean`]),
+    ...(pagesOf(site, build).some(h => /A few houses|Small hotels, kept/.test(h)) ? ['single-hotel brief shows group copy'] : []),
+    ...(html(site, 'el/index.html').includes('<html lang="el" dir="ltr">') ? [] : ['el page lang/dir']),
+    ...(build.translations.uiNeedsTranslation.length ? ['el interface strings are English copies'] : []),
+  ],
+  'zahra-riads': ({ spec, build, site }) => {
+    const ar = html(site, 'ar/index.html'), body = ar.slice(ar.indexOf('<body'));
+    return [
+      ...(/^medina:/.test(heroArt(spec)) ? [] : [`hero art is ${heroArt(spec)}, not medina`]),
+      ...(artsOf(spec).some(a => /^desert:/.test(a)) ? ['desert (cactus) art in a Moroccan site'] : []), ...noSaguaro(spec),
+      ...(/Courtyard room/.test(html(site, 'en/rooms/index.html')) && !/Classic room/.test(html(site, 'en/rooms/index.html')) ? [] : ['the brief room type "courtyard" was not kept']),
+      ...(ar.includes('<html lang="ar" dir="rtl">') ? [] : ['ar page is not lang="ar" dir="rtl"']),
+      ...(build.translations.uiNeedsTranslation.length ? ['ar interface strings are English copies'] : []),
+      ...(body.replace(/<span lang="en" dir="ltr">\[EN\]/g, '').match(/>\s*\[EN\]/) ? ['an [EN] fallback run is not marked lang="en"'] : []),
+    ];
+  },
+  'grachtenhuis-ams': ({ spec, build, site }) => [...(/^canal:/.test(heroArt(spec)) ? [] : [`hero art is ${heroArt(spec)}, not canal`]), ...footerProblems(pagesOf(site, build)), ...(build.translations.uiNeedsTranslation.length ? ['nl interface strings are English copies'] : [])],
+  'lakeshore-toronto': async ({ build, site }) => { const ids = await zipOrder(site, '/en/find-a-clinic/', 'M1P 4P5'); return [...noDistanceWarning(build), ...(ids[0] === 'clinic-scarborough' ? [] : [`M1P 4P5 sorted ${ids.join(',')}`])]; },
+  'harbor-miami': async ({ build, site }) => { const ids = await zipOrder(site, '/en/find-a-clinic/', '33127'); return [...noDistanceWarning(build), ...(ids[0] === 'clinic-littlehaiti' ? [] : [`33127 sorted ${ids.join(',')}`]), ...(build.translations.uiNeedsTranslation.length ? ['ht interface strings are English copies'] : [])]; },
+  'mesa-abq': ({ build, site }) => {
+    const all = pagesOf(site, build);
+    return [...noDistanceWarning(build), ...(all.some(h => /\b1 clínicas\b/.test(h)) ? ['"1 clínicas"'] : []), ...(all.some(h => / Main\b/.test(h)) ? ['an invented "Main" clinic name'] : []), ...footerProblems(all),
+      ...(/Un equipo, una clínica/.test(html(site, 'es/index.html')) ? [] : ['es intro is not "Un equipo, una clínica"'])];
+  },
+  // the gate's desktop-navigation check covers 1440/1024 on every page; this asserts the long name is really 40 characters
+  'long-brand-40': ({ spec, build }) => [...([...spec.brand.name].length === 40 ? [] : ['brand is not 40 characters']), ...(build.header.alwaysMenu ? ['always a menu'] : [])],
 };
 
 const results = [];
@@ -70,7 +96,8 @@ for (const [name, brief] of Object.entries(BRIEFS)) {
     const gate = await runQualityGate(join(dir, 'site'), LH_ALL ? {} : { lighthousePages: [`/${build.locales[0]}/`] });
     r.gate = { ok: gate.ok, axe: gate.axe.violations, axeSeriousCritical: gate.axe.serious + gate.axe.critical, layoutOverlaps: gate.layout.overlaps, hiddenAtLoad: gate.hiddenAtLoad?.count ?? null, lhMin: gate.lighthouse.min, failures: gate.failures };
     r.failures.push(...gate.failures);
-    r.ok = gate.ok; r.stage = 'done';
+    if (CHECKS[name]) { r.stage = 'checks'; const bad = await CHECKS[name]({ spec, report, build, site: join(dir, 'site') }); r.checks = { failed: bad.length }; r.failures.push(...bad.map(x => `R6 check: ${x}`)); }
+    r.ok = gate.ok && !r.failures.length; r.stage = 'done';
   } catch (e) { r.failures.push(...(e.problems || [e.message])); }
   r.ms = Date.now() - t0;
   results.push(r);

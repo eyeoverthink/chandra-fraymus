@@ -43,7 +43,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
-import { pickZipTable, postalKey, ZIP_TABLES } from './zip-centroids.js';
+import { pickZipTable, ZIP_TABLES, zipLookup } from './zip-centroids.js';
+import { DATE_LETTERS_EXTRA, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA } from './site-ui-strings.js';
 
 export class SiteBuildError extends Error {
   constructor(problems) { super(`site build failed:\n- ${problems.join('\n- ')}`); this.name = 'SiteBuildError'; this.problems = problems; }
@@ -236,6 +237,9 @@ const UI = {
     request: 'Pedir una cita', finderFilter: 'Filtrar clínicas', byService: 'Servicio', byCity: 'Ciudad', allServices: 'Todos los servicios', allCities: 'Todas las ciudades', finderCount: 'Se muestran {n} de {total} clínicas', finderNone: 'Ninguna clínica coincide con estos filtros. Elija «Todos» para verlas todas.', hours: 'Horario', services: 'Servicios', specialties: 'Especialidades', languages: 'Idiomas', clinic: 'Clínica', acceptingNew: 'Acepta pacientes nuevos', yourDetails: 'Sus datos', yourVisit: 'Su consulta', fName: 'Nombre completo', fEmail: 'Correo electrónico', fPhone: 'Número de teléfono', fContactMethod: '¿Cómo prefiere que le contactemos?', contactPhone: 'Llamada telefónica', contactEmail: 'Correo electrónico', fClinic: 'Clínica', anyClinic: 'Cualquier clínica', fProvider: 'Profesional', anyProvider: 'Sin preferencia', fVisitType: 'Tipo de consulta', visitNew: 'Paciente nuevo', visitReturning: 'Paciente actual', fPreferredDate: 'Fecha preferida', fPreferredTime: 'Momento del día', timeAny: 'Cualquier hora', timeMorning: 'Mañana', timeAfternoon: 'Tarde', fReason: 'Motivo de la consulta (opcional)', reasonHint: 'Comparta solo lo que desee compartir.', optional: '(opcional)', noticeTitle: 'Antes de enviar', submitRequest: 'Enviar solicitud', requestNote: 'Le contactaremos para confirmar la hora. Enviar este formulario no reserva una cita.', privacy: 'Aviso de privacidad',
     property: 'Hotel', chooseProperty: 'Elija un hotel', errProperty: 'Elija un hotel.', zipLabel: 'Código postal', zipSort: 'Ordenar por distancia', zipSorted: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas.', zipUnknown: 'No conocemos el código {zip}. Las clínicas se muestran en el orden habitual.', distanceAway: 'A unos {d}' },
 };
+// round 6: de, it, pt, nl, da, af, el, ht, vi, ko, ja, zh, ar (server/media/site-ui-strings.js)
+Object.assign(UI, UI_EXTRA);
+Object.assign(SAMPLE_UI, SAMPLE_EXTRA);
 /** The interface-string keys a locale is missing (built-in table + spec.ui), so the build can refuse English fallbacks. */
 export function missingUiStrings(code, specUi = {}) {
   const base = String(code).split('-')[0];
@@ -248,7 +252,7 @@ export const UI_STRINGS = UI;
 // Date hints follow the locale's own day/month/year order and words for them, the way a date picker in that locale
 // shows it: es "dd/mm/aaaa", fr "jj/mm/aaaa", en-US "mm/dd/yyyy", en-GB "dd/mm/yyyy". The region comes from the
 // locale code (en-US), else locale.dateLocale, else its og locale (en_GB by default for "en").
-const DATE_LETTERS = { en: ['dd', 'mm', 'yyyy'], fr: ['jj', 'mm', 'aaaa'], es: ['dd', 'mm', 'aaaa'], it: ['gg', 'mm', 'aaaa'], pt: ['dd', 'mm', 'aaaa'], de: ['TT', 'MM', 'JJJJ'], nl: ['dd', 'mm', 'jjjj'] };
+const DATE_LETTERS = { en: ['dd', 'mm', 'yyyy'], fr: ['jj', 'mm', 'aaaa'], es: ['dd', 'mm', 'aaaa'], it: ['gg', 'mm', 'aaaa'], pt: ['dd', 'mm', 'aaaa'], de: ['TT', 'MM', 'JJJJ'], nl: ['dd', 'mm', 'jjjj'], ...DATE_LETTERS_EXTRA };
 export const dateTagOf = l => l.dateLocale || (l.code.includes('-') ? l.code : String(l.og || l.code).replace('_', '-'));
 export function dateFormatHint(tag, letters) {
   const [D, M, Y] = Array.isArray(letters) && letters.length === 3 ? letters : DATE_LETTERS[String(tag).split('-')[0].toLowerCase()] || DATE_LETTERS.en;
@@ -256,7 +260,7 @@ export function dateFormatHint(tag, letters) {
   try { parts = new Intl.DateTimeFormat(tag, { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'UTC' }).formatToParts(new Date(Date.UTC(2026, 10, 23))); } catch { return `${Y}-${M}-${D}`; }
   return parts.map(p => (p.type === 'day' ? D : p.type === 'month' ? M : p.type === 'year' ? Y : p.value.replace(/[‎‏]/g, ''))).join('');
 }
-const LOCALE_INFO = { en: ['English', 'en_GB'], fr: ['Français', 'fr_FR'], de: ['Deutsch', 'de_DE'], es: ['Español', 'es_ES'], it: ['Italiano', 'it_IT'], pt: ['Português', 'pt_PT'], nl: ['Nederlands', 'nl_NL'], ja: ['日本語', 'ja_JP'], zh: ['中文', 'zh_CN'], ar: ['العربية', 'ar_AR'], he: ['עברית', 'he_IL'] };
+const LOCALE_INFO = { en: ['English', 'en_GB'], fr: ['Français', 'fr_FR'], de: ['Deutsch', 'de_DE'], es: ['Español', 'es_ES'], it: ['Italiano', 'it_IT'], pt: ['Português', 'pt_PT'], nl: ['Nederlands', 'nl_NL'], ja: ['日本語', 'ja_JP'], zh: ['中文', 'zh_CN'], ar: ['العربية', 'ar_AR'], he: ['עברית', 'he_IL'], ...LOCALE_INFO_EXTRA };
 const RTL = new Set(['ar', 'he', 'fa', 'ur']);
 
 // ── spec normalisation ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -368,11 +372,12 @@ function normaliseSpec(raw) {
           const explicit = isObj(s.nearby) && s.nearby.table;
           if (explicit && !ZIP_TABLES[s.nearby.table]) problems.push(`${where}: nearby.table ${JSON.stringify(s.nearby.table)} is not a bundled postal-code table (have: ${Object.keys(ZIP_TABLES).join(', ')})`);
           const tbl = pickZipTable(s.nearby, (s.items || []).map(c => c.address?.postalCode));
-          const uncovered = tbl ? (s.items || []).filter(c => !c.geo && !tbl.zips[postalKey(c.address?.postalCode)]) : s.items || [];
+          // no table at all: name the clinics whose own code no bundled table knows (the ones that keep the others from sorting)
+          const uncovered = tbl ? (s.items || []).filter(c => !c.geo && !zipLookup(tbl, c.address?.postalCode)) : (u => (u.length ? u : s.items || []))((s.items || []).filter(c => !c.geo && !pickZipTable(true, [c.address?.postalCode])));
           if (explicit) {
             if (tbl) for (const c of uncovered) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
           } else if (!tbl || uncovered.length) {
-            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${uncovered.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ')} (have: ${Object.keys(ZIP_TABLES).join(', ')}). Add a table to server/media/zip-centroids.js, or give each clinic geo { lat, lng }.`);
+            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${uncovered.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ')} (bundled: every US ZIP code and Canadian postal code at area level, plus ${Object.keys(ZIP_TABLES).join(', ')}). Give each clinic geo { lat, lng }, or add a table to server/media/zip-centroids.js.`);
             delete s.nearby;
           }
         }
@@ -481,9 +486,27 @@ function makeT(spec, { raw = false } = {}) {
     // buildSite has already refused a missing locale (localeProblems), so the fallback here only serves direct callers.
     // A cell still in another language (no model translated it) shows that language's code in front, so a preview
     // reader sees exactly which strings are waiting; a publish build refuses such cells.
-    if (isObj(v)) { const c = v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? ''; return isUntranslated(c) && !raw ? `[${String(c.from || '?').toUpperCase()}] ${c.text}` : cellText(c); }
+    // Round 6: the fallback text is also marked with its own language (langMark → <span lang="en" dir="ltr"> in the
+    // page, WCAG 3.1.2), so an Arabic preview keeps English punctuation in order and screen readers switch voice.
+    if (isObj(v)) { const c = v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? ''; return isUntranslated(c) && !raw ? langMark(c.from || 'en', `[${String(c.from || '?').toUpperCase()}] ${c.text}`) : cellText(c); }
     return String(v);
   };
+}
+// ── language of parts (round 6) ──────────────────────────────────────────────────────────────────────────────────────
+// Text in another language than the page is wrapped in private-use markers while the page is assembled; langParts()
+// turns each marked run in element text into <span lang dir>, and strips the markers inside tags, <title>, <option>,
+// <script> and <style> (where an element cannot go). Each paragraph is marked on its own, so paragraphs() keeps them.
+const LM_OPEN = '', LM_MID = '', LM_CLOSE = '';
+export function langMark(code, text) {
+  const c = String(code || 'en').toLowerCase().replace(/[^a-z0-9-]/g, '') || 'en';
+  return String(text).split(/(\n\s*\n)/).map((x, i) => (i % 2 || !x.trim() ? x : `${LM_OPEN}${c}${LM_MID}${x}${LM_CLOSE}`)).join('');
+}
+const LM_RUN = /([a-z0-9-]{2,12})([^-]*)/g;
+export function langParts(html) {
+  if (!html.includes(LM_OPEN)) return html;
+  return html.split(/(<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<title>[\s\S]*?<\/title>|<option[^>]*>[\s\S]*?<\/option>|<textarea[\s\S]*?<\/textarea>|<[^>]*>)/i)
+    .map((part, i) => (i % 2 ? part.replace(LM_RUN, '$2') : part.replace(LM_RUN, (m, code, text) => `<span lang="${code}" dir="${RTL.has(code.split('-')[0]) ? 'rtl' : 'ltr'}">${text}</span>`)))
+    .join('').replace(/[a-z0-9-]*/g, '').replace(/[-]/g, '');
 }
 
 // ── images ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -600,14 +623,22 @@ export function collapseWidth(rowPx) {
   if (need > 1216) return null;                        // wider than .wrap's max (76rem): always a menu
   return Math.ceil(need + 128 <= 1280 ? need / 0.9 : need + 128);   // .wrap gutter is 5vw up to 64px each side
 }
-function collapseCss(at) {
+// Round 6 (R6: "Harbor Community Health" and "Kyma Suites — Κύμα" showed only a MENU button at 1440 px): between the
+// one-row width and the menu width the header stacks — the brand on its own line (wrapping if it must), the nav, the
+// language switcher and the call to action on a full-width row below — so a desktop never hides its navigation behind
+// a button because the brand name is long. The menu stays for viewports below 1024 px (or below where even the nav row
+// alone does not fit).
+function stackRules(P) { return `${P} .bar{flex-wrap:wrap;row-gap:0}${P} .bar .brand{flex:1 1 100%;min-width:0;padding-top:.4rem}${P} .bar .brand b{white-space:normal;overflow-wrap:anywhere;line-height:1.25}${P} .bar .brand span{white-space:normal}${P} .nav-panel{flex:1 1 100%;justify-content:space-between;min-width:0;flex-wrap:wrap;row-gap:.25rem}`; }
+function collapseCss(at, stackAt = null) {
   const rules = P => `${P} .bar{flex-wrap:wrap}${P} .nav-toggle{display:inline-flex}${P} .nav-panel{display:none;width:100%;flex-direction:column;align-items:flex-start;padding:1rem 0 1.5rem;gap:1rem}${P} .nav-panel.open{display:flex}${P} .nav-panel ul{flex-direction:column;gap:0}${P} .nav-panel a{padding:.8rem 0;font-size:.85rem}${P} .langs ul{flex-direction:row;gap:1.25rem}`;
   const noJs = 'html:not(.js) .bar{flex-wrap:wrap}html:not(.js) .nav-panel{width:100%;justify-content:space-between;flex-wrap:wrap}html:not(.js) .nav-panel>nav:first-child{width:100%;overflow-x:auto}';
   const media = at ? `@media (max-width:${at - 0.02}px)` : '@media all';
-  return `${media}{${rules('.js')}\n${noJs}}\n${rules('.js .site-header.nav-compact')}`;
+  // stacked: from the menu width up to the one-row width (stackAt), or every width above the menu when one row never fits
+  const stack = at && stackAt !== at ? `@media (min-width:${at}px)${stackAt ? ` and (max-width:${stackAt - 0.02}px)` : ''}{${stackRules('')}html{scroll-padding-top:9rem}}\n` : '';
+  return `${stack}${media}{${rules('.js')}\n${noJs}}\n${stackRules('.js .site-header.nav-stack')}\n${rules('.js .site-header.nav-compact')}`;
 }
 
-function themeCss(p, scrim, fonts = {}, collapseAt = 1024) {
+function themeCss(p, scrim, fonts = {}, collapseAt = 1024, stackAt = null) {
   // checked in normaliseSpec; re-checked here so a direct caller cannot write raw CSS either
   const display = fontStack(fonts?.display) || '"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua","URW Palladio L",Georgia,serif';
   const body = fontStack(fonts?.body) || '"Avenir Next","Segoe UI","Helvetica Neue",Helvetica,Arial,system-ui,sans-serif';
@@ -640,7 +671,7 @@ p{margin:0 0 1.1em;max-width:62ch}p:last-child{margin-bottom:0}
 .langs ul{gap:.9rem}.langs a{color:var(--muted);min-width:24px;text-align:center}.langs a[aria-current="true"]{color:var(--text);box-shadow:inset 0 -1px 0 currentColor}
 .nav-panel .btn{min-height:2.75rem;padding:.75rem 1.2rem;color:var(--on-accent);white-space:nowrap}.nav-panel .btn:hover{color:var(--accent)}
 .nav-toggle{display:none;background:none;border:1px solid var(--line);color:var(--text);font:600 .75rem/1 var(--body);letter-spacing:.2em;text-transform:uppercase;padding:.85rem 1rem;min-height:2.75rem;cursor:pointer}
-${collapseCss(collapseAt)}
+${collapseCss(collapseAt, stackAt)}
 /* hero */
 .hero{position:relative;color:var(--on-dark);background:var(--dark);isolation:isolate;display:grid;align-items:end;min-height:min(88vh,56rem);overflow:hidden}
 .hero--page{min-height:min(62vh,38rem)}.hero--plain{min-height:auto;padding-top:clamp(4rem,10vw,8rem)}
@@ -754,7 +785,7 @@ if(btn&&panel){var set=function(o){btn.setAttribute('aria-expanded',o?'true':'fa
 btn.addEventListener('click',function(){set(btn.getAttribute('aria-expanded')!=='true')});
 d.addEventListener('keydown',function(e){if(e.key==='Escape'&&btn.getAttribute('aria-expanded')==='true'){set(false);btn.focus()}});
 var hdr=d.querySelector('.site-header'),bar=hdr&&hdr.querySelector('.bar'),at=hdr&&Number(hdr.getAttribute('data-collapse-at'))||0;
-if(bar){var fit=function(){var was=hdr.classList.contains('nav-compact');hdr.classList.remove('nav-compact');var narrow=at?innerWidth<at:true;if(!narrow&&bar.scrollWidth>bar.clientWidth+1){hdr.classList.add('nav-compact')}else if(was&&!narrow){set(false)}};
+if(bar){var over=function(){return bar.scrollWidth>bar.clientWidth+1||panel.scrollWidth>panel.clientWidth+1};var fit=function(){var was=hdr.classList.contains('nav-compact');hdr.classList.remove('nav-compact','nav-stack');var narrow=at?innerWidth<at:true;if(!narrow&&over()){hdr.classList.add('nav-stack');if(over()){hdr.classList.remove('nav-stack');hdr.classList.add('nav-compact')}}else if(was&&!narrow){set(false)}};
 fit();var tm;addEventListener('resize',function(){clearTimeout(tm);tm=setTimeout(fit,80)})}}
 var iso=function(x){return x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')+'-'+String(x.getDate()).padStart(2,'0')};
 d.querySelectorAll('form[data-booking]').forEach(function(f){var a=f.querySelector('[data-arrival]'),b=f.querySelector('[data-departure]'),msg=f.querySelector('[data-error]'),pr=f.querySelector('[data-property]');if(!a||!b)return;f.noValidate=true;
@@ -773,7 +804,7 @@ var run=function(){var s=sv?sv.value:'',k=ct?ct.value:'',n=0;items.forEach(funct
 st.textContent=n?c.getAttribute('data-count').replace('{n}',n).replace('{total}',items.length):c.getAttribute('data-none')};
 c.addEventListener('change',run);c.addEventListener('submit',function(e){e.preventDefault();run()})});
 d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km';n.hidden=false;
-n.addEventListener('submit',function(e){e.preventDefault();var raw=(n.querySelector('input').value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,c=z[k],safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);
+n.addEventListener('submit',function(e){e.preventDefault();var raw=(n.querySelector('input').value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null),safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);
 if(!c){st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
 var R=u==='mi'?3958.8:6371,rad=Math.PI/180,fmt=new Intl.NumberFormat(d.documentElement.lang,{style:'unit',unit:u==='mi'?'mile':'kilometer',maximumFractionDigits:1});
 [].slice.call(list.querySelectorAll('[data-clinic]')).map(function(li){var la=parseFloat(li.getAttribute('data-lat')),lo=parseFloat(li.getAttribute('data-lng'));if(isNaN(la)||isNaN(lo))return[Infinity,li];var x=Math.sin((la-c[0])*rad/2),y=Math.sin((lo-c[1])*rad/2),h=x*x+Math.cos(la*rad)*Math.cos(c[0]*rad)*y*y;return[2*R*Math.asin(Math.sqrt(h)),li]}).sort(function(p,q){return p[0]-q[0]}).forEach(function(p){list.appendChild(p[1]);var o=p[1].querySelector('[data-dist]');if(o)o.textContent=isFinite(p[0])?n.getAttribute('data-away').replace('{d}',fmt.format(p[0])):''});
@@ -814,16 +845,23 @@ export function measureHeader(spec) {
   const navPages = spec.pages.filter(x => x.nav !== false);
   const isB = s => s.type === 'booking' || s.type === 'requestForm';
   const bs = spec.pages.flatMap(p => p.sections).find(isB);
-  const perLocale = {};
+  const perLocale = {}, navOnly = {};
   for (const l of spec.locales) {
     const base = l.code.split('-')[0];
     const ui = { ...UI.en, ...(UI[base] || {}), ...(spec.ui?.[base] || {}), ...(spec.ui?.[l.code] || {}) };
     const up = s => String(s).toLocaleUpperCase(l.code);
-    perLocale[l.code] = headerWidth({ brand: up(t(spec.brand.name, l.code)), subline: spec.brand.subline ? up(t(spec.brand.subline, l.code)) : '', nav: navPages.map(x => up(t(x.navLabel || x.title, l.code))), langs: spec.locales.length > 1 ? spec.locales.map(langCode) : [], cta: bs ? up(bs.type === 'requestForm' ? ui.request : ui.book) : '' });
+    const row = { nav: navPages.map(x => up(t(x.navLabel || x.title, l.code))), langs: spec.locales.length > 1 ? spec.locales.map(langCode) : [], cta: bs ? up(bs.type === 'requestForm' ? ui.request : ui.book) : '' };
+    perLocale[l.code] = headerWidth({ brand: up(t(spec.brand.name, l.code)), subline: spec.brand.subline ? up(t(spec.brand.subline, l.code)) : '', ...row });
+    // stacked, the nav row may wrap once: the page links on one line, the languages and the call to action on the next
+    navOnly[l.code] = Math.max(headerWidth({ nav: row.nav }), headerWidth({ langs: row.langs, cta: row.cta }));
   }
-  const rowPx = Math.max(...Object.values(perLocale));
-  const at = collapseWidth(rowPx);
-  return { rowPx, perLocale, collapseAt: at == null ? null : Math.max(1024, at) };
+  const rowPx = Math.max(...Object.values(perLocale)), navRowPx = Math.max(...Object.values(navOnly));
+  const single = collapseWidth(rowPx), stacked = collapseWidth(navRowPx);
+  // the menu appears below 1024 px, or below the width where the nav row alone fits; between that and the one-row
+  // width the header stacks (stackBelowPx: null = one row never fits, so every desktop width stacks)
+  const menuAt = single != null ? Math.max(1024, Math.min(single, stacked ?? single)) : stacked != null ? Math.max(1024, stacked) : null;
+  const stackBelow = menuAt == null || (single != null && single <= menuAt) ? menuAt : single;
+  return { rowPx, navRowPx, perLocale, collapseAt: menuAt, stackBelowPx: stackBelow };
 }
 
 function render(spec, ctx) {
@@ -833,12 +871,15 @@ function render(spec, ctx) {
   const L = code => {
     const ui = { ...UI.en, ...(UI[code.split('-')[0]] || {}), ...((spec.ui || {})[code.split('-')[0]] || {}), ...((spec.ui || {})[code] || {}) };
     const l = spec.locales.find(x => x.code === code);
+    // interface strings still English copies (uiNeedsTranslation, preview only): marked as English text
+    if (uiUntranslated.has(code)) for (const k of Object.keys(ui)) if (typeof ui[k] === 'string' && ui[k] === UI.en[k] && !/\{/.test(ui[k])) ui[k] = langMark('en', ui[k]);
     return { ...ui, dateHint: String(ui.dateHint).replace('{format}', dateFormatHint(dateTagOf(l || { code }), spec.ui?.[code]?.dateLetters)) };
   };
   const tRaw = makeT(spec, { raw: true });
   const pageSlug = (p, lang) => p.home ? '' : slugify(tRaw(p.slug || p.id, lang)) || p.id;
   // preview markers: placeholder facts per section, untranslated strings per page (a publish build has none of either)
-  const sampleUi = lang => SAMPLE_UI[lang.split('-')[0]] || SAMPLE_UI.en;
+  // a locale with no preview-note table reads them in English, marked as English (langMark)
+  const sampleUi = lang => SAMPLE_UI[lang.split('-')[0]] || Object.fromEntries(Object.entries(SAMPLE_UI.en).map(([k, v]) => [k, langMark('en', v)]));
   const langLabel = (code, lang) => { try { return new Intl.DisplayNames([lang], { type: 'language' }).of(code) || code; } catch { return code; } };
   const sampleNote = (s, lang) => {
     const list = placeholderList(s).map(x => `${x.label ? `${x.label}: ` : ''}${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')}`);
@@ -1090,7 +1131,7 @@ function render(spec, ctx) {
           const dir = geo ? `https://www.google.com/maps/dir/?api=1&destination=${geo.lat},${geo.lng}` : null;
           const routes = (s.directions || []).map(d => `<div><dt>${esc(t(d.mode, lang))}</dt><dd>${esc(t(d.text, lang))}</dd></div>`).join('');
           const fig = s.image ? `<figure>${imgTag(s.image, lang, { sizes: '(min-width: 56rem) 50vw, 100vw' }).html(rel)}</figure>` : '';
-          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap loc" data-reveal><div>${headBlock()}<address>${[t(brand.name, lang), ...addressLines(a, t, lang)].map(esc).join('<br>')}</address>${routes ? `<dl>${routes}</dl>` : ''}<div class="actions">${osm ? `<a class="link" href="${esc(osm)}" rel="noopener">${esc(ui.openMap)}<span class="sr"> (OpenStreetMap)</span></a>` : ''}${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (Google Maps)</span></a>` : ''}</div></div>${fig}</div></section>`;
+          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap loc" data-reveal><div>${headBlock()}<address>${[t(brand.name, lang), ...addressLines(a, t, lang)].map(esc).join('<br>')}</address>${routes ? `<dl>${routes}</dl>` : ''}${geo ? `<div class="actions"><a class="link" href="${esc(osm)}" rel="noopener">${esc(ui.openMap)}<span class="sr"> (OpenStreetMap)</span></a><a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (Google Maps)</span></a></div>` : ''}</div>${fig}</div></section>`;
         }
         case 'faq': {
           const items = s.items.map(it => `<details><summary>${esc(t(it.q, lang))}</summary><div class="a">${paragraphs(t(it.a, lang)).map(x => `<p>${esc(x)}</p>`).join('')}</div></details>`).join('');
@@ -1139,7 +1180,7 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           // in the page, never sent anywhere. JS only, like the filter; clinics carry their own coordinates.
           const tbl = s.nearby ? pickZipTable(s.nearby, s.items.map(c => c.address?.postalCode)) : null;
           const unit = (isObj(s.nearby) && s.nearby.unit) || tbl?.unit || 'km';
-          const pos = c => c.geo ? [Number(c.geo.lat), Number(c.geo.lng)] : tbl?.zips[postalKey(c.address?.postalCode)] || null;
+          const pos = c => c.geo ? [Number(c.geo.lat), Number(c.geo.lng)] : zipLookup(tbl, c.address?.postalCode);
           const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}" data-sorted="${esc(ui.zipSorted)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="numeric" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
           const controls = filters || near ? `${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
           const items = s.items.map(c => {
@@ -1259,12 +1300,12 @@ ${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent
     const footer = `<footer class="site-footer"><div class="wrap"><div class="fgrid">
 <div><a class="brand" href="${esc(rel(pagePath(spec.pages[0], lang)))}"><b>${esc(brandName)}</b>${brand.subline ? `<span>${esc(t(brand.subline, lang))}</span>` : ''}</a>${brand.tagline ? `<p style="margin-top:1.5rem;color:var(--muted-dark)">${esc(t(brand.tagline, lang))}</p>` : ''}</div>
 ${addressLines(a, t, lang).length ? `<div><h2>${esc(ui.address)}</h2><address>${addressLines(a, t, lang).map(esc).join('<br>')}</address></div>` : ''}
-<div><h2>${esc(ui.contact)}</h2><ul>${contact.phone ? `<li><a href="tel:${esc(contact.phone.replace(/\s+/g, ''))}">${esc(contact.phone)}</a></li>` : ''}${contact.email ? `<li><a href="mailto:${esc(contact.email)}">${esc(contact.email)}</a></li>` : ''}</ul></div>
+${contact.phone || contact.email ? `<div><h2>${esc(ui.contact)}</h2><ul>${contact.phone ? `<li><a href="tel:${esc(contact.phone.replace(/\s+/g, ''))}">${esc(contact.phone)}</a></li>` : ''}${contact.email ? `<li><a href="mailto:${esc(contact.email)}">${esc(contact.email)}</a></li>` : ''}</ul></div>` : ''}
 <nav aria-label="${esc(ui.footerNav)}"><h2>${esc(t(spec.footer?.exploreLabel, lang) || brandName)}</h2><ul>${navPages.map(x => `<li><a href="${esc(rel(pagePath(x, lang)))}">${esc(t(x.navLabel || x.title, lang))}</a></li>`).join('')}</ul></nav>
 ${(spec.social || []).length ? `<div><h2>${esc(ui.follow)}</h2><ul>${spec.social.map(s => `<li><a href="${esc(s.url)}" rel="noopener">${esc(s.label)}</a></li>`).join('')}</ul></div>` : ''}
 </div><div class="fine"><p>© ${new Date().getFullYear()} ${esc(t(spec.footer?.legalName || brand.name, lang))}. ${esc(ui.rights)}</p>${spec.footer?.note ? `<p>${esc(t(spec.footer.note, lang))}</p>` : ''}</div></div></footer>`;
 
-    return `<!doctype html>
+    return langParts(`<!doctype html>
 <html lang="${lang}" dir="${loc.dir}">
 <head>
 ${head.join('\n')}
@@ -1276,7 +1317,7 @@ ${footer}
 <script src="${rel('assets/site.js')}" defer></script>
 </body>
 </html>
-`;
+`);
   };
 
   for (const e of pages) e.html = renderPage(e);
@@ -1286,9 +1327,9 @@ ${footer}
   const base = (spec.basePath || '/').replace(/\/?$/, '/');
   const nf = spec.locales.map(l => ({ l, ui: L(l.code) }));
   const notFound = `<!doctype html>
-<html lang="${spec.defaultLocale}">
+<html lang="${spec.defaultLocale}" dir="${spec.locales.find(l => l.code === spec.defaultLocale)?.dir || 'ltr'}">
 <head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${esc(ctx.csp)}"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(nf[0].ui.notFound)} — ${esc(t(brand.name, spec.defaultLocale))}</title><meta name="robots" content="noindex"><meta name="description" content="${esc(nf[0].ui.notFoundText)}"><style>${ctx.css}</style></head>
-<body><main id="main" class="sec"><div class="wrap"><p class="eyebrow">404</p><h1 style="margin-bottom:2rem">${esc(nf[0].ui.notFound)}</h1>${nf.map(({ l, ui }) => `<div lang="${l.code}" style="margin-bottom:2rem"><p class="lede">${esc(ui.notFoundText)}</p><a class="link" href="${esc(base)}${l.code}/">${esc(ui.backHome)}</a></div>`).join('')}</div></main></body></html>
+<body><main id="main" class="sec"><div class="wrap"><p class="eyebrow">404</p><h1 style="margin-bottom:2rem">${esc(nf[0].ui.notFound)}</h1>${nf.map(({ l, ui }) => `<div lang="${l.code}" dir="${l.dir}" style="margin-bottom:2rem"><p class="lede">${esc(ui.notFoundText)}</p><a class="link" href="${esc(base)}${l.code}/">${esc(ui.backHome)}</a></div>`).join('')}</div></main></body></html>
 `;
 
   // ---- sitemap with hreflang alternates
@@ -1436,7 +1477,7 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   const sharp = await loadSharp();
   const { images, notes } = await processImages(spec, refs, { baseDir, outDir, allowPath, sharp });
   const hdr = measureHeader(spec);
-  const css = themeCss(palette, scrim, spec.fonts, hdr.collapseAt);
+  const css = themeCss(palette, scrim, spec.fonts, hdr.collapseAt, hdr.stackBelowPx);
   const r = render(spec, { images, palette, scrim, css, csp: security.meta, collapseAt: hdr.collapseAt });
 
   const written = [];
@@ -1463,7 +1504,7 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
     translations: { needsReview: loc.needsReview.length, paths: loc.needsReview.slice(0, 500), needsTranslation: loc.untranslated.length, untranslated: loc.untranslated.slice(0, 500), uiNeedsTranslation: spec.uiNeedsTranslation || [] },
     placeholders: { count: placeholders.length, fields: placeholders.reduce((n, x) => n + x.fields.length, 0), list: placeholders.slice(0, 500) },
     repeatedImages: repeats, publishable: publishProblems(spec, loc).length === 0,
-    header: { rowPx: hdr.rowPx, collapseBelowPx: hdr.collapseAt, alwaysMenu: hdr.collapseAt == null },
+    header: { rowPx: hdr.rowPx, navRowPx: hdr.navRowPx, collapseBelowPx: hdr.collapseAt, stackBelowPx: hdr.stackBelowPx, stacksOnDesktop: hdr.collapseAt != null && hdr.stackBelowPx !== hdr.collapseAt, alwaysMenu: hdr.collapseAt == null },
     security: { csp: security.meta, headersFile: '_headers', headers: Object.keys(security.headers) },
     // the page only adds friction; the receiver behind each action must enforce (FORM_RECEIVER_DUTIES)
     requestForms: spec.pages.flatMap(p => p.sections.filter(s => s.type === 'requestForm').map(s => ({ page: p.id, section: s.id, action: s.action, honeypot: s.params?.honeypot || 'website', elapsedField: s.params?.elapsed || 'form_ms', minSubmitMs: formMinMs(s), receiverMust: FORM_RECEIVER_DUTIES }))),
@@ -1758,6 +1799,12 @@ export function hiddenAtLoad() {
     return false;
   }).map(e => `${e.tagName.toLowerCase()}${e.id ? '#' + e.id : ''} "${(e.textContent || e.getAttribute('alt') || '').trim().slice(0, 30)}"`);
 }
+/** In the page: is the Menu button showing, and how many main-nav links are on screen (inside the viewport, visible)? */
+export function navInPage() {
+  const vis = e => { if (!e) return false; const s = getComputedStyle(e); if (s.display === 'none' || s.visibility === 'hidden') return false; const r = e.getBoundingClientRect(); return r.width > 1 && r.height > 1 && r.right <= innerWidth + 1 && r.left >= -1; };
+  const links = [...document.querySelectorAll('#site-nav nav:first-child a')];
+  return { menuButton: vis(document.querySelector('[data-nav-toggle]')), links: links.length, visibleLinks: links.filter(vis).length, mode: document.querySelector('.site-header')?.classList.contains('nav-compact') ? 'compact' : document.querySelector('.site-header')?.classList.contains('nav-stack') ? 'stack' : 'css' };
+}
 /** Header/footer overlap check over pages × widths with an open browser; returns [{ page, width, overlaps }]. */
 async function layoutRuns(browser, origin, pages, widths = LAYOUT_WIDTHS) {
   const runs = [];
@@ -1766,7 +1813,7 @@ async function layoutRuns(browser, origin, pages, widths = LAYOUT_WIDTHS) {
     await tab.setViewport({ width: w, height: 900, deviceScaleFactor: 1 });
     await tab.goto(origin + p, { waitUntil: 'load' });
     await tab.evaluate(() => document.fonts && document.fonts.ready);
-    runs.push({ page: p, width: w, overlaps: await tab.evaluate(overlapsInPage), hidden: await tab.evaluate(hiddenAtLoad) });
+    runs.push({ page: p, width: w, overlaps: await tab.evaluate(overlapsInPage), hidden: await tab.evaluate(hiddenAtLoad), nav: await tab.evaluate(navInPage) });
     await tab.close();
   }
   return runs;
@@ -1831,6 +1878,10 @@ export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: ru
       for (const r of result.layout.list) result.failures.push(`layout at ${r.width} px on ${r.page}: ${r.overlaps.slice(0, 3).join('; ')}`);
       const hiddenRuns = runs.filter(r => r.hidden.length);
       result.hiddenAtLoad = { count: hiddenRuns.reduce((n, r) => n + r.hidden.length, 0), list: hiddenRuns.map(r => ({ page: r.page, width: r.width, hidden: r.hidden.slice(0, 10) })) };
+      // round 6: at desktop widths (>= 1024 px) the main navigation is on screen, not behind the Menu button
+      const navRuns = runs.filter(r => r.width >= 1024 && r.nav && (r.nav.menuButton || r.nav.visibleLinks < r.nav.links));
+      result.desktopNav = { hiddenOn: navRuns.map(r => ({ page: r.page, width: r.width, ...r.nav })) };
+      for (const r of navRuns) result.failures.push(`desktop navigation hidden at ${r.width} px on ${r.page}: ${r.nav.menuButton ? 'only the Menu button shows' : `${r.nav.visibleLinks} of ${r.nav.links} links visible`}`);
       for (const r of hiddenRuns) result.failures.push(`hidden at load (JS on, unscrolled) at ${r.width} px on ${r.page}: ${r.hidden.slice(0, 3).join('; ')}`);
       log(`layout: ${result.layout.overlaps} overlap(s) over ${all.length} page(s) × ${LAYOUT_WIDTHS.length} widths`);
     }
