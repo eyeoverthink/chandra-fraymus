@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { buildModelfile, finalChannel, tokensPerSecond, parseVramMiB, findOutputs, MARKER, hasMarker, stockFrom, tokenCounts } from '../scripts/forge/spike-lib.mjs';
+import { buildModelfile, finalChannel, tokensPerSecond, parseVramMiB, findOutputs, MARKER, hasMarker, stockFrom, tokenCounts, renewDue, LOCK_RENEW_MS, LOCK_STALE_MS, remoteSpikeDir, assertOwnRemoteDir } from '../scripts/forge/spike-lib.mjs';
 
 // Shaped like `ollama show gpt-oss:20b --modelfile`: comments, a FROM blob, a multi-line TEMPLATE whose body has a line
 // starting with '#' and one starting with 'FROM ' (neither may be touched), parameters and the Harmony stop.
@@ -114,6 +114,28 @@ test('tokens per second from eval_count / eval_duration (ns), summed over replie
   assert.equal(tokensPerSecond([]), null);
 });
 
+test('GPU lock renewal: due every LOCK_RENEW_MS (<= 60 s, well inside the 900 s stale window)', () => {
+  assert.ok(LOCK_RENEW_MS <= 60_000);
+  assert.equal(LOCK_STALE_MS, 900_000, 'same stale window as GpuFileLock in chandra_worker.py');
+  assert.equal(renewDue(null, 1000), true, 'never renewed: due');
+  assert.equal(renewDue(0, LOCK_RENEW_MS - 1), false);
+  assert.equal(renewDue(0, LOCK_RENEW_MS), true);
+  assert.equal(renewDue(5000, 4000), true, 'a clock that went backwards renews rather than waits');
+  // a scheduler ticking every LOCK_RENEW_MS / 2 over a 40-minute route never leaves the lock older than LOCK_RENEW_MS + one tick
+  let last = 0, worst = 0;
+  for (let now = 0; now <= 40 * 60_000; now += LOCK_RENEW_MS / 2) { worst = Math.max(worst, now - last); if (renewDue(last, now)) last = now; }
+  assert.ok(worst <= LOCK_RENEW_MS, `oldest the lock got: ${worst} ms`);
+});
+
+test("remote spike folder: built only from the constant and this run's stamp, and nothing else may be removed", () => {
+  const stamp = '2026-12-08T07-05-17';
+  assert.equal(remoteSpikeDir(stamp), 'D:\\Models\\forge-spike\\2026-12-08T07-05-17');
+  for (const bad of ['', '2026-12-08', '..', '2026-12-08T07-05-17\\..', '2026-12-08T07-05-17 ', '*', null]) assert.throws(() => remoteSpikeDir(bad), /stamp/, String(bad));
+  assert.equal(assertOwnRemoteDir(remoteSpikeDir(stamp), stamp), remoteSpikeDir(stamp));
+  for (const other of ['D:\\Models\\forge-spike', 'D:\\Models\\forge-spike\\2026-12-08', 'D:\\Models', 'D:\\Models\\forge-spike\\2026-12-08T07-05-18', 'D:\\Models\\forge-spike\\2026-12-08T07-05-17\\', 'd:\\models\\forge-spike\\2026-12-08T07-05-17', 'D:\\Models\\forge-spike\\2026-12-08T07-05-17\\..'])
+    assert.throws(() => assertOwnRemoteDir(other, stamp), /refus/, other);
+});
+
 test('nvidia-smi memory.used parse', () => {
   assert.equal(parseVramMiB('11234\r\n'), 11234);
   assert.equal(parseVramMiB('memory.used [MiB]\n9000 MiB\n'), 9000);
@@ -146,6 +168,12 @@ test('spike-serve --dry-run prints the Modelfiles and commands and never runs ss
     assert.match(r.stdout, /llama-server[^\n]*--lora/);
     assert.match(r.stdout, /ollama rm forge-spike-route1/);
     assert.match(r.stdout, /ollama rm forge-spike-route2/);
+    assert.match(r.stdout, /Remove-Item -Recurse -Force -LiteralPath 'D:\\Models\\forge-spike\\\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}'/);
+    assert.match(r.stdout, /renew[^\n]*every 30 s/);
+    const keep = spawnSync(process.execPath, [SCRIPT, '--dry-run', '--keep-remote', '--dir', dir], { encoding: 'utf8', env: { ...process.env, PATH: path.dirname(process.execPath), Path: path.dirname(process.execPath) } });
+    assert.equal(keep.status, 0, keep.stderr);
+    assert.doesNotMatch(keep.stdout, /Remove-Item -Recurse/);
+    assert.match(keep.stdout, /--keep-remote/);
     assert.doesNotMatch(r.stdout + r.stderr, /ssh failed|scp .* failed/);
     assert.ok(!fs.existsSync(path.join(dir, 'spike.json')));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }

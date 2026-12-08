@@ -2,6 +2,29 @@
 
 export const MARKER = 'FORGE-SPIKE-OK';
 
+// The GPU lock (D:\Models\fraymus\gpu.lock) is stale after 900 s to every other holder (GpuFileLock in
+// scripts/worker/chandra_worker.py, which renews every 60 s). The spike renews every 30 s, checked on a 15 s tick.
+export const LOCK_STALE_MS = 900_000;
+export const LOCK_RENEW_MS = 30_000;
+/** Is a renewal due? Never renewed, a period passed, or the clock went backwards: yes. */
+export const renewDue = (lastRenewMs, nowMs, periodMs = LOCK_RENEW_MS) =>
+  lastRenewMs == null || nowMs < lastRenewMs || nowMs - lastRenewMs >= periodMs;
+
+// The one folder a spike run creates on fraymus-home, and so the only one it may remove.
+export const REMOTE_SPIKE_ROOT = 'D:\\Models\\forge-spike';
+const STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/;
+/** D:\Models\forge-spike\<stamp>, from the constant and a well-formed run stamp only. */
+export function remoteSpikeDir(stamp) {
+  if (typeof stamp !== 'string' || !STAMP.test(stamp)) throw new Error(`bad run stamp ${JSON.stringify(stamp)}`);
+  return `${REMOTE_SPIKE_ROOT}\\${stamp}`;
+}
+/** Returns the path if it is exactly this run's folder; refuses anything else (parent, another run, a variant spelling). */
+export function assertOwnRemoteDir(path, stamp) {
+  const own = remoteSpikeDir(stamp);
+  if (path !== own) throw new Error(`refusing to remove ${JSON.stringify(path)}: only ${own} belongs to this run`);
+  return own;
+}
+
 /**
  * A Modelfile that is the stock one (`ollama show gpt-oss:20b --modelfile`) with only FROM / ADAPTER changed.
  * Directives keep their order and text; a triple-quoted block (TEMPLATE, SYSTEM, LICENSE…) is copied whole, so a line
