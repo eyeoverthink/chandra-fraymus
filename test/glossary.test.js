@@ -42,6 +42,9 @@ test('the way Vaughn asks reaches the right tools', () => {
     ['check my inbox', 'email.inbox'],
     ['create agents that can review pull requests', 'agent_forge'],
     ['make a 3d model of this character and rig it', 'looks.character_rig'],
+    ['build an app for a todo list with auth', 'app.propose'],
+    ['use the app builder for a multi-file app', 'app.propose'],
+    ['scaffold an app from this milestone build spec', 'app.propose'],
   ];
   for (const [said, tool] of cases) assert.ok(glossaryPins(said).includes(tool), `${said} → ${tool} (got ${glossaryPins(said).join(', ')})`);
 });

@@ -56,6 +56,19 @@ const NODE_CATALOG = [
   { type: 'cognition', desc: 'Intelligence: two-speed cognition pipeline' },
   { type: 'memory_recall', desc: 'Intelligence: recall from Vertiso memory' },
   { type: 'intelligence_cycle', desc: 'Intelligence: full cycle (heart+cognition+consciousness+dream)' },
+  // Creative core (2026-12-07 catalog refresh) — studio / make / looks / world / app
+  { type: 'studio_create', desc: 'Studio/Make: start a checked film, still, or page from a plain-language request (POST /api/studio/create)' },
+  { type: 'studio_status', desc: 'Studio/Make: list recent creation jobs or one job by id (GET /api/studio/create)' },
+  { type: 'make_chain', desc: 'Make chain: run a checked multi-maker chain (POST /api/make-chains/run)' },
+  { type: 'looks_generate', desc: 'Looks: paint a still on fraymus-home from a prompt (POST /api/looks/generate)' },
+  { type: 'looks_convert', desc: 'Looks: restyle a picture or clip (POST /api/looks/convert)' },
+  { type: 'looks_status', desc: 'Looks: list looks, recipes, and recent jobs (GET /api/looks)' },
+  { type: 'world_create', desc: 'World: start a walkable 3D map/page from a place or brief (POST /api/worlds)' },
+  { type: 'world_status', desc: 'World: list recent worlds or one by id (GET /api/worlds)' },
+  { type: 'app_propose', desc: 'App builder: propose a milestone build plan from a written spec (POST /api/agent/apps) — does not write files until approved' },
+  { type: 'creative_brief', desc: 'Creation pipeline: LLM creative brief from a topic' },
+  { type: 'script_writer', desc: 'Creation pipeline: script/shot list from a brief' },
+  { type: 'music_generate', desc: 'Music: generate a soundtrack/song package from a topic' },
 ];
 
 const VALID_TYPES = new Set(NODE_CATALOG.map(n => n.type));

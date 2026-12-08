@@ -2,16 +2,16 @@ import { useEffect, useCallback } from 'react';
 
 const SHORTCUTS = [
   { key: 'k', ctrl: true, action: 'search', label: 'Open search' },
-  { key: '1', ctrl: false, action: 'view:command', label: 'Command Center' },
-  { key: '2', ctrl: false, action: 'view:constellation', label: 'Constellation' },
-  { key: '3', ctrl: false, action: 'view:canvas', label: 'Canvas' },
-  { key: '4', ctrl: false, action: 'view:library', label: 'Library' },
-  { key: '5', ctrl: false, action: 'chat', label: 'Agent Chat' },
-  { key: '6', ctrl: false, action: 'timeline', label: 'Activity Timeline' },
-  { key: '7', ctrl: false, action: 'metrics', label: 'System Metrics' },
-  { key: '8', ctrl: false, action: 'profiles', label: 'Agent Profiles' },
-  { key: '9', ctrl: false, action: 'memory', label: 'Memory Browser' },
-  { key: '0', ctrl: false, action: 'run-history', label: 'Run History' },
+  { key: '1', ctrl: false, action: 'view:create', label: 'Creation Studio' },
+  { key: '2', ctrl: false, action: 'view:command', label: 'Command Center' },
+  { key: '3', ctrl: false, action: 'view:constellation', label: 'Constellation' },
+  { key: '4', ctrl: false, action: 'view:canvas', label: 'Canvas' },
+  { key: '5', ctrl: false, action: 'view:library', label: 'Library' },
+  { key: '6', ctrl: false, action: 'chat', label: 'Agent Chat' },
+  { key: '7', ctrl: false, action: 'timeline', label: 'Activity Timeline' },
+  { key: '8', ctrl: false, action: 'metrics', label: 'System Metrics' },
+  { key: '9', ctrl: false, action: 'profiles', label: 'Agent Profiles' },
+  { key: '0', ctrl: false, action: 'memory', label: 'Memory Browser' },
   { key: 'e', ctrl: true, action: 'evolution', label: 'Evolution Log' },
   { key: 'p', ctrl: true, action: 'pulse', label: 'System Pulse' },
   { key: 'l', ctrl: true, action: 'leaderboard', label: 'Agent Leaderboard' },
@@ -69,34 +69,30 @@ export default function useKeyboardShortcuts({ onAction }) {
       return;
     }
 
-    if (e.key >= '1' && e.key <= '4' && !e.ctrlKey && !e.altKey && !e.metaKey) {
-      const views = ['command', 'constellation', 'canvas', 'library'];
-      onAction(`view:${views[parseInt(e.key) - 1]}`);
+    if (e.key >= '1' && e.key <= '5' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      const views = ['create', 'command', 'constellation', 'canvas', 'library'];
+      onAction(`view:${views[parseInt(e.key, 10) - 1]}`);
       return;
     }
 
-    if (e.key === '5' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (e.key === '6' && !e.ctrlKey && !e.altKey && !e.metaKey) {
       onAction('chat');
       return;
     }
-    if (e.key === '6' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (e.key === '7' && !e.ctrlKey && !e.altKey && !e.metaKey) {
       onAction('timeline');
       return;
     }
-    if (e.key === '7' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (e.key === '8' && !e.ctrlKey && !e.altKey && !e.metaKey) {
       onAction('metrics');
       return;
     }
-    if (e.key === '8' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (e.key === '9' && !e.ctrlKey && !e.altKey && !e.metaKey) {
       onAction('profiles');
       return;
     }
-    if (e.key === '9' && !e.ctrlKey && !e.altKey && !e.metaKey) {
-      onAction('memory');
-      return;
-    }
     if (e.key === '0' && !e.ctrlKey && !e.altKey && !e.metaKey) {
-      onAction('run-history');
+      onAction('memory');
       return;
     }
   }, [onAction]);

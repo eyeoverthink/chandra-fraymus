@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 
 /**
- * Chandra Nexus — Yin Studio Dock (`☯ Yin ↔ Yang Sovereign Bridge`)
- * Connects Chandra (Yang) cleanly to FRAYMUS OS (Yin):
+ * Chandra Nexus — Sovereign Bridge dock (`☯ Yin ↔ Yang Sovereign Bridge`)
+ * Advanced R&D bridge (not the media Creation Studio). Connects Chandra (Yang) cleanly to FRAYMUS OS (Yin):
  *  - Live Yin loopback probe & Studio Film Crew 4-instrument blueprint
  *  - Dissolving Walkie-Talkie (PTT-MCP) ephemeral key generator + red DISSOLVE switch
  *  - Sovereign `.wasm` Cartridge v2 verifier & Multi-Studio Relay counter-signer

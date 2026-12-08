@@ -5,6 +5,7 @@ const WIDGETS = [
   { id: 'system', label: 'System Health', icon: '◈', color: '#22c55e', panel: 'dashboard' },
   { id: 'intelligence', label: 'Intelligence', icon: '♦', color: '#f59e0b', panel: 'intelligence' },
   { id: 'fleet', label: 'Agent Fleet', icon: '⚡', color: '#6366f1', panel: 'fleet' },
+  { id: 'agency', label: 'Agency Frame', icon: '▭', color: '#94a3b8', action: 'agency' },
   { id: 'workflows', label: 'Workflows', icon: '⬡', color: '#8b5cf6', action: 'canvas' },
   { id: 'commerce', label: 'Commerce', icon: '◆', color: '#ec4899', panel: 'commerce' },
   { id: 'memory', label: 'Memory / RSI', icon: '◇', color: '#a78bfa', panel: 'vertiso' },
@@ -17,7 +18,7 @@ const WIDGETS = [
   { id: 'health', label: 'Health Monitor', icon: '♥', color: '#ef4444', panel: 'health' },
   { id: 'media', label: 'Media tools', icon: '▶', color: '#14b8a6', panel: 'media' },
   { id: 'forge', label: 'Forge + Synth', icon: '⚡', color: '#f59e0b', panel: 'forge' },
-  { id: 'creation', label: 'Creation', icon: '✦', color: '#a78bfa', panel: 'creation' },
+  { id: 'creation', label: 'Creation Studio', icon: '✦', color: '#a78bfa', action: 'create' },
   { id: 'email', label: 'Email', icon: '✉', color: '#60a5fa', panel: 'email' },
   { id: 'cast', label: 'Cast', icon: '☺', color: '#f472b6', panel: 'cast' },
   { id: 'bands', label: 'Bands', icon: '♫', color: '#a78bfa', panel: 'bands' },
@@ -277,6 +278,8 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
 
   const handleClick = (w) => {
     if (w.action === 'canvas') onNavigate?.('canvas');
+    else if (w.action === 'create') onNavigate?.('create');
+    else if (w.action === 'agency') onNavigate?.('agency');
     else if (w.panel) onOpenDrawer?.(w.panel, w.label);
   };
 

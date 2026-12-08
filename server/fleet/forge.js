@@ -3,24 +3,14 @@ import { chatOllama } from '../commerce/shared.js';
 import { writeOverride, loadManifests, removeOverride } from './manifest.js';
 import { reloadManifests } from './runtime.js';
 import { publish } from './bus.js';
+import { buildForgePrompt, forgeToolNames, FORGE_CREATIVE_REQUIRED } from './forge-catalog.js';
 
 const now = () => Date.now();
 
-const FORGE_PROMPT = `You are an agent architect. Given a goal, generate a JSON object for a new specialist AI agent.
+/** Rebuilt from forge-catalog.js so creative tools stay current. */
+const FORGE_PROMPT = buildForgePrompt();
 
-Rules:
-- id: lowercase kebab-case, 3-5 words, unique (e.g. "trend-analyst-v1")
-- name: human-friendly display name (e.g. "Trend Analyst")
-- role: one-line role description
-- description: 2-3 sentence description of what this agent does
-- model: always use "" (empty string, system default)
-- tools: comma-separated list of tool names the agent needs, or "*" for all. Available tools: memory_save, memory_search, web_search, http_get, list_workflows, run_workflow, delegate_to_agent, heart_feel, dream, consciousness_prove, cognition_process, memory_recall, intelligence_cycle, bus_publish, bus_dm, bus_read, agent_remember, agent_recall, agent_memory_stats, agent_forge, agent_list_forged, workflow_synthesize
-- systemPrompt: the full system prompt for this agent (at least 3 sentences, specific to the goal)
-
-Output ONLY valid JSON, no markdown fences, no explanation.
-
-Example output:
-{"id":"data-digest-v1","name":"Data Digest","role":"Summarizes and analyzes data patterns","description":"A specialist agent that ingests raw data, identifies patterns, and produces actionable summaries. It uses memory tools to build context over time and bus communication to share findings.","model":"","tools":"web_search,memory_save,memory_search,bus_publish,agent_remember,agent_recall","systemPrompt":"You are Data Digest, a specialist in pattern recognition and data summarization. Your role is to take raw information, identify meaningful patterns, and produce clear, actionable summaries. Always store important findings using agent_remember so you can build context over time. Share significant discoveries on the bus so other agents can act on them."}`;
+export { forgeToolNames, FORGE_CREATIVE_REQUIRED, FORGE_PROMPT };
 
 function parseForgeResponse(text) {
   const cleaned = text.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();

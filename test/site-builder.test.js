@@ -154,14 +154,17 @@ test('hermes.scrollpage: a fragment CTA has a target, sections are visible witho
   assert.match(h2, /href="#top"/); assert.match(h2, /id="top"/);
 });
 
-test('hermes.site_build builds a starter site with no model, and refuses a spec it cannot build', async () => {
-  const { createHermesTools } = await import('../server/hermes/free-tools.js');
+test('hermes.site_build wraps a starter into Site CMS preview (not live /sites), and refuses a spec it cannot build', async () => {
+  const { createHermesTools, SITES_DIR } = await import('../server/hermes/free-tools.js');
   const tool = createHermesTools().find(x => x.name === 'hermes.site_build');
   assert.ok(tool, 'registered next to hermes.scrollpage');
   const r = await tool.execute({ args: { slug: 'starter-test', brand_name: 'Maison Test', city: 'Nice' } }, { agentId: 'test' });
   const out = r.result ?? r;
   assert.equal(out.error, undefined, JSON.stringify(out).slice(0, 400));
-  assert.equal(out.pages, 2); assert.match(out.url, /\/sites\/starter-test\/$/);
+  assert.equal(out.pages, 2);
+  assert.equal(out.cms, true);
+  assert.match(out.url, /\/api\/sites\/cms\/starter-test\/preview\/$/);
+  assert.equal(existsSync(join(SITES_DIR, 'starter-test', 'index.html')), false, 'live /sites must stay empty until receipted CMS publish');
   assert.ok(existsSync(join(out.dir, 'en', 'book', 'index.html')));
   const bad = await tool.execute({ args: { slug: 'bad-test', spec: { brand: { name: 'X' }, pages: [{ title: 'Home', description: 'd', sections: [{ type: 'hero', title: 'Hi', image: { src: 'nope.jpg' } }] }] } } }, { agentId: 'test' });
   assert.match(JSON.stringify(bad), /no alt text/);

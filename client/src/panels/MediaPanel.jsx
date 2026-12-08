@@ -801,8 +801,8 @@ export default function MediaPanel() {
         <h2 style={{ fontSize: 20, fontWeight: 700, color: '#a78bfa', margin: 0 }}>Media tools</h2>
         <p style={{ fontSize: 12, color: '#888', marginTop: 6, lineHeight: 1.6 }}>
           Hands-on tools for one file at a time (pictures, video, speech, listening, reading text) and the machines media work runs on.
-          To make something from an idea — films, looks, music, worlds, games, episodes, chains — use the <b>Creation</b> panel;
-          everything finished is in the <b>Library</b> shelf.
+          To make something from an idea — films, commercials, looks, music, worlds, games, episodes, chains — open <b>Creation Studio</b> in the top nav;
+          everything finished is in the <b>Library</b> shelf (studio jobs, looks, music, sites, app builds, media files).
         </p>
       </div>
 
