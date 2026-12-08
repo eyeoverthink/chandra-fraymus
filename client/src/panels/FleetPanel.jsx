@@ -97,6 +97,24 @@ export default function FleetPanel({ wsEvent }) {
     }
   };
 
+  // Staff alerts: an emergency raised by a clinical agent stays here until a staff member acknowledges it
+  // (GET /api/fleet/alerts?open=1; refreshed on each `staff_alert` / `emergency_referral` event and every 30 s).
+  const [alerts, setAlerts] = useState([]);
+  const loadAlerts = useCallback(() => {
+    fetch('/api/fleet/alerts?open=1').then(r => r.json()).then(d => setAlerts(d.alerts || [])).catch(e => setError(`Could not load staff alerts: ${e.message}`));
+  }, []);
+  useEffect(() => { loadAlerts(); const t = setInterval(loadAlerts, 30_000); return () => clearInterval(t); }, [loadAlerts]);
+  useEffect(() => {
+    if (wsEvent?.type === 'fleet' && ['staff_alert', 'emergency_referral'].includes(wsEvent.payload?.type)) loadAlerts();
+  }, [wsEvent, loadAlerts]);
+  const ackAlert = async (id) => {
+    try {
+      const res = await fetch(`/api/fleet/alerts/${encodeURIComponent(id)}/ack`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      loadAlerts();
+    } catch (e) { setError(`Could not acknowledge the alert: ${e.message}`); }
+  };
+
   const roleColor = role => {
     if (role === 'assistant') return '#a78bfa';
     if (role === 'user') return '#6366f1';
@@ -107,6 +125,20 @@ export default function FleetPanel({ wsEvent }) {
   return (
     <div style={{ padding: 24 }}>
       <h2 style={{ fontSize: 20, fontWeight: 700, color: '#a78bfa', marginBottom: 20 }}>Agent Fleet — {agents.length} Agents</h2>
+      {alerts.length > 0 && (
+        <div role="alert" style={{ background: '#450a0a', border: '2px solid #dc2626', borderRadius: 8, padding: '10px 14px', marginBottom: 16 }}>
+          <div style={{ color: '#fca5a5', fontWeight: 700, fontSize: 14, marginBottom: 6 }}>Urgent: {alerts.length} possible medical emergenc{alerts.length === 1 ? 'y' : 'ies'} waiting for staff</div>
+          {alerts.map(a => (
+            <div key={a.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, fontSize: 13, color: '#fee2e2', padding: '4px 0' }}>
+              <span>
+                {new Date(a.createdAt).toLocaleString()} · {a.agentId || 'agent'} · {String(a.rule || '').replace(/^emergency\./, '')}{a.lang ? ` · ${a.lang}` : ''}
+                {a.threadId && <button onClick={() => openThread(a.threadId)} style={{ marginLeft: 8, background: 'none', border: 'none', color: '#93c5fd', cursor: 'pointer', textDecoration: 'underline' }}>open conversation</button>}
+              </span>
+              <button onClick={() => ackAlert(a.id)} style={{ background: '#dc2626', color: '#fff', border: 'none', borderRadius: 6, padding: '4px 10px', cursor: 'pointer', fontSize: 12 }}>Acknowledge</button>
+            </div>
+          ))}
+        </div>
+      )}
       {error && (
         <div style={{ background: '#2d1b1b', border: '1px solid #5b2b2b', padding: '8px 12px', color: '#f87171', fontSize: 13, marginBottom: 12, display: 'flex', justifyContent: 'space-between' }}>
           <span>{error}</span>

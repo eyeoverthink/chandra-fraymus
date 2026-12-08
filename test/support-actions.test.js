@@ -39,39 +39,39 @@ test('policy: in window and under the limit is allowed; window, limit and final 
 
 test('perform: allowed refund executes once with a receipt that verifies; out-of-policy refunds wait for a person', async () => {
   const { backend, actions } = make();
-  const r = await actions.perform('refund', { orderId: 'ORD-1001', amount: 60 }, { idempotencyKey: 'k1' });
+  const r = await actions.perform('refund', { orderId: 'ORD-1001', amount: 60 }, { idempotencyKey: 'k1', customerId: 'c1' });
   assert.equal(r.executed, true);
   assert.equal(backend.snapshot().refunds.length, 1);
   assert.equal(actions.verify(r.actionId).outcome, 'verified');
 
-  const held = await actions.perform('refund', { orderId: 'ORD-1002', amount: 60 }, { idempotencyKey: 'k2' });
+  const held = await actions.perform('refund', { orderId: 'ORD-1002', amount: 60 }, { idempotencyKey: 'k2', customerId: 'c1' });
   assert.equal(held.executed, false); assert.equal(held.needsApproval, true);
   assert.equal(backend.snapshot().refunds.length, 1);
   // the same key, now approved by a person, executes once
-  const ok = await actions.perform('refund', { orderId: 'ORD-1002', amount: 60 }, { idempotencyKey: 'k2', approvedBy: 'human' });
+  const ok = await actions.perform('refund', { orderId: 'ORD-1002', amount: 60 }, { idempotencyKey: 'k2', customerId: 'c1', approvedBy: 'human' });
   assert.equal(ok.executed, true); assert.equal(ok.approvedBy, 'human');
   assert.equal(actions.verify(ok.actionId).outcome, 'verified');
-  const denied = await actions.perform('refund', { orderId: 'ORD-1005', amount: 10 }, { idempotencyKey: 'k3', approvedBy: 'human' });
+  const denied = await actions.perform('refund', { orderId: 'ORD-1005', amount: 10 }, { idempotencyKey: 'k3', customerId: 'c3', approvedBy: 'human' });
   assert.equal(denied.executed, false); assert.equal(denied.decision, 'deny');   // approval cannot override a hard deny
   assert.equal(backend.snapshot().refunds.length, 2);
 });
 
 test('idempotency: a retried call is replayed, a reused key with other arguments is refused', async () => {
   const { backend, actions } = make();
-  const a = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'same' });
-  const b = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'same' });
+  const a = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'same', customerId: 'c1' });
+  const b = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'same', customerId: 'c1' });
   assert.equal(b.replayed, true); assert.equal(b.actionId, a.actionId);
   assert.equal(backend.snapshot().refunds.length, 1);
-  const c = await actions.perform('refund', { orderId: 'ORD-1001', amount: 30 }, { idempotencyKey: 'same' });
+  const c = await actions.perform('refund', { orderId: 'ORD-1001', amount: 30 }, { idempotencyKey: 'same', customerId: 'c1' });
   assert.equal(c.executed, false); assert.match(c.error, /idempotency key/);
   assert.equal(backend.snapshot().refunds.length, 1);
 });
 
 test('idempotency: the backend commits then times out; the retry reconciles instead of refunding again', async () => {
   const { backend, actions } = make({ failAfterCommit: new Set(['ORD-1001']) });
-  const first = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'flaky' });
+  const first = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'flaky', customerId: 'c1' });
   assert.equal(first.executed, false); assert.equal(first.unknown, true);
-  const retry = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'flaky' });
+  const retry = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'flaky', customerId: 'c1' });
   assert.equal(retry.executed, true); assert.equal(retry.reconciled, true);
   assert.equal(backend.snapshot().refunds.length, 1);
   assert.equal(actions.verify(retry.actionId).outcome, 'verified');
