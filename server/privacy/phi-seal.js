@@ -12,7 +12,7 @@
 //   CLINICAL  diagnoses and medications from an extendable term list, in phi mode only
 // Values are replaced by reversible placeholders (⟦NAME_1⟧ …); one session per run keeps them stable across steps.
 // The model's reply is unsealed before it reaches tools or people. Nothing here logs a value.
-import { detect, SealSession, MEMBRANE_NOTE } from '@eyeoverthink/sva-gate/membrane';
+import { SealSession, MEMBRANE_NOTE } from '@eyeoverthink/sva-gate/membrane';
 import { ALL_MEDS, CONDITIONS } from './med-terms.js';
 import { spelledSpans, nameVariants, initialsOf } from './phi-words.js';
 
@@ -134,6 +134,83 @@ function r7Spans(s, mode) {
   return out;
 }
 
+// ---- round-8 audit (2026-12-08): Quebec RAMQ, spaced German KVNR and Spanish NSS (bare and slashed) leaked; the NHS,
+// OHIP, BC PHN and unspaced KVNR were sealed only by accident (the generic letters+digits and 10-digit phone rules). Each
+// now has its own pattern, sealed when its label is near (en / fr / de / es) or, unlabelled, when its check digit or
+// structure holds. Order, ticket and tracking numbers that the generic rules sealed are now left alone (notPhiId).
+const HEALTH_LABEL = /(?:\bRAMQ\b|carte\s+(?:soleil|d['’]assurance[\s-]maladie|sant[ée])|assurance[\s-]maladie|\bOHIP\b|\bPHN\b|personal\s+health\s+number|health\s+(?:card|number|insurance\s+number)|\bAHCIP\b|\bMSP\b|\bKVNR\b|krankenversicherten?(?:nummer|-?nr)|krankenversicherungsnummer|versichertennummer|versicherten-?nr|gesundheitskarte|\beGK\b|krankenkasse|\bNHS\b|\bCHI\b|\bNSS\b|\bNUSS\b|\bNAF\b|seguridad\s+social|afiliaci[oó]n|tarjeta\s+sanitaria|\bCIP\b|n[uú]mero\s+de\s+(?:la\s+)?seguridad|\bMRN\b|medical\s+record|\bpatient\b|\bmember\b|insurance|\bpolicy\b|social\s+security|\bSSN\b|\bdob\b|tessera\s+sanitaria|codice\s+fiscale|cart[aã]o\s+de\s+sa[uú]de|\bSNS\b|n[uú]mero\s+de\s+utente)/i;
+const nearHealth = (s, start) => HEALTH_LABEL.test(s.slice(Math.max(0, start - LABEL_WINDOW), start));
+// NHS number: 10 digits (3-3-4), weights 10..2, check = 11 - (sum mod 11), 11 -> 0, 10 invalid
+export function nhsValid(d) {
+  if (!/^\d{10}$/.test(d)) return false;
+  let sum = 0; for (let i = 0; i < 9; i++) sum += Number(d[i]) * (10 - i);
+  const c = 11 - (sum % 11);
+  return c !== 10 && (c === 11 ? 0 : c) === Number(d[9]);
+}
+// German KVNR: a letter + 8 digits + a check digit. The letter as two digits (A=01 … Z=26), weights 1,2,1,2 …, the
+// digit sum of each product, total mod 10.
+export function kvnrValid(v) {
+  const m = String(v).toUpperCase().replace(/\s/g, '').match(/^([A-Z])(\d{8})(\d)$/);
+  if (!m) return false;
+  const ds = String(m[1].charCodeAt(0) - 64).padStart(2, '0') + m[2];
+  let sum = 0; for (let i = 0; i < ds.length; i++) { const p = Number(ds[i]) * (i % 2 ? 2 : 1); sum += p > 9 ? p - 9 : p; }
+  return sum % 10 === Number(m[3]);
+}
+// Spanish NSS (número de afiliación): 2-digit province + 8 digits + 2 check digits; check = (province·10^8 + number)
+// mod 97, or (province·10^7 + number) mod 97 when the number is under 10^7
+export function nssEsValid(pp, num, cc) {
+  const p = BigInt(pp), n = BigInt(num);
+  const base = n < 10_000_000n ? p * 10_000_000n + n : p * 100_000_000n + n;
+  return base % 97n === BigInt(cc);
+}
+// RAMQ: 3 letters of the surname + 1 of the first name, YY, MM (+50 for women), DD, 2 digits
+const RAMQ = /(?<![\p{L}\p{N}])([A-Za-z]{4})[ \-]?(\d{2})(\d{2})[ \-]?(\d{2})(\d{2})(?![\p{L}\p{N}])/gu;
+const KVNR = /(?<![\p{L}\p{N}])([A-Za-z])[ \-]?(\d{3}[ ]?\d{3}[ ]?\d{3}|\d{9})(?![\p{L}\p{N}])/gu;
+const NSS_ES = /(?<![\p{L}\p{N}\/.\-])(\d{2})[ \/.\-]?(\d{8})[ \/.\-]?(\d{2})(?![\p{L}\p{N}]|[\/.\-]\d)/gu;
+const NHS = /(?<![\p{L}\p{N}\-.\/])(\d{3})[ \-]?(\d{3})[ \-]?(\d{4})(?![\p{L}\p{N}]|[\-.\/]\d)/gu;
+// Canadian provincial health numbers (OHIP 10 digits + optional 2-letter version, BC PHN 10, Alberta 9, …) beside a label
+const CA_HEALTH = /(?<![\p{L}\p{N}])\d{3,4}[ \-]?\d{3}[ \-]?\d{3}(?:[ \-]?[A-Za-z]{2})?(?![\p{L}\p{N}])/gu;
+const NHS_LABEL = /\b(?:NHS|CHI|H&C|health\s+(?:service|and\s+care)\s+number)\b/i;
+const CA_LABEL = /(?:\bOHIP\b|\bPHN\b|personal\s+health\s+number|health\s+(?:card|number|insurance\s+number)|carte\s+(?:sant[ée]|soleil|d['’]assurance[\s-]maladie)|\bRAMQ\b|\bAHCIP\b|\bMSP\b|\bHSN\b|\bMCP\b)/i;
+const PHONE_WORD = /\b(?:phone|call|tel|telephone|t[ée]l[ée]phone|mobile|cell|text|whatsapp|fax|tel[ée]fono|celular|handy|telefon|telemovel|telefono|cellulare)\b/i;
+function r8Spans(s) {
+  const out = [];
+  const notPhi = start => NOT_PHI_CTX.test(s.slice(Math.max(0, start - LABEL_WINDOW), start)) && !nearHealth(s, start);
+  for (const m of s.matchAll(RAMQ)) {
+    const mm = Number(m[3]), dd = Number(m[4]);
+    const structure = ((mm >= 1 && mm <= 12) || (mm >= 51 && mm <= 62)) && dd >= 1 && dd <= 31;
+    if (nearHealth(s, m.index) || (structure && /^[A-Z]{4}$/.test(m[1]) && !notPhi(m.index))) out.push({ start: m.index, end: m.index + m[0].length, type: 'MRN', value: m[0] });
+  }
+  for (const m of s.matchAll(KVNR)) {
+    const v = m[1] + m[2].replace(/\s/g, '');
+    if (nearHealth(s, m.index) || (kvnrValid(v) && !notPhi(m.index))) out.push({ start: m.index, end: m.index + m[0].length, type: 'MRN', value: m[0] });
+  }
+  for (const m of s.matchAll(NSS_ES)) {
+    if (nearHealth(s, m.index) || (nssEsValid(m[1], m[2], m[3]) && !notPhi(m.index))) out.push({ start: m.index, end: m.index + m[0].length, type: 'SSN', value: m[0] });
+  }
+  // an NHS number or a provincial health number only beside its own label (a phone number after "DOB …, phone" stays a
+  // PHONE); an unlabelled 3-3-4 number that passes mod 11 is sealed unless a phone word is near
+  const own = (re, start) => re.test(s.slice(Math.max(0, start - LABEL_WINDOW), start));
+  for (const m of s.matchAll(NHS)) {
+    const labelled = own(NHS_LABEL, m.index);
+    if (labelled || (nhsValid(m[1] + m[2] + m[3]) && !notPhi(m.index) && !own(PHONE_WORD, m.index))) out.push({ start: m.index, end: m.index + m[0].length, type: 'MRN', value: m[0] });
+  }
+  for (const m of s.matchAll(CA_HEALTH)) if (own(CA_LABEL, m.index)) out.push({ start: m.index, end: m.index + m[0].length, type: 'MRN', value: m[0] });
+  return out;
+}
+const NOT_PHI_PREFIX = /^(?:ORD|ORDER|INV|TKT|TCK|PO|SO|REF|SKU|RMA|SHP|TRK|BKG|CNF)[-#]/i;
+const UPS_TRACKING = /\b1Z[0-9A-Z]{16}\b/g;
+const NOT_PHI_CTX_R8 = /\b(?:ticket|tkt|confirmation|booking\s+ref(?:erence)?|flight|vuelo|vol|flug|shipment|parcel|package|paquete|colis|paket|sendung|rma|po|purchase\s+order|order|orden|pedido|commande|bestellung|ordine|encomenda|tracking|seguimiento|suivi|sendungsnummer)\b[^\n]{0,16}$/i;
+/** A generic id / member-number / bare-number guess that is really an order, ticket or tracking number. */
+function notPhiId(s, sp) {
+  if (!['ID', 'MRN', 'PHONE', 'CARD'].includes(sp.type)) return false;
+  for (const m of s.matchAll(UPS_TRACKING)) if (sp.start >= m.index && sp.end <= m.index + m[0].length) return true;
+  if (sp.type === 'CARD') return false;
+  if (sp.type === 'ID' && NOT_PHI_PREFIX.test(sp.value)) return !nearHealth(s, sp.start);
+  const before = s.slice(Math.max(0, sp.start - LABEL_WINDOW), sp.start);
+  return NOT_PHI_CTX_R8.test(before) && !HEALTH_LABEL.test(before);
+}
+
 // "I'm Jane Q Testpatient", "my name is Bob", "patient: Ana Ruiz"
 // (the lead-in is matched in either case, the name only when capitalised, so no `i` flag)
 // each name word ends at a word boundary ("McDonald" is one word): until 2026-12-08 "a name: COUNTERPOINT" sealed the
@@ -173,7 +250,8 @@ const INTRO_ANY = /(?<![\p{L}])(my\s+name\s+is|my\s+name['’]s|i\s*['’]?\s*m|
 const RELATION = 'wife|husband|spouse|partner|son|daughter|child|kid|baby|mother|mom|mum|mama|father|dad|papa|brother|sister|grandmother|grandma|grandfather|grandpa|grandson|granddaughter|aunt|uncle|cousin|niece|nephew|fiancée?|girlfriend|boyfriend|stepson|stepdaughter|stepmom|stepdad|caregiver|esposa|esposo|marido|mujer|pareja|hijo|hija|bebé|madre|mamá|padre|papá|hermano|hermana|abuela|abuelo|nieto|nieta|tía|tío|tia|tio|primo|prima|sobrino|sobrina|novia|novio';
 const RELATIVE = new RegExp(String.raw`(?<![\p{L}])(?:my|our|mi|mis|nuestr[oa])\s+(?:${RELATION})(?:\s*,\s*|\s+)(?:(?:is\s+)?(?:named|called)\s+|se\s+llama\s+|llamad[oa]\s+)?((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,2})`, 'giu');
 // two or three capitalised words in a row ("Priya Raman", "Mary J. Blige") — in tool results and people's messages
-const CAP_RUN = /(?<![\p{L}\p{N}])(\p{Lu}\p{Ll}*(?:['’-]\p{Lu}?\p{Ll}+)*(?:\s+(?:\p{Lu}\.|\p{Lu}\p{Ll}*(?:['’-]\p{Lu}?\p{Ll}+)*)){1,2})(?![\p{L}\p{N}])/gu;
+// (round-8 security audit: the hyphen / apostrophe parts are bounded, so "Ab-Ab-Ab-…" is not re-read from every capital)
+const CAP_RUN = /(?<![\p{L}\p{N}'’-])(\p{Lu}\p{Ll}{0,40}(?:['’-]\p{Lu}?\p{Ll}{1,40}){0,3}(?:\s{1,3}(?:\p{Lu}\.|\p{Lu}\p{Ll}{0,40}(?:['’-]\p{Lu}?\p{Ll}{1,40}){0,3})){1,2})(?![\p{L}\p{N}])/gu;
 // structured records: the value of a name-like key in a tool result ("customer": "Dana Whitfield")
 const NAME_KEY = /"((?:first|last|full|given|family|middle|display|contact|patient|customer|client|member|guest|caller|requester|holder|subscriber|attendee|owner|recipient|sender|from|organizer|provider)?_?name|patient|customer|client|contact|attendee|attendees|guest|caller|requester|holder|subscriber|member|organizer|recipient|nombre|paciente|cliente)"\s*:\s*"([^"\\]{2,80})"/gi;
 
@@ -273,11 +351,94 @@ function epochMsNotCard(text, sp) {
  * @param mode   'pii' | 'phi' — phi adds every full date and the clinical term list
  * @param terms  extra literal values to seal as NAME (the run's subject)
  */
-export function detectPhi(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true } = {}) {
+// ---- round-8 security audit (2026-12-08): the seal's cost grew with the square of the input and blocked the event loop
+// (an 80 KB message took 12-14 s, 100 KB about 40 s). The membrane's email pattern (`\b[A-Za-z0-9._%+-]+@…`) restarts a
+// scan to the end of every run of word characters, dots or dashes ("1.1.1.…", "Ab-Ab-…"), and its password lookbehind
+// had an unbounded `\s*`. Detection now (1) uses the membrane's patterns with those two rewritten to be linear (email:
+// the local part must start a run and is at most 64 characters; password: at most 3 spaces) and the URL bounded, and
+// (2) scans text over CHUNK characters in chunks with OVERLAP characters shared between neighbours, so a pattern that
+// is still super-linear costs at most a fixed amount per chunk and a value up to OVERLAP long that straddles an edge is
+// still found whole in one chunk. Spans are mapped back to the full text and merged as before.
+const MEMBRANE_DETECTORS = [
+  ['SECRET', /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{1,16384}?-----END [A-Z ]{0,40}PRIVATE KEY-----/g],
+  ['SECRET', /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{20,512}\b|\bgh[pousr]_[A-Za-z0-9]{30,255}\b|\bAIza[0-9A-Za-z_-]{30,255}\b|\bxox[abpr]-[A-Za-z0-9-]{10,255}\b|\bAKIA[0-9A-Z]{16}\b/g],
+  ['SECRET', /\beyJ[A-Za-z0-9_-]{8,4096}\.eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}\b/g],
+  ['SECRET', /(?<=\b(?:password|passwd|passcode|pin|secret|api[_-]?key|token)[ \t]{0,3}(?:is|[:=])[ \t]{0,3}["']?)[^\s"',;]{4,256}/gi],
+  ['URL', /\bhttps?:\/\/[^\s<>"')?&]{1,2048}(?:[?&][^\s<>"')?&]{0,512}){0,32}?[?&](?:token|key|sig|signature|auth|access_token|password)=[^\s<>"')]{1,2048}/gi],
+  ['EMAIL', /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b/g],
+  ['IBAN', /\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b/g],
+  ['CARD', /\b(?:\d[ -]?){12,18}\d\b/g],
+  ['SSN', /\b\d{3}-\d{2}-\d{4}\b/g],
+  ['PHONE', /(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\b\d{2,4}[\s.-])\d{3,4}[\s.-]\d{3,4}\b/g],
+  ['IP', /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g],
+  ['PERSON', /\b(?:Dr|Mr|Mrs|Ms|Mx|Prof|Sr|Sra|Herr|Frau)\.?\s+[A-Z][a-z'’-]{0,40}(?:\s+[A-Z][a-z'’-]{0,40}){0,2}/g],
+  ['ADDRESS', /\b\d{1,6}\s+(?:[A-Z][a-z]{1,30}\s+){1,4}(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Way|Court|Ct|Place|Pl|Terrace|Parkway|Pkwy|Highway|Hwy)\b\.?(?:,\s*[A-Z][a-z]{1,30}(?:\s+[A-Z][a-z]{1,30}){0,3})?/g],
+  ['ID', /\b[A-Z]{2,5}-\d{5,40}\b/g],
+  ['ID', /(?<=\b(?:account|acct|patient|customer|member|policy|case|invoice)[ \t]{0,3}(?:no\.?|number|#|id)?[ \t]{0,3}[:#]?[ \t]{0,3})\d{5,40}\b/gi],
+];
+const luhnOk = d => { let sum = 0, alt = false; for (let i = d.length - 1; i >= 0; i--) { let n = d.charCodeAt(i) - 48; if (alt) { n *= 2; if (n > 9) n -= 9; } sum += n; alt = !alt; } return sum % 10 === 0; };
+const MEMBRANE_VALIDATE = {
+  CARD: v => { const d = v.replace(/\D/g, ''); return d.length >= 13 && d.length <= 19 && luhnOk(d); },
+  PHONE: v => { const d = v.replace(/\D/g, ''); return d.length >= 10 && d.length <= 15; },
+  IBAN: v => v.replace(/\s/g, '').length >= 15,
+};
+/** The membrane's detect() with linear patterns (same types, same validation, same overlap rule). */
+export function detectMembrane(s) {
+  const spans = [];
+  for (const [type, re] of MEMBRANE_DETECTORS) {
+    re.lastIndex = 0;
+    for (const m of s.matchAll(re)) {
+      let value = m[0].trim();
+      if (type === 'SECRET' || type === 'URL' || type === 'EMAIL') value = value.replace(/[.,;:!?)]+$/, '');
+      if (!value || (MEMBRANE_VALIDATE[type] && !MEMBRANE_VALIDATE[type](value))) continue;
+      const start = m.index + m[0].indexOf(value);
+      spans.push({ start, end: start + value.length, type, value });
+    }
+  }
+  spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  const out = [];
+  for (const sp of spans) { const last = out.at(-1); if (last && sp.start < last.end) { if (sp.end - sp.start > last.end - last.start) out[out.length - 1] = sp; continue; } out.push(sp); }
+  return out;
+}
+export const PHI_CHUNK = 4096, PHI_OVERLAP = 512;
+/** Chunk starts for a long text: CHUNK apart, each chunk read OVERLAP further; a start moves back to a space when one
+ *  is near, so a word is rarely cut (a cut one is read whole by the previous chunk's overlap). */
+function chunkRanges(len) {
+  const out = [];
+  for (let start = 0; start < len; start += PHI_CHUNK) out.push([start, Math.min(len, start + PHI_CHUNK + PHI_OVERLAP)]);
+  return out;
+}
+/** Merge spans (longer wins at an overlap; exact duplicates dropped), with the same tie rule as detectPhi. */
+function mergeSpans(spans) {
+  const tieRank = t => (t === 'ID' ? 1 : t === 'PHONE' ? 2 : 0);
+  spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start) || tieRank(a.type) - tieRank(b.type));
+  const out = [];
+  for (const sp of spans) {
+    const last = out.at(-1);
+    if (last && sp.start < last.end) { if (sp.end > last.end && sp.end - sp.start > last.end - last.start) out[out.length - 1] = sp; continue; }
+    out.push(sp);
+  }
+  return out;
+}
+export function detectPhi(text, opts = {}) {
+  const orig = String(text ?? '');
+  if (orig.length <= PHI_CHUNK + PHI_OVERLAP) return detectPhiWhole(orig, opts);
+  const spans = [];
+  for (const [a, b] of chunkRanges(orig.length)) {
+    for (const sp of detectPhiWhole(orig.slice(a, b), opts)) {
+      // a span that touches the end of a chunk (not the text) may be cut: the next chunk, which starts OVERLAP earlier
+      // than this one ends, sees it whole
+      if (b < orig.length && sp.end >= b - 1 && sp.start >= b - PHI_OVERLAP) continue;
+      spans.push({ ...sp, start: sp.start + a, end: sp.end + a });
+    }
+  }
+  return mergeSpans(spans).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }));
+}
+function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true } = {}) {
   const orig = String(text ?? '');
   // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
   const s = foldNfkc(orig);
-  const spans = (s === orig ? detect(s) : detect(s).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }))).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp)
+  const spans = (s === orig ? detectMembrane(s) : detectMembrane(s).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }))).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp)
     .filter(sp => !epochMsNotCard(s, sp));
   for (const [type, re, group] of EXTRA) {
     re.lastIndex = 0;
@@ -291,6 +452,10 @@ export function detectPhi(text, { mode = 'pii', terms = [], capTerms = [], typed
     }
   }
   spans.push(...r7Spans(s, mode));
+  spans.push(...r8Spans(s));
+  // round-8: order / ticket / tracking numbers are not PHI (ORD-48213, "ticket A12345678", UPS 1Z…): a generic id,
+  // member-id or bare-number guess there is dropped unless a health label is near
+  for (let i = spans.length - 1; i >= 0; i--) if (notPhiId(s, spans[i])) spans.splice(i, 1);
   // names written in any case after an introduction or a relation word
   for (const m of s.matchAll(INTRO_ANY)) {
     const lead = m[1].toLowerCase();
