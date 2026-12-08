@@ -242,6 +242,23 @@ test('a moment of pressure is waited out; pressure that lasts still stops the bu
   assert.equal(waited, 3);   // 90 s / 30 s, then it gives up
 });
 
+test('a build stopped by pressure says what the pressure is, and is retried however often it happens', async () => {
+  const id = person('Ines Varga');
+  const m = makers();
+  await buildPerson(id, { makers: m });
+  await chooseVoice(id, 1, { base });
+  for (let i = 0; i < 5; i++) {
+    const m2 = makers({ constrained: () => true });
+    m2.sleep = async () => {}; m2.pressureWaitMs = 0;
+    m2.pressureWhy = () => ['the local Ollama is not answering'];
+    const r = await buildPerson(id, { makers: m2 });
+    assert.equal(r.why, 'resource pressure: the local Ollama is not answering');
+  }
+  const log = entityLog(id, { limit: 500 }).filter(l => l.action === 'build_failed');
+  assert.equal(JSON.parse(log[0].detail).retry, true);
+  assert.equal(entityLog(id, { limit: 500 }).filter(l => l.action === 'build_giving_up').length, 0);
+});
+
 test('the same step failing for the same reason three times is not retried the fourth time', async () => {
   const id = person('Dov Tay');
   await buildPerson(id, { makers: makers() });

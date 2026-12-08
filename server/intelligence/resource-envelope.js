@@ -28,6 +28,7 @@ import { DATA_DIR } from '../config.js';
 import { OLLAMA_URL } from '../config.js';
 import { getAutonomyModifiers } from './consciousness-gate.js';
 import { getSchedulerStatus } from './ollama-scheduler.js';
+import { observeOllama } from './ollama-watchdog.js';
 
 const now = () => Date.now();
 
@@ -239,6 +240,7 @@ async function envelopeCycle() {
     ollamaDropped: resources.ollamaQueue.dropped,
   };
   envelopeState.lastReadAt = now();
+  observeOllama(resources.ollamaLatency.available, { url: OLLAMA_URL });
   envelopeState.fatigueLevel = +fatigue.toFixed(3);
 
   // Pressure spike detection
@@ -347,21 +349,35 @@ export function getResourcePressure() {
   };
 }
 
-export function isResourceConstrained() {
-  if (envelopeState.lastPressure >= 0.6) return true;
+/**
+ * Why a reading counts as "under pressure", in words, one per resource at its critical mark (empty = not constrained).
+ * Named so a stopped build says what stopped it (2026-12-07: the local Ollama was down 12 hours and every cast build
+ * failed only with "resource pressure").
+ */
+export function pressureReasons(pressure, r) {
+  const out = [];
   // Per-resource critical check: a single resource at its critical threshold
   // should suppress expensive actions even if aggregate pressure is low
-  const r = envelopeState.lastResources;
-  if (!r || typeof r !== 'object') return false;
-  if (r.heapMB >= RESOURCE_BUDGETS.heapMB.critical) return true;
-  // Database file size is a warning, not a stop (Vaughn, 2026-12-06): at 1,801 MB it crossed the 1,800 MB "critical" mark
-  // and silently paused every autonomous action (goals, builder, study, motor, pollers) while pressure read LOW. The file
-  // sits on a 12 TB drive and uses no card or CPU; it still adds up to 0.10 to aggregate pressure and shows in status.
-  if (r.concurrentRuns >= RESOURCE_BUDGETS.concurrentRuns.critical) return true;
-  if (r.ollamaLatencyMs >= RESOURCE_BUDGETS.ollamaLatencyMs.critical) return true;
-  if (r.busMessagesPerMin >= RESOURCE_BUDGETS.busBacklog.critical) return true;
-  if (r.ollamaQueueRatio >= RESOURCE_BUDGETS.ollamaQueue.critical) return true;
-  return false;
+  if (r && typeof r === 'object') {
+    if (r.heapMB >= RESOURCE_BUDGETS.heapMB.critical) out.push(`Chandra's memory is at ${r.heapMB} MB`);
+    // Database file size is a warning, not a stop (Vaughn, 2026-12-06): at 1,801 MB it crossed the 1,800 MB "critical" mark
+    // and silently paused every autonomous action (goals, builder, study, motor, pollers) while pressure read LOW. The file
+    // sits on a 12 TB drive and uses no card or CPU; it still adds up to 0.10 to aggregate pressure and shows in status.
+    if (r.concurrentRuns >= RESOURCE_BUDGETS.concurrentRuns.critical) out.push(`${r.concurrentRuns} runs at once`);
+    if (r.ollamaAvailable === false) out.push('the local Ollama is not answering');
+    else if (r.ollamaLatencyMs >= RESOURCE_BUDGETS.ollamaLatencyMs.critical) out.push(`the local Ollama answers in ${r.ollamaLatencyMs} ms`);
+    if (r.busMessagesPerMin >= RESOURCE_BUDGETS.busBacklog.critical) out.push(`${r.busMessagesPerMin} bus messages a minute`);
+    if (r.ollamaQueueRatio >= RESOURCE_BUDGETS.ollamaQueue.critical) out.push(`the model queue is ${Math.round(r.ollamaQueueRatio * 100)}% full`);
+  }
+  if (!out.length && pressure >= 0.6) out.push(`overall pressure ${(+pressure).toFixed(2)}`);
+  return out;
+}
+
+/** The reasons for the latest reading. */
+export const constrainedReasons = () => pressureReasons(envelopeState.lastPressure, envelopeState.lastResources);
+
+export function isResourceConstrained() {
+  return constrainedReasons().length > 0;
 }
 
 export function getResourceEnvelopeHistory({ limit = 50 } = {}) {
