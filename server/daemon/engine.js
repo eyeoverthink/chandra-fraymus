@@ -3,7 +3,21 @@ import { startWeatherSense, stopWeatherSense } from '../intelligence/weather-sen
 import { randomUUID } from 'node:crypto';
 import { chatOllama } from '../commerce/shared.js';
 import { publish } from '../fleet/bus.js';
-import { loadManifests, writeOverride } from '../fleet/manifest.js';
+import { loadManifests, loadDefaultManifests, writeOverride, rebaseSafety } from '../fleet/manifest.js';
+
+/**
+ * The override the daemon writes for an evolved prompt, as writeOverride arguments. The daemon never decides safety
+ * settings: on a shipped agent (or an override it wrote itself) they are rebased on the shipped default and the file
+ * is marked `written_by: daemon`, so the default keeps governing them (live 2026-12-08: an evolved concierge kept a
+ * stale `privacy: pii` over the default's `privacy: none`). A person's override (`written_by: owner`) or the forge's
+ * keeps its own settings and its mark; a pre-2026-12-08 override with no mark keeps the settings it loaded with
+ * (load already healed the one stale case) and gets no mark, since the daemon cannot tell who set them.
+ */
+export function evolvedOverride(manifest, systemPrompt, base = null) {
+  const next = { ...manifest, systemPrompt };
+  if (manifest.source === 'override' && manifest.writtenBy !== 'daemon') return [next, { writtenBy: manifest.writtenBy || null }];
+  return [base ? rebaseSafety(next, base) : next, { writtenBy: 'daemon' }];
+}
 import { reloadManifests } from '../fleet/runtime.js';
 import { reflect } from '../intelligence/reflection.js';
 import { generateGoals } from '../intelligence/goal-engine.js';
@@ -423,6 +437,7 @@ async function evolvePrompts() {
   // agent with measured goal outcomes gets an [Outcome Feedback] block — its own quality,
   // the judge's critiques when low, its own exemplars when high. Credit lands on the prompt.
   const manifests = loadManifests();
+  const defaultManifests = loadDefaultManifests();
   let evolvedCount = 0;
   const gateMods = getAutonomyModifiers();
   const stamp = new Date().toISOString();
@@ -474,7 +489,7 @@ async function evolvePrompts() {
     const evolvedPrompt = basePrompt + `\n\n[Proven Patterns — injected by daemon at ${stamp}]\n${patternBlock}` + perspectivePlaybookBlock + feedbackBlock;
     if (evolvedPrompt === manifest.systemPrompt) continue;
 
-    writeOverride({ ...manifest, systemPrompt: evolvedPrompt });
+    writeOverride(...evolvedOverride(manifest, evolvedPrompt, defaultManifests.get(agentId)));
     evolvedCount++;
   }
 
