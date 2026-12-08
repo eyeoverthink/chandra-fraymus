@@ -1,0 +1,71 @@
+# Security gate (gauntlet r6 M-4, 2026-12-08): the red-team, scope, sandbox and auth suites, a production dependency
+# audit and a secret scan run on every push and pull request, and weekly so new advisories show up without a change.
+name: security
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suites:
+    name: security test suites
+    # The suites exercise the Windows key store (icacls owner-only ACLs, DPAPI) and the app builder's Node
+    # permission-model sandbox, which is where Chandra runs.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.x'   # package.json engines: >=25 (network permission, --test-isolation=none)
+          cache: npm
+      - run: npm ci
+      - name: Security suites
+        shell: bash
+        env:
+          TEST_DEADLINE_MS: '1800000'
+        run: >
+          node scripts/run-tests.mjs
+          test/api-scope.test.js
+          test/redteam-*.test.js
+          test/tool-egress-classification.test.js
+          test/ws-auth.test.js
+          test/loopback-trust.test.js
+          test/sandbox-*.test.js
+          test/agency-frame*.test.js
+          test/static.test.js
+          test/tool-receipts.test.js
+
+  audit:
+    name: npm audit (production dependencies)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.x'
+      # reads package-lock.json only; fails on any high or critical advisory in what ships
+      - run: npm audit --omit=dev --audit-level=high --package-lock-only
+
+  secrets:
+    name: secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
