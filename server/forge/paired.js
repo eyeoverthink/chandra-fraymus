@@ -14,15 +14,21 @@ function scoreBySpec(rows) {
   return scores;
 }
 
-export function pairedVerdict(baseRows, candRows) {
+/**
+ * `isOffHost(row)`: a row served (in part) by a machine other than the one the receipt names. Its spec is unpaired on both
+ * sides, like a missing row, and is listed in `offHost`.
+ */
+export function pairedVerdict(baseRows, candRows, { isOffHost = null } = {}) {
+  const off = new Set();
+  if (typeof isOffHost === 'function') for (const row of [...(baseRows || []), ...(candRows || [])]) if (isOffHost(row) && keyOf(row) != null) off.add(keyOf(row));
   const base = scoreBySpec(baseRows), cand = scoreBySpec(candRows);
   const all = [...new Set([...base.keys(), ...cand.keys()])].sort();
-  const unpaired = all.filter(k => !base.has(k) || !cand.has(k));
-  const paired = all.filter(k => base.has(k) && cand.has(k));
+  const unpaired = all.filter(k => !base.has(k) || !cand.has(k) || off.has(k));
+  const paired = all.filter(k => base.has(k) && cand.has(k) && !off.has(k));
   const baseScores = paired.map(k => base.get(k)), candScores = paired.map(k => cand.get(k));
   let wins = 0, losses = 0, ties = 0;
   candScores.forEach((c, i) => { if (c > baseScores[i]) wins++; else if (c < baseScores[i]) losses++; else ties++; });
   const p = paired.length ? signFlipP(baseScores, candScores) : 1;
   const verdict = p < 0.05 && wins > losses ? 'better' : p < 0.05 && losses > wins ? 'worse' : 'inconclusive';
-  return { n: paired.length, wins, losses, ties, p, verdict, unpaired, baseScores, candScores };
+  return { n: paired.length, wins, losses, ties, p, verdict, unpaired, offHost: [...off].sort(), baseScores, candScores };
 }

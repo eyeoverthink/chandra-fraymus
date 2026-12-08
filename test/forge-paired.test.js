@@ -70,3 +70,17 @@ test('nine wins two losses is not yet better', () => {
   assert.equal(v.wins, 9); assert.equal(v.losses, 2);
   assert.equal(v.verdict, 'inconclusive');
 });
+
+test('a row served off-host unpairs its spec on both sides', () => {
+  const n = names(6);
+  const cand = rows(n.map(s => [s, true])).map((r, i) => (i < 2 ? { ...r, offHost: true } : r));
+  const v = pairedVerdict(rows(n.map(s => [s, false])), cand, { isOffHost: r => r.offHost === true });
+  assert.equal(v.n, 4); assert.equal(v.wins, 4);
+  assert.deepEqual(v.offHost, ['s0', 's1']);
+  assert.deepEqual(v.unpaired, ['s0', 's1']);
+  // an off-host base row unpairs too
+  const v2 = pairedVerdict(rows(n.map(s => [s, false])).map((r, i) => (i === 5 ? { ...r, offHost: true } : r)), rows(n.map(s => [s, true])), { isOffHost: r => r.offHost === true });
+  assert.equal(v2.n, 5); assert.deepEqual(v2.offHost, ['s5']);
+  // without the predicate nothing changes
+  assert.equal(pairedVerdict(rows(n.map(s => [s, false])), cand).n, 6);
+});
