@@ -329,7 +329,9 @@ export async function prepareGeneratedShots({ shots, brand = null, briefText = '
       const g0 = Date.now();
       try {
         onProgress?.(`generating shot ${k + 1} (${o}) on ${got.worker?.name || 'the card'}`, (done + 0.1) / jobs);
-        const r = await generate({ worker: got.worker, prompt, negative, startPng, seconds: GEN_SECONDS, ...size, seed: Number.isInteger(opts.seed) ? opts.seed : null, steps: opts.steps || null, outDir: join(dir, `shot${k + 1}-${o}`), purpose: `commercial shot ${k + 1} (${o})` });
+        const r = await generate({ worker: got.worker, prompt, negative, startPng, seconds: GEN_SECONDS, ...size, seed: Number.isInteger(opts.seed) ? opts.seed : null, steps: opts.steps || null, outDir: join(dir, `shot${k + 1}-${o}`), purpose: `commercial shot ${k + 1} (${o})`,
+          // a 704×1280 clip ran past 30 min on fraymus-home's 12 GB card (R7 real run: 11.8 GB in use, no result at 30 min)
+          timeoutMs: size.width * size.height > GEN_SIZE.width * GEN_SIZE.height ? 75 * 60_000 : 30 * 60_000 });
         const info = await probeClip(r.file);
         if (info.seconds < 1) throw new Error(`the clip is ${info.seconds.toFixed(2)} s long`);
         const motion = await clipMotion(r.file, info);
