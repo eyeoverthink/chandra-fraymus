@@ -55,6 +55,22 @@ export function captionSvg(words, hot, { w, y, size }) {
   return `<text ${attrs} fill="none" stroke="#0b0b1a" stroke-width="${f(size * 0.26)}" stroke-linejoin="round">${plain}</text><text ${attrs} fill="#ffffff">${coloured}</text>`;
 }
 
+/** The caption's font size in a frame of this shape. Pure. */
+export const captionSize = (format, w, h) => Math.round((format === '9:16' ? 86 : format === '1:1' ? 74 : 78) * (Math.min(w, h) / 1080));
+
+/**
+ * What a flat shot draws over its scene, alone on a transparent frame: the caption (same place, size and colours as
+ * shotSvg) and the dip from black at the cut. For shots whose picture is not drawn here (generated footage).
+ */
+export function overlaySvg(t, { format = '16:9', caption = null, fadeIn = true } = {}) {
+  const [w, h] = FORMATS[format] || FORMATS['16:9'], L = LAYOUT[format] || LAYOUT['16:9'];
+  const fade = fadeIn && t < 0.12 ? 1 - t / 0.12 : 0;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`
+    + (caption ? captionSvg(caption.words, caption.hot, { w, y: h * L.caption, size: captionSize(format, w, h) }) : '')
+    + (fade > 0 ? `<rect width="${w}" height="${h}" fill="#000" opacity="${fade.toFixed(2)}"/>` : '')
+    + `</svg>`;
+}
+
 /**
  * One frame.
  * @param shot  { setting, props: string[], cast: [{who, feel, at, act}], camera, label, seed }
@@ -94,7 +110,7 @@ export function shotSvg(shot, t, { format = '16:9', dur = 4, caption = null, fig
   }
   const [gc, gx, gy, gr] = S.glow, R = Math.max(w, h) * gr;
   const fade = fadeIn && !morph && t < 0.12 ? 1 - t / 0.12 : 0;   // a four-frame dip from black softens each cut that is not a morph
-  const capSize = Math.round((format === '9:16' ? 86 : format === '1:1' ? 74 : 78) * (Math.min(w, h) / 1080));
+  const capSize = captionSize(format, w, h);
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`
     + `<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${S.sky[0]}"/><stop offset="1" stop-color="${S.sky[1]}"/></linearGradient>`
     + `<radialGradient id="glow"><stop offset="0" stop-color="${gc}" stop-opacity="0.75"/><stop offset="0.35" stop-color="${gc}" stop-opacity="0.28"/><stop offset="1" stop-color="${gc}" stop-opacity="0"/></radialGradient>`

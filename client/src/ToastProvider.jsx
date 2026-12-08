@@ -46,6 +46,11 @@ const WS_MAP = {
   trend_radar:   { variant: 'info',    fmt: p => `Trend Radar: ${p?.type?.replace(/_/g, ' ') || 'event'}${p?.newTrends ? ` — ${p.newTrends} new` : ''}` },
   audience:      { variant: 'info',    fmt: p => `Audience: ${p?.type?.replace(/_/g, ' ') || 'event'}${p?.count ? ` — ${p.count} segments` : ''}` },
   repurpose:     { variant: 'success', fmt: p => `Repurpose: ${p?.type?.replace(/_/g, ' ') || 'event'}${p?.variants ? ` — ${p.variants} variants` : ''}` },
+  // only the fleet's staff alerts toast (an emergency on a clinical agent); it stays until it is clicked. Other fleet
+  // events return null and are not shown.
+  fleet:         { variant: 'error', duration: 24 * 3600_000, fmt: p => p?.type === 'staff_alert' && p.alert
+    ? `URGENT: ${p.alert.agentId || 'an agent'} flagged a possible medical emergency (${String(p.alert.rule || '').replace(/^emergency\./, '')}). Open Fleet and acknowledge it.`
+    : null },
 };
 
 export default function ToastProvider({ children, wsEvent }) {
@@ -78,7 +83,8 @@ export default function ToastProvider({ children, wsEvent }) {
     if (!mapping) return;
     const v = typeof mapping.variant === 'function' ? mapping.variant(wsEvent.payload) : mapping.variant;
     const msg = mapping.fmt(wsEvent.payload);
-    push(msg, v);
+    if (msg == null) return;
+    push(msg, v, mapping.duration);
   }, [wsEvent, push]);
 
   return (

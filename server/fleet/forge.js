@@ -77,7 +77,7 @@ export async function forgeAgent(goal, { context, forgedBy = 'system', force = f
     manifest.id = manifest.id + '-' + Date.now().toString(36).slice(-4);
   }
 
-  writeOverride(manifest);
+  writeOverride(manifest, { writtenBy: 'forge' });
   try { reloadManifests(); } catch (_) {}
 
   db.prepare(

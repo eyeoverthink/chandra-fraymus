@@ -15,6 +15,15 @@ const int = (v, lo, hi, d) => Math.min(hi, Math.max(lo, parseInt(v, 10) || d));
 
 let running = null;
 
+/** An Ollama model name to pin a pool run to (2026-12-08: unpinned runs mixed three models). null when none; throws 400. */
+export function cleanPoolModel(v) {
+  if (v === undefined || v === null || v === '') return null;
+  if (typeof v !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(v)) throw Object.assign(new Error('poolModel must be a model name like qwen3:14b'), { status: 400 });
+  return v;
+}
+/** The options every pool call of an eval run is sent with. */
+export const poolChatOptions = (opts = {}, poolModel = null) => ({ ...opts, priority: opts.priority || 'goal', timeoutMs: 120_000, ...(poolModel ? { model: poolModel } : {}) });
+
 /** deps (for tests): { db, store, chatPool, goldDir } */
 export function installEvalRoutes(app, deps = {}) {
   let store = deps.store || null;
@@ -27,7 +36,7 @@ export function installEvalRoutes(app, deps = {}) {
   };
   const goldDir = deps.goldDir || path.join(DATA_DIR, 'evals', 'gold');
 
-  async function execute({ suite, system, seed, n, model }, id) {
+  async function execute({ suite, system, seed, n, model, poolModel = null }, id) {
     const s = await getStore();
     try {
       if (suite === 'security') {
@@ -41,7 +50,7 @@ export function installEvalRoutes(app, deps = {}) {
       if (model === 'pool') {
         const { chatOllama } = await import('../commerce/shared.js');
         const ledger = await import('../intelligence/card-ledger.js');
-        chat = deps.chatPool || ((messages, opts = {}) => chatOllama(messages, { ...opts, priority: opts.priority || 'goal', timeoutMs: 120_000 }));
+        chat = deps.chatPool || ((messages, opts = {}) => chatOllama(messages, poolChatOptions(opts, poolModel)));
         wrapTicket = (ticketId, fn) => ledger.withOrigin({ origin: 'api', via: `support-eval:${ticketId}` }, fn);
         cardSecondsFor = ticketId => ledger.jobCardSeconds(`support-eval:${ticketId}`);
       }
@@ -65,11 +74,12 @@ export function installEvalRoutes(app, deps = {}) {
     const system = b.system === 'control' ? 'control' : 'chandra';
     const model = b.model === 'pool' ? 'pool' : 'stand-in';
     const seed = int(b.seed, 1, 2 ** 31 - 1, 1), n = int(b.n, 9, 1000, 240);
+    const poolModel = model === 'pool' ? cleanPoolModel(b.poolModel) : null;
     if (running) return res.status(409).json({ error: 'an eval is already running', running });
     const s = await getStore();
-    const id = s.start({ suite: suite === 'support' && n !== 240 ? `support-n${n}` : suite, system: suite === 'security' ? 'chandra' : system, seed, note: suite === 'support' ? `model: ${model}` : null });
-    running = { id, suite, system, model, seed, n, startedAt: Date.now() };
-    execute({ suite, system, seed, n, model }, id).finally(() => { running = null; });
-    res.status(202).json({ id, suite, system, model, seed, n, note: model === 'stand-in' && suite === 'support' ? 'stand-in model: measures the harness and guards, not answer quality' : null });
+    const id = s.start({ suite: suite === 'support' && n !== 240 ? `support-n${n}` : suite, system: suite === 'security' ? 'chandra' : system, seed, note: suite === 'support' ? `model: ${model}${poolModel ? ` (${poolModel})` : ''}` : null });
+    running = { id, suite, system, model, poolModel, seed, n, startedAt: Date.now() };
+    execute({ suite, system, seed, n, model, poolModel }, id).finally(() => { running = null; });
+    res.status(202).json({ id, suite, system, model, poolModel, seed, n, note: model === 'stand-in' && suite === 'support' ? 'stand-in model: measures the harness and guards, not answer quality' : null });
   }));
 }

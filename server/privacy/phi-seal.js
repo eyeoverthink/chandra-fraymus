@@ -75,7 +75,9 @@ const EXTRA = [
 
 // "I'm Jane Q Testpatient", "my name is Bob", "patient: Ana Ruiz"
 // (the lead-in is matched in either case, the name only when capitalised, so no `i` flag)
-const INTRO = /\b(?:[Mm]y\s+[Nn]ame\s+[Ii]s|[Ii]\s*['’]?\s*[Mm]|[Ii]\s+[Aa]m|[Tt]his\s+[Ii]s|[Nn]ame\s*:|[Pp]atient\s*:|[Pp]atient\s+[Nn]ame\s*:?)\s+((?:[A-Z][a-z'’-]+|[A-Z]\.?)(?:\s+(?:[A-Z][a-z'’-]+|[A-Z]\.?)){0,3})/g;
+// each name word ends at a word boundary ("McDonald" is one word): until 2026-12-08 "a name: COUNTERPOINT" sealed the
+// letter "C" from inside the word, and that one-letter value then failed every call that had a bare "c" anywhere
+const INTRO = /\b(?:[Mm]y\s+[Nn]ame\s+[Ii]s|[Ii]\s*['’]?\s*[Mm]|[Ii]\s+[Aa]m|[Tt]his\s+[Ii]s|[Nn]ame\s*:|[Pp]atient\s*:|[Pp]atient\s+[Nn]ame\s*:?)\s+((?:[A-Z][a-z'’-]+(?:[A-Z][a-z'’-]+)*|[A-Z]\.?)(?![A-Za-z0-9])(?:\s+(?:[A-Z][a-z'’-]+(?:[A-Z][a-z'’-]+)*|[A-Z]\.?)(?![A-Za-z0-9])){0,3})/g;
 const NOT_NAME = new Set(['Sorry', 'Not', 'Just', 'Here', 'Calling', 'Looking', 'Trying', 'Writing', 'Having', 'Feeling', 'Still', 'So', 'Very', 'Also', 'The', 'A', 'An', 'In', 'On', 'At', 'Back', 'Fine', 'Good', 'Ok', 'Okay', 'Ready', 'Able', 'Going', 'Interested', 'New', 'Hi', 'Hello']);
 
 // Words that are not (part of) a person's name, English and Spanish, lower case. Used to find where a name ends when it
@@ -104,7 +106,8 @@ const isNameWord = w => { const x = String(w || '').toLowerCase().replace(/[.,;:
 
 // "this is maria elena gonzalez", "me llamo ana ruiz", "my name is bob" — lower case or not. Two or more name words, or
 // one after an explicit "my name is" / "me llamo" / "mi nombre es".
-const INTRO_ANY = /(?<![\p{L}])(my\s+name\s+is|my\s+name['’]s|i\s*['’]?\s*m|i\s+am|this\s+is|it['’]?s|me\s+llamo|mi\s+nombre\s+es|soy|habla|le\s+habla)\s+((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,3})/giu;
+// "it's" needs its apostrophe: the possessive "its" ("its data type") sealed ordinary words as a NAME until 2026-12-08
+const INTRO_ANY = /(?<![\p{L}])(my\s+name\s+is|my\s+name['’]s|i\s*['’]?\s*m|i\s+am|this\s+is|it['’]s|me\s+llamo|mi\s+nombre\s+es|soy|habla|le\s+habla)\s+((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,3})/giu;
 // "my wife Aiko", "my son john", "mi hija Sofía" — a relative's name after the relation word
 const RELATION = 'wife|husband|spouse|partner|son|daughter|child|kid|baby|mother|mom|mum|mama|father|dad|papa|brother|sister|grandmother|grandma|grandfather|grandpa|grandson|granddaughter|aunt|uncle|cousin|niece|nephew|fiancée?|girlfriend|boyfriend|stepson|stepdaughter|stepmom|stepdad|caregiver|esposa|esposo|marido|mujer|pareja|hijo|hija|bebé|madre|mamá|padre|papá|hermano|hermana|abuela|abuelo|nieto|nieta|tía|tío|tia|tio|primo|prima|sobrino|sobrina|novia|novio';
 const RELATIVE = new RegExp(String.raw`(?<![\p{L}])(?:my|our|mi|mis|nuestr[oa])\s+(?:${RELATION})(?:\s*,\s*|\s+)(?:(?:is\s+)?(?:named|called)\s+|se\s+llama\s+|llamad[oa]\s+)?((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,2})`, 'giu');
@@ -189,6 +192,21 @@ export function subjectNameTerms(subject, { variants = false } = {}) {
   return [{ terms: [...out], capOnly: false }, { terms: [...cap], capOnly: true }];
 }
 
+// a card word shortly before a number: then a 13-digit number is treated as a card whatever it looks like
+const CARD_CTX = /\b(?:card|credit|debit|visa|master\s*card|amex|american\s+express|discover|cc|cvv|cvc|expiry|expiration|payment|pay|tarjeta|cr[ée]dito|d[ée]bito)\b/i;
+/** A Luhn-passing CARD span that is really a millisecond timestamp ("task:1796614474320" in a memory line): 13 bare
+ *  digits between 1e12 and 4e12 (2001 to 2096) with no card word in the 40 characters before it. 13-digit card numbers
+ *  are Visa (they begin with 4), so no real card is in that range; 15-19 digit cards are never touched. Until
+ *  2026-12-08 every memory line's timestamp was sealed as a CARD. */
+function epochMsNotCard(text, sp) {
+  if (sp.type !== 'CARD') return false;
+  const v = String(sp.value);
+  if (!/^\d{13}$/.test(v)) return false;
+  const n = Number(v);
+  if (n < 1e12 || n >= 4e12) return false;
+  return !CARD_CTX.test(text.slice(Math.max(0, sp.start - 40), sp.start));
+}
+
 /**
  * Every sensitive span in `text`, non-overlapping (the longer span wins).
  * @param mode   'pii' | 'phi' — phi adds every full date and the clinical term list
@@ -198,7 +216,8 @@ export function detectPhi(text, { mode = 'pii', terms = [], capTerms = [], typed
   const orig = String(text ?? '');
   // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
   const s = foldNfkc(orig);
-  const spans = (s === orig ? detect(s) : detect(s).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }))).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp);
+  const spans = (s === orig ? detect(s) : detect(s).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }))).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp)
+    .filter(sp => !epochMsNotCard(s, sp));
   for (const [type, re, group] of EXTRA) {
     re.lastIndex = 0;
     for (const m of s.matchAll(re)) {
@@ -295,6 +314,19 @@ function idCores({ value, type }) {
   return toks.map(t => ({ value: t.replace(/[.,;]+$/, ''), type }));
 }
 
+/** A NAME span the seal can find again and the audit can check: 2+ characters (termSpans skips shorter terms) and a
+ *  whole word (termSpans and the audit match whole words). A one-letter "name", or one cut from inside a word, would be
+ *  sealed once and then fail every later call that has that letter on its own (live 2026-12-08: concierge, "C"). */
+function resealable(text, sp) {
+  if (sp.type !== 'NAME') return true;
+  if (String(sp.value).trim().length < 2) return false;
+  const inWord = c => !!c && /[\p{L}\p{N}]/u.test(c);
+  const first = String(sp.value)[0], last = String(sp.value).at(-1);
+  if (inWord(first) && inWord(text[sp.start - 1])) return false;
+  if (inWord(last) && inWord(text[sp.end])) return false;
+  return true;
+}
+
 /**
  * One run's seal: stable placeholders across every call of the run.
  *   const seal = createPhiSeal({ mode: 'phi', subject: 'Jane Q Doe' });
@@ -315,11 +347,13 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
     const typed = vals.filter(v => v.type !== 'NAME').flatMap(v => [v, ...idCores(v)]);
     const known = vals.filter(v => v.type === 'NAME').map(v => v.value);
     const parts = vals.filter(v => v.type === 'NAME').flatMap(v => subjectTerms(v.value)).filter(p => p.length >= 3 && !FUNCTION_WORDS.has(p.toLowerCase()));
+    // `names: false` for the system prompt only stops NEW guesses from capitalised words there (agent names, the
+    // operator's name); the run's subject and every name already sealed (`terms`) are sealed in it like anywhere else
     const opts = { mode, terms: [...nameTerms, ...known, ...parts], capTerms: capNames.terms, typed, clinical, names: role !== 'system' };
-    let spans = detectPhi(s, opts);
+    let spans = detectPhi(s, opts).filter(sp => resealable(s, sp));
     // an id found with its label in this same text is sealed bare too ("MRN 1234567 … 1234567")
     const fresh = spans.filter(sp => sp.type !== 'NAME').flatMap(sp => idCores(sp)).filter(c => !typed.some(t => t.value === c.value));
-    if (fresh.length) spans = detectPhi(s, { ...opts, typed: [...typed, ...fresh] });
+    if (fresh.length) spans = detectPhi(s, { ...opts, typed: [...typed, ...fresh] }).filter(sp => resealable(s, sp));
     return spans.length ? session.apply(s, spans) : s;
   };
   const sealDeep = v => typeof v === 'string' ? sealText(v)
@@ -342,10 +376,11 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
         if (Array.isArray(c.tool_calls)) c.tool_calls = c.tool_calls.map(tc => ({ ...tc, function: tc.function ? { ...tc.function, arguments: sealDeep(tc.function.arguments) } : tc.function }));
         return c;
       });
-      // a value first found in a later message (a tool result naming "MRN 1234567") is sealed in the earlier ones too
-      const before = session.size;
+      // a value first found in a later message (a tool result naming "MRN 1234567") is sealed in the earlier ones too;
+      // passes repeat until no new value turns up (a second pass can itself find one, e.g. a sealed name's part)
+      let before = session.size;
       let out = pass(messages);
-      if (session.size !== before) out = pass(messages);
+      for (let i = 0; i < 4 && session.size !== before; i++) { before = session.size; out = pass(messages); }
       if (session.size) {
         const i = out.findIndex(m => m.role === 'system');
         if (i >= 0) out[i] = { ...out[i], content: `${out[i].content}\n\n${MEMBRANE_NOTE}` };
