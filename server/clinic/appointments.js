@@ -36,14 +36,16 @@ function parts(utcMs, tz) {
 }
 /** The zone's offset from UTC at an instant, in ms (positive east of Greenwich). */
 export function tzOffsetMs(utcMs, tz) { const p = parts(utcMs, tz); return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - Math.floor(utcMs / 1000) * 1000; }
-/** A wall-clock time in a zone to a UTC instant (DST-correct; a time inside a spring-forward gap moves forward). */
+/** A wall-clock time in a zone to a UTC instant. DST-correct: an ambiguous fall-back time is its first occurrence, and a
+ *  time inside a spring-forward gap (02:30 on the US change day) moves forward by the gap (03:30). */
 export function zonedToUtc(y, mo, d, h, mi, tz) {
   const guess = Date.UTC(y, mo - 1, d, h, mi);
-  const off1 = tzOffsetMs(guess - 0, tz);
-  let utc = guess - off1;
-  const off2 = tzOffsetMs(utc, tz);
-  if (off2 !== off1) utc = guess - off2;
-  return utc;
+  const offs = [...new Set([tzOffsetMs(guess - 86_400_000, tz), tzOffsetMs(guess + 86_400_000, tz), tzOffsetMs(guess, tz)])];
+  const cands = offs.map(o => guess - o).sort((a, b) => a - b);
+  const want = `${y}-${mo}-${d} ${h}:${mi}`;
+  const exact = cands.filter(u => { const p = parts(u, tz); return `${p.y}-${p.mo}-${p.d} ${p.h}:${p.mi}` === want; });
+  if (exact.length) return exact[0];
+  return cands[cands.length - 1];   // a gap: the later reading lands after it (wall time moved forward)
 }
 /** A UTC instant as provider-local text: { date: 'YYYY-MM-DD', time: 'HH:mm', weekday: 'Tue' }. */
 export function localOf(utcMs, tz) {
@@ -124,6 +126,7 @@ export function createAppointments({ db, clock = () => Date.now(), sign = true }
   function book({ slotId, patientRef, reason = null, approvedBy = null, runId = null }) {
     const ref = String(patientRef || '').trim();
     if (!ref) return fail('no patient for this booking');
+    if (/⟦[^⟧]*⟧/.test(ref)) return fail('the patient reference is a sealed placeholder; nothing was booked');
     const s = slotRow(slotId);
     if (!s) return fail(`no slot ${slotId}`);
     if (s.start_at <= clock()) return fail('that time has already passed');
@@ -139,11 +142,10 @@ export function createAppointments({ db, clock = () => Date.now(), sign = true }
     return { booked: true, appointment: apptView(apptRow(id)) };
   }
 
-  /** An appointment the patient may act on: null when there is none or it is someone else's. */
+  /** An appointment the patient may act on: null when there is none, it is someone else's, or no patient is named. */
   function ownAppt(appointmentId, patientRef) {
     const a = apptRow(appointmentId);
-    if (!a) return null;
-    if (patientRef && a.patient_ref !== String(patientRef)) return null;
+    if (!a || !patientRef || a.patient_ref !== String(patientRef)) return null;
     return a;
   }
 

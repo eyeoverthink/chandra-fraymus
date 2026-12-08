@@ -21,6 +21,8 @@ import { signingKey, verifyReceipt } from '../fleet/receipts.js';
 
 const sha = v => createHash('sha256').update(typeof v === 'string' ? v : canonical(v ?? null)).digest('hex');
 export const SMS_MAX = 1600;
+/** A queued text older than this is expired: its number and words are cleared and it is never sent (review I3). */
+export const QUEUE_TTL_MS = 24 * 3600_000;
 
 /** A phone number in E.164 (+15551234567), or null. A 10-digit number is read as US/Canada (+1). */
 export function normalizePhone(raw) {
@@ -96,6 +98,11 @@ export function createSmsSender({ db, provider = undefined, credentials = undefi
     } catch (e) { console.error('[sms] receipt:', e.message); return { receipt: null, deliverable: null }; }
   }
   const get = id => db.prepare('SELECT * FROM sms_outbox WHERE id = ?').get(id);
+  /** Expire queued texts older than QUEUE_TTL_MS: status 'expired', number and words cleared. Returns how many. */
+  function expire() {
+    return db.prepare("UPDATE sms_outbox SET status = 'expired', to_number = NULL, body = NULL, error = 'expired: not sent within 24 hours of approval' WHERE status = 'queued' AND created_at < ?")
+      .run(clock() - QUEUE_TTL_MS).changes;
+  }
   const view = r => r && ({ id: r.id, to: r.to_masked, status: r.status, provider: r.provider, providerRef: r.provider_ref, error: r.error, createdAt: r.created_at, sentAt: r.sent_at, signed: !!r.receipt });
 
   async function deliver(row, p) {
@@ -110,13 +117,14 @@ export function createSmsSender({ db, provider = undefined, credentials = undefi
     } catch (e) {
       const msg = String(e.message || e).slice(0, 300);
       const rc = mint(row.id, 'failed', { ...row, provider: p.name });
-      db.prepare("UPDATE sms_outbox SET status = 'failed', provider = ?, error = ?, receipt = ?, deliverable = ? WHERE id = ?").run(p.name, msg, rc.receipt, rc.deliverable, row.id);
+      db.prepare("UPDATE sms_outbox SET status = 'failed', provider = ?, error = ?, to_number = NULL, body = NULL, receipt = ?, deliverable = ? WHERE id = ?").run(p.name, msg, rc.receipt, rc.deliverable, row.id);
       return { sent: false, queued: false, failed: true, id: row.id, to: row.to_masked, error: `the text was not sent: ${msg}` };
     }
   }
 
   /** Send (or queue) one text. Needs approvedBy 'human'. Never throws. */
   async function send({ to, body, runId = null, approvedBy = null } = {}) {
+    expire();
     if (approvedBy !== 'human') return { sent: false, needsApproval: true, error: 'a text is sent only after a staff member approves it; nothing was sent' };
     const e164 = normalizePhone(to);
     if (!e164) return { sent: false, error: 'that is not a phone number this can text (use +<country code><number>, or a 10-digit US number)' };
@@ -132,23 +140,26 @@ export function createSmsSender({ db, provider = undefined, credentials = undefi
     if (!p) {
       const rc = mint(id, 'queued', row);
       db.prepare('UPDATE sms_outbox SET receipt = ?, deliverable = ? WHERE id = ?').run(rc.receipt, rc.deliverable, id);
-      return { sent: false, queued: true, id, to: row.to_masked, reason: 'no SMS provider credentials are configured, so the text was queued and NOT sent; it goes out when credentials are added and the outbox is flushed' };
+      return { sent: false, queued: true, id, to: row.to_masked, reason: 'no SMS provider credentials are configured, so the text was queued and NOT sent; it goes out if credentials are added and the outbox is flushed (with a person\'s approval) within 24 hours, otherwise it expires and its number and words are deleted' };
     }
     return deliver(row, p);
   }
 
-  /** Send every queued text (each was approved when it was queued). */
-  async function flush({ limit = 50 } = {}) {
+  /** Send every queued text younger than 24 hours (each was approved when it was queued; older ones are expired, never
+   *  sent: a person approves the text again). Needs approvedBy 'human' (the flush itself is a send). */
+  async function flush({ limit = 50, approvedBy = null } = {}) {
+    if (approvedBy !== 'human') return { sent: 0, needsApproval: true, error: 'flushing the outbox sends texts; a staff member approves it first' };
+    const expired = expire();
     const p = await currentProvider();
-    if (!p) return { sent: 0, queued: db.prepare("SELECT COUNT(*) AS n FROM sms_outbox WHERE status = 'queued'").get().n, reason: 'no SMS provider credentials' };
-    const rows = db.prepare("SELECT * FROM sms_outbox WHERE status = 'queued' ORDER BY created_at LIMIT ?").all(limit);
+    if (!p) return { sent: 0, expired, queued: db.prepare("SELECT COUNT(*) AS n FROM sms_outbox WHERE status = 'queued'").get().n, reason: 'no SMS provider credentials' };
+    const rows = db.prepare("SELECT * FROM sms_outbox WHERE status = 'queued' AND created_at >= ? ORDER BY created_at LIMIT ?").all(clock() - QUEUE_TTL_MS, limit);
     let sent = 0;
     for (const r of rows) if ((await deliver({ ...r, to_masked: r.to_masked }, p)).sent) sent++;
-    return { sent, failed: rows.length - sent };
+    return { sent, failed: rows.length - sent, expired };
   }
-  const list = ({ limit = 50 } = {}) => db.prepare('SELECT * FROM sms_outbox ORDER BY created_at DESC, rowid DESC LIMIT ?').all(Math.min(500, Math.max(1, limit))).map(view);
+  const list = ({ limit = 50 } = {}) => (expire(), 0) || db.prepare('SELECT * FROM sms_outbox ORDER BY created_at DESC, rowid DESC LIMIT ?').all(Math.min(500, Math.max(1, limit))).map(view);
   function verify(id) { const r = get(id); if (!r?.receipt) return { outcome: 'no_receipt' }; return verifyReceipt(JSON.parse(r.receipt), r.deliverable); }
-  return { send, flush, list, verify, get: id => view(get(id)) };
+  return { send, flush, expire, list, verify, get: id => view(get(id)) };
 }
 
 let shared = null;
@@ -164,5 +175,11 @@ export function createSmsTools({ sender = null } = {}) {
     description: 'Send a text message (SMS) to a phone number. A staff member approves every text first. With no SMS account configured the text is queued and not sent, and the result says so.',
     parameters: { type: 'object', properties: { to: { type: 'string', maxLength: 40, description: 'Phone number (as written in the conversation; placeholders kept)' }, body: { type: 'string', maxLength: SMS_MAX, description: 'The text to send' } }, required: ['to', 'body'], additionalProperties: false },
     execute: async ({ args }, ctx) => (sender || await defaultSender()).send({ to: args.to, body: args.body, runId: ctx?.runId || null, approvedBy: ctx?.approvedBy === 'human' ? 'human' : null }),
+  }, {
+    // review I3: nothing could send the queue. Flushing sends texts, so it waits for a person like every send.
+    name: 'sms.flush_outbox', group: 'sms', risk: 'approval', network: 'external', untrusted: false,
+    description: 'Send the texts that were approved but queued because no SMS account was configured. Only texts queued in the last 24 hours go out; older ones have expired. A staff member approves the flush.',
+    parameters: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 200 } }, additionalProperties: false },
+    execute: async ({ args }, ctx) => (sender || await defaultSender()).flush({ limit: args.limit || 50, approvedBy: ctx?.approvedBy === 'human' ? 'human' : null }),
   }];
 }

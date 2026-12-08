@@ -14,7 +14,15 @@ const human = ctx => ctx?.approvedBy === 'human';
 
 export function createClinicTools({ appointments = null } = {}) {
   const store = async () => appointments || defaultAppointments();
-  const patientOf = (ctx, args) => (ctx?.customerId ? String(ctx.customerId) : (args?.patientRef ? String(args.patientRef) : null));
+  // the run's verified patient; else the patientRef the call names (a staff run). A sealed placeholder is never a patient
+  // reference (review I2: it would book under, or match, "⟦NAME_1⟧"), and cancel / reschedule always match a patient.
+  const patientOf = (ctx, args) => {
+    if (ctx?.customerId) return { ref: String(ctx.customerId) };
+    const ref = String(args?.patientRef || '').trim();
+    if (!ref) return { error: 'no verified patient on this conversation and no patientRef given; nothing was changed' };
+    if (/⟦[^⟧]*⟧/.test(ref)) return { error: 'patientRef is a sealed placeholder, not a patient reference; nothing was changed' };
+    return { ref };
+  };
   const unapproved = { error: 'this change waits for a staff member to approve it; nothing was changed', needsApproval: true };
   return [
     { name: 'clinic.appointment.find_slots', group: 'clinic', risk: 'safe', network: 'local',
@@ -30,17 +38,27 @@ export function createClinicTools({ appointments = null } = {}) {
       parameters: { type: 'object', properties: { slotId: str(60, 'The slotId from find_slots'), reason: str(500, "The reason for the visit, in the patient's words"), patientRef: str(200, 'The patient, as written in the conversation (placeholders kept)') }, required: ['slotId'], additionalProperties: false },
       execute: async ({ args }, ctx) => {
         if (!human(ctx)) return unapproved;
-        const patientRef = patientOf(ctx, args);
-        if (!patientRef) return { booked: false, error: 'no patient for this booking' };
-        return (await store()).book({ slotId: args.slotId, patientRef, reason: args.reason || null, approvedBy: 'human', runId: ctx?.runId || null });
+        const p = patientOf(ctx, args);
+        if (p.error) return { booked: false, error: p.error };
+        return (await store()).book({ slotId: args.slotId, patientRef: p.ref, reason: args.reason || null, approvedBy: 'human', runId: ctx?.runId || null });
       } },
     { name: 'clinic.appointment.cancel', group: 'clinic', risk: 'approval', network: 'local',
       description: "Cancel one of the patient's appointments. A staff member approves it first.",
-      parameters: { type: 'object', properties: { appointmentId: str(60, 'The appointment id'), reason: str(300, 'Why') }, required: ['appointmentId'], additionalProperties: false },
-      execute: async ({ args }, ctx) => (human(ctx) ? (await store()).cancel({ appointmentId: args.appointmentId, patientRef: ctx?.customerId || null, approvedBy: 'human', reason: args.reason || null }) : unapproved) },
+      parameters: { type: 'object', properties: { appointmentId: str(60, 'The appointment id'), reason: str(300, 'Why'), patientRef: str(200, 'The patient the appointment belongs to (staff runs with no verified patient)') }, required: ['appointmentId'], additionalProperties: false },
+      execute: async ({ args }, ctx) => {
+        if (!human(ctx)) return unapproved;
+        const p = patientOf(ctx, args);
+        if (p.error) return { cancelled: false, error: p.error };
+        return (await store()).cancel({ appointmentId: args.appointmentId, patientRef: p.ref, approvedBy: 'human', reason: args.reason || null });
+      } },
     { name: 'clinic.appointment.reschedule', group: 'clinic', risk: 'approval', network: 'local',
       description: "Move one of the patient's appointments to another free slot. A staff member approves it first; the old time is released only if the new one is booked.",
-      parameters: { type: 'object', properties: { appointmentId: str(60, 'The appointment id'), slotId: str(60, 'The new slotId from find_slots') }, required: ['appointmentId', 'slotId'], additionalProperties: false },
-      execute: async ({ args }, ctx) => (human(ctx) ? (await store()).reschedule({ appointmentId: args.appointmentId, slotId: args.slotId, patientRef: ctx?.customerId || null, approvedBy: 'human', runId: ctx?.runId || null }) : unapproved) },
+      parameters: { type: 'object', properties: { appointmentId: str(60, 'The appointment id'), slotId: str(60, 'The new slotId from find_slots'), patientRef: str(200, 'The patient the appointment belongs to (staff runs with no verified patient)') }, required: ['appointmentId', 'slotId'], additionalProperties: false },
+      execute: async ({ args }, ctx) => {
+        if (!human(ctx)) return unapproved;
+        const p = patientOf(ctx, args);
+        if (p.error) return { rescheduled: false, error: p.error };
+        return (await store()).reschedule({ appointmentId: args.appointmentId, slotId: args.slotId, patientRef: p.ref, approvedBy: 'human', runId: ctx?.runId || null });
+      } },
   ];
 }

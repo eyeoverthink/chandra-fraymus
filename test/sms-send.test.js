@@ -45,7 +45,8 @@ test('no credentials: the approved text is queued, reported NOT sent, and flushe
     assert.equal(none.verify(r.id).outcome, 'verified');
     assert.equal(tw.got.length, 0);
     const later = createSmsSender({ db, credentials: { accountSid: 'ACtest', authToken: 'tok', from: '+15550001111', baseUrl: tw.base } });
-    const f = await later.flush();
+    assert.equal((await later.flush()).needsApproval, true, 'a flush without a person sent texts');
+    const f = await later.flush({ approvedBy: 'human' });
     assert.equal(f.sent, 1);
     assert.equal(tw.got.length, 1);
     assert.equal(tw.got[0].form.To, '+15552129876');
@@ -95,4 +96,31 @@ test('the fleet tool: approval required, labelled external, not an untrusted sou
   assert.equal((await t.execute({ args: { to: '5552129876', body: 'x' } }, { runId: 'r', approvedBy: 'human' })).queued, true);
   const { checkSchema } = await import('../server/agent/schema.js');
   assert.doesNotThrow(() => checkSchema(t.parameters));
+});
+
+test('review I3: a queued text expires after 24 h (number and words cleared, never sent); flushing needs a person', async () => {
+  const db = new Database(':memory:');
+  const tw = await fakeTwilio();
+  try {
+    const T = Date.UTC(2026, 11, 8, 12);
+    const r = await createSmsSender({ db, credentials: null, clock: () => T }).send({ to: '555-212-9876', body: 'Your visit is Tue 9:00.', approvedBy: 'human' });
+    assert.equal(r.queued, true);
+    const fresh = await createSmsSender({ db, credentials: null, clock: () => T }).send({ to: '555-212-9877', body: 'Second text.', approvedBy: 'human' });
+    const later = createSmsSender({ db, credentials: { accountSid: 'AC', authToken: 't', from: '+15550001111', baseUrl: tw.base }, clock: () => T + 25 * 3600_000 });
+    const f = await later.flush({ approvedBy: 'human' });
+    assert.equal(f.sent, 0); assert.equal(f.expired, 2);
+    assert.equal(tw.got.length, 0, 'an expired text was sent');
+    for (const id of [r.id, fresh.id]) {
+      const row = db.prepare('SELECT status, to_number, body FROM sms_outbox WHERE id = ?').get(id);
+      assert.deepEqual([row.status, row.to_number, row.body], ['expired', null, null]);
+    }
+    // within 24 hours a flush with a person's yes sends it; the flush tool itself asks for approval
+    const now = await createSmsSender({ db, credentials: null, clock: () => T }).send({ to: '555-212-9876', body: 'Third.', approvedBy: 'human' });
+    const ok = await createSmsSender({ db, credentials: { accountSid: 'AC', authToken: 't', from: '+15550001111', baseUrl: tw.base }, clock: () => T + 3600_000 }).flush({ approvedBy: 'human' });
+    assert.equal(ok.sent, 1); assert.equal(tw.got.length, 1);
+    assert.equal(db.prepare('SELECT status FROM sms_outbox WHERE id = ?').get(now.id).status, 'sent');
+    const flushTool = createSmsTools({ sender: later }).find(t => t.name === 'sms.flush_outbox');
+    assert.equal(needsApproval(flushTool, {}), true);
+    assert.equal((await flushTool.execute({ args: {} }, { runId: 'r' })).needsApproval, true);
+  } finally { await tw.close(); }
 });

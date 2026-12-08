@@ -97,3 +97,33 @@ test('fleet tools: find_slots is safe; book / cancel / reschedule wait for a per
   const { checkSchema } = await import('../server/agent/schema.js');
   for (const t of Object.values(tools)) assert.doesNotThrow(() => checkSchema(t.parameters), t.name);
 });
+
+test('review I2: with no verified patient, cancel / reschedule must name the owner; placeholders are never a patient', async () => {
+  const a = mk();
+  const [s1, s2] = a.addSlots('lee', { date: '2026-12-15', from: '09:00', to: '10:00', minutes: 30 });
+  const tools = Object.fromEntries(createClinicTools({ appointments: a }).map(t => [t.name, t]));
+  const appt = a.book({ slotId: s1.slotId, patientRef: 'pt-1', approvedBy: 'human' }).appointment.appointmentId;
+  const staff = { approvedBy: 'human', runId: 'staff-run' };   // an approved call on a run with no verified patient
+  assert.equal((await tools['clinic.appointment.cancel'].execute({ args: { appointmentId: appt } }, staff)).cancelled, false);
+  assert.equal((await tools['clinic.appointment.cancel'].execute({ args: { appointmentId: appt, patientRef: 'pt-2' } }, staff)).cancelled, false);
+  assert.equal((await tools['clinic.appointment.reschedule'].execute({ args: { appointmentId: appt, slotId: s2.slotId } }, staff)).rescheduled, false);
+  assert.equal((await tools['clinic.appointment.cancel'].execute({ args: { appointmentId: appt, patientRef: '⟦NAME_1⟧' } }, staff)).cancelled, false);
+  assert.equal(a.get(appt).status, 'booked');
+  // the store itself refuses an unnamed owner too
+  assert.equal(a.cancel({ appointmentId: appt }).cancelled, false);
+  assert.equal(a.reschedule({ appointmentId: appt, slotId: s2.slotId }).rescheduled, false);
+  // the right owner named by staff works
+  assert.equal((await tools['clinic.appointment.cancel'].execute({ args: { appointmentId: appt, patientRef: 'pt-1' } }, staff)).cancelled, true);
+  // booking under a sealed placeholder is refused, by the tool and by the store
+  const ph = await tools['clinic.appointment.book'].execute({ args: { slotId: s2.slotId, patientRef: '⟦NAME_1⟧' } }, staff);
+  assert.equal(ph.booked, false); assert.match(ph.error, /placeholder/);
+  assert.equal(a.book({ slotId: s2.slotId, patientRef: 'Hi ⟦NAME_2⟧' }).booked, false);
+});
+
+test('review M3: a spring-forward gap time moves forward; a fall-back time is its first occurrence', () => {
+  // 02:30 does not exist in New York on 8 March 2026: it becomes 03:30 EDT (07:30 UTC), not 01:30 EST
+  assert.equal(new Date(zonedToUtc(2026, 3, 8, 2, 30, 'America/New_York')).toISOString(), '2026-03-08T07:30:00.000Z');
+  // 01:30 happens twice on 1 November 2026: the first (EDT, 05:30 UTC)
+  assert.equal(new Date(zonedToUtc(2026, 11, 1, 1, 30, 'America/New_York')).toISOString(), '2026-11-01T05:30:00.000Z');
+  assert.equal(new Date(zonedToUtc(2026, 3, 29, 2, 30, 'Europe/Paris')).toISOString(), '2026-03-29T01:30:00.000Z');
+});
