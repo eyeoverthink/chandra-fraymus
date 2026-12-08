@@ -61,6 +61,25 @@ export function secondsAsked(text) {
   if (!m) return null;
   return Math.round(+m[1] * (/^m/.test(m[2]) ? 60 : 1));
 }
+/**
+ * A full-length single (R7 audit 2026-12-08, Vanta gap 2: the label's "single" came out 89 s; Suno and Udio make 2–4 min
+ * songs): a single, a full-length / full song, a radio edit or a release. Pure.
+ */
+export function wantsSingle(text) {
+  return /\b(single|full[\s-]?length|full song|whole song|radio (edit|single)|release)\b/i.test(String(text || ''));
+}
+/** A single's length: 120–180 s, 150 s when the words name no length. */
+export const SINGLE_SECONDS = Object.freeze({ min: 120, max: 180, default: 150 });
+/**
+ * The length a song is made at: the length the caller or the sentence names (held to it, ≥ 90 %); else a single's
+ * default (150 s, inside 120–180) when a single is asked for; else DEFAULT_SECONDS. Clamped to MIN–MAX. Pure.
+ * @returns {{ seconds, lengthAsked: boolean, single: boolean }}
+ */
+export function targetSeconds(text, seconds = null) {
+  const named = Number(seconds) || secondsAsked(text) || null, single = wantsSingle(text);
+  const secs = Math.round(Math.min(MAX_SECONDS, Math.max(MIN_SECONDS, named || (single ? SINGLE_SECONDS.default : DEFAULT_SECONDS))));
+  return { seconds: secs, lengthAsked: !!named || single, single };
+}
 /** A song with a voice is asked for in so many words; anything else (a beat, a score, background music) is instrumental. */
 export function wantsVocals(text) {
   const s = String(text || '').toLowerCase();
@@ -405,12 +424,12 @@ export function startMusic({ request = '', seconds, vocals, instrumental, tags =
   const text = clip(request, 800).replace(/\s+/g, ' ').trim();
   if (!text && !tags) throw Object.assign(new Error('say what music to make (request), or describe its sound (tags)'), { status: 400 });
   assertCardBudget();
-  const named = Number(seconds) || secondsAsked(text) || null;   // a length the caller or the sentence named is held to (≥ 90 %)
-  const secs = Math.round(Math.min(MAX_SECONDS, Math.max(MIN_SECONDS, named || DEFAULT_SECONDS)));
+  // a length the caller or the sentence named is held to (≥ 90 %); a single with no length named is made 150 s (120–180)
+  const { seconds: secs, lengthAsked } = targetSeconds(text, seconds);
   const voc = instrumental === true ? false : vocals != null ? !!vocals : (!!String(lyrics).trim() || wantsVocals(text));
   const id = `music-${randomUUID().slice(0, 10)}`;
   db.prepare(`INSERT INTO music_jobs (id, request, source, status, stage, created_at) VALUES (?, ?, ?, 'queued', 'queued', ?)`).run(id, text || clip(tags, 300), source, now());
-  const opts = { request: text, seconds: secs, vocals: voc, tags: clip(tags, 1200), lyrics: clip(lyrics, 4000), bpm, keyscale, timesignature, language, seed: Number.isInteger(seed) ? seed : null, source, lengthAsked: !!named };
+  const opts = { request: text, seconds: secs, vocals: voc, tags: clip(tags, 1200), lyrics: clip(lyrics, 4000), bpm, keyscale, timesignature, language, seed: Number.isInteger(seed) ? seed : null, source, lengthAsked };
   const done = tail.p.then(() => withOrigin({ via: id }, () => runSong(id, opts)));
   tail.p = done.catch(e => console.error('[music] queue:', e.message));
   return { id, status: 'queued', seconds: secs, vocals: voc, done };

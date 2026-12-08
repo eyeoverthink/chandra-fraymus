@@ -137,7 +137,9 @@ async function defaultSpeak(text, wav) {
  *                  makeCommercial (injectable), speak(text, wavPath) → a 24 kHz mono WAV (injectable), fps, bands,
  *                  timeoutMs, isCancelled, retryReasons (a re-take: the failed gates' reasons, quoted into both prompts),
  *                  song (the client's song, trusted caller input — never from a fetched topic: { file, instrumental,
- *                  vocals, bpm, title, artist, cover, date }; its hook window (song-hook.js) replaces the synth bed, and
+ *                  useInstrumental, vocals, bpm, title, artist, cover, date }; its hook window (song-hook.js: the 15 s
+ *                  hook, a 30 s window built around it) of the FULL MIX — the instrumental only with useInstrumental —
+ *                  replaces the synth bed, ducked under the narration (the vocals are kept, never dropped), and
  *                  with a title the last shot becomes a release card: the cover art (or a generated one), and
  *                  "<title> - out now" / "out <date>" in the safe zone) }
  * @returns {{ hook, hooks, hookChoice, captions: {[platform]: string}, music?, releaseCard?, video: { path, seconds, loudness, checks, ok, problems, shots, lineWavs }, sources, sourceTitles, topic, script }}
@@ -211,11 +213,12 @@ export async function makeTrendPack(topic, { voice = '', platforms = DEFAULT_PLA
   if (song?.file) {
     if (!existsSync(song.file)) throw new Error('the song file is not on disk');
     const bedFile = join(outDir, `${base}-song-${Number(seconds)}s.wav`);
-    const hookBed = hookInfo = await songHookBed({ song: song.file, instrumental: song.instrumental || null, seconds: Number(seconds), outFile: bedFile, workDir: linesDir });
+    // the full mix by default (R7, Vanta gap 3: the promo plays the sung hook); musicBed ducks it under the narration
+    const hookBed = hookInfo = await songHookBed({ song: song.file, instrumental: song.instrumental || null, useInstrumental: song.useInstrumental === true, seconds: Number(seconds), outFile: bedFile, workDir: linesDir });
     if (!hookBed.judged.ok) throw new Error(`the song's ${seconds} s hook did not master on target: ${hookBed.judged.detail}`);
     music = bedFile;
     const vocals = !hookBed.fromInstrumental && song.vocals !== false;
-    songInfo = { bpm: Number(song.bpm) > 0 ? Number(song.bpm) : null, vocals, excerpt: true, window: { start: hookBed.start, end: hookBed.end } };
+    songInfo = { bpm: Number(song.bpm) > 0 ? Number(song.bpm) : null, vocals, excerpt: true, window: { start: hookBed.start, end: hookBed.end, ...(hookBed.window.core ? { core: { start: hookBed.window.core.start, end: hookBed.window.core.end } } : {}) } };
     const title = cleanLine(song.title || '', 8), artist = cleanLine(song.artist || '', 6);
     if (title) {
       const cover = song.cover && /\.(png|jpe?g)$/i.test(song.cover) && existsSync(song.cover) ? song.cover : join(outDir, `${base}-cover.png`);

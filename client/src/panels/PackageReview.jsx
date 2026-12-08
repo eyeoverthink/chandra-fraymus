@@ -79,6 +79,8 @@ export default function PackageReview({ jobId, onClose }) {
           <div key={g.key} style={card}>
             <h4 style={{ margin: '0 0 8px', fontSize: 13.5, color: '#ddd' }}>{g.label}</h4>
             {g.stems && <p style={{ fontSize: 12, color: '#999', margin: '-4px 0 8px' }}>32-bit float WAVs at the master's rate; together they sum back to the master. Loudness is shown, not judged against −14 LUFS. Each file has its own download link; the zip carries them all.</p>}
+            {g.stemsInfo && <p data-stems-raw={g.stemsInfo.rawOk === null ? 'unknown' : g.stemsInfo.rawOk ? 'pass' : 'fallback'} style={{ fontSize: 12, color: g.stemsInfo.rawOk === false ? '#fcd34d' : '#86efac', margin: '-2px 0 8px' }}>
+              Separation: {g.stemsInfo.text}</p>}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 12 }}>
               {g.files.map(f => (
                 <figure key={f.name} style={{ margin: 0 }}>
@@ -100,6 +102,30 @@ export default function PackageReview({ jobId, onClose }) {
           </div>
         ))}
         <div style={{ fontSize: 11.5, color: '#777', margin: '-4px 0 10px' }}>Target −14 LUFS ±1, true peak ≤ −1 dBTP. {m.summary.offTarget.length ? `Off target: ${m.summary.offTarget.join(', ')}.` : `All ${m.summary.measured} measured files are on target.`}{m.summary.stems ? ` ${m.summary.stems} stem files (true peak ≤ 0 dBTP).` : ''}</div>
+
+        {m.packs.length > 0 && (
+          <div style={card} data-packs>
+            <h4 style={{ margin: '0 0 8px', fontSize: 13.5, color: '#ddd' }}>Trend packs on this song</h4>
+            <p style={{ fontSize: 12, color: '#999', margin: '-4px 0 8px' }}>Each pack plays the song's hook (the full mix, ducked under the voice); the 30 s window contains the 15 s hook. Approving this package approves its packs too.</p>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 12 }}>
+              {m.packs.map(p => (
+                <figure key={p.seconds} style={{ margin: 0 }} data-pack={p.seconds}>
+                  {p.video && <video src={p.video} controls preload="metadata" aria-label={p.label} style={{ width: '100%', maxHeight: 320, borderRadius: 6, background: '#000' }} />}
+                  <figcaption style={{ fontSize: 12, color: '#aaa', marginTop: 4 }}>
+                    <div style={{ color: p.ok ? '#ddd' : '#fca5a5' }}>{p.label}{p.hook ? ` — "${p.hook}"` : ''}</div>
+                    <div style={{ color: p.failedHard.length ? '#fca5a5' : '#86efac' }}>{p.passed} of {p.checks.length} checks pass{p.failedHard.length ? `; failed: ${p.failedHard.join(', ')}` : ''}</div>
+                    {p.music && <div>Music: {p.music.fullMix ? 'full mix (vocals kept)' : 'instrumental'}, {p.music.window}{p.music.hook ? ` around the hook ${p.music.hook}` : ''}</div>}
+                    {p.releaseCard && <div style={{ color: p.releaseCard.ok ? '#86efac' : '#fca5a5' }}>Release card: {p.releaseCard.tagline || ''} {p.releaseCard.ok ? '(clear of the safe zone)' : `— ${p.releaseCard.problems.join('; ')}`}</div>}
+                    {p.releaseCard?.frame && <img src={p.releaseCard.frame} alt={`Release card of the ${p.seconds} s pack`} style={{ width: 90, marginTop: 4, borderRadius: 4 }} />}
+                    <details style={{ marginTop: 4 }}><summary style={{ cursor: 'pointer' }}>Checks</summary>
+                      <ul style={{ margin: '4px 0', paddingLeft: 18 }}>{p.checks.map(c => <li key={c.name} style={{ color: c.ok ? '#9ca3af' : c.hard ? '#fca5a5' : '#fcd34d' }}>{c.name}: {c.detail}</li>)}</ul>
+                    </details>
+                  </figcaption>
+                </figure>
+              ))}
+            </div>
+          </div>
+        )}
 
         {m.captions.length > 0 && (
           <div style={card}>

@@ -61,7 +61,7 @@ export async function cutVideo({ audio, cover, out, seconds, fps = 30 }) {
  * @param song       { id, title, lyrics, instrumental, bpm, seed, segments (Whisper), recall, artist }
  * @returns {{ ok, problems, files: [...manifest entries], lossless, master, cuts, lyric, clearance, verify, timings }}
  */
-export async function makeSongRelease({ source, song, outDir, base = 'release', lengths = CUTDOWN_LENGTHS, lyricVideo = true, model = { name: 'ace-step-1.5-turbo' }, index = [], onProgress = null, stems = false }) {
+export async function makeSongRelease({ source, song, outDir, base = 'release', lengths = CUTDOWN_LENGTHS, lyricVideo = true, model = { name: 'ace-step-1.5-turbo' }, index = [], onProgress = null, stems = false, minSeconds = null }) {
   if (!source || !existsSync(source)) throw new Error('the song file is not on disk');
   mkdirSync(outDir, { recursive: true });
   const work = join(outDir, `.release-${randomUUID().slice(0, 8)}`); mkdirSync(work, { recursive: true });
@@ -73,6 +73,13 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
     if (LOSSLESS.test(source)) { lossless = `${base}-generated${extname(source).toLowerCase()}`; copyFileSync(source, join(outDir, lossless)); }
     step('measuring the song');
     const a = await time('analyse', () => analyseFile(source));
+    // a full-length single (R7, Vanta gap 2): a song shorter than `minSeconds` is refused as a reported problem —
+    // nothing is mastered or cut, the package says why
+    const length = Number(a.musicSeconds ?? a.seconds);
+    if (Number(minSeconds) > 0 && !(length >= Number(minSeconds))) {
+      const why = `length: the song is ${Number.isFinite(length) ? length.toFixed(1) : '?'} s; a full-length single needs at least ${Number(minSeconds)} s — make it again at 120–180 s (music.create says "single", or seconds 150) or ask for the release without "single"`;
+      return { ok: false, refused: true, problems: [why], files: [], notes: [`Refused before mastering: ${why}.`], lossless: null, analysis: { seconds: a.seconds, musicSeconds: a.musicSeconds, tempo: a.tempo }, cuts: [], timings: T };
+    }
     step('mastering');
     const master = await time('master', () => masterSong(source, { seconds: a.seconds, musicSeconds: a.musicSeconds ?? a.seconds, outDir, base, workDir: work }));
     if (!master.ok) problems.push(...master.problems.map(p => `master: ${p}`));
@@ -82,13 +89,16 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
     if (lossless) files.push({ name: lossless, kind: 'audio', role: 'as generated (lossless, unmastered)' });
     // stems (asked for: `stems: true`, or { cfg } to name the Demucs install): vocals, drums, bass, other and the
     // instrumental, split from the master by Demucs on the CPU, null-tested against it and measured (stems.js)
-    let stemsOut = null;
+    let stemsOut = null; const notesExtra = [];
     if (stems) {
       step('stems');
       try {
         stemsOut = await time('stems', () => splitStems({ input: masterWav, packageDir: outDir, base: safeBase(base), ...(stems?.cfg ? { cfg: stems.cfg } : {}), onProgress: step }));
         problems.push(...stemsOut.problems);
-        for (const f of stemsOut.files) files.push({ name: f.name, kind: 'audio', role: f.stem === 'instrumental' ? 'instrumental (all but the vocals, 32-bit float WAV)' : `stem: ${f.stem} (32-bit float WAV)`, stem: f.stem, seconds: f.seconds, measured: brief(f.measured) });
+        // Demucs's own sum missing the master by more than the gate is a warning, not a failed release: 'other' is then
+        // the labelled fallback (mix − vocals − drums − bass) and the review screen shows the raw residual
+        notesExtra.push(...(stemsOut.warnings || []).map(w => `Warning: ${w}.`));
+        for (const f of stemsOut.files) files.push({ name: f.name, kind: 'audio', role: f.stem === 'instrumental' ? 'instrumental (all but the vocals, 32-bit float WAV)' : f.fallback ? `stem: ${f.stem} (FALLBACK: ${f.fallback}; 32-bit float WAV)` : `stem: ${f.stem} (32-bit float WAV)`, stem: f.stem, ...(f.fallback ? { fallback: f.fallback } : {}), seconds: f.seconds, measured: brief(f.measured) });
       } catch (e) { problems.push(`stems: ${e.message}`); }
     }
     step('cut-downs');
@@ -129,7 +139,7 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
     files.push({ name: clearanceName, kind: 'data', role: `clearance (signed, ${clearance.files.length} file hashes)` });
     const notes = [lossless ? `The lossless file the song was generated as is kept: ${lossless}.` : `The lossless file the song was generated as is not on disk (only ${basename(source)}): the master was made from that.`,
       ...(lyric ? [lyric.note] : []),
-      ...(stemsOut ? [`Stems split by Demucs ${stemsOut.separation.model} on the ${stemsOut.separation.device} in ${stemsOut.separation.seconds} s: the four sum back to the master with ${stemsOut.null.residualDb} dB of residual (limit ${stemsOut.null.limitDb} dB). Demucs's own outputs missed the mix by ${stemsOut.separation.rawResidualDb} dB; that difference is in the 'other' stem (other = mix − vocals − drums − bass).`] : []),
+      ...(stemsOut ? [`Stems split by Demucs ${stemsOut.separation.model} (${stemsOut.separation.shifts} shift${stemsOut.separation.shifts === 1 ? '' : 's'}, overlap ${stemsOut.separation.overlap}) on the ${stemsOut.separation.device} in ${stemsOut.separation.seconds} s. Demucs's own four stems sum back to the master with ${stemsOut.separation.rawResidualDb} dB of residual (gate ${stemsOut.separation.rawLimitDb} dB: ${stemsOut.separation.rawOk ? 'passed — the stems are delivered as Demucs made them' : "missed — the 'other' stem is the labelled fallback other = mix − vocals − drums − bass, which also carries what the separation missed"}). The files as written sum back with ${stemsOut.null.residualDb} dB.`, ...notesExtra] : []),
       ...clearance.notProven.map(n => `Not proven: ${n}.`)];
     return { ok: problems.length === 0, problems, files, notes, lossless, master: { files: master.files, measured: master.measured, method: master.method }, analysis: { seconds: a.seconds, musicSeconds: a.musicSeconds, tempo: a.tempo },
       cuts: cuts.cuts.map(c => ({ seconds: c.seconds, ok: c.ok, files: c.files, grid: c.grid })),
@@ -140,5 +150,7 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
 
 /** A release's package manifest (creation-package.js) from makeSongRelease's result. Pure. */
 export function releaseManifest(r, { title = null, job = null, song = null } = {}) {
-  return { kind: 'release', title, job, song, ok: r.ok, problems: r.problems, notes: r.notes, files: r.files, captions: {} };
+  return { kind: 'release', title, job, song, ok: r.ok, problems: r.problems, notes: r.notes, files: r.files, captions: {},
+    // the review screen shows Demucs's own residual and whether 'other' is the fallback (R7, Vanta gap 2)
+    ...(r.stems?.separation ? { stems: { separation: r.stems.separation, null: r.stems.null } } : {}), ...(r.refused ? { refused: true } : {}) };
 }

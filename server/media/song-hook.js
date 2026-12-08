@@ -9,8 +9,16 @@
  * 0..1 and weighted 0.5. The highest score wins; ties go to the earliest start. Pure and deterministic given the
  * decoded samples (ffmpeg's decode is deterministic too).
  *
- * The cut: that window (from the instrumental, when the song has one, else the song itself), a short fade in and a
- * longer fade out, mastered by loudness.js masterAudio to −14 LUFS with the true peak at or under −1 dBTP, measured.
+ * Nesting (R7 audit 2026-12-08, Vanta gap 3): a window longer than the core hook (15 s) is not picked on its own — the
+ * 15 s hook is picked first, then the longer window is the best-scoring one that CONTAINS it (its start between
+ * hook.end − seconds and hook.start). So the 30 s pack plays the same chorus as the 15 s pack, with room around it.
+ *
+ * The cut: that window of the FULL MIX (the song itself, vocals and all — the promo has to play the singer's hook), a
+ * short fade in and a longer fade out, mastered by loudness.js masterAudio to −14 LUFS with the true peak at or under
+ * −1 dBTP, measured. The instrumental is used only when the caller asks for it (`useInstrumental: true`). Where a
+ * narration runs over the bed, the sung mix is ducked under it (commercial.js musicBed: 1–4 kHz cut, 20:1 duck, 4 LU
+ * lower) instead of dropping the vocals — between lines and over the release card the hook comes back up. Choice and
+ * why (R7, Vanta gap 3): the R6 pack cut the instrumental, so a listener never heard the hook that sells the single.
  * Why (R6 audit 2026-12-08, client 6 Vanta gap 2): makeTrendPack had no music input; the pack ran on a synth bed.
  * CPU only: ffmpeg and arithmetic.
  */
@@ -21,7 +29,7 @@ import { randomUUID } from 'node:crypto';
 import { createCanvas } from '@napi-rs/canvas';
 import { masterAudio, judgeLoudness, loudnessTarget } from './loudness.js';
 
-export const HOOK = Object.freeze({ hop: 0.5, rate: 22050, fft: 2048, bands: 16, repWeight: 0.5, fadeIn: 0.25, fadeOut: 1.2 });
+export const HOOK = Object.freeze({ hop: 0.5, rate: 22050, fft: 2048, bands: 16, repWeight: 0.5, fadeIn: 0.25, fadeOut: 1.2, core: 15 });
 
 /** Decode a file to mono float32 at `rate`. */
 export function decodeMono(file, rate = HOOK.rate) {
@@ -71,19 +79,23 @@ export function hookFrames(x, rate = HOOK.rate, { hop = HOOK.hop, fft = HOOK.fft
 
 /**
  * The best `seconds`-long window: { start, end, score, energy, repetition, matchAt, candidates }. Pure.
- * @param frames hookFrames' result; `duration`: the song's length in seconds (windows end inside it)
+ * @param frames hookFrames' result; `duration`: the song's length in seconds (windows end inside it); `within`:
+ *        [lo, hi] seconds — only windows starting in that range are scored (the repeat they are matched against can
+ *        be anywhere); `energy` is shared over the scored windows
  */
-export function pickHookWindow(frames, seconds, { duration = frames.rms.length * frames.hop, repWeight = HOOK.repWeight } = {}) {
+export function pickHookWindow(frames, seconds, { duration = frames.rms.length * frames.hop, repWeight = HOOK.repWeight, within = null } = {}) {
   const { rms, bands, hop } = frames, W = Math.round(seconds / hop), last = Math.floor((duration - seconds) / hop + 1e-9);
   if (last < 0 || W < 1 || rms.length < W) return { start: 0, end: Math.min(seconds, duration), score: 0, energy: 0, repetition: 0, matchAt: null, candidates: 0, short: true };
-  const starts = []; for (let s = 0; s <= Math.min(last, rms.length - W); s++) starts.push(s);
+  const all = []; for (let s = 0; s <= Math.min(last, rms.length - W); s++) all.push(s);
+  let starts = all;
+  if (Array.isArray(within)) { const f = all.filter(s => s * hop >= within[0] - 1e-9 && s * hop <= within[1] + 1e-9); if (f.length) starts = f; }
   const energy = starts.map(s => { let e = 0; for (let i = 0; i < W; i++) e += rms[s + i]; return e / W; });
   const eMax = Math.max(...energy) || 1;
   const sim = (a, b) => { let d = 0; for (let k = 0; k < a.length; k++) d += a[k] * b[k]; return d; };
   const rep = [], match = [];
   for (const s of starts) {
     let best = -Infinity, at = null;
-    for (const o of starts) {
+    for (const o of all) {
       if (Math.abs(o - s) < W) continue;
       let m = 0; for (let i = 0; i < W; i++) m += sim(bands[s + i], bands[o + i]);
       m /= W; if (m > best + 1e-12) { best = m; at = o; }
@@ -111,16 +123,28 @@ export function squareCover({ title = '', artist = '', size = 1000, colors = ['#
 }
 
 /**
- * The hook of `song` (path) as a mastered bed `seconds` long: chosen on the song itself, cut from `instrumental` when
- * given (the same window: the stems are aligned to the master), faded, mastered to −14 LUFS / −1 dBTP and measured.
- * @returns {{ file, start, end, seconds, window, source, measured, judged }}
+ * The window a `seconds`-long hook bed uses: up to `core` s, the best window; longer, the best window that contains the
+ * best `core`-s window (so a 30 s pack holds the 15 s pack's hook). `window.core` names the hook it contains. Pure.
  */
-export async function songHookBed({ song, instrumental = null, seconds, outFile, workDir, fadeIn = HOOK.fadeIn, fadeOut = HOOK.fadeOut, target = 'web' }) {
+export function nestedHookWindow(frames, seconds, { duration = frames.rms.length * frames.hop, core = HOOK.core } = {}) {
+  if (!(core > 0) || seconds <= core || duration < seconds) return pickHookWindow(frames, seconds, { duration });
+  const c = pickHookWindow(frames, core, { duration });
+  const w = pickHookWindow(frames, seconds, { duration, within: [c.end - seconds, c.start] });
+  return { ...w, core: { start: c.start, end: c.end, score: c.score } };
+}
+
+/**
+ * The hook of `song` (path) as a mastered bed `seconds` long: chosen on the song itself (nested around the 15 s hook,
+ * nestedHookWindow), cut from the full mix — or from `instrumental` only with `useInstrumental: true` (the same window:
+ * the stems are aligned to the master) — faded, mastered to −14 LUFS / −1 dBTP and measured.
+ * @returns {{ file, start, end, seconds, window, source, fromInstrumental, measured, judged }}
+ */
+export async function songHookBed({ song, instrumental = null, useInstrumental = false, seconds, outFile, workDir, fadeIn = HOOK.fadeIn, fadeOut = HOOK.fadeOut, target = 'web', core = HOOK.core }) {
   if (!song || !existsSync(song)) throw new Error('the song file is not on disk');
   const x = await decodeMono(song), duration = x.length / HOOK.rate;
   if (duration < seconds + 0.5) throw new Error(`the song is ${duration.toFixed(1)} s long: too short for a ${seconds} s hook`);
-  const w = pickHookWindow(hookFrames(x), seconds, { duration });
-  const src = instrumental && existsSync(instrumental) ? instrumental : song;
+  const w = nestedHookWindow(hookFrames(x), seconds, { duration, core });
+  const src = useInstrumental && instrumental && existsSync(instrumental) ? instrumental : song;
   mkdirSync(workDir, { recursive: true });
   const scratch = join(workDir, `hook-limited-${randomUUID().slice(0, 6)}.wav`);
   const pre = `atrim=start=${w.start.toFixed(3)}:duration=${seconds},asetpts=PTS-STARTPTS,aformat=channel_layouts=stereo,afade=t=in:st=0:d=${fadeIn},afade=t=out:st=${(seconds - fadeOut).toFixed(3)}:d=${fadeOut},apad=whole_dur=${seconds},atrim=duration=${seconds}`;

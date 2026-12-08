@@ -8,7 +8,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { demucsConfig, demucsAvailable, insideDir, nullResidualDb, floatWav, decodeStereo, splitStems, STEM_NAMES, NULL_LIMIT_DB } from '../server/media/stems.js';
+import { demucsConfig, demucsAvailable, insideDir, nullResidualDb, floatWav, decodeStereo, splitStems, STEM_NAMES, NULL_LIMIT_DB, RAW_LIMIT_DB, DEMUCS_MODEL, DEMUCS_MODELS, DEMUCS_SHIFTS, DEMUCS_OVERLAP, hfRepoName, sdrDb } from '../server/media/stems.js';
+import { multitrackSources } from './helpers/multitrack.js';
 import { synthMusicBed } from '../server/media/commercial.js';
 import { writeWavStereo } from '../server/media/sound-pass.js';
 import { writeWav } from '../server/media/flat/audio.js';
@@ -138,5 +139,38 @@ test('a release that asks for stems where Demucs is not installed says so as a p
     // and without `stems` nothing about stems appears (unchanged behaviour)
     const plain = await makeSongRelease({ source: master, song: { id: 'fx', title: 'Fixture', instrumental: true, bpm: 120 }, outDir: join(dir, 'pkg2'), base: 'fx', lyricVideo: false });
     assert.equal(plain.ok, true, plain.problems.join('; ')); assert.equal(plain.stems, undefined); assert.ok(!plain.files.some(f => f.stem));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── R7 (media audit 2026-12-08, Vanta gap 2): the gate is Demucs's own sum; separation quality on a known multitrack ──
+
+test('demucsConfig (R7): model, shifts and overlap from the environment, only known models, bounded settings', () => {
+  const c = demucsConfig({ CHANDRA_DEMUCS_PY: 'E:/v/Scripts/python.exe', CHANDRA_DEMUCS_MODEL: 'htdemucs_ft', CHANDRA_DEMUCS_SHIFTS: '2', CHANDRA_DEMUCS_OVERLAP: '0.5' });
+  assert.equal(c.model, 'htdemucs_ft'); assert.equal(c.shifts, 2); assert.equal(c.overlap, 0.5);
+  const d = demucsConfig({ CHANDRA_DEMUCS_PY: 'E:/v/Scripts/python.exe', CHANDRA_DEMUCS_MODEL: '../../evil', CHANDRA_DEMUCS_SHIFTS: '99', CHANDRA_DEMUCS_OVERLAP: '' });
+  assert.equal(d.model, DEMUCS_MODEL); assert.equal(d.shifts, DEMUCS_SHIFTS); assert.equal(d.overlap, DEMUCS_OVERLAP);
+  assert.ok(DEMUCS_MODELS.includes(DEMUCS_MODEL));
+  assert.equal(hfRepoName('htdemucs'), 'HTDemucs'); assert.equal(hfRepoName('htdemucs_ft'), 'HTDemucs-ft');
+  assert.equal(RAW_LIMIT_DB, -30);
+  const ref = Float32Array.from({ length: 1000 }, (_, i) => Math.sin(i / 5));
+  assert.ok(Math.abs(sdrDb(ref, ref.map(x => x * 0.5)) - 20 * Math.log10(2)) < 1e-6, 'half the source is 6.02 dB SDR');
+  assert.equal(sdrDb(ref, ref), Infinity);
+});
+
+test('slow: separation quality on a known synthetic multitrack — each stem ≥ 6 dB SDR against its source; the raw gate is reported', { skip: noDemucs, timeout: 30 * 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stems-sdr-'));
+  try {
+    const src = await multitrackSources(dir, { seconds: 20 });
+    const r = await splitStems({ input: src.mix, packageDir: dir, base: 'mt' });
+    const sdr = {};
+    for (const n of STEM_NAMES) sdr[n] = sdrDb(await decodeStereo(src[n], 44100), await decodeStereo(join(dir, `mt-stem-${n}.wav`), 44100));
+    console.log('[stems sdr]', JSON.stringify({ sdr, separation: r.separation }));
+    for (const n of STEM_NAMES) assert.ok(sdr[n] >= 6, `${n}: ${sdr[n].toFixed(1)} dB SDR`);
+    // the gate is on Demucs's own sum: reported, and when it passes the 'other' stem is Demucs's own (not mix − the rest)
+    assert.ok(Number.isFinite(r.separation.rawResidualDb)); assert.equal(r.separation.rawLimitDb, RAW_LIMIT_DB);
+    assert.equal(r.separation.rawOk, r.separation.rawResidualDb <= RAW_LIMIT_DB);
+    const other = r.files.find(f => f.stem === 'other');
+    if (r.separation.rawOk) { assert.equal(other.fallback, undefined); assert.equal(r.warnings.length, 0); assert.ok(Math.abs(r.null.residualDb - r.separation.rawResidualDb) < 0.5, 'the files sum back as Demucs made them'); }
+    else { assert.match(other.fallback, /mix − vocals − drums − bass/); assert.ok(r.warnings.some(w => /gate -30 dB/.test(w))); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

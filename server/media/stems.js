@@ -29,16 +29,39 @@ import { randomUUID } from 'node:crypto';
 import { measureFileLoudness } from './loudness.js';
 
 export const STEM_NAMES = Object.freeze(['vocals', 'drums', 'bass', 'other']);
+/** The models this module will name to Demucs (the author's own, on the Hugging Face hub under adefossez). */
+export const DEMUCS_MODELS = Object.freeze(['htdemucs', 'htdemucs_ft']);
 export const DEMUCS_MODEL = 'htdemucs';
+/** Random shifts averaged per run (Demucs --shifts) and the overlap between its segments (--overlap). */
+export const DEMUCS_SHIFTS = 1, DEMUCS_OVERLAP = 0.25;
 /** The most a stem sum may differ from the master (energy of the difference over the master's, dB). */
 export const NULL_LIMIT_DB = -30;
+/** The gate on Demucs's OWN four outputs summed against the master (R7: the constructed null proves only arithmetic). */
+export const RAW_LIMIT_DB = -30;
 const DEMUCS_RATE = 44100;
 
-/** The venv's python, the model cache and the device, from the environment. Pure. */
+/** Demucs's Hugging Face repository name for a model (demucs/hf.py hf_repo_name). Pure. */
+export const hfRepoName = m => (m === 'htdemucs' ? 'HTDemucs' : m.startsWith('htdemucs_') ? `HTDemucs-${m.slice(9)}` : `Demucs-${m}`);
+
+/**
+ * The venv's python, the model cache, the device, the model and its settings, from the environment. Pure.
+ * CHANDRA_DEMUCS_MODEL (htdemucs | htdemucs_ft), CHANDRA_DEMUCS_SHIFTS (0–8 random shifts averaged), CHANDRA_DEMUCS_OVERLAP (0–0.9).
+ */
 export function demucsConfig(env = process.env) {
   const python = env.CHANDRA_DEMUCS_PY || (process.platform === 'win32' ? 'D:/Models/fraymus/demucs-venv/Scripts/python.exe' : '/opt/fraymus/demucs-venv/bin/python');
   const venv = dirname(dirname(python));
-  return { python, models: env.CHANDRA_DEMUCS_MODELS || join(venv, 'models'), device: env.CHANDRA_DEMUCS_DEVICE === 'cuda' ? 'cuda' : 'cpu', download: env.CHANDRA_DEMUCS_DOWNLOAD === '1' };
+  const num = v => (v == null || String(v).trim() === '' ? NaN : Number(v)), shifts = num(env.CHANDRA_DEMUCS_SHIFTS), overlap = num(env.CHANDRA_DEMUCS_OVERLAP);
+  return { python, models: env.CHANDRA_DEMUCS_MODELS || join(venv, 'models'), device: env.CHANDRA_DEMUCS_DEVICE === 'cuda' ? 'cuda' : 'cpu', download: env.CHANDRA_DEMUCS_DOWNLOAD === '1',
+    model: DEMUCS_MODELS.includes(env.CHANDRA_DEMUCS_MODEL) ? env.CHANDRA_DEMUCS_MODEL : DEMUCS_MODEL,
+    shifts: Number.isInteger(shifts) && shifts >= 0 && shifts <= 8 ? shifts : DEMUCS_SHIFTS,
+    overlap: Number.isFinite(overlap) && overlap >= 0 && overlap <= 0.9 ? overlap : DEMUCS_OVERLAP };
+}
+
+/** Signal-to-distortion ratio of `est` against `ref` (energy of ref over energy of ref − est), dB. Pure. */
+export function sdrDb(ref, est) {
+  let e = 0, r = 0; const n = Math.min(ref.length, est.length);
+  for (let i = 0; i < n; i++) { const d = ref[i] - est[i]; e += d * d; r += ref[i] * ref[i]; }
+  return e > 0 ? 10 * Math.log10(r / e) : Infinity;
 }
 
 /** The environment Python runs in: only what it needs, the model cache pinned, offline unless a download is allowed. */
@@ -56,22 +79,23 @@ const execFileP = (cmd, args, opts) => new Promise((res, rej) => {
 
 let availability = null;
 /**
- * Whether Demucs can run here: the python exists, `import demucs, torch` works and the htdemucs model is in the cache
- * (or a download is allowed). { ok, reason, version }. Cached per python path.
+ * Whether Demucs can run here: the python exists, `import demucs, torch` works and the model is in the cache
+ * (or a download is allowed). { ok, reason, version }. Cached per python path, cache and model.
  */
 export async function demucsAvailable(cfg = demucsConfig()) {
-  if (availability?.python === cfg.python && availability.models === cfg.models) return availability.result;
+  const model = cfg.model || DEMUCS_MODEL;
+  if (availability?.python === cfg.python && availability.models === cfg.models && availability.model === model) return availability.result;
   let result;
   if (!isAbsolute(cfg.python) || !existsSync(cfg.python)) result = { ok: false, reason: `Demucs is not installed: no python at ${cfg.python} (set CHANDRA_DEMUCS_PY)` };
   else {
     try {
       const { stdout } = await execFileP(cfg.python, ['-I', '-c', 'import demucs, torch; print(demucs.__version__, torch.__version__)'], { timeout: 120_000, env: pyEnv(cfg) });
-      const model = existsSync(join(cfg.models, 'hub', 'models--adefossez--HTDemucs'));
-      result = model || cfg.download ? { ok: true, version: stdout.trim(), model: model ? 'cached' : 'will download' }
-        : { ok: false, reason: `the htdemucs model is not in ${cfg.models} (set CHANDRA_DEMUCS_MODELS, or CHANDRA_DEMUCS_DOWNLOAD=1 once)` };
+      const cached = existsSync(join(cfg.models, 'hub', `models--adefossez--${hfRepoName(model)}`));
+      result = cached || cfg.download ? { ok: true, version: stdout.trim(), model: cached ? 'cached' : 'will download' }
+        : { ok: false, reason: `the ${model} model is not in ${cfg.models} (set CHANDRA_DEMUCS_MODELS, or CHANDRA_DEMUCS_DOWNLOAD=1 once)` };
     } catch (e) { result = { ok: false, reason: `Demucs does not import with ${cfg.python}: ${String(e.stderr || e.message).trim().split('\n').pop()}` }; }
   }
-  availability = { python: cfg.python, models: cfg.models, result };
+  availability = { python: cfg.python, models: cfg.models, model, result };
   return result;
 }
 
@@ -132,29 +156,35 @@ export async function splitStems({ input, packageDir, base = 'release', cfg = de
     // Demucs works at 44.1 kHz: it is given the master at that rate, as float (no requantising)
     const mix44 = join(work, 'mix.wav');
     await execFileP('ffmpeg', ['-v', 'error', '-y', '-i', input, '-ac', '2', '-ar', String(DEMUCS_RATE), '-c:a', 'pcm_f32le', mix44], { timeout: 300_000 });
-    onProgress?.('separating stems (Demucs htdemucs, CPU)');
-    const args = ['-I', '-m', 'demucs', '-n', DEMUCS_MODEL, '-d', cfg.device, '--float32', '--clip-mode', 'none', '-o', work, mix44];
+    const model = DEMUCS_MODELS.includes(cfg.model) ? cfg.model : DEMUCS_MODEL;
+    const shifts = Number.isInteger(cfg.shifts) ? cfg.shifts : DEMUCS_SHIFTS, overlap = Number.isFinite(cfg.overlap) ? cfg.overlap : DEMUCS_OVERLAP;
+    onProgress?.(`separating stems (Demucs ${model}, ${shifts} shift${shifts === 1 ? '' : 's'}, CPU)`);
+    const args = ['-I', '-m', 'demucs', '-n', model, '-d', cfg.device, '--shifts', String(shifts), '--overlap', String(overlap), '--float32', '--clip-mode', 'none', '-o', work, mix44];
     if (!insideDir(work, packageDir) || !insideDir(mix44, packageDir)) throw new Error('a Demucs path left the package folder');
     await execFileP(cfg.python, args, { timeout: timeoutMs, env: pyEnv(cfg), cwd: work });
-    const outDir = join(work, DEMUCS_MODEL, 'mix');
+    const outDir = join(work, model, 'mix');
     for (const n of STEM_NAMES) if (!existsSync(join(outDir, `${n}.wav`))) throw new Error(`Demucs wrote no ${n} stem`);
     const sepSeconds = +((Date.now() - t0) / 1000).toFixed(1);
-    // back at the master's own rate, then 'other' = mix − vocals − drums − bass so the four sum to the master
+    // back at the master's own rate; the gate is Demucs's OWN four outputs summed against the master (R7 audit,
+    // Vanta gap 2: the constructed null was true by construction). When they pass (≤ RAW_LIMIT_DB) they are delivered
+    // as Demucs made them; when they do not, 'other' is rebuilt as mix − vocals − drums − bass — a LABELLED fallback
+    // (its role, the notes and the review screen say so and give the raw residual), never passed off as the separation
     const rate = await rateOf(input), master = await decodeStereo(input, rate);
     const raw = {};
     for (const n of STEM_NAMES) raw[n] = await decodeStereo(join(outDir, `${n}.wav`), rate);
-    const rawResidualDb = nullResidualDb(master, STEM_NAMES.map(n => raw[n]));
+    const rawResidualDb = nullResidualDb(master, STEM_NAMES.map(n => raw[n])), rawOk = rawResidualDb <= RAW_LIMIT_DB;
     const len = master.length, other = new Float32Array(len), instrumental = new Float32Array(len);
     for (let i = 0; i < len; i++) {
       const v = raw.vocals[i] || 0, d = raw.drums[i] || 0, b = raw.bass[i] || 0;
-      other[i] = master[i] - v - d - b; instrumental[i] = master[i] - v;
+      other[i] = rawOk ? (raw.other[i] || 0) : master[i] - v - d - b; instrumental[i] = master[i] - v;
     }
     const stems = { vocals: raw.vocals.subarray(0, len), drums: raw.drums.subarray(0, len), bass: raw.bass.subarray(0, len), other };
+    const warnings = rawOk ? [] : [`stems: Demucs ${model}'s own four stems sum back to the master with ${rawResidualDb.toFixed(1)} dB of residual (gate ${RAW_LIMIT_DB} dB); the 'other' stem is the fallback mix − vocals − drums − bass, so it also carries what the separation missed`];
     const files = [];
     for (const n of STEM_NAMES) {
       const name = `${base}-stem-${n}.wav`, p = join(packageDir, name);
       writeFileSync(p, floatWav(stems[n], rate));
-      files.push({ name, stem: n, rate });
+      files.push({ name, stem: n, rate, ...(n === 'other' && !rawOk ? { fallback: 'mix − vocals − drums − bass' } : {}) });
     }
     const instName = `${base}-instrumental.wav`; writeFileSync(join(packageDir, instName), floatWav(instrumental, rate));
     files.push({ name: instName, stem: 'instrumental', rate });
@@ -170,8 +200,9 @@ export async function splitStems({ input, packageDir, base = 'release', cfg = de
       f.truePeakOk = !(Number(m?.truePeak) > 0);
       if (!f.truePeakOk) problems.push(`stems: ${f.name} peaks at ${m.truePeak} dBTP, over 0 (clips if imported as fixed point)`);
     }
-    return { ok: problems.length === 0, problems, files, null: { residualDb: Number.isFinite(residualDb) ? +residualDb.toFixed(2) : -Infinity, limitDb: NULL_LIMIT_DB, ok: nullOk },
-      separation: { model: DEMUCS_MODEL, device: cfg.device, version: avail.version || null, rawResidualDb: +rawResidualDb.toFixed(2), seconds: sepSeconds, otherMethod: 'minus (other = mix − vocals − drums − bass)' },
+    return { ok: problems.length === 0, problems, warnings, files, null: { residualDb: Number.isFinite(residualDb) ? +residualDb.toFixed(2) : -Infinity, limitDb: NULL_LIMIT_DB, ok: nullOk },
+      separation: { model, shifts, overlap, device: cfg.device, version: avail.version || null, rawResidualDb: Number.isFinite(rawResidualDb) ? +rawResidualDb.toFixed(2) : -Infinity, rawLimitDb: RAW_LIMIT_DB, rawOk, seconds: sepSeconds,
+        otherMethod: rawOk ? "Demucs's own" : 'fallback: minus (other = mix − vocals − drums − bass)' },
       instrumental: instName, seconds: +((Date.now() - t0) / 1000).toFixed(1) };
   } finally { rmSync(work, { recursive: true, force: true }); }
 }

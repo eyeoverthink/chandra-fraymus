@@ -3,6 +3,7 @@
 import { getViralSettings, saveViralSettings, sourceStatus } from './store.js';
 import { DEFAULT_SETTINGS, DEFAULT_SOURCES } from './radar.js';
 import { outbox as liveOutbox } from '../distribution/scheduler.js';
+import { installPackRoutes } from './release-pack.js';
 
 export const TRIGGER_KINDS = Object.freeze(['keyword', 'account', 'competitor', 'subreddit', 'feed']);
 const MAX_TRIGGERS = 50;
@@ -20,6 +21,12 @@ export function cleanSettings(body, current = DEFAULT_SETTINGS) {
   const out = { ...DEFAULT_SETTINGS, ...current };
   if ('niche' in body) out.niche = text(body.niche, 'niche', 200);
   if ('voice' in body) out.voice = text(body.voice, 'voice', 500);
+  // the song-release job the radar's packs play (R7, Vanta gap 3); '' clears it
+  if ('release' in body) {
+    const r = body.release == null ? '' : text(body.release, 'release', 60);
+    if (r && !/^make-[\w-]{4,40}$/.test(r)) throw bad('release must be a song-release job id (make-...) or empty');
+    out.release = r;
+  }
   if ('threshold' in body) {
     const n = Number(body.threshold);
     if (typeof body.threshold === 'boolean' || body.threshold === null || body.threshold === '' || !Number.isFinite(n) || n < 0 || n > 100) throw bad('threshold must be a number from 0 to 100');
@@ -41,7 +48,9 @@ export function cleanSettings(body, current = DEFAULT_SETTINGS) {
   return out;
 }
 
-export function installViralRoutes(app, { getRadar = () => null, enabled = () => false, outbox = liveOutbox } = {}) {
+export function installViralRoutes(app, { getRadar = () => null, enabled = () => false, outbox = liveOutbox, packDeps = {} } = {}) {
+  // trend packs on a client's song, on request (release-pack.js): POST/GET /api/viral/packs
+  const packs = installPackRoutes(app, { deps: packDeps });
   app.get('/api/viral/radar', (_req, res) => {
     const r = getRadar();
     const view = r ? r.view() : { lastCycle: null, topics: [], sources: [], queue: null };
@@ -55,4 +64,5 @@ export function installViralRoutes(app, { getRadar = () => null, enabled = () =>
     try { res.json(saveViralSettings(cleanSettings(req.body, { ...DEFAULT_SETTINGS, ...(getViralSettings() || {}) }))); }
     catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); next(e); }
   });
+  return { packs };
 }

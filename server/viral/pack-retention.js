@@ -18,7 +18,8 @@ export const PACK_KEEP_DAYS = 3, PACK_KEEP_MAX = 200, PACK_SWEEP_MAX_DELETES = 5
 const DAY_MS = 86_400_000;
 
 // make-pack.js names: <base>-lines/, <base>-9x16.mp4, <base>.srt|.vtt, and the cut-down's <base>-9x16-15s.mp4, <base>-15s.srt|.vtt
-const PACK_NAME = /^(pack-[a-z0-9-]+?-[0-9a-f]{8})(?:-lines|-\d+x\d+(?:-\d+s)?\.mp4|(?:-\d+s)?\.(?:srt|vtt))$/;
+// (R7) and a pack on a song: <base>-song-15s.wav, <base>-cover.png, <base>-9x16-endcard.png, <base>.pack.json
+const PACK_NAME = /^(pack-[a-z0-9-]+?-[0-9a-f]{8})(?:-lines|-\d+x\d+(?:-\d+s)?\.mp4|(?:-\d+s)?\.(?:srt|vtt)|-song-\d+s\.wav|-cover\.png|-\d+x\d+-endcard\.png|\.pack\.json)$/;
 const WORK_NAME = /^\.work-[0-9a-f-]{1,40}$/;
 
 /** The pack base a file or folder name belongs to, or null. */
