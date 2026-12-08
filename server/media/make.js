@@ -54,6 +54,8 @@ import { renderLyricVideo, lyricSections } from './lyric-video.js';
 import { commercialPlan, commercialScript, finishCommercial, makeCommercial, SHAPES, knownTempo } from './commercial.js';
 import { fitVoicedLines } from './commercial-fit.js';
 import { writePackageManifest, commercialManifest, installPackageRoutes } from './creation-package.js';
+import { jobsListLimit } from './jobs-limit.js';
+export { jobsListLimit };
 import { makeSongRelease, releaseManifest } from './release.js';
 /** "a 30 second commercial" → 30; null when the sentence names no length. */
 const askedFromText = text => { const m = /\b(\d{1,3})\s*(?:-|\s)?(?:s|sec|secs|second|seconds)\b/i.exec(String(text || '')); return m ? Number(m[1]) : null; };
@@ -1199,6 +1201,10 @@ export function installMakeRoutes(app) {
       const r = await createFromRequest({ request: b.request, kind: b.kind, style: b.style, seconds: b.seconds, format: b.format, palette: b.palette, voice: b.voice, backdrops: b.backdrops, image: b.image, scenes: b.scenes, cast: b.cast, title: b.title, series: b.series, citations: b.citations, facts: b.facts, song: b.song, commercial: b.commercial && typeof b.commercial === 'object' ? b.commercial : null, source: 'api' });
       res.status(r.accepted ? 202 : r.reason === 'queue_full' ? 429 : 422).json(r);
     } catch (e) { if (e.status === 400 || e.status === 404) return res.status(e.status).json({ error: e.message }); throw e; }
+  }));
+  // before :id — otherwise "jobs" is treated as a job id
+  app.get('/api/studio/create/jobs', route((req, res) => {
+    res.json({ jobs: listCreations(jobsListLimit(req.query.limit)) });
   }));
   app.post('/api/studio/create/:id/cancel', route((req, res) => res.json(cancelCreation(req.params.id))));
   app.get('/api/studio/create/:id', route((req, res) => { const j = getCreation(req.params.id); if (!j) return res.status(404).json({ error: 'no such job' }); res.json(j); }));
