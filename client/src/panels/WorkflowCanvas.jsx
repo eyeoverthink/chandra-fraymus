@@ -41,6 +41,17 @@ const NODE_CATEGORIES = [
     { type: 'visual_assembly', label: 'Visual Assembly', color: '#f97316', icon: '🎬' },
     { type: 'commerce_bridge', label: 'Commerce Bridge', color: '#f97316', icon: '🌉' },
   ]},
+  { id: 'studio-core', label: 'Studio / Make / Looks / World / App', color: '#ea580c', types: [
+    { type: 'studio_create', label: 'Studio Create', color: '#ea580c', icon: '🎬' },
+    { type: 'studio_status', label: 'Studio Status', color: '#c2410c', icon: '📋' },
+    { type: 'make_chain', label: 'Make Chain', color: '#f97316', icon: '⛓' },
+    { type: 'looks_generate', label: 'Looks Generate', color: '#fb923c', icon: '🎨' },
+    { type: 'looks_convert', label: 'Looks Convert', color: '#fdba74', icon: '🪞' },
+    { type: 'looks_status', label: 'Looks Status', color: '#c2410c', icon: '👁' },
+    { type: 'world_create', label: 'World Create', color: '#0d9488', icon: '🗺' },
+    { type: 'world_status', label: 'World Status', color: '#0f766e', icon: '📍' },
+    { type: 'app_propose', label: 'App Propose', color: '#2563eb', icon: '📦' },
+  ]},
   { id: 'streaming', label: 'Streaming', color: '#a3e635', types: [
     { type: 'stream_capture', label: 'Stream Capture', color: '#a3e635', icon: '📥' },
     { type: 'stream_mint', label: 'Stream Mint', color: '#a3e635', icon: '🪙' },
