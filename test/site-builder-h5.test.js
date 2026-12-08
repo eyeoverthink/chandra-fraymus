@@ -181,7 +181,8 @@ test('in a browser: the header stays one row at 1440 px and collapses at 390 px;
     assert.deepEqual(order, ['clinic-tempe', 'clinic-downtown', 'clinic-north']);
     assert.match(await tab.evaluate(() => document.querySelector('[data-finder-status]').textContent), /Sorted by distance from 85282/);
     assert.match(await tab.evaluate(() => document.querySelector('#clinic-tempe [data-dist]').textContent), /About [\d.]+ mi(les?)? away/);
-    await tab.click('#cf-clinics-zip', { clickCount: 3 }); await tab.type('#cf-clinics-zip', '99999');
+    // clear the field directly (a triple-click select-all is not reliable in current headless Chromium)
+    await tab.$eval('#cf-clinics-zip', el => { el.value = ''; }); await tab.type('#cf-clinics-zip', '99999');
     await tab.click('[data-finder-near] button[type=submit]');
     assert.match(await tab.evaluate(() => document.querySelector('[data-finder-status]').textContent), /We do not know the code 99999/);
   } finally { await browser.close(); await hs.close(); await cs.close(); }

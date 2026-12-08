@@ -1,0 +1,437 @@
+// Brief-aware placeholder art (round 5, 2026-12-07). The R5 audit found an alpine hotel group drawn as a sea villa with
+// cypresses, one clinic drawing reused for every clinic and one cartoon face reused for every clinician. This module:
+//
+//   detectSetting(brief, vertical)  → { setting, season, palette } from brief.setting / brief.season, else from the words
+//                                      and cities in the brief (Zermatt → alpine, Nice → coastal, Phoenix → desert, …)
+//   settingOf(text, fallback)        → the setting one property's or clinic's own city/name points to
+//   artSvg({ subject, setting, season, seed, w, h, accent, initials }) → an SVG scene
+//
+// Settings: alpine, coastal, city, desert, forest (landscapes), urban-clinic, suburban-clinic (buildings), restaurant,
+// studio, shop (interiors). Subjects: hero / exterior (the setting's landscape with a building), room / suite / garden
+// (a bedroom whose window shows the setting), dining, spa, interior, product, avatar (abstract initials: never a face).
+// Every drawing varies sky, time of day, palette, composition and props from its seed, so two items never share a
+// picture; starters hand each image its own seed. These stand in until real photos arrive (the CMS lists them first).
+
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+const SETTINGS = ['alpine', 'coastal', 'city', 'desert', 'forest', 'urban-clinic', 'suburban-clinic', 'restaurant', 'studio', 'shop'];
+export const ART_SETTINGS = SETTINGS;
+export const SEASONS = ['winter', 'spring', 'summer', 'autumn'];
+
+const WORDS = {
+  alpine: /\b(alps?|alpine|alpen|alpi|mountains?|montagne|monta[ñn]as?|berg\w*|ski|skiing|chalets?|glacier|zermatt|st\.? ?moritz|davos|verbier|gstaad|saas[- ]fee|chamonix|courchevel|meg[eè]ve|val d'?is[eè]re|cortina|ampezzo|dolomit\w*|lech|z[uü]rs|arlberg|kitzb[uü]hel|innsbruck|ischgl|st\.? anton|tirol|tyrol|engadin\w*|grindelwald|interlaken|wengen|aspen|vail|telluride|whistler|banff|niseko|hakuba)\b/i,
+  coastal: /\b(sea|seaside|by the sea|coast\w*|beach\w*|bay|harbou?r|island|isla|[îi]le|riviera|mediterran\w*|m[ée]diterran\w*|ocean\w*|lagoon|cove|amalfi|positano|capri|nice|cannes|antibes|saint-tropez|mykonos|santorini|ibiza|mallorca|majorca|menorca|dei[aà]|algarve|cascais|malibu|nantucket|cape cod|marbella|sorrento|portofino|dubrovnik|hvar|split|honolulu|maui|bali|zanzibar|cape town|biarritz|brighton|cornwall|st\.? ives)\b/i,
+  desert: /\b(desert\w*|d[ée]sert|dunes?|sahara|mesas?|canyon|oasis|phoenix|scottsdale|tucson|sedona|palm springs|las vegas|dubai|abu dhabi|marrakech|marrakesh|riyadh|doha|joshua tree|santa fe|albuquerque|el paso|wadi rum|atacama|uluru|alice springs)\b/i,
+  forest: /\b(forests?|for[eê]t|bosque|wald|woods?|woodland|pines?|lodges?|cabins?|black forest|schwarzwald|redwoods?|taiga|lake district|highlands|fjords?|lakeside|lake)\b/i,
+};
+const BIG_CITIES = /\b(new york|manhattan|brooklyn|chicago|los angeles|san francisco|seattle|boston|houston|dallas|atlanta|miami|philadelphia|washington|portland|denver|minneapolis|detroit|toronto|montr[eé]al|vancouver|london|paris|berlin|m[uü]nchen|munich|hamburg|madrid|barcelona|lisboa|lisbon|rome|roma|milano|milan|amsterdam|brussels|vienna|wien|z[uü]rich|copenhagen|k[øo]benhavn|stockholm|oslo|tokyo|osaka|seoul|singapore|hong kong|shanghai|beijing|sydney|melbourne|mexico city|ciudad de m[eé]xico|s[aã]o paulo|buenos aires)\b/i;
+const SEASON_WORDS = { winter: /\b(ski\w*|snow\w*|winter|hiver|invierno|inverno|christmas|no[eë]l)\b/i, autumn: /\b(autumn|fall foliage|automne|oto[ñn]o|harvest)\b/i, spring: /\b(spring|printemps|primavera|blossom\w*|cherry)\b/i, summer: /\b(summer|[ée]t[ée]|verano|estate)\b/i };
+
+/** The setting a piece of text points to (city, property name, tagline…), or the fallback. */
+export function settingOf(text, fallback = null) {
+  const s = String(text || '');
+  for (const k of ['alpine', 'desert', 'coastal', 'forest']) if (WORDS[k].test(s)) return k;
+  return fallback;
+}
+const textOf = v => (v == null ? '' : typeof v === 'string' ? v : typeof v === 'object' ? Object.values(v).map(textOf).join(' ') : String(v));
+
+/**
+ * The brief's setting and season. brief.setting / brief.season win; otherwise the words and city names in the brief
+ * decide (most votes across brand, tagline, properties, clinics and the contact address), with a per-vertical default.
+ */
+export function detectSetting(brief = {}, vertical = 'hospitality') {
+  const given = String(brief.setting || '').toLowerCase().trim().replace(/\s+/g, '-');
+  const alias = { mountain: 'alpine', mountains: 'alpine', ski: 'alpine', alps: 'alpine', sea: 'coastal', coast: 'coastal', beach: 'coastal', seaside: 'coastal', urban: vertical === 'clinic' ? 'urban-clinic' : 'city', town: 'city', woods: 'forest', woodland: 'forest', suburban: 'suburban-clinic', suburbs: 'suburban-clinic', interior: vertical === 'restaurant' ? 'restaurant' : vertical === 'retail' ? 'shop' : 'studio' };
+  let setting = SETTINGS.includes(given) ? given : alias[given] || null;
+  const parts = [brief.brand?.name, brief.name, brief.brand?.tagline, brief.tagline, brief.brand?.description, brief.description, brief.brand?.city, brief.city, brief.contact?.address?.city,
+    ...(brief.properties || []).flatMap(h => [h.name, h.city, h.text]), ...(brief.clinics || []).flatMap(c => [c.name, c.city])].map(textOf);
+  if (!setting) {
+    const votes = {};
+    for (const p of parts) { const s = settingOf(p); if (s) votes[s] = (votes[s] || 0) + 1; }
+    const top = Object.entries(votes).sort((a, b) => b[1] - a[1])[0];
+    if (vertical === 'clinic') {
+      const cities = (brief.clinics || []).map(c => c.city).concat(brief.contact?.address?.city || []).filter(Boolean);
+      setting = top?.[0] === 'desert' ? 'desert' : cities.some(c => BIG_CITIES.test(c)) ? 'urban-clinic' : 'suburban-clinic';
+    } else if (vertical === 'restaurant') setting = 'restaurant';
+    else if (vertical === 'professional') setting = 'studio';
+    else if (vertical === 'retail') setting = 'shop';
+    else setting = top?.[0] || 'city';
+  }
+  const all = parts.join(' ');
+  const givenSeason = String(brief.season || '').toLowerCase();
+  const season = SEASONS.includes(givenSeason) ? givenSeason : (Object.entries(SEASON_WORDS).find(([, re]) => re.test(all))?.[0] || (setting === 'alpine' ? 'winter' : setting === 'desert' ? 'summer' : 'summer'));
+  return { setting, season, accent: /^#[0-9a-f]{6}$/i.test(brief.palette?.accent || '') ? brief.palette.accent : null };
+}
+/** A clinic's own setting: its city (big city → urban), else the group's. */
+export function clinicSetting(c = {}, group = 'suburban-clinic') {
+  if (group === 'desert') return 'desert';
+  if (BIG_CITIES.test(String(c.city || ''))) return /\b(suburb|park|village|heights)\b/i.test(String(c.name || '')) ? 'suburban-clinic' : 'urban-clinic';
+  return c.city ? 'suburban-clinic' : group;
+}
+
+// ── drawing helpers ────────────────────────────────────────────────────────────────────────────────────────────────
+function rng(seed) { let s = (seed >>> 0) || 1; return () => (s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296; }
+const hashStr = s => { let h = 2166136261; for (const ch of String(s)) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0; return h; };
+const f = n => Math.round(n * 10) / 10;
+const hex = (r, g, b) => '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+const parse = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const mix = (a, b, t) => { const x = parse(a), y = parse(b); return hex(...x.map((v, i) => v + (y[i] - v) * t)); };
+const pick = (r, list) => list[Math.floor(r() * list.length) % list.length];
+
+const SKIES = {
+  dawn: ['#2b3a63', '#b98aa3', '#f3cfa9'], morning: ['#4f8fcc', '#9ccbea', '#eaf3f6'], noon: ['#3d7fc4', '#86bde6', '#d9ecf5'],
+  golden: ['#34507f', '#d9a26a', '#f7dbab'], dusk: ['#1b2142', '#6a4b74', '#e08f68'], overcast: ['#7f8b98', '#aeb8c1', '#dde2e5'], night: ['#0b1026', '#1f2b52', '#3e4f7a'],
+};
+const TIMES = ['dawn', 'morning', 'noon', 'golden', 'dusk', 'overcast'];
+const GROUND = { winter: '#e9eef3', spring: '#7ea65a', summer: '#6b8f45', autumn: '#a77a3c' };
+const FOLIAGE = { winter: ['#5d6b63', '#6f7d74'], spring: ['#6fa35a', '#9cc77a', '#f1b8c8'], summer: ['#3f6b35', '#55823f', '#2f5a2e'], autumn: ['#c46a2b', '#d89a3a', '#9c4a24'] };
+
+function skyDefs(id, tod) {
+  const [a, b, c] = SKIES[tod];
+  return `<linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${a}"/><stop offset=".55" stop-color="${b}"/><stop offset="1" stop-color="${c}"/></linearGradient>`;
+}
+function sun(r, w, h, hz, tod) {
+  if (tod === 'overcast') return '';
+  const x = w * (0.15 + r() * 0.7), y = hz * (tod === 'noon' || tod === 'morning' ? 0.18 + r() * 0.2 : 0.6 + r() * 0.25), rad = w * (0.025 + r() * 0.02);
+  const col = tod === 'dusk' || tod === 'golden' ? '#ffd8a0' : tod === 'dawn' ? '#ffe1c0' : '#fff6dc';
+  return `<circle cx="${f(x)}" cy="${f(y)}" r="${f(rad * 3)}" fill="${col}" opacity=".18"/><circle cx="${f(x)}" cy="${f(y)}" r="${f(rad)}" fill="${col}" opacity=".9"/>`;
+}
+function clouds(r, w, hz, n, col = '#ffffff', op = 0.5) {
+  return Array.from({ length: n }, () => { const x = w * r(), y = hz * (0.1 + r() * 0.45), s = w * (0.04 + r() * 0.07); return `<g fill="${col}" opacity="${f(op * (0.6 + r() * 0.4))}"><ellipse cx="${f(x)}" cy="${f(y)}" rx="${f(s)}" ry="${f(s * 0.28)}"/><ellipse cx="${f(x + s * 0.5)}" cy="${f(y - s * 0.12)}" rx="${f(s * 0.6)}" ry="${f(s * 0.3)}"/></g>`; }).join('');
+}
+/** A jagged mountain ridge from x=0..w with its foot at baseY; snow caps on the peaks above capY. */
+function ridge(r, w, h, baseY, top, peaks, fill, snow) {
+  const pts = [[0, baseY - (baseY - top) * (0.2 + r() * 0.3)]];
+  const n = peaks * 2 + 1;
+  for (let i = 1; i < n; i++) {
+    const x = (w * i) / n + (r() - 0.5) * (w / n) * 0.6;
+    const peak = i % 2 === 1;
+    const y = peak ? top + (baseY - top) * r() * 0.35 : top + (baseY - top) * (0.45 + r() * 0.3);
+    pts.push([x, y]);
+  }
+  pts.push([w, baseY - (baseY - top) * (0.15 + r() * 0.35)]);
+  const d = `M0 ${f(baseY)} ` + pts.map(([x, y]) => `L${f(x)} ${f(y)}`).join(' ') + ` L${f(w)} ${f(baseY)} Z`;
+  let caps = '';
+  if (snow) for (let i = 1; i < pts.length - 1; i++) {
+    const [x, y] = pts[i], [px, py] = pts[i - 1], [nx, ny] = pts[i + 1];
+    if (y > py || y > ny) continue;
+    const t = 0.32 + r() * 0.12;
+    const lx = x + (px - x) * t, ly = y + (py - y) * t, rx = x + (nx - x) * t, ry = y + (ny - y) * t;
+    caps += `<path d="M${f(x)} ${f(y)} L${f(lx)} ${f(ly)} L${f((lx + x) / 2)} ${f((ly + y) / 2 + (baseY - top) * 0.03)} L${f(x)} ${f(Math.max(ly, ry) - (baseY - top) * 0.02)} L${f((rx + x) / 2)} ${f((ry + y) / 2 + (baseY - top) * 0.04)} L${f(rx)} ${f(ry)} Z" fill="${snow}"/>`;
+  }
+  return `<path d="${d}" fill="${fill}"/>${caps}`;
+}
+function pine(x, y, s, col, snow) {
+  return `<g><rect x="${f(x - s * 0.05)}" y="${f(y - s * 0.2)}" width="${f(s * 0.1)}" height="${f(s * 0.22)}" fill="#3b2a1e"/>${[0, 1, 2].map(k => `<path d="M${f(x)} ${f(y - s * (1.05 - k * 0.28))} L${f(x - s * (0.22 + k * 0.08))} ${f(y - s * (0.55 - k * 0.22))} L${f(x + s * (0.22 + k * 0.08))} ${f(y - s * (0.55 - k * 0.22))} Z" fill="${col}"/>${snow ? `<path d="M${f(x)} ${f(y - s * (1.05 - k * 0.28))} L${f(x - s * 0.08)} ${f(y - s * (0.9 - k * 0.28))} L${f(x + s * 0.08)} ${f(y - s * (0.9 - k * 0.28))} Z" fill="${snow}"/>` : ''}`).join('')}</g>`;
+}
+function leafy(x, y, s, cols, r, bare) {
+  const trunk = `<rect x="${f(x - s * 0.05)}" y="${f(y - s * 0.55)}" width="${f(s * 0.1)}" height="${f(s * 0.56)}" fill="#4a3826"/>`;
+  if (bare) return trunk + `<g stroke="#4a3826" stroke-width="${f(s * 0.03)}" fill="none"><path d="M${f(x)} ${f(y - s * 0.5)} L${f(x - s * 0.3)} ${f(y - s * 0.95)}"/><path d="M${f(x)} ${f(y - s * 0.55)} L${f(x + s * 0.28)} ${f(y - s * 1)}"/><path d="M${f(x)} ${f(y - s * 0.7)} L${f(x + s * 0.05)} ${f(y - s * 1.1)}"/></g>`;
+  return trunk + Array.from({ length: 4 }, (_, k) => `<circle cx="${f(x + (r() - 0.5) * s * 0.5)}" cy="${f(y - s * (0.75 + r() * 0.3))}" r="${f(s * (0.24 + r() * 0.12))}" fill="${cols[k % cols.length]}"/>`).join('');
+}
+const windowsGrid = (r, x, y, w, h, cols, rows, lit, dark, litP = 0.55) => {
+  let out = '';
+  const cw = w / cols, rh = h / rows;
+  for (let i = 0; i < cols; i++) for (let j = 0; j < rows; j++) out += `<rect x="${f(x + i * cw + cw * 0.22)}" y="${f(y + j * rh + rh * 0.2)}" width="${f(cw * 0.56)}" height="${f(rh * 0.56)}" fill="${r() < litP ? lit : dark}"/>`;
+  return out;
+};
+
+// ── buildings ──────────────────────────────────────────────────────────────────────────────────────────────────────
+function chalet(r, x, y, s, snow, accent) {
+  const wood = pick(r, ['#6b4426', '#7a4f2c', '#5a3a22', '#8a5a33']), stone = pick(r, ['#cfc6b8', '#bdb3a3', '#e3dccf']);
+  const floors = 2 + Math.floor(r() * 2), bw = s * (1.1 + r() * 0.5), fh = s * 0.32;
+  const top = y - floors * fh;
+  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - fh)}" width="${f(bw)}" height="${f(fh)}" fill="${stone}"/>`;
+  o += `<rect x="${f(x - bw / 2)}" y="${f(top)}" width="${f(bw)}" height="${f((floors - 1) * fh)}" fill="${wood}"/>`;
+  for (let k = 1; k < floors; k++) o += `<rect x="${f(x - bw / 2 - s * 0.05)}" y="${f(y - k * fh - s * 0.02)}" width="${f(bw + s * 0.1)}" height="${f(s * 0.03)}" fill="${mix(wood, '#000000', 0.35)}"/>`;
+  o += windowsGrid(r, x - bw / 2, top, bw, floors * fh, Math.max(3, Math.round(bw / (s * 0.28))), floors, '#ffd58a', '#2a2420', 0.7);
+  const roof = `M${f(x - bw / 2 - s * 0.18)} ${f(top + s * 0.02)} L${f(x)} ${f(top - s * 0.42)} L${f(x + bw / 2 + s * 0.18)} ${f(top + s * 0.02)} Z`;
+  o += `<path d="${roof}" fill="${mix(wood, '#000000', 0.45)}"/>`;
+  if (snow) o += `<path d="M${f(x - bw / 2 - s * 0.18)} ${f(top + s * 0.02)} L${f(x)} ${f(top - s * 0.42)} L${f(x + bw / 2 + s * 0.18)} ${f(top + s * 0.02)} L${f(x + bw / 2 + s * 0.1)} ${f(top - s * 0.02)} L${f(x)} ${f(top - s * 0.34)} L${f(x - bw / 2 - s * 0.1)} ${f(top - s * 0.02)} Z" fill="${snow}"/>`;
+  o += `<rect x="${f(x - s * 0.09)}" y="${f(y - fh * 0.75)}" width="${f(s * 0.18)}" height="${f(fh * 0.75)}" fill="${accent || mix(wood, '#000000', 0.2)}"/>`;
+  return o;
+}
+function villa(r, x, y, s, accent) {
+  const wall = pick(r, ['#efe2c9', '#f2d6b3', '#e9c9a0', '#f5ede0']), roof = pick(r, ['#b5603a', '#a34f30', '#c27347']);
+  const bw = s * (1.3 + r() * 0.5), bh = s * (0.5 + r() * 0.25);
+  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/><path d="M${f(x - bw / 2 - s * 0.06)} ${f(y - bh)} L${f(x - bw * 0.3)} ${f(y - bh - s * 0.16)} L${f(x + bw * 0.3)} ${f(y - bh - s * 0.16)} L${f(x + bw / 2 + s * 0.06)} ${f(y - bh)} Z" fill="${roof}"/>`;
+  o += windowsGrid(r, x - bw / 2, y - bh, bw, bh, Math.round(bw / (s * 0.22)), 2, '#ffd99a', accent || '#3d5a6a', 0.45);
+  return o;
+}
+function cypress(x, y, s, col) { return `<ellipse cx="${f(x)}" cy="${f(y - s * 0.5)}" rx="${f(s * 0.08)}" ry="${f(s * 0.5)}" fill="${col}"/>`; }
+function adobe(r, x, y, s, accent) {
+  const wall = pick(r, ['#d9a77a', '#c98f62', '#e2b98c']), bw = s * (1.2 + r() * 0.6), bh = s * (0.45 + r() * 0.2);
+  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" rx="${f(s * 0.04)}" fill="${wall}"/>`;
+  if (r() < 0.6) o += `<rect x="${f(x - bw * 0.2)}" y="${f(y - bh - s * 0.22)}" width="${f(bw * 0.45)}" height="${f(s * 0.24)}" rx="${f(s * 0.03)}" fill="${mix(wall, '#ffffff', 0.08)}"/>`;
+  o += Array.from({ length: 6 }, (_, i) => `<circle cx="${f(x - bw / 2 + bw * (0.1 + i * 0.16))}" cy="${f(y - bh + s * 0.05)}" r="${f(s * 0.02)}" fill="#5a3a22"/>`).join('');
+  o += windowsGrid(r, x - bw / 2, y - bh * 0.75, bw, bh * 0.6, Math.round(bw / (s * 0.3)), 1, '#ffcf8a', '#3a2a20', 0.6);
+  o += `<rect x="${f(x - s * 0.08)}" y="${f(y - bh * 0.55)}" width="${f(s * 0.16)}" height="${f(bh * 0.55)}" fill="${accent || '#3f6b6b'}"/>`;
+  return o;
+}
+function cactus(x, y, s, col) { return `<g fill="${col}"><rect x="${f(x - s * 0.05)}" y="${f(y - s)}" width="${f(s * 0.1)}" height="${f(s)}" rx="${f(s * 0.05)}"/><rect x="${f(x - s * 0.22)}" y="${f(y - s * 0.62)}" width="${f(s * 0.08)}" height="${f(s * 0.3)}" rx="${f(s * 0.04)}"/><rect x="${f(x - s * 0.22)}" y="${f(y - s * 0.38)}" width="${f(s * 0.2)}" height="${f(s * 0.07)}"/><rect x="${f(x + s * 0.14)}" y="${f(y - s * 0.75)}" width="${f(s * 0.08)}" height="${f(s * 0.35)}" rx="${f(s * 0.04)}"/><rect x="${f(x + s * 0.03)}" y="${f(y - s * 0.46)}" width="${f(s * 0.18)}" height="${f(s * 0.07)}"/></g>`; }
+function cabin(r, x, y, s, snow, accent) {
+  const log = pick(r, ['#6b4a2e', '#5b3d26', '#7d5636']), bw = s * (0.9 + r() * 0.4), bh = s * 0.38;
+  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${log}"/>${Array.from({ length: 5 }, (_, i) => `<rect x="${f(x - bw / 2)}" y="${f(y - bh + i * bh / 5)}" width="${f(bw)}" height="${f(s * 0.012)}" fill="${mix(log, '#000000', 0.3)}"/>`).join('')}`;
+  o += `<path d="M${f(x - bw / 2 - s * 0.1)} ${f(y - bh)} L${f(x)} ${f(y - bh - s * 0.35)} L${f(x + bw / 2 + s * 0.1)} ${f(y - bh)} Z" fill="${snow || mix(log, '#000000', 0.45)}"/>`;
+  o += `<rect x="${f(x - bw * 0.35)}" y="${f(y - bh * 0.7)}" width="${f(bw * 0.18)}" height="${f(bh * 0.35)}" fill="#ffd38a"/><rect x="${f(x + bw * 0.15)}" y="${f(y - bh * 0.7)}" width="${f(bw * 0.18)}" height="${f(bh * 0.35)}" fill="#ffd38a"/><rect x="${f(x - s * 0.07)}" y="${f(y - bh * 0.75)}" width="${f(s * 0.14)}" height="${f(bh * 0.75)}" fill="${accent || '#3a2a1c'}"/>`;
+  o += `<rect x="${f(x + bw * 0.25)}" y="${f(y - bh - s * 0.3)}" width="${f(s * 0.07)}" height="${f(s * 0.18)}" fill="#5a4a3e"/>`;
+  return o;
+}
+
+// ── landscapes ─────────────────────────────────────────────────────────────────────────────────────────────────────
+function landscape(setting, { r, w, h, season, id, accent, subject }) {
+  const tod = pick(r, TIMES), hz = h * (0.5 + r() * 0.16), mirror = r() < 0.5;
+  const snow = season === 'winter' ? '#f4f7fa' : null;
+  const defs = [skyDefs(`${id}sky`, tod)];
+  let body = `<rect width="${w}" height="${h}" fill="url(#${id}sky)"/>${sun(r, w, h, hz, tod)}${clouds(r, w, hz, 2 + Math.floor(r() * 4), tod === 'dusk' ? '#f3b8a0' : '#ffffff', tod === 'overcast' ? 0.7 : 0.45)}`;
+  const bx = w * (mirror ? 0.25 + r() * 0.2 : 0.55 + r() * 0.2), bs = h * (0.32 + r() * 0.12) * (subject === 'hero' ? 0.9 : 1.1);
+  if (setting === 'alpine') {
+    const far = mix(SKIES[tod][1], '#5b6b82', 0.55), mid = mix('#3d4a5c', SKIES[tod][0], 0.3), near = season === 'winter' ? '#dfe6ec' : mix(GROUND[season], '#2e4a2e', 0.3);
+    body += ridge(r, w, h, hz + h * 0.05, h * (0.08 + r() * 0.1), 2 + Math.floor(r() * 3), far, '#f6f8fb');
+    body += ridge(r, w, h, hz + h * 0.12, h * (0.22 + r() * 0.1), 2 + Math.floor(r() * 3), mid, '#eef2f6');
+    body += `<path d="M0 ${f(hz + h * 0.1)} C ${f(w * 0.3)} ${f(hz + h * (0.02 + r() * 0.06))}, ${f(w * 0.6)} ${f(hz + h * (0.14 + r() * 0.06))}, ${f(w)} ${f(hz + h * 0.06)} L${w} ${h} L0 ${h} Z" fill="${near}"/>`;
+    const pineCol = season === 'autumn' ? '#2f4a33' : '#24402e';
+    const trees = 6 + Math.floor(r() * 10);
+    for (let i = 0; i < trees; i++) { const x = w * r(), y = hz + h * (0.14 + r() * 0.3); if (Math.abs(x - bx) < bs * 0.9) continue; body += pine(x, y, h * (0.08 + r() * 0.1), pineCol, snow); }
+    body += chalet(r, bx, hz + h * (0.3 + r() * 0.08), bs, snow, accent);
+  } else if (setting === 'coastal') {
+    const seaTop = mix('#3e6a86', SKIES[tod][2], 0.25), seaBot = '#12293a';
+    defs.push(`<linearGradient id="${id}sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${seaTop}"/><stop offset="1" stop-color="${seaBot}"/></linearGradient>`);
+    body += `<rect y="${f(hz)}" width="${w}" height="${f(h - hz)}" fill="url(#${id}sea)"/>`;
+    body += Array.from({ length: 24 + Math.floor(r() * 20) }, () => `<rect x="${f(w * r())}" y="${f(hz + (h - hz) * r() ** 1.5)}" width="${f(w * (0.02 + r() * 0.08))}" height="${f(2 + r() * 3)}" fill="#ffe2b8" opacity="${f(0.12 + r() * 0.3)}"/>`).join('');
+    const hx = mirror ? 0 : w * 0.45, hw = w * 0.55;
+    body += `<path d="M${f(hx)} ${f(hz + h * 0.02)} C ${f(hx + hw * 0.2)} ${f(hz - h * (0.12 + r() * 0.1))}, ${f(hx + hw * 0.7)} ${f(hz - h * (0.06 + r() * 0.08))}, ${f(hx + hw)} ${f(hz - h * 0.02)} L${f(hx + hw)} ${f(hz + h * 0.25)} L${f(hx)} ${f(hz + h * 0.25)} Z" fill="${mix(GROUND[season === 'winter' ? 'autumn' : season], '#3a3a2a', 0.35)}"/>`;
+    for (let i = 0; i < 2 + Math.floor(r() * 3); i++) body += `<path d="M${f(w * r())} ${f(hz + h * (0.05 + r() * 0.2))} l${f(w * 0.03)} 0 l${f(-w * 0.004)} ${f(h * 0.012)} l${f(-w * 0.022)} 0 Z" fill="#f2efe8" opacity=".85"/>`;
+    const vy = hz + h * (0.02 + r() * 0.04);
+    body += villa(r, bx, vy, bs * 0.8, accent);
+    for (let i = 0; i < 3 + Math.floor(r() * 4); i++) body += cypress(bx + (mirror ? 1 : -1) * bs * (0.75 + i * 0.13), vy + h * 0.01, h * (0.14 + r() * 0.08), '#1f3326');
+  } else if (setting === 'desert') {
+    const sand = pick(r, ['#d9a86c', '#e0b47c', '#cf9a5e']);
+    for (let k = 0; k < 2; k++) { const y = hz - h * (0.02 + r() * 0.12); const x = w * r() * 0.7, ww = w * (0.18 + r() * 0.25); body += `<path d="M${f(x)} ${f(hz + 2)} L${f(x + ww * 0.12)} ${f(y)} L${f(x + ww * 0.88)} ${f(y)} L${f(x + ww)} ${f(hz + 2)} Z" fill="${mix('#a85a3a', SKIES[tod][1], 0.25 + k * 0.2)}"/>`; }
+    body += `<rect y="${f(hz)}" width="${w}" height="${f(h - hz)}" fill="${sand}"/>`;
+    for (let k = 0; k < 3; k++) body += `<path d="M0 ${f(hz + h * (0.08 + k * 0.1))} C ${f(w * 0.3)} ${f(hz + h * (0.02 + k * 0.1 + r() * 0.05))}, ${f(w * 0.7)} ${f(hz + h * (0.14 + k * 0.1))}, ${f(w)} ${f(hz + h * (0.06 + k * 0.1))} L${w} ${h} L0 ${h} Z" fill="${mix(sand, '#8a5a32', 0.1 + k * 0.08)}"/>`;
+    body += adobe(r, bx, hz + h * (0.28 + r() * 0.06), bs, accent);
+    for (let i = 0; i < 2 + Math.floor(r() * 4); i++) { const x = w * r(); if (Math.abs(x - bx) < bs) continue; body += cactus(x, hz + h * (0.3 + r() * 0.3), h * (0.12 + r() * 0.12), '#4f6b3a'); }
+  } else if (setting === 'forest') {
+    const g = season === 'winter' ? '#e4ebf0' : GROUND[season];
+    for (let k = 0; k < 3; k++) {
+      const col = mix(k === 0 ? '#4c6a5a' : k === 1 ? '#2f4f3a' : '#1f3a2a', SKIES[tod][1], 0.4 - k * 0.15);
+      for (let i = 0; i < 18; i++) body += pine(w * (i / 17) + (r() - 0.5) * w * 0.04, hz + h * (0.04 + k * 0.06), h * (0.16 + r() * 0.1 + k * 0.04), col, k === 2 ? snow : null);
+      body += `<rect y="${f(hz + h * (0.03 + k * 0.06))}" width="${w}" height="${f(h * 0.02)}" fill="#ffffff" opacity=".12"/>`;
+    }
+    body += `<rect y="${f(hz + h * 0.16)}" width="${w}" height="${f(h)}" fill="${g}"/>`;
+    if (r() < 0.6) body += `<path d="M${f(w * 0.1)} ${f(hz + h * 0.32)} C ${f(w * 0.4)} ${f(hz + h * 0.26)}, ${f(w * 0.6)} ${f(hz + h * 0.4)}, ${f(w * 0.95)} ${f(hz + h * 0.34)} L${f(w * 0.95)} ${f(hz + h * 0.4)} C ${f(w * 0.6)} ${f(hz + h * 0.46)}, ${f(w * 0.3)} ${f(hz + h * 0.34)}, ${f(w * 0.1)} ${f(hz + h * 0.4)} Z" fill="${mix(SKIES[tod][2], '#4a7a8c', 0.5)}" opacity=".85"/>`;
+    body += cabin(r, bx, hz + h * (0.3 + r() * 0.06), bs, snow, accent);
+    for (let i = 0; i < 6; i++) { const x = w * r(); if (Math.abs(x - bx) < bs) continue; body += leafy(x, hz + h * (0.35 + r() * 0.3), h * (0.18 + r() * 0.1), FOLIAGE[season], r, season === 'winter'); }
+  } else { // city
+    const base = hz + h * 0.12;
+    for (let k = 0; k < 2; k++) {
+      let x = -w * 0.02;
+      const col = mix(k === 0 ? '#7a8597' : '#4a5263', SKIES[tod][1], k === 0 ? 0.45 : 0.15);
+      while (x < w) {
+        const bw = w * (0.05 + r() * 0.07), bh = h * (k === 0 ? 0.25 + r() * 0.25 : 0.18 + r() * 0.3);
+        body += `<rect x="${f(x)}" y="${f(base - bh + k * h * 0.06)}" width="${f(bw)}" height="${f(bh + 4)}" fill="${col}"/>`;
+        if (r() < 0.25) body += `<path d="M${f(x)} ${f(base - bh + k * h * 0.06)} L${f(x + bw / 2)} ${f(base - bh + k * h * 0.06 - bw * 0.5)} L${f(x + bw)} ${f(base - bh + k * h * 0.06)} Z" fill="${mix(col, '#000000', 0.2)}"/>`;
+        if (k === 1) body += windowsGrid(r, x, base - bh + k * h * 0.06 + h * 0.02, bw, bh - h * 0.03, Math.max(2, Math.round(bw / (w * 0.018))), Math.max(3, Math.round(bh / (h * 0.045))), tod === 'dusk' || tod === 'dawn' ? '#ffd58a' : '#cfe0ea', mix(col, '#000000', 0.25), tod === 'dusk' ? 0.55 : 0.35);
+        x += bw + w * (0.004 + r() * 0.01);
+      }
+    }
+    body += `<rect y="${f(base + h * 0.06)}" width="${w}" height="${f(h)}" fill="${season === 'winter' ? '#d8dde2' : '#59606b'}"/><rect y="${f(base + h * 0.2)}" width="${w}" height="${f(h * 0.012)}" fill="#e8e2d4" opacity=".6"/>`;
+    // the hotel: a taller townhouse with an awning in the brand accent
+    const tw = bs * 0.9, th = bs * 1.5, ty = base + h * 0.08;
+    const wall = pick(r, ['#e6d6bd', '#d9c3a5', '#efe4d2', '#c9b39a']);
+    body += `<rect x="${f(bx - tw / 2)}" y="${f(ty - th)}" width="${f(tw)}" height="${f(th)}" fill="${wall}"/>${windowsGrid(r, bx - tw / 2, ty - th + h * 0.02, tw, th * 0.72, 4, 4, '#ffd89a', '#3d4654', 0.5)}<rect x="${f(bx - tw / 2 - h * 0.01)}" y="${f(ty - th * 0.22)}" width="${f(tw + h * 0.02)}" height="${f(h * 0.035)}" fill="${accent || '#7a5a22'}"/>`;
+    for (let i = 0; i < 4; i++) { const x = w * (0.05 + i * 0.3 + r() * 0.05); body += `<rect x="${f(x)}" y="${f(base + h * 0.02)}" width="${f(w * 0.004)}" height="${f(h * 0.12)}" fill="#2a2e36"/><circle cx="${f(x + w * 0.002)}" cy="${f(base + h * 0.02)}" r="${f(w * 0.007)}" fill="#ffe3a8"/>`; }
+    if (season !== 'winter') for (let i = 0; i < 3; i++) { const x = w * r(); if (Math.abs(x - bx) < tw) continue; body += leafy(x, base + h * 0.14, h * 0.16, FOLIAGE[season], r, false); }
+  }
+  return { defs: defs.join(''), body };
+}
+
+// ── clinics ────────────────────────────────────────────────────────────────────────────────────────────────────────
+function clinicScene(setting, { r, w, h, season, id, accent }) {
+  const tod = pick(r, ['morning', 'noon', 'golden', 'overcast']), hz = h * (0.58 + r() * 0.08);
+  const acc = accent || pick(r, ['#1f6f66', '#2b5f8a', '#6a4c8a', '#a2533a']);
+  let body = `<rect width="${w}" height="${h}" fill="url(#${id}sky)"/>${sun(r, w, h, hz, tod)}${clouds(r, w, hz, 2 + Math.floor(r() * 3))}`;
+  const cross = (x, y, s) => `<rect x="${f(x - s * 0.5)}" y="${f(y - s * 0.5)}" width="${f(s)}" height="${f(s)}" rx="${f(s * 0.12)}" fill="${acc}"/><rect x="${f(x - s * 0.12)}" y="${f(y - s * 0.34)}" width="${f(s * 0.24)}" height="${f(s * 0.68)}" fill="#ffffff"/><rect x="${f(x - s * 0.34)}" y="${f(y - s * 0.12)}" width="${f(s * 0.68)}" height="${f(s * 0.24)}" fill="#ffffff"/>`;
+  if (setting === 'urban-clinic') {
+    body += `<rect y="${f(hz)}" width="${w}" height="${f(h - hz)}" fill="#8d9096"/><rect y="${f(hz + h * 0.1)}" width="${w}" height="${f(h)}" fill="#5c6068"/>`;
+    for (let i = 0; i < 8; i++) body += `<rect x="${f(w * (0.05 + i * 0.12))}" y="${f(hz + h * 0.18)}" width="${f(w * 0.06)}" height="${f(h * 0.015)}" fill="#e9e6dc"/>`;
+    let x = -w * 0.02; const mid = w * (0.3 + r() * 0.35), cw = w * (0.26 + r() * 0.12);
+    while (x < w) {
+      const bw = w * (0.09 + r() * 0.08), bh = h * (0.32 + r() * 0.3);
+      if (x + bw > mid - cw / 2 && x < mid + cw / 2) { x = mid + cw / 2 + w * 0.006; continue; }
+      const col = pick(r, ['#b9a48c', '#a6b0bb', '#c7b8a6', '#8f9aa6', '#d3c2a8']);
+      body += `<rect x="${f(x)}" y="${f(hz - bh)}" width="${f(bw)}" height="${f(bh + 2)}" fill="${col}"/>${windowsGrid(r, x, hz - bh + h * 0.02, bw, bh - h * 0.05, 3, Math.max(3, Math.round(bh / (h * 0.07))), '#dfeaf0', mix(col, '#000000', 0.3), 0.3)}`;
+      x += bw + w * 0.006;
+    }
+    const chh = h * (0.4 + r() * 0.15), glass = pick(r, ['#9ec4d6', '#a8c9cf', '#b5cbe0']);
+    body += `<rect x="${f(mid - cw / 2)}" y="${f(hz - chh)}" width="${f(cw)}" height="${f(chh + 2)}" fill="#eef0f0"/>`;
+    const bands = 3 + Math.floor(r() * 3);
+    for (let k = 0; k < bands; k++) body += `<rect x="${f(mid - cw / 2 + cw * 0.04)}" y="${f(hz - chh + h * 0.04 + k * (chh * 0.7 / bands))}" width="${f(cw * 0.92)}" height="${f(chh * 0.7 / bands - h * 0.012)}" fill="${glass}"/>`;
+    body += `<rect x="${f(mid - cw / 2)}" y="${f(hz - h * 0.09)}" width="${f(cw)}" height="${f(h * 0.03)}" fill="${acc}"/><rect x="${f(mid - cw * 0.12)}" y="${f(hz - h * 0.06)}" width="${f(cw * 0.24)}" height="${f(h * 0.06)}" fill="#cfe3ea"/>${cross(mid + cw * 0.36, hz - chh + h * 0.05, h * 0.05)}`;
+    for (let i = 0; i < 3; i++) { const tx = w * (0.1 + i * 0.4 + r() * 0.06); body += `<rect x="${f(tx - w * 0.015)}" y="${f(hz + h * 0.01)}" width="${f(w * 0.03)}" height="${f(h * 0.03)}" fill="#7a6a58"/>${leafy(tx, hz + h * 0.02, h * 0.14, FOLIAGE[season], r, season === 'winter')}`; }
+  } else { // suburban clinic (also used for desert clinics, with sand instead of lawn)
+    const desert = setting === 'desert';
+    const lawn = desert ? '#d6b07c' : season === 'winter' ? '#e7ecef' : GROUND[season];
+    body += `<rect y="${f(hz)}" width="${w}" height="${f(h - hz)}" fill="${lawn}"/><rect y="${f(hz + h * 0.14)}" width="${w}" height="${f(h)}" fill="#8f939a"/>`;
+    for (let i = 0; i < 9; i++) body += `<rect x="${f(w * (0.04 + i * 0.11))}" y="${f(hz + h * 0.16)}" width="${f(w * 0.006)}" height="${f(h * 0.1)}" fill="#f2f0ea"/>`;
+    const cw = w * (0.45 + r() * 0.2), cx = w * (0.35 + r() * 0.3), chh = h * (0.16 + r() * 0.08);
+    const wall = desert ? pick(r, ['#e2b98c', '#d9a77a']) : pick(r, ['#f1ede4', '#e6e0d2', '#d8d2c4', '#ebe4da']);
+    const roof = pick(r, ['#5a6470', '#6b5a4e', '#4f5b55']);
+    body += `<rect x="${f(cx - cw / 2)}" y="${f(hz - chh)}" width="${f(cw)}" height="${f(chh + 2)}" fill="${wall}"/><rect x="${f(cx - cw / 2 - w * 0.01)}" y="${f(hz - chh - h * 0.03)}" width="${f(cw + w * 0.02)}" height="${f(h * 0.035)}" fill="${roof}"/>`;
+    body += windowsGrid(r, cx - cw / 2, hz - chh + h * 0.03, cw, chh * 0.6, Math.round(cw / (w * 0.06)), 1, '#bcd7e2', '#93b3c2', 0.5);
+    const ex = cx + (r() - 0.5) * cw * 0.5;
+    body += `<path d="M${f(ex - w * 0.06)} ${f(hz - chh * 0.55)} L${f(ex + w * 0.06)} ${f(hz - chh * 0.55)} L${f(ex + w * 0.07)} ${f(hz - chh * 0.45)} L${f(ex - w * 0.07)} ${f(hz - chh * 0.45)} Z" fill="${acc}"/><rect x="${f(ex - w * 0.025)}" y="${f(hz - chh * 0.45)}" width="${f(w * 0.05)}" height="${f(chh * 0.45)}" fill="#d5e6ec"/>${cross(cx - cw / 2 + w * 0.05, hz - chh + h * 0.05, h * 0.04)}`;
+    for (let i = 0; i < 4 + Math.floor(r() * 3); i++) { const x = w * r(); if (Math.abs(x - cx) < cw / 2 + w * 0.02) continue; body += desert ? cactus(x, hz + h * 0.08, h * 0.14, '#4f6b3a') : leafy(x, hz + h * 0.06, h * (0.16 + r() * 0.08), FOLIAGE[season], r, season === 'winter'); }
+    for (let i = 0; i < 2 + Math.floor(r() * 3); i++) { const x = w * (0.08 + r() * 0.84), col = pick(r, ['#c23b3b', '#3b6bc2', '#e8e8e8', '#2b2b2b', '#c2a33b']); body += `<rect x="${f(x)}" y="${f(hz + h * 0.19)}" width="${f(w * 0.07)}" height="${f(h * 0.045)}" rx="${f(w * 0.01)}" fill="${col}"/><rect x="${f(x + w * 0.012)}" y="${f(hz + h * 0.17)}" width="${f(w * 0.045)}" height="${f(h * 0.03)}" rx="${f(w * 0.008)}" fill="${mix(col, '#000000', 0.25)}"/>`; }
+  }
+  return { defs: skyDefs(`${id}sky`, tod), body };
+}
+
+// ── interiors ──────────────────────────────────────────────────────────────────────────────────────────────────────
+const WALLS = ['#ece0cb', '#e4e9e4', '#efe6e0', '#dfe3ea', '#f1e9d8', '#e8ddd2', '#d9e2dc'];
+function view(setting, season, { r, x, y, w, h, id, accent }) {
+  // a window: the setting's landscape drawn into a nested viewport (so a room in Zermatt looks onto mountains)
+  const land = ['alpine', 'coastal', 'city', 'desert', 'forest'].includes(setting) ? setting : setting === 'suburban-clinic' ? 'forest' : 'city';
+  const sc = landscape(land, { r, w: 1200, h: 900, season, id: `${id}v`, accent, subject: 'view' });
+  return `<svg x="${f(x)}" y="${f(y)}" width="${f(w)}" height="${f(h)}" viewBox="0 0 1200 900" preserveAspectRatio="xMidYMid slice"><defs>${sc.defs}</defs>${sc.body}</svg>`;
+}
+function interior(subject, setting, { r, w, h, season, id, accent }) {
+  const wall = pick(r, WALLS), floor = pick(r, ['#6b4a33', '#8a6a4a', '#a58b6c', '#4f3a2c', '#7d6a58']);
+  const acc = accent || pick(r, ['#7a5a22', '#2b4c7e', '#8a3b1f', '#1f6f66', '#5b4a8a']);
+  const floorY = h * (0.7 + r() * 0.08);
+  let body = `<rect width="${w}" height="${h}" fill="${wall}"/><rect y="${f(floorY)}" width="${w}" height="${f(h - floorY)}" fill="${floor}"/>`;
+  const winLeft = r() < 0.5, ww = w * (0.26 + r() * 0.14), wh = h * (0.4 + r() * 0.14);
+  const wx = winLeft ? w * (0.06 + r() * 0.08) : w * (0.94 - r() * 0.08) - ww, wy = h * (0.1 + r() * 0.06);
+  const frame = mix(wall, '#ffffff', 0.5);
+  const win = `${view(setting, season, { r, x: wx, y: wy, w: ww, h: wh, id, accent })}<g stroke="${frame}" stroke-width="${f(w * 0.008)}" fill="none"><rect x="${f(wx)}" y="${f(wy)}" width="${f(ww)}" height="${f(wh)}"/><line x1="${f(wx + ww / 2)}" y1="${f(wy)}" x2="${f(wx + ww / 2)}" y2="${f(wy + wh)}"/></g><path d="M${f(wx)} ${f(wy + wh)} L${f(wx + ww)} ${f(wy + wh)} L${f(wx + ww * 1.2)} ${f(h)} L${f(wx - ww * 0.3)} ${f(h)} Z" fill="#fff6e0" opacity=".14"/>`;
+  const other = winLeft ? w * 0.55 : w * 0.08; // where the furniture goes
+  if (subject === 'room' || subject === 'suite' || subject === 'garden') {
+    body += win;
+    const bw = w * (0.38 + r() * 0.08), bx = other + (winLeft ? 0 : w * 0.02), by = floorY - h * 0.2;
+    const linen = pick(r, ['#f7f3ea', '#eef1f4', '#f4ede4']), throwC = mix(acc, '#ffffff', 0.25);
+    body += `<rect x="${f(bx + bw * 0.05)}" y="${f(by - h * 0.18)}" width="${f(bw * 0.9)}" height="${f(h * 0.2)}" rx="${f(w * 0.01)}" fill="${mix(floor, '#ffffff', 0.15)}"/>`;
+    body += `<rect x="${f(bx)}" y="${f(by)}" width="${f(bw)}" height="${f(h * 0.2)}" rx="${f(w * 0.012)}" fill="${linen}"/><rect x="${f(bx)}" y="${f(by + h * 0.09)}" width="${f(bw)}" height="${f(h * 0.05)}" fill="${throwC}"/>`;
+    body += `<rect x="${f(bx + bw * 0.1)}" y="${f(by - h * 0.05)}" width="${f(bw * 0.3)}" height="${f(h * 0.07)}" rx="${f(w * 0.02)}" fill="#fffaf1"/><rect x="${f(bx + bw * 0.58)}" y="${f(by - h * 0.05)}" width="${f(bw * 0.3)}" height="${f(h * 0.07)}" rx="${f(w * 0.02)}" fill="#fffaf1"/>`;
+    const lx = winLeft ? bx + bw + w * 0.04 : bx - w * 0.05;
+    body += `<rect x="${f(lx - w * 0.03)}" y="${f(floorY - h * 0.12)}" width="${f(w * 0.06)}" height="${f(h * 0.12)}" fill="${mix(floor, '#000000', 0.2)}"/><rect x="${f(lx - w * 0.004)}" y="${f(floorY - h * 0.24)}" width="${f(w * 0.008)}" height="${f(h * 0.12)}" fill="#3a3a3a"/><path d="M${f(lx - w * 0.03)} ${f(floorY - h * 0.24)} L${f(lx + w * 0.03)} ${f(floorY - h * 0.24)} L${f(lx + w * 0.02)} ${f(floorY - h * 0.3)} L${f(lx - w * 0.02)} ${f(floorY - h * 0.3)} Z" fill="#f6e2b8"/><circle cx="${f(lx)}" cy="${f(floorY - h * 0.25)}" r="${f(w * 0.06)}" fill="#ffd99a" opacity=".18"/>`;
+    if (subject === 'suite') body += `<rect x="${f(winLeft ? wx + ww * 0.1 : wx - w * 0.02)}" y="${f(floorY - h * 0.12)}" width="${f(ww * 0.9)}" height="${f(h * 0.12)}" rx="${f(w * 0.01)}" fill="${mix(acc, '#000000', 0.15)}"/><rect x="${f(winLeft ? wx + ww * 0.1 : wx - w * 0.02)}" y="${f(floorY - h * 0.17)}" width="${f(ww * 0.9)}" height="${f(h * 0.06)}" rx="${f(w * 0.01)}" fill="${acc}"/>`;
+    if (subject === 'garden') body += Array.from({ length: 3 }, (_, i) => `<rect x="${f(wx + ww * (0.15 + i * 0.3))}" y="${f(floorY - h * 0.08)}" width="${f(w * 0.03)}" height="${f(h * 0.08)}" fill="#a8744a"/><circle cx="${f(wx + ww * (0.15 + i * 0.3) + w * 0.015)}" cy="${f(floorY - h * 0.12)}" r="${f(w * 0.03)}" fill="${FOLIAGE.summer[i % 3]}"/>`).join('');
+    if (r() < 0.6) body += `<rect x="${f(winLeft ? w * 0.72 : w * 0.2)}" y="${f(h * 0.16)}" width="${f(w * 0.1)}" height="${f(h * 0.14)}" fill="${mix(acc, '#ffffff', 0.4)}" stroke="${mix(floor, '#000000', 0.2)}" stroke-width="${f(w * 0.004)}"/>`;
+  } else if (subject === 'dining' || setting === 'restaurant') {
+    const dark = r() < 0.6;
+    if (dark) body = `<rect width="${w}" height="${h}" fill="${mix(pick(r, ['#4a3123', '#2e3b33', '#3b2a3a', '#33302a']), '#000000', 0.2)}"/><rect y="${f(floorY)}" width="${w}" height="${f(h - floorY)}" fill="${mix(floor, '#000000', 0.3)}"/>`;
+    else body += win;
+    const tables = 3 + Math.floor(r() * 3);
+    for (let i = 0; i < tables; i++) {
+      const tx = w * ((i + 0.5) / tables) + (r() - 0.5) * w * 0.04, ty = floorY - h * 0.05 + (i % 2) * h * 0.06, tw = w * (0.12 + r() * 0.05);
+      body += `<line x1="${f(tx)}" y1="0" x2="${f(tx)}" y2="${f(h * (0.2 + r() * 0.1))}" stroke="#222" stroke-width="${f(w * 0.002)}"/><path d="M${f(tx - w * 0.03)} ${f(h * 0.3)} L${f(tx + w * 0.03)} ${f(h * 0.3)} L${f(tx + w * 0.015)} ${f(h * 0.25)} L${f(tx - w * 0.015)} ${f(h * 0.25)} Z" fill="${acc}"/><circle cx="${f(tx)}" cy="${f(h * 0.31)}" r="${f(w * 0.08)}" fill="#ffcf8a" opacity="${dark ? '.22' : '.12'}"/>`;
+      body += `<ellipse cx="${f(tx)}" cy="${f(ty)}" rx="${f(tw / 2)}" ry="${f(h * 0.025)}" fill="${pick(r, ['#f4efe6', '#e9e2d4', '#7a5a3a'])}"/><rect x="${f(tx - w * 0.006)}" y="${f(ty)}" width="${f(w * 0.012)}" height="${f(h * 0.12)}" fill="#2a221c"/>`;
+      body += `<rect x="${f(tx - tw / 2 - w * 0.02)}" y="${f(ty - h * 0.06)}" width="${f(w * 0.02)}" height="${f(h * 0.14)}" fill="${mix(floor, '#000000', 0.35)}"/><rect x="${f(tx + tw / 2)}" y="${f(ty - h * 0.06)}" width="${f(w * 0.02)}" height="${f(h * 0.14)}" fill="${mix(floor, '#000000', 0.35)}"/>`;
+      body += `<circle cx="${f(tx - tw * 0.2)}" cy="${f(ty - h * 0.008)}" r="${f(w * 0.012)}" fill="#ffffff" opacity=".9"/><rect x="${f(tx + tw * 0.15)}" y="${f(ty - h * 0.045)}" width="${f(w * 0.004)}" height="${f(h * 0.04)}" fill="#ffffff" opacity=".7"/>`;
+    }
+    if (r() < 0.5) body += `<rect x="${f(w * 0.02)}" y="${f(h * 0.35)}" width="${f(w * 0.25)}" height="${f(h * 0.03)}" fill="${mix(floor, '#000000', 0.2)}"/>${Array.from({ length: 6 }, (_, i) => `<rect x="${f(w * (0.04 + i * 0.035))}" y="${f(h * 0.27)}" width="${f(w * 0.012)}" height="${f(h * 0.08)}" fill="${pick(r, ['#5a7a3a', '#8a2a2a', '#c9a24a', '#2a4a6a'])}"/>`).join('')}`;
+  } else if (subject === 'spa') {
+    const stone = pick(r, ['#e4dccf', '#d9d6cf', '#e8e1d6', '#cfd6d4']);
+    body = `<rect width="${w}" height="${h}" fill="${stone}"/>${Array.from({ length: 6 }, (_, i) => `<line x1="0" y1="${f(h * (0.08 + i * 0.08))}" x2="${w}" y2="${f(h * (0.08 + i * 0.08))}" stroke="${mix(stone, '#000000', 0.15)}" stroke-width="2" opacity=".5"/>`).join('')}${win}`;
+    const pool = pick(r, ['#8cc6c0', '#7fb6c9', '#9bd0c4']);
+    body += `<rect x="${f(w * 0.08)}" y="${f(h * 0.62)}" width="${f(w * 0.84)}" height="${f(h * 0.3)}" fill="${pool}"/>${Array.from({ length: 20 }, () => `<ellipse cx="${f(w * (0.1 + r() * 0.8))}" cy="${f(h * (0.64 + r() * 0.26))}" rx="${f(w * (0.02 + r() * 0.05))}" ry="${f(h * 0.005)}" fill="#effcf9" opacity="${f(0.25 + r() * 0.3)}"/>`).join('')}<rect x="${f(w * 0.06)}" y="${f(h * 0.6)}" width="${f(w * 0.88)}" height="${f(h * 0.025)}" fill="${mix(stone, '#ffffff', 0.3)}"/>`;
+    body += `<rect x="${f(winLeft ? w * 0.6 : w * 0.12)}" y="${f(h * 0.5)}" width="${f(w * 0.2)}" height="${f(h * 0.04)}" fill="${mix(acc, '#ffffff', 0.5)}"/>`;
+  } else if (subject === 'product' || setting === 'shop') {
+    body += subject === 'product' ? '' : win;
+    if (subject === 'product') {
+      const table = pick(r, ['#a07850', '#c4a27a', '#7a5a3e', '#d6c3a5']);
+      body = `<rect width="${w}" height="${h}" fill="${pick(r, ['#ece5da', '#e2e6e3', '#efe3d6', '#dcd8e4'])}"/><rect y="${f(h * 0.62)}" width="${w}" height="${f(h * 0.38)}" fill="${table}"/><ellipse cx="${f(w * 0.5)}" cy="${f(h * 0.7)}" rx="${f(w * 0.3)}" ry="${f(h * 0.04)}" fill="#000000" opacity=".12"/>`;
+      const kind = Math.floor(r() * 4), col = pick(r, ['#c9b8a0', '#5b7a8a', '#a8553a', '#e8e2d6', '#3f5a4a', '#8a6aa0']), cx = w * (0.38 + r() * 0.24);
+      if (kind === 0) body += `<path d="M${f(cx - w * 0.1)} ${f(h * 0.42)} L${f(cx + w * 0.1)} ${f(h * 0.42)} L${f(cx + w * 0.08)} ${f(h * 0.68)} L${f(cx - w * 0.08)} ${f(h * 0.68)} Z" fill="${col}"/><path d="M${f(cx + w * 0.1)} ${f(h * 0.48)} q ${f(w * 0.07)} ${f(h * 0.02)} 0 ${f(h * 0.12)}" stroke="${col}" stroke-width="${f(w * 0.015)}" fill="none"/>`;
+      else if (kind === 1) body += `<path d="M${f(cx)} ${f(h * 0.2)} C ${f(cx - w * 0.02)} ${f(h * 0.3)}, ${f(cx - w * 0.14)} ${f(h * 0.4)}, ${f(cx - w * 0.1)} ${f(h * 0.6)} Q ${f(cx)} ${f(h * 0.72)} ${f(cx + w * 0.1)} ${f(h * 0.6)} C ${f(cx + w * 0.14)} ${f(h * 0.4)}, ${f(cx + w * 0.02)} ${f(h * 0.3)}, ${f(cx)} ${f(h * 0.2)} Z" fill="${col}"/>`;
+      else if (kind === 2) body += `<rect x="${f(cx - w * 0.22)}" y="${f(h * 0.6)}" width="${f(w * 0.44)}" height="${f(h * 0.06)}" rx="${f(w * 0.02)}" fill="${col}"/><circle cx="${f(cx + w * 0.18)}" cy="${f(h * 0.63)}" r="${f(w * 0.012)}" fill="${mix(col, '#000000', 0.3)}"/>`;
+      else body += `<ellipse cx="${f(cx)}" cy="${f(h * 0.6)}" rx="${f(w * 0.16)}" ry="${f(h * 0.08)}" fill="${col}"/><ellipse cx="${f(cx)}" cy="${f(h * 0.56)}" rx="${f(w * 0.14)}" ry="${f(h * 0.04)}" fill="${mix(col, '#000000', 0.25)}"/>`;
+      if (r() < 0.6) body += `<rect x="${f(cx + w * 0.16)}" y="${f(h * 0.3)}" width="${f(w * 0.006)}" height="${f(h * 0.32)}" fill="#4a6a3a"/><circle cx="${f(cx + w * 0.163)}" cy="${f(h * 0.3)}" r="${f(w * 0.025)}" fill="${pick(r, FOLIAGE.spring)}"/>`;
+    } else {
+      for (let k = 0; k < 3; k++) {
+        const sy = h * (0.25 + k * 0.17), sx = winLeft ? w * 0.48 : w * 0.06, sw = w * 0.44;
+        body += `<rect x="${f(sx)}" y="${f(sy)}" width="${f(sw)}" height="${f(h * 0.015)}" fill="${mix(floor, '#000000', 0.15)}"/>`;
+        let x = sx + w * 0.01;
+        while (x < sx + sw - w * 0.05) { const ow = w * (0.025 + r() * 0.03), oh = h * (0.05 + r() * 0.07); body += r() < 0.5 ? `<rect x="${f(x)}" y="${f(sy - oh)}" width="${f(ow)}" height="${f(oh)}" rx="${f(ow * 0.2)}" fill="${pick(r, ['#c9b8a0', '#5b7a8a', '#a8553a', '#e8e2d6', '#3f5a4a', acc])}"/>` : `<ellipse cx="${f(x + ow / 2)}" cy="${f(sy - oh / 2)}" rx="${f(ow / 2)}" ry="${f(oh / 2)}" fill="${pick(r, ['#d6c3a5', '#7a8a9a', '#b86a4a', '#f0ebe2', acc])}"/>`; x += ow + w * (0.008 + r() * 0.012); }
+      }
+      body += `<rect x="${f(w * 0.3)}" y="${f(floorY - h * 0.14)}" width="${f(w * 0.3)}" height="${f(h * 0.14)}" fill="${mix(floor, '#ffffff', 0.2)}"/>`;
+    }
+  } else { // studio / office interior
+    body += win;
+    const dx = other, dw = w * 0.36;
+    body += `<rect x="${f(dx)}" y="${f(floorY - h * 0.2)}" width="${f(dw)}" height="${f(h * 0.025)}" fill="${pick(r, ['#c4a27a', '#e8e2d6', '#6b4a33'])}"/><rect x="${f(dx + w * 0.01)}" y="${f(floorY - h * 0.18)}" width="${f(w * 0.01)}" height="${f(h * 0.18)}" fill="#333"/><rect x="${f(dx + dw - w * 0.02)}" y="${f(floorY - h * 0.18)}" width="${f(w * 0.01)}" height="${f(h * 0.18)}" fill="#333"/>`;
+    body += `<rect x="${f(dx + dw * 0.3)}" y="${f(floorY - h * 0.34)}" width="${f(dw * 0.36)}" height="${f(h * 0.13)}" fill="#2a2e36"/><rect x="${f(dx + dw * 0.32)}" y="${f(floorY - h * 0.33)}" width="${f(dw * 0.32)}" height="${f(h * 0.11)}" fill="${mix(acc, '#ffffff', 0.55)}"/>`;
+    for (let k = 0; k < 3; k++) body += `<rect x="${f(winLeft ? w * 0.84 : w * 0.04)}" y="${f(h * (0.2 + k * 0.12))}" width="${f(w * 0.12)}" height="${f(h * 0.012)}" fill="${mix(floor, '#000000', 0.2)}"/>${Array.from({ length: 4 }, (_, i) => `<rect x="${f((winLeft ? w * 0.845 : w * 0.045) + i * w * 0.025)}" y="${f(h * (0.2 + k * 0.12) - h * 0.07)}" width="${f(w * 0.018)}" height="${f(h * 0.07)}" fill="${pick(r, ['#8a2a2a', '#2a4a6a', '#c9a24a', '#5a7a3a', '#ddd'])}"/>`).join('')}`;
+    body += `<rect x="${f(dx + dw + w * 0.04)}" y="${f(floorY - h * 0.1)}" width="${f(w * 0.05)}" height="${f(h * 0.1)}" fill="#b98a5a"/><circle cx="${f(dx + dw + w * 0.065)}" cy="${f(floorY - h * 0.16)}" r="${f(w * 0.045)}" fill="${FOLIAGE.summer[0]}"/>`;
+  }
+  return { defs: '', body };
+}
+
+/** Abstract initials avatar: geometric shapes and the person's initials. Never a face. */
+function avatar({ r, w, h, accent, initials }) {
+  const hue = Math.floor(r() * 360), bg = `hsl(${hue} 32% 86%)`, fg = `hsl(${hue} 38% 26%)`, mid = `hsl(${(hue + 40) % 360} 34% 70%)`;
+  const kind = Math.floor(r() * 3);
+  let shapes = '';
+  if (kind === 0) shapes = Array.from({ length: 4 }, (_, i) => `<circle cx="${f(w * (r() < 0.5 ? 0.1 : 0.9))}" cy="${f(h * (r() < 0.5 ? 0.1 : 0.9))}" r="${f(w * (0.2 + i * 0.12))}" fill="none" stroke="${mid}" stroke-width="${f(w * 0.03)}" opacity="${f(0.6 - i * 0.1)}"/>`).join('');
+  else if (kind === 1) shapes = Array.from({ length: 5 }, (_, i) => `<rect x="${f(-w * 0.2 + i * w * 0.28)}" y="${f(-h * 0.2)}" width="${f(w * 0.12)}" height="${f(h * 1.6)}" fill="${mid}" opacity=".45" transform="rotate(${f(20 + r() * 20)} ${f(w / 2)} ${f(h / 2)})"/>`).join('');
+  else shapes = `<path d="M0 ${f(h * (0.6 + r() * 0.2))} C ${f(w * 0.3)} ${f(h * (0.4 + r() * 0.2))}, ${f(w * 0.7)} ${f(h * (0.7 + r() * 0.2))}, ${f(w)} ${f(h * 0.5)} L${w} ${h} L0 ${h} Z" fill="${mid}" opacity=".6"/>`;
+  return { defs: '', body: `<rect width="${w}" height="${h}" fill="${bg}"/>${shapes}<circle cx="${f(w / 2)}" cy="${f(h / 2)}" r="${f(Math.min(w, h) * 0.3)}" fill="${accent || fg}"/>${strokeText(initials, w / 2, h / 2, Math.min(w, h) * 0.2, '#ffffff')}` };
+}
+// The rasteriser (sharp's resvg) has no system fonts, so initials are drawn as strokes on a 4×6 grid (A–Z, 0–9).
+// A letter outside that set (Hangul, kana…) becomes a small diamond mark: still abstract, never a face.
+const GLYPHS = {
+  A: ['0,6 2,0 4,6', '1,3.6 3,3.6'], B: ['0,6 0,0 3,0 4,1 4,2 3,3 0,3', '3,3 4,4 4,5 3,6 0,6'], C: ['4,1 3,0 1,0 0,1 0,5 1,6 3,6 4,5'], D: ['0,0 0,6 2.5,6 4,4.5 4,1.5 2.5,0 0,0'],
+  E: ['4,0 0,0 0,6 4,6', '0,3 3,3'], F: ['4,0 0,0 0,6', '0,3 3,3'], G: ['4,1 3,0 1,0 0,1 0,5 1,6 3,6 4,5 4,3.5 2.5,3.5'], H: ['0,0 0,6', '4,0 4,6', '0,3 4,3'],
+  I: ['1,0 3,0', '2,0 2,6', '1,6 3,6'], J: ['4,0 4,5 3,6 1,6 0,5'], K: ['0,0 0,6', '4,0 0,3.5', '1.3,2.7 4,6'], L: ['0,0 0,6 4,6'], M: ['0,6 0,0 2,3 4,0 4,6'],
+  N: ['0,6 0,0 4,6 4,0'], O: ['1,0 3,0 4,1 4,5 3,6 1,6 0,5 0,1 1,0'], P: ['0,6 0,0 3,0 4,1 4,2 3,3 0,3'], Q: ['1,0 3,0 4,1 4,5 3,6 1,6 0,5 0,1 1,0', '2.5,4.5 4,6'],
+  R: ['0,6 0,0 3,0 4,1 4,2 3,3 0,3', '2,3 4,6'], S: ['4,1 3,0 1,0 0,1 0,2 1,3 3,3 4,4 4,5 3,6 1,6 0,5'], T: ['0,0 4,0', '2,0 2,6'], U: ['0,0 0,5 1,6 3,6 4,5 4,0'],
+  V: ['0,0 2,6 4,0'], W: ['0,0 1,6 2,3 3,6 4,0'], X: ['0,0 4,6', '4,0 0,6'], Y: ['0,0 2,3 4,0', '2,3 2,6'], Z: ['0,0 4,0 0,6 4,6'],
+  0: ['1,0 3,0 4,1 4,5 3,6 1,6 0,5 0,1 1,0'], 1: ['1,1 2,0 2,6', '1,6 3,6'], 2: ['0,1 1,0 3,0 4,1 4,2 0,6 4,6'], 3: ['0,0 4,0 2,2.5 3,2.5 4,3.5 4,5 3,6 1,6 0,5'],
+  4: ['3,6 3,0 0,4 4,4'], 5: ['4,0 0,0 0,3 3,3 4,4 4,5 3,6 0,6'], 6: ['4,0 1,0 0,1 0,5 1,6 3,6 4,5 4,4 3,3 0,3'], 7: ['0,0 4,0 1.5,6'], 8: ['1,0 3,0 4,1 4,2 3,3 1,3 0,4 0,5 1,6 3,6 4,5 4,4 3,3', '1,3 0,2 0,1 1,0'], 9: ['4,3 1,3 0,2 0,1 1,0 3,0 4,1 4,5 3,6 0,6'],
+};
+function strokeText(text, cx, cy, size, col) {
+  const chars = [...String(text || '?').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase()].slice(0, 3);
+  const u = size / 6, gap = u * 1.6, wEach = u * 4;
+  const total = chars.length * wEach + (chars.length - 1) * gap;
+  let out = '', x0 = cx - total / 2;
+  for (const ch of chars) {
+    const g = GLYPHS[ch];
+    if (g) out += g.map(pl => `<polyline points="${pl.split(' ').map(p => { const [a, b] = p.split(',').map(Number); return `${f(x0 + a * u)},${f(cy - size / 2 + b * u)}`; }).join(' ')}"/>`).join('');
+    else out += `<polygon points="${f(x0 + 2 * u)},${f(cy - size / 2)} ${f(x0 + 4 * u)},${f(cy)} ${f(x0 + 2 * u)},${f(cy + size / 2)} ${f(x0)},${f(cy)}"/>`;
+    x0 += wEach + gap;
+  }
+  return `<g fill="none" stroke="${col}" stroke-width="${f(u * 0.85)}" stroke-linecap="round" stroke-linejoin="round">${out}</g>`;
+}
+/** Initials from a name: "Dr. Minh Tran" → "MT"; titles and credentials are skipped. */
+export function initialsOf(name) {
+  const words = String(name || '').replace(/,.*$/, '').split(/\s+/).filter(Boolean).filter(w => !/^(dr|dra|mr|mrs|ms|mx|prof|sr|sra)\.?$/i.test(w));
+  const letters = words.map(w => [...w].find(ch => /\p{L}/u.test(ch)) || '').filter(Boolean);
+  return (letters.length > 2 ? letters[0] + letters.at(-1) : letters.join('')) || '?';
+}
+
+/**
+ * One placeholder picture as SVG. subject: hero | exterior | room | suite | garden | dining | spa | interior | product |
+ * avatar. setting: one of ART_SETTINGS. seed varies everything; the same arguments always draw the same picture.
+ */
+export function artSvg({ subject = 'exterior', setting = 'city', season = 'summer', seed = 1, w = 2400, h = 1600, accent = null, initials = '' } = {}) {
+  const r = rng(hashStr(`${subject}|${setting}|${season}|${seed}`));
+  const id = `a${(seed >>> 0).toString(36)}`;
+  const ctx = { r, w, h, season, id, accent, subject };
+  let sc;
+  if (subject === 'avatar') sc = avatar({ r, w, h, accent, initials });
+  else if (['room', 'suite', 'garden', 'dining', 'spa', 'interior', 'product'].includes(subject) || ['restaurant', 'studio', 'shop'].includes(setting)) sc = interior(subject, setting, ctx);
+  else if (setting === 'urban-clinic' || setting === 'suburban-clinic' || (subject === 'clinic' && setting === 'desert')) sc = clinicScene(setting === 'desert' ? 'desert' : setting, ctx);
+  else sc = landscape(setting, ctx);
+  const grain = subject === 'avatar' ? '' : `<filter id="${id}g"><feTurbulence type="fractalNoise" baseFrequency=".9" numOctaves="2" seed="${seed % 1000}"/><feColorMatrix values="0 0 0 0 .5 0 0 0 0 .5 0 0 0 0 .5 0 0 0 .5 0"/></filter>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" data-setting="${setting}" data-subject="${subject}"><defs>${grain}${sc.defs}</defs>${sc.body}${grain ? `<rect width="${w}" height="${h}" filter="url(#${id}g)" opacity=".14" style="mix-blend-mode:overlay"/>` : ''}</svg>`;
+}
+
+/** Write one placeholder picture as a JPEG (sharp); returns the file. */
+export async function artPhoto(file, opts = {}) {
+  const sharp = (await import('sharp')).default;
+  mkdirSync(dirname(file), { recursive: true });
+  await sharp(Buffer.from(artSvg(opts))).jpeg({ quality: 84, mozjpeg: true }).toFile(file);
+  return file;
+}

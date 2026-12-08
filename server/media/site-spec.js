@@ -16,7 +16,10 @@
 // Without a model, a locale the starters do not cover stays missing and the build fails with the list of strings —
 // never an English fallback.
 import { join } from 'node:path';
-import { buildSite, copyPrompt, eachLocalised, cellText, isUntranslated, missingUiStrings, placeholderList, placeholderPhoto, runQualityGate, SiteBuildError, UI_STRINGS } from './site-builder.js';
+import { buildSite, copyPrompt, eachLocalised, cellText, isUntranslated, missingUiStrings, placeholderList, runQualityGate, SiteBuildError, UI_STRINGS } from './site-builder.js';
+import { artPhoto, clinicSetting, detectSetting, initialsOf, settingOf } from './site-art.js';
+
+const hashSeed = s => { let h = 2166136261; for (const ch of String(s || '')) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0; return h; };
 
 export const VERTICALS = ['hospitality', 'clinic', 'restaurant', 'professional', 'retail'];
 const VERTICAL_ALIASES = { hotel: 'hospitality', hotels: 'hospitality', 'hotel-group': 'hospitality', lodging: 'hospitality', healthcare: 'clinic', medical: 'clinic', clinics: 'clinic', health: 'clinic', food: 'restaurant', cafe: 'restaurant', services: 'professional', 'professional-services': 'professional', consulting: 'professional', law: 'professional', accounting: 'professional', shop: 'retail', store: 'retail', product: 'retail', products: 'retail' };
@@ -45,8 +48,17 @@ const regionName = (code, lang) => { try { return new Intl.DisplayNames([lang], 
 
 // ── starter copy (en / fr / es) ──────────────────────────────────────────────────────────────────────────────────────
 const PH = T('Placeholder image: {what}', 'Image provisoire : {what}', 'Imagen provisional: {what}');
-const alt = (what, vars, codes) => { const w = phrase(what, vars, codes); const out = {}; for (const c of codes) if (w[c] != null) out[c] = fill(phrase(PH, {}, [c])[c] ?? '', { what: w[c] }); return out; };
+// a var may itself be per-locale ({ en, fr, es }, e.g. the scene a picture shows): each locale takes its own
+const alt = (what, vars, codes) => { const out0 = {}; for (const c of codes) { const v = Object.fromEntries(Object.entries(vars || {}).map(([k, x]) => [k, isObj(x) ? x[c] ?? x[c.split('-')[0]] : x])); Object.assign(out0, phrase(what, v, [c])); } const w = out0; const out = {}; for (const c of codes) if (w[c] != null) out[c] = fill(phrase(PH, {}, [c])[c] ?? '', { what: w[c] }); return out; };
 
+// what each setting's placeholder landscape shows (alt text matches the picture, not a stock sentence)
+const SCENE = {
+  alpine: T('a chalet below snow-capped mountains', 'un chalet au pied de montagnes enneigées', 'un chalet al pie de montañas nevadas'),
+  coastal: T('a house above the sea, with cypress trees', 'une maison au-dessus de la mer, avec des cyprès', 'una casa sobre el mar, con cipreses'),
+  city: T('a townhouse hotel on a city street', 'un hôtel de ville sur une rue animée', 'un hotel urbano en una calle de la ciudad'),
+  desert: T('an adobe house among desert hills', 'une maison en adobe parmi les collines du désert', 'una casa de adobe entre colinas del desierto'),
+  forest: T('a wooden lodge at the edge of a pine forest', 'un chalet en bois à l’orée d’une forêt de pins', 'un refugio de madera al borde de un pinar'),
+};
 const COMMON = {
   home: T('Home', 'Accueil', 'Inicio'),
   contactTitle: T('Contact', 'Contact', 'Contacto'),
@@ -69,10 +81,12 @@ const HOSP = {
   hotelsTitle: T('Our hotels', 'Nos hôtels', 'Nuestros hoteles'),
   hotelsText: T('Book any of them directly, at the same rate as anywhere else.', 'Réservez chacun d’eux en direct, au même tarif qu’ailleurs.', 'Reserve cualquiera de ellos directamente, a la misma tarifa que en cualquier otro sitio.'),
   propertyText: T('A small hotel in {city}: {rooms} rooms and suites, breakfast and a quiet place to read.', 'Un petit hôtel à {city} : {rooms} chambres et suites, le petit-déjeuner et un endroit calme pour lire.', 'Un pequeño hotel en {city}: {rooms} habitaciones y suites, desayuno y un rincón tranquilo para leer.'),
-  propertyAlt: T('the entrance of the hotel in {city}', 'l’entrée de l’hôtel à {city}', 'la entrada del hotel de {city}'),
+  propertyAlt: T('the hotel in {city}, {scene}', 'l’hôtel de {city}, {scene}', 'el hotel de {city}, {scene}'),
   bookHere: T('Book this hotel', 'Réserver cet hôtel', 'Reservar este hotel'),
   roomsTitle: T('Rooms and suites', 'Chambres et suites', 'Habitaciones y suites'),
   roomsNav: T('Rooms', 'Chambres', 'Habitaciones'),
+  roomsTeaser: T('A few of our rooms', 'Quelques-unes de nos chambres', 'Algunas de nuestras habitaciones'),
+  roomsTeaserCta: T('All rooms and rates', 'Toutes les chambres et les tarifs', 'Todas las habitaciones y tarifas'),
   roomsDesc: T('Rooms and suites at {brand}: sizes, beds and rates from.', 'Chambres et suites de {brand} : surfaces, lits et tarifs à partir de.', 'Habitaciones y suites de {brand}: superficies, camas y tarifas desde.'),
   roomsHero: T('Where you will sleep', 'Où vous dormirez', 'Dónde dormirá'),
   roomsText: T('Every room has a good bed, blackout curtains and a desk. Rates are per room and night.', 'Chaque chambre a un bon lit, des rideaux occultants et un bureau. Les tarifs s’entendent par chambre et par nuit.', 'Todas las habitaciones tienen una buena cama, cortinas opacas y escritorio. Las tarifas son por habitación y noche.'),
@@ -126,13 +140,17 @@ const CLINIC = {
   findSlug: T('find-a-clinic', 'trouver-un-centre', 'buscar-clinica'),
   findDesc: T('Addresses, opening hours and services of every {brand} clinic. Sort them by distance from your ZIP code.', 'Adresses, horaires et services de chaque centre {brand}. Triez-les par distance depuis votre code postal.', 'Direcciones, horarios y servicios de todas las clínicas de {brand}. Ordénelas por distancia desde su código postal.'),
   ourClinics: T('Our clinics', 'Nos centres', 'Nuestras clínicas'),
+  clinicsTeaser: T('Our clinics and opening hours', 'Nos centres et leurs horaires', 'Nuestras clínicas y sus horarios'),
+  allClinics: T('Addresses, services and directions', 'Adresses, services et itinéraires', 'Direcciones, servicios y cómo llegar'),
+  teamTeaser: T('Some of our clinicians', 'Quelques-uns de nos praticiens', 'Algunos de nuestros profesionales'),
+  allClinicians: T('Meet the whole team', 'Toute l’équipe', 'Todo el equipo'),
   clinicAlt: T('the {name} clinic', 'le centre {name}', 'la clínica {name}'),
   hereCta: T('Request an appointment here', 'Prendre rendez-vous ici', 'Pedir cita aquí'),
   clinicians: T('Our clinicians', 'Nos praticiens', 'Nuestros profesionales'),
   cliniciansSlug: T('our-clinicians', 'nos-praticiens', 'profesionales'),
   cliniciansDesc: T('Meet the doctors and nurse practitioners of {brand}: specialties, languages and clinics.', 'Découvrez les médecins et infirmiers de {brand} : spécialités, langues et centres.', 'Conozca a los médicos y enfermeros de {brand}: especialidades, idiomas y clínicas.'),
   team: T('Meet the team', 'L’équipe', 'Conozca al equipo'),
-  portraitAlt: T('portrait of {name}', 'portrait de {name}', 'retrato de {name}'),
+  portraitAlt: T('the initials of {name}', 'les initiales de {name}', 'las iniciales de {name}'),
   withCta: T('Request a visit with {name}', 'Demander un rendez-vous avec {name}', 'Pedir cita con {name}'),
   requestSlug: T('request-an-appointment', 'demander-un-rendez-vous', 'pedir-una-cita'),
   requestDesc: T('Ask {brand} for an appointment. We reply within one working day.', 'Demandez un rendez-vous à {brand}. Nous répondons sous un jour ouvré.', 'Pida una cita a {brand}. Respondemos en un día hábil.'),
@@ -268,10 +286,16 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
   const contact = brief.contact || {};
   const city = clip(brief.brand?.city || brief.city || contact.address?.city || '', 80);
   const P = (p, vars = {}) => phrase(p, { brand: name, city, ...vars }, codes);
-  let seed = 1;
-  const shot = async (n, kind, size = {}) => { await placeholderPhoto(join(imageDir, `${n}.jpg`), kind, { seed: seed++, ...size }); return `${n}.jpg`; };
-  // art: which placeholder drawing this is, so the build report can flag the same art on several properties/clinics
-  const img = async (n, kind, what, vars, size) => ({ src: await shot(n, kind, size), alt: alt(what, { brand: name, city, ...vars }, codes), art: kind });
+  // placeholder art follows the brief's setting and season (site-art.js): each picture gets its own seed, so no two
+  // items share a drawing; art records setting:subject:seed (the CMS lists placeholder art first: "add real photos")
+  const look = detectSetting(brief, vertical);
+  let seed = (hashSeed(name) % 9000) + 1;
+  const shot = async (n, subject, setting = look.setting, size = {}, extra = {}) => {
+    const s = seed++;
+    await artPhoto(join(imageDir, `${n}.jpg`), { subject, setting, season: look.season, seed: s, accent: look.accent, w: size.width || 2400, h: size.height || 1600, ...extra });
+    return { src: `${n}.jpg`, art: `${setting}:${subject}:${s}` };
+  };
+  const img = async (n, subject, setting, what, vars, size, extra) => { const { src, art } = await shot(n, subject, setting, size, extra); return { src, alt: alt(what, { brand: name, city, ...vars }, codes), art }; };
   // placeholder facts: the fields of an object this starter had to invent (see placeholderList in site-builder.js)
   const ph = (obj, fields) => { const f = fields === true ? true : fields.filter(Boolean); return f === true || f.length ? { ...obj, placeholder: f } : obj; };
   const faqItems = list => list.map(([q, a]) => ph({ q: P(q), a: P(a) }, ['a']));
@@ -281,6 +305,9 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
   // the brand link is the way home, so the header row keeps its width for the pages people look for
   const page = (id, data) => { if (want.has(id)) pages.push({ id, ...(id === 'home' ? { nav: false } : {}), ...data }); };
   const base = { brand: { name }, locales: brief.locales, defaultLocale: def, baseUrl: brief.baseUrl || 'https://www.example.com', palette: { ...PALETTES[vertical], ...(brief.palette || {}) }, contact, footer: { exploreLabel: P(COMMON.explore), ...(brief.legalName ? { legalName: brief.legalName } : {}) }, copy: { industry: { hospitality: 'luxury hospitality', clinic: 'healthcare', restaurant: 'restaurant', professional: 'professional services', retail: 'independent retail' }[vertical] } };
+  // home "find us" strip: the address beside a picture of the place (its own drawing, in the brief's setting)
+  const outdoor = ['alpine', 'coastal', 'city', 'desert', 'forest'].includes(look.setting) ? look.setting : 'city';
+  const locationStrip = async () => (contact.address?.city ? [{ type: 'location', title: P(COMMON.findUs), tone: 'surface', image: await img('location', 'exterior', outdoor, SCENE[outdoor], {}, { width: 1600, height: 1200 }) }] : []);
   const contactPage = (id, extra = []) => page(id, { title: P(COMMON.contactTitle), description: P(COMMON.contactDesc), slug: P(T('contact', 'contact', 'contacto')), sections: [{ type: 'hero', title: P(COMMON.contactTitle) }, { type: 'location', title: P(COMMON.findUs) }, ...extra] });
 
   if (vertical === 'hospitality') {
@@ -291,12 +318,23 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
     const perLocale = (p, f) => Object.fromEntries(Object.entries(P(p)).map(([l, s]) => [l, f(s, l)]));
     Object.assign(base.brand, { schemaType: group ? 'Organization' : 'Hotel', subline: briefText(brief.brand?.subline, def) || P(HOSP.subline), tagline: tagline || P(HOSP.tagline), description: perLocale(HOSP.description, (s, l) => fill(s, { cities: cityList(l) })) });
     base.booking = { engineUrl: brief.bookingUrl || 'https://booking.example.com/availability', note: P(HOSP.bookNote), ...(brief.booking || {}) };
-    const hero = await img('hero', 'coast', HOSP.heroAlt);
-    const propSec = props.length ? { type: 'properties', title: P(HOSP.hotelsTitle), text: P(HOSP.hotelsText), placeholder: ['text'], tone: 'surface', items: await Promise.all(props.map(async (h, i) => ({ id: h.id, name: h.name, bookingCode: h.bookingCode || h.id.toUpperCase().slice(0, 12), address: { street: h.street, city: h.city, postalCode: h.postalCode, country: h.country, countryName: Object.fromEntries(codes.map(l => [l, regionName(h.country || 'IT', l)])) }, ...(h.phone ? { phone: h.phone } : {}), ...(h.stars ? { stars: h.stars } : {}), text: briefText(h.text, def) || P(HOSP.propertyText, { city: h.city, rooms: h.rooms || 20 }), ...(h.text ? {} : { placeholder: ['text'] }), image: await img(`hotel-${h.id}`, ['coast', 'garden', 'suite'][i % 3], HOSP.propertyAlt, { city: h.city }, { width: 1600, height: 1200 }), cta: { label: P(HOSP.bookHere) } }))) } : null;
+    const scene = SCENE[look.setting] ? look.setting : 'city';
+    const hero = await img('hero', 'hero', scene, SCENE[scene], {});
+    // each house is drawn in its own city's setting (a coastal house in an alpine group stays coastal)
+    const propSetting = h => settingOf(`${h.city || ''} ${h.name || ''} ${cellText(h.text) || ''}`, scene);
+    const propItems = [];
+    for (const h of props) {
+      const ps = propSetting(h);
+      propItems.push({ id: h.id, name: h.name, bookingCode: h.bookingCode || h.id.toUpperCase().slice(0, 12), address: { street: h.street, city: h.city, postalCode: h.postalCode, country: h.country, countryName: Object.fromEntries(codes.map(l => [l, regionName(h.country || 'IT', l)])) }, ...(h.phone ? { phone: h.phone } : {}), ...(h.stars ? { stars: h.stars } : {}), text: briefText(h.text, def) || P(HOSP.propertyText, { city: h.city, rooms: h.rooms || 20 }), ...(h.text ? {} : { placeholder: ['text'] }), image: await img(`hotel-${h.id}`, 'exterior', ps, HOSP.propertyAlt, { city: h.city, scene: SCENE[ps] }, { width: 1600, height: 1200 }), cta: { label: P(HOSP.bookHere) } });
+    }
+    const propSec = props.length ? { type: 'properties', title: P(HOSP.hotelsTitle), text: P(HOSP.hotelsText), placeholder: ['text'], tone: 'surface', items: propItems } : null;
     page('home', { title: name, description: perLocale(HOSP.homeDesc, (s, l) => fill(s, { cities: cityList(l) })), sections: [
       { type: 'hero', title: tagline || P(HOSP.tagline), text: P(HOSP.heroText), image: hero, cta: { label: P(HOSP.heroCta) } },
       { type: 'intro', title: P(HOSP.introTitle), body: P(HOSP.introText), placeholder: ['body'] },
       ...(propSec ? [propSec] : []),
+      // home summarises the site: a few rooms with their sample rates (marked as such), where to find us, then book
+      ...(want.has('rooms') ? [{ type: 'teaser', of: 'rooms', title: P(HOSP.roomsTeaser), limit: 3, cta: { page: 'rooms', label: P(HOSP.roomsTeaserCta) } }] : []),
+      ...(await locationStrip()),
       { type: 'cta', title: P(HOSP.ctaTitle), text: P(HOSP.ctaText), placeholder: ['text'], cta: { label: P(HOSP.heroCta) } }] });
     const roomBrief = brief.rooms?.length ? brief.rooms : (props.length ? props : [{ id: null }]).flatMap(h => [{ type: 'classic', property: h.id, price: { from: 240 } }, { type: 'suite', property: h.id, price: { from: 480 } }]);
     const rooms = [];
@@ -305,13 +343,13 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
       const h = props.find(x => x.id === r.property);
       const title = r.title ? briefText(r.title, def) : P(kind[0]);
       const invented = !brief.rooms?.length;
-      rooms.push({ ...(invented ? { placeholder: true } : { placeholder: [r.text ? null : 'text', r.sleeps ? null : 'sleeps', r.sizeM2 ? null : 'sizeM2', r.price?.from ? null : 'price'].filter(Boolean) }), title, text: r.text ? briefText(r.text, def) : P(kind[1]), ...(h ? { property: h.id, meta: [h.name] } : {}), sleeps: r.sleeps || (r.type === 'suite' || r.type === 'city' ? 3 : 2), sizeM2: r.sizeM2 || (r.type === 'suite' || r.type === 'city' ? 45 : 24), price: { from: r.price?.from || 220, currency: r.price?.currency || brief.currency || 'EUR' }, bookingCode: r.bookingCode || `${(h?.bookingCode || h?.id || 'R').toString().toUpperCase().slice(0, 6)}-${(r.type || 'room').toUpperCase()}-${i + 1}`, image: { art: kind[2], src: await shot(`room-${i + 1}`, kind[2], { width: 1600, height: 1200 }), alt: Object.fromEntries(codes.filter(l => cellText(title[l] ?? title[def])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(HOSP.roomAlt)[l] ?? '', { room: cellText(title[l] ?? '').toLowerCase(), property: h?.name || name }) })])) } });
+      rooms.push({ ...(invented ? { placeholder: true } : { placeholder: [r.text ? null : 'text', r.sleeps ? null : 'sleeps', r.sizeM2 ? null : 'sizeM2', r.price?.from ? null : 'price'].filter(Boolean) }), title, text: r.text ? briefText(r.text, def) : P(kind[1]), ...(h ? { property: h.id, meta: [h.name] } : {}), sleeps: r.sleeps || (r.type === 'suite' || r.type === 'city' ? 3 : 2), sizeM2: r.sizeM2 || (r.type === 'suite' || r.type === 'city' ? 45 : 24), price: { from: r.price?.from || 220, currency: r.price?.currency || brief.currency || 'EUR' }, bookingCode: r.bookingCode || `${(h?.bookingCode || h?.id || 'R').toString().toUpperCase().slice(0, 6)}-${(r.type || 'room').toUpperCase()}-${i + 1}`, image: { ...(await shot(`room-${i + 1}`, kind[2], h ? propSetting(h) : scene, { width: 1600, height: 1200 })), alt: Object.fromEntries(codes.filter(l => cellText(title[l] ?? title[def])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(HOSP.roomAlt)[l] ?? '', { room: cellText(title[l] ?? '').toLowerCase(), property: h?.name || name }) })])) } });
     }
     page('rooms', { title: P(HOSP.roomsTitle), navLabel: P(HOSP.roomsNav), slug: P(T('rooms', 'chambres', 'habitaciones')), description: P(HOSP.roomsDesc), sections: [{ type: 'hero', title: P(HOSP.roomsHero), text: P(HOSP.roomsText), placeholder: ['text'] }, { type: 'cards', schema: 'rooms', title: P(HOSP.roomsTitle), items: rooms }] });
     page('experiences', { title: P(HOSP.expTitle), slug: P(T('experiences', 'experiences', 'experiencias')), description: P(HOSP.expDesc), sections: [
       { type: 'hero', title: P(HOSP.expHero) },
       { type: 'amenities', title: P(HOSP.amenTitle), items: HOSP.amen.map(([icon, title, text]) => ({ icon, title: P(title), text: P(text), placeholder: true })) },
-      { type: 'gallery', title: P(HOSP.galleryTitle), items: [{ image: await img('dining', 'dining', HOSP.galDining) }, { image: await img('spa', 'spa', HOSP.galSpa) }] }] });
+      { type: 'gallery', title: P(HOSP.galleryTitle), items: [{ image: await img('dining', 'dining', scene, HOSP.galDining) }, { image: await img('spa', 'spa', scene, HOSP.galSpa) }] }] });
     contactPage('contact', [{ type: 'faq', title: P(COMMON.faq), items: faqItems(HOSP.faq) }]);
     page('book', { title: P(HOSP.bookTitle), slug: P(T('book', 'reserver', 'reservar')), nav: false, description: P(HOSP.bookDesc), sections: [{ type: 'hero', title: P(HOSP.bookHero) }, { type: 'booking', title: P(group ? HOSP.bookSec : HOSP.bookSecOne) }] });
   }
@@ -333,18 +371,22 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
     for (const [i, c] of clinicsIn.entries()) {
       const id = slug(c.id || c.name) || `clinic-${i + 1}`;
       const cname = `${name} ${c.name || ''}`.trim();
-      clinics.push({ ...(c.invented ? { placeholder: true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: c.country || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await img(`clinic-${id}`, 'clinic', CLINIC.clinicAlt, { name: c.name || cname }, { width: 1600, height: 1200 }), cta: { label: P(CLINIC.hereCta) } });
+      clinics.push({ ...(c.invented ? { placeholder: true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: c.country || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await img(`clinic-${id}`, 'clinic', clinicSetting(c, look.setting), CLINIC.clinicAlt, { name: c.name || cname }, { width: 1600, height: 1200 }), cta: { label: P(CLINIC.hereCta) } });
     }
     const providers = [];
     for (const [i, v] of (brief.providers || []).entries()) {
       const id = slug(v.id || v.name) || `provider-${i + 1}`;
       const sp = v.specialty || 'family';
-      providers.push({ id, name: v.name, ...(v.credentials ? { credentials: v.credentials } : {}), specialties: [CLINIC.services[sp] ? P(CLINIC.services[sp][0]) : briefText(sp, def)], ...(CLINIC.services[sp]?.[1] ? { schemaSpecialties: [CLINIC.services[sp][1]] } : {}), languages: v.languages || [def.split('-')[0]], ...(v.clinic ? { clinic: slug(v.clinic) } : {}), ...(typeof v.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: v.acceptingNewPatients } : {}), bio: v.bio ? briefText(v.bio, def) : P(CLINIC.bios[sp] || CLINIC.bios.family), ...(v.bio ? {} : { placeholder: ['bio'] }), image: await img(`provider-${id}`, 'portrait', CLINIC.portraitAlt, { name: v.name }, { width: 960, height: 1200 }), cta: { label: P(CLINIC.withCta, { name: v.name }) } });
+      providers.push({ id, name: v.name, ...(v.credentials ? { credentials: v.credentials } : {}), specialties: [CLINIC.services[sp] ? P(CLINIC.services[sp][0]) : briefText(sp, def)], ...(CLINIC.services[sp]?.[1] ? { schemaSpecialties: [CLINIC.services[sp][1]] } : {}), languages: v.languages || [def.split('-')[0]], ...(v.clinic ? { clinic: slug(v.clinic) } : {}), ...(typeof v.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: v.acceptingNewPatients } : {}), bio: v.bio ? briefText(v.bio, def) : P(CLINIC.bios[sp] || CLINIC.bios.family), ...(v.bio ? {} : { placeholder: ['bio'] }), image: await img(`provider-${id}`, 'avatar', look.setting, CLINIC.portraitAlt, { name: v.name }, { width: 960, height: 1200 }, { initials: initialsOf(v.name) }), cta: { label: P(CLINIC.withCta, { name: v.name }) } });
     }
     if (!providers.length) want.delete('providers');
     page('home', { title: name, description: P(CLINIC.homeDesc), sections: [
-      { type: 'hero', title: P(CLINIC.heroTitle), text: per(CLINIC.heroText), ...(brief.clinics?.some(c => c.services) ? {} : { placeholder: ['text'] }), image: await img('hero', 'clinic', CLINIC.heroAlt), cta: { label: P(CLINIC.request) } },
+      { type: 'hero', title: P(CLINIC.heroTitle), text: per(CLINIC.heroText), ...(brief.clinics?.some(c => c.services) ? {} : { placeholder: ['text'] }), image: await img('hero', 'clinic', clinicSetting(clinicsIn[0] || {}, look.setting), CLINIC.heroAlt), cta: { label: P(CLINIC.request) } },
       { type: 'intro', title: P(CLINIC.introTitle, { n: clinics.length }), text: P(CLINIC.introText), placeholder: ['text'], cta: { page: want.has('clinics') ? 'clinics' : 'request', label: P(CLINIC.findClinic) } },
+      // home summarises the site: every clinic with its hours, a few clinicians, then the request band
+      ...(want.has('clinics') ? [{ type: 'teaser', of: 'clinics', title: P(CLINIC.clinicsTeaser), tone: 'surface', limit: 6, cta: { page: 'clinics', label: P(CLINIC.allClinics) } }] : []),
+      ...(providers.length && want.has('providers') ? [{ type: 'teaser', of: 'providers', title: P(CLINIC.teamTeaser), limit: 3, cta: { page: 'providers', label: P(CLINIC.allClinicians) } }] : []),
+      { type: 'cta', title: P(CLINIC.request), text: P(CLINIC.requestText), cta: { label: P(CLINIC.request) } },
       { type: 'faq', title: P(COMMON.faq), items: CLINIC.faq.map(([q, a]) => ({ q: per(q), a: per(a) })) }] });
     page('clinics', { title: P(CLINIC.findClinic), navLabel: P(T('Clinics', 'Centres', 'Clínicas')), slug: P(CLINIC.findSlug), description: P(CLINIC.findDesc), sections: [{ type: 'hero', title: P(CLINIC.findClinic) }, { type: 'clinicFinder', title: P(CLINIC.ourClinics), nearby: brief.zipSort === false ? undefined : (brief.zipTable ? { table: brief.zipTable } : true), items: clinics }] });
     page('providers', { title: P(CLINIC.clinicians), navLabel: P(T('Clinicians', 'Praticiens', 'Profesionales')), slug: P(CLINIC.cliniciansSlug), description: P(CLINIC.cliniciansDesc), sections: [{ type: 'hero', title: P(CLINIC.clinicians) }, { type: 'providers', title: P(CLINIC.team), items: providers }] });
@@ -358,8 +400,9 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
     Object.assign(base.brand, { schemaType: 'Restaurant', subline: briefText(brief.brand?.subline, def) || P(REST.subline), tagline: tagline || P(REST.tagline), description: P(REST.description) });
     const reserve = brief.reservationsUrl ? { href: brief.reservationsUrl, label: P(REST.reserve) } : contact.phone ? { href: `tel:${String(contact.phone).replace(/\s+/g, '')}`, label: P(REST.reserve) } : { page: 'visit', label: P(REST.visit) };
     page('home', { title: name, description: P(REST.homeDesc), sections: [
-      { type: 'hero', title: tagline || P(REST.tagline), text: P(REST.heroText), placeholder: ['text'], image: await img('hero', 'dining', REST.heroAlt), cta: reserve },
+      { type: 'hero', title: tagline || P(REST.tagline), text: P(REST.heroText), placeholder: ['text'], image: await img('hero', 'dining', 'restaurant', REST.heroAlt), cta: reserve },
       { type: 'intro', title: P(REST.introTitle), body: P(REST.introText), placeholder: ['body'], ...(want.has('menu') ? { cta: { page: 'menu', label: P(REST.menuTitle) } } : {}) },
+      ...(await locationStrip()),
       { type: 'cta', title: P(REST.reserve), cta: reserve }] });
     page('menu', { title: P(REST.menuTitle), slug: P(T('menu', 'carte', 'carta')), description: P(REST.menuDesc), sections: [{ type: 'hero', title: P(REST.menuTitle) }, { type: 'cards', title: P(REST.menuSec), items: REST.dishes.map(([title, text]) => ({ title: P(title), text: P(text), placeholder: true })) }] });
     page('visit', { title: P(REST.visit), slug: P(T('visit', 'venir', 'visitenos')), description: P(REST.visitDesc), sections: [{ type: 'hero', title: P(REST.visit) }, { type: 'location', title: P(COMMON.findUs) }, { type: 'faq', title: P(COMMON.faq), items: faqItems(REST.faq) }] });
@@ -370,8 +413,9 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
     const talk = contact.email ? { href: `mailto:${contact.email}`, label: P(PRO.talk) } : { page: 'contact', label: P(PRO.talk) };
     const services = (brief.services?.length ? brief.services.map(s => [briefText(s.title || s, def), briefText(s.text || '', def)]) : PRO.items.map(([a, b]) => [P(a), P(b)])).map(([title, text]) => ({ title, ...(text ? { text } : {}), ...(brief.services?.length ? {} : { placeholder: true }) }));
     page('home', { title: name, description: P(PRO.homeDesc), sections: [
-      { type: 'hero', title: tagline || P(PRO.tagline), image: await img('hero', 'room', PRO.heroAlt), cta: talk },
+      { type: 'hero', title: tagline || P(PRO.tagline), image: await img('hero', 'interior', 'studio', PRO.heroAlt), cta: talk },
       { type: 'cards', title: P(PRO.servicesSec), items: services, ...(want.has('services') ? { cta: { page: 'services', label: P(PRO.servicesTitle) } } : {}) },
+      ...(await locationStrip()),
       { type: 'cta', title: P(PRO.talk), cta: talk }] });
     page('services', { title: P(PRO.servicesTitle), slug: P(T('services', 'services', 'servicios')), description: P(PRO.servicesDesc), sections: [{ type: 'hero', title: P(PRO.servicesTitle) }, { type: 'cards', title: P(PRO.servicesSec), items: services }] });
     page('about', { title: P(PRO.aboutTitle), slug: P(T('about', 'a-propos', 'quienes-somos')), description: P(PRO.aboutDesc), sections: [{ type: 'hero', title: P(PRO.aboutTitle) }, { type: 'intro', title: P(PRO.aboutSec), body: P(PRO.aboutText), placeholder: ['body'] }] });
@@ -382,12 +426,14 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
     Object.assign(base.brand, { schemaType: 'Store', subline: briefText(brief.brand?.subline, def) || P(RETAIL.subline), tagline: tagline || P(RETAIL.tagline), description: P(RETAIL.description) });
     const products = [];
     for (const [i, [title, text, price]] of (brief.products?.length ? brief.products.map(p => [briefText(p.title, def), briefText(p.text || '', def), p.price]) : RETAIL.items.map(([a, b, c]) => [P(a), P(b), c])).entries()) {
-      products.push({ ...(brief.products?.length ? {} : { placeholder: true }), title, ...(cellText(text?.[def]) ? { text } : {}), ...(price ? { price: { from: price, currency: brief.currency || 'EUR', per: 'none' } } : {}), image: { art: ['suite', 'room', 'dining'][i % 3], src: await shot(`product-${i + 1}`, ['suite', 'room', 'dining'][i % 3], { width: 1600, height: 1200 }), alt: Object.fromEntries(codes.filter(l => cellText(title[l])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(RETAIL.productAlt)[l] ?? '', { product: cellText(title[l]).toLowerCase() }) })])) } });
+      products.push({ ...(brief.products?.length ? {} : { placeholder: true }), title, ...(cellText(text?.[def]) ? { text } : {}), ...(price ? { price: { from: price, currency: brief.currency || 'EUR', per: 'none' } } : {}), image: { ...(await shot(`product-${i + 1}`, 'product', 'shop', { width: 1600, height: 1200 })), alt: Object.fromEntries(codes.filter(l => cellText(title[l])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(RETAIL.productAlt)[l] ?? '', { product: cellText(title[l]).toLowerCase() }) })])) } });
     }
     const visitCta = { page: want.has('visit') ? 'visit' : 'products', label: P(RETAIL.visitCta) };
     page('home', { title: name, description: P(RETAIL.homeDesc), sections: [
-      { type: 'hero', title: tagline || P(RETAIL.tagline), image: await img('hero', 'suite', RETAIL.heroAlt), cta: visitCta },
-      { type: 'cards', title: P(RETAIL.productsSec), items: products.slice(0, 3) }] });
+      { type: 'hero', title: tagline || P(RETAIL.tagline), image: await img('hero', 'interior', 'shop', RETAIL.heroAlt), cta: visitCta },
+      { type: 'cards', title: P(RETAIL.productsSec), items: products.slice(0, 3) },
+      ...(await locationStrip()),
+      { type: 'cta', title: P(RETAIL.visitCta), cta: visitCta }] });
     page('products', { title: P(RETAIL.productsTitle), slug: P(T('products', 'produits', 'productos')), description: P(RETAIL.productsDesc), sections: [{ type: 'hero', title: P(RETAIL.productsTitle) }, { type: 'cards', title: P(RETAIL.productsSec), items: products }] });
     page('visit', { title: P(RETAIL.visit), slug: P(T('visit', 'venir', 'visitenos')), description: P(RETAIL.visitDesc), sections: [{ type: 'hero', title: P(RETAIL.visit) }, { type: 'location', title: P(COMMON.findUs) }, { type: 'faq', title: P(COMMON.faq), items: faqItems(RETAIL.faq) }] });
   }

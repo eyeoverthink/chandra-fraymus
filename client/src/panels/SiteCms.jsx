@@ -232,8 +232,10 @@ function ImagesTab({ site, slug, reload, run, setMsg }) {
 
 // What a person must look at before publishing: sample facts the starter invented (edit them, or confirm they are
 // true), strings with no text in a language yet, and English interface copies. Machine translations are listed too.
-const KIND_LABEL = { placeholder: 'Sample fact', translate: 'Not translated', ui: 'Interface in English', review: 'Machine translation' };
-function ReviewList({ review, slug, run, reload, setMsg }) {
+const KIND_LABEL = { photos: 'Add real photos', placeholder: 'Sample fact', translate: 'Not translated', ui: 'Interface in English', review: 'Machine translation' };
+function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos }) {
+  // photos first: the server puts "add real photos" at the top while placeholder art remains; keep it there
+  const review = [...raw.filter(r => r.kind === 'photos'), ...raw.filter(r => r.kind !== 'photos')];
   if (!review.length) return null;
   const confirm = r => run('confirm', async () => { await api('POST', `/api/sites/cms/${slug}/review/confirm`, { collection: r.collection, id: r.id, path: r.path }); await reload(); setMsg({ ok: true, text: `Confirmed: ${r.label || r.path || r.id}. Rebuild the preview to see it.` }); });
   return (
@@ -244,12 +246,13 @@ function ReviewList({ review, slug, run, reload, setMsg }) {
           <li key={i} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0', borderBottom: '1px solid #333' }}>
             <span style={{ ...S.badge, minWidth: 120 }}>{KIND_LABEL[r.kind || 'review']}</span>
             <span style={{ flex: 1 }}>
-              {r.collection}/{r.id} {r.path && <code>{r.path}</code>}
+              {r.kind === 'photos' ? <>{r.label}. Upload them in the Images tab (alt text in every language) and pick them in each section, or attach them when creating a site from a brief.</> : <>{r.collection}/{r.id} {r.path && <code>{r.path}</code>}</>}
               {r.kind === 'placeholder' && <> · {r.label} · {r.fields.join(', ')}</>}
               {r.kind === 'translate' && <> · shown in {r.from}: “{r.text.slice(0, 80)}”</>}
               {r.kind === 'ui' && <> · add translated interface strings for {r.locale}</>}
             </span>
             {r.kind === 'placeholder' && <button style={S.btn} onClick={() => confirm(r)} title="The sample is true for this business">Confirm</button>}
+            {r.kind === 'photos' && onPhotos && <button style={S.btn} onClick={onPhotos}>Open Images</button>}
           </li>))}
       </ul>
       <div style={{ fontSize: 11, color: '#888', marginTop: 6 }}>Publishing waits until every sample fact is edited or confirmed and every string has text in each language. Editing a field in the forms below clears it from this list.</div>
@@ -260,10 +263,13 @@ function ReviewList({ review, slug, run, reload, setMsg }) {
 // "New site from brief": three short steps → POST /api/sites/cms { slug, brief }. Facts left empty are filled with
 // marked samples (shown in the review list), never silently.
 const VERTICAL_CHOICES = [['hospitality', 'Hotel or hotel group'], ['clinic', 'Clinic or practice'], ['restaurant', 'Restaurant'], ['professional', 'Professional services'], ['retail', 'Shop']];
+const PHOTO_TYPES = ['image/jpeg', 'image/png'];
+const PHOTO_MAX = 4 * 1024 * 1024;
 const LOCATION_HINT = { hospitality: 'One hotel per line: Name | City | Country code (e.g. Aurelia Nice | Nice | FR)', clinic: 'One clinic per line: Name | Street | City | State/region | Postal code', restaurant: '', professional: '', retail: '' };
 function BriefWizard({ busy, run, onCreated }) {
   const [step, setStep] = useState(0);
   const [b, setB] = useState({ slug: '', vertical: 'hospitality', name: '', locales: 'en', tagline: '', phone: '', email: '', street: '', city: '', region: '', postalCode: '', country: '', url: '', locations: '' });
+  const [photos, setPhotos] = useState({});
   const set = (k, v) => setB({ ...b, [k]: v });
   const brief = () => {
     const locales = b.locales.split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
@@ -279,7 +285,29 @@ function BriefWizard({ busy, run, onCreated }) {
     return out;
   };
   const urlLabel = { hospitality: 'Booking engine URL (https)', clinic: 'Appointment request receiver URL (https, BAA-covered)', restaurant: 'Table reservations URL (https, optional)' }[b.vertical];
-  const create = () => run('create', async () => { const r = await api('POST', '/api/sites/cms', { slug: b.slug, brief: brief() }); setStep(0); await onCreated(b.slug, r.brief); });
+  // photos first: real photos replace the placeholder art at creation (hero + one per hotel/clinic row)
+  const localeList = (() => { const l = b.locales.split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean); return l.length ? l : ['en']; })();
+  const rows = b.locations.split('\n').map(l => l.split('|').map(x => x.trim())).filter(r => r[0]);
+  const slots = [['hero', 'Main photo (home page)'], ...(b.vertical === 'hospitality' ? rows.map((r, i) => [`property#${i}`, `Hotel: ${r[0]}`]) : b.vertical === 'clinic' ? rows.map((r, i) => [`clinic#${i}`, `Clinic: ${r[0]}`]) : [])];
+  const photoProblems = Object.entries(photos).flatMap(([slot, p]) => !p?.file ? [] : [
+    ...(!PHOTO_TYPES.includes(p.file.type) ? [`${slot}: ${p.file.name} is not a JPEG or PNG`] : []),
+    ...(p.file.size > PHOTO_MAX ? [`${slot}: ${p.file.name} is over 4 MB`] : []),
+    ...localeList.filter(l => !(p.alt?.[l] || '').trim()).map(l => `${slot}: describe the photo in ${l} (alt text)`),
+  ]);
+  const setPhoto = (slot, patch) => setPhotos(ps => ({ ...ps, [slot]: { ...(ps[slot] || { alt: {} }), ...patch } }));
+  const create = () => run('create', async () => {
+    const r = await api('POST', '/api/sites/cms', { slug: b.slug, brief: brief() });
+    const failed = [];
+    for (const [slot, p] of Object.entries(photos)) {
+      if (!p?.file) continue;
+      try {
+        const data = await new Promise((ok, fail) => { const fr = new FileReader(); fr.onload = () => ok(String(fr.result).split(',')[1]); fr.onerror = fail; fr.readAsDataURL(p.file); });
+        await api('POST', `/api/sites/cms/${b.slug}/images`, { name: p.file.name, mime: p.file.type, data, alt: Object.fromEntries(localeList.map(l => [l, p.alt[l].trim()])), attach: slot });
+      } catch (e) { failed.push(`${slot}: ${e.message}`); }
+    }
+    setStep(0); setPhotos({});
+    await onCreated(b.slug, r.brief, failed);
+  });
   const steps = [
     <>{[['slug', 'Site id (letters, digits, -)'], ['name', 'Brand name'], ['locales', 'Languages (e.g. en, fr, es)'], ['tagline', 'Tagline (optional; other languages are translated or marked)']].map(([k, l]) => <Field key={k} id={`bw-${k}`} label={l} value={b[k]} onChange={v => set(k, v)} />)}
       <label htmlFor="bw-vertical" style={S.label}>Kind of business</label>
@@ -287,20 +315,30 @@ function BriefWizard({ busy, run, onCreated }) {
     <>{[['phone', 'Phone'], ['email', 'Email'], ['street', 'Street'], ['city', 'City'], ['region', 'State / region (US: two letters)'], ['postalCode', 'Postal code'], ['country', 'Country code (US, FR, GB…)']].map(([k, l]) => <Field key={k} id={`bw-${k}`} label={l} value={b[k]} onChange={v => set(k, v)} />)}
       {urlLabel && <Field id="bw-url" label={urlLabel} value={b.url} onChange={v => set('url', v)} />}
       {LOCATION_HINT[b.vertical] && <Field id="bw-loc" label={LOCATION_HINT[b.vertical]} multiline value={b.locations} onChange={v => set('locations', v)} />}</>,
-    <><div style={{ fontSize: 12, color: '#bbb', marginBottom: 6 }}>This brief will be sent. Anything it does not say (prices, room counts, opening hours, policies…) is filled with a marked sample that must be edited or confirmed before publishing.</div>
+    <><div style={{ fontSize: 12, color: '#bbb', marginBottom: 6 }}>Real photos make the biggest difference. Add any you have (JPEG or PNG, up to 4 MB); every photo needs a description in each language. Anything left empty gets placeholder art, listed first in the review list.</div>
+      {slots.map(([slot, label]) => (
+        <fieldset key={slot} style={{ ...S.card, padding: 8 }}>
+          <legend style={{ fontSize: 12 }}>{label}</legend>
+          <label htmlFor={`bw-ph-${slot}`} style={S.label}>Photo file</label>
+          <input id={`bw-ph-${slot}`} type="file" accept="image/jpeg,image/png" onChange={e => setPhoto(slot, { file: e.target.files?.[0] || null })} />
+          {photos[slot]?.file && localeList.map(l => <Field key={l} id={`bw-ph-${slot}-${l}`} label={`What the photo shows (${l})`} value={photos[slot]?.alt?.[l] || ''} onChange={v => setPhoto(slot, { alt: { ...(photos[slot]?.alt || {}), [l]: v } })} />)}
+        </fieldset>))}
+      {photoProblems.length > 0 && <ul role="alert" style={{ ...S.msg(false), paddingLeft: 24 }}>{photoProblems.map(p => <li key={p}>{p}</li>)}</ul>}</>,
+    <><div style={{ fontSize: 12, color: '#bbb', marginBottom: 6 }}>{Object.values(photos).filter(p => p?.file).length} photo(s) will be uploaded after the site is created. This brief will be sent. Anything it does not say (prices, room counts, opening hours, policies…) is filled with a marked sample that must be edited or confirmed before publishing.</div>
       <pre style={{ fontSize: 11, maxHeight: 200, overflow: 'auto', background: '#111', padding: 8 }}>{JSON.stringify(brief(), null, 1)}</pre></>,
   ];
-  const can = [b.slug.trim() && b.name.trim(), true, true][step];
+  const can = [b.slug.trim() && b.name.trim(), true, photoProblems.length === 0, photoProblems.length === 0][step];
+  const last = steps.length - 1;
   return (
     <details style={{ marginTop: 10 }}>
       <summary style={{ fontSize: 12, cursor: 'pointer', color: '#bbb' }}>New site from a brief</summary>
-      <div role="group" aria-label={`New site from a brief, step ${step + 1} of 3`} style={{ marginTop: 8 }}>
-        <div style={{ fontSize: 12, marginBottom: 6 }}>Step {step + 1} of 3: {['Basics', 'Facts and locations', 'Check and create'][step]}</div>
+      <div role="group" aria-label={`New site from a brief, step ${step + 1} of ${steps.length}`} style={{ marginTop: 8 }}>
+        <div style={{ fontSize: 12, marginBottom: 6 }}>Step {step + 1} of {steps.length}: {['Basics', 'Facts and locations', 'Photos', 'Check and create'][step]}</div>
         {steps[step]}
         <div style={{ ...S.row, marginTop: 8 }}>
           {step > 0 && <button style={S.btn} onClick={() => setStep(step - 1)}>Back</button>}
-          {step < 2 && <button style={S.btnPrimary} disabled={!can} onClick={() => setStep(step + 1)}>Next</button>}
-          {step === 2 && <button style={S.btnPrimary} disabled={!!busy} onClick={create}>{busy === 'create' ? 'Creating…' : 'Create site'}</button>}
+          {step < last && <button style={S.btnPrimary} disabled={!can} onClick={() => setStep(step + 1)}>Next</button>}
+          {step === last && <button style={S.btnPrimary} disabled={!!busy || !can} onClick={create}>{busy === 'create' ? 'Creating…' : 'Create site'}</button>}
         </div>
       </div>
     </details>
@@ -330,7 +368,7 @@ export default function SiteCms() {
 
   const run = async (label, fn) => { setBusy(label); setMsg(null); try { await fn(); } catch (e) { setMsg({ ok: false, text: e.message + (e.data?.problems ? ': ' + e.data.problems.slice(0, 4).join('; ') : '') }); } finally { setBusy(''); } };
   const locales = site?.locales || ['en'];
-  const reviewCounts = { review: (site?.review || []).filter(r => !r.kind || r.kind === 'review').length, blocking: (site?.review || []).filter(r => r.kind && r.kind !== 'review').length };
+  const reviewCounts = { review: (site?.review || []).filter(r => !r.kind || r.kind === 'review').length, blocking: (site?.review || []).filter(r => r.kind && r.kind !== 'review' && r.kind !== 'photos').length };
   const collTabs = ['clinics', 'providers', 'properties'].filter(c => c !== 'properties' || site?.collections?.properties?.length || site?.collections?.pages?.some(p => p.data.sections?.some(s => s.source === 'properties')));
   const items = site?.collections?.[tab] || [];
   const pick = it => { setSel(it.id); setDraft(JSON.parse(JSON.stringify(it.data))); };
@@ -361,8 +399,8 @@ export default function SiteCms() {
           {reviewCounts.review > 0 && <span style={S.badge}>{reviewCounts.review} machine translation(s) need review</span>}
           {reviewCounts.blocking > 0 && <span style={{ ...S.badge, background: '#7a3b00' }}>{reviewCounts.blocking} item(s) block publishing</span>}
         </div>
-        {site && <ReviewList review={site.review || []} slug={slug} run={run} reload={loadSite} setMsg={setMsg} />}
-        <BriefWizard busy={busy} run={run} onCreated={async (s, report) => { setSlug(s); await loadSites(); setMsg({ ok: true, text: `Site ${s} created from the brief: ${report?.pages?.length ?? '?'} pages, ${report?.placeholders?.count ?? 0} sample fact(s) and ${report?.needsTranslation ?? 0} untranslated string(s) to check before publishing. Rebuild the preview to see it.` }); }} />
+        {site && <ReviewList review={site.review || []} slug={slug} run={run} reload={loadSite} setMsg={setMsg} onPhotos={() => { setTab('images'); setSel(null); setDraft(null); }} />}
+        <BriefWizard busy={busy} run={run} onCreated={async (s, report, failed = []) => { setSlug(s); await loadSites(); setMsg({ ok: failed.length === 0, text: `Site ${s} created from the brief: ${report?.pages?.length ?? '?'} pages, ${report?.placeholders?.count ?? 0} sample fact(s) and ${report?.needsTranslation ?? 0} untranslated string(s) to check before publishing.${failed.length ? ` Photos not attached: ${failed.join('; ')}.` : ''} Rebuild the preview to see it.` }); }} />
         <details style={{ marginTop: 10 }}>
           <summary style={{ fontSize: 12, cursor: 'pointer', color: '#bbb' }}>New clinic site from the starter</summary>
           <div style={{ ...S.row, marginTop: 8 }}>

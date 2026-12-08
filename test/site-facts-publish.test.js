@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import os from 'node:os';
-import { addressLines, buildSite, checkLayout, publishProblems, SiteBuildError } from '../server/media/site-builder.js';
+import { addressLines, buildSite, checkLayout, publishProblems, repeatedImages, SiteBuildError } from '../server/media/site-builder.js';
 import { briefToSpec } from '../server/media/site-spec.js';
 import { confirmPlaceholder, createSiteFromBrief, getSite, preview, publish, saveItem, updateSection } from '../server/site-cms/index.js';
 
@@ -53,8 +53,11 @@ test('1 invented facts: marked placeholder, listed in the build report, shown as
   assert.match(roomsHtml, /class="sample-note"[^>]*><b class="sample-badge">Sample<\/b>[^<]*Where you will sleep: description/);
   assert.match(read(AOUT, 'fr/index.html'), /sample-badge">Exemple</);
   // repeated art across properties/clinics is flagged
-  assert.ok(mBuild.repeatedImages.some(r => r.section === 'clinics' && r.sameArt && r.items.length === 2), JSON.stringify(mBuild.repeatedImages));
-  assert.ok(aBuild.repeatedImages.length >= 1);
+  // (round 5: starters now draw every item its own picture, so nothing repeats; a reused image is still caught)
+  assert.deepEqual(mBuild.repeatedImages, []); assert.deepEqual(aBuild.repeatedImages, []);
+  const reused = clone(mer.spec), cl = reused.pages.find(p => p.id === 'clinics').sections.find(s => s.type === 'clinicFinder').items;
+  cl[1].image = { ...cl[0].image };
+  assert.ok(repeatedImages(reused).some(r => r.page === 'clinics' && r.sameArt && r.items.length === 2), JSON.stringify(repeatedImages(reused)));
   // a publish build refuses every sample fact, naming the fix
   await assert.rejects(buildSite(clone(mer.spec), { outDir: join(ROOT, 'pub'), baseDir: join(ROOT, 'mer-img'), publish: true }),
     e => e instanceof SiteBuildError && e.problems.some(p => /^publish blocked: .*opening hours .*Fix: edit it in the Site CMS, or press Confirm/.test(p)));

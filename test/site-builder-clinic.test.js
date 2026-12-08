@@ -62,7 +62,7 @@ test('JSON-LD: a MedicalClinic per location with address, hours and specialty; a
 
 test('providers: photo, specialties, languages named in the page language, and a link to the clinic', () => {
   const en = read('en/our-clinicians/index.html'), es = read('es/profesionales/index.html');
-  assert.match(en, /<li class="provider" id="provider-dr-rivera"><img class="provider__photo"[^>]+alt="Placeholder portrait of Dr. Ana Rivera"/);
+  assert.match(en, /<li class="provider" id="provider-dr-rivera"><img class="provider__photo"[^>]+alt="Placeholder image: the initials of Dr. Ana Rivera"/);
   assert.match(en, /<dt>Languages<\/dt><dd>English, Spanish<\/dd>/);
   assert.match(es, /<dt>Idiomas<\/dt><dd>Inglés, Español<\/dd>/);
   assert.match(en, /<dt>Clinic<\/dt><dd><a href="\.\.\/find-a-clinic\/#clinic-north">Harbor Health North<\/a>/);
@@ -75,7 +75,7 @@ test('request form: POST to https, whitelisted labelled fields, a notice, no dia
     const form = h.match(/<form class="bform" data-request[\s\S]*?<\/form>/)[0];
     assert.match(form, /action="https:\/\/scheduling\.harbor\.example\/request" method="post"/);
     const names = [...form.matchAll(/\sname="([^"]+)"/g)].map(m => m[1]);
-    assert.deepEqual(names, ['name', 'phone', 'email', 'contactMethod', 'clinic', 'provider', 'visitType', 'preferredDate', 'preferredTime', 'lang']);
+    assert.deepEqual(names, ['name', 'phone', 'email', 'contactMethod', 'clinic', 'provider', 'visitType', 'preferredDate', 'preferredTime', 'lang', 'website', 'form_ms']);   // + honeypot and time-open (round 5)
     assert.ok(!/<textarea/.test(form), 'no free-text field by default');
     assert.ok(!/diagnos|symptom/i.test(names.join(' ')));
     for (const id of [...form.matchAll(/<(?:input|select) id="([^"]+)"/g)].map(m => m[1])) assert.match(form, new RegExp(`<label for="${id}">`), `label for ${id}`);
