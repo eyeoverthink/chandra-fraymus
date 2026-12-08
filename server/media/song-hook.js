@@ -13,6 +13,13 @@
  * 15 s hook is picked first, then the longer window is the best-scoring one that CONTAINS it (its start between
  * hook.end − seconds and hook.start). So the 30 s pack plays the same chorus as the 15 s pack, with room around it.
  *
+ * The chorus first (R8 audit 2026-12-08, Vanta gap 2: the picker above put the 15 s hook of "Night Bus Home" on the outro
+ * tag over the fade, the 30 s window began mid-line): with the song's own transcript (`segments`, what Whisper heard
+ * sung — the music job's check.heard.transcript, a release's <base>-transcript.json) the hook is chorusHookWindow's —
+ * the most repeated run of heard lines is the chorus, the 15 s window starts within 0.5 s of a chorus line and holds
+ * whole lines, the 30 s window nests it on a line boundary, and the last 10 % (the outro fade) is kept out. The
+ * energy/repetition picker is the fallback for a song without a transcript or without a chorus.
+ *
  * The cut: that window of the FULL MIX (the song itself, vocals and all — the promo has to play the singer's hook), a
  * short fade in and a longer fade out, mastered by loudness.js masterAudio to −14 LUFS with the true peak at or under
  * −1 dBTP, measured. The instrumental is used only when the caller asks for it (`useInstrumental: true`). Where a
@@ -28,6 +35,7 @@ import { join, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createCanvas } from '@napi-rs/canvas';
 import { masterAudio, judgeLoudness, loudnessTarget } from './loudness.js';
+import { wordsOf, lineMatch } from './lyric-video.js';
 
 export const HOOK = Object.freeze({ hop: 0.5, rate: 22050, fft: 2048, bands: 16, repWeight: 0.5, fadeIn: 0.25, fadeOut: 1.2, core: 15 });
 
@@ -125,12 +133,121 @@ export function squareCover({ title = '', artist = '', size = 1000, colors = ['#
 /**
  * The window a `seconds`-long hook bed uses: up to `core` s, the best window; longer, the best window that contains the
  * best `core`-s window (so a 30 s pack holds the 15 s pack's hook). `window.core` names the hook it contains. Pure.
+ * With the song's own transcript (`segments`, Whisper's [{ start, end, text }]) the chorus decides instead
+ * (chorusHookWindow); this energy/repetition picker is the fallback for a song with no transcript.
  */
-export function nestedHookWindow(frames, seconds, { duration = frames.rms.length * frames.hop, core = HOOK.core } = {}) {
+export function nestedHookWindow(frames, seconds, { duration = frames.rms.length * frames.hop, core = HOOK.core, segments = null } = {}) {
+  if (Array.isArray(segments) && segments.length) {
+    const ch = chorusHookWindow(segments, seconds, { duration, core, frames });
+    if (ch) return ch;
+  }
   if (!(core > 0) || seconds <= core || duration < seconds) return pickHookWindow(frames, seconds, { duration });
   const c = pickHookWindow(frames, core, { duration });
   const w = pickHookWindow(frames, seconds, { duration, within: [c.end - seconds, c.start] });
   return { ...w, core: { start: c.start, end: c.end, score: c.score } };
+}
+
+// ── the chorus from the song's own transcript (R8 audit 2026-12-08, Vanta gap 2) ─────────────────────────────────────
+// The energy/repetition picker put the 15 s hook of "Night Bus Home" on the outro tag over the fade (132.5–147.5 s;
+// the choruses start at 41, 81 and 114 s) and the 30 s window began mid-line. The music job keeps what Whisper heard
+// sung (check.heard.transcript, one segment per sung line); the chorus is the run of lines that comes back most often.
+
+/** Two heard lines are the same sung line: F1 of their fuzzy word match ≥ `min`. Pure. */
+export function sameLine(a, b, min = 0.8) {
+  const x = wordsOf(a), y = wordsOf(b);
+  return x.length > 0 && y.length > 0 && lineMatch(x, y).f1 >= min;
+}
+
+/**
+ * The chorus in a transcript: the run of ≥ 2 consecutive heard lines that recurs most often (ties: the longer run, then
+ * the earlier), and every place it is sung. Lines are grouped by sameLine. Null when no run of lines comes back. Pure.
+ * @returns {{ lines: number, count, instances: [{ start, end, lines: [{ start, end, text }] }], groups }} | null
+ */
+export function findChorus(segments, { maxRun = 8 } = {}) {
+  const segs = (Array.isArray(segments) ? segments : []).filter(s => Number.isFinite(+s.start) && Number.isFinite(+s.end) && +s.end > +s.start && wordsOf(s.text).length)
+    .map(s => ({ start: +s.start, end: +s.end, text: String(s.text).trim() })).sort((a, b) => a.start - b.start);
+  if (segs.length < 4) return null;
+  const reps = [], gid = segs.map(s => { let k = reps.findIndex(r => sameLine(r, s.text)); if (k < 0) { reps.push(s.text); k = reps.length - 1; } return k; });
+  let best = null;
+  for (let k = 2; k <= Math.min(maxRun, Math.floor(segs.length / 2)); k++) {
+    const seen = new Map();
+    for (let i = 0; i + k <= segs.length; i++) {
+      const key = gid.slice(i, i + k).join(',');
+      if (new Set(gid.slice(i, i + k)).size < 2) continue;            // "night bus home ×2" is a tag, not a chorus
+      const at = seen.get(key) || []; if (!at.length || i >= at[at.length - 1] + k) at.push(i); seen.set(key, at);
+    }
+    for (const [, at] of seen) {
+      if (at.length < 2) continue;
+      const cand = { k, at };
+      if (!best || at.length > best.at.length || (at.length === best.at.length && (k > best.k || (k === best.k && at[0] < best.at[0])))) best = cand;
+    }
+  }
+  if (!best) return null;
+  const instances = best.at.map(i => { const lines = segs.slice(i, i + best.k); return { start: lines[0].start, end: lines[lines.length - 1].end, lines }; });
+  return { lines: best.k, count: best.at.length, instances, segments: segs };
+}
+
+const meanRms = (frames, a, z) => { if (!frames) return 0; const i0 = Math.max(0, Math.floor(a / frames.hop)), i1 = Math.min(frames.rms.length, Math.ceil(z / frames.hop)); let s = 0; for (let i = i0; i < i1; i++) s += frames.rms[i]; return i1 > i0 ? s / (i1 - i0) : 0; };
+
+/**
+ * What a window holds of the heard lines: the whole lines (inside it, Whisper's ±`tol` s allowed), and the line it cuts
+ * at its end (sung past the end), with how much of it is cut. Pure.
+ */
+export function linesIn(segs, start, end, tol = 0.5) {
+  const whole = segs.filter(l => l.start >= start - tol && l.end <= end + tol);
+  const cut = segs.filter(l => !whole.includes(l) && l.end > start + tol && l.start < end - tol);
+  const outside = l => (l.end - l.start) - Math.max(0, Math.min(l.end, end) - Math.max(l.start, start));
+  return { whole, cut, cutSeconds: +cut.reduce((n, l) => n + outside(l), 0).toFixed(2),
+    lastWholeEnd: whole.length ? Math.max(...whole.map(l => l.end)) : null };
+}
+
+/** The lead a window takes before a line's first word (inside the 0.5 s the chorus rule allows; the fade-in is shorter). */
+export const LINE_LEAD = 0.25;
+/** The share at the song's end kept out of a hook (the outro fade), unless the song has no chorus. */
+export const OUTRO_SHARE = 0.1;
+
+/**
+ * The hook window on the chorus (see above). The core (≤ `core` s) window starts LINE_LEAD before a chorus line —
+ * the first line of a chorus when one fits — and holds whole lines (the line it may cut at its end is faded out:
+ * `fadeOutFrom`); it ends before the last OUTRO_SHARE of the song. A longer window nests the core, starts on a heard
+ * line too, and holds the whole chorus when it can. Among equals the louder (frames' RMS), then the earlier, wins.
+ * Null when the transcript has no chorus or no chorus window fits. Pure.
+ */
+export function chorusHookWindow(segments, seconds, { duration, core = HOOK.core, frames = null, outroShare = OUTRO_SHARE } = {}) {
+  const ch = findChorus(segments); if (!ch) return null;
+  const D = Number(duration) || Math.max(...ch.segments.map(s => s.end));
+  const limit = D * (1 - outroShare), segs = ch.segments;
+  const lineStarts = ch.instances.flatMap((inst, n) => inst.lines.map((l, j) => ({ t: l.start, first: j === 0, inst: n })));
+  const coreLen = Math.min(seconds, core > 0 ? core : seconds);
+  const score = (a, len, extra = 0) => { const L = linesIn(segs, a, a + len); return { L, s: extra - 0.15 * L.cutSeconds + 0.5 * (frames ? meanRms(frames, a, a + len) / (Math.max(...frames.rms) || 1) : 0) }; };
+  let bestCore = null;
+  for (const c of lineStarts) {
+    const a = +Math.max(0, c.t - LINE_LEAD).toFixed(3), z = a + coreLen;
+    if (z > limit + 1e-9 || z > D + 1e-9) continue;
+    const { L, s } = score(a, coreLen, c.first ? 1 : 0);
+    if (!bestCore || s > bestCore.s + 1e-9) bestCore = { start: a, end: +z.toFixed(3), s, L, line: c };
+  }
+  if (!bestCore) return null;
+  const pack = (w, L) => ({ start: w.start, end: w.end, by: 'chorus', chorusAt: ch.instances.map(i => +i.start.toFixed(2)), chorusLines: ch.lines,
+    wholeLines: L.whole.map(l => ({ start: l.start, end: l.end, text: l.text })), cutLine: L.cut.length ? { start: L.cut[0].start, end: L.cut[0].end, text: L.cut[0].text } : null,
+    fadeOutFrom: L.cut.length && L.lastWholeEnd != null && L.lastWholeEnd < w.end ? +(L.lastWholeEnd - w.start).toFixed(3) : null, score: +w.s.toFixed(4) });
+  const coreWin = pack(bestCore, bestCore.L);
+  if (seconds <= coreLen) return coreWin;
+  // the longer window: a heard line's start, between core.end − seconds and core.start, wholly before the outro
+  // (when no such window ends before the outro, the outro is allowed for the longer window only: the core stays put)
+  const inst = ch.instances.find(i => i.start <= bestCore.line.t + 1e-9 && i.end >= bestCore.line.t);
+  let best = null;
+  for (const lim of [limit, D]) {
+    for (const l of segs) {
+      const a = +Math.max(0, l.start - LINE_LEAD).toFixed(3), z = a + seconds;
+      if (a > bestCore.start + 1e-9 || z < bestCore.end - 1e-9 || z > D + 1e-9 || z > lim + 1e-9) continue;
+      const { L, s } = score(a, seconds, inst && a <= inst.start && z >= inst.end - 0.5 ? 1 : 0);
+      if (!best || s > best.s + 1e-9) best = { start: a, end: +z.toFixed(3), s, L };
+    }
+    if (best) break;
+  }
+  if (!best) return null;
+  return { ...pack(best, best.L), core: { start: coreWin.start, end: coreWin.end, score: coreWin.score } };
 }
 
 /**
@@ -139,15 +256,17 @@ export function nestedHookWindow(frames, seconds, { duration = frames.rms.length
  * the stems are aligned to the master) — faded, mastered to −14 LUFS / −1 dBTP and measured.
  * @returns {{ file, start, end, seconds, window, source, fromInstrumental, measured, judged }}
  */
-export async function songHookBed({ song, instrumental = null, useInstrumental = false, seconds, outFile, workDir, fadeIn = HOOK.fadeIn, fadeOut = HOOK.fadeOut, target = 'web', core = HOOK.core }) {
+export async function songHookBed({ song, instrumental = null, useInstrumental = false, seconds, outFile, workDir, fadeIn = HOOK.fadeIn, fadeOut = HOOK.fadeOut, target = 'web', core = HOOK.core, segments = null }) {
   if (!song || !existsSync(song)) throw new Error('the song file is not on disk');
   const x = await decodeMono(song), duration = x.length / HOOK.rate;
   if (duration < seconds + 0.5) throw new Error(`the song is ${duration.toFixed(1)} s long: too short for a ${seconds} s hook`);
-  const w = nestedHookWindow(hookFrames(x), seconds, { duration, core });
+  const w = nestedHookWindow(hookFrames(x), seconds, { duration, core, segments });
+  // a line the window cuts at its end is faded out from the end of the last whole line (≤ 3 s), not chopped
+  const fadeLen = w.fadeOutFrom != null ? Math.min(3, Math.max(fadeOut, seconds - w.fadeOutFrom)) : fadeOut;
   const src = useInstrumental && instrumental && existsSync(instrumental) ? instrumental : song;
   mkdirSync(workDir, { recursive: true });
   const scratch = join(workDir, `hook-limited-${randomUUID().slice(0, 6)}.wav`);
-  const pre = `atrim=start=${w.start.toFixed(3)}:duration=${seconds},asetpts=PTS-STARTPTS,aformat=channel_layouts=stereo,afade=t=in:st=0:d=${fadeIn},afade=t=out:st=${(seconds - fadeOut).toFixed(3)}:d=${fadeOut},apad=whole_dur=${seconds},atrim=duration=${seconds}`;
+  const pre = `atrim=start=${w.start.toFixed(3)}:duration=${seconds},asetpts=PTS-STARTPTS,aformat=channel_layouts=stereo,afade=t=in:st=0:d=${fadeIn},afade=t=out:st=${(seconds - fadeLen).toFixed(3)}:d=${fadeLen.toFixed(3)},apad=whole_dur=${seconds},atrim=duration=${seconds}`;
   const t = loudnessTarget(target);
   try {
     const m = await masterAudio({ input: src, output: outFile, scratch, preFilter: pre, target: { ...t, TP: t.TP - 0.2 } });

@@ -15,9 +15,9 @@ import { copyFileSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node
 import { join, basename, extname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createCanvas } from '@napi-rs/canvas';
-import { analyseFile, masterSong } from './music.js';
+import { analyseFile, masterSong, getSong } from './music.js';
 import { makeCutdowns, CUTDOWN_LENGTHS } from './cutdown.js';
-import { renderLyricVideo, lyricSections } from './lyric-video.js';
+import { renderLyricVideo, lyricSections, SYNC_MIN } from './lyric-video.js';
 import { buildClearance, verifyClearance } from './clearance.js';
 import { measureFileLoudness } from './loudness.js';
 import { probeMedia } from './conform.js';
@@ -66,7 +66,11 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
   mkdirSync(outDir, { recursive: true });
   const work = join(outDir, `.release-${randomUUID().slice(0, 8)}`); mkdirSync(work, { recursive: true });
   const T = {}, time = async (k, f) => { const t = Date.now(); try { return await f(); } finally { T[k] = +((Date.now() - t) / 1000).toFixed(1); } };
-  const step = s => onProgress?.(s), problems = [], files = [];
+  const step = s => onProgress?.(s), problems = [], files = [], checks = [];
+  // what Whisper heard sung (R8 audit 2026-12-08, Vanta gap 3: the release never received it, so the lyric video's sync
+  // was never checked): the caller's, else the music job's own (check.heard.transcript)
+  let segments = Array.isArray(song.segments) && song.segments.length ? song.segments : null;
+  if (!segments && song.id) { try { const t = getSong(song.id)?.check?.heard?.transcript; if (Array.isArray(t) && t.length) segments = t; } catch (e) { /* no such job: no transcript */ } }
   try {
     // the lossless file the song was generated as, kept in the package as it came from the model
     let lossless = null;
@@ -87,6 +91,12 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
     files.push({ name: master.files.wav, kind: 'audio', role: 'master (24-bit WAV)', seconds: +(await probeMedia(masterWav)).seconds.toFixed(3), measured: brief(master.measured.wav) },
       { name: master.files.mp3, kind: 'audio', role: 'master (MP3 320k)', measured: brief(master.measured.mp3) }, { name: master.files.aac, kind: 'audio', role: 'master (AAC 320k)', measured: brief(master.measured.aac) });
     if (lossless) files.push({ name: lossless, kind: 'audio', role: 'as generated (lossless, unmastered)' });
+    // the transcript travels with the package (packs put their hook on its chorus; the clearance signs it)
+    if (segments && !song.instrumental) {
+      const name = `${base}-transcript.json`;
+      writeFileSync(join(outDir, name), JSON.stringify({ song: song.id || null, title: song.title || null, heardBy: 'Whisper on the worker (music job check.heard)', segments: segments.map(x => ({ start: +x.start, end: +x.end, text: String(x.text ?? '') })) }, null, 1));
+      files.push({ name, kind: 'data', role: 'transcript (what Whisper heard sung)' });
+    }
     // stems (asked for: `stems: true`, or { cfg } to name the Demucs install): vocals, drums, bass, other and the
     // instrumental, split from the master by Demucs on the CPU, null-tested against it and measured (stems.js)
     let stemsOut = null; const notesExtra = [];
@@ -124,8 +134,13 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
     let lyric = null;
     if (lyricVideo && !song.instrumental && lyricSections(song.lyrics).length) {
       step('lyric video');
-      lyric = await time('lyric', () => renderLyricVideo({ audio: join(outDir, master.files.aac), lyrics: song.lyrics, outDir, base: `${base}-lyric`, segments: song.segments || null, title: song.title || '' }));
-      if (!lyric.ok) problems.push(`lyric video: ${lyric.sync?.detail || 'not in sync'}`);
+      lyric = await time('lyric', () => renderLyricVideo({ audio: join(outDir, master.files.aac), lyrics: song.lyrics, outDir, base: `${base}-lyric`, segments, title: song.title || '' }));
+      // the sync proof as a package check: word onsets against caption times (lyric-video.js onsetSync, ≥ SYNC_MIN); without
+      // a transcript the check says so and fails soft (nothing to measure against), with one it is hard
+      const o = lyric.onset || { score: null };
+      checks.push({ name: 'lyric sync', ok: o.score != null && o.score >= SYNC_MIN, hard: o.score != null, score: o.score, threshold: SYNC_MIN, medianOffsetS: o.medianOffsetS ?? null, shownHeard: lyric.sync?.score ?? null, detail: o.detail || 'not measured' });
+      if (o.score != null && o.score < SYNC_MIN) problems.push(`lyric sync: ${o.detail}`);
+      if (lyric.sync?.ok === false) problems.push(`lyric video: ${lyric.sync.detail}`);
       for (const [shape, f] of Object.entries(lyric.files)) files.push({ name: f.file, kind: 'video', role: `lyric video ${shape}`, shape, seconds: f.seconds, measured: brief(await measureFileLoudness(join(outDir, f.file))) });
     }
     // clearance over every file, verified straight away
@@ -141,7 +156,7 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
       ...(lyric ? [lyric.note] : []),
       ...(stemsOut ? [`Stems split by Demucs ${stemsOut.separation.model} (${stemsOut.separation.shifts} shift${stemsOut.separation.shifts === 1 ? '' : 's'}, overlap ${stemsOut.separation.overlap}) on the ${stemsOut.separation.device} in ${stemsOut.separation.seconds} s. Demucs's own four stems sum back to the master with ${stemsOut.separation.rawResidualDb} dB of residual (gate ${stemsOut.separation.rawLimitDb} dB: ${stemsOut.separation.rawOk ? 'passed — the stems are delivered as Demucs made them' : "missed — the 'other' stem is the labelled fallback other = mix − vocals − drums − bass, which also carries what the separation missed"}). The files as written sum back with ${stemsOut.null.residualDb} dB.`, ...notesExtra] : []),
       ...clearance.notProven.map(n => `Not proven: ${n}.`)];
-    return { ok: problems.length === 0, problems, files, notes, lossless, master: { files: master.files, measured: master.measured, method: master.method }, analysis: { seconds: a.seconds, musicSeconds: a.musicSeconds, tempo: a.tempo },
+    return { ok: problems.length === 0, problems, checks, transcript: segments ? { segments: segments.length } : null, files, notes, lossless, master: { files: master.files, measured: master.measured, method: master.method }, analysis: { seconds: a.seconds, musicSeconds: a.musicSeconds, tempo: a.tempo },
       cuts: cuts.cuts.map(c => ({ seconds: c.seconds, ok: c.ok, files: c.files, grid: c.grid })),
       ...(stems ? { stems: stemsOut ? { ok: stemsOut.ok, files: stemsOut.files.map(f => f.name), null: stemsOut.null, separation: stemsOut.separation, instrumental: stemsOut.instrumental } : { ok: false } } : {}), lyric: lyric && { ok: lyric.ok, timing: lyric.timing, anchored: lyric.anchored, written: lyric.written, sync: lyric.sync, files: lyric.files },
       clearance: { file: clearanceName, files: clearance.files.length }, verify, timings: T };
@@ -150,7 +165,7 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
 
 /** A release's package manifest (creation-package.js) from makeSongRelease's result. Pure. */
 export function releaseManifest(r, { title = null, job = null, song = null } = {}) {
-  return { kind: 'release', title, job, song, ok: r.ok, problems: r.problems, notes: r.notes, files: r.files, captions: {},
+  return { kind: 'release', title, job, song, ok: r.ok, problems: r.problems, notes: r.notes, files: r.files, captions: {}, ...(r.checks?.length ? { checks: r.checks } : {}),
     // the review screen shows Demucs's own residual and whether 'other' is the fallback (R7, Vanta gap 2)
     ...(r.stems?.separation ? { stems: { separation: r.stems.separation, null: r.stems.null } } : {}), ...(r.refused ? { refused: true } : {}) };
 }

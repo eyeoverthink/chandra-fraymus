@@ -31,6 +31,7 @@ import { db } from '../db.js';
 import { DATA_DIR, mayRecoverAtBoot } from '../config.js';
 import { classifyUrl } from '../fraymus-os/registry.js';
 import { recordCard, WORKER_KINDS } from '../intelligence/card-ledger.js';
+import { OWNER, ensureOwnerColumn, closeOrphans } from './job-owner.js';
 
 const TOKEN_FILE = process.env.CHANDRA_WORKER_TOKEN_FILE || join(DATA_DIR, 'worker-token.txt');
 const now = () => Date.now();
@@ -90,7 +91,9 @@ try {
     );
     CREATE INDEX IF NOT EXISTS idx_worker_jobs_created ON worker_jobs(created_at);
   `);
-  const closed = !mayRecoverAtBoot() ? 0 : db.prepare(`UPDATE worker_jobs SET state = 'error', error = 'interrupted by restart', completed_at = ? WHERE state = 'running'`).run(now()).changes;
+  ensureOwnerColumn(db, 'worker_jobs');
+  // only jobs whose hub process is gone (R8: a second process on the same data folder closed a live job; job-owner.js)
+  const closed = !mayRecoverAtBoot() ? 0 : closeOrphans(db, 'worker_jobs', { set: `state = 'error', error = 'interrupted by restart', completed_at = ?`, args: [now()] });
   if (closed) console.log(`[workers] closed ${closed} remote job(s) left open by a previous process`);
 } catch (e) { console.error('[workers] table setup failed:', e.message); }
 
@@ -160,38 +163,96 @@ export async function pickWorker(kind) {
  * @param files   { name: Buffer } inputs
  * @returns {{ receipt, outputs: [{ name, path, bytes, sha256 }], seconds }}
  * Throws on any failure; the worker_jobs row keeps the reason.
+ *
+ * Contact (R8 audit 2026-12-08, Halo gap 1): the hub used to give up after 8 missed polls 2 s apart, gave back the card
+ * and drew the flat shot while the worker went on to finish the clip (it existed, its hash matched). Now a running job
+ * is polled with exponential backoff (POLL) up to its deadline; a failed poll — no answer, a timeout, a 5xx/429 — is
+ * transient, and the next good answer re-attaches by the job id (the worker keeps the job under it). The hub gives up
+ * only on a DEFINITIVE answer (the job ended in error, the worker no longer knows the id, the token is refused) or at
+ * the deadline; giving up while the job may still run cancels it on the worker and waits (≤ cancelWaitMs) until the
+ * worker no longer reports it running, so the caller never gives back its card lease under a job still painting.
+ * `sleep` and `clock` are injectable for tests; `poll` overrides POLL's fields.
  */
-export async function runOnWorker(worker, { id, kind, spec, files = {}, purpose = '' }, { outDir, onProgress, timeoutMs = 3_600_000 } = {}) {
+export async function runOnWorker(worker, { id, kind, spec, files = {}, purpose = '' }, { outDir, onProgress, timeoutMs = 3_600_000, sleep, clock, poll } = {}) {
   runningOn.set(worker.name, (runningOn.get(worker.name) || 0) + 1);
-  try { return await runOnWorkerInner(worker, { id, kind, spec, files, purpose }, { outDir, onProgress, timeoutMs }); }
+  try { return await runOnWorkerInner(worker, { id, kind, spec, files, purpose }, { outDir, onProgress, timeoutMs, sleep, clock, poll }); }
   finally { runningOn.set(worker.name, Math.max(0, (runningOn.get(worker.name) || 1) - 1)); }
 }
-async function runOnWorkerInner(worker, { id, kind, spec, files = {}, purpose = '' }, { outDir, onProgress, timeoutMs = 3_600_000 } = {}) {
+
+/** How a running job is polled: first gap, growth per missed poll, longest gap, per-request timeout, wait after a cancel. */
+export const POLL = Object.freeze({ firstMs: 2000, factor: 1.5, maxMs: 30_000, requestMs: 15_000, cancelWaitMs: 5 * 60_000, sendTries: 3 });
+/** HTTP answers to a poll that say "not now" rather than "no": retried like a lost connection. */
+export const TRANSIENT_HTTP = Object.freeze([408, 425, 429, 500, 502, 503, 504]);
+const realSleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function runOnWorkerInner(worker, { id, kind, spec, files = {}, purpose = '' }, { outDir, onProgress, timeoutMs = 3_600_000, sleep = realSleep, clock = now, poll = {} } = {}) {
+  const P = { ...POLL, ...(poll || {}) };
   const nonce = randomBytes(16).toString('hex');
   const digest = jobDigest(kind, spec, files);
   const t0 = now();
-  db.prepare(`INSERT OR REPLACE INTO worker_jobs (id, worker, kind, state, digest, purpose, created_at) VALUES (?, ?, ?, 'running', ?, ?, ?)`).run(id, worker.name, kind, digest, clip(purpose, 200), t0);
-  const fail = msg => { db.prepare(`UPDATE worker_jobs SET state = 'error', error = ?, seconds = ?, completed_at = ? WHERE id = ?`).run(clip(msg, 500), +((now() - t0) / 1000).toFixed(1), now(), id); return new Error(`worker ${worker.name}: ${msg}`); };
+  db.prepare(`INSERT OR REPLACE INTO worker_jobs (id, worker, kind, state, digest, purpose, created_at, owner) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)`).run(id, worker.name, kind, digest, clip(purpose, 200), t0, OWNER);
+  const fail = e => { db.prepare(`UPDATE worker_jobs SET state = 'error', error = ?, seconds = ?, completed_at = ? WHERE id = ?`).run(clip(e.message, 500), +((now() - t0) / 1000).toFixed(1), now(), id); return Object.assign(new Error(`worker ${worker.name}: ${e.message}`), { workerState: e.workerState ?? null, contact: e.contact ?? null }); };
+  const deadline = clock() + timeoutMs;
+  const contact = { missedPolls: 0, reattached: 0, longestGapS: 0, lastError: null };
+  // give up on a job that may still be running there: cancel it, then wait until the worker stops reporting it running
+  const giveUp = async msg => {
+    let state = 'running';
+    try {
+      const c = await call(worker, `/jobs/${id}/cancel`, { method: 'POST', body: {}, timeoutMs: P.requestMs });
+      if (c.status === 404) state = 'gone'; else if (c.status === 409 && c.json?.state) state = c.json.state;
+    } catch (e) { /* unreachable: keep looking below */ }
+    const until = clock() + P.cancelWaitMs;
+    while (state === 'running' && clock() < until) {
+      await sleep(P.firstMs);
+      try { const r = await call(worker, `/jobs/${id}`, { timeoutMs: P.requestMs }); if (r.ok) state = r.json.state; else if (r.status === 404) state = 'gone'; } catch (e) { /* still unknown */ }
+    }
+    return Object.assign(new Error(`${msg}; cancelled on the worker (${state === 'running' ? `it still reported the job running ${Math.round(P.cancelWaitMs / 1000)} s later` : state === 'gone' ? 'it no longer has the job' : `the job is ${state} now`})`), { workerState: state, contact });
+  };
   try {
-    const sent = await call(worker, '/jobs', { method: 'POST', timeoutMs: 120_000, body: { id, nonce, kind, spec, files: Object.fromEntries(Object.entries(files).map(([k, v]) => [k, v.toString('base64')])) } });
+    // the same id + content is the same job on the worker, so a send whose answer was lost is safely sent again
+    const body = { id, nonce, kind, spec, files: Object.fromEntries(Object.entries(files).map(([k, v]) => [k, v.toString('base64')])) };
+    let sent;
+    for (let n = 1; ; n++) {
+      try { sent = await call(worker, '/jobs', { method: 'POST', timeoutMs: 120_000, body }); break; }
+      catch (e) { if (n >= P.sendTries || clock() + P.firstMs * n >= deadline) throw e; await sleep(P.firstMs * n); }
+    }
     if (!sent.ok) throw new Error(sent.json.error || `HTTP ${sent.status}`);
     if (sent.json.digest !== digest) throw new Error('the worker computed a different content digest: hub and worker disagree about what was asked');
-    const deadline = now() + timeoutMs;
-    let job = sent.json, misses = 0;
+    let job = sent.json, delay = P.firstMs, gapFrom = null;
     while (job.state === 'running') {
-      if (now() > deadline) throw new Error(`no result after ${Math.round(timeoutMs / 60000)} min`);
-      await new Promise(r => setTimeout(r, 2000));
-      try { const r = await call(worker, `/jobs/${id}`); if (!r.ok) throw new Error(r.json.error || `HTTP ${r.status}`); job = r.json; misses = 0; onProgress?.(job.stage, job.progress); }
-      catch (e) { if (++misses >= 8) throw new Error(`lost contact while it worked: ${clip(e.message, 100)}`); }
+      if (clock() >= deadline) throw await giveUp(`no result after ${Math.round(timeoutMs / 60000)} min${contact.missedPolls ? ` (${contact.missedPolls} polls missed, last: ${contact.lastError})` : ''}`);
+      await sleep(Math.max(0, Math.min(delay, deadline - clock())));
+      let r = null, err = null;
+      try { r = await call(worker, `/jobs/${id}`, { timeoutMs: P.requestMs }); } catch (e) { err = e; }
+      if (r?.ok) {
+        if (gapFrom != null) { contact.reattached++; contact.longestGapS = Math.max(contact.longestGapS, +((clock() - gapFrom) / 1000).toFixed(1)); gapFrom = null; console.log(`[workers] re-attached to ${id} on ${worker.name}`); }
+        job = r.json; delay = P.firstMs; onProgress?.(job.stage, job.progress);
+        continue;
+      }
+      // a definitive answer: the worker does not have this job (404), or refuses us (401/403/…)
+      if (r && !TRANSIENT_HTTP.includes(r.status)) throw (r.status === 404 ? Object.assign(new Error(`the worker no longer has the job (${clip(r.json?.error || 'HTTP 404', 100)})`), { workerState: 'gone', contact }) : await giveUp(`${clip(r.json?.error || `HTTP ${r.status}`, 100)} while it worked`));
+      // transient: no answer, a timeout, a busy proxy — keep polling, further apart, until the deadline
+      if (gapFrom == null) gapFrom = clock();
+      contact.missedPolls++; contact.lastError = clip(err ? (err.cause?.code || (err.name === 'TimeoutError' ? 'timeout' : err.message)) : `HTTP ${r.status}`, 100);
+      if (contact.missedPolls === 1 || contact.missedPolls % 5 === 0) console.log(`[workers] ${id} on ${worker.name}: ${contact.missedPolls} poll(s) missed (${contact.lastError}); still waiting, next in ${Math.round(Math.min(P.maxMs, delay * P.factor) / 1000)} s`);
+      delay = Math.min(P.maxMs, Math.round(delay * P.factor));
     }
-    if (job.state !== 'done') throw new Error(job.error || 'the job failed');
+    if (job.state !== 'done') throw Object.assign(new Error(job.error || 'the job failed'), { workerState: job.state, contact });
     const receipt = job.receipt;
     if (!receipt || receipt.nonce !== nonce || receipt.digest !== digest || receipt.id !== id) throw new Error('the receipt does not match this request');
     mkdirSync(outDir, { recursive: true });
     const outputs = [];
+    // the worker keeps a finished job's files until the hub acks: a transfer that drops is fetched again
+    const fetchFile = async name => {
+      let gap = P.firstMs;
+      for (let n = 1; ; n++) {
+        try { return await call(worker, `/jobs/${id}/files/${name}`, { raw: true, timeoutMs: 300_000 }); }
+        catch (e) { if (/^HTTP 4/.test(e.message) || n >= 6) throw e; await sleep(gap); gap = Math.min(P.maxMs, gap * P.factor); }
+      }
+    };
     for (const f of job.files || []) {
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(f.name)) throw new Error('the worker returned an unsafe file name');
-      const buf = await call(worker, `/jobs/${id}/files/${f.name}`, { raw: true, timeoutMs: 300_000 });
+      const buf = await fetchFile(f.name);
       if (sha256(buf) !== f.sha256 || receipt.outputs?.[f.name] !== f.sha256) throw new Error(`${f.name} does not match the hash in the receipt`);
       const path = join(outDir, basename(f.name));
       writeFileSync(path, buf);
@@ -203,12 +264,12 @@ async function runOnWorkerInner(worker, { id, kind, spec, files = {}, purpose = 
     // the ledger takes the worker's own time from its signed receipt (the hub's round trip includes transfers)
     const [lkind, card] = WORKER_KINDS[kind] || [kind, 'gpu'];
     recordCard({ machine: worker.name, card, kind: lkind, seconds: receipt.seconds ?? seconds, job: id, label: purpose, detail: { worker: receipt.worker } });
-    return { receipt, outputs, seconds };
+    return { receipt, outputs, seconds, contact };
   } catch (e) {
     // a failed job is charged the hub's elapsed time: the card may have worked on it until it failed
     const [lkind, card] = WORKER_KINDS[kind] || [kind, 'gpu'];
     recordCard({ machine: worker.name, card, kind: lkind, seconds: (now() - t0) / 1000, job: id, label: purpose, ok: false, detail: { error: clip(e.message, 160) } });
-    throw fail(e.message);
+    throw fail(e);
   }
 }
 
