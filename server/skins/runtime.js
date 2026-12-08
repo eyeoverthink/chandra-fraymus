@@ -1,6 +1,6 @@
 // Skin runtime: runs a validated skin's beats in order. Gates run rule-first (in listed order), then model gates; a model
 // gate never runs after a rule failure and never overrides one. A failed judge forks a new take from the named beat with
-// the failure reasons injected, up to maxTakes total takes, then the item stays a draft.
+// the failure reasons injected, up to maxTakes re-takes (1 + maxTakes takes in all), then the item stays a draft.
 import { validateSkin } from './schema.js';
 import { capabilityNames, getCapability } from './capabilities.js';
 import { mintKeyframe } from './keyframes.js';
@@ -88,7 +88,7 @@ async function runGates(beat, ctxBase) {
 
 /**
  * Run a skin. Beats run in order; a first beat that returns an array fans out into one item per element (the rest of the
- * beats then run once per item, sequentially). Fork takes count total takes: take 1 is the first try.
+ * beats then run once per item, sequentially). maxTakes counts re-takes: take 1 is the first try, so up to 1 + maxTakes takes.
  */
 export async function runSkin(skin, inputs = {}, { onKeyframe, now } = {}) {
   const v = validateSkin(skin, { capabilities: capabilityNames() });
@@ -103,8 +103,11 @@ export async function runSkin(skin, inputs = {}, { onKeyframe, now } = {}) {
 
   async function runItem(item, startIdx, minFork) {
     let i = startIdx, prev = item.output, score = typeof prev?.score === 'number' ? prev.score : undefined, verdicts = [], reasons = [];
+    const snap = new Map(); // prev and score as they were when each beat was reached, restored on a fork
+    for (let j = 0; j < startIdx; j++) snap.set(j, { prev: undefined, score: undefined }); // beats run before the item loop
     while (i < beats.length) {
       const beat = beats[i];
+      snap.set(i, { prev, score });
       if (beat.when !== undefined) {
         const env = { score, inputs, all_gates_passed: verdicts.length > 0 && verdicts.every(x => x.pass), category_blocked: verdicts.some(x => x.blocked || (x.use === 'judge.blockedCategories' && !x.pass)) };
         if (!evalWhen(beat.when, env)) {
@@ -126,9 +129,10 @@ export async function runSkin(skin, inputs = {}, { onKeyframe, now } = {}) {
         } else {
           reasons = verdicts.filter(x => !x.pass && !x.skipped).flatMap(x => x.reasons);
           const f = beat.onFail, max = f?.maxTakes ?? 2;
-          if (f?.action === 'fork_take' && item.take < max) {
+          if (f?.action === 'fork_take' && item.take <= max) {
             item.take++;
             i = Math.max(beats.findIndex(b => b.id === f.from), minFork);
+            ({ prev, score } = snap.get(i));
             verdicts = []; continue;
           }
           item.status = 'draft'; item.reasons = reasons; return;

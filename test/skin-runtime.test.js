@@ -37,9 +37,10 @@ test('a failing rule gate skips the model gate, forks from the named beat with r
   ]);
   const r = await runSkin(skin, {});
   assert.equal(r.status, 'draft');
-  assert.equal(r.takes, 2);
+  assert.equal(r.takes, 3, 'maxTakes 2 means 2 re-takes');
   assert.equal(calls.model, 0, 'model gate never runs after a failed rule gate');
-  assert.deepEqual(calls.make.map(c => c.take), [1, 2]);
+  assert.deepEqual(calls.make.map(c => c.take), [1, 2, 3]);
+  assert.deepEqual(calls.make[2].reasons, ['not corroborated']);
   assert.deepEqual(calls.make[1].reasons, ['not corroborated']);
   assert.deepEqual(r.items[0].reasons, ['not corroborated']);
   assert.equal(r.keyframes.length, 0);
@@ -114,4 +115,21 @@ test('the when evaluator is a whitelist parser, not eval', () => {
   assert.throws(() => evalWhen('constructor.constructor("return 1")()', env));
   assert.throws(() => evalWhen('inputs.__proto__', env));
   assert.throws(() => evalWhen('unknownVar > 1', env));
+});
+
+test('a fork restores prev and score: a stale score from take 1 cannot satisfy a later when', async () => {
+  let post = 0; const prevs = [];
+  registerCapability('t.scored', async ctx => { prevs.push(ctx.prev); return ctx.take === 1 ? { score: 95 } : { noScore: true }; });
+  registerCapability('t.flaky', async ctx => ({ pass: ctx.take === 2, reasons: ['retry'] }));
+  registerCapability('publish.post', async () => { post++; return { posted: true }; });
+  const skin = mk([
+    { id: 'make', step: { use: 't.scored' } },
+    { id: 'judge', gates: [{ id: 'r', kind: 'rule', use: 't.flaky' }], onFail: { action: 'fork_take', from: 'make', maxTakes: 2 } },
+    { id: 'post', when: 'score >= inputs.threshold && all_gates_passed', else: 'draft', step: { use: 'publish.post' } },
+  ]);
+  const r = await runSkin(skin, { threshold: 80 });
+  assert.equal(post, 0, 'take 2 returned no score, so nothing posts');
+  assert.equal(r.status, 'draft');
+  assert.equal(r.takes, 2);
+  assert.deepEqual(prevs, [undefined, undefined], 'prev at the fork beat is restored');
 });
