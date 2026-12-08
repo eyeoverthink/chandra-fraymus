@@ -116,3 +116,10 @@ test('thousands commas are normalised and bare digits are not double-reported', 
   const r = judgeNovelty({ hook: 'Revenue hit 300% growth' }, { sourceTexts: ['Revenue'] });
   assert.equal(r.reasons.length, 1); assert.ok(r.reasons[0].includes('300%'));
 });
+
+test('dedupe only drops a bare number equal to the numeric part of a unit term', () => {
+  const a = judgeNovelty({ hook: '300% growth and 30 new hires' }, { sourceTexts: ['Something happened'] });
+  assert.deepEqual(a.reasons.map(r => r.match(/"(.*)"/)[1]).sort(), ['30', '300%']);
+  const b = judgeNovelty({ hook: '3 and 30% up' }, { sourceTexts: ['Something happened'] });
+  assert.deepEqual(b.reasons.map(r => r.match(/"(.*)"/)[1]).sort(), ['3', '30%']);
+});

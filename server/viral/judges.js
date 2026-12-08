@@ -58,7 +58,8 @@ function factualTerms(text, names = new Set()) {
 }
 
 /** Fails on factual terms (numbers, units, names) in the pack that no source text contains. With empty `sourceTexts`
- *  every factual term counts as invented; that is intended. Then scores wording novelty against existing posts. */
+ *  every factual term counts as invented; that is intended.
+ *  Known limitation: a name made only of words found in the source (e.g. "Apple Chip" from "Apple launches new chip") is accepted. Then scores wording novelty against existing posts. */
 export function judgeNovelty(pack, { recentPosts = [], topExisting = [], sourceTexts = [], min = MIN_NOVELTY } = {}) {
   const text = packText(pack);
   const sourceTerms = new Set(), sourceWords = new Set();
@@ -67,7 +68,7 @@ export function judgeNovelty(pack, { recentPosts = [], topExisting = [], sourceT
   const names = new Set();
   const terms = [...factualTerms(text, names)].filter(([k, raw]) => !sourceTerms.has(k) && !(names.has(k) && [...wordsOf(raw)].every(w => sourceWords.has(w))));
   const keys = terms.map(([k]) => k);
-  const invented = terms.filter(([k]) => !(/^\d+(?:\.\d+)?$/.test(k) && keys.some(o => o !== k && o.startsWith(k)))).map(([, raw]) => raw);
+  const invented = terms.filter(([k]) => !(/^\d+(?:\.\d+)?$/.test(k) && keys.some(o => o !== k && (o.match(/^(\d+(?:\.\d+)?)\D/) || [])[1] === k))).map(([, raw]) => raw);
   if (invented.length) return { pass: false, score: 0, reasons: invented.map(t => `novelty: factual term "${t}" is not in any source`) };
   const pos = [...recentPosts, ...topExisting].map(p => ({ task: typeof p === 'string' ? p : packText(p) })).filter(p => p.task);
   if (!pos.length) return { pass: true, score: 1, reasons: [] };
