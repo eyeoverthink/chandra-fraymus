@@ -183,6 +183,18 @@ export async function musicBed({ music, seconds, bpm = null, seed = 5, workDir, 
     let src = music, vocals = !!song?.vocals, treatment = null;
     if (song?.instrumental && existsSync(song.instrumental)) { src = song.instrumental; vocals = false; treatment = `the song's instrumental (${basename(song.instrumental)}) is under the voice`; }
     const given = Number(song?.bpm) > 0 ? Number(song.bpm) : Number(bpm) > 0 ? Number(bpm) : null;
+    // an excerpt already cut to the spot's length (song-hook.js: the hook window, faded and mastered) is laid under as it is
+    if (song?.excerpt) {
+      let file = music;
+      if (vocals) {
+        file = join(workDir, 'bed-sung-eq.wav');
+        await ff(['-i', music, '-af', SUNG_BED_EQ, '-c:a', 'pcm_f32le', '-ar', '48000', file]);
+        treatment = 'the song is sung and no instrumental of it is on disk: the bed is cut 9 dB at 1–4 kHz (where the voice sits), ducked harder (20:1) and set 4 LU lower';
+      }
+      const b = given || 120;
+      return { file, kind: 'song', source: basename(src), bpm: b, tempoFrom: given ? (Number(song?.bpm) > 0 ? "the song's record" : 'given') : 'assumed (120)', bar: 240 / b, firstDownbeat: 0, edit: { excerpt: true, ...(song.window ? { window: song.window } : {}) },
+        vocals, treatment: treatment || (song.instrumental ? `the instrumental of the song's hook is under the voice` : null), duck: vocals ? 'hard' : true, extraUnderLU: vocals ? SUNG_BED_EXTRA_LU : 0 };
+    }
     const cut = await makeCutdown(src, workDir, { seconds, bpm: given, sfx: false, base: 'bed' });
     if (!cut.ok) throw new Error(`the song could not be cut to ${seconds} s: ${cut.problems.join('; ')}`);
     let file = join(workDir, cut.files.wav);
