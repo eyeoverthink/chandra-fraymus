@@ -15,7 +15,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as dns } from 'node:dns';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
@@ -279,6 +279,7 @@ ${sections.map((s, i) => `<section><div class="in"><div class="num">${String(i +
 /**
  * Stage agent HTML under data/site-drafts/<slug>/ — never under data/sites/.
  * Live /sites is reserved for CMS publish → invent-fact clearance → approved deploy + signed receipt.
+ * Writes into a scratch folder and renames into place so a failed update never leaves a mixed draft.
  */
 export function writeSite(slug, files) {
   const name = slugify(slug);
@@ -287,27 +288,37 @@ export function writeSite(slug, files) {
     return { error: `refused: /sites/${name}/ is the live publish tree (CMS invent-fact + signed receipt). Use Site CMS publish/approve, or pick another slug for an ungated draft under /site-drafts/.` };
   }
   const dir = join(DRAFTS_DIR, name);
+  const scratch = join(DRAFTS_DIR, `.tmp-${name}-${process.pid}-${Date.now()}`);
+  mkdirSync(scratch, { recursive: true });
   let bytes = 0;
-  for (const f of files) {
-    const relPath = String(f.path || 'index.html').replace(/\\/g, '/').replace(/^\/+/, '');
-    if (relPath.includes('..') || !/^[\w./-]{1,120}$/.test(relPath) || !/\.(html|css|js|json|txt|svg|md)$/i.test(relPath)) throw new Error(`refused file path: ${clip(relPath, 60)} (html, css, js, json, txt, svg, md only)`);
-    if (relPath === 'site.json') continue; // stamped below — agents cannot claim a receipted publish
-    const full = join(dir, relPath);
-    mkdirSync(dirname(full), { recursive: true });
-    writeFileSync(full, String(f.content ?? ''));
-    bytes += Buffer.byteLength(String(f.content ?? ''));
+  try {
+    for (const f of files) {
+      const relPath = String(f.path || 'index.html').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (relPath.includes('..') || !/^[\w./-]{1,120}$/.test(relPath) || !/\.(html|css|js|json|txt|svg|md)$/i.test(relPath)) throw new Error(`refused file path: ${clip(relPath, 60)} (html, css, js, json, txt, svg, md only)`);
+      if (relPath === 'site.json') continue; // stamped below — agents cannot claim a receipted publish
+      const full = join(scratch, relPath);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, String(f.content ?? ''));
+      bytes += Buffer.byteLength(String(f.content ?? ''));
+    }
+    const meta = {
+      ungated: true, published: false, source: 'hermes', slug: name, at: new Date().toISOString(),
+      note: 'Ungated Hermes draft. Not invent-fact cleared and not receipted. Live hosting requires Site CMS → publish → admin approve.',
+    };
+    writeFileSync(join(scratch, 'site.json'), JSON.stringify(meta, null, 2));
+    bytes += Buffer.byteLength(JSON.stringify(meta));
+    rmSync(dir, { recursive: true, force: true });
+    renameSync(scratch, dir);
+    return {
+      slug: name, dir, files: files.length + 1, bytes,
+      ungated: true, published: false,
+      url: `http://127.0.0.1:${SERVER_PORT}/site-drafts/${name}/`,
+      note: 'Draft only under /site-drafts (ungated). Nothing was written to /sites. For a receipted business site use hermes.site_build → Site CMS publish → approve.',
+    };
+  } catch (e) {
+    rmSync(scratch, { recursive: true, force: true });
+    throw e;
   }
-  const meta = {
-    ungated: true, published: false, source: 'hermes', slug: name, at: new Date().toISOString(),
-    note: 'Ungated Hermes draft. Not invent-fact cleared and not receipted. Live hosting requires Site CMS → publish → admin approve.',
-  };
-  writeFileSync(join(dir, 'site.json'), JSON.stringify(meta, null, 2));
-  return {
-    slug: name, dir, files: files.length + 1, bytes: bytes + Buffer.byteLength(JSON.stringify(meta)),
-    ungated: true, published: false,
-    url: `http://127.0.0.1:${SERVER_PORT}/site-drafts/${name}/`,
-    note: 'Draft only under /site-drafts (ungated). Nothing was written to /sites. For a receipted business site use hermes.site_build → Site CMS publish → approve.',
-  };
 }
 
 export function morningBrief() {
@@ -422,14 +433,44 @@ export function createHermesTools() {
     { name: 'hermes.scrollpage', description: 'Build a scroll-driven landing page (full-height hero, sections that reveal as you scroll, progress bar, parallax glow, call-to-action) and stage it as an ungated draft under /site-drafts/<slug>/. Does not land on live /sites (CMS invent-fact + receipt required for that). One self-contained HTML file, no libraries, respects reduced-motion.',
       parameters: obj({ slug: S('site name'), title: S('headline'), tagline: S('one sentence under the headline'), sections: { type: 'array', maxItems: 12, items: { type: 'object', properties: { heading: { type: 'string' }, body: { type: 'string' } } }, description: 'sections: [{heading, body}]' }, cta_label: S('button text'), cta_href: S('button link'), accent: S('accent colour as hex, e.g. #22d3ee') }, ['slug', 'title', 'sections']),
       run: async a => { const sections = (Array.isArray(a.sections) ? a.sections : []).filter(s => s && s.heading).slice(0, 12); if (!sections.length) return { error: 'sections must be a non-empty array of {heading, body}' }; const html = scrollPageHtml({ title: clip(a.title, 120), tagline: clip(a.tagline, 240), sections: sections.map(s => ({ heading: clip(s.heading, 120), body: clip(s.body, 600) })), cta: { label: clip(a.cta_label, 40), href: clip(a.cta_href, 300) }, accent: a.accent }); return { ...writeSite(a.slug, [{ path: 'index.html', content: html }]), sections: sections.length }; } },
-    { name: 'hermes.site_build', description: 'Build a complete multi-page, multi-language static website from a typed site spec or brief, then wrap it into Site CMS (preview under /api/sites/cms/<slug>/preview/). Does NOT write live /sites — that requires invent-fact clearance and an approved, receipted deploy. With publish:true it asks CMS publish (refuses sample/untranslated facts; opens a pending deploy only when clear). With gate:true it runs axe + Lighthouse on the CMS preview. Starters: vertical/brand_name/brief as before.',
-      parameters: obj({ slug: S('site name'), spec: { type: 'object', description: 'site spec: { brand, locales, baseUrl, palette, contact, booking: { engineUrl }, pages: [{ id, title, description, sections: [{ type, ... }] }] }' }, spec_path: S('absolute path of a spec JSON file (images resolve relative to it); use this OR spec'), brand_name: S('starter site only: the brand name'), city: S('starter site only: the city'), tagline: S('starter site only: one sentence'), booking_url: S('starter site only: booking-engine URL the form sends dates to'), gate: { type: 'boolean', description: 'run the axe + Lighthouse gate on the CMS preview (slow: about 15 s per page)' }, publish: { type: 'boolean', description: 'ask Site CMS to publish (invent-fact gated); opens a pending deploy — does not auto-write /sites' }, use_model: { type: 'boolean', description: 'let the local model rewrite the copy strings (structure never changes)' }, vertical: { type: 'string', enum: ['hospitality', 'clinic', 'restaurant', 'professional', 'retail'], description: 'starter site only: which kind of business (default hospitality)' }, locales: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'starter site only: language codes, e.g. [\"en\", \"fr\", \"es\"]' }, request_url: S('clinic starter only: https URL the appointment request form posts to'), brief: { type: 'object', description: 'a whole brief for server/media/site-spec.js (overrides the starter fields)' }, strict_translations: { type: 'boolean', description: 'fail the build while any machine translation still needs review' } }, ['slug']),
+    { name: 'hermes.site_build', description: 'Build a complete multi-page, multi-language static website from a typed site spec or brief, then wrap it into Site CMS (preview under /api/sites/cms/<slug>/preview/). Does NOT write live /sites — that requires invent-fact clearance and an approved, receipted deploy. With publish:true it asks CMS publish (invent-fact gated, Lighthouse on by default; opens a pending deploy only when clear). Existing CMS slugs need replace:true to overwrite. With gate:true it also runs axe + Lighthouse on the CMS preview. Starters: vertical/brand_name/brief as before.',
+      parameters: obj({ slug: S('site name'), spec: { type: 'object', description: 'site spec: { brand, locales, baseUrl, palette, contact, booking: { engineUrl }, pages: [{ id, title, description, sections: [{ type, ... }] }] }' }, spec_path: S('absolute path of a spec JSON file (images resolve relative to it); use this OR spec'), brand_name: S('starter site only: the brand name'), city: S('starter site only: the city'), tagline: S('starter site only: one sentence'), booking_url: S('starter site only: booking-engine URL the form sends dates to'), gate: { type: 'boolean', description: 'also run axe + Lighthouse on the CMS preview (slow)' }, publish: { type: 'boolean', description: 'ask Site CMS to publish (invent-fact gated; Lighthouse on unless skip_lighthouse); opens a pending deploy — does not auto-write /sites' }, skip_lighthouse: { type: 'boolean', description: 'when publishing, skip only the Lighthouse half of the CMS gate (axe still runs)' }, replace: { type: 'boolean', description: 'overwrite an existing CMS site with this slug (refused without this)' }, use_model: { type: 'boolean', description: 'let the local model rewrite the copy strings (structure never changes)' }, vertical: { type: 'string', enum: ['hospitality', 'clinic', 'restaurant', 'professional', 'retail'], description: 'starter site only: which kind of business (default hospitality)' }, locales: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'starter site only: language codes, e.g. [\"en\", \"fr\", \"es\"]' }, request_url: S('clinic starter only: https URL the appointment request form posts to'), brief: { type: 'object', description: 'a whole brief for server/media/site-spec.js (overrides the starter fields)' }, strict_translations: { type: 'boolean', description: 'fail the build while any machine translation still needs review' } }, ['slug']),
       run: async (a, ctx = {}) => {
         const sb = await import('../media/site-builder.js');
         const cms = await import('../site-cms/index.js');
+        const { listDeploys } = await import('../deploy-site/index.js');
         const slug = slugify(a.slug); if (!slug) return { error: 'slug is required' };
         const by = `hermes:${ctx?.agent?.id || ctx?.agentId || 'agent'}`;
+        const strictTranslations = !!a.strict_translations;
         const wantsRebuild = !!(a.spec || a.spec_path || a.brief || a.vertical || a.brand_name);
+        const cmsExists = () => { try { cms.getSite(slug); return true; } catch { return false; } };
+        const publishOpts = () => ({ gate: { lighthouse: a.skip_lighthouse !== true }, requestedBy: by });
+        const pendingFor = () => listDeploys({ limit: 50, status: 'pending' }).find(d => d.meta?.cmsSite === slug);
+        const askPublish = async (base) => {
+          const existing = pendingFor();
+          if (existing) {
+            return {
+              ...base, publishable: true, problems: undefined, publishBlocked: 0,
+              deploy: { id: existing.id, status: existing.status, siteRoot: existing.siteRoot },
+              note: 'A pending deploy already exists for this site — approve that one (no duplicate request). Live /sites was not written.',
+            };
+          }
+          try {
+            const pub = await cms.publish(slug, publishOpts());
+            return {
+              ...base, publishable: true, problems: undefined, publishBlocked: 0,
+              deploy: { id: pub.deploy.id, status: pub.deploy.status, siteRoot: pub.deploy.siteRoot },
+              gate: pub.gate || base.gate,
+              note: 'CMS publish opened a pending deploy. Approve it for a signed receipt before /sites updates. Invent-fact gates were enforced.',
+            };
+          } catch (e) {
+            return {
+              ...base, error: clip(e.message, 1500), problems: e.problems || base.problems,
+              publishBlocked: (e.problems || base.problems || []).length,
+              note: 'Publish refused (invent-fact / gate). Live /sites was not written.',
+            };
+          }
+        };
         // publish:true alone reuses the CMS site already wrapped in — never regenerates starter invent-facts
         if (a.publish && !wantsRebuild) {
           try {
@@ -442,26 +483,23 @@ export function createHermesTools() {
               problems: blocked.length ? blocked : undefined,
               note: 'CMS preview refreshed. Live /sites was not written.',
             };
-            try {
-              const pub = await cms.publish(slug, { gate: { lighthouse: a.gate === true }, requestedBy: by });
-              return {
-                ...base, publishable: true, problems: undefined, publishBlocked: 0,
-                deploy: { id: pub.deploy.id, status: pub.deploy.status, siteRoot: pub.deploy.siteRoot },
-                gate: pub.gate || 'skipped lighthouse',
-                note: 'CMS publish opened a pending deploy. Approve it for a signed receipt before /sites updates.',
-              };
-            } catch (e) {
-              return { ...base, error: clip(e.message, 1500), problems: e.problems || blocked, publishBlocked: (e.problems || blocked).length, note: 'Publish refused (invent-fact / gate). Live /sites was not written.' };
-            }
+            return askPublish(base);
           } catch (e) { return { error: clip(e.message, 1500), problems: e.problems }; }
         }
-        let spec = a.spec, baseDir = REPO_ROOT, brief = null, alreadyInCms = false;
+        if (cmsExists() && !a.replace) {
+          return { error: `CMS site "${slug}" already exists. Pass replace:true to overwrite it (discards CMS edits), or publish:true alone to publish the current CMS site.` };
+        }
+        let spec = a.spec, baseDir = REPO_ROOT, brief = null, fromBrief = false;
         if (!spec && a.spec_path) { const file = underRoots(a.spec_path); const sj = readJsonFile(file, 'spec'); if (sj.error) return { error: sj.error }; spec = sj.value; baseDir = dirname(file); }
         if (!spec && (a.brief || a.vertical)) {
           const b = a.brief && typeof a.brief === 'object' ? a.brief : { vertical: a.vertical, brand: { name: clip(a.brand_name, 80), ...(a.tagline ? { tagline: clip(a.tagline, 200) } : {}) }, city: clip(a.city, 80), ...(Array.isArray(a.locales) && a.locales.length ? { locales: a.locales.slice(0, 8).map(x => clip(x, 12)) } : {}), ...(a.booking_url ? { bookingUrl: a.booking_url } : {}), ...(a.request_url ? { requestUrl: a.request_url } : {}), contact: { address: { city: clip(a.city, 80) } } };
+          // Resolve the brief to a spec first (validates / invent-fact marks) before mutating CMS.
           try {
-            const r = await cms.createSiteFromBrief(slug, b, { by, useModel: !!a.use_model });
-            brief = r.brief; spec = cms.assembleSpec(slug); baseDir = r.baseDir; alreadyInCms = true;
+            const ss = await import('../media/site-spec.js');
+            const media = join(cms.siteDir(slug), 'media');
+            mkdirSync(media, { recursive: true });
+            const r = await ss.briefToSpec(b, { imageDir: media, useModel: !!a.use_model, strictTranslations });
+            spec = r.spec; brief = r.report; baseDir = media; fromBrief = true;
           } catch (e) { return { error: clip(e.message, 1500), problems: e.problems }; }
         }
         if (!spec) {
@@ -471,11 +509,23 @@ export function createHermesTools() {
           spec = await sb.defaultHotelSpec({ name: clip(a.brand_name, 80), city: clip(a.city, 80), tagline: a.tagline ? clip(a.tagline, 200) : undefined, bookingUrl: a.booking_url || undefined, imageDir: media });
           baseDir = media;
         }
+        if (strictTranslations) spec = { ...spec, strictTranslations: true };
         let copy = { used: false, changed: 0 };
         if (a.use_model && !brief) { const r = await sb.writeCopy(spec, msgs => chatOllama(msgs, { priority: 'goal', label: 'hermes:site_build', temperature: 0.5, maxTokens: 3000, format: 'json' })); spec = r.spec; copy = { used: r.used, changed: r.changed }; }
+        // Dry-run build before CMS mutation: a failing spec must not replace a working CMS site.
+        const scratch = join(cms.siteDir(slug), `.hermes-validate-${Date.now()}-${process.pid}`);
         try {
-          // Wrap through CMS — never write data/sites/<slug> from this tool (invent-fact + receipt stay on the CMS publish path).
-          if (!alreadyInCms) cms.importSite(slug, spec, { baseDir, by });
+          mkdirSync(scratch, { recursive: true });
+          const allowPath = (a.spec || a.spec_path) ? underRoots : undefined;
+          await sb.buildSite(spec, { outDir: scratch, baseDir, allowPath, strictTranslations });
+        } catch (e) {
+          rmSync(scratch, { recursive: true, force: true });
+          return { error: clip(e.message, 1500), problems: e.problems };
+        }
+        rmSync(scratch, { recursive: true, force: true });
+        try {
+          // Wrap through CMS — never write data/sites/<slug> from this tool.
+          cms.importSite(slug, spec, { baseDir, by: fromBrief ? `hermes-brief:${by}` : by });
           const pv = await cms.preview(slug);
           const build = pv.build;
           const blocked = sb.publishProblems(cms.assembleSpec(slug));
@@ -493,30 +543,10 @@ export function createHermesTools() {
             note: 'Wrapped into Site CMS preview. Live /sites was not written. Clear invent-fact blockers in Site CMS, then publish + approve for a signed receipt.',
           };
           if (existsSync(join(liveDir, 'index.html'))) {
-            // A prior receipted deploy may exist; this tool still did not overwrite it.
             out.liveUrl = `http://127.0.0.1:${SERVER_PORT}/sites/${slug}/`;
             out.note += ' An earlier live deploy (if any) was left untouched.';
           }
-          if (a.publish) {
-            try {
-              const pub = await cms.publish(slug, {
-                gate: { lighthouse: a.gate === true },
-                requestedBy: `hermes:${ctx?.agent?.id || ctx?.agentId || 'agent'}`,
-              });
-              return {
-                ...out, publishable: true, problems: undefined, publishBlocked: 0,
-                deploy: { id: pub.deploy.id, status: pub.deploy.status, siteRoot: pub.deploy.siteRoot },
-                gate: pub.gate || out.gate,
-                note: 'CMS publish opened a pending deploy. Approve it in Site CMS for a signed receipt before /sites is updated. Invent-fact gates were enforced.',
-              };
-            } catch (e) {
-              return {
-                ...out, error: clip(e.message, 1500), problems: e.problems || blocked,
-                publishBlocked: (e.problems || blocked).length,
-                note: 'CMS preview is ready, but publish was refused (invent-fact / gate). Fix blockers in Site CMS; live /sites was not written.',
-              };
-            }
-          }
+          if (a.publish) return askPublish(out);
           return out;
         } catch (e) { return { error: clip(e.message, 1500), problems: e.problems }; }
       } },
@@ -634,6 +664,7 @@ export function listArtifacts({ limit = 24, offset = 0, kind = null, q = '' } = 
   const out = [];
   const port = SERVER_PORT;
   for (const d of dirEntries(SITES_DIR)) if (d.isDirectory() && existsSync(join(SITES_DIR, d.name, 'index.html'))) out.push({ kind: 'site', id: d.name, siteType: siteType(join(SITES_DIR, d.name)), title: firstHeading(join(SITES_DIR, d.name, 'index.html'), d.name), detail: `${SITE_TYPE_LABEL[siteType(join(SITES_DIR, d.name))]} · ${dirEntries(join(SITES_DIR, d.name)).length} file(s)`, url: `http://127.0.0.1:${port}/sites/${d.name}/`, at: mtime(join(SITES_DIR, d.name, 'index.html')) });
+  for (const d of dirEntries(DRAFTS_DIR)) if (d.isDirectory() && !d.name.startsWith('.tmp-') && existsSync(join(DRAFTS_DIR, d.name, 'index.html'))) out.push({ kind: 'site', id: d.name, siteType: 'page', ungated: true, title: firstHeading(join(DRAFTS_DIR, d.name, 'index.html'), d.name), detail: `ungated draft · ${dirEntries(join(DRAFTS_DIR, d.name)).length} file(s)`, url: `http://127.0.0.1:${port}/site-drafts/${d.name}/`, at: mtime(join(DRAFTS_DIR, d.name, 'index.html')) });
   for (const d of dirEntries(WIKI_DIR)) if (d.isDirectory()) for (const f of dirEntries(join(WIKI_DIR, d.name))) if (f.isFile() && f.name.endsWith('.md')) out.push({ kind: 'wiki', id: `${d.name}/${f.name}`, title: firstHeading(join(WIKI_DIR, d.name, f.name), `${d.name} — ${f.name}`), detail: f.name, at: mtime(join(WIKI_DIR, d.name, f.name)) });
   for (const f of dirEntries(HAR_DIR)) if (f.isFile() && f.name.endsWith('.mjs')) out.push({ kind: 'client', id: f.name, title: `API client: ${f.name.replace(/\.mjs$/, '')}`, detail: 'ES module', at: mtime(join(HAR_DIR, f.name)) });
   for (const f of dirEntries(REA_DIR)) if (f.isFile() && f.name.endsWith('.md')) out.push({ kind: 'report', id: f.name, title: firstHeading(join(REA_DIR, f.name), `REA report ${f.name}`), detail: 'reverse-engineering report', at: mtime(join(REA_DIR, f.name)) });

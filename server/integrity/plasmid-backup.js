@@ -42,7 +42,7 @@ function decode2BitDNA(strand) {
 // subfolders that hold the owner's work. Never data/keys or any other secret file (isSecretPath), checked on the real
 // path so a junction or symlink cannot point a root elsewhere. Refused paths are reported with no size or hash.
 const BACKUP_FILES = ['chandra.db', 'integrity-manifest.json'];
-const BACKUP_SUBDIRS = ['agents', 'assets', 'audits', 'carbon', 'creations', 'ledger', 'media', 'memory-gold', 'music', 'perspective-plasmids', 'remembered', 'site-cms', 'sites', 'skills'];
+const BACKUP_SUBDIRS = ['agents', 'assets', 'audits', 'carbon', 'creations', 'ledger', 'media', 'memory-gold', 'music', 'perspective-plasmids', 'remembered', 'site-cms', 'site-drafts', 'sites', 'skills'];
 const MAX_BACKUP_BYTES = 50 * 1024 * 1024;
 const fold = p => (process.platform === 'win32' ? p.toLowerCase() : p);
 const realOr = p => { try { return realpathSync.native(p); } catch { return p; } };
