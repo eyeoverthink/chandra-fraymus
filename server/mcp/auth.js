@@ -265,6 +265,8 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/integrity\/plasmid\/(backup|auto-backup|verify)\/?$/i,
   // Model Forge (2026-12-07): minting a forge receipt signs a claim with Chandra's receipt key and joins the chain
   /^\/api\/forge\/receipts\/?$/i,
+  // Viral Engine (2026-12-07): settings choose what the radar fetches and how drafts are judged; every write is admin
+  /^\/api\/viral(\/|$)/i,
 ];
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);

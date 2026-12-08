@@ -141,6 +141,7 @@ const FACTORIES = [
   ['server/intelligence/facts-service.js', 'createFactTools'],
   ['server/intelligence/skill-make.js', 'createSkillMakeTools'],
   ['server/media/video-studio-bridge.js', 'createVideoStudioTools'],
+  ['server/viral/index.js', 'createViralTools'],
 ];
 
 // Tools defined under server/fleet/** are labelled by the change that owns that folder; until then they are listed
