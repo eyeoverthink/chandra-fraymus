@@ -11,7 +11,8 @@
 // Every Modelfile is `ollama show gpt-oss:20b --modelfile` with only FROM / ADAPTER changed (Harmony template, stop <|return|>).
 // Each route asks `ping` (pass needs FORGE-SPIKE-OK in the final channel), then a two-turn chat whose turn 2 must still
 // answer in the final channel. VRAM (nvidia-smi) and tokens/s (eval_count / eval_duration) are recorded per route.
-// Writes F:/Claude-Work/model-forge/spike/<stamp>/spike.json. --post adds one step:'spike' receipt per route that ran.
+// Writes F:/Claude-Work/model-forge/spike/<stamp>/spike.json. --post adds one step:'spike' receipt per route that ran, plus
+// one for the Colab training run (subject 'train', the PEFT adapter's sha256, host colab-<gpu slug>, manifest.train.wallSeconds).
 // What it copies to fraymus-home goes into D:\Models\forge-spike\<this run's stamp>\ and that folder is removed at the end
 // (after spike.json has the llama-server log tail); --keep-remote keeps it.
 // --dry-run prints the Modelfiles and commands it would run and touches nothing (no ssh, no scp, no files written).
@@ -25,7 +26,7 @@ import { spawn } from 'node:child_process';
 import { join, relative } from 'node:path';
 import {
   MARKER, LOCK_RENEW_MS, LOCK_STALE_MS, buildModelfile, finalChannel, findOutputs, hasMarker, parseVramMiB, stockFrom, tokenCounts,
-  tokensPerSecond, renewDue, remoteSpikeDir, assertOwnRemoteDir,
+  tokensPerSecond, renewDue, remoteSpikeDir, assertOwnRemoteDir, colabTrainReceipt,
 } from './spike-lib.mjs';
 
 const argv = process.argv.slice(2);
@@ -326,6 +327,7 @@ for (const r of results) {
 }
 if (dry) {
   say(`\n[dry-run] would write ${OUT}/spike.json${post ? ' and POST one step:\'spike\' receipt per route' : ''}`);
+  if (post) { const t = colabTrainReceipt(manifest); say(t.body ? `[dry-run] would POST the Colab training receipt ${JSON.stringify(t.body)}` : `[dry-run] warning: no Colab training receipt (${t.skip})`); }
   await removeRemote();
   say('[dry-run] nothing was touched.');
   process.exit(0);
@@ -346,5 +348,12 @@ if (post) {
       detail: { pass: r.pass, vramMiB: r.vramMiB ?? null, tokensPerSecond: r.tokensPerSecond ?? null, error: r.error ?? null } };
     try { const got = await postForgeReceipt(body); say(`receipt route-${r.route}: ${got.receiptId ?? got.id ?? JSON.stringify(got).slice(0, 80)}`); }
     catch (e) { console.error(`receipt route-${r.route} failed: ${e.message}`); process.exitCode = 7; }
+  }
+  // plan task 8 step 3: the Colab training run gets its own receipt (host colab-<gpu slug>)
+  const train = colabTrainReceipt(manifest);
+  if (!train.body) say(`warning: Colab training receipt skipped: ${train.skip}`);
+  else {
+    try { const got = await postForgeReceipt(train.body); say(`receipt train (${train.body.timing.host}): ${got.id ?? JSON.stringify(got).slice(0, 80)}`); }
+    catch (e) { console.error(`receipt train failed: ${e.message}`); process.exitCode = 7; }
   }
 }

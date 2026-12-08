@@ -141,3 +141,39 @@ export function findOutputs(names) {
     manifest: pick(/(^|\/)manifest\.json$/),
   };
 }
+
+/**
+ * The forge host slug for a Colab GPU: lowercase, every run of non-alphanumerics -> '-', trimmed of '-', cut to 24
+ * (store.js accepts colab-[a-z0-9-]{1,24}). null when nothing is left.
+ */
+export function colabSlug(text) {
+  const s = String(text ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24).replace(/-+$/, '');
+  return s || null;
+}
+
+/** The GPU's name from the notebook's versions.gpu (nvidia-smi "name, memory.total" per card): first card, name field only. */
+export function gpuName(versionsGpu) {
+  const first = String(versionsGpu ?? '').split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? '';
+  return first.split(',')[0].trim() || null;
+}
+
+export const PEFT_ADAPTER = 'peft/adapter_model.safetensors';
+
+/**
+ * The Colab training receipt body from forge-spike.ipynb's manifest.json, or { skip: reason } when the manifest lacks what a
+ * receipt needs (train.wallSeconds, the PEFT adapter's sha256, or a GPU name that gives a host slug).
+ */
+export function colabTrainReceipt(manifest) {
+  if (!manifest || typeof manifest !== 'object') return { skip: 'no manifest.json' };
+  const wallSeconds = manifest.train?.wallSeconds;
+  if (typeof wallSeconds !== 'number' || !Number.isFinite(wallSeconds) || wallSeconds < 0) return { skip: 'manifest.train.wallSeconds is missing' };
+  const sha = manifest.files?.[PEFT_ADAPTER]?.sha256;
+  if (typeof sha !== 'string' || !/^[0-9a-f]{64}$/i.test(sha)) return { skip: `manifest.files["${PEFT_ADAPTER}"].sha256 is missing` };
+  const name = gpuName(manifest.versions?.gpu);
+  const slug = colabSlug(name);
+  if (!slug) return { skip: 'manifest.versions.gpu names no GPU' };
+  return { body: { step: 'spike', subject: 'train', artifactSha256: sha.toLowerCase(),
+    timing: { host: `colab-${slug}`, hardware: name.slice(0, 100), wallSeconds, tokensIn: null, tokensOut: null },
+    detail: { stamp: manifest.stamp ?? null, records: manifest.train.records ?? null, steps: manifest.train.steps ?? null,
+      loss: manifest.train.loss ?? null, gpu: String(manifest.versions.gpu).slice(0, 200) } } };
+}

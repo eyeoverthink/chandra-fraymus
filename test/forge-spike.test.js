@@ -178,3 +178,62 @@ test('spike-serve --dry-run prints the Modelfiles and commands and never runs ss
     assert.ok(!fs.existsSync(path.join(dir, 'spike.json')));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('colabSlug: lowercase, non-alphanumerics to -, trimmed, at most 24, and store.js accepts colab-<slug>', async () => {
+  const { colabSlug, gpuName } = await import('../scripts/forge/spike-lib.mjs');
+  const { isForgeHost } = await import('../server/forge/store.js');
+  assert.equal(colabSlug('NVIDIA A100-SXM4-40GB'), 'nvidia-a100-sxm4-40gb');
+  assert.equal(colabSlug('  Tesla T4  '), 'tesla-t4');
+  assert.equal(colabSlug('NVIDIA L4 (24 GB) / x'), 'nvidia-l4-24-gb-x');
+  assert.equal(colabSlug('NVIDIA A100-SXM4-40GB, 40960 MiB'), 'nvidia-a100-sxm4-40gb-40'); // cut to 24
+  assert.equal(colabSlug('NVIDIA H100 80GB HBM3 extra words'), 'nvidia-h100-80gb-hbm3-ex');
+  assert.equal(colabSlug('abcdefghijklmnopqrstuvw x'), 'abcdefghijklmnopqrstuvw'); // a '-' left at the cut is trimmed
+  assert.equal(colabSlug('***'), null); assert.equal(colabSlug(''), null); assert.equal(colabSlug(null), null);
+  for (const s of ['NVIDIA A100-SXM4-40GB', 'Tesla T4', 'NVIDIA H100 80GB HBM3 extra words', 'é ü ß GPU']) {
+    const slug = colabSlug(s);
+    assert.match(slug, /^[a-z0-9-]{1,24}$/); assert.doesNotMatch(slug, /^-|-$/);
+    assert.equal(isForgeHost(`colab-${slug}`), true, slug);
+  }
+  assert.equal(gpuName('NVIDIA A100-SXM4-40GB, 40960 MiB'), 'NVIDIA A100-SXM4-40GB');
+  assert.equal(gpuName('\nTesla T4, 15360 MiB\nTesla T4, 15360 MiB'), 'Tesla T4');
+  assert.equal(gpuName(''), null);
+});
+
+const MANIFEST = { stamp: '2026-12-08T01-00-00', versions: { gpu: 'NVIDIA A100-SXM4-40GB, 40960 MiB' },
+  train: { records: 40, steps: 30, wallSeconds: 312.4, loss: 0.81 },
+  files: { 'peft/adapter_model.safetensors': { sha256: 'AB'.repeat(32), bytes: 10, wallSeconds: 2.1 } } };
+
+test('colabTrainReceipt: the training receipt body, or a reason to skip it', async () => {
+  const { colabTrainReceipt } = await import('../scripts/forge/spike-lib.mjs');
+  const { body } = colabTrainReceipt(MANIFEST);
+  assert.deepEqual(body.timing, { host: 'colab-nvidia-a100-sxm4-40gb', hardware: 'NVIDIA A100-SXM4-40GB', wallSeconds: 312.4, tokensIn: null, tokensOut: null });
+  assert.equal(body.step, 'spike'); assert.equal(body.subject, 'train');
+  assert.equal(body.artifactSha256, 'ab'.repeat(32));
+  assert.equal(body.detail.steps, 30);
+  assert.match(colabTrainReceipt({ ...MANIFEST, train: null }).skip, /wallSeconds/);
+  assert.match(colabTrainReceipt({ ...MANIFEST, train: { steps: 30 } }).skip, /wallSeconds/);
+  assert.match(colabTrainReceipt({ ...MANIFEST, files: {} }).skip, /sha256/);
+  assert.match(colabTrainReceipt({ ...MANIFEST, versions: {} }).skip, /GPU/);
+  assert.match(colabTrainReceipt(null).skip, /manifest/);
+});
+
+test('spike-serve --dry-run --post shows the Colab training receipt it would post, or warns when it cannot', () => {
+  const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'forge', 'spike-serve.mjs');
+  const root = 'F:/Claude-Work/model-forge/test-scratch';
+  fs.mkdirSync(root, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(root, 'spike-post-'));
+  const env = { ...process.env, PATH: path.dirname(process.execPath), Path: path.dirname(process.execPath) };
+  try {
+    for (const f of ['forge-spike-merged-mxfp4.gguf', 'forge-spike-lora.gguf']) fs.writeFileSync(path.join(dir, f), 'not a model');
+    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(MANIFEST));
+    const r = spawnSync(process.execPath, [SCRIPT, '--dry-run', '--post', '--dir', dir], { encoding: 'utf8', env });
+    assert.equal(r.status, 0, r.stderr);
+    const m = r.stdout.match(/would POST the Colab training receipt (.+)/);
+    assert.ok(m, r.stdout);
+    assert.equal(JSON.parse(m[1]).timing.host, 'colab-nvidia-a100-sxm4-40gb');
+    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ ...MANIFEST, train: null }));
+    const w = spawnSync(process.execPath, [SCRIPT, '--dry-run', '--post', '--dir', dir], { encoding: 'utf8', env });
+    assert.equal(w.status, 0, w.stderr);
+    assert.match(w.stdout, /warning: no Colab training receipt \(manifest\.train\.wallSeconds is missing\)/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
