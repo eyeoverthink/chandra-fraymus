@@ -156,8 +156,9 @@ test('P4b: money approvals live 72 h (4 days: expired, nothing refunded; 2 days:
   assert.equal(fleet.approvalTtlMs('support.refund'), 72 * H);
   assert.equal(fleet.approvalTtlMs('clinic.appointment.book'), 72 * H);
   assert.equal(fleet.approvalTtlMs('email.send'), 24 * H);
-  assert.equal(fleet.approvalTtlMs('web.search'), null);
-  assert.equal(fleet.approvalTtlMs('email.search'), null);
+  // round-8 security audit: every approval now expires (default 72 h); a read is not a send, so it gets the default
+  assert.equal(fleet.approvalTtlMs('web.search'), 72 * H);
+  assert.equal(fleet.approvalTtlKind('email.search'), 'default');
   // widened (pre-merge review): any *_send / .send_* tool, publishing, Printify pushes and calendar cancellations
   assert.equal(fleet.approvalTtlMs('inkbox_text_send'), 24 * H);
   assert.equal(fleet.approvalTtlMs('gmail.send_message'), 24 * H);

@@ -8,6 +8,7 @@ model:
 tools: clinic.appointment.find_slots, clinic.appointment.book, clinic.appointment.reschedule, clinic.appointment.cancel, clinic.appointment.list, sms.send, email.draft, email.send
 privacy: phi
 policy: clinical
+country: US
 memory: off
 memory_general: false
 context_blocks: memory.agent
