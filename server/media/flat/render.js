@@ -165,7 +165,8 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
     const cache = endCardCache || {};
     if (cache.logo === undefined && logo && shots[endIdx].logo) cache.logo = logo;
     if (cache.product === undefined && product && shots[endIdx].product) cache.product = product;
-    const assets = await endCardAssets(shots[endIdx], brand, cache), layout = layoutFor(format, assets, { tagline: brand?.tagline || '' }), es = endCardShot(shots[endIdx], format, layout);
+    // short-form: the end card keeps inside the platform safe zone and above the karaoke caption band
+    const assets = await endCardAssets(shots[endIdx], brand, cache), layout = layoutFor(format, assets, { tagline: brand?.tagline || '', bands: shortform ? (shortform.bands || {}) : null }), es = endCardShot(shots[endIdx], format, layout);
     ec = { idx: endIdx, assets, layout, shot: es.shot, droppedProps: es.droppedProps, droppedCast: es.droppedCast };
   }
   const ff = spawn('ffmpeg', ['-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-r', String(fps), '-i', 'pipe:0', '-i', delivered.file,
@@ -181,7 +182,10 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
   }
   const morphs = shots.map((_, k) => (ec && k === ec.idx ? null : morphFor(shots, k, format, silhouettes)));
   // the short-form kit: its text drawn by shortform.js over the scene (not in the scene SVG), its boxes measured from its own pixels
-  const sf = shortform ? prepareShortform({ w, h, shots, timeline: tl, seconds: total / fps, opts: shortform, endShot: ec ? ec.idx : -1 }) : null;
+  // an end card with a logo or product does not zoom (its boxes are checked in place): it gets 'card' beats, a pump of
+  // those pictures; an end card with nothing of its own to pump gets ordinary punch-ins like any long shot
+  const pumpable = !!ec && !!((ec.assets.logo && ec.layout.logo) || (ec.assets.product && ec.layout.product));
+  const sf = shortform ? prepareShortform({ w, h, shots, timeline: tl, seconds: total / fps, opts: brand ? { brand, ...shortform } : shortform, endShot: pumpable ? ec.idx : -1, logo }) : null;
   if (sf && ec?.layout.tagline && String(brand?.tagline || '').trim()) sf.addBox('end card tagline', ec.layout.tagline);
   const canvas = createCanvas(w, h), ctx = canvas.getContext('2d');
   const sigs = shots.map(() => ({ first: null, mid: null, last: null }));
@@ -201,7 +205,7 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
         : shotSvg(atEnd ? ec.shot : shots[k], t - span.from, { format, dur: span.to - span.from, caption: showing ? { words: cap.words, hot } : null, figures, morph: morphs[k] });
       const img = await loadImage(Buffer.from(svg));
       ctx.drawImage(img, 0, 0, w, h);
-      if (atEnd) drawEndCard(ctx, ec.layout, ec.assets, t - span.from, { tagline: brand?.tagline || '' });
+      if (atEnd) drawEndCard(ctx, ec.layout, ec.assets, t - span.from, { tagline: brand?.tagline || '', pump: sf ? sf.cardBeatAge(t) : null });
       else if (logo && shots[k].logo) {
         const b = logoBox(format, w, h, t - span.from), r = Math.min(b.size / logo.width, b.size / logo.height);
         if (r > 0) ctx.drawImage(logo, b.cx - logo.width * r / 2, b.cy - logo.height * r / 2, logo.width * r, logo.height * r);
@@ -211,7 +215,7 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
         const r = Math.min(b.size / product.width, b.size / product.height);
         if (r > 0) ctx.drawImage(product.canvas, b.cx - product.width * r / 2, b.bottom - product.height * r, product.width * r, product.height * r);
       }
-      if (sf) sf.frame(ctx, canvas, { n, t, total, fps, caption: showing ? { index: ci, hot } : null });
+      if (sf) sf.frame(ctx, canvas, { n, t, total, fps, caption: showing ? { index: ci, hot } : null, endCard: atEnd });
       const data = ctx.getImageData(0, 0, w, h).data;
       const local = t - span.from, len = span.to - span.from, s = sigs[k];
       if (!s.first && local >= Math.min(0.2, len * 0.3)) s.first = signature(data, w, h);

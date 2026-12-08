@@ -29,7 +29,7 @@ import { synthHit, writeWavStereo, SR } from './sound-pass.js';
 import { makeCutdown } from './cutdown.js';
 import { measureEbur128, measureFileLoudness, judgeLoudness, loudnessTarget } from './loudness.js';
 import { probeMedia, CONFORM_TOLERANCE } from './conform.js';
-import { shortformChecks } from './flat/shortform.js';
+import { shortformChecks, brandLook } from './flat/shortform.js';
 
 export const SHAPES = Object.freeze(['16:9', '9:16', '1:1']);
 /** Styles a package can be drawn in besides the plain commercial (the default, `style` unset). */
@@ -280,14 +280,16 @@ export const CUT_MAX_PAD = 2.5;
  * end) with the caption on screen at that moment, checked by layout and by pixels (flat/endcard.js
  * checkEndCardFrame). `frameOut`: also write that frame as a PNG. null when the spot has no end card.
  */
-export async function endCardCheck({ shots, format, timeline, brand = null, cache = {}, frameOut = null }) {
+export async function endCardCheck({ shots, format, timeline, brand = null, cache = {}, frameOut = null, shortform = null }) {
   const k = shots.findIndex(s => s.endCard);
   if (k < 0 || !timeline?.spans?.[k]) return null;
   const span = timeline.spans[k], dur = span.to - span.from, t = Math.max(0.7, Math.min(1.4, dur - 0.1)), at = span.from + t;
   const cap = (timeline.captions || []).find(c => at >= c.at - 0.02 && at <= c.until + 0.18);
   const caption = cap ? { words: cap.words, hot: cap.times.reduce((h, x, i) => (at >= x ? i : h), -1) } : null;
   const assets = await endCardAssets(shots[k], brand, cache);
-  const r = await checkEndCardFrame({ shot: shots[k], format, assets, caption, tagline: brand?.tagline || '', t, dur, png: !!frameOut });
+  // short-form: the end card is checked inside the platform safe zone, against the karaoke caption as that kit draws it
+  const sf = shortform ? { bands: shortform.bands || {}, look: brand ? brandLook(brand) : null } : null;
+  const r = await checkEndCardFrame({ shot: shots[k], format, assets, caption, tagline: brand?.tagline || '', t, dur, png: !!frameOut, shortform: sf });
   if (frameOut && r.png) writeFileSync(frameOut, r.png);
   const L = r.layout;
   return { ok: r.ok, problems: r.problems, arrangement: L.arrangement, at: +t.toFixed(2), boxes: { logo: L.logo, product: L.product, tagline: L.tagline, caption: L.caption, safe: L.safe },
@@ -317,8 +319,9 @@ async function cutShape({ film, cutAudio, plan, target, out, fps }) {
  */
 export async function makeCommercial({ title = 'commercial', shots, lineWavs, seconds = 30, shapes = SHAPES, outDir, base = null, music = null, song = null, bpm = null, seed = 5, brand = null, cutSeconds = 15, fps = FPS, loudness = 'web', onProgress = null, isCancelled = () => false, endCardFrames = null, style = null, shortform = null }) {
   if (style != null && !STYLES.includes(style)) throw new Error(`unknown style "${String(style).slice(0, 40)}" (known: ${STYLES.join(', ')})`);
-  // a brand kit brings an end card, whose own check still lays the caption out the plain way: untested with the short-form kit
-  if (style === 'shortform' && brand) throw new Error('style "shortform" with a brand kit (end card) is not supported yet: make the short-form without a brand');
+  // a brand kit with the short-form kit (R6 audit, client 4: it was refused): the overlay takes the brand's colours,
+  // typeface and logo, the end card is laid out inside the short-form safe zone above the karaoke captions and checked
+  // there, and an end card held past 5 s gets 'card' beats (flat/shortform.js, flat/endcard.js)
   if (!shots?.length || shots.length !== lineWavs?.length) throw new Error(`${lineWavs?.length || 0} recorded lines for ${shots?.length || 0} shots`);
   const name = base || (String(title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'commercial');
   mkdirSync(outDir, { recursive: true });
@@ -359,7 +362,7 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
       out.shapes[shape] = { file: basename(file), seconds: render.seconds, frames: render.frames, renderSeconds: +((Date.now() - r0) / 1000).toFixed(1), measured: render.loudness.measured, passed: verdict.passed, checks: verdict.checks };
       if (render.shortform) out.shapes[shape].shortform = { hook: render.shortform.hook, beats: render.shortform.beats, gaps: render.shortform.gaps, loop: render.shortform.loop, bands: render.shortform.bands, boxes: render.shortform.boxes };
       // the end card: its layout boxes and its settled frame, drawn element by element, must not overlap (a hard check)
-      const ec = await endCardCheck({ shots, format: shape, timeline: render.timeline, brand, cache: endCardCache, frameOut: endCardFrames ? join(endCardFrames, `${name}-${tag}-endcard.png`) : null });
+      const ec = await endCardCheck({ shots, format: shape, timeline: render.timeline, brand, cache: endCardCache, frameOut: endCardFrames ? join(endCardFrames, `${name}-${tag}-endcard.png`) : null, shortform: style === 'shortform' ? (shortform || {}) : null });
       if (ec) {
         out.shapes[shape].endCard = ec;
         out.shapes[shape].checks.push({ name: 'end card: logo, product and text do not overlap', ok: ec.ok, detail: ec.ok ? `${ec.arrangement}: boxes and pixels clear` : ec.problems.join('; '), hard: true });
