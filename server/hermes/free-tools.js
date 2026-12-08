@@ -32,6 +32,8 @@ import { secretName } from '../agent/workspace.js'; // CHANDRA_PORT first: a dev
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DATA_DIR = resolve(process.env.CHANDRA_DATA_DIR || join(REPO_ROOT, 'data'));
 export const SITES_DIR = join(DATA_DIR, 'sites');
+/** Ungated Hermes HTML experiments only — never the live /sites publish tree (CMS invent-fact + receipt). */
+export const DRAFTS_DIR = join(DATA_DIR, 'site-drafts');
 const WIKI_DIR = join(DATA_DIR, 'wiki');
 const HAR_DIR = join(DATA_DIR, 'har-clients');
 const ROOTS = (process.env.HERMES_ROOTS || `${REPO_ROOT};F:/Claude-Work;F:/Fraymus-Skill-Lab;${join(os.homedir(), 'Downloads')}`).split(';').map(p => resolve(p.trim())).filter(Boolean);
@@ -76,7 +78,7 @@ async function fetchJson(raw, opts) { const r = await fetchPublic(raw, opts); le
 // reached anywhere, and the roots hold Chandra's own data/ folder (keys, tokens, the database). Now the REAL path (every
 // link followed) must sit under a root, must not be a secret (isSecretPath, the workspace's secret-name rules), and
 // inside any Chandra data folder only these subfolders, which hold what Hermes tools legitimately read, are allowed:
-export const HERMES_DATA_ALLOW = Object.freeze(['sites', 'site-sources', 'media', 'video', 'uploads', 'creations', 'assets', 'wiki', 'har-clients']);
+export const HERMES_DATA_ALLOW = Object.freeze(['sites', 'site-drafts', 'site-sources', 'site-cms', 'media', 'video', 'uploads', 'creations', 'assets', 'wiki', 'har-clients']);
 const fold = p => (process.platform === 'win32' ? p.toLowerCase() : p);
 const inside = (p, root) => { const rel = relative(fold(root), fold(p)); return rel === '' || (!rel.startsWith('..') && !/^[a-z]:/i.test(rel) && !rel.startsWith(sep)); };
 const realOrSelf = p => { try { return realpathSync.native(p); } catch (_) { return p; } };
@@ -274,18 +276,38 @@ ${sections.map((s, i) => `<section><div class="in"><div class="num">${String(i +
 <script>const io=new IntersectionObserver(es=>es.forEach(e=>e.isIntersecting&&e.target.classList.add('on')),{threshold:.25});document.querySelectorAll('section').forEach(s=>io.observe(s));const bar=document.getElementById('bar'),orb=document.getElementById('orb');let t=false;addEventListener('scroll',()=>{if(t)return;t=true;requestAnimationFrame(()=>{const m=document.documentElement.scrollHeight-innerHeight,p=m>0?scrollY/m:0;bar.style.transform='scaleX('+p+')';if(orb)orb.style.transform='translate3d('+(p*18)+'vw,'+(scrollY*.35)+'px,0) scale('+(1+p)+')';t=false})},{passive:true});</script></body></html>`;
 }
 
-function writeSite(slug, files) {
-  const dir = join(SITES_DIR, slugify(slug));
+/**
+ * Stage agent HTML under data/site-drafts/<slug>/ — never under data/sites/.
+ * Live /sites is reserved for CMS publish → invent-fact clearance → approved deploy + signed receipt.
+ */
+export function writeSite(slug, files) {
+  const name = slugify(slug);
+  const live = join(SITES_DIR, name);
+  if (existsSync(join(live, 'index.html')) || existsSync(join(live, 'site.json'))) {
+    return { error: `refused: /sites/${name}/ is the live publish tree (CMS invent-fact + signed receipt). Use Site CMS publish/approve, or pick another slug for an ungated draft under /site-drafts/.` };
+  }
+  const dir = join(DRAFTS_DIR, name);
   let bytes = 0;
   for (const f of files) {
     const relPath = String(f.path || 'index.html').replace(/\\/g, '/').replace(/^\/+/, '');
     if (relPath.includes('..') || !/^[\w./-]{1,120}$/.test(relPath) || !/\.(html|css|js|json|txt|svg|md)$/i.test(relPath)) throw new Error(`refused file path: ${clip(relPath, 60)} (html, css, js, json, txt, svg, md only)`);
+    if (relPath === 'site.json') continue; // stamped below — agents cannot claim a receipted publish
     const full = join(dir, relPath);
     mkdirSync(dirname(full), { recursive: true });
     writeFileSync(full, String(f.content ?? ''));
     bytes += Buffer.byteLength(String(f.content ?? ''));
   }
-  return { slug: slugify(slug), dir, files: files.length, bytes, url: `http://127.0.0.1:${SERVER_PORT}/sites/${slugify(slug)}/`, note: 'Served locally only. Nothing was published to the internet.' };
+  const meta = {
+    ungated: true, published: false, source: 'hermes', slug: name, at: new Date().toISOString(),
+    note: 'Ungated Hermes draft. Not invent-fact cleared and not receipted. Live hosting requires Site CMS → publish → admin approve.',
+  };
+  writeFileSync(join(dir, 'site.json'), JSON.stringify(meta, null, 2));
+  return {
+    slug: name, dir, files: files.length + 1, bytes: bytes + Buffer.byteLength(JSON.stringify(meta)),
+    ungated: true, published: false,
+    url: `http://127.0.0.1:${SERVER_PORT}/site-drafts/${name}/`,
+    note: 'Draft only under /site-drafts (ungated). Nothing was written to /sites. For a receipted business site use hermes.site_build → Site CMS publish → approve.',
+  };
 }
 
 export function morningBrief() {
@@ -394,35 +416,108 @@ export function createHermesTools() {
         const code = [`// API client generated from ${basename(file)} by hermes.har_to_client — ${list.length} endpoint(s).`, `// Credentials are NOT embedded. Pass them at construction: createClient({ headers: { ${authHeaders.filter(h => h !== 'cookie').map(h => `'${h}': '…'`).join(', ')} } })`, `export function createClient({ headers = {}, fetchImpl = fetch } = {}) {`, `  async function call(method, url, { query, body } = {}) {`, `    const u = new URL(url); for (const [k, v] of Object.entries(query || {})) if (v != null) u.searchParams.set(k, v);`, `    const res = await fetchImpl(u, { method, headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(15_000) });`, `    const text = await res.text(); let data; try { data = JSON.parse(text); } catch (_) { data = text; }`, `    if (!res.ok) throw Object.assign(new Error(method + ' ' + u.pathname + ' → HTTP ' + res.status), { status: res.status, data });`, `    return data;`, `  }`, `  return {`, ...list.map(ep => { const ids = ep.path.split('/').filter(s => s === ':id').length; const params = [...Array.from({ length: ids }, (_, i) => `id${ids > 1 ? i + 1 : ''}`), ep.query.size ? 'query' : null, ep.hasBody ? 'body' : null].filter(Boolean); let n = 0; const urlExpr = '`' + ep.origin + ep.path.replace(/:id/g, () => '${encodeURIComponent(id' + (ids > 1 ? ++n : '') + ')}') + '`'; return `    /** ${ep.method} ${ep.path} — seen ${ep.count}×, status ${[...ep.status].join('/')}${ep.query.size ? `, query: ${[...ep.query].join(', ')}` : ''} */\n    ${fname(ep)}: (${params.join(', ')}) => call('${ep.method}', ${urlExpr}, { ${ep.query.size ? 'query, ' : ''}${ep.hasBody ? 'body' : ''} }),`; }), `  };`, `}`, ''].join('\n');
         mkdirSync(HAR_DIR, { recursive: true }); const out = join(HAR_DIR, `${name}.mjs`); writeFileSync(out, code);
         return { name, file: out, endpoints: list.length, hosts: [...new Set(list.map(e => e.origin))], authHeadersSeen: authHeaders, preview: clip(code, 1500) }; } },
-    { name: 'hermes.site_publish', description: 'Publish a static site locally: write HTML/CSS/JS files under data/sites/<slug>/ and serve them at http://127.0.0.1:8787/sites/<slug>/ so they can be previewed in the browser. Local only — nothing goes to the internet.',
+    { name: 'hermes.site_publish', description: 'Stage ungated static HTML/CSS/JS under data/site-drafts/<slug>/ (served at /site-drafts/<slug>/). Does NOT write the live /sites tree — that path requires Site CMS invent-fact clearance and a signed deploy receipt. Local only.',
       parameters: obj({ slug: S('site name'), html: S('full HTML for index.html (use this OR files)'), files: { type: 'array', maxItems: 20, items: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } }, description: 'files: [{path, content}]' } }, ['slug']),
       run: async a => { const files = Array.isArray(a.files) && a.files.length ? a.files : a.html ? [{ path: 'index.html', content: a.html }] : null; if (!files) return { error: 'give html or files' }; if (files.reduce((s, f) => s + String(f.content || '').length, 0) > 3_000_000) return { error: 'site is larger than 3 MB' }; return writeSite(a.slug, files); } },
-    { name: 'hermes.scrollpage', description: 'Build a scroll-driven landing page (full-height hero, sections that reveal as you scroll, progress bar, parallax glow, call-to-action) from a title, tagline and a list of sections, and publish it locally at /sites/<slug>/. One self-contained HTML file, no libraries, respects reduced-motion.',
+    { name: 'hermes.scrollpage', description: 'Build a scroll-driven landing page (full-height hero, sections that reveal as you scroll, progress bar, parallax glow, call-to-action) and stage it as an ungated draft under /site-drafts/<slug>/. Does not land on live /sites (CMS invent-fact + receipt required for that). One self-contained HTML file, no libraries, respects reduced-motion.',
       parameters: obj({ slug: S('site name'), title: S('headline'), tagline: S('one sentence under the headline'), sections: { type: 'array', maxItems: 12, items: { type: 'object', properties: { heading: { type: 'string' }, body: { type: 'string' } } }, description: 'sections: [{heading, body}]' }, cta_label: S('button text'), cta_href: S('button link'), accent: S('accent colour as hex, e.g. #22d3ee') }, ['slug', 'title', 'sections']),
       run: async a => { const sections = (Array.isArray(a.sections) ? a.sections : []).filter(s => s && s.heading).slice(0, 12); if (!sections.length) return { error: 'sections must be a non-empty array of {heading, body}' }; const html = scrollPageHtml({ title: clip(a.title, 120), tagline: clip(a.tagline, 240), sections: sections.map(s => ({ heading: clip(s.heading, 120), body: clip(s.body, 600) })), cta: { label: clip(a.cta_label, 40), href: clip(a.cta_href, 300) }, accent: a.accent }); return { ...writeSite(a.slug, [{ path: 'index.html', content: html }]), sections: sections.length }; } },
-    { name: 'hermes.site_build', description: 'Build a complete multi-page, multi-language static website (hotel, restaurant, venue) from a typed site spec: hero, rooms/cards, gallery, amenities, testimonials, location, FAQ and a booking form that hands off to a booking-engine URL. Emits semantic HTML, meta/Open Graph/canonical/hreflang, JSON-LD, sitemap.xml, robots.txt, a 404 page and responsive images, enforces WCAG AA contrast and alt text, and publishes locally at /sites/<slug>/. With gate=true it also runs axe-core and mobile Lighthouse (each category must reach 95). Without a spec it builds a starter site with placeholder photos: give vertical (hospitality, clinic, restaurant, professional, retail) with brand_name, city and locales, or a whole brief object (server/media/site-spec.js: vertical, brand, locales, pages, properties/clinics/providers, contact, bookingUrl/requestUrl). Starters carry English, French and Spanish copy; other locales are machine-translated with each string marked needsReview. No model is needed; use_model lets the local model rewrite the copy and translate missing locales.',
-      parameters: obj({ slug: S('site name'), spec: { type: 'object', description: 'site spec: { brand, locales, baseUrl, palette, contact, booking: { engineUrl }, pages: [{ id, title, description, sections: [{ type, ... }] }] }' }, spec_path: S('absolute path of a spec JSON file (images resolve relative to it); use this OR spec'), brand_name: S('starter site only: the brand name'), city: S('starter site only: the city'), tagline: S('starter site only: one sentence'), booking_url: S('starter site only: booking-engine URL the form sends dates to'), gate: { type: 'boolean', description: 'run the axe + Lighthouse gate (slow: about 15 s per page)' }, use_model: { type: 'boolean', description: 'let the local model rewrite the copy strings (structure never changes)' }, vertical: { type: 'string', enum: ['hospitality', 'clinic', 'restaurant', 'professional', 'retail'], description: 'starter site only: which kind of business (default hospitality)' }, locales: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'starter site only: language codes, e.g. [\"en\", \"fr\", \"es\"]' }, request_url: S('clinic starter only: https URL the appointment request form posts to'), brief: { type: 'object', description: 'a whole brief for server/media/site-spec.js (overrides the starter fields)' }, strict_translations: { type: 'boolean', description: 'fail the build while any machine translation still needs review' } }, ['slug']),
-      run: async a => {
+    { name: 'hermes.site_build', description: 'Build a complete multi-page, multi-language static website from a typed site spec or brief, then wrap it into Site CMS (preview under /api/sites/cms/<slug>/preview/). Does NOT write live /sites — that requires invent-fact clearance and an approved, receipted deploy. With publish:true it asks CMS publish (refuses sample/untranslated facts; opens a pending deploy only when clear). With gate:true it runs axe + Lighthouse on the CMS preview. Starters: vertical/brand_name/brief as before.',
+      parameters: obj({ slug: S('site name'), spec: { type: 'object', description: 'site spec: { brand, locales, baseUrl, palette, contact, booking: { engineUrl }, pages: [{ id, title, description, sections: [{ type, ... }] }] }' }, spec_path: S('absolute path of a spec JSON file (images resolve relative to it); use this OR spec'), brand_name: S('starter site only: the brand name'), city: S('starter site only: the city'), tagline: S('starter site only: one sentence'), booking_url: S('starter site only: booking-engine URL the form sends dates to'), gate: { type: 'boolean', description: 'run the axe + Lighthouse gate on the CMS preview (slow: about 15 s per page)' }, publish: { type: 'boolean', description: 'ask Site CMS to publish (invent-fact gated); opens a pending deploy — does not auto-write /sites' }, use_model: { type: 'boolean', description: 'let the local model rewrite the copy strings (structure never changes)' }, vertical: { type: 'string', enum: ['hospitality', 'clinic', 'restaurant', 'professional', 'retail'], description: 'starter site only: which kind of business (default hospitality)' }, locales: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'starter site only: language codes, e.g. [\"en\", \"fr\", \"es\"]' }, request_url: S('clinic starter only: https URL the appointment request form posts to'), brief: { type: 'object', description: 'a whole brief for server/media/site-spec.js (overrides the starter fields)' }, strict_translations: { type: 'boolean', description: 'fail the build while any machine translation still needs review' } }, ['slug']),
+      run: async (a, ctx = {}) => {
         const sb = await import('../media/site-builder.js');
+        const cms = await import('../site-cms/index.js');
         const slug = slugify(a.slug); if (!slug) return { error: 'slug is required' };
-        let spec = a.spec, baseDir = REPO_ROOT;
-        if (!spec && a.spec_path) { const file = underRoots(a.spec_path); const sj = readJsonFile(file, 'spec'); if (sj.error) return { error: sj.error }; spec = sj.value; baseDir = dirname(file); }
-        let brief = null;
-        if (!spec && (a.brief || a.vertical)) {
-          const ss = await import('../media/site-spec.js');
-          const b = a.brief && typeof a.brief === 'object' ? a.brief : { vertical: a.vertical, brand: { name: clip(a.brand_name, 80), ...(a.tagline ? { tagline: clip(a.tagline, 200) } : {}) }, city: clip(a.city, 80), ...(Array.isArray(a.locales) && a.locales.length ? { locales: a.locales.slice(0, 8).map(x => clip(x, 12)) } : {}), ...(a.booking_url ? { bookingUrl: a.booking_url } : {}), ...(a.request_url ? { requestUrl: a.request_url } : {}), contact: { address: { city: clip(a.city, 80) } } };
-          const imageDir = join(DATA_DIR, 'site-sources', slug);
-          try { const r = await ss.briefToSpec(b, { imageDir, useModel: !!a.use_model, strictTranslations: !!a.strict_translations }); spec = r.spec; brief = r.report; } catch (e) { return { error: clip(e.message, 1500), problems: e.problems }; }
-          baseDir = imageDir;
+        const by = `hermes:${ctx?.agent?.id || ctx?.agentId || 'agent'}`;
+        const wantsRebuild = !!(a.spec || a.spec_path || a.brief || a.vertical || a.brand_name);
+        // publish:true alone reuses the CMS site already wrapped in — never regenerates starter invent-facts
+        if (a.publish && !wantsRebuild) {
+          try {
+            const pv = await cms.preview(slug);
+            const blocked = sb.publishProblems(cms.assembleSpec(slug));
+            const base = {
+              slug, cms: true, ungated: false, published: false,
+              url: `http://127.0.0.1:${SERVER_PORT}${pv.url}`, previewUrl: pv.url, dir: pv.build.outDir,
+              pages: pv.build.pages.length, publishable: blocked.length === 0, publishBlocked: blocked.length,
+              problems: blocked.length ? blocked : undefined,
+              note: 'CMS preview refreshed. Live /sites was not written.',
+            };
+            try {
+              const pub = await cms.publish(slug, { gate: { lighthouse: a.gate === true }, requestedBy: by });
+              return {
+                ...base, publishable: true, problems: undefined, publishBlocked: 0,
+                deploy: { id: pub.deploy.id, status: pub.deploy.status, siteRoot: pub.deploy.siteRoot },
+                gate: pub.gate || 'skipped lighthouse',
+                note: 'CMS publish opened a pending deploy. Approve it for a signed receipt before /sites updates.',
+              };
+            } catch (e) {
+              return { ...base, error: clip(e.message, 1500), problems: e.problems || blocked, publishBlocked: (e.problems || blocked).length, note: 'Publish refused (invent-fact / gate). Live /sites was not written.' };
+            }
+          } catch (e) { return { error: clip(e.message, 1500), problems: e.problems }; }
         }
-        if (!spec) { if (!a.brand_name) return { error: 'give spec, spec_path, brief, vertical or brand_name' }; const imageDir = join(DATA_DIR, 'site-sources', slug); spec = await sb.defaultHotelSpec({ name: clip(a.brand_name, 80), city: clip(a.city, 80), tagline: a.tagline ? clip(a.tagline, 200) : undefined, bookingUrl: a.booking_url || undefined, imageDir }); baseDir = imageDir; }
+        let spec = a.spec, baseDir = REPO_ROOT, brief = null, alreadyInCms = false;
+        if (!spec && a.spec_path) { const file = underRoots(a.spec_path); const sj = readJsonFile(file, 'spec'); if (sj.error) return { error: sj.error }; spec = sj.value; baseDir = dirname(file); }
+        if (!spec && (a.brief || a.vertical)) {
+          const b = a.brief && typeof a.brief === 'object' ? a.brief : { vertical: a.vertical, brand: { name: clip(a.brand_name, 80), ...(a.tagline ? { tagline: clip(a.tagline, 200) } : {}) }, city: clip(a.city, 80), ...(Array.isArray(a.locales) && a.locales.length ? { locales: a.locales.slice(0, 8).map(x => clip(x, 12)) } : {}), ...(a.booking_url ? { bookingUrl: a.booking_url } : {}), ...(a.request_url ? { requestUrl: a.request_url } : {}), contact: { address: { city: clip(a.city, 80) } } };
+          try {
+            const r = await cms.createSiteFromBrief(slug, b, { by, useModel: !!a.use_model });
+            brief = r.brief; spec = cms.assembleSpec(slug); baseDir = r.baseDir; alreadyInCms = true;
+          } catch (e) { return { error: clip(e.message, 1500), problems: e.problems }; }
+        }
+        if (!spec) {
+          if (!a.brand_name) return { error: 'give spec, spec_path, brief, vertical or brand_name' };
+          const media = join(cms.siteDir(slug), 'media');
+          mkdirSync(media, { recursive: true });
+          spec = await sb.defaultHotelSpec({ name: clip(a.brand_name, 80), city: clip(a.city, 80), tagline: a.tagline ? clip(a.tagline, 200) : undefined, bookingUrl: a.booking_url || undefined, imageDir: media });
+          baseDir = media;
+        }
         let copy = { used: false, changed: 0 };
         if (a.use_model && !brief) { const r = await sb.writeCopy(spec, msgs => chatOllama(msgs, { priority: 'goal', label: 'hermes:site_build', temperature: 0.5, maxTokens: 3000, format: 'json' })); spec = r.spec; copy = { used: r.used, changed: r.changed }; }
-        const outDir = join(SITES_DIR, slug);
         try {
-          const build = await sb.buildSite(spec, { outDir, baseDir, allowPath: a.spec || a.spec_path ? underRoots : undefined, strictTranslations: !!a.strict_translations });   // caller-named images must sit under the allowed roots
-          const gate = a.gate ? await sb.runQualityGate(outDir) : null;
-          return { slug, url: `http://127.0.0.1:${SERVER_PORT}/sites/${slug}/`, dir: outDir, pages: build.pages.length, locales: build.locales, images: build.images, contrastAdjustments: build.contrast.adjustments, notes: build.notes, copy, ...(brief ? { brief, needsReview: build.translations?.needsReview || 0 } : {}), gate: gate ? { ok: gate.ok, lighthouseMin: gate.lighthouse?.min, axe: gate.axe && { violations: gate.axe.violations, serious: gate.axe.serious, critical: gate.axe.critical }, failures: gate.failures } : 'not run (pass gate: true)', note: 'Served locally only. Nothing was published to the internet.' };
+          // Wrap through CMS — never write data/sites/<slug> from this tool (invent-fact + receipt stay on the CMS publish path).
+          if (!alreadyInCms) cms.importSite(slug, spec, { baseDir, by });
+          const pv = await cms.preview(slug);
+          const build = pv.build;
+          const blocked = sb.publishProblems(cms.assembleSpec(slug));
+          const liveDir = join(SITES_DIR, slug);
+          const gate = a.gate ? await sb.runQualityGate(build.outDir) : null;
+          const out = {
+            slug, cms: true, ungated: false, published: false,
+            url: `http://127.0.0.1:${SERVER_PORT}${pv.url}`,
+            previewUrl: pv.url, dir: build.outDir,
+            pages: build.pages.length, locales: build.locales, images: build.images,
+            contrastAdjustments: build.contrast.adjustments, notes: build.notes, copy,
+            publishable: blocked.length === 0, publishBlocked: blocked.length, problems: blocked.length ? blocked : undefined,
+            ...(brief ? { brief, needsReview: build.translations?.needsReview || 0 } : {}),
+            gate: gate ? { ok: gate.ok, lighthouseMin: gate.lighthouse?.min, axe: gate.axe && { violations: gate.axe.violations, serious: gate.axe.serious, critical: gate.axe.critical }, failures: gate.failures } : 'not run (pass gate: true)',
+            note: 'Wrapped into Site CMS preview. Live /sites was not written. Clear invent-fact blockers in Site CMS, then publish + approve for a signed receipt.',
+          };
+          if (existsSync(join(liveDir, 'index.html'))) {
+            // A prior receipted deploy may exist; this tool still did not overwrite it.
+            out.liveUrl = `http://127.0.0.1:${SERVER_PORT}/sites/${slug}/`;
+            out.note += ' An earlier live deploy (if any) was left untouched.';
+          }
+          if (a.publish) {
+            try {
+              const pub = await cms.publish(slug, {
+                gate: { lighthouse: a.gate === true },
+                requestedBy: `hermes:${ctx?.agent?.id || ctx?.agentId || 'agent'}`,
+              });
+              return {
+                ...out, publishable: true, problems: undefined, publishBlocked: 0,
+                deploy: { id: pub.deploy.id, status: pub.deploy.status, siteRoot: pub.deploy.siteRoot },
+                gate: pub.gate || out.gate,
+                note: 'CMS publish opened a pending deploy. Approve it in Site CMS for a signed receipt before /sites is updated. Invent-fact gates were enforced.',
+              };
+            } catch (e) {
+              return {
+                ...out, error: clip(e.message, 1500), problems: e.problems || blocked,
+                publishBlocked: (e.problems || blocked).length,
+                note: 'CMS preview is ready, but publish was refused (invent-fact / gate). Fix blockers in Site CMS; live /sites was not written.',
+              };
+            }
+          }
+          return out;
         } catch (e) { return { error: clip(e.message, 1500), problems: e.problems }; }
       } },
     { name: 'hermes.morning_brief', description: 'One-page status of the whole organism from live data: goals executed and their quality, agent run errors, capability g-score, open self-audit findings, what is waiting on Vaughn (approvals, code branches), active skills, and what was seen in the world. Facts only, no model call.',
@@ -448,7 +543,7 @@ export function createHermesTools() {
 /** All 33 Hermes skills from the manifest, mapped honestly onto this system. */
 export const HERMES_SKILLS = [
   ['canvas', 'productivity', 'not_built', null, 'Needs your Canvas LMS token and school URL — say the word and it is a small authenticated client.'],
-  ['here-now', 'productivity', 'covered', 'hermes.site_publish', 'Local staging and instant publish to /sites/. Cloud-drive push is not built.'],
+  ['here-now', 'productivity', 'covered', 'hermes.site_publish', 'Ungated drafts under /site-drafts only; live /sites needs CMS invent-fact + receipt. Cloud-drive push is not built.'],
   ['live-dashboard', 'productivity', 'built', 'hermes.morning_brief', 'Facts-only briefing from live data; schedule it with the automations cron.'],
   ['shopify', 'productivity', 'existing', 'commerce tools', 'Chandra already has 17 commerce tools on the Shopify Admin API; writes need approval.'],
   ['telephony', 'productivity', 'not_built', null, 'Every SMS/voice gateway is a paid API — excluded by the no-paid-APIs rule.'],
@@ -477,10 +572,10 @@ export const HERMES_SKILLS = [
   ['rest-graphql-debug', 'software', 'built', 'hermes.api_get / hermes.api_request', 'GET diagnostics are free; non-GET requests stop for approval.'],
   ['subagent-driven-development', 'software', 'existing', 'delegate_to_agent / swarm', 'Fleet delegation, swarm and the verifier loop cover staged builds with gates.'],
   ['cloudflare-temporary-deploy', 'web', 'not_built', null, 'cloudflared is not installed, and exposing this loopback-only server to the internet should be your explicit call.'],
-  ['publish-site', 'web', 'built', 'hermes.site_publish', 'Local static hosting at /sites/<slug>/.'],
+  ['publish-site', 'web', 'built', 'hermes.site_publish', 'Ungated /site-drafts staging; receipted live /sites goes through Site CMS.'],
   ['har-derived-api-client', 'web', 'built', 'hermes.har_to_client', 'From a saved HAR file; capture itself is done in your browser DevTools.'],
   ['page-agent', 'web', 'covered', 'home command bridge', 'The home screen now drives a tool-holding agent; in-page DOM control of other sites is not built.'],
-  ['scrollcraft', 'web', 'built', 'hermes.scrollpage', 'Scroll-driven landing page generator. Video-frame encoding is not built.'],
+  ['scrollcraft', 'web', 'built', 'hermes.scrollpage', 'Scroll landing as ungated /site-drafts draft. Video-frame encoding is not built.'],
 ].map(([skill, category, status, tool, note]) => ({ skill, category, status, tool, note }));
 
 export function hermesStatus() {
@@ -622,8 +717,24 @@ export function installHermesRoutes(app, { express } = {}) {
   // media bytes go through /api so the dev proxy and the built client both reach them same-origin
   app.get('/api/hermes/artifacts/media', (req, res, next) => { try { const f = mediaFile(String(req.query.kind || ''), String(req.query.id || '')); if (!f) return res.status(404).json({ error: 'media not found' }); res.setHeader('Content-Type', f.mime); res.setHeader('X-Content-Type-Options', 'nosniff'); if (f.mime === 'image/svg+xml') res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox"); res.setHeader('Cache-Control', 'private, max-age=3600'); res.sendFile(f.path, err => { if (err && !res.headersSent) next(err); }); } catch (e) { next(e); } });
   app.get('/api/hermes/artifacts/read', route((req, res) => { const a = readArtifact(String(req.query.kind || ''), String(req.query.id || '')); return a ? res.json(a) : res.status(404).json({ error: 'artifact not found' }); }));
-  app.get('/api/hermes/sites', route((req, res) => { let sites = []; try { sites = readdirSync(SITES_DIR, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => ({ slug: d.name, url: `/sites/${d.name}/` })); } catch (_) { /* no sites yet */ } res.json({ sites }); }));
+  app.get('/api/hermes/sites', route((req, res) => {
+    let sites = [], drafts = [];
+    try { sites = readdirSync(SITES_DIR, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => ({ slug: d.name, url: `/sites/${d.name}/`, live: true })); } catch (_) { /* no sites yet */ }
+    try { drafts = readdirSync(DRAFTS_DIR, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => ({ slug: d.name, url: `/site-drafts/${d.name}/`, ungated: true })); } catch (_) { /* none */ }
+    res.json({ sites, drafts });
+  }));
   // operator call of a safe tool; approval-labelled tools only run through an agent's approval flow
   app.post('/api/hermes/run/:tool', route(async (req, res) => { const t = tools.find(x => x.name === req.params.tool); if (!t) return res.status(404).json({ error: 'unknown hermes tool' }); if (t.risk !== 'safe') return res.status(403).json({ error: 'this tool needs approval — call it through an agent' }); res.json(await t.execute({ args: req.body || {} }, { agentId: 'operator' })); }));
-  if (express) { mkdirSync(SITES_DIR, { recursive: true }); app.use('/sites', express.static(SITES_DIR, { index: 'index.html', dotfiles: 'ignore', fallthrough: true, setHeaders: res => { res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Content-Security-Policy', "default-src 'self' 'unsafe-inline' data:; connect-src 'none'"); } })); }
+  if (express) {
+    const siteHeaders = res => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'self' 'unsafe-inline' data:; connect-src 'none'");
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    };
+    mkdirSync(SITES_DIR, { recursive: true });
+    mkdirSync(DRAFTS_DIR, { recursive: true });
+    app.use('/sites', express.static(SITES_DIR, { index: 'index.html', dotfiles: 'ignore', fallthrough: true, setHeaders: siteHeaders }));
+    // Ungated Hermes drafts — same opaque-origin sandbox as /sites (mounted in app.js), never invent-fact cleared.
+    app.use('/site-drafts', (req, res, next) => { res.setHeader('X-Chandra-Site-Draft', 'ungated'); next(); }, express.static(DRAFTS_DIR, { index: 'index.html', dotfiles: 'ignore', fallthrough: true, setHeaders: siteHeaders }));
+  }
 }

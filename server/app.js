@@ -90,6 +90,7 @@ function background(work) {
 app.use((_req,res,next)=>ready?next():res.status(503).json({error:'Local runtime is starting or stopping'}));
 app.use(localBoundary);
 app.use('/sites', sitesSandbox); // agent-published pages run as an opaque origin (server/sites-sandbox.js)
+app.use('/site-drafts', sitesSandbox); // ungated Hermes drafts — same opaque-origin sandbox; not invent-fact / receipt cleared
 app.use('/api', (req, res, next) => {
   if (req.path === '/health' && req.method === 'GET') return next();
   return requireScopedApiAuth()(req, res, next); // read / run / admin by method and route (server/mcp/auth.js)

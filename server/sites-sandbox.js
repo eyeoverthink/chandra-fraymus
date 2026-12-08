@@ -1,15 +1,13 @@
 // Agent-published pages (/sites/**) run as an opaque origin (red-team R2, 2026-12-07).
 //
-// hermes.site_publish / scrollpage / site-builder write agent-authored HTML+JS under data/sites and it is served from
-// Chandra's own origin. Its old CSP (connect-src 'none') did not stop script from window.open()-ing a same-origin
-// /api page and calling that window's fetch(); loopback trust then accepted admin writes (POST /api/mcp/import →
-// process spawn). A CSP `sandbox` directive without allow-same-origin gives the document an opaque origin: it cannot
-// reach any same-origin window, its requests carry `Origin: null` (refused by localBoundary) and Sec-Fetch-Site
-// cross-site (refused for admin writes in server/mcp/auth.js).
+// hermes.site_publish / scrollpage stage ungated HTML under data/site-drafts (served at /site-drafts); receipted business
+// sites land under data/sites only via Site CMS invent-fact + approved deploy. Page-kit / worlds still write /sites.
+// Agent-authored HTML+JS on Chandra's origin used to bypass connect-src 'none' via window.open() + that window's fetch()
+// for unauthenticated loopback admin writes. A CSP `sandbox` without allow-same-origin makes the document opaque:
+// Origin: null (refused by localBoundary) and Sec-Fetch-Site cross-site (refused for admin writes in mcp/auth.js).
 //
-// The static handler that serves /sites lives in server/hermes/free-tools.js and sets its own CSP header, so this
-// middleware hooks writeHead (the last moment before headers go out, the way `on-headers` does) and makes sure
-// whatever CSP is present also carries the sandbox directive. Mounted in server/app.js before every /sites route.
+// Static handlers in server/hermes/free-tools.js set their own CSP; this middleware hooks writeHead so whatever CSP is
+// present also carries the sandbox directive. Mounted in server/app.js before /sites and /site-drafts.
 
 export const SITES_SANDBOX = 'sandbox allow-scripts allow-forms allow-popups-to-escape-sandbox';
 const DEFAULT_SITES_CSP = "default-src 'self' 'unsafe-inline' data:; connect-src 'none'";
