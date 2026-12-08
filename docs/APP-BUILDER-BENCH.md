@@ -53,6 +53,8 @@ node scripts/app-bench.mjs --root /path/to/bench --grade /path/to/bench/runs/<st
 
 Results land in `<root>/runs/<stamp>/results.md` (hidden acceptance pass count is the headline score). A spec **passes only** when its hidden acceptance test is green — the model’s own tests are reported but do not alone count as a pass.
 
+Since gauntlet r7 fix P1, each row of `results.json` also has `p1`: the retry / fix-round prompt cap (`promptCap`, default 6,000 characters, `APP_BUILDER_FIX_PROMPT_CHARS` overrides, never above ~40% of the model context the pool reports), how many capped prompts were sent and the largest (`capPrompts`, `maxPromptChars`, `overCap` must be 0), the files put back because an attempt left them unparseable (`parseRestores`), the builder's whole-file rewrites (`rewrites`), failed find/replace edits (`replaceFailures`), milestone attempts that died on `budget_context`, and the end-of-build parse check (`finalParse`). The log prints the same as one `prompts/parse:` line per spec. A build whose test run exits 0 with no passing test is `completed_tests_failing` (`tests.reason: no_tests_passed`), never `completed`.
+
 ## Glossary / home path
 
 “Build an app” / “app builder” / “milestone build” pins `app.propose` via `server/fleet/glossary.js`. The tool only **plans**; approve with `POST /api/agent/apps/:id/approve` (App Builds panel).

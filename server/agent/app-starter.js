@@ -7,12 +7,12 @@
 //   - esmFixup / fixProjectEsm: rewrite simple CommonJS (const x = require('y'), module.exports = ..., exports.x = ...)
 //     to import/export in an ES-module project, and add a missing .js to relative imports; every rewrite is reported;
 //   - importProblems: `import { a } from './x.js'` where x.js does not export a (Node fails the whole file at load);
-//   - retryGoal / createFilesGoal: the small, fresh context a retry, a fix round or a "create X" step gets.
+//   - retryGoal / rewritePrompt / createFilesGoal: the small, fresh, capped context a retry, a fix round, a whole-file
+//     rewrite or a "create X" step gets (r7 P1: retry and fix prompts never exceed fixPromptCap characters).
 import path from 'node:path';
 import * as fs from 'node:fs/promises';
 
 const clip = (text, n) => { const s = String(text ?? ''); return s.length > n ? `${s.slice(0, n)}\n…[${s.length - n} more characters]` : s; };
-const tailClip = (text, n) => { const s = String(text ?? ''); return s.length > n ? `…${s.slice(-n)}` : s; };
 
 // ── starter project ───────────────────────────────────────────────────────────────────────────────────
 
@@ -369,43 +369,167 @@ export function filesMentioned(texts, project, known) {
   return out;
 }
 const planLines = plan => plan.milestones.map(m => `${m.index + 1}. [${m.kind}] ${m.title}: ${m.paths.join(', ')}`).join('\n');
-function fileBlocks(project, files, budget) {
-  const blocks = [];
-  let left = budget;
-  // a file is shown whole or not at all: a clipped file was copied back with its "…" marker by qwen3:14b (r6 bench)
-  for (const { path: rel, content } of files) {
-    const text = String(content ?? '');
-    if (text.length > Math.min(left, 7000)) { blocks.push(`--- ${project}/${rel} (${text.length} characters, not shown here: workspace.read it before changing it)`); continue; }
-    blocks.push(`--- ${project}/${rel} (current content, complete)\n${text}`);
-    left -= text.length;
+// ── r7 P1 (gauntlet r7 app, 2026-12-08): retry and fix-round prompts under a hard character cap ────────────────────
+// The r7 bench ran out of context 9 times (fix-round goals of 10,500–14,900 characters on a 16k window, plus the tool
+// schemas and the turn's own writes). A retry or fix round now gets ONLY: the plan item, the builder's problems, the
+// first failing test (its ✖ line, the error and the top of its stack), and the file(s) it is about — whole when they
+// fit, else an excerpt around the failing line. The spec comes last, clipped to whatever room is left. Never the whole
+// repo, never the full test log, never the earlier conversation.
+
+/** Default cap, in characters, of a retry / fix-round prompt (APP_BUILDER_FIX_PROMPT_CHARS overrides; see fixPromptCap). */
+export const FIX_PROMPT_CHARS = 6000;
+/** Files up to this many lines are rewritten whole (workspace.write, or the builder's rewrite step) instead of find/replace. */
+export const SMALL_FILE_LINES = 150;
+const MIN_PROMPT_CHARS = 1500;
+/** text clipped so the result, marker included, is at most n characters. */
+export function fit(text, n) {
+  const s = String(text ?? '');
+  if (s.length <= n) return s;
+  if (n <= 0) return '';
+  const marker = `\n…[clipped, ${s.length} characters in all]`;
+  return n > marker.length + 20 ? s.slice(0, n - marker.length) + marker : s.slice(0, n);
+}
+export const lineCount = text => (String(text ?? '').match(/\r\n|\n|\r/g)?.length ?? 0) + (String(text ?? '').length && !/[\r\n]$/.test(String(text)) ? 1 : 0);
+/**
+ * The first failing test of a node:test run (spec or TAP reporter): its ✖ / "not ok" line, the error under it and at
+ * most three stack lines. Falls back to the first error line, then to the end of the output.
+ */
+export function firstFailure(output, max = 1500) {
+  const text = String(output ?? '').replace(/\r\n?/g, '\n');
+  const lines = text.split('\n');
+  const marker = l => /^\s*(?:✖|not ok\b)/.test(l) && !/failing tests:/.test(l);
+  let start = lines.findIndex(marker);
+  if (start < 0) start = lines.findIndex(l => /\b(?:SyntaxError|TypeError|ReferenceError|RangeError|AssertionError|Error)\b/.test(l));
+  if (start < 0) { const t = text.trim(); return t.length > max ? `…${t.slice(-(max - 1))}` : t; }
+  const indent = l => /^\s*/.exec(l)[0].length, base = indent(lines[start]);
+  const out = [lines[start]];
+  let stack = 0;
+  for (let i = start + 1; i < lines.length && out.length < 40; i++) {
+    const l = lines[i];
+    if (/^\s*(?:✖|✔|﹣|not ok\b|ok \d|ℹ |# (?:tests|pass|fail|Subtest))/.test(l) && indent(l) <= base) break;
+    if (/^\s*at\s/.test(l) && ++stack > 3) continue;
+    out.push(l);
   }
-  return blocks.join('\n\n');
+  return fit(out.join('\n').replace(/\s+$/, ''), max);
+}
+/** Line numbers a problem or stack names for one file (e.g. "src/app.js:48:7", "app.js:48"). */
+function linesNamed(rel, texts) {
+  const base = rel.split('/').pop().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const out = [];
+  for (const text of texts) for (const m of String(text ?? '').matchAll(new RegExp(`${base}:(\\d+)`, 'g'))) out.push(Number(m[1]));
+  return out;
+}
+/** A window of the file around the first named line (or its start), at most max characters, never mid-line. */
+function excerpt(content, aroundLine, max) {
+  const lines = String(content).split(/\r?\n/);
+  const centre = Math.max(1, Math.min(lines.length, aroundLine || 1));
+  let from = centre - 1, to = centre;   // [from, to) zero-based
+  let size = (lines[from] ?? '').length + 1;
+  for (let grew = true; grew;) {
+    grew = false;
+    if (from > 0 && size + lines[from - 1].length + 1 <= max) { from--; size += lines[from].length + 1; grew = true; }
+    if (to < lines.length && size + lines[to].length + 1 <= max) { size += lines[to].length + 1; to++; grew = true; }
+  }
+  if (size > max) return null;
+  return { from: from + 1, to, total: lines.length, text: lines.slice(from, to).join('\n') };
+}
+/** The file blocks of a capped prompt: whole when a file fits, else an excerpt around the failing line, else a pointer. */
+function cappedFileBlocks(project, files, budget, hints) {
+  const blocks = new Array(files.length).fill(null);
+  const pointerOf = (rel, text) => `--- ${project}/${rel} (${text.length} characters, not shown here: workspace.read it before changing it)`;
+  let left = budget;
+  // whole files first (in order), so a big file's excerpt cannot crowd out a small file that fits whole
+  files.forEach(({ path: rel, content }, i) => {
+    const whole = `--- ${project}/${rel} (current content, complete)\n${String(content ?? '')}`;
+    if (whole.length + 2 <= left) { blocks[i] = whole; left -= whole.length + 2; }
+  });
+  const rest = files.map((f, i) => i).filter(i => blocks[i] === null);
+  rest.forEach((i, k) => {
+    const { path: rel, content } = files[i], text = String(content ?? '');
+    const share = Math.floor(left / (rest.length - k));
+    const headRoom = 160;
+    const ex = share > headRoom + 300 ? excerpt(text, linesNamed(rel, hints)[0], share - headRoom) : null;
+    const block = ex ? `--- ${project}/${rel}: ONLY lines ${ex.from}-${ex.to} of ${ex.total} (an excerpt, not the whole file; workspace.read it for the rest)\n${ex.text}` : pointerOf(rel, text);
+    if (block.length + 2 <= left) { blocks[i] = block; left -= block.length + 2; }
+  });
+  return blocks.filter(Boolean).join('\n\n');
 }
 /**
- * The goal of a retry or fix round: the spec (clipped), the plan, this milestone, the problems or the failing test output,
- * and ONLY the failing files' current content. No earlier conversation (the run gets a fresh conversation), which is what
- * overflowed the context on retries (gauntlet r5: budget_context on 2 of 3 builds).
+ * The goal of a retry or fix round, at most maxChars characters (default FIX_PROMPT_CHARS): the plan item, the problems,
+ * the first failing test and only the failing files; the spec last, clipped to the room left. Files under
+ * SMALL_FILE_LINES lines are to be rewritten whole; a file whose workspace.replace failed (avoidReplace) must not get the
+ * same find/replace again.
  */
-export function retryGoal({ request, plan, milestone, problems = [], testOutput = '', files = [], moduleLine = '', starterLine = '', maxFileChars = 9000 }) {
-  const p = request.project;
-  return `You are fixing one milestone of an app in the workspace folder "${p}/". Every path you use starts with "${p}/".
+export function retryGoal({ request, plan, milestone, problems = [], testOutput = '', files = [], moduleLine = '', notes = '', maxChars = FIX_PROMPT_CHARS, avoidReplace = [] }) {
+  const p = request.project, cap = Math.max(MIN_PROMPT_CHARS, Math.floor(maxChars));
+  const header = `You are fixing one milestone of an app in the workspace folder "${p}/". Every path you use starts with "${p}/".
 
-SPEC (the user's request, may be clipped):
-${clip(request.spec, 2500)}
-
-PLAN:
-${planLines(plan)}
-
-THIS MILESTONE (${milestone.index + 1} of ${plan.milestones.length}, ${milestone.kind}): ${milestone.title}
-${clip(milestone.goal, 1200)}
-${problems.length ? `\nPREVIOUS ATTEMPT OF THIS MILESTONE FAILED THE BUILDER'S CHECK:\n${problems.map(x => `- ${x}`).join('\n')}\n` : ''}${testOutput ? `\nFAILING TEST OUTPUT (last part):\n${tailClip(testOutput, 3000)}\n` : ''}
-${moduleLine}
-${starterLine}
-FILES TO FIX (their current content is below; you do not need to read them again):
-${files.length ? fileBlocks(p, files, maxFileChars) : '(none named: use workspace.list and workspace.read)'}
-
-Approved files: ${milestone.paths.map(x => `${p}/${x}`).join(', ')}.
-Fix exactly these problems. Replace a whole file with workspace.write {path, content, overwrite:true}; prefer that for any file with more than one change. Use workspace.replace {path, find, replace} only for one small change: find is a few exact lines from the content above and replace must differ from find. At most 8 tool calls per reply. Use only Node built-in modules unless packages are allowed. When done, reply with a short summary.`;
+THIS MILESTONE (${milestone.index + 1} of ${plan.milestones.length}, ${milestone.kind}): ${fit(milestone.title, 160)}
+${fit(milestone.goal, 600)}
+`;
+  const problemText = problems.length ? `\nPREVIOUS ATTEMPT OF THIS MILESTONE FAILED THE BUILDER'S CHECK:\n${problems.slice(0, 8).map(x => `- ${fit(x, 360)}`).join('\n')}\n` : '';
+  const failure = testOutput ? `\nFIRST FAILING TEST (the first failure and the top of its stack; fix its cause):\n${firstFailure(testOutput, 1400)}\n` : '';
+  const small = files.filter(f => lineCount(f.content) <= SMALL_FILE_LINES).map(f => `${p}/${f.path}`);
+  const noReplace = avoidReplace.map(f => `${p}/${f}`);
+  const footer = `
+Approved files: ${fit(milestone.paths.map(x => `${p}/${x}`).join(', '), 400)}.
+How to edit: ${small.length ? `rewrite ${small.join(', ')} WHOLE with ONE workspace.write {path, content, overwrite:true} each (complete file, no placeholders). ` : ''}${noReplace.length ? `workspace.replace on ${noReplace.join(', ')} already failed: do NOT repeat it; rewrite that file whole with workspace.write. ` : ''}For a file over ${SMALL_FILE_LINES} lines use workspace.replace {path, find, replace} with find copied exactly from the file; if find is not found, rewrite the file whole instead of retrying. At most 8 tool calls per reply. Use only Node built-in modules unless packages are allowed. When done, reply with a short summary.`;
+  const module = [moduleLine && fit(moduleLine, 400), notes && fit(notes, 900)].filter(Boolean).map(x => `\n${x}\n`).join('');
+  const fixed = header.length + problemText.length + failure.length + module.length + footer.length + 40;
+  const specMin = 300;
+  const fileBudget = Math.max(0, cap - fixed - specMin);
+  const fileText = files.length ? cappedFileBlocks(p, files, fileBudget, [...problems, testOutput]) : '';
+  const filesPart = `\nFILES TO FIX${files.length ? ' (current content below; you do not need to read them again unless only an excerpt is shown)' : ''}:\n${fileText || '(none named: use workspace.list and workspace.read)'}\n`;
+  const used = header.length + problemText.length + failure.length + module.length + filesPart.length + footer.length;
+  const specRoom = Math.min(1500, cap - used - 30);
+  const specPart = specRoom > 80 ? `\nSPEC (clipped):\n${fit(request.spec, specRoom - 18)}\n` : '';
+  const goal = `${header}${problemText}${failure}${module}${filesPart}${specPart}${footer}`;
+  return goal.length <= cap ? goal : goal.slice(0, cap);
+}
+/**
+ * The cap for one build's retry and fix-round prompts: the configured cap (option, else APP_BUILDER_FIX_PROMPT_CHARS,
+ * else FIX_PROMPT_CHARS), never more than ~40% of the model's context window (ctx tokens × ~2.5 characters), so the tool
+ * schemas, the turn's own writes and the reply still fit.
+ */
+export function fixPromptCap({ configured = null, ctx = null, env = process.env } = {}) {
+  const fromEnv = Number(env.APP_BUILDER_FIX_PROMPT_CHARS);
+  let cap = Number.isFinite(Number(configured)) && Number(configured) > 0 ? Number(configured) : Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : FIX_PROMPT_CHARS;
+  if (Number.isFinite(Number(ctx)) && Number(ctx) > 0) cap = Math.min(cap, Math.floor(Number(ctx) * 2.5 * 0.4));
+  return Math.max(MIN_PROMPT_CHARS, Math.floor(cap));
+}
+export const REWRITE_SYSTEM = 'You rewrite ONE source file of a small Node.js app. Reply with ONLY the complete new content of that file inside one fenced code block (```js ... ``` or ```json ... ```). No explanation before or after. Keep everything that already works; write complete code with no placeholders or "..." elisions.';
+/**
+ * The builder's whole-file rewrite step (no tools): one model reply with the complete new file. Used when the previous
+ * attempt left a file that does not parse (restored before this) or a workspace.replace on it failed, and the file is
+ * small. { messages, chars } within maxChars, or null when the file is too large to send whole (the caller then uses a
+ * capped tool run instead).
+ */
+export function rewritePrompt({ request, plan, milestone, file, content, reasons = [], testOutput = '', moduleLine = '', maxChars = FIX_PROMPT_CHARS, packagesAllowed = false }) {
+  const p = request.project, cap = Math.max(MIN_PROMPT_CHARS, Math.floor(maxChars));
+  const text = String(content ?? '');
+  const head = `FILE TO REWRITE: ${p}/${file} (${lineCount(text)} lines; its complete current content is below).
+THIS MILESTONE (${milestone.index + 1} of ${plan.milestones.length}, ${milestone.kind}): ${fit(milestone.title, 160)}
+${fit(milestone.goal, 500)}
+`;
+  const why = reasons.length ? `\nWHY (the previous attempt failed; its change to this file was undone):\n${reasons.slice(0, 6).map(r => `- ${fit(r, 360)}`).join('\n')}\n` : '';
+  const failure = testOutput ? `\nFIRST FAILING TEST:\n${firstFailure(testOutput, 1200)}\n` : '';
+  const rules = `\n${moduleLine ? `${fit(moduleLine, 300)}\n` : ''}${packagesAllowed ? '' : 'Use only Node built-in modules. '}Keep the exports other files import. Reply with the whole file in one code block.\n`;
+  const body = `\nCURRENT CONTENT OF ${p}/${file}:\n${text}\n`;
+  const base = REWRITE_SYSTEM.length + head.length + why.length + failure.length + rules.length + body.length;
+  if (base > cap) return null;
+  const specRoom = Math.min(1500, cap - base - 30);
+  const spec = specRoom > 80 ? `\nSPEC (clipped):\n${fit(request.spec, specRoom - 18)}\n` : '';
+  const user = `${head}${why}${failure}${spec}${body}${rules}`;
+  const messages = [{ role: 'system', content: REWRITE_SYSTEM }, { role: 'user', content: user }];
+  return { messages, chars: REWRITE_SYSTEM.length + user.length };
+}
+/** The file content in a rewrite reply: the longest fenced block, else the reply itself (thinking removed). */
+export function extractFileContent(reply) {
+  const text = String(reply ?? '').replace(/<think>[\s\S]*?<\/think>/g, '');
+  const blocks = [...text.matchAll(/```[\w.+-]*[ \t]*\r?\n([\s\S]*?)```/g)].map(m => m[1]);
+  const best = blocks.sort((a, b) => b.length - a.length)[0];
+  const out = (best ?? text).replace(/^\s*\n/, '');
+  return out.trim() ? `${out.replace(/\s+$/, '')}\n` : '';
 }
 /** The goal of the explicit "create X" step for planned files a milestone never created. */
 export function createFilesGoal({ request, plan, milestone, missing, existing = [], moduleLine = '' }) {

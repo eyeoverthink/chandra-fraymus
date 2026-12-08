@@ -2,6 +2,7 @@
 # audit and a secret scan of the new commits, on every push to master and every pull request.
 # r7 M-4 (2026-12-08): every action is pinned by full commit SHA (version in the comment) and the gitleaks image by
 # digest; the suites include the app builder's own tests (app-builder-r6 was red on master and outside this job).
+# r7 P1 (2026-12-08): and every other app-builder test file (agent-app-build*, app-builder-r7-p1).
 name: security
 
 on:
@@ -46,6 +47,8 @@ jobs:
           test/static.test.js
           test/tool-receipts.test.js
           test/app-builder-r6.test.js
+          test/app-builder-r7-p1.test.js
+          test/agent-app-build*.test.js
 
   audit:
     name: npm audit (production dependencies)
