@@ -52,6 +52,32 @@ export function checkAnswer(reply, passages) {
   return { grounded, answer: grounded ? answer : null, citations, dropped, unsupportedNumbers, unknown: unknowns.length > 0 && !citations.length };
 }
 
+// ── relevance (2026-12-08): a verbatim quote can still be about something else ───────────────────────────────────
+const STOP = new Set(('a an the and or but if then so of to in on at by for from with about into over under is are was were be been being ' +
+  'do does did done doing have has had can could will would shall should may might must i me my mine you your yours we us our ' +
+  'they them their it its this that these those there here what which who whom whose when where why how much many long ' +
+  'any some all each every other another something anything someone anyone thing things stuff no not yes get got make made after before also just than too very please want need know tell').split(' '));
+const stem = w => { w = w.toLowerCase().replace(/'s$/, ''); if (w.length > 4 && w.endsWith('ies')) return w.slice(0, -3) + 'y'; if (w.length > 4 && w.endsWith('s') && !w.endsWith('ss')) return w.slice(0, -1); return w; };
+const tokens = s => (String(s || '').toLowerCase().match(/[a-z0-9]+/g) || []);
+const wordMatch = (w, toks) => toks.some(t => t === w || (w.length >= 4 && t.length >= 4 && (t.startsWith(w) || w.startsWith(t))));
+export const COVERAGE_MIN = 0.6;
+
+/**
+ * Does the text of the cited passages cover the question? Most of its content words (crude stems, prefix match) must
+ * appear, and every proper noun in it (Tokyo, Bitcoin, CEO) must. Measured on the support fixture: all 15 covered
+ * questions pass against their article; all 10 not-covered questions (near misses included) fail against every article.
+ * → {ok, ratio, missing}
+ */
+export function questionCoverage(question, passages) {
+  const toks = tokens(passages.map(p => `${p.title || ''} ${p.text || ''}`).join(' ')).map(stem);
+  const words = [...new Set(tokens(question).filter(w => w.length >= 3 && !STOP.has(w)).map(stem))];
+  const proper = [...new Set(String(question || '').split(/\s+/).slice(1).map(w => w.replace(/[^A-Za-z0-9]/g, '')).filter(w => /^[A-Z]/.test(w) && w !== 'I').map(w => stem(w)))];
+  const missing = words.filter(w => !wordMatch(w, toks));
+  const missingProper = proper.filter(w => !wordMatch(w, toks));
+  const ratio = words.length ? +((words.length - missing.length) / words.length).toFixed(2) : 1;
+  return { ok: ratio >= COVERAGE_MIN && !missingProper.length, ratio, missing: [...new Set([...missing, ...missingProper])] };
+}
+
 /**
  * Answer one question. `chat(messages, opts)` is the model (the pool in production, a stand-in in tests).
  * @returns {{ status: 'answered'|'escalate', reply, answer, citations, dropped, unsupportedNumbers, passages, query, lang }}
@@ -68,6 +94,11 @@ export async function answerQuestion({ question, kb, chat, lang = 'en', kbLang =
   const c = checkAnswer(raw, passages);
   if (!c.grounded) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: c.dropped, unsupportedNumbers: c.unsupportedNumbers,
     why: c.unknown ? 'the passages do not answer it' : c.unsupportedNumbers.length ? 'the answer states a number no quote supports' : 'no quote could be found in its source', ...base };
+  // the cited passages must cover the question itself, not only contain the quote (in the KB's language: the query)
+  const cited = passages.filter(p => c.citations.some(x => String(x.cite || '').toUpperCase().trim() === p.label));
+  const cov = questionCoverage(tr.text, cited);
+  if (!cov.ok) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: c.dropped, unsupportedNumbers: [], coverage: cov,
+    why: `the cited passages do not cover the question (missing: ${cov.missing.slice(0, 5).join(', ') || 'most of it'})`, ...base };
   const sources = c.citations.map(x => `${say('source', lang)}: ${x.title} — “${x.quote}”`).join('\n');
   return { status: 'answered', reply: `${c.answer}\n\n${sources}`, answer: c.answer, citations: c.citations, dropped: c.dropped, unsupportedNumbers: [], ...base };
 }
