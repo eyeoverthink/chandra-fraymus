@@ -1844,6 +1844,14 @@ export function serveStatic(dir, { rewriteFrom } = {}) {
 
 export const GATE_THRESHOLDS = { performance: 95, accessibility: 95, 'best-practices': 95, seo: 95 };
 
+/** Only performance depends on machine load; a performance score under its threshold earns two more runs. */
+export const needsLighthouseRetry = (scores, thresholds = GATE_THRESHOLDS) => thresholds.performance != null && scores.performance < thresholds.performance;
+/** Per-category median of several Lighthouse runs (the lower middle value for an even count). */
+export function medianScores(runs) {
+  const keys = [...new Set(runs.flatMap(r => Object.keys(r)))];
+  return Object.fromEntries(keys.map(k => { const v = runs.map(r => r[k]).filter(x => typeof x === 'number').sort((a, b) => a - b); return [k, v[Math.floor((v.length - 1) / 2)]]; }));
+}
+
 function sitePages(dir) {
   return listHtml(dir).filter(f => basename(f) !== '404.html').map(f => '/' + relative(dir, f).split(sep).join('/').replace(/index\.html$/, ''));
 }
@@ -1925,7 +1933,7 @@ export async function checkLayout(outDir, { pages, widths = LAYOUT_WIDTHS, baseU
 
 // options: lighthouse (true), axe (true), layout (true: header/footer overlap at LAYOUT_WIDTHS), pages (all),
 // lighthousePages (all), thresholds, baseUrl (from site.json)
-export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {} } = {}) {
+export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {}, retryPauseMs = 15_000 } = {}) {
   outDir = resolve(outDir);
   if (!baseUrl) { try { baseUrl = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec?.baseUrl?.replace(/\/+$/, ''); } catch { /* no site.json */ } }
   const all = pages || sitePages(outDir);
@@ -1987,12 +1995,25 @@ export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: ru
       const port = Number(new URL(browser.wsEndpoint()).port);
       const lhPages = lighthousePages || all;
       const runs = [];
-      for (const p of lhPages) {
+      const runOnce = async p => {
         const r = await lighthouse(srv.origin + p, { port, output: 'json', logLevel: 'error', onlyCategories: Object.keys(thresholds), formFactor: 'mobile' });
-        const lhr = r.lhr;
-        const scores = Object.fromEntries(Object.keys(thresholds).map(k => [k, Math.round((lhr.categories[k]?.score ?? 0) * 100)]));
+        return { lhr: r.lhr, scores: Object.fromEntries(Object.keys(thresholds).map(k => [k, Math.round((r.lhr.categories[k]?.score ?? 0) * 100)])) };
+      };
+      for (const p of lhPages) {
+        let { lhr, scores } = await runOnce(p);
+        // performance depends on machine load: a failing score is re-run twice and judged on the median (2026-12-08)
+        let perfRuns = null;
+        if (needsLighthouseRetry(scores, thresholds)) {
+          // spaced out: a load burst (a server restart beside the build, 2026-12-08) lasts longer than three back-to-back runs
+          const pause = () => new Promise(r => setTimeout(r, Math.max(0, Number(retryPauseMs) || 0)));
+          const more = [];
+          for (let k = 0; k < 2; k++) { await pause(); more.push(await runOnce(p)); }
+          perfRuns = [scores.performance, ...more.map(m => m.scores.performance)];
+          scores = medianScores([scores, ...more.map(m => m.scores)]);
+          log(`lighthouse ${p}: performance re-run (${perfRuns.join(', ')}) → median ${scores.performance}`);
+        }
         const failing = Object.values(lhr.audits).filter(a => a.score !== null && a.score < 0.9 && a.scoreDisplayMode === 'binary').map(a => a.id);
-        runs.push({ page: p, scores, lcpMs: Math.round(lhr.audits['largest-contentful-paint']?.numericValue || 0), cls: lhr.audits['cumulative-layout-shift']?.numericValue ?? null, tbtMs: Math.round(lhr.audits['total-blocking-time']?.numericValue || 0), failingAudits: failing, runWarnings: lhr.runWarnings });
+        runs.push({ page: p, scores, lcpMs: Math.round(lhr.audits['largest-contentful-paint']?.numericValue || 0), cls: lhr.audits['cumulative-layout-shift']?.numericValue ?? null, tbtMs: Math.round(lhr.audits['total-blocking-time']?.numericValue || 0), failingAudits: failing, runWarnings: lhr.runWarnings, ...(perfRuns ? { performanceRuns: perfRuns } : {}) });
         for (const [k, min] of Object.entries(thresholds)) if (scores[k] < min) result.failures.push(`lighthouse ${k} ${scores[k]} < ${min} on ${p}${failing.length ? ` (failing: ${failing.join(', ')})` : ''}`);
         log(`lighthouse ${p}: ${JSON.stringify(scores)}`);
       }
