@@ -1,9 +1,10 @@
 import {
   startRun, decideApproval, cancelRun, listAgents, getAgent,
   saveAgentManifest, resetAgentManifest, listThreads, getThread,
-  getQueueStatus, reloadManifests, fleetToolNames, modelPoolStatus, searchSharedTools, listSharedTools, lastModelCall,
+  getQueueStatus, reloadManifests, fleetToolNames, modelPoolStatus, searchSharedTools, listSharedTools, lastModelCall, getStaffAlerts,
 } from './runtime.js';
 import { poolModels } from '../intelligence/model-pool.js';
+import { installStaffAlertRoutes } from './staff-alerts.js';
 
 /** An approval decision from a request body: true, false, or null when it does not say clearly (then nothing runs). */
 export function approvalDecision(body) {
@@ -16,6 +17,8 @@ export function approvalDecision(body) {
 
 export function installFleetRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
+  // staff alerts (emergencies raised by clinical agents): list, acknowledge, verify the receipt
+  installStaffAlertRoutes(app, getStaffAlerts);
 
   // Backward-compatible alias used by older UI code.
   app.get('/api/fleet', route((req, res) => {
