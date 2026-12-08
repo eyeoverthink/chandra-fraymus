@@ -5,6 +5,7 @@ const WIDGETS = [
   { id: 'system', label: 'System Health', icon: '◈', color: '#22c55e', panel: 'dashboard' },
   { id: 'intelligence', label: 'Intelligence', icon: '♦', color: '#f59e0b', panel: 'intelligence' },
   { id: 'fleet', label: 'Agent Fleet', icon: '⚡', color: '#6366f1', panel: 'fleet' },
+  { id: 'agency', label: 'Agency Frame', icon: '▭', color: '#94a3b8', action: 'agency' },
   { id: 'workflows', label: 'Workflows', icon: '⬡', color: '#8b5cf6', action: 'canvas' },
   { id: 'commerce', label: 'Commerce', icon: '◆', color: '#ec4899', panel: 'commerce' },
   { id: 'memory', label: 'Memory / RSI', icon: '◇', color: '#a78bfa', panel: 'vertiso' },
@@ -278,6 +279,7 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
   const handleClick = (w) => {
     if (w.action === 'canvas') onNavigate?.('canvas');
     else if (w.action === 'create') onNavigate?.('create');
+    else if (w.action === 'agency') onNavigate?.('agency');
     else if (w.panel) onOpenDrawer?.(w.panel, w.label);
   };
 

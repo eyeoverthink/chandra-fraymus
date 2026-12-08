@@ -57,7 +57,7 @@ import { installCardLedgerRoutes, backfillCardLedger, pruneCardLedger, withOrigi
 import { installFleetRoutes } from './fleet/routes.js';
 import { installMcpEndpoint } from './mcp/server.js';
 import { installOAuthRoutes, installAccessRoutes } from './mcp/auth.js';
-import { getImportedTools } from './mcp/client.js';
+import { getImportedTools, mcpServers } from './mcp/client.js';
 import { createBrowserTools } from './browser/tools.js';
 import { installBrowserRoutes } from './browser/routes.js';
 import { installExtensionRoutes } from './browser/extension-bridge.js';
@@ -74,6 +74,10 @@ import { createCommerceTools } from './commerce/tools.js';
 import { installCommerceRoutes } from './commerce/routes.js';
 import { createStreamingTools } from './streaming/tools.js';
 import { installStreamingRoutes } from './streaming/routes.js';
+import { getIdentityPublicKey } from './streaming/mint.js';
+import { installAgencyFrameRoutes } from './agency-frame/routes.js';
+import { listEntities as listCastEntities } from './cast/store.js';
+import { browserStatus } from './browser/service.js';
 import { createCreationTools } from './creation/tools.js';
 import { installCreationRoutes } from './creation/routes.js';
 import { installFraymusOsRoutes } from './fraymus-os/index.js';
@@ -570,6 +574,64 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installChainRoutes(app, { broadcast, memoryBridge });
   app.use(musicRouter);
   installStreamingRoutes(app, { broadcast, memoryBridge, db, obsBridge });
+  // P0 Agency Frame: in-app hollow rim + docked Chandra surfaces (not an OS overlay)
+  installAgencyFrameRoutes(app, {
+    health: () => desktop.health(),
+    listTools: () => {
+      try { return getImportedTools() || []; }
+      catch (e) { console.error('agency-frame mcp tools:', e.message); return []; }
+    },
+    listServers: () => {
+      try { return mcpServers() || []; }
+      catch (e) { console.error('agency-frame mcp servers:', e.message); return []; }
+    },
+    browserStatus: () => browserStatus(),
+    capabilities: async () => {
+      const caps = await agent.capabilities();
+      const preferredName = process.env.FRAYMUS_DEFAULT_MODEL || 'fraynix-dreamer-ultimate:8b';
+      const preferredModel = caps.models?.find(m => m.provider === 'ollama' && m.name === preferredName && m.allowed !== false && !m.cloud);
+      return {
+        ...caps,
+        localVision: { configured: true, model: 'gemma3:latest', mode: 'local-tool', accuracyVerified: false, desktopInputEnabled: false },
+        ...(preferredModel ? { preferredModel: { name: preferredModel.name, provider: 'ollama' } } : {}),
+      };
+    },
+    listEntities: ({ limit = 3 } = {}) => {
+      try {
+        const all = listCastEntities() || [];
+        return { entities: all.slice(0, Math.min(3, limit)), count: all.length };
+      } catch (e) {
+        console.error('agency-frame cast:', e.message);
+        return { entities: [], count: 0 };
+      }
+    },
+    // Catalog only unless a live check is injected — do not fake availability.
+    carbonStatus: async () => ({
+      available: false,
+      ok: false,
+      version: '1.0.0',
+      layers: [
+        { layer: 1, name: 'Nucleotide Base' },
+        { layer: 2, name: 'Codon Engine' },
+        { layer: 3, name: 'Plasmid Forge' },
+        { layer: 4, name: 'Organism' },
+      ],
+      capabilities: ['encode', 'decode', 'forge_plasmid', 'digest_plasmid', 'fasta_export', 'restriction_digest', 'checkpoint', 'restore'],
+    }),
+    identity: () => getIdentityPublicKey(),
+    listRecentRuns: ({ limit }) => {
+      try {
+        // No goals/titles — status pulse only (agent_runs lacks principal scoping).
+        return (agent.list?.() || []).slice(0, limit).map(r => ({
+          id: r.id, status: r.status, label: 'agent',
+          timestamp: r.createdAt || r.created_at || null,
+        }));
+      } catch (e) {
+        console.error('agency-frame runs:', e.message);
+        return [];
+      }
+    },
+  });
   installDeployRoutes(app, { broadcast, memoryBridge });
   installWorkspaceRoutes(app, { broadcast });
   installCommandRouter(app, { broadcast });
@@ -608,7 +670,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
       'visual-workflow-engine', '17-agent-fleet', 'mcp-server-gateway', 'mcp-client-bridge', 'cron-automations',
       'puppeteer-headless-browser', 'chrome-extension-bridge', 'vertiso-vector-memory', 'recursive-self-improvement',
       'event-driven-orchestration', 'agent-persistent-memory', 'system-health-monitor',
-      'agent-forge', 'workflow-synthesis', 'reflection-loop', 'nudp-mesh-protocol', 'sharp-image-engine', 'comfyui-bridge', 'ffmpeg-video-pipeline', 'tts-speech-engine', 'stt-transcription-engine', 'windows-media-ocr-pipeline', 'media-hub-panel', 'error-boundary-resilience', 'forge-synthesis-panel', 'system-settings-panel', 'notification-toasts', 'global-search', 'keyboard-shortcuts', 'agent-chat-panel', 'activity-timeline', 'system-metrics', 'agent-profiles', 'memory-browser', 'run-history', 'evolution-log', 'system-pulse', 'agent-leaderboard', 'agent-collaboration', 'edit-rebuild-pipeline', 'carbon-x-biological-encoding', 'social-distribution-engine', 'analytics-feedback-loop', 'ai-music-layer', 'commerce-learning-loop', 'smart-content-calendar', 'ab-testing-engine', 'trend-radar', 'audience-intelligence', 'content-repurposing', 'logic-chain', 'autonomous-goal-engine', 'intelligence-observatory', 'debate-protocol', 'adaptive-model-router', 'deep-integration-layer', 'self-healing-watchdog', 'plasmid-disaster-recovery', 'state-seek-on-boot', 'negative-control-verification', 'anti-invention-evidence-seals', 'hash-chained-record', 'strix-budget-laws', 'salvage-on-crash', 'consciousness-falsification-suite', 'writ-governed-tool-execution', 'clock-honesty-tagging', 'broadened-fossil-evolution', 'perspective-arena-mode', 'perspective-lens-toggle', 'perspective-continuity-plasmid', 'cross-tab-intelligence', 'content-nexus', 'fraymus-os'] }));
+      'agent-forge', 'workflow-synthesis', 'reflection-loop', 'nudp-mesh-protocol', 'sharp-image-engine', 'comfyui-bridge', 'ffmpeg-video-pipeline', 'tts-speech-engine', 'stt-transcription-engine', 'windows-media-ocr-pipeline', 'media-hub-panel', 'error-boundary-resilience', 'forge-synthesis-panel', 'system-settings-panel', 'notification-toasts', 'global-search', 'keyboard-shortcuts', 'agent-chat-panel', 'activity-timeline', 'system-metrics', 'agent-profiles', 'memory-browser', 'run-history', 'evolution-log', 'system-pulse', 'agent-leaderboard', 'agent-collaboration', 'edit-rebuild-pipeline', 'carbon-x-biological-encoding', 'social-distribution-engine', 'analytics-feedback-loop', 'ai-music-layer', 'commerce-learning-loop', 'smart-content-calendar', 'ab-testing-engine', 'trend-radar', 'audience-intelligence', 'content-repurposing', 'logic-chain', 'autonomous-goal-engine', 'intelligence-observatory', 'debate-protocol', 'adaptive-model-router', 'deep-integration-layer', 'self-healing-watchdog', 'plasmid-disaster-recovery', 'state-seek-on-boot', 'negative-control-verification', 'anti-invention-evidence-seals', 'hash-chained-record', 'strix-budget-laws', 'salvage-on-crash', 'consciousness-falsification-suite', 'writ-governed-tool-execution', 'clock-honesty-tagging', 'broadened-fossil-evolution', 'perspective-arena-mode', 'perspective-lens-toggle', 'perspective-continuity-plasmid', 'cross-tab-intelligence', 'content-nexus', 'fraymus-os', 'agency-frame'] }));
   const clientErrors = [];
   app.post('/api/client-error', express.json(), (req, res) => {
     const { message, stack, component, view, ts } = req.body || {};
