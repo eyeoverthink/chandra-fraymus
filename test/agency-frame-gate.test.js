@@ -207,13 +207,16 @@ async function restHarness(t) {
   const app = express();
   app.use(express.json());
   installAgencyFrameRoutes(app, {
-    health: async () => ({ available: false, configured: false }),
-    listTools: () => [],
-    listServers: () => [],
-    listEntities: () => ({ entities: [], count: 0 }),
-    carbonStatus: () => ({ available: false }),
-    identity: () => null,
-    capabilities: async () => ({ models: [] }),
+    health: async () => ({ available: true, configured: true, engine: 'windows-uia' }),
+    listTools: () => [{ name: 't1' }, { name: 't2' }],
+    listServers: () => [{ name: 'demo' }],
+    listEntities: () => ({ entities: [{ id: 'c1', name: 'Cast', status: 'ready' }], count: 1 }),
+    carbonStatus: () => ({ available: true, version: '1.0.0', layers: [1, 2, 3, 4] }),
+    identity: () => ({ pubkey: 'abcdef0123456789' }),
+    capabilities: async () => ({
+      models: [],
+      localVision: { configured: true, model: 'gemma3:latest', desktopInputEnabled: true },
+    }),
     browserStatus: () => ({ available: true, running: true, pages: [{}] }),
   });
   const server = await new Promise((resolve) => {

@@ -46,11 +46,14 @@ export function installFleetRoutes(app) {
   }));
 
   app.get('/api/fleet/threads', route((req, res) => {
-    res.json({ threads: listThreads(req.query.userId || 'local') });
+    // Authenticated principal owns threads; query userId only for unauthenticated loopback.
+    const userId = req.principal?.userId || req.query.userId || 'local';
+    res.json({ threads: listThreads(userId) });
   }));
 
   app.get('/api/fleet/threads/:id', route((req, res) => {
-    const thread = getThread(req.query.userId || 'local', req.params.id);
+    const userId = req.principal?.userId || req.query.userId || 'local';
+    const thread = getThread(userId, req.params.id);
     if (!thread) return res.status(404).json({ error: 'Thread not found' });
     res.json(thread);
   }));

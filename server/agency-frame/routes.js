@@ -24,7 +24,7 @@ import {
   resetSession as resetStoredSession,
   touchSession,
 } from './sessions.js';
-import { checkAgencyFrameToolAccess, classifyGatedTool, GATED_FAMILIES } from './gate.js';
+import { checkAgencyFrameToolAccess, classifyGatedTool, GATED_FAMILIES, honestForDock } from './gate.js';
 
 function principalKey(req) {
   return String(req?.principal?.userId || 'local');
@@ -138,12 +138,15 @@ export function installAgencyFrameRoutes(app, deps = {}) {
     const session = getOrCreate(owner);
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     try {
+      // Authorizing honesty comes from live probes — never trust caller-supplied bound/live/grant alone.
+      const probed = await surfaces();
+      const honest = honestForDock(body.surface, probed, body.honest);
       dockSurface(session, {
         slotId: body.slotId,
         surface: body.surface,
         label: body.label,
         source: body.source || 'manual',
-        honest: body.honest || 'bound',
+        honest,
         meta: body.meta,
       });
       touchSession(owner);
