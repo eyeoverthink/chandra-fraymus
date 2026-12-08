@@ -260,3 +260,33 @@ test('the portrait painter is told not to seat the person', async () => {
   const p = frontPrompt({ kind: 'character', description: 'Man, aged 30s; wearing a navy top and blue jeans' });
   assert.match(p.negative, /sitting/); assert.match(p.negative, /stool/); assert.match(p.negative, /chair/);
 });
+
+// 2026-12-07: clothing at any framing — an undescribed outer layer and a described bag were never checked
+const HIKER = 'a woman in her thirties with short brown hair, wearing a red fleece top, dark trousers and boots, carrying a green backpack';
+
+test('an outer layer the description does not give is refused, at head framing too', () => {
+  const r = { people: 1, facing: 'front', clothing: [{ item: 'jacket', colour: 'black' }, { item: 'fleece top', colour: 'red' }], held: [] };
+  for (const role of ['head', 'body']) {
+    const v = judgeView(r, HIKER, { role });
+    assert.ok(v.problems.some(p => /wears a jacket the description does not give/.test(p)), `${role}: ${v.problems}`);
+  }
+  // an open top read as a cardigan is not an extra outer layer when the description has no outer garment
+  assert.ok(!judgeView({ people: 1, facing: 'front', clothing: [{ item: 'cardigan', colour: 'red' }], held: [] }, HIKER, { role: 'head' }).problems.some(p => /description does not give/.test(p)));
+});
+
+test('a described bag is checked for colour, whether read as clothing or as held', () => {
+  const base = { people: 1, facing: 'back', clothing: [{ item: 'fleece top', colour: 'red' }, { item: 'trousers', colour: 'black' }, { item: 'boots', colour: 'brown' }], feet: true, pose: 'standing' };
+  assert.ok(judgeView({ ...base, held: ['a green backpack'] }, HIKER).ok, 'the right bag passes');
+  const asHeld = judgeView({ ...base, held: ['an orange backpack'] }, HIKER);
+  assert.ok(asHeld.problems.some(p => /backpack is orange.*green/.test(p)), asHeld.problems.join('; '));
+  const asWorn = judgeView({ ...base, clothing: [...base.clothing, { item: 'backpack', colour: 'blue' }], held: [] }, HIKER);
+  assert.ok(asWorn.problems.some(p => /backpack is blue.*green/.test(p)), asWorn.problems.join('; '));
+});
+
+test('a described backpack missing from a full-body back or side view is refused; a front view is not judged on it', () => {
+  const r = f => ({ people: 1, facing: f, clothing: [{ item: 'fleece top', colour: 'red' }], held: [], feet: true, pose: 'standing' });
+  assert.ok(judgeView(r('back'), HIKER).problems.some(p => /backpack is missing/.test(p)));
+  assert.ok(judgeView(r('side'), HIKER).problems.some(p => /backpack is missing/.test(p)));
+  assert.ok(!judgeView(r('front'), HIKER).problems.some(p => /backpack/.test(p)), 'straps may hide it from the front');
+  assert.ok(!judgeView(r('back'), HIKER, { role: 'head' }).problems.some(p => /backpack/.test(p)), 'out of frame at head framing');
+});
