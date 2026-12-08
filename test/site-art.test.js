@@ -24,7 +24,9 @@ const hashes = dir => readdirSync(dir).filter(f => /\.(jpe?g|png)$/.test(f)).map
 test('the setting comes from the brief: explicit setting/season win, else the words and cities in it', () => {
   assert.deepEqual(detectSetting(ALPINE, 'hospitality'), { setting: 'alpine', season: 'winter', accent: null });
   assert.equal(detectSetting({ brand: { name: 'Aurelia', tagline: 'Three houses on the Mediterranean' }, properties: [{ city: 'Nice' }, { city: 'Amalfi' }] }, 'hospitality').setting, 'coastal');
-  assert.equal(detectSetting({ brand: { name: 'Casa' }, contact: { address: { city: 'Firenze' } } }, 'hospitality').setting, 'city');
+  // round 7: a European old town is drawn as its own street of stone townhouses (eurocity), not a generic skyline
+  assert.equal(detectSetting({ brand: { name: 'Casa' }, contact: { address: { city: 'Firenze' } } }, 'hospitality').setting, 'eurocity');
+  assert.equal(detectSetting({ brand: { name: 'Hotel' }, contact: { address: { city: 'Chicago' } } }, 'hospitality').setting, 'city', 'other big cities keep the street scene');
   assert.equal(detectSetting({ brand: { name: 'Mesa Inn' }, properties: [{ city: 'Scottsdale' }] }, 'hospitality').setting, 'desert');
   assert.equal(detectSetting({ brand: { name: 'Pine Lodge' } }, 'hospitality').setting, 'forest');
   assert.deepEqual(detectSetting({ brand: { name: 'x' }, setting: 'mountain', season: 'autumn' }, 'hospitality'), { setting: 'alpine', season: 'autumn', accent: null });

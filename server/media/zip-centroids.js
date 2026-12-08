@@ -17,7 +17,7 @@
 // its header for the source, licence and the Census / StatCan upgrade path). nearby: true picks a metro table here when
 // it covers every clinic, else that area table; a clinic outside the US and Canada still turns distance sort off with
 // a warning (never a failure).
-import { areaOf, areasNear } from './postal-centroids.js';
+import { areaOf, areasNear, NATIONAL_POSTAL, nationalLookup } from './postal-centroids.js';
 export const ZIP_TABLES = {
   'us-az-phoenix': {
     label: 'Phoenix metro, Arizona (approximate ZIP centroids)', unit: 'mi',
@@ -44,9 +44,18 @@ export const ZIP_TABLES = {
 export const postalKey = s => { const k = String(s ?? '').toUpperCase().replace(/\s+/g, ''); return /^\d{5}-?\d{4}$/.test(k) ? k.slice(0, 5) : k; };
 
 /** The table a clinic finder uses: explicit id, or (nearby: true) the table holding most of the clinics' codes. */
-export function pickZipTable(nearby, postalCodes = [], { geos = [] } = {}) {
+export function pickZipTable(nearby, postalCodes = [], { geos = [], countries = [] } = {}) {
   if (!nearby) return null;
   if (typeof nearby === 'object' && nearby.table) return ZIP_TABLES[nearby.table] ? { id: nearby.table, ...ZIP_TABLES[nearby.table] } : null;
+  // round 7: a postcode is read only in its clinic's country. Every clinic in one country with a national table (DE,
+  // PT) → that table, in km; a clinic in any other country outside the US and Canada → no table (the build turns
+  // sorting off with a warning). A German 13597 is never looked up as US ZIP3 "135" again.
+  const cs = [...new Set(countries.map(c => String(c || '').toUpperCase().trim()).filter(Boolean))];
+  if (cs.some(c => c !== 'US' && c !== 'CA')) {
+    if (cs.length !== 1 || !NATIONAL_POSTAL[cs[0]]) return null;
+    const t = NATIONAL_POSTAL[cs[0]];
+    return { id: `${cs[0].toLowerCase()}-postal`, label: t.label, unit: t.unit, cc: cs[0].toLowerCase(), pattern: t.pattern, zips: t.prefixes, national: true };
+  }
   let best = null, hits = 0;
   for (const [id, t] of Object.entries(ZIP_TABLES)) {
     const n = postalCodes.filter(c => t.zips[postalKey(c)]).length;
@@ -64,5 +73,6 @@ export function pickZipTable(nearby, postalCodes = [], { geos = [] } = {}) {
 /** A clinic's (or visitor's) coordinates from a table: the exact code, else (area tables) its ZIP3 / FSA area. */
 export function zipLookup(tbl, code) {
   if (!tbl) return null;
+  if (tbl.national) return nationalLookup(tbl.cc, code);
   return tbl.zips[postalKey(code)] || (tbl.areas ? areaOf(code)?.ll || null : null);
 }
