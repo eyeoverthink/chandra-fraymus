@@ -2,6 +2,7 @@ import express from 'express';
 import { installWeatherRoutes } from './intelligence/weather-sense.js';
 import { installTrafficRoutes } from './media/traffic-tuner-service.js';
 import { installReceiptRoutes } from './fleet/receipts.js';
+import { installSecurityRoutes } from './security/routes.js';
 import { join } from 'node:path';
 import { migrateWorkspaces } from './db-migrate.js';
 import { createAgentService } from './agent/service.js';
@@ -36,15 +37,19 @@ import { installLibraryRoutes } from './library/export.js';
 import { installGpuLeaseRoutes } from './media/gpu-lease.js';
 import { installStudioRoutes } from './media/studio.js';
 import { installMakeRoutes } from './media/make.js';
+import { installDeliverRoutes } from './media/deliverables.js';
 import { installMakeChainRoutes } from './media/make-chains-service.js';
 import { installWorldRoutes } from './media/world-builder.js';
 import { installTakeRoutes } from './media/take-render.js';
 import { installFigureRoutes } from './media/figures.js';
 import { installEmailRoutes } from './email/routes.js';
+import { installEvalRoutes } from './evals/routes.js';
+import { installSupportRoutes } from './support/routes.js';
 import { installSocialRoutes } from './browser/social-routes.js';
 import { installCastRoutes } from './cast/routes.js';
 import { installTakeFilmRoutes } from './media/take-film.js';
 import { installCitationRoutes } from './media/citation-shot.js';
+import { installUpscaleRoutes } from './media/upscale.js';
 import { installGameRoutes } from './media/game-builder.js';
 import { installMusicRoutes } from './media/music.js';
 import { installOfflineWikiRoutes } from './media/offline-wiki.js';
@@ -427,6 +432,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installOllamaSchedulerRoutes(app);
   installWorldPollerRoutes(app);
   installReceiptRoutes(app);       // signed SVA-ER/1 receipts of approvals and agent runs (fleet/receipts.js)
+  installSecurityRoutes(app);      // security engagements, signed evidence packs, media rights dossiers (security/routes.js)
   installTrafficRoutes(app);       // traffic tuner: retime a real place's lights in the gated simulator (traffic-tuner-service.js)
   installWeatherRoutes(app);       // weather sense: forecast + alerts for WEATHER_LOCATION (weather-sense.js)
   installReaRoutes(app);
@@ -544,12 +550,15 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installGpuLeaseRoutes(app);
   installStudioRoutes(app);
   installMakeRoutes(app);
+  installDeliverRoutes(app);       // deliverables: loudness presets (two-pass, measured), end card, ProRes 422 HQ master (deliverables.js)
   installMakeChainRoutes(app);     // make chains: several makers in a row, each handed the last one's text and file
+  installUpscaleRoutes(app);      // upscale a shelf picture or clip to 1080p: Real-ESRGAN under the GPU lease, lanczos fallback (upscale.js)
   installCitationRoutes(app);     // citation shots: a source page with the supporting sentence highlighted (citation-shot.js)
   installTakeFilmRoutes(app);     // a take attached as .json → rendered passes → a film (take-film.js); before takes/worlds routes
   installSocialRoutes(app);       // the social browser: a visible window with its own saved profile (server/browser/social.js)
   installCastRoutes(app);         // the Cast: agents as people (server/cast/)
   installEmailRoutes(app);        // email: read/search over IMAP, local drafts, send over SMTP (an app password)
+  installEvalRoutes(app); installSupportRoutes(app); // eval harness (server/evals) + support agent: KB, cited answers, policy actions (server/support)
   installFigureRoutes(app);       // characters placed in city pages (figures.js); before worlds: /api/worlds/:id would swallow /api/worlds/place-character
   installTakeRoutes(app);          // camera takes in a city: replayed as colour, clay and depth reference videos (take-render.js); before worlds: /api/worlds/:id would swallow /api/worlds/takes
   installWorldRoutes(app);         // walkable worlds: a place or a picture as a page you can walk through (world-builder.js)
