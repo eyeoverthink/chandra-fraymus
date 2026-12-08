@@ -10,7 +10,8 @@
  *   routes         GET  /api/studio/create/:id/package        the manifest, caption previews, the approval
  *                  GET  /api/studio/create/:id/files/:name    one file of the package (range requests: players seek)
  *                  GET  /api/studio/create/:id/package.zip    every file of the package in one stored zip
- *                  POST /api/studio/create/:id/approve        { by?, note? } → the signed approval
+ *                  POST /api/studio/create/:id/approve        { note? } → the signed approval (admin scope; the
+ *                                                             approver is the token's user or 'local', never body.by)
  *
  * Why (R4 audit 2026-12-07, clients 4 and 6 D6): the studio had no review screen — no shapes side by side, no
  * numbers, no captions preview, no approval and no package download.
@@ -29,6 +30,8 @@ const JOB_RE = /^make-[\w-]{4,40}$/, NAME_RE = /^[\w][\w.-]{0,160}$/;
 const sha256 = b => createHash('sha256').update(b).digest('hex');
 const brief = m => (m ? { integrated: m.integrated ?? null, truePeak: m.truePeak ?? null, lra: m.lra ?? null } : null);
 
+/** Who approves: the authenticated principal's user, else 'local' (trusted loopback). Never a name from the body. */
+export const approverOf = req => (req?.principal?.userId ? String(req.principal.userId).slice(0, 80) : 'local');
 export const outDirOf = id => join(CREATIONS_DIR, String(id), 'out');
 
 /** Write a package manifest into `outDir` (only files that exist are listed). Returns the manifest. */
@@ -74,12 +77,15 @@ export function captionPreview(text, max = 40) {
  * Approve a package: hash every file, sign the list (SVA-ER/1, Chandra's receipt key) and write approval.json.
  * @returns the approval record
  */
-export function approvePackage(id, { by = 'operator', note = '', now = new Date() } = {}) {
+export function approvePackage(id, { by = 'local', note = '', now = new Date() } = {}) {
   const dir = outDirOf(id), m = readPackage(id);
   if (!m) throw Object.assign(new Error('this job has no package to approve'), { status: 404 });
   const files = m.files.filter(f => existsSync(join(dir, f.name))).map(f => ({ name: f.name, role: f.role, sha256: sha256(readFileSync(join(dir, f.name))) }));
-  const ts = now.toISOString(), who = String(by || 'operator').slice(0, 80), why = String(note || '').slice(0, 400);
-  const rSan = { kind: 'creation.approval', job: String(id), packageKind: m.kind, title: m.title || null, approvedBy: who, note: why || null, files: files.map(f => ({ name: f.name, sha256: f.sha256 })) };
+  const ts = now.toISOString(), who = String(by || 'local').slice(0, 80), why = String(note || '').slice(0, 400);
+  // r5 R5-2: the signed record carries the full list (every file + its SHA-256) and the manifest's own hash;
+  // readApproval checks the disk against THIS list, never against the unsigned copy in approval.json
+  const manifestSha256 = sha256(readFileSync(join(dir, MANIFEST)));
+  const rSan = { kind: 'creation.approval', job: String(id), packageKind: m.kind, title: m.title || null, approvedBy: who, note: why || null, manifestSha256, files: files.map(f => ({ name: f.name, sha256: f.sha256 })) };
   const events = [{ kind: 'package.reviewed', ts, actor: who, data: { files: files.length, problems: (m.problems || []).length } }, { kind: 'package.approved', ts, actor: who, data: { note: why || null } }];
   const { receipt, deliverable } = mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `approval_${id}`, rSan, events, keypair: signingKey(), issuedAt: ts });
   const approval = { spec: 'chandra-approval/1', job: String(id), approved: true, approvedAt: ts, approvedBy: who, note: why || null, files, receipt, deliverable, publicKey: publicKey() };
@@ -87,15 +93,35 @@ export function approvePackage(id, { by = 'operator', note = '', now = new Date(
   return approval;
 }
 
-/** The approval of job `id` checked against the files on disk now: { approved, intact, changed[] } or null. Never throws. */
+/**
+ * The approval of job `id` checked against the files on disk now: { approved, intact, signed, changed[] } or null.
+ * Never throws. Red-team r5 R5-2: the receipt signature (pinned to Chandra's key) covers `deliverable`, the canonical
+ * JSON of the signed record; the file list and the approver are read from THAT record. Every signed file is hashed on
+ * disk; the unsigned copy in approval.json must list the same files and hashes, and the job id must match. Any
+ * difference, a bad signature, or a record without a signed list reports intact:false.
+ */
 export function readApproval(id) {
   const dir = outDirOf(id), p = join(dir, APPROVAL);
   if (!existsSync(p)) return null;
   try {
     const a = JSON.parse(readFileSync(p, 'utf8'));
-    const changed = a.files.filter(f => !existsSync(join(dir, f.name)) || sha256(readFileSync(join(dir, f.name))) !== f.sha256).map(f => f.name);
-    let signed = false; try { signed = !!verifyReceipt(a.receipt, a.deliverable)?.ok; } catch (_) { signed = false; }
-    return { approved: true, approvedAt: a.approvedAt, approvedBy: a.approvedBy, note: a.note, files: a.files.length, intact: changed.length === 0, changed, signed };
+    let signed = false; try { signed = typeof a.deliverable === 'string' && !!verifyReceipt(a.receipt, a.deliverable)?.ok; } catch (_) { signed = false; }
+    let s = null; try { s = JSON.parse(a.deliverable); } catch (_) { s = null; }
+    const signedFiles = Array.isArray(s?.files) ? s.files.filter(f => f && typeof f.name === 'string' && /^[0-9a-f]{64}$/.test(String(f.sha256))) : null;
+    const problems = [];
+    if (!signed) problems.push('the receipt signature does not verify with Chandra\'s key');
+    if (!signedFiles || !signedFiles.length) problems.push('the signed record has no file list');
+    if (s && s.job !== String(id)) problems.push('the signed record is for another job');
+    const changed = [];
+    for (const f of signedFiles || []) {
+      const fp = join(dir, basename(f.name));
+      if (basename(f.name) !== f.name || !NAME_RE.test(f.name) || !existsSync(fp) || sha256(readFileSync(fp)) !== f.sha256) changed.push(f.name);
+    }
+    if (s?.manifestSha256 && (!existsSync(join(dir, MANIFEST)) || sha256(readFileSync(join(dir, MANIFEST))) !== s.manifestSha256)) changed.push(MANIFEST);
+    const key = list => JSON.stringify((list || []).map(f => [String(f?.name), String(f?.sha256)]).sort());
+    if (signedFiles && key(a.files) !== key(signedFiles)) problems.push('approval.json\'s file list differs from the signed list');
+    const intact = signed && !!signedFiles?.length && problems.length === 0 && changed.length === 0;
+    return { approved: true, approvedAt: a.approvedAt, approvedBy: s?.approvedBy ?? null, note: s?.note ?? null, files: signedFiles ? signedFiles.length : 0, intact, changed, signed, ...(problems.length ? { problems } : {}) };
   } catch (e) { return { approved: false, error: e.message }; }
 }
 
@@ -136,7 +162,8 @@ export function installPackageRoutes(app) {
   }));
   app.post('/api/studio/create/:id/approve', route((req, res) => {
     const id = job(req, res); if (!id) return;
-    try { const a = approvePackage(id, { by: req.body?.by, note: req.body?.note }); res.json({ ok: true, approval: readApproval(id), signedStatementSha256: sha256(Buffer.from(String(a.deliverable))) }); }
+    // r5 R5-3: admin scope (ADMIN_API_ROUTES); the approver is the authenticated principal or 'local', never body.by
+    try { const a = approvePackage(id, { by: approverOf(req), note: req.body?.note }); res.json({ ok: true, approval: readApproval(id), signedStatementSha256: sha256(Buffer.from(String(a.deliverable))) }); }
     catch (e) { res.status(e.status || 500).json({ error: e.message }); }
   }));
 }

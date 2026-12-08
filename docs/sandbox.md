@@ -149,6 +149,53 @@ code execution unavailable rather than silently selecting an engine. To restore
 the default, remove those overrides or set `FRAYMUS_CODE_EXECUTION=docker`, then
 restart Chandra. These settings are server/operator choices, never model arguments.
 
+## App-builder tests and loopback admin (red-team r5, 2026-12-07)
+
+The app builder runs model-written tests on the host under `node --permission`
+(reads/writes only in the project, no child processes). Node's `--allow-net` is
+all-or-nothing and the apps' own tests listen on a port, so the network stays open,
+and such a test could reach Chandra at `http://127.0.0.1:8787`. A loopback request
+with no token used to be the admin operator; that let a prompt-injected test call
+`POST /api/mcp/import` and start any program.
+
+Now an **unauthenticated loopback ADMIN write** (routes in `ADMIN_API_ROUTES`,
+`server/mcp/auth.js`) passes only when one of these holds:
+
+- it comes from Chandra's own page in a browser (`Sec-Fetch-Site: same-origin`, no
+  `Origin: null`), **and** no sandboxed test is running at that moment; or
+- it carries this boot's local operator secret in the `X-Chandra-Operator` header.
+
+Read and run scope on loopback are unchanged; a Bearer token with the admin scope
+always works. The secret is random per boot, kept in memory and written owner-only
+to `data/keys/operator-secret.txt` (`server/local-operator.js`). Local CLI tooling
+reads it from `CHANDRA_OPERATOR_SECRET` or that file:
+
+```js
+import { operatorHeaders } from './server/local-operator.js';
+await fetch('http://127.0.0.1:8787/api/mcp/import', { method: 'POST',
+  headers: { 'content-type': 'application/json', ...operatorHeaders() }, body });
+```
+
+```powershell
+$h = @{ 'X-Chandra-Operator' = (Get-Content data\keys\operator-secret.txt) }
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/api/... -Headers $h -ContentType application/json -Body '{}'
+```
+
+Every child the app builder starts gets `CHANDRA_SANDBOXED_CHILD=1` and never the
+operator secret or an API token (`sandboxChildEnv`). `Sec-Fetch-Site` is a header any
+non-browser client can set, so while a sandboxed test runs (`beginSandboxedRun`), the
+browser shortcut is suspended: admin writes from the home screen get a 403 for the
+length of the test run (at most its timeout) unless they carry a token or the secret.
+The test's `--allow-fs-read` covers only its project, so it cannot read the secret.
+
+Also in this round: package approvals sign every file's SHA-256 plus the manifest's,
+and `readApproval` checks the disk against the signed list (`intact:false` on any
+change); package approve, CMS `review/confirm` and plasmid backup/verify are admin
+scope, the approver is the token's user or `local` (never a body field); plasmid
+backup packs only `data/chandra.db`, `data/integrity-manifest.json` and named data
+subfolders, never `data/keys` or a secret file, and reports refused paths without a
+size or hash.
+
 ## Image record format
 
 The loader accepts the generated record's `images` map (or the legacy map alone):

@@ -112,7 +112,7 @@ export async function citationShot({ url, quote, seconds = 5, format = '16:9', f
 }
 
 export function createCitationTools() {
-  return [{ name: 'looks.citation', group: 'looks', risk: 'safe', ownsReply: true,
+  return [{ name: 'looks.citation', group: 'looks', risk: 'safe', ownsReply: true, network: 'external',   // r5 R5-6: opens a public page in a browser
     description: 'Make a citation shot: open a Wikipedia page or a page of the offline library, highlight the sentence that supports a line of narration, and film it with a slow push-in. Refused when the page does not support the line (the closest sentence must share at least half its words). Returns the picture and the clip.',
     parameters: { type: 'object', properties: { url: { type: 'string', maxLength: 500, description: 'The source page: https://*.wikipedia.org/... or an offline library page' }, quote: { type: 'string', minLength: 10, maxLength: 400, description: 'The line of narration the page should support' }, seconds: { type: 'integer', minimum: 2, maximum: 12 }, format: { type: 'string', enum: ['16:9', '9:16', '1:1'] } }, required: ['url', 'quote'], additionalProperties: false },
     execute: async ({ args }) => {

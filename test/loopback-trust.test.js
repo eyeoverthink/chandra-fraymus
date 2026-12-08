@@ -9,6 +9,7 @@ import { db } from '../server/db.js';
 import { migrateWorkspaces } from '../server/db-migrate.js';
 migrateWorkspaces(db);
 import { createToken, requireScopedApiAuth, loopbackTrusted, authRequired } from '../server/mcp/auth.js';
+import { operatorSecret } from '../server/local-operator.js';
 const { installFleetRoutes } = await import('../server/fleet/routes.js');
 const R = await import('../server/fleet/receipts.js');
 
@@ -71,14 +72,20 @@ test('loopbackTrusted / authRequired unit rules', () => {
   assert.equal(authRequired(req('127.0.0.1')), false);
 });
 
-test('plain loopback, no env, no token: still works (home screen) and keeps body.userId', async () => {
+test('plain loopback, no env, no token: reads work; admin writes need the home screen or the operator secret (r5 R5-1)', async () => {
   const who = await call('GET', '/api/whoami');
   assert.equal(who.status, 200);
   assert.equal((await who.json()).principal, null);
   const id = seedApproval();
-  const res = await call('POST', `/api/fleet/approvals/${id}`, { body: { approve: false } });
+  assert.equal((await call('POST', `/api/fleet/approvals/${id}`, { body: { approve: false } })).status, 403, 'bare: not the admin operator');
+  assert.equal(db.prepare('SELECT status FROM approvals WHERE id = ?').get(id).status, 'pending');
+  const res = await call('POST', `/api/fleet/approvals/${id}`, { headers: { 'sec-fetch-site': 'same-origin', origin: base }, body: { approve: false } });
   assert.equal(res.status, 200, await res.clone().text());
   assert.equal(decidedActor(id), 'local');
+  const id2 = seedApproval();
+  const cli = await call('POST', `/api/fleet/approvals/${id2}`, { headers: { 'X-Chandra-Operator': operatorSecret() }, body: { approve: false } });
+  assert.equal(cli.status, 200, await cli.clone().text());
+  assert.equal(decidedActor(id2), 'local');
 });
 
 test('X-Forwarded-For / Forwarded / X-Real-IP on loopback: 401 without a token, ok with one', async () => {
@@ -116,7 +123,8 @@ test('loopback with a bad or under-scoped token, auth not required: passes as th
   assert.equal(bad.status, 200);
   assert.equal((await bad.json()).principal, null);
   const id = seedApproval();
-  const res = await call('POST', `/api/fleet/approvals/${id}`, { token: read, body: { approve: false } });
+  assert.equal((await call('POST', `/api/fleet/approvals/${id}`, { token: read, body: { approve: false } })).status, 403, 'an under-scoped token is not the operator either (r5 R5-1)');
+  const res = await call('POST', `/api/fleet/approvals/${id}`, { token: read, headers: { 'X-Chandra-Operator': operatorSecret() }, body: { approve: false } });
   assert.equal(res.status, 200, 'a read token does not become the approver of an admin route; the local operator does');
   assert.equal(decidedActor(id), 'local');
 });

@@ -9,6 +9,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { operatorSecret } from '../server/local-operator.js';
 
 const free = await new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 process.env.CHANDRA_PORT = String(free);
@@ -84,7 +85,9 @@ test('R2: Origin: null admin write is refused; a same-origin one still works', a
   assert.equal(seen.length, 0);
   assert.equal((await raw('POST', '/api/mcp/import', { ...json, origin: base, 'sec-fetch-site': 'same-origin' }, '{}')).status, 200, 'home screen');
   assert.equal((await raw('POST', '/api/mcp/import', { ...json, origin: `http://127.0.0.1:5173`, 'sec-fetch-site': 'same-origin' }, '{}')).status, 200, 'Vite dev proxy');
-  assert.equal((await raw('POST', '/api/mcp/import', json, '{}')).status, 200, 'non-browser loopback client (CLI)');
+  // r5 R5-1: a bare non-browser loopback client is no longer the admin operator; local CLI tooling sends the operator secret
+  assert.equal((await raw('POST', '/api/mcp/import', json, '{}')).status, 403, 'bare non-browser loopback client');
+  assert.equal((await raw('POST', '/api/mcp/import', { ...json, 'x-chandra-operator': operatorSecret() }, '{}')).status, 200, 'CLI with the operator secret');
   // run-scope writes are not affected by the browser rule
   assert.notEqual((await raw('POST', '/api/hermes/run/hermes.nope', { ...json, origin: base, 'sec-fetch-site': 'same-site' }, '{}')).status, 403);
 });
