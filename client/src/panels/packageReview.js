@@ -65,6 +65,8 @@ export function reviewModel(pkg, id = null) {
   });
   // groups: each picture shape (full spot first, then its cut-down), then sound, then anything else (captions are listed apart)
   const groups = [], used = new Set();
+  // a trend pack's files (release-pack.js, `pack: <seconds>`) are shown in the Packs section, not in the groups
+  for (const f of pkg?.files || []) if (f.pack) used.add(f.name);
   const shapes = [...SHAPE_ORDER, ...[...new Set(files.map(f => f.shape).filter(Boolean))].filter(s => !SHAPE_ORDER.includes(s))];
   for (const s of shapes) {
     const list = files.filter(f => f.shape === s && f.player !== 'link').sort((a, b) => Number(a.cutdown) - Number(b.cutdown));
@@ -72,7 +74,8 @@ export function reviewModel(pkg, id = null) {
   }
   // stems (vocals, drums, bass, other, then the instrumental) in a group of their own, each downloadable
   const stems = files.filter(f => !used.has(f.name) && f.stem);
-  if (stems.length) { groups.push({ key: 'stems', label: 'Stems (Demucs: vocals, drums, bass, other; the instrumental)', stems: true, files: stems }); stems.forEach(f => used.add(f.name)); }
+  const stemsInfo = stemsOf(pkg?.stems, stems);
+  if (stems.length) { groups.push({ key: 'stems', label: 'Stems (Demucs: vocals, drums, bass, other; the instrumental)', stems: true, stemsInfo, files: stems }); stems.forEach(f => used.add(f.name)); }
   const audio = files.filter(f => !used.has(f.name) && f.player === 'audio');
   if (audio.length) { groups.push({ key: 'audio', label: 'Sound', files: audio }); audio.forEach(f => used.add(f.name)); }
   const captionFiles = files.filter(f => f.kind === 'captions');
@@ -93,10 +96,43 @@ export function reviewModel(pkg, id = null) {
   return {
     job, title: pkg?.title || job || 'Package', kind: pkg?.kind || 'package', kindLabel: pkg?.kind === 'release' ? 'Song release' : pkg?.kind === 'commercial' ? 'Commercial' : 'Package',
     ok: pkg?.ok !== false, problems: pkg?.problems || [], notes: (pkg?.notes || []).filter(n => !/^Product picture:/.test(n)),
-    groups, captions, assets, endCard, approval: approvalState(pkg?.approval),
+    groups, captions, assets, endCard, approval: approvalState(pkg?.approval), stems: stemsInfo, packs: packsOf(pkg?.packs, url),
     summary: { files: files.length, measured: measured.filter(f => !f.stem).length, stems: stems.length, offTarget: measured.filter(f => f.lufsOk === false || f.peakOk === false).map(f => f.name) },
     zipUrl: pkg?.zip || (job ? `/api/studio/create/${job}/package.zip` : null), approveUrl: job ? `/api/studio/create/${job}/approve` : null,
   };
+}
+
+/**
+ * What the screen says about the stems' separation (R7, Vanta gap 2): Demucs's OWN four stems summed against the master
+ * (the raw residual, gated at −30 dB), and whether 'other' is the labelled fallback (mix − vocals − drums − bass).
+ * null without stems. Pure.
+ */
+export function stemsOf(s, files = []) {
+  const sep = s?.separation;
+  if (!sep && !files.length) return null;
+  const raw = Number.isFinite(sep?.rawResidualDb) ? sep.rawResidualDb : null, gate = Number.isFinite(sep?.rawLimitDb) ? sep.rawLimitDb : -30;
+  const rawOk = raw === null ? null : sep.rawOk ?? raw <= gate;
+  const fallback = files.some(f => f.role && /FALLBACK/i.test(f.role)) || rawOk === false;
+  return { model: sep?.model || null, shifts: sep?.shifts ?? null, raw: raw === null ? null : `${num(raw)} dB`, gate: `${num(gate, 0)} dB`, rawOk, fallback,
+    text: raw === null ? 'The separation\'s own residual was not recorded for these stems.'
+      : `Demucs${sep.model ? ` ${sep.model}` : ''}'s own four stems sum back to the master with ${num(raw)} dB of residual (gate ${num(gate, 0)} dB): ${rawOk ? 'passed — the stems are as Demucs made them.' : "missed — the 'other' stem is the fallback mix − vocals − drums − bass, so it also carries what the separation missed."}` };
+}
+
+/**
+ * The Packs section (R7, Vanta gap 3): each trend pack made on this release (release-pack.js) with its 9:16 video, its
+ * checks (hard ones that failed first), the music window (and the 15 s hook it contains), whether the bed is the full
+ * mix, and the release card frame and its check. Pure.
+ */
+export function packsOf(list, url = n => n) {
+  return (Array.isArray(list) ? list : []).map(p => {
+    const checks = (p.checks || []).map(c => ({ name: c.name, ok: !!c.ok, hard: !!c.hard, detail: c.detail || '' })).sort((a, b) => Number(a.ok) - Number(b.ok) || Number(b.hard) - Number(a.hard));
+    const w = p.music?.window, span = x => (x && Number.isFinite(x.start) && Number.isFinite(x.end) ? `${x.start.toFixed(1)}–${x.end.toFixed(1)} s` : null);
+    return { seconds: p.seconds, label: `${p.seconds} s trend pack (9:16)`, video: p.video ? url(p.video) : null, ok: !!p.ok, hook: p.hook || null, problems: p.problems || [],
+      checks, passed: checks.filter(c => c.ok).length, failedHard: checks.filter(c => c.hard && !c.ok).map(c => c.name),
+      music: p.music ? { window: span(w), hook: span(w?.core), fullMix: !p.music.fromInstrumental, on: p.music.judged?.ok !== false, detail: p.music.judged?.detail || null } : null,
+      releaseCard: p.releaseCard ? { frame: p.releaseCard.frame ? url(p.releaseCard.frame) : null, tagline: p.releaseCard.tagline || null, ok: !!p.releaseCard.ok, problems: p.releaseCard.problems || [] } : null,
+      captions: p.captions || {} };
+  }).sort((a, b) => a.seconds - b.seconds);
 }
 
 /** Which jobs can have a package to review: commercials and song releases (the make-* jobs). Pure. */

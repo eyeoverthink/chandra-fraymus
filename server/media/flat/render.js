@@ -26,6 +26,7 @@ import { CONFORM_TOLERANCE } from '../conform.js';
 import { loadProduct, productBox, loadImageCapped } from './product.js';
 import { endCardAssets, layoutFor, endCardShot, drawEndCard } from './endcard.js';
 import { prepareShortform } from './shortform.js';
+import { imageSharpness } from '../sharpness.js';
 
 const execFileAsync = promisify(execFile);
 export const FPS = 30;
@@ -203,7 +204,9 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
     if (!frames.length) { rmSync(dir, { recursive: true, force: true }); continue; }
     const cfps = Number(g.info?.fps) > 0 ? Number(g.info.fps) : 24, sw = Number(g.info?.width) || w, sh = Number(g.info?.height) || h;
     const keptShare = Math.min(1, (w / h) / (sw / sh), (sw / sh) / (w / h));   // the share of the clip's width (or height) the crop keeps
-    gen[gk] = { dir, frames, fps: cfps, seconds: frames.length / cfps, keptShare: +keptShare.toFixed(3), upscale: +Math.max(w / sw, h / sh).toFixed(2), idx: -1, img: null };
+    // the delivered sharpness (R7, Halo gap 1): Laplacian variance of the middle frame as this shape draws it
+    let sharpness = null; try { sharpness = await imageSharpness(join(dir, frames[Math.floor(frames.length / 2)])); } catch { /* not measured */ }
+    gen[gk] = { dir, frames, fps: cfps, seconds: frames.length / cfps, keptShare: +keptShare.toFixed(3), upscale: +Math.max(w / sw, h / sh).toFixed(2), sharpness, source: g.orientation || null, idx: -1, img: null };
   }
   const canvas = createCanvas(w, h), ctx = canvas.getContext('2d');
   const sigs = shots.map(() => ({ first: null, mid: null, last: null }));
@@ -276,7 +279,7 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
     audio: { seconds: track.seconds, longestGap: +track.longestGap.toFixed(2), longestSilence: +longestSilence(track.mix.subarray(0, Math.round(spokenSeconds * RATE))).toFixed(2), path: audioPath }, signatures: sigs,
     endCard: ec ? { shot: ec.idx + 1, arrangement: ec.layout.arrangement, boxes: { logo: ec.layout.logo, product: ec.layout.product, tagline: ec.layout.tagline, caption: ec.layout.caption }, product: ec.assets.product?.method || null, droppedProps: ec.droppedProps, droppedCast: ec.droppedCast } : null,
     morphs: morphs.map((m, k) => (m ? { shot: k + 1, from: shots[k].morphFrom, to: shots[k].morphTo } : null)).filter(Boolean),
-    ...(generated ? { generated: Object.entries(gen).map(([gk, g]) => ({ shot: Number(gk) + 1, span: { from: +tl.spans[gk].from.toFixed(3), to: +tl.spans[gk].to.toFixed(3) }, frames: g.frames.length, clipSeconds: +g.seconds.toFixed(3), keptShare: g.keptShare, upscale: g.upscale, timing: tl.spans[gk].to - tl.spans[gk].from > g.seconds ? 'slowed to fill the shot' : 'real time' })) } : {}),
+    ...(generated ? { generated: Object.entries(gen).map(([gk, g]) => ({ shot: Number(gk) + 1, span: { from: +tl.spans[gk].from.toFixed(3), to: +tl.spans[gk].to.toFixed(3) }, frames: g.frames.length, clipSeconds: +g.seconds.toFixed(3), keptShare: g.keptShare, upscale: g.upscale, sharpness: g.sharpness, clip: g.source, timing: tl.spans[gk].to - tl.spans[gk].from > g.seconds ? 'slowed to fill the shot' : 'real time' })) } : {}),
     ...(sf ? { shortform: sf.report() } : {}) };
 }
 

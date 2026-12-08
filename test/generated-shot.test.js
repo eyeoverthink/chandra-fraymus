@@ -10,7 +10,8 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
-import { keyNouns, relevanceReport, shotPrompt, chooseBeats, cardLease, prepareGeneratedShots, productStill, GEN_SIZE } from '../server/media/generated-shot.js';
+import { keyNouns, relevanceReport, shotPrompt, chooseBeats, cardLease, prepareGeneratedShots, productStill, generatedCheck, orientationsFor, clipsByShape, genSizeFor, GEN_SIZE, GEN_SIZE_V, GEN_SIZE_HD, GEN_MAX_ALL } from '../server/media/generated-shot.js';
+import { laplacianVariance } from '../server/media/sharpness.js';
 import { commercialScript, makeCommercial, SHAPES } from '../server/media/commercial.js';
 import { writeWav } from '../server/media/flat/audio.js';
 import { parseEbur128 } from '../server/media/loudness.js';
@@ -125,7 +126,7 @@ test('generated shots: the lease is taken and given back for each beat, also whe
     const shots = commercialScript(BRIEF, { seconds: 15, brand: { name: 'Halo' }, briefText: 'Halo headphones' }).shots;
     // works
     const lease = fakeLease(), calls = [];
-    const ok = await prepareGeneratedShots({ shots, brand: { name: 'Halo' }, briefText: 'Halo headphones', opts: { beats: [2] }, workDir: dir, deps: { lease, generate: fakeGenerator(dir, calls) } });
+    const ok = await prepareGeneratedShots({ shots, brand: { name: 'Halo' }, briefText: 'Halo headphones', opts: { beats: [2] }, shapes: ['16:9'], workDir: dir, deps: { lease, generate: fakeGenerator(dir, calls) } });
     assert.deepEqual(lease.log.map(l => l[0]), ['acquire', 'release']);
     assert.equal(ok.report[0].status, 'generated', JSON.stringify(ok.report));
     assert.ok(ok.clips[1]?.file);
@@ -137,21 +138,21 @@ test('generated shots: the lease is taken and given back for each beat, also whe
     assert.deepEqual([start.width, start.height], [GEN_SIZE.width, GEN_SIZE.height], 'the start still is sent at the generation size');
     // the generator throws: the lease is still given back, the beat falls back, nothing throws
     const lease2 = fakeLease();
-    const bad = await prepareGeneratedShots({ shots, brand: { name: 'Halo' }, opts: { beats: [2] }, workDir: dir, deps: { lease: lease2, generate: async () => { throw new Error('CUDA out of memory'); } } });
+    const bad = await prepareGeneratedShots({ shots, brand: { name: 'Halo' }, opts: { beats: [2] }, shapes: ['16:9'], workDir: dir, deps: { lease: lease2, generate: async () => { throw new Error('CUDA out of memory'); } } });
     assert.deepEqual(lease2.log.map(l => l[0]), ['acquire', 'release']);
     assert.equal(bad.report[0].status, 'fallback'); assert.match(bad.report[0].why, /CUDA out of memory/);
     assert.deepEqual(bad.clips, {});
     // busy / unavailable: the generator is never called
     for (const [answer, re] of [[{ ok: false, reason: 'busy', detail: 'home: busy' }, /busy/], [{ ok: false, reason: 'unavailable', detail: 'no workers are configured' }, /unavailable/]]) {
       const l = fakeLease(answer), c2 = [];
-      const r = await prepareGeneratedShots({ shots, opts: { beats: [2] }, workDir: dir, deps: { lease: l, generate: fakeGenerator(dir, c2) } });
+      const r = await prepareGeneratedShots({ shots, opts: { beats: [2] }, shapes: ['16:9'], workDir: dir, deps: { lease: l, generate: fakeGenerator(dir, c2) } });
       assert.equal(c2.length, 0); assert.equal(r.report[0].status, 'fallback'); assert.match(r.report[0].why, re);
       assert.deepEqual(l.log.map(x => x[0]), ['acquire']);
     }
     // a clip that does not move is not used
     const stillGen = async () => { const f = join(dir, 'still.mp4'); spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=gray:s=960x544:r=24:d=5', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', f]); return { file: f, seconds: 1, detail: {} }; };
     const l3 = fakeLease();
-    const st = await prepareGeneratedShots({ shots, opts: { beats: [2] }, workDir: dir, deps: { lease: l3, generate: stillGen } });
+    const st = await prepareGeneratedShots({ shots, opts: { beats: [2] }, shapes: ['16:9'], workDir: dir, deps: { lease: l3, generate: stillGen } });
     assert.equal(st.report[0].status, 'fallback'); assert.match(st.report[0].why, /move/);
     assert.deepEqual(l3.log.map(x => x[0]), ['acquire', 'release']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -185,7 +186,9 @@ test('a commercial with a generated shot: every shape, the clip cropped to it, t
     const r = await makeCommercial({ title: 'Halo', shots: script.shots, lineWavs: wavs, seconds: 15, outDir: join(dir, 'gen'), base: 'spot', cutSeconds: null, fps: 6,
       generatedShot: { beats: [2], briefText: 'Halo headphones', deps: { lease, generate: fakeGenerator(dir, calls) } } });
     assert.equal(r.ok, true, r.problems.join('; '));
-    assert.deepEqual(lease.log.map(l => l[0]), ['acquire', 'release']);
+    // R7: a landscape clip (16:9, 1:1) and a separate native 9:16 clip, each under its own lease, each given back
+    assert.deepEqual(lease.log.map(l => l[0]), ['acquire', 'release', 'acquire', 'release']);
+    assert.deepEqual(calls.map(c => [c.width, c.height]), [[960, 544], [544, 960]]);
     assert.equal(r.generated.shots[0].status, 'generated');
     const gc = r.checks.find(c => c.name === 'generated shots');
     assert.ok(gc && gc.ok, JSON.stringify(r.checks));
@@ -266,6 +269,129 @@ test('a branded short-form with a generated shot: the clip under the short-form 
     let bright = 0; for (let x = 65; x < 910; x += 2) for (let y = 1370; y < 1490; y += 6) { const c = px(x, y); if (c[0] > 200 && c[1] > 170) bright++; }
     assert.ok(bright > 10, `karaoke caption pixels over the clip (${bright})`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── R7 (media audit 2026-12-08, Halo gap 1): every product beat, native 9:16, the real product picture, sharpness ──
+
+/** A fake Wan clip at the asked size: a detailed test pattern (testsrc2) in `color`'s tint, moving. */
+const sizedGenerator = (dir, calls = [], { failPortrait = false } = {}) => async args => {
+  calls.push(args);
+  if (failPortrait && args.height > args.width) throw new Error('CUDA out of memory (portrait)');
+  const file = join(dir, `sized-${calls.length}.mp4`);
+  const tint = args.height > args.width ? 'colorchannelmixer=rr=0.2:gg=1:bb=0.2' : 'null';
+  const r = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `testsrc2=s=${args.width}x${args.height}:r=24:d=5`, '-vf', tint, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file], { windowsHide: true, encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(r.stderr);
+  return { file, seconds: 2, detail: { engine: 'fake-wan', generateSeconds: 1.5, vram: 9.1 }, worker: 'fake-home' };
+};
+const productPng = dir => { const cv = createCanvas(400, 600), g = cv.getContext('2d'); g.fillStyle = '#ffffff'; g.fillRect(0, 0, 400, 600); g.fillStyle = '#00c000'; g.fillRect(60, 60, 280, 480); const p = join(dir, 'product.png'); writeFileSync(p, cv.toBuffer('image/png')); return p; };
+/** The green product's bounding box in a PNG buffer: { minX, maxX, minY, maxY, w, h, W, H }. */
+async function greenBox(png) {
+  const img = await loadImage(png), c = createCanvas(img.width, img.height), x = c.getContext('2d'); x.drawImage(img, 0, 0);
+  const d = x.getImageData(0, 0, img.width, img.height).data; let minX = 1e9, maxX = -1, minY = 1e9, maxY = -1;
+  for (let y = 0; y < img.height; y++) for (let xx = 0; xx < img.width; xx++) { const i = (y * img.width + xx) * 4; if (d[i + 1] > 150 && d[i] < 60 && d[i + 2] < 60) { minX = Math.min(minX, xx); maxX = Math.max(maxX, xx); minY = Math.min(minY, y); maxY = Math.max(maxY, y); } }
+  return { minX, maxX, minY, maxY, w: maxX - minX, h: maxY - minY, W: img.width, H: img.height };
+}
+
+test('sizes, orientations and beats: native 9:16 is its own generation; 720p-class on request; every (product) beat', () => {
+  assert.deepEqual(genSizeFor('landscape'), { width: 960, height: 544 }); assert.deepEqual(genSizeFor('portrait'), { width: 544, height: 960 });
+  assert.deepEqual(genSizeFor('portrait', { hd: true }), { width: 704, height: 1280 }); assert.deepEqual(genSizeFor('landscape', { hd: true }), { width: 1280, height: 704 });
+  for (const s of [GEN_SIZE_V, GEN_SIZE_HD.portrait, GEN_SIZE_HD.landscape]) assert.ok(s.width % 32 === 0 && s.height % 32 === 0, 'multiples of 32');
+  assert.deepEqual(orientationsFor(['16:9', '9:16', '1:1']), ['landscape', 'portrait']);
+  assert.deepEqual(orientationsFor(['9:16']), ['portrait'], 'a short-form generates only the native vertical');
+  assert.deepEqual(orientationsFor(['16:9', '9:16'], { nativeVertical: false }), ['landscape']);
+  assert.deepEqual(clipsByShape({ 1: { landscape: 'L', portrait: 'P' }, 2: { landscape: 'L2' } }, ['16:9', '9:16', '1:1']), { '16:9': { 1: 'L', 2: 'L2' }, '9:16': { 1: 'P', 2: 'L2' }, '1:1': { 1: 'L', 2: 'L2' } });
+  const shots = [{ say: 'a' }, { say: 'b', product: true }, { say: 'c' }, { say: 'd', productProp: 'headphones' }, { say: 'e', endCard: true, product: true }];
+  assert.deepEqual(chooseBeats(shots, { beats: 'all', max: GEN_MAX_ALL }), [0, 1, 2, 3], 'every beat but the end card');
+  assert.deepEqual(chooseBeats(shots, { beats: 'product', max: GEN_MAX_ALL }), [1, 3], 'every product beat');
+  assert.deepEqual(chooseBeats([{ say: 'a' }, { say: 'b' }], { beats: 'product' }), [1], 'no product beat: the hero');
+});
+
+test('the real product picture in the start frame at a proper size: larger in a native 9:16 frame, over the shot\'s own scene', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'genstill-r7-'));
+  try {
+    const p = productPng(dir);
+    const old = await greenBox(await productStill(p, { ...GEN_SIZE, setting: 'city' }));
+    const wide = await greenBox(await productStill(p, { ...GEN_SIZE, setting: 'city', cropSafe: false }));
+    const tall = await greenBox(await productStill(p, { ...GEN_SIZE_V, setting: 'city' }));
+    assert.ok(old.w / old.W <= 0.29, `crop-safe landscape: ${(old.w / old.W).toFixed(2)} of the width`);
+    assert.ok(wide.h / wide.H >= 0.5, `landscape with a native vertical: the product is ${(wide.h / wide.H).toFixed(2)} of the height`);
+    assert.ok(tall.w / tall.W >= 0.25 && tall.h / tall.H >= 0.4, `portrait: ${(tall.w / tall.W).toFixed(2)} wide, ${(tall.h / tall.H).toFixed(2)} high`);
+    assert.ok(Math.abs((tall.minX + tall.maxX) / 2 - tall.W / 2) < 4, 'centred');
+    // a backdrop (the shot's scene) is drawn under it, softened: the corners are no longer the plain gradient
+    const bd = createCanvas(544, 960), bg = bd.getContext('2d'); bg.fillStyle = '#ff00ff'; bg.fillRect(0, 0, 544, 960);
+    const withBd = await loadImage(await productStill(p, { ...GEN_SIZE_V, setting: 'city', backdrop: bd.toBuffer('image/png') }));
+    const c = createCanvas(withBd.width, withBd.height), x = c.getContext('2d'); x.drawImage(withBd, 0, 0); const px = x.getImageData(20, 20, 1, 1).data;
+    assert.ok(px[0] > 150 && px[2] > 150 && px[1] < 80, `the backdrop shows (${[...px]})`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('laplacianVariance: a sharp pattern scores far above the same pattern blurred', () => {
+  const w = 64, h = 64, sharp = new Uint8Array(w * h), soft = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) sharp[y * w + x] = ((x >> 2) + (y >> 2)) % 2 ? 255 : 0;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { let s = 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) s += sharp[(y + dy) * w + x + dx]; soft[y * w + x] = s / 9; }
+  assert.ok(laplacianVariance(sharp, w, h) > 4 * laplacianVariance(soft, w, h));
+  assert.equal(laplacianVariance(new Uint8Array(w * h).fill(90), w, h), 0);
+});
+
+test('every product beat generated, each as a landscape clip and a native 9:16 clip with the product picture in its start frame; sharpness reported; a failed portrait falls back to the crop', { skip: !hasFfmpeg && 'no ffmpeg' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'genall-'));
+  try {
+    const product = productPng(dir), brand = { name: 'Halo', product };
+    const shots = commercialScript(BRIEF, { seconds: 15, brand: { name: 'Halo' }, briefText: 'Halo headphones' }).shots;
+    const lease = fakeLease(), calls = [];
+    const g = await prepareGeneratedShots({ shots, brand, briefText: 'Halo headphones', opts: { beats: 'all' }, shapes: ['16:9', '9:16', '1:1'], workDir: dir, deps: { lease, generate: sizedGenerator(dir, calls) } });
+    const beats = chooseBeats(shots, { beats: 'all', max: GEN_MAX_ALL });
+    assert.equal(g.report.length, beats.length); assert.ok(beats.length >= 3, `${beats.length} beats`);
+    assert.ok(g.report.every(r => r.status === 'generated'), JSON.stringify(g.report.map(r => [r.shot, r.status, r.why])));
+    assert.equal(calls.length, 2 * beats.length, 'one landscape and one portrait generation per beat');
+    assert.equal(lease.log.filter(l => l[0] === 'acquire').length, calls.length); assert.equal(lease.log.filter(l => l[0] === 'release').length, calls.length);
+    for (const c of calls) {
+      const box = await greenBox(c.startPng);
+      assert.ok(box.maxX > 0, `the product picture is in the ${c.width}x${c.height} start frame`);
+      assert.equal(box.W, c.width); assert.equal(box.H, c.height);
+    }
+    assert.deepEqual([...new Set(calls.map(c => `${c.width}x${c.height}`))].sort(), ['544x960', '960x544']);
+    for (const r of g.report) {
+      assert.equal(r.variants.portrait.clip.width, 544); assert.equal(r.variants.portrait.clip.height, 960);
+      assert.ok(r.variants.landscape.sharpness > 0 && r.variants.portrait.sharpness > 0, 'sharpness measured per clip');
+    }
+    assert.ok(g.byShape['9:16'][beats[0]].file !== g.byShape['16:9'][beats[0]].file, '9:16 draws its own clip');
+    assert.match(generatedCheck(g.report).detail, /portrait 544x960 sharpness \d/);
+    // hd: 720p-class sizes
+    const c2 = [];
+    await prepareGeneratedShots({ shots, brand, opts: { beats: [2], hd: true }, shapes: ['9:16'], workDir: dir, deps: { lease: fakeLease(), generate: sizedGenerator(dir, c2) } });
+    assert.deepEqual(c2.map(c => [c.width, c.height]), [[704, 1280]]);
+    // the portrait generation fails: the beat is partial and 9:16 crops the landscape clip, never failing
+    const c3 = [];
+    const p = await prepareGeneratedShots({ shots, brand, opts: { beats: [2] }, shapes: ['16:9', '9:16'], workDir: dir, deps: { lease: fakeLease(), generate: sizedGenerator(dir, c3, { failPortrait: true }) } });
+    assert.equal(p.report[0].status, 'partial'); assert.match(p.report[0].why, /cropped from the landscape clip/);
+    assert.equal(p.byShape['9:16'][1].file, p.byShape['16:9'][1].file);
+    assert.equal(generatedCheck(p.report).ok, false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a 9:16 short-form on a native vertical clip is sharper than the old crop of the landscape clip (same shot, delivered frames)', { skip: !hasFfmpeg && 'no ffmpeg' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gensharp-'));
+  try {
+    const script = commercialScript(BRIEF, { seconds: 15, brand: null, briefText: 'Halo headphones' });
+    const wavs = script.shots.map((s, i) => { const p = join(dir, `l${i}.wav`); writeFileSync(p, writeWav(speechLike(2.2 + 0.2 * i, { seed: i + 3 }))); return p; });
+    const run = async (nativeVertical, sub) => makeCommercial({ title: 'Halo', shots: script.shots, lineWavs: wavs, seconds: 15, shapes: ['9:16'], outDir: join(dir, sub), base: 'spot', cutSeconds: null, fps: 6,
+      generatedShot: { beats: [2], nativeVertical, briefText: 'Halo headphones', deps: { lease: fakeLease(), generate: sizedGenerator(dir, []) } } });
+    const crop = await run(false, 'crop'), native = await run(true, 'native');
+    for (const r of [crop, native]) assert.equal(r.ok, true, r.problems.join('; '));
+    const a = crop.shapes['9:16'].generated[0], b = native.shapes['9:16'].generated[0];
+    assert.equal(a.clip, 'landscape'); assert.equal(b.clip, 'portrait');
+    assert.ok(b.upscale < a.upscale && b.keptShare > a.keptShare, `native: upscale ${b.upscale} (crop ${a.upscale}), kept ${b.keptShare} (crop ${a.keptShare})`);
+    assert.ok(b.sharpness > a.sharpness, `delivered sharpness native ${b.sharpness} > crop ${a.sharpness}`);
+    assert.equal(native.generated.orientations.join(), 'portrait');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the request option (R7): every beat or every product beat, hd and the native vertical', async () => {
+  const { generatedShotOption } = await import('../server/media/make.js');
+  assert.deepEqual(generatedShotOption({ beats: 'all' }), { beats: 'all', max: 8 });
+  assert.deepEqual(generatedShotOption({ beats: 'product', hd: true, nativeVertical: false }), { beats: 'product', hd: true, nativeVertical: false, max: 8 });
+  assert.deepEqual(generatedShotOption({ beats: 'everything' }), {});
 });
 
 test('the request option: off unless asked, beats and waits bounded', async () => {

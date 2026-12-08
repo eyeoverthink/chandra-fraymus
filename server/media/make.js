@@ -51,7 +51,7 @@ import { renderFlatFilm, checkFilm } from './flat/render.js';
 import { checkLines, sourcesReel, relevantPassages } from './fact-check.js';
 import { RULES as FLAT_RULES, titleFitsSubject, askedSeconds } from './flat/plan.js';
 import { voiceBreaker, withVoiceRetry } from './voice-breaker.js';
-import { getSong, MUSIC_DIR } from './music.js';
+import { getSong, MUSIC_DIR, wantsSingle } from './music.js';
 import { renderLyricVideo, lyricSections } from './lyric-video.js';
 import { commercialPlan, commercialScript, finishCommercial, makeCommercial, SHAPES, knownTempo } from './commercial.js';
 import { fitVoicedLines } from './commercial-fit.js';
@@ -913,6 +913,8 @@ async function makeLyricVideo(id, plan) {
 
 // ── song release (release.js) ───────────────────────────────────────────────────────────────────────
 const RELEASE_STYLE = 'release';
+/** The shortest song a release of a full-length single takes (s): CHANDRA_RELEASE_MIN_SECONDS, default 120. Pure. */
+export const releaseMinSeconds = (env = process.env) => (Number(env.CHANDRA_RELEASE_MIN_SECONDS) > 0 ? Number(env.CHANDRA_RELEASE_MIN_SECONDS) : 120);
 
 /** The best file a finished song exists as: the generated FLAC (kept by music.js), else its 24-bit master, else the shelf MP3. */
 export function songSource(s) {
@@ -925,7 +927,9 @@ export function songSource(s) {
 function queueRelease({ text, song, source, agentId }) {
   const s = getSong(song);
   const plan = { request: text, kind: 'video', style: RELEASE_STYLE, song: String(song), release: true, decided: { style: { value: RELEASE_STYLE, why: 'a song release was asked for' } }, notes: [],
-    ...(/\bstems?\b/i.test(String(text || '')) ? { stems: true } : {}) };
+    ...(/\bstems?\b/i.test(String(text || '')) ? { stems: true } : {}),
+    // a brief that asks for a (full-length) single refuses a song under CHANDRA_RELEASE_MIN_SECONDS (default 120 s)
+    ...(wantsSingle(text) ? { minSeconds: releaseMinSeconds() } : {}) };
   const no = (reason, message) => ({ accepted: false, reason, message, plan, summary: message });
   if (!s) return no('no_song', `There is no music job ${clip(song, 60)}.`);
   if (s.status !== 'completed' || !s.file) return no('song_not_ready', `Song ${s.id} is ${s.status}; a release needs a finished song.`);
@@ -946,7 +950,9 @@ async function makeReleaseJob(id, plan) {
     song: { id: s.id, title: s.plan?.title, lyrics: s.plan?.lyrics, instrumental: !!s.plan?.instrumental, bpm: knownTempo(s), seed: s.check?.tries?.at(-1)?.seed ?? null, segments: s.check?.heard?.transcript || null, recall: s.check?.heard?.recall ?? null },
     onProgress: stage => setJob(id, { stage }),
     // stems (Demucs, CPU, stems.js) when the request asks for them or CHANDRA_RELEASE_STEMS=1; off otherwise
-    stems: plan.stems === true || process.env.CHANDRA_RELEASE_STEMS === '1' });
+    stems: plan.stems === true || process.env.CHANDRA_RELEASE_STEMS === '1',
+    // refused (a reported problem, nothing mastered) when the brief asked for a single and the song is too short
+    minSeconds: Number(plan.minSeconds) > 0 ? Number(plan.minSeconds) : null });
   writeFileSync(join(dir, 'lineage.json'), JSON.stringify({ job: id, request: plan.request, plan, song: s.id, result: r, madeAt: new Date().toISOString() }, null, 2), 'utf8');
   writePackageManifest(outDir, releaseManifest(r, { title: s.plan?.title || s.id, job: id, song: s.id }));
   if (!r.ok) throw new Error(`the release was made but failed its checks (${r.problems.slice(0, 3).join('; ')}); it is kept for review in ${outDir}`);
@@ -970,10 +976,14 @@ export function generatedShotOption(v) {
   if (!v) return null;
   const o = typeof v === 'object' && !Array.isArray(v) ? v : {}, out = {};
   if (Array.isArray(o.beats)) { const b = [...new Set(o.beats.map(Number).filter(n => Number.isInteger(n) && n >= 1 && n <= 30))].slice(0, 4); if (b.length) out.beats = b; }
+  // every beat but the end card, or every product beat (R7, Halo gap 1): at most 8, each holding the card for minutes
+  if (o.beats === 'all' || o.beats === 'product') out.beats = o.beats;
   if (Number(o.waitMs) > 0) out.waitMs = Math.min(15 * 60_000, Math.round(Number(o.waitMs)));
   if (Number.isInteger(o.steps)) out.steps = Math.min(30, Math.max(8, o.steps));
   if (Number.isInteger(o.seed) && o.seed >= 0) out.seed = o.seed;
-  if (out.beats) out.max = out.beats.length;
+  if (typeof o.hd === 'boolean') out.hd = o.hd;                                   // 720p-class (1280×704 / 704×1280)
+  if (o.nativeVertical === false) out.nativeVertical = false;                     // 9:16 cropped from 16:9, as before R7
+  if (Array.isArray(out.beats)) out.max = out.beats.length; else if (out.beats) out.max = 8;
   return out;
 }
 
@@ -1002,7 +1012,7 @@ function queueCommercial({ text, seconds, format, commercial = {}, scenes = null
     .run(id, text, 'video', COMMERCIAL_STYLE, JSON.stringify(plan), source, agentId, now());
   const opts = { scenes: Array.isArray(scenes) ? scenes.slice(0, 30) : null, title: title ? clip(title, 60) : null };
   tail = tail.then(() => withOrigin({ via: id }, () => runJob(id, opts))).catch(e => console.error('[creation] queue:', e.message));
-  const summary = `a ${secs} s commercial package: 16:9, 9:16 and 1:1${plan.commercial.cutSeconds ? ', a 15 s cut-down of each' : ''}, SRT and VTT captions, ${music ? `the song ${music} under the voice${song?.bpm ? ` (cut on its ${song.bpm} BPM grid)` : ''}${song?.vocals && !instrumental ? ' — it is sung and has no instrumental, so it is ducked harder and cut at 1–4 kHz under the voice' : ''}` : 'a music bed synthesised on this PC'} (ducked), −14 LUFS, true peak ≤ −1 dBTP${logo ? ', the brand logo on the end card' : ''}${product ? ', the product picture on the hero shot and end card' : ''}${generatedShot ? `; generated footage (Wan 2.2 on a worker's card, under its lock) on ${generatedShot.beats ? `shot${generatedShot.beats.length > 1 ? 's' : ''} ${generatedShot.beats.join(', ')}` : 'the hero shot'}, the flat shot drawn instead if the card is busy or missing` : ''}; the script is fitted to the voiced length before drawing`;
+  const summary = `a ${secs} s commercial package: 16:9, 9:16 and 1:1${plan.commercial.cutSeconds ? ', a 15 s cut-down of each' : ''}, SRT and VTT captions, ${music ? `the song ${music} under the voice${song?.bpm ? ` (cut on its ${song.bpm} BPM grid)` : ''}${song?.vocals && !instrumental ? ' — it is sung and has no instrumental, so it is ducked harder and cut at 1–4 kHz under the voice' : ''}` : 'a music bed synthesised on this PC'} (ducked), −14 LUFS, true peak ≤ −1 dBTP${logo ? ', the brand logo on the end card' : ''}${product ? ', the product picture on the hero shot and end card' : ''}${generatedShot ? `; generated footage (Wan 2.2 on a worker's card, under its lock) on ${generatedShot.beats === 'all' ? 'every shot but the end card' : generatedShot.beats === 'product' ? 'every product shot' : generatedShot.beats ? `shot${generatedShot.beats.length > 1 ? 's' : ''} ${generatedShot.beats.join(', ')}` : 'the hero shot'} (16:9, and a native 9:16 clip for the vertical), the flat shot drawn instead if the card is busy or missing` : ''}; the script is fitted to the voiced length before drawing`;
   return { accepted: true, id, status: 'queued', plan, summary };
 }
 

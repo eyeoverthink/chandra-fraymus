@@ -20,6 +20,7 @@ import { mintKeyframe } from '../skins/keyframes.js';
 import { clusterSignals, scoreTopic, DEFAULT_WEIGHTS, WINDOW_MS, BASELINE_MS } from './score.js';
 import { judgeCorroborated, judgeBlockedCategories, judgeNovelty, judgeOnVoice, MIN_SOURCES, MIN_NOVELTY, MIN_ON_VOICE } from './judges.js';
 import { makeTrendPack, PackQueue } from './make-pack.js';
+import { releaseSong } from './release-pack.js';
 import { loadSkin } from '../skins/schema.js';
 import { runSkin } from '../skins/runtime.js';
 import { registerCapability } from '../skins/capabilities.js';
@@ -271,7 +272,11 @@ export function createRadar(deps = {}) {
         // a re-take carries the failed gates' reasons into the writer's prompts (quoted, capped: they can quote fetched text);
         // stop() cancels a render between lines and frames
         const retryReasons = ctx.take > 1 && Array.isArray(ctx.reasons) ? ctx.reasons : [];
-        const pack = await makePack(topic, { voice: ctx.inputs?.voice || '', platforms: packPlatforms(ctx.inputs?.platforms), seconds: 15, outDir, pool, retryReasons, isCancelled: () => closed });
+        // the label's single under the pack when the settings name a song-release job (R7, Vanta gap 3: radar packs
+        // could not play the client's song); a release that cannot be read leaves the synth bed and says why
+        const song = radarSong(settingsNow().release);
+        const pack = await makePack(topic, { voice: ctx.inputs?.voice || '', platforms: packPlatforms(ctx.inputs?.platforms), seconds: 15, outDir, pool, retryReasons, isCancelled: () => closed, ...(song.song ? { song: song.song } : {}) });
+        if (song.why && pack && typeof pack === 'object') pack.notes = [...(Array.isArray(pack.notes) ? pack.notes : []), song.why];
         const out = { topic, pack, score: topic?.score };
         const s = scope.getStore(); if (s) s.made = out;
         return out;
@@ -302,6 +307,16 @@ export function createRadar(deps = {}) {
     youtubeBudget,
     view() { return { lastCycle, topics: topics.map(publicTopic), sources: sourceView, queue: queue ? queue.status() : null, youtube: youtubeBudget(), packSweep: lastSweep, stopped: closed }; },
   };
+}
+
+/**
+ * The song a radar pack plays: the song-release job the settings name (release-pack.js releaseSong), as makeTrendPack's
+ * `song`. { song } or { why } (no release named → {}). Never throws.
+ */
+export function radarSong(release, { resolve = releaseSong } = {}) {
+  if (!release) return {};
+  try { const s = resolve(release); return { song: { file: s.file, instrumental: s.instrumental, vocals: s.vocals, bpm: s.bpm, title: s.title || '' } }; }
+  catch (e) { return { why: `the release ${String(release).slice(0, 60)} could not be played (${String(e.message).slice(0, 160)}); the synth bed was used` }; }
 }
 
 function packPlatforms(list) {
