@@ -119,8 +119,9 @@ test('postal areas: any US ZIP and Canadian postal code resolves; Toronto, Miami
     const sauga = await order('lakeshore-toronto', '/fr/trouver-un-centre/', 'L5B 1M2');
     assert.equal(sauga.ids[0], 'clinic-mississauga'); assert.match(sauga.status, /Triés par distance/);
   } finally { await browser.close(); }
-  // a clinic abroad: distance sort turns itself off with a warning (never a build failure)
-  const abroad = await build('abroad', { ...BRIEFS['mesa-abq'], contact: { address: { street: 'Rua Augusta 100', city: 'Lisboa', postalCode: '1100-053', country: 'PT' } }, locales: ['pt', 'en'], emergencyNumber: '112' });
+  // a clinic abroad with no bundled table: distance sort turns itself off with a warning (never a build failure).
+  // (Round 7 bundles German and Portuguese postcode tables, so this case moved from Lisbon to Lyon.)
+  const abroad = await build('abroad', { ...BRIEFS['mesa-abq'], contact: { address: { street: '5 place Bellecour', city: 'Lyon', postalCode: '69002', country: 'FR' } }, locales: ['fr', 'en'], emergencyNumber: '112' });
   assert.ok(abroad.build.warnings.some(w => /sort by distance is off/.test(w)), abroad.build.warnings.join('\n'));
 });
 

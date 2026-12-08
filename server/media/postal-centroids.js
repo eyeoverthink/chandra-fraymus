@@ -94,6 +94,62 @@ export const US_ZIP3 = parse(US3, 3);
 export const CA_FSA2 = parse(CA2, 0);
 export const POSTAL_SOURCE = 'hand-compiled area-city coordinates per US ZIP3 and Canadian FSA district (2026-12-08); see server/media/postal-centroids.js';
 
+// ── national tables outside the US and Canada (round 7, 2026-12-08) ─────────────────────────────────────────────────
+// The R7 audit found German postcodes matched against the US ZIP3 table: 13597 (Berlin-Spandau) became ZIP3 "135"
+// (New York State) and the page showed "about 148 mi" to the wrong clinic, with no warning. A postcode is now read
+// only in its clinic's country: these tables are used when every clinic is in Germany (or every clinic is in Portugal),
+// a 5-digit code is never looked up in the US table for a German site, and any other country turns sorting off with
+// a warning (zip-centroids.js pickZipTable). Distances are in km.
+//
+// WHAT THIS IS: the same kind of hand-written approximation as US3 / CA2 above — one point per postcode prefix, the
+// location of that prefix's main town or district, rounded to 0.01° (Berlin and Lisbon districts to 0.001°). The
+// visitor's code is looked up by its longest known prefix (DE 3 digits inside Berlin, else the 2-digit Leitregion;
+// PT the 4-digit CP4 inside Lisbon and Porto, else 2 digits), so within one prefix clinics tie and keep their order.
+// SOURCE AND LICENCE: compiled by hand 2026-12-08 from the public coordinates of each region's main town (facts, not
+// copyrightable); the prefix → region assignment follows Deutsche Post's Leitregionen and CTT's CP4 districts. No
+// third-party dataset was copied. Upgrade path as above: true postcode-area centroids from an open dataset (e.g.
+// OpenStreetMap postal_code boundaries, ODbL — keep its attribution) in the same format.
+const DE = `01:51.05,13.74;02:51.18,14.43;03:51.76,14.33;04:51.34,12.37;06:51.48,11.97;07:50.88,12.08;08:50.72,12.49;09:50.83,12.92;
+10:52.52,13.40;12:52.45,13.45;13:52.57,13.33;14:52.40,13.06;15:52.34,14.55;16:52.75,13.24;17:53.56,13.26;18:54.09,12.14;19:53.63,11.41;
+20:53.55,10.00;21:53.35,10.20;22:53.60,10.02;23:53.87,10.69;24:54.32,10.13;25:53.92,9.52;26:53.14,8.21;27:53.55,8.58;28:53.08,8.80;29:52.62,10.08;
+30:52.37,9.73;31:52.15,9.95;32:52.11,8.67;33:52.02,8.53;34:51.31,9.48;35:50.58,8.68;36:50.55,9.68;37:51.54,9.93;38:52.27,10.52;39:52.13,11.63;
+40:51.23,6.78;41:51.19,6.44;42:51.26,7.15;44:51.51,7.47;45:51.46,7.01;46:51.47,6.85;47:51.43,6.76;48:51.96,7.63;49:52.28,8.05;
+50:50.94,6.96;51:50.99,7.13;52:50.78,6.08;53:50.74,7.10;54:49.75,6.64;55:49.99,8.25;56:50.36,7.59;57:50.87,8.02;58:51.36,7.47;59:51.68,7.82;
+60:50.11,8.68;61:50.23,8.62;63:50.00,9.00;64:49.87,8.65;65:50.08,8.24;66:49.24,6.99;67:49.48,8.44;68:49.49,8.47;69:49.40,8.67;
+70:48.78,9.18;71:48.89,9.19;72:48.52,9.06;73:48.74,9.31;74:49.14,9.22;75:48.89,8.70;76:49.01,8.40;77:48.47,7.94;78:48.06,8.46;79:47.99,7.85;
+80:48.14,11.58;81:48.12,11.62;82:48.00,11.35;83:47.86,12.12;84:48.54,12.15;85:48.77,11.43;86:48.37,10.90;87:47.73,10.31;88:47.78,9.61;89:48.40,9.99;
+90:49.45,11.08;91:49.59,11.00;92:49.44,11.86;93:49.01,12.10;94:48.57,13.43;95:49.94,11.58;96:49.89,10.89;97:49.79,9.95;98:50.61,10.69;99:50.98,11.03;
+101:52.530,13.400;102:52.518,13.430;103:52.510,13.490;104:52.540,13.420;105:52.530,13.340;106:52.510,13.310;107:52.490,13.330;108:52.480,13.360;109:52.497,13.415;
+120:52.480,13.440;121:52.460,13.370;122:52.430,13.320;123:52.420,13.470;124:52.450,13.510;125:52.440,13.580;126:52.540,13.580;
+130:52.560,13.490;131:52.580,13.420;133:52.550,13.360;134:52.590,13.320;135:52.537,13.200;136:52.540,13.270;140:52.510,13.270;141:52.440,13.240`;
+const PT = `10-19:38.72,-9.14;20-21:39.24,-8.69;22-23:39.60,-8.40;24:39.74,-8.81;25:39.40,-9.14;26:38.90,-9.05;27:38.76,-9.27;28:38.65,-9.12;29:38.52,-8.89;
+30:40.21,-8.43;31:40.15,-8.86;32:40.10,-8.25;33:40.22,-8.05;34:40.45,-7.90;35:40.66,-7.91;36:40.90,-7.93;37:40.90,-8.49;38:40.64,-8.65;
+40-41:41.15,-8.61;42-43:41.16,-8.58;44:41.13,-8.61;45:41.00,-8.60;46:41.20,-8.20;47:41.55,-8.42;48:41.44,-8.29;49:41.69,-8.83;
+50:41.30,-7.74;51:41.10,-7.81;52:41.49,-7.18;53:41.81,-6.76;54:41.74,-7.47;60:39.82,-7.49;61:39.80,-8.10;62:40.28,-7.50;63:40.54,-7.27;
+70:38.57,-7.91;71:38.84,-7.59;72:38.42,-7.53;73:39.29,-7.43;74:39.25,-8.01;75:38.02,-8.69;76:37.60,-8.60;77:37.64,-7.66;78:38.02,-7.86;79:38.06,-8.11;
+80:37.02,-7.93;81:37.14,-8.02;82:37.09,-8.25;83:37.19,-8.44;84:37.13,-8.45;85:37.14,-8.54;86:37.10,-8.67;87:37.03,-7.84;88:37.13,-7.65;89:37.19,-7.42;
+90-93:32.65,-16.91;94-96:37.74,-25.67;97-98:38.65,-27.22;99:38.53,-28.63;
+1000:38.737,-9.142;1050:38.733,-9.146;1070:38.730,-9.160;1100:38.712,-9.132;1150:38.722,-9.137;1170:38.720,-9.128;1200:38.711,-9.146;1250:38.719,-9.152;
+1300:38.706,-9.180;1350:38.711,-9.160;1400:38.700,-9.205;1495:38.700,-9.230;1500:38.748,-9.198;1600:38.765,-9.170;1700:38.752,-9.142;1750:38.772,-9.155;
+1800:38.770,-9.115;1885:38.780,-9.100;1900:38.735,-9.125;1950:38.739,-9.105;1990:38.765,-9.095;
+4000:41.150,-8.610;4050:41.150,-8.620;4100:41.160,-8.650;4150:41.155,-8.665;4200:41.175,-8.600;4250:41.175,-8.630;4300:41.150,-8.585;4350:41.165,-8.590;4400:41.130,-8.610;4450:41.185,-8.690`;
+// keys keep their own width (2, 3 or 4 digits): a range "10-19" repeats one point for each 2-digit prefix
+const parsePrefixes = s => { const out = {}; for (const e of s.split(';').map(x => x.trim()).filter(Boolean)) { const [keys, ll] = e.split(':'); const [lat, lng] = ll.split(',').map(Number); const [a, b = a] = keys.split('-'); for (let n = Number(a); n <= Number(b); n++) out[String(n).padStart(a.length, '0')] = [lat, lng]; } return out; };
+/** National postcode tables: country → { label, unit, pattern (what a valid code looks like), prefixes }. */
+export const NATIONAL_POSTAL = {
+  DE: { label: 'Germany: Leitregionen, Berlin by 3-digit district (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parsePrefixes(DE) },
+  PT: { label: 'Portugal: CP4 districts in Lisbon and Porto, else 2-digit regions (approximate)', unit: 'km', pattern: '^\\d{4}(-?\\d{3})?$', prefixes: parsePrefixes(PT) },
+};
+/** A postcode's point in a national table: its longest known prefix, or null (also null when the code is not that country's format). */
+export function nationalLookup(country, code) {
+  const t = NATIONAL_POSTAL[String(country || '').toUpperCase()];
+  const k = String(code ?? '').toUpperCase().replace(/\s+/g, '');
+  if (!t || !new RegExp(t.pattern).test(k)) return null;
+  const digits = k.replace(/\D/g, '');
+  for (let n = digits.length; n > 0; n--) if (t.prefixes[digits.slice(0, n)]) return t.prefixes[digits.slice(0, n)];
+  return null;
+}
+
 /** Which national table a postal code belongs to: 'us' (5 digits, ZIP+4 allowed), 'ca' (A1A 1A1), or null. */
 export function postalCountry(code) {
   const k = String(code ?? '').toUpperCase().replace(/\s+/g, '');

@@ -93,7 +93,7 @@ const SAMPLE_UI = {
   fr: { badge: 'Exemple', note: 'Absent de votre brief, montré à titre d’exemple : {list}. Modifiez ou confirmez chaque élément dans le CMS avant publication.', page: 'Aperçu : {n} texte(s) de cette page sont affichés en {from} faute de texte en {lang}. Traduisez-les dans le CMS avant publication.', chrome: 'Aperçu : le menu, les boutons et le formulaire restent en anglais tant que les textes d’interface en {lang} manquent.' },
   es: { badge: 'Ejemplo', note: 'No figura en su brief, se muestra como ejemplo: {list}. Edite o confirme cada elemento en el CMS antes de publicar.', page: 'Vista previa: {n} texto(s) de esta página se muestran en {from} porque aún no hay texto en {lang}. Tradúzcalos en el CMS antes de publicar.', chrome: 'Vista previa: el menú, los botones y el formulario se muestran en inglés hasta que se añadan los textos de interfaz en {lang}.' },
 };
-const FIELD_LABEL = { price: 'price', 'price.from': 'price', sizeM2: 'size', sleeps: 'occupancy', hours: 'opening hours', services: 'services', text: 'description', body: 'text', a: 'answer', bio: 'bio', notice: 'reply time', description: 'description', title: 'name', street: 'address', items: 'items', '*': 'all details' };
+const FIELD_LABEL = { note: 'emergency number', price: 'price', 'price.from': 'price', sizeM2: 'size', sleeps: 'occupancy', hours: 'opening hours', services: 'services', text: 'description', body: 'text', a: 'answer', bio: 'bio', notice: 'reply time', description: 'description', title: 'name', street: 'address', items: 'items', '*': 'all details' };
 /** Whether v is a { <locale>: text } object for a site with these locale codes. */
 export function isLocalised(v, codes) {
   if (!isObj(v)) return false;
@@ -371,9 +371,9 @@ function normaliseSpec(raw) {
           // for how to add a region.
           const explicit = isObj(s.nearby) && s.nearby.table;
           if (explicit && !ZIP_TABLES[s.nearby.table]) problems.push(`${where}: nearby.table ${JSON.stringify(s.nearby.table)} is not a bundled postal-code table (have: ${Object.keys(ZIP_TABLES).join(', ')})`);
-          const tbl = pickZipTable(s.nearby, (s.items || []).map(c => c.address?.postalCode));
+          const tbl = pickZipTable(s.nearby, (s.items || []).map(c => c.address?.postalCode), { countries: (s.items || []).map(c => c.address?.country) });
           // no table at all: name the clinics whose own code no bundled table knows (the ones that keep the others from sorting)
-          const uncovered = tbl ? (s.items || []).filter(c => !c.geo && !zipLookup(tbl, c.address?.postalCode)) : (u => (u.length ? u : s.items || []))((s.items || []).filter(c => !c.geo && !pickZipTable(true, [c.address?.postalCode])));
+          const uncovered = tbl ? (s.items || []).filter(c => !c.geo && !zipLookup(tbl, c.address?.postalCode)) : (u => (u.length ? u : s.items || []))((s.items || []).filter(c => !c.geo && !pickZipTable(true, [c.address?.postalCode], { countries: [c.address?.country] })));
           if (explicit) {
             if (tbl) for (const c of uncovered) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
           } else if (!tbl || uncovered.length) {
@@ -804,7 +804,8 @@ var run=function(){var s=sv?sv.value:'',k=ct?ct.value:'',n=0;items.forEach(funct
 st.textContent=n?c.getAttribute('data-count').replace('{n}',n).replace('{total}',items.length):c.getAttribute('data-none')};
 c.addEventListener('change',run);c.addEventListener('submit',function(e){e.preventDefault();run()})});
 d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km';n.hidden=false;
-n.addEventListener('submit',function(e){e.preventDefault();var raw=(n.querySelector('input').value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null),safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);
+n.addEventListener('submit',function(e){e.preventDefault();var raw=(n.querySelector('input').value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);
+if(cc){if(new RegExp(n.getAttribute('data-pat')).test(raw))for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=z[dg.slice(0,i)]||null}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
 if(!c){st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
 var R=u==='mi'?3958.8:6371,rad=Math.PI/180,fmt=new Intl.NumberFormat(d.documentElement.lang,{style:'unit',unit:u==='mi'?'mile':'kilometer',maximumFractionDigits:1});
 [].slice.call(list.querySelectorAll('[data-clinic]')).map(function(li){var la=parseFloat(li.getAttribute('data-lat')),lo=parseFloat(li.getAttribute('data-lng'));if(isNaN(la)||isNaN(lo))return[Infinity,li];var x=Math.sin((la-c[0])*rad/2),y=Math.sin((lo-c[1])*rad/2),h=x*x+Math.cos(la*rad)*Math.cos(c[0]*rad)*y*y;return[2*R*Math.asin(Math.sqrt(h)),li]}).sort(function(p,q){return p[0]-q[0]}).forEach(function(p){list.appendChild(p[1]);var o=p[1].querySelector('[data-dist]');if(o)o.textContent=isFinite(p[0])?n.getAttribute('data-away').replace('{d}',fmt.format(p[0])):''});
@@ -1178,10 +1179,10 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           // the filter only appears with JavaScript (it is a progressive enhancement); without it the full list shows
           // sort by distance from a ZIP/postal code: a bundled centroid table (server/media/zip-centroids.js), computed
           // in the page, never sent anywhere. JS only, like the filter; clinics carry their own coordinates.
-          const tbl = s.nearby ? pickZipTable(s.nearby, s.items.map(c => c.address?.postalCode)) : null;
+          const tbl = s.nearby ? pickZipTable(s.nearby, s.items.map(c => c.address?.postalCode), { countries: s.items.map(c => c.address?.country) }) : null;
           const unit = (isObj(s.nearby) && s.nearby.unit) || tbl?.unit || 'km';
           const pos = c => c.geo ? [Number(c.geo.lat), Number(c.geo.lng)] : zipLookup(tbl, c.address?.postalCode);
-          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}" data-sorted="${esc(ui.zipSorted)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="numeric" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
+          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(tbl.pattern)}"` : ''} data-sorted="${esc(ui.zipSorted)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="numeric" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
           const controls = filters || near ? `${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
           const items = s.items.map(c => {
             const a = c.address, name = t(c.name, lang);

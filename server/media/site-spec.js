@@ -17,7 +17,9 @@
 // never an English fallback.
 import { join } from 'node:path';
 import { buildSite, copyPrompt, eachLocalised, cellText, isUntranslated, missingUiStrings, placeholderList, runQualityGate, SiteBuildError, UI_STRINGS } from './site-builder.js';
-import { artPhoto, clinicSetting, detectSetting, initialsOf, OUTDOOR_SETTINGS, settingOf } from './site-art.js';
+import { artPhoto, clinicSetting, detectSetting, initialsOf, OUTDOOR_SETTINGS, propertySetting } from './site-art.js';
+import { emergencyText } from './emergency-numbers.js';
+import { pickZipTable } from './zip-centroids.js';
 
 const hashSeed = s => { let h = 2166136261; for (const ch of String(s || '')) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0; return h; };
 
@@ -54,11 +56,60 @@ export function plural(forms, n, codes, vars = {}) {
   }
   return out;
 }
-/** Brief text: a string is the default locale's text (others get translated), an object is per locale already. */
-function briefText(v, def) {
+/**
+ * Brief text: an object is per locale already; a string is stored under the site locale it is written in (round 7:
+ * an English tagline in a ja/en brief was filed as Japanese and shown as "[JA] …" on the English page), else under
+ * the default locale. The other locales are then translated from it (or marked for translation without a model).
+ */
+function briefText(v, def, codes = [def]) {
   if (v == null || v === '') return null;
   if (isObj(v)) return { ...v };
-  return { [def]: String(v) };
+  return { [detectLang(String(v), codes, def)]: String(v) };
+}
+
+// ── which of the site's languages a piece of brief text is written in (round 7) ─────────────────────────────────────
+// Script first (kana → ja, Hangul → ko, Arabic, Hebrew, Greek, Cyrillic, Thai, Devanagari, Han), then, among the site's
+// Latin-script languages, common function words. Only the site's own locales are candidates; with no clear winner
+// the default locale keeps the text (the old behaviour). Deterministic and offline.
+const SCRIPT_OF_LANG = { ja: 'jpan', zh: 'han', ko: 'hang', ar: 'arab', fa: 'arab', ur: 'arab', he: 'hebr', el: 'grek', ru: 'cyrl', uk: 'cyrl', bg: 'cyrl', sr: 'cyrl', mk: 'cyrl', th: 'thai', hi: 'deva', mr: 'deva', ne: 'deva' };
+const SCRIPTS = [['jpan', /[぀-ヿ]/gu], ['hang', /[가-힯ᄀ-ᇿ]/gu], ['han', /[一-鿿㐀-䶿]/gu], ['arab', /[؀-ۿ]/gu], ['hebr', /[֐-׿]/gu], ['grek', /[Ͱ-Ͽ]/gu], ['cyrl', /[Ѐ-ӿ]/gu], ['thai', /[฀-๿]/gu], ['deva', /[ऀ-ॿ]/gu], ['latn', /[A-Za-zÀ-ɏḀ-ỿ]/gu]];
+const FUNCTION_WORDS = {
+  en: 'the and of to in on with for is are our your from by at an we you this that near edge each every',
+  fr: 'le la les et des du au aux un une est sur avec pour dans nos vos chez bord où très',
+  es: 'el la los las y del al un una es con para en nuestro nuestra junto cada muy',
+  pt: 'o a os as e do da dos das um uma com para em no na nosso nossa é ao à cada muito',
+  it: 'il lo gli e di del della dei con per un una è nel nella sul sulla ogni molto',
+  de: 'der die das und mit für im am ein eine ist auf zum zur den dem des von bei unsere ihre jeden',
+  nl: 'de het een en van met voor op aan bij ons onze is in elke',
+  da: 'og i på med til af en et er vores hver',
+  sv: 'och i på med till av en ett är vår varje',
+  sw: 'na ya wa za kwa katika ni la cha vya pa mahali kila',
+  tr: 've bir ile için bu da de en çok her',
+  vi: 'và của tại cho với các những một là ở',
+  ht: 'ak nan pou yon ki se lan sou',
+  af: 'en die van met vir in op is ons elke',
+};
+const FW = Object.fromEntries(Object.entries(FUNCTION_WORDS).map(([k, v]) => [k, new Set(v.split(' '))]));
+/** The site locale (one of codes) a string is written in, or def when that is not clear. */
+export function detectLang(text, codes = [], def = codes[0] || 'en') {
+  const s = String(text || '');
+  const counts = SCRIPTS.map(([k, re]) => [k, (s.match(re) || []).length]);
+  const letters = counts.reduce((n, [, c]) => n + c, 0);
+  if (!letters) return def;
+  const jp = counts.find(([k]) => k === 'jpan')[1];
+  let script = jp ? 'jpan' : counts.slice().sort((a, b) => b[1] - a[1])[0][0];
+  const scriptOf = c => SCRIPT_OF_LANG[String(c).split('-')[0]] || 'latn';
+  const fits = c => scriptOf(c) === script || (script === 'han' && scriptOf(c) === 'jpan');
+  const cands = codes.filter(fits);
+  if (!cands.length) return def;
+  if (cands.length === 1) return cands[0];
+  if (script !== 'latn') return cands.includes(def) ? def : cands[0];
+  // several Latin-script locales: count function words; a clear winner (two or more, more than any other) wins
+  const words = s.toLowerCase().match(/\p{L}+/gu) || [];
+  const score = c => words.filter(w => FW[String(c).split('-')[0]]?.has(w)).length + (String(c).startsWith('vi') ? (s.match(/[ăâđêôơư]/giu) || []).length : 0);
+  const ranked = cands.map(c => [c, score(c)]).sort((a, b) => b[1] - a[1]);
+  if (ranked[0][1] >= 2 && ranked[0][1] > ranked[1][1]) return ranked[0][0];
+  return cands.includes(def) ? def : ranked[0][0];
 }
 const regionName = (code, lang) => { try { return new Intl.DisplayNames([lang], { type: 'region' }).of(String(code).toUpperCase()) || code; } catch { return code; } };
 
@@ -78,6 +129,9 @@ const SCENE = {
   medina: T('an ochre riad with a minaret and date palms, mountains behind', 'un riad ocre avec un minaret et des palmiers dattiers, des montagnes à l’arrière-plan', 'un riad ocre con un alminar y palmeras datileras, con montañas al fondo'),
   canal: T('gabled canal houses along the water', 'des maisons à pignon au bord d’un canal', 'casas de canal con frontones junto al agua'),
   texture: T('soft light on plaster arches', 'une lumière douce sur des arches de plâtre', 'luz suave sobre arcos de yeso'),
+  savanna: T('a canvas tent among acacia trees on a golden plain', 'une tente de toile parmi les acacias, sur une plaine dorée', 'una tienda de lona entre acacias, en una llanura dorada'),
+  japan: T('a timber inn with a tiled roof, a red torii gate and maple trees', 'une auberge en bois au toit de tuiles, un torii rouge et des érables', 'una posada de madera con tejado de tejas, un torii rojo y arces'),
+  eurocity: T('stone townhouses with iron balconies on a city street', 'des immeubles en pierre à balcons de fer forgé, sur une rue de la ville', 'casas de piedra con balcones de hierro en una calle de la ciudad'),
 };
 const COMMON = {
   home: T('Home', 'Accueil', 'Inicio'),
@@ -123,6 +177,7 @@ const HOSP = {
   galleryTitle: T('A look inside', 'Un aperçu', 'Un vistazo'),
   galDining: T('a candle-lit dining room', 'une salle à manger aux chandelles', 'un comedor a la luz de las velas'),
   galSpa: T('an indoor pool in pale stone', 'une piscine intérieure en pierre claire', 'una piscina interior de piedra clara'),
+  galRoom: T('a quiet room with a window onto the view', 'une chambre calme avec une fenêtre sur la vue', 'una habitación tranquila con una ventana a las vistas'),
   bookTitle: T('Book', 'Réserver', 'Reservar'),
   bookDesc: T('Check availability and book your stay at {brand}.', 'Vérifiez les disponibilités et réservez votre séjour chez {brand}.', 'Consulte la disponibilidad y reserve su estancia en {brand}.'),
   bookHero: T('Book your stay', 'Réservez votre séjour', 'Reserve su estancia'),
@@ -155,6 +210,7 @@ const HOSP = {
     'junior-suite': T('Junior suite', 'Suite junior', 'Junior suite'), 'sea-view': T('Sea-view room', 'Chambre vue mer', 'Habitación con vistas al mar'),
     pool: T('Pool room', 'Chambre côté piscine', 'Habitación junto a la piscina'), alpine: T('Alpine room', 'Chambre alpine', 'Habitación alpina'),
     loft: T('Loft', 'Loft', 'Loft'), studio: T('Studio', 'Studio', 'Estudio'), villa: T('Villa', 'Villa', 'Villa'), cave: T('Cave suite', 'Suite troglodyte', 'Suite cueva'),
+    tent: T('Tent', 'Tente', 'Tienda'), 'family-tent': T('Family tent', 'Tente familiale', 'Tienda familiar'), tatami: T('Tatami room', 'Chambre tatami', 'Habitación de tatami'),
   },
   roomText: T('A room as described in the brief; add its beds, view and what makes it different.', 'Une chambre telle que décrite dans le brief ; précisez les lits, la vue et ce qui la distingue.', 'Una habitación tal como figura en el brief; añada las camas, las vistas y lo que la distingue.'),
   // round 6: one hotel is not "a few houses" (R6: Kyma, a single hotel, read "A few houses, one way of keeping them")
@@ -175,6 +231,87 @@ const HOSP = {
   roomAlt: T('{room} at {property}', '{room} à {property}', '{room} en {property}'),
 };
 
+// Round 7: the kind of house decides its copy. The R7 audit found a Maasai Mara safari lodge described as a small hotel
+// with "A small spa" and "Fast Wi-Fi". A safari camp, a ryokan and a spa each get their own sample copy (still marked
+// placeholder where it states a fact), and no amenity is claimed unless the brief names it or the kind defines it as a
+// sample to confirm: a spa or Wi-Fi only when the brief mentions one. brief.amenities (strings or { title, text,
+// icon }) replaces the samples and is taken as given.
+const KINDS = {
+  safari: {
+    subline: T('Safari camp', 'Camp de safari', 'Campamento de safari'),
+    tagline: T('Days in the bush, nights under canvas.', 'Des journées dans la brousse, des nuits sous la toile.', 'Días en la sabana, noches bajo la lona.'),
+    description: T('{brand} is a safari camp in {cities}.', '{brand} est un camp de safari à {cities}.', '{brand} es un campamento de safari en {cities}.'),
+    descriptionNoCity: T('{brand} is a safari camp.', '{brand} est un camp de safari.', '{brand} es un campamento de safari.'),
+    homeDesc: T('{brand}: a safari camp in {cities}. Where you stay, rates and direct booking.', '{brand} : un camp de safari à {cities}. Hébergement, tarifs et réservation directe.', '{brand}: un campamento de safari en {cities}. Alojamiento, tarifas y reserva directa.'),
+    homeDescNoCity: T('{brand}: a safari camp. Where you stay, rates and direct booking.', '{brand} : un camp de safari. Hébergement, tarifs et réservation directe.', '{brand}: un campamento de safari. Alojamiento, tarifas y reserva directa.'),
+    introTitle: T('A camp, not a hotel', 'Un camp, pas un hôtel', 'Un campamento, no un hotel'),
+    introText: T('A small camp where the guides know the land and the people at camp know your name. Days follow the animals; evenings end by the fire.', 'Un petit camp où les guides connaissent le terrain et où l’équipe connaît votre nom. Les journées suivent les animaux ; les soirées se terminent près du feu.', 'Un campamento pequeño donde los guías conocen el terreno y el equipo sabe su nombre. Los días siguen a los animales; las noches terminan junto al fuego.'),
+    roomsText: T('Each tent has a proper bed, its own bathroom and a veranda. Rates are per tent and night.', 'Chaque tente a un vrai lit, sa salle de bains et une véranda. Les tarifs s’entendent par tente et par nuit.', 'Cada tienda tiene una cama de verdad, baño propio y una terraza. Las tarifas son por tienda y noche.'),
+    expDesc: T('What a day at {brand} looks like.', 'À quoi ressemble une journée chez {brand}.', 'Cómo es un día en {brand}.'),
+    expHero: T('Your days at camp', 'Vos journées au camp', 'Sus días en el campamento'),
+    amenTitle: T('At camp', 'Au camp', 'En el campamento'),
+    amen: [
+      ['car', T('Game drives with a guide', 'Safaris avec un guide', 'Safaris con guía'), T('Morning and afternoon drives in open vehicles.', 'Sorties le matin et l’après-midi en véhicule ouvert.', 'Salidas por la mañana y por la tarde en vehículo abierto.'), 'drives'],
+      ['dining', T('Meals at camp', 'Repas au camp', 'Comidas en el campamento'), T('Breakfast, lunch and dinner, served in camp or out in the bush.', 'Petit-déjeuner, déjeuner et dîner, servis au camp ou dans la brousse.', 'Desayuno, comida y cena, en el campamento o en plena sabana.'), 'dining'],
+      ['garden', T('Walks with a ranger', 'Marches avec un ranger', 'Caminatas con un guarda'), T('On foot with a ranger, to read tracks up close.', 'À pied avec un ranger, pour lire les traces de près.', 'A pie con un guarda, para leer las huellas de cerca.'), 'walks'],
+      ['bar', T('Evenings by the fire', 'Soirées au coin du feu', 'Noches junto al fuego'), T('Drinks at sundown and stories from the day.', 'Un verre au coucher du soleil et les récits de la journée.', 'Una copa al atardecer y las historias del día.'), 'fire'],
+    ],
+    gallery: [['dining', T('a dining tent lit by lanterns', 'une tente-salle à manger éclairée aux lanternes', 'una tienda comedor iluminada con faroles')], ['exterior', T('the camp at the edge of the plain', 'le camp au bord de la plaine', 'el campamento al borde de la llanura')]],
+    rooms: ['tent', 'family-tent'],
+  },
+  ryokan: {
+    subline: T('Ryokan', 'Ryokan', 'Ryokan'),
+    tagline: T('A ryokan, kept quietly well.', 'Un ryokan, tenu avec soin et discrétion.', 'Un ryokan, cuidado con discreción.'),
+    description: T('{brand} is a ryokan in {cities}.', '{brand} est un ryokan à {cities}.', '{brand} es un ryokan en {cities}.'),
+    descriptionNoCity: T('{brand} is a ryokan.', '{brand} est un ryokan.', '{brand} es un ryokan.'),
+    homeDesc: T('{brand}: a ryokan in {cities}. Rooms, rates and direct booking.', '{brand} : un ryokan à {cities}. Chambres, tarifs et réservation directe.', '{brand}: un ryokan en {cities}. Habitaciones, tarifas y reserva directa.'),
+    homeDescNoCity: T('{brand}: a ryokan. Rooms, rates and direct booking.', '{brand} : un ryokan. Chambres, tarifs et réservation directe.', '{brand}: un ryokan. Habitaciones, tarifas y reserva directa.'),
+    introTitle: T('A Japanese inn, kept with care', 'Une auberge japonaise, tenue avec soin', 'Una posada japonesa, cuidada con esmero'),
+    introText: T('The inn is small enough that the people who greet you know your name. Rooms are quiet, futons are laid out at night and dinner follows the season.', 'L’auberge est assez petite pour qu’on vous appelle par votre nom à l’accueil. Les chambres sont calmes, les futons sont installés le soir et le dîner suit la saison.', 'La posada es lo bastante pequeña para que quienes le reciben sepan su nombre. Las habitaciones son tranquilas, los futones se preparan por la noche y la cena sigue la temporada.'),
+    roomsText: T('Rooms are laid out the Japanese way: tatami floors, futons made up in the evening and a low table. Rates are per room and night.', 'Les chambres sont aménagées à la japonaise : tatamis, futons préparés le soir et table basse. Les tarifs s’entendent par chambre et par nuit.', 'Las habitaciones son de estilo japonés: suelo de tatami, futones preparados por la noche y mesa baja. Las tarifas son por habitación y noche.'),
+    expDesc: T('Baths, dinner and the small things that make a stay at {brand}.', 'Bains, dîner et les petites attentions d’un séjour chez {brand}.', 'Baños, cena y los pequeños detalles de una estancia en {brand}.'),
+    expHero: T('What you will find at the inn', 'Ce que vous trouverez à l’auberge', 'Lo que encontrará en la posada'),
+    amenTitle: T('At the inn', 'À l’auberge', 'En la posada'),
+    amen: [
+      ['spa', T('Hot-spring baths', 'Bains de source chaude', 'Baños termales'), T('Indoor and open-air baths; a private bath can be booked.', 'Bains intérieurs et en plein air ; un bain privé peut être réservé.', 'Baños interiores y al aire libre; se puede reservar un baño privado.'), 'onsen'],
+      ['dining', T('Kaiseki dinner', 'Dîner kaiseki', 'Cena kaiseki'), T('Several small courses from the season, served in your room or the dining room.', 'Plusieurs petits plats de saison, servis en chambre ou en salle.', 'Varios platos pequeños de temporada, servidos en la habitación o en el comedor.'), 'dining'],
+      ['key', T('Yukata and slippers', 'Yukata et chaussons', 'Yukata y zapatillas'), T('Laid out in your room for the baths and the evening.', 'Préparés dans votre chambre pour les bains et la soirée.', 'Preparados en su habitación para los baños y la noche.'), 'yukata'],
+    ],
+    gallery: [['dining', T('a low table set for a kaiseki dinner', 'une table basse dressée pour un dîner kaiseki', 'una mesa baja preparada para una cena kaiseki')], ['spa', T('a bath filled from a hot spring', 'un bain alimenté par une source chaude', 'un baño alimentado por una fuente termal')]],
+    rooms: ['tatami', 'suite'],
+  },
+  spa: {
+    subline: T('Spa', 'Spa', 'Spa'),
+    description: T('{brand} is a spa in {cities}.', '{brand} est un spa à {cities}.', '{brand} es un spa en {cities}.'),
+    descriptionNoCity: T('{brand} is a spa.', '{brand} est un spa.', '{brand} es un spa.'),
+    homeDesc: T('{brand}: a spa in {cities}. Baths, treatments, rates and booking.', '{brand} : un spa à {cities}. Bains, soins, tarifs et réservation.', '{brand}: un spa en {cities}. Baños, tratamientos, tarifas y reserva.'),
+    homeDescNoCity: T('{brand}: a spa. Baths, treatments, rates and booking.', '{brand} : un spa. Bains, soins, tarifs et réservation.', '{brand}: un spa. Baños, tratamientos, tarifas y reserva.'),
+    introTitle: T('Warm, cold, rest', 'Chaud, froid, repos', 'Calor, frío, descanso'),
+    introText: T('Move between hot baths, cold plunges and quiet rest areas at your own pace. The rooms are quiet and the day starts when you are ready.', 'Passez à votre rythme des bains chauds aux bains froids et aux aires de repos. Les chambres sont calmes et la journée commence quand vous êtes prêt.', 'Pase a su ritmo de los baños calientes a los fríos y a las zonas de descanso. Las habitaciones son tranquilas y el día empieza cuando usted quiera.'),
+    expDesc: T('Baths, treatments and the small things that make a visit to {brand}.', 'Bains, soins et les petites attentions d’une visite chez {brand}.', 'Baños, tratamientos y los pequeños detalles de una visita a {brand}.'),
+    amen: [
+      ['spa', T('Hot and cold baths', 'Bains chauds et froids', 'Baños calientes y fríos'), T('Saunas, hot pools and cold plunges, open all day.', 'Saunas, bassins chauds et bains froids, ouverts toute la journée.', 'Saunas, piscinas calientes y baños fríos, abiertos todo el día.'), 'baths'],
+      ['spa', T('Massages and treatments', 'Massages et soins', 'Masajes y tratamientos'), T('Book a treatment with your visit, or at the desk.', 'Réservez un soin avec votre visite ou à l’accueil.', 'Reserve un tratamiento con su visita o en recepción.'), 'treatments'],
+      ['garden', T('Quiet rest areas', 'Aires de repos calmes', 'Zonas de descanso tranquilas'), T('Loungers, blankets and silence between the baths.', 'Chaises longues, plaids et silence entre deux bains.', 'Tumbonas, mantas y silencio entre baño y baño.'), 'rest'],
+      ['dining', T('Light meals', 'Repas légers', 'Comidas ligeras'), T('Soups, salads and tea served through the day.', 'Soupes, salades et thé servis toute la journée.', 'Sopas, ensaladas y té durante todo el día.'), 'dining'],
+    ],
+  },
+};
+// keys phrased for one house: a group of safari camps keeps the group's copy for these
+const KIND_ONE_ONLY = new Set(['tagline', 'description', 'descriptionNoCity', 'homeDesc', 'homeDescNoCity', 'introTitle', 'introText', 'expHero', 'amenTitle', 'subline']);
+const textOfBrief = v => (v == null ? '' : typeof v === 'string' ? v : typeof v === 'object' ? Object.values(v).map(textOfBrief).join(' ') : String(v));
+/** The kind of house a hospitality brief describes: 'safari', 'ryokan', 'spa' or null (a hotel). brief.kind wins. */
+export function hotelKind(brief = {}, setting = null) {
+  const given = String(brief.kind || '').toLowerCase();
+  if (KINDS[given]) return given;
+  if (given) return null;
+  const words = [brief.brand?.name, brief.name, brief.brand?.tagline, brief.tagline, brief.brand?.subline, brief.description, brief.text, ...(brief.properties || []).map(h => h.name), ...(brief.rooms || []).map(r => r.type)].map(textOfBrief).join(' ');
+  if (/\b(safari|game lodge|bush camp|tented camp|game drives?)\b/i.test(words) || (setting === 'savanna' && /\b(tents?|lodge|camp)\b/i.test(words))) return 'safari';
+  if (/\b(ryokan|onsen|minshuku)\b|旅館|温泉/i.test(words)) return 'ryokan';
+  if (/\b(spa|thermal|therme|terme|termas|bains|baths|hammam|nordic|nordique|nordiques|sauna)\b/i.test(words) && !/\b(h[oô]tel|hotels?|inn|resort)\b/i.test(words)) return 'spa';
+  return null;
+}
+
 const CLINIC = {
   subline: T('Clinics', 'Centres de santé', 'Clínicas'),
   tagline: T('Care close to home, in {cityList}.', 'Des soins près de chez vous, à {cityList}.', 'Atención cerca de casa, en {cityList}.'),
@@ -182,6 +319,7 @@ const CLINIC = {
   homeDesc: T('{brand}: find a clinic, meet our clinicians and request an appointment.', '{brand} : trouvez un centre, découvrez nos praticiens et demandez un rendez-vous.', '{brand}: busque una clínica, conozca a nuestros profesionales y pida una cita.'),
   heroTitle: T('Care close to home', 'Des soins près de chez vous', 'Atención cerca de casa'),
   heroText: T('Family medicine, pediatrics and more, in {langList}.', 'Médecine générale, pédiatrie et plus, en {langList}.', 'Medicina familiar, pediatría y más, en {langList}.'),
+  heroTextSvc: T('{services}, in {langList}.', '{services}, en {langList}.', '{services}, en {langList}.'),
   heroAlt: T('a clinic building on a sunny street', 'un centre de santé dans une rue ensoleillée', 'un edificio de clínica en una calle soleada'),
   request: T('Request an appointment', 'Demander un rendez-vous', 'Pedir una cita'),
   // plural forms per locale (Intl.PluralRules categories): R6 found "Un equipo, 1 clínicas"
@@ -191,6 +329,8 @@ const CLINIC = {
   findClinic: T('Find a clinic', 'Trouver un centre', 'Buscar una clínica'),
   findSlug: T('find-a-clinic', 'trouver-un-centre', 'buscar-clinica'),
   findDesc: T('Addresses, opening hours and services of every {brand} clinic. Sort them by distance from your ZIP code.', 'Adresses, horaires et services de chaque centre {brand}. Triez-les par distance depuis votre code postal.', 'Direcciones, horarios y servicios de todas las clínicas de {brand}. Ordénelas por distancia desde su código postal.'),
+  findDescPostal: T('Addresses, opening hours and services of every {brand} clinic. Sort them by distance from your postal code.', 'Adresses, horaires et services de chaque centre {brand}. Triez-les par distance depuis votre code postal.', 'Direcciones, horarios y servicios de todas las clínicas de {brand}. Ordénelas por distancia desde su código postal.'),
+  findDescNoSort: T('Addresses, opening hours and services of every {brand} clinic.', 'Adresses, horaires et services de chaque centre {brand}.', 'Direcciones, horarios y servicios de todas las clínicas de {brand}.'),
   ourClinics: T('Our clinics', 'Nos centres', 'Nuestras clínicas'),
   clinicsTeaser: T('Our clinics and opening hours', 'Nos centres et leurs horaires', 'Nuestras clínicas y sus horarios'),
   allClinics: T('Addresses, services and directions', 'Adresses, services et itinéraires', 'Direcciones, servicios y cómo llegar'),
@@ -208,14 +348,16 @@ const CLINIC = {
   requestDesc: T('Ask {brand} for an appointment. We reply within one working day.', 'Demandez un rendez-vous à {brand}. Nous répondons sous un jour ouvré.', 'Pida una cita a {brand}. Respondemos en un día hábil.'),
   requestSec: T('Tell us how to reach you', 'Dites-nous comment vous joindre', 'Díganos cómo contactarle'),
   requestText: T('We will call or email you to agree a time.', 'Nous vous appellerons ou vous écrirons pour convenir d’un horaire.', 'Le llamaremos o escribiremos para acordar una hora.'),
-  notice: T('Please do not include symptoms, diagnoses or other medical details. We use what you send only to arrange your visit, and our scheduling team replies within one working day. In an emergency, call {emergency}.', 'N’indiquez ni symptômes, ni diagnostic, ni autre information médicale. Nous utilisons ces informations uniquement pour organiser votre visite ; notre équipe répond sous un jour ouvré. En cas d’urgence, appelez le {emergency}.', 'No incluya síntomas, diagnósticos ni otros datos médicos. Usamos lo que envía solo para organizar su visita; nuestro equipo de citas responde en un día hábil. En caso de emergencia, llame al {emergency}.'),
+  notice: { de: 'Bitte nennen Sie keine Symptome, Diagnosen oder andere medizinische Angaben. Wir verwenden Ihre Angaben nur, um Ihren Besuch zu planen; unser Terminteam antwortet innerhalb eines Werktags. Im Notfall rufen Sie {emergency} an.', pt: 'Não inclua sintomas, diagnósticos ou outros dados médicos. Usamos o que envia apenas para marcar a sua consulta; a nossa equipa de marcações responde no prazo de um dia útil. Em caso de emergência, ligue {emergency}.', it: 'Non indichi sintomi, diagnosi o altri dati medici. Usiamo ciò che invia solo per organizzare la visita; il nostro team appuntamenti risponde entro un giorno lavorativo. In caso di emergenza, chiami il {emergency}.', nl: 'Vermeld geen klachten, diagnoses of andere medische gegevens. We gebruiken wat u stuurt alleen om uw bezoek te plannen; ons afsprakenteam reageert binnen één werkdag. Bel bij een noodgeval {emergency}.', ...T('Please do not include symptoms, diagnoses or other medical details. We use what you send only to arrange your visit, and our scheduling team replies within one working day. In an emergency, call {emergency}.', 'N’indiquez ni symptômes, ni diagnostic, ni autre information médicale. Nous utilisons ces informations uniquement pour organiser votre visite ; notre équipe répond sous un jour ouvré. En cas d’urgence, appelez le {emergency}.', 'No incluya síntomas, diagnósticos ni otros datos médicos. Usamos lo que envía solo para organizar su visita; nuestro equipo de citas responde en un día hábil. En caso de emergencia, llame al {emergency}.') },
   consent: T('I agree that {brand} may contact me about this request.', 'J’accepte que {brand} me contacte au sujet de cette demande.', 'Acepto que {brand} me contacte sobre esta solicitud.'),
   privacyTitle: T('Privacy notice', 'Politique de confidentialité', 'Aviso de privacidad'),
   privacySlug: T('privacy', 'confidentialite', 'privacidad'),
   privacyDesc: T('How {brand} uses what you send through this website.', 'Comment {brand} utilise ce que vous envoyez via ce site.', 'Cómo usa {brand} lo que envía a través de esta web.'),
   privacySec: T('What we collect and why', 'Ce que nous recueillons et pourquoi', 'Qué recogemos y por qué'),
   privacyBody: T('The appointment form collects your name, how to reach you and when you would like to come. We use it only to arrange your visit and delete requests that did not lead to a visit after 90 days.\n\nThis page is a starting point. Have it reviewed against your own obligations before the site goes live.', 'Le formulaire de rendez-vous recueille votre nom, vos coordonnées et vos disponibilités. Nous les utilisons uniquement pour organiser votre visite et supprimons après 90 jours les demandes qui n’ont pas abouti.\n\nCette page est un point de départ. Faites-la relire au regard de vos propres obligations avant la mise en ligne.', 'El formulario de citas recoge su nombre, cómo contactarle y cuándo desea venir. Lo usamos solo para organizar su visita y borramos a los 90 días las solicitudes que no terminaron en cita.\n\nEsta página es un punto de partida. Haga que la revisen según sus propias obligaciones antes de publicar la web.'),
-  footerNote: T('If this is an emergency, call {emergency}.', 'En cas d’urgence, appelez le {emergency}.', 'Si es una emergencia, llame al {emergency}.'),
+  // round 7: the emergency line in more languages, so a visitor reads the right number in their own language without
+  // a model (de, pt, it, nl written with confidence; ja, tr, sw, vi should be read by a native speaker)
+  footerNote: { ...T('If this is an emergency, call {emergency}.', 'En cas d’urgence, appelez le {emergency}.', 'Si es una emergencia, llame al {emergency}.'), de: 'Im Notfall rufen Sie {emergency} an.', pt: 'Em caso de emergência, ligue {emergency}.', it: 'In caso di emergenza, chiami il {emergency}.', nl: 'Bel bij een noodgeval {emergency}.', ja: '緊急の場合は {emergency} に電話してください。', tr: 'Acil bir durumda {emergency} numarasını arayın.', sw: 'Ikiwa ni dharura, piga simu {emergency}.', vi: 'Trong trường hợp khẩn cấp, hãy gọi {emergency}.' },
   services: {
     family: [T('Family medicine', 'Médecine générale', 'Medicina familiar'), 'PrimaryCare'],
     pediatrics: [T('Pediatrics', 'Pédiatrie', 'Pediatría'), 'Pediatric'],
@@ -374,7 +516,7 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
   // placeholder facts: the fields of an object this starter had to invent (see placeholderList in site-builder.js)
   const ph = (obj, fields) => { const f = fields === true ? true : fields.filter(Boolean); return f === true || f.length ? { ...obj, placeholder: f } : obj; };
   const faqItems = list => list.map(([q, a]) => ph({ q: P(q), a: P(a) }, ['a']));
-  const tagline = briefText(brief.brand?.tagline || brief.tagline, def);
+  const tagline = briefText(brief.brand?.tagline || brief.tagline, def, codes);
   const want = new Set([...(brief.pages?.length ? brief.pages : VERTICAL_PAGES[vertical]).filter(p => VERTICAL_PAGES[vertical].includes(p)), 'home', ...(REQUIRED_PAGES[vertical] || [])]);
   const pages = [];
   // the brand link is the way home, so the header row keeps its width for the pages people look for
@@ -392,22 +534,23 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
     const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(cities);
     const perLocale = (p, f) => Object.fromEntries(Object.entries(P(p)).map(([l, s]) => [l, f(s, l)]));
     // one hotel or a group: the copy says which (H = the group's phrase, or the single hotel's when there is one)
-    const H = k => (!group && HOSP.one[k] ? HOSP.one[k] : HOSP[k]);
+    const kind = hotelKind(brief, look.setting), KC = kind ? KINDS[kind] : {};
+    const H = k => (KC[k] && (!group || !KIND_ONE_ONLY.has(k)) ? KC[k] : !group && HOSP.one[k] ? HOSP.one[k] : HOSP[k]);
     const noCity = !cities.length;
-    Object.assign(base.brand, { schemaType: group ? 'Organization' : 'Hotel', subline: briefText(brief.brand?.subline, def) || P(H('subline')), tagline: tagline || P(H('tagline')), description: perLocale(!group && noCity ? HOSP.one.descriptionNoCity : H('description'), (s, l) => fill(s, { cities: cityList(l) })) });
+    Object.assign(base.brand, { schemaType: group ? 'Organization' : 'Hotel', subline: briefText(brief.brand?.subline, def, codes) || P(H('subline')), tagline: tagline || P(H('tagline')), description: perLocale(!group && noCity ? H('descriptionNoCity') : H('description'), (s, l) => fill(s, { cities: cityList(l) })) });
     base.booking = { engineUrl: brief.bookingUrl || 'https://booking.example.com/availability', note: P(HOSP.bookNote), ...(brief.booking || {}) };
     const scene = SCENE[look.setting] ? look.setting : 'texture';
     const hero = await img('hero', 'hero', scene, SCENE[scene], {});
     // each house is drawn in its own city's setting (a coastal house in an alpine group stays coastal); its country
     // decides when its city is not one the art knows
-    const propSetting = h => settingOf(`${h.city || ''} ${h.name || ''} ${cellText(h.text) || ''}`, null, { country: h.country, region: h.region }) || scene;
+    const propSetting = h => propertySetting(h, scene);
     const propItems = [];
     for (const h of props) {
       const ps = propSetting(h);
-      propItems.push({ id: h.id, name: h.name, bookingCode: h.bookingCode || h.id.toUpperCase().slice(0, 12), address: { street: h.street, city: h.city, postalCode: h.postalCode, country: h.country, countryName: Object.fromEntries(codes.map(l => [l, regionName(h.country || 'IT', l)])) }, ...(h.phone ? { phone: h.phone } : {}), ...(h.stars ? { stars: h.stars } : {}), text: briefText(h.text, def) || P(HOSP.propertyText, { city: h.city, rooms: h.rooms || 20 }), ...(h.text ? {} : { placeholder: ['text'] }), image: await img(`hotel-${h.id}`, 'exterior', ps, HOSP.propertyAlt, { city: h.city, scene: SCENE[ps] }, { width: 1600, height: 1200 }), cta: { label: P(HOSP.bookHere) } });
+      propItems.push({ id: h.id, name: h.name, bookingCode: h.bookingCode || h.id.toUpperCase().slice(0, 12), address: { street: h.street, city: h.city, postalCode: h.postalCode, country: h.country, countryName: Object.fromEntries(codes.map(l => [l, regionName(h.country || 'IT', l)])) }, ...(h.phone ? { phone: h.phone } : {}), ...(h.stars ? { stars: h.stars } : {}), text: briefText(h.text, def, codes) || P(HOSP.propertyText, { city: h.city, rooms: h.rooms || 20 }), ...(h.text ? {} : { placeholder: ['text'] }), image: await img(`hotel-${h.id}`, 'exterior', ps, HOSP.propertyAlt, { city: h.city, scene: SCENE[ps] }, { width: 1600, height: 1200 }), cta: { label: P(HOSP.bookHere) } });
     }
     const propSec = props.length ? { type: 'properties', title: P(HOSP.hotelsTitle), text: P(HOSP.hotelsText), placeholder: ['text'], tone: 'surface', items: propItems } : null;
-    page('home', { title: name, description: perLocale(!group && noCity ? HOSP.one.homeDescNoCity : H('homeDesc'), (s, l) => fill(s, { cities: cityList(l) })), sections: [
+    page('home', { title: name, description: perLocale(!group && noCity ? H('homeDescNoCity') : H('homeDesc'), (s, l) => fill(s, { cities: cityList(l) })), sections: [
       { type: 'hero', title: tagline || P(H('tagline')), text: P(H('heroText')), image: hero, cta: { label: P(HOSP.heroCta) } },
       { type: 'intro', title: P(H('introTitle')), body: P(H('introText')), placeholder: ['body'] },
       ...(propSec ? [propSec] : []),
@@ -415,26 +558,37 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
       ...(want.has('rooms') ? [{ type: 'teaser', of: 'rooms', title: P(HOSP.roomsTeaser), limit: 3, cta: { page: 'rooms', label: P(HOSP.roomsTeaserCta) } }] : []),
       ...(await locationStrip()),
       { type: 'cta', title: P(H('ctaTitle')), text: P(HOSP.ctaText), placeholder: ['text'], cta: { label: P(HOSP.heroCta) } }] });
-    const roomBrief = brief.rooms?.length ? brief.rooms : (props.length ? props : [{ id: null }]).flatMap(h => [{ type: 'classic', property: h.id, price: { from: 240 } }, { type: 'suite', property: h.id, price: { from: 480 } }]);
+    const [r1, r2] = KC.rooms || ['classic', 'suite'];
+    const roomBrief = brief.rooms?.length ? brief.rooms : (props.length ? props : [{ id: null }]).flatMap(h => [{ type: r1, property: h.id, price: { from: 240 } }, { type: r2, property: h.id, price: { from: 480 } }]);
     const rooms = [];
     for (const [i, r] of roomBrief.entries()) {
       const h = props.find(x => x.id === r.property);
       const kind = roomKind(r.type, h ? propSetting(h) : scene);
-      const title = r.title ? briefText(r.title, def) : kind.title(P, def, codes);
+      const title = r.title ? briefText(r.title, def, codes) : kind.title(P, def, codes);
       const invented = !brief.rooms?.length;
-      rooms.push({ ...(invented ? { placeholder: true } : { placeholder: [r.text ? null : 'text', r.sleeps ? null : 'sleeps', r.sizeM2 ? null : 'sizeM2', r.price?.from ? null : 'price'].filter(Boolean) }), title, text: r.text ? briefText(r.text, def) : kind.text(P), ...(h ? { property: h.id, meta: [h.name] } : {}), sleeps: r.sleeps || (r.type === 'suite' || r.type === 'city' ? 3 : 2), sizeM2: r.sizeM2 || (r.type === 'suite' || r.type === 'city' ? 45 : 24), price: { from: r.price?.from || 220, currency: r.price?.currency || brief.currency || 'EUR' }, bookingCode: r.bookingCode || `${(h?.bookingCode || h?.id || 'R').toString().toUpperCase().slice(0, 6)}-${(r.type || 'room').toUpperCase()}-${i + 1}`, image: { ...(await shot(`room-${i + 1}`, kind.subject, h ? propSetting(h) : scene, { width: 1600, height: 1200 })), alt: Object.fromEntries(codes.filter(l => cellText(title[l] ?? title[def]) && !isUntranslated(title[l])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(HOSP.roomAlt)[l] ?? '', { room: cellText(title[l] ?? '').toLowerCase(), property: h?.name || name }) })])) } });
+      rooms.push({ ...(invented ? { placeholder: true } : { placeholder: [r.text ? null : 'text', r.sleeps ? null : 'sleeps', r.sizeM2 ? null : 'sizeM2', r.price?.from ? null : 'price'].filter(Boolean) }), title, text: r.text ? briefText(r.text, def, codes) : kind.text(P), ...(h ? { property: h.id, meta: [h.name] } : {}), sleeps: r.sleeps || (r.type === 'suite' || r.type === 'city' ? 3 : 2), sizeM2: r.sizeM2 || (r.type === 'suite' || r.type === 'city' ? 45 : 24), price: { from: r.price?.from || 220, currency: r.price?.currency || brief.currency || 'EUR' }, bookingCode: r.bookingCode || `${(h?.bookingCode || h?.id || 'R').toString().toUpperCase().slice(0, 6)}-${(r.type || 'room').toUpperCase()}-${i + 1}`, image: { ...(await shot(`room-${i + 1}`, kind.subject, h ? propSetting(h) : scene, { width: 1600, height: 1200 })), alt: Object.fromEntries(codes.filter(l => cellText(title[l] ?? title[def]) && !isUntranslated(title[l])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(HOSP.roomAlt)[l] ?? '', { room: cellText(title[l] ?? '').toLowerCase(), property: h?.name || name }) })])) } });
     }
-    page('rooms', { title: P(HOSP.roomsTitle), navLabel: P(HOSP.roomsNav), slug: P(T('rooms', 'chambres', 'habitaciones')), description: P(HOSP.roomsDesc), sections: [{ type: 'hero', title: P(HOSP.roomsHero), text: P(HOSP.roomsText), placeholder: ['text'] }, { type: 'cards', schema: 'rooms', title: P(HOSP.roomsTitle), items: rooms }] });
-    page('experiences', { title: P(HOSP.expTitle), slug: P(T('experiences', 'experiences', 'experiencias')), description: P(HOSP.expDesc), sections: [
+    // amenities: the brief's own list (taken as given), else this kind's samples (each a placeholder to confirm). A spa
+    // or Wi-Fi sample appears only when the brief mentions one (R7: "A small spa", "Fast Wi-Fi" at a safari camp).
+    const briefWords = [brief.brand?.name, brief.brand?.tagline, brief.tagline, brief.description, brief.text, ...(brief.properties || []).map(h => textOfBrief(h.text))].map(textOfBrief).join(' ');
+    const mentions = { spa: /\bspa\b|wellness|sauna|hammam/i, wifi: /wi-?fi|internet/i };
+    const catalogue = KC.amen || HOSP.amen.filter(([key]) => !mentions[key] || mentions[key].test(briefWords));
+    const known = [...(KC.amen || []), ...HOSP.amen];
+    const amenities = Array.isArray(brief.amenities) && brief.amenities.length
+      ? brief.amenities.map(a => { const k = typeof a === 'string' ? a.toLowerCase().trim() : null; const hit = k && known.find(([icon, , , key]) => (key || icon) === k); return hit ? { icon: hit[0], title: P(hit[1]), text: P(hit[2]) } : { icon: (isObj(a) && a.icon) || 'star', title: briefText(isObj(a) ? a.title : a, def, codes), ...(isObj(a) && a.text ? { text: briefText(a.text, def, codes) } : {}) }; })
+      : catalogue.map(([icon, title, text]) => ({ icon, title: P(title), text: P(text), placeholder: true }));
+    const spaInBrief = /\bspa\b|wellness|sauna|hammam|pool|piscine|piscina/i.test(briefWords) || (brief.amenities || []).some(a => /spa|pool|sauna/i.test(textOfBrief(a)));
+    const gallery = KC.gallery || [['dining', HOSP.galDining], spaInBrief || kind === 'spa' ? ['spa', HOSP.galSpa] : ['suite', HOSP.galRoom]];
+    page('rooms', { title: P(HOSP.roomsTitle), navLabel: P(HOSP.roomsNav), slug: P(T('rooms', 'chambres', 'habitaciones')), description: P(HOSP.roomsDesc), sections: [{ type: 'hero', title: P(HOSP.roomsHero), text: P(H('roomsText')), placeholder: ['text'] }, { type: 'cards', schema: 'rooms', title: P(HOSP.roomsTitle), items: rooms }] });
+    page('experiences', { title: P(HOSP.expTitle), slug: P(T('experiences', 'experiences', 'experiencias')), description: P(H('expDesc')), sections: [
       { type: 'hero', title: P(H('expHero')) },
-      { type: 'amenities', title: P(H('amenTitle')), items: HOSP.amen.map(([icon, title, text]) => ({ icon, title: P(title), text: P(text), placeholder: true })) },
-      { type: 'gallery', title: P(HOSP.galleryTitle), items: [{ image: await img('dining', 'dining', scene, HOSP.galDining) }, { image: await img('spa', 'spa', scene, HOSP.galSpa) }] }] });
+      { type: 'amenities', title: P(H('amenTitle')), items: amenities },
+      { type: 'gallery', title: P(HOSP.galleryTitle), items: [{ image: await img('dining', gallery[0][0], scene, gallery[0][1]) }, { image: await img(gallery[1][0] === 'exterior' ? 'view' : gallery[1][0], gallery[1][0], scene, gallery[1][1]) }] }] });
     contactPage('contact', [{ type: 'faq', title: P(COMMON.faq), items: faqItems(HOSP.faq) }]);
     page('book', { title: P(HOSP.bookTitle), slug: P(T('book', 'reserver', 'reservar')), nav: false, description: P(HOSP.bookDesc), sections: [{ type: 'hero', title: P(HOSP.bookHero) }, { type: 'booking', title: P(group ? HOSP.bookSec : HOSP.bookSecOne) }] });
   }
 
   if (vertical === 'clinic') {
-    const emergency = brief.emergencyNumber || '911';
     const langList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(codes.map(c => { try { return new Intl.DisplayNames([l], { type: 'language' }).of(c); } catch { return c; } }));
     // no clinics in the brief: the one clinic is the brand at the contact address (never an invented name such as
     // "Main", R6); its hours and services are samples (placeholder) until a person confirms them
@@ -442,43 +596,64 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
     const cities = [...new Set(clinicsIn.map(c => c.city).filter(Boolean))];
     const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(cities);
     const per = (p, vars) => Object.fromEntries(codes.map(l => [l, fill(P(p, vars)[l] ?? '', { cityList: cityList(l), langList: langList(l) })]).filter(([, v]) => v));
-    Object.assign(base.brand, { schemaType: 'MedicalOrganization', subline: briefText(brief.brand?.subline, def) || P(CLINIC.subline), tagline: tagline || per(CLINIC.tagline), description: per(CLINIC.description) });
+    Object.assign(base.brand, { schemaType: 'MedicalOrganization', subline: briefText(brief.brand?.subline, def, codes) || P(CLINIC.subline), tagline: tagline || per(CLINIC.tagline), description: per(CLINIC.description) });
     base.copy = { industry: 'healthcare', voice: 'plain, warm and reassuring' };
-    base.footer.note = P(CLINIC.footerNote, { emergency });
+    // round 7: the emergency number comes from each clinic's own country (emergency-numbers.js; R7 found "call 911" on
+    // a Lisbon and a Berlin site). A group across countries names each country's number; an unknown country reads
+    // "your local emergency number". Unless the brief gave the number, the line is a sample fact: publishing waits
+    // until a person confirms it (footer placeholder 'note'; the request form's notice is a placeholder already).
+    const clinicCountry = c => String(c.country || contact.address?.country || '').toUpperCase() || null;
+    const countries = clinicsIn.map(clinicCountry);
+    const emergencyIn = l => emergencyText(countries.some(c => !c) ? [] : countries, l, { given: brief.emergencyNumber }).text;
+    const withEmergency = p => Object.fromEntries(Object.entries(P(p)).map(([l, s]) => [l, fill(s, { emergency: emergencyIn(l) })]));
+    base.footer.note = withEmergency(CLINIC.footerNote);
+    if (!brief.emergencyNumber) base.footer.placeholder = ['note'];
     // US clinics: en-US / es-US so dates read mm/dd/yyyy and dd/mm/aaaa the way the visitor's picker does
     base.locales = (brief.locales || ['en']).map(l => (typeof l === 'string' && (contact.address?.country || 'US') === 'US' && ['en', 'es'].includes(l) ? { code: l, og: `${l}_US` } : l));
-    const svc = k => CLINIC.services[k] || [briefText(k, def), null];
+    const svc = k => CLINIC.services[k] || [briefText(k, def, codes), null];
     const clinics = [];
     for (const [i, c] of clinicsIn.entries()) {
       const id = slug(c.id || c.name) || `clinic-${i + 1}`;
       const cname = `${name} ${c.name || ''}`.trim();
-      clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: c.country || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await img(`clinic-${id}`, 'clinic', clinicSetting(c, look.setting), CLINIC.clinicAlt, { name: c.name || cname }, { width: 1600, height: 1200 }), cta: { label: P(CLINIC.hereCta) } });
+      clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await img(`clinic-${id}`, 'clinic', clinicSetting(c, look.setting), CLINIC.clinicAlt, { name: c.name || cname }, { width: 1600, height: 1200 }), cta: { label: P(CLINIC.hereCta) } });
     }
     const providers = [];
     for (const [i, v] of (brief.providers || []).entries()) {
       const id = slug(v.id || v.name) || `provider-${i + 1}`;
       const sp = v.specialty || 'family';
-      providers.push({ id, name: v.name, ...(v.credentials ? { credentials: v.credentials } : {}), specialties: [CLINIC.services[sp] ? P(CLINIC.services[sp][0]) : briefText(sp, def)], ...(CLINIC.services[sp]?.[1] ? { schemaSpecialties: [CLINIC.services[sp][1]] } : {}), languages: v.languages || [def.split('-')[0]], ...(v.clinic ? { clinic: slug(v.clinic) } : {}), ...(typeof v.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: v.acceptingNewPatients } : {}), bio: v.bio ? briefText(v.bio, def) : P(CLINIC.bios[sp] || CLINIC.bios.family), ...(v.bio ? {} : { placeholder: ['bio'] }), image: await img(`provider-${id}`, 'avatar', look.setting, CLINIC.portraitAlt, { name: v.name }, { width: 960, height: 1200 }, { initials: initialsOf(v.name) }), cta: { label: P(CLINIC.withCta, { name: v.name }) } });
+      providers.push({ id, name: v.name, ...(v.credentials ? { credentials: v.credentials } : {}), specialties: [CLINIC.services[sp] ? P(CLINIC.services[sp][0]) : briefText(sp, def, codes)], ...(CLINIC.services[sp]?.[1] ? { schemaSpecialties: [CLINIC.services[sp][1]] } : {}), languages: v.languages || [def.split('-')[0]], ...(v.clinic ? { clinic: slug(v.clinic) } : {}), ...(typeof v.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: v.acceptingNewPatients } : {}), bio: v.bio ? briefText(v.bio, def, codes) : P(CLINIC.bios[sp] || CLINIC.bios.family), ...(v.bio ? {} : { placeholder: ['bio'] }), image: await img(`provider-${id}`, 'avatar', look.setting, CLINIC.portraitAlt, { name: v.name }, { width: 960, height: 1200 }, { initials: initialsOf(v.name) }), cta: { label: P(CLINIC.withCta, { name: v.name }) } });
     }
     if (!providers.length) want.delete('providers');
+    // round 7: the hero names the services the brief gave (a dental group is not "family medicine, pediatrics and
+    // more"); with no services in the brief it stays the sample sentence, marked placeholder
+    const svcKeys = brief.clinics?.some(c => c.services) ? [...new Set(clinicsIn.flatMap(c => c.services || []))] : [];
+    const heroText = svcKeys.length && svcKeys.every(k => typeof k === 'string' && CLINIC.services[k]) ? Object.fromEntries(codes.map(l => {
+      const names = svcKeys.map(k => P(CLINIC.services[k][0])[l]), tpl = P(CLINIC.heroTextSvc)[l];
+      if (!tpl || names.some(x => x == null)) return [l, null];
+      const list = new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(names.map((x, i) => (i && l.split('-')[0] !== 'de' ? x.toLocaleLowerCase(l) : x)));
+      return [l, fill(tpl, { services: list, langList: langList(l) })];
+    }).filter(([, v]) => v)) : null;
+    // the finder's description promises sorting only where it can sort: "ZIP code" in the US, "postal code" elsewhere
+    const sortTable = brief.zipSort === false || brief.nearby === false ? null : pickZipTable(brief.zipTable ? { table: brief.zipTable } : true, clinicsIn.map(c => c.postalCode), { countries: clinicsIn.map(c => clinicCountry(c) || 'US') });
+    const findDesc = !sortTable ? CLINIC.findDescNoSort : clinicsIn.every(c => (clinicCountry(c) || 'US') === 'US') ? CLINIC.findDesc : CLINIC.findDescPostal;
     page('home', { title: name, description: P(CLINIC.homeDesc), sections: [
-      { type: 'hero', title: P(CLINIC.heroTitle), text: per(CLINIC.heroText), ...(brief.clinics?.some(c => c.services) ? {} : { placeholder: ['text'] }), image: await img('hero', 'clinic', clinicSetting(clinicsIn[0] || {}, look.setting), CLINIC.heroAlt), cta: { label: P(CLINIC.request) } },
+      { type: 'hero', title: P(CLINIC.heroTitle), text: heroText || per(CLINIC.heroText), ...(heroText ? {} : { placeholder: ['text'] }), image: await img('hero', 'clinic', clinicSetting(clinicsIn[0] || {}, look.setting), CLINIC.heroAlt), cta: { label: P(CLINIC.request) } },
       { type: 'intro', title: plural(CLINIC.introTitle, clinics.length, codes), text: P(clinics.length === 1 ? CLINIC.introTextOne : CLINIC.introText), placeholder: ['text'], cta: { page: want.has('clinics') ? 'clinics' : 'request', label: P(CLINIC.findClinic) } },
       // home summarises the site: every clinic with its hours, a few clinicians, then the request band
       ...(want.has('clinics') ? [{ type: 'teaser', of: 'clinics', title: P(CLINIC.clinicsTeaser), tone: 'surface', limit: 6, cta: { page: 'clinics', label: P(CLINIC.allClinics) } }] : []),
       ...(providers.length && want.has('providers') ? [{ type: 'teaser', of: 'providers', title: P(CLINIC.teamTeaser), limit: 3, cta: { page: 'providers', label: P(CLINIC.allClinicians) } }] : []),
       { type: 'cta', title: P(CLINIC.request), text: P(CLINIC.requestText), cta: { label: P(CLINIC.request) } },
       { type: 'faq', title: P(COMMON.faq), items: CLINIC.faq.map(([q, a]) => ({ q: per(q), a: per(a) })) }] });
-    page('clinics', { title: P(CLINIC.findClinic), navLabel: P(T('Clinics', 'Centres', 'Clínicas')), slug: P(CLINIC.findSlug), description: P(CLINIC.findDesc), sections: [{ type: 'hero', title: P(CLINIC.findClinic) }, { type: 'clinicFinder', title: P(CLINIC.ourClinics), nearby: brief.zipSort === false || brief.nearby === false ? undefined : (brief.zipTable ? { table: brief.zipTable } : true), items: clinics }] });
+    page('clinics', { title: P(CLINIC.findClinic), navLabel: P(T('Clinics', 'Centres', 'Clínicas')), slug: P(CLINIC.findSlug), description: P(findDesc), sections: [{ type: 'hero', title: P(CLINIC.findClinic) }, { type: 'clinicFinder', title: P(CLINIC.ourClinics), nearby: brief.zipSort === false || brief.nearby === false ? undefined : (brief.zipTable ? { table: brief.zipTable } : true), items: clinics }] });
     page('providers', { title: P(CLINIC.clinicians), navLabel: P(T('Clinicians', 'Praticiens', 'Profesionales')), slug: P(CLINIC.cliniciansSlug), description: P(CLINIC.cliniciansDesc), sections: [{ type: 'hero', title: P(CLINIC.clinicians) }, { type: 'providers', title: P(CLINIC.team), items: providers }] });
-    page('request', { title: P(CLINIC.request), nav: false, slug: P(CLINIC.requestSlug), description: P(CLINIC.requestDesc), placeholder: ['description'], sections: [{ type: 'hero', title: P(CLINIC.request) }, { type: 'requestForm', title: P(CLINIC.requestSec), text: P(CLINIC.requestText), action: brief.requestUrl || 'https://scheduling.example.com/request', fields: ['name', 'phone', 'email', 'contactMethod', 'clinic', ...(providers.length ? ['provider'] : []), 'visitType', 'preferredDate', 'preferredTime'], notice: P(CLINIC.notice, { emergency }), placeholder: ['notice'], consent: P(CLINIC.consent), privacy: { page: 'privacy', label: P(CLINIC.privacyTitle) } }] });
+    page('request', { title: P(CLINIC.request), nav: false, slug: P(CLINIC.requestSlug), description: P(CLINIC.requestDesc), placeholder: ['description'], sections: [{ type: 'hero', title: P(CLINIC.request) }, { type: 'requestForm', title: P(CLINIC.requestSec), text: P(CLINIC.requestText), action: brief.requestUrl || 'https://scheduling.example.com/request', fields: ['name', 'phone', 'email', 'contactMethod', 'clinic', ...(providers.length ? ['provider'] : []), 'visitType', 'preferredDate', 'preferredTime'], notice: withEmergency(CLINIC.notice), placeholder: ['notice'], consent: P(CLINIC.consent), privacy: { page: 'privacy', label: P(CLINIC.privacyTitle) } }] });
     page('privacy', { title: P(CLINIC.privacyTitle), slug: P(CLINIC.privacySlug), nav: false, description: P(CLINIC.privacyDesc), sections: [{ type: 'hero', title: P(CLINIC.privacyTitle) }, { type: 'intro', title: P(CLINIC.privacySec), body: P(CLINIC.privacyBody), placeholder: ['body'] }] });
     // a clinic site with no clinics page lists them nowhere: keep the finder whenever providers name clinics
     if (!want.has('clinics') && providers.some(v => v.clinic)) for (const v of providers) delete v.clinic;
   }
 
   if (vertical === 'restaurant') {
-    Object.assign(base.brand, { schemaType: 'Restaurant', subline: briefText(brief.brand?.subline, def) || P(REST.subline), tagline: tagline || P(REST.tagline), description: P(REST.description) });
+    Object.assign(base.brand, { schemaType: 'Restaurant', subline: briefText(brief.brand?.subline, def, codes) || P(REST.subline), tagline: tagline || P(REST.tagline), description: P(REST.description) });
     const reserve = brief.reservationsUrl ? { href: brief.reservationsUrl, label: P(REST.reserve) } : contact.phone ? { href: `tel:${String(contact.phone).replace(/\s+/g, '')}`, label: P(REST.reserve) } : { page: 'visit', label: P(REST.visit) };
     page('home', { title: name, description: P(REST.homeDesc), sections: [
       { type: 'hero', title: tagline || P(REST.tagline), text: P(REST.heroText), placeholder: ['text'], image: await img('hero', 'dining', 'restaurant', REST.heroAlt), cta: reserve },
@@ -490,9 +665,9 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
   }
 
   if (vertical === 'professional') {
-    Object.assign(base.brand, { schemaType: 'ProfessionalService', subline: briefText(brief.brand?.subline, def) || P(PRO.subline), tagline: tagline || P(PRO.tagline), description: P(PRO.description) });
+    Object.assign(base.brand, { schemaType: 'ProfessionalService', subline: briefText(brief.brand?.subline, def, codes) || P(PRO.subline), tagline: tagline || P(PRO.tagline), description: P(PRO.description) });
     const talk = contact.email ? { href: `mailto:${contact.email}`, label: P(PRO.talk) } : { page: 'contact', label: P(PRO.talk) };
-    const services = (brief.services?.length ? brief.services.map(s => [briefText(s.title || s, def), briefText(s.text || '', def)]) : PRO.items.map(([a, b]) => [P(a), P(b)])).map(([title, text]) => ({ title, ...(text ? { text } : {}), ...(brief.services?.length ? {} : { placeholder: true }) }));
+    const services = (brief.services?.length ? brief.services.map(s => [briefText(s.title || s, def, codes), briefText(s.text || '', def, codes)]) : PRO.items.map(([a, b]) => [P(a), P(b)])).map(([title, text]) => ({ title, ...(text ? { text } : {}), ...(brief.services?.length ? {} : { placeholder: true }) }));
     page('home', { title: name, description: P(PRO.homeDesc), sections: [
       { type: 'hero', title: tagline || P(PRO.tagline), image: await img('hero', 'interior', 'studio', PRO.heroAlt), cta: talk },
       { type: 'cards', title: P(PRO.servicesSec), items: services, ...(want.has('services') ? { cta: { page: 'services', label: P(PRO.servicesTitle) } } : {}) },
@@ -504,10 +679,10 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
   }
 
   if (vertical === 'retail') {
-    Object.assign(base.brand, { schemaType: 'Store', subline: briefText(brief.brand?.subline, def) || P(RETAIL.subline), tagline: tagline || P(RETAIL.tagline), description: P(RETAIL.description) });
+    Object.assign(base.brand, { schemaType: 'Store', subline: briefText(brief.brand?.subline, def, codes) || P(RETAIL.subline), tagline: tagline || P(RETAIL.tagline), description: P(RETAIL.description) });
     const products = [];
-    for (const [i, [title, text, price]] of (brief.products?.length ? brief.products.map(p => [briefText(p.title, def), briefText(p.text || '', def), p.price]) : RETAIL.items.map(([a, b, c]) => [P(a), P(b), c])).entries()) {
-      products.push({ ...(brief.products?.length ? {} : { placeholder: true }), title, ...(cellText(text?.[def]) ? { text } : {}), ...(price ? { price: { from: price, currency: brief.currency || 'EUR', per: 'none' } } : {}), image: { ...(await shot(`product-${i + 1}`, 'product', 'shop', { width: 1600, height: 1200 })), alt: Object.fromEntries(codes.filter(l => cellText(title[l])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(RETAIL.productAlt)[l] ?? '', { product: cellText(title[l]).toLowerCase() }) })])) } });
+    for (const [i, [title, text, price]] of (brief.products?.length ? brief.products.map(p => [briefText(p.title, def, codes), briefText(p.text || '', def, codes), p.price]) : RETAIL.items.map(([a, b, c]) => [P(a), P(b), c])).entries()) {
+      products.push({ ...(brief.products?.length ? {} : { placeholder: true }), title, ...(cellText(Object.values(text || {})[0]) ? { text } : {}), ...(price ? { price: { from: price, currency: brief.currency || 'EUR', per: 'none' } } : {}), image: { ...(await shot(`product-${i + 1}`, 'product', 'shop', { width: 1600, height: 1200 })), alt: Object.fromEntries(codes.filter(l => cellText(title[l])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(RETAIL.productAlt)[l] ?? '', { product: cellText(title[l]).toLowerCase() }) })])) } });
     }
     const visitCta = { page: want.has('visit') ? 'visit' : 'products', label: P(RETAIL.visitCta) };
     page('home', { title: name, description: P(RETAIL.homeDesc), sections: [
@@ -601,6 +776,32 @@ export async function translateSpec(spec, chat, { from, batch = 80, markMissing 
   return { translated, untranslated, used };
 }
 
+/**
+ * The interface strings (menu, buttons, form labels) for a locale no table bundles, from the model, in the same
+ * request shape as translateSpec. Returns the full table, or null when any key is missing, too long, holds markup or
+ * lost one of its {placeholders} (the caller then keeps the English copies and marks the locale uiNeedsTranslation).
+ */
+export async function translateUi(code, have = {}, chat, industry = 'business') {
+  if (typeof chat !== 'function') return null;
+  const en = UI_STRINGS.en, keys = Object.keys(en).filter(k => typeof have[k] !== 'string');
+  let out = null;
+  try {
+    out = parseJsonObject(await chat([
+      { role: 'system', content: `You translate website copy into ${LANG_NAME(code)} (${code}). Translate the values of the JSON object: same keys, same meaning, natural ${LANG_NAME(code)} for a ${industry} website's menus, buttons and form labels. Keep names, numbers, URLs and {placeholders} unchanged. No additions. Reply with the JSON object only.` },
+      { role: 'user', content: JSON.stringify(Object.fromEntries(keys.map(k => [k, en[k]])), null, 1) },
+    ]));
+  } catch { return null; }
+  if (!out) return null;
+  const table = { ...have };
+  for (const k of keys) {
+    const v = out[k], src = en[k];
+    if (typeof v !== 'string' || !v.trim() || v.length > src.length * 3 + 40 || /[<>]/.test(v)) return null;
+    if ((src.match(/\{\w+\}/g) || []).some(ph => !v.includes(ph))) return null;
+    table[k] = v.trim();
+  }
+  return table;
+}
+
 // ── brief → spec ────────────────────────────────────────────────────────────────────────────────────────────────────
 /** Validate a brief; returns a list of problems (empty when it can be turned into a spec). */
 export function briefProblems(brief) {
@@ -646,21 +847,25 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   // a locale with no built-in interface strings (menu, buttons, form labels): the preview uses English copies, listed
   // in uiNeedsTranslation, and publishing refuses them until spec.ui.<code> is translated
   if (brief.ui) spec.ui = JSON.parse(JSON.stringify(brief.ui));
+  // round 7: with a model, the missing interface strings are translated too (listed in uiNeedsReview for a person to
+  // read; every {placeholder} must survive, else English copies stay and publishing waits)
   for (const c of codes) if (missingUiStrings(c, spec.ui).length) {
+    const done = chat ? await translateUi(c, spec.ui?.[c] || {}, chat, spec.copy?.industry) : null;
+    if (done) { spec.ui = { ...(spec.ui || {}), [c]: done }; spec.uiNeedsReview = [...new Set([...(spec.uiNeedsReview || []), c])]; continue; }
     spec.ui = { ...(spec.ui || {}), [c]: { ...UI_STRINGS.en, ...(spec.ui?.[c] || {}) } };
     spec.uiNeedsTranslation = [...new Set([...(spec.uiNeedsTranslation || []), c])];
   }
   let needsReview = 0, needsTranslation = 0;
   eachLocalised(spec, new Set(codes), v => { for (const c of codes) { if (isUntranslated(v[c])) needsTranslation++; else if (isObj(v[c]) && v[c].needsReview) needsReview++; } });
   const placeholders = placeholderList(spec);
-  return { spec, report: { vertical, locales: codes, defaultLocale: def, pages: spec.pages.map(p => p.id), model: { copy: copy.changed, translated: tr.translated, used: copy.used || tr.used, auto }, untranslated: tr.untranslated, needsReview, needsTranslation, uiNeedsTranslation: spec.uiNeedsTranslation || [], placeholders: { count: placeholders.length, list: placeholders }, ms: Date.now() - t0 } };
+  return { spec, report: { vertical, locales: codes, defaultLocale: def, pages: spec.pages.map(p => p.id), model: { copy: copy.changed, translated: tr.translated, used: copy.used || tr.used, auto }, untranslated: tr.untranslated, needsReview, needsTranslation, uiNeedsTranslation: spec.uiNeedsTranslation || [], uiNeedsReview: spec.uiNeedsReview || [], placeholders: { count: placeholders.length, list: placeholders }, ms: Date.now() - t0 } };
 }
 
 /** Whether 'auto' may look for a model: not under the test runner (NODE_TEST_CONTEXT) and not CHANDRA_SITE_MODEL=off. */
 export const autoModelAllowed = (env = process.env) => env.CHANDRA_SITE_MODEL !== 'off' && !env.NODE_TEST_CONTEXT;
 /** A model answers: the local Ollama lists its models within 1.5 s, or a remote pool machine is healthy. */
 export async function modelAvailable() {
-  try { const { OLLAMA_URL } = await import('../config.js'); const r = await fetch(`/api/tags`, { signal: AbortSignal.timeout(1500) }); if (r.ok) return true; } catch { /* not answering */ }
+  try { const { OLLAMA_URL } = await import('../config.js'); const r = await fetch(`${OLLAMA_URL}/api/tags`, { signal: AbortSignal.timeout(1500) }); if (r.ok) return true; } catch { /* not answering */ }
   try { const { modelPoolStatus } = await import('../intelligence/model-pool.js'); return modelPoolStatus().hosts.some(h => !h.local && h.healthy); } catch { return false; }
 }
 /** The model pool as a chat function (null when it cannot be loaded). Used when asked (useModel) or when one answers ('auto'). */
