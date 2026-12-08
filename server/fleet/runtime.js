@@ -1542,6 +1542,51 @@ export async function runAgentAndWait(userId, agentId, message, threadId, timeou
   return { runId, threadId: tid, status: 'timeout', lastReply: partial?.content || '' };
 }
 
+// ── Approval expiry (round-7 audit 2026-12-08) ──────────────────────────────────────────────────────────────────────────
+// sends: sms / email / message / whatsapp tools and any *.send; money and bookings: refunds, cancellations, payments and
+// clinic appointments. Other approvals keep no TTL. Hours from the env (CHANDRA_APPROVAL_TTL_SEND_H, default 24;
+// CHANDRA_APPROVAL_TTL_MONEY_H, default 72) or the agent manifest's `approval_ttl_hours` (one number for both).
+const SEND_APPROVAL_TOOL = /^(?:sms|email|mail|messaging|message|whatsapp|imessage|slack|telegram|twilio)\.|\.(?:send|send_\w+|reply|forward)$/i;
+const MONEY_APPROVAL_TOOL = /^(?:support\.(?:refund|cancel\w*|credit|replace\w*|exchange)|clinic\.appointment\.|payments?\.|stripe\.|billing\.|shopify\.(?:refund|order\.cancel)|printify\.order)/i;
+const ttlHours = (v, d) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : d; };
+export function approvalTtlMs(tool, runId = null, env = process.env) {
+  const name = String(tool || '');
+  const kind = MONEY_APPROVAL_TOOL.test(name) ? 'money' : SEND_APPROVAL_TOOL.test(name) ? 'send' : null;
+  if (!kind) return null;
+  let manifestH = null;
+  try {
+    const run = runId ? db.prepare('SELECT model FROM runs WHERE id = ?').get(runId) : null;
+    const agent = run ? getManifest(String(run.model || '').split(':')[0]) : null;
+    if (agent && agent.approval_ttl_hours != null) manifestH = ttlHours(agent.approval_ttl_hours, null);
+  } catch (_) {}
+  const h = manifestH ?? (kind === 'money' ? ttlHours(env.CHANDRA_APPROVAL_TTL_MONEY_H, 72) : ttlHours(env.CHANDRA_APPROVAL_TTL_SEND_H, 24));
+  return Math.round(h * 3600_000);
+}
+function expireApproval(a, ttl, userId, auth) {
+  let args = {};
+  try { args = JSON.parse(a.args || '{}'); } catch (_) {}
+  const decider = userId || 'operator';
+  const ageH = Math.round((now() - Number(a.created_at)) / 3600_000);
+  const ttlH = Math.round(ttl / 3600_000);
+  db.prepare("UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'").run(now(), a.id);
+  receiptForApproval({ approvalId: a.id, runId: a.run_id, tool: a.tool, args, decision: 'expired', decidedBy: decider,
+    decidedVia: auth ? { via: auth.via || null, tokenId: auth.tokenId || null } : null, requestedAt: a.created_at });
+  noteToolCall(a.run_id, { tool: a.tool, args, refused: `approval expired (${ageH} h old, limit ${ttlH} h)`, approvalId: a.id, approvedBy: decider });
+  // ask again: the same call as a fresh approval (the held seal moves with it, so a yes can still send the real values)
+  const freshId = randomUUID();
+  db.prepare(`INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`).run(freshId, a.run_id, a.thread_id, a.user_id, a.call_id, a.tool, a.args, now());
+  if (a.subject_id) { try { db.prepare('UPDATE approvals SET subject_id = ? WHERE id = ?').run(a.subject_id, freshId); } catch (_) {} }
+  const seal = approvalSeals.get(a.id);
+  approvalSeals.delete(a.id);
+  if (seal) approvalSeals.set(freshId, seal);
+  try { ledger.record('fleet.approval_expired', { tool: a.tool, runId: a.run_id, approvalId: a.id, reaskedAs: freshId, ageH, ttlH }, 'fleet'); } catch (_) {}
+  broadcastFn('fleet', { type: 'approval_expired', approvalId: a.id, tool: a.tool, reaskedAs: freshId });
+  broadcastFn('fleet', { type: 'approval_needed', approvalId: freshId, tool: a.tool, reasked: true });
+  const error = `This approval for ${a.tool} was requested ${ageH} h ago and expired after ${ttlH} h; nothing was done. It has been asked again as a new approval (${freshId}).`;
+  return { ok: false, status: 'expired', executed: false, expired: true, reaskedApprovalId: freshId, error };
+}
+
 // Approving executes the stored call. Before 2026-11-10 an approval only flipped the run back to
 // 'running' and re-asked the model: the approved tool never ran (no tool message was ever written
 // for it), so the model would call it again and raise a fresh approval. Now the human's yes runs
@@ -1557,6 +1602,11 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   const a = db.prepare("SELECT * FROM approvals WHERE id = ? AND (user_id = ? OR user_id = 'system')").get(approvalId, userId || 'local');
   if (!a) throw new Error('Approval not found');
   if (a.status !== 'pending') throw new Error('Already decided');
+  // Round-7 audit (2026-12-08): an sms.send approved 8 days after it was requested still sent. A yes to a send, money or
+  // booking call counts only within its TTL; after it the call does not run, the row is marked expired (receipted) and
+  // the same call is asked again as a fresh approval, so a person decides it with today's context.
+  const ttl = approve ? approvalTtlMs(a.tool, a.run_id) : null;
+  if (ttl && Number(a.created_at) > 0 && now() - Number(a.created_at) > ttl) return expireApproval(a, ttl, userId, auth);
   db.prepare('UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?')
     .run(approve ? 'approved' : 'rejected', now(), approvalId);
   const decider = userId || 'operator';
