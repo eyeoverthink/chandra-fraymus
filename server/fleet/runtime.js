@@ -13,7 +13,7 @@ import { sanitizeOllamaContent, sanitizeDeep } from '../fraymus/intelligence/oll
 import { setMemoryBridgeRef } from './tools.js';
 import { buildPromptContext, autoStoreFromCompletion, subjectKey } from './agent-memory.js';
 import { createPhiSeal, privacyMode, detectPhi } from '../privacy/phi-seal.js';
-import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor } from './policy/clinical.js';
+import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor, clinicalLanguage } from './policy/clinical.js';
 import { factsPromptContext } from '../intelligence/facts-service.js';
 import { getActiveFraming, assessSituation, recordOutcome } from '../intelligence/perspective.js';
 import {
@@ -63,8 +63,20 @@ let memoryBridgeRef = null;
 
 let manifestWatchers = [];
 
+// Staff alerts (round-6 audit 2026-12-08): the urgent `emergency_referral` broadcast had no listener. Every fleet
+// broadcast now passes the staff-alert listener first (a durable row + a signed receipt), and each new alert is
+// broadcast as `staff_alert` for the client's banner and toast. See staff-alerts.js.
+let rawBroadcast = () => {};
+let staffAlerts = null;
+export function getStaffAlerts() {
+  if (!staffAlerts) staffAlerts = createStaffAlerts({ db, notify: alert => { try { rawBroadcast('fleet', { type: 'staff_alert', alert }); } catch (_) {} } });
+  return staffAlerts;
+}
+const tapStaffAlerts = (channel, payload) => { try { if (channel === 'fleet' && payload?.type === 'emergency_referral') getStaffAlerts().consume(channel, payload); } catch (e) { console.error('fleet: staff alert:', e.message); } };
+
 export function initFleet({ broadcast, vertiso, rsi, memoryBridge }) {
-  broadcastFn = broadcast || (() => {});
+  rawBroadcast = broadcast || (() => {});
+  broadcastFn = (channel, payload) => { tapStaffAlerts(channel, payload); rawBroadcast(channel, payload); };
   vertisoRef = vertiso || null;
   rsiRef = rsi || null;
   memoryBridgeRef = memoryBridge || null;
@@ -163,6 +175,21 @@ const runSeals = new Map();         // runId -> phi seal session (stable placeho
 const inheritedPrivacy = new Map(); // delegated runId -> 'phi' | 'pii' from a private parent
 const isPrivate = agent => !!privacyMode(agent);
 const trimMap = (m, n = 2000) => { while (m.size > n) m.delete(m.keys().next().value); };
+/** The verified customer / patient id of a run: its subject's `id`, set by whoever started the run (an authenticated
+ *  channel or operator), never text the model wrote. Tools that act on one customer's records bind to it (ctx.customerId). */
+function subjectIdFor(runId) {
+  const sub = runId ? runSubjectName.get(runId) : null;
+  return sub && typeof sub === 'object' && sub.id != null && String(sub.id).trim() ? String(sub.id).slice(0, 120) : null;
+}
+/** The conversation's language for fixed replies: the subject's `lang`, else what the person's lines on the thread say. */
+function sessionLanguage(runId, threadId) {
+  const sub = runId ? runSubjectName.get(runId) : null;
+  if (sub && typeof sub === 'object' && ['en', 'es', 'fr'].includes(sub.lang)) return sub.lang;
+  try {
+    const lines = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 20").all(threadId).map(r => String(r.content || ''));
+    return conversationLanguage(lines);
+  } catch (_) { return null; }
+}
 
 function runSubjectKey(runId) {
   try { ensureRunPrivacyColumns(); return db.prepare('SELECT subject FROM runs WHERE id = ?').get(runId)?.subject || null; }
@@ -215,6 +242,8 @@ import { needsApproval, selectToolsForRun, rankTools, isUntrustedSource, carries
 import { glossaryPins, glossaryBlock } from './glossary.js';
 import { tunable } from '../intelligence/tunables.js';
 import { noteToolCall, noteRunEvent, receiptForRun, receiptForApproval } from './receipts.js';
+import { createStaffAlerts } from './staff-alerts.js';
+import { conversationLanguage } from './policy/clinical.js';
 
 // Every agent may use every shared tool: tools, skills and adaptations are shared, that is the point of the app.
 // Until 2026-11-12 a manifest's `tools:` list was also an access boundary, so 75 of 84 agents could reach a median
@@ -929,18 +958,24 @@ async function driveRun(runId, depth = 0) {
 
   // Clinical guardrail, inbound: a request for medical advice never reaches the model; the person gets the fixed referral
   const clinical = isClinical(agent), privateAgent = isPrivate(agent) || inheritedPrivacy.has(runId);
+  // fixed replies (referrals) in the conversation's language, not English by default (round-6 audit 2026-12-08)
+  const sessionLang = clinical ? sessionLanguage(runId, run.thread_id) : null;
+  const replyLang = { lang: sessionLang };
   if (clinical && !(run.steps > 0) && lastUserMsg?.content) {
     // rules first; a local model judge when they are silent on a clinical-flavoured line (policy/clinical.js), sealed text only
     const chk = await checkInboundWithJudge(lastUserMsg.content, { seal: sealFor(runId, agent) });
     if (chk.blocked) {
       noteClinicalBlock(runId, agent, 'inbound', chk.rule);
       // an emergency is answered with the emergency referral (911 / 988) and raised to staff, never a silent block
+      const lang = clinicalLanguage(lastUserMsg.content, replyLang);
       if (chk.emergency) {
         noteRunEvent(runId, 'policy.clinical.emergency', { rule: chk.rule }, agent?.id);
         try { ledger.record('fleet.clinical_emergency', { agent: agent?.id, runId, rule: chk.rule }, 'fleet'); } catch (_) {}
-        broadcastFn('fleet', { type: 'emergency_referral', runId, agentId: agent?.id, threadId: run.thread_id, rule: chk.rule, priority: 'urgent' });
+        // a durable staff alert (row + signed receipt) first, then the broadcast its banner and toast listen for
+        const alert = getStaffAlerts().raise({ kind: 'clinical_emergency', priority: 'urgent', agentId: agent?.id, runId, threadId: run.thread_id, rule: chk.rule, lang, source: 'fleet' });
+        broadcastFn('fleet', { type: 'emergency_referral', runId, agentId: agent?.id, threadId: run.thread_id, rule: chk.rule, priority: 'urgent', lang, alertId: alert?.id || null });
       }
-      addMsg(run.thread_id, runId, { role: 'assistant', content: chk.emergency ? emergencyReferralFor(lastUserMsg.content) : referralFor(lastUserMsg.content) });
+      addMsg(run.thread_id, runId, { role: 'assistant', content: chk.emergency ? emergencyReferralFor(lastUserMsg.content, replyLang) : referralFor(lastUserMsg.content, replyLang) });
       setRun(runId, { status: 'done', steps: 1 });
       broadcastFn('fleet', { type: 'done', runId, status: 'done', policy: 'clinical' });
       return;
@@ -1104,7 +1139,7 @@ ${body.slice(0, 3000)}` });
       const chk = await checkOutboundWithJudge(res.content, res.tool_calls, { seal: sealFor(runId, agent) });
       if (chk.blocked) {
         noteClinicalBlock(runId, agent, 'outbound', chk.rule, chk.where);
-        res = { content: referralFor(lastUserMsg?.content), tool_calls: [] };
+        res = { content: referralFor(lastUserMsg?.content, replyLang), tool_calls: [] };
       }
     }
     addMsg(run.thread_id, runId, { role: 'assistant', content: res.content, tool_calls: res.tool_calls.length ? res.tool_calls : undefined });
@@ -1171,7 +1206,7 @@ ${body.slice(0, 3000)}` });
       const fn = tc.function;
       const ctx = {
         userId, agentId: agent.id, threadId: run.thread_id, runId, depth,
-        step, agent, inReserve,
+        step, agent, inReserve, customerId: subjectIdFor(runId),
         delegate: async (agentId, task) => {
           if (depth >= MAX_DEPTH) throw new Error('Delegation depth limit reached');
           return await delegateRun(userId, agentId, task, depth + 1, runId);
@@ -1243,7 +1278,7 @@ ${body.slice(0, 3000)}` });
       const { fn, result } = toolResults[0];
       const def = tools.find(t => t.name === fn.name);
       let reply = def?.ownsReply === true && result?.evidence?.executed !== false ? result?.result?.replyToUser : null;
-      if (clinical && typeof reply === 'string' && checkOutbound(reply).blocked) { noteClinicalBlock(runId, agent, 'outbound', checkOutbound(reply).rule, 'tool_reply'); reply = referralFor(lastUserMsg?.content); }
+      if (clinical && typeof reply === 'string' && checkOutbound(reply).blocked) { noteClinicalBlock(runId, agent, 'outbound', checkOutbound(reply).rule, 'tool_reply'); reply = referralFor(lastUserMsg?.content, replyLang); }
       if (typeof reply === 'string' && reply.trim()) {
         addMsg(run.thread_id, runId, { role: 'assistant', content: reply.trim().slice(0, 4000) });
         setRun(runId, { status: 'done', steps: step + 1 });
@@ -1266,7 +1301,7 @@ ${body.slice(0, 3000)}` });
       try {
         const finFit = await fittedPrompt({ agent, userId, history: getHistory(run.thread_id), model: runModel, runId, step: MAX_STEPS });
         const fin = await chat(finFit.messages, [], runModel, { runId, agentId: agent.id, agent });
-        if (clinical && checkOutbound(fin.content).blocked) { noteClinicalBlock(runId, agent, 'outbound', checkOutbound(fin.content).rule, 'final'); fin.content = referralFor(lastUserMsg?.content); }
+        if (clinical && checkOutbound(fin.content).blocked) { noteClinicalBlock(runId, agent, 'outbound', checkOutbound(fin.content).rule, 'final'); fin.content = referralFor(lastUserMsg?.content, replyLang); }
         if (String(fin.content || '').trim()) addMsg(run.thread_id, runId, { role: 'assistant', content: fin.content });
       } catch (e) { console.error(`[fleet] final answer for ${runId}:`, e.message); }
     }
@@ -1572,7 +1607,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
     else if (!perm.allowed) result = { error: perm.reason };
     else if (sendFieldsSealed(execArgs)) result = { error: 'the real recipient or message for this approval is no longer held (the server restarted since it was requested); nothing was sent. Ask the agent to prepare it again.' };
     else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, {
-      runId: a.run_id, threadId: a.thread_id, userId: frameOwner, agent, agentId: agent?.id,
+      runId: a.run_id, threadId: a.thread_id, userId: frameOwner, agent, agentId: agent?.id, customerId: subjectIdFor(a.run_id),
       approvedBy: 'human', approvedByUserId: frameOwner, approvalId,
     })
       : (tool.run ? tool.run(execArgs, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
