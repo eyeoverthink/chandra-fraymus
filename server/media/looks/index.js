@@ -42,8 +42,8 @@ import { addSoundPass, BEDS } from '../sound-pass.js';
 import { conformLength, probeDuration, CONFORM_TOLERANCE } from '../conform.js';
 import { planEdit, runEdit, describeSteps } from './edit-clip.js';
 import { shotNeeds } from './shot-presence.js';
-import { faceReady, faceFeatures, faceVerdict, consistentSet, summarise, sampleFrames, refsOf, MIN_REFS, FACE_MATCH, FACE_DIFFERENT, MIN_FACE_PX } from './face-id.js';
-import { shotMessages, checkShots, withFraming, shotCount, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
+import { faceReady, faceFeatures, faceVerdict, consistentSet, summarise, sampleFrames, lastFrame, refsOf, MIN_REFS, FACE_MATCH, FACE_DIFFERENT, MIN_FACE_PX } from './face-id.js';
+import { shotMessages, checkShots, withFraming, shotCount, takeKind, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
 import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness, bleedGuard, readScene, sceneAgrees, turnPrompt, turnSeed, turnRounds } from './turnaround.js';
 import { assertCardBudget, withOrigin, currentOrigin, jobCardSeconds, requesterOf } from '../../intelligence/card-ledger.js';
 
@@ -1280,6 +1280,18 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     const filmed = saved?.filmed || [];
     const person = C.find(x => x.kind === 'character'), faceRefs = person && faceReady().ready ? refsOf(person) : [], faceChecks = [], faceOthers = faceRefs.length ? otherCastFaces(person.id) : [];
     const planFile = join(outDir, 'plan.json'), savePlan = () => { try { const pj = JSON.parse(readFileSync(planFile, 'utf8')); pj.filmed = filmed; writeFileSync(planFile, JSON.stringify(pj, null, 1)); } catch (e) { console.error('[looks] short film plan:', e.message); } };
+    // multi-take (2026-12-07): when the next shot continues this one, this take's last frame is face-checked; if it passed,
+    // the next take is a Wan 2.2 Fun InP bridge from that frame to the next shot's checked still (takeKind)
+    const checkLastFrame = async (clip, i) => {
+      const f = await lastFrame(clip, join(outDir, `last-${i + 1}.png`));
+      if (!f) return { lastFrame: null };
+      if (faceRefs.length < MIN_REFS) return { lastFrame: f, lastFrameOk: true };
+      const [r] = await faceFeatures([f]).catch(e => [{ error: e.message }]);
+      const v = faceVerdict(r, faceRefs, { others: faceOthers });
+      const bad = v.verdict === 'different' || v.verdict === 'lookalike';
+      return { lastFrame: f, lastFrameOk: !bad, lastFrameWhy: bad ? `${v.verdict === 'lookalike' ? `a look-alike of ${v.like}` : 'a different face'} (${v.score})` : null, face: v.verdict };
+    };
+    let prevTake = null;
     for (let i = 0; i < plan.shots.length; i++) {
       const s = plan.shots[i];
       const prior = filmed[i];
@@ -1287,6 +1299,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
         const info = await probe(prior.clip);
         clips.push(prior.clip); durations.push(info.seconds); moves.push({ ...prior.move, reused: true });
         if (prior.face) faceChecks.push({ ...prior.face, reused: true });
+        prevTake = plan.shots[i + 1]?.continues ? await checkLastFrame(prior.clip, i) : null;
         continue;
       }
       job.stage = `shot ${i + 1} of ${plan.shots.length}: ${picked.worker.name} bringing it to life`;
@@ -1296,8 +1309,11 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
       // the face in motion: Wan cannot load the LoRA, so only the start picture holds the likeness. Shot 3 of Last Tram
       // turned Mara toward the camera with another woman's face (0.15 against her references) while every clothes check
       // passed. A shot whose judged frames are a different face is filmed once more on a new seed; the better is kept.
+      let tk = takeKind(s, i, prevTake, { bridge: false }), bridgeWorker = null;
+      if (s.continues && prevTake?.lastFrame) { const bw = await pickWorker('bridge'); bridgeWorker = bw.worker; tk = takeKind(s, i, prevTake, { bridge: !!bw.worker }); }
+      const from = tk.kind === 'bridge' ? await coverPng(readFileSync(prevTake.lastFrame), w, h, {}) : null;
       const filmOnce = async (seed, tag) => {
-        const r = await runOnWorker(picked.worker, { id: `${job.id}-shot${i + 1}${tag}`, kind: 'i2v', spec: { prompt: asked.prompt, negative: asked.negative, seconds: s.seconds, width: w, height: h, seed }, files: { 'start.png': start }, purpose: `short film shot ${i + 1}` },
+        const r = await runOnWorker(tk.kind === 'bridge' ? bridgeWorker : picked.worker, { id: `${job.id}-shot${i + 1}${tag}`, kind: tk.kind, spec: { prompt: asked.prompt, negative: asked.negative, seconds: s.seconds, width: w, height: h, seed }, files: tk.kind === 'bridge' ? { 'start.png': from, 'end.png': start } : { 'start.png': start }, purpose: `short film shot ${i + 1}${tk.kind === 'bridge' ? ' (continues the last take)' : ''}` },
           { outDir: join(outDir, `shot-${i + 1}${tag}`), onProgress: st => { job.stage = `shot ${i + 1} of ${plan.shots.length}: ${st}`; }, timeoutMs: 2_400_000 });
         const out = r.outputs.find(o => o.name === 'clip.mp4');
         if (!out) throw new Error(`shot ${i + 1}: the worker finished without a clip`);
@@ -1324,8 +1340,9 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
       }
       if (take.face) faceChecks.push(take.face);
       const m = await measureMotion(take.path);
-      clips.push(take.path); durations.push(take.seconds); moves.push({ shot: i + 1, motion: m.overall, drift: m.drift, still: m.overall < MOTION_MIN });
+      clips.push(take.path); durations.push(take.seconds); moves.push({ shot: i + 1, motion: m.overall, drift: m.drift, still: m.overall < MOTION_MIN, take: tk.kind, takeWhy: tk.why });
       filmed[i] = { still: stills[i], clip: take.path, move: moves.at(-1), face: take.face }; savePlan();
+      prevTake = plan.shots[i + 1]?.continues ? await checkLastFrame(take.path, i) : null;
     }
     job.stage = 'joining the shots';
     let film = join(outDir, 'film.mp4');

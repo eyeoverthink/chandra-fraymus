@@ -119,5 +119,16 @@ export async function sampleFrames(clipPath, seconds, dir, count = 6) {
   return out;
 }
 
+/** The last frame of a clip as a PNG at `out` (the start of a continuing take), or null when it cannot be read. */
+export async function lastFrame(clipPath, out) {
+  if (!existsSync(clipPath)) return null;
+  mkdirSync(dirname(out), { recursive: true });
+  return new Promise((resolve) => {
+    const p = spawn('ffmpeg', ['-v', 'error', '-y', '-sseof', '-0.1', '-i', clipPath, '-update', '1', '-frames:v', '1', out], { windowsHide: true });
+    p.on('close', code => resolve(code === 0 && existsSync(out) ? out : null));
+    p.on('error', () => resolve(null));
+  });
+}
+
 /** A cast entry's reference features, or [] when it has none. */
 export const refsOf = cast => (Array.isArray(cast?.faces?.features) ? cast.faces.features : []);
