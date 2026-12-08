@@ -56,7 +56,31 @@ export function installDeployRoutes(app, { broadcast, memoryBridge }) {
       const { checkAgencyFrameWorkflowAccess, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
       const frameGate = checkAgencyFrameWorkflowAccess(owner, nodes);
       if (!frameGate.allowed) {
-        return res.status(403).json({ error: agencyFrameRefusalMessage(frameGate) });
+        const durationMs = now() - started;
+        const refuseMsg = agencyFrameRefusalMessage(frameGate);
+        const p = req.apiPrincipal || {};
+        logInvocation({
+          keyId: p.via || 'unknown',
+          keyName: p.via,
+          slug: req.params.slug,
+          workflowId: wf.id,
+          status: 'error',
+          durationMs,
+          error: refuseMsg,
+          ip: req.ip,
+        });
+        broadcast('deploy', {
+          type: 'invocation',
+          slug: req.params.slug,
+          durationMs,
+          status: 'error',
+          agency_frame: { code: frameGate.code, family: frameGate.family || null },
+        });
+        return res.status(403).json({
+          error: refuseMsg,
+          agency_frame: { code: frameGate.code, family: frameGate.family || null },
+          durationMs,
+        });
       }
       result = await runPipeline(nodes, edges, {
         prompt: req.body?.prompt,
@@ -64,22 +88,40 @@ export function installDeployRoutes(app, { broadcast, memoryBridge }) {
         memoryBridge,
         agencyFrameOwner: owner,
       });
+      if (result?.agency_frame_refused) {
+        error = result.error || 'Agency Frame membership gate refused a workflow node';
+      }
     } catch (e) {
       error = e.message;
     }
     const durationMs = now() - started;
     const p = req.apiPrincipal || {};
+    const refused = !!(result?.agency_frame_refused);
+    const status = error || refused ? 'error' : 'ok';
     logInvocation({
       keyId: p.via || 'unknown',
       keyName: p.via,
       slug: req.params.slug,
       workflowId: wf.id,
-      status: error ? 'error' : 'ok',
+      status,
       durationMs,
-      error,
+      error: error || null,
       ip: req.ip,
     });
-    broadcast('deploy', { type: 'invocation', slug: req.params.slug, durationMs, status: error ? 'error' : 'ok' });
+    broadcast('deploy', {
+      type: 'invocation',
+      slug: req.params.slug,
+      durationMs,
+      status,
+      ...(refused ? { agency_frame: result.agency_frame || null } : {}),
+    });
+    if (refused) {
+      return res.status(403).json({
+        error,
+        agency_frame: result.agency_frame || null,
+        durationMs,
+      });
+    }
     if (error) return res.status(500).json({ error, durationMs });
     res.json({ ...result, durationMs });
   }));

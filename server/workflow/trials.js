@@ -95,25 +95,39 @@ let running = false;
 export async function runNextTrial({ force = false } = {}) {
   if (running) return { ran: false, reason: 'a trial is already running' };
   if (!force && isResourceConstrained()) return { ran: false, reason: 'resource_constrained' };
-  const next = db.prepare(`SELECT s.id, s.workflow_id, s.goal, w.nodes, w.edges, w.name FROM synthesized_workflows s JOIN workflows w ON w.id = s.workflow_id
+  const next = db.prepare(`SELECT s.id, s.workflow_id, s.goal, w.nodes, w.edges, w.name, w.user_id FROM synthesized_workflows s JOIN workflows w ON w.id = s.workflow_id
     WHERE s.trial_status = 'queued' ORDER BY s.created_at LIMIT 1`).get();
   if (!next) return { ran: false, reason: 'nothing queued' };
   running = true;
   db.prepare("UPDATE synthesized_workflows SET trial_status = 'running', trial_at = ? WHERE id = ?").run(now(), next.id);
   const t0 = now(), runId = randomUUID();
+  const owner = String(next.user_id || 'local');
   let result, error = null;
   try {
-    result = await Promise.race([
-      runPipeline(parse(next.nodes, []), parse(next.edges, []), { prompt: next.goal }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error(`no result after ${Math.round(TRIAL_TIMEOUT_MS / 1000)} s`)), TRIAL_TIMEOUT_MS).unref?.()),
-    ]);
+    const nodes = parse(next.nodes, []);
+    const { checkAgencyFrameWorkflowAccess, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
+    const frameGate = checkAgencyFrameWorkflowAccess(owner, nodes);
+    if (!frameGate.allowed) {
+      error = agencyFrameRefusalMessage(frameGate);
+      result = {
+        status: 'failed',
+        agency_frame_refused: true,
+        agency_frame: { code: frameGate.code, family: frameGate.family || null },
+        results: { error },
+      };
+    } else {
+      result = await Promise.race([
+        runPipeline(nodes, parse(next.edges, []), { prompt: next.goal, agencyFrameOwner: owner }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`no result after ${Math.round(TRIAL_TIMEOUT_MS / 1000)} s`)), TRIAL_TIMEOUT_MS).unref?.()),
+      ]);
+    }
   } catch (e) { error = e.message; }
   const failedSteps = Object.entries(result?.results || {}).filter(([, r]) => r?.error).map(([id, r]) => `${id}: ${String(r.error).slice(0, 120)}`);
   const ok = !error && result?.status === 'success' && failedSteps.length === 0;
   const ms = now() - t0;
   try {
     db.prepare(`INSERT INTO workflow_runs (id, workflow_id, user_id, status, input_prompt, results, final_image_url, final_html, duration_ms, created_at)
-      VALUES (?, ?, 'trial', ?, ?, ?, ?, ?, ?, ?)`).run(runId, next.workflow_id, ok ? 'completed' : 'failed', String(next.goal || '').slice(0, 2000),
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(runId, next.workflow_id, owner, ok ? 'completed' : 'failed', String(next.goal || '').slice(0, 2000),
       JSON.stringify(result?.results || { error }).slice(0, 200_000), result?.imageUrl || null, result?.html || null, ms, now());
     db.prepare('UPDATE synthesized_workflows SET trial_status = ?, trial_reason = ?, trial_run_id = ?, trial_at = ? WHERE id = ?')
       .run(ok ? 'passed' : 'failed', ok ? null : (error || failedSteps.join('; ') || 'the pipeline reported a failure').slice(0, 500), runId, now(), next.id);

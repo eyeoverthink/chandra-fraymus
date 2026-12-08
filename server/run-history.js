@@ -15,14 +15,17 @@ function ts(v) {
   return isNaN(n) ? new Date(v).getTime() || 0 : n > 1e12 ? n : n * 1000;
 }
 
-function getHistory({ type, status, limit = 100, offset = 0 }) {
+function getHistory({ type, status, limit = 100, offset = 0, userId = 'local' }) {
   const rows = [];
+  const owner = String(userId || 'local');
 
   if (!type || type === 'agent') {
+    // Authenticated principal sees own runs; unauthenticated loopback uses local operator policy.
     safe(`SELECT r.id, r.status, r.provider, r.model, r.steps, r.created_at, r.error,
             t.agent_id, t.title AS thread_title
           FROM runs r LEFT JOIN threads t ON t.id = r.thread_id
-          ORDER BY r.created_at DESC LIMIT 200`)
+          WHERE r.user_id = ?
+          ORDER BY r.created_at DESC LIMIT 200`, [owner])
       .forEach(r => rows.push({
         id: r.id, type: 'agent', status: r.status || 'unknown',
         label: r.agent_id || 'unknown', detail: r.thread_title || '',
@@ -33,7 +36,7 @@ function getHistory({ type, status, limit = 100, offset = 0 }) {
 
   if (!type || type === 'workflow') {
     safe(`SELECT id, workflow_id, status, input_prompt, duration_ms, created_at
-          FROM workflow_runs ORDER BY created_at DESC LIMIT 200`)
+          FROM workflow_runs WHERE user_id = ? ORDER BY created_at DESC LIMIT 200`, [owner])
       .forEach(r => rows.push({
         id: r.id, type: 'workflow', status: r.status || 'unknown',
         label: r.workflow_id || 'workflow', detail: (r.input_prompt || '').slice(0, 120),
@@ -44,7 +47,7 @@ function getHistory({ type, status, limit = 100, offset = 0 }) {
 
   if (!type || type === 'automation') {
     safe(`SELECT id, automation_id, trigger_type, status, error, started_at, finished_at
-          FROM automation_runs ORDER BY started_at DESC LIMIT 200`)
+          FROM automation_runs WHERE user_id = ? ORDER BY started_at DESC LIMIT 200`, [owner])
       .forEach(r => rows.push({
         id: r.id, type: 'automation', status: r.status || 'unknown',
         label: r.automation_id || 'cron', detail: r.trigger_type || 'cron',
@@ -208,19 +211,23 @@ function getHistory({ type, status, limit = 100, offset = 0 }) {
 
 router.get('/api/run-history', (req, res) => {
   const { type, status, limit, offset } = req.query;
+  // Authenticated principal only; unauthenticated loopback is the local operator.
+  const userId = String(req.principal?.userId || 'local');
   res.json(getHistory({
     type: type || null,
     status: status || null,
     limit: Math.min(Number(limit) || 100, 500),
-    offset: Number(offset) || 0
+    offset: Number(offset) || 0,
+    userId,
   }));
 });
 
-router.get('/api/run-history/stats', (_req, res) => {
+router.get('/api/run-history/stats', (req, res) => {
+  const userId = String(req.principal?.userId || 'local');
   const counts = {};
-  counts.agent = safe('SELECT COUNT(*) as c FROM runs')[0]?.c || 0;
-  counts.workflow = safe('SELECT COUNT(*) as c FROM workflow_runs')[0]?.c || 0;
-  counts.automation = safe('SELECT COUNT(*) as c FROM automation_runs')[0]?.c || 0;
+  counts.agent = safe('SELECT COUNT(*) as c FROM runs WHERE user_id = ?', [userId])[0]?.c || 0;
+  counts.workflow = safe('SELECT COUNT(*) as c FROM workflow_runs WHERE user_id = ?', [userId])[0]?.c || 0;
+  counts.automation = safe('SELECT COUNT(*) as c FROM automation_runs WHERE user_id = ?', [userId])[0]?.c || 0;
   counts.commerce = safe('SELECT COUNT(*) as c FROM commerce_pipeline_runs')[0]?.c || 0;
   counts.apparel = safe('SELECT COUNT(*) as c FROM apparel_pipeline_runs')[0]?.c || 0;
   counts['mystery-shopper'] = safe('SELECT COUNT(*) as c FROM mystery_shopper_runs')[0]?.c || 0;

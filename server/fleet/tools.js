@@ -214,6 +214,27 @@ export function createFleetTools({ workflowStore }) {
           prompt: args.prompt,
           agencyFrameOwner: owner,
         });
+        if (result?.agency_frame_refused) {
+          workflowStore.saveRun({
+            workflow_id: wf.id,
+            user_id: owner,
+            status: 'failed',
+            input_prompt: args.prompt,
+            results: result.results || {
+              agency_frame_refused: true,
+              agency_frame: result.agency_frame || null,
+              error: result.error,
+            },
+            final_image_url: result.imageUrl,
+            final_html: result.html,
+            duration_ms: result.durationMs,
+          });
+          return {
+            error: result.error || 'Agency Frame membership gate refused a workflow node',
+            agency_frame_refused: true,
+            agency_frame: result.agency_frame || null,
+          };
+        }
         workflowStore.saveRun({ workflow_id: wf.id, user_id: owner, status: result.status, input_prompt: args.prompt, results: result.results, final_image_url: result.imageUrl, final_html: result.html, duration_ms: result.durationMs });
         return { status: result.status, imageUrl: result.imageUrl, durationMs: result.durationMs };
       },

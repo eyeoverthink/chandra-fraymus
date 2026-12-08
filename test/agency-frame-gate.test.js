@@ -11,6 +11,7 @@ import {
   classifyGatedTool,
   evaluateAgencyFrameGate,
   checkAgencyFrameToolAccess,
+  checkAgencyFrameWorkflowAccess,
   GATED_FAMILIES,
 } from '../server/agency-frame/gate.js';
 import {
@@ -20,6 +21,9 @@ import {
   getSession,
   reloadSessionsFromDisk,
 } from '../server/agency-frame/sessions.js';
+import { DATA_DIR } from '../server/config.js';
+import { mkdirSync, writeFileSync, renameSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { installAgencyFrameRoutes } from '../server/agency-frame/routes.js';
 import { setFleetTools, callToolDirect } from '../server/fleet/runtime.js';
 
@@ -331,6 +335,39 @@ test('setSession store used by checkAgencyFrameToolAccess + persists across clea
     checkAgencyFrameToolAccess('alice', 'artifact.analyzeImage', { group: 'vision' }).allowed,
     true,
     'membership survives disk reload',
+  );
+  clearAllSessions();
+});
+
+test('ungated workflows allowed during session-store outage; carbon refused', () => {
+  clearAllSessions();
+  const path = join(DATA_DIR, 'agency-frame', 'sessions.json');
+  mkdirSync(dirname(path), { recursive: true });
+  // Corrupt the store so ensureLoaded fails closed.
+  writeFileSync(path, 'NOT-JSON', { mode: 0o600 });
+  // Force a reload attempt from the bad file.
+  try {
+    reloadSessionsFromDisk();
+  } catch (e) {
+    console.error('expected corrupt-store reload:', e.message);
+  }
+
+  const ungated = checkAgencyFrameWorkflowAccess('local', [{ type: 'llm' }, { type: 'text' }]);
+  assert.equal(ungated.allowed, true);
+  assert.equal(ungated.code, 'ungated');
+
+  const gated = checkAgencyFrameWorkflowAccess('local', [{ type: 'carbon_encode' }]);
+  assert.equal(gated.allowed, false);
+  assert.equal(gated.code, 'agency_frame_store');
+
+  // Recover: rewrite a valid empty store, then ordinary gate checks must retry without reloadSessionsFromDisk().
+  const tmp = join(dirname(path), `.sessions.recover.${process.pid}.tmp`);
+  writeFileSync(tmp, '{}\n', { mode: 0o600 });
+  renameSync(tmp, path);
+  assert.equal(
+    checkAgencyFrameWorkflowAccess('local', [{ type: 'carbon_encode' }]).code,
+    'no_session',
+    'ordinary gated checks retry after the store recovers',
   );
   clearAllSessions();
 });
