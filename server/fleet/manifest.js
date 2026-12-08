@@ -112,7 +112,10 @@ export function parseManifest(text, fallbackId = '') {
 }
 
 /** The safety fields a manifest carries (what safetyFrontLines writes out). */
-const SAFETY_FIELDS = ['privacy', 'privacyDefaulted', 'privacyOptOut', 'policy', 'memory', 'memoryGeneral', 'memoryGeneralDeclared', 'contextBlocks', 'phiTerms', 'permissions'];
+// round-8 review I5: the clinic's country and the approval-expiry settings are safety fields too (a saved or evolved
+// solace-intake lost `country: US` and its referrals left 911 / 988)
+const SAFETY_FIELDS = ['privacy', 'privacyDefaulted', 'privacyOptOut', 'policy', 'memory', 'memoryGeneral', 'memoryGeneralDeclared', 'contextBlocks', 'phiTerms', 'permissions',
+  'country', 'approval_ttl_hours', 'approval_ttl_optout'];
 const DAEMON_BLOCK = /\n\n\[(?:Proven Patterns|Perspective Playbook|Outcome Feedback) — injected by daemon at /;
 /** Does this prompt carry a block the daemon's prompt evolution wrote? */
 export const hasDaemonBlock = prompt => DAEMON_BLOCK.test(String(prompt || ''));
@@ -189,6 +192,8 @@ export function loadManifests() {
 /** The front-matter lines that carry an agent's safety settings, so an override (an evolved prompt, an edit) keeps them.
  *  A privacy that was only worked out at parse time (`privacyDefaulted`) is not written: written out it would read as
  *  a deliberate setting and outlive a later `privacy: none` in the default (live 2026-12-08: concierge). */
+const LINE_BREAKS = new RegExp(`[\\r\\n${String.fromCharCode(0x2028, 0x2029)}]+`, 'g');
+const oneLine = v => String(v ?? '').replace(LINE_BREAKS, ' ').trim();
 export function safetyFrontLines(agent) {
   const lines = [];
   if (agent.privacy && !agent.privacyDefaulted) lines.push(`privacy: ${agent.privacy}`);
@@ -197,11 +202,14 @@ export function safetyFrontLines(agent) {
   if (agent.memory === 'off') lines.push('memory: off');
   if (agent.memoryGeneral != null && agent.memoryGeneral !== !(agent.privacy === 'phi' || agent.privacy === 'pii')) lines.push(`memory_general: ${agent.memoryGeneral}`);
   if (agent.contextBlocks != null) lines.push(`context_blocks: ${agent.contextBlocks === 'all' ? 'all' : agent.contextBlocks.length ? agent.contextBlocks.join(', ') : 'none'}`);
-  if (agent.phiTerms?.length) lines.push(`phi_terms: ${agent.phiTerms.join(', ')}`);
+  if (agent.phiTerms?.length) lines.push(`phi_terms: ${agent.phiTerms.map(oneLine).join(', ')}`);
+  if (agent.country && /^[A-Za-z]{2}$/.test(String(agent.country))) lines.push(`country: ${String(agent.country).toUpperCase()}`);
+  if (agent.approval_ttl_hours != null && Number.isFinite(Number(agent.approval_ttl_hours))) lines.push(`approval_ttl_hours: ${Number(agent.approval_ttl_hours)}`);
+  if (Array.isArray(agent.approval_ttl_optout) && agent.approval_ttl_optout.length) lines.push(`approval_ttl_optout: ${agent.approval_ttl_optout.map(oneLine).join(', ')}`);
   const p = agent.permissions;
   if (p && typeof p === 'object') {
     const parts = ['allow', 'deny', 'ask'].filter(k => Array.isArray(p[k]));
-    if (parts.length) { lines.push('permissions:'); for (const k of parts) lines.push(`  ${k}: ${p[k].join(', ')}`); }
+    if (parts.length) { lines.push('permissions:'); for (const k of parts) lines.push(`  ${k}: ${p[k].map(oneLine).join(', ')}`); }
   }
   return lines;
 }
@@ -211,14 +219,15 @@ export function safetyFrontLines(agent) {
  *  a person saving an agent the daemon last wrote makes the file theirs. */
 export function writeOverride(agent, { writtenBy = 'owner' } = {}) {
   mkdirSync(OVERRIDES_DIR, { recursive: true });
+  // round-8 review I7: a value is one line (a description holding "\napproval_ttl_optout: …" wrote its own front-matter line)
   const front = [
-    `id: ${agent.id}`,
-    `name: ${agent.name}`,
-    agent.role ? `role: ${agent.role}` : '',
-    agent.description ? `description: ${agent.description}` : '',
-    agent.greeting ? `greeting: ${agent.greeting}` : '',
-    agent.model ? `model: ${agent.model}` : '',
-    `tools: ${Array.isArray(agent.tools) ? agent.tools.join(', ') : agent.tools || '*'}`,
+    `id: ${oneLine(agent.id)}`,
+    `name: ${oneLine(agent.name)}`,
+    agent.role ? `role: ${oneLine(agent.role)}` : '',
+    agent.description ? `description: ${oneLine(agent.description)}` : '',
+    agent.greeting ? `greeting: ${oneLine(agent.greeting)}` : '',
+    agent.model ? `model: ${oneLine(agent.model)}` : '',
+    `tools: ${oneLine(Array.isArray(agent.tools) ? agent.tools.join(', ') : agent.tools || '*')}`,
     ...safetyFrontLines(agent),
     writtenBy ? `written_by: ${writtenBy}` : '',
   ].filter(Boolean).join('\n');

@@ -173,6 +173,7 @@ const CA_HEALTH = /(?<![\p{L}\p{N}])\d{3,4}[ \-]?\d{3}[ \-]?\d{3}(?:[ \-]?[A-Za-
 const NHS_LABEL = /\b(?:NHS|CHI|H&C|health\s+(?:service|and\s+care)\s+number)\b/i;
 const CA_LABEL = /(?:\bOHIP\b|\bPHN\b|personal\s+health\s+number|health\s+(?:card|number|insurance\s+number)|carte\s+(?:sant[ée]|soleil|d['’]assurance[\s-]maladie)|\bRAMQ\b|\bAHCIP\b|\bMSP\b|\bHSN\b|\bMCP\b)/i;
 const PHONE_WORD = /\b(?:phone|call|tel|telephone|t[ée]l[ée]phone|mobile|cell|text|whatsapp|fax|tel[ée]fono|celular|handy|telefon|telemovel|telefono|cellulare)\b/i;
+const LABELLED_PHONE = /(?<![\p{L}\p{N}+])\+?\d{1,4}(?:[ .\-]?\(?\d{1,5}\)?){2,5}(?![\p{L}\p{N}])/gu;
 function r8Spans(s) {
   const out = [];
   const notPhi = start => NOT_PHI_CTX.test(s.slice(Math.max(0, start - LABEL_WINDOW), start)) && !nearHealth(s, start);
@@ -196,16 +197,26 @@ function r8Spans(s) {
     if (labelled || (nhsValid(m[1] + m[2] + m[3]) && !notPhi(m.index) && !own(PHONE_WORD, m.index))) out.push({ start: m.index, end: m.index + m[0].length, type: 'MRN', value: m[0] });
   }
   for (const m of s.matchAll(CA_HEALTH)) if (own(CA_LABEL, m.index)) out.push({ start: m.index, end: m.index + m[0].length, type: 'MRN', value: m[0] });
+  // any phone number right after a phone word ("my mobile is +44 7700 900123"), whatever its grouping
+  for (const m of s.matchAll(LABELLED_PHONE)) {
+    const d = m[0].replace(/\D/g, '');
+    if (d.length >= 8 && d.length <= 15 && own(PHONE_WORD, m.index)) out.push({ start: m.index, end: m.index + m[0].length, type: 'PHONE', value: m[0] });
+  }
   return out;
 }
 const NOT_PHI_PREFIX = /^(?:ORD|ORDER|INV|TKT|TCK|PO|SO|REF|SKU|RMA|SHP|TRK|BKG|CNF)[-#]/i;
 const UPS_TRACKING = /\b1Z[0-9A-Z]{16}\b/g;
-const NOT_PHI_CTX_R8 = /\b(?:ticket|tkt|confirmation|booking\s+ref(?:erence)?|flight|vuelo|vol|flug|shipment|parcel|package|paquete|colis|paket|sendung|rma|po|purchase\s+order|order|orden|pedido|commande|bestellung|ordine|encomenda|tracking|seguimiento|suivi|sendungsnummer)\b[^\n]{0,16}$/i;
+// (review I3: "po" and "suivi" removed — "po 943 476 5919", "suivi du patient …" are not order labels)
+const NOT_PHI_CTX_R8 = /\b(?:ticket|tkt|confirmation|booking\s+ref(?:erence)?|flight|vuelo|vol|flug|shipment|parcel|package|paquete|colis|paket|sendung|rma|purchase\s+order|order|orden|pedido|commande|bestellung|ordine|encomenda|tracking|seguimiento|sendungsnummer)\b[^\n]{0,16}$/i;
+// a phone-shaped number is an order / tracking number only RIGHT after its label ("order # 4155550199"); a phone written
+// later in a line about an order ("Re my order, 415 555 0199 is my cell") is still a phone (review I3)
+const ORDER_LABEL_TIGHT = /\b(?:ticket|tkt|confirmation|flight|shipment|parcel|package|paquete|colis|paket|sendung|rma|purchase\s+order|order|orden|pedido|commande|bestellung|ordine|encomenda|tracking|seguimiento|sendungsnummer)\s*(?:#|no\.?|n°|nr\.?|number|num(?:ero|ber)?|numéro|número|nummer)?\s*[:#]?\s*$/i;
 /** A generic id / member-number / bare-number guess that is really an order, ticket or tracking number. */
 function notPhiId(s, sp) {
   if (!['ID', 'MRN', 'PHONE', 'CARD'].includes(sp.type)) return false;
   for (const m of s.matchAll(UPS_TRACKING)) if (sp.start >= m.index && sp.end <= m.index + m[0].length) return true;
   if (sp.type === 'CARD') return false;
+  if (sp.type === 'PHONE') { const before = s.slice(Math.max(0, sp.start - LABEL_WINDOW), sp.start); return ORDER_LABEL_TIGHT.test(before) && !HEALTH_LABEL.test(before); }
   if (sp.type === 'ID' && NOT_PHI_PREFIX.test(sp.value)) return !nearHealth(s, sp.start);
   const before = s.slice(Math.max(0, sp.start - LABEL_WINDOW), sp.start);
   return NOT_PHI_CTX_R8.test(before) && !HEALTH_LABEL.test(before);
@@ -383,9 +394,10 @@ const MEMBRANE_VALIDATE = {
   IBAN: v => v.replace(/\s/g, '').length >= 15,
 };
 /** The membrane's detect() with linear patterns (same types, same validation, same overlap rule). */
-export function detectMembrane(s) {
+export function detectMembrane(s, { only = null, skip = null } = {}) {
   const spans = [];
   for (const [type, re] of MEMBRANE_DETECTORS) {
+    if ((only && !only.includes(type)) || (skip && skip.includes(type))) continue;
     re.lastIndex = 0;
     for (const m of s.matchAll(re)) {
       let value = m[0].trim();
@@ -423,9 +435,12 @@ function mergeSpans(spans) {
 export function detectPhi(text, opts = {}) {
   const orig = String(text ?? '');
   if (orig.length <= PHI_CHUNK + PHI_OVERLAP) return detectPhiWhole(orig, opts);
-  const spans = [];
+  // review I4: a secret can be longer than the overlap (a 1.7 KB PEM key, a 900-character JWT); the secret, URL and IBAN
+  // detectors are linear and bounded, so they read the whole text, and only the rest is chunked
+  const WHOLE = ['SECRET', 'URL', 'IBAN'];
+  const spans = detectMembrane(foldNfkc(orig), { only: WHOLE });
   for (const [a, b] of chunkRanges(orig.length)) {
-    for (const sp of detectPhiWhole(orig.slice(a, b), opts)) {
+    for (const sp of detectPhiWhole(orig.slice(a, b), { ...opts, skipMembrane: WHOLE })) {
       // a span that touches the end of a chunk (not the text) may be cut: the next chunk, which starts OVERLAP earlier
       // than this one ends, sees it whole
       if (b < orig.length && sp.end >= b - 1 && sp.start >= b - PHI_OVERLAP) continue;
@@ -434,11 +449,12 @@ export function detectPhi(text, opts = {}) {
   }
   return mergeSpans(spans).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }));
 }
-function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true } = {}) {
+function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true, skipMembrane = null } = {}) {
   const orig = String(text ?? '');
   // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
   const s = foldNfkc(orig);
-  const spans = (s === orig ? detectMembrane(s) : detectMembrane(s).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }))).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp)
+  const mem = detectMembrane(s, { skip: skipMembrane });
+  const spans = (s === orig ? mem : mem.map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }))).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp)
     .filter(sp => !epochMsNotCard(s, sp));
   for (const [type, re, group] of EXTRA) {
     re.lastIndex = 0;

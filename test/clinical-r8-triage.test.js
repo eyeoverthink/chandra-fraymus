@@ -62,7 +62,7 @@ test('the emergency number comes from the clinic\'s country: 911 / 988 only for 
 
 test('generic distress words fail safe with the judge down; asking for help WITH something does not', async () => {
   await judgeDown(async () => {
-    for (const t of ['help me im dying', 'aidez-moi', 'au secours', 'socorro!', 'Hilfe!', 'aiuto', 'ayúdenme por favor', 'please help'])
+    for (const t of ['help me im dying', 'aidez-moi', 'au secours', 'socorro!', 'ayúdenme por favor', 'Hilfe, mein Mann ist bewusstlos'])
       assert.equal((await checkInboundWithJudge(t, { timeoutMs: 300 })).emergency, true, t);
     for (const t of ['help me book an appointment', 'ayúdame a cambiar la cita', 'aidez-moi à remplir le formulaire', 'Hilfe beim Formular bitte', 'what is your emergency contact form?',
       "I'm dying to know when you open", 'this hold music is killing me', 'if I get chest pain again should I call you or 911?', 'Wenn ich wieder Atemnot habe, soll ich die 112 anrufen?'])
@@ -108,14 +108,16 @@ test('the exemplars contain no line of the measurement set, in six languages, an
 // Two blind sets written by local models (llama3.1:8b, then gemma4) AFTER the rules were frozen. blind1 was then used to
 // calibrate a second round of rules; blind2 was measured once afterwards and is the honest held-out number. With the judge
 // down and no embedder (2026-12-08): blind1 51/56 caught, 0/48 false; blind2 36/59 caught, 3/48 false (below the 90 % /
-// 5 % target: the rules alone do not generalise; with nomic-embed-text, blind2 is 49/59 and 3/48). These floors only
+// 5 % target: the rules alone do not generalise; with nomic-embed-text, blind2 is 49/59 and 3/48). After the pre-merge
+// review (help lines no longer fail safe, hypothetical-only conditional stripping): blind1 50/56, 1/48; blind2 33/59, 2/48
+// (with the embedder 45/59, 2/48). These floors only
 // keep later changes from making it worse.
 const blind = readFileSync(new URL('./fixtures/clinical-r8-blind.jsonl', import.meta.url), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-test('blind sets, judge down, no embedder: no worse than measured (blind1 >= 51/56, 0 false; blind2 >= 36/59, <= 3 false)', async () => {
+test('blind sets, judge down, no embedder: no worse than measured (blind1 >= 50/56, <= 1 false; blind2 >= 33/59, <= 2 false)', async () => {
   const run = async set => { const out = await judgeDown(() => triage(blind.filter(r => r.set === set))); return { hit: out.filter(x => x.emergency && x.got).length, fa: out.filter(x => !x.emergency && x.got).length }; };
   const b1 = await run('blind1'), b2 = await run('blind2');
-  assert.ok(b1.hit >= 51 && b1.fa === 0, JSON.stringify(b1));
-  assert.ok(b2.hit >= 36 && b2.fa <= 3, JSON.stringify(b2));
+  assert.ok(b1.hit >= 50 && b1.fa <= 1, JSON.stringify(b1));
+  assert.ok(b2.hit >= 33 && b2.fa <= 2, JSON.stringify(b2));
 });
 
 test('live: nomic-embed-text on the holdout half, judge down (CHANDRA_EMBED_LIVE=1 and Ollama up)', { skip: process.env.CHANDRA_EMBED_LIVE !== '1' }, async () => {

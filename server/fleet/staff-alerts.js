@@ -28,14 +28,23 @@ const ALERT_TYPES = new Map([['emergency_referral', { kind: 'clinical_emergency'
 //     escalated once per level: priority 'critical', `onEscalate(alert)` called (the runtime broadcasts a second-tier
 //     `staff_alert_escalated` the client shows above everything else); a second level after twice the time. Checked by
 //     `checkEscalations()`, which the runtime runs on a timer and every raise also runs.
-const GROUP_COLS = [['count', 'INTEGER DEFAULT 1'], ['last_at', 'INTEGER'], ['group_key', 'TEXT'], ['escalated_at', 'INTEGER'], ['escalation_level', 'INTEGER DEFAULT 0']];
-export function createStaffAlerts({ db, clock = () => Date.now(), notify = () => {}, sign = true, onEscalate = () => {},
-  escalateAfterMs = Math.max(60_000, Number(process.env.CHANDRA_ALERT_ESCALATE_MIN || 5) * 60_000), maxEscalations = 2 } = {}) {
+// Review I6 (2026-12-08): a later emergency folded silently into an open alert (a suicide line hours after a chest-pain
+// alert was only a count). Now every fold re-notifies (`onUpdate`, the runtime's `staff_alert_updated` toast), takes the
+// latest rule, and re-arms escalation when the alert already reached its last level or was armed more than 15 minutes
+// ago; folding happens only within CHANDRA_ALERT_GROUP_MIN (30) of the alert's last line; raises with no thread but a
+// run id are never merged (different conversations). Rows already open when the columns are added start at the last
+// level, so an upgrade does not escalate old alerts all at once.
+const GROUP_COLS = [['count', 'INTEGER DEFAULT 1'], ['last_at', 'INTEGER'], ['group_key', 'TEXT'], ['escalated_at', 'INTEGER'], ['escalation_level', 'INTEGER DEFAULT 0'], ['armed_at', 'INTEGER']];
+export function createStaffAlerts({ db, clock = () => Date.now(), notify = () => {}, sign = true, onEscalate = () => {}, onUpdate = () => {},
+  escalateAfterMs = Math.max(60_000, Number(process.env.CHANDRA_ALERT_ESCALATE_MIN || 5) * 60_000), maxEscalations = 2,
+  groupWindowMs = Math.max(60_000, Number(process.env.CHANDRA_ALERT_GROUP_MIN || 30) * 60_000), rearmAfterMs = 15 * 60_000 } = {}) {
   db.exec(`CREATE TABLE IF NOT EXISTS fleet_staff_alerts (id TEXT PRIMARY KEY, kind TEXT NOT NULL, priority TEXT NOT NULL, agent_id TEXT,
     run_id TEXT, thread_id TEXT, rule TEXT, lang TEXT, source TEXT, created_at INTEGER NOT NULL, acked_at INTEGER, acked_by TEXT,
     receipt TEXT, deliverable TEXT)`);
   const cols = db.prepare('PRAGMA table_info(fleet_staff_alerts)').all().map(c => c.name);
+  const migrating = !cols.includes('escalation_level');
   for (const [c, t] of GROUP_COLS) if (!cols.includes(c)) db.exec(`ALTER TABLE fleet_staff_alerts ADD COLUMN ${c} ${t}`);
+  if (migrating) db.prepare('UPDATE fleet_staff_alerts SET escalation_level = ? WHERE acked_at IS NULL').run(maxEscalations);
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ux_fleet_staff_alerts_run ON fleet_staff_alerts(kind, run_id)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_fleet_staff_alerts_open ON fleet_staff_alerts(acked_at, created_at)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_fleet_staff_alerts_group ON fleet_staff_alerts(group_key, acked_at)');
@@ -48,17 +57,18 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
   // a fail-safe alert (judge down, emergency words only) and a confirmed one (a rule, the judge or the embedding layer)
   // are kept apart: a confirmed emergency is never folded into a thread's earlier fail-safe alert (round-7 review)
   const tier = rule => (/^judge\.fail_safe/.test(String(rule || '')) ? 'failsafe' : 'confirmed');
-  const groupKey = (k, threadId, agentId, rule) => threadId ? `${k}|thread|${sha(String(threadId)).slice(0, 32)}|${tier(rule)}` : `${k}|agent|${agentId || '-'}|${rule || '-'}`;
+  const groupKey = (k, threadId, agentId, rule, runId) => threadId ? `${k}|thread|${sha(String(threadId)).slice(0, 32)}|${tier(rule)}`
+    : runId ? null : `${k}|agent|${agentId || '-'}|${rule || '-'}`;
 
   /** Escalate open alerts left unacknowledged too long (one level per `escalateAfterMs`). Returns the escalated alerts. */
   function checkEscalations() {
     const out = [];
     try {
       const t = clock();
-      const rows = db.prepare('SELECT * FROM fleet_staff_alerts WHERE acked_at IS NULL AND COALESCE(escalation_level, 0) < ? AND created_at <= ?').all(maxEscalations, t - escalateAfterMs);
+      const rows = db.prepare('SELECT * FROM fleet_staff_alerts WHERE acked_at IS NULL AND COALESCE(escalation_level, 0) < ? AND COALESCE(armed_at, created_at) <= ?').all(maxEscalations, t - escalateAfterMs);
       for (const r of rows) {
         const level = (r.escalation_level || 0) + 1;
-        if (t - r.created_at < level * escalateAfterMs) continue;
+        if (t - (r.armed_at ?? r.created_at) < level * escalateAfterMs) continue;
         db.prepare("UPDATE fleet_staff_alerts SET escalated_at = ?, escalation_level = ?, priority = 'critical' WHERE id = ? AND acked_at IS NULL").run(t, level, r.id);
         const a = view(db.prepare('SELECT * FROM fleet_staff_alerts WHERE id = ?').get(r.id));
         out.push(a);
@@ -77,13 +87,19 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
           || db.prepare('SELECT a.* FROM fleet_staff_alert_runs r JOIN fleet_staff_alerts a ON a.id = r.alert_id WHERE r.kind = ? AND r.run_id = ?').get(k, rid);
         if (prior) return { ...view(prior), duplicate: true };
       }
-      const gk = groupKey(k, s(threadId), s(agentId), s(rule, 80));
-      const open = db.prepare('SELECT * FROM fleet_staff_alerts WHERE group_key = ? AND acked_at IS NULL ORDER BY created_at DESC LIMIT 1').get(gk);
+      const gk = groupKey(k, s(threadId), s(agentId), s(rule, 80), rid);
+      const now = clock();
+      const open = gk ? db.prepare('SELECT * FROM fleet_staff_alerts WHERE group_key = ? AND acked_at IS NULL AND COALESCE(last_at, created_at) >= ? ORDER BY created_at DESC LIMIT 1').get(gk, now - groupWindowMs) : null;
       if (open) {
-        db.prepare('UPDATE fleet_staff_alerts SET count = COALESCE(count, 1) + 1, last_at = ? WHERE id = ?').run(clock(), open.id);
+        const armed = open.armed_at ?? open.created_at;
+        const rearm = (open.escalation_level || 0) >= maxEscalations || now - armed > rearmAfterMs;
+        db.prepare(`UPDATE fleet_staff_alerts SET count = COALESCE(count, 1) + 1, last_at = ?, rule = COALESCE(?, rule)${rearm ? ', armed_at = ?, escalation_level = 0' : ''} WHERE id = ?`)
+          .run(...(rearm ? [now, s(rule, 80), now, open.id] : [now, s(rule, 80), open.id]));
         if (rid) db.prepare('INSERT OR IGNORE INTO fleet_staff_alert_runs (kind, run_id, alert_id) VALUES (?, ?, ?)').run(k, rid, open.id);
         checkEscalations();
-        return { ...view(db.prepare('SELECT * FROM fleet_staff_alerts WHERE id = ?').get(open.id)), grouped: true };
+        const a = { ...view(db.prepare('SELECT * FROM fleet_staff_alerts WHERE id = ?').get(open.id)), grouped: true, rearmed: rearm };
+        try { onUpdate(a); } catch (e) { console.error('[staff-alerts] update:', e.message); }
+        return a;
       }
       const id = 'alert-' + randomUUID().slice(0, 12), t = clock();
       let receipt = null, deliverable = null;

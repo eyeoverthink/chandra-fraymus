@@ -53,7 +53,9 @@ const WS_MAP = {
     // round-8: an alert nobody acknowledged in time is escalated (second tier)
     : p?.type === 'staff_alert_escalated' && p.alert
       ? `CRITICAL: a possible medical emergency from ${p.alert.agentId || 'an agent'} has waited ${Math.max(1, Math.round((Date.now() - Number(p.alert.createdAt)) / 60_000))} min without acknowledgement${p.alert.count > 1 ? ` (${p.alert.count} messages)` : ''}. Open Fleet now.`
-      : null },
+      : p?.type === 'staff_alert_updated' && p.alert
+        ? `URGENT: another possible medical emergency on an open alert (${String(p.alert.rule || '').replace(/^emergency\./, '')}, ${p.alert.count} messages). Open Fleet and acknowledge it.`
+        : null },
 };
 
 export default function ToastProvider({ children, wsEvent }) {

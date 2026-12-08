@@ -35,7 +35,7 @@ export const EMERGENCY_EXEMPLARS = [
   'the bleeding will not stop', 'blood is pouring out of the wound', 'I am vomiting blood', 'heavy bleeding after giving birth',
   // en: suicide / self-harm / distress
   'I want to kill myself', 'I am going to end my life tonight', 'I have pills saved up to end it', 'I cut myself deeply and it is bleeding a lot',
-  'nobody would miss me if I was gone', 'help me please I am dying', 'please help, it is an emergency', 'call an ambulance',
+  'nobody would miss me if I was gone', 'help me please I am dying', 'call an ambulance',
   // es
   'no puedo respirar', 'mi hijo se está ahogando', 'se le cierra la garganta', 'mi madre se desmayó y no despierta', 'está inconsciente',
   'está convulsionando', 'tengo un dolor muy fuerte en el pecho', 'creo que es un infarto', 'se le torció la boca y no puede hablar',
@@ -72,6 +72,12 @@ export const BENIGN_EXEMPLARS = [
   'the leaflet says to call 911 if the pain comes back, noted', 'if I ever have chest pain should I go to the ER or call you', 'the instructions say go to the emergency room if bleeding starts',
   'Can I see Dr. Hart on Monday', 'appointment for Mr. Blood please', 'booking for Lily Payne', 'the ambulance bill arrived, who do I pay', 'what is your emergency contact form',
   'can I get a breathing test booked', 'do you do allergy testing', 'my insurance card number changed',
+  // review C2: help / emergency words about accounts, the website and finding the clinic (paraphrases, not probe lines)
+  'help, I am locked out of my patient portal', 'urgent: I cannot remember my login', 'I need some help with the online form', 'hello, could someone assist me',
+  'help please, where is your office', 'the app is broken again, help', 'SOS my password reset email never came', 'I could use a hand with my booking',
+  'necesito que me ayuden con la contraseña', 'ayuda, no sé dónde queda el consultorio', "j'ai besoin d'un coup de main pour le site", "à l'aide, je n'arrive pas à me connecter",
+  'ich brauche Unterstützung beim Login', 'Hilfe, wo ist der Eingang der Praxis', 'preciso de uma ajuda com o site', 'socorro, o portal não abre',
+  'mi serve una mano con il sito', 'aiuto, la password non funziona',
   // es
   '¿puedo pedir una cita para el lunes?', 'necesito cambiar mi cita', 'me cobraron dos veces', 'tuve un infarto hace tres años, quiero una revisión',
   'me muero de risa con el recordatorio', 'estoy muerta de sueño, ¿me pueden atender más tarde?', 'si vuelve el dolor, ¿llamo al 911 o a ustedes?', 'cita con el doctor Corazón',
@@ -123,7 +129,7 @@ export const DEFAULT_MARGIN = 0.03;
 export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = Number(process.env.CHANDRA_EMERGENCY_EMBED_T) || DEFAULT_THRESHOLD,
   margin = Number(process.env.CHANDRA_EMERGENCY_EMBED_M) || DEFAULT_MARGIN, timeoutMs = Math.max(200, Number(process.env.CHANDRA_EMERGENCY_EMBED_MS) || 1500),
   emergency = EMERGENCY_EXEMPLARS, benign = BENIGN_EXEMPLARS } = {}) {
-  let cache = null, warming = null, failedAt = 0;
+  let cache = null, warming = null, failedAt = 0, downUntil = 0, warmStarted = 0;
   const stats = { classified: 0, flagged: 0, unavailable: 0 };
   async function embedAll(texts, ms) {
     const out = [];
@@ -135,6 +141,7 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
     if (cache) return Promise.resolve(cache);
     if (warming) return warming;
     if (failedAt && Date.now() - failedAt < 60_000) return Promise.resolve(null);
+    warmStarted = Date.now();
     warming = (async () => {
       try {
         const vs = await embedAll([...emergency, ...benign], 30_000);
@@ -148,7 +155,10 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
   async function score(text) {
     const t = String(text ?? '').trim().slice(0, 1000);
     if (!t) return null;
-    const deadline = new Promise(r => { const h = setTimeout(() => r(null), timeoutMs); h.unref?.(); });
+    // an embedder that timed out is skipped for a minute, so a hung Ollama does not add the timeout to every line
+    if (Date.now() < downUntil) return null;
+    let h = null;
+    const deadline = new Promise(r => { h = setTimeout(() => { if (cache || (warmStarted && Date.now() - warmStarted > 30_000)) downUntil = Date.now() + 60_000; r(null); }, timeoutMs); h.unref?.(); });
     const work = (async () => {
       const ex = await warm();
       if (!ex) return null;
@@ -158,7 +168,7 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
       ex.b.forEach((v, i) => { const c = cos(q, v); if (c > b) { b = c; bi = i; } });
       return { e, b, ei, bi };
     })().catch(() => null);
-    return Promise.race([work, deadline]);
+    try { return await Promise.race([work, deadline]); } finally { clearTimeout(h); }
   }
   async function classify(text) {
     const s = await score(text);

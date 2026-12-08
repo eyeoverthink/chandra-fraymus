@@ -78,6 +78,8 @@ export function getStaffAlerts() {
     // round-8: one open alert per thread (with a count), and a second-tier `staff_alert_escalated` broadcast for an alert
     // nobody acknowledged in time (staff-alerts.js); the escalation timer runs unless loops are off (tests, tools)
     staffAlerts = createStaffAlerts({ db, notify: alert => { try { rawBroadcast('fleet', { type: 'staff_alert', alert }); } catch (_) {} },
+      // review I6: a new emergency folded into an open alert still reaches staff (toast), with the alert's new rule and count
+      onUpdate: alert => { try { rawBroadcast('fleet', { type: 'staff_alert_updated', alert }); } catch (_) {} },
       onEscalate: alert => {
         try { rawBroadcast('fleet', { type: 'staff_alert_escalated', alert, priority: 'critical' }); } catch (_) {}
         try { ledger.record('fleet.staff_alert_escalated', { alertId: alert.id, level: alert.escalationLevel, kind: alert.kind, count: alert.count }, 'fleet'); } catch (_) {}
@@ -1612,10 +1614,21 @@ export function approvalTtlMs(tool, runId = null, env = process.env) {
   try {
     const run = runId ? db.prepare('SELECT model FROM runs WHERE id = ?').get(runId) : null;
     agent = run ? getManifest(String(run.model || '').split(':')[0]) : null;
-    if (agent && agent.approval_ttl_hours != null) manifestH = ttlHours(agent.approval_ttl_hours, null);
   } catch (_) {}
+  // round-8 review I7: a manifest's expiry settings count only from a shipped agents/*.md, an owner-saved override, or a
+  // daemon override (whose safety fields are rebased from the shipped default) — never from the forge or an
+  // unattributed file. Hours are capped at 720 (30 days); a value above the default is written to the ledger.
+  const trusted = agent && (agent.source !== 'override' || agent.writtenBy === 'owner' || agent.writtenBy === 'daemon');
+  if (trusted && agent.approval_ttl_hours != null) {
+    manifestH = ttlHours(agent.approval_ttl_hours, null);
+    if (manifestH != null) {
+      manifestH = Math.min(720, manifestH);
+      const def = kind === 'send' ? 24 : 72;
+      if (manifestH > def) { const key = `hours|${agent.id}|${manifestH}`; if (!optedOut.has(key)) { optedOut.add(key); try { ledger.record('fleet.approval_ttl_long', { agent: agent.id, hours: manifestH, kind }, 'fleet'); } catch (_) {} } }
+    }
+  }
   const list = v => (Array.isArray(v) ? v : String(v || '').split(',')).map(x => String(x).trim()).filter(Boolean);
-  const optout = [...list(env.CHANDRA_APPROVAL_TTL_OPTOUT), ...list(agent?.approval_ttl_optout)];
+  const optout = [...list(env.CHANDRA_APPROVAL_TTL_OPTOUT), ...(trusted ? list(agent?.approval_ttl_optout) : [])];
   if (optout.includes(name)) {
     const key = `${name}|${agent?.id || ''}`;
     if (!optedOut.has(key)) { optedOut.add(key); try { ledger.record('fleet.approval_ttl_optout', { tool: name, agent: agent?.id || null, runId, source: list(agent?.approval_ttl_optout).includes(name) ? 'manifest' : 'env' }, 'fleet'); } catch (_) {} }

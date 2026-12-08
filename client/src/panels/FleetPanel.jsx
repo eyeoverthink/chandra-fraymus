@@ -105,7 +105,7 @@ export default function FleetPanel({ wsEvent }) {
   }, []);
   useEffect(() => { loadAlerts(); const t = setInterval(loadAlerts, 30_000); return () => clearInterval(t); }, [loadAlerts]);
   useEffect(() => {
-    if (wsEvent?.type === 'fleet' && ['staff_alert', 'staff_alert_escalated', 'emergency_referral'].includes(wsEvent.payload?.type)) loadAlerts();
+    if (wsEvent?.type === 'fleet' && ['staff_alert', 'staff_alert_escalated', 'staff_alert_updated', 'emergency_referral'].includes(wsEvent.payload?.type)) loadAlerts();
   }, [wsEvent, loadAlerts]);
   const ackAlert = async (id) => {
     try {
