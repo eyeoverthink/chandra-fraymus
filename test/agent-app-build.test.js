@@ -244,7 +244,7 @@ test('app builder: a two-milestone plan writes files under one approval, commits
     if (/You plan software builds/.test(system)) return reply(`Here is the plan:\n\`\`\`json\n${JSON.stringify(plan)}\n\`\`\``);
     const n = toolsUsed(body);              // earlier milestones reach this one only as user/assistant history, never as tool items
     if (/THIS MILESTONE \(1 of 2/.test(goal)) {
-      if (n === 0) return reply('', [call('workspace.write', { path: 'quanta/package.json', content: '{"name":"quanta-lite","type":"module","scripts":{"test":"node --test"}}\n', createOnly: true, createParents: true }),
+      if (n === 0) return reply('', [call('workspace.write', { path: 'quanta/package.json', content: '{"name":"quanta-lite","type":"module","scripts":{"test":"node --test"}}\n', overwrite: true, createParents: true }),
         call('workspace.write', { path: 'quanta/src/server.js', content: 'export const port = 3000;\n', createOnly: true, createParents: true })]);
       return reply('Wrote package.json and src/server.js.');
     }
@@ -256,15 +256,18 @@ test('app builder: a two-milestone plan writes files under one approval, commits
   });
   const f = await service(t, pool);
   const npmCalls = [];
-  const builder = createAppBuilder({ db: f.db, agent: f.agent, pollMs: 10, starter: false, npm: async (kind, cwd) => { npmCalls.push({ kind, cwd }); return { ok: true, exitCode: 0, stdout: '# pass 1', stderr: '' }; } });
+  // Mock checkSyntax: under parallel load a real node --check can sit on the 30s timeout and flake this test.
+  // starter:false keeps the seed-only path under test (master also ships writeStarterProject when starter is on).
+  const builder = createAppBuilder({ db: f.db, agent: f.agent, pollMs: 10, starter: false, checkSyntax: async () => ({ ok: true }), npm: async (kind, cwd) => { npmCalls.push({ kind, cwd }); return { ok: true, exitCode: 0, stdout: '# pass 1', stderr: '' }; } });
   f.onCleanup(() => builder.close());
   const build = await builder.create({ spec: 'A tiny shipment server for Quanta Logistics with one test.', project: 'quanta' });
   assert.equal(build.status, 'awaiting_approval'); assert.equal(build.plan.milestones.length, 2);
   assert.match(build.approval.lines[0], /Milestone 1 \(scaffold\): Scaffold the server\. May create, change, delete or rename without asking again: quanta\/package\.json, quanta\/src\//);
   assert.ok(build.approval.lines.some(line => /"node --test"\) in quanta\/ on this computer under Node's permission model/.test(line)));
+  assert.ok(build.approval.lines.some(line => /seed it with "type":"module"/.test(line)));
   await assert.rejects(fs.access(path.join(f.workspace, 'quanta')));                        // planning writes nothing
   builder.approve(build.id, { approved: true });
-  const finished = await until(() => { const b = builder.get(build.id); return ['completed', 'completed_tests_failing', 'failed', 'cancelled'].includes(b.status) && b; }, 20000)
+  const finished = await until(() => { const b = builder.get(build.id); return ['completed', 'completed_tests_failing', 'failed', 'cancelled', 'completed_with_failures'].includes(b.status) && b; }, 60000)
     .catch(error => { const b = builder.get(build.id); const runs = b.result.milestones?.map(m => f.agent.events(m.runId).slice(-4)); throw new Error(`${error.message}: ${JSON.stringify({ status: b.status, error: b.error, result: b.result, runs, live: f.agent.list().map(r => [r.status, r.error, r.approval?.name, r.approval?.arguments?.path]) }).slice(0, 3000)}`); });
   assert.equal(finished.status, 'completed', JSON.stringify(finished.result));
   assert.deepEqual(finished.result.milestones.map(m => [m.status, m.commit.committed]), [['completed', true], ['completed', true]]);
@@ -272,7 +275,8 @@ test('app builder: a two-milestone plan writes files under one approval, commits
   assert.deepEqual(finished.result.milestones[1].commit.files, ['test/server.test.js']);
   const cwd = path.join(f.workspace, 'quanta');
   const log = execFileSync('git', ['log', '--format=%s'], { cwd, encoding: 'utf8' }).trim().split(/\r?\n/);
-  assert.deepEqual(log, ['Milestone 2: Tests', 'Milestone 1: Scaffold the server']);
+  assert.deepEqual(log, ['Milestone 2: Tests', 'Milestone 1: Scaffold the server', 'Seed ESM package.json and folders']);
+  assert.equal(finished.result.scaffold?.wrotePackage, true);
   assert.deepEqual(npmCalls, [{ kind: 'test', cwd }]);
   assert.equal(finished.result.tests.ok, true); assert.equal(finished.result.tests.host, true); assert.equal(finished.result.tests.sandboxed, false);
   // nothing in either milestone asked a person: every write was covered by the milestone's pre-approved plan

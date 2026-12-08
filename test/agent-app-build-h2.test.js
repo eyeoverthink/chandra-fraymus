@@ -127,7 +127,7 @@ test('verifyMilestone fails a milestone whose declared file was never written, w
   await fs.writeFile(path.join(cwd, 'src/app.js'), 'export const a = 1;\n');
   const before = await snapshotProject(cwd);
   await fs.writeFile(path.join(cwd, 'src/users.js'), 'export const users = [];\n');
-  await fs.writeFile(path.join(cwd, 'src/broken.js'), 'export const = ;\n');
+  await fs.writeFile(path.join(cwd, 'src/broken.js'), 'const broken = ;\n');
   const after = await snapshotProject(cwd);
   const milestone = { paths: ['src/app.js', 'src/users.js', 'src/broken.js', 'src/audit.js'] };
   const events = [
@@ -165,7 +165,7 @@ async function runBuild(t, pool, { npm, fixRounds } = {}) {
   const finished = await until(() => { const b = builder.get(build.id); return !['awaiting_approval', 'running', 'planning', 'waiting_for_run_approval'].includes(b.status) && b; }, 30000);
   return { ...f, build, finished, npmCalls };
 }
-const pkg = call('workspace.write', { path: 'h2/package.json', content: '{"type":"module","scripts":{"test":"node --test"}}\n', createOnly: true, createParents: true });
+const pkg = call('workspace.write', { path: 'h2/package.json', content: '{"type":"module","scripts":{"test":"node --test"}}\n', overwrite: true, createParents: true });
 
 test('a milestone that writes nothing it declared is failed, retried once with the problems in its prompt, and passes on the retry', { skip: !gitAvailable && 'git is not installed' }, async t => {
   const pool = builderPool((body, goal, n) => {
@@ -253,7 +253,8 @@ test('write results report JS that does not parse; a missing parent folder says 
   const { builtinTools } = await import('../server/agent/tools.js');
   const db = new DatabaseSync(':memory:');
   const write = builtinTools({ db, policy }).find(tool => tool.name === 'workspace.write');
-  const bad = await write.execute({ args: { path: 'bad.js', content: 'export const = 1;\n', createOnly: true } });
+  // Use a SyntaxError that Node's --check rejects on both Node 22 and 25 (bare `export const =` is accepted by some 22 --check paths).
+  const bad = await write.execute({ args: { path: 'bad.js', content: 'const broken = ;\n', createOnly: true } });
   assert.equal(bad.syntax.ok, false); assert.match(bad.syntax.error, /SyntaxError/); assert.match(bad.syntax.next, /does not parse/);
   const good = await write.execute({ args: { path: 'good.mjs', content: 'export const a = 1;\n', createOnly: true } });
   assert.deepEqual(good.syntax, { ok: true });
