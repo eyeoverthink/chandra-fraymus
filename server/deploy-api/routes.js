@@ -52,10 +52,17 @@ export function installDeployRoutes(app, { broadcast, memoryBridge }) {
     try {
       const nodes = safeParse(wf.nodes, []);
       const edges = safeParse(wf.edges, []);
+      const owner = String(req.apiPrincipal?.userId || 'local');
+      const { checkAgencyFrameWorkflowAccess, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
+      const frameGate = checkAgencyFrameWorkflowAccess(owner, nodes);
+      if (!frameGate.allowed) {
+        return res.status(403).json({ error: agencyFrameRefusalMessage(frameGate) });
+      }
       result = await runPipeline(nodes, edges, {
         prompt: req.body?.prompt,
         image: req.body?.image ? Buffer.from(req.body.image, 'base64') : undefined,
         memoryBridge,
+        agencyFrameOwner: owner,
       });
     } catch (e) {
       error = e.message;
