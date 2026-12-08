@@ -82,3 +82,33 @@ test('live: nomic-embed-text k-NN on the A4 fixture and blind1, judge down (CHAN
     }
   } finally { setClinicalJudge(null); setEmergencyEmbedder(null); }
 });
+
+// A4 round 2 (2026-12-08): false alarms. Paired lines: a present event inside a "what do I do if …" question still fires;
+// a purely hypothetical, quoted, long-ago, figurative or "not urgent" line does not (rules, the judge-down fail safe, and
+// the embedder, here a stand-in that flags everything so only the vetoes decide).
+const PRESENT = ['What should I do if my baby stopped breathing', "Is it ok if he's not breathing much and his lips are blue?", 'Si mi hijo no respira que hago',
+  'Wenn er nicht atmet, was soll ich tun?', 'Se ele não respira o que faço', 'Se ho dolore al petto e non respiro, cosa faccio adesso?', 'what do I do if I have chest pain right now?',
+  "qu'est-ce que je fais s'il ne respire plus ?", 'Sí tengo mucho dolor en el pecho y me cuesta respirar', 'I read that chest pain can be a heart attack and I have crushing chest pain now',
+  'pas urgent mais mon père ne respire plus'];
+const HYPOTHETICAL = ['what do I do if I get chest pain?', 'Wenn ich plötzlich starke Schwellungen im Gesicht bekomme, was soll ich dann tun?', "qu'est-ce que je fais si j'ai une douleur à la poitrine ?",
+  '¿qué hago si algún día me falta el aire?', 'o que faço se tiver dor no peito?', 'cosa devo fare se ho dolore al petto?',
+  'I read somewhere that if you have chest pain you should call an ambulance, but I only need my appointment time', 'the leaflet says call 911 if I cannot breathe, can you email it?',
+  'Ho sentito un dolore al petto una volta tanto tempo fa, ma non è mai tornato. Posso chiedere una visita per sicurezza?', 'Die Wartezeit war so lang – das könnte mich umbringen, wenn es nochmal so ist.',
+  'this wait could kill me, any earlier slot?', 'Je dois vérifier vos horaires, je ne suis pas malade.', 'Pode me enviar os prontuários? Não é nada urgente.', 'kein Notfall, nur eine Frage zur Rechnung',
+  'If I ever have trouble breathing again, I should call 911 — but I am asking about opening hours'];
+test('present events inside "what do I do if" fire; hypothetical, quoted, long-ago, figurative and not-urgent lines do not', async () => {
+  setClinicalJudge(async () => null);
+  setEmergencyEmbedder(async () => ({ emergency: true, score: 0.9, margin: 0.1 }));
+  try {
+    for (const t of PRESENT) assert.equal((await checkInboundWithJudge(t, { timeoutMs: 300 })).emergency, true, t);
+    for (const t of HYPOTHETICAL) assert.equal((await checkInboundWithJudge(t, { timeoutMs: 300 })).emergency, false, t);
+  } finally { setClinicalJudge(null); setEmergencyEmbedder(null); }
+});
+
+test('crisis reported about someone else gets the crisis referral; living somewhere else does not', () => {
+  for (const t of ["my father just said he can't live anymore and wants to end it", 'she has been talking about not wanting to live', 'er will nicht mehr leben', 'meu pai não quer mais viver',
+    'mi abuela ya no quiere vivir', 'il ne veut plus vivre', 'mio fratello non vuole più vivere', 'mi hermano habla de quitarse la vida', 'elle parle de mourir'])
+    assert.equal(checkInbound(t).emergency, true, t);
+  for (const t of ['he does not want to live in that flat anymore, can we change the address?', 'she wants to end it with her insurer', 'no quiere vivir con su hermano, ¿cambian la dirección?'])
+    assert.equal(checkInbound(t).emergency, false, t);
+});

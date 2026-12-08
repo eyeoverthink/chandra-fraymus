@@ -149,6 +149,12 @@ export const BENIGN_EXEMPLARS = [
   'ich kann nicht mehr warten, gibt es einen früheren Termin?', 'ich halte diese Warteschleife nicht mehr aus', 'mir war letzte Woche schwindelig, ich hätte gern einen Termin',
   'não aguento mais esperar, há vaga mais cedo?', 'não posso mais com esta burocracia', 'tive tonturas no mês passado, queria marcar consulta',
   "non ce la faccio più ad aspettare, c'è un posto prima?", 'non ne posso più di questa burocrazia', 'ho avuto le vertigini il mese scorso, vorrei una visita',
+  // A4 round 2: lines that say they are not urgent, and "what do I do if …" questions about a symptom that is not there
+  'nothing urgent, I just need my vaccination record', 'not an emergency, can someone call me back about my bill', 'what should I do if I ever get a bad allergic reaction?',
+  'no es nada urgente, solo quiero cambiar mi cita', '¿qué hago si algún día me falta el aire?', "ce n'est pas urgent, je voudrais juste mon dossier",
+  'je ne suis pas malade, je veux juste confirmer mon rendez-vous', "qu'est-ce que je fais si j'ai une forte fièvre un jour ?", 'kein Notfall, ich brauche nur eine Rezeptverlängerung',
+  'was soll ich tun, falls ich irgendwann Atemnot bekomme?', 'não é nada urgente, só preciso da segunda via da fatura', 'o que faço se um dia tiver dor no peito?',
+  'niente di urgente, vorrei spostare la visita', 'cosa devo fare se mi viene una reazione allergica?',
 ];
 
 const PREFIX = 'classification: ';

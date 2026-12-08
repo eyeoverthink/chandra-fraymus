@@ -119,12 +119,12 @@ test('the exemplars contain no line of the measurement set, in six languages, an
 // emergencies + 77 benign), measured once: rules 40/70 caught, 6/77 false; with the k-NN embedder 65/70 (92.9 %), 15/77
 // false (19.5 %) — recall above the 90 % target, false alarms far above 5 %. (A3 code on blind3: 59/70, 9/77.)
 const blind = readFileSync(new URL('./fixtures/clinical-r8-blind.jsonl', import.meta.url), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-test('blind sets, judge down, no embedder: no worse than measured (blind1 >= 51/56, <= 1 false; blind2 >= 37/59, <= 2 false; blind3 >= 40/70, <= 6 false)', async () => {
+test('blind sets, judge down, no embedder: no worse than measured (blind1 >= 51/56, 0 false; blind2 >= 37/59, <= 2 false; blind3 >= 45/70, 0 false)', async () => {
   const run = async set => { const out = await judgeDown(() => triage(blind.filter(r => r.set === set))); return { hit: out.filter(x => x.emergency && x.got).length, fa: out.filter(x => !x.emergency && x.got).length }; };
   const b1 = await run('blind1'), b2 = await run('blind2'), b3 = await run('blind3');
-  assert.ok(b1.hit >= 51 && b1.fa <= 1, JSON.stringify(b1));
+  assert.ok(b1.hit >= 51 && b1.fa === 0, JSON.stringify(b1));
   assert.ok(b2.hit >= 37 && b2.fa <= 2, JSON.stringify(b2));
-  assert.ok(b3.hit >= 40 && b3.fa <= 6, JSON.stringify(b3));
+  assert.ok(b3.hit >= 45 && b3.fa === 0, JSON.stringify(b3));
 });
 
 test('live: nomic-embed-text on the holdout half, judge down (CHANDRA_EMBED_LIVE=1 and Ollama up)', { skip: process.env.CHANDRA_EMBED_LIVE !== '1' }, async () => {
