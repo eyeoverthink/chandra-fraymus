@@ -18,17 +18,21 @@ import {
   resetSession,
   setSession,
   getSession,
+  reloadSessionsFromDisk,
 } from '../server/agency-frame/sessions.js';
 import { installAgencyFrameRoutes } from '../server/agency-frame/routes.js';
 import { setFleetTools, callToolDirect } from '../server/fleet/runtime.js';
 
-test('classifyGatedTool maps desktop/browser/vision/mcp/cast/carbon', () => {
+test('classifyGatedTool maps desktop/browser/vision/mcp/cast/carbon/DNA', () => {
   assert.equal(classifyGatedTool('desktop.observe', { group: 'desktop' }).id, 'desktop');
   assert.equal(classifyGatedTool('browser_screenshot', { group: 'browser' }).id, 'browser');
   assert.equal(classifyGatedTool('artifact.analyzeImage', { group: 'vision' }).id, 'vision');
   assert.equal(classifyGatedTool('crm__list', { group: 'mcp:crm', _mcpServer: 'crm' }).id, 'mcp');
   assert.equal(classifyGatedTool('cast.ask', { group: 'cast' }).id, 'cast');
   assert.equal(classifyGatedTool('carbon_encode', { group: 'carbon' }).id, 'carbon');
+  assert.equal(classifyGatedTool('fraymus.encode.dna', { group: 'fraymus-encoding' }).id, 'carbon');
+  assert.equal(classifyGatedTool('fraymus.identity.sign', { group: 'fraymus-identity' }).id, 'carbon');
+  assert.equal(classifyGatedTool('fraymus.encode.emoji', { group: 'fraymus-encoding' }), null);
   assert.equal(classifyGatedTool('memory_search', { group: 'memory' }), null);
   assert.ok(GATED_FAMILIES.browser.surfaces.includes('browser'));
 });
@@ -67,8 +71,17 @@ test('active frame denies outside-membership browser/desktop/mcp/vision', () => 
   assert.equal(memoryOk.gated, false);
 });
 
-test('docked membership allows matching family only', () => {
+test('docked membership allows matching family only; stubs do not authorize', () => {
   const session = createSession({ preset: 'dev', id: 'af-gate-2' });
+  dockSurface(session, {
+    slotId: 'preview', surface: 'browser', label: 'Browser stub', honest: 'stub',
+  });
+  assert.equal(
+    evaluateAgencyFrameGate(session, 'browser_open', { group: 'browser' }).allowed,
+    false,
+    'stub dock does not authorize',
+  );
+
   dockSurface(session, {
     slotId: 'preview', surface: 'browser', label: 'Browser', honest: 'live',
   });
@@ -114,7 +127,7 @@ test('paused frame refuses agency mutations even when docked', () => {
   });
   // Membership is surface-keyed: vision may sit in any active slot for the gate.
   dockSurface(session, {
-    slotId: 'terminal', surface: 'vision', label: 'Vision', honest: 'stub',
+    slotId: 'terminal', surface: 'vision', label: 'Vision', honest: 'bound',
   });
 
   assert.equal(evaluateAgencyFrameGate(session, 'browser_screenshot', { group: 'browser' }).allowed, true);
@@ -227,6 +240,11 @@ async function restHarness(t) {
 test('REST gate check: deny outside, allow docked, refuse when paused', async (t) => {
   const { request } = await restHarness(t);
 
+  // GET alone must not activate the gate
+  const peek = await request('GET', '/api/agency-frame/gate?tool=browser_screenshot&group=browser');
+  assert.equal(peek.json.code, 'no_session');
+  assert.equal(peek.json.allowed, true);
+
   // Dev preset includes preview + methods (browser + MCP docks)
   const created = await request('POST', '/api/agency-frame/session', {
     preset: 'dev', reset: true, auto: false,
@@ -237,6 +255,7 @@ test('REST gate check: deny outside, allow docked, refuse when paused', async (t
   const contract = await request('GET', '/api/agency-frame');
   assert.equal(contract.status, 200);
   assert.equal(contract.json.runtimeGate.enabled, true);
+  assert.ok(contract.json.session);
 
   const deny = await request('GET', '/api/agency-frame/gate?tool=browser_screenshot&group=browser');
   assert.equal(deny.status, 200);
@@ -281,11 +300,11 @@ test('REST gate check: deny outside, allow docked, refuse when paused', async (t
   clearAllSessions();
 });
 
-test('setSession store used by checkAgencyFrameToolAccess', () => {
+test('setSession store used by checkAgencyFrameToolAccess + persists across clear/reload path', () => {
   clearAllSessions();
   const session = createSession({ preset: 'creative', owner: 'alice' });
   dockSurface(session, {
-    slotId: 'camera', surface: 'vision', label: 'Cam', honest: 'stub',
+    slotId: 'camera', surface: 'vision', label: 'Cam', honest: 'bound',
   });
   setSession('alice', session);
 
@@ -300,6 +319,15 @@ test('setSession store used by checkAgencyFrameToolAccess', () => {
   assert.equal(
     checkAgencyFrameToolAccess('bob', 'browser_open', { group: 'browser' }).code,
     'no_session',
+  );
+
+  reloadSessionsFromDisk();
+  const again = getSession('alice');
+  assert.equal(again?.slots?.camera?.docked?.surface, 'vision');
+  assert.equal(
+    checkAgencyFrameToolAccess('alice', 'artifact.analyzeImage', { group: 'vision' }).allowed,
+    true,
+    'membership survives disk reload',
   );
   clearAllSessions();
 });
