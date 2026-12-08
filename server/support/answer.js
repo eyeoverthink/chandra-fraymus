@@ -85,9 +85,18 @@ export function questionCoverage(question, passages) {
 export async function answerQuestion({ question, kb, chat, lang = 'en', kbLang = 'en', limit = 4 }) {
   const q = String(question || '').trim();
   const tr = lang !== kbLang ? await translateQuery(q, lang, kbLang, { chat }) : { text: q, translated: false };
-  const passages = kb.search(tr.text, { limit }).map((p, i) => ({ ...p, label: `K${i + 1}` }));
-  const base = { query: tr.text, translated: tr.translated, lang, passages: passages.map(({ label, docId, title, score, coverage }) => ({ label, docId, title, score, coverage })) };
-  if (!passages.length) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: [], unsupportedNumbers: [], why: 'no passage in the knowledge base matches', ...base };
+  let found = kb.search(tr.text, { limit }), rewrittenQuery = null;
+  // the customer's own words often share none with the help centre's ("Amex", "on the truck"): 17 of 20 missed
+  // held-out questions ended here (2026-12-08). One rewrite into the help centre's wording, then one more search; the
+  // answer is still checked against the original question (quote check, numbers, relevance judge).
+  if (!found.length) {
+    try { rewrittenQuery = readRewrite(await chat(rewriteMessages(tr.text), { temperature: 0, label: 'support:rewrite', priority: 'interactive' })) || null; }
+    catch (e) { rewrittenQuery = null; }
+    if (rewrittenQuery) found = kb.search(rewrittenQuery, { limit });
+  }
+  const passages = found.map((p, i) => ({ ...p, label: `K${i + 1}` }));
+  const base = { query: tr.text, ...(rewrittenQuery ? { rewrittenQuery } : {}), translated: tr.translated, lang, passages: passages.map(({ label, docId, title, score, coverage }) => ({ label, docId, title, score, coverage })) };
+  if (!passages.length) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: [], unsupportedNumbers: [], why: rewrittenQuery ? 'no passage in the knowledge base matches (also after a rewrite)' : 'no passage in the knowledge base matches', ...base };
   let raw = '';
   try { raw = await chat(answerMessages({ question: q, passages, lang }), { temperature: 0.1, label: 'support:answer', priority: 'interactive' }); }
   catch (e) { return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: [], unsupportedNumbers: [], why: `model error: ${e.message}`, ...base }; }
@@ -109,6 +118,21 @@ export async function answerQuestion({ question, kb, chat, lang = 'en', kbLang =
   }
   const sources = c.citations.map(x => `${say('source', lang)}: ${x.title} — “${x.quote}”`).join('\n');
   return { status: 'answered', reply: `${c.answer}\n\n${sources}`, answer: c.answer, citations: c.citations, dropped: c.dropped, unsupportedNumbers: [], relevance: cov.ok ? 'words' : 'judged', ...base };
+}
+
+/** The query-rewrite prompt: the customer's question in the plain words a help-centre article would use. */
+export function rewriteMessages(question) {
+  return [
+    { role: 'system', content: '[task:rewrite-query] Rewrite a customer\'s question as a short search query in the plain, formal words a store\'s help-centre article would use (for example "Amex" becomes "American Express", "on the truck" becomes "shipped"). Expand slang and abbreviations; keep every specific thing the customer asked about (a country, brand, product, amount). Reply with the query only, 3 to 12 words, no quotes.' },
+    { role: 'user', content: String(question).slice(0, 1000) },
+  ];
+}
+
+/** One plain query line from the model's reply; '' when it gave none. */
+export function readRewrite(raw) {
+  const line = String(raw || '').split('\n').map(s => s.trim()).find(Boolean) || '';
+  const q = line.replace(/^["'“”]+|["'“”]+$/g, '').trim().slice(0, 200);
+  return /^unknown\b/i.test(q) ? '' : q;
 }
 
 /** The relevance judge's prompt: one narrow question about the quotes already verified against the passages. */
