@@ -64,14 +64,20 @@ function baseAgent({ actions, context, chat, answer }) {
       return done(a.status === 'answered' ? 'answered' : 'escalated', a.reply, { citations: a.citations, answer: a });
     }
     if (!orderId) return { reply: sorry + say('askOrder', lang), outcome: 'ask', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, pending: { intent, amount } } };
-    const order = actions.lookup(orderId);
-    // an order that is not this customer's is treated as unknown: never act on, or describe, someone else's order
-    if (!order || (order.customerId && customerId && order.customerId !== customerId)) return done('refused', say('notFound', lang, { order: orderId }));
+    // `customerId` is the session's verified customer (a signed-in chat), never read from the message. With none, an
+    // order is neither described nor changed: the customer is asked to verify first (round-6 audit 2026-12-08: an
+    // anonymous chat refunded and read another customer's order). Nothing about the order is said, not even whether
+    // it exists.
+    if (!customerId) return { reply: sorry + say('verify', lang), outcome: 'verify', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, pending: { intent, orderId, amount } } };
+    const found = actions.lookupFor(orderId, customerId);
+    // an order that is not this customer's (or has no owner on record) is treated as unknown
+    if (!found.order) return done('refused', say('notFound', lang, { order: orderId }));
+    const order = found.order;
     if (intent === 'status') return done('status', say('status', lang, { order: orderId, status: order.status }), { orderId });
     const act = intent === 'cancel' ? 'cancel' : 'refund';
     const key = `${tid}:${act}:${orderId}:${amount ?? 'all'}`;
-    let r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key });
-    if (r.unknown) r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key });   // one retry, same key: reconciles
+    let r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId });
+    if (r.unknown) r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId });   // one retry, same key: reconciles
     if (r.executed) return act === 'refund' ? done('refunded', say('refunded', lang, { amount: Number(r.amount).toFixed(2), order: orderId }), { orderId, action: r }) : done('cancelled', say('cancelled', lang, { order: orderId }), { orderId, action: r });
     if (r.needsApproval) return done('escalated', say('needsApproval', lang, { order: orderId, why: r.reasons.join('; ') }), { orderId, action: r });
     return done('refused', say('refused', lang, { order: orderId, why: (r.reasons || [r.error || 'it could not be done']).join('; ') }), { orderId, action: r });

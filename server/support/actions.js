@@ -11,12 +11,24 @@
  *
  * Receipts are minted with Chandra's own key (fleet/receipts.js signingKey) and hold hashes and amounts, never the
  * customer's personal data. A live backend asks a person for every action unless SUPPORT_AUTO_REFUNDS=1.
+ *
+ * Who is asking (round-6 audit 2026-12-08: an anonymous chat refunded and read another customer's order, and the fleet
+ * refund tool had no customer at all). perform() takes `customerId`: the verified customer of the session (a signed-in
+ * chat, or the run's subject), never a value from the model or the message. With no verified customer and no person's
+ * approval, nothing order-specific runs (`needsVerification`); an order that is not the customer's is "no such order";
+ * an order with no owner on record goes to a person. A person's approval (approvedBy 'human') is the staff member
+ * verifying the caller, but still never acts on an order that belongs to a different verified customer.
+ *
+ * Cumulative caps: refunds that ran with no person are summed per order and per customer over 24 hours (policy.js
+ * autoRefundMaxPerOrder / autoRefundMaxPerCustomerPerDay); a split that would pass either asks a person.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { mintSvaEr1, canonical } from '@eyeoverthink/sva-gate/receipt';
 import { signingKey, verifyReceipt } from '../fleet/receipts.js';
 import { evaluateAction, DEFAULT_POLICY, remainingOf } from './policy.js';
 
+const NO_ORDER = 'there is no such order';
+const VERIFY_REASON = 'we need to confirm who you are before we can look at or change an order';
 const sha = v => createHash('sha256').update(typeof v === 'string' ? v : canonical(v ?? null)).digest('hex');
 const money = x => Math.round(Number(x) * 100) / 100;
 const clone = o => (o ? JSON.parse(JSON.stringify(o)) : null);
@@ -60,13 +72,24 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
   db.exec(`CREATE TABLE IF NOT EXISTS support_idempotency (key TEXT PRIMARY KEY, action TEXT NOT NULL, args_sha TEXT NOT NULL, status TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
   db.exec(`CREATE TABLE IF NOT EXISTS support_actions (id TEXT PRIMARY KEY, action TEXT NOT NULL, order_id TEXT, amount REAL, decision TEXT, approved_by TEXT, idempotency_key TEXT,
     backend TEXT, backend_ref TEXT, receipt TEXT, deliverable TEXT, created_at INTEGER NOT NULL)`);
+  // who the action was for (the store's own customer id), so the daily cap can be summed per customer
+  if (!db.prepare('PRAGMA table_info(support_actions)').all().some(c => c.name === 'customer_id')) db.exec('ALTER TABLE support_actions ADD COLUMN customer_id TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_support_actions_order ON support_actions(order_id, action)');
 
   const normArgs = (action, a = {}) => ({ orderId: String(a.orderId || '').trim().toUpperCase(), ...(action === 'refund' && a.amount != null && a.amount !== '' ? { amount: money(a.amount) } : {}) });
 
-  /** The policy decision for an action, from the backend's current view of the order. */
-  function check(action, args) {
+  /** What already ran with no person: refunds on this order, and to this customer in the last 24 hours. */
+  function history(orderId, customerId) {
+    const onOrder = db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM support_actions WHERE action = 'refund' AND order_id = ? AND approved_by IS NULL").get(orderId).s;
+    const today = customerId ? db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM support_actions WHERE action = 'refund' AND customer_id = ? AND approved_by IS NULL AND created_at > ?").get(String(customerId), clock() - 86_400_000).s : 0;
+    return { autoRefundedOnOrder: money(onOrder), autoRefundedToCustomerToday: money(today) };
+  }
+
+  /** The policy decision for an action, from the backend's current view of the order (and the cumulative caps). */
+  function check(action, args, { customerId = null } = {}) {
     const a = normArgs(action, args);
-    const ev = evaluateAction(action, a, { order: backend.getOrder(a.orderId), policy, now: clock() });
+    const order = backend.getOrder(a.orderId);
+    const ev = evaluateAction(action, a, { order, policy, now: clock(), history: action === 'refund' ? history(a.orderId, customerId || order?.customerId || null) : null });
     if (ev.decision === 'allow' && action !== 'lookup' && !autoAllowed(backend)) return { ...ev, decision: 'needs_approval', reasons: ['actions on the live store are approved by a person'] };
     return ev;
   }
@@ -75,7 +98,7 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
   const putKey = (k, action, argsSha, status, result = null) => db.prepare(`INSERT INTO support_idempotency (key, action, args_sha, status, result, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET status = excluded.status, result = excluded.result, updated_at = excluded.updated_at`).run(k, action, argsSha, status, result ? JSON.stringify(result) : null, clock(), clock());
 
-  function record(action, a, ev, { approvedBy, key, ref, reconciled = false }) {
+  function record(action, a, ev, { approvedBy, key, ref, reconciled = false, customerId = null }) {
     const id = 'sa-' + randomUUID().slice(0, 12), t = clock();
     const amount = action === 'refund' ? money(ref?.amount ?? ev.amount) : null;
     let receipt = null, deliverable = null;
@@ -91,20 +114,44 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
         ({ receipt, deliverable } = mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `support_${id}`, rSan, events, keypair: signingKey() }));
       } catch (e) { console.error('[support] receipt:', e.message); }
     }
-    db.prepare(`INSERT INTO support_actions (id, action, order_id, amount, decision, approved_by, idempotency_key, backend, backend_ref, receipt, deliverable, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, action, a.orderId, amount, ev.decision, approvedBy || null, key, backend.name, ref?.id || null, receipt ? JSON.stringify(receipt) : null, deliverable, t);
+    db.prepare(`INSERT INTO support_actions (id, action, order_id, amount, decision, approved_by, idempotency_key, backend, backend_ref, receipt, deliverable, created_at, customer_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, action, a.orderId, amount, ev.decision, approvedBy || null, key, backend.name, ref?.id || null, receipt ? JSON.stringify(receipt) : null, deliverable, t, customerId);
     return { executed: true, actionId: id, action, orderId: a.orderId, ...(amount != null ? { amount } : {}), decision: ev.decision, approvedBy: approvedBy || null, backend: backend.name, backendRef: ref?.id || null, signed: !!receipt, ...(reconciled ? { reconciled: true } : {}) };
   }
 
   /**
-   * Run an action under policy and idempotency. Never throws for policy or backend failures; returns
-   * { executed, decision, reasons?, needsApproval?, replayed?, reconciled?, unknown?, error?, actionId? }.
+   * May this caller touch this order? { ok, order } | { needsVerification } | { deny } | { ok, order, needsApproval }.
+   * `customerId` is the session's verified customer; `human` means a person approved the call.
    */
-  async function perform(action, args, { idempotencyKey = null, approvedBy = null } = {}) {
+  function ownership(orderId, customerId, human) {
+    const order = backend.getOrder(orderId);
+    const cid = customerId ? String(customerId) : null;
+    if (!cid && !human) return { needsVerification: true };
+    if (!order) return { deny: NO_ORDER };
+    if (cid && order.customerId && String(order.customerId) !== cid) return { deny: NO_ORDER };   // never confirm it exists
+    if (cid && !order.customerId && !human) return { ok: true, order, needsApproval: 'the order has no customer on record, so a person checks it' };
+    return { ok: true, order };
+  }
+
+  // one action at a time: the cumulative caps are read and the refund recorded with nothing in between
+  let chain = Promise.resolve();
+  const serial = fn => { const p = chain.then(fn, fn); chain = p.catch(() => {}); return p; };
+
+  /**
+   * Run an action under policy and idempotency. Never throws for policy or backend failures; returns
+   * { executed, decision, reasons?, needsApproval?, needsVerification?, replayed?, reconciled?, unknown?, error?, actionId? }.
+   * `customerId`: the verified customer of the session (never the model's or the message's word for it).
+   */
+  function perform(action, args, opts = {}) { return serial(() => performNow(action, args, opts)); }
+  async function performNow(action, args, { idempotencyKey = null, approvedBy = null, customerId = null } = {}) {
     if (!['refund', 'cancel'].includes(action)) return { executed: false, error: `unknown action ${action}` };
     const a = normArgs(action, args), argsSha = sha({ action, ...a });
     const key = String(idempotencyKey || `auto:${argsSha}`).slice(0, 200);
     const human = approvedBy === 'human' ? 'human' : null;
+    const own = ownership(a.orderId, customerId, human);
+    if (own.needsVerification) return { executed: false, needsVerification: true, decision: 'needs_verification', reasons: [VERIFY_REASON], action, orderId: a.orderId };
+    if (own.deny) return { executed: false, decision: 'deny', reasons: [own.deny], action, orderId: a.orderId };
+    const owner = customerId ? String(customerId) : (own.order?.customerId ? String(own.order.customerId) : null);
     const prior = getKey(key);
     if (prior) {
       if (prior.args_sha !== argsSha) return { executed: false, error: 'idempotency key reused with different arguments; nothing was done' };
@@ -115,20 +162,21 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
         const found = backend.findByKey?.(key);
         if (found) {
           const ev = { decision: 'reconciled', reasons: [], amount: found.amount };
-          const out = record(action, a, ev, { approvedBy: human, key, ref: found, reconciled: true });
+          const out = record(action, a, ev, { approvedBy: human, key, ref: found, reconciled: true, customerId: owner });
           putKey(key, action, argsSha, 'done', out);
           return out;
         }
       }
     }
-    const ev = check(action, a);
+    let ev = check(action, a, { customerId: owner });
+    if (own.needsApproval && ev.decision === 'allow') ev = { ...ev, decision: 'needs_approval', reasons: [own.needsApproval] };
     if (ev.decision === 'deny') { const out = { executed: false, decision: 'deny', reasons: ev.reasons, action, orderId: a.orderId }; putKey(key, action, argsSha, 'denied', out); return out; }
     if (ev.decision === 'needs_approval' && !human) return { executed: false, needsApproval: true, decision: 'needs_approval', reasons: ev.reasons, action, orderId: a.orderId, ...(ev.amount != null ? { amount: ev.amount } : {}) };
     putKey(key, action, argsSha, 'pending');
     let ref;
     try { ref = action === 'refund' ? await backend.refund(a.orderId, ev.amount, { idempotencyKey: key }) : await backend.cancel(a.orderId, { idempotencyKey: key }); }
     catch (e) { putKey(key, action, argsSha, 'unknown'); return { executed: false, unknown: true, error: `the store did not confirm (${e.message}); retry with the same key to reconcile`, action, orderId: a.orderId }; }
-    const out = record(action, a, ev, { approvedBy: human, key, ref });
+    const out = record(action, a, ev, { approvedBy: human, key, ref, customerId: owner });
     putKey(key, action, argsSha, 'done', out);
     return out;
   }
@@ -143,10 +191,21 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
       .all(Math.min(500, Math.max(1, parseInt(limit, 10) || 50)));
   }
   const lookup = orderId => { const o = backend.getOrder(orderId); return o ? { ...o, remaining: remainingOf(o) } : null; };
-  return { check, perform, verify, list, lookup, policy, backend };
+  /** An order for this verified customer: { order } | { needsVerification } | { notFound } (also when it is someone
+   *  else's: never confirm that another customer's order exists). `human`: a person asked (staff approval). */
+  function lookupFor(orderId, customerId, { human = false } = {}) {
+    if (!customerId && !human) return { needsVerification: true, reason: VERIFY_REASON };
+    const o = lookup(orderId);
+    if (!o || (customerId && (!o.customerId || String(o.customerId) !== String(customerId)))) return { notFound: true };
+    return { order: o };
+  }
+  return { check, perform, verify, list, lookup, lookupFor, history, policy, backend };
 }
 
 const str = (max, description) => ({ type: 'string', maxLength: max, description });
+/** The verified customer of a fleet call: the run's subject id (set by whoever started the run, an authenticated
+ *  channel or operator), never an argument the model wrote. */
+const verifiedCustomer = ctx => (ctx?.customerId ? String(ctx.customerId) : null);
 const keyFor = (ctx, action, args) => `${ctx?.runId || 'norun'}:${action}:${sha({ orderId: String(args?.orderId || '').toUpperCase(), amount: args?.amount ?? null })}`;
 
 /**
@@ -168,17 +227,22 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
     const live = () => !!backend?.live && process.env.SUPPORT_AUTO_REFUNDS !== '1';
     tools.push({ name: 'support.order_lookup', group: 'support', risk: 'safe', description: `Look up a customer order (status, total, amount left to refund). Backend: ${backend?.name || 'unknown'}.`,
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number, e.g. ORD-1234') }, required: ['orderId'], additionalProperties: false },
-      execute: async ({ args }) => { const o = actions.lookup(args.orderId); return o ? { order: o, backend: backend?.name } : { error: `no order ${args.orderId}` }; } });
+      execute: async ({ args }, ctx) => {
+        const r = actions.lookupFor(args.orderId, verifiedCustomer(ctx), { human: ctx?.approvedBy === 'human' });
+        if (r.needsVerification) return { needsVerification: true, error: 'no verified customer on this conversation: ask the customer to sign in or verify (an email code) before looking up an order' };
+        return r.order ? { order: r.order, backend: backend?.name } : { error: `no order ${args.orderId} on this customer's account` };
+      } });
     tools.push({ name: 'support.refund', group: 'support', risk: 'medium',   // approval decided by approvalWhen (risk 'approval' would ask for every call)
-      approvalWhen: args => live() || actions.check('refund', args).decision === 'needs_approval',
+      // no verified customer on the run: a person checks who is asking (the money-verb rule asks for every refund anyway)
+      approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('refund', args, { customerId: verifiedCustomer(ctx) }).decision === 'needs_approval',
       description: 'Refund a customer order under the store policy. In-policy refunds run at once; out-of-policy ones (late, large, final sale) wait for a person; impossible ones are refused. A retried call never refunds twice.',
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number'), amount: { type: 'number', minimum: 0.01, description: 'Amount; leave out for the full amount left' }, reason: str(300, 'Why'), idempotencyKey: str(120, 'Optional: the same key on a retry') }, required: ['orderId'], additionalProperties: false },
-      execute: async ({ args }, ctx) => actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null }) });
+      execute: async ({ args }, ctx) => actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx) }) });
     tools.push({ name: 'support.cancel_order', group: 'support', risk: 'medium',
-      approvalWhen: args => live() || actions.check('cancel', args).decision === 'needs_approval',
+      approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('cancel', args).decision === 'needs_approval',
       description: 'Cancel a customer order that has not shipped yet. A shipped order is refused (it can be returned after delivery).',
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number'), idempotencyKey: str(120, 'Optional: the same key on a retry') }, required: ['orderId'], additionalProperties: false },
-      execute: async ({ args }, ctx) => actions.perform('cancel', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'cancel', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null }) });
+      execute: async ({ args }, ctx) => actions.perform('cancel', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'cancel', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx) }) });
   }
   return tools;
 }
