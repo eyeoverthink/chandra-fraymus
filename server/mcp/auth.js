@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { IS_LOOPBACK_BIND, PRODUCTION } from '../config.js';
+import { IS_LOOPBACK_BIND, LOCAL_ORIGINS, PRODUCTION } from '../config.js';
 import { db } from '../db.js';
 import { isLoopbackRemote } from '../local-http.js';
-import { OPERATOR_HEADER, operatorSecretMatches, sandboxedRunsActive } from '../local-operator.js';
+import { receiptForAdminWrite } from '../fleet/receipts.js';
+import { OPERATOR_HEADER, INTERNAL_HEADER, operatorSecretMatches, internalSecretMatches, uiCookieMatches, sandboxedRunsActive } from '../local-operator.js';
 
 export const SCOPES = ['read', 'run', 'admin'];
 const now = () => Date.now();
@@ -112,8 +113,52 @@ export function localAdminWriteProblem(req) {
   const why = untrustedBrowserWrite(req);
   if (why) return why;
   if (String(h['sec-fetch-site'] ?? '').toLowerCase() !== 'same-origin') return 'no Sec-Fetch-Site: same-origin and no X-Chandra-Operator secret';
+  // r6 H-2: the header is forgeable by any local process; the HttpOnly SameSite=Strict page cookie is what marks
+  // Chandra's own page (server/local-operator.js). An Origin, when sent, must be one of ours (localBoundary checks too).
+  if (!uiCookieMatches(req)) return "no Chandra page cookie (reload Chandra's page; Sec-Fetch-Site alone is forgeable)";
+  if (h.origin != null && !LOCAL_ORIGINS.has(String(h.origin))) return 'Origin is not one of this server\'s';
   if (sandboxedRunsActive() > 0) return 'a sandboxed app test is running; browser admin writes wait for it, or send the X-Chandra-Operator secret';
   return null;
+}
+
+/**
+ * Gauntlet r6 H-1 (2026-12-08): while a sandboxed app test runs, a tokenless loopback request — read, run or admin,
+ * HTTP or WebSocket — must show it is not that child: this boot's operator secret, the server's own X-Chandra-Internal
+ * self-call header, or Chandra's page cookie with Sec-Fetch-Site: same-origin (no cookie is issued during the window).
+ * The child has none of these (its env is scrubbed, data/keys is outside its --allow-fs-read, and it has no network in
+ * the first place). Returns the reason, or null when the request may pass. A request with a valid token never gets here.
+ */
+export function sandboxWindowProblem(req) {
+  if (sandboxedRunsActive() === 0) return null;
+  const h = req?.headers || {};
+  if (h[OPERATOR_HEADER] != null && operatorSecretMatches(String(h[OPERATOR_HEADER]))) return null;
+  if (h[INTERNAL_HEADER] != null && internalSecretMatches(String(h[INTERNAL_HEADER]))) return null;
+  if (uiCookieMatches(req) && String(h['sec-fetch-site'] ?? '').toLowerCase() === 'same-origin') return null;
+  return 'a sandboxed app test is running: requests without a token must carry the operator secret or come from Chandra\'s page';
+}
+
+/** Who an admin write is credited to: the token's principal, else the local operator and the path it used. */
+export function adminActor(req) {
+  if (req?.principal) return { principal: req.principal.userId || 'local', via: req.principal.via || 'token', tokenId: req.principal.tokenId || null };
+  const h = req?.headers || {};
+  if (h[OPERATOR_HEADER] != null && operatorSecretMatches(String(h[OPERATOR_HEADER]))) return { principal: 'local-operator', via: 'operator-secret', tokenId: null };
+  return { principal: 'local-operator', via: uiCookieMatches(req) ? 'browser-page' : 'loopback', tokenId: null };
+}
+/**
+ * Gauntlet r6 M-1 (2026-12-08): token create/revoke, OAuth clients, settings, MCP import and every other admin-scope
+ * write append an 'admin_audit' receipt (server/fleet/receipts.js) when the response finishes: principal, route, body
+ * hash, status, and res.locals.auditDetail if the route set one. Safe methods are never audited. Never throws.
+ */
+export function auditAdminWrite(req, res) {
+  if (SAFE_METHODS.has(String(req?.method || '').toUpperCase()) || typeof res?.once !== 'function') return;
+  res.locals ||= {};
+  if (res.locals.adminAuditHooked) return;
+  res.locals.adminAuditHooked = true;
+  const actor = adminActor(req), route = (req.baseUrl || '') + (req.path || ''), method = req.method;
+  res.once('finish', () => {
+    try { receiptForAdminWrite({ ...actor, method, route, body: req.body ?? null, status: res.statusCode, detail: res.locals?.auditDetail || null }); }
+    catch (e) { console.error(`[auth] admin audit: ${e.message}`); }
+  });
 }
 
 /** The one rule for "must this request carry a token?", shared by /api and WebSocket upgrades. */
@@ -130,11 +175,17 @@ export function authRequired(req) {
  * gets req.principal, so the approver recorded downstream is the token's user.
  */
 export function requireApiAuth({ requiredScope = null } = {}) {
-  return (req, res, next) => {
+  return (req, res, nextHandler) => {
+    // r6 M-1: every admin-scope write that gets past this gate leaves a chained signed receipt naming who did it
+    const next = (...args) => { if (requiredScope === 'admin' && !args.length) auditAdminWrite(req, res); return nextHandler(...args); };
     if (!authRequired(req)) {
       if (req.headers.authorization) {
         const p = verifyBearer(req.headers.authorization);
         if (p && (!requiredScope || can(p, requiredScope))) req.principal = p;
+      }
+      if (!req.principal) {
+        const busy = sandboxWindowProblem(req);
+        if (busy) return res.status(403).json({ error: `${busy}. Send a Bearer token, or X-Chandra-Operator from data/keys/operator-secret.txt.` });
       }
       if (!req.principal && requiredScope === 'admin') {
         const why = localAdminWriteProblem(req);
@@ -181,7 +232,11 @@ export function extensionKeyOk(req) {
  * /ws/extension needs the pairing key (not a Bearer token) whenever auth is required.
  */
 export function authorizeUpgrade(req, pathname) {
-  if (!authRequired(req)) return { ok: true, principal: wsBearer(req) || null };
+  if (!authRequired(req)) {
+    const principal = wsBearer(req) || null;
+    if (!principal && sandboxWindowProblem(req)) return { ok: false, status: 403 };   // r6 H-1
+    return { ok: true, principal };
+  }
   if (pathname === '/ws/extension') return extensionKeyOk(req) ? { ok: true, principal: null } : { ok: false, status: 401 };
   const principal = wsBearer(req);
   return principal ? { ok: true, principal } : { ok: false, status: 401 };
@@ -346,23 +401,29 @@ export function installAccessRoutes(app) {
   app.post('/api/access/tokens', adminGate, (req, res) => {
     try {
       const b = req.body || {};
-      res.json(createToken(uid(), b.name, b.scopes, patTtlSeconds(b.ttlDays)));
+      const made = createToken(uid(), b.name, b.scopes, patTtlSeconds(b.ttlDays));
+      res.locals.auditDetail = { action: 'token.create', id: made.id, name: String(b.name || 'token').slice(0, 60), scopes: cleanScopes(b.scopes) };   // never the token
+      res.json(made);
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 
   app.post('/api/access/clients', adminGate, (req, res) => {
     try {
       const b = req.body || {};
-      res.json(createClient(uid(), b.name, b.scopes));
+      const made = createClient(uid(), b.name, b.scopes);
+      res.locals.auditDetail = { action: 'client.create', clientId: made.clientId, name: String(b.name || 'client').slice(0, 60), scopes: cleanScopes(b.scopes) };   // never the secret
+      res.json(made);
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 
   app.delete('/api/access/tokens/:id', adminGate, (req, res) => {
+    res.locals.auditDetail = { action: 'token.revoke', id: String(req.params.id).slice(0, 80) };
     res.json({ ok: Number(db.prepare('DELETE FROM access_tokens WHERE id = ? AND user_id = ?').run(req.params.id, uid()).changes) > 0 });
   });
 
   app.delete('/api/access/clients/:id', adminGate, (req, res) => {
     const id = req.params.id;
+    res.locals.auditDetail = { action: 'client.revoke', clientId: String(id).slice(0, 80) };
     const r = db.prepare('DELETE FROM oauth_clients WHERE client_id = ? AND user_id = ?').run(id, uid());
     if (Number(r.changes)) db.prepare('DELETE FROM access_tokens WHERE client_id = ?').run(id);
     res.json({ ok: Number(r.changes) > 0 });

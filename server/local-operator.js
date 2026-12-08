@@ -6,16 +6,19 @@
 // command on the host.
 //
 // Now an unauthenticated loopback ADMIN write passes only when
-//   - it comes from Chandra's own page in a browser (Sec-Fetch-Site: same-origin, no opaque origin), or
+//   - it comes from Chandra's own page in a browser (Sec-Fetch-Site: same-origin, no opaque origin, one of our Origins,
+//     AND the HttpOnly SameSite=Strict page cookie below — gauntlet r6 H-2: the header alone is forgeable), or
 //   - it carries this boot's operator secret in the X-Chandra-Operator header (local CLI tooling).
 // The secret is random per boot, held in memory and written owner-only to data/keys/operator-secret.txt (the keys
 // folder: denied to every agent file tool and outside the --allow-fs-read of a sandboxed test). Read and run scope
-// stay open on loopback as before.
+// stay open on loopback as before — except while a sandboxed child runs.
 //
-// Sec-Fetch-Site is a header any non-browser client can set, so the browser path alone does not stop a hostile test.
-// While a sandboxed child runs (beginSandboxedRun … end), the browser path is suspended: admin writes without a token
-// then need the operator secret. The window lasts as long as the child (it is killed at its timeout).
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+// While a sandboxed child runs (beginSandboxedRun … end), the browser path is suspended for admin writes, and (r6 H-1)
+// EVERY tokenless loopback request must carry the operator secret, the server's own X-Chandra-Internal self-call
+// header, or the page cookie with Sec-Fetch-Site: same-origin; no cookie is handed out in the window. Since r6 the child
+// has no network at all (app-builder runs it without --allow-net), so this is the second, independent layer. The window
+// lasts as long as the child (it is killed at its timeout).
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -71,6 +74,100 @@ export function beginSandboxedRun() {
   return () => { if (!done) { done = true; sandboxed = Math.max(0, sandboxed - 1); } };
 }
 export const sandboxedRunsActive = () => sandboxed;
+
+// ── Chandra's own page: an HttpOnly cookie (gauntlet r6 security H-2, 2026-12-08) ──────────────────────────────────
+// Sec-Fetch-Site is a header any local process can set, so `Sec-Fetch-Site: same-origin` alone made any local process
+// (any local ACCOUNT on a shared host) the admin operator. Tokenless admin writes from the browser now also need this
+// cookie: HttpOnly (page scripts cannot read it), SameSite=Strict (no other site's page makes the browser send it),
+// derived from this boot's operator secret. Chandra's page gets it when it is loaded (static.js) or when the client asks
+// /api/ui/session (Vite dev). A local process can ask too — the page is public on loopback — unless pairing is on:
+// with CHANDRA_UI_PAIRING=1 the cookie is issued only to a request that presents the operator secret (the link from
+// `node scripts/ui-pair-url.mjs`, readable only by the owner), which is what a shared or multi-user host should use.
+// No cookie is ever issued while a sandboxed child runs, so a child cannot collect one.
+export const UI_COOKIE = 'chandra_ui';
+export const UI_PAIR_PARAM = 'pair';
+export const uiPairingRequired = (env = process.env) => env.CHANDRA_UI_PAIRING === '1';
+
+/** This boot's cookie value (HMAC of the operator secret, so the secret itself never reaches the browser). */
+export function uiCookieValue() {
+  return createHmac('sha256', operatorSecret()).update('chandra-ui-cookie/v1').digest('base64url');
+}
+function readCookie(req, name) {
+  const raw = String(req?.headers?.cookie || '');
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return null;
+}
+/** Constant-time: does the request carry this boot's UI cookie? */
+export function uiCookieMatches(req) {
+  const given = readCookie(req, UI_COOKIE);
+  if (!given) return false;
+  return timingSafeEqual(sha(given), sha(uiCookieValue()));
+}
+/**
+ * Why this request may not be handed the UI cookie, or null when it may. Never during a sandboxed run; with pairing
+ * on, only with the operator secret (X-Chandra-Operator or ?pair=); otherwise to any loopback request for the page.
+ */
+export function uiCookieIssueProblem(req) {
+  if (sandboxed > 0) return 'a sandboxed app test is running';
+  if (!uiPairingRequired()) return null;
+  let pair = null;
+  try { pair = new URL(String(req?.originalUrl || req?.url || '/'), 'http://x').searchParams.get(UI_PAIR_PARAM); } catch { /* bad URL */ }
+  const given = req?.headers?.[OPERATOR_HEADER] ?? pair;
+  return given != null && operatorSecretMatches(String(given)) ? null : 'CHANDRA_UI_PAIRING=1: open the pairing link (node scripts/ui-pair-url.mjs)';
+}
+/** The Set-Cookie header value for Chandra's page (session cookie, whole site, HttpOnly, SameSite=Strict). */
+export function uiCookieHeader() {
+  return `${UI_COOKIE}=${uiCookieValue()}; Path=/; HttpOnly; SameSite=Strict`;
+}
+/** Set the UI cookie on res when this request may have it; returns whether it was set. */
+export function issueUiCookie(req, res) {
+  if (uiCookieIssueProblem(req)) return false;
+  res.append('Set-Cookie', uiCookieHeader());
+  return true;
+}
+
+// ── Chandra's own self-calls during a sandboxed run (gauntlet r6 H-1) ───────────────────────────────────────────────
+// Several server modules call their own API over loopback with no credentials (command-router, fleet tools, workflow
+// nodes). While a sandboxed child runs, a tokenless loopback request must prove it is not that child, so the server's
+// own fetch to its own port carries X-Chandra-Internal: a second per-boot secret that is never written to disk, never
+// given to a child, and grants nothing but "this is the server itself" (not the admin scope).
+export const INTERNAL_HEADER = 'x-chandra-internal';
+let internal = null;
+const internalSecret = () => (internal ||= randomBytes(32).toString('base64url'));
+/** Constant-time check of an X-Chandra-Internal value. */
+export function internalSecretMatches(given) {
+  if (!internal || typeof given !== 'string' || !given) return false;
+  return timingSafeEqual(sha(given), sha(internal));
+}
+/** Headers for a server-side self-call. */
+export const internalHeaders = () => ({ 'X-Chandra-Internal': internalSecret() });
+/** Is `url` this server's own loopback port? */
+export function isSelfUrl(url, port) {
+  try {
+    const u = new URL(String(url));
+    return u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname) && Number(u.port || 80) === Number(port);
+  } catch { return false; }
+}
+let selfFetchInstalled = false;
+/**
+ * Wrap this process's global fetch so a request to http://127.0.0.1:<port> (this server) carries X-Chandra-Internal.
+ * Other URLs are untouched. Idempotent.
+ */
+export function installSelfFetchCredentials(port) {
+  if (selfFetchInstalled || typeof globalThis.fetch !== 'function') return;
+  selfFetchInstalled = true;
+  const base = globalThis.fetch;
+  globalThis.fetch = function selfCredentialFetch(input, init) {
+    const url = typeof input === 'string' || input instanceof URL ? String(input) : input?.url;
+    if (!isSelfUrl(url, port)) return base(input, init);
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    if (!headers.has(INTERNAL_HEADER)) headers.set(INTERNAL_HEADER, internalSecret());
+    return base(input, { ...init, headers });
+  };
+}
 
 /** Env for a sandboxed child: the marker on, and no operator secret or API token even if the caller passed one. */
 export function sandboxChildEnv(env = {}) {

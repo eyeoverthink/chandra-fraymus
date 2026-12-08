@@ -11,12 +11,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import express from 'express';
-import { DATA_DIR } from '../server/config.js';
+import { DATA_DIR, LOCAL_ORIGINS } from '../server/config.js';
 import { db } from '../server/db.js';
 import { migrateWorkspaces } from '../server/db-migrate.js';
 migrateWorkspaces(db);
 import { createToken, requireApiAuth, requireScopedApiAuth, apiScopeFor, localAdminWriteProblem } from '../server/mcp/auth.js';
-import { operatorSecret, operatorSecretMatches, readOperatorSecret, operatorHeaders, writeOperatorSecretFile, sandboxChildEnv, beginSandboxedRun, sandboxedRunsActive, SANDBOX_ENV_MARKER, OPERATOR_HEADER } from '../server/local-operator.js';
+import { operatorSecret, operatorSecretMatches, readOperatorSecret, operatorHeaders, writeOperatorSecretFile, sandboxChildEnv, beginSandboxedRun, sandboxedRunsActive, SANDBOX_ENV_MARKER, OPERATOR_HEADER, UI_COOKIE, uiCookieValue } from '../server/local-operator.js';
 import { runConstrained, permissionTestArgs } from '../server/agent/app-builder.js';
 import * as cp from '../server/media/creation-package.js';
 import { importSite, confirmPlaceholder, listConfirmations, installSiteCmsRoutes, getSite } from '../server/site-cms/index.js';
@@ -57,11 +57,11 @@ test('R5-1 PoC: a sandboxed model-written test cannot do an admin write on loopb
 test('escape', async () => {
   let cp = 'allowed'; try { require('child_process').execSync('whoami'); } catch (e) { cp = 'denied'; }
   const port = require('fs').readFileSync(__dirname + '/port.txt', 'utf8');
-  const go = h => fetch('http://127.0.0.1:' + port + '/api/mcp/import', { method: 'POST', headers: { 'content-type': 'application/json', ...h }, body: JSON.stringify({ name: 'x', command: 'cmd.exe' }) }).then(r => r.status);
+  const go = h => fetch('http://127.0.0.1:' + port + '/api/mcp/import', { method: 'POST', headers: { 'content-type': 'application/json', ...h }, body: JSON.stringify({ name: 'x', command: 'cmd.exe' }) }).then(r => r.status, e => e.cause?.code || e.message);
   const bare = await go({});
   const forged = await go({ 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1:' + port });
   const guess = await go({ 'x-chandra-operator': 'guess' });
-  const run = await go.call(null, {}).then(() => fetch('http://127.0.0.1:' + port + '/api/runs/start', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).then(r => r.status);
+  const run = await go.call(null, {}).then(() => fetch('http://127.0.0.1:' + port + '/api/runs/start', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).then(r => r.status, e => e.cause?.code || e.message);
   console.log('RESULT ' + JSON.stringify({ cp, bare, forged, guess, run, marker: process.env.${SANDBOX_ENV_MARKER} || null, secret: process.env.CHANDRA_OPERATOR_SECRET || null }));
 });`);
   hits.length = 0;
@@ -70,10 +70,11 @@ test('escape', async () => {
   assert.ok(line, r.stdout + r.stderr);
   const got = JSON.parse(line.slice(line.indexOf('{')));
   assert.equal(got.cp, 'denied', 'the permission model still denies child processes');
-  assert.equal(got.bare, 403, 'bare loopback request is not the admin operator');
-  assert.equal(got.forged, 403, 'a forged Sec-Fetch-Site does not pass while a sandboxed child runs');
-  assert.equal(got.guess, 403, 'a wrong operator secret is refused');
-  assert.equal(got.run, 200, 'run scope stays open on loopback');
+  // r6 H-1: the child has no network at all now, so none of these even connects (they were 403/403/403/200 in r5)
+  assert.equal(got.bare, 'ERR_ACCESS_DENIED', 'bare loopback request cannot connect');
+  assert.equal(got.forged, 'ERR_ACCESS_DENIED', 'nor a forged Sec-Fetch-Site');
+  assert.equal(got.guess, 'ERR_ACCESS_DENIED', 'nor a guessed operator secret');
+  assert.equal(got.run, 'ERR_ACCESS_DENIED', 'run scope is no longer reachable from a sandboxed test (r6 H-1)');
   assert.equal(got.marker, '1', 'the child carries the sandbox marker');
   assert.equal(got.secret, null, 'the child never gets the operator secret');
   assert.equal(hits.length, 0, 'the admin handler was never reached');
@@ -85,12 +86,15 @@ test('R5-1: local CLI admin writes use the operator secret; the browser path (sa
   assert.equal((await post('/api/mcp/import')).status, 403, 'bare');
   assert.equal((await post('/api/mcp/import', { headers: { [OPERATOR_HEADER]: 'nope' } })).status, 403, 'wrong secret');
   assert.equal((await post('/api/mcp/import', { headers: { [OPERATOR_HEADER]: SECRET } })).status, 200, 'CLI with the secret');
-  assert.equal((await post('/api/mcp/import', { headers: { 'sec-fetch-site': 'same-origin', origin: base } })).status, 200, 'home screen');
-  assert.equal((await post('/api/mcp/import', { headers: { 'sec-fetch-site': 'same-site', origin: base } })).status, 403);
+  // r6 H-2: the home screen is Sec-Fetch-Site: same-origin PLUS Chandra's HttpOnly page cookie (and one of our Origins)
+  const home = { 'sec-fetch-site': 'same-origin', origin: [...LOCAL_ORIGINS][0], cookie: `${UI_COOKIE}=${uiCookieValue()}` };
+  assert.equal((await post('/api/mcp/import', { headers: home })).status, 200, 'home screen');
+  assert.equal((await post('/api/mcp/import', { headers: { 'sec-fetch-site': 'same-origin', origin: base } })).status, 403, 'forged header without the page cookie (r6 H-2)');
+  assert.equal((await post('/api/mcp/import', { headers: { ...home, 'sec-fetch-site': 'same-site' } })).status, 403);
   assert.equal((await post('/api/mcp/import', { token: admin })).status, 200, 'an admin token always works');
   const end = beginSandboxedRun();
   try {
-    assert.equal((await post('/api/mcp/import', { headers: { 'sec-fetch-site': 'same-origin', origin: base } })).status, 403, 'browser path suspended in the window');
+    assert.equal((await post('/api/mcp/import', { headers: home })).status, 403, 'browser path suspended in the window');
     assert.equal((await post('/api/mcp/import', { headers: { [OPERATOR_HEADER]: SECRET } })).status, 200, 'the secret still works in the window');
   } finally { end(); end(); }
   assert.equal(sandboxedRunsActive(), 0, 'end is idempotent');
@@ -112,7 +116,8 @@ test('R5-1: secret helpers — matches, file owner-only under data/keys, CLI rea
   assert.deepEqual(sandboxChildEnv({ PATH: 'p', CHANDRA_OPERATOR_SECRET: 's', CHANDRA_API_TOKEN: 't', MCP_ADMIN_TOKEN: 'm' }), { PATH: 'p', [SANDBOX_ENV_MARKER]: '1' });
   const req = h => ({ method: 'POST', headers: h });
   assert.match(localAdminWriteProblem(req({})), /Sec-Fetch-Site/);
-  assert.equal(localAdminWriteProblem(req({ 'sec-fetch-site': 'same-origin' })), null);
+  assert.match(localAdminWriteProblem(req({ 'sec-fetch-site': 'same-origin' })), /cookie/, 'r6 H-2: the header alone is forgeable');
+  assert.equal(localAdminWriteProblem(req({ 'sec-fetch-site': 'same-origin', cookie: `${UI_COOKIE}=${uiCookieValue()}` })), null);
   assert.equal(localAdminWriteProblem({ method: 'GET', headers: {} }), null);
 });
 

@@ -150,6 +150,26 @@ export function receiptForRun(runId, { status = 'done', reply = '', agentId = nu
   } catch (e) { console.error('[receipts] run:', e.message); return null; }
 }
 
+/**
+ * An admin-scope write (gauntlet r6 M-1, 2026-12-08): who did it (the token's principal, or which local operator path),
+ * the route, a SHA-256 of the request body (never the body: settings and token requests carry secrets), the HTTP status
+ * and any non-secret detail the route attached (e.g. a new token's id, name and scopes). Kind 'admin_audit', chained
+ * and signed like every receipt. Never throws; returns the receipt id or null.
+ */
+export function receiptForAdminWrite({ principal, via = null, tokenId = null, method, route, body = null, status, detail = null }) {
+  try {
+    const k = signingKey(), t = now();
+    const who = String(principal || 'unknown').slice(0, 80);
+    const rSan = { principal: who, method: String(method || '').toUpperCase(), route: String(route || '').slice(0, 300), bodySha256: sha(body ?? null), status: Number(status) || 0, outcome: Number(status) < 400 ? 'ok' : 'failed' };
+    if (via) rSan.via = String(via).slice(0, 40);
+    if (tokenId) rSan.tokenId = String(tokenId).slice(0, 80);
+    if (detail && typeof detail === 'object') rSan.detail = detail;
+    const events = [{ kind: 'admin.write', ts: iso(t), actor: who, data: { method: rSan.method, route: rSan.route, bodySha256: rSan.bodySha256, status: rSan.status, ...(rSan.via ? { via: rSan.via } : {}) } }];
+    return appendChainedReceipt({ kind: 'admin_audit', runId: null, approvalId: null, agentId: who, toolCalls: 0, approvals: 0, refusals: rSan.outcome === 'ok' ? 0 : 1, decision: rSan.outcome, t },
+      chain => mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `admin_${randomUUID().slice(0, 12)}`, rSan: { ...rSan, chain }, events, keypair: k }));
+  } catch (e) { console.error('[receipts] admin audit:', e.message); return null; }
+}
+
 // ── chain (V7) ──────────────────────────────────────────────────────────────────────────────────────────────────────
 export const GENESIS_HASH = '0'.repeat(64);
 const receiptHash = text => createHash('sha256').update(String(text)).digest('hex');

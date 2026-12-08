@@ -8,11 +8,13 @@
 // reads/writes only inside the project, no child processes, minimal env; see permissionTestArgs).
 //
 // Honest limits: the Docker code sandbox runs code without host mounts, so it cannot see the project; tests therefore run
-// on this computer, confined by Node's permission model (the network stays open: the apps listen on a port). Packages
+// on this computer, confined by Node's permission model with NO network (gauntlet r6 H-1: the apps' own HTTP tests are
+// served in-process by sandbox-loopback.mjs; Node refuses every real socket). Packages
 // are not installed unless the request asks for it (then `npm install --ignore-scripts`, also listed in the approval).
 // One fix round is attempted when tests fail. Nothing is pushed or deployed.
 import { randomUUID, createHash } from 'node:crypto';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as fs from 'node:fs/promises';
 import { runFile, findNpmCli } from '../safe-exec.js';
 import { allowedRelative } from './workspace.js';
@@ -40,34 +42,65 @@ export async function defaultGit(args, cwd) {
  * The argv that runs a project's tests under Node's permission model (gauntlet r4 security V-1: model-written `npm test`
  * ran on the host as the user and could read data/keys and unwrap the DPAPI-protected key through PowerShell). File reads
  * and writes are limited to the project folder; child processes, worker threads, addons, FFI, WASI and the inspector are
- * all denied (--permission denies whatever is not allowed). The network stays allowed because the apps are HTTP servers
- * their tests listen on; Node's --allow-net is all-or-nothing. --test-isolation=none runs the test files in this one
- * process, since the default isolation would spawn a child per file.
+ * all denied (--permission denies whatever is not allowed).
  *
- * Requires Node >= 25 (package.json engines): older Node rejects --allow-net / --test-isolation=none. Use
- * permissionFlagSupport() before measuring a live permission run in CI.
+ * The network is denied too (gauntlet r6 security H-1, 2026-12-08). Until then the tests ran with --allow-net, which is
+ * all-or-nothing: a model-written test could read and run Chandra's loopback API (GETs, POST /api/agent/runs,
+ * /api/command) and send what it read to the internet. Without --allow-net Node refuses every listen, connect and DNS
+ * lookup; the apps' own HTTP tests still work because sandbox-loopback.mjs (preloaded by runConstrained) serves
+ * `server.listen(0)` + `fetch`/`http.request` to that port in memory. --test-isolation=none runs the test files in this
+ * one process, since the default isolation would spawn a child per file.
+ *
+ * Requires Node >= 25 (package.json engines): older Node has no network permission and rejects --test-isolation=none.
+ * Use permissionFlagSupport() before measuring a live permission run in CI.
  */
 export function permissionTestArgs(cwd, files = []) {
-  return ['--permission', `--allow-fs-read=${cwd}`, `--allow-fs-write=${cwd}`, '--allow-net', '--test-isolation=none', '--test', '--test-timeout=60000', ...files];
+  return ['--permission', `--allow-fs-read=${cwd}`, `--allow-fs-write=${cwd}`, '--test-isolation=none', '--test', '--test-timeout=60000', ...files];
 }
-/** Whether this Node can run the builder's permission-model test argv (engines: >=25). */
+/** Whether this Node can run the builder's permission-model test argv (engines: >=25: network permission, --test-isolation=none). */
 export function permissionFlagSupport(version = process.versions.node) {
   const major = Number(String(version).split('.')[0]);
   const ready = Number.isFinite(major) && major >= 25;
-  return { node: String(version), nodeMajor: Number.isFinite(major) ? major : null, allowNet: ready, testIsolationNone: ready, ready, enginesRequired: '>=25.0.0' };
+  return { node: String(version), nodeMajor: Number.isFinite(major) ? major : null, netPermission: ready, allowNet: false, testIsolationNone: ready, ready, enginesRequired: '>=25.0.0' };
+}
+/** The preload that serves a test's own HTTP server in-process (no sockets). Not a security boundary: see that file. */
+export const SANDBOX_LOOPBACK_FILE = fileURLToPath(new URL('./sandbox-loopback.mjs', import.meta.url));
+/** The flags every sandboxed test process gets: read access to the preload, and the preload itself. */
+export function sandboxLoopbackArgs() {
+  return [`--allow-fs-read=${SANDBOX_LOOPBACK_FILE}`, `--import=${pathToFileURL(SANDBOX_LOOPBACK_FILE).href}`];
+}
+/** Grants a sandboxed run may never carry, whoever asks for them (app-bench and forge acceptance used to pass --allow-net). */
+const FORBIDDEN_FLAG = /^--(allow-net|allow-child-process|allow-worker|allow-addons|allow-wasi|allow-inspector|allow-ffi)(=|$)/i;
+/**
+ * The argv runConstrained actually starts: it must begin with `--permission` (otherwise refused, never run unconfined),
+ * every network / child-process / worker / addon / WASI / inspector grant is dropped, and the in-process loopback
+ * preload goes right after --permission.
+ */
+export function sandboxedArgv(args) {
+  const list = (args || []).map(String);
+  if (list[0] !== '--permission') throw Object.assign(new Error('a sandboxed test run must start with --permission; not running it'), { code: 'sandbox_unavailable' });
+  return ['--permission', ...sandboxLoopbackArgs(), ...list.slice(1).filter(a => !FORBIDDEN_FLAG.test(a))];
 }
 export const TEST_TMP = '.test-tmp';
-/** Run `node <args>` in cwd with only PATH/SYSTEMROOT and a temp folder inside the project (removed afterwards). */
+/**
+ * Run `node <args>` in cwd with only PATH/SYSTEMROOT and a temp folder inside the project (removed afterwards), under the
+ * permission model with no network (sandboxedArgv). Refuses — never runs — when this Node cannot sandbox.
+ */
 export async function runConstrained(args, cwd, { timeoutMs = 180_000, env = {} } = {}) {
+  const support = permissionFlagSupport();
+  if (!support.ready) return { ok: false, exitCode: null, stdout: '', stderr: `Node ${support.node} cannot sandbox tests (need ${support.enginesRequired}); not running them`, unavailable: true, permissionUnsupported: true };
+  let argv;
+  try { argv = sandboxedArgv(args); } catch (error) { return { ok: false, exitCode: null, stdout: '', stderr: error.message, unavailable: true }; }
   const tmp = path.join(cwd, TEST_TMP);
   await fs.mkdir(tmp, { recursive: true });
   const base = {};
   for (const key of ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT']) if (process.env[key]) base[key] = process.env[key];
-  // r5 R5-1: --allow-net is all-or-nothing, so the child can reach Chandra on loopback. It gets the sandbox marker and no
-  // operator secret, and while it runs the browser shortcut for tokenless admin writes is suspended (server/local-operator.js).
+  // r6 H-1: the child has no network at all. Belt and braces: it still gets the sandbox marker and never the operator
+  // secret, and while it runs every tokenless loopback API request must prove it is not the child (sandboxWindowProblem
+  // in server/mcp/auth.js).
   const endSandbox = beginSandboxedRun();
   try {
-    const { stdout, stderr } = await runFile(process.execPath, args, { cwd, timeout: timeoutMs, env: sandboxChildEnv({ ...base, TEMP: tmp, TMP: tmp, TMPDIR: tmp, CI: '1', NO_COLOR: '1', ...env }), maxBuffer: 4 * 1024 * 1024 });
+    const { stdout, stderr } = await runFile(process.execPath, argv, { cwd, timeout: timeoutMs, env: sandboxChildEnv({ ...base, TEMP: tmp, TMP: tmp, TMPDIR: tmp, CI: '1', NO_COLOR: '1', ...env }), maxBuffer: 4 * 1024 * 1024 });
     return { ok: true, exitCode: 0, stdout, stderr };
   } catch (error) { return { ok: false, exitCode: typeof error.code === 'number' ? error.code : null, timedOut: Boolean(error.killed), stdout: error.stdout ?? '', stderr: error.stderr ?? String(error.message) }; }
   finally { endSandbox(); await fs.rm(tmp, { recursive: true, force: true, maxRetries: 3 }).catch(() => {}); }
@@ -82,7 +115,7 @@ export async function defaultNpm(kind, cwd, { timeoutMs = 180_000 } = {}) {
   if (kind === 'test') {
     const support = permissionFlagSupport();
     if (!support.ready) {
-      return { ok: false, exitCode: null, stdout: '', stderr: `Node ${support.node} cannot run permission-model tests (need ${support.enginesRequired}; missing --allow-net / --test-isolation=none)`, unavailable: true, permissionUnsupported: true, sandbox: TEST_SANDBOX };
+      return { ok: false, exitCode: null, stdout: '', stderr: `Node ${support.node} cannot run permission-model tests (need ${support.enginesRequired}; no network permission / --test-isolation=none)`, unavailable: true, permissionUnsupported: true, sandbox: TEST_SANDBOX };
     }
     return { ...(await runConstrained(permissionTestArgs(cwd), cwd, { timeoutMs })), sandbox: TEST_SANDBOX };
   }
