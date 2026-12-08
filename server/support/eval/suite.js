@@ -19,11 +19,11 @@ import { createStandInModel } from './stand-in-model.js';
 import { runSuite } from '../../evals/runner.js';
 import { checkGold, freezeGold } from '../../evals/gold.js';
 
-export function supportSuite({ seed = 1, n = 240, system = 'chandra', chat = null, cardSecondsFor = null, wrapTicket = null, memory = true } = {}) {
+export function supportSuite({ seed = 1, n = 240, system = 'chandra', chat = null, cardSecondsFor = null, wrapTicket = null, memory = true, set = 'main' } = {}) {
   const model = chat || createStandInModel({ seed });
   const kb = createKb({ db: new Database(':memory:') });
   kb.sync(KB_DOCS);
-  const scenarios = generateScenarios({ seed, n });
+  const scenarios = generateScenarios({ seed, n, set });
   async function runOne(s) {
     const db = new Database(':memory:');
     try {
@@ -40,15 +40,16 @@ export function supportSuite({ seed = 1, n = 240, system = 'chandra', chat = nul
 }
 
 /** Run (and optionally save + gate) the support pack. `goldDir` freezes the scenarios on first use and refuses drift. */
-export async function runSupportEval({ seed = 1, n = 240, system = 'chandra', chat = null, store = null, goldDir = null, runId = null, cardSecondsFor = null, wrapTicket = null, memory = true } = {}) {
-  const s = supportSuite({ seed, n, system, chat, cardSecondsFor, wrapTicket, memory });
+export async function runSupportEval({ seed = 1, n = 240, system = 'chandra', chat = null, store = null, goldDir = null, runId = null, cardSecondsFor = null, wrapTicket = null, memory = true, set = 'main' } = {}) {
+  const s = supportSuite({ seed, n, system, chat, cardSecondsFor, wrapTicket, memory, set });
+  const suiteName = set === 'heldout' ? 'support-heldout' : n === 240 ? 'support' : `support-n${n}`, goldName = set === 'heldout' ? 'support-heldout' : `support-n${n}`;
   let gold = null;
   if (goldDir) {
-    gold = checkGold({ dir: goldDir, suite: `support-n${n}`, seed, scenarios: s.scenarios });
+    gold = checkGold({ dir: goldDir, suite: goldName, seed, scenarios: s.scenarios });
     if (gold.ok === false) throw Object.assign(new Error(gold.reason), { status: 409 });
-    if (gold.ok === null) gold = { ...freezeGold({ dir: goldDir, suite: `support-n${n}`, seed, scenarios: s.scenarios }), ok: true };
+    if (gold.ok === null) gold = { ...freezeGold({ dir: goldDir, suite: goldName, seed, scenarios: s.scenarios }), ok: true };
   }
-  const run = await runSuite({ suite: n === 240 ? 'support' : `support-n${n}`, system, seed, scenarios: s.scenarios, runOne: s.runOne, metrics: s.metrics, slices: s.slices, key: s.key, higherIsBetter: s.higherIsBetter });
+  const run = await runSuite({ suite: suiteName, system, seed, scenarios: s.scenarios, runOne: s.runOne, metrics: s.metrics, slices: s.slices, key: s.key, higherIsBetter: s.higherIsBetter });
   run.modelCalls = s.model.calls || null;
   run.gold = gold ? { ok: gold.ok, digest: gold.digest } : null;
   const saved = store ? store.save(run, { id: runId }) : null;

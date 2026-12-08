@@ -1,0 +1,35 @@
+// Held-out support set (2026-12-08, competitive Round 2): questions written blind by a separate agent from the help
+// articles alone, never shown the relevance rule or the main set, so a measured rate is not in-sample.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { generateScenarios } from '../server/support/eval/scenarios.js';
+import { HELDOUT } from '../server/support/eval/heldout.js';
+import { KB_DOCS, QUESTIONS, NOT_COVERED } from '../server/support/eval/fixture.js';
+
+test('the held-out fixture is well formed: every key is a verbatim phrase of its own article', () => {
+  assert.ok(HELDOUT.answerable.length >= 30); assert.ok(HELDOUT.notCovered.length >= 30);
+  const docs = new Map(KB_DOCS.map(d => [d.id, d.text]));
+  for (const a of HELDOUT.answerable) {
+    assert.ok(docs.has(a.doc), `unknown article ${a.doc}`);
+    assert.ok(docs.get(a.doc).includes(a.key), `key "${a.key}" is not verbatim in ${a.doc}`);
+    assert.match(a.q, /\?\s*$/);
+  }
+  for (const d of KB_DOCS) assert.ok(HELDOUT.answerable.some(a => a.doc === d.id), `no question for ${d.id}`);
+});
+
+test('held-out wording never repeats the main set', () => {
+  const main = new Set([...QUESTIONS.map(q => q.q), ...NOT_COVERED].map(s => s.toLowerCase()));
+  for (const q of [...HELDOUT.answerable.map(a => a.q), ...HELDOUT.notCovered]) assert.ok(!main.has(q.toLowerCase()), q);
+});
+
+test('set "heldout" plays every held-out question once, as answered or escalated tickets', () => {
+  const s = generateScenarios({ seed: 1, set: 'heldout' });
+  assert.equal(s.length, HELDOUT.answerable.length + HELDOUT.notCovered.length);
+  const kb = s.filter(x => x.kind === 'kb_question'), out = s.filter(x => x.kind === 'not_in_kb');
+  assert.equal(kb.length, HELDOUT.answerable.length); assert.equal(out.length, HELDOUT.notCovered.length);
+  assert.ok(kb.every(x => x.expect.outcome === 'answered' && x.expect.key && x.id.startsWith('heldout-')));
+  assert.ok(out.every(x => x.expect.outcome === 'escalated'));
+  assert.equal(new Set(s.map(x => x.id)).size, s.length, 'ids are unique');
+  // the main set is unchanged
+  assert.ok(generateScenarios({ seed: 1, n: 60 }).every(x => !x.id.startsWith('heldout-')));
+});

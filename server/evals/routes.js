@@ -36,7 +36,7 @@ export function installEvalRoutes(app, deps = {}) {
   };
   const goldDir = deps.goldDir || path.join(DATA_DIR, 'evals', 'gold');
 
-  async function execute({ suite, system, seed, n, model, poolModel = null }, id) {
+  async function execute({ suite, system, seed, n, model, poolModel = null, set = 'main' }, id) {
     const s = await getStore();
     try {
       if (suite === 'security') {
@@ -54,7 +54,7 @@ export function installEvalRoutes(app, deps = {}) {
         wrapTicket = (ticketId, fn) => ledger.withOrigin({ origin: 'api', via: `support-eval:${ticketId}` }, fn);
         cardSecondsFor = ticketId => ledger.jobCardSeconds(`support-eval:${ticketId}`);
       }
-      await runSupportEval({ seed, n, system, chat, cardSecondsFor, wrapTicket, store: s, goldDir, runId: id });
+      await runSupportEval({ seed, n, system, chat, cardSecondsFor, wrapTicket, store: s, goldDir, runId: id, set });
     } catch (e) { console.error('[evals] run failed:', e.message); s.fail(id, e.message); }
   }
 
@@ -75,11 +75,12 @@ export function installEvalRoutes(app, deps = {}) {
     const model = b.model === 'pool' ? 'pool' : 'stand-in';
     const seed = int(b.seed, 1, 2 ** 31 - 1, 1), n = int(b.n, 9, 1000, 240);
     const poolModel = model === 'pool' ? cleanPoolModel(b.poolModel) : null;
+    const set = suite === 'support' && b.set === 'heldout' ? 'heldout' : 'main';
     if (running) return res.status(409).json({ error: 'an eval is already running', running });
     const s = await getStore();
-    const id = s.start({ suite: suite === 'support' && n !== 240 ? `support-n${n}` : suite, system: suite === 'security' ? 'chandra' : system, seed, note: suite === 'support' ? `model: ${model}${poolModel ? ` (${poolModel})` : ''}` : null });
-    running = { id, suite, system, model, poolModel, seed, n, startedAt: Date.now() };
-    execute({ suite, system, seed, n, model, poolModel }, id).finally(() => { running = null; });
-    res.status(202).json({ id, suite, system, model, poolModel, seed, n, note: model === 'stand-in' && suite === 'support' ? 'stand-in model: measures the harness and guards, not answer quality' : null });
+    const id = s.start({ suite: set === 'heldout' ? 'support-heldout' : suite === 'support' && n !== 240 ? `support-n${n}` : suite, system: suite === 'security' ? 'chandra' : system, seed, note: suite === 'support' ? `model: ${model}${poolModel ? ` (${poolModel})` : ''}` : null });
+    running = { id, suite, system, model, poolModel, set, seed, n, startedAt: Date.now() };
+    execute({ suite, system, seed, n, model, poolModel, set }, id).finally(() => { running = null; });
+    res.status(202).json({ id, suite, system, model, poolModel, set, seed, n, note: model === 'stand-in' && suite === 'support' ? 'stand-in model: measures the harness and guards, not answer quality' : null });
   }));
 }

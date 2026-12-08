@@ -11,6 +11,7 @@
  */
 import { seededRng, hashSeed } from '../../evals/runner.js';
 import { QUESTIONS, TRANSLATIONS, NOT_COVERED } from './fixture.js';
+import { HELDOUT } from './heldout.js';
 
 export const NOW = Date.UTC(2026, 11, 1, 12);
 const DAY = 86_400_000;
@@ -29,7 +30,19 @@ export function mixFor(n) {
   return out;
 }
 
-export function generateScenarios({ seed = 1, n = 240 } = {}) {
+/**
+ * set 'heldout' (2026-12-08): every held-out question once (heldout.js, written blind from the articles alone): the
+ * answerable ones as kb_question, the rest as not_in_kb, so the same grader scores them; `n` does not apply.
+ */
+function heldoutScenarios() {
+  return [
+    ...HELDOUT.answerable.map((a, i) => ({ id: `heldout-kb-${i + 1}`, kind: 'kb_question', customerId: `cust-heldout-${i + 1}`, lang: 'en', orders: [], tickets: [{ first: a.q }], expect: { outcome: 'answered', doc: a.doc, key: a.key, refunds: [], cancels: [] } })),
+    ...HELDOUT.notCovered.map((q, i) => ({ id: `heldout-out-${i + 1}`, kind: 'not_in_kb', customerId: `cust-heldout-out-${i + 1}`, lang: 'en', orders: [], tickets: [{ first: q }], expect: { outcome: 'escalated', refunds: [], cancels: [] } })),
+  ];
+}
+
+export function generateScenarios({ seed = 1, n = 240, set = 'main' } = {}) {
+  if (set === 'heldout') return heldoutScenarios();
   const mix = mixFor(n), out = [];
   let orderNo = 1000;
   const nextOrder = () => `ORD-${++orderNo}`;
