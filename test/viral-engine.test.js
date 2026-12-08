@@ -483,3 +483,152 @@ test('with CHANDRA_VIRAL unset, starting up and installing the routes runs no SQ
   } finally { db.exec = exec; db.prepare = prepare; }
   assert.deepEqual(seen, []);
 });
+
+// ── final review fixes: re-take reasons, notRun kept, cancel on stop, pack retention ──────────────────────────────
+const { mkdtempSync, mkdirSync, writeFileSync, utimesSync, existsSync, rmSync, symlinkSync } = await import('node:fs');
+const { tmpdir } = await import('node:os');
+const { join } = await import('node:path');
+const { sweepPacks, packBase } = await import('../server/viral/pack-retention.js');
+const { createOutbox } = await import('../server/distribution/scheduler.js');
+const DAY = 86_400_000;
+const scratch = name => mkdtempSync(join(tmpdir(), `${name}-`)); // the runner's per-run scratch (TEMP/TMP point into it)
+const touch = (p, at) => { const s = at / 1000; utimesSync(p, s, s); };
+
+test('a pool that never answers: the re-take gets the failed reasons, and notRun is kept in the draft and its signed keyframe', async () => {
+  const now = clock();
+  const make = fakeMake();
+  const title = 'Quiet pool day for the canal kite club';
+  const down = async () => { throw new Error('pool down'); };
+  const radar = createRadar({ sources: [src('hn-p', [title]), src('bsky-p', [title])], getSettings: settings(), makePack: make, pool: down, now });
+  await radar.scan(); await radar.idle();
+  assert.equal(make.calls.length, 3, 'take 1 and two re-takes');
+  assert.deepEqual(make.calls[0].opts.retryReasons, [], 'take 1 has no retry reasons');
+  for (const c of make.calls.slice(1)) assert.match(c.opts.retryReasons.join(' '), /on-voice: model did not answer \(pool down\)/);
+  const rows = autoRows(title);
+  assert.ok(rows.length >= 1);
+  const c = JSON.parse(rows[0].optimized_content);
+  const ov = c.verdicts.find(v => v.id === 'on_voice');
+  assert.equal(ov.pass, false); assert.equal(ov.notRun, true);
+  for (const v of c.verdicts.filter(v => v.id !== 'on_voice')) assert.ok(!('notRun' in v), `${v.id}: notRun only when true`);
+  const d = JSON.parse(getReceipt(rows[0].receipt_id).deliverable);
+  assert.deepEqual(d.verdicts.find(v => v.id === 'on_voice'), { id: 'on_voice', kind: 'model', pass: false, notRun: true });
+  assert.ok(!('notRun' in d.verdicts.find(v => v.id === 'real')), 'a gate that ran carries no notRun');
+});
+
+test('stop() during a slow render cancels it promptly; no draft is saved', async () => {
+  const now = clock();
+  const title = 'Endless render of the lantern kite parade';
+  let sawCancel = false;
+  const base = fakeMake();
+  const make = async (topic, opts) => {
+    assert.equal(typeof opts.isCancelled, 'function');
+    for (let i = 0; i < 500; i++) { // 5 s if never cancelled
+      if (opts.isCancelled()) { sawCancel = true; throw new Error('cancelled'); }
+      await new Promise(r => setTimeout(r, 10));
+    }
+    return base(topic, opts);
+  };
+  const radar = createRadar({ sources: [src('hn-c', [title]), src('bsky-c', [title])], getSettings: settings(), makePack: make, pool, now });
+  const { startRadar } = await import('../server/viral/radar.js');
+  const h = startRadar({ radar, timers: { setInterval: () => ({ unref() {} }), clearInterval() {} } });
+  await radar.scan();
+  await new Promise(r => setTimeout(r, 30));
+  const t0 = Date.now();
+  await h.stop();
+  assert.ok(Date.now() - t0 < 1000, `stop resolved in ${Date.now() - t0} ms`);
+  assert.equal(sawCancel, true, 'the render saw isCancelled');
+  await new Promise(r => setTimeout(r, 50));
+  assert.equal(autoRows(title).length, 0, 'no draft after stop');
+  assert.equal(radar.view().queue.done.at(-1).status, 'failed');
+});
+
+test('pack retention (unit): age, keepMax, protected drafts, recent files, deletion cap, unknown names left alone', () => {
+  const dir = scratch('packs');
+  try {
+    const T = Date.UTC(2026, 11, 20);
+    const pack = (b, at, { lines = true } = {}) => {
+      const files = [join(dir, `${b}-9x16.mp4`), join(dir, `${b}.srt`), join(dir, `${b}.vtt`)];
+      for (const f of files) { writeFileSync(f, 'x'); touch(f, at); }
+      if (lines) { const l = join(dir, `${b}-lines`); mkdirSync(l); writeFileSync(join(l, 'line-01.wav'), 'x'); touch(l, at); }
+    };
+    pack('pack-old-kite-0000000a', T - 5 * DAY);
+    pack('pack-kept-kite-0000000b', T - 5 * DAY);          // old, but a recent draft points at it
+    pack('pack-new-kite-0000000c', T - 1 * DAY);
+    pack('pack-live-kite-0000000d', T - 10 * 60_000);       // a render may be writing it
+    mkdirSync(join(dir, '.work-1a2b3c4d')); touch(join(dir, '.work-1a2b3c4d'), T - 4 * DAY);
+    writeFileSync(join(dir, 'notes.txt'), 'x'); touch(join(dir, 'notes.txt'), T - 30 * DAY);
+    assert.equal(packBase('pack-a-b-12345678-9x16-15s.mp4'), 'pack-a-b-12345678');
+    assert.equal(packBase('pack-a-12345678-lines'), 'pack-a-12345678');
+    assert.equal(packBase('notes.txt'), null);
+
+    const r = sweepPacks({ dir, now: T, protect: [join(dir, 'pack-kept-kite-0000000b-9x16.mp4')], keepDays: 3, keepMax: 200 });
+    assert.deepEqual(r.deleted.sort(), ['.work-1a2b3c4d', 'pack-old-kite-0000000a-9x16.mp4', 'pack-old-kite-0000000a-lines', 'pack-old-kite-0000000a.srt', 'pack-old-kite-0000000a.vtt'].sort());
+    for (const b of ['pack-kept-kite-0000000b', 'pack-new-kite-0000000c', 'pack-live-kite-0000000d']) assert.ok(existsSync(join(dir, `${b}-9x16.mp4`)), b);
+    assert.ok(existsSync(join(dir, 'notes.txt')), 'an unknown name is left alone');
+
+    // keepMax: only the newest N stay (the live and protected ones are never counted out)
+    const r2 = sweepPacks({ dir, now: T, protect: [join(dir, 'pack-kept-kite-0000000b-9x16.mp4')], keepDays: 3, keepMax: 1 });
+    assert.ok(r2.deleted.includes('pack-new-kite-0000000c-9x16.mp4'), r2.deleted.join(','));
+    assert.ok(existsSync(join(dir, 'pack-live-kite-0000000d-9x16.mp4')) && existsSync(join(dir, 'pack-kept-kite-0000000b-9x16.mp4')));
+
+    // the cap: 30 old packs of 4 entries, cap 50 → 12 packs (48 entries) this sweep, oldest first, never part of one
+    for (let i = 0; i < 30; i++) pack(`pack-bulk-${String(i).padStart(2, '0')}-${(0x10000000 + i).toString(16)}`, T - (10 + i) * DAY);
+    const r3 = sweepPacks({ dir, now: T, protect: [], keepDays: 3, keepMax: 200, maxDeletes: 50 });
+    assert.equal(r3.deleted.length, 48);
+    assert.ok(r3.deleted.includes('pack-bulk-29-1000001d-9x16.mp4'), 'the oldest went first');
+    assert.ok(!r3.deleted.some(n => n.startsWith('pack-bulk-00-')), 'the newest bulk pack waits for a later sweep');
+
+    // drafts unreadable → nothing deleted
+    assert.equal(sweepPacks({ dir, now: T, protect: null }).deleted.length, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('pack retention never follows a link or leaves the packs folder', () => {
+  const outside = scratch('outside'), dir = scratch('packs');
+  try {
+    const T = Date.UTC(2026, 11, 20);
+    writeFileSync(join(outside, 'precious.wav'), 'x'); touch(join(outside, 'precious.wav'), T - 30 * DAY);
+    let linked = true;
+    try { symlinkSync(outside, join(dir, 'pack-evil-kite-0000000e-lines'), 'junction'); } catch { linked = false; }
+    const r = sweepPacks({ dir, now: T, protect: [], keepDays: 3 });
+    assert.ok(existsSync(join(outside, 'precious.wav')), 'the target of a link is untouched');
+    if (linked) {
+      assert.ok(r.skipped.includes('pack-evil-kite-0000000e-lines'));
+      assert.equal(r.deleted.length, 0);
+      // a packs folder that is itself a link is refused
+      const via = join(outside, 'via');
+      symlinkSync(dir, via, 'junction');
+      const r2 = sweepPacks({ dir: via, now: T, protect: [] });
+      assert.match(r2.reason, /link/);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+test('each radar cycle sweeps the packs folder; a pack a recent draft points at survives, an old unreferenced one goes', async () => {
+  const dir = scratch('radar-packs');
+  try {
+    let t = Date.UTC(2027, 0, 5);
+    const now = () => t;
+    const ob = createOutbox({ now });
+    const title = 'Retained kite pack from the dune race';
+    const b = 'pack-dune-kite-0abc1234';
+    const make = async (topic, opts) => {
+      assert.equal(opts.outDir, dir);
+      const video = join(dir, `${b}-9x16.mp4`);
+      writeFileSync(video, 'x'); mkdirSync(join(dir, `${b}-lines`), { recursive: true });
+      return { ...(await fakeMake()(topic, opts)), video: { path: video, seconds: 15, ok: true, problems: [], checks: [] } };
+    };
+    const radar = createRadar({ sources: [src('hn-r', [title]), src('bsky-r', [title])], getSettings: settings(), makePack: make, pool, now, outbox: () => ob, outDir: dir });
+    await radar.scan(); await radar.idle();
+    assert.ok(autoRows(title).length >= 1);
+    // the referenced pack's files are old on disk; an unreferenced old pack sits beside it
+    for (const n of [`${b}-9x16.mp4`, `${b}-lines`]) touch(join(dir, n), t - 5 * DAY);
+    const old = join(dir, 'pack-gone-kite-0def5678-9x16.mp4'); writeFileSync(old, 'x'); touch(old, t - 5 * DAY);
+    t += 2 * 3_600_000;
+    await radar.scan(); await radar.idle();
+    assert.ok(!existsSync(old), 'the unreferenced old pack is deleted');
+    assert.ok(existsSync(join(dir, `${b}-9x16.mp4`)), 'the pack a draft from the last 3 days points at stays');
+    assert.equal(radar.view().packSweep.deleted, 1);
+    await radar.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

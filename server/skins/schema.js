@@ -50,11 +50,11 @@ export function validateSkin(obj, { capabilities } = {}) {
 
   const used = new Set();
   let hasModelGate = false;
-  const beatIds = new Set();
+  const beatIds = new Set(), beatIndex = new Map();
   const beats = Array.isArray(obj.beats) ? obj.beats : null;
   if (!beats || beats.length === 0) errors.push('beats must be a non-empty array');
   else {
-    for (const b of beats) if (isObj(b) && isStr(b.id)) beatIds.add(b.id);
+    beats.forEach((b, n) => { if (isObj(b) && isStr(b.id)) { beatIds.add(b.id); if (!beatIndex.has(b.id)) beatIndex.set(b.id, n); } });
     const seen = new Set();
     for (const b of beats) {
       if (!isObj(b) || !isStr(b.id)) { errors.push('every beat needs an id'); continue; }
@@ -87,6 +87,8 @@ export function validateSkin(obj, { capabilities } = {}) {
         if (!isObj(f) || !FAIL_ACTIONS.includes(f.action)) errors.push(`beat "${b.id}" onFail.action must be ${FAIL_ACTIONS.join('|')}`);
         else if (f.action === 'fork_take') {
           if (!beatIds.has(f.from)) errors.push(`beat "${b.id}" onFail.from names unknown beat "${f.from}"`);
+          // a fork goes back (or re-runs this beat's gates), never forward: a later beat has no state to restore
+          else if (beatIndex.get(f.from) > beatIndex.get(b.id)) errors.push(`beat "${b.id}" onFail.from must name this or an earlier beat`);
           if (f.maxTakes !== undefined && !(Number.isInteger(f.maxTakes) && f.maxTakes >= 1)) errors.push(`beat "${b.id}" onFail.maxTakes must be a positive integer`);
         }
       }

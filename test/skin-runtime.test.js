@@ -133,3 +133,44 @@ test('a fork restores prev and score: a stale score from take 1 cannot satisfy a
   assert.equal(r.takes, 2);
   assert.deepEqual(prevs, [undefined, undefined], 'prev at the fork beat is restored');
 });
+
+test('a fork target after the failing beat is refused before any beat runs', async () => {
+  let ran = 0;
+  registerCapability('t.fwd.make', async () => { ran++; return {}; });
+  registerCapability('t.fwd.bad', async () => { ran++; return { pass: false, reasons: ['no'] }; });
+  registerCapability('t.fwd.post', async () => { ran++; return {}; });
+  const skin = mk([
+    { id: 'make', step: { use: 't.fwd.make' } },
+    { id: 'judge', gates: [{ id: 'r', kind: 'rule', use: 't.fwd.bad' }], onFail: { action: 'fork_take', from: 'post' } },
+    { id: 'post', step: { use: 't.fwd.post' } },
+  ]);
+  await assert.rejects(runSkin(skin, {}), /onFail\.from must name this or an earlier beat/);
+  assert.equal(ran, 0);
+});
+
+test('a fork to the same beat re-runs its gates; a target not yet reached (skin changed mid-run) ends as a draft, not a TypeError', async () => {
+  let tries = 0;
+  registerCapability('t.same.make', async () => ({ ok: 1 }));
+  registerCapability('t.same.flaky', async () => { tries++; return { pass: tries >= 2, reasons: ['flaky'] }; });
+  const same = await runSkin(mk([
+    { id: 'make', step: { use: 't.same.make' } },
+    { id: 'judge', gates: [{ id: 'r', kind: 'rule', use: 't.same.flaky' }], onFail: { action: 'fork_take', from: 'judge', maxTakes: 2 } },
+  ]), {});
+  assert.equal(same.status, 'done');
+  assert.equal(same.takes, 2);
+  assert.equal(tries, 2);
+
+  // the skin is validated before the run; a capability that rewrites it afterwards must not crash the runtime
+  const skin = mk([
+    { id: 'make', step: { use: 't.mut.make' } },
+    { id: 'judge', gates: [{ id: 'r', kind: 'rule', use: 't.mut.bad' }], onFail: { action: 'fork_take', from: 'make', maxTakes: 2 } },
+    { id: 'post', step: { use: 't.mut.post' } },
+  ]);
+  registerCapability('t.mut.make', async () => { skin.beats[1].onFail.from = 'post'; return {}; });
+  registerCapability('t.mut.bad', async () => ({ pass: false, reasons: ['bad take'] }));
+  registerCapability('t.mut.post', async () => ({}));
+  const r = await runSkin(skin, {});
+  assert.equal(r.status, 'draft');
+  assert.equal(r.items[0].status, 'draft');
+  assert.deepEqual(r.items[0].reasons, ['bad take', 'fork target post not reached']);
+});

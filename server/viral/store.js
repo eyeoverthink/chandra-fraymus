@@ -137,6 +137,15 @@ export function saveViralSettings(settings, now = Date.now()) {
   return settings;
 }
 
+// The pack videos radar drafts created since `since` point at (pack retention never deletes those). Through
+// idx_distrun_created; at most `limit` rows. null when the drafts cannot be read (then the sweep deletes nothing).
+export function recentDraftVideos(since, limit = 5000) {
+  try {
+    return db.prepare("SELECT optimized_content FROM distribution_runs WHERE created_at >= ? AND mode = 'auto' ORDER BY created_at DESC LIMIT ?")
+      .all(since, limit).map(r => { try { return JSON.parse(r.optimized_content)?.video || null; } catch { return null; } }).filter(v => typeof v === 'string' && v);
+  } catch { return null; }
+}
+
 // Bounded prune: at most `limit` of the oldest rows seen before `before`, found through idx_radar_signals_seen, so a
 // backlog is cleared a slice per cycle instead of in one long DELETE on the spinning disk.
 export const PRUNE_LIMIT = 5000;

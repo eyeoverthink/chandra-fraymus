@@ -56,7 +56,7 @@
             "type": "object", "required": ["action"],
             "properties": {
               "action": { "enum": ["fork_take", "draft"] },
-              "from": { "type": "string" },
+              "from": { "type": "string", "description": "fork_take: the beat a new take starts from. It must name this beat (re-runs its gates) or an earlier beat; a later beat is refused." },
               "maxTakes": { "type": "integer", "minimum": 1 },
               "inject": { "type": "string" }
             }

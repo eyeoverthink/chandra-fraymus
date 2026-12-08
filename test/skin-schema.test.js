@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { validateSkin, loadSkin } from '../server/skins/schema.js';
 
@@ -83,10 +84,35 @@ test('capabilities: a complete set passes, model gates need model.rubric only wh
 });
 
 test('loadSkin throws with the errors joined', () => {
-  const dir = fs.mkdtempSync(path.join('F:/Claude-Work', 'skin-'));
+  // the runner's own scratch: scripts/run-tests.mjs points TEMP/TMP/TMPDIR at its per-run folder and removes it after
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skin-'));
   try {
     const p = path.join(dir, 'bad.skin.json');
     fs.writeFileSync(p, JSON.stringify({ skin: '1' }));
     assert.throws(() => loadSkin(p), /id/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('onFail.from may name this beat or an earlier one, never a later one', () => {
+  const mk = from => ({
+    skin: '1', id: 't', name: 'T', version: '1.0.0', tracks: [{ id: 't', runtime: 'chandra' }],
+    beats: [
+      { id: 'make', track: 't', step: { use: 'x.make' } },
+      { id: 'judge', track: 't', gates: [{ id: 'r', kind: 'rule', use: 'x.rule' }], onFail: { action: 'fork_take', from } },
+      { id: 'post', track: 't', step: { use: 'x.post' } },
+    ],
+  });
+  assert.deepEqual(validateSkin(mk('make')).errors, []);
+  assert.deepEqual(validateSkin(mk('judge')).errors, [], 'the same beat re-runs its gates');
+  const r = validateSkin(mk('post'));
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.includes('beat "judge" onFail.from must name this or an earlier beat'), r.errors.join('|'));
+  const u = validateSkin(mk('ghost'));
+  assert.ok(u.errors.some(e => /unknown beat "ghost"/.test(e)), u.errors.join('|'));
+  assert.ok(!u.errors.some(e => /this or an earlier/.test(e)), 'an unknown id gets one error, not two');
+});
+
+test('the JSON Schema documents the fork direction rule', () => {
+  const s = JSON.parse(fs.readFileSync(path.join(root, 'docs', 'skins', 'skin-v1.schema.json'), 'utf8'));
+  assert.match(s.properties.beats.items.properties.onFail.properties.from.description, /earlier beat/);
 });

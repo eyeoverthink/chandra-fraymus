@@ -131,8 +131,10 @@ export async function runSkin(skin, inputs = {}, { onKeyframe, now } = {}) {
           const f = beat.onFail, max = f?.maxTakes ?? 2;
           if (f?.action === 'fork_take' && item.take <= max) {
             item.take++;
-            i = Math.max(beats.findIndex(b => b.id === f.from), minFork);
-            ({ prev, score } = snap.get(i));
+            const to = Math.max(beats.findIndex(b => b.id === f.from), minFork), s = snap.get(to);
+            // validateSkin refuses a later fork target; this guard keeps a skin built around it from crashing the run
+            if (!s) { item.status = 'draft'; item.reasons = [...reasons, `fork target ${f.from} not reached`]; return; }
+            i = to; ({ prev, score } = s);
             verdicts = []; continue;
           }
           item.status = 'draft'; item.reasons = reasons; return;

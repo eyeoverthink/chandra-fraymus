@@ -1,16 +1,16 @@
 // Task 8: the 72-hour dry-run report. A synthetic database with known timestamps, a fake YouTube function that counts
-// its calls, and no network. The database lives under F:/Claude-Work/viral-dryrun (never a temp folder) and is removed after.
+// its calls, and no network. The databases live in the test runner's own per-run scratch (scripts/run-tests.mjs points
+// TEMP/TMP/TMPDIR at it and removes it after the run) and are removed after this file too.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync, statSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import Database from 'better-sqlite3';
 import { buildReport, formatReport, median, MAX_UNITS, SEARCH_UNITS } from '../scripts/viral-dryrun-report.mjs';
 
-const ROOT = 'F:/Claude-Work/viral-dryrun';
-const RUN = join(ROOT, `test-${process.pid}-${Date.now()}`);
-mkdirSync(RUN, { recursive: true });
+const RUN = mkdtempSync(join(tmpdir(), 'viral-dryrun-'));
 after(() => { try { rmSync(RUN, { recursive: true, force: true }); } catch { /* best effort */ } });
 
 const H = 3_600_000, MIN = 60_000;

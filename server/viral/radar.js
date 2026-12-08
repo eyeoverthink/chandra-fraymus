@@ -14,7 +14,8 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import { saveSignals, signalsSince, markSource, sourceStatus, getViralSettings, pruneSignals, quotaUsed, addQuotaUsed, utcDay, saveTopicCycle, getTopics, pruneTopics, TOPIC_KEEP_MS } from './store.js';
+import { saveSignals, signalsSince, markSource, sourceStatus, getViralSettings, pruneSignals, quotaUsed, addQuotaUsed, utcDay, saveTopicCycle, getTopics, pruneTopics, TOPIC_KEEP_MS, recentDraftVideos } from './store.js';
+import { sweepPacks, PACK_KEEP_DAYS, PACK_KEEP_MAX, PACK_SWEEP_MAX_DELETES } from './pack-retention.js';
 import { mintKeyframe } from '../skins/keyframes.js';
 import { clusterSignals, scoreTopic, DEFAULT_WEIGHTS, WINDOW_MS, BASELINE_MS } from './score.js';
 import { judgeCorroborated, judgeBlockedCategories, judgeNovelty, judgeOnVoice, MIN_SOURCES, MIN_NOVELTY, MIN_ON_VOICE } from './judges.js';
@@ -69,7 +70,9 @@ const publicTopic = t => ({
 
 /**
  * @param deps { sources, getSettings, makePack(topic, opts), pool, now, keys, outbox, skinPath, outDir,
- *               youtubeEveryMs, youtubeDailyUnits, maxPerHour }
+ *               youtubeEveryMs, youtubeDailyUnits, maxPerHour,
+ *               packKeepDays (3, env VIRAL_PACK_KEEP_DAYS), packKeepMax (200, env VIRAL_PACK_KEEP_MAX), packSweepMax (50),
+ *               draftVideos(since) → video paths drafts point at (pack-retention.js) }
  */
 export function createRadar(deps = {}) {
   const {
@@ -77,13 +80,15 @@ export function createRadar(deps = {}) {
     makePack = makeTrendPack, pool = poolChat, now = Date.now, keys = envKeys(), outbox = liveOutbox,
     skinPath = DEFAULT_SKIN_PATH, outDir = join(DATA_DIR, 'viral', 'packs'), youtubeEveryMs = YOUTUBE_EVERY_MS,
     youtubeDailyUnits = YOUTUBE_DAILY_UNITS, maxPerHour,
+    packKeepDays = Number(process.env.VIRAL_PACK_KEEP_DAYS) || PACK_KEEP_DAYS, packKeepMax = Number(process.env.VIRAL_PACK_KEEP_MAX) || PACK_KEEP_MAX,
+    packSweepMax = PACK_SWEEP_MAX_DELETES, draftVideos = recentDraftVideos,
   } = deps;
   const ytSources = sources.filter(s => s.SOURCE_NAME === 'youtube');
   const openSources = sources.filter(s => s.SOURCE_NAME !== 'youtube');
   const lastRun = new Map();
   let lastYoutube = -Infinity, inflight = null, lastCycle = null, topics = [], sourceView = [];
   const recentHooks = [];
-  let queue = null, closed = false;
+  let queue = null, closed = false, lastSweep = null;
   const resolvedSkinPath = /^(?:[a-z]:)?[\\/]/i.test(skinPath) ? skinPath : join(PROJECT_ROOT, skinPath);
 
   const settingsNow = () => {
@@ -127,6 +132,10 @@ export function createRadar(deps = {}) {
     if (closed) return lastCycle || { at: t, ok: true, idle: 'stopped' };
     pruneSignals(t - PRUNE_AFTER_MS);
     pruneTopics(t - TOPIC_KEEP_MS);
+    try {
+      const swept = sweepPacks({ dir: outDir, now: t, protect: draftVideos(t - packKeepDays * 86_400_000), keepDays: packKeepDays, keepMax: packKeepMax, maxDeletes: packSweepMax });
+      lastSweep = { at: t, deleted: swept.deleted.length, kept: swept.kept, ...(swept.reason ? { reason: swept.reason } : {}) };
+    } catch (e) { lastSweep = { at: t, error: String(e?.message || e).slice(0, 200) }; }
     if (!settings.triggers.length) { lastCycle = { at: t, ok: true, idle: 'no triggers set' }; return { ...lastCycle, topics: 0, sources: {} }; }
     for (const src of openSources) bySource[src.SOURCE_NAME] = await poll(src, settings.triggers, t, report);
     let scored = scoreAll(settings, t);
@@ -220,7 +229,7 @@ export function createRadar(deps = {}) {
     const gatesPassed = verdicts.length > 0 && verdicts.every(v => v.pass);
     const content = {
       skin: skin.id, outcome: item.status, gatesPassed, blocked: !!blockedV, category, takes: item.take,
-      verdicts: verdicts.map(v => ({ id: v.id, kind: v.kind, pass: v.pass, ...(typeof v.score === 'number' ? { score: v.score } : {}), reasons: v.reasons })),
+      verdicts: verdicts.map(v => ({ id: v.id, kind: v.kind, pass: v.pass, ...(typeof v.score === 'number' ? { score: v.score } : {}), ...(v.notRun ? { notRun: true } : {}), reasons: v.reasons })),
       parts: topic.parts, hook: pack.hook, hooks: pack.hooks, video: pack.video?.path || null, sources: pack.sources || [], notes: pack.notes || [],
     };
     // every draft carries signed verdicts: when the skin minted no keyframe (a failed or blocked judge), mint one here
@@ -259,7 +268,10 @@ export function createRadar(deps = {}) {
         const failed = (ctx.item?.verdicts || []).filter(v => !v.pass && !v.skipped);
         if (ctx.take > 1 && prevOut?.pack && failed.length && failed.every(v => UNFIXABLE.has(v.use))) return prevOut;
         const topic = ctx.prev;
-        const pack = await makePack(topic, { voice: ctx.inputs?.voice || '', platforms: packPlatforms(ctx.inputs?.platforms), seconds: 15, outDir, pool });
+        // a re-take carries the failed gates' reasons into the writer's prompts (quoted, capped: they can quote fetched text);
+        // stop() cancels a render between lines and frames
+        const retryReasons = ctx.take > 1 && Array.isArray(ctx.reasons) ? ctx.reasons : [];
+        const pack = await makePack(topic, { voice: ctx.inputs?.voice || '', platforms: packPlatforms(ctx.inputs?.platforms), seconds: 15, outDir, pool, retryReasons, isCancelled: () => closed });
         const out = { topic, pack, score: topic?.score };
         const s = scope.getStore(); if (s) s.made = out;
         return out;
@@ -288,7 +300,7 @@ export function createRadar(deps = {}) {
     /** No new cycles or packs after this; resolves when the cycle and the pack in flight are finished. */
     close() { closed = true; return this.idle(); },
     youtubeBudget,
-    view() { return { lastCycle, topics: topics.map(publicTopic), sources: sourceView, queue: queue ? queue.status() : null, youtube: youtubeBudget(), stopped: closed }; },
+    view() { return { lastCycle, topics: topics.map(publicTopic), sources: sourceView, queue: queue ? queue.status() : null, youtube: youtubeBudget(), packSweep: lastSweep, stopped: closed }; },
   };
 }
 
