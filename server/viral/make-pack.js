@@ -11,8 +11,8 @@
  * instructions say so, it is cleaned to plain ASCII before it is spoken or drawn, and it never names a file or reaches
  * a shell (the pack's file names are a sanitised slug plus a hash).
  */
-import { join } from 'node:path';
-import { mkdirSync } from 'node:fs';
+import { join, basename } from 'node:path';
+import { mkdirSync, existsSync, writeFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -22,6 +22,7 @@ import { judgeOnVoice } from './judges.js';
 import { normalizeFlat } from '../media/flat/plan.js';
 import { LEAD, SETTING_NAMES } from '../media/flat/kit.js';
 import { makeCommercial as realMakeCommercial } from '../media/commercial.js';
+import { songHookBed, squareCover } from '../media/song-hook.js';
 
 const execFileAsync = promisify(execFile);
 export const PACK_SECONDS = Object.freeze([15, 30]);
@@ -134,10 +135,14 @@ async function defaultSpeak(text, wav) {
  * @param topic   a clustered, scored topic (score.js): { key, label, signals: [{ source, url, title }], score }
  * @param opts    { voice, platforms, seconds = 15 (or 30), outDir, pool = poolChat (messages, opts) → reply text,
  *                  makeCommercial (injectable), speak(text, wavPath) → a 24 kHz mono WAV (injectable), fps, bands,
- *                  timeoutMs, isCancelled, retryReasons (a re-take: the failed gates' reasons, quoted into both prompts) }
- * @returns {{ hook, hooks, hookChoice, captions: {[platform]: string}, video: { path, seconds, loudness, checks, ok, problems, shots, lineWavs }, sources, sourceTitles, topic, script }}
+ *                  timeoutMs, isCancelled, retryReasons (a re-take: the failed gates' reasons, quoted into both prompts),
+ *                  song (the client's song, trusted caller input — never from a fetched topic: { file, instrumental,
+ *                  vocals, bpm, title, artist, cover, date }; its hook window (song-hook.js) replaces the synth bed, and
+ *                  with a title the last shot becomes a release card: the cover art (or a generated one), and
+ *                  "<title> - out now" / "out <date>" in the safe zone) }
+ * @returns {{ hook, hooks, hookChoice, captions: {[platform]: string}, music?, releaseCard?, video: { path, seconds, loudness, checks, ok, problems, shots, lineWavs }, sources, sourceTitles, topic, script }}
  */
-export async function makeTrendPack(topic, { voice = '', platforms = DEFAULT_PLATFORMS, seconds = 15, outDir, pool = poolChat, makeCommercial = realMakeCommercial, speak = defaultSpeak, fps = undefined, bands = null, timeoutMs = 90_000, isCancelled = () => false, retryReasons = [] } = {}) {
+export async function makeTrendPack(topic, { voice = '', platforms = DEFAULT_PLATFORMS, seconds = 15, outDir, pool = poolChat, makeCommercial = realMakeCommercial, speak = defaultSpeak, fps = undefined, bands = null, timeoutMs = 90_000, isCancelled = () => false, retryReasons = [], song = null } = {}) {
   if (!PACK_SECONDS.includes(Number(seconds))) throw new Error(`a trend pack video is 15 or 30 s, not ${seconds}`);
   if (!outDir) throw new Error('outDir is required');
   const plats = [...new Set(platforms || [])];
@@ -200,12 +205,39 @@ export async function makeTrendPack(topic, { voice = '', platforms = DEFAULT_PLA
     if (isCancelled()) throw new Error('cancelled');
     lineWavs.push(await speak(s.say, join(linesDir, `line-${String(i + 1).padStart(2, '0')}.wav`)));
   }
+  // the client's song (R6 audit, client 6 gap 2): its hook window under the narration instead of the synth bed, and —
+  // when the release is named — the last shot becomes a release card (cover art, title, "out now" or the date)
+  let music = null, songInfo = null, brand = null, releaseCard = null, hookInfo = null;
+  if (song?.file) {
+    if (!existsSync(song.file)) throw new Error('the song file is not on disk');
+    const bedFile = join(outDir, `${base}-song-${Number(seconds)}s.wav`);
+    const hookBed = hookInfo = await songHookBed({ song: song.file, instrumental: song.instrumental || null, seconds: Number(seconds), outFile: bedFile, workDir: linesDir });
+    if (!hookBed.judged.ok) throw new Error(`the song's ${seconds} s hook did not master on target: ${hookBed.judged.detail}`);
+    music = bedFile;
+    const vocals = !hookBed.fromInstrumental && song.vocals !== false;
+    songInfo = { bpm: Number(song.bpm) > 0 ? Number(song.bpm) : null, vocals, excerpt: true, window: { start: hookBed.start, end: hookBed.end } };
+    const title = cleanLine(song.title || '', 8), artist = cleanLine(song.artist || '', 6);
+    if (title) {
+      const cover = song.cover && /\.(png|jpe?g)$/i.test(song.cover) && existsSync(song.cover) ? song.cover : join(outDir, `${base}-cover.png`);
+      if (cover !== song.cover) writeFileSync(cover, squareCover({ title, artist }));
+      const when = cleanLine(song.date || '', 6);
+      const tagline = `${title} - ${when ? `out ${when}` : 'out now'}`.slice(0, 60);
+      brand = { name: artist || title, logo: cover, tagline };
+      const last = checked.shots[checked.shots.length - 1];
+      Object.assign(last, { endCard: true, logo: true, props: [], label: '' });
+      releaseCard = { cover: basename(cover), title, artist: artist || null, tagline, generatedCover: cover !== song.cover };
+    }
+  }
   const pkg = await makeCommercial({ title: 'trend pack', shots: checked.shots, lineWavs, seconds: Number(seconds), shapes: ['9:16'], outDir, base, cutSeconds: null,
-    ...(fps ? { fps } : {}), style: 'shortform', shortform: { hook, ...(bands ? { bands } : {}) }, isCancelled });
+    ...(fps ? { fps } : {}), style: 'shortform', shortform: { hook, ...(bands ? { bands } : {}) }, isCancelled,
+    ...(music ? { music, song: songInfo } : {}), ...(brand ? { brand, endCardFrames: outDir } : {}) });
   const v = pkg.shapes?.['9:16'];
   if (!v) throw new Error('the 9:16 video was not made');
+  if (releaseCard) Object.assign(releaseCard, { ok: !!v.endCard?.ok, boxes: v.endCard?.boxes || null, problems: v.endCard?.problems || ['no end card was checked'], frame: v.endCard ? `${base}-9x16-endcard.png` : null });
   return {
     hook, hooks, hookChoice, captions, notes,
+    ...(music ? { music: { kind: 'song', file: basename(music), window: songInfo.window, fromInstrumental: hookInfo.fromInstrumental, measured: hookInfo.measured, judged: { ok: hookInfo.judged.ok, detail: hookInfo.judged.detail }, pick: hookInfo.window, bed: pkg.music || null } } : {}),
+    ...(releaseCard ? { releaseCard } : {}),
     video: { path: join(outDir, v.file), seconds: v.seconds, loudness: v.measured, checks: v.checks, ok: !!pkg.ok, problems: pkg.problems || [], shots: checked.shots, lineWavs },
     sources, sourceTitles,
     topic: { key: topic?.key ?? null, label: asData(topic?.label, 300), score: Number(topic?.score) },

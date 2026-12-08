@@ -79,3 +79,19 @@ test('review model: a song release groups its sound and its 9:16 videos; other f
   assert.equal(playerOf({ name: 'x.m4a' }), 'audio');
   assert.deepEqual(reviewableJobs([{ id: 'make-aaaa1111', style: 'commercial', status: 'completed', request: 'a spot' }, { id: 'make-bbbb2222', style: 'flat', request: 'a film' }, { id: 'make-cccc3333', style: 'release', title: 'Song', status: 'failed' }, { id: 'look-1', style: 'commercial' }]).map(j => j.id), ['make-aaaa1111', 'make-cccc3333']);
 });
+
+test('review model (R6): a release\'s stems get their own group with download links, shown but not judged against −14 LUFS', () => {
+  const stem = (n, I, tp) => ({ name: `two-wheels-stem-${n}.wav`, kind: 'audio', role: `stem: ${n} (32-bit float WAV)`, stem: n, seconds: 180.5, measured: { integrated: I, truePeak: tp } });
+  const rel = { kind: 'release', title: 'Two Wheels', job: 'make-rel00002', ok: true, problems: [], notes: [], files: [
+    { name: 'two-wheels.wav', kind: 'audio', role: 'master (24-bit WAV)', seconds: 180.5, measured: { integrated: -14, truePeak: -1.6 } },
+    stem('vocals', -19.2, -4.1), stem('drums', -20.5, -3.3), stem('bass', -22.8, -7.9), stem('other', -18.9, 0.4),
+    { name: 'two-wheels-instrumental.wav', kind: 'audio', role: 'instrumental (all but the vocals, 32-bit float WAV)', stem: 'instrumental', seconds: 180.5, measured: { integrated: -15.1, truePeak: -2 } }], captionsPreview: {}, approval: null };
+  const m = reviewModel(rel);
+  assert.deepEqual(m.groups.map(g => g.key), ['stems', 'audio']);
+  const g = m.groups[0];
+  assert.equal(g.stems, true);
+  assert.deepEqual(g.files.map(f => f.stem), ['vocals', 'drums', 'bass', 'other', 'instrumental']);
+  for (const f of g.files) { assert.equal(f.lufsOk, null, `${f.name}: loudness is not judged`); assert.match(f.url, /^\/api\/studio\/create\/make-rel00002\/files\/two-wheels-/); }
+  assert.equal(g.files[0].peakOk, true); assert.equal(g.files[3].peakOk, false, 'a stem over 0 dBTP is flagged'); assert.equal(g.files[3].ok, false);
+  assert.deepEqual(m.summary.offTarget, ['two-wheels-stem-other.wav']); assert.equal(m.summary.measured, 1); assert.equal(m.summary.stems, 5);
+});

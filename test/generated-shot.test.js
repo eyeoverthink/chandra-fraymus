@@ -233,6 +233,41 @@ test('a commercial whose card is busy: the flat shot is drawn, the package is ok
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// merge of R6 M1 (branded short-form) with M2 (generated shots): generated footage on a branded short-form still gets
+// the short-form overlay (karaoke caption, logo bug) and the end card stays checked inside the safe zone
+test('a branded short-form with a generated shot: the clip under the short-form overlay, every check ok, end card in the safe zone', { skip: !hasFfmpeg && 'no ffmpeg' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gensf-'));
+  try {
+    const lc = createCanvas(400, 400), g = lc.getContext('2d'); g.fillStyle = '#111111'; g.beginPath(); g.arc(200, 200, 190, 0, 7); g.fill();
+    const logo = join(dir, 'logo.png'); writeFileSync(logo, lc.toBuffer('image/png'));
+    const brand = { name: 'Halo', logo, colors: { accent: '#d4af37', panel: '#111111' }, tagline: 'Hear what matters' };
+    const script = commercialScript(BRIEF, { seconds: 15, brand, briefText: 'Halo headphones' });
+    assert.equal(script.ok, true, script.reason);
+    const wavs = script.shots.map((s, i) => { const p = join(dir, `l${i}.wav`); writeFileSync(p, writeWav(speechLike(2.2 + 0.2 * i, { seed: i + 3 }))); return p; });
+    const lease = fakeLease(), calls = [];
+    const r = await makeCommercial({ title: 'Halo', shots: script.shots, lineWavs: wavs, seconds: 15, shapes: ['9:16'], outDir: join(dir, 'out'), base: 'spot', brand, cutSeconds: null, fps: 6, style: 'shortform',
+      generatedShot: { beats: [2], briefText: 'Halo headphones', deps: { lease, generate: fakeGenerator(dir, calls) } } });
+    assert.equal(r.ok, true, r.problems.join('; '));
+    assert.equal(r.generated.shots[0].status, 'generated');
+    const s = r.shapes['9:16'];
+    for (const c of s.checks) assert.ok(c.ok || !c.hard, `${c.name}: ${c.detail}`);
+    for (const n of ['text clears the safe zone', 'a new beat every 3–5 s', 'captions are karaoke, word by word', 'end card: logo, product and text do not overlap']) assert.equal(s.checks.find(c => c.name === n)?.ok, true, n);
+    assert.ok(s.shortform.boxes.some(b => b.kind === 'logo bug'));
+    const safe = { x: 65, y: 240, w: 845, h: 1260 }, lb = s.endCard.boxes.logo;
+    assert.ok(lb.x >= safe.x && lb.y >= safe.y && lb.x + lb.w <= safe.x + safe.w && lb.y + lb.h <= safe.y + safe.h, JSON.stringify(lb));
+    // mid-shot 3 (the generated one): the clip fills the frame, the brand's dark logo bug sits over the clip's blue half
+    const span = s.generated[0].span, at = (span.from + span.to) / 2, path = join(dir, 'out', s.file), w = 1080;
+    const raw = spawnSync('ffmpeg', ['-v', 'error', '-ss', String(at), '-i', path, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], { maxBuffer: 64 * 1024 * 1024 }).stdout;
+    const px = (x, y) => { const i = (Math.round(y) * w + Math.round(x)) * 3; return [raw[i], raw[i + 1], raw[i + 2]]; };
+    const R = px(w * 0.6, 960), bug = s.shortform.boxes.find(b => b.kind === 'logo bug').box, B = px(bug.x + bug.w / 2, bug.y + bug.h / 2);
+    assert.ok(R[2] > 150 && R[0] < 90, `the clip's blue is on screen (${R})`);
+    assert.ok(B[0] < 60 && B[1] < 60 && B[2] < 60, `the logo bug is drawn over the clip (${B})`);
+    // a caption group over the clip in the short-form band (white or gold text)
+    let bright = 0; for (let x = 65; x < 910; x += 2) for (let y = 1370; y < 1490; y += 6) { const c = px(x, y); if (c[0] > 200 && c[1] > 170) bright++; }
+    assert.ok(bright > 10, `karaoke caption pixels over the clip (${bright})`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('the request option: off unless asked, beats and waits bounded', async () => {
   const { generatedShotOption } = await import('../server/media/make.js');
   assert.equal(generatedShotOption(undefined), null);

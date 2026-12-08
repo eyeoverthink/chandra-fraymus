@@ -924,7 +924,8 @@ export function songSource(s) {
 /** Queue a one-call release of music job `song`: master, cut-downs (audio + 9:16 video), lyric video, clearance. */
 function queueRelease({ text, song, source, agentId }) {
   const s = getSong(song);
-  const plan = { request: text, kind: 'video', style: RELEASE_STYLE, song: String(song), release: true, decided: { style: { value: RELEASE_STYLE, why: 'a song release was asked for' } }, notes: [] };
+  const plan = { request: text, kind: 'video', style: RELEASE_STYLE, song: String(song), release: true, decided: { style: { value: RELEASE_STYLE, why: 'a song release was asked for' } }, notes: [],
+    ...(/\bstems?\b/i.test(String(text || '')) ? { stems: true } : {}) };
   const no = (reason, message) => ({ accepted: false, reason, message, plan, summary: message });
   if (!s) return no('no_song', `There is no music job ${clip(song, 60)}.`);
   if (s.status !== 'completed' || !s.file) return no('song_not_ready', `Song ${s.id} is ${s.status}; a release needs a finished song.`);
@@ -943,7 +944,9 @@ async function makeReleaseJob(id, plan) {
   const base = String(s.plan?.title || s.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'song';
   const r = await makeSongRelease({ source: songSource(s), outDir, base,
     song: { id: s.id, title: s.plan?.title, lyrics: s.plan?.lyrics, instrumental: !!s.plan?.instrumental, bpm: knownTempo(s), seed: s.check?.tries?.at(-1)?.seed ?? null, segments: s.check?.heard?.transcript || null, recall: s.check?.heard?.recall ?? null },
-    onProgress: stage => setJob(id, { stage }) });
+    onProgress: stage => setJob(id, { stage }),
+    // stems (Demucs, CPU, stems.js) when the request asks for them or CHANDRA_RELEASE_STEMS=1; off otherwise
+    stems: plan.stems === true || process.env.CHANDRA_RELEASE_STEMS === '1' });
   writeFileSync(join(dir, 'lineage.json'), JSON.stringify({ job: id, request: plan.request, plan, song: s.id, result: r, madeAt: new Date().toISOString() }, null, 2), 'utf8');
   writePackageManifest(outDir, releaseManifest(r, { title: s.plan?.title || s.id, job: id, song: s.id }));
   if (!r.ok) throw new Error(`the release was made but failed its checks (${r.problems.slice(0, 3).join('; ')}); it is kept for review in ${outDir}`);

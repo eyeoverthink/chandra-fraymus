@@ -106,3 +106,49 @@ test('commercial.js endCardCheck: settled end-card frame per shape from a timeli
     assert.equal(await endCardCheck({ shots: shots.slice(0, 1), format: '16:9', timeline, brand: { logo } }), null, 'no end card, no check');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ── R6 (client 4, Halo): short-form with a brand kit — the end card inside the 9:16 safe zone, beats on the end card ──
+test('short-form end card: inside the safe zone (top 240, bottom 420, right 170, left 65) and above the karaoke caption band', async () => {
+  const { safeRect, captionBand, planBeats, beatGaps } = await import('../server/media/flat/shortform.js');
+  const S = safeRect(1080, 1920), inS = b => b.x >= S.x - 0.5 && b.y >= S.y - 0.5 && b.x + b.w <= S.x + S.w + 0.5 && b.y + b.h <= S.y + S.h + 0.5;
+  for (const pa of ASPECTS) for (const tagline of ['', 'Hear only what matters']) {
+    const L = endCardLayout('9:16', { logoAspect: 1, productAspect: pa, tagline, bands: {} });
+    assert.deepEqual(endCardOverlaps(L), [], `product ${pa} tagline "${tagline}"`);
+    assert.deepEqual(L.safe, { x: 65, y: 240, w: 845, h: 1260 });
+    // the logo and product pop (backOut overshoot); the tagline fades in at its own size
+    for (const n of ['logo', 'product']) if (L[n]) assert.ok(inS(scaleBox(L[n], POP_OVERSHOOT)), `${n} at the pop overshoot stays inside the safe zone: ${JSON.stringify(L[n])}`);
+    if (L.tagline) assert.ok(inS(L.tagline), `the tagline stays inside the safe zone: ${JSON.stringify(L.tagline)}`);
+    assert.deepEqual(L.caption, captionBand(1080, 1920));
+    assert.ok(inS(L.caption), 'the caption band is inside the safe zone');
+  }
+  // the plain end card is unchanged when no bands are given
+  assert.deepEqual(endCardLayout('9:16', { logoAspect: 1, productAspect: 0.5 }).safe, { x: 86.4, y: 192, w: 907.2, h: 1536 });
+  // the audit's unit test: planBeats with skip=[last] and a 6 s last span gives worst gap ≤ 5, and the end card never zooms
+  const spans = [{ from: 0, to: 3.2 }, { from: 3.2, to: 6.4 }, { from: 6.4, to: 9 }, { from: 9, to: 15 }];
+  const beats = planBeats(spans, 15, { skip: [3] }), gaps = beatGaps(beats, 15);
+  assert.ok(Math.max(...gaps) <= 5 + 1e-9, `gaps ${gaps}`);
+  const card = beats.filter(b => b.shot === 3);
+  assert.deepEqual(card.map(b => b.kind), ['cut', 'card']); assert.ok(card.every(b => b.zoom === 1), 'the end card never zooms');
+});
+
+test('short-form end-card frame check: logo, product, tagline and the karaoke caption share no pixel; the PNG is written', async () => {
+  const shot = { setting: 'sunset', props: [], cast: [{ who: 'nilo', feel: 'proud', at: 'left', act: 'cheer' }], camera: 'rise', label: '', say: 'Halo. Try a pair today.', logo: true, product: true, endCard: true };
+  for (const pa of [0.43, 1, 2.2]) {
+    const r = await checkEndCardFrame({ shot, format: '9:16', assets: assets(pa), caption: { words: ['Try', 'a', 'pair'], hot: 2 }, tagline: 'Hear only what matters', png: true, shortform: { bands: {} } });
+    assert.equal(r.ok, true, `${pa}: ${r.problems.join('; ')}`);
+    for (const n of ['logo', 'product', 'caption', 'tagline']) assert.ok(r.pixels[n]?.pixels > 100, `${pa}: ${n} was drawn`);
+    assert.ok(r.pixels.caption.y >= 240 && r.pixels.caption.y + r.pixels.caption.h <= 1500, `the caption is the short-form one, inside the bands: ${JSON.stringify(r.pixels.caption)}`);
+    assert.ok(r.png.length > 10_000);
+  }
+});
+
+test('brandLook: brand colours and typeface for the short-form overlay, malformed values ignored, no brand = the default look', async () => {
+  const { brandLook, DEFAULT_LOOK } = await import('../server/media/flat/shortform.js');
+  assert.deepEqual(brandLook(null), { ...DEFAULT_LOOK });
+  const l = brandLook({ colors: { accent: '#d4af37', panel: '#111111' }, font: 'Segoe UI' });
+  assert.equal(l.accent, '#d4af37'); assert.equal(l.panel, 'rgba(17,17,17,0.88)'); assert.equal(l.text, '#ffffff'); assert.match(l.font, /^'Segoe UI', /);
+  const light = brandLook({ colors: ['#f5f5f5', '#e63946'] });
+  assert.equal(light.accent, '#e63946'); assert.equal(light.text, DEFAULT_LOOK.ink, 'dark type on a light panel');
+  const bad = brandLook({ colors: { accent: 'red; drop', panel: 'url(x)' }, font: "Arial'); evil", fontFile: '../../nope.exe' });
+  for (const k of ['accent', 'panel', 'text', 'font']) assert.equal(bad[k], DEFAULT_LOOK[k], k);
+});

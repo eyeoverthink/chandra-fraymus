@@ -7,7 +7,8 @@
  *
  * Why (R4 audit 2026-12-07, client 6 D1/D2): the master, the cuts, the lyric video and the clearance were separate
  * calls, the cuts were audio only, and the song's lossless source was not kept beside the MP3.
- * CPU only: ffmpeg and @napi-rs/canvas; no model, no graphics card.
+ * CPU only: ffmpeg and @napi-rs/canvas; no model, no graphics card. With `stems: true` (R6, client 6 gap 1) the master
+ * is also split into vocals / drums / bass / other and an instrumental by Demucs (stems.js) — a local model, still CPU.
  */
 import { spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
@@ -20,6 +21,10 @@ import { renderLyricVideo, lyricSections } from './lyric-video.js';
 import { buildClearance, verifyClearance } from './clearance.js';
 import { measureFileLoudness } from './loudness.js';
 import { probeMedia } from './conform.js';
+import { splitStems } from './stems.js';
+
+/** A release's base name as a plain file stem (stems.js takes only [a-z0-9-]). Pure. */
+const safeBase = b => String(b || 'release').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'release';
 
 const ff = args => new Promise((res, rej) => {
   const p = spawn('ffmpeg', ['-hide_banner', '-nostats', '-y', ...args], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }); let err = '';
@@ -56,7 +61,7 @@ export async function cutVideo({ audio, cover, out, seconds, fps = 30 }) {
  * @param song       { id, title, lyrics, instrumental, bpm, seed, segments (Whisper), recall, artist }
  * @returns {{ ok, problems, files: [...manifest entries], lossless, master, cuts, lyric, clearance, verify, timings }}
  */
-export async function makeSongRelease({ source, song, outDir, base = 'release', lengths = CUTDOWN_LENGTHS, lyricVideo = true, model = { name: 'ace-step-1.5-turbo' }, index = [], onProgress = null }) {
+export async function makeSongRelease({ source, song, outDir, base = 'release', lengths = CUTDOWN_LENGTHS, lyricVideo = true, model = { name: 'ace-step-1.5-turbo' }, index = [], onProgress = null, stems = false }) {
   if (!source || !existsSync(source)) throw new Error('the song file is not on disk');
   mkdirSync(outDir, { recursive: true });
   const work = join(outDir, `.release-${randomUUID().slice(0, 8)}`); mkdirSync(work, { recursive: true });
@@ -75,6 +80,17 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
     files.push({ name: master.files.wav, kind: 'audio', role: 'master (24-bit WAV)', seconds: +(await probeMedia(masterWav)).seconds.toFixed(3), measured: brief(master.measured.wav) },
       { name: master.files.mp3, kind: 'audio', role: 'master (MP3 320k)', measured: brief(master.measured.mp3) }, { name: master.files.aac, kind: 'audio', role: 'master (AAC 320k)', measured: brief(master.measured.aac) });
     if (lossless) files.push({ name: lossless, kind: 'audio', role: 'as generated (lossless, unmastered)' });
+    // stems (asked for: `stems: true`, or { cfg } to name the Demucs install): vocals, drums, bass, other and the
+    // instrumental, split from the master by Demucs on the CPU, null-tested against it and measured (stems.js)
+    let stemsOut = null;
+    if (stems) {
+      step('stems');
+      try {
+        stemsOut = await time('stems', () => splitStems({ input: masterWav, packageDir: outDir, base: safeBase(base), ...(stems?.cfg ? { cfg: stems.cfg } : {}), onProgress: step }));
+        problems.push(...stemsOut.problems);
+        for (const f of stemsOut.files) files.push({ name: f.name, kind: 'audio', role: f.stem === 'instrumental' ? 'instrumental (all but the vocals, 32-bit float WAV)' : `stem: ${f.stem} (32-bit float WAV)`, stem: f.stem, seconds: f.seconds, measured: brief(f.measured) });
+      } catch (e) { problems.push(`stems: ${e.message}`); }
+    }
     step('cut-downs');
     const cuts = await time('cutdowns', () => makeCutdowns(masterWav, outDir, { bpm: song.bpm || null, base, lengths }));
     for (const c of cuts.cuts) {
@@ -112,9 +128,12 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
     if (!verify.ok) problems.push(`clearance: ${verify.problems.join('; ')}`);
     files.push({ name: clearanceName, kind: 'data', role: `clearance (signed, ${clearance.files.length} file hashes)` });
     const notes = [lossless ? `The lossless file the song was generated as is kept: ${lossless}.` : `The lossless file the song was generated as is not on disk (only ${basename(source)}): the master was made from that.`,
-      ...(lyric ? [lyric.note] : []), ...clearance.notProven.map(n => `Not proven: ${n}.`)];
+      ...(lyric ? [lyric.note] : []),
+      ...(stemsOut ? [`Stems split by Demucs ${stemsOut.separation.model} on the ${stemsOut.separation.device} in ${stemsOut.separation.seconds} s: the four sum back to the master with ${stemsOut.null.residualDb} dB of residual (limit ${stemsOut.null.limitDb} dB). Demucs's own outputs missed the mix by ${stemsOut.separation.rawResidualDb} dB; that difference is in the 'other' stem (other = mix − vocals − drums − bass).`] : []),
+      ...clearance.notProven.map(n => `Not proven: ${n}.`)];
     return { ok: problems.length === 0, problems, files, notes, lossless, master: { files: master.files, measured: master.measured, method: master.method }, analysis: { seconds: a.seconds, musicSeconds: a.musicSeconds, tempo: a.tempo },
-      cuts: cuts.cuts.map(c => ({ seconds: c.seconds, ok: c.ok, files: c.files, grid: c.grid })), lyric: lyric && { ok: lyric.ok, timing: lyric.timing, anchored: lyric.anchored, written: lyric.written, sync: lyric.sync, files: lyric.files },
+      cuts: cuts.cuts.map(c => ({ seconds: c.seconds, ok: c.ok, files: c.files, grid: c.grid })),
+      ...(stems ? { stems: stemsOut ? { ok: stemsOut.ok, files: stemsOut.files.map(f => f.name), null: stemsOut.null, separation: stemsOut.separation, instrumental: stemsOut.instrumental } : { ok: false } } : {}), lyric: lyric && { ok: lyric.ok, timing: lyric.timing, anchored: lyric.anchored, written: lyric.written, sync: lyric.sync, files: lyric.files },
       clearance: { file: clearanceName, files: clearance.files.length }, verify, timings: T };
   } finally { rmSync(work, { recursive: true, force: true }); }
 }

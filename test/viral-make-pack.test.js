@@ -294,8 +294,8 @@ test('PackQueue: tick drops topics waiting longer than maxAgeMs (default 2 h) an
   release.shift()({});
 });
 
-test('makeCommercial refuses a brand kit with style shortform (untested end card) before any work', async () => {
-  await assert.rejects(makeCommercial({ shots: [{ say: 'a b c' }], lineWavs: ['x.wav'], outDir: join(tmpdir(), 'never-made'), style: 'shortform', brand: { name: 'X', logo: 'logo.png' } }), /shortform.*brand/);
+test('makeCommercial no longer refuses a brand kit with style shortform (R6): it gets as far as checking the recorded lines', async () => {
+  await assert.rejects(makeCommercial({ shots: [{ say: 'a b c' }], lineWavs: [], outDir: join(tmpdir(), 'never-made'), style: 'shortform', brand: { name: 'X', logo: 'logo.png' } }), /0 recorded lines for 1 shots/);
 });
 
 test('a hostile headline stays quoted data: the block cannot be closed, the file name is a slug inside outDir, nothing throws', async () => {
@@ -433,5 +433,48 @@ test('slow: a real 15 s 9:16 trend-pack render passes the media checks and the s
     assert.equal(safe.ok, false, safe.detail);
     assert.equal(bad.ok, false);
     assert.ok(bad.problems.some(x => /safe zone/.test(x)));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// R6 (client 4, Halo gap 1): short-form with a brand kit — brand colours and logo in the overlay, the end card inside
+// the 9:16 safe zone, and beats on an end card held past 5 s (the audit's halo-sf15 failed with a 6.06 s stretch)
+test('slow: a branded 15 s short-form render passes every check, max beat gap ≤ 5 s, and the end-card overlap check', { skip: !hasFfmpeg && 'ffmpeg is not installed', timeout: 15 * 60_000 }, async () => {
+  const { createCanvas } = await import('@napi-rs/canvas');
+  const { commercialScript } = await import('../server/media/commercial.js');
+  const dir = mkdtempSync(join(tmpdir(), 'sf-brand-'));
+  try {
+    const lc = createCanvas(400, 400), g = lc.getContext('2d'); g.fillStyle = '#111111'; g.beginPath(); g.arc(200, 200, 190, 0, 7); g.fill(); g.fillStyle = '#d4af37'; g.font = 'bold 130px Arial'; g.textAlign = 'center'; g.fillText('H', 200, 245);
+    const logo = join(dir, 'logo.png'); writeFileSync(logo, lc.toBuffer('image/png'));
+    const pc = createCanvas(600, 600), p = pc.getContext('2d'); p.fillStyle = '#fff'; p.fillRect(0, 0, 600, 600); p.strokeStyle = '#111'; p.lineWidth = 34; p.beginPath(); p.arc(300, 300, 170, Math.PI, 0); p.stroke();
+    p.fillStyle = '#d4af37'; p.beginPath(); p.roundRect(100, 290, 90, 160, 30); p.fill(); p.beginPath(); p.roundRect(410, 290, 90, 160, 30); p.fill();
+    const product = join(dir, 'product.png'); writeFileSync(product, pc.toBuffer('image/png'));
+    const brand = { name: 'Halo', logo, product, colors: { accent: '#d4af37', panel: '#111111' }, tagline: 'Hear only what matters' };
+    const S = (say, where, show, who) => ({ say, where, show, who: [{ who, feel: 'happy' }] });
+    const script = commercialScript({ title: 'Halo', shots: [
+      S('The city never stops shouting, not even on the train.', 'city', ['car'], 'nilo'),
+      S('Put on Halo and the noise simply disappears.', 'city', ['headphones'], 'nilo'),
+      S('Studio sound, tuned by engineers who mix records.', 'lab', ['gear'], 'prof'),
+      S('Halo. Hear only what matters.', 'sunset', ['logo'], 'nilo')] }, { seconds: 15, brand, briefText: 'Halo headphones, noise cancelling, studio sound' });
+    assert.equal(script.ok, true, script.reason);
+    // short lines leave the end card held well past 5 s: the shape of the audit's failing render
+    const wavs = script.shots.map((s, i) => { const f = join(dir, `l${i}.wav`); writeFileSync(f, writeWav(speechLike([2.2, 2.0, 2.0, 1.4][i], { seed: i + 7 }))); return f; });
+    const r = await makeCommercial({ title: 'Halo', shots: script.shots, lineWavs: wavs, seconds: 15, shapes: ['9:16'], outDir: join(dir, 'out'), base: 'halo-sf', brand, cutSeconds: null, fps: 10, style: 'shortform', endCardFrames: dir });
+    assert.equal(r.ok, true, r.problems.join('; '));
+    const s = r.shapes['9:16'];
+    for (const c of s.checks) assert.ok(c.ok || !c.hard, `${c.name}: ${c.detail}`);
+    const byName = Object.fromEntries(s.checks.map(c => [c.name, c]));
+    for (const n of ['length is what was asked', 'loudness is on target', 'text clears the safe zone', 'hook card on frame 1', 'captions are karaoke, word by word', 'a new beat every 3–5 s', 'loop ending: the last frame returns to the first', 'end card: logo, product and text do not overlap']) {
+      assert.equal(byName[n]?.ok, true, `${n}: ${byName[n]?.detail}`);
+    }
+    assert.ok(Math.max(...s.shortform.gaps) <= 5 + 1e-6, `gaps ${s.shortform.gaps}`);
+    assert.ok(s.shortform.beats.some(b => b.kind === 'card'), 'the end card ran past 5 s and got a card beat');
+    assert.ok(s.shortform.boxes.some(b => b.kind === 'logo bug'), 'the brand logo is in the overlay');
+    const ec = s.endCard, safe = { x: 65, y: 240, w: 845, h: 1260 };
+    assert.equal(ec.ok, true, ec.problems.join('; '));
+    for (const n of ['logo', 'product', 'tagline']) { const b = ec.boxes[n]; assert.ok(b && b.x >= safe.x && b.y >= safe.y && b.x + b.w <= safe.x + safe.w && b.y + b.h <= safe.y + safe.h, `${n} inside the safe zone: ${JSON.stringify(b)}`); }
+    assert.ok(existsSync(join(dir, 'halo-sf-9x16-endcard.png')));
+    const path = join(dir, 'out', s.file), pr = probe(path), m = ebur(path);
+    assert.ok(Math.abs(Number(pr.format.duration) - 15) <= 0.05, `${pr.format.duration} s`);
+    assert.ok(Math.abs(m.integrated + 14) <= 1, `${m.integrated} LUFS`); assert.ok(m.truePeak <= -1, `${m.truePeak} dBTP`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
