@@ -1,0 +1,135 @@
+/**
+ * Cartoon show — the decisions that need no machine (2026-12-07, Dan Kieft's animated-show method on local tools;
+ * spec docs/superpowers/specs/2026-12-07-cartoon-show-design.md). Pure: no DB, no network, no clock.
+ *
+ * One written 2D-sitcom style (traits only, never a show's name), pasted unchanged into every prompt; prompt builders
+ * for character sheets, prop sheets, location plates and per-shot animation; the vision check that accepts flat
+ * cartoon art (the photo cast's judgeView refuses anything that is not a photograph); scale; shot timing.
+ */
+import { coloursAgree, colourFamily } from '../looks/turnaround.js';
+import { FRANCHISE_CHARACTERS } from '../looks/recipes.js';
+import { withSeries } from '../series.js';
+
+export const SITCOM_2D = Object.freeze({
+  style: 'original 2D animated sitcom look: thick even dark outlines, simple rounded shapes, large white oval eyes with small dot pupils, '
+    + 'flat colour fills with at most one hard cel shadow, a limited warm palette of mustard, teal, brick red and cream, '
+    + 'clean readable silhouettes, plain uncluttered backgrounds drawn in the same flat way',
+  finish: 'broadcast television softness, a faint halo along the outlines, fine film grain, restrained video compression',
+  exclusions: 'photograph, photorealistic, 3d render, cgi, realistic skin texture, gradient shading, text, captions, watermark, logo, signature',
+});
+
+// Proper names only: the recipe aliases also hold ordinary style words (brick, stencil, watercolour, cinematic), which
+// a prompt may use freely; these are the shows, studios, films and creators among them.
+const PROPER_ALIASES = ['miyazaki', 'hayao', 'ghibli', 'tezuka', 'astro boy', 'dragon ball', 'dbz', 'toriyama', 'super saiyan', 'spider-verse',
+  'arcane', 'fortiche', 'klimt', 'mia and me', 'hokusai', 'hiroshige', 'samurai jack', 'kubo', 'over the garden wall', 'fleischer',
+  'fantastic planet', 'tekkonkinkreet', 'red turtle', 'waltz with bashir', 'scanner darkly', 'kurzgesagt', 'lego', 'minifig', 'warhol',
+  'banksy', 'peanuts', 'schulz', 'snes', 'super nintendo', 'sega genesis', 'mega drive', 'linkedin', 'reddit', 'simpsons', 'springfield',
+  'groening', 'pixar', 'dreamworks', 'disney', 'toy story', 'incredibles', 'game boy', 'gameboy', 'futurama', 'family guy', 'south park',
+  'king of the hill', 'bobs burgers', "bob's burgers", 'rick and morty', 'cartoon network', 'nickelodeon', 'hanna-barbera', 'looney tunes'];
+const SHOW_NAMES = [...new Set([...FRANCHISE_CHARACTERS, ...PROPER_ALIASES])].sort((a, b) => b.length - a.length);
+/** The first show, franchise character or creator name in a text, else null. */
+export function namesAShow(text) {
+  const s = ` ${String(text || '')} `;
+  for (const name of SHOW_NAMES) {
+    const re = new RegExp(`(^|[^\\p{L}])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/-/g, '[- ]?')}(?=[^\\p{L}]|$)`, 'iu');
+    if (re.test(s)) return name;
+  }
+  return null;
+}
+
+const styled = (p, n = '') => ({ prompt: `${p}. ${SITCOM_2D.style}. ${SITCOM_2D.finish}`, negative: [n, SITCOM_2D.exclusions].filter(Boolean).join(', ') });
+const REF_SCENES = [
+  'a small cluttered kitchen in the morning, a kettle on the stove, no people',
+  'a quiet suburban street with two houses and a parked car, late afternoon',
+  'two original characters talking at a kitchen table, a man and a small boxy robot',
+  'close-up of an original middle-aged man looking surprised',
+  'an old laptop on a workbench in a garage',
+  'a living room with a couch and a window, evening light',
+];
+/** n reference scenes in the written style (a series is measured from these). */
+export function refPrompts(n = 5) {
+  return Array.from({ length: Math.max(1, Math.min(REF_SCENES.length, n)) }, (_, i) => styled(REF_SCENES[i], 'crowd, many characters'));
+}
+
+// A sheet prompt: the written style first (it holds even with a series that has no style), then the series blocks.
+const sheet = (body, series, negative, size) => {
+  const base = styled(body, negative);
+  return { ...withSeries(base.prompt, base.negative, series), ...size };
+};
+export const SHEET_GREY = 'plain flat mid-grey background';
+export function characterSheetPrompt(desc, series) {
+  return sheet(`character model sheet: three views of the same character side by side with wide empty gaps between them, left to right: facing the camera, turned three-quarters, in side profile; same scale, full body head to feet, standing straight, ${SHEET_GREY}. The character: ${desc}`,
+    series, 'background scenery, extra characters, overlapping figures, cropped feet', { width: 1536, height: 768 });
+}
+export function propSheetPrompt(desc, series) {
+  return sheet(`prop model sheet: the same object shown twice side by side with a wide empty gap, left: front view, right: side view; same scale, ${SHEET_GREY}. The object: ${desc}`,
+    series, 'hands, people, background scenery, extra objects', { width: 1536, height: 768 });
+}
+export function locationPlatePrompt(desc, series) {
+  return sheet(`empty set, background layout for an animated show, fixed camera at eye level, wide shot, open floor space in the middle for the characters, no people, no characters. The place: ${desc}`,
+    series, 'people, characters, person, robot, animals', { width: 1344, height: 768 });
+}
+
+/** One shot's motion prompt for Wan: camera, numbered actions, performance, consistency. */
+export function animationPrompt({ camera = 'medium shot, camera held still', actions = [], speaker = null, speakerKind = null, line = '', consistency = '' }) {
+  const steps = actions.map((a, i) => `${i + 1}. ${a}`).join(' ');
+  const talk = !speaker ? ''
+    : speakerKind === 'robot' ? `${speaker} is talking: it has no mouth and keeps its head still while it talks, only a small glow on its face screen.`
+    : `${speaker} is talking and faces away from the camera, so the mouth is not seen.`;
+  return styled(`${camera}. ${steps} ${talk} ${consistency} The characters keep the same shapes, colours and outlines throughout.`.replace(/\s+/g, ' ').trim(),
+    'morphing, melting, extra limbs, changing shape, changing colours, lip sync, talking mouth close-up, text, camera shake');
+}
+
+/** What the vision model is asked about a cartoon panel (the photo reader has no robot and no style choice). */
+export const CARTOON_VIEW_PROMPT = 'Look at this picture and answer ONLY with JSON: {"figures": <number of characters or objects shown>, '
+  + '"kinds": [one of "person", "robot", "animal", "object" for each], "style": one of "cartoon", "illustration", "anime", "photograph", "3d render", '
+  + '"facing": one of "front", "three-quarter", "side", "back", "colours": {"<part or garment>": "<colour>"}}.';
+
+/** Judge one cartoon panel from CARTOON_VIEW_PROMPT's answer against its description. */
+export function judgeCartoonView(seen, description = '', { kind = 'character' } = {}) {
+  const problems = [];
+  const style = String(seen?.style || '').toLowerCase();
+  if (!style) problems.push('the style was not read');
+  else if (/photo|3d|render|cgi/.test(style)) problems.push(`it is ${style}, not flat cartoon art`);
+  else if (!/cartoon|illustration|anime|2d/.test(style)) problems.push(`it is ${style}, not cartoon art`);
+  const n = Number(seen?.figures);
+  if (kind === 'location') { if (n > 0) problems.push(`the empty set shows ${n} figure(s)`); }
+  else if (n !== 1) problems.push(`the panel shows ${Number.isFinite(n) ? n : 'an unknown number of'} figures, not one`);
+  const text = String(description).toLowerCase();
+  for (const [part, colour] of Object.entries(seen?.colours || {})) {
+    const p = String(part).toLowerCase().trim();
+    if (!p || !text.includes(p)) continue;
+    const m = text.match(new RegExp(`([a-z-]+)\\s+${p.replace(/[^a-z ]/g, '')}`));
+    const want = m ? colourFamily(m[1]) : null;
+    if (want && !coloursAgree(want, colourFamily(String(colour)))) problems.push(`the ${p} is ${colour}, the description says ${m[1]}`);
+  }
+  return { ok: problems.length === 0, problems };
+}
+
+/** Heights as a share of the frame: the man 0.62, the robot 0.6 of him, props by their size in cm against 180 cm. */
+export const MAN_SHARE = 0.62, ROBOT_OF_MAN = 0.6, MAN_CM = 180;
+export function scaleFor(cast) {
+  const out = new Map();
+  for (const c of cast) {
+    if (c.kind === 'robot') out.set(c.name, MAN_SHARE * ROBOT_OF_MAN);
+    else if (c.kind === 'product') {
+      const m = String(c.answers?.size || '').match(/(\d+(?:\.\d+)?)\s*(cm|m|in|inch|inches)\b/i);
+      const cm = m ? Number(m[1]) * ({ cm: 1, m: 100 }[m[2].toLowerCase()] || 2.54) : 30;
+      out.set(c.name, MAN_SHARE * cm / MAN_CM);
+    } else out.set(c.name, MAN_SHARE);
+  }
+  return out;
+}
+
+/** Shot lengths: a shot lasts as long as its clip or its line + 0.4 s, whichever is longer; the rest is a held frame. */
+export const LINE_PAD = 0.4;
+export function shotTimeline(shots) {
+  let start = 0;
+  return shots.map(s => {
+    const clip = Number(s.clipSeconds) || 0, line = Number(s.lineSeconds) || 0;
+    const seconds = Math.round(Math.max(clip, line ? line + LINE_PAD : 0) * 1000) / 1000;
+    const out = { start: Math.round(start * 1000) / 1000, clipSeconds: clip, lineSeconds: line, holdSeconds: Math.round(Math.max(0, seconds - clip) * 1000) / 1000, seconds };
+    start += seconds;
+    return out;
+  });
+}
