@@ -1031,26 +1031,14 @@ async function driveRun(runId, depth = 0) {
     }
   }
 
-  // Perspective auto-assess: frame the run before the agent starts (top-level only). Not for a private agent: it would
-  // hand the person's words to another store unsealed.
-  if (depth === 0 && lastUserMsg?.content && !privateAgent) {
-    try {
-      const assessment = await Promise.race([
-        assessSituation({ task: lastUserMsg.content, agentId: agent.id, context: `agent=${agent.name}, role=${agent.role || 'general'}` }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('perspective timeout')), 8000)),
-      ]);
-      if (assessment.perspectives?.length) {
-        broadcastFn('perspective', { type: 'auto_assess', runId, agentId: agent.id, perspectives: assessment.perspectives, confidence: assessment.confidence });
-        ledger.record('fleet.perspective_auto', { agent: agent.id, perspectives: assessment.perspectives, pattern: assessment.pattern_match, runId }, 'fleet');
-      }
-    } catch (_) {}
-  }
-
   // Owned routes (eyeoverthink-agency skill-first routing): a request Chandra already owns is answered by its learned
   // tool call instead of the model's first reply. Top-level, non-group runs only; the call still runs through
   // approvals, receipts and deadlines below. Every top-level decision is recorded with its reason.
   // A private or clinical agent is never answered by a learned route: the route's decision log keeps the task text, and a
   // route's reply would skip the clinical check on the model's words.
+  // Decided BEFORE the perspective framing below: that framing is a model call for the model's benefit, and a routed run
+  // asks no model (measured 2026-12-08: a sum answered by its skill with 0 model calls still took 8 s, all of it the
+  // framing call running into its timeout before routing looked).
   let ownedCall = null, routedThisRun = false, routedSkill = null;
   if (depth === 0 && !(run.steps > 0) && !fanoutRuns.has(runId) && lastUserMsg?.content && !privateAgent && !clinical) {
     const route = routeFor(lastUserMsg.content, { permitted: new Set(permitted.map(t => t.name)) });
@@ -1062,6 +1050,21 @@ async function driveRun(runId, depth = 0) {
       ledger.record('fleet.owned_route', { agent: agent.id, runId, tool: route.tool, kind: route.kind, why: route.why }, 'fleet');
       broadcastFn('fleet', { type: 'owned_route', runId, agentId: agent.id, tool: route.tool, kind: route.kind, why: route.why });
     }
+  }
+
+  // Perspective auto-assess: frame the run before the agent starts (top-level only). Not for a private agent: it would
+  // hand the person's words to another store unsealed. Not for a routed run (see above).
+  if (depth === 0 && lastUserMsg?.content && !privateAgent && !routedThisRun) {
+    try {
+      const assessment = await Promise.race([
+        assessSituation({ task: lastUserMsg.content, agentId: agent.id, context: `agent=${agent.name}, role=${agent.role || 'general'}` }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('perspective timeout')), 8000)),
+      ]);
+      if (assessment.perspectives?.length) {
+        broadcastFn('perspective', { type: 'auto_assess', runId, agentId: agent.id, perspectives: assessment.perspectives, confidence: assessment.confidence });
+        ledger.record('fleet.perspective_auto', { agent: agent.id, perspectives: assessment.perspectives, pattern: assessment.pattern_match, runId }, 'fleet');
+      }
+    } catch (_) {}
   }
 
   let narrationNudges = 0, loadNudged = false, skillFallback = null;
@@ -1108,7 +1111,9 @@ async function driveRun(runId, depth = 0) {
         : `\n\nTools: only the ${tools.length} tools attached to this step are allowed for you. Never describe a tool result you did not get from a real call.`);
     // fitted to the machines that can take it: a prompt larger than every reachable window is never sent to be cut
     const fitArgs = { agent, userId, taskText: typeof lastUser?.content === 'string' ? lastUser.content : '', tail, tools, selected: selectedNames, model: runModel, runId, step };
-    let fit = ownedCall ? null : await fittedPrompt({ ...fitArgs, history: getHistory(run.thread_id) });
+    // no prompt is built for the owned call, nor on the step where a routed skill can reply by itself (it took 3.5 s);
+    // the fallback below builds it when the skill cannot answer
+    let fit = (ownedCall || routedSkill) ? null : await fittedPrompt({ ...fitArgs, history: getHistory(run.thread_id) });
 
     // a crystallized skill's result is the answer: reply with it directly — a model copying a number can garble it
     // (measured: the right 7006652 from the tool came back as "70066512" in the model's wording)
