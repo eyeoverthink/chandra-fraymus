@@ -111,12 +111,12 @@ export async function createClinicSite(slug, { name, city, region, requestUrl, b
 }
 
 /** A site from a short brief (server/media/site-spec.js): starter per vertical, the model fills copy when one answers. */
-export async function createSiteFromBrief(slug, brief, { by = 'brief', chat = null, useModel = false } = {}) {
+export async function createSiteFromBrief(slug, brief, { by = 'brief', chat = null, useModel = false, strictTranslations = false } = {}) {
   slug = slugOf(slug);
   if (!slug) throw err('slug is required');
   const { briefToSpec } = await import('../media/site-spec.js');
   const media = join(siteDir(slug), 'media');
-  const { spec, report } = await briefToSpec(brief, { imageDir: media, chat, useModel });
+  const { spec, report } = await briefToSpec(brief, { imageDir: media, chat, useModel, strictTranslations });
   return { ...importSite(slug, spec, { baseDir: media, by }), brief: report };
 }
 
