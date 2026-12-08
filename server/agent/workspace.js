@@ -105,9 +105,10 @@ export function planReplace(file, { find, replace }) {
   }
   if (start < 0) {
     const error = new AgentError('replace_not_found', `The exact find text was not found in ${file.path}`);
-    const near = nearMatches(file.text, find);
-    error.details = { path: file.path, currentHash: file.sha256, totalLines: file.text.split(/\r\n|\n|\r/).length, nearMatches: near,
-      next: near.length ? 'find must match the file exactly, including spaces and quotes. Copy the text from the nearest match (or workspace.read the lines) and call workspace.replace again, or rewrite the whole file with workspace.write overwrite:true.' : 'Nothing similar is in the file. workspace.read it first, or rewrite the whole file with workspace.write overwrite:true.' };
+    const near = nearMatches(file.text, find), totalLines = file.text.split(/\r\n|\n|\r/).length;
+    // gauntlet r7 P1: on a small file the model repeated the same failing find; tell it to rewrite the file instead
+    error.details = { path: file.path, currentHash: file.sha256, totalLines, nearMatches: near,
+      next: totalLines <= 150 ? `Do not retry this find text (find must match the file exactly, and it did not). ${file.path} is only ${totalLines} lines: rewrite it WHOLE with one workspace.write {path, content, overwrite:true} (the complete file${file.text.length <= 3000 ? ', starting from currentContent below' : ''}).` : near.length ? 'find must match the file exactly, including spaces and quotes. Copy the text from the nearest match (or workspace.read the lines) and call workspace.replace again, or rewrite the whole file with workspace.write overwrite:true.' : 'Nothing similar is in the file. workspace.read it first, or rewrite the whole file with workspace.write overwrite:true.' };
     if (file.text.length <= 3000) error.details.currentContent = file.text;
     throw error;
   }

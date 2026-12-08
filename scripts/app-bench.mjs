@@ -196,7 +196,7 @@ async function main() {
   const db = new DatabaseSync(path.join(DATA, 'agent.db'));
   const agent = createAgentService({ db, workspace: WS, fetchImpl: fetch, pool: provider });
   // a model swap happens only when the operator ran this with CHANDRA_ALLOW_MODEL_SWAP=1 (the pool refuses otherwise)
-  const builder = createAppBuilder({ db, agent, pollMs: 1000, modelPool: { requestModelSwap: pool.requestModelSwap, releaseModelSwap: pool.releaseModelSwap } });
+  const builder = createAppBuilder({ db, agent, pollMs: 1000, modelPool: { requestModelSwap: pool.requestModelSwap, releaseModelSwap: pool.releaseModelSwap, promptContext: pool.promptContext } });
   const DONE = new Set(['rejected', 'completed', 'completed_tests_failing', 'completed_with_failures', 'failed', 'cancelled', 'interrupted']);
 
   const results = [];
@@ -247,12 +247,22 @@ async function main() {
       const ms = build.result?.milestones ?? [];
       row.builder = { starter: build.result?.starter?.written ?? null, scaffold: build.result?.scaffold ?? null, esmFixups: ms.flatMap(m => m.esmFixups ?? []), createSteps: ms.filter(m => m.createStep).map(m => ({ m: m.index + 1, ...m.createStep })),
         compactRetries: ms.filter(m => m.compactContext).map(m => ({ m: m.index + 1, attempt: m.attempt, goalChars: m.compactContext.goalChars })), modelSwap: build.plan?.modelSwap ?? null };
+      // r7 P1: prompt sizes of retries / fix rounds / rewrites, parse failures put back, failed find/replace, budget_context
+      const sent = build.result?.prompts?.sent ?? [];
+      const allProblems = ms.flatMap(m => m.verification?.problems ?? []);
+      row.p1 = { promptCap: build.result?.prompts?.cap ?? null, modelContext: build.result?.prompts?.modelContext ?? null, capPrompts: sent.length, maxPromptChars: sent.reduce((a, s) => Math.max(a, s.chars), 0), overCap: sent.filter(s => s.chars > (build.result?.prompts?.cap ?? Infinity)).length,
+        parseRestores: ms.flatMap(m => (m.restored ?? []).map(r => ({ m: m.index + 1, attempt: m.attempt, file: r.file, action: r.action, error: String(r.error ?? '').slice(0, 160) }))),
+        rewrites: ms.filter(m => m.mode === 'rewrite').map(m => ({ m: m.index + 1, attempt: m.attempt, status: m.status, files: m.rewrite?.files })),
+        replaceFailures: ms.reduce((a, m) => a + (m.replaceFailures?.length ?? 0), 0),
+        budgetContext: ms.filter(m => m.error?.code === 'budget_context' || (m.verification?.problems ?? []).some(p => /budget_context/.test(p))).length,
+        editNoChange: allProblems.filter(p => /edit_no_change/.test(p)).length, finalParse: build.result?.finalParse ?? null };
     }
     row.poolStats = (({ coldLoads, loadingNotDown, swaps }) => ({ coldLoads, loadingNotDown, swaps }))(pool.modelPoolStatus());
     row.acceptance = await acceptance({ acceptDir: ACCEPT, name, projectDir: path.join(WS, name), runConstrained });
     row.pass = row.acceptance.pass === true;
     results.push(row);
     say(name, 'DONE', row.status, `hidden ${row.pass ? 'PASS' : 'FAIL'} ${row.acceptance.passed ?? 0}/${row.acceptance.tests ?? '?'}`, `own ${own(row)}`, `milestones ${row.milestonesOk ?? 0}/${row.planned ?? 0}`, `${row.seconds}s`, `calls=${row.modelCalls}`, `tokens=${row.tokensIn}/${row.tokensOut}`);
+    if (row.p1) say(name, 'prompts/parse:', JSON.stringify({ cap: row.p1.promptCap, ctx: row.p1.modelContext, capPrompts: row.p1.capPrompts, maxPromptChars: row.p1.maxPromptChars, overCap: row.p1.overCap, parseRestores: row.p1.parseRestores.length, rewrites: row.p1.rewrites.length, replaceFailures: row.p1.replaceFailures, budgetContext: row.p1.budgetContext, finalParseOk: row.p1.finalParse?.ok ?? null }));
     await fs.writeFile(path.join(RUN_DIR, 'results.json'), JSON.stringify({ stamp: STAMP, model: MODEL || 'pool:default', fixRounds: FIX_ROUNDS, hosts: process.env.MODEL_HOSTS, results }, null, 2));
   }
   function own(r) { return r.ownTests?.tests != null ? `${r.ownTests.pass ?? 0}/${r.ownTests.tests}` : r.testsRan ? '?' : 'not run'; }

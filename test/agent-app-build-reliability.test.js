@@ -138,7 +138,12 @@ test('seedProjectScaffold writes package.json once and makes src/test; refuses s
   // dangling symlink must not be written through
   const other = path.join(folder, 'outside-pkg.json');
   await fs.rm(path.join(cwd, 'package.json'));
-  await fs.symlink(other, path.join(cwd, 'package.json'));
+  // r7 P1: Windows without Developer Mode or admin cannot create file symlinks (EPERM); skip only this case, with the reason
+  try { await fs.symlink(other, path.join(cwd, 'package.json')); }
+  catch (error) {
+    if (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'ENOSYS') { t.skip(`this platform cannot create a file symlink (${error.code}); the symlink refusal was not exercised here`); return; }
+    throw error;
+  }
   await assert.rejects(seedProjectScaffold({ cwd, project: 'proj', git: async () => ({ stdout: '', stderr: '' }) }), { code: 'scaffold_failed' });
   await assert.rejects(fs.access(other), { code: 'ENOENT' });
 });

@@ -175,12 +175,12 @@ test('retryGoal holds the plan, the problems, the failing output and only the fa
   const plan = { milestones: [{ index: 0, kind: 'scaffold', title: 'S', goal: 'g', paths: ['src/app.js'] }, { index: 1, kind: 'tests', title: 'T', goal: 'g', paths: ['test/a.test.js'] }] };
   const request = { project: 'p', spec: 'x'.repeat(20_000) };
   const big = 'y'.repeat(30_000);
-  const goal = retryGoal({ request, plan, milestone: plan.milestones[0], problems: ['src/app.js uses require()'], testOutput: 'z'.repeat(50_000), files: [{ path: 'src/app.js', content: 'a'.repeat(4000) }, { path: 'src/b.js', content: big }, { path: 'src/c.js', content: 'c'.repeat(3000) }] });
+  const goal = retryGoal({ request, plan, milestone: plan.milestones[0], problems: ['src/app.js uses require()'], testOutput: 'z'.repeat(50_000), files: [{ path: 'src/app.js', content: 'a'.repeat(4000) }, { path: 'src/b.js', content: big }, { path: 'src/c.js', content: 'c'.repeat(3000) }], maxChars: 18_000 });   // r7 P1: the default cap is 6,000; this test sets a larger one
   assert.ok(goal.length < 18_000, `goal is ${goal.length} characters`);
   assert.match(goal, /THIS MILESTONE \(1 of 2, scaffold\)/); assert.match(goal, /PREVIOUS ATTEMPT OF THIS MILESTONE FAILED/); assert.match(goal, /src\/app\.js uses require\(\)/);
   assert.match(goal, /--- p\/src\/app\.js \(current content, complete\)\na{4000}\n/);
   assert.match(goal, /p\/src\/b\.js \(30000 characters, not shown here/); assert.match(goal, /p\/src\/c\.js \(current content, complete\)/);
-  assert.doesNotMatch(goal.slice(goal.indexOf('FILES TO FIX')), /…/, 'a file is never shown clipped: the model copied the marker into the file');
+  assert.doesNotMatch(goal.slice(goal.indexOf('FILES TO FIX'), goal.indexOf('\nSPEC (clipped)')), /…/, 'a file is never shown clipped: the model copied the marker into the file');
   assert.deepEqual(filesMentioned(['at file:///F:/w/p/src/app.js:3:9', 'test/a.test.js failed', 'src/zzz.js'], 'p', ['src/app.js', 'test/a.test.js', 'package.json']), ['src/app.js', 'test/a.test.js']);
 });
 

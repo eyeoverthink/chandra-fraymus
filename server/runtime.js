@@ -349,7 +349,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
       }
       broadcast('agent',event);
     } });
-  appBuilder = createAppBuilder({ db, agent, modelPool: { requestModelSwap, releaseModelSwap }, onEvent: event => broadcast('agent', event) });
+  appBuilder = createAppBuilder({ db, agent, modelPool: { requestModelSwap, releaseModelSwap, promptContext }, onEvent: event => broadcast('agent', event) });
   const autonomy = createAutonomyEngine({ db, broadcast, agent: { get: id => agent.get(id) }, tasks, memoryBridge, logEvent: (kind, actor, detail) => {
     try { db.prepare('INSERT INTO events (kind, actor, detail, created_at) VALUES (?, ?, ?, ?)').run(kind, actor, detail, Date.now()); } catch (e) { console.error('runtime: event insert failed:', e.message); }
   }});
