@@ -18,6 +18,9 @@ const ONLY = arg('only', '') ? new Set(arg('only').split(',')) : null;
 const STAMP = new Date().toISOString().replace(/[:.]/g, '-');
 const WORK = path.resolve(arg('work', `F:/Claude-Work/model-forge/check-suite-work/${STAMP}`));
 
+// server modules may open <CHANDRA_DATA_DIR>/chandra.db on import: always a scratch folder under --work, never a caller's env or the repo's data/
+process.env.CHANDRA_DATA_DIR = path.join(WORK, '_data');
+
 const shape = suiteShape(ROOT);
 if (shape.problems.length) {
   console.error(`suite shape problems (${shape.problems.length}):`);
@@ -25,7 +28,9 @@ if (shape.problems.length) {
   process.exit(2);
 }
 
+const unknown = ONLY ? [...ONLY].filter(n => !shape.names.includes(n)) : [];
 const names = shape.names.filter(n => !ONLY || ONLY.has(n));
+if (unknown.length || !names.length) { console.error(unknown.length ? `--only names not in the suite: ${unknown.join(', ')}` : 'no specs to check'); process.exit(2); }
 const runDir = WORK;
 let passed = 0;
 for (const name of names) {

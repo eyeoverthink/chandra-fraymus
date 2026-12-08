@@ -58,3 +58,12 @@ test('check-suite: shape problems exit 2 before anything runs', () => {
   assert.equal(run.status, 2, `${run.stdout}${run.stderr}`);
   assert.match(run.stdout + run.stderr, /missing acceptance\/x\.test\.mjs/);
 });
+
+test('check-suite: --only with an unknown name exits 2, not a false green', () => {
+  const root = path.join(tmp, 'suite3');
+  buildSuite(root);
+  const run = spawnSync(process.execPath, [SCRIPT, '--root', root, '--work', path.join(tmp, 'work3'), '--only', 'nope'], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, CHANDRA_DATA_DIR: 'F:/does-not-exist-live' } });
+  assert.equal(run.status, 2, `${run.stdout}${run.stderr}`);
+  assert.match(run.stderr, /nope/);
+  assert.ok(!fs.existsSync('F:/does-not-exist-live'), 'a caller data dir must not leak in');
+});

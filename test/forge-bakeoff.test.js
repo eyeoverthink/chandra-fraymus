@@ -33,7 +33,7 @@ fs.writeFileSync(sealFile, JSON.stringify({ format: 'forge-seal/1', root: sealed
 
 const run = (extra, name) => {
   const reportDir = path.join(tmp, `report-${name}`);
-  const r = spawnSync(process.execPath, [SCRIPT, '--dry-run', '--base', 'base', '--report-dir', reportDir, ...extra], { encoding: 'utf8' });
+  const r = spawnSync(process.execPath, [SCRIPT, '--dry-run', '--base', 'base', '--report-dir', reportDir, ...extra], { encoding: 'utf8', cwd: tmp, env: { ...process.env, CHANDRA_DATA_DIR: '' } });
   const report = fs.existsSync(path.join(reportDir, 'report.md')) ? fs.readFileSync(path.join(reportDir, 'report.md'), 'utf8') : null;
   const posts = [...r.stdout.matchAll(/\[dry-run\] would POST (.+)/g)].map(m => JSON.parse(m[1]));
   return { ...r, report, posts };
@@ -79,4 +79,14 @@ test('an incomplete candidate is flagged in its receipt and exits 6', () => {
   const r = run(['--results', `base=${BASE.dir},cand=${CAND.dir}!incomplete`], 'candinc');
   assert.equal(r.status, 6);
   assert.equal(r.posts.find(p => p.subject === 'cand').detail.incomplete, true);
+});
+
+test('a dry run never creates or touches a data/ folder in the repo', () => {
+  const repoData = path.join(path.dirname(path.dirname(SCRIPT)), '..', 'data');
+  const stat = () => { try { return fs.statSync(repoData).mtimeMs; } catch { return null; } };
+  const before = stat();
+  const r = run(['--results', `base=${BASE.dir},cand=${CAND.dir}`], 'nodata');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(stat(), before, 'repo data/ must not be created or modified');
+  if (before === null) assert.ok(!fs.existsSync(repoData));
 });

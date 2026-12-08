@@ -24,6 +24,10 @@ const die = (m, code = 1) => { console.error(m); process.exit(code); };
 // same default app-bench applies when MODEL_HOSTS is unset
 const BENCH_DEFAULT_HOSTS = 'home=qwen3:14b@http://100.99.98.101:11434|slots=1|keep=10m|ctx=16384';
 
+const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+const reportDir = opt('--report-dir', `F:/Claude-Work/model-forge/bakeoff/${stamp}`);
+// server modules (model-pool -> db.js) open <CHANDRA_DATA_DIR>/chandra.db on import: always a scratch folder, never the repo's data/ or a caller's env
+process.env.CHANDRA_DATA_DIR = path.join(path.resolve(reportDir), 'data');
 const dry = flag('--dry-run');
 const hidden = opt('--hidden'), sealPath = opt('--seal');
 const base = opt('--base', 'qwen3:14b');
@@ -84,8 +88,6 @@ function locate(model) {
   return { file, incomplete: run.status !== 0 };
 }
 
-const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-const reportDir = opt('--report-dir', `F:/Claude-Work/model-forge/bakeoff/${stamp}`);
 const { numCtx, numCtxSource } = await productionCtx();
 const sum = (rows, k) => rows.reduce((s, r) => s + (Number(r[k]) || 0), 0);
 
