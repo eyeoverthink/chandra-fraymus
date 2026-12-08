@@ -54,7 +54,7 @@ export function pickZipTable(nearby, postalCodes = [], { geos = [], countries = 
   if (cs.some(c => c !== 'US' && c !== 'CA')) {
     if (cs.length !== 1 || !NATIONAL_POSTAL[cs[0]]) return null;
     const t = NATIONAL_POSTAL[cs[0]];
-    return { id: `${cs[0].toLowerCase()}-postal`, label: t.label, unit: t.unit, cc: cs[0].toLowerCase(), pattern: t.pattern, zips: t.prefixes, national: true };
+    return { id: `${cs[0].toLowerCase()}-postal`, label: t.label, unit: t.unit, cc: cs[0].toLowerCase(), pattern: t.pattern, zips: t.prefixes, national: true, ...(t.alpha ? { alpha: true } : {}) };
   }
   let best = null, hits = 0;
   for (const [id, t] of Object.entries(ZIP_TABLES)) {
