@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url';
 
 const { sealSuite } = await import('../server/forge/seal.js');
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'forge', 'check-suite.mjs');
-const LIB = 'F:/Claude-Work/chandra-gauntlet/r4-app/bench/acceptance/_lib.mjs';
 const SCRATCH_ROOT = 'F:/Claude-Work/model-forge/test-scratch';
 fs.mkdirSync(SCRATCH_ROOT, { recursive: true });
 const tmp = fs.mkdtempSync(path.join(SCRATCH_ROOT, 'check-suite-'));
@@ -25,8 +24,31 @@ const app = useApp();
 test('GET /ping answers 200', async () => { assert.equal((await call(app, 'GET', '/ping')).status, 200); });
 `;
 
+// the smallest _lib.mjs the fixture's acceptance tests need (useApp + call), in the shape of the real suite's helper
+const LIB = `import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { before, after } from 'node:test';
+const APP_DIR = process.env.APP_DIR;
+if (!APP_DIR) throw new Error('APP_DIR is not set');
+export function useApp() {
+  const app = {};
+  before(async () => {
+    const { createApp } = await import(pathToFileURL(path.join(APP_DIR, 'src', 'app.js')).href);
+    const server = createApp();
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    Object.assign(app, { server, base: \`http://127.0.0.1:\${server.address().port}\` });
+  });
+  after(() => new Promise(resolve => { app.server?.closeAllConnections?.(); app.server ? app.server.close(() => resolve()) : resolve(); }));
+  return app;
+}
+export async function call(app, method, url) {
+  const res = await fetch(app.base + url, { method, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+  return { status: res.status, text: await res.text() };
+}
+`;
+
 function buildSuite(root) {
-  put(path.join(root, 'acceptance', '_lib.mjs'), fs.readFileSync(LIB, 'utf8'));
+  put(path.join(root, 'acceptance', '_lib.mjs'), LIB);
   for (const [n, status] of [['good', 200], ['bad', 500]]) {
     put(path.join(root, 'specs', `${n}.json`), JSON.stringify({ name: n, spec: `ping ${n}` }));
     put(path.join(root, 'acceptance', `${n}.test.mjs`), ACCEPT);
