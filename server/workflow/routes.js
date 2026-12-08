@@ -105,7 +105,10 @@ export function installWorkflowRoutes(app, { broadcast, memoryBridge }) {
     const { checkAgencyFrameWorkflowAccess, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
     const frameGate = checkAgencyFrameWorkflowAccess(owner, wf.nodes);
     if (!frameGate.allowed) {
-      return res.status(403).json({ error: agencyFrameRefusalMessage(frameGate) });
+      return res.status(403).json({
+        error: agencyFrameRefusalMessage(frameGate),
+        agency_frame: { code: frameGate.code, family: frameGate.family || null },
+      });
     }
     const result = await runPipeline(wf.nodes, wf.edges, {
       prompt: req.body?.prompt,

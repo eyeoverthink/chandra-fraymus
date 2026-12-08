@@ -301,6 +301,19 @@ export function evaluateAgencyFrameWorkflow(session, nodes = []) {
 }
 
 export function checkAgencyFrameWorkflowAccess(owner, nodes = []) {
+  // Ungated workflows must not be blocked by a store outage — only refuse when gated nodes exist.
+  const list = Array.isArray(nodes) ? nodes : [];
+  let needsGate = false;
+  for (const node of list) {
+    const type = String(node?.type || node?.data?.type || '').trim();
+    if (WORKFLOW_NODE_FAMILIES[type]) {
+      needsGate = true;
+      break;
+    }
+  }
+  if (!needsGate) {
+    return { allowed: true, gated: false, code: 'ungated', families: [] };
+  }
   const { session, storeError } = loadSessionSafe(owner);
   if (storeError) return refuseStore(GATED_FAMILIES.carbon);
   return evaluateAgencyFrameWorkflow(session, nodes);

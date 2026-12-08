@@ -26,6 +26,7 @@ export function migrateWorkspaces() {
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_wfrun_wf ON workflow_runs(workflow_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_wfrun_wf_user ON workflow_runs(workflow_id, user_id, created_at DESC);
 
     CREATE TABLE IF NOT EXISTS threads (
       id TEXT PRIMARY KEY,
