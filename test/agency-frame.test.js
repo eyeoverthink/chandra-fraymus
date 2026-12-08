@@ -19,6 +19,7 @@ import {
 } from '../server/agency-frame/model.js';
 import { autoBindCheap, probeAllSurfaces, probeDesktop, probeCast, probeBrowser } from '../server/agency-frame/surfaces.js';
 import { installAgencyFrameRoutes } from '../server/agency-frame/routes.js';
+import { clearAllSessions } from '../server/agency-frame/sessions.js';
 import { apiScopeFor } from '../server/mcp/auth.js';
 import {
   formatFrameClock,
@@ -37,10 +38,12 @@ test('contract documents P0 hollow frame privacy and non-goals', () => {
   assert.ok(doc.nonGoals.some((g) => /16384D/i.test(g)));
   assert.ok(doc.nonGoals.some((g) => /OS overlay/i.test(g)));
   assert.ok(doc.nonGoals.some((g) => /window manager/i.test(g)));
-  assert.ok(doc.nonGoals.some((g) => /Runtime agent\/tool gating/i.test(g)));
+  assert.equal(doc.runtimeGate?.enabled, true);
+  assert.ok(doc.runtimeGate.families.includes('browser'));
   assert.match(doc.privacy.defaultDeny, /out of AI scope/i);
   assert.match(doc.privacy.defaultDeny, /Undocked Nexus chrome/);
-  assert.match(PRIVACY_CONTRACT.enforcement, /not enforced here yet/i);
+  assert.match(PRIVACY_CONTRACT.enforcement, /docked/i);
+  assert.match(PRIVACY_CONTRACT.enforcement, /paused/i);
   assert.ok(Object.keys(PRESETS).includes('ecs'));
 });
 
@@ -162,6 +165,7 @@ test('agency-frame session mutations require admin scope', () => {
 });
 
 async function harness(t, deps = {}) {
+  clearAllSessions();
   const app = express();
   app.use(express.json());
   const api = installAgencyFrameRoutes(app, {

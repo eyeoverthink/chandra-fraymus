@@ -32,6 +32,10 @@ import { buildLineageContext } from '../intelligence/lineage.js';
 import { contextualRecall } from '../intelligence/knowledge-graph.js';
 import { isResourceConstrained, getResourcePressure } from '../intelligence/resource-envelope.js';
 import { originStore, currentOrigin } from '../intelligence/card-ledger.js';
+import {
+  checkAgencyFrameToolAccess,
+  agencyFrameRefusalMessage,
+} from '../agency-frame/gate.js';
 
 const MAX_STEPS = 8;
 const MAX_HISTORY = 40;
@@ -756,6 +760,24 @@ async function executeTool(toolName, args, ctx) {
     persistEvidence(ctx.runId, ctx.step || 0, sealed);
     noteToolCall(ctx.runId, { tool: toolName, args, refused: 'unknown tool', agentId: ctx.agent?.id });
     return sealed;
+  }
+
+  // Agency Frame membership: when a session is active, desktop/browser/MCP/vision (and similar)
+  // may only touch docked in-frame surfaces; paused agency refuses those actions honestly.
+  {
+    const frameGate = checkAgencyFrameToolAccess(ctx.userId || 'local', toolName, tool);
+    if (!frameGate.allowed) {
+      const reason = agencyFrameRefusalMessage(frameGate);
+      const sealed = sealRefusal(toolName, reason);
+      sealed.evidence.agency_frame = {
+        code: frameGate.code,
+        family: frameGate.family || null,
+        sessionId: frameGate.sessionId || null,
+      };
+      persistEvidence(ctx.runId, ctx.step || 0, sealed);
+      noteToolCall(ctx.runId, { tool: toolName, args, refused: reason, agentId: ctx.agent?.id });
+      return sealed;
+    }
   }
 
   // Permission check (harness-enforced): an explicit `permissions.deny` / `allow` in the manifest (names, prefixes, groups)
@@ -1508,9 +1530,11 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   let result;
   try {
     const perm = agent ? checkPermission(agent, a.tool, tool) : { allowed: true };
+    const frameGate = checkAgencyFrameToolAccess(a.user_id || userId || 'local', a.tool, tool);
     if (!tool) result = { error: `tool ${a.tool} is no longer registered` };
     // the manifest is checked again at call time: a deny added after the request was raised still stops it
     else if (!perm.allowed) result = { error: perm.reason };
+    else if (!frameGate.allowed) result = { error: agencyFrameRefusalMessage(frameGate), agency_frame: { code: frameGate.code, family: frameGate.family || null } };
     else if (sendFieldsSealed(execArgs)) result = { error: 'the real recipient or message for this approval is no longer held (the server restarted since it was requested); nothing was sent. Ask the agent to prepare it again.' };
     else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, { runId: a.run_id, threadId: a.thread_id, userId: a.user_id, agent, agentId: agent?.id, approvedBy: 'human', approvalId })
       : (tool.run ? tool.run(execArgs, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
@@ -1579,6 +1603,19 @@ export function getThread(userId, id) {
 export function callToolDirect(userId, toolName, args) {
   const tool = toolRegistry.find(t => t.name === toolName);
   if (!tool) throw new Error(`Unknown tool: ${toolName}`);
+  const frameGate = checkAgencyFrameToolAccess(userId || 'local', toolName, tool);
+  if (!frameGate.allowed) {
+    const reason = agencyFrameRefusalMessage(frameGate);
+    return {
+      error: reason,
+      refused: reason,
+      agency_frame: {
+        code: frameGate.code,
+        family: frameGate.family || null,
+        sessionId: frameGate.sessionId || null,
+      },
+    };
+  }
   return tool.execute ? tool.execute({ args: args || {} }) : (tool.run ? tool.run(args || {}, { userId, agentId: 'direct', threadId: 'direct', depth: 0, delegate: () => { throw new Error('No delegation in direct mode'); } }) : { error: 'no executor' });
 }
 
