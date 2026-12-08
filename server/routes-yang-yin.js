@@ -83,15 +83,19 @@ export function installYangYinRoutes(app) {
     res.json(out);
   }));
 
-  app.post('/api/yang/walkie/turn', wrap(async (req, res) => {
-    const out = await sendWalkieTurn({
-      pairId: req.body?.pair_id,
-      toolName: req.body?.tool || '',
-      toolArgs: req.body?.arguments || {},
-      docContent: req.body?.doc_content || '',
-      docName: req.body?.doc_name || '',
-    });
-    res.json(out);
+  app.post('/api/yang/walkie/turn', wrap(async (req, res, next) => {
+    try {
+      const out = await sendWalkieTurn({
+        pairId: req.body?.pair_id,
+        toolName: req.body?.tool || '',
+        toolArgs: req.body?.arguments || {},
+        docContent: req.body?.doc_content || '',
+        docName: req.body?.doc_name || '',
+      });
+      res.json(out);
+    } catch (e) {
+      next(e);
+    }
   }));
 
   app.post('/api/yang/walkie/dissolve', wrap((req, res) => {
