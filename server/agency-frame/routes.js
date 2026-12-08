@@ -1,6 +1,7 @@
 /**
  * Agency Frame REST — P0 in-app hollow frame session + surface probes + gate check.
  * Sessions are keyed by authenticated principal (or "local" on loopback).
+ * GET reads never create a session (avoids activating the membership gate by accident).
  */
 
 import {
@@ -21,8 +22,9 @@ import {
   getSession,
   setSession,
   resetSession as resetStoredSession,
+  touchSession,
 } from './sessions.js';
-import { checkAgencyFrameToolAccess, classifyGatedTool, GATED_FAMILIES } from './gate.js';
+import { checkAgencyFrameToolAccess, classifyGatedTool, GATED_FAMILIES, honestForDock } from './gate.js';
 
 function principalKey(req) {
   return String(req?.principal?.userId || 'local');
@@ -39,17 +41,19 @@ export function installAgencyFrameRoutes(app, deps = {}) {
     return probeAllSurfaces(deps);
   }
 
-  async function hydrate(session, auto = false) {
+  async function hydrate(session, auto = false, owner = session?.owner || 'local') {
     const probed = await surfaces();
     if (auto) autoBindCheap(session, probed);
+    touchSession(owner);
     return { session: publicSession(session), surfaces: probed };
   }
 
+  // Contract + optional existing session — never creates / activates a frame.
   app.get('/api/agency-frame', route(async (req, res) => {
-    const session = getOrCreate(principalKey(req));
+    const session = getSession(principalKey(req));
     res.json({
       ...contractDoc(),
-      session: publicSession(session),
+      session: session ? publicSession(session) : null,
     });
   }));
 
@@ -57,16 +61,20 @@ export function installAgencyFrameRoutes(app, deps = {}) {
     res.json({ surfaces: await surfaces() });
   }));
 
-  // Read-only: never mutates membership. Use POST .../bind for auto-dock.
+  // Read-only: never creates a session or mutates membership. Use POST .../bind to activate.
   app.get('/api/agency-frame/session', route(async (req, res) => {
-    const session = getOrCreate(principalKey(req));
+    const session = getSession(principalKey(req));
     const probed = await surfaces();
-    res.json({ session: publicSession(session), surfaces: probed });
+    res.json({
+      session: session ? publicSession(session) : null,
+      surfaces: probed,
+    });
   }));
 
   app.post('/api/agency-frame/session/bind', route(async (req, res) => {
-    const session = getOrCreate(principalKey(req));
-    res.json(await hydrate(session, true));
+    const owner = principalKey(req);
+    const session = getOrCreate(owner);
+    res.json(await hydrate(session, true, owner));
   }));
 
   app.post('/api/agency-frame/session', route(async (req, res) => {
@@ -80,26 +88,27 @@ export function installAgencyFrameRoutes(app, deps = {}) {
     // Idempotent unless reset:true — retries must not wipe docks.
     if (!body.reset && getSession(owner)) {
       const existing = getSession(owner);
-      res.json(await hydrate(existing, body.auto === true));
+      res.json(await hydrate(existing, body.auto === true, owner));
       return;
     }
     const session = createSession({ preset, owner });
     setSession(owner, session);
-    res.status(201).json(await hydrate(session, body.auto !== false));
+    res.status(201).json(await hydrate(session, body.auto !== false, owner));
   }));
 
   app.post('/api/agency-frame/session/preset', route(async (req, res) => {
-    const session = getOrCreate(principalKey(req));
+    const owner = principalKey(req);
+    const session = getOrCreate(owner);
     try {
       applyPreset(session, req.body?.preset);
+      touchSession(owner);
     } catch (e) {
       res.status(e.status || 400).json({ error: e.message });
       return;
     }
-    // Commit preset immediately; probes are best-effort and bounded.
     const auto = req.body?.auto !== false;
     try {
-      res.json(await hydrate(session, auto));
+      res.json(await hydrate(session, auto, owner));
     } catch (e) {
       console.error('agency-frame preset hydrate:', e.message);
       res.json({ session: publicSession(session), surfaces: null, warning: e.message });
@@ -107,9 +116,11 @@ export function installAgencyFrameRoutes(app, deps = {}) {
   }));
 
   app.post('/api/agency-frame/session/agency', route(async (req, res) => {
-    const session = getOrCreate(principalKey(req));
+    const owner = principalKey(req);
+    const session = getOrCreate(owner);
     if (req.body?.toggle === true) {
       toggleAgency(session);
+      touchSession(owner);
       res.json({ session: publicSession(session) });
       return;
     }
@@ -118,21 +129,27 @@ export function installAgencyFrameRoutes(app, deps = {}) {
       return;
     }
     setAgencyActive(session, req.body.active);
+    touchSession(owner);
     res.json({ session: publicSession(session) });
   }));
 
   app.post('/api/agency-frame/session/dock', route(async (req, res) => {
-    const session = getOrCreate(principalKey(req));
+    const owner = principalKey(req);
+    const session = getOrCreate(owner);
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     try {
+      // Authorizing honesty comes from live probes — never trust caller-supplied bound/live/grant alone.
+      const probed = await surfaces();
+      const honest = honestForDock(body.surface, probed, body.honest);
       dockSurface(session, {
         slotId: body.slotId,
         surface: body.surface,
         label: body.label,
         source: body.source || 'manual',
-        honest: body.honest || 'bound',
+        honest,
         meta: body.meta,
       });
+      touchSession(owner);
     } catch (e) {
       res.status(e.status || 400).json({ error: e.message });
       return;
@@ -141,9 +158,11 @@ export function installAgencyFrameRoutes(app, deps = {}) {
   }));
 
   app.post('/api/agency-frame/session/undock', route(async (req, res) => {
-    const session = getOrCreate(principalKey(req));
+    const owner = principalKey(req);
+    const session = getOrCreate(owner);
     try {
       undockSurface(session, req.body?.slotId);
+      touchSession(owner);
     } catch (e) {
       res.status(e.status || 400).json({ error: e.message });
       return;
