@@ -95,18 +95,32 @@ let running = false;
 export async function runNextTrial({ force = false } = {}) {
   if (running) return { ran: false, reason: 'a trial is already running' };
   if (!force && isResourceConstrained()) return { ran: false, reason: 'resource_constrained' };
-  const next = db.prepare(`SELECT s.id, s.workflow_id, s.goal, w.nodes, w.edges, w.name FROM synthesized_workflows s JOIN workflows w ON w.id = s.workflow_id
+  const next = db.prepare(`SELECT s.id, s.workflow_id, s.goal, w.nodes, w.edges, w.name, w.user_id FROM synthesized_workflows s JOIN workflows w ON w.id = s.workflow_id
     WHERE s.trial_status = 'queued' ORDER BY s.created_at LIMIT 1`).get();
   if (!next) return { ran: false, reason: 'nothing queued' };
   running = true;
   db.prepare("UPDATE synthesized_workflows SET trial_status = 'running', trial_at = ? WHERE id = ?").run(now(), next.id);
   const t0 = now(), runId = randomUUID();
+  const owner = String(next.user_id || 'local');
   let result, error = null;
   try {
-    result = await Promise.race([
-      runPipeline(parse(next.nodes, []), parse(next.edges, []), { prompt: next.goal }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error(`no result after ${Math.round(TRIAL_TIMEOUT_MS / 1000)} s`)), TRIAL_TIMEOUT_MS).unref?.()),
-    ]);
+    const nodes = parse(next.nodes, []);
+    const { checkAgencyFrameWorkflowAccess, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
+    const frameGate = checkAgencyFrameWorkflowAccess(owner, nodes);
+    if (!frameGate.allowed) {
+      error = agencyFrameRefusalMessage(frameGate);
+      result = {
+        status: 'failed',
+        agency_frame_refused: true,
+        agency_frame: { code: frameGate.code, family: frameGate.family || null },
+        results: { error },
+      };
+    } else {
+      result = await Promise.race([
+        runPipeline(nodes, parse(next.edges, []), { prompt: next.goal, agencyFrameOwner: owner }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`no result after ${Math.round(TRIAL_TIMEOUT_MS / 1000)} s`)), TRIAL_TIMEOUT_MS).unref?.()),
+      ]);
+    }
   } catch (e) { error = e.message; }
   const failedSteps = Object.entries(result?.results || {}).filter(([, r]) => r?.error).map(([id, r]) => `${id}: ${String(r.error).slice(0, 120)}`);
   const ok = !error && result?.status === 'success' && failedSteps.length === 0;
