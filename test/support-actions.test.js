@@ -85,9 +85,10 @@ test('fleet tools: support.refund asks a person exactly when policy says so; exe
   const { backend, actions } = make();
   const tools = createSupportTools({ actions, backend, includeActions: true });
   const refund = tools.find(t => t.name === 'support.refund');
-  assert.equal(needsApproval(refund, { orderId: 'ORD-1001', amount: 60 }), false);
+  // the fleet's money-verb rule (tool-select RISKY_VERBS, 2026-12-07: an unlabelled crm.issue_refund ran with no person)
+  // asks a person for every refund, whatever the support policy would allow; the policy still decides at execute time
+  assert.equal(needsApproval(refund, { orderId: 'ORD-1001', amount: 60 }), true);
   assert.equal(needsApproval(refund, { orderId: 'ORD-1002', amount: 60 }), true);
-  assert.equal(needsApproval(refund, { orderId: 'ORD-1005', amount: 10 }), false);   // a deny never reaches an approval card
   const noApproval = await refund.execute({ args: { orderId: 'ORD-1002', amount: 60 } }, { runId: 'r1' });
   assert.equal(noApproval.executed, false);
   const approved = await refund.execute({ args: { orderId: 'ORD-1002', amount: 60 } }, { runId: 'r1', approvedBy: 'human' });
