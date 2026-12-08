@@ -56,6 +56,9 @@ test('splitStems refuses an input outside the package folder before anything run
     const none = await demucsAvailable({ python: join(dir, 'no-python.exe'), models: dir, device: 'cpu' });
     assert.equal(none.ok, false); assert.match(none.reason, /not installed/);
     await assert.rejects(splitStems({ input: join(dir, 'm.wav'), packageDir: dir, cfg: { python: join(dir, 'no-python.exe'), models: dir, device: 'cpu' } }), /not installed/);
+    // cuda is refused (the GPU lease is not taken here), before Python is even looked for
+    const cuda = demucsConfig({ CHANDRA_DEMUCS_PY: join(dir, 'no-python.exe'), CHANDRA_DEMUCS_DEVICE: 'cuda' });
+    await assert.rejects(splitStems({ input: join(dir, 'm.wav'), packageDir: dir, cfg: cuda }), /CHANDRA_DEMUCS_DEVICE=cuda is refused: a GPU split must hold the GPU lease/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

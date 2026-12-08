@@ -948,6 +948,21 @@ async function makeReleaseJob(id, plan) {
 // ── commercial package (commercial.js) ──────────────────────────────────────────────────────────────
 const COMMERCIAL_STYLE = 'commercial';
 
+/**
+ * The `generatedShot` request option, checked: true or {} = the hero shot; `{ beats: [shot numbers], waitMs, steps, seed }`
+ * (at most 4 beats, a wait of at most 15 min for a busy card, 8–30 steps). null when not asked. Pure.
+ */
+export function generatedShotOption(v) {
+  if (!v) return null;
+  const o = typeof v === 'object' && !Array.isArray(v) ? v : {}, out = {};
+  if (Array.isArray(o.beats)) { const b = [...new Set(o.beats.map(Number).filter(n => Number.isInteger(n) && n >= 1 && n <= 30))].slice(0, 4); if (b.length) out.beats = b; }
+  if (Number(o.waitMs) > 0) out.waitMs = Math.min(15 * 60_000, Math.round(Number(o.waitMs)));
+  if (Number.isInteger(o.steps)) out.steps = Math.min(30, Math.max(8, o.steps));
+  if (Number.isInteger(o.seed) && o.seed >= 0) out.seed = o.seed;
+  if (out.beats) out.max = out.beats.length;
+  return out;
+}
+
 /** Queue a commercial: one brief → three shapes + 15 s cut-downs + SRT/VTT in one job. Refused with a reason when an asset is missing. */
 function queueCommercial({ text, seconds, format, commercial = {}, scenes = null, title = null, source, agentId }) {
   const secs = Math.round(Math.min(120, Math.max(10, Number(seconds) || 30)));
@@ -966,13 +981,14 @@ function queueCommercial({ text, seconds, format, commercial = {}, scenes = null
   const instrumental = c.instrumental && /^[\w.-]{1,160}\.(mp3|m4a|wav|flac)$/i.test(String(c.instrumental)) && existsSync(join(MUSIC_DIR, String(c.instrumental))) ? String(c.instrumental) : null;
   const song = music ? { id: songRec?.id || null, bpm: songRec ? knownTempo(songRec) : null, vocals: songRec ? !songRec.plan?.instrumental : false, instrumental } : null;
   const brand = { name: brandName, logo, product, props: Array.isArray(c.props) ? c.props.map(p => clip(String(p), 30)).slice(0, 8) : [] };
-  const plan = { ...commercialPlan(base, { seconds: secs, brand: logo ? { ...brand } : brand, briefText: text }), commercial: { brand, music, song, shapes: SHAPES, cutSeconds: secs > 15 ? 15 : null } };
+  const generatedShot = generatedShotOption(c.generatedShot);
+  const plan = { ...commercialPlan(base, { seconds: secs, brand: logo ? { ...brand } : brand, briefText: text }), commercial: { brand, music, song, shapes: SHAPES, cutSeconds: secs > 15 ? 15 : null, ...(generatedShot ? { generatedShot } : {}) } };
   const id = `make-${randomUUID().slice(0, 10)}`;
   db.prepare(`INSERT INTO creation_jobs (id, request, kind, style, status, stage, plan, source, agent_id, created_at) VALUES (?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?)`)
     .run(id, text, 'video', COMMERCIAL_STYLE, JSON.stringify(plan), source, agentId, now());
   const opts = { scenes: Array.isArray(scenes) ? scenes.slice(0, 30) : null, title: title ? clip(title, 60) : null };
   tail = tail.then(() => withOrigin({ via: id }, () => runJob(id, opts))).catch(e => console.error('[creation] queue:', e.message));
-  const summary = `a ${secs} s commercial package: 16:9, 9:16 and 1:1${plan.commercial.cutSeconds ? ', a 15 s cut-down of each' : ''}, SRT and VTT captions, ${music ? `the song ${music} under the voice${song?.bpm ? ` (cut on its ${song.bpm} BPM grid)` : ''}${song?.vocals && !instrumental ? ' — it is sung and has no instrumental, so it is ducked harder and cut at 1–4 kHz under the voice' : ''}` : 'a music bed synthesised on this PC'} (ducked), −14 LUFS, true peak ≤ −1 dBTP${logo ? ', the brand logo on the end card' : ''}${product ? ', the product picture on the hero shot and end card' : ''}; the script is fitted to the voiced length before drawing`;
+  const summary = `a ${secs} s commercial package: 16:9, 9:16 and 1:1${plan.commercial.cutSeconds ? ', a 15 s cut-down of each' : ''}, SRT and VTT captions, ${music ? `the song ${music} under the voice${song?.bpm ? ` (cut on its ${song.bpm} BPM grid)` : ''}${song?.vocals && !instrumental ? ' — it is sung and has no instrumental, so it is ducked harder and cut at 1–4 kHz under the voice' : ''}` : 'a music bed synthesised on this PC'} (ducked), −14 LUFS, true peak ≤ −1 dBTP${logo ? ', the brand logo on the end card' : ''}${product ? ', the product picture on the hero shot and end card' : ''}${generatedShot ? `; generated footage (Wan 2.2 on a worker's card, under its lock) on ${generatedShot.beats ? `shot${generatedShot.beats.length > 1 ? 's' : ''} ${generatedShot.beats.join(', ')}` : 'the hero shot'}, the flat shot drawn instead if the card is busy or missing` : ''}; the script is fitted to the voiced length before drawing`;
   return { accepted: true, id, status: 'queued', plan, summary };
 }
 
@@ -1005,6 +1021,7 @@ async function makeCommercialJob(id, plan, opts) {
   writeFileSync(join(dir, 'shots.json'), JSON.stringify({ title: script.title, shots, rules: script.rules, fixes: script.fixes, fit: fitted.fit }, null, 1), 'utf8');
   setJob(id, { script: shots.map((s, i) => `${i + 1}. ${s.say}`).join('\n') });
   const r = await makeCommercial({ title: script.title, shots, lineWavs, seconds: plan.seconds, shapes: c.shapes || SHAPES, outDir, music: c.music ? join(MUSIC_DIR, c.music) : null, song: c.song ? { ...c.song, instrumental: c.song.instrumental ? join(MUSIC_DIR, c.song.instrumental) : null } : null, brand, cutSeconds: c.cutSeconds,
+    briefText: plan.request, generatedShot: c.generatedShot ? { ...c.generatedShot } : null,
     onProgress: (stage, p) => setJob(id, { stage, progress: 0.28 + 0.7 * p }), isCancelled: () => cancelled.has(id) });
   r.fit = fitted.fit;
   const voiced = [...engines].join('+') || 'none';

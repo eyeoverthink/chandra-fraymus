@@ -19,7 +19,8 @@
  *
  * Config: CHANDRA_DEMUCS_PY — the venv's python (default D:/Models/fraymus/demucs-venv/Scripts/python.exe on Windows,
  * /opt/fraymus/demucs-venv/bin/python elsewhere); CHANDRA_DEMUCS_MODELS — the model cache (HF_HOME; default
- * `<venv>/models`); CHANDRA_DEMUCS_DEVICE — 'cpu' (the default; a GPU run must hold the GPU lease first).
+ * `<venv>/models`); CHANDRA_DEMUCS_DEVICE — 'cpu' (the default). 'cuda' is refused with a problem: a GPU run must hold
+ * the GPU lease, and this module does not take it yet.
  */
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync, writeFileSync, statSync } from 'node:fs';
@@ -121,6 +122,8 @@ export async function splitStems({ input, packageDir, base = 'release', cfg = de
   if (!packageDir || !existsSync(packageDir)) throw new Error('the package folder is not on disk');
   if (!input || !insideDir(input, packageDir) || !existsSync(input)) throw new Error('the stems input must be a file inside the package folder');
   if (!/^[a-z0-9][a-z0-9-]{0,60}$/.test(base)) throw new Error(`base "${String(base).slice(0, 40)}" is not a plain file stem`);
+  // a GPU run must hold the shared card lease (gpu-lease.js, D:\Models\fraymus\gpu.lock); stems.js does not take it, so cuda is refused
+  if (cfg.device !== 'cpu') throw new Error(`CHANDRA_DEMUCS_DEVICE=${cfg.device} is refused: a GPU split must hold the GPU lease, which stems.js does not take yet — unset it to split on the CPU`);
   const avail = await demucsAvailable(cfg);
   if (!avail.ok) throw new Error(avail.reason);
   const work = join(packageDir, `.stems-${randomUUID().slice(0, 8)}`); mkdirSync(work, { recursive: true });
