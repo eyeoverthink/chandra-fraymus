@@ -105,7 +105,7 @@ export default function FleetPanel({ wsEvent }) {
   }, []);
   useEffect(() => { loadAlerts(); const t = setInterval(loadAlerts, 30_000); return () => clearInterval(t); }, [loadAlerts]);
   useEffect(() => {
-    if (wsEvent?.type === 'fleet' && ['staff_alert', 'emergency_referral'].includes(wsEvent.payload?.type)) loadAlerts();
+    if (wsEvent?.type === 'fleet' && ['staff_alert', 'staff_alert_escalated', 'emergency_referral'].includes(wsEvent.payload?.type)) loadAlerts();
   }, [wsEvent, loadAlerts]);
   const ackAlert = async (id) => {
     try {
@@ -131,7 +131,8 @@ export default function FleetPanel({ wsEvent }) {
           {alerts.map(a => (
             <div key={a.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, fontSize: 13, color: '#fee2e2', padding: '4px 0' }}>
               <span>
-                {new Date(a.createdAt).toLocaleString()} · {a.agentId || 'agent'} · {String(a.rule || '').replace(/^emergency\./, '')}{a.lang ? ` · ${a.lang}` : ''}
+                {a.escalated && <strong style={{ color: '#fecaca', marginRight: 6 }}>ESCALATED</strong>}
+                {new Date(a.createdAt).toLocaleString()} · {a.agentId || 'agent'} · {String(a.rule || '').replace(/^emergency\./, '')}{a.lang ? ` · ${a.lang}` : ''}{a.count > 1 ? ` · ${a.count} messages` : ''}
                 {a.threadId && <button onClick={() => openThread(a.threadId)} style={{ marginLeft: 8, background: 'none', border: 'none', color: '#93c5fd', cursor: 'pointer', textDecoration: 'underline' }}>open conversation</button>}
               </span>
               <button onClick={() => ackAlert(a.id)} style={{ background: '#dc2626', color: '#fff', border: 'none', borderRadius: 6, padding: '4px 10px', cursor: 'pointer', fontSize: 12 }}>Acknowledge</button>
