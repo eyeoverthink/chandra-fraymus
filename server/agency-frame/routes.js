@@ -1,5 +1,5 @@
 /**
- * Agency Frame REST — P0 in-app hollow frame session + surface probes.
+ * Agency Frame REST — P0 in-app hollow frame session + surface probes + gate check.
  * Sessions are keyed by authenticated principal (or "local" on loopback).
  */
 
@@ -16,6 +16,13 @@ import {
   clampLimit,
 } from './model.js';
 import { probeAllSurfaces, autoBindCheap } from './surfaces.js';
+import {
+  getOrCreateSession,
+  getSession,
+  setSession,
+  resetSession as resetStoredSession,
+} from './sessions.js';
+import { checkAgencyFrameToolAccess, classifyGatedTool, GATED_FAMILIES } from './gate.js';
 
 function principalKey(req) {
   return String(req?.principal?.userId || 'local');
@@ -23,16 +30,9 @@ function principalKey(req) {
 
 export function installAgencyFrameRoutes(app, deps = {}) {
   const route = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
-  /** @type {Map<string, object>} */
-  const sessions = new Map();
 
   function getOrCreate(owner, { preset = 'ecs' } = {}) {
-    let session = sessions.get(owner);
-    if (!session) {
-      session = createSession({ preset, owner });
-      sessions.set(owner, session);
-    }
-    return session;
+    return getOrCreateSession(owner, { preset });
   }
 
   async function surfaces() {
@@ -78,13 +78,13 @@ export function installAgencyFrameRoutes(app, deps = {}) {
       return;
     }
     // Idempotent unless reset:true — retries must not wipe docks.
-    if (!body.reset && sessions.has(owner)) {
-      const existing = sessions.get(owner);
+    if (!body.reset && getSession(owner)) {
+      const existing = getSession(owner);
       res.json(await hydrate(existing, body.auto === true));
       return;
     }
     const session = createSession({ preset, owner });
-    sessions.set(owner, session);
+    setSession(owner, session);
     res.status(201).json(await hydrate(session, body.auto !== false));
   }));
 
@@ -151,6 +151,49 @@ export function installAgencyFrameRoutes(app, deps = {}) {
     res.json({ session: publicSession(session) });
   }));
 
+  // Introspection: would this tool be allowed under current membership / pause?
+  app.get('/api/agency-frame/gate', route(async (req, res) => {
+    const tool = typeof req.query.tool === 'string' ? req.query.tool : '';
+    if (!tool) {
+      res.status(400).json({ error: 'tool query param required' });
+      return;
+    }
+    const group = typeof req.query.group === 'string' ? req.query.group : undefined;
+    const mcp = req.query.mcp === '1' || req.query.mcp === 'true';
+    const toolObj = {
+      name: tool,
+      ...(group ? { group } : {}),
+      ...(mcp ? { _mcpServer: 'probe' } : {}),
+    };
+    const decision = checkAgencyFrameToolAccess(principalKey(req), tool, toolObj);
+    res.json({
+      tool,
+      family: classifyGatedTool(tool, toolObj)?.id || null,
+      families: Object.keys(GATED_FAMILIES),
+      ...decision,
+    });
+  }));
+
+  app.post('/api/agency-frame/gate/check', route(async (req, res) => {
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const tool = typeof body.tool === 'string' ? body.tool : '';
+    if (!tool) {
+      res.status(400).json({ error: 'tool is required' });
+      return;
+    }
+    const toolObj = {
+      name: tool,
+      ...(typeof body.group === 'string' ? { group: body.group } : {}),
+      ...(body.mcp || body._mcpServer ? { _mcpServer: String(body._mcpServer || body.mcp || 'probe') } : {}),
+    };
+    const decision = checkAgencyFrameToolAccess(principalKey(req), tool, toolObj);
+    res.json({
+      tool,
+      family: classifyGatedTool(tool, toolObj)?.id || null,
+      ...decision,
+    });
+  }));
+
   app.get('/api/agency-frame/runs', route(async (req, res) => {
     const limit = clampLimit(req.query.limit, 12);
     const userId = principalKey(req);
@@ -179,11 +222,7 @@ export function installAgencyFrameRoutes(app, deps = {}) {
   }));
 
   return {
-    getSession: (owner = 'local') => sessions.get(owner) || null,
-    resetSession: (preset = 'ecs', owner = 'local') => {
-      const session = createSession({ preset, owner });
-      sessions.set(owner, session);
-      return session;
-    },
+    getSession: (owner = 'local') => getSession(owner),
+    resetSession: (preset = 'ecs', owner = 'local') => resetStoredSession(preset, owner),
   };
 }

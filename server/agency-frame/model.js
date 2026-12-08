@@ -1,10 +1,10 @@
 /**
- * Agency Frame (P0) — spatial AI agency boundary.
+ * Agency Frame (P0+) — spatial AI agency boundary.
  * Interior membership = what the model may see / tool against (when agencyActive).
  * Exterior = out of AI scope. No OS window manager here — in-app slots only.
  *
- * P0 advertises membership in the UI/API. Runtime agent/tool gating is a later slice
- * (analysis §4 slice 3); do not treat this module alone as an enforced sandbox.
+ * Runtime membership gating (desktop/browser/MCP/vision + similar) lives in gate.js
+ * and is enforced from fleet tool execution when a session exists for the principal.
  */
 
 export const FRAME_VERSION = 'agency-frame/1';
@@ -79,7 +79,7 @@ export const PRIVACY_CONTRACT = Object.freeze({
   defaultDeny: 'Undocked Nexus chrome, drawer panels, and personal workspace outside the rim are out of AI scope.',
   noOsOverlay: 'P0 is an in-app hollow frame only — not a Windows/OS overlay window manager (P1 later).',
   seals: 'Frame membership composes with existing PHI seal and untrusted-observation envelopes; it does not replace them.',
-  enforcement: 'P0 advertises membership in UI/API only; agent/tool runtime gating is not enforced here yet (planned vision-membership slice).',
+  enforcement: 'When an Agency Frame session exists and agency is active, fleet tools for desktop/browser/MCP/vision (and similar cast/carbon) run only if a matching surface is docked; paused agency refuses those actions.',
 });
 
 function clampLimit(n, fallback = 24) {
@@ -284,12 +284,17 @@ export function contractDoc() {
     version: FRAME_VERSION,
     phase: 'P0',
     form: 'in-app Nexus Agency Frame',
+    runtimeGate: {
+      enabled: true,
+      families: ['desktop', 'browser', 'mcp', 'vision', 'cast', 'carbon'],
+      pausedRefuses: true,
+      noSessionBypass: true,
+    },
     nonGoals: [
       'OS overlay / HWND docking (P1)',
       '16384D absorption',
       'Fake desktop window manager',
       'Full desktop vision without grants',
-      'Runtime agent/tool gating (advertised only in P0)',
     ],
     slots: SLOT_ORDER.map((id) => SLOT_DEFS[id]),
     presets: Object.values(PRESETS),
