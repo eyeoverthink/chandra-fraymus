@@ -178,3 +178,26 @@ test('seal-suite refuses --out inside --root, a missing or flag-like value, and 
   assert.equal(ok.status, 0, ok.stderr);
   fs.rmSync(`${d}-seal.json`, { force: true });
 });
+
+test('forge-client only talks to a loopback CHANDRA_SERVER', async () => {
+  const { serverUrl, postForgeReceipt, fetchReceipt } = await import('../scripts/forge/forge-client.mjs');
+  assert.equal(serverUrl(undefined), 'http://127.0.0.1:8787');
+  assert.equal(serverUrl('http://127.0.0.1:9000/x'), 'http://127.0.0.1:9000');
+  assert.equal(serverUrl('http://localhost:8787'), 'http://localhost:8787');
+  assert.equal(serverUrl('http://[::1]:8787'), 'http://[::1]:8787');
+  for (const bad of ['http://100.99.98.101:8787', 'http://localhost.evil.com', 'http://127.0.0.1@evil.com', 'http://user:pw@127.0.0.1:8787',
+    'https://srv1944678.hstgr.cloud', 'ftp://127.0.0.1', 'http://10.0.0.5', 'not a url']) {
+    assert.throws(() => serverUrl(bad), /CHANDRA_SERVER/, bad);
+  }
+  // refused before the operator secret is read: no ENOENT from a missing live root, no request made
+  const saved = { s: process.env.CHANDRA_SERVER, r: process.env.CHANDRA_LIVE_ROOT };
+  process.env.CHANDRA_SERVER = 'http://192.168.1.50:8787';
+  process.env.CHANDRA_LIVE_ROOT = path.join(os.tmpdir(), 'no-such-live-root');
+  try {
+    await assert.rejects(postForgeReceipt({}), /not loopback/);
+    await assert.rejects(fetchReceipt('rc-x'), /not loopback/);
+  } finally {
+    if (saved.s === undefined) delete process.env.CHANDRA_SERVER; else process.env.CHANDRA_SERVER = saved.s;
+    if (saved.r === undefined) delete process.env.CHANDRA_LIVE_ROOT; else process.env.CHANDRA_LIVE_ROOT = saved.r;
+  }
+});

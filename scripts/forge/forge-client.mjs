@@ -2,7 +2,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const server = () => process.env.CHANDRA_SERVER || 'http://127.0.0.1:8787';
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
+/** CHANDRA_SERVER, only if it is this PC (127.0.0.1, ::1 or localhost over http/https): the operator secret never leaves the machine. */
+export function serverUrl(raw = process.env.CHANDRA_SERVER) {
+  const s = raw || 'http://127.0.0.1:8787';
+  let u;
+  try { u = new URL(s); } catch { throw new Error(`CHANDRA_SERVER ${JSON.stringify(s)} is not a URL`); }
+  if (!/^https?:$/.test(u.protocol) || !LOOPBACK.has(u.hostname.toLowerCase()) || u.username || u.password) {
+    throw new Error(`CHANDRA_SERVER ${JSON.stringify(s)} is not loopback: the operator secret is only sent to 127.0.0.1, ::1 or localhost`);
+  }
+  return u.origin;
+}
+const server = () => serverUrl();
 const liveRoot = () => process.env.CHANDRA_LIVE_ROOT || 'F:/Fraymus-Skill-Lab/chandra-fraymus';
 
 function operatorHeaders() {
@@ -11,7 +22,8 @@ function operatorHeaders() {
 }
 
 export async function postForgeReceipt(body) {
-  const res = await fetch(`${server()}/api/forge/receipts`, {
+  const base = server(); // checked before the secret is read
+  const res = await fetch(`${base}/api/forge/receipts`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...operatorHeaders() },
     body: JSON.stringify(body),
@@ -32,6 +44,7 @@ export function exportShape(got, key) {
 }
 
 export async function fetchReceipt(id) {
+  server(); // checked before the secret is read
   const get = async (p) => {
     const res = await fetch(`${server()}${p}`, { headers: operatorHeaders() });
     const text = await res.text();
