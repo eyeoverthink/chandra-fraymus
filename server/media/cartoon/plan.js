@@ -208,3 +208,39 @@ export function figureRows(rgb, w, h, { x0, x1 }, { channels = 3, diff = 38 } = 
 export const HEAD_SHARE = 0.28;
 /** Where characters stand on a location plate, as shares of the plate: the open floor in the lower middle. */
 export const ACTING_AREA = Object.freeze({ x: 0.15, y: 0.45, w: 0.7, h: 0.5 });
+
+// ── Scene stills: placement at scale, and figures cut off their plain sheet background ─────────────────────────────
+/**
+ * Boxes for figures standing on the acting area's floor line, left to right, evenly spaced. Heights = share × plate
+ * height; when they do not fit side by side, every figure is shrunk by one factor (ratios kept).
+ */
+export function placeFigures(plate, figures, { gapShare = 0.06 } = {}) {
+  const A = plate.area, floor = A.y + A.h;
+  let hs = figures.map(f => f.heightShare * plate.h);
+  const widths = () => figures.map((f, i) => hs[i] * f.aspect);
+  const need = () => widths().reduce((a, b) => a + b, 0) + gapShare * A.w * (figures.length - 1);
+  if (need() > A.w) { const k = (A.w - gapShare * A.w * (figures.length - 1)) / widths().reduce((a, b) => a + b, 0); hs = hs.map(h => h * k); }
+  const ws = widths(), gap = (A.w - ws.reduce((a, b) => a + b, 0)) / (figures.length + 1);
+  let x = A.x + gap;
+  return figures.map((f, i) => { const b = { name: f.name, x: Math.round(x), y: Math.round(floor - hs[i]), w: Math.round(ws[i]), h: Math.round(hs[i]) }; x += ws[i] + gap; return b; });
+}
+
+/**
+ * Alpha (0/255) for a figure on a plain sheet: background = pixels reached from the border through colours within
+ * `tol` of the border's median colour; everything else (grey inside an outline included) is the figure.
+ */
+export function keyOut(rgb, w, h, { tol = 34, channels = 3 } = {}) {
+  const border = [];
+  for (let x = 0; x < w; x++) border.push(x, (h - 1) * w + x);
+  for (let y = 0; y < h; y++) border.push(y * w, y * w + w - 1);
+  const med = k => { const v = border.map(p => rgb[p * channels + k]).sort((a, b) => a - b); return v[v.length >> 1]; };
+  const bg = [med(0), med(1), med(2)];
+  const near = p => Math.abs(rgb[p * channels] - bg[0]) + Math.abs(rgb[p * channels + 1] - bg[1]) + Math.abs(rgb[p * channels + 2] - bg[2]) <= tol;
+  const alpha = new Uint8Array(w * h).fill(255), stack = border.filter(near);
+  for (const p of stack) alpha[p] = 0;
+  while (stack.length) {
+    const p = stack.pop(), x = p % w, y = (p / w) | 0;
+    for (const q of [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, y > 0 ? p - w : -1, y < h - 1 ? p + w : -1]) if (q >= 0 && alpha[q] && near(q)) { alpha[q] = 0; stack.push(q); }
+  }
+  return alpha;
+}

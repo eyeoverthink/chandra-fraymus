@@ -10,13 +10,13 @@ import { createRequire } from 'node:module';
 import { DATA_DIR } from '../../config.js';
 import { enqueueLook, paintStills, inpaintInput } from '../looks/index.js';
 import { splitFigures, cropBox } from '../looks/turnaround.js';
-import { createSeries, requireSeries, describeCast, createCast, setCastViews, getCast } from '../series.js';
+import { createSeries, requireSeries, describeCast, createCast, setCastViews, getCast, matchPath } from '../series.js';
 import { noteMedia } from '../media-meta.js';
 import { pickWorker, runOnWorker } from '../workers.js';
 import { withOllama } from '../../intelligence/ollama-scheduler.js';
 import {
   SITCOM_2D, refPrompts, namesAShow, characterSheetPrompt, propSheetPrompt, locationPlatePrompt, judgeCartoonView,
-  CARTOON_VIEW_PROMPT, castAnswers, figureRows, HEAD_SHARE, ACTING_AREA,
+  CARTOON_VIEW_PROMPT, castAnswers, figureRows, HEAD_SHARE, ACTING_AREA, placeFigures, keyOut, scaleFor,
 } from './plan.js';
 const sharp = createRequire(import.meta.url)('sharp');
 const MEDIA_DIR = join(DATA_DIR, 'media');
@@ -201,5 +201,85 @@ export function startCartoonOutfit({ cast, outfit, deps = {}, source = 'api' } =
     const nc = createCast({ series: c.series, kind: 'character', name: `${c.name} (${clip(what, 30)})`, answers });
     setCastViews(nc.id, { picture: files[0], views: files, sheet: c.sheet });
     return { cast: nc.id, from: c.id, views: files, checks };
+  });
+}
+
+// ── Scene still: sheets cut out, placed at scale on the plate, then one light repaint ─────────────────────────────
+export const SCENE_DENOISE = 0.35, SCALE_TOLERANCE = 0.15;
+const VIEW_INDEX = { front: 0, 'three-quarter': 1, side: 2 };
+async function repaintOnWorker(png, spec, job) { return inpaintOnWorker(png, spec, job); }
+const kindOf = c => c.kind === 'product' ? 'product' : c.answers?.presentation === 'robot' ? 'robot' : 'person';
+
+/** Height of what changed between the plate and the still inside one placement's columns (the figure as painted). */
+function measuredHeight(still, plate, box) {
+  let top = -1, bottom = -1;
+  const x0 = Math.max(0, box.x), x1 = Math.min(still.w - 1, box.x + box.w - 1);
+  for (let y = 0; y < still.h; y++) {
+    let hit = 0;
+    for (let x = x0; x <= x1; x++) { const i = (y * still.w + x) * 3; if (Math.abs(still.d[i] - plate.d[i]) + Math.abs(still.d[i + 1] - plate.d[i + 1]) + Math.abs(still.d[i + 2] - plate.d[i + 2]) > 60) hit++; }
+    if (hit > (x1 - x0 + 1) * 0.05) { if (top < 0) top = y; bottom = y; }
+  }
+  return top < 0 ? 0 : bottom - top + 1;
+}
+
+export function startCartoonScene({ series, location, cast = [], props = [], view = 'front', prompt = '', deps = {}, source = 'api' } = {}) {
+  const S = requireSeries(series);
+  const L = getCast(location);
+  if (!L || L.kind !== 'location' || !L.views?.length) throw Object.assign(new Error('give a location plate (location) made by a location sheet'), { status: 404 });
+  const people = cast.map(id => { const c = getCast(id); if (!c?.views?.length) throw Object.assign(new Error(`no sheet for cast "${id}"`), { status: 404 }); return c; });
+  const things = props.map(p => { const c = getCast(p?.id || p); if (!c?.views?.length) throw Object.assign(new Error(`no sheet for prop "${p?.id || p}"`), { status: 404 }); return c; });
+  const repaint = deps.repaint || repaintOnWorker, read = deps.readCartoonView || readCartoonView;
+  return enqueueLook('cartoon-scene', `scene in ${clip(L.name, 40)} with ${[...people, ...things].map(c => c.name).join(', ')}`, async job => {
+    const platePath = join(MEDIA_DIR, L.views[0]), plate = await raw(platePath);
+    const area = { x: Math.round(ACTING_AREA.x * plate.w), y: Math.round(ACTING_AREA.y * plate.h), w: Math.round(ACTING_AREA.w * plate.w), h: Math.round(ACTING_AREA.h * plate.h) };
+    const all = [...people, ...things], shares = scaleFor(all.map(c => ({ name: c.name, kind: kindOf(c), answers: c.answers })));
+    // every figure cut off its sheet background and cropped to itself
+    const cuts = [], notes = [];
+    for (const c of all) {
+      const back = view === 'back';
+      const idx = back ? Math.min(2, c.views.length - 1) : Math.min(VIEW_INDEX[view] ?? 0, c.views.length - 1);
+      if (back) notes.push(`${c.name}: no back view, the side view is mirrored`);
+      const v = await raw(join(MEDIA_DIR, c.views[idx]));
+      const alpha = keyOut(v.d, v.w, v.h);
+      let x0 = v.w, y0 = v.h, x1 = -1, y1 = -1;
+      for (let p = 0; p < alpha.length; p++) if (alpha[p]) { const x = p % v.w, y = (p / v.w) | 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      if (x1 < 0) throw new Error(`nothing to cut out of ${c.name}'s sheet`);
+      const rgba = Buffer.alloc(v.w * v.h * 4);
+      for (let p = 0; p < alpha.length; p++) { rgba[p * 4] = v.d[p * 3]; rgba[p * 4 + 1] = v.d[p * 3 + 1]; rgba[p * 4 + 2] = v.d[p * 3 + 2]; rgba[p * 4 + 3] = alpha[p]; }
+      let png = await sharp(rgba, { raw: { width: v.w, height: v.h, channels: 4 } }).extract({ left: x0, top: y0, width: x1 - x0 + 1, height: y1 - y0 + 1 }).png().toBuffer();
+      if (back) png = await sharp(png).flop().png().toBuffer();
+      cuts.push({ c, png, aspect: (x1 - x0 + 1) / (y1 - y0 + 1) });
+    }
+    const placements = placeFigures({ w: plate.w, h: plate.h, area }, cuts.map(k => ({ name: k.c.name, heightShare: shares.get(k.c.name), aspect: k.aspect })));
+    const layers = [];
+    for (const [i, b] of placements.entries()) {
+      const sw = Math.round(b.w * 1.1), sh = Math.max(6, Math.round(b.h * 0.05));
+      layers.push({ input: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${sw}" height="${sh * 2}"><ellipse cx="${sw / 2}" cy="${sh}" rx="${sw / 2}" ry="${sh / 2}" fill="black" fill-opacity="0.28"/></svg>`), left: Math.max(0, b.x - Math.round(b.w * 0.05)), top: Math.min(plate.h - sh * 2, b.y + b.h - sh) });
+      layers.push({ input: await sharp(cuts[i].png).resize(b.w, b.h, { fit: 'fill' }).png().toBuffer(), left: b.x, top: b.y });
+    }
+    const composed = await sharp(readFileSync(platePath)).removeAlpha().composite(layers).png().toBuffer();
+    const want = placements.map(b => b.h);
+    let still = null, measured = [], denoise = SCENE_DENOISE;
+    for (let attempt = 1; attempt <= 2; attempt++, denoise = 0.25) {
+      job.stage = `one light repaint (denoise ${denoise})`;
+      const comp = await sharp(composed).raw().toBuffer({ resolveWithObject: true });
+      const s = 1024 / Math.max(plate.w, plate.h), pw = Math.max(512, Math.round((plate.w * s) / 64) * 64), ph = Math.max(512, Math.round((plate.h * s) / 64) * 64);
+      const sent = await inpaintInput({ w: plate.w, h: plate.h, d: comp.data }, new Uint8Array(plate.w * plate.h).fill(1), pw, ph);
+      const painted = await sharp(await repaint(sent, { prompt: `${L.description}; ${all.map(k => k.description).join('; ')}. ${prompt}`.slice(0, 1500), negative: SITCOM_2D.exclusions, denoise, seed: 5300 + attempt }, job)).removeAlpha().resize(plate.w, plate.h, { fit: 'fill' }).raw().toBuffer();
+      const st = { d: painted, w: plate.w, h: plate.h };
+      measured = placements.map(b => measuredHeight(st, plate, b));
+      const off = measured.map((m, i) => Math.abs(m / want[i] - 1));
+      still = st;
+      if (off.every(o => o <= SCALE_TOLERANCE)) break;
+      if (attempt === 2) throw new Error(`the repaint changed the figures' scale: heights ${measured.join(', ')} px against ${want.join(', ')} px asked (more than ${SCALE_TOLERANCE * 100} % off)`);
+    }
+    const file = newName('png');
+    await sharp(still.d, { raw: { width: still.w, height: still.h, channels: 3 } }).png().toFile(join(MEDIA_DIR, file));
+    const match = await matchPath(S, join(MEDIA_DIR, file)).catch(e => ({ ok: false, note: e.message }));
+    const reading = await read(readFileSync(join(MEDIA_DIR, file)));
+    const seenFigures = Number(reading?.seen?.figures);
+    const checks = { styleMatch: match, figures: reading?.seen ? { asked: all.length, seen: seenFigures, ok: seenFigures >= people.length } : { ok: null, note: reading?.note } };
+    noteMedia(file, 'cartoon-scene', [`${L.name}: ${all.map(c => c.name).join(', ')}${prompt ? `; ${prompt}` : ''}`, { series: S.id, location: L.id, cast: all.map(c => c.id), placements, view, denoise, notes }], { source });
+    return { still: file, placements, scale: { asked: want, measured }, styleMatch: match, checks, notes };
   });
 }

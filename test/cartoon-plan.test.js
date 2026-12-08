@@ -130,3 +130,23 @@ test('figureRows finds the top and bottom of a figure in its columns', () => {
   for (let y = 20; y < 90; y++) for (let x = 40; x < 60; x++) { const i = (y * w + x) * 3; rgb[i] = 200; rgb[i + 1] = 40; rgb[i + 2] = 40; }
   assert.deepEqual(figureRows(rgb, w, h, { x0: 40, x1: 59 }), { top: 20, bottom: 89 });
 });
+
+// ── Task 6: placement and keying ───────────────────────────────────────────────────────────────────
+const { placeFigures, keyOut } = await import('../server/media/cartoon/plan.js');
+test('placeFigures stands figures on the floor line, at scale, without overlap', () => {
+  const plate = { w: 1344, h: 768, area: { x: 200, y: 350, w: 944, h: 380 } };
+  const p = placeFigures(plate, [{ name: 'Hal', heightShare: 0.62, aspect: 0.4 }, { name: 'Unit', heightShare: 0.372, aspect: 0.7 }]);
+  assert.equal(p.length, 2);
+  for (const b of p) assert.equal(b.y + b.h, 730);
+  assert.ok(Math.abs(p[1].h / p[0].h - 0.6) < 0.01);
+  assert.ok(p[0].x + p[0].w <= p[1].x, 'no overlap');
+  const crowd = placeFigures({ w: 400, h: 400, area: { x: 0, y: 0, w: 200, h: 400 } }, [1, 2, 3].map(i => ({ name: `f${i}`, heightShare: 0.9, aspect: 0.6 })));
+  for (let i = 1; i < 3; i++) assert.ok(crowd[i - 1].x + crowd[i - 1].w <= crowd[i].x, 'shrunk to fit');
+  assert.ok(Math.abs(crowd[1].h / crowd[0].h - 1) < 0.01, 'ratios kept when shrunk');
+});
+test('keyOut removes the plain sheet background from the border inward and keeps grey inside the figure', () => {
+  const w = 60, h = 60, rgb = new Uint8Array(w * h * 3).fill(128);
+  for (let y = 10; y < 50; y++) for (let x = 20; x < 40; x++) { const i = (y * w + x) * 3; const ring = x < 23 || x > 36 || y < 13 || y > 46; rgb[i] = ring ? 20 : 128; rgb[i + 1] = ring ? 20 : 128; rgb[i + 2] = ring ? 20 : 128; }
+  const a = keyOut(rgb, w, h);
+  assert.equal(a[0], 0); assert.equal(a[(30 * w + 30)], 255, 'grey inside an outline stays'); assert.equal(a[(30 * w + 21)], 255);
+});

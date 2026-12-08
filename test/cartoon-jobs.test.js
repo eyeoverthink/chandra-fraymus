@@ -104,3 +104,26 @@ test('an outfit edit repaints below the head and keeps the head pixels', async (
   for (const c of done.result.checks) assert.ok(c.headDiff < 3, `head changed by ${c.headDiff}`);
   assert.ok(done.result.checks.every(c => c.bodyDiff > 20), 'the body was repainted');
 });
+
+// ── Task 6: scene stills ───────────────────────────────────────────────────────────────────────────
+const sheetOf = async (kind, name, answers, k) => (await waitJob(C.startCartoonSheet({ series, kind, name, answers, deps: { paint: k ? sheetPainter(k) : flatPainter(grey), readCartoonView: reader(k ? { figures: 1, kinds: [kind === 'robot' ? 'robot' : 'person'], style: 'cartoon' } : { figures: 0, kinds: [], style: 'cartoon' }) } }))).result.cast;
+test('a scene still stands the man and the robot on the plate at scale; a repaint that loses a figure fails the scale check', async () => {
+  const place = await sheetOf('location', 'scene garage', { place: 'a garage' }, 0);
+  const hal = await sheetOf('person', 'Hal Scene', { age: '38', presentation: 'man', hair: 'brown', outfit: 'green cardigan' }, 3);
+  const unit = await sheetOf('robot', 'Unit Scene', { build: 'boxy' }, 3);
+  const keep = async png => sharp(png).removeAlpha().png().toBuffer();
+  const done = await waitJob(C.startCartoonScene({ series, location: place, cast: [hal, unit], deps: { repaint: keep, readCartoonView: reader({ figures: 2, kinds: ['person', 'robot'], style: 'cartoon' }) } }));
+  assert.equal(done.status, 'done', done.error);
+  assert.equal(done.result.placements.length, 2);
+  const [h, u] = done.result.scale.measured;
+  assert.ok(Math.abs(u / h - 0.6) < 0.09, `measured ratio ${u / h}`);
+  assert.ok(done.result.still);
+  const { getCast } = await import('../server/media/series.js');
+  const plateFile = join(dir, 'media', getCast(place).views[0]);
+  const lose = async () => sharp(plateFile).png().toBuffer();
+  const bad = await waitJob(C.startCartoonScene({ series, location: place, cast: [hal, unit], deps: { repaint: lose, readCartoonView: reader({ figures: 2, kinds: [], style: 'cartoon' }) } }));
+  assert.equal(bad.status, 'error'); assert.match(bad.error, /scale|height/);
+});
+test('a scene naming a cast entry that does not exist is refused before any work', () => {
+  assert.throws(() => C.startCartoonScene({ series, location: 'nope', cast: [] }), /location/);
+});
