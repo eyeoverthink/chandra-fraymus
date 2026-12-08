@@ -1,5 +1,7 @@
 // Topic clustering and the explainable 0-100 score. Pure and deterministic: no model calls, no clock reads
 // (callers pass `now`). Rows are deduped per (source,url), so velocity counts NEW distinct signals by seenAt.
+// A topic is a STORY seen across sources: clustering uses the headline (title). topicText (the query / subreddit
+// that found the item) is only a fallback for the story text and feeds `fit`.
 
 export const DEFAULT_WEIGHTS = { velocity: 0.25, acceleration: 0.2, spread: 0.2, lead: 0.15, fit: 0.2, saturation: -0.2 };
 
@@ -8,15 +10,24 @@ export const BASELINE_MS = 6 * 60 * 60_000; // longest span used for the topic's
 export const EARLY_SOURCES = new Set(['reddit', 'bluesky', 'hn']);
 export const SATURATION_UPLOADS = 5;        // YouTube uploads at which saturation reaches 1
 
-const STOP = new Set(`a an the and or but of to in on at by for with from as is are was were be been it its this that these those
- about into over after before up down out off new via vs will can could just not no
+const STOP_WORDS = `a an the and or but of to in on at by for with from as is are was were be been it its this that these those
+ about into over after before up down out off new via vs will can could just not no all any more some
  ship ships shipped shipping release releases released releasing launch launches launched launching announce announces announced
- announcing unveil unveils unveiled drop drops dropped introduces introduced introducing rolls rolled out now today says say said
- how what why who when where you your we our they their i my me`.split(/\s+/).filter(Boolean));
+ announcing unveil unveils unveiled drop drops dropped introduces introduced introducing roll rolls rolled rolling now today says say said
+ how what why who when where you your we our they their i my me`.split(/\s+/).filter(Boolean);
 
-const tokens = text => String(text || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/)
-  .filter(Boolean).map(w => (w.length > 3 && w.endsWith('s') && !w.endsWith('ss') ? w.slice(0, -1) : w));
+// Light stemming: plural s/es, -ing, -ed, trailing e (so release/released/releasing meet).
+function stem(w) {
+  if (w.length > 5 && w.endsWith('ing')) w = w.slice(0, -3);
+  else if (w.length > 4 && w.endsWith('ed')) w = w.slice(0, -2);
+  else if (w.length > 4 && /(s|x|z|ch|sh)es$/.test(w)) w = w.slice(0, -2);
+  else if (w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) w = w.slice(0, -1);
+  if (w.length > 3 && w.endsWith('e')) w = w.slice(0, -1);
+  return w;
+}
+const STOP = new Set(STOP_WORDS.flatMap(w => [w, stem(w)]));
 
+const tokens = text => String(text || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean).map(stem);
 const contentTokens = text => [...new Set(tokens(text).filter(w => !STOP.has(w)))];
 
 // Order-independent: the (up to) 3 longest content words, ties alphabetical, then sorted for the key.
@@ -26,31 +37,44 @@ export function topicKey(text) {
   return words.sort((a, b) => b.length - a.length || (a < b ? -1 : 1)).slice(0, 3).sort().join(' ');
 }
 
-const signalKey = s => topicKey(s.topicText ?? s.title ?? s.topicKey ?? '');
+// Live signals and store history rows go through the same function: title first, then topicText, then the stored key.
+const storyText = s => s.title || s.topicText || s.topicKey || '';
+const storyTokens = s => { const c = contentTokens(storyText(s)); return c.length ? c : [...new Set(tokens(storyText(s)))]; };
 const itemId = s => (s.url != null ? `${s.source}\n${s.url}` : null);
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 const round = (x, d) => Math.round(x * 10 ** d) / 10 ** d;
 
+// Same story: Jaccard >= 0.5 or >= 3 shared content words.
+function sameStory(a, b) {
+  const B = new Set(b);
+  const shared = a.filter(w => B.has(w)).length;
+  if (!shared) return false;
+  return shared >= 3 || shared / (a.length + b.length - shared) >= 0.5;
+}
+
+// Greedy and deterministic: signals sorted by (seenAt, url, source); each joins the first topic whose seed headline matches.
 export function clusterSignals(signals) {
-  const map = new Map();
-  for (const s of signals || []) {
-    const key = signalKey(s);
-    if (!key) continue;
-    let t = map.get(key);
-    if (!t) { t = { key, label: String(s.topicText || s.title || key), signals: [], sources: new Set(), firstSeen: Infinity }; map.set(key, t); }
+  const list = (signals || []).filter(s => storyText(s)).slice()
+    .sort((a, b) => (a.seenAt ?? 0) - (b.seenAt ?? 0) || String(a.url ?? '').localeCompare(String(b.url ?? '')) || String(a.source).localeCompare(String(b.source)));
+  const topics = [];
+  for (const s of list) {
+    const tk = storyTokens(s);
+    let t = topics.find(x => sameStory(tk, x.tokens));
+    if (!t) { t = { key: topicKey(storyText(s)), label: storyText(s), signals: [], sources: new Set(), firstSeen: Infinity, tokens: tk }; topics.push(t); }
     t.signals.push(s);
     t.sources.add(s.source);
     if (Number.isFinite(s.seenAt) && s.seenAt < t.firstSeen) t.firstSeen = s.seenAt;
   }
-  return [...map.values()].map(t => ({ ...t, firstSeen: Number.isFinite(t.firstSeen) ? t.firstSeen : null }));
+  return topics.map(t => ({ ...t, firstSeen: Number.isFinite(t.firstSeen) ? t.firstSeen : null }));
 }
 
 export function scoreTopic(topic, history = [], cfg = DEFAULT_WEIGHTS, { niche = '', triggers = [], now = Date.now() } = {}) {
   const w = { ...DEFAULT_WEIGHTS, ...(cfg || {}) };
+  const seedTokens = topic.tokens || contentTokens(topic.label);
   // The topic's own signals: its cluster plus any matching history rows, deduped per (source,url).
   const seen = new Set();
   const mine = [];
-  for (const s of [...(topic.signals || []), ...(history || []).filter(h => signalKey(h) === topic.key)]) {
+  for (const s of [...(topic.signals || []), ...(history || []).filter(h => sameStory(storyTokens(h), seedTokens))]) {
     const id = itemId(s);
     if (id) { if (seen.has(id)) continue; seen.add(id); }
     if (Number.isFinite(s.seenAt) && s.seenAt <= now) mine.push(s);
@@ -77,8 +101,9 @@ export function scoreTopic(topic, history = [], cfg = DEFAULT_WEIGHTS, { niche =
   const early = [...sources].filter(s => EARLY_SOURCES.has(s)).length;
   const lead = clamp(early / 2, 0, 1) * (1 - saturation);
 
+  // fit: niche + trigger words vs the story words and the queries/subreddits that surfaced it.
   const want = new Set([...contentTokens(niche), ...(triggers || []).flatMap(t => contentTokens(t?.value ?? t))]);
-  const have = new Set([...contentTokens(topic.label), ...topic.key.split(' ')]);
+  const have = new Set([...seedTokens, ...mine.flatMap(s => contentTokens(s.topicText))]);
   const fit = want.size ? clamp([...want].filter(x => have.has(x)).length / Math.min(want.size, Math.max(have.size, 1)), 0, 1) : 0;
 
   const parts = { velocity, acceleration, spread, lead, fit, saturation };

@@ -6,29 +6,64 @@ import { topicKey, clusterSignals, scoreTopic, DEFAULT_WEIGHTS } from '../server
 const NOW = 1_800_000_000_000;
 const MIN = 60_000;
 let n = 0;
-const sig = (source, text, agoMin, extra = {}) => ({
-  source, topicText: text, title: text, url: `https://${source}.example/${++n}`,
+const QUERY = { reddit: 'technology', hn: 'ai models', bluesky: 'openai', youtube: 'gpt news', rss: 'feed' };
+const sig = (source, title, agoMin, extra = {}) => ({
+  source, topicText: QUERY[source] || 'q', title, url: `https://${source}.example/${++n}`,
   metrics: { count: 1, published: NOW - agoMin * MIN }, seenAt: NOW - agoMin * MIN, ...extra,
 });
 
-test('differently worded signals about one story share a topic key and cluster', () => {
-  const sigs = [sig('reddit', 'OpenAI ships X', 5), sig('hn', 'X released by OpenAI', 6), sig('bluesky', 'openai x launch', 7)];
-  assert.equal(topicKey(sigs[0].topicText), topicKey(sigs[1].topicText));
-  assert.equal(topicKey(sigs[1].topicText), topicKey(sigs[2].topicText));
+test('the same story from 3 sources, different queries and headlines, forms one topic', () => {
+  const sigs = [
+    sig('reddit', 'OpenAI ships GPT-6 to all users', 5),
+    sig('hn', 'GPT-6 released by OpenAI today', 6),
+    sig('bluesky', 'openai gpt-6 launch rolls out', 7),
+  ];
+  assert.equal(new Set(sigs.map(s => s.topicText)).size, 3);
   const topics = clusterSignals(sigs);
   assert.equal(topics.length, 1);
   assert.equal(topics[0].sources.size, 3);
   assert.equal(topics[0].signals.length, 3);
   assert.equal(topics[0].firstSeen, NOW - 7 * MIN);
+  assert.equal(clusterSignals([...sigs].reverse())[0].key, topics[0].key); // order-independent
 });
 
-test('unrelated stories stay separate topics', () => {
-  const topics = clusterSignals([sig('reddit', 'OpenAI ships X', 5), sig('hn', 'Rust compiler gets faster linker', 5)]);
+test('two different stories found by the same query form two topics', () => {
+  const topics = clusterSignals([
+    sig('hn', 'OpenAI ships GPT-6 to all users', 5, { topicText: 'ai models' }),
+    sig('hn', 'Anthropic raises funding round at record valuation', 6, { topicText: 'ai models' }),
+  ]);
   assert.equal(topics.length, 2);
 });
 
+test('unrelated headlines sharing one common word do not merge', () => {
+  const topics = clusterSignals([
+    sig('reddit', 'Apple unveils faster laptop chip', 5),
+    sig('hn', 'Apple orchard harvest hits record yields', 6),
+    sig('bluesky', 'Rust compiler gets faster linker', 7),
+  ]);
+  assert.equal(topics.length, 3);
+});
+
+test('store-shaped history rows (title + topicKey, no topicText) join their live topic and give the baseline', () => {
+  const live = [];
+  for (let i = 0; i < 8; i++) live.push(sig(['reddit', 'hn', 'bluesky'][i % 3], 'Edge AI chips beat GPUs on power', 1 + i * 3));
+  const topic = clusterSignals(live)[0];
+  const hist = [];
+  for (let i = 0; i < 40; i++) {
+    const seenAt = NOW - (31 + i * 7) * MIN;
+    hist.push({ source: 'hn', topicKey: 'edge ai chips', title: 'edge ai chips beat gpus on power', url: `https://h/${i}`, metrics: {}, seenAt });
+  }
+  const without = scoreTopic(topic, [], undefined, { now: NOW });
+  const withHist = scoreTopic(topic, hist, undefined, { now: NOW });
+  assert.ok(withHist.parts.velocity < without.parts.velocity, 'history baseline lowers velocity of a topic that is not new');
+  assert.ok(withHist.parts.acceleration !== without.parts.acceleration || withHist.parts.velocity !== without.parts.velocity);
+  // unrelated history rows must not join
+  const other = hist.map(h => ({ ...h, title: 'Tomato blight spreads in greenhouses', url: h.url + 'x' }));
+  assert.deepEqual(scoreTopic(topic, other, undefined, { now: NOW }), without);
+});
+
 // A topic with `recent` signals in the last 30 min, `prev` in the 30 before that, and `base` spread evenly over the 5h before.
-function topicWith({ recent, prev, base, text = 'edge ai chips' }) {
+function topicWith({ recent, prev, base, text = 'edge ai chips beat gpus on power' }) {
   const src = ['reddit', 'hn', 'bluesky'];
   const s = [];
   for (let i = 0; i < recent; i++) s.push(sig(src[i % 3], text, 1 + (i * 28) / Math.max(recent, 1)));
@@ -49,18 +84,18 @@ test('a topic whose last-30-min count doubles scores higher velocity and acceler
 });
 
 test('spread counts distinct sources, not signals', () => {
-  const one = [1, 2, 3, 4, 5, 6].map(i => sig('reddit', 'quantum toaster', i));
-  const three = [sig('reddit', 'quantum toaster', 1), sig('hn', 'quantum toaster', 2), sig('bluesky', 'quantum toaster', 3)];
+  const one = [1, 2, 3, 4, 5, 6].map(i => sig('reddit', 'Quantum toaster hits market', i));
+  const three = [sig('reddit', 'Quantum toaster hits market', 1), sig('hn', 'Quantum toaster hits market', 2), sig('bluesky', 'Quantum toaster hits market', 3)];
   const a = scoreTopic(clusterSignals(one)[0], one, undefined, { now: NOW });
   const b = scoreTopic(clusterSignals(three)[0], three, undefined, { now: NOW });
   assert.ok(b.parts.spread > a.parts.spread);
-  const twoDup = [...three, sig('hn', 'quantum toaster', 4), sig('hn', 'quantum toaster', 5)];
+  const twoDup = [...three, sig('hn', 'Quantum toaster hits market', 4), sig('hn', 'Quantum toaster hits market', 5)];
   assert.equal(scoreTopic(clusterSignals(twoDup)[0], twoDup, undefined, { now: NOW }).parts.spread, b.parts.spread);
 });
 
 test('a topic already on 5 YouTube uploads gets a saturation penalty and loses lead', () => {
-  const base = [sig('reddit', 'quantum toaster', 2), sig('hn', 'quantum toaster', 3)];
-  const yt = Array.from({ length: 5 }, (_, i) => sig('youtube', 'quantum toaster', 10 + i));
+  const base = [sig('reddit', 'Quantum toaster hits market', 2), sig('hn', 'Quantum toaster hits market', 3)];
+  const yt = Array.from({ length: 5 }, (_, i) => sig('youtube', 'Quantum toaster hits market', 10 + i));
   const clean = scoreTopic(clusterSignals(base)[0], base, undefined, { now: NOW });
   const sat = scoreTopic(clusterSignals([...base, ...yt])[0], [...base, ...yt], undefined, { now: NOW });
   assert.equal(clean.parts.saturation, 0);
@@ -70,7 +105,7 @@ test('a topic already on 5 YouTube uploads gets a saturation penalty and loses l
 });
 
 test('fit rewards topics matching the niche or triggers', () => {
-  const s = [sig('reddit', 'short form video editing', 2)];
+  const s = [sig('reddit', 'Short form video editing gets AI boost', 2)];
   const t = clusterSignals(s)[0];
   const on = scoreTopic(t, s, undefined, { now: NOW, niche: 'short form video', triggers: [{ type: 'keyword', value: 'editing' }] });
   const off = scoreTopic(t, s, undefined, { now: NOW, niche: 'gardening', triggers: [] });
