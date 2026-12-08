@@ -21,6 +21,16 @@ export async function postForgeReceipt(body) {
   return JSON.parse(text);
 }
 
+// Pure shape check for the two server responses; throws on anything missing.
+export function exportShape(got, key) {
+  if (!got || typeof got.receipt !== 'object' || got.receipt === null) throw new Error('receipt response has no receipt object');
+  if (got.deliverable === undefined || got.deliverable === null) throw new Error('receipt response has no deliverable');
+  if (!key || typeof key.publicKeyHex !== 'string' || !/^[0-9a-f]{64}$/i.test(key.publicKeyHex)) {
+    throw new Error('key response has no valid publicKeyHex (64 hex)');
+  }
+  return { receipt: got.receipt, deliverable: got.deliverable, publicKeyHex: key.publicKeyHex };
+}
+
 export async function fetchReceipt(id) {
   const get = async (p) => {
     const res = await fetch(`${server()}${p}`, { headers: operatorHeaders() });
@@ -30,5 +40,5 @@ export async function fetchReceipt(id) {
   };
   const got = await get(`/api/receipts/${encodeURIComponent(id)}`);
   const key = await get('/api/receipts/key');
-  return { receipt: got.receipt, deliverable: got.deliverable, publicKeyHex: key.publicKeyHex ?? key.publicKey ?? key.key };
+  return exportShape(got, key);
 }

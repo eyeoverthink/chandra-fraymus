@@ -103,3 +103,14 @@ test('seal-suite refuses small suites; --allow-small --dry-run writes seal.json'
   assert.ok(seal.sealedAt);
   assert.equal(checkSeal(d, seal).ok, true);
 });
+
+test('receipt export checks the receipt and key shape', async () => {
+  const { exportShape } = await import('../scripts/forge/forge-client.mjs');
+  const key = { publicKeyHex: 'ab'.repeat(32), fxId: 'x' };
+  const got = { receipt: { a: 1 }, deliverable: 'd', check: {} };
+  assert.deepEqual(exportShape(got, key), { receipt: { a: 1 }, deliverable: 'd', publicKeyHex: key.publicKeyHex });
+  assert.throws(() => exportShape(got, { publicKey: key.publicKeyHex }), /publicKeyHex/);
+  assert.throws(() => exportShape(got, { publicKeyHex: 'zz' }), /publicKeyHex/);
+  assert.throws(() => exportShape({ deliverable: 'd' }, key), /receipt/);
+  assert.throws(() => exportShape({ receipt: {} }, key), /deliverable/);
+});
