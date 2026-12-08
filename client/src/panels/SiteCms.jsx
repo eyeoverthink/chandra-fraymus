@@ -230,6 +230,83 @@ function ImagesTab({ site, slug, reload, run, setMsg }) {
   );
 }
 
+// What a person must look at before publishing: sample facts the starter invented (edit them, or confirm they are
+// true), strings with no text in a language yet, and English interface copies. Machine translations are listed too.
+const KIND_LABEL = { placeholder: 'Sample fact', translate: 'Not translated', ui: 'Interface in English', review: 'Machine translation' };
+function ReviewList({ review, slug, run, reload, setMsg }) {
+  if (!review.length) return null;
+  const confirm = r => run('confirm', async () => { await api('POST', `/api/sites/cms/${slug}/review/confirm`, { collection: r.collection, id: r.id, path: r.path }); await reload(); setMsg({ ok: true, text: `Confirmed: ${r.label || r.path || r.id}. Rebuild the preview to see it.` }); });
+  return (
+    <details style={{ marginTop: 10 }} open={review.some(r => r.kind && r.kind !== 'review')}>
+      <summary style={{ fontSize: 12, cursor: 'pointer', color: '#bbb' }}>Review list ({review.length})</summary>
+      <ul style={{ listStyle: 'none', padding: 0, margin: '8px 0 0', maxHeight: 260, overflow: 'auto', fontSize: 12 }}>
+        {review.map((r, i) => (
+          <li key={i} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0', borderBottom: '1px solid #333' }}>
+            <span style={{ ...S.badge, minWidth: 120 }}>{KIND_LABEL[r.kind || 'review']}</span>
+            <span style={{ flex: 1 }}>
+              {r.collection}/{r.id} {r.path && <code>{r.path}</code>}
+              {r.kind === 'placeholder' && <> · {r.label} · {r.fields.join(', ')}</>}
+              {r.kind === 'translate' && <> · shown in {r.from}: “{r.text.slice(0, 80)}”</>}
+              {r.kind === 'ui' && <> · add translated interface strings for {r.locale}</>}
+            </span>
+            {r.kind === 'placeholder' && <button style={S.btn} onClick={() => confirm(r)} title="The sample is true for this business">Confirm</button>}
+          </li>))}
+      </ul>
+      <div style={{ fontSize: 11, color: '#888', marginTop: 6 }}>Publishing waits until every sample fact is edited or confirmed and every string has text in each language. Editing a field in the forms below clears it from this list.</div>
+    </details>
+  );
+}
+
+// "New site from brief": three short steps → POST /api/sites/cms { slug, brief }. Facts left empty are filled with
+// marked samples (shown in the review list), never silently.
+const VERTICAL_CHOICES = [['hospitality', 'Hotel or hotel group'], ['clinic', 'Clinic or practice'], ['restaurant', 'Restaurant'], ['professional', 'Professional services'], ['retail', 'Shop']];
+const LOCATION_HINT = { hospitality: 'One hotel per line: Name | City | Country code (e.g. Aurelia Nice | Nice | FR)', clinic: 'One clinic per line: Name | Street | City | State/region | Postal code', restaurant: '', professional: '', retail: '' };
+function BriefWizard({ busy, run, onCreated }) {
+  const [step, setStep] = useState(0);
+  const [b, setB] = useState({ slug: '', vertical: 'hospitality', name: '', locales: 'en', tagline: '', phone: '', email: '', street: '', city: '', region: '', postalCode: '', country: '', url: '', locations: '' });
+  const set = (k, v) => setB({ ...b, [k]: v });
+  const brief = () => {
+    const locales = b.locales.split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+    const out = { vertical: b.vertical, brand: { name: b.name.trim(), ...(b.tagline.trim() ? { tagline: b.tagline.trim() } : {}) }, locales: locales.length ? locales : ['en'] };
+    const address = Object.fromEntries(['street', 'city', 'region', 'postalCode', 'country'].map(k => [k, b[k].trim()]).filter(([, v]) => v));
+    if (address.country) address.country = address.country.toUpperCase();
+    out.contact = { ...(b.phone.trim() ? { phone: b.phone.trim() } : {}), ...(b.email.trim() ? { email: b.email.trim() } : {}), ...(Object.keys(address).length ? { address } : {}) };
+    const urlKey = { hospitality: 'bookingUrl', clinic: 'requestUrl', restaurant: 'reservationsUrl' }[b.vertical];
+    if (urlKey && b.url.trim()) out[urlKey] = b.url.trim();
+    const rows = b.locations.split('\n').map(l => l.split('|').map(x => x.trim())).filter(r => r[0]);
+    if (b.vertical === 'hospitality' && rows.length) out.properties = rows.map(([name, city, country]) => ({ name, city, ...(country ? { country: country.toUpperCase() } : {}) }));
+    if (b.vertical === 'clinic' && rows.length) out.clinics = rows.map(([name, street, city, region, postalCode]) => ({ name, street, city, ...(region ? { region } : {}), ...(postalCode ? { postalCode } : {}) }));
+    return out;
+  };
+  const urlLabel = { hospitality: 'Booking engine URL (https)', clinic: 'Appointment request receiver URL (https, BAA-covered)', restaurant: 'Table reservations URL (https, optional)' }[b.vertical];
+  const create = () => run('create', async () => { const r = await api('POST', '/api/sites/cms', { slug: b.slug, brief: brief() }); setStep(0); await onCreated(b.slug, r.brief); });
+  const steps = [
+    <>{[['slug', 'Site id (letters, digits, -)'], ['name', 'Brand name'], ['locales', 'Languages (e.g. en, fr, es)'], ['tagline', 'Tagline (optional; other languages are translated or marked)']].map(([k, l]) => <Field key={k} id={`bw-${k}`} label={l} value={b[k]} onChange={v => set(k, v)} />)}
+      <label htmlFor="bw-vertical" style={S.label}>Kind of business</label>
+      <select id="bw-vertical" style={S.input} value={b.vertical} onChange={e => set('vertical', e.target.value)}>{VERTICAL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></>,
+    <>{[['phone', 'Phone'], ['email', 'Email'], ['street', 'Street'], ['city', 'City'], ['region', 'State / region (US: two letters)'], ['postalCode', 'Postal code'], ['country', 'Country code (US, FR, GB…)']].map(([k, l]) => <Field key={k} id={`bw-${k}`} label={l} value={b[k]} onChange={v => set(k, v)} />)}
+      {urlLabel && <Field id="bw-url" label={urlLabel} value={b.url} onChange={v => set('url', v)} />}
+      {LOCATION_HINT[b.vertical] && <Field id="bw-loc" label={LOCATION_HINT[b.vertical]} multiline value={b.locations} onChange={v => set('locations', v)} />}</>,
+    <><div style={{ fontSize: 12, color: '#bbb', marginBottom: 6 }}>This brief will be sent. Anything it does not say (prices, room counts, opening hours, policies…) is filled with a marked sample that must be edited or confirmed before publishing.</div>
+      <pre style={{ fontSize: 11, maxHeight: 200, overflow: 'auto', background: '#111', padding: 8 }}>{JSON.stringify(brief(), null, 1)}</pre></>,
+  ];
+  const can = [b.slug.trim() && b.name.trim(), true, true][step];
+  return (
+    <details style={{ marginTop: 10 }}>
+      <summary style={{ fontSize: 12, cursor: 'pointer', color: '#bbb' }}>New site from a brief</summary>
+      <div role="group" aria-label={`New site from a brief, step ${step + 1} of 3`} style={{ marginTop: 8 }}>
+        <div style={{ fontSize: 12, marginBottom: 6 }}>Step {step + 1} of 3: {['Basics', 'Facts and locations', 'Check and create'][step]}</div>
+        {steps[step]}
+        <div style={{ ...S.row, marginTop: 8 }}>
+          {step > 0 && <button style={S.btn} onClick={() => setStep(step - 1)}>Back</button>}
+          {step < 2 && <button style={S.btnPrimary} disabled={!can} onClick={() => setStep(step + 1)}>Next</button>}
+          {step === 2 && <button style={S.btnPrimary} disabled={!!busy} onClick={create}>{busy === 'create' ? 'Creating…' : 'Create site'}</button>}
+        </div>
+      </div>
+    </details>
+  );
+}
+
 export default function SiteCms() {
   const [sites, setSites] = useState([]);
   const [slug, setSlug] = useState('');
@@ -253,6 +330,7 @@ export default function SiteCms() {
 
   const run = async (label, fn) => { setBusy(label); setMsg(null); try { await fn(); } catch (e) { setMsg({ ok: false, text: e.message + (e.data?.problems ? ': ' + e.data.problems.slice(0, 4).join('; ') : '') }); } finally { setBusy(''); } };
   const locales = site?.locales || ['en'];
+  const reviewCounts = { review: (site?.review || []).filter(r => !r.kind || r.kind === 'review').length, blocking: (site?.review || []).filter(r => r.kind && r.kind !== 'review').length };
   const collTabs = ['clinics', 'providers', 'properties'].filter(c => c !== 'properties' || site?.collections?.properties?.length || site?.collections?.pages?.some(p => p.data.sections?.some(s => s.source === 'properties')));
   const items = site?.collections?.[tab] || [];
   const pick = it => { setSel(it.id); setDraft(JSON.parse(JSON.stringify(it.data))); };
@@ -280,8 +358,11 @@ export default function SiteCms() {
             <label htmlFor="cms-lang" style={{ fontSize: 12 }}>Editing language</label>
             <select id="cms-lang" style={{ ...S.input, width: 'auto' }} value={lang} onChange={e => setLang(e.target.value)}>{locales.map(l => <option key={l} value={l}>{l}</option>)}</select>
           </>}
-          {site?.review?.length > 0 && <span style={S.badge}>{site.review.length} machine translation(s) need review</span>}
+          {reviewCounts.review > 0 && <span style={S.badge}>{reviewCounts.review} machine translation(s) need review</span>}
+          {reviewCounts.blocking > 0 && <span style={{ ...S.badge, background: '#7a3b00' }}>{reviewCounts.blocking} item(s) block publishing</span>}
         </div>
+        {site && <ReviewList review={site.review || []} slug={slug} run={run} reload={loadSite} setMsg={setMsg} />}
+        <BriefWizard busy={busy} run={run} onCreated={async (s, report) => { setSlug(s); await loadSites(); setMsg({ ok: true, text: `Site ${s} created from the brief: ${report?.pages?.length ?? '?'} pages, ${report?.placeholders?.count ?? 0} sample fact(s) and ${report?.needsTranslation ?? 0} untranslated string(s) to check before publishing. Rebuild the preview to see it.` }); }} />
         <details style={{ marginTop: 10 }}>
           <summary style={{ fontSize: 12, cursor: 'pointer', color: '#bbb' }}>New clinic site from the starter</summary>
           <div style={{ ...S.row, marginTop: 8 }}>
