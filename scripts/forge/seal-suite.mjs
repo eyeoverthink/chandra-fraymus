@@ -7,11 +7,28 @@ import { sealSuite, suiteShape } from '../../server/forge/seal.js';
 const MIN_SPECS = 40;
 const args = process.argv.slice(2);
 const flag = (n) => args.includes(n);
-const opt = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
 const die = (m) => { console.error(m); process.exit(1); };
+const USAGE = 'usage: seal-suite.mjs --root <hidden-suite> --out <seal.json> [--allow-small] [--dry-run]';
+// a value flag needs a value, and a value never starts with '--' (so "--root --out x" is refused, not read as root "--out")
+const opt = (n) => {
+  const i = args.indexOf(n);
+  if (i < 0) return undefined;
+  const v = args[i + 1];
+  if (v === undefined || v === '' || v.startsWith('--')) die(`${n} needs a value\n${USAGE}`);
+  return v;
+};
 
 const root = opt('--root'), out = opt('--out');
-if (!root || !out) die('usage: seal-suite.mjs --root <hidden-suite> --out <seal.json> [--allow-small] [--dry-run]');
+if (!root || !out) die(USAGE);
+let rootStat = null;
+try { rootStat = fs.statSync(root); } catch { /* reported below */ }
+if (!rootStat) die(`--root ${root} does not exist`);
+if (!rootStat.isDirectory()) die(`--root ${root} is not a folder`);
+// seal.json inside the suite would be sealed into the next seal, and would show as an added file on every check
+const norm = p => { const r = path.resolve(p); return process.platform === 'win32' ? r.toLowerCase() : r; };
+const rel = path.relative(norm(root), norm(out));
+const outside = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+if (!outside) die(`--out ${out} is inside --root ${root}: write the seal outside the suite`);
 
 const shape = suiteShape(root);
 if (shape.problems.length) die(`suite shape problems:\n  ${shape.problems.join('\n  ')}`);

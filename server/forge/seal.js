@@ -12,6 +12,8 @@ function walk(root, rel = '', out = []) {
     const r = rel ? `${rel}/${d.name}` : d.name;
     if (d.isDirectory()) walk(root, r, out);
     else if (d.isFile()) out.push(r);
+    // a symlink, junction, socket, FIFO or device is never sealed: it could point outside the suite or change under it
+    else throw new Error(`not a regular file or folder: ${r} (symlinks, junctions and other special entries are refused)`);
   }
   return out;
 }
@@ -48,12 +50,13 @@ export function sealSuite(rootDir) {
 }
 
 export function checkSeal(rootDir, sealJson) {
-  const now = new Map(sealSuite(rootDir).leaves.map(l => [l.path, l.sha256]));
+  const sealed = sealSuite(rootDir);
+  const now = new Map(sealed.leaves.map(l => [l.path, l.sha256]));
   const was = new Map((sealJson.leaves || []).map(l => [l.path, l.sha256]));
   const changed = [], added = [], removed = [];
   for (const [p, h] of now) { if (!was.has(p)) added.push(p); else if (was.get(p) !== h) changed.push(p); }
   for (const p of was.keys()) if (!now.has(p)) removed.push(p);
-  const root = sealSuite(rootDir).root;
+  const root = sealed.root;
   return { ok: !changed.length && !added.length && !removed.length && (!sealJson.root || sealJson.root === root), changed, added, removed };
 }
 
