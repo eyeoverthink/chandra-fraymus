@@ -29,6 +29,8 @@ export const SAFE_NODES = new Set([
   'web_search', 'preview', 'fraymus_tool',
   'image_convert', 'image_resize', 'image_crop', 'image_watermark', 'image_thumbnail', 'image_effects',
   'ocr_recognize', 'stt_transcribe', 'tts_speak', 'video_trim', 'video_thumbnail', 'video_convert', 'video_resize', 'video_gif',
+  // creative status/list only — do not start GPU/media jobs unattended
+  'studio_status', 'looks_status', 'world_status',
 ]);
 // why the rest are never run unattended
 export const UNSAFE_REASONS = {
@@ -36,6 +38,11 @@ export const UNSAFE_REASONS = {
   printify_push: 'sends products to Printify', shopper_report: 'can apply fixes to the live store', pricing_engine: 'reads and prices the live store',
   code: 'runs generated code', image_gen: 'needs the GPU', upscale: 'needs the GPU', bg_remove: 'needs the GPU',
   ceo_logger: 'writes commerce records',
+  studio_create: 'starts a studio/make job (GPU or long render)', make_chain: 'starts a multi-maker chain',
+  looks_generate: 'needs the GPU / remote painter', looks_convert: 'needs the GPU / remote restyle',
+  world_create: 'starts a world build', app_propose: 'creates an app-build plan that expects human approval',
+  creative_brief: 'LLM creative pipeline (operator)', script_writer: 'LLM creative pipeline (operator)',
+  music_generate: 'starts a music package job',
 };
 
 /** { safe, reasons: ['shopify_publish: changes the live store', …], signature } for a list of nodes. */
