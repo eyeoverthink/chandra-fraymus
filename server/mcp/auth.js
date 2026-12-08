@@ -2,8 +2,8 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { IS_LOOPBACK_BIND, LOCAL_ORIGINS, PRODUCTION } from '../config.js';
 import { db } from '../db.js';
 import { isLoopbackRemote } from '../local-http.js';
-import { receiptForAdminWrite } from '../fleet/receipts.js';
-import { OPERATOR_HEADER, INTERNAL_HEADER, operatorSecretMatches, internalSecretMatches, uiCookieMatches, uiHeaderMatches, pathKeyMatches, sandboxedRunsActive } from '../local-operator.js';
+import { receiptForAdminWrite, receiptForAdminDenied } from '../fleet/receipts.js';
+import { OPERATOR_HEADER, INTERNAL_HEADER, operatorSecretMatches, internalSecretMatches, uiCookieMatches, uiHeaderMatches, pathKeyMatches, sandboxedRunsActive, uiPairingRequired } from '../local-operator.js';
 
 export const SCOPES = ['read', 'run', 'admin'];
 const now = () => Date.now();
@@ -150,7 +150,69 @@ export function adminActor(req) {
   if (req?.principal) return { principal: req.principal.userId || 'local', via: req.principal.via || 'token', tokenId: req.principal.tokenId || null };
   const h = req?.headers || {};
   if (h[OPERATOR_HEADER] != null && operatorSecretMatches(String(h[OPERATOR_HEADER]))) return { principal: 'local-operator', via: 'operator-secret', tokenId: null };
-  return { principal: 'local-operator', via: uiCookieMatches(req) ? 'browser-page' : 'loopback', tokenId: null };
+  return { principal: 'local-operator', via: pageVia(req), tokenId: null };
+}
+/**
+ * Gauntlet r7 M-3: label a tokenless request by what it proved, not by the cookie alone (probe P1: a curl that fetched
+ * /api/ui/session with pairing off was recorded as 'browser-page').
+ *   browser-page          cookie + X-Chandra-UI + Sec-Fetch-Site: same-origin, and pairing is on (the cookie needed the secret)
+ *   browser-page-unpaired the same page credentials with pairing off: any local process could have fetched them
+ *   cookie-only           the cookie without the page token or without same-origin (refused by localAdminWriteProblem)
+ *   loopback              none of these
+ */
+export function pageVia(req) {
+  if (!uiCookieMatches(req)) return 'loopback';
+  const page = uiHeaderMatches(req) && String(req?.headers?.['sec-fetch-site'] ?? '').toLowerCase() === 'same-origin';
+  if (!page) return 'cookie-only';
+  return uiPairingRequired() ? 'browser-page' : 'browser-page-unpaired';
+}
+/** How a refused request tried to authenticate (r7 M-3), for the denied-audit receipt. */
+function deniedAuth(req) {
+  const h = req?.headers || {};
+  if (req?.principal) return { principal: req.principal.userId || 'unknown', authMethod: 'bearer', tokenId: req.principal.tokenId || null };
+  if (h.authorization) {
+    const p = verifyBearer(h.authorization);
+    return p ? { principal: p.userId || 'unknown', authMethod: 'bearer-lacks-scope', tokenId: p.tokenId || null } : { principal: 'anonymous', authMethod: 'bearer-invalid', tokenId: null };
+  }
+  if (h[OPERATOR_HEADER] != null) return { principal: 'anonymous', authMethod: operatorSecretMatches(String(h[OPERATOR_HEADER])) ? 'operator-secret' : 'operator-secret-mismatch', tokenId: null };
+  const via = pageVia(req);
+  return { principal: 'anonymous', authMethod: via === 'loopback' ? 'none' : via, tokenId: null };
+}
+// r7 M-3: refused admin writes are audited, but coalesced so a flood of 403s cannot flood the chain: one receipt per
+// principal+auth method+method+route per minute (later repeats are counted into that key's next receipt), and at most
+// DENIED_MAX_PER_MINUTE receipts a minute in all (the overflow is counted into the next receipt written).
+const DENIED_WINDOW_MS = 60_000, DENIED_MAX_PER_MINUTE = 30, DENIED_KEYS_MAX = 1000;
+let deniedKeys = new Map(), deniedMinute = { start: -Infinity, written: 0 }, deniedOverflow = 0;
+/** Test hook: forget the coalescing state. */
+export function resetDeniedAuditWindow() { deniedKeys = new Map(); deniedMinute = { start: -Infinity, written: 0 }; deniedOverflow = 0; }
+/**
+ * Append an 'admin_audit_denied' chained receipt for a refused admin write (status 401/403): principal, auth method,
+ * route, reason and a SHA-256 of the body. Returns { id } when a receipt was written, { coalesced: true } when it was
+ * counted into a later one, null for safe methods. Never throws.
+ */
+export function auditAdminDenied(req, status, reason, { now = Date.now() } = {}) {
+  try {
+    if (SAFE_METHODS.has(String(req?.method || '').toUpperCase())) return null;
+    const who = deniedAuth(req), method = String(req?.method || '').toUpperCase();
+    const route = String((req?.baseUrl || '') + (req?.path || req?.url || '')).split('?')[0].slice(0, 300);
+    const key = `${who.principal}|${who.authMethod}|${method} ${route}`;
+    if (now - deniedMinute.start >= DENIED_WINDOW_MS) deniedMinute = { start: now, written: 0 };
+    const seen = deniedKeys.get(key);
+    if (seen && now - seen.start < DENIED_WINDOW_MS) { seen.repeats++; return { coalesced: true }; }
+    if (deniedMinute.written >= DENIED_MAX_PER_MINUTE) { deniedOverflow++; if (seen) seen.repeats++; return { coalesced: true, overflow: true }; }
+    if (deniedKeys.size >= DENIED_KEYS_MAX) for (const [k, v] of deniedKeys) if (now - v.start >= DENIED_WINDOW_MS && !v.repeats) deniedKeys.delete(k);
+    if (deniedKeys.size >= DENIED_KEYS_MAX) deniedKeys.clear();
+    const coalesced = seen?.repeats || 0, overflow = deniedOverflow;
+    deniedKeys.set(key, { start: now, repeats: 0 });
+    deniedMinute.written++; deniedOverflow = 0;
+    const id = receiptForAdminDenied({ ...who, method, route, body: req?.body ?? null, status, reason: String(reason || '').slice(0, 300), coalesced, overflow });
+    return id ? { id } : null;
+  } catch (e) { console.error(`[auth] denied audit: ${e.message}`); return null; }
+}
+/** Refuse an admin write: audit it (r7 M-3), then answer. */
+function refuseAdmin(req, res, status, reason, body) {
+  auditAdminDenied(req, status, reason);
+  return res.status(status).json(body);
 }
 /**
  * Gauntlet r6 M-1 (2026-12-08): token create/revoke, OAuth clients, settings, MCP import and every other admin-scope
@@ -191,21 +253,25 @@ export function requireApiAuth({ requiredScope = null } = {}) {
         const p = verifyBearer(req.headers.authorization);
         if (p && (!requiredScope || can(p, requiredScope))) req.principal = p;
       }
+      // r7 M-3: a refused admin write leaves a (coalesced) admin_audit_denied receipt
+      const refuse = (status, reason, body) => (requiredScope === 'admin' ? refuseAdmin(req, res, status, reason, body) : res.status(status).json(body));
       if (!req.principal) {
         const busy = sandboxWindowProblem(req);
-        if (busy) return res.status(403).json({ error: `${busy}. Send a Bearer token, or X-Chandra-Operator from data/keys/operator-secret.txt.` });
+        if (busy) return refuse(403, busy, { error: `${busy}. Send a Bearer token, or X-Chandra-Operator from data/keys/operator-secret.txt.` });
       }
       if (!req.principal && requiredScope === 'admin') {
         const why = localAdminWriteProblem(req);
-        if (why) return res.status(403).json({ error: `Admin writes without a token must come from Chandra's own page or carry the local operator secret (${why}). Send a Bearer token with the admin scope, or X-Chandra-Operator from data/keys/operator-secret.txt.` });
+        if (why) return refuse(403, why, { error: `Admin writes without a token must come from Chandra's own page or carry the local operator secret (${why}). Send a Bearer token with the admin scope, or X-Chandra-Operator from data/keys/operator-secret.txt.` });
       }
       return next();
     }
     const principal = verifyBearer(req.headers.authorization);
     if (!principal) {
+      if (requiredScope === 'admin') auditAdminDenied(req, 401, 'no valid Bearer token');
       return res.status(401).setHeader('WWW-Authenticate', 'Bearer').json({ error: 'Authentication required' });
     }
     if (requiredScope && !can(principal, requiredScope)) {
+      if (requiredScope === 'admin') auditAdminDenied(req, 403, `token lacks the "${requiredScope}" scope`);
       return res.status(403).json({ error: `Token lacks the "${requiredScope}" scope` });
     }
     req.principal = principal;

@@ -87,7 +87,7 @@ test('the starter project is written only where files are missing, and its own e
 
 test('a build writes and commits the starter before milestone 1, and every milestone prompt says to edit it', { skip: !gitAvailable && 'git is not installed' }, async t => {
   const PLAN = { name: 'r6', milestones: [
-    { title: 'Routes', kind: 'feature', goal: 'Add GET /ping to src/app.js', paths: ['src/app.js'] },
+    { title: 'Routes', kind: 'feature', goal: 'Add GET /ping to src/app.js', paths: ['package.json', 'src/app.js'] },
     { title: 'Tests', kind: 'tests', goal: 'test GET /ping', paths: ['test/app.test.js'] }] };
   const goals = [];
   const pool = fakePool(async body => {
@@ -100,9 +100,11 @@ test('a build writes and commits the starter before milestone 1, and every miles
   });
   const { finished, workspace } = await runBuild(t, pool, PLAN);
   assert.equal(finished.status, 'completed', JSON.stringify(finished.result.milestones.map(m => m.verification)));
-  assert.deepEqual(finished.result.starter.written.sort(), ['package.json', 'src/app.js', 'src/server.js', 'test/app.test.js']);
+  // package.json is seeded by seedProjectScaffold before the starter runs, so the starter writes the other three
+  assert.ok(finished.result.scaffold.created.includes('package.json'), JSON.stringify(finished.result.scaffold));
+  assert.deepEqual(finished.result.starter.written.sort(), ['src/app.js', 'src/server.js', 'test/app.test.js']);
   assert.equal(finished.result.starter.commit.committed, true);
-  assert.match(finished.approval.lines[0], /builder itself writes a starter project/);
+  assert.ok(finished.approval.lines.some(l => /builder itself writes a starter project/.test(l)), finished.approval.lines.join(' | '));
   assert.ok(goals.length === 2 && goals.every(g => /STARTER PROJECT: the builder already wrote package\.json/.test(g)), goals.join('\n----\n'));
   const app = await fs.readFile(path.join(workspace, 'r6/src/app.js'), 'utf8');
   assert.match(app, /\/ping/);
@@ -184,8 +186,8 @@ test('retryGoal holds the plan, the problems, the failing output and only the fa
 
 test('a failed milestone is retried in a fresh conversation whose goal carries only the failing files, not the earlier turns', { skip: !gitAvailable && 'git is not installed' }, async t => {
   const PLAN = { name: 'r6', milestones: [
-    { title: 'Store', kind: 'feature', goal: 'src/store.js with add()', paths: ['src/store.js'] },
-    { title: 'App', kind: 'feature', goal: 'src/app.js uses the store', paths: ['src/app.js', 'src/store.js'] }] };
+    { title: 'Store', kind: 'feature', goal: 'src/store.js with add()', paths: ['package.json', 'src/store.js'] },
+    { title: 'App', kind: 'feature', goal: 'src/app.js uses the store', paths: ['src/app.js', 'src/store.js', 'test/app.test.js'] }] };
   const firstCalls = [];
   const pool = fakePool(async body => {
     const plan = planned(PLAN)(body); if (plan) return plan;
@@ -210,10 +212,11 @@ test('a failed milestone is retried in a fresh conversation whose goal carries o
   assert.ok(finished.result.milestones[2].compactContext.fresh);
 });
 
+// (gauntlet r7 L-1: plans list package.json, src/ and test/ as parseMilestonePlan's shape check and planSystem require.)
 // ── (d) a planned file never created ────────────────────────────────────────────────────────────────────────────
 test('a planned file the model never wrote gets an explicit "create X" step before the milestone is judged', { skip: !gitAvailable && 'git is not installed' }, async t => {
   const PLAN = { name: 'r6', milestones: [
-    { title: 'Core', kind: 'feature', goal: 'src/accounts.js and src/validators.js', paths: ['src/accounts.js', 'src/validators.js'] },
+    { title: 'Core', kind: 'feature', goal: 'src/accounts.js and src/validators.js', paths: ['package.json', 'src/app.js', 'src/accounts.js', 'src/validators.js'] },
     { title: 'Tests', kind: 'tests', goal: 'tests', paths: ['test/app.test.js'] }] };
   const createGoals = [];
   const pool = fakePool(async body => {
