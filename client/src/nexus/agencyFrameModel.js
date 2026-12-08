@@ -39,14 +39,29 @@ export const HONEST_TONE = Object.freeze({
   bound: { label: 'bound', color: '#34d399' },
   live: { label: 'live', color: '#34d399' },
   grant: { label: 'grant', color: '#60a5fa' },
+  catalog: { label: 'catalog', color: '#94a3b8' },
   stub: { label: 'stub', color: '#fbbf24' },
   idle: { label: 'idle', color: '#888' },
   empty: { label: 'empty', color: '#666' },
   uninitialized: { label: 'uninitialized', color: '#f59e0b' },
   unavailable: { label: 'unavailable', color: '#f87171' },
   error: { label: 'error', color: '#f87171' },
+  denied: { label: 'denied', color: '#f87171' },
   unknown: { label: 'unknown', color: '#888' },
 });
+
+/** Surfaces the frame UI can pin into a slot (honest labels). */
+export const DOCKABLE_SURFACES = Object.freeze([
+  { surface: 'owned-routes', label: 'Owned routes / app-builder', slotHint: 'code', honest: 'stub' },
+  { surface: 'mcp.tools', label: 'MCP tools', slotHint: 'methods', honest: 'live' },
+  { surface: 'run-history', label: 'Run / receipt strip', slotHint: 'terminal', honest: 'stub' },
+  { surface: 'browser', label: 'Browser preview', slotHint: 'preview', honest: 'idle' },
+  { surface: 'vision', label: 'Local vision / camera', slotHint: 'camera', honest: 'stub' },
+  { surface: 'cast', label: 'Cast ECS props', slotHint: 'ecs', honest: 'bound' },
+  { surface: 'streaming.identity', label: 'Streaming DNA identity', slotHint: 'dna', honest: 'bound' },
+  { surface: 'carbon.status', label: 'Carbon DNA catalog', slotHint: 'dna', honest: 'catalog' },
+  { surface: 'desktop.session', label: 'Desktop grant (HWND)', slotHint: 'preview', honest: 'grant' },
+]);
 
 export function formatFrameClock(date = new Date(), timeZone = undefined) {
   const d = date instanceof Date ? date : new Date(date);

@@ -8,14 +8,18 @@ import {
   undockSurface,
   applyPreset,
   membershipOf,
+  dockedMembers,
   aiCanSeeCount,
   publicSession,
   contractDoc,
   PRIVACY_CONTRACT,
   PRESETS,
+  setAgencyActive,
+  toggleAgency,
 } from '../server/agency-frame/model.js';
-import { autoBindCheap, probeAllSurfaces, probeDesktop, probeCast } from '../server/agency-frame/surfaces.js';
+import { autoBindCheap, probeAllSurfaces, probeDesktop, probeCast, probeBrowser } from '../server/agency-frame/surfaces.js';
 import { installAgencyFrameRoutes } from '../server/agency-frame/routes.js';
+import { apiScopeFor } from '../server/mcp/auth.js';
 import {
   formatFrameClock,
   ecsRigidBody,
@@ -33,11 +37,14 @@ test('contract documents P0 hollow frame privacy and non-goals', () => {
   assert.ok(doc.nonGoals.some((g) => /16384D/i.test(g)));
   assert.ok(doc.nonGoals.some((g) => /OS overlay/i.test(g)));
   assert.ok(doc.nonGoals.some((g) => /window manager/i.test(g)));
-  assert.equal(doc.privacy.defaultDeny, PRIVACY_CONTRACT.defaultDeny);
+  assert.ok(doc.nonGoals.some((g) => /Runtime agent\/tool gating/i.test(g)));
+  assert.match(doc.privacy.defaultDeny, /out of AI scope/i);
+  assert.match(doc.privacy.defaultDeny, /Undocked Nexus chrome/);
+  assert.match(PRIVACY_CONTRACT.enforcement, /not enforced here yet/i);
   assert.ok(Object.keys(PRESETS).includes('ecs'));
 });
 
-test('session membership only counts docked active slots', () => {
+test('session membership only counts docked active slots and clears when paused', () => {
   const session = createSession({ preset: 'ecs', now: 1_700_000_000_000, id: 'af-test' });
   assert.equal(aiCanSeeCount(session), 0);
   dockSurface(session, {
@@ -45,8 +52,15 @@ test('session membership only counts docked active slots', () => {
   }, 1_700_000_000_100);
   assert.equal(aiCanSeeCount(session), 1);
   assert.equal(membershipOf(session)[0].surface, 'owned-routes');
+  setAgencyActive(session, false);
+  assert.equal(aiCanSeeCount(session), 0);
+  assert.equal(dockedMembers(session).length, 1, 'pins remain while paused');
+  assert.equal(publicSession(session).aiCanSee, 0);
+  toggleAgency(session);
+  assert.equal(aiCanSeeCount(session), 1);
   undockSurface(session, 'code', 1_700_000_000_200);
   assert.equal(aiCanSeeCount(session), 0);
+  assert.ok(session.autoSuppressed.includes('code'));
   assert.equal(publicSession(session).outsideScope.label, 'Outside AI scope');
 });
 
@@ -59,14 +73,17 @@ test('dock rejects unknown slots and inactive preset slots', () => {
   );
 });
 
-test('applyPreset swaps active slots without inventing OS windows', () => {
+test('applyPreset preserves docks on inactive slots', () => {
   const session = createSession({ preset: 'ecs' });
   dockSurface(session, { slotId: 'ecs', surface: 'cast', label: 'A|B|C' });
   applyPreset(session, 'dev');
   assert.equal(session.preset, 'dev');
   assert.equal(session.slots.ecs.active, false);
+  assert.equal(session.slots.ecs.docked?.surface, 'cast', 'dock preserved while inactive');
   assert.equal(session.slots.preview.active, true);
-  assert.equal(session.slots.code.active, true);
+  applyPreset(session, 'ecs');
+  assert.equal(session.slots.ecs.active, true);
+  assert.equal(session.slots.ecs.docked?.surface, 'cast', 'dock restored when preset reactivates slot');
 });
 
 test('surface probes stay honest with injectable stubs', async () => {
@@ -76,34 +93,49 @@ test('surface probes stay honest with injectable stubs', async () => {
   assert.equal(desktop.honest, 'grant');
   assert.match(desktop.note, /Selected-window/);
 
+  const configuredOnly = await probeDesktop({
+    health: async () => ({ available: false, configured: true, engine: 'windows-uia' }),
+  });
+  assert.equal(configuredOnly.honest, 'unavailable');
+  assert.equal(configuredOnly.available, false);
+
+  const browserIdle = await probeBrowser({
+    browserStatus: () => ({ available: true, running: false, pages: [] }),
+  });
+  assert.equal(browserIdle.honest, 'idle');
+  assert.equal(browserIdle.available, false);
+
   const cast = await probeCast({
-    listEntities: () => ([
-      { id: 'p1', status: 'ready', components: { identity: { name: 'Ada' } } },
-      { id: 'p2', status: 'named', name: 'Ben' },
-    ]),
+    listEntities: () => ({
+      count: 2,
+      entities: [
+        { id: 'p1', status: 'ready', components: { identity: { name: 'Ada' } } },
+        { id: 'p2', status: 'named', name: 'Ben' },
+      ],
+    }),
   });
   assert.equal(cast.count, 2);
   assert.equal(cast.sample[0].name, 'Ada');
   assert.equal(cast.honest, 'bound');
 });
 
-test('autoBindCheap fills empty slots once and does not overwrite docks', async () => {
+test('autoBindCheap fills empty slots, refreshes auto, skips suppressed, keeps manual', async () => {
   const session = createSession({ preset: 'ecs', now: 42 });
   dockSurface(session, {
     slotId: 'code', surface: 'manual-code', label: 'Pinned', honest: 'bound', source: 'manual',
   }, 42);
   const surfaces = await probeAllSurfaces({
     listTools: () => [{ name: 't1' }, { name: 't2' }],
-    listEntities: () => [{ id: 'a', name: 'Alpha', status: 'ready' }],
-    carbonStatus: () => ({ version: '1.0.0', layers: [1, 2, 3, 4] }),
+    listEntities: () => ({ count: 1, entities: [{ id: 'a', name: 'Alpha', status: 'ready' }] }),
+    carbonStatus: () => ({ available: false, version: '1.0.0', layers: [1, 2, 3, 4] }),
     identity: () => ({ pubkey: 'abcdef0123456789' }),
     capabilities: async () => ({
       preferredModel: { name: 'fraynix-test:8b', provider: 'ollama' },
       localVision: { configured: true, model: 'gemma3:latest', desktopInputEnabled: false },
       models: [],
     }),
-    browserStatus: () => ({ available: true, pages: [] }),
-    health: async () => ({ available: false }),
+    browserStatus: () => ({ available: true, running: false, pages: [] }),
+    health: async () => ({ available: false, configured: false }),
   });
   autoBindCheap(session, surfaces, 99);
   assert.equal(session.slots.code.docked.surface, 'manual-code', 'manual dock preserved');
@@ -111,7 +143,22 @@ test('autoBindCheap fills empty slots once and does not overwrite docks', async 
   assert.equal(session.slots.ecs.docked.honest, 'bound');
   assert.equal(session.slots.dna.docked.honest, 'bound');
   assert.match(session.slots.camera.docked.label, /stub/i);
-  assert.ok(aiCanSeeCount(session) >= 5);
+
+  // Refresh auto docks when probe data changes
+  surfaces.mcp.toolCount = 5;
+  autoBindCheap(session, surfaces, 100);
+  assert.equal(session.slots.methods.docked.meta.toolCount, 5);
+
+  undockSurface(session, 'ecs', 101);
+  autoBindCheap(session, surfaces, 102);
+  assert.equal(session.slots.ecs.docked, null, 'intentional undock stays empty');
+  assert.ok(session.autoSuppressed.includes('ecs'));
+});
+
+test('agency-frame session mutations require admin scope', () => {
+  assert.equal(apiScopeFor('POST', '/api/agency-frame/session/dock'), 'admin');
+  assert.equal(apiScopeFor('POST', '/api/agency-frame/session/bind'), 'admin');
+  assert.equal(apiScopeFor('GET', '/api/agency-frame/session'), 'read');
 });
 
 async function harness(t, deps = {}) {
@@ -120,11 +167,12 @@ async function harness(t, deps = {}) {
   const api = installAgencyFrameRoutes(app, {
     health: async () => ({ available: false, configured: false }),
     listTools: () => [],
-    listEntities: () => [],
-    carbonStatus: () => ({ version: '1.0.0', layers: [1, 2, 3, 4] }),
+    listServers: () => [{ name: 'demo' }],
+    listEntities: () => ({ entities: [], count: 0 }),
+    carbonStatus: () => ({ available: false, version: '1.0.0', layers: [1, 2, 3, 4] }),
     identity: () => null,
     capabilities: async () => ({ models: [], preferredModel: { name: 'test:1b', provider: 'ollama' } }),
-    browserStatus: () => ({ available: true, pages: [] }),
+    browserStatus: () => ({ available: true, running: false, pages: [] }),
     ...deps,
   });
   const server = await new Promise((resolve) => {
@@ -148,11 +196,12 @@ async function harness(t, deps = {}) {
   return { api, request };
 }
 
-test('REST: contract + session hydrate + dock/undock + agency toggle', async (t) => {
+test('REST: read-only GET, bind mutates, dock/undock stick, agency toggle, idempotent POST', async (t) => {
   const { request } = await harness(t, {
-    listEntities: () => [
-      { id: 'c1', status: 'ready', components: { identity: { name: 'Cast One' } } },
-    ],
+    listEntities: () => ({
+      count: 1,
+      entities: [{ id: 'c1', status: 'ready', components: { identity: { name: 'Cast One' } } }],
+    }),
   });
 
   const contract = await request('GET', '/api/agency-frame');
@@ -160,10 +209,14 @@ test('REST: contract + session hydrate + dock/undock + agency toggle', async (t)
   assert.equal(contract.json.phase, 'P0');
   assert.ok(contract.json.privacy.spatial);
 
-  const session = await request('GET', '/api/agency-frame/session');
-  assert.equal(session.status, 200);
-  assert.ok(session.json.session.aiCanSee >= 1);
-  assert.ok(session.json.surfaces.cast.count === 1);
+  const before = await request('GET', '/api/agency-frame/session');
+  assert.equal(before.status, 200);
+  assert.equal(before.json.session.aiCanSee, 0, 'GET is read-only');
+
+  const bound = await request('POST', '/api/agency-frame/session/bind', {});
+  assert.equal(bound.status, 200);
+  assert.ok(bound.json.session.aiCanSee >= 1);
+  assert.ok(bound.json.surfaces.cast.count === 1);
 
   const dock = await request('POST', '/api/agency-frame/session/dock', {
     slotId: 'terminal', surface: 'run-history', label: 'Manual terminal', honest: 'bound',
@@ -175,11 +228,23 @@ test('REST: contract + session hydrate + dock/undock + agency toggle', async (t)
   assert.equal(undock.status, 200);
   assert.equal(undock.json.session.slots.terminal.docked, null);
 
-  const pause = await request('POST', '/api/agency-frame/session/agency', { active: false });
+  const rebind = await request('POST', '/api/agency-frame/session/bind', {});
+  assert.equal(rebind.json.session.slots.terminal.docked, null, 'suppressed undock not restored');
+
+  const pause = await request('POST', '/api/agency-frame/session/agency', { toggle: true });
   assert.equal(pause.status, 200);
   assert.equal(pause.json.session.agencyActive, false);
+  assert.equal(pause.json.session.aiCanSee, 0);
 
-  const bad = await request('POST', '/api/agency-frame/session', { preset: 'not-a-preset' });
+  const again = await request('POST', '/api/agency-frame/session', { preset: 'ecs' });
+  assert.equal(again.status, 200);
+  assert.equal(again.json.session.agencyActive, false, 'idempotent POST keeps existing session');
+
+  const reset = await request('POST', '/api/agency-frame/session', { preset: 'dev', reset: true });
+  assert.equal(reset.status, 201);
+  assert.equal(reset.json.session.preset, 'dev');
+
+  const bad = await request('POST', '/api/agency-frame/session', { preset: 'not-a-preset', reset: true });
   assert.equal(bad.status, 400);
 });
 

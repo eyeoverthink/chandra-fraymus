@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   FRAME_PHASE,
   PRESET_LAYOUTS,
+  DOCKABLE_SURFACES,
   formatFrameClock,
   membershipBadge,
   slotPanelModel,
@@ -42,14 +43,20 @@ function HonestChip({ honest }) {
   );
 }
 
-function SlotPane({ model, onUndock }) {
+function SlotPane({ model, selected, onSelect, onUndock }) {
   if (!model) return null;
   return (
-    <div style={{
-      height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column',
-      background: '#0e0e14', border: '1px solid #2a2a36', borderRadius: 2,
-      overflow: 'hidden',
-    }}>
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={() => onSelect?.(model.id)}
+      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onSelect?.(model.id); }}
+      style={{
+        height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column',
+        background: '#0e0e14', border: `1px solid ${selected ? '#94a3b8' : '#2a2a36'}`,
+        borderRadius: 2, overflow: 'hidden', cursor: 'pointer',
+      }}
+    >
       <div style={{
         display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px',
         borderBottom: '1px solid #22222c', background: '#12121a',
@@ -60,7 +67,7 @@ function SlotPane({ model, onUndock }) {
         {model.docked && (
           <button
             type="button"
-            onClick={() => onUndock?.(model.id)}
+            onClick={(e) => { e.stopPropagation(); onUndock?.(model.id); }}
             style={{
               fontSize: 10, color: '#888', background: 'transparent',
               border: '1px solid #333', borderRadius: 3, padding: '1px 6px', cursor: 'pointer',
@@ -174,7 +181,7 @@ public static void main(String[] args) {
   );
 }
 
-function StatusBar({ session, surfaces, clock, onToggleAgency }) {
+function StatusBar({ session, surfaces, clock, onToggleAgency, busy }) {
   const badge = membershipBadge(session);
   const modelName = surfaces?.model?.name || 'model unknown';
   return (
@@ -185,12 +192,13 @@ function StatusBar({ session, surfaces, clock, onToggleAgency }) {
     }}>
       <button
         type="button"
+        disabled={busy}
         onClick={onToggleAgency}
         style={{
           border: `1px solid ${badge.agencyActive ? '#34d39966' : '#f8717166'}`,
           background: badge.agencyActive ? '#34d39918' : '#f8717118',
           color: badge.agencyActive ? '#34d399' : '#f87171',
-          borderRadius: 4, padding: '3px 10px', cursor: 'pointer', fontSize: 11, fontWeight: 600,
+          borderRadius: 4, padding: '3px 10px', cursor: busy ? 'wait' : 'pointer', fontSize: 11, fontWeight: 600,
         }}
       >
         {badge.agencyActive ? 'Agency active' : 'Agency paused'}
@@ -206,7 +214,7 @@ function StatusBar({ session, surfaces, clock, onToggleAgency }) {
   );
 }
 
-function SurfaceRail({ surfaces, onOpenDrawer }) {
+function SurfaceRail({ surfaces, onOpenDrawer, onPickSurface }) {
   if (!surfaces) return null;
   const items = ['desktop', 'mcp', 'browser', 'vision', 'cast', 'carbon', 'dna']
     .map((k) => surfaces[k])
@@ -215,7 +223,7 @@ function SurfaceRail({ surfaces, onOpenDrawer }) {
     <div style={{
       display: 'flex', flexDirection: 'column', gap: 6, width: 52, flexShrink: 0,
       paddingTop: 4,
-    }} title="Frame-scoped tool sources">
+    }} title="Frame-scoped tool sources — click to dock into selected slot">
       {items.map((s) => {
         const tone = HONEST_TONE[s.honest] || HONEST_TONE.unknown;
         const open = s.id === 'cast' ? 'cast'
@@ -223,16 +231,32 @@ function SurfaceRail({ surfaces, onOpenDrawer }) {
             : s.id === 'browser' ? 'browser'
               : s.id === 'desktop' ? 'settings'
                 : null;
+        const dockMap = {
+          desktop: 'desktop.session',
+          mcp: 'mcp.tools',
+          browser: 'browser',
+          vision: 'vision',
+          cast: 'cast',
+          carbon: 'carbon.status',
+          dna: 'streaming.identity',
+        };
         return (
           <button
             key={s.id}
             type="button"
-            title={`${s.label}: ${s.note || s.honest}`}
-            onClick={() => open && onOpenDrawer?.(open, s.label)}
+            title={`${s.label}: ${s.note || s.honest} (click to dock)`}
+            onClick={() => {
+              if (dockMap[s.id]) onPickSurface?.(dockMap[s.id]);
+              else if (open) onOpenDrawer?.(open, s.label);
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              if (open) onOpenDrawer?.(open, s.label);
+            }}
             style={{
               width: 44, height: 44, borderRadius: 8,
               border: `1px solid ${tone.color}44`, background: '#12121a',
-              color: tone.color, fontSize: 9, cursor: open ? 'pointer' : 'default',
+              color: tone.color, fontSize: 9, cursor: 'pointer',
               display: 'flex', alignItems: 'center', justifyContent: 'center',
               textTransform: 'uppercase', letterSpacing: 0.3,
             }}
@@ -252,8 +276,13 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
   const [busy, setBusy] = useState(false);
   const [clock, setClock] = useState(() => formatFrameClock(new Date()));
   const [preset, setPreset] = useState('ecs');
+  const [selectedSlot, setSelectedSlot] = useState('code');
+  const [dockPick, setDockPick] = useState(DOCKABLE_SURFACES[0].surface);
+  const seqRef = useRef(0);
+  const debounceRef = useRef(null);
 
-  const applyPayload = useCallback((data) => {
+  const applyPayload = useCallback((data, seq) => {
+    if (seq != null && seq < seqRef.current) return; // ignore stale responses
     if (data?.session) {
       setSession(data.session);
       if (data.session.preset) setPreset(data.session.preset);
@@ -262,16 +291,38 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
   }, []);
 
   const load = useCallback(async () => {
+    const seq = ++seqRef.current;
     try {
-      const data = await json('/api/agency-frame/session?auto=1');
-      applyPayload(data);
+      // Read-only GET — does not mutate membership
+      const data = await json('/api/agency-frame/session');
+      applyPayload(data, seq);
       setError('');
     } catch (e) {
-      setError(e.message);
+      if (seq >= seqRef.current) setError(e.message);
     }
   }, [applyPayload]);
 
-  useEffect(() => { load(); }, [load]);
+  const bind = useCallback(async () => {
+    const seq = ++seqRef.current;
+    setBusy(true);
+    try {
+      const data = await post('/api/agency-frame/session/bind', {});
+      applyPayload(data, seq);
+      setError('');
+    } catch (e) {
+      if (seq >= seqRef.current) setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }, [applyPayload]);
+
+  useEffect(() => {
+    // Initial: load then explicit bind (GET stays read-only)
+    (async () => {
+      await load();
+      await bind();
+    })();
+  }, [load, bind]);
 
   useEffect(() => {
     const t = setInterval(() => setClock(formatFrameClock(new Date())), 1000);
@@ -280,14 +331,18 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
 
   useEffect(() => {
     if (!wsEvent?.type) return;
-    if (['agents', 'agent', 'cast', 'streaming', 'health'].includes(wsEvent.type)) load();
+    if (!['agents', 'agent', 'cast', 'streaming', 'health'].includes(wsEvent.type)) return;
+    clearTimeout(debounceRef.current);
+    debounceRef.current = setTimeout(() => { load(); }, 800);
+    return () => clearTimeout(debounceRef.current);
   }, [wsEvent, load]);
 
   const switchPreset = async (id) => {
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
       const data = await post('/api/agency-frame/session/preset', { preset: id, auto: true });
-      applyPayload(data);
+      applyPayload(data, seq);
       setPreset(id);
     } catch (e) {
       setError(e.message);
@@ -297,11 +352,13 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
   };
 
   const toggleAgency = async () => {
-    if (!session) return;
+    if (busy) return;
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
-      const data = await post('/api/agency-frame/session/agency', { active: !session.agencyActive });
-      if (data.session) setSession(data.session);
+      // Atomic server-side toggle avoids collapsed rapid clicks
+      const data = await post('/api/agency-frame/session/agency', { toggle: true });
+      applyPayload(data, seq);
     } catch (e) {
       setError(e.message);
     } finally {
@@ -310,15 +367,43 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
   };
 
   const undock = async (slotId) => {
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
       const data = await post('/api/agency-frame/session/undock', { slotId });
-      if (data.session) setSession(data.session);
+      applyPayload(data, seq);
     } catch (e) {
       setError(e.message);
     } finally {
       setBusy(false);
     }
+  };
+
+  const dock = async (slotId, surfaceId) => {
+    const def = DOCKABLE_SURFACES.find((s) => s.surface === surfaceId) || { surface: surfaceId, label: surfaceId, honest: 'bound' };
+    const seq = ++seqRef.current;
+    setBusy(true);
+    try {
+      const data = await post('/api/agency-frame/session/dock', {
+        slotId,
+        surface: def.surface,
+        label: def.label,
+        source: 'manual',
+        honest: def.honest,
+      });
+      applyPayload(data, seq);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pickFromRail = (surfaceId) => {
+    const def = DOCKABLE_SURFACES.find((s) => s.surface === surfaceId);
+    const slot = selectedSlot || def?.slotHint || 'preview';
+    setDockPick(surfaceId);
+    dock(slot, surfaceId);
   };
 
   const outside = outsideScopeCopy();
@@ -332,7 +417,7 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
       color: '#e0e0e8', minHeight: 0,
     }}>
       <div style={{
-        display: 'flex', alignItems: 'center', gap: 12, padding: '10px 16px 6px', flexShrink: 0,
+        display: 'flex', alignItems: 'center', gap: 12, padding: '10px 16px 6px', flexShrink: 0, flexWrap: 'wrap',
       }}>
         <div>
           <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: 1.2, color: '#e8e8f0' }}>Agency Frame</div>
@@ -340,7 +425,7 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
             Hollow rim = AI scope · exterior = private · {FRAME_PHASE} in-app (no OS overlay)
           </div>
         </div>
-        <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+        <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           {Object.values(PRESET_LAYOUTS).map((p) => (
             <button
               key={p.id}
@@ -360,6 +445,56 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
         </div>
       </div>
 
+      {/* Dock control */}
+      <div style={{
+        display: 'flex', alignItems: 'center', gap: 8, padding: '0 16px 8px', flexShrink: 0, flexWrap: 'wrap',
+      }}>
+        <span style={{ fontSize: 11, color: '#666' }}>Dock into</span>
+        <select
+          aria-label="Selected frame slot"
+          value={selectedSlot}
+          onChange={(e) => setSelectedSlot(e.target.value)}
+          style={{ background: '#12121a', color: '#ccc', border: '1px solid #333', borderRadius: 4, padding: '3px 6px', fontSize: 11 }}
+        >
+          {(session?.activeSlots || Object.keys(session?.slots || {})).map((id) => (
+            <option key={id} value={id}>{session?.slots?.[id]?.label || id}</option>
+          ))}
+          {!session && <option value="code">CODE</option>}
+        </select>
+        <select
+          aria-label="Surface to dock"
+          value={dockPick}
+          onChange={(e) => setDockPick(e.target.value)}
+          style={{ background: '#12121a', color: '#ccc', border: '1px solid #333', borderRadius: 4, padding: '3px 6px', fontSize: 11, minWidth: 180 }}
+        >
+          {DOCKABLE_SURFACES.map((s) => (
+            <option key={s.surface} value={s.surface}>{s.label}</option>
+          ))}
+        </select>
+        <button
+          type="button"
+          disabled={busy || !selectedSlot}
+          onClick={() => dock(selectedSlot, dockPick)}
+          style={{
+            fontSize: 11, padding: '4px 12px', borderRadius: 4, cursor: 'pointer',
+            border: '1px solid #475569', background: '#1e293b', color: '#e2e8f0',
+          }}
+        >
+          Dock
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={bind}
+          style={{
+            fontSize: 11, padding: '4px 10px', borderRadius: 4, cursor: 'pointer',
+            border: '1px solid #333', background: 'transparent', color: '#888',
+          }}
+        >
+          Re-bind auto
+        </button>
+      </div>
+
       {error && (
         <div style={{ margin: '0 16px 8px', padding: '6px 10px', background: '#3f1d1d', color: '#fca5a5', fontSize: 12, borderRadius: 4 }}>
           {error}
@@ -369,10 +504,9 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
       <div style={{
         flex: 1, minHeight: 0, display: 'flex', gap: 12, padding: '4px 16px 0',
       }}>
-        <SurfaceRail surfaces={surfaces} onOpenDrawer={onOpenDrawer} />
+        <SurfaceRail surfaces={surfaces} onOpenDrawer={onOpenDrawer} onPickSurface={pickFromRail} />
 
         <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-          {/* Double-rim hollow frame */}
           <div style={{
             flex: 1, minHeight: 0, padding: 5, border: rim.outer, borderRadius: 4,
             boxShadow: rim.glow, background: '#0a0a10',
@@ -401,14 +535,18 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
                       minHeight: 0,
                     }}
                   >
-                    <SlotPane model={model} onUndock={undock} />
+                    <SlotPane
+                      model={model}
+                      selected={selectedSlot === cell.id}
+                      onSelect={setSelectedSlot}
+                      onUndock={undock}
+                    />
                   </div>
                 );
               })}
             </div>
           </div>
 
-          {/* Explicit outside-scope gutter (Sketch A empty rect) */}
           <div style={{
             marginTop: 10, marginBottom: 4, minHeight: 56, flexShrink: 0,
             border: '1px dashed #333', borderRadius: 4, padding: '10px 14px',
@@ -428,6 +566,7 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
         session={session}
         surfaces={surfaces}
         clock={clock}
+        busy={busy}
         onToggleAgency={toggleAgency}
       />
     </div>

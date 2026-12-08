@@ -1,7 +1,10 @@
 /**
  * Agency Frame (P0) — spatial AI agency boundary.
- * Interior membership = what the model may see / tool against.
+ * Interior membership = what the model may see / tool against (when agencyActive).
  * Exterior = out of AI scope. No OS window manager here — in-app slots only.
+ *
+ * P0 advertises membership in the UI/API. Runtime agent/tool gating is a later slice
+ * (analysis §4 slice 3); do not treat this module alone as an enforced sandbox.
  */
 
 export const FRAME_VERSION = 'agency-frame/1';
@@ -76,6 +79,7 @@ export const PRIVACY_CONTRACT = Object.freeze({
   defaultDeny: 'Undocked Nexus chrome, drawer panels, and personal workspace outside the rim are out of AI scope.',
   noOsOverlay: 'P0 is an in-app hollow frame only — not a Windows/OS overlay window manager (P1 later).',
   seals: 'Frame membership composes with existing PHI seal and untrusted-observation envelopes; it does not replace them.',
+  enforcement: 'P0 advertises membership in UI/API only; agent/tool runtime gating is not enforced here yet (planned vision-membership slice).',
 });
 
 function clampLimit(n, fallback = 24) {
@@ -99,6 +103,7 @@ export function createSession({
   preset = 'ecs',
   now = Date.now(),
   id = `af-${now.toString(36)}`,
+  owner = 'local',
 } = {}) {
   const p = PRESETS[preset] || PRESETS.ecs;
   const slots = {};
@@ -109,6 +114,7 @@ export function createSession({
   return {
     version: FRAME_VERSION,
     id,
+    owner: String(owner || 'local'),
     preset: p.id,
     presetLabel: p.label,
     agencyActive: true,
@@ -116,6 +122,8 @@ export function createSession({
     updatedAt: now,
     slots,
     membership: [],
+    /** Slots the operator intentionally undocked — auto-bind must not restore them. */
+    autoSuppressed: [],
     outsideScope: {
       label: 'Outside AI scope',
       note: 'Anything rendered below / outside the double rim is not in model vision or frame tool context.',
@@ -130,7 +138,8 @@ export function listActiveSlots(session) {
     .filter((s) => s && s.active);
 }
 
-export function membershipOf(session) {
+/** Docked surfaces that would be AI-visible when agency is active. */
+export function dockedMembers(session) {
   const members = [];
   for (const slot of listActiveSlots(session)) {
     if (slot.docked) {
@@ -146,8 +155,19 @@ export function membershipOf(session) {
   return members;
 }
 
+/** Effective membership: empty while agency is paused. */
+export function membershipOf(session) {
+  if (!session?.agencyActive) return [];
+  return dockedMembers(session);
+}
+
 export function aiCanSeeCount(session) {
   return membershipOf(session).length;
+}
+
+function clearAutoSuppress(session, slotId) {
+  if (!Array.isArray(session.autoSuppressed)) session.autoSuppressed = [];
+  session.autoSuppressed = session.autoSuppressed.filter((id) => id !== slotId);
 }
 
 /**
@@ -179,6 +199,7 @@ export function dockSurface(session, { slotId, surface, label, source, honest, m
     dockedAt: now,
   };
   slot.stub = false;
+  clearAutoSuppress(session, slotId);
   session.updatedAt = now;
   session.membership = membershipOf(session);
   return session;
@@ -190,11 +211,17 @@ export function undockSurface(session, slotId, now = Date.now()) {
     err.status = 400;
     throw err;
   }
+  const wasAuto = session.slots[slotId]?.docked?.source === 'auto';
   const def = emptySlot(slotId);
   session.slots[slotId] = {
     ...def,
     active: session.slots[slotId].active,
   };
+  if (!Array.isArray(session.autoSuppressed)) session.autoSuppressed = [];
+  // Intentional undock: suppress auto-restore whether prior dock was auto or manual.
+  if (!session.autoSuppressed.includes(slotId)) session.autoSuppressed.push(slotId);
+  // Keep wasAuto unused except as documentation signal for tests
+  void wasAuto;
   session.updatedAt = now;
   session.membership = membershipOf(session);
   return session;
@@ -210,16 +237,19 @@ export function applyPreset(session, presetId, now = Date.now()) {
   session.preset = p.id;
   session.presetLabel = p.label;
   for (const id of SLOT_ORDER) {
-    const was = session.slots[id];
+    const was = session.slots[id] || emptySlot(id);
     const active = p.slots.includes(id);
-    if (!active) {
-      session.slots[id] = { ...emptySlot(id), active: false };
-    } else if (!was || !was.active) {
-      session.slots[id] = { ...(was?.docked ? was : emptySlot(id)), active: true };
-      if (!session.slots[id].docked) session.slots[id].stub = true;
-    } else {
-      session.slots[id].active = true;
-    }
+    // Preserve docked state while inactive so switching presets back restores pins.
+    session.slots[id] = {
+      ...was,
+      id,
+      label: SLOT_DEFS[id].label,
+      kind: SLOT_DEFS[id].kind,
+      description: SLOT_DEFS[id].description,
+      active,
+      stub: was.docked ? false : true,
+      docked: was.docked || null,
+    };
   }
   session.updatedAt = now;
   session.membership = membershipOf(session);
@@ -229,15 +259,23 @@ export function applyPreset(session, presetId, now = Date.now()) {
 export function setAgencyActive(session, active, now = Date.now()) {
   session.agencyActive = Boolean(active);
   session.updatedAt = now;
+  session.membership = membershipOf(session);
   return session;
 }
 
+export function toggleAgency(session, now = Date.now()) {
+  return setAgencyActive(session, !session.agencyActive, now);
+}
+
 export function publicSession(session) {
+  const docked = dockedMembers(session);
   return {
     ...session,
     membership: membershipOf(session),
+    dockedCount: docked.length,
     aiCanSee: aiCanSeeCount(session),
     activeSlots: listActiveSlots(session).map((s) => s.id),
+    autoSuppressed: [...(session.autoSuppressed || [])],
   };
 }
 
@@ -251,6 +289,7 @@ export function contractDoc() {
       '16384D absorption',
       'Fake desktop window manager',
       'Full desktop vision without grants',
+      'Runtime agent/tool gating (advertised only in P0)',
     ],
     slots: SLOT_ORDER.map((id) => SLOT_DEFS[id]),
     presets: Object.values(PRESETS),

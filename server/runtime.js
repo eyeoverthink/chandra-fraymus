@@ -57,7 +57,7 @@ import { installCardLedgerRoutes, backfillCardLedger, pruneCardLedger, withOrigi
 import { installFleetRoutes } from './fleet/routes.js';
 import { installMcpEndpoint } from './mcp/server.js';
 import { installOAuthRoutes, installAccessRoutes } from './mcp/auth.js';
-import { getImportedTools } from './mcp/client.js';
+import { getImportedTools, mcpServers } from './mcp/client.js';
 import { createBrowserTools } from './browser/tools.js';
 import { installBrowserRoutes } from './browser/routes.js';
 import { installExtensionRoutes } from './browser/extension-bridge.js';
@@ -582,7 +582,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
       catch (e) { console.error('agency-frame mcp tools:', e.message); return []; }
     },
     listServers: () => {
-      try { return getImportedTools() || []; }
+      try { return mcpServers() || []; }
       catch (e) { console.error('agency-frame mcp servers:', e.message); return []; }
     },
     browserStatus: () => browserStatus(),
@@ -596,8 +596,19 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
         ...(preferredModel ? { preferredModel: { name: preferredModel.name, provider: 'ollama' } } : {}),
       };
     },
-    listEntities: () => listCastEntities(),
-    carbonStatus: () => ({
+    listEntities: ({ limit = 3 } = {}) => {
+      try {
+        const all = listCastEntities() || [];
+        return { entities: all.slice(0, Math.min(3, limit)), count: all.length };
+      } catch (e) {
+        console.error('agency-frame cast:', e.message);
+        return { entities: [], count: 0 };
+      }
+    },
+    // Catalog only unless a live check is injected — do not fake availability.
+    carbonStatus: async () => ({
+      available: false,
+      ok: false,
       version: '1.0.0',
       layers: [
         { layer: 1, name: 'Nucleotide Base' },
@@ -610,9 +621,10 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
     identity: () => getIdentityPublicKey(),
     listRecentRuns: ({ limit }) => {
       try {
+        // No goals/titles — status pulse only (agent_runs lacks principal scoping).
         return (agent.list?.() || []).slice(0, limit).map(r => ({
-          id: r.id, status: r.status, label: r.agentId || r.agent_id || 'agent',
-          detail: r.goal || r.title || '', timestamp: r.createdAt || r.created_at || null,
+          id: r.id, status: r.status, label: 'agent',
+          timestamp: r.createdAt || r.created_at || null,
         }));
       } catch (e) {
         console.error('agency-frame runs:', e.message);

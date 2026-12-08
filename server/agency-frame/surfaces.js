@@ -6,9 +6,19 @@
 
 import { dockSurface } from './model.js';
 
+const PROBE_TIMEOUT_MS = 2_500;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} probe timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function safe(label, fn) {
   try {
-    return await fn();
+    return await withTimeout(Promise.resolve().then(fn), PROBE_TIMEOUT_MS, label);
   } catch (e) {
     console.error(`agency-frame surface ${label}:`, e.message);
     return { id: label, available: false, honest: 'error', error: e.message };
@@ -28,17 +38,20 @@ export async function probeDesktop({ health } = {}) {
       };
     }
     const h = await health();
-    const available = Boolean(h?.available || h?.configured);
+    const operational = Boolean(h?.available);
+    const configured = Boolean(h?.configured);
     return {
       id: 'desktop',
       label: 'Desktop grant',
-      available,
-      honest: available ? 'grant' : 'unavailable',
+      available: operational,
+      configured,
+      honest: operational ? 'grant' : (configured ? 'unavailable' : 'stub'),
       engine: h?.engine || null,
-      configured: Boolean(h?.configured),
-      note: available
+      note: operational
         ? 'Selected-window grants only; frame membership must compose with allowlist'
-        : 'Desktop driver not available on this host',
+        : (configured
+          ? 'Desktop driver configured but not available on this host'
+          : 'Desktop driver not available on this host'),
       frameTool: 'desktop.session',
     };
   });
@@ -54,7 +67,7 @@ export async function probeMcp({ listTools, listServers } = {}) {
       id: 'mcp',
       label: 'MCP gateway',
       available: toolCount > 0 || serverCount > 0,
-      honest: toolCount > 0 ? 'live' : 'stub',
+      honest: toolCount > 0 ? 'live' : (serverCount > 0 ? 'idle' : 'stub'),
       toolCount,
       serverCount,
       note: toolCount > 0
@@ -78,19 +91,25 @@ export async function probeBrowser({ browserStatus } = {}) {
       };
     }
     const s = await browserStatus();
-    const pages = s?.pages?.length ?? s?.openPages ?? 0;
-    const available = Boolean(s?.ready || s?.available || pages > 0 || s?.engine);
+    const pages = Array.isArray(s?.pages) ? s.pages.length : (Number(s?.openPages) || 0);
+    const installed = Boolean(s?.available);
+    const running = Boolean(s?.running || s?.ready);
+    const live = running || pages > 0;
     return {
       id: 'browser',
       label: 'Browser preview',
-      available,
-      honest: available ? 'live' : 'idle',
-      pages: Number(pages) || 0,
-      note: available
+      available: live,
+      installed,
+      running,
+      honest: live ? 'live' : (installed ? 'idle' : 'stub'),
+      pages,
+      note: live
         ? 'Headless / extension browser — dock into Preview for frame scope'
-        : 'No open browser pages; open via Browser panel then dock',
+        : (installed
+          ? 'Browser package present but not running; open a page then dock'
+          : 'No browser available'),
       frameTool: 'browser.screenshot',
-      raw: s && typeof s === 'object' ? { engine: s.engine, ready: s.ready } : undefined,
+      raw: s && typeof s === 'object' ? { engine: s.engine, ready: s.ready, running: s.running } : undefined,
     };
   });
 }
@@ -130,7 +149,8 @@ export async function probeCast({ listEntities } = {}) {
         note: 'Cast store not wired',
       };
     }
-    const entities = await listEntities();
+    // Prefer a bounded sample when the injector supports { limit }.
+    const entities = await listEntities({ limit: 3 });
     const list = Array.isArray(entities) ? entities : (entities?.entities || []);
     const sample = list.slice(0, 3).map((e) => ({
       id: e.id,
@@ -138,15 +158,16 @@ export async function probeCast({ listEntities } = {}) {
       status: e.status,
       kind: e.kind,
     }));
+    const count = Number(entities?.count ?? list.length);
     return {
       id: 'cast',
       label: 'Cast (ECS props)',
-      available: list.length > 0,
-      honest: list.length ? 'bound' : 'empty',
-      count: list.length,
+      available: count > 0 || sample.length > 0,
+      honest: (count > 0 || sample.length > 0) ? 'bound' : 'empty',
+      count,
       sample,
-      note: list.length
-        ? `Pin up to 3 Cast people/props as A|B|C rigid body (${list.length} available)`
+      note: sample.length
+        ? `Pin up to 3 Cast people/props as A|B|C rigid body (${count} available)`
         : 'No Cast entities yet — ECS slot shows empty A|B|C placeholders',
       frameTool: 'cast.list',
     };
@@ -165,15 +186,20 @@ export async function probeCarbon({ carbonStatus } = {}) {
       };
     }
     const s = await carbonStatus();
+    const available = Boolean(s?.available ?? (s?.ok || s?.live));
     return {
       id: 'carbon',
       label: 'Carbon DNA',
-      available: Boolean(s?.version || s?.layers),
-      honest: 'bound',
+      available,
+      honest: available ? 'bound' : (s?.version ? 'catalog' : 'stub'),
       version: s?.version || null,
       layers: Array.isArray(s?.layers) ? s.layers.length : 0,
       capabilities: s?.capabilities || [],
-      note: 'Frame session can bind a Carbon fingerprint — not a new encoding stack',
+      note: available
+        ? 'Carbon service reachable — frame can bind a fingerprint'
+        : (s?.version
+          ? 'Carbon capability catalog only — not verified live for this session'
+          : 'Carbon status unavailable'),
       frameTool: 'carbon.status',
     };
   });
@@ -247,11 +273,25 @@ export async function probeAllSurfaces(deps = {}) {
   return { desktop, mcp, browser, vision, cast, carbon, dna, model };
 }
 
+function suppressed(session, slotId) {
+  return Array.isArray(session.autoSuppressed) && session.autoSuppressed.includes(slotId);
+}
+
+function shouldAutoFill(session, slotId) {
+  if (!session.slots[slotId]?.active) return false;
+  if (suppressed(session, slotId)) return false;
+  const docked = session.slots[slotId].docked;
+  if (!docked) return true;
+  // Refresh auto docks; never overwrite manual docks.
+  return docked.source === 'auto';
+}
+
 /**
- * Auto-bind cheap real data into empty active slots (idempotent; won't overwrite docks).
+ * Auto-bind cheap real data into empty active slots.
+ * Skips autoSuppressed (intentional undocks). Refreshes prior auto docks; leaves manual docks alone.
  */
 export function autoBindCheap(session, surfaces, now = Date.now()) {
-  if (session.slots.code?.active && !session.slots.code.docked) {
+  if (shouldAutoFill(session, 'code')) {
     dockSurface(session, {
       slotId: 'code',
       surface: 'owned-routes',
@@ -260,7 +300,7 @@ export function autoBindCheap(session, surfaces, now = Date.now()) {
       honest: 'stub',
     }, now);
   }
-  if (session.slots.methods?.active && !session.slots.methods.docked && surfaces.mcp) {
+  if (shouldAutoFill(session, 'methods') && surfaces.mcp) {
     dockSurface(session, {
       slotId: 'methods',
       surface: 'mcp.tools',
@@ -272,7 +312,7 @@ export function autoBindCheap(session, surfaces, now = Date.now()) {
       meta: { toolCount: surfaces.mcp.toolCount || 0 },
     }, now);
   }
-  if (session.slots.terminal?.active && !session.slots.terminal.docked) {
+  if (shouldAutoFill(session, 'terminal')) {
     dockSurface(session, {
       slotId: 'terminal',
       surface: 'run-history',
@@ -281,7 +321,7 @@ export function autoBindCheap(session, surfaces, now = Date.now()) {
       honest: 'stub',
     }, now);
   }
-  if (session.slots.preview?.active && !session.slots.preview.docked && surfaces.browser) {
+  if (shouldAutoFill(session, 'preview') && surfaces.browser) {
     dockSurface(session, {
       slotId: 'preview',
       surface: 'browser',
@@ -293,7 +333,7 @@ export function autoBindCheap(session, surfaces, now = Date.now()) {
       meta: { pages: surfaces.browser.pages || 0 },
     }, now);
   }
-  if (session.slots.camera?.active && !session.slots.camera.docked && surfaces.vision) {
+  if (shouldAutoFill(session, 'camera') && surfaces.vision) {
     dockSurface(session, {
       slotId: 'camera',
       surface: 'vision',
@@ -305,7 +345,7 @@ export function autoBindCheap(session, surfaces, now = Date.now()) {
       meta: { model: surfaces.vision.model },
     }, now);
   }
-  if (session.slots.ecs?.active && !session.slots.ecs.docked && surfaces.cast) {
+  if (shouldAutoFill(session, 'ecs') && surfaces.cast) {
     const sample = surfaces.cast.sample || [];
     dockSurface(session, {
       slotId: 'ecs',
@@ -318,7 +358,7 @@ export function autoBindCheap(session, surfaces, now = Date.now()) {
       meta: { sample, count: surfaces.cast.count || 0 },
     }, now);
   }
-  if (session.slots.dna?.active && !session.slots.dna.docked) {
+  if (shouldAutoFill(session, 'dna')) {
     const carbonOk = surfaces.carbon?.available;
     const dnaOk = surfaces.dna?.available;
     dockSurface(session, {
@@ -326,9 +366,11 @@ export function autoBindCheap(session, surfaces, now = Date.now()) {
       surface: dnaOk ? 'streaming.identity' : (carbonOk ? 'carbon.status' : 'dna'),
       label: dnaOk
         ? `DNA · ${surfaces.dna.pubkeyPreview}`
-        : (carbonOk ? `Carbon ${surfaces.carbon.version} (${surfaces.carbon.layers} layers)` : 'DNA identity unbound'),
+        : (carbonOk
+          ? `Carbon ${surfaces.carbon.version} (${surfaces.carbon.layers} layers)`
+          : 'DNA identity unbound'),
       source: 'auto',
-      honest: dnaOk || carbonOk ? 'bound' : 'stub',
+      honest: dnaOk || carbonOk ? 'bound' : (surfaces.carbon?.honest === 'catalog' ? 'catalog' : 'stub'),
       meta: {
         pubkeyPreview: surfaces.dna?.pubkeyPreview || null,
         carbonVersion: surfaces.carbon?.version || null,
