@@ -10,13 +10,21 @@
  * in-frame actions are refused honestly — membership is empty for AI vision.
  *
  * No session → no gate (operators who never opened the frame keep prior tool access).
+ * Session store unavailable → fail closed for gated families.
  */
 
 import { dockedMembers, membershipOf } from './model.js';
 import { getSession } from './sessions.js';
 
-/** Dock honesty values that authorize tool families (stubs do not). */
-export const AUTHORIZING_HONEST = Object.freeze(new Set(['bound', 'live', 'grant']));
+/** Private — do not export the mutable Set (callers must not .add). */
+const AUTHORIZING_HONEST = new Set(['bound', 'live', 'grant']);
+
+/** Read-only list of honesty values that authorize tool families. */
+export const AUTHORIZING_HONEST_VALUES = Object.freeze(['bound', 'live', 'grant']);
+
+export function isAuthorizingHonest(honest) {
+  return AUTHORIZING_HONEST.has(String(honest || '').toLowerCase());
+}
 
 /** Families whose tools are spatial / agency-bound. */
 export const GATED_FAMILIES = Object.freeze({
@@ -74,10 +82,35 @@ function surfaceMatches(dockedSurface, allowed) {
   });
 }
 
+function probeForSurface(surface, surfaces) {
+  if (!surfaces || typeof surfaces !== 'object') return null;
+  const s = String(surface || '').toLowerCase();
+  if (s === 'browser' || s.startsWith('browser.')) return surfaces.browser || null;
+  if (s === 'desktop' || s.startsWith('desktop.')) return surfaces.desktop || null;
+  if (s === 'vision' || s === 'local-vision-helper') return surfaces.vision || null;
+  if (s === 'mcp' || s.startsWith('mcp.')) return surfaces.mcp || null;
+  if (s === 'cast' || s.startsWith('cast.')) return surfaces.cast || null;
+  if (s === 'carbon' || s.startsWith('carbon.')) return surfaces.carbon || null;
+  if (s === 'dna' || s === 'streaming.identity' || s.startsWith('streaming.')) return surfaces.dna || null;
+  return null;
+}
+
+/**
+ * Honesty for a dock: authorizing labels must be confirmed by a live probe.
+ * Caller-supplied bound/live/grant without a matching probe honesty becomes stub.
+ */
+export function honestForDock(surface, surfaces, claimed) {
+  const claim = String(claimed || '').trim().toLowerCase() || 'bound';
+  const probe = probeForSurface(surface, surfaces);
+  const probedHonest = String(probe?.honest || 'stub').toLowerCase();
+  if (isAuthorizingHonest(claim)) {
+    return isAuthorizingHonest(probedHonest) ? probedHonest : 'stub';
+  }
+  return claim.slice(0, 80);
+}
+
 /**
  * Classify a fleet tool into a gated family, or null if ungated.
- * @param {string} toolName
- * @param {object|null} tool
  */
 export function classifyGatedTool(toolName, tool = null) {
   const name = String(toolName || '');
@@ -99,8 +132,6 @@ export function classifyGatedTool(toolName, tool = null) {
   if (group === 'cast' || /^cast[._]/i.test(name)) {
     return GATED_FAMILIES.cast;
   }
-  // Carbon + Fraymus DNA / identity tools that belong to the DNA frame family.
-  // Other fraymus-encoding formats (emoji/wasm/merkle) stay ungated.
   if (
     group === 'carbon'
     || /^carbon[_./]/i.test(name)
@@ -118,13 +149,9 @@ function membersForGate(session) {
   return dockedMembers(session);
 }
 
-function authorizingMember(member) {
-  return AUTHORIZING_HONEST.has(String(member?.honest || '').toLowerCase());
-}
-
 function hasFamilyMember(session, family) {
   return membersForGate(session).some(
-    (m) => surfaceMatches(m.surface, family.surfaces) && authorizingMember(m),
+    (m) => surfaceMatches(m.surface, family.surfaces) && isAuthorizingHonest(m.honest),
   );
 }
 
@@ -152,6 +179,16 @@ function refuseOutside(session, family, label) {
     requiredSurfaces: [...family.surfaces],
     membership: membershipOf(session).map((m) => ({ surface: m.surface, honest: m.honest })),
     reason: `${family.label} ${label} refused: no authorizing in-frame membership (outside AI scope; stub/idle docks do not authorize). ${family.hint}.`,
+  };
+}
+
+function refuseStore(family) {
+  return {
+    allowed: false,
+    gated: true,
+    code: 'agency_frame_store',
+    family: family?.id || null,
+    reason: `Agency Frame session store unavailable — ${family?.label || 'gated'} tools refused until store recovers.`,
   };
 }
 
@@ -193,11 +230,25 @@ export function evaluateAgencyFrameGate(session, toolName, tool = null) {
   };
 }
 
+function loadSessionSafe(owner) {
+  try {
+    return { session: getSession(owner), storeError: null };
+  } catch (e) {
+    if (e.code === 'agency_frame_store' || e.code === 'agency_frame_persist') {
+      return { session: null, storeError: e };
+    }
+    throw e;
+  }
+}
+
 /**
  * Look up the principal's session and evaluate the gate.
  */
 export function checkAgencyFrameToolAccess(owner, toolName, tool = null) {
-  const session = getSession(owner);
+  const family = classifyGatedTool(toolName, tool);
+  const { session, storeError } = loadSessionSafe(owner);
+  if (storeError && family) return refuseStore(family);
+  if (storeError) return { allowed: true, gated: false, code: 'ungated' };
   return evaluateAgencyFrameGate(session, toolName, tool);
 }
 
@@ -250,7 +301,16 @@ export function evaluateAgencyFrameWorkflow(session, nodes = []) {
 }
 
 export function checkAgencyFrameWorkflowAccess(owner, nodes = []) {
-  return evaluateAgencyFrameWorkflow(getSession(owner), nodes);
+  const { session, storeError } = loadSessionSafe(owner);
+  if (storeError) return refuseStore(GATED_FAMILIES.carbon);
+  return evaluateAgencyFrameWorkflow(session, nodes);
+}
+
+/** Recheck a single workflow node type against current membership. */
+export function checkAgencyFrameWorkflowNode(owner, nodeType) {
+  const familyId = WORKFLOW_NODE_FAMILIES[String(nodeType || '').trim()];
+  if (!familyId) return { allowed: true, gated: false, code: 'ungated' };
+  return checkAgencyFrameWorkflowAccess(owner, [{ type: nodeType }]);
 }
 
 /**
