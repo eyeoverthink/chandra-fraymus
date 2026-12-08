@@ -144,3 +144,70 @@ test('a sheet for a series that does not exist answers 404 with an error message
     const s = await fetch(`http://127.0.0.1:${srv.address().port}/api/cartoon`); assert.equal(s.status, 200);
   } finally { srv.close(); }
 });
+
+// ── Task 8: episodes ──────────────────────────────────────────────────────────────────────────────
+const { spawnSync } = await import('node:child_process');
+const { writeWav } = await import('../server/media/flat/audio.js');
+const story = (over = {}) => JSON.stringify({
+  title: 'Cold Storage',
+  characters: [
+    { name: 'Hal', kind: 'person', answers: { age: '38', presentation: 'man', hair: 'short brown', outfit: 'green cardigan', build: '180 cm' } },
+    { name: 'Unit', kind: 'robot', answers: { build: 'boxy, 108 cm', outfit: 'teal metal body' } },
+  ],
+  props: [{ name: 'laptop', answers: { what: 'old silver laptop', size: '36 cm', colours: 'silver' } }],
+  locations: [{ name: 'garage', answers: { place: 'a cluttered garage' } }],
+  beats: ['remembers', 'searches', 'admits', 'realises'],
+  parts: [
+    { shots: [
+      { location: 'garage', cast: ['Hal', 'Unit'], props: [], camera: 'wide', actions: ['Hal opens a box'], speaker: 'Unit', line: 'This is a long line that the robot says.' },
+      { location: 'garage', cast: ['Hal', 'Unit'], props: [], camera: 'medium', actions: ['Unit rolls in'], speaker: 'Hal', line: 'Where is it?' },
+      { location: 'garage', cast: ['Hal', 'Unit'], props: ['laptop'], camera: 'medium', actions: ['Unit shows a photo'], speaker: 'Unit', line: 'I sold it.' },
+    ] },
+    { shots: [
+      { location: 'garage', cast: ['Hal'], props: [], camera: 'close-up', actions: ['Hal freezes'], speaker: 'Hal', line: 'My Bitcoin.' },
+      { location: 'garage', cast: ['Hal', 'Unit'], props: [], camera: 'medium', actions: ['Unit tilts'], speaker: 'Unit', line: 'Twelve dollars.' },
+      { location: 'garage', cast: ['Hal', 'Unit'], props: [], camera: 'wide', actions: ['Hal sits'], speaker: null, line: '' },
+    ] },
+  ],
+  ...over,
+});
+const episodePainter = async items => Promise.all(items.map(it => /three views/.test(it.prompt) ? sheetPainter(3)([it]).then(r => r[0]) : /shown twice/.test(it.prompt) ? sheetPainter(2)([it]).then(r => r[0]) : flatPainter(grey)([it]).then(r => r[0])));
+const episodeReader = async png => { const m = await sharp(png).metadata(); return { seen: m.width >= 1300 ? { figures: 0, kinds: [], style: 'cartoon' } : { figures: 1, kinds: ['person'], style: 'cartoon' }, note: null }; };
+const wanClip = async (startPng, spec) => {
+  const out = join(dir, `clip-${n++}.mp4`);
+  spawnSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', `color=c=teal:s=${spec.width}x${spec.height}:r=24:d=${spec.seconds}`, '-pix_fmt', 'yuv420p', out]);
+  return out;
+};
+const speakSeconds = text => /long line/.test(text) ? 7 : 2;
+const speak = async text => ({ buf: writeWav(new Float32Array(Math.round(speakSeconds(text) * 24000)).fill(0.1), 24000), ext: 'wav' });
+const copyThrough = async (i, _s, o) => { (await import('node:fs')).copyFileSync(i, o); return {}; };
+const baseDeps = { paint: episodePainter, readCartoonView: episodeReader, repaint: async png => sharp(png).removeAlpha().png().toBuffer(), i2v: wanClip, speak, grade: copyThrough, sound: async (i, o) => { (await import('node:fs')).copyFileSync(i, o); return {}; }, voices: { robot: 'overlord', man: 'test-man' }, allowed: new Set(['vaughn-one', 'overlord', 'test-man']) };
+const probe = f => Number(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f], { encoding: 'utf8' }).stdout);
+
+test('an episode whose story never checks out is refused before any painting or filming', async () => {
+  let painted = 0, filmed = 0;
+  const bad = story({ parts: [{ shots: [{ location: 'moon', cast: ['Hal'], props: [], camera: 'x', actions: [], speaker: 'Hal', line: 'hi' }] }] });
+  const done = await waitJob(C.startCartoonEpisode({ series, premise: 'Cold Storage', deps: { ...baseDeps, write: async () => bad, paint: async i => { painted++; return episodePainter(i); }, i2v: async (...a) => { filmed++; return wanClip(...a); } } }), 60_000);
+  assert.equal(done.status, 'error'); assert.match(done.error, /moon/);
+  assert.equal(painted, 0); assert.equal(filmed, 0);
+});
+test('a voice that fails stops the episode and names the voice', async () => {
+  const done = await waitJob(C.startCartoonEpisode({ series, premise: 'Cold Storage', deps: { ...baseDeps, write: async () => story(), speak: async (_t, voice) => { throw new Error(`VoiceStudio could not speak a line as ${voice}`); } } }), 120_000);
+  assert.equal(done.status, 'error'); assert.match(done.error, /overlord|test-man/);
+});
+test('an episode: storyboard, a long line held on its last frame, part 2 from a close-up, two parts joined', async () => {
+  const done = await waitJob(C.startCartoonEpisode({ series, premise: 'Cold Storage', deps: { ...baseDeps, write: async () => story() } }), 180_000);
+  assert.equal(done.status, 'done', done.error);
+  const r = done.result;
+  assert.equal(r.parts.length, 2); assert.ok(r.film); assert.ok(r.storyboard);
+  const t0 = r.timeline[0][0];
+  assert.equal(t0.lineSeconds, 7); assert.equal(t0.clipSeconds, 5); assert.ok(Math.abs(t0.holdSeconds - 2.4) < 0.05);
+  const part1 = r.timeline[0].reduce((a, s) => a + s.seconds, 0);
+  assert.ok(Math.abs(probe(join(dir, 'video', r.parts[0])) - part1) < 0.15, `part 1 ${probe(join(dir, 'video', r.parts[0]))} vs ${part1}`);
+  assert.equal(r.shots[1][0].start, 'close-up of part 1');
+  const m = await sharp(join(dir, 'media', r.shots[1][0].still)).metadata();
+  assert.deepEqual([m.width, m.height], [960, 544]);
+  assert.notEqual(r.shots[1][0].still, r.shots[0][2].still);
+  assert.equal(r.voices.Unit, 'overlord'); assert.equal(r.voices.Hal, 'test-man');
+});
+test('cartoon.episode is offered to agents', () => assert.ok(C.createCartoonTools().some(t => t.name === 'cartoon.episode')));

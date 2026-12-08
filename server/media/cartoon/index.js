@@ -4,19 +4,26 @@
  * come in through `deps`, so tests run with stand-ins.
  */
 import { basename, join } from 'node:path';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { DATA_DIR } from '../../config.js';
-import { enqueueLook, paintStills, inpaintInput, lookJob } from '../looks/index.js';
+import { enqueueLook, paintStills, inpaintInput, lookJob, composeStrip } from '../looks/index.js';
 import { splitFigures, cropBox } from '../looks/turnaround.js';
-import { createSeries, requireSeries, describeCast, createCast, setCastViews, getCast, matchPath } from '../series.js';
+import { createSeries, requireSeries, describeCast, createCast, setCastViews, getCast, matchPath, listCast, gradeToSeries } from '../series.js';
+import { addSoundPass } from '../sound-pass.js';
+import { readWav, writeWav } from '../flat/audio.js';
+import { allowedVoices } from '../voices.js';
+import { chatOllama } from '../../commerce/shared.js';
+import { speakWithVoiceStudio } from '../make.js';
 import { noteMedia } from '../media-meta.js';
 import { pickWorker, runOnWorker } from '../workers.js';
 import { withOllama } from '../../intelligence/ollama-scheduler.js';
 import {
   SITCOM_2D, refPrompts, namesAShow, characterSheetPrompt, propSheetPrompt, locationPlatePrompt, judgeCartoonView,
   CARTOON_VIEW_PROMPT, castAnswers, figureRows, HEAD_SHARE, ACTING_AREA, placeFigures, keyOut, scaleFor,
+  episodeMessages, checkEpisode, animationPrompt, shotTimeline,
 } from './plan.js';
 const sharp = createRequire(import.meta.url)('sharp');
 const MEDIA_DIR = join(DATA_DIR, 'media');
@@ -317,6 +324,10 @@ export function createCartoonTools() {
       description: 'Make a cartoon scene still: characters and props from their sheets placed at measured scale on a location plate, then one light repaint so they match. The still is a shot\'s start frame. Returns a job id.',
       parameters: { type: 'object', properties: { series: str(60, 'Series id', { minLength: 2 }), location: str(120, 'Cast id of the location plate', { minLength: 3 }), cast: { type: 'array', items: { type: 'string', maxLength: 120 }, description: 'Cast ids of the characters, left to right' }, props: { type: 'array', items: { type: 'string', maxLength: 120 }, description: 'Cast ids of props' }, view: { type: 'string', enum: ['front', 'three-quarter', 'side', 'back'] }, prompt: str(400, 'What is happening, in a few words') }, required: ['series', 'location', 'cast'], additionalProperties: false },
       execute: async ({ args }) => started(startCartoonScene({ ...args, source: 'agent' }), 'Composing the scene still') },
+    { name: 'cartoon.episode', group: 'cartoon', risk: 'safe', ownsReply: true,
+      description: 'Make a two-part episode of an original 2D cartoon show from a premise: the story is written (beats, then a shot list), the sheets and scene stills are made, each shot is filmed by Wan 2.2 on fraymus-home, every line is spoken in its character\'s voice (the robot in overlord), and the parts are joined. storyboardOnly stops after the stills; from continues a storyboard job. Takes a long time. Returns a job id.',
+      parameters: { type: 'object', properties: { series: str(60, 'Series id', { minLength: 2 }), premise: str(600, 'The premise in a sentence or two', { minLength: 8 }), storyboardOnly: { type: 'boolean', description: 'Stop after the storyboard' }, from: str(40, 'Job id of a storyboard to film') }, required: ['series'], additionalProperties: false },
+      execute: async ({ args }) => started(startCartoonEpisode({ ...args, source: 'agent' }), args.from ? 'Filming the storyboard' : 'Writing and making the episode') },
     { name: 'cartoon.status', group: 'cartoon', risk: 'safe',
       description: 'The state and result of a cartoon job (style, sheet, outfit, scene, episode) by job id.',
       parameters: { type: 'object', properties: { jobId: str(40, 'Job id', { minLength: 5 }) }, required: ['jobId'], additionalProperties: false },
@@ -330,5 +341,173 @@ export function installCartoonRoutes(app) {
   app.post('/api/cartoon/sheet', route((req, res) => res.status(202).json(jobView(startCartoonSheet(req.body || {})))));
   app.post('/api/cartoon/outfit', route((req, res) => res.status(202).json(jobView(startCartoonOutfit(req.body || {})))));
   app.post('/api/cartoon/scene', route((req, res) => res.status(202).json(jobView(startCartoonScene(req.body || {})))));
+  app.post('/api/cartoon/episode', route((req, res) => res.status(202).json(jobView(startCartoonEpisode(req.body || {})))));
   app.get('/api/cartoon/jobs/:id', route((req, res) => { const j = lookJob(req.params.id); return j ? res.json(jobView(j)) : res.status(404).json({ error: `no job ${req.params.id}` }); }));
 }
+
+// ── Episode: story → sheets → scene stills → storyboard → shots → voiced parts → the episode ──────────────────────
+export const WAN = { width: 960, height: 544, fps: 24, maxSeconds: 5 }, CLOSE_UP = 1.6, LINE_START = 0.15;
+const VIDEO_DIR = join(DATA_DIR, 'video');
+const run = (cmd, args) => new Promise((res, rej) => { const p = spawn(cmd, args, { windowsHide: true }); let err = ''; p.stderr.on('data', d => { err += d; }); p.on('error', rej); p.on('close', c => (c === 0 ? res() : rej(new Error(`${cmd} failed: ${clip(err, 300)}`)))); });
+const probe = f => new Promise((res, rej) => { const p = spawn('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f], { windowsHide: true }); let o = ''; p.stdout.on('data', d => { o += d; }); p.on('error', rej); p.on('close', () => res(Number(o) || 0)); });
+
+async function writeOnPool(messages) {
+  return chatOllama(messages, { format: 'json', priority: 'goal', label: 'cartoon:episode', maxTokens: 3500, timeoutMs: 300_000, temperature: 0.6 });
+}
+async function i2vOnWorker(startPng, spec, job) {
+  const picked = await pickWorker('i2v');
+  if (!picked.worker) throw new Error(`no worker can film the shot (${picked.why})`);
+  const outDir = join(DATA_DIR, 'creations', job.id, `i2v-${randomUUID().slice(0, 4)}`);
+  const r = await runOnWorker(picked.worker, { id: `${job.id}-i2v-${randomUUID().slice(0, 4)}`, kind: 'i2v', spec, files: { 'start.png': startPng }, purpose: 'cartoon shot' }, { outDir, onProgress: st => { job.stage = `${picked.worker.name}: ${st}`; }, timeoutMs: 1_800_000 });
+  const c = r.outputs.find(o => o.name === 'clip.mp4');
+  if (!c) throw new Error('the worker sent no clip');
+  return c.path;
+}
+/** The man's voice: the one asked for, else the first chosen cast voice that is not one of the owner's cloned voices. */
+export function manVoice(asked, allowed = allowedVoices()) {
+  if (asked) { if (!allowed.has(asked)) throw Object.assign(new Error(`voice "${asked}" is not an allowed voice`), { status: 400 }); return asked; }
+  const v = [...allowed].find(x => x !== 'vaughn-one' && x !== 'overlord');
+  if (!v) throw Object.assign(new Error('no synthetic voice is set up for the man: pass voices.man'), { status: 400 });
+  return v;
+}
+
+export function startCartoonEpisode({ series, premise = '', storyboardOnly = false, from = null, voices = {}, deps = {}, source = 'api' } = {}) {
+  const S = requireSeries(series);
+  if (!S) throw Object.assign(new Error('give the series the episode is in'), { status: 400 });
+  const prior = from ? lookJob(from) : null;
+  if (from && !prior?.result?.episodeFile) throw Object.assign(new Error(`no storyboard job ${from}`), { status: 404 });
+  if (!from && String(premise).trim().length < 8) throw Object.assign(new Error('give the premise'), { status: 400 });
+  const d = { write: writeOnPool, paint: paintStills, readCartoonView, repaint: repaintOnWorker, i2v: i2vOnWorker, speak: speakWithVoiceStudio,
+    grade: (i, s, o) => gradeToSeries(i, s, o), sound: (i, o, opt) => addSoundPass(i, o, opt), ...deps };
+  const vs = { robot: deps.voices?.robot || voices.robot || 'overlord', man: deps.voices?.man || voices.man || null };
+  return enqueueLook('cartoon-episode', from ? `filming storyboard ${from}` : `episode: ${clip(premise, 60)}`, job => episodeWork(job, { S, premise, storyboardOnly, prior, d, vs, source }));
+}
+
+async function episodeWork(job, { S, premise, storyboardOnly, prior, d, vs, source }) {
+  const folder = join(DATA_DIR, 'creations', job.id); mkdirSync(folder, { recursive: true }); mkdirSync(VIDEO_DIR, { recursive: true });
+  let state;
+  if (prior) state = JSON.parse(readFileSync(prior.result.episodeFile, 'utf8'));
+  else {
+    // 1. the story: beats, then a shot list per part, checked; problems are fed back
+    let feedback = '', checked = null;
+    for (let attempt = 1; attempt <= 3 && !checked?.ok; attempt++) {
+      job.stage = `writing the story (attempt ${attempt} of 3)`;
+      const raw = await d.write(episodeMessages(premise, { feedback }));
+      checked = checkEpisode(raw);
+      if (checked.ok) for (const c of [...checked.episode.characters, ...checked.episode.props.map(p => ({ ...p, kind: 'product' })), ...checked.episode.locations.map(l => ({ ...l, kind: 'location' }))]) {
+        const ca = castAnswers({ name: c.name, kind: c.kind, answers: c.answers || {} });
+        const miss = describeCast(ca.kind, c.name, ca.answers).missing;
+        if (miss.length) checked = { ok: false, problems: [`${c.name} has no ${miss.join(', ')}`] };
+      }
+      if (!checked.ok) feedback = checked.problems.join('; ');
+    }
+    if (!checked.ok) throw new Error(`the story did not check out after 3 attempts: ${clip(checked.problems.join('; '), 400)}`);
+    const ep = checked.episode;
+    // 2. a sheet for every character, prop and location (an existing one of the same name in this series is reused)
+    const cast = {}, existing = listCast(S.id);
+    const want = [...ep.characters.map(c => ({ ...c, kind: c.kind === 'robot' ? 'robot' : 'person' })), ...ep.props.map(p => ({ ...p, kind: 'product' })), ...ep.locations.map(l => ({ ...l, kind: 'location' }))];
+    for (const c of want) {
+      const had = existing.find(x => x.name === c.name && x.views?.length);
+      if (had) { cast[c.name] = { id: had.id, kind: c.kind }; continue; }
+      job.stage = `making the ${c.kind} sheet for ${c.name}`;
+      const ca = castAnswers({ name: c.name, kind: c.kind, answers: c.answers || {} });
+      const { description } = describeCast(ca.kind, c.name, ca.answers);
+      const ask = ca.kind === 'character' ? characterSheetPrompt(description, S) : ca.kind === 'product' ? propSheetPrompt(description, S) : locationPlatePrompt(description, S);
+      const r = await sheetWork(job, { S, ca, name: c.name, description, views: SHEET_VIEWS[ca.kind], want: SHEET_VIEWS[ca.kind].length, ask, base: null, paint: d.paint, read: d.readCartoonView, source });
+      cast[c.name] = { id: r.cast, kind: c.kind };
+    }
+    // 3. a scene still per shot (the second part's first shot starts from a close-up of the first part, made when filming)
+    const voices = {};
+    const allowed = d.allowed || allowedVoices();
+    if (!allowed.has(vs.robot)) throw new Error(`the robot's voice "${vs.robot}" is not an allowed voice`);
+    for (const c of ep.characters) voices[c.name] = c.kind === 'robot' ? vs.robot : manVoice(vs.man, allowed);
+    const shots = [];
+    for (const [pi, part] of ep.parts.entries()) {
+      const row = [];
+      for (const [si, sh] of part.shots.entries()) {
+        if (pi > 0 && si === 0) { row.push({ ...sh, start: 'close-up of part 1', still: null }); continue; }
+        job.stage = `scene still: part ${pi + 1}, shot ${si + 1}`;
+        const speakerKind = sh.speaker ? cast[sh.speaker]?.kind : null;
+        const view = speakerKind === 'person' ? 'back' : si % 2 ? 'three-quarter' : 'front';
+        const people = sh.cast.map(n => getCast(cast[n].id)), things = (sh.props || []).map(n => getCast(cast[n].id));
+        const r = await sceneWork(job, { S, L: getCast(cast[sh.location].id), people, things, view, prompt: sh.actions.join('; '), repaint: d.repaint, read: d.readCartoonView, source });
+        row.push({ ...sh, start: 'scene still', still: r.still, view, scale: r.scale });
+      }
+      shots.push(row);
+    }
+    state = { episode: ep, cast, voices, shots, series: S.id };
+    const stills = shots.flat().filter(s => s.still);
+    const storyboard = await composeStrip(stills.map(s => join(MEDIA_DIR, s.still)), stills.map(s => clip(`${s.speaker ? `${s.speaker}: ` : ''}${s.line || s.actions.join('; ')}`, 70)));
+    noteMedia(storyboard, 'cartoon-scene', [`storyboard: ${ep.title}`, { series: S.id, shots: stills.length }], { source });
+    state.storyboard = storyboard;
+    const episodeFile = join(folder, 'episode.json'); writeFileSync(episodeFile, JSON.stringify(state, null, 2));
+    if (storyboardOnly) return { episodeFile, storyboard, episode: ep, shots, voices, film: null, parts: [] };
+    state.episodeFile = episodeFile;
+  }
+  // 4. film: each line spoken first (its length sets the clip's), each shot filmed, held for the rest of its line
+  const { episode: ep, cast, voices, shots } = state;
+  const timeline = [], parts = [];
+  let lastFrame = null;
+  for (const [pi, row] of shots.entries()) {
+    const segs = [], lines = [];
+    for (const [si, sh] of row.entries()) {
+      let lineFile = null, lineSeconds = 0;
+      if (sh.speaker && sh.line) {
+        job.stage = `voicing part ${pi + 1}, shot ${si + 1} (${voices[sh.speaker]})`;
+        let spoken;
+        try { spoken = await d.speak(sh.line, voices[sh.speaker]); }
+        catch (e) { throw new Error(`the line for ${sh.speaker} in ${voices[sh.speaker]} could not be spoken: ${clip(e.message, 200)}`); }
+        const got = join(folder, `line-${pi}-${si}.${spoken.ext || 'wav'}`); writeFileSync(got, spoken.buf);
+        lineFile = join(folder, `line-${pi}-${si}-24k.wav`);
+        await run('ffmpeg', ['-y', '-v', 'error', '-i', got, '-ar', '24000', '-ac', '1', '-c:a', 'pcm_s16le', lineFile]);
+        lineSeconds = Math.round(readWav(readFileSync(lineFile)).samples.length / 24000 * 100) / 100;
+      }
+      let still = sh.still;
+      if (!still) {
+        // part 2 starts from a close-up of the last frame of part 1, cropped 1.6× around the middle
+        const w = Math.round(WAN.width / CLOSE_UP), h = Math.round(WAN.height / CLOSE_UP);
+        still = newName('png');
+        const full = await sharp(lastFrame).resize(WAN.width, WAN.height, { fit: 'cover' }).png().toBuffer();   // one resize per sharp pipeline: a second one replaces the first
+        const crop = await sharp(full).extract({ left: Math.round((WAN.width - w) / 2), top: Math.round((WAN.height - h) / 2), width: w, height: h }).png().toBuffer();
+        await sharp(crop).resize(WAN.width, WAN.height).png().toFile(join(MEDIA_DIR, still));
+        noteMedia(still, 'cartoon-scene', [`close-up of the end of part ${pi}`, { series: state.series, closeUp: CLOSE_UP }], { source });
+        sh.still = still;
+      }
+      const speakerKind = sh.speaker ? cast[sh.speaker]?.kind : null;
+      const motion = animationPrompt({ camera: sh.camera, actions: sh.actions, speaker: sh.speaker, speakerKind, line: sh.line });
+      const clipSeconds = Math.min(WAN.maxSeconds, Math.max(2, Math.ceil(lineSeconds + 0.4)));
+      job.stage = `filming part ${pi + 1}, shot ${si + 1} (${clipSeconds} s)`;
+      const startPng = await sharp(join(MEDIA_DIR, still)).resize(WAN.width, WAN.height, { fit: 'cover' }).png().toBuffer();
+      const clipPath = await d.i2v(startPng, { prompt: motion.prompt, negative: motion.negative, seconds: clipSeconds, width: WAN.width, height: WAN.height, seed: 900 + pi * 10 + si }, job);
+      const real = Math.round((await probe(clipPath)) * 100) / 100;
+      const [t] = shotTimeline([{ clipSeconds: real, lineSeconds }]);
+      const seg = join(folder, `shot-${pi}-${si}.mp4`);
+      await run('ffmpeg', ['-y', '-v', 'error', '-i', clipPath, '-vf', `scale=${WAN.width}:${WAN.height},fps=${WAN.fps},tpad=stop_mode=clone:stop_duration=${t.holdSeconds + 0.5}`, '-t', String(t.seconds), '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', seg]);
+      segs.push({ seg, ...t, lineFile, still, shot: sh });
+      if (si === row.length - 1) { const f = join(folder, `last-${pi}.png`); await run('ffmpeg', ['-y', '-v', 'error', '-sseof', '-0.2', '-i', clipPath, '-frames:v', '1', f]); lastFrame = readFileSync(f); }
+    }
+    // the part: shots end to end (hard cuts keep every line on its shot), lines laid at their shot's start
+    let at = 0; for (const s of segs) { s.start = Math.round(at * 1000) / 1000; at += s.seconds; }
+    timeline.push(segs.map(({ start, clipSeconds, lineSeconds, holdSeconds, seconds }) => ({ start, clipSeconds, lineSeconds, holdSeconds, seconds })));
+    const list = join(folder, `part-${pi}.txt`); writeFileSync(list, segs.map(s => `file '${s.seg.replace(/\\/g, '/')}'`).join('\n'));
+    const video = join(folder, `part-${pi}-video.mp4`);
+    await run('ffmpeg', ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', video]);
+    const total = at, track = new Float32Array(Math.ceil(total * 24000));
+    for (const s of segs) if (s.lineFile) { const { samples } = readWav(readFileSync(s.lineFile)); const o = Math.round((s.start + LINE_START) * 24000); for (let i = 0; i < samples.length && o + i < track.length; i++) track[o + i] += samples[i]; }
+    const audio = join(folder, `part-${pi}.wav`); writeFileSync(audio, writeWav(track, 24000));
+    const muxed = join(folder, `part-${pi}-voiced.mp4`), graded = join(folder, `part-${pi}-graded.mp4`), name = newName('mp4');
+    await run('ffmpeg', ['-y', '-v', 'error', '-i', video, '-i', audio, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-t', String(total), muxed]);
+    job.stage = `grading and sound for part ${pi + 1}`;
+    await d.grade(muxed, getSeriesSafe(state.series), graded);
+    await d.sound(graded, join(VIDEO_DIR, name), { prompt: `${ep.locations.map(l => l.answers?.place || l.name).join(', ')}` });
+    noteMedia(name, 'cartoon-part', [`${ep.title}, part ${pi + 1}`, { series: state.series, shots: segs.length, seconds: total }], { source });
+    parts.push(name);
+  }
+  // 5. the episode: both parts joined (picture and sound)
+  const film = newName('mp4');
+  await run('ffmpeg', ['-y', '-v', 'error', ...parts.flatMap(p => ['-i', join(VIDEO_DIR, p)]), '-filter_complex', `${parts.map((_, i) => `[${i}:v][${i}:a]`).join('')}concat=n=${parts.length}:v=1:a=1[v][a]`, '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', '-c:a', 'aac', join(VIDEO_DIR, film)]);
+  noteMedia(film, 'cartoon-episode', [ep.title, { series: state.series, parts, voices, premise: clip(premise, 300) }], { source });
+  writeFileSync(join(folder, 'episode.json'), JSON.stringify({ ...state, timeline, parts, film }, null, 2));
+  return { episode: ep, storyboard: state.storyboard, shots, parts, film, timeline, voices };
+}
+const getSeriesSafe = id => requireSeries(id);
