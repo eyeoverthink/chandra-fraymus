@@ -18,7 +18,7 @@ import { LOCAL_ORIGINS, OLLAMA_URL } from '../server/config.js';
 import { migrateWorkspaces } from '../server/db-migrate.js';
 migrateWorkspaces(db);
 import { createToken, requireScopedApiAuth, installAccessRoutes, localAdminWriteProblem, sandboxWindowProblem, authorizeUpgrade } from '../server/mcp/auth.js';
-import { operatorSecret, beginSandboxedRun, sandboxedRunsActive, uiCookieValue, UI_COOKIE, UI_HEADER, uiHeaderToken, OPERATOR_HEADER, INTERNAL_HEADER, internalHeaders, installSelfFetchCredentials, isSelfUrl } from '../server/local-operator.js';
+import { operatorSecret, beginSandboxedRun, sandboxedRunsActive, uiCookieValue, UI_COOKIE, UI_HEADER, uiHeaderToken, OPERATOR_HEADER, INTERNAL_HEADER, internalHeaders, installSelfFetchCredentials, isSelfUrl, mintPairingCode } from '../server/local-operator.js';
 import { runConstrained, permissionTestArgs, sandboxedArgv, defaultNpm } from '../server/agent/app-builder.js';
 import { installStatic, installUiSession, APP_SHELL_CSP, appShellCsp } from '../server/static.js';
 import { installCommandRouter } from '../server/command-router.js';
@@ -287,7 +287,8 @@ test('H-2: with CHANDRA_UI_PAIRING=1 the page cookie needs the operator secret (
     const plain = await fetch(`${base}/partner/`);
     assert.equal(plain.headers.get('set-cookie'), null, 'a plain page load gets no cookie');
     assert.equal((await fetch(`${base}/api/ui/session`, { headers: { 'sec-fetch-site': 'same-origin' } })).status, 403);
-    const paired = await fetch(`${base}/partner/?pair=${encodeURIComponent(SECRET)}`, { redirect: 'manual' });
+    // r8 L-1: the link carries a one-time pairing code, never the operator secret itself
+    const paired = await fetch(`${base}/partner/?pair=${encodeURIComponent(mintPairingCode(SECRET))}`, { redirect: 'manual' });
     assert.equal(paired.status, 303, 'the secret is not left in the address bar');
     assert.equal(paired.headers.get('location'), `/partner/#chandra-ui=${encodeURIComponent(uiHeaderToken())}`, 'the page token rides in the fragment, never sent to a server');
     assert.match(paired.headers.get('set-cookie') || '', new RegExp(`^${UI_COOKIE}=${uiCookieValue()};`));

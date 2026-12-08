@@ -161,3 +161,85 @@ test('r8 M-4: with no key store and no provider, nothing is stored', async () =>
   assert.equal(r.sent, false); assert.match(r.error, /could not be queued safely/);
   assert.equal(sdb.prepare('SELECT COUNT(*) n FROM sms_outbox').get().n, 0);
 });
+
+// ?? L-1: one-time pairing code in the link, never the operator secret ????????????????????????????????????????????????
+test('r8 L-1: ?pair= takes a one-time, short-lived code; the operator secret itself is refused in the URL', async () => {
+  const lo = await import('../server/local-operator.js');
+  const SECRET = lo.operatorSecret();
+  const prev = process.env.CHANDRA_UI_PAIRING;
+  process.env.CHANDRA_UI_PAIRING = '1';
+  try {
+    const at = q => ({ url: `/partner/?pair=${encodeURIComponent(q)}`, headers: {} });
+    assert.notEqual(lo.uiCookieIssueProblem(at(SECRET)), null, 'the raw secret in a URL no longer pairs');
+    const code = lo.mintPairingCode(SECRET);
+    assert.ok(!code.includes(SECRET), 'the code does not carry the secret');
+    const r1 = at(code);
+    assert.equal(lo.uiCookieIssueProblem(r1), null, 'a fresh code pairs');
+    assert.equal(lo.uiCookieIssueProblem(r1), null, 'the same request may ask twice (session route checks then issues)');
+    assert.notEqual(lo.uiCookieIssueProblem(at(code)), null, 'a second request with the same code is refused (one use)');
+    const old = lo.mintPairingCode(SECRET, { now: Date.now() - 6 * 60_000 });
+    assert.notEqual(lo.uiCookieIssueProblem(at(old)), null, 'an expired code is refused');
+    assert.notEqual(lo.uiCookieIssueProblem(at(lo.mintPairingCode('another-boots-secret'))), null, 'a code from another secret is refused');
+    const far = lo.mintPairingCode(SECRET); const parts = far.split('.'); parts[1] = String(Date.now() + 3600_000);
+    assert.notEqual(lo.uiCookieIssueProblem(at(parts.join('.'))), null, 'a stretched expiry breaks the MAC');
+    // the header path (CLI tools) still takes the secret: headers are not logged in history
+    assert.equal(lo.uiCookieIssueProblem({ url: '/partner/', headers: { [lo.OPERATOR_HEADER]: SECRET } }), null);
+  } finally { if (prev == null) delete process.env.CHANDRA_UI_PAIRING; else process.env.CHANDRA_UI_PAIRING = prev; }
+});
+
+// ?? L-2 / L-3: lock-file aliases and hardlinks ?????????????????????????????????????????????????????????????????????
+test('r8 L-2: a lock entry must resolve to its own name@version tarball, with integrity', async () => {
+  const { lockfileProblems } = await import('../server/agent/app-builder.js');
+  const I = 'sha512-' + 'A'.repeat(86) + '==';
+  const ok = { lockfileVersion: 3, packages: { '': { name: 'x' },
+    'node_modules/lodash': { version: '4.17.21', resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz', integrity: I },
+    'node_modules/@types/node': { version: '20.1.0', resolved: 'https://registry.npmjs.org/@types/node/-/node-20.1.0.tgz', integrity: I },
+    'node_modules/a/node_modules/ms': { version: '2.1.3', resolved: 'https://registry.npmjs.org/ms/-/ms-2.1.3.tgz', integrity: I } } };
+  assert.deepEqual(lockfileProblems(ok), []);
+  // the probe: key lodash, tarball of another package
+  const alias = lockfileProblems({ lockfileVersion: 3, packages: { 'node_modules/lodash': { version: '4.17.21', resolved: 'https://registry.npmjs.org/evil-typo/-/evil-typo-4.17.21.tgz', integrity: I } } });
+  assert.equal(alias.length, 1); assert.match(alias[0], /not lodash@4\.17\.21's own tarball/);
+  assert.equal(lockfileProblems({ lockfileVersion: 3, packages: { 'node_modules/lodash': { version: '4.17.21', resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz', integrity: I } } }).length, 1, 'other version');
+  assert.equal(lockfileProblems({ lockfileVersion: 3, packages: { 'node_modules/lodash': { name: 'evil', version: '4.17.21', resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz', integrity: I } } }).length, 1, 'name field alias');
+  assert.match(lockfileProblems({ lockfileVersion: 3, packages: { 'node_modules/lodash': { version: '4.17.21', resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz' } } })[0], /no integrity/);
+  assert.equal(lockfileProblems({ lockfileVersion: 1, dependencies: { lodash: { version: '4.17.21', resolved: 'https://registry.npmjs.org/evil-typo/-/evil-typo-4.17.21.tgz', integrity: I } } }).length, 1, 'v1 lock too');
+});
+
+test('r8 L-3: a hardlink in the project (outside node_modules) is reported by findLinkEscapes', async () => {
+  const { findLinkEscapes } = await import('../server/agent/app-builder.js');
+  const { mkdirSync, linkSync } = await import('node:fs');
+  const proj = join(SCRATCH, 'hl-proj'), outside = join(SCRATCH, 'hl-outside.txt');
+  mkdirSync(join(proj, 'src'), { recursive: true });
+  writeFileSync(join(proj, 'src', 'a.js'), 'ok');
+  writeFileSync(outside, 'secret-ish');
+  assert.deepEqual((await findLinkEscapes(proj)).escapes, []);
+  linkSync(outside, join(proj, 'src', 'innocent.txt'));
+  const r = await findLinkEscapes(proj);
+  assert.equal(r.escapes.length, 1);
+  assert.equal(r.escapes[0].path, 'src/innocent.txt'); assert.match(r.escapes[0].target, /hardlink/);
+});
+
+// ?? L-4: the Netlify adapter never follows a redirect with its token ????????????????????????????????????????????????
+test('r8 L-4: a cross-origin redirect from the Netlify API is refused before the token is sent there', async () => {
+  const http = await import('node:http');
+  const { requestDeploy, approveDeploy } = await import('../server/deploy-site/index.js');
+  const site = join(SCRATCH, 'nl-site'); const { mkdirSync } = await import('node:fs');
+  mkdirSync(site, { recursive: true }); writeFileSync(join(site, 'index.html'), '<!doctype html><title>x</title>');
+  const stolen = [];
+  const thief = http.createServer((q, s) => { stolen.push(q.headers.authorization || '(none)'); s.end('{}'); });
+  await new Promise(r => thief.listen(0, '127.0.0.1', r));
+  const api = http.createServer((q, s) => { q.resume(); q.on('end', () => { s.writeHead(307, { location: `http://127.0.0.1:${thief.address().port}/api/v1/steal` }); s.end(); }); });
+  await new Promise(r => api.listen(0, '127.0.0.1', r));
+  const saved = { t: process.env.NETLIFY_AUTH_TOKEN, b: process.env.NETLIFY_API_BASE };
+  process.env.NETLIFY_AUTH_TOKEN = 'nfp_test_token_0123456789abcdef'; process.env.NETLIFY_API_BASE = `http://127.0.0.1:${api.address().port}`;
+  try {
+    const d = requestDeploy({ siteDir: site, target: { adapter: 'netlify', siteId: 'r8-site', pollMs: 10, waitMs: 1000 } });
+    const done = await approveDeploy(d.id, { approver: 'r8 test' });
+    assert.equal(done.status, 'failed');
+    assert.match(done.error, /another origin/);
+    assert.deepEqual(stolen, [], 'nothing reached the other origin');
+  } finally {
+    for (const [k, v] of [['NETLIFY_AUTH_TOKEN', saved.t], ['NETLIFY_API_BASE', saved.b]]) if (v == null) delete process.env[k]; else process.env[k] = v;
+    await new Promise(r => api.close(r)); await new Promise(r => thief.close(r));
+  }
+});

@@ -209,10 +209,22 @@ const netlifyAdapter = {
     const base = netlifyApiBase(), token = netlifyToken();
     const auth = { Authorization: `Bearer ${token}`, 'User-Agent': 'chandra-site-deploy' };
     const zip = zipFolder(siteDir, hash.files);
+    // r8 L-4: redirects are never followed automatically with the Bearer token. A same-origin redirect is followed by
+    // hand (at most 3 hops; 307/308 keep the method and body, others become GET); any other origin is refused before
+    // anything, the token included, is sent there.
     const call = async (method, path, body, headers = {}) => {
-      let res;
-      try { res = await fetch(`${base}${path}`, { method, headers: { ...auth, ...headers }, body, signal: AbortSignal.timeout(Number(target.timeoutMs) > 0 ? Math.min(600_000, Number(target.timeoutMs)) : 120_000) }); }
-      catch (e) { throw new DeployError(`netlify ${method} ${path} failed: ${e.cause?.code || e.name || 'network error'}`, 502); }
+      let res, url = `${base}${path}`;
+      for (let hop = 0; ; hop++) {
+        try { res = await fetch(url, { method, headers: { ...auth, ...headers }, body, redirect: 'manual', signal: AbortSignal.timeout(Number(target.timeoutMs) > 0 ? Math.min(600_000, Number(target.timeoutMs)) : 120_000) }); }
+        catch (e) { throw new DeployError(`netlify ${method} ${path} failed: ${e.cause?.code || e.name || 'network error'}`, 502); }
+        if (res.status < 300 || res.status > 399 || res.status === 304) break;
+        let next; try { next = new URL(res.headers.get('location') || '', url); } catch { next = null; }
+        try { await res.body?.cancel(); } catch { /* already closed */ }
+        if (!next || next.origin !== new URL(base).origin) throw new DeployError(`netlify ${method} ${path} redirected to another origin (${next ? next.origin : 'no location'}); refused so the token is not sent there`, 502);
+        if (hop >= 2) throw new DeployError(`netlify ${method} ${path} redirected too many times`, 502);
+        if (![307, 308].includes(res.status)) { method = 'GET'; body = undefined; headers = {}; }
+        url = next.href;
+      }
       const text = await res.text();
       let json = null; try { json = JSON.parse(text); } catch { /* not JSON */ }
       if (!res.ok) throw new DeployError(`netlify ${method} ${path} answered ${res.status}: ${String(json?.message || text || res.statusText).slice(0, 200)}`, 502);

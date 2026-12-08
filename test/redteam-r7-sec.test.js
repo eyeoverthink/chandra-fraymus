@@ -103,7 +103,7 @@ test('J2: only registry dependencies with semver ranges or exact versions are in
 });
 
 test('J2: a lock file can not smuggle a link or a non-registry tarball', () => {
-  assert.deepEqual(lockfileProblems({ lockfileVersion: 3, packages: { '': { name: 'x' }, 'node_modules/express': { version: '4.18.2', resolved: 'https://registry.npmjs.org/express/-/express-4.18.2.tgz' } } }), []);
+  assert.deepEqual(lockfileProblems({ lockfileVersion: 3, packages: { '': { name: 'x' }, 'node_modules/express': { version: '4.18.2', resolved: 'https://registry.npmjs.org/express/-/express-4.18.2.tgz', integrity: `sha512-${'A'.repeat(86)}==` } } }), []);   // r8 L-2: integrity is required
   assert.equal(lockfileProblems({ lockfileVersion: 3, packages: { 'node_modules/keys': { resolved: '../outside', link: true } } }).length, 1);
   assert.equal(lockfileProblems({ lockfileVersion: 3, packages: { '../outside': { version: '1.0.0' } } }).length, 1);
   assert.equal(lockfileProblems({ lockfileVersion: 3, packages: { 'node_modules/x': { version: '1.0.0', resolved: 'https://evil.test/x.tgz' } } }).length, 1);
