@@ -19,6 +19,7 @@
 
 import { getWeatherSignal, weatherStatus } from './weather-sense.js';
 import { execFile } from 'node:child_process';
+import { GIT_SAFE_CONFIG, gitEnv } from '../safe-exec.js';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { db } from '../db.js';
@@ -156,10 +157,10 @@ async function pollMesh() {
 }
 
 async function pollGit() {
-  const opts = { cwd: PROJECT_ROOT, timeout: 10_000, windowsHide: true };
+  const opts = { cwd: PROJECT_ROOT, timeout: 10_000, windowsHide: true, env: gitEnv() };   // r4 V-6: hardened git
   const [log, status] = await Promise.all([
-    execFileP('git', ['log', '--since=1 hour ago', '--oneline'], opts),
-    execFileP('git', ['status', '--porcelain'], opts),
+    execFileP('git', [...GIT_SAFE_CONFIG, '--no-pager', 'log', '--no-ext-diff', '--since=1 hour ago', '--oneline'], opts),
+    execFileP('git', [...GIT_SAFE_CONFIG, 'status', '--porcelain'], opts),
   ]);
   const commits = log.stdout.split('\n').filter(Boolean).length;
   const dirty = status.stdout.split('\n').filter(Boolean).length;

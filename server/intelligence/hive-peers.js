@@ -20,6 +20,7 @@
  */
 
 import { execFile } from 'node:child_process';
+import { GIT_SAFE_CONFIG, gitEnv } from '../safe-exec.js';
 import { promisify } from 'node:util';
 import { db } from '../db.js';
 import { hostname } from 'node:os';
@@ -72,7 +73,7 @@ const setState = (k, v) => { try { db.prepare(`INSERT INTO hive_bridge_state (ke
 const COMMIT_AUTHOR = 'Chandra-FRAYMUS';
 
 async function git(args, { timeout = 60_000 } = {}) {
-  const { stdout } = await execFileP('git', ['-C', BRIDGE_REPO_PATH, ...args], { timeout, windowsHide: true });
+  const { stdout } = await execFileP('git', ['-C', BRIDGE_REPO_PATH, ...GIT_SAFE_CONFIG, ...args], { timeout, windowsHide: true, env: gitEnv() })   /* r4 V-6 */;
   return stdout.trim();
 }
 

@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { COMPUTE_NODES } from '../core/constants.js';
 import { chatOllama } from '../../commerce/shared.js';
 import { selectModel, logRouting } from '../../intelligence/model-router.js';
-import { runFile, runNpm, tokenize, sshArgv, NPM_CI, ExecRefused } from '../../safe-exec.js';
+import { runFile, runNpm, tokenize, sshArgv, NPM_CI, ExecRefused, GIT_SAFE_CONFIG, gitEnv } from '../../safe-exec.js';
 
 // GITHUB node (2026-12-07): the command used to go to execSync whole, so 'git status && x' ran x. Now it is split into
 // argv (shell metacharacters refused outright) and run with execFile, shell:false. 'node' is gone (it ran any code);
@@ -31,7 +31,7 @@ export function githubJobArgv(command) {
     for (const a of args) {
       if (GIT_DENY_ARG.test(a) || (sub === 'clone' && GIT_CLONE_DENY.test(a)) || /ext::|fd::/i.test(a)) throw new ExecRefused(`GITHUB: git argument '${a}' not allowed`);
     }
-    return { bin: 'git', args: ['-c', 'core.fsmonitor=false', ...args] };
+    return { bin: 'git', args: [...GIT_SAFE_CONFIG, ...args] };   // r4 V-6: no repo-config fsmonitor, hooks, ext diff or pager
   }
   if (bin === 'gh') {
     if (!args.length || GH_DENY.has(args[0])) throw new ExecRefused(`GITHUB: gh '${args[0] || ''}' not allowed`);
@@ -100,7 +100,7 @@ const NODE_EXECUTORS = {
     const cwd = process.env.FRAYMUS_WORKSPACE || process.cwd();
     const { stdout } = argv.npm
       ? await runNpm(argv.npm, { cwd, timeout: 120_000 })
-      : await runFile(argv.bin, argv.args, { cwd, timeout: 120_000 });
+      : await runFile(argv.bin, argv.args, { cwd, timeout: 120_000, ...(argv.bin === 'git' ? { env: gitEnv() } : {}) });
     return { output: stdout.trim(), node: 'GITHUB' };
   },
 
@@ -225,7 +225,7 @@ export class MotorDispatcher {
           const out = await runQuiet('ssh', ['-o', 'ConnectTimeout=5', '-o', 'BatchMode=yes', `${user}@${host}`, 'echo', 'ok'], 10_000);
           results[name] = { status: out.trim() === 'ok' ? 'online' : 'degraded', ...meta };
         } else if (name === 'GITHUB') {
-          const out = await runQuiet('git', ['rev-parse', '--is-inside-work-tree'], 5_000);
+          const out = await runQuiet('git', [...GIT_SAFE_CONFIG, 'rev-parse', '--is-inside-work-tree'], 5_000);
           results[name] = { status: out.trim() === 'true' ? 'online' : 'offline', ...meta };
         } else {
           results[name] = { status: 'available', ...meta };

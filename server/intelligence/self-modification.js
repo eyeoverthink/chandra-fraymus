@@ -37,6 +37,7 @@ import { mayRecoverAtBoot } from '../config.js';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, lstatSync, statSync, readdirSync } from 'node:fs';
 import { join, resolve, relative, basename, dirname, extname, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { GIT_SAFE_CONFIG, gitEnv } from '../safe-exec.js';
 import { randomUUID } from 'node:crypto';
 import { builtinModules } from 'node:module';
 import { db } from '../db.js';
@@ -418,7 +419,7 @@ export async function selfModificationCycle({ trigger = 'timer' } = {}) {
 
 // ─── Tier B: code proposals ──────────────────────────────────────
 function git(args, { cwd = REPO_ROOT, timeout = 120_000 } = {}) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout, windowsHide: true });
+  const r = spawnSync('git', [...GIT_SAFE_CONFIG, ...args], { cwd, encoding: 'utf8', timeout, windowsHide: true, env: gitEnv() })   // r4 V-6: no repo hooks/fsmonitor;
   return { ok: r.status === 0, status: r.status, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() };
 }
 const BUILTINS = new Set(builtinModules.flatMap(m => [m, 'node:' + m]));

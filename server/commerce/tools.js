@@ -14,11 +14,13 @@ import { runStoreFixerPipeline, runPageGenerator, runCollectionOrganizer, runDes
 const string = (maxLength, extra = {}) => ({ type: 'string', maxLength, ...extra });
 const object = (properties, required = []) => ({ type: 'object', properties, required });
 
+// network: 'external' (red-team r4 V-3, 2026-12-07) marks the tools whose code sends requests to outside services
+// (DuckDuckGo, Shopify, Printify); test/tool-egress-classification.test.js checks the label against the code.
 export function createCommerceTools({ memoryBridge } = {}) {
   const intel = createCommerceIntel(memoryBridge, heart);
   return [
     {
-      name: 'commerce.research',
+      name: 'commerce.research', network: 'external',
       group: 'commerce',
       risk: 'safe',
       description: 'Research a topic using web search and YouTube outlier data. Returns a structured brief with demand signals, keywords, and content ideas.',
@@ -53,7 +55,7 @@ export function createCommerceTools({ memoryBridge } = {}) {
       execute: async ({ args }) => runReviewer(args),
     },
     {
-      name: 'commerce.publish_shopify',
+      name: 'commerce.publish_shopify', network: 'external',
       group: 'commerce',
       risk: 'approval',
       description: 'Publish approved content to Shopify as draft products and/or blog articles. Requires SHOPIFY_ACCESS_TOKEN and SHOPIFY_STORE_DOMAIN env vars.',
@@ -66,7 +68,7 @@ export function createCommerceTools({ memoryBridge } = {}) {
       execute: async ({ args }) => runShopifyPublish({ ...args, approved: args.approved !== false }),
     },
     {
-      name: 'commerce.full_pipeline',
+      name: 'commerce.full_pipeline', network: 'external',
       group: 'commerce',
       risk: 'approval',
       description: 'Run the full content-to-commerce pipeline: Research → Create → Review → Log → Shopify. One-shot execution of all 5 stages.',
@@ -81,7 +83,7 @@ export function createCommerceTools({ memoryBridge } = {}) {
 
     // ── Apparel Pipeline Tools ──────────────────────────────────
     {
-      name: 'apparel.trend_scout',
+      name: 'apparel.trend_scout', network: 'external',
       group: 'apparel',
       risk: 'safe',
       description: 'Scan trends from Outlier Board + web for apparel design inspiration. Returns trend data with recommended products.',
@@ -103,7 +105,7 @@ export function createCommerceTools({ memoryBridge } = {}) {
       execute: async ({ args }) => runDesigner(args),
     },
     {
-      name: 'apparel.printify_push',
+      name: 'apparel.printify_push', network: 'external',
       group: 'apparel',
       risk: 'approval',
       description: 'Push designed products to Printify for print-on-demand fulfillment. Requires PRINTIFY_ACCESS_TOKEN.',
@@ -113,7 +115,7 @@ export function createCommerceTools({ memoryBridge } = {}) {
       execute: async ({ args }) => runPrintifyPush(args),
     },
     {
-      name: 'apparel.full_pipeline',
+      name: 'apparel.full_pipeline', network: 'external',
       group: 'apparel',
       risk: 'approval',
       description: 'Run the full apparel pipeline: Trend Scout → Designer → Printify → Shopify Sync → Pricing. Creates apparel products end-to-end.',
@@ -127,7 +129,7 @@ export function createCommerceTools({ memoryBridge } = {}) {
 
     // ── Mystery Shopper Tools ───────────────────────────────────
     {
-      name: 'shopper.audit',
+      name: 'shopper.audit', network: 'external',
       group: 'shopper',
       risk: 'safe',
       approvalWhen: args => !!args.autoApply,   // autoApply writes fixes to the live store
@@ -192,7 +194,7 @@ export function createCommerceTools({ memoryBridge } = {}) {
       execute: async ({ args }) => runPriceAdjuster(args),
     },
     {
-      name: 'fixer.full_pipeline',
+      name: 'fixer.full_pipeline', network: 'external',
       group: 'fixer',
       risk: 'approval',
       description: 'Run the full store fixer pipeline: Pages → Collections → Descriptions → Prices → Apply. Generates and queues all fixes from an audit report.',

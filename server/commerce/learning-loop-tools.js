@@ -63,7 +63,7 @@ export function createLearningLoopTools({ memoryBridge, broadcast } = {}) {
       handler: async ({ id }) => markDecisionApplied(id),
     },
     {
-      name: 'commerce.poll_shopify',
+      name: 'commerce.poll_shopify', network: 'external',
       description: 'Poll Shopify for recent orders and auto-attribute revenue',
       safety: 'safe',
       parameters: { type: 'object', properties: {} },

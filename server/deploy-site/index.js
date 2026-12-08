@@ -23,12 +23,14 @@
 // trusted loopback request without a token (actorOf): never a name from the request body.
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { GIT_SAFE_CONFIG, gitEnv } from '../safe-exec.js';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { mintSvaEr1 } from '@eyeoverthink/sva-gate/receipt';
 import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
-import { signingKey, verifyReceipt } from '../fleet/receipts.js';
+import { appendChainedReceipt, signingKey, verifyReceipt } from '../fleet/receipts.js';
+import { isSecretPath } from '../secret-paths.js';
 
 export class DeployError extends Error { constructor(msg, status = 400) { super(msg); this.status = status; } }
 
@@ -91,7 +93,7 @@ export function zipFolder(dir, files) {
 
 // ── adapters ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 const isUrlish = s => /^[a-z][a-z0-9+.-]*:\/\//i.test(s) || /^[^/\\]+@[^:]+:/.test(s);
-const git = (args, opts = {}) => execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+const git = (args, opts = {}) => execFileSync('git', [...GIT_SAFE_CONFIG, '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: gitEnv(), ...opts }).trim();   // r4 V-6: hardened git config + env
 const MARKER = '.chandra-deploy.json';
 
 const folderAdapter = {
@@ -136,7 +138,7 @@ const gitLocalAdapter = {
     if (git(['--git-dir', repo, 'rev-parse', '--is-bare-repository']) !== 'true') throw new DeployError(`${repo} is not a bare repository`);
     const tmp = join(DATA_DIR, 'deploy-site', 'tmp'); mkdirSync(tmp, { recursive: true });
     const index = join(tmp, `index-${id}`);
-    const env = { ...process.env, GIT_INDEX_FILE: index, GIT_AUTHOR_NAME: 'Chandra site deploy', GIT_AUTHOR_EMAIL: 'deploy@chandra.local', GIT_COMMITTER_NAME: 'Chandra site deploy', GIT_COMMITTER_EMAIL: 'deploy@chandra.local' };
+    const env = gitEnv({ GIT_INDEX_FILE: index, GIT_AUTHOR_NAME: 'Chandra site deploy', GIT_AUTHOR_EMAIL: 'deploy@chandra.local', GIT_COMMITTER_NAME: 'Chandra site deploy', GIT_COMMITTER_EMAIL: 'deploy@chandra.local' });
     try {
       git(['--git-dir', repo, '--work-tree', siteDir, 'add', '-A', '--', '.'], { env });
       const tree = git(['--git-dir', repo, 'write-tree'], { env });
@@ -219,6 +221,17 @@ export function requestDeploy({ siteDir, target, requestedBy = 'operator', note 
   return getDeploy(id, false);
 }
 
+/**
+ * Separation of duties (red-team r4 V-9, 2026-12-07): whoever requested a deploy cannot also approve it. The one
+ * exception is the single local operator ('local': a trusted loopback request with no token), and only while
+ * CHANDRA_DEPLOY_SELF_APPROVE allows it: 'local' (default) lets 'local' approve its own request, 'off' lets nobody,
+ * 'all' lets every principal (not recommended). Authenticated principals never self-approve by default.
+ */
+export function selfApprovalAllowed(principal, env = process.env) {
+  const mode = String(env.CHANDRA_DEPLOY_SELF_APPROVE || 'local').toLowerCase();
+  return mode === 'all' || (mode === 'local' && principal === 'local');
+}
+
 /** A person's yes: deploy exactly the files that were hashed at request time, then sign what happened. */
 export async function approveDeploy(id, { approver } = {}) {
   if (!approver || !String(approver).trim()) throw new DeployError('approver is required (who said yes)');
@@ -226,6 +239,9 @@ export async function approveDeploy(id, { approver } = {}) {
   const row = db.prepare('SELECT * FROM site_deploys WHERE id = ?').get(String(id));
   if (!row) throw new DeployError('no such deploy request', 404);
   if (row.status !== 'pending') throw new DeployError(`deploy ${id} is ${row.status}, not pending`, 409);
+  if (row.requested_by && row.requested_by.toLowerCase() === approver.toLowerCase() && !selfApprovalAllowed(approver)) {
+    throw new DeployError(`${approver} requested deploy ${id} and cannot also approve it: another person must (CHANDRA_DEPLOY_SELF_APPROVE)`, 403);
+  }
   const target = JSON.parse(row.target), a = ADAPTERS.get(row.adapter);
   const problems = a.check(target);
   const hash = hashSite(row.site_dir);
@@ -258,10 +274,10 @@ export async function approveDeploy(id, { approver } = {}) {
     ...hash.files.slice(0, 5000).map(f => ({ kind: 'site.file', ts: iso(t), actor: 'chandra', data: { path: f.path, sha256: f.sha256, bytes: f.bytes } })),
     { kind: error ? 'deploy.failed' : 'deploy.done', ts: iso(Date.now()), actor: 'chandra', data: { deployId: id, outcome } },
   ];
-  const { receipt, deliverable } = mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `site_deploy_${id}`, rSan, events, keypair: signingKey() });
-  const receiptId = 'rc-' + randomUUID().slice(0, 12);
-  db.prepare(`INSERT INTO tool_receipts (id, kind, run_id, approval_id, agent_id, tool_calls, approvals, refusals, decision, receipt, deliverable, created_at)
-    VALUES (?, 'site_deploy', NULL, ?, NULL, 1, 1, 0, ?, ?, ?, ?)`).run(receiptId, id, outcome, JSON.stringify(receipt), deliverable, Date.now());
+  // r4 V-7: the deploy receipt is the next link of the signed receipt chain (seq + prevHash signed inside it), and the
+  // chain head is re-anchored outside the database, so deleting this receipt or any newer one is detected by verifyChain()
+  const receiptId = appendChainedReceipt({ kind: 'site_deploy', runId: null, approvalId: id, agentId: null, toolCalls: 1, approvals: 1, refusals: 0, decision: outcome, t: Date.now() },
+    chain => mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `site_deploy_${id}`, rSan: { ...rSan, chain }, events, keypair: signingKey() }));
   db.prepare('UPDATE site_deploys SET status = ?, approver = ?, decided_at = ?, result = ?, error = ?, receipt_id = ? WHERE id = ?')
     .run(outcome, approver, t, result ? JSON.stringify(result) : null, error, receiptId, id);
   return getDeploy(id, true);
@@ -300,7 +316,9 @@ const inside = (root, p) => { const r = relative(resolve(root), resolve(p)); ret
 export function routeTarget(body = {}) {
   const site = slug(body.site);
   if (!site) throw new DeployError('site (a slug under data/sites) is required');
-  const siteDir = body.siteDir && inside(DATA_DIR, body.siteDir) ? resolve(body.siteDir) : join(SITES_ROOT, site);
+  // r4 V-9: a body siteDir may only name a built site (data/sites or a CMS release under data/site-cms), never another
+  // data folder such as data/keys
+  const siteDir = body.siteDir && (inside(SITES_ROOT, body.siteDir) || inside(join(DATA_DIR, 'site-cms'), body.siteDir)) && !isSecretPath(resolve(body.siteDir)) ? resolve(body.siteDir) : join(SITES_ROOT, site);
   const t = { ...(body.target || {}) };
   const name = slug(t.name || site);
   if (t.adapter === 'folder') { delete t.zipPath; t.path = join(EXPORT_ROOT, name); }

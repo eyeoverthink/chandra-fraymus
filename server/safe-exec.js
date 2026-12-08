@@ -56,7 +56,7 @@ export function argPath(p, what = 'path') {
 const GIT_TOKEN = /^(?!.*(^|\/)\.\.(\/|$))[A-Za-z0-9_.][A-Za-z0-9._/~-]{0,199}$/;
 const GIT_LOG_DIFF_FLAGS = new Set(['--oneline', '--stat', '--name-only', '--name-status', '--shortstat', '--cached',
   '--staged', '--no-color', '--graph', '--decorate', '--all', '--', '-n']);
-const GIT_FLAG_PATTERNS = [/^-\d{1,4}$/, /^-n\d{1,4}$/, /^--max-count=\d{1,4}$/, /^--(since|until|after|before)=[A-Za-z0-9.:_-]{1,40}$/];
+const GIT_FLAG_PATTERNS = [/^-\d{1,4}$/, /^-n\d{1,4}$/, /^-U\d{1,3}$/, /^--max-count=\d{1,4}$/, /^--(since|until|after|before)=[A-Za-z0-9.:_-]{1,40}$/];
 const GIT_STATUS_FLAGS = new Set(['-s', '--short', '--porcelain', '-b', '--branch', '--', '-uno']);
 const GIT_BRANCH_FLAGS = new Set(['-a', '-r', '-v', '-vv', '--all', '--remotes', '--list', '--show-current', '--no-color']);
 
@@ -94,8 +94,52 @@ export function gitReadOnlyArgv(action, extra) {
     case 'stash': if (rest.length !== 1 || rest[0] !== 'list') refuse('git stash: only "stash list" is allowed'); break;
     default: refuse(`Only read-only git ops allowed: status, log, diff, branch, remote, tag, stash list`);
   }
-  // core.fsmonitor in a repo's config is a command git runs on status/diff; switch it off for this call.
-  return ['-c', 'core.fsmonitor=false', '--no-pager', sc, ...rest];
+  // core.fsmonitor in a repo's config is a command git runs on status/diff; switch it off for this call (with the rest
+  // of GIT_SAFE_CONFIG: no hooks, no external diff, no pager).
+  return [...GIT_SAFE_CONFIG, '--no-pager', sc, ...rest];
+}
+
+// red-team r4 V-6 (2026-12-07): a repository's own .git/config can name programs git runs as the user: core.fsmonitor
+// on status/diff, diff.external on diff, hooks on commit/merge/checkout, a pager, an editor. Every git call in server/
+// puts these command-line overrides first (they beat the repo's config). Filter drivers (filter.<name>.clean/smudge/
+// process) cannot be switched off by name, so read-only calls on a repo we did not create also run gitRepoCommandKeys()
+// and refuse when the repo's own config names one.
+export const GIT_NULL_HOOKS = process.platform === 'win32' ? 'NUL' : '/dev/null';
+export const GIT_SAFE_CONFIG = Object.freeze(['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${GIT_NULL_HOOKS}`,
+  '-c', 'diff.external=', '-c', 'core.pager=cat', '-c', 'protocol.ext.allow=never']);
+/** Environment for a git child: no prompts, and no GIT_* variable from our own environment that names a program. */
+export function gitEnv(extra = {}) {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', ...extra };
+  for (const k of ['GIT_EXTERNAL_DIFF', 'GIT_PAGER', 'GIT_EDITOR', 'GIT_SSH_COMMAND', 'GIT_ASKPASS', 'GIT_PROXY_COMMAND', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_DIR', 'GIT_WORK_TREE']) if (!(k in extra)) delete env[k];
+  return env;
+}
+// keys in a repo's own (local/worktree) config that make git run a program and that GIT_SAFE_CONFIG does not override
+const REPO_COMMAND_KEY = /^(filter\..+\.(clean|smudge|process)|diff\..+\.(command|textconv)|merge\..+\.driver|core\.(sshcommand|gitproxy|askpass|editor)|sequence\.editor|credential\..*helper|gpg\.(.+\.)?program|uploadpack\.packobjectshook|include\.path|includeif\..+\.path)$/i;
+/** Names (not values) of command-running keys in the repo's own config at `cwd`; [] when there are none. */
+export function gitRepoCommandKeys(cwd) {
+  const dir = argPath(cwd, 'repository path');
+  let out = '';
+  try { out = execFileSync('git', ['-C', dir, ...GIT_SAFE_CONFIG, 'config', '--list', '--show-scope', '--includes'], { encoding: 'utf8', timeout: 10_000, windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: gitEnv() }); }
+  catch (e) { out = String(e.stdout || ''); }
+  const keys = [];
+  for (const line of out.split('\n')) {
+    const m = /^(\w+)\t([^=\n]+)=?/.exec(line);
+    if (m && (m[1] === 'local' || m[1] === 'worktree') && REPO_COMMAND_KEY.test(m[2])) keys.push(m[2]);
+  }
+  return [...new Set(keys)];
+}
+/**
+ * The one way server code runs a read-only git command: gitReadOnlyArgv's allowlist, GIT_SAFE_CONFIG, a scrubbed env,
+ * and (untrusted: true, the default) a refusal when the repo's own config names a command-running driver.
+ */
+export async function runGitReadOnly(cwd, action, extra, { untrusted = true, timeout = 20_000, maxBuffer = 8 * 1024 * 1024 } = {}) {
+  const dir = argPath(cwd, 'repository path');
+  const argv = gitReadOnlyArgv(action, extra);
+  if (untrusted) {
+    const bad = gitRepoCommandKeys(dir);
+    if (bad.length) refuse(`refused: this repository's own git config names a program git would run (${bad.slice(0, 4).join(', ')})`);
+  }
+  return runFile('git', ['-C', dir, ...argv], { timeout, maxBuffer, env: gitEnv() });
 }
 
 // ── CI: exact commands only ──────────────────────────────────────────────────────────────────────────────────────

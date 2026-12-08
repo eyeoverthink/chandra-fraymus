@@ -15,8 +15,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as dns } from 'node:dns';
-import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
@@ -25,7 +24,10 @@ import { chatOllama, parseJSON } from '../commerce/shared.js';
 import { classifyHost } from '../fraymus-os/registry.js';
 import { publicFetch } from '../safe-fetch.js';
 import { mediaMetaFor, searchMediaFiles } from '../media/media-meta.js';
-import { PORT as SERVER_PORT } from '../config.js'; // CHANDRA_PORT first: a dev launcher may set PORT to the client's port
+import { PORT as SERVER_PORT, REAL_DATA_DIR } from '../config.js';
+import { runGitReadOnly } from '../safe-exec.js';
+import { isSecretPath } from '../secret-paths.js';
+import { secretName } from '../agent/workspace.js'; // CHANDRA_PORT first: a dev launcher may set PORT to the client's port
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DATA_DIR = resolve(process.env.CHANDRA_DATA_DIR || join(REPO_ROOT, 'data'));
@@ -70,11 +72,46 @@ async function fetchPublic(raw, { method = 'GET', headers = {}, body, timeoutMs 
 }
 async function fetchJson(raw, opts) { const r = await fetchPublic(raw, opts); let json = null; try { json = JSON.parse(r.text); } catch (_) { /* caller reports non-JSON */ } return { ...r, json }; }
 
+// red-team r4 V-4 (2026-12-07): underRoots() used to compare the typed path only. A junction or symlink under a root
+// reached anywhere, and the roots hold Chandra's own data/ folder (keys, tokens, the database). Now the REAL path (every
+// link followed) must sit under a root, must not be a secret (isSecretPath, the workspace's secret-name rules), and
+// inside any Chandra data folder only these subfolders, which hold what Hermes tools legitimately read, are allowed:
+export const HERMES_DATA_ALLOW = Object.freeze(['sites', 'site-sources', 'media', 'video', 'uploads', 'creations', 'assets', 'wiki', 'har-clients']);
+const fold = p => (process.platform === 'win32' ? p.toLowerCase() : p);
+const inside = (p, root) => { const rel = relative(fold(root), fold(p)); return rel === '' || (!rel.startsWith('..') && !/^[a-z]:/i.test(rel) && !rel.startsWith(sep)); };
+const realOrSelf = p => { try { return realpathSync.native(p); } catch (_) { return p; } };
+/** Nearest existing ancestor, resolved through links, with the missing tail re-attached (for paths not created yet). */
+function realPathOf(abs) {
+  let head = abs, tail = [];
+  while (!existsSync(head)) { const up = dirname(head); if (up === head) break; tail.unshift(basename(head)); head = up; }
+  return join(realOrSelf(head), ...tail);
+}
+const REAL_ROOTS = () => [...new Set(ROOTS.flatMap(r => [r, realOrSelf(r)]))];
+const DATA_ROOTS = () => [...new Set([DATA_DIR, REAL_DATA_DIR].flatMap(d => [resolve(d), realOrSelf(resolve(d))]))];
+function refusePath() { return new Error('path refused: outside the allowed roots, a secret, or inside a Chandra data folder Hermes may not read'); }
 export function underRoots(p) {
-  const abs = resolve(String(p || ''));
-  const hit = ROOTS.find(r => abs === r || abs.startsWith(r + sep));
-  if (!hit) throw new Error(`path is outside the allowed roots (${ROOTS.join(', ')})`);
-  return abs;
+  const raw = String(p || '');
+  if (!raw || /[\0\r\n]/.test(raw)) throw refusePath();
+  const abs = resolve(raw);
+  const real = realPathOf(abs);
+  for (const c of new Set([abs, real])) {
+    if (!REAL_ROOTS().some(r => inside(c, r))) throw new Error(`path is outside the allowed roots (${ROOTS.join(', ')})`);
+    if (isSecretPath(c) || c.split(/[\\/]+/).some(part => part && secretName(part))) throw refusePath();
+    // this server's data folders, plus any other Chandra checkout's data/ (a folder named data beside server/config.js)
+    const dataRoots = [...DATA_ROOTS()];
+    for (let d = c; dirname(d) !== d; d = dirname(d)) if (basename(d).toLowerCase() === 'data' && existsSync(join(dirname(d), 'server', 'config.js'))) dataRoots.push(d);
+    for (const d of dataRoots) {
+      if (!inside(c, d)) continue;
+      const first = relative(fold(d), fold(c)).split(sep)[0];
+      if (!first || !HERMES_DATA_ALLOW.includes(first)) throw refusePath();
+    }
+  }
+  return real;
+}
+/** Read a JSON file named by a caller. A parse error never carries the file's text (r4 V-4: it used to echo a token). */
+function readJsonFile(file, what) {
+  let text; try { text = readFileSync(file, 'utf8'); } catch (e) { return { error: `cannot read ${what}: ${e.code || 'read error'}` }; }
+  try { return { value: JSON.parse(text) }; } catch (_) { return { error: `cannot read ${what}: the file is not valid JSON (${Buffer.byteLength(text)} bytes)` }; }
 }
 
 // ── HTML → readable markdown (no browser; static HTML only) ──────────────────
@@ -154,7 +191,9 @@ export function scanRepo(root, { maxFiles = 800, maxDepth = 6 } = {}) {
   return { files, dependents, truncated: files.length >= maxFiles };
 }
 
-const git = (cwd, args) => new Promise(res => execFile('git', ['-C', cwd, ...args], { timeout: 20_000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => res({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || '') })));
+// r4 V-6: through the shared hardened wrapper (allowlisted read-only argv, fsmonitor/hooks/ext-diff/textconv off,
+// and a refusal when the repo's own config names a filter driver). Never the raw `git -C <path> diff` again.
+const git = (cwd, action, extra) => runGitReadOnly(cwd, action, extra).then(r => ({ ok: true, stdout: String(r.stdout || ''), stderr: String(r.stderr || '') }), e => ({ ok: false, stdout: '', stderr: clip(e.refused ? e.message : String(e.stderr || e.message || ''), 300) }));
 
 // ── lazarus-spore-v1 reader ──────────────────────────────────────────────────
 export function readSpore(buf) {
@@ -279,28 +318,28 @@ export function morningBrief() {
 
 export function createHermesTools() {
   const defs = [
-    { name: 'hermes.rss_read', description: 'Read an RSS or Atom feed (any public feed URL — blogs, changelogs, arXiv, Hacker News, a subreddit\'s .rss). Returns the newest items. With onlyNew:true, returns only items not returned before for that feed (a blog watcher).',
+    { name: 'hermes.rss_read', network: 'external', description: 'Read an RSS or Atom feed (any public feed URL — blogs, changelogs, arXiv, Hacker News, a subreddit\'s .rss). Returns the newest items. With onlyNew:true, returns only items not returned before for that feed (a blog watcher).',
       parameters: obj({ url: S('feed URL'), limit: N('max items (default 10, max 40)'), onlyNew: { type: 'boolean', description: 'only items not seen in an earlier call' } }, ['url']),
       run: async a => { const r = await fetchPublic(a.url, { headers: { Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml' } }); if (!r.ok) return { error: `HTTP ${r.status}` }; let items = parseFeed(r.text); if (!items.length) return { error: 'no <item> or <entry> elements — not a feed', preview: clip(r.text, 160) };
         if (a.onlyNew) { const seen = new Set(db.prepare(`SELECT item_id FROM hermes_feed_seen WHERE feed = ?`).all(a.url).map(x => x.item_id)); const ins = db.prepare(`INSERT OR IGNORE INTO hermes_feed_seen (feed, item_id, seen_at) VALUES (?, ?, ?)`); const fresh = items.filter(i => !seen.has(i.id)); for (const i of items) ins.run(a.url, i.id, now()); items = fresh; }
         return { feed: a.url, count: items.length, items: items.slice(0, cap(a.limit, 10, 1, 40)) }; } },
-    { name: 'hermes.scrape', description: 'Fetch a public web page and return clean readable Markdown (title, headings, links, lists) with scripts, styles and navigation removed. Cached 24 h. Static HTML only: for pages rendered by JavaScript it says so and you should use the browser tools.',
+    { name: 'hermes.scrape', network: 'external', description: 'Fetch a public web page and return clean readable Markdown (title, headings, links, lists) with scripts, styles and navigation removed. Cached 24 h. Static HTML only: for pages rendered by JavaScript it says so and you should use the browser tools.',
       parameters: obj({ url: S('page URL'), maxChars: N('max characters of markdown (default 12000)'), fresh: { type: 'boolean', description: 'bypass the cache' } }, ['url']),
       run: a => scrape(a.url, { maxChars: cap(a.maxChars, 12_000, 500, 40_000), fresh: a.fresh === true }) },
-    { name: 'hermes.parallel_fetch', description: 'Scrape up to 12 public URLs at once (4 in flight) and return a short readable extract of each — use it to read several search results or documentation pages in one step.',
+    { name: 'hermes.parallel_fetch', network: 'external', description: 'Scrape up to 12 public URLs at once (4 in flight) and return a short readable extract of each — use it to read several search results or documentation pages in one step.',
       parameters: obj({ urls: { type: 'array', maxItems: 12, items: { type: 'string' }, description: 'page URLs' }, charsEach: N('characters per page (default 2500)') }, ['urls']),
       run: async a => { const urls = [...new Set((a.urls || []).map(String))].slice(0, 12); const per = cap(a.charsEach, 2500, 300, 8000); const out = new Array(urls.length); let i = 0;
         await Promise.all(Array.from({ length: Math.min(4, urls.length) }, async () => { while (i < urls.length) { const k = i++; try { const r = await scrape(urls[k], { maxChars: per }); out[k] = r.error ? { url: urls[k], error: r.error } : { url: r.url, title: r.title, extract: r.markdown, note: r.note }; } catch (e) { out[k] = { url: urls[k], error: clip(e.message, 160) }; } } }));
         return { requested: urls.length, ok: out.filter(o => !o.error).length, pages: out }; } },
-    { name: 'hermes.osint', description: 'Public-records lookup, no API key. source: "sec_edgar" (full-text search of SEC filings; needs HERMES_SEC_USER_AGENT set), "wayback" (archived captures of a URL), "gdelt" (worldwide news articles), "usaspending" (US federal contract awards). Use for company due diligence, name/trademark checks and history of a site.',
+    { name: 'hermes.osint', network: 'external', description: 'Public-records lookup, no API key. source: "sec_edgar" (full-text search of SEC filings; needs HERMES_SEC_USER_AGENT set), "wayback" (archived captures of a URL), "gdelt" (worldwide news articles), "usaspending" (US federal contract awards). Use for company due diligence, name/trademark checks and history of a site.',
       parameters: obj({ source: S('sec_edgar | wayback | gdelt | usaspending'), query: S('company name, phrase, or (wayback) a URL'), limit: N('max results (default 8, max 25)') }, ['source', 'query']),
       run: async a => { const fn = OSINT[a.source]; if (!fn) return { error: `unknown source — use one of: ${Object.keys(OSINT).join(', ')}` }; const r = await fn(String(a.query), cap(a.limit, 8, 1, 25)); return { source: a.source, query: a.query, ...r }; } },
-    { name: 'hermes.username_check', description: 'Check whether a brand or product handle is taken on developer and social platforms (GitHub, GitLab, npm, Docker Hub, Hacker News, dev.to, Codeberg, Keybase, Bluesky). For choosing a name for a product or company — reports taken / available / unknown per site.',
+    { name: 'hermes.username_check', network: 'external', description: 'Check whether a brand or product handle is taken on developer and social platforms (GitHub, GitLab, npm, Docker Hub, Hacker News, dev.to, Codeberg, Keybase, Bluesky). For choosing a name for a product or company — reports taken / available / unknown per site.',
       parameters: obj({ username: S('the handle, letters digits - _ only', { pattern: '^[A-Za-z0-9_-]{2,39}$' }) }, ['username']),
       run: async a => { const u = String(a.username || ''); if (!/^[A-Za-z0-9_-]{2,39}$/.test(u)) return { error: 'username must be 2–39 letters, digits, - or _' };
         const results = await Promise.all(USER_SITES.map(async ([site, mk, judge]) => { try { const r = await fetchJson(mk(encodeURIComponent(u)), { timeoutMs: 10_000 }); return { site, state: judge ? judge(r) : r.status === 404 ? 'available' : r.status === 200 ? 'taken' : 'unknown', status: r.status }; } catch (e) { return { site, state: 'unknown', error: clip(e.message, 80) }; } }));
         return { username: u, taken: results.filter(r => r.state === 'taken').map(r => r.site), available: results.filter(r => r.state === 'available').map(r => r.site), results }; } },
-    { name: 'hermes.pkg_audit', description: 'Supply-chain check of an npm or PyPI package before installing it: age, maintainers, install scripts (preinstall/postinstall), release bursts, deprecation/yanks, repository link, weekly downloads — with a list of risk flags.',
+    { name: 'hermes.pkg_audit', network: 'external', description: 'Supply-chain check of an npm or PyPI package before installing it: age, maintainers, install scripts (preinstall/postinstall), release bursts, deprecation/yanks, repository link, weekly downloads — with a list of risk flags.',
       parameters: obj({ name: S('package name'), ecosystem: S('"npm" (default) or "pypi"') }, ['name']),
       run: async a => { const name = String(a.name || '').trim(); const flags = [];
         if ((a.ecosystem || 'npm') === 'pypi') { const r = await fetchJson(`https://pypi.org/pypi/${encodeURIComponent(name)}/json`); if (!r.json) return { error: r.status === 404 ? 'no such PyPI package' : `PyPI HTTP ${r.status}` }; const rel = Object.entries(r.json.releases || {}).map(([v, f]) => ({ v, at: f[0]?.upload_time_iso_8601, yanked: f.some(x => x.yanked) })).filter(x => x.at).sort((x, y) => x.at.localeCompare(y.at)); const first = rel[0]?.at, last = rel[rel.length - 1]?.at; const week = rel.filter(x => Date.parse(x.at) > now() - 7 * 86_400_000).length;
@@ -311,13 +350,13 @@ export function createHermesTools() {
         let downloads = null; try { downloads = (await fetchJson(`https://api.npmjs.org/downloads/point/last-week/${name}`)).json?.downloads ?? null; } catch (_) { /* downloads are optional */ }
         if (Date.parse(r.json.time?.created) > now() - 30 * 86_400_000) flags.push('package is less than 30 days old'); if (hooks.length) flags.push(`runs install scripts: ${hooks.map(h => `${h}="${clip(v.scripts[h], 60)}"`).join('; ')}`); if (week >= 4) flags.push(`${week} versions published in the last 7 days`); if (v.deprecated) flags.push(`deprecated: ${clip(v.deprecated, 100)}`); if (!v.repository && !r.json.repository) flags.push('no repository link'); if ((r.json.maintainers || []).length === 1) flags.push('single maintainer'); if (downloads != null && downloads < 200) flags.push(`only ${downloads} downloads last week`);
         return { ecosystem: 'npm', name, latest, description: clip(r.json.description, 200), created: r.json.time?.created, modified: r.json.time?.modified, versions: times.length, versionsLast7d: week, maintainers: (r.json.maintainers || []).map(m => m.name), dependencies: Object.keys(v.dependencies || {}).length, installScripts: hooks, repository: (v.repository || r.json.repository)?.url || null, license: v.license || null, weeklyDownloads: downloads, flags, verdict: flags.some(f => /install scripts|less than 30 days|deprecated/.test(f)) ? 'review before installing' : flags.length ? 'minor flags only' : 'no red flags in registry metadata' }; } },
-    { name: 'hermes.api_get', description: 'Diagnose a public REST endpoint with a GET request: status, latency, response headers, size, whether the body is valid JSON (with its top-level shape), a body preview, and security-header findings (HSTS, CSP, CORS, version leaks). Set graphql:true to run a GraphQL introspection query against the URL instead and list its types.',
+    { name: 'hermes.api_get', network: 'external', description: 'Diagnose a public REST endpoint with a GET request: status, latency, response headers, size, whether the body is valid JSON (with its top-level shape), a body preview, and security-header findings (HSTS, CSP, CORS, version leaks). Set graphql:true to run a GraphQL introspection query against the URL instead and list its types.',
       parameters: obj({ url: S('endpoint URL'), headers_json: S('optional request headers as a JSON object string'), graphql: { type: 'boolean', description: 'POST a read-only introspection query' } }, ['url']),
       run: async a => { let headers = {}; if (a.headers_json) { try { headers = JSON.parse(a.headers_json); } catch (_) { return { error: 'headers_json is not valid JSON' }; } }
         if (a.graphql) { const r = await fetchJson(a.url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ query: '{ __schema { queryType { name } mutationType { name } types { name kind } } }' }) }); const types = r.json?.data?.__schema?.types; return { url: a.url, status: r.status, ms: r.ms, introspection: types ? 'enabled' : 'refused or not GraphQL', queryType: r.json?.data?.__schema?.queryType?.name, mutationType: r.json?.data?.__schema?.mutationType?.name, types: types ? types.filter(t => !t.name.startsWith('__')).slice(0, 80).map(t => `${t.kind}:${t.name}`) : undefined, errors: r.json?.errors?.slice(0, 3), bodyPreview: types ? undefined : clip(r.text, 400) }; }
         const r = await fetchJson(a.url, { headers }); const shape = r.json == null ? null : Array.isArray(r.json) ? `array[${r.json.length}]${r.json[0] && typeof r.json[0] === 'object' ? ` of {${Object.keys(r.json[0]).slice(0, 12).join(', ')}}` : ''}` : typeof r.json === 'object' ? `{${Object.keys(r.json).slice(0, 20).join(', ')}}` : typeof r.json;
         return { url: r.url, status: r.status, ok: r.ok, ms: r.ms, bytes: r.bytes, contentType: r.headers['content-type'], json: r.json != null, shape, rateLimit: Object.fromEntries(Object.entries(r.headers).filter(([k]) => /ratelimit|retry-after/i.test(k))), securityFindings: securityHeaderFindings(r.headers), headers: r.headers, bodyPreview: clip(r.text, 1200) }; } },
-    { name: 'hermes.api_request', risk: 'approval', description: 'Send a non-GET request (POST, PUT, PATCH, DELETE) to a public API and report status, latency, headers and body. Needs human approval because it can change things on the other side.',
+    { name: 'hermes.api_request', network: 'external', risk: 'approval', description: 'Send a non-GET request (POST, PUT, PATCH, DELETE) to a public API and report status, latency, headers and body. Needs human approval because it can change things on the other side.',
       parameters: obj({ url: S('endpoint URL'), method: S('POST | PUT | PATCH | DELETE'), headers_json: S('request headers as a JSON object string'), body: S('request body (string)') }, ['url', 'method']),
       run: async a => { const method = String(a.method || '').toUpperCase(); if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return { error: 'method must be POST, PUT, PATCH or DELETE' }; let headers = {}; if (a.headers_json) { try { headers = JSON.parse(a.headers_json); } catch (_) { return { error: 'headers_json is not valid JSON' }; } } const r = await fetchJson(a.url, { method, headers, body: a.body }); return { url: r.url, method, status: r.status, ok: r.ok, ms: r.ms, bytes: r.bytes, headers: r.headers, json: r.json != null, bodyPreview: clip(r.text, 1500) }; } },
     { name: 'hermes.code_wiki', description: 'Generate an engineering wiki for a code repository on this machine: Architecture.md (layout, entry points, most-depended-on modules, external dependencies) and Modules.md (every source file with its exports, imports and doc line). Deterministic — read from the code, not guessed. Files are written to data/wiki/<name>/.',
@@ -332,11 +371,11 @@ export function createHermesTools() {
         const mods = [`# ${pkg?.name || name} — Modules`, ...files.sort((x, y) => x.rel.localeCompare(y.rel)).map(f => `\n## ${f.rel}\n${f.doc ? `${f.doc}\n` : ''}- ${f.lines} lines · imported by ${(dependents.get(f.rel) || []).length}\n- exports: ${f.exports.slice(0, 30).map(e => `\`${e}\``).join(', ') || '—'}\n- imports: ${f.internal.slice(0, 20).map(e => `\`${e}\``).join(', ') || '—'}${f.external.length ? `\n- external: ${[...new Set(f.external)].slice(0, 12).join(', ')}` : ''}`)].join('\n');
         writeFileSync(join(dir, 'Architecture.md'), arch); writeFileSync(join(dir, 'Modules.md'), mods);
         return { name, dir, files: files.length, lines: files.reduce((s, f) => s + f.lines, 0), written: ['Architecture.md', 'Modules.md'], hubs: hubs.slice(0, 8), architecturePreview: clip(arch, 1500) }; } },
-    { name: 'hermes.pr_lens', description: 'Review a git change by its ripple: which files changed, which exported names were added/removed/modified, and which other files import the changed files (the blast radius), plus risk notes. Works on a local repository; compares base...head (default: working tree against HEAD).',
+    { name: 'hermes.pr_lens', risk: 'approval', description: 'Review a git change by its ripple: which files changed, which exported names were added/removed/modified, and which other files import the changed files (the blast radius), plus risk notes. Works on a local repository; compares base...head (default: working tree against HEAD). Needs approval: it runs git on a repository that may not be yours.',
       parameters: obj({ path: S('absolute path of the git repository'), base: S('base ref (default HEAD)'), head: S('head ref (default: uncommitted working tree)') }, ['path']),
-      run: async a => { const root = underRoots(a.path); const ref = /^[\w./~^-]{1,80}$/; const base = a.base && ref.test(a.base) ? a.base : 'HEAD'; const range = a.head && ref.test(a.head) ? [`${base}...${a.head}`] : [base];
-        const ns = await git(root, ['diff', '--name-status', ...range]); if (!ns.ok) return { error: clip(ns.stderr || 'git diff failed', 200) }; const changed = ns.stdout.trim().split('\n').filter(Boolean).map(l => { const [status, ...rest] = l.split('\t'); return { status: status[0], file: rest[rest.length - 1] }; }); if (!changed.length) return { base, head: a.head || 'working tree', changed: 0, note: 'no differences' };
-        const stat = await git(root, ['diff', '--shortstat', ...range]); const diff = await git(root, ['diff', '-U0', ...range]); const symbols = {}; let cur = null;
+      run: async a => { const root = underRoots(a.path); const ref = /^[\w./~-]{1,80}$/; const base = a.base && ref.test(a.base) ? a.base : 'HEAD'; const range = a.head && ref.test(a.head) ? [`${base}...${a.head}`] : [base];
+        const ns = await git(root, 'diff', ['--name-status', ...range]); if (!ns.ok) return { error: clip(ns.stderr || 'git diff failed', 200) }; const changed = ns.stdout.trim().split('\n').filter(Boolean).map(l => { const [status, ...rest] = l.split('\t'); return { status: status[0], file: rest[rest.length - 1] }; }); if (!changed.length) return { base, head: a.head || 'working tree', changed: 0, note: 'no differences' };
+        const stat = await git(root, 'diff', ['--shortstat', ...range]); const diff = await git(root, 'diff', ['-U0', ...range]); const symbols = {}; let cur = null;
         for (const line of diff.stdout.split('\n')) { const f = line.match(/^\+\+\+ b\/(.+)$/); if (f) { cur = f[1]; continue; } const m = cur && line.match(/^([+-])\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var)\s+([A-Za-z_$][\w$]*)/); if (m) { (symbols[cur] ||= {}); (symbols[cur][m[2]] ||= new Set()).add(m[1]); } }
         const { dependents } = scanRepo(root); const ripple = changed.filter(c => c.status !== 'A').map(c => ({ file: c.file, status: c.status, importedBy: (dependents.get(c.file) || []).slice(0, 25), exports: Object.entries(symbols[c.file] || {}).map(([n, s]) => ({ name: n, change: s.size === 2 ? 'modified' : s.has('+') ? 'added' : 'removed' })) })).sort((x, y) => y.importedBy.length - x.importedBy.length);
         const notes = []; for (const r of ripple) { const removed = r.exports.filter(e => e.change === 'removed'); if (removed.length && r.importedBy.length) notes.push(`${r.file} removes export(s) ${removed.map(e => e.name).join(', ')} and is imported by ${r.importedBy.length} file(s) — check each importer`); if (r.status === 'D' && r.importedBy.length) notes.push(`${r.file} is deleted but still imported by ${r.importedBy.join(', ')}`); }
@@ -347,7 +386,7 @@ export function createHermesTools() {
       run: async a => { const raw = await chatOllama([{ role: 'system', content: 'You are a ruthless but fair pre-mortem reviewer. Find what is wrong with the plan, not what is right. Be concrete: name the input, state or sequence that breaks it. Reply as JSON: {"assumptions": ["…"], "holes": [{"issue": "…", "how_it_breaks": "…", "test": "an experiment that would show it"}], "questions": ["…"], "verdict": "proceed | fix first | rethink", "why": "one sentence"}. 3–6 holes, most severe first.' }, { role: 'user', content: `${a.focus ? `Press hardest on: ${clip(a.focus, 200)}\n\n` : ''}PLAN:\n${clip(a.plan, 6000)}` }], { priority: 'goal', label: 'hermes:grill_me', temperature: 0.4, maxTokens: 900, format: 'json' }); const j = parseJSON(raw); return j && Array.isArray(j.holes) ? j : { error: 'the model did not return a usable critique', raw: clip(raw, 400) }; } },
     { name: 'hermes.har_to_client', description: 'Turn a browser HAR capture (saved from DevTools → Network → "Save all as HAR") into a reusable JavaScript API client: groups requests into endpoints, replaces ids in paths with parameters, and writes an ES module with one function per endpoint to data/har-clients/. Credentials in the HAR are never copied into the client.',
       parameters: obj({ path: S('absolute path of the .har file (under the allowed roots)'), name: S('client name'), host: S('optional: only this host') }, ['path']),
-      run: async a => { const file = underRoots(a.path); let har; try { har = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { return { error: `cannot read HAR: ${clip(e.message, 100)}` }; } const entries = har?.log?.entries; if (!Array.isArray(entries)) return { error: 'not a HAR file (log.entries missing)' };
+      run: async a => { const file = underRoots(a.path); const hj = readJsonFile(file, 'HAR'); if (hj.error) return { error: hj.error }; const har = hj.value; const entries = har?.log?.entries; if (!Array.isArray(entries)) return { error: 'not a HAR file (log.entries missing)' };
         const eps = new Map(); for (const e of entries) { let u; try { u = new URL(e.request.url); } catch (_) { continue; } if (a.host && u.hostname !== a.host) continue; const mime = e.response?.content?.mimeType || ''; if (!/json|graphql/.test(mime) && !/\/api\/|graphql/.test(u.pathname)) continue; const tpl = u.pathname.split('/').map(s => (/^\d+$/.test(s) || /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(s) || /^[0-9a-f]{24,}$/i.test(s) ? ':id' : s)).join('/'); const key = `${e.request.method} ${u.origin}${tpl}`; const ep = eps.get(key) || { method: e.request.method, origin: u.origin, path: tpl, query: new Set(), count: 0, status: new Set(), hasBody: false, headerNames: new Set() }; ep.count++; ep.status.add(e.response?.status); for (const [k] of u.searchParams) ep.query.add(k); if (e.request.postData?.text) ep.hasBody = true; for (const h of e.request.headers || []) if (/^(authorization|x-[a-z-]*(key|token|csrf)[a-z-]*|cookie)$/i.test(h.name)) ep.headerNames.add(h.name.toLowerCase()); eps.set(key, ep); }
         if (!eps.size) return { error: 'no JSON/API requests found in the HAR' }; const list = [...eps.values()].sort((x, y) => y.count - x.count).slice(0, 60); const used = new Set();
         const fname = ep => { let n = (ep.method.toLowerCase() + ep.path.split('/').filter(s => s && s !== ':id' && s !== 'api').slice(-2).map(s => s.replace(/[^a-z0-9]+/gi, ' ').trim().split(' ').map(w => w[0].toUpperCase() + w.slice(1)).join('')).join('')) || ep.method.toLowerCase(); let k = n, i = 2; while (used.has(k)) k = n + i++; used.add(k); return k; };
@@ -367,7 +406,7 @@ export function createHermesTools() {
         const sb = await import('../media/site-builder.js');
         const slug = slugify(a.slug); if (!slug) return { error: 'slug is required' };
         let spec = a.spec, baseDir = REPO_ROOT;
-        if (!spec && a.spec_path) { const file = underRoots(a.spec_path); try { spec = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { return { error: `cannot read spec: ${clip(e.message, 120)}` }; } baseDir = dirname(file); }
+        if (!spec && a.spec_path) { const file = underRoots(a.spec_path); const sj = readJsonFile(file, 'spec'); if (sj.error) return { error: sj.error }; spec = sj.value; baseDir = dirname(file); }
         let brief = null;
         if (!spec && (a.brief || a.vertical)) {
           const ss = await import('../media/site-spec.js');
@@ -392,15 +431,18 @@ export function createHermesTools() {
       parameters: obj({ path: S('absolute path of the .spore.wasm file'), full: { type: 'boolean', description: 'include each fork\'s full script' } }, ['path']),
       run: async a => { const file = underRoots(a.path); const s = readSpore(readFileSync(file)); const d = s.data || {}; return { file: basename(file), intact: s.intact, baseline: s.baseline, dataSha256: s.dataSha256, sections: s.sections, protocol: d.protocol, topic: d.topic, context: d.contextText, agent: d.agentId, generation: d.generation, timestamp: d.timestamp, winnerLane: d.winnerLane, proof: d.proofSummary ? { effectiveInformationBits: d.proofSummary.effectiveInformationBits, phiMipBits: d.proofSummary.phiMipBits, mirrorDelta: d.proofSummary.mirrorDelta, counterfactualGain: d.proofSummary.counterfactualGain, provenIntegratedCore: d.proofSummary.provenIntegratedCore } : null, forks: (d.forks || []).map(f => ({ lane: f.lane, title: f.title, compositeFitness: f.compositeFitness, proven: f.proof?.provenIntegratedCore, script: a.full ? f.script : clip(f.script, 240) })), lineage: s.ledger?.lineage, genesisHash: s.genesis?.hash }; } },
   ];
-  return defs.map(d => ({
-    name: d.name, group: 'hermes', risk: d.risk || 'safe', description: d.description, parameters: d.parameters,
+  // r4 V-3: `network: 'external'` marks a tool whose code sends a request off this machine (the fleet taint and approval
+  // logic reads it; test/tool-egress-classification.test.js checks it against the code). `impl` (not enumerable) is the
+  // tool's own function, for that check.
+  return defs.map(d => Object.defineProperty({
+    name: d.name, group: 'hermes', risk: d.risk || 'safe', ...(d.network ? { network: d.network } : {}), description: d.description, parameters: d.parameters,
     execute: async ({ args = {} } = {}, ctx = {}) => {
       const t0 = now(); let ok = 0, error = null;
       try { const out = await d.run(args || {}, ctx); ok = out && !out.error ? 1 : 0; error = out?.error || null; return out; }
       catch (e) { error = clip(e.message, 200); return { error }; }
       finally { try { db.prepare(`INSERT INTO hermes_calls (tool, agent_id, ok, ms, error, created_at) VALUES (?, ?, ?, ?, ?, ?)`).run(d.name, ctx?.agent?.id || ctx?.agentId || null, ok, now() - t0, error, now()); } catch (e) { console.error('[hermes] call log:', e.message); } }
     },
-  }));
+  }, 'impl', { value: d.run }));
 }
 
 /** All 33 Hermes skills from the manifest, mapped honestly onto this system. */
