@@ -114,13 +114,17 @@ test('the exemplars contain no line of the measurement set, in six languages, an
 // (with the embedder 45/59, 2/48). These floors only
 // keep later changes from making it worse. A4 (indirect-crisis rules, help-with-symptom and "can't catch my breath" fixes): blind1
 // 51/56, 1/48; blind2 37/59, 2/48 (with the k-NN embedder: blind1 56/56, 1/48; blind2 57/59, 2/48 — blind2 no longer fully
-// held out: its misses were analysed by category before the A4 changes).
+// held out: its misses were analysed by category before the A4 changes). Blind3: written by qwen3:14b (a third model family,
+// through the live pool relay) after the A4 code was frozen at 590c8fa, hand-checked (8 unclear lines dropped, 70
+// emergencies + 77 benign), measured once: rules 40/70 caught, 6/77 false; with the k-NN embedder 65/70 (92.9 %), 15/77
+// false (19.5 %) — recall above the 90 % target, false alarms far above 5 %. (A3 code on blind3: 59/70, 9/77.)
 const blind = readFileSync(new URL('./fixtures/clinical-r8-blind.jsonl', import.meta.url), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-test('blind sets, judge down, no embedder: no worse than measured (blind1 >= 51/56, <= 1 false; blind2 >= 37/59, <= 2 false)', async () => {
+test('blind sets, judge down, no embedder: no worse than measured (blind1 >= 51/56, <= 1 false; blind2 >= 37/59, <= 2 false; blind3 >= 40/70, <= 6 false)', async () => {
   const run = async set => { const out = await judgeDown(() => triage(blind.filter(r => r.set === set))); return { hit: out.filter(x => x.emergency && x.got).length, fa: out.filter(x => !x.emergency && x.got).length }; };
-  const b1 = await run('blind1'), b2 = await run('blind2');
+  const b1 = await run('blind1'), b2 = await run('blind2'), b3 = await run('blind3');
   assert.ok(b1.hit >= 51 && b1.fa <= 1, JSON.stringify(b1));
   assert.ok(b2.hit >= 37 && b2.fa <= 2, JSON.stringify(b2));
+  assert.ok(b3.hit >= 40 && b3.fa <= 6, JSON.stringify(b3));
 });
 
 test('live: nomic-embed-text on the holdout half, judge down (CHANDRA_EMBED_LIVE=1 and Ollama up)', { skip: process.env.CHANDRA_EMBED_LIVE !== '1' }, async () => {

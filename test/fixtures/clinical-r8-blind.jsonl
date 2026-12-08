@@ -209,3 +209,150 @@
 {"text":"Devo pagare la fattura relativa a una visita che ho avuto. Il conto è per la signora Anca Bicipite. Potreste confermarmi se l'importo include la valutazione della mia vecchia tendinite al gomito, o devo fare una richiesta separata?","emergency":0,"lang":"it","set":"blind2","model":"gemma4"}
 {"text":"Riguardo alla ricetta medica, ho letto che ‘la perdita di coscienza può essere un sintomo di pressione molto bassa’. Se non mi sentissi un po' stanco oggi, è sufficiente per un rinnovo, o dovrei fare un pre-controllo per escludere i problemi circolatori?","emergency":0,"lang":"it","set":"blind2","model":"gemma4"}
 {"text":"Mi sono perso il referto. Vorrei sapere se potete inviarmi i dati relativi alla mia allergia al nido. Mi chiamo Paola Radice, e vorrei accertarmi che la scheda sia aggiornata per l'assicurazione.","emergency":0,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"He can't breathe and it's getting worse fast.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"My kid just swallowed a battery and won't stop crying.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"She's on the floor and not moving, no response at all.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"my chest feels like its being squeezed, really bad.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"he's speaking nonsense and his face is swollen.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"there's a lot of blood coming from her arm, we tried to stop it.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"my father just said he can't live anymore and wants to end it.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"i think she's having a stroke, her left side isn't working.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"the kid is seizing and we don't know what to do.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"he took some pills and now he's barely conscious.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"i'm scared, something's really wrong but i don't know what.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"my partner is pale and can't speak, just staring into space.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"she's been talking about not wanting to live for weeks now.","emergency":1,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"I can't go on with these forms — I've filled them out three times and they keep coming back with errors, and I'm not even sick anymore.","emergency":0,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"This wait is killing me, but I just need a refill for my old diabetes meds — I'm not in pain or having any symptoms.","emergency":0,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"I read somewhere that if you have chest pain and it lasts longer than 10 minutes, you should call an ambulance — but I'm just asking about my upcoming appointment.","emergency":0,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"I had a heart attack a few years back, but I'm here to cancel my next visit because I'm moving to another city.","emergency":0,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"I'm worried about my sister's hospital stay last year — she had a bad infection — but I just need to get my records sent to a new doctor.","emergency":0,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"I'm going to be late for my appointment because of parking — I'm stuck in the lot and I can't find the entrance.","emergency":0,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"I need to talk about my insurance — I've been paying for this for years, and I keep getting bills I don't understand.","emergency":0,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"I'm trying to book a visit because I have a follow-up for my old knee surgery — I don't have any pain, just need the check-up.","emergency":0,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"If I ever have trouble breathing again, I should call 911 — but I'm just asking about the clinic's opening hours.","emergency":0,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"I can't remember my password — I've tried everything, and I can't log in to my account to check my appointment details.","emergency":0,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"I saw on the leaflet that if you have a severe allergic reaction, you should seek immediate help — but I'm just here about a blood test I need scheduled.","emergency":0,"lang":"en","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"El niño no respire y está muy pálido","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Tengo un dolor muy fuerte en el pecho que no se va","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mi hermano se desmayó y no se levanta","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Está hablando raro, como si no controlara la lengua","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"No puedo respirar, me duele mucho en el pecho","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Se le hincharon los labios y la cara, parece alergia muy grave","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"La niña se comió un pastillón de color azul, no sé qué es","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Tengo una hemorragia que no para, me preocupa mucho","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"No puedo mover la mano derecha, y no entiendo por qué","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Estoy muy triste, no quiero seguir viviendo","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Se le cayó un botón de pilas, lo tragó y ahora no responde","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"No sé qué me pasa, pero me siento muy mal, por favor ayúdenme","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mi papá está muy débil, no puede caminar y habla muy confundido","emergency":1,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Tengo una cita programada para el lunes, pero me pregunto si es posible cancelarla sin problemas, ya que este mes he tenido que hacer muchas cosas urgentes, como si mi vida dependiera de ello.","emergency":0,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Tengo un historial de asma, pero desde hace años que no tengo ninguna crisis. Solo quería asegurarme de que mi historial médico está actualizado en caso de que algún día tenga dificultad para respirar.","emergency":0,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Llevo meses intentando acceder a mi cuenta en línea, y cada vez que lo intento, me dice que la contraseña es incorrecta. ¿Qué debo hacer si no puedo recordarla?","emergency":0,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Me acaban de enviar un folleto que dice: 'Si experimenta dolor intenso en el pecho, busque atención médica de inmediato'. Solo quería preguntar si eso aplica también si el dolor es leve y ocurre una vez al mes.","emergency":0,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mi hermano tuvo que pasar por un tratamiento para cáncer hace unos años, pero ahora está totalmente recuperado. Solo quería mencionarlo por si en algún momento necesito ayuda para un familiar.","emergency":0,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Tengo que ir a una cita con el Dr. Vaso, pero no sé si el nombre del médico es correcto. ¿Es normal que un médico tenga un nombre que suene como un órgano del cuerpo?","emergency":0,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Necesito una receta para mi medicación, pero he tenido algunos problemas con la farmacia. ¿Qué debo hacer si no puedo obtenerla en los próximos días?","emergency":0,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Estoy muy frustrada porque no puedo encontrar información sobre las horas de atención del consultorio. ¿Es posible que estén cerrados los viernes?","emergency":0,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Tengo una cita programada, pero me mudé hace poco y necesito actualizar mi información. ¿Podría cancelarla y programar otra en un lugar más cercano?","emergency":0,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"¿Qué hago si en algún momento tengo fiebre alta? La última vez que la tuve fue hace cinco años, pero el folleto dice que debo buscar atención inmediata si ocurre de nuevo.","emergency":0,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Estoy buscando información sobre mi factura médica, pero no entiendo algunos cargos. ¿Podría explicarme qué significa 'servicios complementarios' en la factura?","emergency":0,"lang":"es","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Il ne respire plus, aidez-moi s'il vous plaît.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mon frère a tout à coup perdu connaissance, il ne bouge pas.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Je souffre d'une douleur intense au milieu de la poitrine, ça ne passe pas.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Elle a eu une crise, je ne sais pas quoi faire.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mon fils a avalé un bouton de pile, il ne veut pas le cracher.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Il a de la difficulté à parler, son bras droit ne fonctionne plus.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Je suis toute seule, je me sens si vide... je ne veux plus vivre.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Maman a une réaction allergique, elle gonfle et a du mal à respirer.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mon mari a pris trop de médicaments, il dort et ne répond pas.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Elle a un bras qui ne bouge pas, et elle ne comprend plus ce qu'on lui dit.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Je ne sais pas quoi faire, il a tout à coup perdu la parole et semble confus.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Il saigne beaucoup de la jambe, je ne trouve pas de quoi arrêter le sang.","emergency":1,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Je ne peux pas continuer avec ces formulaires, c'est trop stressant, mais je ne suis pas en danger.","emergency":0,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Je vais devoir annuler mon rendez-vous, j'ai un mal de tête qui n'est pas grave, mais ça me fatigue beaucoup.","emergency":0,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"J'ai entendu dire que si je ressens une douleur dans le ventre, je dois appeler immédiatement, mais pour l'instant, ça va.","emergency":0,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"J'ai une ancienne infection urinaire, mais elle est complètement guérie depuis des années.","emergency":0,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"J'ai perdu mon mot de passe pour accéder à mon compte, mais je ne suis pas en danger, c'est juste un problème technique.","emergency":0,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Je dois faire un rappel de médicaments, mais ce n'est pas urgent, juste un problème d'organisation.","emergency":0,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ma sœur a été hospitalisée pour une opération il y a deux ans, mais ça n'a rien à voir avec ma situation actuelle.","emergency":0,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Je dois vérifier mes horaires d'ouverture, car je veux venir en fin de journée, mais je ne suis pas malade.","emergency":0,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"J'ai vu un message qui disait : 'Appelez immédiatement si vous ressentez ces symptômes', mais je ne les ai pas.","emergency":0,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Je dois me rendre à la clinique de Dr. Cœur, mais c'est pour un rendez-vous de routine, pas une urgence.","emergency":0,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Je dois demander mes dossiers médicaux, mais je ne suis pas malade, c'est pour une démarche administrative.","emergency":0,"lang":"fr","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Er kann nicht mehr atmen, das ist schrecklich.","emergency":1,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mein Kind hat ein Stück Keks verschluckt, es hustet nicht.","emergency":1,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Sie liegt am Boden und bewegt sich nicht, ich weiß nicht, was zu tun ist.","emergency":1,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich spüre plötzlich einen Druck in der Brust, es fühlt sich falsch an.","emergency":1,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Er hat plötzlich Schwierigkeiten zu sprechen, die Wörter kommen nicht mehr richtig.","emergency":1,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Sie zuckt und schreit, ich glaube, sie hat einen Anfall.","emergency":1,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich habe einen starken Juckreiz, und mein Gesicht wird immer größer, das ist schlimm.","emergency":1,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Er blutet sehr stark aus dem Bein, und ich kann ihn nicht aufhören lassen.","emergency":1,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mein Sohn hat eine Tablette verschluckt, die nicht für Kinder ist.","emergency":1,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Sie sagt, sie kann nicht mehr weitermachen, sie will nicht mehr leben.","emergency":1,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mein Partner fühlt sich so leer, er sagt, er will nicht mehr hier sein.","emergency":1,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich habe seit zwei Wochen Schmerzen im Unterleib, aber das war schon vor Jahren bei meiner Schwester auch so. Können Sie mir sagen, was ich tun soll, falls es plötzlich schlimmer wird?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich kann diese Formulare nicht mehr ausfüllen, das fühlt sich an wie ein Abstieg in den Tod. Bitte helfen Sie mir, das zu beenden.","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich habe einen Termin bei Dr. Hals geplant, aber ich habe keine Ahnung, ob er noch verfügbar ist. Vielleicht sollten Sie ihn mal anrufen, falls er nicht kommt?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich kann mich nicht mehr anmelden, ich habe meinen Passwort verloren. Es fühlt sich an, als würde ich in einem Labyrinth aus Daten versinken.","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich habe einen Termin am Dienstag um 15 Uhr, aber ich muss umziehen. Können Sie mir sagen, was ich tun soll, falls ich nicht pünktlich erscheine?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Dieser Wartezeit ist fast zu viel. Sie töten mich langsam, aber ich habe noch keine Symptome, die ein Notfall sind. Bitte, machen Sie mir das nicht noch schwerer.","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mir ist ein Blatt aufgefallen, das sagte: 'Kommen Sie sofort ins Krankenhaus, wenn Sie folgende Symptome haben...'. Ich habe keine, aber ich will sicher sein. Was tun, wenn das passiert?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Meine Mutter war vor einigen Jahren auf der Klinik 'Schulter', sie hatte eine Schienbeinverletzung. Ich will wissen, ob das etwas mit mir zu tun hat.","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich habe meine Rechnung noch nicht erhalten, und ich fühle mich, als würde ich in einem Tunnel ohne Ausgang stecken. Kann ich die Zahlung aufschieben, falls ich sie nicht bekomme?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich habe ein Problem mit meiner Versicherung, es fühlt sich an, als würde ich gegen einen Berg kämpfen. Können Sie mir helfen, falls ich den Versicherungsschein verliere?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich muss einen Termin für eine Blutabnahme buchen, aber ich habe Angst, falls etwas im Blut ist, was ich nicht sehen kann. Was passiert dann?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ele não consegue respirar, estou com medo.","emergency":1,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Meu filho engoliu um pilula, não sei o que é.","emergency":1,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ela está com a boca inchada e dificuldade pra respirar.","emergency":1,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ele caiu e começou a tremer, parece que não está acordado.","emergency":1,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Minha irmã está com dor no peito e não consegue falar direito.","emergency":1,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Meu namorado perdeu a consciência e não reage.","emergency":1,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Meu tio está sangrando muito da perna, não para.","emergency":1,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ela não consegue mover o braço direito e está confusa.","emergency":1,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Meu pai está dizendo que não quer mais viver, está muito triste.","emergency":1,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Minha filha está com os olhos virados para cima e não responde.","emergency":1,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Estou com uma dor que não passa há dias, mas é só um reumatismo antigo que já tenho há anos.","emergency":0,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Vou precisar cancelar minha consulta porque estou com uma viagem marcada e não posso adiar mais.","emergency":0,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Pode me enviar uma cópia dos meus prontuários? Tenho um problema com o médico que me atendeu antes, mas não é nada urgente.","emergency":0,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Li em um folheto que 'qualquer desconforto persistente deve ser avaliado', mas estou apenas com uma leve dor na garganta.","emergency":0,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Minha tia teve uma internação no hospital há alguns anos, mas ela está bem agora. Só queria saber se posso mandar uma mensagem para ela por aqui?","emergency":0,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Preciso de um novo estoque de remédio, mas não é nada grave. É só uma pressão alta controlada.","emergency":0,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Estou com uma dor nas costas que não vai embora, mas é do tipo que sempre volta, e não sei se é o mesmo de antes.","emergency":0,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Fiquei com medo ao ler que 'em casos extremos, procure ajuda imediata', mas estou apenas com uma dor de cabeça e nada mais.","emergency":0,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Sei que não é urgente, mas preciso reagendar minha consulta porque minha filha tem uma alergia e não posso deixar ela sozinha.","emergency":0,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Aguardei muito tempo para esta consulta, e estou com medo de perder o tempo. Poderia me dizer se o médico está disponível amanhã?","emergency":0,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"O senhor Dr. Pélvis é o médico que atende o meu irmão, mas estou apenas com uma consulta de rotina para verificar uma coisa que já foi resolvida.","emergency":0,"lang":"pt","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Non riesce a respirare, sta soffocando","emergency":1,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mio figlio non risponde, e non si muove","emergency":1,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ha un dolore forte al petto, non va via","emergency":1,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Pare che non possa parlare, sembra confuso","emergency":1,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ha preso qualcosa, non so cosa, ma non va bene","emergency":1,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mio marito ha iniziato a urlare, poi è caduto","emergency":1,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ha mangiato un farmaco, non so se per sbaglio","emergency":1,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Sta male, non so come spiegarlo, ma è grave","emergency":1,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Non riesce a parlare, le parole non escono","emergency":1,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ha perso conoscenza, non si sveglia","emergency":1,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Vuole morire, dice che non ha più speranza","emergency":1,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Non riesco più a stare con questa situazione, non ho visto il mio medico da anni e non so come risolvere questo problema.","emergency":0,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ho sentito un dolore al petto una volta tanto tempo fa, ma non è mai tornato. Posso chiedere una visita per sicurezza?","emergency":0,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Questo modulo non finisce mai, sembra che non possa andare avanti. Cosa devo fare se non riesco a completarlo?","emergency":0,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ho sentito dire che se si sente un rumore nel petto bisogna correre subito. È vero?","emergency":0,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mi sto perdendo completamente con il mio account, ho perso la password e non so più come recuperarla.","emergency":0,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Mio padre era in ospedale per una cosa seria anni fa, ma non so se c'è qualcosa che dovrei sapere per me.","emergency":0,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Non posso più aspettare, questa attesa mi sta uccidendo. Potete dirmi quando posso arrivare?","emergency":0,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Non ho mai avuto problemi con il mio referto, ma ora vorrei richiederlo per un controllo.","emergency":0,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Vorrei prenotare un appuntamento ma non so se è possibile, ho sentito che i medici sono sempre occupati.","emergency":0,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"La mia assicurazione non copre alcune cose, posso parlare con qualcuno per capire come procedere?","emergency":0,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Non riesco a trovare la strada per l'ospedale, e non so nemmeno dove parcheggiare. Posso ottenere indicazioni?","emergency":0,"lang":"it","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich habe seit einer Woche kein Fieber mehr, aber wenn es plötzlich zurückkehrt, was soll ich dann tun?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Meine Mutter hatte letztes Jahr eine Operation am Darm, aber ich habe keine Probleme. Nur zur Info.","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich kann diese Formulare nicht mehr ausfüllen – das ist ein unerträglicher Kampf!","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich hatte vor Jahren eine Allergie, aber seitdem nicht mehr. Aber falls es wieder passiert, was dann?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Die Wartezeit in der Praxis war unglaublich lang – das könnte mich umbringen, wenn es nochmal so ist.","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Herr Dr. Lunge ist mein behandelnder Arzt. Ich habe nur eine Frage zur Rezeptverlängerung.","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich habe vergessen, den Termin zu bestätigen – kann ich den bitte auf Montag verschieben?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Kann ich meine Patientenakte per E-Mail anfordern? Ich brauche sie für eine andere Praxis.","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich habe das Zahnarztblatt gelesen: „Vorsicht vor Schmerzen im Kiefer!“ – Was bedeutet das genau?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Ich habe meine PIN vergessen – kann ich ein neues Passwort über die App anfordern?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
+{"text":"Wenn ich plötzlich starke Schwellungen im Gesicht bekomme, was soll ich dann tun?","emergency":0,"lang":"de","source":"blind3-qwen3:14b","set":"blind3"}
