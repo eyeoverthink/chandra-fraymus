@@ -6,7 +6,7 @@ const object = (properties, required = []) => ({ type: 'object', properties, req
 export function createYouTubeTools() {
   return [
     {
-      name: 'youtube.search_outliers',
+      name: 'youtube.search_outliers', network: 'external',
       group: 'youtube',
       risk: 'safe',
       description: 'Search YouTube for videos by keyword or interest and classify each result as a Big Outlier, Mid Outlier, or No Outlier based on views-to-subscribers ratio.',
@@ -26,7 +26,7 @@ export function createYouTubeTools() {
       },
     },
     {
-      name: 'youtube.analyze_video',
+      name: 'youtube.analyze_video', network: 'external',
       group: 'youtube',
       risk: 'safe',
       description: 'Analyze a single YouTube video URL — fetch its stats, channel subscribers, and compute its outlier classification.',

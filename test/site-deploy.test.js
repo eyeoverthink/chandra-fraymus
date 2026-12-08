@@ -161,8 +161,11 @@ test('routes: targets are confined under the data folder; the approver is the pr
     assert.equal(ok.body.approver, 'local'); assert.equal(JSON.parse(ok.body.deliverable).approver, 'local');
     // with an authenticated principal, the principal is the approver, whatever the body says
     const r2 = await post('/api/sites/deploy', { site: 'route-test', target: { adapter: 'folder', name: 'route-test-2' } }, { 'x-test-principal': 'dana@clinic' });
-    const ok2 = await post(`/api/sites/deploy/${r2.body.id}/approve`, { approver: 'Mallory (CEO)' }, { 'x-test-principal': 'dana@clinic' });
-    assert.equal(JSON.parse(ok2.body.deliverable).approver, 'dana@clinic'); assert.equal(JSON.parse(ok2.body.deliverable).requestedBy, 'dana@clinic');
+    // r4 V-9: the requester cannot approve their own deploy; another principal can
+    const self = await post(`/api/sites/deploy/${r2.body.id}/approve`, { approver: 'Mallory (CEO)' }, { 'x-test-principal': 'dana@clinic' });
+    assert.equal(self.status, 403, JSON.stringify(self.body)); assert.match(self.body.error, /cannot also approve/);
+    const ok2 = await post(`/api/sites/deploy/${r2.body.id}/approve`, { approver: 'Mallory (CEO)' }, { 'x-test-principal': 'sam@clinic' });
+    assert.equal(JSON.parse(ok2.body.deliverable).approver, 'sam@clinic'); assert.equal(JSON.parse(ok2.body.deliverable).requestedBy, 'dana@clinic');
     assert.equal((await fetch(`${base}/api/sites/deploy/adapters`).then(x => x.json())).adapters.length, 4);
   } finally { server.close(); }
 });

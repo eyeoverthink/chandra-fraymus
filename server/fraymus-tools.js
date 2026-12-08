@@ -54,7 +54,7 @@ import { getSystemIdentity } from './fraymus/core/system-identity.js';
 
 import { entityStore } from './fraymus/entity-store.js';
 import { chatOllama } from './commerce/shared.js';
-import { runFile, gitReadOnlyArgv, resolveCiCommand, runCi, argPath, validateFilter, sshArgv, LANG_TOKEN } from './safe-exec.js';
+import { runFile, gitReadOnlyArgv, runGitReadOnly, GIT_SAFE_CONFIG, resolveCiCommand, runCi, argPath, validateFilter, sshArgv, LANG_TOKEN } from './safe-exec.js';
 
 // Wire all intelligence modules to SQLite-backed entity store
 const ouroboros = new OuroborosEngine(entityStore, { chat: chatOllama });
@@ -198,9 +198,10 @@ function buildHermesExecutors() {
     github_ops: async ({ action, repo, args: gitArgs }) => {
       let argv;
       try { argv = gitReadOnlyArgv(action || 'status', gitArgs); } catch (e) { return { error: e.message }; }
-      const act = argv.slice(3).join(' ');
+      const act = argv.slice(GIT_SAFE_CONFIG.length + 1).join(' ');
       try {
-        const { stdout } = await runFile('git', argv, { timeout: 15_000, cwd: repo || process.cwd() });
+        // r4 V-6: the shared wrapper (safe config, scrubbed env, refuses a repo whose own config names a filter driver)
+        const { stdout } = await runGitReadOnly(repo || process.cwd(), action || 'status', gitArgs, { timeout: 15_000 });
         return { action: act, output: stdout.slice(0, 4000) };
       } catch (e) {
         return { error: e.message };

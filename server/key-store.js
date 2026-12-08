@@ -98,13 +98,22 @@ function dpapi(op, buf) {
 }
 
 /** Wrap secret bytes for storage: DPAPI (CurrentUser) on Windows, else plain hex in the owner-only file. */
-export function sealSecret(buf) {
+export function sealSecret(buf, { dpapiImpl = dpapi } = {}) {   // dpapiImpl: tests stand in a failing DPAPI
   if (dpapiWanted()) {
     try {
-      const data = dpapi('protect', buf);
-      if (!dpapi('unprotect', data).equals(Buffer.from(buf))) throw new Error('DPAPI round trip mismatch');
+      const data = dpapiImpl('protect', buf);
+      if (!dpapiImpl('unprotect', data).equals(Buffer.from(buf))) throw new Error('DPAPI round trip mismatch');
       return { protection: 'dpapi-currentuser', data: data.toString('base64') };
-    } catch (e) { console.error(`[keys] DPAPI unavailable, storing under the owner-only ACL only: ${e.message.split('\n')[0]}`); }
+    } catch (e) {
+      // red-team r4 V-9 (2026-12-07): a DPAPI failure used to fall back to plain hex silently. Now the key is not
+      // written at all unless the operator said plain keys are acceptable (CHANDRA_ALLOW_PLAIN_KEYS=1).
+      const why = e.message.split('\n')[0];
+      if (process.env.CHANDRA_ALLOW_PLAIN_KEYS !== '1') {
+        console.error(`[keys] *** DPAPI FAILED (${why}). REFUSING TO WRITE THE KEY IN PLAIN FORM. Fix DPAPI, or set CHANDRA_ALLOW_PLAIN_KEYS=1 to accept owner-ACL-only storage. ***`);
+        throw new Error(`DPAPI failed and plain key storage is not allowed (set CHANDRA_ALLOW_PLAIN_KEYS=1 to allow it): ${why}`);
+      }
+      console.error(`[keys] *** DPAPI FAILED (${why}); CHANDRA_ALLOW_PLAIN_KEYS=1, so the key is stored as PLAIN HEX under the owner-only ACL only ***`);
+    }
   }
   return { protection: 'acl', hex: Buffer.from(buf).toString('hex') };
 }

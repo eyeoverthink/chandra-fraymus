@@ -1,0 +1,178 @@
+// Red-team round 4 (2026-12-07), V-3: commerce.research sends its topic to DuckDuckGo but was classed risk 'safe' and
+// not outbound, so its arguments went out unsealed and its results were not marked untrusted (poc-commerce-research-
+// egress.mjs). Classification by name or description is a guess; this test classifies by what the code does.
+//
+// For every registered tool it reads the executor's source and, transitively, the source of every function that source
+// calls by a bare name (module-local functions and relative imports, followed up to 6 hops). A tool whose reachable code
+// calls fetch(, http(s).request/get, publicFetch, axios or undici must carry `network: 'external'` on its definition.
+// Calls that only reach the local model (an Ollama URL, 127.0.0.1, localhost) are not egress. The fleet taint/approval
+// logic (server/fleet, owned by another change) consumes the label.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const EGRESS = /\bfetch\s*\(|\bhttps?\.(?:request|get)\s*\(|\bpublicFetch\b|\baxios\b|\bundici\b/;
+const LOCAL_ONLY = /OLLAMA|11434|127\.0\.0\.1|localhost|\[::1\]/i;
+const PUBLIC_URL = /https?:\/\/(?!127\.0\.0\.1|localhost|\[::1\])[a-z0-9.-]+\.[a-z]{2,}/i;
+// The owner's own machines are not "outside services": the model pool (Ollama on this PC and the LAN nodes), the media
+// workers and the video studio (private hosts reached over an SSH tunnel), local ComfyUI and the local voice engines.
+// The resolver stops at these helpers instead of following them to their fetch().
+const OWN_INFRA = new Set(['chatOllama', 'poolChat', 'poolFetch', 'runOnPool', 'candidates', 'poolEmbed', 'studioCall', 'workersStatus', 'pickWorker', 'comfyuiStatus', 'pickVoiceEngine', 'runOnWorker', 'runOnWorkerInner', 'voiceStudioSay', 'voiceStudioSayInner', 'comfyFree']);
+// ComfyUI's runWorkflow (server/media/studio.js) is local too; a same-named function elsewhere is still followed
+const OWN_INFRA_IN = { runWorkflow: /[\\/]media[\\/]studio\.js$/ };
+
+// ── a small static resolver ──────────────────────────────────────────────────────────────────────────────────────
+const modules = new Map();
+// index just past the bracket that closes the one at `i` (strings, templates and comments skipped roughly)
+function matchClose(src, i) {
+  const open = src[i], close = { '(': ')', '{': '}', '[': ']' }[open];
+  let depth = 0, q = null;
+  for (let k = i; k < src.length; k++) {
+    const c = src[k];
+    if (q) { if (c === '\\') { k++; continue; } if (c === q) q = null; continue; }
+    if (c === '"' || c === "'" || c === '`') { q = c; continue; }
+    if (c === '/' && src[k + 1] === '/') { k = src.indexOf('\n', k); if (k === -1) break; continue; }
+    if (c === '/' && src[k + 1] === '*') { k = src.indexOf('*/', k + 2); if (k === -1) break; k++; continue; }
+    if (c === '/' && /[(,=:[!&|?{};]\s*$|^\s*$|\breturn\s*$/.test(src.slice(Math.max(0, k - 12), k).split('\n').pop())) {
+      // a regex literal: skip to its closing '/', honouring escapes and [classes]
+      let cls = false;
+      for (k++; k < src.length && src[k] !== '\n'; k++) { const r = src[k]; if (r === '\\') { k++; continue; } if (r === '[') cls = true; else if (r === ']') cls = false; else if (r === '/' && !cls) break; }
+      continue;
+    }
+    if (c === open) depth++;
+    else if (c === close) { depth--; if (depth === 0) return k + 1; }
+  }
+  return src.length;
+}
+function blockFrom(src, start) {
+  // a body never runs past the next top-level declaration (bounds any mis-scan)
+  const next = src.slice(start + 1).search(/\n(?:export\s+)?(?:async\s+)?(?:function\b|const\s|let\s|class\s)/);
+  if (next !== -1) src = src.slice(0, start + 1 + next + 1);
+  // skip the parameter list, then take the body: a {block} or (for an arrow) the expression up to the line end
+  let p = src.indexOf('(', start); const arrow0 = src.indexOf('=>', start);
+  let k = arrow0 !== -1 && (p === -1 || arrow0 < p) ? arrow0 : matchClose(src, p);
+  const rest = src.slice(k);
+  const ws = rest.match(/^\s*(=>)?\s*/)[0];
+  k += ws.length;
+  if (src[k] === '{') return src.slice(start, matchClose(src, k));
+  if (src[k] === '(') return src.slice(start, matchClose(src, k));
+  const end = src.indexOf('\n', k); return src.slice(start, end === -1 ? undefined : end);
+}
+function parseModule(file) {
+  if (modules.has(file)) return modules.get(file);
+  const m = { funcs: new Map(), imports: new Map(), src: '' };
+  modules.set(file, m);
+  if (!existsSync(file)) return m;
+  const src = readFileSync(file, 'utf8'); m.src = src;
+  for (const r of src.matchAll(/^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(/gm)) m.funcs.set(r[1], blockFrom(src, r.index));
+  for (const r of src.matchAll(/^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/gm)) m.funcs.set(r[1], blockFrom(src, r.index));
+  for (const r of src.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"](\.{1,2}\/[^'"]+)['"]/g)) {
+    const target = resolve(dirname(file), r[2]);
+    for (const part of r[1].split(',')) { const [a, b] = part.trim().split(/\s+as\s+/); if (a) m.imports.set((b || a).trim(), { file: target, name: a.trim() }); }
+  }
+  return m;
+}
+function reachesEgress(file, src, seen = new Set(), depth = 0, path = []) {
+  const direct = EGRESS.test(src) && !(LOCAL_ONLY.test(src) && !PUBLIC_URL.test(src));
+  if (direct) return path.length ? path : ['(executor)'];
+  if (depth >= 6) return null;
+  const m = parseModule(file);
+  for (const call of new Set([...src.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/g)].map(x => x[1]))) {
+    let target = null;
+    if (m.funcs.has(call)) target = { file, name: call, src: m.funcs.get(call) };
+    else if (m.imports.has(call)) { const imp = m.imports.get(call); const tm = parseModule(imp.file); if (tm.funcs.has(imp.name)) target = { file: imp.file, name: imp.name, src: tm.funcs.get(imp.name) }; }
+    if (!target || OWN_INFRA.has(target.name) || OWN_INFRA_IN[target.name]?.test(target.file)) continue;
+    const key = `${target.file}#${target.name}`;
+    if (seen.has(key)) continue; seen.add(key);
+    const hit = reachesEgress(target.file, target.src, seen, depth + 1, [...path, target.name]);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+// ── the registered tools (the factories runtime.js and app.js register) ──────────────────────────────────────────
+const FACTORIES = [
+  ['server/hermes/free-tools.js', 'createHermesTools'],
+  ['server/commerce/tools.js', 'createCommerceTools', [{}]],
+  ['server/commerce/learning-loop-tools.js', 'createLearningLoopTools', [{}]],
+  ['server/youtube/tools.js', 'createYouTubeTools'],
+  ['server/creation/tools.js', 'createCreationTools', [{}]],
+  ['server/distribution/tools.js', 'createDistributionTools', [{}]],
+  ['server/analytics/tools.js', 'createAnalyticsTools', [{}]],
+  ['server/calendar/tools.js', 'createCalendarTools', [{}]],
+  ['server/ab-testing/tools.js', 'createAbTestingTools', [{}]],
+  ['server/trend-radar/tools.js', 'createTrendRadarTools', [{}]],
+  ['server/audience/tools.js', 'createAudienceTools', [{}]],
+  ['server/repurpose/tools.js', 'createRepurposeTools', [{}]],
+  ['server/chain/tools.js', 'createChainTools', [{}]],
+  ['server/fleet/tools.js', 'createFleetTools', [{ workflowStore: null }]],
+  ['server/media/make.js', 'createMakeTools'],
+  ['server/media/world-builder.js', 'createWorldTools'],
+  ['server/media/citation-shot.js', 'createCitationTools'],
+  ['server/media/music.js', 'createMusicTools'],
+  ['server/media/nomad-library-tools.js', 'createNomadLibraryTools'],
+  ['server/media/kolibri-lessons.js', 'createKolibriTools'],
+  ['server/media/map-tools.js', 'createMapTools'],
+  ['server/intelligence/weather-sense.js', 'createWeatherTools'],
+  ['server/media/traffic-tuner-service.js', 'createTrafficTools'],
+  ['server/email/routes.js', 'createEmailTools'],
+  ['server/browser/social-routes.js', 'createSocialTools'],
+  ['server/cast/routes.js', 'createCastTools'],
+  ['server/intelligence/world-pollers.js', 'createWorldObservationTools'],
+  ['server/youtube/channels.js', 'createChannelReportTools'],
+  ['server/deploy-site/index.js', 'createSiteDeployTools'],
+  ['server/fleet/receipts.js', 'createReceiptTools'],
+  ['server/intelligence/facts-service.js', 'createFactTools'],
+  ['server/intelligence/skill-make.js', 'createSkillMakeTools'],
+  ['server/media/video-studio-bridge.js', 'createVideoStudioTools'],
+];
+
+// Tools defined under server/fleet/** are labelled by the change that owns that folder; until then they are listed
+// here by name. A tool leaves this list when its definition carries network:'external'. Nothing new may be added
+// outside server/fleet: label it at its definition instead.
+const FLEET_PENDING = new Set(['web_search', 'http_get', 'run_workflow', 'hive_status', 'daemon_control']);
+
+const collected = [];
+const factoryErrors = [];
+for (const [rel, fn, args = []] of FACTORIES) {
+  const file = join(ROOT, rel);
+  try {
+    const mod = await import(pathToFileURL(file).href);
+    const tools = await mod[fn](...args);
+    for (const t of tools || []) collected.push({ t, file, rel });
+  } catch (e) { factoryErrors.push(`${rel} ${fn}: ${e.message}`); }
+}
+
+test('every tool factory loads', () => {
+  assert.deepEqual(factoryErrors, []);
+  assert.ok(collected.length > 100, `only ${collected.length} tools collected`);
+});
+
+test('every tool whose code reaches the network is labelled network:"external"', () => {
+  const missing = [], labelled = [];
+  for (const { t, file, rel } of collected) {
+    const impl = t.impl || t.execute || t.handler;
+    if (typeof impl !== 'function') continue;
+    const via = reachesEgress(file, impl.toString());
+    if (!via) continue;
+    if (t.network === 'external') { labelled.push(t.name); continue; }
+    if (rel.startsWith('server/fleet/') && FLEET_PENDING.has(t.name)) continue;
+    missing.push(`${t.name} (${rel}) via ${via.join(' -> ')}`);
+  }
+  if (process.env.EGRESS_REPORT) console.log(`labelled (${labelled.length}):\n${labelled.join('\n')}`);
+  assert.deepEqual(missing, [], `tools that reach the network without network:'external':\n${missing.join('\n')}`);
+});
+
+test('the label is only "external" when present, and commerce.research carries it', () => {
+  for (const { t } of collected) if ('network' in t) assert.ok(['external', 'local'].includes(t.network), t.name);
+  assert.equal(collected.find(x => x.t.name === 'commerce.research')?.t.network, 'external');
+});
+
+test('the resolver sees through a helper chain (self-check)', () => {
+  const self = fileURLToPath(import.meta.url);
+  assert.ok(reachesEgress(join(ROOT, 'server/hermes/free-tools.js'), 'async a => scrape(a.url)'));
+  assert.equal(reachesEgress(self, '() => 1 + 2'), null);
+});

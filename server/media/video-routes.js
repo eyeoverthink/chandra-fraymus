@@ -1,27 +1,25 @@
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { join, extname } from 'node:path';
 import multer from 'multer';
 import {
   videoInfo, videoThumbnail, videoTrim, videoResize,
   videoConvert, videoExtractAudio, videoToGif, videoConcat,
   videoOverlayText, videoFrames, ffmpegStatus, listVideos,
-  VIDEO_DIR, videoUrl,
+  VIDEO_DIR, videoUrl, readVideoInput,
 } from './video-engine.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
 
+// r4 V-2: a refused value (bad format, position, colour, path) answers 400/404 with its reason, not a 500
 const route = fn => async (req, res, next) => {
-  try { await fn(req, res); } catch (e) { next(e); }
+  try { await fn(req, res); } catch (e) { if (e?.status >= 400 && e.status < 500) return res.status(e.status).json({ error: e.message }); next(e); }
 };
 
 function getInput(req) {
   if (req.file) return req.file.buffer;
   if (req.body?.base64) return req.body.base64;
   if (req.body?.dataUri) return req.body.dataUri;
-  if (req.body?.path) {
-    const clean = req.body.path.replace(/^\/video\//, '');
-    return readFileSync(join(VIDEO_DIR, clean));
-  }
+  if (req.body?.path) return readVideoInput(req.body.path);   // r4 V-2: one file name, real path inside data/video
   return null;
 }
 
@@ -98,10 +96,7 @@ export function installVideoRoutes(app) {
     if (req.files?.length >= 2) {
       inputs = req.files.map(f => f.buffer);
     } else if (req.body?.paths && Array.isArray(req.body.paths)) {
-      inputs = req.body.paths.map(p => {
-        const clean = p.replace(/^\/video\//, '');
-        return readFileSync(join(VIDEO_DIR, clean));
-      });
+      inputs = req.body.paths.slice(0, 10).map(p => readVideoInput(p));
     } else {
       return res.status(400).json({ error: 'Upload at least 2 files or provide paths array' });
     }

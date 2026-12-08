@@ -233,6 +233,8 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/workflows\/[^/]+\/(deploy|undeploy)\/?$/i,   // exposes a workflow as a public /api/run endpoint
   /^\/api\/chain\/runs\/[^/]+\/execute\/?$/i,  // executes a reviewed chain's actions
   /^\/api\/carbon\/restore\/?$/i,              // restores state from a caller-named file (also a file-exists oracle)
+  // red-team r4 V-2 (2026-12-07): the overlay route built an ffmpeg filtergraph from caller text (file read + write)
+  /^\/api\/video\/overlay-text\/?$/i,
 ];
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);

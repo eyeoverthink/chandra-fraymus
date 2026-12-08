@@ -40,24 +40,24 @@ const list = description => ({ type: 'array', items: { type: 'string', maxLength
 
 export function createEmailTools() {
   return [
-    { name: 'email.status', group: 'email', risk: 'safe', description: 'Is email set up: which account, which servers, and what is missing. Use before reading or sending mail.',
+    { name: 'email.status', network: 'external', group: 'email', risk: 'safe', description: 'Is email set up: which account, which servers, and what is missing. Use before reading or sending mail.',
       parameters: { type: 'object', properties: {}, additionalProperties: false }, execute: async () => getMail().status() },
-    { name: 'email.inbox', group: 'email', risk: 'safe', description: `Read the newest messages in the inbox (or another folder): sender, subject, date, read or not. ${UNTRUSTED}`,
+    { name: 'email.inbox', network: 'external', group: 'email', risk: 'safe', description: `Read the newest messages in the inbox (or another folder): sender, subject, date, read or not. ${UNTRUSTED}`,
       parameters: { type: 'object', properties: { folder: str(80, 'Folder, default INBOX'), limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false },
       execute: async ({ args }) => getMail().inbox(args) },
-    { name: 'email.search', group: 'email', risk: 'safe', description: `Search mail by words in the subject, sender or body. ${UNTRUSTED}`,
+    { name: 'email.search', network: 'external', group: 'email', risk: 'safe', description: `Search mail by words in the subject, sender or body. ${UNTRUSTED}`,
       parameters: { type: 'object', properties: { query: str(200, 'What to look for'), folder: str(80, 'Folder, default INBOX'), limit: { type: 'integer', minimum: 1, maximum: 50 } }, required: ['query'], additionalProperties: false },
       execute: async ({ args }) => getMail().search(args.query, args) },
-    { name: 'email.read', group: 'email', risk: 'safe', description: `Read one message (by the uid email.inbox or email.search gave): its text and attachment names. ${UNTRUSTED}`,
+    { name: 'email.read', network: 'external', group: 'email', risk: 'safe', description: `Read one message (by the uid email.inbox or email.search gave): its text and attachment names. ${UNTRUSTED}`,
       parameters: { type: 'object', properties: { uid: { type: 'integer', minimum: 1 }, folder: str(80, 'Folder, default INBOX') }, required: ['uid'], additionalProperties: false },
       maxResultChars: 14000, execute: async ({ args }) => getMail().read(args.uid, args) },
-    { name: 'email.draft', group: 'email', risk: 'safe', description: 'Write an email as a draft (nothing is sent): recipients, subject, text, and files from the shelf to attach by their names. Returns the draft id. To send it, use email.send — a person approves sending.',
+    { name: 'email.draft', network: 'external', group: 'email', risk: 'safe', description: 'Write an email as a draft (nothing is sent): recipients, subject, text, and files from the shelf to attach by their names. Returns the draft id. To send it, use email.send — a person approves sending.',
       parameters: { type: 'object', properties: { to: list('Recipient addresses'), cc: list('Copy to'), subject: str(300, 'Subject'), body: str(20000, 'The text'), attachments: list('Shelf file names to attach'), inReplyTo: str(300, 'Message id this answers') }, required: ['to', 'subject', 'body'], additionalProperties: false },
       execute: async ({ args }, ctx) => { const d = getMail().saveDraft({ ...args, createdBy: ctx?.agentId || 'agent' }); return { draft: d, next: `Drafted, not sent. To send it, call email.send with draftId ${d.id}, the same recipients and the same subject; a person approves it first.` }; } },
-    { name: 'email.drafts', group: 'email', risk: 'safe', description: 'List saved drafts (and ones already sent or that failed).',
+    { name: 'email.drafts', network: 'external', group: 'email', risk: 'safe', description: 'List saved drafts (and ones already sent or that failed).',
       parameters: { type: 'object', properties: { status: { type: 'string', enum: ['draft', 'sent', 'error'] } }, additionalProperties: false },
       execute: async ({ args }) => ({ drafts: getMail().listDrafts({ status: args.status || null, limit: 30 }) }) },
-    { name: 'email.send', group: 'email', risk: 'medium',   // approval decided by approvalWhen (fleet needsApproval checks risk 'approval' first and would skip it)
+    { name: 'email.send', network: 'external', group: 'email', risk: 'medium',   // approval decided by approvalWhen (fleet needsApproval checks risk 'approval' first and would skip it)
       // a person is asked only about a send that can happen: a draft that exists, is unsent and matches the repeated
       // recipients and subject. Anything else goes straight to execute, which refuses and sends nothing — so no approval
       // card ever names a draft that does not exist (an agent invented "draft_12345" before its draft was saved, 2026-12-05)

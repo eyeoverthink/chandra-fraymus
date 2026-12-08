@@ -12,10 +12,10 @@
 //
 // Tool calls are collected in memory per run and written once, when the run ends (one INSERT, not one per call);
 // calls of a run that is in flight when the server stops are not receipted.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { KEYS_DIR, sealSecret, shredFile, unsealSecret, writeSecretFile } from '../key-store.js';
-import { createHash, randomUUID } from 'node:crypto';
+import { KEYS_DIR, ensureKeysDir, sealSecret, shredFile, unsealSecret, writeSecretFile } from '../key-store.js';
+import { createHash, randomUUID, sign as edSign, verify as edVerify } from 'node:crypto';
 import { mintSvaEr1, verifyAnyReceipt, keypairFromSeedHex, generateEd25519Keypair, canonical } from '@eyeoverthink/sva-gate/receipt';
 import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
@@ -124,7 +124,7 @@ export function receiptForApproval({ approvalId, runId, tool, args, decision, re
       rSan.resultSha256 = sha(result ?? null); rSan.ok = !result?.error;
       events.push({ kind: 'tool.call', ts: iso(now()), actor: agentId || 'chandra', data: { tool, argsSha256, resultSha256: rSan.resultSha256, ok: rSan.ok, ...(ms != null ? { ms } : {}), approvedBy: 'human' } });
     }
-    return insertChained({ kind: 'approval', runId: runId || null, approvalId, agentId, toolCalls: decision === 'approved' ? 1 : 0, approvals: 1, refusals: 0, decision, t },
+    return appendChainedReceipt({ kind: 'approval', runId: runId || null, approvalId, agentId, toolCalls: decision === 'approved' ? 1 : 0, approvals: 1, refusals: 0, decision, t },
       chain => mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `approval_${approvalId}`, rSan: { ...rSan, chain }, events, keypair: k }));
   } catch (e) { console.error('[receipts] approval:', e.message); return null; }
 }
@@ -145,7 +145,7 @@ export function receiptForRun(runId, { status = 'done', reply = '', agentId = nu
     const blocks = p.events.filter(e => e.kind === 'policy.clinical.blocked').length;
     if (sealed) rSan.redactions = sealed;
     if (blocks) rSan.policyBlocks = blocks;
-    return insertChained({ kind: 'run', runId, approvalId: null, agentId: rSan.agent, toolCalls: calls.length, approvals, refusals, decision: status, t },
+    return appendChainedReceipt({ kind: 'run', runId, approvalId: null, agentId: rSan.agent, toolCalls: calls.length, approvals, refusals, decision: status, t },
       chain => mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `run_${runId}`, rSan: { ...rSan, chain }, events: p.events, keypair: k }));
   } catch (e) { console.error('[receipts] run:', e.message); return null; }
 }
@@ -157,6 +157,7 @@ const receiptHash = text => createHash('sha256').update(String(text)).digest('he
  * Mint and insert one receipt as the next link: in one transaction, read the newest link, sign { seq, prevHash } into
  * the receipt (rSan.chain, so a row cannot be re-pointed without the key), store prev_hash/hash/seq. Returns the id.
  */
+export const appendChainedReceipt = (row, mint) => anchorHead(insertChained(row, mint));
 const insertChained = (row, mint) => db.transaction(() => {
   const last = db.prepare('SELECT seq, hash FROM tool_receipts WHERE seq IS NOT NULL ORDER BY seq DESC LIMIT 1').get();
   const chain = { seq: (last?.seq || 0) + 1, prevHash: last?.hash || GENESIS_HASH };
@@ -165,14 +166,48 @@ const insertChained = (row, mint) => db.transaction(() => {
   db.prepare(`INSERT INTO tool_receipts (id, kind, run_id, approval_id, agent_id, tool_calls, approvals, refusals, decision, receipt, deliverable, created_at, prev_hash, hash, seq)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, row.kind, row.runId, row.approvalId, row.agentId, row.toolCalls, row.approvals, row.refusals, row.decision,
     text, deliverable, row.t, chain.prevHash, receiptHash(text), chain.seq);
-  return id;
+  return { id, seq: chain.seq, hash: receiptHash(text) };
 }).immediate();
+
+// ── chain head anchor (red-team r4 V-7, 2026-12-07) ───────────────────────────────────────────────────────────────
+// The chain alone cannot show that its NEWEST rows were deleted. After every append the head (seq, hash, receipt id,
+// time) is signed with the receipt key and written OUTSIDE the database to data/keys/receipt-chain-head.json (owner-only
+// ACL via key-store), and the same line goes to the server log. verifyChain() compares the database with that anchor:
+// a head below the anchored seq, or a row at the anchored seq with another hash, is reported. Restoring an OLDER signed
+// anchor together with deleting rows is only visible against the log lines, which is why each append logs the head.
+const ANCHOR_NAME = 'receipt-chain-head.json';
+const anchorPayload = a => Buffer.from(canonical({ v: 1, seq: a.seq, hash: a.hash, id: a.id, at: a.at }));
+function writeAnchor(head) {
+  const k = signingKey();
+  const a = { v: 1, seq: head.seq, hash: head.hash, id: head.id, at: new Date().toISOString() };
+  a.sig = edSign(null, anchorPayload(a), k.privateKey).toString('hex');
+  a.publicKeyHex = k.publicKeyHex;
+  // into data/keys, whose owner-only ACL the new file inherits (no icacls per append); write then rename
+  const file = join(ensureKeysDir(), ANCHOR_NAME), tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(a, null, 1)); renameSync(tmp, file);
+  console.log(`[receipts] chain head seq=${a.seq} hash=${a.hash} id=${a.id} at=${a.at}`);
+  return a;
+}
+function anchorHead(r) {
+  try { writeAnchor(r); } catch (e) { console.error(`[receipts] CHAIN HEAD ANCHOR NOT WRITTEN (seq ${r.seq}): ${e.message}`); }
+  return r.id;
+}
+/** The signed head anchor, checked against the receipt key; { present:false } when there is none. */
+export function readAnchor() {
+  const file = join(KEYS_DIR, ANCHOR_NAME);
+  if (!existsSync(file)) return { present: false };
+  let a; try { a = JSON.parse(readFileSync(file, 'utf8')); } catch { return { present: true, valid: false, why: 'unreadable' }; }
+  let valid = false;
+  try { valid = a.publicKeyHex === signingKey().publicKeyHex && edVerify(null, anchorPayload(a), signingKey().publicKey, Buffer.from(String(a.sig), 'hex')); } catch { valid = false; }
+  return { present: true, valid, seq: a.seq, hash: a.hash, id: a.id, at: a.at };
+}
 
 /**
  * Walk the chain oldest → newest. Detects a deleted row (seq gap / prev_hash that names no row), a reordered or
  * re-pointed row (prev_hash ≠ previous hash, or ≠ the signed rSan.chain), and an edited row (hash or signature).
  * Rows from before the chain (no seq) are not part of it; check those one by one with verifyReceipt. A deleted
- * NEWEST row cannot be seen from the chain alone: compare head.hash with a copy kept elsewhere.
+ * NEWEST row cannot be seen from the chain alone: the signed head anchor in data/keys (and the log line of every append)
+ * is that copy kept elsewhere, and is compared here (r4 V-7).
  */
 export function verifyChain({ signatures = true } = {}) {
   const rows = db.prepare('SELECT id, seq, prev_hash, hash, receipt, deliverable FROM tool_receipts WHERE seq IS NOT NULL ORDER BY seq ASC').all();
@@ -195,7 +230,19 @@ export function verifyChain({ signatures = true } = {}) {
     if (!prev && r.seq !== 1) problems.push(`${where}: chain starts at seq ${r.seq}, not 1 — the first receipt(s) are missing`);
     prev = r;
   }
-  return { ok: problems.length === 0, length: rows.length, head: prev ? { id: prev.id, seq: prev.seq, hash: prev.hash } : null, problems };
+  // r4 V-7: the anchor kept outside the database catches a deleted newest row (and a rewritten anchored row)
+  let anchor = readAnchor();
+  if (!anchor.present && prev) { try { writeAnchor({ seq: prev.seq, hash: prev.hash, id: prev.id }); anchor = { ...readAnchor(), created: true }; } catch (e) { anchor = { present: false, error: e.message }; } }
+  if (anchor.present) {
+    if (!anchor.valid) problems.push('chain head anchor (data/keys/receipt-chain-head.json) is not signed by this Chandra\'s receipt key');
+    else if (!prev || anchor.seq > prev.seq) problems.push(`chain head is seq ${prev?.seq ?? 0} but the anchor says seq ${anchor.seq} (${anchor.at}): the newest ${anchor.seq - (prev?.seq ?? 0)} receipt(s) were deleted`);
+    else {
+      const at = rows.find(r => r.seq === anchor.seq);
+      if (!at || at.hash !== anchor.hash) problems.push(`the receipt at anchored seq ${anchor.seq} does not have the anchored hash (rewritten)`);
+      else if (anchor.seq < prev.seq) anchor.behind = prev.seq - anchor.seq;   // an anchor write failed after a commit; see the log
+    }
+  }
+  return { ok: problems.length === 0, length: rows.length, head: prev ? { id: prev.id, seq: prev.seq, hash: prev.hash } : null, anchor, problems };
 }
 
 /** Verify a receipt against Chandra's own key (pinned): ok only when intact AND signed by this Chandra. */

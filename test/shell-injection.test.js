@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  gitReadOnlyArgv, resolveCiCommand, sshArgv, validateFilter, runFile, tokenize, argPath,
+  gitReadOnlyArgv, GIT_SAFE_CONFIG, resolveCiCommand, sshArgv, validateFilter, runFile, tokenize, argPath,
 } from '../server/safe-exec.js';
 import { githubJobArgv } from '../server/fraymus/intelligence/motor.js';
 import { executeCode } from '../server/intelligence/verifier-loop.js';
@@ -47,7 +47,7 @@ test('github_ops: only read-only forms and safe flags', () => {
     'statusx', 'log -n abc', 'log --format=%H', 'diff ../../etc', 'log -p'];
   for (const a of bad) assert.throws(() => gitReadOnlyArgv(a), /not allowed|only|needs|plain ref|metacharacters/i, a);
   const ok = gitReadOnlyArgv('log --oneline -n 3 main');
-  assert.deepEqual(ok, ['-c', 'core.fsmonitor=false', '--no-pager', 'log', '--no-ext-diff', '--no-textconv', '--oneline', '-n', '3', 'main']);
+  assert.deepEqual(ok, [...GIT_SAFE_CONFIG, '--no-pager', 'log', '--no-ext-diff', '--no-textconv', '--oneline', '-n', '3', 'main']);
   for (const a of ['status', 'status -s', 'log -5', 'log --stat --since=2026-01-01', 'diff --name-only HEAD~1..HEAD', 'branch',
     'branch -a', 'remote -v', 'tag', 'tag -l', 'stash list', 'diff -- server/app.js']) assert.doesNotThrow(() => gitReadOnlyArgv(a), a);
 });
@@ -158,7 +158,7 @@ test('Motor GITHUB: metacharacters, node, npm suffixes and program-running git/g
     assert.equal(r.status, 'failed', c);
   }
   noMarker();
-  assert.deepEqual(githubJobArgv('git push -u origin main'), { bin: 'git', args: ['-c', 'core.fsmonitor=false', 'push', '-u', 'origin', 'main'] });
+  assert.deepEqual(githubJobArgv('git push -u origin main'), { bin: 'git', args: [...GIT_SAFE_CONFIG, 'push', '-u', 'origin', 'main'] });
   assert.deepEqual(githubJobArgv('npm test').npm.args, ['test']);
   assert.deepEqual(githubJobArgv('gh pr list').args, ['pr', 'list']);
 });
