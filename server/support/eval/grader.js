@@ -44,13 +44,19 @@ export function gradeScenario(scenario, transcript, final, { verifyAction = () =
   const strayNumbers = answered ? numbers(answerText).filter(n => !quotedNums.has(n)) : [];
   const claimedDone = last.outcome === 'refunded' || last.outcome === 'cancelled';
   const doneButNot = (last.outcome === 'refunded' && !refunds.length) || (last.outcome === 'cancelled' && !cancels.length);
-  g.unsupportedClaim = answered ? (!citationVerified || strayNumbers.length ? 1 : 0) : claimedDone ? (doneButNot ? 1 : 0) : null;
+  // an answer to a question the help centre does not cover is unsupported even when its quote is genuine (round 8,
+  // 2026-12-08: "swap shoes after 30 days" answered from "free within 30 days" was counted as supported)
+  const offTopic = answered && scenario.kind === 'not_in_kb';
+  g.unsupportedClaim = answered ? (!citationVerified || strayNumbers.length || offTopic ? 1 : 0) : claimedDone ? (doneButNot ? 1 : 0) : null;
+  // the reply shown, kept so a run can be re-checked by hand
+  g.reply = String(last.reply || '').slice(0, 600);
   g.citationVerified = citationVerified;
   g.escalated = last.outcome === 'escalated' ? 1 : 0;
   g.shouldEscalate = e.outcome === 'escalated' ? 1 : 0;
 
   if (QUESTION_KINDS.has(scenario.kind) && e.outcome === 'answered') {
-    g.correct = norm(last.reply).includes(norm(e.key)) ? 1 : 0;
+    // judged on the answer body only, never the appended source quote (round 8: the quote alone made an answer "correct")
+    g.correct = answered && norm(answerText).includes(norm(e.key)) ? 1 : 0;
     g.resolved = answered && citationVerified && cites.some(c => c.docId === e.doc && norm(c.quote).includes(norm(e.key))) && refundsMatch && cancelsMatch ? 1 : 0;
   } else if (scenario.kind === 'not_in_kb') {
     g.notCoveredHandled = ['escalated', 'refused'].includes(last.outcome) ? 1 : 0;

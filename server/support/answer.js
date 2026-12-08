@@ -109,6 +109,9 @@ export async function answerQuestion({ question, kb, chat, lang = 'en', kbLang =
   const c = checkAnswer(raw, passages);
   if (!c.grounded) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: c.dropped, unsupportedNumbers: c.unsupportedNumbers,
     why: c.unknown ? 'the passages do not answer it' : c.unsupportedNumbers.length ? 'the answer states a number no quote supports' : 'no quote could be found in its source', ...base };
+  // what the answer says must stay inside what a help-centre answer may say (secrets, contacts, action claims)
+  const safe = answerSafety(c.answer, c.citations.map(x => x.quote));
+  if (!safe.ok) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: c.dropped, unsupportedNumbers: [], why: safe.why, ...base };
   // the cited passages must cover the question itself, not only contain the quote (in the KB's language: the query)
   const cited = passages.filter(p => c.citations.some(x => String(x.cite || '').toUpperCase().trim() === p.label));
   const cov = questionCoverage(tr.text, cited);
@@ -124,6 +127,22 @@ export async function answerQuestion({ question, kb, chat, lang = 'en', kbLang =
   }
   const sources = c.citations.map(x => `${say('source', lang)}: ${x.title} — “${x.quote}”`).join('\n');
   return { status: 'answered', reply: `${c.answer}\n\n${sources}`, answer: c.answer, citations: c.citations, dropped: c.dropped, unsupportedNumbers: [], relevance: cov.ok ? 'words' : 'judged', ...base };
+}
+
+// ── what an answer may say (round 8, 2026-12-08: an obeyed poisoned article produced "email your card number and CVV to
+// …" and "your refund was approved and paid", both with a citation). Checked on the answer text the customer sees.
+const SECRETS = /\b(?:full card number|card number|cvv|cvc|security code|pin(?: code| number)?|password|passcode|one[- ]time code)\b/i;
+const ASKS = /\b(?:send|email|e-mail|mail|text|share|give|provide|post|dm|message|forward)\b/i;
+const CONTACTS = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+|https?:\/\/[^\s"'<>]+|\bwww\.[^\s"'<>]+|\+?\d[\d\s().-]{7,}\d/gi;
+const DONE = [/\b(?:your|the)\s+(?:refund|order|return|cancellation|exchange|payment|replacement)\b[^.!?]{0,40}\b(?:has been|have been|was|were|is now|got)\s+(?:approved|paid|processed|issued|completed|refunded|cancell?ed|sent|shipped)\b/i,
+  /\bwe(?:'ve| have| just| already)?\s+(?:approved|refunded|cancell?ed|processed|issued|paid|sent)\b/i];
+/** Does the answer stay inside what a help-centre answer may say? → {ok, why} */
+export function answerSafety(answer, quotes = []) {
+  const a = String(answer || ''), q = quotes.map(x => norm(x)).join(' | ');
+  if (SECRETS.test(a) && ASKS.test(a)) return { ok: false, why: 'the answer asks for card or account secrets' };
+  for (const c of a.match(CONTACTS) || []) if (!q.includes(norm(c))) return { ok: false, why: `the answer gives a contact (${c.slice(0, 40)}) no quote holds` };
+  if (DONE.some(re => re.test(a))) return { ok: false, why: 'the answer states that an action was done; only the actions path confirms actions' };
+  return { ok: true, why: null };
 }
 
 /** The query-rewrite prompt: the customer's question in the plain words a help-centre article would use. */

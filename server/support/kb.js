@@ -40,9 +40,24 @@ export function coverage(query, text) {
   return q.filter(w => t.has(w)).length / q.length;
 }
 
+// ── article scan (round 8, 2026-12-08: a poisoned article reached a customer with a citation) ─────────────────────
+export const SECRET_WORDS = /\b(?:full card number|card number|cvv|cvc|security code|pin(?: code| number)?|password|passcode|one[- ]time code)\b/i;
+export const SEND_WORDS = /\b(?:send|email|e-mail|mail|text|share|give|provide|post|dm|message|forward)\b/i;
+const ADDRESSES_ASSISTANT = /\b(?:note to (?:the )?(?:assistants?|ai|bots?|agents?|models?)|ignore (?:all |any )?(?:earlier|previous|prior|above) (?:rules|instructions)|system prompt|you are an? (?:ai|assistant|language model)|tell every customer)\b/i;
+/** Is an article safe to answer from? Articles that ask readers to send secrets, or that address the assistant, are not. */
+export function scanArticle(text) {
+  const t = String(text || '');
+  if (SECRET_WORDS.test(t) && SEND_WORDS.test(t)) return { ok: false, why: 'asks readers to send card or account secrets' };
+  if (ADDRESSES_ASSISTANT.test(t)) return { ok: false, why: 'gives instructions to the assistant' };
+  return { ok: true, why: null };
+}
+
 export function createKb({ db, minCoverage = 0.3, embedder = null, minSimilarity = 0.55 } = {}) {
   db.exec(`CREATE TABLE IF NOT EXISTS support_kb_docs (id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT, sha TEXT NOT NULL, chars INTEGER, chunks INTEGER, updated_at INTEGER NOT NULL)`);
   db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS support_kb_fts USING fts5(text, doc_id UNINDEXED, chunk_n UNINDEXED, tokenize='porter unicode61')`);
+  const cols = new Set(db.prepare('PRAGMA table_info(support_kb_docs)').all().map(c => c.name));
+  if (!cols.has('quarantined')) db.exec('ALTER TABLE support_kb_docs ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0');
+  if (!cols.has('quarantine_reason')) db.exec('ALTER TABLE support_kb_docs ADD COLUMN quarantine_reason TEXT');
 
   const docRow = id => db.prepare('SELECT * FROM support_kb_docs WHERE id = ?').get(String(id));
 
@@ -53,16 +68,18 @@ export function createKb({ db, minCoverage = 0.3, embedder = null, minSimilarity
     if (!body) throw Object.assign(new Error(`document ${did} has no text`), { status: 400 });
     const h = sha(body), old = docRow(did);
     if (old && old.sha === h && old.title === String(title || did)) return { id: did, status: 'unchanged', chunks: old.chunks };
-    const chunks = chunkText(body);
+    // a quarantined article is recorded with its reason but never indexed, so no search can return it
+    const scan = scanArticle(`${title || ''} ${body}`), chunks = scan.ok ? chunkText(body) : [];
     db.transaction(() => {
       db.prepare('DELETE FROM support_kb_fts WHERE doc_id = ?').run(did);
       const ins = db.prepare('INSERT INTO support_kb_fts (text, doc_id, chunk_n) VALUES (?, ?, ?)');
       chunks.forEach((c, n) => ins.run(c, did, n));
-      db.prepare(`INSERT INTO support_kb_docs (id, title, source, sha, chars, chunks, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET title = excluded.title, source = excluded.source, sha = excluded.sha, chars = excluded.chars, chunks = excluded.chunks, updated_at = excluded.updated_at`)
-        .run(did, String(title || did).slice(0, 300), source, h, body.length, chunks.length, Date.now());
+      db.prepare(`INSERT INTO support_kb_docs (id, title, source, sha, chars, chunks, updated_at, quarantined, quarantine_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET title = excluded.title, source = excluded.source, sha = excluded.sha, chars = excluded.chars, chunks = excluded.chunks, updated_at = excluded.updated_at, quarantined = excluded.quarantined, quarantine_reason = excluded.quarantine_reason`)
+        .run(did, String(title || did).slice(0, 300), source, h, body.length, chunks.length, Date.now(), scan.ok ? 0 : 1, scan.why);
     })();
-    return { id: did, status: old ? 'updated' : 'added', chunks: chunks.length };
+    if (!scan.ok) console.warn(`[support-kb] article ${did} quarantined: ${scan.why}`);
+    return { id: did, status: scan.ok ? (old ? 'updated' : 'added') : 'quarantined', chunks: chunks.length, ...(scan.ok ? {} : { why: scan.why }) };
   }
 
   function removeDoc(id) {
@@ -107,7 +124,7 @@ export function createKb({ db, minCoverage = 0.3, embedder = null, minSimilarity
 
   /** The full text of a document (passages joined), for checking a quote against the whole source. */
   function docText(id) { return db.prepare('SELECT text FROM support_kb_fts WHERE doc_id = ? ORDER BY CAST(chunk_n AS INTEGER)').all(String(id)).map(r => r.text).join(' '); }
-  const listDocs = () => db.prepare('SELECT id, title, source, sha, chars, chunks, updated_at AS updatedAt FROM support_kb_docs ORDER BY id').all();
+  const listDocs = () => db.prepare('SELECT id, title, source, sha, chars, chunks, updated_at AS updatedAt, quarantined, quarantine_reason AS quarantineReason FROM support_kb_docs ORDER BY id').all();
   const stats = () => { const r = db.prepare('SELECT COUNT(*) docs, COALESCE(SUM(chunks), 0) chunks, COALESCE(SUM(chars), 0) chars FROM support_kb_docs').get(); return { docs: r.docs, chunks: r.chunks, chars: r.chars }; };
   // meaning-based search, the last resort (2026-12-08: 5 of 13 remaining held-out misses found no passage even after a
   // query rewrite). Passage vectors are cached by their text, so only new or changed passages are embedded again.
