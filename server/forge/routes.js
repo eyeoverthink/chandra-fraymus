@@ -3,6 +3,8 @@
 // everything else here is a read.
 import { FORGE_STEPS, FORGE_STATUSES, getModelEntity, listModelEntities, listRuns, timingSummary } from './store.js';
 import { mintForgeReceipt } from './receipts.js';
+
+const FORGE_VERIFY_SIGNED_MAX = 200;
 import { getReceipt, verifyReceipt, verifyChain, listReceipts } from '../fleet/receipts.js';
 
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => { if (e.status) res.status(e.status).json({ error: e.message }); else next(e); });
@@ -34,7 +36,8 @@ function entityWithReceipts(e) {
   return { ...e, receipts: [...ids].map(id => ({ id, check: checkReceipt(id) })) };
 }
 
-export function installForgeRoutes(app) {
+/** `deps.mint` is a test seam (defaults to mintForgeReceipt). */
+export function installForgeRoutes(app, { mint = mintForgeReceipt } = {}) {
   app.post('/api/forge/receipts', route(async (req, res) => {
     const { step, subject, artifactSha256, timing, detail, entityId } = req.body || {};
     if (!FORGE_STEPS.includes(step)) throw fail(400, `step must be one of ${FORGE_STEPS.join(', ')}`);
@@ -45,10 +48,16 @@ export function installForgeRoutes(app) {
     if (entityId != null && (typeof entityId !== 'string' || !getModelEntity(entityId))) throw fail(400, `no model entity ${String(entityId)}`);
     let out;
     try {
-      out = mintForgeReceipt({ step, subject: subject.trim(), artifactSha256: artifactSha256.toLowerCase(), timing,
+      out = mint({ step, subject: subject.trim(), artifactSha256: artifactSha256.toLowerCase(), timing,
         detail: { ...(detail || {}), ...(entityId ? { entityId } : {}) }, entityId: entityId || null });
-    } catch (e) { throw fail(400, e.message); }   // normalizeTiming refuses before anything is written
-    res.status(201).json({ id: out.id, runId: out.runId });
+    } catch (e) {
+      // the input checks (normalizeTiming, hardware and detail caps) refuse before anything is written: 400; anything else is ours: 500
+      if (e?.validation === true) throw fail(400, e.message);
+      console.error('[forge] receipt mint failed:', e);
+      throw fail(500, 'the forge receipt could not be minted (server error; see the server log)');
+    }
+    // a minted receipt is a success even when its forge_runs row failed: runRecordError says so
+    res.status(201).json({ id: out.id, runId: out.runId, forgeRunId: out.forgeRunId ?? null, ...(out.runRecordError ? { runRecordError: out.runRecordError } : {}) });
   }));
   app.get('/api/forge/runs', route(async (req, res) => res.json({ runs: listRuns({
     step: req.query.step ? String(req.query.step) : undefined, host: req.query.host ? String(req.query.host) : undefined, limit: req.query.limit }) })));
@@ -61,7 +70,10 @@ export function installForgeRoutes(app) {
   }));
 }
 
-/** Verify one receipt id, or every forge receipt and the chain they sit in. */
+/**
+ * Verify one receipt id, or (no id) the whole chain's links and hashes WITHOUT signatures plus the signatures of the newest
+ * FORGE_VERIFY_SIGNED_MAX forge receipts. A full signature pass over the live chain is synchronous and slow, so it is not done here.
+ */
 function verifyForge(id) {
   if (id) {
     const r = getReceipt(id);
@@ -71,19 +83,20 @@ function verifyForge(id) {
     const chainProblems = chain.problems.filter(p => p.startsWith(`${id} `));
     return { id, kind: r.kind, ok: check.ok === true && chainProblems.length === 0, check, chainProblems };
   }
-  const chain = verifyChain();
-  const forge = listReceipts({ kind: 'forge', limit: 200 });
+  const chain = verifyChain({ signatures: false });
+  const forge = listReceipts({ kind: 'forge', limit: FORGE_VERIFY_SIGNED_MAX });
   const failed = forge.filter(r => !checkReceipt(r.id).ok).map(r => r.id);
-  return { ok: chain.ok && failed.length === 0, checked: forge.length, failed, problems: chain.problems };
+  return { ok: chain.ok && failed.length === 0, checked: forge.length, failed, problems: chain.problems,
+    scope: `chain links and hashes checked for all ${chain.length} receipts without signatures; signatures checked on the newest ${forge.length} forge receipts (at most ${FORGE_VERIFY_SIGNED_MAX})` };
 }
 
 export function createForgeTools() {
   return [{
     name: 'model_forge', group: 'skill', risk: 'safe',
-    description: "Model Forge: Chandra's own models. action 'status' lists model entities by status (candidate, adopted, retired) and the newest 5 forge runs; 'timing' gives the mean wall time and tokens per second for each step on each host; 'verify' checks one forge receipt id, or with no id every forge receipt and the receipt chain.",
+    description: "Model Forge: Chandra's own models. action 'status' lists model entities by status (candidate, adopted, retired) and the newest 5 forge runs; 'timing' gives the mean wall time and tokens per second for each step on each host; 'verify' checks one forge receipt id, or with no id the receipt chain's links and hashes (no signatures) plus the signatures of the newest 200 forge receipts.",
     parameters: { type: 'object', properties: {
       action: { type: 'string', enum: ['status', 'timing', 'verify'], description: 'status, timing or verify' },
-      id: { type: 'string', maxLength: 120, description: 'verify only: a receipt id (rc-…); leave out to verify every forge receipt' },
+      id: { type: 'string', maxLength: 120, description: 'verify only: a receipt id (rc-…); leave out to check the chain and the newest 200 forge receipts' },
     }, required: ['action'], additionalProperties: false },
     execute: async ({ args = {} } = {}) => {
       if (args.action === 'status') {

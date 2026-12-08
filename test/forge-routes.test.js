@@ -121,11 +121,64 @@ test('model_forge verify reports a tampered receipt', async () => {
   const rec = JSON.parse(row.receipt);
   rec.statement = { ...(rec.statement || {}), tampered: true };
   db.prepare('UPDATE tool_receipts SET receipt = ? WHERE id = ?').run(JSON.stringify(rec), id);
-  const v = await t.execute({ args: { action: 'verify', id } });
-  assert.equal(v.ok, false);
-  const all = await t.execute({ args: { action: 'verify' } });
-  assert.equal(all.ok, false);
-  assert.ok(all.problems.some(p => p.includes(id)));
-  // put it back so other tests in this scratch DB keep a valid chain
-  db.prepare('UPDATE tool_receipts SET receipt = ? WHERE id = ?').run(row.receipt, id);
+  try {
+    const v = await t.execute({ args: { action: 'verify', id } });
+    assert.equal(v.ok, false);
+    const all = await t.execute({ args: { action: 'verify' } });
+    assert.equal(all.ok, false);
+    assert.ok(all.problems.some(p => p.includes(id)));
+    assert.ok(all.failed.includes(id), 'the tampered forge receipt fails its signature check');
+    assert.match(all.scope, /without signatures/);
+    assert.match(all.scope, /at most 200/);
+  } finally {
+    // put it back so other tests in this scratch DB keep a valid chain, even when an assertion above failed
+    db.prepare('UPDATE tool_receipts SET receipt = ? WHERE id = ?').run(row.receipt, id);
+  }
+});
+
+test('hardware over 100 characters or detail over 16 KB is 400, and nothing is written', async () => {
+  const before = db.prepare("SELECT COUNT(*) n FROM tool_receipts WHERE kind = 'forge'").get().n;
+  const long = await call('POST', '/api/forge/receipts', admin, body({ timing: { host: 'fraymus-home', hardware: 'x'.repeat(101), wallSeconds: 1 } }));
+  assert.equal(long.status, 400);
+  assert.match((await long.json()).error, /hardware/);
+  const big = await call('POST', '/api/forge/receipts', admin, body({ detail: { blob: 'y'.repeat(16 * 1024) } }));
+  assert.equal(big.status, 400);
+  assert.match((await big.json()).error, /detail/);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM tool_receipts WHERE kind = 'forge'").get().n, before);
+});
+
+// a second app on the same scratch DB, with the mint seam: a failing forge_runs write, or an internal mint fault
+async function seamApp(mint) {
+  const a = express();
+  a.use(express.json());
+  a.use('/api', requireScopedApiAuth());
+  installForgeRoutes(a, { mint });
+  a.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
+  const s = await new Promise(r => { const x = a.listen(0, '127.0.0.1', () => r(x)); });
+  const post = b => fetch(`http://127.0.0.1:${s.address().port}/api/forge/receipts`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${admin.token}` }, body: JSON.stringify(b) });
+  return { post, close: () => { s.closeAllConnections?.(); s.close(); } };
+}
+
+test('a forge_runs failure after minting is 201 with runRecordError, and the receipt exists', async () => {
+  const { mintForgeReceipt } = await import('../server/forge/receipts.js');
+  const app2 = await seamApp(args => mintForgeReceipt(args, { recordRun: () => { throw new Error('forge_runs locked (forced)'); } }));
+  try {
+    const r = await app2.post(body({ subject: 'run-row-fails' }));
+    assert.equal(r.status, 201);
+    const out = await r.json();
+    assert.match(out.runRecordError, /forge_runs locked/);
+    assert.equal(out.forgeRunId, null);
+    const row = db.prepare('SELECT kind FROM tool_receipts WHERE id = ?').get(out.id);
+    assert.equal(row?.kind, 'forge');
+  } finally { app2.close(); }
+});
+
+test('an internal mint failure is 500, not 400', async () => {
+  const app2 = await seamApp(() => { throw new Error('signing key unreadable (forced)'); });
+  try {
+    const r = await app2.post(body({ subject: 'mint-fails' }));
+    assert.equal(r.status, 500);
+    assert.doesNotMatch((await r.json()).error, /signing key/, 'the internal message stays in the server log');
+  } finally { app2.close(); }
 });
