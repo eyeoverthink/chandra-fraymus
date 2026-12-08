@@ -90,22 +90,119 @@ test('git-local deploy: the site becomes a commit on a branch of a local bare re
   rmSync(join(SITE, 'en/new.html'));
 });
 
-test('hosted adapters are stubs: refused without a token in the environment, and never call out', async () => {
-  assert.ok(listAdapters().some(a => a.name === 'netlify' && a.stub));
+test('cloudflare-pages is still a stub; netlify is refused without a server token (a token in the body never counts)', async () => {
+  assert.ok(listAdapters().some(a => a.name === 'cloudflare-pages' && a.stub));
+  assert.ok(listAdapters().some(a => a.name === 'netlify' && !a.stub));
   const saved = { n: process.env.NETLIFY_AUTH_TOKEN, c: process.env.CLOUDFLARE_API_TOKEN };
   delete process.env.NETLIFY_AUTH_TOKEN; delete process.env.CLOUDFLARE_API_TOKEN;
-  assert.throws(() => requestDeploy({ siteDir: SITE, target: { adapter: 'netlify', siteId: 's1', token: 'pasted-in-body' } }), /NETLIFY_AUTH_TOKEN in the server environment/);
-  assert.throws(() => requestDeploy({ siteDir: SITE, target: { adapter: 'cloudflare-pages', project: 'p' } }), /CLOUDFLARE_API_TOKEN/);
-  // with a token it may be requested, still needs approval, and the stub then refuses without any network call
-  const realFetch = globalThis.fetch; let called = false; globalThis.fetch = async () => { called = true; throw new Error('no'); };
-  process.env.NETLIFY_AUTH_TOKEN = 'test-token';
   try {
-    const d = requestDeploy({ siteDir: SITE, target: { adapter: 'netlify', siteId: 's1' } });
-    assert.equal(d.status, 'pending'); assert.ok(!JSON.stringify(d).includes('test-token'));
-    const done = await approveDeploy(d.id, { approver: 'Dana' });
-    assert.equal(done.status, 'failed'); assert.match(done.error, /stub/); assert.equal(called, false);
-    assert.equal(JSON.parse(done.deliverable).outcome, 'failed');
-  } finally { globalThis.fetch = realFetch; if (saved.n) process.env.NETLIFY_AUTH_TOKEN = saved.n; else delete process.env.NETLIFY_AUTH_TOKEN; if (saved.c) process.env.CLOUDFLARE_API_TOKEN = saved.c; }
+    assert.throws(() => requestDeploy({ siteDir: SITE, target: { adapter: 'netlify', siteId: 's1', token: 'pasted-in-body' } }), /NETLIFY_AUTH_TOKEN in the server environment or a token in the key store/);
+    assert.throws(() => requestDeploy({ siteDir: SITE, target: { adapter: 'cloudflare-pages', project: 'p' } }), /CLOUDFLARE_API_TOKEN/);
+    process.env.CLOUDFLARE_API_TOKEN = 'cf'; process.env.CLOUDFLARE_ACCOUNT_ID = 'acc';
+    const realFetch = globalThis.fetch; let called = false; globalThis.fetch = async () => { called = true; throw new Error('no'); };
+    try {
+      const d = requestDeploy({ siteDir: SITE, target: { adapter: 'cloudflare-pages', project: 'p' } });
+      const done = await approveDeploy(d.id, { approver: 'Dana' });
+      assert.equal(done.status, 'failed'); assert.match(done.error, /stub/); assert.equal(called, false);
+    } finally { globalThis.fetch = realFetch; delete process.env.CLOUDFLARE_ACCOUNT_ID; }
+  } finally { if (saved.n) process.env.NETLIFY_AUTH_TOKEN = saved.n; else delete process.env.NETLIFY_AUTH_TOKEN; if (saved.c) process.env.CLOUDFLARE_API_TOKEN = saved.c; else delete process.env.CLOUDFLARE_API_TOKEN; }
+});
+
+// A fake Netlify deploy API on 127.0.0.1 (no real service is ever called): records each request, answers like the
+// documented API (POST /api/v1/sites/{id}/deploys with a zip → { id, state }, GET /api/v1/deploys/{id} → state).
+async function fakeNetlify({ failState = null, status = 200 } = {}) {
+  const { createServer } = await import('node:http');
+  const calls = [], states = new Map();
+  const srv = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      calls.push({ method: req.method, url: req.url, auth: req.headers.authorization, type: req.headers['content-type'], body });
+      const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+      if (status !== 200) return send(status, { code: status, message: 'Access Denied' });
+      let m = req.url.match(/^\/api\/v1\/sites\/([^/]+)\/deploys/);
+      if (req.method === 'POST' && m) { const id = 'dep' + calls.length; states.set(id, 0); return send(200, { id, site_id: m[1], state: 'uploading' }); }
+      m = req.url.match(/^\/api\/v1\/deploys\/([^/?]+)/);
+      if (req.method === 'GET' && m && states.has(m[1])) {
+        const n = states.get(m[1]) + 1; states.set(m[1], n);
+        const state = n < 2 ? 'processing' : failState || 'ready';
+        return send(200, { id: m[1], state, ...(state === 'error' ? { error_message: 'build failed' } : {}), ssl_url: 'https://kyma.netlify.app', deploy_ssl_url: `https://${m[1]}--kyma.netlify.app` });
+      }
+      send(404, { message: 'not found' });
+    });
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  return { base: `http://127.0.0.1:${srv.address().port}`, calls, close: () => new Promise(r => srv.close(r)) };
+}
+const withEnv = async (vars, fn) => {
+  const saved = Object.fromEntries(Object.keys(vars).map(k => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  try { return await fn(); } finally { for (const [k, v] of Object.entries(saved)) if (v == null) delete process.env[k]; else process.env[k] = v; }
+};
+
+test('netlify (round 6): the approved, hashed files go up as one zip with the server token; the signed receipt binds root and zip', async () => {
+  const api = await fakeNetlify();
+  try {
+    await withEnv({ NETLIFY_AUTH_TOKEN: 'nfp_test_token_0123456789abcdef', NETLIFY_API_BASE: api.base }, async () => {
+      const d = requestDeploy({ siteDir: SITE, target: { adapter: 'netlify', siteId: 'kyma-suites', pollMs: 20, waitMs: 5000, token: 'from-the-body' }, requestedBy: 'agent:test' });
+      assert.equal(d.status, 'pending'); assert.equal(api.calls.length, 0, 'nothing is sent before approval');
+      assert.ok(!JSON.stringify(d).includes('nfp_test_token') && !JSON.stringify(d).includes('from-the-body'), 'no token is stored');
+      const done = await approveDeploy(d.id, { approver: 'Dana' });
+      assert.equal(done.status, 'deployed', done.error);
+      const post = api.calls[0];
+      assert.equal(post.method, 'POST'); assert.match(post.url, /^\/api\/v1\/sites\/kyma-suites\/deploys\?title=/);
+      assert.equal(post.auth, 'Bearer nfp_test_token_0123456789abcdef'); assert.equal(post.type, 'application/zip');
+      // the uploaded zip is exactly the files hashed at request time
+      assert.deepEqual(post.body, zipFolder(SITE, hashSite(SITE).files));
+      assert.ok(api.calls.slice(1).every(c => c.method === 'GET' && /^\/api\/v1\/deploys\/dep1$/.test(c.url)), 'then it polls the deploy until ready');
+      assert.equal(done.result.ready, true); assert.equal(done.result.location, 'https://dep1--kyma.netlify.app'); assert.equal(done.result.netlifyDeployId, 'dep1');
+      const { createHash } = await import('node:crypto');
+      const r = JSON.parse(done.deliverable);
+      assert.equal(r.site.merkleRoot, d.siteRoot); assert.equal(r.target.adapter, 'netlify'); assert.equal(r.target.netlifyDeployId, 'dep1');
+      assert.equal(r.target.zipSha256, createHash('sha256').update(post.body).digest('hex'));
+      assert.ok(!done.deliverable.includes('nfp_test_token'), 'the token never reaches the receipt');
+      const v = verifyDeploy(d.id);
+      assert.equal(v.receipt, 'verified'); assert.equal(v.boundToSite, true); assert.equal(v.ok, true);
+    });
+  } finally { await api.close(); }
+});
+
+test('netlify: an API refusal or a failed deploy is a failed, receipted deploy; a non-loopback http API base is refused', async () => {
+  const denied = await fakeNetlify({ status: 401 });
+  try {
+    await withEnv({ NETLIFY_AUTH_TOKEN: 'nfp_bad_token_0123456789abcdef', NETLIFY_API_BASE: denied.base }, async () => {
+      const d = requestDeploy({ siteDir: SITE, target: { adapter: 'netlify', siteId: 'kyma-suites' } });
+      const done = await approveDeploy(d.id, { approver: 'Dana' });
+      assert.equal(done.status, 'failed'); assert.match(done.error, /answered 401: Access Denied/); assert.doesNotMatch(done.error, /nfp_bad/);
+      assert.equal(JSON.parse(done.deliverable).outcome, 'failed');
+    });
+  } finally { await denied.close(); }
+  const broken = await fakeNetlify({ failState: 'error' });
+  try {
+    await withEnv({ NETLIFY_AUTH_TOKEN: 'nfp_test_token_0123456789abcdef', NETLIFY_API_BASE: broken.base }, async () => {
+      const done = await approveDeploy(requestDeploy({ siteDir: SITE, target: { adapter: 'netlify', siteId: 's1', pollMs: 10 } }).id, { approver: 'Dana' });
+      assert.equal(done.status, 'failed'); assert.match(done.error, /netlify deploy dep1 failed: build failed/);
+    });
+  } finally { await broken.close(); }
+  await withEnv({ NETLIFY_AUTH_TOKEN: 'nfp_test_token_0123456789abcdef', NETLIFY_API_BASE: 'http://api.example.com' }, async () => {
+    assert.throws(() => requestDeploy({ siteDir: SITE, target: { adapter: 'netlify', siteId: 's1' } }), /NETLIFY_API_BASE must be an https/);
+  });
+  await withEnv({ NETLIFY_AUTH_TOKEN: 'x' }, async () => {
+    assert.throws(() => requestDeploy({ siteDir: SITE, target: { adapter: 'netlify', siteId: '../../etc' } }), /needs siteId/);
+  });
+});
+
+test('netlify: the token can live in the key store (sealed), and is read from there when the environment has none', async () => {
+  const { netlifyToken, saveNetlifyToken } = await import('../server/deploy-site/index.js');
+  await withEnv({ NETLIFY_AUTH_TOKEN: '' }, async () => {
+    delete process.env.NETLIFY_AUTH_TOKEN;
+    assert.throws(() => saveNetlifyToken('short'), /does not look like/);
+    saveNetlifyToken('nfp_keystore_token_0123456789abcdef');
+    assert.equal(netlifyToken(), 'nfp_keystore_token_0123456789abcdef');
+    const { KEYS_DIR } = await import('../server/key-store.js');
+    assert.ok(!readFileSync(join(KEYS_DIR, 'netlify-token.json'), 'utf8').includes('nfp_keystore_token'), 'stored sealed, not in clear text');
+  });
 });
 
 test('reject closes a request and writes nothing', () => {

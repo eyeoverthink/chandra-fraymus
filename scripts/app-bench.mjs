@@ -104,7 +104,7 @@ async function acceptance({ acceptDir, name, projectDir, runConstrained }) {
   try { await fs.access(file); } catch { return { ran: false, reason: 'no acceptance test for this spec' }; }
   try { await fs.access(path.join(projectDir, 'src', 'app.js')); } catch { return { ran: true, pass: false, tests: null, passed: 0, failed: null, failures: ['src/app.js does not exist'] }; }
   const slash = p => p.replace(/\\/g, '/');
-  const ran = await runConstrained(['--permission', `--allow-fs-read=${slash(projectDir)}`, `--allow-fs-read=${slash(acceptDir)}`, `--allow-fs-write=${slash(projectDir)}`, '--allow-net', '--test-timeout=20000', slash(file)],
+  const ran = await runConstrained(['--permission', `--allow-fs-read=${slash(projectDir)}`, `--allow-fs-read=${slash(acceptDir)}`, `--allow-fs-write=${slash(projectDir)}`, '--test-timeout=20000', slash(file)],
     projectDir, { timeoutMs: 120_000, env: { APP_DIR: projectDir } });
   const out = `${ran.stdout}\n${ran.stderr}`, counts = testCounts(out);
   const failures = [...out.matchAll(/^✖ (.+?)(?: \(\d[\d.]*ms\))?$/gm)].map(m => m[1]).filter((v, i, a) => a.indexOf(v) === i && v !== 'failing tests:').slice(0, 12);

@@ -128,8 +128,8 @@ test('a Spanish page carries no English interface strings; a locale without stri
     assert.match(h, /<html lang="es"/);
   }
   assert.match(read('es/index.html'), /property="og:locale" content="es_US"/);
-  const de = clone(); de.locales = ['en', 'de'];
-  await fails(de, /locale "de" has no built-in interface strings/);
+  const de = clone(); de.locales = ['en', 'fi'];   // round 6: de has a built-in table now; fi does not
+  await fails(de, /locale "fi" has no built-in interface strings/);
 });
 
 test('security headers: a _headers file with HSTS, CSP, nosniff, Referrer-Policy and Permissions-Policy, plus a meta CSP on every page', () => {

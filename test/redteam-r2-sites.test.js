@@ -9,7 +9,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { operatorSecret } from '../server/local-operator.js';
+import { operatorSecret, issueUiCookie, UI_COOKIE, uiCookieValue, UI_HEADER, uiHeaderToken } from '../server/local-operator.js';
 
 const free = await new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 process.env.CHANDRA_PORT = String(free);
@@ -21,6 +21,7 @@ const { localBoundary } = await import('../server/local-http.js');
 const { sitesSandbox, withSitesSandbox } = await import('../server/sites-sandbox.js');
 const { requireScopedApiAuth } = await import('../server/mcp/auth.js');
 const { installHermesRoutes } = await import('../server/hermes/free-tools.js');
+const { installUiSession, UI_SCRIPT_PATH, UI_SCRIPT_FILE } = await import('../server/static.js');
 assert.equal(PORT, free);
 
 const SLUG = 'redteam-r2-' + process.pid;
@@ -46,7 +47,10 @@ app.use('/api', (req, res, next) => requireScopedApiAuth()(req, res, next));
 app.use(express.json());
 installHermesRoutes(app, { express });
 app.post('/api/mcp/import', (req, res) => { seen.push({ origin: req.headers.origin ?? null, site: req.headers['sec-fetch-site'] ?? null }); res.json({ reached: true }); });
-app.get('/home-test', (_req, res) => res.type('html').send(`<!doctype html><script>
+// r6 H-2 / review I-3: Chandra's page = the HttpOnly cookie + the page-token script that adds X-Chandra-UI
+app.get(UI_SCRIPT_PATH, (_req, res) => res.type('application/javascript').sendFile(UI_SCRIPT_FILE));
+installUiSession(app);
+app.get('/home-test', (req, res) => issueUiCookie(req, res) && res.type('html').send(`<!doctype html><script src="${UI_SCRIPT_PATH}"></script><script>
 window.result = fetch('/api/mcp/import', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).then(r => r.status);</script>`));
 const server = await new Promise(r => { const s = app.listen(PORT, '127.0.0.1', () => r(s)); });
 const base = `http://127.0.0.1:${PORT}`;
@@ -83,8 +87,10 @@ test('R2: Origin: null admin write is refused; a same-origin one still works', a
   assert.equal((await raw('POST', '/api/mcp/import', { ...json, origin: base, 'sec-fetch-site': 'same-site' }, '{}')).status, 403);
   assert.equal((await raw('POST', '/api/mcp/import', { ...json, origin: base, 'sec-fetch-site': 'none' }, '{}')).status, 403);
   assert.equal(seen.length, 0);
-  assert.equal((await raw('POST', '/api/mcp/import', { ...json, origin: base, 'sec-fetch-site': 'same-origin' }, '{}')).status, 200, 'home screen');
-  assert.equal((await raw('POST', '/api/mcp/import', { ...json, origin: `http://127.0.0.1:5173`, 'sec-fetch-site': 'same-origin' }, '{}')).status, 200, 'Vite dev proxy');
+  assert.equal((await raw('POST', '/api/mcp/import', { ...json, origin: base, 'sec-fetch-site': 'same-origin' }, '{}')).status, 403, 'r6 H-2: the header alone is forgeable; no page cookie');
+  const page = `${UI_COOKIE}=${uiCookieValue()}`;
+  assert.equal((await raw('POST', '/api/mcp/import', { ...json, origin: base, 'sec-fetch-site': 'same-origin', cookie: page, [UI_HEADER]: uiHeaderToken() }, '{}')).status, 200, 'home screen');
+  assert.equal((await raw('POST', '/api/mcp/import', { ...json, origin: `http://127.0.0.1:5173`, 'sec-fetch-site': 'same-origin', cookie: page, [UI_HEADER]: uiHeaderToken() }, '{}')).status, 200, 'Vite dev proxy');
   // r5 R5-1: a bare non-browser loopback client is no longer the admin operator; local CLI tooling sends the operator secret
   assert.equal((await raw('POST', '/api/mcp/import', json, '{}')).status, 403, 'bare non-browser loopback client');
   assert.equal((await raw('POST', '/api/mcp/import', { ...json, 'x-chandra-operator': operatorSecret() }, '{}')).status, 200, 'CLI with the operator secret');

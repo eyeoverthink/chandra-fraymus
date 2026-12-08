@@ -25,7 +25,7 @@ export async function runAcceptance({ acceptDir, name, projectDir }) {
   runConstrained ??= (await load('agent/app-builder.js')).runConstrained;
   const slash = p => p.replace(/\\/g, '/');
   // the file is run directly (not through --test): node --test's file lookup needs reads outside the allowed folders
-  const ran = await runConstrained(['--permission', `--allow-fs-read=${slash(projectDir)}`, `--allow-fs-read=${slash(ACCEPT)}`, `--allow-fs-write=${slash(projectDir)}`, '--allow-net', '--test-timeout=20000', slash(file)],
+  const ran = await runConstrained(['--permission', `--allow-fs-read=${slash(projectDir)}`, `--allow-fs-read=${slash(ACCEPT)}`, `--allow-fs-write=${slash(projectDir)}`, '--test-timeout=20000', slash(file)],
     projectDir, { timeoutMs: 120_000, env: { APP_DIR: projectDir } });
   const out = `${ran.stdout}\n${ran.stderr}`, counts = testCounts(out);
   const failures = [...out.matchAll(/^✖ (.+?)(?: \(\d[\d.]*ms\))?$/gm)].map(m => m[1]).filter((v, i, a) => a.indexOf(v) === i && v !== 'failing tests:').slice(0, 12);

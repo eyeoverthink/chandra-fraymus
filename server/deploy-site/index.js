@@ -12,8 +12,9 @@
 //   folder      — real, offline: copies the site into a folder (a "dist" export) and writes <folder>.zip beside it
 //   git-local   — real, offline: commits the site as the tree of a branch in a LOCAL bare repository (no network;
 //                 URLs are refused). The repo can then be pushed or served by a static host that watches it.
-//   netlify, cloudflare-pages — documented stubs. Each needs an explicit token in the environment AND the approval;
-//                 even then this version refuses to call out (see describe()) — no external service is ever contacted.
+//   netlify     — real (round 6): uploads the hashed files as one zip to the Netlify deploy API and waits until the
+//                 deploy is ready; token from NETLIFY_AUTH_TOKEN or the key store, never from a request
+//   cloudflare-pages — documented stub: needs its token AND the approval, and still refuses to call out (describe()).
 //
 // The receipt also binds the quality gate the build passed (requestDeploy({ gate }) → gateRecord: pages, axe counts,
 // Lighthouse minimums, the gate JSON's sha256; null when deployed ungated) and site.json's own sha256.
@@ -31,6 +32,7 @@ import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
 import { appendChainedReceipt, signingKey, verifyReceipt } from '../fleet/receipts.js';
 import { isSecretPath } from '../secret-paths.js';
+import { KEYS_DIR, sealSecret, unsealSecret, writeSecretFile } from '../key-store.js';
 
 export class DeployError extends Error { constructor(msg, status = 400) { super(msg); this.status = status; } }
 
@@ -166,6 +168,70 @@ const hostedStub = (name, envs, needs, api) => ({
   async deploy() { throw new DeployError(`${name} adapter is a stub in this version: nothing was sent. Use the folder or git-local target, then upload with the host's CLI.`, 501); },
 });
 
+// ── Netlify (round 6, real): zip upload to the Netlify deploy API ─────────────────────────────────────────────────────
+// POST {api}/api/v1/sites/{siteId}/deploys with the site as a zip (Content-Type: application/zip, Bearer token), then
+// GET {api}/api/v1/deploys/{id} until its state is "ready" (or "error", or waitMs passes). The zip holds exactly the
+// files hashed at request time (approveDeploy re-hashes first), so the receipt's Merkle root and zipSha256 describe
+// what Netlify received. The token comes only from the server: NETLIFY_AUTH_TOKEN, else data/keys/netlify-token.json
+// ({ v: 1, token: <sealSecret> }, owner-only ACL; saveNetlifyToken writes it). Never from a request body, never logged,
+// never in the receipt. NETLIFY_API_BASE may point the adapter at another API origin (https, or http on loopback only:
+// the tests' fake server); the real default is https://api.netlify.com.
+export const NETLIFY_TOKEN_FILE = 'netlify-token.json';
+export function netlifyToken(env = process.env) {
+  if (env.NETLIFY_AUTH_TOKEN) return String(env.NETLIFY_AUTH_TOKEN).trim();
+  try { const f = join(KEYS_DIR, NETLIFY_TOKEN_FILE); if (existsSync(f)) return unsealSecret(JSON.parse(readFileSync(f, 'utf8')).token).toString('utf8').trim() || null; } catch { /* unreadable: treated as absent */ }
+  return null;
+}
+/** Store a Netlify personal access token in the key store (sealed, owner-only). */
+export function saveNetlifyToken(token) {
+  const t = String(token || '').trim();
+  if (!/^[A-Za-z0-9_-]{20,200}$/.test(t)) throw new DeployError('that does not look like a Netlify personal access token');
+  writeSecretFile(NETLIFY_TOKEN_FILE, JSON.stringify({ v: 1, token: sealSecret(Buffer.from(t, 'utf8')), note: 'Netlify personal access token for site deploys (server/deploy-site)' }));
+  return true;
+}
+export function netlifyApiBase(env = process.env) {
+  const raw = String(env.NETLIFY_API_BASE || 'https://api.netlify.com').replace(/\/+$/, '');
+  let u; try { u = new URL(raw); } catch { return null; }
+  const loop = ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
+  return u.protocol === 'https:' || (u.protocol === 'http:' && loop) ? u.origin : null;
+}
+const netlifyAdapter = {
+  name: 'netlify', local: false,
+  describe: 'Upload the site to a Netlify site as one zip (Netlify deploy API), after a person approves, then wait until Netlify reports the deploy ready. Needs NETLIFY_AUTH_TOKEN (or the key store) and target.siteId (the Netlify site id or its *.netlify.app name).',
+  check(target) {
+    const p = [];
+    if (!netlifyToken()) p.push('netlify needs NETLIFY_AUTH_TOKEN in the server environment or a token in the key store (saveNetlifyToken); tokens are never taken from a request');
+    if (!target.siteId || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(String(target.siteId))) p.push('netlify target needs siteId (the site id, or its name such as my-site.netlify.app)');
+    if (!netlifyApiBase()) p.push('NETLIFY_API_BASE must be an https:// origin (http:// only on 127.0.0.1 / localhost)');
+    return p;
+  },
+  async deploy({ siteDir, target, hash, id }) {
+    const base = netlifyApiBase(), token = netlifyToken();
+    const auth = { Authorization: `Bearer ${token}`, 'User-Agent': 'chandra-site-deploy' };
+    const zip = zipFolder(siteDir, hash.files);
+    const call = async (method, path, body, headers = {}) => {
+      let res;
+      try { res = await fetch(`${base}${path}`, { method, headers: { ...auth, ...headers }, body, signal: AbortSignal.timeout(Number(target.timeoutMs) > 0 ? Math.min(600_000, Number(target.timeoutMs)) : 120_000) }); }
+      catch (e) { throw new DeployError(`netlify ${method} ${path} failed: ${e.cause?.code || e.name || 'network error'}`, 502); }
+      const text = await res.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* not JSON */ }
+      if (!res.ok) throw new DeployError(`netlify ${method} ${path} answered ${res.status}: ${String(json?.message || text || res.statusText).slice(0, 200)}`, 502);
+      return json || {};
+    };
+    const title = encodeURIComponent(`chandra ${id} ${hash.root.slice(0, 12)}`);
+    let d = await call('POST', `/api/v1/sites/${encodeURIComponent(target.siteId)}/deploys?title=${title}`, zip, { 'Content-Type': 'application/zip' });
+    if (!d.id) throw new DeployError('netlify did not return a deploy id', 502);
+    const until = Date.now() + Math.min(600_000, Math.max(0, Number(target.waitMs ?? 120_000)));
+    const pause = Math.max(10, Math.min(10_000, Number(target.pollMs ?? 2000)));
+    while (!['ready', 'error'].includes(d.state) && Date.now() < until) {
+      await new Promise(r => setTimeout(r, pause));
+      d = await call('GET', `/api/v1/deploys/${encodeURIComponent(d.id)}`);
+    }
+    if (d.state === 'error') throw new DeployError(`netlify deploy ${d.id} failed: ${String(d.error_message || 'error').slice(0, 200)}`, 502);
+    return { location: d.deploy_ssl_url || d.ssl_url || d.url || null, siteUrl: d.ssl_url || d.url || null, netlifyDeployId: d.id, state: d.state || 'unknown', ready: d.state === 'ready', zipSha256: sha256(zip).toString('hex'), zipBytes: zip.length };
+  },
+};
+
 const ADAPTERS = new Map();
 export function registerAdapter(a) {
   if (!a?.name || typeof a.check !== 'function' || typeof a.deploy !== 'function') throw new Error('an adapter needs name, check(target) and deploy(ctx)');
@@ -173,7 +239,7 @@ export function registerAdapter(a) {
 }
 registerAdapter(folderAdapter);
 registerAdapter(gitLocalAdapter);
-registerAdapter(hostedStub('netlify', ['NETLIFY_AUTH_TOKEN'], ['siteId'], 'POST https://api.netlify.com/api/v1/sites/{siteId}/deploys with a {path: sha1} file digest, then PUT each missing file'));
+registerAdapter(netlifyAdapter);
 registerAdapter(hostedStub('cloudflare-pages', ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'], ['project'], 'POST https://api.cloudflare.com/client/v4/accounts/{account}/pages/projects/{project}/deployments (Direct Upload manifest)'));
 export const listAdapters = () => [...ADAPTERS.values()].map(a => ({ name: a.name, local: !!a.local, stub: !!a.stub, describe: a.describe }));
 
@@ -264,7 +330,7 @@ export async function approveDeploy(id, { approver } = {}) {
     site: { merkleRoot: hash.root, files: hash.count, bytes: hash.bytes, siteJsonSha256: siteJson ? siteJson.sha256 : null, hashing: 'sha256; leaf=H(0x00|path|0x00|H(file)), node=H(0x01|L|R)' },
     gate: meta.gate ?? null,
     ...(meta.rollbackOf ? { rollbackOf: meta.rollbackOf } : {}),
-    target: { adapter: a.name, ...cleanTarget(target), ...(result ? { location: result.location, ...(result.commit ? { commit: result.commit, branch: result.branch } : {}), ...(result.zipSha256 ? { zipSha256: result.zipSha256 } : {}) } : {}) },
+    target: { adapter: a.name, ...cleanTarget(target), ...(result ? { location: result.location, ...(result.commit ? { commit: result.commit, branch: result.branch } : {}), ...(result.zipSha256 ? { zipSha256: result.zipSha256, zipBytes: result.zipBytes } : {}), ...(result.netlifyDeployId ? { netlifyDeployId: result.netlifyDeployId, state: result.state } : {}) } : {}) },
     approver, approvedAt: iso(t), requestedBy: row.requested_by, requestedAt: iso(row.created_at), ...(error ? { error } : {}),
   };
   const events = [
@@ -360,7 +426,7 @@ export function installSiteDeployRoutes(app) {
 export function createSiteDeployTools() {
   return [{
     name: 'sites.deploy_request', group: 'skill', risk: 'low',
-    description: 'Ask to deploy a built static site (data/sites/<site>) to a target: "folder" (export + zip under data/site-exports) or "git-local" (a branch in a local bare repo under data/site-repos); netlify/cloudflare-pages are stubs. This only creates a PENDING request with the site\'s Merkle root: a person must approve it (Site CMS panel or POST /api/sites/deploy/<id>/approve) before anything is written, and the deploy is then receipted (signed SVA-ER/1).',
+    description: 'Ask to deploy a built static site (data/sites/<site>) to a target: "folder" (export + zip under data/site-exports), "git-local" (a branch in a local bare repo under data/site-repos) or "netlify" (zip upload to a Netlify site: target siteId; the token comes from the server); cloudflare-pages is a stub. This only creates a PENDING request with the site\'s Merkle root: a person must approve it (Site CMS panel or POST /api/sites/deploy/<id>/approve) before anything is written, and the deploy is then receipted (signed SVA-ER/1).',
     parameters: { type: 'object', properties: { site: { type: 'string', description: 'site slug under data/sites' }, adapter: { type: 'string', enum: ['folder', 'git-local', 'netlify', 'cloudflare-pages'] }, name: { type: 'string', description: 'export folder / repo name (default: the site slug)' }, branch: { type: 'string' }, note: { type: 'string' } }, required: ['site', 'adapter'] },
     execute: async ({ args = {}, agentId = null } = {}) => {
       try {

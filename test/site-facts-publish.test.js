@@ -113,11 +113,15 @@ test('2 layout (headless Chromium): no overlapping boxes in header or footer at 
   assert.ok(bad[0].overlaps.some(o => /footer: b .*overlaps|wider than the footer/.test(o)), JSON.stringify(bad));
 });
 
-test('3 ZIP sort: with no covering table it turns itself off with a build warning (not a failure); an explicit table still must cover', async () => {
+test('3 ZIP sort: Portland sorts by ZIP3 area (round 6); a clinic outside the US/Canada turns it off with a warning; an explicit table still must cover', async () => {
   const finder = mer.spec.pages.find(p => p.id === 'clinics').sections.find(s => s.type === 'clinicFinder');
   assert.equal(finder.nearby, true, 'the brief default asks for distance sort');
-  assert.ok(mBuild.warnings.some(w => /sort by distance is off: no bundled postal-code table covers downtown \(97204\), gresham \(97030\)/.test(w)), mBuild.warnings.join('\n'));
-  assert.doesNotMatch(read(MOUT, 'en/find-a-clinic/index.html'), /data-dist/);
+  assert.ok(!mBuild.warnings.some(w => /sort by distance is off/.test(w)), mBuild.warnings.join('\n'));
+  assert.match(read(MOUT, 'en/find-a-clinic/index.html'), /data-dist/);
+  const abroad = clone(mer.spec); abroad.pages.find(p => p.id === 'clinics').sections.find(s => s.type === 'clinicFinder').items[1].address.postalCode = '1100-053';
+  const abroadBuild = await buildSite(abroad, { outDir: join(ROOT, 'zip-abroad'), baseDir: join(ROOT, 'mer-img') });
+  assert.ok(abroadBuild.warnings.some(w => /sort by distance is off: no bundled postal-code table covers gresham \(1100-053\)/.test(w)), abroadBuild.warnings.join('\n'));
+  assert.doesNotMatch(read(join(ROOT, 'zip-abroad'), 'en/find-a-clinic/index.html'), /data-dist/);
   const explicit = clone(mer.spec); explicit.pages.find(p => p.id === 'clinics').sections.find(s => s.type === 'clinicFinder').nearby = { table: 'us-az-phoenix' };
   await assert.rejects(buildSite(explicit, { outDir: join(ROOT, 'zip-explicit'), baseDir: join(ROOT, 'mer-img') }), e => e instanceof SiteBuildError && e.problems.some(p => /postal code "97204" is not in us-az-phoenix/.test(p)));
 });
@@ -128,16 +132,17 @@ test('4 no model: the preview builds with untranslated strings marked [EN]; only
   assert.deepEqual(aur.spec.brand.tagline.fr, { text: 'Three houses on the Mediterranean, kept like homes.', needsTranslation: true, from: 'en' });
   assert.equal(aBuild.translations.needsTranslation, aur.report.needsTranslation);
   const fr = read(AOUT, 'fr/index.html');
-  assert.match(fr, /<h1[^>]*>\[EN\] Three houses on the Mediterranean/);
+  assert.match(fr, /<h1[^>]*><span lang="en" dir="ltr">\[EN\] Three houses on the Mediterranean/);
   assert.match(fr, /class="wrap preview-banner"[^>]*>.*texte\(s\) de cette page sont affichés en anglais/s);
   const pp = publishProblems(aur.spec);
   assert.ok(pp.some(p => /have no "fr" text yet and are shown in "en".*Fix: type the fr text for each in the Site CMS.*or start the model pool/.test(p)), pp.join('\n'));
-  // a locale with no built-in interface strings previews too (English chrome, flagged) and publish names that fix
-  const de = await briefToSpec({ vertical: 'restaurant', brand: { name: 'Zur Goldenen Gans' }, locales: ['de', 'en'], contact: { address: { street: 'Torstraße 1', city: 'Berlin', postalCode: '10119', country: 'DE' } } }, { imageDir: join(ROOT, 'de-img') });
-  assert.deepEqual(de.report.uiNeedsTranslation, ['de']);
+  // a locale with no built-in interface strings (Finnish; de has one since round 6) previews too (English chrome,
+  // flagged) and publish names that fix
+  const de = await briefToSpec({ vertical: 'restaurant', brand: { name: 'Zur Goldenen Gans' }, locales: ['fi', 'en'], contact: { address: { street: 'Torstraße 1', city: 'Berlin', postalCode: '10119', country: 'DE' } } }, { imageDir: join(ROOT, 'de-img') });
+  assert.deepEqual(de.report.uiNeedsTranslation, ['fi']);
   const deBuild = await buildSite(de.spec, { outDir: join(ROOT, 'de-site'), baseDir: join(ROOT, 'de-img') });
   assert.equal(deBuild.publishable, false);
-  assert.ok(publishProblems(de.spec).some(p => /locale "de": the menu, buttons and form labels are English copies\. Fix: add spec\.ui\.de/.test(p)));
+  assert.ok(publishProblems(de.spec).some(p => /locale "fi": the menu, buttons and form labels are English copies\. Fix: add spec\.ui\.fi/.test(p)));
   // CMS: the review list carries the untranslated strings; typing the fr text clears one
   const slug = 'facts-aurelia';
   await createSiteFromBrief(slug, AURELIA_EN_ONLY, { by: 'test' });

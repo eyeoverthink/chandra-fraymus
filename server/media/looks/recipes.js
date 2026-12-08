@@ -164,7 +164,7 @@ const SMALL_SUBJECT = 'tiny figures, distant figures, figures far away, extreme 
 export const CHECKPOINT_RECIPES = Object.freeze({ 'pastoral-anime': ANIME, 'classic-manga': ANIME, 'retro-robot-anime': ANIME, 'shonen-action': ANIME });
 
 // Characters owned by a franchise: never drawn, the subject becomes an original character
-const FRANCHISE_CHARACTERS = ['goku', 'vegeta', 'gohan', 'piccolo', 'frieza', 'trunks', 'krillin', 'bulma', 'astro boy', 'astroboy', 'mighty atom', 'totoro', 'chihiro', 'ponyo', 'nausicaa', 'ashitaka', 'spider-man', 'spiderman', 'miles morales', 'gwen stacy', 'spider-gwen', 'jinx', 'ekko', 'caitlyn', 'samurai jack', 'kubo', 'wirt', 'pikachu', 'mickey mouse', 'naruto', 'luffy', 'sailor moon', 'black jack', 'kimba', 'leo the lion', 'princess knight',
+export const FRANCHISE_CHARACTERS = ['goku', 'vegeta', 'gohan', 'piccolo', 'frieza', 'trunks', 'krillin', 'bulma', 'astro boy', 'astroboy', 'mighty atom', 'totoro', 'chihiro', 'ponyo', 'nausicaa', 'ashitaka', 'spider-man', 'spiderman', 'miles morales', 'gwen stacy', 'spider-gwen', 'jinx', 'ekko', 'caitlyn', 'samurai jack', 'kubo', 'wirt', 'pikachu', 'mickey mouse', 'naruto', 'luffy', 'sailor moon', 'black jack', 'kimba', 'leo the lion', 'princess knight',
   // added with the new universes (2026-11-14)
   'homer simpson', 'bart simpson', 'marge simpson', 'lisa simpson', 'maggie simpson', 'mr burns', 'ned flanders', 'krusty the clown',
   'buzz lightyear', 'lightning mcqueen', 'shrek', 'wall-e', 'nemo', 'mr incredible', 'mr. incredible', 'elastigirl', 'frozone', 'edna mode', 'jack-jack',

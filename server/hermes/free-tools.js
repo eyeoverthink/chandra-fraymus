@@ -498,7 +498,7 @@ export function createHermesTools() {
             const ss = await import('../media/site-spec.js');
             const media = join(cms.siteDir(slug), 'media');
             mkdirSync(media, { recursive: true });
-            const r = await ss.briefToSpec(b, { imageDir: media, useModel: !!a.use_model, strictTranslations });
+            const r = await ss.briefToSpec(b, { imageDir: media, useModel: a.use_model === false ? false : a.use_model ? true : 'auto', strictTranslations });
             spec = r.spec; brief = r.report; baseDir = media; fromBrief = true;
           } catch (e) { return { error: clip(e.message, 1500), problems: e.problems }; }
         }

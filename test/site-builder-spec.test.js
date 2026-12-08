@@ -45,17 +45,17 @@ for (const v of VERTICALS) {
 }
 
 test('a locale the starters do not cover: without a model the preview builds with the strings marked needsTranslation; publish refuses them', async () => {
-  const { spec, report } = await briefToSpec({ ...BRIEFS.professional, locales: ['en', 'de'] }, { imageDir: join(ROOT, 'de', 'img') });
+  const { spec, report } = await briefToSpec({ ...BRIEFS.professional, locales: ['en', 'fi'] }, { imageDir: join(ROOT, 'fi', 'img') });
   assert.ok(report.untranslated > 20, String(report.untranslated));
   assert.equal(report.needsTranslation, report.untranslated);
-  assert.deepEqual(report.uiNeedsTranslation, ['de']);
-  const build = await buildSite(spec, { outDir: join(ROOT, 'de', 'site'), baseDir: join(ROOT, 'de', 'img') });
+  assert.deepEqual(report.uiNeedsTranslation, ['fi']);
+  const build = await buildSite(spec, { outDir: join(ROOT, 'fi', 'site'), baseDir: join(ROOT, 'fi', 'img') });
   assert.equal(build.translations.needsTranslation, report.untranslated);
-  assert.match(readFileSync(join(ROOT, 'de', 'site', 'de', 'index.html'), 'utf8'), /\[EN\] /);
-  await assert.rejects(buildSite(spec, { outDir: join(ROOT, 'de', 'site2'), baseDir: join(ROOT, 'de', 'img'), publish: true }), e => e instanceof SiteBuildError && e.problems.some(p => /publish blocked: \d+ string\(s\) have no "de" text yet/.test(p)) && e.problems.some(p => /locale "de": the menu/.test(p)));
+  assert.match(readFileSync(join(ROOT, 'fi', 'site', 'fi', 'index.html'), 'utf8'), /\[EN\] /);
+  await assert.rejects(buildSite(spec, { outDir: join(ROOT, 'fi', 'site2'), baseDir: join(ROOT, 'fi', 'img'), publish: true }), e => e instanceof SiteBuildError && e.problems.some(p => /publish blocked: \d+ string\(s\) have no "fi" text yet/.test(p)) && e.problems.some(p => /locale "fi": the menu/.test(p)));
   // a raw spec with a cell simply missing still fails the build (no fallback outside the needsTranslation marker)
-  const raw = JSON.parse(JSON.stringify(spec)); delete raw.pages[0].description.de;
-  await assert.rejects(buildSite(raw, { outDir: join(ROOT, 'de', 'site3'), baseDir: join(ROOT, 'de', 'img') }), e => e instanceof SiteBuildError && e.problems.some(p => /pages\[0\]\.description: no text for "de"/.test(p)));
+  const raw = JSON.parse(JSON.stringify(spec)); delete raw.pages[0].description.fi;
+  await assert.rejects(buildSite(raw, { outDir: join(ROOT, 'fi', 'site3'), baseDir: join(ROOT, 'fi', 'img') }), e => e instanceof SiteBuildError && e.problems.some(p => /pages\[0\]\.description: no text for "fi"/.test(p)));
 });
 
 test('translation: missing locales are filled by the model and marked needsReview; the build passes and counts them; strict refuses', async () => {

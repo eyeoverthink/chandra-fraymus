@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, writeFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { once } from 'node:events';
-import { installStatic } from '../server/static.js';
+import { installStatic, withUiScript } from '../server/static.js';
 
 const html = '<!doctype html><title>My AI Partner</title><script type="module" src="/partner/assets/chat.js"></script><link rel="stylesheet" href="/partner/assets/chat.css"><div id="root"></div>';
 
@@ -54,9 +54,9 @@ test('production root serves the canonical full-screen companion with its existi
   assert.equal(root.redirected, false);
   assert.match(root.headers.get('content-type'), /text\/html/);
   assert.equal(root.headers.get('cache-control'), 'no-cache');
-  assert.equal(await root.text(), html);
-  assert.equal(await (await fetch(origin + '/partner/')).text(), html);
-  assert.equal(await (await fetch(origin + '/index.html')).text(), html);
+  assert.equal(await root.text(), withUiScript(html));
+  assert.equal(await (await fetch(origin + '/partner/')).text(), withUiScript(html));
+  assert.equal(await (await fetch(origin + '/index.html')).text(), withUiScript(html));
   const asset = await fetch(origin + '/partner/assets/chat.js');
   assert.equal(asset.status, 200);
   assert.equal(await asset.text(), 'export const app = "canonical companion";');
@@ -74,8 +74,8 @@ test('partner compatibility redirects once while preserving query and serves its
   const page = await fetch(origin + '/partner/?source=saved-link', { redirect: 'manual' });
   assert.equal(page.status, 200);
   assert.equal(page.redirected, false);
-  assert.equal(await page.text(), html);
-  assert.equal(await (await fetch(origin + '/partner/index.html')).text(), html);
+  assert.equal(await page.text(), withUiScript(html));
+  assert.equal(await (await fetch(origin + '/partner/index.html')).text(), withUiScript(html));
 });
 
 test('removed pages and old client bundles are unreachable without swallowing API or asset failures', async t => {
@@ -107,6 +107,6 @@ test('missing companion build fails clearly and never serves an old dashboard or
 test('development keeps the companion and assets available for the Vite handoff', async t => {
   const { origin } = await fixture(t, { production: false });
   assert.equal((await fetch(origin)).status, 404);
-  assert.equal(await (await fetch(origin + '/partner/')).text(), html);
+  assert.equal(await (await fetch(origin + '/partner/')).text(), withUiScript(html));
   assert.equal((await fetch(origin + '/partner/assets/chat.js')).status, 200);
 });

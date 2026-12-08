@@ -8,17 +8,20 @@
 // reads/writes only inside the project, no child processes, minimal env; see permissionTestArgs).
 //
 // Honest limits: the Docker code sandbox runs code without host mounts, so it cannot see the project; tests therefore run
-// on this computer, confined by Node's permission model (the network stays open: the apps listen on a port). Packages
+// on this computer, confined by Node's permission model with NO network (gauntlet r6 H-1: the apps' own HTTP tests are
+// served in-process by sandbox-loopback.mjs; Node refuses every real socket). Packages
 // are not installed unless the request asks for it (then `npm install --ignore-scripts`, also listed in the approval).
 // One fix round is attempted when tests fail. Nothing is pushed or deployed.
 import { randomUUID, createHash } from 'node:crypto';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as fs from 'node:fs/promises';
 import { runFile, findNpmCli } from '../safe-exec.js';
 import { allowedRelative } from './workspace.js';
 import { normalizePlanEntries, PLAN_OPS } from './plan-approval.js';
 import { AgentError, fail } from './schema.js';
 import { beginSandboxedRun, sandboxChildEnv } from '../local-operator.js';
+import { DATA_DIR } from '../config.js';
 import { writeStarterProject, starterNote, fixProjectEsm, importProblems, retryGoal, createFilesGoal, filesMentioned } from './app-starter.js';
 
 const TERMINAL_RUN = new Set(['completed', 'failed', 'cancelled']);
@@ -32,42 +35,114 @@ function minimalEnv(extra = {}) {
   for (const key of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'LANG', 'ComSpec', 'PATHEXT']) if (process.env[key]) env[key] = process.env[key];
   return sandboxChildEnv({ ...env, ...extra });   // r5 R5-1: marker on, never the operator secret or an API token
 }
+/**
+ * An empty folder outside every project, used as core.hooksPath (r6 review I-2): a sandboxed test can write anything
+ * inside the project — .git/hooks included — and the builder's own `git add`/`commit` run unsandboxed afterwards, so
+ * the project's hooks are never run. (`--no-verify` alone skips only pre-commit/commit-msg; post-commit still ran.)
+ */
+export const EMPTY_HOOKS_DIR = path.join(DATA_DIR, 'app-builder', 'no-hooks');
+/** Config the builder's git always overrides on the command line (command-line -c beats the repository's .git/config). */
+export const GIT_SAFE_CONFIG = ['core.fsmonitor=false', 'core.autocrlf=false', `core.hooksPath=${EMPTY_HOOKS_DIR.replace(/\\/g, '/')}`, 'commit.gpgsign=false', 'tag.gpgsign=false', 'core.sshCommand=', 'protocol.allow=never'];
 export async function defaultGit(args, cwd) {
-  const argv = ['-c', 'core.fsmonitor=false', '-c', 'core.autocrlf=false', '-c', 'user.name=Chandra App Builder', '-c', 'user.email=app-builder@chandra.local', ...args];
-  return runFile('git', argv, { cwd, timeout: 60_000, env: minimalEnv({ GIT_TERMINAL_PROMPT: '0' }), maxBuffer: 4 * 1024 * 1024 });
+  await fs.mkdir(EMPTY_HOOKS_DIR, { recursive: true });
+  const argv = [...GIT_SAFE_CONFIG.flatMap(c => ['-c', c]), '-c', 'user.name=Chandra App Builder', '-c', 'user.email=app-builder@chandra.local', ...args];
+  return runFile('git', argv, { cwd, timeout: 60_000, env: minimalEnv({ GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1' }), maxBuffer: 4 * 1024 * 1024 });
+}
+
+/**
+ * r6 review I-2: what in a project decides what git RUNS — .git/config (filters, hooksPath, gpg.program, includes …),
+ * .git/config.worktree, .git/info/attributes, .git/commondir, whether .git is still a folder, the hooks folder, and every
+ * .gitattributes in the tree (a filter attribute names a driver the config defines). Hashed before and after the
+ * sandboxed test run; if any of it changed, the builder refuses to run git there again.
+ */
+export async function gitControlSnapshot(cwd) {
+  const out = {};
+  const hash = buf => createHash('sha256').update(buf).digest('hex');
+  const one = async rel => { try { out[rel] = hash(await fs.readFile(path.join(cwd, rel))); } catch (e) { out[rel] = e.code === 'ENOENT' ? null : `error:${e.code}`; } };
+  try { const st = await fs.lstat(path.join(cwd, '.git')); out['.git'] = st.isDirectory() ? 'dir' : st.isSymbolicLink() ? 'symlink' : 'file'; } catch { out['.git'] = null; }
+  for (const rel of ['.git/config', '.git/config.worktree', '.git/info/attributes', '.git/commondir']) await one(rel);
+  try { out['.git/hooks/'] = (await fs.readdir(path.join(cwd, '.git', 'hooks'))).filter(n => !n.endsWith('.sample')).sort().join(','); } catch { out['.git/hooks/'] = null; }
+  const walk = async (dir, rel, depth) => {
+    if (depth > 12) return;
+    let entries = [];
+    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.name === '.git' || e.name === 'node_modules') continue;
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) await walk(path.join(dir, e.name), r, depth + 1);
+      else if (e.name === '.gitattributes') await one(r);
+    }
+  };
+  await walk(cwd, '', 0);
+  return out;
+}
+/** The keys whose value differs between two snapshots ([] when nothing that steers git changed). */
+export function gitControlChanges(before, after) {
+  return [...new Set([...Object.keys(before || {}), ...Object.keys(after || {})])].filter(k => (before?.[k] ?? null) !== (after?.[k] ?? null)).sort();
 }
 /**
  * The argv that runs a project's tests under Node's permission model (gauntlet r4 security V-1: model-written `npm test`
  * ran on the host as the user and could read data/keys and unwrap the DPAPI-protected key through PowerShell). File reads
  * and writes are limited to the project folder; child processes, worker threads, addons, FFI, WASI and the inspector are
- * all denied (--permission denies whatever is not allowed). The network stays allowed because the apps are HTTP servers
- * their tests listen on; Node's --allow-net is all-or-nothing. --test-isolation=none runs the test files in this one
- * process, since the default isolation would spawn a child per file.
+ * all denied (--permission denies whatever is not allowed).
  *
- * Requires Node >= 25 (package.json engines): older Node rejects --allow-net / --test-isolation=none. Use
- * permissionFlagSupport() before measuring a live permission run in CI.
+ * The network is denied too (gauntlet r6 security H-1, 2026-12-08). Until then the tests ran with --allow-net, which is
+ * all-or-nothing: a model-written test could read and run Chandra's loopback API (GETs, POST /api/agent/runs,
+ * /api/command) and send what it read to the internet. Without --allow-net Node refuses every listen, connect and DNS
+ * lookup; the apps' own HTTP tests still work because sandbox-loopback.mjs (preloaded by runConstrained) serves
+ * `server.listen(0)` + `fetch`/`http.request` to that port in memory. --test-isolation=none runs the test files in this
+ * one process, since the default isolation would spawn a child per file.
+ *
+ * Requires Node >= 25 (package.json engines): older Node has no network permission and rejects --test-isolation=none.
+ * Use permissionFlagSupport() before measuring a live permission run in CI.
  */
 export function permissionTestArgs(cwd, files = []) {
-  return ['--permission', `--allow-fs-read=${cwd}`, `--allow-fs-write=${cwd}`, '--allow-net', '--test-isolation=none', '--test', '--test-timeout=60000', ...files];
+  return ['--permission', `--allow-fs-read=${cwd}`, `--allow-fs-write=${cwd}`, '--test-isolation=none', '--test', '--test-timeout=60000', ...files];
 }
-/** Whether this Node can run the builder's permission-model test argv (engines: >=25). */
+/** Whether this Node can run the builder's permission-model test argv (engines: >=25: network permission, --test-isolation=none). */
 export function permissionFlagSupport(version = process.versions.node) {
   const major = Number(String(version).split('.')[0]);
   const ready = Number.isFinite(major) && major >= 25;
-  return { node: String(version), nodeMajor: Number.isFinite(major) ? major : null, allowNet: ready, testIsolationNone: ready, ready, enginesRequired: '>=25.0.0' };
+  return { node: String(version), nodeMajor: Number.isFinite(major) ? major : null, netPermission: ready, allowNet: false, testIsolationNone: ready, ready, enginesRequired: '>=25.0.0' };
+}
+/** The preload that serves a test's own HTTP server in-process (no sockets). Not a security boundary: see that file. */
+export const SANDBOX_LOOPBACK_FILE = fileURLToPath(new URL('./sandbox-loopback.mjs', import.meta.url));
+/** The flags every sandboxed test process gets: read access to the preload, and the preload itself. */
+export function sandboxLoopbackArgs() {
+  return [`--allow-fs-read=${SANDBOX_LOOPBACK_FILE}`, `--import=${pathToFileURL(SANDBOX_LOOPBACK_FILE).href}`];
+}
+/** Grants a sandboxed run may never carry, whoever asks for them (app-bench and forge acceptance used to pass --allow-net). */
+const FORBIDDEN_FLAG = /^--(allow-net|allow-child-process|allow-worker|allow-addons|allow-wasi|allow-inspector|allow-ffi)(=|$)/i;
+/**
+ * The argv runConstrained actually starts: it must begin with `--permission` (otherwise refused, never run unconfined),
+ * every network / child-process / worker / addon / WASI / inspector grant is dropped, and the in-process loopback
+ * preload goes right after --permission.
+ */
+export function sandboxedArgv(args) {
+  const list = (args || []).map(String);
+  if (list[0] !== '--permission') throw Object.assign(new Error('a sandboxed test run must start with --permission; not running it'), { code: 'sandbox_unavailable' });
+  return ['--permission', ...sandboxLoopbackArgs(), ...list.slice(1).filter(a => !FORBIDDEN_FLAG.test(a))];
 }
 export const TEST_TMP = '.test-tmp';
-/** Run `node <args>` in cwd with only PATH/SYSTEMROOT and a temp folder inside the project (removed afterwards). */
+/**
+ * Run `node <args>` in cwd with only PATH/SYSTEMROOT and a temp folder inside the project (removed afterwards), under the
+ * permission model with no network (sandboxedArgv). Refuses — never runs — when this Node cannot sandbox.
+ */
 export async function runConstrained(args, cwd, { timeoutMs = 180_000, env = {} } = {}) {
+  const support = permissionFlagSupport();
+  if (!support.ready) return { ok: false, exitCode: null, stdout: '', stderr: `Node ${support.node} cannot sandbox tests (need ${support.enginesRequired}); not running them`, unavailable: true, permissionUnsupported: true };
+  let argv;
+  try { argv = sandboxedArgv(args); } catch (error) { return { ok: false, exitCode: null, stdout: '', stderr: error.message, unavailable: true }; }
   const tmp = path.join(cwd, TEST_TMP);
   await fs.mkdir(tmp, { recursive: true });
   const base = {};
   for (const key of ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT']) if (process.env[key]) base[key] = process.env[key];
-  // r5 R5-1: --allow-net is all-or-nothing, so the child can reach Chandra on loopback. It gets the sandbox marker and no
-  // operator secret, and while it runs the browser shortcut for tokenless admin writes is suspended (server/local-operator.js).
+  // r6 H-1: the child has no network at all. Belt and braces: it still gets the sandbox marker and never the operator
+  // secret, and while it runs every tokenless loopback API request must prove it is not the child (sandboxWindowProblem
+  // in server/mcp/auth.js).
   const endSandbox = beginSandboxedRun();
   try {
-    const { stdout, stderr } = await runFile(process.execPath, args, { cwd, timeout: timeoutMs, env: sandboxChildEnv({ ...base, TEMP: tmp, TMP: tmp, TMPDIR: tmp, CI: '1', NO_COLOR: '1', ...env }), maxBuffer: 4 * 1024 * 1024 });
+    const { stdout, stderr } = await runFile(process.execPath, argv, { cwd, timeout: timeoutMs, env: sandboxChildEnv({ ...base, TEMP: tmp, TMP: tmp, TMPDIR: tmp, CI: '1', NO_COLOR: '1', ...env }), maxBuffer: 4 * 1024 * 1024 });
     return { ok: true, exitCode: 0, stdout, stderr };
   } catch (error) { return { ok: false, exitCode: typeof error.code === 'number' ? error.code : null, timedOut: Boolean(error.killed), stdout: error.stdout ?? '', stderr: error.stderr ?? String(error.message) }; }
   finally { endSandbox(); await fs.rm(tmp, { recursive: true, force: true, maxRetries: 3 }).catch(() => {}); }
@@ -82,7 +157,7 @@ export async function defaultNpm(kind, cwd, { timeoutMs = 180_000 } = {}) {
   if (kind === 'test') {
     const support = permissionFlagSupport();
     if (!support.ready) {
-      return { ok: false, exitCode: null, stdout: '', stderr: `Node ${support.node} cannot run permission-model tests (need ${support.enginesRequired}; missing --allow-net / --test-isolation=none)`, unavailable: true, permissionUnsupported: true, sandbox: TEST_SANDBOX };
+      return { ok: false, exitCode: null, stdout: '', stderr: `Node ${support.node} cannot run permission-model tests (need ${support.enginesRequired}; no network permission / --test-isolation=none)`, unavailable: true, permissionUnsupported: true, sandbox: TEST_SANDBOX };
     }
     return { ...(await runConstrained(permissionTestArgs(cwd), cwd, { timeoutMs })), sandbox: TEST_SANDBOX };
   }
@@ -376,7 +451,7 @@ export function describeBuild({ project, milestones, runTests, installDependenci
   if (installDependencies) lines.push(`Before tests: run "npm install --ignore-scripts" in ${project}/ (downloads packages from the npm registry; their install scripts are not run).`);
   lines.push('After each milestone its files are checked (declared files exist and changed, no failed write left behind, JavaScript parses with "node --check", which runs nothing, and imports match what the other files export). A planned file the model did not create gets one extra "create" step first. Simple require()/module.exports in this ES-module project is rewritten to import/export by the builder and reported. A milestone that fails the check is retried once with the same paths, in a fresh, smaller context.');
   if (modelSwap?.allowed) lines.push('Model swap is on (operator setting CHANDRA_ALLOW_MODEL_SWAP=1): before the first load of this build\'s model, other models on that machine may be unloaded; each swap is recorded in the model pool status.');
-  if (runTests) lines.push(`After the last milestone: run the project's tests ("node --test") in ${project}/ on this computer under Node's permission model (${sandbox}): the model-written tests can read and write only ${project}/, cannot start programs (no PowerShell, no npm), worker threads or native addons, and get no environment beyond PATH and a temp folder inside the project. They CAN use the network (their app listens on a local port). ${fixRounds === 0 ? 'If they fail, the failure is reported; no fix milestone runs.' : `If they fail, ${fixRounds === 1 ? 'one fix milestone runs' : `up to ${fixRounds} fix milestones run`} with the same paths and tests run once more after each.`}`);
+  if (runTests) lines.push(`After the last milestone: run the project's tests ("node --test") in ${project}/ on this computer under Node's permission model (${sandbox}): the model-written tests can read and write only ${project}/, cannot start programs (no PowerShell, no npm), worker threads or native addons, and get no environment beyond PATH and a temp folder inside the project. They get no network at all (their own app's HTTP server is served to them in-process), and git hooks or config they write are never run (the build stops if they change them). ${fixRounds === 0 ? 'If they fail, the failure is reported; no fix milestone runs.' : `If they fail, ${fixRounds === 1 ? 'one fix milestone runs' : `up to ${fixRounds} fix milestones run`} with the same paths and tests run once more after each.`}`);
   lines.push('Any write outside these paths, and any other approval-gated tool, still stops and asks.');
   return lines;
 }
@@ -755,7 +830,16 @@ Write every file the milestone lists. Write complete, working code with no place
     const fixRounds = request.fixRounds ?? 1;
     result.testRuns = [];
     for (let round = 0; round <= fixRounds; round++) {
+      const gitBefore = await gitControlSnapshot(cwd);
       const tested = await npm('test', cwd);
+      // r6 review I-2: the model-written tests may have written .git/config, hooks or .gitattributes; the next step would
+      // be an unsandboxed `git add`/`commit` here. Stop instead, and say what changed.
+      const gitTampered = gitControlChanges(gitBefore, await gitControlSnapshot(cwd));
+      if (gitTampered.length) {
+        result.tests = { ran: true, host: true, sandboxed: Boolean(tested.sandbox), round, ok: false, gitTampered, output: tail(`${tested.stdout}\n${tested.stderr}`) };
+        result.testRuns.push({ round, ok: false, gitTampered });
+        return save({ status: 'failed', error: `The project's tests changed what git would run (${gitTampered.join(', ')}); nothing more is committed in ${request.project}/. Inspect and remove those changes by hand.` });
+      }
       // Fix rounds see only these, the model's own tests. Hidden acceptance tests (scripts/app-bench.mjs) run after the build.
       result.tests = { ran: true, host: true, sandboxed: Boolean(tested.sandbox), ...(tested.sandbox ? { sandbox: tested.sandbox } : {}), round, ok: tested.ok, exitCode: tested.exitCode, ...(tested.timedOut ? { timedOut: true } : {}), output: tail(`${tested.stdout}\n${tested.stderr}`) };
       result.testRuns.push({ round, ok: tested.ok, exitCode: tested.exitCode, ...(tested.timedOut ? { timedOut: true } : {}) });

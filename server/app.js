@@ -17,10 +17,10 @@ import { HOST, PORT, OLLAMA_URL } from './config.js';
 import { localBoundary, allowedRequest } from './local-http.js';
 import { sitesSandbox } from './sites-sandbox.js';
 import { requireScopedApiAuth, selectWsProtocol } from './mcp/auth.js';
-import { writeOperatorSecretFile } from './local-operator.js';
+import { writeOperatorSecretFile, installSelfFetchCredentials } from './local-operator.js';
 import { createUpgradeHandler } from './ws-upgrade.js';
 import { installRuntime, apiError } from './runtime.js';
-import { installStatic } from './static.js';
+import { installStatic, installUiSession } from './static.js';
 import { listenThenInitialize } from './lifecycle.js';
 import { modelForAgent, replyWithModel, setBrainMemoryBridge } from './brain.js';
 import { ingestFleetSnapshot } from './fleet.js';
@@ -38,10 +38,13 @@ import { createMapTools } from './media/map-tools.js';
 import { startNomadBridge, stopNomadBridge } from './media/nomad-bridge.js';
 import { startLibrarySync, stopLibrarySync } from './media/chandra-library-sync.js';
 import { createLooksTools } from './media/looks/index.js';
+import { createCartoonTools } from './media/cartoon/index.js';
 import { createDeliverTools } from './media/deliverables.js';
 import { createFigureTools } from './media/figures.js';
 import { createEmailTools } from './email/routes.js';
 import { createSupportFleetTools } from './support/routes.js';
+import { createClinicTools } from './clinic/tools.js';
+import { createSmsTools } from './messaging/sms.js';
 import { createSocialTools } from './browser/social-routes.js';
 import { createCastTools } from './cast/routes.js';
 import { createForgeTools } from './forge/routes.js';
@@ -106,6 +109,9 @@ app.use('/api/voice/listen', express.json({ limit: '6mb' }));
 app.use(/^\/api\/sites\/cms\/[^/]+\/images\/?$/, express.json({ limit: '6mb' }));   // Site CMS uploads: ≤ 4 MiB image, base64
 app.use(express.json({ limit: '1mb' }));
 
+// r6 H-1: this process's own loopback self-calls (command-router, fleet tools, workflow nodes) carry X-Chandra-Internal,
+// so they still pass while a sandboxed app test runs and tokenless loopback requests must prove they are not that child.
+installSelfFetchCredentials(PORT);
 const server = createServer(app);
 const wss = new WebSocketServer({ noServer: true, handleProtocols: selectWsProtocol });
 // Boundary + token rule on every upgrade (server/ws-upgrade.js; same rule as /api, extension needs its pairing key)
@@ -382,6 +388,7 @@ installSiteCmsRoutes(app);
 installViralRoutes(app);
 
 // ---------- Static (production) ----------
+installUiSession(app); // GET /api/ui/session: the page cookie for tokenless admin writes (r6 H-2)
 installStatic(app);
 installReaRoutes(app); // GET /api/rea: is REA running, how many tools, which folders it may read
 installYangYinRoutes(app); // Yin ↔ Yang Sovereign Bridge routes (Walkie-Talkie, Cartridge v2, Tier-W Skills)
@@ -454,7 +461,7 @@ listenThenInitialize(server,{host:HOST,port:PORT,initialize:async()=>{
   // 2026-11-10, Vaughn's decision: the fleet gets every tool (FLEET_ALL_TOOLS=0 restores skills only).
   // Approval-labelled tools still stop for a human, and each run is offered only the most relevant
   // fleet.max_tools_per_run schemas (fleet/tool-select.js) — the registry is not the prompt.
-  try { const all = process.env.FLEET_ALL_TOOLS !== '0'; addFleetTools(all ? (runtime.fleetLoopTools || []) : (runtime.fleetTools || []).filter(t => t.group === 'skill' && t.forAllAgents)); addFleetTools(createHermesTools()); addFleetTools(createMakeTools()); addFleetTools(createMakeChainTools()); addFleetTools(createWorldTools()); addFleetTools(createTakeFilmTools()); addFleetTools(createCitationTools()); addFleetTools(createUpscaleTools()); addFleetTools(createSkillMakeTools()); addFleetTools(createGameTools()); addFleetTools(createMusicTools()); addFleetTools(createEpisodeTools()); addFleetTools(createCardLedgerTools());addFleetTools(createFraynixContinuityTools()); addFleetTools(createVideoStudioTools()); addFleetTools(createNomadLibraryTools()); addFleetTools(createKolibriTools()); addFleetTools(createMapTools()); addFleetTools(createWeatherTools()); addFleetTools(createTrafficTools()); addFleetTools(createReceiptTools()); addFleetTools(createSecurityTools()); addFleetTools(createSiteDeployTools()); try { startNomadBridge(); } catch (e) { console.error(`NOMAD bridge: ${e.message}`); } if (!process.env.NODE_TEST_CONTEXT && process.env.CHANDRA_NO_LOOPS !== '1') { try { const s = startLibrarySync(); console.log(`Chandra Library sync: ${s.on ? 'on' : `off (${s.why})`}`); } catch (e) { console.error(`Chandra Library sync: ${e.message}`); } } addFleetTools(createLooksTools()); addFleetTools(createDeliverTools()); addFleetTools(createFigureTools()); addFleetTools(createEmailTools()); addFleetTools(createSocialTools()); addFleetTools(createCastTools()); addFleetTools(createForgeTools()); addFleetTools(createWorldObservationTools()); addFleetTools(createChannelReportTools()); addFleetTools(createSeriesTools()); addFleetTools(createAttachmentTools(createAttachmentStore({ db }), { storeMemory: storeAgentMemory })); addFleetTools(createDreamBridgeTools()); addFleetTools(createBandTools()); addFleetTools([createChandraTransformerTool()]); addFleetTools(createRoutesTools()); createSupportFleetTools().then(t => addFleetTools(t)).catch(e => console.error(`support tools: ${e.message}`)); const n = addFleetTools(createFactTools()); console.log(`fleet: ${n} tool(s) in the run-loop registry after static skill tools`); startReaTools({ addFleetTools }).then(r => console.log(`REA: ${r.state}${r.tools ? ` — ${r.tools} tools (${r.askFirst} ask first)` : ''}${r.error ? ` (${r.error})` : ''}`)); } catch(e) { console.error(`Fleet static skill tools: ${e.message}`); }
+  try { const all = process.env.FLEET_ALL_TOOLS !== '0'; addFleetTools(all ? (runtime.fleetLoopTools || []) : (runtime.fleetTools || []).filter(t => t.group === 'skill' && t.forAllAgents)); addFleetTools(createHermesTools()); addFleetTools(createMakeTools()); addFleetTools(createMakeChainTools()); addFleetTools(createWorldTools()); addFleetTools(createTakeFilmTools()); addFleetTools(createCitationTools()); addFleetTools(createUpscaleTools()); addFleetTools(createSkillMakeTools()); addFleetTools(createGameTools()); addFleetTools(createMusicTools()); addFleetTools(createEpisodeTools()); addFleetTools(createCardLedgerTools());addFleetTools(createFraynixContinuityTools()); addFleetTools(createVideoStudioTools()); addFleetTools(createNomadLibraryTools()); addFleetTools(createKolibriTools()); addFleetTools(createMapTools()); addFleetTools(createWeatherTools()); addFleetTools(createTrafficTools()); addFleetTools(createReceiptTools()); addFleetTools(createSecurityTools()); addFleetTools(createSiteDeployTools()); try { startNomadBridge(); } catch (e) { console.error(`NOMAD bridge: ${e.message}`); } if (!process.env.NODE_TEST_CONTEXT && process.env.CHANDRA_NO_LOOPS !== '1') { try { const s = startLibrarySync(); console.log(`Chandra Library sync: ${s.on ? 'on' : `off (${s.why})`}`); } catch (e) { console.error(`Chandra Library sync: ${e.message}`); } } addFleetTools(createLooksTools()); addFleetTools(createCartoonTools()); addFleetTools(createDeliverTools()); addFleetTools(createFigureTools()); addFleetTools(createEmailTools()); addFleetTools(createSocialTools()); addFleetTools(createCastTools()); addFleetTools(createForgeTools()); addFleetTools(createWorldObservationTools()); addFleetTools(createChannelReportTools()); addFleetTools(createSeriesTools()); addFleetTools(createAttachmentTools(createAttachmentStore({ db }), { storeMemory: storeAgentMemory })); addFleetTools(createDreamBridgeTools()); addFleetTools(createBandTools()); addFleetTools([createChandraTransformerTool()]); addFleetTools(createRoutesTools()); createSupportFleetTools().then(t => addFleetTools(t)).catch(e => console.error(`support tools: ${e.message}`)); addFleetTools(createClinicTools()); addFleetTools(createSmsTools()); const n = addFleetTools(createFactTools()); console.log(`fleet: ${n} tool(s) in the run-loop registry after static skill tools`); startReaTools({ addFleetTools }).then(r => console.log(`REA: ${r.state}${r.tools ? ` — ${r.tools} tools (${r.askFirst} ask first)` : ''}${r.error ? ` (${r.error})` : ''}`)); } catch(e) { console.error(`Fleet static skill tools: ${e.message}`); }
   if (runtime.memoryBridge) setBrainMemoryBridge(runtime.memoryBridge);
   // MCP tools reach the fleet registry (with their approval labels) on connect, import and removal; the config is
   // config/mcp-servers.json (MCP_SERVERS_FILE) plus data/mcp-servers.json (imported), each server started once

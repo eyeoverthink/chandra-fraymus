@@ -30,6 +30,7 @@ import { randomUUID, randomBytes } from 'node:crypto';
 import { promisify } from 'node:util';
 import { db } from '../db.js';
 import { DATA_DIR, PORT, mayRecoverAtBoot } from '../config.js';
+import { mintPathKey } from '../local-operator.js';
 import { publish } from '../fleet/bus.js';
 import { chatOllama } from '../commerce/shared.js';
 import { noteMedia } from './media-meta.js';
@@ -43,6 +44,7 @@ import { buildPage } from './page-builder.js';
 import { pickWorker, runOnWorker, workersStatus, workersConfigured, installWorkerRoutes } from './workers.js';
 import { installVideoStudioRoutes } from './video-studio-bridge.js';
 import { installLooksRoutes } from './looks/index.js';
+import { installCartoonRoutes } from './cartoon/index.js';
 import { installSeriesRoutes, requireSeries, getSeries, withSeries, gradeToSeries } from './series.js';
 import { pixelateBuffer, STYLES } from './pixel-art.js';
 import { renderFlatFilm, checkFilm } from './flat/render.js';
@@ -305,17 +307,29 @@ process.once('exit', () => { try { child?.kill(); } catch (_) { /* process is en
 
 const STAGE_PROGRESS = { plan: 0.08, audio: 0.18, frames: 0.22, encode: 0.93 };
 
+/**
+ * The studio child's environment: a short, explicit one (a PATH for ffmpeg, nothing of the server's secrets), the voice
+ * callback URL, and (r6 review I-1) STUDIO_TTS_TOKEN — a key valid only for POSTs to this job's own voice route, so the
+ * callback still passes while a sandboxed app test runs. Call revoke() when the child is gone.
+ */
+export function studioChildEnv(id, { soundfile = 'installed', spritesPath = null, port = PORT } = {}) {
+  const voicePath = `/api/studio/create/voice/${id}`;
+  const { key, revoke } = mintPathKey(voicePath, RENDER_TIMEOUT_MS + 60_000);
+  const env = { PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', NO_PROXY: '127.0.0.1,localhost', STUDIO_TTS_URL: `http://127.0.0.1:${port}${voicePath}`, STUDIO_TTS_TOKEN: key };
+  for (const k of ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'HOME']) if (process.env[k]) env[k] = process.env[k];
+  env.PYTHONPATH = soundfile !== 'installed' ? [STUDIO_REPO, SHIM_DIR].join(delimiter) : STUDIO_REPO;
+  if (spritesPath) env.CHANDRA_SPRITES = spritesPath;
+  return { env, revoke };
+}
+
 function renderWithStudio(id, plan, scriptPath, outDir, ready, spritesPath = null, pagesOnly = false) {
   return new Promise((resolveP, reject) => {
     const args = [LAUNCHER, 'render', scriptPath, ...(pagesOnly ? ['--set', 'video=false'] : []), '--recipe', RECIPES[plan.style], '-o', outDir, '--workers', '1', '--voice', plan.voice === 'silent' || pagesOnly ? 'silent' : 'http', '--format', plan.format];
-    // A short, explicit environment: the child needs a PATH for ffmpeg and nothing of the server's secrets.
-    const env = { PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', NO_PROXY: '127.0.0.1,localhost', STUDIO_TTS_URL: `http://127.0.0.1:${PORT}/api/studio/create/voice/${id}` };
-    for (const k of ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'HOME']) if (process.env[k]) env[k] = process.env[k];
-    env.PYTHONPATH = ready.soundfile !== 'installed' ? [STUDIO_REPO, SHIM_DIR].join(delimiter) : STUDIO_REPO;
-    if (spritesPath) env.CHANDRA_SPRITES = spritesPath;
+    const { env, revoke } = studioChildEnv(id, { soundfile: ready.soundfile, spritesPath });
     const log = [];
     let stderrBuf = '';
     child = spawn(ready.python, args, { cwd: STUDIO_REPO, env, windowsHide: true });
+    child.once('close', revoke); child.once('error', revoke);
     const timer = setTimeout(() => { log.push('[creation] render timed out'); try { child?.kill(); } catch (_) { /* already gone */ } }, RENDER_TIMEOUT_MS);
     child.stderr.on('data', d => {
       stderrBuf += d.toString();
@@ -1206,6 +1220,7 @@ export function installMakeRoutes(app) {
   installVideoStudioRoutes(app);   // OhGee's fraymus-video-studio on FRAYMUS-HOME, as shared tools (video-studio-bridge.js)
   installSeriesRoutes(app);        // series bibles: one show's look from references, pasted into every prompt (series.js)
   installLooksRoutes(app);         // looks: convert pictures and video, camera moves, style-recipe generation (looks/)
+  installCartoonRoutes(app);       // cartoon show: style refs, sheets, scene stills, episodes (cartoon/)
   installPackageRoutes(app);       // review, approve and zip a commercial or song-release package (creation-package.js)
   app.get('/api/studio/create', route(async (req, res) => res.json(await creationStatus())));
   app.post('/api/studio/create/plan', route((req, res) => {
@@ -1237,3 +1252,6 @@ export function installMakeRoutes(app) {
 
 // for tests: choosing the film voice and speaking one line through VoiceStudio
 export { pickVoiceEngine as _pickVoiceEngine, speakVS as _speakVS };
+
+// Shared with the cartoon-show episodes: one line in a VoiceStudio voice, charged to the card ledger.
+export { speakWithVoiceStudio };
