@@ -37,6 +37,10 @@ test('engine nodeKind and handlers cover creative core types', () => {
     assert.match(eng, new RegExp(`type === '${t}'`), `nodeKind missing ${t}`);
     assert.match(eng, new RegExp(`k === '${t}'`), `handler missing ${t}`);
   }
+  assert.match(eng, /import \{ DATA_DIR, PORT \}/);
+  assert.match(eng, /const look = node\.data\?\.look \|\| node\.data\?\.recipe/);
+  assert.match(eng, /const file = node\.data\?\.file \|\| node\.data\?\.source/);
+  assert.match(eng, /\$\{PORT\}\/api\/studio\/create/);
   const canvas = readFileSync(join(here, '../client/src/panels/WorkflowCanvas.jsx'), 'utf8');
   assert.match(canvas, /studio-core/);
   for (const t of CREATIVE) assert.match(canvas, new RegExp(`type: '${t}'`));

@@ -173,14 +173,31 @@ function learnIncrementally(e) {
   const gone = retired();
   if (ex && !NEVER_ROUTE.has(ex.tool) && !gone.has(`exact|${ex.tool}|${ex.key}`)) state.exact.set(ex.key, { ...ex, routeKey: `exact|${ex.tool}|${ex.key}` });
   const peers = db.prepare('SELECT run_id AS run, task, tool, args FROM route_examples WHERE tool = ? ORDER BY id DESC LIMIT 200').all(e.tool).map(r => ({ ...r, args: parse(r.args, {}) }));
-  const have = new Set(state.frames.map(f => f.key));
+  const have = new Map(state.frames.map(f => [f.key, f]));
   for (const p of peers) {
     const f = induce(p, e); if (!f) continue;
     const key = frameKey(f);
-    if (have.has(key) || gone.has(`frame|${key}`)) continue;
-    have.add(key);
+    if (gone.has(`frame|${key}`)) continue;
     const slots = [match(f, p.task)?.slot, match(f, e.task)?.slot].filter(Boolean);
-    state.frames.push({ ...f, key, support: 2, slots, shape: slotShape(slots), runs: [p.run, e.run], routeKey: `frame|${key}` });
+    const existing = have.get(key);
+    if (existing?.seeded) {
+      // live examples supersede unit-proved seed provenance for the same frame key
+      const slotSet = new Set([...(existing.slots || []), ...slots].map(s => String(s).toLowerCase()));
+      existing.support = Math.max(existing.support || 0, slotSet.size);
+      existing.slots = [...new Set([...(existing.slots || []), ...slots])].slice(0, 20);
+      existing.shape = slotShape(existing.slots);
+      existing.runs = [...new Set([...(existing.runs || []).filter(r => !String(r).startsWith('seed:')), p.run, e.run].filter(Boolean))];
+      existing.seeded = false;
+      existing.evidence = 'learned';
+      delete existing.seedId;
+      delete existing.seedNote;
+      emit({ action: 'frame_promoted', tool: f.tool, frame: frameText(f), from: 'unit_proved' });
+      continue;
+    }
+    if (have.has(key)) continue;
+    const row = { ...f, key, support: 2, slots, shape: slotShape(slots), runs: [p.run, e.run], routeKey: `frame|${key}`, evidence: 'learned' };
+    have.set(key, row);
+    state.frames.push(row);
     emit({ action: 'frame_learned', tool: f.tool, frame: frameText(f) });
   }
 }
@@ -205,7 +222,12 @@ export function routeFor(task, { permitted } = {}) {
     const ex = state.exact.get(taskKey(task));
     if (ex && allowed(ex.tool)) return { kind: 'exact', routeKey: ex.routeKey, tool: ex.tool, args: ex.args, why: `the same words were answered by ${ex.tool} ${ex.support} times` };
     const m = bestMatch(state.frames.filter(f => allowed(f.tool)), task);
-    if (m && grounded(m.args, task)) return { kind: 'frame', routeKey: m.frame.routeKey, tool: m.tool, args: m.args, why: `fits "${frameText(m.frame)}" (learned from ${m.frame.support} different values); slot = "${m.slot}"` };
+    if (m && grounded(m.args, task)) {
+      const evidence = m.frame.seeded || m.frame.evidence === 'unit_proved'
+        ? `unit-proved seed (${m.frame.seedId || 'creative'}); not live-learned`
+        : `learned from ${m.frame.support} different values`;
+      return { kind: 'frame', routeKey: m.frame.routeKey, tool: m.tool, args: m.args, why: `fits "${frameText(m.frame)}" (${evidence}); slot = "${m.slot}"` };
+    }
     return null;
   } catch (e) { console.error('[owned-routes] routeFor:', e.message); return null; }
 }

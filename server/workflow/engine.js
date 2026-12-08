@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { DATA_DIR } from '../config.js';
+import { DATA_DIR, PORT } from '../config.js';
 import { configuredCodeExecutor } from '../sandbox/config.js';
 import {
   imageResize, imageCrop, imageConvert, imageEffects,
@@ -1094,7 +1094,7 @@ export async function runPipeline(nodes, edges, opts = {}) {
           style: node.data?.style,
           seconds: node.data?.seconds,
         };
-        const res = await fetch('http://127.0.0.1:8787/api/studio/create', {
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/studio/create`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body), signal: AbortSignal.timeout(30_000),
         });
@@ -1109,21 +1109,22 @@ export async function runPipeline(nodes, edges, opts = {}) {
       } else if (k === 'studio_status') {
         const jobId = node.data?.id || node.data?.jobId || '';
         const url = jobId
-          ? `http://127.0.0.1:8787/api/studio/create/${encodeURIComponent(jobId)}`
-          : 'http://127.0.0.1:8787/api/studio/create';
+          ? `http://127.0.0.1:${PORT}/api/studio/create/${encodeURIComponent(jobId)}`
+          : `http://127.0.0.1:${PORT}/api/studio/create`;
         const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
         const data = await res.json();
         if (!res.ok && data?.error) throw new Error(data.error);
         r.data = data;
+        // creationStatus() returns { jobs, running, counts, … }
         r.text = jobId
           ? `Studio ${jobId}: ${data.status || data.stage || 'unknown'}`
-          : `Studio: ${(data.jobs || []).length} recent, running=${data.running || 'none'}`;
+          : `Studio: ${(data.jobs || []).length} recent, running=${data.running || 'none'}, counts=${JSON.stringify(data.counts || {})}`;
         texts[id] = r.text;
 
       } else if (k === 'make_chain') {
         const chainId = node.data?.chainId || node.data?.id || 'story-to-short';
         const input = node.data?.input || node.data?.request || upstreamText || opts.prompt || '';
-        const res = await fetch('http://127.0.0.1:8787/api/make-chains/run', {
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/make-chains/run`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chainId, input, file: node.data?.file }), signal: AbortSignal.timeout(30_000),
         });
@@ -1136,9 +1137,11 @@ export async function runPipeline(nodes, edges, opts = {}) {
       } else if (k === 'looks_generate') {
         const prompt = node.data?.prompt || upstreamText || opts.prompt || '';
         if (!String(prompt).trim()) throw new Error('looks_generate requires a prompt');
-        const res = await fetch('http://127.0.0.1:8787/api/looks/generate', {
+        // startGenerate() reads `look` (recipe id), not `recipe`
+        const look = node.data?.look || node.data?.recipe || null;
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/looks/generate`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt, recipe: node.data?.recipe, series: node.data?.series }),
+          body: JSON.stringify({ prompt, look, series: node.data?.series, cast: node.data?.cast, count: node.data?.count, format: node.data?.format }),
           signal: AbortSignal.timeout(30_000),
         });
         const data = await res.json();
@@ -1148,11 +1151,21 @@ export async function runPipeline(nodes, edges, opts = {}) {
         texts[id] = r.text;
 
       } else if (k === 'looks_convert') {
-        const source = node.data?.source || node.data?.file || upstreamText || '';
-        if (!String(source).trim()) throw new Error('looks_convert requires a source file or path');
-        const res = await fetch('http://127.0.0.1:8787/api/looks/convert', {
+        // startConvert() accepts file | dataBase64 — not `source`
+        const file = node.data?.file || node.data?.source || (upstreamText && !String(upstreamText).includes('\n') ? String(upstreamText).trim() : '');
+        const look = node.data?.look || node.data?.style;
+        if (!file) throw new Error('looks_convert requires file (shelf name)');
+        if (!look) throw new Error('looks_convert requires look');
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/looks/convert`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source, look: node.data?.look || node.data?.style, file: node.data?.file }),
+          body: JSON.stringify({
+            file,
+            look,
+            dataBase64: node.data?.dataBase64,
+            ext: node.data?.ext,
+            consent: !!node.data?.consent,
+            realFace: !!node.data?.realFace,
+          }),
           signal: AbortSignal.timeout(30_000),
         });
         const data = await res.json();
@@ -1162,17 +1175,19 @@ export async function runPipeline(nodes, edges, opts = {}) {
         texts[id] = r.text;
 
       } else if (k === 'looks_status') {
-        const res = await fetch('http://127.0.0.1:8787/api/looks', { signal: AbortSignal.timeout(15_000) });
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/looks`, { signal: AbortSignal.timeout(15_000) });
         const data = await res.json();
         if (!res.ok && data?.error) throw new Error(data.error);
         r.data = data;
-        r.text = `Looks: ${(data.looks || []).length || Object.keys(data.looks || {}).length} looks, ${(data.jobs || []).length} recent jobs`;
+        // GET /api/looks returns { looks: [...], recipes, jobs: [...] }
+        const lookN = Array.isArray(data.looks) ? data.looks.length : Object.keys(data.looks || {}).length;
+        r.text = `Looks: ${lookN} looks, ${(data.jobs || []).length} recent jobs`;
         texts[id] = r.text;
 
       } else if (k === 'world_create') {
         const request = node.data?.request || upstreamText || opts.prompt || '';
         if (!String(request).trim()) throw new Error('world_create requires a request');
-        const res = await fetch('http://127.0.0.1:8787/api/worlds', {
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/worlds`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ request, file: node.data?.file }),
           signal: AbortSignal.timeout(30_000),
@@ -1185,9 +1200,10 @@ export async function runPipeline(nodes, edges, opts = {}) {
 
       } else if (k === 'world_status') {
         const worldId = node.data?.id || '';
+        // listWorlds(limit) — query `limit` is the first (and only) arg; not an agent id
         const url = worldId
-          ? `http://127.0.0.1:8787/api/worlds/${encodeURIComponent(worldId)}`
-          : `http://127.0.0.1:8787/api/worlds?limit=${Math.min(50, Math.max(1, parseInt(node.data?.limit, 10) || 10))}`;
+          ? `http://127.0.0.1:${PORT}/api/worlds/${encodeURIComponent(worldId)}`
+          : `http://127.0.0.1:${PORT}/api/worlds?limit=${Math.min(50, Math.max(1, parseInt(node.data?.limit, 10) || 10))}`;
         const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
         const data = await res.json();
         if (!res.ok && data?.error) throw new Error(data.error);
@@ -1201,7 +1217,7 @@ export async function runPipeline(nodes, edges, opts = {}) {
         const spec = node.data?.spec || upstreamText || opts.prompt || '';
         const project = node.data?.project || node.data?.name || 'workflow-app';
         if (String(spec).trim().length < 20) throw new Error('app_propose requires a spec of at least 20 characters');
-        const res = await fetch('http://127.0.0.1:8787/api/agent/apps', {
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/agent/apps`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             spec, project,

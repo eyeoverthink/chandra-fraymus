@@ -50,3 +50,12 @@ test('mergeCreativeSeeds does not overwrite a live-learned frame with the same k
   assert.equal(boot.added.length, seeds.length);
   assert.equal(boot.frames.length, seeds.length);
 });
+
+test('seed why-text markers stay distinct from live support claims', () => {
+  const [world] = creativeSeedFrames().filter(f => f.tool === 'world.create');
+  assert.equal(world.evidence, 'unit_proved');
+  assert.ok(world.seeded);
+  // routeFor templates this as "unit-proved seed …; not live-learned" — guard the fields it reads
+  assert.ok(world.seedId);
+  assert.notEqual(world.evidence, 'learned');
+});
