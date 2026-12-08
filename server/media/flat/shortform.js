@@ -53,6 +53,13 @@ export function beatGaps(beats, seconds) {
   return at.map((t, i) => +((i + 1 < at.length ? at[i + 1] : seconds) - t).toFixed(4));
 }
 
+/** At most `max` characters, cut at a word boundary (a single word longer than `max` is cut, there being no boundary). Pure. */
+export function clipWords(s, max) {
+  if (s.length <= max) return s;
+  const cut = s.slice(0, max + 1), sp = cut.lastIndexOf(' ');
+  return sp > 0 ? cut.slice(0, sp).trim() : s.slice(0, max);
+}
+
 function wrap(ctx, words, maxW) {
   const lines = []; let cur = '';
   for (const w of words) { const next = cur ? `${cur} ${w}` : w; if (cur && ctx.measureText(next).width > maxW) { lines.push(cur); cur = w; } else cur = next; }
@@ -129,7 +136,7 @@ const sigDiff = (a, b) => { let d = 0; for (let i = 0; i < a.length; i++) d += M
 export function prepareShortform({ w, h, shots, timeline, seconds, opts = {}, endShot = -1 }) {
   const o = { ...SHORTFORM, ...opts }, bands = bandsFor(w, h, o.bands), safe = safeRect(w, h, o.bands);
   const scratch = createCanvas(w, h), mctx = scratch.getContext('2d');
-  const hookText = String(o.hook || shots[0]?.say || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const hookText = clipWords(String(o.hook || shots[0]?.say || '').replace(/\s+/g, ' ').trim(), 120);
   const hookUntil = Math.min(seconds, Math.max(o.hookMinSeconds, Math.min(o.hookMaxSeconds, timeline.spans[0]?.to ?? o.hookMinSeconds)));
   const hook = hookText ? hookLayout(mctx, hookText, { w, h, safe }) : null;
   const boxes = [];

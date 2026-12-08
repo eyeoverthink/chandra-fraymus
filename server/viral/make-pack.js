@@ -173,8 +173,13 @@ export async function makeTrendPack(topic, { voice = '', platforms = DEFAULT_PLA
   const body = words(asData(script?.caption, 5000)).filter(w => !w.startsWith('#')).join(' ') || hook;
   const tags = [];
   for (const t of Array.isArray(script?.hashtags) ? script.hashtags : []) { const c = cleanTag(t); if (c && !tags.some(x => x.toLowerCase() === c.toLowerCase())) tags.push(c); }
-  const captions = {};
-  for (const p of plats) captions[p] = fitCaption(body, tags.slice(0, Math.max(0, PLATFORMS[p].hashtags || 0)), PLATFORMS[p].text);
+  const captions = {}, notes = [];
+  for (const p of plats) {
+    const limit = PLATFORMS[p].text;
+    captions[p] = fitCaption(body, tags.slice(0, Math.max(0, PLATFORMS[p].hashtags || 0)), limit);
+    // nothing fitted at a word boundary (one word longer than the limit): the hook, trimmed the same way, stands in
+    if (!captions[p]) { captions[p] = fitCaption(hook, [], limit); notes.push(`${p}: the caption did not fit ${limit} characters at a word boundary; the hook is used instead`); }
+  }
 
   // 4. the video: a checked shot list (flat/plan.js), one recorded line per shot, made as a 9:16 short-form
   const feels = ['surprised', 'curious', 'happy', 'proud', 'curious', 'happy', 'proud', 'curious'];
@@ -193,7 +198,7 @@ export async function makeTrendPack(topic, { voice = '', platforms = DEFAULT_PLA
   const v = pkg.shapes?.['9:16'];
   if (!v) throw new Error('the 9:16 video was not made');
   return {
-    hook, hooks, hookChoice, captions,
+    hook, hooks, hookChoice, captions, notes,
     video: { path: join(outDir, v.file), seconds: v.seconds, loudness: v.measured, checks: v.checks, ok: !!pkg.ok, problems: pkg.problems || [], shots: checked.shots, lineWavs },
     sources, sourceTitles,
     topic: { key: topic?.key ?? null, label: asData(topic?.label, 300), score: Number(topic?.score) },
@@ -205,41 +210,72 @@ export async function makeTrendPack(topic, { voice = '', platforms = DEFAULT_PLA
 
 /**
  * Makes packs one at a time (single flight), at most `maxPerHour` started in any rolling hour, only for topics with
- * `score >= threshold − 15`. A topic over the hourly cap stays queued: call `tick()` later (`status().nextSlotAt`
- * says when a slot frees). The same `topic.key` is never queued twice. No timers: nothing here keeps a process alive.
+ * `score >= threshold − 15`. Waiting topics are ordered by score (highest first, ties by first enqueue). A topic over
+ * the hourly cap stays queued: call `tick()` later (`status().nextSlotAt` says when a slot frees).
+ *  - the same key is never queued twice: re-enqueuing a queued key updates its score (and refreshes its age) and
+ *    returns { accepted: false, reason: 'already queued: <key>' };
+ *  - a key made within `madeTtlMs` (24 h) is refused ('already made: <key>'); a failed make is not "made";
+ *  - at most `maxQueued` (20) wait: when full, the lowest-scoring one is dropped — the new topic itself when it is lowest;
+ *  - a topic waiting longer than `maxAgeMs` (2 h) since it was last enqueued is dropped as stale by `tick()`.
+ * The busy flag is set before `make` is called, so a `make` that enqueues or ticks synchronously cannot start a second
+ * one; it is released whether `make` returns, rejects or throws. No timers: nothing here keeps a process alive.
  */
+export const MADE_TTL_MS = 24 * HOUR_MS, MAX_QUEUED = 20, MAX_AGE_MS = 2 * HOUR_MS;
 export class PackQueue {
-  constructor({ threshold, make, now = Date.now, maxPerHour = PACKS_PER_HOUR } = {}) {
+  #busy = false;
+  #seq = 0;
+  constructor({ threshold, make, now = Date.now, maxPerHour = PACKS_PER_HOUR, madeTtlMs = MADE_TTL_MS, maxQueued = MAX_QUEUED, maxAgeMs = MAX_AGE_MS } = {}) {
     if (!Number.isFinite(Number(threshold))) throw new Error('threshold is required');
     if (typeof make !== 'function') throw new Error('make is required');
-    Object.assign(this, { threshold: Number(threshold), make, now, maxPerHour });
-    this.queue = []; this.starts = []; this.running = null; this.runningKey = null; this.done = [];
+    Object.assign(this, { threshold: Number(threshold), make, now, maxPerHour, madeTtlMs, maxQueued: Math.max(1, maxQueued), maxAgeMs });
+    this.queue = []; this.starts = []; this.running = null; this.runningKey = null; this.done = []; this.made = new Map();
   }
   get floor() { return this.threshold - THRESHOLD_MARGIN; }
-  #prune() { const t = this.now(); this.starts = this.starts.filter(s => t - s < HOUR_MS); }
+  #prune() { const t = this.now(); this.starts = this.starts.filter(s => t - s < HOUR_MS); for (const [k, at] of this.made) if (t - at >= this.madeTtlMs) this.made.delete(k); }
+  #record(r) { this.done.push({ ...r, at: this.now() }); if (this.done.length > 50) this.done.shift(); }
+  #sort() { this.queue.sort((a, b) => b.score - a.score || a.seq - b.seq); }
   enqueue(topic) {
     const score = Number(topic?.score), key = topic?.key;
     if (!key) return { accepted: false, reason: 'the topic has no key' };
     if (!Number.isFinite(score)) return { accepted: false, reason: 'the topic has no score' };
     if (score < this.floor) return { accepted: false, reason: `score ${score} is below ${this.floor} (threshold ${this.threshold} − ${THRESHOLD_MARGIN})` };
+    this.#prune();
     if (this.runningKey === key) return { accepted: false, reason: `already being made: ${key}` };
-    if (this.queue.some(t => t.key === key)) return { accepted: false, reason: `already queued: ${key}` };
-    this.queue.push(topic);
+    if (this.made.has(key)) return { accepted: false, reason: `already made: ${key}` };
+    const queued = this.queue.find(e => e.key === key);
+    if (queued) { queued.score = score; queued.topic = topic; queued.lastSeen = this.now(); this.#sort(); return { accepted: false, reason: `already queued: ${key}` }; }
+    let dropped = null;
+    if (this.queue.length >= this.maxQueued) {
+      // the lowest score goes; among equal lowest, the one enqueued last — so a new topic that ties the lowest is the one refused
+      const low = this.queue.reduce((m, e) => (e.score < m.score || (e.score === m.score && e.seq > m.seq) ? e : m));
+      if (score <= low.score) return { accepted: false, reason: `queue full (${this.maxQueued}): score ${score} is the lowest; not queued` };
+      this.queue.splice(this.queue.indexOf(low), 1); dropped = low;
+      this.#record({ key: low.key, ok: false, status: 'dropped', error: `queue full: dropped for ${key} (score ${score} over ${low.score})` });
+    }
+    this.queue.push({ key, score, topic, seq: this.#seq++, lastSeen: this.now() }); this.#sort();
     this.tick();
-    return { accepted: true };
+    return dropped ? { accepted: true, dropped: dropped.key, reason: `queue full (${this.maxQueued}): dropped ${dropped.key} (score ${dropped.score})` } : { accepted: true };
   }
-  /** Start the next queued topic if nothing is running and the hour has a slot. Returns true when one started. */
+  /** Drop stale topics, then start the best queued topic if nothing is running and the hour has a slot. True when one started. */
   tick() {
-    if (this.running || !this.queue.length) return false;
+    if (this.#busy) return false;
+    const t = this.now();
+    for (const e of this.queue.filter(e => t - e.lastSeen > this.maxAgeMs)) {
+      this.queue.splice(this.queue.indexOf(e), 1);
+      this.#record({ key: e.key, ok: false, status: 'stale', error: `waited ${Math.round((t - e.lastSeen) / 60_000)} min, over ${Math.round(this.maxAgeMs / 60_000)}` });
+    }
+    if (!this.queue.length) return false;
     this.#prune();
     if (this.starts.length >= this.maxPerHour) return false;
-    const topic = this.queue.shift();
-    this.starts.push(this.now()); this.runningKey = topic.key;
-    const record = r => { this.done.push(r); if (this.done.length > 50) this.done.shift(); };
-    let started; try { started = Promise.resolve(this.make(topic)); } catch (e) { started = Promise.reject(e); }   // started now, not a tick later
-    this.running = started
-      .then(result => record({ key: topic.key, ok: true, at: this.now(), result }), e => record({ key: topic.key, ok: false, at: this.now(), error: String(e?.message || e) }))
-      .finally(() => { this.running = null; this.runningKey = null; this.tick(); });
+    const e = this.queue.shift();
+    this.#busy = true; this.runningKey = e.key; this.starts.push(t);   // busy before make: a re-entrant enqueue/tick cannot start another
+    const run = (async () => {
+      try { const result = await this.make(e.topic); this.made.set(e.key, this.now()); this.#record({ key: e.key, ok: true, status: 'made', result }); }
+      catch (err) { this.#record({ key: e.key, ok: false, status: 'failed', error: String(err?.message || err) }); }
+      finally { this.#busy = false; this.runningKey = null; }
+    })();
+    const p = run.then(() => { if (this.running === p) this.running = null; this.tick(); });
+    this.running = p;
     return true;
   }
   /** Resolves when the pack being made now (if any) is finished. */
@@ -247,7 +283,7 @@ export class PackQueue {
   status() {
     this.#prune();
     const full = this.starts.length >= this.maxPerHour;
-    return { queued: this.queue.map(t => t.key), running: this.runningKey, startedLastHour: this.starts.length, maxPerHour: this.maxPerHour,
-      nextSlotAt: full ? Math.min(...this.starts) + HOUR_MS : null, done: this.done.map(({ result, ...d }) => d) };
+    return { queued: this.queue.map(e => e.key), scores: this.queue.map(e => e.score), running: this.runningKey, startedLastHour: this.starts.length, maxPerHour: this.maxPerHour, maxQueued: this.maxQueued,
+      nextSlotAt: full ? Math.min(...this.starts) + HOUR_MS : null, made: [...this.made.keys()], done: this.done.map(({ result, ...d }) => d) };
   }
 }

@@ -317,6 +317,8 @@ async function cutShape({ film, cutAudio, plan, target, out, fps }) {
  */
 export async function makeCommercial({ title = 'commercial', shots, lineWavs, seconds = 30, shapes = SHAPES, outDir, base = null, music = null, song = null, bpm = null, seed = 5, brand = null, cutSeconds = 15, fps = FPS, loudness = 'web', onProgress = null, isCancelled = () => false, endCardFrames = null, style = null, shortform = null }) {
   if (style != null && !STYLES.includes(style)) throw new Error(`unknown style "${String(style).slice(0, 40)}" (known: ${STYLES.join(', ')})`);
+  // a brand kit brings an end card, whose own check still lays the caption out the plain way: untested with the short-form kit
+  if (style === 'shortform' && brand) throw new Error('style "shortform" with a brand kit (end card) is not supported yet: make the short-form without a brand');
   if (!shots?.length || shots.length !== lineWavs?.length) throw new Error(`${lineWavs?.length || 0} recorded lines for ${shots?.length || 0} shots`);
   const name = base || (String(title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'commercial');
   mkdirSync(outDir, { recursive: true });
