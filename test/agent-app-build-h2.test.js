@@ -222,7 +222,7 @@ test('test-writing milestones get the node:test reminder; failing tests go back 
   const scaffold = goals.find(g => /THIS MILESTONE \(1 of 2/.test(g)), tests = goals.find(g => /THIS MILESTONE \(2 of 2/.test(g)), fix = goals.find(g => /THIS MILESTONE \(3 of 2/.test(g));
   assert.ok(!scaffold.includes(NODE_TEST_REMINDER)); assert.ok(tests.includes(NODE_TEST_REMINDER)); assert.ok(fix.includes(NODE_TEST_REMINDER));
   assert.match(NODE_TEST_REMINDER, /NO beforeAll, afterAll, expect\(\)/); assert.match(NODE_TEST_REMINDER, /node:assert\/strict/);
-  assert.match(finished.approval.lines.join('\n'), /retried once/); assert.match(finished.approval.lines.join('\n'), /ON THIS COMPUTER, not in a sandbox/);
+  assert.match(finished.approval.lines.join('\n'), /retried once/); assert.match(finished.approval.lines.join('\n'), /under Node's permission model/);
 });
 
 // ── 5. r3 security V2: Chandra data, keys and secrets are out of reach ──────────────────────────────────────────

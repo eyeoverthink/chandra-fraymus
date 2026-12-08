@@ -261,7 +261,7 @@ test('app builder: a two-milestone plan writes files under one approval, commits
   const build = await builder.create({ spec: 'A tiny shipment server for Quanta Logistics with one test.', project: 'quanta' });
   assert.equal(build.status, 'awaiting_approval'); assert.equal(build.plan.milestones.length, 2);
   assert.match(build.approval.lines[0], /Milestone 1 \(scaffold\): Scaffold the server\. May create, change, delete or rename without asking again: quanta\/package\.json, quanta\/src\//);
-  assert.ok(build.approval.lines.some(line => /npm test" in quanta\/ ON THIS COMPUTER, not in a sandbox/.test(line)));
+  assert.ok(build.approval.lines.some(line => /"node --test"\) in quanta\/ on this computer under Node's permission model/.test(line)));
   await assert.rejects(fs.access(path.join(f.workspace, 'quanta')));                        // planning writes nothing
   builder.approve(build.id, { approved: true });
   const finished = await until(() => { const b = builder.get(build.id); return ['completed', 'completed_tests_failing', 'failed', 'cancelled'].includes(b.status) && b; }, 20000)

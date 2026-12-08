@@ -12,7 +12,7 @@ import {createCodeEffectStore} from './code-effects.js';
 import {normalizeThinking,requireThinking,consumePrivateThinking} from './thinking.js';
 import {createAuxiliaryBudgetLedger} from './auxiliary-budget.js';
 import {POOL_DEFAULT_MODEL} from './pool-provider.js';
-import {ensurePlanTables,coveringPlan,normalizePlanEntries,describePlan,recordPlan} from './plan-approval.js';
+import {ensurePlanTables,coveringPlan,normalizePlanEntries,describePlan,recordPlan,plannedWriteArgs} from './plan-approval.js';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
 function deepFreeze(value) {
@@ -602,6 +602,9 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
           let conditional=false;if(typeof call.tool.approvalWhen==='function'){try{conditional=Boolean(call.tool.approvalWhen(call.args||{}));}catch(error){console.error('[agent] approvalWhen:',error.message);conditional=true;}}
           if (call.tool.approvalRequired||conditional) {
             const plan = coveringPlan(db, id, call.tool.name, call.args);
+            // r4 app audit: inside an approved plan a write without a mode is create-or-overwrite (no write_precondition dance)
+            const defaulted = plan ? plannedWriteArgs(call.tool.name, call.args, { parentCovered: parent => Boolean(coveringPlan(db, id, 'workspace.mkdir', { path: parent })) }) : null;
+            if (defaulted) { call.args = deepFreeze(JSON.parse(stableJson(defaulted))); context.args = call.args; }
             try{context.approvalId = plan ? await coverByPlan(id, call, context, plan) : await waitForApproval(id, call, context);}
             catch(error){
               active(id,signal);

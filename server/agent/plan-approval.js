@@ -77,6 +77,21 @@ export function entryCovers(entry, need) {
   return entry.folder ? b === a || b.startsWith(`${a}/`) : b === a;
 }
 
+/**
+ * Inside an approved plan, a workspace.write that names no mode means create-or-overwrite (gauntlet r4 app audit: qwen3:14b
+ * left out createOnly/overwrite/expectedHash, got write_precondition, and the retry wrote nothing). Returns the defaulted
+ * arguments, or null when the call already chose a mode (an explicit createOnly or expectedHash keeps its stricter check)
+ * or is not a write. createParents is added only when the parent folder is itself covered by the plan for mkdir.
+ */
+export function plannedWriteArgs(toolName, args, { parentCovered = () => false } = {}) {
+  if (toolName !== 'workspace.write' || !args || typeof args !== 'object' || typeof args.path !== 'string') return null;
+  const modes = [args.createOnly === true, Boolean(args.expectedHash), args.overwrite === true].filter(Boolean).length;
+  if (modes !== 0) return null;
+  const { createOnly: _c, overwrite: _o, ...rest } = args;
+  const parent = args.path.replace(/\\/g, '/').split('/').filter(Boolean).slice(0, -1).join('/');
+  return { ...rest, overwrite: true, ...(args.createParents === undefined && parent && parentCovered(parent) ? { createParents: true } : {}) };
+}
+
 /** The first approved plan of this run that covers every need of the call, or null. */
 export function coveringPlan(db, runId, toolName, args) {
   const needs = planNeeds(toolName, args);

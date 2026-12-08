@@ -4,16 +4,17 @@
 // this computer — and then each milestone runs as a durable agent run with the 'app' budget profile and a pre-approved
 // workspace plan (plan-approval.js). Writes outside a milestone's declared paths still stop and ask, through the usual
 // run approval. After each milestone the project folder is committed to its own git repository (argv git, no shell);
-// after the last one `npm test` runs inside the project folder only (safe-exec's NPM_CI allowlist, no shell).
+// after the last one the project's tests run as `node --test` under Node's permission model (gauntlet r4 security V-1:
+// reads/writes only inside the project, no child processes, minimal env; see permissionTestArgs).
 //
 // Honest limits: the Docker code sandbox runs code without host mounts, so it cannot see the project; tests therefore run
-// on this computer with the user's permissions, which is why the build approval lists that step explicitly. Packages
+// on this computer, confined by Node's permission model (the network stays open: the apps listen on a port). Packages
 // are not installed unless the request asks for it (then `npm install --ignore-scripts`, also listed in the approval).
 // One fix round is attempted when tests fail. Nothing is pushed or deployed.
 import { randomUUID, createHash } from 'node:crypto';
 import path from 'node:path';
 import * as fs from 'node:fs/promises';
-import { runFile, findNpmCli, NPM_CI, resolveCiCommand } from '../safe-exec.js';
+import { runFile, findNpmCli } from '../safe-exec.js';
 import { allowedRelative } from './workspace.js';
 import { normalizePlanEntries, PLAN_OPS } from './plan-approval.js';
 import { AgentError, fail } from './schema.js';
@@ -33,11 +34,41 @@ export async function defaultGit(args, cwd) {
   const argv = ['-c', 'core.fsmonitor=false', '-c', 'core.autocrlf=false', '-c', 'user.name=Chandra App Builder', '-c', 'user.email=app-builder@chandra.local', ...args];
   return runFile('git', argv, { cwd, timeout: 60_000, env: minimalEnv({ GIT_TERMINAL_PROMPT: '0' }), maxBuffer: 4 * 1024 * 1024 });
 }
-/** 'test' runs the allowlisted `npm test`; 'install' runs `npm install --ignore-scripts` (only when the build asked for it). */
+/**
+ * The argv that runs a project's tests under Node's permission model (gauntlet r4 security V-1: model-written `npm test`
+ * ran on the host as the user and could read data/keys and unwrap the DPAPI-protected key through PowerShell). File reads
+ * and writes are limited to the project folder; child processes, worker threads, addons, FFI, WASI and the inspector are
+ * all denied (--permission denies whatever is not allowed). The network stays allowed because the apps are HTTP servers
+ * their tests listen on; Node's --allow-net is all-or-nothing. --test-isolation=none runs the test files in this one
+ * process, since the default isolation would spawn a child per file.
+ */
+export function permissionTestArgs(cwd, files = []) {
+  return ['--permission', `--allow-fs-read=${cwd}`, `--allow-fs-write=${cwd}`, '--allow-net', '--test-isolation=none', '--test', '--test-timeout=60000', ...files];
+}
+export const TEST_TMP = '.test-tmp';
+/** Run `node <args>` in cwd with only PATH/SYSTEMROOT and a temp folder inside the project (removed afterwards). */
+export async function runConstrained(args, cwd, { timeoutMs = 180_000, env = {} } = {}) {
+  const tmp = path.join(cwd, TEST_TMP);
+  await fs.mkdir(tmp, { recursive: true });
+  const base = {};
+  for (const key of ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT']) if (process.env[key]) base[key] = process.env[key];
+  try {
+    const { stdout, stderr } = await runFile(process.execPath, args, { cwd, timeout: timeoutMs, env: { ...base, TEMP: tmp, TMP: tmp, TMPDIR: tmp, CI: '1', NO_COLOR: '1', ...env }, maxBuffer: 4 * 1024 * 1024 });
+    return { ok: true, exitCode: 0, stdout, stderr };
+  } catch (error) { return { ok: false, exitCode: typeof error.code === 'number' ? error.code : null, timedOut: Boolean(error.killed), stdout: error.stdout ?? '', stderr: error.stderr ?? String(error.message) }; }
+  finally { await fs.rm(tmp, { recursive: true, force: true, maxRetries: 3 }).catch(() => {}); }
+}
+export const TEST_SANDBOX = 'node-permission';
+
+/**
+ * 'test' runs the project's tests as `node --test` under the permission model (never through npm, never with the user's
+ * full rights); 'install' runs `npm install --ignore-scripts` (only when the build asked for it).
+ */
 export async function defaultNpm(kind, cwd, { timeoutMs = 180_000 } = {}) {
+  if (kind === 'test') return { ...(await runConstrained(permissionTestArgs(cwd), cwd, { timeoutMs })), sandbox: TEST_SANDBOX };
   const cli = findNpmCli();
   if (!cli) return { ok: false, exitCode: null, stdout: '', stderr: 'npm-cli.js was not found next to this Node', unavailable: true };
-  const args = kind === 'test' ? NPM_CI[resolveCiCommand('npm test', cwd).fixed] : ['install', '--ignore-scripts', '--no-audit', '--no-fund'];
+  const args = ['install', '--ignore-scripts', '--no-audit', '--no-fund'];
   try { const { stdout, stderr } = await runFile(process.execPath, [cli, ...args], { cwd, timeout: timeoutMs, env: minimalEnv({ CI: '1', NO_COLOR: '1' }), maxBuffer: 4 * 1024 * 1024 }); return { ok: true, exitCode: 0, stdout, stderr }; }
   catch (error) { return { ok: false, exitCode: typeof error.code === 'number' ? error.code : null, timedOut: Boolean(error.killed), stdout: error.stdout ?? '', stderr: error.stderr ?? String(error.message) }; }
 }
@@ -89,8 +120,48 @@ export async function snapshotProject(cwd) {
  * failed.) Fails when a declared file is missing, nothing declared changed, a write-type tool call failed and the same path
  * was never written successfully afterwards, or a changed .js file or package.json does not parse.
  */
-export async function verifyMilestone({ cwd, project, milestone, before, after, events = [], checkSyntax = defaultCheckSyntax, requireDeclared = true }) {
-  const covers = file => milestone.paths.some(p => (p.endsWith('/') ? fold(file).startsWith(fold(p)) : fold(file) === fold(p)));
+/** "module" or "commonjs" from the project's package.json (Node's default is commonjs), or null when it is missing or broken. */
+export async function packageType(cwd) {
+  try { const pkg = JSON.parse(await fs.readFile(path.join(cwd, 'package.json'), 'utf8')); return pkg?.type === 'module' ? 'module' : 'commonjs'; }
+  catch { return null; }
+}
+/** Comments and string/template contents blanked, so `require(` inside a comment or a string does not count. */
+function codeOnly(source) {
+  return String(source).replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:\\])\/\/.*$/gm, '$1')
+    .replace(/'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`/g, '""');
+}
+/**
+ * Module-system mix-ups a small model makes (gauntlet r4 app audit: `require is not defined` in a "type":"module" app
+ * cancelled every test). `node --check` passes such files, so this looks at the code: CommonJS in an ES module file
+ * (require(, module.exports, exports.x =) or ES syntax in a CommonJS file (import ... from, export). A file that builds its
+ * own require with createRequire is allowed.
+ */
+export function moduleSystemProblems(file, source, type) {
+  const ext = /\.([cm]?)js$/i.exec(file)?.[1]?.toLowerCase();
+  if (ext === undefined) return [];
+  const esm = ext === 'm' || (ext === '' && type === 'module');
+  const code = codeOnly(source), problems = [];
+  if (esm) {
+    const where = ext === 'm' ? 'an .mjs file' : 'a "type":"module" project';
+    if (/(?<![\w$.])require\s*\(/.test(code) && !/\bcreateRequire\b/.test(code)) problems.push(`${file} uses require() but this is ${where} (ES modules): use import ... from '...'`);
+    if (/(?<![\w$.])module\.exports\b|(?<![\w$.])exports\.[\w$]+\s*=/.test(code)) problems.push(`${file} uses module.exports/exports but this is ${where} (ES modules): use export`);
+  } else {
+    const where = ext === 'c' ? 'a .cjs file' : 'a CommonJS project (package.json has no "type":"module")';
+    if (/^\s*import\s+(?:[\w$*{][^;]*?\s+from\s+)?['"]/m.test(code) || /^\s*export\s+(?:default|const|let|var|function|class|async|\{)/m.test(code)) problems.push(`${file} uses import/export but this is ${where}: ${ext === 'c' ? 'use require/module.exports' : 'set "type":"module" in package.json or use require'}`);
+  }
+  return problems;
+}
+
+/**
+ * Did a milestone do what its plan said? (gauntlet r3: milestone 2 reported "completed" though every write to src/app.js
+ * failed.) Fails when a declared file is missing, nothing declared changed, a write-type tool call failed and the same path
+ * was never written successfully afterwards, a changed .js file or package.json does not parse, or a changed .js file uses
+ * the wrong module system for the project. A file changed outside this milestone's list is allowed when it is inside the
+ * build's approved paths (approvedPaths) and reported as a warning; outside them it is a problem.
+ */
+export async function verifyMilestone({ cwd, project, milestone, before, after, events = [], checkSyntax = defaultCheckSyntax, requireDeclared = true, approvedPaths = null }) {
+  const coveredBy = paths => file => paths.some(p => (p.endsWith('/') ? fold(file).startsWith(fold(p)) : fold(file) === fold(p)));
+  const covers = coveredBy(milestone.paths);
   const afterKeys = new Set([...after.keys()].map(fold));
   const changed = [...after.keys()].filter(file => before.get(file) !== after.get(file));
   const deleted = [...before.keys()].filter(file => !after.has(file));
@@ -114,13 +185,26 @@ export async function verifyMilestone({ cwd, project, milestone, before, after, 
     last.set(key, result.ok === false ? { failed: true, tool: event.data.name, code: result.code ?? 'failed', error: String(result.error ?? '').slice(0, 160), path: relative } : { failed: false });
   }
   for (const [, outcome] of last) if (outcome.failed) problems.push(`${outcome.path}: ${outcome.tool} failed (${outcome.code}${outcome.error ? `: ${outcome.error}` : ''}) and was not written successfully afterwards`);
+  const type = await packageType(cwd);
   for (const file of changed) {
     const absolute = path.join(cwd, ...file.split('/'));
-    if (/\.[cm]?js$/i.test(file)) { const checked = await checkSyntax(absolute); if (!checked.ok) problems.push(`${file} does not parse: ${checked.error ?? 'syntax error'}`); }
+    if (/\.[cm]?js$/i.test(file)) {
+      const checked = await checkSyntax(absolute);
+      if (!checked.ok) problems.push(`${file} does not parse: ${checked.error ?? 'syntax error'}`);
+      if (type || /\.[cm]js$/i.test(file)) { try { problems.push(...moduleSystemProblems(file, await fs.readFile(absolute, 'utf8'), type)); } catch { /* unreadable: node --check reported it */ } }
+    }
     else if (/(?:^|\/)package\.json$/i.test(file)) { try { JSON.parse(await fs.readFile(absolute, 'utf8')); } catch (error) { problems.push(`${file} is not valid JSON: ${error.message.slice(0, 160)}`); } }
   }
   const unchanged = declaredFiles.filter(file => before.has(file) && before.get(file) === after.get(file));
-  return { ok: problems.length === 0, problems, changed: changed.filter(covers), changedOutsidePlan: changed.filter(file => !covers(file)), deleted, unchanged };
+  const changedOutsidePlan = [...changed, ...deleted].filter(file => !covers(file));
+  const warnings = [];
+  if (changedOutsidePlan.length) {
+    const approved = approvedPaths ? coveredBy(approvedPaths) : () => false;
+    const inside = changedOutsidePlan.filter(approved), outside = changedOutsidePlan.filter(file => !approved(file));
+    if (inside.length) warnings.push(`changed outside this milestone's list (allowed: inside the approved build paths): ${inside.slice(0, 20).join(', ')}`);
+    if (outside.length) problems.push(`changed outside the approved build paths: ${outside.slice(0, 20).join(', ')}`);
+  }
+  return { ok: problems.length === 0, problems, warnings, changed: changed.filter(covers), changedOutsidePlan, deleted, unchanged };
 }
 
 function planSystem({ maxMilestones, install }) {
@@ -189,17 +273,37 @@ export function withParentFolders(project, entries) {
   return extra.length ? normalizePlanEntries([...entries, ...extra]) : entries;
 }
 
+/** The package.json "type" line every milestone prompt carries (r4 app audit: require() in a "type":"module" app). */
+export function moduleNote(pkgType) {
+  if (pkgType === 'module') return 'MODULE SYSTEM: package.json has "type":"module". Every .js file is an ES module: use import x from \'./file.js\' (with the .js extension) and export; never require(), module.exports or __dirname.';
+  if (pkgType === 'commonjs') return 'MODULE SYSTEM: package.json has NO "type":"module", so .js files are CommonJS. The spec wants ES modules: add "type":"module" to package.json, then use import/export everywhere; never mix require() with import.';
+  return 'MODULE SYSTEM: package.json does not exist yet. Create it with "type":"module"; every .js file is then an ES module: use import/export (with .js extensions), never require() or module.exports.';
+}
+
+// Per-run model choice: the request's `model`, else APP_BUILDER_MODEL, else (pool builds only) APP_BUILDER_POOL_MODEL —
+// the model measured best on the hidden-acceptance bench among the ones installed on the pool — else the provider default.
+export const APP_BUILDER_POOL_MODEL = null;
+const MODEL_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,199}$/;
+export function defaultBuildModel(provider, env = process.env) {
+  const fromEnv = String(env.APP_BUILDER_MODEL ?? '').trim();
+  if (fromEnv) { if (!MODEL_NAME.test(fromEnv)) fail('invalid_request', 'APP_BUILDER_MODEL must be an exact model name'); return fromEnv; }
+  return provider === 'pool' ? APP_BUILDER_POOL_MODEL : null;
+}
+export function buildModel(request) {
+  return request.model ?? (request.provider === 'pool' ? 'pool:default' : process.env.FRAYMUS_DEFAULT_MODEL || 'fraynix-dreamer-ultimate:8b');
+}
+
 export function describeBuild({ project, milestones, runTests, installDependencies, sandbox, fixRounds = 1 }) {
   const lines = milestones.map(m => `Milestone ${m.index + 1} (${m.kind}): ${m.title}. May create, change, delete or rename without asking again: ${m.paths.map(p => `${project}/${p}`).join(', ')}.`);
   lines.push(`After each milestone: commit everything in ${project}/ to a local git repository there (created if missing). Nothing is pushed.`);
   if (installDependencies) lines.push(`Before tests: run "npm install --ignore-scripts" in ${project}/ (downloads packages from the npm registry; their install scripts are not run).`);
   lines.push('After each milestone its files are checked (declared files exist and changed, no failed write left behind, JavaScript parses with "node --check", which runs nothing). A milestone that fails the check is retried once with the same paths.');
-  if (runTests) lines.push(`After the last milestone: run "npm test" in ${project}/ ON THIS COMPUTER, not in a sandbox (${sandbox}). The tests are code the model wrote and run with your user permissions. ${fixRounds === 0 ? 'If they fail, the failure is reported; no fix milestone runs.' : `If they fail, ${fixRounds === 1 ? 'one fix milestone runs' : `up to ${fixRounds} fix milestones run`} with the same paths and tests run once more after each.`}`);
+  if (runTests) lines.push(`After the last milestone: run the project's tests ("node --test") in ${project}/ on this computer under Node's permission model (${sandbox}): the model-written tests can read and write only ${project}/, cannot start programs (no PowerShell, no npm), worker threads or native addons, and get no environment beyond PATH and a temp folder inside the project. They CAN use the network (their app listens on a local port). ${fixRounds === 0 ? 'If they fail, the failure is reported; no fix milestone runs.' : `If they fail, ${fixRounds === 1 ? 'one fix milestone runs' : `up to ${fixRounds} fix milestones run`} with the same paths and tests run once more after each.`}`);
   lines.push('Any write outside these paths, and any other approval-gated tool, still stops and asks.');
   return lines;
 }
 
-export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm, checkSyntax = defaultCheckSyntax, sandboxReason = 'the Docker code sandbox has no host mounts, so it cannot see the project', pollMs = 400, onEvent } = {}) {
+export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm, checkSyntax = defaultCheckSyntax, sandboxReason = 'the Docker code sandbox has no host mounts, so it cannot see the project; the permission model is used instead', pollMs = 400, onEvent } = {}) {
   if (!db?.prepare || !agent?.startWithPlan || !agent?.complete || !agent?.workspacePolicy) fail('invalid_app_builder', 'The app builder needs the database and the agent service');
   const policy = agent.workspacePolicy;
   db.exec(`CREATE TABLE IF NOT EXISTS agent_app_builds (
@@ -238,7 +342,8 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
     if (input.model !== undefined && (typeof input.model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,199}$/.test(input.model))) fail('invalid_request', 'model must be an exact model name');
     const maxMilestones = input.maxMilestones ?? 4;
     if (!Number.isInteger(maxMilestones) || maxMilestones < 2 || maxMilestones > 6) fail('invalid_request', 'maxMilestones must be 2–6');
-    return { spec: input.spec.trim(), project, ...(input.model ? { model: input.model } : {}), ...(input.provider ? { provider: input.provider } : {}), runTests: input.runTests !== false, installDependencies: input.installDependencies === true, maxMilestones, fixRounds };
+    const model = input.model ?? defaultBuildModel(input.provider);
+    return { spec: input.spec.trim(), project, ...(model ? { model } : {}), ...(input.provider ? { provider: input.provider } : {}), runTests: input.runTests !== false, installDependencies: input.installDependencies === true, maxMilestones, fixRounds };
   }
 
   /** Plan a build: one model call for the milestone plan, then wait for one approval. Nothing is written yet. */
@@ -307,7 +412,7 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
     const files = (await git(['show', '--name-only', '--format=', 'HEAD'], cwd)).stdout.split(/\r?\n/).filter(Boolean);
     return { committed: true, sha, files };
   }
-  function milestoneGoal(request, plan, milestone, extra = '') {
+  function milestoneGoal(request, plan, milestone, extra = '', pkgType = null) {
     const p = request.project;
     return `You are building one milestone of an app in the workspace folder "${p}/". Every path you use starts with "${p}/".
 
@@ -320,14 +425,20 @@ ${plan.milestones.map(m => `${m.index + 1}. [${m.kind}] ${m.title}`).join('\n')}
 THIS MILESTONE (${milestone.index + 1} of ${plan.milestones.length}, ${milestone.kind}): ${milestone.title}
 ${milestone.goal}
 ${extra}
-Already approved for this milestone, no per-file approval needed: ${milestone.paths.map(x => `${p}/${x}`).join(', ')}.
-How to work: use workspace.list and workspace.read to see what earlier milestones wrote. Create a NEW file with workspace.write {path, content, createOnly:true, createParents:true}. Replace a whole EXISTING file with workspace.write {path, content, overwrite:true}. Change part of an existing file with workspace.replace {path, find, replace}, where find is exact text copied from workspace.read. If a write is refused, its result shows the file's current content: use it; never guess a hash. Write every file the milestone lists. Write complete, working code with no placeholders; keep each file under about 150 lines. ${request.installDependencies ? 'Packages may be listed in package.json.' : 'Use only Node built-in modules; no package can be installed.'} package.json must have "type":"module" and a "test" script "node --test". Do not run code; tests are run by the builder after the last milestone. When this milestone is done, reply with a short summary of the files you wrote.${usesNodeTest(request, plan) && writesTests(milestone) ? `\n\n${NODE_TEST_REMINDER}` : ''}`;
+${moduleNote(pkgType)}
+Files for this milestone (approved, no per-file approval needed): ${milestone.paths.map(x => `${p}/${x}`).join(', ')}. Use these exact file names.
+How to work: use workspace.list and workspace.read to see what earlier milestones wrote. Write a whole file (new or existing) with workspace.write {path, content}: inside the approved paths it creates the file or replaces it. Change part of an existing file with workspace.replace {path, find, replace}, where find is exact text copied from workspace.read. If a write is refused, its result shows the file's current content: use it; never guess a hash. Write every file the milestone lists. Write complete, working code with no placeholders; keep each file under about 150 lines. ${request.installDependencies ? 'Packages may be listed in package.json.' : 'Use only Node built-in modules; no package can be installed.'} package.json must have "type":"module" and a "test" script "node --test". Do not run code; tests are run by the builder after the last milestone. When this milestone is done, reply with a short summary of the files you wrote.${usesNodeTest(request, plan) && writesTests(milestone) ? `\n\n${NODE_TEST_REMINDER}` : ''}`;
   }
-  async function runMilestone(id, request, plan, milestone, extra, attempt = 1) {
+  async function runMilestone(id, request, plan, milestone, extra, attempt = 1, pkgType = null) {
+    // The whole build was approved at once, so a milestone's run is covered for every approved path of the build (r4 app
+    // audit: a milestone writing another milestone's file stopped and asked). The check still reports such files.
+    const own = withParentFolders(request.project, milestone.entries);
+    let entries = own;
+    try { const all = withParentFolders(request.project, normalizePlanEntries(plan.milestones.flatMap(m => m.entries))); if (all.length <= 64) entries = all; } catch { entries = own; }
     const run = await agent.startWithPlan({ requestId: `app:${id}:m${milestone.index + 1}${milestone.kind === 'fix' ? `:fix${milestone.round}` : ''}${attempt > 1 ? `:retry${attempt - 1}` : ''}`, conversationId: `app:${id}${attempt > 1 ? `:retry${attempt - 1}` : ''}`,
-      goal: milestoneGoal(request, plan, milestone, extra), model: request.model ?? (request.provider === 'pool' ? 'pool:default' : process.env.FRAYMUS_DEFAULT_MODEL || 'fraynix-dreamer-ultimate:8b'),
+      goal: milestoneGoal(request, plan, milestone, extra, pkgType), model: buildModel(request),
       ...(request.provider ? { provider: request.provider } : {}), budgetProfile: 'app' },
-    { summary: `App build ${id}, milestone ${milestone.index + 1}: ${milestone.title}`, entries: withParentFolders(request.project, milestone.entries), approvedBy: `app-build:${id}` });
+    { summary: `App build ${id}, milestone ${milestone.index + 1}: ${milestone.title}`, entries, approvedBy: `app-build:${id}` });
     return waitForRun(id, run.id);
   }
   async function execute(id) {
@@ -340,6 +451,7 @@ How to work: use workspace.list and workspace.read to see what earlier milestone
     try { await fs.lstat(path.join(cwd, '.git')); } catch { repo = false; }
     if (!repo) { await git(['init', '-q'], cwd); result.git = { initialized: true }; }
     const cancelled = () => running.get(id)?.cancelled || closing;
+    const approvedPaths = [...new Set(plan.milestones.flatMap(m => m.paths))];
     // One attempt of one milestone: run it, check what it actually did, commit whatever it wrote.
     async function attemptMilestone(milestone, extra, attempt, { requireDeclared = true, commitMessage } = {}) {
       // the folders a declared file sits in are part of the approved plan: make them now, so a forgotten createParents
@@ -351,16 +463,16 @@ How to work: use workspace.list and workspace.read to see what earlier milestone
       const before = await snapshotProject(cwd);
       result.current = { index: milestone.index, kind: milestone.kind, title: milestone.title, attempt, startedAt: Date.now() };
       save({});
-      const run = await runMilestone(id, request, plan, milestone, extra, attempt);
+      const run = await runMilestone(id, request, plan, milestone, extra, attempt, await packageType(cwd));
       delete result.current;
       const after = await snapshotProject(cwd);
       let events = [];
       try { events = agent.events?.(run.id) ?? []; } catch { events = []; }
-      const verification = await verifyMilestone({ cwd, project: request.project, milestone, before, after, events, checkSyntax, requireDeclared });
+      const verification = await verifyMilestone({ cwd, project: request.project, milestone, before, after, events, checkSyntax, requireDeclared, approvedPaths });
       if (run.status !== 'completed') verification.problems.unshift(`the agent run ${run.status}${run.error?.code ? ` (${run.error.code}: ${String(run.error.message ?? '').slice(0, 200)})` : ''}`);
       const ok = run.status === 'completed' && verification.ok;
       const record = { index: milestone.index, title: milestone.title, kind: milestone.kind, attempt, runId: run.id, status: ok ? 'completed' : run.status === 'cancelled' ? 'cancelled' : 'failed', runStatus: run.status,
-        ...(run.error ? { error: run.error } : {}), verification: { ok, problems: verification.problems.slice(0, 12), changed: verification.changed.slice(0, 40), unchanged: verification.unchanged, changedOutsidePlan: verification.changedOutsidePlan.slice(0, 20) },
+        ...(run.error ? { error: run.error } : {}), verification: { ok, problems: verification.problems.slice(0, 12), warnings: verification.warnings ?? [], changed: verification.changed.slice(0, 40), unchanged: verification.unchanged, changedOutsidePlan: verification.changedOutsidePlan.slice(0, 20) },
         usage: run.usage, provider: run.provider, model: run.model };
       try { record.commit = await commit(cwd, commitMessage ?? `Milestone ${milestone.index + 1}: ${milestone.title}${attempt > 1 ? ` (retry ${attempt - 1})` : ''}${ok ? '' : ' (check failed)'}`); }
       catch (error) { record.commit = { committed: false, error: String(error.stderr || error.message).slice(0, 500) }; }
@@ -392,7 +504,8 @@ How to work: use workspace.list and workspace.read to see what earlier milestone
     result.testRuns = [];
     for (let round = 0; round <= fixRounds; round++) {
       const tested = await npm('test', cwd);
-      result.tests = { ran: true, host: true, sandboxed: false, round, ok: tested.ok, exitCode: tested.exitCode, ...(tested.timedOut ? { timedOut: true } : {}), output: tail(`${tested.stdout}\n${tested.stderr}`) };
+      // Fix rounds see only these, the model's own tests. Hidden acceptance tests (scripts/app-bench.mjs) run after the build.
+      result.tests = { ran: true, host: true, sandboxed: Boolean(tested.sandbox), ...(tested.sandbox ? { sandbox: tested.sandbox } : {}), round, ok: tested.ok, exitCode: tested.exitCode, ...(tested.timedOut ? { timedOut: true } : {}), output: tail(`${tested.stdout}\n${tested.stderr}`) };
       result.testRuns.push({ round, ok: tested.ok, exitCode: tested.exitCode, ...(tested.timedOut ? { timedOut: true } : {}) });
       save({});
       if (tested.ok) return save({ status: failedMilestones.length ? 'completed_with_failures' : 'completed' });
