@@ -100,12 +100,38 @@ export function parseManifest(text, fallbackId = '') {
     out.contextBlocks = cb === 'all' ? 'all' : cb === 'none' ? [] : list(cb);
   }
   if (front.phi_terms) out.phiTerms = list(front.phi_terms);
+  if (front.memory_general != null && front.memory_general !== '') out.memoryGeneralDeclared = true;
+  // who wrote an override: `owner` (a person, through the agent editor), `daemon` (prompt evolution), `forge`
+  if (front.written_by) out.writtenBy = String(front.written_by).trim().toLowerCase();
   return out;
 }
 
-export function loadManifests() {
-  const agents = new Map();
+/** The safety fields a manifest carries (what safetyFrontLines writes out). */
+const SAFETY_FIELDS = ['privacy', 'privacyDefaulted', 'privacyOptOut', 'policy', 'memory', 'memoryGeneral', 'memoryGeneralDeclared', 'contextBlocks', 'phiTerms', 'permissions'];
+const DAEMON_BLOCK = /\n\n\[(?:Proven Patterns|Perspective Playbook|Outcome Feedback) — injected by daemon at /;
+/** Does this prompt carry a block the daemon's prompt evolution wrote? */
+export const hasDaemonBlock = prompt => DAEMON_BLOCK.test(String(prompt || ''));
 
+/**
+ * `agent` with its safety settings taken from `base` (the shipped default manifest): privacy only when the default
+ * declares it (`privacy: pii | phi | none`; an undeclared one is worked out from the agent's own text, as at parse time),
+ * everything else (policy, memory, context blocks, phi terms, permissions) as the default has it.
+ */
+export function rebaseSafety(agent, base) {
+  if (!base) return agent;
+  const out = { ...agent };
+  const baseDeclared = base.privacyOptOut || (base.privacy && !base.privacyDefaulted);
+  for (const k of SAFETY_FIELDS) {
+    if (!baseDeclared && ['privacy', 'privacyDefaulted', 'privacyOptOut'].includes(k)) continue;
+    if (base[k] === undefined) delete out[k]; else out[k] = base[k];
+  }
+  if (!base.memoryGeneralDeclared) out.memoryGeneral = !(out.privacy === 'phi' || out.privacy === 'pii');
+  return out;
+}
+
+/** The shipped manifests (agents/*.md) only, without the overrides in the data directory. */
+export function loadDefaultManifests() {
+  const agents = new Map();
   if (existsSync(DEFAULTS_DIR)) {
     for (const file of readdirSync(DEFAULTS_DIR).filter(f => f.endsWith('.md'))) {
       const text = readFileSync(join(DEFAULTS_DIR, file), 'utf8');
@@ -113,21 +139,54 @@ export function loadManifests() {
       agents.set(agent.id, { ...agent, source: 'default' });
     }
   }
+  return agents;
+}
+
+/**
+ * An override's safety settings as they apply at load. The rule never lets the daemon weaken what a person set:
+ *  - `written_by: daemon`: the daemon only copies safety lines, it never decides them, so they follow the shipped
+ *    default (rebaseSafety): a default's `privacy: none` opt-out, or a stricter default, wins over the stale copy.
+ *  - `written_by: owner` (or `forge`): a person's (or the forge's) settings, used exactly as written.
+ *  - no `written_by` line (written before 2026-12-08): used as written, except the one case that can only have come
+ *    from the old bug: the default says `privacy: none`, the override says `privacy: pii`, its prompt carries a daemon
+ *    block, and its own text is customer-facing (so `pii` was the parse-time default the daemon wrote out). Then the
+ *    default's opt-out wins (live: data/agents/concierge.md). The owner keeps `privacy: pii` by saving the agent, which
+ *    marks the file `written_by: owner`.
+ */
+export function effectiveOverride(agent, base) {
+  if (!base) return agent;
+  if (agent.writtenBy === 'daemon') return rebaseSafety(agent, base);
+  if (agent.writtenBy) return agent;
+  if (base.privacyOptOut && agent.privacy === 'pii' && !agent.privacyDefaulted && hasDaemonBlock(agent.systemPrompt)
+      && customerFacing({ role: agent.role, description: agent.description, name: agent.name, body: agent.systemPrompt })) {
+    const out = { ...agent, privacyOptOut: true, healed: 'privacy: none (default) over a daemon-written privacy: pii' };
+    delete out.privacy; delete out.privacyDefaulted;
+    if (!agent.memoryGeneralDeclared) out.memoryGeneral = base.memoryGeneral;
+    return out;
+  }
+  return agent;
+}
+
+export function loadManifests() {
+  const agents = loadDefaultManifests();
+  const defaults = new Map(agents);
 
   mkdirSync(OVERRIDES_DIR, { recursive: true });
   for (const file of readdirSync(OVERRIDES_DIR).filter(f => f.endsWith('.md'))) {
     const text = readFileSync(join(OVERRIDES_DIR, file), 'utf8');
     const agent = parseManifest(text, file.replace(/\.md$/, ''));
-    agents.set(agent.id, { ...agent, source: 'override' });
+    agents.set(agent.id, { ...effectiveOverride(agent, defaults.get(agent.id)), source: 'override' });
   }
 
   return agents;
 }
 
-/** The front-matter lines that carry an agent's safety settings, so an override (an evolved prompt, an edit) keeps them. */
+/** The front-matter lines that carry an agent's safety settings, so an override (an evolved prompt, an edit) keeps them.
+ *  A privacy that was only worked out at parse time (`privacyDefaulted`) is not written: written out it would read as
+ *  a deliberate setting and outlive a later `privacy: none` in the default (live 2026-12-08: concierge). */
 export function safetyFrontLines(agent) {
   const lines = [];
-  if (agent.privacy) lines.push(`privacy: ${agent.privacy}`);
+  if (agent.privacy && !agent.privacyDefaulted) lines.push(`privacy: ${agent.privacy}`);
   else if (agent.privacyOptOut) lines.push('privacy: none');
   if (agent.policy) lines.push(`policy: ${agent.policy}`);
   if (agent.memory === 'off') lines.push('memory: off');
@@ -142,7 +201,10 @@ export function safetyFrontLines(agent) {
   return lines;
 }
 
-export function writeOverride(agent) {
+/** Write an override. `writtenBy`: 'owner' (default: the agent editor, a person), 'daemon', 'forge', or null for no
+ *  `written_by` line (the daemon re-writing a pre-2026-12-08 override it cannot attribute). Never taken from `agent`:
+ *  a person saving an agent the daemon last wrote makes the file theirs. */
+export function writeOverride(agent, { writtenBy = 'owner' } = {}) {
   mkdirSync(OVERRIDES_DIR, { recursive: true });
   const front = [
     `id: ${agent.id}`,
@@ -153,6 +215,7 @@ export function writeOverride(agent) {
     agent.model ? `model: ${agent.model}` : '',
     `tools: ${Array.isArray(agent.tools) ? agent.tools.join(', ') : agent.tools || '*'}`,
     ...safetyFrontLines(agent),
+    writtenBy ? `written_by: ${writtenBy}` : '',
   ].filter(Boolean).join('\n');
   const content = `---\n${front}\n---\n${agent.systemPrompt || ''}\n`;
   writeFileSync(join(OVERRIDES_DIR, `${agent.id}.md`), content, 'utf8');
