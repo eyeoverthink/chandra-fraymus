@@ -172,7 +172,13 @@ const story = (over = {}) => JSON.stringify({
   ...over,
 });
 const episodePainter = async items => Promise.all(items.map(it => /three views/.test(it.prompt) ? sheetPainter(3)([it]).then(r => r[0]) : /shown twice/.test(it.prompt) ? sheetPainter(2)([it]).then(r => r[0]) : flatPainter(grey)([it]).then(r => r[0])));
-const episodeReader = async png => { const m = await sharp(png).metadata(); return { seen: m.width >= 1300 ? { figures: 0, kinds: [], style: 'cartoon' } : { figures: 1, kinds: ['person'], style: 'cartoon' }, note: null }; };
+// sheet panels (narrow) hold one figure; a wide picture holds figures only where the dark sheet figures were placed (a plate has none)
+const episodeReader = async png => {
+  const { data, info } = await sharp(png).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  if (info.width < 1300) return { seen: { figures: 1, kinds: ['person'], style: 'cartoon' }, note: null };
+  let dark = 0; for (let i = 0; i < data.length; i += 3) if (data[i] + data[i + 1] + data[i + 2] < 180) dark++;
+  return { seen: { figures: dark / (info.width * info.height) > 0.01 ? 3 : 0, kinds: [], style: 'cartoon' }, note: null };
+};
 const wanClip = async (startPng, spec) => {
   const out = join(dir, `clip-${n++}.mp4`);
   spawnSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', `color=c=teal:s=${spec.width}x${spec.height}:r=24:d=${spec.seconds}`, '-pix_fmt', 'yuv420p', out]);
@@ -211,3 +217,34 @@ test('an episode: storyboard, a long line held on its last frame, part 2 from a 
   assert.equal(r.voices.Unit, 'overlord'); assert.equal(r.voices.Hal, 'test-man');
 });
 test('cartoon.episode is offered to agents', () => assert.ok(C.createCartoonTools().some(t => t.name === 'cartoon.episode')));
+
+// ── Final review fixes ─────────────────────────────────────────────────────────────────────────────
+test('review 1: a show or franchise name in a sheet, outfit or scene is refused before painting', async () => {
+  assert.throws(() => C.startCartoonSheet({ series, kind: 'robot', name: 'Pikachu', answers: {} }), e => e.status === 400 && /pikachu/i.test(e.message));
+  assert.throws(() => C.startCartoonSheet({ series, kind: 'person', name: 'Dan', answers: { age: '40', presentation: 'man', hair: 'none', outfit: 'dressed like the simpsons' } }), e => e.status === 400);
+  const place = await sheetOf('location', 'review garage', { place: 'a garage' }, 0);
+  assert.throws(() => C.startCartoonScene({ series, location: place, cast: [], prompt: 'in the style of studio ghibli' }), e => e.status === 400);
+});
+test('review 2: a scene still whose figures the vision model cannot confirm is not kept', async () => {
+  const place = await sheetOf('location', 'review2 garage', { place: 'a garage' }, 0);
+  const hal = await sheetOf('person', 'Hal Review', { age: '38', presentation: 'man', hair: 'brown', outfit: 'green cardigan' }, 3);
+  const keep = async png => sharp(png).removeAlpha().png().toBuffer();
+  const short = await waitJob(C.startCartoonScene({ series, location: place, cast: [hal], deps: { repaint: keep, readCartoonView: reader({ figures: 0, kinds: [], style: 'cartoon' }) } }));
+  assert.equal(short.status, 'error'); assert.match(short.error, /figure/);
+  const none = await waitJob(C.startCartoonScene({ series, location: place, cast: [hal], deps: { repaint: keep, readCartoonView: async () => ({ seen: null, note: 'no reading: answered 500' }) } }));
+  assert.equal(none.status, 'error'); assert.match(none.error, /unchecked|no reading/);
+});
+test('review 4: an unknown voice is refused before the episode is queued', () => {
+  assert.throws(() => C.startCartoonEpisode({ series, premise: 'Cold Storage premise', voices: { robot: 'nope' }, deps: { ...baseDeps, voices: undefined, allowed: new Set(['overlord']) } }), e => e.status === 400 && /nope/.test(e.message));
+});
+test('review 5: a tool that hangs is stopped after its time limit', async () => {
+  await assert.rejects(C.runTool(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { timeoutMs: 300 }), /timed out/);
+});
+test('review 6: a storyboard can be filmed from its folder after the job record is gone', async () => {
+  const sb = await waitJob(C.startCartoonEpisode({ series, premise: 'Cold Storage', storyboardOnly: true, deps: { ...baseDeps, write: async () => story() } }), 120_000);
+  assert.equal(sb.status, 'done', sb.error);
+  const { cpSync } = await import('node:fs');
+  cpSync(join(dir, 'creations', sb.id), join(dir, 'creations', 'look-gone1234'), { recursive: true });
+  const film = await waitJob(C.startCartoonEpisode({ series, from: 'look-gone1234', deps: baseDeps }), 180_000);
+  assert.equal(film.status, 'done', film.error); assert.ok(film.result.film);
+});

@@ -4,7 +4,7 @@
  * come in through `deps`, so tests run with stand-ins.
  */
 import { basename, join } from 'node:path';
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -29,6 +29,11 @@ const sharp = createRequire(import.meta.url)('sharp');
 const MEDIA_DIR = join(DATA_DIR, 'media');
 const OLLAMA = (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
 const VISION_MODEL = process.env.CAST_VISION_MODEL || process.env.SERIES_VISION_MODEL || 'qwen3-vl:4b';
+/** A 400 when any text names a show, franchise character or creator (none may reach a prompt). */
+function refuseShowName(...texts) {
+  const hit = namesAShow(texts.map(t => (typeof t === 'string' ? t : JSON.stringify(t || ''))).join(' '));
+  if (hit) throw Object.assign(new Error(`"${hit}" names an existing show or character; use original names and words`), { status: 400, code: 'show_name' });
+}
 const newName = ext => `${Date.now()}-${randomUUID().slice(0, 8)}.${ext}`;
 
 const clip = (s, n) => String(s ?? '').slice(0, n);
@@ -106,6 +111,7 @@ export function startCartoonSheet({ series, kind = 'person', name, answers = {},
   const S = requireSeries(series);
   if (!S) throw Object.assign(new Error('give the series this sheet belongs to'), { status: 400 });
   if (!['person', 'robot', 'product', 'location'].includes(kind)) throw Object.assign(new Error('kind is one of person, robot, product, location'), { status: 400 });
+  refuseShowName(name, answers);
   const ca = castAnswers({ name, kind, answers });
   const { description, missing } = describeCast(ca.kind, String(name || '').trim(), ca.answers);
   if (missing.length) throw Object.assign(new Error(`answer these first: ${missing.join(', ')}`), { status: 400, missing });
@@ -179,6 +185,7 @@ export function startCartoonOutfit({ cast, outfit, deps = {}, source = 'api' } =
   if (!c || c.kind !== 'character' || !c.views?.length) throw Object.assign(new Error('give a character with a sheet (cast)'), { status: 404 });
   const what = String(outfit || '').trim().slice(0, 160);
   if (what.length < 3) throw Object.assign(new Error('say the new outfit'), { status: 400 });
+  refuseShowName(what);
   const S = requireSeries(c.series);
   const answers = { ...c.answers, outfit: what };
   const { description } = describeCast('character', c.name, answers);
@@ -240,6 +247,7 @@ export function startCartoonScene({ series, location, cast = [], props = [], vie
   if (!L || L.kind !== 'location' || !L.views?.length) throw Object.assign(new Error('give a location plate (location) made by a location sheet'), { status: 404 });
   const people = cast.map(id => { const c = getCast(id); if (!c?.views?.length) throw Object.assign(new Error(`no sheet for cast "${id}"`), { status: 404 }); return c; });
   const things = props.map(p => { const c = getCast(p?.id || p); if (!c?.views?.length) throw Object.assign(new Error(`no sheet for prop "${p?.id || p}"`), { status: 404 }); return c; });
+  refuseShowName(prompt);
   const repaint = deps.repaint || repaintOnWorker, read = deps.readCartoonView || readCartoonView;
   const ctx = { S, L, people, things, view, prompt, repaint, read, source };
   return enqueueLook('cartoon-scene', `scene in ${clip(L.name, 40)} with ${[...people, ...things].map(c => c.name).join(', ')}`, job => sceneWork(job, ctx));
@@ -296,6 +304,8 @@ export async function sceneWork(job, { S, L, people, things, view = 'front', pro
     const reading = await read(readFileSync(join(MEDIA_DIR, file)));
     const seenFigures = Number(reading?.seen?.figures);
     const checks = { styleMatch: match, figures: reading?.seen ? { asked: all.length, seen: seenFigures, ok: seenFigures >= people.length } : { ok: null, note: reading?.note } };
+    // a still that becomes a shot's start frame must show its characters: unchecked or short is not kept
+    if (checks.figures.ok !== true) throw new Error(checks.figures.ok === null ? `the scene still is unchecked: ${reading?.note || 'no reading'}` : `the scene still shows ${seenFigures} figure(s), ${people.length} character(s) were placed`);
     noteMedia(file, 'cartoon-scene', [`${L.name}: ${all.map(c => c.name).join(', ')}${prompt ? `; ${prompt}` : ''}`, { series: S.id, location: L.id, cast: all.map(c => c.id), placements, view, denoise, notes }], { source });
     return { still: file, placements, scale: { asked: want, measured }, styleMatch: match, checks, notes };
   }
@@ -348,7 +358,17 @@ export function installCartoonRoutes(app) {
 // ── Episode: story → sheets → scene stills → storyboard → shots → voiced parts → the episode ──────────────────────
 export const WAN = { width: 960, height: 544, fps: 24, maxSeconds: 5 }, CLOSE_UP = 1.6, LINE_START = 0.15;
 const VIDEO_DIR = join(DATA_DIR, 'video');
-const run = (cmd, args) => new Promise((res, rej) => { const p = spawn(cmd, args, { windowsHide: true }); let err = ''; p.stderr.on('data', d => { err += d; }); p.on('error', rej); p.on('close', c => (c === 0 ? res() : rej(new Error(`${cmd} failed: ${clip(err, 300)}`)))); });
+/** One ffmpeg/ffprobe call with a time limit: a hung tool is killed so it cannot hold the one Looks queue. */
+export function runTool(cmd, args, { timeoutMs = 600_000 } = {}) {
+  return new Promise((res, rej) => {
+    const p = spawn(cmd, args, { windowsHide: true }); let err = '', done = false;
+    const t = setTimeout(() => { if (done) return; done = true; p.kill('SIGKILL'); rej(new Error(`${basename(cmd)} timed out after ${Math.round(timeoutMs / 1000)} s`)); }, timeoutMs);
+    p.stderr.on('data', d => { err += d; });
+    p.on('error', e => { if (!done) { done = true; clearTimeout(t); rej(e); } });
+    p.on('close', c => { if (done) return; done = true; clearTimeout(t); c === 0 ? res() : rej(new Error(`${basename(cmd)} failed: ${clip(err, 300)}`)); });
+  });
+}
+const run = (cmd, args) => runTool(cmd, args);
 const probe = f => new Promise((res, rej) => { const p = spawn('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f], { windowsHide: true }); let o = ''; p.stdout.on('data', d => { o += d; }); p.on('error', rej); p.on('close', () => res(Number(o) || 0)); });
 
 async function writeOnPool(messages) {
@@ -374,12 +394,22 @@ export function manVoice(asked, allowed = allowedVoices()) {
 export function startCartoonEpisode({ series, premise = '', storyboardOnly = false, from = null, voices = {}, deps = {}, source = 'api' } = {}) {
   const S = requireSeries(series);
   if (!S) throw Object.assign(new Error('give the series the episode is in'), { status: 400 });
-  const prior = from ? lookJob(from) : null;
-  if (from && !prior?.result?.episodeFile) throw Object.assign(new Error(`no storyboard job ${from}`), { status: 404 });
+  // a storyboard is found by its job, or by its folder after a restart (the job map lives in memory)
+  let prior = null;
+  if (from) {
+    const file = lookJob(from)?.result?.episodeFile || (/^[\w-]{3,60}$/.test(String(from)) ? join(DATA_DIR, 'creations', String(from), 'episode.json') : null);
+    if (!file || !existsSync(file)) throw Object.assign(new Error(`no storyboard job ${from}`), { status: 404 });
+    prior = { result: { episodeFile: file } };
+  }
   if (!from && String(premise).trim().length < 8) throw Object.assign(new Error('give the premise'), { status: 400 });
+  refuseShowName(premise);
   const d = { write: writeOnPool, paint: paintStills, readCartoonView, repaint: repaintOnWorker, i2v: i2vOnWorker, speak: speakWithVoiceStudio,
     grade: (i, s, o) => gradeToSeries(i, s, o), sound: (i, o, opt) => addSoundPass(i, o, opt), ...deps };
   const vs = { robot: deps.voices?.robot || voices.robot || 'overlord', man: deps.voices?.man || voices.man || null };
+  // voices are checked before any card work, not after the sheets are painted
+  const allowed = d.allowed || allowedVoices();
+  if (!allowed.has(vs.robot)) throw Object.assign(new Error(`the robot's voice "${vs.robot}" is not an allowed voice`), { status: 400 });
+  vs.man = manVoice(vs.man, allowed);
   return enqueueLook('cartoon-episode', from ? `filming storyboard ${from}` : `episode: ${clip(premise, 60)}`, job => episodeWork(job, { S, premise, storyboardOnly, prior, d, vs, source }));
 }
 
@@ -418,9 +448,7 @@ async function episodeWork(job, { S, premise, storyboardOnly, prior, d, vs, sour
     }
     // 3. a scene still per shot (the second part's first shot starts from a close-up of the first part, made when filming)
     const voices = {};
-    const allowed = d.allowed || allowedVoices();
-    if (!allowed.has(vs.robot)) throw new Error(`the robot's voice "${vs.robot}" is not an allowed voice`);
-    for (const c of ep.characters) voices[c.name] = c.kind === 'robot' ? vs.robot : manVoice(vs.man, allowed);
+    for (const c of ep.characters) voices[c.name] = c.kind === 'robot' ? vs.robot : vs.man;
     const shots = [];
     for (const [pi, part] of ep.parts.entries()) {
       const row = [];

@@ -150,3 +150,14 @@ test('keyOut removes the plain sheet background from the border inward and keeps
   const a = keyOut(rgb, w, h);
   assert.equal(a[0], 0); assert.equal(a[(30 * w + 30)], 255, 'grey inside an outline stays'); assert.equal(a[(30 * w + 21)], 255);
 });
+
+test('review 3: malformed shots are refused by name and names are trimmed', () => {
+  const e1 = goodEpisode(); e1.parts[0].shots[0].actions = 'walks in';
+  assert.match(checkEpisode(e1).problems.join(' '), /actions/);
+  const e2 = goodEpisode(); delete e2.parts[0].shots[1].cast;
+  assert.match(checkEpisode(e2).problems.join(' '), /cast/);
+  const e3 = goodEpisode(); e3.parts[0].shots[0].cast = [' Hal']; e3.parts[0].shots[0].speaker = 'Hal ';
+  const r = checkEpisode(e3); assert.equal(r.ok, true, r.problems.join(';')); assert.equal(r.episode.parts[0].shots[0].cast[0], 'Hal');
+  const e4 = goodEpisode(); e4.locations.push({ name: 'Hal', answers: { place: 'x' } });
+  assert.match(checkEpisode(e4).problems.join(' '), /Hal/);
+});

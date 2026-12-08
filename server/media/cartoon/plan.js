@@ -157,6 +157,17 @@ export function checkEpisode(raw, { parts = 2 } = {}) {
   if (typeof raw === 'string') { try { e = JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim()); } catch { return { ok: false, problems: ['the answer is not JSON'] }; } }
   const problems = [];
   if (!e || typeof e !== 'object') return { ok: false, problems: ['the answer is not an object'] };
+  // names are trimmed everywhere, so " Hal" in a shot is the Hal of the cast
+  const tidy = v => String(v ?? '').trim();
+  for (const k of ['characters', 'props', 'locations']) if (Array.isArray(e[k])) for (const x of e[k]) if (x && typeof x === 'object') x.name = tidy(x.name);
+  for (const p of Array.isArray(e.parts) ? e.parts : []) for (const sh of Array.isArray(p?.shots) ? p.shots : []) {
+    if (!sh || typeof sh !== 'object') continue;
+    if (Array.isArray(sh.cast)) sh.cast = sh.cast.map(tidy);
+    if (Array.isArray(sh.props)) sh.props = sh.props.map(tidy);
+    sh.location = tidy(sh.location); sh.speaker = sh.speaker == null || tidy(sh.speaker) === '' || /^null$/i.test(tidy(sh.speaker)) ? null : tidy(sh.speaker);
+  }
+  const all = ['characters', 'props', 'locations'].flatMap(k => (Array.isArray(e[k]) ? e[k] : []).map(x => x?.name).filter(Boolean));
+  for (const n of new Set(all.filter((x, i) => all.indexOf(x) !== i))) problems.push(`"${n}" is used for two different things; every character, prop and location needs its own name`);
   const names = list => new Set((Array.isArray(list) ? list : []).map(x => String(x?.name || '').trim()).filter(Boolean));
   const chars = names(e.characters), props = names(e.props), places = names(e.locations);
   if (!Array.isArray(e.parts) || e.parts.length !== parts) problems.push(`the episode needs ${parts} parts, it has ${Array.isArray(e.parts) ? e.parts.length : 0}`);
@@ -166,6 +177,9 @@ export function checkEpisode(raw, { parts = 2 } = {}) {
     if (shots.length < PART_SHOTS[0] || shots.length > PART_SHOTS[1]) problems.push(`part ${pi + 1} has ${shots.length} shots, ${PART_SHOTS[0]}-${PART_SHOTS[1]} shots are needed`);
     shots.forEach((s, si) => {
       const at = `part ${pi + 1} shot ${si + 1}`;
+      if (!Array.isArray(s?.cast)) { problems.push(`${at} has no cast list`); return; }
+      if (!Array.isArray(s?.actions) || s.actions.some(x => typeof x !== 'string')) problems.push(`${at}'s actions must be a list of short sentences`);
+      if (s.props != null && !Array.isArray(s.props)) problems.push(`${at}'s props must be a list`);
       if (!places.has(s?.location)) problems.push(`${at} is set in "${s?.location}", which is not a listed location`);
       for (const c of s?.cast || []) if (!chars.has(c)) problems.push(`${at} has "${c}", who is not a listed character`);
       for (const x of s?.props || []) if (!props.has(x)) problems.push(`${at} uses "${x}", which is not a listed prop`);
