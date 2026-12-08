@@ -32,6 +32,7 @@ import { classifyUrl } from '../fraymus-os/registry.js';
 import { OLLAMA_URL } from '../config.js';
 import { withOllama, ollamaPaused, getSchedulerStatus } from './ollama-scheduler.js';
 import { timedCard, modelCalls } from './card-ledger.js';
+import { RELAY_PATH, createRelayHandler } from './pool-relay.js';
 
 const now = () => Date.now();
 const HEALTH_TTL_MS = 30_000, REST_MS = 60_000;
@@ -110,7 +111,7 @@ async function check(h) {
   if (now() - s.checkedAt < HEALTH_TTL_MS) return s;
   if (h.local) {
     // this PC's health is the scheduler's business; its model list is read so a pinned model is only sent here when it
-    // is installed. A list that cannot be read keeps the last one (or, never read, "unknown": named models go here as before).
+    // is installed. A list that cannot be read keeps the last one (never read: no named model goes here).
     try {
       const r = await fetch(`${h.url}/api/tags`, { signal: AbortSignal.timeout(4000) });
       if (r.ok) { const j = await r.json(); s.models = new Set((j.models || []).flatMap(m => [m.name, m.model].filter(Boolean))); s.modelsAt = now(); }
@@ -134,7 +135,7 @@ function modelOn(h, s, requested) {
   // (fraynix-dna:8b) also counted as "default", so asking for fraynix-dna was answered by qwen3:14b on fraymus-home.
   if (!requested) return h.local ? defaultModel() : h.model;            // this PC keeps its own default
   if (!h.local && requested === h.model) return requested;              // a machine's MODEL_HOSTS model always counts
-  if (h.local && !s.modelsAt) return requested;                         // this PC's list was never readable: as before
+  // a list never read (this PC's Ollama not answering since boot) holds nothing: its chat would fail the same way
   return hasModel(s.models, requested) ? requested : null;
 }
 
@@ -600,4 +601,6 @@ export function installModelPoolRoutes(app) {
   app.get('/api/intelligence/model-pool', route((_req, res) => res.json(modelPoolStatus())));
   app.post('/api/intelligence/model-pool/check', route(async (_req, res) => res.json(await checkAllHosts())));
   app.get('/api/intelligence/model-pool/calls', route((req, res) => res.json(modelCalls({ hours: req.query.hours, recent: req.query.recent }))));
+  // admin scope (server/mcp/auth.js ADMIN_API_ROUTES): local tools share this pool's queue instead of competing with it
+  app.post(`${RELAY_PATH}/:priority/:label/:timeoutMs/api/chat`, route(createRelayHandler({ runOnPool, learnSpeed })));
 }
