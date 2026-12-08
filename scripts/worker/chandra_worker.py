@@ -51,7 +51,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 VERSION = "1.12.0"
-KINDS = ("stills", "i2v", "control", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe", "lora", "unirig")
+KINDS = ("stills", "i2v", "bridge", "control", "mesh", "video", "inpaint", "matte", "depth", "music", "transcribe", "lora", "unirig")
 UNIRIG_TIMEOUT_S = 1800
 LORA_TIMEOUT_S = 3 * 3600
 COMFY_SILENCE_S = 300
@@ -65,6 +65,7 @@ STILL_TIMEOUT_S = 900
 VIDEO_TIMEOUT_S = 3600
 I2V_TIMEOUT_S = 1800
 I2V_FPS = 24
+FUN_INPAINT_UNET = "wan2.2_fun_inpaint_5B_bf16.safetensors"   # Wan 2.2 Fun InP 5B: start + end frame (2026-12-07, multi-take films)
 FUN_CONTROL_UNET = "wan2.2_fun_control_5B_bf16.safetensors"   # Wan 2.2 Fun Control 5B (Apache-2.0); shares the 5B text encoder and VAE
 CONTROL_MAX_FRAMES = 121
 # Wan 2.2 TI2V 5B, as Comfy-Org repackages it (the same three files fraymus-video-studio's studio/i2v.py uses)
@@ -212,6 +213,35 @@ def clean_i2v(spec: dict, job_id: str) -> dict:
             "steps": min(30, max(8, int(spec.get("steps") or 20))),
             "seed": int(spec["seed"]) if isinstance(spec.get("seed"), int) else int.from_bytes(os.urandom(4), "big"),
             "prefix": f"chandra-i2v-{job_id}"}
+
+
+def clean_bridge(spec: dict, job_id: str) -> dict:
+    """Like clean_i2v (same sizes, 4n+1 frames, up to 5 s); the clip runs from start.png to end.png."""
+    c = clean_i2v(spec, job_id)
+    c["prefix"] = f"chandra-bridge-{job_id}"
+    return c
+
+
+def fun_inpaint_workflow(start_name: str, end_name: str, c: dict) -> dict:
+    """Wan 2.2 Fun InP 5B: the motion between a start picture and an end picture (native WanFunInpaintToVideo). Both
+    frames are checked stills, so the person is themselves at both ends of the take."""
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": FUN_INPAINT_UNET, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": WAN_FILES["clip"][1], "type": "wan", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": WAN_FILES["vae"][1]}},
+        "4": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 8.0}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": c["prompt"], "clip": ["2", 0]}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": c["negative"], "clip": ["2", 0]}},
+        "7": {"class_type": "LoadImage", "inputs": {"image": start_name}},
+        "8": {"class_type": "LoadImage", "inputs": {"image": end_name}},
+        "9": {"class_type": "WanFunInpaintToVideo", "inputs": {"positive": ["5", 0], "negative": ["6", 0], "vae": ["3", 0],
+                                                              "width": c["width"], "height": c["height"], "length": c["frames"],
+                                                              "batch_size": 1, "start_image": ["7", 0], "end_image": ["8", 0]}},
+        "10": {"class_type": "KSampler", "inputs": {"model": ["4", 0], "seed": c["seed"], "steps": c["steps"], "cfg": 5.0, "sampler_name": "uni_pc",
+                                                     "scheduler": "simple", "positive": ["9", 0], "negative": ["9", 1], "latent_image": ["9", 2], "denoise": 1.0}},
+        "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+        "12": {"class_type": "SaveImage", "inputs": {"filename_prefix": c["prefix"], "images": ["11", 0]}},
+    }
 
 
 def fun_control_workflow(ref_name, control_name: str, c: dict) -> dict:
@@ -599,6 +629,10 @@ class Worker:
             if not os.path.exists(os.path.join(self.a.comfy_dir, "comfy_extras", "nodes_video.py")):
                 control["problems"].append("this ComfyUI has no video nodes (comfy_extras/nodes_video.py)")
         control["ready"] = not control["problems"]
+        bridge = {"ready": False, "problems": list(i2v["problems"]), "engine": "wan2.2-fun-inpaint-5b"}
+        if self.a.comfy_dir and os.path.exists(os.path.join(self.a.comfy_dir, "main.py")) and FUN_INPAINT_UNET not in self._models("diffusion_models"):
+            bridge["problems"].append(f"diffusion_models/{FUN_INPAINT_UNET} is missing")
+        bridge["ready"] = not bridge["problems"]
         mesh = {"ready": False, "problems": [], "engine": "hunyuan3d-2.0"}
         if not self.a.comfy_dir or not os.path.exists(os.path.join(self.a.comfy_dir, "main.py")):
             mesh["problems"].append("ComfyUI is not installed here (--comfy-dir)")
@@ -676,7 +710,7 @@ class Worker:
         if not os.path.exists(self.a.bash):
             unirig["problems"].append(f"bash is not at {self.a.bash} (--bash)")
         unirig["ready"] = not unirig["problems"]
-        self._cap = {"unirig": unirig, "lora": lora, "stills": stills, "i2v": i2v, "control": control, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "depth": depth, "music": music, "transcribe": transcribe}
+        self._cap = {"unirig": unirig, "lora": lora, "stills": stills, "i2v": i2v, "bridge": bridge, "control": control, "mesh": mesh, "video": video, "inpaint": inpaint, "matte": matte, "depth": depth, "music": music, "transcribe": transcribe}
         self._cap_at = time.time()
         return self._cap
 
@@ -781,7 +815,7 @@ class Worker:
     def run(self, j):
         t0 = time.time()
         try:
-            {"stills": self.run_stills, "i2v": self.run_i2v, "control": self.run_control, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "depth": self.run_depth, "music": self.run_music, "transcribe": self.run_transcribe, "lora": self.run_lora, "unirig": self.run_unirig}[j["kind"]](j)
+            {"stills": self.run_stills, "i2v": self.run_i2v, "bridge": self.run_bridge, "control": self.run_control, "mesh": self.run_mesh, "video": self.run_video, "inpaint": self.run_inpaint, "matte": self.run_matte, "depth": self.run_depth, "music": self.run_music, "transcribe": self.run_transcribe, "lora": self.run_lora, "unirig": self.run_unirig}[j["kind"]](j)
             out_dir = os.path.join(self.job_dir(j["id"]), "out")
             j["files"] = [{"name": n, "bytes": os.path.getsize(os.path.join(out_dir, n)), "sha256": sha256_file(os.path.join(out_dir, n))}
                           for n in sorted(os.listdir(out_dir)) if os.path.isfile(os.path.join(out_dir, n)) and SAFE_NAME.match(n)]
@@ -921,6 +955,18 @@ class Worker:
             raise ValueError("start.png is missing")
         name = f"chandra-i2v-{j['id']}.png"
         self._wan_clip(j, c, {start: name}, wan_workflow(name, c), "wan2.2-ti2v-5b", f"chandra-worker i2v {j['id']} ({c['frames']} frames, Wan 2.2)")
+
+    def run_bridge(self, j):
+        """start.png + end.png + a motion prompt -> clip.mp4 that runs from one checked still to the other (Wan 2.2 Fun InP)."""
+        c = clean_bridge(j["spec"], j["id"])
+        d = os.path.join(self.job_dir(j["id"]), "in")
+        start, end = os.path.join(d, "start.png"), os.path.join(d, "end.png")
+        for f in (start, end):
+            if not os.path.exists(f):
+                raise ValueError(f"{os.path.basename(f)} is missing")
+        sn, en = f"chandra-bridge-{j['id']}-start.png", f"chandra-bridge-{j['id']}-end.png"
+        self._wan_clip(j, c, {start: sn, end: en}, fun_inpaint_workflow(sn, en, c), "wan2.2-fun-inpaint-5b",
+                       f"chandra-worker bridge {j['id']} ({c['frames']} frames, Wan 2.2 Fun InP)")
 
     def run_control(self, j):
         """ref.png (the look) + control.mp4 (depth: layout and camera) + a prompt -> clip.mp4 that follows the control video."""

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { db } from '../db.js';
 import { onTopic, offTopic } from './bus.js';
 import { runPipeline } from '../workflow/engine.js';
@@ -38,6 +39,7 @@ async function fireTrigger(trigger, busMsg) {
 
   const nodes = JSON.parse(wf.nodes || '[]');
   const edges = JSON.parse(wf.edges || '[]');
+  const owner = String(wf.user_id || 'local');
   const prompt = `[Bus trigger] Topic: ${busMsg.topic} | From: ${busMsg.from} | Payload: ${String(busMsg.payload).slice(0, 500)}`;
 
   db.prepare(
@@ -47,12 +49,26 @@ async function fireTrigger(trigger, busMsg) {
   broadcastFn({ type: 'bus', event: 'trigger_fired', triggerId: trigger.id, topic: trigger.topic, workflowId: trigger.workflow_id });
 
   try {
-    const result = await runPipeline(nodes, edges, { prompt });
+    const { checkAgencyFrameWorkflowAccess, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
+    const frameGate = checkAgencyFrameWorkflowAccess(owner, nodes);
+    if (!frameGate.allowed) {
+      console.error(`bus-trigger ${trigger.id} refused:`, agencyFrameRefusalMessage(frameGate));
+      db.prepare(
+        `INSERT INTO workflow_runs (id, workflow_id, user_id, status, input_prompt, results, duration_ms, created_at)
+         VALUES (?, ?, ?, 'failed', ?, ?, 0, ?)`
+      ).run(
+        `trigger-${trigger.id}-${randomUUID()}`, wf.id, owner, prompt,
+        JSON.stringify({ agency_frame_refused: true, agency_frame: { code: frameGate.code, family: frameGate.family || null }, error: agencyFrameRefusalMessage(frameGate) }),
+        now(),
+      );
+      return;
+    }
+    const result = await runPipeline(nodes, edges, { prompt, agencyFrameOwner: owner });
     db.prepare(
       `INSERT INTO workflow_runs (id, workflow_id, user_id, status, input_prompt, results, duration_ms, created_at)
-       VALUES (?, ?, 'local', ?, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
-      `trigger-${trigger.id}-${now()}`, wf.id, result.status,
+      `trigger-${trigger.id}-${randomUUID()}`, wf.id, owner, result.status,
       prompt, JSON.stringify(result.results || {}),
       result.durationMs || 0, now()
     );

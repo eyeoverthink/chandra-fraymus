@@ -38,7 +38,7 @@ import { VIDEO_DIR } from './video-engine.js';
 import { ttsSpeak } from './tts-engine.js';
 import { renderStill, renderStillBatch } from './studio.js';
 import { classifyUrl } from '../fraymus-os/registry.js';
-import { allowedVoices } from './voices.js';
+import { filmVoiceFor } from './voices.js';
 import { buildPage } from './page-builder.js';
 import { pickWorker, runOnWorker, workersStatus, workersConfigured, installWorkerRoutes } from './workers.js';
 import { installVideoStudioRoutes } from './video-studio-bridge.js';
@@ -54,6 +54,8 @@ import { renderLyricVideo, lyricSections } from './lyric-video.js';
 import { commercialPlan, commercialScript, finishCommercial, makeCommercial, SHAPES, knownTempo } from './commercial.js';
 import { fitVoicedLines } from './commercial-fit.js';
 import { writePackageManifest, commercialManifest, installPackageRoutes } from './creation-package.js';
+import { jobsListLimit } from './jobs-limit.js';
+export { jobsListLimit };
 import { makeSongRelease, releaseManifest } from './release.js';
 /** "a 30 second commercial" → 30; null when the sentence names no length. */
 const askedFromText = text => { const m = /\b(\d{1,3})\s*(?:-|\s)?(?:s|sec|secs|second|seconds)\b/i.exec(String(text || '')); return m ? Number(m[1]) : null; };
@@ -87,8 +89,9 @@ const TTS_ENGINE = process.env.CREATION_TTS_ENGINE || null;
 // VoiceStudio (OpenAI-style /v1/audio/speech) holds Vaughn's cloned voices. Used for film lines when it is configured, not on a public host and answering.
 // CREATION_VOICE_ENGINE=cascade opts out. Only the voices the home screen allows are used; nothing else is ever labelled as his voice.
 const VOICESTUDIO = classifyUrl(process.env.FRAYMUS_VOICESTUDIO_URL || '');
-const vsVoice = (v, d) => (allowedVoices().has(v) ? v : d);
-const VS_VOICES = { hero: vsVoice(process.env.CREATION_VS_VOICE_HERO || process.env.FRAYMUS_VOICE_ID, 'vaughn-one'), robot: vsVoice(process.env.CREATION_VS_VOICE_ROBOT, 'overlord') };
+// Voices are chosen per line (filmVoiceFor): a Cast person in the film speaks in their own voice; the hero/robot slot
+// settings are read when the line is spoken, so a changed setting or a newly chosen voice needs no restart.
+const slotVoices = () => ({ hero: filmVoiceFor(null, 'hero'), robot: filmVoiceFor(null, 'robot') });
 const VS_LINE_TIMEOUT_MS = 240_000;
 const now = () => Date.now();
 const clip = (s, n) => String(s ?? '').slice(0, n);
@@ -275,7 +278,10 @@ async function speakLine(jobId, text) {
   const speaker = v.lines.get(normalizeLine(text)) || v.names[0];
   const role = speaker === v.names[1] ? 'robot' : 'hero';   // voice slot: first cast member, second cast member
   if (v.engine === 'voicestudio') {
-    const voice = VS_VOICES[role];
+    // chosen once per speaker per film and kept: a film never changes a speaker's voice halfway through
+    const chosen = (v.vsVoice ||= new Map());
+    if (!chosen.has(speaker)) chosen.set(speaker, filmVoiceFor(speaker, role));
+    const voice = chosen.get(speaker);
     const t0 = now();
     const { buf, ext } = await speakWithVoiceStudio(text, voice);
     const raw = join(v.dir, `line-${String(++v.n).padStart(2, '0')}-${speaker}.src.${ext}`), wavOut = raw.replace(/\.src\.\w+$/, '.wav');
@@ -687,11 +693,12 @@ async function voiceOne(text, wav, picked, engines, voices) {
     await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono', '-t', secs.toFixed(2), '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
     engines.add('silent');
   } else if (picked.engine === 'voicestudio') {
-    const { buf, ext } = await speakWithVoiceStudio(text, VS_VOICES.hero);
+    const narratorVoice = filmVoiceFor(null, 'hero');
+    const { buf, ext } = await speakWithVoiceStudio(text, narratorVoice);
     const raw = wav.replace(/\.wav$/, `.src.${ext}`); writeFileSync(raw, buf);
     await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', raw, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
     try { rmSync(raw, { force: true }); } catch (_) { /* the converted copy is what matters */ }
-    engines.add('voicestudio'); voices.add(`narrator: ${VS_VOICES.hero}`);
+    engines.add('voicestudio'); voices.add(`narrator: ${narratorVoice}`);
   } else {
     const spoken = await ttsSpeak(text, TTS_ENGINE ? { ...VOICES.hero, engine: TTS_ENGINE } : VOICES.hero);
     await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', spoken.path, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
@@ -1111,7 +1118,7 @@ export async function creationStatus() {
   } catch (e) { console.error('[creation] status:', e.message); }
   return {
     wired: { styles: WIRED_STYLES, kinds: ['video', 'still'], looks: STYLES, videoFormats: ['16:9'], vectorVideoFormats: ['16:9', '9:16', '1:1'], stillFormats: ['16:9', '9:16', '1:1'] },
-    writers: [...WRITERS, LOCAL_WRITER].map(w => w.label), coders: [...CODERS.map(w => w.label), `${LOCAL_CODER_MODEL} on this PC`], workers: await workersStatus(), studio: ready, voices: VOICES, voiceStudio: { ...(await pickVoiceEngine()), url: VOICESTUDIO.url || null, routeClass: VOICESTUDIO.routeClass || null, voices: VS_VOICES }, ttsEngine: TTS_ENGINE || 'cascade (edge-tts online first, then offline SAPI)', running: currentId, counts, timing, agentCapPerDay: MAX_AGENT_JOBS_PER_DAY, jobs: listCreations(8),
+    writers: [...WRITERS, LOCAL_WRITER].map(w => w.label), coders: [...CODERS.map(w => w.label), `${LOCAL_CODER_MODEL} on this PC`], workers: await workersStatus(), studio: ready, voices: VOICES, voiceStudio: { ...(await pickVoiceEngine()), url: VOICESTUDIO.url || null, routeClass: VOICESTUDIO.routeClass || null, voices: slotVoices() }, ttsEngine: TTS_ENGINE || 'cascade (edge-tts online first, then offline SAPI)', running: currentId, counts, timing, agentCapPerDay: MAX_AGENT_JOBS_PER_DAY, jobs: listCreations(8),
   };
 }
 
@@ -1199,6 +1206,10 @@ export function installMakeRoutes(app) {
       const r = await createFromRequest({ request: b.request, kind: b.kind, style: b.style, seconds: b.seconds, format: b.format, palette: b.palette, voice: b.voice, backdrops: b.backdrops, image: b.image, scenes: b.scenes, cast: b.cast, title: b.title, series: b.series, citations: b.citations, facts: b.facts, song: b.song, commercial: b.commercial && typeof b.commercial === 'object' ? b.commercial : null, source: 'api' });
       res.status(r.accepted ? 202 : r.reason === 'queue_full' ? 429 : 422).json(r);
     } catch (e) { if (e.status === 400 || e.status === 404) return res.status(e.status).json({ error: e.message }); throw e; }
+  }));
+  // before :id — otherwise "jobs" is treated as a job id
+  app.get('/api/studio/create/jobs', route((req, res) => {
+    res.json({ jobs: listCreations(jobsListLimit(req.query.limit)) });
   }));
   app.post('/api/studio/create/:id/cancel', route((req, res) => res.json(cancelCreation(req.params.id))));
   app.get('/api/studio/create/:id', route((req, res) => { const j = getCreation(req.params.id); if (!j) return res.status(404).json({ error: 'no such job' }); res.json(j); }));

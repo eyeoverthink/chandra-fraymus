@@ -100,11 +100,22 @@ export function installWorkflowRoutes(app, { broadcast, memoryBridge }) {
   app.post('/api/workflows/:id/run', route(async (req, res) => {
     const wf = getWorkflow(req.params.id);
     if (!wf) return res.status(404).json({ error: 'Workflow not found' });
-    const result = await runPipeline(wf.nodes, wf.edges, { prompt: req.body?.prompt, memoryBridge });
+    // Authenticated principal only; unauthenticated loopback is always local (ignore body.userId).
+    const owner = String(req.principal?.userId || 'local');
+    const { checkAgencyFrameWorkflowAccess, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
+    const frameGate = checkAgencyFrameWorkflowAccess(owner, wf.nodes);
+    if (!frameGate.allowed) {
+      return res.status(403).json({ error: agencyFrameRefusalMessage(frameGate) });
+    }
+    const result = await runPipeline(wf.nodes, wf.edges, {
+      prompt: req.body?.prompt,
+      memoryBridge,
+      agencyFrameOwner: owner,
+    });
     const runId = randomUUID();
     db.prepare(`INSERT INTO workflow_runs (id, workflow_id, user_id, status, input_prompt, results, final_image_url, final_html, duration_ms, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-      runId, wf.id, 'local', result.status, req.body?.prompt || null,
+      runId, wf.id, owner, result.status, req.body?.prompt || null,
       JSON.stringify(result.results), result.imageUrl || null, result.html || null,
       result.durationMs, now()
     );
@@ -113,7 +124,11 @@ export function installWorkflowRoutes(app, { broadcast, memoryBridge }) {
   }));
 
   app.get('/api/workflows/:id/runs', route((req, res) => {
-    const runs = db.prepare('SELECT * FROM workflow_runs WHERE workflow_id = ? ORDER BY created_at DESC LIMIT 50').all(req.params.id);
+    const owner = String(req.principal?.userId || 'local');
+    // Scope to principal; legacy local rows remain visible to the local operator only.
+    const runs = db.prepare(
+      'SELECT * FROM workflow_runs WHERE workflow_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 50',
+    ).all(req.params.id, owner);
     res.json({ runs: runs.map(r => ({ ...r, results: safeParse(r.results, {}) })) });
   }));
 

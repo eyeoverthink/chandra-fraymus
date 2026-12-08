@@ -25,6 +25,7 @@ import sharp from 'sharp';
 import { DATA_DIR, PORT } from '../config.js';
 import { kitBrief, applyKits } from './page-kit.js';
 import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
+import { auditPage } from './site-audit.js';
 
 export const SITES_DIR = join(DATA_DIR, 'sites');
 export const MAX_PAGE_BYTES = 300_000;
@@ -189,7 +190,7 @@ export async function withBrowserPage(fn) {
  * Write → check → run → retry. `ask(messages)` returns the model's reply; `onStage(text)` reports progress.
  * Resolves the kept page, or throws with what the browser saw on the last attempt.
  */
-export async function buildPage({ id, request, ask, writers = [], draftsDir, onStage = () => {}, attempts = 3 }) {
+export async function buildPage({ id, request, ask, writers = [], draftsDir, onStage = () => {}, attempts = 3, verify = verifyPage }) {
   mkdirSync(draftsDir, { recursive: true });
   const log = [];
   let feedback = null, last = null;
@@ -212,12 +213,16 @@ export async function buildPage({ id, request, ask, writers = [], draftsDir, onS
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'index.html'), finalHtml, 'utf8');
       onStage(`opening it in a browser${n > 1 ? `, attempt ${n}` : ''}`);
-      seen = await verifyPage(`http://127.0.0.1:${PORT}/sites/${slug}/`, { motionExpected: wantsMotion(request) });
+      seen = await verify(`http://127.0.0.1:${PORT}/sites/${slug}/`, { motionExpected: wantsMotion(request) });
       problems = seen.problems;
       if (seen.ok) {
         if (seen.screenshot) writeFileSync(join(dir, 'preview.png'), seen.screenshot);
+        // SEO and accessibility report (server/media/site-audit.js): written beside the page, never a gate
+        let audit = null;
+        try { audit = auditPage(finalHtml); }
+        catch (e) { console.error('[page-builder] site audit:', e.message); }
         const page = { slug, title: titleOf(html), request, bytes: Buffer.byteLength(finalHtml), lines: html.split('\n').length, components: kit.used, writtenBy: by, attempts: n,
-          checked: { inBrowser: true, javascriptErrors: 0, blockedRequests: 0, colours: seen.colours, movedFraction: seen.moved, motionExpected: seen.motionExpected }, madeAt: new Date().toISOString() };
+          checked: { inBrowser: true, javascriptErrors: 0, blockedRequests: 0, colours: seen.colours, movedFraction: seen.moved, motionExpected: seen.motionExpected }, audit, madeAt: new Date().toISOString() };
         writeFileSync(join(dir, 'page.json'), JSON.stringify({ ...page, job: id, earlierAttempts: log }, null, 2), 'utf8');
         return { ...page, dir, log, hasPreview: !!seen.screenshot };
       }

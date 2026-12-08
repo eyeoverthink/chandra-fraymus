@@ -195,11 +195,47 @@ export function createFleetTools({ workflowStore }) {
       risk: 'approval',
       description: 'Run a saved visual workflow by ID. Requires approval.',
       parameters: object({ workflowId: string(100), prompt: string(2000) }, ['workflowId']),
-      execute: async ({ args }) => {
+      execute: async ({ args }, ctx) => {
         const wf = workflowStore.getWorkflow(String(args.workflowId));
         if (!wf) throw new Error('Workflow not found');
-        const result = await runPipeline(wf.nodes, wf.edges, { prompt: args.prompt });
-        workflowStore.saveRun({ workflow_id: wf.id, user_id: 'local', status: result.status, input_prompt: args.prompt, results: result.results, final_image_url: result.imageUrl, final_html: result.html, duration_ms: result.durationMs });
+        // Prefer the human approver when present (system-owned autonomous approvals).
+        const owner = ctx?.approvedByUserId || ctx?.userId || 'local';
+        // Membership: carbon (and similar) workflow nodes require authorizing in-frame docks.
+        const { checkAgencyFrameWorkflowAccess, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
+        const frameGate = checkAgencyFrameWorkflowAccess(owner, wf.nodes);
+        if (!frameGate.allowed) {
+          return {
+            error: agencyFrameRefusalMessage(frameGate),
+            agency_frame_refused: true,
+            agency_frame: { code: frameGate.code, family: frameGate.family || null },
+          };
+        }
+        const result = await runPipeline(wf.nodes, wf.edges, {
+          prompt: args.prompt,
+          agencyFrameOwner: owner,
+        });
+        if (result?.agency_frame_refused) {
+          workflowStore.saveRun({
+            workflow_id: wf.id,
+            user_id: owner,
+            status: 'failed',
+            input_prompt: args.prompt,
+            results: result.results || {
+              agency_frame_refused: true,
+              agency_frame: result.agency_frame || null,
+              error: result.error,
+            },
+            final_image_url: result.imageUrl,
+            final_html: result.html,
+            duration_ms: result.durationMs,
+          });
+          return {
+            error: result.error || 'Agency Frame membership gate refused a workflow node',
+            agency_frame_refused: true,
+            agency_frame: result.agency_frame || null,
+          };
+        }
+        workflowStore.saveRun({ workflow_id: wf.id, user_id: owner, status: result.status, input_prompt: args.prompt, results: result.results, final_image_url: result.imageUrl, final_html: result.html, duration_ms: result.durationMs });
         return { status: result.status, imageUrl: result.imageUrl, durationMs: result.durationMs };
       },
     },

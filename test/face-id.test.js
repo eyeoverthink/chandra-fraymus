@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { faceVerdict, consistentSet, summarise, meanSimilarity, faceReady, faceFeatures, FACE_MATCH, FACE_DIFFERENT } from '../server/media/looks/face-id.js';
+import { faceVerdict, consistentSet, summarise, meanSimilarity, faceReady, faceFeatures, FACE_MATCH, FACE_DIFFERENT, FACE_MARGIN } from '../server/media/looks/face-id.js';
 
 // unit vectors at a chosen cosine to a base direction
 const base = Array.from({ length: 128 }, (_, i) => (i === 0 ? 1 : 0));
@@ -49,4 +49,34 @@ test('real model: Mara matches herself and not six different women', { skip: !fa
   assert.ok(others.every(o => faceVerdict(o, refs).verdict !== 'match'), others.map(o => faceVerdict(o, refs).score).join(' '));
   // calibration: 4 of 6 fall below 0.36, two sit in the uncertain band (0.37, 0.38) — no action either way
   assert.ok(others.filter(o => faceVerdict(o, refs).verdict === 'different').length >= 4);
+});
+
+// 2026-12-07 recalibration on 18 same-person and 36 different-person scores from the Cast's own pictures
+// (F:/Claude-Work/chandra-longer-films/face-calibration.json): no different person reached 0.44; 0.42 let 2 through.
+test('a match needs 0.44: the 0.43 look-alike of the hiker is no longer a match', () => {
+  const refs = [base, base, base];
+  assert.equal(FACE_MATCH, 0.44);
+  assert.equal(faceVerdict(face(at(0.43)), refs).verdict, 'uncertain');
+  assert.equal(faceVerdict(face(at(0.45)), refs).verdict, 'match');
+});
+
+test('a match that another Cast member scores almost as high is a look-alike, named', () => {
+  const refs = [base, base, base];
+  // the picture is 0.60 to the target; another person's references sit at an angle that scores the picture 0.58
+  const pic = at(0.6);
+  const otherDir = Array.from({ length: 128 }, (_, i) => (i === 0 ? 0.58 / 0.6 * 0.6 : i === 1 ? 0.58 / 0.6 * 0.8 : 0)).map((x, _, a) => x / Math.hypot(...a));
+  const close = [{ name: 'Meera Kwon', refs: [otherDir, otherDir, otherDir] }];
+  const v = faceVerdict(face(pic), refs, { others: close });
+  assert.equal(v.verdict, 'lookalike'); assert.match(v.why, /Meera Kwon/); assert.ok(v.margin < FACE_MARGIN);
+  // the same picture beside someone it does not resemble stays a match
+  const far = [{ name: 'Lan Duong', refs: [at(0.0, 7), at(0.0, 7), at(0.0, 7)] }];
+  assert.equal(faceVerdict(face(pic), refs, { others: far }).verdict, 'match');
+  // no other people known: unchanged
+  assert.equal(faceVerdict(face(pic), refs).verdict, 'match');
+});
+
+test('a clip summary counts look-alike frames and never calls them a match', () => {
+  const s = summarise([{ verdict: 'lookalike', score: 0.5 }, { verdict: 'lookalike', score: 0.48 }]);
+  assert.equal(s.lookalike, 2); assert.equal(s.verdict, 'lookalike');
+  assert.equal(summarise([{ verdict: 'match', score: 0.5 }, { verdict: 'lookalike', score: 0.5 }]).verdict, 'mixed');
 });

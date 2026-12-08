@@ -198,6 +198,20 @@ export const GARMENTS = {
 export const HELD = ['umbrella', 'bag', 'handbag', 'backpack', 'phone', 'cup', 'mug', 'book', 'briefcase', 'guitar', 'bottle', 'flower', 'flowers', 'camera', 'sword', 'gun', 'cane', 'stick'];
 const garmentOf = phrase => { const t = String(phrase || '').toLowerCase(); for (const [g, ws] of Object.entries(GARMENTS)) for (const w of ws) if (new RegExp(`\\b${w}s?\\b`).test(t)) return { group: g, noun: w }; return null; };
 
+// bags a description can give (2026-12-07: a described backpack's colour was never checked)
+const BAGS = ['backpack', 'rucksack', 'handbag', 'satchel', 'tote', 'briefcase', 'purse', 'bag'];
+const bagOf = phrase => { const t = String(phrase || '').toLowerCase(); return BAGS.find(b => new RegExp(`\\b${b}s?\\b`).test(t)) || null; };
+/** The bag a description gives: {noun, colour} from "carrying a green backpack"; null when none. */
+export function describedBag(description) {
+  for (const part of String(description || '').toLowerCase().split(/[,;]| and | with /)) {
+    const noun = bagOf(part);
+    if (noun) return { noun, colour: colourFamily(part) };
+  }
+  return null;
+}
+/** The colour words of a phrase like "an orange backpack" → "orange". */
+const colourWords = (phrase, noun) => String(phrase || '').toLowerCase().replace(/^(a|an|the)\s+/, '').replace(new RegExp(`\\b${noun}s?\\b`), '').trim();
+
 /** What a description says each garment group looks like: {outer: {noun, colour}, …} from phrases like "navy raincoat". */
 export function describedOutfit(description) {
   const out = {}, text = String(description || '').toLowerCase();
@@ -230,7 +244,10 @@ export function judgeView(seen, description, { kind = 'character', role = 'body'
   };
   for (const piece of clothes) {
     const g = garmentSeen(piece?.item); if (!g) continue;
-    const want = said[g.group]; if (!want) continue;
+    const want = said[g.group];
+    // an outer layer the description does not give (a jacket over the top at head-and-shoulders passed, 2026-12-07)
+    if (!want && kind === 'character' && g.group === 'outer' && !said.outer) { problems.push(`it wears a ${g.noun} the description does not give`); continue; }
+    if (!want) continue;
     if (g.group === 'legs' && SKIRTLIKE.test(String(piece.item).toLowerCase()) !== SKIRTLIKE.test(want.noun)) { problems.push(`it wears ${piece.item}, the description says ${want.noun}`); continue; }
     if (!want.colour) continue;
     const got = colourFamily(piece.colour);
@@ -241,6 +258,20 @@ export function judgeView(seen, description, { kind = 'character', role = 'body'
       // Not for the generic word "dark": grey is one of the colours "dark trousers" may be (DARK_OK), and this rule
       // refused grey trousers for "dark trousers" (Saoirse Doherty, 2026-12-06).
       || (want.colour !== 'dark' && got && got !== want.colour && LIGHT_FAMILIES.has(got) && !/\b(dark|charcoal|slate|deep)\b/i.test(String(piece.colour))))) problems.push(`the ${g.noun} is ${piece.colour}, the description says ${want.word || want.colour}`);
+  }
+  // a described bag: its colour, whether the reading lists it as clothing or as held; missing from a full-body back or
+  // side view (from the front the straps can hide it) — 2026-12-07
+  const bag = kind === 'character' ? describedBag(description) : null;
+  if (bag) {
+    const seenBags = [
+      ...clothes.filter(pc => bagOf(pc?.item)).map(pc => ({ noun: bagOf(pc.item), colour: pc.colour })),
+      ...(Array.isArray(seen.held) ? seen.held : []).filter(h => bagOf(h)).map(h => ({ noun: bagOf(h), colour: colourWords(h, bagOf(h)) })),
+    ];
+    for (const b of seenBags) {
+      const got = colourFamily(b.colour);
+      if (bag.colour && got && !coloursAgree(bag.colour, got)) problems.push(`the ${bag.noun} is ${b.colour}, the description says ${bag.colour}`);
+    }
+    if (role === 'body' && !seenBags.length && ['back', 'side'].includes(facingOf(seen))) problems.push(`the ${bag.noun} is missing`);
   }
   // a full-body view must show the whole person: Lan Duong's portrait was cut at the thighs (2026-12-06), and a view
   // without feet cannot teach the body or anchor a turn; a reading without the field is not judged on it

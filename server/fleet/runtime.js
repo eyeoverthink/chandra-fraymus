@@ -32,6 +32,10 @@ import { buildLineageContext } from '../intelligence/lineage.js';
 import { contextualRecall } from '../intelligence/knowledge-graph.js';
 import { isResourceConstrained, getResourcePressure } from '../intelligence/resource-envelope.js';
 import { originStore, currentOrigin } from '../intelligence/card-ledger.js';
+import {
+  checkAgencyFrameToolAccess,
+  agencyFrameRefusalMessage,
+} from '../agency-frame/gate.js';
 
 const MAX_STEPS = 8;
 const MAX_HISTORY = 40;
@@ -756,6 +760,24 @@ async function executeTool(toolName, args, ctx) {
     persistEvidence(ctx.runId, ctx.step || 0, sealed);
     noteToolCall(ctx.runId, { tool: toolName, args, refused: 'unknown tool', agentId: ctx.agent?.id });
     return sealed;
+  }
+
+  // Agency Frame membership: when a session is active, desktop/browser/MCP/vision (and similar)
+  // may only touch docked in-frame surfaces; paused agency refuses those actions honestly.
+  {
+    const frameGate = checkAgencyFrameToolAccess(ctx.userId || 'local', toolName, tool);
+    if (!frameGate.allowed) {
+      const reason = agencyFrameRefusalMessage(frameGate);
+      const sealed = sealRefusal(toolName, reason);
+      sealed.evidence.agency_frame = {
+        code: frameGate.code,
+        family: frameGate.family || null,
+        sessionId: frameGate.sessionId || null,
+      };
+      persistEvidence(ctx.runId, ctx.step || 0, sealed);
+      noteToolCall(ctx.runId, { tool: toolName, args, refused: reason, agentId: ctx.agent?.id });
+      return sealed;
+    }
   }
 
   // Permission check (harness-enforced): an explicit `permissions.deny` / `allow` in the manifest (names, prefixes, groups)
@@ -1504,6 +1526,43 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   const heldSeal = approvalSeals.get(approvalId);
   approvalSeals.delete(approvalId);
   const execArgs = heldSeal ? unsealSendFields(args, heldSeal) : args;
+  // Frame membership follows the human approver — not autonomous `system` rows.
+  const frameOwner = (a.user_id && a.user_id !== 'system') ? a.user_id : (userId || 'local');
+  const frameGate = checkAgencyFrameToolAccess(frameOwner, a.tool, tool);
+  if (tool && !frameGate.allowed) {
+    const reason = agencyFrameRefusalMessage(frameGate);
+    const sealed = sealRefusal(a.tool, reason);
+    sealed.evidence.approved_by_human = true;
+    sealed.evidence.approval_id = approvalId;
+    sealed.evidence.agency_frame = {
+      code: frameGate.code,
+      family: frameGate.family || null,
+      sessionId: frameGate.sessionId || null,
+    };
+    persistEvidence(a.run_id, run?.steps || 0, sealed);
+    noteToolCall(a.run_id, { tool: a.tool, args, refused: reason, approvalId, approvedBy: decider, agentId: agent?.id });
+    sealed.evidence.receipt = receiptForApproval({
+      approvalId, runId: a.run_id, tool: a.tool, args, decision: 'approved',
+      result: { refused: reason, agency_frame: sealed.evidence.agency_frame },
+      ms: 0, decidedBy: decider, decidedVia, agentId: agent?.id, requestedAt: a.created_at,
+    });
+    ledger.record('fleet.approved_tool_refused_frame', { tool: a.tool, runId: a.run_id, approvalId, code: frameGate.code }, 'fleet');
+    addMsg(a.thread_id, a.run_id, {
+      role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool,
+      content: JSON.stringify(sealed).slice(0, 8000),
+    });
+    setRun(a.run_id, { status: 'running' });
+    drive(a.run_id).catch(e => console.error('fleet: drive after frame refusal failed:', e.message));
+    return {
+      ok: true,
+      status: 'approved',
+      executed: false,
+      refused: reason,
+      agency_frame: sealed.evidence.agency_frame,
+      error: reason,
+    };
+  }
+
   const t0 = now();
   let result;
   try {
@@ -1512,10 +1571,40 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
     // the manifest is checked again at call time: a deny added after the request was raised still stops it
     else if (!perm.allowed) result = { error: perm.reason };
     else if (sendFieldsSealed(execArgs)) result = { error: 'the real recipient or message for this approval is no longer held (the server restarted since it was requested); nothing was sent. Ask the agent to prepare it again.' };
-    else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, { runId: a.run_id, threadId: a.thread_id, userId: a.user_id, agent, agentId: agent?.id, approvedBy: 'human', approvalId })
+    else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, {
+      runId: a.run_id, threadId: a.thread_id, userId: frameOwner, agent, agentId: agent?.id,
+      approvedBy: 'human', approvedByUserId: frameOwner, approvalId,
+    })
       : (tool.run ? tool.run(execArgs, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
   } catch (e) {
     result = { error: String(e.message || e).slice(0, 400) };
+  }
+  // Workflow (and similar) membership refusals inside the executor are not executions.
+  if (result?.agency_frame_refused) {
+    const reason = String(result.error || 'Agency Frame membership gate refused this tool');
+    const sealed = sealRefusal(a.tool, reason);
+    sealed.evidence.approved_by_human = true;
+    sealed.evidence.approval_id = approvalId;
+    sealed.evidence.agency_frame = result.agency_frame || null;
+    persistEvidence(a.run_id, run?.steps || 0, sealed);
+    noteToolCall(a.run_id, { tool: a.tool, args, refused: reason, approvalId, approvedBy: decider, agentId: agent?.id });
+    sealed.evidence.receipt = receiptForApproval({
+      approvalId, runId: a.run_id, tool: a.tool, args, decision: 'approved',
+      result: { refused: reason, agency_frame: result.agency_frame || null },
+      ms: now() - t0, decidedBy: decider, decidedVia, agentId: agent?.id, requestedAt: a.created_at,
+    });
+    ledger.record('fleet.approved_tool_refused_frame', { tool: a.tool, runId: a.run_id, approvalId, code: result.agency_frame?.code }, 'fleet');
+    addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify(sealed).slice(0, 8000) });
+    setRun(a.run_id, { status: 'running' });
+    drive(a.run_id).catch(e => console.error('fleet: drive after frame refusal failed:', e.message));
+    return {
+      ok: true,
+      status: 'approved',
+      executed: false,
+      refused: reason,
+      agency_frame: result.agency_frame || null,
+      error: reason,
+    };
   }
   if (tool && isUntrustedSource(tool)) markTainted(a.run_id, a.tool);
   const sealed = sealToolResult(a.tool, args, result, now() - t0);
@@ -1579,6 +1668,19 @@ export function getThread(userId, id) {
 export function callToolDirect(userId, toolName, args) {
   const tool = toolRegistry.find(t => t.name === toolName);
   if (!tool) throw new Error(`Unknown tool: ${toolName}`);
+  const frameGate = checkAgencyFrameToolAccess(userId || 'local', toolName, tool);
+  if (!frameGate.allowed) {
+    const reason = agencyFrameRefusalMessage(frameGate);
+    return {
+      error: reason,
+      refused: reason,
+      agency_frame: {
+        code: frameGate.code,
+        family: frameGate.family || null,
+        sessionId: frameGate.sessionId || null,
+      },
+    };
+  }
   return tool.execute ? tool.execute({ args: args || {} }) : (tool.run ? tool.run(args || {}, { userId, agentId: 'direct', threadId: 'direct', depth: 0, delegate: () => { throw new Error('No delegation in direct mode'); } }) : { error: 'no executor' });
 }
 

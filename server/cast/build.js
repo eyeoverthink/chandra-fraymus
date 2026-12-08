@@ -17,7 +17,7 @@ import { shelfFile } from '../media/looks/convert.js';
 import { parseGlb } from '../media/looks/mesh3d.js';
 import { findSkeleton, readGlbChunks, jointsFromSkin } from '../media/looks/character-rig.js';
 import { noteMedia } from '../media/media-meta.js';
-import { isResourceConstrained } from '../intelligence/resource-envelope.js';
+import { isResourceConstrained, constrainedReasons } from '../intelligence/resource-envelope.js';
 import { chatOllama } from '../commerce/shared.js';
 import * as looks from '../media/looks/index.js';
 
@@ -83,6 +83,7 @@ const DEFAULT_MAKERS = {
   introLines, speak, startMotion: looks.startMotion, startExtend: looks.startExtend, mux,
   now: () => Date.now(),
   constrained: () => isResourceConstrained(),
+  pressureWhy: () => constrainedReasons(),
   sleep: ms => new Promise(r => setTimeout(r, ms)),
   likenessElsewhere: () => process.env.CAST_LIKENESS === 'colab',
   pressureWaitMs: 10 * 60_000,
@@ -418,7 +419,10 @@ export async function buildPerson(entityId, { makers = {}, by = 'api' } = {}) {
           return { status: 'waiting_likeness', step };
         }
         if (!S.done(c)) {
-          if (CARD_STEPS.has(step) && !(await pressureClears(m))) throw new Error('resource pressure');
+          if (CARD_STEPS.has(step) && !(await pressureClears(m))) {
+            const reasons = (m.pressureWhy ? m.pressureWhy() : []) || [];
+            throw new Error(reasons.length ? `resource pressure: ${reasons.join(', ')}` : 'resource pressure');
+          }
           const { patch } = await S.run(e, c, m);
           record(entityId, S.component, patch);
           logEntity(entityId, { component: S.component, action: 'step_done', detail: { step, job: Object.values(patch).find(v => v && v.job)?.job || null } });
@@ -427,7 +431,7 @@ export async function buildPerson(entityId, { makers = {}, by = 'api' } = {}) {
       } catch (err) {
         const why = String(err.message || err).slice(0, 400);
         let retry = !(err instanceof StepError);
-        if (retry && why !== 'resource pressure' && sameFailures(entityId, step, why) >= SAME_FAILURE_CAP) {
+        if (retry && !why.startsWith('resource pressure') && sameFailures(entityId, step, why) >= SAME_FAILURE_CAP) {
           retry = false;
           logEntity(entityId, { action: 'build_giving_up', detail: { step, why, times: SAME_FAILURE_CAP + 1 } });
         }
@@ -531,7 +535,7 @@ export const buildsTonight = (now = Date.now()) => db.prepare(`SELECT COUNT(*) A
 
 export async function castBuilderTick() {
   if (busy || !cfg) return { ran: false, why: busy ? 'a build is running' : 'not started' };
-  if (isResourceConstrained()) return { ran: false, why: 'resource pressure' };
+  if (isResourceConstrained()) { const r = constrainedReasons(); return { ran: false, why: r.length ? `resource pressure: ${r.join(', ')}` : 'resource pressure' }; }
   if (buildsTonight(Date.now()) >= cfg.perNight) return { ran: false, why: `${cfg.perNight} builds already tonight` };
   busy = true;
   try {

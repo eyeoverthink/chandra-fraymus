@@ -1,0 +1,113 @@
+/**
+ * Customer knowledge base (R1-05). Documents live in their own tables (never agent_memories): support_kb_docs keeps one
+ * row per document with the SHA-256 of its text, support_kb_fts (FTS5, porter stemming) holds its passages. sync() is
+ * by hash: an unchanged document is not re-indexed, a changed one is replaced, one no longer supplied is removed.
+ *
+ * Deviation from the plan, on purpose: createMemorySearch is bound to agent_memories, so the KB indexes with its own
+ * FTS5 table and the same quoted-word query builder (ftsQuery). There is no vector arm yet: retrieval is keyword only.
+ * PDF and ZIP files go through documents/parse.js (the bounded parser); text and Markdown are read as UTF-8.
+ */
+import { createHash } from 'node:crypto';
+import { ftsQuery, contentWords } from '../intelligence/memory-rank.js';
+
+const sha = s => createHash('sha256').update(String(s)).digest('hex');
+const clean = s => String(s || '').replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').trim();
+
+/** Split text into passages of at most `max` characters: paragraphs first, then sentences, never inside a word. */
+export function chunkText(text, { max = 600 } = {}) {
+  const out = [];
+  for (const para of clean(text).split(/\n\s*\n+/).map(p => p.replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean)) {
+    if (para.length <= max) { out.push(para); continue; }
+    let cur = '';
+    for (const sent of para.split(/(?<=[.!?])\s+/)) {
+      if (cur && (cur + ' ' + sent).length > max) { out.push(cur); cur = ''; }
+      if (sent.length > max) { for (const w of sent.split(' ')) { if (cur && (cur + ' ' + w).length > max) { out.push(cur); cur = ''; } cur = cur ? cur + ' ' + w : w; } }
+      else cur = cur ? cur + ' ' + sent : sent;
+    }
+    if (cur) out.push(cur);
+  }
+  return out;
+}
+
+/** Crude stem used for the coverage check (porter does the real stemming inside FTS5). */
+export const stem = w => w.replace(/(?:ing|ed|es|s)$/, '').slice(0, 7);
+
+/** Share of the query's content words a passage contains (stemmed). */
+export function coverage(query, text) {
+  const q = [...new Set(contentWords(query).map(stem))];
+  if (!q.length) return 0;
+  const t = new Set(contentWords(text).map(stem));
+  return q.filter(w => t.has(w)).length / q.length;
+}
+
+export function createKb({ db, minCoverage = 0.3 } = {}) {
+  db.exec(`CREATE TABLE IF NOT EXISTS support_kb_docs (id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT, sha TEXT NOT NULL, chars INTEGER, chunks INTEGER, updated_at INTEGER NOT NULL)`);
+  db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS support_kb_fts USING fts5(text, doc_id UNINDEXED, chunk_n UNINDEXED, tokenize='porter unicode61')`);
+
+  const docRow = id => db.prepare('SELECT * FROM support_kb_docs WHERE id = ?').get(String(id));
+
+  /** Add or replace one document. Returns { status: 'added' | 'updated' | 'unchanged', chunks }. */
+  function upsertDoc({ id, title, text, source = null }) {
+    const did = String(id || '').trim().slice(0, 120), body = clean(text);
+    if (!did) throw Object.assign(new Error('a document needs an id'), { status: 400 });
+    if (!body) throw Object.assign(new Error(`document ${did} has no text`), { status: 400 });
+    const h = sha(body), old = docRow(did);
+    if (old && old.sha === h && old.title === String(title || did)) return { id: did, status: 'unchanged', chunks: old.chunks };
+    const chunks = chunkText(body);
+    db.transaction(() => {
+      db.prepare('DELETE FROM support_kb_fts WHERE doc_id = ?').run(did);
+      const ins = db.prepare('INSERT INTO support_kb_fts (text, doc_id, chunk_n) VALUES (?, ?, ?)');
+      chunks.forEach((c, n) => ins.run(c, did, n));
+      db.prepare(`INSERT INTO support_kb_docs (id, title, source, sha, chars, chunks, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET title = excluded.title, source = excluded.source, sha = excluded.sha, chars = excluded.chars, chunks = excluded.chunks, updated_at = excluded.updated_at`)
+        .run(did, String(title || did).slice(0, 300), source, h, body.length, chunks.length, Date.now());
+    })();
+    return { id: did, status: old ? 'updated' : 'added', chunks: chunks.length };
+  }
+
+  function removeDoc(id) {
+    return db.transaction(() => { db.prepare('DELETE FROM support_kb_fts WHERE doc_id = ?').run(String(id)); return db.prepare('DELETE FROM support_kb_docs WHERE id = ?').run(String(id)).changes > 0; })();
+  }
+
+  /** Make the KB exactly `docs`: add/replace changed ones, leave unchanged ones, remove the rest. */
+  function sync(docs) {
+    const counts = { added: 0, updated: 0, unchanged: 0, removed: 0 };
+    const keep = new Set();
+    for (const d of docs) { const r = upsertDoc(d); counts[r.status]++; keep.add(r.id); }
+    for (const { id } of db.prepare('SELECT id FROM support_kb_docs').all()) if (!keep.has(id)) { removeDoc(id); counts.removed++; }
+    return counts;
+  }
+
+  /** Load a file: text/markdown/json as UTF-8, PDF/ZIP through the bounded document parser. */
+  async function loadFile({ id, title, data, mimeType }) {
+    const mt = String(mimeType || '').toLowerCase();
+    let text;
+    if (/^text\/|markdown|json/.test(mt)) text = Buffer.from(data).toString('utf8');
+    else if (mt === 'application/pdf' || mt === 'application/zip') {
+      const { parseDocument } = await import('../documents/parse.js');
+      const r = await parseDocument(Buffer.from(data), mt);
+      text = r?.text ?? (Array.isArray(r?.pages) ? r.pages.join('\n\n') : String(r || ''));
+    } else throw Object.assign(new Error(`unsupported document type ${mimeType}`), { status: 415 });
+    return upsertDoc({ id, title, text, source: mt });
+  }
+
+  /**
+   * Passages for a query, best first: all query words first, any word as a fallback; passages that hold less than
+   * `minCoverage` of the query's content words are left out (a single shared common word is not support).
+   */
+  function search(query, { limit = 4 } = {}) {
+    const n = Math.min(20, Math.max(1, parseInt(limit, 10) || 4));
+    const run = q => (q ? db.prepare(`SELECT rowid AS chunkId, text, doc_id AS docId, chunk_n AS n, bm25(support_kb_fts) AS b FROM support_kb_fts WHERE support_kb_fts MATCH ? ORDER BY b LIMIT ?`).all(q, n * 3) : []);
+    let rows = run(ftsQuery(query, { all: true }));
+    if (!rows.length) rows = run(ftsQuery(query, { all: false }));
+    const titles = new Map(db.prepare('SELECT id, title FROM support_kb_docs').all().map(r => [r.id, r.title]));
+    return rows.map(r => ({ chunkId: r.chunkId, docId: r.docId, n: r.n, title: titles.get(r.docId) || r.docId, text: r.text, score: +(-r.b).toFixed(4), coverage: +coverage(query, r.text).toFixed(3) }))
+      .filter(r => r.coverage >= minCoverage).sort((a, b) => b.coverage - a.coverage || b.score - a.score).slice(0, n);
+  }
+
+  /** The full text of a document (passages joined), for checking a quote against the whole source. */
+  function docText(id) { return db.prepare('SELECT text FROM support_kb_fts WHERE doc_id = ? ORDER BY CAST(chunk_n AS INTEGER)').all(String(id)).map(r => r.text).join(' '); }
+  const listDocs = () => db.prepare('SELECT id, title, source, sha, chars, chunks, updated_at AS updatedAt FROM support_kb_docs ORDER BY id').all();
+  const stats = () => { const r = db.prepare('SELECT COUNT(*) docs, COALESCE(SUM(chunks), 0) chunks, COALESCE(SUM(chars), 0) chars FROM support_kb_docs').get(); return { docs: r.docs, chunks: r.chunks, chars: r.chars }; };
+  return { upsertDoc, removeDoc, sync, loadFile, search, docText, listDocs, stats };
+}

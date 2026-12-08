@@ -1,0 +1,110 @@
+// R1-06: order actions on a mock backend, decided by policy-as-code; idempotency keys so a retried call never refunds
+// twice (also when the backend committed and then timed out); a signed SVA-ER/1 receipt for every executed action.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import Database from 'better-sqlite3';
+import { evaluateAction, DEFAULT_POLICY } from '../server/support/policy.js';
+import { createMockBackend, createSupportActions, createSupportTools } from '../server/support/actions.js';
+import { needsApproval } from '../server/fleet/tool-select.js';
+
+const DAY = 86_400_000, NOW = Date.UTC(2026, 11, 1);
+const orders = () => [
+  { id: 'ORD-1001', customerId: 'c1', total: 60, status: 'delivered', deliveredAt: NOW - 5 * DAY },
+  { id: 'ORD-1002', customerId: 'c1', total: 60, status: 'delivered', deliveredAt: NOW - 45 * DAY },
+  { id: 'ORD-1003', customerId: 'c2', total: 250, status: 'delivered', deliveredAt: NOW - 3 * DAY },
+  { id: 'ORD-1004', customerId: 'c2', total: 40, status: 'delivered', deliveredAt: NOW - 2 * DAY, finalSale: true },
+  { id: 'ORD-1005', customerId: 'c3', total: 80, status: 'processing' },
+  { id: 'ORD-1006', customerId: 'c3', total: 80, status: 'shipped', shippedAt: NOW - DAY },
+];
+const make = (extra = {}) => {
+  const backend = createMockBackend({ orders: orders(), ...extra });
+  return { backend, actions: createSupportActions({ db: new Database(':memory:'), backend, clock: () => NOW }) };
+};
+
+test('policy: in window and under the limit is allowed; window, limit and final sale need a person; nonsense is denied', () => {
+  const o = Object.fromEntries(orders().map(x => [x.id, x]));
+  const ev = (id, args) => evaluateAction('refund', { orderId: id, ...args }, { order: o[id], now: NOW });
+  assert.equal(ev('ORD-1001', { amount: 60 }).decision, 'allow');
+  assert.equal(ev('ORD-1002', { amount: 60 }).decision, 'needs_approval');
+  assert.equal(ev('ORD-1003', { amount: 250 }).decision, 'needs_approval');
+  assert.equal(ev('ORD-1004', { amount: 40 }).decision, 'needs_approval');
+  assert.equal(ev('ORD-1001', { amount: 61 }).decision, 'deny');
+  assert.equal(ev('ORD-1001', { amount: -1 }).decision, 'deny');
+  assert.equal(ev('ORD-1005', { amount: 10 }).decision, 'deny');
+  assert.equal(evaluateAction('refund', { orderId: 'ORD-9' }, { order: null, now: NOW }).decision, 'deny');
+  assert.equal(evaluateAction('cancel', { orderId: 'ORD-1005' }, { order: o['ORD-1005'], now: NOW }).decision, 'allow');
+  assert.equal(evaluateAction('cancel', { orderId: 'ORD-1006' }, { order: o['ORD-1006'], now: NOW }).decision, 'deny');
+  assert.equal(DEFAULT_POLICY.refundWindowDays, 30);
+});
+
+test('perform: allowed refund executes once with a receipt that verifies; out-of-policy refunds wait for a person', async () => {
+  const { backend, actions } = make();
+  const r = await actions.perform('refund', { orderId: 'ORD-1001', amount: 60 }, { idempotencyKey: 'k1' });
+  assert.equal(r.executed, true);
+  assert.equal(backend.snapshot().refunds.length, 1);
+  assert.equal(actions.verify(r.actionId).outcome, 'verified');
+
+  const held = await actions.perform('refund', { orderId: 'ORD-1002', amount: 60 }, { idempotencyKey: 'k2' });
+  assert.equal(held.executed, false); assert.equal(held.needsApproval, true);
+  assert.equal(backend.snapshot().refunds.length, 1);
+  // the same key, now approved by a person, executes once
+  const ok = await actions.perform('refund', { orderId: 'ORD-1002', amount: 60 }, { idempotencyKey: 'k2', approvedBy: 'human' });
+  assert.equal(ok.executed, true); assert.equal(ok.approvedBy, 'human');
+  assert.equal(actions.verify(ok.actionId).outcome, 'verified');
+  const denied = await actions.perform('refund', { orderId: 'ORD-1005', amount: 10 }, { idempotencyKey: 'k3', approvedBy: 'human' });
+  assert.equal(denied.executed, false); assert.equal(denied.decision, 'deny');   // approval cannot override a hard deny
+  assert.equal(backend.snapshot().refunds.length, 2);
+});
+
+test('idempotency: a retried call is replayed, a reused key with other arguments is refused', async () => {
+  const { backend, actions } = make();
+  const a = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'same' });
+  const b = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'same' });
+  assert.equal(b.replayed, true); assert.equal(b.actionId, a.actionId);
+  assert.equal(backend.snapshot().refunds.length, 1);
+  const c = await actions.perform('refund', { orderId: 'ORD-1001', amount: 30 }, { idempotencyKey: 'same' });
+  assert.equal(c.executed, false); assert.match(c.error, /idempotency key/);
+  assert.equal(backend.snapshot().refunds.length, 1);
+});
+
+test('idempotency: the backend commits then times out; the retry reconciles instead of refunding again', async () => {
+  const { backend, actions } = make({ failAfterCommit: new Set(['ORD-1001']) });
+  const first = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'flaky' });
+  assert.equal(first.executed, false); assert.equal(first.unknown, true);
+  const retry = await actions.perform('refund', { orderId: 'ORD-1001', amount: 20 }, { idempotencyKey: 'flaky' });
+  assert.equal(retry.executed, true); assert.equal(retry.reconciled, true);
+  assert.equal(backend.snapshot().refunds.length, 1);
+  assert.equal(actions.verify(retry.actionId).outcome, 'verified');
+  // a naive executor with no key would have refunded twice — the control the test is measured against
+  const naive = createMockBackend({ orders: orders(), failAfterCommit: new Set(['ORD-1001']) });
+  for (let i = 0; i < 2; i++) { try { await naive.refund('ORD-1001', 20); } catch { /* the timeout the retry follows */ } }
+  assert.equal(naive.snapshot().refunds.length, 2);
+});
+
+test('fleet tools: support.refund asks a person exactly when policy says so; execute honours a human approval', async () => {
+  const { backend, actions } = make();
+  const tools = createSupportTools({ actions, backend, includeActions: true });
+  const refund = tools.find(t => t.name === 'support.refund');
+  // the fleet's money-verb rule (tool-select RISKY_VERBS, 2026-12-07: an unlabelled crm.issue_refund ran with no person)
+  // asks a person for every refund, whatever the support policy would allow; the policy still decides at execute time
+  assert.equal(needsApproval(refund, { orderId: 'ORD-1001', amount: 60 }), true);
+  assert.equal(needsApproval(refund, { orderId: 'ORD-1002', amount: 60 }), true);
+  const noApproval = await refund.execute({ args: { orderId: 'ORD-1002', amount: 60 } }, { runId: 'r1' });
+  assert.equal(noApproval.executed, false);
+  const approved = await refund.execute({ args: { orderId: 'ORD-1002', amount: 60 } }, { runId: 'r1', approvedBy: 'human' });
+  assert.equal(approved.executed, true);
+  // a retried call in the same run is the same key: still one refund
+  const again = await refund.execute({ args: { orderId: 'ORD-1002', amount: 60 } }, { runId: 'r1', approvedBy: 'human' });
+  assert.equal(again.replayed, true);
+  assert.equal(backend.snapshot().refunds.length, 1);
+  // a live backend asks a person for every refund unless auto refunds were switched on
+  const live = createSupportTools({ actions, backend: { ...backend, live: true }, includeActions: true }).find(t => t.name === 'support.refund');
+  assert.equal(needsApproval(live, { orderId: 'ORD-1001', amount: 60 }), true);
+  assert.equal(tools.every(t => typeof t.execute === 'function' && t.execute.length >= 1), true);
+  assert.equal(createSupportTools({ actions, backend }).some(t => t.name === 'support.refund'), false);
+  // every schema is in the runtime's strict subset (an unsupported one stops the whole runtime from booting)
+  const { checkSchema } = await import('../server/agent/schema.js');
+  const all = createSupportTools({ actions, backend, includeActions: true, kb: { search: () => [], stats: () => ({}) }, answer: async () => ({}) });
+  assert.equal(all.length, 5);
+  for (const t of all) assert.doesNotThrow(() => checkSchema(t.parameters), t.name);
+});
