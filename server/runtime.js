@@ -43,6 +43,7 @@ import { installFigureRoutes } from './media/figures.js';
 import { installEmailRoutes } from './email/routes.js';
 import { installSocialRoutes } from './browser/social-routes.js';
 import { installCastRoutes } from './cast/routes.js';
+import { installForgeRoutes as installModelForgeRoutes } from './forge/routes.js';   // Model Forge; ./fleet/forge.js already exports installForgeRoutes (agent forge)
 import { installTakeFilmRoutes } from './media/take-film.js';
 import { installCitationRoutes } from './media/citation-shot.js';
 import { installGameRoutes } from './media/game-builder.js';
@@ -545,6 +546,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installTakeFilmRoutes(app);     // a take attached as .json → rendered passes → a film (take-film.js); before takes/worlds routes
   installSocialRoutes(app);       // the social browser: a visible window with its own saved profile (server/browser/social.js)
   installCastRoutes(app);         // the Cast: agents as people (server/cast/)
+  installModelForgeRoutes(app);   // Model Forge: forge receipts (admin), runs, timing, model entities (server/forge/)
   installEmailRoutes(app);        // email: read/search over IMAP, local drafts, send over SMTP (an app password)
   installFigureRoutes(app);       // characters placed in city pages (figures.js); before worlds: /api/worlds/:id would swallow /api/worlds/place-character
   installTakeRoutes(app);          // camera takes in a city: replayed as colour, clay and depth reference videos (take-render.js); before worlds: /api/worlds/:id would swallow /api/worlds/takes

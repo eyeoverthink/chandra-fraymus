@@ -24,7 +24,7 @@ export function normalizeTiming(t = {}) {
 }
 
 /** Mint one chained, signed receipt for a forge step and record its timing. Timing is checked first, so a refusal writes nothing. */
-export function mintForgeReceipt({ step, subject, artifactSha256, timing, detail = {} } = {}) {
+export function mintForgeReceipt({ step, subject, artifactSha256, timing, detail = {}, entityId = null } = {}) {
   if (!FORGE_STEPS.includes(step)) throw new Error(`unknown step ${step}`);
   if (!subject || !String(subject).trim()) throw new Error('a forge receipt needs a subject');
   const t = normalizeTiming(timing);
@@ -34,7 +34,7 @@ export function mintForgeReceipt({ step, subject, artifactSha256, timing, detail
     { kind: 'forge', runId, approvalId: null, agentId: null, toolCalls: 0, approvals: 0, refusals: 0, decision: step, t: Date.now() },
     chain => mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `forge_${step}_${subject}`, rSan: { ...rSan, chain }, events: [], keypair: signingKey() }));
   const run = recordRun({ step, host: t.host, hardware: t.hardware, wallSeconds: t.wallSeconds, tokensIn: t.tokensIn, tokensOut: t.tokensOut,
-    receiptId: id, detail: { subject: String(subject), runId } });
+    entityId, receiptId: id, detail: { subject: String(subject), runId } });
   return { id, runId, forgeRunId: run };
 }
 
