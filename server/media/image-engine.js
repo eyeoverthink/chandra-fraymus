@@ -285,7 +285,10 @@ export async function comfyuiGenerate(prompt, { width = 1024, height = 1024, ste
 }
 
 export async function comfyuiResult(promptId) {
-  const res = await fetch(`${COMFYUI_BASE}/history/${promptId}`, { signal: AbortSignal.timeout(10_000) });
+  // r8 CodeQL #121: the id comes from the URL (/api/image/comfyui/:promptId); only a ComfyUI prompt id (uuid-like) is
+  // put into the ComfyUI path, so '../' or '?' cannot reach another ComfyUI endpoint
+  if (!/^[A-Za-z0-9-]{1,80}$/.test(String(promptId || ''))) throw Object.assign(new Error('not a ComfyUI prompt id'), { status: 400 });
+  const res = await fetch(`${COMFYUI_BASE}/history/${encodeURIComponent(promptId)}`, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`ComfyUI history error: HTTP ${res.status}`);
   const data = await res.json();
   const entry = data[promptId];

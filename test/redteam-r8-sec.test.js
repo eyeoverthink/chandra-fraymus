@@ -243,3 +243,33 @@ test('r8 L-4: a cross-origin redirect from the Netlify API is refused before the
     await new Promise(r => api.close(r)); await new Promise(r => thief.close(r));
   }
 });
+
+// ?? CodeQL triage (r8): the real request-forgery / SQL findings in files this fix may edit ?????????????????????????
+test('r8 CodeQL: the world oracle is reached only at FRAYMUS_OS_URL; a body-given URL elsewhere is refused', async () => {
+  const { fraymusOracleOrigin, runCegarSpatialRepair } = await import('../server/intelligence/t3-t5-foundry-client.js');
+  assert.equal(fraymusOracleOrigin('http://127.0.0.1:4040', {}), 'http://127.0.0.1:4040');
+  assert.equal(fraymusOracleOrigin(undefined, {}), 'http://127.0.0.1:4040');
+  for (const bad of ['http://169.254.169.254', 'http://127.0.0.1:8787', 'https://evil.example', 'http://u:p@127.0.0.1:4040', 'file:///etc/passwd'])
+    assert.throws(() => fraymusOracleOrigin(bad, {}), /configured FRAYMUS_OS_URL|not a URL/, bad);
+  await assert.rejects(runCegarSpatialRepair({ scene: {}, fraymusUrl: 'http://127.0.0.1:8787' }), /configured FRAYMUS_OS_URL/);
+});
+
+test('r8 CodeQL: the Walkie Yin endpoint is http(s) without credentials, and an unlisted private address is refused', async () => {
+  const { walkieEndpoint, postToYin } = await import('../server/mcp/walkie-client.js');
+  assert.equal(walkieEndpoint('https://yin.example/base/'), 'https://yin.example/base');
+  assert.throws(() => walkieEndpoint('file:///c:/x'), /http/);
+  assert.throws(() => walkieEndpoint('http://a:b@yin.example'), /credentials/);
+  const prev = process.env.CHANDRA_WALKIE_PEERS; delete process.env.CHANDRA_WALKIE_PEERS;
+  try {
+    for (const host of ['http://127.0.0.1:9', 'http://169.254.169.254', 'http://10.0.0.163:8787'])
+      await assert.rejects(postToYin(host, { x: 1 }), /public|private|loopback|not allowed|refused|non-public/i, host);
+  } finally { if (prev != null) process.env.CHANDRA_WALKIE_PEERS = prev; }
+});
+
+test('r8 CodeQL: a ComfyUI prompt id is validated; db-optimize table names must be real tables', async () => {
+  const { comfyuiResult } = await import('../server/media/image-engine.js');
+  await assert.rejects(comfyuiResult('../system_stats?x='), /not a ComfyUI prompt id/);
+  const { getTableInfo } = await import('../server/db-optimize/index-analyzer.js');
+  assert.throws(() => getTableInfo('tool_receipts") ; DROP TABLE x; --'), /no such table/);
+  assert.equal(getTableInfo('tool_receipts').name, 'tool_receipts');
+});

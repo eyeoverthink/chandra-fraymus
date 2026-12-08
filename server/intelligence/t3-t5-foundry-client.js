@@ -162,6 +162,18 @@ export async function gradeSubmissionWasm({
  * (via HTTP `/api/oracle/verify` or injected `oracleFn`) and applies deterministic numeric counterexample repairs
  * in <= `maxLoops` iterations!
  */
+/**
+ * Gauntlet r8 CodeQL js/request-forgery #117 (2026-12-08): POST /api/yang/cegar/repair passed the request body's
+ * fraymus_url straight to fetch, so a caller could make the server POST to any host. The oracle is the configured
+ * FRAYMUS OS service only: FRAYMUS_OS_URL (default http://127.0.0.1:4040). Anything else is refused.
+ */
+export function fraymusOracleOrigin(raw, env = process.env) {
+  const allowed = new URL(env.FRAYMUS_OS_URL || 'http://127.0.0.1:4040').origin;
+  let u; try { u = new URL(String(raw || allowed)); } catch { throw new Error('fraymus_url is not a URL'); }
+  if (u.username || u.password || u.origin !== allowed) throw new Error(`the world oracle is only reached at the configured FRAYMUS_OS_URL (${allowed})`);
+  return allowed;
+}
+
 export async function runCegarSpatialRepair({
   scene,
   fraymusUrl = 'http://127.0.0.1:4040',
@@ -176,10 +188,11 @@ export async function runCegarSpatialRepair({
     if (typeof oracleFn === 'function') {
       report = await oracleFn(current);
     } else {
-      const res = await fetch(`${String(fraymusUrl).replace(/\/+$/, '')}/api/oracle/verify`, {
+      const res = await fetch(new URL('/api/oracle/verify', fraymusOracleOrigin(fraymusUrl)), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ scene: current }),
+        redirect: 'error',
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) throw new Error(`World Oracle HTTP ${res.status}`);
