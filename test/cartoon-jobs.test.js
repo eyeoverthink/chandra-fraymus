@@ -248,3 +248,7 @@ test('review 6: a storyboard can be filmed from its folder after the job record 
   const film = await waitJob(C.startCartoonEpisode({ series, from: 'look-gone1234', deps: baseDeps }), 180_000);
   assert.equal(film.status, 'done', film.error); assert.ok(film.result.film);
 });
+test('live 2: a sheet painted with more views than asked keeps the first ones', async () => {
+  const done = await waitJob(C.startCartoonSheet({ series, kind: 'robot', name: 'Unit Five', answers: { build: 'boxy' }, deps: { paint: sheetPainter(5), readCartoonView: reader({ figures: 1, kinds: ['robot'], style: 'cartoon' }) } }));
+  assert.equal(done.status, 'done', done.error); assert.equal(done.result.views.length, 3); assert.equal(done.result.figuresFound, 5);
+});

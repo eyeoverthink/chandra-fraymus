@@ -59,11 +59,12 @@ const sheet = (body, series, negative, size) => {
 };
 export const SHEET_GREY = 'plain flat mid-grey background';
 export function characterSheetPrompt(desc, series) {
-  return sheet(`character model sheet: three views of the same character side by side with wide empty gaps between them, left to right: facing the camera, turned three-quarters, in side profile; same scale, full body head to feet, standing straight, ${SHEET_GREY}. The character: ${desc}`,
+  // what is drawn comes first: with the description last, SDXL drew a tall grey humanoid for a small boxy teal robot (2026-12-08)
+  return sheet(`${desc}. Character model sheet of this one character: exactly three views side by side with wide empty gaps between them, left to right: facing the camera, turned three-quarters, in side profile; same scale, full body head to feet, standing straight, ${SHEET_GREY}`,
     series, 'background scenery, extra characters, overlapping figures, cropped feet', { width: 1536, height: 768 });
 }
 export function propSheetPrompt(desc, series) {
-  return sheet(`prop model sheet: the same object shown twice side by side with a wide empty gap, left: front view, right: side view; same scale, ${SHEET_GREY}. The object: ${desc}`,
+  return sheet(`${desc}. Prop model sheet of this one object: shown twice side by side with a wide empty gap, left: front view, right: side view; same scale, ${SHEET_GREY}`,
     series, 'hands, people, background scenery, extra objects', { width: 1536, height: 768 });
 }
 export function locationPlatePrompt(desc, series) {

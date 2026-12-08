@@ -126,6 +126,7 @@ export async function sheetWork(job, { S, ca, name, description, views, want, as
   {
     const s0 = Number.isInteger(base) ? base : seed();
     let lastProblems = [];
+    let figuresFound = null;
     for (let attempt = 1; attempt <= SHEET_ATTEMPTS; attempt++) {
       job.stage = `painting the sheet (attempt ${attempt} of ${SHEET_ATTEMPTS})`;
       const [r] = await paint([{ prompt: ask.prompt, negative: ask.negative, width: ask.width, height: ask.height, steps: 28, seed: s0 + attempt }], `${ca.kind} sheet of ${name}`, job);
@@ -134,9 +135,13 @@ export async function sheetWork(job, { S, ca, name, description, views, want, as
       let boxes;
       if (ca.kind === 'location') boxes = [{ left: 0, top: 0, width: pic.w, height: pic.h }];
       else {
-        const figs = splitFigures(pic.d, pic.w, pic.h);
-        if (figs.length !== want) { lastProblems = [`found ${figs.length} figure(s), wanted ${want}`]; continue; }
-        boxes = figs.map((f, i) => cropBox(f, pic.w, pic.h, { lo: i ? Math.round((figs[i - 1].x1 + f.x0) / 2) : 0, hi: i < figs.length - 1 ? Math.round((f.x1 + figs[i + 1].x0) / 2) : pic.w - 1 }));
+        // SDXL paints turnaround sheets with 5-6 views whatever the prompt says (2026-12-08); the first ones, left to right,
+        // are front, three-quarter and side, so a sheet with more views keeps its first `want`
+        const found = splitFigures(pic.d, pic.w, pic.h);
+        if (found.length < want) { lastProblems = [`found ${found.length} figure(s), wanted ${want}`]; continue; }
+        figuresFound = found.length;
+        const figs = found.slice(0, want);
+        boxes = figs.map((f, i) => cropBox(f, pic.w, pic.h, { lo: i ? Math.round((figs[i - 1].x1 + f.x0) / 2) : 0, hi: i < found.length - 1 ? Math.round((f.x1 + found[i + 1].x0) / 2) : pic.w - 1 }));
       }
       job.stage = `checking ${want} panel(s)`;
       const panels = [], checks = [];
@@ -164,7 +169,7 @@ export async function sheetWork(job, { S, ca, name, description, views, want, as
       noteMedia(sheet, 'cartoon-sheet', [`${name}: ${ca.kind} sheet`, { series: S.id, kind: ca.kind, views: files, guideLines: lines, attempt, seed: s0 + attempt }], { source });
       const c = createCast({ series: S.id, kind: ca.kind, name, answers: ca.answers });
       setCastViews(c.id, { picture: files[0], views: files, sheet });
-      return { cast: c.id, sheet, views: files, checks: checks.map(({ seen, ...k }) => k), attempt, robot: ca.robot, ...(ca.kind === 'location' ? { area: ACTING_AREA } : {}) };
+      return { cast: c.id, sheet, views: files, checks: checks.map(({ seen, ...k }) => k), attempt, robot: ca.robot, figuresFound, ...(ca.kind === 'location' ? { area: ACTING_AREA } : {}) };
     }
     throw new Error(`the ${ca.kind} sheet for ${name} failed after ${SHEET_ATTEMPTS} attempts: ${clip(lastProblems.join('; '), 300)}`);
   }
