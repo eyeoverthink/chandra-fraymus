@@ -19,6 +19,7 @@ Autonomous multi-agent runtime (Express + WebSocket on `:8787`, SQLite WAL in `d
   - `server/mcp/client.js` — External MCP client supporting **both HTTP and stdio** transports (including mounting `fraymus-unified-os` via `gateway/mcp-hub.mjs`)
 - **Agent Fleet & Receipts:** `server/fleet/runtime.js`, `server/fleet/bus.js`, `server/fleet/receipts.js` (`@eyeoverthink/sva-gate` `SVA-ER/1`), `server/fleet/route-crystallizer.js`, `server/bands/`
 - **Execution Sandbox:** `server/sandbox/docker.js` (immutable `sha256:` pinned images, `--network=none`, `--read-only`, `65534:65534`, `CapDrop: ALL`, post-start verification & quarantine)
+- **Cartoon show:** `server/media/cartoon/` (written 2D style → series, checked character/prop/location sheets, scene stills at scale, voiced two-part episodes on Wan 2.2; see the archive section)
 - **Intelligence & Workflows:** `server/intelligence/` (CTRNN worker, OPEG, facts, memory), `server/workflow/engine.js`, `server/automations/scheduler.js`
 - **Crypto Identity:** `server/fraymus/core/identity.js` (Ed25519 + small-order public key rejection)
 

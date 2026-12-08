@@ -91,6 +91,18 @@ test('every value the seal finds is sealed in every message, whatever the order 
   assert.ok(seal.audit(out).clean);
 });
 
+test('the possessive "its" is not an introduction; "it\'s Dana Whitfield" still is', () => {
+  assert.equal(detectPhi('Pick its data type. Check its error handling.', { names: false }).filter(s => s.type === 'NAME').length, 0);
+  assert.ok(detectPhi("hi, it's Dana Whitfield", { names: false }).some(s => s.type === 'NAME' && s.value === 'Dana Whitfield'));
+});
+
+test('millisecond timestamps are not cards; real card numbers still are', () => {
+  for (const t of ['- [interaction] task:1796614474320: What is 46 times 12?', 'pattern-detector-v1:outcome:result:1796290458100', 'at 1796722420004 ms'])
+    assert.ok(!detectPhi(t).some(s => s.type === 'CARD'), t);
+  for (const t of ['card 4111111111111111', 'my visa is 4222222222222', 'pay with 4012888888881881', 'amex 378282246310005', 'card number 1796614474320'])
+    assert.ok(detectPhi(t).some(s => s.type === 'CARD'), t);
+});
+
 test('a privacy: none manifest (concierge) gets no seal without CHANDRA_SEAL_ALL', () => {
   const concierge = parseManifest(readFileSync(new URL('../agents/concierge.md', import.meta.url), 'utf8'), 'concierge');
   assert.equal(concierge.privacy, undefined);

@@ -11,13 +11,13 @@
  */
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, statSync, mkdirSync, readdirSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { FORMATS, LAYOUT, SETTINGS } from './kit.js';
 import { alignLoops, lerpHex } from './morph.js';
 import { silhouetteOf } from './silhouette.js';
-import { shotSvg, layoutOf } from './scene.js';
+import { shotSvg, layoutOf, overlaySvg } from './scene.js';
 import { RATE, readWav, writeWav, trimSilence, conformSoundtrack, synthSfx, longestSilence, captionTimeline } from './audio.js';
 import { FLAT_PACE } from './plan.js';
 import { loudnessTarget, measureFileLoudness, judgeLoudness, deliverAudio } from '../loudness.js';
@@ -123,9 +123,14 @@ function logoBox(format, w, h, t) {
  * @param shortform null (the default: the film is drawn exactly as before), or the short-form kit's options
  *                  (shortform.js: { hook, bands, loopSeconds, beatMax, punch }) — hook card on frame 1, karaoke captions
  *                  in the safe zone, punch-ins so a new beat comes every 3–5 s, a loop ending; no shot labels
+ * @param generated null (the default), or { [shot index]: { file, info? } } — generated footage (generated-shot.js) drawn
+ *                  as that shot's picture: scaled to cover this shape and centre-cropped, played in real time (or
+ *                  slowed evenly when the shot runs longer than the clip), with the caption, the dip at the cut and the
+ *                  logo drawn over it exactly as on a flat shot. The product picture is not drawn again (the footage
+ *                  starts from it). Never the end card.
  * @returns {{ file, seconds, frames, renderSeconds, timeline, audio: {seconds, longestGap, longestSilence}, signatures, loudness, shortform? }}
  */
-export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null, under = [], audio = null, brand = null, endHold = null, endCardCache = null, shortform = null }) {
+export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null, under = [], audio = null, brand = null, endHold = null, endCardCache = null, shortform = null, generated = null }) {
   const [w, h] = FORMATS[format] || FORMATS['16:9'];
   const lines = lineWavs.map((p, k) => { const { samples, rate } = readWav(readFileSync(p)); if (rate !== RATE) throw new Error(`line ${k + 1} is ${rate} Hz; the soundtrack is built at ${RATE}`); return { samples: trimSilence(samples, rate) }; });
   if (lines.length !== shots.length) throw new Error(`${lines.length} recorded lines for ${shots.length} shots`);
@@ -183,6 +188,19 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
   // the short-form kit: its text drawn by shortform.js over the scene (not in the scene SVG), its boxes measured from its own pixels
   const sf = shortform ? prepareShortform({ w, h, shots, timeline: tl, seconds: total / fps, opts: shortform, endShot: ec ? ec.idx : -1 }) : null;
   if (sf && ec?.layout.tagline && String(brand?.tagline || '').trim()) sf.addBox('end card tagline', ec.layout.tagline);
+  // generated footage: each clip's frames scaled to cover this shape and centre-cropped, as JPEGs read back per frame
+  const gen = {};
+  for (const [key, g] of Object.entries(generated || {})) {
+    const gk = Number(key);
+    if (!g?.file || !existsSync(g.file) || !tl.spans[gk] || (ec && gk === ec.idx)) continue;
+    const dir = join(workDir, `generated-${gk + 1}`); mkdirSync(dir, { recursive: true });
+    await runFf(['-hide_banner', '-nostats', '-y', '-i', g.file, '-vf', `scale=${w}:${h}:force_original_aspect_ratio=increase:flags=lanczos,crop=${w}:${h},setsar=1`, '-q:v', '3', join(dir, 'f%05d.jpg')]);
+    const frames = readdirSync(dir).filter(f => f.endsWith('.jpg')).sort();
+    if (!frames.length) { rmSync(dir, { recursive: true, force: true }); continue; }
+    const cfps = Number(g.info?.fps) > 0 ? Number(g.info.fps) : 24, sw = Number(g.info?.width) || w, sh = Number(g.info?.height) || h;
+    const keptShare = Math.min(1, (w / h) / (sw / sh), (sw / sh) / (w / h));   // the share of the clip's width (or height) the crop keeps
+    gen[gk] = { dir, frames, fps: cfps, seconds: frames.length / cfps, keptShare: +keptShare.toFixed(3), upscale: +Math.max(w / sw, h / sh).toFixed(2), idx: -1, img: null };
+  }
   const canvas = createCanvas(w, h), ctx = canvas.getContext('2d');
   const sigs = shots.map(() => ({ first: null, mid: null, last: null }));
   let k = 0, ci = 0;
@@ -196,20 +214,36 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
       const showing = cap && t >= cap.at - 0.02 && t <= cap.until + 0.18;
       let hot = -1; if (showing) for (let i = 0; i < cap.times.length; i++) if (t >= cap.times[i]) hot = i;
       const atEnd = !!ec && k === ec.idx;
-      const svg = sf
-        ? shotSvg({ ...(atEnd ? ec.shot : shots[k]), label: '' }, t - span.from, { format, dur: span.to - span.from, caption: null, figures, morph: morphs[k], fadeIn: k > 0 })
-        : shotSvg(atEnd ? ec.shot : shots[k], t - span.from, { format, dur: span.to - span.from, caption: showing ? { words: cap.words, hot } : null, figures, morph: morphs[k] });
-      const img = await loadImage(Buffer.from(svg));
-      ctx.drawImage(img, 0, 0, w, h);
-      if (atEnd) drawEndCard(ctx, ec.layout, ec.assets, t - span.from, { tagline: brand?.tagline || '' });
-      else if (logo && shots[k].logo) {
-        const b = logoBox(format, w, h, t - span.from), r = Math.min(b.size / logo.width, b.size / logo.height);
-        if (r > 0) ctx.drawImage(logo, b.cx - logo.width * r / 2, b.cy - logo.height * r / 2, logo.width * r, logo.height * r);
-      }
-      if (!atEnd && product && shots[k].product) {
-        const L = LAYOUT[format] || LAYOUT['16:9'], b = productBox(format, w, h, t - span.from, { ground: L.ground, endCard: !!shots[k].logo });
-        const r = Math.min(b.size / product.width, b.size / product.height);
-        if (r > 0) ctx.drawImage(product.canvas, b.cx - product.width * r / 2, b.bottom - product.height * r, product.width * r, product.height * r);
+      const g = !atEnd ? gen[k] : null;
+      if (g) {
+        // generated footage: the clip's frame for this moment (slowed evenly when the shot outlasts the clip), then
+        // what a flat shot draws over its scene — the caption (or the short-form kit's, below) and the dip at the cut
+        const local = t - span.from, len = span.to - span.from;
+        const idx = Math.max(0, Math.min(g.frames.length - 1, Math.floor(len > g.seconds ? (local / len) * g.frames.length : local * g.fps)));
+        if (idx !== g.idx) { g.img = await loadImage(readFileSync(join(g.dir, g.frames[idx]))); g.idx = idx; }
+        ctx.drawImage(g.img, 0, 0, w, h);
+        if (logo && shots[k].logo) {
+          const b = logoBox(format, w, h, t - span.from), r = Math.min(b.size / logo.width, b.size / logo.height);
+          if (r > 0) ctx.drawImage(logo, b.cx - logo.width * r / 2, b.cy - logo.height * r / 2, logo.width * r, logo.height * r);
+        }
+        const over = await loadImage(Buffer.from(overlaySvg(t - span.from, { format, caption: !sf && showing ? { words: cap.words, hot } : null, fadeIn: sf ? k > 0 : true })));
+        ctx.drawImage(over, 0, 0, w, h);
+      } else {
+        const svg = sf
+          ? shotSvg({ ...(atEnd ? ec.shot : shots[k]), label: '' }, t - span.from, { format, dur: span.to - span.from, caption: null, figures, morph: morphs[k], fadeIn: k > 0 })
+          : shotSvg(atEnd ? ec.shot : shots[k], t - span.from, { format, dur: span.to - span.from, caption: showing ? { words: cap.words, hot } : null, figures, morph: morphs[k] });
+        const img = await loadImage(Buffer.from(svg));
+        ctx.drawImage(img, 0, 0, w, h);
+        if (atEnd) drawEndCard(ctx, ec.layout, ec.assets, t - span.from, { tagline: brand?.tagline || '' });
+        else if (logo && shots[k].logo) {
+          const b = logoBox(format, w, h, t - span.from), r = Math.min(b.size / logo.width, b.size / logo.height);
+          if (r > 0) ctx.drawImage(logo, b.cx - logo.width * r / 2, b.cy - logo.height * r / 2, logo.width * r, logo.height * r);
+        }
+        if (!atEnd && product && shots[k].product) {
+          const L = LAYOUT[format] || LAYOUT['16:9'], b = productBox(format, w, h, t - span.from, { ground: L.ground, endCard: !!shots[k].logo });
+          const r = Math.min(b.size / product.width, b.size / product.height);
+          if (r > 0) ctx.drawImage(product.canvas, b.cx - product.width * r / 2, b.bottom - product.height * r, product.width * r, product.height * r);
+        }
       }
       if (sf) sf.frame(ctx, canvas, { n, t, total, fps, caption: showing ? { index: ci, hot } : null });
       const data = ctx.getImageData(0, 0, w, h).data;
@@ -223,6 +257,7 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
     ff.stdin.end();
     await done;
   } catch (e) { try { ff.kill(); } catch (_) { /* already gone */ } throw e; }
+  finally { for (const g of Object.values(gen)) rmSync(g.dir, { recursive: true, force: true }); }
   if (!existsSync(outPath) || statSync(outPath).size < 10_000) throw new Error('ffmpeg wrote no film');
   // what was made, as measured on disk: its length (ffprobe) and its loudness (EBU R128), not what was planned
   const { stdout } = await execFileAsync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'json', outPath], { timeout: 30_000, windowsHide: true });
@@ -237,6 +272,7 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
     audio: { seconds: track.seconds, longestGap: +track.longestGap.toFixed(2), longestSilence: +longestSilence(track.mix.subarray(0, Math.round(spokenSeconds * RATE))).toFixed(2), path: audioPath }, signatures: sigs,
     endCard: ec ? { shot: ec.idx + 1, arrangement: ec.layout.arrangement, boxes: { logo: ec.layout.logo, product: ec.layout.product, tagline: ec.layout.tagline, caption: ec.layout.caption }, product: ec.assets.product?.method || null, droppedProps: ec.droppedProps, droppedCast: ec.droppedCast } : null,
     morphs: morphs.map((m, k) => (m ? { shot: k + 1, from: shots[k].morphFrom, to: shots[k].morphTo } : null)).filter(Boolean),
+    ...(generated ? { generated: Object.entries(gen).map(([gk, g]) => ({ shot: Number(gk) + 1, span: { from: +tl.spans[gk].from.toFixed(3), to: +tl.spans[gk].to.toFixed(3) }, frames: g.frames.length, clipSeconds: +g.seconds.toFixed(3), keptShare: g.keptShare, upscale: g.upscale, timing: tl.spans[gk].to - tl.spans[gk].from > g.seconds ? 'slowed to fill the shot' : 'real time' })) } : {}),
     ...(sf ? { shortform: sf.report() } : {}) };
 }
 

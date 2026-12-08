@@ -106,7 +106,8 @@ const isNameWord = w => { const x = String(w || '').toLowerCase().replace(/[.,;:
 
 // "this is maria elena gonzalez", "me llamo ana ruiz", "my name is bob" — lower case or not. Two or more name words, or
 // one after an explicit "my name is" / "me llamo" / "mi nombre es".
-const INTRO_ANY = /(?<![\p{L}])(my\s+name\s+is|my\s+name['’]s|i\s*['’]?\s*m|i\s+am|this\s+is|it['’]?s|me\s+llamo|mi\s+nombre\s+es|soy|habla|le\s+habla)\s+((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,3})/giu;
+// "it's" needs its apostrophe: the possessive "its" ("its data type") sealed ordinary words as a NAME until 2026-12-08
+const INTRO_ANY = /(?<![\p{L}])(my\s+name\s+is|my\s+name['’]s|i\s*['’]?\s*m|i\s+am|this\s+is|it['’]s|me\s+llamo|mi\s+nombre\s+es|soy|habla|le\s+habla)\s+((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,3})/giu;
 // "my wife Aiko", "my son john", "mi hija Sofía" — a relative's name after the relation word
 const RELATION = 'wife|husband|spouse|partner|son|daughter|child|kid|baby|mother|mom|mum|mama|father|dad|papa|brother|sister|grandmother|grandma|grandfather|grandpa|grandson|granddaughter|aunt|uncle|cousin|niece|nephew|fiancée?|girlfriend|boyfriend|stepson|stepdaughter|stepmom|stepdad|caregiver|esposa|esposo|marido|mujer|pareja|hijo|hija|bebé|madre|mamá|padre|papá|hermano|hermana|abuela|abuelo|nieto|nieta|tía|tío|tia|tio|primo|prima|sobrino|sobrina|novia|novio';
 const RELATIVE = new RegExp(String.raw`(?<![\p{L}])(?:my|our|mi|mis|nuestr[oa])\s+(?:${RELATION})(?:\s*,\s*|\s+)(?:(?:is\s+)?(?:named|called)\s+|se\s+llama\s+|llamad[oa]\s+)?((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,2})`, 'giu');
@@ -191,6 +192,21 @@ export function subjectNameTerms(subject, { variants = false } = {}) {
   return [{ terms: [...out], capOnly: false }, { terms: [...cap], capOnly: true }];
 }
 
+// a card word shortly before a number: then a 13-digit number is treated as a card whatever it looks like
+const CARD_CTX = /\b(?:card|credit|debit|visa|master\s*card|amex|american\s+express|discover|cc|cvv|cvc|expiry|expiration|payment|pay|tarjeta|cr[ée]dito|d[ée]bito)\b/i;
+/** A Luhn-passing CARD span that is really a millisecond timestamp ("task:1796614474320" in a memory line): 13 bare
+ *  digits between 1e12 and 4e12 (2001 to 2096) with no card word in the 40 characters before it. 13-digit card numbers
+ *  are Visa (they begin with 4), so no real card is in that range; 15-19 digit cards are never touched. Until
+ *  2026-12-08 every memory line's timestamp was sealed as a CARD. */
+function epochMsNotCard(text, sp) {
+  if (sp.type !== 'CARD') return false;
+  const v = String(sp.value);
+  if (!/^\d{13}$/.test(v)) return false;
+  const n = Number(v);
+  if (n < 1e12 || n >= 4e12) return false;
+  return !CARD_CTX.test(text.slice(Math.max(0, sp.start - 40), sp.start));
+}
+
 /**
  * Every sensitive span in `text`, non-overlapping (the longer span wins).
  * @param mode   'pii' | 'phi' — phi adds every full date and the clinical term list
@@ -200,7 +216,8 @@ export function detectPhi(text, { mode = 'pii', terms = [], capTerms = [], typed
   const orig = String(text ?? '');
   // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
   const s = foldNfkc(orig);
-  const spans = (s === orig ? detect(s) : detect(s).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }))).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp);
+  const spans = (s === orig ? detect(s) : detect(s).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }))).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp)
+    .filter(sp => !epochMsNotCard(s, sp));
   for (const [type, re, group] of EXTRA) {
     re.lastIndex = 0;
     for (const m of s.matchAll(re)) {
