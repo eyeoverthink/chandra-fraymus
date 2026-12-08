@@ -195,11 +195,20 @@ export function createFleetTools({ workflowStore }) {
       risk: 'approval',
       description: 'Run a saved visual workflow by ID. Requires approval.',
       parameters: object({ workflowId: string(100), prompt: string(2000) }, ['workflowId']),
-      execute: async ({ args }) => {
+      execute: async ({ args }, ctx) => {
         const wf = workflowStore.getWorkflow(String(args.workflowId));
         if (!wf) throw new Error('Workflow not found');
+        // Membership: carbon (and similar) workflow nodes require authorizing in-frame docks.
+        const { checkAgencyFrameWorkflowAccess, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
+        const frameGate = checkAgencyFrameWorkflowAccess(ctx?.userId || 'local', wf.nodes);
+        if (!frameGate.allowed) {
+          return {
+            error: agencyFrameRefusalMessage(frameGate),
+            agency_frame: { code: frameGate.code, family: frameGate.family || null },
+          };
+        }
         const result = await runPipeline(wf.nodes, wf.edges, { prompt: args.prompt });
-        workflowStore.saveRun({ workflow_id: wf.id, user_id: 'local', status: result.status, input_prompt: args.prompt, results: result.results, final_image_url: result.imageUrl, final_html: result.html, duration_ms: result.durationMs });
+        workflowStore.saveRun({ workflow_id: wf.id, user_id: ctx?.userId || 'local', status: result.status, input_prompt: args.prompt, results: result.results, final_image_url: result.imageUrl, final_html: result.html, duration_ms: result.durationMs });
         return { status: result.status, imageUrl: result.imageUrl, durationMs: result.durationMs };
       },
     },

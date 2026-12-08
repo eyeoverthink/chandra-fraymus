@@ -61,7 +61,10 @@ export function installFleetRoutes(app) {
     // model (optional): run this agent on a named model; the pool sends each call to a machine that has it
     // subject (optional): who the run is about (patient / customer name or { id, name }): scopes memory, sealed for private agents
     const subject = typeof req.body.subject === 'string' || (req.body.subject && typeof req.body.subject === 'object') ? req.body.subject : null;
-    const result = startRun(req.body.userId || 'local', agentId, message, threadId, { model, interactive: req.body.interactive === true, ...(subject ? { subject } : {}) });
+    // Authenticated principal owns the run (and Agency Frame gate). Body userId is only for unauthenticated loopback.
+    const p = req.principal;
+    const userId = p?.userId || req.body.userId || 'local';
+    const result = startRun(userId, agentId, message, threadId, { model, interactive: req.body.interactive === true, ...(subject ? { subject } : {}) });
     res.status(201).json(result);
   }));
 

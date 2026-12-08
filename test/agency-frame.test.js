@@ -212,10 +212,11 @@ test('REST: read-only GET, bind mutates, dock/undock stick, agency toggle, idemp
   assert.equal(contract.status, 200);
   assert.equal(contract.json.phase, 'P0');
   assert.ok(contract.json.privacy.spatial);
+  assert.equal(contract.json.session, null, 'GET contract does not create a session');
 
   const before = await request('GET', '/api/agency-frame/session');
   assert.equal(before.status, 200);
-  assert.equal(before.json.session.aiCanSee, 0, 'GET is read-only');
+  assert.equal(before.json.session, null, 'GET session is informational only');
 
   const bound = await request('POST', '/api/agency-frame/session/bind', {});
   assert.equal(bound.status, 200);
