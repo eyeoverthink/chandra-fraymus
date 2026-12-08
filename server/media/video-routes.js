@@ -93,9 +93,10 @@ export function installVideoRoutes(app) {
   // ── Concatenate ────────────────────────────
   app.post('/api/video/concat', upload.array('files', 10), route(async (req, res) => {
     let inputs;
-    if (req.files?.length >= 2) {
-      inputs = req.files.map(f => f.buffer);
-    } else if (req.body?.paths && Array.isArray(req.body.paths)) {
+    // r8 CodeQL #37: req.files is multer's array; paths must be an array of strings (no nested arrays/objects)
+    if (Array.isArray(req.files) && req.files.length >= 2) {
+      inputs = req.files.slice(0, 10).map(f => f.buffer);
+    } else if (Array.isArray(req.body?.paths) && req.body.paths.length >= 1 && req.body.paths.every(p => typeof p === 'string')) {
       inputs = req.body.paths.slice(0, 10).map(p => readVideoInput(p));
     } else {
       return res.status(400).json({ error: 'Upload at least 2 files or provide paths array' });

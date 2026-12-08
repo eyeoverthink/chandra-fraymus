@@ -80,6 +80,7 @@ async function fetchJson(raw, opts) { const r = await fetchPublic(raw, opts); le
 // inside any Chandra data folder only these subfolders, which hold what Hermes tools legitimately read, are allowed:
 export const HERMES_DATA_ALLOW = Object.freeze(['sites', 'site-drafts', 'site-sources', 'site-cms', 'media', 'video', 'uploads', 'creations', 'assets', 'wiki', 'har-clients']);
 const fold = p => (process.platform === 'win32' ? p.toLowerCase() : p);
+const SHORT_NAME = /^[^.~]{1,6}~\d{1,6}(?:\.[^.]{0,3})?$/;   // the workspace's 8.3 alias rule (server/agent/workspace.js)
 const inside = (p, root) => { const rel = relative(fold(root), fold(p)); return rel === '' || (!rel.startsWith('..') && !/^[a-z]:/i.test(rel) && !rel.startsWith(sep)); };
 const realOrSelf = p => { try { return realpathSync.native(p); } catch (_) { return p; } };
 /** Nearest existing ancestor, resolved through links, with the missing tail re-attached (for paths not created yet). */
@@ -98,7 +99,12 @@ export function underRoots(p) {
   const real = realPathOf(abs);
   for (const c of new Set([abs, real])) {
     if (!REAL_ROOTS().some(r => inside(c, r))) throw new Error(`path is outside the allowed roots (${ROOTS.join(', ')})`);
-    if (isSecretPath(c) || c.split(/[\\/]+/).some(part => part && secretName(part))) throw refusePath();
+    // r8 M-2 (CI red): the typed path may legitimately run through an existing Windows 8.3 alias (the GitHub runner's
+    // TEMP is C:\Users\RUNNER~1\...). The real path has every existing alias expanded and is checked with every rule,
+    // the 8.3 one included, so an alias such as DATA~1 is still judged by what it really names. Only the typed path's
+    // EXISTING 8.3 components are excused; one in a part that does not exist yet is still refused.
+    const typedOnly = c !== real;
+    if (isSecretPath(c) || c.split(/[\\/]+/).some(part => part && secretName(part) && !(typedOnly && SHORT_NAME.test(part)))) throw refusePath();
     // this server's data folders, plus any other Chandra checkout's data/ (a folder named data beside server/config.js)
     const dataRoots = [...DATA_ROOTS()];
     for (let d = c; dirname(d) !== d; d = dirname(d)) if (basename(d).toLowerCase() === 'data' && existsSync(join(dirname(d), 'server', 'config.js'))) dataRoots.push(d);

@@ -16,7 +16,7 @@ import { syncAll, readNodeLog, TAILSCALE_BIN } from './sync.js';
 import { HOST, PORT, OLLAMA_URL } from './config.js';
 import { localBoundary, allowedRequest } from './local-http.js';
 import { sitesSandbox } from './sites-sandbox.js';
-import { requireScopedApiAuth, selectWsProtocol } from './mcp/auth.js';
+import { requireScopedApiAuth, selectWsProtocol, flushDeniedAudit } from './mcp/auth.js';
 import { writeOperatorSecretFile, installSelfFetchCredentials } from './local-operator.js';
 import { createUpgradeHandler } from './ws-upgrade.js';
 import { installRuntime, apiError } from './runtime.js';
@@ -442,6 +442,8 @@ async function stop() {
   }
   await Promise.allSettled([...backgroundCalls]);
   for (const client of wss.clients) client.terminate();
+  // r8 M-1: refusals counted but not yet written as receipts are flushed before the database closes
+  try { flushDeniedAudit({ all: true }); } catch (e) { console.error('shutdown: denied-audit flush failed:', e.message); }
   server.close(() => { db.close(); process.exit(0); });
 }
 process.once('SIGTERM',()=>{stop().catch(error=>{console.error(error);process.exitCode=1;});});

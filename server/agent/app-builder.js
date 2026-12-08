@@ -271,6 +271,25 @@ export function dependencySpecProblems(pkg) {
   if (pkg.workspaces != null) problems.push('workspaces are not allowed (npm links each workspace folder into node_modules)');
   return problems;
 }
+/**
+ * Gauntlet r8 L-2 (2026-12-08): a lock entry keyed node_modules/lodash whose `resolved` was another registry package's
+ * tarball (/evil-typo/-/…) installed different code under the name the approval showed. A registry `resolved` must be
+ * exactly <registry><name>/-/<unscoped name>-<version>.tgz for the entry's own name and version, the entry's `name` (if
+ * any) must be that name, and `integrity` must be present (npm checks the download against it).
+ */
+const PKG_NAME = /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i;
+const INTEGRITY = /^(?:sha512|sha384|sha256|sha1)-[A-Za-z0-9+/]+={0,2}(?:\s+(?:sha512|sha384|sha256|sha1)-[A-Za-z0-9+/]+={0,2})*$/;
+function registryTarballProblem(name, entry) {
+  if (!PKG_NAME.test(name) || name.length > 214) return `has a package name ${JSON.stringify(name).slice(0, 80)} that is not a registry name`;
+  if (entry.name != null && entry.name !== name) return `is named ${JSON.stringify(entry.name).slice(0, 80)} under the key of ${name} (a hidden alias)`;
+  const version = String(entry.version ?? '');
+  if (!SEMVER_BARE.test(version)) return 'resolves to the registry without a plain version';
+  const unscoped = name.includes('/') ? name.slice(name.indexOf('/') + 1) : name;
+  const want = `${NPM_REGISTRY}${name}/-/${unscoped}-${version}.tgz`;
+  if (String(entry.resolved) !== want) return `resolves to ${JSON.stringify(entry.resolved).slice(0, 160)}, not ${name}@${version}'s own tarball (${want})`;
+  if (typeof entry.integrity !== 'string' || !INTEGRITY.test(entry.integrity.trim())) return 'has no integrity hash for its registry tarball';
+  return null;
+}
 /** Problems with a lock file (package-lock.json, npm-shrinkwrap.json, node_modules/.package-lock.json): links, non-registry sources. */
 export function lockfileProblems(lock) {
   if (!isPlainObject(lock)) return ['the lock file is not a JSON object'];
@@ -282,6 +301,7 @@ export function lockfileProblems(lock) {
       if (!isPlainObject(entry)) continue;
       if (entry.link) problems.push(`lock entry ${key} is a link to ${JSON.stringify(entry.resolved).slice(0, 80)}`);
       else if (key !== '' && entry.resolved != null && !String(entry.resolved).startsWith(NPM_REGISTRY)) problems.push(`lock entry ${key} resolves to ${JSON.stringify(entry.resolved).slice(0, 120)}, not the npm registry`);
+      else if (key !== '' && entry.resolved != null) { const p = registryTarballProblem(key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length), entry); if (p) problems.push(`lock entry ${key} ${p}`); }
       if (key !== '' && entry.version != null && !SEMVER_BARE.test(String(entry.version))) problems.push(`lock entry ${key} has version ${JSON.stringify(entry.version).slice(0, 80)}`);
     }
   }
@@ -291,6 +311,7 @@ export function lockfileProblems(lock) {
       if (!isPlainObject(entry)) continue;
       if (entry.version != null && !SEMVER_BARE.test(String(entry.version))) problems.push(`lock ${where}${name} has version ${JSON.stringify(entry.version).slice(0, 80)}`);
       if (entry.resolved != null && !String(entry.resolved).startsWith(NPM_REGISTRY)) problems.push(`lock ${where}${name} resolves to ${JSON.stringify(entry.resolved).slice(0, 120)}`);
+      else if (entry.resolved != null) { const p = registryTarballProblem(name, entry); if (p) problems.push(`lock ${where}${name} ${p}`); }
       walkV1(entry.dependencies, `${where}${name} > `, depth + 1);
     }
   };
@@ -367,7 +388,14 @@ export async function findLinkEscapes(root, { limit = LINK_SCAN_LIMIT } = {}) {
         if (target === '(unreadable link)' || !insideDir(rootReal, target)) escapes.push({ path: relative, target });
         continue;   // never descend through a link
       }
-      if (isDir) stack.push([relative, absolute]);
+      if (isDir) { stack.push([relative, absolute]); continue; }
+      // r8 L-3: a hardlink looks like a regular file, so readdir/lstat types never showed it; its second name can be
+      // anywhere on the volume (a key, the database). A regular file with more than one link is refused. node_modules
+      // is skipped here: registry tarballs cannot carry hardlinks (pacote drops tar link entries).
+      if (!relative.split('/').includes('node_modules')) {
+        try { const st = await fs.lstat(absolute); if (st.isFile() && st.nlink > 1) escapes.push({ path: relative, target: `(hardlink: ${st.nlink} names for this file)` }); }
+        catch { /* vanished */ }
+      }
     }
   }
   escapes.sort((a, b) => a.path.localeCompare(b.path));

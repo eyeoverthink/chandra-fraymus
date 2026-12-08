@@ -183,6 +183,31 @@ export function inspectWalkieCartridge(wasmBuf, { expectedStudioPubPem = '' } = 
 /**
  * Dial / activate a Yang Walkie-Talkie session from Yin's verified `.wasm` cartridge + Yang's ephemeral private keys.
  */
+/**
+ * Gauntlet r8 CodeQL js/request-forgery #118 (2026-12-08): the Yin endpoint comes from the dial request body
+ * (yin_endpoint_url), and fetch() POSTed to it as given, so a caller could aim the server at loopback, the LAN or a
+ * cloud metadata address. Now: http(s) only, no credentials in the URL; an origin the owner listed in
+ * CHANDRA_WALKIE_PEERS (comma-separated, e.g. a Yin on the LAN) is reached directly with redirects refused; anything else
+ * goes through publicFetch (public addresses only, checked per hop, DNS-pinned).
+ */
+export function walkieEndpoint(raw) {
+  let u; try { u = new URL(String(raw || '')); } catch { throw new Error('yin_endpoint_url is not a URL'); }
+  if (!['http:', 'https:'].includes(u.protocol)) throw new Error('yin_endpoint_url must be http(s)');
+  if (u.username || u.password) throw new Error('yin_endpoint_url must not carry credentials');
+  return u.origin + u.pathname.replace(/\/+$/, '');
+}
+const walkiePeers = (env = process.env) => new Set(String(env.CHANDRA_WALKIE_PEERS || '').split(',').map(s => { try { return new URL(s.trim()).origin; } catch { return null; } }).filter(Boolean));
+export async function postToYin(endpoint, payload) {
+  const url = new URL(`${walkieEndpoint(endpoint)}/api/walkie/frame`);
+  const body = JSON.stringify(payload), headers = { 'content-type': 'application/json' };
+  if (walkiePeers().has(url.origin)) {
+    const res = await fetch(url, { method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(15_000) });
+    return { ok: res.ok, status: res.status, text: await res.text().catch(() => '') };
+  }
+  const { publicFetch } = await import('../safe-fetch.js');
+  return publicFetch(url.href, { method: 'POST', headers, body, timeoutMs: 15_000, maxBytes: 4_000_000 });
+}
+
 export function dialWalkieCartridge({
   wasmBuf,
   yangPrivateBundle,
@@ -217,7 +242,7 @@ export function dialWalkieCartridge({
     pair_id: inspected.pair_id,
     label: inspected.label,
     studio_fx_id: inspected.studio_fx_id,
-    yinEndpointUrl: String(yinEndpointUrl || '').replace(/\/+$/, ''),
+    yinEndpointUrl: yinEndpointUrl ? walkieEndpoint(yinEndpointUrl) : '',
     allowed_tools: inspected.allowed_tools,
     max_turns: inspected.max_turns,
     turn_seq: 0,
@@ -385,22 +410,14 @@ export async function sendWalkieTurn({
     response = await transportFn(frame);
   } else {
     if (!s.yinEndpointUrl) throw new Error('No yinEndpointUrl configured and no transportFn supplied.');
-    const res = await fetch(`${s.yinEndpointUrl}/api/walkie/frame`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        pair_id: frame.pair_id,
-        turn_seq: frame.turn_seq,
-        wire_box: frame.wire_box,
-        yang_signature_hex: frame.yang_signature_hex,
-      }),
-      signal: AbortSignal.timeout(15_000),
+    const res = await postToYin(s.yinEndpointUrl, {
+      pair_id: frame.pair_id,
+      turn_seq: frame.turn_seq,
+      wire_box: frame.wire_box,
+      yang_signature_hex: frame.yang_signature_hex,
     });
-    if (!res.ok) {
-      const errTxt = await res.text().catch(() => '');
-      throw new Error(`Yin Walkie-Talkie HTTP ${res.status}: ${errTxt.slice(0, 240)}`);
-    }
-    response = await res.json();
+    if (!res.ok) throw new Error(`Yin Walkie-Talkie HTTP ${res.status}: ${String(res.text || '').slice(0, 240)}`);
+    try { response = JSON.parse(res.text); } catch { throw new Error('Yin Walkie-Talkie answered with something that is not JSON'); }
   }
 
   return verifyYinEncryptedReply({

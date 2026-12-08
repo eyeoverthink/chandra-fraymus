@@ -22,15 +22,20 @@ export function listTables() {
   ).all().map(r => r.name);
 }
 
-export function getTableInfo(tableName) {
-  const columns = db.prepare(`PRAGMA table_info("${tableName.replace(/"/g, '')}")`).all();
-  const indexes = db.prepare(`PRAGMA index_list("${tableName.replace(/"/g, '')}")`).all();
+export function getTableInfo(rawName) {
+  // r8 CodeQL #132-134: the name comes from the URL. Identifiers cannot be bound as parameters, so only a name that is
+  // an existing table (looked up in sqlite_master) is ever put into the statement text.
+  const tableName = listTables().find(t => t === String(rawName));
+  if (!tableName) throw new Error('no such table');
+  const ident = n => `"${String(n).replace(/"/g, '""')}"`;
+  const columns = db.prepare(`PRAGMA table_info(${ident(tableName)})`).all();
+  const indexes = db.prepare(`PRAGMA index_list(${ident(tableName)})`).all();
   const indexDetails = indexes.map(idx => ({
     ...idx,
-    columns: db.prepare(`PRAGMA index_info("${idx.name.replace(/"/g, '')}")`).all(),
+    columns: db.prepare(`PRAGMA index_info(${ident(idx.name)})`).all(),
   }));
 
-  const rowCount = db.prepare(`SELECT COUNT(*) as c FROM "${tableName.replace(/"/g, '')}"`).get()?.c || 0;
+  const rowCount = db.prepare(`SELECT COUNT(*) as c FROM ${ident(tableName)}`).get()?.c || 0;
 
   const pageCount = db.prepare(`SELECT COUNT(*) as c FROM dbstat WHERE name = ?`).get(tableName)?.c || 0;
   const sizeBytes = pageCount * 4096;
