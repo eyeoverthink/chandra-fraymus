@@ -86,6 +86,11 @@ export function parseManifest(text, fallbackId = '') {
   if (!declared && privacy === 'pii') out.privacyDefaulted = true;
   if (declared === 'none') out.privacyOptOut = true;
   if (front.policy) out.policy = String(front.policy).trim().toLowerCase();
+  // round-8: the clinic's country (ISO alpha-2) picks the emergency numbers in a clinical agent's referrals; approval
+  // expiry hours and the tools that explicitly opt out of approval expiry (runtime.js approvalTtlMs)
+  if (front.country && /^[A-Za-z]{2}$/.test(String(front.country).trim())) out.country = String(front.country).trim().toUpperCase();
+  if (front.approval_ttl_hours != null && front.approval_ttl_hours !== '') out.approval_ttl_hours = Number(front.approval_ttl_hours);
+  if (front.approval_ttl_optout) out.approval_ttl_optout = list(front.approval_ttl_optout);
   const permissions = readPermissions(front);
   if (permissions) out.permissions = permissions;
   // memory: auto (default) | off — `off` never auto-stores a run's task or reply; a phi agent is `off` unless it says otherwise
