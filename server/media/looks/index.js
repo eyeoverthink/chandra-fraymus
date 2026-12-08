@@ -1955,3 +1955,7 @@ export function installLooksRoutes(app) {
   app.post('/api/looks/generate', route((req, res) => res.status(202).json({ ...view(startGenerate(req.body || {})) })));
   app.get('/api/looks/jobs/:id', route((req, res) => { const j = lookJob(req.params.id); if (!j) return res.status(404).json({ error: 'no such job' }); res.json(view(j)); }));
 }
+
+// Shared with the cartoon-show jobs (server/media/cartoon/): the one card-job queue, the still painter, the shot joiner
+// and the cut-out/plate helper, under names that say what they are.
+export { enqueue as enqueueLook, paint as paintStills, joinShots, layersWork };
