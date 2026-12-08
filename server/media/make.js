@@ -43,6 +43,7 @@ import { buildPage } from './page-builder.js';
 import { pickWorker, runOnWorker, workersStatus, workersConfigured, installWorkerRoutes } from './workers.js';
 import { installVideoStudioRoutes } from './video-studio-bridge.js';
 import { installLooksRoutes } from './looks/index.js';
+import { installCartoonRoutes } from './cartoon/index.js';
 import { installSeriesRoutes, requireSeries, getSeries, withSeries, gradeToSeries } from './series.js';
 import { pixelateBuffer, STYLES } from './pixel-art.js';
 import { renderFlatFilm, checkFilm } from './flat/render.js';
@@ -1184,6 +1185,7 @@ export function installMakeRoutes(app) {
   installVideoStudioRoutes(app);   // OhGee's fraymus-video-studio on FRAYMUS-HOME, as shared tools (video-studio-bridge.js)
   installSeriesRoutes(app);        // series bibles: one show's look from references, pasted into every prompt (series.js)
   installLooksRoutes(app);         // looks: convert pictures and video, camera moves, style-recipe generation (looks/)
+  installCartoonRoutes(app);       // cartoon show: style refs, sheets, scene stills, episodes (cartoon/)
   installPackageRoutes(app);       // review, approve and zip a commercial or song-release package (creation-package.js)
   app.get('/api/studio/create', route(async (req, res) => res.json(await creationStatus())));
   app.post('/api/studio/create/plan', route((req, res) => {

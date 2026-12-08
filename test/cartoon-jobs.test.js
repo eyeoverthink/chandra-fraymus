@@ -127,3 +127,20 @@ test('a scene still stands the man and the robot on the plate at scale; a repain
 test('a scene naming a cast entry that does not exist is refused before any work', () => {
   assert.throws(() => C.startCartoonScene({ series, location: 'nope', cast: [] }), /location/);
 });
+
+// ── Task 7: tools and routes ──────────────────────────────────────────────────────────────────────
+test('cartoon tools are offered to agents', () => {
+  const names = C.createCartoonTools().map(t => t.name);
+  for (const n of ['cartoon.style', 'cartoon.sheet', 'cartoon.outfit', 'cartoon.scene', 'cartoon.status']) assert.ok(names.includes(n), n);
+  for (const t of C.createCartoonTools()) assert.equal(t.parameters.type, 'object');
+});
+test('a sheet for a series that does not exist answers 404 with an error message', async () => {
+  const express = (await import('express')).default;
+  const app = express(); app.use(express.json()); C.installCartoonRoutes(app);
+  const srv = app.listen(0, '127.0.0.1'); await new Promise(r => srv.once('listening', r));
+  try {
+    const r = await fetch(`http://127.0.0.1:${srv.address().port}/api/cartoon/sheet`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ series: 'no-such-series', kind: 'robot', name: 'Unit' }) });
+    assert.equal(r.status, 404); assert.ok((await r.json()).error);
+    const s = await fetch(`http://127.0.0.1:${srv.address().port}/api/cartoon`); assert.equal(s.status, 200);
+  } finally { srv.close(); }
+});

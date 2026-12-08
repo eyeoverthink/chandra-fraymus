@@ -8,7 +8,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { DATA_DIR } from '../../config.js';
-import { enqueueLook, paintStills, inpaintInput } from '../looks/index.js';
+import { enqueueLook, paintStills, inpaintInput, lookJob } from '../looks/index.js';
 import { splitFigures, cropBox } from '../looks/turnaround.js';
 import { createSeries, requireSeries, describeCast, createCast, setCastViews, getCast, matchPath } from '../series.js';
 import { noteMedia } from '../media-meta.js';
@@ -282,4 +282,43 @@ export function startCartoonScene({ series, location, cast = [], props = [], vie
     noteMedia(file, 'cartoon-scene', [`${L.name}: ${all.map(c => c.name).join(', ')}${prompt ? `; ${prompt}` : ''}`, { series: S.id, location: L.id, cast: all.map(c => c.id), placements, view, denoise, notes }], { source });
     return { still: file, placements, scale: { asked: want, measured }, styleMatch: match, checks, notes };
   });
+}
+
+// ── Tools and routes ─────────────────────────────────────────────────────────────────────────────────────────────
+const jobView = j => j && { id: j.id, kind: j.kind, describe: j.describe, status: j.status, stage: j.stage, result: j.result, error: j.error, createdAt: j.createdAt };
+const started = (job, what) => ({ jobId: job.id, status: job.status, replyToUser: `${what}. It runs on the card queue; ask cartoon.status with job id ${job.id} for the result.` });
+const str = (maxLength, description, extra = {}) => ({ type: 'string', maxLength, description, ...extra });
+const answersSchema = { type: 'object', description: 'Answers about it: person {age, presentation, hair, outfit, build, face…}; robot {build, face, outfit}; product {what, size in cm, colours}; location {place, time, mood…}', additionalProperties: { type: 'string', maxLength: 160 } };
+export function createCartoonTools() {
+  return [
+    { name: 'cartoon.style', group: 'cartoon', risk: 'safe', ownsReply: true,
+      description: 'Start an original 2D cartoon show: paint a few reference stills in a written 2D-sitcom style (no existing show copied) and make a series from them, so every later sheet and scene keeps one look. Returns a job id.',
+      parameters: { type: 'object', properties: { name: str(80, 'The show\'s name', { minLength: 2 }), checkpoint: str(80, 'Optional checkpoint file, e.g. animagine-xl-4.0-opt.safetensors'), count: { type: 'integer', minimum: 2, maximum: 6 } }, required: ['name'], additionalProperties: false },
+      execute: async ({ args }) => started(startCartoonStyle({ ...args, source: 'agent' }), `Painting the style references for ${args.name}`) },
+    { name: 'cartoon.sheet', group: 'cartoon', risk: 'safe', ownsReply: true,
+      description: 'Make a model sheet in a cartoon series: a character (person or robot: front, three-quarter and side views at one scale with head-height guide lines), a prop (two views) or a location plate (an empty set). Every panel is checked by the vision model. Returns a job id.',
+      parameters: { type: 'object', properties: { series: str(60, 'Series id', { minLength: 2 }), kind: { type: 'string', enum: ['person', 'robot', 'product', 'location'] }, name: str(60, 'Its name', { minLength: 2 }), answers: answersSchema }, required: ['series', 'kind', 'name'], additionalProperties: false },
+      execute: async ({ args }) => started(startCartoonSheet({ ...args, source: 'agent' }), `Making the ${args.kind} sheet for ${args.name}`) },
+    { name: 'cartoon.outfit', group: 'cartoon', risk: 'safe', ownsReply: true,
+      description: 'Change one cartoon character\'s outfit and keep everything else: each view is repainted below the head only. Makes a new cast entry. Returns a job id.',
+      parameters: { type: 'object', properties: { cast: str(120, 'Cast entry id of the character', { minLength: 3 }), outfit: str(160, 'The new outfit with colours', { minLength: 3 }) }, required: ['cast', 'outfit'], additionalProperties: false },
+      execute: async ({ args }) => started(startCartoonOutfit({ ...args, source: 'agent' }), `Changing the outfit to ${args.outfit}`) },
+    { name: 'cartoon.scene', group: 'cartoon', risk: 'safe', ownsReply: true,
+      description: 'Make a cartoon scene still: characters and props from their sheets placed at measured scale on a location plate, then one light repaint so they match. The still is a shot\'s start frame. Returns a job id.',
+      parameters: { type: 'object', properties: { series: str(60, 'Series id', { minLength: 2 }), location: str(120, 'Cast id of the location plate', { minLength: 3 }), cast: { type: 'array', items: { type: 'string', maxLength: 120 }, description: 'Cast ids of the characters, left to right' }, props: { type: 'array', items: { type: 'string', maxLength: 120 }, description: 'Cast ids of props' }, view: { type: 'string', enum: ['front', 'three-quarter', 'side', 'back'] }, prompt: str(400, 'What is happening, in a few words') }, required: ['series', 'location', 'cast'], additionalProperties: false },
+      execute: async ({ args }) => started(startCartoonScene({ ...args, source: 'agent' }), 'Composing the scene still') },
+    { name: 'cartoon.status', group: 'cartoon', risk: 'safe',
+      description: 'The state and result of a cartoon job (style, sheet, outfit, scene, episode) by job id.',
+      parameters: { type: 'object', properties: { jobId: str(40, 'Job id', { minLength: 5 }) }, required: ['jobId'], additionalProperties: false },
+      execute: async ({ args }) => jobView(lookJob(args.jobId)) || { error: `no job ${args.jobId}` } },
+  ];
+}
+export function installCartoonRoutes(app) {
+  const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message, code: e.code }) : next(e)));
+  app.get('/api/cartoon', route((_req, res) => res.json({ style: SITCOM_2D, tools: createCartoonTools().map(t => t.name) })));
+  app.post('/api/cartoon/style', route((req, res) => res.status(202).json(jobView(startCartoonStyle(req.body || {})))));
+  app.post('/api/cartoon/sheet', route((req, res) => res.status(202).json(jobView(startCartoonSheet(req.body || {})))));
+  app.post('/api/cartoon/outfit', route((req, res) => res.status(202).json(jobView(startCartoonOutfit(req.body || {})))));
+  app.post('/api/cartoon/scene', route((req, res) => res.status(202).json(jobView(startCartoonScene(req.body || {})))));
+  app.get('/api/cartoon/jobs/:id', route((req, res) => { const j = lookJob(req.params.id); return j ? res.json(jobView(j)) : res.status(404).json({ error: `no job ${req.params.id}` }); }));
 }
