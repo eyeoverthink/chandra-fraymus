@@ -1,0 +1,42 @@
+// Small offline postal-code centroid tables for the clinic finder's "sort by distance" (no external geocoding).
+//
+// Each table is the approximate centre (latitude, longitude, 3 decimals ≈ 100 m) of every ZIP code in one demo region.
+// They are approximations for ordering clinics by straight-line distance, not addresses or routes, and the page says
+// so. Add a region by adding a table; a site picks one with clinicFinder.nearby = { table: '<id>' } (or nearby: true,
+// which picks the table holding most of the clinics' postal codes).
+export const ZIP_TABLES = {
+  'us-az-phoenix': {
+    label: 'Phoenix metro, Arizona (approximate ZIP centroids)', unit: 'mi',
+    zips: {
+      85003: [33.451, -112.078], 85004: [33.452, -112.069], 85006: [33.466, -112.047], 85007: [33.448, -112.090],
+      85008: [33.465, -111.996], 85009: [33.456, -112.128], 85012: [33.508, -112.070], 85013: [33.509, -112.084],
+      85014: [33.510, -112.056], 85015: [33.508, -112.101], 85016: [33.505, -112.030], 85017: [33.515, -112.122],
+      85018: [33.497, -111.987], 85019: [33.512, -112.142], 85020: [33.567, -112.055], 85021: [33.560, -112.093],
+      85022: [33.630, -112.052], 85023: [33.632, -112.112], 85024: [33.680, -112.035], 85027: [33.686, -112.100],
+      85028: [33.585, -112.008], 85029: [33.597, -112.110], 85031: [33.494, -112.169], 85032: [33.625, -112.003],
+      85033: [33.494, -112.213], 85034: [33.432, -112.030], 85035: [33.471, -112.192], 85037: [33.491, -112.257],
+      85040: [33.392, -112.030], 85041: [33.389, -112.095], 85042: [33.371, -112.033], 85043: [33.435, -112.199],
+      85044: [33.333, -111.996], 85048: [33.310, -112.060], 85050: [33.687, -111.957], 85051: [33.559, -112.133],
+      85053: [33.629, -112.131], 85054: [33.678, -111.946],
+      // Tempe, Mesa, Scottsdale, Glendale, Chandler
+      85201: [33.433, -111.846], 85203: [33.437, -111.806], 85210: [33.388, -111.843], 85224: [33.330, -111.864],
+      85225: [33.318, -111.832], 85251: [33.494, -111.920], 85257: [33.465, -111.917], 85281: [33.427, -111.928],
+      85282: [33.394, -111.930], 85283: [33.366, -111.931], 85301: [33.531, -112.177], 85302: [33.567, -112.176],
+    },
+  },
+};
+
+/** Normalised lookup key for a postal code: upper case, no spaces; US ZIP+4 → the 5-digit ZIP. */
+export const postalKey = s => { const k = String(s ?? '').toUpperCase().replace(/\s+/g, ''); return /^\d{5}-?\d{4}$/.test(k) ? k.slice(0, 5) : k; };
+
+/** The table a clinic finder uses: explicit id, or (nearby: true) the table holding most of the clinics' codes. */
+export function pickZipTable(nearby, postalCodes = []) {
+  if (!nearby) return null;
+  if (typeof nearby === 'object' && nearby.table) return ZIP_TABLES[nearby.table] ? { id: nearby.table, ...ZIP_TABLES[nearby.table] } : null;
+  let best = null, hits = 0;
+  for (const [id, t] of Object.entries(ZIP_TABLES)) {
+    const n = postalCodes.filter(c => t.zips[postalKey(c)]).length;
+    if (n > hits) { best = { id, ...t }; hits = n; }
+  }
+  return best;
+}

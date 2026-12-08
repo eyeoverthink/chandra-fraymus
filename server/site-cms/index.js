@@ -1,36 +1,51 @@
-// Staff CMS for built sites (first version): site content lives as collections in SQLite, keyed by site slug.
+// Staff CMS for built sites: site content lives as collections in SQLite, keyed by site slug.
 //
-//   site_cms_sites  (slug) → the spec without pages/clinics/providers, and where its images resolve
-//   site_cms_items  (site, collection, id) → one row per page, clinic or provider (JSON), ordered by position
+//   site_cms_sites   (slug) → the spec without pages/collections, and where its images resolve (the media folder)
+//   site_cms_items   (site, collection, id) → one row per page, clinic, provider or property (JSON), ordered by position
+//   site_cms_images  (site, file) → images uploaded into the media folder, with their alt text per locale
+//   site_cms_shares  (id) → signed, expiring, read-only links to a snapshot of the preview
 //
-// A clinicFinder section in a page holds { source: 'clinics' } instead of items, a providers section
-// { source: 'providers' }; assembleSpec() puts the collections back, so staff edit a clinic once and every page
-// that lists clinics shows the change. Both tables are CREATE IF NOT EXISTS (additive; no scan of existing data).
+// A clinicFinder section in a page holds { source: 'clinics' } instead of items (providers → 'providers', properties →
+// 'properties'); assembleSpec() puts the collections back, so staff edit a clinic once and every page listing it shows it.
+// Pages are edited section by section (updateSection / addSection / removeSection / reorderSections): text fields per
+// locale from the section type's field list, numbers (price, size, sleeps), and images picked from the uploaded set.
+// Tables are CREATE IF NOT EXISTS (additive; no scan of existing data).
 //
-//   preview(slug)  → rebuild into data/site-cms/<slug>/preview (served by GET /api/sites/cms/<slug>/preview/…)
-//   publish(slug)  → rebuild into a fresh release folder, run the quality gate, and open a PENDING deploy to
-//                    data/sites/<slug> (served at /sites/<slug>/). Nothing goes live until a person approves the
-//                    deploy (server/deploy-site): the approval writes the files and a signed receipt.
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+//   preview(slug)        → rebuild into data/site-cms/<slug>/preview (served by GET /api/sites/cms/<slug>/preview/…)
+//   createShare(slug)    → copy the preview into shares/<id>, return /site-share/<id>.<exp>.<hmac>/ (no login, read-only,
+//                          noindex, expires; revocable)
+//   publish(slug)        → rebuild into a fresh release folder, run the quality gate, and open a PENDING deploy to
+//                          data/sites/<slug> with the gate result attached (it goes into the signed receipt)
+//   rollback(slug, id)   → a PENDING deploy of an earlier release (unchanged since it was published); approval and a
+//                          receipt as for any publish. Releases that were ever live are kept (newest 20).
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join, relative, resolve, isAbsolute } from 'node:path';
 import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
-import { buildSite, defaultClinicSpec, runQualityGate } from '../media/site-builder.js';
+import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, runQualityGate, SECTION_TYPES } from '../media/site-builder.js';
 import { withSitesSandbox } from '../sites-sandbox.js';
-import { approveDeploy, DeployError, getDeploy, listDeploys, rejectDeploy, requestDeploy, SITES_ROOT } from '../deploy-site/index.js';
+import { validateImage } from '../image-validation.js';
+import { KEYS_DIR, sealSecret, unsealSecret, writeSecretFile } from '../key-store.js';
+import { actorOf, approveDeploy, DeployError, getDeploy, hashSite, listDeploys, rejectDeploy, requestDeploy, SITES_ROOT } from '../deploy-site/index.js';
 
 export const CMS_ROOT = join(DATA_DIR, 'site-cms');
-export const COLLECTIONS = ['pages', 'clinics', 'providers'];
-const SOURCE_OF = { clinicFinder: 'clinics', providers: 'providers' };
+export const COLLECTIONS = ['pages', 'clinics', 'providers', 'properties'];
+const SOURCE_OF = { clinicFinder: 'clinics', providers: 'providers', properties: 'properties' };
 
 db.exec(`CREATE TABLE IF NOT EXISTS site_cms_sites (slug TEXT PRIMARY KEY, spec TEXT NOT NULL, base_dir TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS site_cms_items (site TEXT NOT NULL, collection TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL, updated_by TEXT, PRIMARY KEY (site, collection, id));
-CREATE INDEX IF NOT EXISTS idx_site_cms_items_order ON site_cms_items(site, collection, position);`);
+CREATE INDEX IF NOT EXISTS idx_site_cms_items_order ON site_cms_items(site, collection, position);
+CREATE TABLE IF NOT EXISTS site_cms_images (site TEXT NOT NULL, file TEXT NOT NULL, alt TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, width INTEGER, height INTEGER,
+  uploaded_by TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (site, file));
+CREATE TABLE IF NOT EXISTS site_cms_shares (id TEXT PRIMARY KEY, site TEXT NOT NULL, dir TEXT NOT NULL, expires_at INTEGER NOT NULL, created_by TEXT, created_at INTEGER NOT NULL, revoked_at INTEGER);
+CREATE INDEX IF NOT EXISTS idx_site_cms_shares_site ON site_cms_shares(site);`);
 
 const slugOf = s => String(s || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
-const idOf = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
-const first = v => (typeof v === 'string' ? v : v && typeof v === 'object' ? Object.values(v)[0] : '');
+const idOf = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+const first = v => (typeof v === 'string' ? v : v && typeof v === 'object' ? cellText(Object.values(v)[0]) : '');
+const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const err = (m, s = 400) => new DeployError(m, s);
 export const siteDir = slug => join(CMS_ROOT, slugOf(slug));
 
@@ -39,24 +54,39 @@ function siteRow(slug) {
   if (!r) throw err(`no CMS site ${slug}`, 404);
   return r;
 }
+const localesOf = r => (JSON.parse(r.spec).locales || ['en']).map(l => String(typeof l === 'string' ? l : l.code).toLowerCase());
 
-/** Split a full site spec into the base spec + pages/clinics/providers rows (replaces what the site had). */
+/** Stable section ids (the builder's own rule), so a section can be edited by id. */
+function ensureSectionIds(page) {
+  const seen = new Set();
+  (page.sections || []).forEach((s, j) => {
+    let id = idOf(s.id || DEFAULT_SECTION_ID[s.type] || s.type) || `s${j}`;
+    while (seen.has(id)) id += '-' + j;
+    seen.add(id); s.id = id;
+  });
+  return page;
+}
+
+/** Split a full site spec into the base spec + page and collection rows (replaces what the site had). */
 export function importSite(slug, spec, { baseDir, by = 'import' } = {}) {
   slug = slugOf(slug);
   if (!slug) throw err('slug is required');
   if (!spec?.pages?.length) throw err('spec.pages is required');
   const base = JSON.parse(JSON.stringify(spec));
   const pages = base.pages; delete base.pages;
-  const coll = { clinics: [], providers: [] };
-  for (const p of pages) for (const s of p.sections || []) {
-    const c = SOURCE_OF[s.type];
-    if (!c) continue;
-    for (const it of s.items || []) {
-      if (it.photo && !it.image) { it.image = it.photo; delete it.photo; }
-      it.id = idOf(it.id || first(it.name));
-      if (!coll[c].some(x => x.id === it.id)) coll[c].push(it);
+  const coll = { clinics: [], providers: [], properties: [] };
+  for (const p of pages) {
+    for (const s of p.sections || []) {
+      const c = SOURCE_OF[s.type];
+      if (!c) continue;
+      for (const it of s.items || []) {
+        if (it.photo && !it.image) { it.image = it.photo; delete it.photo; }
+        it.id = idOf(it.id || first(it.name));
+        if (!coll[c].some(x => x.id === it.id)) coll[c].push(it);
+      }
+      delete s.items; s.source = c;
     }
-    delete s.items; s.source = c;
+    ensureSectionIds(p);
   }
   const t = Date.now();
   db.transaction(() => {
@@ -65,7 +95,7 @@ export function importSite(slug, spec, { baseDir, by = 'import' } = {}) {
     db.prepare('DELETE FROM site_cms_items WHERE site = ?').run(slug);
     const ins = db.prepare('INSERT INTO site_cms_items (site, collection, id, data, position, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?)');
     pages.forEach((p, i) => ins.run(slug, 'pages', idOf(p.id || first(p.title)) || `page-${i}`, JSON.stringify(p), i, t, by));
-    for (const c of ['clinics', 'providers']) coll[c].forEach((it, i) => ins.run(slug, c, it.id, JSON.stringify(it), i, t, by));
+    for (const c of ['clinics', 'providers', 'properties']) coll[c].forEach((it, i) => ins.run(slug, c, it.id, JSON.stringify(it), i, t, by));
   })();
   return getSite(slug);
 }
@@ -78,23 +108,48 @@ export async function createClinicSite(slug, { name, city, region, requestUrl, b
   return importSite(slug, spec, { baseDir: media, by: 'starter' });
 }
 
+/** A site from a short brief (server/media/site-spec.js): starter per vertical, the model fills copy when one answers. */
+export async function createSiteFromBrief(slug, brief, { by = 'brief', chat = null, useModel = false } = {}) {
+  slug = slugOf(slug);
+  if (!slug) throw err('slug is required');
+  const { briefToSpec } = await import('../media/site-spec.js');
+  const media = join(siteDir(slug), 'media');
+  const { spec, report } = await briefToSpec(brief, { imageDir: media, chat, useModel });
+  return { ...importSite(slug, spec, { baseDir: media, by }), brief: report };
+}
+
 export function listSites() {
-  return db.prepare(`SELECT s.slug, s.updated_at, (SELECT COUNT(*) FROM site_cms_items i WHERE i.site = s.slug AND i.collection = 'clinics') clinics,
-    (SELECT COUNT(*) FROM site_cms_items i WHERE i.site = s.slug AND i.collection = 'providers') providers,
-    (SELECT COUNT(*) FROM site_cms_items i WHERE i.site = s.slug AND i.collection = 'pages') pages FROM site_cms_sites s ORDER BY s.updated_at DESC`).all()
-    .map(r => ({ slug: r.slug, updatedAt: r.updated_at, counts: { pages: r.pages, clinics: r.clinics, providers: r.providers }, name: first(JSON.parse(siteRow(r.slug).spec).brand?.name) }));
+  return db.prepare('SELECT slug, updated_at FROM site_cms_sites ORDER BY updated_at DESC').all().map(r => {
+    const counts = Object.fromEntries(COLLECTIONS.map(c => [c, db.prepare('SELECT COUNT(*) n FROM site_cms_items WHERE site = ? AND collection = ?').get(r.slug, c).n]));
+    return { slug: r.slug, updatedAt: r.updated_at, counts, name: first(JSON.parse(siteRow(r.slug).spec).brand?.name) };
+  });
 }
 
 const items = (slug, c) => db.prepare('SELECT id, data, position, updated_at, updated_by FROM site_cms_items WHERE site = ? AND collection = ? ORDER BY position, id').all(slug, c)
   .map(r => ({ id: r.id, position: r.position, updatedAt: r.updated_at, updatedBy: r.updated_by, data: JSON.parse(r.data) }));
 
+/** Machine translations still waiting for a person ({ text, needsReview: true } cells), per page/collection item. */
+function reviewList(slug) {
+  const out = [];
+  const walk = (node, path, where) => {
+    if (Array.isArray(node)) return node.forEach((v, i) => walk(v, `${path}[${i}]`, where));
+    if (!isObj(node)) return;
+    if (typeof node.text === 'string' && node.needsReview === true) return out.push({ ...where, path });
+    for (const [k, v] of Object.entries(node)) if (v && typeof v === 'object') walk(v, path ? `${path}.${k}` : k, where);
+  };
+  for (const c of COLLECTIONS) for (const it of items(slug, c)) walk(it.data, '', { collection: c, id: it.id });
+  walk(JSON.parse(siteRow(slug).spec), '', { collection: 'site', id: slug });
+  return out;
+}
+
 export function getSite(slug) {
   const r = siteRow(slug);
-  const deploys = listDeploys({ limit: 200 }).filter(d => d.meta?.cmsSite === r.slug).slice(0, 10);
+  const deploys = listDeploys({ limit: 200 }).filter(d => d.meta?.cmsSite === r.slug);
   return {
-    slug: r.slug, baseDir: r.base_dir, base: JSON.parse(r.spec), updatedAt: r.updated_at,
+    slug: r.slug, baseDir: r.base_dir, base: JSON.parse(r.spec), updatedAt: r.updated_at, locales: localesOf(r),
     collections: Object.fromEntries(COLLECTIONS.map(c => [c, items(r.slug, c)])),
-    publishes: deploys, live: deploys.find(d => d.status === 'deployed') || null, pending: deploys.find(d => d.status === 'pending') || null,
+    publishes: deploys.slice(0, 10), live: deploys.find(d => d.status === 'deployed') || null, pending: deploys.find(d => d.status === 'pending') || null,
+    releases: listReleases(r.slug), shares: listShares(r.slug), images: listImages(r.slug), review: reviewList(r.slug),
   };
 }
 
@@ -102,7 +157,7 @@ export function getSite(slug) {
 export function assembleSpec(slug) {
   const r = siteRow(slug);
   const spec = JSON.parse(r.spec);
-  const coll = { clinics: items(r.slug, 'clinics').map(x => x.data), providers: items(r.slug, 'providers').map(x => x.data) };
+  const coll = Object.fromEntries(['clinics', 'providers', 'properties'].map(c => [c, items(r.slug, c).map(x => x.data)]));
   spec.pages = items(r.slug, 'pages').map(x => x.data).map(p => ({ ...p, sections: (p.sections || []).map(s => (s.source && coll[s.source] ? { ...s, items: coll[s.source] } : s)) }));
   return spec;
 }
@@ -114,10 +169,11 @@ function validateItem(collection, data) {
     if (!first(data.name)) p.push('a clinic needs a name');
     if (!data.address?.street || !data.address?.city) p.push('a clinic needs address.street and address.city');
   }
-  if (collection === 'providers' && !first(data.name)) p.push('a provider needs a name');
+  if ((collection === 'providers' || collection === 'properties') && !first(data.name)) p.push(`a ${collection === 'providers' ? 'provider' : 'property'} needs a name`);
   if (collection === 'pages') {
     if (!first(data.title)) p.push('a page needs a title');
     if (!Array.isArray(data.sections) || !data.sections.length) p.push('a page needs sections');
+    else if (data.sections[0]?.type !== 'hero') p.push('the first section of a page must be its hero');
   }
   if (JSON.stringify(data).length > 200_000) p.push('item is too large (200 KB max)');
   return p;
@@ -132,6 +188,7 @@ export function saveItem(slug, collection, id, data, { by = 'staff', position = 
   const problems = validateItem(collection, data);
   if (problems.length) throw err(problems.join('; '));
   const row = { ...data, id };
+  if (collection === 'pages') ensureSectionIds(row);
   const t = Date.now();
   const existing = db.prepare('SELECT position FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, id);
   const pos = position ?? existing?.position ?? ((db.prepare('SELECT MAX(position) m FROM site_cms_items WHERE site = ? AND collection = ?').get(r.slug, collection)?.m ?? -1) + 1);
@@ -147,6 +204,165 @@ export function deleteItem(slug, collection, id) {
   const n = db.prepare('DELETE FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').run(r.slug, collection, idOf(id)).changes;
   if (!n) throw err('no such item', 404);
   return { deleted: idOf(id) };
+}
+
+// ── pages and sections ─────────────────────────────────────────────────────────────────────────────────────────────
+// What staff may edit per section type: text fields (per locale), item text fields, numbers, images, a call to action.
+export const SECTION_FIELDS = {
+  hero: { text: ['eyebrow', 'title', 'text'], image: true, cta: true },
+  intro: { text: ['eyebrow', 'title', 'body', 'text'], image: true, cta: true },   // the builder reads body, else text
+  cards: { text: ['eyebrow', 'title', 'text'], items: { text: ['title', 'text'], numbers: ['sleeps', 'sizeM2', 'price.from'], image: true, cta: true }, cta: true },
+  gallery: { text: ['eyebrow', 'title', 'text'], items: { text: ['caption'], image: true } },
+  amenities: { text: ['eyebrow', 'title', 'text'], items: { text: ['title', 'text'] } },
+  testimonials: { text: ['eyebrow', 'title', 'text'], items: { text: ['quote', 'name', 'source'] } },
+  location: { text: ['eyebrow', 'title', 'text'], image: true },
+  faq: { text: ['eyebrow', 'title', 'text'], items: { text: ['q', 'a'] } },
+  booking: { text: ['eyebrow', 'title', 'text'] },
+  cta: { text: ['eyebrow', 'title', 'text'], cta: true },
+  clinicFinder: { text: ['eyebrow', 'title', 'text'], source: 'clinics' },
+  providers: { text: ['eyebrow', 'title', 'text'], source: 'providers' },
+  properties: { text: ['eyebrow', 'title', 'text'], source: 'properties' },
+  requestForm: { text: ['eyebrow', 'title', 'text', 'notice', 'note', 'consent', 'submitLabel'] },
+};
+// sections staff can add from the panel (a request form needs its https receiver configured, so it is not one of them)
+export const ADDABLE_SECTIONS = ['intro', 'cards', 'gallery', 'amenities', 'testimonials', 'location', 'faq', 'cta', 'booking', 'clinicFinder', 'providers', 'properties'];
+
+const pageRow = (slug, pageId) => {
+  const r = siteRow(slug);
+  const row = db.prepare("SELECT data FROM site_cms_items WHERE site = ? AND collection = 'pages' AND id = ?").get(r.slug, idOf(pageId));
+  if (!row) throw err(`no page ${pageId}`, 404);
+  return { r, page: ensureSectionIds(JSON.parse(row.data)) };
+};
+const sectionOf = (page, sid) => { const i = page.sections.findIndex(s => s.id === idOf(sid)); if (i < 0) throw err(`no section ${sid} on page ${page.id}`, 404); return i; };
+
+const TEXT_MAX = 5000;
+/**
+ * Apply { "<path>": value } edits to one section. Paths name the type's own fields only:
+ *   title.fr = "…" · items[2].text.es = "…" · items[0].price.from = 450 · cta.label.en = "…" · image = { src, alt }
+ * Writing a locale's text replaces its cell, so a machine translation ({ text, needsReview }) counts as reviewed.
+ */
+export function updateSection(slug, pageId, sectionId, set, { by = 'staff' } = {}) {
+  const { r, page } = pageRow(slug, pageId);
+  const locales = new Set(localesOf(r));
+  const s = page.sections[sectionOf(page, sectionId)];
+  const f = SECTION_FIELDS[s.type];
+  if (!f) throw err(`section type ${s.type} cannot be edited here`);
+  if (!isObj(set) || !Object.keys(set).length) throw err('send { set: { "<field path>": value } }');
+  if (Object.keys(set).length > 200) throw err('too many edits in one request (200 max)');
+  for (const [path, value] of Object.entries(set)) {
+    const seg = String(path).replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
+    let node = s, spec = f, i = 0;
+    if (seg[0] === 'items') {
+      if (f.source) throw err(`${s.type} lists the ${f.source} collection: edit it in the ${f.source} tab`);
+      if (!f.items || !/^\d+$/.test(seg[1] || '')) throw err(`${path}: this section has no items to edit`);
+      node = (s.items || [])[Number(seg[1])];
+      if (!node) throw err(`${path}: no item ${seg[1]}`);
+      spec = f.items; i = 2;
+    }
+    const rest = seg.slice(i), key = rest.join('.');
+    const setLocale = (obj, k, loc, v) => {
+      if (!locales.has(loc)) throw err(`${path}: ${loc} is not one of this site's locales (${[...locales].join(', ')})`);
+      if (typeof v !== 'string' || v.length > TEXT_MAX) throw err(`${path}: text must be a string of at most ${TEXT_MAX} characters`);
+      const cur = obj[k];
+      obj[k] = { ...(isObj(cur) && !('text' in cur) ? cur : typeof cur === 'string' && cur ? Object.fromEntries([...locales].map(l => [l, cur])) : {}), [loc]: v };
+    };
+    if (rest.length === 2 && spec.text?.includes(rest[0])) setLocale(node, rest[0], rest[1], value);
+    else if (rest.length === 3 && rest[0] === 'cta' && rest[1] === 'label' && spec.cta) { node.cta = node.cta || {}; setLocale(node.cta, 'label', rest[2], value); }
+    else if (rest.length === 3 && rest[0] === 'image' && rest[1] === 'alt' && spec.image && node.image) setLocale(node.image, 'alt', rest[2], value);
+    else if (spec.numbers?.includes(key)) {
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < 0 || n > 1e7) throw err(`${path}: must be a number ≥ 0`);
+      if (key === 'price.from') node.price = { ...(node.price || {}), from: n }; else node[key] = n;
+    } else if (key === 'image' && spec.image) {
+      if (value === null) { delete node.image; continue; }
+      node.image = imageRef(r, value, locales);
+    } else throw err(`${path}: not an editable field of a ${s.type} section (text: ${(spec.text || []).join(', ') || 'none'}${spec.numbers ? `; numbers: ${spec.numbers.join(', ')}` : ''}${spec.image ? '; image' : ''}${spec.cta ? '; cta.label' : ''})`);
+  }
+  return savePage(r, page, by);
+}
+
+function savePage(r, page, by) {
+  saveItem(r.slug, 'pages', page.id, page, { by });
+  return { page: pageRow(r.slug, page.id).page };
+}
+
+/** A new section from the typed set, inserted after `after` (default: the end). Text starts empty in every locale. */
+export function addSection(slug, pageId, { type, after = null, data = {} } = {}, { by = 'staff' } = {}) {
+  const { r, page } = pageRow(slug, pageId);
+  if (!ADDABLE_SECTIONS.includes(type)) throw err(`type must be one of ${ADDABLE_SECTIONS.join(', ')}`);
+  const locales = localesOf(r);
+  const blank = () => Object.fromEntries(locales.map(l => [l, '']));
+  const s = { type, title: blank() };
+  if (SECTION_FIELDS[type].source) s.source = SECTION_FIELDS[type].source;
+  else if (SECTION_FIELDS[type].items) s.items = [];
+  for (const k of ['title', 'text', 'eyebrow']) if (isObj(data[k])) s[k] = Object.fromEntries(locales.map(l => [l, typeof data[k][l] === 'string' ? data[k][l].slice(0, TEXT_MAX) : '']));
+  if (Array.isArray(data.items) && SECTION_FIELDS[type].items) s.items = data.items.slice(0, 50).map(it => (isObj(it) ? JSON.parse(JSON.stringify(it)) : {}));
+  if (data.tone && ['dark', 'surface'].includes(data.tone)) s.tone = data.tone;
+  const at = after ? sectionOf(page, after) + 1 : page.sections.length;
+  if (at === 0) throw err('the hero stays first');
+  page.sections.splice(at, 0, s);
+  return savePage(r, page, by);
+}
+
+export function removeSection(slug, pageId, sectionId, { by = 'staff' } = {}) {
+  const { r, page } = pageRow(slug, pageId);
+  const i = sectionOf(page, sectionId);
+  if (i === 0 || page.sections[i].type === 'hero') throw err('a page keeps its hero (it carries the page heading)');
+  page.sections.splice(i, 1);
+  return savePage(r, page, by);
+}
+
+/** order: every section id of the page, in the new order; the hero stays first. */
+export function reorderSections(slug, pageId, order, { by = 'staff' } = {}) {
+  const { r, page } = pageRow(slug, pageId);
+  const ids = (Array.isArray(order) ? order : []).map(idOf);
+  if (ids.length !== page.sections.length || new Set(ids).size !== ids.length || !ids.every(id => page.sections.some(s => s.id === id))) throw err(`order must list each section id once: ${page.sections.map(s => s.id).join(', ')}`);
+  if (ids[0] !== page.sections[0].id) throw err('the hero stays first');
+  page.sections = ids.map(id => page.sections.find(s => s.id === id));
+  return savePage(r, page, by);
+}
+
+// ── images: uploads into the site's media folder (type/size checked, alt text required in every locale) ─────────────
+const IMAGE_MIME = { 'image/jpeg': '.jpg', 'image/png': '.png' };
+function altFor(alt, locales) {
+  const a = typeof alt === 'string' && locales.size === 1 ? { [[...locales][0]]: alt } : alt;
+  if (!isObj(a)) throw err(`alt text is required for every locale (${[...locales].join(', ')}): { ${[...locales].map(l => `${l}: "…"`).join(', ')} }`);
+  const missing = [...locales].filter(l => !(typeof a[l] === 'string' && a[l].trim()));
+  if (missing.length) throw err(`alt text is missing for ${missing.join(', ')} (describe the image in each language; mark decorative images in the spec instead)`);
+  return Object.fromEntries([...locales].map(l => [l, a[l].trim().slice(0, 300)]));
+}
+function imageRef(r, value, locales) {
+  if (!isObj(value) || typeof value.src !== 'string') throw err('image must be { src, alt } with src an uploaded image file');
+  const file = value.src.replace(/^.*[\\/]/, '');
+  const known = db.prepare('SELECT alt FROM site_cms_images WHERE site = ? AND file = ?').get(r.slug, file);
+  if (!known && !existsSync(join(r.base_dir, file))) throw err(`image ${file} is not in this site's media folder: upload it first`);
+  return { src: file, alt: altFor(value.alt ?? (known ? JSON.parse(known.alt) : null), locales) };
+}
+
+/** Upload: bytes are framing-checked (server/image-validation.js: PNG/JPEG, ≤ 4 MiB, ≤ 8192 px), decoded once by sharp. */
+export async function uploadImage(slug, { name = 'image', mime, data, alt } = {}, { by = 'staff' } = {}) {
+  const r = siteRow(slug);
+  const locales = new Set(localesOf(r));
+  if (!IMAGE_MIME[mime]) throw err('mime must be image/jpeg or image/png');
+  const a = altFor(alt, locales);
+  const buf = Buffer.isBuffer(data) ? data : typeof data === 'string' && /^[A-Za-z0-9+/=\s]+$/.test(data) ? Buffer.from(data, 'base64') : null;
+  if (!buf?.length) throw err('data must be the image bytes, base64-encoded');
+  try { validateImage(buf, mime); } catch (e) { throw err(`image refused: ${e.message}`); }
+  let width = null, height = null;
+  try { const sharp = (await import('sharp')).default; const m = await sharp(buf).metadata(); width = m.width; height = m.height; } catch (e) { if (!/Cannot find (package|module)/.test(e.message)) throw err(`image does not decode: ${e.message}`); }
+  const stem = idOf(String(name).replace(/\.[a-z0-9]+$/i, '')) || 'image';
+  const file = `${stem}-${createHash('sha256').update(buf).digest('hex').slice(0, 10)}${IMAGE_MIME[mime]}`;
+  mkdirSync(r.base_dir, { recursive: true });
+  const to = resolve(r.base_dir, file);
+  if (relative(resolve(r.base_dir), to).startsWith('..')) throw err('bad file name');
+  writeFileSync(to, buf);
+  db.prepare(`INSERT INTO site_cms_images (site, file, alt, mime, bytes, width, height, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(site, file) DO UPDATE SET alt = excluded.alt, uploaded_by = excluded.uploaded_by`).run(r.slug, file, JSON.stringify(a), mime, buf.length, width, height, String(by).slice(0, 120), Date.now());
+  return { src: file, alt: a, bytes: buf.length, width, height };
+}
+export function listImages(slug) {
+  return db.prepare('SELECT file, alt, mime, bytes, width, height, created_at FROM site_cms_images WHERE site = ? ORDER BY created_at DESC').all(slugOf(slug))
+    .map(x => ({ src: x.file, alt: JSON.parse(x.alt), mime: x.mime, bytes: x.bytes, width: x.width, height: x.height, createdAt: x.created_at }));
 }
 
 const confine = root => file => { const rel = relative(resolve(root), resolve(file)); if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw err(`image ${file} is outside the site's media folder ${root}`); };
@@ -169,10 +385,64 @@ export async function preview(slug) {
   return { build, url: `/api/sites/cms/${r.slug}/preview/` };
 }
 
+// ── share links: signed, expiring, read-only snapshots of the preview ─────────────────────────────────────────────────
+let shareKey = null;
+function shareSecret() {
+  if (shareKey) return shareKey;
+  const file = join(KEYS_DIR, 'site-share-key.json');
+  if (existsSync(file)) shareKey = unsealSecret(JSON.parse(readFileSync(file, 'utf8')).key);
+  else { const k = randomBytes(32); writeSecretFile('site-share-key.json', JSON.stringify({ v: 1, key: sealSecret(k), note: 'HMAC key for Site CMS share links. Rotating it revokes every link.' })); shareKey = k; }
+  return shareKey;
+}
+const b64u = b => Buffer.from(b).toString('base64url');
+const shareSig = (id, exp, site) => b64u(createHmac('sha256', shareSecret()).update(`site-share|${id}|${exp}|${site}`).digest());
+export const SHARE_MAX_HOURS = 24 * 30;
+
+/** Snapshot the current preview and return a link anyone can open until it expires (or is revoked). */
+export function createShare(slug, { hours = 72, by = 'staff' } = {}) {
+  const r = siteRow(slug);
+  const pv = join(siteDir(r.slug), 'preview');
+  if (!existsSync(join(pv, 'index.html'))) throw err('build the preview first (POST /api/sites/cms/<slug>/preview)', 409);
+  const h = Number(hours);
+  if (!Number.isFinite(h) || h < 0.05 || h > SHARE_MAX_HOURS) throw err(`hours must be between 0.05 and ${SHARE_MAX_HOURS}`);
+  const id = randomUUID().replace(/-/g, '').slice(0, 16), exp = Date.now() + Math.round(h * 3600_000);
+  const dir = join(siteDir(r.slug), 'shares', id);
+  cpSync(pv, dir, { recursive: true });
+  db.prepare('INSERT INTO site_cms_shares (id, site, dir, expires_at, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, r.slug, dir, exp, String(by).slice(0, 120), Date.now());
+  const token = `${id}.${exp.toString(36)}.${shareSig(id, exp, r.slug)}`;
+  return { id, token, url: `/site-share/${token}/`, expiresAt: exp };
+}
+export function listShares(slug) {
+  return db.prepare('SELECT id, expires_at, created_by, created_at, revoked_at FROM site_cms_shares WHERE site = ? ORDER BY created_at DESC LIMIT 50').all(slugOf(slug))
+    .map(s => ({ id: s.id, expiresAt: s.expires_at, createdBy: s.created_by, createdAt: s.created_at, revokedAt: s.revoked_at, active: !s.revoked_at && s.expires_at > Date.now() }));
+}
+export function revokeShare(slug, id) {
+  const r = siteRow(slug);
+  const row = db.prepare('SELECT dir FROM site_cms_shares WHERE id = ? AND site = ?').get(String(id), r.slug);
+  if (!row) throw err('no such share link', 404);
+  db.prepare('UPDATE site_cms_shares SET revoked_at = ? WHERE id = ?').run(Date.now(), String(id));
+  rmSync(row.dir, { recursive: true, force: true });
+  return { revoked: String(id) };
+}
+/** A share token → its snapshot folder, or null (bad signature, expired, revoked, unknown). Constant-time compare. */
+export function resolveShare(token, now = Date.now()) {
+  const m = /^([a-f0-9]{16})\.([a-z0-9]{1,12})\.([A-Za-z0-9_-]{43})$/.exec(String(token || ''));
+  if (!m) return null;
+  const [, id, exp36, sig] = m, exp = parseInt(exp36, 36);
+  const row = db.prepare('SELECT site, dir, expires_at, revoked_at FROM site_cms_shares WHERE id = ?').get(id);
+  if (!row || row.revoked_at || row.expires_at !== exp) return null;
+  const want = Buffer.from(shareSig(id, exp, row.site)), got = Buffer.from(sig);
+  if (want.length !== got.length || !timingSafeEqual(want, got)) return null;
+  if (exp <= now) return null;
+  return { id, site: row.site, dir: row.dir, expiresAt: exp };
+}
+
+// ── publish, releases and rollback ─────────────────────────────────────────────────────────────────────────────────
 /**
  * Rebuild into a new release folder, gate it, and open a pending deploy to data/sites/<slug>. Throws (status 422,
  * with .gate) when the gate fails. The gate always runs (gate.lighthouse: false skips only Lighthouse), and a release
- * whose build or gate failed is deleted, so only a gated build can be deployed (red-team r3 V1).
+ * whose build or gate failed is deleted, so only a gated build can be deployed (red-team r3 V1). The gate result goes
+ * into the deploy request and from there into the signed receipt; gate.json beside the release keeps the full JSON.
  */
 export async function publish(slug, { gate = { lighthouse: true }, requestedBy = 'staff', target = null } = {}) {
   const r = siteRow(slug);
@@ -185,12 +455,38 @@ export async function publish(slug, { gate = { lighthouse: true }, requestedBy =
     gateResult = await runQualityGate(outDir, { lighthouse: gate?.lighthouse !== false });
     if (!gateResult.ok) { const e = err(`quality gate failed: ${gateResult.failures.slice(0, 5).join('; ')}`, 422); e.gate = gateResult; throw e; }
   } catch (e) { rmSync(outDir, { recursive: true, force: true }); throw e; }
-  const summary = gateResult && { ok: gateResult.ok, axe: gateResult.axe && { violations: gateResult.axe.violations, serious: gateResult.axe.serious, critical: gateResult.axe.critical }, lighthouseMin: gateResult.lighthouse?.min || null };
-  const deploy = requestDeploy({ siteDir: outDir, target: target || { adapter: 'folder', path: join(SITES_ROOT, r.slug), zip: false }, requestedBy, note: `CMS publish of ${r.slug}`, meta: { cmsSite: r.slug, gate: summary, pages: build.pages.length } });
-  // keep the five newest releases that no pending/deployed request points at
-  const keep = new Set(listDeploys({ limit: 200 }).filter(d => d.meta?.cmsSite === r.slug && ['pending', 'deployed'].includes(d.status)).map(d => resolve(d.siteDir)));
-  readdirSync(rel).filter(n => statSync(join(rel, n)).isDirectory()).sort().slice(0, -5).forEach(n => { if (!keep.has(resolve(join(rel, n)))) rmSync(join(rel, n), { recursive: true, force: true }); });
-  return { deploy, build: { pages: build.pages.length, ms: build.ms, warnings: build.warnings }, gate: summary };
+  writeFileSync(`${outDir}.gate.json`, JSON.stringify(gateResult, null, 1));   // beside the release, not inside it (it is not a site file)
+  const deploy = requestDeploy({ siteDir: outDir, target: target || { adapter: 'folder', path: join(SITES_ROOT, r.slug), zip: false }, requestedBy, note: `CMS publish of ${r.slug}`, meta: { cmsSite: r.slug, pages: build.pages.length, needsReview: build.translations?.needsReview || 0 }, gate: gateResult });
+  pruneReleases(r.slug);
+  return { deploy, build: { pages: build.pages.length, ms: build.ms, warnings: build.warnings }, gate: deploy.meta.gate };
+}
+
+/** Keep every release a pending request points at, the 20 newest that were ever live, and the 5 newest of the rest. */
+function pruneReleases(slug) {
+  const rel = join(siteDir(slug), 'releases');
+  if (!existsSync(rel)) return;
+  const mine = listDeploys({ limit: 200 }).filter(d => d.meta?.cmsSite === slug);
+  const keep = new Set([...mine.filter(d => d.status === 'pending'), ...mine.filter(d => d.status === 'deployed').slice(0, 20)].map(d => resolve(d.siteDir)));
+  const dirs = readdirSync(rel).filter(n => statSync(join(rel, n)).isDirectory()).sort();
+  dirs.filter(n => !keep.has(resolve(join(rel, n)))).slice(0, -5).forEach(n => { rmSync(join(rel, n), { recursive: true, force: true }); rmSync(join(rel, `${n}.gate.json`), { force: true }); });
+}
+
+/** Every release that went live, newest first; `live` marks the one served now; `available` whether it can be restored. */
+export function listReleases(slug) {
+  const mine = listDeploys({ limit: 200 }).filter(d => d.meta?.cmsSite === slugOf(slug) && d.status === 'deployed');
+  return mine.map((d, i) => ({ deployId: d.id, live: i === 0, decidedAt: d.decidedAt, approver: d.approver, siteRoot: d.siteRoot, files: d.files, pages: d.meta?.pages ?? null, gate: d.meta?.gate ? { ok: d.meta.gate.ok, lighthouseMin: d.meta.gate.lighthouse?.min || null, axe: d.meta.gate.axe?.violations ?? null } : null, rollbackOf: d.meta?.rollbackOf || null, receiptId: d.receiptId, available: existsSync(d.siteDir) }));
+}
+
+/** Ask to put an earlier release back live: a pending deploy of the same files (checked unchanged), approved as usual. */
+export function rollback(slug, deployId, { requestedBy = 'staff' } = {}) {
+  const r = siteRow(slug);
+  const d = getDeploy(deployId, false);
+  if (!d || d.meta?.cmsSite !== r.slug) throw err('no such release for this site', 404);
+  if (d.status !== 'deployed') throw err(`deploy ${deployId} is ${d.status}; only a release that went live can be restored`, 409);
+  if (!existsSync(d.siteDir)) throw err('that release folder is no longer kept', 410);
+  if (hashSite(d.siteDir).root !== d.siteRoot) throw err('that release changed on disk since it was published; refusing to restore it', 409);
+  if (listDeploys({ limit: 200 }).some(x => x.meta?.cmsSite === r.slug && x.status === 'pending')) throw err('another publish is waiting for approval: approve or reject it first', 409);
+  return requestDeploy({ siteDir: d.siteDir, target: d.target, requestedBy, note: `CMS rollback of ${r.slug} to ${deployId}`, meta: { cmsSite: r.slug, rollbackOf: deployId, gate: d.meta?.gate ?? null, pages: d.meta?.pages ?? null } });
 }
 
 /** Approve & publish: the pending deploy for this site runs and is receipted. */
@@ -207,47 +503,84 @@ export function rejectPublish(slug, deployId, { approver, reason }) {
 
 // ── HTTP ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json', '.xml': 'application/xml', '.txt': 'text/plain; charset=utf-8', '.svg': 'image/svg+xml', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.png': 'image/png' };
-const who = req => req.principal?.name || req.principal?.sub || req.principal?.tokenId || req.principal?.id || (req.body?.approver ? String(req.body.approver) : null);
+// who acts: the authenticated principal, else 'local'; never a name from the request body (round-3 audit D5)
+const who = actorOf;
+
+/** Serve a file from a built folder (preview or share snapshot), confined to it. */
+function serveFrom(root, sub, res, { csp, frame }) {
+  let f = resolve(root, '.' + sub);
+  const rel = relative(resolve(root), f);
+  if (rel.startsWith('..') || isAbsolute(rel)) return res.status(403).end();
+  if (existsSync(f) && statSync(f).isDirectory()) f = join(f, 'index.html');
+  if (!existsSync(f)) return res.status(404).type('text/plain').send('not found');
+  if (frame) res.setHeader('X-Frame-Options', frame);
+  res.setHeader('Content-Security-Policy', csp);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.type(TYPES[extname(f).toLowerCase()] || 'application/octet-stream').sendFile(f);
+}
 
 export function installSiteCmsRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message, ...(e.gate ? { gate: { failures: e.gate.failures, axe: e.gate.axe && { violations: e.gate.axe.violations }, lighthouseMin: e.gate.lighthouse?.min } } : {}), ...(e.problems ? { problems: e.problems } : {}) }) : e.name === 'SiteBuildError' ? res.status(422).json({ error: 'the site does not build', problems: e.problems }) : next(e)));
+  // Share links live outside /api: whoever holds a valid, unexpired, unrevoked signed link may read the snapshot, and
+  // nothing else. Read-only: forms post nowhere, scripts run in an opaque-origin sandbox, search engines are told no.
+  app.get(/^\/site-share\/([A-Za-z0-9._-]+)(\/.*)?$/, (req, res) => {
+    const s = resolveShare(req.params[0]);
+    if (!s) return res.status(404).type('text/plain').send('This preview link is not valid or has expired.');
+    if (!req.params[1]) return res.redirect(301, `/site-share/${req.params[0]}/`);
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    serveFrom(s.dir, decodeURIComponent(req.params[1]), res, { csp: withSitesSandbox("frame-ancestors 'none'; form-action 'none'")[0], frame: 'DENY' });
+  });
   app.get('/api/sites/cms', route((req, res) => res.json({ sites: listSites() })));
+  // ADMIN SCOPE (server/mcp/auth.js ADMIN_API_ROUTES): import (POST /api/sites/cms), item and section DELETE,
+  // publish/approve/reject, release rollback and share links. Section edits, uploads and previews are 'run'.
   app.post('/api/sites/cms', route(async (req, res) => {
-    const { slug, spec, starter, name, city, region, requestUrl, baseUrl } = req.body || {};
+    const { slug, spec, starter, brief, name, city, region, requestUrl, baseUrl } = req.body || {};
     if (!slugOf(slug)) return res.status(400).json({ error: 'slug is required' });
     if (starter === 'clinic') return res.status(201).json(await createClinicSite(slug, { name, city, region, requestUrl, baseUrl }));
-    if (!spec) return res.status(400).json({ error: 'send { slug, spec } or { slug, starter: "clinic", name, city }' });
-    res.status(201).json(importSite(slug, spec, { by: who(req) || 'staff' }));   // images must be under data/site-cms/<slug>/media
+    if (brief) return res.status(201).json(await createSiteFromBrief(slug, brief, { by: who(req), useModel: req.body?.useModel === true }));
+    if (!spec) return res.status(400).json({ error: 'send { slug, spec }, { slug, brief } or { slug, starter: "clinic", name, city }' });
+    res.status(201).json(importSite(slug, spec, { by: who(req) }));   // images must be under data/site-cms/<slug>/media
   }));
   app.get('/api/sites/cms/:slug', route((req, res) => res.json(getSite(req.params.slug))));
   app.get('/api/sites/cms/:slug/spec', route((req, res) => res.json(assembleSpec(req.params.slug))));
-  app.put('/api/sites/cms/:slug/:collection/:id', route((req, res) => res.json(saveItem(req.params.slug, req.params.collection, req.params.id, req.body?.data ?? req.body, { by: who(req) || 'staff' }))));
+  app.get('/api/sites/cms/:slug/section-types', route((req, res) => res.json({ fields: SECTION_FIELDS, addable: ADDABLE_SECTIONS, all: SECTION_TYPES })));
+  // pages and sections (registered before the generic /:collection/:id routes)
+  app.patch('/api/sites/cms/:slug/pages/:page/sections/:sid', route((req, res) => res.json(updateSection(req.params.slug, req.params.page, req.params.sid, req.body?.set, { by: who(req) }))));
+  app.post('/api/sites/cms/:slug/pages/:page/sections', route((req, res) => res.status(201).json(addSection(req.params.slug, req.params.page, req.body || {}, { by: who(req) }))));
+  app.delete('/api/sites/cms/:slug/pages/:page/sections/:sid', route((req, res) => res.json(removeSection(req.params.slug, req.params.page, req.params.sid, { by: who(req) }))));
+  app.post('/api/sites/cms/:slug/pages/:page/order', route((req, res) => res.json(reorderSections(req.params.slug, req.params.page, req.body?.order, { by: who(req) }))));
+  // images
+  app.get('/api/sites/cms/:slug/images', route((req, res) => res.json({ images: listImages(req.params.slug) })));
+  app.post('/api/sites/cms/:slug/images', route(async (req, res) => res.status(201).json(await uploadImage(req.params.slug, req.body || {}, { by: who(req) }))));
+  app.get('/api/sites/cms/:slug/media/:file', route((req, res) => {
+    const r = siteRow(req.params.slug), file = String(req.params.file);
+    if (!/^[a-z0-9._-]+\.(jpe?g|png|webp)$/i.test(file)) return res.status(400).end();
+    serveFrom(r.base_dir, '/' + file, res, { csp: "default-src 'none'; img-src 'self'", frame: 'SAMEORIGIN' });
+  }));
+  // share links (admin)
+  app.post('/api/sites/cms/:slug/shares', route((req, res) => res.status(201).json(createShare(req.params.slug, { hours: req.body?.hours ?? 72, by: who(req) }))));
+  app.delete('/api/sites/cms/:slug/shares/:id', route((req, res) => res.json(revokeShare(req.params.slug, req.params.id))));
+  // releases and rollback (admin)
+  app.get('/api/sites/cms/:slug/releases', route((req, res) => res.json({ releases: listReleases(req.params.slug) })));
+  app.post('/api/sites/cms/:slug/releases/:id/rollback', route((req, res) => res.status(201).json(rollback(req.params.slug, req.params.id, { requestedBy: who(req) }))));
+  // collection items
+  app.put('/api/sites/cms/:slug/:collection/:id', route((req, res) => res.json(saveItem(req.params.slug, req.params.collection, req.params.id, req.body?.data ?? req.body, { by: who(req) }))));
   app.delete('/api/sites/cms/:slug/:collection/:id', route((req, res) => res.json(deleteItem(req.params.slug, req.params.collection, req.params.id))));
   app.post('/api/sites/cms/:slug/preview', route(async (req, res) => res.json(await preview(req.params.slug))));
   // the preview is framed by the Site CMS panel: same-origin framing only (overrides the app's DENY for this path)
   app.get(/^\/api\/sites\/cms\/([a-z0-9-]+)\/preview(\/.*)?$/, route((req, res) => {
-    const slug = req.params[0], sub = decodeURIComponent(req.params[1] || '/');
+    const slug = req.params[0];
     if (!req.params[1]) return res.redirect(301, `/api/sites/cms/${slug}/preview/`);
     const root = join(siteDir(slug), 'preview');
-    let f = resolve(root, '.' + sub);
-    if (relative(root, f).startsWith('..')) return res.status(403).end();
-    if (existsSync(f) && statSync(f).isDirectory()) f = join(f, 'index.html');
-    if (!existsSync(f)) return res.status(404).type('text/plain').send('not built yet: POST /api/sites/cms/' + slug + '/preview');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    if (!existsSync(join(root, 'index.html'))) return res.status(404).type('text/plain').send('not built yet: POST /api/sites/cms/' + slug + '/preview');
     // a preview never submits patient data anywhere (form-action 'none'), and it runs as an opaque origin like /sites
     // (sandbox without allow-same-origin): script in a spec cannot call Chandra's API as same-origin (red-team r3 V1)
-    res.setHeader('Content-Security-Policy', withSitesSandbox("frame-ancestors 'self'; form-action 'none'")[0]);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'no-store');
-    res.type(TYPES[extname(f).toLowerCase()] || 'application/octet-stream').sendFile(f);
+    serveFrom(root, decodeURIComponent(req.params[1]), res, { csp: withSitesSandbox("frame-ancestors 'self'; form-action 'none'")[0], frame: 'SAMEORIGIN' });
   }));
-  // ADMIN SCOPE: publish/approve/reject must be in ADMIN_API_ROUTES (server/mcp/auth.js):
-  //   /^\/api\/sites\/cms\/[^/]+\/publish(\/|$)/i
-  app.post('/api/sites/cms/:slug/publish', route(async (req, res) => res.status(201).json(await publish(req.params.slug, { gate: { lighthouse: req.body?.lighthouse !== false }, requestedBy: who(req) || 'staff' }))));
-  app.post('/api/sites/cms/:slug/publish/:id/approve', route(async (req, res) => {
-    const approver = who(req);
-    if (!approver) return res.status(400).json({ error: 'send { approver } (who is approving)' });
-    res.json(await approvePublish(req.params.slug, req.params.id, { approver }));
-  }));
-  app.post('/api/sites/cms/:slug/publish/:id/reject', route((req, res) => res.json(rejectPublish(req.params.slug, req.params.id, { approver: who(req) || 'staff', reason: req.body?.reason }))));
+  app.post('/api/sites/cms/:slug/publish', route(async (req, res) => res.status(201).json(await publish(req.params.slug, { gate: { lighthouse: req.body?.lighthouse !== false }, requestedBy: who(req) }))));
+  // the approver is the authenticated principal (or 'local' on a trusted loopback request), never a body field
+  app.post('/api/sites/cms/:slug/publish/:id/approve', route(async (req, res) => res.json(await approvePublish(req.params.slug, req.params.id, { approver: who(req) }))));
+  app.post('/api/sites/cms/:slug/publish/:id/reject', route((req, res) => res.json(rejectPublish(req.params.slug, req.params.id, { approver: who(req), reason: req.body?.reason }))));
 }

@@ -21,6 +21,13 @@
 // Booking engines must be https too. Every locale needs every interface string (built-in en/fr/es or spec.ui), the
 // copy writer's industry/voice come from spec.copy, and each build writes _headers (HSTS, CSP, nosniff,
 // Referrer-Policy, Permissions-Policy) plus a meta CSP on every page. defaultClinicSpec() is the clinic starter.
+//
+// Round-3 site fixes (2026-12-07): every localised string and alt text must exist in every locale (localeProblems; no
+// English fallback), machine translations { text, needsReview } build but are counted (strictTranslations refuses
+// them), date hints follow the locale (dateFormatHint), the header collapses into a disclosure menu below a measured
+// width instead of wrapping (measureHeader), stand-alone links are ≥ 24 px themselves, a hotel group has a properties
+// section with a required property picker in the booking form, and the clinic finder can sort by distance from a ZIP
+// code using a bundled centroid table (server/media/zip-centroids.js). Briefs → specs: server/media/site-spec.js.
 
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -28,6 +35,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
+import { pickZipTable, postalKey, ZIP_TABLES } from './zip-centroids.js';
 
 export class SiteBuildError extends Error {
   constructor(problems) { super(`site build failed:\n- ${problems.join('\n- ')}`); this.name = 'SiteBuildError'; this.problems = problems; }
@@ -39,6 +47,57 @@ const slugify = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const paragraphs = v => (Array.isArray(v) ? v : String(v || '').split(/\n\s*\n/)).map(s => String(s).trim()).filter(Boolean);
 const sha8 = buf => createHash('sha256').update(buf).digest('hex').slice(0, 8);
+
+// ── localised values ─────────────────────────────────────────────────────────────────────────────────────────────────
+// A copy value is a plain string (the same in every language: names, codes) or { en: "…", fr: "…" }. A locale's cell
+// may also be { text, needsReview: true } when a machine translated it (server/media/site-spec.js): it renders like a
+// string, the build report counts it, the CMS shows a review badge, and strictTranslations refuses it.
+const LOC_KEY = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i;
+/** The text of one locale cell: a string, or a machine translation { text, needsReview }. */
+export const cellText = x => (isObj(x) ? (typeof x.text === 'string' ? x.text : '') : x == null ? '' : String(x));
+const isCell = x => typeof x === 'string' || typeof x === 'number' || (isObj(x) && typeof x.text === 'string' && Object.keys(x).every(k => k === 'text' || k === 'needsReview' || k === 'from'));
+/** Whether v is a { <locale>: text } object for a site with these locale codes. */
+export function isLocalised(v, codes) {
+  if (!isObj(v)) return false;
+  const keys = Object.keys(v);
+  return keys.length > 0 && keys.every(k => LOC_KEY.test(k)) && keys.some(k => codes.has(k.toLowerCase())) && Object.values(v).every(isCell);
+}
+// subtrees that hold configuration, not copy
+const NOT_COPY = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations']);
+/** Visit every localised value in a spec: fn(value, path). */
+export function eachLocalised(spec, codes, fn) {
+  const walk = (node, path) => {
+    if (Array.isArray(node)) return node.forEach((v, i) => walk(v, `${path}[${i}]`));
+    if (!isObj(node)) return;
+    if (isLocalised(node, codes)) return fn(node, path);
+    for (const [k, v] of Object.entries(node)) if (!NOT_COPY.has(k) && v && typeof v === 'object') walk(v, path ? `${path}.${k}` : k);
+  };
+  walk(spec, '');
+}
+/**
+ * Locale completeness (no English fallback): every localised value needs a non-empty cell for every site locale, and
+ * prose that is always language-specific (image alt text, meta descriptions, request notices) cannot be one plain
+ * string on a multi-language site. strictTranslations: a machine translation still waiting for review fails too.
+ */
+export function localeProblems(spec, { strictTranslations = false } = {}) {
+  const codes = new Set(spec.locales.map(l => l.code));
+  const out = [], review = [];
+  eachLocalised(spec, codes, (v, path) => {
+    for (const c of codes) {
+      if (!cellText(v[c]).trim()) out.push(`${path}: no text for "${c}" (a page never falls back to another language)`);
+      else if (isObj(v[c]) && v[c].needsReview) review.push(`${path}.${c}`);
+    }
+  });
+  if (codes.size > 1) {
+    const prose = (v, where) => { if (typeof v === 'string' && v.trim()) out.push(`${where}: one plain string on a ${codes.size}-language site; give it per locale ({ ${[...codes].join(', ')} })`); };
+    for (const p of spec.pages || []) {
+      prose(p.description, `page ${p.id} description`);
+      for (const s of p.sections || []) if (s.type === 'requestForm') prose(s.notice, `page ${p.id} section ${s.id} notice`);
+    }
+  }
+  if (strictTranslations) for (const r of review) out.push(`${r}: machine translation not reviewed yet (strictTranslations)`);
+  return { problems: out, needsReview: review };
+}
 // JSON-LD sits inside <script>: escape <, > and & (no "</script>" or "<!--" can form) and the JS line separators.
 const jsonLd = obj => `<script type="application/ld+json">${JSON.stringify(obj).replace(/[<>&\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))}</script>`;
 
@@ -129,12 +188,15 @@ export function enforcePalette(input = {}, { strict = false } = {}) {
 // Every locale a site uses must have every key below, from this table or from spec.ui[<locale>]: the build fails
 // otherwise, so a Spanish page can never fall back to English chrome. Request-form strings carry no payment wording.
 const UI = {
-  en: { skip: 'Skip to content', menu: 'Menu', mainNav: 'Main', langNav: 'Language', footerNav: 'Footer', breadcrumb: 'Breadcrumb', home: 'Home', book: 'Book a stay', arrival: 'Arrival', departure: 'Departure', adults: 'Adults', children: 'Children', rooms: 'Rooms', roomType: 'Room or suite', anyRoom: 'Any room or suite', promo: 'Promo code (optional)', search: 'Check availability', guests: 'Guests', stay: 'Your stay', errDates: 'Your departure date must be after your arrival date.', errRequired: 'Please choose an arrival and a departure date.', bookingNote: 'You will continue to our secure reservations partner to choose a rate and confirm. No payment is taken on this page.', from: 'From', perNight: 'per night', directions: 'Get directions', openMap: 'Open the map', notFound: 'Page not found', notFoundText: 'The page you were looking for has moved or no longer exists.', backHome: 'Return to the home page', address: 'Address', contact: 'Contact', follow: 'Follow us', rights: 'All rights reserved.', phone: 'Telephone', email: 'Email', dateHint: 'Format: year-month-day', sleeps: 'Sleeps', size: 'Size',
-    request: 'Request an appointment', finderFilter: 'Filter clinics', byService: 'Service', byCity: 'City', allServices: 'All services', allCities: 'All cities', finderCount: '{n} of {total} clinics shown', finderNone: 'No clinic matches these filters. Choose “All” to see every clinic.', hours: 'Opening hours', services: 'Services', specialties: 'Specialties', languages: 'Languages', clinic: 'Clinic', acceptingNew: 'Accepting new patients', yourDetails: 'Your details', yourVisit: 'Your visit', fName: 'Full name', fEmail: 'Email', fPhone: 'Phone number', fContactMethod: 'How should we contact you?', contactPhone: 'Phone call', contactEmail: 'Email', fClinic: 'Clinic', anyClinic: 'Any clinic', fProvider: 'Clinician', anyProvider: 'No preference', fVisitType: 'Visit type', visitNew: 'New patient', visitReturning: 'Returning patient', fPreferredDate: 'Preferred date', fPreferredTime: 'Preferred time of day', timeAny: 'Any time', timeMorning: 'Morning', timeAfternoon: 'Afternoon', fReason: 'Reason for the visit (optional)', reasonHint: 'Share only what you are comfortable sharing.', optional: '(optional)', noticeTitle: 'Before you send', submitRequest: 'Send request', requestNote: 'We will contact you to confirm a time. Sending this form does not book an appointment.', privacy: 'Privacy notice' },
-  fr: { skip: 'Aller au contenu', menu: 'Menu', mainNav: 'Principale', langNav: 'Langue', footerNav: 'Pied de page', breadcrumb: "Fil d'Ariane", home: 'Accueil', book: 'Réserver', arrival: 'Arrivée', departure: 'Départ', adults: 'Adultes', children: 'Enfants', rooms: 'Chambres', roomType: 'Chambre ou suite', anyRoom: 'Toutes les chambres et suites', promo: 'Code promotionnel (facultatif)', search: 'Voir les disponibilités', guests: 'Voyageurs', stay: 'Votre séjour', errDates: "La date de départ doit être postérieure à la date d'arrivée.", errRequired: "Veuillez choisir une date d'arrivée et une date de départ.", bookingNote: 'Vous serez redirigé vers notre partenaire de réservation sécurisé pour choisir un tarif et confirmer. Aucun paiement n’est demandé sur cette page.', from: 'À partir de', perNight: 'par nuit', directions: "Obtenir l'itinéraire", openMap: 'Ouvrir la carte', notFound: 'Page introuvable', notFoundText: "La page que vous cherchez a été déplacée ou n'existe plus.", backHome: "Retour à l'accueil", address: 'Adresse', contact: 'Contact', follow: 'Nous suivre', rights: 'Tous droits réservés.', phone: 'Téléphone', email: 'Courriel', dateHint: 'Format : année-mois-jour', sleeps: 'Capacité', size: 'Surface',
-    request: 'Demander un rendez-vous', finderFilter: 'Filtrer les centres', byService: 'Service', byCity: 'Ville', allServices: 'Tous les services', allCities: 'Toutes les villes', finderCount: '{n} centre(s) affiché(s) sur {total}', finderNone: 'Aucun centre ne correspond à ces filtres. Choisissez « Tous » pour tout afficher.', hours: "Heures d'ouverture", services: 'Services', specialties: 'Spécialités', languages: 'Langues', clinic: 'Centre', acceptingNew: 'Accepte de nouveaux patients', yourDetails: 'Vos coordonnées', yourVisit: 'Votre consultation', fName: 'Nom complet', fEmail: 'Courriel', fPhone: 'Numéro de téléphone', fContactMethod: 'Comment souhaitez-vous être contacté ?', contactPhone: 'Appel téléphonique', contactEmail: 'Courriel', fClinic: 'Centre', anyClinic: "N'importe quel centre", fProvider: 'Praticien', anyProvider: 'Sans préférence', fVisitType: 'Type de consultation', visitNew: 'Nouveau patient', visitReturning: 'Patient déjà suivi', fPreferredDate: 'Date souhaitée', fPreferredTime: 'Moment de la journée', timeAny: "N'importe quand", timeMorning: 'Matin', timeAfternoon: 'Après-midi', fReason: 'Motif de la consultation (facultatif)', reasonHint: 'Ne partagez que ce que vous souhaitez partager.', optional: '(facultatif)', noticeTitle: 'Avant d’envoyer', submitRequest: 'Envoyer la demande', requestNote: 'Nous vous contacterons pour confirmer un horaire. Ce formulaire ne réserve pas de rendez-vous.', privacy: 'Politique de confidentialité' },
-  es: { skip: 'Saltar al contenido', menu: 'Menú', mainNav: 'Principal', langNav: 'Idioma', footerNav: 'Pie de página', breadcrumb: 'Ruta de navegación', home: 'Inicio', book: 'Reservar', arrival: 'Llegada', departure: 'Salida', adults: 'Adultos', children: 'Niños', rooms: 'Habitaciones', roomType: 'Habitación o suite', anyRoom: 'Cualquier habitación o suite', promo: 'Código promocional (opcional)', search: 'Ver disponibilidad', guests: 'Huéspedes', stay: 'Su estancia', errDates: 'La fecha de salida debe ser posterior a la de llegada.', errRequired: 'Elija una fecha de llegada y una de salida.', bookingNote: 'Continuará en la página segura de nuestro socio de reservas para elegir una tarifa y confirmar. En esta página no se cobra nada.', from: 'Desde', perNight: 'por noche', directions: 'Cómo llegar', openMap: 'Abrir el mapa', notFound: 'Página no encontrada', notFoundText: 'La página que busca se ha movido o ya no existe.', backHome: 'Volver a la página de inicio', address: 'Dirección', contact: 'Contacto', follow: 'Síganos', rights: 'Todos los derechos reservados.', phone: 'Teléfono', email: 'Correo electrónico', dateHint: 'Formato: año-mes-día', sleeps: 'Capacidad', size: 'Superficie',
-    request: 'Pedir una cita', finderFilter: 'Filtrar clínicas', byService: 'Servicio', byCity: 'Ciudad', allServices: 'Todos los servicios', allCities: 'Todas las ciudades', finderCount: 'Se muestran {n} de {total} clínicas', finderNone: 'Ninguna clínica coincide con estos filtros. Elija «Todos» para verlas todas.', hours: 'Horario', services: 'Servicios', specialties: 'Especialidades', languages: 'Idiomas', clinic: 'Clínica', acceptingNew: 'Acepta pacientes nuevos', yourDetails: 'Sus datos', yourVisit: 'Su consulta', fName: 'Nombre completo', fEmail: 'Correo electrónico', fPhone: 'Número de teléfono', fContactMethod: '¿Cómo prefiere que le contactemos?', contactPhone: 'Llamada telefónica', contactEmail: 'Correo electrónico', fClinic: 'Clínica', anyClinic: 'Cualquier clínica', fProvider: 'Profesional', anyProvider: 'Sin preferencia', fVisitType: 'Tipo de consulta', visitNew: 'Paciente nuevo', visitReturning: 'Paciente actual', fPreferredDate: 'Fecha preferida', fPreferredTime: 'Momento del día', timeAny: 'Cualquier hora', timeMorning: 'Mañana', timeAfternoon: 'Tarde', fReason: 'Motivo de la consulta (opcional)', reasonHint: 'Comparta solo lo que desee compartir.', optional: '(opcional)', noticeTitle: 'Antes de enviar', submitRequest: 'Enviar solicitud', requestNote: 'Le contactaremos para confirmar la hora. Enviar este formulario no reserva una cita.', privacy: 'Aviso de privacidad' },
+  en: { skip: 'Skip to content', menu: 'Menu', mainNav: 'Main', langNav: 'Language', footerNav: 'Footer', breadcrumb: 'Breadcrumb', home: 'Home', book: 'Book a stay', arrival: 'Arrival', departure: 'Departure', adults: 'Adults', children: 'Children', rooms: 'Rooms', roomType: 'Room or suite', anyRoom: 'Any room or suite', promo: 'Promo code (optional)', search: 'Check availability', guests: 'Guests', stay: 'Your stay', errDates: 'Your departure date must be after your arrival date.', errRequired: 'Please choose an arrival and a departure date.', bookingNote: 'You will continue to our secure reservations partner to choose a rate and confirm. No payment is taken on this page.', from: 'From', perNight: 'per night', directions: 'Get directions', openMap: 'Open the map', notFound: 'Page not found', notFoundText: 'The page you were looking for has moved or no longer exists.', backHome: 'Return to the home page', address: 'Address', contact: 'Contact', follow: 'Follow us', rights: 'All rights reserved.', phone: 'Telephone', email: 'Email', dateHint: 'Format: {format}', sleeps: 'Sleeps', size: 'Size',
+    request: 'Request an appointment', finderFilter: 'Filter clinics', byService: 'Service', byCity: 'City', allServices: 'All services', allCities: 'All cities', finderCount: '{n} of {total} clinics shown', finderNone: 'No clinic matches these filters. Choose “All” to see every clinic.', hours: 'Opening hours', services: 'Services', specialties: 'Specialties', languages: 'Languages', clinic: 'Clinic', acceptingNew: 'Accepting new patients', yourDetails: 'Your details', yourVisit: 'Your visit', fName: 'Full name', fEmail: 'Email', fPhone: 'Phone number', fContactMethod: 'How should we contact you?', contactPhone: 'Phone call', contactEmail: 'Email', fClinic: 'Clinic', anyClinic: 'Any clinic', fProvider: 'Clinician', anyProvider: 'No preference', fVisitType: 'Visit type', visitNew: 'New patient', visitReturning: 'Returning patient', fPreferredDate: 'Preferred date', fPreferredTime: 'Preferred time of day', timeAny: 'Any time', timeMorning: 'Morning', timeAfternoon: 'Afternoon', fReason: 'Reason for the visit (optional)', reasonHint: 'Share only what you are comfortable sharing.', optional: '(optional)', noticeTitle: 'Before you send', submitRequest: 'Send request', requestNote: 'We will contact you to confirm a time. Sending this form does not book an appointment.', privacy: 'Privacy notice',
+    property: 'Hotel', chooseProperty: 'Choose a hotel', errProperty: 'Please choose a hotel.', zipLabel: 'ZIP or postal code', zipSort: 'Sort by distance', zipSorted: 'Sorted by distance from {zip}. Distances are approximate.', zipUnknown: 'We do not know the code {zip}. The clinics are shown in the usual order.', distanceAway: 'About {d} away' },
+  fr: { skip: 'Aller au contenu', menu: 'Menu', mainNav: 'Principale', langNav: 'Langue', footerNav: 'Pied de page', breadcrumb: "Fil d'Ariane", home: 'Accueil', book: 'Réserver', arrival: 'Arrivée', departure: 'Départ', adults: 'Adultes', children: 'Enfants', rooms: 'Chambres', roomType: 'Chambre ou suite', anyRoom: 'Toutes les chambres et suites', promo: 'Code promotionnel (facultatif)', search: 'Voir les disponibilités', guests: 'Voyageurs', stay: 'Votre séjour', errDates: "La date de départ doit être postérieure à la date d'arrivée.", errRequired: "Veuillez choisir une date d'arrivée et une date de départ.", bookingNote: 'Vous serez redirigé vers notre partenaire de réservation sécurisé pour choisir un tarif et confirmer. Aucun paiement n’est demandé sur cette page.', from: 'À partir de', perNight: 'par nuit', directions: "Obtenir l'itinéraire", openMap: 'Ouvrir la carte', notFound: 'Page introuvable', notFoundText: "La page que vous cherchez a été déplacée ou n'existe plus.", backHome: "Retour à l'accueil", address: 'Adresse', contact: 'Contact', follow: 'Nous suivre', rights: 'Tous droits réservés.', phone: 'Téléphone', email: 'Courriel', dateHint: 'Format : {format}', sleeps: 'Capacité', size: 'Surface',
+    request: 'Demander un rendez-vous', finderFilter: 'Filtrer les centres', byService: 'Service', byCity: 'Ville', allServices: 'Tous les services', allCities: 'Toutes les villes', finderCount: '{n} centre(s) affiché(s) sur {total}', finderNone: 'Aucun centre ne correspond à ces filtres. Choisissez « Tous » pour tout afficher.', hours: "Heures d'ouverture", services: 'Services', specialties: 'Spécialités', languages: 'Langues', clinic: 'Centre', acceptingNew: 'Accepte de nouveaux patients', yourDetails: 'Vos coordonnées', yourVisit: 'Votre consultation', fName: 'Nom complet', fEmail: 'Courriel', fPhone: 'Numéro de téléphone', fContactMethod: 'Comment souhaitez-vous être contacté ?', contactPhone: 'Appel téléphonique', contactEmail: 'Courriel', fClinic: 'Centre', anyClinic: "N'importe quel centre", fProvider: 'Praticien', anyProvider: 'Sans préférence', fVisitType: 'Type de consultation', visitNew: 'Nouveau patient', visitReturning: 'Patient déjà suivi', fPreferredDate: 'Date souhaitée', fPreferredTime: 'Moment de la journée', timeAny: "N'importe quand", timeMorning: 'Matin', timeAfternoon: 'Après-midi', fReason: 'Motif de la consultation (facultatif)', reasonHint: 'Ne partagez que ce que vous souhaitez partager.', optional: '(facultatif)', noticeTitle: 'Avant d’envoyer', submitRequest: 'Envoyer la demande', requestNote: 'Nous vous contacterons pour confirmer un horaire. Ce formulaire ne réserve pas de rendez-vous.', privacy: 'Politique de confidentialité',
+    property: 'Hôtel', chooseProperty: 'Choisissez un hôtel', errProperty: 'Veuillez choisir un hôtel.', zipLabel: 'Code postal', zipSort: 'Trier par distance', zipSorted: 'Triés par distance depuis {zip}. Les distances sont approximatives.', zipUnknown: 'Nous ne connaissons pas le code {zip}. Les centres sont affichés dans l’ordre habituel.', distanceAway: 'À environ {d}' },
+  es: { skip: 'Saltar al contenido', menu: 'Menú', mainNav: 'Principal', langNav: 'Idioma', footerNav: 'Pie de página', breadcrumb: 'Ruta de navegación', home: 'Inicio', book: 'Reservar', arrival: 'Llegada', departure: 'Salida', adults: 'Adultos', children: 'Niños', rooms: 'Habitaciones', roomType: 'Habitación o suite', anyRoom: 'Cualquier habitación o suite', promo: 'Código promocional (opcional)', search: 'Ver disponibilidad', guests: 'Huéspedes', stay: 'Su estancia', errDates: 'La fecha de salida debe ser posterior a la de llegada.', errRequired: 'Elija una fecha de llegada y una de salida.', bookingNote: 'Continuará en la página segura de nuestro socio de reservas para elegir una tarifa y confirmar. En esta página no se cobra nada.', from: 'Desde', perNight: 'por noche', directions: 'Cómo llegar', openMap: 'Abrir el mapa', notFound: 'Página no encontrada', notFoundText: 'La página que busca se ha movido o ya no existe.', backHome: 'Volver a la página de inicio', address: 'Dirección', contact: 'Contacto', follow: 'Síganos', rights: 'Todos los derechos reservados.', phone: 'Teléfono', email: 'Correo electrónico', dateHint: 'Formato: {format}', sleeps: 'Capacidad', size: 'Superficie',
+    request: 'Pedir una cita', finderFilter: 'Filtrar clínicas', byService: 'Servicio', byCity: 'Ciudad', allServices: 'Todos los servicios', allCities: 'Todas las ciudades', finderCount: 'Se muestran {n} de {total} clínicas', finderNone: 'Ninguna clínica coincide con estos filtros. Elija «Todos» para verlas todas.', hours: 'Horario', services: 'Servicios', specialties: 'Especialidades', languages: 'Idiomas', clinic: 'Clínica', acceptingNew: 'Acepta pacientes nuevos', yourDetails: 'Sus datos', yourVisit: 'Su consulta', fName: 'Nombre completo', fEmail: 'Correo electrónico', fPhone: 'Número de teléfono', fContactMethod: '¿Cómo prefiere que le contactemos?', contactPhone: 'Llamada telefónica', contactEmail: 'Correo electrónico', fClinic: 'Clínica', anyClinic: 'Cualquier clínica', fProvider: 'Profesional', anyProvider: 'Sin preferencia', fVisitType: 'Tipo de consulta', visitNew: 'Paciente nuevo', visitReturning: 'Paciente actual', fPreferredDate: 'Fecha preferida', fPreferredTime: 'Momento del día', timeAny: 'Cualquier hora', timeMorning: 'Mañana', timeAfternoon: 'Tarde', fReason: 'Motivo de la consulta (opcional)', reasonHint: 'Comparta solo lo que desee compartir.', optional: '(opcional)', noticeTitle: 'Antes de enviar', submitRequest: 'Enviar solicitud', requestNote: 'Le contactaremos para confirmar la hora. Enviar este formulario no reserva una cita.', privacy: 'Aviso de privacidad',
+    property: 'Hotel', chooseProperty: 'Elija un hotel', errProperty: 'Elija un hotel.', zipLabel: 'Código postal', zipSort: 'Ordenar por distancia', zipSorted: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas.', zipUnknown: 'No conocemos el código {zip}. Las clínicas se muestran en el orden habitual.', distanceAway: 'A unos {d}' },
 };
 /** The interface-string keys a locale is missing (built-in table + spec.ui), so the build can refuse English fallbacks. */
 export function missingUiStrings(code, specUi = {}) {
@@ -145,12 +207,23 @@ export function missingUiStrings(code, specUi = {}) {
 export const UI_LOCALES = Object.keys(UI);
 /** Built-in English interface strings (tests use them to prove a non-English page carries none). */
 export const UI_STRINGS = UI;
+// Date hints follow the locale's own day/month/year order and words for them, the way a date picker in that locale
+// shows it: es "dd/mm/aaaa", fr "jj/mm/aaaa", en-US "mm/dd/yyyy", en-GB "dd/mm/yyyy". The region comes from the
+// locale code (en-US), else locale.dateLocale, else its og locale (en_GB by default for "en").
+const DATE_LETTERS = { en: ['dd', 'mm', 'yyyy'], fr: ['jj', 'mm', 'aaaa'], es: ['dd', 'mm', 'aaaa'], it: ['gg', 'mm', 'aaaa'], pt: ['dd', 'mm', 'aaaa'], de: ['TT', 'MM', 'JJJJ'], nl: ['dd', 'mm', 'jjjj'] };
+export const dateTagOf = l => l.dateLocale || (l.code.includes('-') ? l.code : String(l.og || l.code).replace('_', '-'));
+export function dateFormatHint(tag, letters) {
+  const [D, M, Y] = Array.isArray(letters) && letters.length === 3 ? letters : DATE_LETTERS[String(tag).split('-')[0].toLowerCase()] || DATE_LETTERS.en;
+  let parts;
+  try { parts = new Intl.DateTimeFormat(tag, { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'UTC' }).formatToParts(new Date(Date.UTC(2026, 10, 23))); } catch { return `${Y}-${M}-${D}`; }
+  return parts.map(p => (p.type === 'day' ? D : p.type === 'month' ? M : p.type === 'year' ? Y : p.value.replace(/[‎‏]/g, ''))).join('');
+}
 const LOCALE_INFO = { en: ['English', 'en_GB'], fr: ['Français', 'fr_FR'], de: ['Deutsch', 'de_DE'], es: ['Español', 'es_ES'], it: ['Italiano', 'it_IT'], pt: ['Português', 'pt_PT'], nl: ['Nederlands', 'nl_NL'], ja: ['日本語', 'ja_JP'], zh: ['中文', 'zh_CN'], ar: ['العربية', 'ar_AR'], he: ['עברית', 'he_IL'] };
 const RTL = new Set(['ar', 'he', 'fa', 'ur']);
 
 // ── spec normalisation ──────────────────────────────────────────────────────────────────────────────────────────────
-export const SECTION_TYPES = ['hero', 'intro', 'cards', 'gallery', 'amenities', 'testimonials', 'location', 'faq', 'booking', 'cta', 'clinicFinder', 'providers', 'requestForm'];
-const DEFAULT_SECTION_ID = { booking: 'booking', hero: 'top', clinicFinder: 'clinics', providers: 'providers', requestForm: 'request' };
+export const SECTION_TYPES = ['hero', 'intro', 'cards', 'gallery', 'amenities', 'testimonials', 'location', 'faq', 'booking', 'cta', 'clinicFinder', 'providers', 'requestForm', 'properties'];
+export const DEFAULT_SECTION_ID = { booking: 'booking', hero: 'top', clinicFinder: 'clinics', providers: 'providers', requestForm: 'request', properties: 'hotels' };
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 // schema.org MedicalSpecialty enumeration members (for JSON-LD medicalSpecialty; free-text specialties are shown, not emitted)
 export const MEDICAL_SPECIALTIES = ['Anesthesia', 'Cardiovascular', 'CommunityHealth', 'Dentistry', 'Dermatology', 'DietNutrition', 'Emergency', 'Endocrine', 'Gastroenterologic', 'Genetic', 'Geriatric', 'Gynecologic', 'Hematologic', 'Infectious', 'LaboratoryScience', 'Midwifery', 'Musculoskeletal', 'Neurologic', 'Nursing', 'Obstetric', 'Oncologic', 'Optometric', 'Otolaryngologic', 'Pathology', 'Pediatric', 'PharmacySpecialty', 'Physiotherapy', 'PlasticSurgery', 'Podiatric', 'PrimaryCare', 'Psychiatric', 'PublicHealth', 'Pulmonary', 'Radiography', 'Renal', 'RespiratoryTherapy', 'Rheumatologic', 'SpeakingTherapy', 'Surgical', 'Toxicologic', 'Urologic'];
@@ -226,6 +299,21 @@ function normaliseSpec(raw) {
             if (!/^\d{2}:\d{2}$/.test(h.opens || '') || !/^\d{2}:\d{2}$/.test(h.closes || '')) problems.push(`${where} clinic ${c.id}: hours opens/closes must be HH:MM`);
           }
           for (const m of c.schemaSpecialties || []) if (!MEDICAL_SPECIALTIES.includes(m)) problems.push(`${where} clinic ${c.id}: schemaSpecialties "${m}" is not a schema.org MedicalSpecialty`);
+          if (c.geo && !(Number.isFinite(Number(c.geo.lat)) && Number.isFinite(Number(c.geo.lng)))) problems.push(`${where} clinic ${c.id}: geo needs numeric lat and lng`);
+        });
+        if (s.nearby) {
+          if (isObj(s.nearby) && s.nearby.table && !ZIP_TABLES[s.nearby.table]) problems.push(`${where}: nearby.table ${JSON.stringify(s.nearby.table)} is not a bundled postal-code table (have: ${Object.keys(ZIP_TABLES).join(', ')})`);
+          const tbl = pickZipTable(s.nearby, (s.items || []).map(c => c.address?.postalCode));
+          if (!tbl) problems.push(`${where}: nearby needs a bundled postal-code table that knows the clinics' codes (have: ${Object.keys(ZIP_TABLES).join(', ')})`);
+          else for (const c of s.items || []) if (!c.geo && !tbl.zips[postalKey(c.address?.postalCode)]) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
+        }
+      }
+      if (s.type === 'properties') {
+        if (!Array.isArray(s.items) || !s.items.length) problems.push(`${where}: items must list at least one property`);
+        (s.items || []).forEach((h, k) => {
+          if (!h.name) problems.push(`${where} property ${k}: name is required`);
+          h.id = slugify(h.id || (typeof h.name === 'string' ? h.name : cellText(Object.values(h.name || {})[0])) || `property-${k}`);
+          if (h.bookingCode != null && !/^[A-Za-z0-9_.-]{1,40}$/.test(String(h.bookingCode))) problems.push(`${where} property ${h.id}: bookingCode must be letters, digits, . _ - (it is sent to the booking engine)`);
         });
       }
       if (s.type === 'providers') {
@@ -270,7 +358,7 @@ function normaliseSpec(raw) {
   spec.palette = spec.palette || {};
   spec.booking = { method: 'get', params: {}, hidden: {}, maxAdults: 6, maxChildren: 4, maxRooms: 4, ...(spec.booking || {}) };
   for (const [k, d] of [['maxAdults', 6], ['maxChildren', 4], ['maxRooms', 4]]) spec.booking[k] = Math.max(1, Math.min(20, Math.floor(Number(spec.booking[k])) || d));
-  spec.booking.params = { arrival: 'arrival', departure: 'departure', adults: 'adults', children: 'children', rooms: 'rooms', roomType: 'room', promo: 'promo', lang: 'lang', ...spec.booking.params };
+  spec.booking.params = { arrival: 'arrival', departure: 'departure', adults: 'adults', children: 'children', rooms: 'rooms', roomType: 'room', promo: 'promo', lang: 'lang', property: 'hotel', ...spec.booking.params };
   if ((spec.pages || []).some(p => (p.sections || []).some(s => s.type === 'booking'))) {
     const hp = httpsProblem(spec.booking.engineUrl, 'booking.engineUrl (needed when a page has a booking section)');
     if (hp) problems.push(hp);
@@ -281,6 +369,13 @@ function normaliseSpec(raw) {
   if (new Set(clinics.map(c => c.id)).size !== clinics.length) problems.push('clinic ids repeat across clinicFinder sections');
   for (const p of spec.pages || []) for (const s of p.sections || []) if (s.type === 'providers') for (const v of s.items || []) {
     for (const c of [].concat(v.clinic || [], v.clinics || [])) if (!clinicIds.has(c)) problems.push(`provider ${v.id}: clinic ${JSON.stringify(c)} is not a clinic id in any clinicFinder section (${[...clinicIds].join(', ') || 'none'})`);
+  }
+  // a hotel group: property ids are unique, and a room that names a property names one that exists
+  const props = (spec.pages || []).flatMap(p => (p.sections || []).filter(s => s.type === 'properties').flatMap(s => s.items || []));
+  const propIds = new Set(props.map(h => h.id));
+  if (propIds.size !== props.length) problems.push('property ids repeat across properties sections');
+  for (const p of spec.pages || []) for (const s of p.sections || []) if (s.type === 'cards') for (const it of s.items || []) {
+    if (it.property != null && !propIds.has(it.property)) problems.push(`page ${p.id} section ${s.id}: item names property ${JSON.stringify(it.property)}, which is not in any properties section (${[...propIds].join(', ') || 'none'})`);
   }
   for (const l of locales) {
     const miss = missingUiStrings(l.code, spec.ui);
@@ -294,7 +389,8 @@ function makeT(spec) {
   return (v, lang) => {
     if (v == null) return '';
     if (typeof v === 'string' || typeof v === 'number') return String(v);
-    if (isObj(v)) return v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? '';
+    // buildSite has already refused a missing locale (localeProblems), so the fallback here only serves direct callers
+    if (isObj(v)) return cellText(v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? '');
     return String(v);
   };
 }
@@ -312,8 +408,7 @@ function collectImages(spec) {
   for (const p of spec.pages) for (const [j, s] of (p.sections || []).entries()) {
     const w = `page ${p.id} section ${j} (${s.type})`;
     visit(s.image, w);
-    for (const [k, it] of (s.items || []).entries()) visit(it?.image, `${w} item ${k}`);
-  }
+    for (const [k, it] of (s.items || []).entries()) visit(it?.image, `${w} item ${k}`);  }
   return refs;
 }
 
@@ -323,7 +418,12 @@ function altProblems(spec, refs, t) {
     if (typeof img === 'string') { out.push(`${where}: image ${img} has no alt text (give { src, alt } or { src, decorative: true })`); continue; }
     if (!img.src) { out.push(`${where}: image has no src`); continue; }
     if (img.decorative === true) continue;
-    for (const l of spec.locales) if (!t(img.alt, l.code).trim()) out.push(`${where}: image ${img.src} has no alt text for "${l.code}"`);
+    // strict per locale: { en } alone on an en/fr/es site is missing fr and es, never "English everywhere"
+    for (const l of spec.locales) {
+      const v = isObj(img.alt) ? cellText(img.alt[l.code]) : t(img.alt, l.code);
+      if (!v.trim()) out.push(`${where}: image ${img.src} has no alt text for "${l.code}"`);
+    }
+    if (spec.locales.length > 1 && typeof img.alt === 'string' && img.alt.trim()) out.push(`${where}: image ${img.src} has one alt text for ${spec.locales.length} languages; give it per locale`);
   }
   return out;
 }
@@ -388,7 +488,35 @@ const ICONS = {
 const icon = name => `<svg class="ico" viewBox="0 0 24 24" width="28" height="28" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.star}</svg>`;
 
 // ── theme (CSS) ─────────────────────────────────────────────────────────────────────────────────────────────────────
-function themeCss(p, scrim, fonts = {}) {
+// ── header: one row, or a disclosure menu below a measured width ────────────────────────────────────────────────────
+// The header is estimated at build time from its real labels (brand, nav, language codes, call to action) at the theme's
+// font sizes and letter spacing; below the viewport width where that row fits, the nav collapses behind a Menu button
+// (aria-expanded / aria-controls, Escape closes). site.js re-measures in the browser and collapses early if the row
+// would still overflow (wider fonts, zoom). Without JS the collapsed nav is a scrollable row, never hidden.
+const HEADER_CH = { brand: 23.2, sub: 9.4, nav: 10.5, btn: 11.3 };   // px per upper-case character, incl. letter spacing
+export function headerWidth({ brand = '', subline = '', nav = [], langs = [], cta = '' }) {
+  const len = s => [...String(s)].length;
+  const brandW = Math.max(len(brand) * HEADER_CH.brand, len(subline) * HEADER_CH.sub);
+  const navW = nav.reduce((s, x) => s + len(x) * HEADER_CH.nav, 0) + Math.max(0, nav.length - 1) * 28.8;
+  const langW = langs.length > 1 ? langs.reduce((s, x) => s + Math.max(24, len(x) * HEADER_CH.nav), 0) + (langs.length - 1) * 14.4 : 0;
+  const ctaW = cta ? len(cta) * HEADER_CH.btn + 40.4 : 0;
+  const parts = [navW, langW, ctaW].filter(Boolean);
+  return Math.ceil(brandW + 24 + parts.reduce((a, b) => a + b, 0) + Math.max(0, parts.length - 1) * 34.6);
+}
+/** The viewport width (px) below which the nav collapses, or null when the row never fits the 76rem content column. */
+export function collapseWidth(rowPx) {
+  const need = rowPx * 1.06 + 8;                       // 6% margin for font differences between systems
+  if (need > 1216) return null;                        // wider than .wrap's max (76rem): always a menu
+  return Math.ceil(need + 128 <= 1280 ? need / 0.9 : need + 128);   // .wrap gutter is 5vw up to 64px each side
+}
+function collapseCss(at) {
+  const rules = P => `${P} .bar{flex-wrap:wrap}${P} .nav-toggle{display:inline-flex}${P} .nav-panel{display:none;width:100%;flex-direction:column;align-items:flex-start;padding:1rem 0 1.5rem;gap:1rem}${P} .nav-panel.open{display:flex}${P} .nav-panel ul{flex-direction:column;gap:0}${P} .nav-panel a{padding:.8rem 0;font-size:.85rem}${P} .langs ul{flex-direction:row;gap:1.25rem}`;
+  const noJs = 'html:not(.js) .bar{flex-wrap:wrap}html:not(.js) .nav-panel{width:100%;justify-content:space-between;flex-wrap:wrap}html:not(.js) .nav-panel>nav:first-child{width:100%;overflow-x:auto}';
+  const media = at ? `@media (max-width:${at - 0.02}px)` : '@media all';
+  return `${media}{${rules('.js')}\n${noJs}}\n${rules('.js .site-header.nav-compact')}`;
+}
+
+function themeCss(p, scrim, fonts = {}, collapseAt = 1024) {
   // checked in normaliseSpec; re-checked here so a direct caller cannot write raw CSS either
   const display = fontStack(fonts?.display) || '"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua","URW Palladio L",Georgia,serif';
   const body = fontStack(fonts?.body) || '"Avenir Next","Segoe UI","Helvetica Neue",Helvetica,Arial,system-ui,sans-serif';
@@ -412,17 +540,16 @@ p{margin:0 0 1.1em;max-width:62ch}p:last-child{margin-bottom:0}
 .link{color:var(--accent);font:600 .8rem/1.4 var(--body);letter-spacing:.16em;text-transform:uppercase;text-decoration:none;border-bottom:1px solid currentColor;padding-bottom:.2rem;display:inline-block;margin-top:.4rem}.link:hover{border-bottom-width:2px}
 /* header */
 .site-header{position:sticky;top:0;z-index:50;background:color-mix(in srgb,var(--bg) 94%,transparent);backdrop-filter:saturate(1.2) blur(10px);border-bottom:1px solid color-mix(in srgb,var(--line) 35%,transparent)}
-.bar{display:flex;align-items:center;justify-content:space-between;gap:1.5rem;min-height:4.75rem;flex-wrap:wrap;padding-block:.5rem}
-.brand{display:flex;flex-direction:column;text-decoration:none;line-height:1}.brand b{font:400 1.45rem/1 var(--display);letter-spacing:.32em;text-transform:uppercase}.brand span{font:600 .62rem/1 var(--body);letter-spacing:.3em;text-transform:uppercase;color:var(--muted);margin-top:.45rem}
-.nav-panel{display:flex;align-items:center;gap:clamp(1rem,2.4vw,2.25rem);flex-wrap:wrap}
-.nav-panel ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:.25rem clamp(.9rem,2vw,1.9rem)}
-.nav-panel a{font:500 .78rem/1 var(--body);letter-spacing:.16em;text-transform:uppercase;text-decoration:none;padding:.9rem 0;display:inline-block}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:1.5rem;min-height:4.75rem;flex-wrap:nowrap;padding-block:.5rem}
+.brand{display:flex;flex-direction:column;text-decoration:none;line-height:1;flex:none}.brand b{font:400 1.45rem/1 var(--display);letter-spacing:.32em;text-transform:uppercase;white-space:nowrap}.brand span{font:600 .62rem/1 var(--body);letter-spacing:.3em;text-transform:uppercase;color:var(--muted);margin-top:.45rem;white-space:nowrap}
+.nav-panel{display:flex;align-items:center;gap:clamp(1rem,2.4vw,2.25rem);flex-wrap:nowrap}
+.nav-panel ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:nowrap;gap:.25rem clamp(.9rem,2vw,1.9rem)}
+.nav-panel a{font:500 .78rem/1 var(--body);letter-spacing:.16em;text-transform:uppercase;text-decoration:none;padding:.9rem 0;display:inline-block;white-space:nowrap}
 .nav-panel a[aria-current="page"]{box-shadow:inset 0 -1px 0 currentColor}.nav-panel a:hover{color:var(--accent)}
-.langs ul{gap:.9rem}.langs a{color:var(--muted)}.langs a[aria-current="true"]{color:var(--text);box-shadow:inset 0 -1px 0 currentColor}
-.nav-panel .btn{min-height:2.75rem;padding:.75rem 1.2rem;color:var(--on-accent)}.nav-panel .btn:hover{color:var(--accent)}
+.langs ul{gap:.9rem}.langs a{color:var(--muted);min-width:24px;text-align:center}.langs a[aria-current="true"]{color:var(--text);box-shadow:inset 0 -1px 0 currentColor}
+.nav-panel .btn{min-height:2.75rem;padding:.75rem 1.2rem;color:var(--on-accent);white-space:nowrap}.nav-panel .btn:hover{color:var(--accent)}
 .nav-toggle{display:none;background:none;border:1px solid var(--line);color:var(--text);font:600 .75rem/1 var(--body);letter-spacing:.2em;text-transform:uppercase;padding:.85rem 1rem;min-height:2.75rem;cursor:pointer}
-@media (max-width:63.99rem){.js .nav-toggle{display:inline-flex}.js .nav-panel{display:none;width:100%;flex-direction:column;align-items:flex-start;padding:1rem 0 1.5rem;gap:1rem}.js .nav-panel.open{display:flex}.js .nav-panel ul{flex-direction:column;gap:0}.js .nav-panel a{padding:.8rem 0;font-size:.85rem}.js .langs ul{flex-direction:row;gap:1.25rem}
-html:not(.js) .nav-panel{width:100%;justify-content:space-between}html:not(.js) .nav-panel>nav:first-child{width:100%;overflow-x:auto}}
+${collapseCss(collapseAt)}
 /* hero */
 .hero{position:relative;color:var(--on-dark);background:var(--dark);isolation:isolate;display:grid;align-items:end;min-height:min(88vh,56rem);overflow:hidden}
 .hero--page{min-height:min(62vh,38rem)}.hero--plain{min-height:auto;padding-top:clamp(4rem,10vw,8rem)}
@@ -474,10 +601,16 @@ html:not(.js) .nav-panel{width:100%;justify-content:space-between}html:not(.js) 
 .err{color:#a3261b;font-weight:600;min-height:1.5em;margin:0}
 .bform .note{font-size:.85rem;color:var(--muted);margin:0}
 .cta-band{text-align:center;display:grid;justify-items:center;gap:1.5rem}.cta-band p{margin-inline:auto}
-[hidden]{display:none!important}.link,.crumbs a{min-height:1.5rem}.crumbs a{display:inline-block}
+[hidden]{display:none!important}
+/* WCAG 2.5.8: every stand-alone link is at least 24x24 CSS px itself (no reliance on the spacing exception) */
+.link,.crumbs a,.facts dd a,.stats dd a,.site-footer a,.notice a,.langs a{display:inline-flex;align-items:center;min-height:max(24px,1.5rem);min-width:24px}
+.facts dd a,.stats dd a{padding-block:.15rem}.dist{display:block;font-size:.9rem;color:var(--muted);margin-top:.25rem}.dist:empty{display:none}
 /* clinic finder, providers, request form */
 .finder-controls{display:grid;gap:1.25rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));max-width:40rem;margin-bottom:1rem}
 .finder-status{min-height:1.7em;color:var(--muted);margin-bottom:2rem}
+/* the JS-only finder forms take their place from the first paint (the "js" class is set in <head>), so revealing them
+   does not shift the list (CLS); without JS they stay hidden and the plain list shows */
+.js [data-finder-controls][hidden],.js [data-finder-near][hidden]{display:grid!important}
 .clinics,.providers{list-style:none;margin:0;padding:0;display:grid;gap:clamp(2.5rem,4vw,3.5rem) clamp(1.5rem,3vw,2.5rem)}
 .clinics{grid-template-columns:repeat(auto-fill,minmax(min(100%,20rem),1fr))}
 .clinic{display:flex;flex-direction:column;gap:1rem;border-top:1px solid color-mix(in srgb,var(--line) 45%,transparent);padding-top:1.5rem}.clinic img{width:100%;aspect-ratio:4/3;object-fit:cover}
@@ -512,21 +645,30 @@ const SITE_JS = `(function(){var d=document;
 var btn=d.querySelector('[data-nav-toggle]'),panel=d.getElementById('site-nav');
 if(btn&&panel){var set=function(o){btn.setAttribute('aria-expanded',o?'true':'false');panel.classList.toggle('open',o)};set(false);
 btn.addEventListener('click',function(){set(btn.getAttribute('aria-expanded')!=='true')});
-d.addEventListener('keydown',function(e){if(e.key==='Escape'&&btn.getAttribute('aria-expanded')==='true'){set(false);btn.focus()}})}
+d.addEventListener('keydown',function(e){if(e.key==='Escape'&&btn.getAttribute('aria-expanded')==='true'){set(false);btn.focus()}});
+var hdr=d.querySelector('.site-header'),bar=hdr&&hdr.querySelector('.bar'),at=hdr&&Number(hdr.getAttribute('data-collapse-at'))||0;
+if(bar){var fit=function(){var was=hdr.classList.contains('nav-compact');hdr.classList.remove('nav-compact');var narrow=at?innerWidth<at:true;if(!narrow&&bar.scrollWidth>bar.clientWidth+1){hdr.classList.add('nav-compact')}else if(was&&!narrow){set(false)}};
+fit();var tm;addEventListener('resize',function(){clearTimeout(tm);tm=setTimeout(fit,80)})}}
 var iso=function(x){return x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')+'-'+String(x.getDate()).padStart(2,'0')};
-d.querySelectorAll('form[data-booking]').forEach(function(f){var a=f.querySelector('[data-arrival]'),b=f.querySelector('[data-departure]'),msg=f.querySelector('[data-error]');if(!a||!b)return;
+d.querySelectorAll('form[data-booking]').forEach(function(f){var a=f.querySelector('[data-arrival]'),b=f.querySelector('[data-departure]'),msg=f.querySelector('[data-error]'),pr=f.querySelector('[data-property]');if(!a||!b)return;f.noValidate=true;
 a.min=iso(new Date());var sync=function(){if(!a.value)return;var n=new Date(a.value+'T12:00:00');n.setDate(n.getDate()+1);b.min=iso(n);if(!b.value||b.value<=a.value)b.value=iso(n)};
 a.addEventListener('change',sync);
-f.addEventListener('submit',function(e){msg.textContent='';[a,b].forEach(function(x){x.removeAttribute('aria-invalid')});var bad=null,t='';
-if(!a.value){bad=a;t=f.getAttribute('data-err-required')}else if(!b.value){bad=b;t=f.getAttribute('data-err-required')}else if(b.value<=a.value){bad=b;t=f.getAttribute('data-err-dates')}
+f.addEventListener('submit',function(e){msg.textContent='';[a,b,pr].forEach(function(x){if(x)x.removeAttribute('aria-invalid')});var bad=null,t='';
+if(pr&&!pr.value){bad=pr;t=f.getAttribute('data-err-property')}else if(!a.value){bad=a;t=f.getAttribute('data-err-required')}else if(!b.value){bad=b;t=f.getAttribute('data-err-required')}else if(b.value<=a.value){bad=b;t=f.getAttribute('data-err-dates')}
 if(bad){e.preventDefault();bad.setAttribute('aria-invalid','true');msg.textContent=t;bad.focus()}})});
 d.querySelectorAll('form[data-request] input[data-min-today]').forEach(function(x){x.min=iso(new Date())});
-var q=new URLSearchParams(location.search);d.querySelectorAll('form[data-request] select[data-prefill]').forEach(function(s){var v=q.get(s.getAttribute('data-prefill'));if(v&&s.querySelector('option[value="'+v.replace(/[^a-z0-9-]/g,'')+'"]'))s.value=v.replace(/[^a-z0-9-]/g,'')});
+var q=new URLSearchParams(location.search);d.querySelectorAll('form select[data-prefill]').forEach(function(s){var v=q.get(s.getAttribute('data-prefill'));if(v&&s.querySelector('option[value="'+v.replace(/[^a-z0-9-]/g,'')+'"]'))s.value=v.replace(/[^a-z0-9-]/g,'')});
 d.querySelectorAll('[data-finder]').forEach(function(f){var c=f.querySelector('[data-finder-controls]'),st=f.querySelector('[data-finder-status]'),items=[].slice.call(f.querySelectorAll('[data-clinic]'));if(!c)return;c.hidden=false;
 var sv=c.querySelector('[data-filter-service]'),ct=c.querySelector('[data-filter-city]');
 var run=function(){var s=sv?sv.value:'',k=ct?ct.value:'',n=0;items.forEach(function(li){var ok=(!s||(' '+li.getAttribute('data-services')+' ').indexOf(' '+s+' ')>=0)&&(!k||li.getAttribute('data-city')===k);li.hidden=!ok;if(ok)n++});
 st.textContent=n?c.getAttribute('data-count').replace('{n}',n).replace('{total}',items.length):c.getAttribute('data-none')};
 c.addEventListener('change',run);c.addEventListener('submit',function(e){e.preventDefault();run()})});
+d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km';n.hidden=false;
+n.addEventListener('submit',function(e){e.preventDefault();var raw=(n.querySelector('input').value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,c=z[k],safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);
+if(!c){st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
+var R=u==='mi'?3958.8:6371,rad=Math.PI/180,fmt=new Intl.NumberFormat(d.documentElement.lang,{style:'unit',unit:u==='mi'?'mile':'kilometer',maximumFractionDigits:1});
+[].slice.call(list.querySelectorAll('[data-clinic]')).map(function(li){var la=parseFloat(li.getAttribute('data-lat')),lo=parseFloat(li.getAttribute('data-lng'));if(isNaN(la)||isNaN(lo))return[Infinity,li];var x=Math.sin((la-c[0])*rad/2),y=Math.sin((lo-c[1])*rad/2),h=x*x+Math.cos(la*rad)*Math.cos(c[0]*rad)*y*y;return[2*R*Math.asin(Math.sqrt(h)),li]}).sort(function(p,q){return p[0]-q[0]}).forEach(function(p){list.appendChild(p[1]);var o=p[1].querySelector('[data-dist]');if(o)o.textContent=isFinite(p[0])?n.getAttribute('data-away').replace('{d}',fmt.format(p[0])):''});
+st.textContent=n.getAttribute('data-sorted').replace('{zip}',safe)})});
 if('IntersectionObserver' in window&&!matchMedia('(prefers-reduced-motion: reduce)').matches){var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{rootMargin:'0px 0px -8% 0px'});
 d.querySelectorAll('[data-reveal]').forEach(function(el){if(el.getBoundingClientRect().top>innerHeight*1.05){el.classList.add('pre');io.observe(el)}})}
 })();
@@ -556,11 +698,34 @@ export function securityPolicy(spec) {
 const headersFile = h => `/*\n${Object.entries(h).map(([k, v]) => `  ${k}: ${v}`).join('\n')}\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n`;
 
 // ── page rendering ──────────────────────────────────────────────────────────────────────────────────────────────────
+const langCode = l => l.code.toUpperCase();
+/** The header row's estimated width in every locale, and the viewport width below which the nav collapses. */
+export function measureHeader(spec) {
+  const t = makeT(spec);
+  const navPages = spec.pages.filter(x => x.nav !== false);
+  const isB = s => s.type === 'booking' || s.type === 'requestForm';
+  const bs = spec.pages.flatMap(p => p.sections).find(isB);
+  const perLocale = {};
+  for (const l of spec.locales) {
+    const base = l.code.split('-')[0];
+    const ui = { ...UI.en, ...(UI[base] || {}), ...(spec.ui?.[base] || {}), ...(spec.ui?.[l.code] || {}) };
+    const up = s => String(s).toLocaleUpperCase(l.code);
+    perLocale[l.code] = headerWidth({ brand: up(t(spec.brand.name, l.code)), subline: spec.brand.subline ? up(t(spec.brand.subline, l.code)) : '', nav: navPages.map(x => up(t(x.navLabel || x.title, l.code))), langs: spec.locales.length > 1 ? spec.locales.map(langCode) : [], cta: bs ? up(bs.type === 'requestForm' ? ui.request : ui.book) : '' });
+  }
+  const rowPx = Math.max(...Object.values(perLocale));
+  const at = collapseWidth(rowPx);
+  return { rowPx, perLocale, collapseAt: at == null ? null : Math.max(1024, at) };
+}
+
 function render(spec, ctx) {
   const t = makeT(spec);
   const { images, palette, scrim } = ctx;
   const brand = spec.brand;
-  const L = code => ({ ...UI.en, ...(UI[code.split('-')[0]] || {}), ...((spec.ui || {})[code] || {}) });
+  const L = code => {
+    const ui = { ...UI.en, ...(UI[code.split('-')[0]] || {}), ...((spec.ui || {})[code.split('-')[0]] || {}), ...((spec.ui || {})[code] || {}) };
+    const l = spec.locales.find(x => x.code === code);
+    return { ...ui, dateHint: String(ui.dateHint).replace('{format}', dateFormatHint(dateTagOf(l || { code }), spec.ui?.[code]?.dateLetters)) };
+  };
   const pageSlug = (p, lang) => p.home ? '' : slugify(t(p.slug || p.id, lang)) || p.id;
   const pagePath = (p, lang) => `${lang}/${p.home ? '' : pageSlug(p, lang) + '/'}`;   // relative to the site root
   const abs = path => `${spec.baseUrl}/${path}`;
@@ -571,6 +736,8 @@ function render(spec, ctx) {
   const allClinics = spec.pages.flatMap(pg => pg.sections.filter(s => s.type === 'clinicFinder').flatMap(s => s.items));
   const clinicPage = spec.pages.find(pg => pg.sections.some(s => s.type === 'clinicFinder'));
   const allProviders = spec.pages.flatMap(pg => pg.sections.filter(s => s.type === 'providers').flatMap(s => s.items));
+  const allProperties = spec.pages.flatMap(pg => pg.sections.filter(s => s.type === 'properties').flatMap(s => s.items));
+  const propertyKey = h => String(h.bookingCode || h.id);
   const isHotel = !brand.schemaType || /hotel|resort|lodging|inn|motel|hostel|bedandbreakfast/i.test(brand.schemaType);
   const orgId = `${spec.baseUrl}/#${isHotel ? 'hotel' : 'org'}`;
   const postal = a => a && { '@type': 'PostalAddress', streetAddress: a.street, addressLocality: a.city, postalCode: a.postalCode, addressRegion: a.region, addressCountry: a.country };
@@ -583,7 +750,7 @@ function render(spec, ctx) {
     return run ? `${dayName(DAYS[idx[0]], lang)}–${dayName(DAYS[idx.at(-1)], lang)}` : idx.map(i => dayName(DAYS[i], lang)).join(', ');
   };
   const langName = (code, lang) => { try { const n = new Intl.DisplayNames([lang], { type: 'language' }).of(code); return n ? n[0].toLocaleUpperCase(lang) + n.slice(1) : code; } catch { return code; } };
-  const serviceKey = (sv) => slugify(typeof sv === 'string' ? sv : (sv?.[spec.defaultLocale] ?? Object.values(sv || {})[0] ?? ''));
+  const serviceKey = (sv) => slugify(typeof sv === 'string' ? sv : cellText(sv?.[spec.defaultLocale] ?? Object.values(sv || {})[0] ?? ''));
 
   // a page knows its depth; every link is relative so the folder works under any sub-path (e.g. /sites/<slug>/)
   const linker = fromPath => target => {
@@ -671,6 +838,19 @@ function render(spec, ctx) {
       ...(c.image ? { image: abs((images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.find(x => x.w >= 800) || images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.at(-1)).path) } : {}),
     });
     for (const s of p.sections.filter(x => x.type === 'clinicFinder')) for (const c of s.items) ld.push(clinicLd(c));
+    // a hotel group: the brand is the organisation, each property a Hotel that names it as parentOrganization
+    if (p.sections.some(x => x.type === 'properties') && !ld.includes(hotel)) ld.push(hotel);
+    for (const s of p.sections.filter(x => x.type === 'properties')) for (const h of s.items) {
+      const im = h.image && images.get(typeof h.image === 'string' ? h.image : h.image.src);
+      ld.push({
+        '@context': 'https://schema.org', '@type': h.schemaType || 'Hotel', '@id': `${spec.baseUrl}/#property-${h.id}`, name: t(h.name, lang),
+        url: `${canonical}#property-${h.id}`, parentOrganization: { '@id': orgId }, ...(h.text ? { description: paragraphs(t(h.text, lang)).join(' ') } : {}),
+        ...(h.address ? { address: postal({ ...h.address, city: t(h.address.city, lang) }) } : {}), ...(h.phone ? { telephone: h.phone } : {}),
+        ...(h.geo ? { geo: { '@type': 'GeoCoordinates', latitude: h.geo.lat, longitude: h.geo.lng } } : {}),
+        ...(h.stars ? { starRating: { '@type': 'Rating', ratingValue: String(h.stars) } } : {}),
+        ...(im ? { image: abs((im.variants.find(x => x.w >= 800) || im.variants.at(-1)).path) } : {}),
+      });
+    }
     for (const s of p.sections.filter(x => x.type === 'providers')) for (const v of s.items) {
       const c = allClinics.find(x => x.id === [].concat(v.clinic || v.clinics || [])[0]);
       const im = v.image && images.get(typeof v.image === 'string' ? v.image : v.image.src);
@@ -714,10 +894,11 @@ function render(spec, ctx) {
 
     // ---- header
     const navItems = navPages.map(x => `<li><a href="${esc(rel(pagePath(x, lang)))}"${x === p ? ' aria-current="page"' : ''}>${esc(t(x.navLabel || x.title, lang))}</a></li>`).join('');
-    const langItems = spec.locales.length > 1 ? `<nav class="langs" aria-label="${esc(ui.langNav)}"><ul>${spec.locales.map(l => `<li><a href="${esc(rel(pagePath(p, l.code)))}" hreflang="${l.code}" lang="${l.code}"${l.code === lang ? ' aria-current="true"' : ''}>${esc(l.name)}</a></li>`).join('')}</ul></nav>` : '';
+    // compact language switcher: the visible code starts the accessible name (2.5.3 label in name), the full name follows
+    const langItems = spec.locales.length > 1 ? `<nav class="langs" aria-label="${esc(ui.langNav)}"><ul>${spec.locales.map(l => `<li><a href="${esc(rel(pagePath(p, l.code)))}" hreflang="${l.code}" lang="${l.code}"${l.code === lang ? ' aria-current="true"' : ''}>${esc(langCode(l))}<span class="sr"> ${esc(l.name)}</span></a></li>`).join('')}</ul></nav>` : '';
     const bookHref = bookingPage ? rel(pagePath(bookingPage, lang)) + '#' + bookingSec.id : null;
     const header = `<a class="skip" href="#main">${esc(ui.skip)}</a>
-<header class="site-header"><div class="wrap bar"><a class="brand" href="${esc(rel(pagePath(spec.pages[0], lang)))}"><b>${esc(brandName)}</b>${brand.subline ? `<span>${esc(t(brand.subline, lang))}</span>` : ''}</a>
+<header class="site-header" data-collapse-at="${ctx.collapseAt || 0}"><div class="wrap bar"><a class="brand" href="${esc(rel(pagePath(spec.pages[0], lang)))}"><b>${esc(brandName)}</b>${brand.subline ? `<span>${esc(t(brand.subline, lang))}</span>` : ''}</a>
 <button class="nav-toggle" type="button" data-nav-toggle aria-controls="site-nav" aria-expanded="false">${esc(ui.menu)}</button>
 <div class="nav-panel" id="site-nav"><nav aria-label="${esc(ui.mainNav)}"><ul>${navItems}</ul></nav>${langItems}${bookHref && p !== bookingPage ? `<a class="btn" href="${esc(bookHref)}">${esc(bookingSec.type === 'requestForm' ? ui.request : ui.book)}</a>` : ''}</div></div></header>`;
 
@@ -751,10 +932,22 @@ function render(spec, ctx) {
         case 'cards': {
           const items = s.items.map(it => {
             const meta = [it.sizeM2 ? `${ui.size} ${it.sizeM2} m²` : '', it.sleeps ? `${ui.sleeps} ${it.sleeps}` : '', ...(it.meta || []).map(m => t(m, lang))].filter(Boolean);
-            const price = it.price ? `<p class="price"><small>${esc(ui.from)}</small> ${esc(new Intl.NumberFormat(lang, { style: 'currency', currency: it.price.currency || 'EUR', maximumFractionDigits: 0 }).format(it.price.from))} <small>${esc(ui.perNight)}</small></p>` : '';
+            const price = it.price ? `<p class="price"><small>${esc(ui.from)}</small> ${esc(new Intl.NumberFormat(lang, { style: 'currency', currency: it.price.currency || 'EUR', maximumFractionDigits: 0 }).format(it.price.from))}${it.price.per === 'none' ? '' : ` <small>${esc(ui.perNight)}</small>`}</p>` : '';
             return `<li class="card">${it.image ? imgTag(it.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : ''}<h3>${esc(t(it.title, lang))}</h3>${meta.length ? `<ul class="meta">${meta.map(m => `<li>${esc(m)}</li>`).join('')}</ul>` : ''}${paragraphs(t(it.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}${price}${it.cta ? ctaLink(it.cta) : ''}</li>`;
           }).join('');
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<ul class="cards">${items}</ul>${s.cta ? `<p style="margin-top:3rem">${ctaLink(s.cta, 'btn')}</p>` : ''}</div></section>`;
+        }
+        case 'properties': {
+          // a hotel group's houses: each links to the booking form with that property chosen (?property=<code>)
+          const items = s.items.map(h => {
+            const name = t(h.name, lang), a = h.address || {};
+            const book = bookingPage && bookingSec?.type === 'booking' && !(h.cta && (h.cta.href || h.cta.page))
+              ? `<a class="link" href="${esc(rel(pagePath(bookingPage, lang)) + `?property=${encodeURIComponent(propertyKey(h))}#${bookingSec.id}`)}">${esc(t(h.cta?.label, lang) || ui.book)}<span class="sr"> (${esc(name)})</span></a>`
+              : h.cta ? ctaLink(h.cta) : '';
+            const where = [t(a.city, lang), t(a.countryName || a.country, lang)].filter(Boolean).join(', ');
+            return `<li class="card" id="property-${esc(h.id)}">${h.image ? imgTag(h.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : ''}<h3>${esc(name)}</h3>${where ? `<ul class="meta"><li>${esc(where)}</li></ul>` : ''}${paragraphs(t(h.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}${book}</li>`;
+          }).join('');
+          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<ul class="cards">${items}</ul></div></section>`;
         }
         case 'gallery': {
           const items = s.items.map((it, k) => `<li><figure>${imgTag(it.image, lang, { sizes: k === 0 ? '(min-width: 48rem) 66vw, 100vw' : '(min-width: 48rem) 33vw, 50vw' }).html(rel)}${it.caption ? `<figcaption>${esc(t(it.caption, lang))}</figcaption>` : ''}</figure></li>`).join('');
@@ -785,11 +978,18 @@ function render(spec, ctx) {
           const b = spec.booking, P = b.params, fid = `bk-${s.id}`;
           const opts = (n, min, sel) => Array.from({ length: n - min + 1 }, (_, i) => i + min).map(i => `<option value="${i}"${i === sel ? ' selected' : ''}>${i}</option>`).join('');
           const roomTypes = spec.pages.flatMap(pg => pg.sections).filter(x => x.type === 'cards' && x.schema === 'rooms').flatMap(x => x.items).filter(r => r.bookingCode);
+          // a hotel group: the guest picks the property first (required; ?property=<code> preselects it), and the room
+          // list is grouped by property so a room is never offered without its hotel
+          const propSel = allProperties.length ? `<div class="field field--wide"><label for="${fid}-pr">${esc(ui.property)}</label><select id="${fid}-pr" name="${esc(P.property)}" required data-property data-prefill="property"><option value="">${esc(ui.chooseProperty)}</option>${allProperties.map(h => `<option value="${esc(propertyKey(h))}">${esc(t(h.name, lang))}${h.address?.city ? ` — ${esc(t(h.address.city, lang))}` : ''}</option>`).join('')}</select></div>` : '';
+          const roomOpts = rs => rs.map(r => `<option value="${esc(r.bookingCode)}">${esc(t(r.title, lang))}</option>`).join('');
+          const grouped = allProperties.length && roomTypes.some(r => r.property)
+            ? allProperties.map(h => { const rs = roomTypes.filter(r => r.property === h.id); return rs.length ? `<optgroup label="${esc(t(h.name, lang))}">${roomOpts(rs)}</optgroup>` : ''; }).join('') + roomOpts(roomTypes.filter(r => !r.property))
+            : roomOpts(roomTypes);
           const hidden = Object.entries(b.hidden || {}).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('') + (P.lang ? `<input type="hidden" name="${esc(P.lang)}" value="${esc(lang)}">` : '');
           const contactDl = `<dl class="stats" style="border:0;padding:0;margin-top:2rem">${contact.phone ? `<div><dt>${esc(ui.phone)}</dt><dd style="font-size:1.3rem"><a href="tel:${esc(contact.phone.replace(/\s+/g, ''))}">${esc(contact.phone)}</a></dd></div>` : ''}${contact.email ? `<div><dt>${esc(ui.email)}</dt><dd style="font-size:1.3rem"><a href="mailto:${esc(contact.email)}">${esc(contact.email)}</a></dd></div>` : ''}</dl>`;
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap booking"><div>${headBlock()}${contactDl}</div>
-<form class="bform" data-booking action="${esc(b.engineUrl)}" method="get"${b.target ? ` target="${esc(b.target)}"` : ''} aria-labelledby="${hid}" data-err-dates="${esc(ui.errDates)}" data-err-required="${esc(ui.errRequired)}">
-<fieldset><legend>${esc(ui.stay)}</legend>
+<form class="bform" data-booking action="${esc(b.engineUrl)}" method="get"${b.target ? ` target="${esc(b.target)}"` : ''} aria-labelledby="${hid}" data-err-dates="${esc(ui.errDates)}" data-err-required="${esc(ui.errRequired)}"${propSel ? ` data-err-property="${esc(ui.errProperty)}"` : ''}>
+<fieldset><legend>${esc(ui.stay)}</legend>${propSel}
 <div class="field"><label for="${fid}-arr">${esc(ui.arrival)}</label><input id="${fid}-arr" name="${esc(P.arrival)}" type="date" required data-arrival aria-describedby="${fid}-hint"></div>
 <div class="field"><label for="${fid}-dep">${esc(ui.departure)}</label><input id="${fid}-dep" name="${esc(P.departure)}" type="date" required data-departure aria-describedby="${fid}-hint"></div>
 <p class="hint" id="${fid}-hint" style="grid-column:1/-1;margin:0">${esc(ui.dateHint)}</p>
@@ -799,7 +999,7 @@ function render(spec, ctx) {
 <div class="field"><label for="${fid}-ch">${esc(ui.children)}</label><select id="${fid}-ch" name="${esc(P.children)}">${opts(b.maxChildren, 0, 0)}</select></div>
 <div class="field"><label for="${fid}-rm">${esc(ui.rooms)}</label><select id="${fid}-rm" name="${esc(P.rooms)}">${opts(b.maxRooms, 1, 1)}</select></div>
 </fieldset>
-<fieldset>${roomTypes.length ? `<div class="field"><label for="${fid}-rt">${esc(ui.roomType)}</label><select id="${fid}-rt" name="${esc(P.roomType)}"><option value="">${esc(ui.anyRoom)}</option>${roomTypes.map(r => `<option value="${esc(r.bookingCode)}">${esc(t(r.title, lang))}</option>`).join('')}</select></div>` : ''}
+<fieldset>${roomTypes.length ? `<div class="field"><label for="${fid}-rt">${esc(ui.roomType)}</label><select id="${fid}-rt" name="${esc(P.roomType)}"><option value="">${esc(ui.anyRoom)}</option>${grouped}</select></div>` : ''}
 <div class="field"><label for="${fid}-pc">${esc(ui.promo)}</label><input id="${fid}-pc" name="${esc(P.promo)}" type="text" autocomplete="off" maxlength="24" spellcheck="false"></div></fieldset>
 ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
 <button class="btn" type="submit">${esc(ui.search)}</button><p class="note">${esc(t(b.note, lang) || ui.bookingNote)}</p></form></div></section>`;
@@ -813,7 +1013,13 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           const sel = (id, label, all, map, attr) => `<div class="field"><label for="${fid}-${id}">${esc(label)}</label><select id="${fid}-${id}" ${attr}><option value="">${esc(all)}</option>${[...map].sort((x, y) => x[1].localeCompare(y[1], lang)).map(([k, v]) => `<option value="${esc(k)}">${esc(v)}</option>`).join('')}</select></div>`;
           const filters = (services.size > 1 ? sel('svc', ui.byService, ui.allServices, services, 'data-filter-service') : '') + (cities.size > 1 ? sel('city', ui.byCity, ui.allCities, cities, 'data-filter-city') : '');
           // the filter only appears with JavaScript (it is a progressive enhancement); without it the full list shows
-          const controls = filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form><p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
+          // sort by distance from a ZIP/postal code: a bundled centroid table (server/media/zip-centroids.js), computed
+          // in the page, never sent anywhere. JS only, like the filter; clinics carry their own coordinates.
+          const tbl = s.nearby ? pickZipTable(s.nearby, s.items.map(c => c.address?.postalCode)) : null;
+          const unit = (isObj(s.nearby) && s.nearby.unit) || tbl?.unit || 'km';
+          const pos = c => c.geo ? [Number(c.geo.lat), Number(c.geo.lng)] : tbl?.zips[postalKey(c.address?.postalCode)] || null;
+          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}" data-sorted="${esc(ui.zipSorted)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="numeric" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
+          const controls = filters || near ? `${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
           const items = s.items.map(c => {
             const a = c.address, name = t(c.name, lang);
             const hours = c.hours?.length ? `<ul class="hours">${c.hours.map(h => `<li>${esc(daysLabel(h.days, lang))} ${esc(clock(h.opens, lang))}–${esc(clock(h.closes, lang))}</li>`).join('')}</ul>` : c.hoursText ? esc(t(c.hoursText, lang)) : '';
@@ -821,7 +1027,8 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             const facts = [hours && [ui.hours, hours], c.phone && [ui.phone, `<a href="tel:${esc(c.phone.replace(/\s+/g, ''))}">${esc(c.phone)}</a>`], svc && [ui.services, svc]].filter(Boolean);
             const dir = c.geo ? `https://www.google.com/maps/dir/?api=1&destination=${c.geo.lat},${c.geo.lng}` : null;
             const img = c.image ? imgTag(c.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : '';
-            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic data-city="${esc(slugify(t(a.city, spec.defaultLocale)))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}">${img}<div class="clinic__body"><h3>${esc(name)}</h3><address>${esc(t(a.street, lang))}<br>${esc([t(a.city, lang), [a.region, a.postalCode].filter(Boolean).join(' ')].filter(Boolean).join(', '))}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
+            const ll = tbl ? pos(c) : null;
+            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic data-city="${esc(slugify(t(a.city, spec.defaultLocale)))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}>${img}<div class="clinic__body"><h3>${esc(name)}</h3>${tbl ? '<span class="dist" data-dist></span>' : ''}<address>${esc(t(a.street, lang))}<br>${esc([t(a.city, lang), [a.region, a.postalCode].filter(Boolean).join(' ')].filter(Boolean).join(', '))}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
           }).join('');
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<div class="finder" data-finder>${controls}<ul class="clinics">${items}</ul></div></div></section>`;
         }
@@ -973,7 +1180,7 @@ export function checkLinks(outDir, { baseUrl } = {}) {
 // ── build ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 // options: outDir (required), baseDir (where relative image paths resolve), allowPath(file) (throws to refuse a
 // path), clean (default true: empty outDir first), contrast: 'enforce' (default) | 'strict'
-export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allowPath, clean = true, contrast = 'enforce' } = {}) {
+export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allowPath, clean = true, contrast = 'enforce', strictTranslations } = {}) {
   const t0 = Date.now();
   if (!outDir) throw new Error('outDir is required');
   const { spec, problems } = normaliseSpec(rawSpec);
@@ -981,16 +1188,18 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   const t = makeT(spec);
   const refs = collectImages(spec);
   const altP = altProblems(spec, refs, t);
-  if (altP.length) throw new SiteBuildError(altP);
+  // every localised copy string, in every locale, or the build fails (round 3: a missing fr description or es alt
+  // used to fall back to English silently)
+  const loc = localeProblems(spec, { strictTranslations: strictTranslations ?? spec.strictTranslations === true });
   // copy checks: every page needs a title and description in every locale (SEO), every section a title where shown
-  const copyP = [];
+  const copyP = [...altP, ...loc.problems];
   for (const p of spec.pages) for (const l of spec.locales) {
     if (!t(p.title, l.code).trim()) copyP.push(`page ${p.id}: no title for "${l.code}"`);
     if (!t(p.description, l.code).trim()) copyP.push(`page ${p.id}: no meta description for "${l.code}"`);
     for (const s of p.sections) if (s.type !== 'hero' && !t(s.title, l.code).trim()) copyP.push(`page ${p.id} section ${s.id}: no title for "${l.code}" (every section has a heading)`);
     for (const s of p.sections.filter(x => x.type === 'requestForm')) {
       // strict: a notice in another language does not count (t() would fall back to the default locale)
-      if (!String((isObj(s.notice) ? s.notice[l.code] : s.notice) ?? '').trim()) copyP.push(`page ${p.id} section ${s.id}: a request form needs a notice for "${l.code}" (what is collected, who reads it, what not to send, what to do in an emergency)`);
+      if (!cellText(isObj(s.notice) ? s.notice[l.code] : s.notice).trim()) copyP.push(`page ${p.id} section ${s.id}: a request form needs a notice for "${l.code}" (what is collected, who reads it, what not to send, what to do in an emergency)`);
       if (!s.allowPaymentWording) for (const k of ['title', 'text', 'notice', 'note', 'submitLabel', 'consent', 'noticeTitle']) {
         const v = t(s[k], l.code);
         const m = v.match(PAYMENT_WORDS);
@@ -1003,6 +1212,7 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   for (const p of spec.pages) for (const s of p.sections) if (s.type === 'requestForm' && fieldList(s).some(f => REQUEST_FIELDS[f.name]?.medical)) {
     warnings.push(`page ${p.id} section ${s.id}: collects free-text health information (allowMedicalText: true). The form target must be covered by a BAA/DPA and must not log request bodies.`);
   }
+  if (loc.needsReview.length) warnings.push(`${loc.needsReview.length} machine-translated string(s) are marked needsReview: a person should check them (strictTranslations refuses them)`);
   const security = securityPolicy(spec);
 
   const { palette, adjustments, report: contrastReport, scrim } = enforcePalette(spec.palette, { strict: contrast === 'strict' });
@@ -1011,8 +1221,9 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   mkdirSync(join(outDir, 'assets'), { recursive: true });
   const sharp = await loadSharp();
   const { images, notes } = await processImages(spec, refs, { baseDir, outDir, allowPath, sharp });
-  const css = themeCss(palette, scrim, spec.fonts);
-  const r = render(spec, { images, palette, scrim, css, csp: security.meta });
+  const hdr = measureHeader(spec);
+  const css = themeCss(palette, scrim, spec.fonts, hdr.collapseAt);
+  const r = render(spec, { images, palette, scrim, css, csp: security.meta, collapseAt: hdr.collapseAt });
 
   const written = [];
   const put = (rel, content) => { const f = join(outDir, rel); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, content); written.push(rel.split(sep).join('/')); };
@@ -1035,6 +1246,8 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
     ok: true, ms: Date.now() - t0, outDir, pages: r.pages.map(e => ({ id: e.page.id, lang: e.lang, path: e.path || './' })),
     locales: spec.locales.map(l => l.code), files: written.length + images.size, images: images.size, imageBytes,
     contrast: { adjustments, report: contrastReport, heroScrim: scrim }, notes, warnings, sharp: !!sharp,
+    translations: { needsReview: loc.needsReview.length, paths: loc.needsReview.slice(0, 500) },
+    header: { rowPx: hdr.rowPx, collapseBelowPx: hdr.collapseAt, alwaysMenu: hdr.collapseAt == null },
     security: { csp: security.meta, headersFile: '_headers', headers: Object.keys(security.headers) },
   };
   writeFileSync(join(outDir, 'site.json'), JSON.stringify({ spec: rawSpec, build: report }, null, 2));
@@ -1214,7 +1427,7 @@ export async function defaultClinicSpec({ name, city = 'Springfield', region = '
   return {
     brand: { name, schemaType: 'MedicalOrganization', subline: L('Family clinics', 'Clínicas familiares'), tagline: L(`Care close to home in ${city}.`, `Atención cerca de casa en ${city}.`), description: L(`${name} runs family clinics in ${city}.`, `${name} tiene clínicas familiares en ${city}.`) },
     copy: { industry: 'healthcare', voice: 'plain, warm and reassuring' },
-    locales: ['en', { code: 'es', og: 'es_US' }], baseUrl,
+    locales: [{ code: 'en', og: 'en_US' }, { code: 'es', og: 'es_US' }], baseUrl,
     palette: { bg: '#f7f8f6', surface: '#e9efed', text: '#14211f', muted: '#4a5a57', accent: '#1f6f66', onAccent: '#ffffff', dark: '#12302c', onDark: '#f2f6f5', mutedOnDark: '#b9ccc8', accentOnDark: '#8fd3c8', line: '#6f7f7c' },
     contact: { phone, email, address: { street: '100 Main Street', city, region, postalCode: '00000', country: 'US', countryName: L('United States', 'Estados Unidos') } },
     pages: [

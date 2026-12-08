@@ -114,19 +114,55 @@ test('reject closes a request and writes nothing', () => {
   assert.ok(!existsSync(join(ROOT, 'dist3')));
 });
 
-test('routes: targets are confined under the data folder; approve needs an approver', async () => {
-  const app = express(); app.use(express.json()); installSiteDeployRoutes(app);
+test('the signed receipt binds the quality gate (pages, axe counts, Lighthouse minimums, gate JSON hash) and site.json', async () => {
+  put('site.json', JSON.stringify({ spec: { brand: { name: 'x' } } }));
+  const gate = { ok: true, pages: ['/', '/en/', '/fr/'], at: '2026-12-07T10:00:00.000Z', thresholds: { performance: 95 }, failures: [],
+    axe: { pages: 3, violations: 1, critical: 0, serious: 0, moderate: 1, minor: 0, list: [] }, noJs: [{ page: '/', hidden: 0 }],
+    lighthouse: { formFactor: 'mobile', runs: [{ page: '/', scores: {}, lcpMs: 900, cls: 0 }, { page: '/en/', scores: {}, lcpMs: 1010, cls: 0.01 }], min: { performance: 98, accessibility: 100, 'best-practices': 100, seo: 100 } } };
+  try {
+    const d = requestDeploy({ siteDir: SITE, target: { adapter: 'folder', path: join(ROOT, 'dist-gate') }, requestedBy: 'cms', gate });
+    assert.equal(d.meta.gate.pages, 3);
+    const done = await approveDeploy(d.id, { approver: 'local' });
+    const r = JSON.parse(done.deliverable);
+    assert.equal(r.gate.ok, true); assert.equal(r.gate.pages, 3);
+    assert.deepEqual(r.gate.axe, { pages: 3, violations: 1, critical: 0, serious: 0, moderate: 1, minor: 0 });
+    assert.deepEqual(r.gate.lighthouse.min, { performance: 98, accessibility: 100, 'best-practices': 100, seo: 100 });
+    assert.equal(r.gate.lighthouse.maxLcpMs, 1010); assert.equal(r.gate.noJsHidden, 0);
+    const { createHash } = await import('node:crypto');
+    assert.equal(r.gate.sha256, createHash('sha256').update(JSON.stringify(gate)).digest('hex'));
+    assert.equal(r.site.siteJsonSha256, createHash('sha256').update(readFileSync(join(SITE, 'site.json'))).digest('hex'));
+    assert.equal(verifyDeploy(d.id).ok, true);
+    // changing the gate numbers after signing breaks the receipt
+    const forged = JSON.parse(done.deliverable); forged.gate.axe.violations = 0;
+    const { verifyReceipt } = await import('../server/fleet/receipts.js');
+    assert.notEqual(verifyReceipt(done.receipt, JSON.stringify(forged)).outcome, 'verified');
+    // a deploy with no gate says so (null), rather than leaving the field out
+    const d2 = requestDeploy({ siteDir: SITE, target: { adapter: 'folder', path: join(ROOT, 'dist-nogate') } });
+    assert.equal(JSON.parse((await approveDeploy(d2.id, { approver: 'local' })).deliverable).gate, null);
+  } finally { rmSync(join(SITE, 'site.json'), { force: true }); }
+});
+
+test('routes: targets are confined under the data folder; the approver is the principal or "local", never the body', async () => {
+  const app = express(); app.use(express.json());
+  app.use((req, _res, next) => { if (req.headers['x-test-principal']) req.principal = { name: req.headers['x-test-principal'] }; next(); });
+  installSiteDeployRoutes(app);
   const server = await new Promise(r => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
   const base = `http://127.0.0.1:${server.address().port}`;
-  const post = (p, b) => fetch(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }).then(async r => ({ status: r.status, body: await r.json() }));
+  const post = (p, b, h = {}) => fetch(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json', ...h }, body: JSON.stringify(b) }).then(async r => ({ status: r.status, body: await r.json() }));
   try {
     mkdirSync(join(SITES_ROOT, 'route-test'), { recursive: true }); writeFileSync(join(SITES_ROOT, 'route-test', 'index.html'), 'hi');
     const r = await post('/api/sites/deploy', { site: 'route-test', target: { adapter: 'folder', path: 'C:/Windows/evil', name: '../../x' } });
     assert.equal(r.status, 201);
     assert.ok(r.body.target.path.includes('site-exports'), r.body.target.path); assert.ok(!r.body.target.path.includes('Windows'));
-    assert.equal((await post(`/api/sites/deploy/${r.body.id}/approve`, {})).status, 400);
-    const ok = await post(`/api/sites/deploy/${r.body.id}/approve`, { approver: 'Dana' });
+    assert.equal(r.body.requestedBy, 'local');
+    // a name in the body is ignored: an unauthenticated loopback approval is recorded as 'local'
+    const ok = await post(`/api/sites/deploy/${r.body.id}/approve`, { approver: 'Mallory (CEO)' });
     assert.equal(ok.status, 200); assert.equal(ok.body.check.ok, true);
+    assert.equal(ok.body.approver, 'local'); assert.equal(JSON.parse(ok.body.deliverable).approver, 'local');
+    // with an authenticated principal, the principal is the approver, whatever the body says
+    const r2 = await post('/api/sites/deploy', { site: 'route-test', target: { adapter: 'folder', name: 'route-test-2' } }, { 'x-test-principal': 'dana@clinic' });
+    const ok2 = await post(`/api/sites/deploy/${r2.body.id}/approve`, { approver: 'Mallory (CEO)' }, { 'x-test-principal': 'dana@clinic' });
+    assert.equal(JSON.parse(ok2.body.deliverable).approver, 'dana@clinic'); assert.equal(JSON.parse(ok2.body.deliverable).requestedBy, 'dana@clinic');
     assert.equal((await fetch(`${base}/api/sites/deploy/adapters`).then(x => x.json())).adapters.length, 4);
   } finally { server.close(); }
 });
