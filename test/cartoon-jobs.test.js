@@ -49,3 +49,58 @@ test('style job refuses when the painter fails every picture', async () => {
   const done = await waitJob(job);
   assert.equal(done.status, 'error'); assert.match(done.error, /card busy/);
 });
+
+// ── Task 5: sheets ─────────────────────────────────────────────────────────────────────────────────
+const grey = { r: 128, g: 128, b: 128 };
+/** A stand-in sheet painter: k figures (rectangles) on grey, with wide gaps. */
+const sheetPainter = k => async items => Promise.all(items.map(async it => {
+  const W = it.width || 1536, H = it.height || 768, path = join(dir, 'media', `${Date.now()}-${n++}.png`);
+  const boxes = k === 1 ? [{ left: 200, w: 1100 }] : Array.from({ length: k }, (_, i) => ({ left: Math.round((i + 0.5) * W / k) - 100, w: 200 }));
+  await sharp({ create: { width: W, height: H, channels: 3, background: grey } })
+    .composite(boxes.map((b, i) => ({ input: { create: { width: b.w, height: H - 200, channels: 3, background: { r: 30 + i * 30, g: 25, b: 40 } } }, left: b.left, top: 100 }))).png().toFile(path);
+  return { ok: true, path, paintedOn: 'stand-in' };
+}));
+const reader = seen => async () => ({ seen, note: null });
+let series = null;
+test('a character sheet with three cartoon figures becomes a cast entry with three views and a sheet', async () => {
+  series = (await waitJob(C.startCartoonStyle({ name: 'Sheet Test', count: 2, deps: { paint: flatPainter() } }))).result.series;
+  const job = C.startCartoonSheet({ series, kind: 'robot', name: 'Unit', answers: { build: 'boxy, 108 cm', outfit: 'teal metal body' },
+    deps: { paint: sheetPainter(3), readCartoonView: reader({ figures: 1, kinds: ['robot'], style: 'cartoon' }) } });
+  const done = await waitJob(job);
+  assert.equal(done.status, 'done', done.error);
+  assert.equal(done.result.views.length, 3);
+  assert.ok(done.result.sheet);
+  const { getCast } = await import('../server/media/series.js');
+  assert.equal(getCast(done.result.cast).views.length, 3);
+});
+test('a sheet painted as one blob fails and says how many figures it found', async () => {
+  const done = await waitJob(C.startCartoonSheet({ series, kind: 'person', name: 'Hal', answers: { age: '38', presentation: 'man', hair: 'short brown', outfit: 'green cardigan' },
+    deps: { paint: sheetPainter(1), readCartoonView: reader({ figures: 1, kinds: ['person'], style: 'cartoon' }) } }));
+  assert.equal(done.status, 'error'); assert.match(done.error, /found 1 figure\(s\), wanted 3/);
+});
+test('a panel read as a photograph is refused after three attempts, with the reason', async () => {
+  const done = await waitJob(C.startCartoonSheet({ series, kind: 'person', name: 'Hal Photo', answers: { age: '38', presentation: 'man', hair: 'short brown', outfit: 'green cardigan' },
+    deps: { paint: sheetPainter(3), readCartoonView: reader({ figures: 1, kinds: ['person'], style: 'photograph' }) } }));
+  assert.equal(done.status, 'error'); assert.match(done.error, /photograph/); assert.match(done.error, /3 attempts/);
+});
+test('a panel the vision model could not read is unchecked, so the sheet fails', async () => {
+  const done = await waitJob(C.startCartoonSheet({ series, kind: 'product', name: 'laptop', answers: { what: 'old silver laptop', size: '36 cm', colours: 'silver' },
+    deps: { paint: sheetPainter(2), readCartoonView: async () => ({ seen: null, note: 'no reading: the vision model answered 500' }) } }));
+  assert.equal(done.status, 'error'); assert.match(done.error, /unchecked|no reading/);
+});
+test('a location plate with nobody in it is kept as one view', async () => {
+  const done = await waitJob(C.startCartoonSheet({ series, kind: 'location', name: 'garage', answers: { place: 'a cluttered garage' },
+    deps: { paint: flatPainter(grey), readCartoonView: reader({ figures: 0, kinds: [], style: 'cartoon' }) } }));
+  assert.equal(done.status, 'done', done.error); assert.equal(done.result.views.length, 1); assert.ok(done.result.area);
+});
+test('an outfit edit repaints below the head and keeps the head pixels', async () => {
+  const made = await waitJob(C.startCartoonSheet({ series, kind: 'person', name: 'Hal', answers: { age: '38', presentation: 'man', hair: 'short brown', outfit: 'green cardigan' },
+    deps: { paint: sheetPainter(3), readCartoonView: reader({ figures: 1, kinds: ['person'], style: 'cartoon' }) } }));
+  assert.equal(made.status, 'done', made.error);
+  const inpaint = async png => { const m = await sharp(png).metadata(); return sharp({ create: { width: m.width, height: m.height, channels: 3, background: { r: 20, g: 200, b: 20 } } }).png().toBuffer(); };
+  const done = await waitJob(C.startCartoonOutfit({ cast: made.result.cast, outfit: 'a yellow raincoat', deps: { inpaint, readCartoonView: reader({ figures: 1, kinds: ['person'], style: 'cartoon' }) } }));
+  assert.equal(done.status, 'done', done.error);
+  assert.equal(done.result.views.length, 3);
+  for (const c of done.result.checks) assert.ok(c.headDiff < 3, `head changed by ${c.headDiff}`);
+  assert.ok(done.result.checks.every(c => c.bodyDiff > 20), 'the body was repainted');
+});

@@ -114,3 +114,19 @@ test('checkEpisode accepts a good episode and refuses each fault by name', () =>
   bad(e => { e.characters[1].answers.face = 'a screen with a smiling mouth'; }, /mouth/);
   assert.equal(checkEpisode('not json').ok, false);
 });
+
+// ── Task 5: robot answers the cast questions require; figure rows for guide lines ─────────────────
+const { castAnswers, figureRows } = await import('../server/media/cartoon/plan.js');
+test('castAnswers fills what a robot cannot answer, keeps what a person said', () => {
+  const r = castAnswers({ name: 'Unit', kind: 'robot', answers: { build: 'boxy, 108 cm', outfit: 'teal metal body' } });
+  assert.equal(r.kind, 'character');
+  for (const k of ['age', 'presentation', 'hair', 'outfit']) assert.ok(String(r.answers[k] || '').length > 1, k);
+  assert.match(r.answers.face, /no mouth/);
+  const p = castAnswers({ name: 'Hal', kind: 'person', answers: { age: '38', presentation: 'man', hair: 'brown', outfit: 'green cardigan' } });
+  assert.equal(p.answers.hair, 'brown');
+});
+test('figureRows finds the top and bottom of a figure in its columns', () => {
+  const w = 100, h = 100, rgb = new Uint8Array(w * h * 3).fill(128);
+  for (let y = 20; y < 90; y++) for (let x = 40; x < 60; x++) { const i = (y * w + x) * 3; rgb[i] = 200; rgb[i + 1] = 40; rgb[i + 2] = 40; }
+  assert.deepEqual(figureRows(rgb, w, h, { x0: 40, x1: 59 }), { top: 20, bottom: 89 });
+});

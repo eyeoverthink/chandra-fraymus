@@ -3,11 +3,26 @@
  * the Looks queue, so card work stays one job at a time. Machines (the painter, the vision reader, workers, voices)
  * come in through `deps`, so tests run with stand-ins.
  */
-import { basename } from 'node:path';
-import { enqueueLook, paintStills } from '../looks/index.js';
-import { createSeries } from '../series.js';
+import { basename, join } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { DATA_DIR } from '../../config.js';
+import { enqueueLook, paintStills, inpaintInput } from '../looks/index.js';
+import { splitFigures, cropBox } from '../looks/turnaround.js';
+import { createSeries, requireSeries, describeCast, createCast, setCastViews, getCast } from '../series.js';
 import { noteMedia } from '../media-meta.js';
-import { SITCOM_2D, refPrompts, namesAShow } from './plan.js';
+import { pickWorker, runOnWorker } from '../workers.js';
+import { withOllama } from '../../intelligence/ollama-scheduler.js';
+import {
+  SITCOM_2D, refPrompts, namesAShow, characterSheetPrompt, propSheetPrompt, locationPlatePrompt, judgeCartoonView,
+  CARTOON_VIEW_PROMPT, castAnswers, figureRows, HEAD_SHARE, ACTING_AREA,
+} from './plan.js';
+const sharp = createRequire(import.meta.url)('sharp');
+const MEDIA_DIR = join(DATA_DIR, 'media');
+const OLLAMA = (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+const VISION_MODEL = process.env.CAST_VISION_MODEL || process.env.SERIES_VISION_MODEL || 'qwen3-vl:4b';
+const newName = ext => `${Date.now()}-${randomUUID().slice(0, 8)}.${ext}`;
 
 const clip = (s, n) => String(s ?? '').slice(0, n);
 const seed = () => Math.floor(Math.random() * 2 ** 31);
@@ -36,5 +51,155 @@ export function startCartoonStyle({ name = 'Cold Storage', checkpoint = null, co
     const hit = namesAShow(`${series.style} ${series.finish} ${series.exclusions}`);
     if (hit) throw new Error(`the stored style names "${hit}"`);
     return { series: series.id, refs, checkpoint: checkpoint || null, failed: errors.length };
+  });
+}
+
+// ── Reading a cartoon panel ─────────────────────────────────────────────────────────────────────────────────────────
+/** The vision model's reading of one panel (CARTOON_VIEW_PROMPT's JSON). A busy card is tried again; {seen:null, note} on failure. */
+export async function readCartoonView(bytes, { model = VISION_MODEL, fetchImpl = fetch, tries = 3, waitMs = 20_000 } = {}) {
+  let last = null;
+  for (let i = 0; i < tries; i++) {
+    if (i) await new Promise(r => setTimeout(r, waitMs));
+    try {
+      const raw = await withOllama('goal', async () => {
+        const res = await fetchImpl(`${OLLAMA}/api/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(180_000),
+          body: JSON.stringify({ model, stream: false, format: 'json', think: false, options: { temperature: 0, num_ctx: 4096 }, messages: [{ role: 'user', content: CARTOON_VIEW_PROMPT, images: [Buffer.from(bytes).toString('base64')] }] }) });
+        if (!res.ok) throw new Error(`the vision model answered ${res.status}`);
+        return (await res.json()).message?.content || '';
+      }, { label: 'cartoon:read-view' });
+      return { seen: JSON.parse(String(raw).replace(/^```(json)?|```$/g, '').trim()), note: null };
+    } catch (e) {
+      last = { seen: null, note: `no reading: ${clip(e.message, 160)}` };
+      if (!/answered 5\d\d|aborted|timeout|fetch failed|ECONN/i.test(e.message)) return last;
+    }
+  }
+  return last;
+}
+
+// ── Sheets: character (3 views), prop (2 views), location plate ────────────────────────────────────────────────────
+const SHEET_VIEWS = { character: ['front', 'three-quarter', 'side'], product: ['front', 'side'], location: ['plate'] };
+export const SHEET_ATTEMPTS = 3;
+const raw = async path => { const r = await sharp(readFileSync(path)).removeAlpha().raw().toBuffer({ resolveWithObject: true }); return { d: r.data, w: r.info.width, h: r.info.height }; };
+
+/** Guide lines across a character sheet at the front view's head top, chin, waist and feet (drawn by us, never painted). */
+async function withGuideLines(path, rows) {
+  const { width: W, height: H } = await sharp(readFileSync(path)).metadata();
+  const hh = rows.bottom - rows.top, ys = [rows.top, rows.top + hh * HEAD_SHARE, rows.top + hh * 0.5, rows.bottom].map(Math.round);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">${ys.map(y => `<line x1="0" x2="${W}" y1="${y}" y2="${y}" stroke="#2a6f97" stroke-width="2" stroke-dasharray="14 8"/>`).join('')}</svg>`;
+  const out = newName('png');
+  await sharp(readFileSync(path)).composite([{ input: Buffer.from(svg) }]).png().toFile(join(MEDIA_DIR, out));
+  return { file: out, lines: ys };
+}
+
+/**
+ * One sheet in the series' style. kind: person | robot | product | location. Up to SHEET_ATTEMPTS paintings on new
+ * seeds; kept only when the figure count is right and every panel passes the cartoon check. Stored as a cast entry.
+ */
+export function startCartoonSheet({ series, kind = 'person', name, answers = {}, seed: base = null, deps = {}, source = 'api' } = {}) {
+  const S = requireSeries(series);
+  if (!S) throw Object.assign(new Error('give the series this sheet belongs to'), { status: 400 });
+  if (!['person', 'robot', 'product', 'location'].includes(kind)) throw Object.assign(new Error('kind is one of person, robot, product, location'), { status: 400 });
+  const ca = castAnswers({ name, kind, answers });
+  const { description, missing } = describeCast(ca.kind, String(name || '').trim(), ca.answers);
+  if (missing.length) throw Object.assign(new Error(`answer these first: ${missing.join(', ')}`), { status: 400, missing });
+  const paint = deps.paint || paintStills, read = deps.readCartoonView || readCartoonView;
+  const views = SHEET_VIEWS[ca.kind], want = views.length;
+  const ask = ca.kind === 'character' ? characterSheetPrompt(description, S) : ca.kind === 'product' ? propSheetPrompt(description, S) : locationPlatePrompt(description, S);
+  return enqueueLook('cartoon-sheet', `${ca.kind} sheet: ${clip(name, 50)}`, async job => {
+    const s0 = Number.isInteger(base) ? base : seed();
+    let lastProblems = [];
+    for (let attempt = 1; attempt <= SHEET_ATTEMPTS; attempt++) {
+      job.stage = `painting the sheet (attempt ${attempt} of ${SHEET_ATTEMPTS})`;
+      const [r] = await paint([{ prompt: ask.prompt, negative: ask.negative, width: ask.width, height: ask.height, steps: 28, seed: s0 + attempt }], `${ca.kind} sheet of ${name}`, job);
+      if (!r?.ok) { lastProblems = [r?.error || 'not painted']; continue; }
+      const pic = await raw(r.path);
+      let boxes;
+      if (ca.kind === 'location') boxes = [{ left: 0, top: 0, width: pic.w, height: pic.h }];
+      else {
+        const figs = splitFigures(pic.d, pic.w, pic.h);
+        if (figs.length !== want) { lastProblems = [`found ${figs.length} figure(s), wanted ${want}`]; continue; }
+        boxes = figs.map((f, i) => cropBox(f, pic.w, pic.h, { lo: i ? Math.round((figs[i - 1].x1 + f.x0) / 2) : 0, hi: i < figs.length - 1 ? Math.round((f.x1 + figs[i + 1].x0) / 2) : pic.w - 1 }));
+      }
+      job.stage = `checking ${want} panel(s)`;
+      const panels = [], checks = [];
+      for (let i = 0; i < boxes.length; i++) {
+        const png = await sharp(readFileSync(r.path)).extract(boxes[i]).png().toBuffer();
+        const reading = await read(png);
+        const verdict = reading?.seen ? judgeCartoonView(reading.seen, description, { kind: ca.kind }) : { ok: false, problems: [`panel ${i + 1} unchecked: ${reading?.note || 'no reading'}`] };
+        checks.push({ view: views[i], ...verdict, seen: reading?.seen || null });
+        panels.push(png);
+      }
+      const bad = checks.filter(c => !c.ok);
+      if (bad.length) { lastProblems = bad.flatMap(c => c.problems.map(p => `${c.view}: ${p}`)); continue; }
+      // kept: every panel on the shelf with what it is, the sheet with guide lines, one cast entry
+      const files = [];
+      for (let i = 0; i < panels.length; i++) {
+        const f = newName('png'); writeFileSync(join(MEDIA_DIR, f), panels[i]);
+        noteMedia(f, 'cartoon-sheet', [`${name}: ${views[i]} view`, { series: S.id, kind: ca.kind, view: views[i], sheet: basename(r.path), description: clip(description, 300) }], { source });
+        files.push(f);
+      }
+      let sheet = basename(r.path), lines = null;
+      if (ca.kind === 'character') {
+        const rows = figureRows(pic.d, pic.w, pic.h, { x0: boxes[0].left, x1: boxes[0].left + boxes[0].width - 1 });
+        if (rows) { const g = await withGuideLines(r.path, rows); sheet = g.file; lines = g.lines; }
+      }
+      noteMedia(sheet, 'cartoon-sheet', [`${name}: ${ca.kind} sheet`, { series: S.id, kind: ca.kind, views: files, guideLines: lines, attempt, seed: s0 + attempt }], { source });
+      const c = createCast({ series: S.id, kind: ca.kind, name, answers: ca.answers });
+      setCastViews(c.id, { picture: files[0], views: files, sheet });
+      return { cast: c.id, sheet, views: files, checks: checks.map(({ seen, ...k }) => k), attempt, robot: ca.robot, ...(ca.kind === 'location' ? { area: ACTING_AREA } : {}) };
+    }
+    throw new Error(`the ${ca.kind} sheet for ${name} failed after ${SHEET_ATTEMPTS} attempts: ${clip(lastProblems.join('; '), 300)}`);
+  });
+}
+
+// ── Outfit change: repaint below the head, keep everything else ────────────────────────────────────────────────────
+async function inpaintOnWorker(png, spec, job) {
+  const picked = await pickWorker('inpaint');
+  if (!picked.worker) throw new Error(`no painter for the outfit edit (${picked.why})`);
+  const r = await runOnWorker(picked.worker, { id: `${job.id}-outfit-${randomUUID().slice(0, 4)}`, kind: 'inpaint', spec, files: { 'image.png': png }, purpose: 'outfit edit' }, { outDir: join(DATA_DIR, 'creations', job.id), timeoutMs: 900_000 });
+  const p = r.outputs.find(o => o.name === 'plate.png');
+  if (!p) throw new Error('the worker sent no picture');
+  return readFileSync(p.path);
+}
+export const OUTFIT_DENOISE = 0.55;
+export function startCartoonOutfit({ cast, outfit, deps = {}, source = 'api' } = {}) {
+  const c = getCast(cast);
+  if (!c || c.kind !== 'character' || !c.views?.length) throw Object.assign(new Error('give a character with a sheet (cast)'), { status: 404 });
+  const what = String(outfit || '').trim().slice(0, 160);
+  if (what.length < 3) throw Object.assign(new Error('say the new outfit'), { status: 400 });
+  const S = requireSeries(c.series);
+  const answers = { ...c.answers, outfit: what };
+  const { description } = describeCast('character', c.name, answers);
+  const inpaint = deps.inpaint || inpaintOnWorker, read = deps.readCartoonView || readCartoonView;
+  const ask = characterSheetPrompt(description, S);
+  return enqueueLook('cartoon-outfit', `${c.name} in ${clip(what, 50)}`, async job => {
+    const files = [], checks = [];
+    for (const [i, v] of c.views.entries()) {
+      job.stage = `repainting view ${i + 1} of ${c.views.length}`;
+      const pic = await raw(join(MEDIA_DIR, v));
+      const rows = figureRows(pic.d, pic.w, pic.h, { x0: 0, x1: pic.w - 1 });
+      if (!rows) throw new Error(`no figure found in view ${i + 1}`);
+      const headEnd = Math.round(rows.top + (rows.bottom - rows.top) * HEAD_SHARE);
+      const hole = new Uint8Array(pic.w * pic.h); for (let p = headEnd * pic.w; p < hole.length; p++) hole[p] = 1;
+      const s = 1024 / Math.max(pic.w, pic.h), pw = Math.max(512, Math.round((pic.w * s) / 64) * 64), ph = Math.max(512, Math.round((pic.h * s) / 64) * 64);
+      const sent = await inpaintInput({ w: pic.w, h: pic.h, d: pic.d }, hole, pw, ph);
+      const painted = await sharp(await inpaint(sent, { prompt: ask.prompt, negative: ask.negative, denoise: OUTFIT_DENOISE, seed: 7100 + i }, job)).removeAlpha().resize(pic.w, pic.h, { fit: 'fill' }).raw().toBuffer();
+      const out = Buffer.from(pic.d); let head = 0, body = 0, hn = 0, bn = 0;
+      for (let p = 0; p < pic.w * pic.h; p++) for (let k = 0; k < 3; k++) {
+        const j = p * 3 + k;
+        if (hole[p]) { out[j] = painted[j]; body += Math.abs(painted[j] - pic.d[j]); bn++; } else { head += Math.abs(out[j] - pic.d[j]); hn++; }
+      }
+      const png = await sharp(out, { raw: { width: pic.w, height: pic.h, channels: 3 } }).png().toBuffer();
+      const reading = await read(png);
+      const verdict = reading?.seen ? judgeCartoonView(reading.seen, description) : { ok: false, problems: [`unchecked: ${reading?.note || 'no reading'}`] };
+      checks.push({ view: v, headDiff: hn ? head / hn : 0, bodyDiff: bn ? body / bn : 0, ...verdict });
+      if (!verdict.ok) throw new Error(`view ${i + 1} after the outfit edit: ${verdict.problems.join('; ')}`);
+      const f = newName('png'); writeFileSync(join(MEDIA_DIR, f), png);
+      noteMedia(f, 'cartoon-outfit', [`${c.name} in ${what}`, { from: v, series: c.series, denoise: OUTFIT_DENOISE }], { source });
+      files.push(f);
+    }
+    const nc = createCast({ series: c.series, kind: 'character', name: `${c.name} (${clip(what, 30)})`, answers });
+    setCastViews(nc.id, { picture: files[0], views: files, sheet: c.sheet });
+    return { cast: nc.id, from: c.id, views: files, checks };
   });
 }

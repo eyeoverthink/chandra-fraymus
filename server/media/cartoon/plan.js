@@ -178,3 +178,33 @@ export function checkEpisode(raw, { parts = 2 } = {}) {
   if (show) problems.push(`the episode names ${show}; use only original names`);
   return problems.length ? { ok: false, problems } : { ok: true, episode: e, problems: [] };
 }
+
+// ── Cast entries: robots answer the cast questions with fixed words ─────────────────────────────────────
+/** {name, kind: person|robot|product|location, answers} → the cast kind and answers createCast needs. */
+export function castAnswers({ name, kind = 'person', answers = {} }) {
+  if (kind === 'robot') {
+    const a = { ...answers };
+    a.presentation ||= 'robot'; a.age ||= 'built a few years ago'; a.hair ||= 'no hair, a smooth metal head';
+    a.outfit ||= 'its own painted metal body';
+    a.face = `${a.face ? `${a.face}; ` : ''}a face screen with two eyes and no mouth`.replace(/(no mouth).*\1/, '$1');
+    return { name, kind: 'character', robot: true, answers: a };
+  }
+  if (kind === 'person') return { name, kind: 'character', robot: false, answers: { ...answers } };
+  return { name, kind, robot: false, answers: { ...answers } };
+}
+
+/** Top and bottom rows of the figure inside columns x0..x1 (rows that differ from the top-left background colour). */
+export function figureRows(rgb, w, h, { x0, x1 }, { channels = 3, diff = 38 } = {}) {
+  const bg = [rgb[0], rgb[1], rgb[2]];
+  let top = -1, bottom = -1;
+  for (let y = 0; y < h; y++) {
+    let hit = 0;
+    for (let x = x0; x <= x1; x++) { const i = (y * w + x) * channels; if (Math.abs(rgb[i] - bg[0]) + Math.abs(rgb[i + 1] - bg[1]) + Math.abs(rgb[i + 2] - bg[2]) > diff) hit++; }
+    if (hit > (x1 - x0 + 1) * 0.05) { if (top < 0) top = y; bottom = y; }
+  }
+  return top < 0 ? null : { top, bottom };
+}
+/** Head share of a cartoon figure's height (big heads): the guide line under the chin, and the outfit edit's border. */
+export const HEAD_SHARE = 0.28;
+/** Where characters stand on a location plate, as shares of the plate: the open floor in the lower middle. */
+export const ACTING_AREA = Object.freeze({ x: 0.15, y: 0.45, w: 0.7, h: 0.5 });
