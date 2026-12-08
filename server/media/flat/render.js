@@ -24,6 +24,7 @@ import { loudnessTarget, measureFileLoudness, judgeLoudness, deliverAudio } from
 import { rmSync } from 'node:fs';
 import { CONFORM_TOLERANCE } from '../conform.js';
 import { loadProduct, productBox, loadImageCapped } from './product.js';
+import { endCardAssets, layoutFor, endCardShot, drawEndCard } from './endcard.js';
 
 const execFileAsync = promisify(execFile);
 export const FPS = 30;
@@ -120,7 +121,7 @@ function logoBox(format, w, h, t) {
  * @param brand     { logo: path to a PNG/JPEG, name } — drawn in every shot with `logo: true`
  * @returns {{ file, seconds, frames, renderSeconds, timeline, audio: {seconds, longestGap, longestSilence}, signatures, loudness }}
  */
-export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null, under = [], audio = null, brand = null, endHold = null }) {
+export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null, under = [], audio = null, brand = null, endHold = null, endCardCache = null }) {
   const [w, h] = FORMATS[format] || FORMATS['16:9'];
   const lines = lineWavs.map((p, k) => { const { samples, rate } = readWav(readFileSync(p)); if (rate !== RATE) throw new Error(`line ${k + 1} is ${rate} Hz; the soundtrack is built at ${RATE}`); return { samples: trimSilence(samples, rate) }; });
   if (lines.length !== shots.length) throw new Error(`${lines.length} recorded lines for ${shots.length} shots`);
@@ -152,6 +153,17 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
   const logo = brand?.logo && existsSync(brand.logo) ? await loadImageCapped(brand.logo) : null;   // r5 R5-5: size and pixel caps before decoding
   // the brand kit's product picture (background removed when plain), drawn standing on shots with `product: true`
   const product = brand?.product && existsSync(brand.product) && shots.some(s => s.product) ? await loadProduct(brand.product) : null;
+  // the end card (a commercial's last shot, `endCard: true`): laid out as boxes per shape (endcard.js) — the logo, the
+  // product beside or below it, never under it — with no scene props and only the cast that clears those boxes
+  const endIdx = shots.findIndex(s => s.endCard);
+  let ec = null;
+  if (endIdx >= 0) {
+    const cache = endCardCache || {};
+    if (cache.logo === undefined && logo && shots[endIdx].logo) cache.logo = logo;
+    if (cache.product === undefined && product && shots[endIdx].product) cache.product = product;
+    const assets = await endCardAssets(shots[endIdx], brand, cache), layout = layoutFor(format, assets, { tagline: brand?.tagline || '' }), es = endCardShot(shots[endIdx], format, layout);
+    ec = { idx: endIdx, assets, layout, shot: es.shot, droppedProps: es.droppedProps, droppedCast: es.droppedCast };
+  }
   const ff = spawn('ffmpeg', ['-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-r', String(fps), '-i', 'pipe:0', '-i', delivered.file,
     '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'copy', '-shortest', ...(target ? ['-t', String(target)] : []), outPath], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
   let ffErr = ''; ff.stderr.on('data', d => { ffErr = (ffErr + d).slice(-2000); });
@@ -163,7 +175,7 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
   for (const name of new Set(shots.flatMap(s => (s.morphFrom ? [s.morphFrom, s.morphTo] : [])))) {
     try { silhouettes[name] = await silhouetteOf(name); } catch (e) { console.error('[flat] silhouette:', e.message); }
   }
-  const morphs = shots.map((_, k) => morphFor(shots, k, format, silhouettes));
+  const morphs = shots.map((_, k) => (ec && k === ec.idx ? null : morphFor(shots, k, format, silhouettes)));
   const canvas = createCanvas(w, h), ctx = canvas.getContext('2d');
   const sigs = shots.map(() => ({ first: null, mid: null, last: null }));
   let k = 0, ci = 0;
@@ -176,14 +188,16 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
       const cap = tl.captions[ci], span = tl.spans[k];
       const showing = cap && t >= cap.at - 0.02 && t <= cap.until + 0.18;
       let hot = -1; if (showing) for (let i = 0; i < cap.times.length; i++) if (t >= cap.times[i]) hot = i;
-      const svg = shotSvg(shots[k], t - span.from, { format, dur: span.to - span.from, caption: showing ? { words: cap.words, hot } : null, figures, morph: morphs[k] });
+      const atEnd = !!ec && k === ec.idx;
+      const svg = shotSvg(atEnd ? ec.shot : shots[k], t - span.from, { format, dur: span.to - span.from, caption: showing ? { words: cap.words, hot } : null, figures, morph: morphs[k] });
       const img = await loadImage(Buffer.from(svg));
       ctx.drawImage(img, 0, 0, w, h);
-      if (logo && shots[k].logo) {
+      if (atEnd) drawEndCard(ctx, ec.layout, ec.assets, t - span.from, { tagline: brand?.tagline || '' });
+      else if (logo && shots[k].logo) {
         const b = logoBox(format, w, h, t - span.from), r = Math.min(b.size / logo.width, b.size / logo.height);
         if (r > 0) ctx.drawImage(logo, b.cx - logo.width * r / 2, b.cy - logo.height * r / 2, logo.width * r, logo.height * r);
       }
-      if (product && shots[k].product) {
+      if (!atEnd && product && shots[k].product) {
         const L = LAYOUT[format] || LAYOUT['16:9'], b = productBox(format, w, h, t - span.from, { ground: L.ground, endCard: !!shots[k].logo });
         const r = Math.min(b.size / product.width, b.size / product.height);
         if (r > 0) ctx.drawImage(product.canvas, b.cx - product.width * r / 2, b.bottom - product.height * r, product.width * r, product.height * r);
@@ -211,6 +225,7 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
     loudness: { target: lt, firstPass: delivered.firstPass, limiter: delivered.limiter || null, measured, soundtrack: delivered.measured, channels: 2, method: delivered.method },
     delivered, product: product ? { method: product.method, shots: shots.map((s, i) => (s.product ? i + 1 : 0)).filter(Boolean) } : null,
     audio: { seconds: track.seconds, longestGap: +track.longestGap.toFixed(2), longestSilence: +longestSilence(track.mix.subarray(0, Math.round(spokenSeconds * RATE))).toFixed(2), path: audioPath }, signatures: sigs,
+    endCard: ec ? { shot: ec.idx + 1, arrangement: ec.layout.arrangement, boxes: { logo: ec.layout.logo, product: ec.layout.product, tagline: ec.layout.tagline, caption: ec.layout.caption }, product: ec.assets.product?.method || null, droppedProps: ec.droppedProps, droppedCast: ec.droppedCast } : null,
     morphs: morphs.map((m, k) => (m ? { shot: k + 1, from: shots[k].morphFrom, to: shots[k].morphTo } : null)).filter(Boolean) };
 }
 
