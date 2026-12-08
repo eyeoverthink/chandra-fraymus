@@ -247,5 +247,5 @@ test('own app works', async () => {
   assert.match(out, /DENIED key ERR_ACCESS_DENIED/); assert.match(out, /DENIED powershell ERR_ACCESS_DENIED/); assert.match(out, /DENIED exec ERR_ACCESS_DENIED/); assert.match(out, /DENIED env MINIMAL/);
   assert.equal(await fs.readFile(path.join(project, 'out.txt'), 'utf8'), 'inside');
   await assert.rejects(fs.stat(path.join(project, '.test-tmp')), { code: 'ENOENT' });
-  assert.deepEqual(permissionTestArgs('C:/p').slice(0, 6), ['--permission', '--allow-fs-read=C:/p', '--allow-fs-write=C:/p', '--allow-net', '--test-isolation=none', '--test']);
+  assert.deepEqual(permissionTestArgs('C:/p').slice(0, 5), ['--permission', '--allow-fs-read=C:/p', '--allow-fs-write=C:/p', '--test-isolation=none', '--test']);   // r6 H-1: no --allow-net
 });

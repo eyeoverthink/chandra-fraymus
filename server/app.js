@@ -17,10 +17,10 @@ import { HOST, PORT, OLLAMA_URL } from './config.js';
 import { localBoundary, allowedRequest } from './local-http.js';
 import { sitesSandbox } from './sites-sandbox.js';
 import { requireScopedApiAuth, selectWsProtocol } from './mcp/auth.js';
-import { writeOperatorSecretFile } from './local-operator.js';
+import { writeOperatorSecretFile, installSelfFetchCredentials } from './local-operator.js';
 import { createUpgradeHandler } from './ws-upgrade.js';
 import { installRuntime, apiError } from './runtime.js';
-import { installStatic } from './static.js';
+import { installStatic, installUiSession } from './static.js';
 import { listenThenInitialize } from './lifecycle.js';
 import { modelForAgent, replyWithModel, setBrainMemoryBridge } from './brain.js';
 import { ingestFleetSnapshot } from './fleet.js';
@@ -109,6 +109,9 @@ app.use('/api/voice/listen', express.json({ limit: '6mb' }));
 app.use(/^\/api\/sites\/cms\/[^/]+\/images\/?$/, express.json({ limit: '6mb' }));   // Site CMS uploads: ≤ 4 MiB image, base64
 app.use(express.json({ limit: '1mb' }));
 
+// r6 H-1: this process's own loopback self-calls (command-router, fleet tools, workflow nodes) carry X-Chandra-Internal,
+// so they still pass while a sandboxed app test runs and tokenless loopback requests must prove they are not that child.
+installSelfFetchCredentials(PORT);
 const server = createServer(app);
 const wss = new WebSocketServer({ noServer: true, handleProtocols: selectWsProtocol });
 // Boundary + token rule on every upgrade (server/ws-upgrade.js; same rule as /api, extension needs its pairing key)
@@ -385,6 +388,7 @@ installSiteCmsRoutes(app);
 installViralRoutes(app);
 
 // ---------- Static (production) ----------
+installUiSession(app); // GET /api/ui/session: the page cookie for tokenless admin writes (r6 H-2)
 installStatic(app);
 installReaRoutes(app); // GET /api/rea: is REA running, how many tools, which folders it may read
 installYangYinRoutes(app); // Yin ↔ Yang Sovereign Bridge routes (Walkie-Talkie, Cartridge v2, Tier-W Skills)

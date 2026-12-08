@@ -1,3 +1,4 @@
+import { PORT } from './config.js';
 import { startRun, listAgents } from './fleet/runtime.js';
 import { guardCommandInput } from './integrity/guard-tasks.js';
 import { assessSituation, arenaChallenge, setLensMode, getLensMode } from './intelligence/perspective.js';
@@ -113,8 +114,12 @@ const PIPELINE_ENDPOINTS = {
   workspace: '/api/workspace/generate',
 };
 
-export function installCommandRouter(app, { broadcast }) {
+export function installCommandRouter(app, { broadcast, startRun: start = startRun, listAgents: list = listAgents }) {   // start/list: injectable for tests
   app.post('/api/command', async (req, res, next) => {
+    // r6 M-2: runs are credited to the caller's token user (was always 'local'), and the loopback self-calls below carry
+    // the caller's own Authorization, so the route they reach records the same principal (and enforces its scope).
+    const user = String(req.principal?.userId || 'local');
+    const asCaller = () => (req.headers.authorization ? { Authorization: req.headers.authorization } : {});
     try {
       const { text } = req.body;
       if (!text || typeof text !== 'string') {
@@ -140,12 +145,12 @@ export function installCommandRouter(app, { broadcast }) {
       const agentMatch = trimmed.match(/^@(\S+)\s+(.+)$/s);
       if (agentMatch) {
         const [, agentId, message] = agentMatch;
-        const agents = listAgents('local');
+        const agents = list(user);
         const agent = agents.find(a => a.id === agentId || a.name?.toLowerCase() === agentId.toLowerCase());
         if (!agent) {
           return res.json({ type: 'error', error: `Agent "${agentId}" not found`, agents: agents.map(a => a.id) });
         }
-        const result = startRun('local', agent.id, message, undefined, { interactive: true });
+        const result = start(user, agent.id, message, undefined, { interactive: true });
         broadcast('agents', { agentId: agent.id, agentName: agent.name, action: 'started', preview: message.slice(0, 100) });
         return res.json({ type: 'agent_run', runId: result.runId, threadId: result.threadId, agentId: agent.id, agentName: agent.name });
       }
@@ -158,11 +163,11 @@ export function installCommandRouter(app, { broadcast }) {
         if (pipelineName === 'workflow') {
           const name = arg.trim();
           if (!name) return res.json({ type: 'error', error: 'Workflow name required: run workflow "name"' });
-          const wfRes = await fetch(`http://127.0.0.1:${process.env.PORT || 8787}/api/workflows`);
+          const wfRes = await fetch(`http://127.0.0.1:${PORT}/api/workflows`, { headers: asCaller() });
           const { workflows } = await wfRes.json();
           const wf = (workflows || []).find(w => w.name?.toLowerCase() === name.toLowerCase());
           if (!wf) return res.json({ type: 'error', error: `Workflow "${name}" not found` });
-          const runRes = await fetch(`http://127.0.0.1:${process.env.PORT || 8787}/api/workflows/${wf.id}/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          const runRes = await fetch(`http://127.0.0.1:${PORT}/api/workflows/${wf.id}/run`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...asCaller() }, body: '{}' });
           const result = await runRes.json();
           broadcast('event', { source: 'workflow', workflow: wf.name, action: 'started' });
           return res.json({ type: 'workflow_run', workflowId: wf.id, workflowName: wf.name, result });
@@ -197,9 +202,9 @@ export function installCommandRouter(app, { broadcast }) {
             : {};
           const method = pipeline === 'observatory' ? 'GET' : 'POST';
           const fetchOpts = method === 'GET'
-            ? { method: 'GET' }
-            : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
-          const pRes = await fetch(`http://127.0.0.1:${process.env.PORT || 8787}${endpoint}`, fetchOpts);
+            ? { method: 'GET', headers: asCaller() }
+            : { method: 'POST', headers: { 'Content-Type': 'application/json', ...asCaller() }, body: JSON.stringify(body) };
+          const pRes = await fetch(`http://127.0.0.1:${PORT}${endpoint}`, fetchOpts);
           const result = await pRes.json();
           broadcast('event', { source: 'pipeline', pipeline, action: 'started', arg });
           return res.json({ type: 'pipeline_run', pipeline, runId: result.runId || result.id, result });
@@ -220,7 +225,7 @@ export function installCommandRouter(app, { broadcast }) {
         perspectiveHint = assessment;
         // If playbook has a strong pattern match, check if a specific agent fits better
         if (assessment.pattern_match && assessment.confidence > 0.6) {
-          const agents = listAgents('local');
+          const agents = list(user);
           const recommended = assessment.recommended_agent;
           if (recommended) {
             const match = agents.find(a => a.id === recommended || a.name?.toLowerCase() === recommended.toLowerCase());
@@ -229,7 +234,7 @@ export function installCommandRouter(app, { broadcast }) {
         }
       } catch (_) { /* TAG-not-BLOCK: 3s timeout, proceed without framing */ }
 
-      const result = startRun('local', targetAgent, trimmed, undefined, { interactive: true });
+      const result = start(user, targetAgent, trimmed, undefined, { interactive: true });
       broadcast('agents', { agentId: targetAgent, agentName: targetName, action: 'started', preview: trimmed.slice(0, 100), perspectiveHint });
       return res.json({ type: 'agent_run', runId: result.runId, threadId: result.threadId, agentId: targetAgent, agentName: targetName, perspectiveHint });
     } catch (err) {

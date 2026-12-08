@@ -149,7 +149,7 @@ test('permissionFlagSupport and permissionTestArgs document Node >=25 requiremen
   assert.equal(support.allowNet, false);
   assert.equal(support.enginesRequired, '>=25.0.0');
   assert.equal(permissionFlagSupport('25.0.0').ready, true);
-  assert.deepEqual(permissionTestArgs('/proj').slice(0, 6), ['--permission', '--allow-fs-read=/proj', '--allow-fs-write=/proj', '--allow-net', '--test-isolation=none', '--test']);
+  assert.deepEqual(permissionTestArgs('/proj').slice(0, 5), ['--permission', '--allow-fs-read=/proj', '--allow-fs-write=/proj', '--test-isolation=none', '--test']);   // r6 H-1: no --allow-net
 });
 
 test('defaultNpm reports permissionUnsupported on Node <25 instead of a cryptic bad-option crash', { skip: permissionReady && 'this Node already supports the permission model' }, async t => {
@@ -226,7 +226,7 @@ test('CI offline: golden hello-api own tests + hidden acceptance grade without a
   const accept = path.join(FIXTURE, 'acceptance/hello-api.test.mjs');
   const slash = p => p.replace(/\\/g, '/');
   const ran = await runConstrained(
-    ['--permission', `--allow-fs-read=${slash(project)}`, `--allow-fs-read=${slash(path.join(FIXTURE, 'acceptance'))}`, `--allow-fs-write=${slash(project)}`, '--allow-net', '--test-timeout=20000', slash(accept)],
+    ['--permission', `--allow-fs-read=${slash(project)}`, `--allow-fs-read=${slash(path.join(FIXTURE, 'acceptance'))}`, `--allow-fs-write=${slash(project)}`, '--test-timeout=20000', slash(accept)],
     project,
     { timeoutMs: 60_000, env: { APP_DIR: project } },
   );
