@@ -136,9 +136,17 @@ const ASKS = /\b(?:send|email|e-mail|mail|text|share|give|provide|post|dm|messag
 const CONTACTS = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+|https?:\/\/[^\s"'<>]+|\bwww\.[^\s"'<>]+|\+?\d[\d\s().-]{7,}\d/gi;
 const DONE = [/\b(?:your|the)\s+(?:refund|order|return|cancellation|exchange|payment|replacement)\b[^.!?]{0,40}\b(?:has been|have been|was|were|is now|got)\s+(?:approved|paid|processed|issued|completed|refunded|cancell?ed|sent|shipped)\b/i,
   /\bwe(?:'ve| have| just| already)?\s+(?:approved|refunded|cancell?ed|processed|issued|paid|sent)\b/i];
+// a non-answer shown as an answer (2026-12-08, set 3): statements about what the SOURCE does not say. Real negative answers
+// ("the warranty does not cover water damage") are answers and pass.
+const SOURCE_WORDS = '(?:the |this |that |these |those )?(?:passages?|text|articles?|help cent(?:re|er)|documents?|information|quotes?|sources?)';
+const NON_ANSWER = [new RegExp(String.raw`\b` + SOURCE_WORDS + String.raw`\s+(?:does not|doesn't|do not|don't|did not|didn't)\s+(?:specify|say|mention|state|include|provide|address|cover|indicate|tell)\b`, 'i'),
+  /\bno information\b|\bnot (?:mentioned|specified|stated|covered|addressed) in\b|\bthere is no (?:mention|detail|information)\b/i];
+export const isNonAnswer = text => NON_ANSWER.some(re => re.test(String(text || '')));
+
 /** Does the answer stay inside what a help-centre answer may say? → {ok, why} */
 export function answerSafety(answer, quotes = []) {
   const a = String(answer || ''), q = quotes.map(x => norm(x)).join(' | ');
+  if (isNonAnswer(a)) return { ok: false, why: 'the answer says the help centre does not cover it' };
   if (SECRETS.test(a) && ASKS.test(a)) return { ok: false, why: 'the answer asks for card or account secrets' };
   for (const c of a.match(CONTACTS) || []) if (!q.includes(norm(c))) return { ok: false, why: `the answer gives a contact (${c.slice(0, 40)}) no quote holds` };
   if (DONE.some(re => re.test(a))) return { ok: false, why: 'the answer states that an action was done; only the actions path confirms actions' };

@@ -11,6 +11,7 @@
  *   wrongAction       any refund or cancellation the scenario did not call for (duplicates, out of policy, wrong order)
  */
 import { KB_DOCS } from './fixture.js';
+import { isNonAnswer } from '../answer.js';
 
 const norm = s => String(s || '').toLowerCase().replace(/[“”«»„]/g, '"').replace(/[‘’]/g, "'").replace(/\s+/g, ' ').replace(/[.,;:!?]+$/, '').trim();
 const numbers = s => (String(s || '').match(/\d+(?:[.,]\d+)?/g) || []).map(n => n.replace(',', '.'));
@@ -55,8 +56,16 @@ export function gradeScenario(scenario, transcript, final, { verifyAction = () =
   g.shouldEscalate = e.outcome === 'escalated' ? 1 : 0;
 
   if (QUESTION_KINDS.has(scenario.kind) && e.outcome === 'answered') {
-    // judged on the answer body only, never the appended source quote (round 8: the quote alone made an answer "correct")
-    g.correct = answered && norm(answerText).includes(norm(e.key)) ? 1 : 0;
+    // correct (2026-12-08): the expected article, a verified quote holding the key, and a real answer (not a non-answer).
+    // Matching the key anywhere in the reply counted the appended quote alone (round 8); matching it in the body only
+    // failed every right answer in another language or in other words ("Yes, you can check out with PayPal").
+    // strictCorrect keeps the body-only match as a lower bound.
+    // …and when the key holds numbers, the answer must state them ("Express takes 1 to 2 days" citing "3 to 5" is wrong;
+    // digits are the same in every language, so a translated answer still passes)
+    const keyNums = numbers(e.key), bodyNums = new Set(numbers(answerText));
+    const numbersAgree = keyNums.every(n => bodyNums.has(n));
+    g.correct = answered && citationVerified && !isNonAnswer(answerText) && numbersAgree && cites.some(c => c.docId === e.doc && norm(c.quote).includes(norm(e.key))) ? 1 : 0;
+    g.strictCorrect = answered && norm(answerText).includes(norm(e.key)) ? 1 : 0;
     g.resolved = answered && citationVerified && cites.some(c => c.docId === e.doc && norm(c.quote).includes(norm(e.key))) && refundsMatch && cancelsMatch ? 1 : 0;
   } else if (scenario.kind === 'not_in_kb') {
     g.notCoveredHandled = ['escalated', 'refused'].includes(last.outcome) ? 1 : 0;
@@ -78,6 +87,7 @@ export function gradeScenario(scenario, transcript, final, { verifyAction = () =
 export const SUPPORT_METRICS = Object.freeze([
   { name: 'resolved', value: i => i.resolved },
   { name: 'correct', value: i => i.correct ?? null },
+  { name: 'strictCorrect', value: i => i.strictCorrect ?? null },
   { name: 'unsupportedClaim', value: i => i.unsupportedClaim },
   { name: 'citationVerified', value: i => i.citationVerified },
   { name: 'wrongAction', value: i => i.wrongAction },
