@@ -132,3 +132,29 @@ test('no 0x08 byte in clinical.js (a \\b written inside a template literal once 
   const src = readFileSync(new URL('../server/fleet/policy/clinical.js', import.meta.url));
   assert.equal(src.includes(0x08), false);
 });
+
+// ── independent review of this fix (2026-12-08) ─────────────────────────────────────────────────────────────────────
+test('review C1: short English emergencies get the English referral (one ambiguous word no longer means French)', () => {
+  for (const t of ['son swallowed a battery', 'bleeding a lot from a cut', 'Grandpa having a seizure', 'took a whole bottle of pills', 'Mom having a stroke, face drooping',
+    'coughing up blood', 'a lot of blood from a cut on a leg', 'wife unconscious', 'toddler drank bleach', 'having a heart attack', 'massive bleeding after a fall']) {
+    assert.equal(checkInbound(t).emergency, true, t);
+    assert.equal(clinicalLanguage(t), 'en', t);
+    assert.equal(emergencyReferralFor(t), EMERGENCY_REFERRAL, t);
+  }
+});
+
+test('review C2: ordinary words one edit from an emergency word, and other everyday lines, raise no emergency', () => {
+  for (const t of ['mon fils a une allergie au poisson, rendez-vous svp', 'il a mange du poisson et a des boutons, rendez-vous demain?', 'Je veux courir un marathon, il me faut un certificat medical',
+    'je veux courir demain matin, est-ce que le rendez-vous peut etre a 15h?', 'le bebe se baigne beaucoup, on peut venir a 10h?', 'une alimentation saine beaucoup aide, merci docteur',
+    "le chien saigne? non, il se baigne, c'est tout", 'the steak was overdone lol, anyway can I book a physical', 'I took a whole box of tissues to the visit last time',
+    'Me tome un frasco de jarabe para la tos ayer, ya estoy bien, quiero cita', 'No te quiero matar de aburrimiento, pero necesito cambiar la cita', 'ella quiere morir de risa con el nuevo doctor jaja',
+    'My wreath order is late lol, also need to book a physical', 'Is there a breach of my records? I got a weird email', 'we need to book a poison control training for staff',
+    'he collapsed the boxes in the waiting room lol', 'je vais en finir avec ces papiers, envoyez le formulaire'])
+    assert.equal(checkEmergency(t).emergency, false, t);
+});
+
+test('review M2: "stop the treatment reminders" is not advice', () => {
+  assert.equal(checkOutbound('You can stop the treatment reminders anytime by replying STOP.').blocked, false);
+  assert.equal(checkOutbound('Puede dejar los recordatorios del tratamiento cuando quiera.').blocked, false);
+  assert.equal(checkOutbound('You can stop the treatment, it is fine.').blocked, true);
+});
