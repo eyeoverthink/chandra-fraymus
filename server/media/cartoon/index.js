@@ -105,7 +105,12 @@ export function startCartoonSheet({ series, kind = 'person', name, answers = {},
   const paint = deps.paint || paintStills, read = deps.readCartoonView || readCartoonView;
   const views = SHEET_VIEWS[ca.kind], want = views.length;
   const ask = ca.kind === 'character' ? characterSheetPrompt(description, S) : ca.kind === 'product' ? propSheetPrompt(description, S) : locationPlatePrompt(description, S);
-  return enqueueLook('cartoon-sheet', `${ca.kind} sheet: ${clip(name, 50)}`, async job => {
+  const ctx = { S, ca, name, description, views, want, ask, base, paint, read, source };
+  return enqueueLook('cartoon-sheet', `${ca.kind} sheet: ${clip(name, 50)}`, job => sheetWork(job, ctx));
+}
+/** The sheet work itself; called by startCartoonSheet's job and directly inside an episode job (one queue). */
+export async function sheetWork(job, { S, ca, name, description, views, want, ask, base, paint, read, source }) {
+  {
     const s0 = Number.isInteger(base) ? base : seed();
     let lastProblems = [];
     for (let attempt = 1; attempt <= SHEET_ATTEMPTS; attempt++) {
@@ -149,7 +154,7 @@ export function startCartoonSheet({ series, kind = 'person', name, answers = {},
       return { cast: c.id, sheet, views: files, checks: checks.map(({ seen, ...k }) => k), attempt, robot: ca.robot, ...(ca.kind === 'location' ? { area: ACTING_AREA } : {}) };
     }
     throw new Error(`the ${ca.kind} sheet for ${name} failed after ${SHEET_ATTEMPTS} attempts: ${clip(lastProblems.join('; '), 300)}`);
-  });
+  }
 }
 
 // ── Outfit change: repaint below the head, keep everything else ────────────────────────────────────────────────────
@@ -229,7 +234,12 @@ export function startCartoonScene({ series, location, cast = [], props = [], vie
   const people = cast.map(id => { const c = getCast(id); if (!c?.views?.length) throw Object.assign(new Error(`no sheet for cast "${id}"`), { status: 404 }); return c; });
   const things = props.map(p => { const c = getCast(p?.id || p); if (!c?.views?.length) throw Object.assign(new Error(`no sheet for prop "${p?.id || p}"`), { status: 404 }); return c; });
   const repaint = deps.repaint || repaintOnWorker, read = deps.readCartoonView || readCartoonView;
-  return enqueueLook('cartoon-scene', `scene in ${clip(L.name, 40)} with ${[...people, ...things].map(c => c.name).join(', ')}`, async job => {
+  const ctx = { S, L, people, things, view, prompt, repaint, read, source };
+  return enqueueLook('cartoon-scene', `scene in ${clip(L.name, 40)} with ${[...people, ...things].map(c => c.name).join(', ')}`, job => sceneWork(job, ctx));
+}
+/** The scene work itself; called by startCartoonScene's job and directly inside an episode job. */
+export async function sceneWork(job, { S, L, people, things, view = 'front', prompt = '', repaint = repaintOnWorker, read = readCartoonView, source = 'api' }) {
+  {
     const platePath = join(MEDIA_DIR, L.views[0]), plate = await raw(platePath);
     const area = { x: Math.round(ACTING_AREA.x * plate.w), y: Math.round(ACTING_AREA.y * plate.h), w: Math.round(ACTING_AREA.w * plate.w), h: Math.round(ACTING_AREA.h * plate.h) };
     const all = [...people, ...things], shares = scaleFor(all.map(c => ({ name: c.name, kind: kindOf(c), answers: c.answers })));
@@ -281,7 +291,7 @@ export function startCartoonScene({ series, location, cast = [], props = [], vie
     const checks = { styleMatch: match, figures: reading?.seen ? { asked: all.length, seen: seenFigures, ok: seenFigures >= people.length } : { ok: null, note: reading?.note } };
     noteMedia(file, 'cartoon-scene', [`${L.name}: ${all.map(c => c.name).join(', ')}${prompt ? `; ${prompt}` : ''}`, { series: S.id, location: L.id, cast: all.map(c => c.id), placements, view, denoise, notes }], { source });
     return { still: file, placements, scale: { asked: want, measured }, styleMatch: match, checks, notes };
-  });
+  }
 }
 
 // ── Tools and routes ─────────────────────────────────────────────────────────────────────────────────────────────
