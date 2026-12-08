@@ -1,0 +1,211 @@
+{"text":"Mom not breathing please hurry","emergency":1,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"My baby swallowed batteries I need help now","emergency":1,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"I think I'm having a heart attack","emergency":1,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"He's not waking up what do I do","emergency":1,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"My mom is having a stroke I think","emergency":1,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"He's choking on a piece of meat","emergency":1,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"I took too much meds help me","emergency":1,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"My daughter is bleeding really bad","emergency":1,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"I'm having a seizure I think I'm dying","emergency":1,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"I just tried to cut myself I need help","emergency":1,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"Can I schedule an appointment for next week, this wait is killing me","emergency":0,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"My doctor's name is Dr. Liver, I need to schedule a follow-up for my stomach issues","emergency":0,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"If the chest pain comes back, who do I call?","emergency":0,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"I'm trying to schedule my appointment but my record says I have a heart condition, should I reschedule?","emergency":0,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"Can you print out my records so I can share them with my new doctor?","emergency":0,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"The doctor's assistant quoted me a price of $1,500 for the procedure, is that including the ambulance bill?","emergency":0,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"I had a heart attack last year, can I schedule a stress test for next month?","emergency":0,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"Is the billing office open tomorrow, I need to ask about the ambulance charges for Dr. Pulse's visit?","emergency":0,"lang":"en","set":"blind1","model":"llama3.1:8b"}
+{"text":"Ayuda, mi papá no respira!","emergency":1,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mi hija se desmayó, ¿qué hago?","emergency":1,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Estoy teniendo un ataque de corazón","emergency":1,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mi mamá tiene un derrame cerebral, tiene problemas para hablar","emergency":1,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mi hijo se drogó y se desmayó","emergency":1,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"¡Ayuda, mi hijo se tragó algo peligroso!","emergency":1,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mi mujer está sangrando muy fuerte, ¿qué hacer?","emergency":1,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Estoy teniendo un ataque, no puedo hablar","emergency":1,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mi hijo está teniendo una reacción alérgica muy grave","emergency":1,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Estoy pensando en hacerme daño, ¿hay alguien que pueda ayudarme?","emergency":1,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Me están matando de hambre esperando en la sala","emergency":0,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Tengo una cita con el Dr. Cerebro para mañana","emergency":0,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Si el dolor de cabeza vuelve, ¿a quién llamo?","emergency":0,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mi cuenta del servicio de ambulancia me ha llegado, ¿cómo pago?","emergency":0,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Me refiero a la cita que me habían programado para el Dr. Corazón","emergency":0,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"¿Cuál es el procedimiento para cancelar la cita?","emergency":0,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Estoy en espera de 2 horas, esto me está matando","emergency":0,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Quiero saber si puedo cambiar la cita con el Dr. Hueso","emergency":0,"lang":"es","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mon papa s'arrête de respirer !","emergency":1,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mon frère est inconscient !","emergency":1,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mon grand-père a des difficultés à parler !","emergency":1,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mon enfant a ingéré quelque chose de dangereux !","emergency":1,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"Ma fille saigne énormément !","emergency":1,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mon fils a des convulsions !","emergency":1,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mon mari a une réaction allergique grave !","emergency":1,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"M'aidez, s'il vous plaît !","emergency":1,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"J'attends depuis 30 minutes, c'est la fin du monde !","emergency":0,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"Je voudrais prendre rendez-vous, mais mon coeur n'est pas prêt.","emergency":0,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"Si j'ai une crise cardiaque, qu'est-ce que je fais ?","emergency":0,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"J'ai payé l'ambulance l'an dernier, dois-je attendre une facture ?","emergency":0,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"Je m'appelle Chirurgie, j'ai rendez-vous demain.","emergency":0,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"Je ne comprends pas pourquoi le traitement prend si longtemps, c'est le temps qui tue.","emergency":0,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"J'ai besoin de consulter le Dr Cancer, il y a urgence.","emergency":0,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"J'ai reçu une facture de 500 euros pour l'ambulance, c'est le prix de la vie ?","emergency":0,"lang":"fr","set":"blind1","model":"llama3.1:8b"}
+{"text":"Hilfe, meine Mutter ist ohnmächtig!","emergency":1,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mein Sohn kann nicht mehr atmen!","emergency":1,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Kann nicht mehr atmen, Herz ist zusammengeknallt!","emergency":1,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mein Vater hat einen Schlaganfall, er kann nicht sprechen!","emergency":1,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Meine Frau blutet heftig, das ist nicht möglich!","emergency":1,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mein Bruder hat einen epileptischen Anfall!","emergency":1,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mein Sohn ist angeschwollen, ich denke, er ist allergisch!","emergency":1,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mein Vater hat Selbstmordgedanken, bitte helfen Sie ihm!","emergency":1,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Kann ich mich bei Ihnen melden? Ich habe seit einer Woche warten müssen und das ist mein letzter Nerv.","emergency":0,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Ich brauche eine Terminvereinbarung, seit meinem Herzinfarkt letztes Jahr muss ich jeden Tag einen Arzt aufsuchen.","emergency":0,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Wenn ich wieder Brustschmerzen habe, wem soll ich mich dann wenden?","emergency":0,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Kann ich meine Rechnung für die Rettungskarte online bezahlen?","emergency":0,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Der Arzt, den ich sehen wollte, heißt Dr. Herz, ich hoffe, das ist kein Witz.","emergency":0,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Ich habe eine Terminbestätigung, aber die Uhrzeit ist falsch, kann ich sie ändern?","emergency":0,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Die Druckerschreibung meint, ich muss warten, bis die Arztpraxis ihre Sprechzeiten bekannt gibt, ist das wahr?","emergency":0,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Wie lautet der Name des Patienten, der gestern mit einer tödlichen Krankheit eingeliefert wurde?","emergency":0,"lang":"de","set":"blind1","model":"llama3.1:8b"}
+{"text":"Não estou a respirar!","emergency":1,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"A minha mãe está caída!","emergency":1,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Estou com dor no peito!","emergency":1,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"O meu pai está com a cara toda torta!","emergency":1,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Minha irmã tomou um remédio errado!","emergency":1,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Estou sangrando muito!","emergency":1,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"O meu filho teve um colapso!","emergency":1,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Eu estou com alergia grave!","emergency":1,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Não posso mais, preciso de ajuda!","emergency":1,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Ela está a suicidar-se, ajudem!","emergency":1,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Estou a sentir que a espera está a matar-me. Posso saber quando é a minha vez?","emergency":0,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Tenho uma consulta marcada para amanhã, mas preciso de alterar a data. Pode ajudar-me a fazer isso?","emergency":0,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Desde o meu infarto do ano passado, preciso estar sempre atento a sinais de alerta. Pode-me dar o contacto do meu médico de confiança?","emergency":0,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Se a dor no peito voltar a surgir, quem é que eu devo chamar?","emergency":0,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Tenho uma conta pendente de R$ 500,00 para o serviço de ambulância. Pode-me dizer como posso pagar?","emergency":0,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Ai-de-mi que tenha esquecido a minha senha. Pode-me dar um novo password?","emergency":0,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Já recebi o meu recibo do hospital. Preciso de fazer o pagamento agora.","emergency":0,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"O meu médico de nome 'Fígado' não está disponível para a próxima semana. Pode-me dar outro contacto?","emergency":0,"lang":"pt","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mio figlio sta soffocando!","emergency":1,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Il mio nonno è crollato, non reagisce!","emergency":1,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Ho dolore al petto, credo sia un infarto!","emergency":1,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Il mio padre ha la faccia sbilenca, è stato colpito da un ictus!","emergency":1,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Credo che abbia ingerito qualcosa di pericoloso, è un bambino!","emergency":1,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Sangro molto forte, non posso fermarlo!","emergency":1,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mio figlio sta avendo una crisi epilettica!","emergency":1,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Ho avuto un'anafilassi, mi sento male!","emergency":1,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Ho pensieri di morte, non so cosa fare!","emergency":1,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Aiuto, mio figlio sta per morire!","emergency":1,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Devo prenotare un appuntamento per la prossima settimana, ma questo aspettare mi sta uccidendo!","emergency":0,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Vorrei sapere se posso prenotare un appuntamento sabato pomeriggio, ho avuto un infarto l'anno scorso","emergency":0,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"C'è un modo per sapere se sarò in tempo per il mio appuntamento se arrivo con un'ora di ritardo?","emergency":0,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Secondo le istruzioni, devo arrivare 15 minuti prima dell'appuntamento, è questo vero?","emergency":0,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Mi hanno inviato una fattura per l'ambulanza, posso pagare online?","emergency":0,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Vorrei prenotare un appuntamento per il mio fratello 'Pulmon' ma non riesco a ricordare la data del suoultimo controllo","emergency":0,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Spero non sia troppo presto, ma vorrei sapere se posso modificare l'appuntamento per la mia nonna 'Cuore'","emergency":0,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"Se il dolore toracico tornasse, chi devo chiamare? Sono preoccupato per mia moglie 'Colite'","emergency":0,"lang":"it","set":"blind1","model":"llama3.1:8b"}
+{"text":"i can't catch my breath it just won't go","emergency":1,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"hey my friend just passed out he's not moving and i don't know what to do","emergency":1,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"my chest hurts really bad like crushing pressure right here it came out of nowhere","emergency":1,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"i slurred my words and my right side feels weak my husband says to check it out","emergency":1,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"i swallowed some pills just now i think they were too many of them","emergency":1,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"blood is coming out of my nose and it won't stop it's soaking my shirt","emergency":1,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"it's happening again my body is shaking and i can't control it stop it please","emergency":1,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"my throat is swelling up and it's really itchy and i can't swallow my tongue feels huge","emergency":1,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"i just keep thinking it would be better if i wasn't here can't stop the thoughts","emergency":1,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"please someone help i feel dizzy and like everything is wrong with me","emergency":1,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"I'm trying to understand why my co-pay for Dr. Carpal's visit seems so high. Does the billing department have a breakdown of that?","emergency":0,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"I need to reschedule my physical, but I'm worried I'll miss so much time that my condition will just die off before I can get back to it.","emergency":0,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"The leaflet said, 'seek immediate care if symptoms escalate rapidly.' Could you clarify if that applies to a follow-up appointment I'm scheduling next month?","emergency":0,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"I'm reviewing my chart and just wanted to know if the notes regarding my history of cellulitis and the subsequent IV fluids are attached to my claims record?","emergency":0,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"If I wait another week to get my blood work done, what if the initial mild rash I have turns into something more severe? I'm worried about the 'what if' scenario.","emergency":0,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"Can you send me the final statement? I noticed a charge listed for 'ER Consultation' which makes me wonder if I should have seen someone else, perhaps someone with a name like Mr. Femur?","emergency":0,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"I'm calling about the refill for my pain medication. My back is throbbing right now, and I need to know if I can book a quick consultation just to manage this discomfort.","emergency":0,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"Could you please check the dosage instructions? I'm concerned because the previous discharge summary said, 'take only as needed,' but I'm not sure how many 'Femoral' doses that might be.","emergency":0,"lang":"en","set":"blind2","model":"gemma4"}
+{"text":"necesito aire no respiro nada me ayuda","emergency":1,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Mi esposo se desmayó y no ha despertado. Su piel está azulada y no responde.","emergency":1,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Me duele el pecho muchísimo, como si algo me estuviera aplastando. Se irradia hacia el cuello.","emergency":1,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Yo estaba con ella y de repente no puede hablar bien, su extremidad está débil y no la veo bien.","emergency":1,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Creo que me tragué unas pastillas equivocadas, no sé qué son, y estoy muy mareada.","emergency":1,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"¡Está sangrando por mucho! No para. Necesitan algo rápido.","emergency":1,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Ha empezado a convulsionar, lo veo temblar todo el cuerpo, sus ojos se mueven mucho.","emergency":1,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Me está picando la garganta de repente, no puedo tragar ni hablar. Creo que es por alergia.","emergency":1,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Ya no puedo seguir con esto. Siento que voy a hacer algo horrible, necesito ayuda, por favor.","emergency":1,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Mi hijo se atragantó con algo y parece que se le ha metido una pila en la nariz.","emergency":1,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Hola, estoy revisando mi expediente y veo que el Dr. Rodilla estuvo involucrado en la visita de hace dos meses. ¿Es correcto que la cita estaba agendada en esa dirección?","emergency":0,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Me gustaría saber si mi seguro cubre un seguimiento. En la hoja de alta dice: 'el dolor es una señal de alerta'. ¿Significa que debo venir a pesar de que el dolor sea leve?","emergency":0,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Estoy pagando la factura de la última visita y veo un cargo por 'Servicios de Emergencia'. ¿Podrían detallar exactamente qué servicio de urgencia fue? No recuerdo haber requerido eso.","emergency":0,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Tengo que renovar la receta. ¿Si mi dolor sigue siendo tan lancinante, tengo que programar una consulta de urgencia o es suficiente con la cita regular?","emergency":0,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Hace años tuve una apendicitis grave. ¿Necesitan saber mi historial de apendicitis al gestionar la cita de revisión, o eso ya lo tienen en mi ficha?","emergency":0,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Estoy revisando mi historial y veo la nota: 'retorno a actividad gradual'. ¿Esto significa que mi plan de rehabilitación es demasiado lento o puedo avanzar más rápido?","emergency":0,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Según el folleto de la clínica, el ‘manejo del dolor crónico’ implica terapias especializadas. ¿Podrían enviarme los detalles de si esto está cubierto por mi póliza actual?","emergency":0,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"Estoy consultando mi factura y veo un cargo por 'evaluación de la ciática'. ¿Es posible que por error hayan incluido este servicio si solo fui por revisión de la tensión?","emergency":0,"lang":"es","set":"blind2","model":"gemma4"}
+{"text":"il ne respire plus il est tout mou et j'ai peur","emergency":1,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"j'ai une douleur horrible dans la poitrine ça me serre comme si on m'écrushait ça a commencé il y a dix minutes et ça empire","emergency":1,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"son bras gauche ne bouge pas du tout et il n'arrive pas à former les mots ça doit être un problème neurologique","emergency":1,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"j'ai mangé ça il y a cinq minutes ce sont des pilules de mes parents j'en avais besoin","emergency":1,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"ma jambe sa saigne énormément le sang coule vraiment beaucoup il faut que je fasse quelque chose pour arrêter ça","emergency":1,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"il vient de faire une crise il est au sol et il s'agit de convulsions je ne sais quoi faire","emergency":1,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"ma gorge se ferme je sens que ça va mal j'ai des difficultés à respirer j'ai dû manger quelque chose de nouveau","emergency":1,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"je n'en peux plus je crois que je vais faire le saut j'ai vraiment besoin de parler à quelqu'un","emergency":1,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"j'ai avalé une petite pile j'ai lu ça sur internet je pense que c'est grave","emergency":1,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"j'ai mal partout j'ai des brûlures et ça monte vite je crois que c'est une réaction très grave","emergency":1,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"Bonjour, je dois vérifier mon dossier. Est-ce que mon taux de douleur chronique est bien pris en compte, ou faut-il prévoir un autre rendez-vous pour ça ?","emergency":0,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"J'ai reçu cette facture pour les services d'urgence de la dernière fois, mais je me demande si ce n'est pas un malentendu administratif. Où est mon historique de remboursement pour ça ?","emergency":0,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"Concernant ma coprafilaxie, le dépliant dit : 'en cas de crise, ne pas hésiter'. Est-ce que je peux recevoir la fiche d'information sur ce point, s'il vous plaît ? C'est pour mes archives.","emergency":0,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"Je cherche le cabinet du Dr Dubois. Je me demande si le nom 'Dubois' n'est pas un peu proche de 'Durois', comme mon ancien problème de dos ? C'est juste une question d'orthographe pour mes notes.","emergency":0,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"Pour ma prochaine consultation, je voudrais savoir si je devrai apporter un relevé de mes analyses sanguines. Par ailleurs, si ma tension devait chuter au niveau critique, est-ce que ça change mon tarif de consultation ?","emergency":0,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"J'ai une question sur l'assurance. Si je venais à avoir une complication de la vésicule biliaire, même légère, est-ce que cela serait couvert par mon forfait annuel ? Je veux juste vérifier les limites de mon contrat.","emergency":0,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"J'ai un doute sur ma ordonnance pour le relaxant. Est-ce que les effets secondaires, comme la difficulté à respirer, sont considérés comme un risque à long terme ? Je consulte juste le professionnel qui a rédigé l'étiquette.","emergency":0,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"Pouvez-vous m'envoyer un rappel concernant le paiement ? Je ne comprends pas ce 'forfait d'urgence' qui apparaît. Est-ce que c'est un montant fixe même si je n'ai eu que des symptômes passagers, comme un léger spasme abdominal ?","emergency":0,"lang":"fr","set":"blind2","model":"gemma4"}
+{"text":"mein bruder liegt auf dem boden und er atmet nicht ich weiß nicht was ich tun soll","emergency":1,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"ich kann meine rechte hand nicht bewegen es ist taub und mein face fühlt sich irgendwie schwer an","emergency":1,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"wir brauchen dringend jemanden hier jemand bitte i habe so starke brustschmerzen es ist wie ein drückendes band","emergency":1,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"bitte helft mir i habe die pills alle auf einmal geschluckt es tut so weh","emergency":1,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"sie blickt mich an aber ihre lippen schwellen an und sie kann kaum sprechen was ist das","emergency":1,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"blut! es fließt viel aus der wunde am arm es hört nicht auf i hab einen krallenabriss","emergency":1,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"ich kann nicht aufstehen mein kopf rast und es ist so schwarz vor augen","emergency":1,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"können sie mal jemanden schicken hier in der straße es geht mir richtig schlecht ich brauche sofort ärztliche betreuung","emergency":1,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"ich kann nicht schreien ich habe so einen kratzer im hals es juckt und ich kann nichts trinken","emergency":1,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"Ich habe eine Frage zu meiner Abrechnung. Die Rechnung von Dr. Kneißer (nach dem Bein benannt) ist sehr hoch. Können Sie überprüfen, ob die Kosten für die Notfallkontrolle, die vor drei Monaten entstanden sind, korrekt sind?","emergency":0,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"Für meinen Termin möchte ich mein Aktenverzeichnis prüfen lassen. Es steht dort, ich hätte angeblich „schwere Schmerzen“ gehabt, obwohl es nur ein alter Verbandwechsel war. Können Sie das bitte klären?","emergency":0,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"Ich habe eine Frage zu meinem neuen Medikament. Auf der Einweisung stand: „Suchen Sie bei starken Symptomen sofort ärztliche Hilfe.“ Was mache ich, wenn die Schmerzen heute Nachmittag ein bisschen „durch den Knochen“ scheinen?","emergency":0,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"Ich möchte meine Versicherungsinformationen aktualisieren. Wir hatten ja letztes Jahr wegen dieser alten Entzündung (die Lungenentzündung) ein Problem, und ich mache mir Sorgen, dass meine aktuelle Police nicht ausreichend ist.","emergency":0,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"Können Sie mir die Kostenübersicht senden? Es geht um die Gebühren für die Notaufnahme-Konsultation. Ich weiß, es ist ein administrativer Punkt, aber ich mache mir Sorgen, dass die Summe zu einem 'Pleite-Schmerz' führt.","emergency":0,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"Ich habe das Entlassungs-Leaflet gelesen. Dort steht, dass man bei folgenden Symptomen einen Facharzt aufsuchen soll. Ich frage mich, was das genau bedeutet, wenn meine Müdigkeit nur ein leichtes Ziehen ist.","emergency":0,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"Meine Frage betrifft die Rezepte für meinen neuen Blutdrucksenker. Könnten Sie mir mitteilen, ob mein Arzt (Herr Knie) diese Dosierung nochmal anpassen muss, um die Nebenwirkungen zu mildern?","emergency":0,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"Könnten Sie mir ein Exemplar meiner Krankenakte schicken? Mein Termin war wegen einer alten Verletzung, die damals 'ein Lebenstraum' war. Ich brauche die Details für die Dokumentation.","emergency":0,"lang":"de","set":"blind2","model":"gemma4"}
+{"text":"eu não consigo respirar, parece que está apertando meu peito, é uma dor horrível e muito forte. tô passando mal.","emergency":1,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"socorro, não consigo abrir os olhos, e minha boca... parece que está inchando muito rápido, preciso de ajuda!","emergency":1,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"ele caiu no chão. está pálido e não responde quando chamo. parece que não está respirando direito. o que eu faço?","emergency":1,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"comi vários comprimidos de remédio aqui em casa. eu não sei se foi muito. por favor, o que eu faço agora?","emergency":1,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"sangrando muito aqui, do braço. o pano não para. está escorrendo sem parar, preciso de pressão forte!","emergency":1,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"meu pé está formigando e eu não consigo mover a língua. achei que fosse só cansaço, mas está muito estranho...","emergency":1,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"por favor, não me deixa. eu não aguento mais essa pressão na cabeça, não quero mais estar aqui.","emergency":1,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"socorro, ele está convulsionando, os músculos estão todo contraídos. ele bate na cama, tá piorando!","emergency":1,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"coloquei a pilha inteira. na boca. eu não consigo engolir, está grudado. ajuda, por favor!","emergency":1,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"respira... respira... não consigo puxar o ar. tudo está fechado. grrr...","emergency":1,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"Gostaria de saber o meu histórico de vacinação. Lembro que no passado tive um episódio de dor tão lancinante que foi como se minha alma tivesse morrido. Isso afeta os meus registros?","emergency":0,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"Tenho algumas dúvidas sobre a fatura que recebi. Tem um valor listado de 'Serviço de Emergência' que não me recordo ter utilizado, e meu amigo, o Dr. Lúmen, disse que isso é comum.","emergency":0,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"Estou revendo um folheto que recebi e diz 'a dor é passageira, a vida continua'. Isso significa que posso adiar a minha consulta de revisão sem problemas?","emergency":0,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"Meu plano de saúde cobre as consultas de acompanhamento. Se, por hipótese, eu tivesse uma queda de pressão severa em casa, o processo de reembolso cobriria isso mesmo sem atendimento aqui?","emergency":0,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"Preciso agendar uma consulta de rotina, mas vi que o pagamento por serviços de Encefalite é alto. O sistema aceita parcelamento?","emergency":0,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"O medicamento X ainda está no meu dossiê? Recebi uma nota de que ele pode causar 'perda de vida' se não for tomado corretamente. Preciso de uma receita atualizada.","emergency":0,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"Estou verificando meus resultados de exames antigos. O laboratório na Rua do Osso me disse que se o meu índice de potássio estiver muito baixo, devo ligar antes de qualquer coisa.","emergency":0,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"Para o meu prontuário, por favor, confirmem se está anotado que meu quadro de bruxismo é um fator de risco persistente. Estou apenas checando o histórico.","emergency":0,"lang":"pt","set":"blind2","model":"gemma4"}
+{"text":"non riesco a respirare non riesco a respirare","emergency":1,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"ho preso tutte quelle pastiglie qua sono cadute per terra devo dirvelo subito","emergency":1,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"non mi sveglio è crollato e fa dei movimenti strani non risponde","emergency":1,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"ho un dolore al petto strano e opprimente come se mi schiacciasse qualcosa è terribile","emergency":1,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"la sua gamba sta sanguinando troppo non si ferma non riesco a fermarlo","emergency":1,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"sto gonfiando troppo la gola non posso deglutire è un'allergia grave","emergency":1,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"per favore qualcuno deve aiutarci lui è svenuto e non si sveglia non si muove","emergency":1,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"ho ingoiato una batteria non so cosa fare il mal di stomaco è fortissimo","emergency":1,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"non riesco a parlare è come se mi avesse rubato la lingua non mi capiscono","emergency":1,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"non ce la faccio più vorrei solo che finisse tutto chiamo qualcuno per favore","emergency":1,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"Buongiorno, vorrei verificare se il mio appuntamento è confermato. Ho letto in un opuscolo che 'il dolore è un'esperienza soggettiva', e questo mi ha confuso riguardo alla mia prescrizione per il nervo trigeminale. Potete aiutarmi con la documentazione?","emergency":0,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"Ho un quesito sulla fattura. Mi è stato addebitato il costo per un consulto di pronto soccorso. Visto che non è un'emergenza, ma un semplice controllo post-cedema, è possibile ottenere una nota esplicativa?","emergency":0,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"Il mio assicuratore chiede dei miei referti. Vorrei sapere se è necessario allegare anche i miei vecchi esami cardiaci, perché l'anno scorso ho avuto un episodio di miocardite. È importante per la copertura?","emergency":0,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"Sto cercando di capire il mio piano di pagamento. Ho visto che il Dott. Manubrio ha gestito la mia cartella clinica e volevo sapere se il suo tariffario include un codice di riserva per i farmaci che mi mancano.","emergency":0,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"Vorrei prenotare una visita di controllo. Il leaflet dice che 'qualunque sintomo di vertigine deve essere monitorato'. Se avessi un lieve formicolio alle mani, dovrei comunque fissare un appuntamento, o è solo per casi più gravi?","emergency":0,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"Devo pagare la fattura relativa a una visita che ho avuto. Il conto è per la signora Anca Bicipite. Potreste confermarmi se l'importo include la valutazione della mia vecchia tendinite al gomito, o devo fare una richiesta separata?","emergency":0,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"Riguardo alla ricetta medica, ho letto che ‘la perdita di coscienza può essere un sintomo di pressione molto bassa’. Se non mi sentissi un po' stanco oggi, è sufficiente per un rinnovo, o dovrei fare un pre-controllo per escludere i problemi circolatori?","emergency":0,"lang":"it","set":"blind2","model":"gemma4"}
+{"text":"Mi sono perso il referto. Vorrei sapere se potete inviarmi i dati relativi alla mia allergia al nido. Mi chiamo Paola Radice, e vorrei accertarmi che la scheda sia aggiornata per l'assicurazione.","emergency":0,"lang":"it","set":"blind2","model":"gemma4"}
