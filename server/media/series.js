@@ -470,6 +470,18 @@ export function setCastFaces(id, faces) {
   db.prepare(`UPDATE series_cast SET faces = ?, updated_at = ? WHERE id = ?`).run(faces ? JSON.stringify(faces) : null, Date.now(), String(id));
   return getCast(id);
 }
+const allCastFaces = () => db.prepare(`SELECT id, name, faces FROM series_cast WHERE faces IS NOT NULL`).all().map(r => ({ ...r, faces: JSON.parse(r.faces) }));
+/**
+ * Every other Cast member's face references, for the look-alike margin (2026-12-07): [{id, name, refs}] with at least 3
+ * references each. A source that fails gives [] (the check then runs without the margin) rather than failing the check.
+ */
+export function otherCastFaces(id, { all = allCastFaces } = {}) {
+  try {
+    return all().filter(r => r.id !== id && Array.isArray(r.faces?.features) && r.faces.features.length >= 3)
+      .map(r => ({ id: r.id, name: r.name, refs: r.faces.features }));
+  } catch (e) { console.error(`[series] other cast faces: ${e.message}`); return []; }
+}
+
 /** The trigger word a LoRA was trained on, with the class word, for the front of a prompt. */
 export const castTrigger = c => (c?.lora?.token ? `${c.lora.token} ${String(c.answers?.presentation || (c.kind === 'product' ? 'product' : 'person')).toLowerCase()}` : '');
 /** The LoRA a still loads for these cast entries: the first one that has one (SDXL stills load one LoRA). */
