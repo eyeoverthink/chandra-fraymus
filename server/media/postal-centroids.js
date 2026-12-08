@@ -135,16 +135,65 @@ const PT = `10-19:38.72,-9.14;20-21:39.24,-8.69;22-23:39.60,-8.40;24:39.74,-8.81
 4000:41.150,-8.610;4050:41.150,-8.620;4100:41.160,-8.650;4150:41.155,-8.665;4200:41.175,-8.600;4250:41.175,-8.630;4300:41.150,-8.585;4350:41.165,-8.590;4400:41.130,-8.610;4450:41.185,-8.690`;
 // keys keep their own width (2, 3 or 4 digits): a range "10-19" repeats one point for each 2-digit prefix
 const parsePrefixes = s => { const out = {}; for (const e of s.split(';').map(x => x.trim()).filter(Boolean)) { const [keys, ll] = e.split(':'); const [lat, lng] = ll.split(',').map(Number); const [a, b = a] = keys.split('-'); for (let n = Number(a); n <= Number(b); n++) out[String(n).padStart(a.length, '0')] = [lat, lng]; } return out; };
+// ── round 8 (2026-12-08): the United Kingdom, Brazil and South Korea ─────────────────────────────────────────────────
+// The R8 audit found distance sort off for a Manchester GP, a São Paulo clinic group and a Seoul dermatology group. The
+// same kind of hand-written table, same disclaimer on the page ("distances are approximate"), same licence note as above
+// (public coordinates of each area's main town or district, compiled by hand; no dataset copied):
+//   GB: every postcode area (the letters: M, SW, EH…) at its main town, plus the Manchester districts M1–M40 (outward
+//       code) so practices inside one city sort; a visitor's code is read by outward code, else area.
+//   BR: CEP by its first two digits (the sub-region: 01–05 and 08 are São Paulo city's centre / north / east / south /
+//       west / far east, 20–23 Rio's zones …), at the sub-region's main city or district.
+//   KR: the 5-digit postal code by its first two digits (01–08 are Seoul's districts: 06 Gangnam/Seocho, 05 Songpa/
+//       Gwangjin/Gangdong, 04 Mapo/Yongsan/Jung …; 10–18 Gyeonggi, 21–23 Incheon, 46–49 Busan, 63 Jeju …).
+// Two clinics in the same prefix tie and keep their order, as elsewhere. Upgrade path: true postcode-area centroids
+// (ONS Postcode Directory, OGL; IBGE / Correios CEP; Korea Post zone data) in the same format.
+const GB = `AB:57.15,-2.10;AL:51.75,-0.34;B:52.48,-1.90;BA:51.38,-2.36;BB:53.75,-2.48;BD:53.79,-1.75;BH:50.72,-1.88;BL:53.58,-2.43;BN:50.83,-0.14;BR:51.40,0.02;BS:51.45,-2.59;BT:54.60,-5.93;
+CA:54.89,-2.94;CB:52.21,0.12;CF:51.48,-3.18;CH:53.19,-2.89;CM:51.74,0.47;CO:51.89,0.90;CR:51.37,-0.10;CT:51.28,1.08;CV:52.41,-1.51;CW:53.10,-2.44;
+DA:51.45,0.22;DD:56.46,-2.97;DE:52.92,-1.48;DG:55.07,-3.61;DH:54.78,-1.57;DL:54.52,-1.55;DN:53.52,-1.13;DT:50.71,-2.44;DY:52.51,-2.09;
+E:51.53,-0.03;EC:51.52,-0.09;EH:55.95,-3.19;EN:51.65,-0.08;EX:50.72,-3.53;FK:56.00,-3.78;FY:53.82,-3.05;G:55.86,-4.25;GL:51.86,-2.24;GU:51.24,-0.57;
+HA:51.58,-0.34;HD:53.65,-1.78;HG:53.99,-1.54;HP:51.75,-0.47;HR:52.06,-2.72;HS:58.21,-6.39;HU:53.74,-0.33;HX:53.72,-1.86;IG:51.56,0.08;IP:52.06,1.15;IV:57.48,-4.22;
+KA:55.61,-4.50;KT:51.41,-0.30;KW:58.98,-2.96;KY:56.11,-3.16;L:53.41,-2.98;LA:54.05,-2.80;LD:52.24,-3.38;LE:52.64,-1.13;LL:53.32,-3.83;LN:53.23,-0.54;LS:53.80,-1.55;LU:51.88,-0.42;
+M:53.48,-2.24;ME:51.39,0.50;MK:52.04,-0.76;ML:55.79,-3.99;N:51.57,-0.11;NE:54.98,-1.61;NG:52.95,-1.15;NN:52.24,-0.90;NP:51.58,-3.00;NR:52.63,1.30;NW:51.55,-0.19;
+OL:53.54,-2.12;OX:51.75,-1.26;PA:55.85,-4.42;PE:52.57,-0.24;PH:56.40,-3.43;PL:50.38,-4.14;PO:50.82,-1.09;PR:53.76,-2.70;RG:51.45,-0.97;RH:51.24,-0.17;RM:51.58,0.18;
+S:53.38,-1.47;SA:51.62,-3.94;SE:51.47,-0.06;SG:51.90,-0.20;SK:53.41,-2.15;SL:51.51,-0.60;SM:51.36,-0.19;SN:51.56,-1.78;SO:50.91,-1.40;SP:51.07,-1.79;SR:54.91,-1.38;SS:51.54,0.71;ST:53.00,-2.18;SW:51.46,-0.17;SY:52.71,-2.75;
+TA:51.02,-3.10;TD:55.62,-2.81;TF:52.68,-2.45;TN:51.20,0.27;TQ:50.46,-3.53;TR:50.26,-5.05;TS:54.57,-1.23;TW:51.45,-0.33;UB:51.53,-0.42;W:51.51,-0.20;WA:53.39,-2.59;WC:51.52,-0.12;WD:51.66,-0.40;WF:53.68,-1.50;WN:53.55,-2.63;WR:52.19,-2.22;WS:52.59,-1.98;WV:52.59,-2.13;YO:53.96,-1.08;ZE:60.15,-1.15;
+M1:53.479,-2.236;M2:53.481,-2.245;M3:53.484,-2.252;M4:53.485,-2.228;M8:53.510,-2.234;M9:53.521,-2.200;M11:53.479,-2.180;M12:53.465,-2.205;M13:53.461,-2.225;M14:53.446,-2.225;M15:53.465,-2.250;M16:53.455,-2.270;
+M18:53.461,-2.170;M19:53.437,-2.193;M20:53.420,-2.230;M21:53.442,-2.275;M22:53.390,-2.255;M23:53.400,-2.285;M40:53.510,-2.185`;
+const BR = `01:-23.548,-46.636;02:-23.495,-46.625;03:-23.545,-46.570;04:-23.610,-46.660;05:-23.560,-46.700;06:-23.530,-46.790;07:-23.460,-46.530;08:-23.540,-46.450;09:-23.660,-46.530;
+11:-23.96,-46.33;12:-23.18,-45.88;13:-22.90,-47.06;14:-21.18,-47.81;15:-20.82,-49.38;16:-21.21,-50.43;17:-22.32,-49.07;18:-23.50,-47.46;19:-22.12,-51.39;
+20:-22.906,-43.180;21:-22.880,-43.330;22:-22.970,-43.190;23:-22.900,-43.560;24:-22.89,-43.11;25:-22.51,-43.18;26:-22.76,-43.45;27:-22.52,-44.10;28:-21.75,-41.32;29:-20.32,-40.34;
+30:-19.92,-43.94;31:-19.86,-43.95;32:-19.93,-44.05;33:-19.46,-44.25;34:-19.98,-43.85;35:-19.47,-42.54;36:-21.76,-43.35;37:-21.55,-45.43;38:-18.92,-48.28;39:-16.73,-43.86;
+40:-12.97,-38.50;41:-12.95,-38.43;42:-12.70,-38.32;43:-12.60,-38.97;44:-12.27,-38.97;45:-14.86,-40.84;46:-12.56,-41.39;47:-12.15,-45.00;48:-9.41,-40.50;49:-10.91,-37.07;
+50:-8.05,-34.90;51:-8.12,-34.91;52:-8.01,-34.86;53:-7.99,-34.85;54:-8.18,-35.00;55:-8.28,-35.97;56:-9.39,-40.50;57:-9.66,-35.73;58:-7.12,-34.86;59:-5.79,-35.21;
+60:-3.73,-38.52;61:-3.74,-38.65;62:-3.69,-40.35;63:-7.21,-39.32;64:-5.09,-42.80;65:-2.53,-44.30;66:-1.45,-48.49;67:-5.37,-49.12;68:-2.44,-54.71;69:-3.12,-60.02;
+70:-15.79,-47.88;71:-15.83,-48.05;72:-15.88,-48.10;73:-15.54,-47.33;74:-16.68,-49.25;75:-16.33,-48.95;76:-17.79,-50.92;77:-10.18,-48.33;78:-15.60,-56.10;79:-20.47,-54.62;
+80:-25.43,-49.27;81:-25.50,-49.29;82:-25.39,-49.25;83:-25.53,-49.20;84:-25.09,-50.16;85:-25.39,-51.46;86:-23.31,-51.16;87:-23.42,-51.94;88:-27.59,-48.55;89:-26.30,-48.85;
+90:-30.03,-51.23;91:-30.06,-51.17;92:-29.92,-51.18;93:-29.69,-51.13;94:-29.94,-50.99;95:-29.17,-51.18;96:-31.77,-52.34;97:-29.69,-53.80;98:-28.26,-52.41;99:-27.63,-52.27`;
+const KR = `01:37.655,127.050;02:37.590,127.040;03:37.590,126.950;04:37.550,126.960;05:37.520,127.110;06:37.495,127.040;07:37.530,126.870;08:37.480,126.900;
+10:37.70,126.80;11:37.74,127.10;12:37.56,127.25;13:37.42,127.13;14:37.48,126.80;15:37.35,126.88;16:37.27,127.02;17:37.23,127.25;18:37.05,127.00;
+21:37.50,126.72;22:37.45,126.68;23:37.70,126.50;24:37.88,127.73;25:37.75,128.90;26:37.34,127.92;27:36.99,127.93;28:36.64,127.49;29:36.40,127.60;
+30:36.48,127.29;31:36.81,127.11;32:36.27,127.15;33:36.78,126.45;34:36.33,127.43;35:36.35,127.35;36:36.57,128.73;37:36.02,129.34;38:35.85,129.21;39:36.12,128.34;
+40:36.41,128.16;41:35.88,128.61;42:35.84,128.59;43:35.77,128.46;44:35.54,129.32;45:35.56,129.12;46:35.23,129.01;47:35.18,129.07;48:35.15,129.11;49:35.10,128.99;
+50:35.30,128.90;51:35.23,128.68;52:35.18,128.11;53:34.88,128.62;54:35.82,127.11;55:35.42,127.00;56:35.43,126.70;57:34.95,127.49;58:34.81,126.39;59:34.76,127.66;
+60:34.61,127.28;61:35.16,126.88;62:35.13,126.88;63:33.49,126.53`;
+// keys are the area or outward code itself (letters and digits), not a numeric range
+const parseKeys = s => Object.fromEntries(s.split(';').map(x => x.trim()).filter(Boolean).map(e => { const [k, ll] = e.split(':'); return [k, ll.split(',').map(Number)]; }));
+
 /** National postcode tables: country → { label, unit, pattern (what a valid code looks like), prefixes }. */
 export const NATIONAL_POSTAL = {
   DE: { label: 'Germany: Leitregionen, Berlin by 3-digit district (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parsePrefixes(DE) },
   PT: { label: 'Portugal: CP4 districts in Lisbon and Porto, else 2-digit regions (approximate)', unit: 'km', pattern: '^\\d{4}(-?\\d{3})?$', prefixes: parsePrefixes(PT) },
+  // round 8: alpha tables are read by outward code, then by area letters (GB); the others by their digit prefix
+  GB: { label: 'United Kingdom: postcode areas, Manchester by district (approximate)', unit: 'km', pattern: '^[A-Z]{1,2}\\d[A-Z\\d]?(\\d[A-Z]{2})?$', prefixes: parseKeys(GB), alpha: true },
+  BR: { label: 'Brazil: CEP sub-regions by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}(-?\\d{3})?$', prefixes: parseKeys(BR) },
+  KR: { label: 'South Korea: postal zones by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parseKeys(KR) },
 };
 /** A postcode's point in a national table: its longest known prefix, or null (also null when the code is not that country's format). */
 export function nationalLookup(country, code) {
   const t = NATIONAL_POSTAL[String(country || '').toUpperCase()];
   const k = String(code ?? '').toUpperCase().replace(/\s+/g, '');
   if (!t || !new RegExp(t.pattern).test(k)) return null;
+  if (t.alpha) { const out = k.length > 4 ? k.slice(0, -3) : k; return t.prefixes[out] || t.prefixes[out.replace(/\d.*$/, '')] || null; }
   const digits = k.replace(/\D/g, '');
   for (let n = digits.length; n > 0; n--) if (t.prefixes[digits.slice(0, n)]) return t.prefixes[digits.slice(0, n)];
   return null;

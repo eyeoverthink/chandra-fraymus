@@ -209,8 +209,13 @@ export function confirmPlaceholder(slug, { collection, id, path = '', field = nu
     .run(r.slug, String(collection), item ?? null, path ? String(path).slice(0, 300) : null, field ? String(field).slice(0, 120) : null, by, Date.now());
   const drop = node => {
     if (!isObj(node) || node.placeholder == null) throw err(`nothing to confirm at ${collection}/${id} ${path || '(item)'}`, 404);
+    // round 8: what a person confirmed is remembered (node.confirmed), so a confirmed sample's claims (a spa, a
+    // service) count as the business's own and claimProblems no longer refuses them
+    const was = node.placeholder;
     if (field && Array.isArray(node.placeholder)) { node.placeholder = node.placeholder.filter(f => f !== field); if (!node.placeholder.length) delete node.placeholder; }
     else delete node.placeholder;
+    const fields = field ? [field] : was === true ? true : Array.isArray(was) ? was : true;
+    node.confirmed = node.confirmed === true || fields === true ? true : [...new Set([...(Array.isArray(node.confirmed) ? node.confirmed : []), ...fields])];
   };
   if (collection === 'site') {
     const base = JSON.parse(r.spec);

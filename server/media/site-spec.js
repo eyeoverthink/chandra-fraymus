@@ -16,8 +16,9 @@
 // Without a model, a locale the starters do not cover stays missing and the build fails with the list of strings —
 // never an English fallback.
 import { join } from 'node:path';
-import { buildSite, copyPrompt, eachLocalised, cellText, isUntranslated, missingUiStrings, placeholderList, runQualityGate, SiteBuildError, UI_STRINGS } from './site-builder.js';
+import { buildSite, claimsIn, copyPrompt, eachLocalised, cellText, isUntranslated, missingUiStrings, placeholderList, runQualityGate, SiteBuildError, UI_STRINGS } from './site-builder.js';
 import { artPhoto, clinicSetting, detectSetting, initialsOf, OUTDOOR_SETTINGS, propertySetting } from './site-art.js';
+import { embeddingEvidence, localEmbedder, pickKind, scoreKinds } from './site-classify.js';
 import { emergencyText } from './emergency-numbers.js';
 import { pickZipTable } from './zip-centroids.js';
 
@@ -88,8 +89,28 @@ const FUNCTION_WORDS = {
   vi: 'và của tại cho với các những một là ở',
   ht: 'ak nan pou yon ki se lan sou',
   af: 'en die van met vir in op is ons elke',
+  nb: 'og i på med til av en et er vår hver som for over ved fra',
+  pl: 'i w na z do się jest dla od po przy nasz nasza każdy',
 };
-const FW = Object.fromEntries(Object.entries(FUNCTION_WORDS).map(([k, v]) => [k, new Set(v.split(' '))]));
+// round 8: short brief strings (an amenity, a tagline) often carry one or no function word ("Rooftop mezcal bar" in an
+// es/en brief was filed as Spanish; "Twenty rooms above the Geirangerfjord." in an nb/en brief as Norwegian). Common
+// words of the trade count too, and one clear point is enough when no other language scores any.
+const LEXICON = {
+  en: 'room rooms suite suites rooftop bar bicycles bicycle borrow pool cellar tastings tasting view views garden terrace breakfast free twenty twelve ten eight six five four three two one above under below beachfront beach resort horizon hot springs cedar baths tents tent edge vineyard vineyards mountains mountain house houses kept quietly well small family care clinic clinics doctor near quiet sea lake old town street walk walks open daily night nights wine estate lodge',
+  es: 'habitación habitaciones doce diez ocho casona colonia bicicletas terraza piscina desayuno vistas playa cerca casa casas jardín bodega viñedos montaña noche noches clínica médico',
+  fr: 'chambres chambre douze dix huit maison maisons terrasse piscine petit-déjeuner vue plage jardin vignes vignoble montagne nuit nuits clinique médecin lac',
+  pt: 'quartos quarto doze dez casa casas terraço piscina café vista praia jardim vinhas montanha noite noites clínica médico',
+  it: 'camere camera dodici dieci casa terrazza piscina colazione vista spiaggia giardino vigne montagna notte notti',
+  de: 'zimmer zwölf zehn haus häuser terrasse frühstück blick strand garten berge nacht nächte praxis klinik',
+  nl: 'kamers kamer twaalf tien huis huizen terras ontbijt uitzicht strand tuin nacht',
+  nb: 'rom tjue tolv ti hus terrasse frokost utsikt strand hage fjell natt netter',
+  af: 'kamers twaalf tien huis wingerde wynlandgoed berge nag',
+  pl: 'pokoje pokój dwanaście dom taras śniadanie widok plaża ogród noc przychodnia lekarz',
+};
+const FW = Object.fromEntries(Object.entries(FUNCTION_WORDS).map(([k, v]) => [k, new Set([...v.split(' '), ...(LEXICON[k] || '').split(' ').filter(Boolean)])]));
+FW.no = FW.nb; FW.nn = FW.nb;
+// letters that point to one language among the site's Latin-script locales (half a point each, at most one point)
+const LETTER_CUES = { es: /[ñ¿¡]/giu, pt: /[ãõ]/giu, de: /[ß]/giu, pl: /[ąćęłńśźż]/giu, nb: /[æøå]/giu, da: /[æøå]/giu, sv: /[åäö]/giu, tr: /[ğış]/giu };
 /** The site locale (one of codes) a string is written in, or def when that is not clear. */
 export function detectLang(text, codes = [], def = codes[0] || 'en') {
   const s = String(text || '');
@@ -106,9 +127,11 @@ export function detectLang(text, codes = [], def = codes[0] || 'en') {
   if (script !== 'latn') return cands.includes(def) ? def : cands[0];
   // several Latin-script locales: count function words; a clear winner (two or more, more than any other) wins
   const words = s.toLowerCase().match(/\p{L}+/gu) || [];
-  const score = c => words.filter(w => FW[String(c).split('-')[0]]?.has(w)).length + (String(c).startsWith('vi') ? (s.match(/[ăâđêôơư]/giu) || []).length : 0);
+  const cue = c => { const re = LETTER_CUES[String(c).split('-')[0]]; return re ? Math.min(1, (s.match(re) || []).length * 0.5) : 0; };
+  const score = c => words.filter(w => FW[String(c).split('-')[0]]?.has(w)).length + cue(c) + (String(c).startsWith('vi') ? (s.match(/[ăâđêôơư]/giu) || []).length : 0);
   const ranked = cands.map(c => [c, score(c)]).sort((a, b) => b[1] - a[1]);
-  if (ranked[0][1] >= 2 && ranked[0][1] > ranked[1][1]) return ranked[0][0];
+  // a clear winner: two points ahead of nothing, or (round 8) one point when no other language scores at all
+  if ((ranked[0][1] >= 2 && ranked[0][1] > ranked[1][1]) || (ranked[0][1] >= 1 && ranked[1][1] === 0)) return ranked[0][0];
   return cands.includes(def) ? def : ranked[0][0];
 }
 const regionName = (code, lang) => { try { return new Intl.DisplayNames([lang], { type: 'region' }).of(String(code).toUpperCase()) || code; } catch { return code; } };
@@ -132,6 +155,10 @@ const SCENE = {
   savanna: T('a canvas tent among acacia trees on a golden plain', 'une tente de toile parmi les acacias, sur une plaine dorée', 'una tienda de lona entre acacias, en una llanura dorada'),
   japan: T('a timber inn with a tiled roof, a red torii gate and maple trees', 'une auberge en bois au toit de tuiles, un torii rouge et des érables', 'una posada de madera con tejado de tejas, un torii rojo y arces'),
   eurocity: T('stone townhouses with iron balconies on a city street', 'des immeubles en pierre à balcons de fer forgé, sur une rue de la ville', 'casas de piedra con balcones de hierro en una calle de la ciudad'),
+  // round 8
+  vineyard: T('a white gabled farmhouse among rows of vines, mountains behind', 'une ferme blanche à pignon parmi les rangs de vigne, des montagnes à l’arrière-plan', 'una casa blanca con frontón entre hileras de viñas, con montañas al fondo'),
+  fjord: T('a timber hotel above a fjord between steep cliffs, with a waterfall', 'un hôtel en bois au-dessus d’un fjord entre des falaises abruptes, avec une cascade', 'un hotel de madera sobre un fiordo entre acantilados, con una cascada'),
+  gulf: T('a beach resort with palms, glass towers on the skyline and a dhow on the water', 'un complexe en bord de plage avec des palmiers, des tours de verre à l’horizon et un boutre sur l’eau', 'un complejo junto a la playa con palmeras, torres de cristal en el horizonte y un dhow en el agua'),
 };
 const COMMON = {
   home: T('Home', 'Accueil', 'Inicio'),
@@ -165,7 +192,8 @@ const HOSP = {
   roomsHero: T('Where you will sleep', 'Où vous dormirez', 'Dónde dormirá'),
   roomsText: T('Every room has a good bed, blackout curtains and a desk. Rates are per room and night.', 'Chaque chambre a un bon lit, des rideaux occultants et un bureau. Les tarifs s’entendent par chambre et par nuit.', 'Todas las habitaciones tienen una buena cama, cortinas opacas y escritorio. Las tarifas son por habitación y noche.'),
   expTitle: T('Experiences', 'Expériences', 'Experiencias'),
-  expDesc: T('Dining, spa and the small things that make a stay at {brand}.', 'Table, spa et les petites attentions d’un séjour chez {brand}.', 'Restaurante, spa y los pequeños detalles de una estancia en {brand}.'),
+  // round 8: names no amenity (R8: "Restaurante, spa y…" for a hotel with neither); the list on the page says what there is
+  expDesc: T('What a stay at {brand} includes, and the small things that make it.', 'Ce que comprend un séjour chez {brand}, et les petites attentions qui le font.', 'Lo que incluye una estancia en {brand} y los pequeños detalles que la hacen.'),
   expHero: T('What you will find in every house', 'Ce que vous trouverez dans chaque maison', 'Lo que encontrará en cada casa'),
   amenTitle: T('In every hotel', 'Dans chaque hôtel', 'En todos los hoteles'),
   amen: [
@@ -269,7 +297,7 @@ const KINDS = {
     introTitle: T('A Japanese inn, kept with care', 'Une auberge japonaise, tenue avec soin', 'Una posada japonesa, cuidada con esmero'),
     introText: T('The inn is small enough that the people who greet you know your name. Rooms are quiet, futons are laid out at night and dinner follows the season.', 'L’auberge est assez petite pour qu’on vous appelle par votre nom à l’accueil. Les chambres sont calmes, les futons sont installés le soir et le dîner suit la saison.', 'La posada es lo bastante pequeña para que quienes le reciben sepan su nombre. Las habitaciones son tranquilas, los futones se preparan por la noche y la cena sigue la temporada.'),
     roomsText: T('Rooms are laid out the Japanese way: tatami floors, futons made up in the evening and a low table. Rates are per room and night.', 'Les chambres sont aménagées à la japonaise : tatamis, futons préparés le soir et table basse. Les tarifs s’entendent par chambre et par nuit.', 'Las habitaciones son de estilo japonés: suelo de tatami, futones preparados por la noche y mesa baja. Las tarifas son por habitación y noche.'),
-    expDesc: T('Baths, dinner and the small things that make a stay at {brand}.', 'Bains, dîner et les petites attentions d’un séjour chez {brand}.', 'Baños, cena y los pequeños detalles de una estancia en {brand}.'),
+    expDesc: T('The inn, its rooms and the small things that make a stay at {brand}.', 'L’auberge, ses chambres et les petites attentions d’un séjour chez {brand}.', 'La posada, sus habitaciones y los pequeños detalles de una estancia en {brand}.'),
     expHero: T('What you will find at the inn', 'Ce que vous trouverez à l’auberge', 'Lo que encontrará en la posada'),
     amenTitle: T('At the inn', 'À l’auberge', 'En la posada'),
     amen: [
@@ -279,6 +307,28 @@ const KINDS = {
     ],
     gallery: [['dining', T('a low table set for a kaiseki dinner', 'une table basse dressée pour un dîner kaiseki', 'una mesa baja preparada para una cena kaiseki')], ['spa', T('a bath filled from a hot spring', 'un bain alimenté par une source chaude', 'un baño alimentado por una fuente termal')]],
     rooms: ['tatami', 'suite'],
+  },
+  // round 8: a wine estate with rooms (R8: a Franschhoek wine estate lodge was written as "Safari camp … Days follow the
+  // animals"). Facts it cannot know (tastings, meals) are samples marked placeholder.
+  wine: {
+    subline: T('Wine estate', 'Domaine viticole', 'Finca vinícola'),
+    tagline: T('Rooms among the vines.', 'Des chambres au milieu des vignes.', 'Habitaciones entre viñedos.'),
+    description: T('{brand} is a wine estate with rooms in {cities}.', '{brand} est un domaine viticole avec chambres à {cities}.', '{brand} es una finca vinícola con habitaciones en {cities}.'),
+    descriptionNoCity: T('{brand} is a wine estate with rooms.', '{brand} est un domaine viticole avec chambres.', '{brand} es una finca vinícola con habitaciones.'),
+    homeDesc: T('{brand}: a wine estate with rooms in {cities}. Rooms, rates and direct booking.', '{brand} : un domaine viticole avec chambres à {cities}. Chambres, tarifs et réservation directe.', '{brand}: una finca vinícola con habitaciones en {cities}. Habitaciones, tarifas y reserva directa.'),
+    homeDescNoCity: T('{brand}: a wine estate with rooms. Rooms, rates and direct booking.', '{brand} : un domaine viticole avec chambres. Chambres, tarifs et réservation directe.', '{brand}: una finca vinícola con habitaciones. Habitaciones, tarifas y reserva directa.'),
+    introTitle: T('A working estate, a few rooms', 'Un domaine en activité, quelques chambres', 'Una finca en activo, pocas habitaciones'),
+    introText: T('The rooms look over the vineyards, the people who make the wine are the people who welcome you, and the days follow the seasons of the vines.', 'Les chambres donnent sur les vignes, ceux qui font le vin sont ceux qui vous accueillent, et les journées suivent les saisons de la vigne.', 'Las habitaciones dan a los viñedos, quienes hacen el vino son quienes le reciben y los días siguen las estaciones de la viña.'),
+    expDesc: T('The estate, the vines and the small things that make a stay at {brand}.', 'Le domaine, les vignes et les petites attentions d’un séjour chez {brand}.', 'La finca, las viñas y los pequeños detalles de una estancia en {brand}.'),
+    expHero: T('Your days on the estate', 'Vos journées au domaine', 'Sus días en la finca'),
+    amenTitle: T('On the estate', 'Au domaine', 'En la finca'),
+    amen: [
+      ['bar', T('Tastings in the cellar', 'Dégustations au chai', 'Catas en la bodega'), T('The estate’s wines, poured by the people who make them.', 'Les vins du domaine, servis par ceux qui les font.', 'Los vinos de la finca, servidos por quienes los elaboran.'), 'tastings'],
+      ['garden', T('Walks through the vines', 'Promenades dans les vignes', 'Paseos entre las viñas'), T('Paths through the vineyards, with a map at the desk.', 'Des chemins à travers les vignes, avec une carte à l’accueil.', 'Senderos entre los viñedos, con un mapa en recepción.'), 'walks'],
+      ['dining', T('Breakfast on the terrace', 'Petit-déjeuner en terrasse', 'Desayuno en la terraza'), T('Served looking over the vines when the weather allows.', 'Servi face aux vignes quand le temps le permet.', 'Se sirve frente a las viñas cuando el tiempo lo permite.'), 'breakfast'],
+    ],
+    gallery: [['dining', T('a long table set for a tasting', 'une longue table dressée pour une dégustation', 'una mesa larga preparada para una cata')], ['exterior', T('the estate among its vineyards', 'le domaine au milieu de ses vignes', 'la finca entre sus viñedos')]],
+    rooms: ['garden', 'suite'],
   },
   spa: {
     subline: T('Spa', 'Spa', 'Spa'),
@@ -300,17 +350,13 @@ const KINDS = {
 // keys phrased for one house: a group of safari camps keeps the group's copy for these
 const KIND_ONE_ONLY = new Set(['tagline', 'description', 'descriptionNoCity', 'homeDesc', 'homeDescNoCity', 'introTitle', 'introText', 'expHero', 'amenTitle', 'subline']);
 const textOfBrief = v => (v == null ? '' : typeof v === 'string' ? v : typeof v === 'object' ? Object.values(v).map(textOfBrief).join(' ') : String(v));
-/** The kind of house a hospitality brief describes: 'safari', 'ryokan', 'spa' or null (a hotel). brief.kind wins. */
-export function hotelKind(brief = {}, setting = null) {
-  const given = String(brief.kind || '').toLowerCase();
-  if (KINDS[given]) return given;
-  if (given) return null;
-  const words = [brief.brand?.name, brief.name, brief.brand?.tagline, brief.tagline, brief.brand?.subline, brief.description, brief.text, ...(brief.properties || []).map(h => h.name), ...(brief.rooms || []).map(r => r.type)].map(textOfBrief).join(' ');
-  if (/\b(safari|game lodge|bush camp|tented camp|game drives?)\b/i.test(words) || (setting === 'savanna' && /\b(tents?|lodge|camp)\b/i.test(words))) return 'safari';
-  if (/\b(ryokan|onsen|minshuku)\b|旅館|温泉/i.test(words)) return 'ryokan';
-  if (/\b(spa|thermal|therme|terme|termas|bains|baths|hammam|nordic|nordique|nordiques|sauna)\b/i.test(words) && !/\b(h[oô]tel|hotels?|inn|resort)\b/i.test(words)) return 'spa';
-  return null;
-}
+/**
+ * The kind of house a hospitality brief describes: 'safari', 'ryokan', 'wine', 'spa' or null (a hotel). brief.kind
+ * wins. Round 8: every kind is scored over the brief (site-classify.js) and checked: safari copy only when the brief
+ * says safari / game drive / wildlife (R8: a wine estate in South Africa became a "Safari camp"), spa only for a spa
+ * not also called a hotel. The setting argument is no longer used (a savanna scene alone never makes a safari camp).
+ */
+export function hotelKind(brief = {}, _setting = null) { return pickKind(brief, scoreKinds(brief).scores); }
 
 const CLINIC = {
   subline: T('Clinics', 'Centres de santé', 'Clínicas'),
@@ -320,6 +366,9 @@ const CLINIC = {
   heroTitle: T('Care close to home', 'Des soins près de chez vous', 'Atención cerca de casa'),
   heroText: T('Family medicine, pediatrics and more, in {langList}.', 'Médecine générale, pédiatrie et plus, en {langList}.', 'Medicina familiar, pediatría y más, en {langList}.'),
   heroTextSvc: T('{services}, in {langList}.', '{services}, en {langList}.', '{services}, en {langList}.'),
+  // round 8: with no services in the brief the hero names none (R8: a dermatology group read "Family medicine,
+  // pediatrics and more"); the services a clinic offers come only from the brief
+  heroTextNone: T('Appointments in {langList}.', 'Rendez-vous en {langList}.', 'Citas en {langList}.'),
   heroAlt: T('a clinic building on a sunny street', 'un centre de santé dans une rue ensoleillée', 'un edificio de clínica en una calle soleada'),
   request: T('Request an appointment', 'Demander un rendez-vous', 'Pedir una cita'),
   // plural forms per locale (Intl.PluralRules categories): R6 found "Un equipo, 1 clínicas"
@@ -366,6 +415,7 @@ const CLINIC = {
     vaccines: [T('Vaccinations', 'Vaccinations', 'Vacunas'), null],
     lab: [T('Lab tests', 'Analyses', 'Análisis clínicos'), 'LaboratoryScience'],
     dental: [T('Dental care', 'Soins dentaires', 'Odontología'), 'Dentistry'],
+    dermatology: [T('Dermatology', 'Dermatologie', 'Dermatología'), 'Dermatology'],
   },
   bios: {
     family: T('Family clinician seeing patients of every age, with a special interest in preventive care.', 'Praticien de médecine générale qui suit des patients de tout âge, avec un intérêt particulier pour la prévention.', 'Profesional de medicina familiar que atiende a pacientes de todas las edades, con especial interés en la prevención.'),
@@ -373,6 +423,7 @@ const CLINIC = {
     womens: T('Women’s health from adolescence to menopause, including prenatal care.', 'Santé des femmes de l’adolescence à la ménopause, y compris le suivi de grossesse.', 'Salud de la mujer desde la adolescencia hasta la menopausia, incluido el control prenatal.'),
     behavioral: T('Short-term therapy and help finding longer-term care.', 'Thérapie brève et aide pour trouver un suivi à plus long terme.', 'Terapia breve y ayuda para encontrar atención a largo plazo.'),
     dental: T('General dentistry for children and adults.', 'Soins dentaires pour enfants et adultes.', 'Odontología general para niños y adultos.'),
+    dermatology: T('Dermatologist for skin, hair and nail conditions in adults and children.', 'Dermatologue pour les affections de la peau, des cheveux et des ongles, chez l’adulte et l’enfant.', 'Dermatóloga para afecciones de la piel, el cabello y las uñas en adultos y niños.'),
     lab: T('Runs the clinic laboratory.', 'Responsable du laboratoire du centre.', 'Responsable del laboratorio de la clínica.'),
     vaccines: T('Runs the vaccination clinic.', 'Responsable des vaccinations.', 'Responsable de vacunación.'),
   },
@@ -498,14 +549,14 @@ export function roomKind(type, setting) {
 }
 
 // ── the starter for one vertical ────────────────────────────────────────────────────────────────────────────────────
-async function starter(vertical, brief, { imageDir, codes, def }) {
+async function starter(vertical, brief, { imageDir, codes, def, look: givenLook = null }) {
   const name = clip(brief.brand?.name || brief.name, 80);
   const contact = brief.contact || {};
   const city = clip(brief.brand?.city || brief.city || contact.address?.city || '', 80);
   const P = (p, vars = {}) => phrase(p, { brand: name, city, ...vars }, codes);
   // placeholder art follows the brief's setting and season (site-art.js): each picture gets its own seed, so no two
   // items share a drawing; art records setting:subject:seed (the CMS lists placeholder art first: "add real photos")
-  const look = detectSetting(brief, vertical);
+  const look = givenLook || detectSetting(brief, vertical);
   let seed = (hashSeed(name) % 9000) + 1;
   const shot = async (n, subject, setting = look.setting, size = {}, extra = {}) => {
     const s = seed++;
@@ -621,15 +672,18 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
     for (const [i, v] of (brief.providers || []).entries()) {
       const id = slug(v.id || v.name) || `provider-${i + 1}`;
       const sp = v.specialty || 'family';
-      providers.push({ id, name: v.name, ...(v.credentials ? { credentials: v.credentials } : {}), specialties: [CLINIC.services[sp] ? P(CLINIC.services[sp][0]) : briefText(sp, def, codes)], ...(CLINIC.services[sp]?.[1] ? { schemaSpecialties: [CLINIC.services[sp][1]] } : {}), languages: v.languages || [def.split('-')[0]], ...(v.clinic ? { clinic: slug(v.clinic) } : {}), ...(typeof v.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: v.acceptingNewPatients } : {}), bio: v.bio ? briefText(v.bio, def, codes) : P(CLINIC.bios[sp] || CLINIC.bios.family), ...(v.bio ? {} : { placeholder: ['bio'] }), image: await img(`provider-${id}`, 'avatar', look.setting, CLINIC.portraitAlt, { name: v.name }, { width: 960, height: 1200 }, { initials: initialsOf(v.name) }), cta: { label: P(CLINIC.withCta, { name: v.name }) } });
+      providers.push({ id, name: v.name, ...(v.credentials ? { credentials: v.credentials } : {}), specialties: [CLINIC.services[sp] ? P(CLINIC.services[sp][0]) : briefText(sp, def, codes)], ...(CLINIC.services[sp]?.[1] ? { schemaSpecialties: [CLINIC.services[sp][1]] } : {}), languages: v.languages || [def.split('-')[0]], ...(v.clinic ? { clinic: slug(v.clinic) } : {}), ...(typeof v.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: v.acceptingNewPatients } : {}), bio: v.bio ? briefText(v.bio, def, codes) : P(CLINIC.bios[sp] || CLINIC.bios.family), ...(v.bio && v.specialty ? {} : { placeholder: [v.bio ? null : 'bio', v.specialty ? null : 'specialties'].filter(Boolean) }), image: await img(`provider-${id}`, 'avatar', look.setting, CLINIC.portraitAlt, { name: v.name }, { width: 960, height: 1200 }, { initials: initialsOf(v.name) }), cta: { label: P(CLINIC.withCta, { name: v.name }) } });
     }
     if (!providers.length) want.delete('providers');
     // round 7: the hero names the services the brief gave (a dental group is not "family medicine, pediatrics and
     // more"); with no services in the brief it stays the sample sentence, marked placeholder
     const svcKeys = brief.clinics?.some(c => c.services) ? [...new Set(clinicsIn.flatMap(c => c.services || []))] : [];
-    const heroText = svcKeys.length && svcKeys.every(k => typeof k === 'string' && CLINIC.services[k]) ? Object.fromEntries(codes.map(l => {
-      const names = svcKeys.map(k => P(CLINIC.services[k][0])[l]), tpl = P(CLINIC.heroTextSvc)[l];
-      if (!tpl || names.some(x => x == null)) return [l, null];
+    // round 8: a service the starters do not know is named as the brief wrote it (English title case; the other
+    // locales are translated from it, or marked for translation)
+    const svcName = (k, l) => (typeof k === 'string' && CLINIC.services[k] ? P(CLINIC.services[k][0])[l] : l.split('-')[0] === 'en' ? titleCase(cellText(typeof k === 'string' ? k : Object.values(k || {})[0])) : isObj(k) ? cellText(k[l]) || null : null);
+    const heroText = svcKeys.length ? Object.fromEntries(codes.map(l => {
+      const names = svcKeys.map(k => svcName(k, l)), tpl = P(CLINIC.heroTextSvc)[l];
+      if (!tpl || names.some(x => !x)) return [l, null];
       const list = new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(names.map((x, i) => (i && l.split('-')[0] !== 'de' ? x.toLocaleLowerCase(l) : x)));
       return [l, fill(tpl, { services: list, langList: langList(l) })];
     }).filter(([, v]) => v)) : null;
@@ -637,7 +691,7 @@ async function starter(vertical, brief, { imageDir, codes, def }) {
     const sortTable = brief.zipSort === false || brief.nearby === false ? null : pickZipTable(brief.zipTable ? { table: brief.zipTable } : true, clinicsIn.map(c => c.postalCode), { countries: clinicsIn.map(c => clinicCountry(c) || 'US') });
     const findDesc = !sortTable ? CLINIC.findDescNoSort : clinicsIn.every(c => (clinicCountry(c) || 'US') === 'US') ? CLINIC.findDesc : CLINIC.findDescPostal;
     page('home', { title: name, description: P(CLINIC.homeDesc), sections: [
-      { type: 'hero', title: P(CLINIC.heroTitle), text: heroText || per(CLINIC.heroText), ...(heroText ? {} : { placeholder: ['text'] }), image: await img('hero', 'clinic', clinicSetting(clinicsIn[0] || {}, look.setting), CLINIC.heroAlt), cta: { label: P(CLINIC.request) } },
+      { type: 'hero', title: P(CLINIC.heroTitle), text: heroText && Object.keys(heroText).length ? heroText : per(CLINIC.heroTextNone), image: await img('hero', 'clinic', clinicSetting(clinicsIn[0] || {}, look.setting), CLINIC.heroAlt), cta: { label: P(CLINIC.request) } },
       { type: 'intro', title: plural(CLINIC.introTitle, clinics.length, codes), text: P(clinics.length === 1 ? CLINIC.introTextOne : CLINIC.introText), placeholder: ['text'], cta: { page: want.has('clinics') ? 'clinics' : 'request', label: P(CLINIC.findClinic) } },
       // home summarises the site: every clinic with its hours, a few clinicians, then the request band
       ...(want.has('clinics') ? [{ type: 'teaser', of: 'clinics', title: P(CLINIC.clinicsTeaser), tone: 'surface', limit: 6, cta: { page: 'clinics', label: P(CLINIC.allClinics) } }] : []),
@@ -821,12 +875,33 @@ export function briefProblems(brief) {
  * A short brief → a complete spec. options: imageDir (required: placeholder photos are written there), chat (the model;
  * or useModel: true for the model pool), translate (default true when a model is available), strictTranslations.
  */
-export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'auto', translate = true, strictTranslations = false, probe = modelAvailable, chatFactory = poolChatFn } = {}) {
+/**
+ * The claims a brief makes (round 8): every claim word in its own text (spa, restaurant, pool, gym, wifi, safari, a
+ * clinic service), the services its clinics and clinicians list, and what the kind of business implies (a restaurant
+ * serves meals; a spa has baths; a safari camp, only named as one, has game drives). claimProblems (site-builder.js)
+ * refuses any other claim that is not marked placeholder.
+ */
+export function briefClaims(brief = {}, vertical = normaliseVertical(brief.vertical || brief.industry), kind = null) {
+  const out = new Set();
+  const SKIP = new Set(['bookingUrl', 'requestUrl', 'reservationsUrl', 'baseUrl', 'email', 'phone', 'palette', 'ui', 'locales', 'defaultLocale', 'currency', 'zipTable', 'geo', 'emergencyNumber', 'pages', 'vertical', 'industry', 'kind', 'setting', 'season']);
+  const walk = v => { if (typeof v === 'string') { for (const c of claimsIn(v)) out.add(c.key); return; } if (Array.isArray(v)) return v.forEach(walk); if (isObj(v)) for (const [k, x] of Object.entries(v)) if (!SKIP.has(k)) walk(x); };
+  walk(brief);
+  for (const c of brief.clinics || []) for (const k of c.services || []) if (typeof k === 'string') out.add(`svc:${k}`);
+  for (const v of brief.providers || []) if (typeof v.specialty === 'string') out.add(`svc:${v.specialty}`);
+  if (vertical === 'restaurant') out.add('restaurant');
+  if (kind === 'spa') out.add('spa');
+  return [...out].sort();
+}
+
+export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'auto', translate = true, strictTranslations = false, probe = modelAvailable, chatFactory = poolChatFn, embed = 'auto' } = {}) {
   const problems = briefProblems(brief);
   if (problems.length) throw new SiteBuildError(problems.map(x => `brief: ${x}`));
   if (!imageDir) throw new Error('imageDir is required (placeholder photos are written there)');
   const vertical = normaliseVertical(brief.vertical || brief.industry);
-  const locales = brief.locales?.length ? brief.locales : ['en'];
+  // round 8: locale codes are compared in lower case everywhere (pt-BR and pt-br are one locale; R8 found "no text for
+  // pt-br" on every string because the starter keyed cells pt-br and the translator pt-BR). The builder writes the
+  // canonical tag (pt-BR) into <html lang>, hreflang and the switcher; strings come from the base language (pt).
+  const locales = (brief.locales?.length ? brief.locales : ['en']).map(l => (typeof l === 'string' ? l.toLowerCase() : { ...l, code: String(l.code).toLowerCase() }));
   const codes = locales.map(l => String(typeof l === 'string' ? l : l.code).toLowerCase());
   const def = String(brief.defaultLocale || codes[0]).toLowerCase();
   // round 6: the model runs by default when one answers (useModel 'auto'); with none, strings stay marked [EN] and
@@ -840,7 +915,16 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   }
   if (useModel && !chat) chat = await chatFactory();
   const t0 = Date.now();
-  const spec = await starter(vertical, { ...brief, locales }, { imageDir, codes, def });
+  // round 8: the scene and the kind of house from the brief's meaning (site-classify.js): every label scored over the
+  // brief, with the local embedding model's bounded evidence when one answers (never under tests or with
+  // CHANDRA_SITE_MODEL=off), then checked. The scores and evidence go into report.look.
+  const emb = embed === 'auto' ? (useModel === false ? null : await localEmbedder()) : embed;
+  const meaning = [brief.brand?.name || brief.name, brief.brand?.tagline || brief.tagline, brief.description, brief.text, brief.contact?.address?.city, ...(brief.rooms || []).map(r => r.type), ...(brief.amenities || []).map(textOfBrief), ...(brief.properties || []).map(h => `${h.name || ''} ${h.city || ''}`)].map(textOfBrief).filter(Boolean).join('. ');
+  const extra = emb && vertical === 'hospitality' ? await embeddingEvidence(meaning, emb) : null;
+  const look = detectSetting({ ...brief, locales }, vertical, { extra, explain: true });
+  const kind = vertical === 'hospitality' ? hotelKind(brief) : null;
+  const spec = await starter(vertical, { ...brief, locales }, { imageDir, codes, def, look });
+  spec.claims = { allowed: briefClaims(brief, vertical, kind) };
   if (strictTranslations) spec.strictTranslations = true;
   const copy = chat && !auto ? await fillCopy(spec, chat, { brief: [brief.text, brief.description].filter(Boolean).join('\n') }) : { changed: 0, used: false };
   const tr = translate ? await translateSpec(spec, chat, { from: def }) : { translated: 0, untranslated: 0, used: false };
@@ -858,7 +942,7 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   let needsReview = 0, needsTranslation = 0;
   eachLocalised(spec, new Set(codes), v => { for (const c of codes) { if (isUntranslated(v[c])) needsTranslation++; else if (isObj(v[c]) && v[c].needsReview) needsReview++; } });
   const placeholders = placeholderList(spec);
-  return { spec, report: { vertical, locales: codes, defaultLocale: def, pages: spec.pages.map(p => p.id), model: { copy: copy.changed, translated: tr.translated, used: copy.used || tr.used, auto }, untranslated: tr.untranslated, needsReview, needsTranslation, uiNeedsTranslation: spec.uiNeedsTranslation || [], uiNeedsReview: spec.uiNeedsReview || [], placeholders: { count: placeholders.length, list: placeholders }, ms: Date.now() - t0 } };
+  return { spec, report: { vertical, locales: codes, defaultLocale: def, pages: spec.pages.map(p => p.id), look: { setting: look.setting, kind, method: extra ? 'tokens+embedding' : 'tokens', scores: look.scores, evidence: look.evidence?.slice(0, 16), claims: spec.claims.allowed }, model: { copy: copy.changed, translated: tr.translated, used: copy.used || tr.used, auto }, untranslated: tr.untranslated, needsReview, needsTranslation, uiNeedsTranslation: spec.uiNeedsTranslation || [], uiNeedsReview: spec.uiNeedsReview || [], placeholders: { count: placeholders.length, list: placeholders }, ms: Date.now() - t0 } };
 }
 
 /** Whether 'auto' may look for a model: not under the test runner (NODE_TEST_CONTEXT) and not CHANDRA_SITE_MODEL=off. */

@@ -57,7 +57,7 @@ test('round 6: the country and region pick the scene (Santorini by day, riads wi
   assert.equal(detectSetting({ brand: { name: 'Het Grachtenhuis' }, contact: { address: addr('Keizersgracht 123', 'Amsterdam', '1015 CJ', 'NL') } }, 'hospitality').setting, 'canal');
   assert.equal(detectSetting({ brand: { name: 'Desert Rest' }, contact: { address: addr('1 Rd', 'Truth or Consequences', '87901', 'US', 'NM') } }, 'hospitality').setting, 'desert', 'a US region decides');
   assert.equal(detectSetting({ brand: { name: 'Haus Nirgendwo' }, contact: { address: addr('1 Str', 'Kleinstadt', '12345', 'DE') } }, 'hospitality').setting, 'texture', 'no recognisable place: no skyline');
-  assert.equal(detectSetting({ brand: { name: 'x' }, contact: { address: addr('1 Rd', 'Doha', '1', 'QA') } }, 'hospitality').setting, 'medina');
+  assert.equal(detectSetting({ brand: { name: 'x' }, contact: { address: addr('1 Rd', 'Doha', '1', 'QA') } }, 'hospitality').setting, 'gulf', 'round 8: a Gulf city is drawn as the Gulf coast (towers, beach, dhow), not a medina');
   // the drawings: deterministic, daylight for the Aegean (no night/dusk sky), no saguaro outside the American desert
   for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
     const aeg = artSvg({ subject: 'hero', setting: 'aegean', seed });

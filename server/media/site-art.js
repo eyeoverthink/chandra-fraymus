@@ -14,6 +14,7 @@
 
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { briefParts, isBigCity, scoreSettings, SETTING_LABELS, topLabel } from './site-classify.js';
 
 // Round 6 (2026-12-08): the R6 audit found Santorini drawn as a night-time city and Moroccan riads among saguaro cacti.
 // Three regional settings were added (aegean: whitewashed cubes and blue domes above a bright sea, by day; medina:
@@ -27,47 +28,20 @@ import { dirname } from 'node:path';
 // eurocity: a street of stone townhouses with mansard roofs, iron balconies and a café awning), "safari", "mara",
 // "serengeti", "ryokan", "onsen" win over the generic "lodge", and every property is drawn from its own country and
 // city (propertySetting): a property whose place the art does not know gets the neutral texture, never the group's.
-const SETTINGS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'city', 'desert', 'forest', 'texture', 'urban-clinic', 'suburban-clinic', 'restaurant', 'studio', 'shop'];
+const SETTINGS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'city', 'desert', 'forest', 'texture', 'urban-clinic', 'suburban-clinic', 'restaurant', 'studio', 'shop'];
 export const ART_SETTINGS = SETTINGS;
 export const SEASONS = ['winter', 'spring', 'summer', 'autumn'];
 /** The outdoor settings (a landscape that can be drawn as a hero, an exterior or the view from a window). */
-export const OUTDOOR_SETTINGS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'city', 'desert', 'forest', 'texture'];
+export const OUTDOOR_SETTINGS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'city', 'desert', 'forest', 'texture'];
 
-const WORDS = {
-  savanna: /\b(safari|savann?ah?|maasai|masai|mara|serengeti|ngorongoro|tarangire|manyara|selous|nyerere|ruaha|amboseli|tsavo|samburu|laikipia|okavango|chobe|moremi|kalahari|etosha|damaraland|kruger|sabi sand|timbavati|madikwe|south luangwa|hwange|mana pools|bwindi|akagera|game drives?|game lodge|bush camp|tented camp|big five)\b/i,
-  japan: /\b(ryokan|onsen|torii|minshuku|kaiseki|tatami|kyoto|hakone|nara|nikko|kanazawa|takayama|kamakura|beppu|kinosaki|miyajima|shirakawa-?go|yufuin|kusatsu|atami|izu|koyasan|matsumoto|hida)\b|旅館|温泉|鳥居/i,
-  eurocity: /\b(paris|rome|roma|vienna|wien|prague|praha|budapest|lyon|bordeaux|brussels|bruxelles|madrid|barcelona|seville|sevilla|lisbon|lisboa|porto|milan|milano|turin|torino|bologna|florence|firenze|krak[oó]w|ljubljana|salzburg|edinburgh|dublin|copenhagen|k[øo]benhavn)\b/i,
-  aegean: /\b(aegean|cyclades|cycladic|santorini|thira|oia|fira|imerovigli|mykonos|paros|naxos|milos|ios|sifnos|folegandros|tinos|syros|amorgos|hydra|spetses|kythira|patmos|kos|rhodes|rodos|lindos|crete|chania|rethymno|heraklion|elounda|corfu|kerkyra|zakynthos|kefalonia|lefkada|skiathos|skopelos|bodrum)\b/i,
-  medina: /\b(medina|riads?|kasbahs?|ksar|marrakech|marrakesh|marrakesch|f[eè]s|fez|essaouira|chefchaouen|tangier|tanger|rabat|meknes|ouarzazate|agafay|atlas|merzouga|zagora|agadir|taroudant|tunis|sidi bou said|djerba|kairouan|hammamet|ghardaia|fujairah|muscat|nizwa|petra|wadi rum|luxor|aswan|siwa)\b/i,
-  canal: /\b(canals?|grachten|gracht|amsterdam|utrecht|delft|leiden|haarlem|giethoorn|bruges|brugge|ghent|gent)\b/i,
-  alpine: /\b(alps?|alpine|alpen|alpi|mountains?|montagne|monta[ñn]as?|berg\w*|ski|skiing|chalets?|glacier|zermatt|st\.? ?moritz|davos|verbier|gstaad|saas[- ]fee|chamonix|courchevel|meg[eè]ve|val d'?is[eè]re|cortina|ampezzo|dolomit\w*|lech|z[uü]rs|arlberg|kitzb[uü]hel|innsbruck|ischgl|st\.? anton|tirol|tyrol|engadin\w*|grindelwald|interlaken|wengen|aspen|vail|telluride|whistler|banff|niseko|hakuba)\b/i,
-  coastal: /\b(sea|seaside|by the sea|coast\w*|beach\w*|bay|harbou?r|island|isla|[îi]le|riviera|mediterran\w*|m[ée]diterran\w*|ocean\w*|lagoon|cove|amalfi|positano|capri|nice|cannes|antibes|saint-tropez|ibiza|mallorca|majorca|menorca|dei[aà]|algarve|cascais|malibu|nantucket|cape cod|marbella|sorrento|portofino|dubrovnik|hvar|split|honolulu|maui|bali|zanzibar|cape town|biarritz|brighton|cornwall|st\.? ives)\b/i,
-  // the American Southwest desert (cacti grow there); North African and Arabian deserts are drawn as medina
-  desert: /\b(desert\w*|d[ée]sert|dunes?|mesas?|canyon|phoenix|scottsdale|tucson|sedona|palm springs|las vegas|joshua tree|santa fe|albuquerque|el paso|atacama|uluru|alice springs)\b/i,
-  forest: /\b(forests?|for[eê]t|bosque|wald|woods?|woodland|pines?|lodges?|cabins?|black forest|schwarzwald|redwoods?|taiga|lake district|highlands|fjords?|lakeside|lake)\b/i,
-};
-const WORD_ORDER = ['aegean', 'medina', 'canal', 'savanna', 'japan', 'alpine', 'desert', 'coastal', 'forest', 'eurocity'];
-// ISO 3166-1 alpha-2 → the setting a hotel there gets when nothing more specific is named. Only countries whose look is
-// safe to assume are listed; anywhere else falls through to the brief's words, then to a neutral texture.
-export const COUNTRY_SETTING = {
-  GR: 'aegean', CY: 'aegean',
-  MA: 'medina', TN: 'medina', DZ: 'medina', LY: 'medina', EG: 'medina', JO: 'medina', OM: 'medina', AE: 'medina', SA: 'medina', QA: 'medina', BH: 'medina', KW: 'medina', YE: 'medina', MR: 'medina',
-  NL: 'canal',
-  CH: 'alpine', AT: 'alpine', LI: 'alpine', AD: 'alpine', NP: 'alpine', BT: 'alpine',
-  MV: 'coastal', SC: 'coastal', MU: 'coastal', FJ: 'coastal', BS: 'coastal', BB: 'coastal', MT: 'coastal', HR: 'coastal', ME: 'coastal',
-  FI: 'forest', NO: 'forest', SE: 'forest',
-  KE: 'savanna', TZ: 'savanna', BW: 'savanna', NA: 'savanna', ZA: 'savanna', ZM: 'savanna', ZW: 'savanna', UG: 'savanna', RW: 'savanna',
-  JP: 'japan',
-};
-// US states and Canadian provinces / territories, by their postal abbreviations
-export const REGION_SETTING = { US: { AZ: 'desert', NM: 'desert', NV: 'desert', HI: 'coastal' }, CA: { YT: 'forest', NT: 'forest', NU: 'forest' } };
-/** The setting a country (and region) points to, or null. */
-export function countrySetting(country, region) {
-  const c = String(country || '').toUpperCase().trim(), r = String(region || '').toUpperCase().trim();
-  return REGION_SETTING[c]?.[r] || COUNTRY_SETTING[c] || null;
-}
-const BIG_CITIES = /\b(new york|manhattan|brooklyn|chicago|los angeles|san francisco|seattle|boston|houston|dallas|atlanta|miami|philadelphia|washington|portland|denver|minneapolis|detroit|toronto|montr[eé]al|vancouver|london|paris|berlin|m[uü]nchen|munich|hamburg|madrid|barcelona|lisboa|lisbon|rome|roma|milano|milan|amsterdam|brussels|vienna|wien|z[uü]rich|copenhagen|k[øo]benhavn|stockholm|oslo|tokyo|osaka|seoul|singapore|hong kong|shanghai|beijing|sydney|melbourne|mexico city|ciudad de m[eé]xico|s[aã]o paulo|buenos aires|firenze|florence|venezia|venice|bologna|torino|turin|napoli|naples|sevilla|seville|valencia|porto|prague|praha|budapest|krak[oó]w|warsaw|warszawa|edinburgh|dublin|kyoto|istanbul|bruxelles|lyon|marseille|bordeaux|montr[eé]al|qu[eé]bec)\b/i;
+// Round 8 (2026-12-08): the scene is chosen by scoring every setting against all of the brief's evidence
+// (server/media/site-classify.js: subject words, whole place names whose country agrees, a weak country prior, and the
+// local embedding model when one answers), not by the first keyword in a fixed order. Three scenes were added:
+// vineyard (rows of vines, a white Cape-Dutch gable, mountains behind), fjord (cliffs falling into deep water, a
+// waterfall, a timber hotel on a ledge) and gulf (glass towers and a sail tower behind a beach resort, a dhow, palms).
+export { COUNTRY_SETTING, REGION_SETTING, countrySetting, BIG_CITIES } from './site-classify.js';
 const SEASON_WORDS = { winter: /\b(ski\w*|snow\w*|winter|hiver|invierno|inverno|christmas|no[eë]l)\b/i, autumn: /\b(autumn|fall foliage|automne|oto[ñn]o|harvest)\b/i, spring: /\b(spring|printemps|primavera|blossom\w*|cherry)\b/i, summer: /\b(summer|[ée]t[ée]|verano|estate)\b/i };
+const LANDSCAPE = new Set(['alpine', 'coastal', 'aegean', 'medina', 'canal', 'desert', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'forest', 'city']);
 
 /**
  * One property's own setting (round 7): its city, name and text, then its country/region. A property that names a
@@ -75,63 +49,63 @@ const SEASON_WORDS = { winter: /\b(ski\w*|snow\w*|winter|hiver|invierno|inverno|
  * takes the group's setting (fallback). Deterministic.
  */
 export function propertySetting(h = {}, fallback = 'texture') {
-  const own = settingOf(`${h.city || ''} ${h.name || ''} ${textOf(h.text)}`, null, { country: h.country, region: h.region });
+  const own = settingOf(`${h.city || ''} , ${h.name || ''} , ${textOf(h.text)}`, null, { country: h.country, region: h.region });
   if (own) return own;
-  if (h.country || h.city) return BIG_CITIES.test(String(h.city || '')) ? 'city' : 'texture';
+  if (h.country || h.city) return isBigCity(h.city, h.country) ? 'city' : 'texture';
   return fallback;
 }
-/** The setting a piece of text points to (city, property name, tagline…), or the fallback. */
+/** The setting a piece of text points to (city, property name, tagline…) in a country, or the fallback. */
 export function settingOf(text, fallback = null, { country, region } = {}) {
-  const s = String(text || '');
-  for (const k of WORD_ORDER) if (WORDS[k].test(s)) return k;
-  return countrySetting(country, region) || fallback;
+  const { scores } = scoreSettings([{ text, weight: 1 }], { country, region });
+  return topLabel(scores, SETTING_LABELS.filter(l => LANDSCAPE.has(l))) || fallback;
 }
 const textOf = v => (v == null ? '' : typeof v === 'string' ? v : typeof v === 'object' ? Object.values(v).map(textOf).join(' ') : String(v));
 
 /**
- * The brief's setting and season. brief.setting / brief.season win; otherwise the words and city names in the brief
- * decide (most votes across brand, tagline, properties, clinics and the contact address), with a per-vertical default.
+ * The brief's setting and season. brief.setting / brief.season win; otherwise every setting is scored over the brief
+ * (site-classify.js) and the highest wins, with a per-vertical default. extra: { [label]: points } adds bounded
+ * evidence (the embedding model's, from site-spec.js). Returns { setting, season, accent, scores, evidence }.
  */
-export function detectSetting(brief = {}, vertical = 'hospitality') {
+export function detectSetting(brief = {}, vertical = 'hospitality', { extra = null, explain = false } = {}) {
   const given = String(brief.setting || '').toLowerCase().trim().replace(/\s+/g, '-');
-  const alias = { mountain: 'alpine', mountains: 'alpine', ski: 'alpine', alps: 'alpine', sea: 'coastal', coast: 'coastal', beach: 'coastal', seaside: 'coastal', urban: vertical === 'clinic' ? 'urban-clinic' : 'city', town: 'city', woods: 'forest', woodland: 'forest', suburban: 'suburban-clinic', suburbs: 'suburban-clinic', interior: vertical === 'restaurant' ? 'restaurant' : vertical === 'retail' ? 'shop' : 'studio' };
+  const alias = { mountain: 'alpine', mountains: 'alpine', ski: 'alpine', alps: 'alpine', sea: 'coastal', coast: 'coastal', beach: 'coastal', seaside: 'coastal', urban: vertical === 'clinic' ? 'urban-clinic' : 'city', town: 'city', woods: 'forest', woodland: 'forest', suburban: 'suburban-clinic', suburbs: 'suburban-clinic', interior: vertical === 'restaurant' ? 'restaurant' : vertical === 'retail' ? 'shop' : 'studio', wine: 'vineyard', vineyards: 'vineyard', winery: 'vineyard', fjords: 'fjord', 'arabian-gulf': 'gulf', 'persian-gulf': 'gulf', neutral: 'texture' };
   let setting = SETTINGS.includes(given) ? given : alias[given] || null;
   const addr = brief.contact?.address || {};
-  const parts = [brief.brand?.name, brief.name, brief.brand?.tagline, brief.tagline, brief.brand?.description, brief.description, brief.brand?.city, brief.city, addr.city,
-    ...(brief.properties || []).flatMap(h => [h.name, h.city, h.text]), ...(brief.clinics || []).flatMap(c => [c.name, c.city])].map(textOf);
+  const parts = briefParts(brief, { withProperties: false });
+  let scores = null, evidence = [];
   if (!setting) {
-    // votes: the words of the brief (place names, "riad", "ski"…), plus one vote per place for its country/region, so a
-    // group of three riads in MA votes medina even when only one city name is recognised. Ties go to the earlier
-    // setting in WORD_ORDER (deterministic).
-    const votes = {};
-    const vote = s => { if (s) votes[s] = (votes[s] || 0) + 1; };
-    for (const p of parts) vote(settingOf(p));
-    const places = [...(brief.properties || []), ...(brief.clinics || [])];
-    for (const p of places) vote(countrySetting(p.country || addr.country, p.region));
-    if (!places.length) vote(countrySetting(addr.country || brief.country, addr.region || brief.region));
-    // round 7: a tie between places (a group across countries) goes to the setting of the contact address, if it is
-    // one of them (Aurelia, based in Zürich, with Zermatt and Kyoto: alpine), else to WORD_ORDER
-    const home = settingOf(textOf(addr.city), null, { country: addr.country, region: addr.region });
-    const top = Object.entries(votes).sort((a, b) => b[1] - a[1] || (b[0] === home) - (a[0] === home) || WORD_ORDER.indexOf(a[0]) - WORD_ORDER.indexOf(b[0]))[0];
+    // the brand's own words in its home country, plus each property's (or clinic's) place in its own country: a group
+    // of three riads in MA scores medina even when only one city name is known
+    const home = scoreSettings(parts, { country: addr.country || brief.country, region: addr.region || brief.region });
+    scores = { ...home.scores }; evidence = [...home.evidence];
+    for (const p of [...(brief.properties || []), ...(brief.clinics || [])]) {
+      const s = scoreSettings([{ text: [p.name, p.city, textOf(p.text)].join(' , '), weight: 1 }], { country: p.country || addr.country, region: p.region });
+      for (const [k, v] of Object.entries(s.scores)) scores[k] += v;
+      evidence.push(...s.evidence.map(e => `${e} [${p.name || p.city || p.id}]`));
+    }
+    if (extra) for (const [k, v] of Object.entries(extra)) if (k in scores && scores[k] > 0) { scores[k] += v; evidence.push(`${k} ${v >= 0 ? '+' : ''}${v} meaning (embedding)`); }
+    const top = topLabel(scores, SETTING_LABELS.filter(l => LANDSCAPE.has(l)));
     if (vertical === 'clinic') {
-      const cities = (brief.clinics || []).map(c => c.city).concat(addr.city || []).filter(Boolean);
-      setting = top?.[0] === 'desert' ? 'desert' : cities.some(c => BIG_CITIES.test(c)) ? 'urban-clinic' : 'suburban-clinic';
+      const cities = [...(brief.clinics || []).map(c => [c.city, c.country || addr.country]), [addr.city, addr.country]].filter(([c]) => c);
+      setting = top === 'desert' ? 'desert' : cities.some(([c, cc]) => isBigCity(c, cc)) ? 'urban-clinic' : 'suburban-clinic';
     } else if (vertical === 'restaurant') setting = 'restaurant';
     else if (vertical === 'professional') setting = 'studio';
     else if (vertical === 'retail') setting = 'shop';
     // a hotel in no recognisable place: a big city keeps its street scene; anywhere else gets a neutral texture rather
     // than a skyline it may not have
-    else setting = top?.[0] || ([addr.city, brief.city, ...(brief.properties || []).map(h => h.city)].some(c => BIG_CITIES.test(String(c || ''))) ? 'city' : 'texture');
+    else setting = top || ([[addr.city, addr.country], [brief.city, addr.country], ...(brief.properties || []).map(h => [h.city, h.country])].some(([c, cc]) => isBigCity(c, cc)) ? 'city' : 'texture');
   }
-  const all = parts.join(' ');
+  const all = parts.map(p => textOf(p.text)).join(' ') + ' ' + (brief.properties || []).map(h => [h.name, h.city, textOf(h.text)].join(' ')).join(' ');
   const givenSeason = String(brief.season || '').toLowerCase();
-  const season = SEASONS.includes(givenSeason) ? givenSeason : (Object.entries(SEASON_WORDS).find(([, re]) => re.test(all))?.[0] || (setting === 'alpine' ? 'winter' : setting === 'desert' ? 'summer' : 'summer'));
-  return { setting, season, accent: /^#[0-9a-f]{6}$/i.test(brief.palette?.accent || '') ? brief.palette.accent : null };
+  const season = SEASONS.includes(givenSeason) ? givenSeason : (Object.entries(SEASON_WORDS).find(([, re]) => re.test(all))?.[0] || (setting === 'alpine' ? 'winter' : 'summer'));
+  const out = { setting, season, accent: /^#[0-9a-f]{6}$/i.test(brief.palette?.accent || '') ? brief.palette.accent : null };
+  if (explain) Object.assign(out, { scores: scores && Object.fromEntries(Object.entries(scores).filter(([, v]) => v).map(([k, v]) => [k, Math.round(v * 10) / 10])), evidence: evidence.slice(0, 40) });
+  return out;
 }
 /** A clinic's own setting: its city (big city → urban), else the group's. */
 export function clinicSetting(c = {}, group = 'suburban-clinic') {
   if (group === 'desert') return 'desert';
-  if (BIG_CITIES.test(String(c.city || ''))) return /\b(suburb|park|village|heights)\b/i.test(String(c.name || '')) ? 'suburban-clinic' : 'urban-clinic';
+  if (isBigCity(c.city, c.country)) return /\b(suburb|park|village|heights)\b/i.test(String(c.name || '')) ? 'suburban-clinic' : 'urban-clinic';
   return c.city ? 'suburban-clinic' : group;
 }
 
@@ -328,6 +302,48 @@ function torii(x, y, s, col = '#c8372d') {
   return `<g class="torii" fill="${col}"><rect x="${f(x - s * 0.36)}" y="${f(y - s)}" width="${f(s * 0.07)}" height="${f(s)}"/><rect x="${f(x + s * 0.29)}" y="${f(y - s)}" width="${f(s * 0.07)}" height="${f(s)}"/><rect x="${f(x - s * 0.44)}" y="${f(y - s * 0.78)}" width="${f(s * 0.88)}" height="${f(s * 0.06)}"/><path d="M${f(x - s * 0.62)} ${f(y - s * 1.02)} Q ${f(x)} ${f(y - s * 0.94)} ${f(x + s * 0.62)} ${f(y - s * 1.02)} L${f(x + s * 0.58)} ${f(y - s * 0.92)} Q ${f(x)} ${f(y - s * 0.86)} ${f(x - s * 0.58)} ${f(y - s * 0.92)} Z" fill="#2a2420"/><rect x="${f(x - s * 0.5)}" y="${f(y - s * 0.93)}" width="${f(s)}" height="${f(s * 0.06)}"/></g>`;
 }
 // eurocity: one stone townhouse with a mansard roof, dormers and iron balconies
+// round 8: vineyard (a Cape-Dutch gabled house among rows of vines), fjord (a timber hotel on a ledge above deep water
+// between cliffs), gulf (a low modern resort on a beach, glass towers behind, a dhow on the water, palms)
+function capeDutch(r, x, y, s, accent) {
+  const wall = pick(r, ['#f4f1ea', '#efebe2', '#f7f3ec']), thatch = pick(r, ['#6b5a3e', '#7a6646', '#5f5036']), bw = s * (1.5 + r() * 0.3), bh = s * 0.42;
+  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/>`;
+  o += `<path d="M${f(x - bw / 2 - s * 0.05)} ${f(y - bh)} L${f(x - bw * 0.38)} ${f(y - bh - s * 0.26)} L${f(x + bw * 0.38)} ${f(y - bh - s * 0.26)} L${f(x + bw / 2 + s * 0.05)} ${f(y - bh)} Z" fill="${thatch}"/>`;
+  // the curved central gable, white, rising above the thatch
+  const gw = s * 0.42, gy = y - bh;
+  o += `<path class="gable" d="M${f(x - gw / 2)} ${f(gy)} L${f(x - gw / 2)} ${f(gy - s * 0.22)} Q ${f(x - gw / 2)} ${f(gy - s * 0.3)} ${f(x - gw * 0.3)} ${f(gy - s * 0.32)} Q ${f(x - gw * 0.18)} ${f(gy - s * 0.46)} ${f(x)} ${f(gy - s * 0.48)} Q ${f(x + gw * 0.18)} ${f(gy - s * 0.46)} ${f(x + gw * 0.3)} ${f(gy - s * 0.32)} Q ${f(x + gw / 2)} ${f(gy - s * 0.3)} ${f(x + gw / 2)} ${f(gy - s * 0.22)} L${f(x + gw / 2)} ${f(gy)} Z" fill="${wall}"/>`;
+  o += `<rect x="${f(x - s * 0.07)}" y="${f(y - bh * 0.62)}" width="${f(s * 0.14)}" height="${f(bh * 0.62)}" fill="${accent || '#2f4a3a'}"/><rect x="${f(x - s * 0.06)}" y="${f(gy - s * 0.3)}" width="${f(s * 0.12)}" height="${f(s * 0.12)}" fill="${accent || '#2f4a3a'}"/>`;
+  for (const side of [-1, 1]) for (let i = 0; i < 2; i++) o += `<rect x="${f(x + side * (s * 0.22 + i * s * 0.22) - s * 0.05)}" y="${f(y - bh * 0.7)}" width="${f(s * 0.1)}" height="${f(bh * 0.4)}" fill="${accent || '#2f4a3a'}"/>`;
+  return `<g class="cape-dutch">${o}</g>`;
+}
+function vineRows(r, w, h, top, bottom, ground, leaf) {
+  // rows of vines converging toward a point on the horizon: the stripes read as a vineyard at any size
+  let o = `<rect y="${f(top)}" width="${w}" height="${f(h - top)}" fill="${ground}"/>`;
+  const vx = w * (0.3 + r() * 0.4), n = 22;
+  for (let i = -n; i <= n * 2; i++) {
+    const bx0 = w * (i / n), x1 = vx + (bx0 - vx) * 0.04;
+    o += `<path class="vines" d="M${f(x1)} ${f(top)} L${f(bx0 - w * 0.012)} ${f(bottom)} L${f(bx0 + w * 0.012)} ${f(bottom)} Z" fill="${leaf}" opacity=".9"/>`;
+  }
+  return o;
+}
+function timberHotel(r, x, y, s, accent) {
+  const wall = pick(r, ['#9b2d24', '#f2efe7', '#c8a24a', '#8a2a22']), bw = s * (1.1 + r() * 0.3), bh = s * 0.5;
+  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/>`;
+  for (let i = 1; i < 10; i++) o += `<rect x="${f(x - bw / 2 + (bw * i) / 10)}" y="${f(y - bh)}" width="${f(s * 0.006)}" height="${f(bh)}" fill="#000000" opacity=".12"/>`;
+  o += `<path d="M${f(x - bw / 2 - s * 0.06)} ${f(y - bh)} L${f(x)} ${f(y - bh - s * 0.28)} L${f(x + bw / 2 + s * 0.06)} ${f(y - bh)} Z" fill="#2b2f33"/>`;
+  o += windowsGrid(r, x - bw / 2, y - bh, bw, bh, Math.round(bw / (s * 0.2)), 2, '#ffe0a0', accent || '#2a3540', 0.5);
+  return `<g class="timber-hotel">${o}</g>`;
+}
+function dhow(x, y, s, col = '#7a4a2a') {
+  return `<g class="dhow"><path d="M${f(x - s * 0.5)} ${f(y - s * 0.08)} Q ${f(x)} ${f(y + s * 0.08)} ${f(x + s * 0.55)} ${f(y - s * 0.12)} L${f(x + s * 0.35)} ${f(y)} L${f(x - s * 0.35)} ${f(y)} Z" fill="${col}"/><rect x="${f(x - s * 0.01)}" y="${f(y - s * 0.75)}" width="${f(s * 0.02)}" height="${f(s * 0.7)}" fill="#4a3020"/><path d="M${f(x - s * 0.35)} ${f(y - s * 0.12)} L${f(x + s * 0.02)} ${f(y - s * 0.78)} Q ${f(x + s * 0.3)} ${f(y - s * 0.4)} ${f(x + s * 0.28)} ${f(y - s * 0.14)} Z" fill="#f2ece0"/></g>`;
+}
+function tower(r, x, base, tw, th, tint, kind) {
+  // a modern glass tower: a plain slab, a tapering spire or a sail
+  if (kind === 'sail') return `<g class="tower"><path d="M${f(x)} ${f(base)} L${f(x)} ${f(base - th)} Q ${f(x + tw * 1.4)} ${f(base - th * 0.55)} ${f(x + tw * 0.9)} ${f(base)} Z" fill="${mix(tint, '#ffffff', 0.35)}"/><rect x="${f(x - tw * 0.06)}" y="${f(base - th * 1.04)}" width="${f(tw * 0.12)}" height="${f(th * 1.04)}" fill="${mix(tint, '#000000', 0.2)}"/></g>`;
+  if (kind === 'spire') return `<path class="tower" d="M${f(x - tw / 2)} ${f(base)} L${f(x - tw * 0.3)} ${f(base - th * 0.8)} L${f(x)} ${f(base - th)} L${f(x + tw * 0.3)} ${f(base - th * 0.8)} L${f(x + tw / 2)} ${f(base)} Z" fill="${tint}"/>`;
+  let o = `<rect class="tower" x="${f(x - tw / 2)}" y="${f(base - th)}" width="${f(tw)}" height="${f(th)}" fill="${tint}"/>`;
+  for (let k = 1; k < 12; k++) o += `<rect x="${f(x - tw / 2)}" y="${f(base - th + (th * k) / 12)}" width="${f(tw)}" height="${f(Math.max(1, th * 0.004))}" fill="#ffffff" opacity=".18"/>`;
+  return o;
+}
 function townhouse(r, x, y, bw, bh, accent, hotel) {
   const stone = pick(r, ['#eadfc8', '#e4d6bb', '#efe6d3', '#dccdb2', '#e9d9c0']), roofC = pick(r, ['#5d6b78', '#56636f', '#66727e']);
   let o = `<rect x="${f(x)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${stone}"/>`;
@@ -468,6 +484,56 @@ function landscape(setting, { r, w, h, season, id, accent, subject }) {
     body += `<rect y="${f(street)}" width="${w}" height="${f(h * 0.05)}" fill="#cfc8ba"/><rect y="${f(street + h * 0.05)}" width="${w}" height="${f(h)}" fill="${season === 'winter' ? '#c9ced3' : '#6a6e75'}"/>`;
     for (let k = 0; k < 4; k++) { const lx = w * (0.08 + k * 0.28 + r() * 0.04); body += `<rect x="${f(lx)}" y="${f(street - h * 0.1)}" width="${f(w * 0.004)}" height="${f(h * 0.12)}" fill="#22262c"/><rect x="${f(lx - w * 0.005)}" y="${f(street - h * 0.115)}" width="${f(w * 0.014)}" height="${f(h * 0.02)}" fill="#ffe3a8"/>`; }
     if (season !== 'winter') for (let k = 0; k < 3; k++) { const tx = w * (0.15 + k * 0.33 + r() * 0.05); if (hotelAt != null && Math.abs(tx - bx) < w * 0.08) continue; body += leafy(tx, street + h * 0.04, h * 0.22, FOLIAGE[season], r, false); }
+  } else if (setting === 'vineyard') {
+    // mountains behind, rows of vines down the slope, a white Cape-Dutch gabled house, a few oaks or cypresses
+    const far = mix('#6a7d8f', SKIES[tod][1], 0.4), mid = mix('#4f6a4a', SKIES[tod][1], 0.2);
+    body += ridge(r, w, h, hz + h * 0.02, h * (0.16 + r() * 0.1), 2 + Math.floor(r() * 2), far, null);
+    body += `<path d="M0 ${f(hz + h * 0.04)} C ${f(w * 0.3)} ${f(hz - h * 0.03)}, ${f(w * 0.6)} ${f(hz + h * 0.05)}, ${f(w)} ${f(hz)} L${w} ${f(hz + h * 0.1)} L0 ${f(hz + h * 0.1)} Z" fill="${mid}"/>`;
+    const soil = season === 'winter' ? '#8a7560' : season === 'autumn' ? '#9a7044' : '#8b6d47';
+    const leaf = season === 'autumn' ? pick(r, ['#b5652b', '#c98a2e', '#a34a2a']) : season === 'winter' ? '#6b5a48' : pick(r, ['#4f7a35', '#5d8a3a', '#46702f']);
+    body += vineRows(r, w, h, hz + h * 0.07, h, soil, leaf);
+    const hy = hz + h * (0.16 + r() * 0.05);
+    body += `<rect x="${f(bx - bs * 1.1)}" y="${f(hy - bs * 0.05)}" width="${f(bs * 2.2)}" height="${f(bs * 0.12)}" fill="${mix(GROUND[season === 'winter' ? 'autumn' : season], '#3a4a2a', 0.2)}"/>`;
+    body += capeDutch(r, bx, hy, bs * 0.85, accent);
+    for (let i = 0; i < 3; i++) { const x = bx + (i % 2 ? 1 : -1) * bs * (1.05 + i * 0.12); body += i === 1 ? cypress(x, hy + h * 0.01, h * 0.16, '#24402e') : leafy(x, hy + h * 0.01, h * 0.14, FOLIAGE[season], r, season === 'winter'); }
+  } else if (setting === 'fjord') {
+    // two steep cliff walls falling into deep water, snow on the tops, a waterfall, a timber hotel on a green ledge
+    const water = mix('#1f4a5e', SKIES[tod][1], 0.25), cliff = mix('#4a5560', SKIES[tod][0], 0.2), cliff2 = mix('#5d6a72', SKIES[tod][1], 0.3);
+    const wy = hz + h * 0.06;
+    defs.push(`<linearGradient id="${id}fj" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${mix(water, SKIES[tod][2], 0.35)}"/><stop offset="1" stop-color="${mix(water, '#000000', 0.35)}"/></linearGradient>`);
+    body += `<path class="cliff" d="M${f(w * 0.3)} ${f(wy)} L${f(w * 0.42)} ${f(h * 0.2)} L${f(w * 0.55)} ${f(h * 0.16)} L${f(w * 0.68)} ${f(wy)} Z" fill="${cliff2}"/>`;
+    body += `<rect class="water" y="${f(wy)}" width="${w}" height="${f(h - wy)}" fill="url(#${id}fj)"/>`;
+    for (let k = 0; k < 18; k++) body += `<rect x="${f(w * (0.25 + r() * 0.5))}" y="${f(wy + (h - wy) * r() ** 1.4)}" width="${f(w * (0.02 + r() * 0.06))}" height="${f(2 + r() * 2)}" fill="#e8f2f6" opacity="${f(0.1 + r() * 0.25)}"/>`;
+    const left = `M0 ${f(h)} L0 ${f(h * (0.05 + r() * 0.08))} L${f(w * 0.12)} ${f(h * (0.08 + r() * 0.06))} L${f(w * 0.22)} ${f(h * 0.2)} L${f(w * 0.3)} ${f(wy - h * 0.06)} L${f(w * 0.34)} ${f(h)} Z`;
+    const right = `M${w} ${f(h)} L${w} ${f(h * (0.04 + r() * 0.08))} L${f(w * 0.86)} ${f(h * (0.1 + r() * 0.05))} L${f(w * 0.76)} ${f(h * 0.22)} L${f(w * 0.69)} ${f(wy - h * 0.05)} L${f(w * 0.65)} ${f(h)} Z`;
+    body += `<path class="cliff" d="${left}" fill="${cliff}"/><path class="cliff" d="${right}" fill="${mix(cliff, '#000000', 0.12)}"/>`;
+    body += `<path d="M0 ${f(h * 0.05)} L${f(w * 0.12)} ${f(h * 0.08)} L${f(w * 0.16)} ${f(h * 0.12)} L${f(w * 0.06)} ${f(h * 0.11)} L0 ${f(h * 0.13)} Z" fill="#f4f7fa" opacity=".9"/><path d="M${w} ${f(h * 0.05)} L${f(w * 0.86)} ${f(h * 0.1)} L${f(w * 0.83)} ${f(h * 0.14)} L${f(w * 0.93)} ${f(h * 0.12)} L${w} ${f(h * 0.14)} Z" fill="#f4f7fa" opacity=".9"/>`;
+    const fx = w * (0.76 + r() * 0.04);
+    body += `<path class="waterfall" d="M${f(fx)} ${f(h * 0.24)} C ${f(fx - w * 0.01)} ${f(h * 0.4)}, ${f(fx + w * 0.012)} ${f(h * 0.5)}, ${f(fx - w * 0.004)} ${f(wy)}" stroke="#f2f7fa" stroke-width="${f(w * 0.006)}" fill="none" opacity=".85"/>`;
+    // the hotel on a green ledge on the near shore, pines beside it
+    const lx = mirror ? w * 0.2 : w * 0.8, ly = wy + h * (0.16 + r() * 0.05);
+    body += `<path d="M${f(lx - w * 0.2)} ${f(h)} L${f(lx - w * 0.16)} ${f(ly)} L${f(lx + w * 0.16)} ${f(ly - h * 0.01)} L${f(lx + w * 0.2)} ${f(h)} Z" fill="${season === 'winter' ? '#dfe6ec' : mix(GROUND[season], '#2e4a2e', 0.35)}"/>`;
+    body += timberHotel(r, lx, ly + h * 0.005, bs * 0.75, accent);
+    for (let i = 0; i < 4; i++) body += pine(lx + (i < 2 ? -1 : 1) * w * (0.08 + (i % 2) * 0.04), ly + h * 0.02, h * (0.1 + r() * 0.05), '#24402e', snow);
+  } else if (setting === 'gulf') {
+    // a turquoise sea, a pale beach, a low modern resort with palms, glass towers and a sail-shaped tower behind, a dhow
+    const sky2 = SKIES[tod][2], base = hz, tint = mix('#8fa9bd', sky2, 0.35);
+    let x = w * 0.02;
+    while (x < w * 0.98) { const tw = w * (0.025 + r() * 0.035), th = h * (0.14 + r() * 0.3); body += tower(r, x + tw / 2, base, tw, th, mix(tint, '#2a3a4a', r() * 0.35), r() < 0.2 ? 'spire' : 'slab'); x += tw + w * (0.01 + r() * 0.04); }
+    body += tower(r, mirror ? w * 0.78 : w * 0.15, base + h * 0.01, w * 0.04, h * 0.3, '#c9d6de', 'sail');
+    const seaTop = mix('#2fa5b5', sky2, 0.2), seaBot = '#0f5e74';
+    defs.push(`<linearGradient id="${id}gs" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${seaTop}"/><stop offset="1" stop-color="${seaBot}"/></linearGradient>`);
+    body += `<rect class="sea" y="${f(base)}" width="${w}" height="${f(h * 0.2)}" fill="url(#${id}gs)"/>`;
+    const sand = pick(r, ['#efdcb4', '#f2e2c0', '#e9d3a6']), by = base + h * 0.17;
+    body += `<path class="beach" d="M0 ${f(by)} C ${f(w * 0.3)} ${f(by - h * 0.03)}, ${f(w * 0.7)} ${f(by + h * 0.02)}, ${f(w)} ${f(by - h * 0.02)} L${w} ${h} L0 ${h} Z" fill="${sand}"/>`;
+    body += `<path class="dunes" d="M0 ${f(h)} L0 ${f(h * 0.9)} Q ${f(w * 0.15)} ${f(h * 0.84)} ${f(w * 0.3)} ${f(h * 0.92)} Q ${f(w * 0.42)} ${f(h * 0.96)} ${f(w * 0.5)} ${f(h)} Z" fill="${mix(sand, '#c9925a', 0.35)}"/>`;
+    body += dhow(mirror ? w * 0.35 : w * 0.62, base + h * 0.09, h * 0.12);
+    // the resort: long white blocks with deep balconies, the brand accent in the shade sails
+    const rw = bs * 2, rh = bs * 0.35, ry = by + h * 0.12;
+    body += `<rect x="${f(bx - rw / 2)}" y="${f(ry - rh)}" width="${f(rw)}" height="${f(rh)}" fill="#f6f3ec"/><rect x="${f(bx - rw * 0.3)}" y="${f(ry - rh * 1.7)}" width="${f(rw * 0.6)}" height="${f(rh * 0.7)}" fill="#efeae0"/>`;
+    body += windowsGrid(r, bx - rw / 2, ry - rh, rw, rh, Math.round(rw / (bs * 0.16)), 2, '#bfe3ea', '#5a7a86', 0.6);
+    for (let k = 0; k < 3; k++) body += `<path d="M${f(bx - rw * 0.45 + k * rw * 0.35)} ${f(ry + h * 0.01)} l${f(rw * 0.12)} ${f(-h * 0.035)} l${f(rw * 0.05)} ${f(h * 0.035)} Z" fill="${accent || '#c9a24a'}" opacity=".9"/>`;
+    for (let i = 0; i < 5; i++) { const px = bx + (i % 2 ? 1 : -1) * rw * (0.55 + i * 0.06); body += datePalm(px, ry + h * 0.02, h * (0.16 + r() * 0.05), r); }
   } else if (setting === 'texture') {
     // a place we cannot draw truthfully: soft plaster light and arches, no skyline, no landmark
     const base = pick(r, ['#e9dfcf', '#e4e0d8', '#efe6d8', '#dfe4e0']), tone = accent || pick(r, ['#b98a5a', '#7a8a7a', '#9a7a6a', '#6a7a8a']);
