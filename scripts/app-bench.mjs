@@ -187,7 +187,9 @@ async function main() {
     const t0 = Date.now(); const res = await httpFetch(url, init);
     let usage = {};
     try { const j = await res.clone().json(); usage = { in: j.prompt_eval_count ?? 0, out: j.eval_count ?? 0, tools: j.message?.tool_calls?.length ?? 0, model: j.model }; } catch { /* not JSON */ }
-    calls.push({ status: res.status, ms: Date.now() - t0, ...usage });
+    // which machine served the call (the pool always has an implicit `local` host and fails over): the bake-off checks it
+    let host = null; try { host = new URL(String(url?.url ?? url)).host; } catch { /* not a URL */ }
+    calls.push({ status: res.status, ms: Date.now() - t0, host, ...usage });
     return res;
   };
   const provider = createPoolProvider({ runOnPool: pool.runOnPool, promptContext: pool.promptContext, learnSpeed: pool.learnSpeed, fetchImpl: countingFetch });
@@ -239,6 +241,7 @@ async function main() {
     row.seconds = Math.round((Date.now() - t0) / 1000);
     row.modelCalls = calls.length; row.tokensIn = calls.reduce((s, c) => s + (c.in || 0), 0); row.tokensOut = calls.reduce((s, c) => s + (c.out || 0), 0);
     row.modelsSeen = [...new Set(calls.map(c => c.model).filter(Boolean))];
+    row.hostsSeen = [...new Set(calls.map(c => c.host).filter(Boolean))];
     // r6: what the builder did itself (starter files, CommonJS rewrites, "create X" steps, small-context retries)
     if (build) {
       const ms = build.result?.milestones ?? [];

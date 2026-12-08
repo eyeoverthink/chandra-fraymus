@@ -263,6 +263,8 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/sites\/cms\/[^/]+\/review\/confirm\/?$/i,
   // red-team r5 R5-4: plasmid backup/verify read files and return their size and SHA-256
   /^\/api\/integrity\/plasmid\/(backup|auto-backup|verify)\/?$/i,
+  // Model Forge (2026-12-07): minting a forge receipt signs a claim with Chandra's receipt key and joins the chain
+  /^\/api\/forge\/receipts\/?$/i,
 ];
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
