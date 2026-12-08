@@ -45,13 +45,15 @@ const STOPW = new Set('the and for with that this what how much many does did wa
 
 // Local supplement to extractFactualTerms: numbers with optional units/$ prefix, and runs of 2+ Capitalised words (names).
 const normTerm = t => t.toLowerCase().replace(/[,\s$]/g, '').replace(/percent/g, '%');
-function factualTerms(text) {
+const stripCommas = text => String(text || '').replace(/(\d),(?=\d{3}\b)/g, '$1');
+const wordsOf = text => new Set(stripCommas(text).toLowerCase().match(/[a-z0-9]+/g) || []);
+function factualTerms(text, names = new Set()) {
   const out = new Map();
   const add = raw => { const k = normTerm(raw); if (k && !out.has(k)) out.set(k, raw.trim()); };
-  const t = String(text || '');
+  const t = stripCommas(text);
   for (const x of extractFactualTerms(t)) add(x);
   for (const m of t.matchAll(/\$?\d[\d,]*(?:\.\d+)?(?:\s?(?:%|percent\b|million\b|billion\b|bn\b|[xkmb]\b))?/gi)) add(m[0]);
-  for (const m of t.matchAll(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b/g)) add(m[0]);
+  for (const m of t.matchAll(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b/g)) { add(m[0]); names.add(normTerm(m[0])); }
   return out;
 }
 
@@ -59,9 +61,13 @@ function factualTerms(text) {
  *  every factual term counts as invented; that is intended. Then scores wording novelty against existing posts. */
 export function judgeNovelty(pack, { recentPosts = [], topExisting = [], sourceTexts = [], min = MIN_NOVELTY } = {}) {
   const text = packText(pack);
-  const sourceTerms = new Set();
-  for (const s of sourceTexts) for (const k of factualTerms(s).keys()) sourceTerms.add(k);
-  const invented = [...factualTerms(text)].filter(([k]) => !sourceTerms.has(k)).map(([, raw]) => raw);
+  const sourceTerms = new Set(), sourceWords = new Set();
+  for (const s of sourceTexts) { for (const k of factualTerms(s).keys()) sourceTerms.add(k); for (const w of wordsOf(s)) sourceWords.add(w); }
+  // A capitalised run is only a name claim if some of its words are missing from the sources (Title Case of sourced words is fine).
+  const names = new Set();
+  const terms = [...factualTerms(text, names)].filter(([k, raw]) => !sourceTerms.has(k) && !(names.has(k) && [...wordsOf(raw)].every(w => sourceWords.has(w))));
+  const keys = terms.map(([k]) => k);
+  const invented = terms.filter(([k]) => !(/^\d+(?:\.\d+)?$/.test(k) && keys.some(o => o !== k && o.startsWith(k)))).map(([, raw]) => raw);
   if (invented.length) return { pass: false, score: 0, reasons: invented.map(t => `novelty: factual term "${t}" is not in any source`) };
   const pos = [...recentPosts, ...topExisting].map(p => ({ task: typeof p === 'string' ? p : packText(p) })).filter(p => p.task);
   if (!pos.length) return { pass: true, score: 1, reasons: [] };

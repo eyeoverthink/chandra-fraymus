@@ -101,3 +101,18 @@ test('minors: under-18 ages and school terms block, adults do not', () => {
 test('safe zone: empty boxes produce no violation', () => {
   assert.equal(checkSafeZone([{ x: 0, y: 0, w: 0, h: 10 }, { x: 0, y: 1900, w: 50, h: 0 }, { x: 5, y: 5, w: -1, h: 5 }]).ok, true);
 });
+
+test('Title Case of sourced words is not an invented name', () => {
+  assert.equal(judgeNovelty({ hook: 'Apple Launches new chip' }, { sourceTexts: ['Apple launches new chip'] }).pass, true);
+  assert.equal(judgeNovelty({ hook: 'Big News today' }, { sourceTexts: ['big news today from Apple'] }).pass, true);
+  assert.equal(judgeNovelty({ hook: 'Apple launches a Big Update' }, { sourceTexts: ['Apple launches an update'] }).pass, false);
+  const r = judgeNovelty({ hook: 'Elon Musk buys it' }, { sourceTexts: ['Something happened'] });
+  assert.equal(r.pass, false); assert.ok(r.reasons.some(x => x.includes('Elon Musk')));
+});
+
+test('thousands commas are normalised and bare digits are not double-reported', () => {
+  assert.equal(judgeNovelty({ hook: '1,000 users' }, { sourceTexts: ['1000 users'] }).pass, true);
+  assert.equal(judgeNovelty({ hook: '5,000 users' }, { sourceTexts: ['1000 users'] }).pass, false);
+  const r = judgeNovelty({ hook: 'Revenue hit 300% growth' }, { sourceTexts: ['Revenue'] });
+  assert.equal(r.reasons.length, 1); assert.ok(r.reasons[0].includes('300%'));
+});
