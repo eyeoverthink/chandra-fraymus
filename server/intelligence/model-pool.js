@@ -19,6 +19,13 @@
  * elsewhere. Every choice and every fallback is counted, and `modelPoolStatus()` shows them.
  *
  * Without MODEL_HOSTS (and without the older FLEET_REMOTE_MODEL) the pool is just this PC: behaviour is unchanged.
+ *
+ * A caller that names (pins) a model goes only to machines whose model list (/api/tags, re-read every 30 s and at once
+ * after a "model not found") has it — this PC included; a remote machine's MODEL_HOSTS model always counts. Until
+ * 2026-12-08 a named model was always sent to this PC as well: with fraymus-home busy, 4 of 30 support-eval tickets
+ * pinned to qwen3:14b went here and failed "model 'qwen3:14b' not found". Now, when no machine that has the model is
+ * free, a pinned call waits for one (MODEL_POOL_PINNED_WAIT_MS, default the call's own limit and at least 2 min); when
+ * no machine has it at all it fails at once with code 'model_not_available'. Calls that name no model are unchanged.
  */
 import { httpFetch } from './http-fetch.js';
 import { classifyUrl } from '../fraymus-os/registry.js';
@@ -68,10 +75,27 @@ export function parseHosts(spec, { fallbackRemote = '' } = {}) {
   return { hosts, refused };
 }
 
+/** Does a model list hold this model? 'llama3.2' and 'llama3.2:latest' are the same model to Ollama. Pure. */
+const bareName = n => String(n || '').replace(/:latest$/, '');
+export function hasModel(models, name) {
+  if (!models || !name) return false;
+  if (models.has(name)) return true;
+  const want = bareName(name);
+  for (const m of models) if (bareName(m) === want) return true;
+  return false;
+}
+/** How long a pinned call waits for a machine that has its model to be free (env MODEL_POOL_PINNED_WAIT_MS, ms). */
+export function pinnedWaitMs(env = process.env, timeoutMs = 180_000) {
+  const raw = env.MODEL_POOL_PINNED_WAIT_MS, v = Number(raw);
+  if (raw !== undefined && raw !== '' && Number.isFinite(v) && v >= 0) return Math.min(v, 30 * 60_000);
+  return Math.min(30 * 60_000, Math.max(120_000, Number(timeoutMs) || 0));
+}
+const isNotFound = e => /model ["']?[^"'\s]*["']? not found|not found, try pulling/i.test(String(e?.message ?? ''));
+
 const parsed = parseHosts(process.env.MODEL_HOSTS, { fallbackRemote: process.env.FLEET_REMOTE_MODEL });
 const HOSTS = parsed.hosts;
-const state = new Map(HOSTS.map(h => [h.name, { ok: h.local, checkedAt: 0, why: h.local ? null : 'not checked yet', models: new Set(), restingUntil: 0, inFlight: 0, calls: 0, failures: 0, totalMs: 0, lastOkAt: null }]));
-const stats = { calls: 0, fallbacks: 0, reasons: {}, lastFallback: null, noHost: 0, coldLoads: 0, loadingNotDown: 0, swaps: [] };
+const state = new Map(HOSTS.map(h => [h.name, { ok: h.local, checkedAt: 0, why: h.local ? null : 'not checked yet', models: new Set(), modelsAt: 0, restingUntil: 0, inFlight: 0, calls: 0, failures: 0, totalMs: 0, lastOkAt: null }]));
+const stats = { calls: 0, fallbacks: 0, reasons: {}, lastFallback: null, noHost: 0, coldLoads: 0, loadingNotDown: 0, swaps: [], pinnedWaits: 0, notInstalled: 0, notFoundRefreshes: 0 };
 
 /** Forget the measured speed of every machine (choice falls back to the priors). For tests: one test's timings must not
  *  decide which machine the next test sees — two pool tests flaked about one run in three on exactly that (2026-11-12). */
@@ -83,11 +107,22 @@ export function resetPoolMeasurements() {
 
 async function check(h) {
   const s = state.get(h.name);
-  if (h.local || now() - s.checkedAt < HEALTH_TTL_MS) return s;
+  if (now() - s.checkedAt < HEALTH_TTL_MS) return s;
+  if (h.local) {
+    // this PC's health is the scheduler's business; its model list is read so a pinned model is only sent here when it
+    // is installed. A list that cannot be read keeps the last one (or, never read, "unknown": named models go here as before).
+    try {
+      const r = await fetch(`${h.url}/api/tags`, { signal: AbortSignal.timeout(4000) });
+      if (r.ok) { const j = await r.json(); s.models = new Set((j.models || []).flatMap(m => [m.name, m.model].filter(Boolean))); s.modelsAt = now(); }
+      else await r.body?.cancel().catch(() => {});
+    } catch { /* unknown or last known */ }
+    s.checkedAt = now();
+    return s;
+  }
   try {
     const r = await fetch(`${h.url}/api/tags`, { signal: AbortSignal.timeout(4000) });
     if (!r.ok) Object.assign(s, { ok: false, why: `HTTP ${r.status}` });
-    else { const j = await r.json(); s.models = new Set((j.models || []).flatMap(m => [m.name, m.model].filter(Boolean))); Object.assign(s, s.models.has(h.model) ? { ok: true, why: null } : { ok: false, why: `${h.model} is not installed there` }); }
+    else { const j = await r.json(); s.models = new Set((j.models || []).flatMap(m => [m.name, m.model].filter(Boolean))); s.modelsAt = now(); Object.assign(s, hasModel(s.models, h.model) ? { ok: true, why: null } : { ok: false, why: `${h.model} is not installed there` }); }
   } catch (e) { Object.assign(s, { ok: false, why: `not answering (${String(e.message).slice(0, 60)})` }); }
   s.checkedAt = now();
   return s;
@@ -97,10 +132,32 @@ async function check(h) {
 function modelOn(h, s, requested) {
   // Only "no model named" means "any machine's default". Until 2026-11-12 a request for this PC's default by name
   // (fraynix-dna:8b) also counted as "default", so asking for fraynix-dna was answered by qwen3:14b on fraymus-home.
-  const isDefault = !requested;
-  if (h.local) return isDefault ? defaultModel() : requested;          // this PC keeps its own default; explicit names were always sent here
-  if (isDefault) return h.model;
-  return s.models.has(requested) ? requested : null;
+  if (!requested) return h.local ? defaultModel() : h.model;            // this PC keeps its own default
+  if (!h.local && requested === h.model) return requested;              // a machine's MODEL_HOSTS model always counts
+  if (h.local && !s.modelsAt) return requested;                         // this PC's list was never readable: as before
+  return hasModel(s.models, requested) ? requested : null;
+}
+
+/** Machines whose last known model list has this model, whatever their state now (resting, not answering, full). */
+function holdersOf(requested) {
+  return HOSTS.filter(h => { const s = state.get(h.name); return (!h.local && requested === h.model) || hasModel(s.models, requested); });
+}
+/** "home: has qwen3:14b, llama3.1:8b; local: has fraynix-dna:8b" — what each machine was last seen to have. */
+function inventory() {
+  return HOSTS.map(h => {
+    const s = state.get(h.name), list = [...s.models];
+    if (!s.modelsAt) return `${h.name}: model list not read${h.local ? '' : ` (${s.why || 'not checked'})`}`;
+    return `${h.name}: has ${list.slice(0, 8).join(', ') || 'nothing'}${list.length > 8 ? ` and ${list.length - 8} more` : ''}`;
+  }).join('; ');
+}
+/** Why a machine that has the model cannot take a call now. */
+function holderState(h) {
+  const s = state.get(h.name);
+  if (h.local) return localSkip() || 'this PC';
+  if (now() < s.restingUntil) return `resting after: ${String(s.why).slice(0, 80)}`;
+  if (!s.ok) return String(s.why || 'not answering').slice(0, 80);
+  if (s.inFlight >= h.slots) return `all ${h.slots} slot${h.slots === 1 ? '' : 's'} busy`;
+  return remoteSkip(h) || 'free';
 }
 
 /**
@@ -302,7 +359,11 @@ export async function runOnPool({ model = null, priority = 'goal', label = 'mode
   // and left out for everyone when hopeless (estimate over HOPELESS_SHARE of the limit: a 10,000-token agent prompt
   // on a CPU machine reading 20 tokens/s ran 23 minutes and failed). A machine whose context window is smaller than
   // the prompt is left out too: Ollama would silently drop the start of the prompt.
-  const all = await candidates(model), tooSlowFor = [], hopeless = new Set();
+  // a pinned model: only machines that have it; none of them free → wait for one (bounded), never another machine
+  const waitMs = model ? pinnedWaitMs(process.env, timeoutMs) : 0, waitUntil = now() + waitMs;
+  let all = await candidates(model);
+  if (model && !all.length) all = await waitForHolder(model, waitUntil, waitMs);
+  const tooSlowFor = [], hopeless = new Set();
   const promptTokens = promptChars / CHARS_PER_TOKEN;
   const fits = all.filter(c => {
     if (c.h.ctx && promptTokens > c.h.ctx * 0.95) {
@@ -335,7 +396,11 @@ export async function runOnPool({ model = null, priority = 'goal', label = 'mode
       let result;
       if (h.local) result = await withOllama(priority, () => charged(() => attempt({ url: h.url, model: c.model, think: undefined, timeoutMs: t, coldLoad: cold, local: true, name: h.name, ctx: h.ctx || null })), { label });
       else {
-        if (s.inFlight >= h.slots) await waitForSlot(h, s);
+        if (s.inFlight >= h.slots) {
+          // a pinned call queues for the machine that has its model, for a bounded time; other calls wait as before
+          const got = await waitForSlot(h, s, model ? Math.max(0, waitUntil - now()) : null);
+          if (!got) { tried.push({ name: h.name, why: `all ${h.slots} slot${h.slots === 1 ? '' : 's'} busy for ${Math.round(waitMs / 1000)} s` }); continue; }
+        }
         s.inFlight++;
         try {
           if (cold) { await maybeSwap(h, c.model, label); if (allowance > 0) watch = watchLoad(h, s, c.model, normal); }
@@ -353,6 +418,16 @@ export async function runOnPool({ model = null, priority = 'goal', label = 'mode
     } catch (e) {
       if (e?.started || e?.code === 'scheduler_dropped') throw e;          // half a reply, or this PC's queue chose to drop it: not ours to redirect
       warm.delete(`${h.name}|${c.model}`);
+      // "model not found": the machine is fine, its model list was stale. Forget the model there, read the list again on
+      // the next call, and go on: the machine is not rested or counted as failing.
+      if (isNotFound(e)) {
+        stats.notFoundRefreshes++;
+        for (const m of [...s.models]) if (bareName(m) === bareName(c.model)) s.models.delete(m);
+        if (!s.modelsAt) s.modelsAt = now();
+        s.checkedAt = 0; ctxCache.clear();
+        tried.push({ name: h.name, why: `${c.model} is not installed there` });
+        continue;
+      }
       // a timeout on a machine that still answers, with the model not resident there, is a model loading, not a dead
       // machine: it is not rested or marked down, and the next call to it gets the load allowance again
       if (!h.local && !watch?.dead && isTimeout(e)) {
@@ -398,8 +473,43 @@ export async function promptContext({ model = null } = {}) {
 }
 
 const waiting = new Map();
-function waitForSlot(h, s) { return new Promise(res => { const list = waiting.get(h.name) || []; list.push(res); waiting.set(h.name, list); }); }
+/** Resolves true when a slot frees, or false after `limitMs` (null: no limit, as unpinned calls have always waited). */
+function waitForSlot(h, s, limitMs = null) {
+  return new Promise(res => {
+    const list = waiting.get(h.name) || []; waiting.set(h.name, list);
+    let timer = null;
+    const entry = () => { clearTimeout(timer); res(true); };
+    list.push(entry);
+    if (limitMs != null) timer = setTimeout(() => { const i = list.indexOf(entry); if (i >= 0) list.splice(i, 1); res(false); }, limitMs);
+  });
+}
 function wake(name) { const list = waiting.get(name); if (list?.length) list.shift()(); }
+
+/** A pinned call with no machine free that has its model: wait (bounded) for one, or say clearly that none has it. */
+async function waitForHolder(model, waitUntil, waitMs) {
+  for (;;) {
+    let holders = holdersOf(model);
+    if (!holders.length) {
+      // perhaps it was just pulled somewhere: read every list once before saying no
+      for (const h of HOSTS) { const s = state.get(h.name); if (now() - s.checkedAt > 2000) { s.checkedAt = 0; await check(h); } }
+      const again = await candidates(model); if (again.length) return again;
+      holders = holdersOf(model);
+    }
+    if (!holders.length) {
+      stats.notInstalled++;
+      throw Object.assign(new Error(`no machine has ${model} installed (${inventory()})`), { code: 'model_not_available', model });
+    }
+    if (now() >= waitUntil) {
+      stats.noHost++;
+      note(`pinned ${model}: no machine with it was free within ${Math.round(waitMs / 1000)} s`);
+      throw Object.assign(new Error(`no machine could answer: ${model} is only on ${holders.map(h => `${h.name} (${holderState(h)})`).join(', ')}, and none was free within ${Math.round(waitMs / 1000)} s`), { code: 'model_pool_exhausted', model, holders: holders.map(h => h.name) });
+    }
+    stats.pinnedWaits++;
+    await new Promise(r => setTimeout(r, Math.max(10, Math.min(1000, waitUntil - now()))));
+    const all = await candidates(model);
+    if (all.length) return all;
+  }
+}
 
 export function modelPoolStatus() {
   return { hosts: HOSTS.map(h => { const s = state.get(h.name), busy = h.local ? localSkip() : remoteSkip(h); return { name: h.name, local: h.local, address: h.local ? 'this PC' : h.host, defaultModel: h.local ? defaultModel() : h.model, slots: h.local ? 'scheduler' : h.slots, slow: h.slow, keepAlive: h.local ? null : h.keep, ctx: h.ctx ?? null,
@@ -411,8 +521,8 @@ export function modelPoolStatus() {
 /** Ask every remote machine now (instead of waiting for its next call), and report. */
 export async function checkAllHosts() {
   for (const h of HOSTS) {
-    if (h.local) continue;
     const s = state.get(h.name); s.checkedAt = 0; await check(h);
+    if (h.local) continue;
     if (s.ok) s.restingUntil = 0;            // someone fixed it and asked: it is back at once, not after its rest
   }
   return modelPoolStatus();
