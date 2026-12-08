@@ -943,6 +943,38 @@ export function checkOuroborosAllowed() {
   return { allowed: true, backlog: b.accepted, ...b, max: OUROBOROS_BACKLOG_MAX };
 }
 
+/**
+ * Backlog triage (2026-12-07). The gate above closed on ~Nov 24 with 201+ accepted proposals of which 8 were ever
+ * implemented, so the daemon stopped proposing for two weeks. This expires the accepted proposals the kernel will
+ * never build, oldest evidence first, so the gate reopens on its own. Nothing is deleted: rows move to
+ * status 'expired' with a note saying why, and can be re-accepted by hand.
+ *  - no target: none of its target files exists any more, is protected, or it named none;
+ *  - stale: accepted longer than maxAgeDays ago and still not built (the code it described has likely moved on).
+ * Proposals already handed to the kernel (a row in smk_code_proposals) are never touched.
+ */
+export const TRIAGE_MAX_AGE_DAYS = Math.max(3, parseInt(process.env.SMK_PROPOSAL_MAX_AGE_DAYS, 10) || 14);
+export function triageOuroborosBacklog({ maxAgeDays = TRIAGE_MAX_AGE_DAYS, dryRun = false, at = now() } = {}) {
+  const cutoff = new Date(at - maxAgeDays * 86_400_000).toISOString().replace('T', ' ').slice(0, 19); // created_at is SQLite datetime text
+  const rows = qa(`SELECT id, target_files, created_at FROM ouroboros_proposals WHERE status = 'accepted'
+                   AND id NOT IN (SELECT origin_id FROM smk_code_proposals WHERE origin_id IS NOT NULL) ORDER BY created_at`);
+  const expire = [];
+  for (const r of rows) {
+    const files = safeJson(r.target_files, []) || [];
+    const anyExists = files.some(f => resolveTarget(String(f)).abs);
+    if (!anyExists) expire.push({ id: r.id, why: 'no target file the kernel may change (missing or protected)' });
+    else if (r.created_at < cutoff) expire.push({ id: r.id, why: `accepted over ${maxAgeDays} days ago and never built` });
+  }
+  const before = { accepted: rows.length, gate: checkOuroborosAllowed() };
+  if (!dryRun && expire.length) {
+    const up = db.prepare(`UPDATE ouroboros_proposals SET status = 'expired', review_notes = COALESCE(review_notes,'') || ? WHERE id = ? AND status = 'accepted'`);
+    db.transaction(() => { for (const e of expire) up.run(`\n[triage ${new Date(at).toISOString().slice(0, 10)}] expired: ${e.why}`, e.id); })();
+    backlogCache = { at: 0, value: null };
+  }
+  const reasons = expire.reduce((m, e) => { const k = e.why.startsWith('no target') ? 'noTarget' : 'stale'; m[k] = (m[k] || 0) + 1; return m; }, {});
+  return { dryRun, maxAgeDays, accepted: rows.length, expired: expire.length, reasons, remaining: rows.length - expire.length,
+    gateBefore: before.gate.allowed, gateAfter: dryRun ? null : checkOuroborosAllowed().allowed };
+}
+
 // ─── Lifecycle ───────────────────────────────────────────────────
 function recoverAtBoot() {
   // experiments left running: evaluate if due (value is still applied — tunables persist), else keep waiting
@@ -968,6 +1000,14 @@ export function startSelfModification({ intervalMs = 5 * MIN } = {}) {
       const last = q1(`SELECT created_at FROM smk_convention_scans ORDER BY created_at DESC LIMIT 1`)?.created_at || 0;
       if (now() - last > 24 * H) { const r = scanConventions(); console.log(`[smk] convention scan: ${r.findings} findings (${r.newFindings} new, ${r.resolved} resolved) in ${r.durationMs} ms`); }
     } catch (e) { console.error('[smk] convention scan:', e.message); }
+    // once a day: expire accepted proposals that can never be built, so the backlog gate cannot stay shut for weeks
+    try {
+      if (now() - (state.lastTriageAt || 0) > 24 * H) {
+        state.lastTriageAt = now();
+        const t = triageOuroborosBacklog();
+        if (t.expired) console.log(`[smk] backlog triage: expired ${t.expired} of ${t.accepted} accepted (${JSON.stringify(t.reasons)}); gate ${t.gateBefore ? 'open' : 'closed'} -> ${t.gateAfter ? 'open' : 'closed'}`);
+      }
+    } catch (e) { console.error('[smk] backlog triage:', e.message); }
   }, intervalMs);
   // First convention scan shortly after boot (cheap: regex over ~360 files), so the code tier has grounded work from the first cycle.
   setTimeout(() => { try { const r = scanConventions(); console.log(`[smk] convention scan: ${r.findings} findings (${r.newFindings} new, ${r.resolved} resolved) in ${r.durationMs} ms`); } catch (e) { console.error('[smk] convention scan:', e.message); } }, 10_000);
@@ -1003,6 +1043,9 @@ export function installSelfModificationRoutes(app) {
   const B = '/api/intelligence/self-modification';
   app.get(B, route((_req, res) => res.json(getSelfModificationStatus())));
   app.post(`${B}/cycle`, route(async (_req, res) => res.json(await selfModificationCycle({ trigger: 'api' }))));
+  // GET = dry run (what would expire); POST = expire them. POST is admin-only via /api/intelligence/self-modification/* writes.
+  app.get(`${B}/triage`, route((req, res) => res.json(triageOuroborosBacklog({ dryRun: true, maxAgeDays: parseInt(req.query.maxAgeDays, 10) || TRIAGE_MAX_AGE_DAYS }))));
+  app.post(`${B}/triage`, route((req, res) => res.json(triageOuroborosBacklog({ maxAgeDays: parseInt(req.body?.maxAgeDays, 10) || TRIAGE_MAX_AGE_DAYS }))));
   app.get(`${B}/objective`, route((req, res) => { const w = Math.min(24 * H, Math.max(5 * MIN, parseInt(req.query.windowMs, 10) || WINDOW_MS)); res.json(windowMetrics(now() - w, now())); }));
   app.get(`${B}/experiments`, route((req, res) => res.json({ experiments: listExperiments({ limit: parseInt(req.query.limit, 10) || 30 }) })));
   app.get(`${B}/experiments/:id`, route((req, res) => { const e = getExperiment(req.params.id); e && !e._error ? res.json(e) : res.status(404).json({ error: 'not found' }); }));

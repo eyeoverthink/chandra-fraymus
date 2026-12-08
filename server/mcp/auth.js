@@ -187,6 +187,7 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/agent\/runs\/[^/]+\/approve\/?$/i,
   /^\/api\/cast\/approve\/?$/i,
   /^\/api\/intelligence\/self-modification\/code\/[^/]+\/(approve|reject)\/?$/i,
+  /^\/api\/intelligence\/self-modification\/triage\/?$/i,   // expires accepted Ouroboros proposals
   // agent create / update / delete
   /^\/api\/fleet\/agents(\/|$)/i,
   /^\/api\/agents(\/|$)/i,
