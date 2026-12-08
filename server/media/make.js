@@ -1211,3 +1211,6 @@ export function installMakeRoutes(app) {
 
 // for tests: choosing the film voice and speaking one line through VoiceStudio
 export { pickVoiceEngine as _pickVoiceEngine, speakVS as _speakVS };
+
+// Shared with the cartoon-show episodes: one line in a VoiceStudio voice, charged to the card ledger.
+export { speakWithVoiceStudio };
