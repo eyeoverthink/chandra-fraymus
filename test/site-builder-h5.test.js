@@ -128,7 +128,7 @@ test('property ids are unique and a room names an existing property', async () =
 
 test('clinic finder: ZIP sort from a bundled centroid table, clinics carry coordinates, codes outside the table are refused', async () => {
   const h = read(COUT, 'en/find-a-clinic/index.html');
-  assert.match(h, /<form class="finder-controls" data-finder-near hidden role="search" aria-label="Sort by distance" data-zips="\{&quot;85003&quot;/);
+  assert.match(h, /<form class="finder-controls" data-finder-near hidden role="search" aria-label="Sort by distance" data-zips="\{[^"]*&quot;85003&quot;:\[33\.451,-112\.078\]/);
   assert.match(h, /data-unit="mi"/);
   assert.match(h, /<label for="cf-clinics-zip">ZIP or postal code<\/label><input id="cf-clinics-zip" name="zip" type="text" inputmode="numeric" autocomplete="postal-code"/);
   assert.match(h, /id="clinic-downtown" data-clinic data-city="phoenix" data-services="family-medicine" data-lat="33\.452" data-lng="-112\.069"/);
@@ -136,9 +136,14 @@ test('clinic finder: ZIP sort from a bundled centroid table, clinics carry coord
   assert.equal(pickZipTable(true, ['85004', '85282']).id, 'us-az-phoenix');
   assert.ok(Object.keys(ZIP_TABLES['us-az-phoenix'].zips).length >= 40);
   const away = clone(clinic); away.pages.find(p => p.id === 'clinics').sections[1].items[2].address.postalCode = '10001';
-  // automatic table (nearby: true): a clinic outside it turns distance sort off with a warning; an explicit table refuses
-  const auto = await buildSite(clone(away), { outDir: join(ROOT, 'zip-auto'), baseDir: IMG });
-  assert.ok(auto.warnings.some(w => /sort by distance is off: no bundled postal-code table covers north \(10001\)/.test(w)), auto.warnings.join('\n'));
+  // round 6: a clinic elsewhere in the US is sorted with the ZIP3 area table (no warning)
+  const autoUs = await buildSite(clone(away), { outDir: join(ROOT, 'zip-auto-us'), baseDir: IMG });
+  assert.ok(!autoUs.warnings.some(w => /sort by distance is off/.test(w)), autoUs.warnings.join('\n'));
+  assert.match(read(join(ROOT, 'zip-auto-us'), 'en/find-a-clinic/index.html'), /id="clinic-north"[^>]*data-lat="40\.78" data-lng="-73\.97"/);
+  // automatic table (nearby: true): a clinic outside the US and Canada turns distance sort off with a warning; an explicit table refuses
+  const abroad = clone(clinic); abroad.pages.find(p => p.id === 'clinics').sections[1].items[2].address.postalCode = '1100-053';
+  const auto = await buildSite(abroad, { outDir: join(ROOT, 'zip-auto'), baseDir: IMG });
+  assert.ok(auto.warnings.some(w => /sort by distance is off: no bundled postal-code table covers north \(1100-053\)/.test(w)), auto.warnings.join('\n'));
   away.pages.find(p => p.id === 'clinics').sections[1].nearby = { table: 'us-az-phoenix' };
   await fails(away, /postal code "10001" is not in us-az-phoenix; give the clinic geo/);
   const okGeo = clone(away); okGeo.pages.find(p => p.id === 'clinics').sections[1].items[2].geo = { lat: 40.75, lng: -73.99 };

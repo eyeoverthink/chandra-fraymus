@@ -12,6 +12,12 @@
 // INTPTLONG; public domain), round to 3 decimals and add one table per state or metro here, keyed by 5-digit ZIP:
 //   'us-or': { label: 'Oregon (approximate ZIP centroids)', unit: 'mi', zips: { 97204: [45.518, -122.676], … } }
 // A national table is about 33,000 entries (~400 KB gzip); load it lazily if it is added. Or give clinics geo { lat, lng }.
+//
+// Round 6 (2026-12-08): every US and Canadian city is covered at ZIP3 / FSA-district level by postal-centroids.js (see
+// its header for the source, licence and the Census / StatCan upgrade path). nearby: true picks a metro table here when
+// it covers every clinic, else that area table; a clinic outside the US and Canada still turns distance sort off with
+// a warning (never a failure).
+import { areaOf, areasNear } from './postal-centroids.js';
 export const ZIP_TABLES = {
   'us-az-phoenix': {
     label: 'Phoenix metro, Arizona (approximate ZIP centroids)', unit: 'mi',
@@ -38,7 +44,7 @@ export const ZIP_TABLES = {
 export const postalKey = s => { const k = String(s ?? '').toUpperCase().replace(/\s+/g, ''); return /^\d{5}-?\d{4}$/.test(k) ? k.slice(0, 5) : k; };
 
 /** The table a clinic finder uses: explicit id, or (nearby: true) the table holding most of the clinics' codes. */
-export function pickZipTable(nearby, postalCodes = []) {
+export function pickZipTable(nearby, postalCodes = [], { geos = [] } = {}) {
   if (!nearby) return null;
   if (typeof nearby === 'object' && nearby.table) return ZIP_TABLES[nearby.table] ? { id: nearby.table, ...ZIP_TABLES[nearby.table] } : null;
   let best = null, hits = 0;
@@ -46,5 +52,17 @@ export function pickZipTable(nearby, postalCodes = []) {
     const n = postalCodes.filter(c => t.zips[postalKey(c)]).length;
     if (n > hits) { best = { id, ...t }; hits = n; }
   }
-  return best;
+  // round 6: a metro table that covers every clinic wins (finer); otherwise the US ZIP3 / Canadian FSA area table
+  // (postal-centroids.js) covers any US or Canadian city. The page embeds only the areas within 450 km of a clinic.
+  const codes = postalCodes.filter(c => c != null && String(c).trim());
+  if (best && hits === codes.length) return { ...best, zips: { ...areasNear(codes.map(c => best.zips[postalKey(c)]).filter(Boolean)), ...best.zips }, areas: true };
+  const areas = codes.map(areaOf);
+  if (!codes.length || areas.some(a => !a)) return best;
+  const us = areas.filter(a => a.country === 'us').length;
+  return { id: 'us-ca-postal-areas', label: 'United States ZIP3 and Canadian FSA areas (approximate)', unit: us * 2 >= areas.length ? 'mi' : 'km', areas: true, zips: areasNear([...areas.map(a => a.ll), ...geos]) };
+}
+/** A clinic's (or visitor's) coordinates from a table: the exact code, else (area tables) its ZIP3 / FSA area. */
+export function zipLookup(tbl, code) {
+  if (!tbl) return null;
+  return tbl.zips[postalKey(code)] || (tbl.areas ? areaOf(code)?.ll || null : null);
 }

@@ -15,24 +15,53 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-const SETTINGS = ['alpine', 'coastal', 'city', 'desert', 'forest', 'urban-clinic', 'suburban-clinic', 'restaurant', 'studio', 'shop'];
+// Round 6 (2026-12-08): the R6 audit found Santorini drawn as a night-time city and Moroccan riads among saguaro cacti.
+// Three regional settings were added (aegean: whitewashed cubes and blue domes above a bright sea, by day; medina:
+// ochre riad walls, a minaret, date palms and the Atlas behind, never a cactus; canal: gabled canal houses over the
+// water), the brief's country and region now decide when its words do not (COUNTRY_SETTING / REGION_SETTING, so the
+// choice is deterministic), and a brief that names no recognisable place gets a neutral texture, not a city skyline.
+const SETTINGS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'city', 'desert', 'forest', 'texture', 'urban-clinic', 'suburban-clinic', 'restaurant', 'studio', 'shop'];
 export const ART_SETTINGS = SETTINGS;
 export const SEASONS = ['winter', 'spring', 'summer', 'autumn'];
+/** The outdoor settings (a landscape that can be drawn as a hero, an exterior or the view from a window). */
+export const OUTDOOR_SETTINGS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'city', 'desert', 'forest', 'texture'];
 
 const WORDS = {
+  aegean: /\b(aegean|cyclades|cycladic|santorini|thira|oia|fira|imerovigli|mykonos|paros|naxos|milos|ios|sifnos|folegandros|tinos|syros|amorgos|hydra|spetses|kythira|patmos|kos|rhodes|rodos|lindos|crete|chania|rethymno|heraklion|elounda|corfu|kerkyra|zakynthos|kefalonia|lefkada|skiathos|skopelos|bodrum)\b/i,
+  medina: /\b(medina|riads?|kasbahs?|ksar|marrakech|marrakesh|marrakesch|f[eè]s|fez|essaouira|chefchaouen|tangier|tanger|rabat|meknes|ouarzazate|agafay|atlas|merzouga|zagora|agadir|taroudant|tunis|sidi bou said|djerba|kairouan|hammamet|ghardaia|fujairah|muscat|nizwa|petra|wadi rum|luxor|aswan|siwa)\b/i,
+  canal: /\b(canals?|grachten|gracht|amsterdam|utrecht|delft|leiden|haarlem|giethoorn|bruges|brugge|ghent|gent)\b/i,
   alpine: /\b(alps?|alpine|alpen|alpi|mountains?|montagne|monta[ñn]as?|berg\w*|ski|skiing|chalets?|glacier|zermatt|st\.? ?moritz|davos|verbier|gstaad|saas[- ]fee|chamonix|courchevel|meg[eè]ve|val d'?is[eè]re|cortina|ampezzo|dolomit\w*|lech|z[uü]rs|arlberg|kitzb[uü]hel|innsbruck|ischgl|st\.? anton|tirol|tyrol|engadin\w*|grindelwald|interlaken|wengen|aspen|vail|telluride|whistler|banff|niseko|hakuba)\b/i,
-  coastal: /\b(sea|seaside|by the sea|coast\w*|beach\w*|bay|harbou?r|island|isla|[îi]le|riviera|mediterran\w*|m[ée]diterran\w*|ocean\w*|lagoon|cove|amalfi|positano|capri|nice|cannes|antibes|saint-tropez|mykonos|santorini|ibiza|mallorca|majorca|menorca|dei[aà]|algarve|cascais|malibu|nantucket|cape cod|marbella|sorrento|portofino|dubrovnik|hvar|split|honolulu|maui|bali|zanzibar|cape town|biarritz|brighton|cornwall|st\.? ives)\b/i,
-  desert: /\b(desert\w*|d[ée]sert|dunes?|sahara|mesas?|canyon|oasis|phoenix|scottsdale|tucson|sedona|palm springs|las vegas|dubai|abu dhabi|marrakech|marrakesh|riyadh|doha|joshua tree|santa fe|albuquerque|el paso|wadi rum|atacama|uluru|alice springs)\b/i,
+  coastal: /\b(sea|seaside|by the sea|coast\w*|beach\w*|bay|harbou?r|island|isla|[îi]le|riviera|mediterran\w*|m[ée]diterran\w*|ocean\w*|lagoon|cove|amalfi|positano|capri|nice|cannes|antibes|saint-tropez|ibiza|mallorca|majorca|menorca|dei[aà]|algarve|cascais|malibu|nantucket|cape cod|marbella|sorrento|portofino|dubrovnik|hvar|split|honolulu|maui|bali|zanzibar|cape town|biarritz|brighton|cornwall|st\.? ives)\b/i,
+  // the American Southwest desert (cacti grow there); North African and Arabian deserts are drawn as medina
+  desert: /\b(desert\w*|d[ée]sert|dunes?|mesas?|canyon|phoenix|scottsdale|tucson|sedona|palm springs|las vegas|joshua tree|santa fe|albuquerque|el paso|atacama|uluru|alice springs)\b/i,
   forest: /\b(forests?|for[eê]t|bosque|wald|woods?|woodland|pines?|lodges?|cabins?|black forest|schwarzwald|redwoods?|taiga|lake district|highlands|fjords?|lakeside|lake)\b/i,
 };
-const BIG_CITIES = /\b(new york|manhattan|brooklyn|chicago|los angeles|san francisco|seattle|boston|houston|dallas|atlanta|miami|philadelphia|washington|portland|denver|minneapolis|detroit|toronto|montr[eé]al|vancouver|london|paris|berlin|m[uü]nchen|munich|hamburg|madrid|barcelona|lisboa|lisbon|rome|roma|milano|milan|amsterdam|brussels|vienna|wien|z[uü]rich|copenhagen|k[øo]benhavn|stockholm|oslo|tokyo|osaka|seoul|singapore|hong kong|shanghai|beijing|sydney|melbourne|mexico city|ciudad de m[eé]xico|s[aã]o paulo|buenos aires)\b/i;
+const WORD_ORDER = ['aegean', 'medina', 'canal', 'alpine', 'desert', 'coastal', 'forest'];
+// ISO 3166-1 alpha-2 → the setting a hotel there gets when nothing more specific is named. Only countries whose look is
+// safe to assume are listed; anywhere else falls through to the brief's words, then to a neutral texture.
+export const COUNTRY_SETTING = {
+  GR: 'aegean', CY: 'aegean',
+  MA: 'medina', TN: 'medina', DZ: 'medina', LY: 'medina', EG: 'medina', JO: 'medina', OM: 'medina', AE: 'medina', SA: 'medina', QA: 'medina', BH: 'medina', KW: 'medina', YE: 'medina', MR: 'medina',
+  NL: 'canal',
+  CH: 'alpine', AT: 'alpine', LI: 'alpine', AD: 'alpine', NP: 'alpine', BT: 'alpine',
+  MV: 'coastal', SC: 'coastal', MU: 'coastal', FJ: 'coastal', BS: 'coastal', BB: 'coastal', MT: 'coastal', HR: 'coastal', ME: 'coastal',
+  FI: 'forest', NO: 'forest', SE: 'forest',
+};
+// US states and Canadian provinces / territories, by their postal abbreviations
+export const REGION_SETTING = { US: { AZ: 'desert', NM: 'desert', NV: 'desert', HI: 'coastal' }, CA: { YT: 'forest', NT: 'forest', NU: 'forest' } };
+/** The setting a country (and region) points to, or null. */
+export function countrySetting(country, region) {
+  const c = String(country || '').toUpperCase().trim(), r = String(region || '').toUpperCase().trim();
+  return REGION_SETTING[c]?.[r] || COUNTRY_SETTING[c] || null;
+}
+const BIG_CITIES = /\b(new york|manhattan|brooklyn|chicago|los angeles|san francisco|seattle|boston|houston|dallas|atlanta|miami|philadelphia|washington|portland|denver|minneapolis|detroit|toronto|montr[eé]al|vancouver|london|paris|berlin|m[uü]nchen|munich|hamburg|madrid|barcelona|lisboa|lisbon|rome|roma|milano|milan|amsterdam|brussels|vienna|wien|z[uü]rich|copenhagen|k[øo]benhavn|stockholm|oslo|tokyo|osaka|seoul|singapore|hong kong|shanghai|beijing|sydney|melbourne|mexico city|ciudad de m[eé]xico|s[aã]o paulo|buenos aires|firenze|florence|venezia|venice|bologna|torino|turin|napoli|naples|sevilla|seville|valencia|porto|prague|praha|budapest|krak[oó]w|warsaw|warszawa|edinburgh|dublin|kyoto|istanbul|bruxelles|lyon|marseille|bordeaux|montr[eé]al|qu[eé]bec)\b/i;
 const SEASON_WORDS = { winter: /\b(ski\w*|snow\w*|winter|hiver|invierno|inverno|christmas|no[eë]l)\b/i, autumn: /\b(autumn|fall foliage|automne|oto[ñn]o|harvest)\b/i, spring: /\b(spring|printemps|primavera|blossom\w*|cherry)\b/i, summer: /\b(summer|[ée]t[ée]|verano|estate)\b/i };
 
 /** The setting a piece of text points to (city, property name, tagline…), or the fallback. */
-export function settingOf(text, fallback = null) {
+export function settingOf(text, fallback = null, { country, region } = {}) {
   const s = String(text || '');
-  for (const k of ['alpine', 'desert', 'coastal', 'forest']) if (WORDS[k].test(s)) return k;
-  return fallback;
+  for (const k of WORD_ORDER) if (WORDS[k].test(s)) return k;
+  return countrySetting(country, region) || fallback;
 }
 const textOf = v => (v == null ? '' : typeof v === 'string' ? v : typeof v === 'object' ? Object.values(v).map(textOf).join(' ') : String(v));
 
@@ -44,19 +73,29 @@ export function detectSetting(brief = {}, vertical = 'hospitality') {
   const given = String(brief.setting || '').toLowerCase().trim().replace(/\s+/g, '-');
   const alias = { mountain: 'alpine', mountains: 'alpine', ski: 'alpine', alps: 'alpine', sea: 'coastal', coast: 'coastal', beach: 'coastal', seaside: 'coastal', urban: vertical === 'clinic' ? 'urban-clinic' : 'city', town: 'city', woods: 'forest', woodland: 'forest', suburban: 'suburban-clinic', suburbs: 'suburban-clinic', interior: vertical === 'restaurant' ? 'restaurant' : vertical === 'retail' ? 'shop' : 'studio' };
   let setting = SETTINGS.includes(given) ? given : alias[given] || null;
-  const parts = [brief.brand?.name, brief.name, brief.brand?.tagline, brief.tagline, brief.brand?.description, brief.description, brief.brand?.city, brief.city, brief.contact?.address?.city,
+  const addr = brief.contact?.address || {};
+  const parts = [brief.brand?.name, brief.name, brief.brand?.tagline, brief.tagline, brief.brand?.description, brief.description, brief.brand?.city, brief.city, addr.city,
     ...(brief.properties || []).flatMap(h => [h.name, h.city, h.text]), ...(brief.clinics || []).flatMap(c => [c.name, c.city])].map(textOf);
   if (!setting) {
+    // votes: the words of the brief (place names, "riad", "ski"…), plus one vote per place for its country/region, so a
+    // group of three riads in MA votes medina even when only one city name is recognised. Ties go to the earlier
+    // setting in WORD_ORDER (deterministic).
     const votes = {};
-    for (const p of parts) { const s = settingOf(p); if (s) votes[s] = (votes[s] || 0) + 1; }
-    const top = Object.entries(votes).sort((a, b) => b[1] - a[1])[0];
+    const vote = s => { if (s) votes[s] = (votes[s] || 0) + 1; };
+    for (const p of parts) vote(settingOf(p));
+    const places = [...(brief.properties || []), ...(brief.clinics || [])];
+    for (const p of places) vote(countrySetting(p.country || addr.country, p.region));
+    if (!places.length) vote(countrySetting(addr.country || brief.country, addr.region || brief.region));
+    const top = Object.entries(votes).sort((a, b) => b[1] - a[1] || WORD_ORDER.indexOf(a[0]) - WORD_ORDER.indexOf(b[0]))[0];
     if (vertical === 'clinic') {
-      const cities = (brief.clinics || []).map(c => c.city).concat(brief.contact?.address?.city || []).filter(Boolean);
+      const cities = (brief.clinics || []).map(c => c.city).concat(addr.city || []).filter(Boolean);
       setting = top?.[0] === 'desert' ? 'desert' : cities.some(c => BIG_CITIES.test(c)) ? 'urban-clinic' : 'suburban-clinic';
     } else if (vertical === 'restaurant') setting = 'restaurant';
     else if (vertical === 'professional') setting = 'studio';
     else if (vertical === 'retail') setting = 'shop';
-    else setting = top?.[0] || 'city';
+    // a hotel in no recognisable place: a big city keeps its street scene; anywhere else gets a neutral texture rather
+    // than a skyline it may not have
+    else setting = top?.[0] || ([addr.city, brief.city, ...(brief.properties || []).map(h => h.city)].some(c => BIG_CITIES.test(String(c || ''))) ? 'city' : 'texture');
   }
   const all = parts.join(' ');
   const givenSeason = String(brief.season || '').toLowerCase();
@@ -169,7 +208,7 @@ function adobe(r, x, y, s, accent) {
   o += `<rect x="${f(x - s * 0.08)}" y="${f(y - bh * 0.55)}" width="${f(s * 0.16)}" height="${f(bh * 0.55)}" fill="${accent || '#3f6b6b'}"/>`;
   return o;
 }
-function cactus(x, y, s, col) { return `<g fill="${col}"><rect x="${f(x - s * 0.05)}" y="${f(y - s)}" width="${f(s * 0.1)}" height="${f(s)}" rx="${f(s * 0.05)}"/><rect x="${f(x - s * 0.22)}" y="${f(y - s * 0.62)}" width="${f(s * 0.08)}" height="${f(s * 0.3)}" rx="${f(s * 0.04)}"/><rect x="${f(x - s * 0.22)}" y="${f(y - s * 0.38)}" width="${f(s * 0.2)}" height="${f(s * 0.07)}"/><rect x="${f(x + s * 0.14)}" y="${f(y - s * 0.75)}" width="${f(s * 0.08)}" height="${f(s * 0.35)}" rx="${f(s * 0.04)}"/><rect x="${f(x + s * 0.03)}" y="${f(y - s * 0.46)}" width="${f(s * 0.18)}" height="${f(s * 0.07)}"/></g>`; }
+function cactus(x, y, s, col) { return `<g class="saguaro" fill="${col}"><rect x="${f(x - s * 0.05)}" y="${f(y - s)}" width="${f(s * 0.1)}" height="${f(s)}" rx="${f(s * 0.05)}"/><rect x="${f(x - s * 0.22)}" y="${f(y - s * 0.62)}" width="${f(s * 0.08)}" height="${f(s * 0.3)}" rx="${f(s * 0.04)}"/><rect x="${f(x - s * 0.22)}" y="${f(y - s * 0.38)}" width="${f(s * 0.2)}" height="${f(s * 0.07)}"/><rect x="${f(x + s * 0.14)}" y="${f(y - s * 0.75)}" width="${f(s * 0.08)}" height="${f(s * 0.35)}" rx="${f(s * 0.04)}"/><rect x="${f(x + s * 0.03)}" y="${f(y - s * 0.46)}" width="${f(s * 0.18)}" height="${f(s * 0.07)}"/></g>`; }
 function cabin(r, x, y, s, snow, accent) {
   const log = pick(r, ['#6b4a2e', '#5b3d26', '#7d5636']), bw = s * (0.9 + r() * 0.4), bh = s * 0.38;
   let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${log}"/>${Array.from({ length: 5 }, (_, i) => `<rect x="${f(x - bw / 2)}" y="${f(y - bh + i * bh / 5)}" width="${f(bw)}" height="${f(s * 0.012)}" fill="${mix(log, '#000000', 0.3)}"/>`).join('')}`;
@@ -179,9 +218,59 @@ function cabin(r, x, y, s, snow, accent) {
   return o;
 }
 
+// Cycladic houses: white cubes stepping down a cliff, blue doors and shutters, a few blue domes, by day
+function cubeHouse(r, x, y, s, accent) {
+  const bw = s * (0.32 + r() * 0.3), bh = s * (0.22 + r() * 0.2), wall = pick(r, ['#fbfaf6', '#f6f4ee', '#f2efe6', '#fffdf8']);
+  const blue = accent || pick(r, ['#1f5fa8', '#2a6fb8', '#18508f', '#3b7cc4']);
+  let o = `<rect x="${f(x)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/><rect x="${f(x + bw * 0.7)}" y="${f(y - bh)}" width="${f(bw * 0.3)}" height="${f(bh)}" fill="${mix(wall, '#9fb4c8', 0.22)}"/>`;
+  if (r() < 0.7) o += `<rect x="${f(x + bw * 0.18)}" y="${f(y - bh * 0.62)}" width="${f(bw * 0.16)}" height="${f(bh * 0.62)}" fill="${blue}"/>`;
+  if (r() < 0.8) o += `<rect x="${f(x + bw * 0.45)}" y="${f(y - bh * 0.78)}" width="${f(bw * 0.14)}" height="${f(bh * 0.24)}" fill="${blue}"/>`;
+  return o;
+}
+function dome(x, y, s, blue) {
+  return `<rect x="${f(x - s * 0.55)}" y="${f(y - s * 0.6)}" width="${f(s * 1.1)}" height="${f(s * 0.6)}" fill="#fbfaf6"/><path d="M${f(x - s * 0.5)} ${f(y - s * 0.6)} A ${f(s * 0.5)} ${f(s * 0.5)} 0 0 1 ${f(x + s * 0.5)} ${f(y - s * 0.6)} Z" fill="${blue}"/><rect x="${f(x - s * 0.02)}" y="${f(y - s * 1.28)}" width="${f(s * 0.04)}" height="${f(s * 0.2)}" fill="#e9e4d6"/><rect x="${f(x - s * 0.08)}" y="${f(y - s * 1.22)}" width="${f(s * 0.16)}" height="${f(s * 0.035)}" fill="#e9e4d6"/>`;
+}
+function datePalm(x, y, s, r) {
+  const lean = (r() - 0.5) * s * 0.3, tx = x + lean, ty = y - s;
+  let o = `<path d="M${f(x - s * 0.025)} ${f(y)} Q ${f(x + lean * 0.3)} ${f(y - s * 0.5)} ${f(tx - s * 0.015)} ${f(ty)} L${f(tx + s * 0.015)} ${f(ty)} Q ${f(x + lean * 0.3 + s * 0.04)} ${f(y - s * 0.5)} ${f(x + s * 0.025)} ${f(y)} Z" fill="#7a5a3a"/>`;
+  for (let k = 0; k < 7; k++) { const a = -Math.PI * (0.05 + k * 0.13), len = s * (0.32 + r() * 0.1); const ex = tx + Math.cos(a) * len, ey = ty + Math.sin(a) * len * 0.55 + len * 0.25; o += `<path d="M${f(tx)} ${f(ty)} Q ${f((tx + ex) / 2)} ${f(ty - s * 0.08)} ${f(ex)} ${f(ey)}" stroke="${pick(r, ['#3f6b35', '#4f7a3a', '#35602f'])}" stroke-width="${f(s * 0.05)}" fill="none" stroke-linecap="round"/>`; }
+  return o;
+}
+function riad(r, x, y, s, accent) {
+  const wall = pick(r, ['#c9774a', '#d98c5f', '#c46e43', '#d4956a']), bw = s * (1.3 + r() * 0.5), bh = s * (0.5 + r() * 0.2);
+  const dark = mix(wall, '#000000', 0.25);
+  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/>`;
+  // crenellated parapet
+  const n = Math.max(6, Math.round(bw / (s * 0.12)));
+  for (let i = 0; i < n; i += 2) o += `<rect x="${f(x - bw / 2 + (bw / n) * i)}" y="${f(y - bh - s * 0.05)}" width="${f(bw / n)}" height="${f(s * 0.05)}" fill="${wall}"/>`;
+  // keyhole arch door in the accent (or a deep teal), two small arched windows
+  const dw = s * 0.2, dh = bh * 0.62, dx = x - dw / 2, dy = y - dh;
+  o += `<path d="M${f(dx)} ${f(y)} L${f(dx)} ${f(dy + dw * 0.5)} A ${f(dw / 2)} ${f(dw / 2)} 0 1 1 ${f(dx + dw)} ${f(dy + dw * 0.5)} L${f(dx + dw)} ${f(y)} Z" fill="${accent || '#1f5a5a'}"/>`;
+  for (const k of [-1, 1]) { const wx = x + k * bw * 0.3 - s * 0.04, wy = y - bh * 0.78; o += `<path d="M${f(wx)} ${f(wy + s * 0.14)} L${f(wx)} ${f(wy + s * 0.04)} A ${f(s * 0.04)} ${f(s * 0.04)} 0 0 1 ${f(wx + s * 0.08)} ${f(wy + s * 0.04)} L${f(wx + s * 0.08)} ${f(wy + s * 0.14)} Z" fill="${dark}"/>`; }
+  // a square minaret beside the house, with its lantern and a small dome
+  const mx = x + (r() < 0.5 ? -1 : 1) * bw * (0.62 + r() * 0.1), mw = s * 0.16, mh = s * (0.95 + r() * 0.25);
+  o += `<rect x="${f(mx - mw / 2)}" y="${f(y - mh)}" width="${f(mw)}" height="${f(mh)}" fill="${mix(wall, '#ffffff', 0.08)}"/><rect x="${f(mx - mw * 0.32)}" y="${f(y - mh - s * 0.12)}" width="${f(mw * 0.64)}" height="${f(s * 0.12)}" fill="${mix(wall, '#ffffff', 0.08)}"/><path d="M${f(mx - mw * 0.32)} ${f(y - mh - s * 0.12)} A ${f(mw * 0.32)} ${f(mw * 0.32)} 0 0 1 ${f(mx + mw * 0.32)} ${f(y - mh - s * 0.12)} Z" fill="#2f7a5a"/><rect x="${f(mx - mw * 0.2)}" y="${f(y - mh + s * 0.12)}" width="${f(mw * 0.4)}" height="${f(s * 0.14)}" fill="${dark}"/>`;
+  return o;
+}
+function canalHouse(r, x, y, bw, bh, accent) {
+  const brick = pick(r, ['#7a3b2a', '#5b4636', '#8a4a32', '#3f4a3c', '#6a2f2a', '#e9e0cc', '#2f3a48']);
+  const trim = '#f4efe4';
+  let o = `<rect x="${f(x)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${brick}"/>`;
+  const kind = Math.floor(r() * 3), top = y - bh;
+  if (kind === 0) o += `<path d="M${f(x)} ${f(top)} L${f(x + bw / 2)} ${f(top - bw * 0.55)} L${f(x + bw)} ${f(top)} Z" fill="${brick}"/>`;   // spout gable
+  else if (kind === 1) { const st = bw / 6; o += `<path d="M${f(x)} ${f(top)} L${f(x)} ${f(top - st)} L${f(x + st)} ${f(top - st)} L${f(x + st)} ${f(top - 2 * st)} L${f(x + 2 * st)} ${f(top - 2 * st)} L${f(x + 2 * st)} ${f(top - 3 * st)} L${f(x + 4 * st)} ${f(top - 3 * st)} L${f(x + 4 * st)} ${f(top - 2 * st)} L${f(x + 5 * st)} ${f(top - 2 * st)} L${f(x + 5 * st)} ${f(top - st)} L${f(x + bw)} ${f(top - st)} L${f(x + bw)} ${f(top)} Z" fill="${brick}"/>`; }   // step gable
+  else o += `<path d="M${f(x + bw * 0.15)} ${f(top)} L${f(x + bw * 0.15)} ${f(top - bw * 0.35)} A ${f(bw * 0.35)} ${f(bw * 0.35)} 0 0 1 ${f(x + bw * 0.85)} ${f(top - bw * 0.35)} L${f(x + bw * 0.85)} ${f(top)} Z" fill="${brick}"/>`;   // bell gable
+  o += windowsGrid(r, x, top + bh * 0.05, bw, bh * 0.85, 2, Math.max(3, Math.round(bh / (bw * 0.6))), trim, mix(brick, '#000000', 0.35), 0.5);
+  o += `<rect x="${f(x + bw * 0.38)}" y="${f(y - bh * 0.16)}" width="${f(bw * 0.24)}" height="${f(bh * 0.16)}" fill="${accent || '#24402e'}"/>`;
+  return o;
+}
+
 // ── landscapes ─────────────────────────────────────────────────────────────────────────────────────────────────────
 function landscape(setting, { r, w, h, season, id, accent, subject }) {
-  const tod = pick(r, TIMES), hz = h * (0.5 + r() * 0.16), mirror = r() < 0.5;
+  // the Aegean and the medina are drawn in daylight (the R6 audit's Santorini was a skyline at night); canals and
+  // texture keep the full range
+  const tod = setting === 'aegean' ? pick(r, ['morning', 'noon', 'noon']) : setting === 'medina' ? pick(r, ['morning', 'noon', 'golden']) : pick(r, TIMES);
+  const hz = h * (0.5 + r() * 0.16), mirror = r() < 0.5;
   const snow = season === 'winter' ? '#f4f7fa' : null;
   const defs = [skyDefs(`${id}sky`, tod)];
   let body = `<rect width="${w}" height="${h}" fill="url(#${id}sky)"/>${sun(r, w, h, hz, tod)}${clouds(r, w, hz, 2 + Math.floor(r() * 4), tod === 'dusk' ? '#f3b8a0' : '#ffffff', tod === 'overcast' ? 0.7 : 0.45)}`;
@@ -224,6 +313,56 @@ function landscape(setting, { r, w, h, season, id, accent, subject }) {
     if (r() < 0.6) body += `<path d="M${f(w * 0.1)} ${f(hz + h * 0.32)} C ${f(w * 0.4)} ${f(hz + h * 0.26)}, ${f(w * 0.6)} ${f(hz + h * 0.4)}, ${f(w * 0.95)} ${f(hz + h * 0.34)} L${f(w * 0.95)} ${f(hz + h * 0.4)} C ${f(w * 0.6)} ${f(hz + h * 0.46)}, ${f(w * 0.3)} ${f(hz + h * 0.34)}, ${f(w * 0.1)} ${f(hz + h * 0.4)} Z" fill="${mix(SKIES[tod][2], '#4a7a8c', 0.5)}" opacity=".85"/>`;
     body += cabin(r, bx, hz + h * (0.3 + r() * 0.06), bs, snow, accent);
     for (let i = 0; i < 6; i++) { const x = w * r(); if (Math.abs(x - bx) < bs) continue; body += leafy(x, hz + h * (0.35 + r() * 0.3), h * (0.18 + r() * 0.1), FOLIAGE[season], r, season === 'winter'); }
+  } else if (setting === 'aegean') {
+    // deep blue sea, a caldera cliff on one side, white cubes and blue domes stepping down it
+    defs.push(`<linearGradient id="${id}sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f7fbf"/><stop offset="1" stop-color="#0d3f73"/></linearGradient>`);
+    body += `<rect y="${f(hz)}" width="${w}" height="${f(h - hz)}" fill="url(#${id}sea)"/>`;
+    body += Array.from({ length: 30 + Math.floor(r() * 20) }, () => `<rect x="${f(w * r())}" y="${f(hz + (h - hz) * r() ** 1.4)}" width="${f(w * (0.02 + r() * 0.06))}" height="${f(2 + r() * 2)}" fill="#ffffff" opacity="${f(0.15 + r() * 0.25)}"/>`).join('');
+    // a far island on the horizon
+    body += `<path d="M${f(w * (mirror ? 0.05 : 0.6))} ${f(hz)} q ${f(w * 0.12)} ${f(-h * 0.06)} ${f(w * 0.3)} 0 Z" fill="${mix('#7d8fa3', SKIES[tod][2], 0.4)}"/>`;
+    const cx0 = mirror ? 0 : w * 0.38, cw = w * 0.62, rock = pick(r, ['#9c7a5c', '#8a6a52', '#a9876a']);
+    const cliffTop = hz - h * (0.18 + r() * 0.08);
+    body += `<path d="M${f(mirror ? 0 : w)} ${f(cliffTop)} L${f(mirror ? cw : cx0)} ${f(cliffTop + h * 0.04)} L${f(mirror ? cw * 1.05 : cx0 - w * 0.03)} ${f(h)} L${f(mirror ? 0 : w)} ${f(h)} Z" fill="${rock}"/><path d="M${f(mirror ? 0 : w)} ${f(cliffTop + h * 0.2)} L${f(mirror ? cw * 0.95 : cx0 + w * 0.03)} ${f(cliffTop + h * 0.26)} L${f(mirror ? cw : cx0)} ${f(h)} L${f(mirror ? 0 : w)} ${f(h)} Z" fill="${mix(rock, '#3a2a20', 0.3)}"/>`;
+    const blue = accent && /^#[0-9a-f]{6}$/i.test(accent) ? accent : pick(r, ['#1f5fa8', '#2a6fb8', '#18508f']);
+    const rows = 4 + Math.floor(r() * 2);
+    for (let k = 0; k < rows; k++) {
+      const y = cliffTop + h * 0.02 + k * h * 0.075, inset = k * w * 0.02;
+      let x = (mirror ? 0 : cx0 + w * 0.02) + inset;
+      const end = mirror ? cw - w * 0.03 - inset : w;
+      while (x < end - w * 0.04) { const s = h * (0.16 + r() * 0.08); body += cubeHouse(r, x, y + h * 0.04, s, null); x += s * (0.42 + r() * 0.2); }
+    }
+    for (let k = 0; k < 2 + Math.floor(r() * 2); k++) { const dx = mirror ? w * (0.08 + r() * 0.45) : cx0 + w * (0.08 + r() * 0.45); body += dome(dx, cliffTop + h * (0.06 + r() * 0.16), h * (0.07 + r() * 0.03), blue); }
+    if (r() < 0.6) { const bx2 = mirror ? w * 0.04 : w * 0.95; body += `<rect x="${f(bx2 - h * 0.03)}" y="${f(cliffTop - h * 0.1)}" width="${f(h * 0.06)}" height="${f(h * 0.12)}" fill="#fbfaf6"/><path d="M${f(bx2 - h * 0.035)} ${f(cliffTop - h * 0.1)} L${f(bx2)} ${f(cliffTop - h * 0.14)} L${f(bx2 + h * 0.035)} ${f(cliffTop - h * 0.1)} Z" fill="#b5895a"/>${[0, 1, 2, 3].map(k => `<line x1="${f(bx2)}" y1="${f(cliffTop - h * 0.12)}" x2="${f(bx2 + Math.cos(k * Math.PI / 2 + 0.4) * h * 0.08)}" y2="${f(cliffTop - h * 0.12 + Math.sin(k * Math.PI / 2 + 0.4) * h * 0.08)}" stroke="#6b5440" stroke-width="${f(h * 0.006)}"/>`).join('')}`; }
+    // bougainvillea
+    for (let i = 0; i < 3; i++) body += `<circle cx="${f(mirror ? w * (0.05 + r() * 0.5) : cx0 + w * (0.05 + r() * 0.5))}" cy="${f(cliffTop + h * (0.08 + r() * 0.25))}" r="${f(h * (0.012 + r() * 0.01))}" fill="#c2367a" opacity=".85"/>`;
+  } else if (setting === 'medina') {
+    // the Atlas on the horizon (snow on the high peaks), ochre walls, a minaret and date palms; never a cactus
+    body += ridge(r, w, h, hz + h * 0.02, hz - h * (0.22 + r() * 0.08), 3 + Math.floor(r() * 2), mix('#9a8a8c', SKIES[tod][1], 0.45), r() < 0.7 ? '#f4f1ee' : null);
+    const earth = pick(r, ['#d8b48a', '#cfa57a', '#dcbc94']);
+    body += `<rect y="${f(hz)}" width="${w}" height="${f(h - hz)}" fill="${earth}"/>`;
+    for (let k = 0; k < 2; k++) body += `<path d="M0 ${f(hz + h * (0.1 + k * 0.12))} C ${f(w * 0.3)} ${f(hz + h * (0.06 + k * 0.12))}, ${f(w * 0.7)} ${f(hz + h * (0.14 + k * 0.12))}, ${f(w)} ${f(hz + h * (0.08 + k * 0.12))} L${w} ${h} L0 ${h} Z" fill="${mix(earth, '#8a5a32', 0.12 + k * 0.1)}"/>`;
+    // a low town wall behind the house
+    body += `<rect y="${f(hz + h * 0.02)}" width="${w}" height="${f(h * 0.06)}" fill="${mix(earth, '#b5673f', 0.5)}"/>`;
+    const ry = hz + h * (0.3 + r() * 0.05);
+    body += riad(r, bx, ry, bs, accent);
+    for (let i = 0; i < 3 + Math.floor(r() * 3); i++) { const x = w * r(); if (Math.abs(x - bx) < bs * 1.1) continue; body += datePalm(x, hz + h * (0.25 + r() * 0.25), h * (0.28 + r() * 0.12), r); }
+  } else if (setting === 'canal') {
+    // a row of gabled canal houses, a canal in front with their reflections, a bridge, trees along the quay
+    const water = mix('#3c5a66', SKIES[tod][2], 0.25), quayY = hz + h * 0.14;
+    let x = -w * 0.01;
+    while (x < w) { const bw = w * (0.07 + r() * 0.04), bh = h * (0.3 + r() * 0.16); body += canalHouse(r, x, quayY, bw, bh, accent); x += bw + w * 0.002; }
+    body += `<rect y="${f(quayY)}" width="${w}" height="${f(h * 0.03)}" fill="#6f6a62"/><rect y="${f(quayY + h * 0.03)}" width="${w}" height="${f(h)}" fill="${water}"/>`;
+    body += Array.from({ length: 26 }, () => `<rect x="${f(w * r())}" y="${f(quayY + h * (0.05 + r() * 0.3))}" width="${f(w * (0.03 + r() * 0.08))}" height="${f(2 + r() * 2)}" fill="#ffffff" opacity="${f(0.1 + r() * 0.2)}"/>`).join('');
+    const brx = w * (0.2 + r() * 0.6), brw = w * 0.3;
+    body += `<path d="M${f(brx - brw / 2)} ${f(quayY + h * 0.03)} L${f(brx + brw / 2)} ${f(quayY + h * 0.03)} L${f(brx + brw / 2)} ${f(quayY + h * 0.12)} L${f(brx + brw * 0.28)} ${f(quayY + h * 0.12)} A ${f(brw * 0.28)} ${f(h * 0.1)} 0 0 0 ${f(brx - brw * 0.28)} ${f(quayY + h * 0.12)} L${f(brx - brw / 2)} ${f(quayY + h * 0.12)} Z" fill="#7a4a36"/>`;
+    if (season !== 'winter') for (let i = 0; i < 4; i++) body += leafy(w * (0.08 + i * 0.27 + r() * 0.05), quayY + h * 0.01, h * 0.2, FOLIAGE[season], r, false);
+  } else if (setting === 'texture') {
+    // a place we cannot draw truthfully: soft plaster light and arches, no skyline, no landmark
+    const base = pick(r, ['#e9dfcf', '#e4e0d8', '#efe6d8', '#dfe4e0']), tone = accent || pick(r, ['#b98a5a', '#7a8a7a', '#9a7a6a', '#6a7a8a']);
+    body = `<rect width="${w}" height="${h}" fill="${base}"/>`;
+    for (let k = 0; k < 5; k++) { const ax = w * (0.1 + k * 0.2 + (r() - 0.5) * 0.05), aw = w * (0.12 + r() * 0.05), ay = h * (0.25 + r() * 0.15); body += `<path d="M${f(ax - aw / 2)} ${f(h)} L${f(ax - aw / 2)} ${f(ay + aw / 2)} A ${f(aw / 2)} ${f(aw / 2)} 0 0 1 ${f(ax + aw / 2)} ${f(ay + aw / 2)} L${f(ax + aw / 2)} ${f(h)} Z" fill="${mix(base, tone, 0.12 + r() * 0.12)}"/>`; }
+    body += `<rect y="${f(h * 0.82)}" width="${w}" height="${f(h * 0.18)}" fill="${mix(base, tone, 0.3)}"/>`;
+    body += `<path d="M0 0 L${f(w * 0.45)} 0 L${f(w * 0.75)} ${h} L${f(w * 0.3)} ${h} Z" fill="#fffaf0" opacity=".18"/>`;
   } else { // city
     const base = hz + h * 0.12;
     for (let k = 0; k < 2; k++) {
@@ -293,7 +432,7 @@ function clinicScene(setting, { r, w, h, season, id, accent }) {
 const WALLS = ['#ece0cb', '#e4e9e4', '#efe6e0', '#dfe3ea', '#f1e9d8', '#e8ddd2', '#d9e2dc'];
 function view(setting, season, { r, x, y, w, h, id, accent }) {
   // a window: the setting's landscape drawn into a nested viewport (so a room in Zermatt looks onto mountains)
-  const land = ['alpine', 'coastal', 'city', 'desert', 'forest'].includes(setting) ? setting : setting === 'suburban-clinic' ? 'forest' : 'city';
+  const land = OUTDOOR_SETTINGS.includes(setting) ? setting : setting === 'suburban-clinic' ? 'forest' : 'city';
   const sc = landscape(land, { r, w: 1200, h: 900, season, id: `${id}v`, accent, subject: 'view' });
   return `<svg x="${f(x)}" y="${f(y)}" width="${f(w)}" height="${f(h)}" viewBox="0 0 1200 900" preserveAspectRatio="xMidYMid slice"><defs>${sc.defs}</defs>${sc.body}</svg>`;
 }
