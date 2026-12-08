@@ -56,7 +56,31 @@ export function installDeployRoutes(app, { broadcast, memoryBridge }) {
       const { checkAgencyFrameWorkflowAccess, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
       const frameGate = checkAgencyFrameWorkflowAccess(owner, nodes);
       if (!frameGate.allowed) {
-        return res.status(403).json({ error: agencyFrameRefusalMessage(frameGate) });
+        const durationMs = now() - started;
+        const refuseMsg = agencyFrameRefusalMessage(frameGate);
+        const p = req.apiPrincipal || {};
+        logInvocation({
+          keyId: p.via || 'unknown',
+          keyName: p.via,
+          slug: req.params.slug,
+          workflowId: wf.id,
+          status: 'error',
+          durationMs,
+          error: refuseMsg,
+          ip: req.ip,
+        });
+        broadcast('deploy', {
+          type: 'invocation',
+          slug: req.params.slug,
+          durationMs,
+          status: 'error',
+          agency_frame: { code: frameGate.code, family: frameGate.family || null },
+        });
+        return res.status(403).json({
+          error: refuseMsg,
+          agency_frame: { code: frameGate.code, family: frameGate.family || null },
+          durationMs,
+        });
       }
       result = await runPipeline(nodes, edges, {
         prompt: req.body?.prompt,

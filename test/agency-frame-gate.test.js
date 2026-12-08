@@ -11,6 +11,7 @@ import {
   classifyGatedTool,
   evaluateAgencyFrameGate,
   checkAgencyFrameToolAccess,
+  checkAgencyFrameWorkflowAccess,
   GATED_FAMILIES,
 } from '../server/agency-frame/gate.js';
 import {
@@ -20,6 +21,9 @@ import {
   getSession,
   reloadSessionsFromDisk,
 } from '../server/agency-frame/sessions.js';
+import { DATA_DIR } from '../server/config.js';
+import { mkdirSync, writeFileSync, renameSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { installAgencyFrameRoutes } from '../server/agency-frame/routes.js';
 import { setFleetTools, callToolDirect } from '../server/fleet/runtime.js';
 
@@ -332,5 +336,31 @@ test('setSession store used by checkAgencyFrameToolAccess + persists across clea
     true,
     'membership survives disk reload',
   );
+  clearAllSessions();
+});
+
+test('ungated workflows allowed during session-store outage; carbon refused', () => {
+  clearAllSessions();
+  const path = join(DATA_DIR, 'agency-frame', 'sessions.json');
+  mkdirSync(dirname(path), { recursive: true });
+  // Corrupt the store so ensureLoaded fails closed.
+  writeFileSync(path, 'NOT-JSON', { mode: 0o600 });
+  // Force a reload attempt from the bad file.
+  try { reloadSessionsFromDisk(); } catch { /* expected */ }
+
+  const ungated = checkAgencyFrameWorkflowAccess('local', [{ type: 'llm' }, { type: 'text' }]);
+  assert.equal(ungated.allowed, true);
+  assert.equal(ungated.code, 'ungated');
+
+  const gated = checkAgencyFrameWorkflowAccess('local', [{ type: 'carbon_encode' }]);
+  assert.equal(gated.allowed, false);
+  assert.equal(gated.code, 'agency_frame_store');
+
+  // Recover: rewrite a valid empty store and reload.
+  const tmp = join(dirname(path), `.sessions.recover.${process.pid}.tmp`);
+  writeFileSync(tmp, '{}\n', { mode: 0o600 });
+  renameSync(tmp, path);
+  reloadSessionsFromDisk();
+  assert.equal(checkAgencyFrameWorkflowAccess('local', [{ type: 'carbon_encode' }]).code, 'no_session');
   clearAllSessions();
 });

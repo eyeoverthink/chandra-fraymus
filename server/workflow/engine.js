@@ -231,6 +231,7 @@ export async function runPipeline(nodes, edges, opts = {}) {
   let imageUrl;
   let html;
   let failed = false;
+  let frameRefused = null;
 
   for (const id of order) {
     const node = nodes.find(n => n.id === id);
@@ -895,11 +896,17 @@ export async function runPipeline(nodes, edges, opts = {}) {
 
       // ── Carbon X biological encoding nodes ──────────────────
       } else if (k === 'carbon_encode' || k === 'carbon_plasmid' || k === 'carbon_checkpoint') {
-        // Recheck Agency Frame membership immediately before gated nodes (pause/undock mid-run).
-        if (opts.agencyFrameOwner) {
+        // Always recheck membership before gated nodes (bus/trial callers must not skip).
+        {
+          const owner = opts.agencyFrameOwner || 'local';
           const { checkAgencyFrameWorkflowNode, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
-          const frameGate = checkAgencyFrameWorkflowNode(opts.agencyFrameOwner, k);
-          if (!frameGate.allowed) throw new Error(agencyFrameRefusalMessage(frameGate));
+          const frameGate = checkAgencyFrameWorkflowNode(owner, k);
+          if (!frameGate.allowed) {
+            const err = new Error(agencyFrameRefusalMessage(frameGate));
+            err.code = 'agency_frame_refused';
+            err.agency_frame = { code: frameGate.code, family: frameGate.family || null };
+            throw err;
+          }
         }
         if (k === 'carbon_encode') {
           const text = upstreamText || node.data?.text || '';
@@ -1294,6 +1301,11 @@ export async function runPipeline(nodes, edges, opts = {}) {
       if (r.imageUrl) imageUrl = r.imageUrl;
     } catch (e) {
       r.error = e.message || String(e);
+      if (e.code === 'agency_frame_refused') {
+        r.agency_frame_refused = true;
+        r.agency_frame = e.agency_frame || null;
+        frameRefused = e.agency_frame || { code: 'agency_frame_refused' };
+      }
       failed = true;
     }
 
@@ -1301,7 +1313,13 @@ export async function runPipeline(nodes, edges, opts = {}) {
     results[id] = r;
   }
 
-  return { status: failed ? 'failed' : 'success', results, imageUrl, html, durationMs: Date.now() - t0 };
+  const out = { status: failed ? 'failed' : 'success', results, imageUrl, html, durationMs: Date.now() - t0 };
+  if (frameRefused) {
+    out.agency_frame_refused = true;
+    out.agency_frame = frameRefused;
+    out.error = results && Object.values(results).find((x) => x?.agency_frame_refused)?.error;
+  }
+  return out;
 }
 
 export function validateWorkflow(nodes, edges) {
