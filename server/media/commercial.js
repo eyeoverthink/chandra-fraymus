@@ -21,6 +21,7 @@ import { writeFileSync, mkdirSync, rmSync, readFileSync, existsSync } from 'node
 import { join, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { normalizeFlat, FLAT_PACE, propsFromLine } from './flat/plan.js';
+import { PRODUCT_PROPS, lineNamesProp } from './flat/props.js';
 import { renderFlatFilm, checkFilm, deliverSoundtrack, FPS } from './flat/render.js';
 import { RATE as VOICE_RATE, readWav, writeWav, trimSilence, conformSoundtrack, synthSfx } from './flat/audio.js';
 import { synthHit, writeWavStereo, SR } from './sound-pass.js';
@@ -49,24 +50,54 @@ const ff = args => new Promise((res, rej) => {
 export function commercialScript(raw, { seconds = 30, brand = null, briefText = '' } = {}) {
   const asked = (raw?.shots || []).flatMap(s => (Array.isArray(s?.show) ? s.show : Array.isArray(s?.props) ? s.props : [])).map(String);
   const allowedProps = [...new Set([...propsFromLine(briefText, 12), ...(brand?.props || []), ...asked.map(p => p.toLowerCase())])];
-  const plan = { seconds, lengthAsked: true, strictProps: true, allowedProps, brand: brand ? { name: brand.name || null, logo: brand.logo || null } : null };
-  return { ...finishCommercial(normalizeFlat(raw, plan, { final: true }), brand), allowedProps };
+  const plan = { seconds, lengthAsked: true, strictProps: true, allowedProps, brand: brandOf(brand) };
+  return { ...finishCommercial(normalizeFlat(raw, plan, { final: true }), brand, { briefText, allowedProps }), allowedProps };
 }
+const brandOf = brand => (brand ? { name: brand.name || null, logo: brand.logo || null, product: brand.product || null } : null);
 
 /** The plan a commercial's writer and checker work from (Make: the brief is the request). Pure. */
 export function commercialPlan(base, { seconds = 30, brand = null, briefText = '' } = {}) {
-  return { ...base, seconds, lengthAsked: true, strictProps: true, allowedProps: [...new Set([...propsFromLine(briefText, 12), ...(brand?.props || [])])], brand: brand ? { name: brand.name || null, logo: brand.logo || null } : null };
+  return { ...base, seconds, lengthAsked: true, strictProps: true, allowedProps: [...new Set([...propsFromLine(briefText, 12), ...(brand?.props || [])])], brand: brandOf(brand) };
 }
 
-/** A checked script made a commercial: the logo on the end card (no label over it), the cast of logo shots to its sides. Mutates and returns `s`. */
-export function finishCommercial(s, brand) {
+/**
+ * The thing being sold, from the brief's own nouns: the first of PRODUCT_PROPS the brief names ("Northlight e-bikes"
+ * → bike), else one in the allowed list. null when the brief names none. Pure.
+ */
+export function productNoun(briefText = '', allowedProps = []) {
+  const said = propsFromLine(briefText, 12);
+  return PRODUCT_PROPS.find(p => said.includes(p)) || PRODUCT_PROPS.find(p => allowedProps.includes(p)) || null;
+}
+
+/**
+ * A checked script made a commercial: the logo on the end card (no label over it); the product shown on the hero
+ * shot (the first line that names the brand or the product, else the second shot) and on the end card — the brand
+ * kit's product picture when there is one, else the kit prop the brief's noun names; the cast of logo and product
+ * shots to their sides. Mutates and returns `s`.
+ */
+export function finishCommercial(s, brand, { briefText = '', allowedProps = [] } = {}) {
   if (s.ok && brand?.logo && s.shots.length) {
     const end = s.shots[s.shots.length - 1];
     if (!end.logo) { end.logo = true; s.fixes.push('end card: the brand logo is shown'); }
     if (end.label) { end.label = ''; s.fixes.push('end card: the label gives way to the logo'); }
   }
-  // the logo is drawn in the middle, above the ground: the cast of a logo shot stands to its sides
-  for (const sh of s.shots || []) if (sh.logo) sh.cast = sh.cast.slice(0, 2).map((c, i) => ({ ...c, at: i ? 'right' : 'left' }));
+  if (s.ok && s.shots?.length) {
+    const n = s.shots.length, noun = productNoun(briefText, allowedProps);
+    const name = String(brand?.name || '').toLowerCase().trim();
+    const names = sh => (name && String(sh.say).toLowerCase().includes(name)) || (noun && lineNamesProp(sh.say, noun));
+    let hero = s.shots.findIndex((sh, i) => i < n - 1 && names(sh));
+    if (hero < 0) hero = Math.min(1, n - 1);
+    const where = [...new Set([hero, n - 1])];
+    if (brand?.product) {
+      for (const i of where) if (!s.shots[i].product) s.shots[i].product = true;
+      s.fixes.push(`the product picture is shown on shot ${hero + 1} (the hero) and the end card`);
+    } else if (noun) {
+      for (const i of where) { const sh = s.shots[i]; if (!sh.props.includes(noun)) { sh.props = [noun, ...sh.props].slice(0, 3); s.fixes.push(`shot ${i + 1}: the product (${noun}, from the brief) is shown`); } }
+    }
+    s.product = { picture: !!brand?.product, prop: brand?.product ? null : noun, hero: hero + 1, shots: where.map(i => i + 1) };
+  }
+  // the logo and the product picture are drawn in the middle: the cast of those shots stands to their sides
+  for (const sh of s.shots || []) if (sh.logo || sh.product) sh.cast = sh.cast.slice(0, 2).map((c, i) => ({ ...c, at: i ? 'right' : 'left' }));
   return s;
 }
 
@@ -111,17 +142,49 @@ export function synthMusicBed(seconds, { bpm = 128, seed = 5, root = 60 } = {}) 
   return { L, R, bpm, bar, firstDownbeat: 0 };
 }
 
-/** The bed: a song cut to `seconds` with cutdown.js (its downbeat grid kept), or the synthesised bed. */
-async function musicBed({ music, seconds, bpm, seed, workDir }) {
+/** How much further (LU) a sung bed sits under the voice than an instrumental one. */
+export const SUNG_BED_EXTRA_LU = 4;
+/** The cut a sung bed gets where the voice lives (1–4 kHz): two octave-wide bells at 1.4 and 2.8 kHz. */
+export const SUNG_BED_EQ = 'equalizer=f=1400:t=o:w=1:g=-9,equalizer=f=2800:t=o:w=1:g=-9';
+
+/**
+ * The tempo a song's record knows (music.js: the asked bpm when the measured tempo agreed, else the measured one),
+ * or null. Re-detecting it from the audio found 85.6 BPM in a 128 BPM song (R4 audit 2026-12-07). Pure.
+ */
+export function knownTempo(song) {
+  const asked = Number(song?.plan?.bpm), heard = Number(song?.check?.analysis?.tempo?.bpm);
+  if (song?.check?.tempoMatches !== false && asked >= 40 && asked <= 240) return asked;
+  if (heard >= 40 && heard <= 240) return +heard.toFixed(2);
+  return asked >= 40 && asked <= 240 ? asked : null;
+}
+
+/**
+ * The bed: a song cut to `seconds` with cutdown.js (its downbeat grid kept), or the synthesised bed.
+ * `song`: what the song's record knows — { bpm, vocals, instrumental: path of its instrumental or null }. The known
+ * tempo is used for the beat grid; an instrumental is preferred; a sung song with no instrumental is cut where the
+ * voice sits and ducked harder, and the package says so.
+ */
+export async function musicBed({ music, seconds, bpm = null, seed = 5, workDir, song = null }) {
   if (music) {
     if (!existsSync(music)) throw new Error(`the music file ${basename(music)} is not on disk`);
-    const cut = await makeCutdown(music, workDir, { seconds, bpm, sfx: false, base: 'bed' });
+    let src = music, vocals = !!song?.vocals, treatment = null;
+    if (song?.instrumental && existsSync(song.instrumental)) { src = song.instrumental; vocals = false; treatment = `the song's instrumental (${basename(song.instrumental)}) is under the voice`; }
+    const given = Number(song?.bpm) > 0 ? Number(song.bpm) : Number(bpm) > 0 ? Number(bpm) : null;
+    const cut = await makeCutdown(src, workDir, { seconds, bpm: given, sfx: false, base: 'bed' });
     if (!cut.ok) throw new Error(`the song could not be cut to ${seconds} s: ${cut.problems.join('; ')}`);
-    return { file: join(workDir, cut.files.wav), kind: 'song', source: basename(music), bpm: cut.grid.bpm, bar: cut.grid.bar, firstDownbeat: cut.edit.firstDownbeatAt, edit: cut.edit };
+    let file = join(workDir, cut.files.wav);
+    if (vocals) {
+      const eq = join(workDir, 'bed-sung-eq.wav');
+      await ff(['-i', file, '-af', SUNG_BED_EQ, '-c:a', 'pcm_f32le', '-ar', '48000', eq]);
+      file = eq;
+      treatment = 'the song is sung and no instrumental of it is on disk: the bed is cut 9 dB at 1–4 kHz (where the voice sits), ducked harder (20:1) and set 4 LU lower';
+    }
+    return { file, kind: 'song', source: basename(src), bpm: cut.grid.bpm, tempoFrom: given ? (Number(song?.bpm) > 0 ? "the song's record" : 'given') : 'measured from the audio',
+      bar: cut.grid.bar, firstDownbeat: cut.edit.firstDownbeatAt, edit: cut.edit, vocals, treatment, duck: vocals ? 'hard' : true, extraUnderLU: vocals ? SUNG_BED_EXTRA_LU : 0 };
   }
   const b = synthMusicBed(seconds + 0.02, { bpm: bpm || 128, seed });
   const file = join(workDir, 'bed-synth.wav'); writeFileSync(file, writeWavStereo(b));
-  return { file, kind: 'synth', source: `synthesised on the CPU (${b.bpm} BPM, I–V–vi–IV, seed ${seed})`, bpm: b.bpm, bar: b.bar, firstDownbeat: 0 };
+  return { file, kind: 'synth', source: `synthesised on the CPU (${b.bpm} BPM, I–V–vi–IV, seed ${seed})`, bpm: b.bpm, tempoFrom: 'synthesised', bar: b.bar, firstDownbeat: 0, vocals: false, treatment: null, duck: true, extraUnderLU: 0 };
 }
 
 // ── captions ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -151,7 +214,7 @@ export function parseSrt(text) {
  * @param cuts   where each shot starts; `lines`: [[start, end]] of each spoken line
  * @returns {{ join: B, body: { from: 0, to: B }, tail: { from: E, to }, onShotCuts, bodyLines, tailLines }}
  */
-export function planSpotCut({ cuts, lines, full, target, guard = 0.05, minHold = 0.8 }) {
+export function planSpotCut({ cuts, lines, full, target, guard = 0.05, minHold = 0.8, maxPad = 0 }) {
   if (!(full > target)) throw new Error(`a ${target} s cut-down needs a spot longer than ${target} s`);
   const quiet = t => lines.every(([a, z]) => t <= a - guard || t >= z + guard);
   const lastEnd = Math.max(...lines.map(l => l[1])), E0 = cuts[cuts.length - 1];
@@ -165,16 +228,46 @@ export function planSpotCut({ cuts, lines, full, target, guard = 0.05, minHold =
       if (!Bs.length) continue;
       const B = Math.max(...Bs);
       return { join: +B.toFixed(4), body: { from: 0, to: +B.toFixed(4) }, tail: { from: +E.toFixed(4), to: +(E + target - B).toFixed(4) }, onShotCuts: onShotCuts && E === E0,
+        bodyLines: lines.filter(([, z]) => z <= B).length, tailLines: lines.filter(([s]) => s >= E).length, pad: 0 };
+    }
+  }
+  // Exact solutions need a cut point inside a window only (end-card hold − minHold) wide, which lines of similar
+  // length often miss (R4: 6 of 9 fitted spots). With `maxPad`, the tail runs to the spot's own end and the end card's
+  // last frame is held for the few tenths of a second (≤ maxPad) still missing: the pair (B, E) with the least hold wins.
+  if (maxPad > 0) {
+    let best = null;
+    for (const onShotCuts of [true, false]) {
+      for (const E of Es) {
+        for (const B of (onShotCuts ? cuts.slice(1) : gaps)) {
+          if (B < 0.8 || B > E || !quiet(B)) continue;
+          const pad = target - B - (full - E);
+          if (pad < -1e-6 || pad > maxPad) continue;
+          const score = pad + (E === E0 ? 0 : 0.5);
+          if (!best || score < best.score - 1e-9) best = { B, E, pad: Math.max(0, pad), score, onShotCuts: onShotCuts && E === E0 };
+        }
+      }
+      if (best) break;
+    }
+    if (best) {
+      const { B, E, pad } = best;
+      return { join: +B.toFixed(4), body: { from: 0, to: +B.toFixed(4) }, tail: { from: +E.toFixed(4), to: +full.toFixed(4) }, onShotCuts: best.onShotCuts, pad: +pad.toFixed(4),
         bodyLines: lines.filter(([, z]) => z <= B).length, tailLines: lines.filter(([s]) => s >= E).length };
     }
   }
   throw new Error(`no ${target} s cut keeps whole lines and the end card`);
 }
 
+/** How long the full spot's end card holds after its last line (the renderer's tail): long enough for a cut-down's end card. */
+export const END_CARD_HOLD = 1.5;
+/** The most the cut-down may hold the end card's last frame to make up its length exactly. */
+export const CUT_MAX_PAD = 2.5;
+
 /** Cut one rendered shape on the cut-down's points (by frames) and lay the cut-down's own soundtrack under it. */
 async function cutShape({ film, cutAudio, plan, target, out, fps }) {
   const N = Math.round(target * fps), bodyF = Math.round(plan.join * fps), tailFrom = Math.round(plan.tail.from * fps);
-  const graph = `[0:v]trim=start_frame=0:end_frame=${bodyF},setpts=PTS-STARTPTS[a];[0:v]trim=start_frame=${tailFrom}:end_frame=${tailFrom + (N - bodyF)},setpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=1:a=0[v]`;
+  // a padded plan holds the end card's last frame for the missing tenths (planSpotCut maxPad)
+  const hold = plan.pad > 0 ? `,tpad=stop_mode=clone:stop_duration=${(plan.pad + 0.5).toFixed(3)}` : '';
+  const graph = `[0:v]trim=start_frame=0:end_frame=${bodyF},setpts=PTS-STARTPTS[a];[0:v]trim=start_frame=${tailFrom}:end_frame=${tailFrom + (N - bodyF)},setpts=PTS-STARTPTS${hold}[b];[a][b]concat=n=2:v=1:a=0[v]`;
   await ff(['-i', film, '-i', cutAudio, '-filter_complex', graph, '-map', '[v]', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-r', String(fps), '-c:a', 'copy', '-t', String(target), '-movflags', '+faststart', out]);
 }
 
@@ -185,7 +278,7 @@ async function cutShape({ film, cutAudio, plan, target, out, fps }) {
  * shot at 24 kHz mono (the voice). `music`: an on-disk song to cut under it, or null for the synthesised bed.
  * @returns {{ ok, problems, files, shapes: {[shape]: {...}}, cutdown: {...}, captions, music, seconds }}
  */
-export async function makeCommercial({ title = 'commercial', shots, lineWavs, seconds = 30, shapes = SHAPES, outDir, base = null, music = null, bpm = null, seed = 5, brand = null, cutSeconds = 15, fps = FPS, loudness = 'web', onProgress = null, isCancelled = () => false }) {
+export async function makeCommercial({ title = 'commercial', shots, lineWavs, seconds = 30, shapes = SHAPES, outDir, base = null, music = null, song = null, bpm = null, seed = 5, brand = null, cutSeconds = 15, fps = FPS, loudness = 'web', onProgress = null, isCancelled = () => false }) {
   if (!shots?.length || shots.length !== lineWavs?.length) throw new Error(`${lineWavs?.length || 0} recorded lines for ${shots?.length || 0} shots`);
   const name = base || (String(title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'commercial');
   mkdirSync(outDir, { recursive: true });
@@ -194,19 +287,19 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
   try {
     // the soundtrack the renderer will lay out (same functions, same pace), to know where the end card begins
     const lines = lineWavs.map(p => { const { samples, rate } = readWav(readFileSync(p)); if (rate !== VOICE_RATE) throw new Error(`a voice line is ${rate} Hz, not ${VOICE_RATE}`); return { samples: trimSilence(samples, rate) }; });
-    const track = conformSoundtrack(lines, shots.map((s, k) => (s.sfx && s.sfx !== 'none' ? { samples: synthSfx(s.sfx, k + 1) } : null)), seconds, { gap: FLAT_PACE.gap });
+    const track = conformSoundtrack(lines, shots.map((s, k) => (s.sfx && s.sfx !== 'none' ? { samples: synthSfx(s.sfx, k + 1) } : null)), seconds, { gap: FLAT_PACE.gap, tail: END_CARD_HOLD });
     if (track.conform?.wordsCut) throw new Error(`the narration runs past ${seconds} s (${track.conform.natural} s at the tightest gaps): the script is too long`);
     const endCard = Math.max(track.ends[track.ends.length - 2] ?? 0, track.starts[track.starts.length - 1] - 0.1);
     step('music bed', 0.02);
-    const bed = await musicBed({ music, seconds, bpm, seed, workDir: work });
+    const bed = await musicBed({ music, seconds, bpm, seed, workDir: work, song });
     // the bed under the voice by BED_UNDER_VOICE_LU (before ducking), an impact on the end card
     const voiceOnly = join(work, 'voice.wav'); writeFileSync(voiceOnly, writeWav(track.mix));
     const [vI, bI] = [(await measureEbur128({ inputs: ['-i', voiceOnly] })).integrated, (await measureEbur128({ inputs: ['-i', bed.file] })).integrated];
-    const bedGain = +((vI - BED_UNDER_VOICE_LU) - bI).toFixed(2);
+    const bedGain = +((vI - BED_UNDER_VOICE_LU - bed.extraUnderLU) - bI).toFixed(2);
     const hitL = new Float32Array(Math.round((seconds + 0.1) * SR)), hitR = new Float32Array(hitL.length), h = synthHit({ seed: seed + 11 }), at = Math.round(endCard * SR);
     for (let i = 0; i < h.L.length && at + i < hitL.length; i++) { hitL[at + i] = h.L[i]; hitR[at + i] = h.R[i]; }
     const hitFile = join(work, 'hit.wav'); writeFileSync(hitFile, writeWavStereo({ L: hitL, R: hitR }));
-    const under = [{ file: bed.file, gainDb: bedGain, duck: true }, { file: hitFile, gainDb: -6, duck: false }];
+    const under = [{ file: bed.file, gainDb: bedGain, duck: bed.duck }, { file: hitFile, gainDb: -6, duck: false }];
 
     // three shapes, one soundtrack: the first render delivers it, the others reuse it
     const out = { shapes: {}, cutdown: {} };
@@ -215,9 +308,9 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
       if (isCancelled()) throw new Error('cancelled');
       const tag = shape.replace(':', 'x'), file = join(outDir, `${name}-${tag}.mp4`), dir = join(work, tag); mkdirSync(dir, { recursive: true });
       const r0 = Date.now();
-      const render = await renderFlatFilm({ shots, lineWavs, format: shape, outPath: file, workDir: dir, fps, targetSeconds: seconds, loudness: target, under: delivered ? [] : under, audio: delivered, brand,
+      const render = await renderFlatFilm({ shots, lineWavs, format: shape, outPath: file, workDir: dir, fps, targetSeconds: seconds, endHold: END_CARD_HOLD, loudness: target, under: delivered ? [] : under, audio: delivered, brand,
         onProgress: p => step(`drawing ${shape}`, 0.05 + 0.6 * (i + p) / shapes.length), isCancelled });
-      if (!delivered) { delivered = render.delivered; timeline = render.timeline; }
+      if (!delivered) { delivered = render.delivered; timeline = render.timeline; out.product = render.product; }
       const verdict = await checkFilm({ shots, format: shape, render });
       const bad = verdict.checks.filter(c => c.hard && !c.ok).map(c => `${shape}: ${c.name}: ${c.detail}`);
       problems.push(...bad);
@@ -234,13 +327,16 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
     // the cut-down: the picture and the voice cut on the same points (shot cuts, in the pauses between lines); the music
     // is not chopped at those points but cut to the new length by cutdown.js (a musical edit on downbeats into its own
     // ending), ducked under the cut voice again, the end-card impact moved with the end card, then delivered and measured
-    if (cutSeconds && cutSeconds < seconds) {
+    // A cut-down that cannot be made never costs the full-length spots: its failure is reported on its own
+    // (R4 audit: an end card held 0.3 s made planSpotCut throw and three finished renders were discarded).
+    const cutProblems = [];
+    if (cutSeconds && cutSeconds < seconds) try {
       step('cut-down', 0.9);
       const spans = timeline.spans.map(s => [s.lineStart, s.lineEnd]);
-      const raw = planSpotCut({ cuts: timeline.spans.map(s => s.from), lines: spans, full: seconds, target: cutSeconds });
+      const raw = planSpotCut({ cuts: timeline.spans.map(s => s.from), lines: spans, full: seconds, target: cutSeconds, maxPad: CUT_MAX_PAD });
       // on whole frames, so picture and sound cut on the same instant
       const B = Math.round(raw.join * fps) / fps, E = Math.round(raw.tail.from * fps) / fps;
-      const plan = { ...raw, join: +B.toFixed(4), body: { from: 0, to: +B.toFixed(4) }, tail: { from: +E.toFixed(4), to: +(E + cutSeconds - B).toFixed(4) } };
+      const plan = { ...raw, join: +B.toFixed(4), body: { from: 0, to: +B.toFixed(4) }, tail: { from: +E.toFixed(4), to: +Math.min(seconds, E + cutSeconds - B).toFixed(4) }, pad: +Math.max(0, cutSeconds - B - (seconds - E)).toFixed(4) };
       const vr = VOICE_RATE, vc = new Float32Array(Math.round(cutSeconds * vr)), b = Math.round(B * vr), e = Math.round(E * vr);
       vc.set(track.mix.subarray(0, b)); vc.set(track.mix.subarray(e, e + (vc.length - b)), b);
       const voiceCut = join(work, 'voice-cut.wav'); writeFileSync(voiceCut, writeWav(vc));
@@ -250,7 +346,7 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
       for (let i = 0; i < h.L.length && hitAt + i < hL.length; i++) if (hitAt + i >= 0) { hL[hitAt + i] = h.L[i]; hR[hitAt + i] = h.R[i]; }
       const hitCut = join(work, 'hit-cut.wav'); writeFileSync(hitCut, writeWavStereo({ L: hL, R: hR }));
       const cutAudio = join(work, 'cut.m4a');
-      const d = await deliverSoundtrack({ voiceWav: voiceCut, under: [{ file: join(work, bedCut.files.wav), gainDb: bedGain, duck: true }, { file: hitCut, gainDb: -6, duck: false }], workDir: work, target, out: cutAudio });
+      const d = await deliverSoundtrack({ voiceWav: voiceCut, under: [{ file: join(work, bedCut.files.wav), gainDb: bedGain, duck: bed.duck }, { file: hitCut, gainDb: -6, duck: false }], workDir: work, target, out: cutAudio });
       plan.music = { edit: bedCut.edit, bpm: bedCut.grid.bpm };
       const cutCaps = captionFiles(timeline.captions.filter(c => c.until <= plan.join + 0.05 || c.at >= plan.tail.from - 0.05).map(c => (c.at >= plan.tail.from - 0.05 ? { ...c, at: c.at - plan.tail.from + plan.join, until: c.until - plan.tail.from + plan.join } : c)), { end: cutSeconds });
       writeFileSync(join(outDir, `${name}-${cutSeconds}s.srt`), cutCaps.srt, 'utf8'); writeFileSync(join(outDir, `${name}-${cutSeconds}s.vtt`), cutCaps.vtt, 'utf8');
@@ -260,14 +356,19 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
         await cutShape({ film: join(outDir, out.shapes[shape].file), cutAudio, plan, target: cutSeconds, out: file, fps });
         const [p, m] = [await probeMedia(file), await measureFileLoudness(file)];
         const j = judgeLoudness(m, target), lenOk = Math.abs(p.seconds - cutSeconds) <= CONFORM_TOLERANCE;
-        if (!j.ok) problems.push(`${shape} ${cutSeconds} s: ${j.detail}`);
-        if (!lenOk) problems.push(`${shape} ${cutSeconds} s: ${p.seconds.toFixed(3)} s on disk, not ${cutSeconds}`);
+        if (!j.ok) cutProblems.push(`${shape} ${cutSeconds} s: ${j.detail}`);
+        if (!lenOk) cutProblems.push(`${shape} ${cutSeconds} s: ${p.seconds.toFixed(3)} s on disk, not ${cutSeconds}`);
         out.cutdown.shapes[shape] = { file: basename(file), seconds: +p.seconds.toFixed(3), measured: m, loudnessOk: j.ok, lengthOk: lenOk };
       }
+    } catch (e) {
+      if (e.message === 'cancelled') throw e;
+      cutProblems.push(`the ${cutSeconds} s cut-down could not be made: ${e.message}`);
+      out.cutdown = { ...(out.cutdown || {}), seconds: cutSeconds, error: e.message };
     }
-    return { ok: problems.length === 0, problems, title, name, seconds, shapes: out.shapes, cutdown: out.cutdown, captions: out.captions,
-      music: { kind: bed.kind, source: bed.source, bpm: bed.bpm, bar: +bed.bar.toFixed(4), bedGainDb: bedGain, ducked: true, underVoiceLU: BED_UNDER_VOICE_LU },
+    if (out.cutdown && cutSeconds && cutSeconds < seconds) Object.assign(out.cutdown, { ok: cutProblems.length === 0, problems: cutProblems });
+    return { ok: problems.length === 0, problems, cutdownOk: cutProblems.length === 0, cutdownProblems: cutProblems, title, name, seconds, shapes: out.shapes, cutdown: out.cutdown, captions: out.captions, product: out.product || null,
+      music: { kind: bed.kind, source: bed.source, bpm: bed.bpm, tempoFrom: bed.tempoFrom, bar: +bed.bar.toFixed(4), bedGainDb: bedGain, ducked: bed.duck === 'hard' ? 'hard (20:1)' : true, underVoiceLU: BED_UNDER_VOICE_LU + bed.extraUnderLU, vocals: !!bed.vocals, treatment: bed.treatment },
       soundtrack: { measured: delivered.measured, limiter: delivered.limiter, method: delivered.method, channels: 2, endCardHitAt: +endCard.toFixed(3) },
-      brand: brand ? { name: brand.name || null, logo: brand.logo ? basename(brand.logo) : null } : null, wallSeconds: +((Date.now() - t0) / 1000).toFixed(1) };
+      brand: brand ? { name: brand.name || null, logo: brand.logo ? basename(brand.logo) : null, product: brand.product ? basename(brand.product) : null } : null, wallSeconds: +((Date.now() - t0) / 1000).toFixed(1) };
   } finally { rmSync(work, { recursive: true, force: true }); }
 }

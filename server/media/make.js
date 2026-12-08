@@ -51,7 +51,10 @@ import { RULES as FLAT_RULES, titleFitsSubject, askedSeconds } from './flat/plan
 import { voiceBreaker, withVoiceRetry } from './voice-breaker.js';
 import { getSong, MUSIC_DIR } from './music.js';
 import { renderLyricVideo, lyricSections } from './lyric-video.js';
-import { commercialPlan, commercialScript, finishCommercial, makeCommercial, SHAPES } from './commercial.js';
+import { commercialPlan, commercialScript, finishCommercial, makeCommercial, SHAPES, knownTempo } from './commercial.js';
+import { fitVoicedLines } from './commercial-fit.js';
+import { writePackageManifest, commercialManifest, installPackageRoutes } from './creation-package.js';
+import { makeSongRelease, releaseManifest } from './release.js';
 /** "a 30 second commercial" → 30; null when the sentence names no length. */
 const askedFromText = text => { const m = /\b(\d{1,3})\s*(?:-|\s)?(?:s|sec|secs|second|seconds)\b/i.exec(String(text || '')); return m ? Number(m[1]) : null; };
 import { offlineWikiSource, offlineWikiConfig } from './offline-wiki.js';
@@ -670,25 +673,40 @@ async function voiceShots(id, shots, dir, picked) {
     if (cancelled.has(id)) throw new Error('cancelled');
     setJob(id, { stage: `voicing line ${i + 1} of ${shots.length}`, progress: 0.06 + 0.2 * i / shots.length });
     const wav = join(dir, `line-${String(i + 1).padStart(2, '0')}.wav`);
-    if (picked.engine === 'silent') {
-      // a silent film still needs time for each caption to be read: quiet of the length the words would take
-      const secs = Math.max(1.2, s.say.split(/\s+/).length / 2.75);
-      await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono', '-t', secs.toFixed(2), '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
-      engines.add('silent');
-    } else if (picked.engine === 'voicestudio') {
-      const { buf, ext } = await speakWithVoiceStudio(s.say, VS_VOICES.hero);
-      const raw = wav.replace(/\.wav$/, `.src.${ext}`); writeFileSync(raw, buf);
-      await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', raw, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
-      try { rmSync(raw, { force: true }); } catch (_) { /* the converted copy is what matters */ }
-      engines.add('voicestudio'); voices.add(`narrator: ${VS_VOICES.hero}`);
-    } else {
-      const spoken = await ttsSpeak(s.say, TTS_ENGINE ? { ...VOICES.hero, engine: TTS_ENGINE } : VOICES.hero);
-      await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', spoken.path, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
-      engines.add(spoken.engine || 'unknown'); if (spoken.voice) voices.add(`narrator: ${spoken.voice}`);
-    }
+    await voiceOne(s.say, wav, picked, engines, voices);
     lineWavs.push(wav);
   }
   return { lineWavs, engines, voices, synthSeconds: +((now() - t0) / 1000).toFixed(1) };
+}
+
+/** One narration line → a 24 kHz mono 16-bit WAV at `wav`, with the engine the film uses. */
+async function voiceOne(text, wav, picked, engines, voices) {
+  if (picked.engine === 'silent') {
+    // a silent film still needs time for each caption to be read: quiet of the length the words would take
+    const secs = Math.max(1.2, text.split(/\s+/).length / 2.75);
+    await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono', '-t', secs.toFixed(2), '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
+    engines.add('silent');
+  } else if (picked.engine === 'voicestudio') {
+    const { buf, ext } = await speakWithVoiceStudio(text, VS_VOICES.hero);
+    const raw = wav.replace(/\.wav$/, `.src.${ext}`); writeFileSync(raw, buf);
+    await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', raw, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
+    try { rmSync(raw, { force: true }); } catch (_) { /* the converted copy is what matters */ }
+    engines.add('voicestudio'); voices.add(`narrator: ${VS_VOICES.hero}`);
+  } else {
+    const spoken = await ttsSpeak(text, TTS_ENGINE ? { ...VOICES.hero, engine: TTS_ENGINE } : VOICES.hero);
+    await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', spoken.path, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav], { timeout: 60_000, windowsHide: true });
+    engines.add(spoken.engine || 'unknown'); if (spoken.voice) voices.add(`narrator: ${spoken.voice}`);
+  }
+  return wav;
+}
+
+/** The model pool shortens one commercial line (commercial-fit.js `rewrite`); throws when the pool does not answer. */
+async function poolShorten({ text, overBy }) {
+  const raw = await chatOllama([
+    { role: 'system', content: 'You shorten one narration line of a TV commercial so it is spoken faster. Keep its meaning, the brand name and any number. It must stay a statement, not a question. Answer only JSON: {"line": "..."}' },
+    { role: 'user', content: `The spot is ${overBy} seconds too long. Rewrite this line with at least two fewer words (at least three words left):\n${text}` },
+  ], { format: 'json', priority: 'agent_run', temperature: 0.3, maxTokens: 160, timeoutMs: 45_000, label: 'creation:commercial-fit' });
+  return extractJson(raw)?.line || null;
 }
 
 /**
@@ -813,7 +831,7 @@ async function runJob(id, opts) {
   try {
     if (!plan.kind) { const k = await decideKind(plan.request); plan = settleKind(plan, k.kind, k.why); setJob(id, { plan: JSON.stringify(plan), kind: plan.kind }); }
     emit({ action: 'creation_started', id, kind: plan.kind, style: plan.style });
-    const output = plan.kind === 'page' ? await makePage(id, plan) : plan.commercial ? await makeCommercialJob(id, plan, opts) : plan.style === LYRIC_STYLE ? await makeLyricVideo(id, plan) : isVector(plan.style) ? await makeFlat(id, plan, opts) : plan.kind === 'still' && plan.style !== 'comic' ? await makeStill(id, plan, opts) : await makeVideo(id, plan, opts);
+    const output = plan.kind === 'page' ? await makePage(id, plan) : plan.commercial ? await makeCommercialJob(id, plan, opts) : plan.release ? await makeReleaseJob(id, plan) : plan.style === LYRIC_STYLE ? await makeLyricVideo(id, plan) : isVector(plan.style) ? await makeFlat(id, plan, opts) : plan.kind === 'still' && plan.style !== 'comic' ? await makeStill(id, plan, opts) : await makeVideo(id, plan, opts);
     if (cancelled.has(id)) throw new Error('cancelled');
     const seconds = +((now() - t0) / 1000).toFixed(1);
     // error cleared: a job another process wrongly closed and that then finished must not read "completed" + an error
@@ -872,6 +890,51 @@ async function makeLyricVideo(id, plan) {
     sung: v.anchored, written: v.written, unsung: v.unsung, sync: v.sync };
 }
 
+// ── song release (release.js) ───────────────────────────────────────────────────────────────────────
+const RELEASE_STYLE = 'release';
+
+/** The best file a finished song exists as: the generated FLAC (kept by music.js), else its 24-bit master, else the shelf MP3. */
+export function songSource(s) {
+  const base = String(s.file || '').replace(/\.[^.]+$/, '');
+  for (const p of [join(CREATIONS_DIR, s.id, 'song.flac'), join(MUSIC_DIR, `${base}.flac`), join(MUSIC_DIR, `${base}.wav`), join(MUSIC_DIR, s.file || '')]) if (s.file && existsSync(p)) return p;
+  return null;
+}
+
+/** Queue a one-call release of music job `song`: master, cut-downs (audio + 9:16 video), lyric video, clearance. */
+function queueRelease({ text, song, source, agentId }) {
+  const s = getSong(song);
+  const plan = { request: text, kind: 'video', style: RELEASE_STYLE, song: String(song), release: true, decided: { style: { value: RELEASE_STYLE, why: 'a song release was asked for' } }, notes: [] };
+  const no = (reason, message) => ({ accepted: false, reason, message, plan, summary: message });
+  if (!s) return no('no_song', `There is no music job ${clip(song, 60)}.`);
+  if (s.status !== 'completed' || !s.file) return no('song_not_ready', `Song ${s.id} is ${s.status}; a release needs a finished song.`);
+  if (!songSource(s)) return no('no_song_file', `Song ${s.id}'s file is not on disk.`);
+  const id = `make-${randomUUID().slice(0, 10)}`;
+  db.prepare(`INSERT INTO creation_jobs (id, request, kind, style, status, stage, plan, source, agent_id, created_at) VALUES (?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?)`)
+    .run(id, text, 'video', RELEASE_STYLE, JSON.stringify(plan), source, agentId, now());
+  tail = tail.then(() => withOrigin({ via: id }, () => runJob(id, {}))).catch(e => console.error('[creation] queue:', e.message));
+  const sung = !s.plan?.instrumental && lyricSections(s.plan?.lyrics).length > 0;
+  return { accepted: true, id, status: 'queued', plan, summary: `a release of "${s.plan?.title || s.id}": the master (WAV, MP3, AAC at −14 LUFS), the lossless file it was generated as, 15 s and 30 s cut-downs as audio and 9:16 videos${sung ? ', the lyric video (16:9 and 9:16)' : ''}, and a signed clearance over every file` };
+}
+
+async function makeReleaseJob(id, plan) {
+  const s = getSong(plan.song); if (!s) throw new Error(`music job ${plan.song} is gone`);
+  const dir = join(CREATIONS_DIR, id), outDir = join(dir, 'out'); mkdirSync(outDir, { recursive: true });
+  const base = String(s.plan?.title || s.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'song';
+  const r = await makeSongRelease({ source: songSource(s), outDir, base,
+    song: { id: s.id, title: s.plan?.title, lyrics: s.plan?.lyrics, instrumental: !!s.plan?.instrumental, bpm: knownTempo(s), seed: s.check?.tries?.at(-1)?.seed ?? null, segments: s.check?.heard?.transcript || null, recall: s.check?.heard?.recall ?? null },
+    onProgress: stage => setJob(id, { stage }) });
+  writeFileSync(join(dir, 'lineage.json'), JSON.stringify({ job: id, request: plan.request, plan, song: s.id, result: r, madeAt: new Date().toISOString() }, null, 2), 'utf8');
+  writePackageManifest(outDir, releaseManifest(r, { title: s.plan?.title || s.id, job: id, song: s.id }));
+  if (!r.ok) throw new Error(`the release was made but failed its checks (${r.problems.slice(0, 3).join('; ')}); it is kept for review in ${outDir}`);
+  const videos = {};
+  for (const f of r.files.filter(x => x.kind === 'video')) {
+    const name = mediaName('mp4'); copyFileSync(join(outDir, f.name), join(VIDEO_DIR, name)); videos[f.role] = name;
+    noteMedia(name, 'create', [plan.request, { style: RELEASE_STYLE, format: f.shape, seconds: f.seconds, song: s.id, title: s.plan?.title, job: id, renderer: 'chandra song release' }], { source: 'creation' });
+  }
+  const main = Object.values(videos)[0];
+  return { kind: 'video', file: main, url: main ? `/api/hermes/artifacts/media?kind=video&id=${main}` : null, title: s.plan?.title || s.id, song: s.id, videos, lossless: r.lossless, files: r.files.map(f => f.name), clearance: r.clearance, verified: r.verify.ok, folder: dir, package: `/api/studio/create/${id}/package`, renderedOn: 'this PC (CPU)' };
+}
+
 // ── commercial package (commercial.js) ──────────────────────────────────────────────────────────────
 const COMMERCIAL_STYLE = 'commercial';
 
@@ -879,28 +942,33 @@ const COMMERCIAL_STYLE = 'commercial';
 function queueCommercial({ text, seconds, format, commercial = {}, scenes = null, title = null, source, agentId }) {
   const secs = Math.round(Math.min(120, Math.max(10, Number(seconds) || 30)));
   const c = commercial || {};
-  const logo = c.logo ? String(c.logo) : null, brandName = c.brand ? clip(String(c.brand), 60) : null;
-  let music = c.music ? String(c.music) : null;
+  const logo = c.logo ? String(c.logo) : null, brandName = c.brand ? clip(String(c.brand), 60) : null, product = c.product ? String(c.product) : null;
+  let music = c.music ? String(c.music) : null, songRec = null;
   const base = { request: text, kind: 'video', style: 'flat', format: ['9:16', '1:1'].includes(format) ? format : '16:9', voice: c.voice || null, decided: { style: { value: COMMERCIAL_STYLE, why: 'a commercial was asked for' } }, notes: [] };
   const plan0 = { ...base, seconds: secs };
   const no = (reason, message) => ({ accepted: false, reason, message, plan: plan0, summary: message });
   if (logo && (!/^[\w.-]{1,120}\.(png|jpe?g|webp)$/i.test(logo) || !existsSync(join(MEDIA_DIR, logo)))) return no('no_logo', 'logo must be the file name of a picture already in data/media (the brand kit)');
-  if (music && /^music-[\w-]+$/.test(music)) { const s = getSong(music); if (!s?.file || s.status !== 'completed') return no('song_not_ready', `Song ${music} is not a finished song.`); music = s.file; }
+  if (product && (!/^[\w.-]{1,120}\.(png|jpe?g|webp)$/i.test(product) || !existsSync(join(MEDIA_DIR, product)))) return no('no_product', 'product must be the file name of a picture already in data/media (the brand kit): a PNG with transparency, or a pack shot on a plain background');
+  if (music && /^music-[\w-]+$/.test(music)) { const s = getSong(music); if (!s?.file || s.status !== 'completed') return no('song_not_ready', `Song ${music} is not a finished song.`); music = s.file; songRec = s; }
   if (music && (!/^[\w.-]{1,160}\.(mp3|m4a|wav|flac)$/i.test(music) || !existsSync(join(MUSIC_DIR, music)))) return no('no_music', `music must be a finished music job id or a file in data/music (${clip(music, 60)} is neither)`);
-  const brand = { name: brandName, logo, props: Array.isArray(c.props) ? c.props.map(p => clip(String(p), 30)).slice(0, 8) : [] };
-  const plan = { ...commercialPlan(base, { seconds: secs, brand: logo ? { ...brand } : brand, briefText: text }), commercial: { brand, music, shapes: SHAPES, cutSeconds: secs > 15 ? 15 : null } };
+  // what the song's record knows: its tempo (the beat grid is not re-detected) and whether it is sung
+  if (music && !songRec) { const row = db.prepare(`SELECT id FROM music_jobs WHERE file = ?`).get(music); if (row) songRec = getSong(row.id); }
+  const instrumental = c.instrumental && /^[\w.-]{1,160}\.(mp3|m4a|wav|flac)$/i.test(String(c.instrumental)) && existsSync(join(MUSIC_DIR, String(c.instrumental))) ? String(c.instrumental) : null;
+  const song = music ? { id: songRec?.id || null, bpm: songRec ? knownTempo(songRec) : null, vocals: songRec ? !songRec.plan?.instrumental : false, instrumental } : null;
+  const brand = { name: brandName, logo, product, props: Array.isArray(c.props) ? c.props.map(p => clip(String(p), 30)).slice(0, 8) : [] };
+  const plan = { ...commercialPlan(base, { seconds: secs, brand: logo ? { ...brand } : brand, briefText: text }), commercial: { brand, music, song, shapes: SHAPES, cutSeconds: secs > 15 ? 15 : null } };
   const id = `make-${randomUUID().slice(0, 10)}`;
   db.prepare(`INSERT INTO creation_jobs (id, request, kind, style, status, stage, plan, source, agent_id, created_at) VALUES (?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?)`)
     .run(id, text, 'video', COMMERCIAL_STYLE, JSON.stringify(plan), source, agentId, now());
   const opts = { scenes: Array.isArray(scenes) ? scenes.slice(0, 30) : null, title: title ? clip(title, 60) : null };
   tail = tail.then(() => withOrigin({ via: id }, () => runJob(id, opts))).catch(e => console.error('[creation] queue:', e.message));
-  const summary = `a ${secs} s commercial package: 16:9, 9:16 and 1:1${plan.commercial.cutSeconds ? ', a 15 s cut-down of each' : ''}, SRT and VTT captions, ${music ? `the song ${music} under the voice` : 'a music bed synthesised on this PC'} (ducked), −14 LUFS, true peak ≤ −1 dBTP${logo ? ', the brand logo on the end card' : ''}`;
+  const summary = `a ${secs} s commercial package: 16:9, 9:16 and 1:1${plan.commercial.cutSeconds ? ', a 15 s cut-down of each' : ''}, SRT and VTT captions, ${music ? `the song ${music} under the voice${song?.bpm ? ` (cut on its ${song.bpm} BPM grid)` : ''}${song?.vocals && !instrumental ? ' — it is sung and has no instrumental, so it is ducked harder and cut at 1–4 kHz under the voice' : ''}` : 'a music bed synthesised on this PC'} (ducked), −14 LUFS, true peak ≤ −1 dBTP${logo ? ', the brand logo on the end card' : ''}${product ? ', the product picture on the hero shot and end card' : ''}; the script is fitted to the voiced length before drawing`;
   return { accepted: true, id, status: 'queued', plan, summary };
 }
 
 async function makeCommercialJob(id, plan, opts) {
   const dir = join(CREATIONS_DIR, id), outDir = join(dir, 'out'); mkdirSync(outDir, { recursive: true });
-  const c = plan.commercial, brand = c.brand?.logo ? { ...c.brand, logo: join(MEDIA_DIR, c.brand.logo) } : c.brand;
+  const c = plan.commercial, brand = c.brand ? { ...c.brand, logo: c.brand.logo ? join(MEDIA_DIR, c.brand.logo) : null, product: c.brand.product ? join(MEDIA_DIR, c.brand.product) : null } : c.brand;
   const picked = plan.voice === 'silent' ? { engine: 'silent', why: 'asked for no voice' } : await pickVoiceEngine();
   let script;
   if (Array.isArray(opts.scenes) && opts.scenes.length) {
@@ -909,17 +977,30 @@ async function makeCommercialJob(id, plan, opts) {
     Object.assign(script, { attempts: 0, writtenBy: 'supplied by the caller', refusals: [] });
   } else {
     setJob(id, { stage: 'writing the spot', progress: 0.02 });
-    script = finishCommercial(await writeScript(plan, (attempt, who) => setJob(id, { stage: `writing the spot: ${who}${attempt > 1 ? `, attempt ${attempt}` : ''}` })), brand);
+    script = finishCommercial(await writeScript(plan, (attempt, who) => setJob(id, { stage: `writing the spot: ${who}${attempt > 1 ? `, attempt ${attempt}` : ''}` })), brand, { briefText: plan.request, allowedProps: plan.allowedProps });
   }
-  const shots = script.shots;
-  writeFileSync(join(dir, 'shots.json'), JSON.stringify({ title: script.title, shots, rules: script.rules, fixes: script.fixes }, null, 1), 'utf8');
-  setJob(id, { script: shots.map((s, i) => `${i + 1}. ${s.say}`).join('\n'), title: script.title, stage: 'voicing', progress: 0.06 });
-  const { lineWavs, engines, voices, synthSeconds } = await voiceShots(id, shots, dir, picked);
-  const r = await makeCommercial({ title: script.title, shots, lineWavs, seconds: plan.seconds, shapes: c.shapes || SHAPES, outDir, music: c.music ? join(MUSIC_DIR, c.music) : null, brand, cutSeconds: c.cutSeconds,
+  setJob(id, { script: script.shots.map((s, i) => `${i + 1}. ${s.say}`).join('\n'), title: script.title, stage: 'voicing', progress: 0.06 });
+  // voice first, then fit the script to the voice actually used (commercial-fit.js): a little faster (≤ 1.08×), or a
+  // line shortened (the pool, else rules) and voiced again, until the lines, natural gaps and a 1.5 s end card fit;
+  // the 15 s cut-down is planned here too, before a frame is drawn
+  const t0v = now(), engines = new Set(), voices = new Set();
+  const voiceLine = async (text, i, attempt) => {
+    if (cancelled.has(id)) throw new Error('cancelled');
+    setJob(id, { stage: attempt ? `voicing line ${i + 1} again, shorter (fit round ${attempt})` : `voicing line ${i + 1} of ${script.shots.length}`, progress: 0.06 + 0.2 * Math.min(1, i / script.shots.length) });
+    return voiceOne(text, join(dir, `line-${String(i + 1).padStart(2, '0')}${attempt ? `-r${attempt}` : ''}.wav`), picked, engines, voices);
+  };
+  const fitted = await fitVoicedLines({ shots: script.shots, voiceLine, seconds: plan.seconds, cutSeconds: c.cutSeconds, workDir: dir, rewrite: poolShorten, protect: [brand?.name].filter(Boolean) });
+  if (!fitted.ok) throw new Error(`the script could not be fitted to ${plan.seconds} s in the voice used (${fitted.fit.reason}); nothing was drawn`);
+  const shots = fitted.shots, lineWavs = fitted.lineWavs, synthSeconds = +((now() - t0v) / 1000).toFixed(1);
+  writeFileSync(join(dir, 'shots.json'), JSON.stringify({ title: script.title, shots, rules: script.rules, fixes: script.fixes, fit: fitted.fit }, null, 1), 'utf8');
+  setJob(id, { script: shots.map((s, i) => `${i + 1}. ${s.say}`).join('\n') });
+  const r = await makeCommercial({ title: script.title, shots, lineWavs, seconds: plan.seconds, shapes: c.shapes || SHAPES, outDir, music: c.music ? join(MUSIC_DIR, c.music) : null, song: c.song ? { ...c.song, instrumental: c.song.instrumental ? join(MUSIC_DIR, c.song.instrumental) : null } : null, brand, cutSeconds: c.cutSeconds,
     onProgress: (stage, p) => setJob(id, { stage, progress: 0.28 + 0.7 * p }), isCancelled: () => cancelled.has(id) });
+  r.fit = fitted.fit;
   const voiced = [...engines].join('+') || 'none';
-  const lineage = { job: id, request: plan.request, plan, method: 'commercial: brief, rules (props only from the brief and brand kit), voice, music bed ducked under it, three shapes, captions, cut-down, measured', script: { title: script.title, shots, fixes: script.fixes, writtenBy: script.writtenBy }, voice: { engine: voiced, voices: [...voices], chosen: picked, synthSeconds }, result: r, madeAt: new Date().toISOString() };
+  const lineage = { job: id, request: plan.request, plan, method: 'commercial: brief, rules (props only from the brief and brand kit), voice, fitted to the voiced length, music bed ducked under it, three shapes, captions, cut-down, measured', script: { title: script.title, shots, fixes: script.fixes, writtenBy: script.writtenBy, product: script.product || null }, voice: { engine: voiced, voices: [...voices], chosen: picked, synthSeconds }, fit: fitted.fit, result: r, madeAt: new Date().toISOString() };
   writeFileSync(join(dir, 'lineage.json'), JSON.stringify(lineage, null, 2), 'utf8');
+  writePackageManifest(outDir, commercialManifest(r, { title: script.title, job: id, fit: fitted.fit }));
   if (!r.ok) throw new Error(`the commercial was made but failed its checks and was not added to the library (${r.problems.slice(0, 4).join('; ')}); it is kept for inspection in ${outDir}`);
   const files = {};
   for (const [shape, s] of Object.entries(r.shapes)) {
@@ -933,7 +1014,8 @@ async function makeCommercialJob(id, plan, opts) {
   }
   const main = files[plan.format] || files['16:9'];
   return { kind: 'video', file: main, url: `/api/hermes/artifacts/media?kind=video&id=${main}`, title: script.title, seconds: r.seconds, files, cutdowns: cuts, captions: { ...r.captions, folder: outDir, cutdown: r.cutdown?.captions || null },
-    music: r.music, soundtrack: r.soundtrack, voice: voiced, folder: dir, renderedOn: 'this PC (CPU)' };
+    cutdownOk: r.cutdownOk, cutdownProblems: r.cutdownProblems, fit: { tempo: fitted.fit.tempo, rounds: fitted.fit.rounds.length, words: fitted.fit.words, cut: fitted.fit.cut },
+    music: r.music, soundtrack: r.soundtrack, product: r.product, voice: voiced, folder: dir, package: `/api/studio/create/${id}/package`, renderedOn: 'this PC (CPU)' };
 }
 
 /**
@@ -961,6 +1043,8 @@ export async function createFromRequest({ request, kind, style, seconds, format,
   if (commercial || String(style || '').toLowerCase() === COMMERCIAL_STYLE) return queueCommercial({ text, seconds: seconds || askedFromText(text) || 30, format, commercial: commercial || {}, scenes, title, source, agentId });
   const S = requireSeries(series);   // a series id that does not exist is refused here, with the ones that do
   let plan = planCreation(text, { kind: image ? 'still' : kind, style, seconds, format, palette, voice, backdrops });
+  // a release of a song that exists: master + cut-downs (audio and 9:16 video) + lyric video + clearance in one job
+  if (song && (String(style || '').toLowerCase() === RELEASE_STYLE || /\brelease\b/i.test(text))) return queueRelease({ text, song, source, agentId });
   // a lyric / music video of a song that exists: the lyric-video maker (lyric-video.js), no studio or card needed
   if (song && (plan.blocked?.style === 'music video' || String(style || '').toLowerCase().replace(/[\s-]/g, '') === 'lyricvideo')) return queueLyricVideo({ text, song, format, source, agentId });
   if (S) plan = { ...plan, series: S.id };
@@ -1044,15 +1128,16 @@ export function createMakeTools() {
         seconds: { type: 'integer', description: 'optional video length in seconds (8-180)' },
         image: { type: 'string', description: 'optional: file name of a picture already in data/media to turn into pixel art instead of generating one' },
         series: { type: 'string', description: 'optional: a series bible id (series.list) — its look is painted into the backdrops and the finished film is colour-graded to it' },
-        song: { type: 'string', description: 'optional: a finished music job id (music.create) — with a lyric or music video request, makes a lyric video of that song (16:9 and 9:16)' },
+        song: { type: 'string', description: 'optional: a finished music job id (music.create) — with a lyric or music video request, makes a lyric video of that song (16:9 and 9:16); with style "release" (or a request that says release) the whole release in one job: master, the lossless original, 15/30 s cut-downs as audio and 9:16 videos, lyric video, signed clearance' },
         brand: { type: 'string', description: 'optional, commercial: the brand name' },
         logo: { type: 'string', description: 'optional, commercial (style "commercial"): file name of the brand logo or product picture in data/media — shown on the end card and wherever the brief says "logo"' },
         music: { type: 'string', description: 'optional, commercial: a finished music job id or a file in data/music to cut under the voice (default: a bed synthesised on this PC)' },
+        product: { type: 'string', description: 'optional, commercial: file name of a product picture in data/media (a PNG with transparency, or a pack shot on a plain background, removed on the CPU) — shown standing on the hero shot and the end card' },
       } },
       execute: async ({ args = {} } = {}, ctx = {}) => {
         try {
           // a film a person asked for (home screen, chat) is theirs: not counted against the agents' own daily cap
-          const r = await createFromRequest({ request: args.request, kind: args.kind, style: args.style, seconds: args.seconds, image: args.image, series: args.series, song: args.song, commercial: args.style === 'commercial' || args.logo || args.music ? { logo: args.logo, music: args.music, brand: args.brand } : null, source: requesterOf() === 'person' ? 'person' : 'agent', agentId: ctx?.agent?.id || ctx?.agentId || null });
+          const r = await createFromRequest({ request: args.request, kind: args.kind, style: args.style, seconds: args.seconds, image: args.image, series: args.series, song: args.song, commercial: args.style === 'commercial' || args.logo || args.music || args.product ? { logo: args.logo, music: args.music, brand: args.brand, product: args.product } : null, source: requesterOf() === 'person' ? 'person' : 'agent', agentId: ctx?.agent?.id || ctx?.agentId || null });
           // A look this tool does not draw, but another tool makes: return a correctable error, NOT an owned reply, so the
           // agent can call the right tool. Measured 2026-12-06: a pasted paper about "an interactive 3D open world" made the
           // agent call studio.create, whose owned refusal ("3D is not wired") ended the run — world.create builds exactly that.
@@ -1093,6 +1178,7 @@ export function installMakeRoutes(app) {
   installVideoStudioRoutes(app);   // OhGee's fraymus-video-studio on FRAYMUS-HOME, as shared tools (video-studio-bridge.js)
   installSeriesRoutes(app);        // series bibles: one show's look from references, pasted into every prompt (series.js)
   installLooksRoutes(app);         // looks: convert pictures and video, camera moves, style-recipe generation (looks/)
+  installPackageRoutes(app);       // review, approve and zip a commercial or song-release package (creation-package.js)
   app.get('/api/studio/create', route(async (req, res) => res.json(await creationStatus())));
   app.post('/api/studio/create/plan', route((req, res) => {
     const b = req.body || {};

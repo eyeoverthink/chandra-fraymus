@@ -20,7 +20,7 @@ import { actBrief, checkActNarration } from '../episode-plan.js';
 const LOGO_WORDS = /^(logo|brand|brand logo|product|product shot|packshot)$/i;
 export const SFX_NAMES =Object.freeze(['none', 'whoosh', 'pop', 'ding', 'thud', 'boom', 'zap', 'tick', 'sparkle', 'rumble', 'splash']);
 /** A prop that is on screen suggests its own sound when the planner names none. */
-const PROP_SFX = { cannon: 'boom', fire: 'rumble', bolt: 'zap', rocket: 'whoosh', comet: 'whoosh', plane: 'whoosh', coin: 'ding', lightbulb: 'ding', trophy: 'sparkle', star: 'sparkle', clock: 'tick', ship: 'splash', fish: 'splash', drop: 'splash', rock: 'thud', crate: 'thud', skull: 'thud', exclaim: 'pop', question: 'pop', factory: 'rumble', car: 'whoosh' };
+const PROP_SFX = { cannon: 'boom', fire: 'rumble', bolt: 'zap', rocket: 'whoosh', comet: 'whoosh', plane: 'whoosh', coin: 'ding', lightbulb: 'ding', trophy: 'sparkle', star: 'sparkle', clock: 'tick', ship: 'splash', fish: 'splash', drop: 'splash', rock: 'thud', crate: 'thud', skull: 'thud', exclaim: 'pop', question: 'pop', factory: 'rumble', car: 'whoosh', bike: 'whoosh', parcel: 'thud', bottle: 'pop', phone: 'ding', laptop: 'tick', shoe: 'whoosh', cup: 'pop' };
 
 /** Narration pace of one voice reading line by line with trimmed silence, and the pause between lines. */
 // lineWords is what the 14B writer actually writes (asked for 9-word lines it wrote 7), so the time is filled with more shots
@@ -216,7 +216,8 @@ export function normalizeFlat(raw, plan, { final = false } = {}) {
     const rawProps = it.show ?? it.props;
     const askedAll = (Array.isArray(rawProps) ? rawProps : typeof rawProps === 'string' ? rawProps.split(',') : []).map(p => String(p));
     // the brand's own logo or product picture (a commercial's brand kit) is a prop too, drawn from its file by render.js
-    const logo = !!plan.brand?.logo && (it.logo === true || askedAll.some(p => LOGO_WORDS.test(p.trim())));
+    const logo = !!plan.brand?.logo && (it.logo === true || askedAll.some(p => /^(logo|brand|brand logo)$/i.test(p.trim()) || (!plan.brand?.product && LOGO_WORDS.test(p.trim()))));
+    const product = !!plan.brand?.product && (it.product === true || askedAll.some(p => /^(product|product shot|packshot)$/i.test(p.trim())));
     const asked = askedAll.filter(p => !LOGO_WORDS.test(p.trim()));
     let props = [...new Set(asked.map(findProp).filter(Boolean))].slice(0, 3);
     const unknown = asked.filter(p => p.trim() && !findProp(p));
@@ -239,7 +240,7 @@ export function normalizeFlat(raw, plan, { final = false } = {}) {
     if (label && !labelIsSaid(label, say)) { fixes.push(`shot ${shots.length + 1}: label "${label}" is not something the line says; removed`); label = ''; }
     const camera = CAMERAS.includes(String(it.camera).toLowerCase()) ? String(it.camera).toLowerCase() : null;
     const sfx = SFX_NAMES.includes(String(it.sfx).toLowerCase()) ? String(it.sfx).toLowerCase() : null;
-    shots.push({ say, setting: st.setting, props, cast: unique.slice(0, 3), camera, label, sfx, ...(logo ? { logo: true } : {}) });
+    shots.push({ say, setting: st.setting, props, cast: unique.slice(0, 3), camera, label, sfx, ...(logo ? { logo: true } : {}), ...(product ? { product: true } : {}) });
   });
   // a plan that runs long is cut before its ending when no further attempt is coming
   if (final) { let cutN = 0; while (shots.length > 4 && flatSeconds(shots) > seconds * 1.15) { shots.splice(shots.length - 2, 1); cutN++; } if (cutN) fixes.push(`${cutN} shots cut before the ending to fit ${seconds} seconds`); }

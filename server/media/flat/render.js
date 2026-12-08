@@ -23,6 +23,7 @@ import { FLAT_PACE } from './plan.js';
 import { loudnessTarget, measureFileLoudness, judgeLoudness, deliverAudio } from '../loudness.js';
 import { rmSync } from 'node:fs';
 import { CONFORM_TOLERANCE } from '../conform.js';
+import { loadProduct, productBox } from './product.js';
 
 const execFileAsync = promisify(execFile);
 export const FPS = 30;
@@ -78,7 +79,9 @@ export function underGraph(under) {
   const parts = [`[0:a]aresample=48000,pan=stereo|c0=c0|c1=c0,asplit=${1 + ducked.length}[v]${ducked.map(i => `[k${i}]`).join('')}`];
   under.forEach((u, i) => {
     const g = Number.isFinite(u.gainDb) ? u.gainDb : 0;
-    parts.push(`[${i + 1}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${g.toFixed(2)}dB${u.duck ? `[b${i}];[b${i}][k${i}]sidechaincompress=threshold=0.02:ratio=8:attack=25:release=450:makeup=1` : ''}[s${i}]`);
+    // `duck: 'hard'` (a bed that is itself sung): a lower threshold and a steeper ratio, so the sung words sit well under the spoken ones
+    const sc = u.duck === 'hard' ? 'threshold=0.008:ratio=20:attack=15:release=600:makeup=1' : 'threshold=0.02:ratio=8:attack=25:release=450:makeup=1';
+    parts.push(`[${i + 1}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${g.toFixed(2)}dB${u.duck ? `[b${i}];[b${i}][k${i}]sidechaincompress=${sc}` : ''}[s${i}]`);
   });
   parts.push(`[v]${under.map((_, i) => `[s${i}]`).join('')}amix=inputs=${1 + under.length}:normalize=0:duration=first[mix]`);
   return parts.join(';');
@@ -117,14 +120,15 @@ function logoBox(format, w, h, t) {
  * @param brand     { logo: path to a PNG/JPEG, name } — drawn in every shot with `logo: true`
  * @returns {{ file, seconds, frames, renderSeconds, timeline, audio: {seconds, longestGap, longestSilence}, signatures, loudness }}
  */
-export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null, under = [], audio = null, brand = null }) {
+export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null, under = [], audio = null, brand = null, endHold = null }) {
   const [w, h] = FORMATS[format] || FORMATS['16:9'];
   const lines = lineWavs.map((p, k) => { const { samples, rate } = readWav(readFileSync(p)); if (rate !== RATE) throw new Error(`line ${k + 1} is ${rate} Hz; the soundtrack is built at ${RATE}`); return { samples: trimSilence(samples, rate) }; });
   if (lines.length !== shots.length) throw new Error(`${lines.length} recorded lines for ${shots.length} shots`);
   const sfx = shots.map((s, k) => (s.sfx && s.sfx !== 'none' ? { samples: synthSfx(s.sfx, k + 1) } : null));
   // an asked length is met here, in the soundtrack the cuts are placed from: gaps widened (or tightened), then the end held or cut
   const target = Number(targetSeconds) > 0 ? Number(targetSeconds) : null;
-  const track = conformSoundtrack(lines, sfx, target, { gap: FLAT_PACE.gap });
+  // `endHold`: how long the last shot holds after its line (a commercial's end card) before spare time widens the gaps
+  const track = conformSoundtrack(lines, sfx, target, { gap: FLAT_PACE.gap, ...(Number(endHold) > 0 ? { tail: Number(endHold) } : {}) });
   const audioPath = join(workDir, 'soundtrack.wav');
   writeFileSync(audioPath, writeWav(track.mix));
   const tl = buildTimeline(shots, track);
@@ -146,6 +150,8 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
     } else delivered = await deliverSoundtrack({ voiceWav: audioPath, under, workDir, target: lt });
   }
   const logo = brand?.logo && existsSync(brand.logo) ? await loadImage(readFileSync(brand.logo)) : null;
+  // the brand kit's product picture (background removed when plain), drawn standing on shots with `product: true`
+  const product = brand?.product && existsSync(brand.product) && shots.some(s => s.product) ? await loadProduct(brand.product) : null;
   const ff = spawn('ffmpeg', ['-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-r', String(fps), '-i', 'pipe:0', '-i', delivered.file,
     '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'copy', '-shortest', ...(target ? ['-t', String(target)] : []), outPath], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
   let ffErr = ''; ff.stderr.on('data', d => { ffErr = (ffErr + d).slice(-2000); });
@@ -177,6 +183,11 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
         const b = logoBox(format, w, h, t - span.from), r = Math.min(b.size / logo.width, b.size / logo.height);
         if (r > 0) ctx.drawImage(logo, b.cx - logo.width * r / 2, b.cy - logo.height * r / 2, logo.width * r, logo.height * r);
       }
+      if (product && shots[k].product) {
+        const L = LAYOUT[format] || LAYOUT['16:9'], b = productBox(format, w, h, t - span.from, { ground: L.ground, endCard: !!shots[k].logo });
+        const r = Math.min(b.size / product.width, b.size / product.height);
+        if (r > 0) ctx.drawImage(product.canvas, b.cx - product.width * r / 2, b.bottom - product.height * r, product.width * r, product.height * r);
+      }
       const data = ctx.getImageData(0, 0, w, h).data;
       const local = t - span.from, len = span.to - span.from, s = sigs[k];
       if (!s.first && local >= Math.min(0.2, len * 0.3)) s.first = signature(data, w, h);
@@ -194,10 +205,11 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
   const onDisk = Number(JSON.parse(stdout).format?.duration) || 0;
   let measured = null; try { measured = await measureFileLoudness(outPath); } catch (e) { console.error('[flat] loudness:', e.message); }
   // the held end is not a hole in the narration: silence is measured over the spoken part only
-  const spokenSeconds = track.conform ? track.conform.target - track.conform.hold : track.seconds;
+  // (the end of the last line: an end-card hold — `endHold` — is not a hole either)
+  const spokenSeconds = track.ends?.length ? Math.min(track.seconds, track.ends[track.ends.length - 1] + 0.05) : track.conform ? track.conform.target - track.conform.hold : track.seconds;
   return { file: outPath, seconds: +onDisk.toFixed(3), plannedSeconds: +tl.seconds.toFixed(3), targetSeconds: target, conform: track.conform, frames: total, fps, width: w, height: h, renderSeconds: +((Date.now() - t0) / 1000).toFixed(1), timeline: tl,
     loudness: { target: lt, firstPass: delivered.firstPass, limiter: delivered.limiter || null, measured, soundtrack: delivered.measured, channels: 2, method: delivered.method },
-    delivered,
+    delivered, product: product ? { method: product.method, shots: shots.map((s, i) => (s.product ? i + 1 : 0)).filter(Boolean) } : null,
     audio: { seconds: track.seconds, longestGap: +track.longestGap.toFixed(2), longestSilence: +longestSilence(track.mix.subarray(0, Math.round(spokenSeconds * RATE))).toFixed(2), path: audioPath }, signatures: sigs,
     morphs: morphs.map((m, k) => (m ? { shot: k + 1, from: shots[k].morphFrom, to: shots[k].morphTo } : null)).filter(Boolean) };
 }
