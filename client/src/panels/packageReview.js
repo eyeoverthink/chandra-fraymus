@@ -57,7 +57,10 @@ export function reviewModel(pkg, id = null) {
   const url = name => `${base}${encodeURIComponent(name)}`;
   const files = (pkg?.files || []).map(f => {
     const m = measuredOf(f.measured);
-    return { name: f.name, url: url(f.name), role: f.role || f.name, kind: f.kind || 'file', shape: f.shape || null, cutdown: !!f.cutdown, player: playerOf(f),
+    // a stem (stems.js) is a part of the master, not a delivery: its loudness is shown but not judged against −14 LUFS,
+    // and its true peak only has to stay at or under 0 dBTP (a float WAV; over 0 it clips when imported as fixed point)
+    if (f.stem) { const tp = Number.isFinite(f.measured?.truePeak) ? f.measured.truePeak : null; m.lufsOk = null; m.peakOk = tp === null ? null : tp <= 0 + 1e-9; }
+    return { name: f.name, url: url(f.name), role: f.role || f.name, kind: f.kind || 'file', shape: f.shape || null, cutdown: !!f.cutdown, stem: f.stem || null, player: playerOf(f),
       seconds: Number.isFinite(f.seconds) ? `${f.seconds.toFixed(3)} s` : null, ...m, ok: f.ok !== false && m.lufsOk !== false && m.peakOk !== false, bytes: f.bytes ?? null };
   });
   // groups: each picture shape (full spot first, then its cut-down), then sound, then anything else (captions are listed apart)
@@ -67,6 +70,9 @@ export function reviewModel(pkg, id = null) {
     const list = files.filter(f => f.shape === s && f.player !== 'link').sort((a, b) => Number(a.cutdown) - Number(b.cutdown));
     if (list.length) { groups.push({ key: s, label: SHAPE_LABEL[s] || s, files: list }); list.forEach(f => used.add(f.name)); }
   }
+  // stems (vocals, drums, bass, other, then the instrumental) in a group of their own, each downloadable
+  const stems = files.filter(f => !used.has(f.name) && f.stem);
+  if (stems.length) { groups.push({ key: 'stems', label: 'Stems (Demucs: vocals, drums, bass, other; the instrumental)', stems: true, files: stems }); stems.forEach(f => used.add(f.name)); }
   const audio = files.filter(f => !used.has(f.name) && f.player === 'audio');
   if (audio.length) { groups.push({ key: 'audio', label: 'Sound', files: audio }); audio.forEach(f => used.add(f.name)); }
   const captionFiles = files.filter(f => f.kind === 'captions');
@@ -88,7 +94,7 @@ export function reviewModel(pkg, id = null) {
     job, title: pkg?.title || job || 'Package', kind: pkg?.kind || 'package', kindLabel: pkg?.kind === 'release' ? 'Song release' : pkg?.kind === 'commercial' ? 'Commercial' : 'Package',
     ok: pkg?.ok !== false, problems: pkg?.problems || [], notes: (pkg?.notes || []).filter(n => !/^Product picture:/.test(n)),
     groups, captions, assets, endCard, approval: approvalState(pkg?.approval),
-    summary: { files: files.length, measured: measured.length, offTarget: measured.filter(f => f.lufsOk === false || f.peakOk === false).map(f => f.name) },
+    summary: { files: files.length, measured: measured.filter(f => !f.stem).length, stems: stems.length, offTarget: measured.filter(f => f.lufsOk === false || f.peakOk === false).map(f => f.name) },
     zipUrl: pkg?.zip || (job ? `/api/studio/create/${job}/package.zip` : null), approveUrl: job ? `/api/studio/create/${job}/approve` : null,
   };
 }

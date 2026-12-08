@@ -1,0 +1,174 @@
+/**
+ * Stems — a finished master split into vocals, drums, bass and other with Demucs (htdemucs, the package's default
+ * model), on the CPU, in an isolated Python environment outside the repository. Every stem is a 32-bit float WAV at
+ * the master's sample rate (float, so no stem clips even where it peaks above the mix), measured (integrated LUFS,
+ * true peak), and the four are checked to sum back to the master: the null residual must be at most −30 dB.
+ *
+ * Why (R6 audit 2026-12-08, client 6 Vanta gap 1): a label release had no stems at all (deliverables.js said "stems are
+ * not split"); a competitor (Suno "Get Stems") delivers them.
+ *
+ * How the null is kept: htdemucs's four outputs do not sum exactly to its input (about −28 dB of residual on a real
+ * sung song). The 'other' stem is therefore made as the mix minus vocals, drums and bass (Demucs's own
+ * `--other-method minus` idea), so the four sum back to the master to float precision; the separation's own residual
+ * (what 'other' absorbed) is measured and reported as `separation.rawResidualDb`. The instrumental (everything but the
+ * vocals) is written too: a commercial bed can sit under a voice without the 1–4 kHz cut a sung bed needs.
+ *
+ * Safety: Python is run with execFile and an argument array (never a shell string), in isolated mode (-I), with a
+ * minimal environment, the model cache pointed at the venv's own folder and Hugging Face offline unless a download is
+ * allowed (CHANDRA_DEMUCS_DOWNLOAD=1). The input and every output must be inside the package folder.
+ *
+ * Config: CHANDRA_DEMUCS_PY — the venv's python (default D:/Models/fraymus/demucs-venv/Scripts/python.exe on Windows,
+ * /opt/fraymus/demucs-venv/bin/python elsewhere); CHANDRA_DEMUCS_MODELS — the model cache (HF_HOME; default
+ * `<venv>/models`); CHANDRA_DEMUCS_DEVICE — 'cpu' (the default; a GPU run must hold the GPU lease first).
+ */
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, rmSync, writeFileSync, statSync } from 'node:fs';
+import { join, resolve, relative, isAbsolute, dirname, basename, sep } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { measureFileLoudness } from './loudness.js';
+
+export const STEM_NAMES = Object.freeze(['vocals', 'drums', 'bass', 'other']);
+export const DEMUCS_MODEL = 'htdemucs';
+/** The most a stem sum may differ from the master (energy of the difference over the master's, dB). */
+export const NULL_LIMIT_DB = -30;
+const DEMUCS_RATE = 44100;
+
+/** The venv's python, the model cache and the device, from the environment. Pure. */
+export function demucsConfig(env = process.env) {
+  const python = env.CHANDRA_DEMUCS_PY || (process.platform === 'win32' ? 'D:/Models/fraymus/demucs-venv/Scripts/python.exe' : '/opt/fraymus/demucs-venv/bin/python');
+  const venv = dirname(dirname(python));
+  return { python, models: env.CHANDRA_DEMUCS_MODELS || join(venv, 'models'), device: env.CHANDRA_DEMUCS_DEVICE === 'cuda' ? 'cuda' : 'cpu', download: env.CHANDRA_DEMUCS_DOWNLOAD === '1' };
+}
+
+/** The environment Python runs in: only what it needs, the model cache pinned, offline unless a download is allowed. */
+function pyEnv(cfg) {
+  const keep = ['SystemRoot', 'SYSTEMROOT', 'WINDIR', 'PATH', 'Path', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'USERPROFILE', 'HOME', 'LOCALAPPDATA', 'APPDATA', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE'];
+  const env = {};
+  for (const k of keep) if (process.env[k] != null) env[k] = process.env[k];
+  return { ...env, HF_HOME: cfg.models, TORCH_HOME: join(cfg.models, 'torch'), HF_HUB_DISABLE_TELEMETRY: '1', HF_HUB_DISABLE_SYMLINKS_WARNING: '1', PYTHONIOENCODING: 'utf-8',
+    ...(cfg.download ? {} : { HF_HUB_OFFLINE: '1' }), ...(cfg.device === 'cpu' ? { CUDA_VISIBLE_DEVICES: '' } : {}) };
+}
+
+const execFileP = (cmd, args, opts) => new Promise((res, rej) => {
+  execFile(cmd, args, { windowsHide: true, maxBuffer: 16 * 1024 * 1024, ...opts }, (err, stdout, stderr) => (err ? rej(Object.assign(err, { stderr: String(stderr || '') })) : res({ stdout: String(stdout), stderr: String(stderr) })));
+});
+
+let availability = null;
+/**
+ * Whether Demucs can run here: the python exists, `import demucs, torch` works and the htdemucs model is in the cache
+ * (or a download is allowed). { ok, reason, version }. Cached per python path.
+ */
+export async function demucsAvailable(cfg = demucsConfig()) {
+  if (availability?.python === cfg.python && availability.models === cfg.models) return availability.result;
+  let result;
+  if (!isAbsolute(cfg.python) || !existsSync(cfg.python)) result = { ok: false, reason: `Demucs is not installed: no python at ${cfg.python} (set CHANDRA_DEMUCS_PY)` };
+  else {
+    try {
+      const { stdout } = await execFileP(cfg.python, ['-I', '-c', 'import demucs, torch; print(demucs.__version__, torch.__version__)'], { timeout: 120_000, env: pyEnv(cfg) });
+      const model = existsSync(join(cfg.models, 'hub', 'models--adefossez--HTDemucs'));
+      result = model || cfg.download ? { ok: true, version: stdout.trim(), model: model ? 'cached' : 'will download' }
+        : { ok: false, reason: `the htdemucs model is not in ${cfg.models} (set CHANDRA_DEMUCS_MODELS, or CHANDRA_DEMUCS_DOWNLOAD=1 once)` };
+    } catch (e) { result = { ok: false, reason: `Demucs does not import with ${cfg.python}: ${String(e.stderr || e.message).trim().split('\n').pop()}` }; }
+  }
+  availability = { python: cfg.python, models: cfg.models, result };
+  return result;
+}
+
+/** Is `p` inside `dir` (resolved; `dir` itself does not count)? Pure. */
+export function insideDir(p, dir) {
+  const r = relative(resolve(dir), resolve(p));
+  return !!r && !r.startsWith('..') && !isAbsolute(r) && !r.split(sep).includes('..');
+}
+
+/** Decode any audio file to interleaved stereo float32 at `rate` (ffmpeg). */
+export function decodeStereo(file, rate) {
+  return new Promise((res, rej) => {
+    const p = spawn('ffmpeg', ['-v', 'error', '-i', file, '-ac', '2', '-ar', String(rate), '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = []; let err = '';
+    p.stdout.on('data', d => chunks.push(d)); p.stderr.on('data', d => { err = (err + d).slice(-1000); }); p.on('error', rej);
+    p.on('close', c => { if (c !== 0) return rej(new Error(`ffmpeg could not decode ${basename(file)}: ${err.trim()}`)); const b = Buffer.concat(chunks); res(new Float32Array(b.buffer, b.byteOffset, Math.floor(b.length / 4))); });
+  });
+}
+
+/** A 32-bit float WAV (format 3) from interleaved samples. Pure. */
+export function floatWav(samples, rate, channels = 2) {
+  const data = samples.length * 4, b = Buffer.alloc(44 + data);
+  b.write('RIFF', 0); b.writeUInt32LE(36 + data, 4); b.write('WAVE', 8); b.write('fmt ', 12); b.writeUInt32LE(16, 16); b.writeUInt16LE(3, 20); b.writeUInt16LE(channels, 22);
+  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * channels * 4, 28); b.writeUInt16LE(channels * 4, 32); b.writeUInt16LE(32, 34); b.write('data', 36); b.writeUInt32LE(data, 40);
+  Buffer.from(samples.buffer, samples.byteOffset, data).copy(b, 44);
+  return b;
+}
+
+/** Energy of (ref − Σ parts) over the energy of ref, in dB (−Infinity when exact). Pure. */
+export function nullResidualDb(ref, parts) {
+  let e = 0, r = 0;
+  for (let i = 0; i < ref.length; i++) { let s = 0; for (const p of parts) s += i < p.length ? p[i] : 0; const d = ref[i] - s; e += d * d; r += ref[i] * ref[i]; }
+  return r > 0 ? (e > 0 ? 10 * Math.log10(e / r) : -Infinity) : 0;
+}
+
+/** The sample rate of an audio file (ffprobe). */
+async function rateOf(file) {
+  const { stdout } = await execFileP('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=sample_rate', '-of', 'csv=p=0', file], { timeout: 30_000 });
+  return Number(stdout.trim()) || 48000;
+}
+
+/**
+ * Split `input` (a master inside `packageDir`) into four stems and the instrumental, written into `packageDir` as
+ * `<base>-stem-<name>.wav` and `<base>-instrumental.wav`.
+ * @returns {{ ok, problems, files: [{ name, stem, seconds, rate, measured }], null: { residualDb, limitDb, ok }, separation: { model, device, rawResidualDb, seconds }, instrumental }}
+ */
+export async function splitStems({ input, packageDir, base = 'release', cfg = demucsConfig(), timeoutMs = 30 * 60_000, onProgress = null }) {
+  if (!packageDir || !existsSync(packageDir)) throw new Error('the package folder is not on disk');
+  if (!input || !insideDir(input, packageDir) || !existsSync(input)) throw new Error('the stems input must be a file inside the package folder');
+  if (!/^[a-z0-9][a-z0-9-]{0,60}$/.test(base)) throw new Error(`base "${String(base).slice(0, 40)}" is not a plain file stem`);
+  const avail = await demucsAvailable(cfg);
+  if (!avail.ok) throw new Error(avail.reason);
+  const work = join(packageDir, `.stems-${randomUUID().slice(0, 8)}`); mkdirSync(work, { recursive: true });
+  const t0 = Date.now(), problems = [];
+  try {
+    // Demucs works at 44.1 kHz: it is given the master at that rate, as float (no requantising)
+    const mix44 = join(work, 'mix.wav');
+    await execFileP('ffmpeg', ['-v', 'error', '-y', '-i', input, '-ac', '2', '-ar', String(DEMUCS_RATE), '-c:a', 'pcm_f32le', mix44], { timeout: 300_000 });
+    onProgress?.('separating stems (Demucs htdemucs, CPU)');
+    const args = ['-I', '-m', 'demucs', '-n', DEMUCS_MODEL, '-d', cfg.device, '--float32', '--clip-mode', 'none', '-o', work, mix44];
+    if (!insideDir(work, packageDir) || !insideDir(mix44, packageDir)) throw new Error('a Demucs path left the package folder');
+    await execFileP(cfg.python, args, { timeout: timeoutMs, env: pyEnv(cfg), cwd: work });
+    const outDir = join(work, DEMUCS_MODEL, 'mix');
+    for (const n of STEM_NAMES) if (!existsSync(join(outDir, `${n}.wav`))) throw new Error(`Demucs wrote no ${n} stem`);
+    const sepSeconds = +((Date.now() - t0) / 1000).toFixed(1);
+    // back at the master's own rate, then 'other' = mix − vocals − drums − bass so the four sum to the master
+    const rate = await rateOf(input), master = await decodeStereo(input, rate);
+    const raw = {};
+    for (const n of STEM_NAMES) raw[n] = await decodeStereo(join(outDir, `${n}.wav`), rate);
+    const rawResidualDb = nullResidualDb(master, STEM_NAMES.map(n => raw[n]));
+    const len = master.length, other = new Float32Array(len), instrumental = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const v = raw.vocals[i] || 0, d = raw.drums[i] || 0, b = raw.bass[i] || 0;
+      other[i] = master[i] - v - d - b; instrumental[i] = master[i] - v;
+    }
+    const stems = { vocals: raw.vocals.subarray(0, len), drums: raw.drums.subarray(0, len), bass: raw.bass.subarray(0, len), other };
+    const files = [];
+    for (const n of STEM_NAMES) {
+      const name = `${base}-stem-${n}.wav`, p = join(packageDir, name);
+      writeFileSync(p, floatWav(stems[n], rate));
+      files.push({ name, stem: n, rate });
+    }
+    const instName = `${base}-instrumental.wav`; writeFileSync(join(packageDir, instName), floatWav(instrumental, rate));
+    files.push({ name: instName, stem: 'instrumental', rate });
+    // the null test from the files as written (decoded again), and every file measured
+    const back = []; for (const n of STEM_NAMES) back.push(await decodeStereo(join(packageDir, `${base}-stem-${n}.wav`), rate));
+    const residualDb = nullResidualDb(master, back), nullOk = residualDb <= NULL_LIMIT_DB;
+    if (!nullOk) problems.push(`stems: the four stems sum back to the master with ${residualDb.toFixed(1)} dB of residual (limit ${NULL_LIMIT_DB} dB)`);
+    for (const f of files) {
+      const p = join(packageDir, f.name), m = await measureFileLoudness(p);
+      f.seconds = +(len / 2 / rate).toFixed(3); f.bytes = statSync(p).size;
+      f.measured = { integrated: m?.integrated ?? null, truePeak: m?.truePeak ?? null, lra: m?.lra ?? null };
+      // a float stem never clips, but one over 0 dBTP clips when a DAW imports it as fixed point: say so
+      f.truePeakOk = !(Number(m?.truePeak) > 0);
+      if (!f.truePeakOk) problems.push(`stems: ${f.name} peaks at ${m.truePeak} dBTP, over 0 (clips if imported as fixed point)`);
+    }
+    return { ok: problems.length === 0, problems, files, null: { residualDb: Number.isFinite(residualDb) ? +residualDb.toFixed(2) : -Infinity, limitDb: NULL_LIMIT_DB, ok: nullOk },
+      separation: { model: DEMUCS_MODEL, device: cfg.device, version: avail.version || null, rawResidualDb: +rawResidualDb.toFixed(2), seconds: sepSeconds, otherMethod: 'minus (other = mix − vocals − drums − bass)' },
+      instrumental: instName, seconds: +((Date.now() - t0) / 1000).toFixed(1) };
+  } finally { rmSync(work, { recursive: true, force: true }); }
+}

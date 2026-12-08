@@ -78,6 +78,7 @@ export default function PackageReview({ jobId, onClose }) {
         {m.groups.map(g => (
           <div key={g.key} style={card}>
             <h4 style={{ margin: '0 0 8px', fontSize: 13.5, color: '#ddd' }}>{g.label}</h4>
+            {g.stems && <p style={{ fontSize: 12, color: '#999', margin: '-4px 0 8px' }}>32-bit float WAVs at the master's rate; together they sum back to the master. Loudness is shown, not judged against −14 LUFS. Each file has its own download link; the zip carries them all.</p>}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 12 }}>
               {g.files.map(f => (
                 <figure key={f.name} style={{ margin: 0 }}>
@@ -91,14 +92,14 @@ export default function PackageReview({ jobId, onClose }) {
                       <dt style={{ color: '#777' }}>Loudness</dt><dd style={{ margin: 0, color: ok(f.lufsOk) }}>{f.lufs || '—'}{f.lra ? ` (LRA ${f.lra})` : ''}</dd>
                       <dt style={{ color: '#777' }}>True peak</dt><dd style={{ margin: 0, color: ok(f.peakOk) }}>{f.truePeak || '—'}</dd>
                     </dl>
-                    <a href={f.url} download style={{ color: '#93c5fd', fontSize: 11.5 }}>{f.name}</a>
+                    <a href={f.url} download data-stem={f.stem || undefined} style={{ color: '#93c5fd', fontSize: 11.5 }}>{f.stem ? `Download ${f.stem}: ` : ''}{f.name}</a>
                   </figcaption>
                 </figure>
               ))}
             </div>
           </div>
         ))}
-        <div style={{ fontSize: 11.5, color: '#777', margin: '-4px 0 10px' }}>Target −14 LUFS ±1, true peak ≤ −1 dBTP. {m.summary.offTarget.length ? `Off target: ${m.summary.offTarget.join(', ')}.` : `All ${m.summary.measured} measured files are on target.`}</div>
+        <div style={{ fontSize: 11.5, color: '#777', margin: '-4px 0 10px' }}>Target −14 LUFS ±1, true peak ≤ −1 dBTP. {m.summary.offTarget.length ? `Off target: ${m.summary.offTarget.join(', ')}.` : `All ${m.summary.measured} measured files are on target.`}{m.summary.stems ? ` ${m.summary.stems} stem files (true peak ≤ 0 dBTP).` : ''}</div>
 
         {m.captions.length > 0 && (
           <div style={card}>
