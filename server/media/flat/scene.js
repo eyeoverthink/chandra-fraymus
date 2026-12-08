@@ -59,10 +59,11 @@ export function captionSvg(words, hot, { w, y, size }) {
  * One frame.
  * @param shot  { setting, props: string[], cast: [{who, feel, at, act}], camera, label, seed }
  * @param t     seconds since the shot began
- * @param opts  { format, dur, caption: { words, hot }, figures: 'flat' | 'stick', morph: { from: {loop, x, y, scale, colour}, to: {loop, colour}, bg } }
- *              (morph: built by render.js `morphFor` for a shot whose `morphFrom` / `morphTo` the art director set)
+ * @param opts  { format, dur, caption: { words, hot }, figures: 'flat' | 'stick', morph: { from: {loop, x, y, scale, colour}, to: {loop, colour}, bg }, fadeIn }
+ *              (morph: built by render.js `morphFor` for a shot whose `morphFrom` / `morphTo` the art director set;
+ *              fadeIn: false drops the dip from black at the cut — a short-form film's frame 1 is its hook card)
  */
-export function shotSvg(shot, t, { format = '16:9', dur = 4, caption = null, figures: figureKind = 'flat', morph = null } = {}) {
+export function shotSvg(shot, t, { format = '16:9', dur = 4, caption = null, figures: figureKind = 'flat', morph = null, fadeIn = true } = {}) {
   const L = layoutOf(shot, format), { w, h, u, g } = L;
   const S = SETTINGS[shot.setting] || SETTINGS.field, seed = shot.seed ?? hashOf(`${shot.setting}|${(shot.props || []).join(',')}`);
   const layers = S.draw({ w, h, g, t, seed });
@@ -92,7 +93,7 @@ export function shotSvg(shot, t, { format = '16:9', dur = 4, caption = null, fig
     if (k > 0.01) { const size = Math.round(Math.min(190, (w * 0.86) / Math.max(4, text.length) / 0.68) * (format === '16:9' ? 0.9 : 1)); label = `<g transform="translate(${f(w / 2)},${f(L.labelY)}) scale(${k.toFixed(3)})">${strokeText(esc(text), `x="0" y="${f(size * 0.35)}" font-family="${FONT}" font-size="${size}" font-weight="900" text-anchor="middle"`, '#0b0b1a', f(size * 0.2))}</g>`; }
   }
   const [gc, gx, gy, gr] = S.glow, R = Math.max(w, h) * gr;
-  const fade = !morph && t < 0.12 ? 1 - t / 0.12 : 0;   // a four-frame dip from black softens each cut that is not a morph
+  const fade = fadeIn && !morph && t < 0.12 ? 1 - t / 0.12 : 0;   // a four-frame dip from black softens each cut that is not a morph
   const capSize = Math.round((format === '9:16' ? 86 : format === '1:1' ? 74 : 78) * (Math.min(w, h) / 1080));
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`
     + `<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${S.sky[0]}"/><stop offset="1" stop-color="${S.sky[1]}"/></linearGradient>`

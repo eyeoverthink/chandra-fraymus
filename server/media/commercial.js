@@ -29,8 +29,11 @@ import { synthHit, writeWavStereo, SR } from './sound-pass.js';
 import { makeCutdown } from './cutdown.js';
 import { measureEbur128, measureFileLoudness, judgeLoudness, loudnessTarget } from './loudness.js';
 import { probeMedia, CONFORM_TOLERANCE } from './conform.js';
+import { shortformChecks } from './flat/shortform.js';
 
 export const SHAPES = Object.freeze(['16:9', '9:16', '1:1']);
+/** Styles a package can be drawn in besides the plain commercial (the default, `style` unset). */
+export const STYLES = Object.freeze(['shortform']);
 /** The bed sits this far (integrated, LU) under the voice before ducking. */
 export const BED_UNDER_VOICE_LU = 10;
 
@@ -305,9 +308,15 @@ async function cutShape({ film, cutAudio, plan, target, out, fps }) {
 /**
  * Make the whole package. `shots`: a checked commercial script (commercialScript); `lineWavs`: one 16-bit WAV per
  * shot at 24 kHz mono (the voice). `music`: an on-disk song to cut under it, or null for the synthesised bed.
+ * `style`: unset (the default) draws the plain commercial exactly as before. `'shortform'` draws the short-form kit
+ * (flat/shortform.js): a hook card on frame 1 (`shortform.hook`, default the first line), karaoke captions word by word,
+ * a new beat every 3–5 s, a loop ending, all text inside the safe-zone bands (`shortform.bands`, default top 240,
+ * bottom 420, right 170, left 65 px on 1080×1920) — and each shape's `checks` gain those five checks, measured; text
+ * in a band fails 'text clears the safe zone' (a hard check: the package is not ok), it never throws.
  * @returns {{ ok, problems, files, shapes: {[shape]: {...}}, cutdown: {...}, captions, music, seconds }}
  */
-export async function makeCommercial({ title = 'commercial', shots, lineWavs, seconds = 30, shapes = SHAPES, outDir, base = null, music = null, song = null, bpm = null, seed = 5, brand = null, cutSeconds = 15, fps = FPS, loudness = 'web', onProgress = null, isCancelled = () => false, endCardFrames = null }) {
+export async function makeCommercial({ title = 'commercial', shots, lineWavs, seconds = 30, shapes = SHAPES, outDir, base = null, music = null, song = null, bpm = null, seed = 5, brand = null, cutSeconds = 15, fps = FPS, loudness = 'web', onProgress = null, isCancelled = () => false, endCardFrames = null, style = null, shortform = null }) {
+  if (style != null && !STYLES.includes(style)) throw new Error(`unknown style "${String(style).slice(0, 40)}" (known: ${STYLES.join(', ')})`);
   if (!shots?.length || shots.length !== lineWavs?.length) throw new Error(`${lineWavs?.length || 0} recorded lines for ${shots?.length || 0} shots`);
   const name = base || (String(title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'commercial');
   mkdirSync(outDir, { recursive: true });
@@ -338,12 +347,15 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
       const tag = shape.replace(':', 'x'), file = join(outDir, `${name}-${tag}.mp4`), dir = join(work, tag); mkdirSync(dir, { recursive: true });
       const r0 = Date.now();
       const render = await renderFlatFilm({ shots, lineWavs, format: shape, outPath: file, workDir: dir, fps, targetSeconds: seconds, endHold: END_CARD_HOLD, loudness: target, under: delivered ? [] : under, audio: delivered, brand, endCardCache,
-        onProgress: p => step(`drawing ${shape}`, 0.05 + 0.6 * (i + p) / shapes.length), isCancelled });
+        onProgress: p => step(`drawing ${shape}`, 0.05 + 0.6 * (i + p) / shapes.length), isCancelled, ...(style === 'shortform' ? { shortform: { ...(shortform || {}) } } : {}) });
       if (!delivered) { delivered = render.delivered; timeline = render.timeline; out.product = render.product; }
       const verdict = await checkFilm({ shots, format: shape, render });
+      // the short-form kit's own checks (hook card, karaoke, beats, loop, safe zone), measured by the renderer
+      if (render.shortform) { verdict.checks.push(...shortformChecks(render.shortform)); verdict.passed = verdict.checks.every(c => c.ok || !c.hard); }
       const bad = verdict.checks.filter(c => c.hard && !c.ok).map(c => `${shape}: ${c.name}: ${c.detail}`);
       problems.push(...bad);
       out.shapes[shape] = { file: basename(file), seconds: render.seconds, frames: render.frames, renderSeconds: +((Date.now() - r0) / 1000).toFixed(1), measured: render.loudness.measured, passed: verdict.passed, checks: verdict.checks };
+      if (render.shortform) out.shapes[shape].shortform = { hook: render.shortform.hook, beats: render.shortform.beats, gaps: render.shortform.gaps, loop: render.shortform.loop, bands: render.shortform.bands, boxes: render.shortform.boxes };
       // the end card: its layout boxes and its settled frame, drawn element by element, must not overlap (a hard check)
       const ec = await endCardCheck({ shots, format: shape, timeline: render.timeline, brand, cache: endCardCache, frameOut: endCardFrames ? join(endCardFrames, `${name}-${tag}-endcard.png`) : null });
       if (ec) {
@@ -407,6 +419,7 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
     return { ok: problems.length === 0, problems, cutdownOk: cutProblems.length === 0, cutdownProblems: cutProblems, title, name, seconds, shapes: out.shapes, cutdown: out.cutdown, captions: out.captions, product: out.product || null, endCard: endCardReport,
       music: { kind: bed.kind, source: bed.source, bpm: bed.bpm, tempoFrom: bed.tempoFrom, bar: +bed.bar.toFixed(4), bedGainDb: bedGain, ducked: bed.duck === 'hard' ? 'hard (20:1)' : true, underVoiceLU: BED_UNDER_VOICE_LU + bed.extraUnderLU, vocals: !!bed.vocals, treatment: bed.treatment },
       soundtrack: { measured: delivered.measured, limiter: delivered.limiter, method: delivered.method, channels: 2, endCardHitAt: +endCard.toFixed(3) },
-      brand: brand ? { name: brand.name || null, logo: brand.logo ? basename(brand.logo) : null, product: brand.product ? basename(brand.product) : null } : null, wallSeconds: +((Date.now() - t0) / 1000).toFixed(1) };
+      brand: brand ? { name: brand.name || null, logo: brand.logo ? basename(brand.logo) : null, product: brand.product ? basename(brand.product) : null } : null, wallSeconds: +((Date.now() - t0) / 1000).toFixed(1),
+      ...(style ? { style } : {}) };
   } finally { rmSync(work, { recursive: true, force: true }); }
 }

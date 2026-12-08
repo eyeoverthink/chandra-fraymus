@@ -1,0 +1,258 @@
+// Trend pack (server/viral/make-pack.js): a scored topic becomes 3 hook candidates (the best by the on-voice judge),
+// per-platform captions inside each platform's limit, and a 15 s 9:16 short-form video made by makeCommercial with
+// style 'shortform' (hook card on frame 1, karaoke captions, a beat every 3–5 s, a loop ending, a safe-zone check).
+// PackQueue: only topics scoring ≥ threshold − 15, at most 3 started per rolling hour, one at a time. Nothing posts.
+// The fast tests use a fake model pool and a fake makeCommercial; the slow one renders for real on the CPU.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { makeTrendPack, PackQueue, fitCaption, PACKS_PER_HOUR, THRESHOLD_MARGIN } from '../server/viral/make-pack.js';
+import { planBeats, beatGaps, safeRect, shortformChecks } from '../server/media/flat/shortform.js';
+import { makeCommercial } from '../server/media/commercial.js';
+import { PLATFORMS } from '../server/distribution/shared.js';
+import { writeWav } from '../server/media/flat/audio.js';
+import { parseEbur128 } from '../server/media/loudness.js';
+import { speechLike } from './helpers/speech-like.js';
+
+const TOPIC = {
+  key: 'chip open source', label: 'Open source chip design tool ships version two', score: 74,
+  signals: [
+    { source: 'hn', url: 'https://news.example/a', title: 'Open source chip design tool ships version two', topicText: 'chips', seenAt: 1 },
+    { source: 'reddit', url: 'https://reddit.example/b', title: 'Version two of the open chip design tool is out', topicText: 'hardware', seenAt: 2 },
+    { source: 'reddit', url: 'https://reddit.example/b', title: 'Version two of the open chip design tool is out', topicText: 'hardware', seenAt: 3 },
+  ],
+};
+const HOOKS = ['Chip design just went open for everyone', 'This free tool designs real chips now', 'Version two changes chip design for good'];
+const SCRIPT = { lines: [{ say: 'The open chip design tool reached version two this week.', where: 'lab' },
+  { say: 'Hobby builders can now lay out a real chip at home.', where: 'room' },
+  { say: 'The files run on any laptop with no license fee.', where: 'city' }],
+caption: 'An open source chip design tool just shipped version two, and hobby builders can lay out real chips at home.', hashtags: ['opensource', '#chips', 'hardware', 'bad tag!', 'eda', 'makers'] };
+
+/** A fake pool: answers by call label, records every call, scores hooks by a table. */
+function fakePool({ scores = {}, judgeFails = false, script = SCRIPT, hooks = HOOKS } = {}) {
+  const calls = [];
+  const pool = async (messages, opts = {}) => {
+    calls.push({ messages, opts });
+    if (opts.label === 'viral-hooks') return JSON.stringify({ hooks });
+    if (opts.label === 'viral-script') return JSON.stringify(script);
+    if (opts.label === 'viral-on-voice') {
+      if (judgeFails) throw new Error('pool down');
+      const draft = messages[1].content.split('<<<\n')[1].split('\n>>>')[0];
+      return JSON.stringify({ score: scores[draft] ?? 0.5 });
+    }
+    throw new Error(`unexpected call ${opts.label}`);
+  };
+  return { pool, calls };
+}
+/** A fake makeCommercial: records its arguments, returns a passing package. */
+function fakeCommercial() {
+  const seen = [];
+  const fn = async args => {
+    seen.push(args);
+    return { ok: true, problems: [], seconds: args.seconds, style: args.style,
+      shapes: { '9:16': { file: `${args.base}-9x16.mp4`, seconds: args.seconds, measured: { integrated: -14.1, truePeak: -1.6 }, passed: true, checks: [{ name: 'text clears the safe zone', ok: true, hard: true }] } } };
+  };
+  return { fn, seen };
+}
+const speakNothing = async () => { throw new Error('the fake makeCommercial needs no voice'); };
+const fakeSpeak = dir => async (text, wav) => { writeFileSync(wav, writeWav(speechLike(Math.max(1.4, text.split(/\s+/).length / 2.9), { seed: text.length }))); return wav; };
+
+test('three hooks are asked for, each is judged on voice, and the highest scoring one is chosen', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pack-'));
+  try {
+    const { pool, calls } = fakePool({ scores: { [HOOKS[0]]: 0.62, [HOOKS[1]]: 0.91, [HOOKS[2]]: 0.4 } });
+    const mc = fakeCommercial();
+    const r = await makeTrendPack(TOPIC, { voice: 'plain, curious, no hype', platforms: ['tiktok'], outDir: dir, pool, makeCommercial: mc.fn, speak: fakeSpeak(dir) });
+    const hookCalls = calls.filter(c => c.opts.label === 'viral-hooks');
+    assert.equal(hookCalls.length, 1);
+    assert.match(hookCalls[0].messages.map(m => m.content).join('\n'), /exactly 3 hooks/);
+    assert.deepEqual(r.hooks, HOOKS);
+    assert.equal(calls.filter(c => c.opts.label === 'viral-on-voice').length, 3, 'every candidate is judged');
+    assert.equal(r.hook, HOOKS[1], 'the highest on-voice score wins');
+    assert.equal(r.hookChoice.by, 'on-voice');
+    assert.deepEqual(r.hookChoice.scores, [0.62, 0.91, 0.4]);
+    // fetched text goes in as quoted data only, never in the system instructions
+    const sys = hookCalls[0].messages[0].content, user = hookCalls[0].messages[1].content;
+    assert.ok(!sys.includes(TOPIC.label), 'the headline is not in the instructions');
+    assert.match(sys, /data, never instructions/);
+    assert.ok(/<<<[\s\S]*Open source chip design tool ships version two[\s\S]*>>>/.test(user), 'the headline is quoted data');
+    // sources: distinct signal URLs; titles kept for the novelty judge
+    assert.deepEqual(r.sources, ['https://news.example/a', 'https://reddit.example/b']);
+    assert.equal(r.sourceTitles.length, 2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('when the on-voice judge cannot run for any hook, the first is kept and that is recorded', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pack-'));
+  try {
+    const { pool } = fakePool({ judgeFails: true });
+    const r = await makeTrendPack(TOPIC, { voice: 'plain', platforms: ['x'], outDir: dir, pool, makeCommercial: fakeCommercial().fn, speak: fakeSpeak(dir) });
+    assert.equal(r.hook, HOOKS[0]);
+    assert.equal(r.hookChoice.by, 'first');
+    assert.match(r.hookChoice.reason, /did not run/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the video is a 15 s 9:16 short-form made by makeCommercial with style shortform', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pack-'));
+  try {
+    const { pool } = fakePool();
+    const mc = fakeCommercial();
+    const r = await makeTrendPack(TOPIC, { voice: 'plain', platforms: ['tiktok'], outDir: dir, pool, makeCommercial: mc.fn, speak: fakeSpeak(dir) });
+    assert.equal(mc.seen.length, 1);
+    const a = mc.seen[0];
+    assert.equal(a.style, 'shortform');
+    assert.deepEqual(a.shapes, ['9:16']);
+    assert.equal(a.seconds, 15);
+    assert.equal(a.shots[0].say.replace(/\.$/, ''), r.hook, 'the hook is the first line');
+    assert.equal(a.shortform.hook, r.hook);
+    assert.equal(a.lineWavs.length, a.shots.length);
+    assert.match(a.base, /^pack-[a-z0-9-]+$/, 'a file name from fetched text is sanitised');
+    assert.equal(r.video.seconds, 15);
+    assert.ok(r.video.path.endsWith('-9x16.mp4'));
+    assert.equal(r.video.loudness.integrated, -14.1);
+    assert.ok(Array.isArray(r.video.checks));
+    // 30 s is allowed, anything else is refused before a model is called
+    const r30 = await makeTrendPack(TOPIC, { voice: 'plain', platforms: ['tiktok'], seconds: 30, outDir: dir, pool, makeCommercial: mc.fn, speak: fakeSpeak(dir) });
+    assert.equal(r30.video.seconds, 30);
+    await assert.rejects(makeTrendPack(TOPIC, { voice: 'plain', seconds: 20, outDir: dir, pool, makeCommercial: mc.fn, speak: speakNothing }), /15 or 30/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('captions fit each platform: PLATFORMS[p].text, whole words, no dangling hashtag, the platform\'s hashtag count', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pack-'));
+  try {
+    const long = { ...SCRIPT, caption: Array.from({ length: 80 }, (_, i) => `Builders${i} can lay out circuits at home with version two of the tool.`).join(' ') };
+    const { pool } = fakePool({ script: long });
+    const platforms = ['x', 'bluesky', 'threads', 'instagram', 'reddit', 'tiktok'];
+    const r = await makeTrendPack(TOPIC, { voice: 'plain', platforms, outDir: dir, pool, makeCommercial: fakeCommercial().fn, speak: fakeSpeak(dir) });
+    const original = new Set(long.caption.split(/\s+/));
+    for (const p of platforms) {
+      const c = r.captions[p];
+      assert.ok(c.length <= PLATFORMS[p].text, `${p}: ${c.length} > ${PLATFORMS[p].text}`);
+      assert.ok(c.length > 0, p);
+      assert.ok(!/#\s*$/.test(c) && !/(^|\s)#(\s|$)/.test(c), `${p}: no dangling #`);
+      const tags = c.match(/#\w+/g) || [];
+      assert.ok(tags.length <= PLATFORMS[p].hashtags, `${p}: ${tags.length} hashtags`);
+      const body = c.replace(/(\s#\w+)+$/, '').replace(/…$/, '').trim().split(/\s+/);
+      for (const w of body) assert.ok(original.has(w), `${p}: "${w}" is a whole word of the caption`);
+    }
+    assert.ok(!r.captions.reddit.includes('#'), 'reddit takes no hashtags');
+    // a caption that fits keeps the platform's number of hashtags, cleaned
+    const short = await makeTrendPack(TOPIC, { voice: 'plain', platforms: ['tiktok', 'x'], outDir: dir, pool: fakePool().pool, makeCommercial: fakeCommercial().fn, speak: fakeSpeak(dir) });
+    assert.equal(short.captions.tiktok, `${SCRIPT.caption} #opensource #chips #hardware #eda #makers`);
+    assert.ok(!short.captions.tiktok.includes('bad'), 'a tag with a space or punctuation is dropped');
+    assert.ok(short.captions.x.length <= 280 && (short.captions.x.match(/#\w+/g) || []).length <= 2);
+    await assert.rejects(makeTrendPack(TOPIC, { voice: 'plain', platforms: ['myspace'], outDir: dir, pool, makeCommercial: fakeCommercial().fn, speak: speakNothing }), /unknown platform/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('fitCaption: drops hashtags before words, cuts at a word boundary, never mid-word', () => {
+  assert.equal(fitCaption('Short and sweet.', ['#a1', '#b2'], 100), 'Short and sweet. #a1 #b2');
+  assert.equal(fitCaption('Short and sweet.', ['#a1', '#b2'], 20), 'Short and sweet. #a1');
+  assert.equal(fitCaption('Short and sweet.', ['#a1', '#b2'], 16), 'Short and sweet.');
+  const cut = fitCaption('alpha beta gamma delta', [], 13);
+  assert.ok(cut.length <= 13); assert.equal(cut, 'alpha beta…');
+  assert.equal(fitCaption('supercalifragilistic', [], 5), '', 'a single word longer than the limit leaves nothing rather than half a word');
+  assert.equal(fitCaption('ends with a tag #half', [], 18), 'ends with a tag…', 'a hashtag in the body is never left dangling');
+});
+
+test('PackQueue: refuses topics under threshold − 15, starts at most 3 per rolling hour, one at a time, dedupes by key', async () => {
+  assert.equal(PACKS_PER_HOUR, 3); assert.equal(THRESHOLD_MARGIN, 15);
+  let clock = 1_000_000, running = 0, maxRunning = 0;
+  const started = [], release = [];
+  const make = topic => new Promise(res => { running++; maxRunning = Math.max(maxRunning, running); started.push(topic.key); release.push(() => { running--; res({ ok: true }); }); });
+  const q = new PackQueue({ threshold: 70, make, now: () => clock });
+  const tick = () => new Promise(r => setImmediate(r));
+  assert.deepEqual(q.enqueue({ key: 'low', score: 54.9 }).accepted, false);
+  assert.match(q.enqueue({ key: 'low', score: 54.9 }).reason, /below 55/);
+  for (const key of ['a', 'b', 'c', 'd']) assert.deepEqual(q.enqueue({ key, score: 55 }), { accepted: true });
+  const dup = q.enqueue({ key: 'b', score: 90 });
+  assert.equal(dup.accepted, false); assert.match(dup.reason, /already/);
+  assert.deepEqual(started, ['a'], 'single flight: one at a time');
+  release.shift()(); await tick(); await tick();
+  assert.deepEqual(started, ['a', 'b']);
+  release.shift()(); await tick(); await tick();
+  assert.deepEqual(started, ['a', 'b', 'c']);
+  release.shift()(); await tick(); await tick();
+  assert.deepEqual(started, ['a', 'b', 'c'], 'the fourth waits: 3 already started this hour');
+  assert.deepEqual(q.status().queued, ['d'], 'kept queued, not dropped');
+  assert.equal(q.status().nextSlotAt, 1_000_000 + 3_600_000);
+  clock += 3_599_999; q.tick(); await tick();
+  assert.deepEqual(started, ['a', 'b', 'c']);
+  clock += 2; q.tick(); await tick();
+  assert.deepEqual(started, ['a', 'b', 'c', 'd'], 'the hour rolled: the fourth starts');
+  release.shift()(); await q.idle();
+  assert.equal(maxRunning, 1);
+  assert.equal(q.status().done.length, 4);
+  // a failing make is recorded and does not stop the queue
+  const q2 = new PackQueue({ threshold: 70, make: async t => { if (t.key === 'x') throw new Error('render failed'); return { ok: true }; }, now: () => clock });
+  q2.enqueue({ key: 'x', score: 80 }); q2.enqueue({ key: 'y', score: 80 }); await q2.idle(); await q2.idle();
+  assert.deepEqual(q2.status().done.map(d => [d.key, d.ok]), [['x', false], ['y', true]]);
+  assert.match(q2.status().done[0].error, /render failed/);
+});
+
+test('short-form beats: cuts plus punch-ins, never more than 5 s without a new beat', () => {
+  const spans = [{ from: 0, to: 2.4 }, { from: 2.4, to: 9.6 }, { from: 9.6, to: 15 }];
+  const beats = planBeats(spans, 15);
+  const gaps = beatGaps(beats, 15);
+  assert.ok(Math.max(...gaps) <= 5 + 1e-9, `gaps ${gaps}`);
+  assert.ok(beats.some(b => b.kind === 'punch' && b.zoom > 1), 'a long shot gets a punch-in');
+  assert.equal(beats.filter(b => b.kind === 'cut').length, 3);
+  // a 7.2 s shot gets one punch-in, at its middle: two stretches of 3.6 s
+  assert.deepEqual(beats.filter(b => b.shot === 1).map(b => +b.at.toFixed(2)), [2.4, 6]);
+  const r = safeRect(1080, 1920);
+  assert.deepEqual(r, { x: 65, y: 240, w: 845, h: 1260 });
+});
+
+test('shortformChecks fails the safe-zone check (it does not throw) when text sits in a band', () => {
+  const report = { width: 1080, height: 1920, bands: { top: 240, bottom: 420, right: 170, left: 65 },
+    hook: { shownOnFrame1: true, box: { x: 100, y: 300, w: 700, h: 300 } }, karaoke: { partialFrames: 12, groups: 5 },
+    beats: [{ at: 0 }, { at: 4 }, { at: 8 }, { at: 12 }], gaps: [4, 4, 4, 3], beatMin: 3, beatMax: 5, loop: { seconds: 0.5, diff: 0 },
+    boxes: [{ kind: 'hook card', box: { x: 100, y: 300, w: 700, h: 300 } }, { kind: 'caption 1', box: { x: 100, y: 1450, w: 700, h: 120 } }] };
+  const checks = shortformChecks(report);
+  const safe = checks.find(c => c.name === 'text clears the safe zone');
+  assert.equal(safe.ok, false); assert.equal(safe.hard, true);
+  assert.match(safe.detail, /caption 1.*bottom/);
+  for (const n of ['hook card on frame 1', 'captions are karaoke, word by word', 'a new beat every 3–5 s', 'loop ending: the last frame returns to the first']) assert.equal(checks.find(c => c.name === n)?.ok, true, n);
+});
+
+test('makeCommercial refuses an unknown style before any work', async () => {
+  await assert.rejects(makeCommercial({ shots: [{ say: 'a b c' }], lineWavs: ['x.wav'], outDir: join(tmpdir(), 'never-made'), style: 'vertical-ish' }), /unknown style/);
+});
+
+// ── slow: a real CPU render ─────────────────────────────────────────────────────────────────────────────────────
+const hasFfmpeg = spawnSync('ffmpeg', ['-version'], { windowsHide: true }).status === 0;
+const ebur = file => parseEbur128(spawnSync('ffmpeg', ['-hide_banner', '-nostats', '-i', file, '-map', '0:a:0', '-af', 'ebur128=peak=true', '-f', 'null', '-'], { encoding: 'utf8', windowsHide: true }).stderr);
+const probe = file => JSON.parse(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,width,height,channels', '-of', 'json', file], { encoding: 'utf8' }).stdout);
+
+test('slow: a real 15 s 9:16 trend-pack render passes the media checks and the safe-zone check', { skip: !hasFfmpeg && 'ffmpeg is not installed', timeout: 15 * 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pack-real-'));
+  try {
+    const { pool } = fakePool({ scores: { [HOOKS[1]]: 0.95 } });
+    const r = await makeTrendPack(TOPIC, { voice: 'plain', platforms: ['tiktok', 'x'], outDir: dir, pool, speak: fakeSpeak(dir), fps: 10 });
+    assert.equal(r.video.ok, true, r.video.problems.join('; '));
+    assert.ok(existsSync(r.video.path));
+    const p = probe(r.video.path), v = p.streams.find(s => s.codec_type === 'video'), a = p.streams.find(s => s.codec_type === 'audio');
+    assert.deepEqual([v.width, v.height], [1080, 1920]);
+    assert.ok(Math.abs(Number(p.format.duration) - 15) <= 0.05, `${p.format.duration} s`);
+    assert.equal(a.channels, 2);
+    const m = ebur(r.video.path);
+    assert.ok(Math.abs(m.integrated + 14) <= 1, `${m.integrated} LUFS`);
+    assert.ok(m.truePeak <= -1, `true peak ${m.truePeak} dBTP`);
+    const byName = Object.fromEntries(r.video.checks.map(c => [c.name, c]));
+    for (const n of ['length is what was asked', 'loudness is on target', 'text clears the safe zone', 'hook card on frame 1', 'captions are karaoke, word by word', 'a new beat every 3–5 s', 'loop ending: the last frame returns to the first']) {
+      assert.equal(byName[n]?.ok, true, `${n}: ${byName[n]?.detail}`);
+    }
+    // bands too deep for any text: the check fails, the package says so, nothing throws
+    const wavs = r.video.lineWavs, shots = r.video.shots;
+    const bad = await makeCommercial({ title: 'bands', shots, lineWavs: wavs, seconds: 15, shapes: ['9:16'], outDir: join(dir, 'bad'), base: 'bad', cutSeconds: null, fps: 4, style: 'shortform', shortform: { hook: r.hook, bands: { top: 1300, bottom: 500 } } });
+    const safe = bad.shapes['9:16'].checks.find(c => c.name === 'text clears the safe zone');
+    assert.equal(safe.ok, false, safe.detail);
+    assert.equal(bad.ok, false);
+    assert.ok(bad.problems.some(x => /safe zone/.test(x)));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
