@@ -14,7 +14,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import { saveSignals, signalsSince, markSource, sourceStatus, getViralSettings, pruneSignals, quotaUsed, addQuotaUsed, utcDay } from './store.js';
+import { saveSignals, signalsSince, markSource, sourceStatus, getViralSettings, pruneSignals, quotaUsed, addQuotaUsed, utcDay, saveTopicCycle, getTopics, pruneTopics, TOPIC_KEEP_MS } from './store.js';
 import { mintKeyframe } from '../skins/keyframes.js';
 import { clusterSignals, scoreTopic, DEFAULT_WEIGHTS, WINDOW_MS, BASELINE_MS } from './score.js';
 import { judgeCorroborated, judgeBlockedCategories, judgeNovelty, judgeOnVoice, MIN_SOURCES, MIN_NOVELTY, MIN_ON_VOICE } from './judges.js';
@@ -31,6 +31,8 @@ import * as reddit from './sources/reddit.js';
 import * as rss from './sources/rss.js';
 import * as googleTrends from './sources/google-trends.js';
 import * as youtube from './sources/youtube.js';
+
+const UPLOAD_LOOKBACK_MS = 24 * 3_600_000; // uploads this long before a topic was first seen still count toward it
 
 export const RADAR_INTERVAL_MS = 300_000, YOUTUBE_EVERY_MS = 1_800_000, YOUTUBE_TOP = 10;
 // YouTube Data API: search.list costs 100 units; the default project quota is 10,000 a day (reset at midnight Pacific;
@@ -90,7 +92,7 @@ export function createRadar(deps = {}) {
   };
 
   // ── polling ────────────────────────────────────────────────────────────────────────────────────────────────────
-  async function poll(src, triggers, t, report) {
+  async function poll(src, triggers, t, report, extra = {}) {
     const name = src.SOURCE_NAME;
     const st = sourceStatus(name);
     if (st && Number(st.backoff_until) > t) { report.push({ source: name, skipped: 'backoff', until: st.backoff_until }); return { skipped: 'backoff' }; }
@@ -98,7 +100,7 @@ export function createRadar(deps = {}) {
     if (lastRun.has(name) && t - lastRun.get(name) < min) { report.push({ source: name, skipped: 'rate' }); return { skipped: 'rate' }; }
     lastRun.set(name, t);
     try {
-      const got = await src.fetchSignals({ triggers, since: t - 2 * WINDOW_MS, keys });
+      const got = await src.fetchSignals({ triggers, since: t - 2 * WINDOW_MS, keys, ...extra });
       const list = (Array.isArray(got) ? got : []).map(s => ({ ...s, source: name, seenAt: t }));
       saveSignals(list);
       markSource(name, { ok: true, now: t });
@@ -124,9 +126,11 @@ export function createRadar(deps = {}) {
     const t = now(), settings = settingsNow(), report = [], bySource = {};
     if (closed) return lastCycle || { at: t, ok: true, idle: 'stopped' };
     pruneSignals(t - PRUNE_AFTER_MS);
+    pruneTopics(t - TOPIC_KEEP_MS);
     if (!settings.triggers.length) { lastCycle = { at: t, ok: true, idle: 'no triggers set' }; return { ...lastCycle, topics: 0, sources: {} }; }
     for (const src of openSources) bySource[src.SOURCE_NAME] = await poll(src, settings.triggers, t, report);
     let scored = scoreAll(settings, t);
+    const uploads = [], checkedTopics = [];
     if (ytSources.length && scored.length && t - lastYoutube >= youtubeEveryMs) {
       lastYoutube = t;
       let ran = false;
@@ -136,14 +140,40 @@ export function createRadar(deps = {}) {
         const left = youtubeBudget(t).remaining;
         const n = Math.min(YOUTUBE_TOP, scored.length, Math.floor(left / YOUTUBE_SEARCH_UNITS));
         if (n <= 0) { report.push({ source: name, skipped: 'daily quota' }); bySource[name] = { skipped: 'daily quota' }; continue; }
-        const top = scored.slice(0, n).map(x => ({ kind: 'keyword', value: x.label }));
-        const r = await poll(src, top, t, report);
+        // One search per topic, as before. A topic whose last search was saturated (maxResults items, so the earliest
+        // seen is only an upper bound) is asked about uploads before that earliest instead: same cost, narrower window.
+        const picked = scored.slice(0, n), rows = getTopics(picked.map(x => x.key));
+        const byLabel = new Map();
+        const top = picked.map(x => {
+          const row = rows.get(x.key);
+          const after = (row?.first_seen_at ?? (Number.isFinite(x.firstSeen) ? x.firstSeen : t)) - UPLOAD_LOOKBACK_MS;
+          const walkback = !!(row?.saturated && row.first_upload_at != null);
+          const label = String(x.label).trim();
+          if (!byLabel.has(label)) byLabel.set(label, { topic: x, row, walkback });
+          return { kind: 'keyword', value: x.label, after, ...(walkback ? { before: row.first_upload_at } : {}) };
+        });
+        const max = Number(src.MAX_RESULTS) || youtube.MAX_RESULTS;
+        const onQuery = ({ q, count, published }) => {
+          const m = byLabel.get(String(q).trim());
+          if (!m) return;
+          const earliest = published.length ? Math.min(...published) : null;
+          const full = count >= max;
+          // a full forward page only leaves the earliest uncertain if it was not already known exactly
+          const saturated = m.walkback ? full : full && (m.row?.first_upload_at == null || !!m.row?.saturated);
+          uploads.push({ key: m.topic.key, mode: m.walkback ? 'walkback' : 'forward', count, earliest, saturated });
+          checkedTopics.push(m.topic);
+        };
+        const r = await poll(src, top, t, report, { onQuery });
         bySource[name] = r;
         // a call that was made spends its units even when it failed
         if (!r.skipped) { addQuotaUsed(name, utcDay(t), n * YOUTUBE_SEARCH_UNITS); ran = true; }
       }
       if (ran) scored = scoreAll(settings, t);
     }
+    // per-topic history, one transaction: the top topics (and any just checked on YouTube), their first flag, uploads
+    const keep = scored.slice(0, MAX_TOPICS), have = new Set(keep.map(x => x.key));
+    for (const x of checkedTopics) if (!have.has(x.key)) { keep.push(x); have.add(x.key); }
+    saveTopicCycle(keep, { now: t, threshold: settings.threshold, uploads });
     topics = scored; sourceView = report;
     const q = getQueue(settings);
     const enqueued = [];

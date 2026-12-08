@@ -37,6 +37,20 @@ CREATE TABLE IF NOT EXISTS radar_quota (
   units INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (source, day)
 );
+CREATE TABLE IF NOT EXISTS radar_topics (
+  topic_key TEXT PRIMARY KEY,
+  label TEXT,
+  first_seen_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  max_score REAL,
+  first_flag_at INTEGER,
+  peak_uploads INTEGER,
+  first_upload_at INTEGER,
+  uploads_checked_at INTEGER,
+  saturated INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_radar_topics_first_seen ON radar_topics(first_seen_at);
+CREATE INDEX IF NOT EXISTS idx_radar_topics_last_seen ON radar_topics(last_seen_at);
 CREATE TABLE IF NOT EXISTS viral_settings (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   json TEXT NOT NULL,
@@ -144,4 +158,47 @@ export function addQuotaUsed(source, day, units) {
   db.prepare(`INSERT INTO radar_quota (source, day, units) VALUES (?, ?, ?)
     ON CONFLICT(source, day) DO UPDATE SET units = units + excluded.units`).run(source, day, units);
   db.prepare('DELETE FROM radar_quota WHERE source = ? AND day < ?').run(source, day - 7);
+}
+
+// ── per-topic history (radar_topics) ─────────────────────────────────────────────────────────────────────────────
+// One row per topic key, kept 7 days after it was last seen. first_seen_at never changes; max_score only rises;
+// first_flag_at is the first cycle the score reached the threshold (whether or not the pack queue took the topic).
+// Upload facts come from the radar's own 30-min YouTube turn (recordUploads).
+export const TOPIC_KEEP_MS = 7 * 86_400_000;
+
+/** Upsert scored topics and apply upload records, all in one transaction. */
+export function saveTopicCycle(topics, { now, threshold, uploads = [] } = {}) {
+  ensureViralTables();
+  const up = db.prepare(`INSERT INTO radar_topics (topic_key, label, first_seen_at, last_seen_at, max_score, first_flag_at, saturated)
+    VALUES (@key, @label, @firstSeen, @now, @score, @flag, 0)
+    ON CONFLICT(topic_key) DO UPDATE SET last_seen_at = MAX(last_seen_at, excluded.last_seen_at),
+      max_score = MAX(COALESCE(max_score, excluded.max_score), excluded.max_score),
+      first_flag_at = COALESCE(first_flag_at, excluded.first_flag_at)`);
+  const rec = db.prepare(`UPDATE radar_topics SET
+      peak_uploads = CASE WHEN @mode = 'walkback' THEN COALESCE(peak_uploads, 0) + @count ELSE MAX(COALESCE(peak_uploads, 0), @count) END,
+      first_upload_at = CASE WHEN @earliest IS NULL THEN first_upload_at WHEN first_upload_at IS NULL OR @earliest < first_upload_at THEN @earliest ELSE first_upload_at END,
+      uploads_checked_at = @now, saturated = @saturated
+    WHERE topic_key = ?`);
+  db.transaction(() => {
+    for (const t of topics) {
+      if (!t?.key) continue;
+      const score = Number(t.score);
+      up.run({ key: String(t.key), label: String(t.label ?? '').slice(0, 500), firstSeen: Number.isFinite(t.firstSeen) ? Math.min(t.firstSeen, now) : now, now,
+        score: Number.isFinite(score) ? score : null, flag: Number.isFinite(score) && score >= threshold ? now : null });
+    }
+    for (const u of uploads) rec.run({ mode: u.mode, count: u.count, earliest: Number.isFinite(u.earliest) ? u.earliest : null, now, saturated: u.saturated ? 1 : 0 }, String(u.key));
+  })();
+}
+
+export function getTopics(keys) {
+  ensureViralTables();
+  const one = db.prepare('SELECT * FROM radar_topics WHERE topic_key = ?');
+  return new Map(keys.map(k => [k, one.get(String(k))]).filter(([, r]) => r));
+}
+
+/** Bounded: at most `limit` topics last seen before `before`, oldest first, through idx_radar_topics_last_seen. */
+export function pruneTopics(before, limit = PRUNE_LIMIT) {
+  ensureViralTables();
+  return db.prepare('DELETE FROM radar_topics WHERE rowid IN (SELECT rowid FROM radar_topics WHERE last_seen_at < ? ORDER BY last_seen_at LIMIT ?)')
+    .run(before, Math.max(1, Math.min(PRUNE_LIMIT, Number(limit) || PRUNE_LIMIT))).changes;
 }

@@ -381,3 +381,105 @@ test('stop() resolves only after the cycle and the render in flight finish; noth
   await radar.scan();
   assert.equal(a.calls, 1, 'no polling after stop');
 });
+
+// ── cross-task fix: per-topic history (radar_topics) ─────────────────────────────────────────────────────────────
+const topicRow = label => db.prepare('SELECT * FROM radar_topics WHERE label = ?').get(label);
+
+test('radar_topics: a threshold crossing the queue throttled still has first_flag_at, and no draft', async () => {
+  const now = clock();
+  const t1 = 'Throttled pair kite story about glass lines', t2 = 'Second throttled harbour regatta for paper sails';
+  const make = fakeMake();
+  const radar = createRadar({ sources: [src('hn-t', [t1, t2]), src('bsky-t', [t1, t2])], getSettings: settings(), makePack: make, pool, now, maxPerHour: 1 });
+  await radar.scan(); await radar.idle();
+  assert.equal(make.calls.length, 1, 'the hourly cap let one through');
+  const rows = [topicRow(t1), topicRow(t2)];
+  assert.ok(rows.every(r => r && r.first_flag_at === now()), 'both crossed the threshold this cycle');
+  const drafted = [t1, t2].filter(t => autoRows(t).length);
+  assert.equal(drafted.length, 1, 'only one became a draft');
+});
+
+test('radar_topics: upserts keep first_seen_at and first_flag_at; last_seen_at and max_score move', async () => {
+  let t = clock()();
+  const t0 = t, now = () => t;
+  const title = 'Stable history kite lantern parade';
+  const radar = createRadar({ sources: [src('hn-u', [title]), src('bsky-u', [title])], getSettings: settings({ threshold: 100 }), makePack: fakeMake(), pool, now });
+  await radar.scan();
+  const a = topicRow(title);
+  assert.equal(a.first_seen_at, t0);
+  assert.equal(a.first_flag_at, null, 'not over 100');
+  t += 5 * 60_000; await radar.scan();
+  const b = topicRow(title);
+  assert.equal(b.first_seen_at, t0);
+  assert.equal(b.last_seen_at, t);
+  assert.ok(b.max_score >= a.max_score);
+  // a lower threshold flags it once; later cycles keep that first flag time
+  const r2 = createRadar({ sources: [src('hn-u', [title]), src('bsky-u', [title])], getSettings: settings({ threshold: 1 }), makePack: fakeMake(), pool, now: () => t });
+  const flagAt = t; await r2.scan();
+  t += 5 * 60_000; await r2.scan();
+  const c = topicRow(title);
+  assert.equal(c.first_seen_at, t0);
+  assert.equal(c.first_flag_at, flagAt);
+  await radar.idle(); await r2.idle();
+});
+
+test('radar_topics: the 30-min YouTube turn records uploads; a saturated page is walked back with publishedBefore', async () => {
+  let t = Date.UTC(2032, 0, 1, 1, 0, 0);
+  const now = () => t;
+  const title = 'Walkback rotor kite festival upload rush';
+  const pages = [10, 3];
+  const yt = { SOURCE_NAME: 'youtube', MAX_RESULTS: 10, RATE: { minIntervalMs: 0 }, asked: [],
+    async fetchSignals({ triggers, onQuery }) {
+      for (const tr of triggers) {
+        yt.asked.push({ after: tr.after, before: tr.before });
+        const n = pages.shift() ?? 0;
+        const end = tr.before ?? t;
+        const published = Array.from({ length: n }, (_, i) => end - (i + 1) * 60_000); // newest first
+        onQuery({ q: tr.value, count: n, published });
+      }
+      return [];
+    } };
+  let poll = 0;
+  const fresh = { SOURCE_NAME: 'hn-w', RATE: { minIntervalMs: 0 }, async fetchSignals() { poll++; return [{ source: 'hn-w', topicText: 'k', title, url: `https://w.example/${poll}`, metrics: {} }]; } };
+  const radar = createRadar({ sources: [fresh, yt], getSettings: settings({ threshold: 100 }), makePack: fakeMake(), pool, now, keys: { youtube: 'k' } });
+  const t0 = t;
+  await radar.scan();
+  let r = topicRow(title);
+  assert.equal(r.peak_uploads, 10);
+  assert.equal(r.saturated, 1);
+  assert.equal(r.first_upload_at, t0 - 10 * 60_000);
+  assert.equal(r.uploads_checked_at, t0);
+  assert.equal(yt.asked[0].after, t0 - 24 * 3_600_000);
+  assert.equal(yt.asked[0].before, undefined);
+  t += 31 * 60_000; await radar.scan();
+  assert.equal(yt.asked[1].before, t0 - 10 * 60_000, 'the narrower window asks only about uploads before the earliest seen');
+  r = topicRow(title);
+  assert.equal(r.peak_uploads, 13);
+  assert.equal(r.saturated, 0, 'resolved: fewer than a full page before it');
+  assert.equal(r.first_upload_at, t0 - 13 * 60_000);
+  await radar.idle();
+});
+
+test('radar_topics prune is bounded, oldest first, through idx_radar_topics_last_seen', () => {
+  const old = 1_000_000;
+  store.saveTopicCycle([1, 2, 3].map(i => ({ key: `prune-old-${i}`, label: `old ${i}`, score: 1, firstSeen: old + i })), { now: old, threshold: 50 });
+  store.saveTopicCycle([{ key: 'prune-new', label: 'new', score: 1 }], { now: old + 10 * 86_400_000, threshold: 50 });
+  assert.equal(store.pruneTopics(old + 1, 2), 2);
+  assert.equal(store.pruneTopics(old + 1, 2), 1);
+  assert.equal(store.pruneTopics(old + 1, 2), 0);
+  assert.ok(db.prepare("SELECT 1 FROM radar_topics WHERE topic_key = 'prune-new'").get());
+  const plan = db.prepare('EXPLAIN QUERY PLAN SELECT rowid FROM radar_topics WHERE last_seen_at < ? ORDER BY last_seen_at LIMIT ?').all(1, 5000).map(r => r.detail).join(' | ');
+  assert.match(plan, /idx_radar_topics_last_seen/);
+});
+
+test('with CHANDRA_VIRAL unset, starting up and installing the routes runs no SQL at all', () => {
+  const seen = [];
+  const exec = db.exec, prepare = db.prepare;
+  db.exec = function (sql) { seen.push(String(sql)); return exec.call(this, sql); };
+  db.prepare = function (sql) { seen.push(String(sql)); return prepare.call(this, sql); };
+  try {
+    const timers = { setInterval() { throw new Error('no timer may start'); }, clearInterval() {} };
+    assert.equal(startViralEngine({ env: {}, timers }).started, false);
+    installViralRoutes(express());
+  } finally { db.exec = exec; db.prepare = prepare; }
+  assert.deepEqual(seen, []);
+});

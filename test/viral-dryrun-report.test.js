@@ -17,21 +17,23 @@ const H = 3_600_000, MIN = 60_000;
 const NOW = Date.UTC(2026, 11, 7, 12, 0, 0);
 let n = 0;
 
-function makeDb(name, { drafts = [], signals = [], quotaUsed = 0, threshold = 80 } = {}) {
+function makeDb(name, { drafts = [], topics = [], quotaUsed = 0, threshold = 80 } = {}) {
   const path = join(RUN, `${name}-${++n}.db`);
   const d = new Database(path);
   d.pragma('journal_mode = WAL');
   d.exec(`
-CREATE TABLE radar_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, topic_key TEXT NOT NULL, title TEXT, url TEXT, metrics TEXT, seen_at INTEGER NOT NULL);
-CREATE INDEX idx_radar_signals_seen ON radar_signals(seen_at DESC);
+CREATE TABLE radar_topics (topic_key TEXT PRIMARY KEY, label TEXT, first_seen_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, max_score REAL, first_flag_at INTEGER, peak_uploads INTEGER, first_upload_at INTEGER, uploads_checked_at INTEGER, saturated INTEGER DEFAULT 0);
+CREATE INDEX idx_radar_topics_first_seen ON radar_topics(first_seen_at);
+CREATE INDEX idx_radar_topics_last_seen ON radar_topics(last_seen_at);
 CREATE TABLE radar_quota (source TEXT NOT NULL, day INTEGER NOT NULL, units INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (source, day));
 CREATE TABLE viral_settings (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE distribution_runs (id TEXT PRIMARY KEY, creation_run_id TEXT, platform TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', optimized_content TEXT, publish_result TEXT, engagement TEXT, created_at INTEGER NOT NULL, published_at INTEGER, last_checked_at INTEGER, mode TEXT, trend TEXT, score REAL, receipt_id TEXT);
 CREATE INDEX idx_distrun_created ON distribution_runs(created_at DESC);`);
   d.prepare('INSERT INTO viral_settings (id, json, updated_at) VALUES (1, ?, ?)').run(JSON.stringify({ threshold }), NOW);
   if (quotaUsed) d.prepare('INSERT INTO radar_quota (source, day, units) VALUES (?, ?, ?)').run('youtube', Math.floor(NOW / 86_400_000), quotaUsed);
-  const insS = d.prepare('INSERT INTO radar_signals (source, topic_key, title, url, metrics, seen_at) VALUES (?, ?, ?, ?, ?, ?)');
-  for (const s of signals) insS.run(s.source, '', s.title, s.url, '{}', s.at);
+  const insT = d.prepare(`INSERT INTO radar_topics (topic_key, label, first_seen_at, last_seen_at, max_score, first_flag_at, peak_uploads, first_upload_at, uploads_checked_at, saturated)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  for (const t of topics) insT.run(t.key || t.label.toLowerCase(), t.label, t.seen, t.last ?? t.seen, t.score ?? 50, t.flag ?? null, t.uploads ?? null, t.firstUpload ?? null, t.checked ?? null, t.saturated ? 1 : 0);
   const insD = d.prepare(`INSERT INTO distribution_runs (id, platform, status, optimized_content, created_at, mode, trend, score, receipt_id) VALUES (?, ?, 'draft', ?, ?, 'auto', ?, ?, ?)`);
   drafts.forEach((x, i) => insD.run(`d${n}_${i}`, x.platform || 'youtube', JSON.stringify(x.content || { verdicts: [], blocked: false, category: null }), x.at, x.trend, x.score, x.receipt ?? `r${n}_${i}`));
   d.pragma('wal_checkpoint(TRUNCATE)');
@@ -59,38 +61,80 @@ test('median: odd, even, empty', () => {
   assert.equal(median([]), null);
 });
 
-test('leads 30, 50, 90 give median 50; a never-peaked high-score topic is a false alarm', async () => {
+// A topic row as the radar writes it. Times in minutes relative to a base.
+const T = (label, o) => ({ label, ...o });
+
+test('leads 30, 50, 90 give median 50 (radar_topics); a flagged topic never at 5 uploads 48 h on is a false alarm', async () => {
   const flagA = NOW - 60 * H, flagB = NOW - 58 * H, flagC = NOW - 56 * H, flagD = NOW - 55 * H;
-  const dbPath = makeDb('leads', { drafts: [
-    { trend: 'Zephyr rocket recycling', at: flagA, score: 85 },
-    { trend: 'Quokka marathon record', at: flagB, score: 82 },
-    { trend: 'Lumen battery breakthrough', at: flagC, score: 91 },
-    { trend: 'Narwhal tuba festival', at: flagD, score: 90 },
+  const dbPath = makeDb('leads', { topics: [
+    T('Zephyr rocket recycling', { seen: flagA - 10 * MIN, flag: flagA, uploads: 6, firstUpload: flagA + 30 * MIN, checked: NOW - H }),
+    T('Quokka marathon record', { seen: flagB - 5 * MIN, flag: flagB, uploads: 5, firstUpload: flagB + 50 * MIN, checked: NOW - H }),
+    T('Lumen battery breakthrough', { seen: flagC, flag: flagC, uploads: 9, firstUpload: flagC + 90 * MIN, checked: NOW - H }),
+    T('Narwhal tuba festival', { seen: flagD, flag: flagD, uploads: 2, firstUpload: flagD + 20 * MIN, checked: NOW - H }),
   ] });
-  const yt = fakeYoutube({
-    'Zephyr rocket recycling': uploads(flagA, [30, 40, 50, 60, 70, 80]),
-    'Quokka marathon record': uploads(flagB, [50, 55, 60, 70, 90]),
-    'Lumen battery breakthrough': uploads(flagC, [90, 100, 110, 120, 130]),
-    'Narwhal tuba festival': uploads(flagD, [20, 600]),
-  });
-  const r = await buildReport({ dbPath, hours: 72, now: NOW, youtube: true, fetch: yt, key: 'k' });
+  const r = await buildReport({ dbPath, hours: 72, now: NOW });
   assert.equal(r.threshold, 80);
+  assert.equal(r.topicsDetected, 4);
   assert.equal(r.flagged, 4);
   assert.equal(r.peaked, 3);
   assert.equal(r.flaggedBefore, 3);
+  assert.equal(r.recall, 1);
   assert.deepEqual([...r.leadsMinutes].sort((a, b) => a - b), [30, 50, 90]);
   assert.equal(r.medianLeadMinutes, 50);
   assert.equal(r.falseAlarms, 1);
   assert.equal(r.falseAlarmTopics[0].label, 'Narwhal tuba festival');
-  assert.equal(yt.calls, 4);
   assert.match(formatReport(r), /median lead/i);
+});
+
+test('a threshold crossing that never became a draft still counts as flagged', async () => {
+  const dbPath = makeDb('nodraft', { topics: [T('Throttled glider topic', { seen: NOW - 20 * H, flag: NOW - 19 * H })], drafts: [] });
+  const r = await buildReport({ dbPath, now: NOW });
+  assert.equal(r.flagged, 1);
+  assert.equal(r.drafts, 0);
+});
+
+test('peaked counts every detected topic: one that peaked but was never flagged lowers recall', async () => {
+  const s = NOW - 60 * H;
+  const dbPath = makeDb('recall', { topics: [
+    T('Flagged early story', { seen: s, flag: s + 10 * MIN, uploads: 7, firstUpload: s + 70 * MIN, checked: NOW - H }),
+    T('Missed story', { seen: s, flag: null, uploads: 12, firstUpload: s + 40 * MIN, checked: NOW - H }),
+    T('Quiet story', { seen: s, flag: null, uploads: 1, firstUpload: s + 40 * MIN, checked: NOW - H }),
+  ] });
+  const r = await buildReport({ dbPath, now: NOW });
+  assert.equal(r.peaked, 2);
+  assert.equal(r.flaggedBefore, 1);
+  assert.equal(r.recall, 0.5);
+  assert.match(formatReport(r), /recall:\s+50%/);
+});
+
+test('a saturated 50-upload topic is left out of the median and reported separately as bounds', async () => {
+  const s = NOW - 60 * H;
+  const dbPath = makeDb('sat', { topics: [
+    T('Exact story', { seen: s, flag: s, uploads: 6, firstUpload: s + 40 * MIN, checked: NOW - H }),
+    T('Saturated story', { seen: s, flag: s, uploads: 50, firstUpload: s + 300 * MIN, checked: NOW - H, saturated: true }),
+  ] });
+  const r = await buildReport({ dbPath, now: NOW });
+  assert.equal(r.peaked, 2);
+  assert.deepEqual(r.leadsMinutes, [40]);
+  assert.equal(r.medianLeadMinutes, 40);
+  assert.equal(r.flaggedBefore, 1, 'a saturated topic is never counted as flagged before');
+  assert.equal(r.recall, 0.5);
+  assert.deepEqual(r.saturated.map(x => [x.label, x.uploadsAtLeast, x.leadAtMostMinutes]), [['Saturated story', 50, 300]]);
+  assert.match(formatReport(r), /saturated \(bounds only\)/);
+  // the --youtube top-up detects saturation too (a full page of 50)
+  const s2 = NOW - 60 * H;
+  const dbPath2 = makeDb('sat2', { topics: [T('Topped up story', { seen: s2, flag: s2 })] });
+  const yt = fakeYoutube({ 'Topped up story': uploads(s2, Array.from({ length: 50 }, (_, i) => 60 + i)) });
+  const r2 = await buildReport({ dbPath: dbPath2, now: NOW, youtube: true, fetch: yt, key: 'k' });
+  assert.equal(yt.calls, 1);
+  assert.equal(r2.saturated.length, 1);
+  assert.equal(r2.medianLeadMinutes, null);
 });
 
 test('non-positive leads are reported separately and are not "flagged before"', async () => {
   const flag = NOW - 60 * H;
-  const dbPath = makeDb('neg', { drafts: [{ trend: 'Plover satellite arrays', at: flag, score: 88 }] });
-  const yt = fakeYoutube({ 'Plover satellite arrays': uploads(flag, [-45, -30, -10, 0, 20]) });
-  const r = await buildReport({ dbPath, now: NOW, youtube: true, fetch: yt, key: 'k' });
+  const dbPath = makeDb('neg', { topics: [T('Plover satellite arrays', { seen: flag - H, flag, uploads: 5, firstUpload: flag - 45 * MIN, checked: NOW - H })] });
+  const r = await buildReport({ dbPath, now: NOW });
   assert.equal(r.peaked, 1);
   assert.equal(r.flaggedBefore, 0);
   assert.deepEqual(r.leadsMinutes, []);
@@ -98,51 +142,77 @@ test('non-positive leads are reported separately and are not "flagged before"', 
   assert.equal(r.medianLeadMinutes, null);
 });
 
-test('without --youtube nothing is fetched and peak data is null with a note', async () => {
-  const dbPath = makeDb('nofetch', { drafts: [{ trend: 'Plover satellite arrays', at: NOW - 60 * H, score: 88 }] });
+test('false alarms need a check 48 h after the flag: younger is pending, never checked is unchecked', async () => {
+  const dbPath = makeDb('fa', { topics: [
+    T('Young flag', { seen: NOW - 10 * H, flag: NOW - 10 * H, uploads: 1, checked: NOW - H }),
+    T('Old but stale check', { seen: NOW - 60 * H, flag: NOW - 60 * H, uploads: 1, checked: NOW - 59 * H }),
+    T('Some checked topic', { seen: NOW - 60 * H, uploads: 0, checked: NOW - H }),
+    T('Never checked', { seen: NOW - 60 * H, flag: NOW - 60 * H }),
+  ] });
+  const r = await buildReport({ dbPath, now: NOW });
+  assert.equal(r.falseAlarms, 0);
+  assert.equal(r.pending, 1);
+  assert.equal(r.unchecked, 2);
+});
+
+test('without any upload checks, peak data is null with a note; nothing is fetched without --youtube', async () => {
+  const dbPath = makeDb('nofetch', { topics: [T('Plover satellite arrays', { seen: NOW - 60 * H, flag: NOW - 60 * H, score: 88 })] });
   const yt = fakeYoutube({});
   const r = await buildReport({ dbPath, now: NOW, fetch: yt, key: 'k' });
   assert.equal(yt.calls, 0);
   assert.equal(r.peaked, null);
-  assert.equal(r.flaggedBefore, null);
-  assert.equal(r.medianLeadMinutes, null);
+  assert.equal(r.recall, null);
   assert.equal(r.falseAlarms, null);
   assert.equal(r.flagged, 1);
-  assert.ok(r.notes.some(x => /unavailable/i.test(x) && /--youtube/.test(x)));
+  assert.ok(r.notes.some(x => /No upload data/i.test(x) && /--youtube/.test(x)));
 });
 
-test('the 1,000-unit cap: 12 candidate topics make at most 10 searches', async () => {
+test('the coverage line and the first-upload note print on every run', async () => {
+  const dbPath = makeDb('cov', { topics: [T('Coverage story', { seen: NOW - 12 * H })] });
+  const r = await buildReport({ dbPath, hours: 72, now: NOW });
+  assert.equal(r.coverage.hours, 12);
+  const text = formatReport(r);
+  assert.match(text, /topics recorded from 2026-12-07 00:00Z to now \(12 h of the 72 h window\)/);
+  assert.match(text, /not a verified top-creator upload/);
+  const empty = formatReport(await buildReport({ dbPath: makeDb('cov0'), now: NOW }));
+  assert.match(empty, /no topics recorded/);
+  assert.match(empty, /not a verified top-creator upload/);
+});
+
+test('the 1,000-unit cap: 12 unchecked topics make at most 10 top-up searches; the key never leaks', async () => {
   const words = ['aurora', 'basalt', 'cobalt', 'dune', 'ember', 'fjord', 'garnet', 'harbor', 'ivory', 'jasper', 'kelp', 'lagoon'];
-  const drafts = words.map((w, i) => ({ trend: `${w} cinder`, at: NOW - 60 * H + i * MIN, score: 95 - i }));
-  const dbPath = makeDb('cap', { drafts });
+  const topics = words.map((w, i) => T(`${w} cinder`, { seen: NOW - 60 * H + i * MIN, flag: NOW - 60 * H + i * MIN, score: 95 - i }));
+  const dbPath = makeDb('cap', { topics });
   const yt = fakeYoutube({});
   const r = await buildReport({ dbPath, now: NOW, youtube: true, fetch: yt, key: 'k' });
   assert.equal(MAX_UNITS, 1000);
   assert.equal(SEARCH_UNITS, 100);
-  assert.ok(yt.calls <= 10, `calls ${yt.calls}`);
   assert.equal(yt.calls, 10);
   assert.equal(r.youtube.searches, 10);
   assert.equal(r.youtube.units, 1000);
   assert.equal(r.unchecked, 2);
-  // topics never searched are not counted as false alarms
   assert.equal(r.falseAlarms, 10);
+  // an error message carrying the key (twice) is masked everywhere
+  const leaky = async () => { throw new Error('bad key SECRETKEY in SECRETKEY'); };
+  const r2 = await buildReport({ dbPath, now: NOW, youtube: true, fetch: leaky, key: 'SECRETKEY' });
+  assert.ok(!JSON.stringify(r2).includes('SECRETKEY'));
 });
 
 test('the report cannot starve the live radar: a low remaining daily budget limits the searches', async () => {
-  const drafts = ['aurora', 'basalt', 'cobalt', 'dune'].map((w, i) => ({ trend: `${w} cinder`, at: NOW - 60 * H + i * MIN, score: 90 }));
-  const dbPath = makeDb('quota', { drafts, quotaUsed: 8_750 }); // 250 left = 2 searches
+  const topics = ['aurora', 'basalt', 'cobalt', 'dune'].map((w, i) => T(`${w} cinder`, { seen: NOW - 60 * H + i * MIN, flag: NOW - 60 * H }));
+  const dbPath = makeDb('quota', { topics, quotaUsed: 8_750 }); // 250 left = 2 searches
   const yt = fakeYoutube({});
   const r = await buildReport({ dbPath, now: NOW, youtube: true, fetch: yt, key: 'k' });
   assert.equal(yt.calls, 2);
   assert.equal(r.youtube.budgetRemainingBefore, 250);
-  const none = await buildReport({ dbPath: makeDb('quota0', { drafts, quotaUsed: 8_950 }), now: NOW, youtube: true, fetch: yt, key: 'k' });
+  const none = await buildReport({ dbPath: makeDb('quota0', { topics, quotaUsed: 8_950 }), now: NOW, youtube: true, fetch: yt, key: 'k' });
   assert.equal(yt.calls, 2);
   assert.equal(none.youtube.searches, 0);
   assert.ok(none.notes.some(x => /budget/i.test(x)));
 });
 
 test('--youtube without an API key fetches nothing', async () => {
-  const dbPath = makeDb('nokey', { drafts: [{ trend: 'Plover satellite arrays', at: NOW - 60 * H, score: 88 }] });
+  const dbPath = makeDb('nokey', { topics: [T('Plover satellite arrays', { seen: NOW - 60 * H, flag: NOW - 60 * H })] });
   const yt = fakeYoutube({});
   const r = await buildReport({ dbPath, now: NOW, youtube: true, fetch: yt, key: '' });
   assert.equal(yt.calls, 0);
@@ -150,9 +220,21 @@ test('--youtube without an API key fetches nothing', async () => {
   assert.ok(r.notes.some(x => /key/i.test(x)));
 });
 
+test('the radar checks are used as they are; the top-up only asks about topics never checked', async () => {
+  const s = NOW - 60 * H;
+  const dbPath = makeDb('mix', { topics: [
+    T('Radar checked', { seen: s, flag: s, uploads: 6, firstUpload: s + 20 * MIN, checked: NOW - H }),
+    T('Not yet checked', { seen: s, flag: s }),
+  ] });
+  const yt = fakeYoutube({ 'Not yet checked': uploads(s, [10, 20, 30, 40, 50]) });
+  const r = await buildReport({ dbPath, now: NOW, youtube: true, fetch: yt, key: 'k' });
+  assert.equal(yt.calls, 1);
+  assert.equal(r.peaked, 2);
+  assert.deepEqual([...r.leadsMinutes].sort((a, b) => a - b), [10, 20]);
+});
+
 test('read-only: the database file is unchanged by a run', async () => {
-  const dbPath = makeDb('ro', { drafts: [{ trend: 'Plover satellite arrays', at: NOW - 60 * H, score: 88 }],
-    signals: [{ source: 'hn', title: 'Plover satellite arrays go up', url: 'https://hn/1', at: NOW - 3 * H }] });
+  const dbPath = makeDb('ro', { topics: [T('Plover satellite arrays', { seen: NOW - 60 * H, flag: NOW - 60 * H })] });
   await new Promise(r => setTimeout(r, 30));
   const before = statSync(dbPath);
   await buildReport({ dbPath, now: NOW, youtube: true, fetch: fakeYoutube({}), key: 'k' });
@@ -161,7 +243,6 @@ test('read-only: the database file is unchanged by a run', async () => {
   assert.equal(after.mtimeMs, before.mtimeMs);
   assert.equal(after.size, before.size);
   assert.ok(!existsSync(`${dbPath}-wal`) || statSync(`${dbPath}-wal`).size === 0);
-  // a missing database is an error, never created
   await assert.rejects(() => buildReport({ dbPath: join(RUN, 'nope.db'), now: NOW }));
   assert.ok(!existsSync(join(RUN, 'nope.db')));
 });
@@ -186,42 +267,41 @@ test('gate pass rates, blocked counts and draft counts', async () => {
   assert.deepEqual(r.gates.novelty, { runs: 2, passes: 1, passRate: 0.5 });
   assert.deepEqual(r.gates.blocked, { runs: 3, passes: 0, passRate: 0 });
   assert.deepEqual(r.blocked, { health: 2, tragedy: 1 });
-  assert.equal(r.flagged, 0); // nothing at or above the threshold in the window
 });
 
-test('topics detected come from the window\'s signals, clustered the radar\'s way', async () => {
-  const dbPath = makeDb('topics', { signals: [
-    { source: 'hn', title: 'Quokka marathon record broken', url: 'https://hn/q', at: NOW - 2 * H },
-    { source: 'reddit', title: 'Quokka marathon record broken today', url: 'https://r/q', at: NOW - 2 * H + MIN },
-    { source: 'hn', title: 'Narwhal tuba festival opens', url: 'https://hn/n', at: NOW - 5 * H },
-    { source: 'hn', title: 'Ancient story outside window', url: 'https://hn/old', at: NOW - 90 * H },
+test('topics detected are the radar_topics rows first seen in the window', async () => {
+  const dbPath = makeDb('topics', { topics: [
+    T('Quokka marathon record broken', { seen: NOW - 2 * H }),
+    T('Narwhal tuba festival opens', { seen: NOW - 5 * H }),
+    T('Ancient story outside window', { seen: NOW - 90 * H, last: NOW - 80 * H }),
   ] });
   const r = await buildReport({ dbPath, now: NOW });
   assert.equal(r.topicsDetected, 2);
-  assert.equal(r.signalsScanned, 3);
 });
 
-test('queries are bounded by the time window and use an index (EXPLAIN QUERY PLAN)', async () => {
+test('queries are bounded by the time window and use an index (EXPLAIN QUERY PLAN), radar_topics included', async () => {
   const { QUERIES } = await import('../scripts/viral-dryrun-report.mjs');
   const dbPath = makeDb('plan');
   const d = new Database(dbPath, { readonly: true });
   try {
+    assert.ok(QUERIES.topics);
     for (const [name, sql] of Object.entries(QUERIES)) {
       const plan = d.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(name === 'quota' ? ['youtube', 1] : name === 'settings' ? [] : [0, 1])).map(x => x.detail).join(' | ');
       if (name === 'quota' || name === 'settings') continue; // primary-key lookups
-      assert.ok(!/SCAN (radar_signals|distribution_runs)(?! USING)/.test(plan), `${name}: ${plan}`);
-      assert.match(plan, /USING (COVERING )?INDEX (idx_radar_signals_seen|idx_distrun_created)/, `${name}: ${plan}`);
+      assert.ok(!/SCAN (radar_topics|distribution_runs)(?! USING)/.test(plan), `${name}: ${plan}`);
+      assert.match(plan, /USING (COVERING )?INDEX (idx_radar_topics_first_seen|idx_distrun_created)/, `${name}: ${plan}`);
     }
   } finally { d.close(); }
 });
 
 test('CLI: prints a summary and writes --out JSON; the database is untouched', () => {
-  const dbPath = makeDb('cli', { drafts: [{ trend: 'Plover satellite arrays', at: Date.now() - 2 * H, score: 88 }] });
+  const dbPath = makeDb('cli', { topics: [T('Plover satellite arrays', { seen: Date.now() - 3 * H, flag: Date.now() - 2 * H })] });
   const out = join(RUN, 'report.json');
   const before = statSync(dbPath);
   const r = spawnSync(process.execPath, ['scripts/viral-dryrun-report.mjs', '--db', dbPath, '--hours', '24', '--out', out], { encoding: 'utf8', env: { ...process.env, YOUTUBE_API_KEY: '' } });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /Topics detected/);
+  assert.match(r.stdout, /Coverage: topics recorded from/);
   const j = JSON.parse(readFileSync(out, 'utf8'));
   assert.equal(j.window.hours, 24);
   assert.equal(j.flagged, 1);
