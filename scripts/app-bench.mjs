@@ -237,7 +237,15 @@ async function main() {
   if (route.mode === 'relay') {
     const { relayRunOnPool, withRelayHeaders } = await load('intelligence/pool-relay.js');
     runOnPool = relayRunOnPool({ server: SERVER });
-    fetchImpl = withRelayHeaders(countingFetch, SERVER, { 'X-Chandra-Operator': secret });
+    // R8 P3: the secret changes when the live server restarts (bench run 2: every later plan call got 403 "does not
+    // match this boot"); a secret read from data/ is read again for each relay call
+    const fixedSecret = process.env.CHANDRA_OPERATOR_SECRET?.trim() || (secretFile ? secret : null);
+    const currentSecret = () => {
+      if (fixedSecret) return fixedSecret;
+      for (const dir of operatorSecretDirs(REPO)) { const s = readOperatorSecret({ dataDir: dir, env: {} }); if (s) return s; }
+      return secret;
+    };
+    fetchImpl = (url, init) => withRelayHeaders(countingFetch, SERVER, { 'X-Chandra-Operator': currentSecret() })(url, init);
   }
   const provider = createPoolProvider({ runOnPool, promptContext: pool.promptContext, learnSpeed: pool.learnSpeed, fetchImpl });
   const db = new DatabaseSync(path.join(DATA, 'agent.db'));
