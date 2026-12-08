@@ -1,0 +1,168 @@
+/**
+ * Text messages (round-6 audit 2026-12-08: Solace's manifest named `sms.send`, but no such tool was registered).
+ *
+ * A pluggable provider sends; today a Twilio-style adapter (POST {base}/2010-04-01/Accounts/{sid}/Messages.json,
+ * form-encoded To / From / Body, HTTP basic auth). Credentials come from the environment (TWILIO_ACCOUNT_SID,
+ * TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER; TWILIO_API_BASE for a test double) or from data/keys/sms-twilio.json
+ * ({ accountSid, from, authToken: <sealSecret output> }, written with key-store.js). With no credentials nothing is sent:
+ * the message is queued in `sms_outbox` and the call reports `sent: false, queued: true`; flush() sends the queue once
+ * credentials exist (each queued message was already approved by a person).
+ *
+ * The tool `sms.send` is risk 'approval' (every text waits for a staff member's yes; on a private run the approval card
+ * shows the real number and words, and only that execution is unsealed — fleet/runtime.js), and the sender refuses a
+ * call without that yes. Each sent / queued / failed message gets a signed SVA-ER/1 receipt holding hashes of the number
+ * and the text, never the text. The outbox keeps the number and text only until the message is sent.
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { mintSvaEr1, canonical } from '@eyeoverthink/sva-gate/receipt';
+import { signingKey, verifyReceipt } from '../fleet/receipts.js';
+
+const sha = v => createHash('sha256').update(typeof v === 'string' ? v : canonical(v ?? null)).digest('hex');
+export const SMS_MAX = 1600;
+
+/** A phone number in E.164 (+15551234567), or null. A 10-digit number is read as US/Canada (+1). */
+export function normalizePhone(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /[^\d\s().+\-]/.test(s)) return null;
+  const digits = s.replace(/\D/g, '');
+  if (s.startsWith('+')) return digits.length >= 8 && digits.length <= 15 ? `+${digits}` : null;
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
+  return null;
+}
+const mask = e164 => (e164 ? `${e164.slice(0, 2)}•••${e164.slice(-4)}` : null);
+
+/** Twilio credentials from the environment; null when they are not all set. */
+export function smsCredentials({ env = process.env } = {}) {
+  const sid = env.TWILIO_ACCOUNT_SID, token = env.TWILIO_AUTH_TOKEN, from = env.TWILIO_FROM_NUMBER;
+  return sid && token && from ? { accountSid: sid, authToken: token, from, baseUrl: env.TWILIO_API_BASE || null, source: 'env' } : null;
+}
+/** Credentials from the environment, else data/keys/sms-twilio.json ({ accountSid, from, authToken: sealSecret(...) }). */
+export async function loadSmsCredentials({ env = process.env, keysDir = null } = {}) {
+  const fromEnv = smsCredentials({ env });
+  if (fromEnv) return fromEnv;
+  try {
+    const dir = keysDir || (await import('../secret-paths.js')).KEYS_DIR;
+    const file = dir ? join(dir, 'sms-twilio.json') : null;
+    if (!file || !existsSync(file)) return null;
+    const k = JSON.parse(readFileSync(file, 'utf8'));
+    const token = typeof k.authToken === 'string' ? k.authToken : (await import('../key-store.js')).unsealSecret(k.authToken).toString('utf8');
+    return k.accountSid && token && k.from ? { accountSid: k.accountSid, authToken: token, from: k.from, baseUrl: k.baseUrl || null, source: 'key-store' } : null;
+  } catch (e) { console.error('[sms] key store:', e.message); return null; }
+}
+
+/** Twilio-style adapter. `fetchImpl` for tests; `baseUrl` points it at a test double. */
+export function twilioProvider({ accountSid, authToken, from, baseUrl = null, fetchImpl = null, timeoutMs = 15_000 }) {
+  const base = String(baseUrl || 'https://api.twilio.com').replace(/\/+$/, '');
+  return {
+    name: 'twilio', from,
+    async send({ to, body }) {
+      const url = `${base}/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Messages.json`;
+      const res = await (fetchImpl || fetch)(url, {
+        method: 'POST', signal: AbortSignal.timeout(timeoutMs),
+        headers: { authorization: 'Basic ' + Buffer.from(`${accountSid}:${authToken}`).toString('base64'), 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ To: to, From: from, Body: body }).toString(),
+      });
+      let j = {}; try { j = await res.json(); } catch { j = {}; }
+      if (!res.ok) throw Object.assign(new Error(`provider refused (${res.status}${j.message ? `: ${String(j.message).slice(0, 160)}` : ''})`), { status: res.status });
+      return { providerRef: j.sid || null, status: j.status || 'queued' };
+    },
+  };
+}
+
+export function createSmsSender({ db, provider = undefined, credentials = undefined, clock = () => Date.now(), sign = true, fetchImpl = null } = {}) {
+  db.exec(`CREATE TABLE IF NOT EXISTS sms_outbox (id TEXT PRIMARY KEY, to_number TEXT, to_masked TEXT, to_sha TEXT NOT NULL, body TEXT, body_sha TEXT NOT NULL,
+    status TEXT NOT NULL, provider TEXT, provider_ref TEXT, error TEXT, run_id TEXT, approved_by TEXT, created_at INTEGER NOT NULL, sent_at INTEGER, receipt TEXT, deliverable TEXT)`);
+  db.exec('CREATE INDEX IF NOT EXISTS idx_sms_outbox_status ON sms_outbox(status, created_at)');
+
+  // the provider: given, else built from credentials (given, or env / key store at send time)
+  async function currentProvider() {
+    if (provider !== undefined) return provider;
+    const c = credentials !== undefined ? credentials : await loadSmsCredentials();
+    return c ? twilioProvider({ ...c, fetchImpl }) : null;
+  }
+
+  function mint(id, kind, row) {
+    if (!sign) return { receipt: null, deliverable: null };
+    try {
+      const iso = new Date(clock()).toISOString();
+      const rSan = { smsId: id, kind, toSha256: row.to_sha, bodySha256: row.body_sha, provider: row.provider || null, providerRef: row.provider_ref || null, approvedBy: row.approved_by || null, runId: row.run_id || null };
+      const r = mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `sms_${id}_${kind}`, rSan, events: [
+        ...(row.approved_by ? [{ kind: 'approval.decided', ts: iso, actor: row.approved_by, data: { decision: 'approved' } }] : []),
+        { kind: `sms.${kind}`, ts: iso, actor: 'sms-sender', data: { toSha256: row.to_sha, provider: row.provider || null } }], keypair: signingKey() });
+      return { receipt: JSON.stringify(r.receipt), deliverable: r.deliverable };
+    } catch (e) { console.error('[sms] receipt:', e.message); return { receipt: null, deliverable: null }; }
+  }
+  const get = id => db.prepare('SELECT * FROM sms_outbox WHERE id = ?').get(id);
+  const view = r => r && ({ id: r.id, to: r.to_masked, status: r.status, provider: r.provider, providerRef: r.provider_ref, error: r.error, createdAt: r.created_at, sentAt: r.sent_at, signed: !!r.receipt });
+
+  async function deliver(row, p) {
+    try {
+      const out = await p.send({ to: row.to_number, body: row.body });
+      const done = { ...row, status: 'sent', provider: p.name, provider_ref: out.providerRef };
+      const rc = mint(row.id, 'sent', done);
+      // sent: the number and the words leave the outbox (the hashes and the receipt stay)
+      db.prepare("UPDATE sms_outbox SET status = 'sent', provider = ?, provider_ref = ?, error = NULL, sent_at = ?, to_number = NULL, body = NULL, receipt = ?, deliverable = ? WHERE id = ?")
+        .run(p.name, out.providerRef, clock(), rc.receipt, rc.deliverable, row.id);
+      return { sent: true, queued: false, id: row.id, to: row.to_masked, provider: p.name, providerRef: out.providerRef };
+    } catch (e) {
+      const msg = String(e.message || e).slice(0, 300);
+      const rc = mint(row.id, 'failed', { ...row, provider: p.name });
+      db.prepare("UPDATE sms_outbox SET status = 'failed', provider = ?, error = ?, receipt = ?, deliverable = ? WHERE id = ?").run(p.name, msg, rc.receipt, rc.deliverable, row.id);
+      return { sent: false, queued: false, failed: true, id: row.id, to: row.to_masked, error: `the text was not sent: ${msg}` };
+    }
+  }
+
+  /** Send (or queue) one text. Needs approvedBy 'human'. Never throws. */
+  async function send({ to, body, runId = null, approvedBy = null } = {}) {
+    if (approvedBy !== 'human') return { sent: false, needsApproval: true, error: 'a text is sent only after a staff member approves it; nothing was sent' };
+    const e164 = normalizePhone(to);
+    if (!e164) return { sent: false, error: 'that is not a phone number this can text (use +<country code><number>, or a 10-digit US number)' };
+    const text = String(body || '').trim();
+    if (!text) return { sent: false, error: 'the message is empty' };
+    if (text.length > SMS_MAX) return { sent: false, error: `the message is longer than ${SMS_MAX} characters` };
+    if (/⟦[A-Z_]+_\d+⟧/.test(text) || /⟦/.test(String(to))) return { sent: false, error: 'the message still holds a sealed placeholder; nothing was sent' };
+    const id = 'sms-' + randomUUID().slice(0, 12);
+    const row = { id, to_number: e164, to_masked: mask(e164), to_sha: sha(e164), body: text, body_sha: sha(text), status: 'queued', provider: null, provider_ref: null, run_id: runId, approved_by: 'human' };
+    db.prepare(`INSERT INTO sms_outbox (id, to_number, to_masked, to_sha, body, body_sha, status, run_id, approved_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 'human', ?)`)
+      .run(id, e164, row.to_masked, row.to_sha, text, row.body_sha, runId, clock());
+    const p = await currentProvider();
+    if (!p) {
+      const rc = mint(id, 'queued', row);
+      db.prepare('UPDATE sms_outbox SET receipt = ?, deliverable = ? WHERE id = ?').run(rc.receipt, rc.deliverable, id);
+      return { sent: false, queued: true, id, to: row.to_masked, reason: 'no SMS provider credentials are configured, so the text was queued and NOT sent; it goes out when credentials are added and the outbox is flushed' };
+    }
+    return deliver(row, p);
+  }
+
+  /** Send every queued text (each was approved when it was queued). */
+  async function flush({ limit = 50 } = {}) {
+    const p = await currentProvider();
+    if (!p) return { sent: 0, queued: db.prepare("SELECT COUNT(*) AS n FROM sms_outbox WHERE status = 'queued'").get().n, reason: 'no SMS provider credentials' };
+    const rows = db.prepare("SELECT * FROM sms_outbox WHERE status = 'queued' ORDER BY created_at LIMIT ?").all(limit);
+    let sent = 0;
+    for (const r of rows) if ((await deliver({ ...r, to_masked: r.to_masked }, p)).sent) sent++;
+    return { sent, failed: rows.length - sent };
+  }
+  const list = ({ limit = 50 } = {}) => db.prepare('SELECT * FROM sms_outbox ORDER BY created_at DESC, rowid DESC LIMIT ?').all(Math.min(500, Math.max(1, limit))).map(view);
+  function verify(id) { const r = get(id); if (!r?.receipt) return { outcome: 'no_receipt' }; return verifyReceipt(JSON.parse(r.receipt), r.deliverable); }
+  return { send, flush, list, verify, get: id => view(get(id)) };
+}
+
+let shared = null;
+async function defaultSender() {
+  if (!shared) shared = createSmsSender({ db: (await import('../db.js')).db });
+  return shared;
+}
+
+/** The fleet tool `sms.send`. */
+export function createSmsTools({ sender = null } = {}) {
+  return [{
+    name: 'sms.send', group: 'sms', risk: 'approval', network: 'external', untrusted: false,
+    description: 'Send a text message (SMS) to a phone number. A staff member approves every text first. With no SMS account configured the text is queued and not sent, and the result says so.',
+    parameters: { type: 'object', properties: { to: { type: 'string', maxLength: 40, description: 'Phone number (as written in the conversation; placeholders kept)' }, body: { type: 'string', maxLength: SMS_MAX, description: 'The text to send' } }, required: ['to', 'body'], additionalProperties: false },
+    execute: async ({ args }, ctx) => (sender || await defaultSender()).send({ to: args.to, body: args.body, runId: ctx?.runId || null, approvedBy: ctx?.approvedBy === 'human' ? 'human' : null }),
+  }];
+}
