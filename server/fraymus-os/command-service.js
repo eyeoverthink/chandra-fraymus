@@ -170,7 +170,9 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
       // the approvals the counter counts, so "waiting on you" can say what is waiting and be answered from here
       approvals: (() => { try { return db.prepare(`SELECT a.id, a.tool, substr(a.args, 1, 300) AS args, a.created_at AS createdAt, r.model AS runModel, a.run_id AS runId
         FROM approvals a LEFT JOIN runs r ON r.id = a.run_id WHERE a.status = 'pending' ORDER BY a.created_at LIMIT 20`).all()
-        .map(a => ({ ...a, agentId: String(a.runModel || '').split(':')[0] || null })); } catch (e) { console.error('fraymus-os approvals:', e.message); return []; } })(),
+        .map(a => ({ ...a, agentId: String(a.runModel || '').split(':')[0] || null,
+          // the real recipient and body for staff (the model saw placeholders); fleet/runtime.js approvalDisplayArgs
+          ...(fleet?.approvalDisplayArgs ? { displayArgs: (() => { try { const full = db.prepare('SELECT args FROM approvals WHERE id = ?').get(a.id)?.args; return JSON.stringify(fleet.approvalDisplayArgs(a.id, full)).slice(0, 300); } catch { return null; } })() } : {}) })); } catch (e) { console.error('fraymus-os approvals:', e.message); return []; } })(),
       lastModel: fleet?.lastModelCall ? fleet.lastModelCall() : null,
       pool: fleet?.poolStatus ? fleet.poolStatus().hosts.map(h => ({ name: h.name, local: h.local, model: h.defaultModel, healthy: h.healthy, inFlight: h.inFlight, calls: h.calls, meanSeconds: h.meanSeconds })) : [],
       gScore: g,

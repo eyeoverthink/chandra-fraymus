@@ -30,7 +30,7 @@ import { createAutonomyEngine } from './autonomy.js';
 import { installFraymusRoutes } from './fraymus-routes.js';
 import { createWorkflowStore, installWorkflowRoutes } from './workflow/routes.js';
 import { createFleetTools, seedBuildGates } from './fleet/tools.js';
-import { initFleet, setFleetTools, runAgentAndWait, startRun as fleetStartRun, getThread as fleetGetThread, decideApproval as fleetDecideApproval, fleetToolNames, listAgents as fleetListAgents, modelCallsForRun, lastModelCall } from './fleet/runtime.js';
+import { initFleet, setFleetTools, runAgentAndWait, startRun as fleetStartRun, getThread as fleetGetThread, decideApproval as fleetDecideApproval, fleetToolNames, listAgents as fleetListAgents, modelCallsForRun, lastModelCall, approvalDisplayArgs } from './fleet/runtime.js';
 import { installHermesRoutes } from './hermes/free-tools.js';
 import { installLibraryRoutes } from './library/export.js';
 import { installGpuLeaseRoutes } from './media/gpu-lease.js';
@@ -534,7 +534,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installCommerceRoutes(app, { memoryBridge });
   installCreationRoutes(app, { memoryBridge, broadcast });
   // the home screen's brain: commands go to a fleet agent holding the real tool registry
-  installFraymusOsRoutes(app, { db, broadcast, ollamaUrl, voiceUrl, fleet: { startRun: fleetStartRun, getThread: fleetGetThread, decideApproval: fleetDecideApproval, toolNames: fleetToolNames, listAgents: fleetListAgents, modelCallsForRun, lastModelCall, poolStatus: modelPoolStatus } });
+  installFraymusOsRoutes(app, { db, broadcast, ollamaUrl, voiceUrl, fleet: { startRun: fleetStartRun, getThread: fleetGetThread, decideApproval: fleetDecideApproval, toolNames: fleetToolNames, listAgents: fleetListAgents, modelCallsForRun, lastModelCall, poolStatus: modelPoolStatus, approvalDisplayArgs } });
   installHermesRoutes(app, { express });
   installLibraryRoutes(app);       // the artifact library's way out: download one item, a bundle with how it was made, or an export ZIP
   installGpuLeaseRoutes(app);

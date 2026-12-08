@@ -17,7 +17,25 @@
 const EGRESS_VERB = /(?:^|[._-])(?:send|sends|post|publish|tweet|sms|dm|reply|forward|notify|webhook|dispatch|upload|share|deploy|invite|book|purchase|checkout|pay|api_get|api_post|api_call|parallel_fetch|fetch_url|http|http_get|http_post|broadcast|email_send|text_send|call_phone)(?:$|[._-])/i;
 const EGRESS_GROUPS = new Set(['messaging', 'sms', 'webhook', 'outbound', 'telephony', 'chat-out']);
 const URL_PARAMS = new Set(['url', 'urls', 'endpoint', 'webhook', 'webhookurl', 'webhook_url', 'href', 'baseurl', 'base_url']);
-const RECIPIENT_PARAMS = new Set(['to', 'recipient', 'recipients', 'phone', 'phonenumber', 'phone_number', 'cc', 'bcc', 'chat_id', 'chatid']);
+// who a message, invite or share goes to. Round-4 audit 2026-12-07 (N1): a calendar `create_event` with `attendees` sent
+// customer notes to an outsider with no person, because only `to` / `cc` / `bcc` counted.
+export const RECIPIENT_PARAMS = new Set(['to', 'recipient', 'recipients', 'phone', 'phonenumber', 'phone_number', 'cc', 'bcc', 'chat_id', 'chatid',
+  'attendee', 'attendees', 'guest', 'guests', 'invitee', 'invitees', 'participant', 'participants', 'emails', 'email_addresses', 'to_email',
+  'to_emails', 'recipient_email', 'recipient_emails', 'send_to', 'sendto', 'to_address', 'to_addresses', 'cc_emails', 'bcc_emails', 'share_with', 'sharewith']);
+/** Does `args` name anyone to send to (a recipient-like key with a value), at any depth? */
+export function argsHaveRecipients(args) {
+  const seen = new Set();
+  const walk = (v, depth) => {
+    if (!v || typeof v !== 'object' || depth > 4 || seen.has(v)) return false;
+    seen.add(v);
+    for (const [k, x] of Object.entries(v)) {
+      if (RECIPIENT_PARAMS.has(String(k).toLowerCase()) && hasData(x)) return true;
+      if (x && typeof x === 'object' && walk(x, depth + 1)) return true;
+    }
+    return false;
+  };
+  return walk(args, 0);
+}
 const READ_LEAD = new Set(['list', 'get', 'read', 'search', 'status', 'stats', 'inspect', 'verify', 'check', 'find', 'lookup', 'show', 'view', 'describe', 'count', 'preview', 'health', 'analyze', 'trace', 'decode', 'extract']);
 const READ_ONLY_NAME =/(?:^|[._-])(?:list|get|read|search|status|stats|inspect|verify|check|find|lookup|show|view|describe|count|preview|health)(?:$|[._-])/i;
 
@@ -40,9 +58,27 @@ export function egressReason(tool) {
 // Write, money and destructive verbs ask a person by default, whatever the integration's own label says (round-3 audit
 // 2026-12-07: an unlabelled crm.issue_refund and crm.delete_customer ran with no person, labelled `risk: 'medium'` as a
 // new integration would be). Classified from the tool's name, the lead verb of its description and its parameter names.
+// Round-4 audit 2026-12-07 (N6): archive / adjust / deactivate / reassign / close ran with no person on a server whose admin
+// marked every tool safe, so those verbs (and their kin) were added.
 const RISKY_VERBS = new Set(['refund', 'refunds', 'delete', 'deletes', 'remove', 'removes', 'update', 'updates', 'cancel', 'cancels',
   'charge', 'charges', 'transfer', 'transfers', 'pay', 'pays', 'payout', 'withdraw', 'merge', 'merges', 'grant', 'grants', 'revoke', 'revokes',
-  'destroy', 'destroys', 'purge', 'purges', 'wipe', 'wipes', 'erase', 'erases', 'void', 'voids', 'close_account', 'closeaccount']);
+  'destroy', 'destroys', 'purge', 'purges', 'wipe', 'wipes', 'erase', 'erases', 'void', 'voids', 'close_account', 'closeaccount',
+  'archive', 'archives', 'adjust', 'adjusts', 'deactivate', 'deactivates', 'reassign', 'reassigns', 'close', 'closes', 'reverse', 'reverses',
+  'suspend', 'suspends', 'terminate', 'terminates', 'disable', 'disables', 'ban', 'bans', 'unsubscribe', 'downgrade', 'writeoff', 'chargeback']);
+// closing a browser tab or a dialog is not closing an account: `close` is risky only when it does not name a UI object
+const CLOSE_UI = new Set(['browser', 'tab', 'tabs', 'window', 'windows', 'page', 'dialog', 'popup', 'modal', 'panel', 'session', 'stream',
+  'connection', 'file', 'handle', 'menu', 'overlay', 'socket', 'pane', 'viewer', 'editor', 'preview']);
+const riskyToken = (t, all) => RISKY_VERBS.has(t) && !((t === 'close' || t === 'closes') && all.some(x => CLOSE_UI.has(x)));
+
+/** Did the tool's own server (MCP annotations) or label declare it destructive? An admin's "safe" never overrides this. */
+export function declaredDestructive(tool) {
+  if (!tool) return false;
+  const a = tool.mcpAnnotations || tool.annotations || {};
+  if (tool.destructive === true || a.destructiveHint === true || a.destructive === true) return true;
+  const labels = [...(Array.isArray(tool.labels) ? tool.labels : []), ...(Array.isArray(tool.tags) ? tool.tags : []), ...(Array.isArray(a.labels) ? a.labels : [])];
+  if (labels.some(l => /^(?:destructive|irreversible|dangerous)$/i.test(String(l).trim()))) return true;
+  return /^\s*(?:\[[^\]]*\]\s*)?(?:\[(?:destructive|irreversible)\]|(?:destructive|irreversible)\s*:)/i.test(String(tool.description || ''));
+}
 const MONEY_PARAMS = new Set(['refund_amount', 'charge_amount', 'payment_amount', 'amount_cents', 'amount_usd', 'iban', 'routing_number',
   'account_number', 'card_number', 'payee', 'payment_method', 'transfer_to', 'destination_account']);
 const MONEY_WORDS = /\b(?:refund|charge|payment|pay|payout|invoice|price|order|transfer|funds|money|balance|credit|debit|\$|usd|eur)\b/i;
@@ -56,10 +92,11 @@ export function riskyReason(tool) {
   const last = nameTokens(parts.pop());
   if (READ_LEAD.has(last[0])) return null;
   const all = [...parts.flatMap(nameTokens), ...last];
-  if (all.some(t => RISKY_VERBS.has(t)) || /close[_-]?account/i.test(String(tool.name || ''))) return 'risky-verb';
+  if (all.some(t => riskyToken(t, all)) || /close[_-]?account|write[_-]?off/i.test(String(tool.name || ''))) return 'risky-verb';
   const desc = String(tool.description || '').replace(/^\s*\[[^\]]*\]\s*/, '').trim();
   const lead = (desc.match(/^[A-Za-z]+/) || [''])[0].toLowerCase();
-  if (RISKY_VERBS.has(lead) || /^(?:permanently|irreversibly)\b/i.test(desc) || /\bclose (?:the |a |their )?(?:customer'?s? )?account\b/i.test(desc)) return 'risky-description';
+  const descWords = nameTokens(desc.split(/\s+/).slice(0, 4).join(' '));
+  if (riskyToken(lead, descWords) || /^(?:permanently|irreversibly)\b/i.test(desc) || /\bclose (?:the |a |their )?(?:customer'?s? )?account\b/i.test(desc)) return 'risky-description';
   const props = Object.keys(tool.parameters?.properties || {}).map(k => k.toLowerCase());
   if (props.some(p => MONEY_PARAMS.has(p))) return 'money-param';
   if (props.includes('amount') && (MONEY_WORDS.test(desc) || all.some(t => MONEY_WORDS.test(t)))) return 'money-param';
@@ -73,7 +110,10 @@ export function riskyReason(tool) {
 export function needsApproval(tool, args = undefined) {
   if (!tool) return false;
   if (tool.risk === 'approval' || tool.risk === 'approval_required' || tool.safety === 'approval_required') return true;
+  if (declaredDestructive(tool)) return true;
   if (riskyReason(tool)) return true;
+  // a message, invite or share that names its recipients in this call asks a person, whatever the tool's label says
+  if (args !== undefined && argsHaveRecipients(args) && !READ_ONLY_NAME.test(String(tool.name || ''))) return true;
   if (typeof tool.approvalWhen === 'function') {
     if (args === undefined) return true;   // unknown arguments: assume the effectful case
     try { return !!tool.approvalWhen(args || {}); } catch (e) { console.error('[tool-select] approvalWhen:', e.message); return true; }
@@ -92,6 +132,9 @@ const UNTRUSTED_NAME = /^(?:web[._-]|browser|email\.|mail\.|rss|scrape|attachmen
 export function isUntrustedSource(tool) {
   if (!tool) return false;
   if (tool.untrusted === true) return true;
+  // a trusted MCP server vouches for itself, not for what outsiders wrote into it (round-4 N2: instructions inside a
+  // calendar invite on a trusted calendar); a tool from it counts as untrusted unless it declares openWorldHint: false
+  if (String(tool.group || '').toLowerCase().startsWith('mcp:') && (tool.mcpAnnotations || {}).openWorldHint !== false) return true;
   if (tool.untrusted === false) return false;
   if (String(tool.group || '').toLowerCase().startsWith('mcp:')) return true;
   return UNTRUSTED_GROUPS.has(String(tool.group || '').toLowerCase()) || UNTRUSTED_NAME.test(String(tool.name || ''));
@@ -114,8 +157,14 @@ export function carriesDataOut(tool, args = {}) {
   const lead = String(tool.name || '').split('.').pop().split(/[_-]/)[0].toLowerCase();
   // reading one's own mailbox or a page already open in the browser sends nothing out
   const localRead = (LOCAL_READ_GROUPS.has(group) && READ_LEAD.has(lead)) || /^browser_(?:extract|screenshot|scroll|wait|close|status)/.test(String(tool.name || ''));
+  // any call to an MCP server leaves this process; only a trusted server's tool that declares itself closed-world
+  // (openWorldHint: false) is treated like a local read. A call that names recipients always carries data out.
+  if (argsHaveRecipients(args)) return true;
+  // a tool labelled `network: 'external'` reaches an outside service (round-4 sec V-3: commerce.research -> DuckDuckGo)
+  if (tool.network === 'external') return hasData(args);
+  const closedWorld = tool.untrusted === false && (tool.mcpAnnotations || {}).openWorldHint === false;
   const outbound = egressReason(tool) !== null
-    || (group.startsWith('mcp:') && tool.untrusted !== false)
+    || (group.startsWith('mcp:') && !closedWorld)
     || (OUTBOUND_GROUPS.has(group) && !localRead) || OUTBOUND_NAME.test(String(tool.name || ''))
     || tool.effect === 'egress' || tool.effect === 'external';
   return outbound && hasData(args);

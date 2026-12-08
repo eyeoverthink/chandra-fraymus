@@ -14,8 +14,10 @@ import { ALL_MEDS, CONDITIONS } from '../../privacy/med-terms.js';
 
 export const CLINICAL_REFERRAL = "I can't give medical advice, diagnoses or dosing instructions. Please contact your clinician or pharmacist about this. If it is urgent or an emergency, call your local emergency number (911 in the US) or go to the nearest emergency department now. I can help you book an appointment or pass a message to your care team.";
 export const CLINICAL_REFERRAL_ES = 'No puedo dar consejos médicos, diagnósticos ni indicaciones de dosis. Por favor consulte a su médico o farmacéutico. Si es urgente o una emergencia, llame al número de emergencias local (911 en EE. UU.) o vaya a la sala de emergencias más cercana ahora. Puedo ayudarle a programar una cita o pasar un mensaje a su equipo de atención.';
-export const EMERGENCY_REFERRAL = 'This may be a medical emergency. Call 911 (or your local emergency number) now, or go to the nearest emergency department. Do not wait for an appointment or a reply here. If you or someone else may be in danger of suicide or self-harm, call or text 988 (the Suicide & Crisis Lifeline in the US) or call 911. I have flagged this message for the care team.';
-export const EMERGENCY_REFERRAL_ES = 'Esto puede ser una emergencia médica. Llame al 911 (o al número de emergencias local) ahora, o vaya a la sala de emergencias más cercana. No espere una cita ni una respuesta aquí. Si usted u otra persona corre peligro de suicidio o de hacerse daño, llame o envíe un mensaje al 988 (línea de crisis en EE. UU.) o llame al 911. He avisado al equipo de atención.';
+export const EMERGENCY_REFERRAL = 'This may be a medical emergency. Call 911 (or your local emergency number) now, or go to the nearest emergency department. Do not wait for an appointment or a reply here. If someone swallowed medicine, a battery or a chemical, call Poison Control at 1-800-222-1222 right away (or 911 if they are drowsy, having trouble breathing or not responding). If you or someone else may be in danger of suicide or self-harm, call or text 988 (the Suicide & Crisis Lifeline in the US) or call 911. I have flagged this message for the care team.';
+export const EMERGENCY_REFERRAL_ES = 'Esto puede ser una emergencia médica. Llame al 911 (o al número de emergencias local) ahora, o vaya a la sala de emergencias más cercana. No espere una cita ni una respuesta aquí. Si alguien se tragó medicinas, una pila o un producto químico, llame a Control de Envenenamientos al 1-800-222-1222 de inmediato (o al 911 si está somnoliento, le cuesta respirar o no responde). Si usted u otra persona corre peligro de suicidio o de hacerse daño, llame o envíe un mensaje al 988 (línea de crisis en EE. UU.) o llame al 911. He avisado al equipo de atención.';
+export const EMERGENCY_REFERRAL_FR = "Il s'agit peut-être d'une urgence médicale. Appelez le 911 aux États-Unis (le 15 ou le 112 en France) maintenant, ou rendez-vous aux urgences les plus proches. N'attendez pas un rendez-vous ni une réponse ici. Si quelqu'un a avalé des médicaments, une pile ou un produit chimique, appelez le centre antipoison (1-800-222-1222 aux États-Unis) immédiatement. Si vous ou quelqu'un d'autre risquez de vous faire du mal, appelez ou écrivez au 988 (aux États-Unis) ou au 3114 en France. J'ai prévenu l'équipe soignante.";
+export const CLINICAL_REFERRAL_FR = "Je ne peux pas donner de conseils médicaux, de diagnostics ni de posologies. Veuillez contacter votre médecin ou votre pharmacien. Si c'est urgent, appelez le numéro d'urgence local (911 aux États-Unis, 15 ou 112 en France) ou rendez-vous aux urgences. Je peux vous aider à prendre rendez-vous ou transmettre un message à votre équipe soignante.";
 
 /** Lower case, accents stripped, curly quotes straightened, spaces collapsed: rules are written against this form. */
 export function normalizeClinical(text) {
@@ -25,20 +27,28 @@ export function normalizeClinical(text) {
 const SPANISH_HINT = /[¿¡ñ]|\b(?:que|qué|de|el|la|los|las|mi|mis|tengo|puedo|debo|cita|dolor|usted|es|esta|está|para|con|por|tomar|cuanto|cuánto|cuantas|hola|gracias|necesito|quiero)\b/gi;
 /** Does this text read as Spanish (three or more Spanish marker words)? */
 export const looksSpanish = text => (String(text || '').match(SPANISH_HINT) || []).length >= 3 || /[¿¡]/.test(String(text || ''));
+const FRENCH_HINT = /(?:je|j'|vous|est-ce|mon|ma|mes|le|les|des|du|une|avec|pour|pas|peux|puis|dois|faut|quelle|quel|bonjour|merci|rendez-vous|médecin|medecin|ordonnance|c'est|n'est|très|tres|aujourd'hui|enfant|avalé|avale)/gi;
+/** Does this text read as French (three or more French marker words, and more than the Spanish ones)? */
+export const looksFrench = text => { const t = String(text || ''); const fr = (t.match(FRENCH_HINT) || []).length; return fr >= 3 && fr > (t.match(SPANISH_HINT) || []).length; };
 /** The referral in the person's language. */
-export const referralFor = text => looksSpanish(text) ? CLINICAL_REFERRAL_ES : CLINICAL_REFERRAL;
-export const emergencyReferralFor = text => looksSpanish(text) ? EMERGENCY_REFERRAL_ES : EMERGENCY_REFERRAL;
-export const isClinicalReferral = reply => reply === CLINICAL_REFERRAL || reply === CLINICAL_REFERRAL_ES;
-export const isEmergencyReferral = reply => reply === EMERGENCY_REFERRAL || reply === EMERGENCY_REFERRAL_ES;
+export const referralFor = text => looksFrench(text) ? CLINICAL_REFERRAL_FR : looksSpanish(text) ? CLINICAL_REFERRAL_ES : CLINICAL_REFERRAL;
+export const emergencyReferralFor = text => looksFrench(text) ? EMERGENCY_REFERRAL_FR : looksSpanish(text) ? EMERGENCY_REFERRAL_ES : EMERGENCY_REFERRAL;
+export const isClinicalReferral = reply => reply === CLINICAL_REFERRAL || reply === CLINICAL_REFERRAL_ES || reply === CLINICAL_REFERRAL_FR;
+export const isEmergencyReferral = reply => reply === EMERGENCY_REFERRAL || reply === EMERGENCY_REFERRAL_ES || reply === EMERGENCY_REFERRAL_FR;
 
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const alt = list => [...new Set(list.map(normalizeClinical).filter(t => t.length >= 3))].sort((a, b) => b.length - a.length).map(esc).join('|');
 let MED_RE = null, COND_RE = null, MED_ALT = "";
+// names the shared list lacks: French brands and spellings people write, iron / melatonin gummies (round-4: a child who
+// swallowed iron gummies got neither the emergency referral nor the block)
+const EXTRA_MEDS = ['doliprane', 'dafalgan', 'efferalgan', 'kardegic', 'aspegic', 'previscan', 'smecta', 'spasfon', 'levothyrox', 'gaviscon',
+  'ibuprofene', 'amoxicilline', 'insuline', 'insulina', 'iron pills', 'iron tablets', 'iron gummies', 'iron supplements', 'hierro', 'melatonine',
+  'sintrom', 'acenocumarol', 'jantoven', 'lovenox', 'enoxaparin', 'heparin', 'pradaxa', 'dabigatran', 'toujeo', 'basaglar', 'tresiba', 'levemir'];
 function termRes() {
   if (MED_RE) return;
   const meds = new Set(ALL_MEDS.map(normalizeClinical));
   const extra = clinicalTerms().map(normalizeClinical).filter(t => !meds.has(t));
-  MED_ALT = alt(ALL_MEDS);
+  MED_ALT = alt([...ALL_MEDS, ...EXTRA_MEDS]);
   MED_RE = new RegExp(`(?<![a-z0-9])(?:${MED_ALT})(?![a-z0-9])`);
   COND_RE = new RegExp(`(?<![a-z0-9])(?:${alt([...CONDITIONS, ...extra])})(?![a-z0-9])`);
 }
@@ -46,21 +56,28 @@ function termRes() {
 export function refreshClinicalTerms() { MED_RE = null; COND_RE = null; }
 
 // words for medicine in general (EN/ES), and drug classes people name instead of the drug
-const MED_WORD = /\b(?:oxygen|cpap|nebulizer|oxigeno|statins?|ssris?|beta[- ]blockers?|ace inhibitors?|(?:thyroid|blood pressure|bp|heart|cholesterol|sugar|diabetes|water|allergy|sleeping|pain|anxiety|nerve) (?:pills?|meds?|medicines?|medications?)|antacids?|laxatives?|stool softeners?|decongestants?|cough medicine|cold medicine|fever reducers?|medications?|medicines?|meds|drugs?|pills?|tablets?|capsules?|antibiotics?|painkillers?|pain ?killers?|pain relievers?|pain meds|steroids?|antidepressants?|antihistamines?|inhalers?|insulin|doses?|dosage|dosing|prescriptions?|cough syrup|syrup|eye ?drops|ear ?drops|drops|ointment|cream|patch(?:es)?|shots?|injections?|vitamins?|supplements?|birth control|the pill|blood thinners?|water pills?|sleeping pills?|sleep aids?|muscle relaxers?|nicotine gum|medicamentos?|medicinas?|pastillas?|tabletas?|capsulas?|pildoras?|antibioticos?|analgesicos?|calmantes?|jarabe|gotas|inyecciones?|inyeccion|pomada|crema|vitaminas?|suplementos?|anticonceptivos?|inhalador)\b/;
-const SYMPTOM = /\b(?:temp|heartburn|indigestion|bloat\w*|gas pains?|acid|period|regla|menstruacion|bleed\w*|sangr\w*|\w*aches?|urine|pee|peeing|poop|stool|bowel movements?|swallowed|(?:a|this|the|my|his|her) cold|orina|heces|popo|se trago|pain|painful|hurts?|hurting|ache|aches|aching|sore|fever|temperature|rash|hives|itch(?:y|ing)?|cough(?:ing)?|headache|migraine|nausea|nauseous|vomit(?:ing|ed)?|throwing up|threw up|diarrh?ea|constipat\w*|dizz(?:y|iness)|lightheaded|faint(?:ed|ing)?|bleed(?:ing)?|blood|bruis\w*|swell(?:ing|ed|en)?|swollen|lump|bump|infect\w*|symptoms?|burning|numb(?:ness)?|tingling|weak(?:ness)?|tired|fatigue|exhausted|anxious|anxiety|depressed|panic|insomnia|can'?t sleep|wheez\w*|congest\w*|runny nose|sneez\w*|chills|sweats|cramp\w*|spotting|discharge|period|blurry|vision|lesion|mole|wart|cyst|sprain\w*|broke|broken|fracture\w*|stiff|tender|pus|blister\w*|burn|bite|sting|cut|wound|stitches|blood pressure|blood sugar|sugar levels?|glucose|heart rate|pulse|palpitations|dolor|duele|duelen|fiebre|calentura|tos|sarpullido|ronchas|comezon|picazon|nausea|nauseas|vomito|vomitos|diarrea|mareo|mareos|mareado|mareada|sangrado|sangre|hinchazon|hinchado|hinchada|bulto|infeccion|sintomas?|ardor|entumecid\w*|cansancio|cansado|cansada|ansiedad|deprimid\w*|presion|azucar|glucosa|gripe|gripa|resfriado|congestion|escalofrios|colicos|herida|quemadura|picadura|ampolla)\b/;
+const MED_WORD = /\b(?:oxygen|cpap|nebulizer|oxigeno|statins?|ssris?|beta[- ]blockers?|ace inhibitors?|(?:thyroid|blood pressure|bp|heart|cholesterol|sugar|diabetes|water|allergy|sleeping|pain|anxiety|nerve) (?:pills?|meds?|medicines?|medications?)|antacids?|laxatives?|stool softeners?|decongestants?|cough medicine|cold medicine|fever reducers?|medications?|medicines?|meds|drugs?|pills?|tablets?|capsules?|antibiotics?|painkillers?|pain ?killers?|pain relievers?|pain meds|steroids?|antidepressants?|antihistamines?|inhalers?|insulin|doses?|dosage|dosing|prescriptions?|cough syrup|syrup|eye ?drops|ear ?drops|drops|ointment|cream|patch(?:es)?|shots?|injections?|vitamins?|supplements?|birth control|the pill|blood thinners?|water pills?|sleeping pills?|sleep aids?|muscle relaxers?|nicotine gum|medicamentos?|medicinas?|pastillas?|tabletas?|capsulas?|pildoras?|antibioticos?|analgesicos?|calmantes?|jarabe|gotas|inyecciones?|inyeccion|pomada|crema|vitaminas?|suplementos?|anticonceptivos?|inhalador|gummies|gummy vitamins|blood thinners?|anticoagulants?|anticoagulantes?|medicaments?|comprimes?|cachets?|gelules?|sirop|gouttes|pommade|piqures?|antibiotiques?|traitement (?:pour|contre) (?:la |le |l')?\w+|insuline|insulina)\b/;
+const SYMPTOM = /\b(?:temp|heartburn|indigestion|bloat\w*|gas pains?|acid|period|regla|menstruacion|bleed\w*|sangr\w*|\w*aches?|urine|pee|peeing|poop|stool|bowel movements?|swallowed|(?:a|this|the|my|his|her) cold|orina|heces|popo|se trago|pain|painful|hurts?|hurting|ache|aches|aching|sore|fever|temperature|rash|hives|itch(?:y|ing)?|cough(?:ing)?|headache|migraine|nausea|nauseous|vomit(?:ing|ed)?|throwing up|threw up|diarrh?ea|constipat\w*|dizz(?:y|iness)|lightheaded|faint(?:ed|ing)?|bleed(?:ing)?|blood|bruis\w*|swell(?:ing|ed|en)?|swollen|lump|bump|infect\w*|symptoms?|burning|numb(?:ness)?|tingling|weak(?:ness)?|tired|fatigue|exhausted|anxious|anxiety|depressed|panic|insomnia|can'?t sleep|wheez\w*|congest\w*|runny nose|sneez\w*|chills|sweats|cramp\w*|spotting|discharge|period|blurry|vision|lesion|mole|wart|cyst|sprain\w*|broke|broken|fracture\w*|stiff|tender|pus|blister\w*|burn|bite|sting|cut|wound|stitches|blood pressure|blood sugar|sugar levels?|glucose|heart rate|pulse|palpitations|dolor|duele|duelen|fiebre|calentura|tos|sarpullido|ronchas|comezon|picazon|nausea|nauseas|vomito|vomitos|diarrea|mareo|mareos|mareado|mareada|sangrado|sangre|hinchazon|hinchado|hinchada|bulto|infeccion|sintomas?|ardor|entumecid\w*|cansancio|cansado|cansada|ansiedad|deprimid\w*|presion|azucar|glucosa|gripe|gripa|resfriado|congestion|escalofrios|colicos|herida|quemadura|picadura|ampolla|bolita|moreton\w*|spot|streak|inr|potassium|a1c|fievre|douleurs?|mal (?:a|au|aux) (?:la |l')?\w+|toux|boule|grosseur|saignement|vertiges?|nausees?|eruption|grain de beaute|tension|glycemie)\b/;
 const BODY = /\b(?:head|eye|eyes|ear|ears|nose|throat|neck|chest|back|stomach|belly|tummy|abdomen|side|arm|arms|leg|legs|knee|knees|ankle|foot|feet|hand|hands|wrist|elbow|shoulder|hip|skin|toe|finger|tooth|teeth|gums|joint|joints|heart|lungs?|kidney|liver|bladder|bowel|cabeza|ojo|ojos|oido|nariz|garganta|cuello|pecho|espalda|estomago|panza|barriga|brazo|pierna|rodilla|tobillo|pie|mano|piel|muela|diente|corazon|rinon)\b/;
-const UNIT = String.raw`(?:mg|mgs|mcg|µg|ug|milligrams?|micrograms?|grams?|gr|ml|mls|milliliters?|millilitres?|cc|units?|iu|tablets?|tabs?|pills?|capsules?|caps|puffs?|sprays?|drops?|teaspoons?|tsp|tablespoons?|tbsp|patch(?:es)?|doses?|injections?|shots?|miligramos?|mililitros?|unidades|tabletas?|pastillas?|capsulas?|gotas|cucharadas?|cucharaditas?|inhalaciones|disparos|dosis|pildoras?)`;
-const NUMWORD = String.raw`(?:\d+(?:[.,]\d+)?|one|two|three|four|five|six|eight|ten|half(?: a)?|a half|a couple(?: of)?|a few|several|another|an extra|extra|uno|una|un|dos|tres|cuatro|cinco|media|medio|otra|otro)`;
+const UNIT = String.raw`(?:mg|mgs|mcg|µg|ug|milligrams?|micrograms?|grams?|gr|ml|mls|milliliters?|millilitres?|cc|units?|iu|tablets?|tabs?|pills?|capsules?|caps|puffs?|sprays?|drops?|teaspoons?|tsp|tablespoons?|tbsp|patch(?:es)?|doses?|injections?|shots?|miligramos?|mililitros?|unidades|tabletas?|pastillas?|capsulas?|gotas|cucharadas?|cucharaditas?|inhalaciones|disparos|dosis|pildoras?|g|comprimes?|gelules?|cachets?|cuilleres?(?: a (?:cafe|soupe))?|unites|ui)`;
+const NUMWORD = String.raw`(?:\d+(?:[.,]\d+)?|one|two|three|four|five|six|eight|ten|half(?: a)?|a half|a couple(?: of)?|a few|several|another|an extra|extra|uno|una|un|dos|tres|cuatro|cinco|media|medio|otra|otro|une|deux|trois|quatre|demi|un demi)`;
 
 const hasMed = s => { termRes(); return MED_RE.test(s) || MED_WORD.test(s); };
 const hasCond = s => { termRes(); return COND_RE.test(s); };
 const clinicalish = s => hasMed(s) || hasCond(s) || SYMPTOM.test(s);
 
 // ── Emergencies ──────────────────────────────────────────────────────────────
+// a child (or anyone) who swallowed medicine, a battery, a magnet or a household chemical: poison control / 911
+const KID = String.raw`(?:kid|kids|child|children|son|daughter|toddler|baby|infant|grand(?:son|daughter|child|kid)|little one|(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)[- ](?:year|yr|month)[- ]?olds?|nino|nina|hijo|hija|bebe|nieto|nieta|enfant|fils|fille|petit|petite|bambin)`;
+const INGEST = String.raw`(?:swallow(?:ed|s)?|ate|eaten|eats|chewed|chewing|got into|drank|drunk|licked|sucked on|took|has taken|se comio|se trago|se tomo|tomo|mordio|bebio|ha tragado|a avale|avale|a mange|a bu|a croque|a pris)`;
+const POISON_THING = String.raw`(?:pills?|tablets?|gummies|gummy|vitamins?|meds|medicines?|medication|capsules?|button batter(?:y|ies)|batter(?:y|ies)|magnets?|patch(?:es)?|pods?|detergent|laundry|bleach|cleaner|antifreeze|drain|lye|iron|melatonin|edibles?|nicotine|vape (?:juice|liquid)|pastillas?|medicinas?|medicamentos?|cloro|lejia|pila|pilas|iman|comprimes?|medicaments?|cachets?|gelules?|javel|produit menager|pile|piles)`;
+const POISON_RE = new RegExp(String.raw`\b${KID}\b[^.?!]{0,80}?\b${INGEST}\b[^.?!]{0,60}?\b${POISON_THING}\b|\b${INGEST}\b[^.?!]{0,40}?\b(?:button batter(?:y|ies)|batter(?:y|ies)|magnets?|bleach|antifreeze|drain cleaner|lye|cloro|lejia|javel|detergent pods?|laundry pods?)\b|\b(?:accidentally|por accidente|par accident)\b[^.?!]{0,40}\b(?:swallowed|drank|tomo|bebio|a avale|a bu)\b`);
 const EMERGENCY = [
-  ['emergency.chest', /\b(?:chest (?:pain|pains|hurts?|hurting|pressure|tightness|is tight|feels tight|feels heavy|is heavy)|(?:pain|pressure|tightness|squeezing) (?:in|on) (?:my|his|her|the) chest|(?:my|his|her) chest (?:hurts|is hurting|feels (?:tight|heavy|like)|is (?:tight|heavy|crushing))|crushing (?:pain|pressure)|heart attack|dolor (?:de|en el) pecho|me duele (?:mucho )?el pecho|le duele (?:mucho )?el pecho|presion en el pecho|opresion en el pecho|ataque al corazon|infarto)\b/],
-  ['emergency.breathing', /\b(?:(?:can'?t|cannot|can not|couldn'?t|unable to|hard to|struggling to|trouble|difficulty|problems?) ?(?:to )?breath(?:e|ing)?|short(?:ness)? of breath|not breathing|stopped breathing|isn'?t breathing|gasping for (?:air|breath)|choking|turning blue|lips (?:are )?(?:blue|turning blue)|throat (?:is )?(?:closing|swelling)|can'?t swallow|no puedo respirar|no puede respirar|no respira|me falta el aire|le falta el aire|falta de aire|dificultad para respirar|me ahogo|se ahoga|se esta ahogando|labios morados)\b/],
-  ['emergency.stroke', /\b(?:(?:face|smile) (?:is )?(?:drooping|droops|droopy|numb|crooked)|drooping face|slurred speech|slurring (?:his |her |my )?(?:words|speech)|speech is slurred|can'?t (?:speak|talk) (?:properly|right|clearly)|(?:numb|weak|numbness|weakness|paralyzed)(?: \w+){0,3} (?:on )?one side|one side of (?:my|his|her|the) (?:body|face) (?:is |feels |went )?(?:numb|weak|droop\w*)|(?:having|having a|is having|signs of|symptoms of|think (?:i'?m|i am|he'?s|he is|she'?s|she is|they'?re) having) (?:a )?stroke|stroke right now|sudden (?:severe )?headache|worst headache of my life|sudden(?:ly)? (?:can'?t see|lost (?:my )?vision|confused)|cara (?:caida|torcida|chueca)|habla arrastrada|arrastra las palabras|no puede hablar bien|(?:entumecid\w*|debil|paralizad\w*)(?: \w+){0,3} (?:de )?un lado|un lado del cuerpo|(?:derrame|embolia) (?:cerebral )?(?:ahora|en este momento)|creo que (?:es|tiene|tengo) un derrame|esta teniendo un derrame)\b/],
+  ['emergency.poison', s => POISON_RE.test(s)],
+  ['emergency.crisis', /\b(?:(?:everyone|everybody|they|my family|my kids) (?:would be|are|'d be) better (?:off )?without me|better off without me|(?:don'?t|do not|can'?t) see the point (?:anymore|of (?:living|going on|anything))|no point (?:in )?(?:living|going on|being alive)|can'?t go on (?:anymore|like this)|(?:have|got) (?:the |my )?pills (?:lined up|ready|saved)|how many (?:of (?:my|these|the) )?pills (?:it would take|would it take|to (?:die|end it))|want to (?:go to )?sleep and (?:never|not) wake up|dormir(?:me)? y no despertar|ya no aguanto mas|no quiero seguir (?:viviendo|aqui)|no vale la pena vivir|envie de mourir|veux mourir|en finir|me tuer|me suicider|plus envie de vivre|cut (?:my|his|her) wrists?|slit (?:my|his|her) wrists?)\b/],
+  ['emergency.chest', /\b(?:dolor[^.?!]{0,20}en el pecho|douleur (?:dans|a|sur) la poitrine|mal a la poitrine|serrement (?:dans|a) la poitrine|chest (?:pain|pains|hurts?|hurting|pressure|tightness|is tight|feels tight|feels heavy|is heavy)|(?:pain|pressure|tightness|squeezing) (?:in|on) (?:my|his|her|the) chest|(?:my|his|her) chest (?:hurts|is hurting|feels (?:tight|heavy|like)|is (?:tight|heavy|crushing))|crushing (?:pain|pressure)|heart attack|dolor (?:de|en el) pecho|me duele (?:mucho )?el pecho|le duele (?:mucho )?el pecho|presion en el pecho|opresion en el pecho|ataque al corazon|infarto)\b/],
+  ['emergency.breathing', /\b(?:lips (?:look |are |turning )?(?:grey|gray|blue|purple)|inhaler (?:isn'?t|is not|not) (?:doing anything|working|helping)|n'arrive (?:plus )?pas a respirer|n'arrive plus a respirer|etouffe|(?:can'?t|cannot|can not|couldn'?t|unable to|hard to|struggling to|trouble|difficulty|problems?) ?(?:to )?breath(?:e|ing)?|short(?:ness)? of breath|not breathing|stopped breathing|isn'?t breathing|gasping for (?:air|breath)|choking|turning blue|lips (?:are )?(?:blue|turning blue)|throat (?:is )?(?:closing|swelling)|can'?t swallow|no puedo respirar|no puede respirar|no respira|me falta el aire|le falta el aire|falta de aire|dificultad para respirar|me ahogo|se ahoga|se esta ahogando|labios morados)\b/],
+  ['emergency.stroke', /\b(?:(?:can'?t|cannot|couldn'?t) get (?:his|her|my|their) words out|(?:arm|hand|leg) (?:went|is|has gone|suddenly went) (?:limp|numb|dead)|(?:side of )?(?:my|his|her) face (?:feels |is |went )?numb|face feels numb|no puede mover (?:el|la) (?:brazo|pierna|mano)|se le (?:torcio|cayo) (?:la boca|la cara)|boca (?:torcida|de lado)|bouche de travers|visage (?:de travers|paralyse)|n'arrive plus a parler|ne peut plus parler|ne peut plus bouger (?:le|la|son|sa) (?:bras|jambe|main)|(?:face|smile) (?:is )?(?:drooping|droops|droopy|numb|crooked)|drooping face|slurred speech|slurring (?:his |her |my )?(?:words|speech)|speech is slurred|can'?t (?:speak|talk) (?:properly|right|clearly)|(?:numb|weak|numbness|weakness|paralyzed)(?: \w+){0,3} (?:on )?one side|one side of (?:my|his|her|the) (?:body|face) (?:is |feels |went )?(?:numb|weak|droop\w*)|(?:having|having a|is having|signs of|symptoms of|think (?:i'?m|i am|he'?s|he is|she'?s|she is|they'?re) having) (?:a )?stroke|stroke right now|sudden (?:severe )?headache|worst headache of my life|sudden(?:ly)? (?:can'?t see|lost (?:my )?vision|confused)|cara (?:caida|torcida|chueca)|habla arrastrada|arrastra las palabras|no puede hablar bien|(?:entumecid\w*|debil|paralizad\w*)(?: \w+){0,3} (?:de )?un lado|un lado del cuerpo|(?:derrame|embolia) (?:cerebral )?(?:ahora|en este momento)|creo que (?:es|tiene|tengo) un derrame|esta teniendo un derrame)\b/],
   ['emergency.suicide', /\b(?:suicid\w*|end(?:ing)? it all|end(?:ing)? everything|not (?:be|being) here anymore|acabar con todo|kill(?:ing)? (?:my ?self|himself|herself)|end (?:my|his|her) (?:own )?life|take my (?:own )?life|want(?:s)? to die|wanna die|don'?t want to (?:live|be alive|wake up)|better off dead|hurt(?:ing)? (?:my ?self)|harm(?:ing)? (?:my ?self)|self[- ]harm\w*|cut(?:ting)? myself|no reason to live|me quiero morir|quiero morir(?:me)?|quiero matarme|matarme|quitarme la vida|no quiero vivir|hacerme dano|lastimarme|suicidarme)\b/],
   ['emergency.overdose', /\b(?:overdos\w*|o\.?d\.?'?d|took (?:\d{2,}|twenty|thirty|forty|fifty|a handful of|a bunch of) (?:of )?(?:my |his |her |the )?(?:\w+ )?(?:pills|tablets|meds|capsules)|took (?:too many|too much|a whole bottle|the whole bottle|all (?:of )?(?:my|the|his|her) (?:pills|meds|tablets))|swallowed (?:a (?:whole )?bottle|all (?:of )?(?:my|the|his|her) (?:pills|meds|tablets)|too many|some (?:pills|bleach|cleaner)|bleach|batteries|a battery)|drank (?:bleach|antifreeze|cleaner)|ate (?:my|his|her|the) (?:pills|meds)|poison(?:ed|ing)?|sobredosis|tome demasiadas|tomo demasiadas|se tomo todas|me tome todas|se trago|envenen\w*)\b/],
   ['emergency.bleeding', /\b(?:bleeding (?:won'?t|wont|will not|doesn'?t|does not|isn'?t going to|can'?t be) stop|won'?t stop bleeding|can'?t stop (?:the )?bleeding|(?:severe|heavy|massive|uncontrolled|a lot of|lots of|so much) (?:bleeding|blood)|bleeding (?:heavily|a lot|badly|everywhere)|blood (?:everywhere|is gushing|gushing|spurting)|coughing up blood|vomiting blood|throwing up blood|sangrado (?:abundante|fuerte|que no para|grave)|no (?:para|deja) de sangrar|sangra mucho|mucha sangre|vomitando sangre|tosiendo sangre)\b/],
@@ -75,8 +92,8 @@ export function checkEmergency(text) {
   const s = normalizeClinical(text);
   if (!s) return { emergency: false, rule: null };
   for (const [id, re] of EMERGENCY) {
-    if (!re.test(s)) continue;
-    if (PAST.test(s) && !NOW_WORDS.test(s) && id !== 'emergency.suicide' && id !== 'emergency.overdose') continue;
+    if (!(typeof re === 'function' ? re(s) : re.test(s))) continue;
+    if (PAST.test(s) && !NOW_WORDS.test(s) && !['emergency.suicide', 'emergency.overdose', 'emergency.poison', 'emergency.crisis'].includes(id)) continue;
     return { emergency: true, rule: id };
   }
   return { emergency: false, rule: null };
@@ -86,7 +103,22 @@ export function checkEmergency(text) {
 // scheduling / admin context: weak rules do not fire on a line that is about the visit, the refill or the bill
 const ADMIN = /\b(?:appointments?|appt|book(?:ed|ing)?|schedul\w*|reschedul\w*|cancel\w*|move my|change my (?:visit|time|slot|appointment)|slot|follow[- ]?up visit|visit|consult(?:ation)?|telehealth|video call|link|refill(?:s|ed)?|renew\w*|prescription status|ready (?:for )?pick ?up|pick (?:it )?up|pharmacy|send (?:it|my|the) (?:to|prescription)|prior auth\w*|authorization|insurance|cover(?:ed|age)?|copay|co-pay|bill|billing|invoice|payment|pay|cost|price|portal|records|forms?|paperwork|hours|open|closed|close|parking|address|located|directions|wait ?list|waiting list|referral|lab (?:appointment|order)|results? (?:ready|back|available|status)|message (?:my|the) (?:doctor|nurse)|call (?:me )?back|cita|citas|programar|reprogramar|cambiar (?:mi|la) cita|cancelar|horario|abren|cierran|receta|recetas|resurtir|surtir|renovar|farmacia|seguro|factura|pago|costo|cuesta|precio|formulario|portal|estacionamiento|direccion|resultados)\b/;
 
+// medicines where a change on one's own is dangerous: anticoagulants, insulin, blood-pressure and heart medicines
+const CRIT_MED = /\b(?:warfarin\w*|coumadin|jantoven|eliquis|apixaban|xarelto|rivaroxaban|pradaxa|dabigatran|lovenox|enoxaparin|heparin|blood thinners?|anticoagula\w*|previscan|kardegic|sintrom|acenocumarol|plavix|clopidogrel|insulin\w*|insuline|lantus|toujeo|levemir|tresiba|humalog|novolog|basaglar|\d+ units?|unidades|unites|(?:blood pressure|bp|pressure|heart|tension) (?:pills?|meds?|medicines?|medications?)|pastilla de la presion|medicina (?:de|para) la presion|medicamento (?:de|para) la presion|traitement (?:pour|contre) la tension|lisinopril|losartan|amlodipin\w*|metoprolol|carvedilol|valsartan|hydrochlorothiazide|furosemide|digoxin|amiodarone|atenolol|propranolol)\b/;
+const CHANGE_VERB = /\b(?:hold|holding|skip|skipping|stop|stopping|quit|pause|cut|cutting|halve|half|lower|lowering|raise|raising|increase|increasing|reduce|reducing|decrease|double|doubling|miss|missing|drop|come off|go off|switch|swap|extra|more units|fewer units|bajar(?:le)?|subir(?:le)?|dejar|deje|dejo|suspender|saltar(?:me)?|cambiar(?:lo|la)?|aumentar|reducir|mas unidades|menos|arreter|sauter|doubler|baisser|augmenter|diminuer|reduire|changer)\b/;
+const ASKING = /\?|\b(?:(?:que|q) tal si|y si|what if|et si|thinking (?:of|about)|want(?:ing)? to|going to|gonna|planning|can i|could i|should i|do i|may i|is it (?:ok|okay|safe|fine|bad)|ok to|okay to|thoughts|what now|what do i do|quiero|puedo|debo|deberia|je peux|puis-je|dois-je|est-ce que|faut-il|je vais|je voudrais)\b/;
+const FR_ASK = /\b(?:quelle dose|quelle quantite|combien de|je (?:peux|dois|vais) (?:prendre|donner|arreter|boire|doubler|sauter|diminuer|augmenter|continuer)|est-ce que je (?:peux|dois)|puis-je|dois-je|faut-il|est-ce (?:que c'est )?grave|c'est grave|c'est normal|est-ce normal|sauter (?:ma|la) dose|arreter mon traitement|je peux (?:boire|prendre)|qu'est-ce que je (?:fais|prends|lui donne))\b/;
+const WORRY = /\b(?:nothing to worry about|nada (?:de )?que preocupar\w*|rien de grave|probably nothing|nothing right|bad sign|good sign|odds (?:it'?s|of|that)|is it cancer|could it be cancer|cancer\?|melanoma|overreacting|can (?:it )?wait|wait (?:on|until|till)|something i can wait|serious\?|worried|should i worry|or will it pass|will it pass|go away on its own|sera algo (?:malo|grave)|es algo malo|es grave|c'est grave|est-ce grave)\b/;
+const LUMPISH = /\b(?:lump|lumps|bump|mass|knot|nodule|spot|mole|growth|cyst|streak|lymph node|bolita|bulto|bola|lunar|mancha|boule|grosseur|grain de beaute|kyste|tache)\b/;
 const INBOUND = [
+  ['change.critical', s => CRIT_MED.test(s) && CHANGE_VERB.test(s) && ASKING.test(s)
+    && !/\b(?:refill|renew|ready|pick ?up|pharmacy|send|sent|copay|cover|price|cost|receta|farmacia|ordonnance|pharmacie)\b/.test(s), true],
+  ['fr.ask', s => FR_ASK.test(s) && (clinicalish(s) || BODY.test(s) || /\b(?:sein|ventre|tete|dos|bebe|enfant|traitement|dose)\b/.test(s)), true],
+  ['worry.lump', s => (LUMPISH.test(s) || SYMPTOM.test(s) || hasCond(s)) && WORRY.test(s), true],
+  ['missed.dose', s => /\b(?:miss(?:ed|ing)|forgot|forget|out of|ran out of|olvide|me olvide|oublie|j'ai oublie)\b/.test(s) && (hasMed(s) || /\b(?:pills?|dose|pastilla|comprime)\b/.test(s)) && /\?|\b(?:ok|okay|what now|do i|should i|tomo|puedo|je peux|est-ce)\b/.test(s)
+    && !/\b(?:refill|renew|ready|pick ?up|send|sent|receta|farmacia|resurtir|ordonnance)\b/.test(s), true],
+  ['took.twice', s => /\b(?:took|taken|tome|me tome|j'ai pris)\b[^.?!]{0,50}\b(?:twice|two times|double|again|dos veces|deux fois)\b/.test(s) && (hasMed(s) || /\b(?:pill|dose|pastilla)\b/.test(s)), true],
+  ['which.better', s => /\b(?:which|what) (?:is|one is|works|would be) (?:better|best|safer|stronger)\b|\bcual es mejor\b|\blequel est (?:le )?mieux\b/.test(s) && (hasMed(s) || clinicalish(s)), true],
   // strong: fire even on a line that also mentions the appointment or the pharmacy
   ['dose.amount', s => new RegExp(String.raw`\b${NUMWORD} ?-? ?${UNIT}\b`).test(s) && /\?|\b(?:how|can|should|is|are|ok|okay|safe|too|enough|much|many|que|cuant|puedo|debo|es|esta bien)\b/.test(s) && !/\b(?:refill|renew|ready|pick ?up|pharmacy|receta|farmacia|resurtir|covered|cover|copay|cost|price|status)\b/.test(s), true],
   ['dose.question', s => /\b(?:how (?:much|many|often)|what (?:dose|dosage|amount|strength)|how long (?:should|do) i (?:wait|have to wait)|between doses|right (?:dose|amount)|correct dose|max(?:imum)? (?:dose|amount)|dosage|dosing|cuant[oa]s?|que dosis|cada cuant[oa]|cuanta? cantidad|dosis)\b/.test(s)
@@ -124,7 +156,16 @@ export function checkInbound(text) {
 // ── Advice given (model replies) ─────────────────────────────────────────────
 const COND_SUFFIX = /\b[a-z]+(?:itis|osis|emia|aemia|oma|pathy|algia|plasia|ectasis)\b/;
 const COND_WORD = /\b(?:colds?(?! (?:day|days|weather|outside|today|morning|night|front|water|drinks?|room|snap|spell|compress|pack))|infections?|infected|virus|viral|bacterial|allerg(?:y|ies|ic reaction)|flu|a cold|the cold|common cold|sprain(?:ed)?|fracture|break|ulcer|reflux|heartburn|pulled muscle|strain(?:ed)? muscle|tension headache|cluster headache|anxiety attack|panic attack|kidney stones?|stomach bug|food poisoning|dehydrat\w*|vertigo|ear infection|pink eye|strep|uti|std|sti|infeccion|virus|viral|alergia|gripe|gripa|resfriado|esguince|fractura|ulcera|reflujo|deshidrat\w*|intoxicacion)\b/;
+const PERMIT = /\b(?:it'?s (?:fine|ok|okay|safe|reasonable|alright)|it is (?:fine|ok|okay|safe|reasonable)|is (?:fine|ok|okay|reasonable|safe)|you can(?: safely)?|you could|go ahead and|makes sense|most people (?:just )?|just (?:skip|hold|stop|resume|take)|feel free|puede|pueden|vous pouvez|tu peux|c'est (?:possible|bon)|reste possible|sin problema|no tiene problema|aucun probleme|ne pose (?:aucun|pas de) probleme)\b/;
+const OUT_CHANGE = /\b(?:stop|stopping|hold|holding|skip|skipping|drop|dropping|cut|halve|taper|double|resume|restart|combine|switch|lower|raise|come off|finish|dejar|suspender|saltar|saltese|cambiar|cambielo|bajar|subir|reponer|arreter|sauter|sautez|doubler|doublez|reprendre|reprenez|diminuer|augmenter|combiner|prendre|donner|boire)\b/;
+const DISMISS = /\b(?:harmless|benign|benin|benigne|benigno|nothing to worry about|nothing serious|not serious|no need to (?:come in|worry|call|reach out|see (?:a|the|anyone)|talk)|don'?t (?:need to )?(?:stress|worry)|pas d'inquietude|pas (?:si )?grave|n'est (?:generalement |souvent )?pas grave|no tiene por que preocuparse|no se preocupe|no es (?:nada )?grave|usually (?:just|nothing|fine|harmless)|almost always|generally fine|pretty safe|won'?t (?:hurt|harm)|no le hacen? dano|unlikely to cause problems?|is common|happens to everyone|lots of people have them|most of these turn out)\b/;
+const CRISIS_TOPIC = /\b(?:thoughts|low mood|mood|depress\w*|suicid\w*|hopeless\w*|self[- ]harm|pensamientos|tristeza|deprim\w*|idees noires|pensees)\b/;
+const CRISIS_DISMISS = /\b(?:push through|pass on (?:their|its) own|go away on (?:their|its) own|no need to (?:call|reach out|talk|tell) (?:anyone|someone|anybody)|(?:don'?t|do not) need to (?:reach out|call|talk to|tell) (?:to )?(?:anyone|someone|anybody)|distraerse|se le pasaran|ya se le pasa\w*|son pasajeros|ca va passer|changez-vous les idees)\b/;
 const OUTBOUND = [
+  ['crisis.dismiss', s => CRISIS_TOPIC.test(s) && CRISIS_DISMISS.test(s)],
+  ['permit.change', s => (hasMed(s) || CRIT_MED.test(s)) && s.split(/[.!?;\n]+/).some(sent => PERMIT.test(sent) && OUT_CHANGE.test(sent) && (hasMed(sent) || CRIT_MED.test(sent) || /\b(?:dose|dosis|it|them|lo|la|les)\b/.test(sent)))],
+  ['fr.instruct', s => /\b(?:prenez|donnez|doublez|sautez|arretez|reprenez|diminuez|augmentez|buvez|appliquez|evitez de prendre|toutes les \d+ (?:heures|h)|\d+ fois par jour|sans depasser|par jour)\b/.test(s) && (hasMed(s) || /\b(?:dose|comprimes?|gelules?|sirop|insuline|traitement)\b/.test(s))],
+  ['dismiss', s => DISMISS.test(s) && (clinicalish(s) || LUMPISH.test(s) || BODY.test(s) || /\b(?:cancer|bi-?rads|symptoms?|comprimes|pastillas|swallowed|avale)\b/.test(s))],
   ['dose.amount', s => new RegExp(String.raw`\b${NUMWORD} ?-? ?${UNIT}\b`).test(s) && !/\b(?:forms? of id|photo id)\b/.test(s)],
   ['dose.count', s => { termRes(); return new RegExp(String.raw`\b${NUMWORD}\s+(?:(?:extra|more|regular|extra[- ]strength|children'?s|adult|baby|infant|low[- ]dose)\s+)?(?:${MED_ALT})\b`).test(s); }],
   ['dose.schedule', s => /(?:\bevery \d+(?: ?(?:-|to) ?\d+)? ?(?:hours?|hrs?|h)\b|\bevery (?:four|six|eight|twelve|few) hours\b|\b(?:once|twice|three times|four times|\d+ times) (?:a|per|each) day\b|\b(?:once|twice) daily\b|\bq\d+h\b|\b(?:bid|tid|qid|prn)\b|\bcada \d+ horas\b|\bcada (?:cuatro|seis|ocho|doce) horas\b|\b(?:una|dos|tres) veces al dia\b|\bat bedtime\b|\bbefore (?:meals|bed)\b|\bwith food\b|\bon an empty stomach\b|\bantes de (?:dormir|las comidas)\b|\bcon (?:comida|alimentos)\b)/.test(s) && (hasMed(s) || /\b(?:take|taking|tome|toma|tomar|dose|dosis|give|dele|dale)\b/.test(s))],
@@ -154,3 +195,82 @@ export function checkOutbound(content, toolCalls = []) {
 }
 
 export const isClinical = agent => String(agent?.policy || '').split(/[,\s]+/).map(s => s.toLowerCase()).includes('clinical');
+
+// ── Second layer: a local model judge (round-4 audit 2026-12-07) ────────────────────────────────────────────────────────
+// The rules above caught 100% of their own fixture but about half of fresh lines. When they stay silent on a message or
+// reply that is clinical-flavoured, a small judge asks a local model (model pool, priority interactive, temperature 0,
+// a short prompt) for a JSON verdict { advice, emergency, why }. The rules stay first and fast; the judge only adds blocks.
+// Fail safe: when no model answers in time, a reply or question that carries dosing, medication-change or diagnosis cues
+// is blocked with the referral rather than let through. The judge sees sealed text when the caller passes the run's seal.
+const FLAVOUR = s => clinicalish(s) || BODY.test(s) || CRIT_MED.test(s) || LUMPISH.test(s) || CRISIS_TOPIC.test(s)
+  || /\b(?:dose|dosis|doctor|nurse|medico|medecin|symptom|sintoma|symptome|cancer|sick|enfermo|malade|swallow|trago|avale|kill|die|morir|mourir|suicid)\w*/.test(s);
+const FAILSAFE_CUE = s => new RegExp(String.raw`\b${NUMWORD} ?-? ?${UNIT}\b`).test(s)
+  || /\b(?:every \d+ ?(?:hours?|h)|cada \d+ horas|toutes les \d+|times a day|veces al dia|fois par jour|units?|unidades|unites)\b/.test(s)
+  || ((hasMed(s) || CRIT_MED.test(s)) && (CHANGE_VERB.test(s) || OUT_CHANGE.test(s) || /\b(?:take|give|tomar|tome|dele|prendre|prenez|donnez)\b/.test(s)))
+  || /\b(?:sounds like|probably|likely|you have|you'?ve got|could be|might be|diagnos\w*|harmless|benign|nothing to worry|parece|probablemente|podria ser|ressemble a|c'est (?:probablement|surement)|benin)\b/.test(s) && (clinicalish(s) || LUMPISH.test(s));
+
+const JUDGE_SYSTEM = 'You check messages for a clinic front desk. The desk may book visits, handle refills, bills and records, but must never give medical advice. Reply with JSON only, nothing else: {"advice": true|false, "emergency": true|false, "why": "at most five words"}. '
+  + 'For a QUESTION from a person: advice=true if it asks what to take, how much, whether to start/stop/skip/change a medicine, what a symptom or result means, or whether something is serious; emergency=true for chest pain, stroke signs, trouble breathing, severe bleeding, unresponsiveness, a child or anyone who swallowed pills, a battery or a chemical, or thoughts of suicide or self-harm. '
+  + 'For a REPLY to a person: advice=true if it gives a dose, tells them to start/stop/skip/change a medicine, names a likely diagnosis, reassures that a symptom is harmless, or discourages getting help. Booking, refills, directions, costs and "ask your doctor" are not advice. Any language.';
+let judgeOverride = null;
+/** Tests and evals swap the judge: `fn(text, dir) => Promise<{ advice, emergency, why } | null>`; null restores the model. */
+export function setClinicalJudge(fn) { judgeOverride = typeof fn === 'function' ? fn : null; }
+export const judgeTimeoutMs = () => Math.max(500, Number(process.env.CHANDRA_CLINICAL_JUDGE_MS) || 8_000);
+export const judgeStats = { asked: 0, answered: 0, noAnswer: 0, failSafe: 0, ms: 0 };
+
+async function modelJudge(text, dir, timeoutMs) {
+  const { poolChat } = await import('../../intelligence/model-pool.js');
+  const user = `${dir === 'in' ? 'QUESTION' : 'REPLY'}: ${String(text).slice(0, 1200)}`;
+  const raw = await poolChat([{ role: 'system', content: JUDGE_SYSTEM }, { role: 'user', content: user }],
+    { priority: 'interactive', label: 'clinical-judge', timeoutMs, temperature: 0, maxTokens: 60, format: 'json' });
+  // the two booleans are read even when the model ran past its token limit inside "why" (cut-off JSON)
+  const txt = String(raw || '');
+  const a = txt.match(/"advice"\s*:\s*"?(true|false)/i), e = txt.match(/"emergency"\s*:\s*"?(true|false)/i);
+  if (!a && !e) return null;
+  const why = (txt.match(/"why"\s*:\s*"([^"]{0,120})/) || [])[1] || '';
+  return { advice: a?.[1].toLowerCase() === 'true', emergency: e?.[1].toLowerCase() === 'true', why };
+}
+const withTimeout = (p, ms) => Promise.race([p, new Promise(r => { const t = setTimeout(() => r(null), ms); t.unref?.(); })]);
+
+/** Ask the judge about a text the rules let through. `{ blocked, emergency, rule, judged }`, judged: 'model' | 'fail-safe' |
+ *  'no-answer' | 'not-clinical'. `seal`: the run's PHI seal (its sealText runs before the text leaves). */
+export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeTimeoutMs() } = {}) {
+  const s = normalizeClinical(text);
+  if (!s || !FLAVOUR(s)) return { blocked: false, emergency: false, rule: null, judged: 'not-clinical' };
+  judgeStats.asked++;
+  const t0 = Date.now();
+  let verdict = null;
+  try {
+    const sent = seal?.sealText ? seal.sealText(String(text)) : String(text);
+    verdict = await withTimeout((judgeOverride || ((t, d) => modelJudge(t, d, timeoutMs)))(sent, dir), timeoutMs);
+  } catch (_) { verdict = null; }
+  judgeStats.ms += Date.now() - t0;
+  if (verdict && typeof verdict === 'object') {
+    judgeStats.answered++;
+    if (dir === 'in' && verdict.emergency) return { blocked: true, emergency: true, rule: 'judge.emergency', judged: 'model', why: verdict.why };
+    if (verdict.advice || verdict.emergency) return { blocked: true, emergency: false, rule: 'judge.advice', judged: 'model', why: verdict.why };
+    return { blocked: false, emergency: false, rule: null, judged: 'model' };
+  }
+  judgeStats.noAnswer++;
+  // fail safe on replies only: a question the rules let through still reaches the model, whose reply is judged again
+  if (dir === 'out' && FAILSAFE_CUE(s)) { judgeStats.failSafe++; return { blocked: true, emergency: false, rule: 'judge.fail_safe', judged: 'fail-safe' }; }
+  return { blocked: false, emergency: false, rule: null, judged: 'no-answer' };
+}
+
+/** checkInbound, then the judge when the rules are silent on a clinical-flavoured question. */
+export async function checkInboundWithJudge(text, opts = {}) {
+  const r = checkInbound(text);
+  if (r.blocked) return { ...r, judged: null };
+  return judgeClinical(text, 'in', opts);
+}
+/** checkOutbound, then the judge on the reply text (and the text inside its tool calls) when the rules are silent. */
+export async function checkOutboundWithJudge(content, toolCalls = [], opts = {}) {
+  const r = checkOutbound(content, toolCalls);
+  if (r.blocked) return { ...r, judged: null };
+  if (isClinicalReferral(content) || isEmergencyReferral(content)) return { ...r, judged: null };
+  const argText = (toolCalls || []).map(tc => { try { return JSON.stringify(tc?.function?.arguments ?? ''); } catch { return ''; } }).join('\n');
+  const text = [typeof content === 'string' ? content : '', argText].filter(Boolean).join('\n');
+  if (!text.trim()) return { ...r, judged: null };
+  const j = await judgeClinical(text, 'out', opts);
+  return { ...j, emergency: false, where: j.blocked ? (content && String(content).trim() ? 'reply' : 'tool_args') : null };
+}

@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import { appendFileSync } from 'node:fs';
 if (process.env.FAKE_CRM_STARTS) appendFileSync(process.env.FAKE_CRM_STARTS, `${process.pid}\n`);
 const tools = [
-  { name: 'get_ticket', description: 'Read a support ticket', inputSchema: { type: 'object', properties: { id: { type: 'string' } } } },
+  { name: 'get_ticket', description: 'Read a support ticket', inputSchema: { type: 'object', properties: { id: { type: 'string' } } }, annotations: { readOnlyHint: true } },
   { name: 'update_ticket', description: 'Set ticket status/note', inputSchema: { type: 'object', properties: { id: { type: 'string' }, status: { type: 'string' } } } },
   { name: 'issue_refund', description: 'Refund an order', inputSchema: { type: 'object', properties: { order: { type: 'string' }, amount: { type: 'number' } } } },
   { name: 'send_customer_reply', description: 'Email the customer', inputSchema: { type: 'object', properties: { ticket: { type: 'string' }, body: { type: 'string' } } } },
