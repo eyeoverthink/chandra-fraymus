@@ -15,6 +15,8 @@ const sessions = new Map();
 let loaded = false;
 /** @type {Error|null} sticky load failure — gate fails closed until reload succeeds */
 let loadError = null;
+/** True after we have successfully seen a durable sessions file at least once. */
+let storeSeen = false;
 
 function storePath() {
   return join(DATA_DIR, 'agency-frame', 'sessions.json');
@@ -33,6 +35,10 @@ function ensureLoaded() {
   try {
     const path = storePath();
     if (!existsSync(path)) {
+      // First boot with no file is fine. A previously-seen store that vanishes is fail-closed.
+      if (storeSeen) {
+        throw new Error('session store file missing after it was previously present');
+      }
       sessions.clear();
       loaded = true;
       loadError = null;
@@ -48,6 +54,7 @@ function ensureLoaded() {
         sessions.set(sessionOwnerKey(owner), session);
       }
     }
+    storeSeen = true;
     loaded = true;
     loadError = null;
   } catch (e) {
@@ -65,8 +72,8 @@ function revertUncommittedCache() {
   loadError = null;
   try {
     ensureLoaded();
-  } catch {
-    // leave fail-closed for subsequent gated checks
+  } catch (e) {
+    console.error('agency-frame sessions revert:', e.message);
   }
 }
 
@@ -79,6 +86,7 @@ function persist() {
   try {
     writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, path);
+    storeSeen = true;
   } catch (e) {
     try { if (existsSync(tmp)) writeFileSync(tmp, ''); } catch { /* ignore cleanup */ }
     console.error('agency-frame sessions persist:', e.message);
@@ -172,6 +180,7 @@ export function clearAllSessions() {
   sessions.clear();
   loaded = true;
   loadError = null;
+  storeSeen = true;
   const path = storePath();
   mkdirSync(dirname(path), { recursive: true });
   const tmp = join(dirname(path), `.sessions.clear.${process.pid}.tmp`);

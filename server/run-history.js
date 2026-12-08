@@ -47,7 +47,7 @@ function getHistory({ type, status, limit = 100, offset = 0, userId = 'local' })
 
   if (!type || type === 'automation') {
     safe(`SELECT id, automation_id, trigger_type, status, error, started_at, finished_at
-          FROM automation_runs ORDER BY started_at DESC LIMIT 200`)
+          FROM automation_runs WHERE user_id = ? ORDER BY started_at DESC LIMIT 200`, [owner])
       .forEach(r => rows.push({
         id: r.id, type: 'automation', status: r.status || 'unknown',
         label: r.automation_id || 'cron', detail: r.trigger_type || 'cron',
@@ -227,7 +227,7 @@ router.get('/api/run-history/stats', (req, res) => {
   const counts = {};
   counts.agent = safe('SELECT COUNT(*) as c FROM runs WHERE user_id = ?', [userId])[0]?.c || 0;
   counts.workflow = safe('SELECT COUNT(*) as c FROM workflow_runs WHERE user_id = ?', [userId])[0]?.c || 0;
-  counts.automation = safe('SELECT COUNT(*) as c FROM automation_runs')[0]?.c || 0;
+  counts.automation = safe('SELECT COUNT(*) as c FROM automation_runs WHERE user_id = ?', [userId])[0]?.c || 0;
   counts.commerce = safe('SELECT COUNT(*) as c FROM commerce_pipeline_runs')[0]?.c || 0;
   counts.apparel = safe('SELECT COUNT(*) as c FROM apparel_pipeline_runs')[0]?.c || 0;
   counts['mystery-shopper'] = safe('SELECT COUNT(*) as c FROM mystery_shopper_runs')[0]?.c || 0;

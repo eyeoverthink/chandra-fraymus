@@ -43,9 +43,11 @@ export function installAgencyFrameRoutes(app, deps = {}) {
 
   async function hydrate(session, auto = false, owner = session?.owner || 'local') {
     const probed = await surfaces();
-    if (auto) autoBindCheap(session, probed);
+    // Re-bind to the live cache entry after await (persist rollback may have replaced it).
+    const live = getSession(owner) || getOrCreate(owner) || session;
+    if (auto) autoBindCheap(live, probed);
     touchSession(owner);
-    return { session: publicSession(session), surfaces: probed };
+    return { session: publicSession(getSession(owner) || live), surfaces: probed };
   }
 
   // Contract + optional existing session — never creates / activates a frame.
@@ -135,11 +137,13 @@ export function installAgencyFrameRoutes(app, deps = {}) {
 
   app.post('/api/agency-frame/session/dock', route(async (req, res) => {
     const owner = principalKey(req);
-    const session = getOrCreate(owner);
+    getOrCreate(owner);
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     try {
       // Authorizing honesty comes from live probes — never trust caller-supplied bound/live/grant alone.
       const probed = await surfaces();
+      // Re-fetch after await so we mutate the live cache entry (not a detached pre-probe object).
+      const session = getOrCreate(owner);
       const honest = honestForDock(body.surface, probed, body.honest);
       dockSurface(session, {
         slotId: body.slotId,
@@ -150,11 +154,10 @@ export function installAgencyFrameRoutes(app, deps = {}) {
         meta: body.meta,
       });
       touchSession(owner);
+      res.json({ session: publicSession(getSession(owner) || session) });
     } catch (e) {
       res.status(e.status || 400).json({ error: e.message });
-      return;
     }
-    res.json({ session: publicSession(session) });
   }));
 
   app.post('/api/agency-frame/session/undock', route(async (req, res) => {

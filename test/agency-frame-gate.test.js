@@ -346,7 +346,11 @@ test('ungated workflows allowed during session-store outage; carbon refused', ()
   // Corrupt the store so ensureLoaded fails closed.
   writeFileSync(path, 'NOT-JSON', { mode: 0o600 });
   // Force a reload attempt from the bad file.
-  try { reloadSessionsFromDisk(); } catch { /* expected */ }
+  try {
+    reloadSessionsFromDisk();
+  } catch (e) {
+    console.error('expected corrupt-store reload:', e.message);
+  }
 
   const ungated = checkAgencyFrameWorkflowAccess('local', [{ type: 'llm' }, { type: 'text' }]);
   assert.equal(ungated.allowed, true);
@@ -356,11 +360,14 @@ test('ungated workflows allowed during session-store outage; carbon refused', ()
   assert.equal(gated.allowed, false);
   assert.equal(gated.code, 'agency_frame_store');
 
-  // Recover: rewrite a valid empty store and reload.
+  // Recover: rewrite a valid empty store, then ordinary gate checks must retry without reloadSessionsFromDisk().
   const tmp = join(dirname(path), `.sessions.recover.${process.pid}.tmp`);
   writeFileSync(tmp, '{}\n', { mode: 0o600 });
   renameSync(tmp, path);
-  reloadSessionsFromDisk();
-  assert.equal(checkAgencyFrameWorkflowAccess('local', [{ type: 'carbon_encode' }]).code, 'no_session');
+  assert.equal(
+    checkAgencyFrameWorkflowAccess('local', [{ type: 'carbon_encode' }]).code,
+    'no_session',
+    'ordinary gated checks retry after the store recovers',
+  );
   clearAllSessions();
 });
