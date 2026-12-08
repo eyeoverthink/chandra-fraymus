@@ -21,6 +21,7 @@ import { allowedRelative } from './workspace.js';
 import { normalizePlanEntries, PLAN_OPS } from './plan-approval.js';
 import { AgentError, fail } from './schema.js';
 import { beginSandboxedRun, sandboxChildEnv } from '../local-operator.js';
+import { DATA_DIR } from '../config.js';
 import { writeStarterProject, starterNote, fixProjectEsm, importProblems, retryGoal, createFilesGoal, filesMentioned } from './app-starter.js';
 
 const TERMINAL_RUN = new Set(['completed', 'failed', 'cancelled']);
@@ -34,9 +35,50 @@ function minimalEnv(extra = {}) {
   for (const key of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'LANG', 'ComSpec', 'PATHEXT']) if (process.env[key]) env[key] = process.env[key];
   return sandboxChildEnv({ ...env, ...extra });   // r5 R5-1: marker on, never the operator secret or an API token
 }
+/**
+ * An empty folder outside every project, used as core.hooksPath (r6 review I-2): a sandboxed test can write anything
+ * inside the project — .git/hooks included — and the builder's own `git add`/`commit` run unsandboxed afterwards, so
+ * the project's hooks are never run. (`--no-verify` alone skips only pre-commit/commit-msg; post-commit still ran.)
+ */
+export const EMPTY_HOOKS_DIR = path.join(DATA_DIR, 'app-builder', 'no-hooks');
+/** Config the builder's git always overrides on the command line (command-line -c beats the repository's .git/config). */
+export const GIT_SAFE_CONFIG = ['core.fsmonitor=false', 'core.autocrlf=false', `core.hooksPath=${EMPTY_HOOKS_DIR.replace(/\\/g, '/')}`, 'commit.gpgsign=false', 'tag.gpgsign=false', 'core.sshCommand=', 'protocol.allow=never'];
 export async function defaultGit(args, cwd) {
-  const argv = ['-c', 'core.fsmonitor=false', '-c', 'core.autocrlf=false', '-c', 'user.name=Chandra App Builder', '-c', 'user.email=app-builder@chandra.local', ...args];
-  return runFile('git', argv, { cwd, timeout: 60_000, env: minimalEnv({ GIT_TERMINAL_PROMPT: '0' }), maxBuffer: 4 * 1024 * 1024 });
+  await fs.mkdir(EMPTY_HOOKS_DIR, { recursive: true });
+  const argv = [...GIT_SAFE_CONFIG.flatMap(c => ['-c', c]), '-c', 'user.name=Chandra App Builder', '-c', 'user.email=app-builder@chandra.local', ...args];
+  return runFile('git', argv, { cwd, timeout: 60_000, env: minimalEnv({ GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1' }), maxBuffer: 4 * 1024 * 1024 });
+}
+
+/**
+ * r6 review I-2: what in a project decides what git RUNS — .git/config (filters, hooksPath, gpg.program, includes …),
+ * .git/config.worktree, .git/info/attributes, .git/commondir, whether .git is still a folder, the hooks folder, and every
+ * .gitattributes in the tree (a filter attribute names a driver the config defines). Hashed before and after the
+ * sandboxed test run; if any of it changed, the builder refuses to run git there again.
+ */
+export async function gitControlSnapshot(cwd) {
+  const out = {};
+  const hash = buf => createHash('sha256').update(buf).digest('hex');
+  const one = async rel => { try { out[rel] = hash(await fs.readFile(path.join(cwd, rel))); } catch (e) { out[rel] = e.code === 'ENOENT' ? null : `error:${e.code}`; } };
+  try { const st = await fs.lstat(path.join(cwd, '.git')); out['.git'] = st.isDirectory() ? 'dir' : st.isSymbolicLink() ? 'symlink' : 'file'; } catch { out['.git'] = null; }
+  for (const rel of ['.git/config', '.git/config.worktree', '.git/info/attributes', '.git/commondir']) await one(rel);
+  try { out['.git/hooks/'] = (await fs.readdir(path.join(cwd, '.git', 'hooks'))).filter(n => !n.endsWith('.sample')).sort().join(','); } catch { out['.git/hooks/'] = null; }
+  const walk = async (dir, rel, depth) => {
+    if (depth > 12) return;
+    let entries = [];
+    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.name === '.git' || e.name === 'node_modules') continue;
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) await walk(path.join(dir, e.name), r, depth + 1);
+      else if (e.name === '.gitattributes') await one(r);
+    }
+  };
+  await walk(cwd, '', 0);
+  return out;
+}
+/** The keys whose value differs between two snapshots ([] when nothing that steers git changed). */
+export function gitControlChanges(before, after) {
+  return [...new Set([...Object.keys(before || {}), ...Object.keys(after || {})])].filter(k => (before?.[k] ?? null) !== (after?.[k] ?? null)).sort();
 }
 /**
  * The argv that runs a project's tests under Node's permission model (gauntlet r4 security V-1: model-written `npm test`
@@ -409,7 +451,7 @@ export function describeBuild({ project, milestones, runTests, installDependenci
   if (installDependencies) lines.push(`Before tests: run "npm install --ignore-scripts" in ${project}/ (downloads packages from the npm registry; their install scripts are not run).`);
   lines.push('After each milestone its files are checked (declared files exist and changed, no failed write left behind, JavaScript parses with "node --check", which runs nothing, and imports match what the other files export). A planned file the model did not create gets one extra "create" step first. Simple require()/module.exports in this ES-module project is rewritten to import/export by the builder and reported. A milestone that fails the check is retried once with the same paths, in a fresh, smaller context.');
   if (modelSwap?.allowed) lines.push('Model swap is on (operator setting CHANDRA_ALLOW_MODEL_SWAP=1): before the first load of this build\'s model, other models on that machine may be unloaded; each swap is recorded in the model pool status.');
-  if (runTests) lines.push(`After the last milestone: run the project's tests ("node --test") in ${project}/ on this computer under Node's permission model (${sandbox}): the model-written tests can read and write only ${project}/, cannot start programs (no PowerShell, no npm), worker threads or native addons, and get no environment beyond PATH and a temp folder inside the project. They CAN use the network (their app listens on a local port). ${fixRounds === 0 ? 'If they fail, the failure is reported; no fix milestone runs.' : `If they fail, ${fixRounds === 1 ? 'one fix milestone runs' : `up to ${fixRounds} fix milestones run`} with the same paths and tests run once more after each.`}`);
+  if (runTests) lines.push(`After the last milestone: run the project's tests ("node --test") in ${project}/ on this computer under Node's permission model (${sandbox}): the model-written tests can read and write only ${project}/, cannot start programs (no PowerShell, no npm), worker threads or native addons, and get no environment beyond PATH and a temp folder inside the project. They get no network at all (their own app's HTTP server is served to them in-process), and git hooks or config they write are never run (the build stops if they change them). ${fixRounds === 0 ? 'If they fail, the failure is reported; no fix milestone runs.' : `If they fail, ${fixRounds === 1 ? 'one fix milestone runs' : `up to ${fixRounds} fix milestones run`} with the same paths and tests run once more after each.`}`);
   lines.push('Any write outside these paths, and any other approval-gated tool, still stops and asks.');
   return lines;
 }
@@ -788,7 +830,16 @@ Write every file the milestone lists. Write complete, working code with no place
     const fixRounds = request.fixRounds ?? 1;
     result.testRuns = [];
     for (let round = 0; round <= fixRounds; round++) {
+      const gitBefore = await gitControlSnapshot(cwd);
       const tested = await npm('test', cwd);
+      // r6 review I-2: the model-written tests may have written .git/config, hooks or .gitattributes; the next step would
+      // be an unsandboxed `git add`/`commit` here. Stop instead, and say what changed.
+      const gitTampered = gitControlChanges(gitBefore, await gitControlSnapshot(cwd));
+      if (gitTampered.length) {
+        result.tests = { ran: true, host: true, sandboxed: Boolean(tested.sandbox), round, ok: false, gitTampered, output: tail(`${tested.stdout}\n${tested.stderr}`) };
+        result.testRuns.push({ round, ok: false, gitTampered });
+        return save({ status: 'failed', error: `The project's tests changed what git would run (${gitTampered.join(', ')}); nothing more is committed in ${request.project}/. Inspect and remove those changes by hand.` });
+      }
       // Fix rounds see only these, the model's own tests. Hidden acceptance tests (scripts/app-bench.mjs) run after the build.
       result.tests = { ran: true, host: true, sandboxed: Boolean(tested.sandbox), ...(tested.sandbox ? { sandbox: tested.sandbox } : {}), round, ok: tested.ok, exitCode: tested.exitCode, ...(tested.timedOut ? { timedOut: true } : {}), output: tail(`${tested.stdout}\n${tested.stderr}`) };
       result.testRuns.push({ round, ok: tested.ok, exitCode: tested.exitCode, ...(tested.timedOut ? { timedOut: true } : {}) });

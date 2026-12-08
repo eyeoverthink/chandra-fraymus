@@ -3,7 +3,7 @@ import { IS_LOOPBACK_BIND, LOCAL_ORIGINS, PRODUCTION } from '../config.js';
 import { db } from '../db.js';
 import { isLoopbackRemote } from '../local-http.js';
 import { receiptForAdminWrite } from '../fleet/receipts.js';
-import { OPERATOR_HEADER, INTERNAL_HEADER, operatorSecretMatches, internalSecretMatches, uiCookieMatches, sandboxedRunsActive } from '../local-operator.js';
+import { OPERATOR_HEADER, INTERNAL_HEADER, operatorSecretMatches, internalSecretMatches, uiCookieMatches, uiHeaderMatches, pathKeyMatches, sandboxedRunsActive } from '../local-operator.js';
 
 export const SCOPES = ['read', 'run', 'admin'];
 const now = () => Date.now();
@@ -116,25 +116,33 @@ export function localAdminWriteProblem(req) {
   // r6 H-2: the header is forgeable by any local process; the HttpOnly SameSite=Strict page cookie is what marks
   // Chandra's own page (server/local-operator.js). An Origin, when sent, must be one of ours (localBoundary checks too).
   if (!uiCookieMatches(req)) return "no Chandra page cookie (reload Chandra's page; Sec-Fetch-Site alone is forgeable)";
+  // r6 review I-3: a cookie reaches every port on 127.0.0.1, so another local web server the browser visits sees it.
+  // The X-Chandra-UI header token is held in Chandra's own page (origin-scoped storage, port included) and sent by it.
+  if (!uiHeaderMatches(req)) return "no X-Chandra-UI page token (the cookie alone is readable by any local port's server; reload Chandra's page)";
   if (h.origin != null && !LOCAL_ORIGINS.has(String(h.origin))) return 'Origin is not one of this server\'s';
   if (sandboxedRunsActive() > 0) return 'a sandboxed app test is running; browser admin writes wait for it, or send the X-Chandra-Operator secret';
   return null;
 }
 
 /**
- * Gauntlet r6 H-1 (2026-12-08): while a sandboxed app test runs, a tokenless loopback request — read, run or admin,
- * HTTP or WebSocket — must show it is not that child: this boot's operator secret, the server's own X-Chandra-Internal
- * self-call header, or Chandra's page cookie with Sec-Fetch-Site: same-origin (no cookie is issued during the window).
- * The child has none of these (its env is scrubbed, data/keys is outside its --allow-fs-read, and it has no network in
- * the first place). Returns the reason, or null when the request may pass. A request with a valid token never gets here.
+ * Gauntlet r6 H-1 (2026-12-08): while a sandboxed app test runs, a tokenless loopback WRITE (any non-safe method) must
+ * show it is not that child: this boot's operator secret, the server's own X-Chandra-Internal self-call header, a
+ * path-scoped job key (e.g. the Make studio's Python TTS child, STUDIO_TTS_TOKEN), or Chandra's page (cookie + X-Chandra-UI
+ * + Sec-Fetch-Site: same-origin; nothing is issued during the window). The child has none of these (its env is
+ * scrubbed, data/keys is outside its --allow-fs-read, and it has no network in the first place).
+ * r6 review I-1: reads (GET/HEAD/OPTIONS) and WebSocket upgrades are NOT gated: the window used to 403 every tokenless
+ * local client (the extension socket, Vite panels, other sessions' scripts, headless /sites renders) for minutes.
+ * Returns the reason, or null when the request may pass. A request with a valid token never gets here.
  */
 export function sandboxWindowProblem(req) {
   if (sandboxedRunsActive() === 0) return null;
+  if (SAFE_METHODS.has(String(req?.method || '').toUpperCase())) return null;
   const h = req?.headers || {};
   if (h[OPERATOR_HEADER] != null && operatorSecretMatches(String(h[OPERATOR_HEADER]))) return null;
   if (h[INTERNAL_HEADER] != null && internalSecretMatches(String(h[INTERNAL_HEADER]))) return null;
-  if (uiCookieMatches(req) && String(h['sec-fetch-site'] ?? '').toLowerCase() === 'same-origin') return null;
-  return 'a sandboxed app test is running: requests without a token must carry the operator secret or come from Chandra\'s page';
+  if (pathKeyMatches(req)) return null;
+  if (uiCookieMatches(req) && uiHeaderMatches(req) && String(h['sec-fetch-site'] ?? '').toLowerCase() === 'same-origin') return null;
+  return 'a sandboxed app test is running: writes without a token must carry the operator secret or come from Chandra\'s page';
 }
 
 /** Who an admin write is credited to: the token's principal, else the local operator and the path it used. */
@@ -232,11 +240,7 @@ export function extensionKeyOk(req) {
  * /ws/extension needs the pairing key (not a Bearer token) whenever auth is required.
  */
 export function authorizeUpgrade(req, pathname) {
-  if (!authRequired(req)) {
-    const principal = wsBearer(req) || null;
-    if (!principal && sandboxWindowProblem(req)) return { ok: false, status: 403 };   // r6 H-1
-    return { ok: true, principal };
-  }
+  if (!authRequired(req)) return { ok: true, principal: wsBearer(req) || null };   // r6 review I-1: upgrades are not gated by the sandbox window
   if (pathname === '/ws/extension') return extensionKeyOk(req) ? { ok: true, principal: null } : { ok: false, status: 401 };
   const principal = wsBearer(req);
   return principal ? { ok: true, principal } : { ok: false, status: 401 };

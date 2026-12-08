@@ -122,6 +122,21 @@ export function uiCookieIssueProblem(req) {
 export function uiCookieHeader() {
   return `${UI_COOKIE}=${uiCookieValue()}; Path=/; HttpOnly; SameSite=Strict`;
 }
+// r6 review I-3: cookies are not port-scoped, so any server on 127.0.0.1:<other port> the browser visits receives
+// chandra_ui. Tokenless browser admin writes therefore also need X-Chandra-UI: a second HMAC that only Chandra's page
+// holds — handed out in the JSON body of /api/ui/session (readable only by same-origin script) or, with pairing on, in
+// the URL fragment of the pairing redirect (never sent to any server) — and kept in origin-scoped storage.
+export const UI_HEADER = 'x-chandra-ui';
+/** This boot's page header token (distinct from the cookie). */
+export function uiHeaderToken() {
+  return createHmac('sha256', operatorSecret()).update('chandra-ui-header/v1').digest('base64url');
+}
+/** Constant-time: does the request carry this boot's X-Chandra-UI token? */
+export function uiHeaderMatches(req) {
+  const given = req?.headers?.[UI_HEADER];
+  if (typeof given !== 'string' || !given) return false;
+  return timingSafeEqual(sha(given.trim()), sha(uiHeaderToken()));
+}
 /** Set the UI cookie on res when this request may have it; returns whether it was set. */
 export function issueUiCookie(req, res) {
   if (uiCookieIssueProblem(req)) return false;
@@ -165,8 +180,34 @@ export function installSelfFetchCredentials(port) {
     if (!isSelfUrl(url, port)) return base(input, init);
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
     if (!headers.has(INTERNAL_HEADER)) headers.set(INTERNAL_HEADER, internalSecret());
-    return base(input, { ...init, headers });
+    // r6 review M-a: never follow a redirect with the secret attached (fetch keeps custom headers across origins)
+    return base(input, { ...init, headers, redirect: 'manual' });
   };
+}
+
+// ── path-scoped job keys (r6 review I-1) ──────────────────────────────────────────────────────────────────────────
+// A child Chandra starts that must call back one route of its own (the Make studio's Python TTS child POSTs each line
+// to /api/studio/create/voice/<job>) gets a random key valid for that one path prefix, for a limited time, presented as
+// `Authorization: Bearer <key>` (the studio's STUDIO_TTS_TOKEN). It only passes the sandbox-window rule for writes on
+// that path; it is not an API token (verifyBearer never accepts it) and grants no scope.
+const pathKeys = new Map();   // sha256(key) hex -> { prefix, expires }
+const keyId = k => sha(k).toString('hex');
+/** Mint a key for one path prefix; call the returned revoke() when the child is done. */
+export function mintPathKey(prefix, ttlMs = 30 * 60_000) {
+  const key = `cpk_${randomBytes(24).toString('base64url')}`;
+  const id = keyId(key);
+  pathKeys.set(id, { prefix: String(prefix), expires: Date.now() + Math.max(1_000, Number(ttlMs) || 0) });
+  return { key, revoke: () => { pathKeys.delete(id); } };
+}
+/** Does this request carry a live path key for its own path? */
+export function pathKeyMatches(req) {
+  const m = /^Bearer\s+(cpk_[A-Za-z0-9_-]{20,})\s*$/.exec(String(req?.headers?.authorization || ''));
+  if (!m) return false;
+  const k = pathKeys.get(keyId(m[1]));
+  if (!k) return false;
+  if (k.expires < Date.now()) { pathKeys.delete(keyId(m[1])); return false; }
+  const p = String((req.baseUrl || '') + (req.path || '') || req.originalUrl || req.url || '').split('?')[0];
+  return p === k.prefix || p.startsWith(k.prefix.endsWith('/') ? k.prefix : `${k.prefix}/`);
 }
 
 /** Env for a sandboxed child: the marker on, and no operator secret or API token even if the caller passed one. */

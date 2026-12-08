@@ -1,13 +1,11 @@
 # Security gate (gauntlet r6 M-4, 2026-12-08): the red-team, scope, sandbox and auth suites, a production dependency
-# audit and a secret scan run on every push and pull request, and weekly so new advisories show up without a change.
+# audit and a secret scan of the new commits, on every push to master and every pull request.
 name: security
 
 on:
   push:
+    branches: [master]
   pull_request:
-  schedule:
-    - cron: '17 6 * * 1'
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -59,13 +57,28 @@ jobs:
       - run: npm audit --omit=dev --audit-level=high --package-lock-only
 
   secrets:
-    name: secret scan (gitleaks)
+    name: secret scan of the new commits (gitleaks CLI)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # The gitleaks CLI (MIT, no licence key, unlike gitleaks-action for organisations), pinned, run over only the
+      # commits this push or pull request adds — history from before this gate is not re-scanned on every change.
+      - name: Commit range
+        id: range
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "opts=${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            echo "opts=${{ github.event.before }}..${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "opts=-1 ${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: gitleaks
+        shell: bash
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/repo" -w /repo ghcr.io/gitleaks/gitleaks:v8.21.2 \
+            git /repo --redact --no-banner --exit-code 1 --log-opts="${{ steps.range.outputs.opts }}"

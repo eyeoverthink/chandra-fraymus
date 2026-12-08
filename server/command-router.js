@@ -1,3 +1,4 @@
+import { PORT } from './config.js';
 import { startRun, listAgents } from './fleet/runtime.js';
 import { guardCommandInput } from './integrity/guard-tasks.js';
 import { assessSituation, arenaChallenge, setLensMode, getLensMode } from './intelligence/perspective.js';
@@ -162,11 +163,11 @@ export function installCommandRouter(app, { broadcast, startRun: start = startRu
         if (pipelineName === 'workflow') {
           const name = arg.trim();
           if (!name) return res.json({ type: 'error', error: 'Workflow name required: run workflow "name"' });
-          const wfRes = await fetch(`http://127.0.0.1:${process.env.PORT || 8787}/api/workflows`, { headers: asCaller() });
+          const wfRes = await fetch(`http://127.0.0.1:${PORT}/api/workflows`, { headers: asCaller() });
           const { workflows } = await wfRes.json();
           const wf = (workflows || []).find(w => w.name?.toLowerCase() === name.toLowerCase());
           if (!wf) return res.json({ type: 'error', error: `Workflow "${name}" not found` });
-          const runRes = await fetch(`http://127.0.0.1:${process.env.PORT || 8787}/api/workflows/${wf.id}/run`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...asCaller() }, body: '{}' });
+          const runRes = await fetch(`http://127.0.0.1:${PORT}/api/workflows/${wf.id}/run`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...asCaller() }, body: '{}' });
           const result = await runRes.json();
           broadcast('event', { source: 'workflow', workflow: wf.name, action: 'started' });
           return res.json({ type: 'workflow_run', workflowId: wf.id, workflowName: wf.name, result });
@@ -203,7 +204,7 @@ export function installCommandRouter(app, { broadcast, startRun: start = startRu
           const fetchOpts = method === 'GET'
             ? { method: 'GET', headers: asCaller() }
             : { method: 'POST', headers: { 'Content-Type': 'application/json', ...asCaller() }, body: JSON.stringify(body) };
-          const pRes = await fetch(`http://127.0.0.1:${process.env.PORT || 8787}${endpoint}`, fetchOpts);
+          const pRes = await fetch(`http://127.0.0.1:${PORT}${endpoint}`, fetchOpts);
           const result = await pRes.json();
           broadcast('event', { source: 'pipeline', pipeline, action: 'started', arg });
           return res.json({ type: 'pipeline_run', pipeline, runId: result.runId || result.id, result });

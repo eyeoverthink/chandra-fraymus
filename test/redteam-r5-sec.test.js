@@ -16,7 +16,7 @@ import { db } from '../server/db.js';
 import { migrateWorkspaces } from '../server/db-migrate.js';
 migrateWorkspaces(db);
 import { createToken, requireApiAuth, requireScopedApiAuth, apiScopeFor, localAdminWriteProblem } from '../server/mcp/auth.js';
-import { operatorSecret, operatorSecretMatches, readOperatorSecret, operatorHeaders, writeOperatorSecretFile, sandboxChildEnv, beginSandboxedRun, sandboxedRunsActive, SANDBOX_ENV_MARKER, OPERATOR_HEADER, UI_COOKIE, uiCookieValue } from '../server/local-operator.js';
+import { operatorSecret, operatorSecretMatches, readOperatorSecret, operatorHeaders, writeOperatorSecretFile, sandboxChildEnv, beginSandboxedRun, sandboxedRunsActive, SANDBOX_ENV_MARKER, OPERATOR_HEADER, UI_COOKIE, uiCookieValue, UI_HEADER, uiHeaderToken } from '../server/local-operator.js';
 import { runConstrained, permissionTestArgs } from '../server/agent/app-builder.js';
 import * as cp from '../server/media/creation-package.js';
 import { importSite, confirmPlaceholder, listConfirmations, installSiteCmsRoutes, getSite } from '../server/site-cms/index.js';
@@ -87,7 +87,7 @@ test('R5-1: local CLI admin writes use the operator secret; the browser path (sa
   assert.equal((await post('/api/mcp/import', { headers: { [OPERATOR_HEADER]: 'nope' } })).status, 403, 'wrong secret');
   assert.equal((await post('/api/mcp/import', { headers: { [OPERATOR_HEADER]: SECRET } })).status, 200, 'CLI with the secret');
   // r6 H-2: the home screen is Sec-Fetch-Site: same-origin PLUS Chandra's HttpOnly page cookie (and one of our Origins)
-  const home = { 'sec-fetch-site': 'same-origin', origin: [...LOCAL_ORIGINS][0], cookie: `${UI_COOKIE}=${uiCookieValue()}` };
+  const home = { 'sec-fetch-site': 'same-origin', origin: [...LOCAL_ORIGINS][0], cookie: `${UI_COOKIE}=${uiCookieValue()}`, [UI_HEADER]: uiHeaderToken() };
   assert.equal((await post('/api/mcp/import', { headers: home })).status, 200, 'home screen');
   assert.equal((await post('/api/mcp/import', { headers: { 'sec-fetch-site': 'same-origin', origin: base } })).status, 403, 'forged header without the page cookie (r6 H-2)');
   assert.equal((await post('/api/mcp/import', { headers: { ...home, 'sec-fetch-site': 'same-site' } })).status, 403);
@@ -117,7 +117,7 @@ test('R5-1: secret helpers — matches, file owner-only under data/keys, CLI rea
   const req = h => ({ method: 'POST', headers: h });
   assert.match(localAdminWriteProblem(req({})), /Sec-Fetch-Site/);
   assert.match(localAdminWriteProblem(req({ 'sec-fetch-site': 'same-origin' })), /cookie/, 'r6 H-2: the header alone is forgeable');
-  assert.equal(localAdminWriteProblem(req({ 'sec-fetch-site': 'same-origin', cookie: `${UI_COOKIE}=${uiCookieValue()}` })), null);
+  assert.equal(localAdminWriteProblem(req({ 'sec-fetch-site': 'same-origin', cookie: `${UI_COOKIE}=${uiCookieValue()}`, [UI_HEADER]: uiHeaderToken() })), null);
   assert.equal(localAdminWriteProblem({ method: 'GET', headers: {} }), null);
 });
 

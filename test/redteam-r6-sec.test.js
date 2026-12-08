@@ -14,16 +14,18 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import express from 'express';
 import { db } from '../server/db.js';
-import { LOCAL_ORIGINS } from '../server/config.js';
+import { LOCAL_ORIGINS, OLLAMA_URL } from '../server/config.js';
 import { migrateWorkspaces } from '../server/db-migrate.js';
 migrateWorkspaces(db);
 import { createToken, requireScopedApiAuth, installAccessRoutes, localAdminWriteProblem, sandboxWindowProblem, authorizeUpgrade } from '../server/mcp/auth.js';
-import { operatorSecret, beginSandboxedRun, sandboxedRunsActive, uiCookieValue, UI_COOKIE, OPERATOR_HEADER, INTERNAL_HEADER, internalHeaders, installSelfFetchCredentials, isSelfUrl } from '../server/local-operator.js';
+import { operatorSecret, beginSandboxedRun, sandboxedRunsActive, uiCookieValue, UI_COOKIE, UI_HEADER, uiHeaderToken, OPERATOR_HEADER, INTERNAL_HEADER, internalHeaders, installSelfFetchCredentials, isSelfUrl } from '../server/local-operator.js';
 import { runConstrained, permissionTestArgs, sandboxedArgv, defaultNpm } from '../server/agent/app-builder.js';
-import { installStatic, installUiSession, APP_SHELL_CSP } from '../server/static.js';
+import { installStatic, installUiSession, APP_SHELL_CSP, appShellCsp } from '../server/static.js';
 import { installCommandRouter } from '../server/command-router.js';
 import { verifyChain, listReceipts, getReceipt } from '../server/fleet/receipts.js';
 
+let puppeteer = null;
+try { puppeteer = (await import('puppeteer')).default; } catch { /* optional */ }
 const SCRATCH = mkdtempSync(join(tmpdir(), 'r6-sec-'));
 const TOKEN_NAME = 'r6-sec-test';
 after(() => {
@@ -47,6 +49,8 @@ installAccessRoutes(app);
 app.post('/api/mcp/import', (req, res) => { hits.push('mcp'); res.json({ reached: true }); });
 app.post('/api/agent/runs', (_req, res) => { hits.push('run'); res.json({ ok: true }); });
 app.get('/api/viral/settings', (_req, res) => res.json({ secretish: 'settings' }));
+let bounceTo = 'http://127.0.0.1:9/';
+app.get('/api/bounce', (_req, res) => res.redirect(302, bounceTo));
 installCommandRouter(app, { broadcast: () => {}, listAgents: () => [{ id: 'helper', name: 'Helper' }], startRun: (user, agentId, message) => { started.push({ user, agentId, message }); return { runId: `r-${started.length}`, threadId: 't' }; } });
 installUiSession(app);
 installStatic(app, { production: false, partnerDist: DIST, vendoredDist: DIST, distDir: DIST });
@@ -54,10 +58,12 @@ app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }))
 const server = await new Promise(r => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
 after(() => { server.closeAllConnections?.(); server.close(); });
 const PORT = server.address().port, base = `http://127.0.0.1:${PORT}`;
+LOCAL_ORIGINS.add(base);   // as if this test server were Chandra on its configured port (a real browser sends this Origin)
+after(() => LOCAL_ORIGINS.delete(base));
 const call = (method, path, { headers = {}, body, token } = {}) => fetch(base + path, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token.token}` } : {}), ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
 const cookie = `${UI_COOKIE}=${uiCookieValue()}`;
 const UI_ORIGIN = [...LOCAL_ORIGINS][0];   // Chandra's page origin (the test server's own random port is not one)
-const page = { 'sec-fetch-site': 'same-origin', origin: UI_ORIGIN, cookie };
+const page = { 'sec-fetch-site': 'same-origin', origin: UI_ORIGIN, cookie, [UI_HEADER]: uiHeaderToken() };   // Chandra's page: cookie + its X-Chandra-UI token (r6 review I-3)
 
 // ── H-1 ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 test('H-1 PoC: a sandboxed model-written test cannot reach the loopback API (read, run, command) or the internet; its own app still works', async () => {
@@ -110,26 +116,68 @@ test('H-1: the sandboxed argv never carries a network/child/worker grant, and a 
   assert.equal(refused.ok, false); assert.equal(refused.unavailable, true); assert.match(refused.stderr, /--permission/);
 });
 
-test('H-1 server side: while a sandboxed run is active, tokenless loopback read/run/command/WS are 403; token, operator secret, self-call header and the page cookie pass', async () => {
+test('H-1 server side: while a sandboxed run is active, tokenless loopback WRITES are 403; token, operator secret, self-call header and the page pass', async () => {
   const end = beginSandboxedRun();
   try {
-    assert.equal((await call('GET', '/api/viral/settings')).status, 403, 'bare read');
     assert.equal((await call('POST', '/api/agent/runs', { body: {} })).status, 403, 'bare run');
     assert.equal((await call('POST', '/api/command', { body: { text: '@helper hi' } })).status, 403, 'bare command');
-    assert.equal((await call('GET', '/api/viral/settings', { headers: { 'sec-fetch-site': 'same-origin', origin: base } })).status, 403, 'forged browser headers, no cookie');
-    assert.equal((await call('GET', '/api/viral/settings', { headers: { [INTERNAL_HEADER]: 'guess' } })).status, 403, 'wrong self-call secret');
-    assert.equal((await call('GET', '/api/viral/settings', { headers: internalHeaders() })).status, 200, "the server's own self-call");
-    assert.equal((await call('GET', '/api/viral/settings', { headers: { [OPERATOR_HEADER]: SECRET } })).status, 200, 'operator secret');
-    assert.equal((await call('GET', '/api/viral/settings', { headers: page })).status, 200, "Chandra's page (cookie from before the run)");
+    assert.equal((await call('POST', '/api/agent/runs', { headers: { 'sec-fetch-site': 'same-origin', origin: UI_ORIGIN }, body: {} })).status, 403, 'forged browser headers, no cookie');
+    assert.equal((await call('POST', '/api/agent/runs', { headers: { 'sec-fetch-site': 'same-origin', origin: UI_ORIGIN, cookie }, body: {} })).status, 403, 'cookie without the page token');
+    assert.equal((await call('POST', '/api/agent/runs', { headers: { [INTERNAL_HEADER]: 'guess' }, body: {} })).status, 403, 'wrong self-call secret');
+    assert.equal((await call('POST', '/api/agent/runs', { headers: internalHeaders(), body: {} })).status, 200, "the server's own self-call");
+    assert.equal((await call('POST', '/api/agent/runs', { headers: { [OPERATOR_HEADER]: SECRET }, body: {} })).status, 200, 'operator secret');
+    assert.equal((await call('POST', '/api/agent/runs', { headers: page, body: {} })).status, 200, "Chandra's page (cookie + token from before the run)");
     assert.equal((await call('POST', '/api/agent/runs', { token: runner, body: {} })).status, 200, 'a run token');
-    assert.equal((await call('GET', '/api/ui/session')).status, 403, 'no page cookie is handed out during the window');
-    assert.deepEqual(authorizeUpgrade({ headers: {}, socket: { remoteAddress: '127.0.0.1' } }, '/ws'), { ok: false, status: 403 }, 'bare WebSocket upgrade');
-    assert.equal(authorizeUpgrade({ headers: { [OPERATOR_HEADER]: SECRET }, socket: { remoteAddress: '127.0.0.1' } }, '/ws').ok, true);
-    assert.match(sandboxWindowProblem({ headers: {} }), /sandboxed app test/);
+    assert.equal((await call('GET', '/api/ui/session')).status, 403, 'no page cookie or token is handed out during the window');
+    assert.match(sandboxWindowProblem({ method: 'POST', headers: {} }), /sandboxed app test/);
   } finally { end(); }
-  assert.equal((await call('GET', '/api/viral/settings')).status, 200, 'bare read open again after the run');
-  assert.equal((await call('POST', '/api/agent/runs', { body: {} })).status, 200, 'bare run-scope write open again');
-  assert.equal(authorizeUpgrade({ headers: {}, socket: { remoteAddress: '127.0.0.1' } }, '/ws').ok, true);
+  assert.equal((await call('POST', '/api/agent/runs', { body: {} })).status, 200, 'bare run-scope write open again after the run');
+});
+
+test('r6 review I-1: during an app test, tokenless reads and WebSocket upgrades keep working (extension, Vite panels, scripts, /sites renders)', async () => {
+  const end = beginSandboxedRun();
+  try {
+    assert.equal((await call('GET', '/api/viral/settings')).status, 200, 'a tokenless GET');
+    assert.equal((await fetch(`${base}/api/viral/settings`, { method: 'HEAD' })).status, 200, 'HEAD');
+    assert.equal(authorizeUpgrade({ headers: {}, socket: { remoteAddress: '127.0.0.1' } }, '/ws').ok, true, '/ws');
+    assert.equal(authorizeUpgrade({ headers: {}, socket: { remoteAddress: '127.0.0.1' } }, '/ws/extension').ok, true, '/ws/extension');
+    assert.equal(sandboxWindowProblem({ method: 'GET', headers: {} }), null);
+  } finally { end(); }
+});
+
+test('r6 review I-1: a voiced Make during an app test works — the studio child\'s STUDIO_TTS_TOKEN passes for its own voice route only', async () => {
+  const { studioChildEnv } = await import('../server/media/make.js');
+  const voiced = [];
+  const studio = express();
+  studio.use('/api', requireScopedApiAuth());
+  studio.use(express.json());
+  studio.post('/api/studio/create/voice/:id', (req, res) => { voiced.push(req.params.id); res.type('audio/wav').send(Buffer.from('RIFF')); });
+  studio.post('/api/studio/create/:id/cancel', (req, res) => res.json({ cancelled: req.params.id }));
+  const s = await new Promise(r => { const x = studio.listen(0, '127.0.0.1', () => r(x)); });
+  const at = p => `http://127.0.0.1:${s.address().port}${p}`;
+  const { env, revoke } = studioChildEnv('job-r6', { port: s.address().port });
+  try {
+    assert.match(env.STUDIO_TTS_TOKEN, /^cpk_/);
+    assert.equal(new URL(env.STUDIO_TTS_URL).pathname, '/api/studio/create/voice/job-r6');
+    for (const k of ['CHANDRA_OPERATOR_SECRET', 'MCP_ADMIN_TOKEN', 'CHANDRA_API_TOKEN']) assert.equal(env[k], undefined, k);
+    // what studio/tts.py HttpTTS sends: POST {"text","voice"} with Authorization: Bearer $STUDIO_TTS_TOKEN
+    const say = (url, token) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify({ text: 'hello', voice: '' }) });
+    const end = beginSandboxedRun();
+    try {
+      assert.equal((await say(at('/api/studio/create/voice/job-r6'), env.STUDIO_TTS_TOKEN)).status, 200, 'the voice callback passes during an app test');
+      assert.equal((await say(at('/api/studio/create/voice/job-r6'))).status, 403, 'without the key it is a bare write in the window');
+      assert.equal((await say(at('/api/studio/create/voice/other-job'), env.STUDIO_TTS_TOKEN)).status, 403, 'not for another job');
+      assert.equal((await say(at('/api/studio/create/job-r6/cancel'), env.STUDIO_TTS_TOKEN)).status, 403, 'not for another route');
+      assert.equal((await say(at('/api/studio/create/voice/job-r6x'), env.STUDIO_TTS_TOKEN)).status, 403, 'not a prefix trick');
+    } finally { end(); }
+    revoke();
+    const end2 = beginSandboxedRun();
+    try { assert.equal((await say(at('/api/studio/create/voice/job-r6'), env.STUDIO_TTS_TOKEN)).status, 403, 'revoked when the child is gone'); }
+    finally { end2(); }
+    assert.deepEqual(voiced, ['job-r6']);
+    const { verifyBearer } = await import('../server/mcp/auth.js');
+    assert.equal(verifyBearer(`Bearer ${env.STUDIO_TTS_TOKEN}`), null, 'the key is not an API token');
+  } finally { revoke(); s.close(); }
 });
 
 test("H-1: the server's own fetch to its own port carries X-Chandra-Internal; other URLs do not", async () => {
@@ -141,13 +189,18 @@ test("H-1: the server's own fetch to its own port carries X-Chandra-Internal; ot
   const probe = express();
   probe.get('/h', (req, res) => { seen.push(req.headers[INTERNAL_HEADER] ?? null); res.end('ok'); });
   const other = await new Promise(r => { const s = probe.listen(0, '127.0.0.1', () => r(s)); });
+  bounceTo = `http://127.0.0.1:${other.address().port}/h`;
   try {
     installSelfFetchCredentials(PORT);
     const end = beginSandboxedRun();
-    try { assert.equal((await fetch(`${base}/api/viral/settings`)).status, 200, 'a self-call passes the window'); }
+    try { assert.equal((await fetch(`${base}/api/agent/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 200, 'a self-call write passes the window'); }
     finally { end(); }
     await fetch(`http://127.0.0.1:${other.address().port}/h`);
     assert.deepEqual(seen, [null], 'another port never sees the header');
+    // r6 review M-a: a self-call that is redirected elsewhere is not followed with the secret attached
+    const bounced = await fetch(`${base}/api/bounce`);
+    assert.equal(bounced.status, 302, 'the redirect is returned, not followed');
+    assert.deepEqual(seen, [null], 'the redirect target never saw the header');
   } finally { other.close(); }
 });
 
@@ -172,19 +225,60 @@ test("H-2: Chandra's page load sets an HttpOnly SameSite=Strict cookie, and with
   assert.match(set, new RegExp(`^${UI_COOKIE}=`)); assert.match(set, /HttpOnly/); assert.match(set, /SameSite=Strict/); assert.match(set, /Path=\//);
   assert.ok(!set.includes(SECRET), 'the cookie is derived; the operator secret never reaches the browser');
   const jar = set.split(';')[0];
+  assert.match(await res.text(), /^<!doctype html><title>Chandra<\/title>|<script src="\/partner\/__chandra-ui\.js"><\/script>/, 'the page loads the page-token script');
+  // the page's script asks /api/ui/session for its X-Chandra-UI token (JSON body: readable only by same-origin script)
+  const s = await fetch(`${base}/api/ui/session`, { headers: { 'sec-fetch-site': 'same-origin', cookie: jar } });
+  assert.equal(s.status, 200); assert.match(s.headers.get('set-cookie') || '', /HttpOnly; SameSite=Strict/);
+  const { uiToken } = await s.json();
+  assert.equal(uiToken, uiHeaderToken()); assert.notEqual(uiToken, jar.split('=')[1], 'the header token is not the cookie');
   hits.length = 0;
-  const ui = { 'sec-fetch-site': 'same-origin', origin: UI_ORIGIN, cookie: jar };
-  assert.equal((await call('POST', '/api/mcp/import', { headers: ui, body: { name: 'ok' } })).status, 200, 'UI admin write with the cookie');
+  const ui = { 'sec-fetch-site': 'same-origin', origin: UI_ORIGIN, cookie: jar, [UI_HEADER]: uiToken };
+  assert.equal((await call('POST', '/api/mcp/import', { headers: ui, body: { name: 'ok' } })).status, 200, 'UI admin write: cookie + page token');
   const made = await call('POST', '/api/access/tokens', { headers: ui, body: { name: TOKEN_NAME, scopes: ['read'] } });
   assert.equal(made.status, 200, await made.clone().text());
   assert.equal((await call('POST', '/api/mcp/import', { headers: { [OPERATOR_HEADER]: SECRET } })).status, 200, 'scripts keep the operator-secret header path');
-  assert.equal((await call('POST', '/api/mcp/import', { headers: { cookie: jar } })).status, 403, 'the cookie without Sec-Fetch-Site: same-origin is not the browser path');
-  // the Vite dev page asks for it instead
-  const s = await fetch(`${base}/api/ui/session`, { headers: { 'sec-fetch-site': 'same-origin' } });
-  assert.equal(s.status, 200); assert.match(s.headers.get('set-cookie') || '', /HttpOnly; SameSite=Strict/);
+  assert.equal((await call('POST', '/api/mcp/import', { headers: { cookie: jar, [UI_HEADER]: uiToken } })).status, 403, 'without Sec-Fetch-Site: same-origin it is not the browser path');
   const req = h => ({ method: 'POST', headers: h });
   assert.match(localAdminWriteProblem(req({ 'sec-fetch-site': 'same-origin' })), /cookie/);
-  assert.equal(localAdminWriteProblem(req({ 'sec-fetch-site': 'same-origin', cookie: jar })), null);
+  assert.equal(localAdminWriteProblem(req({ 'sec-fetch-site': 'same-origin', cookie: jar, [UI_HEADER]: uiToken })), null);
+});
+
+test('r6 review I-3: the cookie alone (which any 127.0.0.1 port receives) is 403; cookie + X-Chandra-UI is 200', async () => {
+  hits.length = 0;
+  const cookieOnly = { 'sec-fetch-site': 'same-origin', origin: UI_ORIGIN, cookie };
+  assert.equal((await call('POST', '/api/mcp/import', { headers: cookieOnly, body: { name: 'x' } })).status, 403, 'cookie alone');
+  assert.equal((await call('POST', '/api/access/tokens', { headers: cookieOnly, body: { name: 'pwn', scopes: ['admin'] } })).status, 403, 'cookie alone cannot mint');
+  assert.equal((await call('POST', '/api/mcp/import', { headers: { ...cookieOnly, [UI_HEADER]: 'guess' } })).status, 403, 'a guessed page token');
+  assert.equal((await call('POST', '/api/mcp/import', { headers: { 'sec-fetch-site': 'same-origin', origin: UI_ORIGIN, [UI_HEADER]: uiHeaderToken() } })).status, 403, 'page token without the cookie');
+  assert.equal(hits.length, 0);
+  assert.equal((await call('POST', '/api/mcp/import', { headers: { ...cookieOnly, [UI_HEADER]: uiHeaderToken() }, body: { name: 'x' } })).status, 200, 'cookie + page token');
+});
+
+test('r6 review I-3: the real UI flow in a browser — the page script gets its token and admin writes work; another port\'s page cannot', { skip: !puppeteer && 'puppeteer unavailable' }, async () => {
+  const browser = await puppeteer.launch({ headless: true });
+  try {
+    hits.length = 0;
+    const tab = await browser.newPage();
+    await tab.goto(`${base}/partner/`);
+    const got = await tab.evaluate(async () => { const r = await fetch('/api/mcp/import', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"name":"ui"}' }); return { status: r.status, text: await r.text() }; });
+    assert.equal(got.status, 200, `Chandra's page (script + cookie) does the admin write: ${got.text}`);
+    assert.equal(hits.length, 1);
+    assert.equal(await tab.evaluate(() => localStorage.getItem('chandra-ui-token')), uiHeaderToken(), 'the token is kept in origin-scoped storage');
+    // a page on another 127.0.0.1 port receives the cookie, but neither its server nor its script holds the page token
+    const evil = express();
+    let cookieSeen = null;
+    evil.get('/', (req, res) => { cookieSeen = req.headers.cookie || null; res.type('html').send('<!doctype html><p>other app</p>'); });
+    const es = await new Promise(r => { const x = evil.listen(0, '127.0.0.1', () => r(x)); });
+    try {
+      const other = await browser.newPage();
+      await other.goto(`http://127.0.0.1:${es.address().port}/`);
+      assert.match(String(cookieSeen), new RegExp(`${UI_COOKIE}=`), 'the cookie does reach another port (the I-3 premise)');
+      assert.equal(await other.evaluate(() => localStorage.getItem('chandra-ui-token')), null, 'but not the page token');
+      // the other port's server replays the cookie with forged browser headers: refused
+      assert.equal((await call('POST', '/api/mcp/import', { headers: { 'sec-fetch-site': 'same-origin', origin: UI_ORIGIN, cookie: cookieSeen } })).status, 403);
+    } finally { es.close(); }
+    assert.equal(hits.length, 1);
+  } finally { await browser.close(); }
 });
 
 test('H-2: with CHANDRA_UI_PAIRING=1 the page cookie needs the operator secret (shared / multi-user hosts)', async () => {
@@ -195,7 +289,7 @@ test('H-2: with CHANDRA_UI_PAIRING=1 the page cookie needs the operator secret (
     assert.equal((await fetch(`${base}/api/ui/session`, { headers: { 'sec-fetch-site': 'same-origin' } })).status, 403);
     const paired = await fetch(`${base}/partner/?pair=${encodeURIComponent(SECRET)}`, { redirect: 'manual' });
     assert.equal(paired.status, 303, 'the secret is not left in the address bar');
-    assert.equal(paired.headers.get('location'), '/partner/');
+    assert.equal(paired.headers.get('location'), `/partner/#chandra-ui=${encodeURIComponent(uiHeaderToken())}`, 'the page token rides in the fragment, never sent to a server');
     assert.match(paired.headers.get('set-cookie') || '', new RegExp(`^${UI_COOKIE}=${uiCookieValue()};`));
     const wrong = await fetch(`${base}/partner/?pair=nope`, { redirect: 'manual' });
     assert.equal(wrong.headers.get('set-cookie'), null);
@@ -262,6 +356,11 @@ test('M-3: the app shell carries a strict Content-Security-Policy', async () => 
   for (const d of ["default-src 'self'", "script-src 'self'", "object-src 'none'", "frame-ancestors 'none'", "base-uri 'self'"]) assert.ok(csp.includes(d), d);
   assert.doesNotMatch(csp, /script-src[^;]*'unsafe-(inline|eval)'/, 'no inline or eval script');
   assert.doesNotMatch(csp, /(^|;)\s*default-src[^;]*\*/, 'no wildcard default');
+  // r6 review M-d: the Ollama connect-src comes from OLLAMA_URL
+  assert.match(appShellCsp('http://127.0.0.1:11434'), /connect-src 'self' http:\/\/127\.0\.0\.1:11434 http:\/\/localhost:11434;/);
+  assert.match(appShellCsp('http://10.0.0.5:11500/'), /connect-src 'self' http:\/\/10\.0\.0\.5:11500;/);
+  assert.match(appShellCsp('not a url'), /connect-src 'self';/);
+  assert.equal(APP_SHELL_CSP, appShellCsp(OLLAMA_URL));
   const prod = express();
   installStatic(prod, { production: true, partnerDist: DIST, vendoredDist: DIST, distDir: DIST });
   const s = await new Promise(r => { const x = prod.listen(0, '127.0.0.1', () => r(x)); });

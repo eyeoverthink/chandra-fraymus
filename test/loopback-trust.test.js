@@ -9,7 +9,7 @@ import { db } from '../server/db.js';
 import { migrateWorkspaces } from '../server/db-migrate.js';
 migrateWorkspaces(db);
 import { createToken, requireScopedApiAuth, loopbackTrusted, authRequired } from '../server/mcp/auth.js';
-import { operatorSecret, UI_COOKIE, uiCookieValue } from '../server/local-operator.js';
+import { operatorSecret, UI_COOKIE, uiCookieValue, UI_HEADER, uiHeaderToken } from '../server/local-operator.js';
 import { LOCAL_ORIGINS } from '../server/config.js';
 const { installFleetRoutes } = await import('../server/fleet/routes.js');
 const R = await import('../server/fleet/receipts.js');
@@ -81,7 +81,7 @@ test('plain loopback, no env, no token: reads work; admin writes need the home s
   assert.equal((await call('POST', `/api/fleet/approvals/${id}`, { body: { approve: false } })).status, 403, 'bare: not the admin operator');
   assert.equal(db.prepare('SELECT status FROM approvals WHERE id = ?').get(id).status, 'pending');
   assert.equal((await call('POST', `/api/fleet/approvals/${id}`, { headers: { 'sec-fetch-site': 'same-origin', origin: base }, body: { approve: false } })).status, 403, 'r6 H-2: a forged same-origin header without the page cookie');
-  const res = await call('POST', `/api/fleet/approvals/${id}`, { headers: { 'sec-fetch-site': 'same-origin', origin: [...LOCAL_ORIGINS][0], cookie: `${UI_COOKIE}=${uiCookieValue()}` }, body: { approve: false } });
+  const res = await call('POST', `/api/fleet/approvals/${id}`, { headers: { 'sec-fetch-site': 'same-origin', origin: [...LOCAL_ORIGINS][0], cookie: `${UI_COOKIE}=${uiCookieValue()}`, [UI_HEADER]: uiHeaderToken() }, body: { approve: false } });
   assert.equal(res.status, 200, await res.clone().text());
   assert.equal(decidedActor(id), 'local');
   const id2 = seedApproval();
