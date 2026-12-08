@@ -62,6 +62,7 @@ const NAV_GROUPS = [
       { panel: 'pulse', title: 'System Pulse', icon: '💓', label: 'Pulse' },
       { panel: 'evolution', title: 'Evolution Log', icon: '🔬', label: 'Evolution' },
       { panel: 'site-cms', title: 'Site CMS', icon: '🌐', label: 'Site CMS' },
+      { panel: 'app-builds', title: 'App Builds', icon: '🧱', label: 'App Builds' },
     ],
   },
   {

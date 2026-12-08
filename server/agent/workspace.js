@@ -1,9 +1,14 @@
 import * as fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
-import { fail, hash } from './schema.js';
+import { fileURLToPath } from 'node:url';
+import { isSecretPath } from '../secret-paths.js';
+import { AgentError, fail, hash } from './schema.js';
 
 const MAX_FILE_BYTES = 256 * 1024;
+// A refused write carries up to this much of the file's current text (gauntlet r3: qwen3:14b guessed hashes instead of reading).
+const CONFLICT_CONTENT_CHARS = 5000;
+const OVERWRITE_HINT = 'The file already exists; its current content and currentHash are shown. To replace the whole file call workspace.write with overwrite:true (or expectedHash set to currentHash); to change one part call workspace.replace {path, find, replace}. Do not guess hashes.';
 const writeQueues = new Map();
 const writeLeases = new WeakMap();
 export function textLineEndings(text) {
@@ -31,10 +36,31 @@ const secretData = /^(?:credentials?|secrets?|tokens?|api[_-]?keys?|access[_-]?t
 const cloudKeyFile = /^(?:client[_-]?secrets?|service[_-]?account(?:[_-]?keys?)?)(?:[_.-].*)?\.json$/i;
 const keyFile = /\.(?:pem|key|p12|pfx|kdbx|keystore|jks|ppk)$/i;
 const device = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+// r3 security V2 (2026-12-07): key and secret folders, token/seed data files (nomad-bridge-token.txt, signing.seed) and
+// 8.3 short names (DATA~1) are refused too. resolve() also asks the shared isSecretPath() (server/secret-paths.js, H4);
+// these name rules and the data-folder guard below are the workspace's own extra layer.
+const keyDirs = new Set(['keys', '.keys', 'private-keys', 'private_keys', 'privkeys', 'secret', '.secrets', 'keystore', 'keyring', '.keyring', 'identity-keys']);
+const tokenData = /(?:^|[._-])(?:tokens?|secrets?|private[_-]?keys?|priv(?:ate)?key)\.(?:txt|json|ya?ml|bin|dat|key|seed|b64|hex)$/i;
+const seedFile = /\.(?:seed|secret)$/i;
+const shortName = /^[^.~]{1,6}~\d{1,6}(?:\.[^.]{0,3})?$/;     // Windows 8.3 alias such as DATA~1 or CHANDR~1.JS
 /** True when one path component names a secret file or folder (exact name/extension rules above). */
 export function secretName(part) {
   const lower = String(part).toLowerCase();
-  return deniedDirs.has(lower) || deniedNames.has(lower) || envFile.test(part) || sshKey.test(part) || secretData.test(part) || cloudKeyFile.test(part) || keyFile.test(part);
+  return deniedDirs.has(lower) || deniedNames.has(lower) || keyDirs.has(lower) || envFile.test(part) || sshKey.test(part) || secretData.test(part) || cloudKeyFile.test(part) || keyFile.test(part) || tokenData.test(part) || seedFile.test(part) || shortName.test(part);
+}
+const foldPath = text => (process.platform === 'win32' ? text.toLowerCase() : text);
+/** a is b or inside b (both real, absolute). */
+function within(a, b) {
+  const relative = path.relative(foldPath(b), foldPath(a));
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+const OWN_DATA_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'data');
+let protectedRootsPromise;
+/** Real paths of this checkout's data folder and the configured CHANDRA_DATA_DIR (read once). */
+function protectedRoots() {
+  return protectedRootsPromise ??= Promise.all([OWN_DATA_DIR, process.env.CHANDRA_DATA_DIR].filter(Boolean).map(async dir => {
+    try { return foldPath(await fs.realpath(path.resolve(dir))); } catch { return foldPath(path.resolve(dir)); }
+  }));
 }
 const credentialContent = { '.npmrc': /(?:^|[\s:])(?:_auth(?:token)?|_password)\s*=/im, '.yarnrc.yml': /npmAuth(?:Token|Ident)\s*:/i, '.yarnrc': /_auth(?:token)?\s/i, '.pypirc': /^\s*password\s*[=:]/im };
 /** Package-manager config files are ordinary until they hold a token or password. */
@@ -51,6 +77,50 @@ export function allowedRelative(input, allowRoot = false) {
   }
   return parts;
 }
+// ── find/replace for small models (gauntlet r3): no hash to copy, one exact unique match, and a refusal that says where
+// the nearest text is. The approval preview binds the file's hash at preparation; execution re-checks it.
+const collapse = text => text.replace(/\s+/g, ' ').trim();
+function bigrams(text) { const s = collapse(text).toLowerCase(), out = new Map(); for (let i = 0; i < s.length - 1; i++) { const g = s.slice(i, i + 2); out.set(g, (out.get(g) ?? 0) + 1); } return out; }
+function similarity(a, b) {
+  const x = bigrams(a), y = bigrams(b); let both = 0, total = 0;
+  for (const [g, n] of x) { both += Math.min(n, y.get(g) ?? 0); total += n; }
+  for (const n of y.values()) total += n;
+  return total ? (2 * both) / total : (collapse(a) === collapse(b) ? 1 : 0);
+}
+const lineOf = (text, offset) => (text.slice(0, offset).match(/\r\n|\n|\r/g) || []).length + 1;
+/** Lines of `text` closest to the first non-blank line of `find`, with the block of the same height starting there. */
+export function nearMatches(text, find, limit = 3) {
+  const lines = text.split(/\r\n|\n|\r/), findLines = find.split(/\r\n|\n|\r/), anchor = findLines.find(l => l.trim()) ?? find;
+  const anchorIndex = findLines.indexOf(anchor);
+  const scored = lines.map((line, i) => ({ line: i + 1, score: line.trim() ? similarity(line, anchor) : 0 })).filter(m => m.score >= 0.4).sort((a, b) => b.score - a.score).slice(0, limit);
+  return scored.map(m => { const from = Math.max(0, m.line - 1 - anchorIndex); return { line: from + 1, similarity: Math.round(m.score * 100) / 100, text: lines.slice(from, from + Math.min(findLines.length, 20)).join('\n').slice(0, 1200) }; });
+}
+export function planReplace(file, { find, replace }) {
+  if (typeof find !== 'string' || !find.length || typeof replace !== 'string') fail('invalid_arguments', 'find (non-empty) and replace are required strings');
+  if (find === replace) fail('edit_no_change', 'find and replace are identical');
+  let match = find, replacement = replace, start = file.text.indexOf(find);
+  if (start < 0 && file.text.includes('\r\n') && !find.includes('\r\n')) {      // the model copied LF text from a CRLF file
+    const crlf = find.replace(/\n/g, '\r\n'), at = file.text.indexOf(crlf);
+    if (at >= 0) { match = crlf; replacement = replace.replace(/\r?\n/g, '\r\n'); start = at; }
+  }
+  if (start < 0) {
+    const error = new AgentError('replace_not_found', `The exact find text was not found in ${file.path}`);
+    const near = nearMatches(file.text, find);
+    error.details = { path: file.path, currentHash: file.sha256, totalLines: file.text.split(/\r\n|\n|\r/).length, nearMatches: near,
+      next: near.length ? 'find must match the file exactly, including spaces and quotes. Copy the text from the nearest match (or workspace.read the lines) and call workspace.replace again, or rewrite the whole file with workspace.write overwrite:true.' : 'Nothing similar is in the file. workspace.read it first, or rewrite the whole file with workspace.write overwrite:true.' };
+    if (file.text.length <= 3000) error.details.currentContent = file.text;
+    throw error;
+  }
+  const lines = [];
+  for (let at = start; at >= 0 && lines.length < 6; at = file.text.indexOf(match, at + 1)) lines.push(lineOf(file.text, at));
+  if (lines.length > 1) { const error = new AgentError('replace_ambiguous', `find occurs ${lines.length >= 6 ? '6 or more' : lines.length} times in ${file.path} (lines ${lines.join(', ')}); it must occur exactly once`); error.details = { path: file.path, lines, next: 'Include more of the surrounding unchanged lines in find so it matches exactly one place.' }; throw error; }
+  const content = file.text.slice(0, start) + replacement + file.text.slice(start + match.length);
+  if (Buffer.byteLength(content, 'utf8') > MAX_FILE_BYTES) fail('file_too_large', 'The replaced file exceeds the size limit');
+  const line = lineOf(file.text, start), removed = match.split(/\r\n|\n|\r/).length, added = replacement.split(/\r\n|\n|\r/).length;
+  return { content, preview: { kind: 'workspace_replace', path: file.path, summary: `Change ${file.path} at line ${line} (${removed} line${removed > 1 ? 's' : ''} → ${added} line${added > 1 ? 's' : ''})`,
+    line, expectedHash: file.sha256, newHash: hash(content), find: match.slice(0, 2000), replace: replacement.slice(0, 4000), previewTruncated: match.length > 2000 || replacement.length > 4000 } };
+}
+
 export function createWorkspacePolicy(workspace) {
   if (typeof workspace !== 'string' || !path.isAbsolute(workspace)) fail('invalid_workspace', 'Workspace must be an absolute directory');
   let rootPromise;
@@ -62,6 +132,28 @@ export function createWorkspacePolicy(workspace) {
     const relative = path.relative(base, candidate);
     return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
   };
+  // r3 security V2: the workspace root is the repo's parent folder, so data/ (receipt signing seed, identity keys,
+  // nomad-bridge-token.txt) was readable with no approval. Every resolved real path is checked against Chandra data
+  // folders, after realpath (junctions, symlinks and 8.3 short names resolve to their long real path first).
+  const protectedCache = new Map();
+  async function protectedPath(real) {
+    const roots = await protectedRoots(), base = await root(), key = foldPath(real);
+    for (const candidate of roots) if (!within(base, candidate) && within(key, candidate)) return true;   // an operator who roots the workspace inside data/ chose that
+    // any Chandra checkout's data/ folder (main checkout, worktrees): <dir>/data where <dir>/server/config.js exists
+    const segments = key.split(/[\\/]+/);
+    for (let i = 1; i < segments.length; i++) {
+      if (segments[i] !== 'data') continue;
+      const parent = segments.slice(0, i).join(path.sep) || path.sep, cacheKey = parent;
+      if (!protectedCache.has(cacheKey)) {
+        let checkout = false;
+        try { await fs.access(path.join(parent.endsWith(':') ? parent + path.sep : parent, 'server', 'config.js')); checkout = true; } catch { checkout = false; }
+        protectedCache.set(cacheKey, checkout);
+      }
+      if (protectedCache.get(cacheKey) && !within(base, `${parent}${path.sep}data`) ) return true;
+    }
+    return false;
+  }
+  async function guard(real) { if (await protectedPath(real)) fail('path_denied', 'Chandra data, key and secret folders are not readable or writable by the agent'); }
   async function resolve(input = '.', { allowMissing = false, directory = false } = {}) {
     const parts = allowedRelative(input, directory);
     const base = await root();
@@ -73,6 +165,8 @@ export function createWorkspacePolicy(workspace) {
         if (error.code === 'ENOENT' && allowMissing && i === parts.length - 1) {
           const parentReal = await fs.realpath(path.dirname(current));
           if (!inside(base, parentReal)) fail('path_denied', 'Path resolves outside workspace');
+          if (isSecretPath(path.join(parentReal, parts[i]))) fail('path_denied', 'Path contains a forbidden component');
+          await guard(path.join(parentReal, parts[i]));
           return { path: current, relative: parts.join('/'), exists: false, parentReal };
         }
         throw error;
@@ -81,6 +175,8 @@ export function createWorkspacePolicy(workspace) {
       if (i < parts.length - 1 && !stat.isDirectory()) fail('path_denied', 'Path parent is not a directory');
       const real = await fs.realpath(current);
       if (!inside(base, real)) fail('path_denied', 'Path resolves outside workspace');
+      if (isSecretPath(real)) fail('path_denied', 'Path contains a forbidden component');
+      await guard(real);
     }
     const stat = await fs.lstat(current);
     if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile())) fail('path_denied', directory ? 'A directory is required' : 'A regular file is required');
@@ -149,28 +245,55 @@ export function createWorkspacePolicy(workspace) {
       for(const lock of held.reverse())lock.release();
     }
   }
+  /** The file's current content and hash, attached to a refused write so a small model can retry without guessing (r3 app audit). */
+  async function currentFileDetails(input, next) {
+    try {
+      const file = await read(input), text = file.text, truncated = text.length > CONFLICT_CONTENT_CHARS;
+      const head = Math.floor(CONFLICT_CONTENT_CHARS * 0.7), tailChars = CONFLICT_CONTENT_CHARS - head;
+      const currentContent = truncated ? `${text.slice(0, head)}\n…[${text.length - CONFLICT_CONTENT_CHARS} characters omitted; workspace.read with startLine/endLine shows them]…\n${text.slice(-tailChars)}` : text;
+      return { path: file.path, currentHash: file.sha256, bytes: file.bytes, totalLines: text.split(/\r\n|\n|\r/).length, currentContent, contentTruncated: truncated, next };
+    } catch { return null; }
+  }
+  async function refuse(code, message, input, next) {
+    const error = new AgentError(code, message);
+    const details = await currentFileDetails(input, next);
+    if (details) error.details = details;
+    throw error;
+  }
   async function previewWrite(args) {
     if (typeof args.content!=='string'||!args.content.isWellFormed()||args.content.includes('\0')) fail('invalid_text','Workspace content must be well-formed UTF-8 text without NUL');
-    if ((args.createOnly === true) === Boolean(args.expectedHash)) fail('write_precondition', 'Supply exactly one of createOnly:true or expectedHash');
+    const modes = [args.createOnly === true, Boolean(args.expectedHash), args.overwrite === true].filter(Boolean).length;
     if (Buffer.byteLength(args.content, 'utf8') > MAX_FILE_BYTES) fail('file_too_large', 'Write exceeds file size limit');
     if (secretContent(args.path, args.content)) fail('path_denied', 'Package-manager config with credentials cannot be written');
     const parts = allowedRelative(args.path);
     let createsDirectories = [];
     if (args.createParents === true && parts.length > 1) createsDirectories = (await previewMkdir(parts.slice(0, -1).join('/'))).creates;
-    const target = createsDirectories.length ? { relative: parts.join('/'), exists: false } : await resolve(args.path, { allowMissing: true });
+    let target;
+    try { target = createsDirectories.length ? { relative: parts.join('/'), exists: false } : await resolve(args.path, { allowMissing: true }); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      fail('parent_missing', `Folder ${parts.slice(0, -1).join('/')} does not exist yet. Call workspace.write again with createParents:true.`);
+    }
+    if (modes !== 1) {
+      if (target.exists) await refuse('write_precondition', 'Supply exactly one of createOnly:true, overwrite:true or expectedHash', args.path, OVERWRITE_HINT);
+      fail('write_precondition', 'Supply exactly one of createOnly:true (new file), overwrite:true or expectedHash');
+    }
     let previousHash = null, previousLines = null;
-    if (args.createOnly && target.exists) fail('write_conflict', 'createOnly target already exists');
+    if (args.createOnly && target.exists) await refuse('write_conflict', 'createOnly target already exists', args.path, OVERWRITE_HINT);
     if (args.expectedHash) {
-      if (!target.exists) fail('write_conflict', 'Expected existing file is missing');
+      if (!target.exists) fail('write_conflict', 'Expected existing file is missing; create it with createOnly:true');
       const previous = await read(args.path);
       previousHash = previous.sha256; previousLines = previous.text.split(/\r\n|\n|\r/).length;
-      if (previousHash !== args.expectedHash) fail('write_conflict', 'File hash does not match expectedHash');
+      if (previousHash !== args.expectedHash) await refuse('write_conflict', 'File hash does not match expectedHash', args.path, OVERWRITE_HINT);
     }
+    const overwriting = args.overwrite === true && target.exists;
+    if (overwriting) { const previous = await read(args.path); previousHash = previous.sha256; previousLines = previous.text.split(/\r\n|\n|\r/).length; }
     const bytes = Buffer.byteLength(args.content), lines = args.content.split(/\r\n|\n|\r/).length;
     // plain language first: the hashes stay for the exact check, the person reads the summary (gauntlet r2 #9: approvals showed only hashes)
-    const summary = (args.createOnly ? `Create new file ${target.relative} (${bytes} bytes, ${lines} lines)` : `Replace ${target.relative} (${previousLines} lines → ${lines} lines, ${bytes} bytes)`)
+    const creating = args.createOnly || (args.overwrite === true && !target.exists);
+    const summary = (creating ? `Create new file ${target.relative} (${bytes} bytes, ${lines} lines)` : `${overwriting ? 'Overwrite' : 'Replace'} ${target.relative} (${previousLines} lines → ${lines} lines, ${bytes} bytes)`)
       + (createsDirectories.length ? `, first creating folder${createsDirectories.length > 1 ? 's' : ''} ${createsDirectories.join(', ')}` : '');
-    return { kind: 'workspace_write', summary, path: target.relative, createOnly: args.createOnly === true, ...(createsDirectories.length ? { createsDirectories } : {}), previousHash, newHash: hash(args.content), bytes, content: args.content.slice(0, 12000), previewTruncated: args.content.length > 12000 };
+    return { kind: 'workspace_write', summary, path: target.relative, createOnly: args.createOnly === true, ...(args.overwrite === true ? { overwrite: true } : {}), ...(createsDirectories.length ? { createsDirectories } : {}), previousHash, newHash: hash(args.content), bytes, content: args.content.slice(0, 12000), previewTruncated: args.content.length > 12000 };
   }
   /** Which folders mkdir would create; nothing is created. Every existing component must be a real directory inside the root. */
   async function previewMkdir(input) {
@@ -181,10 +304,11 @@ export function createWorkspacePolicy(workspace) {
       current = path.join(current, parts[i]);
       let stat = null;
       if (!creates.length) { try { stat = await fs.lstat(current); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
-      if (!stat) { creates.push(parts.slice(0, i + 1).join('/')); continue; }
+      if (!stat) { await guard(path.join(await fs.realpath(path.dirname(current)).catch(() => path.dirname(current)), parts[i])); creates.push(parts.slice(0, i + 1).join('/')); continue; }
       if (stat.isSymbolicLink()) fail('path_denied', 'Symlinks and junctions are not allowed');
       if (!stat.isDirectory()) fail('path_denied', `${parts.slice(0, i + 1).join('/')} exists and is not a folder`);
       if (!inside(base, await fs.realpath(current))) fail('path_denied', 'Path resolves outside workspace');
+      await guard(await fs.realpath(current));
     }
     const relative = parts.join('/');
     return { kind: 'workspace_mkdir', path: relative, creates, summary: creates.length ? `Create folder${creates.length > 1 ? 's' : ''} ${creates.join(', ')}` : `Folder ${relative} already exists (no change)` };
@@ -201,12 +325,14 @@ export function createWorkspacePolicy(workspace) {
       try { stat = await fs.lstat(current); } catch (error) { if (error.code !== 'ENOENT') throw error; }
       if (!stat) {
         if (!inside(base, await fs.realpath(path.dirname(current)))) fail('path_denied', 'Path resolves outside workspace');
+        await guard(path.join(await fs.realpath(path.dirname(current)), parts[i]));
         try { await fs.mkdir(current); created.push(parts.slice(0, i + 1).join('/')); } catch (error) { if (error.code !== 'EEXIST') throw error; }
         stat = await fs.lstat(current);
       }
       if (stat.isSymbolicLink()) fail('path_denied', 'Symlinks and junctions are not allowed');
       if (!stat.isDirectory()) fail('path_denied', `${parts.slice(0, i + 1).join('/')} exists and is not a folder`);
       if (!inside(base, await fs.realpath(current))) fail('path_denied', 'Path resolves outside workspace');
+      await guard(await fs.realpath(current));
     }
     return { ok: true, receipt: { op: 'mkdir', path: parts.join('/'), created, verified: true } };
   }
@@ -322,7 +448,7 @@ export function createWorkspacePolicy(workspace) {
   async function writeOwned(args,{signal,beforeDispatch}) {
     const preview = await previewWrite(args);
     const target = await resolve(args.path, { allowMissing: true });
-    const flags = constants.O_WRONLY | (constants.O_NOFOLLOW || 0) | (args.createOnly ? constants.O_CREAT | constants.O_EXCL : 0);
+    const flags = constants.O_WRONLY | (constants.O_NOFOLLOW || 0) | (args.createOnly ? constants.O_CREAT | constants.O_EXCL : args.overwrite === true ? constants.O_CREAT : 0);
     const handle = await fs.open(target.path, flags, 0o600);
     try {
       const opened = await handle.stat();

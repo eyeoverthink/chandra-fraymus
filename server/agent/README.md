@@ -106,8 +106,14 @@ tokenization. `costUsd:0` describes the local API, not electricity/hardware cost
 bounded UTF-8 operations. Workspace paths must be relative, contain no traversal,
 secret/key/credential components, symlinks, junctions, hard-linked files, Windows
 device names or alternate data streams, and remain within the configured root
-after realpath. Writes require an existing parent and either `createOnly:true`
-or an exact SHA-256 `expectedHash`; the precondition is rechecked after approval.
+after realpath, and outside any Chandra checkout's `data/` folder (signing seeds,
+identity keys, tokens), key/secret folders, token/seed data files and 8.3 short
+names. Writes require an existing parent (or `createParents:true`) and exactly one
+of `createOnly:true`, `overwrite:true` (replace whatever is there) or an exact
+SHA-256 `expectedHash`; the precondition is rechecked after approval. A refused
+write returns the file's current content and hash. `workspace.replace
+{path, find, replace}` changes one exact, unique fragment without a hash; a miss
+lists the nearest lines.
 Approved writes can replace the full file, so UI previews must show arguments.
 
 Node filesystem checks reduce accidental escape and reject ordinary link attacks;

@@ -59,7 +59,7 @@ export function recordPlan(db, { runId, approvalId, summary, entries }) {
 /** The (op, path) pairs a workspace call needs, or null when the tool is never covered by a plan. */
 export function planNeeds(toolName, args) {
   switch (toolName) {
-    case 'workspace.write': case 'workspace.edit': return [{ op: 'write', path: args.path }];
+    case 'workspace.write': case 'workspace.edit': case 'workspace.replace': return [{ op: 'write', path: args.path }];
     case 'workspace.patch': return Array.isArray(args.files) ? args.files.map(file => ({ op: 'write', path: file?.path })) : null;
     case 'workspace.mkdir': return [{ op: 'mkdir', path: args.path }];
     case 'workspace.delete': return [{ op: 'delete', path: args.path }];

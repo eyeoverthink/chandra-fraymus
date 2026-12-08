@@ -699,7 +699,7 @@ test('tool groups reduce initial schemas while capabilities retain the full anno
   }, { extraTools: groupedTools() });
   const run = await f.start({ goal: 'Explain this project.' }); assert.equal((await f.terminal(run.id)).status, 'completed');
   const caps = await f.service.capabilities();
-  assert.equal(caps.tools.length, 20); assert.equal(f.calls[0].tools.length, 9); assert.equal(caps.toolDiscovery.enabled, true);
+  assert.equal(caps.tools.length, 21); assert.equal(f.calls[0].tools.length, 9);   // 21: workspace.replace (coding group, gauntlet r3) assert.equal(caps.toolDiscovery.enabled, true);
   assert.equal(caps.tools.find(tool => tool.name === 'web.fixture').group, 'web'); assert.equal(caps.tools.find(tool => tool.name === 'custom.always').group, null);
   assert.deepEqual(caps.tools.find(tool => tool.name === 'tools.enable').parameters.properties.group.enum, ['coding','documents', 'transport', 'web']);
   assert.deepEqual(caps.toolDiscovery.groups.find(group => group.name === 'documents').tools, ['documents.fixture']);
@@ -708,7 +708,7 @@ test('tool groups reduce initial schemas while capabilities retain the full anno
   const baseline = await fixture(t);
   const baselineCaps=await baseline.service.capabilities();
   assert.deepEqual(baselineCaps.toolDiscovery.groups.map(group=>group.name),['coding']);
-  assert.deepEqual(baselineCaps.toolDiscovery.groups[0].tools.sort(),['workspace.delete','workspace.edit','workspace.map','workspace.mkdir','workspace.patch','workspace.plan','workspace.readMany','workspace.rename']);
+  assert.deepEqual(baselineCaps.toolDiscovery.groups[0].tools.sort(),['workspace.delete','workspace.edit','workspace.map','workspace.mkdir','workspace.patch','workspace.plan','workspace.readMany','workspace.rename','workspace.replace']);
 });
 
 test('original goal URLs/web terms and transport terms enable only their registered groups', async t => {
