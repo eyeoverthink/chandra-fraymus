@@ -45,6 +45,29 @@ test('the setting comes from the brief: explicit setting/season win, else the wo
   assert.doesNotMatch(av, /<text|ellipse/); assert.match(av, /<polyline/);
 });
 
+test('round 6: the country and region pick the scene (Santorini by day, riads without cacti, canals), unknown places get a neutral texture', () => {
+  const kyma = { brand: { name: 'Kyma Suites — Κύμα' }, contact: { address: addr('Oia Main St 3', 'Oia', '847 02', 'GR') } };
+  assert.equal(detectSetting(kyma, 'hospitality').setting, 'aegean');
+  assert.equal(detectSetting({ brand: { name: 'Blue Door' }, contact: { address: addr('1 Odos', 'Somewhere', '1', 'GR') } }, 'hospitality').setting, 'aegean', 'the country alone decides');
+  const zahra = { brand: { name: 'Zahra Riads', tagline: 'Three riads, one courtyard silence.' }, contact: { address: addr('Derb 12', 'Marrakech', '40000', 'MA') }, properties: [{ name: 'Zahra Marrakech', city: 'Marrakech', country: 'MA' }, { name: 'Zahra Fès', city: 'Fès', country: 'MA' }, { name: 'Zahra Agafay Camp', city: 'Agafay', country: 'MA' }] };
+  assert.equal(detectSetting(zahra, 'hospitality').setting, 'medina');
+  for (const p of zahra.properties) assert.equal(settingOf(`${p.city} ${p.name}`, null, { country: p.country }), 'medina', p.name);
+  assert.equal(detectSetting({ brand: { name: 'Het Grachtenhuis' }, contact: { address: addr('Keizersgracht 123', 'Amsterdam', '1015 CJ', 'NL') } }, 'hospitality').setting, 'canal');
+  assert.equal(detectSetting({ brand: { name: 'Desert Rest' }, contact: { address: addr('1 Rd', 'Truth or Consequences', '87901', 'US', 'NM') } }, 'hospitality').setting, 'desert', 'a US region decides');
+  assert.equal(detectSetting({ brand: { name: 'Haus Nirgendwo' }, contact: { address: addr('1 Str', 'Kleinstadt', '12345', 'DE') } }, 'hospitality').setting, 'texture', 'no recognisable place: no skyline');
+  assert.equal(detectSetting({ brand: { name: 'x' }, contact: { address: addr('1 Rd', 'Doha', '1', 'QA') } }, 'hospitality').setting, 'medina');
+  // the drawings: deterministic, daylight for the Aegean (no night/dusk sky), no saguaro outside the American desert
+  for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
+    const aeg = artSvg({ subject: 'hero', setting: 'aegean', seed });
+    assert.match(aeg, /data-setting="aegean"/); assert.doesNotMatch(aeg, /#0b1026|#1b2142/, 'no night or dusk sky');
+    assert.equal(aeg, artSvg({ subject: 'hero', setting: 'aegean', seed }));
+    for (const subject of ['hero', 'exterior', 'room', 'suite', 'garden']) assert.doesNotMatch(artSvg({ subject, setting: 'medina', seed }), /saguaro/, `medina ${subject} ${seed}`);
+    assert.doesNotMatch(artSvg({ subject: 'hero', setting: 'canal', seed }), /saguaro/);
+    assert.doesNotMatch(artSvg({ subject: 'hero', setting: 'texture', seed }), /saguaro|<rect x="[^"]+" y="[^"]+" width="[^"]+" height="[^"]+" fill="#cfe0ea"/);
+  }
+  assert.match([1, 2, 3, 4, 5].map(seed => artSvg({ subject: 'hero', setting: 'desert', seed })).join(''), /saguaro/, 'the American desert keeps its cacti');
+});
+
 let alpine, clinic;
 test('two hotels in an alpine brief get mountain scenes, and no two images in the site share a hash', async () => {
   const img = join(ROOT, 'alpine', 'img');
