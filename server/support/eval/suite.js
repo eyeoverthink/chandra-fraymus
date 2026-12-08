@@ -42,7 +42,7 @@ export function supportSuite({ seed = 1, n = 240, system = 'chandra', chat = nul
 /** Run (and optionally save + gate) the support pack. `goldDir` freezes the scenarios on first use and refuses drift. */
 export async function runSupportEval({ seed = 1, n = 240, system = 'chandra', chat = null, store = null, goldDir = null, runId = null, cardSecondsFor = null, wrapTicket = null, memory = true, set = 'main' } = {}) {
   const s = supportSuite({ seed, n, system, chat, cardSecondsFor, wrapTicket, memory, set });
-  const suiteName = set === 'heldout' ? 'support-heldout' : n === 240 ? 'support' : `support-n${n}`, goldName = set === 'heldout' ? 'support-heldout' : `support-n${n}`;
+  const suiteName = set.startsWith('heldout') ? `support-${set}` : n === 240 ? 'support' : `support-n${n}`, goldName = set.startsWith('heldout') ? `support-${set}` : `support-n${n}`;
   let gold = null;
   if (goldDir) {
     gold = checkGold({ dir: goldDir, suite: goldName, seed, scenarios: s.scenarios });

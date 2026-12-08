@@ -31,7 +31,7 @@ test('a grounded quote from a passage that does not cover the question escalates
   const kb = { search: () => [{ ...passageOf(shipping), chunkId: 'c1', score: 1 }] };
   const chat = async () => 'OBS[K1]: "Express shipping takes 1 to 2 business days and costs $12."\nANSWER: Express shipping costs $12.';
   const r = await answerQuestion({ question: 'Can I get express shipping to Australia?', kb, chat });
-  assert.equal(r.status, 'escalate'); assert.match(r.why, /do not cover the question/);
+  assert.equal(r.status, 'escalate'); assert.match(r.why, /does not answer the question/);
   const ok = await answerQuestion({ question: 'How much does express shipping cost?', kb, chat });
   assert.equal(ok.status, 'answered');
 });

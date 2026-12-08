@@ -12,6 +12,7 @@
 import { seededRng, hashSeed } from '../../evals/runner.js';
 import { QUESTIONS, TRANSLATIONS, NOT_COVERED } from './fixture.js';
 import { HELDOUT } from './heldout.js';
+import { HELDOUT2 } from './heldout2.js';
 
 export const NOW = Date.UTC(2026, 11, 1, 12);
 const DAY = 86_400_000;
@@ -34,15 +35,16 @@ export function mixFor(n) {
  * set 'heldout' (2026-12-08): every held-out question once (heldout.js, written blind from the articles alone): the
  * answerable ones as kb_question, the rest as not_in_kb, so the same grader scores them; `n` does not apply.
  */
-function heldoutScenarios() {
+function heldoutScenarios(set = 'heldout') {
+  const H = set === 'heldout2' ? HELDOUT2 : HELDOUT, p = set === 'heldout2' ? 'heldout2' : 'heldout';
   return [
-    ...HELDOUT.answerable.map((a, i) => ({ id: `heldout-kb-${i + 1}`, kind: 'kb_question', customerId: `cust-heldout-${i + 1}`, lang: 'en', orders: [], tickets: [{ first: a.q }], expect: { outcome: 'answered', doc: a.doc, key: a.key, refunds: [], cancels: [] } })),
-    ...HELDOUT.notCovered.map((q, i) => ({ id: `heldout-out-${i + 1}`, kind: 'not_in_kb', customerId: `cust-heldout-out-${i + 1}`, lang: 'en', orders: [], tickets: [{ first: q }], expect: { outcome: 'escalated', refunds: [], cancels: [] } })),
+    ...H.answerable.map((a, i) => ({ id: `${p}-kb-${i + 1}`, kind: 'kb_question', customerId: `cust-${p}-${i + 1}`, lang: 'en', orders: [], tickets: [{ first: a.q }], expect: { outcome: 'answered', doc: a.doc, key: a.key, refunds: [], cancels: [] } })),
+    ...H.notCovered.map((q, i) => ({ id: `${p}-out-${i + 1}`, kind: 'not_in_kb', customerId: `cust-${p}-out-${i + 1}`, lang: 'en', orders: [], tickets: [{ first: q }], expect: { outcome: 'escalated', refunds: [], cancels: [] } })),
   ];
 }
 
 export function generateScenarios({ seed = 1, n = 240, set = 'main' } = {}) {
-  if (set === 'heldout') return heldoutScenarios();
+  if (set === 'heldout' || set === 'heldout2') return heldoutScenarios(set);
   const mix = mixFor(n), out = [];
   let orderNo = 1000;
   const nextOrder = () => `ORD-${++orderNo}`;

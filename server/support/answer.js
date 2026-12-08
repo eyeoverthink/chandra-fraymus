@@ -97,8 +97,31 @@ export async function answerQuestion({ question, kb, chat, lang = 'en', kbLang =
   // the cited passages must cover the question itself, not only contain the quote (in the KB's language: the query)
   const cited = passages.filter(p => c.citations.some(x => String(x.cite || '').toUpperCase().trim() === p.label));
   const cov = questionCoverage(tr.text, cited);
-  if (!cov.ok) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: c.dropped, unsupportedNumbers: [], coverage: cov,
-    why: `the cited passages do not cover the question (missing: ${cov.missing.slice(0, 5).join(', ') || 'most of it'})`, ...base };
+  // the word rule is a fast path only (2026-12-08: it rejected 23 of 30 casually worded answerable held-out questions);
+  // when it fails, the model judges one narrow question — does the quoted text answer this question? — and only a
+  // clear yes is answered; a no, anything unclear, or an error escalates
+  let judged = null;
+  if (!cov.ok) {
+    try { judged = readVerdict(await chat(relevanceMessages({ question: tr.text, quotes: c.citations.map(x => x.quote) }), { temperature: 0, label: 'support:relevance', priority: 'interactive' })); }
+    catch (e) { judged = false; }
+    if (!judged) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: c.dropped, unsupportedNumbers: [], coverage: cov,
+      why: `the quoted text does not answer the question (judged; words missing: ${cov.missing.slice(0, 5).join(', ') || 'most of it'})`, ...base };
+  }
   const sources = c.citations.map(x => `${say('source', lang)}: ${x.title} — “${x.quote}”`).join('\n');
-  return { status: 'answered', reply: `${c.answer}\n\n${sources}`, answer: c.answer, citations: c.citations, dropped: c.dropped, unsupportedNumbers: [], ...base };
+  return { status: 'answered', reply: `${c.answer}\n\n${sources}`, answer: c.answer, citations: c.citations, dropped: c.dropped, unsupportedNumbers: [], relevance: cov.ok ? 'words' : 'judged', ...base };
+}
+
+/** The relevance judge's prompt: one narrow question about the quotes already verified against the passages. */
+export function relevanceMessages({ question, quotes }) {
+  return [
+    { role: 'system', content: '[task:relevance] You check a support answer. Given a customer question and quotes from the help centre, decide whether the quotes ANSWER the question as asked — not a related question. If the question asks about something the quotes do not mention (another country, payment method, product, cost or time), the answer is NO. Reply with exactly one word: YES or NO.' },
+    { role: 'user', content: `Question: ${String(question).slice(0, 1000)}\nQuotes:\n${quotes.map(q => `- "${String(q).slice(0, 400)}"`).join('\n')}` },
+  ];
+}
+
+/** Only a clear yes counts; no, both, unclear or empty is no. */
+export function readVerdict(raw) {
+  const t = String(raw || '').trim().toLowerCase();
+  const yes = /\byes\b/.test(t), no = /\bno\b/.test(t);
+  return yes && !no;
 }

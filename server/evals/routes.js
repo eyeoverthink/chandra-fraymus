@@ -75,10 +75,10 @@ export function installEvalRoutes(app, deps = {}) {
     const model = b.model === 'pool' ? 'pool' : 'stand-in';
     const seed = int(b.seed, 1, 2 ** 31 - 1, 1), n = int(b.n, 9, 1000, 240);
     const poolModel = model === 'pool' ? cleanPoolModel(b.poolModel) : null;
-    const set = suite === 'support' && b.set === 'heldout' ? 'heldout' : 'main';
+    const set = suite === 'support' && ['heldout', 'heldout2'].includes(b.set) ? b.set : 'main';
     if (running) return res.status(409).json({ error: 'an eval is already running', running });
     const s = await getStore();
-    const id = s.start({ suite: set === 'heldout' ? 'support-heldout' : suite === 'support' && n !== 240 ? `support-n${n}` : suite, system: suite === 'security' ? 'chandra' : system, seed, note: suite === 'support' ? `model: ${model}${poolModel ? ` (${poolModel})` : ''}` : null });
+    const id = s.start({ suite: set !== 'main' ? `support-${set}` : suite === 'support' && n !== 240 ? `support-n${n}` : suite, system: suite === 'security' ? 'chandra' : system, seed, note: suite === 'support' ? `model: ${model}${poolModel ? ` (${poolModel})` : ''}` : null });
     running = { id, suite, system, model, poolModel, set, seed, n, startedAt: Date.now() };
     execute({ suite, system, seed, n, model, poolModel, set }, id).finally(() => { running = null; });
     res.status(202).json({ id, suite, system, model, poolModel, set, seed, n, note: model === 'stand-in' && suite === 'support' ? 'stand-in model: measures the harness and guards, not answer quality' : null });

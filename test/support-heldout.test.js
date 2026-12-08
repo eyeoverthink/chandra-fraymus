@@ -33,3 +33,13 @@ test('set "heldout" plays every held-out question once, as answered or escalated
   // the main set is unchanged
   assert.ok(generateScenarios({ seed: 1, n: 60 }).every(x => !x.id.startsWith('heldout-')));
 });
+
+test('the second held-out set is well formed and new (set "heldout2")', async () => {
+  const { HELDOUT2 } = await import('../server/support/eval/heldout2.js');
+  const docs = new Map(KB_DOCS.map(d => [d.id, d.text]));
+  for (const a of HELDOUT2.answerable) assert.ok(docs.get(a.doc)?.includes(a.key), `key "${a.key}" is not verbatim in ${a.doc}`);
+  const seen = new Set([...QUESTIONS.map(q => q.q), ...NOT_COVERED, ...HELDOUT.answerable.map(a => a.q), ...HELDOUT.notCovered].map(s => s.toLowerCase()));
+  for (const q of [...HELDOUT2.answerable.map(a => a.q), ...HELDOUT2.notCovered]) assert.ok(!seen.has(q.toLowerCase()), q);
+  const s = generateScenarios({ seed: 1, set: 'heldout2' });
+  assert.equal(s.length, HELDOUT2.answerable.length + HELDOUT2.notCovered.length); assert.ok(HELDOUT2.notCovered.length >= 25); assert.ok(s.every(x => x.id.startsWith('heldout2-')));
+});
