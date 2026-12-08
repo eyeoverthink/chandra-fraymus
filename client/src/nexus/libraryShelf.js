@@ -12,6 +12,15 @@ function ts(v) {
   return Number.isFinite(n) ? n : 0;
 }
 
+/** Prefer a playable media URL; hermes sets `media` to the artifact stream and `download` to the library export zip. */
+export function artifactHref(a) {
+  if (!a) return null;
+  if (typeof a.media === 'string' && a.media.startsWith('/')) return a.media;
+  if (typeof a.download === 'string' && a.download.startsWith('/')) return a.download;
+  if (a.kind && a.id) return `/api/hermes/artifacts/media?kind=${encodeURIComponent(a.kind)}&id=${encodeURIComponent(a.id)}`;
+  return null;
+}
+
 /** Studio creation jobs → library rows. */
 export function fromStudioJobs(jobs = []) {
   return (jobs || []).map(j => ({
@@ -27,7 +36,7 @@ export function fromStudioJobs(jobs = []) {
   }));
 }
 
-/** Looks jobs (from GET /api/looks). */
+/** Looks jobs (from GET /api/looks → jobs). */
 export function fromLooksJobs(jobs = []) {
   return (jobs || []).map(j => ({
     id: j.id,
@@ -62,24 +71,27 @@ export function fromArtifacts(artifacts = []) {
     _label: a.title || a.id,
     status: 'ready',
     kind: a.kind || KIND_OF(String(a.id || '').split('.').pop()?.toLowerCase() || ''),
-    media: a.media || a.download || null,
+    media: artifactHref(a),
     created_at: a.at ? new Date(a.at).toISOString() : null,
     _at: ts(a.at),
   }));
 }
 
-/** Site CMS rows. */
+/** Site CMS rows — public href only when the site is live/published. */
 export function fromSites(sites = []) {
-  return (sites || []).map(s => ({
-    id: s.slug || s.id,
-    _source: 'site',
-    _label: s.brand?.name || s.name || s.slug || s.id,
-    status: s.status || (s.published ? 'published' : 'draft'),
-    kind: 'site',
-    href: s.slug ? `/sites/${s.slug}/` : null,
-    created_at: s.updatedAt || s.createdAt || s.updated_at || s.created_at,
-    _at: ts(s.updatedAt || s.createdAt || s.updated_at || s.created_at),
-  }));
+  return (sites || []).map(s => {
+    const live = !!(s.live || s.published || s.status === 'published' || s.status === 'deployed');
+    return {
+      id: s.slug || s.id,
+      _source: 'site',
+      _label: s.brand?.name || s.name || s.slug || s.id,
+      status: live ? 'published' : (s.status || 'draft'),
+      kind: 'site',
+      href: live && s.slug ? `/sites/${s.slug}/` : null,
+      created_at: s.updatedAt || s.createdAt || s.updated_at || s.created_at,
+      _at: ts(s.updatedAt || s.createdAt || s.updated_at || s.created_at),
+    };
+  });
 }
 
 /** App builder builds. */

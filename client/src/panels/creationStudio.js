@@ -19,8 +19,8 @@ export function buildMakerBody(maker, form = {}) {
     return body;
   }
   if (maker.id === 'release') {
-    const body = { request: String(form.request || 'release of this song').trim(), style: 'release', song: form.song };
-    return body;
+    const note = String(form.request || '').trim();
+    return { request: note || 'release of this song', style: 'release', song: form.song };
   }
   const body = {};
   for (const f of maker.fields || []) {
@@ -39,12 +39,22 @@ export function musicOptions(songs = []) {
     .map(s => ({ value: s.id, label: `${String(s.plan?.title || s.request || s.id).slice(0, 60)} — ${s.id}` }));
 }
 
-/** Voice choices for a commercial: auto, silent, plus any named VoiceStudio / cast voices. */
-export function voiceOptions({ voiceStudio = null, allowed = [] } = {}) {
+/** Voice choices for a commercial: auto, silent, plus any named VoiceStudio / cascade / cast voices. */
+export function voiceOptions({ voiceStudio = null, voices = null, allowed = [] } = {}) {
   const out = [{ value: '', label: 'auto (studio picks)' }, { value: 'silent', label: 'silent (no voice)' }];
   const named = new Set();
   for (const v of Object.values(voiceStudio?.voices || {})) if (typeof v === 'string' && v) named.add(v);
+  for (const v of Object.values(voices || {})) {
+    if (typeof v === 'string' && v) named.add(v);
+    else if (v && typeof v.voice === 'string' && v.voice) named.add(v.voice);
+  }
   for (const v of allowed || []) if (typeof v === 'string' && v) named.add(v);
   for (const v of [...named].sort()) out.push({ value: v, label: v });
   return out;
+}
+
+/** Brand-kit shelf picks the commercial route accepts (PNG/JPEG/WebP in data/media). */
+export function brandKitImages(artifacts = []) {
+  return (artifacts || []).filter(a => a && /\.(png|jpe?g|webp)$/i.test(String(a.id || a.value || '')))
+    .map(a => ({ value: a.id || a.value, label: a.label || `${String(a.title || a.id || a.value).slice(0, 60)} — ${a.id || a.value}` }));
 }

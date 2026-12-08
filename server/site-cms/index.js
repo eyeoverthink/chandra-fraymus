@@ -121,9 +121,12 @@ export async function createSiteFromBrief(slug, brief, { by = 'brief', chat = nu
 }
 
 export function listSites() {
+  // one deploy scan for the list: Library needs honest published vs draft without N+1 getSite calls
+  const liveSlugs = new Set(listDeploys({ limit: 200, status: 'deployed' }).map(d => d.meta?.cmsSite).filter(Boolean));
   return db.prepare('SELECT slug, updated_at FROM site_cms_sites ORDER BY updated_at DESC').all().map(r => {
     const counts = Object.fromEntries(COLLECTIONS.map(c => [c, db.prepare('SELECT COUNT(*) n FROM site_cms_items WHERE site = ? AND collection = ?').get(r.slug, c).n]));
-    return { slug: r.slug, updatedAt: r.updated_at, counts, name: first(JSON.parse(siteRow(r.slug).spec).brand?.name) };
+    const live = liveSlugs.has(r.slug);
+    return { slug: r.slug, updatedAt: r.updated_at, counts, name: first(JSON.parse(siteRow(r.slug).spec).brand?.name), live, status: live ? 'published' : 'draft' };
   });
 }
 

@@ -366,7 +366,7 @@ export default function App() {
         )}
         {view === 'library' && (
           <ErrorBoundary label="Library">
-            <LibraryView wsEvent={wsEvent} onOpenDrawer={openDrawer} />
+            <LibraryView wsEvent={wsEvent} onOpenDrawer={openDrawer} onNavigate={setView} />
           </ErrorBoundary>
         )}
         {view === 'yin-studio' && (

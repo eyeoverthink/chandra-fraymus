@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   fromStudioJobs, fromLooksJobs, fromMusic, fromArtifacts, fromSites, fromAppBuilds, mergeShelf,
 } from './libraryShelf.js';
@@ -24,6 +24,7 @@ const SOURCE_COLORS = {
 };
 
 const SHELF_SOURCES = new Set(['shelf', 'studio', 'looks', 'music', 'site', 'app']);
+const FETCH_MS = 12_000;
 
 function timeAgo(ts) {
   if (!ts) return '';
@@ -36,76 +37,100 @@ function timeAgo(ts) {
   return `${Math.floor(hrs / 24)}d ago`;
 }
 
-const safe = (p) => p.then(r => r.ok ? r.json() : null).catch(e => { console.error('library:', e.message); return null; });
+/** Fetch JSON with a timeout; returns { ok, data, error } so empty ≠ failed. */
+async function safe(url, label) {
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(FETCH_MS) });
+    if (!r.ok) return { ok: false, data: null, error: `${label}: HTTP ${r.status}` };
+    return { ok: true, data: await r.json(), error: null };
+  } catch (e) {
+    console.error('library:', e.message);
+    const timed = e.name === 'TimeoutError' || /aborted|timeout/i.test(e.message || '');
+    return { ok: false, data: null, error: `${label}: ${timed ? 'timed out' : e.message}` };
+  }
+}
 
-export default function LibraryView({ wsEvent, onOpenDrawer }) {
+export default function LibraryView({ wsEvent, onOpenDrawer, onNavigate }) {
   const [source, setSource] = useState('all');
   const [items, setItems] = useState([]);
   const [search, setSearch] = useState('');
   const [expanded, setExpanded] = useState(null);
+  const [errors, setErrors] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const loadGen = useRef(0);
+
+  const openStudio = () => {
+    if (onNavigate) onNavigate('create');
+    else onOpenDrawer?.('creation', 'Creation Studio');
+  };
 
   const load = useCallback(() => {
+    const gen = ++loadGen.current;
+    setLoading(true);
     const fetches = [];
+    const tags = [];
     const wantShelf = source === 'all' || source === 'shelf' || SHELF_SOURCES.has(source);
+    const add = (label, p, map) => { tags.push(label); fetches.push(p.then(r => ({ ...r, label, map }))); };
 
     if (wantShelf && (source === 'all' || source === 'shelf' || source === 'studio')) {
-      fetches.push(safe(fetch('/api/studio/create/jobs?limit=60')).then(d => fromStudioJobs(d?.jobs)));
+      add('studio', safe('/api/studio/create/jobs?limit=60', 'studio'), d => fromStudioJobs(d?.jobs));
     }
     if (wantShelf && (source === 'all' || source === 'shelf' || source === 'looks')) {
-      fetches.push(safe(fetch('/api/looks')).then(d => fromLooksJobs(d?.jobs)));
+      add('looks', safe('/api/looks', 'looks'), d => fromLooksJobs(d?.jobs));
     }
     if (wantShelf && (source === 'all' || source === 'shelf' || source === 'music')) {
-      fetches.push(safe(fetch('/api/music?limit=60')).then(d => fromMusic(d?.songs)));
+      add('music', safe('/api/music?limit=60', 'music'), d => fromMusic(d?.songs));
     }
     if (wantShelf && (source === 'all' || source === 'shelf')) {
-      fetches.push(
-        safe(fetch('/api/hermes/artifacts?kind=image&limit=40')).then(d => fromArtifacts(d?.artifacts)),
-        safe(fetch('/api/hermes/artifacts?kind=video&limit=40')).then(d => fromArtifacts(d?.artifacts)),
-        safe(fetch('/api/hermes/artifacts?kind=audio&limit=40')).then(d => fromArtifacts(d?.artifacts)),
-      );
+      add('images', safe('/api/hermes/artifacts?kind=image&limit=40', 'images'), d => fromArtifacts(d?.artifacts));
+      add('videos', safe('/api/hermes/artifacts?kind=video&limit=40', 'videos'), d => fromArtifacts(d?.artifacts));
+      add('audio', safe('/api/hermes/artifacts?kind=audio&limit=40', 'audio'), d => fromArtifacts(d?.artifacts));
     }
     if (wantShelf && (source === 'all' || source === 'shelf' || source === 'site')) {
-      fetches.push(
-        safe(fetch('/api/sites/cms')).then(d => fromSites(d?.sites)),
-        safe(fetch('/api/hermes/artifacts?kind=site&limit=40')).then(d => fromArtifacts(d?.artifacts)),
-      );
+      add('sites', safe('/api/sites/cms', 'sites'), d => fromSites(d?.sites));
+      add('site-artifacts', safe('/api/hermes/artifacts?kind=site&limit=40', 'site-artifacts'), d => fromArtifacts(d?.artifacts));
     }
     if (wantShelf && (source === 'all' || source === 'shelf' || source === 'app')) {
-      fetches.push(safe(fetch('/api/agent/apps')).then(d => fromAppBuilds(d?.builds)));
+      add('apps', safe('/api/agent/apps', 'apps'), d => fromAppBuilds(d?.builds));
     }
 
     if (source === 'all' || source === 'commerce') {
-      fetches.push(
-        safe(fetch('/api/commerce/runs')).then(d => (d?.runs || []).map(r => ({ ...r, _source: 'commerce', _label: r.topic || 'Content Pipeline', _at: Date.parse(r.created_at || 0) || 0 }))),
-        safe(fetch('/api/apparel/runs')).then(d => (d?.runs || []).map(r => ({ ...r, _source: 'apparel', _label: r.niche || 'Apparel Pipeline', _at: Date.parse(r.created_at || 0) || 0 }))),
-        safe(fetch('/api/shopper/runs')).then(d => (d?.runs || []).map(r => ({ ...r, _source: 'shopper', _label: r.store_url || 'Mystery Shopper', _at: Date.parse(r.created_at || 0) || 0 }))),
-        safe(fetch('/api/fixer/runs')).then(d => (d?.runs || []).map(r => ({ ...r, _source: 'fixer', _label: 'Store Fixer', _at: Date.parse(r.created_at || 0) || 0 }))),
-      );
+      add('commerce', safe('/api/commerce/runs', 'commerce'), d => (d?.runs || []).map(r => ({ ...r, _source: 'commerce', _label: r.topic || 'Content Pipeline', _at: Date.parse(r.created_at || 0) || 0 })));
+      add('apparel', safe('/api/apparel/runs', 'apparel'), d => (d?.runs || []).map(r => ({ ...r, _source: 'apparel', _label: r.niche || 'Apparel Pipeline', _at: Date.parse(r.created_at || 0) || 0 })));
+      add('shopper', safe('/api/shopper/runs', 'shopper'), d => (d?.runs || []).map(r => ({ ...r, _source: 'shopper', _label: r.store_url || 'Mystery Shopper', _at: Date.parse(r.created_at || 0) || 0 })));
+      add('fixer', safe('/api/fixer/runs', 'fixer'), d => (d?.runs || []).map(r => ({ ...r, _source: 'fixer', _label: 'Store Fixer', _at: Date.parse(r.created_at || 0) || 0 })));
     }
     if (source === 'all' || source === 'outlier') {
-      fetches.push(safe(fetch('/api/youtube/board')).then(d => (d?.items || []).map(r => ({
+      add('outlier', safe('/api/youtube/board', 'outlier'), d => (d?.items || []).map(r => ({
         ...r, _source: 'outlier', _label: r.title || 'Outlier Video',
         created_at: r.saved_at || r.created_at, _at: Date.parse(r.saved_at || r.created_at || 0) || 0,
-      }))));
+      })));
     }
     if (source === 'all' || source === 'threads') {
-      fetches.push(safe(fetch('/api/fleet/threads')).then(d => (d?.threads || []).map(r => ({
+      add('threads', safe('/api/fleet/threads', 'threads'), d => (d?.threads || []).map(r => ({
         ...r, _source: 'thread', _label: r.title || `Thread ${r.id?.slice(0, 8)}`,
         _at: Date.parse(r.created_at || 0) || 0,
-      }))));
+      })));
     }
     if (source === 'all' || source === 'workflows') {
-      fetches.push(safe(fetch('/api/workflows')).then(d => (d?.workflows || []).map(r => ({
+      add('workflows', safe('/api/workflows', 'workflows'), d => (d?.workflows || []).map(r => ({
         ...r, _source: 'workflow', _label: r.name || `Workflow ${r.id?.slice(0, 8)}`,
         _at: Date.parse(r.created_at || 0) || 0,
-      }))));
+      })));
     }
 
     Promise.all(fetches).then(results => {
-      let merged = mergeShelf(...results.map(r => r || []));
+      if (gen !== loadGen.current) return;   // superseded by a newer tab/source
+      const errs = results.filter(r => !r.ok).map(r => r.error).filter(Boolean);
+      const lists = results.filter(r => r.ok).map(r => {
+        try { return r.map(r.data) || []; } catch (e) { errs.push(`${r.label}: ${e.message}`); return []; }
+      });
+      let merged = mergeShelf(...lists);
       if (source !== 'all' && source !== 'shelf') merged = merged.filter(i => i._source === source || (source === 'commerce' && ['commerce', 'apparel', 'shopper', 'fixer'].includes(i._source)));
       if (source === 'shelf') merged = merged.filter(i => SHELF_SOURCES.has(i._source));
+      setErrors(errs);
       setItems(merged);
+      setLoading(false);
     });
   }, [source]);
 
@@ -145,10 +170,16 @@ export default function LibraryView({ wsEvent, onOpenDrawer }) {
           }} />
       </div>
 
-      <div style={{ fontSize: 12, color: '#666', marginBottom: 12 }}>{filtered.length} items</div>
+      {errors.length > 0 && (
+        <div role="status" style={{ fontSize: 12, color: '#f59e0b', marginBottom: 12, background: '#1a1408', border: '1px solid #3f2e0a', borderRadius: 8, padding: '8px 12px' }}>
+          Some sources did not load: {errors.join(' · ')}
+        </div>
+      )}
+
+      <div style={{ fontSize: 12, color: '#666', marginBottom: 12 }}>{loading ? 'Loading… · ' : ''}{filtered.length} items</div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        {filtered.length === 0 && <div style={{ color: '#555', fontSize: 13, textAlign: 'center', padding: 40 }}>No items found.</div>}
+        {filtered.length === 0 && !loading && <div style={{ color: '#555', fontSize: 13, textAlign: 'center', padding: 40 }}>{errors.length ? 'Could not load this shelf.' : 'No items found.'}</div>}
         {filtered.slice(0, 120).map((item, i) => {
           const color = SOURCE_COLORS[item._source] || '#a78bfa';
           const isExpanded = expanded === (item.id || i);
@@ -195,10 +226,10 @@ export default function LibraryView({ wsEvent, onOpenDrawer }) {
                   {item.media && <div style={{ marginTop: 6 }}><a href={item.media} target="_blank" rel="noopener noreferrer" style={{ color: '#93c5fd', fontSize: 12 }}>Open media</a></div>}
                   {item.href && <div style={{ marginTop: 6 }}><a href={item.href} target="_blank" rel="noopener noreferrer" style={{ color: '#93c5fd', fontSize: 12 }}>Open site</a></div>}
                   {item.package && <div style={{ marginTop: 6 }}><a href={item.package} target="_blank" rel="noopener noreferrer" style={{ color: '#93c5fd', fontSize: 12 }}>Package manifest</a>
-                    {onOpenDrawer && <button type="button" onClick={() => onOpenDrawer('creation', 'Creation Studio')} style={{ marginLeft: 10, fontSize: 11, background: 'none', border: '1px solid #333', color: '#c4b5fd', borderRadius: 6, padding: '2px 8px', cursor: 'pointer' }}>Open Studio</button>}
+                    <button type="button" onClick={openStudio} style={{ marginLeft: 10, fontSize: 11, background: 'none', border: '1px solid #333', color: '#c4b5fd', borderRadius: 6, padding: '2px 8px', cursor: 'pointer' }}>Open Studio</button>
                   </div>}
-                  {item._source === 'studio' && onOpenDrawer && (
-                    <button type="button" onClick={() => onOpenDrawer('creation', 'Creation Studio')} style={{ marginTop: 8, fontSize: 11, background: 'none', border: '1px solid #333', color: '#c4b5fd', borderRadius: 6, padding: '4px 10px', cursor: 'pointer' }}>Review in Creation Studio</button>
+                  {item._source === 'studio' && (
+                    <button type="button" onClick={openStudio} style={{ marginTop: 8, fontSize: 11, background: 'none', border: '1px solid #333', color: '#c4b5fd', borderRadius: 6, padding: '4px 10px', cursor: 'pointer' }}>Review in Creation Studio</button>
                   )}
                   <pre style={{
                     marginTop: 8, fontSize: 10, color: '#666', whiteSpace: 'pre-wrap',
