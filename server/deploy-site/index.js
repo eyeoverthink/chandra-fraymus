@@ -15,8 +15,12 @@
 //   netlify, cloudflare-pages — documented stubs. Each needs an explicit token in the environment AND the approval;
 //                 even then this version refuses to call out (see describe()) — no external service is ever contacted.
 //
-// HTTP: installSiteDeployRoutes(app) mounts /api/sites/deploy*. Every write there needs the 'admin' scope:
-// add /^\/api\/sites\/deploy(\/|$)/i to ADMIN_API_ROUTES in server/mcp/auth.js (owned by another change).
+// The receipt also binds the quality gate the build passed (requestDeploy({ gate }) → gateRecord: pages, axe counts,
+// Lighthouse minimums, the gate JSON's sha256; null when deployed ungated) and site.json's own sha256.
+//
+// HTTP: installSiteDeployRoutes(app) mounts /api/sites/deploy*. Every write there needs the 'admin' scope
+// (ADMIN_API_ROUTES in server/mcp/auth.js). The approver and requester are the authenticated principal, or 'local' for a
+// trusted loopback request without a token (actorOf): never a name from the request body.
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -172,6 +176,23 @@ registerAdapter(hostedStub('cloudflare-pages', ['CLOUDFLARE_API_TOKEN', 'CLOUDFL
 export const listAdapters = () => [...ADAPTERS.values()].map(a => ({ name: a.name, local: !!a.local, stub: !!a.stub, describe: a.describe }));
 
 // ── requests, approvals, receipts ────────────────────────────────────────────────────────────────────────────────────
+/**
+ * What a deploy receipt says about the quality gate (server/media/site-builder.js runQualityGate): page count, axe
+ * counts by impact, the no-JS check, Lighthouse minimum scores and worst LCP/CLS, and the sha256 of the full gate JSON
+ * (keep that JSON to prove these numbers came from it).
+ */
+export function gateRecord(g) {
+  if (!g) return null;
+  const runs = g.lighthouse?.runs || [];
+  return {
+    ok: !!g.ok, pages: Array.isArray(g.pages) ? g.pages.length : null, at: g.at || null, thresholds: g.thresholds || null,
+    axe: g.axe ? { pages: g.axe.pages, violations: g.axe.violations, critical: g.axe.critical, serious: g.axe.serious, moderate: g.axe.moderate, minor: g.axe.minor } : null,
+    noJsHidden: Array.isArray(g.noJs) ? g.noJs.reduce((s, x) => s + (x.hidden || 0), 0) : null,
+    lighthouse: g.lighthouse ? { formFactor: g.lighthouse.formFactor, pages: runs.length, min: g.lighthouse.min, maxLcpMs: runs.length ? Math.max(...runs.map(r => r.lcpMs || 0)) : null, maxCls: runs.length ? Math.max(...runs.map(r => r.cls || 0)) : null } : null,
+    failures: (g.failures || []).length,
+    sha256: sha256(Buffer.from(JSON.stringify(g))).toString('hex'),
+  };
+}
 const cleanTarget = t => JSON.parse(JSON.stringify(t, (k, v) => (/token|secret|password|key$/i.test(k) ? undefined : v)));
 const view = (r, full = false) => r && {
   id: r.id, siteDir: r.site_dir, adapter: r.adapter, target: JSON.parse(r.target), siteRoot: r.site_root, files: r.files, bytes: r.bytes,
@@ -184,8 +205,9 @@ export const listDeploys = ({ limit = 30, status = null } = {}) =>
   db.prepare(`SELECT * FROM site_deploys ${status ? 'WHERE status = ?' : ''} ORDER BY created_at DESC LIMIT ?`).all(...(status ? [String(status)] : []), Math.min(200, Math.max(1, parseInt(limit, 10) || 30))).map(r => view(r));
 
 /** A pending deploy. Validates the target now (a stub without its token is refused here), hashes the site. */
-export function requestDeploy({ siteDir, target, requestedBy = 'operator', note = null, meta = null } = {}) {
+export function requestDeploy({ siteDir, target, requestedBy = 'operator', note = null, meta = null, gate = null } = {}) {
   if (!siteDir) throw new DeployError('siteDir is required');
+  if (gate) meta = { ...(meta || {}), gate: gateRecord(gate) };   // a raw runQualityGate result → its receipt record
   const a = ADAPTERS.get(target?.adapter);
   if (!a) throw new DeployError(`unknown adapter ${JSON.stringify(target?.adapter)} (have: ${[...ADAPTERS.keys()].join(', ')})`);
   const problems = a.check(target);
@@ -217,14 +239,21 @@ export async function approveDeploy(id, { approver } = {}) {
   else { try { result = await a.deploy({ siteDir: row.site_dir, target, hash, id, approver }); } catch (e) { error = e.message; } }
   const outcome = error ? 'failed' : 'deployed';
   const iso = x => new Date(x).toISOString();
+  const meta = row.meta ? JSON.parse(row.meta) : {};
+  // the signed statement binds the quality gate that let this build through (null: deployed without a gate) and the
+  // site's own file hashes: the Merkle root over every file, and site.json (the spec + build report) on its own
+  const siteJson = hash.files.find(f => f.path === 'site.json');
   const rSan = {
     kind: 'site.deploy', deployId: id, outcome,
-    site: { merkleRoot: hash.root, files: hash.count, bytes: hash.bytes, hashing: 'sha256; leaf=H(0x00|path|0x00|H(file)), node=H(0x01|L|R)' },
+    site: { merkleRoot: hash.root, files: hash.count, bytes: hash.bytes, siteJsonSha256: siteJson ? siteJson.sha256 : null, hashing: 'sha256; leaf=H(0x00|path|0x00|H(file)), node=H(0x01|L|R)' },
+    gate: meta.gate ?? null,
+    ...(meta.rollbackOf ? { rollbackOf: meta.rollbackOf } : {}),
     target: { adapter: a.name, ...cleanTarget(target), ...(result ? { location: result.location, ...(result.commit ? { commit: result.commit, branch: result.branch } : {}), ...(result.zipSha256 ? { zipSha256: result.zipSha256 } : {}) } : {}) },
     approver, approvedAt: iso(t), requestedBy: row.requested_by, requestedAt: iso(row.created_at), ...(error ? { error } : {}),
   };
   const events = [
     { kind: 'deploy.requested', ts: iso(row.created_at), actor: row.requested_by || 'operator', data: { deployId: id, siteRoot: row.site_root, adapter: a.name } },
+    ...(meta.gate ? [{ kind: 'site.gate', ts: meta.gate.at || iso(row.created_at), actor: 'chandra', data: meta.gate }] : []),
     { kind: 'deploy.approved', ts: iso(t), actor: approver, data: { deployId: id } },
     ...hash.files.slice(0, 5000).map(f => ({ kind: 'site.file', ts: iso(t), actor: 'chandra', data: { path: f.path, sha256: f.sha256, bytes: f.bytes } })),
     { kind: error ? 'deploy.failed' : 'deploy.done', ts: iso(Date.now()), actor: 'chandra', data: { deployId: id, outcome } },
@@ -280,7 +309,17 @@ export function routeTarget(body = {}) {
   return { siteDir, target: t };
 }
 
-const who = req => req.principal?.name || req.principal?.sub || req.principal?.tokenId || req.principal?.id || (req.body?.approver ? String(req.body.approver) : null);
+/**
+ * Who is acting: the authenticated principal (a token's user), else 'local' (a trusted loopback request with no token;
+ * network-exposed deployments always have a principal: server/mcp/auth.js requireApiAuth). Never a request body field:
+ * a self-asserted name in the body used to become the signed approver (round-3 audit D5).
+ */
+export const actorOf = req => {
+  const p = req?.principal;
+  const id = p && (p.name || p.sub || p.tokenId || p.id);
+  return id ? String(id).slice(0, 120) : 'local';
+};
+const who = actorOf;
 
 export function installSiteDeployRoutes(app) {
   const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
@@ -293,9 +332,7 @@ export function installSiteDeployRoutes(app) {
     res.status(201).json(requestDeploy({ siteDir, target, requestedBy: who(req) || 'operator', note: req.body?.note }));
   }));
   app.post('/api/sites/deploy/:id/approve', route(async (req, res) => {
-    const approver = who(req);
-    if (!approver) return res.status(400).json({ error: 'send { approver } (or use a token whose user is recorded)' });
-    const d = await approveDeploy(req.params.id, { approver });
+    const d = await approveDeploy(req.params.id, { approver: who(req) });   // the principal, or 'local'; never the body
     res.json({ ...d, check: verifyDeploy(d.id) });
   }));
   app.post('/api/sites/deploy/:id/reject', route((req, res) => res.json(rejectDeploy(req.params.id, { approver: who(req) || 'operator', reason: req.body?.reason }))));

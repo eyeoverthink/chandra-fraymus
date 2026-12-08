@@ -205,6 +205,13 @@ export const ADMIN_API_ROUTES = [
   // site deploys and CMS publish: they put content on a host (2026-12-07)
   /^\/api\/sites\/deploy(\/|$)/i,
   /^\/api\/sites\/cms\/[^/]+\/publish(\/|$)/i,
+  // CMS import (replaces a whole site), deletes, release rollback and share links (round-3 site audit D5, 2026-12-07).
+  // A RegExp with .methods applies to those methods only: PUT on an item stays 'run' (staff edits), DELETE is admin.
+  /^\/api\/sites\/cms\/?$/i,
+  Object.assign(/^\/api\/sites\/cms\/[^/]+\/[^/]+\/[^/]+\/?$/i, { methods: ['DELETE'] }),
+  Object.assign(/^\/api\/sites\/cms\/[^/]+\/pages\/[^/]+\/sections\/[^/]+\/?$/i, { methods: ['DELETE'] }),
+  /^\/api\/sites\/cms\/[^/]+\/releases\/[^/]+\/rollback\/?$/i,
+  /^\/api\/sites\/cms\/[^/]+\/shares(\/|$)/i,
   // approving an app build runs model-written code and `npm test` on the host (round-3 audit, 2026-12-07)
   /^\/api\/agent\/apps\/[^/]+\/(approve|cancel)\/?$/i,
   // red-team R3 (2026-12-07): writes that run host commands or read secrets are not 'run'
@@ -232,9 +239,10 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 /** The scope an /api request needs: read for safe methods, admin for ADMIN_API_ROUTES writes, run for every other write. */
 export function apiScopeFor(method, path) {
-  if (SAFE_METHODS.has(String(method || '').toUpperCase())) return 'read';
+  const m = String(method || '').toUpperCase();
+  if (SAFE_METHODS.has(m)) return 'read';
   const p = String(path || '').replace(/\/{2,}/g, '/');
-  return ADMIN_API_ROUTES.some(re => re.test(p)) ? 'admin' : 'run';
+  return ADMIN_API_ROUTES.some(re => (!re.methods || re.methods.includes(m)) && re.test(p)) ? 'admin' : 'run';
 }
 
 /** requireApiAuth with the scope chosen per request by apiScopeFor. Unauthenticated loopback stays open as before. */

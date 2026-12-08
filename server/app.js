@@ -95,6 +95,7 @@ app.use('/api', (req, res, next) => {
 });
 app.use('/api/agent/assets', express.json({ limit: '6mb' }));
 app.use('/api/voice/listen', express.json({ limit: '6mb' }));
+app.use(/^\/api\/sites\/cms\/[^/]+\/images\/?$/, express.json({ limit: '6mb' }));   // Site CMS uploads: ≤ 4 MiB image, base64
 app.use(express.json({ limit: '1mb' }));
 
 const server = createServer(app);
@@ -364,7 +365,8 @@ app.delete('/api/mcp/servers/:name', (req, res) => {
 // Access tokens and OAuth clients: /api/access* lives in server/mcp/auth.js (installAccessRoutes, mounted by installRuntime).
 
 // ---------- Sites: deploy behind an approval with a signed receipt, and the staff CMS ----------
-// Writes under /api/sites/deploy and /api/sites/cms/<slug>/publish need the admin scope (ADMIN_API_ROUTES).
+// Writes under /api/sites/deploy and /api/sites/cms/<slug>/publish need the admin scope (ADMIN_API_ROUTES), as do CMS
+// import, deletes, rollback and share links. Signed share links are served at /site-share/<token>/ (no login, read-only).
 installSiteDeployRoutes(app);
 installSiteCmsRoutes(app);
 

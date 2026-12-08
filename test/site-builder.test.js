@@ -64,7 +64,8 @@ test('hreflang alternates come in complete reciprocal sets, with x-default', () 
   assert.deepEqual(en, { en: 'https://www.test-house.example/en/book/', fr: 'https://www.test-house.example/fr/reserver/', 'x-default': 'https://www.test-house.example/en/book/' });
   assert.match(read(join(OUT, 'fr/reserver/index.html')), /<link rel="canonical" href="https:\/\/www\.test-house\.example\/fr\/reserver\/">/);
   // the language switcher links to the same page in the other language
-  assert.match(read(join(OUT, 'en/book/index.html')), /<a href="\.\.\/\.\.\/fr\/reserver\/" hreflang="fr" lang="fr">Français<\/a>/);
+  // compact switcher: the visible code starts the accessible name, the full name follows for screen readers
+  assert.match(read(join(OUT, 'en/book/index.html')), /<a href="\.\.\/\.\.\/fr\/reserver\/" hreflang="fr" lang="fr">FR<span class="sr"> Français<\/span><\/a>/);
 });
 
 test('JSON-LD parses: Hotel, FAQPage and BreadcrumbList where they belong', () => {
