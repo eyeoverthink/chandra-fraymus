@@ -12,6 +12,7 @@
  * Vanta end card under the logo. Scene props are not drawn on an end card: only the product is, in its own box.
  */
 import { createCanvas, loadImage } from '@napi-rs/canvas';
+import { loadImageCapped } from './product.js';   // r5 R5-5: size and pixel caps before decoding
 import { readFileSync, existsSync } from 'node:fs';
 import { FORMATS, LAYOUT, CAST, backOut } from './kit.js';
 import { PROPS } from './props.js';
@@ -137,7 +138,7 @@ export async function propPicture(name, { size = 640 } = {}) {
  * removed, else the prop the script marked as the product). `cache`: reuse what another shape already loaded.
  */
 export async function endCardAssets(shot, brand, cache = {}) {
-  if (cache.logo === undefined) cache.logo = shot?.logo && brand?.logo && existsSync(brand.logo) ? await loadImage(readFileSync(brand.logo)) : null;
+  if (cache.logo === undefined) cache.logo = shot?.logo && brand?.logo && existsSync(brand.logo) ? await loadImageCapped(brand.logo) : null;
   if (cache.product === undefined) {
     cache.product = null;
     if (shot?.product && brand?.product && existsSync(brand.product)) cache.product = await loadProduct(brand.product);
