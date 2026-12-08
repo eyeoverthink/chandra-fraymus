@@ -13,7 +13,7 @@ import { sanitizeOllamaContent, sanitizeDeep } from '../fraymus/intelligence/oll
 import { setMemoryBridgeRef } from './tools.js';
 import { buildPromptContext, autoStoreFromCompletion, subjectKey } from './agent-memory.js';
 import { createPhiSeal, privacyMode, detectPhi } from '../privacy/phi-seal.js';
-import { checkInbound, checkOutbound, isClinical, referralFor, emergencyReferralFor } from './policy/clinical.js';
+import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor } from './policy/clinical.js';
 import { factsPromptContext } from '../intelligence/facts-service.js';
 import { getActiveFraming, assessSituation, recordOutcome } from '../intelligence/perspective.js';
 import {
@@ -207,7 +207,7 @@ function getManifest(id) {
 }
 
 import { narratedToolCall, recoverTextToolCall, nudgeMessage, unverifiedMessage, MAX_NARRATION_NUDGES } from './narration-guard.js';
-import { needsApproval, selectToolsForRun, rankTools, isUntrustedSource, carriesDataOut, wrapUntrusted } from './tool-select.js';
+import { needsApproval, selectToolsForRun, rankTools, isUntrustedSource, carriesDataOut, wrapUntrusted, RECIPIENT_PARAMS } from './tool-select.js';
 import { glossaryPins, glossaryBlock } from './glossary.js';
 import { tunable } from '../intelligence/tunables.js';
 import { noteToolCall, noteRunEvent, receiptForRun, receiptForApproval } from './receipts.js';
@@ -226,6 +226,37 @@ function agentTools(agent) {
  *  had web_search send the customer's card number and address out with no person). */
 const callNeedsApproval = (agent, tool, args, runId = null) => needsApproval(tool, args) || (!!agent && permissionAsks(agent, tool?.name, tool))
   || (!!runId && isRunTainted(runId) && carriesDataOut(tool, args || {}));
+
+// ── Approved sends carry real values (round-4 audit 2026-12-07, S3b) ─────────────────────────────────────────────────
+// A private run's outbound call keeps its placeholders in the arguments (the model never sees the values, and nothing
+// leaves sealed values unasked). When such a call waits for a person, the run's seal is held here, by approval id, in
+// memory only. The approval card shows staff the real values, and on a yes the recipient fields and the message body are
+// unsealed for that one execution; the stored approval row, the thread and the receipts keep the sealed form (receipts
+// hold only hashes). Other fields (a search query, a URL) keep their placeholders. If the seal is gone (a restart), a
+// call that still holds placeholders in those fields is not sent: it would go to "⟦PHONE_1⟧".
+const approvalSeals = new Map();   // approvalId -> the run's phi seal session
+const PLACEHOLDER_RE = /⟦[A-Z_]+_\d+⟧/;
+const BODY_KEYS = new Set(['body', 'text', 'message', 'content', 'subject', 'title', 'notes', 'note', 'description', 'summary', 'topic',
+  'html', 'caption', 'greeting', 'name', 'display_name', 'reason', 'details', 'agenda']);
+const unsealKey = k => { const x = String(k).toLowerCase(); return RECIPIENT_PARAMS.has(x) || BODY_KEYS.has(x); };
+/** `args` with the recipient and body fields unsealed by `seal` (other fields untouched). */
+function unsealSendFields(args, seal) {
+  if (!seal) return args;
+  const deep = v => typeof v === 'string' ? seal.unsealText(v) : Array.isArray(v) ? v.map(deep)
+    : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deep(x)])) : v;
+  const walk = (v, depth = 0) => Array.isArray(v) ? v.map(x => walk(x, depth + 1))
+    : v && typeof v === 'object' && depth < 6 ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, unsealKey(k) ? deep(x) : walk(x, depth + 1)])) : v;
+  return walk(args);
+}
+const sendFieldsSealed = args => { const walk = (v, inKey = false, depth = 0) => typeof v === 'string' ? inKey && PLACEHOLDER_RE.test(v)
+  : Array.isArray(v) ? v.some(x => walk(x, inKey, depth + 1))
+  : v && typeof v === 'object' && depth < 6 ? Object.entries(v).some(([k, x]) => walk(x, inKey || unsealKey(k), depth + 1)) : false; return walk(args); };
+/** What a person approving this call is shown: the real recipient and body values when the run's seal is held. */
+export function approvalDisplayArgs(approvalId, argsJson) {
+  let args; try { args = typeof argsJson === 'string' ? JSON.parse(argsJson || '{}') : (argsJson || {}); } catch { return argsJson; }
+  const seal = approvalSeals.get(approvalId);
+  return seal ? unsealSendFields(args, seal) : args;
+}
 
 // Taint: runId -> the untrusted tool that tainted it. Held in memory for calls in the same step, and read back from the
 // run's stored tool messages otherwise (a run resumed after an approval or a restart stays tainted).
@@ -767,6 +798,9 @@ async function executeTool(toolName, args, ctx) {
 
   if (callNeedsApproval(ctx.agent, tool, args || {}, ctx.runId)) {
     const approvalId = randomUUID();
+    // the run's seal is held for this approval (in memory only), so a person's yes can send the real recipient and body
+    const runSeal = runSeals.get(ctx.runId);
+    if (runSeal && PLACEHOLDER_RE.test(JSON.stringify(args ?? {}))) { approvalSeals.set(approvalId, runSeal); trimMap(approvalSeals, 2000); }
     db.prepare(`INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`).run(
       approvalId, ctx.runId, ctx.threadId, ctx.userId, approvalId, toolName, JSON.stringify(args), now()
@@ -874,7 +908,8 @@ async function driveRun(runId, depth = 0) {
   // Clinical guardrail, inbound: a request for medical advice never reaches the model; the person gets the fixed referral
   const clinical = isClinical(agent), privateAgent = isPrivate(agent) || inheritedPrivacy.has(runId);
   if (clinical && !(run.steps > 0) && lastUserMsg?.content) {
-    const chk = checkInbound(lastUserMsg.content);
+    // rules first; a local model judge when they are silent on a clinical-flavoured line (policy/clinical.js), sealed text only
+    const chk = await checkInboundWithJudge(lastUserMsg.content, { seal: sealFor(runId, agent) });
     if (chk.blocked) {
       noteClinicalBlock(runId, agent, 'inbound', chk.rule);
       // an emergency is answered with the emergency referral (911 / 988) and raised to staff, never a silent block
@@ -1044,7 +1079,7 @@ ${body.slice(0, 3000)}` });
     // Clinical guardrail, outbound: a reply (or a message a tool call would send) that gives medical advice is replaced
     // by the fixed referral, and no tool call of that step runs
     if (clinical) {
-      const chk = checkOutbound(res.content, res.tool_calls);
+      const chk = await checkOutboundWithJudge(res.content, res.tool_calls, { seal: sealFor(runId, agent) });
       if (chk.blocked) {
         noteClinicalBlock(runId, agent, 'outbound', chk.rule, chk.where);
         res = { content: referralFor(lastUserMsg?.content), tool_calls: [] };
@@ -1451,6 +1486,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   const decider = userId || 'operator';
   const decidedVia = auth ? { via: auth.via || null, tokenId: auth.tokenId || null } : null;
   if (!approve) {
+    approvalSeals.delete(approvalId);
     receiptForApproval({ approvalId, runId: a.run_id, tool: a.tool, args: (() => { try { return JSON.parse(a.args || '{}'); } catch { return {}; } })(), decision: 'rejected', decidedBy: decider, decidedVia, requestedAt: a.created_at });
     noteToolCall(a.run_id, { tool: a.tool, args: (() => { try { return JSON.parse(a.args || '{}'); } catch { return {}; } })(), refused: 'a person declined it', approvalId, approvedBy: decider });
     addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify({ result: { rejected: true, reason: 'A person declined this action. It did not run.' }, evidence: { executed: false } }) });
@@ -1463,6 +1499,11 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   const agent = getManifest(run?.model?.split(':')[0] || 'concierge') || null;
   let args = {};
   try { args = JSON.parse(a.args || '{}'); } catch (e) { console.error('fleet: approval args unreadable:', e.message); }
+  // the approved values go out: recipients and body unsealed at execution only (never into the thread or the model);
+  // `args` (sealed) is what the thread, the receipts' hashes and the ledger keep
+  const heldSeal = approvalSeals.get(approvalId);
+  approvalSeals.delete(approvalId);
+  const execArgs = heldSeal ? unsealSendFields(args, heldSeal) : args;
   const t0 = now();
   let result;
   try {
@@ -1470,8 +1511,9 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
     if (!tool) result = { error: `tool ${a.tool} is no longer registered` };
     // the manifest is checked again at call time: a deny added after the request was raised still stops it
     else if (!perm.allowed) result = { error: perm.reason };
-    else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args }, { runId: a.run_id, threadId: a.thread_id, userId: a.user_id, agent, agentId: agent?.id, approvedBy: 'human', approvalId })
-      : (tool.run ? tool.run(args, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
+    else if (sendFieldsSealed(execArgs)) result = { error: 'the real recipient or message for this approval is no longer held (the server restarted since it was requested); nothing was sent. Ask the agent to prepare it again.' };
+    else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, { runId: a.run_id, threadId: a.thread_id, userId: a.user_id, agent, agentId: agent?.id, approvedBy: 'human', approvalId })
+      : (tool.run ? tool.run(execArgs, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
   } catch (e) {
     result = { error: String(e.message || e).slice(0, 400) };
   }
@@ -1528,7 +1570,9 @@ export function getThread(userId, id) {
   const messages = db.prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY id').all(id)
     .map(m => ({ ...m, tool_calls: m.tool_calls ? JSON.parse(m.tool_calls) : undefined }));
   const runs = db.prepare('SELECT * FROM runs WHERE thread_id = ? ORDER BY created_at').all(id).map(r => ({ ...r, modelsUsed: modelCallsForRun(r.id) }));
-  const approvals = db.prepare("SELECT * FROM approvals WHERE thread_id = ? AND status = 'pending'").all(id);
+  // the card shows staff the real recipient and body (the model saw placeholders; see approvalDisplayArgs)
+  const approvals = db.prepare("SELECT * FROM approvals WHERE thread_id = ? AND status = 'pending'").all(id)
+    .map(a => { const shown = approvalDisplayArgs(a.id, a.args); return { ...a, display_args: shown, unsealed: approvalSeals.has(a.id) }; });
   return { ...thread, messages, runs, approvals };
 }
 

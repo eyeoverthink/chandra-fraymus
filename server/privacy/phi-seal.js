@@ -14,6 +14,7 @@
 // The model's reply is unsealed before it reaches tools or people. Nothing here logs a value.
 import { detect, SealSession, MEMBRANE_NOTE } from '@eyeoverthink/sva-gate/membrane';
 import { ALL_MEDS, CONDITIONS } from './med-terms.js';
+import { spelledSpans, nameVariants, initialsOf } from './phi-words.js';
 
 /** Common diagnoses and medications. Extend with extendClinicalTerms() or a manifest's `phi_terms:` list. */
 const CLINICAL_TERMS = new Set([
@@ -147,28 +148,45 @@ function wordRe(value, flags = 'giu') {
   const post = /\d$/.test(v) ? '(?!\\d)' : '(?![\\p{L}\\p{N}])';
   return new RegExp(`${pre}${esc(v)}${post}`, flags);
 }
-function termSpans(text, terms, type) {
+function termSpans(text, terms, type, flags = 'giu') {
   const out = [];
   for (const term of terms) {
     const t = String(term || '').trim();
     if (t.length < 2) continue;
-    const re = wordRe(t);
+    const re = wordRe(t, flags);
     for (const m of text.matchAll(re)) out.push({ start: m.index, end: m.index + m[0].length, type, value: m[0] });
   }
   return out;
 }
 
-/** A subject (string, or { name, aliases }) as the name terms to seal: the whole name and each part of 3+ letters. */
-export function subjectTerms(subject) {
+/** A subject (string, or { name, aliases }) as the name terms to seal: the whole name and each part of 3+ letters.
+ *  With `variants`, also the nicknames and cognates of each first name (Roberto -> Bob, Bobby, Beto …, round-4 S1) and
+ *  the initials ("R.A."); see subjectNameTerms for which of those must be capitalised to match. */
+export function subjectTerms(subject, { variants = false } = {}) {
+  return subjectNameTerms(subject, { variants }).flatMap(x => x.terms);
+}
+/** `[{ terms, capOnly }]`: capOnly terms (short or common-word nicknames such as "Rob", "Will", "Pat") match only when
+ *  written with a capital, so "rob" the verb and "will" the auxiliary stay as they are. */
+export function subjectNameTerms(subject, { variants = false } = {}) {
   if (!subject) return [];
   const names = typeof subject === 'string' ? [subject] : [subject.name, ...(Array.isArray(subject.aliases) ? subject.aliases : [])];
-  const out = new Set();
+  const out = new Set(), cap = new Set();
   for (const n of names.filter(Boolean).map(String)) {
     const full = n.trim().replace(/\s+/g, ' ');
     if (full.length >= 2) out.add(full);
-    for (const part of full.split(' ')) if (part.replace(/\.$/, '').length >= 3 && !NOT_NAME.has(part)) out.add(part.replace(/\.$/, ''));
+    const parts = full.split(' ');
+    for (const part of parts) if (part.replace(/\.$/, '').length >= 3 && !NOT_NAME.has(part)) out.add(part.replace(/\.$/, ''));
+    if (!variants) continue;
+    for (const part of parts.slice(0, Math.max(1, parts.length - 1))) {
+      for (const v of nameVariants(part.replace(/\.$/, ''))) {
+        const lower = v.toLowerCase();
+        if (v.length <= 3 || COMMON.has(lower) || NAME_LIKE_COMMON.has(lower) || FUNCTION_WORDS.has(lower) || CLINICAL_TERMS.has(lower)) cap.add(v); else out.add(v);
+      }
+    }
+    for (const ini of initialsOf(full)) cap.add(ini);
   }
-  return [...out];
+  for (const c of cap) out.delete(c);
+  return [{ terms: [...out], capOnly: false }, { terms: [...cap], capOnly: true }];
 }
 
 /**
@@ -176,7 +194,7 @@ export function subjectTerms(subject) {
  * @param mode   'pii' | 'phi' — phi adds every full date and the clinical term list
  * @param terms  extra literal values to seal as NAME (the run's subject)
  */
-export function detectPhi(text, { mode = 'pii', terms = [], clinical = [], names = true } = {}) {
+export function detectPhi(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true } = {}) {
   const orig = String(text ?? '');
   // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
   const s = foldNfkc(orig);
@@ -244,6 +262,12 @@ export function detectPhi(text, { mode = 'pii', terms = [], clinical = [], names
     spans.push({ start, end: start + value.length, type: 'NAME', value });
   }
   spans.push(...termSpans(s, terms, 'NAME'));
+  spans.push(...termSpans(s, capTerms, 'NAME', 'gu'));
+  // values sealed earlier in the run, each under its own type (round-4 sec V-5: "MRN 123456" sealed, a later bare
+  // "123456" was not)
+  for (const { value, type } of typed) spans.push(...termSpans(s, [value], type));
+  // identifiers written in words: spelled-out phones, member numbers, SSN last four, dates in words (round-4 S1)
+  try { spans.push(...spelledSpans(s, { mode })); } catch (_) {}
   if (mode === 'phi') spans.push(...clinicalSpans(s, clinical));
   spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
   const out = [];
@@ -263,6 +287,14 @@ export function privacyMode(agent, env = process.env) {
   return env.CHANDRA_SEAL_ALL === '1' ? 'pii' : null;
 }
 
+/** The bare identifier inside a sealed value that carried its label ("MRN 123456" -> "123456", "member id: AB12345"
+ *  -> "AB12345"): tokens of 4+ characters holding a digit. */
+function idCores({ value, type }) {
+  if (!['MRN', 'SSN', 'PHONE', 'ID', 'DOB'].includes(type)) return [];
+  const toks = String(value).split(/[\s:#]+/).filter(t => t.length >= 4 && /\d/.test(t) && t !== value);
+  return toks.map(t => ({ value: t.replace(/[.,;]+$/, ''), type }));
+}
+
 /**
  * One run's seal: stable placeholders across every call of the run.
  *   const seal = createPhiSeal({ mode: 'phi', subject: 'Jane Q Doe' });
@@ -271,16 +303,23 @@ export function privacyMode(agent, env = process.env) {
  */
 export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinical = [] } = {}) {
   const session = new SealSession();
-  const nameTerms = [...subjectTerms(subject), ...terms];
+  const [plainNames = { terms: [] }, capNames = { terms: [] }] = subjectNameTerms(subject, { variants: true });
+  const nameTerms = [...plainNames.terms, ...terms];
   const sealText = (text, { role = null } = {}) => {
     const s = String(text ?? '');
     if (!s) return s;
     // values already sealed in this run are sealed again wherever they reappear, even where no pattern would find them,
-    // in any case; a sealed name's parts too ("Dana Whitfield" sealed, then "Hi dana")
+    // in any case; a sealed name's parts too ("Dana Whitfield" sealed, then "Hi dana"); an id sealed with its label is
+    // sealed again without it ("MRN 123456", later "123456")
     const vals = session.values();
-    const known = vals.map(v => v.value);
+    const typed = vals.filter(v => v.type !== 'NAME').flatMap(v => [v, ...idCores(v)]);
+    const known = vals.filter(v => v.type === 'NAME').map(v => v.value);
     const parts = vals.filter(v => v.type === 'NAME').flatMap(v => subjectTerms(v.value)).filter(p => p.length >= 3 && !FUNCTION_WORDS.has(p.toLowerCase()));
-    const spans = detectPhi(s, { mode, terms: [...nameTerms, ...known, ...parts], clinical, names: role !== 'system' });
+    const opts = { mode, terms: [...nameTerms, ...known, ...parts], capTerms: capNames.terms, typed, clinical, names: role !== 'system' };
+    let spans = detectPhi(s, opts);
+    // an id found with its label in this same text is sealed bare too ("MRN 1234567 … 1234567")
+    const fresh = spans.filter(sp => sp.type !== 'NAME').flatMap(sp => idCores(sp)).filter(c => !typed.some(t => t.value === c.value));
+    if (fresh.length) spans = detectPhi(s, { ...opts, typed: [...typed, ...fresh] });
     return spans.length ? session.apply(s, spans) : s;
   };
   const sealDeep = v => typeof v === 'string' ? sealText(v)
@@ -297,12 +336,16 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
     counts: () => ({ ...session.counts }),
     sealText,
     sealMessages(messages) {
-      const out = (messages || []).map(m => {
+      const pass = list => (list || []).map(m => {
         const c = { ...m };
         if (typeof c.content === 'string') c.content = sealText(c.content, { role: c.role });
         if (Array.isArray(c.tool_calls)) c.tool_calls = c.tool_calls.map(tc => ({ ...tc, function: tc.function ? { ...tc.function, arguments: sealDeep(tc.function.arguments) } : tc.function }));
         return c;
       });
+      // a value first found in a later message (a tool result naming "MRN 1234567") is sealed in the earlier ones too
+      const before = session.size;
+      let out = pass(messages);
+      if (session.size !== before) out = pass(messages);
       if (session.size) {
         const i = out.findIndex(m => m.role === 'system');
         if (i >= 0) out[i] = { ...out[i], content: `${out[i].content}\n\n${MEMBRANE_NOTE}` };
@@ -321,6 +364,7 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
       const leaks = [];
       for (const { type, value } of session.values()) {
         if (wordRe(value, 'iu').test(p)) { leaks.push(type); continue; }
+        if (idCores({ type, value }).some(c => wordRe(c.value, 'iu').test(p))) { leaks.push(type); continue; }
         const d = value.replace(/\D/g, '');
         if (d.length >= 7 && new RegExp(`(?<!\\d)${d}(?!\\d)`).test(squeezed)) leaks.push(type);
       }

@@ -74,16 +74,9 @@ async function connectHttp(def) {
 
   const listData = await listRes.json();
   const listed = listData.result?.tools || [];
-  const safe = new Set(def.safeTools || []);
 
   return listed.map(t => ({
-    name: `${def.name}__${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64),
-    group: `mcp:${def.name}`,
-    description: `[${def.name}] ${t.description || t.name}`.slice(0, 1000),
-    risk: safe.has(t.name) ? 'safe' : 'approval',
-    // results from an MCP server are untrusted content (the run is tainted after one) unless the config says `trusted`
-    untrusted: def.trusted !== true,
-    parameters: t.inputSchema || { type: 'object', properties: {} },
+    ...mcpToolLabels(def, t),
     _mcpServer: def.name,
     _mcpTool: t.name,
     _mcpUrl: url,
@@ -100,6 +93,39 @@ async function connectHttp(def) {
       return formatMcpCallResult(data.result);
     },
   }));
+}
+
+/**
+ * The fleet labels of one MCP tool: name, group, description, parameters, approval label and trust.
+ * The server's own annotations (MCP tool spec: readOnlyHint, destructiveHint, openWorldHint; or a "destructive" label)
+ * are kept on the tool and honoured by fleet/tool-select.js. An admin's `safeTools` entry can only lower approval for a
+ * tool the server itself declares read-only (readOnlyHint: true and not destructive): round-4 audit 2026-12-07 (N6), an
+ * admin marked a whole CRM safe and archive_customer, adjust_balance, deactivate_user, bulk_reassign and close_ticket ran
+ * with no person although the server said destructiveHint: true. Results count as untrusted (they taint the run) unless
+ * the config says `trusted`; even then an open-world tool (openWorldHint not false: calendar invites, inboxes) still taints.
+ */
+export function mcpToolLabels(def, t) {
+  const raw = t && typeof t.annotations === 'object' && t.annotations ? t.annotations : {};
+  const ann = {};
+  for (const k of ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint']) if (typeof raw[k] === 'boolean') ann[k] = raw[k];
+  const labels = [...(Array.isArray(t?.labels) ? t.labels : []), ...(Array.isArray(t?.tags) ? t.tags : []), ...(Array.isArray(raw.labels) ? raw.labels : [])].map(String);
+  const destructive = ann.destructiveHint === true || raw.destructive === true || t?.destructive === true
+    || labels.some(l => /^(?:destructive|irreversible|dangerous)$/i.test(l.trim()));
+  const declaredReadOnly = ann.readOnlyHint === true && !destructive;
+  const adminSafe = new Set(def.safeTools || []).has(t.name);
+  return {
+    name: `${def.name}__${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64),
+    group: `mcp:${def.name}`,
+    description: `[${def.name}] ${t.description || t.name}`.slice(0, 1000),
+    risk: adminSafe && declaredReadOnly ? 'safe' : 'approval',
+    ...(destructive ? { destructive: true } : {}),
+    mcpAnnotations: ann,
+    ...(labels.length ? { labels } : {}),
+    // an admin listed it as safe but the server did not declare it read-only: still asks (shown in the tool list)
+    ...(adminSafe && !declaredReadOnly ? { safeIgnored: destructive ? 'server declares it destructive' : 'server does not declare it read-only' } : {}),
+    untrusted: def.trusted !== true || ann.openWorldHint !== false,
+    parameters: t.inputSchema || { type: 'object', properties: {} },
+  };
 }
 
 // Variables a child process needs to start and find its runtime. Nothing else from the server's environment
@@ -271,16 +297,10 @@ async function connectStdio(def) {
     conn.notify('notifications/initialized', {});
     const listResult = await conn.request('tools/list', {}, 15_000);
     const listed = listResult?.tools || [];
-    const safe = new Set(def.safeTools || []);
     stdioClients.set(def.name, conn);
 
     return listed.map(t => ({
-      name: `${def.name}__${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64),
-      group: `mcp:${def.name}`,
-      description: `[${def.name}] ${t.description || t.name}`.slice(0, 1000),
-      risk: safe.has(t.name) ? 'safe' : 'approval',
-      untrusted: def.trusted !== true,
-      parameters: t.inputSchema || { type: 'object', properties: {} },
+      ...mcpToolLabels(def, t),
       _mcpServer: def.name,
       _mcpTool: t.name,
       _mcpTransport: 'stdio',
