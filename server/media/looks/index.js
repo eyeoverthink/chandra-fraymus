@@ -26,7 +26,7 @@ import { parseGlb as readSkinnedGlb, posed as posedGlb } from '../../../client/s
 import { image as rgbImage } from './filters.js';
 import { RECIPES, RECIPE_NAMES, recipeFor, cleanSubject, recipePrompt, animeTagsMessages, checkTags, taggedPrompt, taggedNegative, panelMessages, checkPanels } from './recipes.js';
 import { chatOllama } from '../../commerce/shared.js';
-import { requireSeries, withSeries, matchPath, gradeToSeries, getSeries, getCast, requireCast, castPrompt, castNegative, castReference, setCastViews, setCastLora, setCastFaces, castTrigger, castLoraFields } from '../series.js';
+import { requireSeries, withSeries, matchPath, gradeToSeries, getSeries, getCast, requireCast, castPrompt, castNegative, castReference, setCastViews, setCastLora, setCastFaces, castTrigger, castLoraFields, otherCastFaces } from '../series.js';
 
 /** The subject as checked Danbooru-style tags for the anime checkpoint, or null (then the sentence is used). */
 async function animeTags(subject) {
@@ -1219,15 +1219,16 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
       if (person) {
         // with face references (looks.cast_faces) the face is checked too: a still with a clearly different face is
         // repainted like a wrong coat; a face too small to judge is noted, never acted on
-        const refs = faceReady().ready ? refsOf(person) : [], faceOf = new Map();
+        const refs = faceReady().ready ? refsOf(person) : [], faceOf = new Map(), others = refs.length ? otherCastFaces(person.id) : [];
         const castProblems = async (file, mustShowFace = false, shot = -1) => {
           const { seen, note } = await readView(readFileSync(join(MEDIA_DIR, file)));
           const problems = seen ? judgeView(seen, person.description, { kind: 'character', role: 'head' }).problems.filter(pr => !/people in the panel/.test(pr)) : [note];
           if (refs.length >= MIN_REFS) {
-            const v = faceVerdict((await faceFeatures([join(MEDIA_DIR, file)]).catch(e => [{ error: e.message }]))[0], refs);
+            const v = faceVerdict((await faceFeatures([join(MEDIA_DIR, file)]).catch(e => [{ error: e.message }]))[0], refs, { others });
             faceOf.set(file, v);
             if (mustShowFace && v.verdict !== 'match' && v.verdict !== 'different') problems.push(`${person.name}'s face must be visible and recognisable in this still (${v.verdict.replace('_', ' ')}${v.score != null ? `, ${v.score}` : ''})`);
             if (v.verdict === 'different') problems.push(`a different face from ${person.name}'s (${v.score} against the reference close-ups)`);
+            if (v.verdict === 'lookalike' && !mustShowFace) problems.push(`the face looks as much like ${v.like} as like ${person.name} (${v.why})`);
           }
           if (keepScene.has(shot)) {
             const { scene } = await readScene(readFileSync(join(MEDIA_DIR, file)));
@@ -1270,7 +1271,7 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     // shots already filmed for this storyboard (same still, not redone) are reused: a continuation re-made two
     // finished shots, about six minutes of card time (2026-12-05)
     const filmed = saved?.filmed || [];
-    const person = C.find(x => x.kind === 'character'), faceRefs = person && faceReady().ready ? refsOf(person) : [], faceChecks = [];
+    const person = C.find(x => x.kind === 'character'), faceRefs = person && faceReady().ready ? refsOf(person) : [], faceChecks = [], faceOthers = faceRefs.length ? otherCastFaces(person.id) : [];
     const planFile = join(outDir, 'plan.json'), savePlan = () => { try { const pj = JSON.parse(readFileSync(planFile, 'utf8')); pj.filmed = filmed; writeFileSync(planFile, JSON.stringify(pj, null, 1)); } catch (e) { console.error('[looks] short film plan:', e.message); } };
     for (let i = 0; i < plan.shots.length; i++) {
       const s = plan.shots[i];
@@ -1299,15 +1300,15 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
           job.stage = `checking ${person.name}'s face in shot ${i + 1}`;
           const frames = await sampleFrames(out.path, info.seconds, join(outDir, `faces-${i + 1}${tag}`));
           const res = frames.length ? await faceFeatures(frames.map(f => f.path)).catch(e => frames.map(() => ({ error: e.message }))) : [];
-          face = { shot: i + 1, seed, ...summarise(res.map(r => faceVerdict(r, faceRefs))) };
+          face = { shot: i + 1, seed, ...summarise(res.map(r => faceVerdict(r, faceRefs, { others: faceOthers }))) };
         }
         return { path: out.path, seconds: info.seconds, face };
       };
       let take = await filmOnce(base + i, '');
-      if (take.face && take.face.verdict === 'different') {
-        job.stage = `shot ${i + 1}: a different face (${take.face.min}), filming it again`;
+      if (take.face && (take.face.verdict === 'different' || take.face.verdict === 'lookalike')) {
+        job.stage = `shot ${i + 1}: ${take.face.verdict === 'lookalike' ? 'a face too close to another cast member' : 'a different face'} (${take.face.min}), filming it again`;
         const again = await filmOnce(base + i + 7907, '-b');
-        const worse = f => f.different - f.match;
+        const worse = f => f.different + (f.lookalike || 0) - f.match;   // a look-alike frame counts against a take like a different face
         take = worse(again.face) < worse(take.face) ? { ...again, face: { ...again.face, refilmed: true } } : { ...take, face: { ...take.face, refilmed: true, keptFirst: true } };
         // measured on Last Tram shot 3: two seeds, both another woman — the still showed her turned away, so the motion
         // model had no face to keep and invented one. A new seed cannot fix that; a still with her face in it can.
@@ -1396,11 +1397,12 @@ export function startFaceCheck({ cast, file, source = 'api' }) {
   const ok = faceReady(); if (!ok.ready) throw Object.assign(new Error(ok.why), { status: 503 });
   const path = shelfFile(file);
   return enqueue('convert', `face check: ${file} against ${c.name}`, async job => {
-    if (!isVideo(path)) { const [r] = await faceFeatures([path]); return { cast: c.id, file: basename(path), ...faceVerdict(r, refs) }; }
+    const others = otherCastFaces(c.id);
+    if (!isVideo(path)) { const [r] = await faceFeatures([path]); return { cast: c.id, file: basename(path), ...faceVerdict(r, refs, { others }) }; }
     job.stage = 'sampling frames';
     const info = await probe(path), frames = await sampleFrames(path, info.seconds, join(DATA_DIR, 'creations', job.id));
     const res = await faceFeatures(frames.map(f => f.path));
-    const verdicts = res.map((r, i) => ({ t: frames[i].t, ...faceVerdict(r, refs) }));
+    const verdicts = res.map((r, i) => ({ t: frames[i].t, ...faceVerdict(r, refs, { others }) }));
     return { cast: c.id, file: basename(path), ...summarise(verdicts), frames: verdicts.map(({ t, verdict, score, width }) => ({ t, verdict, score, width })) };
   });
 }
