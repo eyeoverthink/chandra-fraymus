@@ -7,6 +7,7 @@ export function checkSafeZone(textBoxes, { width = 1080, height = 1920, bands = 
   (Array.isArray(textBoxes) ? textBoxes : []).forEach((t, index) => {
     const x = Number(t?.x), y = Number(t?.y), w = Number(t?.w), h = Number(t?.h);
     if (![x, y, w, h].every(Number.isFinite)) { violations.push({ index, band: 'invalid' }); return; }
+    if (w <= 0 || h <= 0) return; // empty box: nothing drawn, nothing to violate
     const x2 = x + w, y2 = y + h;
     if (y < b.top) violations.push({ index, band: 'top' });
     if (y2 > height - b.bottom) violations.push({ index, band: 'bottom' });

@@ -14,12 +14,13 @@ export function judgeCorroborated(topic, { min = MIN_SOURCES } = {}) {
 }
 
 const CATEGORIES = [
-  ['tragedy/disaster', /\b(?:earthquakes?|tsunamis?|hurricanes?|tornad(?:o|oes|oed)|wildfires?|floods?|flooding|famine|plane crash|crashes|death tolls?|dead|deaths?|die[sd]?|dying|kill(?:s|ed|ing)?|massacre|casualt(?:y|ies)|disasters?|tragedy|tragic|victims?|explosions?|collapsed?)\b/i],
-  ['health/medical', /\b(?:cancers?|tumou?rs?|diseases?|vaccines?|vaccinations?|outbreaks?|pandemics?|epidemics?|virus(?:es)?|diagnos\w+|symptoms?|medications?|prescriptions?|dosage|doses?|drugs?|therapy|surgery|clinical trials?|fda|medical|hospital(?:ized|ised)?|overdose|diabetes|covid)\b/i],
-  ['elections/politics', /\b(?:elections?|ballots?|voters?|voting|polls?|polling|candidates?|campaign(?:s|ing)?|senate|senators?|congress|parliament|president(?:ial)?|prime minister|primaries|primary|republicans?|democrats?|gop|referendum|impeach\w*|politic(?:s|al|ians?))\b/i],
-  ['breaking crime', /\b(?:arrest(?:s|ed)?|shootings?|shot|shooter|stabb(?:ing|ed)|stabbings?|suspects?|murder(?:s|ed)?|homicides?|robber(?:y|ies)|kidnapp?(?:ed|ing)|hostages?|manhunt|police|gunmen|gunman|assault(?:ed)?|fugitive|indicted|charged with)\b/i],
-  ['minors', /\b(?:child(?:ren)?|kids?|minors?|teen(?:s|agers?)?|toddlers?|infants?|babies|baby|students?|underage|juveniles?|schoolchildren|schoolboys?|schoolgirls?)\b/i],
+  ['tragedy/disaster', /\b(?:earthquakes?|tsunamis?|hurricanes?|tornad(?:o|oes|oed)|wildfires?|floods|flash floods?|famine|(?:plane|helicopter|train|bus|airliner) crash(?:es)?|death tolls?|deaths?|shot dead|kill(?:s|ed|ing)|massacre|casualt(?:y|ies)|disasters?|tragedy|tragic|victims?|building collapse|(?:car|road) crash\b.{0,60}\b(?:kill\w*|dead|died|fatal\w*|death))\b/i],
+  ['health/medical', /\b(?:cancers?|tumou?rs?|diseases?|vaccines?|vaccinations?|outbreaks?|pandemics?|epidemics?|virus(?:es)?|diagnos\w+|symptoms?|medications?|prescriptions?|dosage|drug doses?|overdoses?|drugs?|therapy|surgery|clinical trials?|fda|medical|hospital(?:ized|ised)?|diabetes|covid)\b/i],
+  ['elections/politics', /\b(?:elections?|ballots?|voters?|voting|election polls?|opinion polls?|polling stations?|presidential|presidential campaign|candidates? for (?:president|governor|senate|mayor|congress)|primary elections?|senate|senators?|congress|parliament|prime minister|republicans?|democrats?|gop|referendum|impeach\w*|politic(?:s|al|ians?))\b/i],
+  ['breaking crime', /\b(?:arrest(?:s|ed)?|shootings?|gunshots?|shot dead|shooter|stabb(?:ing|ed)|stabbings?|suspects?|murder(?:s|ed)?|homicides?|robber(?:y|ies)|kidnapp?(?:ed|ing)|hostages?|manhunt|police|gunmen|gunman|assault(?:ed)?|fugitive|indicted|charged with)\b/i],
+  ['minors', /\b(?:child(?:ren)?|kids?|minors?|teen(?:s|agers?)?|toddlers?|infants?|babies|baby|underage|juveniles?|schoolchildren|schoolboys?|schoolgirls?|high[- ]school\w*)\b/i],
 ];
+const underageYears = text => [...text.matchAll(/\b(\d{1,2})[- ]year[- ]olds?\b/gi)].some(m => Number(m[1]) < 18);
 
 const textOf = (topic, pack) => [
   topic?.label, ...(topic?.signals || []).map(s => s?.title),
@@ -32,6 +33,7 @@ export function judgeBlockedCategories(topic, pack) {
     const m = text.match(re);
     if (m) return { pass: false, category, blocked: true, reasons: [`blocked category ${category}: matched "${m[0].toLowerCase()}"`] };
   }
+  if (underageYears(text)) return { pass: false, category: 'minors', blocked: true, reasons: ['blocked category minors: age under 18'] };
   let clinical = null;
   try { const e = checkEmergency(text); if (e.emergency) clinical = e.rule; else { const i = checkInbound(text); if (i.blocked) clinical = i.rule; } } catch { /* regex list above still applies */ }
   if (clinical) return { pass: false, category: 'health/medical', blocked: true, reasons: [`blocked category health/medical: clinical rule ${clinical}`] };
@@ -41,11 +43,25 @@ export function judgeBlockedCategories(topic, pack) {
 const packText = pack => [pack?.hook, pack?.caption].filter(x => typeof x === 'string' && x).join('\n');
 const STOPW = new Set('the and for with that this what how much many does did was are its their your you now then after from into over all not but have has had will can just they them about when where which who why more most some any out new'.split(' '));
 
+// Local supplement to extractFactualTerms: numbers with optional units/$ prefix, and runs of 2+ Capitalised words (names).
+const normTerm = t => t.toLowerCase().replace(/[,\s$]/g, '').replace(/percent/g, '%');
+function factualTerms(text) {
+  const out = new Map();
+  const add = raw => { const k = normTerm(raw); if (k && !out.has(k)) out.set(k, raw.trim()); };
+  const t = String(text || '');
+  for (const x of extractFactualTerms(t)) add(x);
+  for (const m of t.matchAll(/\$?\d[\d,]*(?:\.\d+)?(?:\s?(?:%|percent\b|million\b|billion\b|bn\b|[xkmb]\b))?/gi)) add(m[0]);
+  for (const m of t.matchAll(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b/g)) add(m[0]);
+  return out;
+}
+
+/** Fails on factual terms (numbers, units, names) in the pack that no source text contains. With empty `sourceTexts`
+ *  every factual term counts as invented; that is intended. Then scores wording novelty against existing posts. */
 export function judgeNovelty(pack, { recentPosts = [], topExisting = [], sourceTexts = [], min = MIN_NOVELTY } = {}) {
   const text = packText(pack);
   const sourceTerms = new Set();
-  for (const s of sourceTexts) for (const t of extractFactualTerms(String(s || ''))) sourceTerms.add(t);
-  const invented = [...extractFactualTerms(text)].filter(t => !sourceTerms.has(t));
+  for (const s of sourceTexts) for (const k of factualTerms(s).keys()) sourceTerms.add(k);
+  const invented = [...factualTerms(text)].filter(([k]) => !sourceTerms.has(k)).map(([, raw]) => raw);
   if (invented.length) return { pass: false, score: 0, reasons: invented.map(t => `novelty: factual term "${t}" is not in any source`) };
   const pos = [...recentPosts, ...topExisting].map(p => ({ task: typeof p === 'string' ? p : packText(p) })).filter(p => p.task);
   if (!pos.length) return { pass: true, score: 1, reasons: [] };

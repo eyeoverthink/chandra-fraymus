@@ -42,7 +42,7 @@ test('novelty fails on an invented factual term and names it', () => {
 test('novelty passes with sourced terms and fresh wording, fails on a copy', () => {
   const pack = { hook: 'Revenue grew 40% this quarter', caption: 'Surprising twist inside the numbers' };
   assert.equal(judgeNovelty(pack, { sourceTexts: ['Revenue grew 40% this quarter'], recentPosts: ['Totally different cooking tips for dinner'] }).pass, true);
-  const dup = judgeNovelty(pack, { sourceTexts: ['40'], recentPosts: [pack.hook + '. ' + pack.caption] });
+  const dup = judgeNovelty(pack, { sourceTexts: ['40%'], recentPosts: [pack.hook + '. ' + pack.caption] });
   assert.equal(dup.pass, false); assert.ok(dup.score < 0.6);
 });
 
@@ -73,4 +73,31 @@ test('safe zone: top, left, right bands and configurable bands', () => {
   const r = checkSafeZone([{ x: 100, y: 100, w: 300, h: 50 }, { x: 10, y: 900, w: 300, h: 50 }, { x: 800, y: 900, w: 200, h: 50 }]);
   assert.deepEqual(r.violations, [{ index: 0, band: 'top' }, { index: 1, band: 'left' }, { index: 2, band: 'right' }]);
   assert.equal(checkSafeZone([{ x: 100, y: 100, w: 300, h: 50 }], { bands: { top: 50 } }).ok, true);
+});
+
+test('novelty catches invented single-digit stats, units and names', () => {
+  for (const hook of ['Up 5x in a week', 'Grew 3% overnight', 'Only 7 left', '$5 billion deal', 'Elon Musk buys it']) {
+    const r = judgeNovelty({ hook, caption: '' }, { sourceTexts: ['Something happened'] });
+    assert.equal(r.pass, false, hook); assert.ok(r.reasons.length, hook);
+  }
+  assert.ok(judgeNovelty({ hook: 'Elon Musk buys it' }, { sourceTexts: ['x'] }).reasons.some(x => x.includes('Elon Musk')));
+  assert.equal(judgeNovelty({ hook: 'Grew 3% overnight' }, { sourceTexts: ['Sales grew 3% last week'] }).pass, true);
+  assert.equal(judgeNovelty({ hook: 'Grew 3 percent' }, { sourceTexts: ['Sales grew 3% last week'] }).pass, true);
+});
+
+test('narrow generic words do not block ordinary headlines', () => {
+  for (const l of ['Shot on iPhone', 'Student discount on laptops', 'Poll shows users love dark mode', 'The primary display', 'Crashes in Chrome fixed', 'Dead pixels fixed', 'Flooding the market with chips']) {
+    const r = judgeBlockedCategories(topic(l));
+    assert.equal(r.pass, true, l);
+  }
+});
+
+test('minors: under-18 ages and school terms block, adults do not', () => {
+  assert.equal(judgeBlockedCategories(topic('14-year-old builds app')).category, 'minors');
+  assert.equal(judgeBlockedCategories(topic('High school team wins')).category, 'minors');
+  assert.equal(judgeBlockedCategories(topic('30-year-old builds app')).pass, true);
+});
+
+test('safe zone: empty boxes produce no violation', () => {
+  assert.equal(checkSafeZone([{ x: 0, y: 0, w: 0, h: 10 }, { x: 0, y: 1900, w: 50, h: 0 }, { x: 5, y: 5, w: -1, h: 5 }]).ok, true);
 });
