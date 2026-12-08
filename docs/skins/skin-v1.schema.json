@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eyeoverthink.io/skins/skin-v1.schema.json",
+  "title": "Chandra .skin v1",
+  "description": "A skin is data, never code. The runtime validates with server/skins/schema.js; this file documents the format for outsiders.",
+  "type": "object",
+  "required": ["skin", "id", "name", "version", "tracks", "beats"],
+  "properties": {
+    "skin": { "const": "1" },
+    "id": { "type": "string", "minLength": 1 },
+    "name": { "type": "string" },
+    "version": { "type": "string" },
+    "author": { "type": "string" },
+    "description": { "type": "string" },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["type"],
+        "properties": { "type": { "enum": ["text", "list", "number", "multi"] } }
+      }
+    },
+    "tracks": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "required": ["id", "runtime"],
+        "properties": {
+          "id": { "type": "string" },
+          "runtime": { "enum": ["chandra", "browser", "colab"] },
+          "fallback": { "enum": ["chandra", "browser", "colab"] }
+        }
+      }
+    },
+    "beats": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "required": ["id", "track"],
+        "properties": {
+          "id": { "type": "string" },
+          "track": { "type": "string" },
+          "step": { "type": "object", "required": ["use"], "properties": { "use": { "type": "string" } } },
+          "gates": {
+            "type": "array",
+            "items": {
+              "type": "object", "required": ["id", "kind"],
+              "properties": {
+                "id": { "type": "string" },
+                "kind": { "enum": ["rule", "model"] },
+                "use": { "type": "string" },
+                "rubric": { "type": "string" },
+                "min": { "type": "number" }
+              }
+            }
+          },
+          "onFail": {
+            "type": "object", "required": ["action"],
+            "properties": {
+              "action": { "enum": ["fork_take", "draft"] },
+              "from": { "type": "string" },
+              "maxTakes": { "type": "integer", "minimum": 1 },
+              "inject": { "type": "string" }
+            }
+          },
+          "when": { "type": "string", "description": "Only on publish beats (step.use starting with publish.)." },
+          "else": { "type": "string" }
+        }
+      }
+    },
+    "keyframes": { "type": "object" },
+    "connectors": { "type": "object" },
+    "lite": { "type": "object" }
+  }
+}

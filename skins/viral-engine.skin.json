@@ -1,0 +1,49 @@
+{
+  "skin": "1",
+  "id": "io.eyeoverthink.skin.viral-engine",
+  "name": "Viral Engine",
+  "version": "1.0.0",
+  "author": "Vaughn Scott",
+  "description": "Spot rising trends early, make hook+caption+9:16 video, judge, auto-post above threshold.",
+  "inputs": {
+    "niche": { "type": "text", "required": true },
+    "triggers": { "type": "list", "item": { "kind": "keyword|account|competitor|subreddit|feed", "value": "text" } },
+    "threshold": { "type": "number", "min": 0, "max": 100, "default": 80 },
+    "platforms": { "type": "multi", "values": ["youtube_shorts", "bluesky", "instagram"], "default": [] },
+    "voice": { "type": "text", "default": "plain, upbeat, no clickbait" }
+  },
+  "tracks": [
+    { "id": "radar", "runtime": "chandra" },
+    { "id": "compute", "runtime": "chandra", "fallback": "colab" },
+    { "id": "judge", "runtime": "chandra" },
+    { "id": "publish", "runtime": "chandra" }
+  ],
+  "beats": [
+    { "id": "watch", "track": "radar", "step": { "use": "radar.scan", "every": "5m" }, "output": { "schema": "candidate[]" } },
+    { "id": "score", "track": "radar", "step": { "use": "radar.score" }, "output": { "schema": "scored[]" } },
+    { "id": "make", "track": "compute", "step": { "use": "make.trendPack" }, "output": { "schema": "pack" } },
+    {
+      "id": "judge",
+      "track": "judge",
+      "gates": [
+        { "id": "real", "kind": "rule", "use": "judge.corroborated", "min": 2 },
+        { "id": "safe", "kind": "rule", "use": "judge.blockedCategories" },
+        { "id": "original", "kind": "rule", "use": "judge.novelty", "min": 0.6 },
+        { "id": "on_voice", "kind": "model", "rubric": "Matches {{inputs.voice}}; no clickbait claims; no facts beyond sources.", "min": 0.8 },
+        { "id": "media", "kind": "rule", "use": "media.checks" }
+      ],
+      "onFail": { "action": "fork_take", "from": "make", "maxTakes": 2, "inject": "gate.reasons" }
+    },
+    {
+      "id": "post",
+      "track": "publish",
+      "when": "score >= inputs.threshold && all_gates_passed && !category_blocked",
+      "else": "draft",
+      "step": { "use": "publish.post", "platforms": "{{inputs.platforms}}" },
+      "limits": { "perPlatformPerDay": 3, "cooldown": "45m" }
+    }
+  ],
+  "keyframes": { "receipt": "sva-er/1", "on": ["judge.pass", "post.done"] },
+  "connectors": { "lite": ["chrome_prompt_api", "gemini_api_key"], "full": ["chandra"] },
+  "lite": { "beats": ["score", "make", "judge"], "make": "text_only", "post": "never" }
+}
