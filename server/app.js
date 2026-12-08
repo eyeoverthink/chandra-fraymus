@@ -6,6 +6,7 @@ import { createTrafficTools } from './media/traffic-tuner-service.js';
 import { createReceiptTools } from './fleet/receipts.js';
 import { installSiteDeployRoutes, createSiteDeployTools } from './deploy-site/index.js';
 import { installSiteCmsRoutes } from './site-cms/index.js';
+import { installViralRoutes, startViralEngine, stopViralEngine } from './viral/index.js';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { execFile } from 'node:child_process';
@@ -370,6 +371,9 @@ app.delete('/api/mcp/servers/:name', (req, res) => {
 // import, deletes, rollback and share links. Signed share links are served at /site-share/<token>/ (no login, read-only).
 installSiteDeployRoutes(app);
 installSiteCmsRoutes(app);
+// Viral Engine (plan 1, dry run): radar topics, auto drafts, settings. Writes are admin; nothing posts. The radar
+// itself starts only with CHANDRA_VIRAL=1 (see initialize below).
+installViralRoutes(app);
 
 // ---------- Static (production) ----------
 installStatic(app);
@@ -411,6 +415,7 @@ async function stop() {
   try { stopDaemon(); } catch (e) { console.error('shutdown: daemon stop failed:', e.message); }
   try { getCTRNN().stop(); } catch (e) { console.error('shutdown: ctrnn stop failed:', e.message); }
   try { stopReaTools(); } catch (e) { console.error('shutdown: REA stop failed:', e.message); }
+  try { stopViralEngine(); } catch (e) { console.error('shutdown: viral radar stop failed:', e.message); }
   try { await closeBrowser(); } catch (e) { console.error('shutdown: browser close failed:', e.message); }
   try { stopNomadBridge(); } catch (e) { console.error('shutdown: NOMAD bridge stop failed:', e.message); }
   try { stopLibrarySync(); } catch (e) { console.error('shutdown: Library sync stop failed:', e.message); }
@@ -458,6 +463,8 @@ listenThenInitialize(server,{host:HOST,port:PORT,initialize:async()=>{
     try { getCTRNN().start(broadcast); } catch(e) { console.error(`CTRNN core deferred: ${e.message}`); }
     try { startDaemon(); } catch(e) { console.error(`Daemon engine deferred: ${e.message}`); }
   }
+  // Viral Engine radar: off unless CHANDRA_VIRAL=1 (then a 5 min cycle; the first runs 5 min after boot)
+  try { const v = startViralEngine(); console.log(`Viral radar: ${v.started ? 'on (drafts only)' : `off (${v.reason})`}`); } catch(e) { console.error(`Viral radar deferred: ${e.message}`); }
   // red-team r5 R5-1: this boot's local operator secret, owner-only in data/keys, for CLI admin writes over loopback
   try { await writeOperatorSecretFile(); } catch(e) { console.error(`Operator secret not written (CLI admin writes need a Bearer token): ${e.message}`); }
   ready=true;

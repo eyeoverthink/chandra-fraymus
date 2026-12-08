@@ -261,6 +261,8 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/sites\/cms\/[^/]+\/review\/confirm\/?$/i,
   // red-team r5 R5-4: plasmid backup/verify read files and return their size and SHA-256
   /^\/api\/integrity\/plasmid\/(backup|auto-backup|verify)\/?$/i,
+  // Viral Engine (2026-12-07): settings choose what the radar fetches and how drafts are judged; every write is admin
+  /^\/api\/viral(\/|$)/i,
 ];
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);

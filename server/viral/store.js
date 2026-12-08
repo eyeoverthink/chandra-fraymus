@@ -3,7 +3,15 @@ import { db } from '../db.js';
 export const BACKOFF_BASE_MS = 60_000;
 export const BACKOFF_CAP_MS = 60 * 60_000;
 
+// Schema work runs once per process per database handle (Chandra's store is a 2 GB SQLite file on a spinning disk:
+// a full-table scan on every save stalled the live server). The duplicate DELETE is a one-time repair that runs only
+// while the (source, url) unique index does not exist yet; once it is built, duplicates cannot be inserted.
+const ready = new WeakSet();
+/** Test hook: forget which handles are set up, so the next ensureViralTables() call does its checks again. */
+export function _resetViralTablesForTest() { ready.delete(db); }
+
 export function ensureViralTables() {
+  if (ready.has(db)) return;
   db.exec(`
 CREATE TABLE IF NOT EXISTS radar_signals (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -15,8 +23,6 @@ CREATE TABLE IF NOT EXISTS radar_signals (
   seen_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_radar_signals_seen ON radar_signals(seen_at DESC);
-DELETE FROM radar_signals WHERE url IS NOT NULL AND id NOT IN (SELECT MIN(id) FROM radar_signals WHERE url IS NOT NULL GROUP BY source, url);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_radar_signals_item ON radar_signals(source, url);
 CREATE TABLE IF NOT EXISTS radar_sources (
   source TEXT PRIMARY KEY,
   status TEXT,
@@ -24,7 +30,20 @@ CREATE TABLE IF NOT EXISTS radar_sources (
   last_error TEXT,
   backoff_until INTEGER DEFAULT 0,
   fails INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS viral_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
 );`);
+  const unique = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_radar_signals_item'").get();
+  if (!unique) {
+    db.transaction(() => {
+      db.exec(`DELETE FROM radar_signals WHERE url IS NOT NULL AND id NOT IN (SELECT MIN(id) FROM radar_signals WHERE url IS NOT NULL GROUP BY source, url);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_radar_signals_item ON radar_signals(source, url);`);
+    })();
+  }
+  ready.add(db);
 }
 
 const keyOf = text => String(text || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean).join(' ');
@@ -81,4 +100,17 @@ export function markSource(source, { ok, error, now = Date.now() } = {}) {
 export function sourceStatus(source) {
   ensureViralTables();
   return db.prepare('SELECT * FROM radar_sources WHERE source = ?').get(source) || null;
+}
+
+// Viral Engine settings: one row, JSON. Callers validate before saving (routes.js).
+export function getViralSettings() {
+  ensureViralTables();
+  const r = db.prepare('SELECT json FROM viral_settings WHERE id = 1').get();
+  try { return r ? JSON.parse(r.json) : null; } catch { return null; }
+}
+export function saveViralSettings(settings, now = Date.now()) {
+  ensureViralTables();
+  db.prepare(`INSERT INTO viral_settings (id, json, updated_at) VALUES (1, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at`).run(JSON.stringify(settings), now);
+  return settings;
 }
