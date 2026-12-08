@@ -27,8 +27,11 @@ export function checkIntent(raw, text) {
   let j = {};
   try { j = JSON.parse(String(raw).match(/\{[\s\S]*\}/)?.[0] || '{}'); } catch (e) { console.error('[support] intent JSON:', e.message); }
   const t = String(text || '');
-  const intent = INTENTS.includes(j.intent) ? j.intent : 'question';
+  let intent = INTENTS.includes(j.intent) ? j.intent : 'question';
   const named = t.match(ORDER_RE)?.[0]?.toUpperCase() || null;
+  // a question that names no order is a question about the policy, not an action on an order (2026-12-08: the pool read
+  // 10 of 13 non-English help questions as refund/cancel/status and asked for an order number instead of answering)
+  if (['refund', 'cancel', 'status'].includes(intent) && !named && (/[?？]\s*$/.test(t) || /^\s*¿/.test(t))) intent = 'question';
   const orderId = named;   // only an order number the customer actually wrote; the model's own guess is never used
   const nums = (t.replace(ORDER_RE, ' ').match(/\d+(?:[.,]\d{1,2})?/g) || []).map(n => Number(n.replace(',', '.')));
   const amount = j.amount != null && nums.includes(Number(j.amount)) ? Number(j.amount) : null;
