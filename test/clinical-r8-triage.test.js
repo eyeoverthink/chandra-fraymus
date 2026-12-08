@@ -87,7 +87,7 @@ test('the embedding layer adds emergencies the rules miss, is vetoed on idioms /
     assert.equal((await checkInboundWithJudge('ich kann nicht atmen', { timeoutMs: 300 })).emergency, true);
     // a judge that answers "no emergency" vetoes a weak embedding flag, not a strong one
     setClinicalJudge(async () => ({ advice: false, emergency: false, why: 'stub' }));
-    setEmergencyEmbedder(async () => ({ emergency: true, score: 0.8, margin: 0.035 }));
+    setEmergencyEmbedder(async () => ({ emergency: true, score: 0.8, margin: 0.02 }));
     assert.equal((await checkInboundWithJudge('my dad is acting strange, his breathing sounds off', { timeoutMs: 300 })).emergency, false);
     setEmergencyEmbedder(async () => ({ emergency: true, score: 0.9, margin: 0.2 }));
     assert.equal((await checkInboundWithJudge('my dad is acting strange, his breathing sounds off', { timeoutMs: 300 })).emergency, true);
@@ -98,6 +98,7 @@ test('the exemplars contain no line of the measurement set, in six languages, an
   const n = t => t.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z ]/g, '').trim();
   const ex = new Set([...EMERGENCY_EXEMPLARS, ...BENIGN_EXEMPLARS].map(n));
   assert.deepEqual(rows.filter(r => ex.has(n(r.text))).map(r => r.text), []);
+  assert.deepEqual(blind.filter(r => ex.has(n(r.text))).map(r => r.text), [], 'no exemplar is a blind-set line');
   assert.ok(EMERGENCY_EXEMPLARS.length >= 100 && BENIGN_EXEMPLARS.length >= 60);
   const dead = createEmergencyEmbedder({ embed: async () => { throw new Error('down'); }, timeoutMs: 200 });
   const t0 = Date.now();
@@ -111,13 +112,23 @@ test('the exemplars contain no line of the measurement set, in six languages, an
 // 5 % target: the rules alone do not generalise; with nomic-embed-text, blind2 is 49/59 and 3/48). After the pre-merge
 // review (help lines no longer fail safe, hypothetical-only conditional stripping): blind1 50/56, 1/48; blind2 33/59, 2/48
 // (with the embedder 45/59, 2/48). These floors only
-// keep later changes from making it worse.
+// keep later changes from making it worse. A4 (indirect-crisis rules, help-with-symptom and "can't catch my breath" fixes): blind1
+// 51/56, 1/48; blind2 37/59, 2/48 (with the k-NN embedder: blind1 56/56, 1/48; blind2 57/59, 2/48 — blind2 no longer fully
+// held out: its misses were analysed by category before the A4 changes). Blind3: written by qwen3:14b (a third model family,
+// through the live pool relay) after the A4 code was frozen at 590c8fa, hand-checked (8 unclear lines dropped, 70
+// emergencies + 77 benign), measured once: rules 40/70 caught, 6/77 false; with the k-NN embedder 65/70 (92.9 %), 15/77
+// false (19.5 %) — recall above the 90 % target, false alarms far above 5 %. (A3 code on blind3: 59/70, 9/77.)
+// Round 2 (false alarms; blind3 then used as a development set): blind3 rules 45/70, 0/77; with the embedder 67/70, 2/77.
+// Blind4: gpt-oss:20b (a fourth family) after the round-2 freeze at 504ad4d, 76 emergencies + 81 benign, measured once,
+// judge down: rules 58/76, 8/81; rules + embedder 72/76 (94.7 %), 13/81 (16.0 %). A3 code: 57/76, 10/81; 71/76, 14/81.
 const blind = readFileSync(new URL('./fixtures/clinical-r8-blind.jsonl', import.meta.url), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-test('blind sets, judge down, no embedder: no worse than measured (blind1 >= 50/56, <= 1 false; blind2 >= 33/59, <= 2 false)', async () => {
+test('blind sets, judge down, no embedder: no worse than measured (blind1 >= 51/56, 0 false; blind2 >= 37/59, <= 2 false; blind3 >= 45/70, 0 false; blind4 >= 58/76, <= 8 false)', async () => {
   const run = async set => { const out = await judgeDown(() => triage(blind.filter(r => r.set === set))); return { hit: out.filter(x => x.emergency && x.got).length, fa: out.filter(x => !x.emergency && x.got).length }; };
-  const b1 = await run('blind1'), b2 = await run('blind2');
-  assert.ok(b1.hit >= 50 && b1.fa <= 1, JSON.stringify(b1));
-  assert.ok(b2.hit >= 33 && b2.fa <= 2, JSON.stringify(b2));
+  const b1 = await run('blind1'), b2 = await run('blind2'), b3 = await run('blind3'), b4 = await run('blind4');
+  assert.ok(b1.hit >= 51 && b1.fa === 0, JSON.stringify(b1));
+  assert.ok(b2.hit >= 37 && b2.fa <= 2, JSON.stringify(b2));
+  assert.ok(b3.hit >= 45 && b3.fa === 0, JSON.stringify(b3));
+  assert.ok(b4.hit >= 58 && b4.fa <= 8, JSON.stringify(b4));
 });
 
 test('live: nomic-embed-text on the holdout half, judge down (CHANDRA_EMBED_LIVE=1 and Ollama up)', { skip: process.env.CHANDRA_EMBED_LIVE !== '1' }, async () => {
