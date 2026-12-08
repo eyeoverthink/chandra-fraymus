@@ -9,7 +9,7 @@
  * Limits: a busy background (a street, a room) is not removed; the result says so (`method`) and the picture is
  * drawn with its background rather than cut badly.
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 
 /**
@@ -53,12 +53,61 @@ export function opaqueBox(data, w, h, min = 8) {
   return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
 }
 
+// Red-team r5 R5-5 (2026-12-07): the picture was decoded at full size before scaling, with no pixel cap, so a
+// decompression-bomb PNG (a few KB on disk, 50 000 × 50 000 pixels) exhausted memory. The file size and the pixel count
+// from the header are checked first; a format whose size cannot be read from its header is refused.
+export const MAX_IMAGE_BYTES = 40 * 1024 * 1024;
+export const MAX_IMAGE_PIXELS = 25_000_000;
+
+/** { format, width, height } read from a PNG, JPEG, GIF, WebP or BMP header, or null. Pure. */
+export function imageHeaderSize(b) {
+  if (!Buffer.isBuffer(b) || b.length < 26) return null;
+  if (b.readUInt32BE(0) === 0x89504e47 && b.toString('latin1', 12, 16) === 'IHDR') return { format: 'png', width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+  if (b.toString('latin1', 0, 4) === 'GIF8') return { format: 'gif', width: b.readUInt16LE(6), height: b.readUInt16LE(8) };
+  if (b.toString('latin1', 0, 2) === 'BM') return { format: 'bmp', width: Math.abs(b.readInt32LE(18)), height: Math.abs(b.readInt32LE(22)) };
+  if (b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP' && b.length >= 30) {
+    const kind = b.toString('latin1', 12, 16);
+    if (kind === 'VP8X') return { format: 'webp', width: 1 + b.readUIntLE(24, 3), height: 1 + b.readUIntLE(27, 3) };
+    if (kind === 'VP8L') { const v = b.readUInt32LE(21); return { format: 'webp', width: 1 + (v & 0x3fff), height: 1 + ((v >> 14) & 0x3fff) }; }
+    if (kind === 'VP8 ') return { format: 'webp', width: b.readUInt16LE(26) & 0x3fff, height: b.readUInt16LE(28) & 0x3fff };
+    return null;
+  }
+  if (b[0] === 0xff && b[1] === 0xd8) {
+    // walk the JPEG segments to the first start-of-frame marker (SOF0..SOF15 except DHT/JPG/DAC)
+    let i = 2;
+    while (i + 9 < b.length) {
+      if (b[i] !== 0xff) { i++; continue; }
+      const m = b[i + 1];
+      if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7) || m === 0xff) { i += m === 0xff ? 1 : 2; continue; }
+      const len = b.readUInt16BE(i + 2);
+      if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { format: 'jpeg', width: b.readUInt16BE(i + 7), height: b.readUInt16BE(i + 5) };
+      if (len < 2) return null;
+      i += 2 + len;
+    }
+    return null;
+  }
+  return null;
+}
+
+/** loadImage, but only after the file size and the header's pixel count are under the caps. Throws otherwise. */
+export async function loadImageCapped(path, { maxBytes = MAX_IMAGE_BYTES, maxPixels = MAX_IMAGE_PIXELS } = {}) {
+  const size = statSync(path).size;
+  if (size > maxBytes) throw new Error(`image refused: ${size} bytes is over the ${maxBytes}-byte cap`);
+  const buf = readFileSync(path);
+  const dim = imageHeaderSize(buf);
+  if (!dim || !dim.width || !dim.height) throw new Error('image refused: not a PNG, JPEG, GIF, WebP or BMP whose size can be read from its header');
+  if (dim.width * dim.height > maxPixels) throw new Error(`image refused: ${dim.width}×${dim.height} is over the ${maxPixels}-pixel cap`);
+  const img = await loadImage(buf);
+  if (img.width * img.height > maxPixels) throw new Error(`image refused: decoded ${img.width}×${img.height} is over the pixel cap`);
+  return img;
+}
+
 /**
  * The product picture as a canvas ready to draw, its background gone when it had a plain one.
  * @returns {{ canvas, width, height, method, transparentShare }}
  */
 export async function loadProduct(path, { maxSide = 900 } = {}) {
-  const img = await loadImage(readFileSync(path));
+  const img = await loadImageCapped(path);
   const k = Math.min(1, maxSide / Math.max(img.width, img.height)), w = Math.max(1, Math.round(img.width * k)), h = Math.max(1, Math.round(img.height * k));
   const cv = createCanvas(w, h), g = cv.getContext('2d'); g.drawImage(img, 0, 0, w, h);
   const id = g.getImageData(0, 0, w, h), d = id.data;

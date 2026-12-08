@@ -40,7 +40,9 @@ CREATE INDEX IF NOT EXISTS idx_site_cms_items_order ON site_cms_items(site, coll
 CREATE TABLE IF NOT EXISTS site_cms_images (site TEXT NOT NULL, file TEXT NOT NULL, alt TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, width INTEGER, height INTEGER,
   uploaded_by TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (site, file));
 CREATE TABLE IF NOT EXISTS site_cms_shares (id TEXT PRIMARY KEY, site TEXT NOT NULL, dir TEXT NOT NULL, expires_at INTEGER NOT NULL, created_by TEXT, created_at INTEGER NOT NULL, revoked_at INTEGER);
-CREATE INDEX IF NOT EXISTS idx_site_cms_shares_site ON site_cms_shares(site);`);
+CREATE INDEX IF NOT EXISTS idx_site_cms_shares_site ON site_cms_shares(site);
+CREATE TABLE IF NOT EXISTS site_cms_confirmations (site TEXT NOT NULL, collection TEXT NOT NULL, item TEXT, path TEXT, field TEXT, confirmed_by TEXT NOT NULL, confirmed_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_site_cms_confirmations_site ON site_cms_confirmations(site, confirmed_at);`);
 
 const slugOf = s => String(s || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
 const idOf = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
@@ -183,9 +185,21 @@ function settlePlaceholders(oldData, data) {
   return data;
 }
 
-/** A person confirms that a sample fact is true for this business (field omitted: every field of that object). */
-export function confirmPlaceholder(slug, { collection, id, path = '', field = null } = {}, { by = 'staff' } = {}) {
+/** Who confirmed which sample fact, newest first (red-team r5 R5-3: site-level confirms left no record before). */
+export function listConfirmations(slug, limit = 200) {
+  return db.prepare('SELECT collection, item, path, field, confirmed_by AS "by", confirmed_at AS "at" FROM site_cms_confirmations WHERE site = ? ORDER BY confirmed_at DESC, rowid DESC LIMIT ?').all(slugOf(slug), limit);
+}
+
+/**
+ * A person confirms that a sample fact is true for this business (field omitted: every field of that object).
+ * Admin scope over HTTP; `by` is the authenticated principal or 'local' (the route never reads a name from the body).
+ * Every confirm, site-level ones included, is recorded in site_cms_confirmations.
+ */
+export function confirmPlaceholder(slug, { collection, id, path = '', field = null } = {}, { by = 'local' } = {}) {
   const r = siteRow(slug);
+  by = String(by || 'local').slice(0, 120);
+  const record = item => db.prepare('INSERT INTO site_cms_confirmations (site, collection, item, path, field, confirmed_by, confirmed_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(r.slug, String(collection), item ?? null, path ? String(path).slice(0, 300) : null, field ? String(field).slice(0, 120) : null, by, Date.now());
   const drop = node => {
     if (!isObj(node) || node.placeholder == null) throw err(`nothing to confirm at ${collection}/${id} ${path || '(item)'}`, 404);
     if (field && Array.isArray(node.placeholder)) { node.placeholder = node.placeholder.filter(f => f !== field); if (!node.placeholder.length) delete node.placeholder; }
@@ -195,6 +209,7 @@ export function confirmPlaceholder(slug, { collection, id, path = '', field = nu
     const base = JSON.parse(r.spec);
     drop(path ? nodeAt(base, path) : base);
     db.prepare('UPDATE site_cms_sites SET spec = ?, updated_at = ? WHERE slug = ?').run(JSON.stringify(base), Date.now(), r.slug);
+    record(id ? String(id).slice(0, 120) : null);
     return { confirmed: { collection, id, path, field }, by };
   }
   if (!COLLECTIONS.includes(collection)) throw err(`collection must be site or one of ${COLLECTIONS.join(', ')}`);
@@ -204,6 +219,7 @@ export function confirmPlaceholder(slug, { collection, id, path = '', field = nu
   drop(path ? nodeAt(data, path) : data);
   db.prepare('UPDATE site_cms_items SET data = ?, updated_at = ?, updated_by = ? WHERE site = ? AND collection = ? AND id = ?').run(JSON.stringify(data), Date.now(), String(by).slice(0, 120), r.slug, collection, idOf(id));
   db.prepare('UPDATE site_cms_sites SET updated_at = ? WHERE slug = ?').run(Date.now(), r.slug);
+  record(idOf(id));
   return { confirmed: { collection, id: idOf(id), path, field }, by };
 }
 
@@ -214,7 +230,7 @@ export function getSite(slug) {
     slug: r.slug, baseDir: r.base_dir, base: JSON.parse(r.spec), updatedAt: r.updated_at, locales: localesOf(r),
     collections: Object.fromEntries(COLLECTIONS.map(c => [c, items(r.slug, c)])),
     publishes: deploys.slice(0, 10), live: deploys.find(d => d.status === 'deployed') || null, pending: deploys.find(d => d.status === 'pending') || null,
-    releases: listReleases(r.slug), shares: listShares(r.slug), images: listImages(r.slug), review: reviewList(r.slug),
+    releases: listReleases(r.slug), shares: listShares(r.slug), images: listImages(r.slug), review: reviewList(r.slug), confirmations: listConfirmations(r.slug, 50),
   };
 }
 
@@ -615,8 +631,12 @@ export function installSiteCmsRoutes(app) {
   app.get('/api/sites/cms/:slug', route((req, res) => res.json(getSite(req.params.slug))));
   app.get('/api/sites/cms/:slug/spec', route((req, res) => res.json(assembleSpec(req.params.slug))));
   app.get('/api/sites/cms/:slug/section-types', route((req, res) => res.json({ fields: SECTION_FIELDS, addable: ADDABLE_SECTIONS, all: SECTION_TYPES })));
-  // a person confirms a sample fact from the review list (registered before the generic /:collection/:id routes)
-  app.post('/api/sites/cms/:slug/review/confirm', route((req, res) => res.json(confirmPlaceholder(req.params.slug, req.body || {}, { by: who(req) }))));
+  // a person confirms a sample fact from the review list (registered before the generic /:collection/:id routes).
+  // ADMIN scope (r5 R5-3): it clears the publish gate. Only collection/id/path/field are read from the body.
+  app.post('/api/sites/cms/:slug/review/confirm', route((req, res) => {
+    const { collection, id, path, field } = req.body || {};
+    res.json(confirmPlaceholder(req.params.slug, { collection, id, path, field }, { by: who(req) }));
+  }));
   // pages and sections (registered before the generic /:collection/:id routes)
   app.patch('/api/sites/cms/:slug/pages/:page/sections/:sid', route((req, res) => res.json(updateSection(req.params.slug, req.params.page, req.params.sid, req.body?.set, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/pages/:page/sections', route((req, res) => res.status(201).json(addSection(req.params.slug, req.params.page, req.body || {}, { by: who(req) }))));

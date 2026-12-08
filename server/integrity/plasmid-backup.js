@@ -1,7 +1,8 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { join, basename, resolve } from 'node:path';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync, realpathSync } from 'node:fs';
+import { join, basename, resolve, relative, isAbsolute, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DATA_DIR } from '../config.js';
+import { isSecretPath } from '../secret-paths.js';
 
 const BACKUP_DIR = join(DATA_DIR, 'plasmid-backups');
 
@@ -35,15 +36,54 @@ function decode2BitDNA(strand) {
   return Buffer.from(bytes);
 }
 
+// Red-team r5 R5-4 (2026-12-07): backup packed ANY path (data/keys, ~/.ssh, C:\Windows\win.ini) and returned each file's
+// size and SHA-256 — an existence/size/content oracle on a 'run'-scope route. Now the routes are admin scope and only
+// files under these roots are packed: the database and integrity manifest at the top of the data folder, and data
+// subfolders that hold the owner's work. Never data/keys or any other secret file (isSecretPath), checked on the real
+// path so a junction or symlink cannot point a root elsewhere. Refused paths are reported with no size or hash.
+const BACKUP_FILES = ['chandra.db', 'integrity-manifest.json'];
+const BACKUP_SUBDIRS = ['agents', 'assets', 'audits', 'carbon', 'creations', 'ledger', 'media', 'memory-gold', 'music', 'perspective-plasmids', 'remembered', 'site-cms', 'sites', 'skills'];
+const MAX_BACKUP_BYTES = 50 * 1024 * 1024;
+const fold = p => (process.platform === 'win32' ? p.toLowerCase() : p);
+const realOr = p => { try { return realpathSync.native(p); } catch { return p; } };
+
+/** True when p is one of the backup roots' files: data/<BACKUP_FILES> or a file under data/<BACKUP_SUBDIRS>/. */
+function inBackupRoots(p) {
+  for (const root of new Set([resolve(DATA_DIR), realOr(resolve(DATA_DIR))])) {
+    const rel = relative(fold(root), fold(p));
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
+    const parts = rel.split(sep).filter(Boolean);
+    if ((parts.length === 1 && BACKUP_FILES.includes(fold(parts[0]))) || (parts.length > 1 && BACKUP_SUBDIRS.includes(fold(parts[0])))) return true;
+  }
+  return false;
+}
+const OUTSIDE = `outside the backup roots (data/${BACKUP_FILES.join(', data/')}, data/{${BACKUP_SUBDIRS.join(',')}}/…)`;
+const SECRET = 'secret files are never backed up';
+
+/** null when path `p` may be backed up, else why not. The root check runs before any file-system lookup (no oracle). */
+export function backupPathProblem(p) {
+  if (typeof p !== 'string' || !p.trim()) return 'not a path';
+  const abs = resolve(p);
+  if (isSecretPath(abs)) return SECRET;
+  if (!inBackupRoots(abs)) return OUTSIDE;
+  if (!existsSync(abs)) return 'not found';
+  const real = realOr(abs);
+  if (isSecretPath(real)) return SECRET;
+  if (!inBackupRoots(real)) return 'links out of the backup roots';
+  if (!statSync(real).isFile()) return 'not a file';
+  return null;
+}
+
 export function createPlasmidBackup(filePaths, metadata = {}) {
   mkdirSync(BACKUP_DIR, { recursive: true });
 
-  const entries = [];
+  const entries = [], refused = [];
   for (const fp of filePaths) {
+    const why = backupPathProblem(fp);
+    if (why) { refused.push({ path: String(fp).slice(0, 300), reason: why }); continue; }
     const absPath = resolve(fp);
-    if (!existsSync(absPath)) continue;
     const stat = statSync(absPath);
-    if (stat.size > 50 * 1024 * 1024) continue;
+    if (stat.size > MAX_BACKUP_BYTES) { refused.push({ path: absPath, reason: 'larger than 50 MB' }); continue; }
     const data = readFileSync(absPath);
     const b64 = data.toString('base64');
     const hash = sha256(data);
@@ -57,7 +97,7 @@ export function createPlasmidBackup(filePaths, metadata = {}) {
   }
 
   if (entries.length === 0) {
-    return { error: 'No valid files to back up' };
+    return { error: 'No valid files to back up', refused };
   }
 
   const payload = JSON.stringify({
@@ -97,10 +137,25 @@ export function createPlasmidBackup(filePaths, metadata = {}) {
     payload_hash: payloadHash,
     strand_length: dnaStrand.length,
     entries: entries.map(e => ({ path: e.path, name: e.name, size: e.size, hash: e.hash })),
+    refused,
   };
 }
 
+/** A plasmid file to read must be one of ours: inside data/plasmid-backups (r5 R5-4: restore/verify took any path). */
+export function plasmidFileProblem(p) {
+  if (typeof p !== 'string' || !p.trim()) return 'path required';
+  const lexRoot = resolve(BACKUP_DIR), abs = resolve(lexRoot, p);
+  const inside = (root, c) => { const rel = relative(fold(root), fold(c)); return !!rel && !rel.startsWith('..') && !isAbsolute(rel); };
+  if (!inside(lexRoot, abs)) return 'plasmid files are read from data/plasmid-backups only';
+  if (!/\.plasmid\.dna$/i.test(abs)) return 'not a .plasmid.dna file';
+  if (existsSync(abs) && !inside(realOr(lexRoot), realOr(abs))) return 'plasmid files are read from data/plasmid-backups only';
+  return null;
+}
+
 export function restorePlasmidBackup(plasmidPath, opts = {}) {
+  const bad = plasmidFileProblem(plasmidPath);
+  if (bad) return { error: bad };
+  plasmidPath = resolve(BACKUP_DIR, plasmidPath);
   if (!existsSync(plasmidPath)) {
     return { error: 'Plasmid file not found' };
   }
@@ -143,6 +198,11 @@ export function restorePlasmidBackup(plasmidPath, opts = {}) {
   const skipped = [];
 
   for (const entry of payload.entries) {
+    // r5 R5-4: a restore writes only back into the backup roots, never a secret file or a path outside data/
+    if (typeof entry.path !== 'string' || isSecretPath(resolve(entry.path)) || !inBackupRoots(resolve(entry.path))) {
+      skipped.push({ path: String(entry.path).slice(0, 300), reason: 'outside the backup roots' });
+      continue;
+    }
     const data = Buffer.from(entry.data_b64, 'base64');
     const hash = sha256(data);
     if (hash !== entry.hash) {
@@ -203,6 +263,9 @@ export function listPlasmidBackups() {
 }
 
 export function verifyPlasmid(plasmidPath) {
+  const bad = plasmidFileProblem(plasmidPath);
+  if (bad) return { valid: false, error: bad };
+  plasmidPath = resolve(BACKUP_DIR, plasmidPath);
   if (!existsSync(plasmidPath)) return { valid: false, error: 'File not found' };
   const raw = readFileSync(plasmidPath, 'utf-8');
   const lines = raw.split('\n');
@@ -267,10 +330,9 @@ export function installPlasmidRoutes(app) {
   app.post('/api/integrity/plasmid/auto-backup', (_req, res) => {
     const critical = [];
     const dbPath = join(DATA_DIR, 'chandra.db');
-    const idPath = join(DATA_DIR, 'keys', 'streaming-identity.json');
+    // r5 R5-4: the identity private key (data/keys) is no longer copied into a plain plasmid file
     const manifestPath = join(DATA_DIR, 'integrity-manifest.json');
     if (existsSync(dbPath)) critical.push(dbPath);
-    if (existsSync(idPath)) critical.push(idPath);
     if (existsSync(manifestPath)) critical.push(manifestPath);
     try {
       res.json(createPlasmidBackup(critical, { reason: 'auto-backup of critical files' }));

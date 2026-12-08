@@ -8,6 +8,7 @@ import { db } from '../server/db.js';
 import { migrateWorkspaces } from '../server/db-migrate.js';
 migrateWorkspaces(db);
 import { createToken, requireScopedApiAuth, apiScopeFor } from '../server/mcp/auth.js';
+import { operatorSecret } from '../server/local-operator.js';
 const { installFleetRoutes } = await import('../server/fleet/routes.js');
 const R = await import('../server/fleet/receipts.js');
 
@@ -107,12 +108,13 @@ test("admin token: approval decided, and the receipt names the token's user, not
   assert.equal(R.verifyReceipt(full.receipt, full.deliverable).outcome, 'verified');
 });
 
-test('unauthenticated loopback (auth not required) still works and keeps body.userId', async () => {
+test('unauthenticated loopback (auth not required): reads open; an admin write needs the operator secret (r5 R5-1), approver local', async () => {
   delete process.env.CHANDRA_REQUIRE_API_AUTH;
   try {
     assert.equal((await call('GET', '/api/fleet/tools')).status, 200);
     const id = seedApproval();
-    const res = await call('POST', `/api/fleet/approvals/${id}`, null, { approve: false });
+    assert.equal((await call('POST', `/api/fleet/approvals/${id}`, null, { approve: false })).status, 403, 'a bare loopback request is not the admin operator');
+    const res = await fetch(`${base}/api/fleet/approvals/${id}`, { method: 'POST', headers: { 'content-type': 'application/json', 'X-Chandra-Operator': operatorSecret() }, body: JSON.stringify({ approve: false }) });
     assert.equal(res.status, 200);
     const row = R.listReceipts({ kind: 'approval', limit: 200 }).find(x => x.approvalId === id);
     const decided = R.getReceipt(row.id).receipt.entries.find(e => e.kind === 'approval.decided');

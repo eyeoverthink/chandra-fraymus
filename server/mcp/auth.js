@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { IS_LOOPBACK_BIND, PRODUCTION } from '../config.js';
 import { db } from '../db.js';
 import { isLoopbackRemote } from '../local-http.js';
+import { OPERATOR_HEADER, operatorSecretMatches, sandboxedRunsActive } from '../local-operator.js';
 
 export const SCOPES = ['read', 'run', 'admin'];
 const now = () => Date.now();
@@ -96,6 +97,25 @@ export function untrustedBrowserWrite(req) {
   return null;
 }
 
+/**
+ * Red-team r5 R5-1 (2026-12-07): may this unauthenticated, trusted-loopback request do an ADMIN write? Returns the
+ * reason it may not, or null. It may when it carries this boot's operator secret (X-Chandra-Operator, local CLI
+ * tooling), or when it is Chandra's own page in a browser (Sec-Fetch-Site: same-origin, no opaque origin) and no
+ * sandboxed child is running. A bare request (no secret, no browser headers) is no longer the admin operator: a
+ * model-written test under `node --permission --allow-net` sends exactly that. Read and run scope are not affected.
+ */
+export function localAdminWriteProblem(req) {
+  if (SAFE_METHODS.has(String(req?.method || '').toUpperCase())) return null;
+  const h = req?.headers || {};
+  const given = h[OPERATOR_HEADER];
+  if (given != null) return operatorSecretMatches(String(given)) ? null : 'the X-Chandra-Operator secret does not match this boot';
+  const why = untrustedBrowserWrite(req);
+  if (why) return why;
+  if (String(h['sec-fetch-site'] ?? '').toLowerCase() !== 'same-origin') return 'no Sec-Fetch-Site: same-origin and no X-Chandra-Operator secret';
+  if (sandboxedRunsActive() > 0) return 'a sandboxed app test is running; browser admin writes wait for it, or send the X-Chandra-Operator secret';
+  return null;
+}
+
 /** The one rule for "must this request carry a token?", shared by /api and WebSocket upgrades. */
 export function authRequired(req) {
   return process.env.CHANDRA_REQUIRE_API_AUTH === '1'
@@ -117,8 +137,8 @@ export function requireApiAuth({ requiredScope = null } = {}) {
         if (p && (!requiredScope || can(p, requiredScope))) req.principal = p;
       }
       if (!req.principal && requiredScope === 'admin') {
-        const why = untrustedBrowserWrite(req);
-        if (why) return res.status(403).json({ error: `Admin writes without a token must come from Chandra's own page (${why}). Send a Bearer token with the admin scope.` });
+        const why = localAdminWriteProblem(req);
+        if (why) return res.status(403).json({ error: `Admin writes without a token must come from Chandra's own page or carry the local operator secret (${why}). Send a Bearer token with the admin scope, or X-Chandra-Operator from data/keys/operator-secret.txt.` });
       }
       return next();
     }
@@ -236,6 +256,11 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/carbon\/restore\/?$/i,              // restores state from a caller-named file (also a file-exists oracle)
   // red-team r4 V-2 (2026-12-07): the overlay route built an ffmpeg filtergraph from caller text (file read + write)
   /^\/api\/video\/overlay-text\/?$/i,
+  // red-team r5 R5-3 (2026-12-07): a signed package approval and confirming an invented fact (it clears the publish gate)
+  /^\/api\/studio\/create\/[^/]+\/approve\/?$/i,
+  /^\/api\/sites\/cms\/[^/]+\/review\/confirm\/?$/i,
+  // red-team r5 R5-4: plasmid backup/verify read files and return their size and SHA-256
+  /^\/api\/integrity\/plasmid\/(backup|auto-backup|verify)\/?$/i,
 ];
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);

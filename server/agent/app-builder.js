@@ -18,6 +18,7 @@ import { runFile, findNpmCli } from '../safe-exec.js';
 import { allowedRelative } from './workspace.js';
 import { normalizePlanEntries, PLAN_OPS } from './plan-approval.js';
 import { AgentError, fail } from './schema.js';
+import { beginSandboxedRun, sandboxChildEnv } from '../local-operator.js';
 
 const TERMINAL_RUN = new Set(['completed', 'failed', 'cancelled']);
 // completed_with_failures: npm test passed, but a milestone failed its check even after its retry (so part of the plan is missing)
@@ -28,7 +29,7 @@ const tail = (text, n = 4000) => { const s = String(text ?? ''); return s.length
 function minimalEnv(extra = {}) {
   const env = {};
   for (const key of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'LANG', 'ComSpec', 'PATHEXT']) if (process.env[key]) env[key] = process.env[key];
-  return { ...env, ...extra };
+  return sandboxChildEnv({ ...env, ...extra });   // r5 R5-1: marker on, never the operator secret or an API token
 }
 export async function defaultGit(args, cwd) {
   const argv = ['-c', 'core.fsmonitor=false', '-c', 'core.autocrlf=false', '-c', 'user.name=Chandra App Builder', '-c', 'user.email=app-builder@chandra.local', ...args];
@@ -52,11 +53,14 @@ export async function runConstrained(args, cwd, { timeoutMs = 180_000, env = {} 
   await fs.mkdir(tmp, { recursive: true });
   const base = {};
   for (const key of ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT']) if (process.env[key]) base[key] = process.env[key];
+  // r5 R5-1: --allow-net is all-or-nothing, so the child can reach Chandra on loopback. It gets the sandbox marker and no
+  // operator secret, and while it runs the browser shortcut for tokenless admin writes is suspended (server/local-operator.js).
+  const endSandbox = beginSandboxedRun();
   try {
-    const { stdout, stderr } = await runFile(process.execPath, args, { cwd, timeout: timeoutMs, env: { ...base, TEMP: tmp, TMP: tmp, TMPDIR: tmp, CI: '1', NO_COLOR: '1', ...env }, maxBuffer: 4 * 1024 * 1024 });
+    const { stdout, stderr } = await runFile(process.execPath, args, { cwd, timeout: timeoutMs, env: sandboxChildEnv({ ...base, TEMP: tmp, TMP: tmp, TMPDIR: tmp, CI: '1', NO_COLOR: '1', ...env }), maxBuffer: 4 * 1024 * 1024 });
     return { ok: true, exitCode: 0, stdout, stderr };
   } catch (error) { return { ok: false, exitCode: typeof error.code === 'number' ? error.code : null, timedOut: Boolean(error.killed), stdout: error.stdout ?? '', stderr: error.stderr ?? String(error.message) }; }
-  finally { await fs.rm(tmp, { recursive: true, force: true, maxRetries: 3 }).catch(() => {}); }
+  finally { endSandbox(); await fs.rm(tmp, { recursive: true, force: true, maxRetries: 3 }).catch(() => {}); }
 }
 export const TEST_SANDBOX = 'node-permission';
 

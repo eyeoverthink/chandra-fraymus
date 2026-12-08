@@ -15,6 +15,7 @@ import { HOST, PORT, OLLAMA_URL } from './config.js';
 import { localBoundary, allowedRequest } from './local-http.js';
 import { sitesSandbox } from './sites-sandbox.js';
 import { requireScopedApiAuth, selectWsProtocol } from './mcp/auth.js';
+import { writeOperatorSecretFile } from './local-operator.js';
 import { createUpgradeHandler } from './ws-upgrade.js';
 import { installRuntime, apiError } from './runtime.js';
 import { installStatic } from './static.js';
@@ -457,6 +458,8 @@ listenThenInitialize(server,{host:HOST,port:PORT,initialize:async()=>{
     try { getCTRNN().start(broadcast); } catch(e) { console.error(`CTRNN core deferred: ${e.message}`); }
     try { startDaemon(); } catch(e) { console.error(`Daemon engine deferred: ${e.message}`); }
   }
+  // red-team r5 R5-1: this boot's local operator secret, owner-only in data/keys, for CLI admin writes over loopback
+  try { await writeOperatorSecretFile(); } catch(e) { console.error(`Operator secret not written (CLI admin writes need a Bearer token): ${e.message}`); }
   ready=true;
   logEvent('server.start','chandra-fraymus',`listening :${PORT} · autonomy=${runtime.autonomy.running}`);
   console.log(`Chandra + FRAYMUS on http://${HOST}:${PORT} (ws: /ws) · Autonomy: ${runtime.autonomy.running ? 'ACTIVE' : 'standby'} · Daemon: ACTIVE`);

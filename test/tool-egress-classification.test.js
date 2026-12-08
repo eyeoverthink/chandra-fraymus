@@ -14,7 +14,16 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const EGRESS = /\bfetch\s*\(|\bhttps?\.(?:request|get)\s*\(|\bpublicFetch\b|\baxios\b|\bundici\b/;
+// r5 R5-6 (2026-12-07): also a browser navigation (puppeteer/playwright page.goto, a launch with a URL), raw sockets
+// (WebSocket, net/tls connect, dgram), and spawned network programs (curl, wget, ssh, scp, git clone/fetch/pull/push).
+const EGRESS_PARTS = [
+  /\bfetch\s*\(/, /\bhttps?\.(?:request|get)\s*\(/, /\bpublicFetch\b/, /\baxios\b/, /\bundici\b/,
+  /\.goto\s*\(/, /\bpuppeteer\.(?:launch|connect)\s*\(/, /\bchromium\.(?:launch|connect)\w*\s*\(/,
+  /\bnew\s+WebSocket\s*\(/, /\bnet\.(?:connect|createConnection)\s*\(/, /\btls\.connect\s*\(/, /\bdgram\.createSocket\s*\(/,
+  /\b(?:spawn|spawnSync|execFile|execFileSync|exec|execSync|runFile|runFileSync)\s*\(\s*['"`](?:curl|wget|ssh|scp|rsync)(?:\.exe)?['"`]/,
+  /\b(?:spawn|spawnSync|execFile|execFileSync|runFile|runFileSync|defaultGit|git)\s*\([^)]*['"`](?:clone|fetch|pull|push|ls-remote)['"`]/,
+];
+const EGRESS = new RegExp(EGRESS_PARTS.map(r => r.source).join('|'));
 const LOCAL_ONLY = /OLLAMA|11434|127\.0\.0\.1|localhost|\[::1\]/i;
 const PUBLIC_URL = /https?:\/\/(?!127\.0\.0\.1|localhost|\[::1\])[a-z0-9.-]+\.[a-z]{2,}/i;
 // The owner's own machines are not "outside services": the model pool (Ollama on this PC and the LAN nodes), the media
@@ -22,7 +31,11 @@ const PUBLIC_URL = /https?:\/\/(?!127\.0\.0\.1|localhost|\[::1\])[a-z0-9.-]+\.[a
 // The resolver stops at these helpers instead of following them to their fetch().
 const OWN_INFRA = new Set(['chatOllama', 'poolChat', 'poolFetch', 'runOnPool', 'candidates', 'poolEmbed', 'studioCall', 'workersStatus', 'pickWorker', 'comfyuiStatus', 'pickVoiceEngine', 'runOnWorker', 'runOnWorkerInner', 'voiceStudioSay', 'voiceStudioSayInner', 'comfyFree']);
 // ComfyUI's runWorkflow (server/media/studio.js) is local too; a same-named function elsewhere is still followed
-const OWN_INFRA_IN = { runWorkflow: /[\\/]media[\\/]studio\.js$/ };
+const OWN_INFRA_IN = { runWorkflow: /[\\/]media[\\/]studio\.js$/,
+  // page-builder's verifyPage opens Chandra's own http://127.0.0.1:<PORT>/sites/<slug>/ page (served with connect-src 'none')
+  verifyPage: /[\\/]media[\\/]page-builder\.js$/, cityWalkCheck: /[\\/]media[\\/]world-builder\.js$/, walkCheck: /[\\/]media[\\/]world-builder\.js$/,
+  // the offline Wikipedia copy is read over ssh on the owner's own machine (OFFLINE_WIKI_SSH), not an outside service
+  run: /[\\/]media[\\/]offline-wiki\.js$/ };
 
 // ── a small static resolver ──────────────────────────────────────────────────────────────────────────────────────
 const modules = new Map();
@@ -169,6 +182,16 @@ test('every tool whose code reaches the network is labelled network:"external"',
 test('the label is only "external" when present, and commerce.research carries it', () => {
   for (const { t } of collected) if ('network' in t) assert.ok(['external', 'local'].includes(t.network), t.name);
   assert.equal(collected.find(x => x.t.name === 'commerce.research')?.t.network, 'external');
+});
+
+test('r5 R5-6: the egress patterns cover browsers, sockets and spawned network programs (self-check)', () => {
+  for (const src of [
+    "async a => { await page.goto(a.url) }", "() => puppeteer.launch({ headless: true })",
+    "() => new WebSocket('wss://x.example')", "() => net.connect(443, host)", "() => tls.connect({ host })",
+    "() => dgram.createSocket('udp4')", "() => spawn('curl', ['-s', url])", "() => execFileSync('ssh.exe', [h])",
+    "() => runFile('git', ['push', 'origin', 'main'])", "() => defaultGit(['clone', url], cwd)",
+  ]) assert.ok(EGRESS.test(src), src);
+  for (const src of ["() => runFile('git', ['commit', '-m', 'x'])", "() => spawn('ffmpeg', ['-i', f])", "() => page.title()"]) assert.equal(EGRESS.test(src), false, src);
 });
 
 test('the resolver sees through a helper chain (self-check)', () => {

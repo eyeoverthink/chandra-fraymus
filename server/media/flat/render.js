@@ -23,7 +23,7 @@ import { FLAT_PACE } from './plan.js';
 import { loudnessTarget, measureFileLoudness, judgeLoudness, deliverAudio } from '../loudness.js';
 import { rmSync } from 'node:fs';
 import { CONFORM_TOLERANCE } from '../conform.js';
-import { loadProduct, productBox } from './product.js';
+import { loadProduct, productBox, loadImageCapped } from './product.js';
 
 const execFileAsync = promisify(execFile);
 export const FPS = 30;
@@ -149,7 +149,7 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
       delivered = { file, target: lt, firstPass: { integrated: null }, measured: null, silent: true, method: 'silent: not mastered' };
     } else delivered = await deliverSoundtrack({ voiceWav: audioPath, under, workDir, target: lt });
   }
-  const logo = brand?.logo && existsSync(brand.logo) ? await loadImage(readFileSync(brand.logo)) : null;
+  const logo = brand?.logo && existsSync(brand.logo) ? await loadImageCapped(brand.logo) : null;   // r5 R5-5: size and pixel caps before decoding
   // the brand kit's product picture (background removed when plain), drawn standing on shots with `product: true`
   const product = brand?.product && existsSync(brand.product) && shots.some(s => s.product) ? await loadProduct(brand.product) : null;
   const ff = spawn('ffmpeg', ['-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-r', String(fps), '-i', 'pipe:0', '-i', delivered.file,
