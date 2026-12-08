@@ -447,7 +447,7 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
           {brain.approvals.map(a => (
             <li key={a.id}>
               <div>
-                <b>{a.tool}</b> <span className="muted">from {a.agentId || 'an agent'} · {ago(a.createdAt)}</span>
+                <b>{a.tool}</b> <span className="muted">from {a.agentId || 'an agent'} · {ago(a.createdAt)}{a.reaskedFrom && a.originalCreatedAt ? ` · asked again; first requested ${ago(a.originalCreatedAt)} (that approval expired)` : ''}</span>
                 <code>{a.args}</code>
               </div>
               <span className="waiting-actions">

@@ -84,21 +84,26 @@ const MEDICAL_CTX = /(?:\bmedi[\s-]?cal\b|\bmedicaid\b|\bCIN\b|\bBIC\b|\bbenefit
 // issue date (14 characters); written as 14 bare digits on some forms
 // (not inside a longer token, a URL path or a query string)
 const CIN_PHI = /(?<![\p{L}\p{N}\-\/=&?_])9\d{7}[A-Z](?:\d{5})?(?![\p{L}\p{N}\/])/gu;
-const CIN_LABELLED = /(?<![\p{L}\p{N}\-\/=&?_])\d{8}[A-Za-z](?:\d{5})?(?![\p{L}\p{N}\/])|(?<![\p{L}\p{N}\-\/=&?_])\d{14}(?![\p{L}\p{N}\/])/gu;
+// beside its label a CIN may be written with spaces or a dash ("9123 4567 A", "98765432-A", "9 1 2 3 4 5 6 7 A")
+const CIN_LABELLED = /(?<![\p{L}\p{N}\-\/=&?_])\d(?:[ \-]?\d){7}[ \-]?[A-Za-z](?:\d{5})?(?![\p{L}\p{N}\/])|(?<![\p{L}\p{N}\-\/=&?_])\d{14}(?![\p{L}\p{N}\/])/gu;
 // French NIR (numéro de sécurité sociale / carte vitale): sex, year, month, department (2A/2B Corsica), commune, order,
-// then a 2-digit key = 97 - (number mod 97). Spaces optional.
-const NIR = /(?<![\p{L}\p{N}])([12])\s?(\d{2})\s?(\d{2})\s?(\d{2}|2[AB])\s?(\d{3})\s?(\d{3})\s?(\d{2})(?![\p{L}\p{N}])/giu;
+// then a 2-digit key = 97 - (number mod 97). Separators: none, spaces, dots or dashes. Beside its label the key may be
+// left off ("num secu 1 85 05 78 006 084"); without a label the key must be valid and no order / reference word before it.
+const NIR = /(?<![\p{L}\p{N}.\-])([12])[\s.\-]?(\d{2})[\s.\-]?(\d{2})[\s.\-]?(\d{2}|2[AB])[\s.\-]?(\d{3})[\s.\-]?(\d{3})(?:[\s.\-]?(\d{2}))?(?![\p{L}\p{N}]|[.\-]\d)/giu;
 const NIR_CTX = /(?:s[ée]curit[ée]\s+sociale|\bs[ée]cu\b|\bvitale\b|\bNIR\b|\bINSEE\b|\bNSS\b|social\s+security)/i;
 export function nirKeyValid(digits13, key) {
   const n = BigInt(String(digits13).toUpperCase().replace('2A', '19').replace('2B', '18'));
   return 97n - (n % 97n) === BigInt(key);
 }
-// mutuelle / adhérent numbers: only right after their label
-const MUTUELLE_LABEL = /(?:\bmutuelle\b|\badh[ée]rent\b|n°\s*d['’]\s*adh[ée]rent|\bcontrat\b|\bcompl[ée]mentaire\s+sant[ée]\b)/giu;
-const MUTUELLE_VALUE = /(?<![\p{L}\p{N}])(?:[A-Z]{1,4}-?)?\d[\d-]{3,18}\d(?![\p{L}\p{N}])/gu;
-// French phones: 0X then four pairs (spaces, dots or dashes), or +33 / 0033 with the leading 0 dropped; not inside a
-// URL path, a version string or a longer number
-const FR_PHONE = /(?<![\p{L}\p{N}+./\-_])(?:(?:\+|00)33\s?(?:\(0\)\s?)?[1-9]|0[1-9])(?:[\s.\-]?\d{2}){4}(?![\p{N}]|[.,]\d)/gu;
+// mutuelle / adhérent numbers: only right after their label; a "contrat" only when it is a health contract or numbered
+// (pre-merge review: "Contrat de location du 12-03-2024" and "Le contrat 2024-001" were sealed)
+const MUTUELLE_LABEL = /(?:\bmutuelle\b|\badh[ée]rent\b|n°\s*d['’]\s*adh[ée]rent|\bcontrat\s+(?:mutuelle|sant[ée]|n°|no\.?|num[ée]ro|#)|\bcompl[ée]mentaire\s+sant[ée]\b)/giu;
+// letters + digits in any case ("ab123456", "AB-998877"), or digits in groups ("12 34 56 78")
+const MUTUELLE_VALUE = /(?<![\p{L}\p{N}])(?:[A-Za-z]{1,4}-?)?\d(?:[\d\-]|[ .](?=\d)){3,18}\d(?![\p{L}\p{N}])/gu;
+const LOOKS_DATE = /^(?:\d{1,4}[-./ ]\d{1,2}[-./ ]\d{1,4}|(?:19|20)\d{2}-\d{1,4})$/;
+// French phones: 0X then four pairs (spaces, dots, dashes or slashes), or +33 / 0033 with the leading 0 dropped; not
+// inside a URL path, a version string or a longer number
+const FR_PHONE = /(?<![\p{L}\p{N}+./\-_])(?:(?:\+|00)33\s?(?:\(0\)\s?)?[1-9]|0[1-9])(?:[\s.\-\/]?\d{2}){4}(?![\p{N}]|[.,\/]\d)/gu;
 
 function r7Spans(s, mode) {
   const out = [];
@@ -113,13 +118,14 @@ function r7Spans(s, mode) {
   }
   for (const m of s.matchAll(NIR)) {
     const body = m.slice(1, 7).join(''), key = m[7];
-    if (!nirKeyValid(body, key) && !near(NIR_CTX, s, m.index)) continue;
+    const labelled = near(NIR_CTX, s, m.index);
+    if (!labelled && (!key || !nirKeyValid(body, key) || NOT_PHI_CTX.test(s.slice(Math.max(0, m.index - LABEL_WINDOW), m.index)))) continue;
     out.push({ start: m.index, end: m.index + m[0].length, type: 'SSN', value: m[0] });
   }
   for (const l of s.matchAll(MUTUELLE_LABEL)) {
     const from = l.index + l[0].length, win = s.slice(from, from + LABEL_WINDOW);
     for (const m of win.matchAll(MUTUELLE_VALUE)) {
-      if ((m[0].match(/\d/g) || []).length < 5) continue;
+      if ((m[0].match(/\d/g) || []).length < 5 || LOOKS_DATE.test(m[0])) continue;
       out.push({ start: from + m.index, end: from + m.index + m[0].length, type: 'MRN', value: m[0] });
       break;
     }
@@ -344,7 +350,10 @@ export function detectPhi(text, { mode = 'pii', terms = [], capTerms = [], typed
   // identifiers written in words: spelled-out phones, member numbers, SSN last four, dates in words (round-4 S1)
   try { spans.push(...spelledSpans(s, { mode })); } catch (_) {}
   if (mode === 'phi') spans.push(...clinicalSpans(s, clinical));
-  spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  // on an exact tie a labelled MRN / SSN wins over the membrane's generic ID, and the ID ("Invoice 0145678912") over a
+  // bare-number PHONE guess
+  const tieRank = t => (t === 'ID' ? 1 : t === 'PHONE' ? 2 : 0);
+  spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start) || tieRank(a.type) - tieRank(b.type));
   const out = [];
   for (const sp of spans) {
     const last = out.at(-1);

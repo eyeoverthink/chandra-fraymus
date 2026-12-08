@@ -76,31 +76,65 @@ const say = content => ({ role: 'assistant', content });
 const approvalsFor = runId => db.prepare('SELECT id, tool, args, status, created_at FROM approvals WHERE run_id = ? ORDER BY created_at').all(runId);
 const backdate = (id, ms) => db.prepare('UPDATE approvals SET created_at = ? WHERE id = ?').run(Date.now() - ms, id);
 const H = 3600_000;
+async function until(fn, ms = 20_000) { const end = Date.now() + ms; while (Date.now() < end) { const v = fn(); if (v) return v; await new Promise(r => setTimeout(r, 50)); } return fn(); }
 
 after(async () => { clinical.setClinicalJudge(null); await new Promise(r => model.close(r)); await new Promise(r => twilio.close(r)); });
 
-test('P4: an sms.send approved 8 days late expires, sends nothing, and is asked again', async () => {
-  script = ({ toolMsgs }) => toolMsgs.length === 0 ? call('sms.send', { to: '⟦PHONE_1⟧', body: 'Reminder: your visit is tomorrow at 8:00.' }) : say('ok');
+test('P4: an sms.send approved 8 days late expires, sends nothing, and the agent is driven again to re-ask', async () => {
+  // the agent asks for the text; told the approval expired, it prepares it again (pre-merge review I4: the run is re-driven
+  // so the model rewrites the message, instead of the old arguments being re-raised as they were)
+  script = ({ toolMsgs }) => {
+    const last = toolMsgs.at(-1);
+    if (!last) return call('sms.send', { to: '⟦PHONE_1⟧', body: 'Reminder: your visit is tomorrow at 8:00.' });
+    if (/expired/.test(last.content || '')) return call('sms.send', { to: '⟦PHONE_1⟧', body: 'Reminder: your visit is on Friday at 9:00.' });
+    return say('ok');
+  };
   const r = await fleet.runAgentAndWait('local', 'solace-intake', 'Text me a reminder at 312-555-0147 please', null, 20_000, { subject: { id: 'pt-C', name: 'Lee Park' } });
   const [ap] = approvalsFor(r.runId);
   assert.equal(ap?.tool, 'sms.send');
   backdate(ap.id, 8 * 24 * H);
+  const oldCreated = approvalsFor(r.runId)[0].created_at;
   const before = sms.length;
   const out = await fleet.decideApproval('local', ap.id, true);
   assert.equal(out.status, 'expired');
   assert.equal(out.executed, false);
+  assert.equal(out.expired, true);
   assert.equal(sms.length - before, 0, 'an expired approval sent a text');
-  const rows = approvalsFor(r.runId);
-  assert.equal(rows.find(x => x.id === ap.id).status, 'expired');
-  const fresh = rows.find(x => x.id === out.reaskedApprovalId);
-  assert.equal(fresh?.status, 'pending'); assert.equal(fresh.tool, 'sms.send'); assert.equal(fresh.args, ap.args);
-  // the expiry is receipted
+  assert.equal(approvalsFor(r.runId).find(x => x.id === ap.id).status, 'expired');
+  // the expiry is receipted, and the thread says what happened
   assert.ok(db.prepare("SELECT 1 FROM tool_receipts WHERE run_id = ? AND kind = 'approval' AND approval_id = ?").get(r.runId, ap.id), 'no receipt for the expiry');
+  // the run is driven again; the agent's new request is a fresh approval that points back at the expired one
+  const fresh = await until(() => approvalsFor(r.runId).find(x => x.status === 'pending'));
+  assert.ok(fresh, 'the agent did not ask again');
+  const row = db.prepare('SELECT reasked_from, original_created_at FROM approvals WHERE id = ?').get(fresh.id);
+  assert.equal(row.reasked_from, ap.id);
+  assert.equal(row.original_created_at, oldCreated);
+  assert.match(fresh.args, /Friday/, 'the re-asked call is the rewritten one');
+  // the card shows how old the original request is
+  const card = fleet.getThread('local', r.threadId).approvals.find(a => a.id === fresh.id);
+  assert.equal(card.reasked_from, ap.id);
+  assert.ok(card.original_age_hours >= 191, `original age ${card.original_age_hours}`);
   // a second yes on the expired row is refused; a yes on the fresh one sends once, to the real number
   await assert.rejects(() => fleet.decideApproval('local', ap.id, true), /Already decided/);
   await fleet.decideApproval('local', fresh.id, true);
   assert.equal(sms.length - before, 1);
   assert.equal(sms.at(-1).To, '+13125550147');
+  assert.match(sms.at(-1).Body, /Friday/);
+});
+
+test('P7c: judge down, fail-safe staff alerts are raised once per thread within the window (the referral is still sent)', async () => {
+  judge = async () => null;
+  try {
+    script = () => say('this must not be reached');
+    const a = await fleet.runAgentAndWait('local', 'solace-intake', 'mi abuelo respira raro y está muy pálido', null, 20_000);
+    const b = await fleet.runAgentAndWait('local', 'solace-intake', 'sigue respirando raro', a.threadId, 20_000);
+    assert.equal(clinical.isEmergencyReferral(a.lastReply), true);
+    assert.equal(clinical.isEmergencyReferral(b.lastReply), true);
+    assert.equal(fleet.getStaffAlerts().list({ open: true, limit: 200 }).filter(x => x.threadId === a.threadId).length, 1);
+    // a rule-matched emergency on the same thread is never folded into the earlier fail-safe alert
+    const c = await fleet.runAgentAndWait('local', 'solace-intake', 'ya no respira', a.threadId, 20_000);
+    assert.ok(fleet.getStaffAlerts().list({ open: true, limit: 200 }).some(x => x.runId === c.runId));
+  } finally { judge = async () => ({ advice: false, emergency: false, why: 'stub' }); }
 });
 
 test('P4b: money approvals live 72 h (4 days: expired, nothing refunded; 2 days: refunded); the TTL is configurable', async () => {
@@ -123,6 +157,14 @@ test('P4b: money approvals live 72 h (4 days: expired, nothing refunded; 2 days:
   assert.equal(fleet.approvalTtlMs('clinic.appointment.book'), 72 * H);
   assert.equal(fleet.approvalTtlMs('email.send'), 24 * H);
   assert.equal(fleet.approvalTtlMs('web.search'), null);
+  assert.equal(fleet.approvalTtlMs('email.search'), null);
+  // widened (pre-merge review): any *_send / .send_* tool, publishing, Printify pushes and calendar cancellations
+  assert.equal(fleet.approvalTtlMs('inkbox_text_send'), 24 * H);
+  assert.equal(fleet.approvalTtlMs('gmail.send_message'), 24 * H);
+  assert.equal(fleet.approvalTtlMs('publish.post'), 24 * H);
+  assert.equal(fleet.approvalTtlMs('commerce.publish_product'), 72 * H);
+  assert.equal(fleet.approvalTtlMs('apparel.printify_push'), 72 * H);
+  assert.equal(fleet.approvalTtlMs('calendar.cancel'), 72 * H);
   assert.equal(fleet.approvalTtlMs('sms.send', null, { CHANDRA_APPROVAL_TTL_SEND_H: '2' }), 2 * H);
   // a rejection is never "expired": declining an old request just declines it
   const rej = await refundRun(); backdate(rej.id, 30 * 24 * H);

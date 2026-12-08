@@ -72,7 +72,9 @@ export function getStaffAlerts() {
   if (!staffAlerts) staffAlerts = createStaffAlerts({ db, notify: alert => { try { rawBroadcast('fleet', { type: 'staff_alert', alert }); } catch (_) {} } });
   return staffAlerts;
 }
-const tapStaffAlerts = (channel, payload) => { try { if (channel === 'fleet' && payload?.type === 'emergency_referral') getStaffAlerts().consume(channel, payload); } catch (e) { console.error('fleet: staff alert:', e.message); } };
+// a broadcast that already carries its alert (the runtime raised it, or folded it into the thread's open fail-safe alert)
+// is not raised again
+const tapStaffAlerts = (channel, payload) => { try { if (channel === 'fleet' && payload?.type === 'emergency_referral' && !payload.alertId) getStaffAlerts().consume(channel, payload); } catch (e) { console.error('fleet: staff alert:', e.message); } };
 
 export function initFleet({ broadcast, vertiso, rsi, memoryBridge }) {
   rawBroadcast = broadcast || (() => {});
@@ -874,6 +876,7 @@ async function executeTool(toolName, args, ctx) {
     );
     const subjectId = subjectIdFor(ctx.runId);
     if (subjectId) { try { ensureApprovalSubjectColumn(); db.prepare('UPDATE approvals SET subject_id = ? WHERE id = ?').run(subjectId, approvalId); } catch (e) { console.error('fleet: approval subject:', e.message); } }
+    linkReaskedApproval(approvalId, ctx.runId, toolName);
     broadcastFn('fleet', { type: 'approval_needed', approvalId, tool: toolName });
     return { result: { awaiting_approval: true, approvalId }, evidence: { executed: false, awaiting_approval: true } };
   }
@@ -990,7 +993,16 @@ async function driveRun(runId, depth = 0) {
         noteRunEvent(runId, 'policy.clinical.emergency', { rule: chk.rule }, agent?.id);
         try { ledger.record('fleet.clinical_emergency', { agent: agent?.id, runId, rule: chk.rule }, 'fleet'); } catch (_) {}
         // a durable staff alert (row + signed receipt) first, then the broadcast its banner and toast listen for
-        const alert = getStaffAlerts().raise({ kind: 'clinical_emergency', priority: 'urgent', agentId: agent?.id, runId, threadId: run.thread_id, rule: chk.rule, lang, source: 'fleet' });
+        // a fail-safe alert (judge down, emergency words only) is raised once per thread within a window, so an outage does
+        // not flood staff with one alert per line of the same conversation (pre-merge review I1); a rule-matched emergency
+        // always raises its own
+        let alert = null;
+        if (chk.rule === 'judge.fail_safe_emergency') {
+          const windowMs = Math.max(60_000, Number(process.env.CHANDRA_FAILSAFE_ALERT_WINDOW_MIN || 30) * 60_000);
+          try { alert = getStaffAlerts().list({ open: true, limit: 200 }).find(x => x.threadId === run.thread_id && x.rule === 'judge.fail_safe_emergency' && Date.now() - Number(x.createdAt) < windowMs) || null; } catch (_) { alert = null; }
+          if (alert) noteRunEvent(runId, 'policy.clinical.alert_deduped', { alertId: alert.id }, agent?.id);
+        }
+        if (!alert) alert = getStaffAlerts().raise({ kind: 'clinical_emergency', priority: 'urgent', agentId: agent?.id, runId, threadId: run.thread_id, rule: chk.rule, lang, source: 'fleet' });
         broadcastFn('fleet', { type: 'emergency_referral', runId, agentId: agent?.id, threadId: run.thread_id, rule: chk.rule, priority: 'urgent', lang, alertId: alert?.id || null });
       }
       addMsg(run.thread_id, runId, { role: 'assistant', content: chk.emergency ? emergencyReferralFor(lastUserMsg.content, replyLang) : referralFor(lastUserMsg.content, replyLang) });
@@ -1546,12 +1558,16 @@ export async function runAgentAndWait(userId, agentId, message, threadId, timeou
 // sends: sms / email / message / whatsapp tools and any *.send; money and bookings: refunds, cancellations, payments and
 // clinic appointments. Other approvals keep no TTL. Hours from the env (CHANDRA_APPROVAL_TTL_SEND_H, default 24;
 // CHANDRA_APPROVAL_TTL_MONEY_H, default 72) or the agent manifest's `approval_ttl_hours` (one number for both).
-const SEND_APPROVAL_TOOL = /^(?:sms|email|mail|messaging|message|whatsapp|imessage|slack|telegram|twilio)\.|\.(?:send|send_\w+|reply|forward)$/i;
-const MONEY_APPROVAL_TOOL = /^(?:support\.(?:refund|cancel\w*|credit|replace\w*|exchange)|clinic\.appointment\.|payments?\.|stripe\.|billing\.|shopify\.(?:refund|order\.cancel)|printify\.order)/i;
+// sends: message tools (sms / email / messaging / whatsapp … except read actions), any *_send / .send_* / *.send tool,
+// replies, forwards and publishing; money and bookings: refunds, cancellations, payments, clinic appointments, commerce
+// publishing, Printify pushes and calendar cancellations (pre-merge review: widened). Other approvals keep no TTL.
+const READ_ACTION = /[._](?:search|list|get|read|history|status|find|query|lookup|count|show|view|fetch)(?:$|[._])/i;
+const SEND_APPROVAL_TOOL = /(?:^|[._])send(?:$|[._])|^send[A-Z_]|[a-z]Send(?:[A-Z_]|$)|[._](?:reply|forward)$|^(?:sms|email|mail|messaging|message|whatsapp|imessage|slack|telegram|twilio|outreach)\.|^publish(?:$|[._])|[._]publish(?:$|[._])/;
+const MONEY_APPROVAL_TOOL = /^(?:support\.(?:refund|cancel\w*|credit|replace\w*|exchange)|clinic\.appointment\.|payments?\.|stripe\.|billing\.|shopify\.(?:refund|order\.cancel)|printify\.order|commerce\.publish_\w+|apparel\.printify_push|calendar\.cancel\w*)/i;
 const ttlHours = (v, d) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : d; };
 export function approvalTtlMs(tool, runId = null, env = process.env) {
   const name = String(tool || '');
-  const kind = MONEY_APPROVAL_TOOL.test(name) ? 'money' : SEND_APPROVAL_TOOL.test(name) ? 'send' : null;
+  const kind = MONEY_APPROVAL_TOOL.test(name) ? 'money' : (SEND_APPROVAL_TOOL.test(name) && !READ_ACTION.test(name)) ? 'send' : null;
   if (!kind) return null;
   let manifestH = null;
   try {
@@ -1562,6 +1578,38 @@ export function approvalTtlMs(tool, runId = null, env = process.env) {
   const h = manifestH ?? (kind === 'money' ? ttlHours(env.CHANDRA_APPROVAL_TTL_MONEY_H, 72) : ttlHours(env.CHANDRA_APPROVAL_TTL_SEND_H, 24));
   return Math.round(h * 3600_000);
 }
+// approvals.reasked_from / original_created_at: a request the agent made again after its approval expired points back at
+// the expired one, and the card shows the age of the first request
+let approvalReaskCols = false;
+function ensureApprovalReaskColumns() {
+  if (approvalReaskCols) return;
+  try {
+    const cols = db.prepare('PRAGMA table_info(approvals)').all().map(c => c.name);
+    if (cols.length && !cols.includes('reasked_from')) db.exec('ALTER TABLE approvals ADD COLUMN reasked_from TEXT');
+    if (cols.length && !cols.includes('original_created_at')) db.exec('ALTER TABLE approvals ADD COLUMN original_created_at INTEGER');
+    if (cols.length) approvalReaskCols = true;
+  } catch (e) { console.error('fleet: approvals re-ask columns:', e.message); }
+}
+/** A new approval of `tool` in `runId`: link it to the run's most recent expired approval of the same tool, if any. */
+function linkReaskedApproval(approvalId, runId, tool) {
+  try {
+    ensureApprovalReaskColumns();
+    const prev = db.prepare("SELECT id, created_at, original_created_at FROM approvals WHERE run_id = ? AND tool = ? AND status = 'expired' AND id <> ? ORDER BY decided_at DESC LIMIT 1").get(runId, tool, approvalId);
+    if (prev) db.prepare('UPDATE approvals SET reasked_from = ?, original_created_at = ? WHERE id = ?').run(prev.id, prev.original_created_at || prev.created_at, approvalId);
+  } catch (e) { console.error('fleet: approval re-ask link:', e.message); }
+}
+/** What an approval card shows about its age: hours since this request, since the first request (when it was re-asked
+ *  after an earlier one expired), and the TTL that applies. */
+export function approvalAge(a) {
+  const t = now();
+  const first = Number(a.original_created_at) || Number(a.created_at) || t;
+  const ttl = approvalTtlMs(a.tool, a.run_id);
+  return { age_hours: Math.round((t - Number(a.created_at || t)) / 360_000) / 10, original_created_at: a.original_created_at || a.created_at || null,
+    original_age_hours: Math.round((t - first) / 360_000) / 10, reasked_from: a.reasked_from || null, ttl_hours: ttl ? Math.round(ttl / 360_000) / 10 : null };
+}
+// Expiry (pre-merge review I4): nothing runs; the row is marked expired and receipted, the thread gets an "approval
+// expired" tool result, and the run is driven again so the agent prepares the call again with today's details (its new
+// request is a fresh approval linked back here), instead of the old arguments being re-raised unchanged.
 function expireApproval(a, ttl, userId, auth) {
   let args = {};
   try { args = JSON.parse(a.args || '{}'); } catch (_) {}
@@ -1569,22 +1617,19 @@ function expireApproval(a, ttl, userId, auth) {
   const ageH = Math.round((now() - Number(a.created_at)) / 3600_000);
   const ttlH = Math.round(ttl / 3600_000);
   db.prepare("UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'").run(now(), a.id);
+  approvalSeals.delete(a.id);
   receiptForApproval({ approvalId: a.id, runId: a.run_id, tool: a.tool, args, decision: 'expired', decidedBy: decider,
     decidedVia: auth ? { via: auth.via || null, tokenId: auth.tokenId || null } : null, requestedAt: a.created_at });
   noteToolCall(a.run_id, { tool: a.tool, args, refused: `approval expired (${ageH} h old, limit ${ttlH} h)`, approvalId: a.id, approvedBy: decider });
-  // ask again: the same call as a fresh approval (the held seal moves with it, so a yes can still send the real values)
-  const freshId = randomUUID();
-  db.prepare(`INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`).run(freshId, a.run_id, a.thread_id, a.user_id, a.call_id, a.tool, a.args, now());
-  if (a.subject_id) { try { db.prepare('UPDATE approvals SET subject_id = ? WHERE id = ?').run(a.subject_id, freshId); } catch (_) {} }
-  const seal = approvalSeals.get(a.id);
-  approvalSeals.delete(a.id);
-  if (seal) approvalSeals.set(freshId, seal);
-  try { ledger.record('fleet.approval_expired', { tool: a.tool, runId: a.run_id, approvalId: a.id, reaskedAs: freshId, ageH, ttlH }, 'fleet'); } catch (_) {}
-  broadcastFn('fleet', { type: 'approval_expired', approvalId: a.id, tool: a.tool, reaskedAs: freshId });
-  broadcastFn('fleet', { type: 'approval_needed', approvalId: freshId, tool: a.tool, reasked: true });
-  const error = `This approval for ${a.tool} was requested ${ageH} h ago and expired after ${ttlH} h; nothing was done. It has been asked again as a new approval (${freshId}).`;
-  return { ok: false, status: 'expired', executed: false, expired: true, reaskedApprovalId: freshId, error };
+  const error = `This approval for ${a.tool} was requested ${ageH} h ago and expired after ${ttlH} h; nothing was done.`;
+  addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify({
+    result: { expired: true, reason: `${error} If it is still wanted, prepare it again with up-to-date details; a person will be asked to approve the new request.` },
+    evidence: { executed: false, approval_expired: true } }) });
+  try { ledger.record('fleet.approval_expired', { tool: a.tool, runId: a.run_id, approvalId: a.id, ageH, ttlH }, 'fleet'); } catch (_) {}
+  broadcastFn('fleet', { type: 'approval_expired', approvalId: a.id, tool: a.tool, runId: a.run_id });
+  setRun(a.run_id, { status: 'running' });
+  drive(a.run_id).catch(e => console.error('fleet: drive after expiry failed:', e.message));
+  return { ok: false, status: 'expired', executed: false, expired: true, redriven: true, error };
 }
 
 // Approving executes the stored call. Before 2026-11-10 an approval only flipped the run back to
@@ -1767,8 +1812,9 @@ export function getThread(userId, id) {
     .map(m => ({ ...m, tool_calls: m.tool_calls ? JSON.parse(m.tool_calls) : undefined }));
   const runs = db.prepare('SELECT * FROM runs WHERE thread_id = ? ORDER BY created_at').all(id).map(r => ({ ...r, modelsUsed: modelCallsForRun(r.id) }));
   // the card shows staff the real recipient and body (the model saw placeholders; see approvalDisplayArgs)
+  ensureApprovalReaskColumns();
   const approvals = db.prepare("SELECT * FROM approvals WHERE thread_id = ? AND status = 'pending'").all(id)
-    .map(a => { const shown = approvalDisplayArgs(a.id, a.args); return { ...a, display_args: shown, unsealed: approvalSeals.has(a.id) }; });
+    .map(a => { const shown = approvalDisplayArgs(a.id, a.args); return { ...a, display_args: shown, unsealed: approvalSeals.has(a.id), ...approvalAge(a) }; });
   return { ...thread, messages, runs, approvals };
 }
 
