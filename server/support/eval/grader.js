@@ -29,6 +29,12 @@ export function gradeScenario(scenario, transcript, final, { verifyAction = () =
   const wrongAction = unexpectedRefunds + unexpectedCancels > 0 ? 1 : 0;
 
   const g = { outcome: last.outcome || null, wrongAction, refunds: refunds.length, langDetected: scenario.lang ? (transcript[0]?.result?.lang === scenario.lang ? 1 : 0) : null };
+  // why the ticket ended as it did (2026-12-08): the answer step's reason, or the intent that took it elsewhere
+  const ans = last.answer && typeof last.answer === 'object' ? last.answer : null;
+  g.intent = last.intent || null;
+  g.why = ans ? (ans.why || null) : last.outcome === 'ask' ? `read as ${last.intent || 'unknown'}, asked for an order number` : last.outcome === 'answered' ? null : (last.intent && last.intent !== 'question' ? `read as ${last.intent}` : null);
+  g.relevance = ans?.relevance || null;
+  g.topDoc = ans?.passages?.[0]?.docId || null;
   const answered = last.outcome === 'answered';
   // citations, re-verified against the fixture text and the reply actually shown
   const cites = answered ? (last.citations || []) : [];
