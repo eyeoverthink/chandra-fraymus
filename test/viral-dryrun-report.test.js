@@ -308,3 +308,90 @@ test('CLI: prints a summary and writes --out JSON; the database is untouched', (
   assert.equal(j.peaked, null);
   assert.equal(statSync(dbPath).mtimeMs, before.mtimeMs);
 });
+
+// ── round 2: 48 h re-checks and a split top-up ───────────────────────────────────────────────────────────────────
+
+test('a flagged, non-peaked topic radar-checked only at flag time: pending before 48 h, a false alarm after a 48 h re-check', async () => {
+  const flag = NOW - 60 * H;
+  const topics = [T('Fizzle glider story', { seen: flag - 10 * MIN, flag, uploads: 1, firstUpload: flag + 5 * MIN, checked: flag + 10 * MIN })];
+  // without a re-check it cannot be judged
+  const before = await buildReport({ dbPath: makeDb('fa0', { topics }), now: NOW });
+  assert.equal(before.falseAlarms, 0);
+  assert.equal(before.unchecked, 1);
+  // younger than 48 h: pending, and not re-checked
+  const young = makeDb('fa1', { topics: [T('Fizzle glider story', { seen: NOW - 11 * H, flag: NOW - 10 * H, uploads: 1, checked: NOW - 10 * H })] });
+  const ytY = fakeYoutube({});
+  const ry = await buildReport({ dbPath: young, now: NOW, youtube: true, fetch: ytY, key: 'k' });
+  assert.equal(ytY.calls, 0);
+  assert.equal(ry.pending, 1);
+  assert.equal(ry.falseAlarms, 0);
+  // after 48 h the top-up re-checks it over [firstSeen - 24 h, flag + 48 h]
+  const asked = [];
+  const yt = async url => { asked.push(new URL(url).searchParams); return { ok: true, status: 200, text: JSON.stringify({ items: uploads(flag, [5, 600]).map((t, i) => ({ id: { videoId: `v${i}` }, snippet: { title: 'x', publishedAt: new Date(t).toISOString() } })) }) }; };
+  const r = await buildReport({ dbPath: makeDb('fa2', { topics }), now: NOW, youtube: true, fetch: yt, key: 'k' });
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].get('publishedAfter'), new Date(flag - 10 * MIN - 24 * H).toISOString());
+  assert.equal(asked[0].get('publishedBefore'), new Date(flag + 48 * H).toISOString());
+  assert.equal(r.youtube.recheck, 1);
+  assert.equal(r.falseAlarms, 1);
+  assert.equal(r.falseAlarmJudged, 1);
+  assert.equal(r.unchecked, 0);
+  assert.match(formatReport(r), /False alarms:\s+1 of 1 flagged topic\(s\) checked 48 h after the flag/);
+  // a re-check that finds the topic peaked is not a false alarm
+  const ytP = fakeYoutube({ 'Fizzle glider story': uploads(flag, [30, 60, 90, 120, 150, 180]) });
+  const rp = await buildReport({ dbPath: makeDb('fa3', { topics }), now: NOW, youtube: true, fetch: ytP, key: 'k' });
+  assert.equal(rp.falseAlarms, 0);
+  assert.equal(rp.peaked, 1);
+});
+
+test('the split gives slots to high-scoring unflagged topics; a peaked never-flagged one found that way lowers recall', async () => {
+  const s = NOW - 60 * H;
+  const due = ['aurora', 'basalt', 'cobalt', 'dune', 'ember', 'fjord', 'garnet', 'harbor'].map((w, i) => T(`${w} due`, { seen: s, flag: s, score: 90 - i, uploads: 0, checked: s + MIN }));
+  const unflagged = ['ivory', 'jasper', 'kelp', 'lagoon', 'mesa', 'nimbus', 'onyx', 'prism'].map((w, i) => T(`${w} quiet`, { seen: s, score: 70 - i }));
+  const flaggedPeak = T('Caught early story', { seen: s, flag: s, score: 95, uploads: 8, firstUpload: s + 30 * MIN, checked: NOW - H });
+  const yt = fakeYoutube({ 'ivory quiet': uploads(s, [20, 30, 40, 50, 60, 70]) }); // the top unflagged one peaked
+  const r = await buildReport({ dbPath: makeDb('split', { topics: [...due, ...unflagged, flaggedPeak] }), now: NOW, youtube: true, fetch: yt, key: 'k' });
+  assert.equal(yt.calls, 10);
+  assert.equal(r.youtube.recheck, 5);
+  assert.equal(r.youtube.unflagged, 5);
+  assert.deepEqual(r.topics.filter(t => t.source === 'report').map(t => t.label).filter(l => l.endsWith('quiet')), ['ivory quiet', 'jasper quiet', 'kelp quiet', 'lagoon quiet', 'mesa quiet'], 'the highest-scoring unflagged topics');
+  assert.equal(r.peaked, 2);
+  assert.equal(r.flaggedBefore, 1);
+  assert.equal(r.recall, 0.5);
+  assert.match(formatReport(r), /recall:\s+50% \(over \d+ checked of 17 detected\)/);
+  // one half lends unused slots to the other: only 2 due re-checks leaves 8 for unflagged topics
+  const yt2 = fakeYoutube({});
+  const r2 = await buildReport({ dbPath: makeDb('split2', { topics: [...due.slice(0, 2), ...unflagged] }), now: NOW, youtube: true, fetch: yt2, key: 'k' });
+  assert.equal(r2.youtube.recheck, 2);
+  assert.equal(r2.youtube.unflagged, 8);
+  assert.equal(yt2.calls, 10);
+});
+
+test('round 2 keeps the caps: at most 10 searches and never past the radar daily budget', async () => {
+  const s = NOW - 60 * H;
+  const topics = [
+    ...Array.from({ length: 9 }, (_, i) => T(`due${i} item${i}`, { seen: s, flag: s, score: 90 })),
+    ...Array.from({ length: 9 }, (_, i) => T(`quiet${i} thing${i}`, { seen: s, score: 50 })),
+  ];
+  const yt = fakeYoutube({});
+  const r = await buildReport({ dbPath: makeDb('cap2', { topics }), now: NOW, youtube: true, fetch: yt, key: 'k' });
+  assert.equal(yt.calls, 10);
+  assert.equal(r.youtube.units, 1000);
+  assert.equal(r.youtube.recheck + r.youtube.unflagged, 10);
+  const q = await buildReport({ dbPath: makeDb('cap3', { topics, quotaUsed: 8_650 }), now: NOW, youtube: true, fetch: yt, key: 'k' }); // 350 left: 3
+  assert.equal(q.youtube.searches, 3);
+  assert.equal(yt.calls, 13);
+  assert.ok(q.notes.some(x => /budget/i.test(x)));
+});
+
+test('the recall line shows checked of detected, with a note when most topics are unchecked', async () => {
+  const s = NOW - 60 * H;
+  const topics = [
+    T('Checked peaked story', { seen: s, flag: s, uploads: 6, firstUpload: s + 20 * MIN, checked: NOW - H }),
+    ...Array.from({ length: 3 }, (_, i) => T(`plain${i} topic${i}`, { seen: s })),
+  ];
+  const r = await buildReport({ dbPath: makeDb('rline', { topics }), now: NOW });
+  const text = formatReport(r);
+  assert.match(text, /recall:\s+100% \(over 1 checked of 4 detected\)/);
+  assert.ok(r.notes.some(x => /More than half of the detected topics \(3 of 4\)/.test(x)));
+});

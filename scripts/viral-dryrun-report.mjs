@@ -22,7 +22,9 @@
 //   lead minutes   first upload minus first flag, positive leads only, saturated topics excluded
 //   false alarm    flagged, and fewer than 5 uploads seen by a check made at least 48 h after the flag.
 //                  Flagged less than 48 h ago: pending. No check covering the 48 h: unchecked.
-// Upload facts come from the live radar's own 30-min YouTube turn. --youtube tops up topics never checked: at most
+// Upload facts come from the live radar's own 30-min YouTube turn. --youtube tops up, split in two halves that lend
+// each other unused slots: (a) 48 h re-checks of flagged topics under 5 uploads, so false alarms can be judged, and
+// (b) the highest-scoring unflagged topics never checked, so recall is not measured over flagged topics only. At most
 // 1,000 units (10 search.list calls) per report and never more than the radar's remaining daily budget (radar_quota,
 // read-only), so the report cannot starve the live radar. Its results stay in the report; the database is not written.
 import Database from 'better-sqlite3';
@@ -122,25 +124,42 @@ export async function buildReport({ dbPath = defaultDbPath(), hours = 72, now = 
     checkedAt: r.uploads_checked_at ?? null, saturated: !!r.saturated, source: r.uploads_checked_at != null ? 'radar' : null,
   }));
 
-  // optional top-up: topics the radar never checked, flagged ones first, then by score
-  const yt = { enabled: !!youtube, searches: 0, units: 0, budgetRemainingBefore: Math.max(0, DAILY_UNITS - quotaUsed), maxUnits };
+  // optional top-up, split so the sample does not lean towards flagged topics:
+  //  (a) due re-checks: flagged, under 5 uploads, flag + 48 h has passed and no check covers it yet (else false alarms
+  //      could never be judged: the radar checks a topic only while it is in its top 10);
+  //  (b) the highest-scoring unflagged topics never checked (a peaked one found here lowers recall, as it should).
+  // Each half lends the slots it cannot use to the other; together at most min(10 searches, the radar's budget left).
+  const yt = { enabled: !!youtube, searches: 0, units: 0, budgetRemainingBefore: Math.max(0, DAILY_UNITS - quotaUsed), maxUnits, recheck: 0, unflagged: 0 };
   if (youtube) {
     if (!key) notes.push('--youtube needs an API key (YOUTUBE_API_KEY); no top-up was made.');
     else {
       const fetchFn = fetch || (await import('../server/safe-fetch.js')).publicFetch;
-      const todo = topics.filter(t => t.checkedAt == null).sort((a, b) => (b.flaggedAt != null) - (a.flaggedAt != null) || (b.maxScore ?? 0) - (a.maxScore ?? 0));
+      const byScore = (a, b) => (b.maxScore ?? 0) - (a.maxScore ?? 0) || a.firstSeenAt - b.firstSeenAt;
+      const due = topics.filter(t => t.flaggedAt != null && !(t.uploads >= PEAK_UPLOADS) && t.flaggedAt + FALSE_ALARM_MS <= now
+        && (t.checkedAt == null || t.checkedAt < t.flaggedAt + FALSE_ALARM_MS)).sort(byScore);
+      const fresh = topics.filter(t => t.flaggedAt == null && t.checkedAt == null).sort(byScore);
       const maxSearches = Math.max(0, Math.min(Math.floor(maxUnits / SEARCH_UNITS), Math.floor(yt.budgetRemainingBefore / SEARCH_UNITS)));
-      if (maxSearches < Math.min(todo.length, Math.floor(maxUnits / SEARCH_UNITS))) notes.push(`YouTube budget: ${yt.budgetRemainingBefore} units left today for the radar; the report limits itself to ${maxSearches} search(es).`);
-      for (const t of todo.slice(0, maxSearches)) {
-        yt.searches++; yt.units += SEARCH_UNITS; // a call that was made spends its units even if it fails
+      const wanted = due.length + fresh.length;
+      if (maxSearches < Math.min(wanted, Math.floor(maxUnits / SEARCH_UNITS))) notes.push(`YouTube budget: ${yt.budgetRemainingBefore} units left today for the radar; the report limits itself to ${maxSearches} search(es).`);
+      const halfA = Math.ceil(maxSearches / 2), halfB = maxSearches - halfA;
+      let nA = Math.min(due.length, halfA), nB = Math.min(fresh.length, halfB);
+      const spare = maxSearches - nA - nB;
+      const moreA = Math.min(due.length - nA, spare); nA += moreA; nB += Math.min(fresh.length - nB, spare - moreA);
+      const plan = [...due.slice(0, nA).map(t => ({ t, kind: 'recheck' })), ...fresh.slice(0, nB).map(t => ({ t, kind: 'unflagged' }))];
+      for (const { t, kind } of plan) {
+        yt.searches++; yt.units += SEARCH_UNITS; yt[kind]++; // a call that was made spends its units even if it fails
         try {
-          const to = Math.min(now, (t.flaggedAt ?? t.firstSeenAt) + FALSE_ALARM_MS);
+          const to = kind === 'recheck' ? t.flaggedAt + FALSE_ALARM_MS : Math.min(now, t.firstSeenAt + FALSE_ALARM_MS);
           const s = await searchUploads({ fetch: fetchFn, key, label: t.label, from: t.firstSeenAt - LOOKBACK_MS, to });
-          Object.assign(t, { uploads: s.count, firstUploadAt: s.earliest, saturated: s.saturated, checkedAt: to, source: 'report' });
+          // the window starts where the radar's did, so its count is the whole count up to `to` (a full page: at least)
+          const exactBefore = t.firstUploadAt != null && !t.saturated;
+          const earliest = s.earliest == null ? t.firstUploadAt : t.firstUploadAt == null ? s.earliest : Math.min(t.firstUploadAt, s.earliest);
+          Object.assign(t, { uploads: Math.max(t.uploads ?? 0, s.count), firstUploadAt: earliest, saturated: s.saturated && !exactBefore, checkedAt: to, source: t.source ? `${t.source}+report` : 'report' });
         } catch (e) { t.error = String(e?.message || e).replaceAll(key, '***').slice(0, 200); }
       }
-      const left = todo.filter(t => t.checkedAt == null).length;
-      if (left) notes.push(`${left} topic(s) never checked on YouTube were not topped up (search cap or error).`);
+      const leftDue = due.filter(t => t.checkedAt == null || t.checkedAt < t.flaggedAt + FALSE_ALARM_MS).length;
+      const leftFresh = fresh.filter(t => t.checkedAt == null).length;
+      if (leftDue || leftFresh) notes.push(`Not topped up (search cap or error): ${leftDue} due 48 h re-check(s), ${leftFresh} never-checked unflagged topic(s).`);
     }
   }
 
@@ -165,6 +184,8 @@ export async function buildReport({ dbPath = defaultDbPath(), hours = 72, now = 
     falseAlarmTopics.push({ label: t.label, score: t.maxScore, flaggedAt: t.flaggedAt, uploads: t.uploads });
   }
   const anyChecked = checked.length > 0;
+  if (topics.length && topics.length - checked.length > topics.length / 2) notes.push(`More than half of the detected topics (${topics.length - checked.length} of ${topics.length}) were never checked on YouTube: peaked and recall come from a sample of ${checked.length}.`);
+  const falseAlarmJudged = topics.filter(t => t.falseAlarm === true || t.falseAlarm === false).length;
   if (!anyChecked) notes.push('No upload data yet: the radar has not checked any of these topics on YouTube (no key, budget spent, or not yet run). Run with --youtube to top up.');
   if (pending) notes.push(`${pending} flagged topic(s) have not had 48 h yet; not judged as false alarms.`);
   if (unchecked) notes.push(`${unchecked} flagged topic(s) have no upload check covering 48 h after the flag; not judged as false alarms.`);
@@ -184,7 +205,7 @@ export async function buildReport({ dbPath = defaultDbPath(), hours = 72, now = 
     leadsMinutes: leads, nonPositiveLeadsMinutes: nonPositive,
     medianLeadMinutes: median(leads),
     saturated: saturatedTopics,
-    falseAlarms: anyChecked ? falseAlarmTopics.length : null, falseAlarmTopics, unchecked, pending,
+    falseAlarms: anyChecked ? falseAlarmTopics.length : null, falseAlarmTopics, falseAlarmJudged, unchecked, pending,
     drafts: draftRows.length, draftRuns: runs.size,
     gates, blocked,
     youtube: yt,
@@ -204,11 +225,11 @@ export function formatReport(r) {
   L.push(`Topics flagged (>= thr):    ${r.flagged}`);
   L.push(`Peaked (>= ${PEAK_UPLOADS} YouTube uploads): ${show(r.peaked)}  (over all detected topics)`);
   L.push(`  flagged before first upload: ${show(r.flaggedBefore)}`);
-  L.push(`  recall:                      ${r.recall == null ? 'unavailable' : `${Math.round(r.recall * 100)}%`}`);
+  L.push(`  recall:                      ${r.recall == null ? 'unavailable' : `${Math.round(r.recall * 100)}%`} (over ${r.checked} checked of ${r.topicsDetected} detected)`);
   L.push(`  median lead minutes:         ${show(r.medianLeadMinutes)}${r.leadsMinutes.length ? `  (leads: ${[...r.leadsMinutes].sort((a, b) => a - b).join(', ')})` : ''}`);
   if (r.nonPositiveLeadsMinutes.length) L.push(`  zero/negative leads:         ${r.nonPositiveLeadsMinutes.join(', ')}`);
   if (r.saturated.length) L.push(`  saturated (bounds only):     ${r.saturated.map(t => `"${t.label}" >= ${t.uploadsAtLeast} uploads, lead <= ${show(t.leadAtMostMinutes)} min`).join('; ')}`);
-  L.push(`False alarms:               ${show(r.falseAlarms)}${r.falseAlarmTopics.length ? ` (${r.falseAlarmTopics.map(t => `"${t.label}"`).join(', ')})` : ''}; pending ${r.pending}, unchecked ${r.unchecked}`);
+  L.push(`False alarms:               ${show(r.falseAlarms)} of ${r.falseAlarmJudged} flagged topic(s) checked 48 h after the flag${r.falseAlarmTopics.length ? ` (${r.falseAlarmTopics.map(t => `"${t.label}"`).join(', ')})` : ''}; pending ${r.pending}, unchecked ${r.unchecked}`);
   L.push(`Drafts made:                ${r.drafts} rows, ${r.draftRuns} runs`);
   L.push('Gate pass rates:');
   const ids = Object.keys(r.gates);
@@ -218,7 +239,7 @@ export function formatReport(r) {
   const cats = Object.keys(r.blocked);
   if (!cats.length) L.push('  (none)');
   for (const c of cats) L.push(`  ${c}: ${r.blocked[c]}`);
-  if (r.youtube.enabled) L.push(`YouTube top-up: ${r.youtube.searches} search(es), ${r.youtube.units} of ${r.youtube.maxUnits} units; radar budget left before: ${r.youtube.budgetRemainingBefore}`);
+  if (r.youtube.enabled) L.push(`YouTube top-up: ${r.youtube.searches} search(es) (${r.youtube.recheck} 48 h re-check(s), ${r.youtube.unflagged} unflagged), ${r.youtube.units} of ${r.youtube.maxUnits} units; radar budget left before: ${r.youtube.budgetRemainingBefore}`);
   for (const n of r.notes) L.push(`Note: ${n}`);
   return L.join('\n');
 }
