@@ -19,11 +19,13 @@ import CreationStudio from './panels/CreationStudio.jsx';
 import orbLogo from './assets/fraymus-orb-96.png';
 
 const ManifestationPlane = lazy(() => import('./nexus/ManifestationPlane.jsx'));
+const AgencyFrame = lazy(() => import('./nexus/AgencyFrame.jsx'));
 
 const VIEWS = [
   { id: 'fraymus', label: 'F.R.A.Y.M.U.S.', icon: '◎' },
   { id: 'create', label: 'Creation Studio', icon: '✦' },
   { id: 'command', label: 'Command Center', icon: '◈' },
+  { id: 'agency', label: 'Agency Frame', icon: '▭' },
   { id: 'constellation', label: 'Constellation', icon: '✧' },
   { id: 'canvas', label: 'Canvas', icon: '⬡' },
   { id: 'library', label: 'Library', icon: '▤' },
@@ -352,6 +354,13 @@ export default function App() {
         {view === 'command' && (
           <ErrorBoundary label="Command Center">
             <CommandCenter health={health} wsEvent={wsEvent} onOpenDrawer={openDrawer} onNavigate={setView} />
+          </ErrorBoundary>
+        )}
+        {view === 'agency' && (
+          <ErrorBoundary label="Agency Frame">
+            <Suspense fallback={<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: '#555', fontSize: 14 }}>Loading Agency Frame…</div>}>
+              <AgencyFrame wsEvent={wsEvent} onOpenDrawer={openDrawer} />
+            </Suspense>
           </ErrorBoundary>
         )}
         {view === 'constellation' && (
