@@ -1000,7 +1000,8 @@ async function makeCommercialJob(id, plan, opts) {
   const voiced = [...engines].join('+') || 'none';
   const lineage = { job: id, request: plan.request, plan, method: 'commercial: brief, rules (props only from the brief and brand kit), voice, fitted to the voiced length, music bed ducked under it, three shapes, captions, cut-down, measured', script: { title: script.title, shots, fixes: script.fixes, writtenBy: script.writtenBy, product: script.product || null }, voice: { engine: voiced, voices: [...voices], chosen: picked, synthSeconds }, fit: fitted.fit, result: r, madeAt: new Date().toISOString() };
   writeFileSync(join(dir, 'lineage.json'), JSON.stringify(lineage, null, 2), 'utf8');
-  writePackageManifest(outDir, commercialManifest(r, { title: script.title, job: id, fit: fitted.fit }));
+  // the review screen also shows the brand kit and product used, and the end-card overlap check per shape
+  writePackageManifest(outDir, { ...commercialManifest(r, { title: script.title, job: id, fit: fitted.fit }), brand: r.brand || null, product: r.product || null, endCard: r.endCard || null });
   if (!r.ok) throw new Error(`the commercial was made but failed its checks and was not added to the library (${r.problems.slice(0, 4).join('; ')}); it is kept for inspection in ${outDir}`);
   const files = {};
   for (const [shape, s] of Object.entries(r.shapes)) {

@@ -130,7 +130,8 @@ test('the product: kit props for what commercials sell, picked from the brief\'s
   ] }, { seconds: 15, brand: { name: 'Northlight', logo: 'logo.png' }, briefText: 'Northlight e-bikes for commuters' });
   assert.equal(c.ok, true, c.reason);
   assert.equal(c.product.prop, 'bike'); assert.equal(c.product.hero, 3, 'the first line naming the brand is the hero');
-  assert.ok(c.shots[2].props.includes('bike') && c.shots[3].props.includes('bike'));
+  // the hero shows the bike as a scene prop; the end card shows it in its own product box (endcard.js), not as a prop
+  assert.ok(c.shots[2].props.includes('bike') && c.shots[3].productProp === 'bike' && c.shots[3].endCard && !c.shots[3].props.length);
   const withPic = commercialScript({ shots: c.shots.map(s => ({ say: s.say, where: s.setting, show: s.props, who: s.cast.map(m => m.who) })) }, { seconds: 15, brand: { name: 'Northlight', logo: 'logo.png', product: 'bike.png' }, briefText: 'Northlight e-bikes' });
   assert.ok(withPic.shots[2].product && withPic.shots.at(-1).product, 'the product picture is on the hero and the end card');
   assert.ok(withPic.shots[2].cast.every(m => m.at !== 'center'), 'the cast stands beside the product');

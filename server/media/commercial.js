@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto';
 import { normalizeFlat, FLAT_PACE, propsFromLine } from './flat/plan.js';
 import { PRODUCT_PROPS, lineNamesProp } from './flat/props.js';
 import { renderFlatFilm, checkFilm, deliverSoundtrack, FPS } from './flat/render.js';
+import { endCardAssets, checkEndCardFrame } from './flat/endcard.js';
 import { RATE as VOICE_RATE, readWav, writeWav, trimSilence, conformSoundtrack, synthSfx } from './flat/audio.js';
 import { synthHit, writeWavStereo, SR } from './sound-pass.js';
 import { makeCutdown } from './cutdown.js';
@@ -82,7 +83,9 @@ export function finishCommercial(s, brand, { briefText = '', allowedProps = [] }
     if (end.label) { end.label = ''; s.fixes.push('end card: the label gives way to the logo'); }
   }
   if (s.ok && s.shots?.length) {
-    const n = s.shots.length, noun = productNoun(briefText, allowedProps);
+    // the product is what the brief or the brand kit names — not a prop a shot happened to ask for (R5: a car one line
+    // mentioned was taken for Vanta Records' product and parked under the logo on the end card)
+    const n = s.shots.length, noun = productNoun(briefText, brand?.props || []);
     const name = String(brand?.name || '').toLowerCase().trim();
     const names = sh => (name && String(sh.say).toLowerCase().includes(name)) || (noun && lineNamesProp(sh.say, noun));
     let hero = s.shots.findIndex((sh, i) => i < n - 1 && names(sh));
@@ -95,6 +98,13 @@ export function finishCommercial(s, brand, { briefText = '', allowedProps = [] }
       for (const i of where) { const sh = s.shots[i]; if (!sh.props.includes(noun)) { sh.props = [noun, ...sh.props].slice(0, 3); s.fixes.push(`shot ${i + 1}: the product (${noun}, from the brief) is shown`); } }
     }
     s.product = { picture: !!brand?.product, prop: brand?.product ? null : noun, hero: hero + 1, shots: where.map(i => i + 1) };
+    // the end card (flat/endcard.js lays it out per shape): no scene props — the product, when there is one, is drawn
+    // in its own box beside or below the logo, the kit prop the brief names standing in for a missing picture
+    const end = s.shots[n - 1], gone = (end.props || []).filter(p => p !== noun);
+    end.endCard = true;
+    if (!brand?.product && noun) end.productProp = noun;
+    end.props = [];
+    if (gone.length) s.fixes.push(`end card: scene props dropped (${gone.join(', ')}); only the logo${noun || brand?.product ? ' and the product' : ''} stand on it`);
   }
   // the logo and the product picture are drawn in the middle: the cast of those shots stands to their sides
   for (const sh of s.shots || []) if (sh.logo || sh.product) sh.cast = sh.cast.slice(0, 2).map((c, i) => ({ ...c, at: i ? 'right' : 'left' }));
@@ -262,6 +272,25 @@ export const END_CARD_HOLD = 1.5;
 /** The most the cut-down may hold the end card's last frame to make up its length exactly. */
 export const CUT_MAX_PAD = 2.5;
 
+/**
+ * The end-card check for one shape: the end card's settled frame (1.4 s in, past every pop-in, or just before its
+ * end) with the caption on screen at that moment, checked by layout and by pixels (flat/endcard.js
+ * checkEndCardFrame). `frameOut`: also write that frame as a PNG. null when the spot has no end card.
+ */
+export async function endCardCheck({ shots, format, timeline, brand = null, cache = {}, frameOut = null }) {
+  const k = shots.findIndex(s => s.endCard);
+  if (k < 0 || !timeline?.spans?.[k]) return null;
+  const span = timeline.spans[k], dur = span.to - span.from, t = Math.max(0.7, Math.min(1.4, dur - 0.1)), at = span.from + t;
+  const cap = (timeline.captions || []).find(c => at >= c.at - 0.02 && at <= c.until + 0.18);
+  const caption = cap ? { words: cap.words, hot: cap.times.reduce((h, x, i) => (at >= x ? i : h), -1) } : null;
+  const assets = await endCardAssets(shots[k], brand, cache);
+  const r = await checkEndCardFrame({ shot: shots[k], format, assets, caption, tagline: brand?.tagline || '', t, dur, png: !!frameOut });
+  if (frameOut && r.png) writeFileSync(frameOut, r.png);
+  const L = r.layout;
+  return { ok: r.ok, problems: r.problems, arrangement: L.arrangement, at: +t.toFixed(2), boxes: { logo: L.logo, product: L.product, tagline: L.tagline, caption: L.caption, safe: L.safe },
+    pixels: Object.fromEntries(Object.entries(r.pixels).map(([n, b]) => [n, b])), sharedPixels: r.shared, droppedProps: r.droppedProps, droppedCast: r.droppedCast, frame: frameOut ? basename(frameOut) : null };
+}
+
 /** Cut one rendered shape on the cut-down's points (by frames) and lay the cut-down's own soundtrack under it. */
 async function cutShape({ film, cutAudio, plan, target, out, fps }) {
   const N = Math.round(target * fps), bodyF = Math.round(plan.join * fps), tailFrom = Math.round(plan.tail.from * fps);
@@ -278,7 +307,7 @@ async function cutShape({ film, cutAudio, plan, target, out, fps }) {
  * shot at 24 kHz mono (the voice). `music`: an on-disk song to cut under it, or null for the synthesised bed.
  * @returns {{ ok, problems, files, shapes: {[shape]: {...}}, cutdown: {...}, captions, music, seconds }}
  */
-export async function makeCommercial({ title = 'commercial', shots, lineWavs, seconds = 30, shapes = SHAPES, outDir, base = null, music = null, song = null, bpm = null, seed = 5, brand = null, cutSeconds = 15, fps = FPS, loudness = 'web', onProgress = null, isCancelled = () => false }) {
+export async function makeCommercial({ title = 'commercial', shots, lineWavs, seconds = 30, shapes = SHAPES, outDir, base = null, music = null, song = null, bpm = null, seed = 5, brand = null, cutSeconds = 15, fps = FPS, loudness = 'web', onProgress = null, isCancelled = () => false, endCardFrames = null }) {
   if (!shots?.length || shots.length !== lineWavs?.length) throw new Error(`${lineWavs?.length || 0} recorded lines for ${shots?.length || 0} shots`);
   const name = base || (String(title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'commercial');
   mkdirSync(outDir, { recursive: true });
@@ -302,19 +331,26 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
     const under = [{ file: bed.file, gainDb: bedGain, duck: bed.duck }, { file: hitFile, gainDb: -6, duck: false }];
 
     // three shapes, one soundtrack: the first render delivers it, the others reuse it
-    const out = { shapes: {}, cutdown: {} };
+    const out = { shapes: {}, cutdown: {} }, endCardCache = {};
     let delivered = null, timeline = null;
     for (const [i, shape] of shapes.entries()) {
       if (isCancelled()) throw new Error('cancelled');
       const tag = shape.replace(':', 'x'), file = join(outDir, `${name}-${tag}.mp4`), dir = join(work, tag); mkdirSync(dir, { recursive: true });
       const r0 = Date.now();
-      const render = await renderFlatFilm({ shots, lineWavs, format: shape, outPath: file, workDir: dir, fps, targetSeconds: seconds, endHold: END_CARD_HOLD, loudness: target, under: delivered ? [] : under, audio: delivered, brand,
+      const render = await renderFlatFilm({ shots, lineWavs, format: shape, outPath: file, workDir: dir, fps, targetSeconds: seconds, endHold: END_CARD_HOLD, loudness: target, under: delivered ? [] : under, audio: delivered, brand, endCardCache,
         onProgress: p => step(`drawing ${shape}`, 0.05 + 0.6 * (i + p) / shapes.length), isCancelled });
       if (!delivered) { delivered = render.delivered; timeline = render.timeline; out.product = render.product; }
       const verdict = await checkFilm({ shots, format: shape, render });
       const bad = verdict.checks.filter(c => c.hard && !c.ok).map(c => `${shape}: ${c.name}: ${c.detail}`);
       problems.push(...bad);
       out.shapes[shape] = { file: basename(file), seconds: render.seconds, frames: render.frames, renderSeconds: +((Date.now() - r0) / 1000).toFixed(1), measured: render.loudness.measured, passed: verdict.passed, checks: verdict.checks };
+      // the end card: its layout boxes and its settled frame, drawn element by element, must not overlap (a hard check)
+      const ec = await endCardCheck({ shots, format: shape, timeline: render.timeline, brand, cache: endCardCache, frameOut: endCardFrames ? join(endCardFrames, `${name}-${tag}-endcard.png`) : null });
+      if (ec) {
+        out.shapes[shape].endCard = ec;
+        out.shapes[shape].checks.push({ name: 'end card: logo, product and text do not overlap', ok: ec.ok, detail: ec.ok ? `${ec.arrangement}: boxes and pixels clear` : ec.problems.join('; '), hard: true });
+        if (!ec.ok) { out.shapes[shape].passed = false; problems.push(`${shape}: end card: ${ec.problems.join('; ')}`); }
+      }
     }
 
     // captions: the narration, word groups as they are spoken
@@ -366,7 +402,9 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
       out.cutdown = { ...(out.cutdown || {}), seconds: cutSeconds, error: e.message };
     }
     if (out.cutdown && cutSeconds && cutSeconds < seconds) Object.assign(out.cutdown, { ok: cutProblems.length === 0, problems: cutProblems });
-    return { ok: problems.length === 0, problems, cutdownOk: cutProblems.length === 0, cutdownProblems: cutProblems, title, name, seconds, shapes: out.shapes, cutdown: out.cutdown, captions: out.captions, product: out.product || null,
+    const ecs = Object.entries(out.shapes).filter(([, s]) => s.endCard);
+    const endCardReport = ecs.length ? { ok: ecs.every(([, s]) => s.endCard.ok), shapes: Object.fromEntries(ecs.map(([k, s]) => [k, { ok: s.endCard.ok, arrangement: s.endCard.arrangement, problems: s.endCard.problems }])) } : null;
+    return { ok: problems.length === 0, problems, cutdownOk: cutProblems.length === 0, cutdownProblems: cutProblems, title, name, seconds, shapes: out.shapes, cutdown: out.cutdown, captions: out.captions, product: out.product || null, endCard: endCardReport,
       music: { kind: bed.kind, source: bed.source, bpm: bed.bpm, tempoFrom: bed.tempoFrom, bar: +bed.bar.toFixed(4), bedGainDb: bedGain, ducked: bed.duck === 'hard' ? 'hard (20:1)' : true, underVoiceLU: BED_UNDER_VOICE_LU + bed.extraUnderLU, vocals: !!bed.vocals, treatment: bed.treatment },
       soundtrack: { measured: delivered.measured, limiter: delivered.limiter, method: delivered.method, channels: 2, endCardHitAt: +endCard.toFixed(3) },
       brand: brand ? { name: brand.name || null, logo: brand.logo ? basename(brand.logo) : null, product: brand.product ? basename(brand.product) : null } : null, wallSeconds: +((Date.now() - t0) / 1000).toFixed(1) };

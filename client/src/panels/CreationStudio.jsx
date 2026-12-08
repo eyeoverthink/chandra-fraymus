@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import CreationPanel from './CreationPanel.jsx';
+import PackageReview from './PackageReview.jsx';
+import { reviewableJobs } from './packageReview.js';
 
 /**
  * Creation Studio: every maker Chandra has, in one panel. Choices (looks, recipes, camera moves, chains, series) are
@@ -119,6 +121,9 @@ export default function CreationStudio() {
   const [jobs, setJobs] = useState([]);   // [{ maker, id, request, status, stage, progress, record, error }]
   const [err, setErr] = useState(null);
   const [legacy, setLegacy] = useState(false);
+  const [reviewId, setReviewId] = useState(null);   // the package open in the review screen
+  const [recent, setRecent] = useState([]);         // recent commercials and song releases, from the server
+  const [typedId, setTypedId] = useState('');
   const maker = MAKERS.find(m => m.id === makerId);
   const timer = useRef(null);
 
@@ -132,6 +137,7 @@ export default function CreationStudio() {
       if (stop) return;
       if (!make || !looks) { tries++; setLoadNote(tries < 15 ? 'Waiting for Chandra to answer…' : 'Chandra is not answering: the lists below are empty until it does.'); if (tries < 15) t = setTimeout(load, 4000); return; }
       setLoadNote(null);
+      setRecent(reviewableJobs(make?.jobs));
       setChoices({
       makeStyles: make?.wired?.styles || [],
       looks: (looks?.looks || []).map(l => ({ value: l.id, label: l.label })),
@@ -250,6 +256,22 @@ export default function CreationStudio() {
         <button data-launch onClick={launch} style={{ marginTop: 12, width: '100%', border: 'none', borderRadius: 8, padding: '10px 0', fontWeight: 600, fontSize: 14, color: '#fff', cursor: 'pointer', background: 'linear-gradient(135deg, #7c3aed, #a78bfa)' }}>▶ Make it</button>
       </div>
 
+      <h3 style={{ fontSize: 14, color: '#bbb', margin: '18px 0 8px' }}>Review &amp; approve a package</h3>
+      <p style={{ fontSize: 12, color: '#777', margin: '0 0 8px' }}>Commercials and song releases make a package: every shape, its numbers and captions. Approve signs it; the zip holds every file.</p>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+        {recent.map(r => (
+          <button key={r.id} type="button" data-review={r.id} onClick={() => setReviewId(r.id)} aria-pressed={reviewId === r.id} style={{ ...box, width: 'auto', cursor: 'pointer', fontSize: 12.5, borderColor: reviewId === r.id ? '#7c3aed' : '#333' }}>
+            {r.label} <span style={{ color: '#777' }}>({r.status})</span></button>
+        ))}
+        {!recent.length && <span style={{ fontSize: 12, color: '#555' }}>No recent commercial or release jobs.</span>}
+      </div>
+      <form onSubmit={e => { e.preventDefault(); const id = typedId.trim(); if (id) setReviewId(id); }} style={{ display: 'flex', gap: 6, maxWidth: 420 }}>
+        <label htmlFor="review-job-id" style={{ position: 'absolute', left: -9999 }}>Job id</label>
+        <input id="review-job-id" value={typedId} onChange={e => setTypedId(e.target.value)} placeholder="or a job id: make-…" style={box} />
+        <button type="submit" style={{ ...box, width: 'auto', cursor: 'pointer' }}>Open</button>
+      </form>
+      {reviewId && <PackageReview key={reviewId} jobId={reviewId} onClose={() => setReviewId(null)} />}
+
       <h3 style={{ fontSize: 14, color: '#bbb', margin: '18px 0 8px' }}>Jobs started here ({jobs.length})</h3>
       {!jobs.length && <div style={{ color: '#555', fontSize: 13 }}>Nothing started yet. Finished work is also in the Library view.</div>}
       {jobs.map(j => {
@@ -272,6 +294,9 @@ export default function CreationStudio() {
                 {out.sites.map(s => <a key={s} href={SERVER + s} target="_blank" rel="noopener noreferrer" style={{ color: '#93c5fd', fontSize: 13 }}>Open {s}</a>)}
                 {!out.files.length && !out.sites.length && <span style={{ fontSize: 12, color: '#888' }}>Finished; see the Library for what it made.</span>}
               </div>
+            )}
+            {/^make-/.test(String(j.id || '')) && ['completed', 'done', 'error', 'failed'].includes(j.status) && (
+              <button type="button" data-review={j.id} onClick={() => setReviewId(j.id)} style={{ ...box, width: 'auto', cursor: 'pointer', marginTop: 8, fontSize: 12.5 }}>Review &amp; approve the package</button>
             )}
           </div>
         );
