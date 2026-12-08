@@ -230,8 +230,10 @@ export default function FleetPanel({ wsEvent }) {
               <div style={{ background: '#f59e0b15', borderRadius: 8, padding: 12, marginBottom: 12, border: '1px solid #f59e0b30' }}>
                 <div style={{ fontSize: 12, fontWeight: 600, color: '#f59e0b', marginBottom: 6 }}>Pending Approvals</div>
                 {threadDetail.approvals.map(a => {
-                  let args = a.args;
-                  try { args = JSON.stringify(typeof a.args === 'string' ? JSON.parse(a.args) : a.args, null, 2); } catch { /* show raw text */ }
+                  // display_args: the real recipient and message (the model only saw placeholders); args: as stored
+                  const shown = a.display_args ?? a.args;
+                  let args = shown;
+                  try { args = JSON.stringify(typeof shown === 'string' ? JSON.parse(shown) : shown, null, 2); } catch { /* show raw text */ }
                   const asking = confirmApproval?.id === a.id;
                   return (
                     <div key={a.id} style={{ fontSize: 11, color: '#aaa', marginBottom: 8 }}>
