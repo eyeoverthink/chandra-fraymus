@@ -11,10 +11,11 @@
  * The tool `sms.send` is risk 'approval' (every text waits for a staff member's yes; on a private run the approval card
  * shows the real number and words, and only that execution is unsealed — fleet/runtime.js), and the sender refuses a
  * call without that yes. Each sent / queued / failed message gets a signed SVA-ER/1 receipt holding hashes of the number
- * and the text, never the text. The outbox keeps the number and text only until the message is sent.
+ * and the text, never the text. The outbox keeps the number and text only until the message is sent, and sealed
+ * (AES-256-GCM under a key-store data key, r8 M-4) while it does; the masked number (last 4 digits) is kept for display.
  */
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash, randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { mintSvaEr1, canonical } from '@eyeoverthink/sva-gate/receipt';
 import { signingKey, verifyReceipt } from '../fleet/receipts.js';
@@ -35,6 +36,50 @@ export function normalizePhone(raw) {
   return null;
 }
 const mask = e164 => (e164 ? `${e164.slice(0, 2)}•••${e164.slice(-4)}` : null);
+
+// Gauntlet r8 M-4 (2026-12-08): a queued text's number and words sat in sms_outbox in plain text for up to 24 hours.
+// They are now sealed at rest with AES-256-GCM under a per-install data key; the data key itself lives in
+// data/keys/sms-outbox-key.json wrapped by the key store (sealSecret: DPAPI on Windows, refused if DPAPI fails unless
+// CHANDRA_ALLOW_PLAIN_KEYS=1). The row id and column name are the AAD, so a sealed value cannot be moved to another row.
+// Only the sender unseals, at send time. The table keeps hashes and the masked number (last 4 digits) for display.
+const SEALED = 'enc1:';
+const OUTBOX_KEY_FILE = 'sms-outbox-key.json';
+let outboxKeyCache = null;
+/** The outbox data key (32 bytes): unsealed once per process from the key store, made on first use. Throws if unavailable. */
+export async function loadOutboxKey({ keysDir = null } = {}) {
+  if (outboxKeyCache && !keysDir) return outboxKeyCache;
+  const ks = await import('../key-store.js');
+  const dir = keysDir || ks.KEYS_DIR;
+  const file = join(dir, OUTBOX_KEY_FILE);
+  let key;
+  if (existsSync(file)) key = Buffer.from(ks.unsealSecret(JSON.parse(readFileSync(file, 'utf8')).key));   // { v, purpose, key: sealSecret(...) }
+  else {
+    key = randomBytes(32);
+    const sealed = JSON.stringify({ v: 1, purpose: 'sms outbox at rest', key: ks.sealSecret(key) });
+    if (keysDir) { mkdirSync(keysDir, { recursive: true }); writeFileSync(file, sealed, { mode: 0o600, flag: 'wx' }); }
+    else ks.writeSecretFile(OUTBOX_KEY_FILE, sealed);
+  }
+  if (key.length !== 32) throw new Error('the SMS outbox key is not 32 bytes');
+  if (!keysDir) outboxKeyCache = key;
+  return key;
+}
+export function sealField(key, id, field, value) {
+  if (value == null) return null;
+  const iv = randomBytes(12), c = createCipheriv('aes-256-gcm', key, iv);
+  c.setAAD(Buffer.from(`sms_outbox:${id}:${field}`));
+  const ct = Buffer.concat([c.update(String(value), 'utf8'), c.final()]);
+  return SEALED + Buffer.concat([iv, c.getAuthTag(), ct]).toString('base64');
+}
+export function openField(key, id, field, stored) {
+  if (stored == null) return null;
+  const s = String(stored);
+  if (!s.startsWith(SEALED)) throw new Error('outbox field is not sealed');
+  const b = Buffer.from(s.slice(SEALED.length), 'base64');
+  const d = createDecipheriv('aes-256-gcm', key, b.subarray(0, 12));
+  d.setAAD(Buffer.from(`sms_outbox:${id}:${field}`));
+  d.setAuthTag(b.subarray(12, 28));
+  return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8');
+}
 
 /** Twilio credentials from the environment; null when they are not all set. */
 export function smsCredentials({ env = process.env } = {}) {
@@ -74,10 +119,36 @@ export function twilioProvider({ accountSid, authToken, from, baseUrl = null, fe
   };
 }
 
-export function createSmsSender({ db, provider = undefined, credentials = undefined, clock = () => Date.now(), sign = true, fetchImpl = null } = {}) {
+export function createSmsSender({ db, provider = undefined, credentials = undefined, clock = () => Date.now(), sign = true, fetchImpl = null, outboxKey = undefined, keysDir = null } = {}) {
   db.exec(`CREATE TABLE IF NOT EXISTS sms_outbox (id TEXT PRIMARY KEY, to_number TEXT, to_masked TEXT, to_sha TEXT NOT NULL, body TEXT, body_sha TEXT NOT NULL,
     status TEXT NOT NULL, provider TEXT, provider_ref TEXT, error TEXT, run_id TEXT, approved_by TEXT, created_at INTEGER NOT NULL, sent_at INTEGER, receipt TEXT, deliverable TEXT)`);
   db.exec('CREATE INDEX IF NOT EXISTS idx_sms_outbox_status ON sms_outbox(status, created_at)');
+
+  // r8 M-4: the data key (given for tests, else the key store). null when it cannot be had: then nothing is queued.
+  let keyPromise = null, migrated = false;
+  async function key() {
+    if (outboxKey !== undefined) return outboxKey;
+    keyPromise ??= loadOutboxKey({ keysDir }).catch(e => { console.error('[sms] outbox key:', e.message); keyPromise = null; return null; });
+    const k = await keyPromise;
+    // rows queued before r8 held the number and words in plain text: seal them once the key is available
+    if (k && !migrated) {
+      migrated = true;
+      const legacy = db.prepare(`SELECT id, to_number, body FROM sms_outbox WHERE (to_number IS NOT NULL AND to_number NOT LIKE '${SEALED}%') OR (body IS NOT NULL AND body NOT LIKE '${SEALED}%')`).all();
+      const up = db.prepare('UPDATE sms_outbox SET to_number = ?, body = ? WHERE id = ?');
+      for (const r of legacy) {
+        const to = r.to_number == null || String(r.to_number).startsWith(SEALED) ? r.to_number : sealField(k, r.id, 'to_number', r.to_number);
+        const body = r.body == null || String(r.body).startsWith(SEALED) ? r.body : sealField(k, r.id, 'body', r.body);
+        up.run(to, body, r.id);
+      }
+    }
+    return k;
+  }
+  /** A stored row with its number and words unsealed (in memory only, for the provider). */
+  async function opened(r) {
+    const k = await key();
+    if (!k) throw new Error('the SMS outbox key is unavailable, so the queued text cannot be read');
+    return { ...r, to_number: openField(k, r.id, 'to_number', r.to_number), body: openField(k, r.id, 'body', r.body) };
+  }
 
   // the provider: given, else built from credentials (given, or env / key store at send time)
   async function currentProvider() {
@@ -134,9 +205,11 @@ export function createSmsSender({ db, provider = undefined, credentials = undefi
     if (/⟦[A-Z_]+_\d+⟧/.test(text) || /⟦/.test(String(to))) return { sent: false, error: 'the message still holds a sealed placeholder; nothing was sent' };
     const id = 'sms-' + randomUUID().slice(0, 12);
     const row = { id, to_number: e164, to_masked: mask(e164), to_sha: sha(e164), body: text, body_sha: sha(text), status: 'queued', provider: null, provider_ref: null, run_id: runId, approved_by: 'human' };
+    const [k, p] = await Promise.all([key(), currentProvider()]);
+    // r8 M-4: stored sealed; with no key the words are never stored, so a text with no provider cannot be queued
+    if (!k && !p) return { sent: false, error: 'the SMS outbox key store is unavailable and no SMS provider is configured, so the text could not be queued safely; nothing was sent or stored' };
     db.prepare(`INSERT INTO sms_outbox (id, to_number, to_masked, to_sha, body, body_sha, status, run_id, approved_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 'human', ?)`)
-      .run(id, e164, row.to_masked, row.to_sha, text, row.body_sha, runId, clock());
-    const p = await currentProvider();
+      .run(id, k ? sealField(k, id, 'to_number', e164) : null, row.to_masked, row.to_sha, k ? sealField(k, id, 'body', text) : null, row.body_sha, runId, clock());
     if (!p) {
       const rc = mint(id, 'queued', row);
       db.prepare('UPDATE sms_outbox SET receipt = ?, deliverable = ? WHERE id = ?').run(rc.receipt, rc.deliverable, id);
@@ -152,9 +225,21 @@ export function createSmsSender({ db, provider = undefined, credentials = undefi
     const expired = expire();
     const p = await currentProvider();
     if (!p) return { sent: 0, expired, queued: db.prepare("SELECT COUNT(*) AS n FROM sms_outbox WHERE status = 'queued'").get().n, reason: 'no SMS provider credentials' };
+    await key();   // seals any pre-r8 plain-text rows before they are read
+
     const rows = db.prepare("SELECT * FROM sms_outbox WHERE status = 'queued' AND created_at >= ? ORDER BY created_at LIMIT ?").all(clock() - QUEUE_TTL_MS, limit);
     let sent = 0;
-    for (const r of rows) if ((await deliver({ ...r, to_masked: r.to_masked }, p)).sent) sent++;
+    for (const r of rows) {
+      let open;
+      try { open = await opened(r); } catch (e) {
+        // a sealed text that cannot be unsealed is never sent; its sealed fields are cleared and the failure recorded
+        const msg = `the queued text could not be unsealed: ${String(e.message || e).slice(0, 200)}`;
+        const rc = mint(r.id, 'failed', { ...r, provider: p.name });
+        db.prepare("UPDATE sms_outbox SET status = 'failed', provider = ?, error = ?, to_number = NULL, body = NULL, receipt = ?, deliverable = ? WHERE id = ?").run(p.name, msg, rc.receipt, rc.deliverable, r.id);
+        continue;
+      }
+      if ((await deliver(open, p)).sent) sent++;
+    }
     return { sent, failed: rows.length - sent, expired };
   }
   const list = ({ limit = 50 } = {}) => (expire(), 0) || db.prepare('SELECT * FROM sms_outbox ORDER BY created_at DESC, rowid DESC LIMIT ?').all(Math.min(500, Math.max(1, limit))).map(view);

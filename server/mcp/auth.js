@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { IS_LOOPBACK_BIND, LOCAL_ORIGINS, PRODUCTION } from '../config.js';
 import { db } from '../db.js';
 import { isLoopbackRemote } from '../local-http.js';
-import { receiptForAdminWrite, receiptForAdminDenied } from '../fleet/receipts.js';
+import { receiptForAdminWrite, receiptForAdminDenied, receiptForAdminDeniedSummary } from '../fleet/receipts.js';
 import { OPERATOR_HEADER, INTERNAL_HEADER, operatorSecretMatches, internalSecretMatches, uiCookieMatches, uiHeaderMatches, pathKeyMatches, sandboxedRunsActive, uiPairingRequired } from '../local-operator.js';
 
 export const SCOPES = ['read', 'run', 'admin'];
@@ -31,7 +31,7 @@ export function createToken(userId, name, scopes, ttlSec, kind = 'pat', clientId
 
 /**
  * Lifetime of a new personal access token, in seconds (red-team r3, 2026-12-07). Before, a PAT never expired unless
- * ttlDays was given, and ttlDays:"abc" became NaN — which also meant never. Now: no value → 90 days; a whole or
+ * ttlDays was given, and ttlDays:"abc" became NaN â€” which also meant never. Now: no value â†’ 90 days; a whole or
  * decimal number of days from 1/24 (an hour) to 365; anything else is refused.
  */
 export const DEFAULT_PAT_TTL_DAYS = 90;
@@ -85,7 +85,7 @@ export function loopbackTrusted(req) {
  * Red-team R2 (2026-12-07): loopback trust is for the operator, not for every page the operator's browser renders.
  * An unauthenticated loopback admin write is refused when it visibly came from a browser context that is not
  * Chandra's own page: an opaque origin (`Origin: null`, e.g. a sandboxed /sites page) or any Sec-Fetch-Site other
- * than same-origin (cross-site, same-site — another local port — or none). Non-browser clients (CLI, scripts) send
+ * than same-origin (cross-site, same-site â€” another local port â€” or none). Non-browser clients (CLI, scripts) send
  * neither header and keep working; the home screen fetches relative /api URLs, so it sends same-origin (also through
  * the Vite dev proxy, which forwards the browser's headers). Returns the reason, or null when the write may pass.
  */
@@ -178,37 +178,113 @@ function deniedAuth(req) {
   const via = pageVia(req);
   return { principal: 'anonymous', authMethod: via === 'loopback' ? 'none' : via, tokenId: null };
 }
-// r7 M-3: refused admin writes are audited, but coalesced so a flood of 403s cannot flood the chain: one receipt per
-// principal+auth method+method+route per minute (later repeats are counted into that key's next receipt), and at most
-// DENIED_MAX_PER_MINUTE receipts a minute in all (the overflow is counted into the next receipt written).
-const DENIED_WINDOW_MS = 60_000, DENIED_MAX_PER_MINUTE = 30, DENIED_KEYS_MAX = 1000;
-let deniedKeys = new Map(), deniedMinute = { start: -Infinity, written: 0 }, deniedOverflow = 0;
-/** Test hook: forget the coalescing state. */
-export function resetDeniedAuditWindow() { deniedKeys = new Map(); deniedMinute = { start: -Infinity, written: 0 }; deniedOverflow = 0; }
+// r7 M-3: refused admin writes are audited, but coalesced so a flood of 403s cannot flood the chain.
+// r8 M-1 (2026-12-08): the r7 version had one GLOBAL cap of 30 receipts a minute, so 30 decoy routes left the real
+// attempts with no record; repeats were written only if the same key fired again; and every counter lived in memory.
+// Now, per caller (principal + auth method + source IP) and route:
+//   - the first refusal of a caller+route in a minute gets its own receipt, while that caller has had fewer than
+//     DENIED_CALLER_MAX such receipts this minute (and all callers fewer than DENIED_GLOBAL_MAX);
+//   - everything else is COUNTED in the denied_audit_pending table (count, unwritten count, up to 20 body hashes),
+//     which survives a restart;
+//   - an unref'd timer (every DENIED_FLUSH_MS), the next refusal of the same key after its minute, and shutdown flush
+//     the counted refusals as one summary receipt per caller naming every route and its count. Nothing is dropped.
+const DENIED_WINDOW_MS = 60_000, DENIED_CALLER_MAX = 30, DENIED_GLOBAL_MAX = 300, DENIED_PENDING_MAX = 5000, DENIED_FLUSH_MS = 10_000;
+const DENIED_FULL_KEY = '*table-full*';
+try {
+  db.exec(`CREATE TABLE IF NOT EXISTS denied_audit_pending (
+    key TEXT PRIMARY KEY, caller TEXT NOT NULL, principal TEXT, auth_method TEXT, token_id TEXT, ip TEXT, method TEXT, route TEXT,
+    window_start INTEGER NOT NULL, count INTEGER NOT NULL, unrecorded INTEGER NOT NULL, written INTEGER NOT NULL,
+    hashes TEXT NOT NULL DEFAULT '[]', status INTEGER, reason TEXT, updated_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_denied_pending_caller ON denied_audit_pending(caller, written, window_start);
+    CREATE INDEX IF NOT EXISTS idx_denied_pending_window ON denied_audit_pending(window_start);`);
+} catch (e) { console.error(`[auth] denied audit table: ${e.message}`); }
+const bodyHash = body => createHash('sha256').update(JSON.stringify(body ?? null) ?? 'null').digest('hex');
+const callerIp = req => String(req?.ip || req?.socket?.remoteAddress || 'unknown').slice(0, 64);
+/** Test hook: forget the coalescing state (the pending counters too). */
+export function resetDeniedAuditWindow() { try { db.prepare('DELETE FROM denied_audit_pending').run(); } catch (e) { console.error(`[auth] denied reset: ${e.message}`); } }
 /**
  * Append an 'admin_audit_denied' chained receipt for a refused admin write (status 401/403): principal, auth method,
  * route, reason and a SHA-256 of the body. Returns { id } when a receipt was written, { coalesced: true } when it was
- * counted into a later one, null for safe methods. Never throws.
+ * counted (and will be flushed in a summary receipt), null for safe methods. Never throws.
  */
 export function auditAdminDenied(req, status, reason, { now = Date.now() } = {}) {
   try {
     if (SAFE_METHODS.has(String(req?.method || '').toUpperCase())) return null;
-    const who = deniedAuth(req), method = String(req?.method || '').toUpperCase();
+    const who = deniedAuth(req), method = String(req?.method || '').toUpperCase(), ip = callerIp(req);
     const route = String((req?.baseUrl || '') + (req?.path || req?.url || '')).split('?')[0].slice(0, 300);
-    const key = `${who.principal}|${who.authMethod}|${method} ${route}`;
-    if (now - deniedMinute.start >= DENIED_WINDOW_MS) deniedMinute = { start: now, written: 0 };
-    const seen = deniedKeys.get(key);
-    if (seen && now - seen.start < DENIED_WINDOW_MS) { seen.repeats++; return { coalesced: true }; }
-    if (deniedMinute.written >= DENIED_MAX_PER_MINUTE) { deniedOverflow++; if (seen) seen.repeats++; return { coalesced: true, overflow: true }; }
-    if (deniedKeys.size >= DENIED_KEYS_MAX) for (const [k, v] of deniedKeys) if (now - v.start >= DENIED_WINDOW_MS && !v.repeats) deniedKeys.delete(k);
-    if (deniedKeys.size >= DENIED_KEYS_MAX) deniedKeys.clear();
-    const coalesced = seen?.repeats || 0, overflow = deniedOverflow;
-    deniedKeys.set(key, { start: now, repeats: 0 });
-    deniedMinute.written++; deniedOverflow = 0;
-    const id = receiptForAdminDenied({ ...who, method, route, body: req?.body ?? null, status, reason: String(reason || '').slice(0, 300), coalesced, overflow });
+    const caller = `${who.principal}|${who.authMethod}|${ip}`;
+    let key = `${caller}|${method} ${route}`;
+    const why = String(reason || '').slice(0, 300), hash = bodyHash(req?.body);
+    let row = db.prepare('SELECT * FROM denied_audit_pending WHERE key = ?').get(key);
+    if (row && now - row.window_start < DENIED_WINDOW_MS) { countInto(row, hash, status, why, now); return { coalesced: true }; }
+    const fresh = now - DENIED_WINDOW_MS;
+    const callerWritten = db.prepare('SELECT COUNT(*) n FROM denied_audit_pending WHERE caller = ? AND written = 1 AND window_start > ?').get(caller, fresh).n;
+    const allWritten = db.prepare('SELECT COUNT(*) n FROM denied_audit_pending WHERE written = 1 AND window_start > ?').get(fresh).n;
+    const immediate = callerWritten < DENIED_CALLER_MAX && allWritten < DENIED_GLOBAL_MAX;
+    if (row && !immediate) { flushRows([row], now); row = null; }   // its minute is over: summarise it before a new one starts
+    const carry = row?.unrecorded || 0;
+    if (row) db.prepare('DELETE FROM denied_audit_pending WHERE key = ?').run(key);
+    if (!immediate && db.prepare('SELECT COUNT(*) n FROM denied_audit_pending').get().n >= DENIED_PENDING_MAX) {
+      key = DENIED_FULL_KEY;   // the table is full: count into one catch-all row rather than drop
+      const full = db.prepare('SELECT * FROM denied_audit_pending WHERE key = ?').get(key);
+      if (full) { countInto(full, hash, status, why, now); return { coalesced: true, overflow: true }; }
+    }
+    const full = key === DENIED_FULL_KEY;
+    db.prepare(`INSERT INTO denied_audit_pending (key, caller, principal, auth_method, token_id, ip, method, route, window_start, count, unrecorded, written, hashes, status, reason, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`).run(key, full ? DENIED_FULL_KEY : caller, full ? 'many' : who.principal, full ? 'many' : who.authMethod, full ? null : who.tokenId,
+      full ? 'many' : ip, full ? '*' : method, full ? '(pending table full: many routes)' : route, now, immediate ? 0 : 1, immediate ? 1 : 0, JSON.stringify([hash]), Number(status) || 0, why, now);
+    if (!immediate) return { coalesced: true, overflow: true };
+    const id = receiptForAdminDenied({ ...who, method, route, body: req?.body ?? null, status, reason: why, coalesced: carry, overflow: 0 });
+    if (!id) db.prepare('UPDATE denied_audit_pending SET unrecorded = unrecorded + 1, written = 0 WHERE key = ?').run(key);   // keep it counted
     return id ? { id } : null;
   } catch (e) { console.error(`[auth] denied audit: ${e.message}`); return null; }
 }
+function countInto(row, hash, status, reason, now) {
+  let hashes = []; try { hashes = JSON.parse(row.hashes); } catch { hashes = []; }
+  if (!hashes.includes(hash) && hashes.length < 20) hashes.push(hash);
+  db.prepare('UPDATE denied_audit_pending SET count = count + 1, unrecorded = unrecorded + 1, hashes = ?, status = ?, reason = ?, updated_at = ? WHERE key = ?')
+    .run(JSON.stringify(hashes), Number(status) || 0, reason, now, row.key);
+}
+/** Write one summary receipt per caller for these rows (those with unwritten refusals), then remove them. */
+function flushRows(rows, now) {
+  let written = 0;
+  const byCaller = new Map();
+  for (const r of rows) {
+    if (!r.unrecorded) { db.prepare('DELETE FROM denied_audit_pending WHERE key = ? AND window_start = ?').run(r.key, r.window_start); continue; }
+    if (!byCaller.has(r.caller)) byCaller.set(r.caller, []);
+    byCaller.get(r.caller).push(r);
+  }
+  for (const list of byCaller.values()) {
+    list.sort((a, b) => b.unrecorded - a.unrecorded || b.count - a.count);
+    const first = list[0], shown = list.slice(0, 50);
+    const id = receiptForAdminDeniedSummary({
+      principal: first.principal, authMethod: first.auth_method, tokenId: first.token_id, ip: first.ip,
+      windowStart: Math.min(...list.map(r => r.window_start)), windowEnd: now,
+      routes: shown.map(r => { let h = []; try { h = JSON.parse(r.hashes); } catch { h = []; } return { method: r.method, route: r.route, count: r.count, unrecorded: r.unrecorded, bodySha256s: h, status: r.status, reason: r.reason }; }),
+      otherRoutes: list.length - shown.length,
+    });
+    if (!id) continue;   // keep the rows; the next flush tries again
+    written++;
+    const del = db.prepare('DELETE FROM denied_audit_pending WHERE key = ? AND window_start = ?');
+    for (const r of list) del.run(r.key, r.window_start);
+  }
+  return written;
+}
+/**
+ * Flush counted refusals as summary receipts: rows whose minute is over, or every row with unwritten refusals when
+ * `all` (shutdown). Returns how many summary receipts were written. Never throws.
+ */
+export function flushDeniedAudit({ now = Date.now(), all = false } = {}) {
+  try {
+    const rows = all ? db.prepare('SELECT * FROM denied_audit_pending WHERE unrecorded > 0 OR window_start <= ?').all(now - DENIED_WINDOW_MS)
+      : db.prepare('SELECT * FROM denied_audit_pending WHERE window_start <= ?').all(now - DENIED_WINDOW_MS);
+    return rows.length ? flushRows(rows, now) : 0;
+  } catch (e) { if (!/not open/i.test(e.message)) console.error(`[auth] denied audit flush: ${e.message}`); return 0; }
+}
+// counted refusals left by a previous run (crash or restart) are flushed at boot; then every DENIED_FLUSH_MS
+flushDeniedAudit();
+const deniedFlushTimer = setInterval(() => flushDeniedAudit(), DENIED_FLUSH_MS);
+deniedFlushTimer.unref?.();
 /** Refuse an admin write: audit it (r7 M-3), then answer. */
 function refuseAdmin(req, res, status, reason, body) {
   auditAdminDenied(req, status, reason);
@@ -319,7 +395,7 @@ export function selectWsProtocol(protocols) {
 }
 
 /**
- * Writes that need the 'admin' scope on /api (2026-12-07). Before this any valid token — a read-only PAT included —
+ * Writes that need the 'admin' scope on /api (2026-12-07). Before this any valid token â€” a read-only PAT included â€”
  * could approve a waiting tool call, rewrite agents, settings or MCP servers. Patterns are matched against the full
  * path, case-insensitively, because Express routes match case-insensitively and with or without a trailing slash.
  * Safe methods are always 'read' (the /api/access GETs keep their own admin gate in installAccessRoutes).
@@ -367,7 +443,7 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/voice(\/|$)/i,
   /^\/api\/extension\/[^/]+\/eval\/?$/i,       // JavaScript in the owner's own signed-in browser tabs
   /^\/api\/desktop(\/|$)/i,                    // desktop control sessions
-  // Agency Frame policy mutations (shared membership / privacy UX) — not run-scoped
+  // Agency Frame policy mutations (shared membership / privacy UX) â€” not run-scoped
   /^\/api\/agency-frame\/session(\/|$)/i,
   /^\/api\/db-optimize(\/|$)/i,                // caller SQL (explain), schema changes, retention deletes, vacuum
   /^\/api\/(integrity|perspective)\/plasmid\/restore\/?$/i,   // overwrite state from a caller-named file
