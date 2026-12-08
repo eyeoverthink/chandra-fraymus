@@ -133,3 +133,47 @@ export function shotTimeline(shots) {
     return out;
   });
 }
+
+// ── Story: beats first, then a shot list per part ──────────────────────────────────────────────────────
+export const MAX_LINE_WORDS = 18, PART_SHOTS = [3, 6];
+/** The writer's prompt: one JSON object holding the cast, props, locations, beats and a shot list per part. */
+export function episodeMessages(premise, { parts = 2, feedback = '' } = {}) {
+  const system = [
+    'You write very short episodes of an original 2D animated sitcom. Answer ONLY with JSON:',
+    '{"title": "...", "characters": [{"name": "...", "kind": "person"|"robot", "answers": {"presentation": "...", "age": "...", "build": "... with height in cm", "face": "...", "hair": "...", "outfit": "... with colours"}}],',
+    ' "props": [{"name": "...", "answers": {"what": "...", "size": "... in cm", "colours": "..."}}], "locations": [{"name": "...", "answers": {"place": "...", "key_features": "..."}}],',
+    ` "beats": ["..."], "parts": [{"shots": [{"location": "<a location name>", "cast": ["<character names in the shot>"], "props": ["<prop names>"], "camera": "...", "actions": ["..."], "speaker": "<a name from cast, or null>", "line": "..."}]}]}`,
+    `Rules: exactly ${parts} parts of 4-5 shots each; one person (a man in his 30s or 40s) and one robot; the robot has no mouth (a face screen with eyes); `,
+    `invent original names; a light comic tone; the last part ends on the reveal and its fallout; every line at most ${MAX_LINE_WORDS} words and spoken by someone in that shot; `,
+    'one speaker per shot; use only the characters, props and locations you list; no real people, shows or brands.',
+  ].join('');
+  return [{ role: 'system', content: system }, { role: 'user', content: `Premise: ${premise}${feedback ? `\nYour last answer was refused: ${feedback}` : ''}` }];
+}
+
+/** Check the writer's answer; returns the episode or every problem by name. */
+export function checkEpisode(raw, { parts = 2 } = {}) {
+  let e = raw;
+  if (typeof raw === 'string') { try { e = JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim()); } catch { return { ok: false, problems: ['the answer is not JSON'] }; } }
+  const problems = [];
+  if (!e || typeof e !== 'object') return { ok: false, problems: ['the answer is not an object'] };
+  const names = list => new Set((Array.isArray(list) ? list : []).map(x => String(x?.name || '').trim()).filter(Boolean));
+  const chars = names(e.characters), props = names(e.props), places = names(e.locations);
+  if (!Array.isArray(e.parts) || e.parts.length !== parts) problems.push(`the episode needs ${parts} parts, it has ${Array.isArray(e.parts) ? e.parts.length : 0}`);
+  for (const c of e.characters || []) if (c?.kind === 'robot' && /(?<!no\s)(?<!without\s)\bmouth\b/i.test(JSON.stringify(c.answers || {}).replace(/no mouth|without a mouth|mouthless/gi, ''))) problems.push(`${c.name} is a robot with a mouth; it must have none`);
+  (e.parts || []).forEach((p, pi) => {
+    const shots = Array.isArray(p?.shots) ? p.shots : [];
+    if (shots.length < PART_SHOTS[0] || shots.length > PART_SHOTS[1]) problems.push(`part ${pi + 1} has ${shots.length} shots, ${PART_SHOTS[0]}-${PART_SHOTS[1]} shots are needed`);
+    shots.forEach((s, si) => {
+      const at = `part ${pi + 1} shot ${si + 1}`;
+      if (!places.has(s?.location)) problems.push(`${at} is set in "${s?.location}", which is not a listed location`);
+      for (const c of s?.cast || []) if (!chars.has(c)) problems.push(`${at} has "${c}", who is not a listed character`);
+      for (const x of s?.props || []) if (!props.has(x)) problems.push(`${at} uses "${x}", which is not a listed prop`);
+      const words = String(s?.line || '').trim().split(/\s+/).filter(Boolean).length;
+      if (words > MAX_LINE_WORDS) problems.push(`${at}'s line has ${words} words, at most ${MAX_LINE_WORDS} words`);
+      if (s?.speaker && !(s.cast || []).includes(s.speaker)) problems.push(`${at}'s speaker ${s.speaker} is not in the shot`);
+    });
+  });
+  const show = namesAShow(JSON.stringify(e));
+  if (show) problems.push(`the episode names ${show}; use only original names`);
+  return problems.length ? { ok: false, problems } : { ok: true, episode: e, problems: [] };
+}

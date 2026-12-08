@@ -69,3 +69,48 @@ test('scaleFor: the robot is 0.6 of the man, a prop by its size in cm', () => {
   assert.ok(Math.abs(s.get('Unit') - 0.6 * s.get('Hal')) < 0.001);
   assert.ok(Math.abs(s.get('laptop') - s.get('Hal') * 36 / 180) < 0.001);
 });
+
+// ── Task 2: story ────────────────────────────────────────────────────────────────────────────────
+const { episodeMessages, checkEpisode } = await import('../server/media/cartoon/plan.js');
+const goodEpisode = () => ({
+  title: 'Cold Storage',
+  characters: [
+    { name: 'Hal', kind: 'person', answers: { presentation: 'man', age: '38', build: 'average, 180 cm', hair: 'short brown', outfit: 'green cardigan, grey trousers' } },
+    { name: 'Unit', kind: 'robot', answers: { build: 'small boxy robot, 108 cm', face: 'a round face screen with two dot eyes, no mouth', outfit: 'teal metal body' } },
+  ],
+  props: [{ name: 'laptop', answers: { what: 'an old silver laptop', size: '36 cm wide' } }],
+  locations: [{ name: 'garage', answers: { place: 'a cluttered suburban garage', key_features: 'shelves, a workbench' } }],
+  beats: ['Hal remembers the laptop', 'He searches the garage', 'Unit admits it sold it', 'Hal realises what was on it'],
+  parts: [
+    { shots: [
+      { location: 'garage', cast: ['Hal'], props: [], camera: 'wide, held still', actions: ['Hal opens a box'], speaker: 'Hal', line: 'Where is my old laptop?' },
+      { location: 'garage', cast: ['Hal', 'Unit'], props: [], camera: 'medium', actions: ['Unit rolls in'], speaker: 'Unit', line: 'Which laptop?' },
+      { location: 'garage', cast: ['Hal', 'Unit'], props: ['laptop'], camera: 'medium', actions: ['Unit shows a photo on its screen'], speaker: 'Unit', line: 'I sold it in spring.' },
+    ] },
+    { shots: [
+      { location: 'garage', cast: ['Hal'], props: [], camera: 'close-up', actions: ['Hal freezes'], speaker: 'Hal', line: 'It had my 2010 Bitcoin on it.' },
+      { location: 'garage', cast: ['Hal', 'Unit'], props: [], camera: 'medium', actions: ['Unit tilts its body'], speaker: 'Unit', line: 'It sold for twelve dollars.' },
+      { location: 'garage', cast: ['Hal', 'Unit'], props: [], camera: 'wide', actions: ['Hal sits on the floor'], speaker: null, line: '' },
+    ] },
+  ],
+});
+
+test('episodeMessages asks for JSON with the fixed limits', () => {
+  const m = episodeMessages('Cold Storage: a man and his robot', { parts: 2 });
+  const all = m.map(x => x.content).join(' ');
+  assert.match(all, /JSON/); assert.match(all, /no mouth/); assert.match(all, /18 words/);
+});
+
+test('checkEpisode accepts a good episode and refuses each fault by name', () => {
+  assert.equal(checkEpisode(JSON.stringify(goodEpisode())).ok, true);
+  const bad = (mut, re) => { const e = goodEpisode(); mut(e); const r = checkEpisode(e); assert.equal(r.ok, false); assert.match(r.problems.join(' | '), re); };
+  bad(e => e.parts.pop(), /2 parts/);
+  bad(e => { e.parts[0].shots = e.parts[0].shots.slice(0, 2); }, /3.6 shots/);
+  bad(e => { e.parts[0].shots[0].location = 'moon base'; }, /moon base/);
+  bad(e => { e.parts[0].shots[2].props = ['phone']; }, /phone/);
+  bad(e => { e.parts[0].shots[0].line = 'one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'; }, /18 words/);
+  bad(e => { e.parts[0].shots[0].speaker = 'Unit'; }, /not in the shot/);
+  bad(e => { e.title = 'Springfield Storage'; }, /springfield/i);
+  bad(e => { e.characters[1].answers.face = 'a screen with a smiling mouth'; }, /mouth/);
+  assert.equal(checkEpisode('not json').ok, false);
+});
