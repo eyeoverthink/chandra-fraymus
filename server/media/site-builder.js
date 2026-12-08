@@ -28,6 +28,13 @@
 // width instead of wrapping (measureHeader), stand-alone links are ≥ 24 px themselves, a hotel group has a properties
 // section with a required property picker in the booking form, and the clinic finder can sort by distance from a ZIP
 // code using a bundled centroid table (server/media/zip-centroids.js). Briefs → specs: server/media/site-spec.js.
+//
+// Round-4 site fixes (2026-12-07): facts a starter invented carry placeholder: [fields] (placeholderList); the preview
+// shows a "Sample" note per section, the report lists them, and buildSite { publish: true } / publishProblems refuse
+// them, as they do needsTranslation cells (no model: the source text shows marked [EN]) and English interface copies
+// (uiNeedsTranslation). repeatedImages flags the same art on several items. Addresses follow the country
+// (addressLines). The gate checks header/footer boxes for overlaps at 1440/1024/390 (checkLayout). ZIP sort with
+// nearby: true turns itself off with a warning when no bundled table covers the clinics.
 
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -55,7 +62,36 @@ const sha8 = buf => createHash('sha256').update(buf).digest('hex').slice(0, 8);
 const LOC_KEY = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i;
 /** The text of one locale cell: a string, or a machine translation { text, needsReview }. */
 export const cellText = x => (isObj(x) ? (typeof x.text === 'string' ? x.text : '') : x == null ? '' : String(x));
-const isCell = x => typeof x === 'string' || typeof x === 'number' || (isObj(x) && typeof x.text === 'string' && Object.keys(x).every(k => k === 'text' || k === 'needsReview' || k === 'from'));
+const isCell = x => typeof x === 'string' || typeof x === 'number' || (isObj(x) && typeof x.text === 'string' && Object.keys(x).every(k => k === 'text' || k === 'needsReview' || k === 'needsTranslation' || k === 'from'));
+/** A cell that holds another language's text because no model could translate it: { text, needsTranslation, from }. */
+export const isUntranslated = x => isObj(x) && x.needsTranslation === true && typeof x.text === 'string';
+
+// ── placeholder facts (2026-12-07) ────────────────────────────────────────────────────────────────────────────────
+// A starter (server/media/site-spec.js) that has to default a fact the brief did not give (a room count, a price, a
+// size, opening hours, a policy, a service list, a bio) marks the object holding it: placeholder: ['price', 'hours'].
+// The preview shows a visible "sample" note on that section, the build report lists them, the CMS review list shows
+// them, and a publish build (buildSite { publish: true }) refuses until each is edited or confirmed by a person.
+const PLACEHOLDER_SKIP = new Set(['ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden']);
+/** Every object in the spec that still carries placeholder facts: [{ path, fields, label }]. */
+export function placeholderList(spec) {
+  const out = [];
+  const label = node => cellText(isObj(node.title) ? Object.values(node.title)[0] : node.title) || cellText(isObj(node.name) ? Object.values(node.name)[0] : node.name) || cellText(isObj(node.q) ? Object.values(node.q)[0] : node.q) || node.id || '';
+  const walk = (node, path) => {
+    if (Array.isArray(node)) return node.forEach((v, i) => walk(v, `${path}[${i}]`));
+    if (!isObj(node)) return;
+    const f = node.placeholder === true ? ['*'] : Array.isArray(node.placeholder) ? node.placeholder.filter(x => typeof x === 'string') : [];
+    if (f.length) out.push({ path: path || '(site)', fields: f, label: String(label(node)).slice(0, 80) });
+    for (const [k, v] of Object.entries(node)) if (k !== 'placeholder' && !PLACEHOLDER_SKIP.has(k) && v && typeof v === 'object') walk(v, path ? `${path}.${k}` : k);
+  };
+  walk(spec, '');
+  return out;
+}
+const SAMPLE_UI = {
+  en: { badge: 'Sample', note: 'Not from your brief, shown as an example: {list}. Edit or confirm each in the Site CMS before publishing.', page: 'Preview: {n} string(s) on this page are shown in {from} because no {lang} text exists yet. Translate them in the Site CMS before publishing.', chrome: 'Preview: the menu, buttons and form labels are shown in English until {lang} interface text is added.' },
+  fr: { badge: 'Exemple', note: 'Absent de votre brief, montré à titre d’exemple : {list}. Modifiez ou confirmez chaque élément dans le CMS avant publication.', page: 'Aperçu : {n} texte(s) de cette page sont affichés en {from} faute de texte en {lang}. Traduisez-les dans le CMS avant publication.', chrome: 'Aperçu : le menu, les boutons et le formulaire restent en anglais tant que les textes d’interface en {lang} manquent.' },
+  es: { badge: 'Ejemplo', note: 'No figura en su brief, se muestra como ejemplo: {list}. Edite o confirme cada elemento en el CMS antes de publicar.', page: 'Vista previa: {n} texto(s) de esta página se muestran en {from} porque aún no hay texto en {lang}. Tradúzcalos en el CMS antes de publicar.', chrome: 'Vista previa: el menú, los botones y el formulario se muestran en inglés hasta que se añadan los textos de interfaz en {lang}.' },
+};
+const FIELD_LABEL = { price: 'price', 'price.from': 'price', sizeM2: 'size', sleeps: 'occupancy', hours: 'opening hours', services: 'services', text: 'description', body: 'text', a: 'answer', bio: 'bio', notice: 'reply time', description: 'description', title: 'name', street: 'address', items: 'items', '*': 'all details' };
 /** Whether v is a { <locale>: text } object for a site with these locale codes. */
 export function isLocalised(v, codes) {
   if (!isObj(v)) return false;
@@ -81,10 +117,11 @@ export function eachLocalised(spec, codes, fn) {
  */
 export function localeProblems(spec, { strictTranslations = false } = {}) {
   const codes = new Set(spec.locales.map(l => l.code));
-  const out = [], review = [];
+  const out = [], review = [], untranslated = [];
   eachLocalised(spec, codes, (v, path) => {
     for (const c of codes) {
       if (!cellText(v[c]).trim()) out.push(`${path}: no text for "${c}" (a page never falls back to another language)`);
+      else if (isUntranslated(v[c])) untranslated.push({ path: `${path}.${c}`, locale: c, from: v[c].from || null });
       else if (isObj(v[c]) && v[c].needsReview) review.push(`${path}.${c}`);
     }
   });
@@ -96,7 +133,7 @@ export function localeProblems(spec, { strictTranslations = false } = {}) {
     }
   }
   if (strictTranslations) for (const r of review) out.push(`${r}: machine translation not reviewed yet (strictTranslations)`);
-  return { problems: out, needsReview: review };
+  return { problems: out, needsReview: review, untranslated };
 }
 // JSON-LD sits inside <script>: escape <, > and & (no "</script>" or "<!--" can form) and the JS line separators.
 const jsonLd = obj => `<script type="application/ld+json">${JSON.stringify(obj).replace(/[<>&\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))}</script>`;
@@ -259,7 +296,7 @@ const fieldList = s => (Array.isArray(s.fields) && s.fields.length ? s.fields : 
   .map(f => (typeof f === 'string' ? { name: f } : { ...f }));
 
 function normaliseSpec(raw) {
-  const problems = [];
+  const problems = [], warnings = [];
   const spec = JSON.parse(JSON.stringify(raw || {}));
   if (!spec.brand?.name) problems.push('brand.name is required');
   const locales = (spec.locales?.length ? spec.locales : ['en']).map(l => {
@@ -302,10 +339,20 @@ function normaliseSpec(raw) {
           if (c.geo && !(Number.isFinite(Number(c.geo.lat)) && Number.isFinite(Number(c.geo.lng)))) problems.push(`${where} clinic ${c.id}: geo needs numeric lat and lng`);
         });
         if (s.nearby) {
-          if (isObj(s.nearby) && s.nearby.table && !ZIP_TABLES[s.nearby.table]) problems.push(`${where}: nearby.table ${JSON.stringify(s.nearby.table)} is not a bundled postal-code table (have: ${Object.keys(ZIP_TABLES).join(', ')})`);
+          // an explicit table (nearby: { table }) is a promise the site made, so a wrong one fails the build; the automatic
+          // choice (nearby: true, the brief default) turns distance sort off with a warning when no bundled table covers
+          // every clinic (round-4: a Portland brief failed because only a Phoenix table ships). See zip-centroids.js
+          // for how to add a region.
+          const explicit = isObj(s.nearby) && s.nearby.table;
+          if (explicit && !ZIP_TABLES[s.nearby.table]) problems.push(`${where}: nearby.table ${JSON.stringify(s.nearby.table)} is not a bundled postal-code table (have: ${Object.keys(ZIP_TABLES).join(', ')})`);
           const tbl = pickZipTable(s.nearby, (s.items || []).map(c => c.address?.postalCode));
-          if (!tbl) problems.push(`${where}: nearby needs a bundled postal-code table that knows the clinics' codes (have: ${Object.keys(ZIP_TABLES).join(', ')})`);
-          else for (const c of s.items || []) if (!c.geo && !tbl.zips[postalKey(c.address?.postalCode)]) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
+          const uncovered = tbl ? (s.items || []).filter(c => !c.geo && !tbl.zips[postalKey(c.address?.postalCode)]) : s.items || [];
+          if (explicit) {
+            if (tbl) for (const c of uncovered) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
+          } else if (!tbl || uncovered.length) {
+            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${uncovered.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ')} (have: ${Object.keys(ZIP_TABLES).join(', ')}). Add a table to server/media/zip-centroids.js, or give each clinic geo { lat, lng }.`);
+            delete s.nearby;
+          }
         }
       }
       if (s.type === 'properties') {
@@ -381,16 +428,34 @@ function normaliseSpec(raw) {
     const miss = missingUiStrings(l.code, spec.ui);
     if (miss.length) problems.push(`locale "${l.code}" has no built-in interface strings for ${miss.length} key(s) (${miss.slice(0, 8).join(', ')}${miss.length > 8 ? ', …' : ''}): add spec.ui.${l.code} with every key, or use a locale with a built-in table (${UI_LOCALES.join(', ')}). Pages never fall back to English chrome.`);
   }
-  return { spec, problems };
+  return { spec, problems, warnings };
+}
+
+// ── postal addresses in the country's own order ────────────────────────────────────────────────────────────────────
+// US/CA/AU: street / City, ST ZIP · GB/IE: street / town / postcode · elsewhere (FR, DE, IT, ES, NL…): street /
+// postcode city (Italy adds the province: 84011 Amalfi SA). The country line follows when withCountry is set.
+const CITY_REGION_ZIP = new Set(['US', 'CA', 'AU', 'PR']);
+const TOWN_THEN_POSTCODE = new Set(['GB', 'IE', 'UK']);
+export function addressLines(a = {}, tt = v => cellText(v), lang = 'en', { withCountry = true, country } = {}) {
+  const cc = String(a.country || country || '').toUpperCase();
+  const city = tt(a.city, lang), street = tt(a.street, lang);
+  const lines = [street];
+  if (CITY_REGION_ZIP.has(cc)) lines.push([city, [a.region, a.postalCode].filter(Boolean).join(' ')].filter(Boolean).join(', '));
+  else if (TOWN_THEN_POSTCODE.has(cc)) lines.push(city, a.postalCode);
+  else lines.push([a.postalCode, city, cc === 'IT' ? a.region : null].filter(Boolean).join(' '));
+  if (withCountry) lines.push(tt(a.countryName || a.country, lang));
+  return lines.map(x => String(x ?? '').trim()).filter(Boolean);
 }
 
 // pick a localised value: "text" | { en: "…", fr: "…" }
-function makeT(spec) {
+function makeT(spec, { raw = false } = {}) {
   return (v, lang) => {
     if (v == null) return '';
     if (typeof v === 'string' || typeof v === 'number') return String(v);
-    // buildSite has already refused a missing locale (localeProblems), so the fallback here only serves direct callers
-    if (isObj(v)) return cellText(v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? '');
+    // buildSite has already refused a missing locale (localeProblems), so the fallback here only serves direct callers.
+    // A cell still in another language (no model translated it) shows that language's code in front, so a preview
+    // reader sees exactly which strings are waiting; a publish build refuses such cells.
+    if (isObj(v)) { const c = v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? ''; return isUntranslated(c) && !raw ? `[${String(c.from || '?').toUpperCase()}] ${c.text}` : cellText(c); }
     return String(v);
   };
 }
@@ -631,6 +696,12 @@ ${collapseCss(collapseAt)}
 .site-footer{background:var(--dark);color:var(--on-dark);padding-block:clamp(4rem,9vw,7rem) 2.5rem;font-size:.95rem}
 .site-footer .brand span{color:var(--muted-dark)}
 .fgrid{display:grid;gap:3rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));margin-bottom:4rem}
+@media (max-width:40rem){.bar .brand{flex:0 1 auto;min-width:0}.bar .brand b{white-space:normal;overflow-wrap:anywhere;letter-spacing:.16em;line-height:1.2}.bar .nav-toggle{flex:none}}
+.fgrid>*{min-width:0}.site-footer .brand{flex:initial;max-width:100%}.site-footer .brand b{white-space:normal;overflow-wrap:anywhere;font-size:1.25rem;line-height:1.3}.site-footer .brand span{white-space:normal}
+/* preview only: placeholder facts and untranslated strings (a publish build refuses both, so no live page has these) */
+.sample-note{grid-column:1/-1;max-width:none;margin:1.5rem 0 0;padding:.6rem .9rem;background:#fff4c2;color:#1d1a10;border:2px dashed #7a5c00;font:500 .9rem/1.5 var(--body)}
+.sample-badge{display:inline-block;margin-right:.5rem;padding:.05rem .45rem;background:#1d1a10;color:#fff4c2;font:700 .72rem/1.5 var(--body);letter-spacing:.12em;text-transform:uppercase}
+.preview-banner{padding-block:.75rem}.preview-banner .sample-note{margin:.4rem 0}
 .site-footer h2{font:600 .72rem/1.4 var(--body);letter-spacing:.22em;text-transform:uppercase;color:var(--accent-dark);margin-bottom:1.25rem}
 .site-footer ul{list-style:none;margin:0;padding:0;display:grid;gap:.15rem}.site-footer ul a{display:inline-block;padding:.45rem 0;text-decoration:none}.site-footer a:hover{text-decoration:underline}
 .site-footer address{font-style:normal;line-height:1.8}.site-footer .fine{border-top:1px solid color-mix(in srgb,var(--on-dark) 22%,transparent);padding-top:2rem;display:flex;flex-wrap:wrap;justify-content:space-between;gap:1rem;color:var(--muted-dark);font-size:.85rem}
@@ -726,7 +797,19 @@ function render(spec, ctx) {
     const l = spec.locales.find(x => x.code === code);
     return { ...ui, dateHint: String(ui.dateHint).replace('{format}', dateFormatHint(dateTagOf(l || { code }), spec.ui?.[code]?.dateLetters)) };
   };
-  const pageSlug = (p, lang) => p.home ? '' : slugify(t(p.slug || p.id, lang)) || p.id;
+  const tRaw = makeT(spec, { raw: true });
+  const pageSlug = (p, lang) => p.home ? '' : slugify(tRaw(p.slug || p.id, lang)) || p.id;
+  // preview markers: placeholder facts per section, untranslated strings per page (a publish build has none of either)
+  const sampleUi = lang => SAMPLE_UI[lang.split('-')[0]] || SAMPLE_UI.en;
+  const langLabel = (code, lang) => { try { return new Intl.DisplayNames([lang], { type: 'language' }).of(code) || code; } catch { return code; } };
+  const sampleNote = (s, lang) => {
+    const list = placeholderList(s).map(x => `${x.label ? `${x.label}: ` : ''}${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')}`);
+    if (!list.length) return '';
+    const u = sampleUi(lang);
+    return `<p class="sample-note" role="note"><b class="sample-badge">${esc(u.badge)}</b> ${esc(u.note.replace('{list}', [...new Set(list)].slice(0, 8).join('; ') + (list.length > 8 ? '; …' : '')))}</p>`;
+  };
+  const untranslatedOn = (p, lang) => { const n = []; eachLocalised(p, new Set([lang]), v => { if (isUntranslated(v[lang])) n.push(v[lang].from); }); return n; };
+  const uiUntranslated = new Set(Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []);
   const pagePath = (p, lang) => `${lang}/${p.home ? '' : pageSlug(p, lang) + '/'}`;   // relative to the site root
   const abs = path => `${spec.baseUrl}/${path}`;
   const byId = Object.fromEntries(spec.pages.map(p => [p.id, p]));
@@ -968,7 +1051,7 @@ function render(spec, ctx) {
           const dir = geo ? `https://www.google.com/maps/dir/?api=1&destination=${geo.lat},${geo.lng}` : null;
           const routes = (s.directions || []).map(d => `<div><dt>${esc(t(d.mode, lang))}</dt><dd>${esc(t(d.text, lang))}</dd></div>`).join('');
           const fig = s.image ? `<figure>${imgTag(s.image, lang, { sizes: '(min-width: 56rem) 50vw, 100vw' }).html(rel)}</figure>` : '';
-          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap loc" data-reveal><div>${headBlock()}<address>${esc(t(brand.name, lang))}<br>${esc(a.street || '')}<br>${esc([a.postalCode, a.city].filter(Boolean).join(' '))}<br>${esc(t(a.countryName || a.country, lang))}</address>${routes ? `<dl>${routes}</dl>` : ''}<div class="actions">${osm ? `<a class="link" href="${esc(osm)}" rel="noopener">${esc(ui.openMap)}<span class="sr"> (OpenStreetMap)</span></a>` : ''}${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (Google Maps)</span></a>` : ''}</div></div>${fig}</div></section>`;
+          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap loc" data-reveal><div>${headBlock()}<address>${[t(brand.name, lang), ...addressLines(a, t, lang)].map(esc).join('<br>')}</address>${routes ? `<dl>${routes}</dl>` : ''}<div class="actions">${osm ? `<a class="link" href="${esc(osm)}" rel="noopener">${esc(ui.openMap)}<span class="sr"> (OpenStreetMap)</span></a>` : ''}${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (Google Maps)</span></a>` : ''}</div></div>${fig}</div></section>`;
         }
         case 'faq': {
           const items = s.items.map(it => `<details><summary>${esc(t(it.q, lang))}</summary><div class="a">${paragraphs(t(it.a, lang)).map(x => `<p>${esc(x)}</p>`).join('')}</div></details>`).join('');
@@ -1028,7 +1111,7 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             const dir = c.geo ? `https://www.google.com/maps/dir/?api=1&destination=${c.geo.lat},${c.geo.lng}` : null;
             const img = c.image ? imgTag(c.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : '';
             const ll = tbl ? pos(c) : null;
-            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic data-city="${esc(slugify(t(a.city, spec.defaultLocale)))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}>${img}<div class="clinic__body"><h3>${esc(name)}</h3>${tbl ? '<span class="dist" data-dist></span>' : ''}<address>${esc(t(a.street, lang))}<br>${esc([t(a.city, lang), [a.region, a.postalCode].filter(Boolean).join(' ')].filter(Boolean).join(', '))}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
+            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic data-city="${esc(slugify(t(a.city, spec.defaultLocale)))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}>${img}<div class="clinic__body"><h3>${esc(name)}</h3>${tbl ? '<span class="dist" data-dist></span>' : ''}<address>${addressLines(a, t, lang, { withCountry: false, country: a.country || 'US' }).map(esc).join('<br>')}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
           }).join('');
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<div class="finder" data-finder>${controls}<ul class="clinics">${items}</ul></div></div></section>`;
         }
@@ -1084,13 +1167,22 @@ ${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent
         default: return '';
       }
     };
-    const main = `<main id="main" tabindex="-1">${p.sections.map(sectionHtml).join('\n')}</main>`;
+    // a section holding placeholder facts carries a visible note at the end of its content column
+    const withSample = (s, i) => { const html = sectionHtml(s, i), note = sampleNote(s, lang); if (!note) return html; const k = html.lastIndexOf('</div></section>'); return k < 0 ? html : html.slice(0, k) + note + html.slice(k); };
+    const untr = untranslatedOn(p, lang), su = sampleUi(lang);
+    const banner = [
+      ...(untr.length ? [su.page.replace('{n}', untr.length).replace('{from}', langLabel(untr[0] || spec.defaultLocale, lang)).replace('{lang}', langLabel(lang, lang))] : []),
+      ...(uiUntranslated.has(lang) ? [su.chrome.replace('{lang}', langLabel(lang, lang))] : []),
+      ...(p.placeholder ? [su.note.replace('{list}', placeholderList({ placeholder: p.placeholder, title: p.title }).flatMap(x => x.fields.map(f => FIELD_LABEL[f] || f)).join(', '))] : []),
+    ];
+    const bannerHtml = banner.length ? `<div class="wrap preview-banner" role="note">${banner.map(b => `<p class="sample-note"><b class="sample-badge">${esc(su.badge)}</b> ${esc(b)}</p>`).join('')}</div>` : '';
+    const main = `<main id="main" tabindex="-1">${bannerHtml}${p.sections.map(withSample).join('\n')}</main>`;
 
     // ---- footer
     const a = contact.address || {};
     const footer = `<footer class="site-footer"><div class="wrap"><div class="fgrid">
 <div><a class="brand" href="${esc(rel(pagePath(spec.pages[0], lang)))}"><b>${esc(brandName)}</b>${brand.subline ? `<span>${esc(t(brand.subline, lang))}</span>` : ''}</a>${brand.tagline ? `<p style="margin-top:1.5rem;color:var(--muted-dark)">${esc(t(brand.tagline, lang))}</p>` : ''}</div>
-<div><h2>${esc(ui.address)}</h2><address>${esc(a.street || '')}<br>${esc([a.postalCode, a.city].filter(Boolean).join(' '))}<br>${esc(t(a.countryName || a.country, lang))}</address></div>
+${addressLines(a, t, lang).length ? `<div><h2>${esc(ui.address)}</h2><address>${addressLines(a, t, lang).map(esc).join('<br>')}</address></div>` : ''}
 <div><h2>${esc(ui.contact)}</h2><ul>${contact.phone ? `<li><a href="tel:${esc(contact.phone.replace(/\s+/g, ''))}">${esc(contact.phone)}</a></li>` : ''}${contact.email ? `<li><a href="mailto:${esc(contact.email)}">${esc(contact.email)}</a></li>` : ''}</ul></div>
 <nav aria-label="${esc(ui.footerNav)}"><h2>${esc(t(spec.footer?.exploreLabel, lang) || brandName)}</h2><ul>${navPages.map(x => `<li><a href="${esc(rel(pagePath(x, lang)))}">${esc(t(x.navLabel || x.title, lang))}</a></li>`).join('')}</ul></nav>
 ${(spec.social || []).length ? `<div><h2>${esc(ui.follow)}</h2><ul>${spec.social.map(s => `<li><a href="${esc(s.url)}" rel="noopener">${esc(s.label)}</a></li>`).join('')}</ul></div>` : ''}
@@ -1180,10 +1272,45 @@ export function checkLinks(outDir, { baseUrl } = {}) {
 // ── build ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 // options: outDir (required), baseDir (where relative image paths resolve), allowPath(file) (throws to refuse a
 // path), clean (default true: empty outDir first), contrast: 'enforce' (default) | 'strict'
-export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allowPath, clean = true, contrast = 'enforce', strictTranslations } = {}) {
+/**
+ * What stops a site from being published (as opposed to previewed): placeholder facts nobody has edited or confirmed,
+ * strings still shown in another language, and interface text copied from English. Each problem names its fix.
+ */
+export function publishProblems(spec, loc = localeProblems({ ...spec, locales: (spec.locales?.length ? spec.locales : ['en']).map(l => (typeof l === 'string' ? { code: l.toLowerCase() } : { ...l, code: String(l.code).toLowerCase() })) })) {
+  const out = [];
+  for (const x of placeholderList(spec)) out.push(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`);
+  const byLoc = new Map();
+  for (const u of loc.untranslated) { const k = `${u.locale}|${u.from || '?'}`; if (!byLoc.has(k)) byLoc.set(k, []); byLoc.get(k).push(u.path); }
+  for (const [k, paths] of byLoc) {
+    const [l, from] = k.split('|');
+    out.push(`${paths.length} string(s) have no "${l}" text yet and are shown in "${from}" (no model was available to translate them): ${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ', …' : ''}. Fix: type the ${l} text for each in the Site CMS (Review list → edit), or start the model pool (Ollama on 127.0.0.1:11434) and rebuild the site from its brief so translateSpec fills them (marked needsReview).`);
+  }
+  for (const l of Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []) out.push(`locale "${l}": the menu, buttons and form labels are English copies. Fix: add spec.ui.${l} with every key translated (UI_STRINGS.en lists them) and remove "${l}" from uiNeedsTranslation.`);
+  return out;
+}
+
+/** Images used by more than one property, clinic, room, product or provider (same file, or the same placeholder art). */
+export function repeatedImages(spec) {
+  const out = [];
+  for (const p of spec.pages || []) for (const s of p.sections || []) {
+    if (!['properties', 'clinicFinder', 'cards', 'providers'].includes(s.type)) continue;
+    const seen = new Map();
+    (s.items || []).forEach((it, i) => {
+      const im = it.image || it.photo;
+      if (!im) return;
+      const key = isObj(im) && im.art ? `art:${im.art}` : `src:${typeof im === 'string' ? im : im.src}`;
+      if (!seen.has(key)) seen.set(key, []);
+      seen.get(key).push(cellText(isObj(it.name) ? Object.values(it.name)[0] : it.name) || cellText(isObj(it.title) ? Object.values(it.title)[0] : it.title) || it.id || `item ${i}`);
+    });
+    for (const [key, names] of seen) if (names.length > 1) out.push({ page: p.id, section: s.id || s.type, image: key.replace(/^(art|src):/, ''), sameArt: key.startsWith('art:'), items: names });
+  }
+  return out;
+}
+
+export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allowPath, clean = true, contrast = 'enforce', strictTranslations, publish = false } = {}) {
   const t0 = Date.now();
   if (!outDir) throw new Error('outDir is required');
-  const { spec, problems } = normaliseSpec(rawSpec);
+  const { spec, problems, warnings: specWarnings } = normaliseSpec(rawSpec);
   if (problems.length) throw new SiteBuildError(problems);
   const t = makeT(spec);
   const refs = collectImages(spec);
@@ -1192,7 +1319,7 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   // used to fall back to English silently)
   const loc = localeProblems(spec, { strictTranslations: strictTranslations ?? spec.strictTranslations === true });
   // copy checks: every page needs a title and description in every locale (SEO), every section a title where shown
-  const copyP = [...altP, ...loc.problems];
+  const copyP = [...altP, ...loc.problems, ...(publish ? publishProblems(spec, loc).map(x => `publish blocked: ${x}`) : [])];
   for (const p of spec.pages) for (const l of spec.locales) {
     if (!t(p.title, l.code).trim()) copyP.push(`page ${p.id}: no title for "${l.code}"`);
     if (!t(p.description, l.code).trim()) copyP.push(`page ${p.id}: no meta description for "${l.code}"`);
@@ -1208,7 +1335,11 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
     }
   }
   if (copyP.length) throw new SiteBuildError(copyP);
-  const warnings = [];
+  const warnings = [...specWarnings];
+  const placeholders = placeholderList(spec), repeats = repeatedImages(spec);
+  if (placeholders.length) warnings.push(`${placeholders.length} item(s) hold sample facts the brief did not give (${placeholders.slice(0, 4).map(x => `${x.label || x.path}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')}`).join('; ')}${placeholders.length > 4 ? '; …' : ''}); the preview marks them and publishing refuses them until a person edits or confirms each`);
+  if (loc.untranslated.length) warnings.push(`${loc.untranslated.length} string(s) are shown in another language until translated (needsTranslation); the preview marks them and publishing refuses them`);
+  for (const r of repeats) warnings.push(`page ${r.page} section ${r.section}: ${r.items.length} items share ${r.sameArt ? 'the same placeholder art' : 'the same image'} (${r.image}): ${r.items.join(', ')}. Give each its own photo`);
   for (const p of spec.pages) for (const s of p.sections) if (s.type === 'requestForm' && fieldList(s).some(f => REQUEST_FIELDS[f.name]?.medical)) {
     warnings.push(`page ${p.id} section ${s.id}: collects free-text health information (allowMedicalText: true). The form target must be covered by a BAA/DPA and must not log request bodies.`);
   }
@@ -1246,7 +1377,9 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
     ok: true, ms: Date.now() - t0, outDir, pages: r.pages.map(e => ({ id: e.page.id, lang: e.lang, path: e.path || './' })),
     locales: spec.locales.map(l => l.code), files: written.length + images.size, images: images.size, imageBytes,
     contrast: { adjustments, report: contrastReport, heroScrim: scrim }, notes, warnings, sharp: !!sharp,
-    translations: { needsReview: loc.needsReview.length, paths: loc.needsReview.slice(0, 500) },
+    translations: { needsReview: loc.needsReview.length, paths: loc.needsReview.slice(0, 500), needsTranslation: loc.untranslated.length, untranslated: loc.untranslated.slice(0, 500), uiNeedsTranslation: spec.uiNeedsTranslation || [] },
+    placeholders: { count: placeholders.length, fields: placeholders.reduce((n, x) => n + x.fields.length, 0), list: placeholders.slice(0, 500) },
+    repeatedImages: repeats, publishable: publishProblems(spec, loc).length === 0,
     header: { rowPx: hdr.rowPx, collapseBelowPx: hdr.collapseAt, alwaysMenu: hdr.collapseAt == null },
     security: { csp: security.meta, headersFile: '_headers', headers: Object.keys(security.headers) },
   };
@@ -1497,8 +1630,57 @@ async function launchBrowser() {
   return puppeteer.launch({ headless: true, args: chromiumSandboxArgs() });
 }
 
-// options: lighthouse (true), axe (true), pages (all), lighthousePages (all), thresholds, baseUrl (from site.json)
-export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {} } = {}) {
+// ── layout check: no two visible boxes in the header or footer overlap (round 4: Meridian's footer brand ran over the
+// "Address" heading at 1440 px). Runs in a real browser at each width; an element and its own descendants never count.
+export const LAYOUT_WIDTHS = [1440, 1024, 390];
+function overlapsInPage() {
+  const out = [];
+  for (const root of document.querySelectorAll('header.site-header, footer.site-footer')) {
+    const els = [...root.querySelectorAll('a, b, span, h2, h3, p, address, button, li, img, svg, input, select, nav')].filter(e => {
+      if (e.closest('.sr')) return false;
+      const s = getComputedStyle(e);
+      if (s.visibility === 'hidden' || s.display === 'none' || Number(s.opacity) === 0) return false;
+      const r = e.getBoundingClientRect();
+      return r.width > 1 && r.height > 1 && e.getClientRects().length > 0;
+    });
+    const name = e => `${e.tagName.toLowerCase()}${e.className && typeof e.className === 'string' ? '.' + e.className.trim().split(/\s+/).join('.') : ''} "${(e.textContent || '').trim().slice(0, 30)}"`;
+    for (let i = 0; i < els.length; i++) for (let j = i + 1; j < els.length; j++) {
+      const a = els[i], b = els[j];
+      if (a.contains(b) || b.contains(a)) continue;
+      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+      const w = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left), h = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+      if (w > 2 && h > 2) out.push(`${root.tagName.toLowerCase()}: ${name(a)} overlaps ${name(b)} by ${Math.round(w)}×${Math.round(h)} px`);
+    }
+    if (root.scrollWidth > root.clientWidth + 1) out.push(`${root.tagName.toLowerCase()}: content is ${root.scrollWidth - root.clientWidth} px wider than the ${root.tagName.toLowerCase()}`);
+  }
+  return out;
+}
+/** Header/footer overlap check over pages × widths with an open browser; returns [{ page, width, overlaps }]. */
+async function layoutRuns(browser, origin, pages, widths = LAYOUT_WIDTHS) {
+  const runs = [];
+  for (const p of pages) for (const w of widths) {
+    const tab = await browser.newPage();
+    await tab.setViewport({ width: w, height: 900, deviceScaleFactor: 1 });
+    await tab.goto(origin + p, { waitUntil: 'load' });
+    await tab.evaluate(() => document.fonts && document.fonts.ready);
+    runs.push({ page: p, width: w, overlaps: await tab.evaluate(overlapsInPage) });
+    await tab.close();
+  }
+  return runs;
+}
+/** Stand-alone layout check of a built site folder (the gate runs the same check). */
+export async function checkLayout(outDir, { pages, widths = LAYOUT_WIDTHS, baseUrl } = {}) {
+  outDir = resolve(outDir);
+  if (!baseUrl) { try { baseUrl = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec?.baseUrl?.replace(/\/+$/, ''); } catch { /* no site.json */ } }
+  const srv = await serveStatic(outDir, { rewriteFrom: baseUrl });
+  let browser;
+  try { browser = await launchBrowser(); return await layoutRuns(browser, srv.origin, pages || sitePages(outDir), widths); }
+  finally { if (browser) await browser.close().catch(() => {}); await srv.close(); }
+}
+
+// options: lighthouse (true), axe (true), layout (true: header/footer overlap at LAYOUT_WIDTHS), pages (all),
+// lighthousePages (all), thresholds, baseUrl (from site.json)
+export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {} } = {}) {
   outDir = resolve(outDir);
   if (!baseUrl) { try { baseUrl = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec?.baseUrl?.replace(/\/+$/, ''); } catch { /* no site.json */ } }
   const all = pages || sitePages(outDir);
@@ -1539,6 +1721,12 @@ export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: ru
         await tab.close();
       }
       result.noJs = nj;
+    }
+    if (runLayout) {
+      const runs = await layoutRuns(browser, srv.origin, all);
+      result.layout = { widths: LAYOUT_WIDTHS, pages: all.length, overlaps: runs.reduce((n, r) => n + r.overlaps.length, 0), list: runs.filter(r => r.overlaps.length) };
+      for (const r of result.layout.list) result.failures.push(`layout at ${r.width} px on ${r.page}: ${r.overlaps.slice(0, 3).join('; ')}`);
+      log(`layout: ${result.layout.overlaps} overlap(s) over ${all.length} page(s) × ${LAYOUT_WIDTHS.length} widths`);
     }
     if (runLh) {
       const lighthouse = (await import('lighthouse')).default;

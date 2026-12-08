@@ -23,7 +23,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, r
 import { extname, join, relative, resolve, isAbsolute } from 'node:path';
 import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
-import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, runQualityGate, SECTION_TYPES } from '../media/site-builder.js';
+import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, publishProblems, runQualityGate, SECTION_TYPES } from '../media/site-builder.js';
 import { withSitesSandbox } from '../sites-sandbox.js';
 import { validateImage } from '../image-validation.js';
 import { KEYS_DIR, sealSecret, unsealSecret, writeSecretFile } from '../key-store.js';
@@ -128,18 +128,83 @@ export function listSites() {
 const items = (slug, c) => db.prepare('SELECT id, data, position, updated_at, updated_by FROM site_cms_items WHERE site = ? AND collection = ? ORDER BY position, id').all(slug, c)
   .map(r => ({ id: r.id, position: r.position, updatedAt: r.updated_at, updatedBy: r.updated_by, data: JSON.parse(r.data) }));
 
-/** Machine translations still waiting for a person ({ text, needsReview: true } cells), per page/collection item. */
+/**
+ * What a person still has to look at, per page/collection item:
+ *   kind 'review'      a machine translation ({ text, needsReview }): publish allowed, badge shown
+ *   kind 'translate'   no text in this locale yet ({ text, needsTranslation, from }): the preview shows the source
+ *                      language marked [EN]; publish refuses until someone types this locale's text
+ *   kind 'placeholder' facts the starter invented (placeholder: [fields] | true): the preview marks them "Sample";
+ *                      publish refuses until each is edited (saveItem notices the change) or confirmed (confirmPlaceholder)
+ *   kind 'ui'          a locale whose menu/buttons/form labels are English copies (base spec uiNeedsTranslation)
+ */
+const placeholderFields = node => (node.placeholder === true ? ['*'] : Array.isArray(node.placeholder) ? node.placeholder.filter(x => typeof x === 'string') : []);
 function reviewList(slug) {
   const out = [];
   const walk = (node, path, where) => {
     if (Array.isArray(node)) return node.forEach((v, i) => walk(v, `${path}[${i}]`, where));
     if (!isObj(node)) return;
-    if (typeof node.text === 'string' && node.needsReview === true) return out.push({ ...where, path });
-    for (const [k, v] of Object.entries(node)) if (v && typeof v === 'object') walk(v, path ? `${path}.${k}` : k, where);
+    if (typeof node.text === 'string' && node.needsTranslation === true) return out.push({ ...where, path, kind: 'translate', from: node.from || null, text: node.text.slice(0, 300) });
+    if (typeof node.text === 'string' && node.needsReview === true) return out.push({ ...where, path, kind: 'review' });
+    const f = placeholderFields(node);
+    if (f.length) out.push({ ...where, path, kind: 'placeholder', fields: f, label: first(node.title) || first(node.name) || first(node.q) || node.id || '' });
+    for (const [k, v] of Object.entries(node)) if (k !== 'ui' && v && typeof v === 'object') walk(v, path ? `${path}.${k}` : k, where);
   };
   for (const c of COLLECTIONS) for (const it of items(slug, c)) walk(it.data, '', { collection: c, id: it.id });
-  walk(JSON.parse(siteRow(slug).spec), '', { collection: 'site', id: slug });
+  const base = JSON.parse(siteRow(slug).spec);
+  walk(base, '', { collection: 'site', id: slug });
+  for (const l of base.uiNeedsTranslation || []) out.push({ collection: 'site', id: slug, path: `ui.${l}`, kind: 'ui', locale: l });
   return out;
+}
+
+// a.b[2].c → the node at that path (or undefined)
+const nodeAt = (root, path) => String(path || '').replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean).reduce((n, k) => (n == null ? n : n[k]), root);
+/**
+ * Placeholder facts a person changed are no longer placeholders: for each object in the new data that still carries
+ * placeholder fields, a field whose value differs from the stored one is dropped (placeholder: true drops when anything
+ * in the object changed). New objects keep what they were sent with.
+ */
+function settlePlaceholders(oldData, data) {
+  const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  const strip = o => { const { placeholder, ...rest } = o || {}; return rest; };
+  // arrays match by id where elements have one (sections are reordered and removed), else by position
+  const walk = (node, was) => {
+    if (Array.isArray(node)) return node.forEach((v, i) => walk(v, Array.isArray(was) ? (isObj(v) && v.id != null ? was.find(x => isObj(x) && x.id === v.id) : was[i]) : undefined));
+    if (!isObj(node)) return;
+    if (isObj(was) && node.placeholder != null) {
+      if (node.placeholder === true) { if (!same(strip(was), strip(node))) delete node.placeholder; }
+      else if (Array.isArray(node.placeholder)) {
+        node.placeholder = node.placeholder.filter(f => same(nodeAt(was, f), nodeAt(node, f)));
+        if (!node.placeholder.length) delete node.placeholder;
+      }
+    }
+    for (const [k, v] of Object.entries(node)) if (k !== 'placeholder' && v && typeof v === 'object') walk(v, isObj(was) ? was[k] : undefined);
+  };
+  if (isObj(oldData)) walk(data, oldData);
+  return data;
+}
+
+/** A person confirms that a sample fact is true for this business (field omitted: every field of that object). */
+export function confirmPlaceholder(slug, { collection, id, path = '', field = null } = {}, { by = 'staff' } = {}) {
+  const r = siteRow(slug);
+  const drop = node => {
+    if (!isObj(node) || node.placeholder == null) throw err(`nothing to confirm at ${collection}/${id} ${path || '(item)'}`, 404);
+    if (field && Array.isArray(node.placeholder)) { node.placeholder = node.placeholder.filter(f => f !== field); if (!node.placeholder.length) delete node.placeholder; }
+    else delete node.placeholder;
+  };
+  if (collection === 'site') {
+    const base = JSON.parse(r.spec);
+    drop(path ? nodeAt(base, path) : base);
+    db.prepare('UPDATE site_cms_sites SET spec = ?, updated_at = ? WHERE slug = ?').run(JSON.stringify(base), Date.now(), r.slug);
+    return { confirmed: { collection, id, path, field }, by };
+  }
+  if (!COLLECTIONS.includes(collection)) throw err(`collection must be site or one of ${COLLECTIONS.join(', ')}`);
+  const row = db.prepare('SELECT data FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, idOf(id));
+  if (!row) throw err(`no ${collection} item ${id}`, 404);
+  const data = JSON.parse(row.data);
+  drop(path ? nodeAt(data, path) : data);
+  db.prepare('UPDATE site_cms_items SET data = ?, updated_at = ?, updated_by = ? WHERE site = ? AND collection = ? AND id = ?').run(JSON.stringify(data), Date.now(), String(by).slice(0, 120), r.slug, collection, idOf(id));
+  db.prepare('UPDATE site_cms_sites SET updated_at = ? WHERE slug = ?').run(Date.now(), r.slug);
+  return { confirmed: { collection, id: idOf(id), path, field }, by };
 }
 
 export function getSite(slug) {
@@ -190,7 +255,8 @@ export function saveItem(slug, collection, id, data, { by = 'staff', position = 
   const row = { ...data, id };
   if (collection === 'pages') ensureSectionIds(row);
   const t = Date.now();
-  const existing = db.prepare('SELECT position FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, id);
+  const existing = db.prepare('SELECT position, data FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, id);
+  if (existing) settlePlaceholders(JSON.parse(existing.data), row);
   const pos = position ?? existing?.position ?? ((db.prepare('SELECT MAX(position) m FROM site_cms_items WHERE site = ? AND collection = ?').get(r.slug, collection)?.m ?? -1) + 1);
   db.prepare(`INSERT INTO site_cms_items (site, collection, id, data, position, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(site, collection, id) DO UPDATE SET data = excluded.data, position = excluded.position, updated_at = excluded.updated_at, updated_by = excluded.updated_by`)
@@ -448,10 +514,13 @@ export async function publish(slug, { gate = { lighthouse: true }, requestedBy =
   const r = siteRow(slug);
   const rel = join(siteDir(r.slug), 'releases');
   mkdirSync(rel, { recursive: true });
+  // sample facts nobody confirmed and strings still in another language never go live (the preview shows both)
+  const blocked = publishProblems(assembleSpec(r.slug));
+  if (blocked.length) { const e = err(`publish blocked: ${blocked.length} item(s) need a person first (see problems; each names its fix). The first: ${blocked[0]}`, 409); e.problems = blocked; throw e; }
   const outDir = join(rel, String(Date.now()));
   let build, gateResult;
   try {
-    build = await buildSite(assembleSpec(r.slug), { outDir, baseDir: r.base_dir, allowPath: confine(r.base_dir) });
+    build = await buildSite(assembleSpec(r.slug), { outDir, baseDir: r.base_dir, allowPath: confine(r.base_dir), publish: true });
     gateResult = await runQualityGate(outDir, { lighthouse: gate?.lighthouse !== false });
     if (!gateResult.ok) { const e = err(`quality gate failed: ${gateResult.failures.slice(0, 5).join('; ')}`, 422); e.gate = gateResult; throw e; }
   } catch (e) { rmSync(outDir, { recursive: true, force: true }); throw e; }
@@ -546,6 +615,8 @@ export function installSiteCmsRoutes(app) {
   app.get('/api/sites/cms/:slug', route((req, res) => res.json(getSite(req.params.slug))));
   app.get('/api/sites/cms/:slug/spec', route((req, res) => res.json(assembleSpec(req.params.slug))));
   app.get('/api/sites/cms/:slug/section-types', route((req, res) => res.json({ fields: SECTION_FIELDS, addable: ADDABLE_SECTIONS, all: SECTION_TYPES })));
+  // a person confirms a sample fact from the review list (registered before the generic /:collection/:id routes)
+  app.post('/api/sites/cms/:slug/review/confirm', route((req, res) => res.json(confirmPlaceholder(req.params.slug, req.body || {}, { by: who(req) }))));
   // pages and sections (registered before the generic /:collection/:id routes)
   app.patch('/api/sites/cms/:slug/pages/:page/sections/:sid', route((req, res) => res.json(updateSection(req.params.slug, req.params.page, req.params.sid, req.body?.set, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/pages/:page/sections', route((req, res) => res.status(201).json(addSection(req.params.slug, req.params.page, req.body || {}, { by: who(req) }))));

@@ -4,6 +4,14 @@
 // They are approximations for ordering clinics by straight-line distance, not addresses or routes, and the page says
 // so. Add a region by adding a table; a site picks one with clinicFinder.nearby = { table: '<id>' } (or nearby: true,
 // which picks the table holding most of the clinics' postal codes).
+//
+// Coverage (2026-12-07): only the Phoenix demo table ships; no US-wide centroid data was on disk to build one from.
+// With nearby: true (the brief default) and no table covering every clinic, the build turns distance sort off and says
+// so in its warnings; it never fails for that. An explicit nearby: { table } that does not cover a clinic still fails.
+// To add US coverage: take the Census Bureau ZCTA Gazetteer file (2020_Gaz_zcta_national.txt: GEOID, INTPTLAT,
+// INTPTLONG; public domain), round to 3 decimals and add one table per state or metro here, keyed by 5-digit ZIP:
+//   'us-or': { label: 'Oregon (approximate ZIP centroids)', unit: 'mi', zips: { 97204: [45.518, -122.676], … } }
+// A national table is about 33,000 entries (~400 KB gzip); load it lazily if it is added. Or give clinics geo { lat, lng }.
 export const ZIP_TABLES = {
   'us-az-phoenix': {
     label: 'Phoenix metro, Arizona (approximate ZIP centroids)', unit: 'mi',

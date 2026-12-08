@@ -136,6 +136,10 @@ test('clinic finder: ZIP sort from a bundled centroid table, clinics carry coord
   assert.equal(pickZipTable(true, ['85004', '85282']).id, 'us-az-phoenix');
   assert.ok(Object.keys(ZIP_TABLES['us-az-phoenix'].zips).length >= 40);
   const away = clone(clinic); away.pages.find(p => p.id === 'clinics').sections[1].items[2].address.postalCode = '10001';
+  // automatic table (nearby: true): a clinic outside it turns distance sort off with a warning; an explicit table refuses
+  const auto = await buildSite(clone(away), { outDir: join(ROOT, 'zip-auto'), baseDir: IMG });
+  assert.ok(auto.warnings.some(w => /sort by distance is off: no bundled postal-code table covers north \(10001\)/.test(w)), auto.warnings.join('\n'));
+  away.pages.find(p => p.id === 'clinics').sections[1].nearby = { table: 'us-az-phoenix' };
   await fails(away, /postal code "10001" is not in us-az-phoenix; give the clinic geo/);
   const okGeo = clone(away); okGeo.pages.find(p => p.id === 'clinics').sections[1].items[2].geo = { lat: 40.75, lng: -73.99 };
   await buildSite(okGeo, { outDir: join(ROOT, 'geo'), baseDir: IMG });
