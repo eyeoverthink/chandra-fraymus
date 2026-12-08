@@ -181,6 +181,22 @@ function subjectIdFor(runId) {
   const sub = runId ? runSubjectName.get(runId) : null;
   return sub && typeof sub === 'object' && sub.id != null && String(sub.id).trim() ? String(sub.id).slice(0, 120) : null;
 }
+// The verified subject id is stored on each approval row when the approval is requested (review of round-6 fix A1,
+// I1: the in-memory subject is gone after a restart or once the run ends, and an approved refund then ran with no
+// customer, skipping the cross-customer check). Tools that act on one customer's records refuse an approval whose
+// subject is not held: fail closed.
+const CUSTOMER_BOUND_TOOL = /^(?:support\.|clinic\.appointment\.)/;
+let approvalSubjectCol = false;
+function ensureApprovalSubjectColumn() {
+  if (approvalSubjectCol) return;
+  try {
+    const cols = db.prepare('PRAGMA table_info(approvals)').all().map(c => c.name);
+    if (cols.length && !cols.includes('subject_id')) db.exec('ALTER TABLE approvals ADD COLUMN subject_id TEXT');
+    if (cols.length) approvalSubjectCol = true;
+  } catch (e) { console.error('fleet: approvals subject column:', e.message); }
+}
+/** Tests: forget a run's in-memory subject, as a restart or the run's end does. */
+export function forgetRunSubject(runId) { runSubjectName.delete(runId); }
 /** The conversation's language for fixed replies: the subject's `lang`, else what the person's lines on the thread say. */
 function sessionLanguage(runId, threadId) {
   const sub = runId ? runSubjectName.get(runId) : null;
@@ -856,6 +872,8 @@ async function executeTool(toolName, args, ctx) {
       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`).run(
       approvalId, ctx.runId, ctx.threadId, ctx.userId, approvalId, toolName, JSON.stringify(args), now()
     );
+    const subjectId = subjectIdFor(ctx.runId);
+    if (subjectId) { try { ensureApprovalSubjectColumn(); db.prepare('UPDATE approvals SET subject_id = ? WHERE id = ?').run(subjectId, approvalId); } catch (e) { console.error('fleet: approval subject:', e.message); } }
     broadcastFn('fleet', { type: 'approval_needed', approvalId, tool: toolName });
     return { result: { awaiting_approval: true, approvalId }, evidence: { executed: false, awaiting_approval: true } };
   }
@@ -1532,6 +1550,7 @@ export async function runAgentAndWait(userId, agentId, message, threadId, timeou
 // say what did not happen instead of the run ending silently.
 // `auth` (optional): { via, tokenId } of the bearer token that decided it; recorded in the signed receipt.
 export async function decideApproval(userId, approvalId, approve, auth = null) {
+  ensureApprovalSubjectColumn();
   // Approvals raised by autonomous runs (goal executor, daemon) are stored under user 'system'. The person running
   // Chandra decides those too: until 2026-12-04 the home screen's Approve sent no user, the lookup used 'local' only,
   // and every autonomous approval answered "Approval not found" (three creation.full_pipeline requests waited 9 days).
@@ -1599,15 +1618,18 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   }
 
   const t0 = now();
+  // the customer this approval was raised for: stored on the row, else (an older row) the run's subject if still held
+  const boundCustomer = a.subject_id || subjectIdFor(a.run_id) || null;
   let result;
   try {
     const perm = agent ? checkPermission(agent, a.tool, tool) : { allowed: true };
     if (!tool) result = { error: `tool ${a.tool} is no longer registered` };
     // the manifest is checked again at call time: a deny added after the request was raised still stops it
     else if (!perm.allowed) result = { error: perm.reason };
+    else if (CUSTOMER_BOUND_TOOL.test(a.tool) && !boundCustomer) result = { error: 'the verified customer of this run is no longer held; nothing was done. Ask again in a conversation with a verified customer.' };
     else if (sendFieldsSealed(execArgs)) result = { error: 'the real recipient or message for this approval is no longer held (the server restarted since it was requested); nothing was sent. Ask the agent to prepare it again.' };
     else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, {
-      runId: a.run_id, threadId: a.thread_id, userId: frameOwner, agent, agentId: agent?.id, customerId: subjectIdFor(a.run_id),
+      runId: a.run_id, threadId: a.thread_id, userId: frameOwner, agent, agentId: agent?.id, customerId: boundCustomer,
       approvedBy: 'human', approvedByUserId: frameOwner, approvalId,
     })
       : (tool.run ? tool.run(execArgs, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));

@@ -85,7 +85,8 @@ export function installStaffAlertRoutes(app, getAlerts) {
   const wrap = fn => (req, res, next) => { try { fn(req, res); } catch (e) { next(e); } };
   app.get('/api/fleet/alerts', wrap((req, res) => { const a = getAlerts(); res.json({ open: a.openCount(), alerts: a.list({ open: req.query.open === '1' || req.query.open === 'true', limit: req.query.limit }) }); }));
   app.post('/api/fleet/alerts/:id/ack', wrap((req, res) => {
-    const by = req.principal?.userId || String(req.body?.by || 'staff').slice(0, 120);
+    // who acknowledged: the authenticated principal, never a name from the request body (review M1)
+    const by = req.principal?.userId ? String(req.principal.userId).slice(0, 120) : 'loopback';
     const a = getAlerts().ack(req.params.id, by);
     if (!a) return res.status(404).json({ error: 'no such alert' });
     res.json(a);

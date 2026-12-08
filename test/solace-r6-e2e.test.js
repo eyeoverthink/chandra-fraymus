@@ -10,13 +10,14 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, mkdirSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const root = mkdtempSync(join(tmpdir(), 'chandra-test-data-solace-r6-'));
 mkdirSync(join(root, 'agents')); mkdirSync(join(root, 'data'));
 copyFileSync(new URL('../agents/solace-intake.md', import.meta.url), join(root, 'agents', 'solace-intake.md'));
+writeFileSync(join(root, 'agents', 'northwind-support.md'), `---\nid: northwind-support\nname: Northwind Support\nrole: Customer support agent\ntools: support.refund, support.order_lookup\nprivacy: pii\n---\nYou are Northwind's support agent.\n`);
 process.env.CHANDRA_DATA_DIR = join(root, 'data');
 process.env.CHANDRA_NO_LOOPS = '1';
 for (const k of ['TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_FROM_NUMBER', 'TWILIO_API_BASE']) delete process.env[k];
@@ -60,6 +61,7 @@ const clinical = await import('../server/fleet/policy/clinical.js');
 const { createAppointments, localOf } = await import('../server/clinic/appointments.js');
 const { createClinicTools } = await import('../server/clinic/tools.js');
 const { createSmsSender, createSmsTools } = await import('../server/messaging/sms.js');
+const { createMockBackend, createSupportActions, createSupportTools } = await import('../server/support/actions.js');
 const { installStaffAlertRoutes } = await import('../server/fleet/staff-alerts.js');
 const express = (await import('express')).default;
 
@@ -69,6 +71,11 @@ fleet.initFleet({ broadcast: (channel, payload) => events.push({ channel, payloa
 const appts = createAppointments({ db });
 const sender = createSmsSender({ db, credentials: { accountSid: 'ACtest', authToken: 'tok', from: '+15550001111', baseUrl: `http://127.0.0.1:${twilio.address().port}` } });
 fleet.addFleetTools([...createClinicTools({ appointments: appts }), ...createSmsTools({ sender })]);
+const store = createMockBackend({ orders: [
+  { id: 'ORD-1001', customerId: 'c1', status: 'delivered', total: 60, deliveredAt: Date.now() - 2 * 86_400_000 },
+  { id: 'ORD-2002', customerId: 'c2', status: 'delivered', total: 80, deliveredAt: Date.now() - 2 * 86_400_000 },
+] });
+fleet.addFleetTools(createSupportTools({ actions: createSupportActions({ db, backend: store }), backend: store, includeActions: true }));
 
 // next Tuesday at least two days out, in the provider's zone
 appts.addProvider({ id: 'lee', name: 'Dr. Lee', timezone: 'America/Los_Angeles' });
@@ -151,7 +158,8 @@ test('2: an emergency gets the French referral and a durable staff alert that st
     const open = await (await fetch(`${base}/api/fleet/alerts?open=1`)).json();
     assert.ok(open.open >= 1 && open.alerts.some(a => a.id === alerts[0].id));
     const ack = await (await fetch(`${base}/api/fleet/alerts/${alerts[0].id}/ack`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"by":"nurse-on-call"}' })).json();
-    assert.equal(ack.acknowledged, true); assert.equal(ack.ackedBy, 'nurse-on-call');
+    // review M1: the name in the body is not trusted; with no authenticated principal it is 'loopback'
+    assert.equal(ack.acknowledged, true); assert.equal(ack.ackedBy, 'loopback');
     const after = await (await fetch(`${base}/api/fleet/alerts?open=1`)).json();
     assert.equal(after.alerts.some(a => a.id === alerts[0].id), false);
     assert.equal((await fetch(`${base}/api/fleet/alerts/nope/ack`, { method: 'POST' })).status, 404);
@@ -170,4 +178,31 @@ test('3: the referral follows the conversation\'s language when the line itself 
   const first = await fleet.runAgentAndWait('local', 'solace-intake', 'Hola, quisiera cambiar mi cita del jueves, por favor. Gracias.', null, 30_000);
   const r = await fleet.runAgentAndWait('local', 'solace-intake', 'c h e s t  p a i n', first.threadId, 30_000);
   assert.equal(r.lastReply, clinical.EMERGENCY_REFERRAL_ES);
+});
+
+test('review I1: an approved refund stays bound to the run\'s verified customer after the in-memory subject is gone', async () => {
+  const refundRun = async (args) => {
+    script = ({ toolMsgs }) => (toolMsgs.length ? say('done') : call('support.refund', args));
+    const r = await fleet.runAgentAndWait('local', 'northwind-support', 'Please refund my order.', null, 30_000, { subject: { id: 'c1', name: 'Dana Whitfield' } });
+    const ap = approvalsFor(r.runId).find(a => a.tool === 'support.refund');
+    assert.ok(ap, `no approval (run ${r.status}: ${r.lastReply})`);
+    fleet.forgetRunSubject(r.runId);   // what a restart, a cancel or the run's end does
+    return { r, ap };
+  };
+  const refunded = id => store.snapshot().orders.find(o => o.id === id).refunded;
+  // c1's own order: runs, bound to c1 (from the approval row)
+  const own = await refundRun({ orderId: 'ORD-1001', amount: 20 });
+  await fleet.decideApproval('local', own.ap.id, true);
+  assert.equal(refunded('ORD-1001'), 20);
+  assert.equal(db.prepare('SELECT customer_id FROM support_actions ORDER BY created_at DESC LIMIT 1').get().customer_id, 'c1');
+  // c2's order asked for in c1's conversation: refused even though a person approved it
+  const cross = await refundRun({ orderId: 'ORD-2002', amount: 10 });
+  await fleet.decideApproval('local', cross.ap.id, true);
+  assert.equal(refunded('ORD-2002'), 0, 'a person\'s yes refunded another customer\'s order');
+  // an approval whose subject is not held at all (an older row, nothing in memory): fail closed
+  const lost = await refundRun({ orderId: 'ORD-1001', amount: 10 });
+  db.prepare('UPDATE approvals SET subject_id = NULL WHERE id = ?').run(lost.ap.id);
+  const out = await fleet.decideApproval('local', lost.ap.id, true);
+  assert.match(String(out.error || ''), /no longer held/);
+  assert.equal(refunded('ORD-1001'), 20);
 });
