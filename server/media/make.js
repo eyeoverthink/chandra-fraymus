@@ -1200,6 +1200,11 @@ export function installMakeRoutes(app) {
       res.status(r.accepted ? 202 : r.reason === 'queue_full' ? 429 : 422).json(r);
     } catch (e) { if (e.status === 400 || e.status === 404) return res.status(e.status).json({ error: e.message }); throw e; }
   }));
+  // before :id — otherwise "jobs" is treated as a job id
+  app.get('/api/studio/create/jobs', route((req, res) => {
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 40));
+    res.json({ jobs: listCreations(limit) });
+  }));
   app.post('/api/studio/create/:id/cancel', route((req, res) => res.json(cancelCreation(req.params.id))));
   app.get('/api/studio/create/:id', route((req, res) => { const j = getCreation(req.params.id); if (!j) return res.status(404).json({ error: 'no such job' }); res.json(j); }));
 }

@@ -2,12 +2,15 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import CreationPanel from './CreationPanel.jsx';
 import PackageReview from './PackageReview.jsx';
 import { reviewableJobs } from './packageReview.js';
+import { buildMakerBody, musicOptions, voiceOptions } from './creationStudio.js';
 
 /**
  * Creation Studio: every maker Chandra has, in one panel. Choices (looks, recipes, camera moves, chains, series) are
  * read from the server, so the panel always offers what the system can actually make. Each launch returns a job;
  * the job is polled until it ends, and whatever it made (shelf files, pages) is shown and linked.
- * The old script-only "creation pipeline" (brief → script → shot plan, no file made) stays as the last tab.
+ * Commercials and song releases open the package director bay (review → approve → zip). Brand kit fields (logo,
+ * product, music, voice) are controllable inputs on the commercial maker.
+ * The old script-only planner (brief → script → shot plan, no file made) stays as the last tab.
  */
 
 const SERVER = `${window.location.protocol}//${window.location.hostname}:8787`;
@@ -91,6 +94,19 @@ const MAKERS = [
     fields: [{ key: 'request', label: 'The music', type: 'area', required: true, placeholder: 'a 60 second warm indie folk song about a lighthouse keeper' },
       { key: 'seconds', label: 'Seconds', type: 'number', min: 10, max: 240, value: 60 },
       { key: 'instrumental', label: 'Instrumental (no singing)', type: 'bool' }] },
+  { id: 'commercial', group: 'Packages', label: 'Commercial package', about: 'One brief → voiced spot with music bed, three shapes (16:9 / 9:16 / 1:1), 15 s cut-downs, captions, measured loudness. Brand kit: logo, product picture, music bed, voice. Review → approve → zip when done.',
+    endpoint: '/api/studio/create', status: id => `/api/studio/create/${id}`,
+    fields: [{ key: 'request', label: 'Brief', type: 'area', required: true, placeholder: 'a 30 second spot for Northlight bikes: ride farther on one charge' },
+      { key: 'seconds', label: 'Seconds', type: 'number', min: 10, max: 120, value: 30 },
+      { key: 'brand', label: 'Brand name', type: 'text', placeholder: 'Northlight' },
+      { key: 'logo', label: 'Logo (shelf)', type: 'shelf', kinds: ['image'] },
+      { key: 'product', label: 'Product picture (shelf)', type: 'shelf', kinds: ['image'] },
+      { key: 'music', label: 'Music bed (finished song)', type: 'select', options: 'musicJobs', blank: 'synth bed on this PC' },
+      { key: 'voice', label: 'Voice', type: 'select', options: 'voices' }] },
+  { id: 'release', group: 'Packages', label: 'Song release package', about: 'A finished song → master, lossless original, 15/30 s cut-downs (audio + 9:16), lyric video, signed clearance. Review → approve → zip when done.',
+    endpoint: '/api/studio/create', status: id => `/api/studio/create/${id}`,
+    fields: [{ key: 'song', label: 'Finished song', type: 'select', options: 'musicJobs', required: true },
+      { key: 'request', label: 'Release note (optional)', type: 'area', placeholder: 'release of this song with lyric video' }] },
   { id: 'avatar', group: '3-D', label: '3-D character', about: 'A character painted (or a shelf picture) rebuilt as a 3-D model on fraymus-home, filmed turning in any look.',
     endpoint: '/api/looks/avatar', status: id => `/api/looks/jobs/${id}`, consent: true,
     fields: [{ key: 'prompt', label: 'The character', type: 'area', placeholder: 'a small friendly robot explorer with a red scarf and a backpack' },
@@ -133,11 +149,11 @@ export default function CreationStudio() {
   useEffect(() => {
     let tries = 0, stop = false, t = null;
     const get = u => fetch(u).then(r => r.ok ? r.json() : null).catch(() => null);
-    const load = () => Promise.all([get('/api/studio/create'), get('/api/looks'), get('/api/episodes'), get('/api/make-chains'), get('/api/series')]).then(([make, looks, ep, ch, se]) => {
+    const load = () => Promise.all([get('/api/studio/create'), get('/api/looks'), get('/api/episodes'), get('/api/make-chains'), get('/api/series'), get('/api/music?limit=40'), get('/api/studio/create/jobs?limit=40')]).then(([make, looks, ep, ch, se, music, jobList]) => {
       if (stop) return;
       if (!make || !looks) { tries++; setLoadNote(tries < 15 ? 'Waiting for Chandra to answer…' : 'Chandra is not answering: the lists below are empty until it does.'); if (tries < 15) t = setTimeout(load, 4000); return; }
       setLoadNote(null);
-      setRecent(reviewableJobs(make?.jobs));
+      setRecent(reviewableJobs(jobList?.jobs || make?.jobs));
       setChoices({
       makeStyles: make?.wired?.styles || [],
       looks: (looks?.looks || []).map(l => ({ value: l.id, label: l.label })),
@@ -148,6 +164,8 @@ export default function CreationStudio() {
       episodeLooks: ep?.looks || ['flat', 'stick'],
       chains: (ch?.chains || []).map(c => ({ value: c.id, label: c.name })),
       series: (se?.series || []).map(s => ({ value: s.id, label: s.name })),
+      musicJobs: musicOptions(music?.songs),
+      voices: voiceOptions({ voiceStudio: make?.voiceStudio }),
       });
       for (const k of ['image', 'video']) get(`/api/hermes/artifacts?kind=${k}&limit=60`).then(d => setShelf(p => ({ ...p, [k]: (d?.artifacts || []).map(i => ({ value: i.id, label: `${(i.title || i.id).slice(0, 60)} — ${i.id}` })) })));
     });
@@ -168,19 +186,14 @@ export default function CreationStudio() {
     setErr(null);
     const missing = maker.fields.filter(f => f.required && !String(form[f.key] ?? '').trim());
     if (missing.length) { setErr(`Fill in: ${missing.map(f => f.label).join(', ')}`); return; }
-    const body = {};
-    for (const f of maker.fields) {
-      const v = form[f.key];
-      if (v === undefined || v === '' || v === false) continue;
-      body[f.key] = f.type === 'number' ? Number(v) : v;
-    }
-    if (maker.consent && form.realFace) { body.realFace = true; body.consent = !!form.consent; }
+    const body = buildMakerBody(maker, form);
     try {
       const res = await fetch(maker.endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const text = await res.text(); let data; try { data = JSON.parse(text); } catch { data = { error: `HTTP ${res.status}: ${text.slice(0, 160)}` }; }
-      if (!res.ok || data.error) { setErr(data.error || `HTTP ${res.status}`); return; }
+      if (!res.ok || data.error || data.accepted === false) { setErr(data.error || data.message || `HTTP ${res.status}`); return; }
       const id = data.id || data.job?.id || data.runId;
-      setJobs(j => [{ maker: maker.id, label: maker.label, id, request: body.request || body.prompt || body.premise || body.input || body.edit || body.file, status: data.status || 'queued', stage: data.stage || '', record: data, inputs: [body.file].filter(Boolean) }, ...j].slice(0, 30));
+      setJobs(j => [{ maker: maker.id, label: maker.label, id, request: body.request || body.prompt || body.premise || body.input || body.edit || body.file || body.song, status: data.status || 'queued', stage: data.stage || '', record: data, inputs: [body.file, form.logo, form.product].filter(Boolean) }, ...j].slice(0, 30));
+      if (maker.id === 'commercial' || maker.id === 'release') setReviewId(null);
     } catch (e) { setErr(`Could not reach Chandra (${e.message})`); }
   };
 
@@ -209,7 +222,7 @@ export default function CreationStudio() {
   return (
     <div style={{ padding: 20, color: '#e0e0e8' }}>
       <h2 style={{ fontSize: 19, fontWeight: 700, color: '#a78bfa', margin: '0 0 4px' }}>Creation Studio</h2>
-      <p style={{ fontSize: 12, color: '#777', margin: '0 0 14px' }}>Every maker Chandra has. Each runs as a job; what it makes lands on the shelf (Library) and is linked here when it is done.</p>
+      <p style={{ fontSize: 12, color: '#777', margin: '0 0 14px' }}>Primary Make path. Each run is a job; finished work lands on the Library shelf. Commercials and song releases open the package bay below for review → approve → zip.</p>
       {loadNote && <p style={{ fontSize: 12, color: '#f59e0b', margin: '0 0 10px' }}>{loadNote}</p>}
 
       {GROUPS.map(g => (

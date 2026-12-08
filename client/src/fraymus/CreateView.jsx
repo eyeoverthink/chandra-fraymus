@@ -43,8 +43,8 @@ export default function CreateView() {
   return (
     <section className="create">
       <header>
-        <h1>Create</h1>
-        <p>Two Chandra creation stages, saved with provenance. Nothing here publishes, posts, or spends.</p>
+        <h1>Briefs &amp; scripts</h1>
+        <p>Text presets only (research brief, short-video script), saved with provenance. Nothing here publishes, posts, spends, or makes media — use Creation Studio for films, commercials, music, and packages.</p>
       </header>
       {error && <p className="warn banner">{error}</p>}
       <div className="preset-grid">

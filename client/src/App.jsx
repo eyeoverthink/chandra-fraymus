@@ -15,21 +15,35 @@ import LibraryView from './nexus/LibraryView.jsx';
 import DetailDrawer from './nexus/DetailDrawer.jsx';
 import YinStudioDock from './nexus/YinStudioDock.jsx';
 import FraymusApp from './fraymus/FraymusApp.jsx';
+import CreationStudio from './panels/CreationStudio.jsx';
 import orbLogo from './assets/fraymus-orb-96.png';
 
 const ManifestationPlane = lazy(() => import('./nexus/ManifestationPlane.jsx'));
 
 const VIEWS = [
   { id: 'fraymus', label: 'F.R.A.Y.M.U.S.', icon: '◎' },
+  { id: 'create', label: 'Creation Studio', icon: '✦' },
   { id: 'command', label: 'Command Center', icon: '◈' },
-  { id: 'constellation', label: 'Constellation', icon: '✦' },
+  { id: 'constellation', label: 'Constellation', icon: '✧' },
   { id: 'canvas', label: 'Canvas', icon: '⬡' },
   { id: 'library', label: 'Library', icon: '▤' },
-  { id: 'yin-studio', label: 'Yin Studio', icon: '☯' },
+  { id: 'yin-studio', label: 'Sovereign Bridge', icon: '☯' },
   { id: 'manifold', label: 'Manifold', icon: '◬' },
 ];
 
 const NAV_GROUPS = [
+  {
+    id: 'create', label: 'Create', icon: '✦', color: '#a78bfa',
+    items: [
+      { view: 'create', title: 'Creation Studio', icon: '✦', label: 'Creation Studio' },
+      { panel: 'media', title: 'Media tools', icon: '▶', label: 'Media tools' },
+      { panel: 'site-cms', title: 'Site CMS', icon: '🌐', label: 'Site CMS' },
+      { panel: 'app-builds', title: 'App Builds', icon: '🧱', label: 'App Builds' },
+      { panel: 'cast', title: 'Cast', icon: '☺', label: 'Cast' },
+      { panel: 'bands', title: 'Bands', icon: '♫', label: 'Bands' },
+      { panel: 'repurpose', title: 'Repurpose', icon: '⟳', label: 'Repurpose' },
+    ],
+  },
   {
     id: 'intelligence', label: 'Intelligence', icon: '⚡', color: '#c084fc',
     items: [
@@ -61,8 +75,6 @@ const NAV_GROUPS = [
       { panel: 'run-history', title: 'Run History', icon: '▶️', label: 'Run History' },
       { panel: 'pulse', title: 'System Pulse', icon: '💓', label: 'Pulse' },
       { panel: 'evolution', title: 'Evolution Log', icon: '🔬', label: 'Evolution' },
-      { panel: 'site-cms', title: 'Site CMS', icon: '🌐', label: 'Site CMS' },
-      { panel: 'app-builds', title: 'App Builds', icon: '🧱', label: 'App Builds' },
     ],
   },
   {
@@ -91,7 +103,7 @@ const NAV_GROUPS = [
   },
 ];
 
-function NavGroup({ group, openDrawer, isOpen, onToggle, onClose }) {
+function NavGroup({ group, openDrawer, onNavigate, isOpen, onToggle, onClose }) {
   const ref = useRef(null);
   useEffect(() => {
     if (!isOpen) return;
@@ -124,7 +136,11 @@ function NavGroup({ group, openDrawer, isOpen, onToggle, onClose }) {
           boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
         }}>
           {group.items.map(item => (
-            <button key={item.panel} onClick={() => { openDrawer(item.panel, item.title); onClose(); }}
+            <button key={item.panel || item.view} onClick={() => {
+              if (item.view) onNavigate?.(item.view);
+              else openDrawer(item.panel, item.title);
+              onClose();
+            }}
               style={{
                 display: 'flex', alignItems: 'center', gap: 8, width: '100%',
                 padding: '8px 14px', border: 'none', background: 'transparent',
@@ -204,7 +220,7 @@ export default function App() {
     if (action === 'pulse') { setDrawer({ panel: 'pulse', title: 'System Pulse' }); return; }
     if (action === 'leaderboard') { setDrawer({ panel: 'leaderboard', title: 'Agent Leaderboard' }); return; }
     if (action === 'collab') { setDrawer({ panel: 'collab', title: 'Agent Collaboration' }); return; }
-    if (action === 'creation') { setDrawer({ panel: 'creation', title: 'Creation Pipeline' }); return; }
+    if (action === 'creation') { setView('create'); setDrawer(null); return; }
     if (action === 'nerve-center') { setDrawer({ panel: 'nerve-center', title: 'Intelligence Nerve Center' }); return; }
     if (action === 'distribution') { setDrawer({ panel: 'distribution', title: 'Social Distribution' }); return; }
     if (action === 'analytics') { setDrawer({ panel: 'analytics', title: 'Analytics Feedback' }); return; }
@@ -295,7 +311,7 @@ export default function App() {
           <ProtocolSelector />
           <GlobalSearch onOpenDrawer={openDrawer} onNavigate={setView} externalOpen={searchOpen} onExternalClose={() => setSearchOpen(false)} />
           {NAV_GROUPS.map(g => (
-            <NavGroup key={g.id} group={g} openDrawer={openDrawer}
+            <NavGroup key={g.id} group={g} openDrawer={openDrawer} onNavigate={(v) => { setView(v); closeDrawer(); }}
               isOpen={openGroup === g.id}
               onToggle={() => setOpenGroup(prev => prev === g.id ? null : g.id)}
               onClose={() => setOpenGroup(null)}
@@ -328,6 +344,11 @@ export default function App() {
             <FraymusApp wsStatus={wsStatus} />
           </ErrorBoundary>
         )}
+        {view === 'create' && (
+          <ErrorBoundary label="Creation Studio">
+            <CreationStudio />
+          </ErrorBoundary>
+        )}
         {view === 'command' && (
           <ErrorBoundary label="Command Center">
             <CommandCenter health={health} wsEvent={wsEvent} onOpenDrawer={openDrawer} onNavigate={setView} />
@@ -349,7 +370,7 @@ export default function App() {
           </ErrorBoundary>
         )}
         {view === 'yin-studio' && (
-          <ErrorBoundary label="Yin Studio">
+          <ErrorBoundary label="Sovereign Bridge">
             <YinStudioDock />
           </ErrorBoundary>
         )}

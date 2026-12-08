@@ -17,7 +17,7 @@ const WIDGETS = [
   { id: 'health', label: 'Health Monitor', icon: '♥', color: '#ef4444', panel: 'health' },
   { id: 'media', label: 'Media tools', icon: '▶', color: '#14b8a6', panel: 'media' },
   { id: 'forge', label: 'Forge + Synth', icon: '⚡', color: '#f59e0b', panel: 'forge' },
-  { id: 'creation', label: 'Creation', icon: '✦', color: '#a78bfa', panel: 'creation' },
+  { id: 'creation', label: 'Creation Studio', icon: '✦', color: '#a78bfa', action: 'create' },
   { id: 'email', label: 'Email', icon: '✉', color: '#60a5fa', panel: 'email' },
   { id: 'cast', label: 'Cast', icon: '☺', color: '#f472b6', panel: 'cast' },
   { id: 'bands', label: 'Bands', icon: '♫', color: '#a78bfa', panel: 'bands' },
@@ -277,6 +277,7 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
 
   const handleClick = (w) => {
     if (w.action === 'canvas') onNavigate?.('canvas');
+    else if (w.action === 'create') onNavigate?.('create');
     else if (w.panel) onOpenDrawer?.(w.panel, w.label);
   };
 
