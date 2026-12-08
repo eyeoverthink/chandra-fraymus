@@ -51,10 +51,11 @@ export function refPrompts(n = 5) {
   return Array.from({ length: Math.max(1, Math.min(REF_SCENES.length, n)) }, (_, i) => styled(REF_SCENES[i], 'crowd, many characters'));
 }
 
-// A sheet prompt: the written style first (it holds even with a series that has no style), then the series blocks.
+// A sheet prompt in the series' own STYLE/FINISH when it has them (a cartoon series made by the style job holds the
+// written style in its STYLE already), else in the written style; the written exclusions always apply.
 const sheet = (body, series, negative, size) => {
-  const base = styled(body, negative);
-  return { ...withSeries(base.prompt, base.negative, series), ...size };
+  const base = series?.style ? withSeries(body, [negative, SITCOM_2D.exclusions].filter(Boolean).join(', '), series) : styled(body, negative);
+  return { ...base, ...size };
 };
 export const SHEET_GREY = 'plain flat mid-grey background';
 export function characterSheetPrompt(desc, series) {
