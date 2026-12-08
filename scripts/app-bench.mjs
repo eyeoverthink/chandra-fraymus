@@ -101,8 +101,10 @@ for (const name of (await fs.readdir(path.join(ROOT, 'specs'))).filter(n => n.en
 }
 
 let calls = [];
+// node:http, like the provider's default: Node's fetch would give up on a first, model-loading call after 300 s (r6)
+const { httpFetch } = await load('intelligence/http-fetch.js');
 const countingFetch = async (url, init) => {
-  const t0 = Date.now(); const res = await fetch(url, init);
+  const t0 = Date.now(); const res = await httpFetch(url, init);
   let usage = {};
   try { const j = await res.clone().json(); usage = { in: j.prompt_eval_count ?? 0, out: j.eval_count ?? 0, tools: j.message?.tool_calls?.length ?? 0, model: j.model }; } catch { /* not JSON */ }
   calls.push({ status: res.status, ms: Date.now() - t0, ...usage });
@@ -111,7 +113,8 @@ const countingFetch = async (url, init) => {
 const provider = createPoolProvider({ runOnPool: pool.runOnPool, promptContext: pool.promptContext, learnSpeed: pool.learnSpeed, fetchImpl: countingFetch });
 const db = new DatabaseSync(path.join(DATA, 'agent.db'));
 const agent = createAgentService({ db, workspace: WS, fetchImpl: fetch, pool: provider });
-const builder = createAppBuilder({ db, agent, pollMs: 1000 });
+// a model swap happens only when the operator ran this with CHANDRA_ALLOW_MODEL_SWAP=1 (the pool refuses otherwise)
+const builder = createAppBuilder({ db, agent, pollMs: 1000, modelPool: { requestModelSwap: pool.requestModelSwap, releaseModelSwap: pool.releaseModelSwap } });
 const DONE = new Set(['rejected', 'completed', 'completed_tests_failing', 'completed_with_failures', 'failed', 'cancelled', 'interrupted']);
 
 const results = [];
@@ -157,6 +160,13 @@ for (const { name, spec } of specs) {
   row.seconds = Math.round((Date.now() - t0) / 1000);
   row.modelCalls = calls.length; row.tokensIn = calls.reduce((s, c) => s + (c.in || 0), 0); row.tokensOut = calls.reduce((s, c) => s + (c.out || 0), 0);
   row.modelsSeen = [...new Set(calls.map(c => c.model).filter(Boolean))];
+  // r6: what the builder did itself (starter files, CommonJS rewrites, "create X" steps, small-context retries)
+  if (build) {
+    const ms = build.result?.milestones ?? [];
+    row.builder = { starter: build.result?.starter?.written ?? null, esmFixups: ms.flatMap(m => m.esmFixups ?? []), createSteps: ms.filter(m => m.createStep).map(m => ({ m: m.index + 1, ...m.createStep })),
+      compactRetries: ms.filter(m => m.compactContext).map(m => ({ m: m.index + 1, attempt: m.attempt, goalChars: m.compactContext.goalChars })), modelSwap: build.plan?.modelSwap ?? null };
+  }
+  row.poolStats = (({ coldLoads, loadingNotDown, swaps }) => ({ coldLoads, loadingNotDown, swaps }))(pool.modelPoolStatus());
   // hidden acceptance: after the build is finished; nothing of it goes back to the model
   row.acceptance = await acceptance(name, path.join(WS, name));
   row.pass = row.acceptance.pass === true;

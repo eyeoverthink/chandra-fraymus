@@ -15,11 +15,19 @@ import { AgentError, fail } from './schema.js';
 import { assertLocalModel } from './provider.js';
 import { fitPrompt, promptBudget } from '../fleet/prompt-budget.js';
 import { sanitizeOllamaContent, sanitizeDeep } from '../fraymus/intelligence/ollama-sanitize.js';
+import { httpFetch } from '../intelligence/http-fetch.js';
+
+// Time limits (gauntlet r5 app bench: qwen3:32b planning hit the fixed 240 s while the model was still loading, and the
+// pool rested the machine). timeoutMs is the NORMAL limit of one call. The pool adds its load allowance
+// (MODEL_POOL_LOAD_ALLOWANCE_MS, default 15 min) to the first call to a model that machine has not answered with
+// recently, watches that machine while the model loads, and never marks it down for a model that is still loading.
+// The default fetch is node:http: Node's fetch gives up waiting for headers after 300 s, and a non-streamed reply sends
+// its headers only when it is complete.
 
 export const POOL_DEFAULT_MODEL = 'pool:default';
 const LABEL = 'agent-durable';
 
-export function createPoolProvider({ runOnPool, promptContext, learnSpeed, fetchImpl = fetch, perCallMaxOutputTokens = 4096, timeoutMs = 240_000 } = {}) {
+export function createPoolProvider({ runOnPool, promptContext, learnSpeed, fetchImpl = httpFetch, perCallMaxOutputTokens = 4096, timeoutMs = 240_000 } = {}) {
   if (typeof runOnPool !== 'function') fail('invalid_provider', 'The pool provider needs runOnPool');
   const poolModel = model => (!model || model === POOL_DEFAULT_MODEL ? null : model);
   const inspectModel = async model => {
@@ -60,9 +68,9 @@ export function createPoolProvider({ runOnPool, promptContext, learnSpeed, fetch
       let answered;
       try {
         answered = await runOnPool({ model: poolModel(model), priority: 'agent_run', label: LABEL, timeoutMs, promptChars, maxTokens: perCall },
-          async ({ url, model: chosen, think, timeoutMs: limit, keepAlive, name, ctx }) => {
+          async ({ url, model: chosen, think, timeoutMs: limit, keepAlive, name, ctx, signal: watched }) => {
             if (signal?.aborted) throw Object.assign(new Error('cancelled'), { started: true });
-            const deadline = AbortSignal.timeout(limit), combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
+            const deadline = AbortSignal.timeout(limit), combined = AbortSignal.any([deadline, ...(signal ? [signal] : []), ...(watched ? [watched] : [])]);
             const response = await fetchImpl(`${url}/api/chat`, { method: 'POST', redirect: 'error', signal: combined, headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ ...body, model: chosen, options: { ...body.options, ...(ctx ? { num_ctx: ctx } : {}) }, ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
             if (!response.ok) throw new Error(`Ollama ${response.status}: ${String(await response.text().catch(() => '')).slice(0, 200)}`);

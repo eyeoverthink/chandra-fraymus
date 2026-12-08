@@ -138,7 +138,7 @@ const PLAN = { name: 'r4', milestones: [
   { title: 'Tests', kind: 'tests', goal: 'node:test tests', paths: ['test/app.test.js'] }] };
 async function runBuild(t, pool, request = {}) {
   const f = await service(t, pool);
-  const builder = createAppBuilder({ db: f.db, agent: f.agent, pollMs: 10, checkSyntax: async () => ({ ok: true }), npm: async () => ({ ok: true, exitCode: 0, stdout: '# pass 1', stderr: '' }) });
+  const builder = createAppBuilder({ db: f.db, agent: f.agent, pollMs: 10, starter: false, checkSyntax: async () => ({ ok: true }), npm: async () => ({ ok: true, exitCode: 0, stdout: '# pass 1', stderr: '' }) });
   f.onCleanup(() => builder.close());
   const build = await builder.create({ spec: 'A tiny app with one test, Node built-ins only.', project: 'r4', ...request });
   builder.approve(build.id, { approved: true });
@@ -165,7 +165,7 @@ test('every milestone prompt carries package.json "type"; no-mode writes pass; a
   assert.equal(finished.result.milestones.length, 2);
 });
 
-test('a milestone that writes require() into a "type":"module" app fails its check and is retried with the problem named', { skip: !gitAvailable && 'git is not installed' }, async t => {
+test('a milestone that writes require() into a "type":"module" app is fixed up by the builder (r6), reported, and passes without a retry', { skip: !gitAvailable && 'git is not installed' }, async t => {
   const pool = fakePool(body => {
     if (/You plan software builds/.test(body.messages[0].content)) return reply(JSON.stringify(PLAN));
     const goal = goalOf(body), k = toolMessages(body).length;
@@ -176,9 +176,11 @@ test('a milestone that writes require() into a "type":"module" app fails its che
     }
     return k === 0 ? reply('', [call('workspace.write', { path: 'r4/test/app.test.js', content: "import test from 'node:test';\ntest('a', () => {});\n" })]) : reply('Done.');
   });
-  const { finished } = await runBuild(t, pool);
+  const { finished, workspace } = await runBuild(t, pool);
   assert.equal(finished.status, 'completed');
-  assert.deepEqual(finished.result.milestones.map(m => [m.index, m.attempt, m.status]), [[0, 1, 'failed'], [0, 2, 'completed'], [1, 1, 'completed']]);
+  assert.deepEqual(finished.result.milestones.map(m => [m.index, m.attempt, m.status]), [[0, 1, 'completed'], [1, 1, 'completed']]);
+  assert.deepEqual(finished.result.milestones[0].esmFixups, [{ file: 'src/app.js', changes: ["require('node:http') → import http"] }]);
+  assert.equal(await fs.readFile(path.join(workspace, 'r4/src/app.js'), 'utf8'), "import http from 'node:http';\nexport const createApp = () => http.createServer();\n");
 });
 
 test('per-run model: request.model, else APP_BUILDER_MODEL, reaches the pool for the plan and every milestone', { skip: !gitAvailable && 'git is not installed' }, async t => {

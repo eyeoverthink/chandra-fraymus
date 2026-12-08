@@ -256,7 +256,7 @@ test('app builder: a two-milestone plan writes files under one approval, commits
   });
   const f = await service(t, pool);
   const npmCalls = [];
-  const builder = createAppBuilder({ db: f.db, agent: f.agent, pollMs: 10, npm: async (kind, cwd) => { npmCalls.push({ kind, cwd }); return { ok: true, exitCode: 0, stdout: '# pass 1', stderr: '' }; } });
+  const builder = createAppBuilder({ db: f.db, agent: f.agent, pollMs: 10, starter: false, npm: async (kind, cwd) => { npmCalls.push({ kind, cwd }); return { ok: true, exitCode: 0, stdout: '# pass 1', stderr: '' }; } });
   f.onCleanup(() => builder.close());
   const build = await builder.create({ spec: 'A tiny shipment server for Quanta Logistics with one test.', project: 'quanta' });
   assert.equal(build.status, 'awaiting_approval'); assert.equal(build.plan.milestones.length, 2);
