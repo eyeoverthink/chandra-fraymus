@@ -193,6 +193,28 @@ export function receiptForAdminDenied({ principal, authMethod = null, tokenId = 
   } catch (e) { console.error('[receipts] admin denied audit:', e.message); return null; }
 }
 
+/**
+ * Gauntlet r8 M-1 (2026-12-08): the refusals of one caller (principal + auth method + source IP) that were counted but
+ * not written one by one (repeats inside a minute, or past the per-caller cap), flushed as one receipt: every route with
+ * how many attempts it had in the window, how many of those got no receipt of their own, up to 20 distinct body hashes,
+ * the last status and reason. Kind 'admin_audit_denied' (summary: true), decision 'denied'. Never throws.
+ */
+export function receiptForAdminDeniedSummary({ principal, authMethod = null, tokenId = null, ip = null, windowStart, windowEnd, routes = [], otherRoutes = 0 }) {
+  try {
+    const k = signingKey(), t = now();
+    const who = String(principal || 'anonymous').slice(0, 80);
+    const list = routes.slice(0, 50).map(r => ({ method: String(r.method || '').toUpperCase().slice(0, 10), route: String(r.route || '').slice(0, 300), count: Number(r.count) || 0, unrecorded: Number(r.unrecorded) || 0, bodySha256s: (r.bodySha256s || []).slice(0, 20).map(h => String(h).slice(0, 64)), status: Number(r.status) || 0, ...(r.reason ? { reason: String(r.reason).slice(0, 300) } : {}) }));
+    const total = list.reduce((n, r) => n + r.count, 0), unrecorded = list.reduce((n, r) => n + r.unrecorded, 0);
+    const rSan = { principal: who, summary: true, outcome: 'denied', windowStart: iso(windowStart), windowEnd: iso(windowEnd), total, unrecorded, routes: list, otherRoutes: Number(otherRoutes) || 0 };
+    if (authMethod) rSan.authMethod = String(authMethod).slice(0, 40);
+    if (tokenId) rSan.tokenId = String(tokenId).slice(0, 80);
+    if (ip) rSan.ip = String(ip).slice(0, 64);
+    const events = list.map(r => ({ kind: 'admin.denied.summary', ts: iso(t), actor: who, data: { method: r.method, route: r.route, count: r.count, unrecorded: r.unrecorded, status: r.status } }));
+    return appendChainedReceipt({ kind: 'admin_audit_denied', runId: null, approvalId: null, agentId: who, toolCalls: 0, approvals: 0, refusals: Math.max(1, unrecorded), decision: 'denied', t },
+      chain => mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `admin_denied_sum_${randomUUID().slice(0, 12)}`, rSan: { ...rSan, chain }, events, keypair: k }));
+  } catch (e) { console.error('[receipts] admin denied summary:', e.message); return null; }
+}
+
 // ── chain (V7) ──────────────────────────────────────────────────────────────────────────────────────────────────────
 export const GENESIS_HASH = '0'.repeat(64);
 const receiptHash = text => createHash('sha256').update(String(text)).digest('hex');

@@ -214,11 +214,11 @@ export async function makeTrendPack(topic, { voice = '', platforms = DEFAULT_PLA
     if (!existsSync(song.file)) throw new Error('the song file is not on disk');
     const bedFile = join(outDir, `${base}-song-${Number(seconds)}s.wav`);
     // the full mix by default (R7, Vanta gap 3: the promo plays the sung hook); musicBed ducks it under the narration
-    const hookBed = hookInfo = await songHookBed({ song: song.file, instrumental: song.instrumental || null, useInstrumental: song.useInstrumental === true, seconds: Number(seconds), outFile: bedFile, workDir: linesDir });
+    const hookBed = hookInfo = await songHookBed({ song: song.file, instrumental: song.instrumental || null, useInstrumental: song.useInstrumental === true, seconds: Number(seconds), outFile: bedFile, workDir: linesDir, segments: Array.isArray(song.segments) ? song.segments : null });
     if (!hookBed.judged.ok) throw new Error(`the song's ${seconds} s hook did not master on target: ${hookBed.judged.detail}`);
     music = bedFile;
     const vocals = !hookBed.fromInstrumental && song.vocals !== false;
-    songInfo = { bpm: Number(song.bpm) > 0 ? Number(song.bpm) : null, vocals, excerpt: true, window: { start: hookBed.start, end: hookBed.end, ...(hookBed.window.core ? { core: { start: hookBed.window.core.start, end: hookBed.window.core.end } } : {}) } };
+    songInfo = { bpm: Number(song.bpm) > 0 ? Number(song.bpm) : null, vocals, excerpt: true, window: { start: hookBed.start, end: hookBed.end, by: hookBed.window.by || 'energy', ...(hookBed.window.chorusAt ? { chorusAt: hookBed.window.chorusAt } : {}), ...(hookBed.window.core ? { core: { start: hookBed.window.core.start, end: hookBed.window.core.end } } : {}) } };
     const title = cleanLine(song.title || '', 8), artist = cleanLine(song.artist || '', 6);
     if (title) {
       const cover = song.cover && /\.(png|jpe?g)$/i.test(song.cover) && existsSync(song.cover) ? song.cover : join(outDir, `${base}-cover.png`);

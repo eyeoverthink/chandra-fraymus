@@ -42,7 +42,14 @@ export function releaseSong(id, { read = readPackage, dirOf = outDirOf } = {}) {
   let bpm = null;
   try { const t = JSON.parse(readFileSync(join(dir, '..', 'lineage.json'), 'utf8'))?.result?.analysis?.tempo; bpm = Number(typeof t === 'number' ? t : t?.bpm) || null; } catch { /* no lineage: no tempo */ }
   return { file: join(dir, master.name), instrumental: inst && existsSync(join(dir, inst.name)) ? join(dir, inst.name) : null,
-    vocals: !!vox || files.some(f => /^lyric video/.test(f.role || '')) || !inst, bpm, title: m.title || null, outDir: dir, release: id };
+    vocals: !!vox || files.some(f => /^lyric video/.test(f.role || '')) || !inst, bpm, title: m.title || null, outDir: dir, release: id, segments: transcriptOf(dir, files) };
+}
+
+/** The release's transcript (what Whisper heard sung, <base>-transcript.json, release.js), or null. */
+function transcriptOf(dir, files) {
+  const t = files.find(f => f.role === 'transcript (what Whisper heard sung)');
+  if (!t || !existsSync(join(dir, t.name))) return null;
+  try { const j = JSON.parse(readFileSync(join(dir, t.name), 'utf8')); return Array.isArray(j?.segments) ? j.segments : null; } catch { return null; }
 }
 
 /** A song from a finished music job id or a file name in data/music (resolved by music.js, loaded only when asked). */
@@ -53,7 +60,9 @@ export async function plainSong(song, { lookup = null } = {}) {
     const rec = music.getSong(s);
     if (!rec || rec.status !== 'completed' || !rec.file) throw bad(`song ${s} is not a finished song`, 409);
     const file = join(music.MUSIC_DIR, rec.file); if (!existsSync(file)) throw bad(`song ${s}'s file is not on disk`, 409);
-    return { file, vocals: !rec.plan?.instrumental, title: rec.plan?.title || null, bpm: Number(rec.plan?.bpm) || null, outDir: PACKS_DIR };
+    return { file, vocals: !rec.plan?.instrumental, title: rec.plan?.title || null, bpm: Number(rec.plan?.bpm) || null, outDir: PACKS_DIR,
+      // what Whisper heard sung: the hook is put on the chorus (song-hook.js chorusHookWindow)
+      segments: Array.isArray(rec.check?.heard?.transcript) ? rec.check.heard.transcript : null };
   }
   if (!MUSIC_FILE_RE.test(s) || !existsSync(join(music.MUSIC_DIR, s))) throw bad('song must be a finished music job id (music-…) or a file name in data/music');
   return { file: join(music.MUSIC_DIR, s), vocals: true, title: null, bpm: null, outDir: PACKS_DIR };
@@ -86,7 +95,7 @@ export async function makeSongPacks({ release = null, song = null, seconds = 'bo
   const s = release ? releaseSong(release, deps) : await plainSong(song, deps);
   mkdirSync(s.outDir, { recursive: true });
   const make = deps.make || makeTrendPack, key = release ? `release-${release}` : `song-${basename(s.file).replace(/\.[^.]+$/, '')}`;
-  const songArg = { file: s.file, instrumental: s.instrumental || null, vocals: s.vocals, bpm: s.bpm, title: title || s.title || '', artist: artist || '', date: date || '' };
+  const songArg = { file: s.file, instrumental: s.instrumental || null, vocals: s.vocals, bpm: s.bpm, segments: s.segments || null, title: title || s.title || '', artist: artist || '', date: date || '' };
   const packs = [];
   for (const secs of lengths) {
     if (isCancelled()) throw new Error('cancelled');

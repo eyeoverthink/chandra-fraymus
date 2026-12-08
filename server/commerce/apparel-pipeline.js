@@ -495,9 +495,11 @@ Return JSON:
     for (let i = 0; i < syncResults.length; i++) {
       const sync = syncResults[i];
       const priceInfo = pricing.pricing[i];
-      if (sync?.shopify_id && priceInfo?.recommended_price) {
+      // r8 CodeQL #116: only a numeric Shopify product id goes into the admin API path
+      if (sync?.shopify_id && /^\d{1,20}$/.test(String(sync.shopify_id)) && priceInfo?.recommended_price) {
         try {
-          await fetch(`${base}/products/${sync.shopify_id}.json`, {
+          await fetch(`${base}/products/${encodeURIComponent(String(sync.shopify_id))}.json`, {
+            redirect: 'error',
             method: 'PUT',
             headers,
             body: JSON.stringify({

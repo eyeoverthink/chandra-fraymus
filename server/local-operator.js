@@ -115,15 +115,53 @@ export function uiCookieMatches(req) {
 }
 /**
  * Why this request may not be handed the UI cookie, or null when it may. Never during a sandboxed run; with pairing
- * on, only with the operator secret (X-Chandra-Operator or ?pair=); otherwise to any loopback request for the page.
+ * on, only with the operator secret in X-Chandra-Operator or a one-time pairing code in ?pair= (r8 L-1); otherwise to
+ * any loopback request for the page.
  */
 export function uiCookieIssueProblem(req) {
   if (sandboxed > 0) return 'a sandboxed app test is running';
   if (!uiPairingRequired()) return null;
+  const refused = 'pairing is on (CHANDRA_UI_PAIRING=1, or NODE_ENV=production unless CHANDRA_UI_PAIRING=0): open the pairing link (node scripts/ui-pair-url.mjs)';
+  const header = req?.headers?.[OPERATOR_HEADER];
+  if (header != null) return operatorSecretMatches(String(header)) ? null : refused;
+  // r8 L-1: the URL carries only a one-time, short-lived pairing code, never the operator secret itself
+  if (req && typeof req === 'object' && pairedRequests.has(req)) return null;   // this request already spent its code
   let pair = null;
   try { pair = new URL(String(req?.originalUrl || req?.url || '/'), 'http://x').searchParams.get(UI_PAIR_PARAM); } catch { /* bad URL */ }
-  const given = req?.headers?.[OPERATOR_HEADER] ?? pair;
-  return given != null && operatorSecretMatches(String(given)) ? null : 'pairing is on (CHANDRA_UI_PAIRING=1, or NODE_ENV=production unless CHANDRA_UI_PAIRING=0): open the pairing link (node scripts/ui-pair-url.mjs)';
+  if (pair == null || !consumePairingCode(String(pair))) return refused;
+  if (req && typeof req === 'object') pairedRequests.add(req);
+  return null;
+}
+
+// ── one-time pairing codes (gauntlet r8 L-1, 2026-12-08) ─────────────────────────────────────────────────────────────
+// The pairing link used to be ?pair=<operator secret>: the whole per-boot secret (which grants admin through
+// X-Chandra-Operator) landed in browser history and in any proxy log behind PUBLIC_URL. Now the link carries
+//   p1.<expiry ms>.<nonce>.<HMAC-SHA256(operator secret, "chandra-ui-pair|expiry|nonce")>
+// minted by whoever can read the secret (scripts/ui-pair-url.mjs), valid for PAIR_CODE_TTL_MS and accepted ONCE: the
+// server remembers spent nonces until they expire. A logged or bookmarked link is useless after first use or 5 minutes,
+// and the secret cannot be recovered from it.
+export const PAIR_CODE_TTL_MS = 5 * 60_000;
+const spentPairNonces = new Map();   // nonce -> expiry
+const pairedRequests = new WeakSet();
+const pairMac = (secret, exp, nonce) => createHmac('sha256', String(secret)).update(`chandra-ui-pair|${exp}|${nonce}`).digest('base64url');
+/** Mint a one-time pairing code from the operator secret. */
+export function mintPairingCode(secret, { now = Date.now(), ttlMs = PAIR_CODE_TTL_MS } = {}) {
+  const exp = now + Math.min(Math.max(1000, ttlMs), PAIR_CODE_TTL_MS), nonce = randomBytes(16).toString('base64url');
+  return `p1.${exp}.${nonce}.${pairMac(secret, exp, nonce)}`;
+}
+/** True (and the code is spent) when this is a valid, unexpired, unused pairing code for this boot's secret. */
+export function consumePairingCode(code, { now = Date.now() } = {}) {
+  for (const [n, e] of spentPairNonces) if (e < now) spentPairNonces.delete(n);
+  const m = /^p1\.(\d{13,16})\.([A-Za-z0-9_-]{16,64})\.([A-Za-z0-9_-]{43})$/.exec(String(code || ''));
+  if (!m) return false;
+  const exp = Number(m[1]), nonce = m[2];
+  if (!(exp >= now) || exp - now > PAIR_CODE_TTL_MS || spentPairNonces.has(nonce)) return false;
+  if (!secret) return false;   // no secret made this boot: no code can be valid
+  const want = Buffer.from(pairMac(secret, exp, nonce)), got = Buffer.from(m[3]);
+  if (want.length !== got.length || !timingSafeEqual(want, got)) return false;
+  if (spentPairNonces.size >= 10_000) return false;   // flood guard: valid codes need the secret anyway
+  spentPairNonces.set(nonce, exp);
+  return true;
 }
 /** The Set-Cookie header value for Chandra's page (session cookie, whole site, HttpOnly, SameSite=Strict). */
 export function uiCookieHeader() {

@@ -24,7 +24,7 @@ import { probeMedia } from './conform.js';
 
 export const SIZES = Object.freeze({ '16:9': { w: 1920, h: 1080 }, '9:16': { w: 1080, h: 1920 } });
 const TAG_LINE = /^\s*\[[^\]]{1,40}\]\s*$/;
-const wordsOf = s => String(s || '').toLowerCase().match(/[a-z0-9][a-z0-9']*/g)?.map(w => w.replace(/'/g, '')) || [];
+export const wordsOf = s => String(s || '').toLowerCase().match(/[a-z0-9][a-z0-9']*/g)?.map(w => w.replace(/'/g, '')) || [];
 
 /** Lyrics → sung lines (section tags dropped, a tag before a line is kept as its section). Pure. */
 export function lyricSections(lyrics) {
@@ -160,6 +160,39 @@ export function syncCheck(lines, heard, threshold = SYNC_MIN) {
   return { score, ok: score >= threshold, words, heardWords: found, threshold, detail: `${found} of ${words} words on screen were heard at that time (${Math.round(score * 100)} %, at least ${Math.round(threshold * 100)} % needed)` };
 }
 
+/** A lyric line is on screen from DISPLAY_LEAD s before its first word until DISPLAY_TAIL s after its last (buildAss). */
+export const DISPLAY_LEAD = 0.15, DISPLAY_TAIL = 0.25;
+
+/**
+ * Word onset against caption time (R8 audit 2026-12-08, Vanta gap 3: the release's lyric video was never checked): for
+ * every word heard sung that belongs to the lyrics, is a line holding that word on screen at the moment it is sung
+ * (the line's display span, DISPLAY_LEAD/TAIL included)? `score` = share of those onsets covered (≥ `threshold`
+ * passes); `medianOffsetS` = median |karaoke time − onset| of the covered words. Null score without a transcript. Pure.
+ * The other direction of syncCheck (which asks whether the words SHOWN were heard): a line shown at the wrong time
+ * fails both, a line left off the screen fails only this one.
+ */
+export function onsetSync(lines, heard, threshold = SYNC_MIN) {
+  if (!heard?.length) return { score: null, ok: null, onsets: 0, covered: 0, threshold, medianOffsetS: null, detail: 'no transcript: word onsets could not be compared with the caption times' };
+  const shown = (lines || []).filter(l => l.sung !== false).map(l => ({ at: l.at - DISPLAY_LEAD, until: l.until + DISPLAY_TAIL, words: (l.words?.length ? l.words : wordsOf(l.text).map(w => ({ word: w, at: l.at }))).map(w => ({ k: wordsOf(w.word)[0] || '', at: w.at })).filter(w => w.k) }));
+  const vocab = new Set(shown.flatMap(l => l.words.map(w => w.k)));
+  const lyricWord = w => vocab.has(w) || [...vocab].some(v => sameWord(v, w));
+  let onsets = 0, covered = 0; const offs = [];
+  for (const h of heard) {
+    if (!lyricWord(h.w)) continue;                                   // ad-libs ("ooh") are not lyrics
+    onsets++;
+    let best = null;
+    for (const l of shown) {
+      if (h.at < l.at || h.at > l.until) continue;
+      for (const w of l.words) if (sameWord(w.k, h.w)) { const d = Math.abs(w.at - h.at); if (best == null || d < best) best = d; }
+    }
+    if (best != null) { covered++; offs.push(best); }
+  }
+  offs.sort((a, b) => a - b);
+  const score = onsets ? +(covered / onsets).toFixed(3) : 0, med = offs.length ? +offs[Math.floor(offs.length / 2)].toFixed(2) : null;
+  return { score, ok: score >= threshold, onsets, covered, threshold, medianOffsetS: med,
+    detail: `${covered} of ${onsets} sung lyric words had their line on screen when sung (${Math.round(score * 100)} %, at least ${Math.round(threshold * 100)} % needed${med != null ? `; median caption offset ${med} s` : ''})` };
+}
+
 /**
  * Line times. With Whisper's `segments`, lines are timed to the words heard (see above); `unsung`: 'hide' (default)
  * leaves a line nobody sang off the screen, 'grey' shows it greyed in a gap of its written place when there is room.
@@ -181,7 +214,7 @@ export function lineTimings(lyrics, { start, end, segments = null, introShare = 
     const lines = written.map(l => ({ ...l, sung: null }));
     const t0 = start + Math.min(maxIntro, (end - start) * introShare), t1 = Math.max(t0 + lines.length, end - 0.5);
     spread(lines, t0, t1); lines.forEach(finish);
-    return { lines, timing: 'even', anchored: 0, unsung: [], sync: syncCheck(lines, []) };
+    return { lines, timing: 'even', anchored: 0, unsung: [], sync: syncCheck(lines, []), onset: onsetSync(lines, []) };
   }
   const lw = written.map(l => wordsOf(l.text));
   const matched = alignLines(lw, heard);
@@ -228,7 +261,7 @@ export function lineTimings(lyrics, { start, end, segments = null, introShare = 
     lines.sort((x, y) => x.at - y.at);
   }
   for (const l of lines) delete l.line;
-  return { lines, timing: 'heard', anchored: placed.length, unsung: missing.map(u => ({ text: u.text, section: u.section })), sync: syncCheck(lines, heard), heardWords: heard.length };
+  return { lines, timing: 'heard', anchored: placed.length, unsung: missing.map(u => ({ text: u.text, section: u.section })), sync: syncCheck(lines, heard), onset: onsetSync(lines, heard), heardWords: heard.length };
 }
 
 const assTime = t => { const cs = Math.max(0, Math.round(t * 100)), h = Math.floor(cs / 360000), m = Math.floor(cs / 6000) % 60, s = Math.floor(cs / 100) % 60; return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs % 100).padStart(2, '0')}`; };
@@ -264,7 +297,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   for (const l of timed.lines) {
     if (l.sung === false) { ev.push(`Dialogue: 0,${assTime(l.at)},${assTime(l.until)},Unsung,,0,0,0,,{\\fad(150,200)}${assText(l.text)}`); continue; }
     const karaoke = l.words.map(x => `{\\kf${Math.max(1, Math.round((x.until - x.at) * 100))}}${assText(x.word)}`).join(' ');
-    ev.push(`Dialogue: 0,${assTime(l.at - 0.15)},${assTime(l.until + 0.25)},Lyric,,0,0,0,,{\\fad(150,200)}${karaoke}`);
+    ev.push(`Dialogue: 0,${assTime(l.at - DISPLAY_LEAD)},${assTime(l.until + DISPLAY_TAIL)},Lyric,,0,0,0,,{\\fad(150,200)}${karaoke}`);
   }
   return head + ev.join('\n') + '\n';
 }
@@ -317,10 +350,10 @@ export async function renderLyricVideo({ audio, lyrics, outDir, base = 'lyric', 
   } finally { rmSync(work, { recursive: true, force: true }); }
   const sync = timed.sync;
   const note = timed.timing === 'heard'
-    ? `${timed.anchored} of ${lines.length} written lines placed on the words Whisper heard; ${timed.unsung.length} never heard sung ${unsung === 'grey' ? 'shown grey where there was room' : 'left off the screen'}. ${sync.ok ? 'Checked' : 'NOT in sync'}: ${sync.detail}`
+    ? `${timed.anchored} of ${lines.length} written lines placed on the words Whisper heard; ${timed.unsung.length} never heard sung ${unsung === 'grey' ? 'shown grey where there was room' : 'left off the screen'}. ${sync.ok ? 'Checked' : 'NOT in sync'}: ${sync.detail}. Word onsets: ${timed.onset?.detail}.`
     : 'lines spread evenly over the part of the song with sound: no transcript, so the words on screen were not checked against what was sung';
   return { files, seconds: D, songSeconds: +media.seconds.toFixed(3), timing: timed.timing, anchored: timed.anchored, written: lines.length, sound: span,
-    unsung: timed.unsung, sync, ok: sync.ok !== false,
+    unsung: timed.unsung, sync, onset: timed.onset, ok: sync.ok !== false && timed.onset?.ok !== false,
     lines: timed.lines.map(l => ({ text: l.text, section: l.section, at: +l.at.toFixed(2), until: +l.until.toFixed(2), sung: l.sung, ...(l.reordered ? { reordered: true } : {}) })),
     note };
 }

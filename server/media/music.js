@@ -33,6 +33,7 @@ import { pickWorker, runOnWorker } from './workers.js';
 import { noteMedia } from './media-meta.js';
 import { masterAudio, encodeUnderCeiling, MUSIC_MASTER } from './loudness.js';
 import { buildClearance } from './clearance.js';
+import { OWNER, ensureOwnerColumn, closeOrphans } from './job-owner.js';
 
 const clip = (s, n) => String(s ?? '').slice(0, n);
 const now = () => Date.now();
@@ -48,7 +49,15 @@ export const SECONDS_PER_LINE = 4.5;
 
 db.exec(`CREATE TABLE IF NOT EXISTS music_jobs (id TEXT PRIMARY KEY, request TEXT, source TEXT, status TEXT NOT NULL, stage TEXT, plan TEXT, file TEXT,
   check_result TEXT, error TEXT, created_at INTEGER, completed_at INTEGER)`);
-if (mayRecoverAtBoot()) db.prepare(`UPDATE music_jobs SET status = 'error', error = 'interrupted by restart', completed_at = ? WHERE status IN ('queued', 'running')`).run(now());
+ensureOwnerColumn(db, 'music_jobs');
+/**
+ * Boot recovery: only jobs whose process is gone are closed (R8 audit: a second process on the same data folder closed
+ * a song that was still composing — `error` while running, and the error kept after it completed). See job-owner.js.
+ */
+export function recoverMusicJobs({ alive } = {}) {
+  return closeOrphans(db, 'music_jobs', { stateCol: 'status', states: ['queued', 'running'], set: `status = 'error', stage = 'failed', error = 'interrupted by restart', completed_at = ?`, args: [now()], ...(alive ? { alive } : {}) });
+}
+if (mayRecoverAtBoot()) recoverMusicJobs();
 
 // ── reading the request ──────────────────────────────────────────────────────────────────────────────
 
@@ -324,6 +333,18 @@ export async function masterSong(input, { seconds, musicSeconds, outDir, base, w
 
 const tail = { p: Promise.resolve() };
 const setM = (id, f) => { const k = Object.keys(f); db.prepare(`UPDATE music_jobs SET ${k.map(x => `${x} = ?`).join(', ')} WHERE id = ?`).run(...k.map(x => (typeof f[x] === 'object' && f[x] !== null ? JSON.stringify(f[x]) : f[x])), id); };
+/**
+ * A stage update of a running job. A row this process owns that recovery closed by mistake ('interrupted by restart')
+ * is running again: the job is plainly alive. Never touches a finished row otherwise.
+ */
+const setStage = (id, stage) => db.prepare(`UPDATE music_jobs SET stage = ?,
+  status = CASE WHEN status = 'error' AND error = 'interrupted by restart' AND owner = ? THEN 'running' ELSE status END,
+  completed_at = CASE WHEN status = 'error' AND error = 'interrupted by restart' AND owner = ? THEN NULL ELSE completed_at END,
+  error = CASE WHEN status = 'error' AND error = 'interrupted by restart' AND owner = ? THEN NULL ELSE error END WHERE id = ?`).run(clip(stage, 300), OWNER, OWNER, OWNER, id);
+/** A finished job: completed, and any earlier error text (a mistaken recovery's) cleared. */
+const songDone = (id, f) => setM(id, { ...f, status: 'completed', stage: 'done', error: null, completed_at: now() });
+/** The status transitions, for tests. */
+export const songTransitions = Object.freeze({ stage: setStage, done: songDone });
 const parse = s => { try { return s ? JSON.parse(s) : null; } catch (_) { return null; } };
 const rowOut = r => r && ({ id: r.id, request: r.request, source: r.source, status: r.status, stage: r.stage, plan: parse(r.plan), file: r.file,
   media: r.file ? `/api/hermes/artifacts/media?kind=audio&id=${encodeURIComponent(r.file)}` : null, check: parse(r.check_result), error: r.error, createdAt: r.created_at, completedAt: r.completed_at });
@@ -339,7 +360,7 @@ async function planSong(id, { request, seconds, vocals, tags, lyrics, bpm, keysc
   }
   let r = null, feedback = null, refused = [];
   for (let n = 1; n <= 3 && !r?.ok; n++) {
-    setM(id, { stage: `planning the music${n > 1 ? `, attempt ${n}` : ''}` });
+    setStage(id, `planning the music${n > 1 ? `, attempt ${n}` : ''}`);
     const raw = await chatOllama(songMessages(request, { seconds, vocals, lyrics }, feedback), { format: 'json', temperature: 0.7, maxTokens: 1600, priority: 'goal', label: 'music:plan', timeoutMs: 150_000 });
     r = checkSongPlan(raw, { seconds, vocals, final: n === 3 });
     if (!r.ok) { feedback = r.reason; refused.push(r.reason); }
@@ -355,10 +376,10 @@ async function planSong(id, { request, seconds, vocals, tags, lyrics, bpm, keysc
 
 async function runSong(id, opts) {
   const t0 = now();
-  setM(id, { status: 'running', stage: 'starting' });
+  setM(id, { status: 'running', stage: 'starting', error: null, completed_at: null, owner: OWNER });
   try {
     const { plan, fixes, writer, attempts, refused } = await planSong(id, opts);
-    setM(id, { plan, stage: 'finding a machine' });
+    setM(id, { plan }); setStage(id, 'finding a machine');
     const { worker, why } = await pickWorker('music');
     if (!worker) throw new Error(`no machine can make music now (${why})`);
     const dir = join(CREATIONS, id);
@@ -367,12 +388,12 @@ async function runSong(id, opts) {
     const composed = await composeUntilGood(async n => {
       const seed = (opts.seed != null && n === 1) ? opts.seed : Math.floor(Math.random() * 2 ** 31);
       const spec = { tags: plan.tags, lyrics: plan.lyrics, seconds: plan.seconds, bpm: plan.bpm, keyscale: plan.keyscale, timesignature: plan.timesignature, language: plan.language, seed };
-      setM(id, { stage: `composing on ${worker.name}${n > 1 ? ` (try ${n} of ${MAX_TRIES}, new seed)` : ''}` });
+      setStage(id, `composing on ${worker.name}${n > 1 ? ` (try ${n} of ${MAX_TRIES}, new seed)` : ''}`);
       const res = await runOnWorker(worker, { id: `${id}-${n}`, kind: 'music', spec, purpose: `music: ${clip(plan.title, 80)}` },
-        { outDir: join(dir, `try-${n}`), timeoutMs: 25 * 60_000, onProgress: s => s && setM(id, { stage: `${worker.name}: ${s}` }) });
+        { outDir: join(dir, `try-${n}`), timeoutMs: 25 * 60_000, onProgress: s => s && setStage(id, `${worker.name}: ${s}`) });
       const flac = res.outputs.find(o => o.name === 'song.flac');
       if (!flac) throw new Error('the worker returned no song.flac');
-      setM(id, { stage: 'listening to it' });
+      setStage(id, 'listening to it');
       const analysis = await analyseFile(flac.path);
       // the words the worker heard sung (Whisper on its CPU), compared with the lyrics
       const heardFile = res.outputs.find(o => o.name === 'heard.json');
@@ -385,7 +406,7 @@ async function runSong(id, opts) {
     const { check, analysis, heard, made, tries } = composed;
     if (!check.ok) throw Object.assign(new Error(`the music failed its check on all ${tries.length} tries: ${tries.map((t, i) => `try ${i + 1}: ${t.problems.join('; ')}`).join(' | ')}`), { check: { analysis, tries } });
     // master: cut what follows the music, two-pass linear loudness under the true-peak ceiling, measured and judged
-    setM(id, { stage: 'mastering' });
+    setStage(id, 'mastering');
     mkdirSync(MUSIC_DIR, { recursive: true });
     const base = `${now()}-${id}`, name = `${base}.mp3`;
     const master = await masterSong(made.flac, { seconds: analysis.seconds, musicSeconds: analysis.musicSeconds, outDir: MUSIC_DIR, base, workDir: dir });
@@ -408,7 +429,7 @@ async function runSong(id, opts) {
       writeFileSync(join(MUSIC_DIR, `${base}.clearance.json`), JSON.stringify(c, null, 2));
       result.clearance = { file: `${base}.clearance.json`, lyricsOriginal: c.lyrics.originality.ok, worstShare: c.lyrics.originality.worst?.share ?? 0, files: c.files.length };
     } catch (e) { console.error('[music] clearance:', e.message); result.clearance = { error: clip(e.message, 200) }; }
-    setM(id, { status: 'completed', stage: 'done', file: name, check_result: result, completed_at: now() });
+    songDone(id, { file: name, check_result: result });
     emit({ action: 'music_ready', id, file: name, title: plan.title });
   } catch (e) {
     setM(id, { status: 'error', stage: 'failed', error: clip(e.message, 600), check_result: e.check || null, completed_at: now() });
@@ -428,7 +449,7 @@ export function startMusic({ request = '', seconds, vocals, instrumental, tags =
   const { seconds: secs, lengthAsked } = targetSeconds(text, seconds);
   const voc = instrumental === true ? false : vocals != null ? !!vocals : (!!String(lyrics).trim() || wantsVocals(text));
   const id = `music-${randomUUID().slice(0, 10)}`;
-  db.prepare(`INSERT INTO music_jobs (id, request, source, status, stage, created_at) VALUES (?, ?, ?, 'queued', 'queued', ?)`).run(id, text || clip(tags, 300), source, now());
+  db.prepare(`INSERT INTO music_jobs (id, request, source, status, stage, created_at, owner) VALUES (?, ?, ?, 'queued', 'queued', ?, ?)`).run(id, text || clip(tags, 300), source, now(), OWNER);
   const opts = { request: text, seconds: secs, vocals: voc, tags: clip(tags, 1200), lyrics: clip(lyrics, 4000), bpm, keyscale, timesignature, language, seed: Number.isInteger(seed) ? seed : null, source, lengthAsked };
   const done = tail.p.then(() => withOrigin({ via: id }, () => runSong(id, opts)));
   tail.p = done.catch(e => console.error('[music] queue:', e.message));

@@ -18,6 +18,12 @@
 // the project and the acceptance folder, writing only the project, no child processes, minimal env (r4 security V-1).
 // The pool is checked first (GET <server>/api/intelligence/model-pool, else a direct host check); if no host answers, the
 // script stops without running anything.
+// Model calls (R8, 2026-12-08) go THROUGH the live server's pool (POST /api/intelligence/model-pool/relay/…, admin scope,
+// with the operator secret from CHANDRA_OPERATOR_SECRET, --operatorSecretFile or data/keys/operator-secret.txt — the main
+// checkout's when run from a worktree), so the bench and the live server share one queue for fraymus-home's single
+// Ollama slot. Without the server or the secret, or with --direct, the bench uses its own in-process pool as before
+// (a second client on home: both wait inside Ollama). In relay mode a model swap (CHANDRA_ALLOW_MODEL_SWAP) is the live
+// server's to make, not the bench's.
 //
 // See docs/APP-BUILDER-BENCH.md for the operator re-run recipe.
 import path from 'node:path';
@@ -35,6 +41,31 @@ const hasFlag = name => process.argv.includes(`--${name}`);
 export function testCounts(text) {
   const num = key => { const m = [...String(text ?? '').matchAll(new RegExp(`(?:ℹ|#) ${key} (\\d+)`, 'g'))].at(-1); return m ? Number(m[1]) : null; };
   return { tests: num('tests'), pass: num('pass'), fail: num('fail') };
+}
+
+/**
+ * Where the live server's operator secret may be read (R8, 2026-12-08: the relay needs it). This checkout's data/ first;
+ * a bench run from a git worktree (<main>/.claude/worktrees/<name>) also looks in the main checkout's data/, where the
+ * live server runs. CHANDRA_OPERATOR_SECRET and --operatorSecretFile are read by the caller first. Pure.
+ */
+export function operatorSecretDirs(repo) {
+  const dirs = [path.join(repo, 'data')];
+  const m = /^(.*?)[\\/]\.claude[\\/]worktrees[\\/][^\\/]+[\\/]?$/.exec(repo);
+  if (m) dirs.push(path.join(m[1], 'data'));
+  return dirs;
+}
+
+/**
+ * Relay or direct? (R8, 2026-12-08.) fraymus-home's Ollama has one slot. A bench with its own in-process pool is a second
+ * client the live server's pool cannot see: both queue inside Ollama, the live server's 0.3 s calls took 20–43 s and new
+ * requests waited minutes. So the bench sends its calls through the live server's pool (one queue) whenever that server
+ * answers and the operator secret is readable; --direct keeps the old in-process pool. Pure.
+ */
+export function chooseBenchRoute({ direct = false, poolStatus = null, secret = null } = {}) {
+  if (direct) return { mode: 'direct', why: '--direct: in-process pool (competes with the live server for home\'s single slot)' };
+  if (!poolStatus) return { mode: 'direct', why: 'the live server does not answer: in-process pool' };
+  if (!secret) return { mode: 'direct', why: 'no operator secret readable (CHANDRA_OPERATOR_SECRET, --operatorSecretFile, data/keys/operator-secret.txt): in-process pool, competing with the live server for home\'s single slot' };
+  return { mode: 'relay', why: 'through the live server\'s pool: one queue for home\'s single slot' };
 }
 
 const SERVER_DIR = path.join(REPO, 'server');
@@ -188,11 +219,27 @@ async function main() {
     let usage = {};
     try { const j = await res.clone().json(); usage = { in: j.prompt_eval_count ?? 0, out: j.eval_count ?? 0, tools: j.message?.tool_calls?.length ?? 0, model: j.model }; } catch { /* not JSON */ }
     // which machine served the call (the pool always has an implicit `local` host and fails over): the bake-off checks it
-    let host = null; try { host = new URL(String(url?.url ?? url)).host; } catch { /* not a URL */ }
+    // (through the relay the live server names the machine in X-Pool-Address)
+    let host = res.headers?.get?.('x-pool-address') || null;
+    if (!host) try { host = new URL(String(url?.url ?? url)).host; } catch { /* not a URL */ }
     calls.push({ status: res.status, ms: Date.now() - t0, host, ...usage });
     return res;
   };
-  const provider = createPoolProvider({ runOnPool: pool.runOnPool, promptContext: pool.promptContext, learnSpeed: pool.learnSpeed, fetchImpl: countingFetch });
+  // one queue for home's single slot: through the live server's pool when it answers and the operator secret is readable
+  const { readOperatorSecret } = await load('local-operator.js');
+  const secretFile = arg('operatorSecretFile', '');
+  let secret = process.env.CHANDRA_OPERATOR_SECRET?.trim() || null;
+  if (!secret && secretFile) { try { secret = (await fs.readFile(secretFile, 'utf8')).trim() || null; } catch { secret = null; } }
+  for (const dir of operatorSecretDirs(REPO)) secret ??= readOperatorSecret({ dataDir: dir, env: {} });
+  const route = chooseBenchRoute({ direct: hasFlag('direct'), poolStatus, secret });
+  say('model calls:', route.mode, '-', route.why);
+  let runOnPool = pool.runOnPool, fetchImpl = countingFetch;
+  if (route.mode === 'relay') {
+    const { relayRunOnPool, withRelayHeaders } = await load('intelligence/pool-relay.js');
+    runOnPool = relayRunOnPool({ server: SERVER });
+    fetchImpl = withRelayHeaders(countingFetch, SERVER, { 'X-Chandra-Operator': secret });
+  }
+  const provider = createPoolProvider({ runOnPool, promptContext: pool.promptContext, learnSpeed: pool.learnSpeed, fetchImpl });
   const db = new DatabaseSync(path.join(DATA, 'agent.db'));
   const agent = createAgentService({ db, workspace: WS, fetchImpl: fetch, pool: provider });
   // a model swap happens only when the operator ran this with CHANDRA_ALLOW_MODEL_SWAP=1 (the pool refuses otherwise)
