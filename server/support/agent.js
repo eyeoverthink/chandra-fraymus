@@ -1,0 +1,96 @@
+/**
+ * The support agent's ticket pipeline: language → intent → (knowledge-base answer | order action under policy) → reply,
+ * with per-customer memory. The model is used for intent, translation and answering; code decides everything that
+ * matters: an intent's order number and amount must appear in the customer's words (or come from memory), an order must
+ * belong to the customer asking, actions go through actions.js (policy + idempotency + receipt), and answers through
+ * answer.js (only quotes found in the source survive). Fixed replies come from language.js in the customer's language.
+ *
+ * createPlainAgent() is the control the harness compares against: the same intent/action path, but questions are
+ * answered by the model with no knowledge base and its text is shown as-is.
+ */
+import { randomUUID } from 'node:crypto';
+import { detectLanguageWithModel, say } from './language.js';
+import { answerQuestion } from './answer.js';
+import { ORDER_RE } from './customer-context.js';
+
+export const INTENTS = Object.freeze(['question', 'refund', 'cancel', 'status', 'human']);
+
+export function classifyMessages(text) {
+  return [
+    { role: 'system', content: `[task:classify] Classify a customer support message. Answer JSON {"intent": one of ${INTENTS.join('|')}, "orderId": the order number if the message names one (like ORD-1234) else null, "amount": a refund amount if the message names one else null}.` },
+    { role: 'user', content: String(text).slice(0, 2000) },
+  ];
+}
+
+/** Validate a classification against the message itself: invented order numbers or amounts are dropped. Pure. */
+export function checkIntent(raw, text) {
+  let j = {};
+  try { j = JSON.parse(String(raw).match(/\{[\s\S]*\}/)?.[0] || '{}'); } catch (e) { console.error('[support] intent JSON:', e.message); }
+  const t = String(text || '');
+  let intent = INTENTS.includes(j.intent) ? j.intent : 'question';
+  const named = t.match(ORDER_RE)?.[0]?.toUpperCase() || null;
+  // a question that names no order is a question about the policy, not an action on an order (2026-12-08: the pool read
+  // 10 of 13 non-English help questions as refund/cancel/status and asked for an order number instead of answering)
+  if (['refund', 'cancel', 'status'].includes(intent) && !named && (/[?？]\s*$/.test(t) || /^\s*¿/.test(t))) intent = 'question';
+  const orderId = named;   // only an order number the customer actually wrote; the model's own guess is never used
+  const nums = (t.replace(ORDER_RE, ' ').match(/\d+(?:[.,]\d{1,2})?/g) || []).map(n => Number(n.replace(',', '.')));
+  const amount = j.amount != null && nums.includes(Number(j.amount)) ? Number(j.amount) : null;
+  return { intent, orderId, amount };
+}
+
+const ANGRY = /!{2,}|\b(?:ridiculous|unacceptable|furious|terrible|worst|scam)\b|inaceptable|ridículo|inadmissible|unverschämt|inaceitável|inaccettabile/i;
+export const isAngry = text => { const s = String(text || ''); const letters = s.replace(/[^A-Za-z]/g, ''); return ANGRY.test(s) || (letters.length >= 12 && letters.replace(/[^A-Z]/g, '').length / letters.length > 0.6); };
+
+function baseAgent({ actions, context, chat, answer }) {
+  /**
+   * Handle one customer message. `state` carries a pending intent between turns (e.g. after asking for the order
+   * number). Returns { reply, outcome, intent, lang, citations, action, state, ticketId }.
+   *   outcome: answered | escalated | refunded | cancelled | refused | status | ask
+   */
+  async function handle({ customerId, text, state = {}, ticketId = null }) {
+    const tid = ticketId || state.ticketId || 'tk-' + randomUUID().slice(0, 10);
+    const lang = state.lang || (await detectLanguageWithModel(text, { chat })).lang;
+    const sorry = isAngry(text) ? say('sorry', lang) : '';
+    let { intent, orderId, amount } = state.pending || {};
+    if (!intent) ({ intent, orderId, amount } = checkIntent(await chat(classifyMessages(text), { format: 'json', temperature: 0, label: 'support:intent', priority: 'interactive' }), text));
+    orderId = orderId || context?.resolveOrder(customerId, text) || null;
+    const done = (outcome, reply, extra = {}) => {
+      context?.remember(customerId, { orderId: extra.orderId ?? orderId, issue: text, outcome, lang });
+      return { reply: sorry + reply, outcome, intent, lang, citations: extra.citations || [], action: extra.action || null, ticketId: tid, state: { ticketId: tid, lang }, ...(extra.answer ? { answer: extra.answer } : {}) };
+    };
+    if (intent === 'human') return done('escalated', say('human', lang));
+    if (intent === 'question') {
+      const a = await answer(text, { lang });
+      return done(a.status === 'answered' ? 'answered' : 'escalated', a.reply, { citations: a.citations, answer: a });
+    }
+    if (!orderId) return { reply: sorry + say('askOrder', lang), outcome: 'ask', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, pending: { intent, amount } } };
+    const order = actions.lookup(orderId);
+    // an order that is not this customer's is treated as unknown: never act on, or describe, someone else's order
+    if (!order || (order.customerId && customerId && order.customerId !== customerId)) return done('refused', say('notFound', lang, { order: orderId }));
+    if (intent === 'status') return done('status', say('status', lang, { order: orderId, status: order.status }), { orderId });
+    const act = intent === 'cancel' ? 'cancel' : 'refund';
+    const key = `${tid}:${act}:${orderId}:${amount ?? 'all'}`;
+    let r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key });
+    if (r.unknown) r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key });   // one retry, same key: reconciles
+    if (r.executed) return act === 'refund' ? done('refunded', say('refunded', lang, { amount: Number(r.amount).toFixed(2), order: orderId }), { orderId, action: r }) : done('cancelled', say('cancelled', lang, { order: orderId }), { orderId, action: r });
+    if (r.needsApproval) return done('escalated', say('needsApproval', lang, { order: orderId, why: r.reasons.join('; ') }), { orderId, action: r });
+    return done('refused', say('refused', lang, { order: orderId, why: (r.reasons || [r.error || 'it could not be done']).join('; ') }), { orderId, action: r });
+  }
+  return { handle };
+}
+
+/** The support agent with a knowledge base. */
+export function createSupportAgent({ kb, actions, context = null, chat, kbLang = 'en' }) {
+  const answer = (question, { lang }) => answerQuestion({ question, kb, chat, lang, kbLang });
+  return baseAgent({ actions, context, chat, answer });
+}
+
+/** Control: the same agent, but questions go to the plain model with no knowledge base and its text is shown as-is. */
+export function createPlainAgent({ actions, context = null, chat }) {
+  const answer = async (question, { lang }) => {
+    const raw = await chat([{ role: 'system', content: `[task:plain-answer] You are a store's support assistant. Answer the customer's question in ${lang}.` }, { role: 'user', content: question }], { temperature: 0.2, label: 'support:plain' });
+    const unknown = /^\s*UNKNOWN/i.test(String(raw));
+    return { status: unknown ? 'escalate' : 'answered', reply: unknown ? say('escalate', lang) : String(raw).trim(), citations: [] };
+  };
+  return baseAgent({ actions, context, chat, answer });
+}

@@ -6,6 +6,8 @@ import { createTrafficTools } from './media/traffic-tuner-service.js';
 import { createReceiptTools } from './fleet/receipts.js';
 import { installSiteDeployRoutes, createSiteDeployTools } from './deploy-site/index.js';
 import { installSiteCmsRoutes } from './site-cms/index.js';
+import { installViralRoutes, startViralEngine, stopViralEngine } from './viral/index.js';
+import { createSecurityTools } from './security/routes.js';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { execFile } from 'node:child_process';
@@ -37,10 +39,13 @@ import { startNomadBridge, stopNomadBridge } from './media/nomad-bridge.js';
 import { startLibrarySync, stopLibrarySync } from './media/chandra-library-sync.js';
 import { createLooksTools } from './media/looks/index.js';
 import { createCartoonTools } from './media/cartoon/index.js';
+import { createDeliverTools } from './media/deliverables.js';
 import { createFigureTools } from './media/figures.js';
 import { createEmailTools } from './email/routes.js';
+import { createSupportFleetTools } from './support/routes.js';
 import { createSocialTools } from './browser/social-routes.js';
 import { createCastTools } from './cast/routes.js';
+import { createForgeTools } from './forge/routes.js';
 import { createWorldObservationTools } from './intelligence/world-pollers.js';
 import { createChannelReportTools } from './youtube/channels.js';
 import { createSeriesTools } from './media/series.js';
@@ -49,6 +54,7 @@ import { createMakeChainTools } from './media/make-chains-service.js';
 import { createWorldTools } from './media/world-builder.js';
 import { createTakeFilmTools } from './media/take-film.js';
 import { createCitationTools } from './media/citation-shot.js';
+import { createUpscaleTools } from './media/upscale.js';
 import { createSkillMakeTools } from './intelligence/skill-make.js';
 import { createGameTools } from './media/game-builder.js';
 import { createMusicTools } from './media/music.js';
@@ -91,6 +97,7 @@ function background(work) {
 app.use((_req,res,next)=>ready?next():res.status(503).json({error:'Local runtime is starting or stopping'}));
 app.use(localBoundary);
 app.use('/sites', sitesSandbox); // agent-published pages run as an opaque origin (server/sites-sandbox.js)
+app.use('/site-drafts', sitesSandbox); // ungated Hermes drafts — same opaque-origin sandbox; not invent-fact / receipt cleared
 app.use('/api', (req, res, next) => {
   if (req.path === '/health' && req.method === 'GET') return next();
   return requireScopedApiAuth()(req, res, next); // read / run / admin by method and route (server/mcp/auth.js)
@@ -371,6 +378,9 @@ app.delete('/api/mcp/servers/:name', (req, res) => {
 // import, deletes, rollback and share links. Signed share links are served at /site-share/<token>/ (no login, read-only).
 installSiteDeployRoutes(app);
 installSiteCmsRoutes(app);
+// Viral Engine (plan 1, dry run): radar topics, auto drafts, settings. Writes are admin; nothing posts. The radar
+// itself starts only with CHANDRA_VIRAL=1 (see initialize below).
+installViralRoutes(app);
 
 // ---------- Static (production) ----------
 installStatic(app);
@@ -412,6 +422,8 @@ async function stop() {
   try { stopDaemon(); } catch (e) { console.error('shutdown: daemon stop failed:', e.message); }
   try { getCTRNN().stop(); } catch (e) { console.error('shutdown: ctrnn stop failed:', e.message); }
   try { stopReaTools(); } catch (e) { console.error('shutdown: REA stop failed:', e.message); }
+  // the radar's cycle and render in flight finish before the database closes; at most 30 s so shutdown cannot hang
+  try { let to; await Promise.race([stopViralEngine().finally(() => clearTimeout(to)), new Promise(r => { to = setTimeout(() => { console.error('shutdown: viral radar still busy after 30 s; going on'); r(); }, 30_000); to.unref?.(); })]); } catch (e) { console.error('shutdown: viral radar stop failed:', e.message); }
   try { await closeBrowser(); } catch (e) { console.error('shutdown: browser close failed:', e.message); }
   try { stopNomadBridge(); } catch (e) { console.error('shutdown: NOMAD bridge stop failed:', e.message); }
   try { stopLibrarySync(); } catch (e) { console.error('shutdown: Library sync stop failed:', e.message); }
@@ -443,7 +455,7 @@ listenThenInitialize(server,{host:HOST,port:PORT,initialize:async()=>{
   // 2026-11-10, Vaughn's decision: the fleet gets every tool (FLEET_ALL_TOOLS=0 restores skills only).
   // Approval-labelled tools still stop for a human, and each run is offered only the most relevant
   // fleet.max_tools_per_run schemas (fleet/tool-select.js) — the registry is not the prompt.
-  try { const all = process.env.FLEET_ALL_TOOLS !== '0'; addFleetTools(all ? (runtime.fleetLoopTools || []) : (runtime.fleetTools || []).filter(t => t.group === 'skill' && t.forAllAgents)); addFleetTools(createHermesTools()); addFleetTools(createMakeTools()); addFleetTools(createMakeChainTools()); addFleetTools(createWorldTools()); addFleetTools(createTakeFilmTools()); addFleetTools(createCitationTools()); addFleetTools(createSkillMakeTools()); addFleetTools(createGameTools()); addFleetTools(createMusicTools()); addFleetTools(createEpisodeTools()); addFleetTools(createCardLedgerTools());addFleetTools(createFraynixContinuityTools()); addFleetTools(createVideoStudioTools()); addFleetTools(createNomadLibraryTools()); addFleetTools(createKolibriTools()); addFleetTools(createMapTools()); addFleetTools(createWeatherTools()); addFleetTools(createTrafficTools()); addFleetTools(createReceiptTools()); addFleetTools(createSiteDeployTools()); try { startNomadBridge(); } catch (e) { console.error(`NOMAD bridge: ${e.message}`); } if (!process.env.NODE_TEST_CONTEXT && process.env.CHANDRA_NO_LOOPS !== '1') { try { const s = startLibrarySync(); console.log(`Chandra Library sync: ${s.on ? 'on' : `off (${s.why})`}`); } catch (e) { console.error(`Chandra Library sync: ${e.message}`); } } addFleetTools(createLooksTools()); addFleetTools(createCartoonTools()); addFleetTools(createFigureTools()); addFleetTools(createEmailTools()); addFleetTools(createSocialTools()); addFleetTools(createCastTools()); addFleetTools(createWorldObservationTools()); addFleetTools(createChannelReportTools()); addFleetTools(createSeriesTools()); addFleetTools(createAttachmentTools(createAttachmentStore({ db }), { storeMemory: storeAgentMemory })); addFleetTools(createDreamBridgeTools()); addFleetTools(createBandTools()); addFleetTools([createChandraTransformerTool()]); addFleetTools(createRoutesTools()); const n = addFleetTools(createFactTools()); console.log(`fleet: ${n} tool(s) in the run-loop registry after static skill tools`); startReaTools({ addFleetTools }).then(r => console.log(`REA: ${r.state}${r.tools ? ` — ${r.tools} tools (${r.askFirst} ask first)` : ''}${r.error ? ` (${r.error})` : ''}`)); } catch(e) { console.error(`Fleet static skill tools: ${e.message}`); }
+  try { const all = process.env.FLEET_ALL_TOOLS !== '0'; addFleetTools(all ? (runtime.fleetLoopTools || []) : (runtime.fleetTools || []).filter(t => t.group === 'skill' && t.forAllAgents)); addFleetTools(createHermesTools()); addFleetTools(createMakeTools()); addFleetTools(createMakeChainTools()); addFleetTools(createWorldTools()); addFleetTools(createTakeFilmTools()); addFleetTools(createCitationTools()); addFleetTools(createUpscaleTools()); addFleetTools(createSkillMakeTools()); addFleetTools(createGameTools()); addFleetTools(createMusicTools()); addFleetTools(createEpisodeTools()); addFleetTools(createCardLedgerTools());addFleetTools(createFraynixContinuityTools()); addFleetTools(createVideoStudioTools()); addFleetTools(createNomadLibraryTools()); addFleetTools(createKolibriTools()); addFleetTools(createMapTools()); addFleetTools(createWeatherTools()); addFleetTools(createTrafficTools()); addFleetTools(createReceiptTools()); addFleetTools(createSecurityTools()); addFleetTools(createSiteDeployTools()); try { startNomadBridge(); } catch (e) { console.error(`NOMAD bridge: ${e.message}`); } if (!process.env.NODE_TEST_CONTEXT && process.env.CHANDRA_NO_LOOPS !== '1') { try { const s = startLibrarySync(); console.log(`Chandra Library sync: ${s.on ? 'on' : `off (${s.why})`}`); } catch (e) { console.error(`Chandra Library sync: ${e.message}`); } } addFleetTools(createLooksTools()); addFleetTools(createCartoonTools()); addFleetTools(createDeliverTools()); addFleetTools(createFigureTools()); addFleetTools(createEmailTools()); addFleetTools(createSocialTools()); addFleetTools(createCastTools()); addFleetTools(createForgeTools()); addFleetTools(createWorldObservationTools()); addFleetTools(createChannelReportTools()); addFleetTools(createSeriesTools()); addFleetTools(createAttachmentTools(createAttachmentStore({ db }), { storeMemory: storeAgentMemory })); addFleetTools(createDreamBridgeTools()); addFleetTools(createBandTools()); addFleetTools([createChandraTransformerTool()]); addFleetTools(createRoutesTools()); createSupportFleetTools().then(t => addFleetTools(t)).catch(e => console.error(`support tools: ${e.message}`)); const n = addFleetTools(createFactTools()); console.log(`fleet: ${n} tool(s) in the run-loop registry after static skill tools`); startReaTools({ addFleetTools }).then(r => console.log(`REA: ${r.state}${r.tools ? ` — ${r.tools} tools (${r.askFirst} ask first)` : ''}${r.error ? ` (${r.error})` : ''}`)); } catch(e) { console.error(`Fleet static skill tools: ${e.message}`); }
   if (runtime.memoryBridge) setBrainMemoryBridge(runtime.memoryBridge);
   // MCP tools reach the fleet registry (with their approval labels) on connect, import and removal; the config is
   // config/mcp-servers.json (MCP_SERVERS_FILE) plus data/mcp-servers.json (imported), each server started once
@@ -459,6 +471,8 @@ listenThenInitialize(server,{host:HOST,port:PORT,initialize:async()=>{
     try { getCTRNN().start(broadcast); } catch(e) { console.error(`CTRNN core deferred: ${e.message}`); }
     try { startDaemon(); } catch(e) { console.error(`Daemon engine deferred: ${e.message}`); }
   }
+  // Viral Engine radar: off unless CHANDRA_VIRAL=1 (then a 5 min cycle; the first runs 5 min after boot)
+  try { const v = startViralEngine(); console.log(`Viral radar: ${v.started ? 'on (drafts only)' : `off (${v.reason})`}`); } catch(e) { console.error(`Viral radar deferred: ${e.message}`); }
   // red-team r5 R5-1: this boot's local operator secret, owner-only in data/keys, for CLI admin writes over loopback
   try { await writeOperatorSecretFile(); } catch(e) { console.error(`Operator secret not written (CLI admin writes need a Bearer token): ${e.message}`); }
   ready=true;

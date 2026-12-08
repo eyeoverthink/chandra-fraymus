@@ -1,0 +1,2 @@
+)]}',
+{"default":{"trendingSearchesDays":[{"trendingSearches":[{"title":{"query":"Short form video"},"formattedTraffic":"200K+","articles":[{"url":"https://example.com/t1"}]},{"title":{"query":"Other thing"},"formattedTraffic":"5K+","articles":[]}]}]}}

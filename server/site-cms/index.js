@@ -111,19 +111,22 @@ export async function createClinicSite(slug, { name, city, region, requestUrl, b
 }
 
 /** A site from a short brief (server/media/site-spec.js): starter per vertical, the model fills copy when one answers. */
-export async function createSiteFromBrief(slug, brief, { by = 'brief', chat = null, useModel = false } = {}) {
+export async function createSiteFromBrief(slug, brief, { by = 'brief', chat = null, useModel = false, strictTranslations = false } = {}) {
   slug = slugOf(slug);
   if (!slug) throw err('slug is required');
   const { briefToSpec } = await import('../media/site-spec.js');
   const media = join(siteDir(slug), 'media');
-  const { spec, report } = await briefToSpec(brief, { imageDir: media, chat, useModel });
+  const { spec, report } = await briefToSpec(brief, { imageDir: media, chat, useModel, strictTranslations });
   return { ...importSite(slug, spec, { baseDir: media, by }), brief: report };
 }
 
 export function listSites() {
+  // one deploy scan for the list: Library needs honest published vs draft without N+1 getSite calls
+  const liveSlugs = new Set(listDeploys({ limit: 200, status: 'deployed' }).map(d => d.meta?.cmsSite).filter(Boolean));
   return db.prepare('SELECT slug, updated_at FROM site_cms_sites ORDER BY updated_at DESC').all().map(r => {
     const counts = Object.fromEntries(COLLECTIONS.map(c => [c, db.prepare('SELECT COUNT(*) n FROM site_cms_items WHERE site = ? AND collection = ?').get(r.slug, c).n]));
-    return { slug: r.slug, updatedAt: r.updated_at, counts, name: first(JSON.parse(siteRow(r.slug).spec).brand?.name) };
+    const live = liveSlugs.has(r.slug);
+    return { slug: r.slug, updatedAt: r.updated_at, counts, name: first(JSON.parse(siteRow(r.slug).spec).brand?.name), live, status: live ? 'published' : 'draft' };
   });
 }
 

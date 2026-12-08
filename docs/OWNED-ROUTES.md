@@ -58,6 +58,22 @@ right about the wording and just had no data.
 
 Tools that are never routed include search, memory, delegation, swarm and the other tools in `NEVER_ROUTE`.
 
+## Creative seed frames (unit-proved, not crystallized)
+
+Two high-frequency creative / place frames ship as **unit-proved seeds** (code:
+`server/fleet/creative-route-seeds.js`). They are built with the same `induce()` used for
+live learning, from the example pairs already covered by `test/owned-routes.test.js`:
+
+| Frame | Tool | Evidence |
+|---|---|---|
+| `build a 3d map of {x}` | `world.create` | unit match/grounding (not a live crystallizer skill) |
+| `where exactly is {x}` | `map.find_place` | unit match/grounding; constants keep `radiusKm` |
+
+On every `relearn`, seeds are merged only when a live-learned frame with the same key is
+absent. They appear in `GET /api/routes` with `seeded: true` and `evidence: "unit_proved"`.
+They are **not** crystallized programs and are **not** fake run history — do not treat them
+as live trial proofs. Make/looks crystallization still waits on repeated proved live runs.
+
 ## Crystallizing a calculation
 
 Every 30 minutes, and on `POST /api/routes/crystallize`, the crystallizer looks for a frame whose tool is `reason`

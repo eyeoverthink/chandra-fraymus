@@ -25,9 +25,14 @@ export function installAbTestingRoutes(app, { memoryBridge, broadcast } = {}) {
 
   router.post('/api/ab/experiments', (req, res, next) => {
     try {
-      const { name, hypothesis, dimension, variantA, variantB } = req.body;
+      const { name, hypothesis, dimension, variantA, variantB, baselineRate, mde, relative, alpha, power } = req.body || {};
       if (!name || !variantA || !variantB) return res.status(400).json({ error: 'name, variantA, variantB required' });
-      const result = createExperiment({ name, hypothesis, dimension, variantA, variantB });
+      const num = v => (v === undefined || v === null || v === '' ? undefined : Number(v));
+      for (const [k, v] of Object.entries({ baselineRate, mde, alpha, power })) {
+        if (v !== undefined && !Number.isFinite(num(v))) return res.status(400).json({ error: `${k} must be a number` });
+      }
+      const result = createExperiment({ name, hypothesis, dimension, variantA, variantB,
+        baselineRate: num(baselineRate), mde: num(mde), relative: relative === undefined ? undefined : !!relative, alpha: num(alpha), power: num(power) });
       if (broadcast) broadcast('ab_testing', { type: 'experiment_created', id: result.id, name });
       res.json(result);
     } catch (e) { next(e); }
@@ -62,8 +67,9 @@ export function installAbTestingRoutes(app, { memoryBridge, broadcast } = {}) {
 
   router.post('/api/ab/experiments/:id/conclude', (req, res, next) => {
     try {
-      const result = concludeExperiment(req.params.id);
+      const result = concludeExperiment(req.params.id, { force: req.body?.force === true });
       if (!result) return res.status(404).json({ error: 'Experiment not found' });
+      if (result.refused) return res.status(409).json({ error: result.message, reason: result.reason, guard: result.guard });
       if (broadcast) broadcast('ab_testing', { type: 'experiment_concluded', id: req.params.id, winner: result.winner });
       res.json(result);
     } catch (e) { next(e); }

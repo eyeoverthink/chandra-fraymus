@@ -25,6 +25,7 @@ import { rmSync } from 'node:fs';
 import { CONFORM_TOLERANCE } from '../conform.js';
 import { loadProduct, productBox, loadImageCapped } from './product.js';
 import { endCardAssets, layoutFor, endCardShot, drawEndCard } from './endcard.js';
+import { prepareShortform } from './shortform.js';
 
 const execFileAsync = promisify(execFile);
 export const FPS = 30;
@@ -119,9 +120,12 @@ function logoBox(format, w, h, t) {
  * @param under     stems laid under the voice: [{ file, gainDb, duck }] (a music bed ducked under the words, a hit)
  * @param audio     a soundtrack another shape of the same film already delivered (deliverSoundtrack's result): reused
  * @param brand     { logo: path to a PNG/JPEG, name } — drawn in every shot with `logo: true`
- * @returns {{ file, seconds, frames, renderSeconds, timeline, audio: {seconds, longestGap, longestSilence}, signatures, loudness }}
+ * @param shortform null (the default: the film is drawn exactly as before), or the short-form kit's options
+ *                  (shortform.js: { hook, bands, loopSeconds, beatMax, punch }) — hook card on frame 1, karaoke captions
+ *                  in the safe zone, punch-ins so a new beat comes every 3–5 s, a loop ending; no shot labels
+ * @returns {{ file, seconds, frames, renderSeconds, timeline, audio: {seconds, longestGap, longestSilence}, signatures, loudness, shortform? }}
  */
-export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null, under = [], audio = null, brand = null, endHold = null, endCardCache = null }) {
+export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null, under = [], audio = null, brand = null, endHold = null, endCardCache = null, shortform = null }) {
   const [w, h] = FORMATS[format] || FORMATS['16:9'];
   const lines = lineWavs.map((p, k) => { const { samples, rate } = readWav(readFileSync(p)); if (rate !== RATE) throw new Error(`line ${k + 1} is ${rate} Hz; the soundtrack is built at ${RATE}`); return { samples: trimSilence(samples, rate) }; });
   if (lines.length !== shots.length) throw new Error(`${lines.length} recorded lines for ${shots.length} shots`);
@@ -176,6 +180,9 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
     try { silhouettes[name] = await silhouetteOf(name); } catch (e) { console.error('[flat] silhouette:', e.message); }
   }
   const morphs = shots.map((_, k) => (ec && k === ec.idx ? null : morphFor(shots, k, format, silhouettes)));
+  // the short-form kit: its text drawn by shortform.js over the scene (not in the scene SVG), its boxes measured from its own pixels
+  const sf = shortform ? prepareShortform({ w, h, shots, timeline: tl, seconds: total / fps, opts: shortform, endShot: ec ? ec.idx : -1 }) : null;
+  if (sf && ec?.layout.tagline && String(brand?.tagline || '').trim()) sf.addBox('end card tagline', ec.layout.tagline);
   const canvas = createCanvas(w, h), ctx = canvas.getContext('2d');
   const sigs = shots.map(() => ({ first: null, mid: null, last: null }));
   let k = 0, ci = 0;
@@ -189,7 +196,9 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
       const showing = cap && t >= cap.at - 0.02 && t <= cap.until + 0.18;
       let hot = -1; if (showing) for (let i = 0; i < cap.times.length; i++) if (t >= cap.times[i]) hot = i;
       const atEnd = !!ec && k === ec.idx;
-      const svg = shotSvg(atEnd ? ec.shot : shots[k], t - span.from, { format, dur: span.to - span.from, caption: showing ? { words: cap.words, hot } : null, figures, morph: morphs[k] });
+      const svg = sf
+        ? shotSvg({ ...(atEnd ? ec.shot : shots[k]), label: '' }, t - span.from, { format, dur: span.to - span.from, caption: null, figures, morph: morphs[k], fadeIn: k > 0 })
+        : shotSvg(atEnd ? ec.shot : shots[k], t - span.from, { format, dur: span.to - span.from, caption: showing ? { words: cap.words, hot } : null, figures, morph: morphs[k] });
       const img = await loadImage(Buffer.from(svg));
       ctx.drawImage(img, 0, 0, w, h);
       if (atEnd) drawEndCard(ctx, ec.layout, ec.assets, t - span.from, { tagline: brand?.tagline || '' });
@@ -202,6 +211,7 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
         const r = Math.min(b.size / product.width, b.size / product.height);
         if (r > 0) ctx.drawImage(product.canvas, b.cx - product.width * r / 2, b.bottom - product.height * r, product.width * r, product.height * r);
       }
+      if (sf) sf.frame(ctx, canvas, { n, t, total, fps, caption: showing ? { index: ci, hot } : null });
       const data = ctx.getImageData(0, 0, w, h).data;
       const local = t - span.from, len = span.to - span.from, s = sigs[k];
       if (!s.first && local >= Math.min(0.2, len * 0.3)) s.first = signature(data, w, h);
@@ -226,7 +236,8 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
     delivered, product: product ? { method: product.method, shots: shots.map((s, i) => (s.product ? i + 1 : 0)).filter(Boolean) } : null,
     audio: { seconds: track.seconds, longestGap: +track.longestGap.toFixed(2), longestSilence: +longestSilence(track.mix.subarray(0, Math.round(spokenSeconds * RATE))).toFixed(2), path: audioPath }, signatures: sigs,
     endCard: ec ? { shot: ec.idx + 1, arrangement: ec.layout.arrangement, boxes: { logo: ec.layout.logo, product: ec.layout.product, tagline: ec.layout.tagline, caption: ec.layout.caption }, product: ec.assets.product?.method || null, droppedProps: ec.droppedProps, droppedCast: ec.droppedCast } : null,
-    morphs: morphs.map((m, k) => (m ? { shot: k + 1, from: shots[k].morphFrom, to: shots[k].morphTo } : null)).filter(Boolean) };
+    morphs: morphs.map((m, k) => (m ? { shot: k + 1, from: shots[k].morphFrom, to: shots[k].morphTo } : null)).filter(Boolean),
+    ...(sf ? { shortform: sf.report() } : {}) };
 }
 
 /**

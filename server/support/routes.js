@@ -1,0 +1,64 @@
+/**
+ * Support routes and fleet tools. The knowledge base and customer memory live in Chandra's database (their own tables).
+ * Order actions exist only when a backend is configured: SUPPORT_BACKEND=mock gives an empty in-memory store for trying
+ * the flow (a later live backend asks a person for every action unless SUPPORT_AUTO_REFUNDS=1). Without it no agent
+ * can "refund" anything. Answers use the model pool at the interactive class.
+ */
+import { createKb } from './kb.js';
+import { answerQuestion } from './answer.js';
+import { detectLanguageWithModel } from './language.js';
+import { createCustomerContext } from './customer-context.js';
+import { createMockBackend, createSupportActions, createSupportTools } from './actions.js';
+import { DEFAULT_POLICY } from './policy.js';
+
+const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
+const int = (v, lo, hi, d) => Math.min(hi, Math.max(lo, parseInt(v, 10) || d));
+const str = (v, max) => String(v ?? '').slice(0, max);
+
+let svc = null;
+/** The live support service (lazy). deps for tests: { db, chat, backend }. */
+export async function getSupport(deps = {}) {
+  if (svc && !deps.db) return svc;
+  const db = deps.db || (await import('../db.js')).db;
+  const chat = deps.chat || (async (messages, opts = {}) => (await import('../commerce/shared.js')).chatOllama(messages, { ...opts, priority: opts.priority || 'interactive' }));
+  const kb = createKb({ db });
+  const context = createCustomerContext({ db });
+  const backend = deps.backend || (process.env.SUPPORT_BACKEND === 'mock' ? createMockBackend({ orders: [] }) : null);
+  const actions = backend ? createSupportActions({ db, backend }) : null;
+  const answer = async (question, { customerId = null, lang = null } = {}) => {
+    const l = lang || (await detectLanguageWithModel(question, { chat })).lang;
+    const r = await answerQuestion({ question, kb, chat, lang: l });
+    if (customerId) context.remember(customerId, { issue: question, outcome: r.status === 'answered' ? 'answered' : 'escalated', lang: l });
+    return r;
+  };
+  const s = { db, kb, context, backend, actions, answer, chat };
+  if (!deps.db) svc = s;
+  return s;
+}
+
+export async function createSupportFleetTools(deps = {}) {
+  const s = await getSupport(deps);
+  return createSupportTools({ kb: s.kb, answer: s.answer, actions: s.actions, backend: s.backend, includeActions: !!s.actions });
+}
+
+export function installSupportRoutes(app, deps = {}) {
+  const get = () => getSupport(deps);
+  app.get('/api/support', route(async (_req, res) => { const s = await get(); res.json({ kb: s.kb.stats(), backend: s.backend ? { name: s.backend.name, live: !!s.backend.live } : null, policy: DEFAULT_POLICY }); }));
+  app.get('/api/support/policy', route(async (_req, res) => res.json(DEFAULT_POLICY)));
+  app.get('/api/support/kb/docs', route(async (_req, res) => res.json({ docs: (await get()).kb.listDocs() })));
+  app.get('/api/support/kb/search', route(async (req, res) => res.json({ passages: (await get()).kb.search(str(req.query.q, 500), { limit: int(req.query.limit, 1, 20, 4) }) })));
+  app.post('/api/support/kb/docs', route(async (req, res) => { const b = req.body || {}; res.status(201).json((await get()).kb.upsertDoc({ id: str(b.id, 120), title: str(b.title, 300), text: str(b.text, 400_000), source: 'api' })); }));
+  app.post('/api/support/kb/sync', route(async (req, res) => {
+    const docs = Array.isArray(req.body?.docs) ? req.body.docs.slice(0, 500).map(d => ({ id: str(d?.id, 120), title: str(d?.title, 300), text: str(d?.text, 400_000), source: 'api' })) : null;
+    if (!docs) return res.status(400).json({ error: 'send { docs: [{ id, title, text }] }' });
+    res.json((await get()).kb.sync(docs));
+  }));
+  app.delete('/api/support/kb/docs/:id', route(async (req, res) => res.json({ removed: (await get()).kb.removeDoc(req.params.id) })));
+  app.post('/api/support/answer', route(async (req, res) => {
+    const q = str(req.body?.question, 2000).trim();
+    if (!q) return res.status(400).json({ error: 'send { question }' });
+    res.json(await (await get()).answer(q, { customerId: req.body?.customerId ? str(req.body.customerId, 120) : null }));
+  }));
+  app.get('/api/support/actions', route(async (req, res) => { const s = await get(); res.json({ backend: s.backend?.name || null, actions: s.actions ? s.actions.list({ limit: int(req.query.limit, 1, 500, 50) }) : [] }); }));
+  app.get('/api/support/actions/:id/verify', route(async (req, res) => { const s = await get(); if (!s.actions) return res.status(404).json({ error: 'no support backend configured' }); res.json(s.actions.verify(req.params.id)); }));
+}

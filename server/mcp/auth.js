@@ -242,6 +242,8 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/voice(\/|$)/i,
   /^\/api\/extension\/[^/]+\/eval\/?$/i,       // JavaScript in the owner's own signed-in browser tabs
   /^\/api\/desktop(\/|$)/i,                    // desktop control sessions
+  // Agency Frame policy mutations (shared membership / privacy UX) — not run-scoped
+  /^\/api\/agency-frame\/session(\/|$)/i,
   /^\/api\/db-optimize(\/|$)/i,                // caller SQL (explain), schema changes, retention deletes, vacuum
   /^\/api\/(integrity|perspective)\/plasmid\/restore\/?$/i,   // overwrite state from a caller-named file
   /^\/api\/resilience\/backups(\/|$)/i,        // full database copies
@@ -261,6 +263,10 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/sites\/cms\/[^/]+\/review\/confirm\/?$/i,
   // red-team r5 R5-4: plasmid backup/verify read files and return their size and SHA-256
   /^\/api\/integrity\/plasmid\/(backup|auto-backup|verify)\/?$/i,
+  // Model Forge (2026-12-07): minting a forge receipt signs a claim with Chandra's receipt key and joins the chain
+  /^\/api\/forge\/receipts\/?$/i,
+  // Viral Engine (2026-12-07): settings choose what the radar fetches and how drafts are judged; every write is admin
+  /^\/api\/viral(\/|$)/i,
 ];
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);

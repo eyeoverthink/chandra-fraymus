@@ -1,0 +1,139 @@
+// Routes and fleet tools for security engagements, evidence packs and media rights dossiers (2026-12-07, R1-07).
+//
+// Authorising or revoking an engagement is a person's act: with a token it needs the 'admin' scope (403 otherwise) and
+// the authoriser is the token's user; without one (the loopback operator) it is recorded as 'local-operator',
+// unauthenticated. Agents cannot create engagements: the tools read scope, record findings inside it and export packs.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { can } from '../mcp/auth.js';
+import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
+import { addFinding, listFindings, linkRun, addEngagementFile, buildEvidencePack, exportEvidencePack, verifyEvidencePack, verifyEvidencePackDir, packDirFor, CRITERIA } from './evidence.js';
+import { buildRightsDossier, signRightsDossier, verifyRightsDossier } from '../media/rights-dossier.js';
+
+const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
+const needAdmin = (req, res) => {
+  if (req.principal && !can(req.principal, 'admin')) { res.status(403).json({ error: 'authorising a security scope needs a token with the "admin" scope' }); return false; }
+  return true;
+};
+const listParam = v => (Array.isArray(v) ? v : String(v || '').split(',')).map(s => s.trim()).filter(Boolean).slice(0, 100);
+
+export function installSecurityRoutes(app) {
+  // literal paths first: /api/security/engagements/:id would swallow them otherwise
+  app.get('/api/security/criteria', route((req, res) => res.json({ criteria: Object.fromEntries(Object.entries(CRITERIA).map(([k, v]) => [k, v.name])) })));
+  app.post('/api/security/evidence/verify', route((req, res) => {
+    const { pack, receipt, deliverable } = req.body || {};
+    if (!pack || !receipt || typeof deliverable !== 'string') return res.status(400).json({ error: 'send { pack, receipt, deliverable }' });
+    res.json(verifyEvidencePack({ pack, receipt, deliverable }));
+  }));
+  app.get('/api/security/engagements', route((req, res) => res.json({ engagements: listEngagements({ limit: req.query.limit }) })));
+  app.post('/api/security/engagements', route((req, res) => {
+    if (!needAdmin(req, res)) return;
+    res.status(201).json(createEngagement(req.body || {}, { principal: req.principal || null }));
+  }));
+  app.get('/api/security/engagements/:id', route((req, res) => {
+    const e = getEngagement(req.params.id, { full: true });
+    if (!e) return res.status(404).json({ error: 'no such engagement' });
+    res.json({ ...e, findings: listFindings(e.id), scopeEvents: scopeEvents(e.id, { limit: 200 }) });
+  }));
+  app.post('/api/security/engagements/:id/revoke', route((req, res) => {
+    if (!needAdmin(req, res)) return;
+    res.json(revokeEngagement(req.params.id, { principal: req.principal || null }));
+  }));
+  app.post('/api/security/engagements/:id/check', route((req, res) => {
+    if (!getEngagement(req.params.id)) return res.status(404).json({ error: 'no such engagement' });
+    res.json(checkTarget(req.params.id, String(req.body?.target ?? ''), { purpose: 'check' }));
+  }));
+  app.post('/api/security/engagements/:id/findings', route((req, res) => res.status(201).json(addFinding(req.params.id, req.body || {}, { recordedBy: req.principal?.userId || 'local-operator' }))));
+  app.post('/api/security/engagements/:id/runs', route((req, res) => {
+    const runIds = listParam(req.body?.runIds);
+    for (const r of runIds) linkRun(req.params.id, r);
+    res.json({ linked: runIds.length });
+  }));
+  app.post('/api/security/engagements/:id/files', route((req, res) => {
+    const { name, dataBase64 } = req.body || {};
+    if (typeof dataBase64 !== 'string') return res.status(400).json({ error: 'send { name, dataBase64 }' });
+    res.status(201).json(addEngagementFile(req.params.id, { name, data: Buffer.from(dataBase64, 'base64') }));
+  }));
+  app.get('/api/security/engagements/:id/evidence-pack/preview', route((req, res) => res.json(buildEvidencePack(req.params.id))));
+  app.post('/api/security/engagements/:id/evidence-pack', route((req, res) => res.status(201).json(exportEvidencePack(req.params.id))));
+  app.get('/api/security/engagements/:id/evidence-pack/:packId', route(async (req, res) => {
+    const dir = packDirFor(req.params.id, req.params.packId);
+    if (!dir) return res.status(404).json({ error: 'no such pack' });
+    if (req.query.zip !== '1') return res.json({ dir, verification: verifyEvidencePackDir(dir) });
+    const { ZipWriter } = await import('../library/export.js');     // lazy: the library pulls in the whole shelf
+    const pack = JSON.parse(readFileSync(join(dir, 'pack.json'), 'utf8'));
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${req.params.packId}.zip"`);
+    const zip = new ZipWriter(res);
+    for (const f of ['pack.json', 'receipt.json', 'deliverable.txt', 'public-key.txt', 'VERIFY.md']) await zip.addFile(f, join(dir, f));
+    for (const f of pack.files || []) await zip.addFile(`files/${f.name}`, join(dir, 'files', f.name));
+    await zip.finish();
+    res.end();
+  }));
+
+  app.get('/api/media/rights-dossier', route((req, res) => {
+    const files = listParam(req.query.files), jobId = req.query.job ? String(req.query.job) : null;
+    const signed = signRightsDossier(buildRightsDossier({ jobId, files }));
+    res.json({ ...signed, check: verifyRightsDossier(signed) });
+  }));
+  app.post('/api/media/rights-dossier/verify', route((req, res) => {
+    const { dossier, receipt, deliverable } = req.body || {};
+    if (!dossier || !receipt || typeof deliverable !== 'string') return res.status(400).json({ error: 'send { dossier, receipt, deliverable }' });
+    res.json(verifyRightsDossier({ dossier, receipt, deliverable }));
+  }));
+}
+
+export function createSecurityTools() {
+  return [
+    {
+      name: 'security.engagement', group: 'security', risk: 'safe',
+      description: 'Security testing scope: list the client engagements a person authorised (targets, window, who authorised), show one with its findings, or check whether a host, IP or URL is in scope right now. Always check before testing anything; agents cannot authorise a scope.',
+      parameters: { type: 'object', properties: {
+        mode: { type: 'string', enum: ['list', 'show', 'check'], description: 'list | show | check' },
+        id: { type: 'string', description: 'engagement id (eng-…)' },
+        target: { type: 'string', description: 'host, IPv4 or http(s) URL to check (mode check)' },
+      } },
+      execute: async ({ args = {} } = {}) => {
+        if (args.mode === 'check') return checkTarget(String(args.id || ''), String(args.target || ''), { purpose: 'agent check' });
+        if (args.mode === 'show') { const e = getEngagement(String(args.id || '')); return e ? { ...e, findings: listFindings(e.id) } : { error: 'no such engagement' }; }
+        return { engagements: listEngagements({ limit: 20 }) };
+      },
+    },
+    {
+      name: 'security.finding', group: 'security', risk: 'safe',
+      description: 'Record a security finding in an authorised engagement (title, severity critical|high|medium|low|info, target, what was seen). The target must be in scope or the finding is refused. The finding is mapped to SOC 2 criteria and this run\'s tool receipts join the evidence pack.',
+      parameters: { type: 'object', properties: {
+        id: { type: 'string', description: 'engagement id' }, title: { type: 'string', description: 'short title' },
+        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'], description: 'severity' },
+        target: { type: 'string', description: 'the host or URL the finding is about' },
+        category: { type: 'string', description: 'e.g. authentication, headers, logging' },
+        description: { type: 'string', description: 'what was found' }, evidence: { type: 'string', description: 'what shows it (request, response, output)' },
+      }, required: ['id', 'title', 'severity', 'target'] },
+      execute: async ({ args = {} } = {}, context = {}) => {
+        try { return addFinding(String(args.id || ''), { ...args, runId: context.runId || null }, { recordedBy: context.agentId || 'agent' }); }
+        catch (e) { return { error: e.message }; }
+      },
+    },
+    {
+      name: 'security.evidence_pack', group: 'security', risk: 'safe',
+      description: 'Export the signed evidence pack of an engagement: findings mapped to SOC 2 criteria, the tool receipts of linked runs, the hash of every evidence file, signed with Chandra\'s receipt key and checkable offline with npx @eyeoverthink/ai-receipt. Written to Chandra\'s data folder only.',
+      parameters: { type: 'object', properties: { id: { type: 'string', description: 'engagement id' } }, required: ['id'] },
+      execute: async ({ args = {} } = {}) => {
+        try { const r = exportEvidencePack(String(args.id || '')); return { id: r.id, folder: r.dir, findings: r.findings, receipts: r.receipts, files: r.files, verified: r.verification.ok }; }
+        catch (e) { return { error: e.message }; }
+      },
+    },
+    {
+      name: 'rights.dossier', group: 'media', risk: 'safe',
+      description: 'Rights dossier for a film, picture, song or model Chandra made: every input file with its provenance, every model used with its licence and restrictions, the voices used and the consent on record, and what to check before delivering it to a client. Signed with Chandra\'s receipt key.',
+      parameters: { type: 'object', properties: {
+        job: { type: 'string', description: 'the job id that made it' },
+        files: { type: 'array', items: { type: 'string' }, description: 'shelf file names delivered' },
+      } },
+      execute: async ({ args = {} } = {}) => {
+        try { const s = signRightsDossier(buildRightsDossier({ jobId: args.job || null, files: args.files || [] })); return { ...s.dossier, signed: verifyRightsDossier(s).ok }; }
+        catch (e) { return { error: e.message }; }
+      },
+    },
+  ];
+}

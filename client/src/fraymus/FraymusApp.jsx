@@ -8,7 +8,7 @@ import './fraymus.css';
 const SURFACES = [
   { id: 'command', label: 'Command' },
   { id: 'brain', label: 'Second brain' },
-  { id: 'create', label: 'Create' },
+  { id: 'create', label: 'Briefs & scripts' },
   { id: 'core', label: 'Core' },
 ];
 

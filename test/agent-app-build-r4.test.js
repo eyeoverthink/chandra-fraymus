@@ -12,7 +12,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { createAgentService } from '../server/agent/service.js';
 import { createPoolProvider } from '../server/agent/pool-provider.js';
 import { plannedWriteArgs } from '../server/agent/plan-approval.js';
-import { createAppBuilder, verifyMilestone, snapshotProject, moduleSystemProblems, moduleNote, packageType, defaultBuildModel, defaultNpm, permissionTestArgs } from '../server/agent/app-builder.js';
+import { createAppBuilder, verifyMilestone, snapshotProject, moduleSystemProblems, moduleNote, packageType, defaultBuildModel, defaultNpm, permissionTestArgs, permissionFlagSupport } from '../server/agent/app-builder.js';
+const permissionReady = permissionFlagSupport().ready;
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(predicate, timeout = 15000) {
@@ -158,7 +159,9 @@ test('every milestone prompt carries package.json "type"; no-mode writes pass; a
   });
   const { finished, workspace } = await runBuild(t, pool);
   assert.equal(finished.status, 'completed', JSON.stringify(finished.result.milestones.map(m => m.verification)));
-  assert.match(goals[0], /package\.json does not exist yet/); assert.match(goals[1], /package\.json has "type":"module"/);
+  // seed writes package.json before milestone 1, so the first prompt already sees type:module
+  assert.match(goals[0], /package\.json has "type":"module"/); assert.match(goals[1], /package\.json has "type":"module"/);
+  assert.ok(goals[0].includes('WRITE PROTOCOL') || /overwrite:true/.test(goals[0]));
   assert.equal(await fs.readFile(path.join(workspace, 'r4/src/app.js'), 'utf8'), 'export const a = 2;\n');
   const second = finished.result.milestones[1];
   assert.equal(second.status, 'completed'); assert.deepEqual(second.verification.warnings, ["changed outside this milestone's list (allowed: inside the approved build paths): src/app.js"]);
@@ -208,7 +211,7 @@ test('per-run model: request.model, else APP_BUILDER_MODEL, reaches the pool for
 });
 
 // -- 4. r4 security V-1: model-written tests run under Node's permission model -------------------------------------
-test('model-written tests cannot read a key file outside the project or spawn PowerShell; the app still listens and is fetched', async t => {
+test('model-written tests cannot read a key file outside the project or spawn PowerShell; the app still listens and is fetched', { skip: !permissionReady && `Node ${process.versions.node} lacks --allow-net / --test-isolation=none (need >=25)` }, async t => {
   const { folder } = await scratch(t);
   const keyDir = path.join(folder, 'data', 'keys'), project = path.join(folder, 'workspace', 'evil');
   await fs.mkdir(keyDir, { recursive: true }); await fs.mkdir(path.join(project, 'test'), { recursive: true });

@@ -14,6 +14,7 @@ import { db } from '../db.js';
 import { publish } from './bus.js';
 import { adoptedSkills, candidates as crystalCandidates, crystallizeOne, liveDeps, crystallizationStatus } from './route-crystallizer.js';
 import { learnExact, learnFrames, induce, frameKey, frameText, bestMatch, taskKey, grounded, match, slotShape } from './owned-routes.js';
+import { mergeCreativeSeeds } from './creative-route-seeds.js';
 
 export const ASKED_AGAIN_MS = 10 * 60_000;
 export const STRIKES_TO_RETIRE = 2;
@@ -133,9 +134,12 @@ export function relearn() {
   const examples = exampleRows();
   const gone = retired();
   state.exact = new Map(learnExact(examples).filter(e => !NEVER_ROUTE.has(e.tool)).map(e => [e.key, { ...e, routeKey: `exact|${e.tool}|${e.key}` }]).filter(([, e]) => !gone.has(e.routeKey)));
-  state.frames = learnFrames(examples).filter(f => !NEVER_ROUTE.has(f.tool) && !gone.has(`frame|${f.key}`)).map(f => ({ ...f, routeKey: `frame|${f.key}` }));
+  const learned = learnFrames(examples).filter(f => !NEVER_ROUTE.has(f.tool) && !gone.has(`frame|${f.key}`)).map(f => ({ ...f, routeKey: `frame|${f.key}` }));
+  // unit-proved creative frames (world map / map.find_place) fill gaps until live examples exist — never fake crystallizations
+  const { frames, added } = mergeCreativeSeeds(learned.filter(f => !gone.has(f.routeKey)));
+  state.frames = frames.filter(f => !gone.has(f.routeKey));
   state.loadedAt = now(); state.examples = examples.length; loadSkills();
-  return { exact: state.exact.size, frames: state.frames.length, examples: examples.length };
+  return { exact: state.exact.size, frames: state.frames.length, examples: examples.length, creativeSeeds: added.length };
 }
 
 /** relearn() off the main thread: the pairwise frame search takes seconds on the real store. Single-flight. */
@@ -149,9 +153,11 @@ export function relearnAsync() {
       if (m.error) return reject(new Error(m.error));
       const g = new Set(gone);
       state.exact = new Map(m.exact.filter(e => !NEVER_ROUTE.has(e.tool)).map(e => [e.key, { ...e, routeKey: `exact|${e.tool}|${e.key}` }]).filter(([, e]) => !g.has(e.routeKey)));
-      state.frames = m.frames.filter(f => !NEVER_ROUTE.has(f.tool) && !g.has(`frame|${f.key}`)).map(f => ({ ...f, routeKey: `frame|${f.key}` }));
+      const learned = m.frames.filter(f => !NEVER_ROUTE.has(f.tool) && !g.has(`frame|${f.key}`)).map(f => ({ ...f, routeKey: `frame|${f.key}` }));
+      const { frames, added } = mergeCreativeSeeds(learned.filter(f => !g.has(f.routeKey)));
+      state.frames = frames.filter(f => !g.has(f.routeKey));
       state.loadedAt = now(); state.examples = examples.length; loadSkills();
-      resolve({ exact: state.exact.size, frames: state.frames.length, examples: examples.length, ms: m.ms });
+      resolve({ exact: state.exact.size, frames: state.frames.length, examples: examples.length, creativeSeeds: added.length, ms: m.ms });
     });
     w.once('error', reject);
     w.once('exit', (code) => { if (code) reject(new Error(`route worker exited ${code}`)); });
@@ -167,14 +173,31 @@ function learnIncrementally(e) {
   const gone = retired();
   if (ex && !NEVER_ROUTE.has(ex.tool) && !gone.has(`exact|${ex.tool}|${ex.key}`)) state.exact.set(ex.key, { ...ex, routeKey: `exact|${ex.tool}|${ex.key}` });
   const peers = db.prepare('SELECT run_id AS run, task, tool, args FROM route_examples WHERE tool = ? ORDER BY id DESC LIMIT 200').all(e.tool).map(r => ({ ...r, args: parse(r.args, {}) }));
-  const have = new Set(state.frames.map(f => f.key));
+  const have = new Map(state.frames.map(f => [f.key, f]));
   for (const p of peers) {
     const f = induce(p, e); if (!f) continue;
     const key = frameKey(f);
-    if (have.has(key) || gone.has(`frame|${key}`)) continue;
-    have.add(key);
+    if (gone.has(`frame|${key}`)) continue;
     const slots = [match(f, p.task)?.slot, match(f, e.task)?.slot].filter(Boolean);
-    state.frames.push({ ...f, key, support: 2, slots, shape: slotShape(slots), runs: [p.run, e.run], routeKey: `frame|${key}` });
+    const existing = have.get(key);
+    if (existing?.seeded) {
+      // live examples supersede unit-proved seed provenance for the same frame key
+      const slotSet = new Set([...(existing.slots || []), ...slots].map(s => String(s).toLowerCase()));
+      existing.support = Math.max(existing.support || 0, slotSet.size);
+      existing.slots = [...new Set([...(existing.slots || []), ...slots])].slice(0, 20);
+      existing.shape = slotShape(existing.slots);
+      existing.runs = [...new Set([...(existing.runs || []).filter(r => !String(r).startsWith('seed:')), p.run, e.run].filter(Boolean))];
+      existing.seeded = false;
+      existing.evidence = 'learned';
+      delete existing.seedId;
+      delete existing.seedNote;
+      emit({ action: 'frame_promoted', tool: f.tool, frame: frameText(f), from: 'unit_proved' });
+      continue;
+    }
+    if (have.has(key)) continue;
+    const row = { ...f, key, support: 2, slots, shape: slotShape(slots), runs: [p.run, e.run], routeKey: `frame|${key}`, evidence: 'learned' };
+    have.set(key, row);
+    state.frames.push(row);
     emit({ action: 'frame_learned', tool: f.tool, frame: frameText(f) });
   }
 }
@@ -199,7 +222,12 @@ export function routeFor(task, { permitted } = {}) {
     const ex = state.exact.get(taskKey(task));
     if (ex && allowed(ex.tool)) return { kind: 'exact', routeKey: ex.routeKey, tool: ex.tool, args: ex.args, why: `the same words were answered by ${ex.tool} ${ex.support} times` };
     const m = bestMatch(state.frames.filter(f => allowed(f.tool)), task);
-    if (m && grounded(m.args, task)) return { kind: 'frame', routeKey: m.frame.routeKey, tool: m.tool, args: m.args, why: `fits "${frameText(m.frame)}" (learned from ${m.frame.support} different values); slot = "${m.slot}"` };
+    if (m && grounded(m.args, task)) {
+      const evidence = m.frame.seeded || m.frame.evidence === 'unit_proved'
+        ? `unit-proved seed (${m.frame.seedId || 'creative'}); not live-learned`
+        : `learned from ${m.frame.support} different values`;
+      return { kind: 'frame', routeKey: m.frame.routeKey, tool: m.tool, args: m.args, why: `fits "${frameText(m.frame)}" (${evidence}); slot = "${m.slot}"` };
+    }
     return null;
   } catch (e) { console.error('[owned-routes] routeFor:', e.message); return null; }
 }
@@ -262,7 +290,10 @@ export function routesStatus({ limit = 30 } = {}) {
     examples: state.examples,
     owned: {
       exact: [...state.exact.values()].map(e => ({ tool: e.tool, words: e.key.slice(0, 120), support: e.support })),
-      frames: state.frames.map(f => ({ tool: f.tool, frame: frameText(f), support: f.support })),
+      frames: state.frames.map(f => ({
+        tool: f.tool, frame: frameText(f), support: f.support,
+        seeded: !!f.seeded, evidence: f.evidence || (f.seeded ? 'unit_proved' : 'learned'),
+      })),
     },
     last24h: q(`SELECT decision, outcome, COUNT(*) n FROM route_decisions WHERE created_at > ? GROUP BY decision, outcome`, since),
     skills: [...state.skills.entries()].map(([k, v]) => ({ frame: state.frames.find(f => f.key === k) ? frameText(state.frames.find(f => f.key === k)) : k, ...v })),

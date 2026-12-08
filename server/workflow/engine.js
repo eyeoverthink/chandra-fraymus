@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { DATA_DIR } from '../config.js';
+import { DATA_DIR, PORT } from '../config.js';
 import { configuredCodeExecutor } from '../sandbox/config.js';
 import {
   imageResize, imageCrop, imageConvert, imageEffects,
@@ -127,7 +127,7 @@ async function callOllama(prompt, systemPrompt) {
   return { text };
 }
 
-function nodeKind(type) {
+export function nodeKind(type) {
   if (type.includes('llama') || type.includes('chat') || type === 'llm') return 'llm';
   if (type.includes('flux') || type === 'image_gen') return 'image_gen';
   if (type.includes('remover') || type === 'bg_remove') return 'bg_remove';
@@ -201,6 +201,15 @@ function nodeKind(type) {
   if (type === 'social_publish') return 'social_publish';
   if (type === 'analytics_collect') return 'analytics_collect';
   if (type === 'music_generate') return 'music_generate';
+  if (type === 'studio_create') return 'studio_create';
+  if (type === 'studio_status') return 'studio_status';
+  if (type === 'make_chain') return 'make_chain';
+  if (type === 'looks_generate') return 'looks_generate';
+  if (type === 'looks_convert') return 'looks_convert';
+  if (type === 'looks_status') return 'looks_status';
+  if (type === 'world_create') return 'world_create';
+  if (type === 'world_status') return 'world_status';
+  if (type === 'app_propose') return 'app_propose';
   if (type === 'cross_tab_ingest') return 'cross_tab_ingest';
   if (type === 'cross_tab_analyze') return 'cross_tab_analyze';
   if (type === 'cross_tab_context') return 'cross_tab_context';
@@ -222,6 +231,7 @@ export async function runPipeline(nodes, edges, opts = {}) {
   let imageUrl;
   let html;
   let failed = false;
+  let frameRefused = null;
 
   for (const id of order) {
     const node = nodes.find(n => n.id === id);
@@ -885,43 +895,55 @@ export async function runPipeline(nodes, edges, opts = {}) {
         texts[id] = r.text;
 
       // ── Carbon X biological encoding nodes ──────────────────
-      } else if (k === 'carbon_encode') {
-        const text = upstreamText || node.data?.text || '';
-        if (!text) throw new Error('carbon_encode requires input text');
-        const bytes = new TextEncoder().encode(text);
-        const encoded = encodeCodon(bytes);
-        const stats = codonStats(encoded);
-        r.data = { encoded: encoded.slice(0, 200) + (encoded.length > 200 ? '...' : ''), stats, inputSize: bytes.length };
-        r.text = `Codon-encoded ${bytes.length} bytes → ${stats.totalBases} bases (GC ${stats.gcContent}%)`;
-        texts[id] = encoded;
-
-      } else if (k === 'carbon_plasmid') {
-        const payload = upstreamText || node.data?.payload || '';
-        if (!payload) throw new Error('carbon_plasmid requires payload');
-        const plasmid = forgePlasmid(payload, { name: node.data?.name || 'workflow', type: node.data?.type || 'gene' });
-        r.data = { size: plasmid.size, gcContent: plasmid.gcContent, features: plasmid.features.length, integrity: plasmid.integrity.slice(0, 16) };
-        r.text = `Plasmid forged: ${plasmid.size} bases, GC ${plasmid.gcContent}%, ${plasmid.features.length} features`;
-        texts[id] = plasmid.dna;
-        opts.memoryBridge?.storeCognitionResult({ phase: 'carbon_plasmid', feeling: { primary: 'curiosity', intensity: 0.5 }, response: `Workflow plasmid: ${node.data?.name || 'workflow'}, ${plasmid.size} bases`, durationMs: 0 }).catch(() => {});
-
-      } else if (k === 'carbon_checkpoint') {
-        const workspace = {
-          name: node.data?.name || 'workflow-checkpoint',
-          agents: [], workflows: [],
-          settings: { source: 'workflow_node' },
-          tools: [],
-          activeTasks: [], busTopics: [], healthStatus: 'nominal', uptime: 0,
-          memories: [], reflections: [], fossils: [], dreamLog: [],
-        };
-        if (upstreamText) {
-          try { Object.assign(workspace, JSON.parse(upstreamText)); } catch { workspace.settings.rawInput = upstreamText.slice(0, 2000); }
+      } else if (k === 'carbon_encode' || k === 'carbon_plasmid' || k === 'carbon_checkpoint') {
+        // Always recheck membership before gated nodes (bus/trial callers must not skip).
+        {
+          const owner = opts.agencyFrameOwner || 'local';
+          const { checkAgencyFrameWorkflowNode, agencyFrameRefusalMessage } = await import('../agency-frame/gate.js');
+          const frameGate = checkAgencyFrameWorkflowNode(owner, k);
+          if (!frameGate.allowed) {
+            const err = new Error(agencyFrameRefusalMessage(frameGate));
+            err.code = 'agency_frame_refused';
+            err.agency_frame = { code: frameGate.code, family: frameGate.family || null };
+            throw err;
+          }
         }
-        const snapshot = createGenomeSnapshot(workspace);
-        const { filepath } = saveCheckpoint(snapshot, DATA_DIR);
-        r.data = { organism: snapshot.organism, chromosomes: snapshot.chromosomes, totalBases: snapshot.stats.totalBases, filepath };
-        r.text = `Checkpoint: ${snapshot.stats.totalBases} bases, ${snapshot.chromosomes} chromosomes → ${filepath}`;
-        texts[id] = r.text;
-        opts.memoryBridge?.storeCognitionResult({ phase: 'carbon_checkpoint', feeling: { primary: 'determination', intensity: 0.6 }, response: `Workflow checkpoint: ${snapshot.organism}, ${snapshot.stats.totalBases} bases`, durationMs: 0 }).catch(() => {});
+        if (k === 'carbon_encode') {
+          const text = upstreamText || node.data?.text || '';
+          if (!text) throw new Error('carbon_encode requires input text');
+          const bytes = new TextEncoder().encode(text);
+          const encoded = encodeCodon(bytes);
+          const stats = codonStats(encoded);
+          r.data = { encoded: encoded.slice(0, 200) + (encoded.length > 200 ? '...' : ''), stats, inputSize: bytes.length };
+          r.text = `Codon-encoded ${bytes.length} bytes → ${stats.totalBases} bases (GC ${stats.gcContent}%)`;
+          texts[id] = encoded;
+        } else if (k === 'carbon_plasmid') {
+          const payload = upstreamText || node.data?.payload || '';
+          if (!payload) throw new Error('carbon_plasmid requires payload');
+          const plasmid = forgePlasmid(payload, { name: node.data?.name || 'workflow', type: node.data?.type || 'gene' });
+          r.data = { size: plasmid.size, gcContent: plasmid.gcContent, features: plasmid.features.length, integrity: plasmid.integrity.slice(0, 16) };
+          r.text = `Plasmid forged: ${plasmid.size} bases, GC ${plasmid.gcContent}%, ${plasmid.features.length} features`;
+          texts[id] = plasmid.dna;
+          opts.memoryBridge?.storeCognitionResult({ phase: 'carbon_plasmid', feeling: { primary: 'curiosity', intensity: 0.5 }, response: `Workflow plasmid: ${node.data?.name || 'workflow'}, ${plasmid.size} bases`, durationMs: 0 }).catch(() => {});
+        } else {
+          const workspace = {
+            name: node.data?.name || 'workflow-checkpoint',
+            agents: [], workflows: [],
+            settings: { source: 'workflow_node' },
+            tools: [],
+            activeTasks: [], busTopics: [], healthStatus: 'nominal', uptime: 0,
+            memories: [], reflections: [], fossils: [], dreamLog: [],
+          };
+          if (upstreamText) {
+            try { Object.assign(workspace, JSON.parse(upstreamText)); } catch { workspace.settings.rawInput = upstreamText.slice(0, 2000); }
+          }
+          const snapshot = createGenomeSnapshot(workspace);
+          const { filepath } = saveCheckpoint(snapshot, DATA_DIR);
+          r.data = { organism: snapshot.organism, chromosomes: snapshot.chromosomes, totalBases: snapshot.stats.totalBases, filepath };
+          r.text = `Checkpoint: ${snapshot.stats.totalBases} bases, ${snapshot.chromosomes} chromosomes → ${filepath}`;
+          texts[id] = r.text;
+          opts.memoryBridge?.storeCognitionResult({ phase: 'carbon_checkpoint', feeling: { primary: 'determination', intensity: 0.6 }, response: `Workflow checkpoint: ${snapshot.organism}, ${snapshot.stats.totalBases} bases`, durationMs: 0 }).catch(() => {});
+        }
 
       // ── Streaming / Living Artifact nodes ──────────────────
       } else if (k === 'stream_capture') {
@@ -1075,6 +1097,154 @@ export async function runPipeline(nodes, edges, opts = {}) {
         }
         opts.memoryBridge?.storeCognitionResult({ phase: 'music_generate', feeling: { primary: 'joy', intensity: 0.6 }, response: `Workflow music: ${topic}`, durationMs: 0 }).catch(() => {});
 
+      // ── Creative core: studio / make / looks / world / app ──
+      } else if (k === 'studio_create') {
+        const request = node.data?.request || upstreamText || opts.prompt || '';
+        if (!String(request).trim()) throw new Error('studio_create requires a request');
+        const body = {
+          request,
+          kind: node.data?.kind,
+          style: node.data?.style,
+          seconds: node.data?.seconds,
+        };
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/studio/create`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body), signal: AbortSignal.timeout(30_000),
+        });
+        const data = await res.json();
+        if (!res.ok && data?.error) throw new Error(data.error);
+        r.data = data;
+        r.text = data.accepted === false
+          ? `Studio refused: ${data.message || data.reason || 'not accepted'}`
+          : `Studio job ${data.id || data.jobId || '?'}: ${data.summary || data.status || 'started'}`;
+        texts[id] = r.text;
+
+      } else if (k === 'studio_status') {
+        const jobId = node.data?.id || node.data?.jobId || '';
+        const url = jobId
+          ? `http://127.0.0.1:${PORT}/api/studio/create/${encodeURIComponent(jobId)}`
+          : `http://127.0.0.1:${PORT}/api/studio/create`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+        const data = await res.json();
+        if (!res.ok && data?.error) throw new Error(data.error);
+        r.data = data;
+        // creationStatus() returns { jobs, running, counts, … }
+        r.text = jobId
+          ? `Studio ${jobId}: ${data.status || data.stage || 'unknown'}`
+          : `Studio: ${(data.jobs || []).length} recent, running=${data.running || 'none'}, counts=${JSON.stringify(data.counts || {})}`;
+        texts[id] = r.text;
+
+      } else if (k === 'make_chain') {
+        const chainId = node.data?.chainId || node.data?.id || 'story-to-short';
+        const input = node.data?.input || node.data?.request || upstreamText || opts.prompt || '';
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/make-chains/run`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chainId, input, file: node.data?.file }), signal: AbortSignal.timeout(30_000),
+        });
+        const data = await res.json();
+        if (!res.ok && data?.error) throw new Error(data.error);
+        r.data = data;
+        r.text = `Make chain ${chainId}: ${data.id || data.runId || data.status || 'started'}`;
+        texts[id] = r.text;
+
+      } else if (k === 'looks_generate') {
+        const prompt = node.data?.prompt || upstreamText || opts.prompt || '';
+        if (!String(prompt).trim()) throw new Error('looks_generate requires a prompt');
+        // startGenerate() reads `look` (recipe id), not `recipe`
+        const look = node.data?.look || node.data?.recipe || null;
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/looks/generate`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt, look, series: node.data?.series, cast: node.data?.cast, count: node.data?.count, format: node.data?.format }),
+          signal: AbortSignal.timeout(30_000),
+        });
+        const data = await res.json();
+        if (!res.ok && data?.error) throw new Error(data.error);
+        r.data = data;
+        r.text = `Looks generate ${data.id || '?'}: ${data.status || 'queued'}`;
+        texts[id] = r.text;
+
+      } else if (k === 'looks_convert') {
+        // startConvert() accepts file | dataBase64 — not `source`
+        const file = node.data?.file || node.data?.source || (upstreamText && !String(upstreamText).includes('\n') ? String(upstreamText).trim() : '');
+        const look = node.data?.look || node.data?.style;
+        if (!file) throw new Error('looks_convert requires file (shelf name)');
+        if (!look) throw new Error('looks_convert requires look');
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/looks/convert`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            file,
+            look,
+            dataBase64: node.data?.dataBase64,
+            ext: node.data?.ext,
+            consent: !!node.data?.consent,
+            realFace: !!node.data?.realFace,
+          }),
+          signal: AbortSignal.timeout(30_000),
+        });
+        const data = await res.json();
+        if (!res.ok && data?.error) throw new Error(data.error);
+        r.data = data;
+        r.text = `Looks convert ${data.id || '?'}: ${data.status || 'queued'}`;
+        texts[id] = r.text;
+
+      } else if (k === 'looks_status') {
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/looks`, { signal: AbortSignal.timeout(15_000) });
+        const data = await res.json();
+        if (!res.ok && data?.error) throw new Error(data.error);
+        r.data = data;
+        // GET /api/looks returns { looks: [...], recipes, jobs: [...] }
+        const lookN = Array.isArray(data.looks) ? data.looks.length : Object.keys(data.looks || {}).length;
+        r.text = `Looks: ${lookN} looks, ${(data.jobs || []).length} recent jobs`;
+        texts[id] = r.text;
+
+      } else if (k === 'world_create') {
+        const request = node.data?.request || upstreamText || opts.prompt || '';
+        if (!String(request).trim()) throw new Error('world_create requires a request');
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/worlds`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ request, file: node.data?.file }),
+          signal: AbortSignal.timeout(30_000),
+        });
+        const data = await res.json();
+        if (!res.ok && data?.error) throw new Error(data.error);
+        r.data = data;
+        r.text = `World ${data.id || '?'}: ${data.status || 'started'}`;
+        texts[id] = r.text;
+
+      } else if (k === 'world_status') {
+        const worldId = node.data?.id || '';
+        // listWorlds(limit) — query `limit` is the first (and only) arg; not an agent id
+        const url = worldId
+          ? `http://127.0.0.1:${PORT}/api/worlds/${encodeURIComponent(worldId)}`
+          : `http://127.0.0.1:${PORT}/api/worlds?limit=${Math.min(50, Math.max(1, parseInt(node.data?.limit, 10) || 10))}`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+        const data = await res.json();
+        if (!res.ok && data?.error) throw new Error(data.error);
+        r.data = data;
+        r.text = worldId
+          ? `World ${worldId}: ${data.status || data.stage || 'unknown'}`
+          : `Worlds: ${(data.worlds || []).length} listed`;
+        texts[id] = r.text;
+
+      } else if (k === 'app_propose') {
+        const spec = node.data?.spec || upstreamText || opts.prompt || '';
+        const project = node.data?.project || node.data?.name || 'workflow-app';
+        if (String(spec).trim().length < 20) throw new Error('app_propose requires a spec of at least 20 characters');
+        const res = await fetch(`http://127.0.0.1:${PORT}/api/agent/apps`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            spec, project,
+            runTests: node.data?.runTests !== false,
+            installDependencies: !!node.data?.installDependencies,
+          }),
+          signal: AbortSignal.timeout(60_000),
+        });
+        const data = await res.json();
+        if (!res.ok && data?.error) throw new Error(data.error);
+        r.data = data;
+        r.text = `App propose ${data.id || data.buildId || '?'}: ${data.status || 'planned'} (${(data.plan?.milestones || data.milestones || []).length} milestones)`;
+        texts[id] = r.text;
+
       // ── Cross-Tab Intelligence nodes ───────────────────────
       } else if (k === 'cross_tab_ingest') {
         const url = node.data?.url || upstreamText || '';
@@ -1131,6 +1301,11 @@ export async function runPipeline(nodes, edges, opts = {}) {
       if (r.imageUrl) imageUrl = r.imageUrl;
     } catch (e) {
       r.error = e.message || String(e);
+      if (e.code === 'agency_frame_refused') {
+        r.agency_frame_refused = true;
+        r.agency_frame = e.agency_frame || null;
+        frameRefused = e.agency_frame || { code: 'agency_frame_refused' };
+      }
       failed = true;
     }
 
@@ -1138,7 +1313,13 @@ export async function runPipeline(nodes, edges, opts = {}) {
     results[id] = r;
   }
 
-  return { status: failed ? 'failed' : 'success', results, imageUrl, html, durationMs: Date.now() - t0 };
+  const out = { status: failed ? 'failed' : 'success', results, imageUrl, html, durationMs: Date.now() - t0 };
+  if (frameRefused) {
+    out.agency_frame_refused = true;
+    out.agency_frame = frameRefused;
+    out.error = results && Object.values(results).find((x) => x?.agency_frame_refused)?.error;
+  }
+  return out;
 }
 
 export function validateWorkflow(nodes, edges) {
