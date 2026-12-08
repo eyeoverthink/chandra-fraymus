@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS radar_signals (
   seen_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_radar_signals_seen ON radar_signals(seen_at DESC);
+DELETE FROM radar_signals WHERE url IS NOT NULL AND id NOT IN (SELECT MIN(id) FROM radar_signals WHERE url IS NOT NULL GROUP BY source, url);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_radar_signals_item ON radar_signals(source, url);
 CREATE TABLE IF NOT EXISTS radar_sources (
   source TEXT PRIMARY KEY,
   status TEXT,
@@ -27,10 +29,28 @@ CREATE TABLE IF NOT EXISTS radar_sources (
 
 const keyOf = text => String(text || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean).join(' ');
 
+// One row per (source, url): the first seen_at is kept, metrics are replaced by the latest poll (so repeat polls do not
+// inflate counts and velocity can still be read from fresh metrics). An item whose published time is unknown (null) is
+// stamped with its first seen_at and keeps that stamp on later polls.
 export function saveSignals(signals) {
   ensureViralTables();
+  const find = db.prepare('SELECT id, metrics FROM radar_signals WHERE source = ? AND url = ?');
   const ins = db.prepare('INSERT INTO radar_signals (source, topic_key, title, url, metrics, seen_at) VALUES (?, ?, ?, ?, ?, ?)');
-  db.transaction(list => { for (const s of list) ins.run(s.source, keyOf(s.topicText), s.title ?? null, s.url ?? null, JSON.stringify(s.metrics || {}), s.seenAt ?? Date.now()); })(signals || []);
+  const upd = db.prepare('UPDATE radar_signals SET metrics = ?, title = ? WHERE id = ?');
+  db.transaction(list => {
+    for (const s of list) {
+      const seenAt = s.seenAt ?? Date.now();
+      const m = { ...(s.metrics || {}) };
+      const old = s.url != null ? find.get(s.source, s.url) : null;
+      if (old) {
+        if (m.published == null) m.published = JSON.parse(old.metrics || '{}').published;
+        upd.run(JSON.stringify(m), s.title ?? null, old.id);
+      } else {
+        if (m.published == null) m.published = seenAt;
+        ins.run(s.source, keyOf(s.topicText), s.title ?? null, s.url ?? null, JSON.stringify(m), seenAt);
+      }
+    }
+  })(signals || []);
   return (signals || []).length;
 }
 

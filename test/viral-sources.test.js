@@ -115,3 +115,28 @@ test('store saves and reads signals; markSource backs off 1m, 2m, 4m ... cap 60m
   assert.equal(s.status, 'ok'); assert.equal(s.backoff_until, 0); assert.equal(s.last_ok, T);
   assert.equal(markSource('hn-bo', { ok: false, error: 'x', now: T }).backoffUntil - T, 60_000);
 });
+
+test('saveSignals dedupes on (source, url): one row, first seen_at, latest metrics', async () => {
+  const { saveSignals, signalsSince } = await import('../server/viral/store.js');
+  const t = Date.now();
+  const item = (score, seenAt) => ({ source: 'hn', topicText: 'dedupe topic', title: 'dd', url: 'https://example.com/dd', metrics: { score, published: 5 }, seenAt });
+  saveSignals([item(10, t)]); saveSignals([item(50, t + 5000)]);
+  const rows = signalsSince(t - 1).filter(s => s.url === 'https://example.com/dd');
+  assert.equal(rows.length, 1); assert.equal(rows[0].metrics.score, 50); assert.equal(rows[0].seenAt, t);
+});
+
+test('rss items without a date are unknown, not new: recorded once at first sight, never re-emitted as fresh', async () => {
+  const { fetchSignals, parseFeed } = await import('../server/viral/sources/rss.js');
+  const { saveSignals, signalsSince } = await import('../server/viral/store.js');
+  const xml = '<rss><channel><item><title>Undated post</title><link>https://u.example/p1</link></item></channel></rss>';
+  assert.equal(parseFeed(xml)[0].published, null);
+  const f = async () => resp(xml);
+  const cfg = { triggers: [{ type: 'feed', value: 'https://u.example/rss' }], since: Date.now(), fetch: f };
+  const t = Date.now();
+  const first = await fetchSignals(cfg);
+  assert.equal(first.length, 1); assert.equal(first[0].metrics.published, null);
+  first[0].seenAt = t; saveSignals(first);
+  const again = await fetchSignals(cfg); again[0].seenAt = t + 60_000; saveSignals(again);
+  const rows = signalsSince(t - 1).filter(s => s.url === 'https://u.example/p1');
+  assert.equal(rows.length, 1); assert.equal(rows[0].seenAt, t); assert.equal(rows[0].metrics.published, t);
+});
