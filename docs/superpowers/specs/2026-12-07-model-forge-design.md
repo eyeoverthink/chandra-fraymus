@@ -112,7 +112,8 @@ are proven better on tests they never saw.
 
 - **A win measured on anything trained on.**
   - Hidden specs never enter a training set or a teacher prompt.
-  - The exporter refuses any record whose spec has an n-gram overlap of 0.5 or more with a hidden spec.
+  - The exporter refuses any record that overlaps a hidden item: an 8-gram overlap of 0.5 or more with the hidden spec,
+  **its acceptance test or its reference solution**, checked over both the text and the JS token stream.
 - **A suite that changes after training.** A seal mismatch voids the evaluation.
 - **The hidden suite reaching any outside service.**
 - **Vaughn's IP in a public place.** `eyeoverthink/chandra-fraymus` is public. Manifests, receipts, specs, training data
@@ -143,9 +144,12 @@ are proven better on tests they never saw.
 ### Where things live
 
 - **Forge code (public repo, new folder `server/forge/`, built in a worktree).**
-  - It reuses the Cast's `entities` / `entity_components` / `entity_log` tables with `kind = 'model'`.
-  - The forge's own component list (`master, adapter, prompt, sampler, merge, ladder, eval`) is validated in
-    `server/forge/store.js`, not in the Cast's store.
+  - It has **its own tables**, `forge_entities` / `forge_components` / `forge_log`, the same shape as the Cast's.
+    - It does not share the Cast's tables. As of 2026-12-07, at least nine Cast callers list `entities` without a
+      `kind` filter (for example `cast/service.js`, `self-design.js`, `merge.js`, and `GET /api/cast` when no kind is
+      given). Model rows there would leak into the Cast panels, its name-collision checks and its build queue.
+  - The forge's own component list (`master, adapter, prompt, sampler, merge, ladder, stage, eval`) is validated in
+    `server/forge/store.js`.
   - New tables: `forge_masters`, `forge_runs`, `forge_evals`.
 - **Private git repo (proposed `eyeoverthink/chandra-models`).**
   - One folder per master and per entity: `MANIFEST.json` (`forge-entity/1`), the receipts it cites, eval reports, and
@@ -164,7 +168,7 @@ are proven better on tests they never saw.
 
 ```json
 { "format": "forge-entity/1", "name": "chandra-coder:20b-a1",
-  "teacher": { "model": "gpt-oss:120b", "blobSha256": "6be6d66a…", "host": "this PC, F: store", "modelfileSha256": "...", "license": "Apache-2.0" },
+  "teacher": { "model": "gpt-oss:120b", "blobSha256": "6be6d66a…", "host": "this PC, F: store", "modelfileSha256": "...", "reasoningEffort": "...", "temperature": 0.6, "toolSchemaSha256": "...", "license": "Apache-2.0" },
   "master": { "model": "gpt-oss:20b", "files": [{"name": "...", "sha256": "..."}], "license": "Apache-2.0", "source": "..." },
   "components": [{ "kind": "adapter", "skill": "node-backend", "sha256": "...", "trainedOn": "<student master id>",
                    "data": { "merkleRoot": "...", "records": 412, "teacherDigests": ["..."], "receipt": "<id>" },
@@ -207,8 +211,24 @@ The manifest's own hash is the adoption receipt's deliverable.
    - Writes the adapter (safetensors plus GGUF-LoRA), its sha256 and the config.
    - Vaughn runs it on Colab; it holds no keys. The Colab copy of the 20B is pulled from Hugging Face, so the notebook
      records and checks its hashes.
-5. **Import and stack** (`scripts/forge/import-entity.mjs`, grown from `import-adapter.mjs`): check the hash on arrival,
-   copy to `D:\Models\forge\`, write the Modelfile, `ollama create`. A merged stack records a `merge` component.
+5. **Import and stack** (`scripts/forge/import-entity.mjs`, grown from `import-adapter.mjs`).
+   - **Adapters stay separate PEFT files.** Each one is a component with its own hash.
+   - **The composed stack is merged on Colab.**
+     - Unsloth QLoRA → merge with `save_method="mxfp4"` → llama.cpp `convert_hf_to_gguf.py`.
+     - Not Q4_K_M: a re-quantized 20B is about 15.8 GB and spills over the 5070's 12 GB, while stock MXFP4 is about
+       13 GB.
+     - Before hashing, run a 3-prompt diff of the PEFT model against the GGUF. A mismatch stops the import.
+   - **One merged GGUF is imported** to `D:\Models\forge\`, with its hash checked on arrival.
+     - Ollama's `ADAPTER` line may not be usable: an outside audit reports that newer Ollama rejects it and dropped
+       safetensors conversion. fraymus-home runs **0.40.19**, and the serving spike checks this.
+     - `llama-server --lora` is the fallback.
+   - **The Modelfile clones TEMPLATE, PARAMETER and stop lines from `ollama show gpt-oss:20b --modelfile`**, with
+     only FROM changed, as `import-adapter.mjs` already does for qwen.
+     - That keeps the Harmony template that loops `.Messages` over the analysis/commentary/final channels, and keeps
+       stop `<|return|>`.
+     - A fine-tuned gpt-oss with the wrong template breaks from turn 2 on.
+   - **Training records are Harmony-formatted.** Plan 2's practice export writes each teacher trajectory as Harmony
+     messages with the same channels.
 6. **Evaluate** (`scripts/forge/evaluate.mjs`).
    - Check the seal, then run the paired hidden-suite run against the current default, then the capability gauge on
      fixed seeds.
@@ -245,6 +265,10 @@ Teacher generation on Colab or a rented GPU is **practice only**:
 
 ### Phase 5 (later): ladder component
 
+Serving it needs llama.cpp with layer skipping, because Ollama cannot do self-speculative early exit. In Cactus's
+experiments, layer-drop added late hurt full-depth loss, so the gate below stays as written.
+
+
 Applied to an adopted 20B entity:
 - Continue-train with Needle's schedule: 80% of steps on the full model, 20% on a sampled depth in bisection keep-order,
   with KL from the full model.
@@ -273,6 +297,11 @@ A chain earns its place by the number, not by its shape.
 
 ## Left to the builder
 
+Starting values, suggested by the outside audit: LoRA r = 16 (32 for multi-file skills), alpha = 2r, dropout 0, lr
+1e-4 cosine, adamw_8bit, 1–2 epochs, with 10–15% refusal trajectories. Teacher sampling pass@4 at T = 0.6, keeping the
+1–2 shortest passing trajectories per spec. They are tuned by measurement.
+
+
 - LoRA rank, steps and learning rate.
 - Attempts per practice spec.
 - The n-gram overlap method.
@@ -290,10 +319,15 @@ A chain earns its place by the number, not by its shape.
   - Each receipt is also written as a standalone JSON next to the manifest in the private repo, so lineage can be
     checked offline with only the public key.
 - **Evaluation budget.**
-  - One run per spec per model, a 20-minute cap per spec, runs overnight under the GPU lock.
-  - If the paired test does not reach p < 0.05, the verdict is **inconclusive** and the entity stays a candidate. That
-    is a valid outcome, not a failure.
-  - Repeats are added only when the discordant pairs are close to deciding the result.
+  - **Bake-off:** one run per spec per model at the production `num_ctx`, a 20-minute cap per spec, overnight under the
+    GPU lock. It sets the bar; it does not adopt anything.
+  - **Adoption evaluations** (candidate vs. default): **3 seeds per spec** (T = 0.6). The test is a paired permutation
+    test on per-spec pass counts (0–3), at p < 0.05.
+    - Why: with 1 seed per spec, an exact sign test on 9 wins and 2 losses gives p ≈ 0.065. Forty single runs rarely
+      decide anything.
+    - Cost: about 3× the GPU time. A rented GPU can carry it when needed.
+  - If the test does not reach p < 0.05, the verdict is **inconclusive** and the entity stays a candidate. That is a
+    valid outcome, not a failure.
 - **Encrypted hidden-suite copy.** AES-256-GCM with a key held under `data/keys` (DPAPI, like the receipt key). Vaughn
   gets a printed recovery copy of the key; it never goes into git or Drive.
 - **Serving.** A re-quantized or llama.cpp-served student is acceptable if the spike requires it, recorded as a derived
@@ -301,7 +335,9 @@ A chain earns its place by the number, not by its shape.
 
 ## Calls Claude made (check while reading)
 
-- Reuse the Cast's entity tables with `kind = 'model'`.
+- The forge has its own entity tables, shaped like the Cast's. This reverses an earlier call, after the outside audit's
+  warning was checked against the Cast code.
+- Adoption is decided with 3 seeds per spec and a paired permutation test, not a single run.
 - A private repo for manifests, because the code repo is public.
 - At least 40 hidden specs, and p < 0.05 to adopt.
 - The hidden suite never goes to any cloud.

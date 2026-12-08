@@ -10,8 +10,8 @@
 - the throwaway serving spike that settles how a trained gpt-oss-20b gets served.
 
 **Architecture:**
-- New folder `server/forge/`. It reuses the Cast's `entities` / `entity_components` / `entity_log` tables with
-  `kind = 'model'`, plus its own `forge_runs` table for timing.
+- New folder `server/forge/` with its own tables: `forge_entities` / `forge_components` / `forge_log` (shaped like
+  the Cast's, but not shared with it, because Cast code lists `entities` without a kind filter) plus `forge_runs`.
 - Receipts go through `appendChainedReceipt` in `server/fleet/receipts.js`, behind an admin-scoped
   `POST /api/forge/receipts`. Scripts post to the live server and never mint locally.
 - The seal and the bake-off are scripts over pure modules. The bake-off wraps `scripts/app-bench.mjs`.
@@ -69,24 +69,26 @@
 
 ---
 
-### Task 1: Forge store on the Cast's entity tables, plus run timing
+### Task 1: Forge store (own entity tables) plus run timing
 
 **Files:**
 - Create: `server/forge/store.js`
 - Test: `test/forge-store.test.js`
 
 **Interfaces:**
-- Consumes: `db` from `server/db.js`. The table shapes are in `server/cast/store.js:11-22` (`entities`,
-  `entity_components`, `entity_log`). Do not import cast/store's `setComponent`: it rejects non-Cast component names.
+- Consumes: `db` from `server/db.js`. Copy the table shapes of `server/cast/store.js:11-22` into new tables
+  `forge_entities(id PK, name, status, created_at, updated_at)`, `forge_components(entity_id, name, data, version,
+  updated_at, PK(entity_id,name))` and `forge_log(id AUTOINCREMENT, entity_id, component, action, detail, at)`. Never write
+  the Cast's tables.
 - Produces:
   - `FORGE_COMPONENTS = ['master','adapter','prompt','sampler','merge','ladder','stage','eval']`
   - `FORGE_STATUSES = ['candidate','adopted','retired']`
-  - `createModelEntity({ name: string }) -> { id, kind:'model', name, status:'candidate' }`. The id is
-    `model--<slug(name)>`, with `-2`, `-3` suffixes on a clash, as Cast does.
+  - `createModelEntity({ name: string }) -> { id, name, status:'candidate' }`. The id is `model--<slug(name)>`, with
+    `-2`, `-3` suffixes on a clash.
   - `setForgeComponent(entityId, name, data: object) -> { version: number }`. Upserts and bumps the version, and appends
-    an `entity_log` row with `action: 'component.set'`.
+    a `forge_log` row with `action: 'component.set'`.
   - `getModelEntity(id) -> { id, name, status, components: { [name]: { data, version } } } | null`
-  - `listModelEntities({ status? }) -> Array` (only `kind = 'model'`)
+  - `listModelEntities({ status? }) -> Array`
   - `setModelStatus(id, status)`, validated against `FORGE_STATUSES`.
   - `recordRun({ step, host, hardware, wallSeconds, tokensIn, tokensOut, entityId?, receiptId?, detail? }) -> id`.
     `step` is one of `seal|bakeoff|teacher|train|import|evaluate|spike`.
@@ -96,8 +98,8 @@
   tokens_per_second REAL, entity_id, receipt_id, detail TEXT, at INTEGER)`.
 
 - [ ] **Step 1: Write the failing tests** in `test/forge-store.test.js`:
-  - `model entities live in the Cast tables with kind model`: `createModelEntity({name:'Chandra Coder'})` returns id
-    `model--chandra-coder`, and `listModelEntities()` has it. A Cast `listEntities({kind:'person'})` imported from
+  - `model entities never appear in the Cast`: `createModelEntity({name:'Chandra Coder'})` returns id
+    `model--chandra-coder`, and `listModelEntities()` has it. The Cast's `listEntities()` (no filter) imported from
     `server/cast/store.js` does not.
   - `forge components are validated and versioned`: `setForgeComponent(id,'adapter',{sha256:'a'})` gives version 1 and
     then 2. `setForgeComponent(id,'look',{})` throws `/unknown forge component/`.
@@ -112,7 +114,7 @@
   wallSeconds` when both are > 0, else `null`. Host regex:
   `^(this-pc|fraymus-home|colab-[a-z0-9-]{1,24}|hostinger-[a-z0-9-]{1,24})$`.
 - [ ] **Step 4: Run, expect PASS.**
-- [ ] **Step 5: Commit** `feat(forge): model entities on the Cast tables, run timing`.
+- [ ] **Step 5: Commit** `feat(forge): model entity store and run timing`.
 
 ### Task 2: Forge receipts (signed, chained, with timing)
 
@@ -247,7 +249,9 @@
   - the app-bench output `runs/<stamp>-<model>/results.json` = `{ results: [{ name, pass, seconds, tokensIn, tokensOut, status, error }] }`.
 - Produces:
   - `pairedVerdict(baseRows, candRows) -> { n, wins, losses, ties, p, verdict: 'better'|'worse'|'inconclusive', unpaired:[name] }`
-    - Rows pair by `name`.
+    - Rows pair by `name`. A row's score is `pass ? 1 : 0`, or, when a spec has several seeds (rows sharing a name with
+      a `seed` field), the number of passing seeds. p is a paired sign-flip permutation (`signFlipP`) on per-spec
+      score differences. One function serves the single-seed bake-off and plan 3's 3-seed adoption runs.
     - A spec missing from either side, or with `status === 'error'` on either side, goes to `unpaired` and is not
       scored (Review Focus 2).
     - `better` means `p < 0.05 && wins > losses`; `worse` means `p < 0.05 && losses > wins`; anything else is
@@ -255,7 +259,8 @@
   - `bakeoff.mjs`:
     - Arguments: `--hidden <dir> --seal <seal.json> --models qwen3:14b,gpt-oss:20b,qwen3:30b-a3b,qwen3-coder:30b --base qwen3:14b`.
     - It first runs `checkSeal` and exits 4 with the diff if the seal does not match.
-    - Then it runs `node scripts/app-bench.mjs --root <hidden> --model <m> --minutes 20` once per model, in sequence.
+    - Then it runs `node scripts/app-bench.mjs --root <hidden> --model <m> --minutes 20` once per model, in sequence, with the
+      production `num_ctx` (read from the pool host config; record it in the receipt detail).
     - A model whose bench exits non-zero is marked `incomplete`.
     - For each candidate it computes `pairedVerdict` against the base, then posts one receipt per model:
       - `step:'bakeoff'`, `subject:<model>`;
@@ -273,6 +278,10 @@
   - `one win, one loss is inconclusive`.
   - `a spec the candidate never finished is unpaired, not a loss` (Review Focus 2).
   - `all ties give p 1 and inconclusive`.
+  - `seeded rows score by passing seeds`: 3 specs × 3 seeds, base 0/3 on each and candidate 3/3 on each → wins 3,
+    scores compared as counts.
+  - `nine wins two losses is not yet better`: 11 discordant single-seed pairs, 9–2 → `inconclusive` (the reason the
+    spec moved adoption to 3 seeds).
 - [ ] **Step 2: Run, expect FAIL.**
 - [ ] **Step 3: Implement `paired.js` and `bakeoff.mjs`.**
 - [ ] **Step 4: Run, expect PASS.**
@@ -331,13 +340,22 @@ which writes `scripts/colab/forge-spike.ipynb`. Also create `scripts/forge/spike
   - Save three outputs, each with its sha256 and wall time printed:
     - (a) the LoRA as safetensors;
     - (b) a GGUF-LoRA;
-    - (c) a merged GGUF quantized to Q4_K_M or MXFP4, whichever Unsloth supports for gpt-oss.
+    - (c) a merged model saved with `save_method="mxfp4"` and converted with llama.cpp `convert_hf_to_gguf.py` (not
+      Q4_K_M: about 15.8 GB, which spills over 12 GB).
+  - Before saving, run a 3-prompt diff of the PEFT model against the merged GGUF (load the GGUF with llama.cpp in the
+    notebook). Print both answers and fail the cell if `ping` loses the marker.
   - Holds no keys.
-- [ ] **Step 2: `spike-serve.mjs --dir <downloaded files>`.** Try the three routes on fraymus-home in order, using
-  `import-adapter.mjs`'s ssh / encoded-PowerShell helpers:
-  1. `ollama create` with `FROM gpt-oss:20b` + `ADAPTER <gguf-lora>`;
-  2. `ollama create` from the merged GGUF;
-  3. `llama-server` with `--lora`, if llama.cpp is present.
+- [ ] **Step 2: `spike-serve.mjs --dir <downloaded files>`.**
+  - First print `ollama --version` on fraymus-home (0.40.19 on 2026-12-07).
+  - Every Modelfile it writes copies TEMPLATE, PARAMETER and stop lines from `ollama show gpt-oss:20b --modelfile`
+    with only FROM / ADAPTER changed. That keeps the Harmony template and stop `<|return|>`.
+  - Try three routes in order, using `import-adapter.mjs`'s ssh / encoded-PowerShell helpers:
+    1. `ollama create` from the merged MXFP4 GGUF;
+    2. `ollama create` with `FROM gpt-oss:20b` + `ADAPTER <gguf-lora>`, which an outside audit says newer Ollama
+       rejects (record the error if so);
+    3. `llama-server` with `--lora`, if llama.cpp is present.
+  - Each route also sends a two-turn chat (a second user turn after the model's reply) and passes only if turn 2
+    still answers in the final channel.
 
   For each route, ask `ping` and pass if the reply contains `FORGE-SPIKE-OK`. Record VRAM use (`nvidia-smi`) and
   tokens/s. Clean up the created model after each route.
