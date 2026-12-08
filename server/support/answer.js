@@ -94,8 +94,14 @@ export async function answerQuestion({ question, kb, chat, lang = 'en', kbLang =
     catch (e) { rewrittenQuery = null; }
     if (rewrittenQuery) found = kb.search(rewrittenQuery, { limit });
   }
+  // the last resort: passages by meaning (embedding similarity), searched with the rewrite when there is one
+  let searchedBy = found.length ? 'words' : null;
+  if (!found.length && typeof kb.semanticSearch === 'function') {
+    try { found = await kb.semanticSearch(rewrittenQuery || tr.text, { limit }); } catch (e) { found = []; }
+    if (found.length) searchedBy = 'embedding';
+  }
   const passages = found.map((p, i) => ({ ...p, label: `K${i + 1}` }));
-  const base = { query: tr.text, ...(rewrittenQuery ? { rewrittenQuery } : {}), translated: tr.translated, lang, passages: passages.map(({ label, docId, title, score, coverage }) => ({ label, docId, title, score, coverage })) };
+  const base = { query: tr.text, ...(rewrittenQuery ? { rewrittenQuery } : {}), searchedBy, translated: tr.translated, lang, passages: passages.map(({ label, docId, title, score, coverage }) => ({ label, docId, title, score, coverage })) };
   if (!passages.length) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: [], unsupportedNumbers: [], why: rewrittenQuery ? 'no passage in the knowledge base matches (also after a rewrite)' : 'no passage in the knowledge base matches', ...base };
   let raw = '';
   try { raw = await chat(answerMessages({ question: q, passages, lang }), { temperature: 0.1, label: 'support:answer', priority: 'interactive' }); }

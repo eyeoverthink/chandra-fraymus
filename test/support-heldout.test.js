@@ -43,3 +43,15 @@ test('the second held-out set is well formed and new (set "heldout2")', async ()
   const s = generateScenarios({ seed: 1, set: 'heldout2' });
   assert.equal(s.length, HELDOUT2.answerable.length + HELDOUT2.notCovered.length); assert.ok(HELDOUT2.notCovered.length >= 25); assert.ok(s.every(x => x.id.startsWith('heldout2-')));
 });
+
+test('the third held-out set is well formed and new (set "heldout3")', async () => {
+  const { HELDOUT2 } = await import('../server/support/eval/heldout2.js');
+  const { HELDOUT3 } = await import('../server/support/eval/heldout3.js');
+  const docs = new Map(KB_DOCS.map(d => [d.id, d.text]));
+  for (const a of HELDOUT3.answerable) assert.ok(docs.get(a.doc)?.includes(a.key), `key "${a.key}" is not verbatim in ${a.doc}`);
+  const norm = s => s.toLowerCase().replace(/[^a-z0-9 ]/g, '').trim();
+  const seen = new Set([...QUESTIONS.map(q => q.q), ...NOT_COVERED, ...HELDOUT.answerable.map(a => a.q), ...HELDOUT.notCovered, ...HELDOUT2.answerable.map(a => a.q), ...HELDOUT2.notCovered].map(norm));
+  for (const q of [...HELDOUT3.answerable.map(a => a.q), ...HELDOUT3.notCovered]) assert.ok(!seen.has(norm(q)), q);
+  const s = generateScenarios({ seed: 1, set: 'heldout3' });
+  assert.equal(s.length, HELDOUT3.answerable.length + HELDOUT3.notCovered.length); assert.ok(s.every(x => x.id.startsWith('heldout3-')));
+});

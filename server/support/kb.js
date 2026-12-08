@@ -40,7 +40,7 @@ export function coverage(query, text) {
   return q.filter(w => t.has(w)).length / q.length;
 }
 
-export function createKb({ db, minCoverage = 0.3 } = {}) {
+export function createKb({ db, minCoverage = 0.3, embedder = null, minSimilarity = 0.55 } = {}) {
   db.exec(`CREATE TABLE IF NOT EXISTS support_kb_docs (id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT, sha TEXT NOT NULL, chars INTEGER, chunks INTEGER, updated_at INTEGER NOT NULL)`);
   db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS support_kb_fts USING fts5(text, doc_id UNINDEXED, chunk_n UNINDEXED, tokenize='porter unicode61')`);
 
@@ -109,5 +109,24 @@ export function createKb({ db, minCoverage = 0.3 } = {}) {
   function docText(id) { return db.prepare('SELECT text FROM support_kb_fts WHERE doc_id = ? ORDER BY CAST(chunk_n AS INTEGER)').all(String(id)).map(r => r.text).join(' '); }
   const listDocs = () => db.prepare('SELECT id, title, source, sha, chars, chunks, updated_at AS updatedAt FROM support_kb_docs ORDER BY id').all();
   const stats = () => { const r = db.prepare('SELECT COUNT(*) docs, COALESCE(SUM(chunks), 0) chunks, COALESCE(SUM(chars), 0) chars FROM support_kb_docs').get(); return { docs: r.docs, chunks: r.chunks, chars: r.chars }; };
-  return { upsertDoc, removeDoc, sync, loadFile, search, docText, listDocs, stats };
+  // meaning-based search, the last resort (2026-12-08: 5 of 13 remaining held-out misses found no passage even after a
+  // query rewrite). Passage vectors are cached by their text, so only new or changed passages are embedded again.
+  const vectors = new Map();
+  const dot = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
+  async function semanticSearch(query, { limit = 4 } = {}) {
+    if (!embedder || !String(query || '').trim()) return [];
+    const n = Math.min(20, Math.max(1, parseInt(limit, 10) || 4));
+    const rows = db.prepare('SELECT rowid AS chunkId, text, doc_id AS docId, chunk_n AS n FROM support_kb_fts').all();
+    const missing = rows.filter(r => !vectors.has(r.text));
+    for (let i = 0; i < missing.length; i += 32) {
+      const part = missing.slice(i, i + 32), got = await embedder.embed(part.map(r => r.text), { kind: 'document' });
+      part.forEach((r, k) => vectors.set(r.text, got.vectors[k]));
+    }
+    const [qv] = (await embedder.embed([String(query).slice(0, 2000)], { kind: 'query' })).vectors;
+    const titles = new Map(db.prepare('SELECT id, title FROM support_kb_docs').all().map(r => [r.id, r.title]));
+    return rows.map(r => ({ chunkId: r.chunkId, docId: r.docId, n: r.n, title: titles.get(r.docId) || r.docId, text: r.text, similarity: +dot(qv, vectors.get(r.text)).toFixed(4), via: 'embedding' }))
+      .filter(r => r.similarity >= minSimilarity).sort((a, b) => b.similarity - a.similarity).slice(0, n);
+  }
+
+  return { upsertDoc, removeDoc, sync, loadFile, search, semanticSearch, docText, listDocs, stats };
 }

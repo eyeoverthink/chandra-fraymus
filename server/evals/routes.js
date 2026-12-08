@@ -46,15 +46,18 @@ export function installEvalRoutes(app, deps = {}) {
         return;
       }
       const { runSupportEval } = await import('../support/eval/suite.js');
-      let chat = null, cardSecondsFor = null, wrapTicket = null;
+      let chat = null, cardSecondsFor = null, wrapTicket = null, embedder = null;
       if (model === 'pool') {
         const { chatOllama } = await import('../commerce/shared.js');
         const ledger = await import('../intelligence/card-ledger.js');
         chat = deps.chatPool || ((messages, opts = {}) => chatOllama(messages, poolChatOptions(opts, poolModel)));
         wrapTicket = (ticketId, fn) => ledger.withOrigin({ origin: 'api', via: `support-eval:${ticketId}` }, fn);
         cardSecondsFor = ticketId => ledger.jobCardSeconds(`support-eval:${ticketId}`);
+        // a real-model run also uses the real embedding search (the live support routes do)
+        if (deps.embedder !== undefined) embedder = deps.embedder;
+        else { try { const { createEmbeddingProvider } = await import('../retrieval/embedding.js'); const { OLLAMA_URL } = await import('../config.js'); embedder = createEmbeddingProvider({ url: OLLAMA_URL }); } catch (e) { console.error(`[evals] no embedding search: ${e.message}`); } }
       }
-      await runSupportEval({ seed, n, system, chat, cardSecondsFor, wrapTicket, store: s, goldDir, runId: id, set });
+      await runSupportEval({ seed, n, system, chat, cardSecondsFor, wrapTicket, store: s, goldDir, runId: id, set, embedder });
     } catch (e) { console.error('[evals] run failed:', e.message); s.fail(id, e.message); }
   }
 
@@ -75,7 +78,7 @@ export function installEvalRoutes(app, deps = {}) {
     const model = b.model === 'pool' ? 'pool' : 'stand-in';
     const seed = int(b.seed, 1, 2 ** 31 - 1, 1), n = int(b.n, 9, 1000, 240);
     const poolModel = model === 'pool' ? cleanPoolModel(b.poolModel) : null;
-    const set = suite === 'support' && ['heldout', 'heldout2'].includes(b.set) ? b.set : 'main';
+    const set = suite === 'support' && ['heldout', 'heldout2', 'heldout3'].includes(b.set) ? b.set : 'main';
     if (running) return res.status(409).json({ error: 'an eval is already running', running });
     const s = await getStore();
     const id = s.start({ suite: set !== 'main' ? `support-${set}` : suite === 'support' && n !== 240 ? `support-n${n}` : suite, system: suite === 'security' ? 'chandra' : system, seed, note: suite === 'support' ? `model: ${model}${poolModel ? ` (${poolModel})` : ''}` : null });

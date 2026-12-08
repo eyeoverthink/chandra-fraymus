@@ -17,7 +17,7 @@ const goldDir = mkdtempSync(path.join(tmpdir(), 'chandra-evals-routes-'));
 const app = express();
 app.use(express.json());
 installEvalRoutes(app, { store: createEvalStore({ db }), goldDir });
-installSupportRoutes(app, { db, chat: createStandInModel() });
+installSupportRoutes(app, { db, chat: createStandInModel(), embedder: null });
 app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
 const server = await new Promise(r => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
 const base = `http://127.0.0.1:${server.address().port}`;

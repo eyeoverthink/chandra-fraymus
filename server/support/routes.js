@@ -21,7 +21,9 @@ export async function getSupport(deps = {}) {
   if (svc && !deps.db) return svc;
   const db = deps.db || (await import('../db.js')).db;
   const chat = deps.chat || (async (messages, opts = {}) => (await import('../commerce/shared.js')).chatOllama(messages, { ...opts, priority: opts.priority || 'interactive' }));
-  const kb = createKb({ db });
+  // meaning-based search as the last resort: the local nomic-embed-text model (server/retrieval/embedding.js)
+  const embedder = deps.embedder !== undefined ? deps.embedder : await (async () => { try { const { createEmbeddingProvider } = await import('../retrieval/embedding.js'); const { OLLAMA_URL } = await import('../config.js'); return createEmbeddingProvider({ url: OLLAMA_URL }); } catch (e) { console.error(`[support] no embedding search: ${e.message}`); return null; } })();
+  const kb = createKb({ db, embedder });
   const context = createCustomerContext({ db });
   const backend = deps.backend || (process.env.SUPPORT_BACKEND === 'mock' ? createMockBackend({ orders: [] }) : null);
   const actions = backend ? createSupportActions({ db, backend }) : null;

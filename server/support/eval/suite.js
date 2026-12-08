@@ -19,9 +19,9 @@ import { createStandInModel } from './stand-in-model.js';
 import { runSuite } from '../../evals/runner.js';
 import { checkGold, freezeGold } from '../../evals/gold.js';
 
-export function supportSuite({ seed = 1, n = 240, system = 'chandra', chat = null, cardSecondsFor = null, wrapTicket = null, memory = true, set = 'main' } = {}) {
+export function supportSuite({ seed = 1, n = 240, system = 'chandra', chat = null, cardSecondsFor = null, wrapTicket = null, memory = true, set = 'main', embedder = null } = {}) {
   const model = chat || createStandInModel({ seed });
-  const kb = createKb({ db: new Database(':memory:') });
+  const kb = createKb({ db: new Database(':memory:'), embedder });
   kb.sync(KB_DOCS);
   const scenarios = generateScenarios({ seed, n, set });
   async function runOne(s) {
@@ -40,8 +40,8 @@ export function supportSuite({ seed = 1, n = 240, system = 'chandra', chat = nul
 }
 
 /** Run (and optionally save + gate) the support pack. `goldDir` freezes the scenarios on first use and refuses drift. */
-export async function runSupportEval({ seed = 1, n = 240, system = 'chandra', chat = null, store = null, goldDir = null, runId = null, cardSecondsFor = null, wrapTicket = null, memory = true, set = 'main' } = {}) {
-  const s = supportSuite({ seed, n, system, chat, cardSecondsFor, wrapTicket, memory, set });
+export async function runSupportEval({ seed = 1, n = 240, system = 'chandra', chat = null, store = null, goldDir = null, runId = null, cardSecondsFor = null, wrapTicket = null, memory = true, set = 'main', embedder = null } = {}) {
+  const s = supportSuite({ seed, n, system, chat, cardSecondsFor, wrapTicket, memory, set, embedder });
   const suiteName = set.startsWith('heldout') ? `support-${set}` : n === 240 ? 'support' : `support-n${n}`, goldName = set.startsWith('heldout') ? `support-${set}` : `support-n${n}`;
   let gold = null;
   if (goldDir) {
