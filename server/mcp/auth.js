@@ -468,6 +468,8 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/forge\/receipts\/?$/i,
   // Viral Engine (2026-12-07): settings choose what the radar fetches and how drafts are judged; every write is admin
   /^\/api\/viral(\/|$)/i,
+  // R8 (2026-12-08): the pool relay sends a local tool's prompts to the pool's machines and spends their card time
+  /^\/api\/intelligence\/model-pool\/relay(\/|$)/i,
 ];
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);

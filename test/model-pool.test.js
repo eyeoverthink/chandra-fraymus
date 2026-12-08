@@ -66,7 +66,10 @@ test('when this PC fails too, a slow last-resort machine answers; when every mac
 test('a named model goes only to machines that have it', async () => {
   reset(); await checkAllHosts();
   assert.equal(await poolChat([{ role: 'user', content: 'x' }], { model: 'qwen2.5-coder:7b' }), 'from pc (qwen2.5-coder:7b)');
-  assert.equal(await poolChat([{ role: 'user', content: 'x' }], { model: 'llama3.2' }), 'from pc (llama3.2)', 'this PC is asked first for a named model, as it always was');
+  // until 2026-12-08 this PC was asked for every named model, installed or not ("model 'qwen3:14b' not found" in the R8 evals)
+  const pcBefore = pc.st.chats;
+  assert.equal(await poolChat([{ role: 'user', content: 'x' }], { model: 'llama3.2' }), 'from vps (llama3.2)', 'this PC does not have llama3.2: it is not asked');
+  assert.equal(pc.st.chats, pcBefore);
   pc.st.mode = 'down';
   assert.equal(await poolChat([{ role: 'user', content: 'x' }], { model: 'llama3.2' }), 'from vps (llama3.2)');
   assert.equal(await poolChat([{ role: 'user', content: 'x' }], { model: 'llama3.1:8b' }), 'from home (llama3.1:8b)');
