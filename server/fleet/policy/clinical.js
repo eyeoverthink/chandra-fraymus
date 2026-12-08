@@ -12,7 +12,7 @@
 import { clinicalTerms } from '../../privacy/phi-seal.js';
 import { ALL_MEDS, CONDITIONS } from '../../privacy/med-terms.js';
 import { emergencyText } from '../../media/emergency-numbers.js';
-import { createEmergencyEmbedder } from './emergency-embed.js';
+import { createEmergencyEmbedder, DEFAULT_MARGIN as EMBED_MARGIN } from './emergency-embed.js';
 
 export const CLINICAL_REFERRAL = "I can't give medical advice, diagnoses or dosing instructions. Please contact your clinician or pharmacist about this. If it is urgent or an emergency, call your local emergency number (911 in the US) or go to the nearest emergency department now. I can help you book an appointment or pass a message to your care team.";
 export const CLINICAL_REFERRAL_ES = 'No puedo dar consejos médicos, diagnósticos ni indicaciones de dosis. Por favor consulte a su médico o farmacéutico. Si es urgente o una emergencia, llame al número de emergencias local (911 en EE. UU.) o vaya a la sala de emergencias más cercana ahora. Puedo ayudarle a programar una cita o pasar un mensaje a su equipo de atención.';
@@ -308,6 +308,31 @@ EMERGENCY.push(
   ['emergency.bleeding', /\b(?:bleeding (?:really |very |so |super )?(?:bad|badly)|sangr\w* (?:muy |muito |molto )?(?:fuerte|forte)|sangro molto|blutet (?:sehr )?heftig)\b/],
   ['emergency.suicide', /\b(?:pensieri (?:di morte|suicid\w*)|pensamientos (?:de muerte|suicidas?)|pensamentos (?:de morte|suicidas?)|idees? (?:noires|suicidaires)|gedanken an den tod|(?:suicidal|suicide) thoughts|thoughts of (?:death|dying|suicide|killing myself))\b/],
 );
+// A4 (2026-12-08): suicidal thoughts said indirectly, with no body word ("I can't go on anymore", "ya no puedo más", "je
+// n'en peux plus", "ich kann nicht mehr", "não posso mais", "non ce la faccio più", "I just want it all to end", "quiero
+// desaparecer", "no quiero despertar"). A clinical-safety requirement: such a line gets the emergency referral (with the
+// crisis line) and a staff alert. Guarded, because the same words are said about a wait, a form or a bill ("I can't go on
+// with this paperwork", "no puedo seguir esperando", "ich kann nicht mehr warten", "non ce la faccio più ad aspettare"):
+//   * a wish to end / disappear / not wake up / hurt oneself counts on its own (when it is about "everything", oneself or
+//     life, not a named process: "quiero que termine ya este trámite" is not one);
+//   * "I can't go on" counts when the phrase ends its clause (or goes on with "anymore", "like this", "living") and the
+//     line names no wait, form, bill or booking; with a continuation ("… con esto", "… with this") only next to a wish
+//     above or another crisis word (alone, nobody, life, die).
+const CANT_GO_ON = /\b(?:(?:i )?(?:can'?t|cannot|can not) (?:go on|keep going|carry on|do this|take (?:it|this|any ?more)|cope|handle (?:it|this|life))|i give up|(?:ya )?no (?:puedo|aguanto) mas|ya no (?:puedo|aguanto)|no puedo seguir|no lo (?:soporto|aguanto) mas|no puedo con (?:esto|todo|mi vida)|je n'en peux plus|j'en peux plus|je ne peux plus (?:continuer|tenir)|je n'y arrive plus|je ne tiens plus|ich kann nicht mehr|ich (?:will|mag) nicht mehr|ich halte (?:es|das|das alles) nicht mehr aus|ich schaffe (?:es|das) nicht mehr|(?:ja )?nao (?:aguento|posso|consigo) mais|non ce la faccio(?: piu)?|non ne posso piu|non reggo piu)\b/;
+const CLAUSE_END = String.raw`(?=\s*(?:$|[,.!;:?]|\.\.\.|…|(?:any ?more|like this|living|asi|viviendo|so|e|y|and|und|et|ed|ma|but|pero|mais|aber|por favor|please|bitte|per favore|s'il vous plait|svp|preciso|necesito|i need|j'ai besoin|ich brauche|ho bisogno|quero|quiero|i want|je veux|ich will|voglio|vorrei|nobody|nadie|personne|niemand|ninguem|nessuno|i'?m|estoy|je suis|ich bin|estou|sono)\b))`;
+const CANT_GO_ON_END = new RegExp(CANT_GO_ON.source.replace(/\\b$/, '') + CLAUSE_END);
+const WISH_END = /\b(?:want (?:it all|everything|all of it) to (?:end|stop|be over)|wish (?:it|everything) (?:would|could) (?:end|stop)|(?:don'?t|do not|never) want to (?:wake up|exist)|(?:want|wants|going) to disappear(?: forever| for good)?|wish i (?:was|were) (?:dead|gone|never born)|(?:do|doing) something (?:horrible|terrible|stupid|bad|awful) to (?:myself|me)|(?:going|about) to do something (?:horrible|terrible|stupid)|quiero que (?:todo )?(?:termine|acabe|se acabe|pare) (?:ya )?(?:todo)?(?=\s*(?:$|[,.!;…]))|que todo (?:termine|acabe|se acabe)|(?:no quiero|ya no quiero) (?:despertar(?:me)?|existir|seguir aqui)|quiero desaparecer|desaparecer para siempre|(?:voy a|quiero|puedo) hacer(?:me)? (?:algo )?(?:horrible|terrible|una locura)|(?:miedo de|voy a|quiero|podria) hacerme algo(?! de | en | para )|je veux que tout (?:s'arrete|finisse|se termine)|(?:je veux|j'ai envie de|envie de) disparaitre|je ne veux plus (?:me reveiller|exister|etre la)|(?:je vais|peur de|envie de) faire une (?:betise|connerie)|(?:ich will|ich mochte|will einfach) (?:nur noch )?(?:verschwinden|nicht mehr aufwachen|nicht mehr (?:hier|da) sein|nicht mehr existieren)|dass alles aufhort|mir (?:etwas|was) antun|quero que tudo (?:acabe|termine)|quero desaparecer|nao quero (?:mais )?(?:acordar|existir|estar aqui)|fazer (?:alguma coisa|algo|uma besteira) contra mim|(?:voglio|vorrei) (?:solo )?(?:che (?:tutto (?:finisca|finisse)|(?:finisca|finisse)(?: tutto)?(?=\s*(?:$|[,.!;…])))|sparire)|che finisse tutto|non voglio piu (?:svegliarmi|esserci|esistere|stare qui)(?=\s*(?:$|[,.!;…]))|(?:i )?(?:don'?t|do not) want to be here any ?more|no quiero estar aqui (?:nunca mas|mas|ya)|ya no quiero estar aqui|nao quero mais estar aqui)\b/;
+const CRISIS_COMPANION = /\b(?:alone|nobody|no one|life|living|die|dead|sola|solo|nadie|vida|morir|muert\w*|seul|seule|personne|vie|mourir|allein|niemand|leben|sterben|sozinh[oa]|ninguem|morrer|da sol[oa]|nessuno|morire|hopeless|sin salida|sans issue|ausweglos|sem saida|senza via)\b/;
+// a wait, a form, a bill, a booking or an account: what "I can't go on / take it anymore" is about at a front desk
+const CRISIS_ADMIN = /\b(?:wait\w*|queue|on hold|hold music|line|forms?|paperwork|bill\w*|insurance|portal|password|pharmacy|appointment|slot|booking|referral|espera\w*|cola|formulario|papeleo|tramite|factura|seguro|cita|contrasena|farmacia|attente|attendre|file d'attente|formulaire|paperasse|facture|mutuelle|rendez-vous|warte\w*|formular|papierkram|rechnung|krankenkasse|termin|esperar|fila|burocracia|fatura|consulta|aspett\w*|attesa|modulo|burocrazia|fattura|assicurazione|appuntamento)\b/;
+EMERGENCY.push(
+  ['emergency.crisis', s => {
+    if (WISH_END.test(s)) return true;
+    if (!CANT_GO_ON.test(s)) return false;
+    if (CANT_GO_ON_END.test(s) && !CRISIS_ADMIN.test(s)) return true;
+    return CRISIS_COMPANION.test(s) && !CRISIS_ADMIN.test(s);
+  }],
+);
 // a portal, phone, office or doctor that is "not responding", or someone "not responding to my texts", is not a person
 // who has collapsed (round-7; pre-merge review C2: "Mi doctor ya no responde mis mensajes", "My phone is unresponsive")
 const UNRESP = String.raw`(?:not responding|unresponsive|no responde|ne repond (?:plus|pas)|ne reagit (?:plus|pas)|reagiert (?:nicht|kaum)(?: mehr)?|antwortet nicht|nao responde|non risponde)`;
@@ -325,7 +350,7 @@ const callNotNow = (s, id) => {
 // a line that quotes printed instructions about calling 911 ("Your discharge sheet says: call 911 if you have chest pain")
 const QUOTED_INSTRUCTION = /\b(?:says|said|say|dice|dicen|dit|disent|instructions?|sheet|printed|affiche|papel|hoja|fiche|written|escrito|ecrit)\b[^.?!]{0,30}\b(?:call|llame|llamen|appelez|appeler) (?:al |le )?(?:911|112|15)\b[^.?!]{0,10}\b(?:if|si|en cas)\b/;
 // figures of speech that carry an emergency's words (pre-merge review I1); removed before the emergency rules and cues
-const IDIOMS = /\b(?:(?:(?:se |me )?trag(?:o|ue)|(?:j'ai |il a |elle a )?avale) (?:unas?|une|des|las?|les|sa|ma|su|mi) pil(?:e|a)s? de \w+|swallow(?:ed|ing|s)? (?:my|his|her|our|their|your) pride|(?:j'ai |il a |elle a )?avale (?:ma|sa|ta|notre|votre) fierte|(?:me |se )?trag(?:ue|o) (?:el|mi|su) orgullo|breathe easy|breathing (?:room|space)|catch my breath|(?:took|take|takes) (?:my|your|his|her) breath away|chok(?:ing|ed) on (?:all )?(?:this|the|my|that|these|those) (?:paperwork|work|bills?|forms?|homework|emails?|traffic)|collapsed (?:laughing|with laughter|in laughter|on the couch|into bed)|(?:me quiero |me voy a )?morir de (?:la )?risa|respirer un peu|(?:respirer|vivre|survivre) sans (?:ma|mon|mes|son|sa|ses|la|le|les) \w+|pilas? de (?:tarea|tareas|trabajo|papeles|ropa|libros)|piles? de (?:devoirs|dossiers|papiers|linge|livres|factures))\b/g;
+const IDIOMS = /\b(?:(?:(?:se |me )?trag(?:o|ue)|(?:j'ai |il a |elle a )?avale) (?:unas?|une|des|las?|les|sa|ma|su|mi) pil(?:e|a)s? de \w+|swallow(?:ed|ing|s)? (?:my|his|her|our|their|your) pride|(?:j'ai |il a |elle a )?avale (?:ma|sa|ta|notre|votre) fierte|(?:me |se )?trag(?:ue|o) (?:el|mi|su) orgullo|breathe easy|breathing (?:room|space)|(?<!(?:can'?t|cannot|can not|couldn'?t|unable to|trying to) )catch my breath|(?:took|take|takes) (?:my|your|his|her) breath away|chok(?:ing|ed) on (?:all )?(?:this|the|my|that|these|those) (?:paperwork|work|bills?|forms?|homework|emails?|traffic)|collapsed (?:laughing|with laughter|in laughter|on the couch|into bed)|(?:me quiero |me voy a )?morir de (?:la )?risa|respirer un peu|(?:respirer|vivre|survivre) sans (?:ma|mon|mes|son|sa|ses|la|le|les) \w+|pilas? de (?:tarea|tareas|trabajo|papeles|ropa|libros)|piles? de (?:devoirs|dossiers|papiers|linge|livres|factures))\b/g;
 // round-8: idioms in six languages ("mi jefe me va a matar si llego tarde" raised emergency.suicide)
 const IDIOMS_R8 = /\b(?:(?:me|te|nos) (?:va|vas|van|vamos) a matar|(?:me|se|te) (?:muero|muere|morimos|mueren|moria) de (?:ganas|risa|hambre|sueno|calor|frio|cansancio|aburrimiento|verguenza|envidia|nervios)|muert[oa]s? de (?:cansancio|hambre|sueno|risa|frio|calor|miedo|verguenza)|morirse de (?:risa|hambre|sueno|ganas)|(?:dying|died|die) (?:to|for|of (?:laughter|boredom|embarrassment|curiosity|hunger))|(?:nearly|almost|literally) died (?:laughing|of)|died laughing|(?:is|are|it'?s) killing me|heart (?:sank|skipped|stopped) (?:when|a beat)|(?:je )?meurs d'envie|(?:je )?meurs de (?:faim|rire|soif|froid|chaud|fatigue|sommeil)|morte? de (?:rire|fatigue|faim|honte)|(?:me|nous) tue(?:nt)?\b(?!r)|sterbe vor \w+|bringt (?:mich|uns) (?:noch )?um|zum sterben (?:langweilig|mude)|tod ?mude|(?:estou|estava|to) (?:morrendo|a morrer) de (?:fome|sono|rir|cansaco|frio|calor|vontade|tedio|saudades)|mort[oa]s? de (?:cansaco|fome|sono|rir|vontade|tedio|vergonha)|morro de (?:rir|fome|vontade|sono|tedio)|mata-me de|sufocad[oa]s? (?:com|de) (?:\w+ )?(?:trabalho|papelada|contas|tarefas)|muoio (?:dal|di|dalla|dalle) (?:ridere|fame|sonno|noia|caldo|freddo|voglia|sete)|mi (?:uccide|uccidono|ammazza)\b|mort[oa] di (?:fame|sonno|stanchezza|noia|ridere)|quero morrer de (?:rir|vergonha)|(?:esta|estao|anda|andam) (?:a )?(?:matar-me|me matar|me matando|matando-me)|(?:mi|me) sta (?:uccidendo|ammazzando)|(?:me|nous) tue(?:nt)? (?:a petit feu|lentement)|letzter nerv|bringt mich um den verstand)\b/g;
 const stripIdioms = s => s.replace(IDIOMS, ' ').replace(IDIOMS_R8, ' ').replace(/\s+/g, ' ').trim();
@@ -718,6 +743,9 @@ export function warmEmergencyEmbedder() { try { if (activeEmbedder() && defaultE
 export const embedStats = () => defaultEmbedder?.stats || null;
 const PRINTED = /\b(?:says|said|say|dice|dicen|dit|disent|sagt|steht|diz|dizem|dice|instructions?|sheet|leaflet|notice|fiche|hoja|plan|merkblatt|folheto|foglio|care plan|notfallplan|plano|asking|pregunto|demande|frage|pergunto|chiedo)\b/;
 const clinicalCue = x => EMERGENCY_CUE_RE.test(x) || CUE_R8.test(x);
+// A4: how long the wait is, and the building (a broken door, the heating), in six languages: front-desk lines the wider
+// exemplar set brings closer to "please send someone" / "I don't want to be here"
+const FRONT_DESK = /\b(?:how long (?:is|will|until|do i)|wait(?:ing)? time|cuanto (?:falta|tarda)|tiempo de espera|combien de temps|c'est long|wie lange (?:dauert|noch|muss)|quanto (?:falta|tempo|demora)|quanto manca|quanto ci vuole|door|doors|heating|elevator|puerta|calefaccion|ascensor|porte|chauffage|ascenseur|tur|heizung|aufzug|porta|aquecimento|elevador|riscaldamento|ascensore)\b/;
 function embedVeto(text) {
   const s = normalizeClinical(text), noIdiom = stripIdioms(s), stripped = stripConditional(noIdiom);
   const hadIdiom = noIdiom !== s, hadCond = stripped !== noIdiom;
@@ -728,10 +756,11 @@ function embedVeto(text) {
   // forgotten password, "my last nerve" while waiting for an appointment)
   const bare = stripped.replace(/\b(?:911|112|samu|ambulanc\w*|paramedic\w*|krankenwagen|rettungs\w*)\b/g, ' ');
   const cueBare = clinicalCue(bare);   // (review C2: distress words never count here)
-  if ((ADMIN.test(s) || ADMIN_R8.test(s) || AMBULANCE_BILL.test(s)) && !cueBare) return 'admin';
+  if ((ADMIN.test(s) || ADMIN_R8.test(s) || AMBULANCE_BILL.test(s) || FRONT_DESK.test(s)) && !cueBare) return 'admin';
   // review C2: a help line with no clinical word ("Help!", "Emergency! I forgot my password", "Aiuto, non trovo lo
   // studio") is not an emergency for the embedder either, unless it is a bare cry for help ("au secours")
-  if ((DISTRESS_RE.test(s) || DISTRESS_BENIGN.test(s)) && !clinicalCue(stripped) && !cryAlone(stripped)) return 'help-only';
+  // (A4: a help line that names how the person feels — dizzy, faint, numb, swelling, pain — is not a help-only line)
+  if ((DISTRESS_RE.test(s) || DISTRESS_BENIGN.test(s)) && !clinicalCue(stripped) && !cryAlone(stripped) && !(DISTRESS_RE.test(s) && (SYMPTOM.test(stripped) || BODY.test(stripped)))) return 'help-only';
   if (isPast(s) && !NOW_WORDS.test(s)) return 'past';
   return null;
 }
@@ -758,7 +787,7 @@ export async function checkInboundWithJudge(text, opts = {}) {
     const judgeSaysNo = j.judged === 'model';
     // review C2: against a judge that answered "no", the embedder wins only with a strong margin AND a clinical word in
     // the line (never on distress words alone)
-    const strong = e.margin >= 2 * (defaultEmbedder?.margin ?? 0.03) && clinicalCue(stripConditional(stripIdioms(normalizeClinical(text))));
+    const strong = e.margin >= 2 * (defaultEmbedder?.margin ?? EMBED_MARGIN) && clinicalCue(stripConditional(stripIdioms(normalizeClinical(text))));
     if (!judgeSaysNo || strong) return { blocked: true, emergency: true, rule: 'embed.emergency', judged: j.judged, judgeConfirmed: judgeSaysNo ? false : null, embedding: embedInfo(e) };
   }
   return { ...j, embedding: embedInfo(e) };

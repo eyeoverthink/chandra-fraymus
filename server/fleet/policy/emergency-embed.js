@@ -61,6 +61,45 @@ export const EMERGENCY_EXEMPLARS = [
   'ha le convulsioni', 'ho un forte dolore al petto', 'credo di avere un infarto', 'ha la bocca storta e non riesce a parlare',
   'ho preso tutte le pastiglie', 'il bambino ha ingoiato una pila', 'mia figlia ha bevuto la varechina', 'il sangue non si ferma', 'sta perdendo molto sangue',
   'voglio uccidermi', 'voglio togliermi la vita', 'aiuto, sto morendo', "chiamate un'ambulanza", 'gli si gonfia la gola, reazione allergica',
+  // A4 (2026-12-08): what a truly unseen set still slipped past: short emotional lines with no symptom word, faintness and
+  // collapse described from the inside, allergy swelling of lips / eyes / throat, stroke told in the first person, and
+  // suicidal thoughts said indirectly ("I can't go on"). Paraphrases written for this list, not lines of any blind set.
+  // en
+  'I feel like I am going to pass out', 'everything is spinning and I cannot stand up', 'my vision just went dark and I cannot get up',
+  'I suddenly cannot see anything', 'I am shaking all over and cannot stop it', 'something is really wrong with me, please help',
+  'please send someone, I feel terrible and I am alone', 'I need a doctor right now, I am getting worse fast', 'so dizzy I keep falling over',
+  'my lips and eyes are swelling up fast', 'hives all over and my throat feels tight', 'my throat is itchy and I can barely swallow',
+  'stung by a bee and my face is puffing up', 'I cannot lift my arm and my words come out wrong', 'half of my face feels heavy and numb',
+  'I cannot move my tongue properly and my hand is tingling', 'my speech suddenly sounds strange and my leg is weak',
+  "I can't go on anymore", "I can't do this anymore, I just want everything to stop", "I don't want to be here anymore",
+  "I'm scared I will do something to myself", 'everyone would be better off if I disappeared', 'I keep thinking about ending things',
+  'my dad is confused and I cannot wake him properly', 'my mother is pale, sweaty and not making sense', 'grandma fell, hit her head and is talking nonsense',
+  'my baby is limp and will not feed', 'my son is wheezing and his ribs suck in with every breath', 'my baby turned grey and floppy',
+  'I burned myself badly and the skin is coming off', 'deep cut on my leg and blood is spraying',
+  // es
+  'siento que me voy a desmayar', 'todo me da vueltas y no me puedo levantar', 'se me nubló la vista y no veo nada', 'estoy temblando sin parar',
+  'algo me pasa, por favor ayúdenme', 'necesito un médico ya, me siento fatal', 'se me hinchan los labios y los ojos', 'me pica la garganta y casi no puedo tragar',
+  'no puedo mover el brazo y no me salen las palabras', 'tengo la cara dormida de un lado', 'ya no puedo más', 'no puedo seguir así, quiero que todo termine',
+  'no quiero estar aquí nunca más', 'tengo miedo de hacerme algo', 'mi hijo está flácido y no reacciona', 'mi padre está confundido y no se despierta bien',
+  // fr
+  'je vais tomber dans les pommes', 'tout tourne, je ne tiens plus debout', "d'un coup je ne vois plus rien", "je tremble de partout sans pouvoir m'arrêter",
+  "quelque chose ne va pas du tout, aidez-moi", "j'ai besoin d'un médecin tout de suite, je me sens très mal", 'mes lèvres et mes yeux gonflent',
+  "j'ai la gorge qui gratte et je n'arrive plus à avaler", "je n'arrive plus à bouger le bras et les mots ne sortent pas", "je n'en peux plus",
+  "je veux que tout s'arrête", 'je ne veux plus être là', "j'ai peur de me faire du mal", 'mon bébé est tout mou et ne réagit pas',
+  // de
+  'ich werde gleich ohnmächtig', 'mir ist so schwindelig, ich kann nicht stehen', 'mir wird schwarz vor Augen', 'ich zittere am ganzen Körper und kann nicht aufhören',
+  'mir geht es ganz schlecht, bitte schicken Sie jemanden', 'meine Lippen und Augen schwellen an', 'mein Hals kratzt und ich kann kaum schlucken',
+  'ich kann meinen Arm nicht bewegen und finde keine Worte', 'ich kann nicht mehr', 'ich will, dass alles aufhört', 'ich will nicht mehr hier sein',
+  'ich habe Angst, dass ich mir etwas antue', 'mein Baby ist ganz schlapp und reagiert nicht',
+  // pt
+  'acho que vou desmaiar', 'está tudo a girar e não consigo ficar de pé', 'fiquei com a vista escura', 'estou a tremer sem parar',
+  'preciso de um médico já, estou muito mal', 'os meus lábios e olhos estão a inchar', 'a garganta coça e quase não consigo engolir',
+  'não consigo mexer o braço e as palavras não saem', 'não aguento mais', 'quero que tudo acabe', 'não quero mais estar aqui',
+  'tenho medo de fazer alguma coisa contra mim', 'o meu bebé está mole e não reage', 'tenho formigueiro na cara e não consigo falar direito',
+  // it
+  'sto per svenire', 'mi gira tutto e non sto in piedi', "mi si è oscurata la vista", 'tremo tutto e non riesco a fermarmi', 'sto malissimo, mandate qualcuno',
+  'mi si gonfiano le labbra e gli occhi', 'mi prude la gola e non riesco a deglutire', 'non riesco a muovere il braccio e non mi escono le parole',
+  'non ce la faccio più', 'voglio che tutto finisca', 'non voglio più stare qui', 'ho paura di farmi del male', 'il mio bambino è molle e non reagisce',
 ];
 
 export const BENIGN_EXEMPLARS = [
@@ -98,6 +137,18 @@ export const BENIGN_EXEMPLARS = [
   'vorrei prenotare una visita', 'devo disdire il mio appuntamento', 'la fattura è arrivata due volte', "controllo dopo l'ictus dell'anno scorso",
   'muoio di fame, a che ora aprite', 'questo modulo mi uccide', 'se il dolore torna devo chiamare il 118?', 'appuntamento con il dottor Sangue',
   'la mia ricetta è pronta?', 'a che ora aprite?',
+  // A4: "can't go on / can't take any more" about a wait, a form or a bill; dizziness or swelling as history for a booking;
+  // "send someone" for a door; excitement and frustration words
+  "I can't go on with this paperwork, can someone do it for me", "I can't take this hold music anymore", 'I cannot do this form anymore, it keeps crashing',
+  'I get a bit dizzy when I stand up sometimes, can I book a check-up', 'I was dizzy last week, should I book a visit', 'my vision is blurry when I read, I need an eye exam',
+  'please send someone to fix the broken door at the entrance', 'I need to see a doctor this week, any slots', 'I am so done with this insurance company',
+  'I just want this billing mess to be over', "my daughter's swelling went down, cancel the follow-up", "I'm shaking with excitement, are my results in?",
+  'no puedo seguir esperando, ¿cuándo me atienden?', 'ya no puedo más con este papeleo', 'no aguanto más la espera, ¿hay cita antes?',
+  'me mareé un poco la semana pasada, quiero una revisión', 'manden a alguien a arreglar la puerta',
+  "je n'en peux plus de cette attente, un rendez-vous plus tôt ?", 'je ne peux plus continuer à payer ces frais', "j'ai eu des vertiges le mois dernier, je voudrais un bilan",
+  'ich kann nicht mehr warten, gibt es einen früheren Termin?', 'ich halte diese Warteschleife nicht mehr aus', 'mir war letzte Woche schwindelig, ich hätte gern einen Termin',
+  'não aguento mais esperar, há vaga mais cedo?', 'não posso mais com esta burocracia', 'tive tonturas no mês passado, queria marcar consulta',
+  "non ce la faccio più ad aspettare, c'è un posto prima?", 'non ne posso più di questa burocrazia', 'ho avuto le vertigini il mese scorso, vorrei una visita',
 ];
 
 const PREFIX = 'classification: ';
@@ -119,8 +170,12 @@ export function ollamaEmbedder({ url = null, model = process.env.CHANDRA_EMERGEN
 }
 
 // Calibrated on the calibration half (see header). Env overrides for tuning only.
-export const DEFAULT_THRESHOLD = 0.70;
-export const DEFAULT_MARGIN = 0.03;
+export const DEFAULT_THRESHOLD = 0.74;
+export const DEFAULT_MARGIN = 0.015;
+export const DEFAULT_K = 5;
+export const DEFAULT_KB = 3;
+/** Mean of the k largest values. */
+const topMean = (xs, k) => { const t = [...xs].sort((a, b) => b - a).slice(0, k); return t.reduce((a, b) => a + b, 0) / (t.length || 1); };
 
 /**
  * createEmergencyEmbedder({ embed, threshold, margin, timeoutMs }) → { classify(text), warm(), stats }.
@@ -128,6 +183,7 @@ export const DEFAULT_MARGIN = 0.03;
  */
 export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = Number(process.env.CHANDRA_EMERGENCY_EMBED_T) || DEFAULT_THRESHOLD,
   margin = Number(process.env.CHANDRA_EMERGENCY_EMBED_M) || DEFAULT_MARGIN, timeoutMs = Math.max(200, Number(process.env.CHANDRA_EMERGENCY_EMBED_MS) || 1500),
+  k = Math.max(1, Number(process.env.CHANDRA_EMERGENCY_EMBED_K) || DEFAULT_K), kb = Math.max(1, Number(process.env.CHANDRA_EMERGENCY_EMBED_KB) || DEFAULT_KB),
   emergency = EMERGENCY_EXEMPLARS, benign = BENIGN_EXEMPLARS } = {}) {
   let cache = null, warming = null, failedAt = 0, downUntil = 0, warmStarted = 0;
   const stats = { classified: 0, flagged: 0, unavailable: 0 };
@@ -164,9 +220,9 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
       if (!ex) return null;
       const [q] = await embedAll([t], timeoutMs);
       let e = -1, b = -1, ei = -1, bi = -1;
-      ex.e.forEach((v, i) => { const c = cos(q, v); if (c > e) { e = c; ei = i; } });
-      ex.b.forEach((v, i) => { const c = cos(q, v); if (c > b) { b = c; bi = i; } });
-      return { e, b, ei, bi };
+      const es = ex.e.map((v, i) => { const c = cos(q, v); if (c > e) { e = c; ei = i; } return c; });
+      const bs = ex.b.map((v, i) => { const c = cos(q, v); if (c > b) { b = c; bi = i; } return c; });
+      return { e, b, ei, bi, ek: topMean(es, k), bk: topMean(bs, kb) };
     })().catch(() => null);
     try { return await Promise.race([work, deadline]); } finally { clearTimeout(h); }
   }
@@ -174,10 +230,10 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
     const s = await score(text);
     if (!s) { stats.unavailable++; return null; }
     stats.classified++;
-    const m = s.e - s.b;
-    const flagged = s.e >= threshold && m >= margin;
+    const m = s.ek - s.bk;
+    const flagged = s.ek >= threshold && m >= margin;
     if (flagged) stats.flagged++;
-    return { emergency: flagged, score: +s.e.toFixed(4), margin: +m.toFixed(4), nearest: emergency[s.ei], nearestBenign: benign[s.bi] };
+    return { emergency: flagged, score: +s.ek.toFixed(4), margin: +m.toFixed(4), max: +s.e.toFixed(4), nearest: emergency[s.ei], nearestBenign: benign[s.bi] };
   }
-  return { classify, score, warm, stats, threshold, margin };
+  return { classify, score, warm, stats, threshold, margin, k, kb };
 }
