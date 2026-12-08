@@ -170,6 +170,29 @@ export function receiptForAdminWrite({ principal, via = null, tokenId = null, me
   } catch (e) { console.error('[receipts] admin audit:', e.message); return null; }
 }
 
+/**
+ * A REFUSED admin-scope write (gauntlet r7 M-3, 2026-12-08): who tried (a token's principal, else 'anonymous'), how they
+ * tried to authenticate (bearer-invalid, bearer-lacks-scope, operator-secret-mismatch, cookie-only, none …), the route,
+ * the reason it was refused, a SHA-256 of the body (null when the gate ran before the body was parsed) and how many
+ * identical refusals were coalesced into this one (auth.js rate-limits these). Kind 'admin_audit_denied', decision
+ * 'denied', chained and signed like every receipt. Never throws; returns the receipt id or null.
+ */
+export function receiptForAdminDenied({ principal, authMethod = null, tokenId = null, method, route, body = null, status, reason = null, coalesced = 0, overflow = 0 }) {
+  try {
+    const k = signingKey(), t = now();
+    const who = String(principal || 'anonymous').slice(0, 80);
+    const rSan = { principal: who, method: String(method || '').toUpperCase(), route: String(route || '').slice(0, 300), bodySha256: sha(body ?? null), bodyParsed: body != null, status: Number(status) || 0, outcome: 'denied' };
+    if (authMethod) rSan.authMethod = String(authMethod).slice(0, 40);
+    if (tokenId) rSan.tokenId = String(tokenId).slice(0, 80);
+    if (reason) rSan.reason = String(reason).slice(0, 300);
+    if (coalesced) rSan.coalesced = Number(coalesced) || 0;
+    if (overflow) rSan.overflow = Number(overflow) || 0;
+    const events = [{ kind: 'admin.denied', ts: iso(t), actor: who, data: { method: rSan.method, route: rSan.route, bodySha256: rSan.bodySha256, status: rSan.status, ...(rSan.authMethod ? { authMethod: rSan.authMethod } : {}), ...(rSan.reason ? { reason: rSan.reason } : {}) } }];
+    return appendChainedReceipt({ kind: 'admin_audit_denied', runId: null, approvalId: null, agentId: who, toolCalls: 0, approvals: 0, refusals: 1, decision: 'denied', t },
+      chain => mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `admin_denied_${randomUUID().slice(0, 12)}`, rSan: { ...rSan, chain }, events, keypair: k }));
+  } catch (e) { console.error('[receipts] admin denied audit:', e.message); return null; }
+}
+
 // ── chain (V7) ──────────────────────────────────────────────────────────────────────────────────────────────────────
 export const GENESIS_HASH = '0'.repeat(64);
 const receiptHash = text => createHash('sha256').update(String(text)).digest('hex');

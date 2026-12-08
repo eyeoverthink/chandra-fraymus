@@ -133,6 +133,21 @@ export async function runConstrained(args, cwd, { timeoutMs = 180_000, env = {} 
   if (!support.ready) return { ok: false, exitCode: null, stdout: '', stderr: `Node ${support.node} cannot sandbox tests (need ${support.enginesRequired}); not running them`, unavailable: true, permissionUnsupported: true };
   let argv;
   try { argv = sandboxedArgv(args); } catch (error) { return { ok: false, exitCode: null, stdout: '', stderr: error.message, unavailable: true }; }
+  // r7 H-1: the permission model checks the path string, not the real path, so a link inside cwd reaches anywhere.
+  // Never start the child while one leaves the project, and check again after it ran.
+  const pre = await findLinkEscapes(cwd);
+  if (pre.escapes.length || pre.incomplete) return linkEscapeResult(pre, 'before the run');
+  const ran = await runConstrainedChild(argv, cwd, { timeoutMs, env });
+  const post = await findLinkEscapes(cwd);
+  if (post.escapes.length || post.incomplete) return { ...linkEscapeResult(post, 'after the run'), stdout: ran.stdout, exitCode: ran.exitCode };
+  return ran;
+}
+function linkEscapeResult(scan, when) {
+  const list = scan.escapes.slice(0, 20);
+  const what = scan.incomplete ? `the project has more than ${LINK_SCAN_LIMIT} entries, so it could not be checked for links` : `${list.map(e => `${e.path} -> ${e.target}`).join(', ')}`;
+  return { ok: false, exitCode: null, stdout: '', stderr: `link_escape (${when}): ${what}. A symlink or junction that leaves the project would let the sandboxed test read and write outside it; not running.`, reason: 'link_escape', linkEscape: list, ...(scan.incomplete ? { scanIncomplete: true } : {}) };
+}
+async function runConstrainedChild(argv, cwd, { timeoutMs, env }) {
   const tmp = path.join(cwd, TEST_TMP);
   await fs.mkdir(tmp, { recursive: true });
   const base = {};
@@ -161,11 +176,202 @@ export async function defaultNpm(kind, cwd, { timeoutMs = 180_000 } = {}) {
     }
     return { ...(await runConstrained(permissionTestArgs(cwd), cwd, { timeoutMs })), sandbox: TEST_SANDBOX };
   }
+  // r7 H-1/M-1: the install runs unsandboxed, with network and the user's rights, on a model-written package.json
+  const pre = await installPreflight(cwd);
+  if (!pre.ok) return { ok: false, exitCode: null, stdout: '', stderr: `${pre.reason}: ${pre.problems.join('; ')}`, refused: true, reason: pre.reason, problems: pre.problems };
   const cli = findNpmCli();
   if (!cli) return { ok: false, exitCode: null, stdout: '', stderr: 'npm-cli.js was not found next to this Node', unavailable: true };
-  const args = ['install', '--ignore-scripts', '--no-audit', '--no-fund'];
-  try { const { stdout, stderr } = await runFile(process.execPath, [cli, ...args], { cwd, timeout: timeoutMs, env: minimalEnv({ CI: '1', NO_COLOR: '1' }), maxBuffer: 4 * 1024 * 1024 }); return { ok: true, exitCode: 0, stdout, stderr }; }
-  catch (error) { return { ok: false, exitCode: typeof error.code === 'number' ? error.code : null, timedOut: Boolean(error.killed), stdout: error.stdout ?? '', stderr: error.stderr ?? String(error.message) }; }
+  await fs.mkdir(path.dirname(EMPTY_NPMRC), { recursive: true });
+  for (const rc of [EMPTY_NPMRC, EMPTY_GLOBAL_NPMRC]) await fs.writeFile(rc, '');   // rewritten every time: always empty
+  const args = npmInstallArgs(EMPTY_NPMRC, EMPTY_GLOBAL_NPMRC);
+  let out;
+  try { const { stdout, stderr } = await runFile(process.execPath, [cli, ...args], { cwd, timeout: timeoutMs, env: minimalEnv({ CI: '1', NO_COLOR: '1' }), maxBuffer: 4 * 1024 * 1024 }); out = { ok: true, exitCode: 0, stdout, stderr }; }
+  catch (error) { out = { ok: false, exitCode: typeof error.code === 'number' ? error.code : null, timedOut: Boolean(error.killed), stdout: error.stdout ?? '', stderr: error.stderr ?? String(error.message) }; }
+  const scan = await findLinkEscapes(cwd);
+  if (scan.escapes.length || scan.incomplete) return { ...linkEscapeResult(scan, 'after npm install'), stdout: out.stdout };
+  return out;
+}
+
+// ── r7 H-1 / M-1 (2026-12-08): what `npm install` may install, and links that leave the project ──────────────────────
+// Probe J2: `"keys": "file:../outside"` made npm create node_modules/keys as a junction to the outside folder, and the
+// sandboxed test then read and wrote through it (Node's permission model checks the path string, not the real path).
+// Probe J3: a project .npmrc with `git=<any exe>` made the unsandboxed install run that program.
+/** Always-empty files npm gets as --userconfig and --globalconfig (two: npm refuses one file for both), so neither the user's nor a global npmrc applies. */
+export const EMPTY_NPMRC = path.join(DATA_DIR, 'app-builder', 'empty-user-npmrc');
+export const EMPTY_GLOBAL_NPMRC = path.join(DATA_DIR, 'app-builder', 'empty-global-npmrc');
+export const NPM_REGISTRY = 'https://registry.npmjs.org/';
+/** The npm argv for a build's install: no scripts, no user/global config, git and the registry fixed on the command line. */
+export function npmInstallArgs(userRc = EMPTY_NPMRC, globalRc = EMPTY_GLOBAL_NPMRC) {
+  const slash = file => String(file).replace(/\\/g, '/');
+  return ['install', '--ignore-scripts', '--no-audit', '--no-fund', `--userconfig=${slash(userRc)}`, `--globalconfig=${slash(globalRc)}`, '--git=git', `--registry=${NPM_REGISTRY}`, '--no-bin-links'];
+}
+const DEP_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
+const NPM_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+const SEMVER_PART = '(?:0|[1-9]\\d*|[xX*])';
+const SEMVER_TAIL = '(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?';
+const SEMVER_VERSION = `v?${SEMVER_PART}(?:\\.${SEMVER_PART}(?:\\.${SEMVER_PART}${SEMVER_TAIL})?)?`;
+const SEMVER_BARE = new RegExp(`^${SEMVER_VERSION}$`);
+const SEMVER_COMPARATOR = new RegExp(`^(?:<=|>=|<|>|=|~>|~|\\^)?${SEMVER_VERSION}$`);
+/**
+ * A registry dependency spec: a semver version or range ("1.2.3", "^4.18.2", ">=1 <2", "1.x || 2.x", "1.0.0 - 2.0.0"),
+ * "*", "" or "latest". Everything else is refused: file:, link:, git, github:/gitlab:/user/repo shorthands, http(s)
+ * tarballs, workspace:, npm: aliases, paths and other dist-tags.
+ */
+export function isRegistrySemver(spec) {
+  if (typeof spec !== 'string' || spec.length > 256 || /[^\x20-\x7e]/.test(spec)) return false;
+  const s = spec.trim();
+  if (s === '' || s === '*' || s === 'latest') return true;
+  return s.split('||').every(set => {
+    const t = set.trim();
+    if (!t) return false;
+    const hyphen = /^(\S+)\s+-\s+(\S+)$/.exec(t);
+    if (hyphen) return SEMVER_BARE.test(hyphen[1]) && SEMVER_BARE.test(hyphen[2]);
+    return t.replace(/(<=|>=|<|>|=|~>|~|\^)\s+/g, '$1').split(/\s+/).every(tok => SEMVER_COMPARATOR.test(tok));
+  });
+}
+const isPlainObject = v => v != null && typeof v === 'object' && !Array.isArray(v);
+const validName = name => typeof name === 'string' && name.length <= 214 && NPM_NAME.test(name);
+/** Problems with a package.json's dependency specs (r7 H-1); [] when every one is a registry semver spec. */
+export function dependencySpecProblems(pkg) {
+  if (!isPlainObject(pkg)) return ['package.json is not a JSON object'];
+  const problems = [];
+  for (const field of DEP_FIELDS) {
+    if (pkg[field] == null) continue;
+    if (!isPlainObject(pkg[field])) { problems.push(`${field} must be an object of name: version`); continue; }
+    for (const [name, spec] of Object.entries(pkg[field])) {
+      if (!validName(name)) problems.push(`${field}: ${JSON.stringify(name).slice(0, 80)} is not a registry package name`);
+      else if (!isRegistrySemver(spec)) problems.push(`${field}: ${name}@${JSON.stringify(spec).slice(0, 120)} is not a registry version (only semver ranges or exact versions; no file:, link:, git, URL, path, workspace: or npm: alias)`);
+    }
+  }
+  const override = (value, where, depth) => {
+    if (depth > 8) { problems.push(`${where}: nested too deeply`); return; }
+    if (typeof value === 'string') {
+      if (value.startsWith('$')) { if (!validName(value.slice(1))) problems.push(`${where}: ${JSON.stringify(value).slice(0, 80)} is not a dependency reference`); }
+      else if (!isRegistrySemver(value)) problems.push(`${where}: ${JSON.stringify(value).slice(0, 120)} is not a registry version`);
+      return;
+    }
+    if (!isPlainObject(value)) { problems.push(`${where}: must be a version or an object`); return; }
+    for (const [key, inner] of Object.entries(value)) {
+      if (key !== '.') {
+        const at = key.lastIndexOf('@');
+        const name = at > 0 ? key.slice(0, at) : key, range = at > 0 ? key.slice(at + 1) : null;
+        if (!validName(name) || (range != null && !isRegistrySemver(range))) { problems.push(`${where}: ${JSON.stringify(key).slice(0, 80)} is not a package selector`); continue; }
+      }
+      override(inner, `${where}.${key}`, depth + 1);
+    }
+  };
+  if (pkg.overrides != null) override(pkg.overrides, 'overrides', 0);
+  if (pkg.resolutions != null) {
+    if (!isPlainObject(pkg.resolutions)) problems.push('resolutions must be an object');
+    else for (const [key, spec] of Object.entries(pkg.resolutions)) {
+      if (!/^[\w@./*~-]+$/.test(key) || key.includes('..')) problems.push(`resolutions: ${JSON.stringify(key).slice(0, 80)} is not a package pattern`);
+      else if (!isRegistrySemver(spec)) problems.push(`resolutions: ${key}@${JSON.stringify(spec).slice(0, 120)} is not a registry version`);
+    }
+  }
+  if (pkg.workspaces != null) problems.push('workspaces are not allowed (npm links each workspace folder into node_modules)');
+  return problems;
+}
+/** Problems with a lock file (package-lock.json, npm-shrinkwrap.json, node_modules/.package-lock.json): links, non-registry sources. */
+export function lockfileProblems(lock) {
+  if (!isPlainObject(lock)) return ['the lock file is not a JSON object'];
+  const problems = [];
+  if (lock.packages != null) {
+    if (!isPlainObject(lock.packages)) problems.push('lock packages must be an object');
+    else for (const [key, entry] of Object.entries(lock.packages)) {
+      if (key !== '' && (!key.startsWith('node_modules/') || /[\\:]/.test(key) || key.split('/').some(part => part === '..' || part === '.' || part === ''))) { problems.push(`lock entry ${JSON.stringify(key).slice(0, 80)} is not a package under node_modules/`); continue; }
+      if (!isPlainObject(entry)) continue;
+      if (entry.link) problems.push(`lock entry ${key} is a link to ${JSON.stringify(entry.resolved).slice(0, 80)}`);
+      else if (key !== '' && entry.resolved != null && !String(entry.resolved).startsWith(NPM_REGISTRY)) problems.push(`lock entry ${key} resolves to ${JSON.stringify(entry.resolved).slice(0, 120)}, not the npm registry`);
+      if (key !== '' && entry.version != null && !SEMVER_BARE.test(String(entry.version))) problems.push(`lock entry ${key} has version ${JSON.stringify(entry.version).slice(0, 80)}`);
+    }
+  }
+  const walkV1 = (deps, where, depth) => {
+    if (!isPlainObject(deps) || depth > 32) return;
+    for (const [name, entry] of Object.entries(deps)) {
+      if (!isPlainObject(entry)) continue;
+      if (entry.version != null && !SEMVER_BARE.test(String(entry.version))) problems.push(`lock ${where}${name} has version ${JSON.stringify(entry.version).slice(0, 80)}`);
+      if (entry.resolved != null && !String(entry.resolved).startsWith(NPM_REGISTRY)) problems.push(`lock ${where}${name} resolves to ${JSON.stringify(entry.resolved).slice(0, 120)}`);
+      walkV1(entry.dependencies, `${where}${name} > `, depth + 1);
+    }
+  };
+  walkV1(lock.dependencies, '', 0);
+  return problems;
+}
+/** Project-level package-manager config the builder refuses (npm reads <project>/.npmrc; the others for good measure). */
+const PROJECT_RC = new Set(['.npmrc', '.yarnrc', '.yarnrc.yml', '.pnpmrc', 'pnpmfile.cjs', '.pnpmfile.cjs']);
+const LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json', 'node_modules/.package-lock.json'];
+/**
+ * Before `npm install` in a build (r7 H-1/M-1): { ok: true } or { ok: false, reason, problems }. Refuses a project
+ * .npmrc/.yarnrc/.pnpmrc (npmrc_refused), a dependency that is not a registry semver spec (dependency_refused), a lock
+ * file that links or points off the registry (lockfile_refused), and a package.json or lock file that is a link.
+ */
+export async function installPreflight(cwd) {
+  let names = [];
+  try { names = await fs.readdir(cwd); } catch (error) { return { ok: false, reason: 'dependency_refused', problems: [`cannot read the project folder: ${error.code ?? error.message}`] }; }
+  const rcs = names.filter(n => PROJECT_RC.has(n.toLowerCase()));
+  if (rcs.length) return { ok: false, reason: 'npmrc_refused', problems: rcs.map(n => `${n} in the project would configure the unsandboxed install (git=, registry=, script-shell=…); remove it`) };
+  const readJson = async rel => {
+    const file = path.join(cwd, ...rel.split('/'));
+    let st; try { st = await fs.lstat(file); } catch { return { missing: true }; }
+    if (!st.isFile()) return { problem: `${rel} is not a regular file (a link or folder)` };
+    if (st.size > 16 * 1024 * 1024) return { problem: `${rel} is too large to check` };
+    try { return { value: JSON.parse(await fs.readFile(file, 'utf8')) }; } catch { return { problem: `${rel} is not valid JSON` }; }
+  };
+  const pkg = await readJson('package.json');
+  if (pkg.missing) return { ok: false, reason: 'dependency_refused', problems: ['package.json is missing'] };
+  if (pkg.problem) return { ok: false, reason: 'dependency_refused', problems: [pkg.problem] };
+  const depProblems = dependencySpecProblems(pkg.value);
+  if (depProblems.length) return { ok: false, reason: 'dependency_refused', problems: depProblems.slice(0, 20) };
+  const lockProblems = [];
+  for (const rel of LOCKFILES) {
+    const lock = await readJson(rel);
+    if (lock.missing) continue;
+    if (lock.problem) lockProblems.push(lock.problem);
+    else lockProblems.push(...lockfileProblems(lock.value).map(p => `${rel}: ${p}`));
+  }
+  if (lockProblems.length) return { ok: false, reason: 'lockfile_refused', problems: lockProblems.slice(0, 20) };
+  return { ok: true, problems: [] };
+}
+export const LINK_SCAN_LIMIT = 200_000;
+const insideDir = (root, target) => {
+  const rel = path.relative(fold(root), fold(target));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+};
+/**
+ * Every symlink or junction under root whose target leaves root (r7 H-1), found with readdir/lstat only: links are
+ * never followed, and a dangling link counts by where it points. node_modules is walked too (that is where npm puts
+ * links). { escapes: [{ path, target }], scanned, incomplete } — incomplete (more than LINK_SCAN_LIMIT entries) must be
+ * treated as unsafe.
+ */
+export async function findLinkEscapes(root, { limit = LINK_SCAN_LIMIT } = {}) {
+  let rootReal;
+  try { rootReal = await fs.realpath(root); } catch { return { escapes: [], scanned: 0, incomplete: false }; }
+  const escapes = [];
+  let scanned = 0;
+  const stack = [['', root]];
+  while (stack.length) {
+    const [rel, dir] = stack.pop();
+    let entries;
+    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (++scanned > limit) return { escapes, scanned, incomplete: true };
+      const relative = rel ? `${rel}/${entry.name}` : entry.name, absolute = path.join(dir, entry.name);
+      let isLink = entry.isSymbolicLink(), isDir = entry.isDirectory();
+      if (!isLink && !isDir && !entry.isFile()) {   // unknown dirent type: ask lstat (never stat)
+        try { const st = await fs.lstat(absolute); isLink = st.isSymbolicLink(); isDir = st.isDirectory(); } catch { continue; }
+      }
+      if (isLink) {
+        let target;
+        try { target = await fs.realpath(absolute); }
+        catch { try { target = path.resolve(dir, await fs.readlink(absolute)); } catch { target = '(unreadable link)'; } }
+        if (target === '(unreadable link)' || !insideDir(rootReal, target)) escapes.push({ path: relative, target });
+        continue;   // never descend through a link
+      }
+      if (isDir) stack.push([relative, absolute]);
+    }
+  }
+  escapes.sort((a, b) => a.path.localeCompare(b.path));
+  return { escapes, scanned, incomplete: false };
 }
 
 /** `node --check` parses a file without running it. Used to verify a milestone's JavaScript before calling it done. */
@@ -448,7 +654,7 @@ export function describeBuild({ project, milestones, runTests, installDependenci
   if (starter) lines.push(`Before milestone 1: the builder itself writes a starter project in ${project}/ (package.json with "type":"module", the app module, src/server.js as the run script and test/app.test.js), only files that do not exist yet, and commits it.`);
   lines.push(...milestones.map(m => `Milestone ${m.index + 1} (${m.kind}): ${m.title}. May create, change, delete or rename without asking again: ${m.paths.map(p => `${project}/${p}`).join(', ')}.`));
   lines.push(`After each milestone: commit everything in ${project}/ to a local git repository there (created if missing). Nothing is pushed.`);
-  if (installDependencies) lines.push(`Before tests: run "npm install --ignore-scripts" in ${project}/ (downloads packages from the npm registry; their install scripts are not run).`);
+  if (installDependencies) lines.push(`Before tests: run "npm install --ignore-scripts" in ${project}/ on this computer, outside the sandbox (downloads packages from the npm registry; their install scripts are not run). Only registry packages with a semver version are installed: a file:, link:, git, URL, path, workspace or npm: alias dependency, a project .npmrc/.yarnrc/.pnpmrc, or a lock file that links or points off the registry stops the build. npm ignores your own and the global npmrc for this install. Afterwards, and before and after the tests, the build stops if any symlink or junction in ${project}/ leads outside it.`);
   lines.push('After each milestone its files are checked (declared files exist and changed, no failed write left behind, JavaScript parses with "node --check", which runs nothing, and imports match what the other files export). A planned file the model did not create gets one extra "create" step first. Simple require()/module.exports in this ES-module project is rewritten to import/export by the builder and reported. A milestone that fails the check is retried once with the same paths, in a fresh, smaller context.');
   if (modelSwap?.allowed) lines.push('Model swap is on (operator setting CHANDRA_ALLOW_MODEL_SWAP=1): before the first load of this build\'s model, other models on that machine may be unloaded; each swap is recorded in the model pool status.');
   if (runTests) lines.push(`After the last milestone: run the project's tests ("node --test") in ${project}/ on this computer under Node's permission model (${sandbox}): the model-written tests can read and write only ${project}/, cannot start programs (no PowerShell, no npm), worker threads or native addons, and get no environment beyond PATH and a temp folder inside the project. They get no network at all (their own app's HTTP server is served to them in-process), and git hooks or config they write are never run (the build stops if they change them). ${fixRounds === 0 ? 'If they fail, the failure is reported; no fix milestone runs.' : `If they fail, ${fixRounds === 1 ? 'one fix milestone runs' : `up to ${fixRounds} fix milestones run`} with the same paths and tests run once more after each.`}`);
@@ -653,6 +859,9 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
     }
   }
   async function commit(cwd, message) {
+    // r7 H-1: `git add -A` runs unsandboxed; never let it stage what a link outside the project points at
+    const links = await findLinkEscapes(cwd);
+    if (links.escapes.length || links.incomplete) throw new AgentError('link_escape', `not committing: ${links.incomplete ? 'the project is too large to check for links' : links.escapes.slice(0, 5).map(e => `${e.path} -> ${e.target}`).join(', ')} leaves the project`);
     await git(['add', '-A'], cwd);
     const status = (await git(['status', '--porcelain'], cwd)).stdout.trim();
     if (!status) return { committed: false, files: [] };
@@ -823,15 +1032,39 @@ Write every file the milestone lists. Write complete, working code with no place
     if (milestoneError) save({ error: milestoneError });
     let hasTests = false;
     try { hasTests = typeof JSON.parse(await fs.readFile(path.join(cwd, 'package.json'), 'utf8'))?.scripts?.test === 'string'; } catch { hasTests = false; }
-    if (request.installDependencies && hasTests) { const installed = await npm('install', cwd); result.install = { ok: installed.ok, exitCode: installed.exitCode, output: tail(`${installed.stdout}\n${installed.stderr}`, 2000) }; save({}); }
+    // r7 H-1/M-1: a link leaving the project (planted, or made by npm for a file:/link: dependency) would let the
+    // sandboxed tests read and write outside it; a project .npmrc or a non-registry dependency steers the unsandboxed install.
+    const linkStop = async when => {
+      const scan = await findLinkEscapes(cwd);
+      if (!scan.escapes.length && !scan.incomplete) return null;
+      result.reason = 'link_escape'; result.linkEscape = scan.escapes.slice(0, 20);
+      return save({ status: 'failed', error: `link_escape: ${scan.incomplete ? 'the project is too large to check for links' : result.linkEscape.map(e => `${e.path} -> ${e.target}`).join(', ')} (${when}); nothing was run. Remove the link from ${request.project}/.` });
+    };
+    if (request.installDependencies && hasTests) {
+      const pre = await installPreflight(cwd);
+      if (!pre.ok) {
+        result.install = { ok: false, refused: true, reason: pre.reason, problems: pre.problems };
+        result.reason = pre.reason;
+        return save({ status: 'failed', error: `${pre.reason}: ${pre.problems.slice(0, 5).join('; ').slice(0, 450)}` });
+      }
+      const installed = await npm('install', cwd);
+      result.install = { ok: installed.ok, exitCode: installed.exitCode, ...(installed.reason ? { reason: installed.reason } : {}), output: tail(`${installed.stdout}\n${installed.stderr}`, 2000) };
+      save({});
+      const stopped = await linkStop('after npm install');
+      if (stopped) return stopped;
+    }
     if (!request.runTests) return save({ status: failedMilestones.length ? 'failed' : 'completed' });
     if (!hasTests) { result.tests = { ran: false, reason: 'package.json has no test script' }; return save({ status: failedMilestones.length ? 'failed' : 'completed_tests_failing' }); }
     const allEntries = normalizePlanEntries(plan.milestones.flatMap(m => m.entries));
     const fixRounds = request.fixRounds ?? 1;
     result.testRuns = [];
     for (let round = 0; round <= fixRounds; round++) {
+      const linkedBefore = await linkStop(`before test round ${round}`);
+      if (linkedBefore) return linkedBefore;
       const gitBefore = await gitControlSnapshot(cwd);
       const tested = await npm('test', cwd);
+      const linkedAfter = await linkStop(`after test round ${round}`);
+      if (linkedAfter) return linkedAfter;
       // r6 review I-2: the model-written tests may have written .git/config, hooks or .gitattributes; the next step would
       // be an unsandboxed `git add`/`commit` here. Stop instead, and say what changed.
       const gitTampered = gitControlChanges(gitBefore, await gitControlSnapshot(cwd));

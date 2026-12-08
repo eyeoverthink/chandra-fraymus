@@ -1,0 +1,42 @@
+# Static analysis (gauntlet r7 M-4, 2026-12-08): CodeQL's security-extended JavaScript queries over server/, client/ and
+# scripts/ on every push to master, every pull request and once a week. Results go to the repository's code-scanning
+# alerts. Actions are pinned by full commit SHA (version in the comment).
+name: codeql
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: '23 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: CodeQL (javascript)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934   # v4.39.5
+        with:
+          languages: javascript
+          build-mode: none
+          queries: security-extended
+          config: |
+            paths-ignore:
+              - node_modules
+              - '**/dist'
+              - docs/archive
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934   # v4.39.5
+        with:
+          category: /language:javascript
