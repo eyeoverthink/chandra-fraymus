@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { db } from '../db.js';
 import { onTopic, offTopic } from './bus.js';
 import { runPipeline } from '../workflow/engine.js';
@@ -56,7 +57,7 @@ async function fireTrigger(trigger, busMsg) {
         `INSERT INTO workflow_runs (id, workflow_id, user_id, status, input_prompt, results, duration_ms, created_at)
          VALUES (?, ?, ?, 'failed', ?, ?, 0, ?)`
       ).run(
-        `trigger-${trigger.id}-${now()}`, wf.id, owner, prompt,
+        `trigger-${trigger.id}-${randomUUID()}`, wf.id, owner, prompt,
         JSON.stringify({ agency_frame_refused: true, agency_frame: { code: frameGate.code, family: frameGate.family || null }, error: agencyFrameRefusalMessage(frameGate) }),
         now(),
       );
@@ -67,7 +68,7 @@ async function fireTrigger(trigger, busMsg) {
       `INSERT INTO workflow_runs (id, workflow_id, user_id, status, input_prompt, results, duration_ms, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
-      `trigger-${trigger.id}-${now()}`, wf.id, owner, result.status,
+      `trigger-${trigger.id}-${randomUUID()}`, wf.id, owner, result.status,
       prompt, JSON.stringify(result.results || {}),
       result.durationMs || 0, now()
     );

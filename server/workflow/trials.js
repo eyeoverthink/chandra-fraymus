@@ -127,7 +127,7 @@ export async function runNextTrial({ force = false } = {}) {
   const ms = now() - t0;
   try {
     db.prepare(`INSERT INTO workflow_runs (id, workflow_id, user_id, status, input_prompt, results, final_image_url, final_html, duration_ms, created_at)
-      VALUES (?, ?, 'trial', ?, ?, ?, ?, ?, ?, ?)`).run(runId, next.workflow_id, ok ? 'completed' : 'failed', String(next.goal || '').slice(0, 2000),
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(runId, next.workflow_id, owner, ok ? 'completed' : 'failed', String(next.goal || '').slice(0, 2000),
       JSON.stringify(result?.results || { error }).slice(0, 200_000), result?.imageUrl || null, result?.html || null, ms, now());
     db.prepare('UPDATE synthesized_workflows SET trial_status = ?, trial_reason = ?, trial_run_id = ?, trial_at = ? WHERE id = ?')
       .run(ok ? 'passed' : 'failed', ok ? null : (error || failedSteps.join('; ') || 'the pipeline reported a failure').slice(0, 500), runId, now(), next.id);

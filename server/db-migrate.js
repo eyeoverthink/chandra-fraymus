@@ -27,6 +27,7 @@ export function migrateWorkspaces() {
     );
     CREATE INDEX IF NOT EXISTS idx_wfrun_wf ON workflow_runs(workflow_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_wfrun_wf_user ON workflow_runs(workflow_id, user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_wfrun_user ON workflow_runs(user_id, created_at DESC);
 
     CREATE TABLE IF NOT EXISTS threads (
       id TEXT PRIMARY KEY,
@@ -61,6 +62,7 @@ export function migrateWorkspaces() {
       created_at INTEGER,
       updated_at INTEGER
     );
+    CREATE INDEX IF NOT EXISTS idx_runs_user ON runs(user_id, created_at DESC);
     CREATE TABLE IF NOT EXISTS approvals (
       id TEXT PRIMARY KEY,
       run_id TEXT,
@@ -115,6 +117,7 @@ export function migrateWorkspaces() {
       finished_at INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_arun ON automation_runs(automation_id, started_at);
+    CREATE INDEX IF NOT EXISTS idx_arun_user ON automation_runs(user_id, started_at DESC);
 
     CREATE TABLE IF NOT EXISTS access_tokens (
       id TEXT PRIMARY KEY,
