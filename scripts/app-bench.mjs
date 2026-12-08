@@ -247,12 +247,13 @@ async function main() {
   const DONE = new Set(['rejected', 'completed', 'completed_tests_failing', 'completed_with_failures', 'failed', 'cancelled', 'interrupted']);
 
   const results = [];
-  for (const { name, spec } of specs) {
+  for (const { name, spec, template } of specs) {
     calls = [];
     const t0 = Date.now(), denied = [];
     let build, row = { spec: name, model: MODEL || 'pool:default' };
     say(`── ${name}: planning`);
-    try { build = await builder.create({ spec, project: name, provider: 'pool', ...(MODEL ? { model: MODEL } : {}), maxMilestones: MAX_MILESTONES, fixRounds: FIX_ROUNDS, runTests: true }); }
+    // R8 P3: a spec may opt into a starter template ({"template":"fullstack"}); the builder retries a plan once after a busy pool
+    try { build = await builder.create({ spec, project: name, provider: 'pool', ...(MODEL ? { model: MODEL } : {}), ...(template ? { template } : {}), maxMilestones: MAX_MILESTONES, fixRounds: FIX_ROUNDS, runTests: true }); }
     catch (error) { row = { ...row, status: 'plan_failed', error: `${error.code}: ${error.message}`.slice(0, 300) }; }
     if (build) {
       say(name, 'plan:', JSON.stringify(build.plan.milestones.map(m => [m.kind, m.title, m.paths])));
@@ -292,6 +293,8 @@ async function main() {
     // r6: what the builder did itself (starter files, CommonJS rewrites, "create X" steps, small-context retries)
     if (build) {
       const ms = build.result?.milestones ?? [];
+      row.ownTestGate = build.result?.ownTestGate ?? null;
+      row.planRetry = build.plan?.plannedBy?.retriedAfter ?? null;
       row.builder = { starter: build.result?.starter?.written ?? null, scaffold: build.result?.scaffold ?? null, esmFixups: ms.flatMap(m => m.esmFixups ?? []), createSteps: ms.filter(m => m.createStep).map(m => ({ m: m.index + 1, ...m.createStep })),
         compactRetries: ms.filter(m => m.compactContext).map(m => ({ m: m.index + 1, attempt: m.attempt, goalChars: m.compactContext.goalChars })), modelSwap: build.plan?.modelSwap ?? null };
       // r7 P1: prompt sizes of retries / fix rounds / rewrites, parse failures put back, failed find/replace, budget_context
@@ -309,6 +312,7 @@ async function main() {
     row.pass = row.acceptance.pass === true;
     results.push(row);
     say(name, 'DONE', row.status, `hidden ${row.pass ? 'PASS' : 'FAIL'} ${row.acceptance.passed ?? 0}/${row.acceptance.tests ?? '?'}`, `own ${own(row)}`, `milestones ${row.milestonesOk ?? 0}/${row.planned ?? 0}`, `${row.seconds}s`, `calls=${row.modelCalls}`, `tokens=${row.tokensIn}/${row.tokensOut}`);
+    if (row.ownTestGate) say(name, 'own-test gate:', JSON.stringify({ ok: row.ownTestGate.ok, required: row.ownTestGate.required, covered: row.ownTestGate.covered, tests: row.ownTestGate.tests, missing: (row.ownTestGate.missing ?? []).map(m => m.n), weak: (row.ownTestGate.weak ?? []).length }));
     if (row.p1) say(name, 'prompts/parse:', JSON.stringify({ cap: row.p1.promptCap, ctx: row.p1.modelContext, capPrompts: row.p1.capPrompts, maxPromptChars: row.p1.maxPromptChars, overCap: row.p1.overCap, parseRestores: row.p1.parseRestores.length, rewrites: row.p1.rewrites.length, replaceFailures: row.p1.replaceFailures, budgetContext: row.p1.budgetContext, finalParseOk: row.p1.finalParse?.ok ?? null }));
     await fs.writeFile(path.join(RUN_DIR, 'results.json'), JSON.stringify({ stamp: STAMP, model: MODEL || 'pool:default', fixRounds: FIX_ROUNDS, hosts: process.env.MODEL_HOSTS, results }, null, 2));
   }
