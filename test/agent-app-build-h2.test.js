@@ -157,7 +157,7 @@ function builderPool(milestoneHandler) {
 async function runBuild(t, pool, { npm, fixRounds } = {}) {
   const f = await service(t, pool);
   const npmCalls = [];
-  const builder = createAppBuilder({ db: f.db, agent: f.agent, pollMs: 10, checkSyntax: async () => ({ ok: true }),
+  const builder = createAppBuilder({ db: f.db, agent: f.agent, pollMs: 10, starter: false, createMissing: false, checkSyntax: async () => ({ ok: true }),
     npm: async (kind, cwd) => { npmCalls.push(kind); return npm ? npm(npmCalls.length) : { ok: true, exitCode: 0, stdout: '# pass 1', stderr: '' }; } });
   f.onCleanup(() => builder.close());
   const build = await builder.create({ spec: 'A tiny app with one test, Node built-ins only.', project: 'h2', ...(fixRounds !== undefined ? { fixRounds } : {}) });

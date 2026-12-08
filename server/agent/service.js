@@ -467,8 +467,10 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
         if (request.budgetProfile !== 'app' || estimate() <= budget.maxInputTokens) return;
         const before = estimate(), currentStart = messages.indexOf(currentMessage);
         const rounds = []; for (let i = currentStart + 1; i < messages.length; i++) if (messages[i].role === 'assistant') rounds.push(i);
-        const keepFrom = rounds.length > 2 ? rounds[rounds.length - 2] : messages.length;
+        // r6: the last two rounds are kept whole first; if that is still too much, only the last one is (r6 bench: a retry
+        // died with budget_context after two rounds of whole-file workspace.replace calls)
         let shortened = 0;
+        for (const keepFrom of [rounds.length > 2 ? rounds[rounds.length - 2] : messages.length, rounds.length > 1 ? rounds[rounds.length - 1] : messages.length])
         for (let i = currentStart + 1; i < keepFrom && estimate() > budget.maxInputTokens; i++) {
           const message = messages[i];
           if (message.role === 'tool' && message.content.length > 600) { message.content = message.content.slice(0, 600) + '\n[clipped from context; the full result is in the run events]'; shortened++; }
@@ -476,7 +478,7 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
             const args = item.function?.arguments;
             if (!args || typeof args !== 'object') return item;
             const next = { ...args };
-            for (const key of ['content', 'edits', 'files']) if (next[key] !== undefined && JSON.stringify(next[key]).length > 400) { next[key] = `[${JSON.stringify(args[key]).length} chars omitted from context after this call ran]`; shortened++; }
+            for (const key of ['content', 'edits', 'files', 'find', 'replace']) if (next[key] !== undefined && JSON.stringify(next[key]).length > 400) { next[key] = `[${JSON.stringify(args[key]).length} chars omitted from context after this call ran]`; shortened++; }
             return { ...item, function: { ...item.function, arguments: next } };
           });
         }
@@ -514,7 +516,10 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
           output += delta;
           emit(id, 'text_delta', { text: delta }, { output });
         }
-        const rawCalls = response.message.tool_calls || [];
+        let rawCalls = response.message.tool_calls || [];
+        // r6 bench: a fix round's first reply asked for more than 8 tool calls at once and the whole run failed
+        // budget_tools before doing anything. App runs keep the first 8 (the model sees their results and can ask again).
+        if (request.budgetProfile === 'app' && rawCalls.length > 8) { emit(id, 'tool_calls_truncated', { requested: rawCalls.length, kept: 8 }); rawCalls = rawCalls.slice(0, 8); }
         if (!rawCalls.length) {
           // gauntlet r3 bench: qwen3:14b sometimes answers an app milestone with nothing at all; nudge it twice before failing
           if (!output.trim() && request.budgetProfile === 'app' && emptyNudges < 2) {

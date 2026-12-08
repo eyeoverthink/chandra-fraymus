@@ -133,7 +133,7 @@ import { installMemorySearchRoutes } from './intelligence/memory-search-service.
 import { installMemoryExperimentRoutes } from './intelligence/memory-experiment.js';
 import { installFactsRoutes } from './intelligence/facts-service.js';
 import { installDistillRoutes } from './intelligence/distill-service.js';
-import { installModelPoolRoutes, modelPoolStatus, runOnPool, promptContext, learnSpeed } from './intelligence/model-pool.js';
+import { installModelPoolRoutes, modelPoolStatus, runOnPool, promptContext, learnSpeed, requestModelSwap, releaseModelSwap } from './intelligence/model-pool.js';
 import { initHealthMonitor, installHealthRoutes } from './health/monitor.js';
 import { installForgeRoutes } from './fleet/forge.js';
 import { installHarnessRoutes } from './fleet/harness-routes.js';
@@ -339,7 +339,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
       }
       broadcast('agent',event);
     } });
-  appBuilder = createAppBuilder({ db, agent, onEvent: event => broadcast('agent', event) });
+  appBuilder = createAppBuilder({ db, agent, modelPool: { requestModelSwap, releaseModelSwap }, onEvent: event => broadcast('agent', event) });
   const autonomy = createAutonomyEngine({ db, broadcast, agent: { get: id => agent.get(id) }, tasks, memoryBridge, logEvent: (kind, actor, detail) => {
     try { db.prepare('INSERT INTO events (kind, actor, detail, created_at) VALUES (?, ?, ?, ?)').run(kind, actor, detail, Date.now()); } catch (e) { console.error('runtime: event insert failed:', e.message); }
   }});

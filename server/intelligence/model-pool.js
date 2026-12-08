@@ -20,8 +20,7 @@
  *
  * Without MODEL_HOSTS (and without the older FLEET_REMOTE_MODEL) the pool is just this PC: behaviour is unchanged.
  */
-import http from 'node:http';
-import { Readable } from 'node:stream';
+import { httpFetch } from './http-fetch.js';
 import { classifyUrl } from '../fraymus-os/registry.js';
 import { OLLAMA_URL } from '../config.js';
 import { withOllama, ollamaPaused, getSchedulerStatus } from './ollama-scheduler.js';
@@ -72,14 +71,14 @@ export function parseHosts(spec, { fallbackRemote = '' } = {}) {
 const parsed = parseHosts(process.env.MODEL_HOSTS, { fallbackRemote: process.env.FLEET_REMOTE_MODEL });
 const HOSTS = parsed.hosts;
 const state = new Map(HOSTS.map(h => [h.name, { ok: h.local, checkedAt: 0, why: h.local ? null : 'not checked yet', models: new Set(), restingUntil: 0, inFlight: 0, calls: 0, failures: 0, totalMs: 0, lastOkAt: null }]));
-const stats = { calls: 0, fallbacks: 0, reasons: {}, lastFallback: null, noHost: 0 };
+const stats = { calls: 0, fallbacks: 0, reasons: {}, lastFallback: null, noHost: 0, coldLoads: 0, loadingNotDown: 0, swaps: [] };
 
 /** Forget the measured speed of every machine (choice falls back to the priors). For tests: one test's timings must not
  *  decide which machine the next test sees — two pool tests flaked about one run in three on exactly that (2026-11-12). */
 export function resetPoolMeasurements() {
   for (const s of state.values()) Object.assign(s, { calls: 0, failures: 0, totalMs: 0, inFlight: 0, restingUntil: 0, lastFailAt: 0 });
   ctxCache.clear();
-  speeds.clear(); replyTokens.clear();
+  speeds.clear(); replyTokens.clear(); warm.clear();
 }
 
 async function check(h) {
@@ -185,6 +184,110 @@ export const tooSlow = (estSeconds, timeoutMs) => estSeconds != null && estSecon
 export const deferrable = priority => !['interactive', 'agent_run'].includes(String(priority));
 export function poolSpeeds() { return [...speeds.entries()].map(([k, v]) => ({ machine: k.split('|')[0], model: k.split('|')[1], readTokensPerSecond: v.pps && +v.pps.toFixed(1), writeTokensPerSecond: v.gps && +v.gps.toFixed(1), replies: v.n })); }
 
+// ── the first call to a model that is not loaded yet ─────────────────────────────────────────────────
+//
+// gauntlet r5 app bench (2026-12-07): qwen3:32b and qwen3:30b-a3b never answered. The first call to a model that is not
+// resident has to wait for Ollama to read 18–20 GB of weights (and, on a shared card, for room), which ran past the
+// coding agent's fixed 240 s; the pool then rested "home" for a minute, so the next specs failed in 0 s. Now:
+//   - a call to a model this machine has not answered with recently (within its keep-alive window) is a COLD call: it
+//     gets MODEL_POOL_LOAD_ALLOWANCE_MS (default 15 min) on top of its normal limit; later calls use the normal limit;
+//   - while a cold call runs past its normal limit the machine is watched (GET /api/tags every MODEL_POOL_LOAD_PROBE_MS,
+//     default 30 s): a machine that stops answering twice in a row is dead and the call is cut short;
+//   - a call that times out on a machine that still answers /api/tags while its model is not in /api/ps is "loading",
+//     not dead: the machine is not rested or marked down, and the next call to it gets the load allowance again.
+// Model swap (operator opt-in, CHANDRA_ALLOW_MODEL_SWAP=1, default off): a caller such as the app builder may ask the
+// pool (requestModelSwap) to unload the OTHER models on a remote machine before a cold call loads its model there. Every
+// swap is recorded in modelPoolStatus().swaps and logged. Without the setting a request is refused and nothing is unloaded.
+const DEFAULT_LOAD_ALLOWANCE_MS = 15 * 60_000;
+/** Extra time a cold call gets for loading its model (env MODEL_POOL_LOAD_ALLOWANCE_MS, 0–60 min). */
+export function loadAllowanceMs(env = process.env) {
+  const raw = env.MODEL_POOL_LOAD_ALLOWANCE_MS, v = Number(raw);
+  return raw !== undefined && raw !== '' && Number.isFinite(v) && v >= 0 ? Math.min(v, 3_600_000) : DEFAULT_LOAD_ALLOWANCE_MS;
+}
+const loadProbeMs = (env = process.env) => { const v = Number(env.MODEL_POOL_LOAD_PROBE_MS); return Number.isFinite(v) && v >= 50 ? v : 30_000; };
+const warm = new Map();   // `${host}|${model}` → when that machine last answered with that model
+const UNIT_MS = { s: 1000, m: 60_000, h: 3_600_000 };
+const keepMs = h => { const m = /^(\d+)([smh])$/.exec(h.keep || ''); return m ? Number(m[1]) * UNIT_MS[m[2]] : 5 * 60_000; };
+/** Has this machine answered with this model within its keep-alive window (so the model is still loaded there)? */
+export function isWarm(h, model) { const at = warm.get(`${h.name}|${model}`); return at != null && now() - at < keepMs(h); }
+/** 'dead' (no answer on /api/tags), 'loaded' (the model is in /api/ps) or 'loading' (answers, model not resident yet). Pure. */
+export function classifyLoad({ alive, loaded, model }) {
+  if (!alive) return 'dead';
+  return Array.isArray(loaded) && loaded.some(m => m.name === model) ? 'loaded' : 'loading';
+}
+async function hostAlive(h) {
+  try { const r = await fetch(`${h.url}/api/tags`, { signal: AbortSignal.timeout(4000) }); await r.body?.cancel().catch(() => {}); return r.ok; }
+  catch { return false; }
+}
+/** The models Ollama has resident on a machine ([{name, sizeVram}]), or null when /api/ps does not answer. */
+async function loadedOn(h) {
+  try {
+    const r = await fetch(`${h.url}/api/ps`, { signal: AbortSignal.timeout(4000) });
+    if (!r.ok) { await r.body?.cancel().catch(() => {}); return null; }
+    const j = await r.json();
+    return (Array.isArray(j?.models) ? j.models : []).map(m => ({ name: m.name || m.model, sizeVram: Number(m.size_vram) || 0 }));
+  } catch { return null; }
+}
+/** What a machine is doing with a model right now: { state: 'dead'|'loaded'|'loading', alive, loaded }. */
+export async function hostLoadState(h, model) {
+  const alive = await hostAlive(h);
+  const loaded = alive ? await loadedOn(h) : null;
+  return { state: classifyLoad({ alive, loaded, model }), alive, loaded };
+}
+const isTimeout = e => ['TimeoutError', 'AbortError'].includes(e?.name) || /timed? ?out|aborted/i.test(String(e?.message ?? ''));
+/** Watch a cold call once it passes its normal limit; abort it when the machine stops answering twice in a row. */
+function watchLoad(h, s, model, normalMs) {
+  const controller = new AbortController(), probe = loadProbeMs();
+  let timer = null, endTimer = null, misses = 0, stopped = false, loadedAt = null;
+  const watch = { signal: controller.signal, dead: false, stop() { stopped = true; clearTimeout(timer); clearTimeout(endTimer); if (s.loading?.model === model) s.loading = null; } };
+  const tick = async () => {
+    if (stopped) return;
+    const alive = await hostAlive(h);
+    const loaded = alive && loadedAt == null ? await loadedOn(h) : null;
+    if (stopped) return;
+    misses = alive ? 0 : misses + 1;
+    // once the model is resident the load is over: from then on the call gets its normal limit, not the whole allowance
+    if (loadedAt == null && loaded?.some(m => m.name === model)) {
+      loadedAt = now();
+      endTimer = setTimeout(() => controller.abort(Object.assign(new Error(`${model} loaded on ${h.name} but gave no reply within the normal limit after loading`), { name: 'TimeoutError' })), normalMs);
+    }
+    s.loading = { model, since: s.loading?.since ?? now(), state: !alive ? 'not answering' : loadedAt ? 'loaded, answering' : 'loading' };
+    if (misses >= 2) { watch.dead = true; controller.abort(Object.assign(new Error(`${h.name} stopped answering while loading ${model}`), { name: 'HostDeadError' })); return; }
+    timer = setTimeout(tick, probe);
+  };
+  timer = setTimeout(tick, Math.max(0, normalMs));
+  return watch;
+}
+export const swapAllowed = (env = process.env) => env.CHANDRA_ALLOW_MODEL_SWAP === '1';
+const swapRequests = new Map();   // model → { by, until }
+/** Ask the pool to make room for `model` (unload other models on the machine before its cold load). Operator opt-in only. */
+export function requestModelSwap(model, { by = 'app-builder', ttlMs = 2 * 3_600_000 } = {}) {
+  if (!swapAllowed()) return { allowed: false, reason: 'CHANDRA_ALLOW_MODEL_SWAP is not 1: other models are never unloaded' };
+  if (!model || typeof model !== 'string') return { allowed: false, reason: 'a model name is required' };
+  swapRequests.set(model, { by: String(by).slice(0, 80), until: now() + Math.max(1000, ttlMs) });
+  return { allowed: true, model };
+}
+export function releaseModelSwap(model) { return swapRequests.delete(model); }
+async function maybeSwap(h, model, label) {
+  const ask = swapRequests.get(model);
+  if (h.local || !swapAllowed() || !ask || ask.until < now()) return null;
+  const loaded = await loadedOn(h);
+  const others = (loaded || []).map(m => m.name).filter(name => name && name !== model);
+  if (!others.length) return null;
+  const unloaded = [];
+  for (const other of others) {
+    try {
+      const r = await fetch(`${h.url}/api/generate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: other, keep_alive: 0 }), signal: AbortSignal.timeout(30_000) });
+      await r.body?.cancel().catch(() => {});
+      if (r.ok) unloaded.push(other);
+    } catch { /* reported as asked but not unloaded */ }
+  }
+  const record = { at: now(), host: h.name, for: model, unloaded, asked: others, by: ask.by, label };
+  stats.swaps.push(record); if (stats.swaps.length > 20) stats.swaps.shift();
+  console.warn(`[model-pool] model swap on ${h.name} for ${model} (asked by ${ask.by}, CHANDRA_ALLOW_MODEL_SWAP=1): unloaded ${unloaded.join(', ') || 'nothing'}`);
+  return record;
+}
+
 const note = (reason) => { stats.fallbacks++; const k = String(reason).replace(/\(.*$/, '').replace(/[0-9a-f]{20,}/g, '…').trim().slice(0, 70); stats.reasons[k] = (stats.reasons[k] || 0) + 1; stats.lastFallback = { at: now(), reason: String(reason).slice(0, 200) }; };
 
 /**
@@ -221,25 +324,46 @@ export async function runOnPool({ model = null, priority = 'goal', label = 'mode
   const order = deferrable(priority) ? fits : [...fits, ...lastResort];
   for (const c of order) {
     const { h, s } = c;
-    const t = Math.round(timeoutMs * h.slow), t0 = now();
+    const normal = Math.round(timeoutMs * h.slow), cold = !isWarm(h, c.model), allowance = cold ? loadAllowanceMs() : 0;
+    const t = normal + allowance, t0 = now();
+    if (cold) stats.coldLoads++;
+    let watch = null;
     // the ledger is charged the machine's time on the call itself, not time spent queueing for a slot; a CPU-only
     // machine (slow > 1) is charged CPU, not card, time
     const charged = fn => timedCard({ machine: h.name, card: h.slow > 1 ? 'cpu' : 'gpu', kind: 'model', label, detail: { model: c.model } }, fn);
     try {
       let result;
-      if (h.local) result = await withOllama(priority, () => charged(() => attempt({ url: h.url, model: c.model, think: undefined, timeoutMs: t, local: true, name: h.name, ctx: h.ctx || null })), { label });
+      if (h.local) result = await withOllama(priority, () => charged(() => attempt({ url: h.url, model: c.model, think: undefined, timeoutMs: t, coldLoad: cold, local: true, name: h.name, ctx: h.ctx || null })), { label });
       else {
         if (s.inFlight >= h.slots) await waitForSlot(h, s);
         s.inFlight++;
-        try { result = await charged(() => attempt({ url: h.url, model: c.model, think: h.think ? undefined : false, timeoutMs: t, local: false, name: h.name, keepAlive: h.keep, ctx: h.ctx })); }
-        finally { s.inFlight--; wake(h.name); }
+        try {
+          if (cold) { await maybeSwap(h, c.model, label); if (allowance > 0) watch = watchLoad(h, s, c.model, normal); }
+          result = await charged(() => attempt({ url: h.url, model: c.model, think: h.think ? undefined : false, timeoutMs: t, coldLoad: cold, ...(watch ? { signal: watch.signal } : {}), local: false, name: h.name, keepAlive: h.keep, ctx: h.ctx }));
+        }
+        finally { watch?.stop(); s.inFlight--; wake(h.name); }
       }
-      s.calls++; s.totalMs += now() - t0; s.lastOkAt = now();
+      warm.set(`${h.name}|${c.model}`, now());
+      // a cold call that ran past its normal limit spent that time loading; counting it would make this machine look slow
+      if (!cold || now() - t0 <= normal) { s.calls++; s.totalMs += now() - t0; }
+      s.lastOkAt = now();
       if (h.local && s.lastFailAt) { s.lastFailAt = 0; ctxCache.clear(); }
       if (tried.length) note(`${tried.map(x => `${x.name}: ${x.why}`).join('; ')} → answered by ${h.name}`);
       return result;
     } catch (e) {
       if (e?.started || e?.code === 'scheduler_dropped') throw e;          // half a reply, or this PC's queue chose to drop it: not ours to redirect
+      warm.delete(`${h.name}|${c.model}`);
+      // a timeout on a machine that still answers, with the model not resident there, is a model loading, not a dead
+      // machine: it is not rested or marked down, and the next call to it gets the load allowance again
+      if (!h.local && !watch?.dead && isTimeout(e)) {
+        const load = await hostLoadState(h, c.model);
+        if (load.state === 'loading') {
+          stats.loadingNotDown++;
+          s.why = `${c.model} was still loading after ${Math.round((now() - t0) / 1000)} s (the machine answers; not marked down)`;
+          tried.push({ name: h.name, why: s.why });
+          continue;
+        }
+      }
       s.failures++; if (!h.local) { s.restingUntil = now() + REST_MS; s.ok = false; s.why = String(e.message).slice(0, 140); s.checkedAt = now(); }
       else s.lastFailAt = now();
       ctxCache.clear();
@@ -301,27 +425,17 @@ export async function checkAllHosts() {
 // with "fetch failed" at ~330 s while the pool still allowed it 480 s (measured 2026-11-12, llama3.2:3b on srv1). Remote
 // calls go through node:http, which has no header deadline; the caller's AbortSignal is the only limit. Returns a
 // standard Response so the stream readers do not change.
+const limitSignal = (ms, extra) => (extra ? AbortSignal.any([AbortSignal.timeout(ms), extra]) : AbortSignal.timeout(ms));
 function poolFetch(url, { method = 'GET', headers = {}, body, signal, viaHttp = true } = {}) {
   if (!viaHttp) return fetch(url, { method, headers, body, signal });   // this PC: answers fast, keeps fetch
-  return new Promise((resolve, reject) => {
-    const payload = body == null ? null : Buffer.from(body);
-    const req = http.request(url, { method, headers: { ...headers, ...(payload ? { 'Content-Length': payload.length } : {}) } }, res => {
-      const out = new Headers();
-      for (const [k, v] of Object.entries(res.headers)) if (v != null) out.set(k, Array.isArray(v) ? v.join(', ') : String(v));
-      resolve(new Response(Readable.toWeb(res), { status: res.statusCode || 0, headers: out }));
-    });
-    const onAbort = () => req.destroy(signal.reason instanceof Error ? signal.reason : Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }));
-    if (signal) { if (signal.aborted) return onAbort(); signal.addEventListener('abort', onAbort, { once: true }); req.on('close', () => signal.removeEventListener('abort', onAbort)); }
-    req.on('error', reject);
-    req.end(payload);
-  });
+  return httpFetch(url, { method, headers, body, signal });
 }
 
 /** A whole reply at once (what chatOllama does). Returns the reply text. */
 export async function poolChat(messages, { model = null, priority = 'goal', label = 'chat', timeoutMs = 180_000, temperature = 0.7, maxTokens = 2048, format = null } = {}) {
   const promptChars = (messages || []).reduce((n, m) => n + String(m?.content || '').length, 0);
-  return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, local, name, ctx }) => {
-    const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(t),
+  return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, local, name, ctx, signal: watched }) => {
+    const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: limitSignal(t, watched),
       body: JSON.stringify({ model: m, messages, stream: false, options: { temperature, num_predict: maxTokens, ...(ctx ? { num_ctx: ctx } : {}) }, ...(format ? { format } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
     if (!res.ok) throw new Error(`Ollama ${res.status}: ${(await res.text()).slice(0, 200)}`);
     const data = await res.json();
@@ -338,8 +452,8 @@ export async function poolStream(body, { model = null, priority = 'agent_run', l
   // An agent prompt is mostly tool schemas; without this the estimate saw an empty prompt and sent 10,000 tokens to a CPU machine.
   const promptChars = (body?.messages || []).reduce((n, m) => n + String(m?.content || '').length, 0) + (body?.tools ? JSON.stringify(body.tools).length : 0);
   const maxTokens = Number(body?.options?.num_predict) > 0 ? Number(body.options.num_predict) : 2048;
-  return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, name, local, ctx }) => {
-    const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(t),
+  return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, name, local, ctx, signal: watched }) => {
+    const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: limitSignal(t, watched),
       body: JSON.stringify({ ...body, model: m, ...(ctx ? { options: { ...(body.options || {}), num_ctx: body.options?.num_ctx || ctx } } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
     if (!res.ok) throw new Error(`Ollama ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
     try { return await onResponse(res, name, m); } catch (e) { throw Object.assign(e, { started: true }); }

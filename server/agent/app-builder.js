@@ -19,6 +19,7 @@ import { allowedRelative } from './workspace.js';
 import { normalizePlanEntries, PLAN_OPS } from './plan-approval.js';
 import { AgentError, fail } from './schema.js';
 import { beginSandboxedRun, sandboxChildEnv } from '../local-operator.js';
+import { writeStarterProject, starterNote, fixProjectEsm, importProblems, retryGoal, createFilesGoal, filesMentioned } from './app-starter.js';
 
 const TERMINAL_RUN = new Set(['completed', 'failed', 'cancelled']);
 // completed_with_failures: npm test passed, but a milestone failed its check even after its retry (so part of the plan is missing)
@@ -163,7 +164,7 @@ export function moduleSystemProblems(file, source, type) {
  * the wrong module system for the project. A file changed outside this milestone's list is allowed when it is inside the
  * build's approved paths (approvedPaths) and reported as a warning; outside them it is a problem.
  */
-export async function verifyMilestone({ cwd, project, milestone, before, after, events = [], checkSyntax = defaultCheckSyntax, requireDeclared = true, approvedPaths = null }) {
+export async function verifyMilestone({ cwd, project, milestone, before, after, events = [], checkSyntax = defaultCheckSyntax, requireDeclared = true, approvedPaths = null, pendingPaths = [] }) {
   const coveredBy = paths => file => paths.some(p => (p.endsWith('/') ? fold(file).startsWith(fold(p)) : fold(file) === fold(p)));
   const covers = coveredBy(milestone.paths);
   const afterKeys = new Set([...after.keys()].map(fold));
@@ -199,6 +200,11 @@ export async function verifyMilestone({ cwd, project, milestone, before, after, 
     }
     else if (/(?:^|\/)package\.json$/i.test(file)) { try { JSON.parse(await fs.readFile(absolute, 'utf8')); } catch (error) { problems.push(`${file} is not valid JSON: ${error.message.slice(0, 160)}`); } }
   }
+  // r6: an import of a name the other module does not export fails the whole file at load (r5 bench: 2 of 3 builds).
+  // Every ES module of the project is checked once something changed (an unchanged importer breaks when its target
+  // changes); targets a later milestone will write are not judged yet.
+  const esmFiles = [...after.keys()].filter(file => /\.mjs$/i.test(file) || (type === 'module' && /\.js$/i.test(file)));
+  if (changed.length && esmFiles.length) problems.push(...await importProblems(cwd, esmFiles, { pendingPaths }));
   const unchanged = declaredFiles.filter(file => before.has(file) && before.get(file) === after.get(file));
   const changedOutsidePlan = [...changed, ...deleted].filter(file => !covers(file));
   const warnings = [];
@@ -297,17 +303,20 @@ export function buildModel(request) {
   return request.model ?? (request.provider === 'pool' ? 'pool:default' : process.env.FRAYMUS_DEFAULT_MODEL || 'fraynix-dreamer-ultimate:8b');
 }
 
-export function describeBuild({ project, milestones, runTests, installDependencies, sandbox, fixRounds = 1 }) {
-  const lines = milestones.map(m => `Milestone ${m.index + 1} (${m.kind}): ${m.title}. May create, change, delete or rename without asking again: ${m.paths.map(p => `${project}/${p}`).join(', ')}.`);
+export function describeBuild({ project, milestones, runTests, installDependencies, sandbox, fixRounds = 1, starter = false, modelSwap = null }) {
+  const lines = [];
+  if (starter) lines.push(`Before milestone 1: the builder itself writes a starter project in ${project}/ (package.json with "type":"module", the app module, src/server.js as the run script and test/app.test.js), only files that do not exist yet, and commits it.`);
+  lines.push(...milestones.map(m => `Milestone ${m.index + 1} (${m.kind}): ${m.title}. May create, change, delete or rename without asking again: ${m.paths.map(p => `${project}/${p}`).join(', ')}.`));
   lines.push(`After each milestone: commit everything in ${project}/ to a local git repository there (created if missing). Nothing is pushed.`);
   if (installDependencies) lines.push(`Before tests: run "npm install --ignore-scripts" in ${project}/ (downloads packages from the npm registry; their install scripts are not run).`);
-  lines.push('After each milestone its files are checked (declared files exist and changed, no failed write left behind, JavaScript parses with "node --check", which runs nothing). A milestone that fails the check is retried once with the same paths.');
+  lines.push('After each milestone its files are checked (declared files exist and changed, no failed write left behind, JavaScript parses with "node --check", which runs nothing, and imports match what the other files export). A planned file the model did not create gets one extra "create" step first. Simple require()/module.exports in this ES-module project is rewritten to import/export by the builder and reported. A milestone that fails the check is retried once with the same paths, in a fresh, smaller context.');
+  if (modelSwap?.allowed) lines.push('Model swap is on (operator setting CHANDRA_ALLOW_MODEL_SWAP=1): before the first load of this build\'s model, other models on that machine may be unloaded; each swap is recorded in the model pool status.');
   if (runTests) lines.push(`After the last milestone: run the project's tests ("node --test") in ${project}/ on this computer under Node's permission model (${sandbox}): the model-written tests can read and write only ${project}/, cannot start programs (no PowerShell, no npm), worker threads or native addons, and get no environment beyond PATH and a temp folder inside the project. They CAN use the network (their app listens on a local port). ${fixRounds === 0 ? 'If they fail, the failure is reported; no fix milestone runs.' : `If they fail, ${fixRounds === 1 ? 'one fix milestone runs' : `up to ${fixRounds} fix milestones run`} with the same paths and tests run once more after each.`}`);
   lines.push('Any write outside these paths, and any other approval-gated tool, still stops and asks.');
   return lines;
 }
 
-export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm, checkSyntax = defaultCheckSyntax, sandboxReason = 'the Docker code sandbox has no host mounts, so it cannot see the project; the permission model is used instead', pollMs = 400, onEvent } = {}) {
+export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm, checkSyntax = defaultCheckSyntax, sandboxReason = 'the Docker code sandbox has no host mounts, so it cannot see the project; the permission model is used instead', pollMs = 400, onEvent, starter = true, createMissing = true, modelPool = null } = {}) {
   if (!db?.prepare || !agent?.startWithPlan || !agent?.complete || !agent?.workspacePolicy) fail('invalid_app_builder', 'The app builder needs the database and the agent service');
   const policy = agent.workspacePolicy;
   db.exec(`CREATE TABLE IF NOT EXISTS agent_app_builds (
@@ -355,6 +364,13 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
     if (closing) fail('agent_closed', 'The app builder is shutting down');
     const request = normalizeRequest(input), id = randomUUID(), now = Date.now();
     db.prepare("INSERT INTO agent_app_builds(id,status,request_json,created_at,updated_at) VALUES (?,'planning',?,?,?)").run(id, JSON.stringify(request), now, now);
+    // r6: a build that names a larger model may ask the pool to make room for it (unload the other models on that
+    // machine before its first load). The pool refuses unless the operator set CHANDRA_ALLOW_MODEL_SWAP=1.
+    let modelSwap = null;
+    if (request.model && request.provider === 'pool' && typeof modelPool?.requestModelSwap === 'function') {
+      try { modelSwap = modelPool.requestModelSwap(request.model, { by: `app-build:${id}` }); } catch (error) { modelSwap = { allowed: false, reason: String(error.message).slice(0, 200) }; }
+    }
+    const releaseSwap = () => { if (modelSwap?.allowed) { try { modelPool.releaseModelSwap?.(request.model); } catch { /* advisory */ } } };
     try {
       const messages = [{ role: 'system', content: planSystem(request) }, { role: 'user', content: `Project folder: ${request.project}/\n\nSpec (from the user):\n${request.spec}` }];
       let answer = await agent.complete({ provider: request.provider, model: request.model, messages, maxOutputTokens: 2048, ...(signal ? { signal } : {}) });
@@ -367,10 +383,11 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
         answer = await agent.complete({ provider: request.provider, model: request.model, messages: retry, maxOutputTokens: 2048, ...(signal ? { signal } : {}) });
         parsedPlan = parseMilestonePlan(answer.text, { project: request.project, maxMilestones: request.maxMilestones });
       }
-      const plan = { ...parsedPlan, plannedBy: { provider: answer.provider, model: answer.model, ...(answer.pool ? { host: answer.pool.host, poolModel: answer.pool.model } : {}) } };
-      const lines = describeBuild({ ...request, milestones: plan.milestones, sandbox: sandboxReason });
+      const plan = { ...parsedPlan, plannedBy: { provider: answer.provider, model: answer.model, ...(answer.pool ? { host: answer.pool.host, poolModel: answer.pool.model } : {}) }, ...(modelSwap ? { modelSwap } : {}) };
+      const lines = describeBuild({ ...request, milestones: plan.milestones, sandbox: sandboxReason, starter, modelSwap });
       return update(id, { status: 'awaiting_approval', plan, approval: { summary: `Build "${plan.name}" in ${request.project}/ in ${plan.milestones.length} milestones`, lines, approveWith: `POST /api/agent/apps/${id}/approve {"approved":true}` } });
     } catch (error) {
+      releaseSwap();
       update(id, { status: 'failed', error: `${error.code ?? 'plan_failed'}: ${String(error.message).slice(0, 500)}` });
       throw error;
     }
@@ -380,7 +397,7 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
     if (!decision || typeof decision.approved !== 'boolean' || Object.keys(decision).some(k => k !== 'approved')) fail('invalid_approval', 'approved (boolean) is required');
     if (row.status !== 'awaiting_approval') fail('approval_mismatch', `Build is ${row.status}, not awaiting approval`);
     db.prepare('UPDATE agent_app_builds SET decided_by=? WHERE id=?').run(String(decidedBy).slice(0, 200), id);
-    if (!decision.approved) return update(id, { status: 'rejected' });
+    if (!decision.approved) { const req = JSON.parse(row.request_json); if (req.model) { try { modelPool?.releaseModelSwap?.(req.model); } catch { /* advisory */ } } return update(id, { status: 'rejected' }); }
     const next = update(id, { status: 'running', result: { milestones: [], startedAt: Date.now() } });
     const work = execute(id).catch(error => { if (!BUILD_DONE.has(read(id)?.status)) update(id, { status: 'failed', error: `${error.code ?? 'build_failed'}: ${String(error.message).slice(0, 500)}` }); })
       .finally(() => running.delete(id));
@@ -416,7 +433,7 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
     const files = (await git(['show', '--name-only', '--format=', 'HEAD'], cwd)).stdout.split(/\r?\n/).filter(Boolean);
     return { committed: true, sha, files };
   }
-  function milestoneGoal(request, plan, milestone, extra = '', pkgType = null) {
+  function milestoneGoal(request, plan, milestone, extra = '', pkgType = null, starterLine = '') {
     const p = request.project;
     return `You are building one milestone of an app in the workspace folder "${p}/". Every path you use starts with "${p}/".
 
@@ -430,23 +447,31 @@ THIS MILESTONE (${milestone.index + 1} of ${plan.milestones.length}, ${milestone
 ${milestone.goal}
 ${extra}
 ${moduleNote(pkgType)}
+${starterLine}
 Files for this milestone (approved, no per-file approval needed): ${milestone.paths.map(x => `${p}/${x}`).join(', ')}. Use these exact file names.
 How to work: use workspace.list and workspace.read to see what earlier milestones wrote. Write a whole file (new or existing) with workspace.write {path, content}: inside the approved paths it creates the file or replaces it. Change part of an existing file with workspace.replace {path, find, replace}, where find is exact text copied from workspace.read. If a write is refused, its result shows the file's current content: use it; never guess a hash. Write every file the milestone lists. Write complete, working code with no placeholders; keep each file under about 150 lines. ${request.installDependencies ? 'Packages may be listed in package.json.' : 'Use only Node built-in modules; no package can be installed.'} package.json must have "type":"module" and a "test" script "node --test". Do not run code; tests are run by the builder after the last milestone. When this milestone is done, reply with a short summary of the files you wrote.${usesNodeTest(request, plan) && writesTests(milestone) ? `\n\n${NODE_TEST_REMINDER}` : ''}`;
   }
-  async function runMilestone(id, request, plan, milestone, extra, attempt = 1, pkgType = null) {
+  // goal: a ready goal text (retries, fix rounds and "create X" steps build a small one); step: a requestId suffix; fresh:
+  // a conversation of its own, so no earlier milestone's turns are carried in (r5: retries overflowed the context).
+  async function runMilestone(id, request, plan, milestone, extra, attempt = 1, pkgType = null, { goal = null, step = '', fresh = false, starterLine = '' } = {}) {
     // The whole build was approved at once, so a milestone's run is covered for every approved path of the build (r4 app
     // audit: a milestone writing another milestone's file stopped and asked). The check still reports such files.
     const own = withParentFolders(request.project, milestone.entries);
     let entries = own;
     try { const all = withParentFolders(request.project, normalizePlanEntries(plan.milestones.flatMap(m => m.entries))); if (all.length <= 64) entries = all; } catch { entries = own; }
-    const run = await agent.startWithPlan({ requestId: `app:${id}:m${milestone.index + 1}${milestone.kind === 'fix' ? `:fix${milestone.round}` : ''}${attempt > 1 ? `:retry${attempt - 1}` : ''}`, conversationId: `app:${id}${attempt > 1 ? `:retry${attempt - 1}` : ''}`,
-      goal: milestoneGoal(request, plan, milestone, extra, pkgType), model: buildModel(request),
+    const requestId = `app:${id}:m${milestone.index + 1}${milestone.kind === 'fix' ? `:fix${milestone.round}` : ''}${attempt > 1 ? `:retry${attempt - 1}` : ''}${step ? `:${step}` : ''}`;
+    const run = await agent.startWithPlan({ requestId, conversationId: fresh ? requestId : `app:${id}${attempt > 1 ? `:retry${attempt - 1}` : ''}`,
+      goal: goal ?? milestoneGoal(request, plan, milestone, extra, pkgType, starterLine), model: buildModel(request),
       ...(request.provider ? { provider: request.provider } : {}), budgetProfile: 'app' },
     { summary: `App build ${id}, milestone ${milestone.index + 1}: ${milestone.title}`, entries, approvedBy: `app-build:${id}` });
     return waitForRun(id, run.id);
   }
   async function execute(id) {
     const request = JSON.parse(read(id).request_json), plan = JSON.parse(read(id).plan_json);
+    try { return await executeBuild(id, request, plan); }
+    finally { if (request.model) { try { modelPool?.releaseModelSwap?.(request.model); } catch { /* advisory */ } } }
+  }
+  async function executeBuild(id, request, plan) {
     await policy.mkdir(request.project);
     const cwd = (await policy.resolve(request.project, { directory: true })).path;
     const result = { milestones: [], startedAt: Date.now() };
@@ -456,8 +481,35 @@ How to work: use workspace.list and workspace.read to see what earlier milestone
     if (!repo) { await git(['init', '-q'], cwd); result.git = { initialized: true }; }
     const cancelled = () => running.get(id)?.cancelled || closing;
     const approvedPaths = [...new Set(plan.milestones.flatMap(m => m.paths))];
-    // One attempt of one milestone: run it, check what it actually did, commit whatever it wrote.
-    async function attemptMilestone(milestone, extra, attempt, { requireDeclared = true, commitMessage } = {}) {
+    const usage = result.usage = { inputTokens: 0, outputTokens: 0, runs: 0 };
+    function addUsage(u) { usage.runs++; usage.inputTokens += Number(u?.inputTokens) || 0; usage.outputTokens += Number(u?.outputTokens) || 0; }
+    // r6: the builder writes a starter project before the model's first milestone (only files that do not exist yet), so a
+    // small model edits a working "type":"module" project instead of creating one (r5: require() in ESM on 2 of 3 builds)
+    let starterLine = '';
+    if (starter) {
+      try {
+        const written = await writeStarterProject(cwd, request, { name: plan.name });
+        result.starter = written;
+        starterLine = starterNote(written);
+        if (written.written.length) result.starter.commit = await commit(cwd, `Starter project (written by the app builder): ${written.written.join(', ')}`).catch(error => ({ committed: false, error: String(error.stderr || error.message).slice(0, 300) }));
+        save({});
+      } catch (error) { result.starter = { error: String(error.message).slice(0, 300) }; }
+    }
+    const moduleLineFor = async () => moduleNote(await packageType(cwd));
+    const readFiles = async files => {
+      const out = [];
+      for (const rel of files) { try { out.push({ path: rel, content: await fs.readFile(path.join(cwd, ...rel.split('/')), 'utf8') }); } catch { /* gone */ } }
+      return out;
+    };
+    // the files a retry or fix round is about: those named in the problems / test output, else the milestone's own files
+    async function failingFiles(milestone, texts) {
+      const known = [...(await snapshotProject(cwd)).keys()].filter(f => !f.startsWith(`${TEST_TMP}/`));
+      let files = filesMentioned(texts, request.project, known);
+      if (!files.length) files = known.filter(f => milestone.paths.some(p => (p.endsWith('/') ? f.toLowerCase().startsWith(p.toLowerCase()) : f.toLowerCase() === p.toLowerCase())) && /\.(?:m?js|json)$/i.test(f));
+      return readFiles(files.slice(0, 6));
+    }
+    // One attempt of one milestone: run it, fix up the module system, create planned files it skipped, check, commit.
+    async function attemptMilestone(milestone, extra, attempt, { requireDeclared = true, commitMessage, goal = null, fresh = false } = {}) {
       // the folders a declared file sits in are part of the approved plan: make them now, so a forgotten createParents
       // cannot fail the milestone (gauntlet r3 bench: three ENOENT writes in the first milestone)
       for (const entry of milestone.entries) {
@@ -467,32 +519,61 @@ How to work: use workspace.list and workspace.read to see what earlier milestone
       const before = await snapshotProject(cwd);
       result.current = { index: milestone.index, kind: milestone.kind, title: milestone.title, attempt, startedAt: Date.now() };
       save({});
-      const run = await runMilestone(id, request, plan, milestone, extra, attempt, await packageType(cwd));
+      const run = await runMilestone(id, request, plan, milestone, extra, attempt, await packageType(cwd), { goal, fresh, starterLine });
+      const extraRuns = [];
+      // r6 (d): a planned file the run never created gets an explicit "create X" step before the milestone is judged
+      const declared = milestone.paths.filter(p => !p.endsWith('/'));
+      const missingNow = async () => { const keys = new Set([...(await snapshotProject(cwd)).keys()].map(fold)); return declared.filter(f => !keys.has(fold(f))); };
+      let createStep = null;
+      if (createMissing && requireDeclared && run.status === 'completed' && !cancelled()) {
+        const missing = await missingNow();
+        if (missing.length) {
+          const existing = [...(await snapshotProject(cwd)).keys()].filter(f => !f.startsWith(`${TEST_TMP}/`));
+          const step = await runMilestone(id, request, plan, milestone, '', attempt, null, { goal: createFilesGoal({ request, plan, milestone, missing, existing, moduleLine: await moduleLineFor() }), step: 'create', fresh: true });
+          extraRuns.push(step);
+          createStep = { files: missing, runId: step.id, runStatus: step.status };
+          const still = await missingNow();
+          createStep.created = missing.filter(f => !still.includes(f));
+        }
+      }
       delete result.current;
+      // r6 (b): simple CommonJS in an ES-module project is rewritten by the builder, and reported
+      const type = await packageType(cwd);
+      const touched = [...(await snapshotProject(cwd)).entries()].filter(([file, hash]) => before.get(file) !== hash).map(([file]) => file);
+      let esmFixups = [];
+      try { esmFixups = await fixProjectEsm(cwd, touched, { isEsm: file => /\.mjs$/i.test(file) || (type === 'module' && /\.js$/i.test(file)) }); }
+      catch (error) { esmFixups = [{ file: '(fix-up failed)', changes: [String(error.message).slice(0, 200)] }]; }
       const after = await snapshotProject(cwd);
       let events = [];
-      try { events = agent.events?.(run.id) ?? []; } catch { events = []; }
-      const verification = await verifyMilestone({ cwd, project: request.project, milestone, before, after, events, checkSyntax, requireDeclared, approvedPaths });
+      for (const r of [run, ...extraRuns]) { try { events = events.concat(agent.events?.(r.id) ?? []); } catch { /* advisory */ } }
+      const later = plan.milestones.filter(m => m.index > milestone.index).flatMap(m => m.paths);
+      const verification = await verifyMilestone({ cwd, project: request.project, milestone, before, after, events, checkSyntax, requireDeclared, approvedPaths, pendingPaths: milestone.kind === 'fix' ? [] : later });
       if (run.status !== 'completed') verification.problems.unshift(`the agent run ${run.status}${run.error?.code ? ` (${run.error.code}: ${String(run.error.message ?? '').slice(0, 200)})` : ''}`);
       const ok = run.status === 'completed' && verification.ok;
       const record = { index: milestone.index, title: milestone.title, kind: milestone.kind, attempt, runId: run.id, status: ok ? 'completed' : run.status === 'cancelled' ? 'cancelled' : 'failed', runStatus: run.status,
         ...(run.error ? { error: run.error } : {}), verification: { ok, problems: verification.problems.slice(0, 12), warnings: verification.warnings ?? [], changed: verification.changed.slice(0, 40), unchanged: verification.unchanged, changedOutsidePlan: verification.changedOutsidePlan.slice(0, 20) },
+        ...(esmFixups.length ? { esmFixups } : {}), ...(createStep ? { createStep } : {}), ...(goal ? { compactContext: { goalChars: goal.length, fresh } } : {}),
         usage: run.usage, provider: run.provider, model: run.model };
       try { record.commit = await commit(cwd, commitMessage ?? `Milestone ${milestone.index + 1}: ${milestone.title}${attempt > 1 ? ` (retry ${attempt - 1})` : ''}${ok ? '' : ' (check failed)'}`); }
       catch (error) { record.commit = { committed: false, error: String(error.stderr || error.message).slice(0, 500) }; }
       result.milestones.push(record);
       addUsage(run.usage);
+      for (const r of extraRuns) addUsage(r.usage);
       save({});
       return record;
     }
-    const usage = result.usage = { inputTokens: 0, outputTokens: 0, runs: 0 };
-    function addUsage(u) { usage.runs++; usage.inputTokens += Number(u?.inputTokens) || 0; usage.outputTokens += Number(u?.outputTokens) || 0; }
-    const retryNote = record => `\nPREVIOUS ATTEMPT OF THIS MILESTONE FAILED THE BUILDER'S CHECK:\n${record.verification.problems.map(p => `- ${p}`).join('\n')}\nFix exactly these problems now. Start with workspace.list on "${request.project}/" and workspace.read every file you will change. Use workspace.write overwrite:true to replace a whole file and workspace.replace for a small change.\n`;
+    // r6 (c): a retry gets a fresh conversation and a small goal: the plan, the problems, and only the failing files
+    async function retry(milestone, record, attempt, { testOutput = '', requireDeclared = true, commitMessage } = {}) {
+      const problems = record.verification.problems;
+      const files = await failingFiles(milestone, [...problems, testOutput]);
+      const goal = retryGoal({ request, plan, milestone, problems, testOutput, files, moduleLine: await moduleLineFor(), starterLine });
+      return attemptMilestone(milestone, '', attempt, { requireDeclared, commitMessage, goal, fresh: true });
+    }
     const failedMilestones = [];
     for (const milestone of plan.milestones) {
       if (cancelled()) return save({ status: 'cancelled' });
       let record = await attemptMilestone(milestone, '', 1);
-      if (record.status === 'failed' && !cancelled()) record = await attemptMilestone(milestone, retryNote(record), 2);
+      if (record.status === 'failed' && !cancelled()) record = await retry(milestone, record, 2);
       if (record.status === 'cancelled' || cancelled()) return save({ status: 'cancelled', error: `Milestone ${milestone.index + 1} was cancelled` });
       if (record.status !== 'completed') failedMilestones.push(milestone.index + 1);
     }
@@ -514,13 +595,17 @@ How to work: use workspace.list and workspace.read to see what earlier milestone
       save({});
       if (tested.ok) return save({ status: failedMilestones.length ? 'completed_with_failures' : 'completed' });
       if (round === fixRounds || cancelled()) break;
-      // The fix round: the failing output goes back to the model (with the node:test reminder when that is the runner).
+      // The fix round: a fresh, small context with the failing output and the files it names (with the node:test reminder
+      // when that is the runner).
       const fix = { index: plan.milestones.length + round, kind: 'fix', round: round + 1, title: 'Make npm test pass', goal: 'npm test failed. Read the failing tests and the code they test, find the cause, and fix the code (or a wrong test). Keep the spec\'s behaviour.',
         paths: [...new Set(plan.milestones.flatMap(m => m.paths))], entries: allEntries };
-      const testOutput = `\nnpm test output (last part):\n${tail(result.tests.output, 4000)}\n`;
-      let record = await attemptMilestone(fix, testOutput, 1, { requireDeclared: false, commitMessage: `Fix failing tests (round ${round + 1})` });
+      const output = tail(result.tests.output, 4000);
+      const files = await failingFiles(fix, [output]);
+      const reminder = usesNodeTest(request, plan) ? `\n${NODE_TEST_REMINDER}` : '';
+      const goal = `${retryGoal({ request, plan, milestone: fix, testOutput: output, files, moduleLine: await moduleLineFor(), starterLine })}${reminder}`;
+      let record = await attemptMilestone(fix, '', 1, { requireDeclared: false, commitMessage: `Fix failing tests (round ${round + 1})`, goal, fresh: true });
       // a fix that leaves a file unparseable or a failed write behind gets the same one retry as any milestone
-      if (record.status === 'failed' && !cancelled()) record = await attemptMilestone(fix, `${testOutput}${retryNote(record)}`, 2, { requireDeclared: false, commitMessage: `Fix failing tests (round ${round + 1}, retry)` });
+      if (record.status === 'failed' && !cancelled()) record = await retry(fix, record, 2, { testOutput: output, requireDeclared: false, commitMessage: `Fix failing tests (round ${round + 1}, retry)` });
       if (record.status === 'cancelled' || cancelled()) return save({ status: 'cancelled' });
     }
     return save({ status: failedMilestones.length ? 'failed' : 'completed_tests_failing' });
