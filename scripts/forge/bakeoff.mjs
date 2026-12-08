@@ -26,7 +26,7 @@ const BENCH_DEFAULT_HOSTS = 'home=qwen3:14b@http://100.99.98.101:11434|slots=1|k
 
 const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 const reportDir = opt('--report-dir', `F:/Claude-Work/model-forge/bakeoff/${stamp}`);
-// server modules (model-pool -> db.js) open <CHANDRA_DATA_DIR>/chandra.db on import: always a scratch folder, never the repo's data/ or a caller's env
+// static imports above must stay free of server/db.js; server modules (model-pool -> db.js) open <CHANDRA_DATA_DIR>/chandra.db on import: always a scratch folder, never the repo's data/ or a caller's env
 process.env.CHANDRA_DATA_DIR = path.join(path.resolve(reportDir), 'data');
 const dry = flag('--dry-run');
 const hidden = opt('--hidden'), sealPath = opt('--seal');

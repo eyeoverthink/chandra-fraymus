@@ -14,11 +14,14 @@ const arg = (name, fallback) => { const i = process.argv.indexOf(`--${name}`); r
 const rootArg = arg('root', '');
 if (!rootArg) { console.error('usage: check-suite.mjs --root <suite root> [--work <dir>] [--only a,b]'); process.exit(2); }
 const ROOT = path.resolve(rootArg);
-const ONLY = arg('only', '') ? new Set(arg('only').split(',')) : null;
+const onlyGiven = process.argv.includes('--only');
+const onlyNames = onlyGiven ? String(arg('only', '') ?? '').split(',').map(x => x.trim()).filter(Boolean) : [];
+if (onlyGiven && !onlyNames.length) { console.error('--only needs a non-empty comma list of spec names'); process.exit(2); }
+const ONLY = onlyGiven ? new Set(onlyNames) : null;
 const STAMP = new Date().toISOString().replace(/[:.]/g, '-');
 const WORK = path.resolve(arg('work', `F:/Claude-Work/model-forge/check-suite-work/${STAMP}`));
 
-// server modules may open <CHANDRA_DATA_DIR>/chandra.db on import: always a scratch folder under --work, never a caller's env or the repo's data/
+// static imports above must stay free of server/db.js (they only pull node built-ins); server modules may open <CHANDRA_DATA_DIR>/chandra.db on import: always a scratch folder under --work, never a caller's env or the repo's data/
 process.env.CHANDRA_DATA_DIR = path.join(WORK, '_data');
 
 const shape = suiteShape(ROOT);

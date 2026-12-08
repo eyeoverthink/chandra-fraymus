@@ -67,3 +67,14 @@ test('check-suite: --only with an unknown name exits 2, not a false green', () =
   assert.match(run.stderr, /nope/);
   assert.ok(!fs.existsSync('F:/does-not-exist-live'), 'a caller data dir must not leak in');
 });
+
+test('check-suite: --only "" and a trailing --only exit 2, not the whole suite', () => {
+  const root = path.join(tmp, 'suite4');
+  buildSuite(root);
+  for (const [i, extra] of [['--only', ''], ['--only']].entries()) {
+    const run = spawnSync(process.execPath, [SCRIPT, '--root', root, '--work', path.join(tmp, `work4-${i}`), ...extra], { encoding: 'utf8', timeout: 60_000 });
+    assert.equal(run.status, 2, `${JSON.stringify(extra)}: ${run.stdout}${run.stderr}`);
+    assert.match(run.stderr, /--only needs/);
+    assert.doesNotMatch(run.stdout, /references pass/);
+  }
+});
