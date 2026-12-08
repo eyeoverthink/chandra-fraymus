@@ -446,3 +446,48 @@ test('an agent command runs on the chosen model and the turn names what really a
   assert.match(answer.model, /qwen3:14b on home \(2 calls\)/, 'the turn names the machine and model that answered, not the local default');
   assert.equal(answer.routeClass, 'private');
 });
+
+// Pre-merge review of the round-7 A2 fix (I4): an approval that expired before the person said yes is recorded as not
+// executed and not approved, and the call the agent asks for again appears as a new card (step) to decide.
+test('an expired agent approval is recorded as not executed, and the re-asked call becomes a new step', async t => {
+  let decided = null;
+  const fleet = {
+    startRun: (_user, _agentId, _text, threadId) => {
+      db.prepare("INSERT INTO runs (id, status, error, steps) VALUES ('run-x', 'awaiting_approval', NULL, 1)").run();
+      db.prepare("INSERT INTO approvals (id, run_id, tool, args, status, created_at) VALUES ('ap-old', 'run-x', 'sms.send', '{\"body\":\"hi\"}', 'pending', ?)").run(Date.now() - 8 * 86_400_000);
+      return { runId: 'run-x', threadId: threadId || 'thread-x' };
+    },
+    toolNames: () => [], listAgents: () => [],
+    decideApproval: async (_user, approvalId, approve) => {
+      decided = { approvalId, approve };
+      // what the runtime does: the old row expires, the run is driven again and the agent asks for the call again
+      db.prepare("UPDATE approvals SET status = 'expired' WHERE id = 'ap-old'").run();
+      db.prepare("INSERT INTO approvals (id, run_id, tool, args, status, created_at) VALUES ('ap-new', 'run-x', 'sms.send', '{\"body\":\"hi\"}', 'pending', ?)").run(Date.now());
+      return { ok: false, status: 'expired', executed: false, expired: true, error: 'This approval for sms.send was requested 192 h ago and expired after 24 h; nothing was done.' };
+    },
+    modelCallsForRun: () => [], lastModelCall: () => null,
+  };
+  const { request, db } = await harness(t, { fleet });
+  db.exec(`CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, status TEXT, error TEXT, steps INTEGER);
+    CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, role TEXT, name TEXT, content TEXT, tool_calls TEXT);
+    CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, run_id TEXT, tool TEXT, args TEXT, status TEXT, created_at INTEGER);`);
+  const sent = await request('POST', '/api/fraymus-os/command', { text: 'Text the patient a reminder', mode: 'agent' });
+  const first = await until(async () => {
+    const row = await request('GET', `/api/fraymus-os/sessions/${sent.json.sessionId}`);
+    return row.json.tools?.some(s => s.status === 'awaiting_approval') ? row.json : null;
+  });
+  const step = first.tools.find(s => s.status === 'awaiting_approval');
+  const out = await request('POST', `/api/fraymus-os/approvals/${step.id}`, { decision: 'approve' });
+  assert.equal(decided.approvalId, 'ap-old');
+  assert.equal(out.json.status, 'expired');
+  assert.equal(out.json.executed, false);
+  const after = await until(async () => {
+    const row = await request('GET', `/api/fraymus-os/sessions/${sent.json.sessionId}`);
+    return row.json.tools?.some(s => s.id !== step.id && s.status === 'awaiting_approval') ? row.json : null;
+  }, 8000);
+  assert.ok(after, 'the re-asked call did not become a new step');
+  const old = after.tools.find(s => s.id === step.id);
+  assert.notEqual(old.status, 'ok');
+  const res = typeof old.result === 'string' ? JSON.parse(old.result) : old.result;
+  assert.equal(res.executed, false); assert.equal(res.approvedByHuman, false); assert.equal(res.expired, true);
+});

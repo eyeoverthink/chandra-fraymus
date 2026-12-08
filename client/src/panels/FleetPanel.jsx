@@ -269,7 +269,12 @@ export default function FleetPanel({ wsEvent }) {
                   const asking = confirmApproval?.id === a.id;
                   return (
                     <div key={a.id} style={{ fontSize: 11, color: '#aaa', marginBottom: 8 }}>
-                      <div><b style={{ color: '#f59e0b' }}>{a.tool}</b> is waiting for a yes or no</div>
+                      <div><b style={{ color: '#f59e0b' }}>{a.tool}</b> is waiting for a yes or no
+                        {a.age_hours != null && <span style={{ color: '#888' }}> · requested {a.age_hours} h ago{a.ttl_hours ? ` (expires after ${a.ttl_hours} h)` : ''}</span>}
+                      </div>
+                      {a.reasked_from && (
+                        <div style={{ color: '#fbbf24' }}>Asked again: the first request was made {a.original_age_hours} h ago and its approval expired. Check the details are still right.</div>
+                      )}
                       <pre style={{ margin: '4px 0', maxHeight: 100, overflow: 'auto', background: '#0a0a14', padding: 6, borderRadius: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{String(args || '(no arguments)').slice(0, 1500)}</pre>
                       {!asking ? (
                         <div style={{ display: 'flex', gap: 6 }}>

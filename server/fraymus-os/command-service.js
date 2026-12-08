@@ -168,7 +168,9 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
       pendingApprovals: count(`SELECT COUNT(*) c FROM approvals WHERE status = 'pending'`),
       agentRuns24h: count(`SELECT COUNT(*) c FROM runs WHERE created_at > ?`, Date.now() - 86_400_000),
       // the approvals the counter counts, so "waiting on you" can say what is waiting and be answered from here
-      approvals: (() => { try { return db.prepare(`SELECT a.id, a.tool, substr(a.args, 1, 300) AS args, a.created_at AS createdAt, r.model AS runModel, a.run_id AS runId
+      // a request re-asked after its approval expired carries the first request's time (fleet/runtime.js approvalAge)
+      approvals: (() => { try { const reask = db.prepare('PRAGMA table_info(approvals)').all().some(c => c.name === 'original_created_at');
+        return db.prepare(`SELECT a.id, a.tool, substr(a.args, 1, 300) AS args, a.created_at AS createdAt, r.model AS runModel, a.run_id AS runId${reask ? ', a.original_created_at AS originalCreatedAt, a.reasked_from AS reaskedFrom' : ''}
         FROM approvals a LEFT JOIN runs r ON r.id = a.run_id WHERE a.status = 'pending' ORDER BY a.created_at LIMIT 20`).all()
         .map(a => ({ ...a, agentId: String(a.runModel || '').split(':')[0] || null,
           // the real recipient and body for staff (the model saw placeholders); fleet/runtime.js approvalDisplayArgs
@@ -241,16 +243,7 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
         }
       }
       // a tool that needs approval writes no tool message: the run parks and an approvals row appears
-      const pending = db.prepare(`SELECT id, tool, args FROM approvals WHERE run_id = ? AND status = 'pending'`).all(started.runId);
-      for (const approval of pending) {
-        if (db.prepare('SELECT 1 FROM fraymus_os_agent_approvals WHERE approval_id = ?').get(approval.id)) continue;
-        const stepId = (openByTool.get(approval.tool) || []).shift() || randomUUID();
-        const exists = db.prepare('SELECT id FROM fraymus_os_tool_steps WHERE id = ?').get(stepId);
-        if (exists) db.prepare(`UPDATE fraymus_os_tool_steps SET status = 'awaiting_approval', risk = 'approval', result = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify({ reason: 'This tool changes something outside the agent. It runs only if you approve.' }), Date.now(), stepId);
-        else insertTool.run(stepId, sessionId, turnId, approval.tool, String(approval.args || '{}').slice(0, 4000), 'awaiting_approval', JSON.stringify({ reason: 'This tool changes something outside the agent. It runs only if you approve.' }), 'approval', Date.now(), Date.now());
-        db.prepare('INSERT OR REPLACE INTO fraymus_os_agent_approvals (step_id, approval_id, run_id, created_at) VALUES (?, ?, ?, ?)').run(stepId, approval.id, started.runId, Date.now());
-        emit({ type: 'approval_required', sessionId, turnId, stepId, tool: approval.tool });
-      }
+      mapPendingApprovals(started.runId, sessionId, turnId, openByTool);
       if (!run || !['running', 'queued'].includes(run.status)) break;
       if (Date.now() - began > AGENT_TIMEOUT_MS) {
         finish(turnId, { state: 'error', sources, answer: null, error: `The agent did not finish within ${Math.round(AGENT_TIMEOUT_MS / 60000)} minutes. Run ${started.runId} is still in the fleet.`, ...answeredBy(started.runId, 'still running') });
@@ -295,6 +288,8 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
     }
     const reply = db.prepare(`SELECT content FROM messages WHERE run_id = ? AND id > ? AND role = 'assistant' AND tool_calls IS NULL AND TRIM(COALESCE(content, '')) != '' ORDER BY id DESC LIMIT 1`).get(runId, before);
     const by = answeredBy(runId, 'after your decision');
+    // a call asked for again after the decision (an expired approval re-asked, or the next step) gets its own card
+    if (run?.status === 'awaiting_approval') { try { mapPendingApprovals(runId, step.sessionId, turn); } catch (error) { console.error('fraymus-os follow-up approvals:', error.message); } }
     if (run?.status === 'awaiting_approval') finish(turn, { state: 'idle', sources: [], answer: `${reply ? `${String(reply.content).trim()}\n\n` : ''}Another step is waiting for your approval.`, ...by });
     else if (reply) finish(turn, { state: 'idle', sources: [], answer: String(reply.content).trim(), ...by });
     else finish(turn, { state: run?.status === 'error' ? 'error' : 'idle', sources: [], answer: run?.status === 'error' ? null : 'The step is done. The agent added nothing further.', error: run?.status === 'error' ? (run.error || 'The agent run failed after the decision.') : null, ...by });
@@ -312,9 +307,32 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
       updateTool.run('denied', JSON.stringify({ executed: false, reason: 'You declined. Nothing ran.', decidedBy: by }), Date.now(), stepId);
       return { id: stepId, status: 'denied', executed: false, decidedBy: by };
     }
+    // an approval that expired before the yes (fleet/runtime.js approval TTL) ran nothing and was not approved; the agent
+    // asks again and followUpAfterDecision turns that request into a new step (pre-merge review I4)
+    if (outcome?.expired || outcome?.status === 'expired') {
+      const reason = String(outcome.error || 'This approval expired before it was approved; nothing was done.').slice(0, 300);
+      updateTool.run('error', JSON.stringify({ executed: false, approvedByHuman: false, expired: true, decidedBy: by, reason }), Date.now(), stepId);
+      return { id: stepId, status: 'expired', executed: false, expired: true, decidedBy: by, reason };
+    }
     const failed = !!outcome.error;
-    updateTool.run(failed ? 'error' : 'ok', JSON.stringify({ executed: true, approvedByHuman: true, decidedBy: by, reason: failed ? String(outcome.error).slice(0, 300) : undefined, preview: JSON.stringify(outcome.result ?? null).slice(0, 700) }), Date.now(), stepId);
-    return { id: stepId, status: failed ? 'error' : 'ok', executed: true, decidedBy: by, result: outcome.result ?? null };
+    const executed = outcome?.executed !== false;
+    updateTool.run(failed ? 'error' : 'ok', JSON.stringify({ executed, approvedByHuman: true, decidedBy: by, reason: failed ? String(outcome.error).slice(0, 300) : undefined, preview: JSON.stringify(outcome.result ?? null).slice(0, 700) }), Date.now(), stepId);
+    return { id: stepId, status: failed ? 'error' : 'ok', executed, decidedBy: by, result: outcome.result ?? null };
+  }
+
+  // a tool that needs approval writes no tool message: the run parks and an approvals row appears; each pending row of the
+  // run becomes a step (a card) once
+  function mapPendingApprovals(runId, sessionId, turnId, openByTool = new Map()) {
+    const pending = db.prepare(`SELECT id, tool, args FROM approvals WHERE run_id = ? AND status = 'pending'`).all(runId);
+    for (const approval of pending) {
+      if (db.prepare('SELECT 1 FROM fraymus_os_agent_approvals WHERE approval_id = ?').get(approval.id)) continue;
+      const stepId = (openByTool.get(approval.tool) || []).shift() || randomUUID();
+      const exists = db.prepare('SELECT id FROM fraymus_os_tool_steps WHERE id = ?').get(stepId);
+      if (exists) db.prepare(`UPDATE fraymus_os_tool_steps SET status = 'awaiting_approval', risk = 'approval', result = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify({ reason: 'This tool changes something outside the agent. It runs only if you approve.' }), Date.now(), stepId);
+      else insertTool.run(stepId, sessionId, turnId, approval.tool, String(approval.args || '{}').slice(0, 4000), 'awaiting_approval', JSON.stringify({ reason: 'This tool changes something outside the agent. It runs only if you approve.' }), 'approval', Date.now(), Date.now());
+      db.prepare('INSERT OR REPLACE INTO fraymus_os_agent_approvals (step_id, approval_id, run_id, created_at) VALUES (?, ?, ?, ?)').run(stepId, approval.id, runId, Date.now());
+      emit({ type: 'approval_required', sessionId, turnId, stepId, tool: approval.tool });
+    }
   }
 
 

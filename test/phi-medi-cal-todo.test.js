@@ -1,7 +1,7 @@
 // Round-6 audit (2026-12-08): the PHI seal sealed 12 of 13 fresh identifier forms and leaked a Medi-Cal number
 // ("mi número de Medi-Cal es 91234567A"). server/privacy/phi-seal.js is owned by another change this round, so the
-// fix is described in F:/Claude-Work/r6-fix-a1/report.md and this test stays `todo` until it lands. Remove `todo`
-// when phi-seal.js seals these.
+// fix is described in F:/Claude-Work/r6-fix-a1/report.md and this test stayed `todo` until the pattern landed in round 7
+// (r7 fix A2, server/privacy/phi-seal.js r7Spans).
 //
 // The pattern (Medi-Cal CIN: 8 digits + 1 letter; the BIC card ID adds a check digit and a 4-digit issue date):
 //   /\b9\d{7}[A-Z](?:\d{5})?\b/            in 'phi' mode, always (CINs start with 9; the letter is upper case)
@@ -14,7 +14,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPhiSeal } from '../server/privacy/phi-seal.js';
 
-test('Medi-Cal numbers are sealed (CIN and BIC forms, en/es, with and without the word)', { todo: 'phi-seal.js is edited by another fixer in round 6; pattern in r6-fix-a1/report.md' }, () => {
+test('Medi-Cal numbers are sealed (CIN and BIC forms, en/es, with and without the word)', () => {
   const seal = createPhiSeal({ mode: 'phi' });
   for (const [text, secret] of [
     ['mi número de Medi-Cal es 91234567A', '91234567A'],
@@ -25,7 +25,7 @@ test('Medi-Cal numbers are sealed (CIN and BIC forms, en/es, with and without th
   ]) assert.equal(seal.sealText(text).includes(secret), false, text);
 });
 
-test('the Medi-Cal rule does not seal order or part numbers (false-positive guard)', { todo: 'lands with the Medi-Cal pattern' }, () => {
+test('the Medi-Cal rule does not seal order or part numbers (false-positive guard)', () => {
   const seal = createPhiSeal({ mode: 'phi' });
   for (const text of ['order ORD-12345678A shipped', 'part AB91234567C is back in stock', 'commit 91234567abcdef'])
     assert.equal(seal.sealText(text), text, text);
