@@ -36,6 +36,7 @@
 // (addressLines). The gate checks header/footer boxes for overlaps at 1440/1024/390 (checkLayout). ZIP sort with
 // nearby: true turns itself off with a warning when no bundled table covers the clinics.
 
+import { artPhoto } from './site-art.js';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -259,7 +260,16 @@ const LOCALE_INFO = { en: ['English', 'en_GB'], fr: ['Français', 'fr_FR'], de: 
 const RTL = new Set(['ar', 'he', 'fa', 'ur']);
 
 // ── spec normalisation ──────────────────────────────────────────────────────────────────────────────────────────────
-export const SECTION_TYPES = ['hero', 'intro', 'cards', 'gallery', 'amenities', 'testimonials', 'location', 'faq', 'booking', 'cta', 'clinicFinder', 'providers', 'requestForm', 'properties'];
+export const SECTION_TYPES = ['hero', 'intro', 'cards', 'gallery', 'amenities', 'testimonials', 'location', 'faq', 'booking', 'cta', 'clinicFinder', 'providers', 'requestForm', 'properties', 'teaser'];
+// teaser: a summary of another page's items on the home page (of: rooms | properties | clinics | providers, limit)
+export const TEASER_OF = ['rooms', 'properties', 'clinics', 'providers'];
+/** The items a teaser section summarises, read from the sections that own them (one source of truth). */
+export function teaserSource(spec, of) {
+  const secs = (spec.pages || []).flatMap(p => p.sections || []);
+  if (of === 'rooms') return secs.filter(s => s.type === 'cards' && s.schema === 'rooms').flatMap(s => s.items || []);
+  const type = { properties: 'properties', clinics: 'clinicFinder', providers: 'providers' }[of];
+  return type ? secs.filter(s => s.type === type).flatMap(s => s.items || []) : [];
+}
 export const DEFAULT_SECTION_ID = { booking: 'booking', hero: 'top', clinicFinder: 'clinics', providers: 'providers', requestForm: 'request', properties: 'hotels' };
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 // schema.org MedicalSpecialty enumeration members (for JSON-LD medicalSpecialty; free-text specialties are shown, not emitted)
@@ -268,6 +278,18 @@ export const MEDICAL_SPECIALTIES = ['Anesthesia', 'Cardiovascular', 'CommunityHe
 // Request-form fields the builder knows. A spec picks from this list only; anything else (a diagnosis box, a card
 // number) is refused. `medical` fields collect free text that may hold health information: they need an explicit
 // allowMedicalText: true on the section, and the build report then carries a warning.
+// Request-form bot friction (round 5). The page adds a honeypot field (off-screen, aria-hidden, tabindex -1) and the time
+// the form was open (form_ms); site.js holds a submit made sooner than minSubmitMs (default 3 s) and drops one with the
+// honeypot filled. That is friction, not protection: a bot can POST straight to the receiver. The receiver owns
+// enforcement — FORM_RECEIVER_DUTIES goes into every build report next to each form's action.
+export const FORM_MIN_MS = 3000;
+export const formMinMs = s => Math.max(0, Math.min(20000, Math.floor(Number(s?.minSubmitMs ?? FORM_MIN_MS)) || 0));
+export const FORM_RECEIVER_DUTIES = [
+  'drop (accept silently, do not store or forward) any request whose honeypot field is not empty',
+  'treat form_ms below the form\'s minimum as a bot signal; an empty form_ms means the page ran without JavaScript, not a bot',
+  'rate-limit per client address and per contact (phone/email), e.g. 5 requests per hour, and answer 429 beyond it',
+  'validate every field server-side again (lengths, allowed values); the page\'s checks are for people, not a boundary',
+];
 export const REQUEST_FIELDS = {
   name: { group: 'you', kind: 'text', label: 'fName', autocomplete: 'name', maxlength: 120 },
   email: { group: 'you', kind: 'email', label: 'fEmail', autocomplete: 'email', maxlength: 200 },
@@ -372,6 +394,10 @@ function normaliseSpec(raw) {
           for (const m of v.schemaSpecialties || []) if (!MEDICAL_SPECIALTIES.includes(m)) problems.push(`${where} provider ${v.id}: schemaSpecialties "${m}" is not a schema.org MedicalSpecialty`);
           for (const l of v.languages || []) if (!/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(l)) problems.push(`${where} provider ${v.id}: languages must be BCP 47 codes (e.g. "en", "es"), not ${JSON.stringify(l)}`);
         });
+      }
+      if (s.type === 'teaser') {
+        if (!TEASER_OF.includes(s.of)) problems.push(`${where}: of must be one of ${TEASER_OF.join(', ')}`);
+        if (s.limit != null && !(Number.isInteger(s.limit) && s.limit >= 1 && s.limit <= 12)) problems.push(`${where}: limit must be a whole number from 1 to 12`);
       }
       if (s.type === 'requestForm') {
         const hp = httpsProblem(s.action, `${where}: action`);
@@ -706,9 +732,19 @@ ${collapseCss(collapseAt)}
 .site-footer ul{list-style:none;margin:0;padding:0;display:grid;gap:.15rem}.site-footer ul a{display:inline-block;padding:.45rem 0;text-decoration:none}.site-footer a:hover{text-decoration:underline}
 .site-footer address{font-style:normal;line-height:1.8}.site-footer .fine{border-top:1px solid color-mix(in srgb,var(--on-dark) 22%,transparent);padding-top:2rem;display:flex;flex-wrap:wrap;justify-content:space-between;gap:1rem;color:var(--muted-dark);font-size:.85rem}
 .site-footer .fine p{max-width:none}
-/* progressive enhancement: only with JS, only below the fold, only without reduced motion */
-.js .pre{opacity:0;transform:translateY(28px)}.js .pre.in{opacity:1;transform:none;transition:opacity .9s ease,transform 1s cubic-bezier(.2,.7,.2,1)}
-@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}.js .pre{opacity:1;transform:none}}
+/* home teasers: people with their initials avatar, labels for sample hours */
+.tpeople{list-style:none;margin:0;padding:0;display:grid;gap:2rem clamp(1.5rem,3vw,2.5rem);grid-template-columns:repeat(auto-fill,minmax(min(100%,17rem),1fr))}
+.tperson{display:flex;gap:1.25rem;align-items:center}.tperson__img{width:6rem;height:6rem;border-radius:50%;object-fit:cover;flex:none}.tperson>div{flex:1;min-width:0}.tperson h3{font-size:1.2rem;margin:0 0 .35rem}.tperson p{margin:0}
+.tlabel{font:600 .72rem/1.4 var(--body);letter-spacing:.16em;text-transform:uppercase;color:var(--muted);margin:1rem 0 .35rem}
+.card h3 a,.tperson h3 a{color:inherit;text-decoration:none}.card h3 a:hover,.tperson h3 a:hover,.card h3 a:focus-visible,.tperson h3 a:focus-visible{text-decoration:underline}
+.price .sample-badge,.tlabel .sample-badge{margin:0 0 0 .5rem;vertical-align:middle}
+/* request-form honeypot: off-screen and aria-hidden (people and screen readers never meet it; bots that fill every field do) */
+.hp{position:absolute!important;left:-10000px;top:auto;width:1px;height:1px;overflow:hidden}
+/* progressive enhancement: content is always visible (no opacity 0, no visibility hidden, so a full-page capture, a
+   print or a no-scroll reader sees every section); with JS, sections below the fold rise a few pixels as they enter */
+.js .pre.in{animation:rise .9s cubic-bezier(.2,.7,.2,1) both}
+@keyframes rise{from{transform:translateY(18px)}to{transform:none}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 @media print{.site-header,.nav-toggle,.bform{display:none}.hero{color:#000;background:none}.hero__img,.hero__scrim{display:none}}`;
 }
 
@@ -728,6 +764,8 @@ f.addEventListener('submit',function(e){msg.textContent='';[a,b,pr].forEach(func
 if(pr&&!pr.value){bad=pr;t=f.getAttribute('data-err-property')}else if(!a.value){bad=a;t=f.getAttribute('data-err-required')}else if(!b.value){bad=b;t=f.getAttribute('data-err-required')}else if(b.value<=a.value){bad=b;t=f.getAttribute('data-err-dates')}
 if(bad){e.preventDefault();bad.setAttribute('aria-invalid','true');msg.textContent=t;bad.focus()}})});
 d.querySelectorAll('form[data-request] input[data-min-today]').forEach(function(x){x.min=iso(new Date())});
+d.querySelectorAll('form[data-request]').forEach(function(f){var t0=Date.now(),min=Number(f.getAttribute('data-min-ms'))||0,hp=f.querySelector('[data-hp]'),el=f.querySelector('[data-elapsed]'),held=false;
+f.addEventListener('submit',function(e){var ms=Date.now()-t0;if(el)el.value=String(ms);if(hp&&hp.value){e.preventDefault();return}if(held){e.preventDefault();return}if(ms<min){e.preventDefault();held=true;setTimeout(function(){if(el)el.value=String(Date.now()-t0);HTMLFormElement.prototype.submit.call(f)},min-ms)}})});
 var q=new URLSearchParams(location.search);d.querySelectorAll('form select[data-prefill]').forEach(function(s){var v=q.get(s.getAttribute('data-prefill'));if(v&&s.querySelector('option[value="'+v.replace(/[^a-z0-9-]/g,'')+'"]'))s.value=v.replace(/[^a-z0-9-]/g,'')});
 d.querySelectorAll('[data-finder]').forEach(function(f){var c=f.querySelector('[data-finder-controls]'),st=f.querySelector('[data-finder-status]'),items=[].slice.call(f.querySelectorAll('[data-clinic]'));if(!c)return;c.hidden=false;
 var sv=c.querySelector('[data-filter-service]'),ct=c.querySelector('[data-filter-city]');
@@ -821,6 +859,7 @@ function render(spec, ctx) {
   const allProviders = spec.pages.flatMap(pg => pg.sections.filter(s => s.type === 'providers').flatMap(s => s.items));
   const allProperties = spec.pages.flatMap(pg => pg.sections.filter(s => s.type === 'properties').flatMap(s => s.items));
   const propertyKey = h => String(h.bookingCode || h.id);
+  const teaserItems = s => teaserSource(spec, s.of);
   const isHotel = !brand.schemaType || /hotel|resort|lodging|inn|motel|hostel|bedandbreakfast/i.test(brand.schemaType);
   const orgId = `${spec.baseUrl}/#${isHotel ? 'hotel' : 'org'}`;
   const postal = a => a && { '@type': 'PostalAddress', streetAddress: a.street, addressLocality: a.city, postalCode: a.postalCode, addressRegion: a.region, addressCountry: a.country };
@@ -1156,11 +1195,44 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           const notice = `<div class="notice" id="${fid}-notice"><h3>${esc(t(s.noticeTitle, lang) || ui.noticeTitle)}</h3>${paragraphs(t(s.notice, lang)).map(x => `<p>${esc(x)}</p>`).join('')}${privacyHref ? `<p><a class="link" href="${esc(privacyHref)}">${esc(t(s.privacy.label, lang) || ui.privacy)}</a></p>` : ''}</div>`;
           const consent = s.consent ? `<div class="check"><input id="${fid}-consent" name="${esc(P.consent || 'consent')}" type="checkbox" value="yes" required><label for="${fid}-consent">${esc(t(s.consent, lang))}</label></div>` : '';
           const hidden = Object.entries(s.hidden || {}).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('') + `<input type="hidden" name="${esc(P.lang || 'lang')}" value="${esc(lang)}">`;
+          // bot friction, client side only (see formSecurity): a honeypot people never see or reach, and the time the
+          // form was open in ms (site.js fills it and holds a submit made faster than data-min-ms until that much time has
+          // passed). The receiver must still drop filled honeypots, distrust form_ms and rate-limit by address.
+          const trap = `<div class="hp" aria-hidden="true"><label for="${fid}-hp">Website</label><input id="${fid}-hp" name="${esc(P.honeypot || 'website')}" type="text" tabindex="-1" autocomplete="off" data-hp></div><input type="hidden" name="${esc(P.elapsed || 'form_ms')}" value="" data-elapsed>`;
           const contactDl = `<dl class="stats" style="border:0;padding:0;margin-top:2rem">${contact.phone ? `<div><dt>${esc(ui.phone)}</dt><dd style="font-size:1.3rem"><a href="tel:${esc(contact.phone.replace(/\s+/g, ''))}">${esc(contact.phone)}</a></dd></div>` : ''}${contact.email ? `<div><dt>${esc(ui.email)}</dt><dd style="font-size:1.3rem"><a href="mailto:${esc(contact.email)}">${esc(contact.email)}</a></dd></div>` : ''}</dl>`;
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap booking"><div>${headBlock()}${contactDl}</div>
-<form class="bform" data-request action="${esc(s.action)}" method="post" accept-charset="utf-8" aria-labelledby="${hid}">
-${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent}${hidden}
+<form class="bform" data-request data-min-ms="${formMinMs(s)}" action="${esc(s.action)}" method="post" accept-charset="utf-8" aria-labelledby="${hid}">
+${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent}${hidden}${trap}
 <button class="btn" type="submit" aria-describedby="${fid}-notice">${esc(t(s.submitLabel, lang) || ui.submitRequest)}</button><p class="note">${esc(t(s.note, lang) || ui.requestNote)}</p></form></div></section>`;
+        }
+        case 'teaser': {
+          // a home-page summary of another page's items (rooms, properties, clinics, providers), read from the spec so
+          // there is one source of truth: an edit or a confirmed sample shows here too. Sample prices/hours carry the
+          // preview badge next to the value itself (and the section's sample note), never a silent invented number.
+          const list = teaserItems(s).slice(0, s.limit || 3);
+          if (!list.length) return '';
+          const isSample = (it, f) => it.placeholder === true || (Array.isArray(it.placeholder) && (it.placeholder.includes(f) || it.placeholder.includes('*')));
+          const badge = (it, f) => isSample(it, f) ? ` <b class="sample-badge">${esc(sampleUi(lang).badge)}</b>` : '';
+          const target = it => {
+            const pg = s.of === 'rooms' ? spec.pages.find(pg => pg.sections.some(x => x.type === 'cards' && x.schema === 'rooms')) : s.of === 'clinics' ? clinicPage : s.of === 'providers' ? spec.pages.find(pg => pg.sections.some(x => x.type === 'providers')) : spec.pages.find(pg => pg.sections.some(x => x.type === 'properties'));
+            return pg ? rel(pagePath(pg, lang)) + (it.id && s.of !== 'rooms' ? `#${s.of === 'clinics' ? 'clinic' : s.of === 'providers' ? 'provider' : 'property'}-${encodeURIComponent(it.id)}` : '') : null;
+          };
+          const head = (it, name) => (target(it) ? `<a href="${esc(target(it))}">${esc(name)}</a>` : esc(name));
+          const pic = (it, cls = '') => it.image ? imgTag(it.image, lang, { sizes: s.of === 'providers' ? '6rem' : '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw', cls }).html(rel) : '';
+          let items;
+          if (s.of === 'providers') items = list.map(v => `<li class="tperson">${pic(v, 'tperson__img')}<div><h3>${head(v, t(v.name, lang))}${v.credentials ? `<span class="cred">, ${esc(t(v.credentials, lang))}</span>` : ''}</h3>${v.specialties?.length ? `<p class="muted">${esc(v.specialties.map(x => t(x, lang)).join(', '))}</p>` : ''}</div></li>`).join('');
+          else if (s.of === 'clinics') items = list.map(c => {
+            const hours = c.hours?.length ? `<ul class="hours">${c.hours.map(h => `<li>${esc(daysLabel(h.days, lang))} ${esc(clock(h.opens, lang))}–${esc(clock(h.closes, lang))}</li>`).join('')}</ul>` : '';
+            return `<li class="card">${pic(c)}<h3>${head(c, t(c.name, lang))}</h3><p class="muted">${esc(addressLines(c.address || {}, t, lang, { withCountry: false, country: c.address?.country || 'US' }).join(', '))}</p>${hours ? `<p class="tlabel">${esc(ui.hours)}${badge(c, 'hours')}</p>${hours}` : ''}</li>`;
+          }).join('');
+          else items = list.map(it => {
+            const name = t(it.title || it.name, lang);
+            const where = s.of === 'rooms' ? (it.meta || []).map(m => t(m, lang)).join(', ') : [t(it.address?.city, lang), t(it.address?.countryName || it.address?.country, lang)].filter(Boolean).join(', ');
+            const price = it.price ? `<p class="price"><small>${esc(ui.from)}</small> ${esc(new Intl.NumberFormat(lang, { style: 'currency', currency: it.price.currency || 'EUR', maximumFractionDigits: 0 }).format(it.price.from))}${it.price.per === 'none' ? '' : ` <small>${esc(ui.perNight)}</small>`}${badge(it, 'price')}</p>` : '';
+            return `<li class="card">${pic(it)}<h3>${head(it, name)}</h3>${where ? `<ul class="meta"><li>${esc(where)}</li></ul>` : ''}${price}</li>`;
+          }).join('');
+          const cls = s.of === 'providers' ? 'tpeople' : 'cards';
+          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<ul class="${cls}">${items}</ul>${s.cta ? `<p style="margin-top:2.5rem">${ctaLink(s.cta, 'btn')}</p>` : ''}</div></section>`;
         }
         case 'cta':
           return `<section class="sec${tone || ' sec--dark on-dark'}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap cta-band" data-reveal>${s.eyebrow ? `<p class="eyebrow">${esc(t(s.eyebrow, lang))}</p>` : ''}<h2 id="${hid}">${esc(t(s.title, lang))}</h2>${s.text ? `<p class="lede">${esc(t(s.text, lang))}</p>` : ''}${s.cta ? ctaLink(s.cta, (s.tone || 'dark') === 'dark' ? 'btn btn--light' : 'btn') : ''}</div></section>`;
@@ -1168,7 +1240,11 @@ ${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent
       }
     };
     // a section holding placeholder facts carries a visible note at the end of its content column
-    const withSample = (s, i) => { const html = sectionHtml(s, i), note = sampleNote(s, lang); if (!note) return html; const k = html.lastIndexOf('</div></section>'); return k < 0 ? html : html.slice(0, k) + note + html.slice(k); };
+    // a teaser shows other sections' facts: its note lists the sample values it actually shows (rates, hours)
+    const SHOWN = { rooms: ['price'], clinics: ['hours'], properties: [], providers: [] };
+    const shownSample = (it, of) => { const f = it.placeholder === true ? ['*'] : Array.isArray(it.placeholder) ? it.placeholder : []; return SHOWN[of].filter(x => f.includes(x) || f.includes('*')); };
+    const noteSource = s => (s.type !== 'teaser' ? s : { items: teaserItems(s).slice(0, s.limit || 3).map(it => ({ title: it.title || it.name, placeholder: shownSample(it, s.of) })).filter(x => x.placeholder.length) });
+    const withSample = (s, i) => { const html = sectionHtml(s, i), note = sampleNote(noteSource(s), lang); if (!note) return html; const k = html.lastIndexOf('</div></section>'); return k < 0 ? html : html.slice(0, k) + note + html.slice(k); };
     const untr = untranslatedOn(p, lang), su = sampleUi(lang);
     const banner = [
       ...(untr.length ? [su.page.replace('{n}', untr.length).replace('{from}', langLabel(untr[0] || spec.defaultLocale, lang)).replace('{lang}', langLabel(lang, lang))] : []),
@@ -1289,6 +1365,13 @@ export function publishProblems(spec, loc = localeProblems({ ...spec, locales: (
   return out;
 }
 
+/** Images that are still generated placeholder art (image.art set by a starter) versus real photos. */
+export function placeholderImages(spec) {
+  const refs = collectImages({ ...spec, pages: spec.pages || [] }).filter(x => x.img && typeof x.img === 'object' && x.img.src);
+  const bySrc = new Map(refs.map(x => [x.img.src, x]));
+  const art = [...bySrc.values()].filter(x => x.img.art);
+  return { total: bySrc.size, placeholders: art.length, real: bySrc.size - art.length, onlyPlaceholders: bySrc.size > 0 && art.length === bySrc.size, where: art.slice(0, 60).map(x => x.where) };
+}
 /** Images used by more than one property, clinic, room, product or provider (same file, or the same placeholder art). */
 export function repeatedImages(spec) {
   const out = [];
@@ -1382,6 +1465,9 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
     repeatedImages: repeats, publishable: publishProblems(spec, loc).length === 0,
     header: { rowPx: hdr.rowPx, collapseBelowPx: hdr.collapseAt, alwaysMenu: hdr.collapseAt == null },
     security: { csp: security.meta, headersFile: '_headers', headers: Object.keys(security.headers) },
+    // the page only adds friction; the receiver behind each action must enforce (FORM_RECEIVER_DUTIES)
+    requestForms: spec.pages.flatMap(p => p.sections.filter(s => s.type === 'requestForm').map(s => ({ page: p.id, section: s.id, action: s.action, honeypot: s.params?.honeypot || 'website', elapsedField: s.params?.elapsed || 'form_ms', minSubmitMs: formMinMs(s), receiverMust: FORM_RECEIVER_DUTIES }))),
+    placeholderImages: placeholderImages(spec),
   };
   writeFileSync(join(outDir, 'site.json'), JSON.stringify({ spec: rawSpec, build: report }, null, 2));
   return report;
@@ -1527,8 +1613,9 @@ export async function placeholderPhoto(file, kind, { width = 2400, height = 1600
 // ── a complete default spec from a few facts (no model) ─────────────────────────────────────────────────────────────
 export async function defaultHotelSpec({ name, city = '', tagline, bookingUrl = 'https://booking.example.com/availability', baseUrl = 'https://www.example.com', imageDir }) {
   if (!imageDir) throw new Error('imageDir is required (placeholder photos are written there)');
-  const shot = async (n, kind, seed) => (await placeholderPhoto(join(imageDir, `${n}.jpg`), kind, { seed }), `${n}.jpg`);
-  const img = { hero: await shot('hero', 'coast', 3), room: await shot('room', 'room', 5), suite: await shot('suite', 'suite', 9), dining: await shot('dining', 'dining', 11), spa: await shot('spa', 'spa', 13) };
+  // brief-aware art (site-art.js): a house by the sea, each picture with its own seed
+  const shot = async (n, subject, seed) => (await artPhoto(join(imageDir, `${n}.jpg`), { subject, setting: 'coastal', season: 'summer', seed }), `${n}.jpg`);
+  const img = { hero: await shot('hero', 'hero', 3), room: await shot('room', 'room', 5), suite: await shot('suite', 'suite', 9), dining: await shot('dining', 'dining', 11), spa: await shot('spa', 'spa', 13) };
   const alt = (en) => ({ en });
   return {
     brand: { name, tagline: tagline || `A quiet house by the sea${city ? ' in ' + city : ''}.`, subline: city, description: `${name} is a small hotel${city ? ' in ' + city : ''}.` },
@@ -1551,8 +1638,9 @@ export async function defaultHotelSpec({ name, city = '', tagline, bookingUrl = 
 export async function defaultClinicSpec({ name, city = 'Springfield', region = '', requestUrl = 'https://scheduling.example.com/request', baseUrl = 'https://www.example.com', imageDir, phone = '+1 555 010 0000', email = 'appointments@example.com' }) {
   if (!imageDir) throw new Error('imageDir is required (placeholder images are written there)');
   if (!name) throw new Error('name is required');
-  const shot = async (n, kind, seed, size = {}) => (await placeholderPhoto(join(imageDir, `${n}.jpg`), kind, { seed, ...size }), `${n}.jpg`);
-  const img = { hero: await shot('hero', 'clinic', 0), north: await shot('clinic-north', 'clinic', 1, { width: 1600, height: 1200 }), south: await shot('clinic-south', 'clinic', 2, { width: 1600, height: 1200 }), p1: await shot('provider-1', 'portrait', 1, { width: 960, height: 1200 }), p2: await shot('provider-2', 'portrait', 2, { width: 960, height: 1200 }) };
+  // brief-aware art (site-art.js): each clinic its own drawing; clinicians get abstract initials, never a drawn face
+  const shot = async (n, subject, setting, seed, { width = 2400, height = 1600, initials } = {}) => (await artPhoto(join(imageDir, `${n}.jpg`), { subject, setting, season: 'summer', seed, w: width, h: height, initials }), `${n}.jpg`);
+  const img = { hero: await shot('hero', 'clinic', 'suburban-clinic', 1), north: await shot('clinic-north', 'clinic', 'urban-clinic', 2, { width: 1600, height: 1200 }), south: await shot('clinic-south', 'clinic', 'suburban-clinic', 3, { width: 1600, height: 1200 }), p1: await shot('provider-1', 'avatar', 'suburban-clinic', 4, { width: 960, height: 1200, initials: 'AR' }), p2: await shot('provider-2', 'avatar', 'suburban-clinic', 5, { width: 960, height: 1200, initials: 'SC' }) };
   const L = (en, es) => ({ en, es });
   const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
   const notice = L('Please do not include symptoms, diagnoses or other medical details. We use what you send only to arrange your visit, and our scheduling team replies within one working day. In an emergency, call 911.',
@@ -1575,8 +1663,8 @@ export async function defaultClinicSpec({ name, city = 'Springfield', region = '
       { id: 'providers', slug: L('our-clinicians', 'profesionales'), title: L('Our clinicians', 'Nuestros profesionales'), description: L(`Meet the doctors and nurse practitioners of ${name}: specialties, languages and clinics.`, `Conozca a los médicos y enfermeros de ${name}: especialidades, idiomas y clínicas.`), sections: [
         { type: 'hero', title: L('Our clinicians', 'Nuestros profesionales') },
         { type: 'providers', title: L('Meet the team', 'Conozca al equipo'), items: [
-          { id: 'dr-rivera', name: 'Dr. Ana Rivera', credentials: 'MD', specialties: [L('Family medicine', 'Medicina familiar')], schemaSpecialties: ['PrimaryCare'], languages: ['en', 'es'], clinic: 'north', acceptingNewPatients: true, bio: L('Family physician with a special interest in preventive care.', 'Médica de familia con especial interés en la prevención.'), image: { src: img.p1, alt: L('Placeholder portrait of Dr. Ana Rivera', 'Retrato provisional de la Dra. Ana Rivera') }, cta: { label: L('Request a visit with Dr. Rivera', 'Pedir cita con la Dra. Rivera') } },
-          { id: 'dr-cole', name: 'Dr. Sam Cole', credentials: 'MD', specialties: [L('Pediatrics', 'Pediatría')], schemaSpecialties: ['Pediatric'], languages: ['en'], clinic: 'south', bio: L('Pediatrician caring for children from birth to 18.', 'Pediatra que atiende a niños desde el nacimiento hasta los 18 años.'), image: { src: img.p2, alt: L('Placeholder portrait of Dr. Sam Cole', 'Retrato provisional del Dr. Sam Cole') }, cta: { label: L('Request a visit with Dr. Cole', 'Pedir cita con el Dr. Cole') } }] }] },
+          { id: 'dr-rivera', name: 'Dr. Ana Rivera', credentials: 'MD', specialties: [L('Family medicine', 'Medicina familiar')], schemaSpecialties: ['PrimaryCare'], languages: ['en', 'es'], clinic: 'north', acceptingNewPatients: true, bio: L('Family physician with a special interest in preventive care.', 'Médica de familia con especial interés en la prevención.'), image: { src: img.p1, alt: L('Placeholder image: the initials of Dr. Ana Rivera', 'Imagen provisional: las iniciales de la Dra. Ana Rivera') }, cta: { label: L('Request a visit with Dr. Rivera', 'Pedir cita con la Dra. Rivera') } },
+          { id: 'dr-cole', name: 'Dr. Sam Cole', credentials: 'MD', specialties: [L('Pediatrics', 'Pediatría')], schemaSpecialties: ['Pediatric'], languages: ['en'], clinic: 'south', bio: L('Pediatrician caring for children from birth to 18.', 'Pediatra que atiende a niños desde el nacimiento hasta los 18 años.'), image: { src: img.p2, alt: L('Placeholder image: the initials of Dr. Sam Cole', 'Imagen provisional: las iniciales del Dr. Sam Cole') }, cta: { label: L('Request a visit with Dr. Cole', 'Pedir cita con el Dr. Cole') } }] }] },
       { id: 'request', slug: L('request-an-appointment', 'pedir-una-cita'), title: L('Request an appointment', 'Pedir una cita'), description: L(`Ask ${name} for an appointment. We reply within one working day.`, `Pida una cita a ${name}. Respondemos en un día hábil.`), sections: [
         { type: 'hero', title: L('Request an appointment', 'Pedir una cita') },
         { type: 'requestForm', title: L('Tell us how to reach you', 'Díganos cómo contactarle'), action: requestUrl, fields: ['name', 'phone', 'email', 'contactMethod', 'clinic', 'provider', 'visitType', 'preferredDate', 'preferredTime'], notice }] },
@@ -1655,6 +1743,21 @@ function overlapsInPage() {
   }
   return out;
 }
+/**
+ * With JavaScript ON and nothing scrolled: every section, heading, paragraph and list item in <main> must already be
+ * visible (round 5: reveal-on-scroll left blank bands in full-page captures). Off-screen helpers (.sr, .hp) and
+ * closed <details> content do not count.
+ */
+export function hiddenAtLoad() {
+  return [...document.querySelectorAll('main section, main [data-reveal], main h1, main h2, main h3, main p, main li, main img')].filter(e => {
+    if (e.closest('.sr, .hp, details:not([open]) > :not(summary), [hidden]')) return false;
+    for (let n = e; n && n !== document.body; n = n.parentElement) {
+      const s = getComputedStyle(n);
+      if (s.visibility === 'hidden' || Number(s.opacity) < 0.99) return true;
+    }
+    return false;
+  }).map(e => `${e.tagName.toLowerCase()}${e.id ? '#' + e.id : ''} "${(e.textContent || e.getAttribute('alt') || '').trim().slice(0, 30)}"`);
+}
 /** Header/footer overlap check over pages × widths with an open browser; returns [{ page, width, overlaps }]. */
 async function layoutRuns(browser, origin, pages, widths = LAYOUT_WIDTHS) {
   const runs = [];
@@ -1663,7 +1766,7 @@ async function layoutRuns(browser, origin, pages, widths = LAYOUT_WIDTHS) {
     await tab.setViewport({ width: w, height: 900, deviceScaleFactor: 1 });
     await tab.goto(origin + p, { waitUntil: 'load' });
     await tab.evaluate(() => document.fonts && document.fonts.ready);
-    runs.push({ page: p, width: w, overlaps: await tab.evaluate(overlapsInPage) });
+    runs.push({ page: p, width: w, overlaps: await tab.evaluate(overlapsInPage), hidden: await tab.evaluate(hiddenAtLoad) });
     await tab.close();
   }
   return runs;
@@ -1726,6 +1829,9 @@ export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: ru
       const runs = await layoutRuns(browser, srv.origin, all);
       result.layout = { widths: LAYOUT_WIDTHS, pages: all.length, overlaps: runs.reduce((n, r) => n + r.overlaps.length, 0), list: runs.filter(r => r.overlaps.length) };
       for (const r of result.layout.list) result.failures.push(`layout at ${r.width} px on ${r.page}: ${r.overlaps.slice(0, 3).join('; ')}`);
+      const hiddenRuns = runs.filter(r => r.hidden.length);
+      result.hiddenAtLoad = { count: hiddenRuns.reduce((n, r) => n + r.hidden.length, 0), list: hiddenRuns.map(r => ({ page: r.page, width: r.width, hidden: r.hidden.slice(0, 10) })) };
+      for (const r of hiddenRuns) result.failures.push(`hidden at load (JS on, unscrolled) at ${r.width} px on ${r.page}: ${r.hidden.slice(0, 3).join('; ')}`);
       log(`layout: ${result.layout.overlaps} overlap(s) over ${all.length} page(s) × ${LAYOUT_WIDTHS.length} widths`);
     }
     if (runLh) {

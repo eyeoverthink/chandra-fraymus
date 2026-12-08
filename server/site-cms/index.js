@@ -23,7 +23,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, r
 import { extname, join, relative, resolve, isAbsolute } from 'node:path';
 import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
-import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, publishProblems, runQualityGate, SECTION_TYPES } from '../media/site-builder.js';
+import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, placeholderImages, publishProblems, runQualityGate, SECTION_TYPES } from '../media/site-builder.js';
 import { withSitesSandbox } from '../sites-sandbox.js';
 import { validateImage } from '../image-validation.js';
 import { KEYS_DIR, sealSecret, unsealSecret, writeSecretFile } from '../key-store.js';
@@ -153,6 +153,10 @@ function reviewList(slug) {
   const base = JSON.parse(siteRow(slug).spec);
   walk(base, '', { collection: 'site', id: slug });
   for (const l of base.uiNeedsTranslation || []) out.push({ collection: 'site', id: slug, path: `ui.${l}`, kind: 'ui', locale: l });
+  // photos first: while the site still shows generated placeholder art, "add real photos" heads the list (it changes
+  // the look more than anything else on it); it names where the placeholders are. Not a publish blocker.
+  const pics = placeholderImages(assembleSpec(slug));
+  if (pics.placeholders) out.unshift({ collection: 'site', id: slug, path: 'images', kind: 'photos', placeholders: pics.placeholders, real: pics.real, onlyPlaceholders: pics.onlyPlaceholders, where: pics.where.slice(0, 20), label: pics.onlyPlaceholders ? `Add real photos: all ${pics.placeholders} pictures are placeholder art` : `Add real photos: ${pics.placeholders} of ${pics.total} pictures are still placeholder art` });
   return out;
 }
 
@@ -289,6 +293,7 @@ export const SECTION_FIELDS = {
   providers: { text: ['eyebrow', 'title', 'text'], source: 'providers' },
   properties: { text: ['eyebrow', 'title', 'text'], source: 'properties' },
   requestForm: { text: ['eyebrow', 'title', 'text', 'notice', 'note', 'consent', 'submitLabel'] },
+  teaser: { text: ['eyebrow', 'title', 'text'], cta: true },   // home summary: its items come from the rooms/clinics/… they summarise
 };
 // sections staff can add from the panel (a request form needs its https receiver configured, so it is not one of them)
 export const ADDABLE_SECTIONS = ['intro', 'cards', 'gallery', 'amenities', 'testimonials', 'location', 'faq', 'cta', 'booking', 'clinicFinder', 'providers', 'properties'];
@@ -406,11 +411,12 @@ function imageRef(r, value, locales) {
 }
 
 /** Upload: bytes are framing-checked (server/image-validation.js: PNG/JPEG, ≤ 4 MiB, ≤ 8192 px), decoded once by sharp. */
-export async function uploadImage(slug, { name = 'image', mime, data, alt } = {}, { by = 'staff' } = {}) {
+export async function uploadImage(slug, { name = 'image', mime, data, alt, attach = null } = {}, { by = 'staff' } = {}) {
   const r = siteRow(slug);
   const locales = new Set(localesOf(r));
   if (!IMAGE_MIME[mime]) throw err('mime must be image/jpeg or image/png');
   const a = altFor(alt, locales);
+  if (attach != null) photoSlot(r.slug, attach);   // a bad slot fails before any bytes are written
   const buf = Buffer.isBuffer(data) ? data : typeof data === 'string' && /^[A-Za-z0-9+/=\s]+$/.test(data) ? Buffer.from(data, 'base64') : null;
   if (!buf?.length) throw err('data must be the image bytes, base64-encoded');
   try { validateImage(buf, mime); } catch (e) { throw err(`image refused: ${e.message}`); }
@@ -424,7 +430,50 @@ export async function uploadImage(slug, { name = 'image', mime, data, alt } = {}
   writeFileSync(to, buf);
   db.prepare(`INSERT INTO site_cms_images (site, file, alt, mime, bytes, width, height, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(site, file) DO UPDATE SET alt = excluded.alt, uploaded_by = excluded.uploaded_by`).run(r.slug, file, JSON.stringify(a), mime, buf.length, width, height, String(by).slice(0, 120), Date.now());
-  return { src: file, alt: a, bytes: buf.length, width, height };
+  const attached = attach != null ? attachPhoto(r.slug, attach, { src: file, alt: a }, { by }) : null;
+  return { src: file, alt: a, bytes: buf.length, width, height, ...(attached ? { attached } : {}) };
+}
+
+/**
+ * Where a wizard photo goes (the brief wizard uploads photos right after the site is created):
+ *   'hero'                    the home page's hero
+ *   'property:<id>' / 'property#<n>', 'clinic:…', 'provider:…'   that collection item (by id, or by position from 0)
+ *   'room#<n>'                the n-th room card (rooms page)
+ * The photo replaces the placeholder art (its art marker goes, so the review list stops counting it).
+ */
+const SLOT_COLLECTION = { property: 'properties', clinic: 'clinics', provider: 'providers' };
+function photoSlot(slug, slot) {
+  const m = /^(hero)$|^(property|clinic|provider)(?::([a-z0-9-]{1,60})|#(\d{1,3}))$|^(room)#(\d{1,3})$/.exec(String(slot));
+  if (!m) throw err("attach must be 'hero', 'property:<id>', 'property#<n>', 'clinic:…', 'provider:…' or 'room#<n>'");
+  if (m[1]) {
+    const row = db.prepare("SELECT id, data FROM site_cms_items WHERE site = ? AND collection = 'pages' ORDER BY position LIMIT 1").get(slug);
+    const page = row && JSON.parse(row.data);
+    const sec = page?.sections?.find(s => s.type === 'hero');
+    if (!sec) throw err('the home page has no hero to attach a photo to', 404);
+    return { collection: 'pages', id: row.id, data: page, node: sec };
+  }
+  if (m[5]) {
+    for (const row of db.prepare("SELECT id, data FROM site_cms_items WHERE site = ? AND collection = 'pages' ORDER BY position").all(slug)) {
+      const page = JSON.parse(row.data);
+      const sec = (page.sections || []).find(s => s.type === 'cards' && s.schema === 'rooms');
+      if (sec) { const it = sec.items?.[Number(m[6])]; if (!it) throw err(`no room ${m[6]} (the rooms section has ${sec.items?.length || 0})`, 404); return { collection: 'pages', id: row.id, data: page, node: it }; }
+    }
+    throw err('this site has no rooms section', 404);
+  }
+  const c = SLOT_COLLECTION[m[2]];
+  const row = m[3] != null ? db.prepare('SELECT id, data FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(slug, c, m[3])
+    : db.prepare('SELECT id, data FROM site_cms_items WHERE site = ? AND collection = ? ORDER BY position, id LIMIT 1 OFFSET ?').get(slug, c, Number(m[4]));
+  if (!row) throw err(`no ${m[2]} ${m[3] ?? '#' + m[4]}`, 404);
+  const data = JSON.parse(row.data);
+  return { collection: c, id: row.id, data, node: data };
+}
+export function attachPhoto(slug, slot, image, { by = 'staff' } = {}) {
+  const r = siteRow(slug);
+  const target = photoSlot(r.slug, slot);
+  target.node.image = imageRef(r, image, new Set(localesOf(r)));
+  db.prepare('UPDATE site_cms_items SET data = ?, updated_at = ?, updated_by = ? WHERE site = ? AND collection = ? AND id = ?').run(JSON.stringify(target.data), Date.now(), String(by).slice(0, 120), r.slug, target.collection, target.id);
+  db.prepare('UPDATE site_cms_sites SET updated_at = ? WHERE slug = ?').run(Date.now(), r.slug);
+  return { slot: String(slot), collection: target.collection, id: target.id, src: target.node.image.src };
 }
 export function listImages(slug) {
   return db.prepare('SELECT file, alt, mime, bytes, width, height, created_at FROM site_cms_images WHERE site = ? ORDER BY created_at DESC').all(slugOf(slug))
