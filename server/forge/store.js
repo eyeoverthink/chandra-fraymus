@@ -6,6 +6,7 @@ export const FORGE_COMPONENTS = ['master', 'adapter', 'prompt', 'sampler', 'merg
 export const FORGE_STATUSES = ['candidate', 'adopted', 'retired'];
 export const FORGE_STEPS = ['seal', 'bakeoff', 'teacher', 'train', 'import', 'evaluate', 'spike'];
 const HOST = /^(this-pc|fraymus-home|colab-[a-z0-9-]{1,24}|hostinger-[a-z0-9-]{1,24})$/;
+export const isForgeHost = h => typeof h === 'string' && HOST.test(h);
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS forge_entities (
