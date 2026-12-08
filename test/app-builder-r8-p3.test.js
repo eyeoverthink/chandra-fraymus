@@ -322,3 +322,25 @@ for (const name of ['team-board', 'invoice-payments']) {
     assert.ok(gate.missing.length >= 4, JSON.stringify(gate.missing));
   });
 }
+
+test('full-stack builds: the planner is told not to list the starter modules, and a module that lost its exports is put back', async t => {
+  const { planSystem } = await import('../server/agent/app-builder.js');
+  const { guardStarterExports, FULLSTACK_GUARDED } = await import('../server/agent/app-starter.js');
+  assert.match(planSystem({ maxMilestones: 4, template: 'fullstack' }), /NEVER list src\/auth\.js, src\/http\.js or src\/stripe\.js/);
+  assert.doesNotMatch(planSystem({ maxMilestones: 4 }), /FULL-STACK STARTER/);
+  const { folder } = await scratch(t);
+  const dir = path.join(folder, 'g');
+  await fs.mkdir(dir);
+  await writeStarterProject(dir, { spec: 'x', project: 'g', template: 'fullstack' });
+  assert.deepEqual(await guardStarterExports(dir, { kind: 'fullstack' }), []);
+  const original = await fs.readFile(path.join(dir, 'src/auth.js'), 'utf8');
+  await fs.writeFile(path.join(dir, 'src/auth.js'), 'export const auth = {};\n');
+  await fs.appendFile(path.join(dir, 'src/http.js'), '\nexport const extra = 1;\n');
+  const put = await guardStarterExports(dir, { kind: 'fullstack' });
+  assert.deepEqual(put.map(p => p.file), ['src/auth.js']);
+  assert.ok(put[0].lost.includes('registerAuthRoutes'));
+  assert.equal(await fs.readFile(path.join(dir, 'src/auth.js'), 'utf8'), original);
+  assert.match(await fs.readFile(path.join(dir, 'src/http.js'), 'utf8'), /export const extra = 1/, 'additions are kept');
+  assert.deepEqual(await guardStarterExports(dir, { kind: 'node-http' }), []);
+  assert.deepEqual(FULLSTACK_GUARDED, ['src/http.js', 'src/auth.js', 'src/stripe.js']);
+});

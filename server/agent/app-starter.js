@@ -199,7 +199,33 @@ export async function writeStarterProject(cwd, request, options = {}) {
   return { kind, entry, written, kept };
 }
 
-export const FULLSTACK_NOTE = `STARTER PROJECT (full-stack, written by the builder; these files EXIST, workspace.read them and EDIT them, do not recreate them):
+/** The full-stack starter's support modules: the model adds to them at most, never removes what they export. */
+export const FULLSTACK_GUARDED = ['src/http.js', 'src/auth.js', 'src/stripe.js'];
+/**
+ * R8 P3 bench: the model rewrote src/auth.js / src/http.js / src/stripe.js from scratch, dropping exports that src/app.js
+ * and the tests import. After each attempt of a full-stack build, a guarded module that lost one of the starter's exports
+ * is put back to the starter's content (regular files only; never through a link). Returns [{ file, lost }].
+ */
+export async function guardStarterExports(cwd, { kind } = {}) {
+  if (kind !== 'fullstack') return [];
+  const template = fullstackTemplateFiles(), out = [];
+  for (const rel of FULLSTACK_GUARDED) {
+    const absolute = path.join(cwd, ...rel.split('/'));
+    let current = null;
+    try { const st = await fs.lstat(absolute); if (!st.isFile()) continue; current = await fs.readFile(absolute, 'utf8'); } catch { current = null; }
+    const want = exportsOf(template[rel]).names;
+    const have = current === null ? new Set() : exportsOf(current).names;
+    const lost = [...want].filter(n => !have.has(n));
+    if (!lost.length) continue;
+    try { await fs.lstat(path.dirname(absolute)).then(st => { if (!st.isDirectory()) throw new Error('not a folder'); }); }
+    catch { continue; }
+    await fs.writeFile(absolute, template[rel]);
+    out.push({ file: rel, lost });
+  }
+  return out;
+}
+
+export const FULLSTACK_NOTE =`STARTER PROJECT (full-stack, written by the builder; these files EXIST, workspace.read them and EDIT them, do not recreate them):
 - src/app.js: createApp({ dbPath = ':memory:', webhookSecret }) returns an http.Server (not listening). Add the spec's routes at "the spec's routes go here" with router.get/post/put/patch/delete(path, handler, { roles }); handler(req, res, { params, query, user, db }) uses readJson(req), sendJson(res, status, body) and throw new HttpError(status, message). { roles: ['admin','member'] } gives 401 without login and 403 for other roles. Stripe events: fill the onEvent(event) callback (synchronous).
 - src/db.js: node:sqlite (DatabaseSync, synchronous: db.prepare(sql).run/get/all). Add the spec's CREATE TABLE IF NOT EXISTS statements to SCHEMA; transaction(db, fn) for all-or-nothing writes.
 - src/auth.js: POST /api/register {username,password} (first user admin, later users member; password >= 8 chars), POST /api/login (sets the HttpOnly "sid" session cookie), POST /api/logout, GET /api/me, PUT /api/users/:username/role {role} (admin only); roles admin, member, viewer. Keep these routes.

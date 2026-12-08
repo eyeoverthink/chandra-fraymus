@@ -22,7 +22,7 @@ import { normalizePlanEntries, PLAN_OPS } from './plan-approval.js';
 import { AgentError, fail } from './schema.js';
 import { beginSandboxedRun, sandboxChildEnv } from '../local-operator.js';
 import { DATA_DIR } from '../config.js';
-import { writeStarterProject, starterNote, fixProjectEsm, importProblems, retryGoal, createFilesGoal, filesMentioned, rewritePrompt, extractFileContent, fixPromptCap, firstFailure, lineCount, SMALL_FILE_LINES, STARTER_TEMPLATES } from './app-starter.js';
+import { writeStarterProject, starterNote, fixProjectEsm, importProblems, retryGoal, createFilesGoal, filesMentioned, rewritePrompt, extractFileContent, fixPromptCap, firstFailure, lineCount, SMALL_FILE_LINES, STARTER_TEMPLATES, guardStarterExports } from './app-starter.js';
 import { specTestRequirements, checkOwnTests, ownTestProblems, requiredTestsNote } from './app-test-gate.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -715,7 +715,11 @@ export function failedReplaces(events, project) {
  * System prompt for the milestone planner (exported for CI prompt checks). Small-model failures on the hidden-acceptance
  * bench (0/5) clustered around vague plans, missing src/app.js, and jest-shaped tests — this prompt pins the shape.
  */
-export function planSystem({ maxMilestones, install }) {
+export function planSystem({ maxMilestones, install, template = null }) {
+  // R8 P3 bench: with the full-stack starter, a scaffold milestone listing src/auth.js, src/http.js and src/stripe.js
+  // had the model rewrite them from scratch (their exports gone, every import broken)
+  const fullstack = template === 'fullstack' ? `
+- FULL-STACK STARTER: the builder has already written package.json, src/app.js, src/db.js, src/auth.js, src/http.js, src/stripe.js, src/server.js, public/ and test/app.test.js. The scaffold milestone lists ONLY package.json and src/app.js (or src/db.js) and adds the spec's tables/routes there. NEVER list src/auth.js, src/http.js or src/stripe.js in any milestone: they work and are imported as they are.` : '';
   return `You plan software builds for an autonomous coding agent. Reply with ONLY one JSON object, no prose and no code fences.
 Example (shape only — adapt titles/goals/paths to the SPEC):
 {"name":"todo-api","milestones":[{"title":"Scaffold ESM HTTP app","kind":"scaffold","goal":"package.json with type module + test script node --test; src/app.js exports createApp() HTTP server","paths":["package.json","src/app.js"]},{"title":"Core routes","kind":"feature","goal":"Implement the SPEC routes and in-memory store in src/","paths":["src/"]},{"title":"node:test coverage","kind":"tests","goal":"test/*.test.js using node:test + node:assert/strict; listen(0) + fetch createApp()","paths":["test/"]}]}
@@ -725,7 +729,7 @@ Rules:
 - "paths" are relative to the project folder; a folder ends with "/". List every file or folder the milestone may create or change. Never list .env files, keys or secrets, and never the whole project.
 - Node.js 20+ with ES modules ("type":"module"). ${install ? 'Packages may be added to package.json; they are installed with npm install --ignore-scripts before tests.' : 'Use ONLY Node built-in modules (node:http, node:fs, node:path, node:crypto, node:test, node:assert/strict, node:url): no packages can be installed.'}
 - Export createApp() from src/app.js so tests can start the server without spawning a child process.
-- The tests milestone writes tests that run with "npm test" (script: "node --test") using node:test + node:assert/strict only (no jest/vitest/mocha, no beforeAll/afterAll/expect). Tests may listen on a local port; they must not need the public internet.`;
+- The tests milestone writes tests that run with "npm test" (script: "node --test") using node:test + node:assert/strict only (no jest/vitest/mocha, no beforeAll/afterAll/expect). Tests may listen on a local port; they must not need the public internet.${fullstack}`;
 }
 
 /** Text with its still-open [ and { closed in order (strings respected), or null when brackets are mismatched. */
@@ -1245,11 +1249,15 @@ Write every file the milestone lists. Write complete, working code with no place
       let esmFixups = [];
       try { esmFixups = await fixProjectEsm(cwd, touched, { isEsm: file => /\.mjs$/i.test(file) || (type === 'module' && /\.js$/i.test(file)) }); }
       catch (error) { esmFixups = [{ file: '(fix-up failed)', changes: [String(error.message).slice(0, 200)] }]; }
+      // R8 P3: a full-stack starter module that lost one of its exports is put back (its importers would all break)
+      let starterGuard = [];
+      try { starterGuard = await guardStarterExports(cwd, { kind: result.starter?.kind }); } catch { starterGuard = []; }
       const after = await snapshotProject(cwd);
       let events = [];
       for (const r of [run, ...extraRuns]) { if (!r.id) continue; try { events = events.concat(agent.events?.(r.id) ?? []); } catch { /* advisory */ } }
       const later = plan.milestones.filter(m => m.index > milestone.index).flatMap(m => m.paths);
       const verification = await verifyMilestone({ cwd, project: request.project, milestone, before, after, events, checkSyntax, requireDeclared, approvedPaths, pendingPaths: milestone.kind === 'fix' ? [] : later });
+      for (const g of starterGuard) (verification.warnings ??= []).push(`${g.file} was put back to the full-stack starter's version: the attempt removed its exports ${g.lost.join(', ')} (add to the starter modules, never replace them)`);
       if (run.status !== 'completed') verification.problems.unshift(`the agent run ${run.status}${run.error?.code ? ` (${run.error.code}: ${String(run.error.message ?? '').slice(0, 200)})` : ''}`);
       // r7 P1: a changed file that does not parse is put back before anything is committed; the error goes to the next attempt
       let restored = [];
