@@ -3,7 +3,10 @@
 // post one signed forge receipt per model, write report.md.
 //   node scripts/forge/bakeoff.mjs --hidden <dir> --seal <seal.json> --models a,b,c --base a [--minutes 20]
 //   node scripts/forge/bakeoff.mjs --dry-run --results a=<folder|results.json>,b=<folder> --base a [--report-dir <dir>] [--seal s --hidden h]
-// --dry-run skips app-bench and every POST, and reads results that already exist.
+// --dry-run skips app-bench and every POST, and reads results that already exist. A trailing '!incomplete' on a --results path
+// (model=<path>!incomplete) marks that model's run as incomplete, as a non-zero bench exit would.
+// Exit codes: 4 seal mismatch, 5 base missing (nothing scored or posted), 6 a model errored or was incomplete, 7 a receipt POST failed.
+// report.md is written before any receipt is posted.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -64,10 +67,12 @@ const listRuns = root => { try { return fs.readdirSync(path.join(root, 'runs'));
 // 3. get a results.json per model
 function locate(model) {
   if (dry) {
-    const p = given.get(model);
+    let p = given.get(model);
     if (!p) return { error: 'no --results entry' };
+    const incomplete = p.endsWith('!incomplete');
+    if (incomplete) p = p.slice(0, -'!incomplete'.length);
     const file = fs.existsSync(p) && fs.statSync(p).isDirectory() ? path.join(p, 'results.json') : p;
-    return fs.existsSync(file) ? { file, incomplete: false } : { error: `no results.json at ${file}` };
+    return fs.existsSync(file) ? { file, incomplete } : { error: `no results.json at ${file}` };
   }
   const before = new Set(listRuns(hidden));
   console.log(`[bakeoff] app-bench ${model} ...`);
@@ -94,29 +99,50 @@ for (const model of models) {
 }
 
 const baseRun = per.get(base);
+const baseMissing = Boolean(baseRun?.error);
+const baseIncomplete = !baseMissing && baseRun.incomplete === true;
 const lines = ['| Model | Passed/of | Verdict vs base | p | Mean min/spec | Tokens/s | Notes |', '|---|---|---|---|---|---|---|'];
-const posted = [];
+const bodies = [];
 for (const model of models) {
   const r = per.get(model);
   if (r.error) { lines.push(`| ${model} | - | - | - | - | - | ${r.error} |`); continue; }
   const passed = r.rows.filter(x => x.pass === true).length, of = r.rows.length;
   const wall = sum(r.rows, 'seconds'), tIn = sum(r.rows, 'tokensIn'), tOut = sum(r.rows, 'tokensOut');
-  let v = null, verdict = model === base ? 'base' : 'unscored';
-  if (model !== base && baseRun?.rows) { v = pairedVerdict(baseRun.rows, r.rows); verdict = v.verdict; }
+  let v = null, verdict = model === base ? 'base' : 'unscored', downgraded = null;
+  if (model !== base && !baseMissing) {
+    v = pairedVerdict(baseRun.rows, r.rows); verdict = v.verdict;
+    if (baseIncomplete && verdict === 'better') { verdict = 'inconclusive'; downgraded = 'base incomplete'; }
+  }
   const detail = { sealRoot, verdict, wins: v?.wins ?? null, losses: v?.losses ?? null, p: v?.p ?? null, passed, of,
-    numCtx, numCtxSource, ...(r.incomplete ? { incomplete: true } : {}), ...(v?.unpaired.length ? { unpaired: v.unpaired.length } : {}) };
-  const body = { step: 'bakeoff', subject: model, artifactSha256: r.sha,
-    timing: { host: 'fraymus-home', hardware: 'rtx5070-12g', wallSeconds: wall, tokensIn: tIn, tokensOut: tOut }, detail };
-  if (dry) console.log(`[dry-run] would POST ${JSON.stringify(body)}`);
-  else { const { postForgeReceipt } = await import('./forge-client.mjs'); const res = await postForgeReceipt(body); posted.push([model, res.id]); }
-  const notes = [r.incomplete ? 'incomplete' : '', v?.unpaired.length ? `${v.unpaired.length} unpaired` : '', v ? `${v.wins}W/${v.losses}L/${v.ties}T` : ''].filter(Boolean).join(', ');
+    numCtx, numCtxSource, ...(r.incomplete ? { incomplete: true } : {}), ...(v?.unpaired.length ? { unpaired: v.unpaired.length } : {}),
+    ...(model !== base && baseIncomplete ? { baseIncomplete: true } : {}), ...(downgraded ? { downgraded } : {}) };
+  if (!baseMissing || model === base) {
+    bodies.push({ step: 'bakeoff', subject: model, artifactSha256: r.sha,
+      timing: { host: 'fraymus-home', hardware: 'rtx5070-12g', wallSeconds: wall, tokensIn: tIn, tokensOut: tOut }, detail });
+  }
+  const notes = [r.incomplete ? 'incomplete' : '', baseIncomplete && model !== base ? 'BASE INCOMPLETE' : '', downgraded ? `downgraded: ${downgraded}` : '',
+    v?.unpaired.length ? `${v.unpaired.length} unpaired` : '', v ? `${v.wins}W/${v.losses}L/${v.ties}T` : ''].filter(Boolean).join(', ');
   lines.push(`| ${model} | ${passed}/${of} | ${verdict} | ${v ? v.p : '-'} | ${of ? (wall / of / 60).toFixed(1) : '-'} | ${wall ? (tOut / wall).toFixed(1) : '-'} | ${notes} |`);
 }
 
+const anyFailed = [...per.values()].some(r => r.error || r.incomplete);
+const warn = baseMissing ? `\n**BASE MISSING (${baseRun.error}): nothing was scored and no candidate receipts were posted.**\n`
+  : baseIncomplete ? '\n**BASE INCOMPLETE: candidates are paired against a truncated base; "better" verdicts were downgraded to inconclusive.**\n' : '';
+// report first, so a failed POST cannot lose it
 fs.mkdirSync(reportDir, { recursive: true });
-const md = `# Model Forge bake-off ${stamp}\n\nBase: ${base}. Seal root: ${sealRoot ?? 'not checked'}. num_ctx: ${numCtx ?? 'null'} (${numCtxSource}).${dry ? ' DRY RUN: nothing posted.' : ''}\n\n${lines.join('\n')}\n`;
+const md = `# Model Forge bake-off ${stamp}\n\nBase: ${base}. Seal root: ${sealRoot ?? 'not checked'}. num_ctx: ${numCtx ?? 'null'} (${numCtxSource}).${dry ? ' DRY RUN: nothing posted.' : ''}\n${warn}\n${lines.join('\n')}\n`;
 fs.writeFileSync(path.join(reportDir, 'report.md'), md);
 console.log(md);
-for (const [m, id] of posted) console.log(`receipt ${m} -> ${id}`);
 console.log(`report -> ${path.join(reportDir, 'report.md')}`);
-process.exit(0);
+
+if (baseMissing) process.exit(5);
+
+const outcomes = [];
+for (const body of bodies) {
+  if (dry) { console.log(`[dry-run] would POST ${JSON.stringify(body)}`); continue; }
+  try { const { postForgeReceipt } = await import('./forge-client.mjs'); const res = await postForgeReceipt(body); outcomes.push({ model: body.subject, id: res.id }); console.log(`receipt ${body.subject} -> ${res.id}`); }
+  catch (e) { outcomes.push({ model: body.subject, error: String(e.message || e) }); console.error(`receipt ${body.subject} FAILED: ${e.message}`); }
+}
+if (outcomes.length) fs.writeFileSync(path.join(reportDir, 'receipts.json'), JSON.stringify(outcomes, null, 2));
+if (outcomes.some(o => o.error)) process.exit(7);
+process.exit(anyFailed ? 6 : 0);
