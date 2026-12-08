@@ -68,16 +68,32 @@ test('WRITE_PROTOCOL and SCAFFOLD_HINT cover the r3/r4 failure modes', () => {
   assert.match(WRITE_PROTOCOL, /createApp\(\)/);
   assert.match(SCAFFOLD_HINT, /type":"module"/);
   assert.match(SCAFFOLD_HINT, /Do not switch to CommonJS or require\(\)/);
+  assert.match(SCAFFOLD_HINT, /pathToFileURL/);
   assert.match(NODE_TEST_REMINDER, /NO beforeAll, afterAll, expect\(\)/);
 });
 
-test('parseMilestonePlan rejects 2+ milestone plans that omit package.json / src / tests', () => {
+test('parseMilestonePlan rejects incomplete / nested / undersized plans; accepts root src + tests', () => {
   assert.throws(() => parseMilestonePlan(JSON.stringify({
     milestones: [
       { title: 'A', kind: 'scaffold', goal: 'x', paths: ['readme.md'] },
       { title: 'B', kind: 'tests', goal: 'y', paths: ['notes.txt'] },
     ],
   }), { project: 'p' }), { code: 'plan_invalid' });
+  assert.throws(() => parseMilestonePlan(JSON.stringify({
+    milestones: [{ title: 'Only one', kind: 'scaffold', goal: 'x', paths: ['package.json', 'src/app.js', 'test/'] }],
+  }), { project: 'p' }), error => error.code === 'plan_invalid' && /2–5 milestones/.test(error.message));
+  assert.throws(() => parseMilestonePlan(JSON.stringify({
+    milestones: [
+      { title: 'Scaffold', kind: 'scaffold', goal: 'nested', paths: ['package.json', 'backend/src/app.js'] },
+      { title: 'Tests', kind: 'tests', goal: 't', paths: ['test/'] },
+    ],
+  }), { project: 'p' }), error => error.code === 'plan_invalid' && /project root/.test(error.message));
+  assert.throws(() => parseMilestonePlan(JSON.stringify({
+    milestones: [
+      { title: 'A', kind: 'scaffold', goal: 'x', paths: ['package.json', 'src/app.js'] },
+      { title: 'B', kind: 'tests', goal: 'y', paths: 'test/' },
+    ],
+  }), { project: 'p' }), error => error.code === 'plan_invalid' && /needs 1–32 paths/.test(error.message));
   const ok = parseMilestonePlan(JSON.stringify({
     name: 'ok',
     milestones: [
@@ -96,23 +112,35 @@ test('scaffoldPackageJson is valid ESM with node --test', () => {
   assert.equal(pkg.private, true);
 });
 
-test('seedProjectScaffold writes package.json once and makes src/test', { skip: !gitAvailable && 'git is not installed' }, async t => {
+test('seedProjectScaffold writes package.json once and makes src/test; refuses symlinks; stages only seed files', { skip: !gitAvailable && 'git is not installed' }, async t => {
   const { folder } = await scratch(t);
   const cwd = path.join(folder, 'proj'); await fs.mkdir(cwd);
   execFileSync('git', ['-c', 'init.defaultBranch=main', 'init', '-q'], { cwd });
-  const first = await seedProjectScaffold({ cwd, project: 'proj', git: async (args, dir) => {
+  const git = async (args, dir) => {
     const out = execFileSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, encoding: 'utf8' });
     return { stdout: out, stderr: '' };
-  } });
+  };
+  await fs.writeFile(path.join(cwd, 'unrelated.txt'), 'keep me\n');
+  const first = await seedProjectScaffold({ cwd, project: 'proj', git });
   assert.equal(first.wrotePackage, true);
   assert.ok(first.created.includes('package.json'));
   assert.equal(JSON.parse(await fs.readFile(path.join(cwd, 'package.json'), 'utf8')).type, 'module');
   assert.ok((await fs.stat(path.join(cwd, 'src'))).isDirectory());
   assert.ok((await fs.stat(path.join(cwd, 'test'))).isDirectory());
+  assert.equal(await fs.readFile(path.join(cwd, 'unrelated.txt'), 'utf8'), 'keep me\n');
+  const staged = execFileSync('git', ['show', '--name-only', '--format=', 'HEAD'], { cwd, encoding: 'utf8' });
+  assert.doesNotMatch(staged, /unrelated\.txt/);
+  assert.match(staged, /package\.json/);
   await fs.writeFile(path.join(cwd, 'package.json'), '{"type":"commonjs"}\n');
   const second = await seedProjectScaffold({ cwd, project: 'proj', git: async () => ({ stdout: '', stderr: '' }) });
   assert.equal(second.wrotePackage, false);
   assert.equal(JSON.parse(await fs.readFile(path.join(cwd, 'package.json'), 'utf8')).type, 'commonjs');
+  // dangling symlink must not be written through
+  const other = path.join(folder, 'outside-pkg.json');
+  await fs.rm(path.join(cwd, 'package.json'));
+  await fs.symlink(other, path.join(cwd, 'package.json'));
+  await assert.rejects(seedProjectScaffold({ cwd, project: 'proj', git: async () => ({ stdout: '', stderr: '' }) }), { code: 'scaffold_failed' });
+  await assert.rejects(fs.access(other), { code: 'ENOENT' });
 });
 
 test('permissionFlagSupport and permissionTestArgs document Node >=25 requirements', () => {

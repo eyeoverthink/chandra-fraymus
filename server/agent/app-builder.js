@@ -124,10 +124,11 @@ export function scaffoldPackageJson(name = 'app') {
 }
 export const SCAFFOLD_HINT = `SCAFFOLD HINT: package.json may already exist with "type":"module" and "test":"node --test" (seeded by the builder). Keep that type. Do not switch to CommonJS or require(). Write src/app.js as an ES module that exports createApp() returning an http.Server (import http from 'node:http'). Example shape:
   import http from 'node:http';
+  import { pathToFileURL } from 'node:url';
   export function createApp() {
     return http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); res.end('ok'); });
   }
-  if (import.meta.url === \`file://\${process.argv[1]}\`) createApp().listen(process.env.PORT || 0);
+  if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) createApp().listen(Number(process.env.PORT) || 0);
 Extend routes from the SPEC; keep files under ~150 lines.`;
 
 const TEST_PATH = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]s$/i;
@@ -285,7 +286,7 @@ export function closeBrackets(text) {
   return text.slice(0, end).replace(/[\s,]+$/, '') + stack.reverse().join('');
 }
 
-export function parseMilestonePlan(text, { project, maxMilestones = 5 } = {}) {
+export function parseMilestonePlan(text, { project, maxMilestones = 5, requireShape = maxMilestones >= 2 } = {}) {
   const raw = String(text ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/```(?:json)?/gi, '');
   const start = raw.indexOf('{'), end = raw.lastIndexOf('}');
   if (start < 0 || end <= start) fail('plan_invalid', 'The model did not return a JSON milestone plan');
@@ -303,27 +304,32 @@ export function parseMilestonePlan(text, { project, maxMilestones = 5 } = {}) {
     fail('plan_invalid', `The milestone plan is not valid JSON: ${firstError?.message ?? 'no object'}${at >= 0 ? ` (near: ${JSON.stringify(raw.slice(start + Math.max(0, at - 60), start + at + 20))})` : ''}`);
   }
   const list = parsed?.milestones;
-  if (!Array.isArray(list) || list.length < 1 || list.length > maxMilestones) fail('plan_invalid', `The plan needs 1–${maxMilestones} milestones`);
+  const minMilestones = requireShape ? Math.min(2, maxMilestones) : 1;
+  if (!Array.isArray(list) || list.length < minMilestones || list.length > maxMilestones) {
+    fail('plan_invalid', `The plan needs ${minMilestones}–${maxMilestones} milestones`);
+  }
   const milestones = list.map((m, index) => {
     if (!m || typeof m.title !== 'string' || !m.title.trim() || typeof m.goal !== 'string' || !m.goal.trim()) fail('plan_invalid', `Milestone ${index + 1} needs a title and a goal`);
+    if (!Array.isArray(m.paths) || !m.paths.length || m.paths.length > 32) fail('plan_invalid', `Milestone ${index + 1} needs 1–32 paths`);
     let kind = KINDS.has(m.kind) ? m.kind : index === 0 ? 'scaffold' : 'feature';
     // normalize order for small models that omit/mislabel kind: first = scaffold; last looks like tests → tests
     if (index === 0) kind = 'scaffold';
     else if (index === list.length - 1 && list.length >= 2) {
-      const blob = `${m.title}\n${m.goal}\n${(m.paths || []).join('\n')}`;
+      const blob = `${m.title}\n${m.goal}\n${m.paths.join('\n')}`;
       if (kind === 'tests' || kind === 'fix' || kind === 'scaffold' || /test/i.test(blob)) kind = 'tests';
     }
-    if (!Array.isArray(m.paths) || !m.paths.length || m.paths.length > 32) fail('plan_invalid', `Milestone ${index + 1} needs 1–32 paths`);
     const entries = normalizePlanEntries(m.paths.map(p => ({ path: `${project}/${String(p).replace(/^[\\/]+/, '').replace(/^\.\//, '')}`, ops: [...PLAN_OPS] })));
     return { index, title: m.title.trim().slice(0, 200), kind, goal: m.goal.trim().slice(0, 4000), paths: entries.map(e => `${e.path.slice(project.length + 1)}${e.folder ? '/' : ''}`), entries };
   });
   // Prefer a plan that can actually build: surface missing scaffold/tests paths as plan_invalid so the planner retries.
-  const paths = milestones.flatMap(m => m.paths).map(p => p.replace(/\\/g, '/'));
-  const hasPkg = paths.some(p => p === 'package.json' || /(^|\/)package\.json$/.test(p));
-  const hasApp = paths.some(p => /(^|\/)src\/app\.js$/.test(p) || p === 'src/' || /(^|\/)src\/$/.test(p));
-  const hasTests = paths.some(p => TEST_PATH.test(p) || p === 'test/' || p === 'tests/' || /(^|\/)tests?\/$/.test(p));
-  if (milestones.length >= 2 && (!hasPkg || !hasApp || !hasTests)) {
-    fail('plan_invalid', `The plan must cover package.json, src/app.js (or src/), and test/ across its milestones (got: ${paths.slice(0, 24).join(', ')})`);
+  if (requireShape) {
+    const paths = milestones.flatMap(m => m.paths).map(p => p.replace(/\\/g, '/'));
+    const hasPkg = paths.some(p => p === 'package.json');
+    const hasApp = paths.some(p => p === 'src/app.js' || p === 'src/');
+    const hasTests = paths.some(p => TEST_PATH.test(p) || p === 'test/' || p === 'tests/');
+    if (!hasPkg || !hasApp || !hasTests) {
+      fail('plan_invalid', `The plan must cover package.json, src/app.js (or src/), and test/ at the project root (got: ${paths.slice(0, 24).join(', ')})`);
+    }
   }
   return { name: typeof parsed.name === 'string' ? parsed.name.slice(0, 80) : project, milestones };
 }
@@ -376,39 +382,89 @@ export function describeBuild({ project, milestones, runTests, installDependenci
 }
 
 /**
+ * Write package.json only if absent, without following a symlink (O_EXCL|O_NOFOLLOW). Returns whether a new file was created.
+ * EEXIST means another process (or a pre-existing file/symlink) won the race — treat as already present.
+ */
+export async function writePackageJsonExclusive(pkgPath, contents) {
+  const { openSync, writeSync, closeSync, constants } = await import('node:fs');
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = openSync(pkgPath, flags, 0o644);
+    writeSync(fd, contents);
+    return true;
+  } catch (error) {
+    if (error.code === 'EEXIST' || error.code === 'ELOOP') return false;
+    throw error;
+  } finally {
+    if (fd !== undefined) try { closeSync(fd); } catch (error) { console.error('[app-builder] seed close:', error.message); }
+  }
+}
+
+/**
  * Deterministic project seed before the first model milestone. Avoids the CommonJS/`require is not defined` wipeouts
- * from a missing or wrong package.json. Idempotent: never overwrites an existing package.json.
+ * from a missing or wrong package.json. Idempotent: never overwrites an existing package.json. Failures throw (AgentError)
+ * so execute can mark the build failed before any model milestone runs.
  */
 export async function seedProjectScaffold({ cwd, project, policy = null, git = defaultGit } = {}) {
   const created = [];
+  const rootReal = await fs.realpath(cwd);
   for (const folder of ['src', 'test']) {
     const relative = `${project}/${folder}`;
     try {
       if (policy?.mkdir) await policy.mkdir(relative);
       else await fs.mkdir(path.join(cwd, folder), { recursive: true });
       created.push(`${folder}/`);
-    } catch (error) { console.error('[app-builder] seed mkdir:', error.message); }
+    } catch (error) {
+      fail('scaffold_failed', `Could not create ${relative}: ${String(error.message).slice(0, 200)}`);
+    }
   }
   const pkgPath = path.join(cwd, 'package.json');
   let wrotePackage = false;
-  try { await fs.access(pkgPath); }
-  catch {
+  let missing = false;
+  try {
+    const st = await fs.lstat(pkgPath);
+    if (st.isSymbolicLink()) fail('scaffold_failed', 'package.json is a symlink; refusing to seed through it');
+  } catch (error) {
+    if (error.code !== 'ENOENT') fail('scaffold_failed', `Could not inspect package.json: ${String(error.message).slice(0, 200)}`);
+    missing = true;
+  }
+  if (missing) {
     try {
-      await fs.writeFile(pkgPath, scaffoldPackageJson(project.split('/').pop() || 'app'), 'utf8');
-      wrotePackage = true;
-      created.push('package.json');
-    } catch (error) { console.error('[app-builder] seed package.json:', error.message); }
+      wrotePackage = await writePackageJsonExclusive(pkgPath, scaffoldPackageJson(project.split('/').pop() || 'app'));
+      if (wrotePackage) {
+        const writtenReal = await fs.realpath(pkgPath);
+        if (!writtenReal.startsWith(rootReal + path.sep) && writtenReal !== path.join(rootReal, 'package.json')) {
+          await fs.unlink(pkgPath).catch(() => {});
+          fail('scaffold_failed', 'package.json resolved outside the project folder after seed');
+        }
+        created.push('package.json');
+      }
+    } catch (error) {
+      if (error.code === 'scaffold_failed') throw error;
+      fail('scaffold_failed', `Could not write package.json: ${String(error.message).slice(0, 200)}`);
+    }
   }
   let commit = null;
-  if (wrotePackage || created.some(c => c.endsWith('/'))) {
+  const staged = created.filter(c => c === 'package.json' || c === 'src/' || c === 'test/');
+  if (staged.length) {
     try {
-      await git(['add', '-A'], cwd);
-      const status = (await git(['status', '--porcelain'], cwd)).stdout.trim();
-      if (status) {
-        await git(['commit', '-q', '--no-verify', '-m', 'Seed ESM package.json and folders'], cwd);
-        commit = (await git(['rev-parse', 'HEAD'], cwd)).stdout.trim();
+      // Stage only what this seed created — never git add -A (would commit unrelated pending work).
+      const toAdd = [];
+      if (created.includes('package.json')) toAdd.push('package.json');
+      if (created.includes('src/')) toAdd.push('src');
+      if (created.includes('test/')) toAdd.push('test');
+      if (toAdd.length) {
+        await git(['add', '--', ...toAdd], cwd);
+        const status = (await git(['status', '--porcelain', '--', ...toAdd], cwd)).stdout.trim();
+        if (status) {
+          await git(['commit', '-q', '--no-verify', '-m', 'Seed ESM package.json and folders'], cwd);
+          commit = (await git(['rev-parse', 'HEAD'], cwd)).stdout.trim();
+        }
       }
-    } catch (error) { console.error('[app-builder] seed commit:', error.message); }
+    } catch (error) {
+      fail('scaffold_failed', `Could not commit scaffold: ${String(error.message || error.stderr || error).slice(0, 200)}`);
+    }
   }
   return { created, wrotePackage, commit };
 }
@@ -572,16 +628,25 @@ Write every file the milestone lists. Write complete, working code with no place
     finally { if (request.model) { try { modelPool?.releaseModelSwap?.(request.model); } catch { /* advisory */ } } }
   }
   async function executeBuild(id, request, plan) {
+    const cancelled = () => running.get(id)?.cancelled || closing;
+    if (cancelled()) return update(id, { status: 'cancelled', result: { milestones: [], startedAt: Date.now() } });
     await policy.mkdir(request.project);
+    if (cancelled()) return update(id, { status: 'cancelled', result: { milestones: [], startedAt: Date.now() } });
     const cwd = (await policy.resolve(request.project, { directory: true })).path;
     const result = { milestones: [], startedAt: Date.now() };
     const save = changes => update(id, { ...changes, result });
+    if (cancelled()) return save({ status: 'cancelled' });
     let repo = true;
     try { await fs.lstat(path.join(cwd, '.git')); } catch { repo = false; }
     if (!repo) { await git(['init', '-q'], cwd); result.git = { initialized: true }; }
+    if (cancelled()) return save({ status: 'cancelled' });
     // Seed ESM package.json + src/test folders before the model runs (r4: CommonJS/missing package.json cancelled tests).
-    result.scaffold = await seedProjectScaffold({ cwd, project: request.project, policy, git });
-    const cancelled = () => running.get(id)?.cancelled || closing;
+    try {
+      result.scaffold = await seedProjectScaffold({ cwd, project: request.project, policy, git });
+    } catch (error) {
+      return save({ status: 'failed', error: `${error.code ?? 'scaffold_failed'}: ${String(error.message).slice(0, 500)}` });
+    }
+    if (cancelled()) return save({ status: 'cancelled' });
     const approvedPaths = [...new Set(plan.milestones.flatMap(m => m.paths))];
     const usage = result.usage = { inputTokens: 0, outputTokens: 0, runs: 0 };
     function addUsage(u) { usage.runs++; usage.inputTokens += Number(u?.inputTokens) || 0; usage.outputTokens += Number(u?.outputTokens) || 0; }

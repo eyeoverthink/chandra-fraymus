@@ -277,9 +277,10 @@ test('a milestone whose declared files all existed already may change nothing; a
 
 test('a plan with a stray closing bracket still parses; a broken one names where it broke', async () => {
   const { parseMilestonePlan } = await import('../server/agent/app-builder.js');
-  assert.equal(parseMilestonePlan('{"milestones":[{"title":"a","goal":"b","paths":["src/"]}]}]}', { project: 'p' }).milestones.length, 1);
-  assert.equal(parseMilestonePlan('{"name":"x","milestones":[{"title":"a","goal":"b","paths":["src/"]}]', { project: 'p' }).milestones.length, 1);   // missing final brace (seen live)
-  assert.throws(() => parseMilestonePlan('{"milestones":[{"title":"a" "goal":"b"}]}', { project: 'p' }), error => error.code === 'plan_invalid' && /near:/.test(error.message));
+  // JSON-recovery cases: requireShape false so a one-milestone fragment still exercises the bracket closer
+  assert.equal(parseMilestonePlan('{"milestones":[{"title":"a","goal":"b","paths":["src/"]}]}]}', { project: 'p', maxMilestones: 1, requireShape: false }).milestones.length, 1);
+  assert.equal(parseMilestonePlan('{"name":"x","milestones":[{"title":"a","goal":"b","paths":["src/"]}]', { project: 'p', maxMilestones: 1, requireShape: false }).milestones.length, 1);   // missing final brace (seen live)
+  assert.throws(() => parseMilestonePlan('{"milestones":[{"title":"a" "goal":"b"}]}', { project: 'p', maxMilestones: 1, requireShape: false }), error => error.code === 'plan_invalid' && /near:/.test(error.message));
 });
 
 test('the data folder in use (CHANDRA_DATA_DIR) is refused too, and the shared isSecretPath list is asked', async t => {

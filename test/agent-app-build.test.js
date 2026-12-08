@@ -284,9 +284,9 @@ test('app builder: a two-milestone plan writes files under one approval, commits
 });
 
 test('milestone plans are validated: paths stay in the project and secrets are refused', () => {
-  const good = parseMilestonePlan('{"milestones":[{"title":"a","goal":"b","paths":["src/","./package.json"]}]}', { project: 'app' });
+  const good = parseMilestonePlan('{"milestones":[{"title":"a","goal":"b","paths":["src/","./package.json"]}]}', { project: 'app', maxMilestones: 1, requireShape: false });
   assert.deepEqual(good.milestones[0].paths, ['package.json', 'src/']);
-  assert.throws(() => parseMilestonePlan('{"milestones":[{"title":"a","goal":"b","paths":[".env"]}]}', { project: 'app' }), { code: 'path_denied' });
-  assert.throws(() => parseMilestonePlan('{"milestones":[{"title":"a","goal":"b","paths":["../x"]}]}', { project: 'app' }), { code: 'path_denied' });
+  assert.throws(() => parseMilestonePlan('{"milestones":[{"title":"a","goal":"b","paths":[".env"]}]}', { project: 'app', maxMilestones: 1, requireShape: false }), { code: 'path_denied' });
+  assert.throws(() => parseMilestonePlan('{"milestones":[{"title":"a","goal":"b","paths":["../x"]}]}', { project: 'app', maxMilestones: 1, requireShape: false }), { code: 'path_denied' });
   assert.throws(() => parseMilestonePlan('no json here', { project: 'app' }), { code: 'plan_invalid' });
 });
