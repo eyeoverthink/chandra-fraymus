@@ -1,0 +1,4 @@
+{
+  "name": "hello-api",
+  "spec": "Build a tiny Node ESM HTTP API. src/app.js must export createApp() returning an http.Server. GET /health returns JSON {\"ok\":true}. Use only Node built-ins. Include node:test coverage that listens on port 0 and fetches /health."
+}
