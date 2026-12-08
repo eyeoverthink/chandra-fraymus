@@ -86,7 +86,14 @@ export const sandboxedRunsActive = () => sandboxed;
 // No cookie is ever issued while a sandboxed child runs, so a child cannot collect one.
 export const UI_COOKIE = 'chandra_ui';
 export const UI_PAIR_PARAM = 'pair';
-export const uiPairingRequired = (env = process.env) => env.CHANDRA_UI_PAIRING === '1';
+// Gauntlet r7 M-2 (2026-12-08): pairing is ON by default when NODE_ENV=production (CHANDRA_UI_PAIRING=0 turns it off
+// explicitly); in development it stays opt-in (CHANDRA_UI_PAIRING=1), so `npm run dev` behaves as before.
+export const uiPairingRequired = (env = process.env) => {
+  const flag = env.CHANDRA_UI_PAIRING;
+  if (flag === '1') return true;
+  if (flag === '0') return false;
+  return env.NODE_ENV === 'production';
+};
 
 /** This boot's cookie value (HMAC of the operator secret, so the secret itself never reaches the browser). */
 export function uiCookieValue() {
@@ -116,7 +123,7 @@ export function uiCookieIssueProblem(req) {
   let pair = null;
   try { pair = new URL(String(req?.originalUrl || req?.url || '/'), 'http://x').searchParams.get(UI_PAIR_PARAM); } catch { /* bad URL */ }
   const given = req?.headers?.[OPERATOR_HEADER] ?? pair;
-  return given != null && operatorSecretMatches(String(given)) ? null : 'CHANDRA_UI_PAIRING=1: open the pairing link (node scripts/ui-pair-url.mjs)';
+  return given != null && operatorSecretMatches(String(given)) ? null : 'pairing is on (CHANDRA_UI_PAIRING=1, or NODE_ENV=production unless CHANDRA_UI_PAIRING=0): open the pairing link (node scripts/ui-pair-url.mjs)';
 }
 /** The Set-Cookie header value for Chandra's page (session cookie, whole site, HttpOnly, SameSite=Strict). */
 export function uiCookieHeader() {

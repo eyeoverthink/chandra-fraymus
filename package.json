@@ -26,6 +26,7 @@
     "better-sqlite3": "^12.4.1",
     "express": "^4.21.2",
     "imapflow": "2.12.2",
+    "lighthouse": "13.7.0",
     "multer": "^2.5.0",
     "nodemailer": "10.6.3",
     "parse5": "8.0.1",
@@ -37,8 +38,7 @@
   },
   "devDependencies": {
     "axe-core": "4.14.1",
-    "concurrently": "^9.2.1",
-    "lighthouse": "12.8.2"
+    "concurrently": "^9.2.1"
   },
   "allowScripts": {
     "better-sqlite3@12.11.1": true
