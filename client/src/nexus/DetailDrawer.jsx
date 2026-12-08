@@ -11,6 +11,7 @@ import VertisoPanel from '../panels/VertisoPanel.jsx';
 import OutlierPanel from '../panels/OutlierPanel.jsx';
 import DeployPanel from '../panels/DeployPanel.jsx';
 import SiteCms from '../panels/SiteCms.jsx';
+import AppBuilds from '../panels/AppBuilds.jsx';
 import BusPanel from '../panels/BusPanel.jsx';
 import HealthPanel from '../panels/HealthPanel.jsx';
 import MediaPanel from '../panels/MediaPanel.jsx';
@@ -74,6 +75,7 @@ const PANELS = {
   commerce: { component: CommercePanel, label: 'Commerce Pipelines' },
   deploy: { component: DeployPanel, label: 'Deploy-as-API' },
   'site-cms': { component: SiteCms, label: 'Site CMS' },
+  'app-builds': { component: AppBuilds, label: 'App Builds' },
   automations: { component: AutomationsPanel, label: 'Automations' },
   mcp: { component: McpPanel, label: 'MCP Gateway' },
   browser: { component: BrowserPanel, label: 'Browser' },

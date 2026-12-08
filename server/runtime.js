@@ -656,6 +656,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   app.get('/api/agent/apps', (_req, res) => res.json({ builds: appBuilder.list() }));
   app.post('/api/agent/apps', route(async (req, res) => res.status(201).json(await appBuilder.create(req.body))));
   app.get('/api/agent/apps/:id', route((req, res) => res.json(knownBuild(req.params.id))));
+  app.get('/api/agent/apps/:id/git', route(async (req, res) => { knownBuild(req.params.id); res.json(await appBuilder.gitLog(req.params.id)); }));
   app.post('/api/agent/apps/:id/approve', route((req, res) => { knownBuild(req.params.id); res.json(appBuilder.approve(req.params.id, req.body, { decidedBy: req.principal?.userId || 'local' })); }));
   app.post('/api/agent/apps/:id/cancel', route((req, res) => { knownBuild(req.params.id); res.json(appBuilder.cancel(req.params.id)); }));
   app.post('/api/agent/assets', route(async (req, res) => {
