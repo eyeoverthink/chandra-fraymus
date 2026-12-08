@@ -11,7 +11,7 @@ const store = await import('../server/viral/store.js');
 const { createRadar } = await import('../server/viral/radar.js');
 const { installViralRoutes, startViralEngine, stopViralEngine } = await import('../server/viral/index.js');
 const { registerCapability, getCapability } = await import('../server/skins/capabilities.js');
-const { getReceipt } = await import('../server/fleet/receipts.js');
+const { getReceipt, verifyReceipt } = await import('../server/fleet/receipts.js');
 const { createToken, requireScopedApiAuth, apiScopeFor } = await import('../server/mcp/auth.js');
 
 // Each test runs at its own clock, 12 h apart, so one test's signals never fall in another's window.
@@ -108,6 +108,16 @@ test('a blocked-category topic ends as a draft flagged blocked and never reaches
     assert.equal(JSON.parse(r.publish_result).drafted, false);
   }
   assert.equal(posts, 0, 'publish.post never called');
+  // fix round 1: the blocked draft still carries signed verdicts
+  const rc = getReceipt(rows[0].receipt_id);
+  assert.equal(rc.kind, 'skin.keyframe');
+  const d = JSON.parse(rc.deliverable);   // the signed payload (bound by statement.deliverableSha256)
+  assert.equal(d.beatId, 'judge.draft');
+  assert.equal(d.outcome.category, 'tragedy/disaster');
+  assert.equal(d.outcome.blocked, true);
+  assert.deepEqual(d.verdicts.find(v => v.id === 'safe'), { id: 'safe', kind: 'rule', pass: false, blocked: true, category: 'tragedy/disaster' });
+  assert.equal(verifyReceipt(rc.receipt, rc.deliverable).ok, true);
+  assert.ok(rows.every(r => r.receipt_id === rows[0].receipt_id));
   assert.equal(make.calls.length, 1, 'a re-take cannot fix a blocked topic, so it is not re-made');
 });
 
@@ -226,7 +236,7 @@ test('POST /api/viral/settings: run token 403, admin 200; GET routes read', asyn
   }
 });
 
-test('with CHANDRA_VIRAL unset no timer is started and nothing is fetched; with it set the 5 min radar starts', () => {
+test('with CHANDRA_VIRAL unset no timer is started and nothing is fetched; with it set the 5 min radar starts', async () => {
   const timers = { set: [], cleared: [], setInterval(fn, ms) { const h = { fn, ms, unref() {} }; timers.set.push(h); return h; }, clearInterval(h) { timers.cleared.push(h); } };
   const off = startViralEngine({ env: {}, timers });
   assert.equal(off.started, false);
@@ -235,7 +245,7 @@ test('with CHANDRA_VIRAL unset no timer is started and nothing is fetched; with 
   assert.equal(on.started, true);
   assert.equal(timers.set.length, 1);
   assert.equal(timers.set[0].ms, 300_000);
-  stopViralEngine();
+  await stopViralEngine();
   assert.equal(timers.cleared.length, 1);
 });
 
@@ -257,4 +267,117 @@ test('capabilities: the skin names all resolve; radar.scan is network external; 
   const post = skin.beats.find(b => b.id === 'post');
   assert.equal(post.when, 'score >= inputs.threshold && all_gates_passed && !category_blocked');
   assert.equal(post.else, 'draft');
+});
+
+// ── fix round 1 ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+test('novelty: a second topic whose hook repeats an earlier one fails judge.novelty and stays a draft', async () => {
+  const now = clock();
+  const hook = 'A calm look at what people are flying this week';
+  const calls = [];
+  const make = async (topic, opts) => { calls.push(topic.key); return { hook, hooks: [hook], captions: Object.fromEntries(opts.platforms.map(p => [p, hook])), notes: [],
+    video: { path: 'v.mp4', ok: true, problems: [], checks: [] }, sources: [], sourceTitles: [topic.label, ...topic.signals.map(s => s.title)] }; };
+  const t1 = 'Paper kite workshop fills the town library', t2 = 'Harbour wind festival adds night flights';
+  const radar = createRadar({ sources: [src('hn-n', [t1, t2]), src('bsky-n', [t1, t2])], getSettings: settings(), makePack: make, pool, now });
+  await radar.scan(); await radar.idle();
+  const outcomes = [t1, t2].map(t => JSON.parse(autoRows(t)[0].optimized_content));
+  const passed = outcomes.filter(o => o.gatesPassed), failed = outcomes.filter(o => !o.gatesPassed);
+  assert.equal(passed.length, 1, 'the first hook is new');
+  assert.equal(failed.length, 1, 'the repeat is caught');
+  const orig = failed[0].verdicts.find(v => v.id === 'original');
+  assert.equal(orig.pass, false);
+  assert.match(orig.reasons.join(' '), /too close to existing posts/);
+  assert.equal(failed[0].outcome, 'draft');
+});
+
+test('markSource honours Retry-After when longer than the doubling (capped at 60 min)', () => {
+  const T = 5_000_000;
+  const e = Object.assign(new Error('429'), { rateLimited: true, retryAfterMs: 600_000 });
+  assert.equal(store.markSource('ra-a', { ok: false, error: e, now: T }).backoffUntil - T, 600_000);
+  assert.equal(store.markSource('ra-b', { ok: false, error: Object.assign(new Error('429'), { retryAfterMs: 1_000 }), now: T }).backoffUntil - T, 60_000, 'a shorter Retry-After keeps the doubling');
+  assert.equal(store.markSource('ra-c', { ok: false, error: Object.assign(new Error('429'), { retryAfterMs: 9e9 }), now: T }).backoffUntil - T, 3_600_000, 'capped');
+});
+
+test('radar.scan outside the radar run refuses with a named error, so runSkin cannot bypass the queue', async () => {
+  createRadar({ sources: [], getSettings: settings(), makePack: fakeMake(), pool, now: clock() });
+  await assert.rejects(getCapability('radar.scan')({}), /radar\.scan is radar-only/);
+  const { runSkin } = await import('../server/skins/runtime.js');
+  const { loadSkin } = await import('../server/skins/schema.js');
+  const r = await runSkin(loadSkin(new URL('../skins/viral-engine.skin.json', import.meta.url)), { threshold: 0 });
+  assert.equal(r.status, 'failed');
+  assert.match(r.error, /radar\.scan is radar-only/);
+});
+
+test('YouTube has a daily unit budget (100 per search, resets at UTC midnight) shown in the radar view', async () => {
+  let t = Date.UTC(2031, 0, 1, 1, 0, 0);
+  const now = () => t;
+  const titles = Array.from({ length: 12 }, (_, i) => `Quasar${i} widget${i} report${i}`);
+  const yt = { SOURCE_NAME: 'youtube', RATE: { minIntervalMs: 0 }, calls: [], async fetchSignals({ triggers }) { yt.calls.push(triggers.length); return []; } };
+  // fresh items every poll, so the candidates stay inside the recent window
+  let poll = 0;
+  const fresh = { SOURCE_NAME: 'hn-q', RATE: { minIntervalMs: 0 }, async fetchSignals() { poll++; return titles.map((x, i) => ({ source: 'hn-q', topicText: 'q', title: x, url: `https://q.example/${poll}/${i}`, metrics: {} })); } };
+  const radar = createRadar({ sources: [fresh, yt], getSettings: settings({ threshold: 100 }), makePack: fakeMake(), pool, now, keys: { youtube: 'k' }, youtubeDailyUnits: 2_500 });
+  await radar.scan();
+  assert.deepEqual(radar.view().youtube, { dailyUnits: 2_500, used: 1_000, remaining: 1_500, unitsPerSearch: 100, resetsAt: Date.UTC(2031, 0, 2) });
+  t += 31 * 60_000; await radar.scan();
+  t += 31 * 60_000; await radar.scan();
+  assert.deepEqual(yt.calls, [10, 10, 5], 'the last call only gets what is left');
+  t += 31 * 60_000; const c = await radar.scan();
+  assert.deepEqual(yt.calls, [10, 10, 5]);
+  assert.equal(c.sources.youtube.skipped, 'daily quota');
+  assert.equal(radar.view().youtube.remaining, 0);
+  t = Date.UTC(2031, 0, 2, 0, 5); await radar.scan();
+  assert.deepEqual(yt.calls, [10, 10, 5, 10], 'a new UTC day has a new budget');
+  await radar.idle();
+  // GET /api/viral/radar shows the remaining budget
+  const routes = await import('../server/viral/routes.js');
+  const app = express(); routes.installViralRoutes(app, { getRadar: () => radar, enabled: () => true });
+  const server = await new Promise(r => { const sv = app.listen(0, '127.0.0.1', () => r(sv)); });
+  try {
+    const body = await (await fetch(`http://127.0.0.1:${server.address().port}/api/viral/radar`)).json();
+    assert.equal(body.youtube.remaining, 1_500);
+    assert.equal(body.youtube.dailyUnits, 2_500);
+  } finally { server.closeAllConnections?.(); await new Promise(r => server.close(r)); }
+});
+
+test('each cycle prunes radar_signals older than 2x the baseline, in bounded slices, through the seen_at index', async () => {
+  const now = clock(), t = now();
+  const { BASELINE_MS } = await import('../server/viral/score.js');
+  store.saveSignals([
+    { source: 'prune', topicText: 'p', title: 'old one', url: 'https://prune.example/old1', metrics: {}, seenAt: t - 2 * BASELINE_MS - 60_000 },
+    { source: 'prune', topicText: 'p', title: 'old two', url: 'https://prune.example/old2', metrics: {}, seenAt: t - 2 * BASELINE_MS - 120_000 },
+    { source: 'prune', topicText: 'p', title: 'recent', url: 'https://prune.example/new', metrics: {}, seenAt: t - BASELINE_MS },
+  ]);
+  const radar = createRadar({ sources: [src('hn-p', ['Prune cycle story about kites'])], getSettings: settings({ threshold: 100 }), makePack: fakeMake(), pool, now });
+  await radar.scan(); await radar.idle();
+  const left = db.prepare("SELECT url FROM radar_signals WHERE source = 'prune'").all().map(r => r.url);
+  assert.deepEqual(left, ['https://prune.example/new']);
+  // bounded: one call deletes at most `limit` rows
+  store.saveSignals([1, 2, 3].map(i => ({ source: 'prune2', topicText: 'p', title: `o${i}`, url: `https://prune.example/b${i}`, metrics: {}, seenAt: 10 + i })));
+  assert.equal(store.pruneSignals(100, 2), 2);
+  assert.equal(store.pruneSignals(100, 2), 1);
+  const plan = db.prepare('EXPLAIN QUERY PLAN SELECT id FROM radar_signals WHERE seen_at < ? ORDER BY seen_at LIMIT ?').all(1, 5000).map(r => r.detail).join(' | ');
+  assert.match(plan, /idx_radar_signals_seen/);
+});
+
+test('stop() resolves only after the cycle and the render in flight finish; nothing runs after it', async () => {
+  const now = clock();
+  const title = 'Slow render of the twin kite flight';
+  let finished = false;
+  const base = fakeMake();
+  const make = async (topic, opts) => { await new Promise(r => setTimeout(r, 80)); const p = await base(topic, opts); finished = true; return p; };
+  const a = src('hn-s', [title]), b = src('bsky-s', [title]);
+  const radar = createRadar({ sources: [a, b], getSettings: settings(), makePack: make, pool, now });
+  const { startRadar } = await import('../server/viral/radar.js');
+  const timers = { setInterval: () => ({ unref() {} }), clearInterval() {} };
+  const h = startRadar({ radar, timers });
+  await radar.scan();
+  assert.equal(finished, false, 'the render is still going');
+  const stopped = h.stop();
+  assert.ok(stopped instanceof Promise);
+  await stopped;
+  assert.equal(finished, true);
+  assert.ok(autoRows(title).length >= 1, 'its drafts were written before stop resolved');
+  await radar.scan();
+  assert.equal(a.calls, 1, 'no polling after stop');
 });

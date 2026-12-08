@@ -24,7 +24,12 @@ export function startViralEngine({ env = process.env, ...opts } = {}) {
   return { started: true };
 }
 
-export function stopViralEngine() { if (running) { running.stop(); running = null; } }
+/** Stop the radar; resolves when the cycle and the pack being made have finished (no new ones start). */
+export function stopViralEngine() {
+  if (!running) return Promise.resolve();
+  const r = running; running = null;
+  return r.stop();
+}
 
 export function installViralRoutes(app) {
   installRoutes(app, { getRadar: () => radar, enabled: () => !!running });

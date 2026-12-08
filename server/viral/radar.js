@@ -14,7 +14,8 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import { saveSignals, signalsSince, markSource, sourceStatus, getViralSettings } from './store.js';
+import { saveSignals, signalsSince, markSource, sourceStatus, getViralSettings, pruneSignals, quotaUsed, addQuotaUsed, utcDay } from './store.js';
+import { mintKeyframe } from '../skins/keyframes.js';
 import { clusterSignals, scoreTopic, DEFAULT_WEIGHTS, WINDOW_MS, BASELINE_MS } from './score.js';
 import { judgeCorroborated, judgeBlockedCategories, judgeNovelty, judgeOnVoice, MIN_SOURCES, MIN_NOVELTY, MIN_ON_VOICE } from './judges.js';
 import { makeTrendPack, PackQueue } from './make-pack.js';
@@ -32,6 +33,12 @@ import * as googleTrends from './sources/google-trends.js';
 import * as youtube from './sources/youtube.js';
 
 export const RADAR_INTERVAL_MS = 300_000, YOUTUBE_EVERY_MS = 1_800_000, YOUTUBE_TOP = 10;
+// YouTube Data API: search.list costs 100 units; the default project quota is 10,000 a day (reset at midnight Pacific;
+// the budget here resets at UTC midnight and stays under it). Top 10 every 30 min would want ~48,000, so calls stop
+// for the day once the budget is spent.
+export const YOUTUBE_DAILY_UNITS = 9_000, YOUTUBE_SEARCH_UNITS = 100;
+// radar_signals rows older than twice the scoring baseline are pruned, a bounded slice per cycle
+export const PRUNE_AFTER_MS = 2 * BASELINE_MS;
 export const DEFAULT_SKIN_PATH = 'skins/viral-engine.skin.json';
 export const DEFAULT_SOURCES = Object.freeze([hn, bluesky, reddit, rss, googleTrends, youtube]);
 const MAX_TOPICS = 200;
@@ -60,21 +67,21 @@ const publicTopic = t => ({
 
 /**
  * @param deps { sources, getSettings, makePack(topic, opts), pool, now, keys, outbox, skinPath, outDir,
- *               youtubeEveryMs, maxPerHour }
+ *               youtubeEveryMs, youtubeDailyUnits, maxPerHour }
  */
 export function createRadar(deps = {}) {
   const {
     sources = DEFAULT_SOURCES, getSettings = () => ({ ...DEFAULT_SETTINGS, ...(getViralSettings() || {}) }),
     makePack = makeTrendPack, pool = poolChat, now = Date.now, keys = envKeys(), outbox = liveOutbox,
     skinPath = DEFAULT_SKIN_PATH, outDir = join(DATA_DIR, 'viral', 'packs'), youtubeEveryMs = YOUTUBE_EVERY_MS,
-    maxPerHour,
+    youtubeDailyUnits = YOUTUBE_DAILY_UNITS, maxPerHour,
   } = deps;
   const ytSources = sources.filter(s => s.SOURCE_NAME === 'youtube');
   const openSources = sources.filter(s => s.SOURCE_NAME !== 'youtube');
   const lastRun = new Map();
   let lastYoutube = -Infinity, inflight = null, lastCycle = null, topics = [], sourceView = [];
   const recentHooks = [];
-  let queue = null;
+  let queue = null, closed = false;
   const resolvedSkinPath = /^(?:[a-z]:)?[\\/]/i.test(skinPath) ? skinPath : join(PROJECT_ROOT, skinPath);
 
   const settingsNow = () => {
@@ -115,14 +122,27 @@ export function createRadar(deps = {}) {
 
   async function cycle() {
     const t = now(), settings = settingsNow(), report = [], bySource = {};
+    if (closed) return lastCycle || { at: t, ok: true, idle: 'stopped' };
+    pruneSignals(t - PRUNE_AFTER_MS);
     if (!settings.triggers.length) { lastCycle = { at: t, ok: true, idle: 'no triggers set' }; return { ...lastCycle, topics: 0, sources: {} }; }
     for (const src of openSources) bySource[src.SOURCE_NAME] = await poll(src, settings.triggers, t, report);
     let scored = scoreAll(settings, t);
     if (ytSources.length && scored.length && t - lastYoutube >= youtubeEveryMs) {
       lastYoutube = t;
-      const top = scored.slice(0, YOUTUBE_TOP).map(x => ({ kind: 'keyword', value: x.label }));
-      for (const src of ytSources) bySource[src.SOURCE_NAME] = await poll(src, top, t, report);
-      scored = scoreAll(settings, t);
+      let ran = false;
+      for (const src of ytSources) {
+        const name = src.SOURCE_NAME;
+        if (!keys.youtube) { report.push({ source: name, skipped: 'no key' }); bySource[name] = { skipped: 'no key' }; continue; }
+        const left = youtubeBudget(t).remaining;
+        const n = Math.min(YOUTUBE_TOP, scored.length, Math.floor(left / YOUTUBE_SEARCH_UNITS));
+        if (n <= 0) { report.push({ source: name, skipped: 'daily quota' }); bySource[name] = { skipped: 'daily quota' }; continue; }
+        const top = scored.slice(0, n).map(x => ({ kind: 'keyword', value: x.label }));
+        const r = await poll(src, top, t, report);
+        bySource[name] = r;
+        // a call that was made spends its units even when it failed
+        if (!r.skipped) { addQuotaUsed(name, utcDay(t), n * YOUTUBE_SEARCH_UNITS); ran = true; }
+      }
+      if (ran) scored = scoreAll(settings, t);
     }
     topics = scored; sourceView = report;
     const q = getQueue(settings);
@@ -141,6 +161,11 @@ export function createRadar(deps = {}) {
     return inflight;
   }
 
+  function youtubeBudget(t = now()) {
+    const day = utcDay(t), used = quotaUsed('youtube', day);
+    return { dailyUnits: youtubeDailyUnits, used, remaining: Math.max(0, youtubeDailyUnits - used), unitsPerSearch: YOUTUBE_SEARCH_UNITS, resetsAt: (day + 1) * 86_400_000 };
+  }
+
   // ── making and judging: the skin, one topic at a time ──────────────────────────────────────────────────────────
   function getQueue(settings) {
     if (!queue) queue = new PackQueue({ threshold: settings.threshold, make: topic => runTopic(topic), now, ...(maxPerHour ? { maxPerHour } : {}) });
@@ -149,6 +174,7 @@ export function createRadar(deps = {}) {
   }
 
   async function runTopic(topic) {
+    if (closed) throw new Error('the radar is stopped');
     const settings = settingsNow();
     const skin = loadSkin(resolvedSkinPath);
     const inputs = { niche: settings.niche, triggers: settings.triggers, threshold: settings.threshold, voice: settings.voice, platforms: Array.isArray(settings.platforms) ? settings.platforms : [] };
@@ -167,7 +193,13 @@ export function createRadar(deps = {}) {
       verdicts: verdicts.map(v => ({ id: v.id, kind: v.kind, pass: v.pass, ...(typeof v.score === 'number' ? { score: v.score } : {}), reasons: v.reasons })),
       parts: topic.parts, hook: pack.hook, hooks: pack.hooks, video: pack.video?.path || null, sources: pack.sources || [], notes: pack.notes || [],
     };
-    const receiptId = r.keyframes.length ? r.keyframes[r.keyframes.length - 1] : null;
+    // every draft carries signed verdicts: when the skin minted no keyframe (a failed or blocked judge), mint one here
+    let receiptId = r.keyframes.length ? r.keyframes[r.keyframes.length - 1] : null;
+    if (!receiptId) {
+      const signed = verdicts.map(v => (v === blockedV ? { ...v, category } : v));
+      receiptId = mintKeyframe({ skinId: skin.id, beatId: 'judge.draft', itemKey: item.key, verdicts: signed, take: item.take, now,
+        outcome: { status: 'draft', gatesPassed, blocked: !!blockedV, ...(category ? { category } : {}) } }) || null;
+    }
     const platforms = packPlatforms(inputs.platforms);
     const rows = platforms.map(p => outbox().saveAutoDraft({
       platform: p, trend: topic.label, score: topic.score, receiptId, title: pack.hook, text: pack.captions?.[p] || pack.hook, content,
@@ -182,7 +214,8 @@ export function createRadar(deps = {}) {
   const topicOf = ctx => ctx.prev?.topic;
   const defs = [
     { name: 'radar.scan', network: 'external', description: 'Scan the open trend sources (official APIs and feeds) and return candidate topics.',
-      impl: async () => { const s = scope.getStore(); if (s?.topics) return s.topics; await scan(); return topics; } },
+      // only inside the radar's own run: a direct runSkin would otherwise make packs for every topic past the queue cap
+      impl: async () => { const s = scope.getStore(); if (s?.topics) return s.topics; throw new Error('radar.scan is radar-only: topics reach the skin through the radar queue'); } },
     { name: 'radar.score', network: 'local', description: 'Score one candidate topic 0-100 with explainable parts.',
       impl: async ctx => {
         const t = ctx.prev;
@@ -206,7 +239,7 @@ export function createRadar(deps = {}) {
     { name: 'judge.blockedCategories', network: 'local', description: 'Rule gate: tragedy, health, elections, breaking crime and minors are never auto-posted.',
       impl: async ctx => judgeBlockedCategories(topicOf(ctx), packOf(ctx)) },
     { name: 'judge.novelty', network: 'local', description: 'Rule gate: no facts beyond the sources, wording not copied from recent posts.',
-      impl: async ctx => { const p = packOf(ctx); return judgeNovelty(p, { sourceTexts: p?.sourceTitles || [], recentPosts: recentHooks.filter(h => h !== p?.hook), min: Math.max(MIN_NOVELTY, Number(ctx.min) || 0) }); } },
+      impl: async ctx => { const p = packOf(ctx); return judgeNovelty(p, { sourceTexts: p?.sourceTitles || [], recentPosts: [...recentHooks], min: Math.max(MIN_NOVELTY, Number(ctx.min) || 0) }); } },
     { name: 'media.checks', network: 'local', description: 'Rule gate: the 9:16 video exists and passed its measured checks (safe zone, loudness).',
       impl: async ctx => mediaChecks(packOf(ctx)) },
     { name: 'model.rubric', network: 'local', description: 'Model gate: on-voice score from the local model pool (judgeOnVoice).',
@@ -222,7 +255,10 @@ export function createRadar(deps = {}) {
     scan, registerCapabilities, defs,
     /** Resolves when no pack is being made. */
     async idle() { while (inflight) await inflight; while (queue?.running) await queue.idle(); },
-    view() { return { lastCycle, topics: topics.map(publicTopic), sources: sourceView, queue: queue ? queue.status() : null }; },
+    /** No new cycles or packs after this; resolves when the cycle and the pack in flight are finished. */
+    close() { closed = true; return this.idle(); },
+    youtubeBudget,
+    view() { return { lastCycle, topics: topics.map(publicTopic), sources: sourceView, queue: queue ? queue.status() : null, youtube: youtubeBudget(), stopped: closed }; },
   };
 }
 
@@ -243,12 +279,12 @@ export function mediaChecks(pack) {
 
 /**
  * Start the 5-minute radar. Single flight: a tick while a cycle runs joins it. `timers` is injectable for tests.
- * @returns {{ stop(), radar }}
+ * @returns {{ stop(): Promise, radar }} stop() resolves when the cycle and the render in flight have finished
  */
 export function startRadar({ intervalMs = RADAR_INTERVAL_MS, youtubeEveryMs = YOUTUBE_EVERY_MS, skinPath = DEFAULT_SKIN_PATH, timers = globalThis, radar, ...deps } = {}) {
   const r = radar || createRadar({ ...deps, youtubeEveryMs, skinPath });
   const h = timers.setInterval(() => { r.scan().catch(e => console.error('[viral] radar:', e.message)); }, intervalMs);
   h?.unref?.();
   let stopped = false;
-  return { radar: r, stop() { if (stopped) return; stopped = true; timers.clearInterval(h); } };
+  return { radar: r, stop() { if (!stopped) { stopped = true; timers.clearInterval(h); } return r.close(); } };
 }

@@ -415,7 +415,8 @@ async function stop() {
   try { stopDaemon(); } catch (e) { console.error('shutdown: daemon stop failed:', e.message); }
   try { getCTRNN().stop(); } catch (e) { console.error('shutdown: ctrnn stop failed:', e.message); }
   try { stopReaTools(); } catch (e) { console.error('shutdown: REA stop failed:', e.message); }
-  try { stopViralEngine(); } catch (e) { console.error('shutdown: viral radar stop failed:', e.message); }
+  // the radar's cycle and render in flight finish before the database closes; at most 30 s so shutdown cannot hang
+  try { let to; await Promise.race([stopViralEngine().finally(() => clearTimeout(to)), new Promise(r => { to = setTimeout(() => { console.error('shutdown: viral radar still busy after 30 s; going on'); r(); }, 30_000); to.unref?.(); })]); } catch (e) { console.error('shutdown: viral radar stop failed:', e.message); }
   try { await closeBrowser(); } catch (e) { console.error('shutdown: browser close failed:', e.message); }
   try { stopNomadBridge(); } catch (e) { console.error('shutdown: NOMAD bridge stop failed:', e.message); }
   try { stopLibrarySync(); } catch (e) { console.error('shutdown: Library sync stop failed:', e.message); }
