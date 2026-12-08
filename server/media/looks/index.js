@@ -41,6 +41,7 @@ import { noteMedia, mediaMetaFor } from '../media-meta.js';
 import { addSoundPass, BEDS } from '../sound-pass.js';
 import { conformLength, probeDuration, CONFORM_TOLERANCE } from '../conform.js';
 import { planEdit, runEdit, describeSteps } from './edit-clip.js';
+import { shotNeeds } from './shot-presence.js';
 import { faceReady, faceFeatures, faceVerdict, consistentSet, summarise, sampleFrames, refsOf, MIN_REFS, FACE_MATCH, FACE_DIFFERENT, MIN_FACE_PX } from './face-id.js';
 import { shotMessages, checkShots, withFraming, shotCount, FILM_MIN, FILM_MAX } from './shortfilm-plan.js';
 import { sheetPrompts, frontPrompt, splitFigures, cropBox, readView, judgeView, facingOf, colourExactness, bleedGuard, readScene, sceneAgrees, turnPrompt, turnSeed, turnRounds } from './turnaround.js';
@@ -1202,7 +1203,10 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
     // or the motion model invents one when they turn (Last Tram shot 3 asked for "her face in the reflection of the window")
     const faceFirst = C.find(x => x.kind === 'character');
     const needFaceMissing = [];
-    const needFace = new Set(todo.filter(i => redoSet.has(i + 1) && saved?.filmed?.[i]?.face?.verdict === 'different' && faceFirst && refsOf(faceFirst).length >= MIN_REFS));
+    // …and, from the first render (2026-12-07, longer character films), a shot that turns the person toward the camera:
+    // its still must show the face, or the motion model invents one mid-turn (shot-presence.js)
+    const faceKnown = faceFirst && refsOf(faceFirst).length >= MIN_REFS;
+    const needFace = new Set(todo.filter(i => faceKnown && ((redoSet.has(i + 1) && ['different', 'lookalike'].includes(saved?.filmed?.[i]?.face?.verdict)) || shotNeeds(plan.shots[i], faceFirst).face)));
     // the setting each face-repair still must keep: read from the still it replaces (the shot's own scene)
     const keepScene = new Map();
     for (const i of todo) if (needFace.has(i) && stills[i] && existsSync(join(MEDIA_DIR, stills[i]))) { const r = await readScene(readFileSync(join(MEDIA_DIR, stills[i]))); if (r.scene) keepScene.set(i, r.scene); }
@@ -1223,6 +1227,9 @@ export function startShortFilm({ request, seconds = 20, format = '16:9', series 
         const castProblems = async (file, mustShowFace = false, shot = -1) => {
           const { seen, note } = await readView(readFileSync(join(MEDIA_DIR, file)));
           const problems = seen ? judgeView(seen, person.description, { kind: 'character', role: 'head' }).problems.filter(pr => !/people in the panel/.test(pr)) : [note];
+          // a shot that names the person starts with them in view (the people count is not judged otherwise: stills
+          // may hold several people, or none in an establishing shot)
+          if (seen && shot >= 0 && shotNeeds(plan.shots[shot], person).inView && Number(seen.people) === 0) problems.push(`${person.name} is not in the still: a shot that names them must start with them in view`);
           if (refs.length >= MIN_REFS) {
             const v = faceVerdict((await faceFeatures([join(MEDIA_DIR, file)]).catch(e => [{ error: e.message }]))[0], refs, { others });
             faceOf.set(file, v);
