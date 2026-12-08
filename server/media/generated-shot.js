@@ -14,7 +14,9 @@
  *   3. the card: `cardLease` (one hub-side holder at a time, and only a worker that holds the shared card lock
  *      D:\Models\fraymus\gpu.lock — scripts/worker/chandra_worker.py GpuFileLock, taken and released in a finally by the
  *      worker for the whole job — that is idle and whose lock no one else holds). The lease is always given back in a
- *      finally;
+ *      finally, and only once the worker no longer reports the job running: workers.js runOnWorker rides out lost
+ *      contact (backoff, re-attach by job id, R8 audit Halo gap 1) and, when it does give up, cancels the job on the
+ *      worker and waits for it to stop before it returns;
  *   4. a 5 s clip from the worker's `i2v` kind (Wan 2.2 TI2V 5B, native ComfyUI nodes), checked to open and to move.
  * The renderer (flat/render.js `generated`) crops the clip to each shape and draws the captions, logo and end card over
  * it exactly as on a flat shot. Any failure — no worker, card busy or locked, generation error, a clip that does not
@@ -186,14 +188,14 @@ export function cardLease({ pick = null, waitMs = 0, pollMs = 15_000, sleep = ms
 }
 
 /** One clip from the worker's i2v kind (Wan 2.2 TI2V 5B in ComfyUI on the worker, under its card lock). */
-export async function wanGenerate({ worker, prompt, negative, startPng, seconds = GEN_SECONDS, width = GEN_SIZE.width, height = GEN_SIZE.height, seed = null, steps = null, outDir, purpose = 'generated shot', onProgress = null, timeoutMs = 1_800_000 }) {
+export async function wanGenerate({ worker, prompt, negative, startPng, seconds = GEN_SECONDS, width = GEN_SIZE.width, height = GEN_SIZE.height, seed = null, steps = null, outDir, purpose = 'generated shot', onProgress = null, timeoutMs = 1_800_000, runOpts = {} }) {
   const { runOnWorker } = await import('./workers.js');
   const id = `gen-${randomUUID().slice(0, 12)}`;
   const spec = { prompt, negative, seconds, width, height, ...(Number.isInteger(seed) ? { seed } : {}), ...(steps ? { steps: Number(steps) } : {}) };
-  const r = await runOnWorker(worker, { id, kind: 'i2v', spec, files: { 'start.png': startPng }, purpose: clip(purpose, 160) }, { outDir, onProgress, timeoutMs });
+  const r = await runOnWorker(worker, { id, kind: 'i2v', spec, files: { 'start.png': startPng }, purpose: clip(purpose, 160) }, { outDir, onProgress, timeoutMs, ...runOpts });
   const out = r.outputs.find(o => o.name === 'clip.mp4');
   if (!out) throw new Error('the worker finished without a clip');
-  return { file: out.path, seconds: r.seconds, detail: r.receipt?.detail || {}, worker: worker.name, job: id };
+  return { file: out.path, seconds: r.seconds, detail: r.receipt?.detail || {}, worker: worker.name, job: id, contact: r.contact || null };
 }
 
 const run = (cmd, args) => new Promise((res, rej) => {
@@ -339,7 +341,7 @@ export async function prepareGeneratedShots({ shots, brand = null, briefText = '
         let sharpness = null; try { sharpness = await clipSharpness(r.file, info); } catch (e) { v.sharpnessError = clip(e.message, 120); }
         variants[k] = { ...(variants[k] || {}), [o]: { file: r.file, prompt, info, motion, orientation: o } };
         Object.assign(v, { status: 'generated', why: null, worker: r.worker || got.worker?.name || null, clip: { seconds: +info.seconds.toFixed(3), width: info.width, height: info.height, fps: +info.fps.toFixed(3) }, motion, sharpness,
-          engine: r.detail?.engine || null, generateSeconds: r.detail?.generateSeconds ?? null, workerSeconds: r.seconds ?? null, wallSeconds: +((Date.now() - g0) / 1000).toFixed(1), seed: r.detail?.seed ?? null, steps: r.detail?.steps ?? null, vram: r.detail?.vram ?? r.detail?.peakVramGb ?? null });
+          engine: r.detail?.engine || null, generateSeconds: r.detail?.generateSeconds ?? null, workerSeconds: r.seconds ?? null, wallSeconds: +((Date.now() - g0) / 1000).toFixed(1), seed: r.detail?.seed ?? null, steps: r.detail?.steps ?? null, vram: r.detail?.vram ?? r.detail?.peakVramGb ?? null, ...(r.contact?.missedPolls ? { contact: r.contact } : {}) });
       } catch (e) {
         if (e.message === 'cancelled') throw e;
         v.why = `generation failed: ${clip(e.message, 240)}`; whys.push(`${o}: ${v.why}`);
