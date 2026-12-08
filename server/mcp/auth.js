@@ -31,7 +31,7 @@ export function createToken(userId, name, scopes, ttlSec, kind = 'pat', clientId
 
 /**
  * Lifetime of a new personal access token, in seconds (red-team r3, 2026-12-07). Before, a PAT never expired unless
- * ttlDays was given, and ttlDays:"abc" became NaN â€” which also meant never. Now: no value â†’ 90 days; a whole or
+ * ttlDays was given, and ttlDays:"abc" became NaN — which also meant never. Now: no value → 90 days; a whole or
  * decimal number of days from 1/24 (an hour) to 365; anything else is refused.
  */
 export const DEFAULT_PAT_TTL_DAYS = 90;
@@ -85,7 +85,7 @@ export function loopbackTrusted(req) {
  * Red-team R2 (2026-12-07): loopback trust is for the operator, not for every page the operator's browser renders.
  * An unauthenticated loopback admin write is refused when it visibly came from a browser context that is not
  * Chandra's own page: an opaque origin (`Origin: null`, e.g. a sandboxed /sites page) or any Sec-Fetch-Site other
- * than same-origin (cross-site, same-site â€” another local port â€” or none). Non-browser clients (CLI, scripts) send
+ * than same-origin (cross-site, same-site — another local port — or none). Non-browser clients (CLI, scripts) send
  * neither header and keep working; the home screen fetches relative /api URLs, so it sends same-origin (also through
  * the Vite dev proxy, which forwards the browser's headers). Returns the reason, or null when the write may pass.
  */
@@ -395,7 +395,7 @@ export function selectWsProtocol(protocols) {
 }
 
 /**
- * Writes that need the 'admin' scope on /api (2026-12-07). Before this any valid token â€” a read-only PAT included â€”
+ * Writes that need the 'admin' scope on /api (2026-12-07). Before this any valid token — a read-only PAT included —
  * could approve a waiting tool call, rewrite agents, settings or MCP servers. Patterns are matched against the full
  * path, case-insensitively, because Express routes match case-insensitively and with or without a trailing slash.
  * Safe methods are always 'read' (the /api/access GETs keep their own admin gate in installAccessRoutes).
@@ -443,7 +443,7 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/voice(\/|$)/i,
   /^\/api\/extension\/[^/]+\/eval\/?$/i,       // JavaScript in the owner's own signed-in browser tabs
   /^\/api\/desktop(\/|$)/i,                    // desktop control sessions
-  // Agency Frame policy mutations (shared membership / privacy UX) â€” not run-scoped
+  // Agency Frame policy mutations (shared membership / privacy UX) — not run-scoped
   /^\/api\/agency-frame\/session(\/|$)/i,
   /^\/api\/db-optimize(\/|$)/i,                // caller SQL (explain), schema changes, retention deletes, vacuum
   /^\/api\/(integrity|perspective)\/plasmid\/restore\/?$/i,   // overwrite state from a caller-named file
