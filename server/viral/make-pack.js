@@ -45,7 +45,8 @@ export function cleanLine(s, max = 18) {
   return w ? w[0].toUpperCase() + w.slice(1) : '';
 }
 const slugOf = topic => {
-  const slug = String(topic?.key || topic?.label || 'topic').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'topic';
+  const trimDashes = s => { let a = 0, b = s.length; while (a < b && s[a] === '-') a++; while (b > a && s[b - 1] === '-') b--; return s.slice(a, b); };   // linear (CodeQL polynomial-redos)
+  const slug = trimDashes(trimDashes(String(topic?.key || topic?.label || 'topic').toLowerCase().replace(/[^a-z0-9]+/g, '-')).slice(0, 40)) || 'topic';
   const hash = createHash('sha256').update(`${topic?.key ?? ''}\n${topic?.label ?? ''}`).digest('hex').slice(0, 8);
   return `pack-${slug}-${hash}`;
 };

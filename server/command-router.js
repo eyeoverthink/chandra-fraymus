@@ -142,7 +142,7 @@ export function installCommandRouter(app, { broadcast, startRun: start = startRu
         return res.json({ type: 'lens_mode', ...result });
       }
 
-      const agentMatch = trimmed.match(/^@(\S+)\s+(.+)$/s);
+      const agentMatch = trimmed.match(/^@(\S+)\s+(\S[\s\S]*)$/);   // \s+ then \S: no overlap (CodeQL polynomial-redos)
       if (agentMatch) {
         const [, agentId, message] = agentMatch;
         const agents = list(user);
@@ -155,7 +155,7 @@ export function installCommandRouter(app, { broadcast, startRun: start = startRu
         return res.json({ type: 'agent_run', runId: result.runId, threadId: result.threadId, agentId: agent.id, agentName: agent.name });
       }
 
-      const runMatch = trimmed.match(/^run\s+(\S+)(?:\s+"([^"]+)"|\s+(.+))?$/i);
+      const runMatch = trimmed.match(/^run\s+(\S+)(?:\s+"([^"]+)"|\s+(\S.*))?$/i);
       if (runMatch) {
         const [, pipelineName, quotedArg, plainArg] = runMatch;
         const arg = quotedArg || plainArg || '';

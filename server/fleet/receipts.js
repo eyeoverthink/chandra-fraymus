@@ -177,11 +177,14 @@ export function receiptForAdminWrite({ principal, via = null, tokenId = null, me
  * identical refusals were coalesced into this one (auth.js rate-limits these). Kind 'admin_audit_denied', decision
  * 'denied', chained and signed like every receipt. Never throws; returns the receipt id or null.
  */
-export function receiptForAdminDenied({ principal, authMethod = null, tokenId = null, method, route, body = null, status, reason = null, coalesced = 0, overflow = 0 }) {
+export function receiptForAdminDenied({ principal, authMethod = null, tokenId = null, method, route, body = null, rawBody = null, status, reason = null, coalesced = 0, overflow = 0 }) {
   try {
     const k = signingKey(), t = now();
     const who = String(principal || 'anonymous').slice(0, 80);
-    const rSan = { principal: who, method: String(method || '').toUpperCase(), route: String(route || '').slice(0, 300), bodySha256: sha(body ?? null), bodyParsed: body != null, status: Number(status) || 0, outcome: 'denied' };
+    // r9 M-1: a refused write's body is hashed as raw bytes (auth.js hashRefusedBody); bodyHashOf says which
+    const raw = rawBody && typeof rawBody.sha256 === 'string';
+    const rSan = { principal: who, method: String(method || '').toUpperCase(), route: String(route || '').slice(0, 300), bodySha256: raw ? rawBody.sha256 : sha(body ?? null), bodyParsed: body != null, bodyHashOf: raw ? 'raw-bytes' : 'parsed-json', status: Number(status) || 0, outcome: 'denied' };
+    if (raw) { rSan.bodyBytes = Number(rawBody.bytes) || 0; if (rawBody.truncated) rSan.bodyTruncated = true; }
     if (authMethod) rSan.authMethod = String(authMethod).slice(0, 40);
     if (tokenId) rSan.tokenId = String(tokenId).slice(0, 80);
     if (reason) rSan.reason = String(reason).slice(0, 300);

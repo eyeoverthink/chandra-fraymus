@@ -224,7 +224,7 @@ function ImagesTab({ site, slug, reload, run, setMsg }) {
       </div>
       <div style={S.sub}>Uploaded ({site.images.length})</div>
       <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-        {site.images.map(im => <li key={im.src} style={{ fontSize: 11, maxWidth: 140 }}><img src={`/api/sites/cms/${slug}/media/${encodeURIComponent(im.src)}`} alt={first(im.alt)} style={S.thumb} /><div>{im.src}</div></li>)}
+        {site.images.map(im => <li key={im.src} style={{ fontSize: 11, maxWidth: 140 }}><img src={`/api/sites/cms/${encodeURIComponent(slug)}/media/${encodeURIComponent(im.src)}`} alt={first(im.alt)} style={S.thumb} /><div>{im.src}</div></li>)}
       </ul>
     </div>
   );
@@ -456,7 +456,7 @@ export default function SiteCms() {
           {site.shares.filter(s => s.active).map(s => <li key={s.id}>Link {s.id.slice(0, 6)}… by {s.createdBy}, expires {new Date(s.expiresAt).toLocaleString()} <button style={S.btnSm} onClick={() => revoke(s.id)}>Revoke</button></li>)}
         </ul>}
         {previewKey > 0
-          ? <iframe key={`${previewKey}-${previewPath}`} title={`Preview of ${slug}, ${previewPath}`} src={`/api/sites/cms/${slug}/preview/${previewPath}`} style={S.frame} />
+          ? <iframe key={`${previewKey}-${previewPath}`} title={`Preview of ${slug}, ${previewPath}`} src={`/api/sites/cms/${encodeURIComponent(slug)}/preview/${String(previewPath).split('/').map(encodeURIComponent).join('/')}`} style={S.frame} />
           : <div style={{ fontSize: 12, color: '#888' }}>Rebuild the preview to see the site.</div>}
       </section>}
 
