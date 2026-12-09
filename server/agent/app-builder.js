@@ -1044,6 +1044,33 @@ export async function seedProjectScaffold({ cwd, project, policy = null, git = d
   return { created, wrotePackage, commit };
 }
 
+export const MAX_ATTEMPTS = 3;
+/** R10 P5: attempt 1 builds in the project folder itself; attempt N in a fresh sibling folder. */
+export function attemptProject(project, n) { return n <= 1 ? project : `${project}-attempt${n}`; }
+/** The same plan in another folder (paths are relative to the project; entries carry the folder prefix). */
+export function rerootPlan(plan, from, to) {
+  return { ...plan, milestones: plan.milestones.map(m => ({ ...m, entries: normalizePlanEntries(m.paths.map(p => ({ path: `${to}/${p}`, ops: [...PLAN_OPS] }))) })) };
+}
+/** What one attempt measured about itself (its own tests and checks only). */
+export function summarizeAttempt({ attempt, project, result, status, error = null, seconds = 0 }) {
+  const ms = result.milestones ?? [];
+  const last = new Map(); for (const r of ms) last.set(r.index, r);
+  const finals = [...last.values()].filter(r => r.kind !== 'fix');
+  const failedMs = finals.filter(r => r.status !== 'completed').length;
+  const counts = result.tests?.counts ?? {};
+  const testsOk = result.tests?.ok === true;
+  const problems = failedMs + (testsOk ? 0 : 1) + (result.finalParse?.failures?.length ?? 0);
+  return { attempt, project, status, ownTests: { ran: Boolean(result.tests?.ran), ok: testsOk, pass: counts.pass ?? 0, fail: counts.fail ?? 0, tests: counts.tests ?? null },
+    milestones: { ok: finals.length - failedMs, failed: failedMs, records: ms.length }, calls: result.usage?.runs ?? 0, seconds, problems, ...(error ? { error: String(error).slice(0, 300) } : {}) };
+}
+export function attemptPasses(summary) { return summary.ownTests?.ok === true && /^completed/.test(summary.status ?? ''); }
+/** The attempt number to keep: first whose own tests pass, else most own tests passing, then fewest problems, then earliest. */
+export function chooseAttempt(summaries) {
+  const first = summaries.find(attemptPasses);
+  if (first) return first.attempt;
+  return [...summaries].sort((a, b) => (b.ownTests?.pass ?? 0) - (a.ownTests?.pass ?? 0) || (a.problems ?? 0) - (b.problems ?? 0) || a.attempt - b.attempt)[0].attempt;
+}
+
 export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm, checkSyntax = defaultCheckSyntax, sandboxReason = 'the Docker code sandbox has no host mounts, so it cannot see the project; the permission model is used instead', pollMs = 400, onEvent, starter = true, createMissing = true, modelPool = null, fixPromptChars = null, planRetryMs = 60_000, ownTestGate = true } = {}) {
   if (!db?.prepare || !agent?.startWithPlan || !agent?.complete || !agent?.workspacePolicy) fail('invalid_app_builder', 'The app builder needs the database and the agent service');
   const policy = agent.workspacePolicy;
@@ -1059,7 +1086,7 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
     if (!row) return null;
     const request = JSON.parse(row.request_json);
     return { id: row.id, status: row.status, project: request.project, spec: request.spec.slice(0, 2000), model: request.model ?? null, provider: request.provider ?? null,
-      runTests: request.runTests, installDependencies: request.installDependencies, fixRounds: request.fixRounds ?? 1, template: request.template ?? null, plan: row.plan_json ? JSON.parse(row.plan_json) : null,
+      runTests: request.runTests, installDependencies: request.installDependencies, fixRounds: request.fixRounds ?? 1, attempts: request.attempts ?? 1, template: request.template ?? null, plan: row.plan_json ? JSON.parse(row.plan_json) : null,
       approval: row.approval_json ? JSON.parse(row.approval_json) : null, result: JSON.parse(row.result_json), error: row.error, decidedBy: row.decided_by ?? null, createdAt: row.created_at, updatedAt: row.updated_at };
   }
   function update(id, changes) {
@@ -1073,9 +1100,11 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
   }
   function normalizeRequest(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) fail('invalid_request', 'A build request is required');
-    for (const key of Object.keys(input)) if (!['spec', 'project', 'model', 'provider', 'runTests', 'installDependencies', 'maxMilestones', 'fixRounds', 'template'].includes(key)) fail('invalid_request', `Unsupported build field: ${key}`);
+    for (const key of Object.keys(input)) if (!['spec', 'project', 'model', 'provider', 'runTests', 'installDependencies', 'maxMilestones', 'fixRounds', 'template', 'attempts'].includes(key)) fail('invalid_request', `Unsupported build field: ${key}`);
     // R8 P3: an opt-in starter template (the default starter is chosen from the spec)
     if (input.template !== undefined && !STARTER_TEMPLATES.includes(input.template)) fail('invalid_request', `template must be one of: ${STARTER_TEMPLATES.join(', ')}`);
+    // R10 P5: best of N whole builds (default 1 = one build, as before)
+    if (input.attempts !== undefined && (!Number.isInteger(input.attempts) || input.attempts < 1 || input.attempts > MAX_ATTEMPTS)) fail('invalid_request', `attempts must be 1–${MAX_ATTEMPTS}`);
     const fixRounds = input.fixRounds ?? 1;
     if (!Number.isInteger(fixRounds) || fixRounds < 0 || fixRounds > 3) fail('invalid_request', 'fixRounds must be 0–3');
     if (typeof input.spec !== 'string' || input.spec.trim().length < 20 || input.spec.length > 20000) fail('invalid_request', 'spec must be 20–20000 characters');
@@ -1087,7 +1116,7 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
     const maxMilestones = input.maxMilestones ?? 4;
     if (!Number.isInteger(maxMilestones) || maxMilestones < 2 || maxMilestones > 6) fail('invalid_request', 'maxMilestones must be 2–6');
     const model = input.model ?? defaultBuildModel(input.provider);
-    return { spec: input.spec.trim(), project, ...(model ? { model } : {}), ...(input.provider ? { provider: input.provider } : {}), runTests: input.runTests !== false, installDependencies: input.installDependencies === true, maxMilestones, fixRounds, ...(input.template ? { template: input.template } : {}) };
+    return { spec: input.spec.trim(), project, ...(model ? { model } : {}), ...(input.provider ? { provider: input.provider } : {}), runTests: input.runTests !== false, installDependencies: input.installDependencies === true, maxMilestones, fixRounds, ...(input.template ? { template: input.template } : {}), ...(input.attempts !== undefined && input.attempts > 1 ? { attempts: input.attempts } : {}) };
   }
 
   /** Plan a build: one model call for the milestone plan, then wait for one approval. Nothing is written yet. */
@@ -1226,8 +1255,9 @@ Write every file the milestone lists. Write complete, working code with no place
     const own = withParentFolders(request.project, milestone.entries);
     let entries = own;
     try { const all = withParentFolders(request.project, normalizePlanEntries(plan.milestones.flatMap(m => m.entries))); if (all.length <= 64) entries = all; } catch { entries = own; }
-    const requestId = `app:${id}:m${milestone.index + 1}${milestone.kind === 'fix' ? `:fix${milestone.round}` : ''}${attempt > 1 ? `:retry${attempt - 1}` : ''}${step ? `:${step}` : ''}`;
-    const run = await agent.startWithPlan({ requestId, conversationId: fresh ? requestId : `app:${id}${attempt > 1 ? `:retry${attempt - 1}` : ''}`,
+    const aTag = request._attempt > 1 ? `:a${request._attempt}` : '';
+    const requestId = `app:${id}${aTag}:m${milestone.index + 1}${milestone.kind === 'fix' ? `:fix${milestone.round}` : ''}${attempt > 1 ? `:retry${attempt - 1}` : ''}${step ? `:${step}` : ''}`;
+    const run = await agent.startWithPlan({ requestId, conversationId: fresh ? requestId : `app:${id}${aTag}${attempt > 1 ? `:retry${attempt - 1}` : ''}`,
       goal: goal ?? milestoneGoal(request, plan, milestone, extra, pkgType, starterLine), model: buildModel(request),
       ...(request.provider ? { provider: request.provider } : {}), budgetProfile: 'app', ...(budget ? { budget } : {}) },
     { summary: `App build ${id}, milestone ${milestone.index + 1}: ${milestone.title}`, entries, approvedBy: `app-build:${id}` });
@@ -1235,17 +1265,54 @@ Write every file the milestone lists. Write complete, working code with no place
   }
   async function execute(id) {
     const request = JSON.parse(read(id).request_json), plan = JSON.parse(read(id).plan_json);
-    try { return await executeBuild(id, request, plan); }
+    try { return request.attempts > 1 && request.runTests !== false ? await executeAttempts(id, request, plan) : await executeBuild(id, request, plan); }
     finally { if (request.model) { try { modelPool?.releaseModelSwap?.(request.model); } catch { /* advisory */ } } }
   }
-  async function executeBuild(id, request, plan) {
+  /**
+   * R10 P5: best of N. The whole build runs up to request.attempts times, one after another (home has one model slot), each in
+   * its own sibling folder from the same plan and spec. The first attempt whose own tests pass is kept; otherwise the one with
+   * the most own tests passing, then the fewest problems. Only what the build itself measured is used (never hidden tests).
+   */
+  async function executeAttempts(id, request, plan) {
+    const summaries = [], kept = [];
+    for (let n = 1; n <= request.attempts; n++) {
+      if (running.get(id)?.cancelled || closing) break;
+      const project = attemptProject(request.project, n);
+      const attemptRequest = { ...request, project, _attempt: n };
+      const attemptPlan = n === 1 ? plan : rerootPlan(plan, request.project, project);
+      const outcome = { status: null, error: null };
+      const startedAt = Date.now();
+      let finalResult = null;
+      const sink = (res, changes) => {
+        finalResult = res;
+        if (changes.status && BUILD_DONE.has(changes.status)) outcome.status = changes.status;
+        if (changes.error !== undefined) outcome.error = changes.error;
+        const live = { attempt: n, project, status: 'running' };
+        return update(id, { ...(changes.status && !BUILD_DONE.has(changes.status) ? { status: changes.status } : {}), result: { ...res, attempts: [...summaries, live], currentAttempt: n } });
+      };
+      try { await executeBuild(id, attemptRequest, attemptPlan, sink); }
+      catch (error) { outcome.status = 'failed'; outcome.error = `${error.code ?? 'build_failed'}: ${String(error.message).slice(0, 300)}`; }
+      const res = finalResult ?? { milestones: [] };
+      const summary = summarizeAttempt({ attempt: n, project, result: res, status: outcome.status ?? 'failed', error: outcome.error, seconds: Math.round((Date.now() - startedAt) / 1000) });
+      summaries.push(summary); kept.push({ summary, outcome, result: res });
+      if (outcome.status === 'cancelled') break;
+      if (attemptPasses(summary) || res.reason === 'link_escape') break;
+    }
+    if (!kept.length) return update(id, { status: 'cancelled' });
+    const chosenN = chooseAttempt(summaries);
+    const chosen = kept.find(k => k.summary.attempt === chosenN);
+    const cancelledNow = chosen.outcome.status === 'cancelled' || running.get(id)?.cancelled || closing;
+    return update(id, { status: cancelledNow ? 'cancelled' : (chosen.outcome.status ?? 'failed'), error: chosen.outcome.error ?? null,
+      result: { ...chosen.result, attempts: summaries, chosenAttempt: chosenN, chosenProject: chosen.summary.project, attemptsRequested: request.attempts } });
+  }
+  async function executeBuild(id, request, plan, sink = null) {
     const cancelled = () => running.get(id)?.cancelled || closing;
     if (cancelled()) return update(id, { status: 'cancelled', result: { milestones: [], startedAt: Date.now() } });
     await policy.mkdir(request.project);
     if (cancelled()) return update(id, { status: 'cancelled', result: { milestones: [], startedAt: Date.now() } });
     const cwd = (await policy.resolve(request.project, { directory: true })).path;
     const result = { milestones: [], startedAt: Date.now() };
-    const save = changes => update(id, { ...changes, result });
+    const save = changes => (sink ? sink(result, changes) : update(id, { ...changes, result }));
     if (cancelled()) return save({ status: 'cancelled' });
     let repo = true;
     try { await fs.lstat(path.join(cwd, '.git')); } catch { repo = false; }
