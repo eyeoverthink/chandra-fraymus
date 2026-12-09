@@ -1,8 +1,9 @@
-// The one list of VoiceStudio voices Chandra will speak in: Vaughn's two, plus every person of the Cast who has a chosen voice.
+// The one list of VoiceStudio voices Chandra will speak in: Vaughn's own, plus every person of the Cast who has a chosen voice.
 // Read from the store on every call (never cached): a voice chosen a minute ago must be allowed at once.
 import { listEntities } from '../cast/store.js';
 
-export const OWNER_VOICES = ['vaughn-one', 'overlord'];
+// vaughn-two (VoiceStudio profile 51a936a4): Vaughn's choice for narration, 2026-12-08 (set CREATION_VS_VOICE_HERO=vaughn-two)
+export const OWNER_VOICES = ['vaughn-one', 'vaughn-two', 'overlord'];
 const SPEAKING = ['building', 'ready', 'merged'];
 
 export function allowedVoices({ list = listEntities } = {}) {
