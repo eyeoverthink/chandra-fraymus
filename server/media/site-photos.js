@@ -27,6 +27,9 @@ import { randomUUID } from 'node:crypto';
 const clip = (s, n) => String(s ?? '').slice(0, n);
 export const SITE_IMAGE_MODES = ['art', 'generated'];
 export const PHOTO_WAIT_MS = 60_000;
+// round 10: at most this many pictures (a hero's phone crop counts) are painted per build unless the brief asks for more
+// (brief.maxSitePhotos); lower-priority slots keep their drawn art and are listed in report.skipped
+export const PHOTO_CAP = 8;
 export const PHOTO_SIZES = { landscape: { width: 1344, height: 768 }, portrait: { width: 832, height: 1024 }, square: { width: 1024, height: 1024 }, gallery: { width: 1152, height: 896 } };
 
 const SCENE_PROMPT = {
@@ -74,6 +77,7 @@ export function photoPrompt({ subject = 'hero', setting = 'texture', kind = null
       hero: `the exterior of a bright modern medical clinic building${where}, glass entrance, calm street, trees`,
       clinicRoom: 'an empty, clean, bright consulting room in a modern clinic, examination couch, plants, daylight',
       waiting: 'an empty calm clinic waiting area with wooden chairs, plants and soft daylight',
+      about: 'an empty calm clinic waiting area with wooden chairs, plants and soft daylight',
     }[subject] || 'an empty, clean, bright reception of a modern clinic, plants, daylight';
     return { prompt: clip(`${what}, no people, ${STYLE}`, 1400), negative: NEGATIVE };
   }
@@ -85,6 +89,7 @@ export function photoPrompt({ subject = 'hero', setting = 'texture', kind = null
     suite: `an empty spacious ${kindWord} suite with a sitting area and a window looking out on ${scene}`,
     dining: `an empty ${kindWord} restaurant table set for dinner, local food, view of ${scene}`,
     spa: setting === 'volcanic' ? `an empty steaming outdoor geothermal pool at a ${kindWord}${where}` : `an empty ${kindWord} spa pool with soft light, ${scene} beyond`,
+    about: `the welcoming entrance and terrace of ${scene}${where}, a quiet corner of the ${kindWord}`,
     garden: `the garden terrace of ${scene}${where}, loungers, no people`,
   }[subject] || `${scene}${where}`;
   return { prompt: clip(`${what}, ${s ? `${s}, ` : ''}no people, ${STYLE}`, 1400), negative: NEGATIVE };
@@ -148,14 +153,28 @@ export function photoAlt(artAlt, lang) {
   return artAlt;   // keeps the art's own marking (e.g. needsTranslation) for languages without a phrase
 }
 
+/** The slots that fit the cap, best first (queue order within a priority). A hero's phone crop is one more picture. Pure. */
+export function planPhotos(queue, cap = PHOTO_CAP) {
+  const order = queue.map((q, i) => ({ q, i })).sort((a, b) => (a.q.priority ?? 3) - (b.q.priority ?? 3) || a.i - b.i);
+  const keep = new Set(), skipped = [];
+  let used = 0;
+  for (const { q } of order) {
+    const need = q.mobile ? 2 : 1;
+    if (used + need <= cap) { keep.add(q); used += need; } else skipped.push({ image: q.name, reason: `over the cap of ${cap} pictures per build (brief.maxSitePhotos raises it); the drawn art stays` });
+  }
+  return { queue: queue.filter(q => keep.has(q)), skipped, items: used };
+}
+
 /**
  * Paint the queued pictures and swap them into their image objects (in place). queue: [{ image, subject, setting,
  * kind, season, city, country, vertical, size: 'landscape'|'gallery'|'square', mobile: bool, name }]. Every item that
  * fails keeps its art; the reason goes into the report. Returns { mode, requested, generated, fallback, seconds }.
  */
-export async function applyGeneratedPhotos(queue, { imageDir, painter, sharp = null } = {}) {
+export async function applyGeneratedPhotos(queue, { imageDir, painter, sharp = null, max = PHOTO_CAP } = {}) {
   const t0 = Date.now();
-  const report = { mode: 'generated', requested: queue.length, generated: 0, mobile: 0, fallback: [], paintedOn: null, model: null };
+  const plan = planPhotos(queue, max);
+  queue = plan.queue;
+  const report = { mode: 'generated', requested: queue.length, generated: 0, mobile: 0, fallback: [], skipped: plan.skipped, cap: max, paintedOn: null, model: null };
   if (!queue.length) return { ...report, seconds: 0 };
   sharp = sharp || (await import('sharp')).default;
   const items = [], slots = [];

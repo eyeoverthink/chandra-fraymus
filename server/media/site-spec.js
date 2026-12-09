@@ -18,6 +18,7 @@
 import { join } from 'node:path';
 import { buildSite, claimsIn, copyPrompt, eachLocalised, cellText, isUntranslated, missingUiStrings, placeholderList, runQualityGate, SiteBuildError, UI_STRINGS } from './site-builder.js';
 import { applyGeneratedPhotos, SITE_IMAGE_MODES, workerPainter } from './site-photos.js';
+import { offlineMapArt, validGeo } from './site-map.js';
 import { artPhoto, artSettingFor, clinicSetting, detectSetting, initialsOf, OUTDOOR_SETTINGS, propertySetting } from './site-art.js';
 import { embeddingEvidence, localEmbedder, pickKind, scoreKinds } from './site-classify.js';
 import { emergencyText } from './emergency-numbers.js';
@@ -601,16 +602,20 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
   // round 9: with siteImages 'generated', hotel and clinic pictures (not portraits) are also queued for painting
   // (site-photos.js); the drawn art stays in place until a painted picture replaces it, and stays when none arrives
   const photoKind = vertical === 'hospitality' ? hotelKind(brief) : null;
+  // round 10: every slot has a priority (0 first); the painter keeps the best that fit the per-build cap (site-photos.js)
+  const enqueue = (image, n, subject, setting, { priority = 3, size = 'gallery', mobile = false, country = homeCountry, cityName = city } = {}) => {
+    if (photos?.mode !== 'generated' || !(vertical === 'hospitality' || vertical === 'clinic') || subject === 'avatar') return;
+    const clinicVert = vertical === 'clinic';
+    photos.queue.push({ image, name: n, vertical: clinicVert ? 'clinic' : 'hospitality', subject: clinicVert ? (n === 'hero' ? 'hero' : subject === 'about' ? 'about' : 'clinic') : subject, setting, kind: photoKind, season: look.season, city: cityName, country, size, mobile, priority });
+  };
   const img = async (n, subject, setting, what, vars, size, extra) => {
+    const { priority, photoSubject, ...artExtra } = extra || {};
+    extra = artExtra;
     const drawn = artSettingFor(setting, extra?.country || homeCountry);
     if (drawn !== setting) { if (what === SCENE[setting]) what = SCENE[drawn]; if (vars?.scene === SCENE[setting]) vars = { ...vars, scene: SCENE[drawn] }; }
     const { src, art } = await shot(n, subject, setting, size, extra);
     const image = { src, alt: alt(what, { brand: name, city, ...vars }, codes), art };
-    if (photos?.mode === 'generated' && (vertical === 'hospitality' || vertical === 'clinic') && subject !== 'avatar') {
-      const clinicVert = vertical === 'clinic';
-      photos.queue.push({ image, name: n, vertical: clinicVert ? 'clinic' : 'hospitality', subject: clinicVert ? (n === 'hero' ? 'hero' : 'clinic') : subject, setting: drawn, kind: photoKind, season: look.season,
-        city: vars?.city || city, country: extra?.country || homeCountry, size: n === 'hero' ? 'landscape' : 'gallery', mobile: n === 'hero' });
-    }
+    enqueue(image, n, photoSubject || subject, drawn, { priority: priority ?? (n === 'hero' ? 0 : 3), size: n === 'hero' ? 'landscape' : 'gallery', mobile: n === 'hero', country: extra?.country || homeCountry, cityName: vars?.city || city });
     return image;
   };
   // placeholder facts: the fields of an object this starter had to invent (see placeholderList in site-builder.js)
@@ -624,7 +629,7 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
   const base = { brand: { name }, locales: brief.locales, defaultLocale: def, baseUrl: brief.baseUrl || 'https://www.example.com', palette: { ...PALETTES[vertical], ...(brief.palette || {}) }, contact, footer: { exploreLabel: P(COMMON.explore), ...(brief.legalName ? { legalName: brief.legalName } : {}) }, copy: { industry: { hospitality: 'luxury hospitality', clinic: 'healthcare', restaurant: 'restaurant', professional: 'professional services', retail: 'independent retail' }[vertical] } };
   // home "find us" strip: the address beside a picture of the place (its own drawing, in the brief's setting)
   const outdoor = OUTDOOR_SETTINGS.includes(look.setting) ? look.setting : detectSetting({ ...brief, setting: null }, 'hospitality').setting;
-  const locationStrip = async () => (contact.address?.city ? [{ type: 'location', title: P(COMMON.findUs), tone: 'surface', image: await img('location', 'exterior', outdoor, SCENE[outdoor], {}, { width: 1600, height: 1200 }) }] : []);
+  const locationStrip = async () => (contact.address?.city ? [{ type: 'location', title: P(COMMON.findUs), tone: 'surface', image: await img('location', 'exterior', outdoor, SCENE[outdoor], {}, { width: 1600, height: 1200 }, { priority: 5 }) }] : []);
   const contactPage = (id, extra = []) => page(id, { title: P(COMMON.contactTitle), description: P(COMMON.contactDesc), slug: P(T('contact', 'contact', 'contacto')), sections: [{ type: 'hero', title: P(COMMON.contactTitle) }, { type: 'location', title: P(COMMON.findUs) }, ...extra] });
 
   if (vertical === 'hospitality') {
@@ -647,12 +652,12 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const propItems = [];
     for (const h of props) {
       const ps = propSetting(h);
-      propItems.push({ id: h.id, name: h.name, bookingCode: h.bookingCode || h.id.toUpperCase().slice(0, 12), address: { street: h.street, city: h.city, postalCode: h.postalCode, country: h.country, countryName: Object.fromEntries(codes.map(l => [l, regionName(h.country || 'IT', l)])) }, ...(h.phone ? { phone: h.phone } : {}), ...(h.stars ? { stars: h.stars } : {}), text: briefText(h.text, def, codes) || P(HOSP.propertyText, { city: h.city, rooms: h.rooms || 20 }), ...(h.text ? {} : { placeholder: ['text'] }), image: await img(`hotel-${h.id}`, 'exterior', ps, HOSP.propertyAlt, { city: h.city, scene: SCENE[ps] }, { width: 1600, height: 1200 }, h.country ? { country: String(h.country).toUpperCase() } : {}), cta: { label: P(HOSP.bookHere) } });
+      propItems.push({ id: h.id, name: h.name, bookingCode: h.bookingCode || h.id.toUpperCase().slice(0, 12), address: { street: h.street, city: h.city, postalCode: h.postalCode, country: h.country, countryName: Object.fromEntries(codes.map(l => [l, regionName(h.country || 'IT', l)])) }, ...(h.phone ? { phone: h.phone } : {}), ...(h.stars ? { stars: h.stars } : {}), text: briefText(h.text, def, codes) || P(HOSP.propertyText, { city: h.city, rooms: h.rooms || 20 }), ...(h.text ? {} : { placeholder: ['text'] }), image: await img(`hotel-${h.id}`, 'exterior', ps, HOSP.propertyAlt, { city: h.city, scene: SCENE[ps] }, { width: 1600, height: 1200 }, { priority: 2, ...(h.country ? { country: String(h.country).toUpperCase() } : {}) }), cta: { label: P(HOSP.bookHere) } });
     }
     const propSec = props.length ? { type: 'properties', title: P(HOSP.hotelsTitle), text: P(HOSP.hotelsText), placeholder: ['text'], tone: 'surface', items: propItems } : null;
     page('home', { title: name, description: perLocale(!group && noCity ? H('homeDescNoCity') : H('homeDesc'), (s, l) => fill(s, { cities: cityList(l) })), sections: [
       { type: 'hero', title: tagline || P(H('tagline')), text: P(H('heroText')), image: hero, cta: { label: P(HOSP.heroCta) } },
-      { type: 'intro', title: P(H('introTitle')), body: P(H('introText')), placeholder: ['body'] },
+      { type: 'intro', title: P(H('introTitle')), body: P(H('introText')), placeholder: ['body'], ...(photos?.mode === 'generated' ? { image: await img('about', 'exterior', scene, SCENE[scene], {}, { width: 1600, height: 1200 }, { priority: 2, photoSubject: 'about' }), flip: true } : {}) },
       ...(propSec ? [propSec] : []),
       // home summarises the site: a few rooms with their sample rates (marked as such), where to find us, then book
       ...(want.has('rooms') ? [{ type: 'teaser', of: 'rooms', title: P(HOSP.roomsTeaser), limit: 3, cta: { page: 'rooms', label: P(HOSP.roomsTeaserCta) } }] : []),
@@ -667,6 +672,8 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
       const title = r.title ? briefText(r.title, def, codes) : kind.title(P, def, codes);
       const invented = !brief.rooms?.length;
       rooms.push({ ...(invented ? { placeholder: true } : { placeholder: [r.text ? null : 'text', r.sleeps ? null : 'sleeps', r.sizeM2 ? null : 'sizeM2', r.price?.from ? null : 'price'].filter(Boolean) }), title, text: r.text ? briefText(r.text, def, codes) : kind.text(P), ...(h ? { property: h.id, meta: [h.name] } : {}), sleeps: r.sleeps || (r.type === 'suite' || r.type === 'city' ? 3 : 2), sizeM2: r.sizeM2 || (r.type === 'suite' || r.type === 'city' ? 45 : 24), price: { from: r.price?.from || samplePrice(220, r.price?.currency || brief.currency), currency: r.price?.currency || brief.currency || 'EUR' }, bookingCode: r.bookingCode || `${(h?.bookingCode || h?.id || 'R').toString().toUpperCase().slice(0, 6)}-${(r.type || 'room').toUpperCase()}-${i + 1}`, image: { ...(await shot(`room-${i + 1}`, kind.subject, h ? propSetting(h) : scene, { width: 1600, height: 1200 })), alt: Object.fromEntries(codes.filter(l => cellText(title[l] ?? title[def]) && !isUntranslated(title[l])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(HOSP.roomAlt)[l] ?? '', { room: cellText(title[l] ?? '').toLowerCase(), property: h?.name || name }) })])) } });
+      // round 10: room cards are painted too (the first two matter most; each room's own kind: bedroom, suite or garden)
+      { const rs = h ? propSetting(h) : scene, cc = h?.country ? String(h.country).toUpperCase() : homeCountry; enqueue(rooms.at(-1).image, `room-${i + 1}`, kind.subject, artSettingFor(rs, cc), { priority: i < 2 ? 1 : 4, country: cc, cityName: h?.city || city }); }
     }
     // amenities: the brief's own list (taken as given), else this kind's samples (each a placeholder to confirm). A spa
     // or Wi-Fi sample appears only when the brief mentions one (R7: "A small spa", "Fast Wi-Fi" at a safari camp).
@@ -683,9 +690,9 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     page('experiences', { title: P(HOSP.expTitle), slug: P(T('experiences', 'experiences', 'experiencias')), description: P(H('expDesc')), sections: [
       { type: 'hero', title: P(H('expHero')) },
       { type: 'amenities', title: P(H('amenTitle')), items: amenities },
-      { type: 'gallery', title: P(HOSP.galleryTitle), items: [{ image: await img('dining', gallery[0][0], scene, gallery[0][1]) }, { image: await img(gallery[1][0] === 'exterior' ? 'view' : gallery[1][0], gallery[1][0], scene, gallery[1][1]) },
+      { type: 'gallery', title: P(HOSP.galleryTitle), items: [{ image: await img('dining', gallery[0][0], scene, gallery[0][1], undefined, undefined, { priority: 3 }) }, { image: await img(gallery[1][0] === 'exterior' ? 'view' : gallery[1][0], gallery[1][0], scene, gallery[1][1], undefined, undefined, { priority: 3 }) },
         // round 9: generated pictures make a gallery of four (a room or the garden, and the landscape around the house)
-        ...(photos?.mode === 'generated' ? [{ image: await img(gallery[1][0] === 'suite' ? 'garden' : 'room', gallery[1][0] === 'suite' ? 'garden' : 'room', scene, gallery[1][0] === 'suite' ? SCENE[scene] : HOSP.galRoom) }, { image: await img('landscape', 'view', scene, SCENE[scene]) }] : [])] }] });
+        ...(photos?.mode === 'generated' ? [{ image: await img(gallery[1][0] === 'suite' ? 'garden' : 'room', gallery[1][0] === 'suite' ? 'garden' : 'room', scene, gallery[1][0] === 'suite' ? SCENE[scene] : HOSP.galRoom, undefined, undefined, { priority: 3 }) }, { image: await img('landscape', 'view', scene, SCENE[scene], undefined, undefined, { priority: 4 }) }] : [])] }] });
     contactPage('contact', [{ type: 'faq', title: P(COMMON.faq), items: faqItems(HOSP.faq) }]);
     page('book', { title: P(HOSP.bookTitle), slug: P(T('book', 'reserver', 'reservar')), nav: false, description: P(HOSP.bookDesc), sections: [{ type: 'hero', title: P(HOSP.bookHero) }, { type: 'booking', title: P(group ? HOSP.bookSec : HOSP.bookSecOne) }] });
   }
@@ -717,7 +724,7 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     for (const [i, c] of clinicsIn.entries()) {
       const id = slug(c.id || c.name) || `clinic-${i + 1}`;
       const cname = `${name} ${c.name || ''}`.trim();
-      clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await img(`clinic-${id}`, 'clinic', clinicSetting(c, look.setting), CLINIC.clinicAlt, { name: c.name || cname }, { width: 1600, height: 1200 }), cta: { label: P(CLINIC.hereCta) } });
+      clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await img(`clinic-${id}`, 'clinic', clinicSetting(c, look.setting), CLINIC.clinicAlt, { name: c.name || cname }, { width: 1600, height: 1200 }, { priority: 1 }), cta: { label: P(CLINIC.hereCta) } });
     }
     const providers = [];
     for (const [i, v] of (brief.providers || []).entries()) {
@@ -743,7 +750,7 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const findDesc = !sortTable ? CLINIC.findDescNoSort : clinicsIn.every(c => (clinicCountry(c) || 'US') === 'US') ? CLINIC.findDesc : CLINIC.findDescPostal;
     page('home', { title: name, description: P(CLINIC.homeDesc), sections: [
       { type: 'hero', title: P(CLINIC.heroTitle), text: heroText && Object.keys(heroText).length ? heroText : per(CLINIC.heroTextNone), image: await img('hero', 'clinic', clinicSetting(clinicsIn[0] || {}, look.setting), CLINIC.heroAlt), cta: { label: P(CLINIC.request) } },
-      { type: 'intro', title: plural(CLINIC.introTitle, clinics.length, codes), text: P(clinics.length === 1 ? CLINIC.introTextOne : CLINIC.introText), placeholder: ['text'], cta: { page: want.has('clinics') ? 'clinics' : 'request', label: P(CLINIC.findClinic) } },
+      { type: 'intro', title: plural(CLINIC.introTitle, clinics.length, codes), text: P(clinics.length === 1 ? CLINIC.introTextOne : CLINIC.introText), placeholder: ['text'], ...(photos?.mode === 'generated' ? { image: await img('about', 'clinic', clinicSetting(clinicsIn[0] || {}, look.setting), CLINIC.clinicAlt, { name: name }, { width: 1600, height: 1200 }, { priority: 2, photoSubject: 'about' }), flip: true } : {}), cta: { page: want.has('clinics') ? 'clinics' : 'request', label: P(CLINIC.findClinic) } },
       // home summarises the site: every clinic with its hours, a few clinicians, then the request band
       ...(want.has('clinics') ? [{ type: 'teaser', of: 'clinics', title: P(CLINIC.clinicsTeaser), tone: 'surface', limit: 6, cta: { page: 'clinics', label: P(CLINIC.allClinics) } }] : []),
       ...(providers.length && want.has('providers') ? [{ type: 'teaser', of: 'providers', title: P(CLINIC.teamTeaser), limit: 3, cta: { page: 'providers', label: P(CLINIC.allClinicians) } }] : []),
@@ -945,7 +952,7 @@ export function briefClaims(brief = {}, vertical = normaliseVertical(brief.verti
   return [...out].sort();
 }
 
-export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'auto', translate = true, strictTranslations = false, probe = modelAvailable, chatFactory = poolChatFn, embed = 'auto', siteImages = null, photoPainter = null, photoWaitMs = undefined } = {}) {
+export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'auto', translate = true, strictTranslations = false, probe = modelAvailable, chatFactory = poolChatFn, embed = 'auto', siteImages = null, photoPainter = null, photoWaitMs = undefined, mapSource = null } = {}) {
   const problems = briefProblems(brief);
   if (problems.length) throw new SiteBuildError(problems.map(x => `brief: ${x}`));
   if (!imageDir) throw new Error('imageDir is required (placeholder photos are written there)');
@@ -981,8 +988,21 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   const spec = await starter(vertical, { ...brief, locales }, { imageDir, codes, def, look, photos });
   let imagesReport = { mode: imageMode };
   if (photos) {
-    try { imagesReport = await applyGeneratedPhotos(photos.queue, { imageDir, painter: photoPainter || workerPainter({ waitMs: photoWaitMs, outDir: join(imageDir, '..', 'painted') }) }); }
+    try { imagesReport = await applyGeneratedPhotos(photos.queue, { imageDir, max: Number(brief.maxSitePhotos) > 0 ? Math.min(40, Math.floor(Number(brief.maxSitePhotos))) : undefined, painter: photoPainter || workerPainter({ waitMs: photoWaitMs, outDir: join(imageDir, '..', 'painted') }) }); }
     catch (e) { imagesReport = { mode: 'generated', requested: photos.queue.length, generated: 0, fallback: [{ image: '*', reason: String(e.message).slice(0, 200) }] }; }
+  }
+  // round 10: the "Find us" card is drawn by the builder from the coordinates (site-map.js), always offline. Opt-in
+  // brief.siteMap = 'offline' draws the real roads and water around the point from an offline map archive on this
+  // network when one covers it (never the public internet); any failure leaves the card
+  let mapReport = { mode: 'card', geo: !!validGeo(spec.contact?.geo) };
+  if (brief.siteMap === 'offline' || mapSource) {
+    const geo = validGeo(spec.contact?.geo);
+    if (!geo) mapReport = { mode: 'card', geo: false, why: 'no contact.geo coordinates' };
+    else {
+      const got = await (mapSource || offlineMapArt)(geo).catch(e => ({ art: null, why: String(e.message).slice(0, 200) }));
+      if (got?.art) { for (const pg of spec.pages) for (const sec of pg.sections) if (sec.type === 'location') sec.mapArt = got.art; mapReport = { mode: 'offline', geo: true, source: got.source || null, tiles: got.tiles || 0 }; }
+      else mapReport = { mode: 'card', geo: true, why: got?.why || 'no offline map' };
+    }
   }
   spec.claims = { allowed: briefClaims(brief, vertical, kind) };
   if (strictTranslations) spec.strictTranslations = true;
@@ -1002,7 +1022,7 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   let needsReview = 0, needsTranslation = 0;
   eachLocalised(spec, new Set(codes), v => { for (const c of codes) { if (isUntranslated(v[c])) needsTranslation++; else if (isObj(v[c]) && v[c].needsReview) needsReview++; } });
   const placeholders = placeholderList(spec);
-  return { spec, report: { images: imagesReport, vertical, locales: codes, defaultLocale: def, pages: spec.pages.map(p => p.id), look: { setting: look.setting, kind, method: extra ? 'tokens+embedding' : 'tokens', scores: look.scores, evidence: look.evidence?.slice(0, 16), claims: spec.claims.allowed }, model: { copy: copy.changed, translated: tr.translated, used: copy.used || tr.used, auto }, untranslated: tr.untranslated, needsReview, needsTranslation, uiNeedsTranslation: spec.uiNeedsTranslation || [], uiNeedsReview: spec.uiNeedsReview || [], placeholders: { count: placeholders.length, list: placeholders }, ms: Date.now() - t0 } };
+  return { spec, report: { images: imagesReport, map: mapReport, vertical, locales: codes, defaultLocale: def, pages: spec.pages.map(p => p.id), look: { setting: look.setting, kind, method: extra ? 'tokens+embedding' : 'tokens', scores: look.scores, evidence: look.evidence?.slice(0, 16), claims: spec.claims.allowed }, model: { copy: copy.changed, translated: tr.translated, used: copy.used || tr.used, auto }, untranslated: tr.untranslated, needsReview, needsTranslation, uiNeedsTranslation: spec.uiNeedsTranslation || [], uiNeedsReview: spec.uiNeedsReview || [], placeholders: { count: placeholders.length, list: placeholders }, ms: Date.now() - t0 } };
 }
 
 /** Whether 'auto' may look for a model: not under the test runner (NODE_TEST_CONTEXT) and not CHANDRA_SITE_MODEL=off. */

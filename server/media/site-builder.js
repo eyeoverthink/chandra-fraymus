@@ -36,6 +36,7 @@
 // (addressLines). The gate checks header/footer boxes for overlaps at 1440/1024/390 (checkLayout). ZIP sort with
 // nearby: true turns itself off with a warning when no bundled table covers the clinics.
 
+import { locationCardSvg, coordsLabel, mapLinks, validGeo, MAP_CSS } from './site-map.js';
 import { artPhoto } from './site-art.js';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -102,7 +103,7 @@ export function isLocalised(v, codes) {
   return keys.length > 0 && keys.every(k => LOC_KEY.test(k)) && keys.some(k => codes.has(k.toLowerCase())) && Object.values(v).every(isCell);
 }
 // subtrees that hold configuration, not copy
-const NOT_COPY = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations', 'claims']);
+const NOT_COPY = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations', 'claims', 'mapArt']);
 /** Visit every localised value in a spec: fn(value, path). */
 export function eachLocalised(spec, codes, fn) {
   const walk = (node, path) => {
@@ -763,7 +764,7 @@ picture{display:contents}
 .quotes figcaption{font:600 .72rem/1.5 var(--body);letter-spacing:.18em;text-transform:uppercase}.quotes figcaption span{display:block;color:var(--muted);font-weight:500}.sec--dark .quotes figcaption span{color:var(--muted-dark)}
 .loc{display:grid;gap:clamp(2.5rem,6vw,5rem)}@media (min-width:56rem){.loc{grid-template-columns:1fr 1fr;align-items:start}}
 .loc address{font-style:normal;font-size:1.1rem;line-height:1.7;margin-bottom:1.5rem}.loc dl{margin:0;display:grid;gap:1.25rem}.loc dt{font:600 .7rem/1.4 var(--body);letter-spacing:.2em;text-transform:uppercase;color:var(--muted)}.loc dd{margin:.25rem 0 0}
-.loc figure{margin:0}.loc img{width:100%;aspect-ratio:4/3;object-fit:cover}.loc .actions{display:flex;flex-wrap:wrap;gap:1rem 2rem;margin-top:2rem}
+.loc figure{margin:0}.loc img{width:100%;aspect-ratio:4/3;object-fit:cover}${MAP_CSS}.loc .actions{display:flex;flex-wrap:wrap;gap:1rem 2rem;margin-top:2rem}
 .faq{max-width:52rem;border-top:1px solid color-mix(in srgb,var(--line) 55%,transparent)}
 .faq details{border-bottom:1px solid color-mix(in srgb,var(--line) 55%,transparent)}
 .faq summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;gap:1.5rem;padding:1.5rem 0;font:400 clamp(1.15rem,1.8vw,1.35rem)/1.35 var(--display)}
@@ -1213,13 +1214,17 @@ function render(spec, ctx) {
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<ul class="quotes">${items}</ul></div></section>`;
         }
         case 'location': {
+          // round 10: always a card of its own, drawn here (site-map.js): nothing is loaded from anywhere; the links go out on a click
           const a = contact.address || {};
-          const geo = s.geo || contact.geo;
-          const osm = geo ? `https://www.openstreetmap.org/?mlat=${geo.lat}&mlon=${geo.lng}#map=16/${geo.lat}/${geo.lng}` : null;
-          const dir = geo ? `https://www.google.com/maps/dir/?api=1&destination=${geo.lat},${geo.lng}` : null;
+          const geo = validGeo(s.geo || contact.geo);
+          const addr = [t(brand.name, lang), ...addressLines(a, t, lang)];
+          const links = mapLinks({ geo, query: addressLines(a, t, lang).join(', ') });
           const routes = (s.directions || []).map(d => `<div><dt>${esc(t(d.mode, lang))}</dt><dd>${esc(t(d.text, lang))}</dd></div>`).join('');
-          const fig = s.image ? `<figure>${imgTag(s.image, lang, { sizes: '(min-width: 56rem) 50vw, 100vw' }).html(rel)}</figure>` : '';
-          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap loc" data-reveal><div>${headBlock()}<address>${[t(brand.name, lang), ...addressLines(a, t, lang)].map(esc).join('<br>')}</address>${routes ? `<dl>${routes}</dl>` : ''}${geo ? `<div class="actions"><a class="link" href="${esc(osm)}" rel="noopener">${esc(ui.openMap)}<span class="sr"> (OpenStreetMap)</span></a><a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (Google Maps)</span></a></div>` : ''}</div>${fig}</div></section>`;
+          const photo = s.image ? `<figure>${imgTag(s.image, lang, { sizes: '(min-width: 56rem) 50vw, 100vw' }).html(rel)}</figure>` : '';
+          const coords = coordsLabel(geo, lang);
+          const card = `<figure class="map">${locationCardSvg({ geo, art: s.mapArt || null, title: `${ui.address}: ${addr.join(', ')}${coords ? ` (${coords})` : ''}`, seed: addr.join('|') })}${coords ? `<figcaption>${esc(coords)}</figcaption>` : ''}</figure>`;
+          const actions = links.open ? `<div class="actions"><a class="link" href="${esc(links.open)}" rel="noopener">${esc(ui.openMap)}<span class="sr"> (OpenStreetMap)</span></a>${links.directions ? `<a class="link" href="${esc(links.directions)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (Google Maps)</span></a>` : ''}</div>` : '';
+          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap loc" data-reveal><div>${headBlock()}<address>${addr.map(esc).join('<br>')}</address>${routes ? `<dl>${routes}</dl>` : ''}${actions}</div><div class="stack">${photo}${card}</div></div></section>`;
         }
         case 'faq': {
           const items = s.items.map(it => `<details><summary>${esc(t(it.q, lang))}</summary><div class="a">${paragraphs(t(it.a, lang)).map(x => `<p>${esc(x)}</p>`).join('')}</div></details>`).join('');
@@ -1505,7 +1510,7 @@ export const CLAIMS = {
   'svc:lab': /\b(lab tests?|laboratory|analyses|analisis clinicos)\b/u,
   'svc:vaccines': /\b(vaccinations?|vaccines?|vacunas?)\b/u,
 };
-const CLAIM_SKIP = new Set(['icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social']);
+const CLAIM_SKIP = new Set(['mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social']);
 const foldClaim = t => String(t).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[’]/g, "'");
 /** The claim keys a piece of text makes. */
 export function claimsIn(text) {
