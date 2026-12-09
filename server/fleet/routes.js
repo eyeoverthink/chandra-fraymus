@@ -7,6 +7,9 @@ import { poolModels } from '../intelligence/model-pool.js';
 import { installStaffAlertRoutes } from './staff-alerts.js';
 
 /** An approval decision from a request body: true, false, or null when it does not say clearly (then nothing runs). */
+/** The longest message POST /api/fleet/runs accepts (characters); longer ones get 400 (round-8 security audit). */
+export const FLEET_MESSAGE_MAX = 50_000;
+
 export function approvalDecision(body) {
   if (body && typeof body.approve === 'boolean') return body.approve;
   const d = String(body?.decision ?? '').trim().toLowerCase();
@@ -64,6 +67,8 @@ export function installFleetRoutes(app) {
   app.post('/api/fleet/runs', route((req, res) => {
     const { agentId, message, threadId, model } = req.body;
     if (!agentId || !message) return res.status(400).json({ error: 'agentId and message required' });
+    // round-8 security audit: a message up to the 1 MB body limit reached the PHI seal and the clinical rules; capped
+    if (String(typeof message === 'string' ? message : JSON.stringify(message)).length > FLEET_MESSAGE_MAX) return res.status(400).json({ error: `message must be at most ${FLEET_MESSAGE_MAX} characters` });
     // model (optional): run this agent on a named model; the pool sends each call to a machine that has it
     // subject (optional): who the run is about (patient / customer name or { id, name }): scopes memory, sealed for private agents
     const subject = typeof req.body.subject === 'string' || (req.body.subject && typeof req.body.subject === 'object') ? req.body.subject : null;

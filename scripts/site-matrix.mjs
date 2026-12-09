@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Site brief matrix: 36 short, varied briefs (5 verticals × 4, the round-5 alpine group and Houston clinics, the six round-6 audit briefs, a
-// 40-character brand and the seven round-7 audit briefs; briefs live in site-matrix-briefs.mjs: different locales, cities in different countries,
+// Site brief matrix: 44 short, varied briefs (5 verticals × 4, the round-5 alpine group and Houston clinics, the six round-6 audit briefs, a
+// 40-character brand, the seven round-7 and the eight round-8 audit briefs; briefs live in site-matrix-briefs.mjs: different locales, cities in different countries,
 // missing optional facts, brand names with accents and punctuation) → briefToSpec → buildSite → runQualityGate,
 // offline (no model), in a scratch data folder. Reports the first-try pass rate, the gate minimums and every failure
 // message. A brief passes when the spec, the preview build and the gate all pass; placeholder facts and untranslated
@@ -55,6 +55,24 @@ async function zipOrder(site, path, zip) {
     return await tab.evaluate(() => [...document.querySelectorAll('.clinics [data-clinic]')].map(li => li.id));
   } finally { await browser.close(); await srv.close(); }
 }
+// round 8 helpers: a regional tag in <html lang> and in every hreflang, and a phone number laid out left to right on
+// an RTL page (each glyph of the footer's tel: link further right than the one before it, in DOM order)
+const langTag = (site, dir, tag) => { const h = html(site, `${dir}/index.html`); return [...(h.includes(`<html lang="${tag}"`) ? [] : [`${dir} page is not <html lang="${tag}">`]), ...(h.includes(`hreflang="${tag}"`) ? [] : [`no hreflang="${tag}"`]), ...(/hreflang="[a-z]{2}-[a-z]{2}"/.test(h) ? ['a lower-case regional hreflang'] : [])]; };
+async function phoneReadsLtr(site, path) {
+  const puppeteer = (await import('puppeteer')).default;
+  const { chromiumSandboxArgs } = await import('../server/browser/sandbox-flags.js');
+  const srv = await serveStatic(site); const browser = await puppeteer.launch({ headless: true, args: chromiumSandboxArgs() });
+  try {
+    const tab = await browser.newPage(); await tab.setViewport({ width: 1440, height: 900 }); await tab.goto(srv.origin + path, { waitUntil: 'load' });
+    const r = await tab.evaluate(() => {
+      const a = document.querySelector('footer a[href^="tel:"]'); if (!a) return { error: 'no tel link in the footer' };
+      const node = document.createTreeWalker(a, NodeFilter.SHOW_TEXT).nextNode(); const text = node.textContent; const xs = [];
+      for (let i = 0; i < text.length; i++) { if (text[i] === ' ') continue; const rg = document.createRange(); rg.setStart(node, i); rg.setEnd(node, i + 1); xs.push(rg.getBoundingClientRect().left); }
+      return { text, direction: getComputedStyle(node.parentElement).direction, ltr: xs.every((x, i) => !i || x > xs[i - 1]) };
+    });
+    return r.error ? [r.error] : [...(r.text === '+971 4 000 0000' ? [] : [`footer phone text is "${r.text}"`]), ...(r.direction === 'ltr' ? [] : [`footer phone direction is ${r.direction}`]), ...(r.ltr ? [] : ['footer phone glyphs are not laid out left to right'])];
+  } finally { await browser.close(); await srv.close(); }
+}
 const CHECKS = {
   'kyma-santorini': ({ spec, build, site }) => [
     ...(/^aegean:/.test(heroArt(spec)) ? [] : [`hero art is ${heroArt(spec)}, not aegean`]),
@@ -89,6 +107,18 @@ const CHECKS = {
   'r7-nordik-quebec': ({ site }) => (/Bains chauds et froids/.test(html(site, 'fr/experiences/index.html')) ? [] : ['the spa has no spa copy']),
   'r7-aurelia-world': ({ spec }) => { const items = spec.pages[0].sections.find(s => s.type === 'properties').items; const a = id => items.find(h => h.id === id)?.image?.art || ''; return [...(/^japan:/.test(a('kyoto')) ? [] : [`Kyoto drawn as ${a('kyoto')}`]), ...(/^eurocity:/.test(a('paris')) ? [] : [`Paris drawn as ${a('paris')}`]), ...(/^alpine:/.test(a('zermatt')) ? [] : [`Zermatt drawn as ${a('zermatt')}`]), ...(/^coastal:/.test(a('amalfi')) ? [] : [`Amalfi drawn as ${a('amalfi')}`])]; },
   'r7-meridian-seattle': async ({ build, site }) => { const ids = await zipOrder(site, '/en/find-a-clinic/', '98402'); return [...emergency(site, build, '911'), ...noDistanceWarning(build), ...(ids[0] === 'clinic-tacoma' ? [] : [`98402 sorted ${ids.join(',')}`])]; },
+  // round 8 (F:/Claude-Work/chandra-gauntlet/r8-site.md): scenery and kind from meaning, regional tags, claims, bidi, postcodes
+  'r8-casa-tonala': ({ spec, site }) => [...(/^city:/.test(heroArt(spec)) ? [] : [`hero art is ${heroArt(spec)}, not city (Roma Norte is in Mexico City, not Rome)`]), ...langTag(site, 'es-mx', 'es-MX'),
+    ...(/<span lang="en" dir="ltr">\[EN\] Rooftop mezcal bar/.test(html(site, 'es-mx/experiencias/index.html')) ? [] : ['the English amenity "Rooftop mezcal bar" is not marked English on the es-MX page'])],
+  'r8-klipdrift-wine': ({ spec, build, site }) => [...(/^vineyard:/.test(heroArt(spec)) ? [] : [`hero art is ${heroArt(spec)}, not vineyard`]), ...(artsOf(spec).some(a => /^(savanna|forest):/.test(a)) ? ['savanna/forest art at a wine estate'] : []),
+    ...(pagesOf(site, build).some(h => /safari|animals/i.test(h.replace(/<script[\s\S]*?<\/script>/g, ''))) ? ['"safari" or "animals" on a wine-estate page'] : []), ...(/Wine estate/.test(html(site, 'en/index.html')) ? [] : ['no wine-estate subline'])],
+  'r8-seoul-derma': async ({ build, site }) => { const near = await zipOrder(site, '/en/find-a-clinic/', '06234'), far = await zipOrder(site, '/en/find-a-clinic/', '05551'); return [...emergency(site, build, '119'), ...noDistanceWarning(build), ...(near[0] === 'clinic-gangnam' ? [] : [`06234 sorted ${near.join(',')}`]), ...(far[0] === 'clinic-jamsil' ? [] : [`05551 sorted ${far.join(',')}`]), ...(pagesOf(site, build).some(h => /Family medicine|[Pp]ediatrics/.test(h)) ? ['family medicine / pediatrics named at a dermatology group'] : []), ...(/Dermatology, in/.test(html(site, 'en/index.html')) ? [] : ['the hero does not name dermatology'])]; },
+  'r8-dubai-jumeirah': async ({ spec, site }) => [...(/^gulf:/.test(heroArt(spec)) ? [] : [`hero art is ${heroArt(spec)}, not gulf`]), ...(artsOf(spec).some(a => /^(coastal|medina):/.test(a)) ? ['Amalfi/medina art in Dubai'] : []),
+    ...(/<a href="tel:\+97140000000"><bdi dir="ltr">\+971 4 000 0000<\/bdi><\/a>/.test(html(site, 'ar/index.html').slice(html(site, 'ar/index.html').indexOf('<footer'))) ? [] : ['the ar footer phone is not isolated left-to-right']), ...(await phoneReadsLtr(site, '/ar/'))],
+  'r8-geiranger-fjord': ({ spec, site }) => [...(/^fjord:/.test(heroArt(spec)) ? [] : [`hero art is ${heroArt(spec)}, not fjord`]), ...(/\[NB\]/.test(html(site, 'en/index.html')) ? ['the English tagline is labelled [NB] on /en/'] : []), ...(/Twenty rooms above the Geirangerfjord/.test(html(site, 'en/index.html')) ? [] : ['the English tagline is missing on /en/'])],
+  'r8-ardwick-gp': async ({ build, site }) => { const ids = await zipOrder(site, '/en-gb/find-a-clinic/', 'M19 3BP'); return [...langTag(site, 'en-gb', 'en-GB'), ...emergency(site, build, '999'), ...noDistanceWarning(build), ...(ids[0] === 'clinic-levenshulme' ? [] : [`M19 3BP sorted ${ids.join(',')}`])]; },
+  'r8-clinica-vila-sp': async ({ build, site }) => { const ids = await zipOrder(site, finderPath(site, 'pt-br'), '04028-001'); return [...langTag(site, 'pt-br', 'pt-BR'), ...emergency(site, build, '192'), ...noDistanceWarning(build), ...(ids[0] === 'clinic-moema' ? [] : [`04028-001 sorted ${ids.join(',')}`])]; },
+  'r8-hotel-plateau-fr-ca': ({ site }) => [...langTag(site, 'fr-ca', 'fr-CA'), ...(/>FR-CA<span class="sr"> Français \(Canada\)<\/span>/.test(html(site, 'en/index.html')) ? [] : ['the switcher does not show FR-CA / Français (Canada)'])],
   // the gate's desktop-navigation check covers 1440/1024 on every page; this asserts the long name is really 40 characters
   'long-brand-40': ({ spec, build }) => [...([...spec.brand.name].length === 40 ? [] : ['brand is not 40 characters']), ...(build.header.alwaysMenu ? ['always a menu'] : [])],
 };

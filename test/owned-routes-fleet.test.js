@@ -15,6 +15,7 @@ process.env.CHANDRA_DATA_DIR = join(root, 'data');
 
 const calls = []; // streamed agent chat calls: { user, hadToolResult }
 let failReplies = false;
+let nonStream = 0; // non-streamed model calls (the perspective framing call is one)
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', c => { body += c; });
@@ -29,6 +30,7 @@ const server = http.createServer((req, res) => {
       message = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'test.echo', arguments: { text: user.match(/echo (.+)$/i)[1] } } }] };
     } else message = { role: 'assistant', content: 'done' };
     if (b.stream) calls.push({ user, hadToolResult: last.role === 'tool' });
+    if (!b.stream && req.url.startsWith('/api/chat')) nonStream++;
     if (b.stream && failReplies && last.role === 'tool') { res.statusCode = 500; return res.end('{"error":"model busy"}'); }
     res.setHeader('content-type', 'application/x-ndjson');
     if (b.stream) { res.write(JSON.stringify({ message }) + '\n'); res.end(JSON.stringify({ message: { role: 'assistant', content: '' }, done: true }) + '\n'); }
@@ -84,9 +86,11 @@ test('two runs teach a route; the third is answered by it with one model call in
   db.prepare("INSERT INTO route_crystallizations (frame_key, frame, status, skill, tier, created_at) VALUES (?, ?, 'adopted', 'skill.echo_skill', 'T4', ?)").run(key, f.frame, Date.now());
   routes.relearn();
   const before5 = calls.length;
+  const nonStreamBefore5 = nonStream;
   const r5 = await fleet.runAgentAndWait('local', 'concierge', 'please echo omega', null, 30_000);
   assert.equal(r5.status, 'done');
   assert.equal(calls.length - before5, 0, 'no model call at all');
+  assert.equal(nonStream - nonStreamBefore5, 0, 'not even the perspective framing call: a routed run asks no model');
   assert.match(r5.lastReply, /^ECHO omega/);
   server.close(); server.closeAllConnections();
   // the folder (chandra-test-data-*) is swept by scripts/run-tests.mjs: deleting it here, with the database still open, blocks on Windows

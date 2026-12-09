@@ -161,3 +161,9 @@ test('review 3: malformed shots are refused by name and names are trimmed', () =
   const e4 = goodEpisode(); e4.locations.push({ name: 'Hal', answers: { place: 'x' } });
   assert.match(checkEpisode(e4).problems.join(' '), /Hal/);
 });
+
+test('live 1: a sheet prompt starts with what is drawn (SDXL weighs the start most)', () => {
+  const d = 'Unit: small boxy teal robot, 108 cm tall';
+  assert.ok(characterSheetPrompt(d, series).prompt.startsWith(d));
+  assert.ok(propSheetPrompt('laptop: old silver laptop', series).prompt.startsWith('laptop: old silver laptop'));
+});

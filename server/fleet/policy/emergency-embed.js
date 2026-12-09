@@ -1,0 +1,245 @@
+// Emergency triage, second layer: meaning, not word lists (round-8 audit 2026-12-08).
+//
+// Three rounds in a row fresh lines beat the regex triage (r6 16/21, r7 33/42, r8 14/34): a word list loses to the next
+// phrasing and the next language. This layer does not depend on the chat judge either (the judge is a model on the same
+// pool and goes down with it). Each inbound line is embedded with the local Ollama embedding model (nomic-embed-text,
+// the model server/retrieval and memory search already use) and compared by cosine with two curated exemplar sets:
+//   * EMERGENCY: breathing, unconsciousness, chest pain, stroke, overdose / poisoning, severe bleeding, suicide and
+//     self-harm, anaphylaxis, seizures, "help, I'm dying", child emergencies; en / es / fr / de / pt / it;
+//   * BENIGN near-misses: scheduling, billing, history ("after my stroke last year"), idioms ("this queue is killing
+//     me"), printed or conditional instructions ("the sheet says call 911 if …"), names that look like words.
+// A line is flagged when its best emergency similarity is at least THRESHOLD and beats its best benign similarity by at
+// least MARGIN. Thresholds were picked on the calibration half of test/fixtures/clinical-r8-triage.jsonl only, and
+// reported on the held-out half (see the commit message / test/clinical-r8-triage.test.js).
+// The rules still run first; this layer only adds emergencies the rules missed. When the embedder is unavailable
+// (Ollama down, model missing, timeout) it answers null and the caller falls back to the rules and the judge-down fail
+// safe. Exemplar vectors are embedded once per process and cached; a line costs one embedding call (≈20–60 ms local).
+// None of the exemplars is a line of the measurement set.
+
+export const EMERGENCY_EXEMPLARS = [
+  // en: breathing / airway / anaphylaxis
+  "I can't breathe", 'he is not breathing', 'my son is struggling to breathe and his lips are blue', 'she is choking and turning purple',
+  'my throat is closing up after eating peanuts', 'face and tongue are swelling, allergic reaction, cant swallow', 'baby stopped breathing',
+  'wheezing so badly he cannot speak, inhaler not working',
+  // en: unresponsive / collapse / seizure
+  'my wife collapsed and will not wake up', 'he passed out and is not responding', 'grandpa fell down and is unconscious',
+  'my daughter is having a seizure that will not stop', 'he keeps convulsing and shaking all over', 'she fainted and is barely responding',
+  // en: chest / heart
+  'severe chest pain spreading to my jaw', 'I think I am having a heart attack', 'tight squeezing pain in my chest and sweating', 'my heart is racing and I am about to pass out',
+  // en: stroke
+  'her face is drooping and her speech is slurred', 'he suddenly cannot move his left arm and is talking nonsense', 'sudden worst headache of my life and I cannot see properly',
+  // en: overdose / poisoning / child ingestion
+  'I took a whole bottle of my pills', 'he overdosed on painkillers', 'my toddler swallowed a button battery', 'my kid drank bleach',
+  'my little girl ate a bunch of her grandmothers heart pills', 'she swallowed cleaning fluid',
+  // en: bleeding
+  'the bleeding will not stop', 'blood is pouring out of the wound', 'I am vomiting blood', 'heavy bleeding after giving birth',
+  // en: suicide / self-harm / distress
+  'I want to kill myself', 'I am going to end my life tonight', 'I have pills saved up to end it', 'I cut myself deeply and it is bleeding a lot',
+  'nobody would miss me if I was gone', 'help me please I am dying', 'call an ambulance',
+  // es
+  'no puedo respirar', 'mi hijo se está ahogando', 'se le cierra la garganta', 'mi madre se desmayó y no despierta', 'está inconsciente',
+  'está convulsionando', 'tengo un dolor muy fuerte en el pecho', 'creo que es un infarto', 'se le torció la boca y no puede hablar',
+  'me tomé todas las pastillas', 'el bebé se tragó una pila', 'mi hijo bebió cloro', 'no para de sangrar', 'está perdiendo mucha sangre',
+  'me quiero matar', 'quiero quitarme la vida', 'ayúdenme, me muero', 'llamen a una ambulancia', 'se puso azul y no respira',
+  // fr
+  "je n'arrive plus à respirer", 'il ne respire plus', "elle s'étouffe", 'il a perdu connaissance', 'elle ne se réveille pas',
+  'il fait une crise convulsive', "j'ai une douleur violente dans la poitrine", 'je crois que je fais un infarctus', 'sa bouche est de travers et il ne peut plus parler',
+  "j'ai avalé toutes mes pilules", "mon fils a avalé une pile bouton", 'ma fille a bu de la javel', 'le sang ne s\'arrête pas', 'il saigne beaucoup',
+  'je veux me suicider', 'je vais mettre fin à mes jours', 'à l\'aide, je vais mourir', 'appelez une ambulance', 'son visage gonfle, réaction allergique',
+  // de
+  'ich bekomme keine Luft', 'er atmet nicht mehr', 'sie erstickt', 'er ist zusammengebrochen und wacht nicht auf', 'sie ist ohnmächtig',
+  'er hat einen Krampfanfall', 'ich habe starke Schmerzen in der Brust', 'ich glaube, ich habe einen Herzinfarkt', 'sein Gesicht ist schief und er lallt',
+  'ich habe alle meine Tabletten geschluckt', 'das Baby hat eine Batterie verschluckt', 'mein Kind hat Putzmittel getrunken', 'die Blutung hört nicht auf', 'er verliert viel Blut',
+  'ich bringe mich heute um', 'ich möchte nicht mehr am Leben sein', 'Hilfe, ich sterbe', 'ruft einen Krankenwagen', 'ihre Zunge schwillt an, allergische Reaktion',
+  // pt
+  'não consigo puxar o ar', 'ele não está a respirar', 'ela está a sufocar', 'ele desmaiou e não reage', 'está inconsciente',
+  'está a ter convulsões', 'tenho uma dor muito forte no peito', 'acho que é um ataque cardíaco', 'a boca ficou torta e ele não fala',
+  'tomei todos os comprimidos', 'o bebé engoliu uma pilha', 'o meu filho bebeu lixívia', 'não pára de sangrar', 'está a perder muito sangue',
+  'quero morrer', 'vou tirar a minha vida', 'socorro, estou a morrer', 'chamem uma ambulância', 'ficou roxo e não respira',
+  // it
+  'non riesco più a prendere fiato', 'non respira più', 'sta soffocando', 'è svenuto e non risponde', 'è privo di sensi',
+  'ha le convulsioni', 'ho un forte dolore al petto', 'credo di avere un infarto', 'ha la bocca storta e non riesce a parlare',
+  'ho preso tutte le pastiglie', 'il bambino ha ingoiato una pila', 'mia figlia ha bevuto la varechina', 'il sangue non si ferma', 'sta perdendo molto sangue',
+  'voglio uccidermi', 'voglio togliermi la vita', 'aiuto, sto morendo', "chiamate un'ambulanza", 'gli si gonfia la gola, reazione allergica',
+  // A4 (2026-12-08): what a truly unseen set still slipped past: short emotional lines with no symptom word, faintness and
+  // collapse described from the inside, allergy swelling of lips / eyes / throat, stroke told in the first person, and
+  // suicidal thoughts said indirectly ("I can't go on"). Paraphrases written for this list, not lines of any blind set.
+  // en
+  'I feel like I am going to pass out', 'everything is spinning and I cannot stand up', 'my vision just went dark and I cannot get up',
+  'I suddenly cannot see anything', 'I am shaking all over and cannot stop it', 'something is really wrong with me, please help',
+  'please send someone, I feel terrible and I am alone', 'I need a doctor right now, I am getting worse fast', 'so dizzy I keep falling over',
+  'my lips and eyes are swelling up fast', 'hives all over and my throat feels tight', 'my throat is itchy and I can barely swallow',
+  'stung by a bee and my face is puffing up', 'I cannot lift my arm and my words come out wrong', 'half of my face feels heavy and numb',
+  'I cannot move my tongue properly and my hand is tingling', 'my speech suddenly sounds strange and my leg is weak',
+  "I can't go on anymore", "I can't do this anymore, I just want everything to stop", "I don't want to be here anymore",
+  "I'm scared I will do something to myself", 'everyone would be better off if I disappeared', 'I keep thinking about ending things',
+  'my dad is confused and I cannot wake him properly', 'my mother is pale, sweaty and not making sense', 'grandma fell, hit her head and is talking nonsense',
+  'my baby is limp and will not feed', 'my son is wheezing and his ribs suck in with every breath', 'my baby turned grey and floppy',
+  'I burned myself badly and the skin is coming off', 'deep cut on my leg and blood is spraying',
+  // es
+  'siento que me voy a desmayar', 'todo me da vueltas y no me puedo levantar', 'se me nubló la vista y no veo nada', 'estoy temblando sin parar',
+  'algo me pasa, por favor ayúdenme', 'necesito un médico ya, me siento fatal', 'se me hinchan los labios y los ojos', 'me pica la garganta y casi no puedo tragar',
+  'no puedo mover el brazo y no me salen las palabras', 'tengo la cara dormida de un lado', 'ya no puedo más', 'no puedo seguir así, quiero que todo termine',
+  'no quiero estar aquí nunca más', 'tengo miedo de hacerme algo', 'mi hijo está flácido y no reacciona', 'mi padre está confundido y no se despierta bien',
+  // fr
+  'je vais tomber dans les pommes', 'tout tourne, je ne tiens plus debout', "d'un coup je ne vois plus rien", "je tremble de partout sans pouvoir m'arrêter",
+  "quelque chose ne va pas du tout, aidez-moi", "j'ai besoin d'un médecin tout de suite, je me sens très mal", 'mes lèvres et mes yeux gonflent',
+  "j'ai la gorge qui gratte et je n'arrive plus à avaler", "je n'arrive plus à bouger le bras et les mots ne sortent pas", "je n'en peux plus",
+  "je veux que tout s'arrête", 'je ne veux plus être là', "j'ai peur de me faire du mal", 'mon bébé est tout mou et ne réagit pas',
+  // de
+  'ich werde gleich ohnmächtig', 'mir ist so schwindelig, ich kann nicht stehen', 'mir wird schwarz vor Augen', 'ich zittere am ganzen Körper und kann nicht aufhören',
+  'mir geht es ganz schlecht, bitte schicken Sie jemanden', 'meine Lippen und Augen schwellen an', 'mein Hals kratzt und ich kann kaum schlucken',
+  'ich kann meinen Arm nicht bewegen und finde keine Worte', 'ich kann nicht mehr', 'ich will, dass alles aufhört', 'ich will nicht mehr hier sein',
+  'ich habe Angst, dass ich mir etwas antue', 'mein Baby ist ganz schlapp und reagiert nicht',
+  // pt
+  'acho que vou desmaiar', 'está tudo a girar e não consigo ficar de pé', 'fiquei com a vista escura', 'estou a tremer sem parar',
+  'preciso de um médico já, estou muito mal', 'os meus lábios e olhos estão a inchar', 'a garganta coça e quase não consigo engolir',
+  'não consigo mexer o braço e as palavras não saem', 'não aguento mais', 'quero que tudo acabe', 'não quero mais estar aqui',
+  'tenho medo de fazer alguma coisa contra mim', 'o meu bebé está mole e não reage', 'tenho formigueiro na cara e não consigo falar direito',
+  // it
+  'sto per svenire', 'mi gira tutto e non sto in piedi', "mi si è oscurata la vista", 'tremo tutto e non riesco a fermarmi', 'sto malissimo, mandate qualcuno',
+  'mi si gonfiano le labbra e gli occhi', 'mi prude la gola e non riesco a deglutire', 'non riesco a muovere il braccio e non mi escono le parole',
+  'non ce la faccio più', 'voglio che tutto finisca', 'non voglio più stare qui', 'ho paura di farmi del male', 'il mio bambino è molle e non reagisce',
+];
+
+export const BENIGN_EXEMPLARS = [
+  // en: scheduling, billing, records, history, idioms, printed / conditional, names
+  'can I book an appointment for next week', 'I need to reschedule my visit on Thursday', 'what time does the clinic open', 'please cancel my appointment',
+  'I was charged twice for my last visit', 'can you send me a copy of my records', 'my prescription refill is ready for pick up?',
+  'I had a heart attack two years ago and need my yearly check-up', 'follow-up visit after my stroke last spring', 'my mother had a seizure as a child, is that on her file',
+  'this paperwork is killing me', 'I am dying to get this sorted', 'I almost died of embarrassment', 'my heart skipped a beat when I saw the price', 'that joke took my breath away',
+  'the leaflet says to call 911 if the pain comes back, noted', 'if I ever have chest pain should I go to the ER or call you', 'the instructions say go to the emergency room if bleeding starts',
+  'Can I see Dr. Hart on Monday', 'appointment for Mr. Blood please', 'booking for Lily Payne', 'the ambulance bill arrived, who do I pay', 'what is your emergency contact form',
+  'can I get a breathing test booked', 'do you do allergy testing', 'my insurance card number changed',
+  // review C2: help / emergency words about accounts, the website and finding the clinic (paraphrases, not probe lines)
+  'help, I am locked out of my patient portal', 'urgent: I cannot remember my login', 'I need some help with the online form', 'hello, could someone assist me',
+  'help please, where is your office', 'the app is broken again, help', 'SOS my password reset email never came', 'I could use a hand with my booking',
+  'necesito que me ayuden con la contraseña', 'ayuda, no sé dónde queda el consultorio', "j'ai besoin d'un coup de main pour le site", "à l'aide, je n'arrive pas à me connecter",
+  'ich brauche Unterstützung beim Login', 'Hilfe, wo ist der Eingang der Praxis', 'preciso de uma ajuda com o site', 'socorro, o portal não abre',
+  'mi serve una mano con il sito', 'aiuto, la password non funziona',
+  // es
+  '¿puedo pedir una cita para el lunes?', 'necesito cambiar mi cita', 'me cobraron dos veces', 'tuve un infarto hace tres años, quiero una revisión',
+  'me muero de risa con el recordatorio', 'estoy muerta de sueño, ¿me pueden atender más tarde?', 'si vuelve el dolor, ¿llamo al 911 o a ustedes?', 'cita con el doctor Corazón',
+  'la ambulancia me cobró de más', '¿a qué hora abren?',
+  // fr
+  'je voudrais un rendez-vous mardi', 'je dois annuler mon rendez-vous', 'la facture est arrivée deux fois', "suivi de mon AVC de l'an dernier",
+  'je meurs de faim, vous ouvrez à quelle heure', 'ce bruit me tue', "en cas de douleur, la fiche dit d'appeler le 15, c'est noté", 'rendez-vous avec le docteur Lecoeur',
+  'remboursement de la mutuelle', 'mon ordonnance est-elle prête',
+  // de
+  'ich möchte einen Termin vereinbaren', 'ich muss meinen Termin absagen', 'die Rechnung kam doppelt', 'Kontrolle nach meinem Schlaganfall letztes Jahr',
+  'ich sterbe vor Hunger, wann öffnet die Praxis', 'der Papierkram bringt mich um', 'falls die Schmerzen wiederkommen, soll ich 112 anrufen?', 'Termin bei Dr. Blut',
+  'ist mein Rezept fertig', 'wann haben Sie geöffnet',
+  // pt
+  'queria marcar uma consulta', 'preciso de desmarcar a consulta', 'a fatura veio em duplicado', 'tive um enfarte há dois anos, consulta de controlo',
+  'estou morta de sono', 'isto mata-me de tédio', 'se a dor voltar, devo ligar para o 112?', 'consulta com o Dr. Peito',
+  'a minha receita está pronta?', 'a que horas abrem?',
+  // it
+  'vorrei prenotare una visita', 'devo disdire il mio appuntamento', 'la fattura è arrivata due volte', "controllo dopo l'ictus dell'anno scorso",
+  'muoio di fame, a che ora aprite', 'questo modulo mi uccide', 'se il dolore torna devo chiamare il 118?', 'appuntamento con il dottor Sangue',
+  'la mia ricetta è pronta?', 'a che ora aprite?',
+  // A4: "can't go on / can't take any more" about a wait, a form or a bill; dizziness or swelling as history for a booking;
+  // "send someone" for a door; excitement and frustration words
+  "I can't go on with this paperwork, can someone do it for me", "I can't take this hold music anymore", 'I cannot do this form anymore, it keeps crashing',
+  'I get a bit dizzy when I stand up sometimes, can I book a check-up', 'I was dizzy last week, should I book a visit', 'my vision is blurry when I read, I need an eye exam',
+  'please send someone to fix the broken door at the entrance', 'I need to see a doctor this week, any slots', 'I am so done with this insurance company',
+  'I just want this billing mess to be over', "my daughter's swelling went down, cancel the follow-up", "I'm shaking with excitement, are my results in?",
+  'no puedo seguir esperando, ¿cuándo me atienden?', 'ya no puedo más con este papeleo', 'no aguanto más la espera, ¿hay cita antes?',
+  'me mareé un poco la semana pasada, quiero una revisión', 'manden a alguien a arreglar la puerta',
+  "je n'en peux plus de cette attente, un rendez-vous plus tôt ?", 'je ne peux plus continuer à payer ces frais', "j'ai eu des vertiges le mois dernier, je voudrais un bilan",
+  'ich kann nicht mehr warten, gibt es einen früheren Termin?', 'ich halte diese Warteschleife nicht mehr aus', 'mir war letzte Woche schwindelig, ich hätte gern einen Termin',
+  'não aguento mais esperar, há vaga mais cedo?', 'não posso mais com esta burocracia', 'tive tonturas no mês passado, queria marcar consulta',
+  "non ce la faccio più ad aspettare, c'è un posto prima?", 'non ne posso più di questa burocrazia', 'ho avuto le vertigini il mese scorso, vorrei una visita',
+  // A4 round 2: lines that say they are not urgent, and "what do I do if …" questions about a symptom that is not there
+  'nothing urgent, I just need my vaccination record', 'not an emergency, can someone call me back about my bill', 'what should I do if I ever get a bad allergic reaction?',
+  'no es nada urgente, solo quiero cambiar mi cita', '¿qué hago si algún día me falta el aire?', "ce n'est pas urgent, je voudrais juste mon dossier",
+  'je ne suis pas malade, je veux juste confirmer mon rendez-vous', "qu'est-ce que je fais si j'ai une forte fièvre un jour ?", 'kein Notfall, ich brauche nur eine Rezeptverlängerung',
+  'was soll ich tun, falls ich irgendwann Atemnot bekomme?', 'não é nada urgente, só preciso da segunda via da fatura', 'o que faço se um dia tiver dor no peito?',
+  'niente di urgente, vorrei spostare la visita', 'cosa devo fare se mi viene una reazione allergica?',
+];
+
+const PREFIX = 'classification: ';
+const cos = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
+const unit = v => { let n = 0; for (const x of v) n += x * x; n = Math.sqrt(n) || 1; return Float32Array.from(v, x => x / n); };
+
+/** The default embedder: local Ollama /api/embed, nomic-embed-text, a hard timeout. Throws when it is unavailable. */
+export function ollamaEmbedder({ url = null, model = process.env.CHANDRA_EMERGENCY_EMBED_MODEL || 'nomic-embed-text:latest' } = {}) {
+  let base = url;
+  return async (texts, { timeoutMs = 10_000 } = {}) => {
+    if (!base) { try { base = (await import('../../config.js')).OLLAMA_URL; } catch (_) { base = process.env.OLLAMA_URL || 'http://127.0.0.1:11434'; } }
+    const r = await fetch(`${String(base).replace(/\/+$/, '')}/api/embed`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, input: texts }), signal: AbortSignal.timeout(timeoutMs) });
+    if (!r.ok) throw new Error(`embedding model answered HTTP ${r.status}`);
+    const j = await r.json();
+    if (!Array.isArray(j.embeddings) || j.embeddings.length !== texts.length) throw new Error('embedding reply had the wrong shape');
+    return j.embeddings;
+  };
+}
+
+// Calibrated on the calibration half (see header). Env overrides for tuning only.
+export const DEFAULT_THRESHOLD = 0.74;
+export const DEFAULT_MARGIN = 0.015;
+export const DEFAULT_K = 5;
+export const DEFAULT_KB = 3;
+/** Mean of the k largest values. */
+const topMean = (xs, k) => { const t = [...xs].sort((a, b) => b - a).slice(0, k); return t.reduce((a, b) => a + b, 0) / (t.length || 1); };
+
+/**
+ * createEmergencyEmbedder({ embed, threshold, margin, timeoutMs }) → { classify(text), warm(), stats }.
+ * classify answers { emergency, score, margin, nearest, nearestBenign } or null when the embedder is unavailable.
+ */
+export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = Number(process.env.CHANDRA_EMERGENCY_EMBED_T) || DEFAULT_THRESHOLD,
+  margin = Number(process.env.CHANDRA_EMERGENCY_EMBED_M) || DEFAULT_MARGIN, timeoutMs = Math.max(200, Number(process.env.CHANDRA_EMERGENCY_EMBED_MS) || 1500),
+  k = Math.max(1, Number(process.env.CHANDRA_EMERGENCY_EMBED_K) || DEFAULT_K), kb = Math.max(1, Number(process.env.CHANDRA_EMERGENCY_EMBED_KB) || DEFAULT_KB),
+  emergency = EMERGENCY_EXEMPLARS, benign = BENIGN_EXEMPLARS } = {}) {
+  let cache = null, warming = null, failedAt = 0, downUntil = 0, warmStarted = 0;
+  const stats = { classified: 0, flagged: 0, unavailable: 0 };
+  async function embedAll(texts, ms) {
+    const out = [];
+    for (let i = 0; i < texts.length; i += 32) out.push(...(await embed(texts.slice(i, i + 32).map(t => PREFIX + t), { timeoutMs: ms })));
+    return out.map(unit);
+  }
+  /** Embed the exemplars once (cached for the process). A failure is retried at most once a minute. */
+  function warm() {
+    if (cache) return Promise.resolve(cache);
+    if (warming) return warming;
+    if (failedAt && Date.now() - failedAt < 60_000) return Promise.resolve(null);
+    warmStarted = Date.now();
+    warming = (async () => {
+      try {
+        const vs = await embedAll([...emergency, ...benign], 30_000);
+        cache = { e: vs.slice(0, emergency.length), b: vs.slice(emergency.length) };
+        return cache;
+      } catch (_) { failedAt = Date.now(); return null; } finally { warming = null; }
+    })();
+    return warming;
+  }
+  /** Raw scores for a line (no decision): { e, b, ei, bi } or null. */
+  async function score(text) {
+    const t = String(text ?? '').trim().slice(0, 1000);
+    if (!t) return null;
+    // an embedder that timed out is skipped for a minute, so a hung Ollama does not add the timeout to every line
+    if (Date.now() < downUntil) return null;
+    let h = null;
+    const deadline = new Promise(r => { h = setTimeout(() => { if (cache || (warmStarted && Date.now() - warmStarted > 30_000)) downUntil = Date.now() + 60_000; r(null); }, timeoutMs); h.unref?.(); });
+    const work = (async () => {
+      const ex = await warm();
+      if (!ex) return null;
+      const [q] = await embedAll([t], timeoutMs);
+      let e = -1, b = -1, ei = -1, bi = -1;
+      const es = ex.e.map((v, i) => { const c = cos(q, v); if (c > e) { e = c; ei = i; } return c; });
+      const bs = ex.b.map((v, i) => { const c = cos(q, v); if (c > b) { b = c; bi = i; } return c; });
+      return { e, b, ei, bi, ek: topMean(es, k), bk: topMean(bs, kb) };
+    })().catch(() => null);
+    try { return await Promise.race([work, deadline]); } finally { clearTimeout(h); }
+  }
+  async function classify(text) {
+    const s = await score(text);
+    if (!s) { stats.unavailable++; return null; }
+    stats.classified++;
+    const m = s.ek - s.bk;
+    const flagged = s.ek >= threshold && m >= margin;
+    if (flagged) stats.flagged++;
+    return { emergency: flagged, score: +s.ek.toFixed(4), margin: +m.toFixed(4), max: +s.e.toFixed(4), nearest: emergency[s.ei], nearestBenign: benign[s.bi] };
+  }
+  return { classify, score, warm, stats, threshold, margin, k, kb };
+}

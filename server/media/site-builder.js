@@ -44,6 +44,7 @@ import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve,
 import { gzipSync } from 'node:zlib';
 import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
 import { pickZipTable, ZIP_TABLES, zipLookup } from './zip-centroids.js';
+import { NATIONAL_POSTAL } from './postal-centroids.js';
 import { DATE_LETTERS_EXTRA, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA } from './site-ui-strings.js';
 
 export class SiteBuildError extends Error {
@@ -73,7 +74,7 @@ export const isUntranslated = x => isObj(x) && x.needsTranslation === true && ty
 // size, opening hours, a policy, a service list, a bio) marks the object holding it: placeholder: ['price', 'hours'].
 // The preview shows a visible "sample" note on that section, the build report lists them, the CMS review list shows
 // them, and a publish build (buildSite { publish: true }) refuses until each is edited or confirmed by a person.
-const PLACEHOLDER_SKIP = new Set(['ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden']);
+const PLACEHOLDER_SKIP = new Set(['ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'claims']);
 /** Every object in the spec that still carries placeholder facts: [{ path, fields, label }]. */
 export function placeholderList(spec) {
   const out = [];
@@ -101,7 +102,7 @@ export function isLocalised(v, codes) {
   return keys.length > 0 && keys.every(k => LOC_KEY.test(k)) && keys.some(k => codes.has(k.toLowerCase())) && Object.values(v).every(isCell);
 }
 // subtrees that hold configuration, not copy
-const NOT_COPY = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations']);
+const NOT_COPY = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations', 'claims']);
 /** Visit every localised value in a spec: fn(value, path). */
 export function eachLocalised(spec, codes, fn) {
   const walk = (node, path) => {
@@ -262,6 +263,10 @@ export function dateFormatHint(tag, letters) {
 }
 const LOCALE_INFO = { en: ['English', 'en_GB'], fr: ['Français', 'fr_FR'], de: ['Deutsch', 'de_DE'], es: ['Español', 'es_ES'], it: ['Italiano', 'it_IT'], pt: ['Português', 'pt_PT'], nl: ['Nederlands', 'nl_NL'], ja: ['日本語', 'ja_JP'], zh: ['中文', 'zh_CN'], ar: ['العربية', 'ar_AR'], he: ['עברית', 'he_IL'], ...LOCALE_INFO_EXTRA };
 const RTL = new Set(['ar', 'he', 'fa', 'ur']);
+/** A locale code in canonical BCP 47 case (pt-br → pt-BR, zh-tw → zh-TW); the code itself when Intl cannot parse it. */
+export const langTag = code => { try { return Intl.getCanonicalLocales(String(code))[0] || String(code); } catch { return String(code); } };
+// "Português (Brasil)": the language's own name for a regional tag, first letter upper case
+const regionalName = (tag, fallback) => { try { const n = new Intl.DisplayNames([tag], { type: 'language', languageDisplay: 'standard' }).of(tag); return n ? n.charAt(0).toLocaleUpperCase(tag) + n.slice(1) : fallback; } catch { return fallback; } };
 
 // ── spec normalisation ──────────────────────────────────────────────────────────────────────────────────────────────
 export const SECTION_TYPES = ['hero', 'intro', 'cards', 'gallery', 'amenities', 'testimonials', 'location', 'faq', 'booking', 'cta', 'clinicFinder', 'providers', 'requestForm', 'properties', 'teaser'];
@@ -328,8 +333,14 @@ function normaliseSpec(raw) {
   const locales = (spec.locales?.length ? spec.locales : ['en']).map(l => {
     const code = (typeof l === 'string' ? l : l.code || '').toLowerCase();
     if (!/^[a-z]{2,3}(-[a-z0-9]{2,8})?$/.test(code)) problems.push(`locale code ${JSON.stringify(code)} is not a BCP 47 language tag`);
-    const [name, og] = LOCALE_INFO[code.split('-')[0]] || [code, code.replace('-', '_')];
-    return { code, name: (typeof l === 'object' && l.name) || name, og: (typeof l === 'object' && l.og) || og, dir: RTL.has(code.split('-')[0]) ? 'rtl' : 'ltr' };
+    // round 8: a regional tag (pt-BR, es-MX, en-GB, fr-CA, zh-TW) reads its base language's strings and keeps its full
+    // tag (canonical case) in <html lang>, hreflang, og:locale and the switcher; its name says the region
+    const tag = langTag(code), base = code.split('-')[0];
+    const [name0, og0] = LOCALE_INFO[base] || [code, code.replace('-', '_')];
+    const regional = code.includes('-');
+    const name = regional ? regionalName(tag, name0) : name0;
+    const og = regional ? tag.replace('-', '_') : og0;
+    return { code, tag, name: (typeof l === 'object' && l.name) || name, og: (typeof l === 'object' && l.og) || og, dir: RTL.has(base) ? 'rtl' : 'ltr' };
   });
   if (new Set(locales.map(l => l.code)).size !== locales.length) problems.push('locales repeat');
   spec.locales = locales;
@@ -377,7 +388,7 @@ function normaliseSpec(raw) {
           if (explicit) {
             if (tbl) for (const c of uncovered) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
           } else if (!tbl || uncovered.length) {
-            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${uncovered.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ')} (bundled: every US ZIP code and Canadian postal code at area level, plus ${Object.keys(ZIP_TABLES).join(', ')}). Give each clinic geo { lat, lng }, or add a table to server/media/zip-centroids.js.`);
+            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${uncovered.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ')} (bundled: every US ZIP code and Canadian postal code at area level, national tables for ${Object.keys(NATIONAL_POSTAL).join(', ')}, plus ${Object.keys(ZIP_TABLES).join(', ')}). Give each clinic geo { lat, lng }, or add a table to server/media/zip-centroids.js.`);
             delete s.nearby;
           }
         }
@@ -502,6 +513,31 @@ export function langMark(code, text) {
   return String(text).split(/(\n\s*\n)/).map((x, i) => (i % 2 || !x.trim() ? x : `${LM_OPEN}${c}${LM_MID}${x}${LM_CLOSE}`)).join('');
 }
 const LM_RUN = /([a-z0-9-]{2,12})([^-]*)/g;
+// ── bidi isolation on right-to-left pages (round 8) ─────────────────────────────────────────────────────────────────
+// In an RTL paragraph a phone number such as "+971 4 000 0000" is laid out as "0000 000 4 971+" (each digit group is a
+// left-to-right run, but the runs and the "+" follow the paragraph's right-to-left order). Each phone number, email
+// address, URL and numeral in the page's text is wrapped in <bdi dir="ltr">, which keeps its characters in DOM order and
+// shows them left to right. Text inside <head>, <script>, <style>, <title>, <option>, <textarea> and existing <bdi> is
+// left alone, and attribute values are never touched (the HTML is split on tags).
+const BIDI_RUN = /(https?:\/\/[^\s<]+|www\.[^\s<]+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\+?\d[\d\s(). /-]*\d|\d)/g;
+const BIDI_SKIP = new Set(['head', 'script', 'style', 'title', 'option', 'textarea', 'bdi', 'svg']);
+export function bidiIsolate(html) {
+  const parts = String(html).split(/(<[^>]*>)/);
+  const stack = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i % 2) {
+      const m = part.match(/^<(\/?)([a-zA-Z][\w-]*)/);
+      if (m && BIDI_SKIP.has(m[2].toLowerCase()) && !/\/>$/.test(part)) { if (m[1]) { const k = stack.lastIndexOf(m[2].toLowerCase()); if (k >= 0) stack.splice(k); } else stack.push(m[2].toLowerCase()); }
+      continue;
+    }
+    if (stack.length || !/\d|@|www\.|https?:/.test(part)) continue;
+    // character references (&#39;, &amp;) are kept whole
+    parts[i] = part.split(/(&#?\w+;)/).map((t, k) => (k % 2 ? t : t.replace(BIDI_RUN, run => `<bdi dir="ltr">${run}</bdi>`))).join('');
+  }
+  return parts.join('');
+}
+
 export function langParts(html) {
   if (!html.includes(LM_OPEN)) return html;
   return html.split(/(<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<title>[\s\S]*?<\/title>|<option[^>]*>[\s\S]*?<\/option>|<textarea[\s\S]*?<\/textarea>|<[^>]*>)/i)
@@ -805,7 +841,7 @@ st.textContent=n?c.getAttribute('data-count').replace('{n}',n).replace('{total}'
 c.addEventListener('change',run);c.addEventListener('submit',function(e){e.preventDefault();run()})});
 d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km';n.hidden=false;
 n.addEventListener('submit',function(e){e.preventDefault();var raw=(n.querySelector('input').value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);
-if(cc){if(new RegExp(n.getAttribute('data-pat')).test(raw))for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=z[dg.slice(0,i)]||null}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
+if(cc){if(new RegExp(n.getAttribute('data-pat')).test(raw)){if(n.getAttribute('data-alpha')){var ow=raw.length>4?raw.slice(0,-3):raw;c=z[ow]||z[ow.replace(/\\d.*$/,'')]||null}else for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=z[dg.slice(0,i)]||null}}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
 if(!c){st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
 var R=u==='mi'?3958.8:6371,rad=Math.PI/180,fmt=new Intl.NumberFormat(d.documentElement.lang,{style:'unit',unit:u==='mi'?'mile':'kilometer',maximumFractionDigits:1});
 [].slice.call(list.querySelectorAll('[data-clinic]')).map(function(li){var la=parseFloat(li.getAttribute('data-lat')),lo=parseFloat(li.getAttribute('data-lng'));if(isNaN(la)||isNaN(lo))return[Infinity,li];var x=Math.sin((la-c[0])*rad/2),y=Math.sin((lo-c[1])*rad/2),h=x*x+Math.cos(la*rad)*Math.cos(c[0]*rad)*y*y;return[2*R*Math.asin(Math.sqrt(h)),li]}).sort(function(p,q){return p[0]-q[0]}).forEach(function(p){list.appendChild(p[1]);var o=p[1].querySelector('[data-dist]');if(o)o.textContent=isFinite(p[0])?n.getAttribute('data-away').replace('{d}',fmt.format(p[0])):''});
@@ -965,7 +1001,7 @@ function render(spec, ctx) {
     const ogImg = hero.image || brand.ogImage || spec.pages[0].sections[0].image;
     const ogSrc = ogImg && images.get(typeof ogImg === 'string' ? ogImg : ogImg.src);
     const ogAlt = ogImg ? t(ogImg.alt, lang) : '';
-    const alternates = spec.locales.map(l => ({ lang: l.code, href: abs(pagePath(p, l.code)) }));
+    const alternates = spec.locales.map(l => ({ lang: l.tag || l.code, href: abs(pagePath(p, l.code)) }));
     const navPages = spec.pages.filter(x => x.nav !== false);
     const contact = spec.contact || {};
     const sameAs = (spec.social || []).map(s => s.url);
@@ -1059,7 +1095,7 @@ function render(spec, ctx) {
     // ---- header
     const navItems = navPages.map(x => `<li><a href="${esc(rel(pagePath(x, lang)))}"${x === p ? ' aria-current="page"' : ''}>${esc(t(x.navLabel || x.title, lang))}</a></li>`).join('');
     // compact language switcher: the visible code starts the accessible name (2.5.3 label in name), the full name follows
-    const langItems = spec.locales.length > 1 ? `<nav class="langs" aria-label="${esc(ui.langNav)}"><ul>${spec.locales.map(l => `<li><a href="${esc(rel(pagePath(p, l.code)))}" hreflang="${l.code}" lang="${l.code}"${l.code === lang ? ' aria-current="true"' : ''}>${esc(langCode(l))}<span class="sr"> ${esc(l.name)}</span></a></li>`).join('')}</ul></nav>` : '';
+    const langItems = spec.locales.length > 1 ? `<nav class="langs" aria-label="${esc(ui.langNav)}"><ul>${spec.locales.map(l => `<li><a href="${esc(rel(pagePath(p, l.code)))}" hreflang="${l.tag || l.code}" lang="${l.tag || l.code}"${l.code === lang ? ' aria-current="true"' : ''}>${esc(langCode(l))}<span class="sr"> ${esc(l.name)}</span></a></li>`).join('')}</ul></nav>` : '';
     const bookHref = bookingPage ? rel(pagePath(bookingPage, lang)) + '#' + bookingSec.id : null;
     const header = `<a class="skip" href="#main">${esc(ui.skip)}</a>
 <header class="site-header" data-collapse-at="${ctx.collapseAt || 0}"><div class="wrap bar"><a class="brand" href="${esc(rel(pagePath(spec.pages[0], lang)))}"><b>${esc(brandName)}</b>${brand.subline ? `<span>${esc(t(brand.subline, lang))}</span>` : ''}</a>
@@ -1182,7 +1218,7 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           const tbl = s.nearby ? pickZipTable(s.nearby, s.items.map(c => c.address?.postalCode), { countries: s.items.map(c => c.address?.country) }) : null;
           const unit = (isObj(s.nearby) && s.nearby.unit) || tbl?.unit || 'km';
           const pos = c => c.geo ? [Number(c.geo.lat), Number(c.geo.lng)] : zipLookup(tbl, c.address?.postalCode);
-          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(tbl.pattern)}"` : ''} data-sorted="${esc(ui.zipSorted)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="numeric" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
+          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(tbl.pattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}` : ''} data-sorted="${esc(ui.zipSorted)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
           const controls = filters || near ? `${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
           const items = s.items.map(c => {
             const a = c.address, name = t(c.name, lang);
@@ -1307,7 +1343,7 @@ ${(spec.social || []).length ? `<div><h2>${esc(ui.follow)}</h2><ul>${spec.social
 </div><div class="fine"><p>© ${new Date().getFullYear()} ${esc(t(spec.footer?.legalName || brand.name, lang))}. ${esc(ui.rights)}</p>${spec.footer?.note ? `<p>${esc(t(spec.footer.note, lang))}</p>` : ''}</div></div></footer>`;
 
     return langParts(`<!doctype html>
-<html lang="${lang}" dir="${loc.dir}">
+<html lang="${loc.tag || lang}" dir="${loc.dir}">
 <head>
 ${head.join('\n')}
 </head>
@@ -1328,15 +1364,15 @@ ${footer}
   const base = (spec.basePath || '/').replace(/\/?$/, '/');
   const nf = spec.locales.map(l => ({ l, ui: L(l.code) }));
   const notFound = `<!doctype html>
-<html lang="${spec.defaultLocale}" dir="${spec.locales.find(l => l.code === spec.defaultLocale)?.dir || 'ltr'}">
+<html lang="${langTag(spec.defaultLocale)}" dir="${spec.locales.find(l => l.code === spec.defaultLocale)?.dir || 'ltr'}">
 <head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${esc(ctx.csp)}"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(nf[0].ui.notFound)} — ${esc(t(brand.name, spec.defaultLocale))}</title><meta name="robots" content="noindex"><meta name="description" content="${esc(nf[0].ui.notFoundText)}"><style>${ctx.css}</style></head>
-<body><main id="main" class="sec"><div class="wrap"><p class="eyebrow">404</p><h1 style="margin-bottom:2rem">${esc(nf[0].ui.notFound)}</h1>${nf.map(({ l, ui }) => `<div lang="${l.code}" dir="${l.dir}" style="margin-bottom:2rem"><p class="lede">${esc(ui.notFoundText)}</p><a class="link" href="${esc(base)}${l.code}/">${esc(ui.backHome)}</a></div>`).join('')}</div></main></body></html>
+<body><main id="main" class="sec"><div class="wrap"><p class="eyebrow">404</p><h1 style="margin-bottom:2rem">${esc(nf[0].ui.notFound)}</h1>${nf.map(({ l, ui }) => `<div lang="${l.tag || l.code}" dir="${l.dir}" style="margin-bottom:2rem"><p class="lede">${esc(ui.notFoundText)}</p><a class="link" href="${esc(base)}${l.code}/">${esc(ui.backHome)}</a></div>`).join('')}</div></main></body></html>
 `;
 
   // ---- sitemap with hreflang alternates
   const today = new Date().toISOString().slice(0, 10);
   const urls = [];
-  for (const p of spec.pages) for (const l of spec.locales) urls.push(`<url><loc>${esc(abs(pagePath(p, l.code)))}</loc><lastmod>${today}</lastmod>${spec.locales.map(o => `<xhtml:link rel="alternate" hreflang="${o.code}" href="${esc(abs(pagePath(p, o.code)))}"/>`).join('')}<xhtml:link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, spec.defaultLocale)))}"/></url>`);
+  for (const p of spec.pages) for (const l of spec.locales) urls.push(`<url><loc>${esc(abs(pagePath(p, l.code)))}</loc><lastmod>${today}</lastmod>${spec.locales.map(o => `<xhtml:link rel="alternate" hreflang="${o.tag || o.code}" href="${esc(abs(pagePath(p, o.code)))}"/>`).join('')}<xhtml:link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, spec.defaultLocale)))}"/></url>`);
   const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${urls.join('\n')}\n</urlset>\n`;
   const robots = spec.noindex ? `User-agent: *\nDisallow: /\n` : `User-agent: *\nAllow: /\n\nSitemap: ${spec.baseUrl}/sitemap.xml\n`;
 
@@ -1394,6 +1430,58 @@ export function checkLinks(outDir, { baseUrl } = {}) {
  * What stops a site from being published (as opposed to previewed): placeholder facts nobody has edited or confirmed,
  * strings still shown in another language, and interface text copied from English. Each problem names its fix.
  */
+// ── claims only from the brief (round 8) ─────────────────────────────────────────────────────────────────────────
+// The R8 audit found "Restaurante, spa y…" on a hotel whose brief had neither, and "Family medicine, pediatrics and more"
+// on a dermatology group. A spec made by briefToSpec carries claims.allowed: the claim keys its brief's own text makes
+// (spa, restaurant, pool, gym, wifi, safari, svc:<clinic service>) plus those the kind of business implies (a
+// restaurant serves meals, a spa has baths). Every other string in the spec that makes a claim must sit in a field
+// marked placeholder (a sample that blocks publishing until a person confirms it), else claimProblems names it: the
+// quality gate fails and publishing is refused. Image alt text describes the placeholder picture, not the business,
+// and is not read. A hand-written spec (no claims block) is its own source and is not checked.
+export const CLAIMS = {
+  spa: /\b(spa|spas|sauna|saunas|hammam|wellness|thermal|thermes?|termas?|terme|onsen|hot[- ]springs?|massages?|bains|banos|baths)\b|温泉/u,
+  restaurant: /\b(restaurants?|restaurante|ristorante|dining|dinners?|lunch|kaiseki|diner|dejeuner|cena|comidas?|abendessen|bistro|brasserie|room service)\b/u,
+  pool: /\b(pools?|swimming|piscines?|piscinas?|schwimmbad|zwembad|swembad|basseng)\b/u,
+  gym: /\b(gym|gyms|fitness|gimnasio|salle de sport|palestra)\b/u,
+  wifi: /\b(wi-?fi|internet)\b/u,
+  safari: /\b(safaris?|game drives?|wildlife|animals?|animaux|animales|bush|brousse|ranger)\b/u,
+  'svc:family': /\b(family medicine|family doctors?|general practice|medecine generale|medicina familiar|medicina de familia|primary care|hausarzt\w*|allgemeinmedizin)\b/u,
+  'svc:pediatrics': /\b(pa?ediatrics?|pa?ediatricians?|pediatrie|pediatres?|pediatria|kinderarzt\w*|kinderheilkunde)\b/u,
+  'svc:dental': /\b(dental|dentistry|dentists?|dentaire|odontologia|zahnarzt\w*|zahnmedizin)\b/u,
+  'svc:dermatology': /\b(dermatolog\w*)\b/u,
+  'svc:womens': /\b(women'?s health|sante des femmes|salud de la mujer|gyn(a)?ecolog\w*)\b/u,
+  'svc:behavioral': /\b(behavioral health|mental health|sante mentale|salud mental|psychiatr\w*|therapy)\b/u,
+  'svc:lab': /\b(lab tests?|laboratory|analyses|analisis clinicos)\b/u,
+  'svc:vaccines': /\b(vaccinations?|vaccines?|vacunas?)\b/u,
+};
+const CLAIM_SKIP = new Set(['icon', 'confirmed', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social']);
+const foldClaim = t => String(t).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[’]/g, "'");
+/** The claim keys a piece of text makes. */
+export function claimsIn(text) {
+  const n = foldClaim(text), out = [];
+  for (const [k, re] of Object.entries(CLAIMS)) { const m = n.match(re); if (m) out.push({ key: k, word: m[0] }); }
+  return out;
+}
+/** Claims in the spec that neither its brief made nor a placeholder flag covers: ["path: …"]. [] without spec.claims. */
+export function claimProblems(spec) {
+  if (!isObj(spec?.claims) || !Array.isArray(spec.claims.allowed)) return [];
+  const allowed = new Set(spec.claims.allowed), out = [], seen = new Set();
+  const walk = (node, path) => {
+    if (typeof node === 'string') {
+      for (const { key, word } of claimsIn(node)) if (!allowed.has(key) && !seen.has(`${path}|${key}`)) { seen.add(`${path}|${key}`); out.push(`${path}: says "${word}" (${key.replace('svc:', 'service: ')}), which the brief does not. Fix: remove it, mark the field placeholder (a sample a person must confirm), or add it to the brief`); }
+      return;
+    }
+    if (Array.isArray(node)) return node.forEach((v, i) => walk(v, `${path}[${i}]`));
+    if (!isObj(node)) return;
+    // a marked sample (placeholder) or a sample a person confirmed in the CMS (confirmed) is not refused here
+    if (node.placeholder === true || node.confirmed === true) return;
+    const ph = new Set([...(Array.isArray(node.placeholder) ? node.placeholder : []), ...(Array.isArray(node.confirmed) ? node.confirmed : [])]);
+    for (const [k, v] of Object.entries(node)) if (k !== 'placeholder' && !CLAIM_SKIP.has(k) && !ph.has(k)) walk(v, path ? `${path}.${k}` : k);
+  };
+  walk(spec, '');
+  return out;
+}
+
 export function publishProblems(spec, loc = localeProblems({ ...spec, locales: (spec.locales?.length ? spec.locales : ['en']).map(l => (typeof l === 'string' ? { code: l.toLowerCase() } : { ...l, code: String(l.code).toLowerCase() })) })) {
   const out = [];
   for (const x of placeholderList(spec)) out.push(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`);
@@ -1403,6 +1491,7 @@ export function publishProblems(spec, loc = localeProblems({ ...spec, locales: (
     const [l, from] = k.split('|');
     out.push(`${paths.length} string(s) have no "${l}" text yet and are shown in "${from}" (no model was available to translate them): ${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ', …' : ''}. Fix: type the ${l} text for each in the Site CMS (Review list → edit), or start the model pool (Ollama on 127.0.0.1:11434) and rebuild the site from its brief so translateSpec fills them (marked needsReview).`);
   }
+  for (const c of claimProblems(spec)) out.push(`claim not in the brief: ${c}`);
   for (const l of Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []) out.push(`locale "${l}": the menu, buttons and form labels are English copies. Fix: add spec.ui.${l} with every key translated (UI_STRINGS.en lists them) and remove "${l}" from uiNeedsTranslation.`);
   return out;
 }
@@ -1464,6 +1553,8 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   const placeholders = placeholderList(spec), repeats = repeatedImages(spec);
   if (placeholders.length) warnings.push(`${placeholders.length} item(s) hold sample facts the brief did not give (${placeholders.slice(0, 4).map(x => `${x.label || x.path}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')}`).join('; ')}${placeholders.length > 4 ? '; …' : ''}); the preview marks them and publishing refuses them until a person edits or confirms each`);
   if (loc.untranslated.length) warnings.push(`${loc.untranslated.length} string(s) are shown in another language until translated (needsTranslation); the preview marks them and publishing refuses them`);
+  const claimP = claimProblems(spec);
+  for (const c of claimP) warnings.push(`claim not in the brief: ${c}`);
   for (const r of repeats) warnings.push(`page ${r.page} section ${r.section}: ${r.items.length} items share ${r.sameArt ? 'the same placeholder art' : 'the same image'} (${r.image}): ${r.items.join(', ')}. Give each its own photo`);
   for (const p of spec.pages) for (const s of p.sections) if (s.type === 'requestForm' && fieldList(s).some(f => REQUEST_FIELDS[f.name]?.medical)) {
     warnings.push(`page ${p.id} section ${s.id}: collects free-text health information (allowMedicalText: true). The form target must be covered by a BAA/DPA and must not log request bodies.`);
@@ -1483,8 +1574,11 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
 
   const written = [];
   const put = (rel, content) => { const f = join(outDir, rel); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, content); written.push(rel.split(sep).join('/')); };
-  for (const e of r.pages) put(join(e.path, 'index.html'), e.html);
-  put('index.html', r.root.html);
+  // round 8: on right-to-left pages, phone numbers, emails, URLs and numerals are isolated left-to-right (R8: the Dubai
+  // footer read "0000 000 4 971+")
+  const rtlPage = code => RTL.has(String(code || '').split('-')[0]);
+  for (const e of r.pages) put(join(e.path, 'index.html'), rtlPage(e.lang) ? bidiIsolate(e.html) : e.html);
+  put('index.html', rtlPage(spec.defaultLocale) ? bidiIsolate(r.root.html) : r.root.html);
   put('404.html', r.notFound);
   put('sitemap.xml', r.sitemap);
   put('robots.txt', r.robots);
@@ -1504,7 +1598,7 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
     contrast: { adjustments, report: contrastReport, heroScrim: scrim }, notes, warnings, sharp: !!sharp,
     translations: { needsReview: loc.needsReview.length, paths: loc.needsReview.slice(0, 500), needsTranslation: loc.untranslated.length, untranslated: loc.untranslated.slice(0, 500), uiNeedsTranslation: spec.uiNeedsTranslation || [] },
     placeholders: { count: placeholders.length, fields: placeholders.reduce((n, x) => n + x.fields.length, 0), list: placeholders.slice(0, 500) },
-    repeatedImages: repeats, publishable: publishProblems(spec, loc).length === 0,
+    repeatedImages: repeats, publishable: publishProblems(spec, loc).length === 0, claims: { checked: !!spec.claims, problems: claimP },
     header: { rowPx: hdr.rowPx, navRowPx: hdr.navRowPx, collapseBelowPx: hdr.collapseAt, stackBelowPx: hdr.stackBelowPx, stacksOnDesktop: hdr.collapseAt != null && hdr.stackBelowPx !== hdr.collapseAt, alwaysMenu: hdr.collapseAt == null },
     security: { csp: security.meta, headersFile: '_headers', headers: Object.keys(security.headers) },
     // the page only adds friction; the receiver behind each action must enforce (FORM_RECEIVER_DUTIES)
@@ -1750,6 +1844,14 @@ export function serveStatic(dir, { rewriteFrom } = {}) {
 
 export const GATE_THRESHOLDS = { performance: 95, accessibility: 95, 'best-practices': 95, seo: 95 };
 
+/** Only performance depends on machine load; a performance score under its threshold earns two more runs. */
+export const needsLighthouseRetry = (scores, thresholds = GATE_THRESHOLDS) => thresholds.performance != null && scores.performance < thresholds.performance;
+/** Per-category median of several Lighthouse runs (the lower middle value for an even count). */
+export function medianScores(runs) {
+  const keys = [...new Set(runs.flatMap(r => Object.keys(r)))];
+  return Object.fromEntries(keys.map(k => { const v = runs.map(r => r[k]).filter(x => typeof x === 'number').sort((a, b) => a - b); return [k, v[Math.floor((v.length - 1) / 2)]]; }));
+}
+
 function sitePages(dir) {
   return listHtml(dir).filter(f => basename(f) !== '404.html').map(f => '/' + relative(dir, f).split(sep).join('/').replace(/index\.html$/, ''));
 }
@@ -1831,12 +1933,14 @@ export async function checkLayout(outDir, { pages, widths = LAYOUT_WIDTHS, baseU
 
 // options: lighthouse (true), axe (true), layout (true: header/footer overlap at LAYOUT_WIDTHS), pages (all),
 // lighthousePages (all), thresholds, baseUrl (from site.json)
-export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {} } = {}) {
+export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {}, retryPauseMs = 15_000 } = {}) {
   outDir = resolve(outDir);
   if (!baseUrl) { try { baseUrl = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec?.baseUrl?.replace(/\/+$/, ''); } catch { /* no site.json */ } }
   const all = pages || sitePages(outDir);
   const srv = await serveStatic(outDir, { rewriteFrom: baseUrl });
   const result = { ok: false, origin: srv.origin, rewrittenFrom: baseUrl || null, thresholds, pages: all, axe: null, noJs: null, lighthouse: null, failures: [], at: new Date().toISOString() };
+  // round 8: every claim on the site comes from the brief or is a marked sample (claimProblems; site.json holds the spec)
+  try { const built = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec; result.claims = claimProblems(built); for (const c of result.claims) result.failures.push(`claim not in the brief: ${c}`); } catch { result.claims = null; }
   let browser;
   try {
     browser = await launchBrowser();
@@ -1891,12 +1995,25 @@ export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: ru
       const port = Number(new URL(browser.wsEndpoint()).port);
       const lhPages = lighthousePages || all;
       const runs = [];
-      for (const p of lhPages) {
+      const runOnce = async p => {
         const r = await lighthouse(srv.origin + p, { port, output: 'json', logLevel: 'error', onlyCategories: Object.keys(thresholds), formFactor: 'mobile' });
-        const lhr = r.lhr;
-        const scores = Object.fromEntries(Object.keys(thresholds).map(k => [k, Math.round((lhr.categories[k]?.score ?? 0) * 100)]));
+        return { lhr: r.lhr, scores: Object.fromEntries(Object.keys(thresholds).map(k => [k, Math.round((r.lhr.categories[k]?.score ?? 0) * 100)])) };
+      };
+      for (const p of lhPages) {
+        let { lhr, scores } = await runOnce(p);
+        // performance depends on machine load: a failing score is re-run twice and judged on the median (2026-12-08)
+        let perfRuns = null;
+        if (needsLighthouseRetry(scores, thresholds)) {
+          // spaced out: a load burst (a server restart beside the build, 2026-12-08) lasts longer than three back-to-back runs
+          const pause = () => new Promise(r => setTimeout(r, Math.max(0, Number(retryPauseMs) || 0)));
+          const more = [];
+          for (let k = 0; k < 2; k++) { await pause(); more.push(await runOnce(p)); }
+          perfRuns = [scores.performance, ...more.map(m => m.scores.performance)];
+          scores = medianScores([scores, ...more.map(m => m.scores)]);
+          log(`lighthouse ${p}: performance re-run (${perfRuns.join(', ')}) → median ${scores.performance}`);
+        }
         const failing = Object.values(lhr.audits).filter(a => a.score !== null && a.score < 0.9 && a.scoreDisplayMode === 'binary').map(a => a.id);
-        runs.push({ page: p, scores, lcpMs: Math.round(lhr.audits['largest-contentful-paint']?.numericValue || 0), cls: lhr.audits['cumulative-layout-shift']?.numericValue ?? null, tbtMs: Math.round(lhr.audits['total-blocking-time']?.numericValue || 0), failingAudits: failing, runWarnings: lhr.runWarnings });
+        runs.push({ page: p, scores, lcpMs: Math.round(lhr.audits['largest-contentful-paint']?.numericValue || 0), cls: lhr.audits['cumulative-layout-shift']?.numericValue ?? null, tbtMs: Math.round(lhr.audits['total-blocking-time']?.numericValue || 0), failingAudits: failing, runWarnings: lhr.runWarnings, ...(perfRuns ? { performanceRuns: perfRuns } : {}) });
         for (const [k, min] of Object.entries(thresholds)) if (scores[k] < min) result.failures.push(`lighthouse ${k} ${scores[k]} < ${min} on ${p}${failing.length ? ` (failing: ${failing.join(', ')})` : ''}`);
         log(`lighthouse ${p}: ${JSON.stringify(scores)}`);
       }

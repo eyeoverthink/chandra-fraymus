@@ -103,12 +103,17 @@ function findRuns(s) {
       toks.push(tk[0]); seps.push(sep[0]); end = tk.index + tk[0].length; ends.push(end); pos = end;
       if (toks.length > 40) break;
     }
+    const fullEnd = end;
     // a run does not end on a lone letter after a full stop or comma ("… six six oh one. I will"), nor on "y"/"and"
     while (toks.length > 1 && ((/^[A-Za-z]$/.test(toks.at(-1)) && /[.,;]/.test(seps.at(-1))) || /^(?:y|and|et|o|oh)$/i.test(toks.at(-1)) && /[.,;]/.test(seps.at(-1)))) { toks.pop(); seps.pop(); ends.pop(); end = ends.at(-1); }
     re.lastIndex = end;
     // trim weak tokens (lone letters, "oh"/"o", "un"/"una", "y") at either end
     const weak = t => /^[A-Za-z]$/.test(t) && !/^o$/i.test(t) ? 'letter' : /^(?:oh|o|un|una|uno|y)$/i.test(t) ? 'weak' : null;
     const strong = toks.filter(t => !weak(t) && !/^[A-Za-z]$/.test(t));
+    // round-8 security audit: a run of lone letters ("a. a. a. …") was trimmed back to its first token and re-read from
+    // the next one, 40 tokens at a time (100 KB took ~0.8 s). A run with no number token at all cannot hold a shorter
+    // run that has one, so reading resumes after it.
+    if (!strong.length) re.lastIndex = fullEnd;
     if (strong.length < 2 && !(strong.length === 1 && /^\d{3,}$/.test(strong[0]))) continue;
     runs.push({ start, end, toks, text: s.slice(start, end) });
   }

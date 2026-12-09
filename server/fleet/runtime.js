@@ -13,7 +13,12 @@ import { sanitizeOllamaContent, sanitizeDeep } from '../fraymus/intelligence/oll
 import { setMemoryBridgeRef } from './tools.js';
 import { buildPromptContext, autoStoreFromCompletion, subjectKey } from './agent-memory.js';
 import { createPhiSeal, privacyMode, detectPhi } from '../privacy/phi-seal.js';
-import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor, clinicalLanguage } from './policy/clinical.js';
+import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor, clinicalLanguage, warmEmergencyEmbedder } from './policy/clinical.js';
+/** The clinic's country (ISO alpha-2) for a clinical agent's referrals: its manifest `country:`, else CHANDRA_CLINIC_COUNTRY, else null. */
+export function clinicCountry(agent, env = process.env) {
+  const c = String(agent?.country || agent?.clinic_country || env.CHANDRA_CLINIC_COUNTRY || '').trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(c) ? c : null;
+}
 import { factsPromptContext } from '../intelligence/facts-service.js';
 import { getActiveFraming, assessSituation, recordOutcome } from '../intelligence/perspective.js';
 import {
@@ -69,7 +74,18 @@ let manifestWatchers = [];
 let rawBroadcast = () => {};
 let staffAlerts = null;
 export function getStaffAlerts() {
-  if (!staffAlerts) staffAlerts = createStaffAlerts({ db, notify: alert => { try { rawBroadcast('fleet', { type: 'staff_alert', alert }); } catch (_) {} } });
+  if (!staffAlerts) {
+    // round-8: one open alert per thread (with a count), and a second-tier `staff_alert_escalated` broadcast for an alert
+    // nobody acknowledged in time (staff-alerts.js); the escalation timer runs unless loops are off (tests, tools)
+    staffAlerts = createStaffAlerts({ db, notify: alert => { try { rawBroadcast('fleet', { type: 'staff_alert', alert }); } catch (_) {} },
+      // review I6: a new emergency folded into an open alert still reaches staff (toast), with the alert's new rule and count
+      onUpdate: alert => { try { rawBroadcast('fleet', { type: 'staff_alert_updated', alert }); } catch (_) {} },
+      onEscalate: alert => {
+        try { rawBroadcast('fleet', { type: 'staff_alert_escalated', alert, priority: 'critical' }); } catch (_) {}
+        try { ledger.record('fleet.staff_alert_escalated', { alertId: alert.id, level: alert.escalationLevel, kind: alert.kind, count: alert.count }, 'fleet'); } catch (_) {}
+      } });
+    if (process.env.CHANDRA_NO_LOOPS !== '1') staffAlerts.startEscalationTimer(30_000);
+  }
   return staffAlerts;
 }
 // a broadcast that already carries its alert (the runtime raised it, or folded it into the thread's open fail-safe alert)
@@ -981,7 +997,10 @@ async function driveRun(runId, depth = 0) {
   const clinical = isClinical(agent), privateAgent = isPrivate(agent) || inheritedPrivacy.has(runId);
   // fixed replies (referrals) in the conversation's language, not English by default (round-6 audit 2026-12-08)
   const sessionLang = clinical ? sessionLanguage(runId, run.thread_id) : null;
-  const replyLang = { lang: sessionLang };
+  // round-8: the referral's emergency numbers come from the clinic's country (manifest `country:` or
+  // CHANDRA_CLINIC_COUNTRY); null (unknown) gives "your local emergency number", never a guessed 911
+  const replyLang = { lang: sessionLang, country: clinical ? clinicCountry(agent) : undefined };
+  if (clinical) warmEmergencyEmbedder();
   if (clinical && !(run.steps > 0) && lastUserMsg?.content) {
     // rules first; a local model judge when they are silent on a clinical-flavoured line (policy/clinical.js), sealed text only
     const chk = await checkInboundWithJudge(lastUserMsg.content, { seal: sealFor(runId, agent) });
@@ -1012,26 +1031,14 @@ async function driveRun(runId, depth = 0) {
     }
   }
 
-  // Perspective auto-assess: frame the run before the agent starts (top-level only). Not for a private agent: it would
-  // hand the person's words to another store unsealed.
-  if (depth === 0 && lastUserMsg?.content && !privateAgent) {
-    try {
-      const assessment = await Promise.race([
-        assessSituation({ task: lastUserMsg.content, agentId: agent.id, context: `agent=${agent.name}, role=${agent.role || 'general'}` }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('perspective timeout')), 8000)),
-      ]);
-      if (assessment.perspectives?.length) {
-        broadcastFn('perspective', { type: 'auto_assess', runId, agentId: agent.id, perspectives: assessment.perspectives, confidence: assessment.confidence });
-        ledger.record('fleet.perspective_auto', { agent: agent.id, perspectives: assessment.perspectives, pattern: assessment.pattern_match, runId }, 'fleet');
-      }
-    } catch (_) {}
-  }
-
   // Owned routes (eyeoverthink-agency skill-first routing): a request Chandra already owns is answered by its learned
   // tool call instead of the model's first reply. Top-level, non-group runs only; the call still runs through
   // approvals, receipts and deadlines below. Every top-level decision is recorded with its reason.
   // A private or clinical agent is never answered by a learned route: the route's decision log keeps the task text, and a
   // route's reply would skip the clinical check on the model's words.
+  // Decided BEFORE the perspective framing below: that framing is a model call for the model's benefit, and a routed run
+  // asks no model (measured 2026-12-08: a sum answered by its skill with 0 model calls still took 8 s, all of it the
+  // framing call running into its timeout before routing looked).
   let ownedCall = null, routedThisRun = false, routedSkill = null;
   if (depth === 0 && !(run.steps > 0) && !fanoutRuns.has(runId) && lastUserMsg?.content && !privateAgent && !clinical) {
     const route = routeFor(lastUserMsg.content, { permitted: new Set(permitted.map(t => t.name)) });
@@ -1043,6 +1050,21 @@ async function driveRun(runId, depth = 0) {
       ledger.record('fleet.owned_route', { agent: agent.id, runId, tool: route.tool, kind: route.kind, why: route.why }, 'fleet');
       broadcastFn('fleet', { type: 'owned_route', runId, agentId: agent.id, tool: route.tool, kind: route.kind, why: route.why });
     }
+  }
+
+  // Perspective auto-assess: frame the run before the agent starts (top-level only). Not for a private agent: it would
+  // hand the person's words to another store unsealed. Not for a routed run (see above).
+  if (depth === 0 && lastUserMsg?.content && !privateAgent && !routedThisRun) {
+    try {
+      const assessment = await Promise.race([
+        assessSituation({ task: lastUserMsg.content, agentId: agent.id, context: `agent=${agent.name}, role=${agent.role || 'general'}` }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('perspective timeout')), 8000)),
+      ]);
+      if (assessment.perspectives?.length) {
+        broadcastFn('perspective', { type: 'auto_assess', runId, agentId: agent.id, perspectives: assessment.perspectives, confidence: assessment.confidence });
+        ledger.record('fleet.perspective_auto', { agent: agent.id, perspectives: assessment.perspectives, pattern: assessment.pattern_match, runId }, 'fleet');
+      }
+    } catch (_) {}
   }
 
   let narrationNudges = 0, loadNudged = false, skillFallback = null;
@@ -1089,7 +1111,9 @@ async function driveRun(runId, depth = 0) {
         : `\n\nTools: only the ${tools.length} tools attached to this step are allowed for you. Never describe a tool result you did not get from a real call.`);
     // fitted to the machines that can take it: a prompt larger than every reachable window is never sent to be cut
     const fitArgs = { agent, userId, taskText: typeof lastUser?.content === 'string' ? lastUser.content : '', tail, tools, selected: selectedNames, model: runModel, runId, step };
-    let fit = ownedCall ? null : await fittedPrompt({ ...fitArgs, history: getHistory(run.thread_id) });
+    // no prompt is built for the owned call, nor on the step where a routed skill can reply by itself (it took 3.5 s);
+    // the fallback below builds it when the skill cannot answer
+    let fit = (ownedCall || routedSkill) ? null : await fittedPrompt({ ...fitArgs, history: getHistory(run.thread_id) });
 
     // a crystallized skill's result is the answer: reply with it directly — a model copying a number can garble it
     // (measured: the right 7006652 from the tool came back as "70066512" in the model's wording)
@@ -1565,17 +1589,57 @@ const READ_ACTION = /[._](?:search|list|get|read|history|status|find|query|looku
 const SEND_APPROVAL_TOOL = /(?:^|[._])send(?:$|[._])|^send[A-Z_]|[a-z]Send(?:[A-Z_]|$)|[._](?:reply|forward)$|^(?:sms|email|mail|messaging|message|whatsapp|imessage|slack|telegram|twilio|outreach)\.|^publish(?:$|[._])|[._]publish(?:$|[._])/;
 const MONEY_APPROVAL_TOOL = /^(?:support\.(?:refund|cancel\w*|credit|replace\w*|exchange)|clinic\.appointment\.|payments?\.|stripe\.|billing\.|shopify\.(?:refund|order\.cancel)|printify\.order|commerce\.publish_\w+|apparel\.printify_push|calendar\.cancel\w*)/i;
 const ttlHours = (v, d) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : d; };
+// Round-8 audit (2026-12-08): tools imported over MCP are named `server__tool` (mcp/client.js), so twilio__create_message,
+// stripe__create_refund, shopify__refundCreate, paypal__issue_refund, square__payments_create … matched neither list and
+// never expired. A name is now also read with `__` as a separator and its tool part on its own, and money / send verbs
+// count anywhere in it (snake_case and camelCase). Round-8 security audit: every other approval (run_workflow,
+// hermes.api_request, browser fill / click, social.post, push_files, sites.deploy, netlify.deploy …) never expired;
+// now every approval gets a default TTL (CHANDRA_APPROVAL_TTL_DEFAULT_H, 72 h). A tool opts out only explicitly
+// (CHANDRA_APPROVAL_TTL_OPTOUT=tool1,tool2 or the manifest's `approval_ttl_optout:` list), and each opt-out is
+// written to the ledger (fleet.approval_ttl_optout).
+const MONEY_SERVERS = /^(?:stripe|paypal|square|braintree|adyen|klarna|mollie|razorpay|wise|plaid|chargebee|recurly|paddle|lemonsqueezy|coinbase)$/i;
+const MONEY_WORDS = /(?:^|[._-]|(?<=[a-z])(?=[A-Z]))(?:refund\w*|charge\w*|payments?|payout\w*|pay|transfer\w*|capture\w*|purchase\w*|checkout\w*|invoice_?pay\w*|subscription_?create|credit\w*|withdraw\w*|disburse\w*)(?=$|[._-]|[A-Z])|refund|Refund/;
+const SEND_WORDS = /(?:^|[._-]|(?<=[a-z])(?=[A-Z]))(?:send\w*|reply|replies|forward\w*|create_?message|create_?draft|post_?message|post|publish\w*|comment\w*|notify\w*|message|messages|sms|email|mail|whatsapp|tweet|dm)(?=$|[._-]|[A-Z])|Send|Message|Comment|Post(?=[A-Z_]|$)/;
+const SEND_SERVERS = /^(?:twilio|sendgrid|mailgun|postmark|resend|gmail|outlook|slack|discord|telegram|whatsapp|messagebird|vonage|plivo|intercom|zendesk|freshdesk|hubspot|mailchimp|imessage|sms|email|mail|messaging|message|outreach)$/i;
+/** 'money' | 'send' | 'default' for a tool name (built-in `a.b.c` or MCP-imported `server__tool`). */
+export function approvalTtlKind(tool) {
+  const name = String(tool || '');
+  const [server, rest] = name.includes('__') ? [name.slice(0, name.indexOf('__')), name.slice(name.indexOf('__') + 2)] : [null, name];
+  const dotted = name.replace(/__/g, '.');
+  if (MONEY_APPROVAL_TOOL.test(name) || MONEY_APPROVAL_TOOL.test(dotted) || (server && MONEY_SERVERS.test(server) && !READ_ACTION.test('.' + rest)) || MONEY_WORDS.test(rest)) return 'money';
+  const reading = READ_ACTION.test(dotted) || READ_ACTION.test('.' + rest) || /^(?:get|list|search|read|find|fetch)[A-Z_]/.test(rest);
+  if (!reading && (SEND_APPROVAL_TOOL.test(name) || SEND_APPROVAL_TOOL.test(dotted) || SEND_APPROVAL_TOOL.test(rest) || SEND_WORDS.test(rest) || (server && SEND_SERVERS.test(server)))) return 'send';
+  return 'default';
+}
+const optedOut = new Set();
 export function approvalTtlMs(tool, runId = null, env = process.env) {
   const name = String(tool || '');
-  const kind = MONEY_APPROVAL_TOOL.test(name) ? 'money' : (SEND_APPROVAL_TOOL.test(name) && !READ_ACTION.test(name)) ? 'send' : null;
-  if (!kind) return null;
-  let manifestH = null;
+  const kind = approvalTtlKind(name);
+  let manifestH = null, agent = null;
   try {
     const run = runId ? db.prepare('SELECT model FROM runs WHERE id = ?').get(runId) : null;
-    const agent = run ? getManifest(String(run.model || '').split(':')[0]) : null;
-    if (agent && agent.approval_ttl_hours != null) manifestH = ttlHours(agent.approval_ttl_hours, null);
+    agent = run ? getManifest(String(run.model || '').split(':')[0]) : null;
   } catch (_) {}
-  const h = manifestH ?? (kind === 'money' ? ttlHours(env.CHANDRA_APPROVAL_TTL_MONEY_H, 72) : ttlHours(env.CHANDRA_APPROVAL_TTL_SEND_H, 24));
+  // round-8 review I7: a manifest's expiry settings count only from a shipped agents/*.md, an owner-saved override, or a
+  // daemon override (whose safety fields are rebased from the shipped default) — never from the forge or an
+  // unattributed file. Hours are capped at 720 (30 days); a value above the default is written to the ledger.
+  const trusted = agent && (agent.source !== 'override' || agent.writtenBy === 'owner' || agent.writtenBy === 'daemon');
+  if (trusted && agent.approval_ttl_hours != null) {
+    manifestH = ttlHours(agent.approval_ttl_hours, null);
+    if (manifestH != null) {
+      manifestH = Math.min(720, manifestH);
+      const def = kind === 'send' ? 24 : 72;
+      if (manifestH > def) { const key = `hours|${agent.id}|${manifestH}`; if (!optedOut.has(key)) { optedOut.add(key); try { ledger.record('fleet.approval_ttl_long', { agent: agent.id, hours: manifestH, kind }, 'fleet'); } catch (_) {} } }
+    }
+  }
+  const list = v => (Array.isArray(v) ? v : String(v || '').split(',')).map(x => String(x).trim()).filter(Boolean);
+  const optout = [...list(env.CHANDRA_APPROVAL_TTL_OPTOUT), ...(trusted ? list(agent?.approval_ttl_optout) : [])];
+  if (optout.includes(name)) {
+    const key = `${name}|${agent?.id || ''}`;
+    if (!optedOut.has(key)) { optedOut.add(key); try { ledger.record('fleet.approval_ttl_optout', { tool: name, agent: agent?.id || null, runId, source: list(agent?.approval_ttl_optout).includes(name) ? 'manifest' : 'env' }, 'fleet'); } catch (_) {} }
+    return null;
+  }
+  const h = manifestH ?? (kind === 'money' ? ttlHours(env.CHANDRA_APPROVAL_TTL_MONEY_H, 72) : kind === 'send' ? ttlHours(env.CHANDRA_APPROVAL_TTL_SEND_H, 24) : ttlHours(env.CHANDRA_APPROVAL_TTL_DEFAULT_H, 72));
   return Math.round(h * 3600_000);
 }
 // approvals.reasked_from / original_created_at: a request the agent made again after its approval expired points back at
