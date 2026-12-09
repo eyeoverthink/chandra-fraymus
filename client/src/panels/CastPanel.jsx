@@ -16,6 +16,8 @@ const LIST_FIELDS = new Set(['skills', 'interests']);
 const EDIT_FIELDS = ['name', 'profession', 'age', 'presentation', 'temperament', 'interests'];
 const waitingVoice = e => e.status === 'building' && Array.isArray(e.components?.voice?.candidates) && e.components.voice.candidates.length > 0 && !e.components.voice.profileId;
 const tick = (ok, label) => <span style={{ fontSize: 11.5, color: ok ? '#34d399' : '#555', marginRight: 10 }}>{ok ? '✔' : '○'} {label}</span>;
+const PERSONA_FIELDS = [['name', 'Name'], ['age', 'Age'], ['genius', 'Genius'], ['origin', 'Origin'], ['voice', 'Voice'], ['secret', 'Secret'], ['contradiction', 'Contradiction'], ['leak', 'Leak']];
+const BLANK_PERSONA = { name: '', archetype: 'Architect', age: '', genius: '', origin: '', voice: '', secret: '', contradiction: '', leak: '' };
 const show = v => (Array.isArray(v) ? v.join(', ') : v == null ? '' : String(v));
 
 export default function CastPanel() {
@@ -33,6 +35,9 @@ export default function CastPanel() {
   const [colab, setColab] = useState(null);
   const [exported, setExported] = useState(null);
   const [importing, setImporting] = useState({});
+  const [persona, setPersona] = useState(BLANK_PERSONA);
+  const [forge, setForge] = useState({ archetypes: [], examples: [] });
+  useEffect(() => { if (tab === 'persona') json('/api/cast/persona/examples').then(setForge).catch(e => console.error(`[cast panel] persona examples: ${e.message}`)); }, [tab]);
   // In-panel confirm: window.confirm is blocked silently in some browser panes (the Claude app's), which made every
   // changing button look dead (Vaughn, 2026-12-06). askFirst shows the question here and resolves on Confirm/Cancel.
   const [ask, setAsk] = useState(null);
@@ -60,6 +65,9 @@ export default function CastPanel() {
   }, [naming, load]);
 
   const act = async (fn, done) => { setBusy(true); setMsg(null); try { const r = await fn(); done && say(done(r)); await load(); return r; } catch (e) { say(e.message, true); return null; } finally { setBusy(false); } };
+  const randomPersona = () => { if (forge.examples.length) setPersona({ ...BLANK_PERSONA, ...forge.examples[Math.floor(Math.random() * forge.examples.length)] }); };
+  const savePersona = () => act(() => post('/api/cast/persona', Object.fromEntries(Object.entries(persona).filter(([, v]) => v !== ''))),
+    r => `${r.name} is in the Cast, named. Build them from the People tab.`).then(r => { if (r) setPersona(BLANK_PERSONA); });
   const openLog = id => { setLogFor(id); setTab('log'); };
 
   if (!people) return <div style={{ padding: 20, color: '#888' }}>Reading the Cast…</div>;
@@ -111,7 +119,7 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
       </p>
 
       <div style={{ display: 'flex', gap: 6, marginBottom: 12, flexWrap: 'wrap' }}>
-        {[['people', 'People'], ['approve', `Approve names (${proposed.length})`], ['merges', 'Merges'], ['voices', `Voices (${voices.length})`], ['colab', 'Likeness (Colab)'], ['log', 'Log']].map(([t, l]) =>
+        {[['people', 'People'], ['approve', `Approve names (${proposed.length})`], ['merges', 'Merges'], ['voices', `Voices (${voices.length})`], ['persona', 'New persona'], ['colab', 'Likeness (Colab)'], ['log', 'Log']].map(([t, l]) =>
           <button key={t} data-tab={t} style={btn(tab === t, '#ec4899')} onClick={() => { setTab(t); setMsg(null); }}>{l}</button>)}
         <button style={btn()} onClick={() => { load(); setMerges(null); }} disabled={busy}>Refresh</button>
       </div>
@@ -148,6 +156,7 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
             <div style={{ marginTop: 8, display: 'flex', gap: 6 }}>
               <button style={btn()} onClick={() => openLog(e.id)}>Log</button>
               <button style={btn()} disabled={busy} data-export onClick={() => exportPerson(e)}>Export</button>
+              <a data-modelfile href={`/api/cast/${encodeURIComponent(e.id)}/modelfile`} download style={{ ...btn(), textDecoration: 'none' }}>Download Modelfile</a>
               <a href={`/api/cast/${encodeURIComponent(e.id)}`} target="_blank" rel="noopener noreferrer" style={{ ...btn(), textDecoration: 'none' }}>All data</a>
             </div>
           </div>);
@@ -181,6 +190,26 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
                 </div>)}
               <div style={{ marginTop: 8 }}><button style={btn()} disabled={busy} onClick={() => leave(e)}>Leave out</button></div>
             </div>))}
+        </div>)}
+
+      {tab === 'persona' && (
+        <div data-persona-form style={card}>
+          <div style={{ fontSize: 12, color: '#999', marginBottom: 8 }}>A Persona Forge persona becomes a named person in the Cast, ready to build (look, voice, body).</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '110px 1fr', gap: 6, alignItems: 'center' }}>
+            <span style={{ fontSize: 12, color: '#999' }}>Archetype</span>
+            <select style={box} name="archetype" value={persona.archetype} onChange={ev => setPersona(p => ({ ...p, archetype: ev.target.value }))}>
+              {(forge.archetypes.length ? forge.archetypes : [persona.archetype]).map(a => <option key={a} value={a}>{a}</option>)}
+            </select>
+            {PERSONA_FIELDS.map(([k, label]) => (
+              <React.Fragment key={k}>
+                <span style={{ fontSize: 12, color: '#999' }}>{label}</span>
+                <input style={box} name={k} maxLength={k === 'name' ? 80 : 600} value={persona[k]} onChange={ev => setPersona(p => ({ ...p, [k]: ev.target.value }))} />
+              </React.Fragment>))}
+          </div>
+          <div style={{ marginTop: 10, display: 'flex', gap: 6 }}>
+            <button style={btn()} data-random disabled={busy || !forge.examples.length} onClick={randomPersona}>Random example</button>
+            <button style={btn(true, '#ec4899')} data-save-persona disabled={busy || persona.name.trim().length < 2} onClick={savePersona}>Save</button>
+          </div>
         </div>)}
 
       {tab === 'merges' && (

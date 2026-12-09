@@ -495,6 +495,7 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/(integrity|perspective)\/plasmid\/restore\/?$/i,   // overwrite state from a caller-named file
   /^\/api\/resilience\/backups(\/|$)/i,        // full database copies
   /^\/api\/fraymus-os\/skills\/[^/]+\/enable\/?$/i,          // a standing new capability for every agent
+  /^\/api\/cast\/persona\/?$/i,             // makes a named person (Persona Forge); the owner's call
   /^\/api\/cast\/colab\/import\/?$/i,          // reads a caller-named folder, scp/ssh to the worker
   // red-team r3 V5 (2026-12-07): sending, publishing and deploying act outside Chandra; restore reads a caller path
   /^\/api\/email\/drafts\/[^/]+\/send\/?$/i,   // sends mail from the owner's account
