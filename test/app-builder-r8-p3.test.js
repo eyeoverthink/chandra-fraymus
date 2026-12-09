@@ -117,6 +117,21 @@ test('an unknown route is 404 with a JSON error', async () => { const res = awai
   assert.equal(testCasesIn(src).find(c => c.name.startsWith('non-integer')).skipped, true);
 });
 
+test('helpers with destructured default parameters count as calling the app (bench run 2: the starter\'s call() looked like it never fetched)', () => {
+  const { files } = starterFiles({ spec: 'x', project: 'g', template: 'fullstack' });
+  const gate = ownTestGate([], [{ file: 'test/app.test.js', content: files['test/app.test.js'] }]);
+  assert.deepEqual(gate.weak, []);
+  assert.equal(gate.counted, 4);
+  const arrow = `${HEAD}
+const get = async (p, { cookie } = {}) => {
+  const res = await fetch(base + p, { headers: cookie ? { cookie } : {} });
+  return res.status;
+};
+test('unknown account is 404', async () => { assert.equal(await get('/accounts/9'), 404); });
+`;
+  assert.deepEqual(ownTestGate(specTestRequirements(LEDGER_SPEC), [{ file: 't', content: arrow }]).weak, []);
+});
+
 test('matchBracket skips strings, templates, comments and regex literals', () => {
   const src = "test('a (b', async () => { const s = `x ${f(')')} y`; // )\n /* ) */ assert.match(t, /\\)(/); })";
   assert.equal(matchBracket(src, 4), src.length - 1);

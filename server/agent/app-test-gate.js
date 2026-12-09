@@ -170,12 +170,24 @@ export function appTouchingNames(src) {
     for (const n of m[1].split(',')) { const name = n.split(':').pop().trim(); if (/^[A-Za-z_$][\w$]*$/.test(name)) names.add(name); }
   // top-level definitions: function f(...) {...}, const f = (...) => ..., const x = <expr>;
   const defs = [];
-  for (const m of src.matchAll(/^(?:export\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(/gm)) {
-    const open = src.indexOf('{', m.index + m[0].length - 1), close = open >= 0 ? matchBracket(src, open) : -1;
-    defs.push({ name: m[1], body: close > 0 ? src.slice(m.index, close + 1) : src.slice(m.index, m.index + 400) });
-  }
+  // the body of a function whose parameter list opens at `paren` (skips destructured defaults such as { body } = {},
+  // which an earlier version took for the body: R8 P3 bench run 2, every call() helper looked like it never fetched)
+  const bodyAfterParams = (paren, start) => {
+    const closeParams = matchBracket(src, paren);
+    if (closeParams < 0) return src.slice(start, start + 400);
+    const rest = src.slice(closeParams + 1);
+    const arrow = /^\s*=>\s*/.exec(rest), lead = /^\s*/.exec(rest)[0].length;
+    const at = closeParams + 1 + (arrow ? arrow[0].length : lead);
+    if (src[at] === '{') { const close = matchBracket(src, at); return src.slice(start, close > 0 ? close + 1 : at + 400); }
+    const nl = src.indexOf('\n', at);
+    return src.slice(start, nl < 0 ? src.length : nl);
+  };
+  for (const m of src.matchAll(/^(?:export\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(/gm))
+    defs.push({ name: m[1], body: bodyAfterParams(m.index + m[0].length - 1, m.index) });
   for (const m of src.matchAll(/^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*/gm)) {
     const from = m.index + m[0].length;
+    const fn = /^(?:async\s*)?(?:function\s*\*?\s*[\w$]*\s*)?\(/.exec(src.slice(from));
+    if (fn) { defs.push({ name: m[1], body: bodyAfterParams(from + fn[0].length - 1, from) }); continue; }
     let end = src.indexOf('\n', from);
     const firstBrace = src.slice(from, end < 0 ? undefined : end).search(/[({[]/);
     if (firstBrace >= 0) { const close = matchBracket(src, from + firstBrace); if (close > 0) end = Math.max(end, src.indexOf('\n', close) < 0 ? src.length : src.indexOf('\n', close)); }
