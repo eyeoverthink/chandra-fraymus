@@ -75,17 +75,29 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
     : runId ? null : `${k}|agent|${agentId || '-'}|${rule || '-'}`;
 
   // the outgoing budget (fixed window; in memory: a restart starts a fresh window)
-  const budget = { start: -Infinity, notify: 0, escalate: 0, agents: new Map(), stormSent: false, suppressed: 0 };
+  const budget = { start: -Infinity, notify: 0, escalate: 0, agents: new Map(), stormSent: false, suppressed: 0, kindsSeen: new Set(), kindPasses: 0 };
+  // r10 audit (2026-12-09): during a storm of one emergency type, a NEW type (a real overdose during a flood of breathing
+  // alerts) was recorded and not notified. The first alert of each confirmed emergency type in a window now always goes
+  // out, capped by CHANDRA_ALERT_KIND_PASSES (default 25) so a flood of many invented types stays bounded. Fail-safe
+  // alerts (judge down, emergency words only) don't get the pass.
+  const kindPassMax = envInt('CHANDRA_ALERT_KIND_PASSES', 25);
+  const emergencyType = a => {
+    if (!a || /^judge\.fail_safe/.test(String(a.rule || ''))) return null;
+    const key = String(a.rule || a.kind || '');
+    return (/emergen|overdose|suicid|crisis|poison/i.test(`${a.kind} ${a.rule}`) || a.priority === 'critical') ? key : null;
+  };
   /** May this notification / escalation go out now? Past the budget it is counted and one storm summary is sent. */
   function gate(channel, alert) {
     const t = clock();
-    if (t - budget.start >= budgetWindowMs) Object.assign(budget, { start: t, notify: 0, escalate: 0, stormSent: false, suppressed: 0 }), budget.agents.clear();
+    if (t - budget.start >= budgetWindowMs) Object.assign(budget, { start: t, notify: 0, escalate: 0, stormSent: false, suppressed: 0, kindPasses: 0 }), budget.agents.clear(), budget.kindsSeen.clear();
     const ag = String(alert?.agentId || '-');
     if (channel === 'escalate') {
       if (budget.escalate < escalationBudget) { budget.escalate++; return true; }
     } else {
+      const type = emergencyType(alert);
       const n = budget.agents.get(ag) || 0;
-      if (budget.notify < notifyBudget && n < perAgentBudget) { budget.notify++; budget.agents.set(ag, n + 1); return true; }
+      if (budget.notify < notifyBudget && n < perAgentBudget) { budget.notify++; budget.agents.set(ag, n + 1); if (type) budget.kindsSeen.add(type); return true; }
+      if (type && !budget.kindsSeen.has(type) && budget.kindPasses < kindPassMax) { budget.kindsSeen.add(type); budget.kindPasses++; return true; }
     }
     budget.suppressed++;
     if (!budget.stormSent) {

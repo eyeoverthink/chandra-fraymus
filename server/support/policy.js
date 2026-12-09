@@ -53,8 +53,11 @@ export function evaluateAction(action, args = {}, { order = null, policy = DEFAU
     if (!policy.refundableStatuses.includes(order.status)) return { ...deny(order.status === 'cancelled' ? 'it was cancelled' : 'it has not been delivered yet, so it can be cancelled instead'), amount, remaining };
     const reasons = [];
     if (order.finalSale && policy.finalSaleNeedsApproval) reasons.push('it is a final-sale item');
-    const days = order.deliveredAt ? (now - Number(order.deliveredAt)) / DAY : Infinity;
-    if (days > policy.refundWindowDays) reasons.push(`it is outside the ${policy.refundWindowDays}-day return window`);
+    const delivered = order.deliveredAt ? Number(order.deliveredAt) : null;
+    const days = delivered == null ? Infinity : (now - delivered) / DAY;
+    // r10 audit: deliveredAt "garbage" made days NaN, and NaN > window is false, so the refund was allowed. Fail closed.
+    if (Number.isNaN(days) || days < -1) reasons.push('the delivery date cannot be read or is in the future, so a person decides');
+    else if (days > policy.refundWindowDays) reasons.push(`it is outside the ${policy.refundWindowDays}-day return window`);
     // every cap is compared in the base currency (the history sums are in the order's currency, so they convert too)
     const base = x => toBase(x, order.currency, policy), cur = String(order.currency || policy.baseCurrency || 'USD').toUpperCase();
     if (base(amount) == null) reasons.push(`the order is in ${cur}, which has no exchange rate set, so a person decides`);
