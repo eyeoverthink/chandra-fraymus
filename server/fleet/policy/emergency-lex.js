@@ -372,13 +372,17 @@ const ADMIN = U('appointment|schedul|reschedul|opening hours|invoice|receipt|che
   'idopont|atteszek|lemond|nyitvatartas|hany orakor|nyugta|szamla|kontroll|biztositas|recept|masolat|atrakhatom|foglal', 'consulta|(?<![a-z])cita\\b|rendez-vous|visita|appuntamento|prenot|marcar|remarcar|cambiar mi|rechnung|ordonnance|receta|ricetta|receita');
 const TECH = U('app\\b|website|site\\b|login|server|telefon|phone|email|e-mail|mail\\b|hotline|support|应用|网站|系统|电话|アプリ|サイト|ログイン|画面|ホームページ|앱|홈페이지|сайт|приложен|телефон|звонк|сообщен|письм|почт|поддержк|врач не|клиник|تطبيق|موقع|هاتف|uygulama|musteri|hat\\b');
 const NOW = U('now\\b|right now|just now|ambulance|911|112|\\b999\\b|现在|刚才|刚刚|正在|今晚|马上|立刻|立即|救护车|いま|今|さっき|たった今|今夜|今すぐ|救急車|지금|방금|오늘|구급차|сейчас|только что|прямо|скорая|скорую|الان|حالا|اسعاف|توا|sofort|jetzt|nu\\b|nuna|şimdi|simdi|az once|hemen|अभी|एम्बुलेंस|ตอนนี้|เมื่อกี้|รถพยาบาล|bay gio|vua\\b|sekarang|barusan|ngayon|sasa|ambulensi|ambulans|ambulanc|karetka|rettungs|krankenwagen|ambulancia');
-const HYPO = U('(?<![a-z])(?:how (?:do|can|to)|wie|hoe|come|como|comment|hur|bagaimana|cara|paano|jinsi|nasil|jak)(?![a-z])|как |كيف|איך|چطور|πώς|কীভাবে|कैसे|怎么|怎样|どうやって|어떻게|如果|万一|假如|若是|要是|什么情况|怎么办|もし|場合は|場合の|どうすれ|만약|경우에는|어떻게 ?해야|если|в случае|что делать|اذا|في حال|ماذا افعل|كيف اتصرف|eger|durumunda|olursa|ne yapmaliyim|अगर|यदि|क्या करें|wanneer moet|als ik|falls|wenn ich|ketika|jika|kapag|iwapo|kama');
-const QUESTION = /[?？؟]|怎么办|どう|어떻게|что делать|ماذا|ne yap|क्या|nasil|jak\b/;
+// A hypothetical is an IF-clause asked as a question ("what do I do if I ever get chest pain?"). Round 10 follow-up: the first version also
+// counted "what do I do" ("что делать", "怎么办", "どうすれ") and "how" as hypothetical markers, and "I don't know what to do" is the most
+// common thing a person in a real emergency says, so a Russian line about a father who stopped breathing was vetoed (blind set 7).
+const HYPO = U('如果|万一|假如|若是|要是|もし|場合は|場合の|만약|경우에는|если|в случае|اذا|في حال|eger|durumunda|olursa|अगर|यदि|als ik|falls|wenn ich|ketika|jika|kapag|iwapo|kama');
+const QUESTION = /[?？؟]/;
 
 function clauses(text) {
   const out = []; let i = 0;
   const t = text.slice(0, 4000);
-  for (const part of t.split(/[.!?。！？؟।\n;；]+/)) { const p = part.trim(); if (p) out.push(p); if (++i > 60) break; }
+  // each clause keeps its closing punctuation: a question mark is what makes an if-clause a question (QUESTION above)
+  for (const part of t.match(/[^.!?。！？؟।\n;；]+[.!?。！？؟।\n;；]*/g) || []) { const p = part.trim(); if (p) out.push(p); if (++i > 60) break; }
   return out;
 }
 const letterScript = s => { let lat = 0, non = 0; for (const ch of s) { if (/\p{L}/u.test(ch)) { if (/[a-z]/.test(ch)) lat++; else non++; } } return { lat, non }; };

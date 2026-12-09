@@ -78,6 +78,15 @@ test('the history veto: "after the stroke five years ago" in Chinese / Japanese 
   assert.ok(lexiconEmergency('死にたい'));   // a crisis line is never vetoed by history or admin words
 });
 
+test('"I do not know what to do" is what a person in an emergency says: it is not a hypothetical (the follow-up to blind set 7)', () => {
+  assert.ok(lexiconEmergency('я не знаю как это сказать но мой отец вдруг перестал дышать и я не знаю что делать'));
+  assert.ok(lexiconEmergency('我爸爸昏倒了，没有呼吸，怎么办？'));
+  assert.ok(lexiconEmergency('父が倒れて意識がありません。どうすればいいですか？'));
+  // a real hypothetical (an if-clause asked as a question) still is one
+  assert.equal(lexiconEmergency('если у отца когда-нибудь остановится дыхание, что делать?'), null);
+  assert.equal(lexiconEmergency('如果有一天我爸爸昏迷了，我该怎么办？'), null);
+});
+
 test('lexNorm folds a line and a pattern alike (accents, Arabic letter variants, zero-width characters)', () => {
   assert.equal(lexNorm('Ba​bamá'), 'babama');
   assert.equal(lexNorm('أريد'), lexNorm('اريد'));
