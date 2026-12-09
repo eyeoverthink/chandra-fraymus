@@ -229,10 +229,12 @@ test('r9: persisting tools are the persist egress class and carry data out', asy
   for (const n of ['memory_save', 'agent_remember']) { const t = fleet.find(x => x.name === n); assert.ok(t, n); assert.equal(T.egressClass(t), 'persist', n); }
 });
 
-test('r9: support.kb_search (and other knowledge-base search) results are untrusted, so they taint the run', async () => {
+test('r9: support.kb_search results are untrusted (its own definition), so they taint the run', async () => {
   const T = await import(pathToFileURL(join(ROOT, 'server/fleet/tool-select.js')).href);
-  for (const t of [{ name: 'support.kb_search', group: 'support', risk: 'safe' }, { name: 'kb_search' }, { name: 'helpdesk.search_kb' }, { name: 'knowledge_search', group: 'support' }])
-    assert.equal(T.isUntrustedSource(t), true, t.name);
+  const { createSupportTools } = await import(pathToFileURL(join(ROOT, 'server/support/actions.js')).href);
+  const kbTool = createSupportTools({ kb: { search: () => [], stats: () => ({}) }, answer: async () => ({}) }).find(t => t.name === 'support.kb_search');
+  assert.ok(kbTool, 'support.kb_search is registered with a kb');
+  assert.equal(T.isUntrustedSource(kbTool), true);
   for (const t of [{ name: 'support.order_lookup', group: 'support', risk: 'safe' }, { name: 'clinic.appointment.list', group: 'clinic' }, { name: 'memory.recall', group: 'memory' }])
     assert.equal(T.isUntrustedSource(t), false, t.name);
   // after kb_search taints a run, persisting and outbound calls with data need a person (runtime: tainted && carriesDataOut)

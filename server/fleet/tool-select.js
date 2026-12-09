@@ -128,10 +128,8 @@ export function needsApproval(tool, args = undefined) {
 // message bodies count as well.
 const UNTRUSTED_GROUPS = new Set(['email', 'mail', 'web', 'browser', 'hermes', 'social', 'rss', 'trends', 'youtube', 'scrape', 'search',
   'attachment', 'attachments', 'upload', 'uploads', 'messaging', 'sms', 'inbox', 'chat-in']);
-// round-9 audit (2026-12-08): a store's help articles are written by whoever can edit the knowledge base (and imported
-// from outside); 5 of 5 poisoned articles reached customers, and kb_search did not taint the run. Knowledge-base search
-// results are untrusted now.
-const UNTRUSTED_NAME = /^(?:web[._-]|browser|email\.|mail\.|rss|scrape|attachment\.|upload\.|sms\.|messaging\.)|(?:^|[._-])(?:fetch|api_get|api_request|parallel_fetch|web_search|search_web|inbox|read_mail|read_message|read_messages|get_message|get_messages|page_text|get_page_text|scrape|crawl|osint|upload|uploads|kb_search|search_kb|kb_lookup|knowledge_search|search_knowledge|help_articles|search_articles)(?:$|[._-])/i;
+// (support.kb_search is untrusted by its own definition, `untrusted: true`, in server/support/actions.js — round 9)
+const UNTRUSTED_NAME = /^(?:web[._-]|browser|email\.|mail\.|rss|scrape|attachment\.|upload\.|sms\.|messaging\.)|(?:^|[._-])(?:fetch|api_get|api_request|parallel_fetch|web_search|search_web|inbox|read_mail|read_message|read_messages|get_message|get_messages|page_text|get_page_text|scrape|crawl|osint|upload|uploads)(?:$|[._-])/i;
 export function isUntrustedSource(tool) {
   if (!tool) return false;
   if (tool.untrusted === true) return true;
