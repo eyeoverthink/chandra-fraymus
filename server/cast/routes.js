@@ -81,6 +81,16 @@ export function installCastRoutes(app, deps = {}) {
     const { name, components } = personaToCast(persona);
     const norm = x => String(x ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
     const taken = listEntities().find(e => !['left_out', 'merged'].includes(e.status) && (norm(e.name) === norm(name) || norm(e.components?.identity?.name) === norm(name)));
+    // replace: true updates a persona that has not been built yet (named, or building with no look sheet drawn), so a
+    // look or a voice brief can be added without a new person; anything further along stays a 409
+    if (taken && req.body?.replace === true && (taken.status === 'named' || (taken.status === 'building' && !taken.components?.look?.views))) {
+      db.transaction(() => {
+        for (const [comp, data] of Object.entries(components)) setComponent(taken.id, comp, data);
+        setStatus(taken.id, 'named');
+        logEntity(taken.id, { component: 'identity', action: 'persona_updated', detail: { fields: Object.keys(components) } });
+      })();
+      return res.json(withoutFilePaths(getEntity(taken.id)));
+    }
     if (taken) throw fail(409, `the name "${name}" is already in the Cast (${taken.id})`);
     const id = db.transaction(() => {
       const { id: newId } = createEntity({ kind: 'person', name });

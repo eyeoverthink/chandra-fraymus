@@ -17,7 +17,9 @@ const EDIT_FIELDS = ['name', 'profession', 'age', 'presentation', 'temperament',
 const waitingVoice = e => e.status === 'building' && Array.isArray(e.components?.voice?.candidates) && e.components.voice.candidates.length > 0 && !e.components.voice.profileId;
 const tick = (ok, label) => <span style={{ fontSize: 11.5, color: ok ? '#34d399' : '#555', marginRight: 10 }}>{ok ? '✔' : '○'} {label}</span>;
 const PERSONA_FIELDS = [['name', 'Name'], ['age', 'Age'], ['genius', 'Genius'], ['origin', 'Origin'], ['voice', 'Voice'], ['secret', 'Secret'], ['contradiction', 'Contradiction'], ['leak', 'Leak']];
-const BLANK_PERSONA = { name: '', archetype: 'Architect', age: '', genius: '', origin: '', voice: '', secret: '', contradiction: '', leak: '' };
+const BLANK_PERSONA = { name: '', archetype: 'Architect', age: '', genius: '', origin: '', voice: '', secret: '', contradiction: '', leak: '', look: {} };
+// what the builder draws from (a persona without a look stops at the builder's first step)
+const LOOK_FIELDS = [['presentation', 'Woman / man / other'], ['build', 'Build'], ['skin', 'Skin'], ['face', 'Face'], ['hair', 'Hair'], ['facial_hair', 'Facial hair'], ['marks', 'Marks'], ['outfit', 'Outfit'], ['accessories', 'Accessories'], ['manner', 'Manner']];
 const show = v => (Array.isArray(v) ? v.join(', ') : v == null ? '' : String(v));
 
 export default function CastPanel() {
@@ -65,9 +67,13 @@ export default function CastPanel() {
   }, [naming, load]);
 
   const act = async (fn, done) => { setBusy(true); setMsg(null); try { const r = await fn(); done && say(done(r)); await load(); return r; } catch (e) { say(e.message, true); return null; } finally { setBusy(false); } };
-  const randomPersona = () => { if (forge.examples.length) setPersona({ ...BLANK_PERSONA, ...forge.examples[Math.floor(Math.random() * forge.examples.length)] }); };
-  const savePersona = () => act(() => post('/api/cast/persona', Object.fromEntries(Object.entries(persona).filter(([, v]) => v !== ''))),
-    r => `${r.name} is in the Cast, named. Build them from the People tab.`).then(r => { if (r) setPersona(BLANK_PERSONA); });
+  const randomPersona = () => { if (forge.examples.length) { const ex = forge.examples[Math.floor(Math.random() * forge.examples.length)]; setPersona({ ...BLANK_PERSONA, ...ex, look: { ...(ex.look || {}) } }); } };
+  const [replacePersona, setReplacePersona] = useState(false);
+  const savePersona = () => act(() => {
+    const look = Object.fromEntries(Object.entries(persona.look || {}).filter(([, v]) => String(v).trim() !== ''));
+    const body = Object.fromEntries(Object.entries(persona).filter(([k, v]) => k !== 'look' && v !== ''));
+    return post('/api/cast/persona', { ...body, ...(Object.keys(look).length ? { look } : {}), ...(replacePersona ? { replace: true } : {}) });
+  }, r => `${r.name} is in the Cast, named. Build them from the People tab.`).then(r => { if (r) setPersona(BLANK_PERSONA); });
   const openLog = id => { setLogFor(id); setTab('log'); };
 
   if (!people) return <div style={{ padding: 20, color: '#888' }}>Reading the Cast…</div>;
@@ -206,6 +212,17 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
                 <input style={box} name={k} maxLength={k === 'name' ? 80 : 600} value={persona[k]} onChange={ev => setPersona(p => ({ ...p, [k]: ev.target.value }))} />
               </React.Fragment>))}
           </div>
+          <div style={{ fontSize: 12, color: '#999', margin: '12px 0 6px' }}>Look: what the builder draws from</div>
+          <div data-persona-look style={{ display: 'grid', gridTemplateColumns: '110px 1fr', gap: 6, alignItems: 'center' }}>
+            {LOOK_FIELDS.map(([k, label]) => (
+              <React.Fragment key={k}>
+                <span style={{ fontSize: 12, color: '#999' }}>{label}</span>
+                <input style={box} name={`look.${k}`} maxLength={300} value={persona.look?.[k] || ''} onChange={ev => setPersona(p => ({ ...p, look: { ...(p.look || {}), [k]: ev.target.value } }))} />
+              </React.Fragment>))}
+          </div>
+          <label style={{ display: 'block', fontSize: 12, color: '#999', marginTop: 8 }}>
+            <input type="checkbox" checked={replacePersona} onChange={ev => setReplacePersona(ev.target.checked)} /> Update this name if it is already in the Cast and not built yet
+          </label>
           <div style={{ marginTop: 10, display: 'flex', gap: 6 }}>
             <button style={btn()} data-random disabled={busy || !forge.examples.length} onClick={randomPersona}>Random example</button>
             <button style={btn(true, '#ec4899')} data-save-persona disabled={busy || persona.name.trim().length < 2} onClick={savePersona}>Save</button>
