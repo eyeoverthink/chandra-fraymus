@@ -201,6 +201,51 @@ const CH = `10:46.52,6.63;11:46.51,6.50;12:46.20,6.15;13:46.70,6.50;14:46.78,6.6
 70:46.85,9.53;71:46.77,9.20;72:46.97,9.56;73:47.00,9.50;74:46.70,9.44;75:46.50,9.84;76:46.33,9.65;77:46.32,10.06;
 80:47.37,8.54;81:47.45,8.55;82:47.70,8.63;83:47.45,8.70;84:47.50,8.72;85:47.56,8.90;86:47.35,8.72;87:47.22,8.82;88:47.23,8.67;89:47.40,8.40;
 90:47.42,9.37;91:47.39,9.28;92:47.41,9.25;93:47.48,9.49;94:47.45,9.55;95:47.46,9.05;96:47.30,9.09;97:47.25,9.30`;
+// ── round 11 (2026-12-09): Thailand and Poland ─────────────────────────────────────────────────────────────────────
+// The R11 audit found distance sort off (warned) for a Bangkok clinic group (th/en) and a Kraków medical centre
+// (pl/en/uk). Same kind of hand-written table and disclaimer as the SG and CH tables above (HAND-BUILT APPROXIMATIONS:
+// the public coordinates of each district or town, rounded to 0.01°, compiled by hand from memory on 2026-12-09; no
+// dataset copied; NOT re-checked against an official source, so read them as "which part of the city", not as
+// addresses; every figure is a candidate for the upgrade below):
+//   TH: the 5-digit postcode, read by its longest known prefix. Bangkok (10xxx) is listed code by code at the centre of
+//       the district the code serves (10110 Khlong Toei / Watthana = Phrom Phong, 10900 Chatuchak / Lat Phrao,
+//       10700 Bang Phlat / Bangkok Noi …); every other code falls back to its 2-digit province at the provincial
+//       capital (50 Chiang Mai, 83 Phuket, 90 Songkhla …), so clinics in two provinces sort and two in one province tie.
+//   PL: the 5-digit code (NN-NNN, dash optional) read by its longest known prefix: Kraków at 3 digits (310 Stare Miasto,
+//       305 Podgórze, 319 Nowa Huta …), Warsaw at 2 digits (00–04), every other region by its first two digits at the
+//       main town of that postal area (50 Wrocław, 60 Poznań, 80 Gdańsk, 90 Łódź …).
+// COVERAGE (2026-12-09, the site matrix's 56 briefs): every country that has a clinic brief in the matrix now has a table
+// (US, CA, DE, PT, GB, BR, KR, SG, CH, TH, PL). Countries the matrix touches only through hotel, restaurant, shop or office
+// briefs, where no clinic finder is built, and which therefore still have NO table: AE AR AT DK ES FR GR ID IN IS IT JP KE
+// MA MX NL NO NZ SE VN ZA. A clinic group there builds, turns distance sort off and says so in the build warnings
+// (pickZipTable). Likeliest next: FR (code postal, 2 digits = departement), ES (CP, 2 digits = province), IT (CAP, 3 digits),
+// NL (4 digits), JP (7 digits, first 3), IN (PIN, first 3), MX (CP, first 2), AU (4 digits).
+// Two clinics in one prefix tie; the finder then lists them by name (the one with exactly the visitor's code first)
+// and says so. Upgrade path: Thailand Post's postcode directory with coordinates, Poczta Polska PNA data (PNA is
+// published by Poczta Polska; check its licence before bundling) in the same format.
+const TH = `10100:13.742,100.510;10110:13.730,100.570;10120:13.705,100.530;10140:13.650,100.480;10150:13.620,100.430;10160:13.715,100.435;10170:13.780,100.440;
+10200:13.755,100.495;10210:13.870,100.600;10220:13.870,100.640;10230:13.790,100.660;10240:13.770,100.650;10250:13.730,100.680;10260:13.670,100.600;10300:13.775,100.515;
+10310:13.770,100.580;10320:13.770,100.550;10330:13.745,100.535;10400:13.765,100.535;10500:13.725,100.520;10510:13.810,100.730;10520:13.730,100.780;10530:13.850,100.860;
+10600:13.720,100.495;10700:13.770,100.480;10800:13.815,100.530;10900:13.830,100.570;10:13.750,100.520;11:13.860,100.510;12:14.020,100.530;13:14.350,100.570;
+20:13.360,100.980;21:12.680,101.280;22:12.610,102.100;23:12.240,102.520;24:13.690,101.070;25:14.050,101.370;26:14.200,101.210;27:13.820,102.070;
+30:14.970,102.100;31:14.990,103.100;32:14.880,103.490;33:15.120,104.320;34:15.240,104.850;35:15.790,104.140;36:15.810,102.030;37:15.860,104.630;38:18.360,103.650;39:17.200,102.440;
+40:16.440,102.840;41:17.410,102.790;42:17.490,101.720;43:17.880,102.740;44:16.180,103.300;45:16.050,103.650;46:16.430,103.510;47:17.160,104.150;48:17.410,104.780;49:16.540,104.720;
+50:18.790,98.980;51:18.580,99.010;52:18.290,99.490;53:17.630,100.100;54:18.140,100.140;55:18.780,100.780;56:19.170,99.900;57:19.910,99.830;58:19.300,97.970;
+60:15.700,100.120;61:15.380,100.030;62:16.480,99.520;63:16.880,99.130;64:17.010,99.820;65:16.820,100.260;66:16.440,100.350;67:16.420,101.160;
+70:13.530,99.820;71:14.020,99.530;72:14.470,100.120;73:13.820,100.060;74:13.550,100.270;75:13.410,100.000;76:13.110,99.940;77:11.810,99.800;
+80:8.430,99.960;81:8.090,98.910;82:8.450,98.530;83:7.880,98.390;84:9.140,99.330;85:9.960,98.640;86:10.490,99.180;
+90:7.190,100.600;91:6.620,100.070;92:7.560,99.610;93:7.620,100.080;94:6.870,101.250;95:6.540,101.280;96:6.430,101.820`;
+const PL = `00:52.230,21.010;01:52.250,20.960;02:52.200,21.000;03:52.270,21.040;04:52.230,21.100;05:52.170,20.810;06:52.880,20.620;07:52.800,21.890;08:52.170,22.290;09:52.550,19.700;
+10:53.780,20.490;11:53.700,19.970;12:53.560,21.000;13:53.360,20.430;14:53.700,19.970;15:53.130,23.160;16:54.100,22.930;17:52.770,23.190;18:53.180,22.060;19:53.820,22.360;
+20:51.250,22.570;21:52.030,23.120;22:51.140,23.470;23:50.720,23.250;24:51.420,21.970;25:50.870,20.630;26:51.400,21.150;27:50.930,21.390;28:50.680,21.750;29:50.850,19.970;
+30:50.050,19.950;31:50.060,19.960;300:50.060,19.930;305:50.040,19.950;306:50.010,19.960;310:50.062,19.940;311:50.058,19.955;318:50.070,20.000;319:50.070,20.040;
+32:50.140,19.400;33:49.620,20.700;34:49.480,20.030;35:50.040,22.000;36:50.290,21.420;37:50.010,22.680;38:49.690,21.770;39:50.050,21.410;
+40:50.260,19.020;41:50.300,18.950;42:50.810,19.120;43:49.820,19.060;44:50.100,18.550;45:50.670,17.930;46:50.970,18.210;47:50.350,18.220;48:50.470,17.330;49:50.860,17.470;
+50:51.110,17.040;51:51.110,17.040;52:51.110,17.040;53:51.110,17.040;54:51.110,17.040;55:51.210,17.380;56:51.660,16.540;57:50.430,16.660;58:50.780,16.280;59:51.210,16.160;
+60:52.410,16.930;61:52.410,16.930;62:52.530,17.600;63:51.650,17.810;64:51.840,16.570;65:51.940,15.510;66:52.730,15.240;67:51.800,15.720;68:51.640,15.140;69:52.730,15.240;
+70:53.430,14.550;71:53.430,14.550;72:53.550,14.570;73:53.340,15.050;74:53.250,14.490;75:54.190,16.170;76:54.460,17.030;77:54.460,17.030;78:53.900,16.700;79:53.150,16.740;
+80:54.350,18.650;81:54.520,18.540;82:54.160,19.400;83:54.090,18.780;84:54.600,18.240;85:53.120,18.010;86:53.410,18.460;87:53.010,18.600;88:52.800,18.260;89:53.700,17.560;
+90:51.760,19.460;91:51.760,19.460;92:51.760,19.460;93:51.760,19.460;94:51.760,19.460;95:51.860,19.410;96:51.960,20.150;97:51.410,19.700;98:51.600,18.730;99:52.230,19.360`;
 // keys are the area or outward code itself (letters and digits), not a numeric range
 const parseKeys = s => Object.fromEntries(s.split(';').map(x => x.trim()).filter(Boolean).map(e => { const [k, ll] = e.split(':'); return [k, ll.split(',').map(Number)]; }));
 
@@ -215,6 +260,9 @@ export const NATIONAL_POSTAL = {
   // round 9: hand-built approximations (see the SG / CH note above)
   SG: { label: 'Singapore: postal sectors by first two digits, at their district centre (hand-built approximation)', unit: 'km', pattern: '^\\d{6}$', prefixes: parsePrefixes(SG) },
   CH: { label: 'Switzerland: PLZ areas by first two digits, at their main town (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', prefixes: parsePrefixes(CH) },
+  // round 11: hand-built approximations (see the TH / PL note above)
+  TH: { label: 'Thailand: postcodes, Bangkok by district and other areas by province (hand-built approximation)', unit: 'km', pattern: '^\\d{5}$', prefixes: parsePrefixes(TH) },
+  PL: { label: 'Poland: postal codes, Kraków by district and other areas by first two digits (hand-built approximation)', unit: 'km', pattern: '^\\d{2}-?\\d{3}$', prefixes: parsePrefixes(PL) },
 };
 /** A postcode's point in a national table: its longest known prefix, or null (also null when the code is not that country's format). */
 export function nationalLookup(country, code) {

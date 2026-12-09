@@ -246,9 +246,9 @@ test('3 with a model (stub) translating: no untranslated strings or [EN]/[JA] ma
     assert.ok(b.pages.length >= 4, n);
     for (const p of pagesIn(out)) assert.doesNotMatch(readFileSync(p, 'utf8'), /\[(EN|JA|DE|PT|SW|TR)\]/, `${n}: ${p}`);
   }
-  // a locale no table bundles (Polish): the model translates the interface too, for a person to review
-  const pl = await briefToSpec({ ...BRIEFS['r7-mara-lodge'], locales: ['en', 'pl'] }, { imageDir: join(ROOT, 'pl', 'img'), chat: stubChat });
-  assert.deepEqual(pl.report.uiNeedsTranslation, []); assert.deepEqual(pl.report.uiNeedsReview, ['pl']);
-  assert.deepEqual(missingUiStrings('pl', pl.spec.ui), []);
-  assert.match(pl.spec.ui.pl.zipSorted, /\{zip\}/);
+  // a locale no table bundles (Czech; Polish had none until round 11): the model translates the interface too, for a person to review
+  const cz = await briefToSpec({ ...BRIEFS['r7-mara-lodge'], locales: ['en', 'cs'] }, { imageDir: join(ROOT, 'cs', 'img'), chat: stubChat });
+  assert.deepEqual(cz.report.uiNeedsTranslation, []); assert.deepEqual(cz.report.uiNeedsReview, ['cs']);
+  assert.deepEqual(missingUiStrings('cs', cz.spec.ui), []);
+  assert.match(cz.spec.ui.cs.zipSorted, /\{zip\}/);
 });

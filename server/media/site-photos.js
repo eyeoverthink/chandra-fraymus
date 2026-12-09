@@ -43,6 +43,7 @@ const SCENE_PROMPT = {
   savanna: 'a canvas safari tent lodge on a golden savanna with acacia trees',
   japan: 'a traditional Japanese ryokan with dark timber, tiled roofs and a maple garden',
   eurocity: 'a stone townhouse hotel with iron balconies on an old European street',
+  heritage: 'a restored merchant house hotel with ochre walls and a tiled roof in a heritage old town beside a river, glowing silk lanterns hanging along the eaves, wooden boats moored at the bank',
   vineyard: 'a white gabled wine estate among rows of vines, mountains behind',
   fjord: 'a timber hotel above a deep Norwegian fjord between steep cliffs',
   gulf: 'a modern beach resort with palms on the Arabian Gulf, glass towers on the skyline',

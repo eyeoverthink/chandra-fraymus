@@ -43,6 +43,14 @@ const noSaguaro = spec => artsOf(spec).filter(a => /^(medina|aegean|canal|textur
 // English, and the finder page of a locale (its slug may be translated)
 const emergency = (site, build, want) => { const other = want === '911' ? /\b112\b/ : /\b911\b/; const feet = pagesOf(site, build).filter(h => h.includes('<footer')).map(h => h.slice(h.indexOf('<footer'))); return [...(feet.every(f => new RegExp(`\\b${want}\\b`).test(f)) ? [] : [`a footer without ${want}`]), ...(pagesOf(site, build).some(h => other.test(h)) ? [`${other.source} on a page`] : [])]; };
 const uiLeft = build => (build.translations?.uiNeedsTranslation?.length ? [`interface strings still English: ${build.translations.uiNeedsTranslation.join(', ')}`] : []);
+// round 11: English left in a locale's interface (the home page's header, footer and forms): an unmarked English span or an [EN] run;
+// the brief's own English tagline and room types are the brief's copy and do not count
+const chromeEnglish = (site, loc, name) => {
+  const h = html(site, `${loc}/index.html`).replace(/<script[\s\S]*?<\/script>/g, ''), brief = BRIEFS[name] || {};
+  let part = [...(h.match(/<header[\s\S]*?<\/header>/) || []), ...(h.match(/<footer[\s\S]*?<\/footer>/) || []), ...(h.match(/<form[\s\S]*?<\/form>/g) || [])].join('');
+  for (const t of [brief.brand?.tagline, ...(brief.rooms || []).map(r => r.type && r.type[0].toUpperCase() + r.type.slice(1))].filter(Boolean)) part = part.split(`[EN] ${t}`).join('').split(t).join('');
+  return /<span lang="en" dir="ltr">[^<]+<\/span>/.test(part) || /\[EN\]/.test(part) ? [`English interface text on /${loc}/`] : [];
+};
 const finderPath = (site, loc) => { const dir = join(site, loc); const d = readdirSync(dir).find(x => html(site, join(loc, x, 'index.html')).includes('data-finder-near')); return `/${loc}/${d}/`; };
 async function zipOrder(site, path, zip) {
   const puppeteer = (await import('puppeteer')).default;
@@ -119,7 +127,13 @@ const CHECKS = {
   'r8-ardwick-gp': async ({ build, site }) => { const ids = await zipOrder(site, '/en-gb/find-a-clinic/', 'M19 3BP'); return [...langTag(site, 'en-gb', 'en-GB'), ...emergency(site, build, '999'), ...noDistanceWarning(build), ...(ids[0] === 'clinic-levenshulme' ? [] : [`M19 3BP sorted ${ids.join(',')}`])]; },
   'r8-clinica-vila-sp': async ({ build, site }) => { const ids = await zipOrder(site, finderPath(site, 'pt-br'), '04028-001'); return [...langTag(site, 'pt-br', 'pt-BR'), ...emergency(site, build, '192'), ...noDistanceWarning(build), ...(ids[0] === 'clinic-moema' ? [] : [`04028-001 sorted ${ids.join(',')}`])]; },
   'r8-hotel-plateau-fr-ca': ({ site }) => [...langTag(site, 'fr-ca', 'fr-CA'), ...(/>FR-CA<span class="sr"> Français \(Canada\)<\/span>/.test(html(site, 'en/index.html')) ? [] : ['the switcher does not show FR-CA / Français (Canada)'])],
-  // the gate's desktop-navigation check covers 1440/1024 on every page; this asserts the long name is really 40 characters
+    // round 11 (F:/Claude-Work/chandra-gauntlet/r11-site.md): a heritage-town scene for Hoi An, th/pl/uk/hi interface strings, TH and PL postcodes
+  'r11-hoian-vn': ({ spec, build, site }) => [...(/^heritage:/.test(heroArt(spec)) ? [] : [`hero art is ${heroArt(spec)}, not heritage (Hoi An is an old town on a river, not rice terraces)`]), ...uiLeft(build), ...chromeEnglish(site, 'vi', 'r11-hoian-vn')],
+  'r11-bkk-clinics': async ({ build, site }) => { const ids = await zipOrder(site, finderPath(site, 'en'), '10900'); return [...emergency(site, build, '1669'), ...noDistanceWarning(build), ...uiLeft(build), ...chromeEnglish(site, 'th', 'r11-bkk-clinics'), ...(ids[0] === 'clinic-ladprao' ? [] : [`10900 sorted ${ids.join(',')}`])]; },
+  'r11-krakow-med': async ({ build, site }) => { const ids = await zipOrder(site, finderPath(site, 'pl'), '31-923'); return [...noDistanceWarning(build), ...uiLeft(build), ...chromeEnglish(site, 'pl', 'r11-krakow-med'), ...chromeEnglish(site, 'uk', 'r11-krakow-med'), ...(ids[0] === 'clinic-nowa-huta' ? [] : [`31-923 sorted ${ids.join(',')}`])]; },
+  'r11-kerala-backwaters': ({ build, site }) => [...uiLeft(build), ...chromeEnglish(site, 'hi', 'r11-kerala-backwaters')],
+  'r11-queenstown-nz': ({ build }) => uiLeft(build),
+// the gate's desktop-navigation check covers 1440/1024 on every page; this asserts the long name is really 40 characters
   'long-brand-40': ({ spec, build }) => [...([...spec.brand.name].length === 40 ? [] : ['brand is not 40 characters']), ...(build.header.alwaysMenu ? ['always a menu'] : [])],
 };
 
