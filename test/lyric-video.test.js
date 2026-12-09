@@ -217,6 +217,11 @@ test('R9: word times from Whisper on the vocal stem become phrases with words (h
   const ph = phrasesOf(words);
   assert.equal(ph.length, 2); assert.equal(ph[0].text, 'Two wheels and'); assert.equal(ph[1].start, 13);
   const hw = heardWords(ph); assert.equal(hw.length, 5); assert.ok(hw.every(h => h.timed === 'word'));
+  // the real run's garbage chunk: zero-length words stamped far ahead, then a stretch transcribed again — both dropped
+  const glitch = phrasesOf([{ word: 'I', start: 80, end: 80.34 }, { word: 'loud', start: 82, end: 82.7 }, { word: 'hearts.', start: 86.52, end: 87.66 }, { word: 'Funny', start: 117.52, end: 117.52 }, { word: 'me', start: 117.52, end: null },
+    { word: 'Funny', start: 117.4, end: 117.9 }, { word: 'I', start: 80.05, end: 80.3 }, { word: 'loud', start: 82.1, end: 82.6 }, { word: 'Find', start: 88.18, end: 88.48 }, { word: 'me', start: 88.48, end: 88.8 }, { word: 'say', start: 117.8, end: 118.3 }]);
+  assert.deepEqual(glitch.flatMap(p => p.words.map(w => `${w.word}@${w.start}`)), ['I@80', 'loud@82', 'hearts.@86.52', 'Find@88.18', 'me@88.48', 'Funny@117.4'],
+    'zero-length and end-less words dropped, the re-transcribed 80–82 s dropped, a stray word ahead does not swallow 88 s on');
   const dir = scratch('words'); const f = join(dir, 'v.wav'); writeFileSync(f, 'x');
   try {
     const ok = await vocalWordTimes(f, { run: async () => words });

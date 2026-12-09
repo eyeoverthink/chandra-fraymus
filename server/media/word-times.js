@@ -63,8 +63,23 @@ function pyEnv(cfg) {
  * Words with no letters are dropped; times are made monotonic and each word at least 0.05 s long. Pure.
  */
 export function phrasesOf(words, { gap = PHRASE_GAP, maxWords = PHRASE_MAX_WORDS } = {}) {
-  const ws = (words || []).filter(w => /[a-z0-9]/i.test(String(w.word || '')) && Number.isFinite(+w.start)).map(w => ({ word: String(w.word).trim(), start: +w.start, end: Math.max(+w.start + 0.05, Number.isFinite(+w.end) ? +w.end : +w.start + 0.3) }));
-  for (let i = 1; i < ws.length; i++) if (ws[i].start < ws[i - 1].start) ws[i].start = ws[i - 1].start;
+  // Whisper's long-form chunking can emit a garbage run (R9 real run, "Paper Satellites" at 87.7 s: six zero-length
+  // words stamped 117.52 s, then the 80–87 s chunk transcribed AGAIN): words with no length or no end are dropped, and
+  // the rest are put in time order and every word that starts before the last kept word ended (a re-transcribed
+  // overlap) is dropped, so a stray word stamped far ahead cannot swallow the stretch transcribed after it
+  const valid = [];
+  for (const [i, w] of (words || []).entries()) {
+    const s = Number(w?.start), e = w?.end == null ? NaN : Number(w.end);
+    if (!/[a-z0-9]/i.test(String(w?.word || '')) || !Number.isFinite(s) || !Number.isFinite(e) || e - s < 0.02) continue;
+    valid.push({ w, s, e, i });
+  }
+  valid.sort((a, b) => a.s - b.s || a.i - b.i);
+  const ws = [];
+  for (const { w, s, e } of valid) {
+    const last = ws[ws.length - 1];
+    if (last && s < last.end - 0.05) continue;
+    ws.push({ word: String(w.word).trim(), start: last ? Math.max(s, last.start) : s, end: Math.max(s + 0.05, e) });
+  }
   const out = []; let cur = null;
   for (const w of ws) {
     if (!cur || w.start - cur.end >= gap || cur.words.length >= maxWords) { cur = { start: w.start, end: w.end, words: [] }; out.push(cur); }
