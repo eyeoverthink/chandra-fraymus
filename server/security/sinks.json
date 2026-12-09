@@ -1,0 +1,14 @@
+{
+  "note": "Call names whose first argument chooses a server-side HTTP destination. Regex fragments, joined with |.",
+  "ssrf": [
+    "fetch",
+    "axios(?:\\.(?:get|post|put|delete|request|head|patch))?",
+    "got(?:\\.(?:get|post|stream))?",
+    "needle",
+    "superagent\\.\\w+",
+    "request",
+    "(?:https?|http2)\\.(?:get|request)",
+    "undiciFetch",
+    "ky(?:\\.\\w+)?"
+  ]
+}

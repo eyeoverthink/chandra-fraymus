@@ -88,6 +88,8 @@ import {
   ocrRecognize, ocrStatus, listOCRFiles,
 } from '../media/ocr-engine.js';
 
+import { scanRepo } from '../security/scan.js';
+
 const now = () => Date.now();
 const clip = (s, n = 8000) => s.length > n ? s.slice(0, n) + '...[truncated]' : s;
 const string = (maxLength, extra = {}) => ({ type: 'string', maxLength, ...extra });
@@ -641,6 +643,32 @@ export function createFleetTools({ workflowStore }) {
         const latest = listReaRuns({ limit: 1 })[0];
         ledger.record('rea.start', { runId: latest?.id, target: String(params.target).slice(0, 120) }, 'fleet');
         return { started: true, runId: latest?.id || null, note: 'Collecting facts and running 8 stages; call rea_run with mode "status" and this runId in a few minutes.' };
+      },
+    },
+    {
+      name: 'security.scan',
+      group: 'security',
+      risk: 'safe',
+      readOnly: true,
+      effect: 'read',
+      description: 'Scan a folder (a repo) for code-level security issues and return findings by severity: SQL/NoSQL/command injection, path traversal, SSRF, eval, XSS, hard-coded secrets, JWT mistakes, missing auth on write routes, and vulnerable locked dependencies (offline snapshot). Read-only: it never runs the scanned code and never writes. Pass sarif:true for the full SARIF 2.1.0 document.',
+      parameters: object({
+        path: string(1000, { description: 'Folder to scan' }),
+        sarif: { type: 'boolean', description: 'Include the full SARIF 2.1.0 document (large)' },
+        includeTests: { type: 'boolean', description: 'Also scan test folders and test files' },
+      }, ['path']),
+      execute: async ({ args = {} } = {}) => {
+        const r = scanRepo(String(args.path || ''), { includeTests: args.includeTests === true });
+        return {
+          summary: r.summary,
+          counts: r.counts,
+          byRule: r.byRule,
+          stats: r.stats,
+          notes: r.notes,
+          findings: r.findings.slice(0, 200).map(f => ({ severity: f.severity, rule: f.ruleId, file: f.file, line: f.line, message: f.message })),
+          truncated: r.findings.length > 200,
+          ...(args.sarif === true ? { sarif: r.sarif } : {}),
+        };
       },
     },
     {
