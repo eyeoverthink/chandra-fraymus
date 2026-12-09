@@ -44,7 +44,7 @@ across after before behind between through during until while as than then like 
 there here who whom whose which what when where why how all any both each every few more most other some such no not only own same too very just also even ever never always often still again once
 is are was were be been being am do does did done doing have has had having get gets got getting make makes made making take takes took taking let lets keep keeps kept give gives gave go goes went gone going
 come comes came coming see sees saw seen hear hears heard say says said know knows knew think thinks thought want wants feel feels felt find finds found need needs stop stops stopped start starts
-fold folds folded turn turns turned bring brings brought hold holds held matter matters run runs ran fade fades faded meet meets met carry carries carried shine shines play plays use uses used
+follow follows followed put puts goes way ways thing things lot fold folds folded turn turns turned bring brings brought hold holds held matter matters run runs ran fade fades faded meet meets met carry carries carried shine shines play plays use uses used
 can could will would shall should may might must new old good great best better big small little long short high low loud quiet soft hard easy fast slow right left real true full
 single whole every-day everyday today tonight tomorrow yesterday now later soon one two three four five six seven eight nine ten hundred thousand first last next ready
 s t ll ve re d m don won can't won't don't it's that's let's`.split(/\s+/));
