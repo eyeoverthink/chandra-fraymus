@@ -11,13 +11,21 @@
 //     rewrite or a "create X" step gets (r7 P1: retry and fix prompts never exceed fixPromptCap characters).
 import path from 'node:path';
 import * as fs from 'node:fs/promises';
+import { readdirSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 const clip = (text, n) => { const s = String(text ?? ''); return s.length > n ? `${s.slice(0, n)}\n…[${s.length - n} more characters]` : s; };
 
 // ── starter project ───────────────────────────────────────────────────────────────────────────────────
 
-/** 'express' (packages allowed and the spec names Express), 'node-http' (an HTTP API) or 'library' (no server). */
+/** Opt-in starter templates (request.template). R8 P3: 'fullstack'. */
+export const STARTER_TEMPLATES = ['fullstack'];
+/**
+ * 'fullstack' (opted in with request.template), 'express' (packages allowed and the spec names Express), 'node-http'
+ * (an HTTP API) or 'library' (no server).
+ */
 export function starterKind(request) {
+  if (request?.template === 'fullstack') return 'fullstack';
   const spec = String(request?.spec ?? '');
   if (request?.installDependencies && /\bexpress\b/i.test(spec)) return 'express';
   if (/\bhttp\b|\bapi\b|endpoint|route|server|\b(?:GET|POST|PUT|PATCH|DELETE)\s+\//i.test(spec)) return 'node-http';
@@ -134,9 +142,36 @@ test('hello greets by name', () => {
 });
 `;
 
-/** The starter files for a build, by relative path. Pure. */
+// ── R8 P3: the opt-in full-stack starter (server/agent/templates/fullstack) ──────────────────────────────────────────
+// A React single page served by the app (public/), node:sqlite storage, session-cookie login with scrypt-hashed
+// passwords and admin/member/viewer roles, a Stripe TEST-mode webhook stub that checks the signature with a test secret,
+// .github/workflows/ci.yml and a Dockerfile. Built-ins only, so its tests run under the no-network sandbox.
+export const FULLSTACK_TEMPLATE_DIR = fileURLToPath(new URL('./templates/fullstack/', import.meta.url));
+let fullstackCache = null;
+/** The full-stack template files by relative path (read once from FULLSTACK_TEMPLATE_DIR). */
+export function fullstackTemplateFiles() {
+  if (fullstackCache) return { ...fullstackCache };
+  const out = {};
+  const walk = rel => {
+    for (const entry of readdirSync(path.join(FULLSTACK_TEMPLATE_DIR, ...rel.split('/').filter(Boolean)), { withFileTypes: true })) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(child);
+      else if (entry.isFile()) out[child] = readFileSync(path.join(FULLSTACK_TEMPLATE_DIR, ...child.split('/')), 'utf8').replace(/\r\n/g, '\n');
+    }
+  };
+  walk('');
+  fullstackCache = out;
+  return { ...out };
+}
+function fullstackPackageJson(name) {
+  return `${JSON.stringify({ name: slug(name), version: '0.1.0', private: true, type: 'module', engines: { node: '>=22.13' },
+    scripts: { start: 'node src/server.js', test: 'node --test' } }, null, 2)}\n`;
+}
+
+/** The starter files for a build, by relative path. Pure (the full-stack template is read from disk once). */
 export function starterFiles(request, { name } = {}) {
   const kind = starterKind(request), entry = appEntry(request?.spec);
+  if (kind === 'fullstack') return { kind, entry: 'src/app.js', files: { 'package.json': fullstackPackageJson(name ?? request?.project), ...fullstackTemplateFiles() } };
   const pkg = { name: slug(name ?? request?.project), version: '0.1.0', private: true, type: 'module',
     scripts: { ...(kind === 'library' ? {} : { start: 'node src/server.js' }), test: 'node --test' },
     ...(kind === 'express' ? { dependencies: { express: '^4.21.2' } } : {}) };
@@ -164,9 +199,44 @@ export async function writeStarterProject(cwd, request, options = {}) {
   return { kind, entry, written, kept };
 }
 
+/** The full-stack starter's support modules: the model adds to them at most, never removes what they export. */
+export const FULLSTACK_GUARDED = ['src/http.js', 'src/auth.js', 'src/stripe.js'];
+/**
+ * R8 P3 bench: the model rewrote src/auth.js / src/http.js / src/stripe.js from scratch, dropping exports that src/app.js
+ * and the tests import. After each attempt of a full-stack build, a guarded module that lost one of the starter's exports
+ * is put back to the starter's content (regular files only; never through a link). Returns [{ file, lost }].
+ */
+export async function guardStarterExports(cwd, { kind } = {}) {
+  if (kind !== 'fullstack') return [];
+  const template = fullstackTemplateFiles(), out = [];
+  for (const rel of FULLSTACK_GUARDED) {
+    const absolute = path.join(cwd, ...rel.split('/'));
+    let current = null;
+    try { const st = await fs.lstat(absolute); if (!st.isFile()) continue; current = await fs.readFile(absolute, 'utf8'); } catch { current = null; }
+    const want = exportsOf(template[rel]).names;
+    const have = current === null ? new Set() : exportsOf(current).names;
+    const lost = [...want].filter(n => !have.has(n));
+    if (!lost.length) continue;
+    try { await fs.lstat(path.dirname(absolute)).then(st => { if (!st.isDirectory()) throw new Error('not a folder'); }); }
+    catch { continue; }
+    await fs.writeFile(absolute, template[rel]);
+    out.push({ file: rel, lost });
+  }
+  return out;
+}
+
+export const FULLSTACK_NOTE =`STARTER PROJECT (full-stack, written by the builder; these files EXIST, workspace.read them and EDIT them, do not recreate them):
+- src/app.js: createApp({ dbPath = ':memory:', webhookSecret }) returns an http.Server (not listening). Add the spec's routes at "the spec's routes go here" with router.get/post/put/patch/delete(path, handler, { roles }); handler(req, res, { params, query, user, db }) uses readJson(req), sendJson(res, status, body) and throw new HttpError(status, message). { roles: ['admin','member'] } gives 401 without login and 403 for other roles. Stripe events: fill the onEvent(event) callback (synchronous).
+- src/db.js: node:sqlite (DatabaseSync, synchronous: db.prepare(sql).run/get/all). Add the spec's CREATE TABLE IF NOT EXISTS statements to SCHEMA; transaction(db, fn) for all-or-nothing writes.
+- src/auth.js: POST /api/register {username,password} (first user admin, later users member; password >= 8 chars), POST /api/login (sets the HttpOnly "sid" session cookie), POST /api/logout, GET /api/me, PUT /api/users/:username/role {role} (admin only); roles admin, member, viewer. Keep these routes.
+- src/stripe.js: verifyStripeSignature / signStripePayload (TEST secret), POST /webhooks/stripe (400 on a bad signature, each event id handled once).
+- src/http.js: HttpError, readJson, sendJson, requireString, requirePositiveInt, createRouter. public/index.html + public/app.js: the React page. test/app.test.js: node:test examples with a call() helper and login(); every createApp() has its own empty database.
+Keep "type":"module", the createApp() export and the starter's routes.`;
+
 /** The line every milestone prompt carries about the starter. */
 export function starterNote(starter) {
   if (!starter?.written?.length && !starter?.kept?.length) return '';
+  if (starter.kind === 'fullstack') return FULLSTACK_NOTE;
   const files = [...(starter.written ?? []), ...(starter.kept ?? [])];
   const what = starter.kind === 'library' ? `${starter.entry} (an example export)` : `${starter.entry} (createApp() with readJson/readBody/sendJson helpers and a 404 fallback)${files.includes('src/server.js') ? ', src/server.js (run script: npm start)' : ''}`;
   return `STARTER PROJECT: the builder already wrote package.json ("type":"module", test script "node --test"), ${what} and test/app.test.js (a node:test example). These files EXIST: workspace.read them and EDIT them (workspace.replace, or workspace.write with overwrite:true). Do not recreate them from scratch; keep "type":"module" and the createApp() export.`;
