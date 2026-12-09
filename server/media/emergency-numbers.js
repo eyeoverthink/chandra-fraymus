@@ -24,8 +24,14 @@
 //   - MA: 15 (Protection civile: ambulance and fire); 112 from mobiles. TN: 190 SAMU. EG: 123 ambulance.
 //   - AE: 998 ambulance. SA: 997 ambulance. IL: 101 (Magen David Adom). TR: 112 (single number since 2021).
 //   - IN: 112 (national), 108 ambulance in most states. BR: 192 SAMU. AR: 107 ambulance. CL: 131. CO: 123. PE: 106 SAMU.
+//   - Round 10 (A7, 2026-12-09), added for the languages the clinic triage now reads: RU 103 ambulance (112 from mobiles),
+//     UA 103 (112), BY 103, KZ 103 (112), TH 1669 (National Institute for Emergency Medicine), VN 115, ID 119 (112 also routes),
+//     MY 999 (112 from mobiles), PH 911 (national), PK 1122 (Rescue 1122, where operating), BD 999, LK 1990 (Suwa Seriya),
+//     NP 102, IR 115, IQ 122, JO 193, LB 140 (Red Cross), QA 999, KW 112, DZ 14, UG 999 (112), ET 907, EC 911, VE 171, UY 911,
+//     CR 911, PA 911, DO 911, GT 128, BO 118, GE 112, AM 103, AL 127, RS 194, BA 124, ME 124, MK 194.
 // UNCERTAIN (read again before a client launch in these countries): TZ (112 roll-out still incomplete in rural
-// regions; 114/115 also published), EG, TN, CO. They are still only samples: each line is confirmed by a person.
+// regions; 114/115 also published), EG, TN, CO, and the round-10 additions PK, IQ, DZ, ET, VE, BO, GT, AL, BA, ME, MK
+// (regional or recently changed services). They are still only samples: each line is confirmed by a person.
 
 /** country (ISO 3166-1 alpha-2) → numbers for a medical emergency, most specific first. */
 export const EMERGENCY_NUMBERS = {
@@ -42,6 +48,11 @@ export const EMERGENCY_NUMBERS = {
   // Africa and the Middle East
   KE: ['999', '112'], TZ: ['112'], ZA: ['10177', '112'], NG: ['112'], GH: ['112'], MA: ['15', '112'], TN: ['190'], EG: ['123'],
   AE: ['998'], SA: ['997'], IL: ['101'],
+  // round 10 (A7): Eastern Europe, Central / South / South-East Asia, the Middle East, Latin America, the Balkans
+  RU: ['103', '112'], UA: ['103', '112'], BY: ['103'], KZ: ['103', '112'], GE: ['112'], AM: ['103'], AL: ['127'], RS: ['194', '112'], BA: ['124'], ME: ['124', '112'], MK: ['194', '112'],
+  TH: ['1669'], VN: ['115'], ID: ['119', '112'], MY: ['999', '112'], PH: ['911'], PK: ['1122'], BD: ['999'], LK: ['1990'], NP: ['102'],
+  IR: ['115'], IQ: ['122'], JO: ['193'], LB: ['140'], QA: ['999'], KW: ['112'], DZ: ['14'], UG: ['999', '112'], ET: ['907'],
+  EC: ['911'], VE: ['171'], UY: ['911'], CR: ['911'], PA: ['911'], DO: ['911'], GT: ['128'], BO: ['118'],
 };
 
 /** The numbers for one country, or null when the table does not know it. */

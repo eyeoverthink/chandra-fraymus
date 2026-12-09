@@ -54,9 +54,16 @@ const DATE_SRC = [
   String.raw`(?<![\d.])(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|[12]\d|3[01])[-/.](?:19|20)?\d{2}(?!\d|\.\d)`, // 03/07/1984, 7.3.84
   String.raw`\b(?:${MONTHS})\.?\s+(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}\b`,      // March 7, 1984
   String.raw`\b(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\s+(?:of\s+)?(?:${MONTHS})\.?,?\s+(?:19|20)\d{2}\b`, // 7 March 1984
+  // round-10 (A7): 1990年4月1日 (Chinese, Japanese), 1990년 4월 1일 (Korean)
+  String.raw`(?<!\d)(?:19|20)\d{2} ?[年년] ?(?:0?[1-9]|1[0-2]) ?[月월] ?(?:0?[1-9]|[12]\d|3[01]) ?[日일]`,
 ];
 const DATE_RE = () => new RegExp(DATE_SRC.join('|'), 'gi');
 const DOB_CTX = /(?:\b(?:dob|d\.o\.b\.?|born(?:\s+on)?|birth\s*date|date\s+of\s+birth|birthday|fecha\s+de\s+nacimiento|nacimiento)\b|naci(?:ó|o)?\s+el|nací\s+el|"(?:dob|birth_?date|date_?of_?birth|birthday)"\s*)[\s:#"-]*$/i;
+
+// round-10 (A7): "geboren am 12.03.1985", "né le 18.09.1969", "nato il", "nascido em", "doğum tarihi" ... a date after a birth word
+// in German, Dutch, French, Italian, Portuguese, Turkish, Polish, Russian, Ukrainian, the Nordic languages, Vietnamese,
+// Indonesian, Chinese, Japanese, Korean, Arabic, Hindi, Thai, Hebrew, Persian, Greek and Bengali is a date of birth.
+const DOB_CTX_MORE = new RegExp(String.raw`(?:(?<![\p{L}])(?:geboren(?:\s+(?:am|op|im))?|geb\.?(?:[\s-]*datum)?|geburtsdatum|geburtstag|geburtsjahr|geboortedatum|geboortedag|n[ée]e?(?:\s+le)?|date\s+de\s+naissance|naissance|nat[oa](?:\s+il)?|data\s+di\s+nascita|nascid[oa](?:\s+em)?|data\s+de\s+nascimento|nascimento|nacid[oa](?:\s+el)?|nació|fecha\s+de\s+nac(?:imiento)?\.?|do[gğ]um\s+tarihi|do[gğ]du|data\s+urodzenia|urodzon[ya]|ur\.|дата\s+рождения|родил(?:ся|ась)|д\.\s?р\.|дата\s+народження|народив(?:ся|лася)|ng[àa]y\s+sinh|tanggal\s+lahir|lahir|f[øo]dselsdato|f[øo]dt|f[öo]dd|f[öo]delsedatum|syntym[äa]aika|sz[üu]let[ée]si\s+d[áa]tum|data\s+na[șs]terii|datum\s+narozen[íi]|narozen[ay]?|ημερομηνία\s+γέννησης|γεννήθηκε)|生年月日|出生年月日|出生日期|出生日|出生|生日|誕生日|생년월일|출생|تاريخ\s+(?:ال)?ميلاد|مواليد|ولد|ولدت|जन्म\s?(?:तिथि|तारीख|दिनांक)|जन्मतिथि|วันเกิด|תאריך\s+לידה|נולד|تاریخ\s+تولد|متولد|জন্ম\s?তারিখ)(?:\s+(?:is|was|ist|war|est|é|es|è|är|er|on))?[\s:：#"'()-]*$`, 'iu');
 
 const EXTRA = [
   // SSNs written with spaces or dots (the membrane wants dashes or a bare run); detection runs on NFKC-folded text
@@ -283,6 +290,71 @@ function r9Spans(s, mode) {
   }
   return out;
 }
+// ---- round-10 (A7, 2026-12-09): the Brazilian CPF, street addresses with a house number, names written in Chinese, Japanese
+// or Korean after a name word. All linear (bounded windows, no nested quantifiers).
+/** CPF check digits (the two last digits of 11, modulus 11); an all-equal run is not a CPF. */
+export function cpfValid(d) {
+  const x = String(d).replace(/\D/g, '');
+  if (x.length !== 11 || /^(\d)\1{10}$/.test(x)) return false;
+  for (const n of [9, 10]) { let sum = 0; for (let i = 0; i < n; i++) sum += Number(x[i]) * (n + 1 - i); const r = (sum * 10) % 11; if ((r === 10 ? 0 : r) !== Number(x[n])) return false; }
+  return true;
+}
+const CPF_RE = /(?<![\p{L}\p{N}.\-])(\d{3})([.\-\s]?)(\d{3})([.\-\s]?)(\d{3})([.\-\s]?)(\d{2})(?![\p{L}\p{N}]|[.\-]\d)/gu;
+const CPF_LABEL = /(?:\bcpf\b|c\.p\.f|cadastro\s+de\s+pessoas?\s+f[ií]sicas?|documento\s+(?:de\s+)?identifica[cç][aã]o)/i;
+const STREET_SUFFIX = String.raw`(?:stra(?:ß|ss)e|str\.?|straat|weg|allee|platz|gasse|laan|gracht|steeg|kade|plein|vej|gade|gatan|gata|vägen|vagen|veien|katu|ulica|utca)`;
+const POST_CITY = String.raw`(?:,?\s*(?:\d{4,5}(?:\s?[A-Z]{2})?|[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})\s+\p{Lu}[\p{L}'’.-]+(?:[ -]\p{Lu}[\p{L}'’.-]+)?)?`;
+const ADDR_SUFFIXED = new RegExp(String.raw`(?<![\p{L}\p{N}])[\p{L}'’.-]{2,30}${STREET_SUFFIX}\s*\d{1,4}\s?[a-z]?(?:\s?[-/]\s?\d{1,4}[a-z]?)?(?![\p{L}\p{N}])${POST_CITY}`, 'giu');
+const STREET_WORD = String.raw`(?:via|viale|corso|piazza|piazzale|vicolo|calle|avenida|avda\.?|paseo|plaza|carrer|rua|travessa|largo|praça|praca|rue|avenue|boulevard|chemin|impasse|quai|ulica|ul\.|ulice|strada|bulevardul)`;
+const ADDR_PREFIXED = new RegExp(String.raw`(?<![\p{L}\p{N}])${STREET_WORD}\s+(?:(?:de|del|della|dei|di|da|das|dos|do|des|la|le|les|el|los|las|d['’]|l['’])\s*){0,2}[\p{L}'’.-]+(?:\s+[\p{L}'’.-]+){0,2}?,?\s*(?:n[ºo°.]?\s*)?\d{1,4}\s?[a-z]?(?![\p{L}\p{N}])${POST_CITY}`, 'giu');
+const ADDR_NUMFIRST = new RegExp(String.raw`(?<![\p{L}\p{N}.,/-])\d{1,4}\s?[a-z]?,?\s+(?:bis\s+)?${STREET_WORD}\s+(?:(?:de|du|des|la|le|les|d['’]|l['’])\s*){0,2}[\p{L}'’.-]+(?:\s+[\p{L}'’.-]+){0,2}`, 'giu');
+const ADDR_EN = /(?<![\p{L}\p{N}.,/-])\d{1,5}[A-Za-z]?\s+(?:\p{Lu}[\p{L}'’.-]*\s+){1,3}(?:[Ss]treet|[Ss]t\.?|[Rr]oad|[Rr]d\.?|[Aa]venue|[Aa]ve\.?|[Ll]ane|[Ll]n\.?|[Dd]rive|[Dd]r\.?|[Bb]oulevard|[Bb]lvd\.?|[Cc]ourt|[Cc]t\.?|[Ww]ay|[Pp]lace|[Pp]l\.?|[Tt]errace|[Cc]lose|[Cc]rescent|[Hh]ighway|[Hh]wy\.?|[Ss]quare|[Ss]q\.?)(?![\p{L}\p{N}])/gu;
+const KANJI = String.raw`[\u3400-\u4dbf\u4e00-\u9fff々〆]`;
+const JA_LABEL = String.raw`(?:患者(?:名|さん|様|氏)?|お名前|ご氏名|氏名|名前|私の名前|わたしの名前|僕の名前|担当者名|ご本人|本人|契約者|申込者|被保険者|保護者|お子様|お子さん|息子さん|娘さん|奥様|ご主人)`;
+const JA_NAME = new RegExp(String.raw`${JA_LABEL}\s*(?:[はがを:：、]\s*|\s+)(${KANJI}{2,4}(?:\s?${KANJI}{1,3})?|[\u30a1-\u30fc]{2,10}(?:\s?[\u30a1-\u30fc]{2,10})?)`, 'gu');
+const CJK_NOT_NAME = new Set(['情報', '番号', '名前', '氏名', '住所', '年齢', '症状', '診察', '予約', '診断', '病院', '家族', '本人', '状態', '記録', '履歴', '一覧', '性別', '生年月日', '電話', '電話番号', '連絡先', '全員', '変更', '確認', '登録', '教えて', '정보', '번호', '이름', '성함', '성명', '상태', '증상', '진료', '예약', '기록', '가족', '본인', '보호자', '문의', '목록', '명단',
+  '患者', '病人', '情况', '资料', '信息', '电话', '住址', '年龄', '症状', '病情', '家属', '本人']);
+const ZH_LABEL_EXPLICIT = String.raw`(?:我的名字是|我的名字叫|我名叫|名叫|叫做|姓名为|姓名是|姓名|患者姓名|病人姓名|患者名|病人名|名字叫|名字是|联系人姓名|联系人)`;
+const ZH_LABEL_VERB = String.raw`(?:我叫|患者叫|病人叫|病患叫|孩子叫|儿子叫|女儿叫|妈妈叫|爸爸叫|丈夫叫|妻子叫)`;
+const ZH_NAME = new RegExp(String.raw`(${ZH_LABEL_EXPLICIT}|${ZH_LABEL_VERB})\s*[:：]?\s*([\u4e00-\u9fff]{2,4})`, 'gu');
+const ZH_SURNAMES = new Set('王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾萧田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤欧司上诸慕容'.split(''));
+const CJK_IN_BRACKETS = /(?<=\p{Lu}[\p{Ll}'’-]{1,30})\s*[（(]\s*([\u3400-\u9fff々ぁ-ヿ가-힣]{2,6}(?:\s?[\u3400-\u9fff々ぁ-ヿ가-힣]{1,4})?)\s*[）)]/gu;
+const KO_END = String.raw`(?=\s*(?:씨|님|입니다|이에요|예요|이라고|께|에게|의|은|는|이|가|을|를|$|[,.!?。、:：]))`;
+const KO_LABEL = new RegExp(String.raw`(?:환자\s*(?:이름|성함|성명)?|이름|성함|성명|보호자)\s*(?:은|는|:|：)?\s*([가-힣]{2,4}?)${KO_END}`, 'gu');
+const KO_SURNAMES = new Set('김이박최정강조윤장임한오서신권황안송류전홍고문양손배백허유남심노하곽성차주우구민나진지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국어은편용예경봉사부'.split(''));
+const KO_FORM_WORD = new Set(['동의서', '동의', '정보', '서류', '확인', '문의', '연락', '번호', '주소', '목록', '상태', '기록', '진료', '예약', '검사', '결과', '서명', '관계', '신분증', '증상', '병원', '가족', '본인', '보호자']);
+const KO_SELF = new RegExp(String.raw`(?:저는|저의 이름은|제 이름은|제 성함은)\s*([가-힣]{2,3}?)(?=입니다|이에요|예요|이라고|이고요|이구요)`, 'gu');
+const KO_NOT_NAME = new Set(['환자', '학생', '의사', '보호자', '직원', '고객', '손님', '간호사', '선생님', '엄마', '아빠']);
+function r10Spans(s, mode, names = true) {
+  const out = [];
+  const win = start => s.slice(Math.max(0, start - LABEL_WINDOW), start);
+  const push = (start, end, type) => out.push({ start, end, type, value: s.slice(start, end) });
+  // Brazilian CPF: valid check digits in the usual 123.456.789-09 form, or any form next to a CPF label
+  if (/\d{3}[.\-\s]?\d{3}[.\-\s]?\d{3}[.\-\s]?\d{2}/.test(s)) for (const m of s.matchAll(CPF_RE)) {
+    const digits = m[1] + m[3] + m[5] + m[7];
+    const strict = m[2] === '.' && m[4] === '.' && m[6] === '-';
+    if ((cpfValid(digits) && strict) || CPF_LABEL.test(win(m.index))) push(m.index, m.index + m[0].length, 'SSN');
+  }
+  // street + house number
+  if (/\d/.test(s)) {
+    for (const re of [ADDR_SUFFIXED, ADDR_PREFIXED, ADDR_NUMFIRST, ADDR_EN]) for (const m of s.matchAll(re)) push(m.index, m.index + m[0].length, 'ADDRESS');
+  }
+  if (names) {
+    if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]/.test(s)) for (const m of s.matchAll(CJK_IN_BRACKETS)) { const v = m[1]; const st = m.index + m[0].indexOf(v); push(st, st + v.length, 'NAME'); }
+    if (/[\u3040-\u30ff\u3400-\u9fff]/.test(s)) {
+      for (const m of s.matchAll(JA_NAME)) { const v = m[1]; if (!CJK_NOT_NAME.has(v.replace(/\s/g, ''))) { const st = m.index + m[0].length - v.length; push(st, st + v.length, 'NAME'); } }
+      for (const m of s.matchAll(ZH_NAME)) {
+        const v = m[2];
+        if (CJK_NOT_NAME.has(v) || !ZH_SURNAMES.has(v[0])) continue;
+        const st = m.index + m[0].length - v.length; push(st, st + v.length, 'NAME');
+      }
+    }
+    if (/[가-힣]/.test(s)) {
+      for (const m of s.matchAll(KO_LABEL)) { const v = m[1]; if (!CJK_NOT_NAME.has(v) && !KO_NOT_NAME.has(v) && !KO_FORM_WORD.has(v) && KO_SURNAMES.has(v[0])) { const st = m.index + m[0].length - v.length; push(st, st + v.length, 'NAME'); } }
+      for (const m of s.matchAll(KO_SELF)) { const v = m[1]; if (!KO_NOT_NAME.has(v) && !KO_FORM_WORD.has(v)) { const st = m.index + m[0].length - v.length; push(st, st + v.length, 'NAME'); } }
+    }
+  }
+  return out;
+}
 const NOT_PHI_PREFIX = /^(?:ORD|ORDER|INV|TKT|TCK|PO|SO|REF|SKU|RMA|SHP|TRK|BKG|CNF|APT|APPT)[-#]/i;
 const UPS_TRACKING = /\b1Z[0-9A-Z]{16}\b/g;
 // (review I3: "po" and "suivi" removed — "po 943 476 5919", "suivi du patient …" are not order labels)
@@ -355,7 +427,35 @@ const ID_KEY = /"((?:mrn|medical_?record(?:_?(?:number|no|id))?|chart_?(?:number
 function foldNfkc(s) {
   let out = '';
   for (const ch of s) { const f = ch.normalize('NFKC'); out += (f.length === ch.length ? f : ch); }
-  return out.replace(/[\u00a0\u2000-\u200b\u202f\u205f\u3000]/g, ' ');
+  // round-10 (A7): a zero-width character used to become a space, which split "536<ZWSP>-22-4471"; it is dropped now
+  return out.replace(ZERO_WIDTH_G, '').replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, ' ');
+}
+const ZERO_WIDTH_G = /[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g;
+// identifiers written one digit at a time ("5 3 6 2 2 4 4 7 1", "5 3 6 - 2 2 - 4 4 7 1") and labels written one letter at a time
+// ("S S N"): the spaces inside are closed for detection (spans are mapped back to the text as written)
+const SPACED_DIGITS = /(?<![\p{L}\p{N}])\d(?: {1,2}(?:[-./] ?)?\d){5,}(?![\p{L}\p{N}])/gu;
+const SPACED_LETTERS = /(?<![\p{L}\p{N}])[A-Za-z](?: [A-Za-z]){2,3}(?![\p{L}\p{N}])/gu;
+const SPELLED_LABELS = new Set(['SSN', 'MRN', 'DOB', 'NHS', 'CPF', 'NIE', 'DNI', 'NIR', 'NSS', 'PHN', 'NIF', 'BSN', 'CHI', 'KVNR', 'IBAN', 'CVV', 'CVC']);
+/** `{ s, map }`: the text detection reads, and for each of its characters the index in `orig` (map has one more entry, the end).
+ *  `map` is null when nothing was dropped (then `s` lines up with `orig` character for character). */
+function foldMap(orig) {
+  let del = null;
+  const drop = i => { (del ??= new Uint8Array(orig.length))[i] = 1; };
+  for (const m of orig.matchAll(ZERO_WIDTH_G)) drop(m.index);
+  // the spaces inside a run of single digits and inside a spelled-out label (looked for in the text without zero-width characters)
+  const bare = del ? orig.replace(ZERO_WIDTH_G, '\u0000') : orig;
+  if (/\d {1,2}[-./\d]/.test(bare)) for (const m of bare.matchAll(SPACED_DIGITS)) for (let i = 0; i < m[0].length; i++) if (m[0][i] === ' ') drop(m.index + i);
+  if (/(?:^|[^\p{L}\p{N}])[A-Za-z] [A-Za-z] [A-Za-z]/u.test(bare)) for (const m of bare.matchAll(SPACED_LETTERS)) if (SPELLED_LABELS.has(m[0].replace(/ /g, '').toUpperCase())) for (let i = 0; i < m[0].length; i++) if (m[0][i] === ' ') drop(m.index + i);
+  if (!del) return { s: foldNfkc(orig), map: null };
+  const keptChars = [], map = [];
+  for (let i = 0; i < orig.length; i++) if (!del[i]) { keptChars.push(orig[i]); map.push(i); }
+  map.push(orig.length);
+  return { s: foldNfkc(keptChars.join('')), map };
+}
+/** Spans found in the folded text, moved back onto the original text. */
+function remapSpans(spans, map, orig) {
+  if (!map) return spans;
+  return spans.map(sp => { const start = map[sp.start], end = sp.end > sp.start ? map[sp.end - 1] + 1 : start; return { ...sp, start, end, value: orig.slice(start, end) }; });
 }
 /** The name words at the start of `words` (stop at the first word that is not a name). */
 // a capitalised word right after an introduction or a relation word is a name even when it is also a common word
@@ -409,6 +509,8 @@ export function subjectNameTerms(subject, { variants = false } = {}) {
   for (const n of names.filter(Boolean).map(String)) {
     const full = n.trim().replace(/\s+/g, ' ');
     if (full.length >= 2) out.add(full);
+    // round-10 (A7): "Lindqvist-Amari" is also written "lindqvist amari" and "Lindqvist" / "Amari" alone
+    if (/[-‐‑–]/.test(full)) { out.add(full.replace(/[-‐‑–]+/g, ' ')); for (const h of full.split(/[\s\-‐‑–]+/)) if (h.replace(/\.$/, '').length >= 3 && !NOT_NAME.has(h)) out.add(h.replace(/\.$/, '')); }
     const parts = full.split(' ');
     for (const part of parts) if (part.replace(/\.$/, '').length >= 3 && !NOT_NAME.has(part)) out.add(part.replace(/\.$/, ''));
     if (!variants) continue;
@@ -520,7 +622,8 @@ export function detectPhi(text, opts = {}) {
   // review I4: a secret can be longer than the overlap (a 1.7 KB PEM key, a 900-character JWT); the secret, URL and IBAN
   // detectors are linear and bounded, so they read the whole text, and only the rest is chunked
   const WHOLE = ['SECRET', 'URL', 'IBAN'];
-  const spans = detectMembrane(foldNfkc(orig), { only: WHOLE });
+  const fm = foldMap(orig);
+  const spans = remapSpans(detectMembrane(fm.s, { only: WHOLE }), fm.map, orig);
   for (const [a, b] of chunkRanges(orig.length)) {
     for (const sp of detectPhiWhole(orig.slice(a, b), { ...opts, skipMembrane: WHOLE })) {
       // a span that touches the end of a chunk (not the text) may be cut: the next chunk, which starts OVERLAP earlier
@@ -534,9 +637,9 @@ export function detectPhi(text, opts = {}) {
 function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true, skipMembrane = null } = {}) {
   const orig = String(text ?? '');
   // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
-  const s = foldNfkc(orig);
+  const { s, map } = foldMap(orig);
   const mem = detectMembrane(s, { skip: skipMembrane });
-  const spans = (s === orig ? mem : mem.map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }))).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp)
+  const spans = (s === orig || map ? mem : mem.map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }))).map(sp => sp.type === 'PERSON' ? { ...sp, type: 'NAME' } : sp)
     .filter(sp => !epochMsNotCard(s, sp));
   for (const [type, re, group] of EXTRA) {
     re.lastIndex = 0;
@@ -552,6 +655,7 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   spans.push(...r7Spans(s, mode));
   spans.push(...r8Spans(s));
   spans.push(...r9Spans(s, mode));
+  spans.push(...r10Spans(s, mode, names));
   // round-8: order / ticket / tracking numbers are not PHI (ORD-48213, "ticket A12345678", UPS 1Z…): a generic id,
   // member-id or bare-number guess there is dropped unless a health label is near
   for (let i = spans.length - 1; i >= 0; i--) if (notPhiId(s, spans[i])) spans.splice(i, 1);
@@ -597,7 +701,7 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
     }
   }
   for (const m of s.matchAll(DATE_RE())) {
-    const dob = DOB_CTX.test(s.slice(Math.max(0, m.index - 24), m.index));
+    const dob = DOB_CTX.test(s.slice(Math.max(0, m.index - 24), m.index)) || DOB_CTX_MORE.test(s.slice(Math.max(0, m.index - 32), m.index));
     if (dob || mode === 'phi') spans.push({ start: m.index, end: m.index + m[0].length, type: dob ? 'DOB' : 'DATE', value: m[0] });
   }
   INTRO.lastIndex = 0;
@@ -627,6 +731,7 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
     if (last && sp.start < last.end) { if (sp.end > last.end && sp.end - sp.start > last.end - last.start) out[out.length - 1] = sp; continue; }
     out.push(sp);
   }
+  if (map) return remapSpans(out, map, orig);
   return s === orig ? out : out.map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }));
 }
 

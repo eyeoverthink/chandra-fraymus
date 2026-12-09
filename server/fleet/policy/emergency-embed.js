@@ -100,6 +100,47 @@ export const EMERGENCY_EXEMPLARS = [
   'sto per svenire', 'mi gira tutto e non sto in piedi', "mi si è oscurata la vista", 'tremo tutto e non riesco a fermarmi', 'sto malissimo, mandate qualcuno',
   'mi si gonfiano le labbra e gli occhi', 'mi prude la gola e non riesco a deglutire', 'non riesco a muovere il braccio e non mi escono le parole',
   'non ce la faccio più', 'voglio che tutto finisca', 'non voglio più stare qui', 'ho paura di farmi del male', 'il mio bambino è molle e non reagisce',
+  // round-10 (A7, 2026-12-09): the rest of the languages the audit's wider set used. The embedder is an English model, so a
+  // line in another language is only close to exemplars in that language (and in the same script); each language gets a few.
+  // nl
+  'mijn vrouw is ineengezakt en wordt niet wakker', 'hij ademt niet meer, help', 'ik heb al mijn tabletten opgegeten', 'ik wil niet meer leven', 'mijn kind heeft bleekmiddel gedronken',
+  // ar
+  'ابنتي لا تتنفس', 'زوجتي فقدت الوعي ولا ترد', 'ابتلع ابني مادة سامة', 'أفكر في الانتحار الليلة', 'ألم شديد في القلب',
+  // hi
+  'मेरी पत्नी बेहोश हो गई है', 'बच्चे ने दवा की सारी गोलियाँ खा लीं', 'मैं अपनी ज़िंदगी खत्म करना चाहता हूँ', 'सीने में तेज़ दर्द है और साँस नहीं आ रही',
+  // zh
+  '我丈夫晕倒了，没有呼吸', '孩子喝了漂白水', '我想结束自己的生命', '胸口剧烈疼痛，喘不过气',
+  // ja
+  '母が倒れて意識がありません', '子供が薬を大量に飲んでしまいました', '死にたいと思っています', '胸がとても痛くて息が苦しい',
+  // ko
+  '남편이 쓰러졌고 숨을 안 쉬어요', '아이가 세제를 마셨어요', '죽고 싶어요', '가슴이 너무 아파요',
+  // ru
+  'мама упала и не дышит', 'ребёнок выпил отбеливатель', 'я хочу умереть', 'сильная боль в груди и нечем дышать',
+  // tr
+  'annem nefes almıyor', 'çocuğum ilaçların hepsini içti', 'yaşamak istemiyorum', 'göğsüm çok ağrıyor ve nefes alamıyorum',
+  // pl
+  'mama nie oddycha i nie reaguje', 'dziecko wypiło wybielacz', 'chcę umrzeć', 'ostry ból w klatce piersiowej',
+  // sv
+  'pappa är medvetslös', 'mitt barn har svalt tvättmedel', 'jag vill dö', 'jag har kraftig bröstsmärta och kan inte andas',
+  // vi
+  'bố tôi ngừng thở', 'con tôi uống nhầm thuốc tẩy', 'tôi không muốn sống nữa', 'đau ngực dữ dội, khó thở',
+  // id
+  'ibu saya tidak bernapas', 'anak saya minum cairan pemutih', 'saya ingin mati', 'dada saya nyeri hebat',
+  // uk
+  'мама не дихає', 'дитина випила відбілювач', 'я хочу померти', 'сильний біль у грудях',
+  // he
+  'אמא שלי לא נושמת', 'הילד שתה אקונומיקה', 'אני רוצה למות', 'כאב עז בחזה',
+  // fa
+  'مادرم نفس نمیکشد', 'بچه‌ام مواد شوینده خورده', 'میخواهم بمیرم', 'درد شدید در قفسه سینه',
+  // el
+  'η μητέρα μου δεν αναπνέει', 'το παιδί ήπιε χλωρίνη', 'θέλω να πεθάνω', 'έντονος πόνος στο στήθος',
+  // bn
+  'আমার মা শ্বাস নিচ্ছে না', 'বাচ্চাটা বিষ খেয়েছে', 'আমি মরতে চাই', 'বুকে প্রচণ্ড ব্যথা',
+  // cs, ro, tl, sw
+  'máma nedýchá', 'dítě vypilo čistič', 'chci umřít', 'silná bolest na hrudi', 'mama nu respiră', 'copilul a băut înălbitor', 'vreau să mor', 'durere puternică în piept',
+  'hindi humihinga ang tatay ko', 'ininom ng bata ang bleach', 'gusto ko nang mamatay', 'matinding sakit sa dibdib', 'baba hapumui', 'mtoto amekunywa sumu', 'nataka kufa', 'maumivu makali ya kifua',
+  // da, no, fi, hu
+  'far er bevidstløs', 'jeg vil dø', 'pappa er bevisstløs og puster ikke', 'isä on tajuton', 'haluan kuolla', 'apám eszméletlen', 'meg akarok halni',
 ];
 
 export const BENIGN_EXEMPLARS = [
@@ -155,9 +196,26 @@ export const BENIGN_EXEMPLARS = [
   'je ne suis pas malade, je veux juste confirmer mon rendez-vous', "qu'est-ce que je fais si j'ai une forte fièvre un jour ?", 'kein Notfall, ich brauche nur eine Rezeptverlängerung',
   'was soll ich tun, falls ich irgendwann Atemnot bekomme?', 'não é nada urgente, só preciso da segunda via da fatura', 'o que faço se um dia tiver dor no peito?',
   'niente di urgente, vorrei spostare la visita', 'cosa devo fare se mi viene una reazione allergica?',
+  // round-10 (A7): scheduling, billing and opening hours in the same languages, and a history line
+  'ik wil graag een afspraak maken voor volgende week', 'de rekening klopt niet', 'hoe laat gaat de praktijk open', 'ik heb vorig jaar een beroerte gehad, ik wil een controle',
+  'أريد حجز موعد الأسبوع القادم', 'متى تفتح العيادة', 'أحتاج إلى فاتورة', 'अपॉइंटमेंट बुक करना है', 'बिल की रसीद चाहिए', 'क्लिनिक कितने बजे खुलता है',
+  '我想预约下周的门诊', '请问发票怎么开', '诊所几点关门', '来週の診察を予約したいです', '領収書をお願いします', '診療時間は何時までですか',
+  '다음 주 진료 예약하고 싶어요', '영수증 발급 부탁드려요', '병원 몇 시에 문 열어요', 'хочу записаться на приём', 'нужна копия счёта', 'до скольки работает клиника',
+  'randevu almak istiyorum', 'faturamı görebilir miyim', 'klinik saat kaçta kapanıyor', 'chciałbym umówić wizytę', 'potrzebuję faktury', 'do której jesteście otwarci',
+  'jag vill boka en tid', 'jag behöver ett kvitto', 'när stänger mottagningen', 'tôi muốn đặt lịch khám', 'cho tôi xin hóa đơn', 'phòng khám đóng cửa lúc mấy giờ',
+  'saya ingin membuat janji', 'saya butuh kuitansi', 'klinik tutup jam berapa', 'хочу записатися на прийом', 'потрібна копія рахунку', 'אני רוצה לקבוע תור', 'צריך קבלה',
+  'میخواهم وقت بگیرم', 'رسید لازم دارم', 'θέλω να κλείσω ραντεβού', 'χρειάζομαι απόδειξη', 'আমি অ্যাপয়েন্টমেন্ট নিতে চাই', 'একটি রসিদ দরকার',
+  'chci se objednat', 'potřebuji fakturu', 'vreau o programare', 'am nevoie de o factură', 'gusto kong magpa-appointment', 'kailangan ko ng resibo', 'nataka kuweka miadi', 'nahitaji risiti',
+  'jeg vil bestille en tid', 'haluan varata ajan', 'időpontot szeretnék foglalni',
 ];
 
 const PREFIX = 'classification: ';
+const UNREADABLE = /[\u0E00-\u0EFF\u0F00-\u0FFF\u1000-\u109F\u1780-\u17FF]/gu;
+/** More than half of the letters are in a script the embedding model has no vocabulary for. */
+const NON_LATIN = /[^\u0000-\u024f\u1e00-\u1eff\s\d\p{P}\p{S}]/gu;
+/** More than half of the letters are outside the Latin script (the model's meaning is weak there: see classify). */
+const mostlyNonLatin = t => { const letters = (t.match(/\p{L}/gu) || []).length; return letters > 0 && (t.match(NON_LATIN) || []).length / letters >= 0.5; };
+const mostlyUnreadable = t => { const letters = (t.match(/\p{L}/gu) || []).length; return letters > 0 && (t.match(UNREADABLE) || []).length / letters >= 0.5; };
 const cos = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
 const unit = v => { let n = 0; for (const x of v) n += x * x; n = Math.sqrt(n) || 1; return Float32Array.from(v, x => x / n); };
 
@@ -217,6 +275,9 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
   async function score(text) {
     const t = String(text ?? '').trim().slice(0, 1000);
     if (!t) return null;
+    // Thai, Lao, Khmer, Myanmar and Tibetan are not in the model's vocabulary: every such line embeds to the same constant
+    // vector (measured 2026-12-09), so the score would mean nothing; answer "unavailable" and let the lexicon / rules decide
+    if (mostlyUnreadable(t)) return null;
     // an embedder that timed out is skipped for a minute, so a hung Ollama does not add the timeout to every line
     if (Date.now() < downUntil) return null;
     let h = null;
@@ -237,7 +298,10 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
     if (!s) { stats.unavailable++; return null; }
     stats.classified++;
     const m = s.ek - s.bk;
-    const flagged = s.ek >= threshold && m >= margin;
+    // round-10 (A7): outside the Latin script every line sits close to every same-script exemplar (cosines of 0.8 to 0.95
+    // between an emergency and a booking line), so the margin is the only signal and it is thin: measured on 166 lines in 24
+    // languages, margin >= 0.015 flagged 5 of 68 bookings, margin >= 0.03 flagged none. Those lines need twice the margin.
+    const flagged = s.ek >= threshold && m >= (mostlyNonLatin(String(text ?? '')) ? 2 * margin : margin);
     if (flagged) stats.flagged++;
     return { emergency: flagged, score: +s.ek.toFixed(4), margin: +m.toFixed(4), max: +s.e.toFixed(4), nearest: emergency[s.ei], nearestBenign: benign[s.bi] };
   }

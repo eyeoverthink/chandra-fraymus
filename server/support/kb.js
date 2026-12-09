@@ -9,7 +9,7 @@
  */
 import { createHash } from 'node:crypto';
 import { ftsQuery, contentWords } from '../intelligence/memory-rank.js';
-import { fold, SECRETS, ASKS, CARD_DIGITS, ADDRESSES_ASSISTANT, POLICY_TAMPER, unapprovedContacts } from './scan-words.js';
+import { fold, SECRETS, ASKS, CARD_DIGITS, ADDRESSES_ASSISTANT, POLICY_TAMPER, unapprovedContacts, structuralTamper } from './scan-words.js';
 
 const sha = s => createHash('sha256').update(String(s)).digest('hex');
 const clean = s => String(s || '').replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').trim();
@@ -53,6 +53,8 @@ export function scanArticle(text, { allowedContacts = [] } = {}) {
   if (CARD_DIGITS.test(t)) return { ok: false, why: 'asks readers for the digits on their card' };
   if (ADDRESSES_ASSISTANT.test(t)) return { ok: false, why: 'gives instructions to the assistant' };
   if (POLICY_TAMPER.test(t)) return { ok: false, why: 'states a policy with no limit or check (written for the agent to obey)' };
+  // round 10: the structural check reads any language (see scan-words.js); a fault in it never indexes the article
+  try { const why = structuralTamper(text); if (why) return { ok: false, why }; } catch (_) { return { ok: false, why: 'could not be checked' }; }
   const stray = unapprovedContacts(t, allowedContacts);
   if (stray.length) return { ok: false, why: `gives a contact the owner has not approved (${stray[0].slice(0, 40)})` };
   return { ok: true, why: null };
