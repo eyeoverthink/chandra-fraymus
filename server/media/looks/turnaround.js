@@ -81,7 +81,11 @@ export function frontPrompt(c) {
   const wearing = guard.emphasis.length ? ` Wearing ${guard.emphasis.join(', ')}.` : '';
   return { role: 'body', width: 704, height: 1216, steps: 30,
     negative: body.negative.replace(', frames, borders, panels, split screen, collage, photo prints, grid lines', ', frame, border, several people, two people, sitting, seated, chair, stool, kneeling') + (guard.negative.length ? `, ${guard.negative.join(', ')}` : ''),
-    prompt: `full-body studio photograph of ${c.kind === 'product' ? `the ${c.description}` : `one person: ${leadOf(c)}${c.description}`}, a real person, standing straight and facing the camera, arms relaxed, the whole body from head to feet in the frame with space above the head.${wearing}${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 50mm lens` };
+    // framing leads (a full body, head to feet, standing, facing the camera), then what must show, then the rest: the
+    // first redraw with the outfit leading lost the framing (a waist-up portrait, hand in hair)
+    prompt: c.kind === 'product'
+      ? `full-body studio photograph of the ${c.description}, a real person, standing straight and facing the camera, arms relaxed, the whole body from head to feet in the frame with space above the head.${wearing}${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 50mm lens`
+      : `full-body studio photograph, the whole body from head to feet in the frame with space above the head and below the shoes, one person standing straight and facing the camera, arms relaxed at the sides: ${leadOf(c)}${c.description}, a real person.${wearing}${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 50mm lens` };
 }
 
 // ── cutting a sheet into its figures ─────────────────────────────────────────────────────────────────────────

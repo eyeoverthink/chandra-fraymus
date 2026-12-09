@@ -298,8 +298,10 @@ test('a character front prompt leads with presentation, age, outfit and hair (la
   const p = frontPrompt(c).prompt;
   const words = p.split(/\s+/);
   const at = words.findIndex(w => /charcoal/i.test(w));
-  assert.ok(at > 0 && at < 20, `outfit within the first 20 words (at ${at}): ${p.slice(0, 160)}`);
-  assert.match(p, /^full-body studio photograph of one person: woman, aged 38; wearing Charcoal wool overshirt/);
+  assert.ok(at > 0 && at < 45, `outfit within the first 45 words (at ${at}): ${p.slice(0, 200)}`);
+  assert.match(p, /^full-body studio photograph, the whole body from head to feet in the frame/, 'framing leads');
+  assert.ok(p.indexOf('head to feet') < p.indexOf('Charcoal'), 'framing comes before the outfit');
+  assert.match(p, /arms relaxed at the sides: woman, aged 38; wearing Charcoal wool overshirt/);
   const product = frontPrompt({ kind: 'product', description: 'a red kettle', answers: { what: 'kettle' } }).prompt;
   assert.match(product, /^full-body studio photograph of the a red kettle/);
 });
