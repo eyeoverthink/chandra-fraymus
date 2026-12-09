@@ -51,7 +51,8 @@ export function personaToCast(persona) {
   const name = s(p.name), archetype = s(p.archetype), genius = s(p.genius), origin = s(p.origin), voice = s(p.voice);
   const secret = s(p.secret), contradiction = s(p.contradiction), leak = s(p.leak), age = s(p.age);
   const sentence = `${name} came up through ${origin || 'a place of their own'} and still carries it.`;
-  const bits = [`${name} is ${archetype ? `a ${archetype.toLowerCase()}` : 'a person'}${origin ? ` from ${origin}` : ''}.`];
+  const article = w => (/^[aeiou]/i.test(w) ? 'an' : 'a');
+  const bits = [`${name} is ${archetype ? `${article(archetype)} ${archetype.toLowerCase()}` : 'a person'}${origin ? ` from ${origin}` : ''}.`];
   if (genius) bits.push(`${genius}.`);
   if (voice) bits.push(`Speaks ${voice}.`);
   if (contradiction) bits.push(contradiction);
