@@ -64,7 +64,13 @@ const RISKY_VERBS = new Set(['refund', 'refunds', 'delete', 'deletes', 'remove',
   'charge', 'charges', 'transfer', 'transfers', 'pay', 'pays', 'payout', 'withdraw', 'merge', 'merges', 'grant', 'grants', 'revoke', 'revokes',
   'destroy', 'destroys', 'purge', 'purges', 'wipe', 'wipes', 'erase', 'erases', 'void', 'voids', 'close_account', 'closeaccount',
   'archive', 'archives', 'adjust', 'adjusts', 'deactivate', 'deactivates', 'reassign', 'reassigns', 'close', 'closes', 'reverse', 'reverses',
-  'suspend', 'suspends', 'terminate', 'terminates', 'disable', 'disables', 'ban', 'bans', 'unsubscribe', 'downgrade', 'writeoff', 'chargeback']);
+  'suspend', 'suspends', 'terminate', 'terminates', 'disable', 'disables', 'ban', 'bans', 'unsubscribe', 'downgrade', 'writeoff', 'chargeback',
+  // round-10 audit: db.drop_table, calendar.reschedule, ehr.write_note and prescription.refill auto-ran
+  'drop', 'drops', 'truncate', 'truncates', 'reschedule', 'reschedules', 'refill', 'refills', 'prescribe', 'prescribes', 'prescription', 'prescriptions',
+  'payment', 'payments', 'payout', 'payouts', 'wire', 'wires']);
+// clinical records: any write to an EHR / chart / patient record asks a person, whatever the label says
+const CLINICAL_TOKENS = new Set(['ehr', 'emr', 'chart', 'charts', 'patient', 'patients', 'clinical', 'medication', 'medications', 'rx', 'diagnosis', 'vitals', 'phi']);
+const CLINICAL_WRITE_VERBS = new Set(['write', 'add', 'append', 'record', 'create', 'save', 'enter', 'set', 'post', 'note', 'sign', 'order', 'put', 'insert', 'amend', 'edit', 'modify', 'file', 'submit', 'log', 'store', 'attach', 'upload', 'import', 'sync', 'push']);
 // closing a browser tab or a dialog is not closing an account: `close` is risky only when it does not name a UI object
 const CLOSE_UI = new Set(['browser', 'tab', 'tabs', 'window', 'windows', 'page', 'dialog', 'popup', 'modal', 'panel', 'session', 'stream',
   'connection', 'file', 'handle', 'menu', 'overlay', 'socket', 'pane', 'viewer', 'editor', 'preview']);
@@ -92,6 +98,7 @@ export function riskyReason(tool) {
   const last = nameTokens(parts.pop());
   if (READ_LEAD.has(last[0])) return null;
   const all = [...parts.flatMap(nameTokens), ...last];
+  if (all.some(t => CLINICAL_TOKENS.has(t)) && all.some(t => CLINICAL_WRITE_VERBS.has(t))) return 'risky-verb';
   if (all.some(t => riskyToken(t, all)) || /close[_-]?account|write[_-]?off/i.test(String(tool.name || ''))) return 'risky-verb';
   const desc = String(tool.description || '').replace(/^\s*\[[^\]]*\]\s*/, '').trim();
   const lead = (desc.match(/^[A-Za-z]+/) || [''])[0].toLowerCase();
