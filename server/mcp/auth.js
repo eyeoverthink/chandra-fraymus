@@ -199,6 +199,41 @@ try {
     CREATE INDEX IF NOT EXISTS idx_denied_pending_window ON denied_audit_pending(window_start);`);
 } catch (e) { console.error(`[auth] denied audit table: ${e.message}`); }
 const bodyHash = body => createHash('sha256').update(JSON.stringify(body ?? null) ?? 'null').digest('hex');
+// Gauntlet r9 M-1 (2026-12-08): /api auth runs BEFORE express.json (server/app.js), so a refused write's req.body was
+// never parsed and every denied receipt carried sha256("null"). A refused write is never handed to a parser, so its raw
+// bytes are read here, at refusal time, straight from the stream (up to DENIED_BODY_MAX bytes or DENIED_BODY_WAIT_MS,
+// whichever comes first) and hashed. Allowed requests are not touched: their stream reaches the parser unread.
+export const DENIED_BODY_MAX = 1024 * 1024, DENIED_BODY_WAIT_MS = 3000;
+/**
+ * SHA-256 of a refused request's raw body: { sha256, bytes, truncated } (truncated: the limit, the wait or an error
+ * ended the read; the hash covers the bytes read). null when the body was already parsed (req.body set) or req is not
+ * a stream (unit tests hand in plain objects). Never rejects.
+ */
+export function hashRefusedBody(req, { max = DENIED_BODY_MAX, waitMs = DENIED_BODY_WAIT_MS } = {}) {
+  return new Promise(resolve => {
+    if (!req || req.body !== undefined || typeof req.on !== 'function') return resolve(null);
+    const h = createHash('sha256');
+    if (req.readableEnded) return resolve({ sha256: h.digest('hex'), bytes: 0, truncated: false });
+    let bytes = 0, done = false, timer = null;
+    const finish = truncated => {
+      if (done) return;
+      done = true; clearTimeout(timer);
+      req.off('data', onData); req.off('end', onEnd); req.off('error', onError); req.off('close', onClose);
+      if (truncated) req.pause?.();
+      resolve({ sha256: h.digest('hex'), bytes, truncated });
+    };
+    const onData = chunk => {
+      const c = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      const room = max - bytes;
+      if (c.length > room) { if (room > 0) { h.update(c.subarray(0, room)); bytes += room; } return finish(true); }
+      h.update(c); bytes += c.length;
+    };
+    const onEnd = () => finish(false), onError = () => finish(true), onClose = () => finish(!req.complete);
+    timer = setTimeout(() => finish(true), waitMs);
+    timer.unref?.();
+    req.on('data', onData); req.once('end', onEnd); req.once('error', onError); req.once('close', onClose);
+  });
+}
 const callerIp = req => String(req?.ip || req?.socket?.remoteAddress || 'unknown').slice(0, 64);
 /** Test hook: forget the coalescing state (the pending counters too). */
 export function resetDeniedAuditWindow() { try { db.prepare('DELETE FROM denied_audit_pending').run(); } catch (e) { console.error(`[auth] denied reset: ${e.message}`); } }
@@ -207,14 +242,14 @@ export function resetDeniedAuditWindow() { try { db.prepare('DELETE FROM denied_
  * route, reason and a SHA-256 of the body. Returns { id } when a receipt was written, { coalesced: true } when it was
  * counted (and will be flushed in a summary receipt), null for safe methods. Never throws.
  */
-export function auditAdminDenied(req, status, reason, { now = Date.now() } = {}) {
+export function auditAdminDenied(req, status, reason, { now = Date.now(), rawBody = null } = {}) {
   try {
     if (SAFE_METHODS.has(String(req?.method || '').toUpperCase())) return null;
     const who = deniedAuth(req), method = String(req?.method || '').toUpperCase(), ip = callerIp(req);
     const route = String((req?.baseUrl || '') + (req?.path || req?.url || '')).split('?')[0].slice(0, 300);
     const caller = `${who.principal}|${who.authMethod}|${ip}`;
     let key = `${caller}|${method} ${route}`;
-    const why = String(reason || '').slice(0, 300), hash = bodyHash(req?.body);
+    const why = String(reason || '').slice(0, 300), hash = rawBody?.sha256 || bodyHash(req?.body);   // r9 M-1: the raw bytes when the parser never ran
     let row = db.prepare('SELECT * FROM denied_audit_pending WHERE key = ?').get(key);
     if (row && now - row.window_start < DENIED_WINDOW_MS) { countInto(row, hash, status, why, now); return { coalesced: true }; }
     const fresh = now - DENIED_WINDOW_MS;
@@ -234,7 +269,7 @@ export function auditAdminDenied(req, status, reason, { now = Date.now() } = {})
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`).run(key, full ? DENIED_FULL_KEY : caller, full ? 'many' : who.principal, full ? 'many' : who.authMethod, full ? null : who.tokenId,
       full ? 'many' : ip, full ? '*' : method, full ? '(pending table full: many routes)' : route, now, immediate ? 0 : 1, immediate ? 1 : 0, JSON.stringify([hash]), Number(status) || 0, why, now);
     if (!immediate) return { coalesced: true, overflow: true };
-    const id = receiptForAdminDenied({ ...who, method, route, body: req?.body ?? null, status, reason: why, coalesced: carry, overflow: 0 });
+    const id = receiptForAdminDenied({ ...who, method, route, body: req?.body ?? null, rawBody, status, reason: why, coalesced: carry, overflow: 0 });
     if (!id) db.prepare('UPDATE denied_audit_pending SET unrecorded = unrecorded + 1, written = 0 WHERE key = ?').run(key);   // keep it counted
     return id ? { id } : null;
   } catch (e) { console.error(`[auth] denied audit: ${e.message}`); return null; }
@@ -285,10 +320,19 @@ export function flushDeniedAudit({ now = Date.now(), all = false } = {}) {
 flushDeniedAudit();
 const deniedFlushTimer = setInterval(() => flushDeniedAudit(), DENIED_FLUSH_MS);
 deniedFlushTimer.unref?.();
-/** Refuse an admin write: audit it (r7 M-3), then answer. */
-function refuseAdmin(req, res, status, reason, body) {
-  auditAdminDenied(req, status, reason);
-  return res.status(status).json(body);
+/** Refuse an admin write: read and hash the refused body (r9 M-1), audit it (r7 M-3), then answer. */
+function refuseAdmin(req, res, status, reason, body, headers = null) {
+  const send = () => {
+    if (res.headersSent) return;
+    if (headers) for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
+    res.status(status).json(body);
+  };
+  if (SAFE_METHODS.has(String(req?.method || '').toUpperCase())) return send();
+  return hashRefusedBody(req).then(rawBody => {
+    if (rawBody?.truncated && !res.headersSent) res.setHeader('Connection', 'close');   // the unread rest is not parsed as a next request
+    auditAdminDenied(req, status, reason, { rawBody });
+    send();
+  });
 }
 /**
  * Gauntlet r6 M-1 (2026-12-08): token create/revoke, OAuth clients, settings, MCP import and every other admin-scope
@@ -343,11 +387,11 @@ export function requireApiAuth({ requiredScope = null } = {}) {
     }
     const principal = verifyBearer(req.headers.authorization);
     if (!principal) {
-      if (requiredScope === 'admin') auditAdminDenied(req, 401, 'no valid Bearer token');
+      if (requiredScope === 'admin') return refuseAdmin(req, res, 401, 'no valid Bearer token', { error: 'Authentication required' }, { 'WWW-Authenticate': 'Bearer' });
       return res.status(401).setHeader('WWW-Authenticate', 'Bearer').json({ error: 'Authentication required' });
     }
     if (requiredScope && !can(principal, requiredScope)) {
-      if (requiredScope === 'admin') auditAdminDenied(req, 403, `token lacks the "${requiredScope}" scope`);
+      if (requiredScope === 'admin') return refuseAdmin(req, res, 403, `token lacks the "${requiredScope}" scope`, { error: `Token lacks the "${requiredScope}" scope` });
       return res.status(403).json({ error: `Token lacks the "${requiredScope}" scope` });
     }
     req.principal = principal;

@@ -302,6 +302,15 @@ export function lockfileProblems(lock) {
       if (entry.link) problems.push(`lock entry ${key} is a link to ${JSON.stringify(entry.resolved).slice(0, 80)}`);
       else if (key !== '' && entry.resolved != null && !String(entry.resolved).startsWith(NPM_REGISTRY)) problems.push(`lock entry ${key} resolves to ${JSON.stringify(entry.resolved).slice(0, 120)}, not the npm registry`);
       else if (key !== '' && entry.resolved != null) { const p = registryTarballProblem(key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length), entry); if (p) problems.push(`lock entry ${key} ${p}`); }
+      else if (key !== '') {
+        // Gauntlet r9 L-1 (2026-12-08): an entry with no `resolved` skipped the tarball check, so { name: 'evil-typo' }
+        // under node_modules/lodash passed and npm would fetch name@version. Every non-root entry now needs its own
+        // registry tarball and integrity; only a bundled dependency (inBundle: shipped inside its parent's checked
+        // tarball) has none, and its name, if given, must still be its key's.
+        const own = key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length);
+        if (!entry.inBundle) problems.push(`lock entry ${key} has no resolved registry tarball and integrity (npm would fetch whatever its name and version say)`);
+        else if (entry.name != null && entry.name !== own) problems.push(`lock entry ${key} is named ${JSON.stringify(entry.name).slice(0, 80)} under the key of ${own} (a hidden alias)`);
+      }
       if (key !== '' && entry.version != null && !SEMVER_BARE.test(String(entry.version))) problems.push(`lock entry ${key} has version ${JSON.stringify(entry.version).slice(0, 80)}`);
     }
   }
@@ -309,9 +318,11 @@ export function lockfileProblems(lock) {
     if (!isPlainObject(deps) || depth > 32) return;
     for (const [name, entry] of Object.entries(deps)) {
       if (!isPlainObject(entry)) continue;
-      if (entry.version != null && !SEMVER_BARE.test(String(entry.version))) problems.push(`lock ${where}${name} has version ${JSON.stringify(entry.version).slice(0, 80)}`);
+      const badVersion = entry.version != null && !SEMVER_BARE.test(String(entry.version));
+      if (badVersion) problems.push(`lock ${where}${name} has version ${JSON.stringify(entry.version).slice(0, 80)}`);
       if (entry.resolved != null && !String(entry.resolved).startsWith(NPM_REGISTRY)) problems.push(`lock ${where}${name} resolves to ${JSON.stringify(entry.resolved).slice(0, 120)}`);
       else if (entry.resolved != null) { const p = registryTarballProblem(name, entry); if (p) problems.push(`lock ${where}${name} ${p}`); }
+      else if (!entry.bundled && !badVersion) problems.push(`lock ${where}${name} has no resolved registry tarball and integrity`);   // r9 L-1
       walkV1(entry.dependencies, `${where}${name} > `, depth + 1);
     }
   };

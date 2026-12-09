@@ -20,6 +20,7 @@
 // relayRunOnPool() is the client side: a drop-in for runOnPool that hands the caller's attempt the relay URL instead of a
 // machine, so server/agent/pool-provider.js works unchanged.
 import { httpFetch } from './http-fetch.js';
+import { INTERNAL_HEADER, internalSecretMatches } from '../local-operator.js';
 
 export const RELAY_PATH = '/api/intelligence/model-pool/relay';
 const PRIORITY = /^[a-z_]{1,24}$/;
@@ -29,10 +30,19 @@ const MAX_TIMEOUT_MS = 30 * 60_000;
 // Ollama options a caller may set; num_ctx is the machine's (one size per machine, or Ollama reloads the model)
 const OPTIONS = new Set(['num_predict', 'temperature', 'top_p', 'top_k', 'min_p', 'seed', 'stop', 'repeat_penalty', 'presence_penalty', 'frequency_penalty']);
 
+// Gauntlet r9 L-3 (2026-12-08): the caller chose its own priority, so a bench could claim 'interactive' (top of the
+// queue, never deferred, allowed onto last-resort machines) and push live patient triage back on home's single slot.
+// A relay caller is now capped at 'goal': interactive, agent_run and scoring are lowered to it (lower classes are kept).
+// Only the server itself (its per-boot X-Chandra-Internal self-call secret) may keep a higher class.
+const ABOVE_GOAL = new Set(['interactive', 'agent_run', 'scoring']);
+export const RELAY_PRIORITY_CAP = 'goal';
 /** Check a relay request. Pure. Returns { error, status } or { opts, body } (body: the cleaned Ollama chat fields). */
-export function parseRelay(params = {}, raw = {}) {
-  const priority = String(params.priority ?? ''), label = String(params.label ?? ''), timeoutMs = Number(params.timeoutMs);
+export function parseRelay(params = {}, raw = {}, { self = false } = {}) {
+  let priority = String(params.priority ?? '');
+  const label = String(params.label ?? ''), timeoutMs = Number(params.timeoutMs);
   if (!PRIORITY.test(priority)) return { status: 400, error: 'priority must be lower-case letters or _' };
+  const asked = priority;
+  if (!self && ABOVE_GOAL.has(priority)) priority = RELAY_PRIORITY_CAP;
   if (!LABEL.test(label)) return { status: 400, error: 'label must be 1–48 letters, digits or : . _ -' };
   if (!Number.isFinite(timeoutMs) || timeoutMs < 1000 || timeoutMs > MAX_TIMEOUT_MS) return { status: 400, error: `timeoutMs must be 1000–${MAX_TIMEOUT_MS}` };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { status: 400, error: 'body must be an Ollama /api/chat object' };
@@ -49,6 +59,7 @@ export function parseRelay(params = {}, raw = {}) {
   const promptChars = JSON.stringify(messages).length + (tools?.length ? JSON.stringify(tools).length : 0);
   return {
     opts: { model, priority, label: `relay:${label}`, timeoutMs, promptChars, maxTokens },
+    ...(asked !== priority ? { priorityCapped: { asked, used: priority } } : {}),
     body: { messages, ...(tools?.length ? { tools } : {}), ...(format != null ? { format } : {}), options: opts },
   };
 }
@@ -56,9 +67,11 @@ export function parseRelay(params = {}, raw = {}) {
 /** Express handler: runs the relayed call on this server's pool. */
 export function createRelayHandler({ runOnPool, learnSpeed = null, fetchImpl = httpFetch }) {
   return async (req, res) => {
-    const parsed = parseRelay(req.params, req.body);
+    const self = internalSecretMatches(String(req.headers?.[INTERNAL_HEADER] ?? ''));
+    const parsed = parseRelay(req.params, req.body, { self });
     if (parsed.error) return res.status(parsed.status).json({ error: parsed.error, code: 'relay_bad_request' });
     const { opts, body } = parsed;
+    if (parsed.priorityCapped) res.set('X-Pool-Priority', `${parsed.priorityCapped.used} (asked ${parsed.priorityCapped.asked}; relay callers are capped at ${RELAY_PRIORITY_CAP})`);
     const gone = new AbortController();
     res.on('close', () => { if (!res.writableFinished) gone.abort(Object.assign(new Error('the relay caller went away'), { name: 'AbortError' })); });
     try {

@@ -106,7 +106,7 @@ app.use('/api', (req, res, next) => {
 });
 app.use('/api/agent/assets', express.json({ limit: '6mb' }));
 app.use('/api/voice/listen', express.json({ limit: '6mb' }));
-app.use(/^\/api\/sites\/cms\/[^/]+\/images\/?$/, express.json({ limit: '6mb' }));   // Site CMS uploads: ≤ 4 MiB image, base64
+app.use(/^\/api\/sites\/cms\/[^/]+\/images\/?$/i, express.json({ limit: '6mb' }));   // /i: Express routes are case-insensitive (CodeQL #38)   // Site CMS uploads: ≤ 4 MiB image, base64
 app.use(express.json({ limit: '1mb' }));
 
 // r6 H-1: this process's own loopback self-calls (command-router, fleet tools, workflow nodes) carry X-Chandra-Internal,
