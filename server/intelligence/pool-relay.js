@@ -60,7 +60,7 @@ export function parseRelay(params = {}, raw = {}, { self = false } = {}) {
   return {
     opts: { model, priority, label: `relay:${label}`, timeoutMs, promptChars, maxTokens },
     ...(asked !== priority ? { priorityCapped: { asked, used: priority } } : {}),
-    body: { messages, ...(tools?.length ? { tools } : {}), ...(format != null ? { format } : {}), options: opts },
+    body: { messages, ...(tools?.length ? { tools } : {}), ...(format != null ? { format } : {}), ...(raw.think === false ? { think: false } : {}), options: opts },
   };
 }
 

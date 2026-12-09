@@ -327,3 +327,40 @@ export function requiredTestsNote(requirements) {
   if (!requirements?.length) return '';
   return `REQUIRED OWN TESTS (the builder checks this: at least one test() per line below, named after it, each calling the app over HTTP and asserting the reply; a milestone without them fails):\n${requirements.map(r => `${r.n}. ${r.text}`).join('\n')}`;
 }
+
+// ── R10 P4: at least one own test per numbered requirement ───────────────────────────────────────────────────────────
+// Complements the per-bullet gate above (which only runs when the spec has a "Tests:" item and judges WHAT is tested):
+// this one only counts. A spec that lists N numbered requirements needs at least N own test cases before the build may
+// end "completed" (r9 bench: csv-import 0/1 own tests; a 1-test app "passed" its own run).
+
+/** The spec's numbered requirements ("1. …", "2) …" at the start of a line), the "Tests:" item itself excluded. */
+export function numberedRequirements(spec) {
+  const out = [];
+  for (const line of String(spec ?? '').replace(/\r\n?/g, '\n').split('\n')) {
+    const m = /^\s{0,3}\(?(\d{1,2})[.)]\s+(\S.*)$/.exec(line);
+    if (!m || /^(?:\*\*)?tests?\b/i.test(m[2])) continue;
+    out.push({ n: Number(m[1]), text: m[2].trim().slice(0, 300) });
+  }
+  return out;
+}
+
+/** The project's own test cases (skipped ones and the builder's examples left out): { tests, examples, files }. */
+export async function countOwnTests(cwd) {
+  const files = await ownTestFiles(cwd);
+  let tests = 0, examples = 0;
+  for (const file of files) {
+    let src; try { src = await fs.readFile(path.join(cwd, ...file.split('/')), 'utf8'); } catch { continue; }
+    for (const c of testCasesIn(src)) { if (c.skipped) continue; if (STARTER_EXAMPLE_TESTS.has(c.name)) examples++; else tests++; }
+  }
+  return { tests, examples, files };
+}
+
+/**
+ * Does the project have enough own tests for the spec? `runCount` is the number of tests the last run reported (a test
+ * written in a loop is one source case but several runs). { required, tests, ok }.
+ */
+export function ownTestCountGate(spec, { tests = 0, examples = 0 } = {}, runCount = null) {
+  const required = numberedRequirements(spec).length;
+  const have = Math.max(tests, Number.isFinite(runCount) ? runCount - examples : 0);
+  return { required, tests: have, ok: required === 0 || have >= required };
+}

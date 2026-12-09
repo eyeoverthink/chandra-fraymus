@@ -403,7 +403,11 @@ export async function fixProjectEsm(cwd, files, { isEsm = () => true } = {}) {
  * named …", gauntlet r5: 2 of 3 14b builds). Checks the given files of an ES-module project; a target that does not
  * exist, or that is in `pendingPaths` (a later milestone will write it), or that re-exports with `export *`, is skipped.
  */
-export async function importProblems(cwd, files, { pendingPaths = [] } = {}) {
+export async function importProblems(cwd, files, opts = {}) {
+  return (await importIssues(cwd, files, opts)).map(i => i.text);
+}
+/** importProblems with structure: [{ kind:'named'|'default', file, spec, target, missing:[names], text }]. */
+export async function importIssues(cwd, files, { pendingPaths = [] } = {}) {
   const problems = [];
   const pending = p => pendingPaths.some(x => (x.endsWith('/') ? p.toLowerCase().startsWith(x.toLowerCase()) : p.toLowerCase() === x.toLowerCase()));
   for (const file of files.filter(f => /\.m?js$/i.test(f))) {
@@ -415,11 +419,59 @@ export async function importProblems(cwd, files, { pendingPaths = [] } = {}) {
       const ex = exportsOf(targetSource);
       if (ex.star) continue;
       const missing = imp.named.map(n => n.imported).filter(n => n !== 'default' && !ex.names.has(n));
-      if (missing.length) problems.push(`${file} imports { ${missing.join(', ')} } from '${imp.spec}', but ${target} does not export ${missing.length > 1 ? 'them' : 'it'} (it exports: ${[...ex.names].join(', ') || 'nothing named'}${ex.default ? ', default' : ''})`);
-      if (imp.default && !ex.default) problems.push(`${file} imports a default export from '${imp.spec}', but ${target} has no "export default" (it exports: ${[...ex.names].join(', ') || 'nothing'}): use import { … } from '${imp.spec}'`);
+      if (missing.length) problems.push({ kind: 'named', file, spec: imp.spec, target, missing, text: `${file} imports { ${missing.join(', ')} } from '${imp.spec}', but ${target} does not export ${missing.length > 1 ? 'them' : 'it'} (it exports: ${[...ex.names].join(', ') || 'nothing named'}${ex.default ? ', default' : ''})` });
+      if (imp.default && !ex.default) problems.push({ kind: 'default', file, spec: imp.spec, target, missing: [], text: `${file} imports a default export from '${imp.spec}', but ${target} has no "export default" (it exports: ${[...ex.names].join(', ') || 'nothing'}): use import { … } from '${imp.spec}'` });
     }
   }
   return problems;
+}
+
+/**
+ * R10 P4: a deterministic repair for a name another module imports and its module does not export (r9 bench, url-shortener:
+ * src/app.js imported readBody/readJson/sendJson from a module that did not export them; two fix rounds never repaired it
+ * and the app threw on every request). For each missing name: when the target declares it at the top level without
+ * exporting it, an `export { name }` line is added; otherwise an export stub that throws "not implemented: <name>" is
+ * appended, so every import resolves and the failing test points at the real gap. Only ES-module targets inside the
+ * project, only named imports. Returns { problems, repairs:[{ kind, file, name, importedBy, problem }] }; idempotent.
+ */
+export async function repairMissingExports(cwd, files) {
+  const issues = (await importIssues(cwd, files)).filter(i => i.kind === 'named' && !/(?:^|\/)node_modules\//.test(i.target) && /\.m?js$/i.test(i.target));
+  const repairs = [], byTarget = new Map();
+  for (const issue of issues) { const list = byTarget.get(issue.target) ?? []; list.push(issue); byTarget.set(issue.target, list); }
+  for (const [target, list] of byTarget) {
+    const absolute = path.join(cwd, ...target.split('/'));
+    let source; try { source = await fs.readFile(absolute, 'utf8'); } catch { continue; }
+    const code = stripComments(source);
+    if (/\bmodule\.exports\b|\bexports\.\w+\s*=/.test(code)) continue;
+    const have = exportsOf(source).names, done = new Set();
+    let add = '';
+    for (const issue of list) for (const name of issue.missing) {
+      if (done.has(name) || have.has(name) || !IDENT.test(name)) continue;
+      done.add(name);
+      const declared = new RegExp(`^(?:async\\s+)?(?:function\\s*\\*?\\s*|const\\s+|let\\s+|var\\s+|class\\s+)${name.replace(/\$/g, '\\$')}(?![\\w$])`, 'm').test(code);
+      if (declared) { add += `export { ${name} };\n`; repairs.push({ kind: 'exported_existing', file: target, name, importedBy: issue.file, problem: issue.text }); }
+      else { add += `export function ${name}() { throw new Error('not implemented: ${name}'); }\n`; repairs.push({ kind: 'export_stub', file: target, name, importedBy: issue.file, problem: issue.text }); }
+    }
+    if (add) await fs.writeFile(absolute, `${source}${source.endsWith('\n') || !source ? '' : '\n'}\n// added by the app builder: another module imports these\n${add}`);
+  }
+  return { problems: issues.map(i => i.text), repairs };
+}
+
+/**
+ * R10 P4: the first place a test run shows the app (not a test assertion) throwing: a module that cannot load (missing
+ * export, missing module), a ReferenceError / TypeError / SyntaxError / RangeError, or a stub's "not implemented".
+ * Returns "<error line>" plus at most three stack lines, or null. Pure.
+ */
+export function appThrowing(output) {
+  const lines = String(output ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const at = lines.findIndex(l => /\b(?:SyntaxError|ReferenceError|TypeError|RangeError)\b\s*[:[]|Error \[ERR_(?:MODULE_NOT_FOUND|PACKAGE_PATH_NOT_EXPORTED|UNKNOWN_FILE_EXTENSION)\]|Cannot find module|Error: not implemented\b/.test(l) && !/AssertionError/.test(l));
+  if (at < 0) return null;
+  const out = [lines[at].trim().slice(0, 300)];
+  for (let i = at + 1; i < lines.length && out.length < 4; i++) {
+    if (/^\s*at\s/.test(lines[i])) out.push(`  ${lines[i].trim().slice(0, 200)}`);
+    else if (out.length > 1 || /^\s*$/.test(lines[i])) break;
+  }
+  return out.join('\n');
 }
 
 // ── small contexts for retries, fix rounds and "create X" steps ───────────────────────────────────────
@@ -530,10 +582,12 @@ function cappedFileBlocks(project, files, budget, hints) {
  * SMALL_FILE_LINES lines are to be rewritten whole; a file whose workspace.replace failed (avoidReplace) must not get the
  * same find/replace again.
  */
-export function retryGoal({ request, plan, milestone, problems = [], testOutput = '', files = [], moduleLine = '', notes = '', maxChars = FIX_PROMPT_CHARS, avoidReplace = [] }) {
+export function retryGoal({ request, plan, milestone, problems = [], testOutput = '', files = [], moduleLine = '', notes = '', maxChars = FIX_PROMPT_CHARS, avoidReplace = [], firstProblems = [] }) {
   const p = request.project, cap = Math.max(MIN_PROMPT_CHARS, Math.floor(maxChars));
+  // R10 P4: a problem the builder already found (a missing export, the app throwing) comes before everything else
+  const firstText = firstProblems.length ? `\nFIX THIS FIRST (the builder already found it; nothing else can pass until it is fixed):\n${firstProblems.slice(0, 4).map(x => `- ${fit(x, 500)}`).join('\n')}\n` : '';
   const header = `You are fixing one milestone of an app in the workspace folder "${p}/". Every path you use starts with "${p}/".
-
+${firstText}
 THIS MILESTONE (${milestone.index + 1} of ${plan.milestones.length}, ${milestone.kind}): ${fit(milestone.title, 160)}
 ${fit(milestone.goal, 600)}
 `;
