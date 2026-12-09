@@ -2,7 +2,9 @@
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { DATA_DIR } from '../config.js';
-import { listEntities, getEntity, entityLog, exportEntity, importEntity } from './store.js';
+import { listEntities, getEntity, entityLog, exportEntity, importEntity, createEntity, setComponent, setStatus, logEntity } from './store.js';
+import { db } from '../db.js';
+import { personaToCast, validatePersona, modelfileFor, ARCHETYPES, EXAMPLE_PERSONAS } from './persona.js';
 import { ensureCastSeries } from '../media/series.js';
 import { startNaming, namingJob, approveIdentities, leaveOut, withProblems } from './service.js';
 import { duplicateGroups, applyMerge, undoMerge } from './merge.js';
@@ -69,6 +71,33 @@ export function installCastRoutes(app, deps = {}) {
     const j = namingJob(String(req.params.jobId));
     if (!j) throw fail(404, 'no such job');
     res.json(j);
+  }));
+  app.get('/api/cast/persona/examples', route(async (_req, res) => res.json({ archetypes: ARCHETYPES, examples: EXAMPLE_PERSONAS })));
+  // Persona Forge: a persona becomes a named person, ready for the builder (server/cast/persona.js). Admin (auth.js).
+  app.post('/api/cast/persona', route(async (req, res) => {
+    const persona = req.body;
+    const bad = validatePersona(persona);
+    if (bad) throw fail(400, bad);
+    const { name, components } = personaToCast(persona);
+    const norm = x => String(x ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const taken = listEntities().find(e => !['left_out', 'merged'].includes(e.status) && (norm(e.name) === norm(name) || norm(e.components?.identity?.name) === norm(name)));
+    if (taken) throw fail(409, `the name "${name}" is already in the Cast (${taken.id})`);
+    const id = db.transaction(() => {
+      const { id: newId } = createEntity({ kind: 'person', name });
+      for (const [comp, data] of Object.entries(components)) setComponent(newId, comp, data);
+      setStatus(newId, 'named');
+      logEntity(newId, { component: 'identity', action: 'persona_created', detail: { archetype: persona.archetype || null } });
+      return newId;
+    })();
+    res.json(withoutFilePaths(getEntity(id)));
+  }));
+  app.get('/api/cast/:id/modelfile', route(async (req, res) => {
+    const e = getEntity(String(req.params.id));
+    if (!e) throw fail(404, 'no such entity');
+    const slug = String(e.name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'person';
+    res.set('Content-Type', 'text/plain; charset=utf-8');
+    res.set('Content-Disposition', `attachment; filename="Modelfile-${slug}"`);
+    res.send(modelfileFor(e));
   }));
   app.post('/api/cast/approve', route(async (req, res) => {
     const items = req.body?.items;
