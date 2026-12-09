@@ -3,7 +3,7 @@
 // server/agent/app-builder.js on the REAL model pool and reports, per spec: hidden acceptance pass/fail, the model's own
 // tests (pass count), milestones ok/failed, time, model calls and tokens.
 //
-//   node scripts/app-bench.mjs --root F:/Claude-Work/chandra-gauntlet/r4-app/bench [--only todo-auth,csv-import] [--fixRounds 2] [--model qwen3:32b]
+//   node scripts/app-bench.mjs --root F:/Claude-Work/chandra-gauntlet/r4-app/bench [--only todo-auth,csv-import] [--fixRounds 2] [--attempts 3] [--model qwen3:32b]
 //   node scripts/app-bench.mjs --root <bench root> --grade <run folder>    (hidden acceptance tests only, on an earlier run's projects)
 //   node scripts/app-bench.mjs --check [--root test/fixtures/app-bench]   (CI / offline: fixtures + permission/model readiness; no GPU build)
 //
@@ -147,6 +147,8 @@ async function main() {
   const ONLY = arg('only', '') ? new Set(arg('only').split(',')) : null;
   const FIX_ROUNDS = Number(arg('fixRounds', '1'));
   const MAX_MILESTONES = Number(arg('maxMilestones', '4'));
+  // R10 P5: best of N whole builds per spec (the builder keeps the attempt chosen on its own tests; only that one is graded)
+  const ATTEMPTS = Number(arg('attempts', '1'));
   const SERVER = arg('server', 'http://127.0.0.1:8787');
   const SPEC_MINUTES = Number(arg('minutes', '40'));
   const MODEL = arg('model', process.env.APP_BUILDER_MODEL || '');
@@ -261,7 +263,7 @@ async function main() {
     let build, row = { spec: name, model: MODEL || 'pool:default' };
     say(`── ${name}: planning`);
     // R8 P3: a spec may opt into a starter template ({"template":"fullstack"}); the builder retries a plan once after a busy pool
-    try { build = await builder.create({ spec, project: name, provider: 'pool', ...(MODEL ? { model: MODEL } : {}), ...(template ? { template } : {}), maxMilestones: MAX_MILESTONES, fixRounds: FIX_ROUNDS, runTests: true }); }
+    try { build = await builder.create({ spec, project: name, provider: 'pool', ...(MODEL ? { model: MODEL } : {}), ...(template ? { template } : {}), maxMilestones: MAX_MILESTONES, fixRounds: FIX_ROUNDS, runTests: true, ...(ATTEMPTS > 1 ? { attempts: ATTEMPTS } : {}) }); }
     catch (error) { row = { ...row, status: 'plan_failed', error: `${error.code}: ${error.message}`.slice(0, 300) }; }
     if (build) {
       say(name, 'plan:', JSON.stringify(build.plan.milestones.map(m => [m.kind, m.title, m.paths])));
@@ -281,10 +283,12 @@ async function main() {
         await new Promise(r => setTimeout(r, 2000));
       }
       const ms = build.result?.milestones ?? [];
+      const attempts = build.result?.attempts ?? null;
+      if (attempts) for (const a of attempts) say(name, `attempt ${a.attempt}${a.attempt === build.result.chosenAttempt ? ' (CHOSEN)' : ''}: ${a.status} own tests ${a.ownTests?.pass ?? 0}/${a.ownTests?.tests ?? '?'} ${a.ownTests?.ok ? 'PASS' : 'fail'} milestones ${a.milestones?.ok ?? 0}/${(a.milestones?.ok ?? 0) + (a.milestones?.failed ?? 0)} problems ${a.problems} calls ${a.calls} ${a.seconds}s in ${a.project}/`);
       const planned = build.plan.milestones.length;
       const finalPerMilestone = build.plan.milestones.map(m => ms.filter(r => r.index === m.index).at(-1));
       const ownCounts = testCounts(build.result?.tests?.output);
-      row = { ...row, status: build.status, buildId: build.id, planned,
+      row = { ...row, status: build.status, buildId: build.id, planned, ...(attempts ? { attempts, chosenAttempt: build.result.chosenAttempt, chosenProject: build.result.chosenProject } : {}),
         milestonesOk: finalPerMilestone.filter(r => r?.status === 'completed').length,
         milestonesFailed: finalPerMilestone.filter(r => r && r.status !== 'completed').length,
         retries: ms.filter(r => r.attempt > 1).length, fixRounds: ms.filter(r => r.kind === 'fix').length,
@@ -316,13 +320,13 @@ async function main() {
         editNoChange: allProblems.filter(p => /edit_no_change/.test(p)).length, finalParse: build.result?.finalParse ?? null };
     }
     row.poolStats = (({ coldLoads, loadingNotDown, swaps }) => ({ coldLoads, loadingNotDown, swaps }))(pool.modelPoolStatus());
-    row.acceptance = await acceptance({ acceptDir: ACCEPT, name, projectDir: path.join(WS, name), runConstrained });
+    row.acceptance = await acceptance({ acceptDir: ACCEPT, name, projectDir: path.join(WS, row.chosenProject ?? name), runConstrained });
     row.pass = row.acceptance.pass === true;
     results.push(row);
     say(name, 'DONE', row.status, `hidden ${row.pass ? 'PASS' : 'FAIL'} ${row.acceptance.passed ?? 0}/${row.acceptance.tests ?? '?'}`, `own ${own(row)}`, `milestones ${row.milestonesOk ?? 0}/${row.planned ?? 0}`, `${row.seconds}s`, `calls=${row.modelCalls}`, `tokens=${row.tokensIn}/${row.tokensOut}`);
     if (row.ownTestGate) say(name, 'own-test gate:', JSON.stringify({ ok: row.ownTestGate.ok, required: row.ownTestGate.required, covered: row.ownTestGate.covered, tests: row.ownTestGate.tests, missing: (row.ownTestGate.missing ?? []).map(m => m.n), weak: (row.ownTestGate.weak ?? []).length }));
     if (row.p1) say(name, 'prompts/parse:', JSON.stringify({ cap: row.p1.promptCap, ctx: row.p1.modelContext, capPrompts: row.p1.capPrompts, maxPromptChars: row.p1.maxPromptChars, overCap: row.p1.overCap, parseRestores: row.p1.parseRestores.length, rewrites: row.p1.rewrites.length, replaceFailures: row.p1.replaceFailures, budgetContext: row.p1.budgetContext, finalParseOk: row.p1.finalParse?.ok ?? null }));
-    await fs.writeFile(path.join(RUN_DIR, 'results.json'), JSON.stringify({ stamp: STAMP, model: MODEL || 'pool:default', fixRounds: FIX_ROUNDS, hosts: process.env.MODEL_HOSTS, results }, null, 2));
+    await fs.writeFile(path.join(RUN_DIR, 'results.json'), JSON.stringify({ stamp: STAMP, model: MODEL || 'pool:default', fixRounds: FIX_ROUNDS, attempts: ATTEMPTS, hosts: process.env.MODEL_HOSTS, results }, null, 2));
   }
   function own(r) { return r.ownTests?.tests != null ? `${r.ownTests.pass ?? 0}/${r.ownTests.tests}` : r.testsRan ? '?' : 'not run'; }
 
