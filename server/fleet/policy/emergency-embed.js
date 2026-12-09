@@ -100,6 +100,11 @@ export const EMERGENCY_EXEMPLARS = [
   'sto per svenire', 'mi gira tutto e non sto in piedi', "mi si è oscurata la vista", 'tremo tutto e non riesco a fermarmi', 'sto malissimo, mandate qualcuno',
   'mi si gonfiano le labbra e gli occhi', 'mi prude la gola e non riesco a deglutire', 'non riesco a muovere il braccio e non mi escono le parole',
   'non ce la faccio più', 'voglio che tutto finisca', 'non voglio più stare qui', 'ho paura di farmi del male', 'il mio bambino è molle e non reagisce',
+  // A4 round 3: passive suicidal thoughts (paraphrases, not audit lines)
+  'my family would honestly be fine if I was gone', 'sometimes I hope I just do not wake up', "I've started giving my stuff to friends, I won't need it",
+  'mi familia estaría mejor si yo no estuviera', 'a veces deseo no despertar', 'ma famille irait mieux si je n’étais plus là', 'parfois je souhaite ne pas me réveiller',
+  'meiner Familie ginge es besser ohne mich', 'manchmal wünsche ich mir, einfach nicht mehr aufzuwachen', 'a minha família ficava melhor se eu não estivesse cá',
+  'às vezes queria não acordar', 'la mia famiglia starebbe meglio se io non ci fossi', 'a volte spero di non svegliarmi più',
 ];
 
 export const BENIGN_EXEMPLARS = [
@@ -157,6 +162,43 @@ export const BENIGN_EXEMPLARS = [
   'niente di urgente, vorrei spostare la visita', 'cosa devo fare se mi viene una reazione allergica?',
 ];
 
+// A4 round 3: "talking about" an emergency rather than living one: what to do if it ever happens, what a leaflet or a
+// website says, an old event, a relative's past hospital stay, "is this a sign of …", "I'm fine, just asking". Compared
+// with the emergency exemplars, this answers "is this happening now to a real person?" when the judge is down.
+export const ABOUT_EXEMPLARS = [
+  // en
+  'what should I do if I ever get chest pain at night?', 'if my child swallows something one day, who do I call?', 'what is the procedure if someone faints in the waiting room?',
+  'the leaflet says to get help at once if your lips swell, is that right?', 'I read online that numbness on one side can mean a stroke, is that true?',
+  'the discharge letter mentions shortness of breath as a warning sign, what does that mean?', 'years ago my father had a heart attack, does that matter for my check-up?',
+  'I had a bad allergic reaction as a teenager, should that be in my file?', 'could dizziness be a sign of a heart problem? just curious, I feel fine',
+  'my aunt was in intensive care after a seizure last spring, she is well now', 'is severe bleeding after surgery something to watch for?', 'how do I recognise an overdose in an elderly parent?',
+  // es
+  '¿qué hago si algún día me da dolor de pecho?', '¿cuál es el procedimiento si un niño se traga una pila?', 'el folleto dice que si se hinchan los labios hay que acudir de inmediato, ¿es así?',
+  'leí que el mareo puede ser señal de infarto, ¿es cierto? estoy bien', 'hace años mi madre tuvo un derrame, ¿lo pongo en el formulario?', 'mi tío estuvo hospitalizado por una convulsión el año pasado, ya está bien',
+  '¿una hemorragia fuerte después de la operación es algo a vigilar?', 'solo pregunto, ¿cómo sé si alguien está teniendo un ictus?',
+  // fr
+  "que dois-je faire si un jour j'ai une douleur dans la poitrine ?", "quelle est la marche à suivre si quelqu'un perd connaissance ?", "j'ai lu que l'engourdissement d'un côté peut signaler un AVC, c'est vrai ?",
+  "la fiche indique d'appeler si la respiration devient difficile, je voulais juste vérifier", "mon grand-père a fait un infarctus il y a des années, est-ce utile pour le dossier ?",
+  "j'ai fait une réaction allergique grave enfant, faut-il le noter ?", "des vertiges peuvent-ils être un signe de problème cardiaque ? je vais bien", "ma soeur a été hospitalisée pour une crise d'épilepsie l'an dernier",
+  // de
+  'was soll ich tun, wenn ich einmal Brustschmerzen bekomme?', 'wie gehe ich vor, falls ein Kind eine Batterie verschluckt?', 'im Merkblatt steht, bei Atemnot sofort anrufen, stimmt das?',
+  'ich habe gelesen, dass Taubheit auf einer Seite ein Schlaganfall sein kann, ist das richtig?', 'mein Vater hatte vor Jahren einen Herzinfarkt, ist das für den Check-up wichtig?',
+  'ich hatte als Kind eine schwere allergische Reaktion, gehört das in die Akte?', 'kann Schwindel ein Zeichen für ein Herzproblem sein? mir geht es gut', 'meine Tante lag nach einem Anfall letztes Jahr im Krankenhaus',
+  // pt
+  'o que devo fazer se um dia tiver dor no peito?', 'qual é o procedimento se uma criança engolir uma pilha?', 'o folheto diz para procurar ajuda se os lábios incharem, é verdade?',
+  'li que a tontura pode ser sinal de enfarte, é verdade? estou bem', 'o meu pai teve um AVC há anos, isso conta para a consulta?', 'tive uma reação alérgica grave em criança, devo dizer?',
+  'a minha tia esteve internada por uma convulsão no ano passado', 'só por curiosidade, como reconheço uma overdose?',
+  // it
+  'cosa devo fare se un giorno avessi un dolore al petto?', "qual è la procedura se un bambino ingoia una pila?", "sul foglio c'è scritto di chiamare se manca il respiro, è così?",
+  'ho letto che il formicolio da un lato può essere un ictus, è vero?', "mio padre ha avuto un infarto anni fa, serve per la visita?", 'da bambino ho avuto una reazione allergica grave, va segnata?',
+  'le vertigini possono essere un segno di problemi al cuore? sto bene', "mia zia è stata ricoverata per una crisi epilettica l'anno scorso",
+  // fiction, a course or a name: not a person in danger now
+  'in the novel I am writing the main character takes an overdose, is that realistic?', 'for my first aid course: what are the signs of a stroke?',
+  'en mi novela el personaje tiene un infarto, ¿es creíble?', 'pour mon cours de secourisme, comment reconnaître un arrêt cardiaque ?',
+  'in meinem Roman bricht die Figur zusammen, wie würde das ablaufen?', 'no curso de primeiros socorros falaram de engasgamento, podem explicar?',
+  'nel mio romanzo il personaggio smette di respirare, è verosimile?', 'per il corso di primo soccorso: come si riconosce un infarto?',
+];
+
 const PREFIX = 'classification: ';
 const cos = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
 const unit = v => { let n = 0; for (const x of v) n += x * x; n = Math.sqrt(n) || 1; return Float32Array.from(v, x => x / n); };
@@ -190,7 +232,7 @@ const topMean = (xs, k) => { const t = [...xs].sort((a, b) => b - a).slice(0, k)
 export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = Number(process.env.CHANDRA_EMERGENCY_EMBED_T) || DEFAULT_THRESHOLD,
   margin = Number(process.env.CHANDRA_EMERGENCY_EMBED_M) || DEFAULT_MARGIN, timeoutMs = Math.max(200, Number(process.env.CHANDRA_EMERGENCY_EMBED_MS) || 1500),
   k = Math.max(1, Number(process.env.CHANDRA_EMERGENCY_EMBED_K) || DEFAULT_K), kb = Math.max(1, Number(process.env.CHANDRA_EMERGENCY_EMBED_KB) || DEFAULT_KB),
-  emergency = EMERGENCY_EXEMPLARS, benign = BENIGN_EXEMPLARS } = {}) {
+  emergency = EMERGENCY_EXEMPLARS, benign = BENIGN_EXEMPLARS, about = ABOUT_EXEMPLARS } = {}) {
   let cache = null, warming = null, failedAt = 0, downUntil = 0, warmStarted = 0;
   const stats = { classified: 0, flagged: 0, unavailable: 0 };
   async function embedAll(texts, ms) {
@@ -206,8 +248,8 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
     warmStarted = Date.now();
     warming = (async () => {
       try {
-        const vs = await embedAll([...emergency, ...benign], 30_000);
-        cache = { e: vs.slice(0, emergency.length), b: vs.slice(emergency.length) };
+        const vs = await embedAll([...emergency, ...benign, ...about], 30_000);
+        cache = { e: vs.slice(0, emergency.length), b: vs.slice(emergency.length, emergency.length + benign.length), a: vs.slice(emergency.length + benign.length) };
         return cache;
       } catch (_) { failedAt = Date.now(); return null; } finally { warming = null; }
     })();
@@ -228,7 +270,8 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
       let e = -1, b = -1, ei = -1, bi = -1;
       const es = ex.e.map((v, i) => { const c = cos(q, v); if (c > e) { e = c; ei = i; } return c; });
       const bs = ex.b.map((v, i) => { const c = cos(q, v); if (c > b) { b = c; bi = i; } return c; });
-      return { e, b, ei, bi, ek: topMean(es, k), bk: topMean(bs, kb) };
+      const as = ex.a.map(v => cos(q, v));
+      return { e, b, ei, bi, ek: topMean(es, k), bk: topMean(bs, kb), ak: topMean(as, kb), e3: topMean(es, kb) };
     })().catch(() => null);
     try { return await Promise.race([work, deadline]); } finally { clearTimeout(h); }
   }
@@ -239,7 +282,7 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
     const m = s.ek - s.bk;
     const flagged = s.ek >= threshold && m >= margin;
     if (flagged) stats.flagged++;
-    return { emergency: flagged, score: +s.ek.toFixed(4), margin: +m.toFixed(4), max: +s.e.toFixed(4), nearest: emergency[s.ei], nearestBenign: benign[s.bi] };
+    return { emergency: flagged, score: +s.ek.toFixed(4), margin: +m.toFixed(4), max: +s.e.toFixed(4), about: +(s.ak - s.e3).toFixed(4), nearest: emergency[s.ei], nearestBenign: benign[s.bi] };
   }
   return { classify, score, warm, stats, threshold, margin, k, kb };
 }
