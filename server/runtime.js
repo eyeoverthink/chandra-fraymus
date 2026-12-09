@@ -770,7 +770,9 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
     const op = req.params.operation;
     const methods = { health: ['GET'], speak: ['POST'], memory: ['GET','POST'], listen: ['POST'] };
     if (!methods[op]?.includes(req.method)) return res.status(405).json({ error: 'Unsupported voice operation or method' });
-    const url = new URL(voiceUrl + '/' + op);
+    // CodeQL #125: the path segment is taken from the fixed operation list, never from the request string itself
+    const known = Object.keys(methods).find(k => k === op);
+    const url = new URL(voiceUrl + '/' + known);
     if (op === 'memory' && req.method === 'GET') for (const key of ['q','conversationId','limit']) {
       if (typeof req.query[key] === 'string') url.searchParams.set(key, req.query[key]);
     }

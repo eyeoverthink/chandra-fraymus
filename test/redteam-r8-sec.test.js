@@ -124,7 +124,7 @@ test('r8 M-4: a queued text is sealed at rest: the scratch DB holds neither the 
   assert.match(queued.to, /9876$/, 'last 4 kept for display');
   const row = sdb.prepare('SELECT * FROM sms_outbox WHERE id = ?').get(queued.id);
   assert.match(row.to_number, /^enc1:/); assert.match(row.body, /^enc1:/);
-  assert.match(row.to_sha, /^[0-9a-f]{64}$/);
+  assert.match(row.to_sha, /^h1:[0-9a-f]{64}$/, "r9 M-2: a keyed HMAC, not a plain SHA-256");
   // a legacy plain-text row (queued before r8) is sealed the next time the sender touches the outbox
   sdb.prepare("INSERT INTO sms_outbox (id, to_number, to_masked, to_sha, body, body_sha, status, approved_by, created_at) VALUES ('sms-legacy', '+15550007777', '+1???7777', 'x', 'legacy words here', 'y', 'queued', 'human', ?)").run(Date.now());
   const got = [];

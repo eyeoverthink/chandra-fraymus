@@ -19,6 +19,7 @@ import { PROPS } from './props.js';
 import { shotSvg, layoutOf, FONT } from './scene.js';
 import { loadProduct, opaqueBox } from './product.js';
 import { safeRect, captionBand, captionLayout, drawCaption, DEFAULT_LOOK } from './shortform.js';
+import { PHOTO_FONT, studioBackdrop, drawPhotoCaption } from '../photo-look.js';
 
 /** Title-safe margins (shares of width / height) per shape; a tall frame keeps more clear at the top for platform UI. */
 export const END_CARD_SAFE = Object.freeze({ '16:9': { x: 0.05, top: 0.06 }, '9:16': { x: 0.08, top: 0.1 }, '1:1': { x: 0.06, top: 0.07 } });
@@ -169,18 +170,21 @@ const drawIn = (ctx, img, b, k) => { if (k <= 0.01 || !b) return; const s = scal
  * (peaking at 1.02×, inside the POP_OVERSHOOT the layout already allows), a new beat without leaving their boxes.
  */
 export const cardPump = age => (age == null || age < 0 || age >= 0.6 ? 1 : 0.8 + 0.2 * Math.max(0, backOut(age / 0.45)));
-export function drawEndCard(ctx, L, assets, t, { only = null, tagline = '', pump = null } = {}) {
+export function drawEndCard(ctx, L, assets, t, { only = null, tagline = '', pump = null, style = 'flat' } = {}) {
   const want = n => !only || only.includes(n), m = cardPump(pump);
   if (want('logo') && assets.logo && L.logo) drawIn(ctx, assets.logo, L.logo, popAt(t, 0.1) * m);
   if (want('product') && assets.product && L.product) drawIn(ctx, assets.product, L.product, popAt(t, 0.18) * m);
   if (want('tagline') && L.tagline && String(tagline).trim()) {
     const k = Math.min(1, popAt(t, 0.3)); if (k <= 0.01) return;
-    let size = L.taglineSize; ctx.font = `900 ${size}px ${FONT}`;
+    // the photo look (R9): a plain medium-weight sans in charcoal on the lit studio backdrop, no outline stroke
+    const photo = style === 'photo', face = photo ? `600 %spx ${PHOTO_FONT}` : `900 %spx ${FONT}`;
+    let size = L.taglineSize; ctx.font = face.replace('%s', size);
     const text = String(tagline).trim().slice(0, 60), maxW = L.tagline.w * 0.96;
-    while (size > 12 && ctx.measureText(text).width > maxW) { size -= 2; ctx.font = `900 ${size}px ${FONT}`; }
+    while (size > 12 && ctx.measureText(text).width > maxW) { size -= 2; ctx.font = face.replace('%s', size); }
     ctx.save(); ctx.globalAlpha = k; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     const x = L.tagline.x + L.tagline.w / 2, y = L.tagline.y + L.tagline.h / 2;
-    ctx.lineWidth = size * 0.2; ctx.lineJoin = 'round'; ctx.strokeStyle = '#0b0b1a'; ctx.strokeText(text, x, y); ctx.fillStyle = '#ffffff'; ctx.fillText(text, x, y);
+    if (photo) { ctx.fillStyle = '#16181d'; ctx.fillText(text, x, y); }
+    else { ctx.lineWidth = size * 0.2; ctx.lineJoin = 'round'; ctx.strokeStyle = '#0b0b1a'; ctx.strokeText(text, x, y); ctx.fillStyle = '#ffffff'; ctx.fillText(text, x, y); }
     ctx.restore();
   }
 }
@@ -201,26 +205,29 @@ const maskBox = (m, w, h) => { let x0 = w, y0 = h, x1 = -1, y1 = -1, n = 0; for 
  * @param caption  the words on screen at that moment ({ words, hot }) or null
  * @param shortform null (the plain end card, captions drawn by the scene), or the short-form kit's { bands, look }: the
  *                  layout keeps inside those bands and the caption is drawn as the short-form karaoke caption draws it
+ * @param photo    true: the photo look's end card (R9): the studio backdrop, the photo caption and tagline, no cast
  * @returns {{ ok, problems: string[], layout, layoutOverlaps: string[], pixels: {[name]: {pixels, box}}, shared: {[pair]: n}, png? }}
  */
-export async function checkEndCardFrame({ shot, format = '16:9', assets, caption = null, tagline = '', t = 1.4, dur = 3, png = false, layout = null, shortform = null }) {
+export async function checkEndCardFrame({ shot, format = '16:9', assets, caption = null, tagline = '', t = 1.4, dur = 3, png = false, layout = null, shortform = null, photo = false }) {
   // `layout`: check a given layout instead of the computed one (a test that the check catches a bad one)
   const bands = shortform ? (shortform.bands || {}) : null;
   const L = layout || layoutFor(format, assets, { tagline, bands }), { w, h } = L, n = w * h;
   const es = endCardShot(shot, format, L), bare = { ...es.shot, cast: [] };
   const raster = async svg => { const c = createCanvas(w, h), g = c.getContext('2d'); g.drawImage(await loadImage(Buffer.from(svg)), 0, 0, w, h); return { c, g }; };
-  const base = await raster(shotSvg(bare, t, { format, dur }));
+  const style = photo ? 'photo' : 'flat';
+  const base = photo ? (() => { const c = studioBackdrop(w, h, { setting: shot?.setting || 'room' }); return { c, g: c.getContext('2d') }; })() : await raster(shotSvg(bare, t, { format, dur }));
   const baseData = base.g.getImageData(0, 0, w, h).data;
   const masks = {};
-  const withOverlay = names => { const c = createCanvas(w, h), g = c.getContext('2d'); g.drawImage(base.c, 0, 0); drawEndCard(g, L, assets, t, { only: names, tagline }); return g.getImageData(0, 0, w, h).data; };
+  const withOverlay = names => { const c = createCanvas(w, h), g = c.getContext('2d'); g.drawImage(base.c, 0, 0); drawEndCard(g, L, assets, t, { only: names, tagline, style }); return g.getImageData(0, 0, w, h).data; };
   // the short-form caption, drawn by the short-form kit over a frame (the scene draws none in that style)
   const sfCaption = g => { const CL = captionLayout(g, caption.words, { w, h, safe: safeRect(w, h, bands), look: shortform.look || DEFAULT_LOOK }); drawCaption(g, CL, caption.words, Math.max(0, Math.min(caption.words.length - 1, caption.hot ?? caption.words.length - 1))); };
   if (L.logo && assets.logo) masks.logo = diffMask(baseData, withOverlay(['logo']), n);
   if (L.product && assets.product) masks.product = diffMask(baseData, withOverlay(['product']), n);
   if (L.tagline && String(tagline).trim()) masks.tagline = diffMask(baseData, withOverlay(['tagline']), n);
-  if (caption?.words?.length && shortform) { const c = createCanvas(w, h), g = c.getContext('2d'); g.drawImage(base.c, 0, 0); sfCaption(g); masks.caption = diffMask(baseData, g.getImageData(0, 0, w, h).data, n); }
+  if (caption?.words?.length && photo && !shortform) { const c = createCanvas(w, h), g = c.getContext('2d'); g.drawImage(base.c, 0, 0); drawPhotoCaption(g, caption.words, caption.hot, { format, w, h }); masks.caption = diffMask(baseData, g.getImageData(0, 0, w, h).data, n); }
+  else if (caption?.words?.length && shortform) { const c = createCanvas(w, h), g = c.getContext('2d'); g.drawImage(base.c, 0, 0); sfCaption(g); masks.caption = diffMask(baseData, g.getImageData(0, 0, w, h).data, n); }
   else if (caption?.words?.length) masks.caption = diffMask(baseData, (await raster(shotSvg(bare, t, { format, dur, caption }))).g.getImageData(0, 0, w, h).data, n);
-  if (es.shot.cast.length) masks.cast = diffMask(baseData, (await raster(shotSvg(es.shot, t, { format, dur }))).g.getImageData(0, 0, w, h).data, n);
+  if (es.shot.cast.length && !photo) masks.cast = diffMask(baseData, (await raster(shotSvg(es.shot, t, { format, dur }))).g.getImageData(0, 0, w, h).data, n);
   const names = Object.keys(masks), shared = {}, problems = [];
   for (let i = 0; i < names.length; i++) for (let j = i + 1; j < names.length; j++) {
     let k = 0; const a = masks[names[i]], b = masks[names[j]]; for (let p = 0; p < n; p++) if (a[p] && b[p]) k++;
@@ -234,9 +241,10 @@ export async function checkEndCardFrame({ shot, format = '16:9', assets, caption
   problems.push(...layoutOverlaps.map(x => `layout: ${x}`));
   let image = null;
   if (png) {
-    const full = await raster(shotSvg(es.shot, t, { format, dur, caption: shortform ? null : caption }));
-    drawEndCard(full.g, L, assets, t, { tagline });
+    const full = photo ? (() => { const c = createCanvas(w, h), g = c.getContext('2d'); g.drawImage(base.c, 0, 0); return { c, g }; })() : await raster(shotSvg(es.shot, t, { format, dur, caption: shortform ? null : caption }));
+    drawEndCard(full.g, L, assets, t, { tagline, style });
     if (shortform && caption?.words?.length) sfCaption(full.g);
+    else if (photo && caption?.words?.length) drawPhotoCaption(full.g, caption.words, caption.hot, { format, w, h });
     image = full.c.toBuffer('image/png');
   }
   return { ok: problems.length === 0, problems, layout: L, layoutOverlaps, droppedProps: es.droppedProps, droppedCast: es.droppedCast, pixels, shared, ...(image ? { png: image } : {}) };

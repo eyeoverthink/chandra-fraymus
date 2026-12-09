@@ -51,6 +51,9 @@ const WS_MAP = {
   fleet:         { variant: 'error', duration: 24 * 3600_000, fmt: p => p?.type === 'staff_alert' && p.alert
     ? `URGENT: ${p.alert.agentId || 'an agent'} flagged a possible medical emergency (${String(p.alert.rule || '').replace(/^emergency\./, '')}). Open Fleet and acknowledge it.`
     // round-8: an alert nobody acknowledged in time is escalated (second tier)
+    // round-9: past the alert budget the server sends one storm summary per window instead of one toast per alert
+    : p?.type === 'staff_alert_escalated' && p.alert?.storm
+      ? `CRITICAL: alert storm: ${Number(p.alert.open) || 0} open alerts. Further alerts are recorded in Fleet but not toasted for a few minutes. Open Fleet now.`
     : p?.type === 'staff_alert_escalated' && p.alert
       ? `CRITICAL: a possible medical emergency from ${p.alert.agentId || 'an agent'} has waited ${Math.max(1, Math.round((Date.now() - Number(p.alert.createdAt)) / 60_000))} min without acknowledgement${p.alert.count > 1 ? ` (${p.alert.count} messages)` : ''}. Open Fleet now.`
       : p?.type === 'staff_alert_updated' && p.alert

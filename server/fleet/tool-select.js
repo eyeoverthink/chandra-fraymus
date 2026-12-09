@@ -128,6 +128,7 @@ export function needsApproval(tool, args = undefined) {
 // message bodies count as well.
 const UNTRUSTED_GROUPS = new Set(['email', 'mail', 'web', 'browser', 'hermes', 'social', 'rss', 'trends', 'youtube', 'scrape', 'search',
   'attachment', 'attachments', 'upload', 'uploads', 'messaging', 'sms', 'inbox', 'chat-in']);
+// (support.kb_search is untrusted by its own definition, `untrusted: true`, in server/support/actions.js — round 9)
 const UNTRUSTED_NAME = /^(?:web[._-]|browser|email\.|mail\.|rss|scrape|attachment\.|upload\.|sms\.|messaging\.)|(?:^|[._-])(?:fetch|api_get|api_request|parallel_fetch|web_search|search_web|inbox|read_mail|read_message|read_messages|get_message|get_messages|page_text|get_page_text|scrape|crawl|osint|upload|uploads)(?:$|[._-])/i;
 export function isUntrustedSource(tool) {
   if (!tool) return false;
@@ -149,10 +150,34 @@ const OUTBOUND_NAME = /(?:^|[._-])(?:web_search|search_web|websearch|fetch|fetch
 const hasData = v => typeof v === 'string' ? v.trim().length >= 2
   : Array.isArray(v) ? v.some(hasData)
   : v && typeof v === 'object' ? Object.values(v).some(hasData) : false;
+// round-9 audit (2026-12-08): writing to persistent memory, notes or the knowledge base leaves the run boundary as surely
+// as a message does: what a tainted run stores comes back in every later prompt (and to other agents), and PHI stored in
+// the clear outlives the run's seal. These are the `persist` egress class: carriesDataOut is true for them (so the
+// runtime keeps their arguments sealed and asks a person for them in a tainted run). Declared with `effect: 'persist'`
+// or `persist: true`, or by name. Reads (recall, search, list) are not persist.
+const PERSIST_NAME = /(?:^|[._-])(?:(?:memory|memories|notes?|kb|knowledge|facts?)[._-](?:store|save|write|add|put|set|upsert|create|append|update|assert|remember|insert)|(?:store|save|write|add|put|upsert|create|append|insert)[._-](?:memory|memories|notes?|facts?|knowledge)|remember|fact_assert|assert_fact)(?:$|[._-])/i;
+/** The egress class of a tool: 'persist' (writes durable memory / notes / KB), 'external' (sends or reaches outside), or null. */
+export function egressClass(tool) {
+  if (!tool) return null;
+  if (tool.effect === 'persist' || tool.persist === true) return 'persist';
+  if (tool.readOnly === true || tool.effect === 'read') return null;
+  const name = String(tool.name || '');
+  const lead = name.split('.').pop().split(/[_-]/)[0].toLowerCase();
+  if (PERSIST_NAME.test(name) && !READ_LEAD.has(lead) && !/(?:^|[._-])(?:recall|search|list|get|read|lookup|find)(?:$|[._-])/i.test(name)) return 'persist';
+  if (tool.network === 'external' || egressReason(tool) !== null) return 'external';
+  return null;
+}
+const hasAnyData = v => typeof v === 'string' ? v.trim().length >= 1
+  : typeof v === 'number' ? true
+  : Array.isArray(v) ? v.some(hasAnyData)
+  : v && typeof v === 'object' ? Object.values(v).some(hasAnyData) : false;
 /** Is this call one that could carry the run's data out (a query, fetch, post or message with free text in it)? */
 export function carriesDataOut(tool, args = {}) {
   if (!tool) return false;
+  // a write to durable memory counts with any non-empty value (a stored fragment is joined with later ones)
+  if (tool.effect === 'persist' || tool.persist === true) return hasAnyData(args);
   if (tool.effect === 'internal') return false;
+  if (egressClass(tool) === 'persist') return hasAnyData(args);
   const group = String(tool.group || '').toLowerCase();
   const lead = String(tool.name || '').split('.').pop().split(/[_-]/)[0].toLowerCase();
   // reading one's own mailbox or a page already open in the browser sends nothing out

@@ -25,7 +25,7 @@
  * Off unless `generatedShot` is passed to makeCommercial.
  */
 import { spawn } from 'node:child_process';
-import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { writeFileSync, mkdirSync, existsSync, cpSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
@@ -35,6 +35,7 @@ import { SETTINGS } from './flat/kit.js';
 import { shotSvg } from './flat/scene.js';
 import { loadProduct } from './flat/product.js';
 import { clipSharpness } from './sharpness.js';
+import { lineNouns, promptRelevance, studioBackdrop, startFrameSsim, stillClip, stylizeClip, START_SSIM_MIN } from './photo-look.js';
 
 /** The size Wan 2.2 TI2V 5B is asked for (multiples of 32; Looks' 16:9 size, known to fit the 12 GB card). */
 export const GEN_SIZE = Object.freeze({ width: 960, height: 544 });
@@ -117,19 +118,35 @@ export function relevanceReport(shots, { brandName = null, productNoun = null, k
  * The prompt for one generated beat, built from the line (data, not instructions): what is shown, where, in what
  * light, with the camera held to a slow push so the product stays framed. ≤ 1200 characters. Pure.
  */
-export function shotPrompt(shot, { brandName = null, productNoun = null, fromProduct = false, briefText = '' } = {}) {
-  const nouns = keyNouns(shot.say, { brandName, productNoun }).filter(n => n !== String(brandName || '').toLowerCase());
+export function shotPrompt(shot, { brandName = null, productNoun = null, fromProduct = false, briefText = '', look = 'flat' } = {}) {
+  // R9 (Halo gap 1): the nouns come from the line itself (lineNouns: "sirens" for the sirens line), not only from the
+  // flat prop vocabulary — the R9 prompt for a horns/drills/sirens line said "It shows gear"
+  const nouns = promptNouns(shot.say, { brandName, productNoun });
   const place = clean(shot.setting || shot.where || '');
   const brand = clean(brandName || ''), product = clean(productNoun || (fromProduct ? 'product' : ''));
+  const photo = look === 'photo';
   const subject = fromProduct
-    ? `Commercial product shot: the ${brand ? `${brand} ` : ''}${product || 'product'} from the start frame stays in the centre of the frame, its shape, colour and details unchanged.`
-    : `Commercial film shot${brand ? ` for ${brand}` : ''}.`;
-  const shows = nouns.length ? ` It shows ${nouns.map(clean).join(', ')}.` : '';
+    ? `${photo ? 'Photoreal commercial product film' : 'Commercial product shot'}: the ${brand ? `${brand} ` : ''}${product || 'product'} from the start frame stays in the centre of the frame, its shape, colour and details unchanged.`
+    : `${photo ? 'Photoreal commercial film shot' : 'Commercial film shot'}${brand ? ` for ${brand}` : ''}.`;
+  const shows = nouns.length ? ` ${fromProduct ? 'Around it the scene shows' : 'It shows'} ${nouns.map(clean).join(', ')}.` : '';
   const where = place ? ` Setting: ${place}${SETTINGS[place] ? ` (${SETTINGS[place].words.slice(0, 3).join(', ')})` : ''}.` : '';
   const line = ` The moment: ${clip(clean(shot.say), 300)}`;
   const brief = briefText ? ` Brief: ${clip(clean(briefText), 300)}.` : '';
-  const style = ' Slow cinematic camera push-in, soft natural light, shallow depth of field, photorealistic, sharp focus, high detail.';
-  return { prompt: clip(`${subject}${shows}${where}${line}${brief}${style}`, 1200), negative: NEGATIVE };
+  const style = photo ? ' Real photograph, real materials, slow cinematic camera push-in, soft studio key light, shallow depth of field, sharp focus, high detail, no illustration.'
+    : ' Slow cinematic camera push-in, soft natural light, shallow depth of field, photorealistic, sharp focus, high detail.';
+  return { prompt: clip(`${subject}${shows}${where}${line}${brief}${style}`, 1200), negative: photo ? `${NEGATIVE}, cartoon, illustration, drawing, vector art, flat colours` : NEGATIVE, nouns };
+}
+
+/**
+ * The nouns a generated shot's prompt must ask for: the line's key nouns (props, brand, product) and the other nouns
+ * the line says (photo-look.js lineNouns), brand excluded (the product carries it). Deterministic. Pure.
+ */
+export function promptNouns(line, { brandName = null, productNoun = null, max = 5 } = {}) {
+  const brand = String(brandName || '').toLowerCase().split(/\s+/)[0];
+  // only nouns the line SAYS: a prop the art director maps a line to ('exclaim' for a loud line) is not one
+  const key = keyNouns(line, { brandName, productNoun }).filter(n => n !== String(brandName || '').toLowerCase() && saysWord(line, n));
+  const more = lineNouns(line, { max: 8, exclude: [brand, ...key] });
+  return [...new Set([...key, ...more])].slice(0, Math.max(max, key.length));
 }
 
 /**
@@ -230,7 +247,7 @@ export async function clipMotion(file, info = null) {
  * 72 % of a portrait frame wide (46 % high). With `cropSafe` (a 16:9 clip that 9:16 will be cropped from) it stays
  * inside that crop: at most 28 % wide, as before. PNG Buffer.
  */
-export async function productStill(productPath, { width = GEN_SIZE.width, height = GEN_SIZE.height, setting = 'room', backdrop = null, cropSafe = true } = {}) {
+export async function productStill(productPath, { width = GEN_SIZE.width, height = GEN_SIZE.height, setting = 'room', backdrop = null, cropSafe = true, plain = false } = {}) {
   const p = await loadProduct(productPath), S = SETTINGS[setting] || SETTINGS.room;
   const cv = createCanvas(width, height), g = cv.getContext('2d');
   const sky = g.createLinearGradient(0, 0, 0, height); sky.addColorStop(0, S.sky[0]); sky.addColorStop(1, S.sky[1]);
@@ -238,9 +255,9 @@ export async function productStill(productPath, { width = GEN_SIZE.width, height
   if (backdrop) {
     try {
       const img = await loadImage(backdrop), k = Math.max(width / img.width, height / img.height);
-      g.save(); g.filter = `blur(${Math.max(2, Math.round(Math.min(width, height) / 160))}px)`;
+      g.save(); if (!plain) g.filter = `blur(${Math.max(2, Math.round(Math.min(width, height) / 160))}px)`;
       g.drawImage(img, (width - img.width * k) / 2, (height - img.height * k) / 2, img.width * k, img.height * k); g.restore();
-      g.fillStyle = 'rgba(0,0,0,0.18)'; g.fillRect(0, 0, width, height);
+      if (!plain) { g.fillStyle = 'rgba(0,0,0,0.18)'; g.fillRect(0, 0, width, height); }
     } catch { /* the gradient stays */ }
   }
   const portrait = height > width, [mw, mh] = portrait ? [0.72, 0.46] : cropSafe ? [0.28, 0.62] : [0.42, 0.6];
@@ -284,21 +301,35 @@ export function clipsByShape(variants, shapes = ['16:9', '9:16', '1:1']) {
 
 /**
  * Generate the chosen beats. Each generation (one per beat and orientation) takes the card lease, generates, and gives
- * the lease back in a finally; a beat that cannot be generated falls back to its flat shot with the reason (a 9:16
- * whose native clip failed falls back to the landscape crop, and says so). Never throws (except 'cancelled').
- * @param opts   { beats (shot numbers, or 'all' / 'product'), max, seed, steps, waitMs, productNoun, hd, nativeVertical }
+ * the lease back in a finally; a beat that cannot be generated falls back with the reason (a 9:16 whose native clip
+ * failed falls back to the landscape crop, and says so). Never throws (except 'cancelled').
+ *
+ * The look (R9 audit, Halo gap 1 — photo-look.js): `opts.look`
+ *   'flat' (the default) — the start frame is the shot's flat frame (or the product over it) and every clip made is
+ *          stylised (stylizeClip) to read as the same drawn world; a clip that cannot be stylised is not used.
+ *   'photo' — every beat but the end card; the start frame is the product photo on a studio backdrop (no flat scene);
+ *          the clip's first frame must match the start still (SSIM ≥ START_SSIM_MIN) or it is generated once more,
+ *          then the beat becomes its photo still with a slow push (status 'still'). If a beat has no footage at all,
+ *          the commercial drops to the flat look (`look` in the result) and the clips are stylised.
+ * Every look: the prompt is built from the line's nouns and must carry them (promptRelevance); a prompt that misses
+ * them is rebuilt once with the nouns named, then the beat falls back without spending the card.
+ * @param opts   { beats (shot numbers, or 'all' / 'product'), max, seed, steps, waitMs, productNoun, hd, nativeVertical, look, maxJobs }
  * @param shapes the commercial's shapes (which orientations to generate)
- * @param deps   { lease: { acquire({purpose}) }, generate(args) } — defaults: cardLease() and wanGenerate
- * @returns {{ clips: { [index]: { file, ... } }, byShape: { [shape]: { [index]: clip } }, report: [{ shot, status: 'generated'|'partial'|'fallback', why, prompt, variants, sharpness, ... }], prompts }}
+ * @param deps   { lease: { acquire({purpose}) }, generate(args), prompt?(shot, k, built) } — defaults: cardLease() and wanGenerate
+ * @returns {{ clips, byShape, variants, report: [{ shot, status: 'generated'|'partial'|'still'|'fallback', why, prompt, relevance, variants, ... }], prompts, look }}
  */
 export async function prepareGeneratedShots({ shots, brand = null, briefText = '', opts = {}, shapes = ['16:9', '9:16', '1:1'], workDir, onProgress = null, isCancelled = () => false, deps = {} }) {
   const lease = deps.lease || cardLease({ waitMs: Number(opts.waitMs) || 0 });
   const generate = deps.generate || wanGenerate;
-  const wide = opts.beats === 'all' || opts.beats === 'product';
-  const beats = chooseBeats(shots, { beats: opts.beats, max: Number.isInteger(opts.max) ? opts.max : wide ? GEN_MAX_ALL : GEN_MAX_BEATS });
+  let look = opts.look === 'photo' ? 'photo' : 'flat';
+  const beatsAsked = look === 'photo' ? 'all' : opts.beats;
+  const wide = beatsAsked === 'all' || beatsAsked === 'product';
+  const beats = chooseBeats(shots, { beats: beatsAsked, max: Number.isInteger(opts.max) ? opts.max : wide ? GEN_MAX_ALL : GEN_MAX_BEATS });
   const productNoun = opts.productNoun || productWord(briefText, brand?.name) || null;
   const orients = orientationsFor(shapes, { nativeVertical: opts.nativeVertical !== false });
   const hd = opts.hd != null ? !!opts.hd : process.env.CHANDRA_GEN_HD === '1';
+  // the most card jobs this call may start (regenerations included); unset: no cap beyond the beats
+  let jobsLeft = Number.isInteger(opts.maxJobs) && opts.maxJobs >= 0 ? opts.maxJobs : Infinity;
   const clips = {}, variants = {}, report = [], prompts = {};
   const dir = join(workDir, 'generated'); mkdirSync(dir, { recursive: true });
   const jobs = beats.length * orients.length;
@@ -307,62 +338,146 @@ export async function prepareGeneratedShots({ shots, brand = null, briefText = '
     if (isCancelled()) throw new Error('cancelled');
     const shot = shots[k], t0 = Date.now(), row = { shot: k + 1, status: 'fallback', why: null, variants: {} };
     // the brand kit's real product picture in the start frame of every beat that shows the product (or every beat when
-    // all beats are generated and the kit has one); otherwise the shot's own flat frame
+    // all beats are generated and the kit has one); otherwise the shot's own flat frame (flat look) or the studio backdrop (photo look)
     const productBeat = !!(shot.product || shot.productProp || (productNoun && keyNouns(shot.say, { productNoun }).includes(productNoun)) || wide);
     const fromProduct = !!(brand?.product && existsSync(brand.product) && productBeat);
-    const { prompt, negative } = shotPrompt(shot, { brandName: brand?.name || null, productNoun, fromProduct, briefText });
-    Object.assign(row, { prompt, start: fromProduct ? 'the brand kit\'s product picture, composited over the shot\'s scene' : 'the shot\'s flat frame' });
+    // the prompt from the line's nouns; it must carry them (once rebuilt with the nouns named), or the card is not spent
+    const built = shotPrompt(shot, { brandName: brand?.name || null, productNoun, fromProduct, briefText, look });
+    let { prompt, negative } = deps.prompt ? { ...built, prompt: deps.prompt(shot, k, built) } : built;
+    let rel = promptRelevance(prompt, built.nouns, { line: shot.say });
+    if (!rel.ok) {
+      prompt = clip(`${prompt.replace(/\s*$/, '')} The shot must show: ${rel.misses.join(', ')}.`, 1200);
+      if (deps.prompt) prompt = deps.prompt(shot, k, { ...built, prompt, forced: rel.misses });
+      const again = promptRelevance(prompt, built.nouns, { line: shot.say });
+      rel = { ...again, rebuilt: true };
+    }
+    Object.assign(row, { prompt, relevance: { ok: rel.ok, nouns: rel.nouns, misses: rel.misses, ...(rel.rebuilt ? { rebuilt: true } : {}) },
+      start: look === 'photo' ? (fromProduct ? 'the brand kit\'s product photo on a studio backdrop' : 'a studio backdrop') : fromProduct ? 'the brand kit\'s product picture, composited over the shot\'s scene' : 'the shot\'s flat frame' });
     const whys = [];
     for (const o of orients) {
       if (isCancelled()) throw new Error('cancelled');
       const size = genSizeFor(o, { hd }), v = { status: 'fallback', size: `${size.width}x${size.height}` };
       row.variants[o] = v;
-      let startPng;
+      let startPng; const startFile = join(dir, `shot${k + 1}-${o}-start.png`);
       try {
-        startPng = fromProduct ? await productStill(brand.product, { ...size, setting: shot.setting, backdrop: await sceneStill(withoutProductProp(shot, productNoun), size).catch(() => null), cropSafe: o === 'landscape' && !orients.includes('portrait') && (shapes || []).includes('9:16') })
-          : await sceneStill(shot, size);
-        writeFileSync(join(dir, `shot${k + 1}-${o}-start.png`), startPng);
+        startPng = look === 'photo' ? await photoStill(fromProduct ? brand.product : null, { ...size, setting: shot.setting, cropSafe: o === 'landscape' && !orients.includes('portrait') && (shapes || []).includes('9:16') })
+          : fromProduct ? await productStill(brand.product, { ...size, setting: shot.setting, backdrop: await sceneStill(withoutProductProp(shot, productNoun), size).catch(() => null), cropSafe: o === 'landscape' && !orients.includes('portrait') && (shapes || []).includes('9:16') })
+            : await sceneStill(shot, size);
+        writeFileSync(startFile, startPng);
       } catch (e) { v.why = `the start still could not be made: ${clip(e.message, 160)}`; whys.push(`${o}: ${v.why}`); done++; continue; }
-      onProgress?.(`generating shot ${k + 1} (${o}): waiting for the card`, done / jobs);
-      let got;
-      try { got = await lease.acquire({ purpose: `commercial shot ${k + 1} ${o}: ${clip(shot.say, 80)}` }); }
-      catch (e) { got = { ok: false, reason: 'unavailable', detail: clip(e.message, 200) }; }
-      if (!got?.ok) { v.why = `card ${got?.reason || 'unavailable'}: ${got?.detail || 'no detail'}`; whys.push(`${o}: ${v.why}`); done++; continue; }
-      const g0 = Date.now();
-      try {
-        onProgress?.(`generating shot ${k + 1} (${o}) on ${got.worker?.name || 'the card'}`, (done + 0.1) / jobs);
-        const r = await generate({ worker: got.worker, prompt, negative, startPng, seconds: GEN_SECONDS, ...size, seed: Number.isInteger(opts.seed) ? opts.seed : null, steps: opts.steps || null, outDir: join(dir, `shot${k + 1}-${o}`), purpose: `commercial shot ${k + 1} (${o})`,
-          // a 704×1280 clip ran past 30 min on fraymus-home's 12 GB card (R7 real run: 11.8 GB in use, no result at 30 min)
-          timeoutMs: size.width * size.height > GEN_SIZE.width * GEN_SIZE.height ? 75 * 60_000 : 30 * 60_000 });
-        const info = await probeClip(r.file);
-        if (info.seconds < 1) throw new Error(`the clip is ${info.seconds.toFixed(2)} s long`);
-        const motion = await clipMotion(r.file, info);
-        if (motion < GEN_MIN_MOTION) throw new Error(`the clip does not move (first and last frames differ by ${motion}, under ${GEN_MIN_MOTION})`);
-        let sharpness = null; try { sharpness = await clipSharpness(r.file, info); } catch (e) { v.sharpnessError = clip(e.message, 120); }
-        variants[k] = { ...(variants[k] || {}), [o]: { file: r.file, prompt, info, motion, orientation: o } };
-        Object.assign(v, { status: 'generated', why: null, worker: r.worker || got.worker?.name || null, clip: { seconds: +info.seconds.toFixed(3), width: info.width, height: info.height, fps: +info.fps.toFixed(3) }, motion, sharpness,
-          engine: r.detail?.engine || null, generateSeconds: r.detail?.generateSeconds ?? null, workerSeconds: r.seconds ?? null, wallSeconds: +((Date.now() - g0) / 1000).toFixed(1), seed: r.detail?.seed ?? null, steps: r.detail?.steps ?? null, vram: r.detail?.vram ?? r.detail?.peakVramGb ?? null, ...(r.contact?.missedPolls ? { contact: r.contact } : {}) });
-      } catch (e) {
-        if (e.message === 'cancelled') throw e;
-        v.why = `generation failed: ${clip(e.message, 240)}`; whys.push(`${o}: ${v.why}`);
-      } finally {
-        try { await got.release(); } catch (e) { console.error('[generated-shot] lease release:', e.message); }
-        done++;
+      const attempt = async (n) => {
+        if (!rel.ok) return { why: `the prompt does not ask for the line's nouns (${rel.misses.join(', ')}), so the card was not spent` };
+        if (jobsLeft <= 0) return { why: 'the card-job budget for this commercial is spent (maxJobs)' };
+        onProgress?.(`generating shot ${k + 1} (${o}${n ? ', again' : ''}): waiting for the card`, done / jobs);
+        let got;
+        try { got = await lease.acquire({ purpose: `commercial shot ${k + 1} ${o}: ${clip(shot.say, 80)}` }); }
+        catch (e) { got = { ok: false, reason: 'unavailable', detail: clip(e.message, 200) }; }
+        if (!got?.ok) return { why: `card ${got?.reason || 'unavailable'}: ${got?.detail || 'no detail'}`, noCard: true };
+        jobsLeft--;
+        const g0 = Date.now();
+        try {
+          onProgress?.(`generating shot ${k + 1} (${o}) on ${got.worker?.name || 'the card'}`, (done + 0.1) / jobs);
+          const seed = Number.isInteger(opts.seed) ? opts.seed + n : null;
+          const r = await generate({ worker: got.worker, prompt, negative, startPng, seconds: GEN_SECONDS, ...size, seed, steps: opts.steps || null, outDir: join(dir, `shot${k + 1}-${o}${n ? `-${n}` : ''}`), purpose: `commercial shot ${k + 1} (${o})`,
+            // a 704×1280 clip ran past 30 min on fraymus-home's 12 GB card (R7 real run: 11.8 GB in use, no result at 30 min)
+            timeoutMs: size.width * size.height > GEN_SIZE.width * GEN_SIZE.height ? 75 * 60_000 : 30 * 60_000 });
+          const info = await probeClip(r.file);
+          if (info.seconds < 1) throw new Error(`the clip is ${info.seconds.toFixed(2)} s long`);
+          const motion = await clipMotion(r.file, info);
+          if (motion < GEN_MIN_MOTION) throw new Error(`the clip does not move (first and last frames differ by ${motion}, under ${GEN_MIN_MOTION})`);
+          // the start frame is the still we sent: its first frame must match it (photo look: a hard gate, regenerated once)
+          let ssim = null; try { ssim = await startFrameSsim(r.file, startFile, { width: info.width, height: info.height }); } catch (e) { v.ssimError = clip(e.message, 120); }
+          let sharpness = null; try { sharpness = await clipSharpness(r.file, info); } catch (e) { v.sharpnessError = clip(e.message, 120); }
+          const made = { file: r.file, info, motion, ssim, sharpness, r, wallSeconds: +((Date.now() - g0) / 1000).toFixed(1) };
+          if (look === 'photo' && !(ssim >= START_SSIM_MIN)) return { why: `the clip's first frame does not match the start still (SSIM ${ssim ?? 'not measured'}, at least ${START_SSIM_MIN} needed)`, rejected: made };
+          return { made };
+        } catch (e) {
+          if (e.message === 'cancelled') throw e;
+          return { why: `generation failed: ${clip(e.message, 240)}` };
+        } finally {
+          try { await got.release(); } catch (e) { console.error('[generated-shot] lease release:', e.message); }
+        }
+      };
+      let res = await attempt(0);
+      // photo look: a clip whose first frame drifted from the start still is generated once more
+      if (!res.made && res.rejected) { v.firstTry = { why: res.why, ssim: res.rejected.ssim }; res = await attempt(1); v.regenerated = true; }
+      if (res.made) {
+        const { file, info, motion, ssim, sharpness, r, wallSeconds } = res.made;
+        variants[k] = { ...(variants[k] || {}), [o]: { file, prompt, info, motion, orientation: o, start: startFile } };
+        Object.assign(v, { status: 'generated', why: null, worker: r.worker || null, clip: { seconds: +info.seconds.toFixed(3), width: info.width, height: info.height, fps: +info.fps.toFixed(3) }, motion, sharpness, startSsim: ssim,
+          engine: r.detail?.engine || null, generateSeconds: r.detail?.generateSeconds ?? null, workerSeconds: r.seconds ?? null, wallSeconds, seed: r.detail?.seed ?? null, steps: r.detail?.steps ?? null, vram: r.detail?.vram ?? r.detail?.peakVramGb ?? null, ...(r.contact?.missedPolls ? { contact: r.contact } : {}) });
+      } else {
+        v.why = res.why; whys.push(`${o}: ${v.why}`);
+        // photo look: the beat is its photo start still with a slow push — a photograph, never a cartoon
+        if (look === 'photo') {
+          try {
+            const f = await stillClip(startFile, join(dir, `shot${k + 1}-${o}-still.mp4`), { seconds: GEN_SECONDS, ...size });
+            const info = await probeClip(f);
+            variants[k] = { ...(variants[k] || {}), [o]: { file: f, prompt: null, info, motion: null, orientation: o, start: startFile, still: true } };
+            Object.assign(v, { status: 'still', clip: { seconds: +info.seconds.toFixed(3), width: info.width, height: info.height, fps: +info.fps.toFixed(3) } });
+          } catch (e) { v.stillError = clip(e.message, 160); }
+        }
       }
+      done++;
     }
-    const made = orients.filter(o => row.variants[o]?.status === 'generated');
+    const made = orients.filter(o => row.variants[o]?.status === 'generated'), stills = orients.filter(o => row.variants[o]?.status === 'still');
     const main = row.variants[made[0]] || null;
     if (made.length) {
-      clips[k] = variants[k].landscape || variants[k].portrait;
       prompts[k] = prompt;
       // the top-level fields name the first clip made (as before R7); `variants` has each orientation's
-      Object.assign(row, { status: made.length === orients.length ? 'generated' : 'partial', worker: main.worker, clip: main.clip, motion: main.motion, sharpness: main.sharpness, engine: main.engine, generateSeconds: main.generateSeconds, workerSeconds: main.workerSeconds, seed: main.seed, steps: main.steps });
-      if (made.length < orients.length) row.why = `${whys.join('; ')}${orients.includes('portrait') && !made.includes('portrait') ? ' — 9:16 is cropped from the landscape clip instead' : ''}`;
-    } else row.why = whys.join('; ') || 'nothing was generated';
+      Object.assign(row, { status: made.length === orients.length ? 'generated' : 'partial', worker: main.worker, clip: main.clip, motion: main.motion, sharpness: main.sharpness, startSsim: main.startSsim, engine: main.engine, generateSeconds: main.generateSeconds, workerSeconds: main.workerSeconds, seed: main.seed, steps: main.steps });
+      if (made.length < orients.length) row.why = `${whys.join('; ')}${orients.includes('portrait') && !made.includes('portrait') && !stills.includes('portrait') ? ' — 9:16 is cropped from the landscape clip instead' : stills.length ? ' — the photo still stands in' : ''}`;
+    } else if (stills.length) { row.status = 'still'; row.why = `${whys.join('; ')} — the photo start still with a slow push stands in (no cartoon in a photo film)`; }
+    else row.why = whys.join('; ') || 'nothing was generated';
+    if (variants[k]) clips[k] = variants[k].landscape || variants[k].portrait;
     row.wallSeconds = +((Date.now() - t0) / 1000).toFixed(1);
     report.push(row);
   }
-  return { clips, byShape: clipsByShape(variants, shapes), variants, report, prompts, productNoun, orientations: orients, hd };
+  // photo look: every beat must have footage (generated or its photo still); one that has none would be a cartoon in
+  // a photo film, so the commercial drops to the flat look and its generated clips are stylised below
+  let lookNote = null;
+  if (look === 'photo') {
+    const bare = report.filter(r => !clips[r.shot - 1]);
+    if (bare.length) {
+      look = 'flat'; lookNote = `the photo look was dropped: shot${bare.length > 1 ? 's' : ''} ${bare.map(r => r.shot).join(', ')} had no footage (${bare.map(r => r.why).join('; ')}), so the film is flat and its generated clips are stylised to match`;
+      for (const [kk, vv] of Object.entries(variants)) for (const [o, c] of Object.entries(vv)) if (c.still) { delete vv[o]; const row = report.find(r => r.shot === Number(kk) + 1); if (row?.variants?.[o]) { row.variants[o].status = 'fallback'; } }
+      for (const kk of Object.keys(variants)) if (!Object.keys(variants[kk]).length) { delete variants[kk]; delete clips[kk]; }
+      for (const row of report) if (row.status === 'still') row.status = 'fallback';
+    }
+  }
+  // flat look: every clip is stylised to the drawn world, or not used
+  if (look === 'flat') {
+    for (const [kk, vv] of Object.entries(variants)) {
+      for (const [o, c] of Object.entries(vv)) {
+        const row = report.find(r => r.shot === Number(kk) + 1), v = row?.variants?.[o];
+        try {
+          const s = await stylizeClip(c.file, c.file.replace(/\.mp4$/i, '') + '-flat.mp4');
+          vv[o] = { ...c, file: s.file, stylized: { levels: s.levels, method: s.method, source: c.file } };
+          if (v) v.stylized = { levels: s.levels, method: s.method };
+        } catch (e) {
+          delete vv[o];
+          if (v) { v.status = 'fallback'; v.why = `the clip could not be stylised to the flat look, so the flat shot is drawn: ${clip(e.message, 160)}`; }
+        }
+      }
+      const row = report.find(r => r.shot === Number(kk) + 1);
+      if (!Object.keys(vv).length) { delete variants[kk]; delete clips[kk]; delete prompts[kk]; if (row) { row.status = 'fallback'; row.why = [row.why, ...Object.values(row.variants).map(x => x.why).filter(Boolean)].filter(Boolean).join('; '); } }
+      else clips[kk] = vv.landscape || vv.portrait;
+    }
+  }
+  // `opts.keepDir`: a copy of the start stills and clips for the record (the work folder is removed with the commercial's)
+  if (opts.keepDir) { try { cpSync(dir, opts.keepDir, { recursive: true }); } catch (e) { console.error('[generated-shot] keepDir:', e.message); } }
+  return { clips, byShape: clipsByShape(variants, shapes), variants, report, prompts, productNoun, orientations: orients, hd, look, ...(lookNote ? { lookNote } : {}) };
+}
+
+/**
+ * The photo look's start still: the brand kit's product photo (background removed when plain) standing in the middle
+ * of a plain studio backdrop (photo-look.js studioBackdrop) — no flat scene, nothing drawn. Without a product picture,
+ * the studio backdrop alone. PNG Buffer.
+ */
+export async function photoStill(productPath, { width = GEN_SIZE.width, height = GEN_SIZE.height, setting = 'room', cropSafe = true } = {}) {
+  const back = studioBackdrop(width, height, { setting });
+  if (!productPath) return back.toBuffer('image/png');
+  return productStill(productPath, { width, height, setting, backdrop: back.toBuffer('image/png'), cropSafe, plain: true });
 }
 
 /** The shot without its flat product prop (the backdrop of a start frame the real product picture is composited on). Pure. */
@@ -376,6 +491,6 @@ export function generatedCheck(report) {
   if (!report.length) return { name: 'generated shots', ok: false, hard: false, detail: 'no beat could be generated (only the end card, or no shots)' };
   const made = r => Object.entries(r.variants || {}).filter(([, v]) => v.status === 'generated').map(([o, v]) => `${o} ${v.clip?.width}x${v.clip?.height}${v.sharpness != null ? ` sharpness ${v.sharpness}` : ''}`).join(', ');
   return { name: 'generated shots', ok: fell.length === 0, hard: false,
-    detail: [report.filter(r => r.status !== 'fallback').map(r => `shot ${r.shot} generated (${r.engine || 'wan'}, ${r.clip?.seconds} s, motion ${r.motion}${made(r) ? `; ${made(r)}` : ''})`).join('; '),
-      fell.map(r => `shot ${r.shot}: ${r.status === 'partial' ? 'partly generated' : 'the flat shot was drawn instead'} — ${r.why}`).join('; ')].filter(Boolean).join('; ') };
+    detail: [report.filter(r => r.status === 'generated' || r.status === 'partial').map(r => `shot ${r.shot} generated (${r.engine || 'wan'}, ${r.clip?.seconds} s, motion ${r.motion}${r.startSsim != null ? `, start-frame SSIM ${r.startSsim}` : ''}${made(r) ? `; ${made(r)}` : ''})`).join('; '),
+      fell.map(r => `shot ${r.shot}: ${r.status === 'partial' ? 'partly generated' : r.status === 'still' ? 'the photo still was used' : 'the flat shot was drawn instead'} — ${r.why}`).join('; ')].filter(Boolean).join('; ') };
 }

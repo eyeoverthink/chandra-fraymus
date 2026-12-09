@@ -20,6 +20,11 @@
  * whole lines, the 30 s window nests it on a line boundary, and the last 10 % (the outro fade) is kept out. The
  * energy/repetition picker is the fallback for a song without a transcript or without a chorus.
  *
+ * Line boundaries (R9 audit 2026-12-08, Vanta gap 3: the 15 s hook of "Paper Satellites" cut the chorus's 4th line and
+ * faded it; the 30 s window skipped the pre-chorus and ended mid-verse): the 15 s window ENDS on the chorus's last line
+ * (it holds the chorus to its end; when the whole chorus fits it also starts on its first line), and a longer window
+ * starts on the pre-chorus when the song has one (findPreChorus: the heard lines sung right before every chorus).
+ *
  * The cut: that window of the FULL MIX (the song itself, vocals and all — the promo has to play the singer's hook), a
  * short fade in and a longer fade out, mastered by loudness.js masterAudio to −14 LUFS with the true peak at or under
  * −1 dBTP, measured. The instrumental is used only when the caller asks for it (`useInstrumental: true`). Where a
@@ -201,6 +206,28 @@ export function linesIn(segs, start, end, tol = 0.5) {
     lastWholeEnd: whole.length ? Math.max(...whole.map(l => l.end)) : null };
 }
 
+/**
+ * The pre-chorus: the run of 1–3 heard lines sung right before at least two choruses that is the same run each time
+ * (sameLine), ending within `gap` s of the chorus. Null when there is none. Pure.
+ * @returns {{ lines, instances: [{ start, end, chorus }] }} | null
+ */
+export function findPreChorus(ch, { gap = 1.5, maxLines = 3 } = {}) {
+  if (!ch?.instances?.length) return null;
+  const segs = ch.segments, idxOf = inst => segs.findIndex(x => Math.abs(x.start - inst.start) < 1e-6);
+  for (let k = maxLines; k >= 1; k--) {
+    const runs = ch.instances.map(inst => { const i = idxOf(inst); if (i - k < 0) return null; const run = segs.slice(i - k, i); return inst.start - run[run.length - 1].end <= gap ? run : null; });
+    const have = runs.map((r, n) => (r ? n : -1)).filter(n => n >= 0);
+    for (const a of have) {
+      const same = have.filter(b => runs[b].every((l, j) => sameLine(l.text, runs[a][j].text)));
+      // a pre-chorus is not part of the chorus itself and repeats before ≥ 2 choruses
+      if (same.length >= 2 && !runs[a].some(l => ch.instances.some(i => i.lines.some(c => sameLine(c.text, l.text))))) {
+        return { lines: k, instances: same.map(n => ({ start: runs[n][0].start, end: runs[n][k - 1].end, chorus: n })) };
+      }
+    }
+  }
+  return null;
+}
+
 /** The lead a window takes before a line's first word (inside the 0.5 s the chorus rule allows; the fade-in is shorter). */
 export const LINE_LEAD = 0.25;
 /** The share at the song's end kept out of a hook (the outro fade), unless the song has no chorus. */
@@ -218,36 +245,46 @@ export function chorusHookWindow(segments, seconds, { duration, core = HOOK.core
   const D = Number(duration) || Math.max(...ch.segments.map(s => s.end));
   const limit = D * (1 - outroShare), segs = ch.segments;
   const lineStarts = ch.instances.flatMap((inst, n) => inst.lines.map((l, j) => ({ t: l.start, first: j === 0, inst: n })));
+  // R9: a core window that holds its chorus to the last line (ends on the chorus's line boundary) scores 1.5, one that
+  // starts on the chorus's first line 1; only chorus lines it cuts cost (a verse line after the chorus end is faded)
+  const chorusEnd = n => ch.instances[n].end, isChorusLine = l => ch.instances.some(i => i.lines.some(c => Math.abs(c.start - l.start) < 1e-6));
   const coreLen = Math.min(seconds, core > 0 ? core : seconds);
   const score = (a, len, extra = 0) => { const L = linesIn(segs, a, a + len); return { L, s: extra - 0.15 * L.cutSeconds + 0.5 * (frames ? meanRms(frames, a, a + len) / (Math.max(...frames.rms) || 1) : 0) }; };
   let bestCore = null;
   for (const c of lineStarts) {
     const a = +Math.max(0, c.t - LINE_LEAD).toFixed(3), z = a + coreLen;
     if (z > limit + 1e-9 || z > D + 1e-9) continue;
-    const { L, s } = score(a, coreLen, c.first ? 1 : 0);
+    const L0 = linesIn(segs, a, z), endsChorus = L0.lastWholeEnd != null && Math.abs(L0.lastWholeEnd - chorusEnd(c.inst)) <= 0.5;
+    const chorusCut = L0.cut.filter(isChorusLine), outside = l => (l.end - l.start) - Math.max(0, Math.min(l.end, z) - Math.max(l.start, a));
+    const { L, s: s0 } = score(a, coreLen, (c.first ? 1 : 0) + (endsChorus ? 1.5 : 0));
+    const s = s0 + 0.15 * L.cutSeconds - 0.15 * chorusCut.reduce((n, l) => n + outside(l), 0);
     if (!bestCore || s > bestCore.s + 1e-9) bestCore = { start: a, end: +z.toFixed(3), s, L, line: c };
   }
   if (!bestCore) return null;
-  const pack = (w, L) => ({ start: w.start, end: w.end, by: 'chorus', chorusAt: ch.instances.map(i => +i.start.toFixed(2)), chorusLines: ch.lines,
+  const pre = findPreChorus(ch);
+  const pack = (w, L) => ({ start: w.start, end: w.end, by: 'chorus', chorusAt: ch.instances.map(i => +i.start.toFixed(2)), chorusLines: ch.lines, ...(pre ? { preChorusAt: pre.instances.map(i => +i.start.toFixed(2)) } : {}),
     wholeLines: L.whole.map(l => ({ start: l.start, end: l.end, text: l.text })), cutLine: L.cut.length ? { start: L.cut[0].start, end: L.cut[0].end, text: L.cut[0].text } : null,
     fadeOutFrom: L.cut.length && L.lastWholeEnd != null && L.lastWholeEnd < w.end ? +(L.lastWholeEnd - w.start).toFixed(3) : null, score: +w.s.toFixed(4) });
-  const coreWin = pack(bestCore, bestCore.L);
+  const coreWin = { ...pack(bestCore, bestCore.L), endsOnChorus: Math.abs((bestCore.L.lastWholeEnd ?? -1) - chorusEnd(bestCore.line.inst)) <= 0.5 };
   if (seconds <= coreLen) return coreWin;
   // the longer window: a heard line's start, between core.end − seconds and core.start, wholly before the outro
   // (when no such window ends before the outro, the outro is allowed for the longer window only: the core stays put)
   const inst = ch.instances.find(i => i.start <= bestCore.line.t + 1e-9 && i.end >= bestCore.line.t);
+  // R9: the pre-chorus right before this chorus, when the song has one: a window starting on it scores 2 more
+  const preHere = pre?.instances.find(p => inst && Math.abs(p.end - inst.start) <= 1.5 + 1e-9) || null;
   let best = null;
   for (const lim of [limit, D]) {
     for (const l of segs) {
       const a = +Math.max(0, l.start - LINE_LEAD).toFixed(3), z = a + seconds;
       if (a > bestCore.start + 1e-9 || z < bestCore.end - 1e-9 || z > D + 1e-9 || z > lim + 1e-9) continue;
-      const { L, s } = score(a, seconds, inst && a <= inst.start && z >= inst.end - 0.5 ? 1 : 0);
-      if (!best || s > best.s + 1e-9) best = { start: a, end: +z.toFixed(3), s, L };
+      const onPre = !!preHere && Math.abs(l.start - preHere.start) < 1e-6;
+      const { L, s } = score(a, seconds, (inst && a <= inst.start && z >= inst.end - 0.5 ? 1 : 0) + (onPre ? 2 : 0));
+      if (!best || s > best.s + 1e-9) best = { start: a, end: +z.toFixed(3), s, L, onPre };
     }
     if (best) break;
   }
   if (!best) return null;
-  return { ...pack(best, best.L), core: { start: coreWin.start, end: coreWin.end, score: coreWin.score } };
+  return { ...pack(best, best.L), startsOnPreChorus: !!best.onPre, core: { start: coreWin.start, end: coreWin.end, score: coreWin.score, endsOnChorus: coreWin.endsOnChorus } };
 }
 
 /**

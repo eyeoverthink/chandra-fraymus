@@ -11,13 +11,21 @@
 //     rewrite or a "create X" step gets (r7 P1: retry and fix prompts never exceed fixPromptCap characters).
 import path from 'node:path';
 import * as fs from 'node:fs/promises';
+import { readdirSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 const clip = (text, n) => { const s = String(text ?? ''); return s.length > n ? `${s.slice(0, n)}\n…[${s.length - n} more characters]` : s; };
 
 // ── starter project ───────────────────────────────────────────────────────────────────────────────────
 
-/** 'express' (packages allowed and the spec names Express), 'node-http' (an HTTP API) or 'library' (no server). */
+/** Opt-in starter templates (request.template). R8 P3: 'fullstack'. */
+export const STARTER_TEMPLATES = ['fullstack'];
+/**
+ * 'fullstack' (opted in with request.template), 'express' (packages allowed and the spec names Express), 'node-http'
+ * (an HTTP API) or 'library' (no server).
+ */
 export function starterKind(request) {
+  if (request?.template === 'fullstack') return 'fullstack';
   const spec = String(request?.spec ?? '');
   if (request?.installDependencies && /\bexpress\b/i.test(spec)) return 'express';
   if (/\bhttp\b|\bapi\b|endpoint|route|server|\b(?:GET|POST|PUT|PATCH|DELETE)\s+\//i.test(spec)) return 'node-http';
@@ -51,8 +59,9 @@ export async function readJson(req) {
   try { return JSON.parse(raw); } catch { throw Object.assign(new Error('invalid JSON'), { status: 400 }); }
 }
 
-/** Send a JSON reply with a status code. */
+/** Send a JSON reply with a status code. A second reply on the same request is ignored, so a handler that forgot \`return\` after answering doesn't crash with ERR_HTTP_HEADERS_SENT. */
 export function sendJson(res, status, body) {
+  if (res.headersSent || res.writableEnded) return;
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(body === undefined ? '' : JSON.stringify(body));
 }
@@ -134,9 +143,36 @@ test('hello greets by name', () => {
 });
 `;
 
-/** The starter files for a build, by relative path. Pure. */
+// ── R8 P3: the opt-in full-stack starter (server/agent/templates/fullstack) ──────────────────────────────────────────
+// A React single page served by the app (public/), node:sqlite storage, session-cookie login with scrypt-hashed
+// passwords and admin/member/viewer roles, a Stripe TEST-mode webhook stub that checks the signature with a test secret,
+// .github/workflows/ci.yml and a Dockerfile. Built-ins only, so its tests run under the no-network sandbox.
+export const FULLSTACK_TEMPLATE_DIR = fileURLToPath(new URL('./templates/fullstack/', import.meta.url));
+let fullstackCache = null;
+/** The full-stack template files by relative path (read once from FULLSTACK_TEMPLATE_DIR). */
+export function fullstackTemplateFiles() {
+  if (fullstackCache) return { ...fullstackCache };
+  const out = {};
+  const walk = rel => {
+    for (const entry of readdirSync(path.join(FULLSTACK_TEMPLATE_DIR, ...rel.split('/').filter(Boolean)), { withFileTypes: true })) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(child);
+      else if (entry.isFile()) out[child] = readFileSync(path.join(FULLSTACK_TEMPLATE_DIR, ...child.split('/')), 'utf8').replace(/\r\n/g, '\n');
+    }
+  };
+  walk('');
+  fullstackCache = out;
+  return { ...out };
+}
+function fullstackPackageJson(name) {
+  return `${JSON.stringify({ name: slug(name), version: '0.1.0', private: true, type: 'module', engines: { node: '>=22.13' },
+    scripts: { start: 'node src/server.js', test: 'node --test' } }, null, 2)}\n`;
+}
+
+/** The starter files for a build, by relative path. Pure (the full-stack template is read from disk once). */
 export function starterFiles(request, { name } = {}) {
   const kind = starterKind(request), entry = appEntry(request?.spec);
+  if (kind === 'fullstack') return { kind, entry: 'src/app.js', files: { 'package.json': fullstackPackageJson(name ?? request?.project), ...fullstackTemplateFiles() } };
   const pkg = { name: slug(name ?? request?.project), version: '0.1.0', private: true, type: 'module',
     scripts: { ...(kind === 'library' ? {} : { start: 'node src/server.js' }), test: 'node --test' },
     ...(kind === 'express' ? { dependencies: { express: '^4.21.2' } } : {}) };
@@ -164,9 +200,44 @@ export async function writeStarterProject(cwd, request, options = {}) {
   return { kind, entry, written, kept };
 }
 
+/** The full-stack starter's support modules: the model adds to them at most, never removes what they export. */
+export const FULLSTACK_GUARDED = ['src/http.js', 'src/auth.js', 'src/stripe.js'];
+/**
+ * R8 P3 bench: the model rewrote src/auth.js / src/http.js / src/stripe.js from scratch, dropping exports that src/app.js
+ * and the tests import. After each attempt of a full-stack build, a guarded module that lost one of the starter's exports
+ * is put back to the starter's content (regular files only; never through a link). Returns [{ file, lost }].
+ */
+export async function guardStarterExports(cwd, { kind } = {}) {
+  if (kind !== 'fullstack') return [];
+  const template = fullstackTemplateFiles(), out = [];
+  for (const rel of FULLSTACK_GUARDED) {
+    const absolute = path.join(cwd, ...rel.split('/'));
+    let current = null;
+    try { const st = await fs.lstat(absolute); if (!st.isFile()) continue; current = await fs.readFile(absolute, 'utf8'); } catch { current = null; }
+    const want = exportsOf(template[rel]).names;
+    const have = current === null ? new Set() : exportsOf(current).names;
+    const lost = [...want].filter(n => !have.has(n));
+    if (!lost.length) continue;
+    try { await fs.lstat(path.dirname(absolute)).then(st => { if (!st.isDirectory()) throw new Error('not a folder'); }); }
+    catch { continue; }
+    await fs.writeFile(absolute, template[rel]);
+    out.push({ file: rel, lost });
+  }
+  return out;
+}
+
+export const FULLSTACK_NOTE =`STARTER PROJECT (full-stack, written by the builder; these files EXIST, workspace.read them and EDIT them, do not recreate them):
+- src/app.js: createApp({ dbPath = ':memory:', webhookSecret }) returns an http.Server (not listening). Add the spec's routes at "the spec's routes go here" with router.get/post/put/patch/delete(path, handler, { roles }); handler(req, res, { params, query, user, db }) uses readJson(req), sendJson(res, status, body) and throw new HttpError(status, message). { roles: ['admin','member'] } gives 401 without login and 403 for other roles. Stripe events: fill the onEvent(event) callback (synchronous).
+- src/db.js: node:sqlite (DatabaseSync, synchronous: db.prepare(sql).run/get/all). Add the spec's CREATE TABLE IF NOT EXISTS statements to SCHEMA; transaction(db, fn) for all-or-nothing writes.
+- src/auth.js: POST /api/register {username,password} (first user admin, later users member; password >= 8 chars), POST /api/login (sets the HttpOnly "sid" session cookie), POST /api/logout, GET /api/me, PUT /api/users/:username/role {role} (admin only); roles admin, member, viewer. Keep these routes.
+- src/stripe.js: verifyStripeSignature / signStripePayload (TEST secret), POST /webhooks/stripe (400 on a bad signature, each event id handled once).
+- src/http.js: HttpError, readJson, sendJson, requireString, requirePositiveInt, createRouter. public/index.html + public/app.js: the React page. test/app.test.js: node:test examples with a call() helper and login(); every createApp() has its own empty database.
+Keep "type":"module", the createApp() export and the starter's routes.`;
+
 /** The line every milestone prompt carries about the starter. */
 export function starterNote(starter) {
   if (!starter?.written?.length && !starter?.kept?.length) return '';
+  if (starter.kind === 'fullstack') return FULLSTACK_NOTE;
   const files = [...(starter.written ?? []), ...(starter.kept ?? [])];
   const what = starter.kind === 'library' ? `${starter.entry} (an example export)` : `${starter.entry} (createApp() with readJson/readBody/sendJson helpers and a 404 fallback)${files.includes('src/server.js') ? ', src/server.js (run script: npm start)' : ''}`;
   return `STARTER PROJECT: the builder already wrote package.json ("type":"module", test script "node --test"), ${what} and test/app.test.js (a node:test example). These files EXIST: workspace.read them and EDIT them (workspace.replace, or workspace.write with overwrite:true). Do not recreate them from scratch; keep "type":"module" and the createApp() export.`;
@@ -333,7 +404,11 @@ export async function fixProjectEsm(cwd, files, { isEsm = () => true } = {}) {
  * named …", gauntlet r5: 2 of 3 14b builds). Checks the given files of an ES-module project; a target that does not
  * exist, or that is in `pendingPaths` (a later milestone will write it), or that re-exports with `export *`, is skipped.
  */
-export async function importProblems(cwd, files, { pendingPaths = [] } = {}) {
+export async function importProblems(cwd, files, opts = {}) {
+  return (await importIssues(cwd, files, opts)).map(i => i.text);
+}
+/** importProblems with structure: [{ kind:'named'|'default', file, spec, target, missing:[names], text }]. */
+export async function importIssues(cwd, files, { pendingPaths = [] } = {}) {
   const problems = [];
   const pending = p => pendingPaths.some(x => (x.endsWith('/') ? p.toLowerCase().startsWith(x.toLowerCase()) : p.toLowerCase() === x.toLowerCase()));
   for (const file of files.filter(f => /\.m?js$/i.test(f))) {
@@ -345,11 +420,59 @@ export async function importProblems(cwd, files, { pendingPaths = [] } = {}) {
       const ex = exportsOf(targetSource);
       if (ex.star) continue;
       const missing = imp.named.map(n => n.imported).filter(n => n !== 'default' && !ex.names.has(n));
-      if (missing.length) problems.push(`${file} imports { ${missing.join(', ')} } from '${imp.spec}', but ${target} does not export ${missing.length > 1 ? 'them' : 'it'} (it exports: ${[...ex.names].join(', ') || 'nothing named'}${ex.default ? ', default' : ''})`);
-      if (imp.default && !ex.default) problems.push(`${file} imports a default export from '${imp.spec}', but ${target} has no "export default" (it exports: ${[...ex.names].join(', ') || 'nothing'}): use import { … } from '${imp.spec}'`);
+      if (missing.length) problems.push({ kind: 'named', file, spec: imp.spec, target, missing, text: `${file} imports { ${missing.join(', ')} } from '${imp.spec}', but ${target} does not export ${missing.length > 1 ? 'them' : 'it'} (it exports: ${[...ex.names].join(', ') || 'nothing named'}${ex.default ? ', default' : ''})` });
+      if (imp.default && !ex.default) problems.push({ kind: 'default', file, spec: imp.spec, target, missing: [], text: `${file} imports a default export from '${imp.spec}', but ${target} has no "export default" (it exports: ${[...ex.names].join(', ') || 'nothing'}): use import { … } from '${imp.spec}'` });
     }
   }
   return problems;
+}
+
+/**
+ * R10 P4: a deterministic repair for a name another module imports and its module does not export (r9 bench, url-shortener:
+ * src/app.js imported readBody/readJson/sendJson from a module that did not export them; two fix rounds never repaired it
+ * and the app threw on every request). For each missing name: when the target declares it at the top level without
+ * exporting it, an `export { name }` line is added; otherwise an export stub that throws "not implemented: <name>" is
+ * appended, so every import resolves and the failing test points at the real gap. Only ES-module targets inside the
+ * project, only named imports. Returns { problems, repairs:[{ kind, file, name, importedBy, problem }] }; idempotent.
+ */
+export async function repairMissingExports(cwd, files) {
+  const issues = (await importIssues(cwd, files)).filter(i => i.kind === 'named' && !/(?:^|\/)node_modules\//.test(i.target) && /\.m?js$/i.test(i.target));
+  const repairs = [], byTarget = new Map();
+  for (const issue of issues) { const list = byTarget.get(issue.target) ?? []; list.push(issue); byTarget.set(issue.target, list); }
+  for (const [target, list] of byTarget) {
+    const absolute = path.join(cwd, ...target.split('/'));
+    let source; try { source = await fs.readFile(absolute, 'utf8'); } catch { continue; }
+    const code = stripComments(source);
+    if (/\bmodule\.exports\b|\bexports\.\w+\s*=/.test(code)) continue;
+    const have = exportsOf(source).names, done = new Set();
+    let add = '';
+    for (const issue of list) for (const name of issue.missing) {
+      if (done.has(name) || have.has(name) || !IDENT.test(name)) continue;
+      done.add(name);
+      const declared = new RegExp(`^(?:async\\s+)?(?:function\\s*\\*?\\s*|const\\s+|let\\s+|var\\s+|class\\s+)${name.replace(/\$/g, '\\$')}(?![\\w$])`, 'm').test(code);
+      if (declared) { add += `export { ${name} };\n`; repairs.push({ kind: 'exported_existing', file: target, name, importedBy: issue.file, problem: issue.text }); }
+      else { add += `export function ${name}() { throw new Error('not implemented: ${name}'); }\n`; repairs.push({ kind: 'export_stub', file: target, name, importedBy: issue.file, problem: issue.text }); }
+    }
+    if (add) await fs.writeFile(absolute, `${source}${source.endsWith('\n') || !source ? '' : '\n'}\n// added by the app builder: another module imports these\n${add}`);
+  }
+  return { problems: issues.map(i => i.text), repairs };
+}
+
+/**
+ * R10 P4: the first place a test run shows the app (not a test assertion) throwing: a module that cannot load (missing
+ * export, missing module), a ReferenceError / TypeError / SyntaxError / RangeError, or a stub's "not implemented".
+ * Returns "<error line>" plus at most three stack lines, or null. Pure.
+ */
+export function appThrowing(output) {
+  const lines = String(output ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const at = lines.findIndex(l => /\b(?:SyntaxError|ReferenceError|TypeError|RangeError)\b\s*[:[]|Error \[ERR_(?:MODULE_NOT_FOUND|PACKAGE_PATH_NOT_EXPORTED|UNKNOWN_FILE_EXTENSION)\]|Cannot find module|Error: not implemented\b/.test(l) && !/AssertionError/.test(l));
+  if (at < 0) return null;
+  const out = [lines[at].trim().slice(0, 300)];
+  for (let i = at + 1; i < lines.length && out.length < 4; i++) {
+    if (/^\s*at\s/.test(lines[i])) out.push(`  ${lines[i].trim().slice(0, 200)}`);
+    else if (out.length > 1 || /^\s*$/.test(lines[i])) break;
+  }
+  return out.join('\n');
 }
 
 // ── small contexts for retries, fix rounds and "create X" steps ───────────────────────────────────────
@@ -460,10 +583,12 @@ function cappedFileBlocks(project, files, budget, hints) {
  * SMALL_FILE_LINES lines are to be rewritten whole; a file whose workspace.replace failed (avoidReplace) must not get the
  * same find/replace again.
  */
-export function retryGoal({ request, plan, milestone, problems = [], testOutput = '', files = [], moduleLine = '', notes = '', maxChars = FIX_PROMPT_CHARS, avoidReplace = [] }) {
+export function retryGoal({ request, plan, milestone, problems = [], testOutput = '', files = [], moduleLine = '', notes = '', maxChars = FIX_PROMPT_CHARS, avoidReplace = [], firstProblems = [] }) {
   const p = request.project, cap = Math.max(MIN_PROMPT_CHARS, Math.floor(maxChars));
+  // R10 P4: a problem the builder already found (a missing export, the app throwing) comes before everything else
+  const firstText = firstProblems.length ? `\nFIX THIS FIRST (the builder already found it; nothing else can pass until it is fixed):\n${firstProblems.slice(0, 4).map(x => `- ${fit(x, 500)}`).join('\n')}\n` : '';
   const header = `You are fixing one milestone of an app in the workspace folder "${p}/". Every path you use starts with "${p}/".
-
+${firstText}
 THIS MILESTONE (${milestone.index + 1} of ${plan.milestones.length}, ${milestone.kind}): ${fit(milestone.title, 160)}
 ${fit(milestone.goal, 600)}
 `;

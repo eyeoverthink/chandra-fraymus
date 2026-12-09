@@ -33,3 +33,8 @@ test('a person with no chosen voice yet, or not built, falls back to the slot vo
 test('a slot voice set to something not allowed is never used', () => {
   assert.equal(filmVoiceFor('X', 'hero', { list, env: { CREATION_VS_VOICE_HERO: 'someone-elses-voice' } }), 'vaughn-one');
 });
+
+test('vaughn-two (Vaughn, 2026-12-08) is an allowed narrator voice when the hero slot is set to it', () => {
+  assert.equal(filmVoiceFor('X', 'hero', { list, env: { CREATION_VS_VOICE_HERO: 'vaughn-two' } }), 'vaughn-two');
+  assert.equal(filmVoiceFor(null, 'hero', { list, env: { FRAYMUS_VOICE_ID: 'vaughn-two' } }), 'vaughn-two');
+});

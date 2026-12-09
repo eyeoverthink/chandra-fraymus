@@ -245,7 +245,7 @@ export function checkPhrasing(said, plain, facts) {
   if (extra.length) return { ok: false, reason: `invented number ${extra[0]}` };
   // an agent or identifier name (has a hyphen, underscore or digit inside a word) must come from the event
   const source = `${plain} ${JSON.stringify(facts || {})}`.toLowerCase();
-  const ids = (text.match(/\b[a-z][\w]*(?:[-_][\w]+)+\b/gi) || []).filter(w => /\d|_|-/.test(w));
+  const ids = (text.match(/\b[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+\b/gi) || []).filter(w => /\d|_|-/.test(w));   // separators not inside \w runs: no ambiguity (CodeQL redos)
   const foreign = ids.find(w => !source.includes(w.toLowerCase()));
   if (foreign) return { ok: false, reason: `named something not in the event: ${foreign}` };
   // a score in the event (a decimal such as 0.62) is said as that number — "about average" is the model's opinion of it

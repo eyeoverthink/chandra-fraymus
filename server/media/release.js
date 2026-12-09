@@ -21,7 +21,8 @@ import { renderLyricVideo, lyricSections, SYNC_MIN } from './lyric-video.js';
 import { buildClearance, verifyClearance } from './clearance.js';
 import { measureFileLoudness } from './loudness.js';
 import { probeMedia } from './conform.js';
-import { splitStems } from './stems.js';
+import { splitStems, demucsConfig } from './stems.js';
+import { vocalWordTimes } from './word-times.js';
 
 /** A release's base name as a plain file stem (stems.js takes only [a-z0-9-]). Pure. */
 const safeBase = b => String(b || 'release').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'release';
@@ -58,10 +59,13 @@ export async function cutVideo({ audio, cover, out, seconds, fps = 30 }) {
 /**
  * The whole release from one song.
  * @param source     the best file the song exists as (the generated FLAC/WAV when kept; else its master or MP3)
- * @param song       { id, title, lyrics, instrumental, bpm, seed, segments (Whisper), recall, artist }
+ * @param song       { id, title, lyrics, instrumental, bpm, seed, segments (Whisper), recall, artist, cover (PNG/JPEG path) }
+ * @param wordTimes  (R9) with stems: Whisper word times heard on the vocal stem (word-times.js) time the lyric video;
+ *                   `false` turns it off, a function replaces it (tests). The lyric sync gate is then vocal-stem energy
+ *                   against the caption times (lyric-video.js vocalSync), which does not reuse those timings.
  * @returns {{ ok, problems, files: [...manifest entries], lossless, master, cuts, lyric, clearance, verify, timings }}
  */
-export async function makeSongRelease({ source, song, outDir, base = 'release', lengths = CUTDOWN_LENGTHS, lyricVideo = true, model = { name: 'ace-step-1.5-turbo' }, index = [], onProgress = null, stems = false, minSeconds = null }) {
+export async function makeSongRelease({ source, song, outDir, base = 'release', lengths = CUTDOWN_LENGTHS, lyricVideo = true, model = { name: 'ace-step-1.5-turbo' }, index = [], onProgress = null, stems = false, minSeconds = null, wordTimes = true }) {
   if (!source || !existsSync(source)) throw new Error('the song file is not on disk');
   mkdirSync(outDir, { recursive: true });
   const work = join(outDir, `.release-${randomUUID().slice(0, 8)}`); mkdirSync(work, { recursive: true });
@@ -97,13 +101,13 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
       writeFileSync(join(outDir, name), JSON.stringify({ song: song.id || null, title: song.title || null, heardBy: 'Whisper on the worker (music job check.heard)', segments: segments.map(x => ({ start: +x.start, end: +x.end, text: String(x.text ?? '') })) }, null, 1));
       files.push({ name, kind: 'data', role: 'transcript (what Whisper heard sung)' });
     }
-    // stems (asked for: `stems: true`, or { cfg } to name the Demucs install): vocals, drums, bass, other and the
-    // instrumental, split from the master by Demucs on the CPU, null-tested against it and measured (stems.js)
+    // stems (asked for: `stems: true`, or { cfg } to name the Demucs install, or { model: 'htdemucs_6s', shifts } for
+    // six stems — R9, Vanta gap 2: vocals, drums, bass, guitar, piano, other): the stems and the instrumental, split from the master by Demucs on the CPU, null-tested against it and measured (stems.js)
     let stemsOut = null; const notesExtra = [];
     if (stems) {
       step('stems');
       try {
-        stemsOut = await time('stems', () => splitStems({ input: masterWav, packageDir: outDir, base: safeBase(base), ...(stems?.cfg ? { cfg: stems.cfg } : {}), onProgress: step }));
+        stemsOut = await time('stems', () => splitStems({ input: masterWav, packageDir: outDir, base: safeBase(base), ...(stems?.cfg || stems?.model || Number.isInteger(stems?.shifts) ? { cfg: { ...(stems.cfg || demucsConfig()), ...(stems.model ? { model: stems.model } : {}), ...(Number.isInteger(stems.shifts) ? { shifts: stems.shifts } : {}) } } : {}), onProgress: step }));
         problems.push(...stemsOut.problems);
         // Demucs's own sum missing the master by more than the gate is a warning, not a failed release: 'other' is then
         // the labelled fallback (mix − vocals − drums − bass) and the review screen shows the raw residual
@@ -134,13 +138,35 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
     let lyric = null;
     if (lyricVideo && !song.instrumental && lyricSections(song.lyrics).length) {
       step('lyric video');
-      lyric = await time('lyric', () => renderLyricVideo({ audio: join(outDir, master.files.aac), lyrics: song.lyrics, outDir, base: `${base}-lyric`, segments, title: song.title || '' }));
-      // the sync proof as a package check: word onsets against caption times (lyric-video.js onsetSync, ≥ SYNC_MIN); without
-      // a transcript the check says so and fails soft (nothing to measure against), with one it is hard
-      const o = lyric.onset || { score: null };
-      checks.push({ name: 'lyric sync', ok: o.score != null && o.score >= SYNC_MIN, hard: o.score != null, score: o.score, threshold: SYNC_MIN, medianOffsetS: o.medianOffsetS ?? null, shownHeard: lyric.sync?.score ?? null, detail: o.detail || 'not measured' });
-      if (o.score != null && o.score < SYNC_MIN) problems.push(`lyric sync: ${o.detail}`);
-      if (lyric.sync?.ok === false) problems.push(`lyric video: ${lyric.sync.detail}`);
+      // R9 (Vanta gap 3): with a vocal stem, the words are timed by Whisper on the stem (not the full mix), and the
+      // sync is proved against the stem's own energy
+      const vocalStem = stemsOut?.files?.find(x => x.stem === 'vocals') ? join(outDir, stemsOut.files.find(x => x.stem === 'vocals').name) : null;
+      let lyricSegments = segments, wordInfo = null;
+      if (vocalStem && wordTimes !== false) {
+        step('word times on the vocal stem');
+        wordInfo = await time('words', () => (typeof wordTimes === 'function' ? wordTimes(vocalStem) : vocalWordTimes(vocalStem)));
+        if (wordInfo?.ok) {
+          lyricSegments = wordInfo.segments;
+          const name = `${base}-words.json`;
+          writeFileSync(join(outDir, name), JSON.stringify({ song: song.id || null, title: song.title || null, heardBy: `Whisper (${wordInfo.model || 'word timestamps'}) on the Demucs vocal stem`, segments: wordInfo.segments }, null, 1));
+          files.push({ name, kind: 'data', role: 'word timings (Whisper on the vocal stem)' });
+        }
+      }
+      const coverArt = song.cover && /\.(png|jpe?g)$/i.test(String(song.cover)) && existsSync(song.cover) ? song.cover : null;
+      lyric = await time('lyric', () => renderLyricVideo({ audio: join(outDir, master.files.aac), lyrics: song.lyrics, outDir, base: `${base}-lyric`, segments: lyricSegments, title: song.title || '', artist: song.artist || '', cover: coverArt, vocals: vocalStem }));
+      lyric.words = wordInfo ? (wordInfo.ok ? { heardOn: 'vocal stem', words: wordInfo.words, seconds: wordInfo.seconds, model: wordInfo.model } : { heardOn: null, why: wordInfo.reason }) : null;
+      // the sync proof as a package check. With a vocal stem (R9): vocal-stem energy against the caption times
+      // (lyric-video.js vocalSync, ≥ VOCAL_SYNC_MIN), hard — it does not reuse the timings it checks. Without one: word
+      // onsets against caption times (onsetSync, ≥ SYNC_MIN); without a transcript the check says so and fails soft
+      const v = lyric.vocalSync, o = lyric.onset || { score: null };
+      if (v && v.score != null) {
+        checks.push({ name: 'lyric sync', ok: v.ok, hard: true, score: v.score, threshold: v.threshold, by: 'vocal stem energy vs caption times', coverage: v.coverage, precision: v.precision, onsets: v.onsets, transcriptOnset: o.score ?? null, medianOffsetS: o.medianOffsetS ?? null, shownHeard: lyric.sync?.score ?? null, minWordSeconds: lyric.minWordSeconds, detail: v.detail });
+        if (!v.ok) problems.push(`lyric sync: ${v.detail}`);
+      } else {
+        checks.push({ name: 'lyric sync', ok: o.score != null && o.score >= SYNC_MIN, hard: o.score != null, score: o.score, threshold: SYNC_MIN, by: 'transcript word onsets vs caption times', medianOffsetS: o.medianOffsetS ?? null, shownHeard: lyric.sync?.score ?? null, minWordSeconds: lyric.minWordSeconds, detail: o.detail || 'not measured' });
+        if (o.score != null && o.score < SYNC_MIN) problems.push(`lyric sync: ${o.detail}`);
+        if (lyric.sync?.ok === false) problems.push(`lyric video: ${lyric.sync.detail}`);
+      }
       for (const [shape, f] of Object.entries(lyric.files)) files.push({ name: f.file, kind: 'video', role: `lyric video ${shape}`, shape, seconds: f.seconds, measured: brief(await measureFileLoudness(join(outDir, f.file))) });
     }
     // clearance over every file, verified straight away
@@ -154,11 +180,11 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
     files.push({ name: clearanceName, kind: 'data', role: `clearance (signed, ${clearance.files.length} file hashes)` });
     const notes = [lossless ? `The lossless file the song was generated as is kept: ${lossless}.` : `The lossless file the song was generated as is not on disk (only ${basename(source)}): the master was made from that.`,
       ...(lyric ? [lyric.note] : []),
-      ...(stemsOut ? [`Stems split by Demucs ${stemsOut.separation.model} (${stemsOut.separation.shifts} shift${stemsOut.separation.shifts === 1 ? '' : 's'}, overlap ${stemsOut.separation.overlap}) on the ${stemsOut.separation.device} in ${stemsOut.separation.seconds} s. Demucs's own four stems sum back to the master with ${stemsOut.separation.rawResidualDb} dB of residual (gate ${stemsOut.separation.rawLimitDb} dB: ${stemsOut.separation.rawOk ? 'passed — the stems are delivered as Demucs made them' : "missed — the 'other' stem is the labelled fallback other = mix − vocals − drums − bass, which also carries what the separation missed"}). The files as written sum back with ${stemsOut.null.residualDb} dB.`, ...notesExtra] : []),
+      ...(stemsOut ? [`Stems split by Demucs ${stemsOut.separation.model} (${stemsOut.separation.shifts} shift${stemsOut.separation.shifts === 1 ? '' : 's'}, overlap ${stemsOut.separation.overlap}) on the ${stemsOut.separation.device} in ${stemsOut.separation.seconds} s. Demucs's own ${stemsOut.separation.stems?.length || 4} stems (${(stemsOut.separation.stems || []).join(', ')}) sum back to the master with ${stemsOut.separation.rawResidualDb} dB of residual (gate ${stemsOut.separation.rawLimitDb} dB: ${stemsOut.separation.rawOk ? 'passed — the stems are delivered as Demucs made them' : `missed — the 'other' stem is the labelled ${stemsOut.separation.otherMethod}, which also carries what the separation missed`}). The files as written sum back with ${stemsOut.null.residualDb} dB.`, ...notesExtra] : []),
       ...clearance.notProven.map(n => `Not proven: ${n}.`)];
     return { ok: problems.length === 0, problems, checks, transcript: segments ? { segments: segments.length } : null, files, notes, lossless, master: { files: master.files, measured: master.measured, method: master.method }, analysis: { seconds: a.seconds, musicSeconds: a.musicSeconds, tempo: a.tempo },
       cuts: cuts.cuts.map(c => ({ seconds: c.seconds, ok: c.ok, files: c.files, grid: c.grid })),
-      ...(stems ? { stems: stemsOut ? { ok: stemsOut.ok, files: stemsOut.files.map(f => f.name), null: stemsOut.null, separation: stemsOut.separation, instrumental: stemsOut.instrumental } : { ok: false } } : {}), lyric: lyric && { ok: lyric.ok, timing: lyric.timing, anchored: lyric.anchored, written: lyric.written, sync: lyric.sync, files: lyric.files },
+      ...(stems ? { stems: stemsOut ? { ok: stemsOut.ok, files: stemsOut.files.map(f => f.name), null: stemsOut.null, separation: stemsOut.separation, instrumental: stemsOut.instrumental } : { ok: false } } : {}), lyric: lyric && { ok: lyric.ok, timing: lyric.timing, anchored: lyric.anchored, written: lyric.written, sync: lyric.sync, onset: lyric.onset, vocalSync: lyric.vocalSync, minWordSeconds: lyric.minWordSeconds, words: lyric.words, files: lyric.files },
       clearance: { file: clearanceName, files: clearance.files.length }, verify, timings: T };
   } finally { rmSync(work, { recursive: true, force: true }); }
 }

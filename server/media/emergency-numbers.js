@@ -53,6 +53,8 @@ export function emergencyNumbersFor(country) {
 const UNKNOWN = {
   en: 'your local emergency number', fr: 'le numéro d’urgence local', es: 'el número de emergencias local', de: 'die örtliche Notrufnummer',
   pt: 'o número de emergência local', it: 'il numero di emergenza locale', nl: 'het lokale alarmnummer', ja: '地域の緊急通報番号', sw: 'nambari ya dharura ya eneo lako', tr: 'yerel acil durum numarasını',
+  // round 9
+  zh: '当地的急救电话', ms: 'nombor kecemasan tempatan', id: 'nomor darurat setempat', is: 'neyðarnúmerið á þínu svæði', ko: '지역 응급 번호', ar: 'رقم الطوارئ المحلي', el: 'τον τοπικό αριθμό έκτακτης ανάγκης', da: 'det lokale alarmnummer', af: 'die plaaslike noodnommer', ht: 'nimewo ijans lokal la', vi: 'số khẩn cấp tại địa phương',
 };
 const regionName = (code, lang) => { try { return new Intl.DisplayNames([lang], { type: 'region' }).of(String(code).toUpperCase()) || code; } catch { return code; } };
 const orList = (items, lang) => { try { return new Intl.ListFormat(lang, { style: 'long', type: 'disjunction' }).format(items); } catch { return items.join(' / '); } };

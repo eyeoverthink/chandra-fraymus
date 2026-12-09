@@ -24,6 +24,9 @@ import { LEAD, SETTING_NAMES } from '../media/flat/kit.js';
 import { makeCommercial as realMakeCommercial } from '../media/commercial.js';
 import { songHookBed, squareCover } from '../media/song-hook.js';
 
+/** The most loudness range (LU) a trend pack's video may have: a social clip is played on a phone speaker. */
+export const PACK_LRA_MAX = 8;
+
 const execFileAsync = promisify(execFile);
 export const PACK_SECONDS = Object.freeze([15, 30]);
 export const PACKS_PER_HOUR = 3, THRESHOLD_MARGIN = 15, HOUR_MS = 3_600_000;
@@ -45,7 +48,8 @@ export function cleanLine(s, max = 18) {
   return w ? w[0].toUpperCase() + w.slice(1) : '';
 }
 const slugOf = topic => {
-  const slug = String(topic?.key || topic?.label || 'topic').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'topic';
+  const trimDashes = s => { let a = 0, b = s.length; while (a < b && s[a] === '-') a++; while (b > a && s[b - 1] === '-') b--; return s.slice(a, b); };   // linear (CodeQL polynomial-redos)
+  const slug = trimDashes(trimDashes(String(topic?.key || topic?.label || 'topic').toLowerCase().replace(/[^a-z0-9]+/g, '-')).slice(0, 40)) || 'topic';
   const hash = createHash('sha256').update(`${topic?.key ?? ''}\n${topic?.label ?? ''}`).digest('hex').slice(0, 8);
   return `pack-${slug}-${hash}`;
 };
@@ -231,7 +235,8 @@ export async function makeTrendPack(topic, { voice = '', platforms = DEFAULT_PLA
       releaseCard = { cover: basename(cover), title, artist: artist || null, tagline, generatedCover: cover !== song.cover };
     }
   }
-  const pkg = await makeCommercial({ title: 'trend pack', shots: checked.shots, lineWavs, seconds: Number(seconds), shapes: ['9:16'], outDir, base, cutSeconds: null,
+  // the loudness range is capped at PACK_LRA_MAX (R9 audit, Vanta gap 3: the 30 s pack measured 18.7 LU)
+  const pkg = await makeCommercial({ title: 'trend pack', shots: checked.shots, lineWavs, seconds: Number(seconds), shapes: ['9:16'], outDir, base, cutSeconds: null, lraMax: PACK_LRA_MAX,
     ...(fps ? { fps } : {}), style: 'shortform', shortform: { hook, ...(bands ? { bands } : {}) }, isCancelled,
     ...(music ? { music, song: songInfo } : {}), ...(brand ? { brand, endCardFrames: outDir } : {}) });
   const v = pkg.shapes?.['9:16'];

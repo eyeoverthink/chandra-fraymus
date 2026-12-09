@@ -55,6 +55,20 @@ Results land in `<root>/runs/<stamp>/results.md` (hidden acceptance pass count i
 
 Since gauntlet r7 fix P1, each row of `results.json` also has `p1`: the retry / fix-round prompt cap (`promptCap`, default 6,000 characters, `APP_BUILDER_FIX_PROMPT_CHARS` overrides, never above ~40% of the model context the pool reports), how many capped prompts were sent and the largest (`capPrompts`, `maxPromptChars`, `overCap` must be 0), the files put back because an attempt left them unparseable (`parseRestores`), the builder's whole-file rewrites (`rewrites`), failed find/replace edits (`replaceFailures`), milestone attempts that died on `budget_context`, and the end-of-build parse check (`finalParse`). The log prints the same as one `prompts/parse:` line per spec. A build whose test run exits 0 with no passing test is `completed_tests_failing` (`tests.reason: no_tests_passed`), never `completed`.
 
+Since R8 fix P3:
+
+- **Own-test gate.** The plan's tests milestone fails its check unless the project's own test files have one `test()` per bullet of the spec's `Tests:` item (matched by keywords or ids, one test per bullet). Every test must call the app (fetch / http.request / a project function) and assert something other than literals. The missing bullets go to the retry's prompt. Rows carry `ownTestGate`, and the log prints an `own-test gate:` line.
+- **Planner retry.** A plan call that fails for a passing reason is tried once more after 60 s. Passing reasons are a busy, timed-out or exhausted pool, or a 502/503 from the relay. A 404 is never retried. Rows carry `planRetry`.
+- **Full-stack starter.** A spec JSON may set `"template": "fullstack"`. The builder then writes `server/agent/templates/fullstack/` before milestone 1:
+  - a React page served from `public/`;
+  - `node:sqlite` storage;
+  - session-cookie login with scrypt hashes and admin/member/viewer roles;
+  - a Stripe test-mode webhook stub that verifies the signature;
+  - `.github/workflows/ci.yml`;
+  - a Dockerfile.
+
+  The fixtures add two specs on it: `team-board` (Quanta-style) and `invoice-payments` (Ledgerline-style). Their hidden tests are in `test/fixtures/app-bench/acceptance/`. Each reference app is the starter plus an overlay under `acceptance/reference/<spec>/`, and `test/app-builder-r8-p3.test.js` runs it against the hidden tests under the no-network sandbox.
+
 ## Glossary / home path
 
 “Build an app” / “app builder” / “milestone build” pins `app.propose` via `server/fleet/glossary.js`. The tool only **plans**; approve with `POST /api/agent/apps/:id/approve` (App Builds panel).

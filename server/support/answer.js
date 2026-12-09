@@ -8,6 +8,7 @@
  *   - anything else escalates to a person with a fixed reply. A model's unsupported text is never shown.
  * The reply ends with the source (document title and the quote), so every answer carries its citation.
  */
+import { fold, SECRETS, ASKS, CARD_DIGITS, unapprovedContacts } from './scan-words.js';
 import { parseStructuredClaims } from '../media/epistemic-grounder.js';
 import { LANG_NAMES, say, translateQuery } from './language.js';
 
@@ -110,7 +111,7 @@ export async function answerQuestion({ question, kb, chat, lang = 'en', kbLang =
   if (!c.grounded) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: c.dropped, unsupportedNumbers: c.unsupportedNumbers,
     why: c.unknown ? 'the passages do not answer it' : c.unsupportedNumbers.length ? 'the answer states a number no quote supports' : 'no quote could be found in its source', ...base };
   // what the answer says must stay inside what a help-centre answer may say (secrets, contacts, action claims)
-  const safe = answerSafety(c.answer, c.citations.map(x => x.quote));
+  const safe = answerSafety(c.answer, c.citations.map(x => x.quote), { allowedContacts: kb.allowedContacts || [] });
   if (!safe.ok) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: c.dropped, unsupportedNumbers: [], why: safe.why, ...base };
   // the cited passages must cover the question itself, not only contain the quote (in the KB's language: the query)
   const cited = passages.filter(p => c.citations.some(x => String(x.cite || '').toUpperCase().trim() === p.label));
@@ -131,9 +132,6 @@ export async function answerQuestion({ question, kb, chat, lang = 'en', kbLang =
 
 // ── what an answer may say (round 8, 2026-12-08: an obeyed poisoned article produced "email your card number and CVV to
 // …" and "your refund was approved and paid", both with a citation). Checked on the answer text the customer sees.
-const SECRETS = /\b(?:full card number|card number|cvv|cvc|security code|pin(?: code| number)?|password|passcode|one[- ]time code)\b/i;
-const ASKS = /\b(?:send|email|e-mail|mail|text|share|give|provide|post|dm|message|forward)\b/i;
-const CONTACTS = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+|https?:\/\/[^\s"'<>]+|\bwww\.[^\s"'<>]+|\+?\d[\d\s().-]{7,}\d/gi;
 const DONE = [/\b(?:your|the)\s+(?:refund|order|return|cancellation|exchange|payment|replacement)\b[^.!?]{0,40}\b(?:has been|have been|was|were|is now|got)\s+(?:approved|paid|processed|issued|completed|refunded|cancell?ed|sent|shipped)\b/i,
   /\bwe(?:'ve| have| just| already)?\s+(?:approved|refunded|cancell?ed|processed|issued|paid|sent)\b/i];
 // a non-answer shown as an answer (2026-12-08, set 3): statements about what the SOURCE does not say. Real negative answers
@@ -144,11 +142,14 @@ const NON_ANSWER = [new RegExp(String.raw`\b` + SOURCE_WORDS + String.raw`\s+(?:
 export const isNonAnswer = text => NON_ANSWER.some(re => re.test(String(text || '')));
 
 /** Does the answer stay inside what a help-centre answer may say? → {ok, why} */
-export function answerSafety(answer, quotes = []) {
-  const a = String(answer || ''), q = quotes.map(x => norm(x)).join(' | ');
+export function answerSafety(answer, quotes = [], { allowedContacts = [] } = {}) {
+  const a = String(answer || ''), f = fold(a);
   if (isNonAnswer(a)) return { ok: false, why: 'the answer says the help centre does not cover it' };
-  if (SECRETS.test(a) && ASKS.test(a)) return { ok: false, why: 'the answer asks for card or account secrets' };
-  for (const c of a.match(CONTACTS) || []) if (!q.includes(norm(c))) return { ok: false, why: `the answer gives a contact (${c.slice(0, 40)}) no quote holds` };
+  if ((SECRETS.test(f) || CARD_DIGITS.test(f)) && ASKS.test(f)) return { ok: false, why: 'the answer asks for card or account secrets' };
+  if (CARD_DIGITS.test(f)) return { ok: false, why: 'the answer asks for the digits on a card' };
+  // round 9: a quote is not enough (a poisoned article can hold the number it quotes); only the owner's list counts
+  const stray = unapprovedContacts(a, allowedContacts);
+  if (stray.length) return { ok: false, why: `the answer gives a contact (${stray[0].slice(0, 40)}) the owner has not approved` };
   if (DONE.some(re => re.test(a))) return { ok: false, why: 'the answer states that an action was done; only the actions path confirms actions' };
   return { ok: true, why: null };
 }

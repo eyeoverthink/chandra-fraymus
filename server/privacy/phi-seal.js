@@ -67,7 +67,7 @@ const EXTRA = [
   ['MRN', /\b\d[A-Z][A-Z0-9]\d-?[A-Z][A-Z0-9]\d-?[A-Z]{2}\d{2}\b/g],
   ['MRN', /\b[A-Z]{1,4}\d{6,12}\b/g],
   // medical record / member / chart / insurance numbers, keyword included
-  ['MRN', /\b(?:MRN|medical\s+record(?:\s+(?:number|no\.?|#))?|record\s+(?:number|no\.?|#)|chart\s*(?:number|no\.?|#)|member\s*(?:id|number|no\.?|#)|insurance\s*(?:id|number|no\.?|#)|policy\s*(?:id|number|no\.?|#)|patient\s*(?:id|number|no\.?|#))\s*[:#]?\s*[A-Z]{0,3}\d[\d-]{3,}\b/gi],
+  ['MRN', /\b(?:MRN|medical\s+record(?:\s+(?:number|no\.?|#))?|record\s+(?:number|no\.?|#)|chart\s*(?:number|no\.?|#)|member\s*(?:id|number|no\.?|#)|insurance\s*(?:id|number|no\.?|#)|policy\s*(?:id|number|no\.?|#)|patient\s*(?:id|number|no\.?|#))\s*[:#]?\s*[A-Z]{0,3}-?\d[\d-]{3,}\b/gi],
   // a bare 10–11 digit phone number (not a 13-digit millisecond timestamp)
   ['PHONE', /(?<![\d.])\+?1?\d{10}(?![\d.])/g],
   ['ADDRESS', /\b(?:P\.?\s?O\.?\s+Box|Apt\.?|Apartment|Suite|Unit)\s*#?\s*\d+[A-Z]?\b/gi],
@@ -204,7 +204,86 @@ function r8Spans(s) {
   }
   return out;
 }
-const NOT_PHI_PREFIX = /^(?:ORD|ORDER|INV|TKT|TCK|PO|SO|REF|SKU|RMA|SHP|TRK|BKG|CNF)[-#]/i;
+// ---- round-9 audit (2026-12-08): Italian codice fiscale and tessera sanitaria, Portuguese SNS and NIF, Spanish DNI /
+// NIE, German Rentenversicherungsnummer and Dutch BSN reached the model. Each is sealed beside its own label (any
+// shape), or unlabelled when its check character holds and no order / invoice / SKU / tracking word is near. A bare
+// 9-digit number (PT NIF mod 11, NL BSN 11-proof: about 2 in 11 random numbers pass) is sealed unlabelled only in phi
+// mode and never after a phone word.
+const CF_ODD = [1, 0, 5, 7, 9, 13, 15, 17, 19, 21, 2, 4, 18, 20, 11, 3, 6, 8, 12, 14, 16, 10, 22, 25, 24, 23];
+/** Italian codice fiscale: 15 characters (omocodia letters allowed for digits) + a check letter. */
+export function cfValid(v) {
+  const s = String(v).toUpperCase();
+  if (!/^[A-Z]{6}[\dLMNPQRSTUV]{2}[A-EHLMPRST][\dLMNPQRSTUV]{2}[A-Z][\dLMNPQRSTUV]{3}[A-Z]$/.test(s)) return false;
+  let sum = 0;
+  for (let i = 0; i < 15; i++) {
+    const c = s.charCodeAt(i), k = c <= 57 ? c - 48 : c - 65;
+    sum += i % 2 === 0 ? CF_ODD[k] : k;
+  }
+  return String.fromCharCode(65 + (sum % 26)) === s[15];
+}
+/** Portuguese NIF: 9 digits, weights 9..2, check = 11 - sum mod 11 (10 and 11 -> 0). */
+export function ptNifValid(d) {
+  if (!/^[1-35-9]\d{8}$/.test(d)) return false;
+  let sum = 0; for (let i = 0; i < 8; i++) sum += Number(d[i]) * (9 - i);
+  const c = 11 - (sum % 11);
+  return (c >= 10 ? 0 : c) === Number(d[8]);
+}
+/** Dutch BSN: 9 digits, weights 9..2 and -1 for the last, sum divisible by 11 (and not zero). */
+export function bsnValid(d) {
+  if (!/^\d{9}$/.test(d) || /^0+$/.test(d)) return false;
+  let sum = 0; for (let i = 0; i < 8; i++) sum += Number(d[i]) * (9 - i);
+  sum -= Number(d[8]);
+  return sum % 11 === 0;
+}
+/** Spanish DNI (8 digits + letter) or NIE (X / Y / Z + 7 digits + letter): letter = TRWAGMYFPDXBNJZSQVHLCKE[n mod 23]. */
+export function dniValid(v) {
+  const m = String(v).toUpperCase().replace(/[\s-]/g, '').match(/^(?:(\d{8})|([XYZ])(\d{7}))([A-Z])$/);
+  if (!m) return false;
+  const n = m[1] ? Number(m[1]) : Number('XYZ'.indexOf(m[2]) + m[3]);
+  return 'TRWAGMYFPDXBNJZSQVHLCKE'[n % 23] === m[4];
+}
+/** German Rentenversicherungsnummer: area (2) + birth date DDMMYY + initial letter + serial (2) + check digit. The letter
+ *  becomes its 2-digit alphabet position; weights 2,1,2,5,7,1,2,1,2,1,2,1; cross sums of the products, mod 10. */
+export function rvnrValid(v) {
+  const m = String(v).toUpperCase().replace(/\s/g, '').match(/^(\d{8})([A-Z])(\d{2})(\d)$/);
+  if (!m) return false;
+  const ds = m[1] + String(m[2].charCodeAt(0) - 64).padStart(2, '0') + m[3];
+  const w = [2, 1, 2, 5, 7, 1, 2, 1, 2, 1, 2, 1];
+  let sum = 0; for (let i = 0; i < 12; i++) { const p = Number(ds[i]) * w[i]; sum += Math.floor(p / 10) + (p % 10); }
+  return sum % 10 === Number(m[4]);
+}
+const CF = /(?<![\p{L}\p{N}])[A-Za-z]{6}[\dLMNPQRSTUVlmnpqrstuv]{2}[A-Za-z][\dLMNPQRSTUVlmnpqrstuv]{2}[A-Za-z][\dLMNPQRSTUVlmnpqrstuv]{3}[A-Za-z](?![\p{L}\p{N}])/gu;
+const CF_LABEL = /(?:codice\s+fiscale|\bC\.?\s?F\.?(?=[\s:]|$)|\bcod\.?\s*fisc\.?)/i;
+const TESSERA = /(?<![\p{L}\p{N}])\d(?: ?\d){19}(?![\p{L}\p{N}])/gu;
+const TESSERA_LABEL = /(?:tessera\s+(?:sanitaria|TEAM)|\bTEAM\b|tessera\b|\bTS-CNS\b)/i;
+const DNI = /(?<![\p{L}\p{N}\-\/])(?:[XYZxyz][ \-]?\d{7}|\d{8})[ \-]?[A-Za-z](?![\p{L}\p{N}])/gu;
+const DNI_LABEL = /(?:\bDNI(?:e)?\b|\bNIE\b|\bNIF\b|documento\s+(?:nacional\s+)?de\s+identidad|\bD\.N\.I\.?)/i;
+const NINE = /(?<![\p{L}\p{N}.\-\/])(\d{3})[ .]?(\d{3})[ .]?(\d{3})(?![\p{L}\p{N}]|[.\-\/,]\d)/gu;
+const NINE_LABEL = /(?:\bSNS\b|\butente\b|cart[aã]o\s+(?:de\s+)?(?:sa[uú]de|utente)|\bNIF\b|\bNIPC\b|contribuinte|identifica[cç][aã]o\s+fiscal|\bBSN\b|burgerservicenummer|sofinummer|\bsofi\b)/i;
+const RVNR = /(?<![\p{L}\p{N}])(\d{2}) ?(\d{2})(\d{2})(\d{2}) ?([A-Za-z]) ?(\d{2}) ?(\d)(?![\p{L}\p{N}])/gu;
+const RVNR_LABEL = /(?:versicherungsnummer|rentenversicherung|\bRVNR\b|\bSVNR\b|\bRV-?Nr\.?|sozialversicherungs(?:nummer|ausweis))/i;
+function r9Spans(s, mode) {
+  const out = [];
+  const win = start => s.slice(Math.max(0, start - LABEL_WINDOW), start);
+  const notPhi = start => NOT_PHI_CTX.test(win(start)) && !nearHealth(s, start);
+  const push = (m, type) => out.push({ start: m.index, end: m.index + m[0].length, type, value: m[0] });
+  for (const m of s.matchAll(CF)) if (CF_LABEL.test(win(m.index)) || (cfValid(m[0]) && !notPhi(m.index))) push(m, 'SSN');
+  for (const m of s.matchAll(TESSERA)) if (TESSERA_LABEL.test(win(m.index)) || /^80 ?3 ?8 ?0/.test(m[0])) push(m, 'MRN');
+  for (const m of s.matchAll(DNI)) if (DNI_LABEL.test(win(m.index)) || (dniValid(m[0]) && !notPhi(m.index))) push(m, 'SSN');
+  for (const m of s.matchAll(NINE)) {
+    const d = m[1] + m[2] + m[3];
+    if (NINE_LABEL.test(win(m.index))) { push(m, 'SSN'); continue; }
+    if (mode === 'phi' && (ptNifValid(d) || bsnValid(d)) && !notPhi(m.index) && !NOT_PHI_CTX_R8.test(win(m.index)) && !PHONE_WORD.test(win(m.index))) push(m, 'SSN');
+  }
+  for (const m of s.matchAll(RVNR)) {
+    const dd = Number(m[2]), mm = Number(m[3]);
+    const dateOk = ((dd >= 1 && dd <= 31) || (dd >= 51 && dd <= 81)) && mm >= 1 && mm <= 12;
+    const v = m[1] + m[2] + m[3] + m[4] + m[5] + m[6] + m[7];
+    if (RVNR_LABEL.test(win(m.index)) || (dateOk && rvnrValid(v) && !notPhi(m.index))) push(m, 'SSN');
+  }
+  return out;
+}
+const NOT_PHI_PREFIX = /^(?:ORD|ORDER|INV|TKT|TCK|PO|SO|REF|SKU|RMA|SHP|TRK|BKG|CNF|APT|APPT)[-#]/i;
 const UPS_TRACKING = /\b1Z[0-9A-Z]{16}\b/g;
 // (review I3: "po" and "suivi" removed — "po 943 476 5919", "suivi du patient …" are not order labels)
 const NOT_PHI_CTX_R8 = /\b(?:ticket|tkt|confirmation|booking\s+ref(?:erence)?|flight|vuelo|vol|flug|shipment|parcel|package|paquete|colis|paket|sendung|rma|purchase\s+order|order|orden|pedido|commande|bestellung|ordine|encomenda|tracking|seguimiento|sendungsnummer)\b[^\n]{0,16}$/i;
@@ -226,7 +305,8 @@ function notPhiId(s, sp) {
 // (the lead-in is matched in either case, the name only when capitalised, so no `i` flag)
 // each name word ends at a word boundary ("McDonald" is one word): until 2026-12-08 "a name: COUNTERPOINT" sealed the
 // letter "C" from inside the word, and that one-letter value then failed every call that had a bare "c" anywhere
-const INTRO = /\b(?:[Mm]y\s+[Nn]ame\s+[Ii]s|[Ii]\s*['’]?\s*[Mm]|[Ii]\s+[Aa]m|[Tt]his\s+[Ii]s|[Nn]ame\s*:|[Pp]atient\s*:|[Pp]atient\s+[Nn]ame\s*:?)\s+((?:[A-Z][a-z'’-]+(?:[A-Z][a-z'’-]+)*|[A-Z]\.?)(?![A-Za-z0-9])(?:\s+(?:[A-Z][a-z'’-]+(?:[A-Z][a-z'’-]+)*|[A-Z]\.?)(?![A-Za-z0-9])){0,3})/g;
+// (round-9: Unicode letters — "Patient: Inés Peña-Gómez" sealed only "In" until 2026-12-08)
+const INTRO = /(?<![\p{L}\p{N}])(?:[Mm]y\s+[Nn]ame\s+[Ii]s|[Ii]\s*['’]?\s*[Mm]|[Ii]\s+[Aa]m|[Tt]his\s+[Ii]s|[Nn]ame\s*:|[Pp]atient\s*:|[Pp]atient\s+[Nn]ame\s*:?)\s+((?:\p{Lu}[\p{Ll}'’-]+(?:\p{Lu}[\p{Ll}'’-]+)*|\p{Lu}\.?)(?![\p{L}\p{N}])(?:\s+(?:\p{Lu}[\p{Ll}'’-]+(?:\p{Lu}[\p{Ll}'’-]+)*|\p{Lu}\.?)(?![\p{L}\p{N}])){0,3})/gu;
 const NOT_NAME = new Set(['Sorry', 'Not', 'Just', 'Here', 'Calling', 'Looking', 'Trying', 'Writing', 'Having', 'Feeling', 'Still', 'So', 'Very', 'Also', 'The', 'A', 'An', 'In', 'On', 'At', 'Back', 'Fine', 'Good', 'Ok', 'Okay', 'Ready', 'Able', 'Going', 'Interested', 'New', 'Hi', 'Hello']);
 
 // Words that are not (part of) a person's name, English and Spanish, lower case. Used to find where a name ends when it
@@ -248,8 +328,10 @@ he she it is was are be has had also and or but with without about not sure here
 el la los las un una unos unas y o pero con sin de del al en por para que qué como cómo cuando cuándo donde dónde quien quién soy es son está estoy estás tengo tiene
 hola buenos buenas días dias tardes noches gracias favor quiero quisiera necesito puedo puede mi mis su sus tu tus yo él ella usted nosotros también tambien muy más mas
 cita citas hoy mañana manana ayer semana lunes martes miércoles jueves viernes sábado domingo enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre
-llamo llama llamando escribo escribiendo paciente doctor doctora médico medico enfermera clínica clinica seguro receta farmacia`.split(/\s+/).filter(Boolean));
+llamo llama llamando escribo escribiendo paciente doctor doctora médico medico enfermera clínica clinica seguro receta farmacia
+portal login logout account accounts services service intake registration billing records record form forms online support help desk`.split(/\s+/).filter(Boolean));
 // common words that are also given names: accepted as a name where the context says it is one
+const NAME_LEAD = new Set('patient patients paciente paziente patiënt patientin doctor dr nurse client customer member caller guest resident mr mrs ms miss mx sr sra srta señor señora signor signora sig herr frau mme madame monsieur dear hi hello hey welcome thanks attn'.split(' '));
 const NAME_LIKE_COMMON = new Set('april june may august summer autumn dawn grace faith hope joy mercy rose rosa will bill mark pat sue rob jack frank lily daisy ruby pearl sky river angel dolores luz paz rocio sol'.split(' '));
 const isNameWord = w => { const x = String(w || '').toLowerCase().replace(/[.,;:!?'’]+$/, ''); return x.length >= 2 && /^[\p{L}][\p{L}'’-]*$/u.test(x) && !COMMON.has(x) && !CLINICAL_TERMS.has(x); };
 
@@ -382,7 +464,7 @@ const MEMBRANE_DETECTORS = [
   ['SSN', /\b\d{3}-\d{2}-\d{4}\b/g],
   ['PHONE', /(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\b\d{2,4}[\s.-])\d{3,4}[\s.-]\d{3,4}\b/g],
   ['IP', /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g],
-  ['PERSON', /\b(?:Dr|Mr|Mrs|Ms|Mx|Prof|Sr|Sra|Herr|Frau)\.?\s+[A-Z][a-z'’-]{0,40}(?:\s+[A-Z][a-z'’-]{0,40}){0,2}/g],
+  ['PERSON', /\b(?:Dr|Mr|Mrs|Ms|Mx|Prof|Sr|Sra|Herr|Frau)\.?\s+\p{Lu}[\p{Ll}'’-]{0,40}(?:\s+\p{Lu}[\p{Ll}'’-]{0,40}){0,2}(?![\p{L}\p{N}])/gu],
   ['ADDRESS', /\b\d{1,6}\s+(?:[A-Z][a-z]{1,30}\s+){1,4}(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Way|Court|Ct|Place|Pl|Terrace|Parkway|Pkwy|Highway|Hwy)\b\.?(?:,\s*[A-Z][a-z]{1,30}(?:\s+[A-Z][a-z]{1,30}){0,3})?/g],
   ['ID', /\b[A-Z]{2,5}-\d{5,40}\b/g],
   ['ID', /(?<=\b(?:account|acct|patient|customer|member|policy|case|invoice)[ \t]{0,3}(?:no\.?|number|#|id)?[ \t]{0,3}[:#]?[ \t]{0,3})\d{5,40}\b/gi],
@@ -469,6 +551,7 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   }
   spans.push(...r7Spans(s, mode));
   spans.push(...r8Spans(s));
+  spans.push(...r9Spans(s, mode));
   // round-8: order / ticket / tracking numbers are not PHI (ORD-48213, "ticket A12345678", UPS 1Z…): a generic id,
   // member-id or bare-number guess there is dropped unless a health label is near
   for (let i = spans.length - 1; i >= 0; i--) if (notPhiId(s, spans[i])) spans.splice(i, 1);
@@ -492,10 +575,13 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   }
   if (names) {
     for (const m of s.matchAll(CAP_RUN)) {
-      const ws = m[1].split(/\s+/);
+      let ws = m[1].split(/\s+/), start = m.index;
+      // round-9: a lead-in title ("Patient Jorge Ramírez-Ochoa", "Paciente Ana Ruiz") is not part of the name; until
+      // 2026-12-08 the whole run was skipped because its first word is not a name
+      if (ws.length >= 3 && NAME_LEAD.has(ws[0].replace(/\.$/, '').toLowerCase())) { start = m.index + m[1].indexOf(ws[1], ws[0].length); ws = ws.slice(1); }
       const nameish = w => isNameWord(w) || NAME_LIKE_COMMON.has(w.toLowerCase());
       if (ws.filter(nameish).length < 2 || !nameish(ws[0]) || !isNameWord(ws.at(-1))) continue;
-      spans.push({ start: m.index, end: m.index + m[1].length, type: 'NAME', value: m[1] });
+      spans.push({ start, end: m.index + m[1].length, type: 'NAME', value: s.slice(start, m.index + m[1].length) });
     }
     for (const m of s.matchAll(ID_KEY)) {
       const v = m[3].trim();
@@ -598,7 +684,9 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
     const opts = { mode, terms: [...nameTerms, ...known, ...parts], capTerms: capNames.terms, typed, clinical, names: role !== 'system' };
     let spans = detectPhi(s, opts).filter(sp => resealable(s, sp));
     // an id found with its label in this same text is sealed bare too ("MRN 1234567 … 1234567")
-    const fresh = spans.filter(sp => sp.type !== 'NAME').flatMap(sp => idCores(sp)).filter(c => !typed.some(t => t.value === c.value));
+    // (round-9: deduplicated — a note repeating one MRN 2,000 times built 2,000 identical regexes, ~1.3 s per 100 KB)
+    const seen = new Set(typed.map(t => t.value));
+    const fresh = spans.filter(sp => sp.type !== 'NAME').flatMap(sp => idCores(sp)).filter(c => !seen.has(c.value) && seen.add(c.value));
     if (fresh.length) spans = detectPhi(s, { ...opts, typed: [...typed, ...fresh] }).filter(sp => resealable(s, sp));
     return spans.length ? session.apply(s, spans) : s;
   };

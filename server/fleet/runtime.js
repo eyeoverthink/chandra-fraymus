@@ -1598,7 +1598,7 @@ const ttlHours = (v, d) => { const n = Number(v); return Number.isFinite(n) && n
 // (CHANDRA_APPROVAL_TTL_OPTOUT=tool1,tool2 or the manifest's `approval_ttl_optout:` list), and each opt-out is
 // written to the ledger (fleet.approval_ttl_optout).
 const MONEY_SERVERS = /^(?:stripe|paypal|square|braintree|adyen|klarna|mollie|razorpay|wise|plaid|chargebee|recurly|paddle|lemonsqueezy|coinbase)$/i;
-const MONEY_WORDS = /(?:^|[._-]|(?<=[a-z])(?=[A-Z]))(?:refund\w*|charge\w*|payments?|payout\w*|pay|transfer\w*|capture\w*|purchase\w*|checkout\w*|invoice_?pay\w*|subscription_?create|credit\w*|withdraw\w*|disburse\w*)(?=$|[._-]|[A-Z])|refund|Refund/;
+const MONEY_WORDS = /(?:^|[._-]|(?<=[a-z])(?=[A-Z]))(?:refund\w*|charge\w*|payments?|payout\w*|pay|transfer\w*|capture\w*|purchase\w*|checkout\w*|invoice_?pay\w*|subscription_?create|credit\w*|withdraw\w*|disburse\w*|reimburse\w*)(?=$|[._-]|[A-Z])|refund|Refund|[Rr]eimburse|[a-z]Payment|[a-z]Transfer|[a-z]Payout/;
 const SEND_WORDS = /(?:^|[._-]|(?<=[a-z])(?=[A-Z]))(?:send\w*|reply|replies|forward\w*|create_?message|create_?draft|post_?message|post|publish\w*|comment\w*|notify\w*|message|messages|sms|email|mail|whatsapp|tweet|dm)(?=$|[._-]|[A-Z])|Send|Message|Comment|Post(?=[A-Z_]|$)/;
 const SEND_SERVERS = /^(?:twilio|sendgrid|mailgun|postmark|resend|gmail|outlook|slack|discord|telegram|whatsapp|messagebird|vonage|plivo|intercom|zendesk|freshdesk|hubspot|mailchimp|imessage|sms|email|mail|messaging|message|outreach)$/i;
 /** 'money' | 'send' | 'default' for a tool name (built-in `a.b.c` or MCP-imported `server__tool`). */
@@ -1634,7 +1634,12 @@ export function approvalTtlMs(tool, runId = null, env = process.env) {
   }
   const list = v => (Array.isArray(v) ? v : String(v || '').split(',')).map(x => String(x).trim()).filter(Boolean);
   const optout = [...list(env.CHANDRA_APPROVAL_TTL_OPTOUT), ...(trusted ? list(agent?.approval_ttl_optout) : [])];
-  if (optout.includes(name)) {
+  // Gauntlet r9 L-2 (2026-12-08): a money or send tool can no longer opt out (env or manifest): a refund approved and
+  // left for a week must be asked again. The refused opt-out is written to the ledger (once per tool/agent per process).
+  if (optout.includes(name) && (kind === 'money' || kind === 'send')) {
+    const key = `refused|${name}|${agent?.id || ''}`;
+    if (!optedOut.has(key)) { optedOut.add(key); try { ledger.record('fleet.approval_ttl_optout_refused', { tool: name, kind, agent: agent?.id || null, runId, source: list(agent?.approval_ttl_optout).includes(name) ? 'manifest' : 'env' }, 'fleet'); } catch (_) {} }
+  } else if (optout.includes(name)) {
     const key = `${name}|${agent?.id || ''}`;
     if (!optedOut.has(key)) { optedOut.add(key); try { ledger.record('fleet.approval_ttl_optout', { tool: name, agent: agent?.id || null, runId, source: list(agent?.approval_ttl_optout).includes(name) ? 'manifest' : 'env' }, 'fleet'); } catch (_) {} }
     return null;

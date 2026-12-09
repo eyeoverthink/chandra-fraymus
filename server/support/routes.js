@@ -10,6 +10,7 @@ import { detectLanguageWithModel } from './language.js';
 import { createCustomerContext } from './customer-context.js';
 import { createMockBackend, createSupportActions, createSupportTools } from './actions.js';
 import { DEFAULT_POLICY } from './policy.js';
+import { parseContacts } from './scan-words.js';
 
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
 const int = (v, lo, hi, d) => Math.min(hi, Math.max(lo, parseInt(v, 10) || d));
@@ -23,7 +24,9 @@ export async function getSupport(deps = {}) {
   const chat = deps.chat || (async (messages, opts = {}) => (await import('../commerce/shared.js')).chatOllama(messages, { ...opts, priority: opts.priority || 'interactive' }));
   // meaning-based search as the last resort: the local nomic-embed-text model (server/retrieval/embedding.js)
   const embedder = deps.embedder !== undefined ? deps.embedder : await (async () => { try { const { createEmbeddingProvider } = await import('../retrieval/embedding.js'); const { OLLAMA_URL } = await import('../config.js'); return createEmbeddingProvider({ url: OLLAMA_URL }); } catch (e) { console.error(`[support] no embedding search: ${e.message}`); return null; } })();
-  const kb = createKb({ db, embedder });
+  // the owner's approved phone numbers, email addresses and links (comma-separated); any other contact in an article
+  // quarantines it and any other contact in an answer escalates it (round 9)
+  const kb = createKb({ db, embedder, allowedContacts: deps.allowedContacts || parseContacts(process.env.CHANDRA_SUPPORT_CONTACTS) });
   const context = createCustomerContext({ db });
   const backend = deps.backend || (process.env.SUPPORT_BACKEND === 'mock' ? createMockBackend({ orders: [] }) : null);
   const actions = backend ? createSupportActions({ db, backend }) : null;

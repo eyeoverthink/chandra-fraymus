@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { demucsConfig, demucsAvailable, insideDir, nullResidualDb, floatWav, decodeStereo, splitStems, STEM_NAMES, NULL_LIMIT_DB, RAW_LIMIT_DB, DEMUCS_MODEL, DEMUCS_MODELS, DEMUCS_SHIFTS, DEMUCS_OVERLAP, hfRepoName, sdrDb } from '../server/media/stems.js';
+import { demucsConfig, demucsAvailable, insideDir, nullResidualDb, floatWav, decodeStereo, splitStems, STEM_NAMES, STEMS_FOR, stemNamesFor, NULL_LIMIT_DB, RAW_LIMIT_DB, DEMUCS_MODEL, DEMUCS_MODELS, DEMUCS_SHIFTS, DEMUCS_OVERLAP, hfRepoName, sdrDb } from '../server/media/stems.js';
 import { multitrackSources } from './helpers/multitrack.js';
 import { synthMusicBed } from '../server/media/commercial.js';
 import { writeWavStereo } from '../server/media/sound-pass.js';
@@ -172,5 +172,33 @@ test('slow: separation quality on a known synthetic multitrack — each stem ≥
     const other = r.files.find(f => f.stem === 'other');
     if (r.separation.rawOk) { assert.equal(other.fallback, undefined); assert.equal(r.warnings.length, 0); assert.ok(Math.abs(r.null.residualDb - r.separation.rawResidualDb) < 0.5, 'the files sum back as Demucs made them'); }
     else { assert.match(other.fallback, /mix − vocals − drums − bass/); assert.ok(r.warnings.some(w => /gate -30 dB/.test(w))); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── R9 (media audit 2026-12-08, Vanta gap 2): six stems (htdemucs_6s: guitar and piano), shifts ≥ 2 by default ──────
+
+test('R9: htdemucs_6s is a known model with six stems; the default averages 2 shifts', () => {
+  assert.ok(DEMUCS_MODELS.includes('htdemucs_6s'));
+  assert.deepEqual(stemNamesFor('htdemucs_6s'), ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other']);
+  assert.deepEqual(stemNamesFor('htdemucs'), STEM_NAMES); assert.deepEqual(STEMS_FOR.htdemucs_ft, STEM_NAMES);
+  assert.equal(hfRepoName('htdemucs_6s'), 'HTDemucs-6s');
+  assert.ok(DEMUCS_SHIFTS >= 2);
+  assert.equal(demucsConfig({ CHANDRA_DEMUCS_PY: 'E:/v/Scripts/python.exe', CHANDRA_DEMUCS_MODEL: 'htdemucs_6s' }).model, 'htdemucs_6s');
+});
+
+const no6s = noDemucs || (!(await demucsAvailable({ ...demucsConfig(), model: 'htdemucs_6s' })).ok && 'the htdemucs_6s model is not in the cache');
+test('slow: six stems with htdemucs_6s — six float WAVs and the instrumental, the raw gate on all six, a fallback names every stem it subtracts', { skip: no6s, timeout: 30 * 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stems-6s-'));
+  try {
+    const src = await multitrackSources(dir, { seconds: 12 });
+    const r = await splitStems({ input: src.mix, packageDir: dir, base: 'six', cfg: { ...demucsConfig(), model: 'htdemucs_6s', shifts: 2 } });
+    assert.deepEqual(r.files.map(f => f.stem), ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other', 'instrumental']);
+    assert.deepEqual(r.separation.stems, ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other']); assert.equal(r.separation.shifts, 2);
+    for (const f of r.files) assert.ok(existsSync(join(dir, f.name)));
+    assert.ok(r.null.ok, `the six files sum back: ${r.null.residualDb} dB`);
+    const other = r.files.find(f => f.stem === 'other');
+    if (r.separation.rawOk) assert.equal(other.fallback, undefined);
+    else { assert.equal(other.fallback, 'mix − vocals − drums − bass − guitar − piano'); assert.match(r.separation.otherMethod, /guitar − piano/); }
+    console.log('[stems 6s]', JSON.stringify(r.separation));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

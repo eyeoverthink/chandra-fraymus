@@ -35,7 +35,7 @@
 const norm = s => String(s ?? '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[’']/g, "'");
 const textOf = v => (v == null ? '' : typeof v === 'string' ? v : typeof v === 'object' ? Object.values(v).map(textOf).join(' ') : String(v));
 
-export const SETTING_LABELS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'desert', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'forest', 'city', 'texture'];
+export const SETTING_LABELS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'desert', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'forest', 'city', 'texture'];
 export const KIND_LABELS = ['hotel', 'lodge', 'ryokan', 'safari', 'spa', 'wine'];
 export const MIN_SCORE = 1.5;
 
@@ -46,11 +46,15 @@ const SUBJECT = {
   vineyard: [W(/\b(vineyards?|wine ?(estates?|farms?|lodge|country|cellars?)|winery|wineries|wine|vines?|vintners?|grapes?|cellar door|tastings?|vendange\w*)\b/), W(/\b(vignobles?|vins?|vigne\w*|domaine|chais?)\b/, 2), W(/\b(vinedos?|vina|vinos?|bodegas?|vinicola|cantina|vigna\w*|vigneti?|azienda vinicola)\b/, 2), W(/\b(weingut|weinberg\w*|weine?|winzer\w*|wijngaard\w*|wijn|vingard\w*|vin)\b/, 2), W(/\b(wynlandgoed|wyn\w*|wingerd\w*|kelder\w*)\b/, 3), W(/\b(cellars?)\b/, 1)],
   fjord: [W(/fjord|fjell|fiord/)],
   gulf: [W(/\b(burj|dhows?|arabian gulf|persian gulf)\b/, 2)],
-  coastal: [W(/\b(sea|seaside|seafront|beach\w*|coast\w*|bay|harbou?r\w*|islands?|isla|ile|riviera|mediterran\w*|oceans?|ocean\w*|lagoon|cove|sea[- ]?views?|playa|plage|mer|mar|praia|kust)\b/), W(/\b(marina|waterfront)\b/, 1.5)],
+  // round 9: rice terraces and jungle (Bali), palm beaches of the Caribbean and the Indian Ocean
+  tropical: [W(/\b(tropic\w*|rice (terraces?|fields?|paddies|paddy)|paddy fields?|paddies|sawah|jungle\w*|rain ?forests?|palm (beach\w*|trees?|groves?)|coconut\w*|caribbean|mangroves?|overwater|atolls?|banyan|frangipani)\b/), W(/\b(surf\w*|reef\w*|turquoise)\b/, 1)],
+  // round 9: lava, geysers and hot springs (Iceland, the Azores, Rotorua, Hawaii's volcanoes)
+  volcanic: [W(/\b(volcan\w*|vulkan\w*|lavas?|lava fields?|geotherm\w*|geysers?|geysir|hot springs?|steam vents?|fumarol\w*|craters?|basalt|calder(as)?)\b/), W(/\b(aurora|northern lights|thermal (pools?|baths?|springs?)|black sand)\b/, 1.5)],
+  coastal: [W(/\b(sea|seaside|seafront|beach\w*|coast\w*|bay|harbou?r\w*|islands?|isla|ile|riviera|mediterran\w*|oceans?|ocean\w*|cove|sea[- ]?views?|playa|plage|mer|mar|praia|kust)\b/), W(/\b(marina|waterfront)\b/, 1.5), W(/\b(lagoons?)\b/, 0.5)],
   aegean: [W(/\b(aegean|cyclades|cycladic|caldera)\b/)],
-  medina: [W(/\b(medina|riads?|kasbahs?|ksar|souks?)\b/), W(/\b(atlas)\b/, 1.5)],
+  medina: [W(/\b(medina|riads?|kasbahs?|ksar|souks?)\b/)],
   canal: [W(/\b(canals?|grachten|gracht\w*|canal ?house)\b/)],
-  alpine: [W(/\b(alps?|alpine|alpen|alpi|ski|skis|skiing|ski-in|chalets?|glaciers?|pistes?|snow\w*|peaks?)\b/), W(/\b(mountains?|montagnes?|montanas?|berg\w*)\b/, 1.5)],
+  alpine: [W(/\b(alps?|alpine|alpen|alpi|ski|skis|skiing|ski-in|chalets?|glaciers?|pistes?|snow\w*|peaks?|high atlas|mule treks?)\b/), W(/\b(mountains?|montagnes?|montanas?|berg\w*|atlas|himalaya\w*|andes|trek\w*)\b/, 1.5)],
   desert: [W(/\b(deserts?|desierto|dunes?|canyons?|cactus|saguaro)\b/), W(/\b(mesas?)\b/, 1.5)],
   savanna: [W(/\b(safari|savann?ah?|game drives?|game lodge|game reserve|bush ?camp|tented camp|big five|wildlife)\b/)],
   japan: [W(/\b(ryokan|onsen|torii|minshuku|kaiseki|tatami|machiya)\b|旅館|温泉|鳥居/)],
@@ -71,10 +75,10 @@ const SAFARI_WORDS = KIND_SUBJECT.safari[0][0];
 
 // ── 2. gazetteer: setting → "name|name:CC; …" (names accent-folded; CC = ISO country the place is in) ─────────────────
 const GAZ = {
-  alpine: 'zermatt|st moritz|st. moritz|davos|verbier|gstaad|saas-fee|saas fee|grindelwald|interlaken|wengen|engadin|engadine|arosa|klosters|laax|andermatt:CH; chamonix|chamonix-mont-blanc|courchevel|megeve|val d\'isere|val thorens|meribel|tignes|les arcs:FR; cortina|cortina d\'ampezzo|dolomites|dolomiti|madonna di campiglio|val gardena|alta badia|livigno|bormio|courmayeur:IT; lech|lech am arlberg|zurs|arlberg|kitzbuhel|innsbruck|ischgl|st. anton|st anton|solden|obergurgl|tirol|tyrol|zell am see|saalbach:AT; aspen|vail|telluride|jackson hole|park city|big sky|sun valley|steamboat|breckenridge:US; whistler|banff|lake louise|jasper:CA; niseko|hakuba|furano:JP; queenstown|wanaka:NZ',
-  coastal: 'amalfi|positano|capri|sorrento|portofino|ravello|cinque terre|taormina|sardinia|sardegna|puglia|polignano a mare:IT; nice|cannes|antibes|saint-tropez|st-tropez|biarritz|menton|cap ferrat|corsica|corse|saint-malo|cote d\'azur:FR; ibiza|mallorca|majorca|menorca|deia|marbella|cadiz|san sebastian|donostia|tenerife|lanzarote|costa brava|sitges:ES; algarve|cascais|comporta|lagos|madeira:PT; malibu|nantucket|cape cod|martha\'s vineyard|montauk|honolulu|maui|kauai|key west|carmel-by-the-sea|carmel|santa barbara|big sur:US; dubrovnik|hvar|split|rovinj|korcula:HR; bali|lombok:ID; zanzibar:TZ; cape town|camps bay|hermanus|plettenberg bay:ZA; brighton|cornwall|st ives|padstow|whitstable:GB; tulum|cancun|playa del carmen|los cabos|cabo san lucas|puerto vallarta:MX; phuket|koh samui|krabi:TH; byron bay|noosa:AU; mykonos:GR',
+  alpine: 'zermatt|st moritz|st. moritz|davos|verbier|gstaad|saas-fee|saas fee|grindelwald|interlaken|wengen|engadin|engadine|arosa|klosters|laax|andermatt:CH; chamonix|chamonix-mont-blanc|courchevel|megeve|val d\'isere|val thorens|meribel|tignes|les arcs:FR; cortina|cortina d\'ampezzo|dolomites|dolomiti|madonna di campiglio|val gardena|alta badia|livigno|bormio|courmayeur:IT; lech|lech am arlberg|zurs|arlberg|kitzbuhel|innsbruck|ischgl|st. anton|st anton|solden|obergurgl|tirol|tyrol|zell am see|saalbach:AT; aspen|vail|telluride|jackson hole|park city|big sky|sun valley|steamboat|breckenridge:US; whistler|banff|lake louise|jasper:CA; niseko|hakuba|furano:JP; queenstown|wanaka:NZ; atlas mountains|high atlas|toubkal|imlil|aremd|armed|ourika|oukaimeden|setti fatma|ait bougmez:MA; kathmandu valley|pokhara|namche bazaar|annapurna:NP; cusco|machu picchu|sacred valley:PE; el chalten|bariloche:AR; torres del paine:CL',
+  coastal: 'amalfi|positano|capri|sorrento|portofino|ravello|cinque terre|taormina|sardinia|sardegna|puglia|polignano a mare:IT; nice|cannes|antibes|saint-tropez|st-tropez|biarritz|menton|cap ferrat|corsica|corse|saint-malo|cote d\'azur:FR; ibiza|mallorca|majorca|menorca|deia|marbella|cadiz|san sebastian|donostia|tenerife|lanzarote|costa brava|sitges:ES; algarve|cascais|comporta|lagos|madeira:PT; malibu|nantucket|cape cod|martha\'s vineyard|montauk|key west|carmel-by-the-sea|carmel|santa barbara|big sur:US; dubrovnik|hvar|split|rovinj|korcula:HR; cape town|camps bay|hermanus|plettenberg bay:ZA; brighton|cornwall|st ives|padstow|whitstable:GB; los cabos|cabo san lucas|puerto vallarta:MX; byron bay|noosa:AU; mykonos:GR; outer banks:US',
   aegean: 'santorini|thira|oia|fira|imerovigli|mykonos|paros|naxos|milos|ios|sifnos|folegandros|tinos|syros|amorgos|hydra|spetses|kythira|patmos|kos|rhodes|rodos|lindos|crete|chania|rethymno|heraklion|elounda|corfu|kerkyra|zakynthos|kefalonia|lefkada|skiathos|skopelos|cyclades:GR; bodrum|kas|kalkan:TR',
-  medina: 'marrakech|marrakesh|marrakesch|fes|fez|essaouira|chefchaouen|tangier|tanger|rabat|meknes|ouarzazate|agafay|merzouga|zagora|taroudant|atlas mountains:MA; tunis|sidi bou said|djerba|kairouan|hammamet:TN; ghardaia:DZ; muscat|nizwa:OM; petra|wadi rum:JO; luxor|aswan|siwa|cairo:EG; alula|al ula:SA',
+  medina: 'marrakech|marrakesh|marrakesch|fes|fez|essaouira|chefchaouen|tangier|tanger|rabat|meknes|ouarzazate|agafay|merzouga|zagora|taroudant:MA; tunis|sidi bou said|djerba|kairouan|hammamet:TN; ghardaia:DZ; muscat|nizwa:OM; petra|wadi rum:JO; luxor|aswan|siwa|cairo:EG; alula|al ula:SA',
   gulf: 'dubai|jumeirah|palm jumeirah|burj al arab|burj khalifa|dubai marina|abu dhabi|saadiyat|yas island|sharjah|ajman|ras al khaimah|fujairah:AE; doha|lusail|the pearl:QA; manama:BH; kuwait city:KW; jeddah|riyadh:SA',
   canal: 'amsterdam|utrecht|delft|leiden|haarlem|giethoorn:NL; bruges|brugge|ghent|gent:BE; venice|venezia|burano:IT; annecy:FR',
   savanna: 'maasai mara|masai mara|mara|serengeti|ngorongoro|tarangire|manyara|selous|nyerere|ruaha|arusha:TZ+KE; amboseli|tsavo|samburu|laikipia|narok|ol pejeta:KE; okavango|chobe|moremi|kalahari|maun:BW; etosha|damaraland:NA; kruger|sabi sand|timbavati|madikwe|pilanesberg|phinda:ZA; south luangwa:ZM; hwange|mana pools:ZW; bwindi:UG; akagera:RW',
@@ -84,6 +88,8 @@ const GAZ = {
   fjord: 'geiranger|geirangerfjord|flam|aurland|balestrand|bergen|alesund|lofoten|hardanger|sognefjord|naeroyfjord|stavanger|lysefjord|tromso|olden|loen|ulvik|undredal|molde|andalsnes:NO; milford sound|fiordland:NZ; westfjords|isafjordur:IS',
   desert: 'phoenix|scottsdale|tucson|sedona|palm springs|las vegas|joshua tree|santa fe|albuquerque|el paso|death valley|moab:US; atacama|san pedro de atacama:CL; uluru|alice springs:AU',
   forest: 'black forest|schwarzwald:DE; lake district:GB; redwoods:US',
+  tropical: 'bali|ubud|canggu|seminyak|uluwatu|jimbaran|sanur|nusa dua|tegallalang|sidemen|munduk|lombok|gili|gili trawangan|komodo|labuan bajo|raja ampat:ID; phuket|koh samui|krabi|koh phangan|koh lanta|khao lak|koh tao:TH; langkawi|penang|tioman:MY; boracay|palawan|el nido|siargao|coron:PH; galle|mirissa|bentota|tangalle|ella|sigiriya|kandy:LK; hoi an|phu quoc|nha trang:VN; siem reap:KH; tulum|cancun|playa del carmen|holbox|bacalar|cozumel:MX; negril|montego bay|ocho rios|port antonio:JM; punta cana|samana|las terrenas:DO; soufriere|marigot bay|rodney bay:LC; grace bay|providenciales:TC; english harbour:AG; nevis|st kitts:KN; tamarindo|nosara|manuel antonio|arenal|monteverde|santa teresa:CR; bocas del toro:PA; zanzibar|stone town|nungwi|paje:TZ; honolulu|waikiki|maui|kauai|lahaina|wailea|kona|oahu:US; bora bora|moorea|tahiti:PF; seychelles|la digue|praslin|mahe:SC; maldives|male:MV',
+  volcanic: 'myvatn|reykjahlid|blue lagoon|grindavik|landmannalaugar|hekla|thorsmork|vik|hveragerdi|geysir|reykholt|snaefellsnes:IS; azores|acores|sao miguel|furnas|sete cidades|ponta delgada|faial|pico|terceira:PT; rotorua|taupo|tongariro:NZ; kilauea|hawaii volcanoes|volcano village|hilo:US; lanzarote|timanfaya:ES; etna|stromboli:IT; arenal volcano:CR; bromo|ijen|kintamani|batur:ID',
   city: 'new york|manhattan|brooklyn|chicago|los angeles|san francisco|seattle|boston|houston|dallas|atlanta|miami|philadelphia|washington|portland|denver|minneapolis|detroit|new orleans:US; toronto|montreal|vancouver|quebec|ottawa|calgary:CA; london|manchester|birmingham|glasgow|liverpool|bristol:GB; berlin|munchen|munich|hamburg|frankfurt|cologne|koln|dusseldorf:DE; marseille:FR; zurich|geneva|geneve|basel:CH; stockholm|gothenburg:SE; oslo:NO; helsinki:FI; tokyo|osaka|yokohama:JP; seoul|busan:KR; singapore:SG; hong kong:HK; shanghai|beijing:CN; sydney|melbourne:AU; mexico city|ciudad de mexico|guadalajara|monterrey:MX; sao paulo|rio de janeiro:BR; buenos aires:AR; napoli|naples|venice:IT; valencia|bilbao:ES; warsaw|warszawa:PL; istanbul:TR; bangkok:TH; nairobi:KE; johannesburg:ZA; tel aviv:IL; taipei:TW',
 };
 const PLACES = [];
@@ -109,19 +115,24 @@ export const COUNTRY_SETTING = {
   AE: 'gulf', QA: 'gulf', BH: 'gulf', KW: 'gulf',
   NL: 'canal',
   CH: 'alpine', AT: 'alpine', LI: 'alpine', AD: 'alpine', NP: 'alpine', BT: 'alpine',
-  MV: 'coastal', SC: 'coastal', MU: 'coastal', FJ: 'coastal', BS: 'coastal', BB: 'coastal', MT: 'coastal', HR: 'coastal', ME: 'coastal',
-  NO: 'fjord', IS: 'fjord', FI: 'forest', SE: 'forest',
+  MT: 'coastal', HR: 'coastal', ME: 'coastal',
+  // round 9: tropical islands and coasts (palms, rice terraces, jungle); Iceland is volcanic (lava, steam, hot pools)
+  MV: 'tropical', SC: 'tropical', MU: 'tropical', FJ: 'tropical', BS: 'tropical', BB: 'tropical', ID: 'tropical', TH: 'tropical', MY: 'tropical',
+  PH: 'tropical', LK: 'tropical', KH: 'tropical', JM: 'tropical', DO: 'tropical', LC: 'tropical', AG: 'tropical', KN: 'tropical', TC: 'tropical',
+  VC: 'tropical', GD: 'tropical', DM: 'tropical', AW: 'tropical', CW: 'tropical', KY: 'tropical', VG: 'tropical', VI: 'tropical', PR: 'tropical',
+  CR: 'tropical', BZ: 'tropical', PA: 'tropical', PF: 'tropical', WS: 'tropical', TO: 'tropical', VU: 'tropical', CK: 'tropical',
+  NO: 'fjord', IS: 'volcanic', FI: 'forest', SE: 'forest',
   KE: 'savanna', TZ: 'savanna', BW: 'savanna', NA: 'savanna', ZM: 'savanna', ZW: 'savanna', UG: 'savanna', RW: 'savanna',
   JP: 'japan',
 };
-export const REGION_SETTING = { US: { AZ: 'desert', NM: 'desert', NV: 'desert', HI: 'coastal' }, CA: { YT: 'forest', NT: 'forest', NU: 'forest' } };
+export const REGION_SETTING = { US: { AZ: 'desert', NM: 'desert', NV: 'desert', HI: 'tropical' }, PT: { AZORES: 'volcanic', ACORES: 'volcanic', 'AÇORES': 'volcanic' }, ES: { CN: 'coastal' }, CA: { YT: 'forest', NT: 'forest', NU: 'forest' } };
 export function countrySetting(country, region) {
   const c = String(country || '').toUpperCase().trim(), r = String(region || '').toUpperCase().trim();
   return REGION_SETTING[c]?.[r] || COUNTRY_SETTING[c] || null;
 }
 
 const PLACE_W = 5, PRIOR_W = 2, REGION_W = 2.5;
-const COMMON_WORD_PLACES = new Set(['nice', 'split', 'mara', 'kas', 'lagos', 'olden', 'loen', 'carmel', 'reims', 'provence', 'champagne', 'cognac', 'gion', 'izu', 'nara', 'robertson', 'riga', 'portland', 'washington', 'jasper', 'phoenix']);
+const COMMON_WORD_PLACES = new Set(['nice', 'split', 'mara', 'kas', 'lagos', 'olden', 'loen', 'carmel', 'reims', 'provence', 'champagne', 'cognac', 'gion', 'izu', 'nara', 'robertson', 'riga', 'portland', 'washington', 'jasper', 'phoenix', 'ella', 'vik', 'pico', 'male', 'armed', 'nevis', 'kona', 'gili']);
 /**
  * Score every setting label for a set of text parts. parts: [{ text, weight }]; country / region: where the place is
  * (a place name from another country does not count). Returns { scores, evidence }.
@@ -223,6 +234,7 @@ const PROTOTYPE = {
   savanna: 'a tented safari camp on the African savanna with game drives and wildlife', japan: 'a Japanese ryokan inn with onsen hot springs, tatami and a torii gate',
   eurocity: 'stone townhouses with iron balconies in an old European city', vineyard: 'a wine estate among vineyards with cellar tastings and rows of vines',
   fjord: 'a hotel above a Norwegian fjord with steep cliffs, deep water and waterfalls', gulf: 'a modern beach resort on the Arabian Gulf with glass towers, dunes and dhows',
+  tropical: 'a villa among palm trees, rice terraces and jungle on a tropical island beach', volcanic: 'a hotel on a black lava field with volcanoes, steaming geothermal pools and the northern lights',
   forest: 'a wooden lodge in a pine forest by a lake', city: 'a hotel in a busy modern city centre', texture: 'a small hotel',
 };
 const EMB_W = 1.5;

@@ -51,7 +51,9 @@ test('300 alerts on one thread -> one open alert with a count, one notification;
   // escalation: nothing before the window, one level after it, a second after twice it, none once acknowledged
   now += 4 * 60_000; assert.deepEqual(al.checkEscalations(), []);
   now += 2 * 60_000; const e1 = al.checkEscalations();
-  assert.equal(e1.length, 4); assert.ok(e1.every(a => a.priority === 'critical' && a.escalationLevel === 1)); assert.equal(esc.length, 4);
+  assert.equal(e1.length, 4); assert.ok(e1.every(a => a.priority === 'critical' && a.escalationLevel === 1)); assert.equal(esc.filter(a => !a.storm).length, 4);
+  // round-9: the 300-raise flood above also sent one "alert storm" summary on the critical tier
+  assert.equal(esc.filter(a => a.storm).length, 1);
   al.ack(e1[0].id, 'nurse');
   now += 5 * 60_000; const e2 = al.checkEscalations();
   assert.equal(e2.length, 3); assert.ok(e2.every(a => a.escalationLevel === 2));

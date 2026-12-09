@@ -120,6 +120,7 @@ test('makeTrendPack with a song: the hook bed and a release card go to makeComme
     const a = seen[0];
     assert.ok(a.music && existsSync(a.music) && basename(a.music).includes('-song-15s'), 'the hook bed is the music');
     assert.equal(a.song.excerpt, true); assert.equal(a.song.vocals, true); assert.equal(a.song.bpm, 120);
+    assert.equal(a.lraMax, 8, 'R9: the pack asks for its loudness range to be capped at 8 LU');
     assert.equal(a.brand.tagline, 'Two Wheels - out Friday'); assert.ok(existsSync(a.brand.logo), 'a cover is on disk (generated)');
     const last = a.shots.at(-1); assert.equal(last.endCard, true); assert.equal(last.logo, true); assert.deepEqual(last.props, []);
     assert.equal(r.music.kind, 'song'); assert.ok(r.music.judged.ok);
@@ -142,6 +143,8 @@ test('slow: a real 15 s trend pack on the song — every check passes, the bed i
     assert.equal(r.music.kind, 'song'); assert.equal(r.music.bed.kind, 'song');
     assert.ok([[24, 40], [56, 72]].some(([s, e]) => r.music.window.start >= s && r.music.window.end <= e), `window ${JSON.stringify(r.music.window)}`);
     const m = ebur(r.video.path); assert.ok(Math.abs(m.integrated + 14) <= 1, `${m.integrated} LUFS`); assert.ok(m.truePeak <= -1, `${m.truePeak} dBTP`);
+    // R9 (Vanta gap 3: a 30 s pack measured 18.7 LU): the loudness range is capped at 8 LU, measured on the video
+    assert.equal(byName['loudness range']?.ok, true, byName['loudness range']?.detail); assert.ok(m.lra <= 8, `LRA ${m.lra}`);
     assert.ok(Math.abs(probeSecs(r.video.path) - 15) <= 0.05);
     // the release card: present, checked, the cover art box inside the safe zone, the tagline says "out now"
     assert.equal(r.releaseCard.ok, true, r.releaseCard.problems.join('; '));
