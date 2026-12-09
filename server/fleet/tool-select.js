@@ -169,12 +169,17 @@ export function egressClass(tool) {
   if (tool.network === 'external' || egressReason(tool) !== null) return 'external';
   return null;
 }
+const hasAnyData = v => typeof v === 'string' ? v.trim().length >= 1
+  : typeof v === 'number' ? true
+  : Array.isArray(v) ? v.some(hasAnyData)
+  : v && typeof v === 'object' ? Object.values(v).some(hasAnyData) : false;
 /** Is this call one that could carry the run's data out (a query, fetch, post or message with free text in it)? */
 export function carriesDataOut(tool, args = {}) {
   if (!tool) return false;
-  if (tool.effect === 'persist' || tool.persist === true) return hasData(args);
+  // a write to durable memory counts with any non-empty value (a stored fragment is joined with later ones)
+  if (tool.effect === 'persist' || tool.persist === true) return hasAnyData(args);
   if (tool.effect === 'internal') return false;
-  if (egressClass(tool) === 'persist') return hasData(args);
+  if (egressClass(tool) === 'persist') return hasAnyData(args);
   const group = String(tool.group || '').toLowerCase();
   const lead = String(tool.name || '').split('.').pop().split(/[_-]/)[0].toLowerCase();
   // reading one's own mailbox or a page already open in the browser sends nothing out
