@@ -13,7 +13,9 @@ const clip = (s, n) => (String(s || '').length > n ? `${String(s).slice(0, n - 1
 
 /** The verifier's goal for a need: a reusable function, demonstrated by its own checks. */
 export function skillGoal(need) {
-  const n = String(need || '').trim().replace(/[.\s]+$/, '');
+  let n = String(need || '').trim(), end = n.length;
+  while (end > 0 && (n[end - 1] === '.' || /\s/.test(n[end - 1]))) end--;   // linear, not /[.\s]+$/ (CodeQL polynomial-redos)
+  n = n.slice(0, end);
   return `Write a small reusable JavaScript function that ${n.replace(/^(a tool|a function|something) that\s+/i, '')}. `
     + 'It takes one plain object of inputs and returns one plain object of results; it is pure (no network, no files, no clock or randomness unless given as input). '
     + 'Below it, demonstrate it with at least four checks on concrete inputs, including an edge case, each printing PASS or FAIL, then ALL PASS.';

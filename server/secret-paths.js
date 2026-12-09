@@ -16,7 +16,18 @@ import { DATA_DIR, REAL_DATA_DIR } from './config.js';
 
 export const KEYS_DIR = join(DATA_DIR, 'keys');
 const NAMED = new Set(['fraymus-identity.json', 'streaming-identity.json', 'nomad-bridge-token.txt', 'signing-key.json', 'receipt-signing-key.json']);
-const PATTERN = /(?:identity[^\\/]*\.json|[-_]key\.json|token[^\\/]*\.txt|secret[^\\/]*\.(?:json|txt)|\.dpapi)$/i;
+// was /(?:identity[^\\/]*\.json|[-_]key\.json|token[^\\/]*\.txt|secret[^\\/]*\.(?:json|txt)|\.dpapi)$/i: quadratic on a
+// name like "identityidentity…" (CodeQL polynomial-redos). Same rule with endsWith / includes (name is a basename).
+const secretName = raw => {
+  const n = String(raw).toLowerCase();
+  if (n.includes('/') || n.includes('\\')) return false;
+  if (n.endsWith('.dpapi') || n.endsWith('-key.json') || n.endsWith('_key.json')) return true;
+  const stem = (ext) => (n.endsWith(ext) ? n.slice(0, -ext.length) : null);
+  const json = stem('.json'), txt = stem('.txt');
+  if (json != null && (json.includes('identity') || json.includes('secret'))) return true;
+  if (txt != null && (txt.includes('token') || txt.includes('secret'))) return true;
+  return false;
+};
 const win = process.platform === 'win32';
 const norm = p => (win ? p.toLowerCase() : p);
 const real = p => { try { return realpathSync.native(p); } catch { return p; } };
@@ -40,7 +51,7 @@ export function isSecretPath(p) {
       if (parts[0] === 'keys') return true;
       const name = basename(c).toLowerCase();
       if (NAMED.has(name)) return true;
-      if (PATTERN.test(name)) return true;
+      if (secretName(name)) return true;
     }
   }
   return false;

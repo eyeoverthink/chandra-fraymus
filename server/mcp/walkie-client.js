@@ -196,12 +196,15 @@ export function walkieEndpoint(raw) {
   if (u.username || u.password) throw new Error('yin_endpoint_url must not carry credentials');
   return u.origin + u.pathname.replace(/\/+$/, '');
 }
-const walkiePeers = (env = process.env) => new Set(String(env.CHANDRA_WALKIE_PEERS || '').split(',').map(s => { try { return new URL(s.trim()).origin; } catch { return null; } }).filter(Boolean));
+const walkiePeers = (env = process.env) => String(env.CHANDRA_WALKIE_PEERS || '').split(',').map(s => { try { return new URL(s.trim()).origin; } catch { return null; } }).filter(Boolean);
 export async function postToYin(endpoint, payload) {
   const url = new URL(`${walkieEndpoint(endpoint)}/api/walkie/frame`);
   const body = JSON.stringify(payload), headers = { 'content-type': 'application/json' };
-  if (walkiePeers().has(url.origin)) {
-    const res = await fetch(url, { method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(15_000) });
+  // gauntlet r9 CodeQL #485: the direct (non-publicFetch) request is built from the OWNER's configured origin string,
+  // not from the caller's URL, so the host it reaches is never request data; only the path comes from the caller.
+  const peer = walkiePeers().find(o => o === url.origin);
+  if (peer) {
+    const res = await fetch(new URL(url.pathname, peer), { method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(15_000) });
     return { ok: res.ok, status: res.status, text: await res.text().catch(() => '') };
   }
   const { publicFetch } = await import('../safe-fetch.js');

@@ -11,16 +11,29 @@
  * The tool `sms.send` is risk 'approval' (every text waits for a staff member's yes; on a private run the approval card
  * shows the real number and words, and only that execution is unsealed — fleet/runtime.js), and the sender refuses a
  * call without that yes. Each sent / queued / failed message gets a signed SVA-ER/1 receipt holding hashes of the number
- * and the text, never the text. The outbox keeps the number and text only until the message is sent, and sealed
+ * and the text (keyed HMACs, r9 M-2), never the text. The outbox keeps the number and text only until the message is sent, and sealed
  * (AES-256-GCM under a key-store data key, r8 M-4) while it does; the masked number (last 4 digits) is kept for display.
  */
-import { createHash, randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
+import { createHmac, hkdfSync, randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { mintSvaEr1, canonical } from '@eyeoverthink/sva-gate/receipt';
+import { mintSvaEr1 } from '@eyeoverthink/sva-gate/receipt';
 import { signingKey, verifyReceipt } from '../fleet/receipts.js';
 
-const sha = v => createHash('sha256').update(typeof v === 'string' ? v : canonical(v ?? null)).digest('hex');
+// Gauntlet r9 M-2 (2026-12-08): to_sha / body_sha were a plain SHA-256 of the number and the words, stored next to the
+// masked number (country code + last 4 digits) and copied into receipts meant to be shared. A US number fell to a
+// brute force of 10^6 candidates in 0.7 s. They are now HMAC-SHA256 under a hash key derived (HKDF) from the outbox data
+// key, which lives only in the key store (DPAPI-wrapped). Stored as 'h1:<hex>'; receipts carry toHmac256 / bodyHmac256.
+// Without the key nothing can be brute-forced; with it, the same number still gives the same value (lookups work).
+export const HMAC_PREFIX = 'h1:';
+export const HASH_UNAVAILABLE = 'none';
+/** The hash key (32 bytes) for a given outbox data key. */
+export const smsHashKey = outboxKey => Buffer.from(hkdfSync('sha256', outboxKey, Buffer.alloc(0), Buffer.from('chandra sms receipt hmac v1'), 32));
+/** 'h1:' + HMAC-SHA256(hashKey, value), or HASH_UNAVAILABLE with no key. */
+export function smsHmac(hashKey, value) {
+  if (!hashKey) return HASH_UNAVAILABLE;
+  return HMAC_PREFIX + createHmac('sha256', hashKey).update(String(value)).digest('hex');
+}
 export const SMS_MAX = 1600;
 /** A queued text older than this is expired: its number and words are cleared and it is never sent (review I3). */
 export const QUEUE_TTL_MS = 24 * 3600_000;
@@ -127,12 +140,23 @@ export function createSmsSender({ db, provider = undefined, credentials = undefi
   // r8 M-4: the data key (given for tests, else the key store). null when it cannot be had: then nothing is queued.
   let keyPromise = null, migrated = false;
   async function key() {
-    if (outboxKey !== undefined) return outboxKey;
-    keyPromise ??= loadOutboxKey({ keysDir }).catch(e => { console.error('[sms] outbox key:', e.message); keyPromise = null; return null; });
-    const k = await keyPromise;
+    if (outboxKey === undefined) keyPromise ??= loadOutboxKey({ keysDir }).catch(e => { console.error('[sms] outbox key:', e.message); keyPromise = null; return null; });
+    const k = outboxKey !== undefined ? outboxKey : await keyPromise;   // a given key (tests) runs the migrations too
     // rows queued before r8 held the number and words in plain text: seal them once the key is available
     if (k && !migrated) {
       migrated = true;
+      // r9 M-2: rows written before r9 carry a plain SHA-256 of the number and words. Where the number / words are still
+      // here (queued rows) the hash is recomputed as an HMAC; otherwise (sent, failed, expired) it is dropped, because a
+      // plain hash next to the masked number is exactly the side channel. Receipts already signed are left as they were.
+      const hk = smsHashKey(k);
+      const keyed = v => v == null || String(v).startsWith(HMAC_PREFIX) || v === HASH_UNAVAILABLE || v === 'dropped';
+      const plainOf = (r, f) => { const v = r[f]; if (v == null) return null; if (!String(v).startsWith(SEALED)) return String(v); try { return openField(k, r.id, f, v); } catch { return null; } };
+      const upH = db.prepare('UPDATE sms_outbox SET to_sha = ?, body_sha = ? WHERE id = ?');
+      for (const r of db.prepare('SELECT id, to_number, body, to_sha, body_sha FROM sms_outbox').all()) {
+        if (keyed(r.to_sha) && keyed(r.body_sha)) continue;
+        const redo = (cur, f) => { if (keyed(cur)) return cur; const p = plainOf(r, f); return p == null ? 'dropped' : smsHmac(hk, p); };
+        upH.run(redo(r.to_sha, 'to_number'), redo(r.body_sha, 'body'), r.id);
+      }
       const legacy = db.prepare(`SELECT id, to_number, body FROM sms_outbox WHERE (to_number IS NOT NULL AND to_number NOT LIKE '${SEALED}%') OR (body IS NOT NULL AND body NOT LIKE '${SEALED}%')`).all();
       const up = db.prepare('UPDATE sms_outbox SET to_number = ?, body = ? WHERE id = ?');
       for (const r of legacy) {
@@ -161,10 +185,10 @@ export function createSmsSender({ db, provider = undefined, credentials = undefi
     if (!sign) return { receipt: null, deliverable: null };
     try {
       const iso = new Date(clock()).toISOString();
-      const rSan = { smsId: id, kind, toSha256: row.to_sha, bodySha256: row.body_sha, provider: row.provider || null, providerRef: row.provider_ref || null, approvedBy: row.approved_by || null, runId: row.run_id || null };
+      const rSan = { smsId: id, kind, toHmac256: row.to_sha, bodyHmac256: row.body_sha, provider: row.provider || null, providerRef: row.provider_ref || null, approvedBy: row.approved_by || null, runId: row.run_id || null };
       const r = mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `sms_${id}_${kind}`, rSan, events: [
         ...(row.approved_by ? [{ kind: 'approval.decided', ts: iso, actor: row.approved_by, data: { decision: 'approved' } }] : []),
-        { kind: `sms.${kind}`, ts: iso, actor: 'sms-sender', data: { toSha256: row.to_sha, provider: row.provider || null } }], keypair: signingKey() });
+        { kind: `sms.${kind}`, ts: iso, actor: 'sms-sender', data: { toHmac256: row.to_sha, provider: row.provider || null } }], keypair: signingKey() });
       return { receipt: JSON.stringify(r.receipt), deliverable: r.deliverable };
     } catch (e) { console.error('[sms] receipt:', e.message); return { receipt: null, deliverable: null }; }
   }
@@ -204,8 +228,9 @@ export function createSmsSender({ db, provider = undefined, credentials = undefi
     if (text.length > SMS_MAX) return { sent: false, error: `the message is longer than ${SMS_MAX} characters` };
     if (/⟦[A-Z_]+_\d+⟧/.test(text) || /⟦/.test(String(to))) return { sent: false, error: 'the message still holds a sealed placeholder; nothing was sent' };
     const id = 'sms-' + randomUUID().slice(0, 12);
-    const row = { id, to_number: e164, to_masked: mask(e164), to_sha: sha(e164), body: text, body_sha: sha(text), status: 'queued', provider: null, provider_ref: null, run_id: runId, approved_by: 'human' };
     const [k, p] = await Promise.all([key(), currentProvider()]);
+    const hk = k ? smsHashKey(k) : null;   // r9 M-2: keyed hashes only; with no key, no hash at all
+    const row = { id, to_number: e164, to_masked: mask(e164), to_sha: smsHmac(hk, e164), body: text, body_sha: smsHmac(hk, text), status: 'queued', provider: null, provider_ref: null, run_id: runId, approved_by: 'human' };
     // r8 M-4: stored sealed; with no key the words are never stored, so a text with no provider cannot be queued
     if (!k && !p) return { sent: false, error: 'the SMS outbox key store is unavailable and no SMS provider is configured, so the text could not be queued safely; nothing was sent or stored' };
     db.prepare(`INSERT INTO sms_outbox (id, to_number, to_masked, to_sha, body, body_sha, status, run_id, approved_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 'human', ?)`)

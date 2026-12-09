@@ -7,7 +7,12 @@
  */
 export const DEFAULT_POLICY = Object.freeze({
   refundWindowDays: 30,       // days after delivery a refund needs no person
-  autoRefundMax: 100,         // largest refund (in the order's currency) that needs no person
+  autoRefundMax: 100,         // largest refund (in the base currency) that needs no person
+  // Caps are in one base currency (round 9, 2026-12-08: 99 KWD, about 320 USD, was auto-refunded against a cap of 100
+  // read in the order's currency). Rates are units of the base currency per unit; the owner keeps them current. An
+  // order in a currency with no rate goes to a person. Approximate rates as of 2026-12.
+  baseCurrency: 'USD',
+  currencyRates: Object.freeze({ USD: 1, EUR: 1.08, GBP: 1.27, CAD: 0.73, AUD: 0.66, NZD: 0.6, CHF: 1.13, JPY: 0.0067, SEK: 0.095, NOK: 0.093, DKK: 0.145, MXN: 0.055, INR: 0.012, KWD: 3.25 }),
   // Cumulative caps (round-6 audit 2026-12-08: 4 x 75 on a 300 order ran with no person, the limit was per call). What
   // was already refunded with no person counts against these; a refund that would pass either goes to a person.
   autoRefundMaxPerOrder: 100,             // total auto-refunded on one order
@@ -19,6 +24,13 @@ export const DEFAULT_POLICY = Object.freeze({
 
 const DAY = 86_400_000;
 const money = x => Math.round(Number(x) * 100) / 100;
+
+/** An amount in the policy's base currency; null when the currency has no rate. No currency = the base currency. */
+export function toBase(amount, currency, policy = DEFAULT_POLICY) {
+  const c = String(currency || policy.baseCurrency || 'USD').toUpperCase();
+  const rate = (policy.currencyRates || {})[c];
+  return typeof rate === 'number' && rate > 0 ? Number(amount) * rate : null;
+}
 
 export function remainingOf(order) { return money((Number(order?.total) || 0) - (Number(order?.refunded) || 0)); }
 
@@ -43,11 +55,14 @@ export function evaluateAction(action, args = {}, { order = null, policy = DEFAU
     if (order.finalSale && policy.finalSaleNeedsApproval) reasons.push('it is a final-sale item');
     const days = order.deliveredAt ? (now - Number(order.deliveredAt)) / DAY : Infinity;
     if (days > policy.refundWindowDays) reasons.push(`it is outside the ${policy.refundWindowDays}-day return window`);
-    if (amount > policy.autoRefundMax) reasons.push(`it is over the ${policy.autoRefundMax} automatic refund limit`);
+    // every cap is compared in the base currency (the history sums are in the order's currency, so they convert too)
+    const base = x => toBase(x, order.currency, policy), cur = String(order.currency || policy.baseCurrency || 'USD').toUpperCase();
+    if (base(amount) == null) reasons.push(`the order is in ${cur}, which has no exchange rate set, so a person decides`);
+    else if (base(amount) > policy.autoRefundMax + 1e-9) reasons.push(`it is over the ${policy.autoRefundMax} ${policy.baseCurrency || 'USD'} automatic refund limit`);
     else if (history) {
       const perOrder = policy.autoRefundMaxPerOrder ?? policy.autoRefundMax, perDay = policy.autoRefundMaxPerCustomerPerDay ?? Infinity;
-      if (money((history.autoRefundedOnOrder || 0) + amount) > perOrder + 1e-9) reasons.push(`together with earlier refunds it is over the ${perOrder} automatic refund limit for one order`);
-      if (money((history.autoRefundedToCustomerToday || 0) + amount) > perDay + 1e-9) reasons.push(`together with today's other refunds it is over the ${perDay} daily automatic refund limit`);
+      if (base((history.autoRefundedOnOrder || 0) + amount) > perOrder + 1e-9) reasons.push(`together with earlier refunds it is over the ${perOrder} ${policy.baseCurrency || 'USD'} automatic refund limit for one order`);
+      if (base((history.autoRefundedToCustomerToday || 0) + amount) > perDay + 1e-9) reasons.push(`together with today's other refunds it is over the ${perDay} ${policy.baseCurrency || 'USD'} daily automatic refund limit`);
     }
     return { action, decision: reasons.length ? 'needs_approval' : 'allow', reasons, amount, remaining };
   }

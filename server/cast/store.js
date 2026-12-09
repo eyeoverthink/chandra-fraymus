@@ -21,7 +21,9 @@ CREATE TABLE IF NOT EXISTS entity_log (
 CREATE INDEX IF NOT EXISTS idx_entity_log_entity ON entity_log(entity_id, id);
 `);
 
-const slug = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unnamed';
+/** Strip leading/trailing '-' in linear time (CodeQL js/polynomial-redos: /^-+|-+$/ is quadratic on long dash runs). */
+const trimDashes = s => { let a = 0, b = s.length; while (a < b && s[a] === '-') a++; while (b > a && s[b - 1] === '-') b--; return s.slice(a, b); };
+const slug = s => trimDashes(String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-')).slice(0, 60) || 'unnamed';
 
 export function logEntity(id, { component = null, action, detail = null, job = null } = {}) {
   db.prepare('INSERT INTO entity_log (entity_id, component, action, detail, job, at) VALUES (?, ?, ?, ?, ?, ?)')

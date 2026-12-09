@@ -346,7 +346,7 @@ async function maybeSwap(h, model, label) {
   return record;
 }
 
-const note = (reason) => { stats.fallbacks++; const k = String(reason).replace(/\(.*$/, '').replace(/[0-9a-f]{20,}/g, '…').trim().slice(0, 70); stats.reasons[k] = (stats.reasons[k] || 0) + 1; stats.lastFallback = { at: now(), reason: String(reason).slice(0, 200) }; };
+const note = (reason) => { stats.fallbacks++; const r = String(reason), cut = r.indexOf('('); const k = (cut >= 0 ? r.slice(0, cut) : r).replace(/[0-9a-f]{20,}/g, '…').trim().slice(0, 70); stats.reasons[k] = (stats.reasons[k] || 0) + 1; stats.lastFallback = { at: now(), reason: String(reason).slice(0, 200) }; };
 
 /**
  * Run one model call on the pool.

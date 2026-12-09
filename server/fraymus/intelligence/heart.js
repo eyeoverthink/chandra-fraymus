@@ -62,10 +62,12 @@ function buildIndex() {
 
 const INDEX = buildIndex();
 
+/** Strip leading/trailing apostrophes in linear time (CodeQL js/polynomial-redos). */
+const trimQuotes = s => { let a = 0, b = s.length; while (a < b && s[a] === "'") a++; while (b > a && s[b - 1] === "'") b--; return s.slice(a, b); };
 export function analyze(text) {
   const rawTokens = text.split(/\s+/).filter(Boolean);
   const cleaned = rawTokens.map(t =>
-    t.toLowerCase().replace(/[^\p{L}\p{N}\p{Emoji}']/gu, '').replace(/^'+|'+$/g, '')
+    trimQuotes(t.toLowerCase().replace(/[^\p{L}\p{N}\p{Emoji}']/gu, ''))
   ).filter(Boolean);
 
   const scores = { joy: 0, sadness: 0, anger: 0, fear: 0, surprise: 0, love: 0, anxiety: 0 };

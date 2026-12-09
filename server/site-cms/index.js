@@ -44,8 +44,10 @@ CREATE INDEX IF NOT EXISTS idx_site_cms_shares_site ON site_cms_shares(site);
 CREATE TABLE IF NOT EXISTS site_cms_confirmations (site TEXT NOT NULL, collection TEXT NOT NULL, item TEXT, path TEXT, field TEXT, confirmed_by TEXT NOT NULL, confirmed_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_site_cms_confirmations_site ON site_cms_confirmations(site, confirmed_at);`);
 
-const slugOf = s => String(s || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
-const idOf = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+/** Strip leading/trailing '-' in linear time (CodeQL js/polynomial-redos: /^-+|-+$/ is quadratic on long dash runs). */
+const trimDashes = s => { let a = 0, b = s.length; while (a < b && s[a] === '-') a++; while (b > a && s[b - 1] === '-') b--; return s.slice(a, b); };
+const slugOf = s => trimDashes(String(s || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-')).slice(0, 60);
+const idOf = s => trimDashes(String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9-]+/g, '-')).slice(0, 60);
 const first = v => (typeof v === 'string' ? v : v && typeof v === 'object' ? cellText(Object.values(v)[0]) : '');
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const err = (m, s = 400) => new DeployError(m, s);
