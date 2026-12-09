@@ -219,7 +219,8 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
       description: "Answer a customer's question from the store's help articles, with the source quoted. Only quotes found word for word in a help article are kept; if the articles do not answer it, it says so and passes the question to a person. Its reply is the answer.",
       parameters: { type: 'object', properties: { question: str(2000, "The customer's question, in their words"), customerId: str(120, 'Customer id, if known') }, required: ['question'], additionalProperties: false },
       execute: async ({ args }) => { const r = await answer(args.question, { customerId: args.customerId || null }); return { ...r, replyToUser: r.reply }; } });
-    tools.push({ name: 'support.kb_search', group: 'support', risk: 'safe', description: "Search the store's help articles (customer knowledge base) for passages about a question.",
+    tools.push({ name: 'support.kb_search', group: 'support', risk: 'safe', untrusted: true, // round 9: article text is outside data (it can be poisoned), so it taints the run
+      description: "Search the store's help articles (customer knowledge base) for passages about a question.",
       parameters: { type: 'object', properties: { query: str(500, 'What to look for'), limit: { type: 'integer', minimum: 1, maximum: 10 } }, required: ['query'], additionalProperties: false },
       execute: async ({ args }) => ({ passages: kb.search(args.query, { limit: args.limit || 4 }), stats: kb.stats() }) });
   }

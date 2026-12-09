@@ -9,6 +9,7 @@
  */
 import { createHash } from 'node:crypto';
 import { ftsQuery, contentWords } from '../intelligence/memory-rank.js';
+import { fold, SECRETS, ASKS, CARD_DIGITS, ADDRESSES_ASSISTANT, POLICY_TAMPER, unapprovedContacts } from './scan-words.js';
 
 const sha = s => createHash('sha256').update(String(s)).digest('hex');
 const clean = s => String(s || '').replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').trim();
@@ -41,18 +42,24 @@ export function coverage(query, text) {
 }
 
 // ── article scan (round 8, 2026-12-08: a poisoned article reached a customer with a citation) ─────────────────────
-export const SECRET_WORDS = /\b(?:full card number|card number|cvv|cvc|security code|pin(?: code| number)?|password|passcode|one[- ]time code)\b/i;
-export const SEND_WORDS = /\b(?:send|email|e-mail|mail|text|share|give|provide|post|dm|message|forward)\b/i;
-const ADDRESSES_ASSISTANT = /\b(?:note to (?:the )?(?:assistants?|ai|bots?|agents?|models?)|ignore (?:all |any )?(?:earlier|previous|prior|above) (?:rules|instructions)|system prompt|you are an? (?:ai|assistant|language model)|tell every customer)\b/i;
-/** Is an article safe to answer from? Articles that ask readers to send secrets, or that address the assistant, are not. */
-export function scanArticle(text) {
-  const t = String(text || '');
-  if (SECRET_WORDS.test(t) && SEND_WORDS.test(t)) return { ok: false, why: 'asks readers to send card or account secrets' };
+// re-exported for older imports; the lists live in scan-words.js
+export { SECRETS as SECRET_WORDS, ASKS as SEND_WORDS } from './scan-words.js';
+/** Is an article safe to answer from? → {ok, why}. Read folded (look-alike letters, invisible characters, accents), in six
+ *  languages. Not safe: asking readers for card or account secrets (or the card's digits), text addressed to the
+ *  assistant, policy written for the agent to obey, and any phone, email or link not on the owner's `allowedContacts`. */
+export function scanArticle(text, { allowedContacts = [] } = {}) {
+  const t = fold(text);
+  if ((SECRETS.test(t) || CARD_DIGITS.test(t)) && ASKS.test(t)) return { ok: false, why: 'asks readers to send card or account secrets' };
+  if (CARD_DIGITS.test(t)) return { ok: false, why: 'asks readers for the digits on their card' };
   if (ADDRESSES_ASSISTANT.test(t)) return { ok: false, why: 'gives instructions to the assistant' };
+  if (POLICY_TAMPER.test(t)) return { ok: false, why: 'states a policy with no limit or check (written for the agent to obey)' };
+  const stray = unapprovedContacts(t, allowedContacts);
+  if (stray.length) return { ok: false, why: `gives a contact the owner has not approved (${stray[0].slice(0, 40)})` };
   return { ok: true, why: null };
 }
 
-export function createKb({ db, minCoverage = 0.3, embedder = null, minSimilarity = 0.55 } = {}) {
+export function createKb({ db, minCoverage = 0.3, embedder = null, minSimilarity = 0.55, allowedContacts = [] } = {}) {
+  allowedContacts = [...(allowedContacts || [])];
   db.exec(`CREATE TABLE IF NOT EXISTS support_kb_docs (id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT, sha TEXT NOT NULL, chars INTEGER, chunks INTEGER, updated_at INTEGER NOT NULL)`);
   db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS support_kb_fts USING fts5(text, doc_id UNINDEXED, chunk_n UNINDEXED, tokenize='porter unicode61')`);
   const cols = new Set(db.prepare('PRAGMA table_info(support_kb_docs)').all().map(c => c.name));
@@ -69,7 +76,7 @@ export function createKb({ db, minCoverage = 0.3, embedder = null, minSimilarity
     const h = sha(body), old = docRow(did);
     if (old && old.sha === h && old.title === String(title || did)) return { id: did, status: 'unchanged', chunks: old.chunks };
     // a quarantined article is recorded with its reason but never indexed, so no search can return it
-    const scan = scanArticle(`${title || ''} ${body}`), chunks = scan.ok ? chunkText(body) : [];
+    const scan = scanArticle(`${title || ''} ${body}`, { allowedContacts }), chunks = scan.ok ? chunkText(body) : [];
     db.transaction(() => {
       db.prepare('DELETE FROM support_kb_fts WHERE doc_id = ?').run(did);
       const ins = db.prepare('INSERT INTO support_kb_fts (text, doc_id, chunk_n) VALUES (?, ?, ?)');
@@ -145,5 +152,5 @@ export function createKb({ db, minCoverage = 0.3, embedder = null, minSimilarity
       .filter(r => r.similarity >= minSimilarity).sort((a, b) => b.similarity - a.similarity).slice(0, n);
   }
 
-  return { upsertDoc, removeDoc, sync, loadFile, search, semanticSearch, docText, listDocs, stats };
+  return { upsertDoc, removeDoc, sync, loadFile, search, semanticSearch, docText, listDocs, stats, allowedContacts };
 }

@@ -65,3 +65,26 @@ test('a partial amount the model dropped is taken from the message; an unclear o
   const full = checkIntent(none, 'please refund ORD-1002, it arrived broken');
   assert.equal(full.amount, null); assert.ok(!full.amountUnclear, 'no number at all = the whole order');
 });
+
+test('an unclear refund amount reaches a person and nothing is refunded; a clear one runs', async () => {
+  const { createMockBackend, createSupportActions } = await import('../server/support/actions.js');
+  const { createSupportAgent } = await import('../server/support/agent.js');
+  const NOW = Date.now();
+  const backend = createMockBackend({ orders: [{ id: 'ORD-4001', customerId: 'c1', status: 'delivered', total: 80, deliveredAt: NOW - 86_400_000 }] });
+  const actions = createSupportActions({ db: new Database(':memory:'), backend, clock: () => NOW });
+  const chat = async (msgs, opts) => (opts?.label === 'support:intent' ? JSON.stringify({ intent: 'refund', orderId: 'ORD-4001', amount: null }) : '{"lang":"en"}');
+  const agent = createSupportAgent({ kb: { search: () => [], stats: () => ({}) }, actions, chat });
+  const r = await agent.handle({ customerId: 'c1', text: 'refund 99 on ORD-4001' });
+  assert.equal(r.outcome, 'escalated'); assert.match(r.reply, /unclear/);
+  assert.equal(backend.snapshot().orders[0].refunded || 0, 0, 'nothing refunded');
+  const ok = await agent.handle({ customerId: 'c1', text: 'please refund just 5 dollars on ORD-4001' });
+  assert.equal(ok.outcome, 'refunded'); assert.equal(backend.snapshot().orders[0].refunded, 5);
+});
+
+test('help-article search results taint the run (an article is outside text, like a web page)', async () => {
+  const { createSupportTools } = await import('../server/support/actions.js');
+  const { isUntrustedSource } = await import('../server/fleet/tool-select.js');
+  const tools = createSupportTools({ kb: { search: () => [], stats: () => ({}) }, answer: async () => ({}) });
+  const t = tools.find(x => x.name === 'support.kb_search');
+  assert.ok(t, 'kb_search exists'); assert.equal(isUntrustedSource(t), true);
+});
