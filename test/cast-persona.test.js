@@ -159,3 +159,28 @@ test('GET persona/examples gives the dropdown and the random button their data',
   assert.deepEqual(d.archetypes, ARCHETYPES);
   assert.equal(d.examples.length, 4);
 });
+
+// 2026-12-09: a persona with no look stopped the builder at look_entry ("answer these first: age, woman/man, hair,
+// outfit"). Personas now carry a look, and an unbuilt persona can be updated in place with replace: true.
+test('the four examples carry a designed look, and personaToCast passes it to the Cast', () => {
+  for (const p of EXAMPLE_PERSONAS) {
+    const c = personaToCast(p);
+    for (const k of ['presentation', 'age', 'hair', 'outfit', 'face']) assert.ok(c.components.look?.[k], `${p.name} look.${k}`);
+  }
+  assert.equal(validatePersona({ name: 'Look Bad', look: { hat: 'x' } }) !== null, true);
+  assert.equal(validatePersona({ name: 'Look Long', look: { hair: 'x'.repeat(301) } }) !== null, true);
+  assert.equal(personaToCast({ name: 'No Look' }).components.look, undefined);
+});
+
+test('replace: true adds a look to an unbuilt persona; without it the name is still taken', async () => {
+  const base = { name: 'Look Tester', archetype: 'Builder', voice: 'plain' };
+  const a = await (await call('POST', '/api/cast/persona', adminTok, base)).json();
+  assert.equal(a.components.look, undefined);
+  assert.equal((await call('POST', '/api/cast/persona', adminTok, { ...base, look: { presentation: 'Woman', hair: 'red' } })).status, 409);
+  const r = await call('POST', '/api/cast/persona', adminTok, { ...base, replace: true, look: { presentation: 'Woman', age: '40', hair: 'Red, short', outfit: 'Blue overalls' } });
+  assert.equal(r.status, 200);
+  const e = await r.json();
+  assert.equal(e.id, a.id);
+  assert.equal(e.status, 'named');
+  assert.equal(e.components.look.hair, 'Red, short');
+});
