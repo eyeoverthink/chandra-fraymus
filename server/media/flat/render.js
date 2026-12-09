@@ -27,6 +27,7 @@ import { loadProduct, productBox, loadImageCapped } from './product.js';
 import { endCardAssets, layoutFor, endCardShot, drawEndCard } from './endcard.js';
 import { prepareShortform } from './shortform.js';
 import { imageSharpness } from '../sharpness.js';
+import { drawPhotoCaption, studioBackdrop } from '../photo-look.js';
 
 const execFileAsync = promisify(execFile);
 export const FPS = 30;
@@ -84,7 +85,8 @@ export function underGraph(under) {
     const g = Number.isFinite(u.gainDb) ? u.gainDb : 0;
     // `duck: 'hard'` (a bed that is itself sung): a lower threshold and a steeper ratio, so the sung words sit well under the spoken ones
     const sc = u.duck === 'hard' ? 'threshold=0.008:ratio=20:attack=15:release=600:makeup=1' : 'threshold=0.02:ratio=8:attack=25:release=450:makeup=1';
-    parts.push(`[${i + 1}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${g.toFixed(2)}dB${u.duck ? `[b${i}];[b${i}][k${i}]sidechaincompress=${sc}` : ''}[s${i}]`);
+    // `pre` (our own numbers only, commercial.js levelBed): a gentle compression and a lift where no one speaks, before the duck
+    parts.push(`[${i + 1}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${g.toFixed(2)}dB${u.pre ? `,${u.pre}` : ''}${u.duck ? `[b${i}];[b${i}][k${i}]sidechaincompress=${sc}` : ''}[s${i}]`);
   });
   parts.push(`[v]${under.map((_, i) => `[s${i}]`).join('')}amix=inputs=${1 + under.length}:normalize=0:duration=first[mix]`);
   return parts.join(';');
@@ -129,10 +131,14 @@ function logoBox(format, w, h, t) {
  *                  slowed evenly when the shot runs longer than the clip), with the caption, the dip at the cut and the
  *                  logo drawn over it exactly as on a flat shot. The product picture is not drawn again (the footage
  *                  starts from it). Never the end card.
+ * @param look      'flat' (the default) or 'photo' (photo-look.js, R9): over generated footage the photo look draws only a
+ *                  clean photographic caption (no flat caption face, nothing cartoon) and the end card sits on a studio
+ *                  backdrop; a shot that has no footage in a photo film is drawn flat and named in `look.flatShots`.
  * @returns {{ file, seconds, frames, renderSeconds, timeline, audio: {seconds, longestGap, longestSilence}, signatures, loudness, shortform? }}
  */
-export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null, under = [], audio = null, brand = null, endHold = null, endCardCache = null, shortform = null, generated = null }) {
+export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath, workDir, fps = FPS, onProgress = null, isCancelled = () => false, figures = 'flat', targetSeconds = null, loudness = null, under = [], audio = null, brand = null, endHold = null, endCardCache = null, shortform = null, generated = null, look = 'flat' }) {
   const [w, h] = FORMATS[format] || FORMATS['16:9'];
+  const photo = look === 'photo';
   const lines = lineWavs.map((p, k) => { const { samples, rate } = readWav(readFileSync(p)); if (rate !== RATE) throw new Error(`line ${k + 1} is ${rate} Hz; the soundtrack is built at ${RATE}`); return { samples: trimSilence(samples, rate) }; });
   if (lines.length !== shots.length) throw new Error(`${lines.length} recorded lines for ${shots.length} shots`);
   const sfx = shots.map((s, k) => (s.sfx && s.sfx !== 'none' ? { samples: synthSfx(s.sfx, k + 1) } : null));
@@ -208,6 +214,8 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
     let sharpness = null; try { sharpness = await imageSharpness(join(dir, frames[Math.floor(frames.length / 2)])); } catch { /* not measured */ }
     gen[gk] = { dir, frames, fps: cfps, seconds: frames.length / cfps, keptShare: +keptShare.toFixed(3), upscale: +Math.max(w / sw, h / sh).toFixed(2), sharpness, source: g.orientation || null, idx: -1, img: null };
   }
+  const photoBack = photo && ec ? studioBackdrop(w, h, { setting: shots[ec.idx]?.setting || 'room' }) : null;
+  const lookShots = { footage: [], flat: [] };
   const canvas = createCanvas(w, h), ctx = canvas.getContext('2d');
   const sigs = shots.map(() => ({ first: null, mid: null, last: null }));
   let k = 0, ci = 0;
@@ -233,9 +241,23 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
           const b = logoBox(format, w, h, t - span.from), r = Math.min(b.size / logo.width, b.size / logo.height);
           if (r > 0) ctx.drawImage(logo, b.cx - logo.width * r / 2, b.cy - logo.height * r / 2, logo.width * r, logo.height * r);
         }
-        const over = await loadImage(Buffer.from(overlaySvg(t - span.from, { format, caption: !sf && showing ? { words: cap.words, hot } : null, fadeIn: sf ? k > 0 : true })));
-        ctx.drawImage(over, 0, 0, w, h);
+        if (photo) {
+          // the photo look: a clean lower-third caption and the dip at the cut, nothing drawn
+          if (!sf && showing) drawPhotoCaption(ctx, cap.words, hot, { format, w, h });
+          const local0 = t - span.from; if ((sf ? k > 0 : true) && local0 < 0.12) { ctx.fillStyle = `rgba(0,0,0,${(1 - local0 / 0.12).toFixed(3)})`; ctx.fillRect(0, 0, w, h); }
+        } else {
+          const over = await loadImage(Buffer.from(overlaySvg(t - span.from, { format, caption: !sf && showing ? { words: cap.words, hot } : null, fadeIn: sf ? k > 0 : true })));
+          ctx.drawImage(over, 0, 0, w, h);
+        }
+        if (!lookShots.footage.includes(k + 1)) lookShots.footage.push(k + 1);
+      } else if (atEnd && photo) {
+        // the photo look's end card: the studio backdrop, then the logo, product and tagline in their boxes, the caption clean
+        ctx.drawImage(photoBack, 0, 0, w, h);
+        drawEndCard(ctx, ec.layout, ec.assets, t - span.from, { tagline: brand?.tagline || '', pump: sf ? sf.cardBeatAge(t) : null, style: 'photo' });
+        if (!sf && showing) drawPhotoCaption(ctx, cap.words, hot, { format, w, h });
+        const local0 = t - span.from; if (k > 0 && local0 < 0.12) { ctx.fillStyle = `rgba(0,0,0,${(1 - local0 / 0.12).toFixed(3)})`; ctx.fillRect(0, 0, w, h); }
       } else {
+        if (!atEnd && !lookShots.flat.includes(k + 1)) lookShots.flat.push(k + 1);
         const svg = sf
           ? shotSvg({ ...(atEnd ? ec.shot : shots[k]), label: '' }, t - span.from, { format, dur: span.to - span.from, caption: null, figures, morph: morphs[k], fadeIn: k > 0 })
           : shotSvg(atEnd ? ec.shot : shots[k], t - span.from, { format, dur: span.to - span.from, caption: showing ? { words: cap.words, hot } : null, figures, morph: morphs[k] });
@@ -280,6 +302,7 @@ export async function renderFlatFilm({ shots, lineWavs, format = '16:9', outPath
     endCard: ec ? { shot: ec.idx + 1, arrangement: ec.layout.arrangement, boxes: { logo: ec.layout.logo, product: ec.layout.product, tagline: ec.layout.tagline, caption: ec.layout.caption }, product: ec.assets.product?.method || null, droppedProps: ec.droppedProps, droppedCast: ec.droppedCast } : null,
     morphs: morphs.map((m, k) => (m ? { shot: k + 1, from: shots[k].morphFrom, to: shots[k].morphTo } : null)).filter(Boolean),
     ...(generated ? { generated: Object.entries(gen).map(([gk, g]) => ({ shot: Number(gk) + 1, span: { from: +tl.spans[gk].from.toFixed(3), to: +tl.spans[gk].to.toFixed(3) }, frames: g.frames.length, clipSeconds: +g.seconds.toFixed(3), keptShare: g.keptShare, upscale: g.upscale, sharpness: g.sharpness, clip: g.source, timing: tl.spans[gk].to - tl.spans[gk].from > g.seconds ? 'slowed to fill the shot' : 'real time' })) } : {}),
+    look: { name: photo ? 'photo' : 'flat', footageShots: lookShots.footage, flatShots: lookShots.flat },
     ...(sf ? { shortform: sf.report() } : {}) };
 }
 

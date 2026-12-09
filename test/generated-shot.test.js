@@ -10,9 +10,10 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
-import { keyNouns, relevanceReport, shotPrompt, chooseBeats, cardLease, prepareGeneratedShots, productStill, generatedCheck, orientationsFor, clipsByShape, genSizeFor, GEN_SIZE, GEN_SIZE_V, GEN_SIZE_HD, GEN_MAX_ALL } from '../server/media/generated-shot.js';
+import { keyNouns, relevanceReport, shotPrompt, promptNouns, chooseBeats, cardLease, prepareGeneratedShots, productStill, generatedCheck, orientationsFor, clipsByShape, genSizeFor, GEN_SIZE, GEN_SIZE_V, GEN_SIZE_HD, GEN_MAX_ALL } from '../server/media/generated-shot.js';
+import { lineNouns, promptRelevance, resolveLook } from '../server/media/photo-look.js';
 import { laplacianVariance } from '../server/media/sharpness.js';
-import { commercialScript, makeCommercial, SHAPES } from '../server/media/commercial.js';
+import { commercialScript, makeCommercial, SHAPES, lookCheck } from '../server/media/commercial.js';
 import { writeWav } from '../server/media/flat/audio.js';
 import { parseEbur128 } from '../server/media/loudness.js';
 import { speechLike } from './helpers/speech-like.js';
@@ -400,4 +401,156 @@ test('the request option: off unless asked, beats and waits bounded', async () =
   assert.equal(generatedShotOption(false), null);
   assert.deepEqual(generatedShotOption(true), {});
   assert.deepEqual(generatedShotOption({ beats: [2, 2, 0, 99, 'x', 3, 4, 5, 6], waitMs: 3_600_000, steps: 100, seed: 7 }), { beats: [2, 3, 4, 5], waitMs: 900_000, steps: 30, seed: 7, max: 4 });
+});
+
+// ── R9 (media audit 2026-12-08, Halo gap 1): one look per commercial — photo or flat, never mixed ──────────────────
+
+/** A fake Wan clip that STARTS on the start still it was sent (as Wan does) and moves: a small white square crosses the top-left corner. */
+const fromStartGenerator = (dir, calls = []) => async args => {
+  calls.push(args);
+  const still = join(dir, `start-${calls.length}.png`), file = join(dir, `fromstart-${calls.length}.mp4`); writeFileSync(still, args.startPng);
+  const r = spawnSync('ffmpeg', ['-v', 'error', '-y', '-loop', '1', '-framerate', '24', '-t', '5', '-i', still, '-f', 'lavfi', '-i', 'color=c=white:s=48x48:r=24:d=5',
+    '-filter_complex', `[0:v]scale=${args.width}:${args.height},setsar=1[b];[b][1:v]overlay=x='10+t*30':y=10,format=yuv420p[v]`, '-map', '[v]', '-c:v', 'libx264', '-crf', '12', '-pix_fmt', 'yuv420p', file], { windowsHide: true, encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(r.stderr);
+  return { file, seconds: 1, detail: { engine: 'fake-wan' }, worker: 'fake-home' };
+};
+const SIRENS = { title: 'Halo', shots: [
+  { say: 'Horns, drills and sirens never stop on your street.', where: 'city', show: [], who: [{ who: 'nilo', feel: 'tired' }] },
+  { say: 'Your train is packed and every call is shouting.', where: 'city', show: [], who: [{ who: 'nilo', feel: 'angry' }] },
+  { say: 'Halo headphones fold the noise away in one tap.', where: 'city', show: [], who: [{ who: 'nilo', feel: 'happy' }] },
+  { say: 'Thirty hours of quiet for every single trip you take.', where: 'field', show: [], who: [{ who: 'bru', feel: 'happy' }] },
+  { say: 'Halo. Hear what matters.', where: 'sunset', show: [], who: [{ who: 'nilo', feel: 'proud' }] },
+] };
+const frameAt = (file, at, w, h) => spawnSync('ffmpeg', ['-v', 'error', '-ss', String(at), '-i', file, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], { maxBuffer: 64 * 1024 * 1024 }).stdout;
+const saturation = (raw, w, h, { y0 = 0, y1 = 1 } = {}) => { let s = 0, n = 0; for (let y = Math.floor(h * y0); y < Math.floor(h * y1); y += 4) for (let x = 0; x < w; x += 4) { const i = (y * w + x) * 3, mx = Math.max(raw[i], raw[i + 1], raw[i + 2]), mn = Math.min(raw[i], raw[i + 1], raw[i + 2]); s += mx ? (mx - mn) / mx : 0; n++; } return s / n; };
+
+test('R9: the prompt is built from the line\'s nouns ("sirens" for the sirens line); a prompt without them fails the relevance check', () => {
+  assert.deepEqual(lineNouns('Horns, drills and sirens never stop.'), ['horns', 'drills', 'sirens']);
+  assert.deepEqual(lineNouns('Your commute is loud and the city never stops.'), ['commute', 'city']);
+  const shot = { say: 'Horns, drills and sirens never stop.', setting: 'city', props: [] };
+  for (const look of ['flat', 'photo']) {
+    const p = shotPrompt(shot, { brandName: 'Halo', productNoun: 'headphones', fromProduct: true, look });
+    for (const n of ['horns', 'drills', 'sirens']) assert.ok(p.nouns.includes(n), `${look}: ${n} in ${p.nouns}`);
+    const rel = promptRelevance(p.prompt, p.nouns, { line: shot.say });
+    assert.equal(rel.ok, true, `${look}: ${rel.misses}`);
+  }
+  assert.match(shotPrompt(shot, { look: 'photo' }).negative, /cartoon/);
+  // the R9 prompt ("It shows gear") is refused: the line quoted in "The moment:" does not count as asking for the thing
+  const r9 = 'Commercial product shot: the Halo headphones from the start frame stays in the centre. It shows gear. Setting: city. The moment: Horns, drills and sirens never stop. Slow push-in.';
+  const bad = promptRelevance(r9, promptNouns(shot.say, { brandName: 'Halo', productNoun: 'headphones' }), { line: shot.say });
+  assert.equal(bad.ok, false); assert.deepEqual(bad.misses.sort(), ['drills', 'horns', 'sirens']);
+  assert.equal(resolveLook('auto', { generatedShot: { beats: 'all' }, hasProduct: true }), 'photo');
+  assert.equal(resolveLook('auto', { generatedShot: { beats: [2] }, hasProduct: true }), 'flat');
+  assert.equal(resolveLook(undefined), 'flat');
+  assert.throws(() => resolveLook('anime'), /unknown look/);
+});
+
+test('R9: an off-topic prompt is rebuilt with the line\'s nouns once; one that still misses them never spends the card', { skip: !hasFfmpeg && 'no ffmpeg' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'genrel-'));
+  try {
+    const shots = commercialScript(SIRENS, { seconds: 15, brand: { name: 'Halo' }, briefText: 'Halo headphones' }).shots;
+    // a builder that says "gear" (the R9 prompt): rebuilt with "The shot must show: horns, drills, sirens", then generated
+    const lease = fakeLease(), calls = [];
+    const r = await prepareGeneratedShots({ shots, brand: { name: 'Halo' }, briefText: 'Halo headphones', opts: { beats: [1] }, shapes: ['16:9'], workDir: dir,
+      deps: { lease, generate: fakeGenerator(dir, calls), prompt: (s, k, built) => (built.forced ? built.prompt : 'Commercial product shot. It shows gear. The moment: ' + s.say) } });
+    assert.equal(calls.length, 1); assert.match(calls[0].prompt, /must show: horns, drills, sirens/);
+    assert.equal(r.report[0].relevance.ok, true); assert.equal(r.report[0].relevance.rebuilt, true);
+    // a builder that keeps dropping them: the beat falls back, the card is never asked for
+    const l2 = fakeLease(), c2 = [];
+    const r2 = await prepareGeneratedShots({ shots, brand: { name: 'Halo' }, opts: { beats: [1] }, shapes: ['16:9'], workDir: dir, deps: { lease: l2, generate: fakeGenerator(dir, c2), prompt: () => 'a nice product' } });
+    assert.equal(c2.length, 0); assert.equal(l2.log.length, 0);
+    assert.equal(r2.report[0].status, 'fallback'); assert.match(r2.report[0].why, /does not ask for the line's nouns \(horns, drills, sirens, street\)/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('R9 photo look: every shot is footage from the product photo on a studio backdrop, start-frame SSIM ≥ 0.6, no cartoon pixels over it, photo end card; media checks unchanged', { skip: !hasFfmpeg && 'no ffmpeg' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'genphoto-'));
+  try {
+    const product = productPng(dir), brand = { name: 'Halo', product, tagline: 'Hear what matters' };
+    const script = commercialScript(SIRENS, { seconds: 15, brand, briefText: 'Halo headphones' });
+    assert.equal(script.ok, true, script.reason);
+    const wavs = script.shots.map((s, i) => { const p = join(dir, `l${i}.wav`); writeFileSync(p, writeWav(speechLike(2.4 + 0.2 * i, { seed: i + 5 }))); return p; });
+    const lease = fakeLease(), calls = [];
+    const r = await makeCommercial({ title: 'Halo', shots: script.shots, lineWavs: wavs, seconds: 15, shapes: ['16:9'], outDir: join(dir, 'out'), base: 'spot', brand, cutSeconds: null, fps: 6, look: 'photo',
+      generatedShot: { briefText: 'Halo headphones', deps: { lease, generate: fromStartGenerator(dir, calls) } } });
+    assert.equal(r.ok, true, r.problems.join('; '));
+    assert.equal(r.look.name, 'photo');
+    const ends = script.shots.findIndex(s => s.endCard);
+    assert.equal(calls.length, script.shots.length - 1, 'every shot but the end card is generated');
+    // the prompts carry each line's nouns; the sirens shot asks for sirens
+    assert.ok(calls.some(c => /sirens/.test(c.prompt) && /drills/.test(c.prompt) && /horns/.test(c.prompt)), calls.map(c => c.prompt).join('\n'));
+    for (const c of calls) assert.match(c.prompt, /^Photoreal/);
+    // the start still: the product on a studio backdrop — grey, not the flat setting's saturated sky
+    for (const c of calls) {
+      const img = await loadImage(c.startPng), cv = createCanvas(img.width, img.height), g = cv.getContext('2d'); g.drawImage(img, 0, 0);
+      const d = g.getImageData(0, 0, img.width, img.height).data, rgb = Buffer.alloc(img.width * img.height * 3); for (let i = 0, j = 0; i < d.length; i += 4, j += 3) { rgb[j] = d[i]; rgb[j + 1] = d[i + 1]; rgb[j + 2] = d[i + 2]; }
+      assert.ok(saturation(rgb, img.width, img.height, { y0: 0, y1: 0.25 }) < 0.12, 'the backdrop is a neutral studio sweep');
+      const gb = await greenBox(c.startPng); assert.ok(gb.w > 100, 'the product picture is in the start frame');
+    }
+    for (const row of r.generated.shots) { assert.equal(row.status, 'generated'); assert.ok(row.startSsim >= 0.6, `start-frame SSIM ${row.startSsim}`); assert.equal(row.relevance.ok, true); }
+    const s = r.shapes['16:9'], one = s.checks.find(c => c.name === 'one look');
+    assert.equal(one.ok, true, one.detail); assert.match(one.detail, /^photo/);
+    for (const c of s.checks) assert.ok(c.ok || !c.hard, `${c.name}: ${c.detail}`);
+    const path = join(dir, 'out', s.file), p = probe(path); assert.ok(Math.abs(Number(p.format.duration) - 15) <= 0.05);
+    const m = ebur(path); assert.ok(Math.abs(m.integrated + 14) <= 1, `${m.integrated} LUFS`); assert.ok(m.truePeak <= -1, `TP ${m.truePeak}`);
+    // no cartoon pixels over the footage: mid-shot, everything above the caption band is the clip itself (the start
+    // still scaled to the frame, plus the clip's own moving square in the corner)
+    const [w, h] = [1920, 1080];
+    for (const gsh of s.generated) {
+      const at = (gsh.span.from + gsh.span.to) / 2, raw = frameAt(path, at, w, h);
+      const still = await loadImage(calls[gsh.shot - 1].startPng), cv = createCanvas(w, h), g = cv.getContext('2d'); g.drawImage(still, 0, 0, w, h);
+      const ref = g.getImageData(0, 0, w, h).data; let diff = 0, n = 0;
+      for (let y = Math.floor(h * 0.2); y < Math.floor(h * 0.8); y += 3) for (let x = 0; x < w; x += 3) { const i = (y * w + x) * 3, j = (y * w + x) * 4; diff += Math.abs(raw[i] - ref[j]) + Math.abs(raw[i + 1] - ref[j + 1]) + Math.abs(raw[i + 2] - ref[j + 2]); n += 3; }
+      assert.ok(diff / n < 6, `shot ${gsh.shot}: the frame is the footage, nothing drawn over it (mean diff ${(diff / n).toFixed(2)})`);
+    }
+    // the end card sits on the studio backdrop (neutral), not a flat scene
+    const ec = s.endCard; assert.equal(ec.ok, true, ec.problems.join('; '));
+    const endAt = 14.6, er = frameAt(path, endAt, w, h);
+    assert.ok(saturation(er, w, h, { y0: 0, y1: 0.12 }) < 0.12, 'the end card background is the neutral studio backdrop');
+    assert.equal(ends, script.shots.length - 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('R9 photo look: a clip whose first frame does not match the start still is generated once more, then the photo still stands in — never a flat shot', { skip: !hasFfmpeg && 'no ffmpeg' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'genphoto2-'));
+  try {
+    const product = productPng(dir), brand = { name: 'Halo', product };
+    const shots = commercialScript(SIRENS, { seconds: 15, brand, briefText: 'Halo headphones' }).shots;
+    const lease = fakeLease(), calls = [];
+    // the red/blue clip never starts on the still
+    const g = await prepareGeneratedShots({ shots, brand, briefText: 'Halo headphones', opts: { look: 'photo' }, shapes: ['16:9'], workDir: dir, deps: { lease, generate: fakeGenerator(dir, calls) } });
+    assert.equal(g.look, 'photo');
+    assert.equal(calls.length, 2 * g.report.length, 'each beat generated twice (the second after a failed SSIM)'); assert.equal(g.report.length, shots.filter(s => !s.endCard).length, 'every beat but the end card');
+    for (const row of g.report) {
+      assert.equal(row.status, 'still'); assert.match(row.why, /SSIM/);
+      const v = row.variants.landscape; assert.ok(v.firstTry.ssim < 0.6, JSON.stringify(v)); assert.equal(v.regenerated, true);
+    }
+    assert.deepEqual(lease.log.filter(l => l[0] === 'acquire').length, lease.log.filter(l => l[0] === 'release').length, 'every lease given back');
+    for (const c of Object.values(g.clips)) { assert.match(c.file, /-still\.mp4$/); assert.equal(c.still, true); }
+    // a card-job budget stops regeneration
+    const c3 = [];
+    const b = await prepareGeneratedShots({ shots, brand, opts: { look: 'photo', maxJobs: 1 }, shapes: ['16:9'], workDir: dir, deps: { lease: fakeLease(), generate: fakeGenerator(dir, c3) } });
+    assert.equal(c3.length, 1); assert.ok(b.report.some(r => /budget/.test(r.variants.landscape.why || '')));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('R9 flat look: a generated clip is stylised to the drawn world (few colour levels, outlines) or not used; the "one look" check says so', { skip: !hasFfmpeg && 'no ffmpeg' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'genflat-'));
+  try {
+    const shots = commercialScript(BRIEF, { seconds: 15, brand: { name: 'Halo' }, briefText: 'Halo headphones' }).shots;
+    // a smooth photographic-like clip (colour gradients) — thousands of colours before the pass
+    const smooth = async args => { const file = join(dir, 'smooth.mp4'); const q = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `gradients=s=${args.width}x${args.height}:r=24:d=5:speed=0.02:seed=3`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file], { windowsHide: true, encoding: 'utf8' }); if (q.status !== 0) throw new Error(q.stderr); return { file, seconds: 1, detail: {} }; };
+    const g = await prepareGeneratedShots({ shots, brand: { name: 'Halo' }, briefText: 'Halo headphones', opts: { beats: [2] }, shapes: ['16:9'], workDir: dir, deps: { lease: fakeLease(), generate: smooth } });
+    assert.equal(g.look, 'flat');
+    const c = g.clips[1]; assert.match(c.file, /-flat\.mp4$/); assert.ok(c.stylized?.levels === 5, JSON.stringify(c.stylized));
+    assert.ok(g.report[0].variants.landscape.stylized);
+    // colour levels: the stylised frame's pixels sit near the 5 levels per channel; the raw test pattern's do not
+    const near = file => { const raw = spawnSync('ffmpeg', ['-v', 'error', '-ss', '2', '-i', file, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], { maxBuffer: 64 * 1024 * 1024 }).stdout;
+      let k = 0, n = 0; for (let i = 0; i < raw.length; i += 3 * 7) { n++; if ([0, 1, 2].every(o => { const v = raw[i + o]; return Math.min(...[0, 63.75, 127.5, 191.25, 255].map(L => Math.abs(v - L))) <= 14; })) k++; } return k / n; };
+    const before = near(c.stylized.source), after = near(c.file);
+    assert.ok(after > 0.6 && after > before + 0.2, `posterised: ${after.toFixed(2)} of pixels on the levels (raw ${before.toFixed(2)})`);
+    assert.equal(lookCheck({ name: 'flat', footageShots: [2] }, g).ok, true);
+    assert.equal(lookCheck({ name: 'flat', footageShots: [2] }, { variants: { 1: { landscape: { file: 'x.mp4' } } } }).ok, false, 'an unstylised clip in a flat film fails');
+    assert.equal(lookCheck({ name: 'photo', footageShots: [1], flatShots: [2] }).ok, false, 'a flat shot in a photo film fails');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
