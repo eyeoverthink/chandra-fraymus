@@ -75,7 +75,9 @@ export function reviewModel(pkg, id = null) {
   // stems (vocals, drums, bass, other, then the instrumental) in a group of their own, each downloadable
   const stems = files.filter(f => !used.has(f.name) && f.stem);
   const stemsInfo = stemsOf(pkg?.stems, stems);
-  if (stems.length) { groups.push({ key: 'stems', label: 'Stems (Demucs: vocals, drums, bass, other; the instrumental)', stems: true, stemsInfo, files: stems }); stems.forEach(f => used.add(f.name)); }
+  // R9 (Vanta gap 2): four stems, or six with htdemucs_6s (guitar and piano) — the label names the ones delivered
+  const parts = stems.map(f => f.stem).filter(n => n && n !== 'instrumental');
+  if (stems.length) { groups.push({ key: 'stems', label: `Stems (Demucs${stemsInfo?.model ? ` ${stemsInfo.model}` : ''}: ${parts.length ? parts.join(', ') : 'vocals, drums, bass, other'}${stems.some(f => f.stem === 'instrumental') ? '; the instrumental' : ''})`, stems: true, count: parts.length, stemsInfo, files: stems }); stems.forEach(f => used.add(f.name)); }
   const audio = files.filter(f => !used.has(f.name) && f.player === 'audio');
   if (audio.length) { groups.push({ key: 'audio', label: 'Sound', files: audio }); audio.forEach(f => used.add(f.name)); }
   const captionFiles = files.filter(f => f.kind === 'captions');
@@ -107,15 +109,18 @@ export function reviewModel(pkg, id = null) {
  * (the raw residual, gated at −30 dB), and whether 'other' is the labelled fallback (mix − vocals − drums − bass).
  * null without stems. Pure.
  */
+const NUMBER_WORD = { 4: 'four', 5: 'five', 6: 'six' };
 export function stemsOf(s, files = []) {
   const sep = s?.separation;
   if (!sep && !files.length) return null;
   const raw = Number.isFinite(sep?.rawResidualDb) ? sep.rawResidualDb : null, gate = Number.isFinite(sep?.rawLimitDb) ? sep.rawLimitDb : -30;
   const rawOk = raw === null ? null : sep.rawOk ?? raw <= gate;
   const fallback = files.some(f => f.role && /FALLBACK/i.test(f.role)) || rawOk === false;
+  const fromFiles = files.map(f => f.stem).filter(n => n && n !== 'instrumental');
+  const names = Array.isArray(sep?.stems) && sep.stems.length ? sep.stems : fromFiles.length ? fromFiles : ['vocals', 'drums', 'bass', 'other'];
   return { model: sep?.model || null, shifts: sep?.shifts ?? null, raw: raw === null ? null : `${num(raw)} dB`, gate: `${num(gate, 0)} dB`, rawOk, fallback,
     text: raw === null ? 'The separation\'s own residual was not recorded for these stems.'
-      : `Demucs${sep.model ? ` ${sep.model}` : ''}'s own four stems sum back to the master with ${num(raw)} dB of residual (gate ${num(gate, 0)} dB): ${rawOk ? 'passed — the stems are as Demucs made them.' : "missed — the 'other' stem is the fallback mix − vocals − drums − bass, so it also carries what the separation missed."}` };
+      : `Demucs${sep.model ? ` ${sep.model}` : ''}'s own ${NUMBER_WORD[names.length] || names.length} stems sum back to the master with ${num(raw)} dB of residual (gate ${num(gate, 0)} dB): ${rawOk ? 'passed — the stems are as Demucs made them.' : `missed — the 'other' stem is the fallback mix − ${names.filter(n => n !== 'other').join(' − ')}, so it also carries what the separation missed.`}`, stems: names };
 }
 
 /**

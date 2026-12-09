@@ -4,10 +4,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, rmSync, readFileSync } from 'node:fs';
+import { mkdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_DIR, REAL_DATA_DIR } from '../server/config.js';
-import { renderLyricVideo, lineTimings, buildAss, lyricSections, assText, SIZES, heardWords, syncCheck, sameWord, lineMatch } from '../server/media/lyric-video.js';
+import { renderLyricVideo, lineTimings, buildAss, lyricSections, assText, SIZES, heardWords, syncCheck, sameWord, lineMatch, enforceMinWords, MIN_WORD_SECONDS, DISPLAY_LEAD, vocalActivity, vocalSync, VOCAL_SYNC_MIN } from '../server/media/lyric-video.js';
+import { phrasesOf, vocalWordTimes, whisperConfig } from '../server/media/word-times.js';
+import { writeWav } from '../server/media/flat/audio.js';
+import { createCanvas } from '@napi-rs/canvas';
 import { betterToolFor, createFromRequest, getCreation } from '../server/media/make.js';
 import { MUSIC_DIR } from '../server/media/music.js';
 import { VIDEO_DIR } from '../server/media/video-engine.js';
@@ -166,4 +169,91 @@ test('Make: "a lyric video" with a finished song is made (both sizes on the shel
   assert.equal(j.style, 'lyric video');
   for (const name of Object.values(j.output.files)) assert.ok(existsSync(join(VIDEO_DIR, name)), name);
   assert.ok(Math.abs(j.output.seconds - 6) < 0.1);
+});
+
+// ── R9 (media audit 2026-12-08, Vanta gap 3): word minimum, the sweep starts on the word, cover-art background, an
+// independent sync proof from the vocal stem, word times from Whisper on the stem ────────────────────────────────
+
+test('R9: every karaoke word is lit ≥ 0.12 s (a missed word flashed for 10 ms); the line keeps its start and end; the sweep waits for the first word', () => {
+  const words = [{ word: 'Wrote', at: 10, until: 10.4 }, { word: 'your', at: 10.4, until: 10.41 }, { word: 'name', at: 10.41, until: 10.42 }, { word: 'in', at: 10.42, until: 10.9 }, { word: 'pencil', at: 10.9, until: 11.6 }];
+  const m = enforceMinWords(words, { at: 10, until: 11.6 });
+  for (const w of m.words) assert.ok(w.until - w.at >= MIN_WORD_SECONDS - 1e-9, `${w.word}: ${(w.until - w.at).toFixed(3)} s`);
+  assert.equal(m.words[0].at, 10); assert.ok(Math.abs(m.until - 11.6) < 1e-9, 'the line ends where it did');
+  for (let i = 1; i < m.words.length; i++) assert.ok(m.words[i].at >= m.words[i - 1].at);
+  // a line too short for its words at the minimum is lengthened
+  const tight = enforceMinWords([{ word: 'a', at: 0, until: 0.01 }, { word: 'b', at: 0.01, until: 0.02 }], { at: 0, until: 0.05 });
+  assert.ok(tight.until >= 0.24 - 1e-9);
+  // in the ASS: no \kf under 12 cs, and a \k of DISPLAY_LEAD before the first word (the line shows early, the sweep does not)
+  const timed = lineTimings('[Verse]\nWrote your name in pencil', { start: 0, end: 20, segments: [{ start: 10, end: 11.6, text: 'Wrote your name in pencil', words: words.map(w => ({ word: w.word, start: w.at, end: w.until })) }] });
+  const ass = buildAss(timed, SIZES['16:9']), ev = ass.split('\n').find(l => l.includes(',Lyric,'));
+  const ks = [...ev.matchAll(/\\kf(\d+)/g)].map(x => Number(x[1]));
+  assert.equal(ks.length, 5); assert.ok(Math.min(...ks) >= 12, `kf ${ks}`);
+  assert.match(ev, new RegExp(`\\{\\\\k${Math.round(DISPLAY_LEAD * 100)}\\}\\{\\\\kf`));
+});
+
+/** A sung-like vocal stem: a voiced tone during each [start, end] (short gaps between words), silence elsewhere. */
+function vocalStem(spans, seconds, rate = 16000) {
+  const x = new Float32Array(Math.round(seconds * rate));
+  for (const [a, z] of spans) for (let i = Math.round(a * rate); i < Math.min(x.length, Math.round(z * rate)); i++) { const t = i / rate; x[i] = 0.3 * Math.sin(2 * Math.PI * 220 * t) * (0.6 + 0.4 * Math.sin(2 * Math.PI * 3 * t)); }
+  return x;
+}
+const R9S = [{ start: 3, end: 7, text: 'Two wheels and the open road' }, { start: 7.5, end: 11, text: 'The wind is all I know' }, { start: 13, end: 16, text: 'Ride on, ride on' }, { start: 16.5, end: 20, text: 'All the way home' }];
+const R9_LYRICS = '[Verse]\nTwo wheels and the open road\nThe wind is all I know\n[Chorus]\nRide on, ride on\nAll the way home';
+
+test('R9: vocalSync — vocal-stem energy against caption times, no transcript: in time passes, 2 s late or spread evenly fails', () => {
+  const rate = 16000, act = vocalActivity(vocalStem(R9S.map(s => [s.start, s.end]), 24, rate), rate);
+  const inTime = vocalSync(lineTimings(R9_LYRICS, { start: 0, end: 24, segments: R9S }).lines, act);
+  assert.equal(inTime.ok, true, inTime.detail); assert.ok(inTime.score >= VOCAL_SYNC_MIN);
+  assert.ok(Math.abs(inTime.onsets.medianLagS) <= 0.15, `median lag ${inTime.onsets.medianLagS}`);
+  const late = vocalSync(lineTimings(R9_LYRICS, { start: 0, end: 24, segments: R9S.map(s => ({ ...s, start: s.start + 2, end: s.end + 2 })) }).lines, act);
+  assert.equal(late.ok, false, late.detail);
+  const even = vocalSync(lineTimings(R9_LYRICS, { start: 0, end: 24 }).lines, act);
+  assert.equal(even.ok, false, even.detail);
+  assert.equal(vocalSync([], { active: new Uint8Array(100), hop: 0.05 }).score, null, 'a silent stem proves nothing');
+});
+
+test('R9: word times from Whisper on the vocal stem become phrases with words (heardWords reads them); a missing stem or Python says why', async () => {
+  const words = [{ word: ' Two', start: 3, end: 3.4 }, { word: 'wheels', start: 3.4, end: 3.9 }, { word: '♪', start: 4, end: 4.1 }, { word: 'and', start: 4.1, end: 4.3 }, { word: 'Ride', start: 13, end: 13.5 }, { word: 'on', start: 13.5, end: 13.9 }];
+  const ph = phrasesOf(words);
+  assert.equal(ph.length, 2); assert.equal(ph[0].text, 'Two wheels and'); assert.equal(ph[1].start, 13);
+  const hw = heardWords(ph); assert.equal(hw.length, 5); assert.ok(hw.every(h => h.timed === 'word'));
+  const dir = scratch('words'); const f = join(dir, 'v.wav'); writeFileSync(f, 'x');
+  try {
+    const ok = await vocalWordTimes(f, { run: async () => words });
+    assert.equal(ok.ok, true); assert.equal(ok.words, 5); assert.equal(ok.heardOn, 'vocal stem');
+    assert.match((await vocalWordTimes(join(dir, 'missing.wav'))).reason, /not on disk/);
+    assert.match((await vocalWordTimes(f, { cfg: { ...whisperConfig({}), python: join(dir, 'no-python.exe') } })).reason, /no Python/);
+    assert.match((await vocalWordTimes(f, { run: async () => [] })).reason, /no words/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('R9: the lyric video is drawn over the cover art (blurred, drifting, the sharp cover above the lyrics) and proved against the vocal stem', { skip: !hasFfmpeg && 'no ffmpeg' }, async () => {
+  const dir = scratch('cover');
+  try {
+    const rate = 16000, voc = vocalStem(R9S.map(s => [s.start, s.end]), 24, rate), vf = join(dir, 'vocals.wav');
+    writeFileSync(vf, writeWav(voc, rate));
+    const song = join(dir, 'song.wav');
+    const r = spawnSync('ffmpeg', ['-y', '-v', 'error', '-i', vf, '-f', 'lavfi', '-i', 'sine=f=110:r=16000:d=24', '-filter_complex', '[0:a][1:a]amix=inputs=2,aformat=channel_layouts=stereo[a]', '-map', '[a]', song], { windowsHide: true });
+    assert.equal(r.status, 0, String(r.stderr));
+    // a two-colour cover: teal left, orange right
+    const cv = createCanvas(600, 600), g = cv.getContext('2d'); g.fillStyle = '#10a090'; g.fillRect(0, 0, 300, 600); g.fillStyle = '#f08020'; g.fillRect(300, 0, 300, 600);
+    const cover = join(dir, 'cover.png'); writeFileSync(cover, cv.toBuffer('image/png'));
+    const v = await renderLyricVideo({ audio: song, lyrics: R9_LYRICS, outDir: dir, base: 'tw', seconds: 3, title: 'Two Wheels', segments: R9S, cover, vocals: vf, sizes: ['16:9', '9:16'] });
+    assert.equal(v.vocalSync.ok, true, v.vocalSync.detail); assert.equal(v.ok, true);
+    assert.ok(v.minWordSeconds >= MIN_WORD_SECONDS - 1e-9, `min word ${v.minWordSeconds}`);
+    for (const [key, S] of Object.entries(SIZES)) {
+      const f = v.files[key]; assert.match(f.background.cover, /release cover art/);
+      const raw = spawnSync('ffmpeg', ['-v', 'error', '-ss', '1.5', '-i', join(dir, f.file), '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], { maxBuffer: 64 * 1024 * 1024 }).stdout;
+      const px = (x, y) => { const i = (Math.round(y) * S.w + Math.round(x)) * 3; return [raw[i], raw[i + 1], raw[i + 2]]; };
+      const b = f.background.coverBox, L = px(b.x + b.side * 0.25, b.y + b.side / 2), R = px(b.x + b.side * 0.75, b.y + b.side / 2);
+      assert.ok(L[1] > 120 && L[0] < 60, `${key}: the sharp cover's teal half (${L})`); assert.ok(R[0] > 180 && R[2] < 80, `${key}: its orange half (${R})`);
+      // the background is the blurred cover (darkened): teal-ish at the far left, orange-ish at the far right, not a gradient preset
+      const FL = px(8, S.h * 0.08), FR = px(S.w - 8, S.h * 0.08);
+      assert.ok(FL[1] > FL[0] && FR[0] > FR[2], `${key}: the cover, blurred, behind (${FL} / ${FR})`);
+    }
+    // the background drifts: two frames differ even where no lyric is shown
+    const frame = t => spawnSync('ffmpeg', ['-v', 'error', '-ss', String(t), '-i', join(dir, v.files['16:9'].file), '-frames:v', '1', '-vf', 'crop=1920:200:0:0,scale=96:10', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'], { windowsHide: true }).stdout;
+    const a = frame(0.2), c = frame(2.8); let d = 0; for (let i = 0; i < a.length; i++) d += Math.abs(a[i] - c[i]);
+    assert.ok(d / a.length > 0.3, `the background moves (${(d / a.length).toFixed(2)})`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

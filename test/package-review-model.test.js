@@ -95,3 +95,17 @@ test('review model (R6): a release\'s stems get their own group with download li
   assert.equal(g.files[0].peakOk, true); assert.equal(g.files[3].peakOk, false, 'a stem over 0 dBTP is flagged'); assert.equal(g.files[3].ok, false);
   assert.deepEqual(m.summary.offTarget, ['two-wheels-stem-other.wav']); assert.equal(m.summary.measured, 1); assert.equal(m.summary.stems, 5);
 });
+
+test('review model (R9): six stems (htdemucs_6s — guitar and piano) in the stems group, named in its label; the fallback text names every subtracted stem', () => {
+  const names = ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other'];
+  const stem = n => ({ name: `ps-stem-${n}.wav`, kind: 'audio', role: n === 'other' ? 'stem: other (FALLBACK: mix − vocals − drums − bass − guitar − piano; 32-bit float WAV)' : `stem: ${n} (32-bit float WAV)`, stem: n, seconds: 144.5, measured: { integrated: -20, truePeak: -3 } });
+  const rel = { kind: 'release', title: 'Paper Satellites', job: 'make-rel00006', ok: true, problems: [], notes: [], files: [...names.map(stem), { name: 'ps-instrumental.wav', kind: 'audio', role: 'instrumental (all but the vocals, 32-bit float WAV)', stem: 'instrumental', seconds: 144.5, measured: { integrated: -15, truePeak: -2 } }],
+    stems: { separation: { model: 'htdemucs_6s', stems: names, shifts: 2, rawResidualDb: -22.6, rawLimitDb: -30, rawOk: false } }, captionsPreview: {}, approval: null };
+  const m = reviewModel(rel), g = m.groups.find(x => x.key === 'stems');
+  assert.deepEqual(g.files.map(f => f.stem), [...names, 'instrumental']);
+  assert.equal(g.count, 6);
+  assert.match(g.label, /htdemucs_6s: vocals, drums, bass, guitar, piano, other; the instrumental/);
+  assert.match(m.stems.text, /own six stems sum back to the master with [−-]22\.6 dB/);
+  assert.match(m.stems.text, /fallback mix − vocals − drums − bass − guitar − piano/);
+  assert.equal(m.stems.fallback, true); assert.equal(m.summary.stems, 7);
+});
