@@ -290,3 +290,16 @@ test('a described backpack missing from a full-body back or side view is refused
   assert.ok(!judgeView(r('front'), HIKER).problems.some(p => /backpack/.test(p)), 'straps may hide it from the front');
   assert.ok(!judgeView(r('back'), HIKER, { role: 'head' }).problems.some(p => /backpack/.test(p)), 'out of frame at head framing');
 });
+
+test('a character front prompt leads with presentation, age, outfit and hair (later 77-token chunks weigh less)', async () => {
+  const { frontPrompt } = await import('../server/media/looks/turnaround.js');
+  const c = { kind: 'character', name: 'Ines Halden', description: 'Ines Halden: Woman, aged 38; Tall and narrow; Pale skin; Long face, grey-blue eyes that rest on one point, straight brows, thin mouth that rarely hurries; hair Ash-blonde, chin-length; wearing Charcoal wool overshirt over a cream knit, slim black trousers',
+    answers: { presentation: 'Woman', age: '38', outfit: 'Charcoal wool overshirt over a cream knit, slim black trousers', hair: 'Ash-blonde, chin-length', build: 'Tall and narrow' } };
+  const p = frontPrompt(c).prompt;
+  const words = p.split(/\s+/);
+  const at = words.findIndex(w => /charcoal/i.test(w));
+  assert.ok(at > 0 && at < 20, `outfit within the first 20 words (at ${at}): ${p.slice(0, 160)}`);
+  assert.match(p, /^full-body studio photograph of one person: woman, aged 38; wearing Charcoal wool overshirt/);
+  const product = frontPrompt({ kind: 'product', description: 'a red kettle', answers: { what: 'kettle' } }).prompt;
+  assert.match(product, /^full-body studio photograph of the a red kettle/);
+});
