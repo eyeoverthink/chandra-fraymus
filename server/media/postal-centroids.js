@@ -176,6 +176,31 @@ const KR = `01:37.655,127.050;02:37.590,127.040;03:37.590,126.950;04:37.550,126.
 40:36.41,128.16;41:35.88,128.61;42:35.84,128.59;43:35.77,128.46;44:35.54,129.32;45:35.56,129.12;46:35.23,129.01;47:35.18,129.07;48:35.15,129.11;49:35.10,128.99;
 50:35.30,128.90;51:35.23,128.68;52:35.18,128.11;53:34.88,128.62;54:35.82,127.11;55:35.42,127.00;56:35.43,126.70;57:34.95,127.49;58:34.81,126.39;59:34.76,127.66;
 60:34.61,127.28;61:35.16,126.88;62:35.13,126.88;63:33.49,126.53`;
+// ── round 9 (2026-12-08): Singapore and Switzerland ──────────────────────────────────────────────────────────────────
+// The R9 audit found distance sort off (warned) for a Singapore family-clinic group and a Swiss physiotherapy group.
+// Same kind of hand-written table and disclaimer as above (HAND-BUILT APPROXIMATIONS: the public coordinates of each
+// area's main district or town, rounded to 0.01°, compiled by hand 2026-12-08; no dataset copied; not re-checked
+// against an official source, so read them as "which part of the country", not as addresses):
+//   SG: the 6-digit postal code by its first two digits (the postal sector), placed at the centre of the postal
+//       district the sector belongs to (sectors 01–06 Raffles Place / Marina, 52 Tampines, 72–73 Woodlands …).
+//   CH: the 4-digit PLZ by its first two digits (the Leitzone / area: 10 Lausanne, 12 Genève, 30 Bern, 40 Basel,
+//       69 Lugano, 80 Zürich …), at that area's main town.
+// Two clinics in one prefix tie; the finder then lists them by name (the one with exactly the visitor's code first)
+// and says so. Upgrade path: SingPost / OneMap postal-sector centroids, Swiss Post PLZ directory with coordinates
+// (swisstopo "Amtliches Ortschaftenverzeichnis", free reuse) in the same format.
+const SG = `01-06:1.284,103.851;07-08:1.276,103.846;09-10:1.270,103.820;11-13:1.295,103.770;14-16:1.289,103.806;17:1.293,103.852;18-19:1.301,103.860;
+20-21:1.307,103.852;22-23:1.304,103.832;24-27:1.318,103.803;28-30:1.329,103.838;31-33:1.332,103.855;34-37:1.334,103.878;38-41:1.318,103.893;
+42-45:1.306,103.905;46-48:1.324,103.930;49-50:1.364,103.980;51-52:1.353,103.945;53-55:1.372,103.893;56-57:1.360,103.845;58-59:1.340,103.776;
+60-64:1.340,103.707;65-68:1.377,103.762;69-71:1.417,103.718;72-73:1.436,103.786;75-76:1.429,103.835;77-78:1.397,103.818;79-80:1.399,103.870;81:1.364,103.980;82:1.400,103.905`;
+const CH = `10:46.52,6.63;11:46.51,6.50;12:46.20,6.15;13:46.70,6.50;14:46.78,6.64;15:46.75,6.90;16:46.62,7.06;17:46.80,7.15;18:46.46,6.85;19:46.23,7.36;
+20:46.99,6.93;21:46.92,6.70;22:46.99,6.93;23:47.10,6.83;24:47.06,6.75;25:47.14,7.25;26:47.16,7.00;27:47.28,7.20;28:47.36,7.34;29:47.42,7.08;
+30:46.95,7.45;31:46.93,7.50;32:47.07,7.31;33:47.06,7.62;34:47.00,7.70;35:46.90,7.60;36:46.76,7.63;37:46.65,7.65;38:46.69,7.86;39:46.32,7.99;
+40:47.56,7.59;41:47.50,7.65;42:47.42,7.50;43:47.55,7.85;44:47.48,7.73;45:47.21,7.54;46:47.35,7.90;47:47.31,7.69;48:47.29,7.95;49:47.21,7.79;
+50:47.39,8.04;51:47.42,8.15;52:47.48,8.21;53:47.58,8.29;54:47.47,8.31;55:47.39,8.18;56:47.35,8.28;57:47.26,8.18;
+60:47.05,8.31;61:47.06,8.07;62:47.17,8.11;63:47.17,8.52;64:47.02,8.65;65:46.19,9.02;66:46.17,8.80;67:46.36,8.97;68:45.87,8.98;69:46.00,8.95;
+70:46.85,9.53;71:46.77,9.20;72:46.97,9.56;73:47.00,9.50;74:46.70,9.44;75:46.50,9.84;76:46.33,9.65;77:46.32,10.06;
+80:47.37,8.54;81:47.45,8.55;82:47.70,8.63;83:47.45,8.70;84:47.50,8.72;85:47.56,8.90;86:47.35,8.72;87:47.22,8.82;88:47.23,8.67;89:47.40,8.40;
+90:47.42,9.37;91:47.39,9.28;92:47.41,9.25;93:47.48,9.49;94:47.45,9.55;95:47.46,9.05;96:47.30,9.09;97:47.25,9.30`;
 // keys are the area or outward code itself (letters and digits), not a numeric range
 const parseKeys = s => Object.fromEntries(s.split(';').map(x => x.trim()).filter(Boolean).map(e => { const [k, ll] = e.split(':'); return [k, ll.split(',').map(Number)]; }));
 
@@ -187,6 +212,9 @@ export const NATIONAL_POSTAL = {
   GB: { label: 'United Kingdom: postcode areas, Manchester by district (approximate)', unit: 'km', pattern: '^[A-Z]{1,2}\\d[A-Z\\d]?(\\d[A-Z]{2})?$', prefixes: parseKeys(GB), alpha: true },
   BR: { label: 'Brazil: CEP sub-regions by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}(-?\\d{3})?$', prefixes: parseKeys(BR) },
   KR: { label: 'South Korea: postal zones by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parseKeys(KR) },
+  // round 9: hand-built approximations (see the SG / CH note above)
+  SG: { label: 'Singapore: postal sectors by first two digits, at their district centre (hand-built approximation)', unit: 'km', pattern: '^\\d{6}$', prefixes: parsePrefixes(SG) },
+  CH: { label: 'Switzerland: PLZ areas by first two digits, at their main town (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', prefixes: parsePrefixes(CH) },
 };
 /** A postcode's point in a national table: its longest known prefix, or null (also null when the code is not that country's format). */
 export function nationalLookup(country, code) {

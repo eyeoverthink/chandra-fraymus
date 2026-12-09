@@ -28,11 +28,25 @@ import { briefParts, isBigCity, scoreSettings, SETTING_LABELS, topLabel } from '
 // eurocity: a street of stone townhouses with mansard roofs, iron balconies and a café awning), "safari", "mara",
 // "serengeti", "ryokan", "onsen" win over the generic "lodge", and every property is drawn from its own country and
 // city (propertySetting): a property whose place the art does not know gets the neutral texture, never the group's.
-const SETTINGS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'city', 'desert', 'forest', 'texture', 'urban-clinic', 'suburban-clinic', 'restaurant', 'studio', 'shop'];
+const SETTINGS = ['alpine', 'coastal', 'shore', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'city', 'desert', 'forest', 'texture', 'urban-clinic', 'suburban-clinic', 'restaurant', 'studio', 'shop'];
 export const ART_SETTINGS = SETTINGS;
 export const SEASONS = ['winter', 'spring', 'summer', 'autumn'];
 /** The outdoor settings (a landscape that can be drawn as a hero, an exterior or the view from a window). */
-export const OUTDOOR_SETTINGS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'city', 'desert', 'forest', 'texture'];
+export const OUTDOOR_SETTINGS = ['alpine', 'coastal', 'shore', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'city', 'desert', 'forest', 'texture'];
+
+// Round 9 (2026-12-08): the R9 audit found a terracotta villa with cypresses drawn for a geothermal hotel in Iceland and
+// for villas among Bali's rice terraces, and a palm-and-minaret medina for an eco-lodge below Toubkal. Two scenes were
+// added (tropical: jungle hills, rice terraces in South-East Asia or a palm beach elsewhere, a thatched villa; volcanic:
+// a black lava field, a steaming cone, a milky-blue geothermal pool, a turf-roofed hotel and, often, the aurora), and
+// the Mediterranean props are vetoed by country: a coast outside the Mediterranean world is drawn as 'shore' (a timber
+// beach house, dune grass and pines; no cypress, no terracotta roof). The country is the brief's (or the property's).
+export const MEDITERRANEAN = new Set(['ES', 'FR', 'IT', 'GR', 'HR', 'ME', 'AL', 'SI', 'BA', 'MT', 'CY', 'TR', 'MC', 'PT', 'LB', 'IL', 'SM', 'VA', 'AD']);
+/** The scene actually drawn for a setting in a country: a non-Mediterranean coast is a 'shore'. */
+export function artSettingFor(setting, country) {
+  const cc = String(country || '').toUpperCase().trim();
+  return setting === 'coastal' && cc && !MEDITERRANEAN.has(cc) ? 'shore' : setting;
+}
+const SE_ASIA = new Set(['ID', 'TH', 'MY', 'PH', 'VN', 'LK', 'KH', 'LA', 'MM', 'NP', 'CN', 'BD', 'IN']);
 
 // Round 8 (2026-12-08): the scene is chosen by scoring every setting against all of the brief's evidence
 // (server/media/site-classify.js: subject words, whole place names whose country agrees, a weak country prior, and the
@@ -41,7 +55,7 @@ export const OUTDOOR_SETTINGS = ['alpine', 'coastal', 'aegean', 'medina', 'canal
 // waterfall, a timber hotel on a ledge) and gulf (glass towers and a sail tower behind a beach resort, a dhow, palms).
 export { COUNTRY_SETTING, REGION_SETTING, countrySetting, BIG_CITIES } from './site-classify.js';
 const SEASON_WORDS = { winter: /\b(ski\w*|snow\w*|winter|hiver|invierno|inverno|christmas|no[eë]l)\b/i, autumn: /\b(autumn|fall foliage|automne|oto[ñn]o|harvest)\b/i, spring: /\b(spring|printemps|primavera|blossom\w*|cherry)\b/i, summer: /\b(summer|[ée]t[ée]|verano|estate)\b/i };
-const LANDSCAPE = new Set(['alpine', 'coastal', 'aegean', 'medina', 'canal', 'desert', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'forest', 'city']);
+const LANDSCAPE = new Set(['alpine', 'coastal', 'aegean', 'medina', 'canal', 'desert', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'forest', 'city']);
 
 /**
  * One property's own setting (round 7): its city, name and text, then its country/region. A property that names a
@@ -194,11 +208,11 @@ function chalet(r, x, y, s, snow, accent) {
 function villa(r, x, y, s, accent) {
   const wall = pick(r, ['#efe2c9', '#f2d6b3', '#e9c9a0', '#f5ede0']), roof = pick(r, ['#b5603a', '#a34f30', '#c27347']);
   const bw = s * (1.3 + r() * 0.5), bh = s * (0.5 + r() * 0.25);
-  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/><path d="M${f(x - bw / 2 - s * 0.06)} ${f(y - bh)} L${f(x - bw * 0.3)} ${f(y - bh - s * 0.16)} L${f(x + bw * 0.3)} ${f(y - bh - s * 0.16)} L${f(x + bw / 2 + s * 0.06)} ${f(y - bh)} Z" fill="${roof}"/>`;
+  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/><path d="M${f(x - bw / 2 - s * 0.06)} ${f(y - bh)} L${f(x - bw * 0.3)} ${f(y - bh - s * 0.16)} L${f(x + bw * 0.3)} ${f(y - bh - s * 0.16)} L${f(x + bw / 2 + s * 0.06)} ${f(y - bh)} Z" fill="${roof}" class="terracotta"/>`;
   o += windowsGrid(r, x - bw / 2, y - bh, bw, bh, Math.round(bw / (s * 0.22)), 2, '#ffd99a', accent || '#3d5a6a', 0.45);
   return o;
 }
-function cypress(x, y, s, col) { return `<ellipse cx="${f(x)}" cy="${f(y - s * 0.5)}" rx="${f(s * 0.08)}" ry="${f(s * 0.5)}" fill="${col}"/>`; }
+function cypress(x, y, s, col) { return `<ellipse class="cypress" cx="${f(x)}" cy="${f(y - s * 0.5)}" rx="${f(s * 0.08)}" ry="${f(s * 0.5)}" fill="${col}"/>`; }
 function adobe(r, x, y, s, accent) {
   const wall = pick(r, ['#d9a77a', '#c98f62', '#e2b98c']), bw = s * (1.2 + r() * 0.6), bh = s * (0.45 + r() * 0.2);
   let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" rx="${f(s * 0.04)}" fill="${wall}"/>`;
@@ -333,6 +347,42 @@ function timberHotel(r, x, y, s, accent) {
   o += windowsGrid(r, x - bw / 2, y - bh, bw, bh, Math.round(bw / (s * 0.2)), 2, '#ffe0a0', accent || '#2a3540', 0.5);
   return `<g class="timber-hotel">${o}</g>`;
 }
+// round 9 props: a coconut palm (thin curved trunk, drooping fronds), a thatched tropical villa, a shingled beach house,
+// a turf-roofed lava-field hotel, steam
+function coconutPalm(x, y, s, r) {
+  const lean = (r() - 0.3) * s * 0.5, tx = x + lean, ty = y - s;
+  let o = `<path d="M${f(x)} ${f(y)} Q ${f(x + lean * 0.15)} ${f(y - s * 0.55)} ${f(tx)} ${f(ty)}" stroke="#8a6b4a" stroke-width="${f(s * 0.035)}" fill="none" stroke-linecap="round"/>`;
+  for (let k = 0; k < 8; k++) { const a = Math.PI * (k / 7) + Math.PI + (r() - 0.5) * 0.3, len = s * (0.3 + r() * 0.12); const ex = tx + Math.cos(a) * len, ey = ty + Math.abs(Math.sin(a)) * len * -0.2 + len * 0.45; o += `<path d="M${f(tx)} ${f(ty)} Q ${f(tx + Math.cos(a) * len * 0.6)} ${f(ty - s * 0.1)} ${f(ex)} ${f(ey)}" stroke="${pick(r, ['#2f6b3a', '#3d7f3f', '#28602f', '#4a8a46'])}" stroke-width="${f(s * 0.035)}" fill="none" stroke-linecap="round"/>`; }
+  return `<g class="coconut-palm">${o}<circle cx="${f(tx)}" cy="${f(ty + s * 0.02)}" r="${f(s * 0.025)}" fill="#6a4a2a"/></g>`;
+}
+function thatchedVilla(r, x, y, s, accent) {
+  const wall = pick(r, ['#c9a77c', '#b8916a', '#d8bd94']), thatch = pick(r, ['#8a6a3a', '#7a5c30', '#9a7a48']), bw = s * (1 + r() * 0.3), bh = s * 0.36;
+  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/>`;
+  o += `<path class="thatch" d="M${f(x - bw / 2 - s * 0.14)} ${f(y - bh + s * 0.02)} L${f(x - bw * 0.12)} ${f(y - bh - s * 0.42)} L${f(x + bw * 0.12)} ${f(y - bh - s * 0.42)} L${f(x + bw / 2 + s * 0.14)} ${f(y - bh + s * 0.02)} Z" fill="${thatch}"/>`;
+  for (let i = 1; i < 8; i++) o += `<path d="M${f(x - bw / 2 - s * 0.14 + (bw + s * 0.28) * i / 8)} ${f(y - bh + s * 0.02)} L${f(x - bw * 0.12 + bw * 0.24 * i / 8)} ${f(y - bh - s * 0.42)}" stroke="#000000" stroke-opacity=".12" stroke-width="${f(s * 0.008)}"/>`;
+  o += windowsGrid(r, x - bw / 2, y - bh, bw, bh, Math.max(3, Math.round(bw / (s * 0.24))), 1, '#ffd99a', accent || '#4a3a2a', 0.6);
+  return `<g class="thatched-villa">${o}</g>`;
+}
+function beachHouse(r, x, y, s, accent) {
+  const wall = pick(r, ['#d9d6cf', '#c8c3b8', '#e6e2d8', '#b9b3a6']), roof = pick(r, ['#3a3f45', '#4a4f55', '#5a5048']), bw = s * (1.1 + r() * 0.3), bh = s * 0.5;
+  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/>`;
+  for (let i = 1; i < 9; i++) o += `<rect x="${f(x - bw / 2)}" y="${f(y - bh + (bh * i) / 9)}" width="${f(bw)}" height="${f(s * 0.005)}" fill="#000000" opacity=".1"/>`;
+  o += `<path class="shingle-roof" d="M${f(x - bw / 2 - s * 0.05)} ${f(y - bh)} L${f(x - bw * 0.1)} ${f(y - bh - s * 0.3)} L${f(x + bw * 0.1)} ${f(y - bh - s * 0.3)} L${f(x + bw / 2 + s * 0.05)} ${f(y - bh)} Z" fill="${roof}"/>`;
+  o += windowsGrid(r, x - bw / 2, y - bh, bw, bh, Math.round(bw / (s * 0.22)), 2, '#ffe3a8', accent || '#2a3a4a', 0.4);
+  return `<g class="beach-house">${o}</g>`;
+}
+function turfHotel(r, x, y, s, accent) {
+  const wall = pick(r, ['#2f3236', '#f0ede6', '#7a2a24', '#3a3f3a']), bw = s * (1.6 + r() * 0.4), bh = s * 0.32;
+  let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/>`;
+  o += `<path class="turf-roof" d="M${f(x - bw / 2 - s * 0.04)} ${f(y - bh)} L${f(x - bw / 2 + s * 0.08)} ${f(y - bh - s * 0.12)} L${f(x + bw / 2 - s * 0.08)} ${f(y - bh - s * 0.12)} L${f(x + bw / 2 + s * 0.04)} ${f(y - bh)} Z" fill="${pick(r, ['#5d7a45', '#6a8a4a', '#4f6b3c'])}"/>`;
+  o += windowsGrid(r, x - bw / 2, y - bh, bw, bh, Math.round(bw / (s * 0.16)), 1, '#ffd58a', accent || '#22282e', 0.75);
+  return `<g class="turf-hotel">${o}</g>`;
+}
+function steam(r, x, y, s, op = 0.5) {
+  let o = '';
+  for (let k = 0; k < 5; k++) o += `<ellipse cx="${f(x + (r() - 0.5) * s * 0.5 + k * s * 0.06)}" cy="${f(y - k * s * 0.22)}" rx="${f(s * (0.14 + k * 0.06))}" ry="${f(s * (0.08 + k * 0.03))}" fill="#ffffff" opacity="${f(op * (1 - k * 0.15))}"/>`;
+  return `<g class="steam">${o}</g>`;
+}
 function dhow(x, y, s, col = '#7a4a2a') {
   return `<g class="dhow"><path d="M${f(x - s * 0.5)} ${f(y - s * 0.08)} Q ${f(x)} ${f(y + s * 0.08)} ${f(x + s * 0.55)} ${f(y - s * 0.12)} L${f(x + s * 0.35)} ${f(y)} L${f(x - s * 0.35)} ${f(y)} Z" fill="${col}"/><rect x="${f(x - s * 0.01)}" y="${f(y - s * 0.75)}" width="${f(s * 0.02)}" height="${f(s * 0.7)}" fill="#4a3020"/><path d="M${f(x - s * 0.35)} ${f(y - s * 0.12)} L${f(x + s * 0.02)} ${f(y - s * 0.78)} Q ${f(x + s * 0.3)} ${f(y - s * 0.4)} ${f(x + s * 0.28)} ${f(y - s * 0.14)} Z" fill="#f2ece0"/></g>`;
 }
@@ -362,7 +412,8 @@ function townhouse(r, x, y, bw, bh, accent, hotel) {
 }
 
 // ── landscapes ─────────────────────────────────────────────────────────────────────────────────────────────────────
-function landscape(setting, { r, w, h, season, id, accent, subject }) {
+function landscape(setting, { r, w, h, season, id, accent, subject, country }) {
+  const cc = String(country || '').toUpperCase();
   // the Aegean and the medina are drawn in daylight (the R6 audit's Santorini was a skyline at night); canals and
   // texture keep the full range
   const tod = setting === 'aegean' ? pick(r, ['morning', 'noon', 'noon']) : setting === 'medina' ? pick(r, ['morning', 'noon', 'golden']) : setting === 'savanna' ? pick(r, ['morning', 'golden', 'golden', 'dusk']) : pick(r, TIMES);
@@ -534,6 +585,65 @@ function landscape(setting, { r, w, h, season, id, accent, subject }) {
     body += windowsGrid(r, bx - rw / 2, ry - rh, rw, rh, Math.round(rw / (bs * 0.16)), 2, '#bfe3ea', '#5a7a86', 0.6);
     for (let k = 0; k < 3; k++) body += `<path d="M${f(bx - rw * 0.45 + k * rw * 0.35)} ${f(ry + h * 0.01)} l${f(rw * 0.12)} ${f(-h * 0.035)} l${f(rw * 0.05)} ${f(h * 0.035)} Z" fill="${accent || '#c9a24a'}" opacity=".9"/>`;
     for (let i = 0; i < 5; i++) { const px = bx + (i % 2 ? 1 : -1) * rw * (0.55 + i * 0.06); body += datePalm(px, ry + h * 0.02, h * (0.16 + r() * 0.05), r); }
+  } else if (setting === 'shore') {
+    // a coast outside the Mediterranean: the sea, a pale beach with dune grass, a shingled timber house, pines and
+    // broad-leaved trees (never cypresses or a terracotta roof)
+    const seaTop = mix('#3e6a86', SKIES[tod][2], 0.25), seaBot = '#1a3242';
+    defs.push(`<linearGradient id="${id}sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${seaTop}"/><stop offset="1" stop-color="${seaBot}"/></linearGradient>`);
+    body += `<rect class="sea" y="${f(hz)}" width="${w}" height="${f(h - hz)}" fill="url(#${id}sea)"/>`;
+    body += Array.from({ length: 20 + Math.floor(r() * 16) }, () => `<rect x="${f(w * r())}" y="${f(hz + (h - hz) * 0.4 * r() ** 1.5)}" width="${f(w * (0.02 + r() * 0.06))}" height="${f(2 + r() * 2)}" fill="#e8f2f6" opacity="${f(0.1 + r() * 0.25)}"/>`).join('');
+    const sand = pick(r, ['#e7dcc2', '#ddd0b2', '#efe6d0']), by = hz + h * (0.18 + r() * 0.06);
+    body += `<path class="beach" d="M0 ${f(by)} C ${f(w * 0.3)} ${f(by - h * 0.04)}, ${f(w * 0.7)} ${f(by + h * 0.03)}, ${f(w)} ${f(by - h * 0.02)} L${w} ${h} L0 ${h} Z" fill="${sand}"/>`;
+    for (let i = 0; i < 40; i++) { const gx = w * r(), gy = by + h * (0.06 + r() * 0.3); body += `<path class="dune-grass" d="M${f(gx)} ${f(gy)} l${f((r() - 0.5) * w * 0.01)} ${f(-h * (0.03 + r() * 0.03))}" stroke="${pick(r, ['#9a9a5a', '#a8a46a', '#7f8a4a'])}" stroke-width="${f(w * 0.0018)}" stroke-linecap="round"/>`; }
+    const hy = by + h * (0.16 + r() * 0.04);
+    body += beachHouse(r, bx, hy, bs * 0.85, accent);
+    for (let i = 0; i < 4; i++) { const x = bx + (i % 2 ? 1 : -1) * bs * (0.95 + i * 0.12); body += i % 2 ? pine(x, hy + h * 0.01, h * (0.14 + r() * 0.06), '#2f4a3a', null) : leafy(x, hy + h * 0.01, h * 0.13, FOLIAGE[season], r, season === 'winter'); }
+  } else if (setting === 'tropical') {
+    // jungle hills behind; rice terraces in South-East Asia, else a turquoise lagoon and a palm beach; a thatched villa
+    const terraces = SE_ASIA.has(cc) && r() < 0.8;
+    for (let k = 0; k < 2; k++) {
+      const y0 = hz - h * (0.06 + r() * 0.1) + k * h * 0.05, col = mix(k === 0 ? '#3f6a4a' : '#2a5a34', SKIES[tod][1], 0.35 - k * 0.2);
+      body += `<path class="jungle" d="M0 ${f(hz + h * 0.04)} L0 ${f(y0 + h * 0.04)} C ${f(w * 0.2)} ${f(y0 - h * 0.08)}, ${f(w * 0.35)} ${f(y0 + h * 0.02)}, ${f(w * 0.5)} ${f(y0 - h * 0.04)} C ${f(w * 0.68)} ${f(y0 - h * 0.1)}, ${f(w * 0.82)} ${f(y0 + h * 0.04)}, ${f(w)} ${f(y0 - h * 0.02)} L${w} ${f(hz + h * 0.04)} Z" fill="${col}"/>`;
+      for (let i = 0; i < 14; i++) body += `<circle cx="${f(w * r())}" cy="${f(y0 + h * (0.02 + r() * 0.04))}" r="${f(h * (0.02 + r() * 0.025))}" fill="${mix(col, '#000000', 0.1 + r() * 0.1)}"/>`;
+    }
+    let gy = hz + h * 0.04;
+    if (terraces) {
+      const greens = season === 'autumn' ? ['#b8a24a', '#c9b45a', '#a8923e'] : ['#7fb04a', '#94c25a', '#6a9e3e', '#a8cc6a'];
+      for (let k = 0; k < 9; k++) {
+        const y = gy + (h - gy) * (k / 9) ** 0.9, y2 = gy + (h - gy) * ((k + 1) / 9) ** 0.9, wob = h * 0.03 * (r() - 0.5);
+        body += `<path class="rice-terrace" d="M0 ${f(y)} C ${f(w * 0.3)} ${f(y - h * 0.03 + wob)}, ${f(w * 0.65)} ${f(y + h * 0.025)}, ${f(w)} ${f(y - h * 0.01)} L${w} ${f(y2)} L0 ${f(y2)} Z" fill="${greens[k % greens.length]}"/><path d="M0 ${f(y)} C ${f(w * 0.3)} ${f(y - h * 0.03 + wob)}, ${f(w * 0.65)} ${f(y + h * 0.025)}, ${f(w)} ${f(y - h * 0.01)}" stroke="#d9e8b0" stroke-opacity=".55" stroke-width="${f(h * 0.004)}" fill="none"/>`;
+      }
+    } else {
+      const lag = mix('#38b6c0', SKIES[tod][2], 0.2);
+      defs.push(`<linearGradient id="${id}lag" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${lag}"/><stop offset="1" stop-color="#1b8a9e"/></linearGradient>`);
+      body += `<rect class="lagoon" y="${f(gy)}" width="${w}" height="${f(h * 0.2)}" fill="url(#${id}lag)"/>`;
+      gy += h * 0.16;
+      body += `<path class="beach" d="M0 ${f(gy)} C ${f(w * 0.3)} ${f(gy - h * 0.03)}, ${f(w * 0.7)} ${f(gy + h * 0.02)}, ${f(w)} ${f(gy - h * 0.02)} L${w} ${h} L0 ${h} Z" fill="${pick(r, ['#f3e7c9', '#f6edd6', '#efe0bc'])}"/>`;
+    }
+    const vy = Math.min(gy + h * (terraces ? 0.2 + r() * 0.06 : 0.08 + r() * 0.04), h * 0.92);
+    body += thatchedVilla(r, bx, vy, bs * 0.85, accent);
+    for (let i = 0; i < 5 + Math.floor(r() * 3); i++) { const x = (i % 2 ? bx + bs * (0.8 + i * 0.12) : bx - bs * (0.8 + i * 0.12)); body += coconutPalm(x, vy + h * (0.02 + r() * 0.08), h * (0.26 + r() * 0.12), r); }
+  } else if (setting === 'volcanic') {
+    // a lava field under a steaming cone, a milky-blue geothermal pool, a turf-roofed hotel; the aurora on dark evenings
+    const aurora = season === 'winter' ? r() < 0.75 : r() < 0.3;
+    if (aurora) {
+      defs.push(`<linearGradient id="${id}night" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#070b1e"/><stop offset=".7" stop-color="#13234a"/><stop offset="1" stop-color="#2a3d63"/></linearGradient>`);
+      body = `<rect width="${w}" height="${h}" fill="url(#${id}night)"/>`;
+      for (let i = 0; i < 60; i++) body += `<circle cx="${f(w * r())}" cy="${f(hz * r() * 0.9)}" r="${f(1 + r() * 1.6)}" fill="#ffffff" opacity="${f(0.4 + r() * 0.5)}"/>`;
+      for (let k = 0; k < 3; k++) { const y0 = h * (0.12 + k * 0.07 + r() * 0.05); body += `<path class="aurora" d="M${f(-w * 0.05)} ${f(y0 + h * 0.1)} C ${f(w * 0.25)} ${f(y0 - h * 0.08)}, ${f(w * 0.55)} ${f(y0 + h * 0.14)}, ${f(w * 1.05)} ${f(y0 - h * 0.02)}" stroke="${pick(r, ['#5ef2a0', '#48d9b0', '#7cf0c0'])}" stroke-width="${f(h * (0.04 + r() * 0.05))}" fill="none" opacity="${f(0.25 + r() * 0.2)}" stroke-linecap="round"/>`; }
+    }
+    const cone = mix('#3a3634', aurora ? '#13234a' : SKIES[tod][1], 0.35), cx0 = w * (mirror ? 0.68 : 0.32), cw = w * (0.32 + r() * 0.12), ch = h * (0.2 + r() * 0.1);
+    body += `<path class="volcano" d="M${f(cx0 - cw / 2)} ${f(hz + h * 0.03)} L${f(cx0 - cw * 0.08)} ${f(hz - ch)} L${f(cx0 + cw * 0.08)} ${f(hz - ch)} L${f(cx0 + cw / 2)} ${f(hz + h * 0.03)} Z" fill="${cone}"/>`;
+    if (season === 'winter') body += `<path d="M${f(cx0 - cw * 0.17)} ${f(hz - ch * 0.62)} L${f(cx0 - cw * 0.08)} ${f(hz - ch)} L${f(cx0 + cw * 0.08)} ${f(hz - ch)} L${f(cx0 + cw * 0.17)} ${f(hz - ch * 0.62)} Z" fill="#eef2f6" opacity=".9"/>`;
+    body += steam(r, cx0, hz - ch - h * 0.02, h * 0.18, aurora ? 0.25 : 0.55);
+    const lava = season === 'winter' ? '#cfd6dc' : pick(r, ['#2e2b2a', '#35302c', '#2a2826']);
+    body += `<path class="lava-field" d="M0 ${f(hz + h * 0.02)} C ${f(w * 0.3)} ${f(hz - h * 0.01)}, ${f(w * 0.6)} ${f(hz + h * 0.05)}, ${f(w)} ${f(hz + h * 0.01)} L${w} ${h} L0 ${h} Z" fill="${lava}"/>`;
+    for (let i = 0; i < 26; i++) body += `<ellipse cx="${f(w * r())}" cy="${f(hz + h * (0.06 + r() * 0.4))}" rx="${f(w * (0.02 + r() * 0.05))}" ry="${f(h * (0.008 + r() * 0.015))}" fill="${season === 'winter' ? '#b9c2ca' : pick(r, ['#5f7a4a', '#4a4440', '#6a7f52', '#3e3a37'])}" opacity=".85"/>`;
+    const py = hz + h * (0.3 + r() * 0.08), pw = w * (0.3 + r() * 0.12), px = mirror ? w * 0.68 : w * 0.32;
+    body += `<ellipse class="geothermal-pool" cx="${f(px)}" cy="${f(py)}" rx="${f(pw / 2)}" ry="${f(h * 0.06)}" fill="${pick(r, ['#8fd3d6', '#9ad8da', '#7ccbd1'])}"/><ellipse cx="${f(px)}" cy="${f(py - h * 0.01)}" rx="${f(pw * 0.42)}" ry="${f(h * 0.035)}" fill="#ffffff" opacity=".18"/>`;
+    for (let k = 0; k < 3; k++) body += steam(r, px + (k - 1) * pw * 0.3, py - h * 0.03, h * 0.08, 0.35);
+    for (let k = 0; k < 2; k++) body += steam(r, w * r(), hz + h * (0.06 + r() * 0.08), h * 0.06, 0.4);
+    body += turfHotel(r, bx, hz + h * (0.16 + r() * 0.04), bs * 0.7, accent);
   } else if (setting === 'texture') {
     // a place we cannot draw truthfully: soft plaster light and arches, no skyline, no landmark
     const base = pick(r, ['#e9dfcf', '#e4e0d8', '#efe6d8', '#dfe4e0']), tone = accent || pick(r, ['#b98a5a', '#7a8a7a', '#9a7a6a', '#6a7a8a']);
@@ -608,13 +718,13 @@ function clinicScene(setting, { r, w, h, season, id, accent }) {
 
 // ── interiors ──────────────────────────────────────────────────────────────────────────────────────────────────────
 const WALLS = ['#ece0cb', '#e4e9e4', '#efe6e0', '#dfe3ea', '#f1e9d8', '#e8ddd2', '#d9e2dc'];
-function view(setting, season, { r, x, y, w, h, id, accent }) {
+function view(setting, season, { r, x, y, w, h, id, accent, country }) {
   // a window: the setting's landscape drawn into a nested viewport (so a room in Zermatt looks onto mountains)
   const land = OUTDOOR_SETTINGS.includes(setting) ? setting : setting === 'suburban-clinic' ? 'forest' : 'city';
-  const sc = landscape(land, { r, w: 1200, h: 900, season, id: `${id}v`, accent, subject: 'view' });
+  const sc = landscape(land, { r, w: 1200, h: 900, season, id: `${id}v`, accent, subject: 'view', country });
   return `<svg x="${f(x)}" y="${f(y)}" width="${f(w)}" height="${f(h)}" viewBox="0 0 1200 900" preserveAspectRatio="xMidYMid slice"><defs>${sc.defs}</defs>${sc.body}</svg>`;
 }
-function interior(subject, setting, { r, w, h, season, id, accent }) {
+function interior(subject, setting, { r, w, h, season, id, accent, country }) {
   const wall = pick(r, WALLS), floor = pick(r, ['#6b4a33', '#8a6a4a', '#a58b6c', '#4f3a2c', '#7d6a58']);
   const acc = accent || pick(r, ['#7a5a22', '#2b4c7e', '#8a3b1f', '#1f6f66', '#5b4a8a']);
   const floorY = h * (0.7 + r() * 0.08);
@@ -622,7 +732,7 @@ function interior(subject, setting, { r, w, h, season, id, accent }) {
   const winLeft = r() < 0.5, ww = w * (0.26 + r() * 0.14), wh = h * (0.4 + r() * 0.14);
   const wx = winLeft ? w * (0.06 + r() * 0.08) : w * (0.94 - r() * 0.08) - ww, wy = h * (0.1 + r() * 0.06);
   const frame = mix(wall, '#ffffff', 0.5);
-  const win = `${view(setting, season, { r, x: wx, y: wy, w: ww, h: wh, id, accent })}<g stroke="${frame}" stroke-width="${f(w * 0.008)}" fill="none"><rect x="${f(wx)}" y="${f(wy)}" width="${f(ww)}" height="${f(wh)}"/><line x1="${f(wx + ww / 2)}" y1="${f(wy)}" x2="${f(wx + ww / 2)}" y2="${f(wy + wh)}"/></g><path d="M${f(wx)} ${f(wy + wh)} L${f(wx + ww)} ${f(wy + wh)} L${f(wx + ww * 1.2)} ${f(h)} L${f(wx - ww * 0.3)} ${f(h)} Z" fill="#fff6e0" opacity=".14"/>`;
+  const win = `${view(setting, season, { r, x: wx, y: wy, w: ww, h: wh, id, accent, country })}<g stroke="${frame}" stroke-width="${f(w * 0.008)}" fill="none"><rect x="${f(wx)}" y="${f(wy)}" width="${f(ww)}" height="${f(wh)}"/><line x1="${f(wx + ww / 2)}" y1="${f(wy)}" x2="${f(wx + ww / 2)}" y2="${f(wy + wh)}"/></g><path d="M${f(wx)} ${f(wy + wh)} L${f(wx + ww)} ${f(wy + wh)} L${f(wx + ww * 1.2)} ${f(h)} L${f(wx - ww * 0.3)} ${f(h)} Z" fill="#fff6e0" opacity=".14"/>`;
   const other = winLeft ? w * 0.55 : w * 0.08; // where the furniture goes
   if (subject === 'room' || subject === 'suite' || subject === 'garden') {
     body += win;
@@ -732,10 +842,11 @@ export function initialsOf(name) {
  * One placeholder picture as SVG. subject: hero | exterior | room | suite | garden | dining | spa | interior | product |
  * avatar. setting: one of ART_SETTINGS. seed varies everything; the same arguments always draw the same picture.
  */
-export function artSvg({ subject = 'exterior', setting = 'city', season = 'summer', seed = 1, w = 2400, h = 1600, accent = null, initials = '' } = {}) {
+export function artSvg({ subject = 'exterior', setting = 'city', season = 'summer', seed = 1, w = 2400, h = 1600, accent = null, initials = '', country = null } = {}) {
+  setting = artSettingFor(setting, country);
   const r = rng(hashStr(`${subject}|${setting}|${season}|${seed}`));
   const id = `a${(seed >>> 0).toString(36)}`;
-  const ctx = { r, w, h, season, id, accent, subject };
+  const ctx = { r, w, h, season, id, accent, subject, country };
   let sc;
   if (subject === 'avatar') sc = avatar({ r, w, h, accent, initials });
   else if (['room', 'suite', 'garden', 'dining', 'spa', 'interior', 'product'].includes(subject) || ['restaurant', 'studio', 'shop'].includes(setting)) sc = interior(subject, setting, ctx);
