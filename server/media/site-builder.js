@@ -1016,8 +1016,19 @@ function render(spec, ctx) {
       pages.push({ page: p, lang, path, depth: path.split('/').filter(Boolean).length, html: null });
     }
   }
-  // the site root is the default-locale home, canonical to /<default>/
-  const rootOf = pages.find(x => x.page.home && x.lang === spec.defaultLocale);
+  // R10 audit (websites): a locale whose copy is mostly another language's text (no model translated it) must not pass as
+  // that locale's page: its pages declare the source language, say which locale they stand in for, carry no hreflang for
+  // the locale, and the site root (x-default) is the source-language page when the default locale is such a fallback
+  const fallbackLang = new Map();
+  for (const l of spec.locales) {
+    let total = 0, un = 0; const froms = new Set();
+    eachLocalised(spec, new Set([l.code]), v => { total++; if (isUntranslated(v[l.code])) { un++; froms.add(String(v[l.code].from || '')); } });
+    const from = froms.size === 1 ? [...froms][0] : '';
+    if (total && un / total >= 0.5 && from && from !== l.code && spec.locales.some(x => x.code === from)) fallbackLang.set(l.code, from);
+  }
+  const effectiveDefault = fallbackLang.get(spec.defaultLocale) || spec.defaultLocale;
+  // the site root is the default-locale home (the source-language home when the default is a fallback), canonical to /<that>/
+  const rootOf = pages.find(x => x.page.home && x.lang === effectiveDefault);
 
   const renderPage = (entry, { isRoot = false } = {}) => {
     const { page: p, lang } = entry;
@@ -1035,6 +1046,7 @@ function render(spec, ctx) {
     const ogImg = hero.image || brand.ogImage || spec.pages[0].sections[0].image;
     const ogSrc = ogImg && images.get(typeof ogImg === 'string' ? ogImg : ogImg.src);
     const ogAlt = ogImg ? t(ogImg.alt, lang) : '';
+    const fb = fallbackLang.get(lang);
     const alternates = spec.locales.map(l => ({ lang: l.tag || l.code, href: abs(pagePath(p, l.code)) }));
     const navPages = spec.pages.filter(x => x.nav !== false);
     const contact = spec.contact || {};
@@ -1107,7 +1119,8 @@ function render(spec, ctx) {
       `<title>${esc(docTitle)}</title>`, `<meta name="description" content="${esc(description)}">`,
       `<link rel="canonical" href="${esc(canonical)}">`,
       ...alternates.map(a => `<link rel="alternate" hreflang="${a.lang}" href="${esc(a.href)}">`),
-      `<link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, spec.defaultLocale)))}">`,
+      `<link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, effectiveDefault)))}">`,
+      ...(fb ? [`<meta name="fraymus-locale-fallback" content="${esc(lang)}:${esc(fb)}">`] : []),
       `<meta name="robots" content="${spec.noindex ? 'noindex,nofollow' : 'index,follow,max-image-preview:large'}">`,
       `<meta name="theme-color" content="${palette.dark}">`, '<meta name="color-scheme" content="light">',
       `<meta property="og:type" content="website">`, `<meta property="og:site_name" content="${esc(brandName)}">`,
@@ -1402,7 +1415,7 @@ ${footer}
   const base = (spec.basePath || '/').replace(/\/?$/, '/');
   const nf = spec.locales.map(l => ({ l, ui: L(l.code) }));
   const notFound = `<!doctype html>
-<html lang="${langTag(spec.defaultLocale)}" dir="${spec.locales.find(l => l.code === spec.defaultLocale)?.dir || 'ltr'}">
+<html lang="${langTag(effectiveDefault)}" dir="${spec.locales.find(l => l.code === effectiveDefault)?.dir || 'ltr'}">
 <head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${esc(ctx.csp)}"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(nf[0].ui.notFound)} — ${esc(t(brand.name, spec.defaultLocale))}</title><meta name="robots" content="noindex"><meta name="description" content="${esc(nf[0].ui.notFoundText)}"><style>${ctx.css}</style></head>
 <body><main id="main" class="sec"><div class="wrap"><p class="eyebrow">404</p><h1 style="margin-bottom:2rem">${esc(nf[0].ui.notFound)}</h1>${nf.map(({ l, ui }) => `<div lang="${l.tag || l.code}" dir="${l.dir}" style="margin-bottom:2rem"><p class="lede">${esc(ui.notFoundText)}</p><a class="link" href="${esc(base)}${l.code}/">${esc(ui.backHome)}</a></div>`).join('')}</div></main></body></html>
 `;
@@ -1410,7 +1423,7 @@ ${footer}
   // ---- sitemap with hreflang alternates
   const today = new Date().toISOString().slice(0, 10);
   const urls = [];
-  for (const p of spec.pages) for (const l of spec.locales) urls.push(`<url><loc>${esc(abs(pagePath(p, l.code)))}</loc><lastmod>${today}</lastmod>${spec.locales.map(o => `<xhtml:link rel="alternate" hreflang="${o.tag || o.code}" href="${esc(abs(pagePath(p, o.code)))}"/>`).join('')}<xhtml:link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, spec.defaultLocale)))}"/></url>`);
+  for (const p of spec.pages) for (const l of spec.locales) urls.push(`<url><loc>${esc(abs(pagePath(p, l.code)))}</loc><lastmod>${today}</lastmod>${spec.locales.map(o => `<xhtml:link rel="alternate" hreflang="${o.tag || o.code}" href="${esc(abs(pagePath(p, o.code)))}"/>`).join('')}<xhtml:link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, effectiveDefault)))}"/></url>`);
   const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${urls.join('\n')}\n</urlset>\n`;
   const robots = spec.noindex ? `User-agent: *\nDisallow: /\n` : `User-agent: *\nAllow: /\n\nSitemap: ${spec.baseUrl}/sitemap.xml\n`;
 

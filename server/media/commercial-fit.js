@@ -118,13 +118,42 @@ export function planCutFromWavs(lineWavs, shots, seconds, cutSeconds) {
 }
 
 /**
+ * Every line the fit or the writer changed against what the client supplied, one entry each: { shot, from, to, by } (a
+ * dropped shot has `to: null`). Compared word for word (whitespace aside), so a rewrite cannot pass as the client's line. Pure.
+ */
+export function lineChanges(supplied, finalShots) {
+  const norm = t => String(t ?? '').replace(/\s+/g, ' ').trim();
+  const out = [], left = (finalShots || []).map(s => norm(s.say)), gone = [];
+  for (const [i, s] of (supplied || []).entries()) {
+    const from = norm(s.say), at = left.indexOf(from);
+    if (at >= 0) left[at] = null; else gone.push({ shot: i + 1, from });
+  }
+  // what is left on both sides pairs up in order: a reworded line; a supplied line with no partner was dropped
+  const rest = left.filter(t => t != null);
+  for (const [k, g] of gone.entries()) out.push({ ...g, to: k < rest.length ? rest[k] : null, by: 'rewrite' });
+  return out;
+}
+
+/**
+ * The review step for client-supplied lines (R10): what changed against the supplied script, and whether the job must stop
+ * for a person (any change, unless the request set `allowLineChanges`). `message` lists each change. Pure.
+ */
+export function lineReview(supplied, finalShots, { allow = false } = {}) {
+  const changes = lineChanges(supplied, finalShots), needsReview = changes.length > 0 && !allow;
+  const message = changes.map(c => c.to == null ? `shot ${c.shot} dropped: "${c.from}"` : `shot ${c.shot}: "${c.from}" -> "${c.to}"`).join('; ');
+  return { changes, needsReview, message };
+}
+
+/**
  * Voice the lines, then fit the spot to the voice (see the header).
  * @param voiceLine  async (text, index, attempt) → path of a 24 kHz mono 16-bit WAV of that text
  * @param rewrite    optional async ({ text, index, overBy, shots }) → a shorter line or null (the model pool)
  * @param protect    words the shortening must keep (the brand name)
+ * @param lockLines  (R10) the lines were supplied by the client: none is rewritten, shortened or dropped. A script that does
+ *                   not fit at the top tempo returns { ok: false, locked: true } and the job stops for a person
  * @returns {{ ok, shots, lineWavs, fit: { tempo, rounds, voicedSeconds, natural, endHold, cut, reason? } }}
  */
-export async function fitVoicedLines({ shots, voiceLine, seconds, cutSeconds = null, workDir, rewrite = null, protect = [], maxRounds = 14, onStep = null, ...limits }) {
+export async function fitVoicedLines({ shots, voiceLine, seconds, cutSeconds = null, workDir, rewrite = null, protect = [], maxRounds = 14, onStep = null, lockLines = false, ...limits }) {
   const o = { ...FIT, ...limits };
   shots = shots.map(s => ({ ...s }));
   const wavs = [];
@@ -135,6 +164,7 @@ export async function fitVoicedLines({ shots, voiceLine, seconds, cutSeconds = n
   let poolDown = false;
   // one line shorter: the pool first (while it answers), then the rules; null when nothing shortens it
   const shorter = async (i, overBy) => {
+    if (lockLines) return null;
     const text = shots[i].say;
     if (rewrite && !poolDown) {
       try {
@@ -160,14 +190,14 @@ export async function fitVoicedLines({ shots, voiceLine, seconds, cutSeconds = n
     for (const i of order) { const s = await shorter(i, plan.over); if (s) { await revoice(i, s.text, s.by, `${plan.over} s over at ${o.maxTempo}×`); done = true; break; } }
     if (!done) {
       // nothing left to shorten: a middle shot goes (never the hook or the end card)
-      if (shots.length <= 3) break;
+      if (lockLines || shots.length <= 3) break;
       const mid = durs.map((d, i) => i).filter(i => i > 0 && i < shots.length - 1).sort((a, b) => durs[b] - durs[a])[0];
       rounds.push({ shot: mid + 1, by: 'rules', why: `${plan.over} s over and no line could be shortened`, dropped: shots[mid].say });
       shots.splice(mid, 1); wavs.splice(mid, 1); durs.splice(mid, 1);
     }
     plan = fitPlan(durs, seconds, o);
   }
-  if (!plan.fits) return { ok: false, shots, lineWavs: wavs, fit: { first, rounds, reason: `still ${plan.over} s too long after ${rounds.length} rounds` } };
+  if (!plan.fits) return { ok: false, ...(lockLines ? { locked: true } : {}), shots, lineWavs: wavs, fit: { first, rounds, reason: lockLines ? `the supplied lines are ${plan.over} s too long at ${o.maxTempo}× and were left as written` : `still ${plan.over} s too long after ${rounds.length} rounds` } };
   // speak it a little faster when that is all it needs (one tempo for every line: the voice stays one voice)
   let tempo = plan.tempo, lineWavs = wavs;
   const applyTempo = async () => {
