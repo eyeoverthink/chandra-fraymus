@@ -34,10 +34,24 @@ const ALERT_TYPES = new Map([['emergency_referral', { kind: 'clinical_emergency'
 // ago; folding happens only within CHANDRA_ALERT_GROUP_MIN (30) of the alert's last line; raises with no thread but a
 // run id are never merged (different conversations). Rows already open when the columns are added start at the last
 // level, so an upgrade does not escalate old alerts all at once.
+// Round-9 audit (2026-12-08): 300 threads made 300 open alerts and, 12 minutes later, 644 critical escalation broadcasts;
+// nothing limited the rate across threads. Every alert is still recorded, listed and escalated in its row, but what
+// goes OUT is budgeted per fixed window (`budgetWindowMs`, CHANDRA_ALERT_BUDGET_MIN, default 5 minutes):
+//   * new-alert and fold notifications (`notify`, `onUpdate`): at most `notifyBudget` (CHANDRA_ALERT_NOTIFY_BUDGET, 20)
+//     in all, and at most `perAgentBudget` (CHANDRA_ALERT_AGENT_BUDGET, 10) for one agent, so one flooding agent cannot
+//     spend another agent's budget;
+//   * escalation broadcasts (`onEscalate`): at most `escalationBudget` (CHANDRA_ALERT_ESCALATE_BUDGET, 10);
+//   * past a budget, one summary per window goes to `onStorm` (default: `onEscalate`, the critical tier):
+//     { storm: true, kind: 'alert_storm', priority: 'critical', message: 'alert storm: K open alerts', open: K, … }.
+// The budget re-arms when the window ends, so an emergency in a quiet period is notified at once. `raise` returns the
+// alert with `notified` (false when its notification was batched into the storm summary).
+const envInt = (name, dflt, min = 1) => Math.max(min, Number(process.env[name]) || dflt);
 const GROUP_COLS = [['count', 'INTEGER DEFAULT 1'], ['last_at', 'INTEGER'], ['group_key', 'TEXT'], ['escalated_at', 'INTEGER'], ['escalation_level', 'INTEGER DEFAULT 0'], ['armed_at', 'INTEGER']];
 export function createStaffAlerts({ db, clock = () => Date.now(), notify = () => {}, sign = true, onEscalate = () => {}, onUpdate = () => {},
   escalateAfterMs = Math.max(60_000, Number(process.env.CHANDRA_ALERT_ESCALATE_MIN || 5) * 60_000), maxEscalations = 2,
-  groupWindowMs = Math.max(60_000, Number(process.env.CHANDRA_ALERT_GROUP_MIN || 30) * 60_000), rearmAfterMs = 15 * 60_000 } = {}) {
+  groupWindowMs = Math.max(60_000, Number(process.env.CHANDRA_ALERT_GROUP_MIN || 30) * 60_000), rearmAfterMs = 15 * 60_000,
+  budgetWindowMs = envInt('CHANDRA_ALERT_BUDGET_MIN', 5) * 60_000, notifyBudget = envInt('CHANDRA_ALERT_NOTIFY_BUDGET', 20),
+  perAgentBudget = envInt('CHANDRA_ALERT_AGENT_BUDGET', 10), escalationBudget = envInt('CHANDRA_ALERT_ESCALATE_BUDGET', 10), onStorm = null } = {}) {
   db.exec(`CREATE TABLE IF NOT EXISTS fleet_staff_alerts (id TEXT PRIMARY KEY, kind TEXT NOT NULL, priority TEXT NOT NULL, agent_id TEXT,
     run_id TEXT, thread_id TEXT, rule TEXT, lang TEXT, source TEXT, created_at INTEGER NOT NULL, acked_at INTEGER, acked_by TEXT,
     receipt TEXT, deliverable TEXT)`);
@@ -60,6 +74,31 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
   const groupKey = (k, threadId, agentId, rule, runId) => threadId ? `${k}|thread|${sha(String(threadId)).slice(0, 32)}|${tier(rule)}`
     : runId ? null : `${k}|agent|${agentId || '-'}|${rule || '-'}`;
 
+  // the outgoing budget (fixed window; in memory: a restart starts a fresh window)
+  const budget = { start: -Infinity, notify: 0, escalate: 0, agents: new Map(), stormSent: false, suppressed: 0 };
+  /** May this notification / escalation go out now? Past the budget it is counted and one storm summary is sent. */
+  function gate(channel, alert) {
+    const t = clock();
+    if (t - budget.start >= budgetWindowMs) Object.assign(budget, { start: t, notify: 0, escalate: 0, stormSent: false, suppressed: 0 }), budget.agents.clear();
+    const ag = String(alert?.agentId || '-');
+    if (channel === 'escalate') {
+      if (budget.escalate < escalationBudget) { budget.escalate++; return true; }
+    } else {
+      const n = budget.agents.get(ag) || 0;
+      if (budget.notify < notifyBudget && n < perAgentBudget) { budget.notify++; budget.agents.set(ag, n + 1); return true; }
+    }
+    budget.suppressed++;
+    if (!budget.stormSent) {
+      budget.stormSent = true;
+      let open = 0; try { open = openCount(); } catch (_) {}
+      const summary = { id: `alert-storm-${t}`, storm: true, kind: 'alert_storm', priority: 'critical', open, count: open,
+        message: `alert storm: ${open} open alerts`, reason: channel === 'escalate' ? 'escalation_budget' : (budget.notify >= notifyBudget ? 'notify_budget' : 'agent_budget'),
+        agentId: channel === 'escalate' ? null : ag, windowMs: budgetWindowMs, createdAt: t, acknowledged: false };
+      try { (onStorm || onEscalate)(summary); } catch (e) { console.error('[staff-alerts] storm:', e.message); }
+    }
+    return false;
+  }
+
   /** Escalate open alerts left unacknowledged too long (one level per `escalateAfterMs`). Returns the escalated alerts. */
   function checkEscalations() {
     const out = [];
@@ -72,7 +111,7 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
         db.prepare("UPDATE fleet_staff_alerts SET escalated_at = ?, escalation_level = ?, priority = 'critical' WHERE id = ? AND acked_at IS NULL").run(t, level, r.id);
         const a = view(db.prepare('SELECT * FROM fleet_staff_alerts WHERE id = ?').get(r.id));
         out.push(a);
-        try { onEscalate(a); } catch (e) { console.error('[staff-alerts] escalate:', e.message); }
+        if (gate('escalate', a)) { try { onEscalate(a); } catch (e) { console.error('[staff-alerts] escalate:', e.message); } }
       }
     } catch (e) { console.error('[staff-alerts] escalations:', e.message); }
     return out;
@@ -98,7 +137,8 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
         if (rid) db.prepare('INSERT OR IGNORE INTO fleet_staff_alert_runs (kind, run_id, alert_id) VALUES (?, ?, ?)').run(k, rid, open.id);
         checkEscalations();
         const a = { ...view(db.prepare('SELECT * FROM fleet_staff_alerts WHERE id = ?').get(open.id)), grouped: true, rearmed: rearm };
-        try { onUpdate(a); } catch (e) { console.error('[staff-alerts] update:', e.message); }
+        a.notified = gate('notify', a);
+        if (a.notified) { try { onUpdate(a); } catch (e) { console.error('[staff-alerts] update:', e.message); } }
         return a;
       }
       const id = 'alert-' + randomUUID().slice(0, 12), t = clock();
@@ -116,7 +156,10 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
         receipt ? JSON.stringify(receipt) : null, deliverable, t, gk);
       const row = db.prepare('SELECT * FROM fleet_staff_alerts WHERE id = ?').get(id) || (rid ? db.prepare('SELECT * FROM fleet_staff_alerts WHERE kind = ? AND run_id = ?').get(k, rid) : null);
       const alert = view(row);
-      if (alert && alert.id === id) { try { notify(alert); } catch (e) { console.error('[staff-alerts] notify:', e.message); } }
+      if (alert && alert.id === id) {
+        alert.notified = gate('notify', alert);
+        if (alert.notified) { try { notify(alert); } catch (e) { console.error('[staff-alerts] notify:', e.message); } }
+      }
       return alert;
     } catch (e) { console.error('[staff-alerts] raise:', e.message); return null; }
   }
@@ -152,7 +195,10 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
     timer = setInterval(checkEscalations, Math.max(1000, everyMs)); timer.unref?.();
     return () => { clearInterval(timer); timer = null; };
   }
-  return { raise, consume, list, get, ack, verify, openCount, checkEscalations, startEscalationTimer };
+  /** The outgoing budget's state in this window (counts only). */
+  const budgetState = () => ({ windowStart: Number.isFinite(budget.start) ? budget.start : null, windowMs: budgetWindowMs, notified: budget.notify, escalated: budget.escalate,
+    suppressed: budget.suppressed, storm: budget.stormSent, limits: { notifyBudget, perAgentBudget, escalationBudget } });
+  return { raise, consume, list, get, ack, verify, openCount, checkEscalations, startEscalationTimer, budgetState };
 }
 
 export function installStaffAlertRoutes(app, getAlerts) {
