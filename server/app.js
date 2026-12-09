@@ -106,6 +106,7 @@ app.use('/api', (req, res, next) => {
 });
 app.use('/api/agent/assets', express.json({ limit: '6mb' }));
 app.use('/api/voice/listen', express.json({ limit: '6mb' }));
+app.use('/api/worlds/mender-export', express.json({ limit: '8mb' }));
 app.use(/^\/api\/sites\/cms\/[^/]+\/images\/?$/, express.json({ limit: '6mb' }));   // Site CMS uploads: ≤ 4 MiB image, base64
 app.use(express.json({ limit: '1mb' }));
 

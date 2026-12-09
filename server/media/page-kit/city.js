@@ -18,7 +18,7 @@
   function inRing(x, z, r) { var c = false; for (var i = 0, j = r.length - 1; i < r.length; j = i++) { var xi = r[i][0], zi = r[i][1], xj = r[j][0], zj = r[j][1]; if ((zi > z) !== (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi) c = !c; } return c; }
 
   // ear clipping for a simple polygon with positive area(); falls back to a fan
-  function triangulate(r) {
+  function triangulate(r, strict, diagnostics) {
     var n = r.length, idx = [], out = [];
     for (var i = 0; i < n; i++) idx.push(i);
     function cross(a, b, c) { return (r[b][0] - r[a][0]) * (r[c][1] - r[a][1]) - (r[b][1] - r[a][1]) * (r[c][0] - r[a][0]); }
@@ -39,17 +39,24 @@
       if (!cut) break;
     }
     if (idx.length === 3) out.push(idx[0], idx[1], idx[2]);
-    else for (var f = 1; f + 1 < idx.length; f++) out.push(idx[0], idx[f], idx[f + 1]);
+    else if (strict) throw new Error('city polygon cannot be triangulated without a fallback');
+    else {
+      if (diagnostics) diagnostics.fallbacks++;
+      for (var f = 1; f + 1 < idx.length; f++) out.push(idx[0], idx[f], idx[f + 1]);
+    }
     return out;
   }
 
   // ── geometry: 14 floats a vertex = pos3 normal3 uv2 colour3 kind1 extra2 (height, seed) ───────────────────────────
-  function Mesh() { this.v = []; }
-  Mesh.prototype.vert = function (x, y, z, nx, ny, nz, u, w, c, kind, h, seed) { this.v.push(x, y, z, nx, ny, nz, u, w, c[0], c[1], c[2], kind, h, seed); };
+  function Mesh(limit) { this.v = []; this.limit = limit; }
+  Mesh.prototype.vert = function (x, y, z, nx, ny, nz, u, w, c, kind, h, seed) {
+    if (this.limit && ++this.limit.vertices > this.limit.max) throw new Error('city geometry exceeds the vertex limit');
+    this.v.push(x, y, z, nx, ny, nz, u, w, c[0], c[1], c[2], kind, h, seed);
+  };
   Mesh.prototype.tri = function (a, b, c) { for (var i = 0; i < 3; i++) { var p = [a, b, c][i]; this.vert.apply(this, p); } };
   Mesh.prototype.quad = function (p0, p1, p2, p3) { this.tri(p0, p1, p2); this.tri(p0, p2, p3); };
-  function flat(mesh, ring, y, col, kind) {
-    var t = triangulate(ring);
+  function flat(mesh, ring, y, col, kind, strict) {
+    var t = triangulate(ring, strict, mesh.limit);
     for (var i = 0; i < t.length; i += 3) for (var k = 0; k < 3; k++) { var p = ring[t[i + k]]; mesh.vert(p[0], y, p[1], 0, 1, 0, p[0], p[1], col, kind, 0, 0); }
   }
   // a street-like strip laid on the ground: cut into pieces of at most 5 m so it follows the slope (G gives the ground
@@ -95,7 +102,7 @@
   // a building stands on the lowest ground under its outline (b.base): on a slope its uphill walls go into the ground
   // instead of leaving a gap downhill; storeys are counted from that base
   // aoWall(x, y, z, nx, nz) → 0–1, how much sky a point on a wall sees (baked ambient occlusion), or none (all 1)
-  function building(mesh, b, id, aoWall) {
+  function building(mesh, b, id, aoWall, strict) {
     var r = b.ring, h = b.h, base = b.base || 0, seed = hash(id);
     var col = b.col ? b.col : b.target ? [0.74, 0.36, 0.3] : h > 40 ? [0.42 + seed * 0.12, 0.5 + seed * 0.1, 0.58 + seed * 0.08] : FACADES[Math.floor(seed * FACADES.length)];
     var u = 0, n = r.length;
@@ -110,7 +117,7 @@
       u += L;
     }
     var roof = [col[0] * 0.62, col[1] * 0.62, col[2] * 0.64];
-    var t = triangulate(r);
+    var t = triangulate(r, strict, mesh.limit);
     for (var k = 0; k < t.length; k += 3) for (var m = 0; m < 3; m++) { var p = r[t[k + m]]; mesh.vert(p[0], base + h, p[1], 0, 1, 0, p[0], p[1], roof, 2, h, seed); }
   }
 
@@ -612,12 +619,8 @@
   function setBeacons(p) { if (applyBeacons) applyBeacons(p); else pendingBeacons = p; }
   function setWeather(w) { if (applyWeather) applyWeather(w); else pendingWeather = w; }
 
-  function mount(canvas, spec) {
-    var gl = canvas.getContext('webgl', { antialias: true }) || canvas.getContext('experimental-webgl');
-    var state = { x: 0, y: 1.7, z: 0, yaw: 0, pitch: -0.04, mode: 'walk', frames: 0, triangles: 0, glError: null, blocked: 0, nearest: null };
-    window.__chandraCity = { state: function () { return Object.assign({}, state, { buildings: (spec.buildings || []).length, signs: (spec.signs || []).length }); }, press: press, setMode: function (m) { state.mode = m; if (typeof updateMode === 'function') updateMode(); } };
-    if (!gl) { state.glError = 'no WebGL'; return; }
-    var B = spec.buildings || [], R = spec.roads || [];
+  function prepareGround(spec) {
+    var B = spec.buildings || [];
     // the real ground (spec.ground: heights in metres above the city's lowest point), or flat when there is none
     var grid = spec.ground && spec.ground.h && spec.ground.size > 1 ? { size: spec.ground.size, halfM: spec.ground.halfM, h: spec.ground.h.slice() } : null;
     var ext = spec.radiusM || 600;
@@ -629,7 +632,6 @@
       var i = Math.floor(fx), j = Math.floor(fz), u = fx - i, w = fz - j, h = grid.h;
       return (h[j * n + i] * (1 - u) + h[j * n + i + 1] * u) * (1 - w) + (h[(j + 1) * n + i] * (1 - u) + h[(j + 1) * n + i + 1] * u) * w;
     }
-    var mountStart = performance.now();
     // the grid points inside an outline, by scanline (one pass per row; testing every point against a bay's thousands
     // of vertices kept the Pike Place Market page from loading within 20 s)
     function eachInside(ring, fn) {
@@ -657,6 +659,51 @@
     }
     var greens = (spec.green || []).map(function (r) { return { ring: r }; });
     B.forEach(function (b) { var lo = Infinity; b.ring.forEach(function (p) { lo = Math.min(lo, G(p[0], p[1])); }); b.base = isFinite(lo) ? lo : 0; });
+    return { grid: grid, ext: ext, G: G, bbox: bbox, waters: waters, greenAt: greenAt, greens: greens };
+  }
+
+  function staticMeshes(spec, ground, aoWall, limit, strict) {
+    var meshes = { ground: new Mesh(limit), buildings: new Mesh(limit), roads: new Mesh(limit), water: new Mesh(limit), green: new Mesh(limit) };
+    var ext = ground.ext, G = ground.G, R = spec.roads || [];
+    flat(meshes.ground, [[-ext * 1.6, -ext * 1.6], [ext * 1.6, -ext * 1.6], [ext * 1.6, ext * 1.6], [-ext * 1.6, ext * 1.6]].reverse(), -0.5, PAVED, 0, strict);
+    if (ground.grid) terrain(meshes.ground, ground.grid, ground.greenAt);
+    else ground.greens.forEach(function (g) { flat(meshes.green, g.ring, 0, PARK, 5, strict); });
+    ground.waters.forEach(function (w) { flat(meshes.water, w.ring, w.level + 0.02, [0.15, 0.35, 0.45], 6, strict); });
+    R.forEach(function (r) { if (!r.path) strip(meshes.roads, r.line, r.w + 4.5, 0.04, [0.62, 0.61, 0.58], 4, G); });
+    R.forEach(function (r) { if (r.path) strip(meshes.roads, r.line, r.w, 0.05, [0.7, 0.68, 0.62], 4, G); else strip(meshes.roads, r.line, r.w, 0.06, [0.2, 0.2, 0.22], 3, G); });
+    R.forEach(function (r) { if (r.major) strip(meshes.roads, r.line, 0.25, 0.08, [0.95, 0.8, 0.2], 7, G); });
+    (spec.buildings || []).forEach(function (b, i) { building(meshes.buildings, b, i + 1, aoWall, strict); });
+    return meshes;
+  }
+
+  function exportStatic(spec, maxVertices) {
+    var limit = { vertices: 0, max: maxVertices, fallbacks: 0 };
+    var meshes = staticMeshes(spec, prepareGround(spec), null, limit, false), result = {};
+    Object.keys(meshes).forEach(function (category) {
+      var v = meshes[category].v, grouped = new Map();
+      for (var i = 0; i < v.length; i += 42) {
+        var color = [v[i + 8], v[i + 9], v[i + 10]], key = color.join(',');
+        var mesh = grouped.get(key);
+        if (!mesh) { mesh = { vertices: [], indices: [], color: color }; grouped.set(key, mesh); }
+        for (var j = 0; j < 3; j++) {
+          var off = i + j * 14;
+          mesh.indices.push(mesh.vertices.length);
+          mesh.vertices.push([v[off], v[off + 1], v[off + 2]]);
+        }
+      }
+      result[category] = Array.from(grouped.values());
+    });
+    return { geometry: result, fallbacks: limit.fallbacks };
+  }
+
+  function mount(canvas, spec, geometryHash) {
+    var gl = canvas.getContext('webgl', { antialias: true }) || canvas.getContext('experimental-webgl');
+    var state = { x: 0, y: 1.7, z: 0, yaw: 0, pitch: -0.04, mode: 'walk', frames: 0, triangles: 0, glError: null, blocked: 0, nearest: null };
+    window.__chandraCity = { state: function () { return Object.assign({}, state, { buildings: (spec.buildings || []).length, signs: (spec.signs || []).length }); }, press: press, setMode: function (m) { state.mode = m; if (typeof updateMode === 'function') updateMode(); } };
+    if (!gl) { state.glError = 'no WebGL'; return; }
+    var B = spec.buildings || [], R = spec.roads || [], ground = prepareGround(spec);
+    var grid = ground.grid, ext = ground.ext, G = ground.G, bbox = ground.bbox, waters = ground.waters, greenAt = ground.greenAt, greens = ground.greens;
+    var mountStart = performance.now();
 
     // ── baked ambient occlusion: how much sky each wall, street and patch of ground sees, once at load ──────────────
     // A 2 m grid holds the top of the tallest building in each cell. From a point, look out along a few directions
@@ -715,15 +762,8 @@
       }
     }
     // solid: the ground, buildings, signs (depth-tested); over: water and streets laid on the ground (drawn after it)
-    var groundM = new Mesh(), solidM = new Mesh(), overM = new Mesh();
-    flat(groundM, [[-ext * 1.6, -ext * 1.6], [ext * 1.6, -ext * 1.6], [ext * 1.6, ext * 1.6], [-ext * 1.6, ext * 1.6]].reverse(), -0.5, [0.42, 0.42, 0.4], 0);
-    if (grid) terrain(groundM, grid, greenAt);
-    else greens.forEach(function (g) { flat(overM, g.ring, 0, [0.3, 0.47, 0.26], 5); });
-    waters.forEach(function (wtr) { flat(overM, wtr.ring, wtr.level + 0.02, [0.15, 0.35, 0.45], 6); });
-    R.forEach(function (r) { if (!r.path) strip(overM, r.line, r.w + 4.5, 0.04, [0.62, 0.61, 0.58], 4, G); });
-    R.forEach(function (r) { if (r.path) strip(overM, r.line, r.w, 0.05, [0.7, 0.68, 0.62], 4, G); else strip(overM, r.line, r.w, 0.06, [0.2, 0.2, 0.22], 3, G); });
-    R.forEach(function (r) { if (r.major) strip(overM, r.line, 0.25, 0.08, [0.95, 0.8, 0.2], 7, G); });
-    B.forEach(function (b, i) { building(solidM, b, i + 1, LIGHTING ? aoWall : null); });
+    var statics = staticMeshes(spec, ground, LIGHTING ? aoWall : null), groundM = statics.ground, solidM = statics.buildings, overM = new Mesh();
+    overM.v = statics.green.v.concat(statics.water.v, statics.roads.v);
     // signs: a two-sided board on a post, facing the nearest street
     var signs = (spec.signs || []).slice(0, 160), atlas = signs.length ? signAtlas(signs) : null;
     var segs = [];
@@ -1351,6 +1391,7 @@
     function setPose(p) { state.x = p.x; state.y = p.y; state.z = p.z; state.yaw = p.yaw; state.pitch = p.pitch; if (p.mode) state.mode = p.mode; }
     function recordSample(now) {
       var r = take.recording, t = (now - r.at) / 1000;
+      if (t < 0) return;
       if (r.frames.length && t - r.frames[r.frames.length - 1][0] < 1 / 60) return;
       r.frames.push([+t.toFixed(4), +state.x.toFixed(3), +state.y.toFixed(3), +state.z.toFixed(3), +state.yaw.toFixed(5), +state.pitch.toFixed(5)]);
     }
@@ -1360,6 +1401,7 @@
       if (!r || r.frames.length < 2) return null;
       var w = canvas.clientWidth, h = canvas.clientHeight;
       take.last = { kind: 'chandra-take', version: 1, page: location.pathname, fov: FOV, aspect: +(w / Math.max(1, h)).toFixed(4), mode: r.from.mode, durationS: r.frames[r.frames.length - 1][0], frames: r.frames };
+      if (geometryHash) take.last.geometry_sha256 = geometryHash;
       state.takes = (state.takes || 0) + 1; offerDownload(take.last);
       return take.last;
     }
@@ -1381,7 +1423,12 @@
     var dock = document.getElementById('dock');
     takeEl.style.cssText = (dock ? 'position:static;' : 'position:fixed;left:12px;bottom:12px;z-index:5;') + 'font:13px system-ui,sans-serif;color:#fff;background:rgba(0,0,0,.55);padding:6px 10px;border-radius:8px;pointer-events:auto';
     (dock || document.body).appendChild(takeEl);
-    var takeLink = null;
+    var takeLink = null, takeTextButton = null;
+    var takeText = document.createElement('textarea');
+    takeText.setAttribute('aria-label', 'Recorded take JSON');
+    takeText.readOnly = true;
+    takeText.style.cssText = 'display:none;width:min(420px,80vw);height:90px;font:11px monospace';
+    (dock || document.body).appendChild(takeText);
     function offerDownload(tk) {
       try {
         if (takeLink) URL.revokeObjectURL(takeLink.href);
@@ -1390,6 +1437,12 @@
         takeLink.download = 'take-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
         takeLink.textContent = 'Save take (' + tk.durationS.toFixed(1) + ' s)'; takeLink.style.color = '#ffd166'; takeLink.style.marginLeft = '8px';
       } catch (e) { takeLink = null; }
+      takeText.value = JSON.stringify(tk);
+      takeText.style.display = 'none';
+      takeTextButton = document.createElement('button');
+      takeTextButton.textContent = 'Show take JSON';
+      takeTextButton.style.marginLeft = '8px';
+      takeTextButton.onclick = function () { takeText.style.display = 'block'; takeText.focus(); takeText.select(); };
     }
     var hudKey = '';
     function updateTakeHud(now) {
@@ -1399,7 +1452,9 @@
         : 'R record a camera take · P reset pose';
       var key = text.replace(/[\d.]+ s/g, '') + (take.recording || take.playing ? Math.floor(now / 100) : '') + (takeLink ? takeLink.href : '');
       if (key === hudKey) return; hudKey = key;
-      takeEl.textContent = text; if (takeLink && !take.recording) takeEl.appendChild(takeLink);
+      takeEl.textContent = text;
+      if (!take.recording && takeLink) takeEl.appendChild(takeLink);
+      if (!take.recording && takeTextButton) takeEl.appendChild(takeTextButton);
     }
     addEventListener('keydown', function (e) {
       if (e.repeat) return;
@@ -1479,5 +1534,5 @@
     requestAnimationFrame(frame);
   }
 
-  window.ChandraCity = { mount: mount, triangulate: triangulate, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals, setBeacons: setBeacons, setStructures: setStructures, setFigures: setFigures, setWorks: setWorks, setCouriers: setCouriers, gridRoute: gridRoute };
+  window.ChandraCity = { mount: mount, triangulate: triangulate, exportStatic: exportStatic, makeTraffic: makeTraffic, weatherLook: weatherLook, setWeather: setWeather, setSignals: setSignals, setBeacons: setBeacons, setStructures: setStructures, setFigures: setFigures, setWorks: setWorks, setCouriers: setCouriers, gridRoute: gridRoute };
 })();
