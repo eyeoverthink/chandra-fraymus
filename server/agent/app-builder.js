@@ -487,6 +487,42 @@ export async function snapshotSources(cwd) {
   await walk(cwd, '');
   return out;
 }
+// R10 (bench 2026-12-09, url-shortener and csv-import on qwen3:14b): the model wrote a test file whose line breaks
+// were the two characters `\` `n` ("\ndescribe(...)"), so it did not parse and was put back, leaving 0 usable tests.
+/**
+ * A source whose line breaks were written as literal `\n` / `\r\n` / `\t` escapes, with those turned into real ones;
+ * null when the source doesn't look like that (at least 3 literal `\n`, and one at a line start or more of them than
+ * real line breaks). The caller keeps the result only if it then parses.
+ */
+export function unescapeLiteralNewlines(source) {
+  const s = String(source ?? '');
+  const literal = (s.match(/\\n/g) ?? []).length;
+  if (literal < 3) return null;
+  const real = (s.match(/\n/g) ?? []).length;
+  if (!(literal > real || /(^|\n)[ \t]*\\n/.test(s))) return null;
+  return s.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\\t/g, '\t');
+}
+/**
+ * Try unescapeLiteralNewlines on each unparseable JS file; keep a rewrite only if the file then parses, else put the
+ * original back. Returns the files repaired (they need no restore).
+ */
+export async function repairEscapedNewlines(cwd, files, { checkSyntax = defaultCheckSyntax } = {}) {
+  const repaired = [];
+  for (const rel of files) {
+    if (!/\.[cm]?js$/i.test(rel)) continue;
+    const absolute = path.join(cwd, ...rel.split('/'));
+    const inside = path.relative(cwd, absolute);
+    if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) continue;
+    let source;
+    try { if ((await fs.lstat(absolute)).isSymbolicLink()) continue; source = await fs.readFile(absolute, 'utf8'); } catch { continue; }
+    const fixed = unescapeLiteralNewlines(source);
+    if (fixed == null) continue;
+    await fs.writeFile(absolute, fixed);
+    if ((await checkSyntax(absolute)).ok) repaired.push(rel);
+    else await fs.writeFile(absolute, source);
+  }
+  return repaired;
+}
 /**
  * Put files back to their content in `before` (a snapshotSources map); a file that was not there before is removed.
  * Never writes through a link: a file that is now a symlink is removed and not recreated. Returns what was done per file.
@@ -1353,6 +1389,18 @@ Write every file the milestone lists. Write complete, working code with no place
       if (run.status !== 'completed') verification.problems.unshift(`the agent run ${run.status}${run.error?.code ? ` (${run.error.code}: ${String(run.error.message ?? '').slice(0, 200)})` : ''}`);
       // r7 P1: a changed file that does not parse is put back before anything is committed; the error goes to the next attempt
       let restored = [];
+      // R10: a file whose line breaks were written as literal "\n" is repaired (kept only if it then parses), not reverted
+      if (verification.parseFailures?.length) {
+        let unescaped = [];
+        try { unescaped = await repairEscapedNewlines(cwd, verification.parseFailures.map(f => f.file), { checkSyntax }); } catch { unescaped = []; }
+        if (unescaped.length) {
+          verification.parseFailures = verification.parseFailures.filter(f => !unescaped.includes(f.file));
+          verification.problems = verification.problems.filter(p => !unescaped.some(f => p.startsWith(`${f} does not parse:`)));
+          verification.ok = verification.problems.length === 0;
+          for (const file of unescaped) (verification.warnings ??= []).push(`${file} had its line breaks written as literal "\\n"; the builder turned them into real line breaks and it now parses`);
+          (result.repairs ??= []).push(...unescaped.map(file => ({ kind: 'escaped_newlines', file, milestone: milestone.index })));
+        }
+      }
       if (verification.parseFailures?.length) {
         restored = (await restoreSources(cwd, verification.parseFailures.map(f => f.file), beforeSources))
           .map(r => ({ ...r, error: verification.parseFailures.find(f => f.file === r.file)?.error ?? null }));
