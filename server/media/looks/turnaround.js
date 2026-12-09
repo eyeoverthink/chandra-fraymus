@@ -63,6 +63,17 @@ export function bleedGuard(description) {
   return { emphasis, negative: [...new Set(negative)] };
 }
 
+// 2026-12-09 (Ines Halden's sheet): ComfyUI reads a long prompt in 77-token chunks and later chunks weigh less, so an
+// outfit written after a long face description ("charcoal overshirt over a cream knit") came out plain black. For a
+// character with answers, what must show leads the prompt: presentation and age, the outfit with its colours, hair, build.
+function leadOf(c) {
+  const a = c?.answers || {}, v = k => String(a[k] || '').trim();
+  if (c?.kind !== 'character' || !(v('outfit') || v('hair'))) return '';
+  const who = [v('presentation').toLowerCase(), v('age') && `aged ${v('age')}`].filter(Boolean).join(', ');
+  const parts = [who, v('outfit') && `wearing ${v('outfit')}`, v('hair') && `${v('hair')} hair`.replace(/ hair hair$/i, ' hair'), v('build')].filter(Boolean);
+  return parts.length ? `${parts.join('; ')}. ` : '';
+}
+
 /** One full-body front portrait (one person, one picture): what SDXL paints reliably, and what the turn starts from. */
 export function frontPrompt(c) {
   const [body] = sheetPrompts(c), hair = describedHair(c.description), guard = bleedGuard(c.description);
@@ -70,7 +81,7 @@ export function frontPrompt(c) {
   const wearing = guard.emphasis.length ? ` Wearing ${guard.emphasis.join(', ')}.` : '';
   return { role: 'body', width: 704, height: 1216, steps: 30,
     negative: body.negative.replace(', frames, borders, panels, split screen, collage, photo prints, grid lines', ', frame, border, several people, two people, sitting, seated, chair, stool, kneeling') + (guard.negative.length ? `, ${guard.negative.join(', ')}` : ''),
-    prompt: `full-body studio photograph of ${c.kind === 'product' ? `the ${c.description}` : `one person: ${c.description}`}, a real person, standing straight and facing the camera, arms relaxed, the whole body from head to feet in the frame with space above the head.${wearing}${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 50mm lens` };
+    prompt: `full-body studio photograph of ${c.kind === 'product' ? `the ${c.description}` : `one person: ${leadOf(c)}${c.description}`}, a real person, standing straight and facing the camera, arms relaxed, the whole body from head to feet in the frame with space above the head.${wearing}${hairNote} ${BACKDROP}, realistic photograph, natural skin texture, 50mm lens` };
 }
 
 // ── cutting a sheet into its figures ─────────────────────────────────────────────────────────────────────────
