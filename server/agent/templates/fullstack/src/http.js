@@ -29,7 +29,10 @@ export async function readJson(req) {
   return value;
 }
 
+// A second reply on the same request is ignored, so a handler that forgot `return` after answering
+// doesn't crash with ERR_HTTP_HEADERS_SENT.
 export function sendJson(res, status, body, headers = {}) {
+  if (res.headersSent || res.writableEnded) return;
   const text = JSON.stringify(body ?? null);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(text), ...headers });
   res.end(text);

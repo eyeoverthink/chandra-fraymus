@@ -59,8 +59,9 @@ export async function readJson(req) {
   try { return JSON.parse(raw); } catch { throw Object.assign(new Error('invalid JSON'), { status: 400 }); }
 }
 
-/** Send a JSON reply with a status code. */
+/** Send a JSON reply with a status code. A second reply on the same request is ignored, so a handler that forgot \`return\` after answering doesn't crash with ERR_HTTP_HEADERS_SENT. */
 export function sendJson(res, status, body) {
+  if (res.headersSent || res.writableEnded) return;
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(body === undefined ? '' : JSON.stringify(body));
 }
