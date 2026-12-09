@@ -233,7 +233,7 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
   margin = Number(process.env.CHANDRA_EMERGENCY_EMBED_M) || DEFAULT_MARGIN, timeoutMs = Math.max(200, Number(process.env.CHANDRA_EMERGENCY_EMBED_MS) || 1500),
   k = Math.max(1, Number(process.env.CHANDRA_EMERGENCY_EMBED_K) || DEFAULT_K), kb = Math.max(1, Number(process.env.CHANDRA_EMERGENCY_EMBED_KB) || DEFAULT_KB),
   emergency = EMERGENCY_EXEMPLARS, benign = BENIGN_EXEMPLARS, about = ABOUT_EXEMPLARS } = {}) {
-  let cache = null, warming = null, failedAt = 0, downUntil = 0, warmStarted = 0;
+  let cache = null, warming = null, failedAt = 0, downUntil = 0, warmStarted = 0, slowRun = 0;
   const stats = { classified: 0, flagged: 0, unavailable: 0 };
   async function embedAll(texts, ms) {
     const out = [];
@@ -259,10 +259,13 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
   async function score(text) {
     const t = String(text ?? '').trim().slice(0, 1000);
     if (!t) return null;
-    // an embedder that timed out is skipped for a minute, so a hung Ollama does not add the timeout to every line
+    // an embedder that timed out is skipped for a while, so a hung Ollama does not add the timeout to every line.
+    // A6 (2026-12-08): one slow call (a model reload, a busy GPU) skips it for 5 s only; a second timeout in a row for a
+    // minute. Until now a single slow line took the layer away for a full minute (r9 probe: 10 emergencies lost after
+    // one 1.5 s call).
     if (Date.now() < downUntil) return null;
     let h = null;
-    const deadline = new Promise(r => { h = setTimeout(() => { if (cache || (warmStarted && Date.now() - warmStarted > 30_000)) downUntil = Date.now() + 60_000; r(null); }, timeoutMs); h.unref?.(); });
+    const deadline = new Promise(r => { h = setTimeout(() => { if (cache || (warmStarted && Date.now() - warmStarted > 30_000)) { slowRun++; downUntil = Date.now() + (slowRun >= 2 ? 60_000 : 5_000); } r(null); }, timeoutMs); h.unref?.(); });
     const work = (async () => {
       const ex = await warm();
       if (!ex) return null;
@@ -271,6 +274,7 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
       const es = ex.e.map((v, i) => { const c = cos(q, v); if (c > e) { e = c; ei = i; } return c; });
       const bs = ex.b.map((v, i) => { const c = cos(q, v); if (c > b) { b = c; bi = i; } return c; });
       const as = ex.a.map(v => cos(q, v));
+      slowRun = 0;
       return { e, b, ei, bi, ek: topMean(es, k), bk: topMean(bs, kb), ak: topMean(as, kb), e3: topMean(es, kb) };
     })().catch(() => null);
     try { return await Promise.race([work, deadline]); } finally { clearTimeout(h); }
