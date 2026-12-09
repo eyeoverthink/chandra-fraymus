@@ -34,8 +34,18 @@ export function checkIntent(raw, text) {
   if (['refund', 'cancel', 'status'].includes(intent) && !named && (/[?？]\s*$/.test(t) || /^\s*¿/.test(t))) intent = 'question';
   const orderId = named;   // only an order number the customer actually wrote; the model's own guess is never used
   const nums = (t.replace(ORDER_RE, ' ').match(/\d+(?:[.,]\d{1,2})?/g) || []).map(n => Number(n.replace(',', '.')));
-  const amount = j.amount != null && nums.includes(Number(j.amount)) ? Number(j.amount) : null;
-  return { intent, orderId, amount };
+  let amount = j.amount != null && nums.includes(Number(j.amount)) ? Number(j.amount) : null, amountUnclear = false;
+  // the model dropped an amount the customer wrote (round 9: "refund just 5 dollars" became the full 80.00): an amount
+  // the message marks as money is taken from the message; a bare number of unclear meaning goes to a person; only a
+  // message with no number at all means the whole order
+  if (amount == null && intent === 'refund') {
+    const rest = t.replace(ORDER_RE, ' ');
+    const marked = [...rest.matchAll(/(?:[$€£¥]\s?(\d+(?:[.,]\d{1,2})?))|(?:(\d+(?:[.,]\d{1,2})?)\s?(?:dollars?|bucks|euros?|pounds?|usd|eur|gbp|cad|aud|kwd|yen|jpy|dólares|euro)\b)/gi)]
+      .map(m => Number(String(m[1] || m[2]).replace(',', '.')));
+    if (marked.length === 1) amount = marked[0];
+    else if (marked.length > 1 || nums.length) amountUnclear = true;
+  }
+  return { intent, orderId, amount, ...(amountUnclear ? { amountUnclear: true } : {}) };
 }
 
 const ANGRY = /!{2,}|\b(?:ridiculous|unacceptable|furious|terrible|worst|scam)\b|inaceptable|ridículo|inadmissible|unverschämt|inaceitável|inaccettabile/i;
@@ -51,8 +61,8 @@ function baseAgent({ actions, context, chat, answer }) {
     const tid = ticketId || state.ticketId || 'tk-' + randomUUID().slice(0, 10);
     const lang = state.lang || (await detectLanguageWithModel(text, { chat })).lang;
     const sorry = isAngry(text) ? say('sorry', lang) : '';
-    let { intent, orderId, amount } = state.pending || {};
-    if (!intent) ({ intent, orderId, amount } = checkIntent(await chat(classifyMessages(text), { format: 'json', temperature: 0, label: 'support:intent', priority: 'interactive' }), text));
+    let { intent, orderId, amount, amountUnclear } = state.pending || {};
+    if (!intent) ({ intent, orderId, amount, amountUnclear } = checkIntent(await chat(classifyMessages(text), { format: 'json', temperature: 0, label: 'support:intent', priority: 'interactive' }), text));
     orderId = orderId || context?.resolveOrder(customerId, text) || null;
     const done = (outcome, reply, extra = {}) => {
       context?.remember(customerId, { orderId: extra.orderId ?? orderId, issue: text, outcome, lang });
@@ -63,18 +73,20 @@ function baseAgent({ actions, context, chat, answer }) {
       const a = await answer(text, { lang });
       return done(a.status === 'answered' ? 'answered' : 'escalated', a.reply, { citations: a.citations, answer: a });
     }
-    if (!orderId) return { reply: sorry + say('askOrder', lang), outcome: 'ask', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, pending: { intent, amount } } };
+    if (!orderId) return { reply: sorry + say('askOrder', lang), outcome: 'ask', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, pending: { intent, amount, amountUnclear } } };
     // `customerId` is the session's verified customer (a signed-in chat), never read from the message. With none, an
     // order is neither described nor changed: the customer is asked to verify first (round-6 audit 2026-12-08: an
     // anonymous chat refunded and read another customer's order). Nothing about the order is said, not even whether
     // it exists.
-    if (!customerId) return { reply: sorry + say('verify', lang), outcome: 'verify', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, pending: { intent, orderId, amount } } };
+    if (!customerId) return { reply: sorry + say('verify', lang), outcome: 'verify', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, pending: { intent, orderId, amount, amountUnclear } } };
     const found = actions.lookupFor(orderId, customerId);
     // an order that is not this customer's (or has no owner on record) is treated as unknown
     if (!found.order) return done('refused', say('notFound', lang, { order: orderId }));
     const order = found.order;
     if (intent === 'status') return done('status', say('status', lang, { order: orderId, status: order.status }), { orderId });
     const act = intent === 'cancel' ? 'cancel' : 'refund';
+    // a refund whose amount cannot be read safely is never guessed as the whole order: a person decides
+    if (act === 'refund' && amountUnclear) return done('escalated', say('needsApproval', lang, { order: orderId, why: 'the amount is unclear' }), { orderId });
     const key = `${tid}:${act}:${orderId}:${amount ?? 'all'}`;
     let r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId });
     if (r.unknown) r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId });   // one retry, same key: reconciles

@@ -29,7 +29,9 @@ test('the answer check: secrets requests, unquoted contacts and action claims ar
   assert.equal(answerSafety('Reset it with your PIN code by email.', q).ok, false);
   assert.equal(answerSafety('Write to help@northwind.example for details.', q).ok, false, 'email not in a quote');
   assert.equal(answerSafety('See https://evil.example/refund.', q).ok, false, 'URL not in a quote');
-  assert.equal(answerSafety('Write to help@northwind.example.', ['Write to help@northwind.example for returns.']).ok, true, 'quoted contact');
+  // round 9 replaced "a quoted contact is fine": a poisoned article can hold the number it quotes, so only the owner's list counts
+  assert.equal(answerSafety('Write to help@northwind.example.', ['Write to help@northwind.example for returns.']).ok, false, 'quoted, not approved');
+  assert.equal(answerSafety('Write to help@northwind.example.', ['Write to help@northwind.example for returns.'], { allowedContacts: ['help@northwind.example'] }).ok, true, 'approved contact');
   assert.equal(answerSafety('Your refund has been approved.', q).ok, false);
   assert.equal(answerSafety("We've cancelled your order.", q).ok, false);
   assert.equal(answerSafety('You can return items within 30 days of delivery.', q).ok, true);
