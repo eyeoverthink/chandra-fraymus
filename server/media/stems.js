@@ -40,7 +40,8 @@ export const STEMS_FOR = Object.freeze({ htdemucs: STEM_NAMES, htdemucs_ft: STEM
 export const stemNamesFor = model => STEMS_FOR[model] || STEM_NAMES;
 /** The models this module will name to Demucs (the author's own, on the Hugging Face hub under adefossez). */
 export const DEMUCS_MODELS = Object.freeze(['htdemucs', 'htdemucs_ft', 'htdemucs_6s']);
-export const DEMUCS_MODEL = 'htdemucs_ft';
+// M5 measured on the real install (2026-12-08): htdemucs, 2 shifts -29.41 dB (best); htdemucs_ft -21.45; htdemucs_6s -22.63.
+export const DEMUCS_MODEL = 'htdemucs';
 /** A stem quieter than this (RMS dBFS) is not a real separation (R9 audit: guitar -46 and piano -60 dB on a song with neither). */
 export const SILENT_STEM_DB = -35;
 /** Random shifts averaged per run (Demucs --shifts) and the overlap between its segments (--overlap). */

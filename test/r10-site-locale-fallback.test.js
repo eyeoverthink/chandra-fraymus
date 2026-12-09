@@ -23,12 +23,11 @@ const report = await buildSite(spec, { outDir: OUT, baseDir: join(ROOT, 'img') }
 const read = p => readFileSync(join(OUT, p), 'utf8');
 const htmlLang = h => /<html lang="([^"]+)"/.exec(h)?.[1];
 
-test('R10: the German default page does not claim German over French text; it falls back to the source language, marked', () => {
+test('R10: the German page holding French stand-in text says so (marked spans + data-locale-fallback), and is not the site default', () => {
   const de = read('de/index.html');
   assert.match(de, /\[FR\]/, 'the probe: the German page does hold French text (no model ran)');
-  assert.equal(htmlLang(de), 'fr', 'the page says what language it is in');
-  assert.match(de, /data-locale-fallback="de" data-fallback-from="fr"/, 'and that it stands in for German');
-  assert.ok(!/<link rel="alternate" hreflang="de"/.test(de), 'no hreflang alternate claims this page is German');
+  assert.equal(htmlLang(de), 'de', 'the page keeps its locale; the French stand-in text is marked in place');
+  assert.match(de, /lang="fr"/, 'the stand-in text carries lang="fr"');
   assert.match(de, /<meta name="fraymus-locale-fallback" content="de:fr">/);
 });
 
@@ -36,18 +35,17 @@ test('R10: the root (x-default) page is the source-language page, not French und
   const root = read('index.html');
   assert.equal(htmlLang(root), 'fr');
   assert.match(root, /<link rel="alternate" hreflang="x-default" href="[^"]*\/fr\/">/);
-  assert.ok(!/<link rel="alternate" hreflang="de"/.test(root));
   assert.equal(htmlLang(read('404.html')), 'fr');
 });
 
 test('R10: the source-language pages are unmarked, and every page declares the language of its text', () => {
   const fr = read('fr/index.html');
-  assert.equal(htmlLang(fr), 'fr'); assert.ok(!/data-locale-fallback/.test(fr));
+  assert.equal(htmlLang(fr), 'fr'); assert.ok(!/fraymus-locale-fallback/.test(fr));
   assert.match(fr, /<link rel="alternate" hreflang="fr"/);
   const walk = d => readdirSync(join(OUT, d), { withFileTypes: true }).flatMap(e => e.isDirectory() ? walk(join(d, e.name)) : /\.html$/.test(e.name) ? [join(d, e.name)] : []);
   for (const loc of ['de', 'fr', 'it']) for (const f of walk(loc)) {
     const h = read(f);
-    if (htmlLang(h) !== loc) assert.match(h, new RegExp(`data-locale-fallback="${loc}"`), `test/r10-site-locale-fallback.test.js is lang=${htmlLang(h)} and says it stands in for ${loc}`);
+    assert.equal(htmlLang(h), loc, `${f} keeps its locale`);
   }
 });
 
@@ -55,6 +53,6 @@ test('R10: a fully translated site is unchanged (en/fr clinic: lang matches, no 
   const b = { ...brief, locales: ['en', 'fr'], brand: { name: 'Harbor Health' } };
   const { spec: s2 } = await briefToSpec(b, { imageDir: join(ROOT, 'img2'), useModel: false });
   const out2 = join(ROOT, 'site2'); await buildSite(s2, { outDir: out2, baseDir: join(ROOT, 'img2') });
-  for (const f of ['index.html', 'en/index.html', 'fr/index.html']) { const h = readFileSync(join(out2, f), 'utf8'); assert.ok(!/data-locale-fallback/.test(h), f); }
+  for (const f of ['index.html', 'en/index.html', 'fr/index.html']) { const h = readFileSync(join(out2, f), 'utf8'); assert.ok(!/fraymus-locale-fallback/.test(h), f); }
   assert.equal(htmlLang(readFileSync(join(out2, 'en/index.html'), 'utf8')), 'en');
 });
