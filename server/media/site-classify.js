@@ -35,7 +35,7 @@
 const norm = s => String(s ?? '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[’']/g, "'");
 const textOf = v => (v == null ? '' : typeof v === 'string' ? v : typeof v === 'object' ? Object.values(v).map(textOf).join(' ') : String(v));
 
-export const SETTING_LABELS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'desert', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'forest', 'city', 'texture'];
+export const SETTING_LABELS = ['alpine', 'coastal', 'aegean', 'medina', 'canal', 'desert', 'savanna', 'japan', 'eurocity', 'heritage', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'forest', 'city', 'texture'];
 export const KIND_LABELS = ['hotel', 'lodge', 'ryokan', 'safari', 'spa', 'wine'];
 export const MIN_SCORE = 1.5;
 
@@ -59,6 +59,10 @@ const SUBJECT = {
   savanna: [W(/\b(safari|savann?ah?|game drives?|game lodge|game reserve|bush ?camp|tented camp|big five|wildlife)\b/)],
   japan: [W(/\b(ryokan|onsen|torii|minshuku|kaiseki|tatami|machiya)\b|旅館|温泉|鳥居/)],
   eurocity: [W(/\b(old town|altstadt|vieille ville|casco antiguo|centro storico)\b/, 1.5)],
+  // round 11: an old town or heritage quarter on a river (Hoi An, Hue, Luang Prabang, Malacca, Gion): lanterns, ochre walls,
+  // tiled roofs, wooden boats. Generic words, not a probe: the strong phrases name the thing, the weak ones need company
+  // ("old town" alone is as likely Prague, which stays eurocity: Europe's own countries skip these words, see EUROPE)
+  heritage: [W(/\b(ancient town|old quarter|historic (quarter|town|centre|center|district)|heritage (town|quarter|district|house|houses|shophouses?|city|site)|merchant (house|houses)|shophouses?|unesco)\b/), W(/\b(old town|heritage)\b/, 1.5), W(/\b(lanterns?|quarter)\b/, 1)],
   forest: [W(/\b(forests?|foret|bosque|wald|woods?|woodland|pines?|black forest|schwarzwald|redwoods?|taiga)\b/), W(/\b(lodges?|cabins?|lakeside|lake|lac|lago|highlands)\b/, 1.5)],
   city: [W(/\b(downtown|city centre|city center|centro|centre-ville|innenstadt|townhouse)\b/, 1.5)],
 };
@@ -82,13 +86,14 @@ const GAZ = {
   gulf: 'dubai|jumeirah|palm jumeirah|burj al arab|burj khalifa|dubai marina|abu dhabi|saadiyat|yas island|sharjah|ajman|ras al khaimah|fujairah:AE; doha|lusail|the pearl:QA; manama:BH; kuwait city:KW; jeddah|riyadh:SA',
   canal: 'amsterdam|utrecht|delft|leiden|haarlem|giethoorn:NL; bruges|brugge|ghent|gent:BE; venice|venezia|burano:IT; annecy:FR',
   savanna: 'maasai mara|masai mara|mara|serengeti|ngorongoro|tarangire|manyara|selous|nyerere|ruaha|arusha:TZ+KE; amboseli|tsavo|samburu|laikipia|narok|ol pejeta:KE; okavango|chobe|moremi|kalahari|maun:BW; etosha|damaraland:NA; kruger|sabi sand|timbavati|madikwe|pilanesberg|phinda:ZA; south luangwa:ZM; hwange|mana pools:ZW; bwindi:UG; akagera:RW',
-  japan: 'kyoto|hakone|nara|nikko|kanazawa|takayama|kamakura|beppu|kinosaki|miyajima|shirakawa-go|shirakawago|yufuin|kusatsu|atami|izu|koyasan|matsumoto|hida|gion:JP',
+  japan: 'kyoto|hakone|nara|nikko|kanazawa|takayama|kamakura|beppu|kinosaki|miyajima|shirakawa-go|shirakawago|yufuin|kusatsu|atami|izu|koyasan|matsumoto|hida:JP',
+  heritage: 'hoi an|hue|hue city:VN; luang prabang:LA; malacca|melaka|george town|georgetown:MY; lijiang|wuzhen|zhouzhuang|tongli:CN; kyoto gion|gion|pontocho|higashiyama:JP',
   eurocity: 'paris|lyon|bordeaux|strasbourg:FR; rome|roma|milan|milano|turin|torino|bologna|florence|firenze|verona|siena:IT; vienna|wien|salzburg:AT; prague|praha:CZ; budapest:HU; brussels|bruxelles:BE; madrid|barcelona|seville|sevilla|granada:ES; lisbon|lisboa|porto:PT; krakow:PL; ljubljana:SI; edinburgh:GB; dublin:IE; copenhagen|kobenhavn:DK; tallinn:EE; riga:LV',
   vineyard: 'franschhoek|stellenbosch|paarl|constantia|robertson|swartland|hemel-en-aarde:ZA; napa|napa valley|sonoma|healdsburg|willamette|walla walla|finger lakes|paso robles:US; barossa|barossa valley|margaret river|mclaren vale|yarra valley|hunter valley:AU; marlborough|central otago|martinborough:NZ; mendoza|cafayate:AR; casablanca valley|colchagua:CL; douro|douro valley|alentejo:PT; rioja|la rioja|ribera del duero|priorat|jerez:ES; chianti|montalcino|montepulciano|langhe|barolo|franciacorta|valpolicella:IT; champagne|epernay|reims|bourgogne|burgundy|beaune|saint-emilion|cognac|provence|chateauneuf-du-pape|alsace:FR; mosel|rheingau|pfalz:DE; wachau:AT; tokaj:HU; okanagan|niagara-on-the-lake:CA',
   fjord: 'geiranger|geirangerfjord|flam|aurland|balestrand|bergen|alesund|lofoten|hardanger|sognefjord|naeroyfjord|stavanger|lysefjord|tromso|olden|loen|ulvik|undredal|molde|andalsnes:NO; milford sound|fiordland:NZ; westfjords|isafjordur:IS',
   desert: 'phoenix|scottsdale|tucson|sedona|palm springs|las vegas|joshua tree|santa fe|albuquerque|el paso|death valley|moab:US; atacama|san pedro de atacama:CL; uluru|alice springs:AU',
   forest: 'black forest|schwarzwald:DE; lake district:GB; redwoods:US',
-  tropical: 'bali|ubud|canggu|seminyak|uluwatu|jimbaran|sanur|nusa dua|tegallalang|sidemen|munduk|lombok|gili|gili trawangan|komodo|labuan bajo|raja ampat:ID; phuket|koh samui|krabi|koh phangan|koh lanta|khao lak|koh tao:TH; langkawi|penang|tioman:MY; boracay|palawan|el nido|siargao|coron:PH; galle|mirissa|bentota|tangalle|ella|sigiriya|kandy:LK; hoi an|phu quoc|nha trang:VN; siem reap:KH; tulum|cancun|playa del carmen|holbox|bacalar|cozumel:MX; negril|montego bay|ocho rios|port antonio:JM; punta cana|samana|las terrenas:DO; soufriere|marigot bay|rodney bay:LC; grace bay|providenciales:TC; english harbour:AG; nevis|st kitts:KN; tamarindo|nosara|manuel antonio|arenal|monteverde|santa teresa:CR; bocas del toro:PA; zanzibar|stone town|nungwi|paje:TZ; honolulu|waikiki|maui|kauai|lahaina|wailea|kona|oahu:US; bora bora|moorea|tahiti:PF; seychelles|la digue|praslin|mahe:SC; maldives|male:MV',
+  tropical: 'bali|ubud|canggu|seminyak|uluwatu|jimbaran|sanur|nusa dua|tegallalang|sidemen|munduk|lombok|gili|gili trawangan|komodo|labuan bajo|raja ampat:ID; phuket|koh samui|krabi|koh phangan|koh lanta|khao lak|koh tao:TH; langkawi|penang|tioman:MY; boracay|palawan|el nido|siargao|coron:PH; galle|mirissa|bentota|tangalle|ella|sigiriya|kandy:LK; phu quoc|nha trang:VN; siem reap:KH; tulum|cancun|playa del carmen|holbox|bacalar|cozumel:MX; negril|montego bay|ocho rios|port antonio:JM; punta cana|samana|las terrenas:DO; soufriere|marigot bay|rodney bay:LC; grace bay|providenciales:TC; english harbour:AG; nevis|st kitts:KN; tamarindo|nosara|manuel antonio|arenal|monteverde|santa teresa:CR; bocas del toro:PA; zanzibar|stone town|nungwi|paje:TZ; honolulu|waikiki|maui|kauai|lahaina|wailea|kona|oahu:US; bora bora|moorea|tahiti:PF; seychelles|la digue|praslin|mahe:SC; maldives|male:MV',
   volcanic: 'myvatn|reykjahlid|blue lagoon|grindavik|landmannalaugar|hekla|thorsmork|vik|hveragerdi|geysir|reykholt|snaefellsnes:IS; azores|acores|sao miguel|furnas|sete cidades|ponta delgada|faial|pico|terceira:PT; rotorua|taupo|tongariro:NZ; kilauea|hawaii volcanoes|volcano village|hilo:US; lanzarote|timanfaya:ES; etna|stromboli:IT; arenal volcano:CR; bromo|ijen|kintamani|batur:ID',
   city: 'new york|manhattan|brooklyn|chicago|los angeles|san francisco|seattle|boston|houston|dallas|atlanta|miami|philadelphia|washington|portland|denver|minneapolis|detroit|new orleans:US; toronto|montreal|vancouver|quebec|ottawa|calgary:CA; london|manchester|birmingham|glasgow|liverpool|bristol:GB; berlin|munchen|munich|hamburg|frankfurt|cologne|koln|dusseldorf:DE; marseille:FR; zurich|geneva|geneve|basel:CH; stockholm|gothenburg:SE; oslo:NO; helsinki:FI; tokyo|osaka|yokohama:JP; seoul|busan:KR; singapore:SG; hong kong:HK; shanghai|beijing:CN; sydney|melbourne:AU; mexico city|ciudad de mexico|guadalajara|monterrey:MX; sao paulo|rio de janeiro:BR; buenos aires:AR; napoli|naples|venice:IT; valencia|bilbao:ES; warsaw|warszawa:PL; istanbul:TR; bangkok:TH; nairobi:KE; johannesburg:ZA; tel aviv:IL; taipei:TW',
 };
@@ -132,7 +137,12 @@ export function countrySetting(country, region) {
 }
 
 const PLACE_W = 5, PRIOR_W = 2, REGION_W = 2.5;
-const COMMON_WORD_PLACES = new Set(['nice', 'split', 'mara', 'kas', 'lagos', 'olden', 'loen', 'carmel', 'reims', 'provence', 'champagne', 'cognac', 'gion', 'izu', 'nara', 'robertson', 'riga', 'portland', 'washington', 'jasper', 'phoenix', 'ella', 'vik', 'pico', 'male', 'armed', 'nevis', 'kona', 'gili']);
+// a heritage town named outright is stronger than the country prior and the generic subject words around it (Hoi An's
+// "rice fields" and "beach", Kyoto's machiya)
+const PLACE_WEIGHT = { heritage: 8 };
+// Europe's own old towns are the eurocity scene (stone townhouses); the heritage words only count outside Europe
+const EUROPE = new Set('AL AD AT BY BE BA BG HR CY CZ DK EE FI FR DE GR HU IS IE IT XK LV LI LT LU MT MD MC ME NL MK NO PL PT RO RU SM RS SK SI ES SE CH UA GB UK VA'.split(' '));
+const COMMON_WORD_PLACES = new Set(['nice', 'split', 'mara', 'kas', 'lagos', 'olden', 'loen', 'carmel', 'reims', 'provence', 'champagne', 'cognac', 'gion', 'izu', 'nara', 'robertson', 'riga', 'portland', 'washington', 'jasper', 'phoenix', 'ella', 'vik', 'pico', 'male', 'armed', 'nevis', 'kona', 'gili', 'hue']);
 /**
  * Score every setting label for a set of text parts. parts: [{ text, weight }]; country / region: where the place is
  * (a place name from another country does not count). Returns { scores, evidence }.
@@ -154,10 +164,11 @@ export function scoreSettings(parts, { country, region } = {}) {
       // a place name that is also an everyday word ("nice", "split", "mara") counts only when written as a name
       if (COMMON_WORD_PLACES.has(p.name) && !new RegExp(`(?:^|[^\\p{L}])${p.name.charAt(0).toUpperCase()}${p.name.slice(1)}(?![\\p{L}])`, 'u').test(cased)) continue;
       if (cc && !p.countries.includes(cc)) { evidence.push(`(${p.name}: a ${p.countries.join('/')} place, not counted in ${cc})`); n = n.replace(p.re, ' '); continue; }
-      add(p.setting, PLACE_W * Math.max(weight, 0.8), `place "${p.name}"`);
+      add(p.setting, (PLACE_WEIGHT[p.setting] || PLACE_W) * Math.max(weight, 0.8), `place "${p.name}"`);
       n = n.replace(p.re, ' ');
     }
     for (const [label, feats] of Object.entries(SUBJECT)) for (const [re, w] of feats) {
+      if (label === 'heritage' && cc && EUROPE.has(cc)) continue;
       const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g');
       const hits = n.match(g);
       if (hits) add(label === 'desert' ? desertTo : label, w * weight * Math.min(2, hits.length), `"${hits[0].trim()}"`);
@@ -232,7 +243,7 @@ const PROTOTYPE = {
   aegean: 'whitewashed Greek island houses with blue domes above the Aegean sea', medina: 'a riad in a North African medina with courtyards, souks and palms',
   canal: 'gabled canal houses along the water in a Dutch or Flemish city', desert: 'an adobe house among cacti and red rock desert of the American Southwest',
   savanna: 'a tented safari camp on the African savanna with game drives and wildlife', japan: 'a Japanese ryokan inn with onsen hot springs, tatami and a torii gate',
-  eurocity: 'stone townhouses with iron balconies in an old European city', vineyard: 'a wine estate among vineyards with cellar tastings and rows of vines',
+  eurocity: 'stone townhouses with iron balconies in an old European city', heritage: 'a merchant house hotel in a lantern-lit old town beside a river with wooden boats, ochre walls and tiled roofs', vineyard: 'a wine estate among vineyards with cellar tastings and rows of vines',
   fjord: 'a hotel above a Norwegian fjord with steep cliffs, deep water and waterfalls', gulf: 'a modern beach resort on the Arabian Gulf with glass towers, dunes and dhows',
   tropical: 'a villa among palm trees, rice terraces and jungle on a tropical island beach', volcanic: 'a hotel on a black lava field with volcanoes, steaming geothermal pools and the northern lights',
   forest: 'a wooden lodge in a pine forest by a lake', city: 'a hotel in a busy modern city centre', texture: 'a small hotel',
