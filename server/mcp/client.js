@@ -118,6 +118,9 @@ export function mcpToolLabels(def, t) {
     group: `mcp:${def.name}`,
     description: `[${def.name}] ${t.description || t.name}`.slice(0, 1000),
     risk: adminSafe && declaredReadOnly ? 'safe' : 'approval',
+    // the allowlist (fleet/tool-select.js): an imported tool is free only when the admin lists it in `safeTools` AND its
+    // own server declares it read-only; `risk: 'safe'` alone no longer frees anything
+    ...(adminSafe && declaredReadOnly ? { readOnly: true } : {}),
     ...(destructive ? { destructive: true } : {}),
     mcpAnnotations: ann,
     ...(labels.length ? { labels } : {}),

@@ -55,7 +55,7 @@ test('the project list starts from the defaults when no file exists yet', () => 
 test('a simulated donation asks for approval only while an OBS overlay would show it to viewers', () => {
   const bridge = { clients: new Set(), broadcastArtifact() {} };
   const tool = createStreamingTools({ obsBridge: bridge, db: new Database(':memory:') }).find(t => t.name === 'streaming.simulate_donation');
-  assert.equal(needsApproval(tool, { donor_name: 'x', amount: 1 }), false, 'no overlay: agents test freely');
+  assert.equal(needsApproval(tool, { donor_name: 'x', amount: 1 }), true, 'round 11: a simulated donation is not a read, so it asks even with no overlay');
   bridge.clients.add({});
   assert.equal(needsApproval(tool, { donor_name: 'x', amount: 1 }), true, 'overlay connected: viewers would see it');
 });

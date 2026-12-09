@@ -150,12 +150,13 @@ export function reloadManifests() {
 }
 
 export function setFleetTools(tools) {
-  toolRegistry = tools;
+  toolRegistry = declareReadOnly(tools);
 }
 
 // Phase AC: runtime-registered tools (forged skills). Replace by name so a restore after retire
 // never leaves two entries; the registry stays a plain array that agentTools() filters.
 export function addFleetTools(tools) {
+  tools = declareReadOnly(tools);   // the reviewed list of read tools (read-only-tools.js): every other tool asks a person
   const names = new Set(tools.map(t => t.name));
   toolRegistry = [...toolRegistry.filter(t => !names.has(t.name)), ...tools];
   return toolRegistry.length;
@@ -272,6 +273,7 @@ function getManifest(id) {
 }
 
 import { narratedToolCall, recoverTextToolCall, nudgeMessage, unverifiedMessage, MAX_NARRATION_NUDGES } from './narration-guard.js';
+import { declareReadOnly } from './read-only-tools.js';
 import { needsApproval, selectToolsForRun, rankTools, isUntrustedSource, carriesDataOut, wrapUntrusted, RECIPIENT_PARAMS } from './tool-select.js';
 import { glossaryPins, glossaryBlock } from './glossary.js';
 import { tunable } from '../intelligence/tunables.js';
@@ -352,7 +354,7 @@ const runLoaded = new Map();   // runId -> Set of tool names the agent attached 
 const clipText = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 const DISCOVERY_TOOLS = [
   {
-    name: 'tools.search', group: 'discovery', risk: 'low',
+    name: 'tools.search', group: 'discovery', risk: 'low', readOnly: true,
     description: 'Search every shared tool in Chandra (not only the ones attached to this step) by what you need to do. Returns names, groups and descriptions. Attach one with tools.load to call it.',
     parameters: { type: 'object', properties: { query: { type: 'string', description: 'What you need to do, in words' }, limit: { type: 'integer', description: 'How many results (1–25, default 10)' } }, required: ['query'], additionalProperties: false },
     execute: async ({ args }, ctx) => {
@@ -365,7 +367,7 @@ const DISCOVERY_TOOLS = [
     },
   },
   {
-    name: 'tools.load', group: 'discovery', risk: 'low',
+    name: 'tools.load', group: 'discovery', risk: 'low', readOnly: true,
     description: 'Attach shared tools to this run by exact name (from tools.search), so you can call them from your next step.',
     parameters: { type: 'object', properties: { names: { type: 'array', items: { type: 'string' }, description: 'Exact tool names' } }, required: ['names'], additionalProperties: false },
     execute: async ({ args }, ctx) => {

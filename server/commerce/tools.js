@@ -134,7 +134,7 @@ export function createCommerceTools({ memoryBridge } = {}) {
       name: 'shopper.audit', network: 'external',
       group: 'shopper',
       risk: 'safe',
-      approvalWhen: args => !!args.autoApply,   // autoApply writes fixes to the live store
+      callGated: true, approvalWhen: args => !!args.autoApply,   // autoApply writes fixes to the live store
       description: 'Run all 4 mystery shopper agents against the store: Shopper → UX Auditor → Price Analyst → Report. Returns a full store audit. With autoApply it also changes the live store, which waits for a person to approve.',
       parameters: object({
         storeUrl: string(500, { description: 'Store URL to audit (defaults to configured store)' }),

@@ -25,11 +25,11 @@ export function createClinicTools({ appointments = null } = {}) {
   };
   const unapproved = { error: 'this change waits for a staff member to approve it; nothing was changed', needsApproval: true };
   return [
-    { name: 'clinic.appointment.find_slots', group: 'clinic', risk: 'safe', network: 'local',
+    { name: 'clinic.appointment.find_slots', group: 'clinic', risk: 'safe', readOnly: true, network: 'local',
       description: 'Find free appointment times at the clinic, optionally on one date (YYYY-MM-DD, the provider\'s local date) and for one provider. Times are shown in the provider\'s time zone.',
       parameters: { type: 'object', properties: { date: str(10, 'YYYY-MM-DD'), providerId: str(60, 'Provider id, if the patient asked for one'), limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false },
       execute: async ({ args }) => { const a = await store(); return { slots: a.findSlots({ date: args.date || null, providerId: args.providerId || null, limit: args.limit || 10 }), providers: a.providers() }; } },
-    { name: 'clinic.appointment.list', group: 'clinic', risk: 'safe', network: 'local',
+    { name: 'clinic.appointment.list', group: 'clinic', risk: 'safe', readOnly: true, network: 'local',
       description: "List the upcoming appointments of the patient this conversation is about (the verified patient only).",
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       execute: async (_call, ctx) => (ctx?.customerId ? { appointments: (await store()).list({ patientRef: String(ctx.customerId) }) } : { needsVerification: true, error: 'no verified patient on this conversation' }) },

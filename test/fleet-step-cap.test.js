@@ -40,7 +40,7 @@ const fleet = await import('../server/fleet/runtime.js');
 const routes = await import('../server/fleet/owned-routes-service.js');
 let calls = 0;
 fleet.initFleet({ broadcast: () => {} });
-fleet.addFleetTools([{ name: 'test.loop', group: 'output', description: 'loop step', parameters: { type: 'object', properties: { n: { type: 'number' } } }, risk: 'safe', execute: async () => { calls++; return { ok: true, n: calls }; } }]);
+fleet.addFleetTools([{ name: 'test.loop', group: 'output', description: 'loop step', parameters: { type: 'object', properties: { n: { type: 'number' } } }, risk: 'safe', readOnly: true, execute: async () => { calls++; return { ok: true, n: calls }; } }]);
 
 test('a run that hits the step cap ends incomplete, keeps its reply, and is not learned as a route example', async () => {
   routes.relearn();
