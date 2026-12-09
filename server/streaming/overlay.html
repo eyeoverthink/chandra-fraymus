@@ -138,7 +138,7 @@ function showNarration(n) {
     <div class="kind">${escHtml(n.kind || '')}${n.topic ? ' · ' + escHtml(n.topic) : ''}${n.engine ? ' · ' + escHtml(n.engine) : ''}</div>`;
   host.appendChild(card);
   requestAnimationFrame(() => card.classList.add('show'));
-  let holdMs = Number(n.durationMs) || 6000;
+  let holdMs = Math.min(60_000, Math.max(1000, Number(n.durationMs) || 6000));   // bounded (CodeQL resource-exhaustion)
   if (n.audioUrl) {
     try {
       const audio = new Audio(n.audioUrl);
@@ -154,7 +154,8 @@ function showArtifact(a) {
   const overlay = document.getElementById('overlay');
   const card = document.createElement('div');
   card.className = 'artifact-card';
-  const shortHash = (a.sha256 || '').slice(0, 16);
+  const shortHash = escHtml(String(a.sha256 || '').replace(/[^0-9a-f]/gi, '').slice(0, 16));
+  const cardId = String(a.id ?? '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);   // CodeQL js/xss: never raw message fields in HTML
   card.innerHTML = `
     <div class="stego-tag">${escHtml(a.stegoEmoji || '')}</div>
     <div class="card-header">
@@ -168,11 +169,11 @@ function showArtifact(a) {
       <div class="amount">$${Number(a.amount || 0).toFixed(2)}</div>
       ${a.message ? `<div class="message">${escHtml(a.message)}</div>` : ''}
       <div class="artifact-visual">
-        <canvas id="cv-${a.id}" width="64" height="64"></canvas>
+        <canvas id="cv-${cardId}" width="64" height="64"></canvas>
         <div class="artifact-meta">
           <div>WASM-bound &middot; Ed25519 signed</div>
           <div class="hash">${shortHash}...</div>
-          <div>${a.durationMs || 0}ms mint time</div>
+          <div>${Math.max(0, Math.round(Number(a.durationMs) || 0))}ms mint time</div>
         </div>
       </div>
     </div>
@@ -182,7 +183,7 @@ function showArtifact(a) {
     </div>
   `;
   overlay.appendChild(card);
-  if (a.pngBase64) renderPng(card.querySelector(`#cv-${a.id}`), a.pngBase64);
+  if (a.pngBase64) renderPng(card.querySelector(`#cv-${cardId}`), a.pngBase64);
   requestAnimationFrame(() => { card.classList.add('show'); });
   setTimeout(() => {
     card.classList.remove('show');
@@ -202,7 +203,7 @@ function renderPng(canvas, b64) {
   img.src = 'data:image/png;base64,' + b64;
 }
 
-function escHtml(s) { return String(s).replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' })[c]); }
+function escHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]); }
 
 // --- Living Organism Renderer ---
 let currentVisuals = null;

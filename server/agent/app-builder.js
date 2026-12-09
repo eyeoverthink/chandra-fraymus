@@ -945,7 +945,8 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
     if (!Number.isInteger(fixRounds) || fixRounds < 0 || fixRounds > 3) fail('invalid_request', 'fixRounds must be 0–3');
     if (typeof input.spec !== 'string' || input.spec.trim().length < 20 || input.spec.length > 20000) fail('invalid_request', 'spec must be 20–20000 characters');
     if (typeof input.project !== 'string') fail('invalid_request', 'project must be a workspace-relative folder name');
-    const project = allowedRelative(input.project.replace(/[\\/]+$/, '')).join('/');
+    let pe = input.project.length; while (pe > 0 && (input.project[pe - 1] === '/' || input.project[pe - 1] === '\\')) pe--;   // linear trim (CodeQL polynomial-redos)
+    const project = allowedRelative(input.project.slice(0, pe)).join('/');
     if (input.provider !== undefined && !['ollama', 'pool'].includes(input.provider)) fail('invalid_provider', 'Builds use local Ollama or the private model pool');
     if (input.model !== undefined && (typeof input.model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,199}$/.test(input.model))) fail('invalid_request', 'model must be an exact model name');
     const maxMilestones = input.maxMilestones ?? 4;

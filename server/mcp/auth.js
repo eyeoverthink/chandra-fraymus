@@ -561,7 +561,7 @@ export function installOAuthRoutes(app) {
     if (b.grant_type !== 'client_credentials') return err(400, 'unsupported_grant_type');
 
     let id = b.client_id, secret = b.client_secret;
-    const basic = /^Basic\s+(.+)$/i.exec(String(req.headers.authorization || ''));
+    const basic = /^Basic\s+(\S.*)$/i.exec(String(req.headers.authorization || ''));
     if (basic) {
       const [i, ...s] = Buffer.from(basic[1], 'base64').toString().split(':');
       id = decodeURIComponent(i);

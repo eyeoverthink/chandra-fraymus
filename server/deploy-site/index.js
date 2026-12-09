@@ -387,7 +387,9 @@ export function verifyDeploy(id) {
 export const SITES_ROOT = join(DATA_DIR, 'sites');
 export const EXPORT_ROOT = join(DATA_DIR, 'site-exports');
 export const REPO_ROOT = join(DATA_DIR, 'site-repos');
-const slug = s => String(s || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+/** Strip leading/trailing '-' in linear time (CodeQL js/polynomial-redos: /^-+|-+$/ is quadratic on long dash runs). */
+const trimDashes = s => { let a = 0, b = s.length; while (a < b && s[a] === '-') a++; while (b > a && s[b - 1] === '-') b--; return s.slice(a, b); };
+const slug = s => trimDashes(String(s || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-')).slice(0, 60);
 const inside = (root, p) => { const r = relative(resolve(root), resolve(p)); return r && !r.startsWith('..') && !isAbsolute(r); };
 
 /** Turn a route body's { site, target: { adapter, name, branch, … } } into confined absolute paths. */

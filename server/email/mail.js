@@ -69,7 +69,9 @@ export function ensureMailTables(database = db) {
 /** Pure: recipient list from a string or array, each checked; throws with the bad ones named. */
 export function parseRecipients(value) {
   const list = (Array.isArray(value) ? value : String(value || '').split(/[,;\n]/)).map(s => String(s).trim()).filter(Boolean);
-  const bad = list.filter(a => !EMAIL_RE.test(a.replace(/^.*<([^>]+)>$/, '$1')));
+  // "Name <a@b.c>" → a@b.c, in linear time (was /^.*<([^>]+)>$/, CodeQL polynomial-redos)
+  const angle = a => { if (!a.endsWith('>')) return a; const i = a.lastIndexOf('<'), inner = i < 0 ? '' : a.slice(i + 1, -1); return inner && !inner.includes('>') ? inner : a; };
+  const bad = list.filter(a => !EMAIL_RE.test(angle(a)));
   if (bad.length) throw Object.assign(new Error(`not an email address: ${bad.join(', ')}`), { status: 400 });
   if (list.length > MAX_RECIPIENTS) throw Object.assign(new Error(`at most ${MAX_RECIPIENTS} recipients`), { status: 400 });
   return [...new Set(list)];
