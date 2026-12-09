@@ -101,7 +101,9 @@ test('60 s of failed fetches in the middle of a job: the hub re-attaches by id a
   const row = r.report[0];
   assert.equal(row.status, 'generated', row.why);
   assert.ok(r.clips[0]?.file, 'the clip is delivered');
-  assert.equal(sha(readFileSync(r.clips[0].file)), sha(clip), 'the delivered clip is the worker\'s, hash for hash');
+  // R9: a flat-look clip is stylised to the drawn world; the worker's own file is kept as its source
+  assert.ok(r.clips[0].stylized, 'the flat look stylises the clip');
+  assert.equal(sha(readFileSync(r.clips[0].stylized.source)), sha(clip), 'the delivered clip is the worker\'s, hash for hash');
   assert.ok(fw.log.drops >= 5, `polls failed during the gap (${fw.log.drops})`);
   const v = row.variants.portrait;
   assert.equal(v.contact.reattached, 1);

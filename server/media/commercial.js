@@ -31,12 +31,26 @@ import { measureEbur128, measureFileLoudness, judgeLoudness, loudnessTarget } fr
 import { probeMedia, CONFORM_TOLERANCE } from './conform.js';
 import { shortformChecks, brandLook } from './flat/shortform.js';
 import { prepareGeneratedShots, relevanceReport, generatedCheck, productWord } from './generated-shot.js';
+import { resolveLook } from './photo-look.js';
 
 export const SHAPES = Object.freeze(['16:9', '9:16', '1:1']);
 /** Styles a package can be drawn in besides the plain commercial (the default, `style` unset). */
 export const STYLES = Object.freeze(['shortform']);
 /** The bed sits this far (integrated, LU) under the voice before ducking. */
 export const BED_UNDER_VOICE_LU = 10;
+
+/**
+ * The bed's levelling for a loudness-range cap (R9 audit, Vanta gap 3: a 30 s pack measured LRA 18.7 LU — the sung bed
+ * sat 14 LU under the voice and came up alone over the release card). Step `n` (0, 1, 2…): a gentle compressor on the
+ * bed (2:1, then 3:1, from −24 dBFS) and, from `from` s (where the last line ends), a lift of `liftDb` (ramped over
+ * 0.6 s) so the bed alone is not far under the voice. An ffmpeg filter string of our own numbers. Pure.
+ */
+export function levelBed({ from, liftDb, n = 0 }) {
+  const ratio = n >= 1 ? 3 : 2, lift = Math.max(0, liftDb + 2 * n);
+  return `acompressor=threshold=0.063:ratio=${ratio}:attack=20:release=300:makeup=1,volume='pow(10,${lift.toFixed(2)}*clip((t-${Number(from).toFixed(3)})/0.6,0,1)/20)':eval=frame`;
+}
+/** Tries at levelling a bed under an LRA cap before the package says it missed. */
+export const LRA_TRIES = 3;
 
 const ff = args => new Promise((res, rej) => {
   const p = spawn('ffmpeg', ['-hide_banner', '-nostats', '-y', ...args], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }); let err = '';
@@ -293,7 +307,7 @@ export const CUT_MAX_PAD = 2.5;
  * end) with the caption on screen at that moment, checked by layout and by pixels (flat/endcard.js
  * checkEndCardFrame). `frameOut`: also write that frame as a PNG. null when the spot has no end card.
  */
-export async function endCardCheck({ shots, format, timeline, brand = null, cache = {}, frameOut = null, shortform = null }) {
+export async function endCardCheck({ shots, format, timeline, brand = null, cache = {}, frameOut = null, shortform = null, photo = false }) {
   const k = shots.findIndex(s => s.endCard);
   if (k < 0 || !timeline?.spans?.[k]) return null;
   const span = timeline.spans[k], dur = span.to - span.from, t = Math.max(0.7, Math.min(1.4, dur - 0.1)), at = span.from + t;
@@ -302,7 +316,7 @@ export async function endCardCheck({ shots, format, timeline, brand = null, cach
   const assets = await endCardAssets(shots[k], brand, cache);
   // short-form: the end card is checked inside the platform safe zone, against the karaoke caption as that kit draws it
   const sf = shortform ? { bands: shortform.bands || {}, look: brand ? brandLook(brand) : null } : null;
-  const r = await checkEndCardFrame({ shot: shots[k], format, assets, caption, tagline: brand?.tagline || '', t, dur, png: !!frameOut, shortform: sf });
+  const r = await checkEndCardFrame({ shot: shots[k], format, assets, caption, tagline: brand?.tagline || '', t, dur, png: !!frameOut, shortform: sf, photo });
   if (frameOut && r.png) writeFileSync(frameOut, r.png);
   const L = r.layout;
   return { ok: r.ok, problems: r.problems, arrangement: L.arrangement, at: +t.toFixed(2), boxes: { logo: L.logo, product: L.product, tagline: L.tagline, caption: L.caption, safe: L.safe },
@@ -335,11 +349,19 @@ async function cutShape({ film, cutAudio, plan, target, out, fps }) {
  * each cropped to its shapes with the captions drawn over them; the brand kit's product picture is composited into
  * the start frame of every product beat; each clip's sharpness (Laplacian variance) is reported. A beat that cannot be generated (card busy or missing, an error, a clip that does
  * not move) is drawn flat and `checks` says why: it never fails the package. The media checks are unchanged.
+ * `look` (R9 audit, Halo gap 1; photo-look.js): 'flat' (the default: the cartoon film; a generated shot in it is
+ * stylised to the drawn world or not used), 'photo' (every shot but the end card generated photoreal from the product
+ * photo on a studio backdrop, clean photographic captions and end card, nothing cartoon over footage; implies
+ * `generatedShot` for every beat) or 'auto' (photo when every beat is asked generated and the kit has a product
+ * picture). A film never mixes the two: the hard check 'one look' says which look was drawn and fails a photo film
+ * with a flat shot in it.
  * `checks` (package level, soft): 'props match the script' — each line's key nouns are in the scene or prompt used —
  * and, with `generatedShot`, 'generated shots'.
  * @returns {{ ok, problems, files, shapes: {[shape]: {...}}, cutdown: {...}, captions, music, seconds, checks, relevance, generated? }}
  */
-export async function makeCommercial({ title = 'commercial', shots, lineWavs, seconds = 30, shapes = SHAPES, outDir, base = null, music = null, song = null, bpm = null, seed = 5, brand = null, cutSeconds = 15, fps = FPS, loudness = 'web', onProgress = null, isCancelled = () => false, endCardFrames = null, style = null, shortform = null, generatedShot = null, briefText = '' }) {
+export async function makeCommercial({ title = 'commercial', shots, lineWavs, seconds = 30, shapes = SHAPES, outDir, base = null, music = null, song = null, bpm = null, seed = 5, brand = null, cutSeconds = 15, fps = FPS, loudness = 'web', onProgress = null, isCancelled = () => false, endCardFrames = null, style = null, shortform = null, generatedShot = null, briefText = '', look = 'flat', lraMax = null }) {
+  let lookName = resolveLook(look, { generatedShot, hasProduct: !!(brand?.product && existsSync(brand.product)) });
+  if (lookName === 'photo' && !generatedShot) generatedShot = { beats: 'all' };
   if (style != null && !STYLES.includes(style)) throw new Error(`unknown style "${String(style).slice(0, 40)}" (known: ${STYLES.join(', ')})`);
   // a brand kit with the short-form kit (R6 audit, client 4: it was refused): the overlay takes the brand's colours,
   // typeface and logo, the end card is laid out inside the short-form safe zone above the karaoke captions and checked
@@ -365,6 +387,22 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
     for (let i = 0; i < h.L.length && at + i < hitL.length; i++) { hitL[at + i] = h.L[i]; hitR[at + i] = h.R[i]; }
     const hitFile = join(work, 'hit.wav'); writeFileSync(hitFile, writeWavStereo({ L: hitL, R: hitR }));
     const under = [{ file: bed.file, gainDb: bedGain, duck: bed.duck }, { file: hitFile, gainDb: -6, duck: false }];
+    // a loudness-range cap (`lraMax`, R9: trend packs ask 8 LU): the bed is levelled (levelBed) and the soundtrack
+    // delivered here, measured, levelled harder while its LRA is over the cap (LRA_TRIES), then handed to the renders
+    let lra = null, preDelivered = null;
+    if (Number(lraMax) > 0) {
+      const spokenEnd = track.ends[track.ends.length - 1] ?? endCard, liftDb = BED_UNDER_VOICE_LU + bed.extraUnderLU - 4;
+      const tries = [];
+      for (let n = 0; n < LRA_TRIES; n++) {
+        under[0].pre = levelBed({ from: spokenEnd + 0.2, liftDb, n });
+        const d = await deliverSoundtrack({ voiceWav: voiceOnly, under, workDir: work, target, out: join(work, `soundtrack-lra${n}.m4a`) });
+        tries.push({ step: n, lra: d.measured?.lra ?? null, integrated: d.measured?.integrated ?? null, truePeak: d.measured?.truePeak ?? null });
+        preDelivered = d;
+        if (Number(d.measured?.lra) <= Number(lraMax)) break;
+      }
+      const got = preDelivered.measured?.lra;
+      lra = { max: Number(lraMax), measured: got ?? null, ok: Number(got) <= Number(lraMax), tries, method: `bed compressed (2:1 → 3:1 from −24 dBFS) and lifted ${liftDb}+ dB after the last line` };
+    }
 
     // generated footage for the chosen beats (opt-in): made once, cropped to every shape by the renderer
     const gs = generatedShot ? (typeof generatedShot === 'object' ? generatedShot : {}) : null;
@@ -373,9 +411,12 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
     let gen = null;
     if (gs) {
       step('generated shots', 0.03);
-      gen = await prepareGeneratedShots({ shots, brand, briefText: brief, opts: { ...gs, productNoun: noun }, shapes, workDir: work, isCancelled, deps: gs.deps || {},
+      gen = await prepareGeneratedShots({ shots, brand, briefText: brief, opts: { ...gs, productNoun: noun, look: lookName }, shapes, workDir: work, isCancelled, deps: gs.deps || {},
         onProgress: (s, p) => step(s, 0.03 + 0.02 * (Number(p) || 0)) });
     }
+    // the photo look drops to flat when a beat has no footage at all (prepareGeneratedShots says why)
+    if (gen) lookName = gen.look || lookName;
+    else lookName = 'flat';
     const relevance = relevanceReport(shots, { brandName: brand?.name || null, productNoun: noun, kitProps: brand?.props || [], prompts: gen?.prompts || {} });
 
     // three shapes, one soundtrack: the first render delivers it, the others reuse it
@@ -385,10 +426,14 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
       if (isCancelled()) throw new Error('cancelled');
       const tag = shape.replace(':', 'x'), file = join(outDir, `${name}-${tag}.mp4`), dir = join(work, tag); mkdirSync(dir, { recursive: true });
       const r0 = Date.now();
-      const render = await renderFlatFilm({ shots, lineWavs, format: shape, outPath: file, workDir: dir, fps, targetSeconds: seconds, endHold: END_CARD_HOLD, loudness: target, under: delivered ? [] : under, audio: delivered, brand, endCardCache, generated: gen ? (gen.byShape?.[shape] || gen.clips) : null,
+      const render = await renderFlatFilm({ shots, lineWavs, format: shape, outPath: file, workDir: dir, fps, targetSeconds: seconds, endHold: END_CARD_HOLD, loudness: target, under: delivered || preDelivered ? [] : under, audio: delivered || preDelivered, brand, endCardCache, generated: gen ? (gen.byShape?.[shape] || gen.clips) : null, look: lookName,
         onProgress: p => step(`drawing ${shape}`, 0.05 + 0.6 * (i + p) / shapes.length), isCancelled, ...(style === 'shortform' ? { shortform: { ...(shortform || {}) } } : {}) });
       if (!delivered) { delivered = render.delivered; timeline = render.timeline; out.product = render.product; }
       const verdict = await checkFilm({ shots, format: shape, render });
+      // the loudness-range cap, measured on the film itself (R9)
+      if (lra) { const m = Number(render.loudness?.measured?.lra); verdict.checks.push({ name: 'loudness range', ok: m <= lra.max, hard: true, detail: `LRA ${Number.isFinite(m) ? m.toFixed(1) : '?'} LU measured, at most ${lra.max} LU (${lra.method}; ${lra.tries.length} tr${lra.tries.length > 1 ? 'ies' : 'y'})` }); }
+      // one look per film (R9): a photo film draws no flat shot; a flat film's generated clips are all stylised
+      verdict.checks.push(lookCheck(render.look, gen)); verdict.passed = verdict.checks.every(c => c.ok || !c.hard);
       // the short-form kit's own checks (hook card, karaoke, beats, loop, safe zone), measured by the renderer
       if (render.shortform) { verdict.checks.push(...shortformChecks(render.shortform)); verdict.passed = verdict.checks.every(c => c.ok || !c.hard); }
       const bad = verdict.checks.filter(c => c.hard && !c.ok).map(c => `${shape}: ${c.name}: ${c.detail}`);
@@ -397,7 +442,7 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
       if (gen) out.shapes[shape].generated = render.generated || [];
       if (render.shortform) out.shapes[shape].shortform = { hook: render.shortform.hook, beats: render.shortform.beats, gaps: render.shortform.gaps, loop: render.shortform.loop, bands: render.shortform.bands, boxes: render.shortform.boxes };
       // the end card: its layout boxes and its settled frame, drawn element by element, must not overlap (a hard check)
-      const ec = await endCardCheck({ shots, format: shape, timeline: render.timeline, brand, cache: endCardCache, frameOut: endCardFrames ? join(endCardFrames, `${name}-${tag}-endcard.png`) : null, shortform: style === 'shortform' ? (shortform || {}) : null });
+      const ec = await endCardCheck({ shots, format: shape, timeline: render.timeline, brand, cache: endCardCache, frameOut: endCardFrames ? join(endCardFrames, `${name}-${tag}-endcard.png`) : null, shortform: style === 'shortform' ? (shortform || {}) : null, photo: lookName === 'photo' });
       if (ec) {
         out.shapes[shape].endCard = ec;
         out.shapes[shape].checks.push({ name: 'end card: logo, product and text do not overlap', ok: ec.ok, detail: ec.ok ? `${ec.arrangement}: boxes and pixels clear` : ec.problems.join('; '), hard: true });
@@ -462,6 +507,22 @@ export async function makeCommercial({ title = 'commercial', shots, lineWavs, se
       brand: brand ? { name: brand.name || null, logo: brand.logo ? basename(brand.logo) : null, product: brand.product ? basename(brand.product) : null } : null, wallSeconds: +((Date.now() - t0) / 1000).toFixed(1),
       checks: [{ name: 'props match the script', ok: relevance.ok, hard: false, detail: relevance.detail }, ...(gen ? [generatedCheck(gen.report)] : [])], relevance,
       ...(gen ? { generated: { beats: gen.report.map(r => r.shot), productNoun: gen.productNoun, orientations: gen.orientations, hd: !!gen.hd, shots: gen.report } } : {}),
+      look: { name: lookName, asked: look, ...(gen?.lookNote ? { note: gen.lookNote } : {}) }, ...(lra ? { lra } : {}),
       ...(style ? { style } : {}) };
   } finally { rmSync(work, { recursive: true, force: true }); }
+}
+
+/**
+ * The 'one look' check (hard, R9 audit Halo gap 1): a photo film has footage (generated, or its photo still) on every
+ * shot but the end card and no flat shot; a flat film's generated clips were all stylised to the drawn world. Pure.
+ */
+export function lookCheck(look, gen = null) {
+  const name = look?.name || 'flat';
+  if (name === 'photo') {
+    const flat = look.flatShots || [];
+    return { name: 'one look', ok: flat.length === 0, hard: true, detail: flat.length ? `photo film with flat shot${flat.length > 1 ? 's' : ''} ${flat.join(', ')} drawn in it` : `photo: shots ${(look.footageShots || []).join(', ')} are footage, the end card is on the studio backdrop; nothing cartoon drawn over footage` };
+  }
+  const used = Object.values(gen?.variants || {}).flatMap(v => Object.values(v));
+  const raw = used.filter(c => !c.stylized);
+  return { name: 'one look', ok: raw.length === 0, hard: true, detail: raw.length ? `flat film with ${raw.length} generated clip${raw.length > 1 ? 's' : ''} not stylised` : used.length ? `flat: ${used.length} generated clip${used.length > 1 ? 's' : ''} stylised to the drawn world (${used[0].stylized.method}) on shot${(look?.footageShots || []).length > 1 ? 's' : ''} ${(look?.footageShots || []).join(', ')}` : 'flat: every shot drawn' };
 }
