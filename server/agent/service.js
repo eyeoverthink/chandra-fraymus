@@ -784,7 +784,7 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
     return startRun(input,null,{plan});
   };
   /** One model reply without tools or a durable run (the app builder's milestone planning). Same provider choice as a run. */
-  async function complete({ provider: which, model, messages, maxOutputTokens = 2048, signal = AbortSignal.timeout(300000) } = {}) {
+  async function complete({ provider: which, model, messages, maxOutputTokens = 2048, format, think, signal = AbortSignal.timeout(300000) } = {}) {
     if (closing) fail('agent_closed','The agent service is shutting down');
     if (!Array.isArray(messages) || !messages.length) fail('invalid_request', 'messages are required');
     let chosen = which ?? 'ollama', name = model ?? (chosen === 'pool' ? POOL_DEFAULT_MODEL : undefined);
@@ -793,7 +793,7 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
     if (!target) fail(chosen === 'pool' ? 'pool_unavailable' : 'invalid_provider', chosen === 'pool' ? 'No model pool is configured for the agent' : 'complete() supports ollama and pool');
     if (typeof name !== 'string') fail('invalid_request', 'An exact model name is required');
     assertLocalModel(name);
-    const response = await target.chat({ model: name, messages, tools: [], maxOutputTokens, maxInputTokens: 32768, signal });
+    const response = await target.chat({ model: name, messages, tools: [], maxOutputTokens, maxInputTokens: 32768, signal, ...(chosen === 'pool' && format ? { format } : {}), ...(chosen === 'pool' && think === false ? { noThink: true } : {}) });
     if (response.providerError) fail('provider_error', response.providerError);
     return { text: response.message.content, usage: response.usage, provider: chosen, model: name, finishReason: response.finishReason, ...(response.pool ? { pool: response.pool } : {}) };
   }

@@ -40,15 +40,19 @@ export function createPoolProvider({ runOnPool, promptContext, learnSpeed, fetch
     id: 'pool', local: false, private: true, minOutputTokens: 1,
     async listModels() { return []; },
     inspectModel,
-    async chat({ model, messages, tools = [], maxOutputTokens, signal, thinking, beforeRequest, estimatedInputTokens }) {
+    // format: 'json' and noThink: true (R10 P4, the app builder's plan call) go to the machine as Ollama's `format` and
+    // `think: false`; the relay and the pool pass both on. Neither changes how tool calls or replies are read.
+    async chat({ model, messages, tools = [], maxOutputTokens, signal, thinking, beforeRequest, estimatedInputTokens, format, noThink }) {
       if (thinking !== undefined) fail('thinking_local_only', 'Explicit thinking controls require local Ollama inference');
       await inspectModel(model);
       signal?.throwIfAborted();
-      // A per-call reply cap: the run's output budget is cumulative (an app milestone may write 40,000 tokens), but a
-      // single call asking for all of it makes the pool judge every machine too slow.
-      const perCall = Math.max(1, Math.min(Number(maxOutputTokens) || perCallMaxOutputTokens, perCallMaxOutputTokens));
-      let sendMessages = messages, sendTools = tools, fit = null;
       const context = typeof promptContext === 'function' ? await promptContext({ model: poolModel(model) }).catch(() => null) : null;
+      // A per-call reply cap: the run's output budget is cumulative (an app milestone may write 40,000 tokens), but a
+      // single call asking for all of it makes the pool judge every machine too slow. R10 P4: never more than half of the
+      // model's context window either (a window of 2,048 tokens cannot take a 4,096-token reply).
+      const windowCap = context?.ctx ? Math.max(256, Math.floor(context.ctx / 2)) : Infinity;
+      const perCall = Math.max(1, Math.min(Number(maxOutputTokens) || perCallMaxOutputTokens, perCallMaxOutputTokens, windowCap));
+      let sendMessages = messages, sendTools = tools, fit = null;
       if (context?.ctx) {
         const [first, ...rest] = messages;
         const system = first?.role === 'system' ? first : null;
@@ -63,7 +67,7 @@ export function createPoolProvider({ runOnPool, promptContext, learnSpeed, fetch
       const checked = beforeRequest?.({ inputTokens: estimatedInputTokens ?? Buffer.byteLength(JSON.stringify(sendMessages)) + Buffer.byteLength(JSON.stringify(sendTools)) + 512, maxOutputTokens: perCall, reservedCostUsd: 0, estimated: true });
       if (checked && typeof checked.then === 'function') await checked;
       signal?.throwIfAborted();
-      const body = { messages: sendMessages, ...(sendTools.length ? { tools: sendTools } : {}), stream: false, options: { num_predict: perCall, temperature: 0.2 } };
+      const body = { messages: sendMessages, ...(sendTools.length ? { tools: sendTools } : {}), ...(format ? { format } : {}), stream: false, options: { num_predict: perCall, temperature: 0.2 } };
       const promptChars = JSON.stringify(sendMessages).length + (sendTools.length ? JSON.stringify(sendTools).length : 0);
       let answered;
       try {
@@ -72,7 +76,7 @@ export function createPoolProvider({ runOnPool, promptContext, learnSpeed, fetch
             if (signal?.aborted) throw Object.assign(new Error('cancelled'), { started: true });
             const deadline = AbortSignal.timeout(limit), combined = AbortSignal.any([deadline, ...(signal ? [signal] : []), ...(watched ? [watched] : [])]);
             const response = await fetchImpl(`${url}/api/chat`, { method: 'POST', redirect: 'error', signal: combined, headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ...body, model: chosen, options: { ...body.options, ...(ctx ? { num_ctx: ctx } : {}) }, ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
+              body: JSON.stringify({ ...body, model: chosen, options: { ...body.options, ...(ctx ? { num_ctx: ctx } : {}) }, ...(think === false || noThink ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
             if (!response.ok) throw new Error(`Ollama ${response.status}: ${String(await response.text().catch(() => '')).slice(0, 200)}`);
             let data;
             try { data = await response.json(); } catch (error) { throw Object.assign(new Error(`invalid reply: ${error.message}`), { started: true }); }
