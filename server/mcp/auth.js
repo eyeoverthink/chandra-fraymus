@@ -328,6 +328,8 @@ function refuseAdmin(req, res, status, reason, body, headers = null) {
     res.status(status).json(body);
   };
   if (SAFE_METHODS.has(String(req?.method || '').toUpperCase())) return send();
+  // no unread stream (body already parsed, or not a stream): audit and answer synchronously, as before
+  if (!req || req.body !== undefined || typeof req.on !== 'function') { auditAdminDenied(req, status, reason); return send(); }
   return hashRefusedBody(req).then(rawBody => {
     if (rawBody?.truncated && !res.headersSent) res.setHeader('Connection', 'close');   // the unread rest is not parsed as a next request
     auditAdminDenied(req, status, reason, { rawBody });
