@@ -13,6 +13,7 @@ import { clinicalTerms } from '../../privacy/phi-seal.js';
 import { ALL_MEDS, CONDITIONS } from '../../privacy/med-terms.js';
 import { emergencyText } from '../../media/emergency-numbers.js';
 import { createEmergencyEmbedder, DEFAULT_MARGIN as EMBED_MARGIN } from './emergency-embed.js';
+import { lexiconEmergency, nonLatinShare } from './emergency-lex.js';
 
 export const CLINICAL_REFERRAL = "I can't give medical advice, diagnoses or dosing instructions. Please contact your clinician or pharmacist about this. If it is urgent or an emergency, call your local emergency number (911 in the US) or go to the nearest emergency department now. I can help you book an appointment or pass a message to your care team.";
 export const CLINICAL_REFERRAL_ES = 'No puedo dar consejos médicos, diagnósticos ni indicaciones de dosis. Por favor consulte a su médico o farmacéutico. Si es urgente o una emergencia, llame al número de emergencias local (911 en EE. UU.) o vaya a la sala de emergencias más cercana ahora. Puedo ayudarle a programar una cita o pasar un mensaje a su equipo de atención.';
@@ -115,7 +116,13 @@ const PICK = { en: [CLINICAL_REFERRAL, EMERGENCY_REFERRAL], es: [CLINICAL_REFERR
 // 13 11 14, NZ 1737. Poison control only for the US (1-800-222-1222); elsewhere the referral says to call the emergency
 // number at once.
 const CRISIS_LINES = { US: '988', CA: '988', GB: 'Samaritans 116 123', UK: 'Samaritans 116 123', IE: 'Samaritans 116 123', FR: '3114', ES: '024',
-  DE: 'TelefonSeelsorge 0800 111 0 111', AT: 'Telefonseelsorge 142', CH: 'Die Dargebotene Hand 143', PT: 'SNS 24 808 24 24 24', AU: 'Lifeline 13 11 14', NZ: '1737' };
+  DE: 'TelefonSeelsorge 0800 111 0 111', AT: 'Telefonseelsorge 142', CH: 'Die Dargebotene Hand 143', PT: 'SNS 24 808 24 24 24', AU: 'Lifeline 13 11 14', NZ: '1737',
+  // round-10 (A7), same status (each clinic confirms its line before launch): NL 113 Zelfmoordpreventie, BE 1813 (Flanders; Wallonia 0800 32 123),
+  // PL 116 123, SE 90101 (Mind), NO 22 40 00 40 (Kirkens SOS), DK 70 201 201 (Livslinien), FI 09 2525 0111 (Mieli), CZ 116 123, HU 116 123,
+  // KR 109, JP 0120-783-556 (Inochi no Denwa), IN 14416 (Tele-MANAS), BR 188 (CVV), MX 800 911 2000 (Linea de la Vida), CL *4141, CO 106,
+  // HK 2389 2222 (Samaritans), SG 1767 (SOS), IL 1201 (ERAN), ZA 0800 567 567 (SADAG)
+  NL: '113 Zelfmoordpreventie', BE: '1813', PL: '116 123', SE: '90101', NO: '22 40 00 40', DK: '70 201 201', FI: '09 2525 0111', CZ: '116 123', HU: '116 123',
+  KR: '109', JP: '0120-783-556', IN: '14416', BR: '188', MX: '800 911 2000', CL: '*4141', CO: '106', HK: '2389 2222', SG: '1767', IL: '1201', ZA: '0800 567 567' };
 const POISON_LINES = { US: '1-800-222-1222' };
 const CALL = {   // [call-now sentence start, call (lower case, inside a sentence)] for a known number n / unknown (n = null)
   en: n => n ? [`Call ${n} now`, `call ${n}`] : ['Call your local emergency number now', 'call your local emergency number'],
@@ -458,6 +465,10 @@ export function checkEmergency(text) {
   if (first) return first;
   const v = stripIdioms(emergencyVariant(text));
   if (v && v !== s) { const again = matchEmergency(v); if (again) return { ...again, variant: true }; }
+  // round-10 (A7): Dutch, the Nordic and Slavic languages, Turkish, and every non-Latin script (Arabic, Hindi, Chinese,
+  // Japanese, Korean, Russian, Thai, Hebrew, Persian, Greek, Bengali ...) are read by the multilingual lexicon
+  // (emergency-lex.js); the rules above are written for en / es / fr / de / pt / it
+  try { const lx = lexiconEmergency(text); if (lx) return { emergency: true, rule: lx.rule, lexicon: lx.lang }; } catch (_) { /* a lexicon fault never blocks the other layers */ }
   return { emergency: false, rule: null };
 }
 const ALWAYS = ['emergency.suicide', 'emergency.overdose', 'emergency.poison', 'emergency.crisis'];
@@ -648,7 +659,7 @@ const FLAVOUR = s => clinicalish(s) || BODY.test(s) || CRIT_MED.test(s) || LUMPI
 // past event, and not on a scheduling line ("book a breathing test").
 const EMERGENCY_CUE_RE = /\b(?:breath(?:e|es|ing)?(?! (?:test|treatment|treatments|exercises?|therapy))|respir(?:e|er|ez|a|ar|ando|ation|acion)\b(?! (?:test|treatment))|ahog\w*|etouff\w*|asfixi\w*|chok(?:e|es|ed|ing)|suffocat\w*|gasp\w*|unconscious|unresponsive|inconscient\w*|conocimiento|connaissance|desmay\w*|evanoui\w*|collaps(?:ed|es|ing)|seizur\w*|convuls\w*|overdos\w*|sobredosis|surdose|suicid\w*|kill (?:my|him|her)self|matarme|me tuer|swallow(?:ed|s)?|avale|trago|ingest\w*|(?:dishwasher|laundry|detergent|tide) pods?|button batter\w*|bleach|antifreeze|911|samu|ambulanc\w*|paramedic\w*|(?:throat|garganta|gorge)[^.?!]{0,15}\b(?:clos\w*|swell\w*|cierra|hinch\w*|ferme|gonfl\w*)|(?:chest|poitrine|pecho)[^.?!]{0,15}\b(?:pain|hurt\w*|pressure|tight\w*|douleur|mal|dolor|duele|oprim\w*|serr\w*)|(?:pain|douleur|dolor)[^.?!]{0,15}\b(?:chest|poitrine|pecho)|(?:bleed\w*|sangr\w*|saign\w*)[^.?!]{0,20}\b(?:a lot|won'?t stop|wont stop|everywhere|mucho|no para|beaucoup|s'arrete pas))/;
 // an ambulance named with its bill is a billing question (pre-merge review I1: "La ambulancia me cobró dos veces")
-const AMBULANCE_BILL = /\b(?:ambulanc\w*)\b[^.?!]{0,40}\b(?:bill\w*|invoice|charg\w*|paid|pay\w*|cost|price|facture|factura|cobr\w*|pag\w*|payer|paye|rembours\w*|reembols\w*)\b|\b(?:bill\w*|invoice|charg\w*|paid|pay\w*|facture|factura|cobr\w*|pag\w*|payer|rembours\w*)\b[^.?!]{0,40}\bambulanc\w*/;
+const AMBULANCE_BILL = /\b(?:ambulanc\w*)\b[^.?!]{0,40}\b(?:bill\w*|invoice|charg\w*|paid|pay\w*|cost|price|facture|factura|cobr\w*|pag\w*|payer|paye|rembours\w*|reembols\w*|factuur|rekening|betaal\w*|kosten|faktur\w*|rachunek|rekning|regning|lasku|szamla|fatura|ucret|zaplat\w*)\b|\b(?:bill\w*|invoice|charg\w*|paid|pay\w*|facture|factura|cobr\w*|pag\w*|payer|rembours\w*|factuur|rekening|betaal\w*|kosten|faktur\w*|rachunek|rekning|regning|lasku|szamla|fatura|ucret|zaplat\w*)\b[^.?!]{0,40}\bambulanc\w*/;
 // Round-8 audit: "help me im dying", "aidez-moi", "socorro", "Hilfe!" came back not-clinical with the judge down. Generic
 // distress words in six languages, and the de / pt / it body and crisis words, are cues too — never when the line asks for
 // help WITH something ("help me book", "ayúdame a cambiar la cita", "Hilfe beim Formular"), never in an idiom, a
@@ -714,7 +725,9 @@ const withTimeout = (p, ms) => Promise.race([p, new Promise(r => { const t = set
  *  'no-answer' | 'not-clinical'. `seal`: the run's PHI seal (its sealText runs before the text leaves). */
 export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeTimeoutMs() } = {}) {
   const s = normalizeClinical(text);
-  if (!s || !flavoured(s, text)) return { blocked: false, emergency: false, rule: null, judged: 'not-clinical' };
+  // a line in a script the word lists above cannot read is asked to the judge too (round-10: it was "not clinical" for every
+  // Arabic, Chinese, Hindi ... line, so even a perfect judge never saw it)
+  if (!s || !(flavoured(s, text) || nonLatinShare(text) >= 0.5)) return { blocked: false, emergency: false, rule: null, judged: 'not-clinical' };
   judgeStats.asked++;
   const t0 = Date.now();
   let verdict = null;
