@@ -21,5 +21,5 @@ test('destructive, clinical-write and money tools always ask, even when labelled
 
 test('reads stay free', () => {
   for (const n of ['crm.lookup', 'tickets.list', 'ehr.read_note', 'ehr.get_chart', 'prescription.list', 'db.list_tables', 'calendar.list_events', 'payments.get_status'])
-    assert.equal(needsApproval(T(n, { risk: 'safe' }), {}), false, n);
+    assert.equal(needsApproval(T(n, { risk: 'safe', readOnly: true }), {}), false, n);   // round 11: a read is free because it declares itself read-only
 });

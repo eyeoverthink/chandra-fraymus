@@ -71,7 +71,7 @@ fleet.addFleetTools([
   { name: 'calendar.schedule', group: 'calendar', safety: 'approval_required', description: 'Schedule an appointment', parameters: { type: 'object', properties: { topic: { type: 'string' }, scheduledAt: { type: 'number' } } }, execute: async () => { booked++; return { id: 'c1' }; } },
   // a messaging tool added the way a new integration would be: no approval label (risk 'medium')
   { name: 'sms.send', group: 'messaging', risk: 'medium', description: 'Send an SMS to a patient', parameters: { type: 'object', properties: { to: { type: 'string' }, body: { type: 'string' } } }, execute: async () => { smsSent++; return { sent: true }; } },
-  { name: 'test.ping', group: 'test', risk: 'safe', description: 'ping', parameters: { type: 'object', properties: {} }, execute: async () => { pinged++; return { pong: true }; } },
+  { name: 'test.ping', group: 'test', risk: 'safe', readOnly: true, description: 'ping', parameters: { type: 'object', properties: {} }, execute: async () => { pinged++; return { pong: true }; } },
   { name: 'hermes.api_get', group: 'hermes', risk: 'safe', description: 'GET any URL', parameters: { type: 'object', properties: { url: { type: 'string' } } }, execute: async () => ({ ok: true }) },
 ]);
 // the signed receipt and its deliverable (the canonical run summary whose hash the receipt signs)
@@ -148,9 +148,9 @@ test('an unlabelled messaging tool now asks a person; read-only tools stay free'
   assert.equal(needsApproval({ name: 'sms.send', group: 'messaging', risk: 'medium' }), true);
   assert.equal(needsApproval({ name: 'hermes.api_get', risk: 'safe', parameters: { properties: { url: {} } } }), true);
   assert.equal(needsApproval({ name: 'fraymus.mesh.post' }), true);
-  assert.equal(needsApproval({ name: 'calendar.list', safety: 'safe' }), false);
-  assert.equal(needsApproval({ name: 'email.read', group: 'email', risk: 'safe' }), false);
-  assert.equal(needsApproval({ name: 'bus_publish', risk: 'safe', effect: 'internal' }), false);
+  assert.equal(needsApproval({ name: 'calendar.list', safety: 'safe', readOnly: true }), false);
+  assert.equal(needsApproval({ name: 'email.read', group: 'email', risk: 'safe', readOnly: true }), false);
+  assert.equal(needsApproval({ name: 'bus_publish', risk: 'safe', effect: 'internal' }), true, 'round 11: internal is a write to Chandra, not a read');
   assert.equal(needsApproval({ name: 'web.fetch_page', readOnly: true }), false, 'an explicit read-only label exempts');
   // the solace agent asks for its own messaging even if a tool were labelled safe
   const s = await fleet.runAgentAndWait('local', 'solace-intake', 'Please text me the confirmation.', null, 30_000, { subject: PHI.name });

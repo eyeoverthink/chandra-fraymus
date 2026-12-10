@@ -40,7 +40,7 @@ const { CHARS_PER_TOKEN } = await import('../server/intelligence/model-pool.js')
 fleet.initFleet({ broadcast: () => {} });
 // enough shared tools that the unfitted prompt is larger than 4,096 tokens
 fleet.addFleetTools(Array.from({ length: 40 }, (_, i) => ({ name: `bulk.tool_${i}`, group: 'output', description: `bulk tool ${i} ${'d'.repeat(500)}`,
-  parameters: { type: 'object', properties: { q: { type: 'string', description: 'p'.repeat(200) } } }, risk: 'safe', execute: async () => ({ ok: true }) })));
+  parameters: { type: 'object', properties: { q: { type: 'string', description: 'p'.repeat(200) } } }, risk: 'safe', readOnly: true, execute: async () => ({ ok: true }) })));
 
 test('with this PC down and only a 4,096-token machine left, the run fits its prompt, says what it dropped, and is answered', async () => {
   const r = await fleet.runAgentAndWait('local', 'concierge', 'bulk tool question: which bulk tool fits best?', null, 60_000);

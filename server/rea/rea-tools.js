@@ -43,6 +43,39 @@ export function reaRoots(env = process.env) {
 
 // Runs/attaches/launches/captures/drives something live, or sends raw commands → a person says yes first.
 const ASK_FIRST = /(gdb|rizin_debug|execute_rizin|cutter_command|frida|adb|capture|observe_|start_build|act_on_build|build_capture|record_build|close_build|measure_build|check_build|export_build|build_computer|launch|trace_native_ui_action|electron_scenario|browser_scenario|process_scenario|correlate_static_and_runtime|reconcile_javascript_runtime|javascript_runtime|web_screenshot|web_execution|analyze_web_bundle|instrument|attach|spawn|kill|install|uninstall|start_adb|stop_adb|push_adb)/i;
+// Round-11 audit (2026-12-08): approval is an allowlist (fleet/tool-select.js), so a REA tool runs without a person only when it
+// declares itself read-only. These are the REA tools that read a file inside REA_ROOTS and change nothing: inspect, list,
+// search, read, decompile, disassemble, cross-reference, compare, trace, project. Left out, so they ask: everything
+// needsAskFirst names (live programs, devices, debuggers, capture), tools that write an annotation, comment, bookmark, name or
+// unknown into the session or export / extract a file, and the ones that reach a web page, an Electron app or an outside tool
+// (inspect_web_page, inspect_electron_page, list_browser_targets, trace_web_*, inspect_jeb_client, inspect_apktool_client ...).
+export const REA_READ_ONLY = new Set(`
+inspect_native_load_image inspect_native_data_type inspect_native_instruction resolve_native_call_targets address_name current_address
+current_procedure current_document goto_address list_bookmarks list_documents list_names list_procedures list_segments list_strings next_address
+prev_address procedure_address procedure_assembly procedure_callees procedure_callers procedure_info read_function_instructions search_bytes
+read_bytes address_to_file_offset procedure_references procedure_pseudo_code resolve_containing_procedure search_procedures search_strings xrefs
+inspect_native_dispatch_metadata get_objc_classes get_objc_protocols batch_decompile decompile_all get_call_graph analyze_swift_types
+find_xrefs_to_name binary_overview analyze_function inspect_native_api trace_feature trace_call_path trace_native_values inspect_macho
+inspect_signature inspect_plist list_architectures demangle_swift inspect_with_objdump list_cutter_sessions inspect_devicetree inspect_pe_load_config
+inspect_pe_overlay inspect_binary_hardening inspect_native_initializers inspect_elf_notes inspect_dwarf_units inspect_elf_debug_link
+inspect_elf_unwind_ranges inspect_pe_unwind_ranges inspect_macho_function_starts inspect_apple_ips inspect_kernel_module inspect_elf_dependencies
+inspect_kernel_build_config inspect_byte_entropy inspect_pe_certificates inspect_pe_imports inspect_windows_shortcut inspect_pe_resources
+inspect_native_exports inspect_binary_layout inspect_recorded_crash inspect_esp_nvs inspect_firmware_vector_table audit_release_exposure
+inspect_labview_artifact inspect_artifact decode_interface_builder inspect_keyed_archive inspect_asset_catalog trace_dylib_resolution
+inspect_desktop_application inspect_evm_interface inspect_go_binary inspect_il2cpp_metadata inspect_model_artifact inspect_gpu_code_objects
+inspect_rust_binary inspect_python_pyc inspect_deb_package inspect_nuget_nupkg inspect_vsix_package inspect_oci_image_layout inspect_yara_matches
+inspect_erlang_beam inspect_v8_code_cache inspect_maven_gradle_metadata inspect_wasm_artifact compare_wasm_interfaces inspect_apk_signature
+inspect_sqlite_database inspect_packet_fields inspect_signal_decoders decode_signal_recording inspect_managed_artifact inspect_managed_members
+inspect_managed_native_boundaries compare_managed_members verify_managed_native_boundaries project_managed_application_graph inspect_firmware_regions
+inspect_uefi_firmware inspect_uefi_nvram inspect_android_jni_bindings inspect_android_package search_android_classes inspect_android_class
+inspect_android_method trace_android_references identify_flutter_build inspect_dart_aot decode_android_resources list_jeb_units decompile_jeb_item
+inspect_electron_fuses inspect_analysis_settings inspect_analysis_view inspect_ntfs_journal inspect_playwright_trace search_guidance guided_workflows
+read_guidance_section trace_application_feature compare_application_versions compare_source_to_bundle compare_javascript_export_shapes
+project_android_application_graph project_apple_application_graph project_harmony_application_graph  open_binary compare_artifacts
+compare_functions compare_bundles find_changed_behavior build_call_path list_unknowns verify_unknown_resolution get_evidence_bundle
+get_navigation_context inspect_address_context match_native_functions
+`.split(/\s+/).filter(Boolean));
+
 export function needsAskFirst(name, annotations = {}) {
   return ASK_FIRST.test(String(name)) || (annotations?.destructiveHint === true && !/^(set_|unset_|annotate_|define_|open_|close_binary|reset_investigation|record_unknown|export_evidence)/.test(String(name)));
 }
@@ -211,6 +244,7 @@ export function reaFleetTools(mcpTools, { client, roots } = {}) {
       group: 'rea',
       description: `[REA] ${String(t.description || t.name).slice(0, 320)}${ask ? ' (asks a person first: it runs or attaches to a live program)' : ''}`,
       risk: ask ? 'approval' : 'safe',
+      ...(!ask && REA_READ_ONLY.has(t.name) ? { readOnly: true } : {}),
       parameters: params,
       maxResultChars: 14_000,
       execute: async ({ args = {} } = {}) => {

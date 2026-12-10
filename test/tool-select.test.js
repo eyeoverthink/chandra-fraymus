@@ -11,8 +11,11 @@ test('approval labels are honoured in every spelling', () => {
   assert.equal(needsApproval({ risk: 'approval' }), true);
   assert.equal(needsApproval({ risk: 'approval_required' }), true);
   assert.equal(needsApproval({ safety: 'approval_required' }), true);
-  assert.equal(needsApproval({ risk: 'safe' }), false);
-  assert.equal(needsApproval({ risk: 'medium' }), false);
+  // round 11 (2026-12-08): approval is an allowlist. A label of safe or medium declares nothing; only readOnly / effect 'read' is free
+  assert.equal(needsApproval({ risk: 'safe' }), true);
+  assert.equal(needsApproval({ risk: 'medium' }), true);
+  assert.equal(needsApproval({ risk: 'safe', readOnly: true }), false);
+  assert.equal(needsApproval({ risk: 'medium', effect: 'read' }), false);
   assert.equal(needsApproval(null), false);
 });
 

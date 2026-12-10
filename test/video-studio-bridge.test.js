@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { studioConfig, createVideoStudioTools } from '../server/media/video-studio-bridge.js';
 import { needsApproval } from '../server/fleet/tool-select.js';
+import { declareReadOnly } from '../server/fleet/read-only-tools.js';
 
 test('the studio is reached over SSH or a private address, never a public one', () => {
   const ssh = studioConfig('ssh://eyeov@100.99.98.101:8790');
@@ -13,9 +14,10 @@ test('the studio is reached over SSH or a private address, never a public one', 
 });
 
 test('reading the studio is free; rendering and teaching it wait for a person', () => {
-  const tools = Object.fromEntries(createVideoStudioTools().map(t => [t.name, t]));
-  for (const name of ['videostudio.recipes', 'videostudio.job_status', 'videostudio.fetch_file', 'videostudio.brain_search', 'videostudio.brain_consult'])
+  const tools = Object.fromEntries(declareReadOnly(createVideoStudioTools()).map(t => [t.name, t]));
+  for (const name of ['videostudio.recipes', 'videostudio.job_status', 'videostudio.brain_search', 'videostudio.brain_consult'])
     assert.equal(needsApproval(tools[name], {}), false, name);
+  assert.equal(needsApproval(tools['videostudio.fetch_file'], {}), true, 'round 11: copying a file into the library is a write');
   for (const name of ['videostudio.render', 'videostudio.brain_remember']) assert.equal(needsApproval(tools[name], {}), true, name);
 });
 
