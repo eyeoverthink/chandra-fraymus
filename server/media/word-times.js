@@ -89,13 +89,14 @@ export function phrasesOf(words, { gap = PHRASE_GAP, maxWords = PHRASE_MAX_WORDS
 }
 
 /**
- * Whisper word times on a (vocal stem) audio file. Resolves { ok: true, segments, words, seconds, model } or
+ * Whisper word times on an audio file: a vocal stem, or (content engine) a spoken voice note; `heardOn` names it in
+ * every reason and result. Resolves { ok: true, segments, words, seconds, model } or
  * { ok: false, reason }; never throws. `run`: a test hook replacing the Python call (resolves the words JSON array).
  */
-export async function vocalWordTimes(audio, { cfg = whisperConfig(), timeoutMs = 20 * 60_000, run = null } = {}) {
+export async function vocalWordTimes(audio, { cfg = whisperConfig(), timeoutMs = 20 * 60_000, run = null, heardOn = 'vocal stem' } = {}) {
   const t0 = Date.now();
   try {
-    if (!audio || !existsSync(audio)) return { ok: false, reason: 'the vocal stem is not on disk' };
+    if (!audio || !existsSync(audio)) return { ok: false, reason: `the ${heardOn} is not on disk` };
     let words;
     if (run) words = await run(audio, cfg);
     else {
@@ -104,8 +105,8 @@ export async function vocalWordTimes(audio, { cfg = whisperConfig(), timeoutMs =
         (err, out, errOut) => (err ? rej(new Error(String(errOut || err.message).trim().split('\n').slice(-1)[0].slice(0, 300))) : res(String(out)))));
       words = JSON.parse(stdout.trim().split('\n').pop());
     }
-    if (!Array.isArray(words) || !words.length) return { ok: false, reason: 'Whisper heard no words on the vocal stem' };
+    if (!Array.isArray(words) || !words.length) return { ok: false, reason: `Whisper heard no words on the ${heardOn}` };
     const segments = phrasesOf(words);
-    return { ok: true, segments, words: segments.reduce((n, s) => n + s.words.length, 0), seconds: +((Date.now() - t0) / 1000).toFixed(1), model: cfg.model, heardOn: 'vocal stem' };
+    return { ok: true, segments, words: segments.reduce((n, s) => n + s.words.length, 0), seconds: +((Date.now() - t0) / 1000).toFixed(1), model: cfg.model, heardOn };
   } catch (e) { return { ok: false, reason: `Whisper word timing failed: ${String(e.message).slice(0, 300)}` }; }
 }
