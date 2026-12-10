@@ -43,6 +43,22 @@ test('in an app build, code.run outside the plan comes back as unavailable and t
   assert.equal(await fs.readFile(path.join(workspace, 'proj/x.js'), 'utf8'), 'export const x = 1;\n');
 });
 
+test('in an app build, workspace.plan and a write outside the plan come back as unavailable; the milestone still completes', async t => {
+  const s = n => n === 1 ? reply('', [call('workspace.plan', { summary: 'new plan', entries: [{ path: 'proj/', ops: ['write'] }] })])
+    : n === 2 ? reply('', [call('workspace.write', { path: 'other/y.js', content: 'x\n', overwrite: true })])
+    : n === 3 ? reply('', [call('workspace.write', { path: 'proj/x.js', content: 'export const x = 1;\n', overwrite: true })])
+    : reply('done');
+  const { agent, workspace, bodies } = await setup(t, s);
+  const run = await agent.startWithPlan({ requestId: 'r3', goal: 'write proj/x.js', provider: 'pool', model: 'qwen3:14b', budgetProfile: 'app' }, plan);
+  const done = await until(() => { const r = agent.get(run.id); return ['completed', 'failed', 'cancelled', 'awaiting_approval'].includes(r.status) ? r : null; });
+  assert.equal(done.status, 'completed', JSON.stringify(done.error ?? null));
+  const toolText = bodies.flatMap(b => b.messages).filter(m => m.role === 'tool').map(m => m.content).join('\n');
+  assert.match(toolText, /plan is already approved/);
+  assert.match(toolText, /other\/y\.js is outside this build's approved paths/);
+  await assert.rejects(fs.access(path.join(workspace, 'other/y.js')));
+  assert.equal(await fs.readFile(path.join(workspace, 'proj/x.js'), 'utf8'), 'export const x = 1;\n');
+});
+
 test('outside app builds the same call still waits for a person (approval rules unchanged)', async t => {
   const { agent } = await setup(t, script);
   const run = await agent.startWithPlan({ requestId: 'r2', goal: 'write proj/x.js', provider: 'pool', model: 'qwen3:14b' }, plan);

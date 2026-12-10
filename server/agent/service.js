@@ -616,9 +616,16 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
             // 2026-12-10 app bench: in an app build, a non-workspace tool outside the plan (code.run to run its own tests) paused the
             // run for a person, and the bench's "no" cancelled the whole milestone (qwen3-coder csv-import at 5/7 hidden). The
             // builder runs the project's tests itself after every milestone, so the call comes back to the model as unavailable.
-            const appRefused = !plan && request.budgetProfile === 'app' && !call.tool.name.startsWith('workspace.');
+            // Same bench, next run: audit-log M1 called workspace.plan for a new plan, the bench said no and M1 was cancelled.
+            // Inside an app build nothing uncovered ever waits for a person; the model is told what it can do instead.
+            const appRefused = !plan && request.budgetProfile === 'app';
+            const appRefusal = () => call.tool.name === 'workspace.plan'
+              ? 'workspace.plan is not needed inside an app build: this milestone\'s plan is already approved. Write the milestone\'s files with workspace.write now.'
+              : call.tool.name.startsWith('workspace.')
+                ? `${call.tool.name} on ${typeof call.args?.path === 'string' ? call.args.path : 'that path'} is outside this build's approved paths. Change only the files this milestone lists.`
+                : `${call.tool.name} is not available inside an app build: the builder runs the project's tests (node --test) itself after this milestone and reports any failures to you. Write or update the planned files with workspace.write instead.`;
             try{
-              if (appRefused) throw new AgentError('app_tool_unavailable', `${call.tool.name} is not available inside an app build: the builder runs the project's tests (node --test) itself after this milestone and reports any failures to you. Write or update the planned files with workspace.write instead.`);
+              if (appRefused) throw new AgentError('app_tool_unavailable', appRefusal());
               context.approvalId = plan ? await coverByPlan(id, call, context, plan) : await waitForApproval(id, call, context);
             }
             catch(error){
