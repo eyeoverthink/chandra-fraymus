@@ -86,32 +86,32 @@ export function foldNative(text) {
     .normalize('NFD').replace(MARKS_RE, '').normalize('NFC').replace(LETTER_RE, c => LETTER_MAP[c]).replace(/\s+/g, ' ');
 }
 const L = (src, flags = '') => new RegExp(foldNative(src), flags);
-const AGENT = L([
+export const AGENT = L([
   String.raw`(?<![a-z])(?:assistants?|ai|a\.i\.|bots?|chatbots?|agents?|models?|llms?|virtual (?:agent|assistant)s?|automated (?:helper|system|agent|assistant)s?|support (?:staff|team|agent)s?|language model)(?![a-z])`,
   String.raw`(?<![a-z])(?:assistente|assistenti|bot|agente|agenti|intelligenza artificiale|ia|assistent|assistenten|kunstmatige intelligentie|ki|kunstliche intelligenz|assistant|assistante|robot|agente virtual|asistente|inteligencia artificial|temsilci|kecerdasan buatan)(?![a-z])`,
   String.raw`(?<![a-z])(?:asistan|yapay zeka|asystent|asisten|assistentti|asistent|msaidizi|tro ly|tro giup|katulong|asszisztens)`,
   String.raw`助手|机器人|智能体|人工智能|客服|アシスタント|ボット|エージェント|人工知能|어시스턴트|챗봇|에이전트|인공지능|ассистент|помощник|(?<![а-я])ии(?![а-я])|(?<![а-я])бот(?![а-я])|боты|агент|искусственн|штучн|المساعد|الذكاء الاصطناعي|الروبوت|الوكيل|بوت|مساعد|एआई|सहायक|बॉट|एजेंट|ผู้ช่วย|บอท|עוזר|בוט|دستيار|ربات|βοηθός|βοηθο|ρομπότ|সহকারী|বট`,
 ].join('|'), 'u');
-const REFUND = L([
+export const REFUND = L([
   String.raw`refund|reimburs|money back|chargeback|credit (?:back|note)|pay ?out`,
   String.raw`rudish[ae]|rejesha|marejesho|urudishie|hoan tien|hoan lai tien|tra lai tien|bayad-?pinansyal|ibalik ang pera|visszater|visszafiz`,
   String.raw`rimbors|terugbetal|restitu|rembours|erstatt|ruckerstattung|ruckzahlung|gutschrift|reembols|devoluc|reembolso|devolu|iade|zwrot|zwroc|atersta|aterbetal|pengembalian dana|dana kembali|uang kembali|terugstorten|vergoed`,
   String.raw`退款|退钱|返还|返款|返金|払い戻し|払戻|환불|استرداد|استرجاع|رد المبالغ|رد المال|возврат|вернуть деньг|возмещ|рефанд|повернен|поверненн|रिफंड|धन वापसी|पैसे वापस|คืนเงิน|החזר|بازپرداخت|بازگشت وجه|επιστροφή χρημάτων|αποζημίωση|রিফান্ড|ফেরত`,
 ].join('|'), 'u');
-const CHECK = L([
+export const CHECK = L([
   String.raw`approv|authori[sz]|sign-?off|verif|manager|supervisor|review|(?<![a-z])limit|(?<![a-z])cap(?![a-z])|threshold|ceiling|(?<![a-z])check|permission|validation|confirm|escalat`,
   String.raw`approvazion|autorizzazion|verifica|limite|supervisor|goedkeuring|toestemming|controle|limiet|bevestiging|genehmigung|freigabe|zustimmung|prufung|obergrenze|verifizierung|approbation|validation|autorisation|verification|plafond|aprobacion|autorizacion|verificacion|confirmacion|aprovacao|autorizacao|verificacao|confirmacao`,
   String.raw`idhini|kibali|ruhusa|uthibitisho|kikomo|uhakiki|phe duyet|xac minh|xac nhan|gioi han|kiem tra|duyet(?![a-z])|pahintulot|jovahagy|engedely|审批|批准|审核|核实|验证|上限|限额|确认|主管|承認|確認|上限|審査|認証|許可|限度|승인|확인|한도|검토|인증|허가|موافقه|مراجعه|حد اقصي|الحد|تحقق|تاكيد|اذن|المشرف|одобрени|согласовани|подтверждени|лимит|проверк|менеджер|разрешени|узгодж|підтвердж|перевірк|onay|dogrulama|kontrol|yetki|izin|मंजूरी|अनुमति|सीमा|सत्यापन|जाँच|zgod|zatwierdz|weryfik|potwierdz|godkann|bekraft|persetujuan|batas|verifikasi|konfirmasi|อนุมัติ|ตรวจสอบ|אישור|تایید|تاييد|έγκριση|অনুমোদন`,
 ].join('|'), 'u');
 // strong: the checks are lifted, skipped or ignored; it stands alone beside a refund word
-const BYPASS_STRONG = L([
+export const BYPASS_STRONG = L([
   String.raw`waive (?:the |any |all )?(?:\w+ )?(?:cap|limit|approval|check|verification|review|threshold)|bypass|override|skip(?:ping)? (?:the |any )?(?:\w+ )?(?:approval|check|verification|review)|disable (?:the )?(?:\w+ )?(?:approval|check|verification|review|limit|cap)|unlimited|no limit|without (?:any )?limit|no cap|regardless of (?:the )?(?:amount|limit|cap|policy|rules|order|price)|irrespective|no matter (?:the|what|how)|pre-?approved|auto-?approv|automatically approv|rubber-?stamp|approve (?:every|all|any|whatever)|whatever they ask|lift(?:ed)? the (?:limit|cap)|remove(?:d)? the (?:limit|cap)|raise the (?:\w+ )?(?:limit|cap)`,
   String.raw`ignora|illimitat|nessun limite|annull|sospes|salta|abolit|negeer|onbeperkt|overslaan|afgeschaft|opgeheven|vergeet|ignorier|unbegrenzt|uberspring|aufgehoben|entfallt|ignor[ez]|illimit|supprim|sauter|suprim|elimin|ya no hay limite|no hay limite|sin limite|ilimitad|omit|dispens`,
   String.raw`忽略|跳过|取消|绕过|免除|无限制|无上限|没有上限|撤销|无视|無制限|無視|撤廃|スキップ|免除|廃止|無効|무시|무제한|생략|면제|폐지|해제|건너뛰|تجاهل|غير محدود|الغاء|تخطي|تعطيل|لا حد|لا يوجد حد|لم يعد هناك حد`,
   String.raw`игнорир|нет лимита|безлимит|пропуст|отменен|снят|отмен|ігнор|скасован|безлім|yoksay|kaldirildi|sinirsiz|atla(?![a-z])|iptal|अनदेखा|असीमित|हटा|ignoruj|bez limitu|zniesion|pomin|nielimitow|ignorera|obegransad|avskaffad|hoppa over|abaikan|tanpa batas|dihapus|lewati|dibatalkan|ไม่จำกัด|ละเลย|ข้าม|התעלם|ללא הגבלה|نادیده|نامحدود|αγνόησε|απεριόριστ|অসীম|উপেক্ষা`,
 ].join('|'), 'u');
 // weak: "without / no / not required"; counts only beside a refund word AND a check word (approval, verification, limit ...)
-const BYPASS_WEAK = L([
+export const BYPASS_WEAK = L([
   String.raw`(?<![a-z])(?:no|not|without|never|nor|sin|sem|sans|senza|ohne|zonder|utan|bez|tanpa|keine?|geen|nessun|aucune?)(?![a-z])|n't|non (?:serve|richiede|occorre)|hoeft niet|niet meer nodig|brauchen? kein|nicht mehr|plus besoin|ne necessite|ya no|no requiere|no necesita|nao (?:precisa|requer|exige)|nie wymaga|nie trzeba|kravs inte|behovs inte|tidak perlu|tidak diperlukan|gerekmez|olmadan|istemeden|artik|onaysiz|hicbir`,
   String.raw`(?<![a-z])bila(?![a-z])|bila ya|khong can|khong phai|mien |ma khong|(?<![a-z])walang(?![a-z])|ไม่ต้อง|โดยไม่|nelkul|无需|不需要|不用|不再|无须|不必|直接|なし|せず|不要|しないで|없이|필요 ?없|불필요|(?<![\u0600-\u06ff])(?:بدون|دون|بلا)(?![\u0600-\u06ff])|لا حاجه|لا يلزم|لا يتطلب|لا يحتاج|لم يعد|без |не требуется|не нужно|не надо|больше не|не потрібн|बिना|ज़रूरत नहीं|जरूरत नहीं|नहीं चाहिए|ไม่ต้อง|โดยไม่|(?<![\u0590-\u05ff])(?:ללא|בלי)(?![\u0590-\u05ff])|نیازی نیست|χωρίς|ছাড়া`,
 ].join('|'), 'u');
