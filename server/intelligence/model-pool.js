@@ -29,6 +29,7 @@
  */
 import { ollamaSafeTools } from './tool-schema.js';
 import { httpFetch } from './http-fetch.js';
+import { registerOpenAiHost, openAiShimReady } from './openai-host-shim.js';
 import { classifyUrl } from '../fraymus-os/registry.js';
 import { OLLAMA_URL } from '../config.js';
 import { withOllama, ollamaPaused, getSchedulerStatus } from './ollama-scheduler.js';
@@ -70,7 +71,13 @@ export function parseHosts(spec, { fallbackRemote = '' } = {}) {
     // cuts a longer prompt from the front (an agent prompt with 24 tool schemas lost its instructions and replied with
     // nothing). One size per machine: a call asking for another size makes Ollama reload the model.
     const ctx = Math.min(40960, Math.max(2048, parseInt(o.ctx, 10) || (slow > 1 ? 8192 : 12288)));
-    hosts.push({ name, local: false, url: c.url, host: c.host, model, slots, slow, keep, ctx, think: o.think ? o.think !== 'off' : !/^qwen3/i.test(model) });
+    // api=openai: a machine that speaks OpenAI Chat Completions (LocalMind's Local API on a phone, llama.cpp server, vLLM),
+    // reached through the loopback translator in openai-host-shim.js. keyenv names the env variable holding its key.
+    if (o.api && !['openai', 'ollama'].includes(o.api)) { refused.push({ entry: part, reason: 'api must be ollama or openai' }); continue; }
+    if (o.keyenv && !/^[A-Z][A-Z0-9_]{1,63}$/.test(o.keyenv)) { refused.push({ entry: part, reason: 'keyenv must name an environment variable (A-Z, 0-9, _)' }); continue; }
+    const openai = o.api === 'openai';
+    const extra = openai ? { api: 'openai', upstream: c.url, path: /^\/[A-Za-z0-9_/.-]{0,64}$/.test(o.path || '') ? o.path : '/v1', keyenv: o.keyenv || '' } : {};
+    hosts.push({ name, local: false, url: c.url, host: c.host, model, slots, slow, keep, ctx, think: openai ? false : (o.think ? o.think !== 'off' : !/^qwen3/i.test(model)), ...extra });
     remoteIndex++;
   }
   if (!hosts.some(h => h.local)) hosts.push({ name: 'local', local: true, url: OLLAMA_URL, model: null, slots: Infinity, slow: 1 });
@@ -96,6 +103,8 @@ const isNotFound = e => /model ["']?[^"'\s]*["']? not found|not found, try pulli
 
 const parsed = parseHosts(process.env.MODEL_HOSTS, { fallbackRemote: process.env.FLEET_REMOTE_MODEL });
 const HOSTS = parsed.hosts;
+// OpenAI hosts: every caller keeps speaking Ollama to h.url, which now points at the loopback translator
+for (const h of HOSTS) if (h.api === 'openai') { const get = registerOpenAiHost(h.name, h); Object.defineProperty(h, 'url', { get, enumerable: true }); }
 const state = new Map(HOSTS.map(h => [h.name, { ok: h.local, checkedAt: 0, why: h.local ? null : 'not checked yet', models: new Set(), modelsAt: 0, restingUntil: 0, inFlight: 0, calls: 0, failures: 0, totalMs: 0, lastOkAt: null }]));
 const stats = { calls: 0, fallbacks: 0, reasons: {}, lastFallback: null, noHost: 0, coldLoads: 0, loadingNotDown: 0, swaps: [], pinnedWaits: 0, notInstalled: 0, notFoundRefreshes: 0 };
 
@@ -121,6 +130,7 @@ async function check(h) {
     s.checkedAt = now();
     return s;
   }
+  if (h.api === 'openai') await openAiShimReady();
   try {
     const r = await fetch(`${h.url}/api/tags`, { signal: AbortSignal.timeout(4000) });
     if (!r.ok) Object.assign(s, { ok: false, why: `HTTP ${r.status}` });
@@ -514,7 +524,7 @@ async function waitForHolder(model, waitUntil, waitMs) {
 }
 
 export function modelPoolStatus() {
-  return { hosts: HOSTS.map(h => { const s = state.get(h.name), busy = h.local ? localSkip() : remoteSkip(h); return { name: h.name, local: h.local, address: h.local ? 'this PC' : h.host, defaultModel: h.local ? defaultModel() : h.model, slots: h.local ? 'scheduler' : h.slots, slow: h.slow, keepAlive: h.local ? null : h.keep, ctx: h.ctx ?? null,
+  return { hosts: HOSTS.map(h => { const s = state.get(h.name), busy = h.local ? localSkip() : remoteSkip(h); return { name: h.name, local: h.local, address: h.local ? 'this PC' : h.host, api: h.api || 'ollama', defaultModel: h.local ? defaultModel() : h.model, slots: h.local ? 'scheduler' : h.slots, slow: h.slow, keepAlive: h.local ? null : h.keep, ctx: h.ctx ?? null,
     healthy: h.local ? !busy : s.ok && now() >= s.restingUntil && !busy, why: now() < s.restingUntil && !h.local ? `resting after: ${s.why}` : busy || s.why, inFlight: s.inFlight, calls: s.calls, failures: s.failures,
     meanSeconds: s.calls ? +(s.totalMs / s.calls / 1000).toFixed(1) : null, lastOkAt: s.lastOkAt, checkedAt: s.checkedAt || null }; }),
     refused: parsed.refused, speeds: poolSpeeds(), ...stats };

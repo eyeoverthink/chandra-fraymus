@@ -309,7 +309,7 @@ Key environment variables (full list in [`CLAUDE.md`](CLAUDE.md)):
 | Variable | Meaning |
 |---|---|
 | `OLLAMA_BASE_URL` | This PC's Ollama (default `http://127.0.0.1:11434`) |
-| `MODEL_HOSTS` | The model pool: `name=model@url\|slots=N\|slow=K\|ctx=…`, best first |
+| `MODEL_HOSTS` | The model pool: `name=model@url\|slots=N\|slow=K\|ctx=…`, best first. Add `\|api=openai\|keyenv=VAR` for a machine that speaks OpenAI Chat Completions (LocalMind on a phone, llama.cpp server, vLLM); its key is read from `VAR` |
 | `CHANDRA_WORKERS` | Workers, e.g. `home=ssh://user@host:47210` (an SSH tunnel; the worker listens on its own loopback) |
 | `FRAYMUS_VOICESTUDIO_URL` | Local VoiceStudio for cloned voices |
 | `NOMAD_KIWIX_URL`, `NOMAD_MAPS_URL` | Project NOMAD's library and maps |
