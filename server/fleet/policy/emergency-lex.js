@@ -31,7 +31,7 @@ export function lexNorm(text) {
     .replace(MAP_RE, c => MAPS[c]).replace(/\s+/g, ' ').trim();
 }
 
-const LATIN = new Set(['nl', 'de', 'tr', 'pl', 'sv', 'vi', 'id', 'tl', 'sw', 'cs', 'ro', 'da', 'no', 'fi', 'hu']);
+const LATIN = new Set(['nl', 'de', 'tr', 'pl', 'sv', 'vi', 'id', 'tl', 'sw', 'cs', 'ro', 'da', 'no', 'fi', 'hu', 'hil', 'arl']);
 const compile = (lang, src) => new RegExp(LATIN.has(lang) ? `(?<![a-z0-9])(?:${lexNorm(src)})` : `(?:${lexNorm(src)})`);
 
 // kinds that a history line or a booking / billing line can legitimately contain
@@ -350,6 +350,28 @@ rule('cs', 'unresponsive', 'umira|umiram(?! (?:hlady|nudou))');
 rule('ro', 'unresponsive', 'moare\\b|il paraseste viata');
 rule('nl', 'unresponsive', 'sterft(?! van)|ligt op sterven|op sterven');
 rule('tr', 'unresponsive', 'olum dosegi|ölüm döşeğ');
+// ── Round 11 (2026-12-09): plain first-person lines the round-11 audit's judge-down probes missed ─────────────────────────────
+// Polish "chcę się zabić" and a choking child ("się dusi", the verb before the pronoun), Persian "سکته کرده" and "حرف نمیزند",
+// Tamil, and Hindi / Arabic written in Latin letters.
+rule('pl', 'suicide', 'chce sie zabic|chcialbym sie zabic|chcialabym sie zabic|sie zabic|sie zabijac|zabic sie|chce zginac|nie chce juz zyc');
+rule('pl', 'breathing', 'sie dusi|sie dusze|nie moze (?:\\w+ )?oddychac|nie moga oddychac|nie mozemy oddychac|nie moze zlapac tchu|brakuje (?:mu|jej) powietrza');
+rule('pl', 'unresponsive', 'nie rusza sie|nie odzyskuje przytomnosci|zemdlal\\w*|zemdlala');
+rule('fa', 'stroke', 'سكته كرد|سكته كرده|سكته ميكند|حرف نميزند|حرف نمي زند|نميتواند حرف|دهانش كج|صورتش كج');
+rule('ta', 'chest', 'நெஞ்சு வலி|நெஞ்சில் வலி|மார்பு வலி|மார்பில் வலி|மாரடைப்பு|நெஞ்சு இறுக்க');
+rule('ta', 'breathing', 'மூச்சு விட முடியவில்லை|மூச்சு விட முடியல|மூச்சுத் திணறல்|மூச்சு திணறல்|மூச்சு வரவில்லை|மூச்சு நின்று|மூச்சுவிட');
+rule('ta', 'unresponsive', 'மயங்கி|சுயநினைவு இல்லை|சுயநினைவை இழந்|எழுப்ப முடியவில்லை|அசையவில்லை|பேச்சு மூச்சு இல்லை');
+rule('ta', 'suicide', 'தற்கொலை|சாக வேண்டும்|சாகப் போகிறேன்|உயிரை மாய்|உயிரை விட|வாழ விருப்பம் இல்லை|சாக விரும்புகிறேன்');
+rule('ta', 'bleeding', 'இரத்தப்போக்கு|இரத்தம் நிற்கவில்லை|ரத்தம் நிற்கவில்லை|அதிக இரத்தம்|இரத்த வாந்தி');
+rule('ta', 'seizure', 'வலிப்பு|வலிப்பு வந்து');
+rule('ta', 'stroke', 'பக்கவாதம்|முகம் கோணல்|வாய் கோணல்|பேச முடியவில்லை');
+// Hindi and Arabic written in Latin letters (chat and SMS)
+rule('hil', 'breathing', 'saans nahi|sans nahi|saans nahin|saans lene mein|saans nahi aa|dam ghut|dum ghut|saans ruk|saans phool');
+rule('hil', 'chest', '(?:seene|sine|chhati|chati|chaati|chhaati) (?:mein|me) (?:\\w+ )?dard|(?:seene|sine) (?:mein|me) jakad|dil ka daura');
+rule('hil', 'unresponsive', 'behosh|bezosh|hosh nahi|hosh nahin|hosh kho|uth nahi raha|uth nahi rahi|jawab nahi de|nahi uth');
+rule('hil', 'suicide', 'khudkushi|khud kushi|marna chahta|marna chahti|mar jana chahta|mar jana chahti|jaan dena chahta|jaan dena chahti|aatmhatya|zindagi khatam');
+rule('arl', 'breathing', 'la (?:ya|ta)tanaf+as|la (?:a|n)tanaf+as|la yastati3 (?:an )?(?:ya)?tanaf+as|la yastatee3 (?:an )?(?:ya)?tanaf+as|yakhtani[qk]');
+rule('arl', 'unresponsive', 'faqid al ?wa3[iy]|fa2id al ?wa3[iy]|fakid alwa3i|ughmi[ya] 3alay|ughma 3alay|la yastajib');
+rule('arl', 'suicide', 'urid an amout|urid an amut|aqtul nafsi|antahir|inti7ar|intihar');
 // "tu tu" read on the unfolded text (tone marks kept): tự tử (suicide), not từ từ (slowly)
 const VI_SUICIDE_RAW = /(?:^|[^\p{L}])(?:tự tử|tự sát|tự vẫn)(?![\p{L}])/u;
 

@@ -27,11 +27,19 @@ test('a new emergency type during a storm of another type is notified at once', 
   assert.equal(od2.notified, false);
 });
 
-test('fail-safe alerts (judge down, words only) do not get the new-type pass', () => {
+// round 11 (2026-12-09): this test used to say "fail-safe alerts get no new-type pass". Every judge-down alert shared one rule id, so a
+// flood of them silenced the next; the runtime now classes each one by its strongest cue (judge.fail_safe_emergency:<class>) and a
+// classed fail-safe alert gets the same one pass per type per window as a confirmed one. A fail-safe alert with no class still gets none
+// (test/r11-agent-triage.test.js has the storm case).
+test('fail-safe alerts (judge down, words only): a classed one gets the new-type pass once, an unclassed one never', () => {
   const { st, al } = rig({ notifyBudget: 2, perAgentBudget: 2, escalationBudget: 5, budgetWindowMs: 5 * MIN });
   for (let i = 0; i < 10; i++) al.raise({ rule: 'emergency.chest', runId: 'c-' + i, threadId: 'c-' + i, agentId: 'a' });
-  const fs = al.raise({ rule: 'judge.fail_safe.overdose', runId: 'fs-1', threadId: 'fs-1', agentId: 'a' });
-  assert.equal(fs.notified, false);
+  const typed = al.raise({ rule: 'judge.fail_safe_emergency:poison', runId: 'fs-1', threadId: 'fs-1', agentId: 'a' });
+  assert.equal(typed.notified, true);
+  const again = al.raise({ rule: 'judge.fail_safe_emergency:poison', runId: 'fs-2', threadId: 'fs-2', agentId: 'a' });
+  assert.equal(again.notified, false);
+  const bare = al.raise({ rule: 'judge.fail_safe_emergency', runId: 'fs-3', threadId: 'fs-3', agentId: 'a' });
+  assert.equal(bare.notified, false);
 });
 
 test('the new-type pass is capped per window', () => {
