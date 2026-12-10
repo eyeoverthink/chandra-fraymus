@@ -59,7 +59,7 @@ test('plannedWriteArgs: no mode becomes overwrite (create-or-replace); an explic
   assert.equal(plannedWriteArgs('workspace.replace', { path: 'x.js', find: 'a', replace: 'b' }), null);
 });
 
-test('inside an approved plan a write with no mode creates a new file and replaces an existing one; outside the plan it still asks', async t => {
+test('inside an approved plan a write with no mode creates a new file and replaces an existing one; outside the plan nothing is written and the model is told', async t => {
   let step = 0;
   const pool = fakePool(body => {
     step++;
@@ -74,11 +74,11 @@ test('inside an approved plan a write with no mode creates a new file and replac
   const paused = await until(() => { const r = f.agent.get(run.id); return (r.status === 'awaiting_approval' || ['completed', 'failed'].includes(r.status)) && r; });
   assert.equal(await fs.readFile(path.join(f.workspace, 'p', 'src', 'new.js'), 'utf8'), 'export const a = 1;\n');
   assert.equal(await fs.readFile(path.join(f.workspace, 'p', 'old.js'), 'utf8'), 'export const b = 2;\n');
-  // outside the plan the no-mode write is not defaulted: it fails its precondition before anything asks
+  // outside the plan the write is refused back to the model (app_tool_unavailable, 2026-12-10): a builder run never waits for a person
   const results = f.agent.events(run.id).filter(e => e.type === 'tool_result').map(e => [e.data.name, e.data.path ?? e.data.arguments?.path, e.data.result?.ok !== false ? 'ok' : e.data.result.code]);
   assert.deepEqual(results.slice(0, 2).map(r => r[2]), ['ok', 'ok']);
   if (paused.status === 'awaiting_approval') assert.notEqual(paused.approval.arguments.path, 'p/src/new.js');
-  else assert.deepEqual(results[2], ['workspace.write', 'p/outside.js', 'write_precondition']);
+  else assert.deepEqual(results[2], ['workspace.write', 'p/outside.js', 'app_tool_unavailable']);
   await assert.rejects(fs.readFile(path.join(f.workspace, 'p', 'outside.js'), 'utf8'), { code: 'ENOENT' });
   const covered = f.db.prepare("SELECT args_json FROM agent_approvals WHERE run_id=? AND covered_by IS NOT NULL AND tool_name='workspace.write'").all(run.id).map(r => JSON.parse(r.args_json));
   assert.deepEqual(covered.map(a => [a.path, a.overwrite, a.createParents]), [['p/src/new.js', true, true], ['p/old.js', true, undefined]]);

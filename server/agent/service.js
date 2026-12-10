@@ -618,7 +618,10 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
             // builder runs the project's tests itself after every milestone, so the call comes back to the model as unavailable.
             // Same bench, next run: audit-log M1 called workspace.plan for a new plan, the bench said no and M1 was cancelled.
             // Inside an app build nothing uncovered ever waits for a person; the model is told what it can do instead.
-            const appRefused = !plan && request.budgetProfile === 'app';
+            // Interactive app runs (agent.start, no plan yet) still ask a person for workspace changes; only a builder run that
+            // started under a pre-approved plan refuses them.
+            const preapproved = () => Boolean(db.prepare("SELECT 1 FROM agent_approvals WHERE run_id=? AND call_id='preapproved-plan'").get(id));
+            const appRefused = !plan && request.budgetProfile === 'app' && (!call.tool.name.startsWith('workspace.') || preapproved());
             const appRefusal = () => call.tool.name === 'workspace.plan'
               ? 'workspace.plan is not needed inside an app build: this milestone\'s plan is already approved. Write the milestone\'s files with workspace.write now.'
               : call.tool.name.startsWith('workspace.')
