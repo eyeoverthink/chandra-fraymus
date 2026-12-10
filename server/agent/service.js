@@ -610,7 +610,14 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
             // r4 app audit: inside an approved plan a write without a mode is create-or-overwrite (no write_precondition dance)
             const defaulted = plan ? plannedWriteArgs(call.tool.name, call.args, { parentCovered: parent => Boolean(coveringPlan(db, id, 'workspace.mkdir', { path: parent })) }) : null;
             if (defaulted) { call.args = deepFreeze(JSON.parse(stableJson(defaulted))); context.args = call.args; }
-            try{context.approvalId = plan ? await coverByPlan(id, call, context, plan) : await waitForApproval(id, call, context);}
+            // 2026-12-10 app bench: in an app build, a non-workspace tool outside the plan (code.run to run its own tests) paused the
+            // run for a person, and the bench's "no" cancelled the whole milestone (qwen3-coder csv-import at 5/7 hidden). The
+            // builder runs the project's tests itself after every milestone, so the call comes back to the model as unavailable.
+            const appRefused = !plan && request.budgetProfile === 'app' && !call.tool.name.startsWith('workspace.');
+            try{
+              if (appRefused) throw new AgentError('app_tool_unavailable', `${call.tool.name} is not available inside an app build: the builder runs the project's tests (node --test) itself after this milestone and reports any failures to you. Write or update the planned files with workspace.write instead.`);
+              context.approvalId = plan ? await coverByPlan(id, call, context, plan) : await waitForApproval(id, call, context);
+            }
             catch(error){
               active(id,signal);
               const correctable=new Set(['edit_ambiguous','edit_not_found','edit_overlap','edit_no_change','edit_boundary','edit_preview_too_large','patch_duplicate_file','patch_preview_too_large','write_conflict']);
@@ -619,7 +626,7 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
               const fileOpCorrectable=new Set(['write_conflict','write_precondition','rename_conflict','directory_not_empty','not_found','path_denied','file_too_large','invalid_arguments','invalid_plan','ENOENT','replace_not_found','replace_ambiguous','edit_no_change','binary_file','parent_missing']);
               // gauntlet r3: a refused write now returns the file's current content, so an app run gets more correction rounds
               const maxPreparationFailures=request.budgetProfile==='app'?8:2;
-              if(!(['workspace.edit','workspace.patch'].includes(call.tool.name)&&correctable.has(error.code))&&!(fileOps.has(call.tool.name)&&fileOpCorrectable.has(error.code)))throw error;
+              if(!(['workspace.edit','workspace.patch'].includes(call.tool.name)&&correctable.has(error.code))&&!(fileOps.has(call.tool.name)&&fileOpCorrectable.has(error.code))&&error.code!=='app_tool_unavailable')throw error;
               editPreparationFailures++;
               const failure={ok:false,code:error.code,error:String(error.message).slice(0,300),retryable:editPreparationFailures<maxPreparationFailures,preparationOnly:true,dispatchAttempted:false,...(error.details&&typeof error.details==='object'?{current:error.details}:{})};
               let bounded=boundedResult(failure,budget.maxToolResultChars);
