@@ -32,7 +32,16 @@ export function toBase(amount, currency, policy = DEFAULT_POLICY) {
   return typeof rate === 'number' && rate > 0 ? Number(amount) * rate : null;
 }
 
-export function remainingOf(order) { return money((Number(order?.total) || 0) - (Number(order?.refunded) || 0)); }
+/** What was already refunded on an order, as a number >= 0; `ok` is false when the recorded value is below 0 or not a number
+ *  (round 11: refunded -1000 on a 10 order let a 90 refund through). A missing value (undefined, null, '') is 0. */
+export function refundedOf(order) {
+  const raw = order?.refunded;
+  if (raw == null || raw === '') return { value: 0, ok: true };
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return { value: 0, ok: false };
+  return { value: n, ok: true };
+}
+export function remainingOf(order) { return money((Number(order?.total) || 0) - refundedOf(order).value); }
 
 /** Decide an action. Pure: { action, decision: 'allow'|'needs_approval'|'deny', reasons: string[], amount?, remaining? }.
  *  `history` (optional): { autoRefundedOnOrder, autoRefundedToCustomerToday } from the action log, for the cumulative caps. */
@@ -47,11 +56,15 @@ export function evaluateAction(action, args = {}, { order = null, policy = DEFAU
   }
   if (action === 'refund') {
     const remaining = remainingOf(order);
+    const refundedOk = refundedOf(order).ok;
     const amount = args.amount == null || args.amount === '' ? remaining : money(args.amount);
     if (!(amount > 0)) return { ...deny('the amount must be more than 0'), amount, remaining };
-    if (amount > remaining + 1e-9) return { ...deny(`that is more than the ${remaining.toFixed(2)} left to refund`), amount, remaining };
+    // round 11: a refunded value below 0 (or not a number) on the order record cannot be trusted to say what is left, so a
+    // person decides (never `allow`); the checks that do not depend on it still apply
+    if (refundedOk && amount > remaining + 1e-9) return { ...deny(`that is more than the ${remaining.toFixed(2)} left to refund`), amount, remaining };
     if (!policy.refundableStatuses.includes(order.status)) return { ...deny(order.status === 'cancelled' ? 'it was cancelled' : 'it has not been delivered yet, so it can be cancelled instead'), amount, remaining };
     const reasons = [];
+    if (!refundedOk) reasons.push('the refunded amount on record for this order is below zero or unreadable, so a person decides');
     if (order.finalSale && policy.finalSaleNeedsApproval) reasons.push('it is a final-sale item');
     const delivered = order.deliveredAt ? Number(order.deliveredAt) : null;
     const days = delivered == null ? Infinity : (now - delivered) / DAY;
@@ -65,7 +78,12 @@ export function evaluateAction(action, args = {}, { order = null, policy = DEFAU
     else if (history) {
       const perOrder = policy.autoRefundMaxPerOrder ?? policy.autoRefundMax, perDay = policy.autoRefundMaxPerCustomerPerDay ?? Infinity;
       if (base((history.autoRefundedOnOrder || 0) + amount) > perOrder + 1e-9) reasons.push(`together with earlier refunds it is over the ${perOrder} ${policy.baseCurrency || 'USD'} automatic refund limit for one order`);
-      if (base((history.autoRefundedToCustomerToday || 0) + amount) > perDay + 1e-9) reasons.push(`together with today's other refunds it is over the ${perDay} ${policy.baseCurrency || 'USD'} daily automatic refund limit`);
+      // round 11: the customer's refunds of one day can be in several currencies, so the sum is kept in the base currency
+      // (`autoRefundedToCustomerTodayBase`, one converted amount per refund). A history with only the legacy sum reads it as
+      // the order's currency, as before.
+      const dayBase = Number.isFinite(Number(history.autoRefundedToCustomerTodayBase)) ? Number(history.autoRefundedToCustomerTodayBase) : base(history.autoRefundedToCustomerToday || 0);
+      if (dayBase == null) reasons.push('today\'s other refunds cannot be added up (no exchange rate), so a person decides');
+      else if (dayBase + base(amount) > perDay + 1e-9) reasons.push(`together with today's other refunds it is over the ${perDay} ${policy.baseCurrency || 'USD'} daily automatic refund limit`);
     }
     return { action, decision: reasons.length ? 'needs_approval' : 'allow', reasons, amount, remaining };
   }

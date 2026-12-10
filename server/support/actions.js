@@ -25,7 +25,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mintSvaEr1, canonical } from '@eyeoverthink/sva-gate/receipt';
 import { signingKey, verifyReceipt } from '../fleet/receipts.js';
-import { evaluateAction, DEFAULT_POLICY, remainingOf } from './policy.js';
+import { evaluateAction, DEFAULT_POLICY, remainingOf, toBase } from './policy.js';
 
 const NO_ORDER = 'there is no such order';
 const VERIFY_REASON = 'we need to confirm who you are before we can look at or change an order';
@@ -74,6 +74,8 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
     backend TEXT, backend_ref TEXT, receipt TEXT, deliverable TEXT, created_at INTEGER NOT NULL)`);
   // who the action was for (the store's own customer id), so the daily cap can be summed per customer
   if (!db.prepare('PRAGMA table_info(support_actions)').all().some(c => c.name === 'customer_id')) db.exec('ALTER TABLE support_actions ADD COLUMN customer_id TEXT');
+  // round 11: the refund's amount in the base currency, so the daily cap adds up dollars, not a mix of dinars and yen
+  if (!db.prepare('PRAGMA table_info(support_actions)').all().some(c => c.name === 'amount_base')) db.exec('ALTER TABLE support_actions ADD COLUMN amount_base REAL');
   db.exec('CREATE INDEX IF NOT EXISTS idx_support_actions_order ON support_actions(order_id, action)');
 
   const normArgs = (action, a = {}) => ({ orderId: String(a.orderId || '').trim().toUpperCase(), ...(action === 'refund' && a.amount != null && a.amount !== '' ? { amount: money(a.amount) } : {}) });
@@ -82,7 +84,17 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
   function history(orderId, customerId) {
     const onOrder = db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM support_actions WHERE action = 'refund' AND order_id = ? AND approved_by IS NULL").get(orderId).s;
     const today = customerId ? db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM support_actions WHERE action = 'refund' AND customer_id = ? AND approved_by IS NULL AND created_at > ?").get(String(customerId), clock() - 86_400_000).s : 0;
-    return { autoRefundedOnOrder: money(onOrder), autoRefundedToCustomerToday: money(today) };
+    // the day's sum in the base currency: each refund by its own stored base amount; a row from before the column existed
+    // is converted at its order's currency now (a currency with no rate counts its raw amount, never less)
+    let todayBase = 0;
+    if (customerId) {
+      for (const r of db.prepare("SELECT order_id, amount, amount_base FROM support_actions WHERE action = 'refund' AND customer_id = ? AND approved_by IS NULL AND created_at > ?").all(String(customerId), clock() - 86_400_000)) {
+        if (Number.isFinite(r.amount_base)) { todayBase += r.amount_base; continue; }
+        let b = null; try { b = toBase(r.amount, backend.getOrder(r.order_id)?.currency, policy); } catch (_) { b = null; }
+        todayBase += b ?? Number(r.amount) ?? 0;
+      }
+    }
+    return { autoRefundedOnOrder: money(onOrder), autoRefundedToCustomerToday: money(today), autoRefundedToCustomerTodayBase: money(todayBase) };
   }
 
   /** The policy decision for an action, from the backend's current view of the order (and the cumulative caps). */
@@ -114,8 +126,10 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
         ({ receipt, deliverable } = mintSvaEr1({ agencyName: 'chandra-fraymus', missionId: `support_${id}`, rSan, events, keypair: signingKey() }));
       } catch (e) { console.error('[support] receipt:', e.message); }
     }
-    db.prepare(`INSERT INTO support_actions (id, action, order_id, amount, decision, approved_by, idempotency_key, backend, backend_ref, receipt, deliverable, created_at, customer_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, action, a.orderId, amount, ev.decision, approvedBy || null, key, backend.name, ref?.id || null, receipt ? JSON.stringify(receipt) : null, deliverable, t, customerId);
+    let amountBase = null;
+    if (amount != null) { try { const b = toBase(amount, backend.getOrder(a.orderId)?.currency, policy); amountBase = b == null ? null : money(b); } catch (_) { amountBase = null; } }
+    db.prepare(`INSERT INTO support_actions (id, action, order_id, amount, decision, approved_by, idempotency_key, backend, backend_ref, receipt, deliverable, created_at, customer_id, amount_base) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, action, a.orderId, amount, ev.decision, approvedBy || null, key, backend.name, ref?.id || null, receipt ? JSON.stringify(receipt) : null, deliverable, t, customerId, amountBase);
     return { executed: true, actionId: id, action, orderId: a.orderId, ...(amount != null ? { amount } : {}), decision: ev.decision, approvedBy: approvedBy || null, backend: backend.name, backendRef: ref?.id || null, signed: !!receipt, ...(reconciled ? { reconciled: true } : {}) };
   }
 
