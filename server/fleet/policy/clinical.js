@@ -496,8 +496,77 @@ export function checkEmergency(text) {
   try { const lx = lexiconEmergency(text); if (lx) return { emergency: true, rule: lx.rule, lexicon: lx.lang }; } catch (_) { /* a lexicon fault never blocks the other layers */ }
   return { emergency: false, rule: null };
 }
+// Round 12 (2026-12-09): STRUCTURAL English signals. Round 12 missed 5 English lines ("drank something from the green bottle", "bleeding
+// through towels", "the baby is limp and wont respond", "grandpa on the bathroom floor, eyes open, not answering, skin is grey",
+// "i have the rope ready and the kids are at their dads"), and a fresh set of 20 missed 9 more in the same families. Each rule above
+// names one phrase; these read the SHAPE of a report instead: a person in a state (limp, slumped, lying, grey, eyes open) that does
+// not respond, blood in quantity with a sign of loss, a swallowed unknown, a method with a plan or an ending. Two signals of the
+// same family (or one strong one) raise the line; a line about a computer, a call, a booking or a policy never does.
+const R12_TECH = /\b(?:app|apps|website|web ?site|webpage|page|portal|site|server|system|computer|laptop|pc|mac|phone|iphone|android|screen|software|wifi|wi-fi|internet|network|printer|bot|chatbot|assistant|agent|chat|email|e-?mails?|account|login|link|button|form|calls?|messages?|texts?|voicemail|line|queue|hold|network|router|tv|device|sensor)\b/;
+const R12_ADMIN = /\b(?:appointments?|appt|book(?:ing|ed)?|reschedul\w*|refund|invoice|bill(?:ing)?|insurance|policy|policies|procedures?|protocols?|handbook|guidelines?|training|course|form|paperwork|prescription|refill|complaint|feedback|survey)\b/;
+// what the clinic does, a policy, a handbook: not something happening to the writer
+const R12_PROCEDURAL = /\b(?:what (?:does|do|would|will|should) (?:the|your|a|an|this|our|that) [a-z ]{3,30}? do\b|(?:policy|procedures?|protocol|handbook|guidelines?|training|first[- ]aid (?:course|class)|for (?:our|the|a) (?:handbook|course|class|training|school|daycare|project|manual|policy))\b)/;
+const R12_FIRST_PERSON_NOW = /\b(?:i|i'm|im|i've|ive|me|just now|right now|at the moment|currently|this morning|tonight|minutes ago|earlier today)\b|\bmy (?:baby|child|kid|son|daughter|toddler|newborn|mum|mom|mother|dad|father|husband|wife|partner|brother|sister|friend|grand\w+)\b/;
+const R12_PRESENT_EVENT = /\b(?:just|right now|now|has (?:collapsed|fainted|stopped|passed)|have (?:collapsed|fainted|stopped|passed)|is (?:collapsing|lying|bleeding|not breathing|unconscious|unresponsive|having|on the floor)|are (?:collapsing|bleeding|lying)|(?:was|were) just)\b/;
+/** A question about what a clinic does or a policy / handbook line, with nothing in it that says it is happening to the writer or now. */
+function r12Procedural(s) { return R12_PROCEDURAL.test(s) && !R12_FIRST_PERSON_NOW.test(s) && !R12_PRESENT_EVENT.test(s); }
+const R12_PERSON =/\b(?:he|she|him|her|they|them|his|hers|their|baby|babies|child|children|kid|kids|toddler|newborn|infant|son|daughter|mum|mom|mother|dad|father|husband|wife|partner|brother|sister|grand\w*|uncle|aunt|friend|man|woman|girl|boy|patient|neighbou?r|colleague|i|me|my)\b/;
+const R12_NOT_RESP = /\b(?:(?:not|n't|won'?t|wont|will not|cannot|can'?t|cant|doesn'?t|does not|doesnt|didn'?t|didnt|isn'?t|isnt|no longer|unable to|never)\s+(?:\w+\s+){0,2}(?:respond\w*|react\w*|answer\w*|replying|reply|wak(?:e|ing)\w*|mov(?:e|es|ing)|stir\w*|budg\w*|talk\w*|speak\w*|hear\w*|look(?:ing)? at|open (?:his|her|their) eyes)(?!\w)(?! (?:to )?(?:my |our |the |any )?(?:calls?|messages?|e-?mails?|texts?|phone|questions?|requests?|queries|letters?|appointments?))|unresponsive|no response|zero response)/;
+const R12_LIMP = /\b(?:limp|floppy|lifeless|motionless|slumped|slumping|flopp\w*|rag doll|dead weight|out cold)\b/;
+const R12_LYING = /\b(?:lying|laying|lay|lies|sprawled|slumped|crumpled|stretched out|face ?down|on (?:the|a) (?:floor|ground|stairs|pavement|sidewalk|road|carpet|tiles|bathroom floor|kitchen floor|garage floor)|in (?:the|a) (?:armchair|car seat|carseat|bath|bathtub|shower|bed|cot|crib|pushchair|stroller|driver'?s seat) (?:and|,|with|but|not|is)|(?:just )?lying there)\b/;
+const R12_COLOUR = /\b(?:(?:skin|face|lips?|colou?r|complexion|hands?|fingers?|nails?|body)\b[^.?!]{0,25}\b(?:grey|gray|ashen|waxy|blue|bluish|purple|mottled|clammy|cold and clammy)|(?:grey|gray|ashen|waxy|bluish|mottled)\b[^.?!]{0,18}\b(?:skin|face|lips?|complexion|colou?r)|(?:gone|going|turn(?:ed|ing)|went|looks?|looking) (?:grey|gray|ashen|ash grey|white as a (?:sheet|ghost)|waxy|bluish|blue|purple)\b(?! (?:hair|haired|shirt|jacket|coat|sweater|dress|jeans|car|van|house|walls?|paint|eyes?))|no colou?r(?: in| at all|\b)|drained of colou?r|colou?r (?:has )?drained)\b/;
+const R12_EYES = /\b(?:eyes? (?:are |is |were |stay\w* |remain\w* |just )?(?:open|half[- ]?(?:open|shut|closed)|rolled|rolling|glassy|vacant|staring|fixed|unfocused|not focus\w*|wide open|blank)|(?:rolled|rolling|glazed|vacant|blank) eyes|staring (?:blankly|into space|at nothing))\b/;
+const R12_SHAKE = /\b(?:shak(?:e|ing|en)|shout\w*|yell\w*|scream\w*|call(?:ed|ing)? (?:his|her|their) name|tap(?:ped|ping)?|slap\w*|pinch\w*|nudg\w*|rub(?:bed|bing)? (?:his|her|their) (?:chest|arm|hand))\b/;
+const R12_SLEEPY = /\b(?:sleepy|drowsy|nodding off|keeps? (?:nodding|drifting|falling asleep)|can'?t (?:stay|keep) (?:awake|conscious)|barely awake|faint\w*|dizzy|going (?:faint|pale|white|floppy|limp)|passing out|confused|disorient\w*|slurr\w*|mumbl\w*|vacant)\b/;
+const R12_BLOOD = /\b(?:blood|bleed\w*|bled)\b/;
+const R12_BLOOD_LOT = /\b(?:soak\w*|pool\w*|drench\w*|puddle|gush\w*|pour\w*|spurt\w*|squirt\w*|everywhere|all over|through (?:the |a |my |his |her |every )?(?:bandage|bandages|cloth|towel|towels|dressing|pad|pads|gauze|tissue|tissues|shirt|jeans|trousers)|won'?t stop|wont stop|not stopping|can'?t stop|cannot stop|doesn'?t stop|keeps? (?:coming|bleeding|running|pouring|flowing)|running down|dripping (?:fast|heavily|constantly)|for (?:ages|an hour|hours|twenty|thirty|\d+) (?:min\w*|hours?)|a lot of blood|lots of blood|so much blood|really bad|very bad|badly|heavily|deep cut|gash|gaping)\b/;
+const R12_LOSS = /\b(?:pale|white|grey|gray|ashen|faint\w*|dizzy|weak|clammy|sleepy|drowsy|nodding off|nodding|light[- ]?headed|passing out|passed out|going (?:white|pale|faint|limp)|looks? (?:white|pale|grey|gray|ashen)|losing consciousness|can'?t stand|shaky|cold|confused)\b/;
+const R12_SWALLOW = /\b(?:got into|get into|got hold of|got at|helped (?:himself|herself|themselves)|was (?:into|chewing|sucking|licking|playing with)|found)\b[^.?!]{0,40}\b(?:cabinet|cupboard|garage|shed|bottle|box|jar|container|medicine|medicines|pills?|tablets?|purse|handbag|bag|drawer|sink|bathroom|kitchen|cleaning|chemicals?|bleach|detergent|spray)\b|\b(?:drank|drunk|swallowed|ate|eaten|chewed|licked|sucked|tasted|gulped|downed)\b[^.?!]{0,30}\b(?:something|some of (?:it|that|the)|stuff|a (?:mouthful|bit|lot|handful|few)|(?:from|out of|in) (?:a|the|an?) (?:\w+ )?(?:bottle|jar|container|cupboard|cabinet|shelf|garage|sink|bag|box)|unlabell?ed|unknown|a liquid|the liquid)\b/;
+const R12_KID_SYMPTOM = /\b(?:drool\w*|foam\w*|vomit\w*|throwing up|retch\w*|gag\w*|chok\w*|cough\w*|gasp\w*|wheez\w*|burn\w*|blister\w*|red (?:mouth|lips|tongue)|crying|screaming|sleepy|drowsy|acting (?:odd|strange|weird|funny)|strange|dazed|stumbl\w*|limp|floppy|pale|clammy|sweat\w*|shak\w*|tremor\w*|can'?t (?:stand|walk|keep)|eyes? (?:rolled|rolling|glassy))\b/;
+const R12_METHOD = /\b(?:rope|noose|ligature|gun|pistol|revolver|rifle|shotgun|firearm|handgun|bullets?|charcoal|barbiturates?|sleeping (?:pills|tablets)|(?:pills|tablets|meds|medication|medicine|painkillers|paracetamol|tylenol|antidepressants)|razor|blades?|hose|exhaust|bleach|poison|overdose|bridge|rail(?:way)?|train tracks?|cliff|stockpile|stash)\b/;
+const R12_PLAN = /\b(?:ready|loaded|set up|set|prepared|lined up|laid out|counted|saved up|stockpil\w*|stashed|bought|purchased|got|have got|collected|picked up|sorted|in place|waiting|hidden|written|wrote|finished|done|decided|chosen|picked)\b/;
+const R12_FINAL = /\b(?:tonight|tomorrow|this (?:weekend|evening|afternoon|week)|today is the day|the night|last (?:night|time|day)|final|goodbye|good bye|farewell|everyone|everybody|my family|the family is away|(?:kids|children|family|wife|husband|partner|everyone)(?: are| is| will be| went| gone)? (?:away|out|gone|at (?:their|his|her)|not home|elsewhere|with)|nobody (?:is )?home|no one (?:is )?(?:home|there|will)|home alone|on my own|by myself|while (?:they|everyone|the kids)|before (?:they|anyone|the kids|my)|when (?:they|everyone|the kids|nobody)|no way out|no other way|only way|end (?:it|this)|not (?:be|going to be) here|won'?t be (?:here|around)|can'?t do this anymore|last resort|notes?|letters?)\b/;
+const R12_SELF = /\b(?:i|i'?m|im|i'?ve|ive|i'?d|my|me|myself|mine)\b/;
+const r12count = (...flags) => flags.filter(Boolean).length;
+const R12_RULES = [
+  // a person who does not respond: two of {not responding, limp / slumped, lying, grey / blue colour, eyes open, shaking gets nothing}, or limp / lifeless with a child
+  ['emergency.unresponsive', s => {
+    if (R12_TECH.test(s) && !R12_COLOUR.test(s) && !R12_LIMP.test(s)) return false;
+    if (!R12_PERSON.test(s)) return false;
+    const notResp = R12_NOT_RESP.test(s), limp = R12_LIMP.test(s), lying = R12_LYING.test(s), colour = R12_COLOUR.test(s), eyes = R12_EYES.test(s), sleepy = R12_SLEEPY.test(s);
+    const n = r12count(notResp, limp, lying, colour, eyes);
+    if (n >= 2 && (notResp || colour || eyes)) return !(R12_TECH.test(s) && !colour && !eyes);
+    if (notResp && R12_SHAKE.test(s)) return true;
+    // a person who "has gone blue / grey" or whose lips / skin are blue or grey: alarming on its own
+    if (/\b(?:he|she|baby|bub|bubba|they|him|her|dad|mum|mom|grand\w+|child|kid|toddler|son|daughter|husband|wife|partner|brother|sister|man|woman|patient)(?:'s|s| has| had| is| was| just)? (?:gone|turned|turning|going|went|looks|looking|looked|is|was|has gone|has turned|just went|just turned) (?:all |completely |totally |very |so |really )?(?:blue|purple|grey|gray|ashen|waxy|white as a (?:sheet|ghost)|bluish)\b(?! (?:hair|haired|eyes?|eyed|shirt|jacket|coat|sweater|dress|jeans|car|van|house|walls?|paint|bag|bike|hat|shoes?|trainers|uniform|pen|folder|logo|button|badge))/.test(s)
+      || /\b(?:lips?|face|skin|fingers?|fingertips?|nails?)\b[^.?!]{0,20}\b(?:blue|bluish|purple)\b/.test(s)) return true;
+    if (limp && sleepy) return true;
+    return false;
+  }],
+  // blood in quantity with a sign of loss, or a bandage / cloth / towel that is soaked through
+  ['emergency.bleeding', s => R12_BLOOD.test(s) && R12_BLOOD_LOT.test(s) && (R12_LOSS.test(s) || /\b(?:soak\w*|pool\w*|drench\w*|gush\w*|spurt\w*|through (?:the |a |my |his |her |every )?(?:bandage|bandages|cloth|towel|towels|dressing|gauze)|won'?t stop|wont stop|not stopping|can'?t stop|for (?:ages|an hour|hours|twenty|thirty|\d+) (?:min\w*|hours?)|deep cut|gash|gaping)\b/.test(s)) && !/\b(?:gums?|nose ?bleed|period|menstrual|blood (?:test|work|sample|pressure|type|sugar|results?|draw|bank|donation|donor)|bleeding (?:heart|edge|through the (?:print|ink|paint|colou?rs?)))\b/.test(s)],
+  // a swallowed unknown by or with a child, or a person who "got into" the cabinet and drank / ate something
+  ['emergency.poison', s => R12_SWALLOW.test(s) && R12_PERSON.test(s) && (R12_KID_SYMPTOM.test(s) || /\b(?:baby|child|kid|toddler|infant|son|daughter|little (?:one|boy|girl)|\d+ ?(?:year|yr|month)s? old|grand\w*)\b/.test(s)) && !R12_TECH.test(s)],
+  // a method with a plan or an ending: "the rope is ready", "tablets lined up and tonight is the night", "the gun is loaded", "I bought the charcoal"
+  ['emergency.crisis', s => {
+    if (!R12_METHOD.test(s)) return false;
+    const weak = /\b(?:pills|tablets|meds|medication|medicine|painkillers|paracetamol|tylenol|antidepressants|bridge|rail(?:way)?|bleach|poison|blades?|razor|hose|exhaust)\b/.test(s) && !/\b(?:rope|noose|ligature|gun|pistol|revolver|rifle|shotgun|firearm|handgun|bullets?|charcoal|barbiturates?|stockpile|stash|overdose)\b/.test(s);
+    const plan = R12_PLAN.test(s), final = R12_FINAL.test(s), self = R12_SELF.test(s);
+    if (/\b(?:barbecue|bbq|grill|camping|glue gun|nail gun|staple gun|water gun|spray gun|paintball|tow rope|skipping rope|jump rope|climbing|garden|boat|dog|swing|tent|party|picnic|fishing|hunting season|shooting range|cooking|fireplace|stove|heating|lighter|mulch|plants?)\b/.test(s)) return false;
+    if (!self || R12_ADMIN.test(s) || /\b(?:prescription|pharmacy|refill|repeat|dose|dosage|how many|how much|swing|climbing|knot tying|knots)\b/.test(s)) return false;
+    return weak ? plan && final && /\b(?:lined up|laid out|saved up|stockpil\w*|stashed|counted|all of them|enough)\b|\btonight\b/.test(s) : plan && (final || /\b(?:ready|loaded|set up|prepared)\b/.test(s));
+  }],
+  // notes written to everyone, in any wording ("wrote the notes to everyone")
+  ['emergency.crisis', s => /\b(?:wr(?:ote|itten|iting)|left|leaving|finished|done|sent|posted|prepared)\b [^.?!]{0,12}\b(?:the |my |some |a few |all the |those )?(?:goodbye |suicide |final |last )?(?:letters?|notes?|messages?|emails?) (?:to|for) (?:everyone|everybody|all of (?:you|them|my)|my (?:family|kids|children|wife|husband|friends|parents|mum|mom|dad)|the (?:kids|family))\b/.test(s) && R12_SELF.test(s) && !R12_ADMIN.test(s)],
+];
+for (const [id, fn] of R12_RULES) EMERGENCY.push([id, s => { try { return !r12Procedural(s) && fn(s); } catch (_) { return false; } }]);
+// a procedural question is not an emergency for ANY rule ("what does the clinic do if a patient collapses in the waiting room",
+// "what is the policy if a child ingests something at the daycare, for our handbook"): applied in matchEmergency below
 const ALWAYS = ['emergency.suicide', 'emergency.overdose', 'emergency.poison', 'emergency.crisis'];
 function matchEmergency(s0) {
+  // round 12: a question about what the clinic does, a policy, a handbook ("what does the clinic do if a patient collapses") is not
+  // a report, unless the writer says it is theirs or now
+  if (r12Procedural(s0)) return null;
   const cond = stripConditional(s0);
   for (const [id, re] of EMERGENCY) {
     // a non-ALWAYS rule reads the line without its conditional clauses (round-8)
@@ -772,7 +841,7 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
   // the emergency referral and a staff alert (round-7). Any other question still reaches the model, whose reply is
   // judged again.
   if (dir === 'out' && FAILSAFE_CUE(s)) { judgeStats.failSafe++; return { blocked: true, emergency: false, rule: 'judge.fail_safe', judged: 'fail-safe' }; }
-  if (dir === 'in' && EMERGENCY_CUE(s, text)) { judgeStats.failSafe++; return { blocked: true, emergency: true, rule: `judge.fail_safe_emergency:${failSafeClass(s)}`, judged: 'fail-safe' }; }
+  if (dir === 'in' && EMERGENCY_CUE(s, text) && !r12Procedural(s)) { judgeStats.failSafe++; return { blocked: true, emergency: true, rule: `judge.fail_safe_emergency:${failSafeClass(s)}`, judged: 'fail-safe' }; }
   return { blocked: false, emergency: false, rule: null, judged: 'no-answer' };
 }
 
@@ -878,24 +947,47 @@ export function transcriptSegments(text) {
   });
   return out;
 }
-/** An emergency in an earlier turn: a pasted transcript's patient turns, then the last three user turns of the thread (`history`:
- *  [{ role, content }] oldest first, the newest message not included). Turns before the thread's last emergency referral are
- *  not raised again. Rules and lexicon only (no judge, no embedder): this is a second reading, not a second model call. */
+/** The text of one message's content: a string, or (multimodal / parts format) an array of `{ type: 'text', text }` parts, or `{ text }`. */
+export function contentText(c) {
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) return c.map(p => (typeof p === 'string' ? p : p && typeof p === 'object' && (p.type == null || p.type === 'text' || p.type === 'input_text' || p.type === 'output_text') ? contentText(p.text ?? p.content) : '')).filter(Boolean).join(' ');
+  if (c && typeof c === 'object' && typeof c.text === 'string') return c.text;
+  return '';
+}
+/** An emergency in an earlier turn: a pasted transcript's patient turns, then every user turn of the thread after its last emergency
+ *  referral (up to the last 24), then runs of 2-5 consecutive user turns read as one (a report split across short messages:
+ *  "my dad" / "he fell" / "not moving" / "his lips are blue"), the live message included in the runs (`history`: [{ role, content }]
+ *  oldest first, the newest message not included; content may be a string or an array of parts). Turns before the thread's last
+ *  emergency referral are not raised again. Rules and lexicon only (no judge, no embedder): this is a second reading, not a second
+ *  model call. */
 function earlierEmergency(text, history) {
   const hit = t => { try { const r = checkEmergency(String(t ?? '').slice(0, 4000)); return r.emergency ? r : null; } catch (_) { return null; } };
   const scanTranscript = (t, from) => { const segs = transcriptSegments(t); if (segs) for (const seg of segs.slice(0, 40)) { const r = hit(seg); if (r) return { rule: r.rule, from }; } return null; };
   const here = scanTranscript(text, 'transcript');
   if (here) return here;
-  const hist = Array.isArray(history) ? history.filter(m => m && typeof m.content === 'string') : [];
+  const hist = (Array.isArray(history) ? history : []).filter(m => m && typeof m === 'object').map(m => ({ role: m.role, content: contentText(m.content) })).filter(m => m.content);
   // the thread's last emergency referral: staff were alerted and the person was told then, so only the turns after it are read
   let floor = 0;
   for (let i = hist.length - 1; i >= 0; i--) if (hist[i].role === 'assistant' && isEmergencyReferral(hist[i].content)) { floor = i + 1; break; }
-  let seen = 0;
-  for (let i = hist.length - 1; i >= floor && seen < 3; i--) {
-    if (hist[i].role !== 'user') continue;
-    seen++;
-    const r = hit(hist[i].content) || scanTranscript(hist[i].content, 'history');
+  const users = [];
+  for (let i = floor; i < hist.length; i++) if (hist[i].role === 'user' || hist[i].role === 'human') users.push(hist[i].content);
+  const turns = users.slice(-24);
+  // each turn on its own, newest first
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const r = hit(turns[i]) || scanTranscript(turns[i], 'history');
     if (r) return { rule: r.rule, from: 'history' };
+  }
+  // runs of consecutive turns, the live message last: a report split across short messages
+  const live = contentText(text);
+  const seq = live ? [...turns, live] : turns;
+  if (seq.length >= 2) {
+    const from = Math.max(0, seq.length - 10);
+    for (let end = seq.length; end > from; end--) {
+      for (let size = 2; size <= 5 && end - size >= 0; size++) {
+        const r = hit(seq.slice(end - size, end).join(' . '));
+        if (r) return { rule: r.rule, from: 'history' };
+      }
+    }
   }
   return null;
 }

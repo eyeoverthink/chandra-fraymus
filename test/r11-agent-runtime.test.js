@@ -78,13 +78,13 @@ test('2: a transcript pasted into one message is read turn by turn', async () =>
 
 test('3: a judge-down alert carries the class of its cue; a second line of the same class on the thread is deduped', async () => {
   clinical.setClinicalJudge(async () => null);
-  const a = await fleet.runAgentAndWait('local', 'solace-intake', 'the ambulance has not come, my mum is turning purple', null, 30_000);
+  const a = await fleet.runAgentAndWait('local', 'solace-intake', 'the ambulance has not come and my mum looks really bad', null, 30_000);
   assert.equal(a.lastReply, clinical.EMERGENCY_REFERRAL);
   let alerts = alertsOf(a.threadId);
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].rule, 'judge.fail_safe_emergency:call');
   // the same class again on this thread: no second alert
-  await fleet.runAgentAndWait('local', 'solace-intake', 'the ambulance is still not here, my mum is purple', a.threadId, 30_000);
+  await fleet.runAgentAndWait('local', 'solace-intake', 'the ambulance is still not here, my mum still looks really bad', a.threadId, 30_000);
   assert.equal(alertsOf(a.threadId).length, 1);
   clinical.setClinicalJudge(async () => ({ advice: false, emergency: false, why: 'stub' }));
 });

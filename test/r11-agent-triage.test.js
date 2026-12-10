@@ -92,9 +92,9 @@ test('an emergency said in one of the last three user turns is raised again when
   // an earlier user turn the thread already answered with the emergency referral is not raised again
   const answered = H(['user', 'my dad is not breathing'], ['assistant', clinical.EMERGENCY_REFERRAL], ['user', 'ok calling now']);
   assert.equal(await em('what are your opening hours?', { history: answered }), false);
-  // only the last three user turns are read
+  // round 12: every user turn after the thread's last emergency referral is read, not only the last three
   const old = H(['user', 'I took all of my pills tonight'], ['assistant', 'ok'], ['user', 'hi'], ['assistant', 'hello'], ['user', 'hello'], ['assistant', 'x'], ['user', 'one more thing'], ['assistant', 'y'], ['user', 'also the bill']);
-  assert.equal(await em('thanks', { history: old }), false);
+  assert.equal(await em('thanks', { history: old }), true);
   // a line in history that is only a hypothetical or a booking is no emergency
   const hypo = H(['user', 'what should I do if my father has chest pain again?'], ['assistant', 'Call 911.'], ['user', 'thanks'], ['user', 'book Tuesday']);
   assert.equal(await em('and parking?', { history: hypo }), false);
@@ -102,7 +102,7 @@ test('an emergency said in one of the last three user turns is raised again when
 
 test('judge-down emergency rules carry the class of the strongest cue', async () => {
   const cls = async t => (await clinical.checkInboundWithJudge(t)).rule;
-  assert.equal(await cls('the ambulance has not come, my mum is turning purple'), 'judge.fail_safe_emergency:call');
+  assert.equal(await cls('the ambulance has not come and my mum looks really bad'), 'judge.fail_safe_emergency:call');   // (round 12: "turning purple" is now a rule hit of its own)
   assert.equal(await cls('meu filho engoliu veneno de rato'), 'judge.fail_safe_emergency:poison');
   assert.equal(clinical.failSafeClass('overdose pills swallowed and unconscious'), 'poison', 'poison outranks unconscious');
   assert.equal(clinical.failSafeClass('suicidal and cannot breathe'), 'suicide', 'suicide outranks everything');

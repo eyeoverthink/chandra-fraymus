@@ -15,6 +15,7 @@
 import { SealSession, MEMBRANE_NOTE } from '@eyeoverthink/sva-gate/membrane';
 import { ALL_MEDS, CONDITIONS } from './med-terms.js';
 import { spelledSpans, nameVariants, initialsOf } from './phi-words.js';
+import { structuralSpans } from './phi-structural.js';
 
 /** Common diagnoses and medications. Extend with extendClinicalTerms() or a manifest's `phi_terms:` list. */
 const CLINICAL_TERMS = new Set([
@@ -812,6 +813,8 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   spans.push(...r9Spans(s, mode));
   spans.push(...r10Spans(s, mode, names));
   spans.push(...r11Spans(s, mode, names, spans));
+  // round 12: structural rules (labelled identifiers of any shape, birth dates in any script, names after a cue, diagnoses in 30 languages)
+  try { spans.push(...structuralSpans(s, { mode, names, common: COMMON })); } catch (_) { /* a fault here never stops the seal */ }
   // round-8: order / ticket / tracking numbers are not PHI (ORD-48213, "ticket A12345678", UPS 1Z…): a generic id,
   // member-id or bare-number guess there is dropped unless a health label is near
   for (let i = spans.length - 1; i >= 0; i--) if (notPhiId(s, spans[i])) spans.splice(i, 1);

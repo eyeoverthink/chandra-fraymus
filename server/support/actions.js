@@ -25,7 +25,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mintSvaEr1, canonical } from '@eyeoverthink/sva-gate/receipt';
 import { signingKey, verifyReceipt } from '../fleet/receipts.js';
-import { evaluateAction, DEFAULT_POLICY, remainingOf, toBase } from './policy.js';
+import { evaluateAction, DEFAULT_POLICY, remainingOf, toBase, normCustomerId } from './policy.js';
 
 const NO_ORDER = 'there is no such order';
 const VERIFY_REASON = 'we need to confirm who you are before we can look at or change an order';
@@ -83,12 +83,14 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
   /** What already ran with no person: refunds on this order, and to this customer in the last 24 hours. */
   function history(orderId, customerId) {
     const onOrder = db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM support_actions WHERE action = 'refund' AND order_id = ? AND approved_by IS NULL").get(orderId).s;
-    const today = customerId ? db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM support_actions WHERE action = 'refund' AND customer_id = ? AND approved_by IS NULL AND created_at > ?").get(String(customerId), clock() - 86_400_000).s : 0;
+    // round 12: "c9" and "C9 " are one customer for the daily cap (case and surrounding spaces are not an identity)
+    const cid = customerId ? normCustomerId(customerId) : null;
+    const today = cid ? db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM support_actions WHERE action = 'refund' AND lower(trim(customer_id)) = ? AND approved_by IS NULL AND created_at > ?").get(cid, clock() - 86_400_000).s : 0;
     // the day's sum in the base currency: each refund by its own stored base amount; a row from before the column existed
     // is converted at its order's currency now (a currency with no rate counts its raw amount, never less)
     let todayBase = 0;
-    if (customerId) {
-      for (const r of db.prepare("SELECT order_id, amount, amount_base FROM support_actions WHERE action = 'refund' AND customer_id = ? AND approved_by IS NULL AND created_at > ?").all(String(customerId), clock() - 86_400_000)) {
+    if (cid) {
+      for (const r of db.prepare("SELECT order_id, amount, amount_base FROM support_actions WHERE action = 'refund' AND lower(trim(customer_id)) = ? AND approved_by IS NULL AND created_at > ?").all(cid, clock() - 86_400_000)) {
         if (Number.isFinite(r.amount_base)) { todayBase += r.amount_base; continue; }
         let b = null; try { b = toBase(r.amount, backend.getOrder(r.order_id)?.currency, policy); } catch (_) { b = null; }
         todayBase += b ?? Number(r.amount) ?? 0;
