@@ -103,7 +103,7 @@ function collectSignals() {
       if (!heartRef) return 0.3;
       const mood = heartRef.recentMood();
       if (mood.readings === 0) return 0.3;
-      const intensity = Math.abs(mood.avgIntensity ?? 0.3);
+      const intensity = Math.abs(mood.intensityAvg ?? 0.3);
       return clamp01(intensity);
     } catch (_) { return 0.3; }
   })();
@@ -367,3 +367,6 @@ export function installSensoryRoutes(app) {
     res.json(result);
   }));
 }
+
+/** The current sensory readings without injecting them (for status checks and tests). */
+export function readSensorySignals() { return collectSignals(); }

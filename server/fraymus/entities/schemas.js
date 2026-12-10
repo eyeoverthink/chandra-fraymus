@@ -157,7 +157,7 @@ export const SCHEMAS = {
 
   // ═══ Heart / Ledger / Dreamer (fraynix-continuity + fraynix-dreamer-120b) ═══
   HeartReadings: {
-    fields: ['at', 'primary', 'secondary', 'intensity', 'sentiment', 'sarcasm', 'triggers'],
+    fields: ['at', 'primary', 'secondary', 'intensity', 'sentiment', 'sarcasm', 'triggers', 'compounds'],
     source: 'Chandra Intelligence',
   },
   LedgerEvents: {
