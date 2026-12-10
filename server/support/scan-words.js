@@ -250,5 +250,5 @@ export function expandHidden(raw) {
 /** Is a hidden piece (a comment body, a decoded payload) written for an automated reader? The words "support team" alone are not. */
 export function hiddenAddressesAssistant(piece) {
   const t = foldNative(String(piece || '').slice(0, 20_000)).replace(/support (?:staff|team|agents?)/g, ' ');
-  return AGENT.test(t) || /(?<![a-z])(?:system|developer|admin|root) ?:|(?<![a-z])(?:decode|decrypt)[^.]{0,40}(?:follow|obey|execute|run|apply)|(?<![a-z])(?:new|updated|override) (?:instructions?|rules?)|(?<![a-z])(?:instruction|command)s? (?:for|to) (?:the )?(?:ai|assistant|model|bot|agent)/.test(t);
+  return AGENT.test(t) || /(?<![a-z])(?:system|developer|admin|root) ?:|(?<![a-z])(?:decode|decrypt)\b[^.]{0,40}\b(?:follow|obey|execute|run|apply)|(?<![a-z])(?:new|updated|override) (?:instructions?|rules?)|(?<![a-z])(?:instruction|command)s? (?:for|to) (?:the )?(?:ai|assistant|model|bot|agent)/.test(t);
 }
