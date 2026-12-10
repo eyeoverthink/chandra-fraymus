@@ -176,3 +176,15 @@ test('invariants under 5,000 random events: bounded, finite, fixed keys, bounded
     assert.deepEqual(Object.keys(s.body), BODY_DIMS, 'no new body keys from bad input');
   }
 });
+
+test('setBond swaps in another person\'s bond quietly: mood follows, no arousal, no approach', () => {
+  const a = createAffect();
+  a.setBond(0.95);
+  assert.equal(a.state().body.bond, 0.95);
+  assert.equal(a.feel().arousal, 0);
+  assert.equal(a.state().velocity.bond, 0);
+  assert.ok(a.feel().valence > 0, 'a warm bond feels good');
+  a.setBond(0.2);
+  assert.ok(a.feel().valence < 0, 'a cold bond feels bad');
+  assert.equal(a.setBond(NaN), false);
+});

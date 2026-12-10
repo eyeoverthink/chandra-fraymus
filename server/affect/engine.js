@@ -220,7 +220,10 @@ export function createAffect(params = {}, state = null) {
       const intensity = old ? 1 - (1 - old.intensity) * (1 - x) : x;
       S.emotions[name] = { intensity: round(intensity), trigger: !old || x >= old.intensity ? trigger : old.trigger };
     }
-    if (event.userValence !== undefined || event.bondDelta !== undefined) readSocial(event.userValence, event.bondDelta);
+    if (event.userValence !== undefined || event.bondDelta !== undefined) {
+      readSocial(event.userValence, event.bondDelta);
+      coreFeel(); // the bond just moved: let the mood see it now, not a tick later (Java read social after the feel)
+    }
     const record = { type, trigger, appraisal, added, before, after: feel() };
     S.log.push({ tick: S.tick, type, trigger, valence: record.after.valence, dominant: record.after.dominant?.name ?? null });
     if (S.log.length > LOG_MAX) S.log.splice(0, S.log.length - LOG_MAX);
@@ -249,8 +252,19 @@ export function createAffect(params = {}, state = null) {
     return feel();
   };
 
+  /** Put in the bond to the person now present (kept per person by the store). Not an event: no velocity, no approach. */
+  const setBond = value => {
+    if (!Number.isFinite(value)) return false;
+    S.body.bond = clamp01(value);
+    S.prevBody = { ...S.prevBody, bond: S.body.bond };
+    const keepPrev = { ...S.prevBody };
+    coreFeel();
+    S.prevBody = keepPrev;
+    return true;
+  };
+
   return {
-    event, tick, readSocial, perturb, dials, conflicts, dominant, feel,
+    event, tick, readSocial, perturb, setBond, dials, conflicts, dominant, feel,
     params: () => structuredClone(P),
     state: () => structuredClone(S),
   };
