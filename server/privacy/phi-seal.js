@@ -937,6 +937,74 @@ function resealable(text, sp) {
   return true;
 }
 
+// ---- A6 (2026-12-08): a triage-facing profile. The emergency embedder (local) and the inbound clinical judge read the
+// sealed line, and the full phi seal took the meaning out of it: a diagnosis became "a condition", the verb after a
+// relation word was guessed as a name ("my husband collapsed" -> "my husband ⟦NAME_1⟧"), and German nouns, capitalised,
+// paired into names ("Mein Vater" -> "⟦NAME_1⟧"). The triage profile keeps every identifier sealed (MRN / chart ids,
+// phones, emails, addresses, national ids, cards, dates of birth, dates, secrets) and a NAME only where it is one: after a
+// title (Dr., Herr, Sra.), after an explicit introduction ("my name is", "this is Dana Whitfield"), the run's subject
+// or a name already sealed in the run, a lower-case name beside an identifier, or capitalised name-shaped words (not a
+// determiner, pronoun or function word in the six triage languages, not a noun after an article). Clinical terms (the
+// phi list) and every other guess are left as written. The default seal (sealText) is unchanged.
+const TRIAGE_FUNCTION = new Set(`the a an my your his her our their i he she we they you it this that these those and or but if when please hello hi
+mein meine meinem meinen meiner meines dein deine sein seine ihr ihre ihrem ihren unser unsere euer der die das dem den des ein eine einem einen einer eines
+kein keine keinem keinen keiner im zum zur vom beim am ins ans aufs ich du er sie es wir mich mir dich dir sich uns euch und oder aber bitte hallo wenn
+dieser diese dieses diesem diesen jeder jede jedes jedem jeden welche welcher welches alle zwei drei vier seit
+le la les un une des du de mon ma mes ton ta tes son sa ses notre nos votre vos leur leurs je tu il elle nous vous ils elles et ou mais si bonjour ce cet cette ces
+el los las una unos unas mi mis tu tus su sus nuestro nuestra yo usted ellos ellas y pero hola este esta estos estas ese esa esos esas
+o os as um uma uns umas meu minha meus minhas teu tua seu sua nosso nossa eu ele ela nós voce você e mas olá ola oi esse essa aquele aquela
+lo gli il una mio mia miei mie tuo suo nostro nostra io lui lei noi voi loro ed ma ciao buongiorno questo questa quello quella`.split(/\s+/).filter(Boolean));
+const TRIAGE_TITLE = /^(?:dr|dra|doctor|doctora|docteur|doktor|dottor|dottore|dottoressa|prof|mr|mrs|ms|mx|miss|sr|sra|srta|señor|señora|senhor|senhora|herr|frau|mme|madame|monsieur|signor|signora|sig)\.?$/i;
+const TRIAGE_INTRO = /(?:my\s+name\s+is|my\s+name['’]s|name\s*:|patient\s*(?:name)?\s*:|me\s+llamo|mi\s+nombre\s+es|je\s+m['’]appelle|mon\s+nom\s+est|ich\s+hei(?:ß|ss)e|mein\s+name\s+ist|mi\s+chiamo|il\s+mio\s+nome\s+è|me\s+chamo|chamo-me|o\s+meu\s+nome\s+é)\s*$/iu;
+// "this is maria elena gonzalez": a lower-case pair after a self-introduction (never after "I'm", which precedes an
+// adjective or a verb as often as a name: "I'm bleeding money", "I'm worried I'll …")
+const TRIAGE_INTRO_SOFT = /(?<![\p{L}])(?:this\s+is|soy|le\s+habla|habla|ici|hier\s+ist|aqui\s+é|fala)\s*$/iu;
+const TRIAGE_IDENT = new Set(['MRN', 'SSN', 'PHONE', 'EMAIL', 'ADDRESS', 'ID', 'DOB', 'CARD', 'IBAN', 'SECRET', 'URL', 'IP']);
+// German capitalises every noun, so two capitalised words in a German line ("Wochen Schmerzen", "Mein Vater") are not a
+// name by their shape alone
+const GERMAN_LINE = s => (String(s).toLowerCase().match(/(?<![\p{L}])(?:ich|ist|und|nicht|habe|hat|mein|meine|meinen|meinem|der|das|dem|sie|wir|bitte|kann|seit|wenn|mit|zum|zur|auf|ein|eine|einen|kein|keine|auch|noch|sehr|nach|bei|wie|was)(?![\p{L}])/gu) || []).length >= 2;
+const nearIdent = (sp, spans) => spans.some(o => o !== sp && TRIAGE_IDENT.has(o.type) && (Math.abs(o.start - sp.end) <= 24 || Math.abs(sp.start - o.end) <= 24));
+/** The span the triage profile seals for `sp`, or null (left as written). A NAME guess may be cut to its capitalised
+ *  leading words ("my husband John collapsed" -> "John"). */
+function triageSpan(s, sp, spans, { subject, known }) {
+  if (sp.type === 'CLINICAL') return null;
+  if (sp.type !== 'NAME') return sp;
+  const value = String(sp.value).trim();
+  const lower = value.toLowerCase();
+  if (subject(lower)) return sp;
+  const words = value.split(/\s+/).map(w => w.replace(/[.,;:!?)]+$/, '')).filter(Boolean);
+  if (!words.length) return null;
+  if (TRIAGE_TITLE.test(words[0]) && words.length > 1) {
+    // the title stays readable ("Dr. ⟦NAME_1⟧"): the line is about a doctor, not about "someone"
+    const raw = s.slice(sp.start, sp.end), m = raw.match(/^\S+\s+/);
+    return m ? { ...sp, start: sp.start + m[0].length, value: raw.slice(m[0].length) } : sp;
+  }
+  const before = s.slice(Math.max(0, sp.start - 40), sp.start);
+  const prevWord = (before.match(/([\p{L}.]+)[\s,]*$/u) || [])[1] || '';
+  if (TRIAGE_TITLE.test(prevWord)) return sp;
+  if (TRIAGE_INTRO.test(before)) return sp;
+  const nameWord = w => !TRIAGE_FUNCTION.has(w.toLowerCase()) && (isNameWord(w) || NAME_LIKE_COMMON.has(w.toLowerCase()));
+  const isCap = w => /^\p{Lu}/u.test(w);
+  // a name the run sealed before (with its identifier, in an earlier message) stays sealed wherever it reappears
+  if (known(lower) && words.every(nameWord) && (words.every(isCap) || words.length >= 2)) return sp;
+  // the capitalised name words at the start of the guess
+  const lead = [];
+  for (const w of words) { if (!isCap(w) || !nameWord(w)) break; lead.push(w); }
+  if (lead.length) {
+    // a noun after an article / possessive ("zum Thema Herzinfarkt", "die Rechnung") is not a name; in a German line
+    // capitalised nouns are not names by their shape alone (beside an identifier they are kept)
+    if (TRIAGE_FUNCTION.has(prevWord.toLowerCase())) return null;
+    if (GERMAN_LINE(s) && !nearIdent(sp, spans)) return null;
+    if (lead.length === words.length) return sp;
+    const raw = s.slice(sp.start, sp.end);
+    const cut = raw.indexOf(lead.at(-1)) + lead.at(-1).length;
+    return { ...sp, end: sp.start + cut, value: raw.slice(0, cut) };
+  }
+  if (!words.every(nameWord) || words.length < 2) return null;
+  // lower case: a name only after a self-introduction or right beside an identifier ("jane doe mrn 4471923")
+  return TRIAGE_INTRO_SOFT.test(before) || nearIdent(sp, spans) ? sp : null;
+}
+
 /**
  * One run's seal: stable placeholders across every call of the run.
  *   const seal = createPhiSeal({ mode: 'phi', subject: 'Jane Q Doe' });
@@ -947,9 +1015,7 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
   const session = new SealSession();
   const [plainNames = { terms: [] }, capNames = { terms: [] }] = subjectNameTerms(subject, { variants: true });
   const nameTerms = [...plainNames.terms, ...terms];
-  const sealText = (text, { role = null } = {}) => {
-    const s = String(text ?? '');
-    if (!s) return s;
+  const spansFor = (s, { role = null } = {}) => {
     // values already sealed in this run are sealed again wherever they reappear, even where no pattern would find them,
     // in any case; a sealed name's parts too ("Dana Whitfield" sealed, then "Hi dana"); an id sealed with its label is
     // sealed again without it ("MRN 123456", later "123456")
@@ -966,7 +1032,24 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
     const seen = new Set(typed.map(t => t.value));
     const fresh = spans.filter(sp => sp.type !== 'NAME').flatMap(sp => idCores(sp)).filter(c => !seen.has(c.value) && seen.add(c.value));
     if (fresh.length) spans = detectPhi(s, { ...opts, typed: [...typed, ...fresh] }).filter(sp => resealable(s, sp));
+    return { spans, known };
+  };
+  const sealText = (text, { role = null } = {}) => {
+    const s = String(text ?? '');
+    if (!s) return s;
+    const { spans } = spansFor(s, { role });
     return spans.length ? session.apply(s, spans) : s;
+  };
+  // A6 (2026-12-08): the triage profile (see triageSpan). Same detection and the same placeholders as sealText; only
+  // the guesses that are not identifiers are left as written, and they are not added to the run's sealed values.
+  const subjectSet = new Set([...plainNames.terms, ...capNames.terms, ...terms].map(t => String(t).toLowerCase()));
+  const triageText = text => {
+    const s = String(text ?? '');
+    if (!s) return s;
+    const { spans, known } = spansFor(s);
+    const knownSet = new Set(known.map(k => String(k).toLowerCase()));
+    const kept = spans.map(sp => triageSpan(s, sp, spans, { subject: v => subjectSet.has(v), known: v => knownSet.has(v) })).filter(Boolean);
+    return kept.length ? session.apply(s, kept) : s;
   };
   const sealDeep = v => typeof v === 'string' ? sealText(v)
     : Array.isArray(v) ? v.map(sealDeep)
@@ -981,6 +1064,9 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
     /** Placeholder counts by type (never values), e.g. { NAME: 1, DOB: 1 }. */
     counts: () => ({ ...session.counts }),
     sealText,
+    /** The triage profile: identifiers sealed, symptoms / verbs / relation words / common nouns / diagnoses kept. For
+     *  the local emergency embedder and the inbound clinical judge only; never for text that leaves for a model reply. */
+    triageText,
     sealMessages(messages) {
       const pass = list => (list || []).map(m => {
         const c = { ...m };

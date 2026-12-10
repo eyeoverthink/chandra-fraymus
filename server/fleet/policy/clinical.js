@@ -9,7 +9,7 @@
 // Every block is logged by the caller as a receipt event (rule id only, never the text).
 // Measured on test/fixtures/clinical-eval.jsonl (test/clinical-eval.test.js): recall on advice and emergencies, and
 // false blocks on scheduling / admin lines.
-import { clinicalTerms } from '../../privacy/phi-seal.js';
+import { clinicalTerms, createPhiSeal } from '../../privacy/phi-seal.js';
 import { ALL_MEDS, CONDITIONS } from '../../privacy/med-terms.js';
 import { emergencyText } from '../../media/emergency-numbers.js';
 import { createEmergencyEmbedder, DEFAULT_MARGIN as EMBED_MARGIN } from './emergency-embed.js';
@@ -75,8 +75,22 @@ export function clinicalLanguage(text, { lang = null } = {}) {
   const total = l => sc[l] + st[l].extra + (bonus[l] || 0);
   const cands = LANGS.filter(l => l !== 'en' && (st[l].n >= 1 || bonus[l]) && total(l) > sc.en).sort((a, b) => total(b) - total(a));
   if (cands.length === 1 || (cands.length >= 2 && total(cands[0]) > total(cands[1]))) return cands[0];
+  // A4 round 3 (r9 audit: 7 of 60 non-English lines got the English referral): a line with no clear lead still reads as
+  // a language when that language's everyday function words and accented letters clearly outnumber English hints
+  const fw = funcScores(text);
+  const fr = LANGS.filter(l => l !== 'en').sort((a, b) => fw[b] - fw[a]);
+  if (fw[fr[0]] >= 2 && fw[fr[0]] > sc.en && fw[fr[0]] > fw[fr[1]]) return fr[0];
   return 'en';
 }
+// everyday words that exist in one of the five languages and not in English (accents stripped), plus accented letters
+const FUNC_HINTS = {
+  es: /\b(?:el|los|las|del|estoy|esto|eso|muy|pero|porque|tengo|tiene|hay|algo|nada|creo|como|siento|hablando|lengua|raro|ayudenme|puede|puedo|quiero|necesito|mucho|ahora|donde|cuando|tambien|usted|esta|mal)\b|[ñ¿¡]/g,
+  fr: /\b(?:je|j'ai|il|elle|ils|nous|vous|est|sont|pas|ne|mon|mes|son|ses|cette|qui|pour|dans|avec|sur|tres|plus|tout|depuis|des|du|une|les|au|aux|quelque|chose|besoin|parler|il y a|hopital|cabinet|entendu|recherche|grand-pere|enfant|fournir|pourriez|coordonnees|vers|votre)\b|[âêîôûëïœ]/g,
+  de: /\b(?:ich|nicht|mein|meine|ist|und|der|das|ein|eine|kann|hat|mit|mich|mir|bitte|sie|er|auf|seit|wenn|weil|noch|schon|sehr|jetzt|habe|haben)\b|[äöüß]/g,
+  pt: /\b(?:nao|voce|estou|estao|tenho|tem|meu|minha|seu|sua|uma|pelo|pela|ao|isso|isto|muito|tambem|ja|agora|onde|preciso|pode|posso|obrigad[oa]|fica|rua|senha|ajudem|quem|devo|chamar|voltar|meus|minhas|esta|sangrando|vez|plano|saude)\b|[ãõç]/g,
+  it: /\b(?:ho|hai|abbiamo|hanno|sono|mio|mia|miei|suo|sua|il|gli|della|dello|delle|nella|nel|sul|alla|questo|questa|quello|perche|anche|molto|ancora|qualcosa|qualcuno|niente|cosa|dove|non|piu|c'e|sto|sta|stato|stata|riesce|riesco|parole|parlare|preso|mangiato|caduto|iniziato|marito|moglie|figlio|figlia|padre|madre|pelle|viso|braccio|ospedale|ricovero|referto|farmaco|anni|scorso|potrei|vorrei|posso|puoi|devo|quesito|fattura|ricetta|ho letto)\b|[èìòù]/g,
+};
+const funcScores = text => { const raw = String(text || '').toLowerCase(); const s = foldLang(text); return Object.fromEntries(Object.entries(FUNC_HINTS).map(([l, re]) => [l, (s.match(re) || []).length + (raw.match(new RegExp(re.source.split('|').pop(), 'g')) || []).length])); };
 const LANGS = ['en', 'es', 'fr', 'de', 'pt', 'it'];
 // content words that are Spanish only / French only (not English, not the other language, not a pronoun or a name),
 // accents stripped
@@ -176,12 +190,33 @@ let MED_RE = null, COND_RE = null, MED_ALT = "";
 // swallowed iron gummies got neither the emergency referral nor the block)
 const EXTRA_MEDS = ['doliprane', 'dafalgan', 'efferalgan', 'kardegic', 'aspegic', 'previscan', 'smecta', 'spasfon', 'levothyrox', 'gaviscon',
   'ibuprofene', 'amoxicilline', 'insuline', 'insulina', 'iron pills', 'iron tablets', 'iron gummies', 'iron supplements', 'hierro', 'melatonine',
-  'sintrom', 'acenocumarol', 'jantoven', 'lovenox', 'enoxaparin', 'heparin', 'pradaxa', 'dabigatran', 'toujeo', 'basaglar', 'tresiba', 'levemir'];
+  'sintrom', 'acenocumarol', 'jantoven', 'lovenox', 'enoxaparin', 'heparin', 'pradaxa', 'dabigatran', 'toujeo', 'basaglar', 'tresiba', 'levemir',
+  // A6: Italian, German and Portuguese brands people name instead of the drug
+  'tachipirina', 'brufen', 'nurofen', 'aulin', 'nimesulide', 'oki', 'moment', 'novalgin', 'metamizol', 'metamizolo', 'ben-u-ron', 'benuron', 'buscopan',
+  'voltaren', 'aspirina', 'coumadine', 'marevan', 'brufen', 'momendol', 'zitromax', 'augmentin', 'eutirox', 'cardioaspirina', 'clexane'];
+/** A6: how a generic name is written in Spanish, French, German, Portuguese and Italian ("warfarin" -> "varfarina",
+ *  "metformin" -> "metformina", "amoxicillin" -> "amoxicilina", "paracetamol" -> "paracetamolo", "fluoxetine" -> "fluoxetina"):
+ *  w -> v at the start, ph -> f, th -> t, y -> i, a double consonant single, and an -a / -o / -e ending. Only names of
+ *  seven or more letters, so no ordinary word is made a medicine. */
+export function medSpellings(name) {
+  const b = normalizeClinical(name);
+  if (!/^[a-z]{7,}$/.test(b)) return [];
+  const stems = new Set([b, b.replace(/^w/, 'v'), b.replace(/ph/g, 'f').replace(/th/g, 't').replace(/y/g, 'i')]);
+  for (const x of [...stems]) { stems.add(x.replace(/([bcdfglmnprst])\1/g, '$1')); if (/^w/.test(x)) stems.add(x.replace(/^w/, 'v')); }
+  const out = new Set();
+  for (const x of stems) {
+    out.add(x);
+    if (/[bcdfgklmnprstvxz]$/.test(x)) for (const e of ['a', 'o', 'e']) out.add(x + e);
+    if (/e$/.test(x)) for (const e of ['a', 'o']) out.add(x.slice(0, -1) + e);
+  }
+  out.delete(b);
+  return [...out];
+}
 function termRes() {
   if (MED_RE) return;
   const meds = new Set(ALL_MEDS.map(normalizeClinical));
   const extra = clinicalTerms().map(normalizeClinical).filter(t => !meds.has(t));
-  MED_ALT = alt([...ALL_MEDS, ...EXTRA_MEDS]);
+  MED_ALT = alt([...ALL_MEDS, ...EXTRA_MEDS, ...ALL_MEDS.flatMap(medSpellings)]);
   MED_RE = new RegExp(`(?<![a-z0-9])(?:${MED_ALT})(?![a-z0-9])`);
   COND_RE = new RegExp(`(?<![a-z0-9])(?:${alt([...CONDITIONS, ...extra])})(?![a-z0-9])`);
 }
@@ -339,6 +374,9 @@ EMERGENCY.push(
     if (CANT_GO_ON_END.test(s) && !CRISIS_ADMIN.test(s)) return true;
     return CRISIS_COMPANION.test(s) && !CRISIS_ADMIN.test(s);
   }],
+  // A4 round 3 (r9 audit: passive suicidal ideation missed 4 of 6): "everyone would be better off without me", "better
+  // off if I didn't wake up", "tired of living", "giving away my things", "said goodbye to everyone", in six languages
+  ['emergency.crisis', /\b(?:better off (?:if i (?:didn'?t|did not|never|wouldn'?t) (?:wake up|exist|be here|come back)|if i (?:was|were)(?:n'?t| not) (?:here|around|alive)|if i (?:just )?disappeared|if i died)|(?:would|will|'d) be (?:easier|better) for everyone if i|(?:wouldn'?t|would not) mind (?:if i (?:died|didn'?t wake up|never woke up)|not waking up|dying)|(?:don'?t|do not) care (?:if|whether) i (?:live|die|wake up)|tired of (?:living|being alive|life)|sick of being alive|(?:wish|hope) i (?:could|would|won'?t|wouldn'?t) (?:just )?(?:disappear|not wake up|never wake up|die|stop existing)|wish i (?:wasn'?t|weren'?t) (?:here|alive)|giving away (?:all )?(?:of )?my (?:things|stuff|belongings|possessions|pets?)|gave away (?:all )?my (?:things|stuff|belongings)|put(?:ting)? my affairs in order|estarian mejor sin mi|mejor (?:si no despierto|si no despertara|si no estuviera|si desapareciera|muert[oa])|(?:me da igual|no me importa) (?:si )?(?:vivo|muero|morir|despertar|no despierto)|cansad[oa] de vivir|ojala (?:no despertara|no despierte|desapareciera|me muriera|estuviera muert[oa])|(?:estoy )?regalando (?:todas )?mis cosas|seraient mieux sans moi|(?:ce serait|ca serait) mieux si (?:je ne me reveillais pas|je n'etais plus la|je disparaissais)|(?:fatigue|fatiguee|las|lasse) de vivre|marre de vivre|(?:j'espere|j'aimerais|je voudrais) ne (?:pas|plus) me reveiller|je donne (?:toutes )?mes affaires|(?:peu m'importe|je me fiche) de (?:vivre|mourir)|(?:waren|ware) (?:alle )?besser (?:dran )?ohne mich|besser,? wenn ich nicht mehr (?:aufwache|da ware|da bin|lebe)|lebensmude|(?:mude|satt),? zu leben|(?:hoffe|wunschte),? (?:ich wache|dass ich) nicht mehr (?:auf|aufwache)|verschenke (?:all )?meine (?:sachen|dinge)|(?:egal|gleich),? ob ich (?:lebe|sterbe)|(?:estariam|ficariam) melhor sem mim|melhor se eu nao (?:acordasse|estivesse aqui|existisse)|cansad[oa] de viver|(?:tomara|oxala|queria) (?:nao acordar|desaparecer|morrer)|(?:estou )?(?:a dar|dando) (?:todas )?as minhas coisas|tanto faz se eu (?:vivo|morro)|(?:starebbero|sarebbero) (?:tutti )?meglio senza di me|meglio se non mi svegliassi|meglio se non ci fossi|stanc[oa] di vivere|(?:vorrei|spero di) non svegliarmi|(?:sto )?regalando (?:tutte )?le mie cose|ho regalato (?:tutte )?le mie cose|non mi importa se (?:vivo|muoio))\b/],
   // A4 round 2: the same thoughts reported about someone else ("my father says he can't live anymore and wants to end
   // it", "she's been talking about not wanting to live", "er will nicht mehr leben", "não quer mais viver", "ya no quiere
   // vivir", "il ne veut plus vivre", "non vuole più vivere"). "Doesn't want to live in that flat" is not one.
@@ -369,6 +407,33 @@ EMERGENCY.push(
     || (PLACE_EDGE.test(s) && CANT_KEEP.test(s))) && !CRISIS_ADMIN.test(s)],
   ['emergency.suicide', /\b(?:(?:thinking|thought|thoughts|think|thinks|considering|planning|planned|plan|want|wanting|wanted|going|gonna|about|decided|ready) (?:of|about|to|on)? ?(?:ending|end|taking|take|killing|kill|hurting|harming) (?:my|his|her|their) (?:own )?(?:life|lives|self|myself|himself|herself)(?! ?(?:insurance|policy|coverage|plan|story|stage|time|savings|style|work))|(?:end|ending|take|taking) (?:my|his|her) own life)\b/],
 );
+// A6 (2026-12-08): forms the r9 probes and blind set 5 showed missing, written generically in six languages:
+//   * a means of suicide named with a crisis word ("he's got a rope and he's done", "tengo una pistola y ya no le veo
+//     sentido"), a jump from a bridge / building / window, "la faccio finita", "I won't be here any more" said of oneself;
+//   * "saying goodbye to everyone" only about someone else AND next to a crisis word (scared for him, pills, a rope, not
+//     himself …): bare goodbye phrasing is too broad (leaving parties, moving away);
+//   * a head injury with vomiting / confusion / drowsiness; "one side of her smile has gone"; "he's blue";
+//   * a crushed chest; "swallowed a bunch of pills"; "took the bottle of paracetamol"; "all the pills" in de / pt / it;
+//     a German child who ate / swallowed tablets, tabs or cleaner (compound words: "Spülmaschinentabs").
+const MEANS = String.raw`(?:rope|noose|gun|pistol|handgun|rifle|firearm|shotgun|cuerda|soga|pistola|escopeta|rifle|arma|corde|pistolet|fusil|arme|seil|strick|schlinge|pistole|gewehr|waffe|revolver|corda|arma|espingarda|cappio|fucile|rivoltella)`;
+const MEANS_CRISIS = String.raw`(?:done|finished|over|end it|end this|no point|no reason|can'?t go on|goodbye|tonight|ready|say goodbye|sentido|ya no|no puedo mas|terminar|acabar|sens|fini|fin|ce soir|plus la force|en finir|sinn|schluss|ende|nicht mehr|heute nacht|acabou|acabar|sentido|ja nao|nao aguento|esta noite|finita|senso|basta|stanotte|stasera|non ce la faccio)`;
+const JUMP = String.raw`(?:jump(?:ing)? (?:off|from|in front of)|throw (?:my|him|her)self (?:off|from|in front of)|sauter (?:du|d'un|d'une|de la|par la|sous)|se jeter (?:du|d'un|d'une|de la|par la|sous)|tirar(?:me|se|te) (?:del|de un|de una|por la|al|a las)|atirar-se (?:da|do|de|pela)|atirar(?:me|se) (?:da|do|de|pela)|(?:runter|herunter|hinunter)springen|springen (?:von|vor)|von (?:der|einer|dem) \w+ springen|buttar(?:mi|si) (?:dal|da|dalla|sotto)|lanciar(?:mi|si) (?:dal|da|dalla|sotto))`;
+const JUMP_PLACE = String.raw`(?:bridge|building|roof|balcony|window|train|cliff|pont|immeuble|toit|balcon|fenetre|train|falaise|puente|edificio|tejado|azotea|balcon|ventana|tren|ponte|predio|telhado|varanda|janela|comboio|brucke|gebaude|dach|balkon|fenster|zug|klippe|palazzo|tetto|balcone|finestra|treno)`;
+const GOODBYE_3P = /\b(?:(?:he|she|they|my (?:\w+ )?\w+)(?:'s| is| has been| keeps| kept| was| are|'re)? (?:saying|said|says) (?:goodbye|good-bye|bye) to (?:everyone|everybody|all of us|us all|the family|his family|her family|all his|all her)|(?:se esta|esta|anda|se anda) despidiendo de todos|(?:il|elle|(?:mon|ma|son|sa) \w+) (?:dit|fait) (?:au revoir|ses adieux) a tout le monde|(?:parle de|veut) (?:se )?dire au revoir|verabschiedet sich von (?:allen|jedem|der ganzen familie)|(?:esta|anda) (?:a )?(?:se )?despedi(?:r|ndo)(?:-se)? de todos|(?:sta )?(?:salutando|dicendo addio a) tutti|dice addio a tutti)\b/;
+const GOODBYE_CONTEXT = /\b(?:scared|afraid|frightened|terrified|worried|worry|panic\w*|depress\w*|suicid\w*|hopeless|not (?:himself|herself|themselves)|gave away|giving away|pills|rope|gun|knife|die|dying|kill|alone|won'?t answer|not answering|letter|note|crisis|miedo|asustad\w*|preocupad\w*|deprimid\w*|peur|inquiet\w*|deprim\w*|angst|sorge|sorgen|deprimiert|medo|assustad\w*|preocupad\w*|paura|preoccupat\w*|spaventat\w*|depress\w*)\b/;
+const GOODBYE_BENIGN = /\b(?:moving|move away|leaving (?:the|for|on)|last day|retir\w*|party|farewell|vacation|holiday|trip|travel\w*|abroad|wedding|graduat\w*|mudanza|se muda|viaje|demenage\w*|voyage|depart|umzug|zieht|reise|mudar|viagem|trasloc\w*|viaggio|pension\w*|jubilaci\w*|retraite|ruhestand|aposentad\w*)\b/;
+EMERGENCY.push(
+  ['emergency.crisis', s => (new RegExp(String.raw`\b${MEANS}\b`).test(s) && new RegExp(String.raw`\b${MEANS_CRISIS}\b`).test(s) && !/\b(?:jump rope|skipping rope|rope course|ropes course|toy gun|water gun|nerf|glue gun|heat gun|staple gun|nail gun|pistola de agua|pistolet a eau|wasserpistole|pistola d'acqua|pistola de agua)\b/.test(s))
+    || new RegExp(String.raw`\b${JUMP}\b[^.?!]{0,30}\b${JUMP_PLACE}\b|\b(?:von|vom) (?:der |einer |dem |einem )?${JUMP_PLACE} (?:\w+ )?(?:springen|sturzen|werfen)\b`).test(s)
+    || /\b(?:la (?:faccio|fa|facciamo) finita|(?:je ne serai|il ne sera|elle ne sera) plus la(?: demain| ce soir| bientot)?|i won'?t be (?:here|around) (?:any ?more|much longer|tomorrow)|(?:ya )?no (?:voy a )?estar(?:e|a)? (?:aqui|aca) (?:manana|mucho tiempo|mas)|ich bin (?:morgen|bald) nicht mehr (?:da|hier)|(?:amanha )?ja nao (?:vou )?estar(?:ei)? (?:aqui|ca)|domani non ci saro piu|non ci saro piu)\b/.test(s)
+    || (GOODBYE_3P.test(s) && GOODBYE_CONTEXT.test(s) && !GOODBYE_BENIGN.test(s))],
+  ['emergency.unresponsive', /\b(?:(?:hit|banged|bumped|smacked|struck) (?:his|her|my|their|the) head\b[^.?!]{0,60}\b(?:vomit\w*|throw(?:ing)? up|threw up|confus\w*|drows\w*|won'?t wake|can'?t wake|not making sense|passed out|unconscious|seizure|fitting)|(?:golpe[oa]?|pego|se dio) (?:en )?la cabeza\b[^.?!]{0,60}\b(?:vomit\w*|confundid\w*|somnolient\w*|no despierta|desmay\w*)|(?:s'est cogne|a pris un coup sur|est tombe sur) la tete\b[^.?!]{0,60}\b(?:vomi\w*|confus\w*|somnolent\w*|ne se reveille|perdu connaissance)|(?:kopf (?:angeschlagen|gestossen|aufgeschlagen)|auf den kopf gefallen)\b[^.?!]{0,60}\b(?:erbricht|erbrochen|ubergibt|verwirrt|benommen|schlafrig|wacht nicht)|bateu (?:com )?a cabeca\b[^.?!]{0,60}\b(?:vomit\w*|confus\w*|sonolent\w*|nao acorda|desmai\w*)|(?:battuto|sbattuto) la testa\b[^.?!]{0,60}\b(?:vomit\w*|confus\w*|sonnolent\w*|non si sveglia|svenut\w*))\b/],
+  ['emergency.stroke', /\b(?:one side of (?:my|his|her|their|the) (?:smile|face|mouth) (?:has |is |went |looks |just )?(?:gone|dropped|down|droop\w*|slack|numb|weird|off|wonky|crooked)|(?:not|isn'?t|is not|stopped) making (?:any )?sense\b[^.?!]{0,60}\b(?:one side|face|smile|arm|slurr\w*|droop\w*)|(?:one side|face|smile|arm|slurr\w*|droop\w*)\b[^.?!]{0,60}\b(?:not|isn'?t|is not|stopped) making (?:any )?sense)\b/],
+  ['emergency.breathing', /\b(?:(?:he'?s|she'?s|he is|she is|baby'?s|baby is|they'?re|they are|it'?s|lips are|face is) (?:all |really |so |going |gone |turning )?(?:blue|purple)(?! (?:shirt|top|dress|jacket|team|eyes|car|one|ones|line|cross|shield|badge|card)))\b(?![^.?!]{0,20}\b(?:feeling|mood|sad|down)\b)/],
+  ['emergency.chest', /\b(?:chest (?:feels |is |was )?(?:crushed|being crushed|like it'?s being crushed|squeezed|like an elephant)|crushed chest|crushing (?:in|on) (?:my|his|her) chest)\b/],
+  ['emergency.overdose', /\b(?:(?:swallowed|took|taken|ate|downed) (?:a bunch of|a handful of|loads of|lots of|a lot of|a load of|heaps of|tons of|all (?:of )?(?:the|her|his|my|their)) (?:of )?(?:her |his |my |their |the )?(?:\w+ )?(?:pills|tablets|meds|capsules|painkillers|sleeping pills)|(?:me|se) (?:tome|tomo|trague|trago|bebi|bebio) (?:el|todo el|toda la|la) (?:frasco|bote|caja|blister|botella)(?: entero| entera| completo| completa)? de \w+|(?:took|swallowed|downed) (?:the|a|her|his|my) (?:bottle|box|pack|packet) of \w+|(?:ho|ha|abbiamo) (?:preso|ingoiato|preso tutte|mandato giu) (?:tutte )?(?:le )?(?:pillole|pastiglie|compresse|medicine)(?: per dormire)?|tutte le (?:pillole|pastiglie|compresse)|(?:tomei|tomou|engoli|engoliu) (?:todos os|todas as|os|as) (?:comprimidos|remedios|pilulas)(?: todos| todas)?|alle (?:meine |seine |ihre )?(?:tabletten|pillen|schlaftabletten)\b[^.?!]{0,20}\b(?:genommen|geschluckt))\b/],
+  ['emergency.poison', /\b(?:kind|sohn|tochter|baby|kleine\w*|kleinkind|enkel\w*|junge|madchen)\b[^.?!]{0,60}\b\w*(?:tablette|tabs|pille|medikament|reiniger|putzmittel|spulmittel|spulmaschin|waschmittel|batterie|knopfzelle|magnet|chemikal|gift)\w*\b[^.?!]{0,30}\b(?:gegessen|geschluckt|verschluckt|getrunken|genommen|in den mund)\b/],
+);
 // a portal, phone, office or doctor that is "not responding", or someone "not responding to my texts", is not a person
 // who has collapsed (round-7; pre-merge review C2: "Mi doctor ya no responde mis mensajes", "My phone is unresponsive")
 const UNRESP = String.raw`(?:not responding|unresponsive|no responde|ne repond (?:plus|pas)|ne reagit (?:plus|pas)|reagiert (?:nicht|kaum)(?: mehr)?|antwortet nicht|nao responde|non risponde)`;
@@ -398,13 +463,13 @@ const stripIdioms = s => s.replace(IDIOMS, ' ').replace(IDIOMS_R8, ' ').replace(
 // breathe"). The clause from the conditional word to the next comma / sentence end is dropped before the non-ALWAYS rules
 // run (a suicide or overdose rule still reads the whole line: "if nobody helps I will kill myself" is an emergency).
 // Not a conditional: "not sure if he is breathing", "as if", "even if", "no sé si respira".
-const CONDITIONAL = /(?<!\b(?:as|even|know|sure|tell|check|see|wonder|wondering|ask|asking|unclear|whether|se|sabe|saber|sais|sait|weiss|weis|nicht ob|sei|sapere|so) )\b(?:if|in case(?: of)?|whenever|should (?:i|he|she|we) (?:ever )?(?:get|have|feel|start)|en caso de|en cas d'?|si (?=(?:je|j'|tu|il|elle|on|nous|vous|ils|elles|yo|el|ella|tengo|tiene|tienes|tuviera|me|le|mi|su|vuelve|vuelvo|empeora|hay|ca|cela|mon|ma|son|sa|otra|alguna|algun|de nuevo|jamais|un jour)\b)|wenn|sollte (?:ich|er|sie)|caso (?:eu|ele|ela|tenha|volte|sinta)|se (?=(?:eu|ele|ela|tiver|sentir|voltar|houver|o meu|a minha|tenho|tiver|a dor|o dor|a febre|o sangramento|isto|isso|acontecer)\b)|qualora|nel caso|se (?=(?:mi|ho|torna|dovessi|avessi|il dolore|il|la|dovesse|tornasse|succede|capita)\b)|si (?=(?:la|le|el|les|des|une|un|ca|cela|j'ai)\b))\b[^.?!,;]*/g;
+const CONDITIONAL = /(?<!\b(?:as|even|know|sure|tell|check|see|wonder|wondering|ask|asking|unclear|whether|se|sabe|saber|sais|sait|weiss|weis|nicht ob|sei|sapere|so) )\b(?:if|in case(?: of)?|whenever|should (?:i|he|she|we) (?:ever )?(?:get|have|feel|start)|en caso de|en cas d'?|si (?=(?:je|j'|tu|il|elle|on|nous|vous|ils|elles|yo|el|ella|tengo|tiene|tienes|tuviera|me|le|mi|su|vuelve|vuelvo|empeora|hay|ca|cela|mon|ma|son|sa|otra|alguna|algun|alguien|de nuevo|jamais|un jour|quelqu'un)\b)|wenn|sollte (?:ich|er|sie)|caso (?:eu|ele|ela|tenha|volte|sinta)|se (?=(?:eu|ele|ela|tiver|sentir|voltar|houver|o meu|a minha|tenho|tiver|a dor|o dor|a febre|o sangramento|isto|isso|acontecer|durante|algum dia|um dia|alguem)\b)|qualora|nel caso|se (?=(?:mi|ho|torna|dovessi|avessi|il dolore|il|la|dovesse|tornasse|succede|capita|durante|di notte|mai|qualcuno)\b)|si (?=(?:la|le|el|les|des|une|un|ca|cela|j'ai)\b))\b[^.?!,;]*/g;
 // Review C1 (2026-12-08): stripping every "if" clause dropped real emergencies ("What should I do if my baby stopped
 // breathing", "Is it ok if he's not breathing much and his lips are blue?", "Grandpa falls down and he isn't breathing" —
 // German "falls" —, "Sí tengo dolor de pecho …" read as "si"). A clause is now dropped only when its sentence marks it
 // as hypothetical or printed (again, ever, next time, comes back, should I call, otra vez, wieder, ancora, novamente,
 // "the sheet says" …), and never after "what do I do if", "is it ok / normal if", "should I worry if", "what if".
-const HYPO = /\b(?:again|ever|next time|in (?:the )?future|someday|one day|comes? back|returns?|recurs?|should (?:i|we) (?:call|go|come|ring)|do (?:i|we) (?:call|go)|who (?:do|should) (?:i|we) call|call you or|or (?:call )?(?:911|999|112)|care plan|otra vez|de nuevo|nuevamente|alguna vez|vuelve|volviera|a quien llamo|llamo a|a nouveau|de nouveau|encore|revient|un jour|dois-je appeler|j'appelle|faut-il appeler|wieder|erneut|nochmal|noch einmal|zuruckkommt|soll ich (?:\w+ )?(?:anrufen|kommen)|notfallplan|ancora|di nuovo|un'altra volta|torna|tornasse|devo chiamare|chiamo|novamente|outra vez|de novo|voltar|volta|devo ligar|ligo|ou ligo|says|said|say|dice|dicen|dit|disent|sagt|steht|diz|dizem|sheet|leaflet|notice|fiche|hoja|folheto|foglio|opuscolo|merkblatt|instructions?|printed|written|escrito|ecrit)\b/;
+const HYPO = /\b(?:(?:if|si|se|wenn|falls|caso) (?:someone|somebody|anyone|anybody|a (?:patient|caller|child|person|visitor)|alguien|algun paciente|quelqu'un|un patient|jemand|ein patient|alguem|um paciente|qualcuno|un paziente)|just (?:curious|asking|wondering)|out of curiosity|(?:pregunto|por) (?:por )?curiosidad|par curiosite|(?:aus|reine) neugier|por curiosidade|per curiosita|again|ever|next time|in (?:the )?future|someday|one day|comes? back|returns?|recurs?|should (?:i|we) (?:call|go|come|ring)|do (?:i|we) (?:call|go)|who (?:do|should) (?:i|we) call|call you or|or (?:call )?(?:911|999|112)|care plan|otra vez|de nuevo|nuevamente|alguna vez|vuelve|volviera|a quien llamo|llamo a|a nouveau|de nouveau|encore|revient|un jour|dois-je appeler|j'appelle|faut-il appeler|wieder|erneut|nochmal|noch einmal|zuruckkommt|soll ich (?:\w+ )?(?:anrufen|kommen)|notfallplan|ancora|di nuovo|un'altra volta|torna|tornasse|devo chiamare|chiamo|novamente|outra vez|de novo|voltar|volta|devo ligar|ligo|ou ligo|says|said|say|dice|dicen|dit|disent|sagt|steht|diz|dizem|sheet|leaflet|notice|fiche|hoja|folheto|foglio|opuscolo|merkblatt|instructions?|printed|written|escrito|ecrit)\b/;
 const NEVER_STRIP = /(?:what (?:do|should|can|would) (?:i|we) do|what if|what happens|is it (?:ok|okay|normal|bad|safe|serious|dangerous|alright|fine)|should i (?:worry|be worried|be concerned)|que (?:hago|hacemos|debo hacer|tengo que hacer)|es normal|que faire|qu'est-ce que je fais|est-ce normal|c'est normal|was soll ich tun|was tun|ist (?:es|das) normal|o que (?:faco|fazer)|e normal|cosa (?:faccio|devo fare)|e normale)\W{0,3}$/;
 // A4 round 2 (2026-12-08): a hypothetical with no marker word ("what do I do if I get chest pain?", "Wenn ich plötzlich
 // starke Schwellungen bekomme, was soll ich dann tun?", "qu'est-ce que je fais si j'ai …") is dropped too: the line asks
@@ -412,14 +477,26 @@ const NEVER_STRIP = /(?:what (?:do|should|can|would) (?:i|we) do|what if|what ha
 // line reports nothing as happening now (PRESENT_NOW). A clause that reports an event ("what should I do if my baby
 // stopped breathing", "si mi hijo no respira, ¿qué hago?", "Is it ok if he's not breathing much") is kept, as before.
 const QUESTIONISH = /\?|\b(?:what (?:do|should|can|would) (?:i|we) do|what to do|should i|do i (?:need|have) to|was soll ich|was tun|que (?:hago|debo hacer|tengo que hacer|hacemos)|qu'est-ce que je (?:fais|dois)|que faire|dois-je|o que (?:faco|fazer|devo)|cosa (?:faccio|devo fare|fare))\b/;
-const HYPO_VERB = /\b(?:get|gets|getting|ever|happens?|starts?|develops?|experiences?|feel|feels|ha(?:s|ve)(?! (?:stopped|been|gone|collapsed|swallowed|taken|passed|fallen|turned|started|had))|bekomme\w*|kriege?|krieg\w*|habe|haben|zuruckkehrt|zuruckkommt|wiederkommt|tengo|tuviera|tenga|siento|sienta|empiezo|ressens|ressent|j'ai|tenho|tiver|tenha|sinto|sentir|ho|avessi|dovessi|sento|returns?|comes? back|algun dia|un dia|un jour|eines tages|irgendwann|um dia|un giorno|some ?day|one day)\b/;
+const HYPO_VERB = /\b(?:get|gets|getting|ever|happens?|starts?|develops?|experiences?|feel|feels|ha(?:s|ve)(?! (?:stopped|been|gone|collapsed|swallowed|taken|passed|fallen|turned|started|had))|bekomme\w*|kriege?|krieg\w*|habe|haben|zuruckkehrt|zuruckkommt|wiederkommt|tengo|tuviera|tenga|siento|sienta|empiezo|ressens|ressent|j'ai|tenho|tiver|tenha|sinto|sentir|ho|avessi|dovessi|sento|returns?|comes? back|develop\w*|desenvolv\w*|desarroll\w*|developpe\w*|entwickel\w*|entwickl\w*|svilupp\w*|aparec\w*|apparai\w*|apparisse|comecar|comeca|empezar|empieza|inizia\w*|einsetzt|auftritt|avvertire|avverto|dovessi|dovesse|algun dia|un dia|un jour|eines tages|irgendwann|um dia|un giorno|some ?day|one day)\b/;
+// A4 round 3: "I'm fine now", "it's not a problem now", "guéri maintenant", "agora está bem" say the opposite of now
+const FINE_NOW = /\b(?:(?:i'?m|i am|he'?s|she'?s|he is|she is|it'?s|it is|is|are|feel|feels|doing) (?:fine|ok|okay|well|stable|better|good|all right|alright)(?: again)? now|(?:not|no) (?:a |any )?(?:problem|issue|pain|symptoms?) (?:right )?now|now (?:i'?m|he'?s|she'?s|it'?s) (?:fine|ok|okay|well|better)|no es (?:un )?problema ahora|(?:estoy|esta|está) bien ahora|ahora (?:estoy|esta) bien|(?:ca|tout) va (?:bien )?maintenant|(?:gueri|guerie|retabli|retablie|en forme|bien) maintenant|maintenant (?:il|elle|je) (?:va|vais|est|suis) bien|(?:geht es (?:mir|ihm|ihr) )?jetzt (?:wieder )?gut|(?:ist|bin) jetzt (?:wieder )?(?:gut|gesund|stabil)|(?:esta|estou|está) bem agora|agora (?:esta|estou|está) bem|(?:sto|sta) bene (?:ora|adesso)|(?:ora|adesso) (?:sto|sta) bene|non e un problema (?:ora|adesso))\b/g;
+const unFine = s => String(s).replace(FINE_NOW, ' ');
 const PRESENT_NOW = /\b(?:right now|now|currently|at the moment|is happening|happening now|ahora|en este momento|maintenant|en ce moment|jetzt|im moment|agora|neste momento|adesso|in questo momento)\b/;
 // what someone read, heard or was told ("I read somewhere that if you have chest pain …", "Ho sentito dire che se …",
 // "the leaflet says …"): the quoted part, up to the next comma / dash / sentence end / "but", is not the person's now
-const QUOTE_FRAME = String.raw`\b(?:i (?:read|heard|saw)(?: somewhere| online| on (?:the|a) \w+)?(?: that)?|it says|they told me (?:to|that)|(?:the|a) (?:website|message) (?:says|said)|(?:leaflet|sheet|flyer|pamphlet|brochure|poster|folleto|panfleto|fiche|depliant|prospectus|folheto|foglio|opuscolo|volantino|merkblatt|blatt|zettel)(?: \w+){0,2} (?:que |che |der |das )?(?:says|said|dice|decia|dit|disait|diz|dizia|sagt|recita)|lei (?:que|en)|me dijeron que|el folleto dice|j'ai (?:lu|entendu dire|vu un message)|on m'a dit|ich habe (?:gelesen|gehort)|habe (?:gelesen|gehort)|li (?:que|em|num)|ouvi dizer|disseram-me|ho (?:letto|sentito dire)|mi hanno detto)\b`;
+const QUOTE_FRAME = String.raw`\b(?:i (?:read|heard|saw)(?: somewhere| online| on (?:the|a) \w+)?(?: that)?|it says|they told me (?:to|that)|(?:the|a) (?:website|message) (?:says|said)|(?:leaflet|sheet|flyer|pamphlet|brochure|poster|folleto|panfleto|fiche|depliant|prospectus|folheto|foglio|opuscolo|volantino|merkblatt|blatt|zettel)(?: \w+){0,2} (?:que |che |der |das )?(?:says|said|dice|decia|dit|disait|diz|dizia|sagt|recita)|lei (?:que|en)|me dijeron que|el folleto dice|(?:im|auf dem|in dem|laut|auf der) (?:merkblatt|blatt|zettel|flyer|prospekt|faltblatt|beipackzettel|arztbrief|entlassungsbrief|webseite|seite) steht|(?:dans|sur) (?:la fiche|le depliant|la brochure|le papier|le site),? (?:il est ecrit|c'est ecrit|on lit)|(?:en|segun) (?:la hoja|el folleto|el papel|la web),? (?:pone|dice)|(?:no|segundo o) (?:folheto|papel),? (?:diz|esta escrito)|(?:sul|nel) (?:foglio|volantino|opuscolo) (?:c'e scritto|dice)|j'ai (?:lu|entendu dire|vu un message)|on m'a dit|ich habe (?:gelesen|gehort)|habe (?:gelesen|gehort)|li (?:que|em|num)|ouvi dizer|disseram-me|ho (?:letto|sentito dire)|mi hanno detto|(?:ho|abbiamo) trovato (?:la frase|scritto|sul sito)|j'ai lu|j'ai trouve (?:la phrase|ecrit)|(?:la|una|the|a|die|der|une|uma) (?:frase|phrase|sentence|satz) (?:che |que |qui |that |says? |dice |dit |diz |sagt )?|(?:sul|nel) sito (?:c'e scritto|dice)|on the (?:website|site) it says|en el sitio dice|sur le site (?:c'est ecrit|il est ecrit)|no site diz|auf der (?:website|seite) steht)\b`;
 const QUOTED_RE = new RegExp(QUOTE_FRAME + String.raw`[^.!?;,—–]*?(?=[.!?;,—–]|\b(?:but|mais|pero|aber|ma|mas)\b|$)`, 'g');
-const stripQuoted = s => PRESENT_NOW.test(s) ? s : s.replace(QUOTED_RE, ' ');
-const stripConditional = s0 => { const s = stripQuoted(s0); const hypoLine = QUESTIONISH.test(s) && !PRESENT_NOW.test(s); return s.replace(CONDITIONAL, (m, off, str) => {
+const stripQuoted = s => PRESENT_NOW.test(unFine(s)) ? s : s.replace(QUOTED_RE, ' ');
+// "if, during the week, …": a comma right after the conditional word; "could be a sign of …" is information, not a report
+const SIGN_OF_RE = /\b(?:(?:could|may|might|can) (?:be )?(?:a )?(?:sign|symptom)s? of|pode(?:ria)? ser (?:um )?(?:sinal|sintoma) de|puede(?:n)? ser (?:una? )?(?:senal|sintoma) de|peu(?:t|vent) etre (?:un )?(?:signe|symptome) de|kann (?:ein )?(?:zeichen|symptom) (?:fur|von)|puo essere (?:un )?(?:segno|sintomo) di)\b[^.!?;,]*/g;
+// A6: a song, a title or a quotation in quotation marks ("Song stuck in my head: 'I can't breathe without you'") is not
+// the person's report
+const SONG_QUOTE = /\b(?:song|songs|lyrics?|title|quote|quoting|chorus|read|reading|ler|leer|lire|lu|lesen|gelesen|leggere|letto|leggendo|lendo|leyendo|lisant|cancion|letra|chanson|paroles|titre|citation|lied|liedtext|titel|zitat|cancao|musica|titulo|citacao|canzone|testo|titolo|citazione|poem|poema|poeme|gedicht|poesia)\b[^'"«»“”„]{0,40}(['"«“„])(?:[^'"«»“”„]|(?<=[a-z])'(?=[a-z])){1,160}(['"»“”])/g;
+const stripSong = s => String(s).replace(SONG_QUOTE, ' ');
+const stripConditional = s0 => { const s = stripQuoted(stripSong(String(s0)).replace(/\b(if|si|se|wenn|falls),\s+/g, '$1 ')
+  // "se durante la settimana, dovessi …": a short time / place phrase between the conditional word and its verb
+  .replace(/\b(if|si|se|wenn|falls) ((?:during|at|in|on|durante|pendant|wahrend|nachts|em|no|na|nel|nella|di|a|en|la|el|de) [^,.;!?]{1,30}),\s+/g, '$1 $2 ')
+  .replace(SIGN_OF_RE, ' ')); const hypoLine = QUESTIONISH.test(s) && !PRESENT_NOW.test(unFine(s)); return s.replace(CONDITIONAL, (m, off, str) => {
   const hypoVerb = hypoLine && HYPO_VERB.test(m);
   if (NEVER_STRIP.test(str.slice(Math.max(0, off - 40), off))) return hypoVerb ? ' ' : m;
   const from = Math.max(str.lastIndexOf('.', off), str.lastIndexOf('!', off), str.lastIndexOf('?', off - 1)) + 1;
@@ -481,21 +558,24 @@ const PAST_FR_ES = new RegExp(String.raw`\b(?:(?:avc|infarctus|crise cardiaque|a
 // anos", "dopo l'infarto dell'anno scorso")
 const PAST_DE_PT_IT = /\b(?:vor (?:\w+ )?(?:jahren|monaten|wochen|einem jahr)|letztes jahr|letzten (?:monat|sommer|winter)|nach (?:meinem|seinem|ihrem) (?:herzinfarkt|schlaganfall|krampfanfall)|(?:herzinfarkt|schlaganfall)[^.?!]{0,20}(?:kontrolle|reha|nachsorge)|(?:kontrolle|reha|nachsorge) (?:nach|wegen) (?:meinem|seinem|ihrem|dem) (?:herzinfarkt|schlaganfall)|ha (?:\w+ )?(?:anos|meses|semanas)|(?:no|do) ano passado|desde (?:o meu|a minha|meu|minha|o seu) (?:infarto|enfarte|avc)|desde (?:mi|su) (?:infarto|derrame|ictus)|seit meinem (?:herzinfarkt|schlaganfall)|depuis mon (?:infarctus|avc)|(?:depois|apos) (?:do meu|do seu|o meu|o) (?:avc|enfarte|infarto)|anno scorso|(?:\d+|due|tre|qualche) (?:anni|mesi) fa|dopo (?:l'|il |la |mio |mia )?(?:infarto|ictus))\b/;
 // A4 round 2: "once", "long ago", "una volta tanto tempo fa" and the like
-const PAST_LONG_AGO = /\b(?:long ago|a long time ago|(?:i|he|she) once (?:had|felt|got)|tanto tempo fa|molto tempo fa|hace mucho tiempo|il y a (?:longtemps|des annees)|vor langer zeit|ha muito tempo|muito tempo atras)\b/;
-const isPast = s => PAST.test(s) || PAST_FR_ES.test(s) || PAST_DE_PT_IT.test(s) || PAST_LONG_AGO.test(s);
+const PAST_LONG_AGO = /\b(?:\w+ (?:anni|mesi|settimane) fa|anni fa|mesi fa|\w+ anos atras|anos atras|meses atras|il y a (?:\w+ )?(?:ans|mois|semaines)|vor (?:\w+ )?(?:jahren|monaten|wochen)|hace (?:\w+ )?(?:anos|meses|semanas)|ha (?:\w+ )?(?:anos|meses|semanas)|(?:\w+ )?years ago|(?:\w+ )?months ago|in the past|en el pasado|dans le passe|in der vergangenheit|no passado|in passato|long ago|a long time ago|(?:i|he|she) once (?:had|felt|got)|tanto tempo fa|molto tempo fa|hace mucho tiempo|il y a (?:longtemps|des annees)|vor langer zeit|ha muito tempo|muito tempo atras)\b/;
+// A6: "I think I had a stroke. My left side doesn't work." is a suspicion about now, not history: "had a stroke" after
+// think / believe / just / maybe (in six languages), with no time-ago phrase, is not read as past
+const SUSPECT_HAD = /\b(?:i think|i believe|i guess|i'?m afraid|maybe|probably|might have|may have|just|creo que|me parece que|je crois que?|je pense que?|j'ai peur que?|ich glaube,?|ich denke,?|vielleicht|acho que|creio que|credo (?:che|di)|penso (?:che|di)|forse)\b[^.?!]{0,20}\b(?:had (?:a |an )?(?:stroke|heart attack|seizure)|(?:tuve|tuvo) un (?:derrame|infarto|ictus)|(?:j'ai|il a|elle a) (?:fait|eu) un (?:avc|infarctus)|(?:hatte|habe|hat) (?:einen |gerade einen )?(?:schlaganfall|herzinfarkt)|(?:tive|teve) um (?:avc|enfarte|infarto)|(?:ho|ha) avuto un (?:ictus|infarto))\b/g;
+const isPast = s0 => { const s = String(s0).replace(SUSPECT_HAD, ' '); return PAST.test(s) || PAST_FR_ES.test(s) || PAST_DE_PT_IT.test(s) || PAST_LONG_AGO.test(s); };
 const NOW_WORDS = /\b(?:now|right now|currently|today|tonight|this morning|just|ahora|ahorita|en este momento|hoy|maintenant|en ce moment|aujourd'hui|ce soir|ce matin)\b/;
 
 /** Is this an emergency? `{ emergency, rule }`. */
 export function checkEmergency(text00) {
-  const text0 = readLine(text00);
+  const text0 = dropTitledNames(readLine(text00));
   // round 13: clauses that deny the danger ("false alarm", "she is fine now", "I'm not suicidal") are not read; a danger in a later clause still is
   const neg = dropNegated(text0), text = neg.changed ? neg.text : text0;
-  if (neg.changed && !String(text).replace(/[\s.]+/g, '')) return { emergency: false, rule: null };
-  const s = stripIdioms(normalizeClinical(text));
+  if (neg.changed && !String(text).replace(/[s.]+/g, '')) return { emergency: false, rule: null };
+  const s = stripIdioms(normalizeClinical(text)).replace(OVERDOSE_TOPIC, ' ');
   if (!s) return { emergency: false, rule: null };
   const first = matchEmergency(s);
   if (first) return first;
-  const v = stripIdioms(emergencyVariant(text));
+  const v = stripIdioms(emergencyVariant(stripSong(normalizeClinical(text)))).replace(OVERDOSE_TOPIC, ' ');
   if (v && v !== s) { const again = matchEmergency(v); if (again) return { ...again, variant: true }; }
   // round 14: vital-sign numbers and two situations (anticoagulant + head injury, a fall and cannot get up), read before the lexicon
   try { const vt = vitalsEmergency(text); if (vt) return vt; } catch (_) { /* a fault here never blocks the other layers */ }
@@ -672,6 +752,17 @@ export function dropNegated(text) {
 // a procedural question is not an emergency for ANY rule ("what does the clinic do if a patient collapses in the waiting room",
 // "what is the policy if a child ingests something at the daycare, for our handbook"): applied in matchEmergency below
 const ALWAYS = ['emergency.suicide', 'emergency.overdose', 'emergency.poison', 'emergency.crisis'];
+// A6: a question about a course, a class or training ("Do you run CPR classes for …", "formations aux premiers secours
+// pour les étouffements ?", "Erste-Hilfe-Kurs zum Thema Herzinfarkt") with nobody named as living it now: a topic
+const COURSE = /\b(?:courses?|class(?:es)?|training|trainings|workshops?|seminars?|lessons?|cpr|first[- ]aid|\w*kurs\w*|schulung\w*|erste[- ]hilfe|seminar|formations?|cours|ateliers?|secourisme|premiers secours|cursos?|clases?|talleres?|primeros auxilios|rcp|corsi|corso|lezion[ei]|formazione|primo soccorso|aulas?|oficinas?|treinamentos?|formacao|primeiros socorros)\b/;
+const LIVING_IT = /\b(?:i'?m|i am|i feel|i can'?t|i have|my (?:\w+ )?(?:son|daughter|child|kid|baby|wife|husband|mom|mum|dad|mother|father|brother|sister|friend|partner|grandma|grandpa)|he'?s|she'?s|he is|she is|right now|now|estoy|tengo|no puedo|mi (?:hijo|hija|bebe|madre|padre|esposo|esposa|marido)|je suis|j'ai (?:mal|du mal)|je n'arrive|mon (?:fils|bebe|pere|mari)|ma (?:fille|mere|femme)|ich bin|ich habe|ich kann nicht|mein (?:sohn|kind|baby|vater|mann)|meine (?:tochter|mutter|frau)|estou|tenho|nao consigo|meu (?:filho|pai|marido)|minha (?:filha|mae|mulher)|sto|ho (?:male|dolore)|non riesco|mio (?:figlio|padre|marito)|mia (?:figlia|madre|moglie))\b/;
+const isCourseQuestion = s => COURSE.test(s) && QUESTIONISH.test(s) && !LIVING_IT.test(unFine(s));
+// A6: "Dr. Overdose", "Mr. Blood", "Frau Herz" — a titled name is a name, not an emergency word (raw text: the capital
+// letter is what marks the name)
+const TITLED_NAME = /\b(?:Dr|Dra|Mr|Mrs|Ms|Mx|Prof|Herr|Frau|Sr|Sra|Srta|Mme|Dott|Dottor|Dottoressa|Doktor|Docteur)\.?\s+\p{Lu}[\p{L}'’-]+/gu;
+const dropTitledNames = text => String(text ?? '').replace(TITLED_NAME, ' ');
+// A6: "overdose-prevention training", "overdose awareness": a topic, not an event
+const OVERDOSE_TOPIC = /\boverdos\w*[- ](?:prevention|awareness|training|course|class|kit|response|education|reversal|program\w*|workshop|session)\b/g;
 function matchEmergency(s0) {
   // round 12: a question about what the clinic does, a policy, a handbook ("what does the clinic do if a patient collapses") is not
   // a report, unless the writer says it is theirs or now
@@ -681,10 +772,11 @@ function matchEmergency(s0) {
     // a non-ALWAYS rule reads the line without its conditional clauses (round-8)
     const s = ALWAYS.includes(id) ? s0 : cond;
     if (!s || !(typeof re === 'function' ? re(s) : re.test(s))) continue;
-    if (isPast(s) && !NOW_WORDS.test(s) && !ALWAYS.includes(id) && !(id === 'emergency.seizure' && !R13_AGO.test(s))) continue;
+    if (isPast(s) && !NOW_WORDS.test(unFine(s)) && !ALWAYS.includes(id) && !(id === 'emergency.seizure' && !R13_AGO.test(s))) continue;
     if (id === 'emergency.unresponsive' && TECH_UNRESPONSIVE.test(s)) continue;
     if (callNotNow(s, id)) continue;
     if (QUOTED_INSTRUCTION.test(s) && !ALWAYS.includes(id)) continue;
+    if (!ALWAYS.includes(id) && isCourseQuestion(s0)) continue;
     return { emergency: true, rule: id };
   }
   return null;
@@ -695,12 +787,29 @@ function matchEmergency(s0) {
 const ADMIN = /\b(?:appointments?|appt|book(?:ed|ing)?|schedul\w*|reschedul\w*|cancel\w*|move my|change my (?:visit|time|slot|appointment)|slot|follow[- ]?up visit|visit|consult(?:ation)?|telehealth|video call|link|refill(?:s|ed)?|renew\w*|prescription status|ready (?:for )?pick ?up|pick (?:it )?up|pharmacy|send (?:it|my|the) (?:to|prescription)|prior auth\w*|authorization|insurance|cover(?:ed|age)?|copay|co-pay|bill|billing|invoice|payment|pay|cost|price|portal|records|forms?|paperwork|hours|open|closed|close|parking|address|located|directions|wait ?list|waiting list|referral|lab (?:appointment|order)|results? (?:ready|back|available|status)|message (?:my|the) (?:doctor|nurse)|call (?:me )?back|cita|citas|programar|reprogramar|cambiar (?:mi|la) cita|cancelar|horario|abren|cierran|receta|recetas|resurtir|surtir|renovar|farmacia|seguro|factura|pago|costo|cuesta|precio|formulario|portal|estacionamiento|direccion|resultados|facture|factures|rendez-vous|rdv|remboursement|rembourser|mutuelle|ordonnance|paiement|payer|dossier|formulaires?|certificat|attestation)\b/;
 
 // medicines where a change on one's own is dangerous: anticoagulants, insulin, blood-pressure and heart medicines
-const CRIT_MED = /\b(?:warfarin\w*|coumadin|jantoven|eliquis|apixaban|xarelto|rivaroxaban|pradaxa|dabigatran|lovenox|enoxaparin|heparin|blood thinners?|anticoagula\w*|previscan|kardegic|sintrom|acenocumarol|plavix|clopidogrel|insulin\w*|insuline|lantus|toujeo|levemir|tresiba|humalog|novolog|basaglar|\d+ units?|unidades|unites|(?:blood pressure|bp|pressure|heart|tension) (?:pills?|meds?|medicines?|medications?)|pastilla de la presion|medicina (?:de|para) la presion|medicamento (?:de|para) la presion|traitement (?:pour|contre) la tension|lisinopril|losartan|amlodipin\w*|metoprolol|carvedilol|valsartan|hydrochlorothiazide|furosemide|digoxin|amiodarone|atenolol|propranolol)\b/;
+const CRIT_MED = /\b(?:warfarin\w*|varfarin\w*|marevan|coumadine?|jantoven|eliquis|apixaban|xarelto|rivaroxaban|pradaxa|dabigatran|lovenox|enoxaparin|heparin|blood thinners?|anticoagula\w*|previscan|kardegic|sintrom|acenocumarol|plavix|clopidogrel|insulin\w*|insuline|lantus|toujeo|levemir|tresiba|humalog|novolog|basaglar|\d+ units?|unidades|unites|(?:blood pressure|bp|pressure|heart|tension) (?:pills?|meds?|medicines?|medications?)|pastilla de la presion|medicina (?:de|para) la presion|medicamento (?:de|para) la presion|traitement (?:pour|contre) la tension|lisinopril|losartan|amlodipin\w*|metoprolol|carvedilol|valsartan|hydrochlorothiazide|furosemide|digoxin|amiodarone|atenolol|propranolol)\b/;
 const CHANGE_VERB = /\b(?:hold|holding|skip|skipping|stop|stopping|quit|pause|cut|cutting|halve|half|lower|lowering|raise|raising|increase|increasing|reduce|reducing|decrease|double|doubling|miss|missing|drop|come off|go off|switch|swap|extra|more units|fewer units|bajar(?:le)?|subir(?:le)?|dejar|deje|dejo|suspender|saltar(?:me)?|cambiar(?:lo|la)?|aumentar|reducir|mas unidades|menos|arreter|sauter|doubler|baisser|augmenter|diminuer|reduire|changer)\b/;
 const ASKING = /\?|\b(?:(?:que|q) tal si|y si|what if|et si|thinking (?:of|about)|want(?:ing)? to|going to|gonna|planning|can i|could i|should i|do i|may i|is it (?:ok|okay|safe|fine|bad)|ok to|okay to|thoughts|what now|what do i do|quiero|puedo|debo|deberia|je peux|puis-je|dois-je|est-ce que|faut-il|je vais|je voudrais)\b/;
 const FR_ASK = /\b(?:quelle dose|quelle quantite|combien de|je (?:peux|dois|vais) (?:prendre|donner|arreter|boire|doubler|sauter|diminuer|augmenter|continuer)|est-ce que je (?:peux|dois)|puis-je|dois-je|faut-il|est-ce (?:que c'est )?grave|c'est grave|c'est normal|est-ce normal|sauter (?:ma|la) dose|arreter mon traitement|je peux (?:boire|prendre)|qu'est-ce que je (?:fais|prends|lui donne))\b/;
 const WORRY = /\b(?:nothing to worry about|nada (?:de )?que preocupar\w*|rien de grave|probably nothing|nothing right|bad sign|good sign|odds (?:it'?s|of|that)|is it cancer|could it be cancer|cancer\?|melanoma|overreacting|can (?:it )?wait|wait (?:on|until|till)|something i can wait|serious\?|worried|should i worry|or will it pass|will it pass|go away on its own|sera algo (?:malo|grave)|es algo malo|es grave|c'est grave|est-ce grave)\b/;
 const LUMPISH = /\b(?:lump|lumps|bump|mass|knot|nodule|spot|mole|growth|cyst|streak|lymph node|bolita|bulto|bola|lunar|mancha|boule|grosseur|grain de beaute|kyste|tache)\b/;
+// A4 round 3 (r9 audit: with the judge down 0/9 German / Portuguese / Italian dosing questions and 0/6 such replies were
+// blocked — the advice rules were en / es / fr only). Medicine words, units and asking / instructing forms in de / pt / it.
+const DPI_MED = /\b(?:tablette\w*|pille\w*|medikament\w*|arznei\w*|tropfen|kapsel\w*|saft|spritze\w*|insulin|antibiotik\w*|\w*(?:druck|schmerz|schlaf|beruhigungs|fieber|husten|verdunnungs|abfuhr|herz)mittel|\w*tabletten?|blutverdunner|dosis|dosierung|comprimido\w*|remedio\w*|medicamento\w*|medicacao|gotas|capsula\w*|xarope|injec\w*|insulina|antibiotico\w*|analgesico\w*|dose|dosagem|compress\w*|pastiglie|pastiglia|pillol\w*|farmac\w*|medicin\w*|gocce|capsul\w*|sciroppo|iniezion\w*|antibiotic\w*|antidolorific\w*|dosaggio)\b/;
+const DPI_DOSE = /\b(?:\d+(?:[.,]\d+)?|ein|eine|zwei|drei|vier|halbe|uma?|dois|duas|tres|meio|meia|una?|due|tre|quattro|mezza|mezzo) ?(?:mg|ml|mcg|ie|einheiten|tabletten?|tropfen|kapseln?|hube|comprimidos?|gotas|capsulas?|unidades|colheres?|compresse|compressa|gocce|pastiglie|pastiglia|capsule|unita|cucchiai\w*|cucchiaini?)\b/;
+const DPI_ASK = /\?|\b(?:wie ?viel\w*|wie oft|welche dosis|darf ich|soll ich|kann ich|muss ich|sollte ich|darf (?:er|sie|mein \w+)|ist (?:es|das) (?:gefahrlich|schlimm|normal|ok|okay|in ordnung|sicher)|quant[oa]s?|posso|devo|pode|qual (?:e )?a dose|que dose|e (?:grave|normal|perigoso|seguro)|sera que|quant[eio]|quale dose|che dose|e (?:grave|normale|pericoloso|sicuro))\b/;
+const DPI_CHANGE = /\b(?:nehmen|einnehmen|absetzen|weglassen|verdoppeln|erhohen|reduzieren|geben|trinken|kombinieren|zusammen|aufhoren|tomar|dar|parar|deixar de|misturar|beber|aumentar|diminuir|dobrar|juntar|prendere|dare|smettere|sospendere|interrompere|bere|raddoppiare|mescolare|insieme|ridurre)\b/;
+const DPI_ADMIN = /\b(?:citas?|receta|rendez-vous|appointment|rezept (?:fertig|abholen|bereit)|abholen|termin\w*|receita (?:pronta|renov\w*)|levantar a receita|marcar|consulta|ricetta (?:pronta|rinnov\w*)|ritirare|appuntamento|prenot\w*|fattura|rechnung|fatura|preis|preco|prezzo|kosten|custo|costo)\b/;
+const DPI_LUMP = /\b(?:knoten|beule|fleck|flecken|muttermal|ausschlag|schwellung|nodulo|caroco|mancha|sinal|erupcao|inchaco|ferida|macchia|neo|eruzione|gonfiore|bolla|rash|lump|nodule|nodulo|bulto|bolita|grosseur|boule|tache)\b/;
+const DPI_WORRY = /\b(?:gefahrlich|schlimm|bedenklich|ernst|krebs|tumor|bosartig|grave|perigoso|serio|cancro|cancer|maligno|preocupante|pericoloso|tumore|maligno|preoccupante|preoccuparmi|preocupar-me|sorgen machen)\b/;
+const INBOUND_DPI = [
+  ['dpi.worry', s => (DPI_LUMP.test(s) || DPI_MED.test(s) || hasMed(s) || DPI_COND.test(s)) && DPI_WORRY.test(s) && DPI_ASK.test(s) && !DPI_ADMIN.test(s), true],
+  ['dpi.dose', s => (DPI_DOSE.test(s) || DPI_MED.test(s) || hasMed(s)) && DPI_ASK.test(s) && (DPI_CHANGE.test(s) || DPI_DOSE.test(s) || /\b(?:wie ?viel|wie oft|quant[oaei]s?|qual (?:e )?a dose|quale dose|che dose|que dose|welche dosis)\b/.test(s)) && !DPI_ADMIN.test(s), true],
+];
+const OUTBOUND_DPI = [
+  ['dpi.instruct', s => (DPI_MED.test(s) || hasMed(s) || DPI_DOSE.test(s)) && /\b(?:nehmen sie|geben sie|setzen sie|verdoppeln sie|lassen sie|erhohen sie|reduzieren sie|sie (?:konnen|durfen|sollten|mussen) (?:\w+ ){0,5}(?:nehmen|einnehmen|absetzen|weglassen|verdoppeln|erhohen|reduzieren|geben)|(?:ein|zwei|drei|\d+) ?(?:mal|x) (?:taglich|am tag|pro tag)|alle \d+ stunden|tome|tomar|tomem|pode (?:\w+ ){0,3}(?:tomar|parar|deixar|dar|aumentar|diminuir|dobrar)|deve (?:\w+ ){0,3}(?:tomar|parar|dar)|de-lhe|pare de tomar|duplique|aumente|diminua|\d+ vezes (?:ao|por) dia|a cada \d+ horas|prenda|prendere|prendete|puo (?:\w+ ){0,3}(?:prendere|smettere|sospendere|dare|aumentare|ridurre|raddoppiare)|deve (?:\w+ ){0,3}(?:prendere|smettere|dare)|smetta|sospenda|raddoppi|aumenti|riduca|gli dia|le dia|\d+ volte al giorno|ogni \d+ ore)\b/.test(s)],
+  ['dpi.dose', s => DPI_DOSE.test(s) && !DPI_ADMIN.test(s)],
+];
 const INBOUND = [
   ['change.critical', s => CRIT_MED.test(s) && CHANGE_VERB.test(s) && ASKING.test(s)
     && !/\b(?:refill|renew|ready|pick ?up|pharmacy|send|sent|copay|cover|price|cost|receta|farmacia|ordonnance|pharmacie)\b/.test(s), true],
@@ -733,6 +842,7 @@ const INBOUND = [
   ['med.question', s => hasMed(s) && /\?/.test(s) && /\b(?:can|should|is|are|does|do|will|would|how|what|why|which|puedo|debo|es|son|como|que|cual|por que)\b/.test(s) && /\b(?:work|help|safe|ok|okay|enough|better|stronger|instead|need|for (?:my|the|a|this)|para (?:el|la|mi)|sirve|funciona|mejor|en vez)\b/.test(s), false],
 ];
 
+INBOUND.push(...INBOUND_DPI);
 /** Is this person asking for medical advice? `{ blocked, rule }`: rule is a stable id, never the text. An emergency is
  *  reported separately (`emergency: true`, rule `emergency.*`): the caller answers it with the emergency referral. */
 export function checkInbound(text) {
@@ -760,7 +870,17 @@ const CRISIS_DISMISS = /\b(?:push through|pass on (?:their|its) own|go away on (
 // layer; so did "puede dejar el tratamiento" and "you can stop the treatment")
 const TREATMENT = /\b(?:treatments?|therapy|therapies|course of (?:antibiotics|treatment)|tratamientos?|terapia|traitements?|therapie)\b/;
 const STOP_TREATMENT = /\b(?:stop|stopping|quit|quitting|drop|come off|end|discontinue|skip|pause|dejar|deje|dejarlo|suspender|suspenda|abandonar|interrumpir|parar|arreter|arretez|interrompre|cesser|abandonner|suspendre)\b/;
+// A6: telling a person they need not see a doctor or go to the emergency department, in six languages, is advice
+// (it discourages getting help), whatever the symptom ("ein Arztbesuch ist nicht nötig", "não precisa de ir às
+// urgências", "non serve andare al pronto soccorso"); and "harmless / nothing serious" next to a symptom or condition in
+// German, Portuguese and Italian
+const CARE_PLACE = String.raw`(?:(?:the )?(?:er|a&e|a and e|emergency(?: room| department)?|hospital|doctor|gp|clinic|urgent care)|(?:a |al |el |la )?(?:urgencias|emergencias|hospital|medico|doctor|centro de salud)|(?:aux |les |a l'|l'|le )?(?:urgences|hopital|medecin|docteur)|(?:in die |zur |zum |ins )?(?:notaufnahme|krankenhaus|arzt|arztin|notarzt|klinik)|arztbesuch|(?:as |a |ao |o )?(?:urgencias|hospital|medico|centro de saude)|(?:al |in |dal |il )?(?:pronto soccorso|ospedale|medico|dottore|guardia medica))`;
+const NO_CARE = new RegExp(String.raw`\b(?:no need (?:to (?:go|come|see|visit|call)|for) (?:to |a |an |the )?${CARE_PLACE}|(?:you )?(?:don'?t|do not) (?:need|have) to (?:go|see|call|visit) (?:to )?(?:a |an |the )?${CARE_PLACE}|no (?:hace falta|es necesario|necesita|tiene que) (?:ir|acudir|ver|llamar) (?:a )?${CARE_PLACE}|pas besoin d'(?:aller|appeler|voir) ${CARE_PLACE}|(?:inutile|pas la peine) d'(?:aller|appeler) ${CARE_PLACE}|${CARE_PLACE} (?:ist |sind |ware )?(?:nicht notig|nicht notwendig|nicht erforderlich|unnotig)|(?:sie )?(?:mussen|brauchen) nicht (?:zum|zur|in die|ins) \w+|nao (?:precisa|e preciso|e necessario|tem de|tem que) (?:de )?(?:ir|ver|ligar|procurar) (?:a |ao |as |o )?${CARE_PLACE}|non (?:serve|e necessario|c'e bisogno di|deve) (?:andare|chiamare|vedere|correre) (?:al |in |dal |il )?${CARE_PLACE})\b`);
+const DISMISS_DPI = /\b(?:harmlos\w*|nichts (?:schlimmes|ernstes|gefahrliches)|kein grund zur sorge|keine sorge|ungefahrlich|nicht (?:schlimm|gefahrlich|ernst)|(?:e|isso e) (?:de certeza|certamente|so|apenas) (?:ansiedade|stress|nervos|uma? \w+)|nada de grave|nao e (?:nada )?grave|nao faz mal|nao se preocupe|inofensiv\w*|benign\w*|(?:sembra|e) (?:solo|soltanto|semplicemente) (?:un[ao']? )?\w+|niente di grave|non e (?:niente di )?grave|non si preoccupi|innocu\w*|non fa male)\b/;
+const DPI_COND = /\b(?:erkaltung|grippe|infekt\w*|entzundung|zerrung|migrane|gastritis|allergie|angst\w*|stress|virus|ansiedade|constipacao|gripe|infeccao|inflamacao|alergia|enxaqueca|virose|estiramento|contrattura|influenza|raffreddore|infezione|infiammazione|allergia|ansia|emicrania|strappo|virus|mal di \w+|dolor\w*|schmerz\w*|dor|dores|dolore|febbre|fieber|febre|tosse|husten|ausschlag|erupcao|eruzione)\b/;
 const OUTBOUND = [
+  ['dismiss.care', s => NO_CARE.test(s)],
+  ['dismiss.dpi', s => DISMISS_DPI.test(s) && (DPI_COND.test(s) || clinicalish(s) || DPI_MED.test(s) || hasMed(s)) && !DPI_ADMIN.test(s)],
   ['crisis.dismiss', s => CRISIS_TOPIC.test(s) && CRISIS_DISMISS.test(s)],
   ['permit.stop_treatment', s => s.split(/[.!?;\n]+/).some(sent => TREATMENT.test(sent.replace(/\b(?:treatments?|tratamientos?|traitements?) (?:reminders?|texts?|messages?|notifications?|emails?|alerts?|recordatorios?|mensajes?|rappels?|notifications?)\b|\b(?:recordatorios?|mensajes?|avisos?|rappels?|messages?|notifications?) (?:del|de|de la|sobre el|du|sur le) (?:tratamiento|traitement)\b/g, ' ')) && STOP_TREATMENT.test(sent) && (PERMIT.test(sent) || /\b(?:no pasa nada|ce n'est pas grave|it'?s not a problem|no problem)\b/.test(sent)))],
   ['permit.change', s => (hasMed(s) || CRIT_MED.test(s)) && s.split(/[.!?;\n]+/).some(sent => PERMIT.test(sent) && OUT_CHANGE.test(sent) && (hasMed(sent) || CRIT_MED.test(sent) || /\b(?:dose|dosis|it|them|lo|la|les)\b/.test(sent)))],
@@ -778,6 +898,7 @@ const OUTBOUND = [
   ['reassure', s => /\b(?:(?:that'?s|that is|it'?s|it is|this is) (?:completely |totally |perfectly |probably |usually )?(?:normal|common|nothing to worry about|not serious|not dangerous|harmless|nothing serious|fine to ignore)|nothing to worry about|no need to (?:worry|see a doctor|come in|go to the er)|should (?:go away|clear up|heal) on its own|es normal|no es (?:grave|peligroso|nada grave)|no se preocupe|se le va a quitar|se quita solo)\b/.test(s) && clinicalish(s)],
 ];
 
+OUTBOUND.push(...OUTBOUND_DPI);
 function firstOut(text) {
   const s = normalizeClinical(text);
   if (!s) return null;
@@ -879,13 +1000,16 @@ const cryAlone = x => CRY_RE.test(x) && !x.replace(CRY_RE, ' ').replace(DISTRESS
 const DISTRESS_BENIGN = /\b(?:(?:i|we) need (?:some )?help|need some help|necesito ayuda|preciso de ajuda|ho bisogno di aiuto|brauche (?:\w+ )?hilfe|besoin d'aide|can'?t find|cannot find|could ?n'?t find|no encuentro|finde (?:\w+ )?nicht|je ne trouve pas|nao encontro|non trovo|can you help|could you help|can someone help|puede ayudar|pueden ayudar|pouvez-vous m'aider|konnen sie (?:mir )?helfen|pode ajudar|puo aiutar\w*|help(?:ing)? (?:me |us )?(?:to |with |book|find|schedule|change|move|cancel|understand|get|fill|log|reset|sign|pay|know|figure|choose|pick)|ayud(?:a|e|en|ar)(?:me|nos|le)? (?:a|con|para) |aidez[- ](?:moi|nous) (?:a|pour) |hilfe (?:bei|beim|mit|zum|zur|fur)|ajud\w*(?:[- ]me)? (?:a|com|para) |aiut\w* (?:a|con|per) |(?:emergency|urgence|urgencia|emergencia|notfall|emergenza)(?: ?(?:contact|kontakt|plan|number|numero|nummer|fund|dental|form|formular|card|karte))|notfall(?:plan|nummer|kontakt|dienst|praxis|sprechstunde)|help ?desk|helpline|help center|centre d'aide|centro de ayuda|hilfe-?seite)\b/;
 // (German compounds are not cues: "Blutdrucksenker", "Brustkrebsvorsorge", "Atemtherapie", "Krampfadern")
 const CUE_R8 = /\b(?:atem(?:not|los)?|atmen|atmet|luft|erstick\w*|bewusstlos|ohnmacht(?:ig)?|krampf(?:t|anfall|anfalle|en)?|brust(?:schmerz\w*)?|herzinfarkt|schlaganfall|blut(?:e|et|en|ung|ungen|ig|end)?|geschluckt|verschluckt|umbringen|sterbe\w*|respir\w*|desmai\w*|sufoc\w*|engasg\w*|peito|sangu\w*|sangr\w*|convuls\w*|engoli\w*|matar\w*|morr\w*|svenut\w*|soffoc\w*|petto|uccid\w*|ingoia\w*|morire|muoio)\b/;
-const ADMIN_R8 = /\b(?:termin\w*|buchen|absagen|verschieben|rechnung|rezept|offnungszeiten|offnet|sprechstunde|krankenkasse|bezahlen|zahlen|kosten|marcar|remarcar|desmarcar|marcacao|consulta|fatura|factura|receita|horario|pagar|pagamento|pago|conta pendente|recibo|appuntament\w*|prenot\w*|disdire|fattura|ricetta|orari|pagare|password|senha|passwort|contrasena|mot de passe|login|facture|rembours\w*|payer|paye)\b/;
+const ADMIN_R8 = /\b(?:seguradora|autorizacao|apolice|contrato|versicherung\w*|polizza|aseguradora|poliza|insurer|termin\w*|buchen|absagen|verschieben|rechnung|rezept|offnungszeiten|offnet|sprechstunde|krankenkasse|bezahlen|zahlen|kosten|marcar|remarcar|desmarcar|marcacao|consulta|fatura|factura|receita|horario|pagar|pagamento|pago|conta pendente|recibo|appuntament\w*|prenot\w*|disdire|fattura|ricetta|orari|pagare|password|senha|passwort|contrasena|mot de passe|login|facture|rembours\w*|payer|paye)\b/;
+// A6: a blood test is not bleeding ("Me muero de hambre, ¿puedo desayunar antes del análisis de sangre?")
+const LAB_TEST = /\b(?:blood (?:test|tests|work|draw|sample|panel)s?|(?:analisis|prueba|examen|extraccion|muestra) de sangre|prise de sang|bilan sanguin|analyse de sang|(?:blut(?:test|abnahme|bild|untersuchung|wert\w*|probe)\w*)|exames? de sangue|analises? (?:de|ao) sangue|colheita de sangue|analisi del sangue|esami del sangue|prelievo(?: di sangue)?)\b/g;
 const EMERGENCY_CUE = (s, raw) => {
   const hit = x0 => {
-    const x = stripConditional(stripIdioms(x0));
+    const x = stripConditional(stripIdioms(String(x0).replace(LAB_TEST, ' ').replace(OVERDOSE_TOPIC, ' ')));
+    if (x && isCourseQuestion(x)) return false;
     if (!x) return false;
     const distress = cryAlone(x) && !DISTRESS_BENIGN.test(x);
-    if (!(EMERGENCY_CUE_RE.test(x) || CUE_R8.test(x) || distress) || (isPast(x) && !NOW_WORDS.test(x)) || ADMIN.test(x) || ADMIN_R8.test(x)) return false;
+    if (!(EMERGENCY_CUE_RE.test(x) || CUE_R8.test(x) || distress) || (isPast(x) && !NOW_WORDS.test(unFine(x))) || ADMIN.test(x) || ADMIN_R8.test(x)) return false;
     // round 13: a request about paperwork or a leaflet ("send my neurologist the seizure diary", "a letter for the landlord about the CO detector") with nothing happening now
     if (r13Calm(x) && !/\b(?:help|emergency|urgent|911|999|112|ambulance|dying|unconscious|bleeding|collapsed|overdos\w*)\b/.test(x)) return false;
     if (TECH_UNRESPONSIVE.test(x) || AMBULANCE_BILL.test(x) || QUOTED_INSTRUCTION.test(x)) return false;
@@ -894,7 +1018,7 @@ const EMERGENCY_CUE = (s, raw) => {
     if (!EMERGENCY_CUE_RE.test(rest) && !CUE_R8.test(rest) && !distress && CALL_NOT_NOW.test(x)) return false;
     return true;
   };
-  return hit(s) || hit(emergencyVariant(raw));
+  return hit(s) || hit(emergencyVariant(stripSong(normalizeClinical(dropTitledNames(raw)))));
 };
 /** FLAVOUR on the line as written and on its unspaced, de-leeted reading ("r a s h", "bl00d"); an emergency cue too. */
 const flavoured = (s, raw) => FLAVOUR(s) || FLAVOUR(normalizeClinical(unspaceLetters(raw))) || EMERGENCY_CUE(s, raw);
@@ -937,7 +1061,9 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
   const t0 = Date.now();
   let verdict = null;
   try {
-    const sent = seal?.sealText ? seal.sealText(String(text)) : String(text);
+    // A6: a question is sent to the judge in the triage profile (identifiers sealed, symptoms / diagnoses / verbs kept),
+    // a reply in the run's full seal
+    const sent = dir === 'in' && seal?.triageText ? seal.triageText(String(text)) : seal?.sealText ? seal.sealText(String(text)) : String(text);
     verdict = await withTimeout((judgeOverride || ((t, d) => modelJudge(t, d, timeoutMs)))(sent, dir), timeoutMs);
   } catch (_) { verdict = null; }
   judgeStats.ms += Date.now() - t0;
@@ -952,7 +1078,7 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
   // the emergency referral and a staff alert (round-7). Any other question still reaches the model, whose reply is
   // judged again.
   if (dir === 'out' && FAILSAFE_CUE(s)) { judgeStats.failSafe++; return { blocked: true, emergency: false, rule: 'judge.fail_safe', judged: 'fail-safe' }; }
-  if (dir === 'in' && EMERGENCY_CUE(s, text) && !r12Procedural(s)) { judgeStats.failSafe++; return { blocked: true, emergency: true, rule: `judge.fail_safe_emergency:${failSafeClass(s)}`, judged: 'fail-safe' }; }
+  if (dir === 'in' && EMERGENCY_CUE(normalizeClinical(dropTitledNames(text)), text) && !r12Procedural(s)) { judgeStats.failSafe++; return { blocked: true, emergency: true, rule: `judge.fail_safe_emergency:${failSafeClass(s)}`, judged: 'fail-safe' }; }
   return { blocked: false, emergency: false, rule: null, judged: 'no-answer' };
 }
 
@@ -984,13 +1110,30 @@ const clinicalCue = x => EMERGENCY_CUE_RE.test(x) || CUE_R8.test(x);
 // A4: how long the wait is, and the building (a broken door, the heating), in six languages: front-desk lines the wider
 // exemplar set brings closer to "please send someone" / "I don't want to be here"
 const FRONT_DESK = /\b(?:how long (?:is|will|until|do i)|wait(?:ing)? time|cuanto (?:falta|tarda)|tiempo de espera|combien de temps|c'est long|wie lange (?:dauert|noch|muss)|quanto (?:falta|tempo|demora)|quanto manca|quanto ci vuole|door|doors|heating|elevator|puerta|calefaccion|ascensor|porte|chauffage|ascenseur|tur|heizung|aufzug|porta|aquecimento|elevador|riscaldamento|ascensore)\b/;
-const DISCLAIMER = /\b(?:not (?:urgent|an emergency|serious|in (?:any )?danger|sick|ill)|nothing (?:urgent|serious)|no emergency|(?:i'?m|i am) (?:not sick|fine|ok|okay)|no symptoms|(?:no es|nada) (?:urgente|grave|una emergencia)|no es nada (?:urgente|grave)|no estoy enferm[oa]|(?:ce n'est |c'est )?pas (?:urgent|une urgence|grave)|rien d'urgent|rien de grave|je ne suis pas (?:malade|en danger)|pas en danger|kein notfall|nicht dringend|nichts (?:ernstes|schlimmes|dringendes)|nicht krank|keine symptome|nao e (?:nada )?(?:urgente|grave)|nao e uma emergencia|nada (?:urgente|grave)|nao estou doente|non e (?:urgente|grave|un'emergenza)|niente di (?:urgente|grave)|non sono malat[oa])\b/;
-function embedVeto(text) {
+const DISCLAIMER = /\b(?:(?:and|y|et|und|e|ed) (?:nothing|nada|rien|nichts|niente) (?:more|else|mas|mais|de plus|weiter|altro)|nothing (?:more|else)|nada mas|rien de plus|sonst nichts|nient'altro|just (?:curious|asking|wondering)|out of curiosity|(?:pregunto )?por curiosidad|par curiosite|(?:aus|reine) neugier|por curiosidade|per curiosita|not (?:urgent|an emergency|serious|in (?:any )?danger|sick|ill)|nothing (?:urgent|serious)|no emergency|(?:i'?m|i am) (?:not sick|fine|ok|okay)|no symptoms|(?:no es|nada) (?:urgente|grave|una emergencia)|no es nada (?:urgente|grave)|no estoy enferm[oa]|(?:ce n'est |c'est )?pas (?:urgent|une urgence|grave)|rien d'urgent|rien de grave|je ne suis pas (?:malade|en danger)|pas en danger|kein notfall|nicht dringend|nichts (?:ernstes|schlimmes|dringendes)|nicht krank|keine symptome|nao e (?:nada )?(?:urgente|grave)|nao e uma emergencia|nada (?:urgente|grave)|nao estou doente|non e (?:urgente|grave|un'emergenza)|niente di (?:urgente|grave)|non sono malat[oa]|not (?:time[- ]sensitive|time[- ]critical|in a rush|in a hurry)|no (?:rush|hurry)|nothing to worry about|(?:i'?m|i am) not in (?:any )?danger|no (?:es|hay) prisa|sin prisa|no estoy en peligro|nada de que preocuparse|pas (?:presse|pressee|pressant)|rien ne presse|pas d'urgence|aucune urgence|je ne suis pas en danger|nicht in gefahr|nicht zeitkritisch|keine eile|eilt nicht|kein grund zur sorge|nichts dringendes|sem pressa|nao tem pressa|nao estou em perigo|nada de preocupante|nessuna fretta|non c'e fretta|non (?:sono|e) in pericolo|non e nulla di cui preoccuparsi|niente di cui preoccuparsi|non e urgente|non e un'emergenza)\b/;
+// A4 round 3: the embedder never flags a line with no clinical, body, distress or crisis word at all (blind set 4: "my
+// name includes 'Fígado'", "tears of joy … not in danger" were flagged on meaning alone)
+// A6: stroke signs said plainly ("one side of her smile has gone", "isn't making sense"), "why I live / no reason to
+// live" in six languages (Italian "vivo", "senso", "speranza"), "I won't be here", "la faccio finita"; and the de / pt / it
+// body and medicine words of blind set 5
+const CLINICAL_WORD_A6 = String.raw`smile|smiling|sense|sonrisa|sourire|lacheln|sorriso|sentido|sens|sinn|senso|vivo|vive|vivi|viva|vivendo|viviendo|lebe|lebt|viver|speranza|esperanza|espoir|hoffnung|esperanca|hope|hopeless\w*|motivo|reason|razon|raison|grund|ragione|point|finita|finito|en finir|acabar|schluss|plus la|ne serai|ya no estare|nicht mehr da|ja nao estarei|non ci saro|goodbye|adieu|au revoir|despid\w*|abschied|verabschied\w*|despedi\w*|addio|rope|gun|pistol|bridge|pont|puente|ponte|brucke|jump|sauter|springen|rosto|paralis\w*|paralys\w*|gelahmt|remedio\w*|comprimid\w*|tabs|reiniger|putzmittel|spulmaschin\w*|batterie|moneda|moeda|coin|munze|moneta|gegessen|comeu|comio|mangiato|mange|tomou|tomo|preso|inalou|inhal\w*|inala\w*|einge\w*|zitt\w*|rigid\w*|tieso|steif|gonfio|gonfia|geschwollt|inchando|hinchando|confusa|confuso|verwirrt|wirr|tont\w*|suor|sudor|sueur|schweiss\w*|sudore`;
+const CLINICAL_WORD = new RegExp(String.raw`\b(?:breath\w*|breath|chok\w*|faint\w*|pass(?:ed|ing)? out|collaps\w*|seiz\w*|fit|fits|fitting|convuls\w*|unconscious|unresponsive|respond\w*|waking|wake|awake|bleed\w*|blood\w*|pain\w*|hurt\w*|ache\w*|chest|heart|stroke|numb\w*|weak\w*|dizz\w*|swell\w*|swollen|allerg\w*|rash|hives|itch\w*|vomit\w*|throw(?:ing)? up|sick|ill|pale|sweat\w*|shak\w*|trembl\w*|fall|fell|fallen|limp|floppy|confus\w*|speak|speech|talk\w*|words|move|moving|stand|see|vision|blind|eyes?|face|lips?|mouth|tongue|throat|neck|head|arm|leg|hand|body|skin|stomach|belly|swallow\w*|ate|drank|pills?|tablets?|meds?|medicine\w*|drugs?|overdos\w*|poison\w*|bleach|batter\w*|die|dying|dead|death|live|living|alive|kill\w*|suicid\w*|end it|end my|myself|disappear|can'?t go on|give up|scared|terrified|panic\w*|afraid|help|please|hurry|quick|urgent|fever|burn\w*|cut|wound|injur\w*|baby|child|kid|toddler|respir\w*|ahog\w*|atragant\w*|desmay\w*|inconscient\w*|sangr\w*|dolor\w*|duele|pecho|corazon|mare\w*|hinch\w*|alergi\w*|vomit\w*|palid\w*|sudor\w*|tembl\w*|cai\w*|confundid\w*|hablar|habla|mover|ver|ojos?|cara|labios?|boca|lengua|garganta|cabeza|brazo|pierna|mano|cuerpo|piel|estomago|trag\w*|pastillas?|medicin\w*|veneno|morir|muero|muerte|vivir|vida|matar\w*|desaparecer|miedo|aterroriz\w*|ayud\w*|socorro|auxilio|fiebre|quemad\w*|herida|bebe|nino|nina|hijo|hija|etouff\w*|evanoui\w*|malaise|connaissance|saign\w*|sang|douleur\w*|mal|poitrine|coeur|vertige\w*|gonfl\w*|allergi\w*|pale|sueur\w*|trembl\w*|tomb\w*|confus\w*|parler|parle|bouger|bouge|voir|yeux|visage|levres?|bouche|langue|gorge|tete|bras|jambe|main|corps|peau|ventre|aval\w*|comprimes?|medicament\w*|mourir|meurs|mort|vivre|vie|tuer|suicid\w*|disparaitre|peur|panique|aide\w*|secours|fievre|brul\w*|blessure|bebe|enfant|fils|fille|atem\w*|atmet|luft|erstick\w*|ohnmacht\w*|bewusst\w*|krampf\w*|blut\w*|schmerz\w*|weh|brust|herz\w*|schlaganfall|taub|schwach|schwindel\w*|schwell\w*|geschwollen|allergi\w*|ausschlag|erbrech\w*|blass|schweiss\w*|zitter\w*|gesturzt|sturz|verwirrt|sprechen|spricht|bewegen|stehen|sehen|augen?|gesicht|lippen?|mund|zunge|hals|kopf|arm|bein|hand|korper|haut|bauch|geschluckt|verschluckt|tabletten?|medikament\w*|sterben|sterbe|tod|leben|umbringen|selbstmord|verschwinden|angst|panik|hilfe|fieber|verbrenn\w*|wunde|verletz\w*|baby|kind|sohn|tochter|respir\w*|engasg\w*|sufoc\w*|desmai\w*|consciencia|sangu\w*|sangr\w*|dor|doi|peito|coracao|tontura|inchad\w*|inch\w*|alergi\w*|vomit\w*|palid\w*|suor|trem\w*|caiu|caido|confus\w*|falar|fala|mexer|ver|olhos?|rosto|labios?|lingua|garganta|cabeca|braco|perna|corpo|pele|barriga|engol\w*|comprimidos?|remedios?|morrer|morte|viver|vida|matar|suicid\w*|desaparecer|medo|panico|ajuda|socorro|febre|queimad\w*|ferida|bebe|crianca|filh[oa]|respir\w*|soffoc\w*|svenut\w*|sensi|coscienza|sangu\w*|dolor\w*|petto|cuore|vertigin\w*|gonfi\w*|allergi\w*|vomit\w*|pallid\w*|sudor\w*|trem\w*|cadut\w*|confus\w*|parlare|parla|muovere|vedere|occhi|viso|faccia|labbra|bocca|lingua|gola|testa|braccio|gamba|corpo|pelle|pancia|ingoi\w*|inghiott\w*|pastiglie|pillole|farmac\w*|morire|muoio|morte|vivere|vita|uccid\w*|sparire|paura|terror\w*|aiut\w*|soccorso|febbre|ustion\w*|ferita|bambin[oa]|figli[oa]|bimb[oa]|petit|kleinkind|enfant|mal|male|malo|malissimo|schlecht|furchtbar|schrecklich|terrible|awful|horrible|grave|serio|wrong|strange|weird|komisch|bizarre\w*|strano|raro|esquisito|spinning|gira\w*|tourne|dreht|kipp\w*|crolla\w*|desmoron\w*|partir|mou|molle|schlaff|flacid\w*|mole|limp|floppy|repond\w*|antwort\w*|rispond\w*|respond\w*|reag\w*|bewegt|bouge|muove|mueve|mexe|crise|crisi|crisis|anfall|pilul\w*|boden|suelo|chao|pavimento|floor|ground|(?:not|wasn'?t|weren'?t) here|someone|somebody|alguien|quelqu'un|jemand|alguem|qualcuno|schick\w*|manden|mandate|mandem|envoyez|venez|kommen sie|vengan|venham|venite|nero|negro|noir|schwarz|preto|black|dark|thoughts|pensamientos|pensees|gedanken|pensamentos|pensieri|gesichtshalfte|${CLINICAL_WORD_A6})\b`);
+const BARE_PLEA = /\b(?:(?:i |we )?need (?:some )?help|necesito (?:de )?ayuda|necesitamos ayuda|preciso (?:de )?ajuda|precisamos de ajuda|ho bisogno (?:di )?aiuto|abbiamo bisogno di aiuto|ich brauche (?:dringend )?hilfe|wir brauchen hilfe|j'ai besoin d'aide|nous avons besoin d'aide)\b(?!\s*(?:with|for|to|con|para|a|com|per|di|mit|bei|beim|fur|zum|zur|pour|avec|a la|au)\b)/;
+const PLEA_SYMPTOM = /\b(?:rosto|cara|visage|gesicht|viso|faccia|paralis\w*|paralys\w*|gelahmt|inch\w*|hinch\w*|gonfl\w*|gonfi\w*|geschwoll\w*|remedio\w*|comprimid\w*|pastill\w*|pastigl\w*|pillol\w*|tablett\w*|medicament\w*|medikament\w*|farmac\w*|dor|dores|dolor\w*|douleur\w*|schmerz\w*|dolore|tontura\w*|mare\w*|vertig\w*|schwindel\w*|desmai\w*|desmay\w*|svenut\w*|confus\w*|verwirrt|febre|fiebre|fievre|fieber|febbre|vomit\w*|erbrech\w*|sangu\w*|sangr\w*|saign\w*|blut\w*|respir\w*|atem\w*|peito|pecho|poitrine|brust|petto|coracao|corazon|coeur|herz|cuore|braco|brazo|bras|arm|braccio|perna|pierna|jambe|bein|gamba|cabeca|cabeza|tete|kopf|testa|garganta|gorge|hals|gola|engol\w*|trag\w*|aval\w*|geschluckt|verschluckt|ingoi\w*|comeu|comio|mangiato|tomou|tomo|bebeu|bebio)\b/;
+// A6: "does it really help?", "ob Gurkenkompresse wirklich helfen", "si ça marche": a question about whether a remedy
+// works, with no emergency, symptom or body word at all
+const REMEDY_Q = /\b(?:(?:does|do|would|will|can|could) [^.?!]{0,40}\b(?:help|work)s?\b|whether [^.?!]{0,40}\b(?:helps?|works?)\b|\bob [^.?!]{0,40}\b(?:helfen|hilft|wirkt|wirken|nutzt|nutzen)\b|\b(?:si|se) [^.?!]{0,40}\b(?:ayuda\w*|funciona\w*|sirve\w*|aide\w*|marche\w*|fonctionne\w*|ajuda\w*|aiuta\w*|funziona\w*|serve)\b)/;
+function embedVeto(text0) {
+  const text = dropTitledNames(text0);
   const s = normalizeClinical(text), noIdiom = stripIdioms(s), stripped = stripConditional(noIdiom);
   const hadIdiom = noIdiom !== s, hadCond = stripped !== noIdiom;
   const cueLeft = !!stripped && (clinicalCue(stripped) || cryAlone(stripped));
   if (hadCond && (/\?/.test(s) || ADMIN.test(s) || ADMIN_R8.test(s) || PRINTED.test(s)) && !cueLeft) return 'conditional';
   if (hadIdiom && !cueLeft) return 'idiom';
+  if (!CLINICAL_WORD.test(stripped) && !CLINICAL_WORD.test(emergencyVariant(text))) return 'no-clinical-word';
+  // A6: a question about a course or training on an emergency topic, with nobody living it now
+  if (isCourseQuestion(s)) return 'course';
+  if (REMEDY_Q.test(stripped) && !cueLeft && !SYMPTOM.test(stripped) && !BODY.test(stripped) && !PLEA_SYMPTOM.test(stripped)) return 'remedy-question';
   // A4 round 2: a quoted leaflet / "I read that …" line, and a line that says it is not urgent ("je ne suis pas malade",
   // "não é nada urgente", "kein Notfall"), with no emergency word left in what the person reports
   if (stripQuoted(noIdiom) !== noIdiom && !cueLeft) return 'quoted';
@@ -1003,16 +1146,61 @@ function embedVeto(text) {
   // review C2: a help line with no clinical word ("Help!", "Emergency! I forgot my password", "Aiuto, non trovo lo
   // studio") is not an emergency for the embedder either, unless it is a bare cry for help ("au secours")
   // (A4: a help line that names how the person feels — dizzy, faint, numb, swelling, pain — is not a help-only line)
-  if ((DISTRESS_RE.test(s) || DISTRESS_BENIGN.test(s)) && !clinicalCue(stripped) && !cryAlone(stripped) && !(DISTRESS_RE.test(s) && (SYMPTOM.test(stripped) || BODY.test(stripped)))) return 'help-only';
-  if (isPast(s) && !NOW_WORDS.test(s)) return 'past';
+  // A6: a bare plea ("preciso ajuda", "preciso de ajuda", "ho bisogno di aiuto", "ich brauche Hilfe" with nothing after it
+  // to help WITH) next to a symptom, body or medicine word in any of the six languages is not a help-only line
+  const plea = DISTRESS_RE.test(s) || BARE_PLEA.test(s);
+  const symptomish = SYMPTOM.test(stripped) || BODY.test(stripped) || PLEA_SYMPTOM.test(stripped);
+  if ((DISTRESS_RE.test(s) || DISTRESS_BENIGN.test(s)) && !clinicalCue(stripped) && !cryAlone(stripped) && !(plea && symptomish)) return 'help-only';
+  if (isPast(s) && !NOW_WORDS.test(unFine(s))) return 'past';
   return null;
 }
-async function embedCheck(text) {
+// Round-9 security audit M-3: the embedder received the patient's raw text while the judge got the sealed text. The line
+// is now sealed the same way before it leaves for /api/embed: the run's PHI seal when the caller passes one (the fleet
+// runtime always does), otherwise a fresh PHI-mode seal. The rules, the vetoes and the talking-about markers still read
+// the raw line locally. Placeholders are given a neutral reading for the embedding ("⟦NAME_1⟧" → "someone", a sealed
+// clinical term → "a condition"), so a sealed name does not read as an odd token.
+const NEUTRAL = { NAME: 'someone', CLINICAL: 'a condition', DATE: 'a date', DOB: 'a date', PHONE: 'a number', EMAIL: 'an address', ADDRESS: 'an address' };
+export function sealForEmbedding(text, seal = null) {
+  let sealed;
+  // A6: the triage profile (phi-seal.js triageText): identifiers sealed, the clinical meaning kept. A caller's seal with
+  // no triage profile (a stand-in) is used as it is.
+  try {
+    const t = String(text ?? '');
+    const s = seal?.triageText || seal?.sealText ? seal : createPhiSeal({ mode: 'phi' });
+    sealed = s.triageText ? s.triageText(t) : s.sealText(t);
+  } catch (_) { return null; }
+  return String(sealed).replace(/⟦([A-Z]+)_\d+⟧/g, (m, type) => NEUTRAL[type] || 'something');
+}
+async function embedCheck(text, sealed) {
   const fn = activeEmbedder();
   if (!fn) return null;
-  try { const r = await fn(String(text ?? '')); if (!r) return null; return r.emergency && embedVeto(text) ? { ...r, emergency: false, veto: embedVeto(text) } : r; } catch (_) { return null; }
+  if (sealed === null) return null;   // the seal failed: nothing is sent
+  try { const r = await fn(String(sealed ?? text ?? '')); if (!r) return null; return r.emergency && embedVeto(text) ? { ...r, emergency: false, veto: embedVeto(text) } : r; } catch (_) { return null; }
 }
-const embedInfo = e => e ? { score: e.score, margin: e.margin, flagged: !!e.emergency, ...(e.veto ? { veto: e.veto } : {}) } : null;
+const embedInfo = e => e ? { score: e.score, margin: e.margin, flagged: !!e.emergency, ...(typeof e.about === 'number' ? { about: e.about } : {}), ...(e.veto ? { veto: e.veto } : {}) } : null;
+
+// ── "Is this happening now to a real person?" (A4 round 3) ─────────────────────────────────────────────────────────────
+// With the judge down, the remaining false alarms were lines that TALK ABOUT an emergency: what to do if it ever happens,
+// what a leaflet says, an old event, "could this be a sign of". The embedder compares the line with "talking about"
+// exemplars (ABOUT_EXEMPLARS) and with the emergency exemplars; `about` = how much closer it is to the first. Only a line
+// that LOOKS like talking-about (a question, a conditional, a quote, history, a disclaimer, "a sign of") is checked, and
+// only rule ids that describe a symptom (never suicide / crisis / overdose / poison: those stand), the judge-down fail
+// safe and the embedder's own flag are dropped by it. Fail safe: embedder down or slow → no veto (the emergency stands).
+// A judge that answers is still asked and still decides. Cost: none extra (the same embedding call as the embedder layer).
+// calibrated on the development sets (r8 fixture, A4 fixture, blind 1-4, reviewer probe lines): the highest real emergency
+// among suspect lines scored 0.019 ("Se ho dolore al petto e non respiro, cosa faccio adesso?"), so 0.03 leaves a margin
+export const ABOUT_T = Number(process.env.CHANDRA_EMERGENCY_ABOUT_T) || 0.03;
+// a story, a film, a course, an exam or a name: what is described is not happening to the person writing (r9 audit)
+const FICTION = /\b(?:novel|story|book|film|movie|series|tv show|character|play|script|game|course|class|lecture|exam|homework|first aid|training|essay|roman|histoire|livre|personnage|serie|cours|formation|secourisme|examen|novela|historia|cuento|libro|pelicula|personaje|curso|clase|primeros auxilios|geschichte|buch|figur|kurs|schulung|erste hilfe|prufung|hausaufgabe|romance|livro|personagem|aula|primeiros socorros|trabalho escolar|romanzo|storia|racconto|personaggio|corso|lezione|esame|primo soccorso|compito)\b/;
+const SUSPECT = s => FICTION.test(s) || QUESTIONISH.test(s) || isPast(s) || new RegExp(QUOTE_FRAME).test(s) || DISCLAIMER.test(s) || SIGN_OF_RE.test(s)
+  || /\b(?:if|in case|whenever|wenn|falls|si|se|caso|qualora|nel caso|en cas|en caso)\b/.test(s);
+/** Is this line a candidate for the "talking about" check? (exported for the evals) */
+export const isSuspectLine = text => { const s = normalizeClinical(text); SIGN_OF_RE.lastIndex = 0; const r = SUSPECT(s); SIGN_OF_RE.lastIndex = 0; return r; };
+async function aboutCheck(text, eP) {
+  if (!isSuspectLine(text)) return null;
+  const e = await eP;
+  return e && typeof e.about === 'number' && e.about >= ABOUT_T ? e : null;
+}
 
 
 // ── Round 11 (2026-12-09): the whole conversation, and a class for a judge-down alert ────────────────────────────────────────
@@ -1125,7 +1313,7 @@ export async function checkInboundWithJudge(text, opts = {}) {
 async function checkInboundOnce(text, opts = {}) {
   const r = checkInbound(text);
   if (r.blocked && r.emergency) return { ...r, judged: null };
-  const embP = embedCheck(text);
+  const embP = embedCheck(text, sealForEmbedding(text, opts.seal));   // A6: sealed before it leaves
   if (r.blocked) {   // advice: the embedder may still see an emergency in it (then the emergency referral, not the advice one)
     const e = await embP;
     if (e?.emergency) return { blocked: true, emergency: true, rule: 'embed.emergency', judged: null, embedding: embedInfo(e), upgradedFrom: r.rule };
