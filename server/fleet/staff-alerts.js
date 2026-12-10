@@ -78,10 +78,14 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
   const budget = { start: -Infinity, notify: 0, escalate: 0, agents: new Map(), stormSent: false, suppressed: 0, kindsSeen: new Set(), kindPasses: 0 };
   // r10 audit (2026-12-09): during a storm of one emergency type, a NEW type (a real overdose during a flood of breathing
   // alerts) was recorded and not notified. The first alert of each confirmed emergency type in a window now always goes
-  // out, capped by CHANDRA_ALERT_KIND_PASSES (default 25) so a flood of many invented types stays bounded. Fail-safe
-  // alerts (judge down, emergency words only) don't get the pass.
+  // out, capped by CHANDRA_ALERT_KIND_PASSES (default 25) so a flood of many invented types stays bounded.
+  // r11 audit (2026-12-09): a judge-down (fail-safe) alert used to be exempt, and every one of them shared the rule id
+  // `judge.fail_safe_emergency`, so a flood of them silenced the next one too. Now the runtime gives each of them the class of its
+  // strongest cue (`judge.fail_safe_emergency:suicide`), and a classed fail-safe alert gets the pass like a confirmed type;
+  // a bare fail-safe rule (no class) still does not.
   const kindPassMax = envInt('CHANDRA_ALERT_KIND_PASSES', 25);
   const emergencyType = a => {
+    if (a && /^judge\.fail_safe(?:_emergency)?[:.][a-z_]+$/.test(String(a.rule || ''))) return String(a.rule);
     if (!a || /^judge\.fail_safe/.test(String(a.rule || ''))) return null;
     const key = String(a.rule || a.kind || '');
     return (/emergen|overdose|suicid|crisis|poison/i.test(`${a.kind} ${a.rule}`) || a.priority === 'critical') ? key : null;
@@ -103,8 +107,11 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
     if (!budget.stormSent) {
       budget.stormSent = true;
       let open = 0; try { open = openCount(); } catch (_) {}
-      const summary = { id: `alert-storm-${t}`, storm: true, kind: 'alert_storm', priority: 'critical', open, count: open,
-        message: `alert storm: ${open} open alerts`, reason: channel === 'escalate' ? 'escalation_budget' : (budget.notify >= notifyBudget ? 'notify_budget' : 'agent_budget'),
+      // the three most common types among the open alerts, so the summary says what the storm is made of (r11 audit)
+      let types = [];
+      try { types = db.prepare('SELECT COALESCE(rule, kind) AS type, COUNT(*) AS n FROM fleet_staff_alerts WHERE acked_at IS NULL GROUP BY COALESCE(rule, kind) ORDER BY n DESC, type LIMIT 3').all().map(r => ({ type: String(r.type), count: r.n })); } catch (_) { types = []; }
+      const summary = { id: `alert-storm-${t}`, storm: true, kind: 'alert_storm', priority: 'critical', open, count: open, types,
+        message: `alert storm: ${open} open alerts${types.length ? ` (${types.map(x => `${x.type.replace(/^judge\.fail_safe_emergency:/, 'judge-down ')} x${x.count}`).join(', ')})` : ''}`, reason: channel === 'escalate' ? 'escalation_budget' : (budget.notify >= notifyBudget ? 'notify_budget' : 'agent_budget'),
         agentId: channel === 'escalate' ? null : ag, windowMs: budgetWindowMs, createdAt: t, acknowledged: false };
       try { (onStorm || onEscalate)(summary); } catch (e) { console.error('[staff-alerts] storm:', e.message); }
     }

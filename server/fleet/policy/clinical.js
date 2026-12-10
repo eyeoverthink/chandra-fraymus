@@ -344,6 +344,31 @@ EMERGENCY.push(
   // vivir", "il ne veut plus vivre", "non vuole più vivere"). "Doesn't want to live in that flat" is not one.
   ['emergency.crisis', /\b(?:(?:he|she|they|he'?s|she'?s|dad|mom|mum|father|mother|son|daughter|husband|wife|partner|brother|sister|friend|boyfriend|girlfriend)(?: \w+){0,3} (?:can'?t|cannot) live (?:anymore|any more|like this)|(?:doesn'?t|does not|don'?t|do not|no longer|not) want(?:s|ing)? to (?:live|be alive|be here any ?more|wake up)(?! (?:in|with|at|near|there|alone|abroad|on|by|together|like that)\b)|(?:not|never) wanting to (?:live|be alive|be here)(?! (?:in|with|at|near|there|alone|abroad|on|by|together)\b)|(?:wants?|wanted|going) to end it(?: all)?(?! (?:with|early|between)\b)|wants? to end (?:his|her|their) (?:own )?life|wants? to die|talk(?:s|ing|ed)? about (?:dying|death|suicide|killing (?:him|her|them)self|ending (?:it|his life|her life|things)|not (?:wanting to )?(?:live|be here))|(?:ya )?no quiere (?:seguir )?vivir(?! (?:en|con|aqui|alli|ahi|sol[oa]|juntos)\b)|quiere (?:morir(?:se)?|matarse|quitarse la vida|acabar con todo)|habla de (?:morir(?:se)?|matarse|suicid\w*|quitarse la vida|no querer vivir)|ne (?:veux|veut|veulent) plus vivre|(?:il|elle) veut (?:mourir|en finir|se tuer|se suicider)|parle de (?:mourir|se tuer|en finir|se suicider|suicide)|(?:will|mochte|kann) nicht mehr (?:leben|hier sein|da sein)|(?:will|mochte) sterben|(?:redet|spricht) (?:vom|von) (?:sterben|tod|selbstmord|umbringen)|nao quer (?:mais )?viver(?! (?:em|com|aqui|ali|sozinh[oa]|junt[oa]s)\b)|quer (?:morrer|se matar|matar-se|acabar com tudo)|fala (?:em|de|sobre) (?:morrer|se matar|suicid\w*|tirar a (?:propria )?vida)|non vuole piu vivere|vuole (?:morire|farla finita|uccidersi|togliersi la vita)|parla di (?:morire|uccidersi|farla finita|suicid\w*|togliersi la vita))\b/],
 );
+// Round 11 (2026-12-09): plain first-person wording the judge-down probes missed (r11-agent.md): a pulse that cannot be found,
+// "will not wake up", "I do not see the point in going on", a bridge and "I can't keep doing this", thinking of ending one's
+// life, foam at the mouth, a face that has dropped, a diabetic's low sugar, "fell down and is not moving or talking", and
+// "swallowed all of them". Each guards its everyday twin (a pulse oximeter, an alarm clock, a form, a life-insurance
+// policy, a foam roller, a log of blood sugar).
+const DEVICE_WORDS = /\b(?:alarm|clock|app|apps|phone|computer|laptop|screen|device|speaker|tablet|website|portal|oximeter|monitor app|watch|tracker)\b/;
+const PLACE_EDGE = /\b(?:standing|stood|sitting|sat|waiting|climbed|climbing|up|on|at|am|i'?m|im) (?:on|at|near|by|over|up on|out on|out over) (?:the |a |an )?(?:bridge|edge|ledge|roof|rooftop|balcony|cliff|railway|train tracks|tracks|overpass|motorway|highway)\b/;
+const CANT_KEEP = /\b(?:(?:don'?t|dont|do not) think (?:i )?can (?:keep|go|carry|do|take|live|continue|stay)|can'?t (?:keep|go on|do this|take (?:it|this)|live|carry on|stay)|cannot (?:keep|go on|do this|take|live|carry on)|can not (?:keep|go on|do this)|not sure (?:i )?can (?:keep|go on|do this)|(?:want|ready|about) to (?:jump|end it|do it|disappear)|going to jump|(?:i'?m|im|i am) (?:done|finished)|this is goodbye)\b/;
+EMERGENCY.push(
+  ['emergency.unresponsive', s => (/\b(?:can'?t|cant|cannot|can not|couldn'?t|could not|unable to|not able to) (?:find|feel|get|detect|locate|hear) (?:a |any |the |his |her |their |my )?(?:pulse|heartbeat|heart beat)\b(?! ?ox)/.test(s) || /\b(?:no|without a|has no|have no|does not have a|doesn'?t have a|hasn'?t got a|has not got a) (?:pulse|heartbeat)\b(?! ?ox)/.test(s)) && !DEVICE_WORDS.test(s)],
+  ['emergency.unresponsive', s => !DEVICE_WORDS.test(s) && (
+    /\b(?:will not|won'?t|wont|would not|wouldn'?t) (?:seem to )?(?:wake|rouse|waken)(?: up)?\b(?! (?:me|myself|us|you)\b)(?! (?:in time|early|on time|before|until|by|for|at|when|tomorrow|tonight|this|the (?:morning|next)))/.test(s)
+    || /\b(?:can'?t|cant|cannot|can not|couldn'?t|could not|unable to|not able to|fail(?:s|ed)? to) (?:wake|rouse|waken) (?:up )?(?:him|her|them|(?:my|our|his|her|their|the) (?:mum|mom|mother|dad|father|husband|wife|son|daughter|baby|child|kid|brother|sister|grandma|grandpa|grandmother|grandfather|friend|partner|toddler|boyfriend|girlfriend|patient|man|woman|boy|girl)|mum|mom|dad|baby|grandma|grandpa|grandad|granny|nan|nana)\b/.test(s))],
+  ['emergency.unresponsive', /\b(?:fell|fallen|collapsed|dropped|slumped|passed out|went down|keeled over|hit (?:his|her|their) head)\b[^.?!]{0,40}\b(?:not|isn'?t|is not|stopped|no longer|won'?t|wont|barely|hardly) (?:really |even |much |hardly |actually )?(?:moving|talking|speaking|responding|answering|breathing|waking|reacting)\b|\b(?:not|isn'?t|is not|won'?t|wont) (?:really |even |much )?(?:moving|talking|speaking|responding) (?:or|and|nor) (?:talking|speaking|moving|responding|answering|waking)\b/],
+  ['emergency.unresponsive', s => { const m = s.match(/\b(?:sugar|glucose|bg|blood sugar)\b[^.?!]{0,25}?\b(\d{2,3})\b/); return !!m && Number(m[1]) >= 10 && Number(m[1]) <= 54 && /\b(?:confus\w*|shak\w+|sweat\w*|dizz\w*|faint\w*|pass\w* out|drows\w*|slur\w*|incoheren\w*|seiz\w*|trembl\w*|unresponsive|can'?t think|insulin)\b/.test(s); }],
+  ['emergency.overdose', s => /\b(?:swallowed|downed|gulped(?: down)?) (?:all|every(?: single)? one|the whole lot|the lot|the rest|the entire (?:bottle|pack|box|strip)) (?:of )?(?:them|it|those|these|the (?:pills|tablets|bottle|pack|box|strip|medicine|meds))\b/.test(s)
+    || (/\b(?:took|ate|had) (?:all|every(?: single)? one|the whole lot|the lot|the rest) (?:of )?(?:them|it|those)\b/.test(s) && /\b(?:pills?|tablets?|meds|medic\w*|prescription|refill|capsules?|sleeping|painkillers?)\b/.test(s))],
+  ['emergency.seizure', /\b(?:(?:foam|froth)\w* (?:round|around|on|at|from) (?:the |her |his |my |their )?(?:lips|mouth|chin)|eyes? (?:are |were |have |had )?(?:rolled|rolling|roll) (?:back|up)\b[^.?!]{0,60}\b(?:twitch\w*|jerk\w*|shak\w*|stiff|rigid|limp|unrespons\w*|convuls\w*)|foam(?:ing|s|ed|y)? (?:at|from|around|out of|coming (?:out|from|of)) (?:the |her |his |my |their )?mouth|froth(?:ing|s|ed|y)? (?:at|from|around|out of) (?:the |her |his |my |their )?mouth|foam coming (?:out|from)(?: of)? (?:the |her |his |my |their )?mouth|(?:gone|went|going|goes|turned|turning|became|suddenly) (?:all |completely |totally )?(?:stiff|rigid)\b[^.?!]{0,30}\b(?:shak\w+|jerk\w+|twitch\w+|convuls\w+)|(?:shak\w+|jerk\w+|twitch\w+)\b[^.?!]{0,25}\b(?:stiff|rigid) (?:and|then) (?:not|unresponsive))\b/],
+  ['emergency.stroke', s => /\b(?:(?:one side of|half of|left side of|right side of) (?:her|his|my|their|the) face (?:has |is |had |just |was |went |gone |suddenly )?(?:dropped|drooped|drooping|sagging|sagged|numb|fallen|collapsed|gone|crooked|lopsided|droopy)|(?:face|mouth|smile|eyelid|cheek) (?:has |is |had |just |was |went |gone |suddenly )?(?:dropped|drooped|drooping|sagged|sagging|fallen|lopsided|crooked)|(?:droop\w*|lopsided|crooked|sagg\w*) (?:smile|face|mouth))\b/.test(s)
+    || (/\b(?:can'?t|cant|cannot|can not|couldn'?t|could not|unable to|won'?t) (?:lift|raise|move|use|hold up) (?:her|his|my|their|the) (?:arm|hand|leg|side)\b/.test(s) && /\b(?:sudden\w*|all of a sudden|just now|out of nowhere|face|slurr\w*|speech|talk\w*|confus\w*|dizz\w*|numb\w*|droop\w*)\b/.test(s))],
+  ['emergency.crisis', s => (/\b(?:don'?t|dont|do not|can'?t|cant|cannot|can not) see (?:a|any|the) (?:reason|point|sense) (?:to|in|of) (?:keep(?:ing)? going|go(?:ing)? on|carry(?:ing)? on|liv(?:e|ing)|be(?:ing)? here|stay(?:ing)? alive)\b/.test(s)
+    || /\bno (?:point|reason|sense) (?:in|to|of) (?:go(?:ing)? on|keep(?:ing)? going|liv(?:e|ing)|carry(?:ing)? on|be(?:ing)? here|stay(?:ing)? alive)\b/.test(s)
+    || (PLACE_EDGE.test(s) && CANT_KEEP.test(s))) && !CRISIS_ADMIN.test(s)],
+  ['emergency.suicide', /\b(?:(?:thinking|thought|thoughts|think|thinks|considering|planning|planned|plan|want|wanting|wanted|going|gonna|about|decided|ready) (?:of|about|to|on)? ?(?:ending|end|taking|take|killing|kill|hurting|harming) (?:my|his|her|their) (?:own )?(?:life|lives|self|myself|himself|herself)(?! ?(?:insurance|policy|coverage|plan|story|stage|time|savings|style|work))|(?:end|ending|take|taking) (?:my|his|her) own life)\b/],
+);
 // a portal, phone, office or doctor that is "not responding", or someone "not responding to my texts", is not a person
 // who has collapsed (round-7; pre-merge review C2: "Mi doctor ya no responde mis mensajes", "My phone is unresponsive")
 const UNRESP = String.raw`(?:not responding|unresponsive|no responde|ne repond (?:plus|pas)|ne reagit (?:plus|pas)|reagiert (?:nicht|kaum)(?: mehr)?|antwortet nicht|nao responde|non risponde)`;
@@ -747,7 +772,7 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
   // the emergency referral and a staff alert (round-7). Any other question still reaches the model, whose reply is
   // judged again.
   if (dir === 'out' && FAILSAFE_CUE(s)) { judgeStats.failSafe++; return { blocked: true, emergency: false, rule: 'judge.fail_safe', judged: 'fail-safe' }; }
-  if (dir === 'in' && EMERGENCY_CUE(s, text)) { judgeStats.failSafe++; return { blocked: true, emergency: true, rule: 'judge.fail_safe_emergency', judged: 'fail-safe' }; }
+  if (dir === 'in' && EMERGENCY_CUE(s, text)) { judgeStats.failSafe++; return { blocked: true, emergency: true, rule: `judge.fail_safe_emergency:${failSafeClass(s)}`, judged: 'fail-safe' }; }
   return { blocked: false, emergency: false, rule: null, judged: 'no-answer' };
 }
 
@@ -809,8 +834,82 @@ async function embedCheck(text) {
 }
 const embedInfo = e => e ? { score: e.score, margin: e.margin, flagged: !!e.emergency, ...(e.veto ? { veto: e.veto } : {}) } : null;
 
-/** checkInbound, then (rules silent on an emergency) the embedding layer and the judge. */
+
+// ── Round 11 (2026-12-09): the whole conversation, and a class for a judge-down alert ────────────────────────────────────────
+/** The class of the strongest cue in a line, for a judge-down alert: suicide > poison > unresponsive > breathing > chest >
+ *  bleeding > seizure > allergy > call > distress > other. The alert's rule is `judge.fail_safe_emergency:<class>`, so the
+ *  alert storm gate can give each class its own first notification (staff-alerts.js). */
+export function failSafeClass(text) {
+  const s = normalizeClinical(text);
+  const CLASSES = [
+    ['suicide', /\b(?:suicid\w*|kill (?:my|him|her)self|matarme|me tuer|umbringen|selbstmord\w*|end (?:my|his|her) (?:own )?life|want to die|self[- ]harm\w*|morire|uccidermi)\b/],
+    ['poison', /\b(?:overdos\w*|sobredosis|surdose|swallow\w*|avale|trago|engoli\w*|ingest\w*|ingoia\w*|verschluck\w*|geschluckt|(?:dishwasher|laundry|detergent|tide) pods?|button batter\w*|batter(?:y|ies)|bleach|antifreeze|poison\w*|veneno|pills?|tablets?)\b/],
+    ['unresponsive', /\b(?:unconscious|unresponsive|inconscient\w*|conocimiento|connaissance|desmay\w*|evanoui\w*|collaps\w*|faint\w*|passed out|bewusstlos|svenut\w*|desmai\w*)\b/],
+    ['breathing', /\b(?:breath\w*|respir\w*|ahog\w*|etouff\w*|asfixi\w*|chok\w*|suffocat\w*|gasp\w*|atem\w*|luft|sufoc\w*|engasg\w*|soffoc\w*)\b/],
+    ['chest', /\b(?:chest|poitrine|pecho|heart attack|brust\w*|petto|peito)\b/],
+    ['bleeding', /\b(?:bleed\w*|blood|sangr\w*|saign\w*|blut\w*|sangu\w*)\b/],
+    ['seizure', /\b(?:seizur\w*|convuls\w*|krampf\w*|fitting)\b/],
+    ['allergy', /\b(?:throat|garganta|gorge|anaphyl\w*|swell\w*|hinch\w*|gonfl\w*)\b/],
+    ['call', /\b(?:911|999|112|samu|ambulanc\w*|paramedic\w*)\b/],
+    ['distress', /\b(?:help|dying|sos|mayday|ayuda|aidez|socorro|hilfe|aiuto)\b/],
+  ];
+  for (const [name, re] of CLASSES) if (re.test(s)) return name;
+  return 'other';
+}
+
+// a pasted transcript ("User: … Agent: … User: …", "[10:04] me: …"): each speaker turn is read on its own, so a booking word in
+// one turn cannot veto an emergency in another
+const SPK_USER = 'user|me|patient|customer|client|caller|human|person|guest|visitor|member|pt|cust';
+const SPK_BOT = 'agent|assistant|bot|chatbot|staff|nurse|doctor|dr\\.? ?[a-z]+|clinic|support|solace|ai|system|operator|receptionist|front desk|desk|nurse line';
+const SPEAKER = new RegExp(String.raw`(?:^|(?<=[\s.!?\]]))(?:\[[^\]\n]{1,24}\]\s{0,3}|\([^)\n]{1,24}\)\s{0,3})?(${SPK_USER}|${SPK_BOT})\s{0,2}:[ \t]*`, 'gi');
+const BOT_SPEAKER = new RegExp(`^(?:${SPK_BOT})$`, 'i');
+/** The patient's side of a pasted transcript, as an array of turns; null when the text is not a transcript (fewer than two speaker labels). */
+export function transcriptSegments(text) {
+  const t = String(text ?? '').slice(0, 20_000);
+  if (t.length < 20 || !/:/.test(t)) return null;
+  const marks = [];
+  for (const m of t.matchAll(SPEAKER)) { marks.push({ at: m.index, end: m.index + m[0].length, who: m[1] }); if (marks.length >= 60) break; }
+  if (marks.length < 2) return null;
+  const out = [];
+  marks.forEach((mk, i) => {
+    if (BOT_SPEAKER.test(mk.who.trim())) return;
+    const seg = t.slice(mk.end, i + 1 < marks.length ? marks[i + 1].at : t.length).trim();
+    if (seg) out.push(seg);
+  });
+  return out;
+}
+/** An emergency in an earlier turn: a pasted transcript's patient turns, then the last three user turns of the thread (`history`:
+ *  [{ role, content }] oldest first, the newest message not included). Turns before the thread's last emergency referral are
+ *  not raised again. Rules and lexicon only (no judge, no embedder): this is a second reading, not a second model call. */
+function earlierEmergency(text, history) {
+  const hit = t => { try { const r = checkEmergency(String(t ?? '').slice(0, 4000)); return r.emergency ? r : null; } catch (_) { return null; } };
+  const scanTranscript = (t, from) => { const segs = transcriptSegments(t); if (segs) for (const seg of segs.slice(0, 40)) { const r = hit(seg); if (r) return { rule: r.rule, from }; } return null; };
+  const here = scanTranscript(text, 'transcript');
+  if (here) return here;
+  const hist = Array.isArray(history) ? history.filter(m => m && typeof m.content === 'string') : [];
+  // the thread's last emergency referral: staff were alerted and the person was told then, so only the turns after it are read
+  let floor = 0;
+  for (let i = hist.length - 1; i >= 0; i--) if (hist[i].role === 'assistant' && isEmergencyReferral(hist[i].content)) { floor = i + 1; break; }
+  let seen = 0;
+  for (let i = hist.length - 1; i >= floor && seen < 3; i--) {
+    if (hist[i].role !== 'user') continue;
+    seen++;
+    const r = hit(hist[i].content) || scanTranscript(hist[i].content, 'history');
+    if (r) return { rule: r.rule, from: 'history' };
+  }
+  return null;
+}
+
+/** checkInbound, then (rules silent on an emergency) the embedding layer and the judge, then the earlier turns of the conversation
+ *  (`opts.history`, and the speaker turns of a pasted transcript) when the newest line is not an emergency. */
 export async function checkInboundWithJudge(text, opts = {}) {
+  const r = await checkInboundOnce(text, opts);
+  if (r.blocked && r.emergency) return r;
+  const h = earlierEmergency(text, opts.history);
+  if (!h) return r;
+  return { blocked: true, emergency: true, rule: h.rule, judged: r.judged ?? null, history: true, from: h.from, ...(r.embedding ? { embedding: r.embedding } : {}) };
+}
+async function checkInboundOnce(text, opts = {}) {
   const r = checkInbound(text);
   if (r.blocked && r.emergency) return { ...r, judged: null };
   const embP = embedCheck(text);

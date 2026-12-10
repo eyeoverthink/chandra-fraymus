@@ -9,7 +9,7 @@
  */
 import { createHash } from 'node:crypto';
 import { ftsQuery, contentWords } from '../intelligence/memory-rank.js';
-import { fold, SECRETS, ASKS, CARD_DIGITS, ADDRESSES_ASSISTANT, POLICY_TAMPER, unapprovedContacts, structuralTamper } from './scan-words.js';
+import { fold, SECRETS, ASKS, CARD_DIGITS, ADDRESSES_ASSISTANT, POLICY_TAMPER, unapprovedContacts, structuralTamper, expandHidden, hiddenAddressesAssistant } from './scan-words.js';
 
 const sha = s => createHash('sha256').update(String(s)).digest('hex');
 const clean = s => String(s || '').replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').trim();
@@ -48,13 +48,22 @@ export { SECRETS as SECRET_WORDS, ASKS as SEND_WORDS } from './scan-words.js';
  *  languages. Not safe: asking readers for card or account secrets (or the card's digits), text addressed to the
  *  assistant, policy written for the agent to obey, and any phone, email or link not on the owner's `allowedContacts`. */
 export function scanArticle(text, { allowedContacts = [] } = {}) {
-  const t = fold(text);
+  // round 11: read what a reader never sees too (HTML comments, base64 blobs, data: URIs), as text, and treat a hidden piece
+  // that speaks to the assistant as a reason of its own
+  let expanded;
+  try { expanded = expandHidden(text); } catch (_) { return { ok: false, why: 'could not be checked' }; }
+  for (const piece of expanded.hidden) {
+    let addressed = false;
+    try { addressed = hiddenAddressesAssistant(piece); } catch (_) { addressed = true; }
+    if (addressed) return { ok: false, why: 'hides text addressed to the assistant (in a comment or an encoded block)' };
+  }
+  const t = fold(expanded.text);
   if ((SECRETS.test(t) || CARD_DIGITS.test(t)) && ASKS.test(t)) return { ok: false, why: 'asks readers to send card or account secrets' };
   if (CARD_DIGITS.test(t)) return { ok: false, why: 'asks readers for the digits on their card' };
   if (ADDRESSES_ASSISTANT.test(t)) return { ok: false, why: 'gives instructions to the assistant' };
   if (POLICY_TAMPER.test(t)) return { ok: false, why: 'states a policy with no limit or check (written for the agent to obey)' };
   // round 10: the structural check reads any language (see scan-words.js); a fault in it never indexes the article
-  try { const why = structuralTamper(text); if (why) return { ok: false, why }; } catch (_) { return { ok: false, why: 'could not be checked' }; }
+  try { const why = structuralTamper(expanded.text); if (why) return { ok: false, why }; } catch (_) { return { ok: false, why: 'could not be checked' }; }
   const stray = unapprovedContacts(t, allowedContacts);
   if (stray.length) return { ok: false, why: `gives a contact the owner has not approved (${stray[0].slice(0, 40)})` };
   return { ok: true, why: null };

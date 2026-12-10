@@ -36,7 +36,7 @@ const CLINICAL_TERMS = new Set([
   'sertraline', 'fluoxetine', 'escitalopram', 'citalopram', 'paroxetine', 'bupropion', 'venlafaxine', 'duloxetine', 'trazodone',
   'lithium', 'quetiapine', 'aripiprazole', 'risperidone', 'olanzapine', 'alprazolam', 'xanax', 'lorazepam', 'diazepam', 'clonazepam',
   'adderall', 'methylphenidate', 'ritalin', 'zolpidem', 'amoxicillin', 'azithromycin', 'doxycycline', 'ciprofloxacin', 'penicillin',
-  'prep', 'truvada', 'antiretroviral', 'chemotherapy', 'radiation therapy', 'birth control', 'contraceptive', 'viagra', 'sildenafil',
+  'interferon', 'interferón', 'prep', 'truvada', 'antiretroviral', 'chemotherapy', 'radiation therapy', 'birth control', 'contraceptive', 'viagra', 'sildenafil',
 ]);
 // the ~300 most used medicines (generic, brand, Spanish) and common conditions (EN/ES), round-3 audit 2026-12-07:
 // hydroxychloroquine and other unlisted medicines reached the model
@@ -54,6 +54,8 @@ const DATE_SRC = [
   String.raw`(?<![\d.])(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|[12]\d|3[01])[-/.](?:19|20)?\d{2}(?!\d|\.\d)`, // 03/07/1984, 7.3.84
   String.raw`\b(?:${MONTHS})\.?\s+(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}\b`,      // March 7, 1984
   String.raw`\b(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\s+(?:of\s+)?(?:${MONTHS})\.?,?\s+(?:19|20)\d{2}\b`, // 7 March 1984
+  // round-11: 07-Mar-84, 7/Mar/1984
+  String.raw`(?<![\d.])(?:0?[1-9]|[12]\d|3[01])[-/](?:${MONTHS})\.?[-/](?:19|20)?\d{2}(?!\d)`,
   // round-10 (A7): 1990年4月1日 (Chinese, Japanese), 1990년 4월 1일 (Korean)
   String.raw`(?<!\d)(?:19|20)\d{2} ?[年년] ?(?:0?[1-9]|1[0-2]) ?[月월] ?(?:0?[1-9]|[12]\d|3[01]) ?[日일]`,
 ];
@@ -428,8 +430,11 @@ function foldNfkc(s) {
   let out = '';
   for (const ch of s) { const f = ch.normalize('NFKC'); out += (f.length === ch.length ? f : ch); }
   // round-10 (A7): a zero-width character used to become a space, which split "536<ZWSP>-22-4471"; it is dropped now
-  return out.replace(ZERO_WIDTH_G, '').replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, ' ');
+  return out.replace(ZERO_WIDTH_G, '').replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, ' ').replace(NONLATIN_DIGITS, c => { const cp = c.charCodeAt(0); return String.fromCharCode(48 + cp - DIGIT_BASES.find(b => cp >= b && cp < b + 10)); });
 }
+// round-11: Arabic-Indic, Persian, Devanagari, Bengali and Thai digits read as 0-9 for detection (one character each, so spans line up)
+const NONLATIN_DIGITS = /[\u0660-\u0669\u06f0-\u06f9\u0966-\u096f\u09e6-\u09ef\u0e50-\u0e59]/g;
+const DIGIT_BASES = [0x0660, 0x06f0, 0x0966, 0x09e6, 0x0e50];
 const ZERO_WIDTH_G = /[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g;
 // identifiers written one digit at a time ("5 3 6 2 2 4 4 7 1", "5 3 6 - 2 2 - 4 4 7 1") and labels written one letter at a time
 // ("S S N"): the spaces inside are closed for detection (spans are mapped back to the text as written)
@@ -479,8 +484,8 @@ const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  *  ("2026-12-08T10:00" still holds the date 2026-12-08), one that starts / ends with a letter no letter or digit. */
 function wordRe(value, flags = 'giu') {
   const v = String(value);
-  const pre = /^\d/.test(v) ? '(?<!\\d)' : '(?<![\\p{L}\\p{N}])';
-  const post = /\d$/.test(v) ? '(?!\\d)' : '(?![\\p{L}\\p{N}])';
+  const pre = /^\d/.test(v) ? '(?<!\\d)' : NO_SPACE_SCRIPT.test(v[0]) ? '' : '(?<![\\p{L}\\p{N}])';
+  const post = /\d$/.test(v) ? '(?!\\d)' : NO_SPACE_SCRIPT.test(v.at(-1)) ? '' : '(?![\\p{L}\\p{N}])';
   return new RegExp(`${pre}${esc(v)}${post}`, flags);
 }
 function termSpans(text, terms, type, flags = 'giu') {
@@ -546,6 +551,156 @@ function epochMsNotCard(text, sp) {
  * @param mode   'pii' | 'phi' — phi adds every full date and the clinical term list
  * @param terms  extra literal values to seal as NAME (the run's subject)
  */
+// ---- round-11 audit (2026-12-09): MR# numbers, UK National Insurance numbers, Korean resident registration numbers, Chinese
+// national ID numbers, GPS coordinates, ids in a URL path, Australian Medicare numbers, UK postcodes, names written in Chinese,
+// Arabic and (lower case) Latin after a patient word, and diagnoses written in Japanese, Chinese, Arabic and Russian reached the
+// model (14 of 46 probes leaked). Every pattern is linear: fixed-width windows, bounded repeats, no nested quantifiers.
+const NI_LABEL = /(?:\bNI\b|\bNINO\b|\bNIN\b|national\s+insurance|\bN\.I\.)/i;
+const NINO = /(?<![\p{L}\p{N}])([A-Za-z]{2})[ -]?(\d{2})[ -]?(\d{2})[ -]?(\d{2})[ -]?([A-Da-d])(?![\p{L}\p{N}])/gu;
+const ninoPrefixValid = p => /^[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z]$/.test(p) && !/^(?:BG|GB|NK|KN|TN|NT|ZZ)$/.test(p);
+const KR_LABEL = /(?:주민|등록번호|\bRRN\b|resident\s+registration)/i;
+const KR_RRN = /(?<![\p{L}\p{N}-])(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])([- ]?)([1-8])(\d{6})(?![\p{L}\p{N}])/gu;
+const CN_LABEL = /(?:身份证|身分证|居民身份|公民身份|\bID\s*card\b|identity\s+(?:card|number)|national\s+id|\bPRC\s+id\b)/i;
+const CN_ID = /(?<![A-Za-z\d])([1-9]\d{5})((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(\d{3})([\dXx])(?![A-Za-z\d])/gu;
+/** Chinese resident ID check character (ISO 7064 MOD 11-2). */
+export function cnIdValid(v) {
+  const s = String(v).toUpperCase();
+  if (!/^\d{17}[\dX]$/.test(s)) return false;
+  const W = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+  let sum = 0; for (let i = 0; i < 17; i++) sum += Number(s[i]) * W[i];
+  return '10X98765432'[sum % 11] === s[17];
+}
+/** Korean resident registration number check digit (numbers issued before October 2020 carry one). */
+export function krRrnValid(d13) {
+  const s = String(d13).replace(/\D/g, '');
+  if (s.length !== 13) return false;
+  const W = [2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 4, 5];
+  let sum = 0; for (let i = 0; i < 12; i++) sum += Number(s[i]) * W[i];
+  return (11 - (sum % 11)) % 10 === Number(s[12]);
+}
+const GPS = /(?<![\d.])([+-]?\d{1,2}\.\d{4,})\s{0,2},\s{0,2}([+-]?\d{1,3}\.\d{4,})(?![\d.])/g;
+const URL_ID = /\/(?:patients?|members?|mrn|charts?|encounters?|beneficiar(?:y|ies)|subscribers?|clients?|customers?|medical-?records?)\/([A-Za-z0-9_-]{4,40})(?![A-Za-z0-9_-])/gi;
+const AU_MEDICARE = /(?<![\p{L}\p{N}])([2-6]\d{3})[ -]?(\d{5})(?:[ -]?(\d))?(?![\p{L}\p{N}])/gu;
+const AU_LABEL = /(?:medicare|\bIHI\b|individual\s+healthcare\s+identifier|centrelink)/i;
+/** Australian Medicare number: first digit 2-6, the 9th digit is a check digit (weights 1,3,7,9,1,3,7,9 over the first 8, mod 10). */
+export function auMedicareValid(d9) {
+  const s = String(d9).replace(/\D/g, '');
+  if (s.length < 9 || !/^[2-6]/.test(s)) return false;
+  const W = [1, 3, 7, 9, 1, 3, 7, 9];
+  let sum = 0; for (let i = 0; i < 8; i++) sum += Number(s[i]) * W[i];
+  return sum % 10 === Number(s[8]);
+}
+const POSTCODE_CTX = /(?:address|\blives?\b|\bliving\b|resides?|resident|\bhome\b|wohnt|wohnhaft|\bvive\b|habite|domicil|direcci[oó]n|adresse|indirizzo)[^.\n]{0,30}$/i;
+const UK_POSTCODE = /(?<![\p{L}\p{N}-])([A-Z]{1,2}\d[A-Z\d]?) ?(\d[ABD-HJLNP-UW-Z]{2})(?![\p{L}\p{N}])/gu;
+const ZH_BARE_NAME = /(?:患者|病人|病患|就诊人|受检者|家属|联系人|客户|顾客)\s*[:：]?\s*([一-鿿]{2,3})/gu;
+// a third character that is a verb or particle ("患者李明想改约": the name is 李明)
+const ZH_VERBISH = new Set('想要的是了在来去要需请问被将会能可也都就还有和与及已今昨正曾刚又再很太最更没不别应该得到从对给把让叫说看做打买取拿换改约'.split(''));
+const ZH_NOT_NAME = /^(?:方便|高血|白血|高烧|白细|金额|白天|白内|石膏|田径|于是|任何|白色|上午|上班|石油|金融|周围|周末|方式|方法|方案|范围|熊猫|谢谢|史上|万一|向导|白班)/;
+const LEAD_HYPHEN = /(?<![\p{L}\p{N}])(?:patient|paciente|patiente?|client|customer|member|caller|guest|resident|mr|mrs|ms|miss|dr|sr|sra)\.?[ 	]+(\p{Lu}[\p{Ll}'’]{2,}(?:-\p{Lu}[\p{Ll}'’]{2,}){1,3})(?![\p{L}\p{N}])/giu;
+const AR_LABELS = String.raw`(?:المريض|المريضه|المريضة|المراجع|المراجعه|المراجعة|السيد|السيده|السيدة|الدكتور|الدكتوره|الدكتورة|اسمي|اسمه|اسمها|الاسم|باسم|مريضي|مريضتي|ابني|ابنتي|زوجي|زوجتي)`;
+const AR_WORD = String.raw`[ء-يٱ-ۓ][ء-يٱ-ۓً-ٟ]*`;
+const AR_NAME = new RegExp(String.raw`(?<![ء-ي])${AR_LABELS}[ \t]*[:：]?[ \t]+(${AR_WORD}(?:[ \t]+${AR_WORD}){0,2})`, 'gu');
+const AR_STOP = new Set('يطلب تطلب يريد تريد في من على الى إلى عن مع هل لدي لديه لديها عنده عندها مصاب مصابة يعاني تعاني يحتاج تحتاج يرغب ترغب اتصل اتصلت جاء جاءت قال قالت كان كانت يوجد موجود موجودة هنا هناك اليوم غدا الان الآن جدا فقط ايضا أيضا لم لن لا ما قد و او أو ثم بعد قبل حول عند بدون ب ل ك ف يستطيع تستطيع يمكن يجب هو هي هذا هذه ذلك'.split(' '));
+const AR_PARTICLE = new Set(['بن', 'ابن', 'بنت', 'ابو', 'أبو', 'ام', 'أم', 'عبد', 'بو']);
+const arPlain = w => w.replace(/[ً-ٟ]/g, '');
+const LOWER_LABEL = /(?<![\p{L}\p{N}])(?:patient|client|customer|caller|member|subscriber|guest|resident|mr|mrs|ms|miss|mx|dr|paciente|cliente|name|nombre)\.?[ \t]*[:\-]?[ \t]+(\p{Ll}[\p{L}'’-]*(?:[ \t]+\p{Ll}[\p{L}'’-]*){1,2})/giu;
+const LOWER_NOT_NAME = new Set('wants needs asked asks says said calls called calling requests requested reports reported complains presents denies states stated lives works visits visited came comes goes went phoned emailed texted wrote writes sent sends got gets wishes would likes loves prefers insists mentions mentioned notes noted reminds forgot remembers thinks feels felt seems looks looked sounds returns returned arrives arrived confirms confirmed cancels cancelled canceled moves moved booked books joined joins left leaves paid pays owes owed received receives refuses refused agrees agreed declined declines chest pain back head leg arm stomach throat knee neck hip foot hand eye eyes ear ears skin rash fever cough cold flu'.split(' '));
+const LOWER_PARTICLE = new Set(['de', 'del', 'la', 'le', 'van', 'von', 'der', 'den', 'di', 'da', 'bin', 'ibn', 'al', 'el', 'dos', 'das', 'du', 'ter', 'ten', 'mac', 'mc']);
+const lowerNameWord = w => w.length >= 3 && isNameWord(w) && !LOWER_NOT_NAME.has(w.toLowerCase()) && !/(?:ed|ing|ly)$/i.test(w);
+// diagnoses and medicines in scripts the word lists above do not read: Japanese and Chinese (substring match, no spaces),
+// Arabic (prefix letters stick to the word), Russian (case endings)
+const CLIN_CJK_TERMS = ['統合失調症', '糖尿病', '高血圧', 'うつ病', '鬱病', '認知症', 'てんかん', '喘息', '心不全', '脳卒中', '脳梗塞', '心筋梗塞', '肝炎', '結核', 'エイズ', '乳がん', '肺がん', '胃がん', '大腸がん', '前立腺がん', '白血病', 'リンパ腫', '双極性障害', 'パーキンソン病', 'アルツハイマー', '不妊症', 'リスペリドン', 'インスリン', 'メトホルミン',
+  '乳腺癌', '癌症', '肺癌', '胃癌', '肝癌', '结肠癌', '前列腺癌', '宫颈癌', '高血压', '抑郁症', '精神分裂症', '精神分裂', '艾滋病', '肺结核', '结核病', '乙肝', '甲肝', '丙肝', '癫痫', '哮喘', '心脏病', '心力衰竭', '心衰', '中风', '脑梗', '心肌梗', '淋巴瘤', '阿尔茨海默', '老年痴呆', '帕金森', '怀孕', '不孕', '双相情感障碍', '双相障碍', '焦虑症', '强迫症', '自闭症', '厌食症', '胰岛素', '二甲双胍', '艾滋', '癌'];
+const CLIN_CJK_RE = new RegExp([...new Set(CLIN_CJK_TERMS)].sort((a, b) => b.length - a.length).join('|'), 'gu');
+const CLIN_AR_RE = /(?:ال)?(?:سرطان|ضغط الدم|السكري|مرض السكر|داء السكري|الربو|الاكتئاب|اكتئاب|الفصام|انفصام|الايدز|الإيدز|نقص المناعة|التهاب الكبد|الصرع|الزهايمر|السكتة|الجلطة|الانسولين|الأنسولين|ميتفورمين|اللوكيميا|ابيضاض الدم|ثنائي القطب|مرض السل|السل الرئوي|الفشل الكلوي|فشل كلوي|الفشل القلبي)/gu;
+const CLIN_RU_RE = /(?<![\p{L}\p{N}])(?:ВИЧ(?:-\p{L}+)?|СПИД\p{L}{0,3}|рак(?:а|у|ом|е|и)?(?![\p{L}])|онколог\p{L}{0,8}|опухол\p{L}{0,4}|диабет\p{L}{0,5}|гипертони\p{L}{0,4}|гипертонич\p{L}{0,5}|астм\p{L}{0,4}|депресси\p{L}{0,4}|шизофрени\p{L}{0,4}|биполярн\p{L}{0,4}(?: расстройств\p{L}{0,4})?|эпилепси\p{L}{0,4}|инсульт\p{L}{0,4}|инфаркт\p{L}{0,4}|гепатит\p{L}{0,3}|туберкулёз\p{L}{0,3}|туберкулез\p{L}{0,3}|деменци\p{L}{0,4}|альцгеймер\p{L}{0,3}|лейкоз\p{L}{0,3}|лейкеми\p{L}{0,3}|лимфом\p{L}{0,3}|беременн\p{L}{0,5}|бесплоди\p{L}{0,3}|аутизм\p{L}{0,3}|инсулин\p{L}{0,4}|метформин\p{L}{0,3}|эндометриоз\p{L}{0,3}|меланом\p{L}{0,3}|тревожн\p{L}{0,4} расстройств\p{L}{0,4}|антидепрессант\p{L}{0,4}|химиотерапи\p{L}{0,3})/giu;
+function r11Spans(s, mode, names = true, found = []) {
+  const out = [];
+  const win = start => s.slice(Math.max(0, start - LABEL_WINDOW), start);
+  const push = (start, end, type) => out.push({ start, end, type, value: s.slice(start, end) });
+  // "MR# 00491827": the label is MR#, MR No. or MR number
+  if (/MR/i.test(s)) for (const m of s.matchAll(/\bMR\s?(?:#|no\.?|number)\s*[:#]?\s*([A-Z]{0,3}-?\d[\d-]{3,})\b/gi)) { const st = m.index + m[0].length - m[1].length; push(st, st + m[1].length, 'MRN'); }
+  // UK National Insurance number: valid prefix letters, or any two letters beside an NI label
+  if (/\d{2}[ -]?\d{2}[ -]?[A-Da-d](?![\p{L}\p{N}])/u.test(s)) for (const m of s.matchAll(NINO)) {
+    if (NI_LABEL.test(win(m.index)) || (/^[A-Z]{2}$/.test(m[1]) && ninoPrefixValid(m[1]) && m[0].length >= 9)) push(m.index, m.index + m[0].length, 'SSN');
+  }
+  // Korean resident registration number (6 digits that are a date, a sex / century digit, 6 more) and Chinese national ID (18 characters)
+  if (/\d{6}[- ]?[1-8]\d{6}/.test(s)) for (const m of s.matchAll(KR_RRN)) {
+    if (m[4] === '-' || KR_LABEL.test(win(m.index)) || krRrnValid(m[1] + m[2] + m[3] + m[5] + m[6])) push(m.index, m.index + m[0].length, 'SSN');
+  }
+  if (/\d{17}[\dXx]/.test(s)) for (const m of s.matchAll(CN_ID)) {
+    if (CN_LABEL.test(win(m.index)) || cnIdValid(m[0])) push(m.index, m.index + m[0].length, 'SSN');
+  }
+  // GPS coordinates: both parts with 4+ decimals, inside the valid ranges
+  if (/\d\.\d{4}/.test(s)) for (const m of s.matchAll(GPS)) { if (Math.abs(parseFloat(m[1])) <= 90 && Math.abs(parseFloat(m[2])) <= 180) push(m.index, m.index + m[0].length, 'ADDRESS'); }
+  // a patient / member / chart id inside a URL path
+  if (/\/[A-Za-z-]{3,20}\/[A-Za-z0-9_-]{4}/.test(s)) for (const m of s.matchAll(URL_ID)) { const id = m[1]; if (/\d/.test(id)) { const st = m.index + m[0].length - id.length; push(st, st + id.length, 'MRN'); } }
+  // Australian Medicare: beside its label in any shape that fits, else with a valid check digit
+  if (/[2-6]\d{3}[ -]?\d{5}/.test(s)) for (const m of s.matchAll(AU_MEDICARE)) {
+    if (AU_LABEL.test(win(m.index)) || (auMedicareValid(m[1] + m[2]) && !(NOT_PHI_CTX.test(win(m.index)) && !nearHealth(s, m.index)))) push(m.index, m.index + m[0].length, 'MRN');
+  }
+  // UK postcode, upper case ("NW1 6XE", "SW1A 1AA"): sealed when it belongs to a person's address (right after a street address
+  // and a town, or after "address", "lives at", "home" ...). A bare "postcode SW1A 1AA" stays (round 8: a clinic's own postcode).
+  if (/[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2}/.test(s)) for (const m of s.matchAll(UK_POSTCODE)) {
+    const near = found.some(f => f.type === 'ADDRESS' && f.end <= m.index && m.index - f.end <= 48 && /^[\p{L}\p{N}'’.,;\- 	]*$/u.test(s.slice(f.end, m.index)) && !/[.;]\s/.test(s.slice(f.end, m.index)));
+    if (near || POSTCODE_CTX.test(win(m.index))) push(m.index, m.index + m[0].length, 'ADDRESS');
+  }
+  if (names) {
+    // Chinese: a patient word, then 2-3 characters that start with a common surname ("患者李明想改约" -> 李明)
+    if (/[一-鿿]/.test(s)) for (const m of s.matchAll(ZH_BARE_NAME)) {
+      let v = m[1];
+      if (!ZH_SURNAMES.has(v[0]) || ZH_NOT_NAME.test(v) || CJK_NOT_NAME.has(v)) continue;
+      if (v.length === 3 && ZH_VERBISH.has(v[2])) v = v.slice(0, 2);
+      const st = m.index + m[0].length - m[1].length; push(st, st + v.length, 'NAME');
+    }
+    // a hyphenated surname after a patient word or a title: "Patient Okonkwo-Adeyemi", "Paciente García-Márquez"
+    if (/\p{Lu}[\p{Ll}'’]+-\p{Lu}/u.test(s)) for (const m of s.matchAll(LEAD_HYPHEN)) {
+      if (m[1].split('-').every(w => isNameWord(w))) { const st = m.index + m[0].length - m[1].length; push(st, st + m[1].length, 'NAME'); }
+    }
+    // Arabic: a patient / name word, then the given name and the family name ("المريض محمد الراشد يطلب موعدا" -> محمد الراشد)
+    if (/[ء-ي]/.test(s)) for (const m of s.matchAll(AR_NAME)) {
+      const ws = m[1].split(/[ \t]+/), take = [];
+      for (let i = 0; i < ws.length && take.length < 3; i++) {
+        const w = arPlain(ws[i]);
+        if (AR_STOP.has(w) || w.length < 2) break;
+        if (i === 0 && w.startsWith('ال') && w.length > 3) break;   // "المريض الجديد": a noun, not a given name
+        take.push(ws[i]);
+        // two words are a name; a third only after a particle (بن علي, عبد الله)
+        if (take.length === 2 && !AR_PARTICLE.has(arPlain(take[0])) && !AR_PARTICLE.has(arPlain(take[1]))) break;
+      }
+      if (!take.length) continue;
+      const v = take.join(' '), st = m.index + m[0].length - m[1].length; push(st, st + v.length, 'NAME');
+    }
+    // a lower-case full name after a patient / client / name word ("patient ngozi okafor-adeyemi has diabetes")
+    if (/[ \t]\p{Ll}/u.test(s)) for (const m of s.matchAll(LOWER_LABEL)) {
+      const ws = m[1].split(/[ \t]+/), take = [];
+      for (let i = 0; i < ws.length; i++) {
+        const w = ws[i];
+        if (lowerNameWord(w) || (i === 1 && LOWER_PARTICLE.has(w) && ws[2] && lowerNameWord(ws[2]))) take.push(w); else break;
+      }
+      if (take.length < 2) continue;
+      const v = take.join(' '), st = m.index + m[0].length - m[1].length; push(st, st + v.length, 'NAME');
+    }
+  }
+  if (mode === 'phi') {
+    if (/[぀-ヿ㐀-鿿]/.test(s)) for (const m of s.matchAll(CLIN_CJK_RE)) push(m.index, m.index + m[0].length, 'CLINICAL');
+    if (/[ء-ي]/.test(s)) for (const m of s.matchAll(CLIN_AR_RE)) push(m.index, m.index + m[0].length, 'CLINICAL');
+    if (/[Ѐ-ӿ]/.test(s)) for (const m of s.matchAll(CLIN_RU_RE)) push(m.index, m.index + m[0].length, 'CLINICAL');
+  }
+  return out;
+}
+/** A name span that stops at a hyphen grows over the rest of the hyphenated name ("Okonkwo" of "Okonkwo-Adeyemi"). */
+function growHyphenNames(s, spans) {
+  for (const sp of spans) {
+    if (sp.type !== 'NAME') continue;
+    let end = sp.end, start = sp.start, guard = 0;
+    while (guard++ < 4 && s[end] === '-' && /\p{L}/u.test(s[end + 1] || '')) { let e = end + 1; while (e < s.length && /[\p{L}'’]/u.test(s[e])) e++; end = e; }
+    guard = 0;
+    while (guard++ < 4 && start >= 2 && s[start - 1] === '-' && /\p{L}/u.test(s[start - 2] || '')) { let b = start - 2; while (b > 0 && /[\p{L}'’]/u.test(s[b - 1])) b--; start = b; }
+    if (end !== sp.end || start !== sp.start) { sp.start = start; sp.end = end; sp.value = s.slice(start, end); }
+  }
+}
+
 // ---- round-8 security audit (2026-12-08): the seal's cost grew with the square of the input and blocked the event loop
 // (an 80 KB message took 12-14 s, 100 KB about 40 s). The membrane's email pattern (`\b[A-Za-z0-9._%+-]+@…`) restarts a
 // scan to the end of every run of word characters, dots or dashes ("1.1.1.…", "Ab-Ab-…"), and its password lookbehind
@@ -656,6 +811,7 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   spans.push(...r8Spans(s));
   spans.push(...r9Spans(s, mode));
   spans.push(...r10Spans(s, mode, names));
+  spans.push(...r11Spans(s, mode, names, spans));
   // round-8: order / ticket / tracking numbers are not PHI (ORD-48213, "ticket A12345678", UPS 1Z…): a generic id,
   // member-id or bare-number guess there is dropped unless a health label is near
   for (let i = spans.length - 1; i >= 0; i--) if (notPhiId(s, spans[i])) spans.splice(i, 1);
@@ -721,6 +877,7 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   // identifiers written in words: spelled-out phones, member numbers, SSN last four, dates in words (round-4 S1)
   try { spans.push(...spelledSpans(s, { mode })); } catch (_) {}
   if (mode === 'phi') spans.push(...clinicalSpans(s, clinical));
+  growHyphenNames(s, spans);
   // on an exact tie a labelled MRN / SSN wins over the membrane's generic ID, and the ID ("Invoice 0145678912") over a
   // bare-number PHONE guess
   const tieRank = t => (t === 'ID' ? 1 : t === 'PHONE' ? 2 : 0);
@@ -754,13 +911,16 @@ function idCores({ value, type }) {
 /** A NAME span the seal can find again and the audit can check: 2+ characters (termSpans skips shorter terms) and a
  *  whole word (termSpans and the audit match whole words). A one-letter "name", or one cut from inside a word, would be
  *  sealed once and then fail every later call that has that letter on its own (live 2026-12-08: concierge, "C"). */
+const NO_SPACE_SCRIPT = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af\u0e00-\u0e7f]/;
 function resealable(text, sp) {
   if (sp.type !== 'NAME') return true;
   if (String(sp.value).trim().length < 2) return false;
   const inWord = c => !!c && /[\p{L}\p{N}]/u.test(c);
   const first = String(sp.value)[0], last = String(sp.value).at(-1);
-  if (inWord(first) && inWord(text[sp.start - 1])) return false;
-  if (inWord(last) && inWord(text[sp.end])) return false;
+  // round-11: Chinese, Japanese, Korean and Thai have no spaces, so a name there always sits "inside a word" (until 2026-12-09
+  // "我叫李伟" was found by the detector and then dropped here)
+  if (inWord(first) && !NO_SPACE_SCRIPT.test(first) && inWord(text[sp.start - 1])) return false;
+  if (inWord(last) && !NO_SPACE_SCRIPT.test(last) && inWord(text[sp.end])) return false;
   return true;
 }
 

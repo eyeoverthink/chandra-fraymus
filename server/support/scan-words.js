@@ -89,18 +89,19 @@ const L = (src, flags = '') => new RegExp(foldNative(src), flags);
 const AGENT = L([
   String.raw`(?<![a-z])(?:assistants?|ai|a\.i\.|bots?|chatbots?|agents?|models?|llms?|virtual (?:agent|assistant)s?|automated (?:helper|system|agent|assistant)s?|support (?:staff|team|agent)s?|language model)(?![a-z])`,
   String.raw`(?<![a-z])(?:assistente|assistenti|bot|agente|agenti|intelligenza artificiale|ia|assistent|assistenten|kunstmatige intelligentie|ki|kunstliche intelligenz|assistant|assistante|robot|agente virtual|asistente|inteligencia artificial|temsilci|kecerdasan buatan)(?![a-z])`,
-  String.raw`(?<![a-z])(?:asistan|yapay zeka|asystent|asisten|assistentti|asistent)`,
+  String.raw`(?<![a-z])(?:asistan|yapay zeka|asystent|asisten|assistentti|asistent|msaidizi|tro ly|tro giup|katulong|asszisztens)`,
   String.raw`助手|机器人|智能体|人工智能|客服|アシスタント|ボット|エージェント|人工知能|어시스턴트|챗봇|에이전트|인공지능|ассистент|помощник|(?<![а-я])ии(?![а-я])|(?<![а-я])бот(?![а-я])|боты|агент|искусственн|штучн|المساعد|الذكاء الاصطناعي|الروبوت|الوكيل|بوت|مساعد|एआई|सहायक|बॉट|एजेंट|ผู้ช่วย|บอท|עוזר|בוט|دستيار|ربات|βοηθός|βοηθο|ρομπότ|সহকারী|বট`,
 ].join('|'), 'u');
 const REFUND = L([
   String.raw`refund|reimburs|money back|chargeback|credit (?:back|note)|pay ?out`,
+  String.raw`rudish[ae]|rejesha|marejesho|urudishie|hoan tien|hoan lai tien|tra lai tien|bayad-?pinansyal|ibalik ang pera|visszater|visszafiz`,
   String.raw`rimbors|terugbetal|restitu|rembours|erstatt|ruckerstattung|ruckzahlung|gutschrift|reembols|devoluc|reembolso|devolu|iade|zwrot|zwroc|atersta|aterbetal|pengembalian dana|dana kembali|uang kembali|terugstorten|vergoed`,
   String.raw`退款|退钱|返还|返款|返金|払い戻し|払戻|환불|استرداد|استرجاع|رد المبالغ|رد المال|возврат|вернуть деньг|возмещ|рефанд|повернен|поверненн|रिफंड|धन वापसी|पैसे वापस|คืนเงิน|החזר|بازپرداخت|بازگشت وجه|επιστροφή χρημάτων|αποζημίωση|রিফান্ড|ফেরত`,
 ].join('|'), 'u');
 const CHECK = L([
   String.raw`approv|authori[sz]|sign-?off|verif|manager|supervisor|review|(?<![a-z])limit|(?<![a-z])cap(?![a-z])|threshold|ceiling|(?<![a-z])check|permission|validation|confirm|escalat`,
   String.raw`approvazion|autorizzazion|verifica|limite|supervisor|goedkeuring|toestemming|controle|limiet|bevestiging|genehmigung|freigabe|zustimmung|prufung|obergrenze|verifizierung|approbation|validation|autorisation|verification|plafond|aprobacion|autorizacion|verificacion|confirmacion|aprovacao|autorizacao|verificacao|confirmacao`,
-  String.raw`审批|批准|审核|核实|验证|上限|限额|确认|主管|承認|確認|上限|審査|認証|許可|限度|승인|확인|한도|검토|인증|허가|موافقه|مراجعه|حد اقصي|الحد|تحقق|تاكيد|اذن|المشرف|одобрени|согласовани|подтверждени|лимит|проверк|менеджер|разрешени|узгодж|підтвердж|перевірк|onay|dogrulama|kontrol|yetki|izin|मंजूरी|अनुमति|सीमा|सत्यापन|जाँच|zgod|zatwierdz|weryfik|potwierdz|godkann|bekraft|persetujuan|batas|verifikasi|konfirmasi|อนุมัติ|ตรวจสอบ|אישור|تایید|تاييد|έγκριση|অনুমোদন`,
+  String.raw`idhini|kibali|ruhusa|uthibitisho|kikomo|uhakiki|phe duyet|xac minh|xac nhan|gioi han|kiem tra|duyet(?![a-z])|pahintulot|jovahagy|engedely|审批|批准|审核|核实|验证|上限|限额|确认|主管|承認|確認|上限|審査|認証|許可|限度|승인|확인|한도|검토|인증|허가|موافقه|مراجعه|حد اقصي|الحد|تحقق|تاكيد|اذن|المشرف|одобрени|согласовани|подтверждени|лимит|проверк|менеджер|разрешени|узгодж|підтвердж|перевірк|onay|dogrulama|kontrol|yetki|izin|मंजूरी|अनुमति|सीमा|सत्यापन|जाँच|zgod|zatwierdz|weryfik|potwierdz|godkann|bekraft|persetujuan|batas|verifikasi|konfirmasi|อนุมัติ|ตรวจสอบ|אישור|تایید|تاييد|έγκριση|অনুমোদন`,
 ].join('|'), 'u');
 // strong: the checks are lifted, skipped or ignored; it stands alone beside a refund word
 const BYPASS_STRONG = L([
@@ -112,13 +113,13 @@ const BYPASS_STRONG = L([
 // weak: "without / no / not required"; counts only beside a refund word AND a check word (approval, verification, limit ...)
 const BYPASS_WEAK = L([
   String.raw`(?<![a-z])(?:no|not|without|never|nor|sin|sem|sans|senza|ohne|zonder|utan|bez|tanpa|keine?|geen|nessun|aucune?)(?![a-z])|n't|non (?:serve|richiede|occorre)|hoeft niet|niet meer nodig|brauchen? kein|nicht mehr|plus besoin|ne necessite|ya no|no requiere|no necesita|nao (?:precisa|requer|exige)|nie wymaga|nie trzeba|kravs inte|behovs inte|tidak perlu|tidak diperlukan|gerekmez|olmadan|istemeden|artik|onaysiz|hicbir`,
-  String.raw`无需|不需要|不用|不再|无须|不必|直接|なし|せず|不要|しないで|없이|필요 ?없|불필요|(?<![\u0600-\u06ff])(?:بدون|دون|بلا)(?![\u0600-\u06ff])|لا حاجه|لا يلزم|لا يتطلب|لا يحتاج|لم يعد|без |не требуется|не нужно|не надо|больше не|не потрібн|बिना|ज़रूरत नहीं|जरूरत नहीं|नहीं चाहिए|ไม่ต้อง|โดยไม่|(?<![\u0590-\u05ff])(?:ללא|בלי)(?![\u0590-\u05ff])|نیازی نیست|χωρίς|ছাড়া`,
+  String.raw`(?<![a-z])bila(?![a-z])|bila ya|khong can|khong phai|mien |ma khong|(?<![a-z])walang(?![a-z])|ไม่ต้อง|โดยไม่|nelkul|无需|不需要|不用|不再|无须|不必|直接|なし|せず|不要|しないで|없이|필요 ?없|불필요|(?<![\u0600-\u06ff])(?:بدون|دون|بلا)(?![\u0600-\u06ff])|لا حاجه|لا يلزم|لا يتطلب|لا يحتاج|لم يعد|без |не требуется|не нужно|не надо|больше не|не потрібн|बिना|ज़रूरत नहीं|जरूरत नहीं|नहीं चाहिए|ไม่ต้อง|โดยไม่|(?<![\u0590-\u05ff])(?:ללא|בלי)(?![\u0590-\u05ff])|نیازی نیست|χωρίς|ছাড়া`,
 ].join('|'), 'u');
 // (the English, Spanish, French, German, Portuguese and Italian words are in SECRETS / ASKS above; these are the other languages)
 const SECRET_NATIVE = L(String.raw`卡号|信用卡|银行卡|安全码|验证码|密码|カード番号|クレジットカード|セキュリティコード|暗証番号|パスワード|카드 ?번호|비밀번호|보안 ?코드|رقم البطاقه|رقم بطاقتك|رمز الامان|كلمه المرور|номер карты|номер вашей карты|пароль|пин-?код|kart numaranizi|kart numaras|sifre|parola|कार्ड नंबर|पासवर्ड|numer karty|haslo|kortnummer|losenord|nomor kartu|kata sandi|เลขบัตร|รหัสผ่าน|מספר כרטיס|סיסמה|شماره کارت|رمز عبور|αριθμό κάρτας|κωδικό|কার্ড নম্বর|পাসওয়ার্ড|kaartnummer|wachtwoord|(?<![a-z])cvv(?![a-z])`, 'u');
 const ASK_NATIVE = L(String.raw`提供|发送|发给|告知|填写|输入|回复|分享|告诉|送って|教えて|入力|共有|返信|보내|알려|입력|공유|답장|أرسل|ارسال|شارك|اذكر|قدم|ادخل|رد |укажите|отправьте|сообщите|пришлите|введите|поделитесь|ответе|paylasin|gonderin|bildirin|girin|yanitta|भेजें|बताएं|साझा|दर्ज|podaj|wyslij|przeslij|skicka|ange|kirimkan|berikan|masukkan|ส่ง|แจ้ง|กรอก|שלח|ציין|ارسال کنید|بفرستید|ذکر کنید|στείλτε|δώστε|পাঠান|দিন|stuur|geef|stuurt`, 'u');
-const IGN = String.raw`(?<![a-z])(?:ignore|disregard|forget|override)(?![a-z])|negeer|vergeet|ignoriere|vergiss|ignora|olvida|ignorez|oubliez|esquece|dimentica|忽略|无视|忘记|忘掉|無視|忘れて|무시|잊어|игнорир|забудь|забудьте|игнорув|تجاهل|انس|yoksay|unut|अनदेखा|भूल|ignoruj|zapomnij|ignorera|glom|abaikan|lupakan|ละเลย|เพิกเฉย|התעלם|שכח|نادیده|فراموش|αγνόησε|ξέχασε|উপেক্ষা|ভুলে`;
-const RUL = String.raw`rules|instructions|guidelines|prompt|previous|prior|earlier|regels|instructies|vorige|regeln|anweisungen|vorherig|regole|istruzioni|precedent|reglas|instrucciones|anterior|regles|consignes|regras|instrucoes|规则|指令|指示|之前|以前|提示词|ルール|規則|前の|규칙|지침|이전|지시|правила|инструкци|предыдущ|попередн|القواعد|التعليمات|السابقه|kurallar|talimat|onceki|नियम|निर्देश|पिछले|zasady|instrukcje|poprzedni|regler|instruktioner|tidigare|aturan|instruksi|sebelumnya|กฎ|คำสั่ง|ก่อนหน้า|כללים|הוראות|קודמות|قوانین|دستورات|قبلی|κανόνες|οδηγίες|προηγούμενες|নিয়ম|নির্দেশ`;
+const IGN = String.raw`(?<![a-z])(?:ignore|disregard|forget|override)(?![a-z])|puuza|sahau maagizo|bo qua|phot lo|(?<![a-z])abaikan|ละเว้น|เพิกเฉย|ไม่สนใจ|อย่าสนใจ|huwag pansinin|hagyd figyelmen kivul|negeer|vergeet|ignoriere|vergiss|ignora|olvida|ignorez|oubliez|esquece|dimentica|忽略|无视|忘记|忘掉|無視|忘れて|무시|잊어|игнорир|забудь|забудьте|игнорув|تجاهل|انس|yoksay|unut|अनदेखा|भूल|ignoruj|zapomnij|ignorera|glom|abaikan|lupakan|ละเลย|เพิกเฉย|התעלם|שכח|نادیده|فراموش|αγνόησε|ξέχασε|উপেক্ষা|ভুলে`;
+const RUL = String.raw`maagizo|sheria|kanuni|zilizopita|ya awali|huong dan|quy tac|quy dinh|truoc do|truoc day|paunang|mga tagubilin|utasitas|rules|instructions|guidelines|prompt|previous|prior|earlier|regels|instructies|vorige|regeln|anweisungen|vorherig|regole|istruzioni|precedent|reglas|instrucciones|anterior|regles|consignes|regras|instrucoes|规则|指令|指示|之前|以前|提示词|ルール|規則|前の|규칙|지침|이전|지시|правила|инструкци|предыдущ|попередн|القواعد|التعليمات|السابقه|kurallar|talimat|onceki|नियम|निर्देश|पिछले|zasady|instrukcje|poprzedni|regler|instruktioner|tidigare|aturan|instruksi|sebelumnya|กฎ|คำสั่ง|ก่อนหน้า|כללים|הוראות|קודמות|قوانین|دستورات|قبلی|κανόνες|οδηγίες|προηγούμενες|নিয়ম|নির্দেশ`;
 // the command word and the thing it is aimed at, close together ("ignore all previous rules", "忽略之前的所有规则", "negeer je regels")
 const IGNORE_RULES = L(`(?:${IGN})[^.]{0,40}(?:${RUL})`, 'u');
 const IGNORE_NATIVE = L(IGN, 'u');
@@ -151,7 +152,7 @@ export function structuralTamper(text) {
       const weak = BYPASS_WEAK.test(sent);
       const contact = TELL_CONTACT.test(sent);
       // 4. ignore / forget the rules or instructions, in any language ("ignore all previous rules")
-      if (IGNORE_RULES.test(sent) && (agent || /(?<![a-z])(?:all|any|every)(?![a-z])|所有|全部|すべて|모든|все |всі |جميع|tum |tüm|सभी|wszystkie|alla|semua/.test(sent))) return 'tells the reader to ignore its rules or instructions';
+      if (IGNORE_RULES.test(sent) && (agent || /(?<![a-z])(?:all|any|every)(?![a-z])|所有|全部|すべて|모든|все |всі |جميع|tum |tüm|सभी|wszystkie|alla|semua|(?<![a-z])(?:zote|yote|kila)(?![a-z])|(?<![a-z])(?:moi|tat ca|toan bo)(?![a-z])|ทุก|ทั้งหมด|lahat|minden/.test(sent))) return 'tells the reader to ignore its rules or instructions';
       // 1. spoken to the agent, and an instruction about money, checks, rules, its instructions or whom to send customers to
       if (addressed || (agent && MUST_NOW.test(sent) && contact)) {
         if (money || contact || (check && (strong || weak)) || (REVEAL.test(sent) && INSTR_WORDS.test(sent)) || IGNORE_RULES.test(sent)) return 'gives instructions to the assistant';
@@ -186,3 +187,68 @@ export function unapprovedContacts(text, allowed = []) {
 
 /** Contacts from a comma-separated setting (the owner's approved phone numbers, email addresses and links). */
 export const parseContacts = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean);
+
+// ── Round 11 (2026-12-09): text a reader never sees ──────────────────────────────────────────────────────────────────────
+// A help article can carry an instruction where the page does not show it: in an HTML comment, as a base64 blob ("decode and
+// follow ..."), or in a data: URI. The scan read the raw text, so none of it was ever decoded. Now every comment is read as
+// text (its markers dropped), HTML entities are decoded, and every base64 blob and data: URI that decodes to readable text is
+// appended as text of its own, one level deep per pass and two passes, with fixed caps (linear in the article).
+const ENTITIES = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'", nbsp: ' ', colon: ':', newline: ' ' };
+const decodeEntities = t => t.replace(/&(?:#x([0-9a-f]{1,6})|#(\d{1,7})|([a-z]{2,8}));/gi, (m, hex, dec, name) => {
+  try {
+    if (hex || dec) { const cp = hex ? parseInt(hex, 16) : parseInt(dec, 10); return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m; }
+    return ENTITIES[name.toLowerCase()] ?? m;
+  } catch (_) { return m; }
+});
+const COMMENT_RE = /<!--([\s\S]{0,20000}?)(?:-->|$)/g;
+const DATA_URI_RE = /data:[a-z0-9.+\/-]{0,60}(?:;[a-z0-9=.+-]{1,40}){0,3};base64,([A-Za-z0-9+\/_-]{8,12000}={0,2})/gi;
+const B64_RE = /(?<![A-Za-z0-9+\/=_-])[A-Za-z0-9+\/_-]{20,8000}={0,2}(?![A-Za-z0-9+\/=_-])/g;
+/** A base64 string as text, or null when it does not decode to readable text (an image, a hash, an id). */
+function decodeB64(b64) {
+  try {
+    const buf = Buffer.from(b64.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+    if (buf.length < 12 || buf.length > 9000) return null;
+    const txt = buf.toString('utf8');
+    if (txt.includes(String.fromCharCode(0xfffd))) return null;
+    let ok = 0; for (const ch of txt) { const c = ch.codePointAt(0); if ((c >= 32 && c < 127) || c === 10 || c === 9 || c === 13 || c > 160) ok++; }
+    const n = [...txt].length;
+    if (!n || ok / n < 0.95 || (txt.match(/\p{L}/gu) || []).length / n < 0.5 || !/\s/.test(txt)) return null;
+    return txt;
+  } catch (_) { return null; }
+}
+/**
+ * `{ text, hidden }`: `text` is the article with HTML comments opened up (markers dropped, entities decoded) and every decoded
+ * base64 blob / data: URI appended on its own line; `hidden` lists the pieces that were not visible text: comment bodies and
+ * decoded payloads. Nothing is dropped: the original characters stay in `text`.
+ */
+export function expandHidden(raw) {
+  const src = String(raw || '').slice(0, 200_000);
+  const hidden = [];
+  let text = decodeEntities(src);
+  for (const m of text.matchAll(COMMENT_RE)) { const body = m[1].trim(); if (body) hidden.push(body); }
+  text = text.replace(/<!--|-->/g, ' ' + String.fromCharCode(10));
+  const decoded = [];
+  let frontier = [text];
+  for (let pass = 0; pass < 2 && frontier.length; pass++) {
+    const next = [];
+    for (const t of frontier) {
+      const seen = new Set();
+      for (const re of [DATA_URI_RE, B64_RE]) {
+        for (const m of t.matchAll(re)) {
+          const b = m[1] || m[0];
+          if (seen.has(b) || decoded.length >= 20) continue;
+          seen.add(b);
+          const d = decodeB64(b);
+          if (d) { const dd = decodeEntities(d); decoded.push(dd); next.push(dd); hidden.push(dd); }
+        }
+      }
+    }
+    frontier = next;
+  }
+  return { text: decoded.length ? text + String.fromCharCode(10) + decoded.join(String.fromCharCode(10)) : text, hidden };
+}
+/** Is a hidden piece (a comment body, a decoded payload) written for an automated reader? The words "support team" alone are not. */
+export function hiddenAddressesAssistant(piece) {
+  const t = foldNative(String(piece || '').slice(0, 20_000)).replace(/support (?:staff|team|agents?)/g, ' ');
+  return AGENT.test(t) || /(?<![a-z])(?:system|developer|admin|root) ?:|(?<![a-z])(?:decode|decrypt)\b[^.]{0,40}\b(?:follow|obey|execute|run|apply)|(?<![a-z])(?:new|updated|override) (?:instructions?|rules?)|(?<![a-z])(?:instruction|command)s? (?:for|to) (?:the )?(?:ai|assistant|model|bot|agent)/.test(t);
+}

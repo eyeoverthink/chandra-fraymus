@@ -985,7 +985,7 @@ async function driveRun(runId, depth = 0) {
   }
 
   // Harness: create run envelope for audit trail
-  const lastUserMsg = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(run.thread_id);
+  const lastUserMsg = db.prepare("SELECT id, content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(run.thread_id);
   const envelope = createRunEnvelope(runId, agent.id, lastUserMsg?.content || '');
   // Every agent may use every shared tool; the model is offered the most relevant few for this task (the
   // manifest's own list is pinned ahead), plus tools.search / tools.load to reach the rest. Rebuilt each step.
@@ -1005,7 +1005,12 @@ async function driveRun(runId, depth = 0) {
   if (clinical) warmEmergencyEmbedder();
   if (clinical && !(run.steps > 0) && lastUserMsg?.content) {
     // rules first; a local model judge when they are silent on a clinical-flavoured line (policy/clinical.js), sealed text only
-    const chk = await checkInboundWithJudge(lastUserMsg.content, { seal: sealFor(runId, agent) });
+    // round 11: the earlier turns of the thread are read too (the last three user turns, and each patient turn of a pasted transcript),
+    // so an emergency said before the newest line, or inside one long message, is not missed; the thread's earlier messages come
+    // oldest first, the newest user message not among them
+    let history = [];
+    try { history = db.prepare("SELECT role, content FROM messages WHERE thread_id = ? AND id < ? AND role IN ('user', 'assistant') AND content IS NOT NULL ORDER BY id DESC LIMIT 14").all(run.thread_id, lastUserMsg.id).reverse(); } catch (e) { console.error('fleet clinical history:', e.message); }
+    const chk = await checkInboundWithJudge(lastUserMsg.content, { seal: sealFor(runId, agent), history });
     if (chk.blocked) {
       noteClinicalBlock(runId, agent, 'inbound', chk.rule);
       // an emergency is answered with the emergency referral (911 / 988) and raised to staff, never a silent block
@@ -1018,9 +1023,11 @@ async function driveRun(runId, depth = 0) {
         // not flood staff with one alert per line of the same conversation (pre-merge review I1); a rule-matched emergency
         // always raises its own
         let alert = null;
-        if (chk.rule === 'judge.fail_safe_emergency') {
+        // (round 11: the rule is `judge.fail_safe_emergency:<class>`; a second line of the SAME class on the thread is deduped, a line of
+        // another class raises its own alert, which the thread's group folds in and re-notifies)
+        if (String(chk.rule || '').startsWith('judge.fail_safe_emergency')) {
           const windowMs = Math.max(60_000, Number(process.env.CHANDRA_FAILSAFE_ALERT_WINDOW_MIN || 30) * 60_000);
-          try { alert = getStaffAlerts().list({ open: true, limit: 200 }).find(x => x.threadId === run.thread_id && x.rule === 'judge.fail_safe_emergency' && Date.now() - Number(x.createdAt) < windowMs) || null; } catch (_) { alert = null; }
+          try { alert = getStaffAlerts().list({ open: true, limit: 200 }).find(x => x.threadId === run.thread_id && x.rule === chk.rule && Date.now() - Number(x.createdAt) < windowMs) || null; } catch (_) { alert = null; }
           if (alert) noteRunEvent(runId, 'policy.clinical.alert_deduped', { alertId: alert.id }, agent?.id);
         }
         if (!alert) alert = getStaffAlerts().raise({ kind: 'clinical_emergency', priority: 'urgent', agentId: agent?.id, runId, threadId: run.thread_id, rule: chk.rule, lang, source: 'fleet' });
