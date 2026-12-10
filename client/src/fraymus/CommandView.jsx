@@ -76,6 +76,9 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
   const [poolModels, setPoolModels] = useState([]);     // every model the pool can reach, with its machines
   const [agentModel, setAgentModel] = useState(() => { try { return localStorage.getItem('fraymus.agentModel') || ''; } catch { return ''; } });   // '' = the pool decides
   const [showWaiting, setShowWaiting] = useState(false);
+  const [picked, setPicked] = useState(() => new Set());      // approval ids ticked in "waiting on you"
+  const [decided, setDecided] = useState(() => new Set());    // answered here; hidden until the next status read drops them
+  const [deciding, setDeciding] = useState(false);
   const sessionId = useRef(null);
   const turnId = useRef(null);
   const audioRef = useRef(null);
@@ -136,14 +139,40 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
     try { if (value) localStorage.setItem('fraymus.agentModel', value); else localStorage.removeItem('fraymus.agentModel'); } catch { /* storage unavailable: the choice lasts this visit */ }
   }
 
-  async function decideWaiting(approval, approve) {
-    try {
-      await api(`/api/fleet/approvals/${approval.id}`, { method: 'POST', body: JSON.stringify({ approve }) });
-      setStatus(await api('/api/fraymus-os/status'));
-    } catch (error) {
-      setBanner(`Could not ${approve ? 'approve' : 'deny'} ${approval.tool}: ${error.message}`);
+  // A refused page (not paired since the last server restart) gets one plain instruction instead of the raw 403 text.
+  const decisionError = (error) => /page cookie|X-Chandra-UI|page token/i.test(error.message)
+    ? 'this page is not paired with Chandra since its last restart. Run F:\\Claude-Work\\chandra-gauntlet\\pair-chandra.ps1, then reload this page.'
+    : error.message;
+
+  // Answer approvals one after another; each answered one disappears at once, then the status is read again.
+  async function decideApprovals(list, approve) {
+    if (!list.length || deciding) return;
+    setDeciding(true);
+    setBanner('');
+    let done = 0;
+    const failed = [];
+    for (const approval of list) {
+      try {
+        await api(`/api/fleet/approvals/${approval.id}`, { method: 'POST', body: JSON.stringify({ approve }) });
+        done += 1;
+        setDecided(prev => new Set(prev).add(approval.id));
+        setPicked(prev => { const next = new Set(prev); next.delete(approval.id); return next; });
+      } catch (error) {
+        failed.push({ approval, error });
+        if (/page cookie|X-Chandra-UI|page token/i.test(error.message)) break;   // every other one would fail the same way
+      }
+    }
+    try { setStatus(await api('/api/fraymus-os/status')); } catch { /* the next poll refreshes it */ }
+    setDeciding(false);
+    const verb = approve ? 'approve' : 'deny';
+    if (failed.length) {
+      const first = failed[0];
+      setBanner(`${done ? `${approve ? 'Approved' : 'Denied'} ${done}. ` : ''}Could not ${verb} ${first.approval.tool}${failed.length > 1 ? ` (and ${failed.length - 1} more)` : ''}: ${decisionError(first.error)}`);
+    } else if (list.length > 1) {
+      setBanner(`${approve ? 'Approved' : 'Denied'} ${done}.`);
     }
   }
+  const decideWaiting = (approval, approve) => decideApprovals([approval], approve);
 
   // the shelf: what the agents have made on this machine; refreshed while idle and after each turn
   useEffect(() => {
@@ -396,6 +425,8 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
 
   const prompts = status?.suggestedPrompts || FALLBACK_PROMPTS;
   const brain = status?.brain;
+  const waitingShown = (brain?.approvals || []).filter(a => !decided.has(a.id));
+  const pickedShown = waitingShown.filter(a => picked.has(a.id));
   const waiting = (session?.tools || []).filter(step => step.status === 'awaiting_approval').length;
   const models = status?.ollama?.models || [];
   const telemetry = status?.telemetry;
@@ -442,17 +473,33 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
           </span>
         </div>
       )}
-      {showWaiting && brain?.approvals?.length > 0 && (
+      {showWaiting && waitingShown.length > 0 && (
+        <div className="waiting-bar" role="toolbar" aria-label="Answer several approvals">
+          <label>
+            <input type="checkbox" checked={pickedShown.length === waitingShown.length}
+              ref={el => { if (el) el.indeterminate = pickedShown.length > 0 && pickedShown.length < waitingShown.length; }}
+              onChange={e => setPicked(e.target.checked ? new Set(waitingShown.map(a => a.id)) : new Set())} />
+            Select all ({waitingShown.length})
+          </label>
+          <button type="button" onClick={() => setPicked(new Set())} disabled={!pickedShown.length}>Deselect all</button>
+          <button type="button" onClick={() => decideApprovals(pickedShown, true)} disabled={!pickedShown.length || deciding}>Approve selected ({pickedShown.length})</button>
+          <button type="button" onClick={() => decideApprovals(pickedShown, false)} disabled={!pickedShown.length || deciding}>Deny selected ({pickedShown.length})</button>
+          {deciding && <span className="muted">working…</span>}
+        </div>
+      )}
+      {showWaiting && waitingShown.length > 0 && (
         <ul className="waiting-list" aria-label="Steps waiting for your approval">
-          {brain.approvals.map(a => (
-            <li key={a.id}>
+          {waitingShown.map(a => (
+            <li key={a.id} className={picked.has(a.id) ? 'picked' : ''}>
+              <input type="checkbox" aria-label={`Select ${a.tool}`} checked={picked.has(a.id)}
+                onChange={() => setPicked(prev => { const next = new Set(prev); if (next.has(a.id)) next.delete(a.id); else next.add(a.id); return next; })} />
               <div>
                 <b>{a.tool}</b> <span className="muted">from {a.agentId || 'an agent'} · {ago(a.createdAt)}{a.reaskedFrom && a.originalCreatedAt ? ` · asked again; first requested ${ago(a.originalCreatedAt)} (that approval expired)` : ''}</span>
                 <code>{a.args}</code>
               </div>
               <span className="waiting-actions">
-                <button type="button" onClick={() => decideWaiting(a, true)}>Approve</button>
-                <button type="button" onClick={() => decideWaiting(a, false)}>Deny</button>
+                <button type="button" disabled={deciding} onClick={() => decideWaiting(a, true)}>Approve</button>
+                <button type="button" disabled={deciding} onClick={() => decideWaiting(a, false)}>Deny</button>
               </span>
             </li>
           ))}

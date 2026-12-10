@@ -443,6 +443,13 @@
 .waiting-list code { display: block; margin-top: 4px; font-size: 11px; color: #9fb6c1; overflow-wrap: anywhere; }
 .waiting-actions { display: flex; gap: 6px; }
 .waiting-actions button { padding: 4px 10px; }
+.waiting-actions button:disabled { opacity: .5; cursor: progress; }
+.waiting-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0 0; }
+.waiting-bar label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+.waiting-bar button { padding: 4px 10px; }
+.waiting-bar button:disabled { opacity: .5; cursor: default; }
+.waiting-list li > input[type="checkbox"] { margin-top: 3px; flex: 0 0 auto; cursor: pointer; }
+.waiting-list li.picked { border-color: #3d6b80; background: #0f2029; }
 
 /* which model the agent runs on: automatic (the pool) or one named model */
 .model-pick { display: flex; gap: 8px; align-items: center; font-size: 12px; color: #8aa4b0; max-width: 100%; }
