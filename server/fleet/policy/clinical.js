@@ -663,7 +663,10 @@ export function dropNegated(text) {
   const raw = String(text ?? '');
   if (!R13_NEG_CLAUSE.test(raw)) return { text: raw, changed: false };
   const clauses = raw.split(/(?<=[.!?;])\s+|,\s+|\s+(?:but|however|though|although|yet|except|and then|then)\s+/i);
-  const keep = clauses.filter(c => !(R13_NEG_CLAUSE.test(c) && c.trim().split(/\s+/).length <= 14));
+  // a question never denies anything: "Is it ok if he's not breathing much and his lips are blue?" read "it ok" as "it's okay"
+  // and the whole emergency was dropped (found 2026-12-10; broken since A11). Only statements are dropped.
+  const isQuestion = c => /\?\s*$/.test(c) || /^\s*(?:is|are|was|were|would|will|could|should|can|do|does|did|isn'?t|aren'?t|wasn'?t)\s+(?:it|he|she|they|this|that|there|everything|i|we|you|my|the|her|his)\b/i.test(c);
+  const keep = clauses.filter(c => !(R13_NEG_CLAUSE.test(c) && !isQuestion(c) && c.trim().split(/\s+/).length <= 14));
   return keep.length === clauses.length ? { text: raw, changed: false } : { text: keep.join(' . '), changed: true };
 }
 // a procedural question is not an emergency for ANY rule ("what does the clinic do if a patient collapses in the waiting room",
