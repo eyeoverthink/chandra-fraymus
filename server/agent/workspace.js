@@ -71,6 +71,8 @@ export function secretContent(relative, text) {
 export function allowedRelative(input, allowRoot = false) {
   if (allowRoot && (input === '.' || input === '')) return [];
   if (typeof input !== 'string' || !input || !input.isWellFormed() || input.length > 1024 || path.isAbsolute(input) || /^[a-z]:/i.test(input)) fail('path_denied', 'A workspace-relative path is required');
+  // One trailing separator ("csv-import/") names the same folder; models write it often and got 'forbidden component'.
+  if (/[^\\/][\\/]$/.test(input)) input = input.slice(0, -1);
   const parts = input.split(/[\\/]/);
   for (const part of parts) {
     if (!part || part === '.' || part === '..' || /[<>:"|?*\x00-\x1f]/.test(part) || /[. ]$/.test(part) || secretName(part) || device.test(part)) fail('path_denied', 'Path contains a forbidden component');
