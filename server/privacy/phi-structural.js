@@ -29,7 +29,11 @@ function foldChar(c) {
 export function foldKeep(s) {
   if (!/[^\u0000-\u007f]/.test(s)) return s.toLowerCase();
   let out = '';
-  for (const ch of s) { const f = foldChar(ch); out += f.length === ch.length ? f : ch; }
+  for (const ch of s) {
+    const cc = ch.charCodeAt(0);
+    if (cc < 128) { out += cc >= 65 && cc <= 90 ? String.fromCharCode(cc + 32) : ch; continue; }   // ASCII: only lower-casing changes it
+    const f = foldChar(ch); out += f.length === ch.length ? f : ch;
+  }
   return out;
 }
 const fold1 = w => foldKeep(w).replace(/[ً-ٰٟـ֑-ׇ]/g, '');

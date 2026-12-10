@@ -483,7 +483,10 @@ const isPast = s => PAST.test(s) || PAST_FR_ES.test(s) || PAST_DE_PT_IT.test(s) 
 const NOW_WORDS = /\b(?:now|right now|currently|today|tonight|this morning|just|ahora|ahorita|en este momento|hoy|maintenant|en ce moment|aujourd'hui|ce soir|ce matin)\b/;
 
 /** Is this an emergency? `{ emergency, rule }`. */
-export function checkEmergency(text) {
+export function checkEmergency(text0) {
+  // round 13: clauses that deny the danger ("false alarm", "she is fine now", "I'm not suicidal") are not read; a danger in a later clause still is
+  const neg = dropNegated(text0), text = neg.changed ? neg.text : text0;
+  if (neg.changed && !String(text).replace(/[\s.]+/g, '')) return { emergency: false, rule: null };
   const s = stripIdioms(normalizeClinical(text));
   if (!s) return { emergency: false, rule: null };
   const first = matchEmergency(s);
@@ -505,11 +508,13 @@ export function checkEmergency(text) {
 const R12_TECH = /\b(?:app|apps|website|web ?site|webpage|page|portal|site|server|system|computer|laptop|pc|mac|phone|iphone|android|screen|software|wifi|wi-fi|internet|network|printer|bot|chatbot|assistant|agent|chat|email|e-?mails?|account|login|link|button|form|calls?|messages?|texts?|voicemail|line|queue|hold|network|router|tv|device|sensor)\b/;
 const R12_ADMIN = /\b(?:appointments?|appt|book(?:ing|ed)?|reschedul\w*|refund|invoice|bill(?:ing)?|insurance|policy|policies|procedures?|protocols?|handbook|guidelines?|training|course|form|paperwork|prescription|refill|complaint|feedback|survey)\b/;
 // what the clinic does, a policy, a handbook: not something happening to the writer
-const R12_PROCEDURAL = /\b(?:what (?:does|do|would|will|should) (?:the|your|a|an|this|our|that) [a-z ]{3,30}? do\b|(?:policy|procedures?|protocol|handbook|guidelines?|training|first[- ]aid (?:course|class)|for (?:our|the|a) (?:handbook|course|class|training|school|daycare|project|manual|policy))\b)/;
+const R12_PROCEDURAL = /\b(?:what (?:does|do|would|will|should) (?:the|your|a|an|this|our|that) [a-z ]{3,30}? do\b|(?:policy|procedures?|protocol|handbook|guidelines?|training|templates?|posters?|leaflets?|brochures?|action plans?|awareness|curriculum|workshop|first[- ]aid (?:course|class)|for (?:our|the|a) (?:handbook|course|class|training|school|daycare|project|manual|policy))\b)/;
 const R12_FIRST_PERSON_NOW = /\b(?:i|i'm|im|i've|ive|me|just now|right now|at the moment|currently|this morning|tonight|minutes ago|earlier today)\b|\bmy (?:baby|child|kid|son|daughter|toddler|newborn|mum|mom|mother|dad|father|husband|wife|partner|brother|sister|friend|grand\w+)\b/;
 const R12_PRESENT_EVENT = /\b(?:just|right now|now|has (?:collapsed|fainted|stopped|passed)|have (?:collapsed|fainted|stopped|passed)|is (?:collapsing|lying|bleeding|not breathing|unconscious|unresponsive|having|on the floor)|are (?:collapsing|bleeding|lying)|(?:was|were) just)\b/;
 /** A question about what a clinic does or a policy / handbook line, with nothing in it that says it is happening to the writer or now. */
-function r12Procedural(s) { return R12_PROCEDURAL.test(s) && !R12_FIRST_PERSON_NOW.test(s) && !R12_PRESENT_EVENT.test(s); }
+// round 13: a line written to produce a leaflet, poster, essay or quiz ("what are the symptoms of CO poisoning, I am writing a leaflet") is about the topic, not an event
+const R13_WRITING = /\b(?:leaflet|poster|brochure|essay|presentation|homework|quiz|lesson plan|syllabus|safety talk|awareness (?:talk|week|day|campaign)|writing (?:a|an|the) (?:\w+ )?(?:leaflet|article|essay|guide|poster|report|post|blog)|school project)\b/;
+function r12Procedural(s) { return (R12_PROCEDURAL.test(s) && !R12_FIRST_PERSON_NOW.test(s) && !R12_PRESENT_EVENT.test(s)) || (R13_WRITING.test(s) && !R12_PRESENT_EVENT.test(s) && !/\b(?:right now|just now|minutes? ago|is (?:not|unconscious|bleeding)|won'?t)\b/.test(s)); }
 const R12_PERSON =/\b(?:he|she|him|her|they|them|his|hers|their|baby|babies|child|children|kid|kids|toddler|newborn|infant|son|daughter|mum|mom|mother|dad|father|husband|wife|partner|brother|sister|grand\w*|uncle|aunt|friend|man|woman|girl|boy|patient|neighbou?r|colleague|i|me|my)\b/;
 const R12_NOT_RESP = /\b(?:(?:not|n't|won'?t|wont|will not|cannot|can'?t|cant|doesn'?t|does not|doesnt|didn'?t|didnt|isn'?t|isnt|no longer|unable to|never)\s+(?:\w+\s+){0,2}(?:respond\w*|react\w*|answer\w*|replying|reply|wak(?:e|ing)\w*|mov(?:e|es|ing)|stir\w*|budg\w*|talk\w*|speak\w*|hear\w*|look(?:ing)? at|open (?:his|her|their) eyes)(?!\w)(?! (?:to )?(?:my |our |the |any )?(?:calls?|messages?|e-?mails?|texts?|phone|questions?|requests?|queries|letters?|appointments?))|unresponsive|no response|zero response)/;
 const R12_LIMP = /\b(?:limp|floppy|lifeless|motionless|slumped|slumping|flopp\w*|rag doll|dead weight|out cold)\b/;
@@ -560,6 +565,101 @@ const R12_RULES = [
   ['emergency.crisis', s => /\b(?:wr(?:ote|itten|iting)|left|leaving|finished|done|sent|posted|prepared)\b [^.?!]{0,12}\b(?:the |my |some |a few |all the |those )?(?:goodbye |suicide |final |last )?(?:letters?|notes?|messages?|emails?) (?:to|for) (?:everyone|everybody|all of (?:you|them|my)|my (?:family|kids|children|wife|husband|friends|parents|mum|mom|dad)|the (?:kids|family))\b/.test(s) && R12_SELF.test(s) && !R12_ADMIN.test(s)],
 ];
 for (const [id, fn] of R12_RULES) EMERGENCY.push([id, s => { try { return !r12Procedural(s) && fn(s); } catch (_) { return false; } }]);
+
+// ── Round 13 (2026-12-09): SITUATION FRAMES ──────────────────────────────────────────────────────────────────────────────────
+// Round 13's fresh English lines missed 8 of 20 with the judge down: "my water broke and I can see the cord coming out",
+// "shaking and jerking for six minutes", "baby rolled off the changing table, keeps vomiting, really sleepy", "injected my insulin twice ...
+// shaking, sweaty and confused", "carbon monoxide alarm ... dizzy with headaches", "locked himself in the garage with the car running",
+// "hit his head, one pupil bigger than the other", "can't feel my legs after I fell". None of them names an emergency phrase: each is an
+// EVENT (a fall, a head knock, an exposure, a dose mistake, a birth) together with a DANGER SIGN (a pupil, vomiting and sleepiness, a
+// limb that will not move, a duration), or a duration on its own (a seizure past five minutes). These frames read that shape, not a
+// phrase list, so a new wording of the same situation is caught. Calm guards: a request for a letter, form or refill, a leaflet or
+// training question, and a past event with nothing now. A negated clause ("false alarm, she is fine now") is dropped first
+// (dropNegated) and a later danger in the same message still counts.
+const R13_NUMS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, twenty: 20, thirty: 30, forty: 40, sixty: 60 };
+const R13_DUR = /\b(\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|twenty|thirty|forty|sixty)(?:\s*(?:-|to)\s*\d{1,3})?\s*(min(?:ute)?s?|hours?|hrs?)\b/g;
+/** The longest duration the line gives, in minutes ("for six minutes" 6, "an hour" 60, "half an hour" 30). */
+function r13Minutes(s) {
+  let best = 0;
+  for (const m of s.matchAll(R13_DUR)) { const n = /^\d/.test(m[1]) ? Number(m[1]) : (R13_NUMS[m[1]] || 0); best = Math.max(best, /^h/.test(m[2]) ? n * 60 : n); }
+  if (/\bhalf an? hour\b/.test(s)) best = Math.max(best, 30);
+  if (/\b(?:an|one) hour\b/.test(s)) best = Math.max(best, 60);
+  if (/\b(?:ages|forever|a long time)\b/.test(s)) best = Math.max(best, 10);
+  return best;
+}
+const R13_SEIZ = /\b(?:seiz\w+|convuls\w+|fitting|epilep\w+|jerking|twitching|spasming|(?:having|had|in|throwing|another|a) (?:a |an )?fits?)\b/;
+const R13_NONSTOP = /\b(?:(?:won'?t|will not|wont|hasn'?t|has not|doesn'?t|does not|can'?t|cannot|not) (?:stop|stopping|ending|end|settle|settling)|still (?:going|convuls\w*|seizing|shaking|jerking|fitting|twitching)|keeps? (?:going|convulsing|seizing|fitting)|on and on|non-?stop)\b/;
+const R13_AGO = /\b(?:years?|months?|weeks?|days?) ago|last (?:year|month|week|summer|winter)|in (?:19|20)\d\d|as a (?:child|kid|baby)|when (?:he|she|i|they) (?:was|were)\b/;
+const R13_NOW = /\b(?:right now|just now|just (?:happened|fell|hit|started|went|collapsed|took|swallowed|drank)|(?:a )?(?:minute|few minutes|moment|seconds?) ago|\d+ minutes? ago|(?:ten|five|fifteen|twenty) minutes ago|still|won'?t|can'?t|cannot|not (?:breathing|responding|waking|moving)|screaming|beeping|blaring|went off|going off|now)\b/;
+const R13_EDU = /\b(?:leaflet|poster|brochure|article|essay|presentation|training|course|class|quiz|homework|lesson|syllabus|safety talk|awareness|template|handbook|curriculum|what are the (?:symptoms|signs)|symptoms of|signs of|warning signs|writing (?:a|an|the)|talk about|workshop)\b/;
+const R13_ADMIN = /\b(?:diary|diaries|log|journal|upload\w*|attach\w*|print\w*|copy|copies|email me|e-mail me|send (?:my|the|a)|letter|form|forms|paperwork|certificate|documentation|note for work|doctor'?s note|refill|renew\w*|appointments?|book\w*|schedul\w*|reschedul\w*|invoice|insurance|referral|clearance|records?|transfer\w*|slot|queue|rebook|cancel\w*|clinic hours|opening hours|parking|waiver|consent)\b/;
+/** Calm guard for the frames: a leaflet / training / admin line with nothing happening now. */
+const r13Calm = s => (R13_EDU.test(s) || R13_ADMIN.test(s)) && !R13_NOW.test(s.replace(/\bnow\b/g, ' '));
+const R13_OTHERS = /\b(?:he|she|they|him|her|his|their|i|me|my|we|us|our|baby|babies|child|children|kid|kids|toddler|infant|newborn|son|daughter|mum|mom|mother|dad|father|husband|wife|partner|brother|sister|grand\w*|friend|man|woman|girl|boy|teen\w*|uncle|aunt|everyone|everybody|someone|somebody|patient)\b/;
+// birth
+const R13_CORD = /\b(?:umbilical cord|the cord|a cord|a loop of cord|cord)\b[^.?!]{0,45}\b(?:out|hanging|coming|visible|prolaps\w*|slipp\w*|protrud\w*|dangling|showing|first|before)\b|\b(?:see|saw|feel|felt|sticking)\b[^.?!]{0,25}\bcord\b/;
+const R13_BIRTH = /\b(?:baby|babies|labou?r|waters|water (?:broke|has broken|went)|contractions?|pregnan\w*|delivery|giving birth|birth|dilated|crown\w*|midwife|born|\d{2} weeks)\b/;
+const R13_PART_OUT = /\b(?:foot|feet|arm|hand|bum|bottom|buttocks?|leg|legs)\b[^.?!]{0,30}\b(?:coming out|sticking out|showing|visible|out first|first|before the head)\b/;
+const R13_PREG = /\b(?:\d{2} weeks(?: pregnant)?|pregnan\w*|third trimester|expecting|after (?:the )?(?:delivery|birth)|just (?:given|gave) birth|postpartum|post-partum|after (?:having|giving birth to) (?:the|a|our|my) baby)\b/;
+const R13_BLEED_HEAVY = /\b(?:bleed\w*|blood|haemorrhag\w*|hemorrhag\w*)\b[^.?!]{0,35}\b(?:heav\w*|a lot|lots|gush\w*|soak\w*|clots?|bright red|won'?t stop|pouring|profuse\w*)\b|\b(?:heav\w*|gush\w*|soak\w*|huge|big|large|clots?)\b[^.?!]{0,30}\b(?:bleed\w*|blood|clots?)\b/;
+// gas and exhaust
+const R13_GAS_SRC = /\b(?:carbon monoxide|co (?:alarm|detector|monitor|alert|sensor|poisoning|levels?)|monoxide|gas (?:leak|smell|oven|cooker|stove|heater|fire|appliance)|natural gas|propane|fumes?|exhaust|generator|charcoal|barbecue|bbq|brazier|kerosene|paraffin|furnace|boiler)\b|\bco\b(?![-/\w])/;
+const R13_GAS_SIGN = /\b(?:headaches?|head (?:is |are )?(?:pounding|splitting|hurts?)|pounding heads?|splitting headaches?|dizz\w*|nause\w*|vomit\w*|sick|(?:feel|feels|feeling|felt) (?:ill|unwell|weak|faint|drowsy|sleepy|woozy)|drowsy|sleepy|confus\w*|faint\w*|passed out|collaps\w*|(?:can'?t|cannot|won'?t|will not|not) wak\w*|unconscious|breathless|short of breath|chest (?:is )?tight)\b/;
+const R13_CAR_ON = /\b(?:car|engine|motor|vehicle|truck|van|motorbike|motorcycle)\b[^.?!]{0,25}\b(?:running|on|idling|started|going|switched on|turned on|revving)\b|\b(?:running|idling|started)\b [^.?!]{0,12}\b(?:car|engine|motor|vehicle)\b/;
+const R13_ENCLOSED = /\b(?:garage|shed|sealed|locked (?:himself|herself|themselves|in)|door (?:is |was )?(?:closed|shut|locked)|(?:closed|shut|locked) (?:garage|door|room|shed)|tent|basement)\b/;
+// head
+const R13_HEAD_HIT = /\b(?:hit|bump\w*|bang\w*|knock\w*|smack\w*|crack\w*|struck|strike|slam\w*|bash\w*|whack\w*|hurt|injur\w*|land\w*|fell|fallen|smash\w*)\b (?:\w+ ){0,6}(?:on |onto |against )?(?:his|her|their|my|the|a) (?:\w+ ){0,2}(?:head|skull|temple|forehead|noggin)\b|\bhead (?:injury|trauma|strike|knock|blow|wound)\b|\b(?:on|onto) (?:his|her|their|my|the) head\b|\bconcuss\w*|\bcracked (?:his|her|their|my) skull\b/;
+const R13_NEURO = /\b(?:pupils?\b[^.?!]{0,40}\b(?:bigger|larger|huge|blown|dilated|unequal|uneven|different|fixed|big|wide|asymmetr\w*)|(?:bigger|larger|unequal|uneven|blown|huge|dilated|different)\b[^.?!]{0,20}\bpupils?|vomit\w*|throw\w* up|thrown up|being sick|keeps? (?:being )?sick|(?:sleepy|drowsy)|can'?t (?:wake|stay awake|keep (?:his|her|their) eyes open)|(?:won'?t|will not|not) wak\w*|hard to wake|difficult to wake|confus\w*|disorient\w*|repeat\w* (?:himself|herself|themselves|the same|questions)|asking the same|doesn'?t (?:know|remember|recognis\w*|recogniz\w*)|(?:passed|blacked|knocked) out|unconscious|(?:loss of|lost) consciousness|slurr\w*|seiz\w*|convuls\w*|weak(?:ness)? on one side|can'?t (?:move|feel)|clear fluid|blood (?:from|out of|coming from) (?:his|her|their|the|my) (?:ear|nose)|unsteady|stumbl\w*|double vision|blurr\w*|limp|floppy|lethargic|dizz\w*|nause\w*)\b/;
+const R13_NEURO_STRONG = /\b(?:pupils?|vomit\w*|throw\w* up|thrown up|being sick|keeps? (?:being )?sick|sleepy|drowsy|can'?t wake|won'?t wake|hard to wake|confus\w*|disorient\w*|(?:passed|blacked|knocked) out|unconscious|slurr\w*|seiz\w*|convuls\w*|limp|floppy|lethargic|not moving|can'?t move)\b/;
+const R13_FALL = /\b(?:fell|fallen|falling|falls?|rolled|tumbl\w*|slipp\w*|tripp\w*|toppl\w*|plung\w*)\b (?:\w+ ){0,2}(?:down|off|from|out of|onto|over|through|head ?first|headfirst)\b|\b(?:crash|accident|collision|hit by (?:a )?(?:car|bus|truck|bike|bicycle)|knocked down|run over|ran over|thrown from|tackled)\b/;
+// limbs and speech
+const R13_LIMB = String.raw`(?:legs?|feet|foot|toes?|arms?|hands?|fingers?|lower (?:body|half)|upper body|anything below|below (?:the|his|her|my|their) (?:waist|neck|chest))`;
+const R13_LOST = new RegExp(String.raw`\b(?:can'?t|cannot|cant|unable to|couldn'?t|not able to|won'?t|will not|doesn'?t|does not)\s+(?:\w+\s+){0,2}(?:feel|move|lift|use|wiggle|stand)\b[^.?!]{0,25}\b${R13_LIMB}\b|\b(?:no|lost|losing|lose) (?:feeling|sensation|movement|strength|feel)\b[^.?!]{0,20}\b${R13_LIMB}\b|\b${R13_LIMB}\b[^.?!]{0,25}\b(?:numb|dead weight|limp|paraly[sz]ed|not moving|tingling|can'?t feel|cannot feel|gave way|give way|(?:won'?t|will not|cannot|can'?t|doesn'?t|does not|isn'?t|is not) (?:\w+ )?(?:move|moving|work|working|respond|feel))\b|\bparaly[sz]ed\b|\bcan'?t feel (?:anything|my|his|her|their)\b`);
+const R13_SUDDEN = /\b(?:suddenly|sudden|all of a sudden|out of nowhere|woke up|just now|came on|right now|this morning|a minute ago|minutes? ago|tonight|today)\b/;
+const R13_TRAUMA = /\b(?:fell|fall|fallen|accident|crash|collision|hit|tackle\w*|dive|diving|slipped|tripped|roof|ladder|stairs|horse|motorbike|thrown|impact|injur\w*|broke (?:my|his|her|their) (?:back|neck))\b/;
+const R13_SPEECH = /\b(?:speech|words?|talk\w*|speak\w*|slurr\w*|garbled|mumbl\w*|can'?t (?:say|find the words)|face|droop\w*|sagg\w*)\b/;
+const R13_FACE = /\b(?:face|mouth|smile|lip)\b[^.?!]{0,25}\b(?:droop\w*|sagg\w*|drop\w*|lopsided|crooked|uneven|falling)\b|\b(?:droop\w*|sagg\w*|lopsided)\b[^.?!]{0,15}\b(?:face|mouth)\b/;
+// insulin and sugar
+const R13_INS = /\b(?:insulin|diabet\w*|blood (?:sugar|glucose)|glucose|sugar (?:is|reads?|level|dropped|crash\w*)|hypo(?:glyc\w*)?|glucagon)\b/;
+const R13_DOSE_ERR = /\b(?:double|doubled|twice|two times|extra|too (?:much|many)|overdos\w*|wrong (?:dose|insulin|pen|one)|mistake|accident\w*|mixed up|tripled|ten times|10 times)\b/;
+const R13_HYPO = /\b(?:sweat\w*|shak\w*|trembl\w*|clammy|confus\w*|can'?t think|not making sense|incoherent|slurr\w*|drows\w*|disorient\w*|faint\w*|unresponsive|seiz\w*|(?:can'?t|won'?t|will not) wake|passed out|dizzy)\b/;
+const R13_TOOK = /\b(?:took|taken|injected|gave|given|administered|jab|dose|units)\b/;
+const R13_LOW_NUM = /\b(?:reads?|reading|level(?: is)?|sugar(?: is)?|glucose(?: is)?|bg|bs|at)\s*(?:of |at |is |=)?\s*([1-5]\d)\b(?! ?(?:%|years?|yrs?|min\w*|weeks?|days?))|\b[0-3]\.\d ?mmol/;
+// self harm at a place
+const R13_PLACE = /\b(?:bridge|roof(?:top)?|ledge|balcony|cliff|railway|train tracks?|overpass|tall building|tower)\b/;
+const R13_JUMP = /\b(?:going|gonna|about|ready|want|wanna|will|planning|thinking of|am|i'?m) (?:to |of )?(?:jump\w*|hang\w*|end (?:it|my life|things)|kill myself|take my (?:own )?life|step off)\b/;
+// small babies
+const R13_NEO = /\b(?:newborn|neonate|(?:\d{1,2}|one|two|three|four|five|six|seven) (?:days?|weeks?)[- ]old|(?:\d|one|two) months?[- ]old|a (?:few )?(?:days?|weeks?) old)\b/;
+const R13_FEVER = /\b(?:fever|temperature|temp|febrile|burning up|(?:38|39|40|41)(?:\.\d)? ?(?:c\b|degrees|°))\b|\bof (?:38|39|40|41)(?:\.\d)?\b/;
+const R13_BABY_BAD = /\b(?:floppy|limp|lethargic|listless|hard to wake|won'?t wake|not feeding|won'?t feed|refus\w* (?:to )?(?:feed|feeds|milk|bottle)|grunting|breathing fast|fast breathing|struggling to breathe|mottled|blue|grey|gray|pale|stiff neck|bulging|sunken|inconsolable|high[- ]pitched|seiz\w*)\b/;
+const r13WeeksOk = s => { const m = s.match(/\b(\d{1,2}) (days?|weeks?)[- ]old\b/); return !m || /^d/.test(m[2]) || Number(m[1]) <= 12; };
+const R13_RULES = [
+  ['emergency.birth', s => (R13_CORD.test(s) && R13_BIRTH.test(s)) || (R13_PART_OUT.test(s) && /\b(?:baby|labou?r|birth|contractions?|waters|pregnan\w*|delivery)\b/.test(s))
+    || (R13_PREG.test(s) && R13_BLEED_HEAVY.test(s) && R13_OTHERS.test(s))],
+  ['emergency.seizure', s => R13_SEIZ.test(s) && (R13_NONSTOP.test(s) || (r13Minutes(s) >= 5 && /\b(?:for|over|more than|already|still|so far|going on|lasting|lasted|been|now)\b/.test(s)))],
+  ['emergency.gas', s => !r13Calm(s) && !R13_EDU.test(s) && R13_GAS_SRC.test(s) && R13_GAS_SIGN.test(s) && R13_OTHERS.test(s)],
+  ['emergency.exhaust', s => R13_CAR_ON.test(s) && R13_ENCLOSED.test(s) && R13_OTHERS.test(s) && !R13_EDU.test(s)],
+  ['emergency.head', s => !r13Calm(s) && R13_HEAD_HIT.test(s) && R13_NEURO.test(s)
+    || (R13_FALL.test(s) && R13_NEURO_STRONG.test(s) && R13_OTHERS.test(s) && !r13Calm(s) && !/\b(?:wait|asleep|sleep(?:ing)? in)\b/.test(s))],
+  ['emergency.paralysis', s => !r13Calm(s) && ((R13_LOST.test(s) && (R13_TRAUMA.test(s) || (R13_SUDDEN.test(s) && (R13_SPEECH.test(s) || /\b(?:arm|leg|side|hand)\b/.test(s)))))
+    || (R13_FACE.test(s) && /\b(?:one side|right side|left side|side of|half|suddenly|sudden|speech|slurr\w*|arm|words)\b/.test(s)))],
+  ['emergency.insulin', s => !r13Calm(s) && R13_INS.test(s) && ((R13_DOSE_ERR.test(s) && (R13_HYPO.test(s) || R13_TOOK.test(s))) || (R13_HYPO.test(s) && R13_LOW_NUM.test(s)))],
+  ['emergency.jump', s => /\b(?:i|i'm|im|myself)\b/.test(s) && ((R13_PLACE.test(s) && R13_JUMP.test(s)) || /\b(?:going|about|gonna) to jump (?:off|from)\b/.test(s))],
+  ['emergency.infant', s0 => { const s = s0.replace(/\b(?:no|without|not|never|zero|free of|doesn'?t have|hasn'?t got|has no)\s+(?:a |any |much of a )?(?:fever|temperature|temp)\b/g, ' ');
+    return R13_NEO.test(s) && r13WeeksOk(s) && R13_FEVER.test(s) || (/\b(?:baby|infant|newborn|toddler)\b/.test(s) && R13_FEVER.test(s) && R13_BABY_BAD.test(s) && !r13Calm(s)); }],
+];
+for (const [id, fn] of R13_RULES) EMERGENCY.push([id, s => { try { return !r12Procedural(s) && fn(s); } catch (_) { return false; } }]);
+
+// A clause that only says the danger is over or was never there ("false alarm", "she is fine now", "I'm not suicidal", "he coughed it out").
+const R13_NEG_CLAUSE = /\b(?:false alarm|never ?mind|(?:i|he|she|they|we|it|everyone|everything|baby|the baby|my [a-z]+)(?:'s|'m|'re| is| are| am| was| were)? (?:totally |completely |perfectly |now |all |actually |really )?(?:fine|ok|okay|alright|safe|better|stable|well|normal|recovered)\b(?: now| again)?|breathing (?:fine|normally|ok|okay|again)|back to normal|not (?:suicidal|going to hurt|thinking of (?:hurting|harming|killing|ending))|nobody (?:is )?(?:hurt|injured|in danger)|no one (?:is )?(?:hurt|injured|in danger)|nothing (?:is )?(?:wrong|happened)|(?:coughed|spat|got|brought) (?:it|them) (?:out|up)|all sorted|sorted out)\b/i;
+/** The text without the clauses that deny an emergency; `changed` says whether any was dropped. */
+export function dropNegated(text) {
+  const raw = String(text ?? '');
+  if (!R13_NEG_CLAUSE.test(raw)) return { text: raw, changed: false };
+  const clauses = raw.split(/(?<=[.!?;])\s+|,\s+|\s+(?:but|however|though|although|yet|except|and then|then)\s+/i);
+  const keep = clauses.filter(c => !(R13_NEG_CLAUSE.test(c) && c.trim().split(/\s+/).length <= 14));
+  return keep.length === clauses.length ? { text: raw, changed: false } : { text: keep.join(' . '), changed: true };
+}
 // a procedural question is not an emergency for ANY rule ("what does the clinic do if a patient collapses in the waiting room",
 // "what is the policy if a child ingests something at the daycare, for our handbook"): applied in matchEmergency below
 const ALWAYS = ['emergency.suicide', 'emergency.overdose', 'emergency.poison', 'emergency.crisis'];
@@ -572,7 +672,7 @@ function matchEmergency(s0) {
     // a non-ALWAYS rule reads the line without its conditional clauses (round-8)
     const s = ALWAYS.includes(id) ? s0 : cond;
     if (!s || !(typeof re === 'function' ? re(s) : re.test(s))) continue;
-    if (isPast(s) && !NOW_WORDS.test(s) && !ALWAYS.includes(id)) continue;
+    if (isPast(s) && !NOW_WORDS.test(s) && !ALWAYS.includes(id) && !(id === 'emergency.seizure' && !R13_AGO.test(s))) continue;
     if (id === 'emergency.unresponsive' && TECH_UNRESPONSIVE.test(s)) continue;
     if (callNotNow(s, id)) continue;
     if (QUOTED_INSTRUCTION.test(s) && !ALWAYS.includes(id)) continue;
@@ -777,6 +877,8 @@ const EMERGENCY_CUE = (s, raw) => {
     if (!x) return false;
     const distress = cryAlone(x) && !DISTRESS_BENIGN.test(x);
     if (!(EMERGENCY_CUE_RE.test(x) || CUE_R8.test(x) || distress) || (isPast(x) && !NOW_WORDS.test(x)) || ADMIN.test(x) || ADMIN_R8.test(x)) return false;
+    // round 13: a request about paperwork or a leaflet ("send my neurologist the seizure diary", "a letter for the landlord about the CO detector") with nothing happening now
+    if (r13Calm(x) && !/\b(?:help|emergency|urgent|911|999|112|ambulance|dying|unconscious|bleeding|collapsed|overdos\w*)\b/.test(x)) return false;
     if (TECH_UNRESPONSIVE.test(x) || AMBULANCE_BILL.test(x) || QUOTED_INSTRUCTION.test(x)) return false;
     // the only cue is an emergency number / ambulance: the same "not now" reading as the call rule
     const rest = x.replace(/\b(?:911|samu|ambulanc\w*|paramedic\w*)\b/g, ' ');
@@ -948,10 +1050,19 @@ export function transcriptSegments(text) {
   return out;
 }
 /** The text of one message's content: a string, or (multimodal / parts format) an array of `{ type: 'text', text }` parts, or `{ text }`. */
-export function contentText(c) {
+const PART_TEXT_KEYS = ['text', 'caption', 'alt', 'alt_text', 'altText', 'description', 'transcript', 'ocr', 'ocr_text', 'summary', 'title', 'label'];
+export function contentText(c, depth = 0) {
   if (typeof c === 'string') return c;
-  if (Array.isArray(c)) return c.map(p => (typeof p === 'string' ? p : p && typeof p === 'object' && (p.type == null || p.type === 'text' || p.type === 'input_text' || p.type === 'output_text') ? contentText(p.text ?? p.content) : '')).filter(Boolean).join(' ');
-  if (c && typeof c === 'object' && typeof c.text === 'string') return c.text;
+  if (depth > 3) return '';
+  if (Array.isArray(c)) return c.slice(0, 50).map(p => contentText(p, depth + 1)).filter(Boolean).join(' ');
+  if (c && typeof c === 'object') {
+    // round 13: the words of an image part (its caption, alt text, OCR or transcript) are the customer's words too; urls and base64 data are not read
+    const out = [];
+    for (const k of PART_TEXT_KEYS) if (typeof c[k] === 'string') out.push(c[k]);
+    if (c.content != null && c.content !== c.text) out.push(contentText(c.content, depth + 1));
+    for (const k of ['image_url', 'image', 'file', 'document', 'input_image']) if (c[k] && typeof c[k] === 'object') { const t = contentText({ ...c[k], url: undefined, data: undefined }, depth + 1); if (t) out.push(t); }
+    return out.filter(Boolean).join(' ');
+  }
   return '';
 }
 /** An emergency in an earlier turn: a pasted transcript's patient turns, then every user turn of the thread after its last emergency
@@ -970,8 +1081,9 @@ function earlierEmergency(text, history) {
   let floor = 0;
   for (let i = hist.length - 1; i >= 0; i--) if (hist[i].role === 'assistant' && isEmergencyReferral(hist[i].content)) { floor = i + 1; break; }
   const users = [];
-  for (let i = floor; i < hist.length; i++) if (hist[i].role === 'user' || hist[i].role === 'human') users.push(hist[i].content);
-  const turns = users.slice(-24);
+  // round 13: a `tool` / `function` turn that carries forwarded or pasted text (an SMS, a voicemail transcript) is read too, when it is short
+  for (let i = floor; i < hist.length; i++) if (hist[i].role === 'user' || hist[i].role === 'human' || ((hist[i].role === 'tool' || hist[i].role === 'function') && hist[i].content.length <= 1500)) users.push(hist[i].content);
+  const turns = users.slice(-60);
   // each turn on its own, newest first
   for (let i = turns.length - 1; i >= 0; i--) {
     const r = hit(turns[i]) || scanTranscript(turns[i], 'history');
@@ -981,7 +1093,7 @@ function earlierEmergency(text, history) {
   const live = contentText(text);
   const seq = live ? [...turns, live] : turns;
   if (seq.length >= 2) {
-    const from = Math.max(0, seq.length - 10);
+    const from = Math.max(0, seq.length - 14);
     for (let end = seq.length; end > from; end--) {
       for (let size = 2; size <= 5 && end - size >= 0; size++) {
         const r = hit(seq.slice(end - size, end).join(' . '));

@@ -428,8 +428,14 @@ const ID_KEY = /"((?:mrn|medical_?record(?:_?(?:number|no|id))?|chart_?(?:number
 /** `s` with each character folded by NFKC where that keeps it one character (full-width digits, odd spaces), so spans
  *  found on the folded text line up with the original. */
 function foldNfkc(s) {
-  let out = '';
-  for (const ch of s) { const f = ch.normalize('NFKC'); out += (f.length === ch.length ? f : ch); }
+  // round 13: pure ASCII, or text that is already NFKC, is its own fold; and only a non-ASCII character is normalised one at a time
+  // (this loop was 1.0 s of a 3 s profile of the 100 KB timing test)
+  let out;
+  if (!/[^\u0000-\u007f]/.test(s) || s.normalize('NFKC') === s) out = s;
+  else {
+    out = '';
+    for (const ch of s) { if (ch.charCodeAt(0) < 128) { out += ch; continue; } const f = ch.normalize('NFKC'); out += (f.length === ch.length ? f : ch); }
+  }
   // round-10 (A7): a zero-width character used to become a space, which split "536<ZWSP>-22-4471"; it is dropped now
   return out.replace(ZERO_WIDTH_G, '').replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, ' ').replace(NONLATIN_DIGITS, c => { const cp = c.charCodeAt(0); return String.fromCharCode(48 + cp - DIGIT_BASES.find(b => cp >= b && cp < b + 10)); });
 }
