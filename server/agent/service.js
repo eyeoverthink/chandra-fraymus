@@ -413,7 +413,10 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
         && (!tool.name.startsWith('tasks.')||tool.scheduledReadOnly===true) && (tool.name!=='code.run'||Boolean(codeExecutor)));
       // Append newly activated definitions rather than reordering prior ones: the
       // Responses adapter assigns native aliases by position in this array.
-      const available = metadata.tools ? wireTools.filter(wire => allowedDefinition(tools.get(wire.function.name)) && (!tools.get(wire.function.name).group || selectedGroups.has(tools.get(wire.function.name).group))) : [];
+      // App builds see only workspace.* tools: with memory.remember on offer, qwen3-coder:30b spent ~12 min of a 70-min bench
+      // filing "milestone_1_complete", "..._final", "..._final_summary" notes after its work was done (2026-12-10).
+      const appOnly = wire => request.budgetProfile !== 'app' || wire.function.name.startsWith('workspace.');
+      const available = metadata.tools ? wireTools.filter(wire => appOnly(wire) && allowedDefinition(tools.get(wire.function.name)) && (!tools.get(wire.function.name).group || selectedGroups.has(tools.get(wire.function.name).group))) : [];
       const availableNames = new Set(available.map(wire => wire.function.name));
       const enableToolGroup = group => {
         active(id, signal);
@@ -422,7 +425,7 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
         if(![...tools.values()].some(tool=>tool.group===group&&allowedDefinition(tool)))fail('scheduled_tool_denied','This tool group has no permitted scheduled definitions');
         const alreadyEnabled = selectedGroups.has(group);
         selectedGroups.add(group);
-        for (const wire of wireTools) if (allowedDefinition(tools.get(wire.function.name)) && tools.get(wire.function.name).group === group && !availableNames.has(wire.function.name)) { available.push(wire); availableNames.add(wire.function.name); }
+        for (const wire of wireTools) if (appOnly(wire) && allowedDefinition(tools.get(wire.function.name)) && tools.get(wire.function.name).group === group && !availableNames.has(wire.function.name)) { available.push(wire); availableNames.add(wire.function.name); }
         return { group, enabled: true, tools: [...tools.values()].filter(tool => tool.group === group && allowedDefinition(tool)).map(tool => tool.name), alreadyEnabled };
       };
       const { message: currentMessage, imageEstimate: initialImageEstimate } = await resolveInput(request, run, signal, metadata, available);
