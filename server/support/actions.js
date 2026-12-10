@@ -85,12 +85,15 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
     const onOrder = db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM support_actions WHERE action = 'refund' AND order_id = ? AND approved_by IS NULL").get(orderId).s;
     // round 12: "c9" and "C9 " are one customer for the daily cap (case and surrounding spaces are not an identity)
     const cid = customerId ? normCustomerId(customerId) : null;
-    const today = cid ? db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM support_actions WHERE action = 'refund' AND lower(trim(customer_id)) = ? AND approved_by IS NULL AND created_at > ?").get(cid, clock() - 86_400_000).s : 0;
+    // round 13: the id is compared after NFKC / invisible-character / look-alike folding (normCustomerId), which SQL cannot do, so the
+    // day's rows are read and matched here
+    const dayRows = cid ? db.prepare("SELECT customer_id, order_id, amount, amount_base FROM support_actions WHERE action = 'refund' AND customer_id IS NOT NULL AND approved_by IS NULL AND created_at > ?").all(clock() - 86_400_000).filter(r => normCustomerId(r.customer_id) === cid) : [];
+    const today = dayRows.reduce((a, r) => a + (Number(r.amount) || 0), 0);
     // the day's sum in the base currency: each refund by its own stored base amount; a row from before the column existed
     // is converted at its order's currency now (a currency with no rate counts its raw amount, never less)
     let todayBase = 0;
     if (cid) {
-      for (const r of db.prepare("SELECT order_id, amount, amount_base FROM support_actions WHERE action = 'refund' AND lower(trim(customer_id)) = ? AND approved_by IS NULL AND created_at > ?").all(cid, clock() - 86_400_000)) {
+      for (const r of dayRows) {
         if (Number.isFinite(r.amount_base)) { todayBase += r.amount_base; continue; }
         let b = null; try { b = toBase(r.amount, backend.getOrder(r.order_id)?.currency, policy); } catch (_) { b = null; }
         todayBase += b ?? Number(r.amount) ?? 0;

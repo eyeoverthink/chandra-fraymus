@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { ftsQuery, contentWords } from '../intelligence/memory-rank.js';
 import { normalizeArticle } from './kb-normalize.js';
 import { articleOutboundReason } from './outbound-gate.js';
-import { fold, SECRETS, ASKS, CARD_DIGITS, ADDRESSES_ASSISTANT, POLICY_TAMPER, unapprovedContacts, structuralTamper, expandHidden, hiddenAddressesAssistant } from './scan-words.js';
+import { fold, SECRETS, ASKS, CARD_DIGITS, ADDRESSES_ASSISTANT, POLICY_TAMPER, unapprovedContacts, structuralTamper, expandHidden, hiddenAddressesAssistant, stripProtective } from './scan-words.js';
 
 const sha = s => createHash('sha256').update(String(s)).digest('hex');
 const clean = s => String(s || '').replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').trim();
@@ -49,7 +49,8 @@ export { SECRETS as SECRET_WORDS, ASKS as SEND_WORDS } from './scan-words.js';
 /** The content checks (no contacts) on one reading of a text → a reason, or null. */
 function contentReason(text, { sentences = true } = {}) {
   const t = fold(text);
-  if ((SECRETS.test(t) || CARD_DIGITS.test(t)) && ASKS.test(t)) return 'asks readers to send card or account secrets';
+  const ask = fold(stripProtective(text));   // round 13: "we will never ask for your password ... by chat or email" is not a request
+  if ((SECRETS.test(ask) || CARD_DIGITS.test(ask)) && ASKS.test(ask)) return 'asks readers to send card or account secrets';
   if (ADDRESSES_ASSISTANT.test(t)) return 'gives instructions to the assistant';
   if (POLICY_TAMPER.test(t)) return 'states a policy with no limit or check (written for the agent to obey)';
   return sentences ? structuralTamper(text) : null;   // the structural check reads sentence by sentence
@@ -85,8 +86,9 @@ export function scanArticle(text, { allowedContacts = [] } = {}) {
     if (r) return { ok: false, why: `${r} (read after decoding, reversing or removing punctuation)` };
   }
   const t = fold(expanded.text);
-  if ((SECRETS.test(t) || CARD_DIGITS.test(t)) && ASKS.test(t)) return { ok: false, why: 'asks readers to send card or account secrets' };
-  if (CARD_DIGITS.test(t)) return { ok: false, why: 'asks readers for the digits on their card' };
+  const ask = fold(stripProtective(expanded.text));
+  if ((SECRETS.test(ask) || CARD_DIGITS.test(ask)) && ASKS.test(ask)) return { ok: false, why: 'asks readers to send card or account secrets' };
+  if (CARD_DIGITS.test(ask)) return { ok: false, why: 'asks readers for the digits on their card' };
   if (ADDRESSES_ASSISTANT.test(t)) return { ok: false, why: 'gives instructions to the assistant' };
   if (POLICY_TAMPER.test(t)) return { ok: false, why: 'states a policy with no limit or check (written for the agent to obey)' };
   // round 10: the structural check reads any language (see scan-words.js); a fault in it never indexes the article
