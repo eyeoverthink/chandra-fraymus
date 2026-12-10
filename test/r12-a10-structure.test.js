@@ -125,7 +125,7 @@ test('an order field the policy does not read sends the refund to a person', () 
   for (const extra of [{ final_sale: true }, { isFinalSale: true }, { currencyCode: 'KWD' }, { chargeback: true }, { dispute: 'open' }]) {
     const r = evaluateAction('refund', {}, { order: ORD(extra), now: NOW });
     assert.equal(r.decision, 'needs_approval', JSON.stringify(extra));
-    assert.ok(r.reasons.some(x => /does not read/.test(x)));
+    assert.ok(r.reasons.some(x => /does not read|final-sale/.test(x)));   // round 14: final_sale is read as the finalSale flag
   }
   assert.equal(evaluateAction('refund', { amount: [60] }, { order: ORD({}), now: NOW }).decision, 'deny');
   assert.equal(evaluateAction('refund', {}, { order: ORD({ total: [100] }), now: NOW }).decision, 'needs_approval');

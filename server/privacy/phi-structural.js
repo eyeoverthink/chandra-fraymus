@@ -266,7 +266,7 @@ function datesAfterBirth(s, f, out) {
 // ── 3. names ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 // Cues for scripts without capital letters. After one, the next words are a name (never more than three; up to five when a
 // particle such as Arabic "bin" joins them).
-const UNCASED_CUES = `रोगी मरीज मरीज़ नाम পেশেন্ট রোগী রোগীর নাম நோயாளி பெயர் პაციენტი სახელი המטופל מטופל מטופלת שם שמי بیمار مریض اسم نام اسمي اسمه ታካሚ អ្នកជំងឺ လူနာ රෝගියා દર્દી రోగి ರೋಗಿ രോഗി ਮਰੀਜ਼ पेशेंट श्री श्रीमती सुश्री`.split(/\s+/).filter(Boolean);
+const UNCASED_CUES = `रोगी मरीज मरीज़ नाम পেশেন্ট রোগী রোগীর নাম நோயாளி பெயர் პაციენტი სახელი המטופל המטופלת מטופל מטופלת שם שמי بیمار مریض اسم نام اسمي اسمه ታካሚ អ្នកជំងឺ လူနာ රෝගියා દર્દી రోగి ರೋಗಿ രോഗി ਮਰੀਜ਼ पेशेंट श्री श्रीमती सुश्री`.split(/\s+/).filter(Boolean);
 const UNCASED_CUE_RE = new RegExp(`(?<![\\p{L}\\p{M}])(?:${[...new Set(UNCASED_CUES)].sort((a, b) => b.length - a.length).join('|')})(?![\\p{L}\\p{M}])`, 'gu');
 // Thai (and similar) write no spaces, so the cue may be glued to the next word
 const NOSPACE_CUE_RE = /(?:ผู้ป่วย|คนไข้|ผมชื่อ|ฉันชื่อ|ดิฉันชื่อ|ชื่อ)/gu;
@@ -424,7 +424,7 @@ function diagnoses(s, f, out) {
  * Structural spans for `s` (NFKC-folded text, digits already 0-9): labelled identifiers, birth dates, names after a cue,
  * and (phi mode) diagnoses. `common` is the seal's set of common words (never a name).
  */
-export function structuralSpans(s, { mode = 'pii', names = true, common = new Set() } = {}) {
+export function structuralSpans(s, { mode = 'pii', names = true, common = new Set(), formats = true } = {}) {
   const out = [];
   if (!s || s.length < 3) return out;
   const f = foldKeep(s);
@@ -432,7 +432,358 @@ export function structuralSpans(s, { mode = 'pii', names = true, common = new Se
   labelledIds(s, g, out);
   datesAfterBirth(s, g, out);
   emails(s, out);
+  if (formats) try { formatSpans(s, g, out, { names, common }); } catch (_) { /* a fault in the format readers never stops the seal */ }
   if (names) { uncasedNameAfterCue(s, out); latinNamesAfterCue(s, out, common); particleRuns(s, out, common); }
   if (mode === 'phi') diagnoses(s, g, out);
   return out;
+}
+
+// ── 5. FORMATS: detect the format first, then seal by FIELD POSITION (round 14, 2026-12-09) ─────────────────────────────────
+// Round 14 found that an HL7 PID segment, a FHIR Patient, a patient table, a URL with ?name= and a file called
+// Discharge_Summary_<Name>.pdf leaked name, MRN and birth date: no word in them says "patient" or "born", the position does.
+// So these readers do not look for words in a value; they recognise the container (HL7 v2 segments, FHIR JSON, a table whose header
+// names a PHI column, a URL query, a file name) and seal what sits where PHI sits there, whatever language or script the value is in.
+// Every reader is a bounded linear scan behind a cheap precheck.
+const push = (out, start, end, type, s) => { while (start < end && /\s/.test(s[start])) start++; while (end > start && /\s/.test(s[end - 1])) end--; if (end > start) out.push({ start, end, type, value: s.slice(start, end), positional: true }); };
+
+// --- HL7 v2 --------------------------------------------------------------------------------------------------------------
+// A segment is "NAME|field|field|...". Fields are numbered from 1 after the segment name (PID-3 is the third). Inside a field
+// ~ separates repeats, ^ components, & subcomponents. Datatypes by position: CX identifier, XPN name, XAD address, XTN phone,
+// TS date. SAFE positions carry codes (sex, marital status, set id ...), never identity; every other non-empty field of PID,
+// NK1 and GT1 is sealed (positions this reader does not know are sealed whole: unknown means sealed, not kept).
+const HL7_SEG = /(?<![\p{L}\p{N}])(PID|PD1|NK1|GT1|IN1|IN2|PV1|PV2|MSH|EVN|ORC|OBR|OBX|DG1|SCH|AIG|AIL|NTE)\|/gu;
+const HL7_TYPES = {
+  PID: { CX: [2, 3, 4, 18, 21], XPN: [5, 6, 9], XAD: [11, 39], XTN: [13, 14], TS: [7, 29], SAFE: [1, 8, 10, 12, 15, 16, 17, 22, 24, 25, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36], ALL: true },
+  NK1: { XPN: [2], XAD: [4], XTN: [5, 6], TS: [16], CX: [33], SAFE: [1, 3, 7, 14, 15], ALL: true },
+  GT1: { CX: [2], XPN: [3, 4], XAD: [5], XTN: [6, 7], TS: [8], SAFE: [1, 9, 10, 11], ALL: true },
+  IN1: { XPN: [16], TS: [18], XAD: [19], CX: [36, 49], POS: [8] },
+  IN2: { CX: [1, 2], POS: [] },
+  PV1: { CX: [19, 50], POS: [] },
+};
+function hl7Components(s, a, b, kind, out) {
+  // field text s[a,b): repeats ~, components ^, subcomponents &
+  let ra = a;
+  const seg = (x, y, f) => { for (let i = x; i <= y; i++) if (i === y || s[i] === '^') { f(x, i); x = i + 1; } };
+  const reps = []; for (let i = a; i <= b; i++) if (i === b || s[i] === '~') { reps.push([ra, i]); ra = i + 1; }
+  for (const [x, y] of reps) {
+    let k = 0;
+    const comps = []; seg(x, y, (p, q) => comps.push([p, q]));
+    for (const [p, q] of comps) {
+      k++;
+      if (q <= p) continue;
+      switch (kind) {
+        case 'CX': if (k === 1) push(out, p, q, 'MRN', s); break;
+        case 'XPN': if (k <= 6 && k !== 7) push(out, p, q, 'NAME', s); break;
+        case 'XAD': if ([1, 2, 3, 5, 8, 9].includes(k)) push(out, p, q, 'ADDRESS', s); break;
+        case 'XTN': if (k === 4) push(out, p, q, 'EMAIL', s); else if ([1, 6, 7, 8].includes(k)) push(out, p, q, 'PHONE', s); break;
+        case 'TS': if (k === 1) push(out, p, q, 'DOB', s); break;
+        default: push(out, p, q, 'ID', s);
+      }
+    }
+  }
+}
+function hl7(s, out) {
+  if (!s.includes('|')) return;
+  const starts = [];
+  for (const m of s.matchAll(HL7_SEG)) starts.push({ i: m.index, name: m[1] });
+  if (!starts.length) return;
+  for (let n = 0; n < starts.length; n++) {
+    const { i, name } = starts[n];
+    const spec = HL7_TYPES[name];
+    if (!spec) continue;
+    let end = s.length;
+    for (let k = i; k < s.length && k < i + 4000; k++) if (s[k] === '\r' || s[k] === '\n') { end = k; break; }
+    if (n + 1 < starts.length && starts[n + 1].i < end) end = starts[n + 1].i;
+    if (end > i + 4000) end = i + 4000;
+    // fields
+    let fa = i + name.length + 1, num = 1;
+    for (let k = fa; k <= end; k++) {
+      if (k === end || s[k] === '|') {
+        if (k > fa) {
+          const kindOf = Object.keys(spec).find(t => ['CX', 'XPN', 'XAD', 'XTN', 'TS'].includes(t) && spec[t].includes(num));
+          if (kindOf) hl7Components(s, fa, k, kindOf, out);
+          else if (spec.ALL && !(spec.SAFE || []).includes(num)) hl7Components(s, fa, k, 'RAW', out);
+          else if (spec.POS && spec.POS.includes(num)) hl7Components(s, fa, k, 'RAW', out);
+        }
+        fa = k + 1; num++;
+      }
+    }
+  }
+}
+
+// --- FHIR JSON -----------------------------------------------------------------------------------------------------------
+// A small JSON tokenizer (it tolerates broken JSON: it stops where the text stops being JSON) that reports each string with the
+// keys above it, so "Patient.name.family" is found by where it is, in any script.
+function jsonValues(s, from, cb) {
+  let i = from; const stack = [];
+  const top = () => stack[stack.length - 1];
+  const keysPath = () => stack.filter(f => f.t === 'o' && f.key != null).map(f => f.key);
+  let steps = 0;
+  while (i < s.length && ++steps < 200000) {
+    const c = s[i];
+    if (c === ' ' || c === '\n' || c === '\r' || c === '\t') { i++; continue; }
+    if (c === '{') { stack.push({ t: 'o', key: null, expectKey: true }); i++; continue; }
+    if (c === '[') { stack.push({ t: 'a', key: null }); i++; continue; }
+    if (c === '}' || c === ']') { stack.pop(); i++; if (!stack.length) return i; continue; }
+    if (c === ',') { const t = top(); if (t && t.t === 'o') { t.expectKey = true; } i++; continue; }
+    if (c === ':') { const t = top(); if (t && t.t === 'o') t.expectKey = false; i++; continue; }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < s.length && s[j] !== '"') { if (s[j] === '\\') j++; if (s[j] === '\n') return i; j++; }
+      if (j >= s.length) return i;
+      const t = top();
+      if (t && t.t === 'o' && t.expectKey) { t.key = s.slice(i + 1, j); }
+      else cb(keysPath(), i + 1, j, 'string');
+      i = j + 1; continue;
+    }
+    if (c === '-' || (c >= '0' && c <= '9')) { let j = i; while (j < s.length && /[-+.\deE]/.test(s[j])) j++; cb(keysPath(), i, j, 'number'); i = j; continue; }
+    if (/[a-z]/.test(c)) { let j = i; while (j < s.length && /[a-z]/.test(s[j])) j++; i = j; continue; }
+    return i;   // not JSON
+  }
+  return i;
+}
+const FHIR_PERSON_PARENT = new Set(['subject', 'patient', 'beneficiary', 'subscriber', 'policyholder', 'insured', 'relatedperson', 'individual', 'member', 'person', 'guarantor']);
+function fhirRule(path, kind, val) {
+  if (!path.length) return null;
+  const last = path[path.length - 1].toLowerCase(), parent = (path[path.length - 2] || '').toLowerCase();
+  if (kind === 'number') return (last === 'value' && (parent === 'telecom' || parent === 'identifier')) ? (parent === 'telecom' ? 'PHONE' : 'MRN') : null;
+  if (last === 'family' || last === 'given' || last === 'prefix' || last === 'suffix') return 'NAME';
+  if (last === 'text' && parent === 'name') return 'NAME';
+  if (last === 'display' && FHIR_PERSON_PARENT.has(parent)) return 'NAME';
+  if (last === 'birthdate' || last === 'deceaseddatetime') return 'DOB';
+  if (last === 'value' && parent === 'identifier') return 'MRN';
+  if (last === 'value' && parent === 'telecom') return /@/.test(val) ? 'EMAIL' : 'PHONE';
+  if (parent === 'address' && ['line', 'city', 'district', 'postalcode', 'text'].includes(last)) return 'ADDRESS';
+  return null;
+}
+function fhir(s, out) {
+  if (!/"(?:family|given|birthDate|telecom|identifier|address|resourceType)"|\\"(?:family|given|birthDate|resourceType)\\"/.test(s)) return;
+  const t = s.includes('\\"') ? s.replace(/\\"/g, ' "') : s;   // JSON escaped inside a string: blank the backslash (offsets stay)
+  let i = 0, guard = 0;
+  while (i < t.length && guard++ < 50) {
+    const a = t.slice(i).search(/[{[]/);
+    if (a < 0) break;
+    const st = i + a;
+    const end = jsonValues(t, st, (path, x, y, kind) => {
+      const type = fhirRule(path, kind, t.slice(x, y));
+      if (type && y > x) push(out, x, y, type, s);
+    });
+    i = Math.max(end, st + 1);
+  }
+}
+
+// --- tables: CSV, TSV, semicolon, markdown / pipe tables ------------------------------------------------------------------------
+const H_DOB = /(?:^| )(?:dob|d o b|birth ?date|birth ?day|date of birth|born|geburtsdatum|geburtstag|fecha(?: de)? nacimiento|nacimiento|naissance|date de naissance|nascimento|data de nascimento|nascita|data di nascita|dogum|dogum tarihi|urodzenia|data urodzenia|fodelsedatum|syntymaaika|birth)(?: |$)|生年月日|生日|出生|誕生日|생년월일|생일|рожден|ميلاد|تاريخ الميلاد/;
+const H_PERSON = /(?:^| )(?:patient|pt|paciente|patiente|pacjent|pasien|hasta|resident|client|customer|member|subscriber|guarantor|insured|beneficiary|person|guest|caller|nombre paciente|nom patient)(?: |$)|患者|환자|пациент|مريض|入居者|契約者|被保険者/;
+const H_NAME = /^(?:(?:full|first|last|given|family|sur|middle|legal|patient)? ?names?|nombre|nombres|apellido|apellidos|nom|prenom|nome|naam|nama|isim|imie|nazwisko|namn|navn|nimi|vorname|nachname|name und vorname)$|姓名|氏名|名前|이름|성명|имя|фио|фамилия|اسم/;
+const H_NAME_NOT = /product|item|file|company|drug|medication|service|test|sku|document|title|brand|vendor|hospital|clinic|doctor|physician|provider|nurse|staff|department|plan|room|location|city|team|project|organi|manager|owner|author|user|sender|recipient|from|to$/;
+const H_ID = /(?:^| )(?:mrn|medical record(?: number| no)?|record number|chart(?: number| no| id)?|patient (?:id|number|no|ident)|pid|member ?(?:id|number|no)|subscriber ?(?:id|number)|insurance(?: ?(?:id|number|no))?|policy(?: ?(?:id|number|no))?|versicherten\w*|versicherungsnummer|krankenversicherung\w*|social security(?: number)?|ssn|sin|nin|national id|passport(?: number| no)?|licen[sc]e(?: number| no)?|tax id|health card|nss|curp|dni|nif|pesel|personnummer|ahv|nhs number|medicare(?: number)?|account(?: number| no)?|acct)(?: |$)|保険|被保険者番号|患者番号|カルテ番号|보험|환자번호/;
+const H_SSN = /(?:^| )(?:ssn|social security(?: number)?|sin|nin|nss|curp|pesel|personnummer|ahv)(?: |$)/;
+const H_PHONE = /(?:^| )(?:phone|telephone|tel|telefon|telefono|telefone|mobile|mobil|cell|cellphone|cell phone|fax|gsm|celular|portable|handy|contact number)(?: |$)|電話|携帯|전화|휴대폰|телефон|هاتف|جوال/;
+const H_EMAIL = /(?:^| )(?:email|e mail|correo|courriel|mail|e-mail)(?: |$)|メール|이메일|邮箱|почта/;
+const H_ADDR = /(?:^| )(?:address|addr|direccion|dirección|adresse|indirizzo|endereco|endereço|adres|alamat|street|calle|rue|strasse|straße)(?: |$)|住所|주소|地址|адрес/;
+function classifyHeader(cell) {
+  const h = fold1(cell).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  if (!h) return null;
+  if (H_DOB.test(h)) return 'DOB';
+  if (H_SSN.test(h)) return 'SSN';
+  if (H_ID.test(h)) return 'MRN';
+  if (H_EMAIL.test(h)) return 'EMAIL';
+  if (H_PHONE.test(h)) return 'PHONE';
+  if (H_ADDR.test(h)) return 'ADDRESS';
+  if (H_PERSON.test(h)) return 'NAME_STRONG';
+  if (H_NAME.test(h) && !H_NAME_NOT.test(h)) return 'NAME_GENERIC';
+  return null;
+}
+const NAMELIKE = /^(?:\p{Lu}[\p{L}'’.-]+(?:\s+\p{Lu}[\p{L}'’.-]*){1,3}|\p{Lu}[\p{L}'’-]+,\s*\p{Lu}[\p{L}'’.-]+(?:\s+\p{Lu}[\p{L}'’.-]*)?|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{1,4}\s?[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{1,4}|\p{Lu}[\p{L}'’.-]+)$/u;
+/** Cells of a line with their offsets: quotes keep a delimiter inside a cell; markdown rows lose the empty edge cells. */
+function splitCells(s, a, b, d) {
+  const cells = []; let st = a, inQ = false;
+  for (let i = a; i <= b; i++) {
+    const c = i < b ? s[i] : d;
+    if (c === '"' && d !== '|') { inQ = !inQ; continue; }
+    if (c === d && !inQ) { cells.push([st, i]); st = i + 1; }
+  }
+  const trim = ([x, y]) => { while (x < y && /\s/.test(s[x])) x++; while (y > x && /\s/.test(s[y - 1])) y--; if (y - x >= 2 && s[x] === '"' && s[y - 1] === '"') { x++; y--; } return [x, y]; };
+  let out = cells.map(trim);
+  if (d === '|') { if (out.length && out[0][0] >= out[0][1]) out = out.slice(1); if (out.length && out[out.length - 1][0] >= out[out.length - 1][1]) out = out.slice(0, -1); }
+  return out;
+}
+const HEADER_HINT = /dob|birth|born|patient|\bpt\b|paciente|name|nombre|\bnom\b|nome|naam|nama|mrn|ssn|medical record|member|insurance|policy|phone|telefon|tel\b|mobile|email|e-mail|address|resident|client|customer|versicher|geburt|nacimiento|naissance|nascimento|nascita|氏名|姓名|名前|生年|生日|電話|電话|住所|이름|생년|전화|환자|患者|имя|пациент|рожден|телефон|اسم|مريض/;
+function tables(s, g, out) {
+  const lines = []; let p = 0;
+  for (let i = 0; i <= s.length; i++) if (i === s.length || s[i] === '\n') { lines.push([p, i > p && s[i - 1] === '\r' ? i - 1 : i]); p = i + 1; }
+  if (lines.length < 2 || lines.length > 20000) return;
+  for (let li = 0; li < lines.length - 1; li++) {
+    const [a, b] = lines[li];
+    if (b - a < 5 || b - a > 600 || !HEADER_HINT.test(g.slice(a, b))) continue;
+    let best = null;
+    for (const d of ['\t', '|', ';', ',']) {
+      let n = 0; for (let i = a; i < b; i++) if (s[i] === d) n++;
+      if (n >= 1 && (!best || n > best.n)) best = { d, n };
+    }
+    if (!best) continue;
+    const head = splitCells(s, a, b, best.d);
+    if (head.length < 2 || head.length > 40) continue;
+    const kinds = head.map(([x, y]) => classifyHeader(s.slice(x, y)));
+    const strong = kinds.some(k => ['DOB', 'MRN', 'SSN', 'NAME_STRONG'].includes(k));
+    const any = kinds.filter(k => k && k !== 'NAME_GENERIC').length;
+    if (!strong && !(kinds.includes('NAME_GENERIC') && any >= 1)) continue;
+    // data rows
+    const rows = [];
+    for (let lj = li + 1; lj < lines.length && rows.length < 5000; lj++) {
+      const [x, y] = lines[lj];
+      if (y <= x) break;
+      const text = s.slice(x, y);
+      if (/^[\s|:+-]+$/.test(text) || /^\s*[-=_+|:\s]{3,}\s*$/.test(text)) continue;   // markdown divider
+      let cnt = 0; for (let i = x; i < y; i++) if (s[i] === best.d) cnt++;
+      if (cnt < 1) break;
+      rows.push(splitCells(s, x, y, best.d));
+    }
+    if (!rows.length) continue;
+    const colType = kinds.map((k, ci) => {
+      if (k === 'NAME_STRONG' || k === 'NAME_GENERIC') return 'NAME';
+      if (k) return k;
+      // an unlabelled column of capitalised names beside a PHI column ("Resident | Birth date")
+      const cells = rows.map(r => r[ci]).filter(Boolean).map(([x, y]) => s.slice(x, y)).filter(t => t.trim());
+      return strong && cells.length && cells.every(t => NAMELIKE.test(t.trim()) && !/\d/.test(t)) ? 'NAME' : null;
+    });
+    for (const row of rows) for (let ci = 0; ci < Math.min(row.length, colType.length); ci++) {
+      const t = colType[ci]; if (!t) continue;
+      const [x, y] = row[ci];
+      const v = s.slice(x, y);
+      if (!v.trim() || /^(?:-+|n\/a|na|none|null|—|–)$/i.test(v.trim())) continue;
+      push(out, x, y, t, s);
+    }
+    li += rows.length;   // the rows are read; the next candidate header starts after them
+  }
+}
+
+// --- URLs and file names ---------------------------------------------------------------------------------------------------------
+const Q_NAME = /^(?:name|fullname|patient|patientname|ptname|firstname|lastname|fname|lname|given|givenname|family|familyname|surname|first|last|forename|nombre|apellido|nom|prenom|vorname|nachname|member|membername|clientname|customername|username)$/;
+const Q_DOB = /^(?:dob|birthdate|birth|dateofbirth|birthday|born|patientdob|geburtsdatum|fechanacimiento|naissance)$/;
+const Q_ID = /^(?:mrn|patientid|pid|patientnumber|memberid|memberno|subscriberid|ssn|nin|sin|insuranceid|policy|policyid|policynumber|chart|chartid|record|recordid|accountnumber|acct|nss|curp|dni|personnummer|pesel)$/;
+const Q_PHONE = /^(?:phone|tel|telephone|mobile|cell|fax|phonenumber|telefono)$/;
+const Q_EMAIL = /^(?:email|mail|emailaddress)$/;
+const Q_ADDR = /^(?:address|street|zip|zipcode|postcode|postalcode|addr|city)$/;
+const PATH_ID_PARENT = new Set('patient patients member members mrn chart charts person people subject subjects client clients resident residents beneficiary subscriber records record'.split(' '));
+// words of a file name that are about the document, not the person
+const DOC_WORDS = new Set(`discharge summary report reports lab labs result results scan scans xray x-ray xrays mri ct ecg ekg ultrasound chest brain knee spine wound photo photos image images img dsc screenshot
+referral consent form forms letter letters note notes chart record records visit visits claim claims invoice invoices bill billing statement statements insurance policy plan prescription rx medication meds
+annual quarterly monthly weekly daily budget draft final version copy new old backup template sales summary q1 q2 q3 q4 fy agenda minutes meeting presentation slides deck proposal contract agreement
+schedule roster list inventory export import data dataset sheet table log logs audit review test tests testing intake registration appointment appointments follow followup update updates v1 v2 v3
+admission transfer authorization approval request response attachment attachments page pages cover memo manual guide policy procedure protocol checklist handout flyer poster brochure newsletter
+january february march april may june july august september october november december monday tuesday wednesday thursday friday saturday sunday front back left right`.split(/\s+/));
+const NAME_TOKEN = /^\p{Lu}\p{Ll}{2,}$/u;
+function nameRuns(stem, base, s, out, common) {
+  // stem: the file name without extension; tokens split on _ . - and spaces; a run of 2-3 name-like tokens that are not document words
+  const toks = []; const re = /[^_.\-\s+]+/g; let m;
+  while ((m = re.exec(stem))) toks.push({ w: m[0], a: m.index, b: m.index + m[0].length });
+  let i = 0;
+  while (i < toks.length) {
+    const ok = t => NAME_TOKEN.test(t.w) && !DOC_WORDS.has(t.w.toLowerCase()) && !common.has(t.w.toLowerCase());
+    if (!ok(toks[i])) { i++; continue; }
+    let j = i; while (j + 1 < toks.length && j - i < 2 && ok(toks[j + 1]) && /^[_.\-+\s]{1,2}$/.test(stem.slice(toks[j].b, toks[j + 1].a))) j++;
+    if (j > i) push(out, base + toks[i].a, base + toks[j].b, 'NAME', s);
+    i = j + 1;
+  }
+}
+const FILE_RE = /(?<![\p{L}\p{N}])[\p{L}\p{N}_.\-()+]{4,160}\.(?:pdf|jpe?g|png|gif|tiff?|bmp|heic|docx?|xlsx?|csv|txt|rtf|dcm|dicom|hl7|json|xml|zip|mp4|mov|wav|mp3)(?![\p{L}\p{N}])/giu;
+const URL_RE = /https?:\/\/[^\s<>"'`)\]]{4,600}/giu;
+function urlsAndFiles(s, g, out, common) {
+  if (/https?:\/\//i.test(s)) for (const m of s.matchAll(URL_RE)) {
+    const url = m[0], base = m.index;
+    const qi = url.indexOf('?');
+    const pathPart = qi >= 0 ? url.slice(0, qi) : url;
+    // /patient/4471820/...  an id right after a path segment that names a person or record
+    const segs = pathPart.replace(/^https?:\/\/[^/]+/i, '').split('/');
+    let off = base + (pathPart.length - segs.join('/').length);
+    for (let k = 0; k < segs.length; k++) {
+      const seg = segs[k];
+      if (k > 0 && PATH_ID_PARENT.has(segs[k - 1].toLowerCase()) && /\d/.test(seg) && seg.length >= 4 && /^[\p{L}\p{N}_.-]+$/u.test(seg)) push(out, off, off + seg.length, 'MRN', s);
+      off += seg.length + 1;
+    }
+    if (qi >= 0) {
+      let a = base + qi + 1;
+      const q = url.slice(qi + 1);
+      const parts = q.split(/[&;#]/); let pos = a;
+      for (const part of parts) {
+        const eq = part.indexOf('=');
+        if (eq > 0) {
+          const key = nk0(part.slice(0, eq)), vs = pos + eq + 1, ve = pos + part.length;
+          if (ve > vs) {
+            if (Q_NAME.test(key)) push(out, vs, ve, 'NAME', s);
+            else if (Q_DOB.test(key)) push(out, vs, ve, 'DOB', s);
+            else if (Q_ID.test(key)) push(out, vs, ve, /ssn|nin|sin|nss|curp|dni|pesel|personnummer/.test(key) ? 'SSN' : 'MRN', s);
+            else if (Q_PHONE.test(key)) push(out, vs, ve, 'PHONE', s);
+            else if (Q_EMAIL.test(key)) push(out, vs, ve, 'EMAIL', s);
+            else if (Q_ADDR.test(key)) push(out, vs, ve, 'ADDRESS', s);
+            else if (/[_.]/.test(part.slice(eq + 1)) || /\//.test(part.slice(eq + 1))) nameRuns(part.slice(eq + 1), vs, s, out, common);
+          }
+        }
+        pos += part.length + 1;
+      }
+    }
+  }
+  if (/\.(?:pdf|jpe?g|png|gif|tiff?|bmp|heic|docx?|xlsx?|csv|txt|rtf|dcm|dicom|hl7|json|xml|zip|mp4|mov|wav|mp3)\b/i.test(s)) for (const m of s.matchAll(FILE_RE)) {
+    const name = m[0], dot = name.lastIndexOf('.');
+    nameRuns(name.slice(0, dot), m.index, s, out, common);
+  }
+}
+const nk0 = k => { let d = k; try { d = decodeURIComponent(k); } catch (_) { /* keep */ } return d.toLowerCase().replace(/[^a-z0-9]/g, ''); };
+
+// --- ages over 89 and device serials --------------------------------------------------------------------------------------------
+// HIPAA names ages over 89 as an identifier. A device serial or UDI next to a device word identifies the person who carries it.
+const NUM_WORD_TENS = '(?:ninety|one hundred|a hundred|hundred)(?:[\\s-]+(?:and[\\s-]+)?(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty))?';
+const AGE_UNIT = '(?:[\\s-]?(?:years?|yrs?|y\\.?o\\.?|y/o|yo|year[\\s-]?olds?|jahre(?:\\s+alt)?|j\\.|años|anos|ans|anni|jaar|lat|år|vuotta|岁|歲|歳|세)(?![\\p{L}]))';
+const AGE_A = new RegExp(`(?<![\\p{L}\\p{N}.,/:-])(\\d{2,3})${AGE_UNIT}`, 'giu');
+const AGE_B = /(?<![\p{L}\p{N}])(?:age|aged|ages|edad|âge|alter|età|idade|usia|leeftijd|ålder|ikä|年齢|나이)\s*[:=]?\s*(\d{2,3})(?![\p{N}]|[.,:/-]\d)/giu;
+const PERSON_CUE = /(?<![\p{L}])(?:patient|patients|pt|he|she|his|her|him|woman|man|male|female|lady|gentleman|mother|father|mom|mum|dad|grandm\w*|grandf\w*|grandma|grandpa|resident|client|elderly|senior|widow\w*|presented|admitted|diagnosed|lives|living|retired|born|wife|husband|aunt|uncle|paciente|patiente|pacjent|pasien|hasta|señora|señor|madame|monsieur|frau|herr|signora|signor|ella|él|elle|il|sie|er)(?![\p{L}])/iu;
+const AGE_W = new RegExp(`(?<![\\p{L}])(${NUM_WORD_TENS})${AGE_UNIT}`, 'giu');
+const DEVICE_WORD = /(?:pacemaker|defibrillator|icd\b|pump|cgm|sensor|implant|stent|valve|prosthe\w*|generator|neurostimulator|catheter|hearing aid|cochlear|monitor|glucometer|cpap|bipap|ventilator|wheelchair|device|insulin|leads?\b|stimulator|port\b|shunt|brace|lens)/i;
+const SERIAL_LABEL = /(?:serial(?:\s*(?:no\.?|number|nr\.?|#))?|s\/n|\bsn\b|\bs\.n\.|udi|imei|device\s*id|lot)\s*[:#=]?\s*/gi;
+const SERIAL_VAL = /^[A-Za-z0-9][A-Za-z0-9\-./]{5,28}/;
+const UDI = /\(01\)\d{14}(?:\(\d{2,3}\)[A-Za-z0-9\-.]{1,24})*/g;
+function agesAndDevices(s, g, out) {
+  // an age is a person's when the text says so: the compact forms (96yo, 97 y/o, "aged 99", "age: 102") say it themselves; "N years old"
+  // needs a person word within 60 characters ("the old oak is 120 years old" and "a 150-year-old building" are not ages of people)
+  const personal = (a, b) => PERSON_CUE.test(s.slice(Math.max(0, a - 60), Math.min(s.length, b + 60)));
+  if (/\d/.test(s)) {
+    for (const m of s.matchAll(AGE_A)) { const n = Number(m[1]); if (n >= 90 && n <= 125 && (/^\d+\s?(?:yo|y\/o|y\.o\.?)$/i.test(m[0]) || personal(m.index, m.index + m[0].length))) push(out, m.index, m.index + m[0].length, 'AGE', s); }
+    for (const m of s.matchAll(AGE_B)) { const n = Number(m[1]); if (n >= 90 && n <= 125) push(out, m.index, m.index + m[0].length, 'AGE', s); }
+  }
+  if (/ninety|hundred/i.test(s)) for (const m of s.matchAll(AGE_W)) if (personal(m.index, m.index + m[0].length)) push(out, m.index, m.index + m[0].length, 'AGE', s);
+  if (/serial|s\/n|\bsn\b|s\.n\.|udi|imei|device id|lot/i.test(s)) {
+    for (const m of s.matchAll(SERIAL_LABEL)) {
+      const at = m.index + m[0].length;
+      const before = s.slice(Math.max(0, m.index - 70), m.index + m[0].length);
+      if (!DEVICE_WORD.test(before)) continue;
+      const vm = SERIAL_VAL.exec(s.slice(at, at + 40));
+      if (!vm) continue;
+      const v = vm[0].replace(/[.,;:]+$/, '');
+      const digits = (v.match(/\d/g) || []).length;
+      if (digits < 3 || /^(?:number|numbers|no|port|protocol|field|printed|required)$/i.test(v)) continue;
+      push(out, at, at + v.length, 'ID', s);
+    }
+  }
+  if (s.includes('(01)')) for (const m of s.matchAll(UDI)) push(out, m.index, m.index + m[0].length, 'ID', s);
+}
+
+/** Only the format readers (HL7, FHIR, tables, URLs, file names, ages, device serials) over a whole text. A long text is cut into
+ *  chunks for the other rules; a table's header or a FHIR object can be many chunks away from its rows, so these read it whole. */
+export function formatOnlySpans(s, { names = true, common = new Set() } = {}) {
+  const out = [];
+  if (!s || s.length < 3) return out;
+  const f = foldKeep(s), g = f.length === s.length ? f : s.toLowerCase();
+  try { formatSpans(s, g, out, { names, common }); } catch (_) { /* never stops the seal */ }
+  return out;
+}
+function formatSpans(s, g, out, { names = true, common = new Set() } = {}) {
+  const found = [];
+  hl7(s, found);
+  fhir(s, found);
+  tables(s, g, found);
+  urlsAndFiles(s, g, found, common);
+  agesAndDevices(s, g, found);
+  for (const sp of found) if (names || sp.type !== 'NAME') out.push(sp);
 }

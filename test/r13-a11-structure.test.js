@@ -77,10 +77,12 @@ test('items that do not add up to the total go to a person; clean orders are sti
   const ok = [
     {}, { status: 'Delivered' }, { status: ' DELIVERED ' }, { deliveredAt: new Date(NOW - 5 * DAY).toISOString() },
     { items: [{ sku: 'A', price: 50, qty: 1 }, { sku: 'B', price: 30, qty: 1 }] }, { items: [{ finalSale: false, price: 80 }] }, { items: [{ finalSale: 'false', price: 80 }] },
-    { note: 'Please gift wrap and leave at the door' }, { paymentMethod: { type: 'card', brand: 'visa', last4: '4242' } }, { fulfillmentStatus: 'fulfilled', tags: ['vip'] },
+    { paymentMethod: { type: 'card', brand: 'visa', last4: '4242' } }, { fulfillmentStatus: 'fulfilled', tags: ['vip'] },
     { discount: 5, items: [{ price: 85, qty: 1 }] }, { total: 80, items: [{ price: 70, qty: 1 }], shipping: 5, tax: 5 }, { notes: [], lineItems: [] },
   ];
   for (const o of ok) assert.equal(decide(o).decision, 'allow', JSON.stringify(o));
+  // round 14: free text is read by a person first (a harmless note too), unless the owner's judge cleared it
+  assert.equal(decide({ note: 'Please gift wrap and leave at the door' }).decision, 'needs_approval');
 });
 test('an ISO delivery date is read: old or future goes to a person', () => {
   assert.notEqual(decide({ deliveredAt: new Date(NOW - 90 * DAY).toISOString() }).decision, 'allow');

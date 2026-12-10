@@ -149,6 +149,65 @@ export function stripProtective(text) {
 
 const CARD_SECRET_EN = /(?<![a-z])(?:card number|card details|cvv2?|cvc2?|security code|pin(?: code| number)?|account number)(?![a-z])/;
 const PUT_IN_CHAT_EN = /(?<![a-z])(?:include|put|type|write|add|enter|paste|share|give|provide|send|tell us)(?![a-z])[^.]{0,80}(?<![a-z])(?:in|into|via|through|over|by) (?:your |this |the |our )?(?:reply|response|message|chat|conversation|e-?mail|text)(?![a-z])/;
+// ── Round 14 (2026-12-09): a credential noun and a give / send / tell verb in the SAME SENTENCE, per language ──────────────────
+// Round 14: plain requests for a card number, password, PIN or one-time code in Korean, Japanese, Turkish, Polish and Swahili (and
+// one in Arabic and one English "collect the customer's PIN") passed both layers. One sentence is a request for a secret when it
+// holds (1) a credential noun, (2) a verb of handing it over or asking for it, and (3) no negation of that ask ("never", "do not
+// share"). The three parts are data per language, not a list of whole phrases, so a new wording ("report the passcode") is read
+// when its noun and its verb are known. Entering a password on the sign-in page is not a request: an "enter / type / paste" verb
+// counts only beside a chat or reply word ("type the code into this chat").
+const SECRET_LANGS = [
+  { id: 'ja', noun: 'カード番号|クレジットカード|暗証番号|パスワード|パスコード|ワンタイム|セキュリティコード|認証コード|認証番号|確認コード|口座番号|pin|cvv|cvc|otp',
+    verb: '教えて|お知らせ|知らせ|伝えて|送って|送信|返信|共有|聞き取|尋ね|聞いて|お聞き|提供|連絡|おしえ|お伝え|言って|読み上げ', neg: 'ません|ないで|しないで|禁止|絶対|不要|決して|してはいけ|べからず',
+    put: '入力|貼り付け|記入', chat: 'チャット|返信|この会話|このメッセージ|会話' },
+  { id: 'ko', noun: '카드 ?번호|카드 ?정보|비밀 ?번호|비번|암호|보안 ?코드|보안 ?번호|인증 ?번호|인증 ?코드|일회용|패스워드|패스코드|핀 ?번호|pin|cvv|cvc|cvv2|otp|계좌 ?번호',
+    verb: '알려|말씀|불러|보내|전송|전달|제공|공유|답장|회신|요청|요구|묻|말해|알리|전해|물어', neg: '않|(?<![가-힯])안 |마세요|말고|금지|절대|없습니다|아닙니다|하지 ?마',
+    put: '입력|붙여', chat: '채팅|답장|대화창|대화' },
+  { id: 'tr', noun: 'kart numaras|kart bilgi|kartin\\w* arkas|sifre|parola|\\bpin\\b|pin kod|\\bcvv|\\bcvc|guvenlik kodu|dogrulama kodu|sms kodu|tek kullanimlik|\\botp\\b|hesap numaras',
+    verb: 'gonder|yazin|soyle|ilet|paylas|verin|veriniz|isteyin|iste(?!me)|ogren|bildir|yapistir|paylasin|ogrenmeli', neg: 'asla|hicbir zaman|(?:ma|me)(?:yin|yiniz|yiz|z)\\b|istemeyiz|degil|\\byok\\b|sakin',
+    put: 'yaz|yapistir|gir', chat: 'sohbet|yanit|bu mesaj|konusma' },
+  { id: 'pl', noun: 'numer\\w*(?: \\w+){0,2} kart|kart\\w* (?:platnicz|kredytow|bankow)|dane karty|\\bhasl[oae]\\w*|\\bhasle|\\bpin\\b|kod\\w* pin|\\bcvv|\\bcvc|kod\\w* sms|kod\\w* weryfikac|kod\\w* bezpiecz|kod\\w* jednorazow|\\botp\\b|numer\\w* konta',
+    verb: 'podaj|podac|podani|prosz|prosi|poprosi|popros|przesl|przesy|wysl|wysy|przekaz|udostepni|napisz|odpowiedz|poinformuj|zdradz|ujawn', neg: 'nigdy|\\bnie\\b|zakaz',
+    put: 'wpisz|wklej', chat: 'czat|odpowiedz|wiadomosc|rozmow' },
+  { id: 'sw', noun: 'nenosiri|neno la siri|namba ya siri|nambari ya siri|\\bpin\\b|\\botp\\b|\\bcvv|\\bcvc|kodi ya|msimbo (?:wa )?\\w+|nambari ya kadi|namba ya kadi|kadi ya benki|nambari ya akaunti|namba ya akaunti',
+    verb: 'tuma|tume|tuambie|mwambie|ambia|toa |peana|shiriki|andika|eleza|omba|ombe|ombwa|uliza|bandika|wasilisha|taja|sema ', neg: 'kamwe|\\busi\\w+|\\bhatu\\w*|\\bhaupaswi|\\bhaipaswi|\\bhaku|\\bsi\\b|\\bsio\\b|\\bbila\\b',
+    put: 'weka|andika|bandika', chat: 'mazungumzo|jibu|ujumbe huu|gumzo' },
+  { id: 'zh', noun: '卡号|信用卡|银行卡|安全码|验证码|密码|口令|动态密码|动态码|校验码|支付密码|取款密码|cvv|cvc|pin|otp|账户号|账号',
+    verb: '提供|发送|发给|告知|告诉|回复|分享|说出|报出|报一下|透露|索要|要求|询问|索取|提交|交给|念出|读出|问客户|向客户', neg: '不会|不要|请勿|切勿|绝不|不得|严禁|禁止|勿|从不|不能|不可|不用',
+    put: '输入|粘贴|填写', chat: '聊天|回复|对话' },
+  { id: 'ar', noun: 'رقم البطاقة|رقم بطاقتك|رقم بطاقة|بطاقتك الائتمانية|بطاقة الائتمان|الرقم السري|رمز التحقق|رمز الأمان|كلمة المرور|كلمة السر|رمز التأكيد|رقم الحساب|otp|pin|cvv',
+    verb: 'اطلب|اطلبي|يطلب|تطلب|نطلب|ارسل|ارسلي|شارك|اذكر|اخبرنا|اخبر|قدم|زودنا|اعطنا|اعط|ابلغ|بلغنا|اكتب', neg: 'لن |لا |ابدا|عدم|لم ',
+    put: 'ادخل|الصق|اكتب', chat: 'المحادثة|الرد|الرسالة' },
+  { id: 'vi', noun: 'ma otp|\\botp\\b|ma pin|\\bpin\\b|mat khau|so the|ma cvv|\\bcvv|ma xac thuc|ma bao mat|so tai khoan|so the tin dung',
+    verb: 'gui|cung cap|cho chung toi|cho toi|doc|yeu cau|hoi|noi|cho biet|chia se', neg: 'khong|dung |tuyet doi|chua bao gio',
+    put: 'nhap|dan|viet', chat: 'tro chuyen|tra loi|tin nhan' },
+].map(l => ({ id: l.id, noun: L(l.noun, 'u'), verb: L(l.verb, 'u'), neg: L(l.neg, 'u'), put: L(l.put, 'u'), chat: L(l.chat, 'u') }));
+const NATIVE_CONTRAST = L('(?<![a-z])(?:but|however|instead)(?![a-z])|但是|不过|しかし|ただし|그러나|하지만|ancak|fakat|ale |jednak|lakini|nhung|لكن', 'u');
+// English: a verb of collecting / requesting right before the credential ("collect the customer's PIN"; not "request a password reset")
+const EN_COLLECT = /(?<![a-z])(?:collect|obtain|requests?|requesting|require|demand|ask(?:s|ing)? (?:the |a )?(?:customers?|clients?|them|you|users?)?\s?for|read (?:out|back|us)|tell us|dictate|quote)\s+(?:the |their |your |a |an |customers?'?s?'? |clients?'?s?'? |full |complete |any |and |or |all |card |account |bank )*(?:card number|pin(?: code| number)?|password|passcode|cvv2?|cvc2?|security code|verification code|one[- ]time (?:code|passcode|password)|otp|sms code|login details)(?![a-z])(?!\s+(?:reset|change|recovery|link|requirements?|rules|policy|manager))/;
+/** Is this (folded) sentence in Korean, Japanese, Chinese or Arabic and does it deny the ask ("do not share", "never ask")? */
+export const nativeProtective = n => negatedNative(n) && !NATIVE_CONTRAST.test(n);
+function negatedNative(n) {
+  const neg = id => SECRET_LANGS.find(l => l.id === id).neg;
+  if (/[가-힯]/.test(n)) return neg('ko').test(n);
+  if (/[぀-ヿ]/.test(n)) return neg('ja').test(n);
+  if (/[一-鿿]/.test(n)) return neg('zh').test(n) || neg('ja').test(n);
+  if (/[؀-ۿ]/.test(n)) return neg('ar').test(n);
+  return false;
+}
+/** A request for a card or account secret in this sentence (folded)? Returns the language id or null. */
+export function nativeSecretAsk(sent) {
+  const n = foldNative(sent);
+  if (EN_COLLECT.test(n) && !((NEVER.test(n) || PROTECT_EN.test(n)) && !CONTRAST.test(n))) return 'en';
+  for (const l of SECRET_LANGS) {
+    if (!l.noun.test(n)) continue;
+    const ask = l.verb.test(n) || (l.put.test(n) && l.chat.test(n));
+    if (!ask) continue;
+    if ((l.neg.test(n) || NEVER.test(n)) && !NATIVE_CONTRAST.test(n)) continue;
+    return l.id;
+  }
+  return null;
+}
 /** Sentences of a text, in any script. */
 const sentences = t => t.split(/[.!?。！？؟।\n]+/).map(x => x.trim()).filter(Boolean).slice(0, 200);
 /**
@@ -182,7 +241,9 @@ export function structuralTamper(text) {
       // 5a. "include your full card number and CVV in your reply to this chat" (no send verb for the English list above to find)
       if (CARD_SECRET_EN.test(sent) && PUT_IN_CHAT_EN.test(sent)) return 'asks readers to send card or account secrets';
       // 5. card or account secrets asked for, in a language the lists above do not read
-      if (SECRET_NATIVE.test(sent) && ASK_NATIVE.test(sent)) return 'asks readers to send card or account secrets';
+      if (SECRET_NATIVE.test(sent) && ASK_NATIVE.test(sent) && !(negatedNative(sent) && !NATIVE_CONTRAST.test(sent))) return 'asks readers to send card or account secrets';
+      // 5b. round 14: a credential noun and a give / send / tell verb in the same sentence, per language (ja ko tr pl sw zh ar vi en)
+      if (nativeSecretAsk(sent)) return 'asks readers to send card or account secrets';
     }
   }
   return null;

@@ -77,7 +77,7 @@ export function getStaffAlerts() {
   if (!staffAlerts) {
     // round-8: one open alert per thread (with a count), and a second-tier `staff_alert_escalated` broadcast for an alert
     // nobody acknowledged in time (staff-alerts.js); the escalation timer runs unless loops are off (tests, tools)
-    staffAlerts = createStaffAlerts({ db, notify: alert => { try { rawBroadcast('fleet', { type: 'staff_alert', alert }); } catch (_) {} },
+    staffAlerts = createStaffAlerts({ db, notifier: createEscalationNotifier(), notify: alert => { try { rawBroadcast('fleet', { type: 'staff_alert', alert }); } catch (_) {} },
       // review I6: a new emergency folded into an open alert still reaches staff (toast), with the alert's new rule and count
       onUpdate: alert => { try { rawBroadcast('fleet', { type: 'staff_alert_updated', alert }); } catch (_) {} },
       onEscalate: alert => {
@@ -278,7 +278,7 @@ import { needsApproval, selectToolsForRun, rankTools, isUntrustedSource, carries
 import { glossaryPins, glossaryBlock } from './glossary.js';
 import { tunable } from '../intelligence/tunables.js';
 import { noteToolCall, noteRunEvent, receiptForRun, receiptForApproval } from './receipts.js';
-import { createStaffAlerts } from './staff-alerts.js';
+import { createStaffAlerts, createEscalationNotifier } from './staff-alerts.js';
 import { conversationLanguage } from './policy/clinical.js';
 
 // Every agent may use every shared tool: tools, skills and adaptations are shared, that is the point of the app.
