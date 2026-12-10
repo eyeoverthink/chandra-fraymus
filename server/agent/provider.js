@@ -1,3 +1,4 @@
+import { ollamaSafeTools } from '../intelligence/tool-schema.js';
 import { AgentError, fail } from './schema.js';
 import {normalizeThinking,thinkingControls,requireThinking,attachPrivateThinking} from './thinking.js';
 import { PRODUCTION } from '../config.js';
@@ -111,7 +112,7 @@ export function createOllamaProvider({ url, fetchImpl = fetch }) {
       signal?.throwIfAborted();
       // Phase V: agent runs go through the priority scheduler ahead of background cognition.
       const data = await withOllama('agent_run', () => request('/api/chat', {
-        model, messages, ...(tools?.length ? { tools } : {}), stream: false,...(choice!==undefined?{think:choice}:{}),
+        model, messages, ...(tools?.length ? { tools: ollamaSafeTools(tools) } : {}), stream: false,...(choice!==undefined?{think:choice}:{}),
         options: { num_predict: maxOutputTokens, num_ctx: maxInputTokens, temperature: 0.2 },
       }, signal), { label: `agent-runtime:${model}`, signal });
       assertLocalModel(model, data);

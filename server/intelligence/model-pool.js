@@ -27,6 +27,7 @@
  * free, a pinned call waits for one (MODEL_POOL_PINNED_WAIT_MS, default the call's own limit and at least 2 min); when
  * no machine has it at all it fails at once with code 'model_not_available'. Calls that name no model are unchanged.
  */
+import { ollamaSafeTools } from './tool-schema.js';
 import { httpFetch } from './http-fetch.js';
 import { classifyUrl } from '../fraymus-os/registry.js';
 import { OLLAMA_URL } from '../config.js';
@@ -565,7 +566,7 @@ export async function poolStream(body, { model = null, priority = 'agent_run', l
   const maxTokens = Number(body?.options?.num_predict) > 0 ? Number(body.options.num_predict) : 2048;
   return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, name, local, ctx, signal: watched }) => {
     const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: limitSignal(t, watched),
-      body: JSON.stringify({ ...body, model: m, ...(ctx ? { options: { ...(body.options || {}), num_ctx: body.options?.num_ctx || ctx } } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
+      body: JSON.stringify({ ...body, ...(body?.tools ? { tools: ollamaSafeTools(body.tools) } : {}), model: m, ...(ctx ? { options: { ...(body.options || {}), num_ctx: body.options?.num_ctx || ctx } } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
     if (!res.ok) throw new Error(`Ollama ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
     try { return await onResponse(res, name, m); } catch (e) { throw Object.assign(e, { started: true }); }
   });
