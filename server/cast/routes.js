@@ -4,7 +4,8 @@ import { existsSync } from 'node:fs';
 import { DATA_DIR } from '../config.js';
 import { listEntities, getEntity, entityLog, exportEntity, importEntity, createEntity, setComponent, setStatus, logEntity } from './store.js';
 import { db } from '../db.js';
-import { personaToCast, validatePersona, modelfileFor, ARCHETYPES, EXAMPLE_PERSONAS } from './persona.js';
+import { personaToCast, validatePersona, modelfileFor, ARCHETYPES, EXAMPLE_PERSONAS, CANON_PERSONAS } from './persona.js';
+import { menderProfile } from './mender.js';
 import { ensureCastSeries } from '../media/series.js';
 import { startNaming, namingJob, approveIdentities, leaveOut, withProblems } from './service.js';
 import { duplicateGroups, applyMerge, undoMerge } from './merge.js';
@@ -72,7 +73,7 @@ export function installCastRoutes(app, deps = {}) {
     if (!j) throw fail(404, 'no such job');
     res.json(j);
   }));
-  app.get('/api/cast/persona/examples', route(async (_req, res) => res.json({ archetypes: ARCHETYPES, examples: EXAMPLE_PERSONAS })));
+  app.get('/api/cast/persona/examples', route(async (_req, res) => res.json({ archetypes: ARCHETYPES, examples: EXAMPLE_PERSONAS, canon: CANON_PERSONAS })));
   // Persona Forge: a persona becomes a named person, ready for the builder (server/cast/persona.js). Admin (auth.js).
   app.post('/api/cast/persona', route(async (req, res) => {
     const persona = req.body;
@@ -83,6 +84,10 @@ export function installCastRoutes(app, deps = {}) {
     const taken = listEntities().find(e => !['left_out', 'merged'].includes(e.status) && (norm(e.name) === norm(name) || norm(e.components?.identity?.name) === norm(name)));
     // replace: true updates a persona that has not been built yet (named, or building with no look sheet drawn), so a
     // look or a voice brief can be added without a new person; anything further along stays a 409
+    // the nine canon personas are protected: replacing one needs canonOverride: true (this route is admin-only, auth.js)
+    if (taken && req.body?.replace === true && taken.components?.identity?.canon === true && req.body?.canonOverride !== true) {
+      throw fail(403, `${taken.name} is a canon persona and is protected: send canonOverride: true to replace it`);
+    }
     if (taken && req.body?.replace === true && (taken.status === 'named' || (taken.status === 'building' && !taken.components?.look?.views))) {
       db.transaction(() => {
         for (const [comp, data] of Object.entries(components)) setComponent(taken.id, comp, data);
@@ -108,6 +113,12 @@ export function installCastRoutes(app, deps = {}) {
     res.set('Content-Type', 'text/plain; charset=utf-8');
     res.set('Content-Disposition', `attachment; filename="Modelfile-${slug}"`);
     res.send(modelfileFor(e));
+  }));
+  // the Mender record for a person, with real SHA-256 hashes of their real files (server/cast/mender.js)
+  app.get('/api/cast/:id/mender-profile', route(async (req, res) => {
+    const e = getEntity(String(req.params.id));
+    if (!e) throw fail(404, 'no such entity');
+    res.json(menderProfile(e, DATA_DIR));
   }));
   app.post('/api/cast/approve', route(async (req, res) => {
     const items = req.body?.items;

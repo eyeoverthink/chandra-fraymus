@@ -145,10 +145,18 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
         return (
           <div key={e.id} style={card} data-person={e.id}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-              <div><b style={{ fontSize: 14 }}>{e.name}</b> <span style={{ color: '#999', fontSize: 12 }}>{id.profession || ''}</span></div>
+              <div><b style={{ fontSize: 14 }}>{e.name}</b> <span style={{ color: '#999', fontSize: 12 }}>{id.profession || ''}</span>{id.canon && <span data-canon title="Persona Forge 2 canon: protected from replace" style={{ marginLeft: 8, fontSize: 10.5, color: '#f9a8d4', border: '1px solid #9d174d', borderRadius: 8, padding: '0 6px' }}>canon</span>}</div>
               <span data-status style={{ fontSize: 11.5, color: STATUS_COLOR[e.status] || '#aaa', border: `1px solid ${STATUS_COLOR[e.status] || '#444'}`, borderRadius: 10, padding: '1px 8px' }}>{waitingVoice(e) ? 'waiting for voice' : e.status.replace('_', ' ')}</span>
             </div>
             <div style={{ fontSize: 11.5, color: '#777', margin: '4px 0' }}>agent {e.agentId || '—'} · {e.id}</div>
+            {id.traits && (
+              <div data-traits style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '2px 12px', margin: '4px 0 6px' }}>
+                {['rigor', 'empathy', 'chaos', 'taste', 'speed', 'skepticism'].filter(k => typeof id.traits[k] === 'number').map(k => (
+                  <div key={k} data-trait={k} style={{ fontSize: 11, color: '#999' }} title={`${k} ${id.traits[k]} of 100`}>
+                    {k} <span style={{ color: '#ddd' }}>{id.traits[k]}</span>
+                    <div style={{ height: 3, background: '#2a2a2a', borderRadius: 2, marginTop: 1 }}><div style={{ width: `${Math.max(0, Math.min(100, id.traits[k]))}%`, height: 3, background: '#ec4899', borderRadius: 2 }} /></div>
+                  </div>))}
+              </div>)}
             <div>{tick(!!c.look?.faces, 'face')}{tick(!!c.voice?.profileId, 'voice')}{tick(!!c.body?.rig, 'body')}<span style={{ fontSize: 11.5, color: '#888' }}>last study: {when(c.mind?.last_study)}</span></div>
             {Array.isArray(c.merge?.merged) && c.merge.merged.length > 0 && (
               <div style={{ fontSize: 11.5, color: '#999', marginTop: 6 }}>Merged in: {c.merge.merged.map(m => <span key={m.agentId} style={{ marginRight: 8 }}>{m.name || m.agentId} <button style={{ ...btn(), padding: '1px 6px', fontSize: 11 }} disabled={busy} onClick={() => undoMerge(e, m.agentId)}>undo</button></span>)}</div>
@@ -162,6 +170,7 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
             <div style={{ marginTop: 8, display: 'flex', gap: 6 }}>
               <button style={btn()} onClick={() => openLog(e.id)}>Log</button>
               <button style={btn()} disabled={busy} data-export onClick={() => exportPerson(e)}>Export</button>
+              <a data-mender href={`/api/cast/${encodeURIComponent(e.id)}/mender-profile`} target="_blank" rel="noopener noreferrer" style={{ ...btn(), textDecoration: 'none' }}>Mender profile</a>
               <a data-modelfile href={`/api/cast/${encodeURIComponent(e.id)}/modelfile`} download style={{ ...btn(), textDecoration: 'none' }}>Download Modelfile</a>
               <a href={`/api/cast/${encodeURIComponent(e.id)}`} target="_blank" rel="noopener noreferrer" style={{ ...btn(), textDecoration: 'none' }}>All data</a>
             </div>
