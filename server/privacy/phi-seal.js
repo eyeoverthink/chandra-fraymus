@@ -15,7 +15,7 @@
 import { SealSession, MEMBRANE_NOTE } from '@eyeoverthink/sva-gate/membrane';
 import { ALL_MEDS, CONDITIONS } from './med-terms.js';
 import { spelledSpans, nameVariants, initialsOf } from './phi-words.js';
-import { structuralSpans } from './phi-structural.js';
+import { structuralSpans, formatOnlySpans } from './phi-structural.js';
 
 /** Common diagnoses and medications. Extend with extendClinicalTerms() or a manifest's `phi_terms:` list. */
 const CLINICAL_TERMS = new Set([
@@ -786,8 +786,11 @@ export function detectPhi(text, opts = {}) {
   const WHOLE = ['SECRET', 'URL', 'IBAN'];
   const fm = foldMap(orig);
   const spans = remapSpans(detectMembrane(fm.s, { only: WHOLE }), fm.map, orig);
+  // round 14: the format readers (HL7 segments, FHIR JSON, tables, URLs, file names) read the whole text: a table's header can be
+  // many chunks away from the rows it names
+  try { spans.push(...remapSpans(formatOnlySpans(fm.s, { names: opts.names !== false, common: COMMON }), fm.map, orig)); } catch (_) { /* never stops the seal */ }
   for (const [a, b] of chunkRanges(orig.length)) {
-    for (const sp of detectPhiWhole(orig.slice(a, b), { ...opts, skipMembrane: WHOLE })) {
+    for (const sp of detectPhiWhole(orig.slice(a, b), { ...opts, skipMembrane: WHOLE, skipFormats: true })) {
       // a span that touches the end of a chunk (not the text) may be cut: the next chunk, which starts OVERLAP earlier
       // than this one ends, sees it whole
       if (b < orig.length && sp.end >= b - 1 && sp.start >= b - PHI_OVERLAP) continue;
@@ -796,7 +799,7 @@ export function detectPhi(text, opts = {}) {
   }
   return mergeSpans(spans).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }));
 }
-function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true, skipMembrane = null } = {}) {
+function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true, skipMembrane = null, skipFormats = false } = {}) {
   const orig = String(text ?? '');
   // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
   const { s, map } = foldMap(orig);
@@ -820,7 +823,7 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   spans.push(...r10Spans(s, mode, names));
   spans.push(...r11Spans(s, mode, names, spans));
   // round 12: structural rules (labelled identifiers of any shape, birth dates in any script, names after a cue, diagnoses in 30 languages)
-  try { spans.push(...structuralSpans(s, { mode, names, common: COMMON })); } catch (_) { /* a fault here never stops the seal */ }
+  try { spans.push(...structuralSpans(s, { mode, names, common: COMMON, formats: !skipFormats })); } catch (_) { /* a fault here never stops the seal */ }
   // round-8: order / ticket / tracking numbers are not PHI (ORD-48213, "ticket A12345678", UPS 1Z…): a generic id,
   // member-id or bare-number guess there is dropped unless a health label is near
   for (let i = spans.length - 1; i >= 0; i--) if (notPhiId(s, spans[i])) spans.splice(i, 1);
@@ -923,7 +926,8 @@ function idCores({ value, type }) {
 const NO_SPACE_SCRIPT = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af\u0e00-\u0e7f]/;
 function resealable(text, sp) {
   if (sp.type !== 'NAME') return true;
-  if (String(sp.value).trim().length < 2) return false;
+  // round 14: a one-character name read from its FIELD (a Chinese family name in FHIR Patient.name.family) is sealed; one found by guessing is not
+  if (String(sp.value).trim().length < 2) return !!(sp.positional && NO_SPACE_SCRIPT.test(sp.value));
   const inWord = c => !!c && /[\p{L}\p{N}]/u.test(c);
   const first = String(sp.value)[0], last = String(sp.value).at(-1);
   // round-11: Chinese, Japanese, Korean and Thai have no spaces, so a name there always sits "inside a word" (until 2026-12-09

@@ -25,7 +25,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mintSvaEr1, canonical } from '@eyeoverthink/sva-gate/receipt';
 import { signingKey, verifyReceipt } from '../fleet/receipts.js';
-import { evaluateAction, DEFAULT_POLICY, remainingOf, toBase, normCustomerId } from './policy.js';
+import { evaluateAction, DEFAULT_POLICY, remainingOf, toBase, normCustomerId, freeTextCleared } from './policy.js';
 
 const NO_ORDER = 'there is no such order';
 const VERIFY_REASON = 'we need to confirm who you are before we can look at or change an order';
@@ -103,10 +103,10 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
   }
 
   /** The policy decision for an action, from the backend's current view of the order (and the cumulative caps). */
-  function check(action, args, { customerId = null } = {}) {
+  function check(action, args, { customerId = null, freeTextOk = false } = {}) {
     const a = normArgs(action, args);
     const order = backend.getOrder(a.orderId);
-    const ev = evaluateAction(action, a, { order, policy, now: clock(), history: action === 'refund' ? history(a.orderId, customerId || order?.customerId || null) : null });
+    const ev = evaluateAction(action, a, { order, policy, now: clock(), freeTextOk, history: action === 'refund' ? history(a.orderId, customerId || order?.customerId || null) : null });
     if (ev.decision === 'allow' && action !== 'lookup' && !autoAllowed(backend)) return { ...ev, decision: 'needs_approval', reasons: ['actions on the live store are approved by a person'] };
     return ev;
   }
@@ -187,7 +187,9 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
         }
       }
     }
-    let ev = check(action, a, { customerId: owner });
+    // round 14: free text in the order sends a refund to a person unless the owner's judge (policy.freeTextJudge) clears all of it
+    const freeTextOk = action === 'refund' && own.order && typeof policy.freeTextJudge === 'function' ? await freeTextCleared(own.order, policy.freeTextJudge) : false;
+    let ev = check(action, a, { customerId: owner, freeTextOk });
     if (own.needsApproval && ev.decision === 'allow') ev = { ...ev, decision: 'needs_approval', reasons: [own.needsApproval] };
     if (ev.decision === 'deny') { const out = { executed: false, decision: 'deny', reasons: ev.reasons, action, orderId: a.orderId }; putKey(key, action, argsSha, 'denied', out); return out; }
     if (ev.decision === 'needs_approval' && !human) return { executed: false, needsApproval: true, decision: 'needs_approval', reasons: ev.reasons, action, orderId: a.orderId, ...(ev.amount != null ? { amount: ev.amount } : {}) };

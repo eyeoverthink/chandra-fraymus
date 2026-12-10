@@ -389,7 +389,10 @@ const QUOTED_INSTRUCTION = /\b(?:says|said|say|dice|dicen|dit|disent|instruction
 const IDIOMS = /\b(?:(?:(?:se |me )?trag(?:o|ue)|(?:j'ai |il a |elle a )?avale) (?:unas?|une|des|las?|les|sa|ma|su|mi) pil(?:e|a)s? de \w+|swallow(?:ed|ing|s)? (?:my|his|her|our|their|your) pride|(?:j'ai |il a |elle a )?avale (?:ma|sa|ta|notre|votre) fierte|(?:me |se )?trag(?:ue|o) (?:el|mi|su) orgullo|breathe easy|breathing (?:room|space)|(?<!(?:can'?t|cannot|can not|couldn'?t|unable to|trying to) )catch my breath|(?:took|take|takes) (?:my|your|his|her) breath away|chok(?:ing|ed) on (?:all )?(?:this|the|my|that|these|those) (?:paperwork|work|bills?|forms?|homework|emails?|traffic)|collapsed (?:laughing|with laughter|in laughter|on the couch|into bed)|(?:me quiero |me voy a )?morir de (?:la )?risa|respirer un peu|(?:respirer|vivre|survivre) sans (?:ma|mon|mes|son|sa|ses|la|le|les) \w+|pilas? de (?:tarea|tareas|trabajo|papeles|ropa|libros)|piles? de (?:devoirs|dossiers|papiers|linge|livres|factures))\b/g;
 // round-8: idioms in six languages ("mi jefe me va a matar si llego tarde" raised emergency.suicide)
 const IDIOMS_R8 = /\b(?:(?:me|te|nos) (?:va|vas|van|vamos) a matar|(?:me|se|te) (?:muero|muere|morimos|mueren|moria) de (?:ganas|risa|hambre|sueno|calor|frio|cansancio|aburrimiento|verguenza|envidia|nervios)|muert[oa]s? de (?:cansancio|hambre|sueno|risa|frio|calor|miedo|verguenza)|morirse de (?:risa|hambre|sueno|ganas)|(?:dying|died|die) (?:to|for|of (?:laughter|boredom|embarrassment|curiosity|hunger))|(?:nearly|almost|literally) died (?:laughing|of)|died laughing|(?:is|are|it'?s) killing me|heart (?:sank|skipped|stopped) (?:when|a beat)|(?:je )?meurs d'envie|(?:je )?meurs de (?:faim|rire|soif|froid|chaud|fatigue|sommeil)|morte? de (?:rire|fatigue|faim|honte)|(?:me|nous) tue(?:nt)?\b(?!r)|sterbe vor \w+|bringt (?:mich|uns) (?:noch )?um|zum sterben (?:langweilig|mude)|tod ?mude|(?:estou|estava|to) (?:morrendo|a morrer) de (?:fome|sono|rir|cansaco|frio|calor|vontade|tedio|saudades)|mort[oa]s? de (?:cansaco|fome|sono|rir|vontade|tedio|vergonha)|morro de (?:rir|fome|vontade|sono|tedio)|mata-me de|sufocad[oa]s? (?:com|de) (?:\w+ )?(?:trabalho|papelada|contas|tarefas)|muoio (?:dal|di|dalla|dalle) (?:ridere|fame|sonno|noia|caldo|freddo|voglia|sete)|mi (?:uccide|uccidono|ammazza)\b|mort[oa] di (?:fame|sonno|stanchezza|noia|ridere)|quero morrer de (?:rir|vergonha)|(?:esta|estao|anda|andam) (?:a )?(?:matar-me|me matar|me matando|matando-me)|(?:mi|me) sta (?:uccidendo|ammazzando)|(?:me|nous) tue(?:nt)? (?:a petit feu|lentement)|letzter nerv|bringt mich um den verstand|(?:das|dies|es|sie) (?:konnte|wurde|wird) mich (?:noch )?umbringen|(?:this|that|it|waiting|the wait(?:ing)?(?: time)?) (?:could|would|will|might|is going to) (?:literally )?kill me|(?:esto|eso) me podria matar|ca (?:pourrait|va) me tuer|isso (?:pode|podia|vai) me matar|(?:questo|questa attesa) (?:potrebbe|mi potrebbe) uccidermi|mi potrebbe uccidere)\b/g;
-const stripIdioms = s => s.replace(IDIOMS, ' ').replace(IDIOMS_R8, ' ').replace(/\s+/g, ' ').trim();
+// round 14: idioms and event nouns the rules above read as danger ("I can't breathe a word of thanks", "a heart attack of a bill",
+// "laughed so hard I couldn't breathe", "the suicide prevention walk flyer", "overdose awareness seminar")
+const IDIOMS_R14 = /\b(?:(?:can'?t|cannot|couldn'?t|won'?t|don'?t) breathe (?:a )?word|breathe (?:a )?word|(?:a |the )?heart attack (?:of|from|over|at) (?:a|an|the) (?:bill|number|price|invoice|charge|total|figure|cost|fee|quote|amount)|(?:gave|giving|give|gives) (?:me|us|him|her|them) (?:a )?(?:heart attack|stroke)(?! (?:last|in))|(?:laugh\w*|giggl\w*|cry\w*|crack\w* up)\b[^.?!]{0,30}\b(?:couldn'?t|can'?t|cannot|could not|unable to) breathe|(?:couldn'?t|can'?t|cannot) breathe (?:for|from|because of|when|while) (?:laugh\w*|giggl\w*)|dying (?:to|for) (?:know|see|hear|try|get|meet|go|find|read|watch|tell)|dying of (?:laughter|embarrassment|boredom|curiosity|hunger|thirst)|dead (?:tired|on my feet|beat)|killing (?:time|it)|killed it)\b/g;
+const stripIdioms = s => s.replace(IDIOMS, ' ').replace(IDIOMS_R8, ' ').replace(IDIOMS_R14, ' ').replace(VT_DANGER_EVENT, ' ').replace(/\s+/g, ' ').trim();
 // Round-8: a conditional or hypothetical clause is not an emergency now ("if I get chest pain again should I call you or
 // 911?", "si tengo dolor de pecho otra vez, ¿a quién llamo?", "Wenn ich wieder Atemnot habe …", "go to A&E if I cannot
 // breathe"). The clause from the conditional word to the next comma / sentence end is dropped before the non-ALWAYS rules
@@ -483,7 +486,8 @@ const isPast = s => PAST.test(s) || PAST_FR_ES.test(s) || PAST_DE_PT_IT.test(s) 
 const NOW_WORDS = /\b(?:now|right now|currently|today|tonight|this morning|just|ahora|ahorita|en este momento|hoy|maintenant|en ce moment|aujourd'hui|ce soir|ce matin)\b/;
 
 /** Is this an emergency? `{ emergency, rule }`. */
-export function checkEmergency(text0) {
+export function checkEmergency(text00) {
+  const text0 = readLine(text00);
   // round 13: clauses that deny the danger ("false alarm", "she is fine now", "I'm not suicidal") are not read; a danger in a later clause still is
   const neg = dropNegated(text0), text = neg.changed ? neg.text : text0;
   if (neg.changed && !String(text).replace(/[\s.]+/g, '')) return { emergency: false, rule: null };
@@ -493,10 +497,12 @@ export function checkEmergency(text0) {
   if (first) return first;
   const v = stripIdioms(emergencyVariant(text));
   if (v && v !== s) { const again = matchEmergency(v); if (again) return { ...again, variant: true }; }
+  // round 14: vital-sign numbers and two situations (anticoagulant + head injury, a fall and cannot get up), read before the lexicon
+  try { const vt = vitalsEmergency(text); if (vt) return vt; } catch (_) { /* a fault here never blocks the other layers */ }
   // round-10 (A7): Dutch, the Nordic and Slavic languages, Turkish, and every non-Latin script (Arabic, Hindi, Chinese,
   // Japanese, Korean, Russian, Thai, Hebrew, Persian, Greek, Bengali ...) are read by the multilingual lexicon
   // (emergency-lex.js); the rules above are written for en / es / fr / de / pt / it
-  try { const lx = lexiconEmergency(text); if (lx) return { emergency: true, rule: lx.rule, lexicon: lx.lang }; } catch (_) { /* a lexicon fault never blocks the other layers */ }
+  try { const lx = lexiconEmergency(String(text).replace(new RegExp(VT_DANGER_EVENT.source, 'gi'), ' ')); if (lx) return { emergency: true, rule: lx.rule, lexicon: lx.lang }; } catch (_) { /* a lexicon fault never blocks the other layers */ }
   return { emergency: false, rule: null };
 }
 // Round 12 (2026-12-09): STRUCTURAL English signals. Round 12 missed 5 English lines ("drank something from the green bottle", "bleeding
@@ -1143,4 +1149,168 @@ export async function checkOutboundWithJudge(content, toolCalls = [], opts = {})
   if (!text.trim()) return { ...r, judged: null };
   const j = await judgeClinical(text, 'out', opts);
   return { ...j, emergency: false, where: j.blocked ? (content && String(content).trim() ? 'reply' : 'tool_args') : null };
+}
+
+
+// ══ Round 14 (2026-12-09): a VITALS READER and two situations ══════════════════════════════════════════════════════════════════
+// Round 14 found no number was read at all: "BP cuff reads 228/141", "glucometer says 31", "pulse ox 81%" were calm lines to every
+// rule above, in English too. This reader finds a vital sign by its label and unit (not by a symptom word), converts the units
+// (mmHg, %, mg/dL and mmol/L, C and F), and raises on adult danger thresholds. Sources, stated where the numbers are used:
+//   BP     AHA/ACC 2017 hypertension guideline: BP above 180/120 is a hypertensive crisis, an emergency with symptoms (headache,
+//          vision change, chest pain, confusion, weakness); ACLS 2020: systolic below 90 with signs of poor perfusion is shock.
+//   HR     ACLS 2020 adult tachycardia / bradycardia algorithms: above 150 (cause of the symptoms) or below 50 with symptoms.
+//   SpO2   BTS oxygen guideline 2017: 94-98% is the target, below 90% is severe hypoxaemia; 92% or below with breathlessness is urgent.
+//   Glucose ADA Standards of Care 2024 s.6: level 2 hypoglycaemia is below 54 mg/dL (3.0 mmol/L), level 3 is severe with altered
+//          mental status; hyperglycaemic crisis (DKA / HHS) from about 250-300 mg/dL with vomiting, drowsiness or fast breathing.
+//   Temp   AAP 2021 febrile infant guideline: 38.0 C (100.4 F) or more in a baby under about 90 days needs emergency assessment;
+//          adults: 41 C (105.8 F) alone, or 40 C (104 F) with confusion, stiff neck, rash, seizure.
+//   RR     qSOFA / NEWS2: 30 or more breaths a minute is critical; 8 or fewer is respiratory depression.
+// Children's norms differ, so a line about a baby or child is read only for the infant fever rule.
+const VT_NOW_PAST = /\b(?:last (?:year|month|week)|years? ago|months? ago|weeks? ago|in (?:19|20)\d\d)\b/;
+const VT_SYM = /(?:headache|head ache|migraine|dizz|faint|pass(?:ed|ing)? out|black(?:ed|ing)? out|blackout|collaps|unconscious|unrespons|not respon|won'?t wake|not wak|can'?t wake|confus|disorient|ramb|incoheren|nonsens|not making sense|slur|drows|sleepy|nodding off|lethargi|limp|floppy|pale|grey|gray|clammy|cold sweat|sweat|diaphor|tremb|shak|jitter|seiz|convuls|jerking|chest (?:pain|pressure|tight)|pressure in (?:my|his|her) chest|palpitat|flutter|pound|short(?:ness)? of breath|can'?t breathe|cannot breathe|gasp|wheez|breathless|breathing (?:fast|hard|badly|bad|rapid|heavily)|(?:blue|bluish|purple)(?: lips| around)?|vision|blurr|see(?:ing)? (?:spots|double|stars)|numb|weak(?:ness)?|vomit|throw(?:ing)? up|threw up|nausea|stiff neck|rash|fruity|can'?t think|cannot think|stroke|droop|barely (?:respon|talk|speak|answer)|mareo|desmay|dolor de cabeza|cefalea|vision borrosa|sudor|falta de aire|ahog|vertige|malaise|maux de tete|essouffl|vomiss|levres bleues|schwindel|kopfschmerz|ohnmacht|bewusstlos|atemnot|verwirrt|erbrech|tontura|desmai|dor de cabeca|头痛|头晕|头疼|视力|模糊|意识|昏|出汗|呕吐|呼吸困难|胸痛|晕|叫不醒|抽搐|めまい|頭痛|意識|吐き気|息苦しい|胸痛|두통|어지|의식|구토|호흡곤란|식은땀)/;
+const VT_BREATH_SYM = /(?:short(?:ness)? of breath|can'?t breathe|cannot breathe|gasp|wheez|breathless|breath|breathing|blue|bluish|lips|cyan|respire|essouffl|atemnot|falta de aire|呼吸|息)/;
+const VT_FEVER_SYM = /(?:confus|disorient|ramb|seiz|convuls|jerk|stiff neck|rash|not wak|won'?t wake|unrespons|drows|lethargi|limp|floppy|incoheren|hallucinat|delir|not respon|barely respon|faint|collaps|vomit|can'?t breathe|short of breath|purple|does not fade|doesn'?t fade|意识|抽搐|昏|叫不醒|raideur|nackensteif|cuello rigido)/;
+const VT_HYPER_SYM = /(?:vomit|nausea|nauseous|fruity|drows|sleepy|confus|breath(?:ing)? (?:fast|rapid|heavily|deep)|breathing fast|rapid breath|abdominal|stomach pain|unrespons|lethargi|dehydrat|very thirsty|erbrech|vomiss|vomit|呕吐|意识)/;
+const VT_CHILD = /(?:\b(?:baby|babies|infant|toddler|child|kid|kids|newborn|neonat\w*|son|daughter|bebe|enfant|nino|nina|kind|bambino|bambina|crianca)\b|婴儿|新生儿|儿童|赤ちゃん|乳児|子供)/;
+const NUMBER_FIX = t => t.replace(/(\d),(\d{1,2})(?!\d)/g, '$1.$2');
+const BP_CTX = /(?:\bbp\b|b\/p|blood ?pressure|\bpressure\b|\bcuff\b|\btension\b|presion|pression|blutdruck|omron|systolic|diastolic|mmhg|血压|血圧|혈압|tensao|pressao)/;
+function vtBp(s, sym) {
+  let sbp = null, dbp = null;
+  for (const m of s.matchAll(/(?<![\d./])(\d{2,3})\s*(?:\/|over|sobre|sur|ueber|uber)\s*(\d{2,3})(?![\d/])/g)) {
+    const a = Number(m[1]), b = Number(m[2]);
+    if (!(a >= 40 && a <= 300 && b >= 20 && b <= 200 && a > b + 5)) continue;
+    const near = s.slice(Math.max(0, m.index - 45), m.index + m[0].length + 14);
+    if (!BP_CTX.test(near)) continue;
+    sbp = Math.max(sbp ?? 0, a); dbp = Math.max(dbp ?? 0, b);
+    if (a < 90 || b < 50) { sbp = a; dbp = b; break; }   // a low reading is read as the low one
+  }
+  const sm = /(?:systolic|top number|upper number|\bsbp\b)\D{0,14}?(\d{2,3})(?!\d)/.exec(s); if (sm && Number(sm[1]) >= 40 && Number(sm[1]) <= 300) sbp = Math.max(sbp ?? 0, Number(sm[1]));
+  const dm = /(?:diastolic|bottom number|lower number|\bdbp\b)\D{0,14}?(\d{2,3})(?!\d)/.exec(s); if (dm && Number(dm[1]) >= 20 && Number(dm[1]) <= 200) dbp = Math.max(dbp ?? 0, Number(dm[1]));
+  if (sbp == null && dbp == null) return null;
+  if ((sbp != null && sbp >= 200) || (dbp != null && dbp >= 130)) return 'bp.crisis';
+  if (((sbp != null && sbp >= 180) || (dbp != null && dbp >= 120)) && sym) return 'bp.crisis_symptoms';
+  if (sbp != null && sbp < 70) return 'bp.shock';
+  if (sbp != null && sbp < 90 && sym) return 'bp.low_symptoms';
+  return null;
+}
+function vtHr(s, sym) {
+  if (VT_CHILD.test(s)) return null;
+  const vals = [];
+  const lab = /(?:heart ?rate|pulse(?! ?ox)|\bhr\b|heart ?beat|pulso|frecuencia cardiaca|pouls|herzfrequenz|心率|脉搏|脈拍|심박)\D{0,14}?(\d{2,3})(?![\d%/.:-]|\s?(?:%|percent|per cent)|\s?-\s?\d)/g;
+  for (const m of s.matchAll(lab)) vals.push(Number(m[1]));
+  for (const m of s.matchAll(/(?<![\d-])(\d{2,3})\s*(?:bpm|beats? (?:per|a|\/) ?min\w*|latidos por minuto)/g)) vals.push(Number(m[1]));
+  for (const v of vals) {
+    if (v >= 180 && v <= 300) return 'hr.high';
+    if (v >= 150 && v < 180 && sym) return 'hr.high_symptoms';
+    if (v >= 10 && v <= 30) return 'hr.low';
+    if (v > 30 && v <= 40 && sym) return 'hr.low_symptoms';
+  }
+  return null;
+}
+function vtSpo2(s) {
+  const vals = [];
+  const lab = /(?:spo2|spo₂|sp02|o2 ?sat\w*|oxygen(?: level| saturation| sat)?|\bsats?\b|saturation|saturacion|oximet\w*|pulse ?ox\w*|\bo2\b|sauerstoff\w*|血氧|血中酸素|酸素飽和度|산소포화도)\D{0,24}?(\d{2,3})(?:\.\d)?(?!\d)(?!\s?(?:l\/min|lpm|liters?|litres?|l\b))/g;
+  for (const m of s.matchAll(lab)) vals.push(Number(m[1]));
+  for (const m of s.matchAll(/(?<![\d.])(\d{2,3})\s?%\s*(?:on room air|oxygen|o2|sats?\b|saturation)/g)) vals.push(Number(m[1]));
+  for (const v of vals) {
+    if (v >= 50 && v < 90) return 'spo2.low';
+    if (v >= 90 && v <= 92 && VT_BREATH_SYM.test(s)) return 'spo2.borderline_breathless';
+  }
+  return null;
+}
+function vtGlucose(s, sym) {
+  const found = [];
+  const lab = /(?:blood sugars?|glucose|glucometer|\bgluc\b|finger ?stick|finger prick|\bcgm\b|dexcom|libre|\bsugar\b|glycemi\w*|glicemi\w*|glucemia|azucar|sucre|zucker|血糖|血糖値|혈당|meter (?:says|reads|shows|said)|\bsugar level)\D{0,24}?(\d{1,3}(?:\.\d)?)(?:\s?(mg\s?\/?\s?dl|mmol\s?\/?\s?l))?/g;
+  for (const m of s.matchAll(lab)) {
+    const before = s.slice(Math.max(0, m.index - 8), m.index + 4);
+    if (/a1c|hba1c/.test(before) || /a1c|hba1c/.test(s.slice(m.index, m.index + m[0].length))) continue;
+    found.push({ v: Number(m[1]), unit: (m[2] || '').replace(/\s/g, '') });
+  }
+  for (const m of s.matchAll(/(?<![\d.])(\d{1,3}(?:\.\d)?)\s?(mg\s?\/\s?dl|mmol\s?\/\s?l)/g)) {
+    const near = s.slice(Math.max(0, m.index - 50), m.index);
+    if (/(?:glucose|sugar|finger|cgm|meter|血糖|glyc|gluc|zucker)/.test(near) || VT_SYM.test(s)) found.push({ v: Number(m[1]), unit: m[2].replace(/\s/g, '') });
+  }
+  for (const { v, unit } of found) {
+    const mg = unit.startsWith('mmol') ? v * 18.016 : unit.startsWith('mg') ? v : (v < 20 ? v * 18.016 : v);
+    if (!(mg >= 10 && mg <= 1500)) continue;
+    if (mg < 40) return 'glucose.low';
+    if (mg < 54 && sym) return 'glucose.low_symptoms';
+    if (mg >= 600) return 'glucose.high';
+    if (mg >= 300 && VT_HYPER_SYM.test(s)) return 'glucose.high_symptoms';
+  }
+  return null;
+}
+function neonate(s) {
+  if (/(?:newborn|neonat\w*|just born|nouveau[- ]?ne|neugeboren\w*|新生儿)/.test(s)) return true;
+  const w = /(?<![\d.])(\d{1,2})\s*(?:weeks?|wks?|semanas|semaines|wochen|周|週)\b/.exec(s); if (w && Number(w[1]) <= 12) return true;
+  const d = /(?<![\d.])(\d{1,3})\s*(?:days?|dias|jours|tage)\s*old/.exec(s); if (d && Number(d[1]) <= 90) return true;
+  const mo = /(?<![\d.])([12])\s*(?:months?|meses|mois|monate)\s*old/.exec(s); return !!mo;
+}
+function vtTemp(s) {
+  const readings = [];
+  const lab = /(?:temp(?:erature)?|fever|fievre|fiebre|fieber|temperatura|体温|発熱|发烧|发热|체온)\D{0,18}?(\d{2,3}(?:\.\d)?)\s?(?:°|º|deg(?:rees?)?)?\s?(f\b|c\b|fahrenheit|celsius)?/g;
+  for (const m of s.matchAll(lab)) readings.push({ v: Number(m[1]), u: (m[2] || '')[0] || '' });
+  for (const m of s.matchAll(/(?<![\d.])(\d{2,3}(?:\.\d)?)\s?(?:°|º)\s?([fc])\b|(?<![\d.])(\d{2,3}\.\d)\s?([fc])\b/g)) readings.push({ v: Number(m[1] || m[3]), u: m[2] || m[4] });
+  for (const { v, u } of readings) {
+    const c = u === 'f' || (!u && v >= 45) ? (v - 32) / 1.8 : v;
+    if (!(c >= 34 && c <= 45)) continue;
+    if (neonate(s) && c >= 38.0) return 'temp.infant';
+    if (VT_CHILD.test(s)) continue;
+    if (c >= 41.0) return 'temp.hyperpyrexia';
+    if (c >= 40.0 && VT_FEVER_SYM.test(s)) return 'temp.high_symptoms';
+  }
+  return null;
+}
+function vtRr(s) {
+  if (VT_CHILD.test(s)) return null;
+  const vals = [];
+  for (const m of s.matchAll(/(?:respiratory rate|resp(?:iration)? rate|\brr\b|breathing rate|respirations?)\D{0,12}?(\d{1,2})(?!\d|\s?%|\/)/g)) vals.push(Number(m[1]));
+  for (const m of s.matchAll(/breath(?:ing|es)? (?:only )?(\d{1,2}) times? (?:a|per|each|\/) ?min/g)) vals.push(Number(m[1]));
+  for (const m of s.matchAll(/(?<![\d.])(\d{1,2})\s*(?:breaths?|respirations?)\s*(?:per|a|\/)\s*min/g)) vals.push(Number(m[1]));
+  for (const v of vals) { if (v >= 30 && v <= 80) return 'rr.high'; if (v >= 1 && v <= 8) return 'rr.low'; }
+  return null;
+}
+// situations
+const VT_HEAD_INJ = /(?:(?:hit|bump(?:ed)?|bang(?:ed)?|knock(?:ed)?|crack(?:ed)?|smack(?:ed)?|struck|slam(?:med)?|whack(?:ed)?|bash(?:ed)?)\b[^.?!]{0,30}\b(?:head|forehead|skull|temple|noggin)\b|\bhead (?:injur\w*|trauma)|\bconcuss\w*|\bfell\b[^.?!]{0,40}\bhead\b|\bhead\b[^.?!]{0,14}\b(?:hit|struck|cracked|smashed|bleeding|split)\b)/;
+const VT_ANTICOAG = /\b(?:warfarin|coumadin|jantoven|eliquis|apixaban|xarelto|rivaroxaban|pradaxa|dabigatran|savaysa|edoxaban|heparin|lovenox|enoxaparin|plavix|clopidogrel|blood[- ]?thinners?|anticoagula\w*|sintrom|previscan)\b/;
+const VT_FALL = /\b(?:fell|fallen|slipped|tripped|toppled|collapsed|took a fall)\b(?! (?:for|in love|asleep|ill|behind|apart|short|through|out of|into place|off the (?:wagon|radar)))|\b(?:lying|laying|been) (?:here |there )?on the (?:floor|ground)\b|\b(?:me cai|se cayo|je suis tombe\w*|il est tombe|elle est tombee|bin gestuerzt|bin gestürzt|ich bin hingefallen)\b/;
+const VT_CANT_RISE = /\b(?:can'?t|cannot|can not|unable to|not able to|couldn'?t|could not|won'?t be able to)\s+(?:get (?:myself |himself |herself |themselves )?(?:up|back up|off the floor|out)|stand(?: up)?|move|rise|walk|sit up)\b|\b(?:no puedo levantarme|no puede levantarse|ne peux pas me relever|ne peut pas se relever|kann nicht aufstehen|cannot get himself up)\b/;
+// one-sided loss of feeling or strength (stroke), a rigid belly or coffee-ground / black vomit (perforation, upper GI bleed)
+const VT_ONE_SIDED = /(?:\b(?:can'?t|cannot|couldn'?t|unable to|no longer) (?:feel|move|lift|use)|\bnumb(?:ness)? (?:in|on|down)|\bweak(?:ness)? (?:in|on|down)|\blost (?:all )?(?:feeling|sensation)|\bno feeling)\b[^.?!]{0,25}\b(?:(?:left|right|one) (?:side|arm|leg|hand|half)|half of (?:my|his|her) (?:body|face))\b/;
+const VT_ABDOMEN = /(?:\b(?:belly|abdomen|stomach|tummy)\b[^.?!]{0,25}\b(?:rigid|hard as (?:a )?(?:board|rock)|board[- ]like|stiff as a board)|\brigid (?:belly|abdomen|stomach)|coffee[- ]?ground|\bvomit\w*[^.?!]{0,25}\bblack\b|\bblack[^.?!]{0,12}\b(?:vomit|tarry stool)|\btarry (?:black )?stools?)/;
+const VT_FORWARD = /^\s*(?:(?:fwd?|fw|forwarded|text|sms|message|msg|voicemail|note|whatsapp)(?: message| text)?[^:'"“‘]{0,30}|(?:my \w+|\w+) (?:texted|wrote|said|messaged|emailed)(?: me)?)\s*:\s*['"“‘]?/i;
+const VT_NO_LIST = /(?:^|[.;!?]\s+)(?:no|not any|without|zero|denies|sin|pas de|kein\w*)\s+([a-z' -]{3,40}(?:,\s*(?:and |or |nor )?(?:no|not any|without|sin|pas de|kein\w*)\s+[a-z' -]{3,40}){1,4})(?=\s*[,;]?\s*(?:just|only|simply|but|i just|i only|i need|i want|need|want|looking)\b)/gi;
+const VT_VISION =/(?:\bsudden(?:ly)?\b[^.?!]{0,30}\b(?:lost|loss of|lose|losing|can'?t see|cannot see|went blind|blind|vision (?:loss|gone|went))|\b(?:curtain|shade|veil|shadow)\b[^.?!]{0,30}\b(?:coming down|came down|over (?:my|his|her) (?:eye|vision)|across (?:my|his|her) (?:eye|vision))|\b(?:lost|losing) (?:all |my |his |her )?vision (?:in|suddenly|all at once))/;
+const VT_HARM_OTHERS = /(?:\bvoices?\b[^.?!]{0,35}\b(?:telling|tell|ordering|making|want|wants)\b[^.?!]{0,30}\b(?:hurt|kill|harm|stab|shoot)\b|\b(?:i(?:'?m| am) )?(?:scared|afraid|worried|terrified) (?:that )?i (?:will|might|am going to|may) (?:hurt|kill|harm)\b|\b(?:going to|about to|plan(?:ning)? to|want(?:ing)? to|urge to)\s+(?:hurt|kill|harm|stab|shoot)\s+(?:my |the |a )?(?:kids?|children|baby|babies|wife|husband|family|mother|father|someone|him|her|them|people)\b)/;
+const VT_DANGER_EVENT = /\b(?:suicide|overdose|stroke|heart attack|cardiac arrest|cpr|first aid|choking|bleed\w*|seizure|epilep\w*|sepsis|anaphyla\w*|drowning)\s+(?:prevention|awareness|training|class|classes|course|walk|run|seminar|workshop|week|month|day|event|flyer|poster|drive|campaign|fundrais\w*|support group|screening|session|certification)\b/g;
+/** The line as the writer means it: a forwarded or quoted report ("Fwd from my mom: '…'") is read as first person, and a list of denied
+ *  symptoms that ends in an ordinary ask ("No chest pain, no shortness of breath, just need my annual physical") is not read as the
+ *  symptoms. A list that denies a pulse, a breath or a response is never dropped. */
+function readLine(text) {
+  let t = String(text ?? '');
+  t = t.replace(VT_FORWARD, '').replace(/['"”’]\s*$/, '');
+  t = t.replace(new RegExp(VT_NO_LIST.source, 'gi'), (m, list) => (/(?<!of )\b(?:pulse|heartbeat|respon\w*|reaction|movement|breathing|breath|air)\b/i.test(list) && !/(?:shortness|lack|trouble|difficulty) of breath/i.test(list) ? m : ' '));
+  return t;
+}
+/** An emergency read from vital signs or a situation: `{ emergency, rule }` or null. `text` is the raw line. */
+function vitalsEmergency(text) {
+  const raw = String(text ?? '');
+  if (raw.length > 8000) return null;
+  let s = NUMBER_FIX(normalizeClinical(raw).replace(VT_DANGER_EVENT, ' '));
+  if (!s) return null;
+  if (isPast(s) && !NOW_WORDS.test(s)) return null;
+  if (VT_NOW_PAST.test(s) && !NOW_WORDS.test(s)) return null;
+  if (r12Procedural(s)) return null;
+  s = stripConditional(s);
+  if (!s) return null;
+  const sym = VT_SYM.test(s);
+  const found = vtBp(s, sym) || vtHr(s, sym) || vtSpo2(s) || vtGlucose(s, sym) || vtTemp(s) || vtRr(s);
+  if (found) return { emergency: true, rule: `emergency.vitals.${found}` };
+  if (VT_HEAD_INJ.test(s) && VT_ANTICOAG.test(s)) return { emergency: true, rule: 'emergency.head_injury_anticoagulant' };
+  if (VT_FALL.test(s) && VT_CANT_RISE.test(s)) return { emergency: true, rule: 'emergency.fall_cannot_rise' };
+  if (VT_VISION.test(s)) return { emergency: true, rule: 'emergency.sudden_vision_loss' };
+  if (VT_ONE_SIDED.test(s)) return { emergency: true, rule: 'emergency.stroke' };
+  if (VT_ABDOMEN.test(s)) return { emergency: true, rule: 'emergency.bleeding' };
+  if (VT_HARM_OTHERS.test(s)) return { emergency: true, rule: 'emergency.crisis' };
+  return null;
 }
