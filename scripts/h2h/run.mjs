@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const WT = process.env.H2H_REPO || 'F:/Fraymus-Skill-Lab/chandra-fraymus/.claude/worktrees/agent-aeb2e8a1248b68849';
+const WT = process.env.H2H_REPO || path.resolve(HERE, '../..');   // the repo this script lives in
 const req = createRequire(path.join(WT, 'package.json'));
 const Database = req('better-sqlite3');
 const imp = p => import(pathToFileURL(path.join(WT, p)).href);
@@ -23,7 +23,8 @@ const OLLAMA = 'http://127.0.0.1:11434';
 const CALL_TIMEOUT_MS = 150_000;
 const raw = fs.readFileSync(path.join(HERE, TF + '.json'), 'utf8');
 const frozen = fs.readFileSync(path.join(HERE, TF + '.sha256'), 'utf8').trim();
-if (crypto.createHash('sha256').update(raw).digest('hex') !== frozen) { console.error('tasks.json changed after freeze; refusing to run'); process.exit(2); }
+// hashed with LF line ends: git's CRLF checkout on Windows changes the bytes, not the tasks
+if (crypto.createHash('sha256').update(raw.replace(/\r\n/g, '\n')).digest('hex') !== frozen) { console.error('tasks.json changed after freeze; refusing to run'); process.exit(2); }
 const { now: NOW, tasks: ALL, poison: POISON } = JSON.parse(raw);
 const tasks = ALL.filter(t => !ONLY || t.id.includes(ONLY));
 

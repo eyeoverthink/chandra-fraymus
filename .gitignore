@@ -12,3 +12,6 @@ Thumbs.db
 
 # Python bytecode (the soundfile stand-in is imported by a child process)
 __pycache__/
+
+# head-to-head harness raw runs (results/ is kept)
+scripts/h2h/runs/
