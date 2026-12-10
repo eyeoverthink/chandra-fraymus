@@ -23,7 +23,7 @@ import { AgentError, fail } from './schema.js';
 import { beginSandboxedRun, sandboxChildEnv } from '../local-operator.js';
 import { DATA_DIR } from '../config.js';
 import { writeStarterProject, starterNote, fixProjectEsm, importProblems, repairMissingExports, appThrowing, retryGoal, createFilesGoal, filesMentioned, rewritePrompt, extractFileContent, fixPromptCap, firstFailure, lineCount, SMALL_FILE_LINES, STARTER_TEMPLATES, guardStarterExports } from './app-starter.js';
-import { specTestRequirements, checkOwnTests, ownTestProblems, requiredTestsNote, numberedRequirements, countOwnTests, ownTestCountGate } from './app-test-gate.js';
+import { specRequirements, checkOwnTests, ownTestProblems, requiredTestsNote, numberedRequirements, countOwnTests, ownTestCountGate } from './app-test-gate.js';
 import { APP_AGENT_BUDGET } from './budget.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -1225,7 +1225,7 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
     const p = request.project;
     const scaffold = milestone.kind === 'scaffold' ? `\n${SCAFFOLD_HINT}\n` : '';
     const tests = usesNodeTest(request, plan) && writesTests(milestone) ? `\n\n${NODE_TEST_REMINDER}` : '';
-    const required = gateApplies(request, plan, milestone) ? `\n\n${requiredTestsNote(specTestRequirements(request.spec))}` : '';
+    const required = gateApplies(request, plan, milestone) ? `\n\n${requiredTestsNote(specRequirements(request.spec))}` : '';
     return `You are building one milestone of an app in the workspace folder "${p}/". Every path you use starts with "${p}/".
 
 SPEC (the user's request):
@@ -1245,7 +1245,7 @@ Write every file the milestone lists. Write complete, working code with no place
   }
   // R8 P3: the own-test gate judges the plan's (last) tests milestone, when tests run with node:test and the spec lists tests
   function gateApplies(request, plan, milestone) {
-    return ownTestGate && request.runTests !== false && milestone.kind !== 'fix' && milestone.index === gatedTestsIndex(plan) && usesNodeTest(request, plan) && specTestRequirements(request.spec).length > 0;
+    return ownTestGate && request.runTests !== false && milestone.kind !== 'fix' && milestone.index === gatedTestsIndex(plan) && usesNodeTest(request, plan) && specRequirements(request.spec).length > 0;
   }
   // goal: a ready goal text (retries, fix rounds and "create X" steps build a small one); step: a requestId suffix; fresh:
   // a conversation of its own, so no earlier milestone's turns are carried in (r5: retries overflowed the context).
