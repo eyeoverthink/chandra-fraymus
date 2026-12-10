@@ -612,6 +612,25 @@ export function gatedTestsIndex(plan) {
   return writing.length ? writing.at(-1).index : -1;
 }
 /**
+ * 2026-12-10 app bench (qwen3-coder:30b, audit-log): the scaffold milestone took 35 of 70 minutes (two attempts, 13 list/read
+ * calls then budget_context) re-making package.json and src/app.js that the builder's starter had already written. When the
+ * starter wrote or kept every file the scaffold milestone lists and a feature milestone follows (and a later one remains),
+ * the scaffold's goal and paths are folded into that feature milestone, so one agent run does both. Returns the plan
+ * unchanged otherwise; `folded` says whether it changed.
+ */
+export function foldStarterScaffold(plan, starter) {
+  const list = plan?.milestones ?? [];
+  const [first, second] = list;
+  const have = starter && !starter.error ? [...(starter.written ?? []), ...(starter.kept ?? [])] : [];
+  const covered = p => p.endsWith('/') ? have.some(f => f.startsWith(p)) : have.includes(p);
+  if (list.length < 3 || first?.kind !== 'scaffold' || second?.kind !== 'feature' || !first.paths.length || !first.paths.every(covered)) return { plan, folded: false };
+  const seen = new Set();
+  const entries = [...(second.entries ?? []), ...(first.entries ?? [])].filter(e => { const k = `${e.path}|${e.folder ? 1 : 0}`; if (seen.has(k)) return false; seen.add(k); return true; });
+  const merged = { ...second, goal: `${second.goal}\nAlso (the planned scaffold step; the builder's starter already wrote these files, so edit them, do not recreate them): ${first.goal}`.slice(0, 4000),
+    paths: [...new Set([...second.paths, ...first.paths])], entries };
+  return { plan: { ...plan, milestones: [merged, ...list.slice(2)].map((m, index) => ({ ...m, index })) }, folded: true };
+}
+/**
  * R8 P3: a planning failure worth one more try after a pause: the pool (or the live server's relay) was busy, timed out,
  * was exhausted or answered 502/503. Never a missing model (404), a bad request, or a context that does not fit.
  */
@@ -1339,6 +1358,12 @@ Write every file the milestone lists. Write complete, working code with no place
         if (written.written.length) result.starter.commit = await commit(cwd, `Starter project (written by the app builder): ${written.written.join(', ')}`).catch(error => ({ committed: false, error: String(error.stderr || error.message).slice(0, 300) }));
         save({});
       } catch (error) { result.starter = { error: String(error.message).slice(0, 300) }; }
+      const fold = foldStarterScaffold(plan, result.starter);
+      if (fold.folded) {
+        result.scaffoldFolded = { from: plan.milestones.length, to: fold.plan.milestones.length, into: fold.plan.milestones[0].title };
+        plan = fold.plan;
+        save({});
+      }
     }
     const moduleLineFor = async () => moduleNote(await packageType(cwd));
     const readFiles = async files => {
