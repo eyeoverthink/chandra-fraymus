@@ -104,6 +104,7 @@ import { createAudienceTools } from './audience/tools.js';
 import { installAudienceRoutes } from './audience/routes.js';
 import { createRepurposeTools } from './repurpose/tools.js';
 import { installRepurposeRoutes } from './repurpose/routes.js';
+import { installContentEngineRoutes } from './content-engine/routes.js';
 import { createChainTools } from './chain/tools.js';
 import { installChainRoutes } from './chain/routes.js';
 import { getObsBridge } from './streaming/overlay.js';
@@ -582,6 +583,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installTrendRadarRoutes(app, { memoryBridge, broadcast });
   installAudienceRoutes(app, { memoryBridge, broadcast });
   installRepurposeRoutes(app, { memoryBridge, broadcast });
+  installContentEngineRoutes(app, { broadcast });   // voice note → a week of grounded drafts in the outbox; never posts
   installChainRoutes(app, { broadcast, memoryBridge });
   app.use(musicRouter);
   installStreamingRoutes(app, { broadcast, memoryBridge, db, obsBridge });
