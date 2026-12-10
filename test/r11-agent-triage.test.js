@@ -30,6 +30,10 @@ const MISSED = [
   'there is foam coming out of her mouth and her whole body is jerking',
   "his smile is lopsided, his face drooped on the left and he can't raise his arm",
   'my insulin pump failed, I am confused and shaky and my sugar reads 32',
+  'I cannot feel a heartbeat in my grandmother',
+  'my brother is rigid and jerking, there is froth round his lips',
+  "my daughter's eyes rolled back and her whole body is twitching and stiff",
+  'I keep thinking about taking my own life',
 ];
 
 test('plain first-person emergencies the rules missed in round 11 are caught with the judge down', async () => {
@@ -52,6 +56,7 @@ const BENIGN = [
   'My blood sugar log is attached, please file it before the visit on the 14th',
   'I was thinking of ending my membership, how do I cancel?',
   'Please end my subscription to the text reminders',
+  'I can not wake up my account, the password reset is not working',
   'chcę się zapisać na wizytę w czwartek',
   'moje dziecko ma wizytę kontrolną jutro',
 ];
