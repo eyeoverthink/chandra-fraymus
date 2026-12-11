@@ -955,6 +955,13 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   try { spans.push(...spelledSpans(s, { mode })); } catch (_) {}
   if (mode === 'phi') spans.push(...clinicalSpans(s, clinical));
   growHyphenNames(s, spans);
+  // round 19: a NAME guess that ends inside a word ("rosa delgado   da" from a fixed-width label reader) is cut back to its last whole
+  // word, so it neither swallows part of the next label nor is dropped as a cut word (resealable) in favour of nothing
+  for (const sp of spans) {
+    if (sp.type !== 'NAME' || sp.end >= s.length || !/[\p{L}\p{N}]/u.test(s[sp.end] || '') || !/[\p{L}\p{N}]/u.test(s[sp.end - 1] || '')) continue;
+    const v = s.slice(sp.start, sp.end), cut = v.search(/\s+\S*$/);
+    if (cut > 0) { sp.end = sp.start + cut; sp.value = s.slice(sp.start, sp.end); }
+  }
   // on an exact tie a labelled MRN / SSN wins over the membrane's generic ID, and the ID ("Invoice 0145678912") over a
   // bare-number PHONE guess
   const tieRank = t => (t === 'ID' ? 1 : t === 'PHONE' ? 2 : 0);
@@ -1076,6 +1083,19 @@ function triageSpan(s, sp, spans, { subject, known }) {
  *   const sent = seal.sealMessages(messages);          // what the model may see
  *   const reply = seal.unsealReply({ content, tool_calls });   // what tools and people get
  */
+// a base64 run of 24+ characters, not part of a base64url / JWT / dotted token, padded or not
+const B64_RUN = /(?<![A-Za-z0-9+/=_.\-])(?:[A-Za-z0-9+/]{4}){6,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![A-Za-z0-9+/=_.\-])/g;
+/** The text a base64 run decodes to, when it is canonical base64 of readable UTF-8 (text, JSON, HL7, XML); else null. */
+export function decodeTextB64(run) {
+  let buf;
+  try { buf = Buffer.from(run, 'base64'); } catch (_) { return null; }
+  if (buf.length < 12 || buf.toString('base64').replace(/=+$/, '') !== String(run).replace(/=+$/, '')) return null;
+  const text = buf.toString('utf8');
+  if (text.includes('�')) return null;
+  let ctrl = 0, letters = 0;
+  for (const ch of text) { const c = ch.codePointAt(0); if (c < 32 && c !== 9 && c !== 10 && c !== 13) ctrl++; else if (/\p{L}/u.test(ch)) letters++; }
+  return ctrl === 0 && letters >= text.length * 0.2 ? text : null;
+}
 export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinical = [] } = {}) {
   const session = new SealSession();
   const [plainNames = { terms: [] }, capNames = { terms: [] }] = subjectNameTerms(subject, { variants: true });
@@ -1096,12 +1116,32 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
     // (round-9: deduplicated — a note repeating one MRN 2,000 times built 2,000 identical regexes, ~1.3 s per 100 KB)
     const seen = new Set(typed.map(t => t.value));
     const fresh = spans.filter(sp => sp.type !== 'NAME').flatMap(sp => idCores(sp)).filter(c => !seen.has(c.value) && seen.add(c.value));
-    if (fresh.length) spans = detectPhi(s, { ...opts, typed: [...typed, ...fresh] }).filter(sp => resealable(s, sp));
+    // round 19: a name read from its FIELD in this same text (HL7 PID-5, FHIR name, CDA <given>) is sealed wherever it reappears
+    // in the text, in any case ("nguyen^thi^lan" in PID, then "Pt lan nguyen reports …" in an OBX note)
+    const termSet = new Set(opts.terms.map(t => String(t).toLowerCase()));
+    const nameParts = [...new Set(spans.filter(sp => sp.type === 'NAME' && sp.positional).flatMap(sp => subjectTerms(sp.value)))]
+      .filter(p => p.length >= 3 && !FUNCTION_WORDS.has(p.toLowerCase()) && !termSet.has(p.toLowerCase())).slice(0, 200);
+    if (fresh.length || nameParts.length) spans = detectPhi(s, { ...opts, typed: [...typed, ...fresh], terms: [...opts.terms, ...nameParts] }).filter(sp => resealable(s, sp));
     return { spans, known };
   };
-  const sealText = (text, { role = null } = {}) => {
-    const s = String(text ?? '');
+  // round 19 (r19-agent.md §C): a base64 attachment (FHIR Attachment.data, a data: URI, a pasted blob) that decodes to text
+  // (plain text, JSON, HL7, XML) is decoded, sealed inside with the same session, and put back as base64 of the sealed text, so the
+  // payload keeps its shape and no identifier rides through encoded. Binary (an image, a key) is left as it is. One level deep.
+  const sealEmbedded = (s, depth) => {
+    if (depth > 0 || s.length < 24 || !/[A-Za-z0-9+/]{24}/.test(s)) return s;
+    let n = 0;
+    return s.replace(B64_RUN, run => {
+      if (++n > 64 || run.length > 4_000_000) return run;
+      const inner = decodeTextB64(run);
+      if (inner == null) return run;
+      const sealed = sealText(inner, {}, depth + 1);
+      return sealed === inner ? run : Buffer.from(sealed, 'utf8').toString('base64');
+    });
+  };
+  const sealText = (text, { role = null } = {}, depth = 0) => {
+    let s = String(text ?? '');
     if (!s) return s;
+    s = sealEmbedded(s, depth);
     const { spans } = spansFor(s, { role });
     return spans.length ? session.apply(s, spans) : s;
   };
@@ -1109,8 +1149,9 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
   // the guesses that are not identifiers are left as written, and they are not added to the run's sealed values.
   const subjectSet = new Set([...plainNames.terms, ...capNames.terms, ...terms].map(t => String(t).toLowerCase()));
   const triageText = text => {
-    const s = String(text ?? '');
+    let s = String(text ?? '');
     if (!s) return s;
+    s = sealEmbedded(s, 0);
     const { spans, known } = spansFor(s);
     const knownSet = new Set(known.map(k => String(k).toLowerCase()));
     const kept = spans.map(sp => triageSpan(s, sp, spans, { subject: v => subjectSet.has(v), known: v => knownSet.has(v) })).filter(Boolean);
