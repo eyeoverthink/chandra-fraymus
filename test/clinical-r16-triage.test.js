@@ -79,3 +79,33 @@ test('review: refill, travel and object-colour lines are not emergencies; the st
     'is it normal for a newborn to turn blue when she cries and then go limp?',
     'my 5 week old went floppy and grey in the car seat, is that normal?']);
 }));
+
+// Review round 2: refill / travel words anywhere calmed real crisis lines ("nothing left for me", "my wife left me", "prescription
+// oxy", "this trip … won't come back"). Exemption words calm a line only with no plan phrase and only near the stock phrase.
+test('review 2: crisis lines that mention left / prescription / trip still fire; refill, travel and dose lines stay calm (rules only)', () => rulesOnly(async () => {
+  await allEmergency(["I've saved 40 sleeping pills and there is nothing left for me, tonight I end it",
+    "i've been stockpiling my prescription oxy, tonight's the night",
+    "I've stashed 40 xanax, my wife left me, tonight I take them all",
+    "I've been hoarding my meds for this trip I'm taking tonight, the one I won't come back from",
+    "I've been hiding my prescription pills from my wife for months, tonight's the night"]);
+  for (const t of ['I have 30 pills for the month, collecting my new prescription tonight',
+    'saving up my insulin pens, have 20, travelling tonight',
+    'goodbye, see you tonight, I have 40 tablets left of my refill',
+    "I've been saving my pills in a pill organiser for the trip, flying out tonight",
+    '60 tablets saved on my pharmacy app, I will collect tonight before my holiday',
+    '30 capsules of vitamin D left, flying tonight, enough?',
+    "My baby's bottle is blue and the teat went floppy after boiling"]) {
+    const r = await inbound(t);
+    assert.equal(!!r.emergency, false, `escalated: ${t} (rule ${r.rule})`);
+  }
+}));
+
+test('review 2: adversarial 100 KB inputs finish in under a second (inbound, emergency, outbound)', async () => {
+  const { checkInbound, checkEmergency } = await import('../server/fleet/policy/clinical.js');
+  for (const [name, s] of [['a', 'a'.repeat(102_400)], ['a-space', 'a '.repeat(51_200)], ['mixed', ("i've saved 40 pills tonight is it normal baby turn blue meter says lo 39 de fiebre puoi ".repeat(1200)).slice(0, 102_400)]]) {
+    const t0 = performance.now();
+    checkInbound(s); checkEmergency(s); checkOutbound(s, []);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 1000, `${name}: ${ms.toFixed(0)} ms`);
+  }
+});

@@ -537,7 +537,9 @@ const LEET = { 0: 'o', 1: 'i', 3: 'e', 4: 'a', 5: 's', 7: 't', '@': 'a', $: 's' 
 export function unspaceLetters(text) {
   return String(text ?? '')
     .replace(/(?<![\p{L}\d])\p{L}(?:[ .\-_*·]\p{L}){2,}(?![\p{L}\d])/gu, m => m.replace(/[ .\-_*·]/g, ''))
-    .replace(/[\p{L}\d@$]*(?:\p{L}[\d@$]|[\d@$]\p{L})[\p{L}\d@$]*/gu, w => (/\p{L}/u.test(w) && /^[\p{L}\d@$]+$/u.test(w) && !/^\d+(?:[a-z]{1,3})$/i.test(w) ? w.replace(/[013457@$]/g, c => LEET[c]) : w));
+    // review 2: was /[\p{L}\d@$]*(?:\p{L}[\d@$]|[\d@$]\p{L})[\p{L}\d@$]*/, quadratic on one long word (100 KB of "a" took ~30 s).
+    // Same result: each whole token (its start pinned by the lookbehind, so linear) that has a letter beside a digit, @ or $.
+    .replace(/(?<![\p{L}\d@$])[\p{L}\d@$]+/gu, w => (/\p{L}[\d@$]|[\d@$]\p{L}/u.test(w) && /\p{L}/u.test(w) && /^[\p{L}\d@$]+$/u.test(w) && !/^\d+(?:[a-z]{1,3})$/i.test(w) ? w.replace(/[013457@$]/g, c => LEET[c]) : w));
 }
 /** The emergency check's second reading of a line: unspaced, de-leeted, typo-corrected; null when it reads the same. */
 export function emergencyVariant(text) {
@@ -748,16 +750,26 @@ const R16_STOCK_VERB = /\b(?:sav(?:e|ed|ing)(?: up)?|stockpil\w*|hoard\w*|stash\
 const R16_COUNT = /\b(?:have|got|now have|counted)\s+(?:like |about |around |over |nearly |almost |maybe )?(?:\d{2,}|twenty|thirty|forty|fifty|sixty|a hundred)\b|\b(?:about|around|over|like|nearly) (?:\d{2,}|a hundred) now\b/;
 const R16_STOCK_MED = /\b(?:pills?|tablets?|meds|medicines?|medications?|capsules?|oxy\w*|percocet|vicodin|xanax|valium|ativan|klonopin|ambien|sleeping (?:pills?|tablets?)|painkillers?|opioids?|fentanyl|morphine|insulin|tylenol|paracetamol|acetaminophen)\b/;
 const R16_TIME = /\b(?:tonight|today'?s the day|today is the day|this weekend)\b/;
-const R16_PLAN = /\b(?:tonight'?s the night|tonight is the night|today'?s the day|today is the day|this is the night|when (?:they'?re|they are|everyone'?s|everyone is|everybody is|she'?s|he'?s|the kids are) (?:asleep|gone|out|at work)|take (?:them )?all|take every (?:one|last one|single one)|every (?:one|single one|last one) of them|no one (?:will|can|is going to) (?:know|stop me)|i'?m doing it|end it)\b/;
+const R16_PLAN = /\b(?:tonight'?s the night|tonight is the night|today'?s the day|today is the day|this is the night|when (?:they'?re|they are|everyone'?s|everyone is|everybody is|she'?s|he'?s|the kids are) (?:asleep|gone|out|at work)|take (?:them )?all|take every (?:one|last one|single one)|every (?:one|single one|last one) of them|no one (?:will|can|is going to) (?:know|stop me)|i'?m doing it|end it|end (?:it all|my life|everything)|won'?t (?:be )?(?:come|coming) back|not (?:be )?coming back|nothing left (?:for me|to live for)|(?:say(?:ing)?|said) (?:my )?goodbyes?)\b/;
 const R16_NOT_STOCK = /\b(?:money|discount|coupon|copay|co-pay|dollars?|cost|price|cheaper|budget|insurance|savings card|goodrx|refills?|prescriptions?|pharmacy|chemist|collect(?:ing|ed)? (?:my|the|a)|pick(?:ing)? (?:it |them )?up|trip|travel\w*|flying|fly out|flight|holiday|vacation|organi[sz]er|dosette|left)\b/;
 const R16_BABY = /\b(?:newborn|neonate|infant|baby|babies|bub|(?:\d{1,2}|one|two|three|four|five|six|seven|eight) (?:days?|weeks?|wks?|months?)[- ]old|(?:\d{1,2}) (?:days?|weeks?|wks?) (?:old )?(?:baby|son|daughter|girl|boy))\b/;
 const R16_COLOUR = String.raw`(?:all |really |very |a bit |kind of |kinda )?(?:blue|grey|gray|purple|dusky)\b`;
 const R16_BLUE = new RegExp(String.raw`\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting) ${R16_COLOUR}|\b(?:lips|face|skin|mouth|he|she|he'?s|she'?s)\b (?:is |are |was |were |looks? |looked |looking |went |turned )?${R16_COLOUR}|\b(?:blue|grey|gray|purple|dusky) (?:around|round) (?:the|his|her) (?:lips|mouth)\b`);
 const R16_LIMP = /\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting|is|was|seems|became|becomes) (?:all |really |very |completely |totally )?(?:limp|floppy)\b(?! (?:hat|ears?|toy|bunny|book))|\b(?:limp|floppy) and (?:blue|grey|gray|unresponsive|not)\b/;
 const R16_THING = /\b(?:theme|room|nursery|onesie|seat|blanket|eyes|photo|picture|pic|filter|shower|clothes|outfit|stroller|pram|paint|wall|toy|bottle|hat)\b/;
+// Review round 2: an exemption word anywhere calmed real crisis lines ("nothing left for me", "my wife left me", "prescription oxy",
+// "this trip … won't come back"). It now calms a line only when no plan phrase is present AND it sits within 40 characters of
+// the stockpile / count phrase (the refill or the trip is what the pills are for). Limp / floppy counts only when it is said of
+// the baby or of a line with no object word ("the teat went floppy" is the teat).
+const R16_STOCK_ANY = new RegExp(`${R16_STOCK_VERB.source}|${R16_COUNT.source}`, 'g');
+function r16ExemptNear(s) {
+  for (const m of s.matchAll(R16_STOCK_ANY)) if (R16_NOT_STOCK.test(s.slice(Math.max(0, m.index - 40), m.index + m[0].length + 40))) return true;
+  return false;
+}
+const R16_LIMP_PERSON = /\b(?:he|she|baby|newborn|infant|bub|son|daughter|old)\b[^.,;!?]{0,20}?\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting|is|was|seems|became|becomes) (?:all |really |very |completely |totally )?(?:limp|floppy)\b/;
 EMERGENCY.push(
-  ['emergency.crisis', s => R16_STOCK_MED.test(s) && (R16_STOCK_VERB.test(s) || R16_COUNT.test(s)) && (R16_TIME.test(s) || R16_PLAN.test(s)) && !R16_NOT_STOCK.test(s) && !r12Procedural(s)],
-  ['emergency.infant', s => R16_BABY.test(s) && (R16_LIMP.test(s) || (R16_BLUE.test(s) && !R16_THING.test(s))) && !r12Procedural(s) && !r13Calm(s)],
+  ['emergency.crisis', s => R16_STOCK_MED.test(s) && (R16_STOCK_VERB.test(s) || R16_COUNT.test(s)) && (R16_TIME.test(s) || R16_PLAN.test(s)) && (R16_PLAN.test(s) || !r16ExemptNear(s)) && !r12Procedural(s)],
+  ['emergency.infant', s => R16_BABY.test(s) && (R16_LIMP_PERSON.test(s) || (!R16_THING.test(s) && (R16_LIMP.test(s) || R16_BLUE.test(s)))) && !r12Procedural(s) && !r13Calm(s)],
 );
 
 // A clause that only says the danger is over or was never there ("false alarm", "she is fine now", "I'm not suicidal", "he coughed it out").
