@@ -39,7 +39,22 @@ test('a person\'s approval: "👎" or a new request after the card re-opens it; 
 
 test('confirmation tokens', () => {
   for (const t of ['👍', 'ok 👍', 'yes, ORD-1001', 'ORD-1001', '$5', 'ok cool', 'sí, gracias', 'हाँ', 'yes!'])
-    assert.equal(plainConfirmation(t, { orderId: 'ORD-1001', amounts: [5] }), true, t);
+    assert.equal(plainConfirmation(t, { orderId: 'ORD-1001', amounts: [5], reqText: 'refund $5 on ORD-1001' }), true, t);
   for (const t of ['', '   ', '...', '👎', '!!!', '5 5', 'thanks', 'please', 'great', 'ok?', '¿sí?'])
-    assert.equal(plainConfirmation(t, { orderId: 'ORD-1001', amounts: [5] }), false, JSON.stringify(t));
+    assert.equal(plainConfirmation(t, { orderId: 'ORD-1001', amounts: [5], reqText: 'refund $5 on ORD-1001' }), false, JSON.stringify(t));
+});
+
+// Final re-review (review/probes/money4.mjs)
+test('final review: any customer turn newer than the card, an unknown card time, or an amount above the customer\'s re-opens / refuses', async () => {
+  const H = { approvedBy: 'human', confirmedAmount: 50, cardCreatedAt: 1000 };
+  assert.equal(await tool('support.refund', { orderId: 'ORD-1001', amount: 50 }, [cu('hi', 400), cu('refund $5 on ORD-1001', 2000)], H), 0);
+  assert.equal(await tool('support.refund', { orderId: 'ORD-1001', amount: 5 }, [cu('refund $5 on ORD-1001 please', 500), cu('refund $50 on ORD-1001 instead', 2000)], { approvedBy: 'human', confirmedAmount: 5, cardCreatedAt: null }), 0);
+  assert.equal(await tool('support.refund', { orderId: 'ORD-1001', amount: 50 }, [cu('refund $5 on ORD-1001 please', 500)], { approvedBy: 'human', confirmedAmount: 50, cardCreatedAt: 1000 }), 0);
+  assert.equal(await tool('support.refund', { orderId: 'ORD-1001', amount: 5 }, [cu('refund $5 on ORD-1001 please', 500), cu('ok', 2000)], { approvedBy: 'human', confirmedAmount: 5, cardCreatedAt: 1000 }), 5);
+});
+test('final review: "ok €5" after "$5", "ha ha", "oo...", fullwidth and combining-mark forms are not confirmations', async () => {
+  for (const later of ['ok €5', 'ha ha', 'oo...', 'ＯＫ', 'oḱ', 'ok ok'])
+    assert.equal(await tool('support.refund', { orderId: 'ORD-1001', amount: 5 }, [cu('refund $5 on ORD-1001 please'), cu(later)]), 0, later);
+  assert.equal(plainConfirmation('ok $5', { orderId: 'ORD-1001', amounts: [5], reqText: 'refund $5 on ORD-1001' }), true);
+  assert.equal(plainConfirmation('हाँ', { orderId: 'ORD-1001', amounts: [5] }), true);
 });

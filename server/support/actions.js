@@ -263,6 +263,7 @@ export function moneyCard(action, args, turns, remaining = null, agentTexts = []
     mismatchWhy: g.reasons.join('; ') || null,
     withdrawn: g.withdrawn,
     reopened: !!g.reopened,
+    capped: !!g.capped,
     confirmAmountRequired: g.needsConfirm,
     confirmAmount: g.confirmAmount,
     modelText: modelTextOf(args),

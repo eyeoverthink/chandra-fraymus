@@ -74,7 +74,8 @@ fleet.addFleetTools(createSupportTools({ actions: createSupportActions({ db, bac
 const call = (name, args = {}) => ({ role: 'assistant', content: '', tool_calls: [{ function: { name, arguments: args } }] });
 const say = content => ({ role: 'assistant', content });
 const approvalsFor = runId => db.prepare('SELECT id, tool, args, status, created_at FROM approvals WHERE run_id = ? ORDER BY created_at').all(runId);
-const backdate = (id, ms) => db.prepare('UPDATE approvals SET created_at = ? WHERE id = ?').run(Date.now() - ms, id);
+// the whole request is backdated, the customer's messages with the card (round-19 final review: a customer turn newer than the card re-opens it)
+const backdate = (id, ms) => { const t = Date.now() - ms; db.prepare('UPDATE approvals SET created_at = ? WHERE id = ?').run(t, id); db.prepare('UPDATE messages SET created_at = ? WHERE thread_id = (SELECT thread_id FROM approvals WHERE id = ?)').run(t - 1000, id); };
 const H = 3600_000;
 async function until(fn, ms = 20_000) { const end = Date.now() + ms; while (Date.now() < end) { const v = fn(); if (v) return v; await new Promise(r => setTimeout(r, 50)); } return fn(); }
 

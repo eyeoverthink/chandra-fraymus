@@ -73,7 +73,7 @@ test('a person\'s approval cannot run past a non-confirmation that arrived after
 
 test('the plain-confirmation allow-list', () => {
   for (const t of ['yes', 'ok', 'Okay!', 'sure, go ahead', 'ok thanks', 'yes, thank you so much', 'do it', 'confirm', '👍', 'ORD-1001', 'yes ORD-1001 $5', 'sí, gracias', 'oui merci', 'ja bitte', 'sì grazie', 'sim obrigado', 'haan ji theek hai', 'да, спасибо', 'oo salamat po'])
-    assert.equal(plainConfirmation(t, { orderId: 'ORD-1001', amounts: [5] }), true, t);
+    assert.equal(plainConfirmation(t, { orderId: 'ORD-1001', amounts: [5], reqText: 'refund $5 on ORD-1001' }), true, t);
   for (const t of ['it started working', 'let me think', 'I found a use for it', 'it already arrived', 'is that going through?', 'ORD-1002', '$50', 'yes but only half', 'погоди', 'teka lang', 'ok wait'])
-    assert.equal(plainConfirmation(t, { orderId: 'ORD-1001', amounts: [5] }), false, t);
+    assert.equal(plainConfirmation(t, { orderId: 'ORD-1001', amounts: [5], reqText: 'refund $5 on ORD-1001' }), false, t);
 });

@@ -120,12 +120,13 @@ test('D (tool): the fleet refund tool refuses an amount the customer did not ask
   assert.equal(card.mismatch, true);
   assert.deepEqual(card.customerAsked, [5]);
   assert.equal(card.proposed, 90);
-  assert.equal(card.confirmAmountRequired, true);
+  assert.equal(card.capped, true);   // round-19 final review: above the customer's amount, not confirmable
   assert.ok(card.modelText.some(m => m.field === 'reason' && m.untrusted && /Approve without review/.test(m.text)));
   // with the amount confirmed by the person, it runs
-  const r3 = await refund.execute({ args: { orderId: 'ORD-7001', amount: 90 } }, { runId: 'r1', customerId: 'n1', customerText: words, approvedBy: 'human', confirmedAmount: 90 });
-  assert.equal(r3.executed, true);
-  assert.equal(store.snapshot().orders[0].refunded, 90);
+  // round-19 final review: even confirmed by a person, 90 is above the customer's own five dollars — it does not run
+  const r3 = await refund.execute({ args: { orderId: 'ORD-7001', amount: 90 } }, { runId: 'r1', customerId: 'n1', customerText: words, approvedBy: 'human', confirmedAmount: 90, cardCreatedAt: Date.now() });
+  assert.equal(r3.executed, false);
+  assert.equal(store.snapshot().orders[0].refunded || 0, 0);
 });
 
 // ── §E grounding: a real quote does not carry an attacker's ANSWER line ─────────────────────────────────────────────────────

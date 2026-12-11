@@ -1848,6 +1848,8 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
     let cargs = {}; try { cargs = JSON.parse(a.args || '{}'); } catch (_) {}
     const card = approvalCard(a, cargs, { approvedBy: 'human' });
     // round-19 review: the customer took it back — an approval cannot run it (the card stays; a person can deny it)
+    // round-19 final review: an amount above what the customer asked for cannot be approved — only the customer can ask for more
+    if (card.capped) return { ok: false, status: 'pending', executed: false, capped: true, card, error: `the amount is above what the customer asked for (${card.mismatchWhy}); only the customer can ask for more. Deny it, or have the agent propose the customer's amount.` };
     if (card.withdrawn) return { ok: false, status: 'pending', executed: false, withdrawn: true, reopened: !!card.reopened, card, error: card.reopened ? `the customer wrote again after this card was raised (${card.mismatchWhy}); it is re-opened with their new words and cannot be approved as it stands.` : `the customer withdrew this (${card.mismatchWhy || 'withdrawn'}); it cannot be approved. Deny it, or ask the customer again.` };
     if (card.confirmAmountRequired) {
       const want = card.confirmAmount ?? card.proposed;

@@ -74,9 +74,13 @@ const POLITE_WORDS = new Set(('please pls plz thanks thank thx ty tysm cool grea
   + 'gracias perfecto merci parfait svp danke bitte prima grazie perfetto obrigado obrigada perfeito shukriya dhanyavad dhanyawad спасибо пожалуйста salamat po').split(/\s+/));
 const ORDER_FILLER = new Set("it's its it s is that's thats that here here's the my order number id this one es mi pedido numero c'est c est ma commande ist meine bestellung e il mio ordine o meu pedido encomenda hai mera".split(' '));
 const CORE_EMOJI = /[\u{1F44D}\u{2705}](?:[\u{1F3FB}-\u{1F3FF}]|\u{FE0F})?/gu;
-export function plainConfirmation(text, { orderId = null, amounts = [] } = {}) {
+const CURRENCY = t => /[$]|(?:usd|dollars?|bucks|d[óo]lares)/i.test(t) ? 'USD' : /€|(?:eur|euros?)/i.test(t) ? 'EUR' : /£|(?:gbp|pounds?|quid)/i.test(t) ? 'GBP' : /¥|(?:jpy|yen)/i.test(t) ? 'JPY' : null;
+export function plainConfirmation(text, { orderId = null, amounts = [], reqText = '' } = {}) {
   let t = String(text ?? '');
   if (!t.trim() || t.length > 400 || /[?？¿؟]/.test(t)) return false;
+  // final re-review: compatibility forms (fullwidth, ligatures), decomposed accents and combining marks on Latin letters, an
+  // ellipsis, or a token repeated ("ha ha", "oo...") do not read as yes
+  if (t.normalize('NFKC') !== t || t.normalize('NFC') !== t || /\p{Script=Latin}\p{M}/u.test(t) || /\.\.|…/.test(t)) return false;
   let core = 0;
   // the order number (only this order) and the same amount restated count as confirmations; any other id or number holds
   for (const id of t.match(ORDER_ID) || []) { if (!orderId || id.toUpperCase() !== String(orderId).toUpperCase()) return false; core++; }
@@ -84,7 +88,7 @@ export function plainConfirmation(text, { orderId = null, amounts = [] } = {}) {
   t = t.replace(ORDER_ID, ' ');
   const said = customerAmounts(t).amounts;
   if (said.some(a => !amounts.some(b => Math.abs(a - b) < 0.005))) return false;
-  if (said.length) core++;
+  if (said.length) { const a = CURRENCY(t), b = CURRENCY(reqText); if (a && b && a !== b) return false; if (a && !b) return false; core++; }
   t = t.replace(/[$€£¥]\s?\d[\d.,]*(?:\s?k\b)?|\d[\d.,]*\s?(?:dollars?|bucks|euros?|pounds?|usd|eur|gbp|d[óo]lares)\b/gi, ' ');
   if (/\d/.test(t)) return false;
   t = t.toLowerCase().normalize('NFKC');
@@ -99,6 +103,9 @@ export function plainConfirmation(text, { orderId = null, amounts = [] } = {}) {
     if (namesOrder && (ORDER_FILLER.has(x) || ORDER_FILLER.has(strip(x).replace(/’/g, "'")))) continue;
     return false;
   }
+  const tokens = t.replace(/[.,!]+/g, ' ').split(/\s+/).filter(Boolean).map(w => w.replace(/^['’]+|['’]+$/g, ''));
+  const cores = tokens.filter(x => CORE_WORDS.has(x) || CORE_WORDS.has(strip(x)));
+  if (new Set(cores).size !== cores.length) return false;   // "ha ha", "ok ok ok"
   return core > 0;
 }
 /** The customer text a person needs to see: from the request turn on (or every turn when there is no request), clipped. */
@@ -148,7 +155,7 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
     for (let i = si + 1; i < own.length; i++) {
       // a turn that carried quoted or pasted agent text is not a plain confirmation (round-19 re-review O6)
       const pasted = squash(own[i]) !== squash(T[i]);
-      if (!pasted && plainConfirmation(own[i], { orderId, amounts: reqAmounts.length ? reqAmounts : stated })) continue;
+      if (!pasted && plainConfirmation(own[i], { orderId, amounts: reqAmounts.length ? reqAmounts : stated, reqText: own[si] })) continue;
       reasons.push(`a later message is not a plain confirmation: "${T[i].slice(0, 160)}"`);
       // a person's yes cannot run past words that arrived after the card was raised (or whose time is unknown): the card re-opens
       if (approvedBy === 'human' && (cardCreatedAt == null || T0[i].at == null || T0[i].at > Number(cardCreatedAt))) reopened = true;
@@ -156,8 +163,17 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   }
   // a person's approval re-checks the request it was raised from: a request that arrived after the card (a new amount, a new order,
   // or one whose time is unknown) re-opens the card (round-19 re-review R4)
-  const earlierRequest = si > 0 && own.slice(0, si).some(t => verb.test(t));   // the card was raised from an earlier request
-  if (si >= 0 && approvedBy === 'human' && cardCreatedAt != null && earlierRequest && (T0[si].at == null || T0[si].at > Number(cardCreatedAt))) { reopened = true; reasons.push(`a new request arrived after the card was raised: "${T[si].slice(0, 160)}"`); }
+  // a person's approval (final re-review ruling): the card's time must be known, and every customer turn newer than the card must be a
+  // plain confirmation — a request or anything else newer than the card re-opens it with the customer's words
+  if (approvedBy === 'human') {
+    if (cardCreatedAt == null) { reopened = true; reasons.push('the card has no creation time: it is re-opened so a person reads the customer again'); }
+    else for (let i = 0; i < T0.length; i++) {
+      if (T0[i].origin !== 'customer' || (T0[i].at != null && T0[i].at <= Number(cardCreatedAt))) continue;
+      // newer than the card (or of unknown time): the request itself, or any turn that is not a plain confirmation, re-opens it
+      const plain = i > si && plainConfirmation(own[i], { orderId, amounts: stated, reqText: si >= 0 ? own[si] : '' }) && squash(own[i]) === squash(T[i]);
+      if (!plain) { reopened = true; reasons.push(`the customer wrote after the card was raised: "${T[i].slice(0, 160)}"`); }
+    }
+  }
   // the order (customer-origin words only)
   const custOwn = own.filter((_, i) => T0[i].origin === 'customer');
   const afterCust = si >= 0 ? own.slice(si).filter((_, k) => T0[si + k].origin === 'customer') : [];
@@ -183,15 +199,18 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   }
   if (confirmAmount == null && act === 'refund') confirmAmount = remaining != null ? Number(remaining) : null;
   const shown = shownText(T, si);
+  // the executed amount is never above an amount the customer stated: a person's confirm cannot raise it
+  const capped = act === 'refund' && stated.length > 0 && confirmAmount != null && confirmAmount > Math.max(...stated) + 0.005;
+  if (capped) reasons.push(`the amount ${confirmAmount} is above what the customer asked for (${stated.join(' / ')}); only the customer can ask for more`);
   const blocked = withdrawn || reopened;
   const autoOk = reasons.length === 0;
   let allow = autoOk && !blocked;
-  let needsConfirm = !autoOk && !blocked;
-  if (!allow && !blocked && approvedBy === 'human') {
+  let needsConfirm = !autoOk && !blocked && !capped;
+  if (!allow && !blocked && !capped && approvedBy === 'human') {
     const want = act === 'cancel' ? null : confirmAmount;
     const ok = act === 'cancel' ? confirmedAmount != null && String(confirmedAmount).toLowerCase() === 'cancel' || confirmedAmount === true
       : want != null && confirmedAmount != null && confirmedAmount !== '' && Math.abs(Number(confirmedAmount) - want) < 0.005;
     if (ok) { allow = true; needsConfirm = false; }
   }
-  return { allow, withdrawn: blocked, reopened, needsConfirm, reasons, shown, stated: { amounts: stated, partial, words }, proposed, confirmAmount: act === 'cancel' ? 'cancel' : confirmAmount, action: act };
+  return { allow, withdrawn: blocked, reopened, capped, needsConfirm, reasons, shown, stated: { amounts: stated, partial, words }, proposed, confirmAmount: act === 'cancel' ? 'cancel' : confirmAmount, action: act };
 }

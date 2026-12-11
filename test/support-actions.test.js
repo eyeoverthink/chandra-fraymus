@@ -92,10 +92,10 @@ test('fleet tools: support.refund asks a person exactly when policy says so; exe
   const noApproval = await refund.execute({ args: { orderId: 'ORD-1002', amount: 60 } }, { runId: 'r1' });
   assert.equal(noApproval.executed, false);
   // round-19 review: no customer words on this call, so the person's approval carries the confirmed amount (the one money gate)
-  const approved = await refund.execute({ args: { orderId: 'ORD-1002', amount: 60 } }, { runId: 'r1', approvedBy: 'human', confirmedAmount: 60 });
+  const approved = await refund.execute({ args: { orderId: 'ORD-1002', amount: 60 } }, { runId: 'r1', approvedBy: 'human', confirmedAmount: 60, cardCreatedAt: Date.now() });
   assert.equal(approved.executed, true);
   // a retried call in the same run is the same key: still one refund
-  const again = await refund.execute({ args: { orderId: 'ORD-1002', amount: 60 } }, { runId: 'r1', approvedBy: 'human', confirmedAmount: 60 });
+  const again = await refund.execute({ args: { orderId: 'ORD-1002', amount: 60 } }, { runId: 'r1', approvedBy: 'human', confirmedAmount: 60, cardCreatedAt: Date.now() });
   assert.equal(again.replayed, true);
   assert.equal(backend.snapshot().refunds.length, 1);
   // a live backend asks a person for every refund unless auto refunds were switched on

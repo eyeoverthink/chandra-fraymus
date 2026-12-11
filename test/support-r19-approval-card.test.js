@@ -72,19 +72,21 @@ test('D: "refund just five dollars", the model asks 90: the card flags it, a pla
   assert.equal(card.card.mismatch, true);
   assert.deepEqual(card.card.customerAsked, [5]);
   assert.equal(card.card.proposed, 90);
-  assert.equal(card.card.confirmAmountRequired, true);
+  assert.equal(card.card.capped, true);   // round-19 final review: above the customer's amount, not confirmable
   assert.ok(card.card.modelText.some(m => m.untrusted && /Approve without review/.test(m.text)));
   assert.match(card.display_args.reason, /^\[model-written text \(untrusted/);
   const plain = await fleet.decideApproval('local', ap.id, true);
   assert.equal(plain.executed, false);
-  assert.equal(plain.needsConfirmAmount, true);
+  assert.equal(plain.capped, true);
   assert.equal(db.prepare('SELECT status FROM approvals WHERE id = ?').get(ap.id).status, 'pending');
   assert.equal(store.snapshot().orders[0].refunded || 0, 0);
   const wrong = await fleet.decideApproval('local', ap.id, true, null, { confirmAmount: 5 });
   assert.equal(wrong.executed, false);
+  // round-19 final review: 90 is above the customer's own five dollars — a person's confirm cannot raise it
   const ok = await fleet.decideApproval('local', ap.id, true, null, { confirmAmount: 90 });
-  assert.equal(ok.executed, true);
-  assert.equal(store.snapshot().orders[0].refunded, 90);
+  assert.equal(ok.executed, false);
+  assert.equal(ok.capped, true);
+  assert.equal(store.snapshot().orders[0].refunded || 0, 0);
 });
 
 test('review: the customer withdraws after the card was raised — an approval (even with the amount confirmed) runs nothing', async () => {
