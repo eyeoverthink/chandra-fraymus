@@ -58,10 +58,29 @@ export function verifyBearer(header) {
       return { userId: process.env.MCP_ADMIN_USER || 'local', scopes: [...SCOPES], via: envName.toLowerCase() };
     }
   }
-  const row = db.prepare('SELECT id, user_id, name, scopes, expires_at FROM access_tokens WHERE hash = ?').get(sha(tok));
-  if (!row || (row.expires_at && row.expires_at < now())) return null;
+  const row = db.prepare('SELECT id, user_id, name, kind, scopes, expires_at FROM access_tokens WHERE hash = ?').get(sha(tok));
+  if (!row || row.kind === 'phone' || (row.expires_at && row.expires_at < now())) return null;   // phone tokens are for the phone bridge only
   db.prepare('UPDATE access_tokens SET last_used = ? WHERE id = ?').run(now(), row.id);
   return { userId: row.user_id, scopes: row.scopes.split(' '), via: row.name, tokenId: row.id };
+}
+
+/** A token for one phone (phone bridge). Only verifyPhoneToken accepts it; verifyBearer refuses it. Scopes are unused: kind decides. */
+export function createPhoneToken(userId, name, ttlDays = 365) {
+  const days = Number(ttlDays);
+  if (!Number.isFinite(days) || days <= 0 || days > 3650) throw new Error('ttlDays must be a number of days above 0 and up to 3650');
+  const { id, token } = createToken(userId, name, ['read'], Math.max(1, Math.round(days * 86400)), 'phone');
+  const row = db.prepare('SELECT name, expires_at FROM access_tokens WHERE id = ?').get(id);
+  return { id, token, name: row.name, expiresAt: row.expires_at };
+}
+
+/** The phone a Bearer header belongs to, or null (not a phone token, unknown, expired or revoked). */
+export function verifyPhoneToken(header) {
+  const tok = String(header || '').replace(/^Bearer\s+/i, '').trim();
+  if (!tok) return null;
+  const row = db.prepare("SELECT id, user_id, name, expires_at FROM access_tokens WHERE hash = ? AND kind = 'phone'").get(sha(tok));
+  if (!row || (row.expires_at && row.expires_at < now())) return null;
+  db.prepare('UPDATE access_tokens SET last_used = ? WHERE id = ?').run(now(), row.id);
+  return { userId: row.user_id, tokenId: row.id, name: row.name };
 }
 
 export const can = (p, scope) => p.scopes.includes('admin') || p.scopes.includes(scope);
