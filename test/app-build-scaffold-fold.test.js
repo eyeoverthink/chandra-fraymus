@@ -36,3 +36,14 @@ test('nothing is folded without a starter, with a starter error, when a scaffold
   const noFeature = plan(); noFeature.milestones[1].kind = 'tests';
   unchanged(noFeature, starter);
 });
+
+test('bench shape: package.json came from the scaffold seed, not the starter; the fold still happens', () => {
+  // 2026-12-10 rerun: starter.written had no package.json (the seed made it), so nothing was folded
+  const starterOnly = { kind: 'node', written: ['src/app.js', 'src/server.js', 'test/app.test.js'], kept: [] };
+  assert.equal(foldStarterScaffold(plan(), starterOnly).folded, false);
+  const seeded = { created: ['src/', 'test/', 'package.json'], wrotePackage: true };
+  assert.equal(foldStarterScaffold(plan(), starterOnly, seeded).folded, true);
+  // seeded folders alone do not cover a scaffold file
+  const p = plan(); p.milestones[0].paths = ['package.json', 'src/db.js'];
+  assert.equal(foldStarterScaffold(p, starterOnly, seeded).folded, false);
+});

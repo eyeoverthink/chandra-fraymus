@@ -618,10 +618,11 @@ export function gatedTestsIndex(plan) {
  * the scaffold's goal and paths are folded into that feature milestone, so one agent run does both. Returns the plan
  * unchanged otherwise; `folded` says whether it changed.
  */
-export function foldStarterScaffold(plan, starter) {
+export function foldStarterScaffold(plan, starter, seeded = null) {
   const list = plan?.milestones ?? [];
   const [first, second] = list;
-  const have = starter && !starter.error ? [...(starter.written ?? []), ...(starter.kept ?? [])] : [];
+  // files the builder's scaffold seed made (package.json is seeded there, not by the starter) count as well
+  const have = starter && !starter.error ? [...(starter.written ?? []), ...(starter.kept ?? []), ...(seeded?.created ?? []).filter(p => !p.endsWith('/'))] : [];
   const covered = p => p.endsWith('/') ? have.some(f => f.startsWith(p)) : have.includes(p);
   if (list.length < 3 || first?.kind !== 'scaffold' || second?.kind !== 'feature' || !first.paths.length || !first.paths.every(covered)) return { plan, folded: false };
   const seen = new Set();
@@ -1358,7 +1359,7 @@ Write every file the milestone lists. Write complete, working code with no place
         if (written.written.length) result.starter.commit = await commit(cwd, `Starter project (written by the app builder): ${written.written.join(', ')}`).catch(error => ({ committed: false, error: String(error.stderr || error.message).slice(0, 300) }));
         save({});
       } catch (error) { result.starter = { error: String(error.message).slice(0, 300) }; }
-      const fold = foldStarterScaffold(plan, result.starter);
+      const fold = foldStarterScaffold(plan, result.starter, result.scaffold);
       if (fold.folded) {
         result.scaffoldFolded = { from: plan.milestones.length, to: fold.plan.milestones.length, into: fold.plan.milestones[0].title };
         plan = fold.plan;

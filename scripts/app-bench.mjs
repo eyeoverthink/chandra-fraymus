@@ -307,7 +307,7 @@ async function main() {
       const ms = build.result?.milestones ?? [];
       row.ownTestGate = build.result?.ownTestGate ?? null;
       row.planRetry = build.plan?.plannedBy?.retriedAfter ?? null;
-      row.builder = { starter: build.result?.starter?.written ?? null, scaffold: build.result?.scaffold ?? null, esmFixups: ms.flatMap(m => m.esmFixups ?? []), createSteps: ms.filter(m => m.createStep).map(m => ({ m: m.index + 1, ...m.createStep })),
+      row.builder = { starter: build.result?.starter?.written ?? null, scaffold: build.result?.scaffold ?? null, scaffoldFolded: build.result?.scaffoldFolded ?? null, esmFixups: ms.flatMap(m => m.esmFixups ?? []), createSteps: ms.filter(m => m.createStep).map(m => ({ m: m.index + 1, ...m.createStep })),
         compactRetries: ms.filter(m => m.compactContext).map(m => ({ m: m.index + 1, attempt: m.attempt, goalChars: m.compactContext.goalChars })), modelSwap: build.plan?.modelSwap ?? null };
       // r7 P1: prompt sizes of retries / fix rounds / rewrites, parse failures put back, failed find/replace, budget_context
       const sent = build.result?.prompts?.sent ?? [];
