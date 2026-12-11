@@ -13,6 +13,7 @@ Autonomous multi-agent runtime (Express + WebSocket on `:8787`, SQLite WAL in `d
 ## Core Subsystems
 - **Runtime & HTTP Boundary:** `server/index.js`, `server/app.js`, `server/config.js`, `server/local-http.js` (strict Host/Origin/`Sec-Fetch-Site` allowlist in both dev and production; never wildcard CORS), `server/lifecycle.js`, `server/data-lock.js`
 - **Local UI trust:** `server/local-operator.js` — UI pairing (`CHANDRA_UI_PAIRING`) is on by default under `NODE_ENV=production` (page cookie only via `node scripts/ui-pair-url.mjs`; `CHANDRA_UI_PAIRING=0` opts out), opt-in (`=1`) in dev. Refused admin writes leave coalesced `admin_audit_denied` receipts (`server/mcp/auth.js`).
+- **Phone bridge:** `server/phone/` (`bridge.js` tailnet-only IP-bound listener, `PHONE_BRIDGE=1`; `mcp.js` five phone tools only; `inbox.js`/`process.js` saves; phone tokens `kind='phone'` in `server/mcp/auth.js`, made by `scripts/phone-token.mjs`). Off by default; restart is the owner's call.
 - **Database:** `server/db.js` (WAL + `synchronous = NORMAL`), `server/db-migrate.js`
 - **Auth & MCP:**
   - `server/mcp/auth.js` — OAuth2 `client_credentials`, scoped PATs (`read`/`run`/`admin`), `verifyBearer`, fail-closed `requireApiAuth` for network-exposed production deployments and `/api/access/*`

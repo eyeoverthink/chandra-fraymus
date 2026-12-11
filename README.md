@@ -285,6 +285,31 @@ Numbers from the system's own measurements, with how far to trust each.
 
 ---
 
+## Phone (LocalMind)
+
+An iPhone running LocalMind can save pages and ask Chandra things over the tailnet. It is off by default.
+
+1. **Turn on:** set `PHONE_BRIDGE=1` in `.env` (optional `PHONE_BRIDGE_PORT`, default 8798, and `PHONE_BRIDGE_BIND`),
+   then restart Chandra by the project's restart rule. The bind is IP-only: a tailnet address (100.64.0.0/10), RFC 1918,
+   loopback or fc00::/7, and the address must exist on this machine. Anything else leaves the bridge off, with the reason
+   in the log. It serves `POST /mcp` only, at `http://<tailnet-ip>:8798/mcp`.
+2. **Make a token:** `node scripts/phone-token.mjs --name <device> [--days N]`. It prints LocalMind's "Import JSON" once
+   and never stores the token.
+3. **Import it:** in LocalMind open MCP Tools and paste the JSON.
+4. **What the phone can do:** the token reaches exactly five tools: `phone.save` (a page, text or note, safe to resend
+   with the same id), `phone.saves` (your recent saves), `phone.ask` (ask an agent; a long run keeps going and shows up
+   in `phone.results`), `phone.approvals` (what is waiting for you) and `phone.results` (recent finished work). It cannot
+   reach the rest of the API or MCP server, and it is refused by every other route.
+5. **Saved text is untrusted:** agents read saved page text only through `phone.saves_search`, which marks the run
+   untrusted.
+6. **iOS and Android:** LocalMind on iOS can reach the bridge (it allows plain HTTP loads). Its Local API, where the
+   phone serves its own model, is Android-only, so an iPhone cannot be a model host.
+7. **Revoke:** `node scripts/phone-token.mjs --list`, then `--revoke <id>`. It takes effect on the next request.
+
+`node scripts/phone-dryrun.mjs` replays LocalMind's call order against the real handler on loopback, without a server.
+
+---
+
 ## Quick start
 
 Requirements: Node.js ≥ 22.13, [Ollama](https://ollama.com) with at least one chat model, ffmpeg on PATH. Optional:
