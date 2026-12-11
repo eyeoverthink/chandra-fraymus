@@ -1,7 +1,7 @@
 // Review of round 19 (38cfe9c..b15b040), written before the fixes. Held-out targets were not opened.
 //  - CRITICAL: the history scan ran the scanned repository's own git config (diff textconv, external diff,
 //    fsmonitor, filter drivers). The scanner never executes anything the target controls.
-//  - Hand-written escapers are judged by what they do (run on a probe string in a locked-down evaluator), not by
+//  - Hand-written escapers are judged statically: the code must provably encode all of & < > " ' (never run), not by
 //    '&lt;' appearing in the body.
 //  - "Not present: pending second review" matches the sink (rule + file + sink call + source), not a 3-line window.
 //  - History is not silently capped: every truncation is named with exact counts.
@@ -81,7 +81,7 @@ test('review: history is not silently capped: every truncation is named with exa
 // ── escapers judged by behaviour ──────────────────────────────────────────────────────────────────────────────────
 const HEAD = "const express = require('express');\nconst app = express();\n";
 const xssTier = (src) => analyzeSource('a.js', HEAD + src).find(f => f.ruleId === 'js/reflected-xss');
-test('review: a hand-written escaper is judged by running it on a probe, not by "&lt;" in its body', () => {
+test('review: a hand-written escaper is judged by what its code provably encodes, not by "&lt;" in its body', () => {
   // wrong: replaces the first "<" only, misses & > " '
   const wrong = xssTier("function escapeHtml(s) { return String(s).replace('<', '&lt;'); }\napp.get('/a', (req, res) => res.send('<p>' + escapeHtml(req.query.q) + '</p>'));\n");
   assert.ok(wrong && wrong.tier !== 'likely-safe', 'a broken escaper keeps the finding in the main list');
@@ -97,6 +97,27 @@ test('review: a hand-written escaper is judged by running it on a probe, not by 
   assert.ok(esc2 && esc2.tier !== 'likely-safe');
   const loop = xssTier("function escapeHtml(s) { while (true) {} }\napp.get('/a', (req, res) => res.send('<p>' + escapeHtml(req.query.q) + '</p>'));\n");
   assert.ok(loop && loop.tier !== 'likely-safe', 'a body that does not finish is unknown');
+  // ruling: proven from the code, never run. A correct chain ranks likely safe; & handled last does not.
+  const chain = "return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&#39;');";
+  assert.equal(xssTier(`function escapeHtml(s) { ${chain} }\napp.get('/a', (req, res) => res.send('<p>' + escapeHtml(req.query.q) + '</p>'));\n`)?.tier, 'likely-safe');
+  const ampLast = "return String(s).replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&#39;').replace(/&/g, '&amp;');";
+  assert.notEqual(xssTier(`function escapeHtml(s) { ${ampLast} }\napp.get('/a', (req, res) => res.send('<p>' + escapeHtml(req.query.q) + '</p>'));\n`)?.tier, 'likely-safe');
+  assert.notEqual(xssTier("function escapeHtml(s) { return String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]); }\napp.get('/a', (req, res) => res.send('<p>' + escapeHtml(req.query.q) + '</p>'));\n")?.tier, 'likely-safe', 'quotes not covered');
+});
+
+test('review ruling: no target code is ever evaluated (a provably correct escaper that writes a marker if run)', () => {
+  const marker = join(SCRATCH, 'escaper-executed.txt');
+  const body = `require('fs').writeFileSync(${JSON.stringify(fwd(marker))}, 'ran'); return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');`;
+  const f = xssTier(`function escapeHtml(s) { ${body} }\napp.get('/a', (req, res) => res.send('<p>' + escapeHtml(req.query.q) + '</p>'));\n`);
+  assert.equal(f?.tier, 'likely-safe', 'judged from the code');
+  const root = seed('no-exec', { 'app.js': HEAD + `function escapeHtml(s) { ${body} }\napp.get('/a', (req, res) => res.send('<p>' + escapeHtml(req.query.q) + '</p>'));\n` });
+  scanRepo(root, { deps: false });
+  assert.ok(!existsSync(marker), 'the escaper body never ran');
+  // and the scanner holds no evaluator at all
+  for (const file of ['analyze.js', 'analyze-more.js', 'scan.js', 'auth-model.js']) {
+    const src = readFileSync(join(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', 'server', 'security', file), 'utf8');
+    assert.doesNotMatch(src, /from\s+['"](?:node:)?vm['"]|require\(\s*['"](?:node:)?vm['"]\)|\bnew\s+Function\s*\(|(?<![\w.'"/])eval\s*\(/, `${file} has no evaluator`);
+  }
 });
 
 // ── pending twin by sink identity ─────────────────────────────────────────────────────────────────────────────────

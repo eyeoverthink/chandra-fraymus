@@ -9,7 +9,6 @@
 //  - not tracked: values that cross files, stored data read back from a database, object property flow, aliasing of
 //    `req` itself. Findings are leads for a person, not proof.
 import { readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepare, lineIndex, matching, splitArgs, statementEnd, enclosingBlockEnds, shannonEntropy } from './lexer.js';
@@ -63,49 +62,88 @@ function identityBody(params, body) {
   b = b.replace(/^\(|\)$/g, '').trim();
   return new RegExp(`^(?:${e}|String\\(\\s*${e}\\s*\\)|\`\\$\\{${e}\\}\`|${e}\\.toString\\(\\)|${e}\\.trim\\(\\)|${e}\\s*\\+\\s*(['"])\\1|(['"])\\2\\s*\\+\\s*${e}|${e}\\s*\\?\\?\\s*(['"])\\3|${e}\\s*\\|\\|\\s*(['"])\\4)$`).test(b);
 }
-// ---------- hand-written escapers, judged by behaviour (review r19) ----------
-const ESC_PROBE = `<a href="x" onx='y'>&;|$\`id\`(1)../\\`;
-// identifiers a pure string escaper may use; anything else (this, require, process, constructor, new, loops, globals)
-// means the body is not run at all
-const ESC_ALLOWED = new Set(['String', 'return', 'const', 'let', 'var', 'if', 'else', 'typeof', 'function', 'null', 'undefined', 'true', 'false',
-  'replace', 'replaceAll', 'split', 'join', 'map', 'toString', 'trim', 'toLowerCase', 'toUpperCase', 'slice', 'substring', 'length', 'charAt', 'charCodeAt',
-  'codePointAt', 'indexOf', 'includes', 'string', 'number', 'in', 'of', 'filter']);
-/** Module-level literal tables the body names (`const MAP = { '<': '&lt;' }`), as declaration text, or '' if any is not literal. */
+// ---------- hand-written escapers, proven statically (review r19 ruling: never execute target code) ----------
+// An escaper ranks likely-safe only if its body is SHOWN to encode all five of & < > " ' :
+//  - a chain of .replace(/X/g, '&entity;') / .replaceAll('X', '&entity;') calls, one per character, with & first; or
+//  - one .replace(/[&<>"']/g, c => MAP[c]) (or .replaceAll) whose MAP is an object literal (inline, or a const table in
+//    the same file) with an entity for each of the five keys.
+// An allow-list replace (`/[^a-z0-9_-]/g` -> '') keeps only plain characters. Anything else is unknown: no downgrade.
+const ESC_FIVE = ['&', '<', '>', '"', "'"];
+const ENTITY = /^&(?:[a-z]+|#\d+|#x[0-9a-f]+);$/i;
+/** Module-level literal tables the body names (`const MAP = { '<': '&lt;' }`), as declaration text. */
 function tableDecls(code, flat, body) {
   const out = [];
-  for (const id of new Set([...prepare(body).flat.matchAll(/(?<![\w$.])([A-Z_$][\w$]*)\s*\[/g)].map(m => m[1]))) {
+  for (const id of new Set([...prepare(body).flat.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\[/g)].map(m => m[1]))) {
     if (!constTable(code, flat, id)) continue;
     const d = new RegExp(`\\bconst\\s+${id.replace(/\$/g, '\\$')}\\s*=\\s*`).exec(flat);
-    if (d) out.push(code.slice(d.index, statementEnd(flat, d.index + d[0].length)).replace(/;?\s*$/, ';'));
+    if (d) out.push({ id, text: code.slice(d.index + d[0].length, statementEnd(flat, d.index + d[0].length)) });
   }
-  return out.join('\n');
+  return out;
 }
-/** Run a candidate escaper on ESC_PROBE in an empty vm context (screened source, 50 ms). Returns { ctx, label } or null. */
-function probeEscaper(params, body, tables = '') {
+const strLit = (t) => { const m = String(t).trim().match(/^(['"`])((?:\\.|(?!\1).)*)\1$/s); return m && !(m[1] === '`' && m[2].includes('${')) ? m[2].replace(/\\(.)/g, '$1') : null; };
+/** The characters a regex literal source matches when it is one character or a character class; null otherwise. */
+function regexChars(src) {
+  const cls = src.match(/^\[([^\]^]+)\]$/);
+  const body = cls ? cls[1] : src;
+  const chars = []; let i = 0;
+  while (i < body.length) {
+    if (body[i] === '\\') { if (/[\\/&<>"'\-\]\[.]/.test(body[i + 1] || '')) { chars.push(body[i + 1]); i += 2; continue; } return null; }
+    if (cls && body[i + 1] === '-' && i + 2 < body.length) return null;          // ranges: not judged
+    if (!cls && body.length > 1) return null;
+    chars.push(body[i]); i++;
+  }
+  return chars;
+}
+/** Entries of an object literal with quoted one-character keys and string values: Map(char -> value). */
+function literalMap(text) {
+  const t = String(text).trim().replace(/^\(\s*|\s*\)$/g, '');
+  if (!/^\{[\s\S]*\}$/.test(t)) return null;
+  const map = new Map();
+  for (const m of t.matchAll(/(['"])((?:\\.|(?!\1).)+)\1\s*:\s*(['"`])((?:\\.|(?!\3).)*)\3/g)) map.set(m[2].replace(/\\(.)/g, '$1'), m[4].replace(/\\(.)/g, '$1'));
+  return map;
+}
+function escaperStatic(body, tables) {
   const src = String(body);
-  if (src.length > 4000 || tables.length > 4000) return null;
-  const p = prepare(`${tables}\n${src}`);
-  if (/constructor|prototype|__proto__|__define|__lookup/.test(p.code)) return null;   // also inside string literals
-  const locals = new Set(String(params || '').split(',').map(x => x.trim().replace(/[=:].*$/s, '').replace(/^\(|\)$/g, '').trim()).filter(Boolean));
-  for (const m of p.flat.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g)) locals.add(m[1]);
-  for (const m of p.flat.matchAll(/\(([^()]*)\)\s*=>|([A-Za-z_$][\w$]*)\s*=>/g)) for (const x of (m[1] ?? m[2] ?? '').split(',')) locals.add(x.trim().replace(/[=:].*$/s, '').trim());
-  for (const m of p.flat.matchAll(/(?<![\w$.'"`])([A-Za-z_$][\w$]*)/g)) {
-    const id = m[1];
-    if (/^_+$/.test(id)) continue;                                   // masked string / regex text
-    if (!ESC_ALLOWED.has(id) && !locals.has(id)) return null;
+  if (src.length > 6000) return null;
+  const { flat, code } = prepare(src);
+  const calls = [];
+  for (const m of flat.matchAll(/\.\s*(replace|replaceAll)\s*\(/g)) {
+    const open = m.index + m[0].length - 1; const close = matching(flat, open); if (close < 0) continue;
+    const args = splitArgs(flat, open + 1, close).map(a => code.slice(a.start, a.end).trim());
+    calls.push({ kind: m[1], pos: m.index, pat: args[0] || '', rep: args[1] || '' });
   }
-  if (/\b(?:while|for|do|new|this|import|eval|with|class|async|await|yield)\b/.test(p.flat)) return null;
-  const fn = /^\s*\{/.test(src) ? `(function(${[...String(params || '').split(',').map(x => x.trim()).filter(Boolean)].join(',')})${src})` : `(function(${String(params || '').replace(/^\(|\)$/g, '')}){return (${src});})`;
-  let got;
-  try { got = runInNewContext(`'use strict';\n${tables}\n${fn}(${JSON.stringify(ESC_PROBE)})`, Object.create(null), { timeout: 50, microtaskMode: 'afterEvaluate' }); } catch { return null; }
-  if (typeof got !== 'string') return null;
-  const htmlSafe = !/[<>"']/.test(got) && !/&(?!(?:#\d+|#x[0-9a-f]+|[a-z]+);)/i.test(got);
-  const plain = !/[<>"'&;|$`()\\/\s]/.test(got) && !got.includes('..');
-  if (plain) return { ctx: 'all', label: 'which (run on a probe) keeps only plain characters' };
-  if (htmlSafe) return { ctx: ['xss'], label: 'which (run on a probe) encodes all of & < > " \'' };
-  return null;
+  // allow-list: keeps only plain characters
+  for (const c of calls) {
+    const rx = c.pat.match(/^\/\[\^([\w\\\-. ]*)\]\+?\/([a-z]*)$/);
+    if (rx && rx[2].includes('g') && strLit(c.rep) === '' && !/[^\w\\\-. ]/.test(rx[1])) {
+      return /\./.test(rx[1]) ? { ctx: ['xss', 'sql', 'cmd', 'url', 'code'], label: 'an allow-list replace that keeps only letters, digits and a few plain marks' }
+        : { ctx: 'all', label: 'an allow-list replace that keeps only letters, digits, _ and -' };
+    }
+  }
+  const covered = new Map();
+  for (const c of calls) {
+    let chars = null;
+    const rx = c.pat.match(/^\/(.+)\/([a-z]*)$/s);
+    if (rx) { if (!rx[2].includes('g') && c.kind === 'replace') continue; chars = regexChars(rx[1]); }
+    else if (c.kind === 'replaceAll') { const s = strLit(c.pat); chars = s && s.length === 1 ? [s] : null; }
+    if (!chars || !chars.length) continue;
+    const lit = strLit(c.rep);
+    if (lit !== null) { if (chars.length === 1 && ENTITY.test(lit) && !covered.has(chars[0])) covered.set(chars[0], c.pos); continue; }
+    // c => MAP[c] / (c) => ({ ... })[c] / c => MAP[c] || c
+    const fn = c.rep.match(/^\(?\s*([A-Za-z_$][\w$]*)\s*\)?\s*=>\s*([\s\S]+?)\s*\[\s*\1\s*\](?:\s*(?:\|\||\?\?)\s*\1)?\s*$/);
+    if (!fn) continue;
+    const target = fn[2].trim();
+    const table = /^[A-Za-z_$][\w$]*$/.test(target) ? (tables.find(t => t.id === target)?.text ?? null) : target;
+    const map = table && literalMap(table);
+    if (!map) continue;
+    for (const ch of chars) if (ENTITY.test(map.get(ch) || '') && !covered.has(ch)) covered.set(ch, c.pos);
+  }
+  if (!ESC_FIVE.every(ch => covered.has(ch))) return null;
+  // & first (or in the same single pass), so the entities written later are not escaped again into text
+  const amp = covered.get('&');
+  if (ESC_FIVE.some(ch => covered.get(ch) < amp)) return null;
+  return { ctx: ['xss'], label: 'which statically encodes all of & < > " \' (checked from its code, not run)' };
 }
-
 /**
  * Per file: name -> sanitizer family, resolving user-defined sanitize*() / escape*() through this file and the
  * cross-file definition index. Unknown or identity bodies return null (never a sanitizer).
@@ -139,11 +177,11 @@ function makeSanitizerClassifier(code, flat, model, relPath) {
           const k = knownSanitizer(cm[1]) || (SAN_NAMEISH.test(cm[1]) ? classify(cm[1], depth + 1) : null);
           if (k) { out = { ctx: k.ctx, label: `${name}(), which calls ${cm[1]}` }; break; }
         }
-        // review r19: a hand-written escaper is judged by what it DOES to a probe string (screened, then run in an
-        // empty context with a time limit); a body that cannot be run that way is unknown and ranks nothing
+        // review r19 ruling: a hand-written escaper is judged from its code only (never run); a body that cannot be
+        // shown to encode all five characters is unknown and ranks nothing
         if (!out) {
-          const tables = local ? tableDecls(code, flat, body) : '';
-          const got = probeEscaper(d.params, body, tables);
+          const tables = local ? tableDecls(code, flat, body) : [];
+          const got = escaperStatic(body, tables);
           if (got) out = { ctx: got.ctx, label: `${name}(), ${got.label}` };
         }
       }
