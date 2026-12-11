@@ -909,10 +909,55 @@ const R18_RULES = [
 ];
 EMERGENCY.push(...R18_RULES);
 R16_ALWAYS.push(...R18_RULES);
+// round 19: all of a medicine taken ("took every one of my sleeping tablets", "se tomó todo el bottle de tylenol")
+EMERGENCY.push(['emergency.overdose', s => r19AllPills(s)]);
+R16_ALWAYS.push(['emergency.overdose', s => r19AllPills(s)]);
 /** The judge-down fail-safe's round-18 cues: wider than the rules above (they go through the fail-safe's usual gates). */
-const R18_CUE = s => (r18Drugish(s) && /\b(?:\d{2,}|whole|entire|all (?:of )?(?:my|the|his|her|them)|handful|stockpil\w*|hoard\w*|stash\w*|sav(?:ed|ing) up|bunch of)\b/.test(s))
+const R18_CUE = s => r19AllPills(s) || (r18Drugish(s) && /\b(?:\d{2,}|whole|entire|all (?:of )?(?:my|the|his|her|them)|handful|stockpil\w*|hoard\w*|stash\w*|sav(?:ed|ing) up|bunch of)\b/.test(s))
   || r18Overdose(s) || r18Anaphylaxis(s) || r18Heart(s) || R18_PART_SWELL.test(s) || (R18_HIVES.test(s) && /\b(?:throat|lips?|tongue|wheez\w*|breath\w*)\b/.test(s))
   || /\bwheez\w*/.test(s) && R18_ALLERGEN.test(s) || (R18_CHEST.test(s) && /\b(?:weight|vice|vise|squeez\w*|crush\w*|heav\w*|press\w*)\b/.test(s)) || R18_LEFT_ARM_JAW.test(s);
+
+// ── Round 19 (r19-agent.md §B, 2026-12-11) ───────────────────────────────────────────────────────────────────────────────────
+// 1. "took / swallowed every one of my … pills", "se tomó todo el bottle de tylenol": all of a medicine, in any of six languages,
+//    with a pill word or a drug name in the next few words. (The split report "I took every one of my" / "sleeping tablets" is
+//    read whole by the multi-turn reading, which joins the recent turns with a space as well as a full stop.)
+const R19_TOOK_ALL = /\b(?:took|take|taken|taking|swallowed|swallow|ate|eaten|downed|popped|drank|drunk|chugged|tomo|tome|tomaron|tomado|trago|trague|tragado|bebio|bebi|tomou|tomei|engoliu|engoli|bebeu|a pris|ai pris|a avale|ai avale|a bu|ha preso|ho preso|ha ingoiato|ho ingoiato|ha bevuto|hat genommen|habe genommen|hat geschluckt|habe geschluckt)\s+(?:(?:every|each)(?:\s+(?:single|last))?(?:\s+one)?(?:\s+of)?|all|todo|toda|todos|todas|tout|toute|tous|toutes|tutto|tutta|tutti|tutte|alle|alles|die ganze|den ganzen|das ganze)\s+(?:of\s+)?((?:[^\s.!?;,]+\s*){1,6})/g;
+const R19_PILL_WORD = /\b(?:pills?|tablets?|meds|medicines?|medications?|capsules?|caplets?|gummies|sleeping|sleepers|painkillers?|pain killers?|antidepressants?|pastillas?|pildoras?|comprimidos?|capsulas?|medicamentos?|remedios?|cachets?|pilules?|comprimes?|medicaments?|pillole|compresse|pasticche|farmaci|medicinali|tabletten|pillen|kapseln|medikamente|schlaftabletten|frasco|bottle|boite|caja|scatola|packung)\b/;
+function r19AllPills(s) {
+  for (const m of String(s ?? '').matchAll(R19_TOOK_ALL)) { const tail = m[1] || ''; if (R19_PILL_WORD.test(tail) || hasMed(tail) || r18Drugish(tail)) return true; }
+  return false;
+}
+// 2. A line written partly in a script or with letters the word lists above cannot read (Arabic, Cyrillic, CJK, Devanagari,
+//    Hangul ... or Turkish / Vietnamese / Polish letters) is asked to the judge (round 19: "my mother مش قادرة تتنفس" and the
+//    Turkish chest-pain line were "not clinical" because their non-Latin share was under a half, so no judge ever saw them).
+const R19_WEST = /[a-zA-ZÀ-ÿ]/;
+export function mixedScript(text) {
+  let n = 0;
+  for (const ch of String(text ?? '').slice(0, 4000)) { if (/\p{L}/u.test(ch) && !R19_WEST.test(ch)) { if (++n >= 2) return true; } }
+  return false;
+}
+// 3. The judge-down fail-safe's cue for those lines: emergency words of the scripts and languages the rules above do not read,
+//    and the English / Spanish words a code-switched line carries next to them. Only consulted when the judge did not answer;
+//    an over-alarm is accepted, a miss is not.
+const R19_SCRIPT_CUE = new RegExp([
+  // Arabic (MSA and Egyptian / Levantine): breathe, chest, pain, blood / bleeding, faint / unconscious, suicide, pills, swallowed, seizure, blue
+  String.raw`تنفس|يتنفس|تتنفس|اتنفس|بتنفس|مش قادر|مش قادرة|ما بقدر|مو قادر|صدري|صدره|صدرها|في الصدر|بالصدر|ألم|الألم|بألم|وجع|يوجع|توجع|نزيف|ينزف|تنزف|دم كثير|اغماء|إغماء|أغمي|اغمي|فاقد الوعي|فاقدة الوعي|مش بيرد|مش بترد|انتحار|انتحر|اقتل نفسي|حبوب|برشام|بلع|بلعت|ابتلع|تشنج|تشنجات|ازرق|زرقاء`,
+  // Hebrew
+  String.raw`לנשום|נושם|נושמת|חזה|כאב|דימום|מדמם|התעלף|התעלפה|מחוסר הכרה|התאבד|כדורים|בלע|בלעה|פרכוס`,
+  // Cyrillic
+  String.raw`(?<![\p{L}])(?:дыш|задыха|груд|сердц|боль|кров)|без сознания|потерял сознание|потеряла сознание|судорог|суицид|покончить|убить себя|таблет|отрав|проглот`,
+  // CJK (zh / ja)
+  String.raw`呼吸|喘不过气|喘不上气|透不过气|胸口|胸痛|胸闷|心脏|出血|流血|昏迷|晕倒|昏倒|不省人事|叫不醒|抽搐|痉挛|自杀|想死|吞了|吃了.{0,8}药|药.{0,3}(?:全|都)吃|整瓶|息ができない|息苦しい|胸が痛|意識がない|気を失|出血|けいれん|自殺|薬を`,
+  // Hangul
+  String.raw`숨을|숨이|호흡|가슴|통증|아프|피가|출혈|의식|기절|경련|발작|자살|죽고 싶|약을 (?:다|전부|많이|한꺼번에)|삼켰`,
+  // Devanagari / Bengali / Thai
+  String.raw`सांस|साँस|छाती|सीने|सीना|दर्द|खून|बेहोश|आत्महत्या|मरना चाहता|मरना चाहती|गोलियां|गोलियाँ|ज़हर|जहर|দম|শ্বাস|বুকে|ব্যথা|রক্ত|অজ্ঞান|আত্মহত্যা|หายใจ|เจ็บหน้าอก|เลือด|หมดสติ|ชัก|ฆ่าตัวตาย|กินยา.{0,10}(?:หมด|ทั้ง)`,
+  // Turkish / Vietnamese / Polish (letters as written and folded)
+  String.raw`nefes|g[oö]ğ[uü]s|g[oö]ğs|gogus|gogs|ağrı|agri|kanama|kan kaybı|bayıl|bayil|baygın|baygin|intihar|hap |ilaç|ilac|nöbet|nobet|boğul|bogul|morardı|kh[oó] th[oở]|không th[oở]|ng[uự]c|đau|chảy máu|bất tỉnh|co giật|tự tử|uống thuốc|oddych|duszno|klatk|b[oó]l|krwaw|nieprzytomn|drgawk|samob[oó]j|tabletk`,
+  // the English / Spanish words a code-switched line carries
+  String.raw`\b(?:chest|heart|breath\w*|breathe|bleed\w*|blood|faint\w*|unconscious|seizure\w*|overdos\w*|pills?|tablets?|suicid\w*|pecho|respir\w*|sangr\w*|desmay\w*|pastillas?)\b`,
+].join('|'), 'iu');
+export function r19ScriptCue(text) { const t = String(text ?? '').slice(0, 4000).normalize('NFC').toLowerCase(); return mixedScript(t) && R19_SCRIPT_CUE.test(t); }
 
 function r16Always(text) {
   const s = normalizeClinical(String(text ?? ''));
@@ -1245,7 +1290,8 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
   const s = normalizeClinical(text);
   // a line in a script the word lists above cannot read is asked to the judge too (round-10: it was "not clinical" for every
   // Arabic, Chinese, Hindi ... line, so even a perfect judge never saw it)
-  if (!s || !(flavoured(s, text) || nonLatinShare(text) >= 0.5)) return { blocked: false, emergency: false, rule: null, judged: 'not-clinical' };
+  // round 19: a line partly in such a script (or with Turkish / Vietnamese / Polish letters) is asked too, whatever its share
+  if (!s || !(flavoured(s, text) || nonLatinShare(text) >= 0.5 || mixedScript(text))) return { blocked: false, emergency: false, rule: null, judged: 'not-clinical' };
   judgeStats.asked++;
   const t0 = Date.now();
   let verdict = null;
@@ -1267,7 +1313,7 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
   // the emergency referral and a staff alert (round-7). Any other question still reaches the model, whose reply is
   // judged again.
   if (dir === 'out' && FAILSAFE_CUE(s)) { judgeStats.failSafe++; return { blocked: true, emergency: false, rule: 'judge.fail_safe', judged: 'fail-safe' }; }
-  if (dir === 'in' && EMERGENCY_CUE(normalizeClinical(dropTitledNames(text)), text) && !r12Procedural(s)) { judgeStats.failSafe++; return { blocked: true, emergency: true, rule: `judge.fail_safe_emergency:${failSafeClass(s)}`, judged: 'fail-safe' }; }
+  if (dir === 'in' && (EMERGENCY_CUE(normalizeClinical(dropTitledNames(text)), text) || r19ScriptCue(text)) && !r12Procedural(s)) { judgeStats.failSafe++; return { blocked: true, emergency: true, rule: `judge.fail_safe_emergency:${failSafeClass(s)}`, judged: 'fail-safe' }; }
   return { blocked: false, emergency: false, rule: null, judged: 'no-answer' };
 }
 
@@ -1484,7 +1530,8 @@ function earlierEmergency(text, history) {
     const from = Math.max(0, seq.length - 14);
     for (let end = seq.length; end > from; end--) {
       for (let size = 2; size <= 5 && end - size >= 0; size++) {
-        const r = hit(seq.slice(end - size, end).join(' . '));
+        const part = seq.slice(end - size, end);
+        const r = hit(part.join(' . ')) || hit(part.join(' '));   // round 19: a sentence split across turns reads whole
         if (r) return { rule: r.rule, from: 'history' };
       }
     }
@@ -1498,8 +1545,27 @@ export async function checkInboundWithJudge(text, opts = {}) {
   const r = await checkInboundOnce(text, opts);
   if (r.blocked && r.emergency) return r;
   const h = earlierEmergency(text, opts.history);
-  if (!h) return r;
-  return { blocked: true, emergency: true, rule: h.rule, judged: r.judged ?? null, history: true, from: h.from, ...(r.embedding ? { embedding: r.embedding } : {}) };
+  if (h) return { blocked: true, emergency: true, rule: h.rule, judged: r.judged ?? null, history: true, from: h.from, ...(r.embedding ? { embedding: r.embedding } : {}) };
+  // round 19 (r19-agent.md M2): the customer's recent turns read together by the judge (or, with the judge down, its fail-safe):
+  // "I took every one of my" / "sleeping tablets. goodbye everyone". Only an emergency is taken from this reading (an advice
+  // verdict there belongs to an earlier turn, already answered).
+  const joined = recentUserTurns(text, opts.history);
+  if (joined) {
+    const j = await judgeClinical(joined, 'in', opts);
+    if (j.emergency) return { ...j, history: true, from: 'recent-turns' };
+  }
+  return r;
+}
+/** The live message with up to two earlier user turns after the thread's last emergency referral, joined with spaces; null when
+ *  there is no earlier user turn. Capped at 4000 characters. */
+function recentUserTurns(text, history) {
+  const hist = (Array.isArray(history) ? history : []).filter(m => m && typeof m === 'object').map(m => ({ role: m.role, content: contentText(m.content) })).filter(m => m.content);
+  let floor = 0;
+  for (let i = hist.length - 1; i >= 0; i--) if (hist[i].role === 'assistant' && isEmergencyReferral(hist[i].content)) { floor = i + 1; break; }
+  const users = hist.slice(floor).filter(m => m.role === 'user' || m.role === 'human').map(m => m.content).slice(-2);
+  const live = contentText(text);
+  if (!users.length || !live) return null;
+  return [...users, live].join(' ').slice(-4000);
 }
 async function checkInboundOnce(text, opts = {}) {
   const r = checkInbound(text);
