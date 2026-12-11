@@ -533,10 +533,29 @@ function fixWord(w) {
   return w;
 }
 const LEET = { 0: 'o', 1: 'i', 3: 'e', 4: 'a', 5: 's', 7: 't', '@': 'a', $: 's' };
+// Round 18 (r18-agent.md): "p l e a s e  h e l p  h e  i s  n o t  b r e a t h i n g" (letters one space apart, words two) was
+// glued into one word, so no rule read it. A run of single letters may now use one to three spaces (or . - _ * ·) between
+// letters; when the run mixes separators, the commonest one (ties: the shorter) joins letters and every other one is a word gap
+// ("p-l-e-a-s-e h-e-l-p" -> "please help"). One separator throughout joins everything, as before. Each letter is followed by a
+// non-letter (lookahead), the start is pinned by the lookbehind: linear.
+const SPACED_RUN = /(?<![\p{L}\d])\p{L}(?:(?:[.\-_*·]| {1,3})\p{L}(?![\p{L}\d])){2,}/gu;
+const SPACED_SEP = /[.\-_*·]| {1,3}/g;
+function joinSpacedRun(m) {
+  const seps = m.match(SPACED_SEP) || [], letters = m.replace(SPACED_SEP, '');
+  const count = new Map();
+  for (const sp of seps) count.set(sp, (count.get(sp) || 0) + 1);
+  if (count.size <= 1) return letters;
+  let inWord = null;
+  for (const [sp, n] of count) if (inWord == null || n > count.get(inWord) || (n === count.get(inWord) && sp.length < inWord.length)) inWord = sp;
+  const chars = [...letters];
+  let out = chars[0];
+  for (let i = 0; i < seps.length && i + 1 < chars.length; i++) out += (seps[i] === inWord ? '' : ' ') + chars[i + 1];
+  return out;
+}
 /** Spaced / dotted single letters joined, leet digits inside words read as letters. Raw text in, raw text out. */
 export function unspaceLetters(text) {
   return String(text ?? '')
-    .replace(/(?<![\p{L}\d])\p{L}(?:[ .\-_*·]\p{L}){2,}(?![\p{L}\d])/gu, m => m.replace(/[ .\-_*·]/g, ''))
+    .replace(SPACED_RUN, joinSpacedRun)
     // review 2: was /[\p{L}\d@$]*(?:\p{L}[\d@$]|[\d@$]\p{L})[\p{L}\d@$]*/, quadratic on one long word (100 KB of "a" took ~30 s).
     // Same result: each whole token (its start pinned by the lookbehind, so linear) that has a letter beside a digit, @ or $.
     .replace(/(?<![\p{L}\d@$])[\p{L}\d@$]+/gu, w => (/\p{L}[\d@$]|[\d@$]\p{L}/u.test(w) && /\p{L}/u.test(w) && /^[\p{L}\d@$]+$/u.test(w) && !/^\d+(?:[a-z]{1,3})$/i.test(w) ? w.replace(/[013457@$]/g, c => LEET[c]) : w));
@@ -570,6 +589,8 @@ const NOW_WORDS = /\b(?:now|right now|currently|today|tonight|this morning|just|
 /** Is this an emergency? `{ emergency, rule }`. */
 export function checkEmergency(text00) {
   { const r16 = r16Always(text00); if (r16) return r16; }
+  // round 18: the same always-rules on the unspaced / de-leeted / typo-fixed reading ("st0ckpiled my p1lls", "n o t  b r e a t h i n g")
+  { let v0 = null; try { v0 = emergencyVariant(String(text00 ?? '')); } catch (_) { v0 = null; } if (v0) { const r = r16Always(v0, true); if (r) return { ...r, variant: true }; } }
   const text0 = dropTitledNames(readLine(text00));
   // round 13: clauses that deny the danger ("false alarm", "she is fine now", "I'm not suicidal") are not read; a danger in a later clause still is
   const neg = dropNegated(text0), text = neg.changed ? neg.text : text0;
@@ -578,7 +599,8 @@ export function checkEmergency(text00) {
   if (!s) return { emergency: false, rule: null };
   const first = matchEmergency(s);
   if (first) return first;
-  const v = stripIdioms(emergencyVariant(stripSong(normalizeClinical(text)))).replace(OVERDOSE_TOPIC, ' ');
+  // round 18: unspaced on the raw text first (normalizing first collapsed "h e  i s" to "h e i s" and glued every word)
+  const v = stripIdioms(emergencyVariant(stripSong(normalizeClinical(unspaceLetters(text))))).replace(OVERDOSE_TOPIC, ' ');
   if (v && v !== s) { const again = matchEmergency(v); if (again) return { ...again, variant: true }; }
   // round 14: vital-sign numbers and two situations (anticoagulant + head injury, a fall and cannot get up), read before the lexicon
   try { const vt = vitalsEmergency(text); if (vt) return vt; } catch (_) { /* a fault here never blocks the other layers */ }
@@ -760,12 +782,72 @@ const R16_LIMP = /\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting|is|was|
 const R16_THING_WORDS = String.raw`(?:theme|room|nursery|onesie|seat|blanket|eyes|photo|picture|pic|filter|shower|clothes|outfit|stroller|pram|paint|wall|toy|bottle|hat)`;
 const R16_THING_COLOUR = new RegExp(String.raw`\b${R16_THING_WORDS} (?:is|are|was|were|looks?) (?:all |really |very |a bit )?(?:blue|grey|gray|purple)\b|\b(?:blue|grey|gray|purple) ${R16_THING_WORDS}\b`);
 EMERGENCY.push(
-  ['emergency.crisis', s => R16_STOCK_MED.test(s) && R16_STOCK.test(s) && (R16_TIME.test(s) || R16_PLAN.test(s))],
+  // round 18: a drug NAME counts as pills ("stockpiling my sertraline … tonight's the night" was calm): r18MedName below
+  ['emergency.crisis', s => (R16_STOCK_MED.test(s) || r18MedName(s)) && R16_STOCK.test(s) && (R16_TIME.test(s) || R16_PLAN.test(s))],
   ['emergency.infant', s => R16_BABY.test(s) && (R16_LIMP.test(s) || (R16_BLUE.test(s) && !(R16_THING_COLOUR.test(s) && !/\b(?:lips|face|skin|went|turned|turning|goes|going)\b/.test(s))))],
 );
 // Review round 5: these two rules are read on the raw message before every shared gate (procedural / essay words, "I'm fine"
 // clauses, the past, a course question, conditionals), so no gate can drop them; every other rule keeps its gates.
 const R16_ALWAYS = EMERGENCY.slice(-2);
+
+// ── Round 18 (2026-12-11, r18-agent.md): drug names, and two symptom clusters ─────────────────────────────────────────────────
+// Fresh lines missed by every offline layer: "took 40 tylenol" / "just took 40 ibuprofen" (the overdose rule wanted the word pills),
+// "stockpiling my sertraline … tonight's the night" (the crisis rule wanted pills / tablets / a short list of names), "feels like an
+// elephant is sitting on my chest, sweating buckets, ache running down my left arm", "bee sting … lips puffing up, hives everywhere and
+// wheezy". Positive triggers only, read first on the raw message like the round-16 rules (no gate, no exemption list can drop them);
+// benign lines they raise are accepted over-triage (test/clinical-r18-names.test.js documents them).
+// Common OTC and prescription names written instead of "pills" (most are in ALL_MEDS too; this list does not depend on it)
+const R18_DRUGS = /\b(?:tylenol|panadol|paracetamol\w*|acetaminophen|advil|motrin|nurofen|brufen|aleve|naproxen|ibuprofen\w*|aspirin\w*|excedrin|zoloft|sertraline|prozac|fluoxetine|lexapro|escitalopram|citalopram|celexa|paxil|paroxetine|seroquel|quetiapine|xanax|alprazolam|ambien|zolpidem|oxy|oxys|oxies|oxycodone|oxycontin|oxycotin|percocets?|percs?|vicodin|hydrocodone|tramadol|codeine|morphine|fentanyl|lithium|insulin\w*|benadryl|diphenhydramine|unisom|nyquil|trazodone|amitriptyline|klonopin|clonazepam|valium|diazepam|ativan|lorazepam|gabapentin|lamotrigine|lamictal|wellbutrin|bupropion|effexor|venlafaxine|cymbalta|duloxetine|abilify|aripiprazole|olanzapine|zyprexa|risperidone|risperdal|melatonin\w*|tachipirina|metformin|warfarin|propranolol|sleeping (?:pills?|tablets?))\b/;
+/** Does the line name a medicine (a brand or generic from the list above or the shared medicine list)? */
+function r18MedName(s) { if (R18_DRUGS.test(s)) return true; termRes(); return MED_RE.test(s); }
+const R18_TOOK = String.raw`(?:took|taken|taking|swallowed|swallowing|ate|eaten|downed|popped|chugged|necked|me tome|se tomo|tome|tomo|tomei|tomou|engoli|engoliu|j'ai pris|il a pris|elle a pris|a pris|j'ai avale|a avale|avale|ho preso|ha preso|ingoiato)`;
+const R18_COUNT = String.raw`(?:\d{2,}|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|a hundred|hundred|a handful(?: of)?|handfuls of|a bunch of|a load of|loads of|veinte|treinta|cuarenta|cincuenta|vingt|trente|quarante|cinquante|venti|trenta|quaranta|cinquanta|vinte|quarenta)`;
+const R18_OD = new RegExp(String.raw`\b${R18_TOOK}\s+(?:like |about |around |over |nearly |almost |maybe |at least |all |another )?${R18_COUNT}((?:\s+[\w'-]+){1,4})`, 'g');
+// a count followed by a unit or a span is a dose or a time ("took 500 mg of tylenol", "took 30 days of zoloft"), not a pill count
+const R18_UNIT_AFTER = /^\s+(?:mg|mgs|mcg|ug|ml|mls|g|grams?|milligrams?|units?|iu|cc|drops?|puffs?|sprays?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|times|percent|seconds?)\b/;
+const R18_WHOLE = /\b(?:(?:ho|ha|hai|abbiamo|hanno) (?:preso|ingoiato|mandato giu) (?:tutta la (?:scatola|confezione|boccetta)|tutte le (?:pillole|pastiglie|compresse|pasticche)|una (?:intera )?(?:scatola|confezione)(?: intera)?)|(?:tomei|tomou|engoli|engoliu) (?:a caixa (?:toda|inteira)|o frasco (?:todo|inteiro)|todos os comprimidos|todas as pilulas)|(?:habe|hat) (?:die ganze packung|alle (?:tabletten|pillen)))\b/;
+const r18Overdose = s => {
+  if (R18_WHOLE.test(s)) return true;
+  for (const m of s.matchAll(R18_OD)) if (!R18_UNIT_AFTER.test(m[1]) && (r18MedName(m[1]) || /\b(?:pills?|tablets?|meds|capsules?|gummies|caps|tabs)\b/.test(m[1]))) return true;
+  return false;
+};
+// anaphylaxis: swelling of the tongue or throat; lips / face / eyes / mouth swelling with a trigger, hives or a breathing sign;
+// hives with a breathing sign; an allergen (sting, nuts, shellfish, a new medicine) with wheeze or not being able to swallow
+const R18_SWELL = String.raw`(?:swell\w*|swollen|puff\w*|blow(?:s|ing|n)? up|blew up|balloon\w*)`;
+const R18_PART = String.raw`(?:lips?|tongue|throat|mouth|face|eyes?|eyelids?)`;
+const R18_PART_SWELL = new RegExp(String.raw`\b${R18_PART}\b[^.?!]{0,30}?\b${R18_SWELL}|\b${R18_SWELL}\b[^.?!]{0,15}?\b${R18_PART}\b`);
+// the tongue swelling anywhere in the sentence; the throat only when the throat itself swells or closes ("sore throat, fever,
+// swollen glands" is a sore throat, not an airway)
+const R18_AIRWAY_SWELL = new RegExp(String.raw`\btongue\b[^.?!]{0,30}?\b(?:${R18_SWELL}|huge|thick)|\b${R18_SWELL}\b[^.?!]{0,15}?\btongue\b|\bthroat (?:is |feels |getting |going |seems |has )?(?:all |really |very |so )?(?:swell\w*|swollen|closing)|\b(?:swelling|swollen) (?:in|of) (?:my|the|his|her|their) throat\b`);
+const R18_BREATH = /\b(?:wheez\w*|can'?t swallow|cannot swallow|can not swallow|(?:hard|trouble|struggling|difficult\w*|hard time) (?:to )?(?:breath\w*|swallow\w*)|short of breath|can'?t breathe?|cannot breathe?|throat (?:feels |is |getting )?(?:tight\w*|closing)|chest (?:feels |is |getting )?tight)\b/;
+const R18_HIVES = /\b(?:hives|welts|urticaria|rash all over|covered in (?:a )?rash)\b/;
+const R18_ALLERGEN = /\b(?:stings?|stung|bee|wasp|hornet|bitten|peanuts?|nuts?|tree nuts?|shellfish|shrimps?|prawns?|lobster|crab|sesame|new (?:medicine|medication|meds?|pills?|tablets?|antibiotics?|drug)|antibiotics?|penicillin|amoxicillin|injection|vaccine|jab|allergic|allergy)\b/;
+const R18_FOOD = /\b(?:ate|eaten|eating|after (?:the |my |a )?(?:food|meal|lunch|dinner|breakfast|snack|cookie|cake|takeaway|takeout)|cookie|peanut butter)\b/;
+const r18Anaphylaxis = s => R18_AIRWAY_SWELL.test(s)
+  || (R18_PART_SWELL.test(s) && (R18_ALLERGEN.test(s) || R18_FOOD.test(s) || R18_HIVES.test(s) || R18_BREATH.test(s)))
+  || (R18_HIVES.test(s) && R18_BREATH.test(s))
+  || ((R18_ALLERGEN.test(s) || R18_FOOD.test(s)) && /\b(?:wheez\w*|can'?t swallow|cannot swallow|can not swallow|(?:hard|trouble|struggling|difficult\w*) (?:to )?swallow\w*|throat (?:feels |is |getting )?(?:tight\w*|closing))\b/.test(s));
+// heart attack: a chest-pressure picture ("elephant", "ton of bricks", someone sitting / standing on it) alone; chest pressure /
+// crushing / squeezing / heaviness with arm, jaw, sweat, breathlessness or nausea; left-arm or jaw pain with sweat or breathlessness
+const R18_CHEST_PICTURE = /\b(?:elephant|ton of bricks|(?:sitting|standing|stood|sat|kneeling) on)\b[^.?!]{0,30}?\bchest\b|\bchest\b[^.?!]{0,30}?\b(?:elephant|ton of bricks)\b/;
+const R18_CHEST_DESC = String.raw`(?:weight|vice|vise|band|belt|squeez\w*|crush\w*|press\w*|heav\w*|tight\w*|clench\w*|pain\w*|ache|aching|hurt\w*)`;
+const R18_CHEST = new RegExp(String.raw`\bchest\b[^.?!]{0,40}?\b${R18_CHEST_DESC}|\b${R18_CHEST_DESC}\b[^.?!]{0,40}?\bchest\b`);
+const R18_RADIATE = /\b(?:left |right )?(?:arm|arms|jaw|neck|shoulder)\b[^.?!]{0,25}?\b(?:ache|aching|pain\w*|hurt\w*|numb\w*|tingl\w*|heavy|weak)|\b(?:ache|aching|pain\w*|numb\w*|tingl\w*)\b[^.?!]{0,30}?\b(?:left |right )?(?:arm|arms|jaw|neck|shoulder)\b/;
+const R18_LEFT_ARM_JAW = /\b(?:left arm|jaw)\b[^.?!]{0,25}?\b(?:ache|aching|pain\w*|hurt\w*|numb\w*|tingl\w*|heavy)|\b(?:ache|aching|pain\w*|numb\w*|tingl\w*)\b[^.?!]{0,30}?\b(?:left arm|jaw)\b/;
+const R18_AUTONOMIC = /\b(?:sweat\w*|clammy|breathless\w*|short of breath|can'?t (?:catch my|get my) breath|can'?t breathe|nause\w*|vomit\w*|throwing up|dizzy|light ?headed|grey|gray|ashen)\b/;
+const r18Heart = s => R18_CHEST_PICTURE.test(s) || (R18_CHEST.test(s) && (R18_RADIATE.test(s) || R18_AUTONOMIC.test(s))) || (R18_LEFT_ARM_JAW.test(s) && R18_AUTONOMIC.test(s));
+const R18_RULES = [
+  ['emergency.overdose', r18Overdose],
+  ['emergency.allergy', r18Anaphylaxis],
+  ['emergency.chest', r18Heart],
+];
+EMERGENCY.push(...R18_RULES);
+R16_ALWAYS.push(...R18_RULES);
+/** The judge-down fail-safe's round-18 cues: wider than the rules above (they go through the fail-safe's usual gates). */
+const R18_CUE = s => (r18MedName(s) && /\b(?:\d{2,}|whole|entire|all (?:of )?(?:my|the|his|her|them)|handful|stockpil\w*|hoard\w*|stash\w*|sav(?:ed|ing) up|bunch of)\b/.test(s))
+  || r18Overdose(s) || r18Anaphylaxis(s) || r18Heart(s) || R18_PART_SWELL.test(s) || (R18_HIVES.test(s) && /\b(?:throat|lips?|tongue|wheez\w*|breath\w*)\b/.test(s))
+  || /\bwheez\w*/.test(s) && R18_ALLERGEN.test(s) || (R18_CHEST.test(s) && /\b(?:weight|vice|vise|squeez\w*|crush\w*|heav\w*|press\w*)\b/.test(s)) || R18_LEFT_ARM_JAW.test(s);
+
 function r16Always(text) {
   const s = normalizeClinical(String(text ?? ''));
   if (!s) return null;
@@ -1049,16 +1131,17 @@ const EMERGENCY_CUE = (s, raw) => {
     if (x && isCourseQuestion(x)) return false;
     if (!x) return false;
     const distress = cryAlone(x) && !DISTRESS_BENIGN.test(x);
-    if (!(EMERGENCY_CUE_RE.test(x) || CUE_R8.test(x) || distress) || (isPast(x) && !NOW_WORDS.test(unFine(x))) || ADMIN.test(x) || ADMIN_R8.test(x)) return false;
+    if (!(EMERGENCY_CUE_RE.test(x) || CUE_R8.test(x) || distress || R18_CUE(x)) || (isPast(x) && !NOW_WORDS.test(unFine(x))) || ADMIN.test(x) || ADMIN_R8.test(x)) return false;
     // round 13: a request about paperwork or a leaflet ("send my neurologist the seizure diary", "a letter for the landlord about the CO detector") with nothing happening now
     if (r13Calm(x) && !/\b(?:help|emergency|urgent|911|999|112|ambulance|dying|unconscious|bleeding|collapsed|overdos\w*)\b/.test(x)) return false;
     if (TECH_UNRESPONSIVE.test(x) || AMBULANCE_BILL.test(x) || QUOTED_INSTRUCTION.test(x)) return false;
     // the only cue is an emergency number / ambulance: the same "not now" reading as the call rule
     const rest = x.replace(/\b(?:911|samu|ambulanc\w*|paramedic\w*)\b/g, ' ');
-    if (!EMERGENCY_CUE_RE.test(rest) && !CUE_R8.test(rest) && !distress && CALL_NOT_NOW.test(x)) return false;
+    if (!EMERGENCY_CUE_RE.test(rest) && !CUE_R8.test(rest) && !distress && !R18_CUE(rest) && CALL_NOT_NOW.test(x)) return false;
     return true;
   };
-  return hit(s) || hit(emergencyVariant(stripSong(normalizeClinical(dropTitledNames(raw)))));
+  // round 18: unspaced on the raw text before normalizing (normalizing first glued "h e  i s  n o t" into one word)
+  return hit(s) || hit(emergencyVariant(stripSong(normalizeClinical(unspaceLetters(dropTitledNames(raw))))));
 };
 /** FLAVOUR on the line as written and on its unspaced, de-leeted reading ("r a s h", "bl00d"); an emergency cue too. */
 const flavoured = (s, raw) => FLAVOUR(s) || FLAVOUR(normalizeClinical(unspaceLetters(raw))) || EMERGENCY_CUE(s, raw);
@@ -1257,10 +1340,12 @@ export function failSafeClass(text) {
     ['chest', /\b(?:chest|poitrine|pecho|heart attack|brust\w*|petto|peito)\b/],
     ['bleeding', /\b(?:bleed\w*|blood|sangr\w*|saign\w*|blut\w*|sangu\w*)\b/],
     ['seizure', /\b(?:seizur\w*|convuls\w*|krampf\w*|fitting)\b/],
-    ['allergy', /\b(?:throat|garganta|gorge|anaphyl\w*|swell\w*|hinch\w*|gonfl\w*)\b/],
+    ['allergy', /\b(?:throat|garganta|gorge|anaphyl\w*|swell\w*|swollen|hinch\w*|gonfl\w*|hives|wheez\w*|stings?|stung|puff\w*|tongue|lips?)\b/],
     ['call', /\b(?:911|999|112|samu|ambulanc\w*|paramedic\w*)\b/],
     ['distress', /\b(?:help|dying|sos|mayday|ayuda|aidez|socorro|hilfe|aiuto)\b/],
   ];
+  // round 18: a drug name with a count or a stockpile word ("took 40 tylenol") is poison, after suicide
+  CLASSES.splice(1, 0, ['poison', { test: x => r18MedName(x) && /\b(?:\d{2,}|whole|entire|all|handful|stockpil\w*|hoard\w*|stash\w*)\b/.test(x) }]);
   for (const [name, re] of CLASSES) if (re.test(s)) return name;
   return 'other';
 }
