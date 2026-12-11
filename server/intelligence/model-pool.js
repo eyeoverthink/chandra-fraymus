@@ -61,6 +61,9 @@ export function parseHosts(spec, { fallbackRemote = '' } = {}) {
     if (eq <= 0 || at <= eq + 1) { refused.push({ entry: part, reason: 'expected name=model@url' }); continue; }
     const name = main.slice(0, eq).trim(), model = main.slice(eq + 1, at).trim(), c = classifyUrl(main.slice(at + 1).trim());
     if (!/^[a-z0-9_-]{1,24}$/i.test(name) || hosts.some(h => h.name === name)) { refused.push({ entry: part, reason: 'name must be unique letters, digits, - or _' }); continue; }
+    // "local" is this PC's own entry ("local|ctx=N"): a machine named local would be a second host called local, and the
+    // built-in local host (no window) would be added beside it, so promptContext reported no window at all
+    if (name.toLowerCase() === 'local') { refused.push({ entry: part, reason: 'local is reserved for this PC: write local|ctx=N (the model comes from the request)' }); continue; }
     if (!c.url) { refused.push({ entry: part, reason: 'not a valid http(s) address' }); continue; }
     if (c.routeClass === 'public') { refused.push({ entry: part, reason: 'public host: prompts are only sent to private machines' }); continue; }
     const o = Object.fromEntries(opts.map(s => s.split('=').map(x => x.trim())).filter(([k, v]) => k && v));

@@ -200,6 +200,11 @@ test('fixPromptCap: option, else APP_BUILDER_FIX_PROMPT_CHARS, else 6000, never 
   assert.equal(fixPromptCap({ ctx: 16384, env: {} }), 6000);
   assert.equal(fixPromptCap({ ctx: 4096, env: {} }), 4096);
   assert.equal(fixPromptCap({ ctx: 512, env: {} }), 1500, 'floor');
+  // a known large window grows an unconfigured cap (whole files fit); a configured cap is kept
+  assert.equal(fixPromptCap({ ctx: 32768, env: {} }), 14000);
+  assert.equal(fixPromptCap({ ctx: 24576, env: {} }), 12288);
+  assert.equal(fixPromptCap({ ctx: 32768, configured: 6000, env: {} }), 6000);
+  assert.equal(fixPromptCap({ ctx: 32768, env: { APP_BUILDER_FIX_PROMPT_CHARS: '8000' } }), 8000);
 });
 
 test('rewritePrompt fits the cap or returns null; extractFileContent takes the fenced file', () => {

@@ -24,7 +24,7 @@ import { beginSandboxedRun, sandboxChildEnv } from '../local-operator.js';
 import { DATA_DIR } from '../config.js';
 import { writeStarterProject, starterNote, fixProjectEsm, importProblems, repairMissingExports, appThrowing, retryGoal, createFilesGoal, filesMentioned, rewritePrompt, extractFileContent, fixPromptCap, firstFailure, lineCount, SMALL_FILE_LINES, STARTER_TEMPLATES, guardStarterExports } from './app-starter.js';
 import { specRequirements, checkOwnTests, ownTestProblems, requiredTestsNote, numberedRequirements, countOwnTests, ownTestCountGate } from './app-test-gate.js';
-import { APP_AGENT_BUDGET } from './budget.js';
+import { APP_AGENT_BUDGET, APP_BUDGET_LIMITS } from './budget.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const TERMINAL_RUN = new Set(['completed', 'failed', 'cancelled']);
@@ -924,7 +924,9 @@ export function milestoneBudget(ctx) {
   const window = Number(ctx);
   if (!Number.isFinite(window) || window <= 0) return null;
   const reply = Math.min(4096, Math.floor(window / 4));
-  return { maxInputTokens: Math.max(1024, Math.min(APP_AGENT_BUDGET.maxInputTokens, Math.floor((window * 0.9 - reply) * 3.6))),
+  // 2026-12-11: capped at the app profile's LIMIT, not its default: the run counts one token per byte (~3.6x real), so a
+  // 32k window fits ~90k "estimate tokens"; the 40,000 default failed qwen3-coder:30b runs with budget_context at ~10k real
+  return { maxInputTokens: Math.max(1024, Math.min(APP_BUDGET_LIMITS.maxInputTokens[1], Math.floor((window * 0.9 - reply) * 3.6))),
     maxOutputTokens: Math.max(512, Math.min(APP_AGENT_BUDGET.maxOutputTokens, Math.floor(window * 3))) };
 }
 
