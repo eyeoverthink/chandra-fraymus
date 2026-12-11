@@ -696,6 +696,70 @@ function r11Spans(s, mode, names = true, found = []) {
   }
   return out;
 }
+// ---- round-16 audit (2026-12-11): a New Zealand NHI number ("NHI ZAC5361"), a Canadian postal code with its city ("221 Rue
+// Sainte-Catherine, Montréal QC H2X 1L4") and a US ZIP with its city ("4417 N Kedzie Ave Apt 3B, Chicago IL 60625") reached the
+// model in clear: the street was sealed, the locality after it was not. HIPAA Safe Harbor counts the city and the ZIP code of an
+// address as identifiers. Linear like the rest: fixed-width windows, sticky matches of bounded length at each address end.
+const NHI_LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';   // I and O are never used; A=1 … Z=24
+const NHI = /(?<![\p{L}\p{N}])([A-HJ-NP-Za-hj-np-z]{3})[ -]?(\d{2}(?:\d{2}|[A-HJ-NP-Za-hj-np-z]{2}))(?![\p{L}\p{N}])/gu;
+const NHI_LABEL = /(?:\bNHI\b|national\s+health\s+index)[^\n]{0,16}$/i;
+/** New Zealand NHI check character: AAANNNC (weights 7..2, mod 11, check digit 11 - r, 10 -> 0) or AAANNAX (mod 23, check letter 23 - r). */
+export function nzNhiValid(v) {
+  const s = String(v || '').toUpperCase().replace(/[ -]/g, '');
+  if (!/^[A-HJ-NP-Z]{3}\d{2}(?:\d{2}|[A-HJ-NP-Z]{2})$/.test(s)) return false;
+  const val = c => (/\d/.test(c) ? Number(c) : NHI_LETTERS.indexOf(c) + 1);
+  let sum = 0; for (let i = 0; i < 6; i++) sum += val(s[i]) * (7 - i);
+  if (/\d/.test(s[6])) { const r = sum % 11; if (r === 0) return false; const c = (11 - r) % 10; return c === Number(s[6]); }
+  const r = sum % 23; if (r === 0) return false;
+  return NHI_LETTERS[23 - r - 1] === s[6];
+}
+const US_STATES = 'AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VT|VA|VI|WA|WV|WI|WY|GU';
+const CA_PROVS = 'AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT';
+const CA_POSTAL_SRC = String.raw`[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z] ?\d[ABCEGHJ-NPRSTV-Z]\d`;
+const CA_POSTAL = new RegExp(String.raw`(?<![\p{L}\p{N}])${CA_POSTAL_SRC}(?![\p{L}\p{N}])`, 'gu');
+const ZIP_SRC = String.raw`\d{5}(?:-\d{4})?`;
+const CITY_SRC = String.raw`\p{Lu}[\p{L}'’.-]{1,24}(?:[ \t]+\p{Lu}[\p{L}'’.-]{1,24}){0,2}`;
+// the locality right after a sealed street address: ", City[,] ST 12345", ", City QC H2X 1L4", ", City" at the end of the line
+const ADDR_TAIL = new RegExp(String.raw`[ \t]{0,3},?[ \t]{0,3}(${CITY_SRC})?[ \t]{0,3},?[ \t]{0,3}(?:(?:${US_STATES})\.?,?[ \t]{1,3}${ZIP_SRC}|(?:${CA_PROVS})\.?,?[ \t]{1,3}${CA_POSTAL_SRC}|${CA_POSTAL_SRC}|${ZIP_SRC})(?![\p{L}\p{N}])`, 'uy');
+const ADDR_TAIL_CITY = new RegExp(String.raw`[ \t]{0,3},[ \t]{0,3}(${CITY_SRC})(?=[ \t]*(?:[.;!?\n\r]|$))`, 'uy');
+const NOT_CITY = new Set('apt apartment suite ste unit floor fl room rm building bldg thanks thank please regards cheers monday tuesday wednesday thursday friday saturday sunday january february march april may june july august september october november december today tomorrow yesterday tonight ok okay yes no and or but the'.split(' '));
+// a city, state and ZIP (or province and postal code) said with a home / address word, not after a street: "I live in Vancouver, BC V6B 4Y8"
+const CITY_ST_ZIP = new RegExp(String.raw`(?<![\p{L}\p{N}])(${CITY_SRC}),?[ \t]{1,3}(?:(?:${US_STATES})\.?,?[ \t]{1,3}${ZIP_SRC}|(?:${CA_PROVS})\.?,?[ \t]{1,3}${CA_POSTAL_SRC})(?![\p{L}\p{N}])`, 'gu');
+const PERSON_ZIP_CTX = /\b(?:my|his|her|their|our|the patient'?s|patient'?s|home)\s+(?:zip(?:\s*code)?|postal\s*code|post\s*code|postcode)\b[^.\n]{0,14}$/i;
+const ZIP_BARE = /(?<![\p{L}\p{N}-])\d{5}(?:-\d{4})?(?![\p{L}\p{N}]|-\d)/gu;
+function r16Spans(s, mode, found = []) {
+  const out = [];
+  const win = start => s.slice(Math.max(0, start - LABEL_WINDOW), start);
+  const push = (start, end, type) => out.push({ start, end, type, value: s.slice(start, end) });
+  const ctx = start => POSTCODE_CTX.test(win(start)) || PERSON_ZIP_CTX.test(win(start));
+  // NZ NHI: beside its label in any case; bare, upper case, with a valid check character, in phi mode, not after an order / sku word
+  if (/[A-Za-z]{3}[ -]?\d{2}/.test(s)) for (const m of s.matchAll(NHI)) {
+    const lab = NHI_LABEL.test(win(m.index));
+    if (lab || (mode === 'phi' && m[1] === m[1].toUpperCase() && nzNhiValid(m[1] + m[2]) && !NOT_PHI_CTX.test(win(m.index)) && !/\b(?:flight|flt|train|bus|route|gate|seat)\b[^\n]{0,10}$/i.test(win(m.index)))) push(m.index, m.index + m[0].length, 'MRN');
+  }
+  // the locality after each sealed street address (each sticky match is bounded, so this stays linear in the address count)
+  for (const f of found) {
+    if (f.type !== 'ADDRESS' || f.end >= s.length) continue;
+    ADDR_TAIL.lastIndex = f.end;
+    let m = ADDR_TAIL.exec(s);
+    if (m) { const lead = m[0].match(/^[ \t,]*/)[0].length; push(f.end + lead, f.end + m[0].length, 'ADDRESS'); continue; }
+    ADDR_TAIL_CITY.lastIndex = f.end;
+    m = ADDR_TAIL_CITY.exec(s);
+    if (m && !m[1].split(/[ \t]+/).some(w => NOT_CITY.has(w.toLowerCase().replace(/[.'’]+$/, '')))) { const st = f.end + m[0].indexOf(m[1]); push(st, st + m[1].length, 'ADDRESS'); }
+  }
+  // a city + state + ZIP or city + province + postal code said with a home / address word
+  if (/[A-Z]{2}\.?,?[ \t]{1,3}(?:\d{5}|[A-Z]\d[A-Z])/.test(s)) for (const m of s.matchAll(CITY_ST_ZIP)) {
+    if (ctx(m.index)) push(m.index, m.index + m[0].length, 'ADDRESS');
+  }
+  // a Canadian postal code: after a province code, near a sealed address, or with a home / address word (a bare "postal code K1A 0B1" stays)
+  if (/[A-Z]\d[A-Z] ?\d[A-Z]\d/.test(s)) for (const m of s.matchAll(CA_POSTAL)) {
+    const before = win(m.index);
+    if (new RegExp(String.raw`(?:^|[^\p{L}])(?:${CA_PROVS})\.?,?[ \t]{1,3}$`, 'u').test(before) || ctx(m.index)) push(m.index, m.index + m[0].length, 'ADDRESS');
+  }
+  // a bare US ZIP / ZIP+4 with a home / address word ("my zip code is 60625", "lives in 60625"); never a bare five-digit number
+  if (/\d{5}/.test(s)) for (const m of s.matchAll(ZIP_BARE)) { if (ctx(m.index)) push(m.index, m.index + m[0].length, 'ADDRESS'); }
+  return out;
+}
 /** A name span that stops at a hyphen grows over the rest of the hyphenated name ("Okonkwo" of "Okonkwo-Adeyemi"). */
 function growHyphenNames(s, spans) {
   for (const sp of spans) {
@@ -822,6 +886,7 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   spans.push(...r9Spans(s, mode));
   spans.push(...r10Spans(s, mode, names));
   spans.push(...r11Spans(s, mode, names, spans));
+  try { spans.push(...r16Spans(s, mode, spans)); } catch (_) { /* a fault here never stops the seal */ }
   // round 12: structural rules (labelled identifiers of any shape, birth dates in any script, names after a cue, diagnoses in 30 languages)
   try { spans.push(...structuralSpans(s, { mode, names, common: COMMON, formats: !skipFormats })); } catch (_) { /* a fault here never stops the seal */ }
   // round-8: order / ticket / tracking numbers are not PHI (ORD-48213, "ticket A12345678", UPS 1Z…): a generic id,
