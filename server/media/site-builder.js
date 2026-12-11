@@ -46,7 +46,7 @@ import { gzipSync } from 'node:zlib';
 import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
 import { pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
 import { NATIONAL_POSTAL } from './postal-centroids.js';
-import { DATE_LETTERS_EXTRA, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA } from './site-ui-strings.js';
+import { DATE_LETTERS_EXTRA, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA, localeChain, pickLocale } from './site-ui-strings.js';
 
 export class SiteBuildError extends Error {
   constructor(problems) { super(`site build failed:\n- ${problems.join('\n- ')}`); this.name = 'SiteBuildError'; this.problems = problems; }
@@ -244,9 +244,17 @@ Object.assign(UI, UI_EXTRA);
 Object.assign(SAMPLE_UI, SAMPLE_EXTRA);
 /** The interface-string keys a locale is missing (built-in table + spec.ui), so the build can refuse English fallbacks. */
 export function missingUiStrings(code, specUi = {}) {
-  const base = String(code).split('-')[0];
-  const have = { ...(UI[base] || {}), ...(specUi?.[base] || {}), ...(specUi?.[code] || {}) };
+  const have = uiTable(code, specUi);
   return Object.keys(UI.en).filter(k => typeof have[k] !== 'string');
+}
+/**
+ * A locale's interface strings: built-in tables and spec.ui merged along localeChain (round 17: the full tag first, so
+ * zh-TW reads the Traditional table and never the Simplified one; pt-BR reads pt-BR, then pt). No English filled in.
+ */
+export function uiTable(code, specUi = {}) {
+  const out = {};
+  for (const k of localeChain(code).reverse()) Object.assign(out, UI[k] || {}, specUi?.[k] || {});
+  return out;
 }
 export const UI_LOCALES = Object.keys(UI);
 /** Built-in English interface strings (tests use them to prove a non-English page carries none). */
@@ -910,8 +918,7 @@ export function measureHeader(spec) {
   const bs = spec.pages.flatMap(p => p.sections).find(isB);
   const perLocale = {}, navOnly = {};
   for (const l of spec.locales) {
-    const base = l.code.split('-')[0];
-    const ui = { ...UI.en, ...(UI[base] || {}), ...(spec.ui?.[base] || {}), ...(spec.ui?.[l.code] || {}) };
+    const ui = { ...UI.en, ...uiTable(l.code, spec.ui) };
     const up = s => String(s).toLocaleUpperCase(l.code);
     const row = { nav: navPages.map(x => up(t(x.navLabel || x.title, l.code))), langs: spec.locales.length > 1 ? spec.locales.map(langCode) : [], cta: bs ? up(bs.type === 'requestForm' ? ui.request : ui.book) : '' };
     perLocale[l.code] = headerWidth({ brand: up(t(spec.brand.name, l.code)), subline: spec.brand.subline ? up(t(spec.brand.subline, l.code)) : '', ...row });
@@ -932,7 +939,7 @@ function render(spec, ctx) {
   const { images, palette, scrim } = ctx;
   const brand = spec.brand;
   const L = code => {
-    const ui = { ...UI.en, ...(UI[code.split('-')[0]] || {}), ...((spec.ui || {})[code.split('-')[0]] || {}), ...((spec.ui || {})[code] || {}) };
+    const ui = { ...UI.en, ...uiTable(code, spec.ui) };
     const l = spec.locales.find(x => x.code === code);
     // interface strings still English copies (uiNeedsTranslation, preview only): marked as English text
     if (uiUntranslated.has(code)) for (const k of Object.keys(ui)) if (typeof ui[k] === 'string' && ui[k] === UI.en[k] && !/\{/.test(ui[k])) ui[k] = langMark('en', ui[k]);
@@ -942,7 +949,7 @@ function render(spec, ctx) {
   const pageSlug = (p, lang) => p.home ? '' : slugify(tRaw(p.slug || p.id, lang)) || p.id;
   // preview markers: placeholder facts per section, untranslated strings per page (a publish build has none of either)
   // a locale with no preview-note table reads them in English, marked as English (langMark)
-  const sampleUi = lang => SAMPLE_UI[lang.split('-')[0]] || Object.fromEntries(Object.entries(SAMPLE_UI.en).map(([k, v]) => [k, langMark('en', v)]));
+  const sampleUi = lang => pickLocale(SAMPLE_UI, lang) || Object.fromEntries(Object.entries(SAMPLE_UI.en).map(([k, v]) => [k, langMark('en', v)]));
   const langLabel = (code, lang) => { try { return new Intl.DisplayNames([lang], { type: 'language' }).of(code) || code; } catch { return code; } };
   const sampleNote = (s, lang) => {
     const list = placeholderList(s).map(x => `${x.label ? `${x.label}: ` : ''}${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')}`);

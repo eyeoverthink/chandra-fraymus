@@ -32,6 +32,7 @@
 // UNCERTAIN (read again before a client launch in these countries): TZ (112 roll-out still incomplete in rural
 // regions; 114/115 also published), EG, TN, CO, and the round-10 additions PK, IQ, DZ, ET, VE, BO, GT, AL, BA, ME, MK
 // (regional or recently changed services). They are still only samples: each line is confirmed by a person.
+import { pickLocale } from './site-ui-strings.js';
 
 /** country (ISO 3166-1 alpha-2) → numbers for a medical emergency, most specific first. */
 export const EMERGENCY_NUMBERS = {
@@ -65,7 +66,7 @@ const UNKNOWN = {
   en: 'your local emergency number', fr: 'le numéro d’urgence local', es: 'el número de emergencias local', de: 'die örtliche Notrufnummer',
   pt: 'o número de emergência local', it: 'il numero di emergenza locale', nl: 'het lokale alarmnummer', ja: '地域の緊急通報番号', sw: 'nambari ya dharura ya eneo lako', tr: 'yerel acil durum numarasını',
   // round 9
-  zh: '当地的急救电话', ms: 'nombor kecemasan tempatan', id: 'nomor darurat setempat', is: 'neyðarnúmerið á þínu svæði', ko: '지역 응급 번호', ar: 'رقم الطوارئ المحلي', el: 'τον τοπικό αριθμό έκτακτης ανάγκης', da: 'det lokale alarmnummer', af: 'die plaaslike noodnommer', ht: 'nimewo ijans lokal la', vi: 'số khẩn cấp tại địa phương',
+  zh: '当地的急救电话', 'zh-Hant': '當地的緊急電話', ms: 'nombor kecemasan tempatan', id: 'nomor darurat setempat', is: 'neyðarnúmerið á þínu svæði', ko: '지역 응급 번호', ar: 'رقم الطوارئ المحلي', el: 'τον τοπικό αριθμό έκτακτης ανάγκης', da: 'det lokale alarmnummer', af: 'die plaaslike noodnommer', ht: 'nimewo ijans lokal la', vi: 'số khẩn cấp tại địa phương',
 };
 const regionName = (code, lang) => { try { return new Intl.DisplayNames([lang], { type: 'region' }).of(String(code).toUpperCase()) || code; } catch { return code; } };
 const orList = (items, lang) => { try { return new Intl.ListFormat(lang, { style: 'long', type: 'disjunction' }).format(items); } catch { return items.join(' / '); } };
@@ -78,9 +79,8 @@ const orList = (items, lang) => { try { return new Intl.ListFormat(lang, { style
 export function emergencyText(countries, lang = 'en', { given = null } = {}) {
   if (given) return { text: String(given), known: true };
   const cs = [...new Set((countries || []).map(c => String(c || '').toUpperCase().trim()).filter(Boolean))];
-  const base = String(lang).split('-')[0];
   const nums = cs.map(c => [c, emergencyNumbersFor(c)]);
-  if (!cs.length || nums.some(([, n]) => !n)) return { text: UNKNOWN[base] || UNKNOWN.en, known: false };
+  if (!cs.length || nums.some(([, n]) => !n)) return { text: pickLocale(UNKNOWN, lang) || UNKNOWN.en, known: false };
   const same = nums.every(([, n]) => n.join() === nums[0][1].join());
   if (same) return { text: orList(nums[0][1], lang), known: true };
   return { text: nums.map(([c, n]) => `${orList(n, lang)} (${regionName(c, lang)})`).join('; '), known: true };

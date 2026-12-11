@@ -195,3 +195,46 @@ Object.assign(LABELS_EXTRA, {
   'Dental care': { th: 'ทันตกรรม', pl: 'Stomatologia', uk: 'Стоматологія', hi: 'दंत चिकित्सा', vi: 'Nha khoa' },
   'Dermatology': { th: 'โรคผิวหนัง', pl: 'Dermatologia', uk: 'Дерматологія', hi: 'त्वचा रोग', vi: 'Da liễu' },
 });
+
+// Round 17 (2026-12-11): region variants. Every lookup used to cut a tag to its base language ("zh-TW" → "zh"), so the
+// R17 audit's Okinawa zh-TW pages showed Simplified Chinese (跳到主要内容, 预订住宿, 菜单) with nothing flagged. A table is
+// now looked up along localeChain(code): the full tag, then the script or regional table, then the base language — except
+// that a Traditional Chinese request (zh-TW, zh-HK, zh-MO, zh-Hant…) never falls back to zh (Simplified): with no zh-Hant
+// entry the string counts as missing, so the preview marks it and publishing waits. pt-BR reads pt-BR, then pt.
+const TRAD_REGIONS = new Set(['tw', 'hk', 'mo']);
+/** The table keys to try for a locale code, most specific first. */
+export function localeChain(code) {
+  const raw = String(code || ''), parts = raw.split(/[-_]/).filter(Boolean), base = (parts[0] || '').toLowerCase(), sub = parts.slice(1).map(s => s.toLowerCase());
+  const keys = [raw, raw.toLowerCase()];
+  if (base === 'zh') {
+    const hant = isTraditionalChinese(raw);
+    keys.push(hant ? 'zh-Hant' : 'zh-Hans');
+    if (!hant) keys.push('zh');
+  } else if (base === 'pt') keys.push(sub.includes('br') ? 'pt-BR' : 'pt-PT', 'pt');
+  else keys.push(base);
+  return [...new Set(keys)];
+}
+/** True for a Chinese tag written in Traditional characters (zh-TW, zh-HK, zh-MO, zh-Hant, zh-Hant-*). */
+export function isTraditionalChinese(code) {
+  const parts = String(code || '').toLowerCase().split(/[-_]/).filter(Boolean);
+  if (parts[0] !== 'zh') return false;
+  if (parts.includes('hant')) return true;
+  if (parts.includes('hans')) return false;
+  return parts.slice(1).some(s => TRAD_REGIONS.has(s));
+}
+/** table[key] for the first key of localeChain(code) that has a value, else undefined. */
+export function pickLocale(table, code) {
+  if (!table) return undefined;
+  for (const k of localeChain(code)) if (table[k] != null) return table[k];
+  return undefined;
+}
+// Traditional Chinese (Taiwan usage: 飯店, 預訂, 選單, 郵遞區號, 看診). UNCERTAIN, have a native reader check before a client
+// launch: "專科護理師" for nurse practitioner; HK readers may prefer 酒店 to 飯店.
+Object.assign(UI_EXTRA, {
+  'zh-Hant': { skip: '跳到主要內容', menu: '選單', mainNav: '主要導覽', langNav: '語言', footerNav: '頁尾', breadcrumb: '導覽路徑', home: '首頁', book: '預訂住宿', arrival: '入住日期', departure: '退房日期', adults: '成人', children: '兒童', rooms: '房間數', roomType: '客房或套房', anyRoom: '任何客房或套房', promo: '優惠碼（選填）', search: '查詢空房', guests: '住客', stay: '您的住宿', errDates: '退房日期必須晚於入住日期。', errRequired: '請選擇入住日期和退房日期。', bookingNote: '您將前往我們安全的訂房合作夥伴頁面選擇房價並確認。本頁面不會收取任何費用。', from: '起價', perNight: '每晚', directions: '規劃路線', openMap: '開啟地圖', notFound: '找不到網頁', notFoundText: '您要找的網頁已移動或不存在。', backHome: '返回首頁', address: '地址', contact: '聯絡方式', follow: '追蹤我們', rights: '版權所有。', phone: '電話', email: '電子郵件', dateHint: '格式：{format}', sleeps: '可住人數', size: '面積',
+    request: '預約看診', finderFilter: '篩選診所', byService: '服務', byCity: '城市', allServices: '全部服務', allCities: '全部城市', finderCount: '顯示 {n} 家，共 {total} 家', finderNone: '沒有符合篩選條件的診所。請選擇「全部」查看所有診所。', hours: '營業時間', services: '服務項目', specialties: '專科', languages: '語言', clinic: '診所', acceptingNew: '接受新病患', yourDetails: '您的資料', yourVisit: '您的看診', fName: '姓名', fEmail: '電子郵件', fPhone: '電話號碼', fContactMethod: '您希望我們如何聯絡您？', contactPhone: '電話', contactEmail: '電子郵件', fClinic: '診所', anyClinic: '任何診所', fProvider: '醫護人員', anyProvider: '不指定', fVisitType: '看診類型', visitNew: '初診', visitReturning: '複診', fPreferredDate: '希望日期', fPreferredTime: '希望時段', timeAny: '任何時間', timeMorning: '上午', timeAfternoon: '下午', fReason: '看診原因（選填）', reasonHint: '只需填寫您願意分享的內容。', optional: '（選填）', noticeTitle: '送出前請注意', submitRequest: '送出申請', requestNote: '我們會與您聯絡確認時間。送出此表單並不代表預約成功。', privacy: '隱私權聲明',
+    property: '飯店', chooseProperty: '選擇飯店', errProperty: '請選擇一家飯店。', zipLabel: '郵遞區號', zipSort: '依距離排序', zipSorted: '已依與 {zip} 的距離排序。距離為估計值。', zipSameArea: '已依與 {zip} 的距離排序。距離為估計值。 同一郵遞區內的診所無法區分，因此依名稱排列，郵遞區號完全相同的診所排在最前。', zipUnknown: '無法識別郵遞區號 {zip}。診所依預設順序顯示。', distanceAway: '約 {d}' },
+});
+Object.assign(SAMPLE_EXTRA, {
+  'zh-Hant': { badge: '範例', note: '並非來自您的簡報，僅作範例：{list}。發布前請在 CMS 中編輯或確認每一項。', page: '預覽：此頁面有 {n} 處文字因尚無{lang}版本而以{from}顯示。發布前請在 CMS 中翻譯。', chrome: '預覽：在加入{lang}介面文字之前，選單、按鈕和表單以英文顯示。' },
+});
