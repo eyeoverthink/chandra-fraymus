@@ -196,7 +196,7 @@ test('phone.results maps artifacts to kind/title/status/createdAt only', async (
   const boom = createPhoneMcpHandler({ deps: { listArtifacts: () => { throw new Error('disk gone'); } } });
   const r = await call(boom, toolCall('phone.results', {}));
   assert.equal(r.json.result.isError, true);
-  assert.equal(r.json.result.content[0].text, 'disk gone');
+  assert.equal(r.json.result.content[0].text, 'Tool failed');   // never a raw error message (finding 6)
 });
 
 test('no token / bad token / a normal PAT -> 401 {"error":"unauthorized"}', async () => {
@@ -274,4 +274,70 @@ test('phone.ask only continues the caller\'s own threads, with the thread\'s age
   const ok = resultOf(await call(h, toolCall('phone.ask', { message: 'hi', threadId: mine })));
   assert.equal(ok.status, 'done');
   assert.deepEqual(started, [{ userId: 'local', agentId: 'researcher', threadId: mine }]);
+});
+
+test('phone.ask: charged to the person (origin phone, via phone.ask) and never queued: interactive (finding 3)', async () => {
+  const { currentOrigin, requesterOf } = await import('../server/intelligence/card-ledger.js');
+  let seen = null, opts = null;
+  const h = createPhoneMcpHandler({ deps: {
+    startRun: async (_u, _a, _m, _t, o) => { seen = currentOrigin(); opts = o; return { runId: randomUUID(), threadId: randomUUID() }; },
+    readRun: () => ({ status: 'done', reply: 'ok' }), recordLedger: () => {}, waitMs: 50, pollMs: 10,
+  } });
+  const r = resultOf(await call(h, toolCall('phone.ask', { message: 'hi' })));
+  assert.equal(r.status, 'done');
+  assert.equal(seen?.origin, 'phone');
+  assert.deepEqual(seen.via, ['phone.ask']);
+  assert.equal(requesterOf(seen), 'person');
+  assert.equal(opts?.interactive, true);
+});
+
+test('phone.results: a reply slower than 60 s is reachable by runId, only for runs this token started (finding 2)', async () => {
+  const runs = new Map();
+  const deps = {
+    startRun: () => { const r = { runId: randomUUID(), threadId: randomUUID() }; runs.set(r.runId, { status: 'running', reply: '' }); return r; },
+    readRun: (id) => runs.get(id) || { status: 'unknown', reply: '' },
+    recordLedger: () => {}, listArtifacts: () => ({ artifacts: [{ kind: 'site', title: 'S', at: 1 }] }), waitMs: 20, pollMs: 5,
+  };
+  const h = createPhoneMcpHandler({ deps });
+  const slow = resultOf(await call(h, toolCall('phone.ask', { message: 'long job' })));
+  assert.equal(slow.status, 'running');
+  assert.deepEqual(resultOf(await call(h, toolCall('phone.results', { runId: slow.runId }))), { runId: slow.runId, status: 'running', reply: '' });
+  runs.set(slow.runId, { status: 'done', reply: 'finished later' });
+  assert.deepEqual(resultOf(await call(h, toolCall('phone.results', { runId: slow.runId }))), { runId: slow.runId, status: 'done', reply: 'finished later' });
+  const list = resultOf(await call(h, toolCall('phone.results', {})));
+  assert.deepEqual(list.results, [{ kind: 'site', title: 'S', status: 'ready', createdAt: 1 }]);
+  const ask = list.asks.find(a => a.runId === slow.runId);
+  assert.ok(ask, 'this token\'s recent asks are listed');
+  assert.equal(ask.status, 'done');
+  assert.equal(ask.threadId, slow.threadId);
+  assert.ok(ask.at > 0);
+  assert.equal(ask.reply, undefined, 'the list shows status only');
+  // another phone cannot read it, and a run this token never asked about is unknown
+  const nosy = createPhoneToken('local', 'nosy-phone');
+  const theirs = await call(h, toolCall('phone.results', { runId: slow.runId }), `Bearer ${nosy.token}`);
+  assert.equal(theirs.json.result.isError, true);
+  assert.equal(theirs.json.result.content[0].text, 'Unknown run');
+  assert.ok(!resultOf(await call(h, toolCall('phone.results', {}), `Bearer ${nosy.token}`)).asks.some(a => a.runId === slow.runId));
+  const never = await call(h, toolCall('phone.results', { runId: randomUUID() }));
+  assert.equal(never.json.result.content[0].text, 'Unknown run');
+  const long = await call(h, toolCall('phone.results', { runId: 'x'.repeat(101) }));
+  assert.equal(long.json.error.code, -32602);
+});
+
+test('tool errors: known codes pass through, anything else is "Tool failed" (finding 6)', async () => {
+  const quiet = console.error; const logged = []; console.error = (...a) => logged.push(a.join(' '));
+  try {
+    const boom = createPhoneMcpHandler({ deps: { listArtifacts: () => { throw new Error('SQLITE_CORRUPT at C:\data\chandra.db'); } } });
+    const r = await call(boom, toolCall('phone.results', {}));
+    assert.equal(r.json.result.isError, true);
+    assert.equal(r.json.result.content[0].text, 'Tool failed');
+    const runBoom = createPhoneMcpHandler({ deps: { startRun: () => { throw new Error('ENOENT: F:\secret\path'); }, recordLedger: () => {} } });
+    assert.equal((await call(runBoom, toolCall('phone.ask', { message: 'hi' }))).json.result.content[0].text, 'Tool failed');
+    assert.ok(logged.some(l => l.includes('SQLITE_CORRUPT')), 'the original is logged server-side');
+    const h = createPhoneMcpHandler({ deps: {} });
+    const bad = await call(h, toolCall('phone.save', { id: 'nope', kind: 'note', text: 'x' }));
+    assert.equal(bad.json.result.content[0].text, 'id must be a UUID');
+    const noAgent = createPhoneMcpHandler({ deps: { startRun: () => { throw new Error('Unknown agent: nobody'); }, recordLedger: () => {} } });
+    assert.equal((await call(noAgent, toolCall('phone.ask', { message: 'hi', agentId: 'nobody' }))).json.result.content[0].text, 'Unknown agent');
+  } finally { console.error = quiet; }
 });

@@ -65,9 +65,13 @@ const TOOLS = [
   },
   {
     name: 'phone.results',
-    description: 'List the ten most recent things Chandra made.',
+    description: 'With runId: the status and reply of a phone.ask run this phone started (for a reply slower than 60 s). '
+      + 'Without: the ten most recent things Chandra made, and this phone\'s recent asks with their status.',
     annotations: { readOnlyHint: true },
-    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { runId: str('A runId phone.ask returned', { maxLength: 100 }) },
+    },
   },
 ];
 const TOOL_BY_NAME = new Map(TOOLS.map(t => [t.name, t]));
@@ -97,12 +101,29 @@ function checkArgs(args, schema, path = 'arguments') {
   return null;
 }
 
+// which runs each phone token started, so phone.results can hand back a reply that took longer than phone.ask waits
+db.exec(`
+CREATE TABLE IF NOT EXISTS phone_asks (
+  run_id TEXT PRIMARY KEY,
+  token_id TEXT NOT NULL,
+  thread_id TEXT,
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_phone_asks_token ON phone_asks(token_id, at);
+`);
+
+// errors whose message is written for the phone; anything else is logged here and shown as "Tool failed"
+const PHONE_ERROR_CODES = new Set(['phone_save_invalid', 'phone_save_conflict', 'phone_ask_invalid', 'phone_results_invalid']);
+function phoneError(code, message) { const e = new Error(message); e.code = code; return e; }
+
 const ok = (result) => ({ content: [{ type: 'text', text: JSON.stringify(result) }] });
 const toolError = (message) => ({ isError: true, content: [{ type: 'text', text: String(message || 'Tool failed').slice(0, 500) }] });
 const sleep = (ms) => new Promise(r => { const t = setTimeout(r, ms); t.unref?.(); });
 
 // ── default dependencies (runtime and the tool registries are loaded only when first used) ─────────────────────────
 async function defaultStartRun(...a) { return (await import('../fleet/runtime.js')).startRun(...a); }
+// the card ledger's origin (server/intelligence/card-ledger.js, as server/runtime.js uses it for API requests)
+async function defaultWithOrigin(o, fn) { return (await import('../intelligence/card-ledger.js')).withOrigin(o, fn); }
 
 function defaultReadRun(runId) {
   const run = db.prepare('SELECT status FROM runs WHERE id = ?').get(runId);
@@ -136,6 +157,7 @@ function defaultListApprovals({ userId } = {}) {
 export function createPhoneMcpHandler({ verify = verifyPhoneToken, deps = {} } = {}) {
   const d = {
     startRun: deps.startRun || defaultStartRun,
+    withOrigin: deps.withOrigin || defaultWithOrigin,
     readRun: deps.readRun || defaultReadRun,
     listArtifacts: deps.listArtifacts || defaultListArtifacts,
     listApprovals: deps.listApprovals || defaultListApprovals,
@@ -152,11 +174,21 @@ export function createPhoneMcpHandler({ verify = verifyPhoneToken, deps = {} } =
       if (args.threadId) {
         // startRun appends to any thread id it is given: only the caller's own threads, with their own agent
         const thread = findOwnThread(args.threadId, p.userId);
-        if (!thread) throw new Error('Unknown thread');
-        if (args.agentId && args.agentId !== thread.agent_id) throw new Error('This thread belongs to another agent');
+        if (!thread) throw phoneError('phone_ask_invalid', 'Unknown thread');
+        if (args.agentId && args.agentId !== thread.agent_id) throw phoneError('phone_ask_invalid', 'This thread belongs to another agent');
         agentId = thread.agent_id;
       }
-      const { runId, threadId } = await d.startRun(p.userId, agentId, args.message, args.threadId || undefined, {});
+      // a person asked from the phone: charged to that origin (not the agent) and never queued behind background work
+      let started;
+      try {
+        started = await d.withOrigin({ origin: 'phone', via: 'phone.ask' },
+          () => d.startRun(p.userId, agentId, args.message, args.threadId || undefined, { interactive: true }));
+      } catch (e) {
+        if (/^Unknown agent\b/.test(String(e?.message))) throw phoneError('phone_ask_invalid', 'Unknown agent');
+        throw e;
+      }
+      const { runId, threadId } = started;
+      db.prepare('INSERT OR REPLACE INTO phone_asks (run_id, token_id, thread_id, at) VALUES (?, ?, ?, ?)').run(runId, p.tokenId, threadId || null, Date.now());
       try { await d.recordLedger('phone.ask', { runId, tokenId: p.tokenId }, 'phone'); }
       catch (e) { console.error('[phone] ledger record failed:', e?.message); }
       const deadline = Date.now() + d.waitMs;
@@ -170,13 +202,24 @@ export function createPhoneMcpHandler({ verify = verifyPhoneToken, deps = {} } =
       return { runId, threadId, status: 'running' };
     },
     'phone.approvals': async (_args, p) => ({ approvals: await d.listApprovals({ userId: p.userId }) }),
-    'phone.results': async () => {
+    'phone.results': async (args, p) => {
+      if (args.runId) {
+        // only a run this token started through phone.ask; its own reply, read by run id as phone.ask reads it
+        const mine = db.prepare('SELECT run_id FROM phone_asks WHERE run_id = ? AND token_id = ?').get(args.runId, p.tokenId);
+        if (!mine) throw phoneError('phone_results_invalid', 'Unknown run');
+        const run = (await d.readRun(mine.run_id)) || { status: 'unknown', reply: '' };
+        return { runId: mine.run_id, status: run.status, reply: run.reply || '' };
+      }
       const out = await d.listArtifacts({ limit: 10 });
       const items = Array.isArray(out) ? out : (out?.artifacts || []);
+      const asks = db.prepare('SELECT run_id, thread_id, at FROM phone_asks WHERE token_id = ? ORDER BY at DESC, rowid DESC LIMIT 10').all(p.tokenId);
       return {
         results: items.slice(0, 10).map(a => ({
           kind: a.kind, title: a.title, status: a.status || (a.ungated ? 'draft' : 'ready'), createdAt: a.at ?? a.createdAt ?? null,
         })),
+        asks: await Promise.all(asks.map(async a => ({
+          runId: a.run_id, threadId: a.thread_id, at: a.at, status: ((await d.readRun(a.run_id)) || { status: 'unknown' }).status,
+        }))),
       };
     },
   };
@@ -218,7 +261,10 @@ export function createPhoneMcpHandler({ verify = verifyPhoneToken, deps = {} } =
         if (bad) return reply({ error: { code: -32602, message: bad } });
         let result;
         try { result = ok(await handlers[name](args, principal)); }
-        catch (e) { result = toolError(e?.message); }
+        catch (e) {
+          if (PHONE_ERROR_CODES.has(e?.code)) result = toolError(e.message);
+          else { console.error(`[phone] ${name} failed:`, String(e?.message || e).slice(0, 300)); result = toolError('Tool failed'); }
+        }
         return reply({ result });
       }
       return reply({ error: { code: -32601, message: `Method not found: ${body.method.slice(0, 100)}` } });
