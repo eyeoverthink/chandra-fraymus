@@ -3,7 +3,7 @@
 // The R17 audit built five briefs with the model off and found ar, ja, zh-TW, sw and pt-PT pages showing 61–71 "[EN]"
 // strings each, menus included ("[EN] Rooms", "[EN] Hotels"), because the starters in site-spec.js are written in en /
 // fr / es only. This table carries the same sample copy (same meaning, same {vars}) for ar, ja, zh-Hans, zh-Hant, sw,
-// pt (European), pt-BR, de, it, nl, vi, th, pl, uk and hi. phrase() in site-spec.js looks a starter phrase up here by its
+// pt (European), pt-BR, de, it, nl, vi, th, pl, uk and hi; round 18 adds tr, id, ko, ka, ru and fil (tl reads fil). phrase() in site-spec.js looks a starter phrase up here by its
 // English text when the phrase itself has no cell for the locale. A string missing here, or one whose {vars} do not match
 // the English, is left missing: the preview marks it "[EN]" and publishing waits, as before. It is still sample copy,
 // so everything that was a placeholder stays one.
@@ -19,6 +19,8 @@
 import { STARTER_A } from './site-starter-i18n-a.js';
 import { STARTER_B } from './site-starter-i18n-b.js';
 import { STARTER_C } from './site-starter-i18n-c.js';
+import { STARTER_D } from './site-starter-i18n-d.js';
+import { STARTER_E } from './site-starter-i18n-e.js';
 
 // id=English text, exactly as written in site-spec.js (the English is the lookup key)
 const KEYS = String.raw`
@@ -225,7 +227,7 @@ export function parseLines(src) {
 export const STARTER_KEYS = parseLines(KEYS);
 const varsOf = s => [...String(s).matchAll(/\{(\w+)\}/g)].map(x => x[1]).sort().join(',');
 
-const RAW = { ...STARTER_A, ...STARTER_B, ...STARTER_C };
+const RAW = { ...STARTER_A, ...STARTER_B, ...STARTER_C, ...STARTER_D, ...STARTER_E };
 /** Per locale: Map(id → text), as written (tests check coverage and {vars}). */
 export const STARTER_LINES = Object.fromEntries(Object.entries(RAW).map(([loc, src]) => [loc, parseLines(src)]));
 /** English text → { locale: text }. A line whose {vars} differ from the English is left out (stays [EN]). */
@@ -255,4 +257,32 @@ export const CLINIC_COUNT = {
   pl: { one: 'Jeden zespół, jedna przychodnia', few: 'Jeden zespół, {n} przychodnie', many: 'Jeden zespół, {n} przychodni', other: 'Jeden zespół, {n} przychodni' },
   uk: { one: 'Одна команда, {n} клініка', few: 'Одна команда, {n} клініки', many: 'Одна команда, {n} клінік', other: 'Одна команда, {n} клініки' },
   hi: { one: 'एक टीम, एक क्लिनिक', other: 'एक टीम, {n} क्लिनिक' },
+  // round 18
+  tr: { other: 'Tek ekip, {n} klinik' },
+  id: { other: 'Satu tim, {n} klinik' },
+  ko: { other: '하나의 팀, {n}곳의 클리닉' },
+  ka: { one: 'ერთი გუნდი, ერთი კლინიკა', other: 'ერთი გუნდი, {n} კლინიკა' },
+  ru: { one: 'Одна команда, {n} клиника', few: 'Одна команда, {n} клиники', many: 'Одна команда, {n} клиник', other: 'Одна команда, {n} клиники' },
+  fil: { one: 'Iisang pangkat, isang klinika', other: 'Iisang pangkat, {n} klinika' },
 };
+/**
+ * Round 18: the starter key a (filled) English starter line came from, or null. Used by publishProblems to name the
+ * starter strings a served locale still shows in English. A template without {vars} must match exactly; one with vars
+ * must keep at least 6 literal characters (so "{room} at {property}" does not claim any brief text with "at" in it).
+ */
+const TEMPLATES = [...STARTER_KEYS].map(([id, en]) => {
+  const literal = en.replace(/\{\w+\}/g, '');
+  if (en === literal) return { id, exact: en };
+  if (literal.trim().length < 6) return null;
+  const esc = part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^${en.split(/(\{\w+\})/).map(part => (/^\{\w+\}$/.test(part) ? '[\\s\\S]+?' : esc(part))).join('')}$`);
+  return { id, re };
+}).filter(Boolean);
+const EXACT = new Map(TEMPLATES.filter(t => t.exact != null).map(t => [t.exact, t.id]));
+export function starterKeyOf(text) {
+  const s = String(text ?? '');
+  if (!s) return null;
+  if (EXACT.has(s)) return EXACT.get(s);
+  for (const t of TEMPLATES) if (t.re && t.re.test(s)) return t.id;
+  return null;
+}

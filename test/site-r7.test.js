@@ -233,8 +233,9 @@ test('3 with a model (stub) translating: no untranslated strings or [EN]/[JA] ma
     const slug = `r7-stub-${n}`;
     const site = await createSiteFromBrief(slug, BRIEFS[n], { by: 'test', chat: stubChat });
     assert.equal(site.brief.needsTranslation, 0, n); assert.deepEqual(site.brief.uiNeedsTranslation, [], n);
-    // round 17: the clinic starter ships in pt and en, so the Alfama brief (pt/en, no free text) leaves nothing to translate
-    if (n !== 'r7-alfama-clinica') assert.ok(site.brief.model.translated > 0, n);
+    // round 17: the clinic starter ships in pt and en, so the Alfama brief (pt/en, no free text) leaves nothing to translate;
+    // round 18: the same for Zahnwerk (de/tr/en, no free text) now that the starter ships in tr
+    if (n !== 'r7-alfama-clinica' && n !== 'r7-zahnwerk-berlin') assert.ok(site.brief.model.translated > 0, n);
     // publishing is still blocked by the sample facts (the emergency line among them for clinics) until confirmed
     const before = publishProblems(assembleSpec(slug));
     assert.ok(before.length > 0 && before.every(p => /sample value/.test(p)), `${n}: ${before.join('\n')}`);

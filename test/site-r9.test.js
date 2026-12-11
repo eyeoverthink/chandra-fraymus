@@ -127,7 +127,8 @@ test('in a browser: 738343 lists Woodlands first, 6900 Lugano first, 79845 Presi
 test('the emergency line is never English on a non-English clinic page; is, ms and id have interface strings', async () => {
   for (const l of ['is', 'ms', 'id']) assert.deepEqual(missingUiStrings(l), [], l);
   assert.equal(emergencyLine({ en: 'Call {emergency}.' }, 'fi', '112'), 'Hätänumero: 112', 'no phrase: the localized label and the number');
-  assert.equal(emergencyLine({ en: 'Call {emergency}.' }, 'xx', '112'), '☎ 112', 'unknown language: the number alone');
+  // round 18 (controller ruling): never a bare number; an unknown language gets the English line marked untranslated
+  assert.deepEqual(emergencyLine({ en: 'Call {emergency}.' }, 'xx', '112'), { text: 'Call 112.', needsTranslation: true, from: 'en' }, 'unknown language: the English line, marked [EN] until translated');
   const sg = await build('r9-sg-clinics');
   for (const [dir, want] of [['zh-sg', /如遇紧急情况，请拨打 995。/], ['ms', /Jika ini kecemasan, hubungi 995\./]]) {
     for (const f of pagesIn(join(sg.out, dir))) {

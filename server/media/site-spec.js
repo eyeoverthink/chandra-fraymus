@@ -23,7 +23,7 @@ import { applyGeneratedPhotos, SITE_IMAGE_MODES, workerPainter } from './site-ph
 import { offlineMapArt, validGeo } from './site-map.js';
 import { artPhoto, artSettingFor, clinicSetting, detectSetting, initialsOf, OUTDOOR_SETTINGS, propertySetting } from './site-art.js';
 import { embeddingEvidence, localEmbedder, pickKind, scoreKinds } from './site-classify.js';
-import { emergencyText } from './emergency-numbers.js';
+import { emergencyNumbersFor, emergencyText } from './emergency-numbers.js';
 import { LABELS_EXTRA, pickLocale } from './site-ui-strings.js';
 import { CLINIC_COUNT, STARTER_I18N } from './site-starter-i18n.js';
 import { pickZipTable } from './zip-centroids.js';
@@ -380,12 +380,16 @@ export function hotelKind(brief = {}, _setting = null) { return pickKind(brief, 
 
 // round 9: the emergency line in the page's own language, always: the bundled phrase, else "<Emergency>: <number>"
 // with the language's own word, else the number alone. Never an English sentence marked [EN] (R9: zh-SG and ms pages).
-export const EMERGENCY_LABEL = { en: 'Emergency', fr: 'Urgence', es: 'Emergencia', de: 'Notruf', it: 'Emergenza', pt: 'Emergência', nl: 'Noodgeval', da: 'Nødopkald', sv: 'Nödnummer', nb: 'Nødnummer', no: 'Nødnummer', fi: 'Hätänumero', is: 'Neyðarnúmer', pl: 'Numer alarmowy', cs: 'Tísňová linka', hu: 'Segélyhívó', ro: 'Urgențe', el: 'Έκτακτη ανάγκη', tr: 'Acil', ar: 'الطوارئ', he: 'חירום', fa: 'اورژانس', ru: 'Экстренный вызов', uk: 'Екстрений виклик', zh: '紧急电话', 'zh-Hant': '緊急電話', ja: '緊急通報', ko: '응급 전화', vi: 'Cấp cứu', th: 'เหตุฉุกเฉิน', ms: 'Kecemasan', id: 'Darurat', tl: 'Tawag pang-emergency', hi: 'आपातकाल', sw: 'Dharura', af: 'Noodgeval', ht: 'Ijans' };
+export const EMERGENCY_LABEL = { en: 'Emergency', fr: 'Urgence', es: 'Emergencia', de: 'Notruf', it: 'Emergenza', pt: 'Emergência', nl: 'Noodgeval', da: 'Nødopkald', sv: 'Nödnummer', nb: 'Nødnummer', no: 'Nødnummer', fi: 'Hätänumero', is: 'Neyðarnúmer', pl: 'Numer alarmowy', cs: 'Tísňová linka', hu: 'Segélyhívó', ro: 'Urgențe', el: 'Έκτακτη ανάγκη', tr: 'Acil', ar: 'الطوارئ', he: 'חירום', fa: 'اورژانس', ru: 'Экстренный вызов', uk: 'Екстрений виклик', zh: '紧急电话', 'zh-Hant': '緊急電話', ja: '緊急通報', ko: '응급 전화', vi: 'Cấp cứu', th: 'เหตุฉุกเฉิน', ms: 'Kecemasan', id: 'Darurat', tl: 'Tawag pang-emergency', fil: 'Tawag pang-emergency', ka: 'გადაუდებელი დახმარება', hi: 'आपातकाल', sw: 'Dharura', af: 'Noodgeval', ht: 'Ijans' };
 export function emergencyLine(p, lang, number) {
   const tpl = pickLocale(p, lang);
   if (tpl != null) return fill(tpl, { emergency: number });
   const label = pickLocale(EMERGENCY_LABEL, lang);
-  return label ? `${label}: ${number}` : `☎ ${number}`;
+  if (label) return `${label}: ${number}`;
+  // round 18: never a bare number ("☎ 117" on the R18 fil pages said nothing about what the number is for). A language
+  // with neither a phrase nor a label gets the English line marked untranslated: the preview shows it as [EN] and
+  // publishing waits until a person (or the model pool) writes that language's line.
+  return { text: p?.en != null ? fill(p.en, { emergency: number }) : `${EMERGENCY_LABEL.en}: ${number}`, needsTranslation: true, from: 'en' };
 }
 // round 9: sample prices in the brief's currency. The R9 audit found "Rp 240 / Rp 480 per night" for Bali villas: the
 // starter's EUR-scale sample numbers were printed in IDR (about US$0.015). A sample price is now an EUR reference amount
@@ -485,6 +489,31 @@ const CLINIC = {
 };
 /** The clinic starter phrases (tests read the bundled footer line and request notice from it). */
 export const CLINIC_STARTER = CLINIC;
+// round 18: the emergency lines in Georgian, Russian and Filipino (R18: Tbilisi ka/ru, Manila fil)
+Object.assign(CLINIC.footerNote, { ka: 'გადაუდებელი შემთხვევისას დარეკეთ {emergency}-ზე.', ru: 'В экстренном случае звоните {emergency}.', fil: 'Kung ito ay emergency, tumawag sa {emergency}.' });
+Object.assign(CLINIC.notice, {
+  ka: 'გთხოვთ, ნუ მიუთითებთ სიმპტომებს, დიაგნოზებს ან სხვა სამედიცინო ინფორმაციას. გამოგზავნილს მხოლოდ ვიზიტის მოსაწყობად ვიყენებთ; ჩვენი ჩაწერის გუნდი ერთი სამუშაო დღის განმავლობაში გიპასუხებთ. გადაუდებელი შემთხვევისას დარეკეთ {emergency}-ზე.',
+  ru: 'Пожалуйста, не указывайте симптомы, диагнозы и другие медицинские сведения. Мы используем отправленное только для организации визита; наша команда записи ответит в течение одного рабочего дня. В экстренном случае звоните {emergency}.',
+  fil: 'Huwag isama ang mga sintomas, diagnosis o iba pang detalyeng medikal. Ginagamit lang namin ang ipinadala mo para ayusin ang iyong pagbisita, at sumasagot ang aming scheduling team sa loob ng isang araw ng trabaho. Kung ito ay emergency, tumawag sa {emergency}.',
+});
+/**
+ * Round 18: the brief's own emergencyNumber against the country table (emergency-numbers.js). R18: a Manila brief gave
+ * 117 (the Philippines use 911) and every page printed it, unflagged. A number the table contradicts for a clinic's
+ * country is a publish blocker (publishProblems) unless the brief carries emergencyNumberOverride: true, the owner's
+ * explicit word that the number is right for this business. Countries the table does not know are not judged.
+ * Returns null when the brief gave no number.
+ */
+export function checkEmergencyNumber(given, countries, { override = false } = {}) {
+  const text = given == null ? '' : String(given).trim();
+  if (!text) return null;
+  const tokens = [...new Set(text.match(/\d{2,6}/g) || [])];
+  const known = Object.fromEntries([...new Set((countries || []).map(c => String(c || '').toUpperCase().trim()).filter(Boolean))].map(c => [c, emergencyNumbersFor(c)]).filter(([, n]) => n));
+  const listed = new Set(Object.values(known).flat());
+  const wrong = Object.entries(known).filter(([, nums]) => !tokens.some(t => nums.includes(t))).map(([c]) => c);
+  const unlisted = Object.keys(known).length ? tokens.filter(t => !listed.has(t)) : [];
+  const mismatch = wrong.length > 0 || unlisted.length > 0;
+  return { given: text, expected: known, mismatch, wrongFor: wrong, unlisted, override: override === true };
+}
 // round 17: common spellings of the starter's service keys (R17: a brief's "vaccinations" was kept as literal text and
 // shown as "[PT-PT] vaccinations" on the English page); anything else is still named as the brief wrote it
 const SERVICE_ALIASES = { vaccination: 'vaccines', vaccinations: 'vaccines', immunizations: 'vaccines', immunisations: 'vaccines', pediatric: 'pediatrics', paediatrics: 'pediatrics', paediatric: 'pediatrics', women: 'womens', 'womens-health': 'womens', 'women’s-health': 'womens', "women's-health": 'womens', 'mental-health': 'behavioral', behavioural: 'behavioral', labs: 'lab', laboratory: 'lab', 'lab-tests': 'lab', dentistry: 'dental', 'family-medicine': 'family', 'primary-care': 'family', 'general-practice': 'family' };
@@ -745,6 +774,8 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const withEmergency = p => Object.fromEntries(codes.map(l => [l, emergencyLine(p, l, emergencyIn(l))]));
     base.footer.note = withEmergency(CLINIC.footerNote);
     if (!brief.emergencyNumber) base.footer.placeholder = ['note'];
+    const emergencyCheck = checkEmergencyNumber(brief.emergencyNumber, countries, { override: brief.emergencyNumberOverride === true });
+    if (emergencyCheck) base.emergency = emergencyCheck;
     // US clinics: en-US / es-US so dates read mm/dd/yyyy and dd/mm/aaaa the way the visitor's picker does
     base.locales = (brief.locales || ['en']).map(l => (typeof l === 'string' && (contact.address?.country || 'US') === 'US' && ['en', 'es'].includes(l) ? { code: l, og: `${l}_US` } : l));
     const svc = k => CLINIC.services[k] || [briefText(k, def, codes), null];
@@ -970,7 +1001,7 @@ export function briefProblems(brief) {
  */
 export function briefClaims(brief = {}, vertical = normaliseVertical(brief.vertical || brief.industry), kind = null) {
   const out = new Set();
-  const SKIP = new Set(['generated', 'mobile', 'bookingUrl', 'requestUrl', 'reservationsUrl', 'baseUrl', 'email', 'phone', 'palette', 'ui', 'locales', 'defaultLocale', 'currency', 'zipTable', 'geo', 'emergencyNumber', 'pages', 'vertical', 'industry', 'kind', 'setting', 'season']);
+  const SKIP = new Set(['generated', 'mobile', 'bookingUrl', 'requestUrl', 'reservationsUrl', 'baseUrl', 'email', 'phone', 'palette', 'ui', 'locales', 'defaultLocale', 'currency', 'zipTable', 'geo', 'emergencyNumber', 'emergencyNumberOverride', 'machineTranslationLater', 'translation', 'pages', 'vertical', 'industry', 'kind', 'setting', 'season']);
   const walk = v => { if (typeof v === 'string') { for (const c of claimsIn(v)) out.add(c.key); return; } if (Array.isArray(v)) return v.forEach(walk); if (isObj(v)) for (const [k, x] of Object.entries(v)) if (!SKIP.has(k)) walk(x); };
   walk(brief);
   for (const c of brief.clinics || []) for (const k of c.services || []) if (typeof k === 'string') out.add(`svc:${k}`);
@@ -1034,6 +1065,8 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   }
   spec.claims = { allowed: briefClaims(brief, vertical, kind) };
   if (strictTranslations) spec.strictTranslations = true;
+  // round 18: the owner may publish starter copy in the source language and let the model pool translate it later
+  if (brief.machineTranslationLater === true || brief.translation === 'machine-later') spec.machineTranslationLater = true;
   const copy = chat && !auto ? await fillCopy(spec, chat, { brief: [brief.text, brief.description].filter(Boolean).join('\n') }) : { changed: 0, used: false };
   const tr = translate ? await translateSpec(spec, chat, { from: def }) : { translated: 0, untranslated: 0, used: false };
   // a locale with no built-in interface strings (menu, buttons, form labels): the preview uses English copies, listed
@@ -1050,7 +1083,7 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   let needsReview = 0, needsTranslation = 0;
   eachLocalised(spec, new Set(codes), v => { for (const c of codes) { if (isUntranslated(v[c])) needsTranslation++; else if (isObj(v[c]) && v[c].needsReview) needsReview++; } });
   const placeholders = placeholderList(spec);
-  return { spec, report: { images: imagesReport, map: mapReport, vertical, locales: codes, defaultLocale: def, pages: spec.pages.map(p => p.id), look: { setting: look.setting, kind, method: extra ? 'tokens+embedding' : 'tokens', scores: look.scores, evidence: look.evidence?.slice(0, 16), claims: spec.claims.allowed }, model: { copy: copy.changed, translated: tr.translated, used: copy.used || tr.used, auto }, untranslated: tr.untranslated, needsReview, needsTranslation, uiNeedsTranslation: spec.uiNeedsTranslation || [], uiNeedsReview: spec.uiNeedsReview || [], placeholders: { count: placeholders.length, list: placeholders }, ms: Date.now() - t0 } };
+  return { spec, report: { images: imagesReport, map: mapReport, vertical, locales: codes, defaultLocale: def, pages: spec.pages.map(p => p.id), look: { setting: look.setting, kind, method: extra ? 'tokens+embedding' : 'tokens', scores: look.scores, evidence: look.evidence?.slice(0, 16), claims: spec.claims.allowed }, model: { copy: copy.changed, translated: tr.translated, used: copy.used || tr.used, auto }, untranslated: tr.untranslated, needsReview, needsTranslation, uiNeedsTranslation: spec.uiNeedsTranslation || [], uiNeedsReview: spec.uiNeedsReview || [], ...(spec.emergency ? { emergency: spec.emergency } : {}), ...(spec.machineTranslationLater ? { machineTranslationLater: true } : {}), placeholders: { count: placeholders.length, list: placeholders }, ms: Date.now() - t0 } };
 }
 
 /** Whether 'auto' may look for a model: not under the test runner (NODE_TEST_CONTEXT) and not CHANDRA_SITE_MODEL=off. */

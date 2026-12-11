@@ -161,16 +161,20 @@ test('Mexico: every clinic has geo, so distance sort stays on (no warning), with
   assert.match(html, /<select[^>]*id="cf-[^"]*-area"/);
 });
 
-test('one clinic without geo and no table: the warning names only that clinic', async () => {
+test('one clinic without geo and no table: the other two still sort (area picker); the warning names only that clinic', async () => {
+  // round 18 (controller ruling): an uncovered clinic is listed after the sortable ones ("distance unknown") instead of
+  // switching distance sort off for the whole network
   const brief = JSON.parse(JSON.stringify(BRIEFS.mx));
   delete brief.clinics[1].geo;
   const { build: b, out } = await build('mx-partial', brief);
-  const w = b.warnings.find(x => /sort by distance is off/.test(x));
+  assert.ok(!b.warnings.some(x => /sort by distance is off/.test(x)), b.warnings.join('\n'));
+  const w = b.warnings.find(x => /distance unknown/.test(x));
   assert.ok(w, 'warned');
   assert.match(w, /coyoacan \(04000\)/);
   assert.ok(!/roma|polanco/.test(w), w);
   const [, html] = clinicsPage(out, 'es-mx');
-  assert.ok(!/<form[^>]*data-finder-near/.test(html));
+  assert.match(html, /<form[^>]*data-finder-near[^>]*data-area/);
+  assert.deepEqual([...html.matchAll(/<option value="(A\d+)"/g)].map(m => m[1]), ['A0', 'A2']);
 });
 
 test('Kenya (no table, no geo) is still refused honestly; Portugal still sorts by postcode', async () => {

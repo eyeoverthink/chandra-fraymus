@@ -47,6 +47,7 @@ import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
 import { pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
 import { NATIONAL_POSTAL } from './postal-centroids.js';
 import { DATE_LETTERS_EXTRA, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA, AREA_UI, localeChain, pickLocale } from './site-ui-strings.js';
+import { starterKeyOf } from './site-starter-i18n.js';
 
 export class SiteBuildError extends Error {
   constructor(problems) { super(`site build failed:\n- ${problems.join('\n- ')}`); this.name = 'SiteBuildError'; this.problems = problems; }
@@ -56,6 +57,33 @@ export class SiteBuildError extends Error {
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 /** A clinic (or any item) with usable coordinates: geo { lat, lng } numeric and on the globe. */
 const hasGeo = c => { const la = Number(c?.geo?.lat), lo = Number(c?.geo?.lng); return c?.geo != null && Number.isFinite(la) && Number.isFinite(lo) && Math.abs(la) <= 90 && Math.abs(lo) <= 180; };
+/**
+ * Round 18: how a clinic finder sorts by distance. The postal table (the automatic choice over all clinics, else a
+ * national table for the country with the most placeable clinics) that places the most clinics wins; a clinic is placed
+ * by its own geo, else by its postcode in that table, read only in the table's own country (a Lviv 79000 is never looked
+ * up as a Polish code). tbl null with two or more geo clinics: the area picker. on: at least two clinics can be placed
+ * (one, on a one-clinic site). Returns { tbl, areas, on, sortable: Set, uncovered: [] }.
+ */
+function finderPlan(s) {
+  const items = s.items || [];
+  const explicit = isObj(s.nearby) && s.nearby.table;
+  const cc = c => String(c.address?.country || '').toUpperCase().trim();
+  const inTable = (tbl, c) => {
+    if (!tbl) return false;
+    if (!explicit && cc(c) && (tbl.national ? cc(c) !== String(tbl.cc).toUpperCase() : !['US', 'CA'].includes(cc(c)))) return false;
+    return !!zipLookup(tbl, c.address?.postalCode);
+  };
+  const placed = tbl => items.filter(c => hasGeo(c) || inTable(tbl, c));
+  const pick = list => pickZipTable(s.nearby, list.map(c => c.address?.postalCode), { countries: list.map(c => c.address?.country) });
+  const candidates = [pick(items)];
+  if (!explicit && !candidates[0]) for (const country of new Set(items.map(cc).filter(Boolean))) candidates.push(pick(items.filter(c => cc(c) === country)));
+  let tbl = null, best = -1;
+  for (const t of candidates.filter(Boolean)) { const n = placed(t).length; if (n > best) { tbl = t; best = n; } }
+  const sortable = tbl ? placed(tbl) : items.filter(hasGeo);
+  const areas = !tbl && sortable.length > 1;
+  const on = !!s.nearby && (tbl ? sortable.length >= Math.min(2, items.length) && sortable.length > 0 : areas);
+  return { tbl: on || explicit ? tbl : null, areas: on && areas, on: on || !!explicit, sortable: new Set(sortable), uncovered: items.filter(c => !sortable.includes(c)) };
+}
 const slugify = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const paragraphs = v => (Array.isArray(v) ? v : String(v || '').split(/\n\s*\n/)).map(s => String(s).trim()).filter(Boolean);
@@ -77,7 +105,7 @@ export const isUntranslated = x => isObj(x) && x.needsTranslation === true && ty
 // size, opening hours, a policy, a service list, a bio) marks the object holding it: placeholder: ['price', 'hours'].
 // The preview shows a visible "sample" note on that section, the build report lists them, the CMS review list shows
 // them, and a publish build (buildSite { publish: true }) refuses until each is edited or confirmed by a person.
-const PLACEHOLDER_SKIP = new Set(['ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'claims']);
+const PLACEHOLDER_SKIP = new Set(['ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'claims', 'emergency']);
 /** Every object in the spec that still carries placeholder facts: [{ path, fields, label }]. */
 export function placeholderList(spec) {
   const out = [];
@@ -105,7 +133,7 @@ export function isLocalised(v, codes) {
   return keys.length > 0 && keys.every(k => LOC_KEY.test(k)) && keys.some(k => codes.has(k.toLowerCase())) && Object.values(v).every(isCell);
 }
 // subtrees that hold configuration, not copy
-const NOT_COPY = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations', 'claims', 'mapArt']);
+const NOT_COPY = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations', 'claims', 'mapArt', 'emergency']);
 /** Visit every localised value in a spec: fn(value, path). */
 export function eachLocalised(spec, codes, fn) {
   const walk = (node, path) => {
@@ -127,7 +155,7 @@ export function localeProblems(spec, { strictTranslations = false } = {}) {
   eachLocalised(spec, codes, (v, path) => {
     for (const c of codes) {
       if (!cellText(v[c]).trim()) out.push(`${path}: no text for "${c}" (a page never falls back to another language)`);
-      else if (isUntranslated(v[c])) untranslated.push({ path: `${path}.${c}`, locale: c, from: v[c].from || null });
+      else if (isUntranslated(v[c])) untranslated.push({ path: `${path}.${c}`, locale: c, from: v[c].from || null, text: v[c].text });
       else if (isObj(v[c]) && v[c].needsReview) review.push(`${path}.${c}`);
     }
   });
@@ -233,13 +261,13 @@ export function enforcePalette(input = {}, { strict = false } = {}) {
 const UI = {
   en: { skip: 'Skip to content', menu: 'Menu', mainNav: 'Main', langNav: 'Language', footerNav: 'Footer', breadcrumb: 'Breadcrumb', home: 'Home', book: 'Book a stay', arrival: 'Arrival', departure: 'Departure', adults: 'Adults', children: 'Children', rooms: 'Rooms', roomType: 'Room or suite', anyRoom: 'Any room or suite', promo: 'Promo code (optional)', search: 'Check availability', guests: 'Guests', stay: 'Your stay', errDates: 'Your departure date must be after your arrival date.', errRequired: 'Please choose an arrival and a departure date.', bookingNote: 'You will continue to our secure reservations partner to choose a rate and confirm. No payment is taken on this page.', from: 'From', perNight: 'per night', directions: 'Get directions', openMap: 'Open the map', notFound: 'Page not found', notFoundText: 'The page you were looking for has moved or no longer exists.', backHome: 'Return to the home page', address: 'Address', contact: 'Contact', follow: 'Follow us', rights: 'All rights reserved.', phone: 'Telephone', email: 'Email', dateHint: 'Format: {format}', sleeps: 'Sleeps', size: 'Size',
     request: 'Request an appointment', finderFilter: 'Filter clinics', byService: 'Service', byCity: 'City', allServices: 'All services', allCities: 'All cities', finderCount: '{n} of {total} clinics shown', finderNone: 'No clinic matches these filters. Choose “All” to see every clinic.', hours: 'Opening hours', services: 'Services', specialties: 'Specialties', languages: 'Languages', clinic: 'Clinic', acceptingNew: 'Accepting new patients', yourDetails: 'Your details', yourVisit: 'Your visit', fName: 'Full name', fEmail: 'Email', fPhone: 'Phone number', fContactMethod: 'How should we contact you?', contactPhone: 'Phone call', contactEmail: 'Email', fClinic: 'Clinic', anyClinic: 'Any clinic', fProvider: 'Clinician', anyProvider: 'No preference', fVisitType: 'Visit type', visitNew: 'New patient', visitReturning: 'Returning patient', fPreferredDate: 'Preferred date', fPreferredTime: 'Preferred time of day', timeAny: 'Any time', timeMorning: 'Morning', timeAfternoon: 'Afternoon', fReason: 'Reason for the visit (optional)', reasonHint: 'Share only what you are comfortable sharing.', optional: '(optional)', noticeTitle: 'Before you send', submitRequest: 'Send request', requestNote: 'We will contact you to confirm a time. Sending this form does not book an appointment.', privacy: 'Privacy notice',
-    property: 'Hotel', chooseProperty: 'Choose a hotel', errProperty: 'Please choose a hotel.', zipLabel: 'ZIP or postal code', zipSort: 'Sort by distance', zipSorted: 'Sorted by distance from {zip}. Distances are approximate.', zipSameArea: 'Sorted by distance from {zip}. Clinics in the same postal area cannot be told apart, so they are listed by name, any clinic with exactly this code first. Distances are approximate.', zipUnknown: 'We do not know the code {zip}. The clinics are shown in the usual order.', distanceAway: 'About {d} away' },
+    property: 'Hotel', chooseProperty: 'Choose a hotel', errProperty: 'Please choose a hotel.', zipLabel: 'ZIP or postal code', zipSort: 'Sort by distance', zipSorted: 'Sorted by distance from {zip}. Distances are approximate.', zipSameArea: 'Sorted by distance from {zip}. Clinics in the same postal area cannot be told apart, so they are listed by name, any clinic with exactly this code first. Distances are approximate.', zipUnknown: 'We do not know the code {zip}. The clinics are shown in the usual order.', distanceAway: 'About {d} away', distanceUnknown: 'Distance unknown' },
   fr: { skip: 'Aller au contenu', menu: 'Menu', mainNav: 'Principale', langNav: 'Langue', footerNav: 'Pied de page', breadcrumb: "Fil d'Ariane", home: 'Accueil', book: 'Réserver', arrival: 'Arrivée', departure: 'Départ', adults: 'Adultes', children: 'Enfants', rooms: 'Chambres', roomType: 'Chambre ou suite', anyRoom: 'Toutes les chambres et suites', promo: 'Code promotionnel (facultatif)', search: 'Voir les disponibilités', guests: 'Voyageurs', stay: 'Votre séjour', errDates: "La date de départ doit être postérieure à la date d'arrivée.", errRequired: "Veuillez choisir une date d'arrivée et une date de départ.", bookingNote: 'Vous serez redirigé vers notre partenaire de réservation sécurisé pour choisir un tarif et confirmer. Aucun paiement n’est demandé sur cette page.', from: 'À partir de', perNight: 'par nuit', directions: "Obtenir l'itinéraire", openMap: 'Ouvrir la carte', notFound: 'Page introuvable', notFoundText: "La page que vous cherchez a été déplacée ou n'existe plus.", backHome: "Retour à l'accueil", address: 'Adresse', contact: 'Contact', follow: 'Nous suivre', rights: 'Tous droits réservés.', phone: 'Téléphone', email: 'Courriel', dateHint: 'Format : {format}', sleeps: 'Capacité', size: 'Surface',
     request: 'Demander un rendez-vous', finderFilter: 'Filtrer les centres', byService: 'Service', byCity: 'Ville', allServices: 'Tous les services', allCities: 'Toutes les villes', finderCount: '{n} centre(s) affiché(s) sur {total}', finderNone: 'Aucun centre ne correspond à ces filtres. Choisissez « Tous » pour tout afficher.', hours: "Heures d'ouverture", services: 'Services', specialties: 'Spécialités', languages: 'Langues', clinic: 'Centre', acceptingNew: 'Accepte de nouveaux patients', yourDetails: 'Vos coordonnées', yourVisit: 'Votre consultation', fName: 'Nom complet', fEmail: 'Courriel', fPhone: 'Numéro de téléphone', fContactMethod: 'Comment souhaitez-vous être contacté ?', contactPhone: 'Appel téléphonique', contactEmail: 'Courriel', fClinic: 'Centre', anyClinic: "N'importe quel centre", fProvider: 'Praticien', anyProvider: 'Sans préférence', fVisitType: 'Type de consultation', visitNew: 'Nouveau patient', visitReturning: 'Patient déjà suivi', fPreferredDate: 'Date souhaitée', fPreferredTime: 'Moment de la journée', timeAny: "N'importe quand", timeMorning: 'Matin', timeAfternoon: 'Après-midi', fReason: 'Motif de la consultation (facultatif)', reasonHint: 'Ne partagez que ce que vous souhaitez partager.', optional: '(facultatif)', noticeTitle: 'Avant d’envoyer', submitRequest: 'Envoyer la demande', requestNote: 'Nous vous contacterons pour confirmer un horaire. Ce formulaire ne réserve pas de rendez-vous.', privacy: 'Politique de confidentialité',
-    property: 'Hôtel', chooseProperty: 'Choisissez un hôtel', errProperty: 'Veuillez choisir un hôtel.', zipLabel: 'Code postal', zipSort: 'Trier par distance', zipSorted: 'Triés par distance depuis {zip}. Les distances sont approximatives.', zipSameArea: 'Triés par distance depuis {zip}. Les distances sont approximatives. Les centres d’une même zone postale ne peuvent pas être départagés : ils sont classés par nom, celui qui a exactement ce code en premier.', zipUnknown: 'Nous ne connaissons pas le code {zip}. Les centres sont affichés dans l’ordre habituel.', distanceAway: 'À environ {d}' },
+    property: 'Hôtel', chooseProperty: 'Choisissez un hôtel', errProperty: 'Veuillez choisir un hôtel.', zipLabel: 'Code postal', zipSort: 'Trier par distance', zipSorted: 'Triés par distance depuis {zip}. Les distances sont approximatives.', zipSameArea: 'Triés par distance depuis {zip}. Les distances sont approximatives. Les centres d’une même zone postale ne peuvent pas être départagés : ils sont classés par nom, celui qui a exactement ce code en premier.', zipUnknown: 'Nous ne connaissons pas le code {zip}. Les centres sont affichés dans l’ordre habituel.', distanceAway: 'À environ {d}', distanceUnknown: 'Distance inconnue' },
   es: { skip: 'Saltar al contenido', menu: 'Menú', mainNav: 'Principal', langNav: 'Idioma', footerNav: 'Pie de página', breadcrumb: 'Ruta de navegación', home: 'Inicio', book: 'Reservar', arrival: 'Llegada', departure: 'Salida', adults: 'Adultos', children: 'Niños', rooms: 'Habitaciones', roomType: 'Habitación o suite', anyRoom: 'Cualquier habitación o suite', promo: 'Código promocional (opcional)', search: 'Ver disponibilidad', guests: 'Huéspedes', stay: 'Su estancia', errDates: 'La fecha de salida debe ser posterior a la de llegada.', errRequired: 'Elija una fecha de llegada y una de salida.', bookingNote: 'Continuará en la página segura de nuestro socio de reservas para elegir una tarifa y confirmar. En esta página no se cobra nada.', from: 'Desde', perNight: 'por noche', directions: 'Cómo llegar', openMap: 'Abrir el mapa', notFound: 'Página no encontrada', notFoundText: 'La página que busca se ha movido o ya no existe.', backHome: 'Volver a la página de inicio', address: 'Dirección', contact: 'Contacto', follow: 'Síganos', rights: 'Todos los derechos reservados.', phone: 'Teléfono', email: 'Correo electrónico', dateHint: 'Formato: {format}', sleeps: 'Capacidad', size: 'Superficie',
     request: 'Pedir una cita', finderFilter: 'Filtrar clínicas', byService: 'Servicio', byCity: 'Ciudad', allServices: 'Todos los servicios', allCities: 'Todas las ciudades', finderCount: 'Se muestran {n} de {total} clínicas', finderNone: 'Ninguna clínica coincide con estos filtros. Elija «Todos» para verlas todas.', hours: 'Horario', services: 'Servicios', specialties: 'Especialidades', languages: 'Idiomas', clinic: 'Clínica', acceptingNew: 'Acepta pacientes nuevos', yourDetails: 'Sus datos', yourVisit: 'Su consulta', fName: 'Nombre completo', fEmail: 'Correo electrónico', fPhone: 'Número de teléfono', fContactMethod: '¿Cómo prefiere que le contactemos?', contactPhone: 'Llamada telefónica', contactEmail: 'Correo electrónico', fClinic: 'Clínica', anyClinic: 'Cualquier clínica', fProvider: 'Profesional', anyProvider: 'Sin preferencia', fVisitType: 'Tipo de consulta', visitNew: 'Paciente nuevo', visitReturning: 'Paciente actual', fPreferredDate: 'Fecha preferida', fPreferredTime: 'Momento del día', timeAny: 'Cualquier hora', timeMorning: 'Mañana', timeAfternoon: 'Tarde', fReason: 'Motivo de la consulta (opcional)', reasonHint: 'Comparta solo lo que desee compartir.', optional: '(opcional)', noticeTitle: 'Antes de enviar', submitRequest: 'Enviar solicitud', requestNote: 'Le contactaremos para confirmar la hora. Enviar este formulario no reserva una cita.', privacy: 'Aviso de privacidad',
-    property: 'Hotel', chooseProperty: 'Elija un hotel', errProperty: 'Elija un hotel.', zipLabel: 'Código postal', zipSort: 'Ordenar por distancia', zipSorted: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas.', zipSameArea: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas. Las clínicas de la misma zona postal no se pueden distinguir: se listan por nombre, primero la que tiene exactamente este código.', zipUnknown: 'No conocemos el código {zip}. Las clínicas se muestran en el orden habitual.', distanceAway: 'A unos {d}' },
+    property: 'Hotel', chooseProperty: 'Elija un hotel', errProperty: 'Elija un hotel.', zipLabel: 'Código postal', zipSort: 'Ordenar por distancia', zipSorted: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas.', zipSameArea: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas. Las clínicas de la misma zona postal no se pueden distinguir: se listan por nombre, primero la que tiene exactamente este código.', zipUnknown: 'No conocemos el código {zip}. Las clínicas se muestran en el orden habitual.', distanceAway: 'A unos {d}', distanceUnknown: 'Distancia desconocida' },
 };
 // round 6: de, it, pt, nl, da, af, el, ht, vi, ko, ja, zh, ar (server/media/site-ui-strings.js)
 Object.assign(UI, UI_EXTRA);
@@ -393,20 +421,25 @@ function normaliseSpec(raw) {
           // for how to add a region.
           const explicit = isObj(s.nearby) && s.nearby.table;
           if (explicit && !ZIP_TABLES[s.nearby.table]) problems.push(`${where}: nearby.table ${JSON.stringify(s.nearby.table)} is not a bundled postal-code table (have: ${Object.keys(ZIP_TABLES).join(', ')})`);
-          const tbl = pickZipTable(s.nearby, (s.items || []).map(c => c.address?.postalCode), { countries: (s.items || []).map(c => c.address?.country) });
-          // no table at all: name the clinics whose own code no bundled table knows (the ones that keep the others from
-          // sorting). Round 17: only clinics without geo can be named — a clinic with geo { lat, lng } needs no table (R17:
-          // three Mexico City clinics, all with geo, were all named and told to "give each clinic geo"). When every clinic
-          // has geo, the finder sorts by distance from a clinic area the visitor picks (the area form in render), no warning.
-          const noGeo = (s.items || []).filter(c => !hasGeo(c));
-          const uncovered = tbl ? noGeo.filter(c => !zipLookup(tbl, c.address?.postalCode)) : (u => (u.length ? u : noGeo))(noGeo.filter(c => !pickZipTable(true, [c.address?.postalCode], { countries: [c.address?.country] })));
+          // Round 17: a clinic with geo { lat, lng } needs no table; with geo on every clinic the finder sorts by distance
+          // from a clinic area the visitor picks. Round 18: a clinic that neither a table nor its own coordinates place is
+          // listed after the sortable ones, marked "distance unknown", instead of switching distance sort off for the
+          // whole network (R18: one clinic in Lviv, or one in Ankara without geo, did that). Sorting is off only when
+          // fewer than two clinics can be placed.
+          const plan = finderPlan(s);
+          const uncovered = plan.uncovered;
+          const named = list => list.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ');
+          const bundled = `bundled: every US ZIP code and Canadian postal code at area level, national tables for ${Object.keys(NATIONAL_POSTAL).join(', ')}, plus ${Object.keys(ZIP_TABLES).join(', ')}`;
           if (explicit) {
-            if (tbl) for (const c of uncovered) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
-          } else if (!tbl && !noGeo.length) {
-            // every clinic carries its own coordinates: keep nearby (the area picker)
-          } else if (!tbl || uncovered.length) {
-            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${uncovered.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ')} (bundled: every US ZIP code and Canadian postal code at area level, national tables for ${Object.keys(NATIONAL_POSTAL).join(', ')}, plus ${Object.keys(ZIP_TABLES).join(', ')}). Give ${uncovered.length === 1 ? 'that clinic' : 'each of these clinics'} geo { lat, lng } (with geo on every clinic the finder sorts by distance from a clinic area the visitor picks), or add a table to server/media/zip-centroids.js.`);
+            if (plan.tbl) for (const c of uncovered) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${plan.tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
+          } else if (!plan.on) {
+            // name the clinics whose own code no bundled table knows (the ones that keep the others from sorting)
+            const own = uncovered.filter(c => !pickZipTable(true, [c.address?.postalCode], { countries: [c.address?.country] }));
+            if (own.length) uncovered.splice(0, uncovered.length, ...own);
+            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${named(uncovered)} (${bundled}). Give ${uncovered.length === 1 ? 'that clinic' : 'each of these clinics'} geo { lat, lng } (with geo on every clinic the finder sorts by distance from a clinic area the visitor picks), or add a table to server/media/zip-centroids.js.`);
             delete s.nearby;
+          } else if (uncovered.length) {
+            warnings.push(`${where}: sort by distance covers ${plan.sortable.size} of ${(s.items || []).length} clinics; ${named(uncovered)} ${uncovered.length === 1 ? 'is' : 'are'} listed after the others, marked "distance unknown": no bundled postal-code table covers ${uncovered.length === 1 ? 'it' : 'them'} and ${uncovered.length === 1 ? 'it has' : 'they have'} no geo (${bundled}). Give ${uncovered.length === 1 ? 'that clinic' : 'each of these clinics'} geo { lat, lng } to sort ${uncovered.length === 1 ? 'it' : 'them'} too.`);
           }
         }
       }
@@ -507,7 +540,7 @@ export function addressLines(a = {}, tt = v => cellText(v), lang = 'en', { withC
 }
 
 // pick a localised value: "text" | { en: "…", fr: "…" }
-function makeT(spec, { raw = false } = {}) {
+function makeT(spec, { raw = false, plain = false } = {}) {
   return (v, lang) => {
     if (v == null) return '';
     if (typeof v === 'string' || typeof v === 'number') return String(v);
@@ -516,7 +549,7 @@ function makeT(spec, { raw = false } = {}) {
     // reader sees exactly which strings are waiting; a publish build refuses such cells.
     // Round 6: the fallback text is also marked with its own language (langMark → <span lang="en" dir="ltr"> in the
     // page, WCAG 3.1.2), so an Arabic preview keeps English punctuation in order and screen readers switch voice.
-    if (isObj(v)) { const c = v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? ''; return isUntranslated(c) && !raw ? langMark(c.from || 'en', `[${String(c.from || '?').toUpperCase()}] ${c.text}`) : cellText(c); }
+    if (isObj(v)) { const c = v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? ''; return isUntranslated(c) && !raw ? langMark(c.from || 'en', plain ? c.text : `[${String(c.from || '?').toUpperCase()}] ${c.text}`) : cellText(c); }
     return String(v);
   };
 }
@@ -878,15 +911,15 @@ var sv=c.querySelector('[data-filter-service]'),ct=c.querySelector('[data-filter
 var run=function(){var s=sv?sv.value:'',k=ct?ct.value:'',n=0;items.forEach(function(li){var ok=(!s||(' '+li.getAttribute('data-services')+' ').indexOf(' '+s+' ')>=0)&&(!k||li.getAttribute('data-city')===k);li.hidden=!ok;if(ok)n++});
 st.textContent=n?c.getAttribute('data-count').replace('{n}',n).replace('{total}',items.length):c.getAttribute('data-none')};
 c.addEventListener('change',run);c.addEventListener('submit',function(e){e.preventDefault();run()})});
-d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km';n.hidden=false;
+d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km',orig=[].slice.call(list.querySelectorAll('[data-clinic]'));n.hidden=false;
 n.addEventListener('submit',function(e){e.preventDefault();var inp=n.querySelector('input,select'),raw=(inp.value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);if(inp.tagName==='SELECT'&&inp.selectedIndex>=0)safe=inp.options[inp.selectedIndex].textContent;
 if(cc){if(new RegExp(n.getAttribute('data-pat')).test(raw)){if(n.getAttribute('data-alpha')){var ow=raw.length>4?raw.slice(0,-3):raw;c=z[ow]||z[ow.replace(/\\d.*$/,'')]||null}else for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=z[dg.slice(0,i)]||null}}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
-if(!c){st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
+if(!c){orig.forEach(function(li){list.appendChild(li);var o=li.querySelector('[data-dist]');if(o)o.textContent=''});st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
 var R=u==='mi'?3958.8:6371,rad=Math.PI/180,fmt=new Intl.NumberFormat(d.documentElement.lang,{style:'unit',unit:u==='mi'?'mile':'kilometer',maximumFractionDigits:1});
 var nm=function(li){var t=li.querySelector('h3');return t?t.textContent:''},ex=function(li){return(li.getAttribute('data-postal')||'')===k},tie=false;
 var ds=[].slice.call(list.querySelectorAll('[data-clinic]')).map(function(li){var la=parseFloat(li.getAttribute('data-lat')),lo=parseFloat(li.getAttribute('data-lng'));if(isNaN(la)||isNaN(lo))return[Infinity,li];var x=Math.sin((la-c[0])*rad/2),y=Math.sin((lo-c[1])*rad/2),h=x*x+Math.cos(la*rad)*Math.cos(c[0]*rad)*y*y;return[2*R*Math.asin(Math.sqrt(h)),li]});
 ds.forEach(function(p){p[2]=isFinite(p[0])&&ds.some(function(q){return q!==p&&Math.abs(q[0]-p[0])<0.05});if(p[2])tie=true});
-ds.sort(function(p,q){if(Math.abs(p[0]-q[0])>=0.05)return p[0]-q[0];if(ex(p[1])!==ex(q[1]))return ex(p[1])?-1:1;return nm(p[1]).localeCompare(nm(q[1]),d.documentElement.lang)}).forEach(function(p){list.appendChild(p[1]);var o=p[1].querySelector('[data-dist]');if(o)o.textContent=isFinite(p[0])&&!p[2]?n.getAttribute('data-away').replace('{d}',fmt.format(p[0])):''});
+ds.sort(function(p,q){if(Math.abs(p[0]-q[0])>=0.05)return p[0]-q[0];if(ex(p[1])!==ex(q[1]))return ex(p[1])?-1:1;return nm(p[1]).localeCompare(nm(q[1]),d.documentElement.lang)}).forEach(function(p){list.appendChild(p[1]);var o=p[1].querySelector('[data-dist]');if(o)o.textContent=!isFinite(p[0])?(n.getAttribute('data-nodist')||''):p[2]?'':n.getAttribute('data-away').replace('{d}',fmt.format(p[0]))});
 st.textContent=n.getAttribute(tie?'data-same':'data-sorted').replace('{zip}',safe)})});
 if('IntersectionObserver' in window&&!matchMedia('(prefers-reduced-motion: reduce)').matches){var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{rootMargin:'0px 0px -8% 0px'});
 d.querySelectorAll('[data-reveal]').forEach(function(el){if(el.getBoundingClientRect().top>innerHeight*1.05){el.classList.add('pre');io.observe(el)}})}
@@ -943,7 +976,9 @@ export function measureHeader(spec) {
 }
 
 function render(spec, ctx) {
-  const t = makeT(spec);
+  // round 18: a publish build of a brief that opted into machine translation later shows its remaining starter lines in
+  // the source language, marked with that language (lang="en"), without the preview's "[EN]" prefix or banner
+  const t = makeT(spec, { plain: !!ctx.plainUntranslated });
   const { images, palette, scrim } = ctx;
   const brand = spec.brand;
   const L = code => {
@@ -1286,19 +1321,22 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           // the filter only appears with JavaScript (it is a progressive enhancement); without it the full list shows
           // sort by distance from a ZIP/postal code: a bundled centroid table (server/media/zip-centroids.js), computed
           // in the page, never sent anywhere. JS only, like the filter; clinics carry their own coordinates.
-          const tbl = s.nearby ? pickZipTable(s.nearby, s.items.map(c => c.address?.postalCode), { countries: s.items.map(c => c.address?.country) }) : null;
-          // round 17: no postal table, but every clinic has geo (Mexico City): the visitor picks a clinic area and the
-          // list sorts by distance from it, computed in the page from the clinics' own coordinates
-          const areas = !tbl && !!s.nearby && s.items.length > 1 && s.items.every(hasGeo);
+          // round 17: no postal table, but the clinics have geo (Mexico City): the visitor picks a clinic area and the list
+          // sorts by distance from it, computed in the page from the clinics' own coordinates. Round 18: finderPlan places
+          // what it can; a clinic it cannot place is listed last, marked "distance unknown" (data-nodist)
+          const plan = s.nearby ? finderPlan(s) : null;
+          const tbl = plan?.on ? plan.tbl : null;
+          const areas = !!plan?.areas;
+          const placeable = c => !!plan?.sortable.has(c);
           const unit = (isObj(s.nearby) && s.nearby.unit) || tbl?.unit || (areas && s.items.every(c => ['US', 'GB'].includes(String(c.address?.country || '').toUpperCase())) ? 'mi' : 'km');
           const brandName0 = t(brand.name, lang);
           const areaName = c => { const nm = t(c.name, lang); return nm.startsWith(`${brandName0} `) && nm.length > brandName0.length + 1 ? nm.slice(brandName0.length + 1) : nm; };
           // keys by position (clinic ids differ only in case after the page script upper-cases the value)
           const areaKey = c => `A${s.items.indexOf(c)}`;
           const areaUi = pickLocale(AREA_UI, lang) || { areaSorted: ui.zipSorted, areaSame: ui.zipSorted };
-          const nearAreas = areas ? `<form class="finder-controls" data-finder-near data-area hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(Object.fromEntries(s.items.map(c => [areaKey(c), [Number(c.geo.lat), Number(c.geo.lng)]]))))}" data-unit="${esc(unit)}" data-sorted="${esc(areaUi.areaSorted)}" data-same="${esc(areaUi.areaSame)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-area">${esc(ui.clinic)}</label><select id="${fid}-area" name="area">${s.items.map(c => `<option value="${esc(areaKey(c))}">${esc(areaName(c))}</option>`).join('')}</select></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
-          const pos = c => c.geo ? [Number(c.geo.lat), Number(c.geo.lng)] : zipLookup(tbl, c.address?.postalCode);
-          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(tbl.pattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : nearAreas;
+          const nearAreas = areas ? `<form class="finder-controls" data-finder-near data-area hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(Object.fromEntries(s.items.filter(placeable).map(c => [areaKey(c), [Number(c.geo.lat), Number(c.geo.lng)]]))))}" data-unit="${esc(unit)}" data-sorted="${esc(areaUi.areaSorted)}" data-same="${esc(areaUi.areaSame)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-area">${esc(ui.clinic)}</label><select id="${fid}-area" name="area">${s.items.filter(placeable).map(c => `<option value="${esc(areaKey(c))}">${esc(areaName(c))}</option>`).join('')}</select></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
+          const pos = c => (!placeable(c) ? null : hasGeo(c) ? [Number(c.geo.lat), Number(c.geo.lng)] : zipLookup(tbl, c.address?.postalCode));
+          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(tbl.pattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : nearAreas;
           const controls = filters || near ? `${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
           const items = s.items.map(c => {
             const a = c.address, name = t(c.name, lang);
@@ -1403,7 +1441,7 @@ ${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent
     const shownSample = (it, of) => { const f = it.placeholder === true ? ['*'] : Array.isArray(it.placeholder) ? it.placeholder : []; return SHOWN[of].filter(x => f.includes(x) || f.includes('*')); };
     const noteSource = s => (s.type !== 'teaser' ? s : { items: teaserItems(s).slice(0, s.limit || 3).map(it => ({ title: it.title || it.name, placeholder: shownSample(it, s.of) })).filter(x => x.placeholder.length) });
     const withSample = (s, i) => { const html = sectionHtml(s, i), note = sampleNote(noteSource(s), lang); if (!note) return html; const k = html.lastIndexOf('</div></section>'); return k < 0 ? html : html.slice(0, k) + note + html.slice(k); };
-    const untr = untranslatedOn(p, lang), su = sampleUi(lang);
+    const untr = ctx.plainUntranslated ? [] : untranslatedOn(p, lang), su = sampleUi(lang);
     const banner = [
       ...(untr.length ? [su.page.replace('{n}', untr.length).replace('{from}', langLabel(untr[0] || spec.defaultLocale, lang)).replace('{lang}', langLabel(lang, lang))] : []),
       ...(uiUntranslated.has(lang) ? [su.chrome.replace('{lang}', langLabel(lang, lang))] : []),
@@ -1534,7 +1572,7 @@ export const CLAIMS = {
   'svc:lab': /\b(lab tests?|laboratory|analyses|analisis clinicos)\b/u,
   'svc:vaccines': /\b(vaccinations?|vaccines?|vacunas?)\b/u,
 };
-const CLAIM_SKIP = new Set(['mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social']);
+const CLAIM_SKIP = new Set(['mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social', 'emergency', 'machineTranslationLater']);
 const foldClaim = t => String(t).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[’]/g, "'");
 /** The claim keys a piece of text makes. */
 export function claimsIn(text) {
@@ -1565,11 +1603,32 @@ export function claimProblems(spec) {
 export function publishProblems(spec, loc = localeProblems({ ...spec, locales: (spec.locales?.length ? spec.locales : ['en']).map(l => (typeof l === 'string' ? { code: l.toLowerCase() } : { ...l, code: String(l.code).toLowerCase() })) })) {
   const out = [];
   for (const x of placeholderList(spec)) out.push(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`);
-  const byLoc = new Map();
-  for (const u of loc.untranslated) { const k = `${u.locale}|${u.from || '?'}`; if (!byLoc.has(k)) byLoc.set(k, []); byLoc.get(k).push(u.path); }
+  // round 18: a served locale whose STARTER copy (site-starter-i18n.js) is still English is named with the exact count
+  // and every starter key (R18: a Turkish clinic previewed 149 [EN] runs). The brief can opt into publishing them in the
+  // source language until the model pool translates them (machineTranslationLater: true); the brief's own text is
+  // never waived.
+  const later = spec.machineTranslationLater === true;
+  const starterBy = new Map(), byLoc = new Map();
+  for (const u of loc.untranslated) {
+    const key = starterKeyOf(u.text);
+    if (key) { if (!starterBy.has(u.locale)) starterBy.set(u.locale, []); starterBy.get(u.locale).push(key); continue; }
+    const k = `${u.locale}|${u.from || '?'}`; if (!byLoc.has(k)) byLoc.set(k, []); byLoc.get(k).push(u.path);
+  }
+  if (!later) for (const [l, keys] of starterBy) {
+    const n = new Map(); for (const k of keys) n.set(k, (n.get(k) || 0) + 1);
+    const list = [...n].sort((a, b) => a[0].localeCompare(b[0])).map(([k, c]) => (c > 1 ? `${k} ×${c}` : k));
+    out.push(`locale "${l}": ${keys.length} untranslated starter string(s) are still English on the "${l}" pages (no "${l}" starter copy). Starter keys (${n.size}): ${list.join(', ')}. Fix: add "${l}" lines for these keys to server/media/site-starter-i18n-*.js, or type the ${l} text for each in the Site CMS, or start the model pool and rebuild; or set machineTranslationLater: true in the brief to publish them in English until they are translated.`);
+  }
   for (const [k, paths] of byLoc) {
     const [l, from] = k.split('|');
     out.push(`${paths.length} string(s) have no "${l}" text yet and are shown in "${from}" (no model was available to translate them): ${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ', …' : ''}. Fix: type the ${l} text for each in the Site CMS (Review list → edit), or start the model pool (Ollama on 127.0.0.1:11434) and rebuild the site from its brief so translateSpec fills them (marked needsReview).`);
+  }
+  // round 18: an emergency number the country table contradicts (R18: 117 for the Philippines, which use 911)
+  const em = spec.emergency;
+  if (em && em.mismatch && em.override !== true) {
+    const region = c => { try { return new Intl.DisplayNames(['en'], { type: 'region' }).of(c) || c; } catch { return c; } };
+    const exp = Object.entries(em.expected || {}).map(([c, nums]) => `${c} (${region(c)}): ${nums.join(' or ')}`).join('; ');
+    out.push(`emergency number "${em.given}" (brief emergencyNumber) is not a listed emergency number for ${(em.wrongFor?.length ? em.wrongFor : Object.keys(em.expected || {})).join(', ')}${em.unlisted?.length ? ` (${em.unlisted.join(', ')} is not listed for any clinic country)` : ''}; the table says ${exp}. Fix: correct emergencyNumber in the brief, or, if the owner confirms the number is right for this business, set emergencyNumberOverride: true in the brief.`);
   }
   for (const c of claimProblems(spec)) out.push(`claim not in the brief: ${c}`);
   for (const l of Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []) out.push(`locale "${l}": the menu, buttons and form labels are English copies. Fix: add spec.ui.${l} with every key translated (UI_STRINGS.en lists them) and remove "${l}" from uiNeedsTranslation.`);
@@ -1650,7 +1709,7 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   const { images, notes } = await processImages(spec, refs, { baseDir, outDir, allowPath, sharp });
   const hdr = measureHeader(spec);
   const css = themeCss(palette, scrim, spec.fonts, hdr.collapseAt, hdr.stackBelowPx);
-  const r = render(spec, { images, palette, scrim, css, csp: security.meta, collapseAt: hdr.collapseAt });
+  const r = render(spec, { images, palette, scrim, css, csp: security.meta, collapseAt: hdr.collapseAt, plainUntranslated: publish && spec.machineTranslationLater === true });
 
   const written = [];
   const put = (rel, content) => { const f = join(outDir, rel); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, content); written.push(rel.split(sep).join('/')); };
