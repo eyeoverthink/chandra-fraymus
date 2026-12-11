@@ -259,7 +259,7 @@ const personal = text => { try { return detectPhi(String(text || ''), { mode: 'p
  *  A run with no subject stores a memory that names a person under its own thread, not as a general memory: until
  *  2026-12-07 (round-3 P3) a caller's name, DOB and diagnosis came back in every later caller's prompt. */
 function autoRemember(agent, runId, task, result) {
-  if (!agent || agent.memory === 'off' || inheritedPrivacy.get(runId) === 'phi') return 0;
+  if (!agent || agent.memory === 'off' || inheritedPrivacy.get(runId) === 'phi' || hasUntrustedInput(runId)) return 0;
   let untrusted = false;
   try { untrusted = db.prepare("SELECT DISTINCT name FROM messages WHERE run_id = ? AND role = 'tool'").all(runId).some(r => isUntrustedSource(findTool(r.name) || { name: r.name })); } catch (_) {}
   let subject = runSubjectKey(runId);
@@ -348,6 +348,17 @@ export function isRunTainted(runId) {
   } catch (_) {}
   return false;
 }
+// Round 16 (r16-agent.md §5): a run whose INPUT is outside text (phone.ask relaying a page the phone's model read) starts
+// tainted, as if its first step had read an untrusted tool result, and keeps no memory at all (its task text is that outside
+// text). Held in memory like runTaint, capped; startRun marks it before the run's first step (opts.untrustedInput).
+const runUntrustedInput = new Map();
+export function markRunUntrustedInput(runId, reason = 'untrusted input') {
+  if (!runId) return;
+  runUntrustedInput.set(runId, String(reason).slice(0, 80));
+  while (runUntrustedInput.size > 2000) runUntrustedInput.delete(runUntrustedInput.keys().next().value);
+  markTainted(runId, `input:${String(reason).slice(0, 60)}`);
+}
+export function hasUntrustedInput(runId) { return !!runId && runUntrustedInput.has(runId); }
 /** Untrusted tool output, as the model sees it: delimited and marked as data (the stored message is unchanged). */
 function wrapUntrustedHistory(messages) {
   return (messages || []).map(m => m?.role === 'tool' && m.name && isUntrustedSource(findTool(m.name) || { name: m.name })
@@ -1439,6 +1450,8 @@ export function startRun(userId, agentId, message, threadId, opts = {}) {
   const runId = randomUUID();
   db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(runId, tid, userId || 'local', 'running', `${agentId}:${model || agent.model || 'default'}`, now(), now());
+  // opts.untrustedInput: the message is (or holds) outside text, e.g. a page relayed by the phone's model (round 16)
+  if (opts.untrustedInput) markRunUntrustedInput(runId, opts.untrustedInput);
 
   // opts.subject: who this run is about (a patient / customer name, or { id, name, aliases }). It scopes the run's
   // memories (only a hash is stored) and, for a private agent, its name is sealed out of every model call. A later run on

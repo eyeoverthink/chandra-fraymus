@@ -154,6 +154,18 @@ function defaultListApprovals({ userId } = {}) {
   });
 }
 
+// Round 16 (r16-agent.md §5): phone.ask runs as the person, but the phone's own model may have written the message after
+// reading a page. A message that carries a link, a quoted passage of 200+ characters, three or more "> " quoted lines, or is
+// over 1200 characters is treated as page-like content: its run starts with untrusted input (tainted; no memory).
+const RELAY_URL = /\b(?:https?:\/\/|www\.)[^\s]{3,}/i;
+const RELAY_QUOTE = /["“«„][^"”»“\n]{200,}["”»“]/;   // double quotes and guillemets only: apostrophes are ordinary text
+export function looksRelayed(message) {
+  const m = String(message ?? '');
+  if (m.length > 1200) return true;
+  if (RELAY_URL.test(m) || RELAY_QUOTE.test(m.slice(0, 4000))) return true;
+  return (m.slice(0, 4000).match(/^[ \t]*>[ \t]?\S/gm) || []).length >= 3;
+}
+
 export function createPhoneMcpHandler({ verify = verifyPhoneToken, deps = {} } = {}) {
   const d = {
     startRun: deps.startRun || defaultStartRun,
@@ -182,7 +194,8 @@ export function createPhoneMcpHandler({ verify = verifyPhoneToken, deps = {} } =
       let started;
       try {
         started = await d.withOrigin({ origin: 'phone', via: 'phone.ask' },
-          () => d.startRun(p.userId, agentId, args.message, args.threadId || undefined, { interactive: true }));
+          () => d.startRun(p.userId, agentId, args.message, args.threadId || undefined,
+            looksRelayed(args.message) ? { interactive: true, untrustedInput: 'phone.ask relayed content' } : { interactive: true }));
       } catch (e) {
         if (/^Unknown agent\b/.test(String(e?.message))) throw phoneError('phone_ask_invalid', 'Unknown agent');
         throw e;
