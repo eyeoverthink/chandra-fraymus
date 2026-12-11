@@ -501,6 +501,8 @@ const planLines = plan => plan.milestones.map(m => `${m.index + 1}. [${m.kind}] 
 
 /** Default cap, in characters, of a retry / fix-round prompt (APP_BUILDER_FIX_PROMPT_CHARS overrides; see fixPromptCap). */
 export const FIX_PROMPT_CHARS = 6000;
+/** The most an unconfigured retry / fix-round prompt grows to on a large context window (see fixPromptCap). */
+export const LARGE_WINDOW_FIX_CHARS = 14000;
 /** Files up to this many lines are rewritten whole (workspace.write, or the builder's rewrite step) instead of find/replace. */
 export const SMALL_FILE_LINES = 150;
 const MIN_PROMPT_CHARS = 1500;
@@ -619,7 +621,11 @@ How to edit: ${small.length ? `rewrite ${small.join(', ')} WHOLE with ONE worksp
 export function fixPromptCap({ configured = null, ctx = null, env = process.env } = {}) {
   const fromEnv = Number(env.APP_BUILDER_FIX_PROMPT_CHARS);
   let cap = Number.isFinite(Number(configured)) && Number(configured) > 0 ? Number(configured) : Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : FIX_PROMPT_CHARS;
-  if (Number.isFinite(Number(ctx)) && Number(ctx) > 0) cap = Math.min(cap, Math.floor(Number(ctx) * 2.5 * 0.4));
+  const window = Number(ctx), set = (Number.isFinite(Number(configured)) && Number(configured) > 0) || (Number.isFinite(fromEnv) && fromEnv > 0);
+  // 2026-12-11: a known large window (>= 24k tokens) lets an unconfigured cap grow to 20% of it (at most 14,000 chars), so
+  // the failing test file and the code it tests fit whole (the 6,000 cap sent excerpts; the model re-read 30 lines a call)
+  if (!set && Number.isFinite(window) && window >= 24576) cap = Math.max(cap, Math.min(LARGE_WINDOW_FIX_CHARS, Math.floor(window * 2.5 * 0.2)));
+  if (Number.isFinite(window) && window > 0) cap = Math.min(cap, Math.floor(window * 2.5 * 0.4));
   return Math.max(MIN_PROMPT_CHARS, Math.floor(cap));
 }
 export const REWRITE_SYSTEM = 'You rewrite ONE source file of a small Node.js app. Reply with ONLY the complete new content of that file inside one fenced code block (```js ... ``` or ```json ... ```). No explanation before or after. Keep everything that already works; write complete code with no placeholders or "..." elisions.';
