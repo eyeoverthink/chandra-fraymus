@@ -102,6 +102,19 @@ export function pinnedWaitMs(env = process.env, timeoutMs = 180_000) {
   if (raw !== undefined && raw !== '' && Number.isFinite(v) && v >= 0) return Math.min(v, 30 * 60_000);
   return Math.min(30 * 60_000, Math.max(120_000, Number(timeoutMs) || 0));
 }
+// HTTP 429 from a machine that serves one generation at a time (a phone running LocalMind's Local API): it is busy, not broken
+const isBusy429 = e => /^Ollama 429[: ]/.test(String(e?.message ?? ''));
+const BUSY_REST_MS = 5_000, BUSY_REST_MAX_MS = 30_000;
+/** How long a busy (429) machine is left alone: its Retry-After (seconds or an HTTP date), at most 30 s; 5 s without one. */
+export function busyRestMs(retryAfter, at = Date.now()) {
+  const v = String(retryAfter ?? '').trim();
+  if (!v) return BUSY_REST_MS;
+  if (/^\d+(\.\d+)?$/.test(v)) return Math.min(BUSY_REST_MAX_MS, Math.round(Number(v) * 1000));
+  const when = Date.parse(v);
+  return Number.isFinite(when) ? Math.min(BUSY_REST_MAX_MS, Math.max(0, when - at)) : BUSY_REST_MS;
+}
+/** A failed /api/chat answer as an error, carrying the status and any Retry-After. */
+const httpError = (res, text) => Object.assign(new Error(`Ollama ${res.status}: ${String(text).slice(0, 200)}`), { status: res.status, retryAfter: res.headers?.get?.('retry-after') ?? null });
 const isNotFound = e => /model ["']?[^"'\s]*["']? not found|not found, try pulling/i.test(String(e?.message ?? ''));
 
 const parsed = parseHosts(process.env.MODEL_HOSTS, { fallbackRemote: process.env.FLEET_REMOTE_MODEL });
@@ -443,6 +456,15 @@ export async function runOnPool({ model = null, priority = 'goal', label = 'mode
         tried.push({ name: h.name, why: `${c.model} is not installed there` });
         continue;
       }
+      // 429: the machine answered, it is just occupied. Go to the next machine; no failure is counted and it is not marked
+      // down, only left alone for its Retry-After (at most 30 s, 5 s without one) so the next call does not hit it busy again.
+      if (!h.local && isBusy429(e)) {
+        stats.busyNotDown = (stats.busyNotDown || 0) + 1;
+        s.restingUntil = Math.max(s.restingUntil, now() + busyRestMs(e.retryAfter));
+        s.why = 'busy (HTTP 429)';
+        tried.push({ name: h.name, why: 'busy (HTTP 429)' });
+        continue;
+      }
       // a timeout on a machine that still answers, with the model not resident there, is a model loading, not a dead
       // machine: it is not rested or marked down, and the next call to it gets the load allowance again
       if (!h.local && !watch?.dead && isTimeout(e)) {
@@ -562,7 +584,7 @@ export async function poolChat(messages, { model = null, priority = 'goal', labe
   return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, local, name, ctx, signal: watched }) => {
     const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: limitSignal(t, watched),
       body: JSON.stringify({ model: m, messages, stream: false, options: { temperature, num_predict: maxTokens, ...(ctx ? { num_ctx: ctx } : {}) }, ...(format ? { format } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
-    if (!res.ok) throw new Error(`Ollama ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    if (!res.ok) throw httpError(res, await res.text());
     const data = await res.json();
     learnSpeed(name, m, label, data);
     return data.message?.content || '';
@@ -580,7 +602,7 @@ export async function poolStream(body, { model = null, priority = 'agent_run', l
   return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, name, local, ctx, signal: watched }) => {
     const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: limitSignal(t, watched),
       body: JSON.stringify({ ...body, ...(body?.tools ? { tools: ollamaSafeTools(body.tools) } : {}), model: m, ...(ctx ? { options: { ...(body.options || {}), num_ctx: body.options?.num_ctx || ctx } } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
-    if (!res.ok) throw new Error(`Ollama ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
+    if (!res.ok) throw httpError(res, await res.text().catch(() => ''));
     try { return await onResponse(res, name, m); } catch (e) { throw Object.assign(e, { started: true }); }
   });
 }
