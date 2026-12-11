@@ -6,7 +6,8 @@
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { can, adminActor } from '../mcp/auth.js';
+import { can, adminActor, pageVia } from '../mcp/auth.js';
+import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
 import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES } from './findings.js';
 import { hipaaSection } from './hipaa.js';
 import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
@@ -19,13 +20,35 @@ const needAdmin = (req, res) => {
   return true;
 };
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+/**
+ * Review 2026-12-11: scan findings carry file paths, code and (masked) secret locations, so unlike most GET routes
+ * they are not open to every tokenless loopback caller. A read needs a token (any scope, checked by
+ * requireScopedApiAuth), the local operator secret, or Chandra's own page (page cookie + X-Chandra-UI + same-origin).
+ * With UI pairing off, a local process can still fetch the page credentials; pairing on closes that.
+ * The global loopback GET policy is unchanged (the owner's decision); this gate is only for these routes.
+ */
+export function findingsReadProblem(req) {
+  if (req.principal) return null;
+  const op = req.headers?.[OPERATOR_HEADER];
+  if (op != null && operatorSecretMatches(String(op))) return null;
+  const via = pageVia(req);
+  if (via === 'browser-page' || via === 'browser-page-unpaired') return null;
+  return via === 'cookie-only' ? "the page cookie alone is not enough: Chandra's page also sends X-Chandra-UI from the same origin" : 'no token, operator secret or page credentials';
+}
+const findingsRead = (req, res, next) => {
+  const why = findingsReadProblem(req);
+  if (why) return res.status(403).json({ error: `Security findings need a Bearer token, the local operator secret, or Chandra's own page (${why}).` });
+  next();
+};
+let hipaaCache = null; // { at, body }: verifyChain walks the whole receipt chain, so the read is cached for a minute
+const HIPAA_TTL_MS = 60_000;
 const listParam = v => (Array.isArray(v) ? v : String(v || '').split(',')).map(s => s.trim()).filter(Boolean).slice(0, 100);
 
 export function installSecurityRoutes(app) {
   // literal paths first: /api/security/engagements/:id would swallow them otherwise
   // ── findings dashboard (r11 D6): scan findings with status, history and plain-language text. Writes are admin
   //    (ADMIN_API_ROUTES in server/mcp/auth.js), so each leaves a chained signed admin_audit receipt naming who.
-  app.get('/api/security/findings', route((req, res) => {
+  app.get('/api/security/findings', findingsRead, route((req, res) => {
     const root = req.query.root ? String(req.query.root) : null;
     res.json({ findings: listScanFindings({ root, status: req.query.status || null, severity: req.query.severity || null }), summary: findingsSummary({ root }), statuses: FINDING_STATUSES, defaultRoot: REPO_ROOT });
   }));
@@ -38,7 +61,7 @@ export function installSecurityRoutes(app) {
     res.locals.auditDetail = { scan: run.id, root: run.root, findings: run.findings, suppressed: run.suppressed };
     res.status(201).json({ ...run, counts: result.counts, notes: result.notes });
   }));
-  app.get('/api/security/findings/:fp', route((req, res) => {
+  app.get('/api/security/findings/:fp', findingsRead, route((req, res) => {
     const f = getScanFinding(req.params.fp);
     return f ? res.json(f) : res.status(404).json({ error: 'no such finding' });
   }));
@@ -48,7 +71,10 @@ export function installSecurityRoutes(app) {
     res.locals.auditDetail = { fingerprint: f.fingerprint, rule: f.ruleId, file: f.file, line: f.line, from: f.previous, to: f.status };
     res.json(f);
   }));
-  app.get('/api/security/hipaa', route((req, res) => res.json(hipaaSection())));
+  app.get('/api/security/hipaa', findingsRead, route((req, res) => {
+    if (!hipaaCache || Date.now() - hipaaCache.at > HIPAA_TTL_MS) hipaaCache = { at: Date.now(), body: hipaaSection() };
+    res.json({ ...hipaaCache.body, cachedAt: new Date(hipaaCache.at).toISOString() });
+  }));
   app.get('/api/security/criteria', route((req, res) => res.json({ criteria: Object.fromEntries(Object.entries(CRITERIA).map(([k, v]) => [k, v.name])) })));
   app.post('/api/security/evidence/verify', route((req, res) => {
     const { pack, receipt, deliverable } = req.body || {};

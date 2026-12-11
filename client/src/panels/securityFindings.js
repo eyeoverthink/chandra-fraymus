@@ -18,8 +18,11 @@ const STATUS = {
   accepted_risk: { label: 'Accepted risk', color: '#a855f7', help: 'It is real, but we decided to live with it. Say why.' },
   fixed: { label: 'Fixed', color: '#22c55e', help: 'The code was changed. If the next scan still finds it, it reopens by itself.' },
   false_positive: { label: 'False positive', color: '#64748b', help: 'Not actually a problem here. Say why, so the next person understands.' },
+  suppressed: { label: 'Hidden by the scanner', color: '#0ea5e9', help: 'The scanner judged this safe and says why. If you disagree, pick Open (or another status) and say why.' },
 };
+/** Statuses a person can pick. 'suppressed' is set only by the scanner, so it is a filter, not a choice. */
 export const STATUS_ORDER = ['open', 'accepted_risk', 'fixed', 'false_positive'];
+export const FILTER_STATUS_ORDER = [...STATUS_ORDER, 'suppressed'];
 export const statusMeta = (s) => STATUS[s] || { label: String(s || 'Unknown'), color: '#6b7280', help: '' };
 
 const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Partial', color: '#f59e0b' }, gap: { label: 'Gap', color: '#dc2626' } };
@@ -30,7 +33,7 @@ export const MIN_REASON = 8;
 
 /** Can this change be saved? { ok, why } — why is shown next to the disabled button. */
 export function saveCheck({ current, next, note }) {
-  if (!next) return { ok: false, why: 'Pick what this finding is.' };
+  if (!next || !STATUS_ORDER.includes(next)) return { ok: false, why: 'Pick what this finding is.' };
   if (next === current && !String(note || '').trim()) return { ok: false, why: 'Nothing changed yet.' };
   if (needsReason(next) && String(note || '').trim().length < MIN_REASON) return { ok: false, why: `Write a short reason (why it is ${statusMeta(next).label.toLowerCase()}), so the next person understands.` };
   return { ok: true, why: '' };

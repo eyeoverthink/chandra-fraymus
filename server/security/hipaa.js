@@ -8,12 +8,14 @@
 // or the evidence fails. Gaps are named plainly (e.g. SQLite is not encrypted at rest). This is a working map for the
 // owner and an auditor to start from — not a compliance opinion and not a substitute for a risk analysis (164.308).
 import { existsSync, openSync, readSync, closeSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DATA_DIR, PRODUCTION, HOST, IS_LOOPBACK_BIND } from '../config.js';
 import { db } from '../db.js';
 import { uiPairingRequired } from '../local-operator.js';
 import { verifyChain, signingKeyInfo } from '../fleet/receipts.js';
 import { DEFAULT_PAT_TTL_DAYS } from '../mcp/auth.js';
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const HIPAA_SPEC = 'HIPAA Security Rule, 45 CFR 164.312 (technical safeguards)';
 export const HIPAA_DISCLAIMER = 'A working map from each 164.312 safeguard to the Chandra control and the evidence observed when this pack was built. It is not a compliance opinion, not an auditor\'s attestation, and does not cover the administrative (164.308) or physical (164.310) safeguards.';
@@ -44,7 +46,7 @@ function dbHeader(dataDir) {
   const file = join(dataDir, 'chandra.db');
   if (!existsSync(file)) return { header: null, file };
   const fd = openSync(file, 'r');
-  try { const b = Buffer.alloc(16); readSync(fd, b, 0, 16, 0); return { header: b.toString('latin1').replace(/\0+$/, ''), file }; }
+  try { const b = Buffer.alloc(16); const bytes = readSync(fd, b, 0, 16, 0); return { header: b.subarray(0, bytes).toString('latin1').replace(/\0+$/, ''), bytes, file }; }
   finally { closeSync(fd); }
 }
 
@@ -56,7 +58,10 @@ export function observeControls({ env = process.env, dataDir = DATA_DIR } = {}) 
   return {
     dbHeader: h.header,
     // a SQLCipher / encrypted file does not start with the plain SQLite magic string
-    dbEncryptedAtRest: h.header == null ? null : !/^SQLite format 3/.test(h.header),
+    // an empty or truncated file proves nothing either way (review 2026-12-11): only a full 16-byte header counts
+    dbEncryptedAtRest: h.header == null || !(h.bytes >= 16) ? null : !/^SQLite format 3/.test(h.header),
+    // a written break-glass procedure, if the owner adds one (docs/BREAK-GLASS.md); its absence is an (a)(1) gap
+    emergencyProcedure: safe(() => existsSync(join(REPO_ROOT, 'docs', 'BREAK-GLASS.md')), false),
     receiptChain: chain,
     adminAuditReceipts: safe(() => db.prepare("SELECT COUNT(*) AS n FROM tool_receipts WHERE kind IN ('admin_audit','admin_audit_denied')").get().n, null),
     pairingRequired: uiPairingRequired(env),
@@ -86,7 +91,7 @@ export function hipaaMapping(facts) {
     const gaps = [];
     if (f.dbEncryptedAtRest === false) gaps.push('Encryption and decryption: the SQLite database (data/chandra.db) is not encrypted at rest; only the receipt signing key is wrapped. Use full-disk encryption (BitLocker) on this PC or move to SQLCipher.');
     if (f.dbEncryptedAtRest == null) gaps.push('Encryption and decryption: the database file could not be read, so encryption at rest is unverified.');
-    gaps.push('Emergency access procedure: no written break-glass procedure. The operator secret (data/keys/operator-secret.txt) is the de facto path; document who may use it and how use is reviewed.');
+    if (f.emergencyProcedure !== true) gaps.push('Emergency access procedure: no written break-glass procedure (docs/BREAK-GLASS.md). The operator secret (data/keys/operator-secret.txt) is the de facto path; document who may use it and how use is reviewed.');
     if (f.loopbackTrust && !f.requireApiAuth) gaps.push('Unique user identification: tokenless loopback reads (most GET routes) and the local operator are one shared identity, not a named user. Gating loopback reads is pending the owner\'s decision (docs/THREAT-MODEL.md).');
     gaps.push('Automatic logoff: the page cookie lasts for the browser session and tokens default to ' + (f.patDefaultTtlDays ?? 90) + ' days; there is no idle timeout.');
     add('164.312(a)(1)',
@@ -95,7 +100,9 @@ export function hipaaMapping(facts) {
       [ev('server bind address', `${f.host ?? 'unknown'} (loopback: ${f.loopbackBind ?? 'unknown'})`), ev('UI pairing required', f.pairingRequired ?? 'unknown'),
         ev('token required for every API call (CHANDRA_REQUIRE_API_AUTH=1)', f.requireApiAuth ?? 'unknown'), ev('database file header', f.dbHeader ?? 'unreadable'),
         ev('database encrypted at rest', f.dbEncryptedAtRest ?? 'unknown'), ev('default token lifetime (days)', f.patDefaultTtlDays ?? 'unknown')],
-      gaps, 'gap');   // a required spec (emergency access procedure) has no written procedure
+      // required specs: unique user identification and emergency access; either missing is a gap. Otherwise partial
+      // (automatic logoff and encryption are addressable and still open).
+      gaps, (f.emergencyProcedure !== true || (f.loopbackTrust && !f.requireApiAuth)) ? 'gap' : 'partial');
   }
   // (b) Audit controls
   {
@@ -107,7 +114,8 @@ export function hipaaMapping(facts) {
       'Every tool call, run, approval decision and admin write (and every refused admin write, coalesced) appends an Ed25519-signed SVA-ER/1 receipt to a hash chain (seq + prev_hash) with a signed head anchor kept outside the database, so a deleted, edited or reordered row is detected.',
       ['server/fleet/receipts.js', 'server/mcp/auth.js'],
       [ev('receipt chain verifies (hashes, links, anchor)', ok), ev('chained receipts', f.receiptChain?.length ?? 'unknown'), ev('admin audit receipts (allowed + refused)', f.adminAuditReceipts ?? 'unknown')],
-      gaps, ok ? 'met' : 'gap');
+      // review 2026-12-11: reads of PHI are not audited, so a verifying chain makes this partial, never met
+      gaps, ok ? 'partial' : 'gap');
   }
   // (c)(1) Integrity
   add('164.312(c)(1)',

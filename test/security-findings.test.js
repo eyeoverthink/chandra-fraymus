@@ -123,7 +123,8 @@ test('HTTP: scanning is an admin write; a run-scope token is refused, an admin t
   assert.equal(run.findings, 2);
   const list = await (await call('GET', `/api/security/findings?root=${encodeURIComponent(root)}`, { token: runner })).json();
   assert.equal(list.findings.length, 2);
-  assert.deepEqual(list.statuses.map(s => s.id), ['open', 'accepted_risk', 'fixed', 'false_positive']);
+  assert.deepEqual(list.statuses.map(s => s.id), ['open', 'accepted_risk', 'fixed', 'false_positive', 'suppressed']);
+  assert.equal(list.statuses.find(s => s.id === 'suppressed').scannerOnly, true);
   assert.ok(list.findings.every(f => f.plain?.what));
   const bad = await call('POST', '/api/security/findings/scan', { token: admin, body: { path: join(SCRATCH, 'missing') } });
   assert.equal(bad.status, 400);
@@ -167,4 +168,63 @@ test('HTTP: the HIPAA map is served for the dashboard', async () => {
   const h = await (await call('GET', '/api/security/hipaa', { token: runner })).json();
   assert.equal(h.safeguards.length, 5);
   assert.match(h.spec, /164\.312/);
+});
+
+// ── review 2026-12-11 ────────────────────────────────────────────────────────────────────────────────────────────
+test('findings the precision pass hides are stored as "suppressed" with the reason; a person can reopen them, the scanner cannot override that', () => {
+  const root = seedRepo('hidden', { 'a.js': "function puzzle() { const a = Math.floor(Math.random() * 9); return eval(a.toString() + '+1'); }\nfunction run(x) { return eval(x); }\n" });
+  F.recordScan(root, scanRepo(root, { deps: false }), { by: 'tester' });
+  const hidden = F.listScanFindings({ root, status: 'suppressed' });
+  assert.equal(hidden.length, 1);
+  assert.equal(hidden[0].line, 1);
+  assert.match(hidden[0].suppressedBecause, /constant/);
+  assert.throws(() => F.setFindingStatus(hidden[0].fingerprint, { status: 'suppressed', note: 'hide it please' }, { by: 'v' }), /only the scanner/);
+  const reopened = F.setFindingStatus(hidden[0].fingerprint, { status: 'open', note: 'Math.random is fine but I want a person to look' }, { by: 'vaughn', via: 'token' });
+  assert.equal(reopened.status, 'open');
+  F.recordScan(root, scanRepo(root, { deps: false }), { by: 'tester' });
+  assert.equal(F.getScanFinding(hidden[0].fingerprint).status, 'open', 'a person\'s reopen survives the next scan');
+  assert.equal(F.findingsSummary({ root }).byStatus.suppressed, 0);
+});
+
+test('identical code on two lines is two findings with their own decisions, not one', () => {
+  const line = "app.get('/go', auth, (req, res) => { res.redirect(req.query.next); });";
+  const root = seedRepo('dupes', { 'app.js': `${line}\n${line}\n` });
+  F.recordScan(root, scanRepo(root, { deps: false }), { by: 'tester' });
+  const list = F.listScanFindings({ root });
+  assert.equal(list.length, 2);
+  assert.notEqual(list[0].fingerprint, list[1].fingerprint);
+  F.setFindingStatus(list[0].fingerprint, { status: 'accepted_risk', note: 'internal link list only' }, { by: 'v' });
+  assert.equal(F.getScanFinding(list[1].fingerprint).status, 'open');
+});
+
+test('a reason longer than the cap is refused; a file left out of a scan is not marked gone', () => {
+  const root = seedRepo('cap', { ...VULN, 'b.js': "app.get('/b', auth, (req, res) => { res.redirect(req.query.to); });\n" });
+  F.recordScan(root, scanRepo(root, { deps: false }), { by: 'tester' });
+  const fp = F.listScanFindings({ root }).find(f => f.file === 'b.js').fingerprint;
+  assert.throws(() => F.setFindingStatus(fp, { status: 'accepted_risk', note: 'x'.repeat(F.MAX_NOTE + 1) }, { by: 'v' }), /too long/);
+  F.recordScan(root, scanRepo(root, { deps: false, exclude: ['b.js'] }), { by: 'tester' });
+  assert.equal(F.getScanFinding(fp).present, true, 'excluded, not fixed');
+});
+
+test('secret snippets are masked when stored and served', () => {
+  const root = seedRepo('secret', { 'cfg.js': "const token = jwt.sign(payload, 'hunter2-super-secret-value-123');\nconst stripe = 'sk_live_' + '51HabcdefghijklmnopqrstuvWXYZ0123456789';\n" });
+  F.recordScan(root, scanRepo(root, { deps: false }), { by: 'tester' });
+  const secrets = F.listScanFindings({ root }).filter(f => /secret|credential/.test(f.ruleId));
+  assert.ok(secrets.length >= 1);
+  for (const f of secrets) assert.doesNotMatch(f.snippet, /hunter2-super|abcdefghijklmnop/, f.snippet);
+  const row = db.prepare('SELECT snippet FROM scan_findings WHERE fingerprint = ?').get(secrets[0].fingerprint);
+  assert.doesNotMatch(row.snippet, /hunter2-super/, 'the stored row is masked too');
+  assert.equal(F.safeSnippet('js/hardcoded-secret', "password = 'abcdefgh'"), "password = 'ab***'");
+});
+
+test('HTTP: findings and the HIPAA map are not served to a tokenless loopback caller; a token, or Chandra\'s page, may read', async () => {
+  for (const path of ['/api/security/findings', '/api/security/findings/abc', '/api/security/hipaa']) {
+    const bare = await call('GET', path);
+    assert.equal(bare.status, 403, `${path}: ${await bare.clone().text()}`);
+  }
+  assert.equal((await call('GET', '/api/security/findings', { headers: { cookie: page().cookie } })).status, 403, 'the cookie alone is not the page');
+  assert.equal((await call('GET', '/api/security/findings', { token: runner })).status, 200);
+  assert.equal((await call('GET', '/api/security/findings', { headers: page() })).status, 200);
+  const h = await (await call('GET', '/api/security/hipaa', { headers: page() })).json();
+  assert.ok(h.cachedAt, 'the HIPAA read is cached (verifyChain walks the whole chain)');
 });

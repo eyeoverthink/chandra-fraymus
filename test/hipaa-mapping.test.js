@@ -2,7 +2,8 @@
 // control, the evidence observed when the pack was built, and an honest status (met | partial | gap) with the gaps named.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -56,7 +57,8 @@ test('gaps are named honestly: plaintext SQLite, opt-in PHI sealing, open loopba
 });
 
 test('status follows the observed evidence: a broken receipt chain turns audit controls into a gap', () => {
-  assert.equal(byId(H.hipaaMapping(baseFacts), '164.312(b)').status, 'met');
+  // review 2026-12-11: PHI reads are not audited, so even a verifying chain is only partial, never met
+  assert.equal(byId(H.hipaaMapping(baseFacts), '164.312(b)').status, 'partial');
   const broken = byId(H.hipaaMapping({ ...baseFacts, receiptChain: { ok: false, length: 12, problems: ['x'] } }), '164.312(b)');
   assert.equal(broken.status, 'gap');
   const noPair = byId(H.hipaaMapping({ ...baseFacts, pairingRequired: false }), '164.312(d)');
@@ -97,4 +99,21 @@ test('the signed evidence pack carries the HIPAA map; each safeguard is a signed
   forged.hipaa.safeguards[0].gaps = [];
   writeFileSync(join(out.dir, 'pack.json'), JSON.stringify(forged));
   assert.equal(E.verifyEvidencePackDir(out.dir).ok, false);
+});
+
+test('review 2026-12-11: an empty or truncated database file is "unknown", never "encrypted"; a written break-glass procedure changes (a)(1)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hipaa-hdr-'));
+  try {
+    writeFileSync(join(dir, 'chandra.db'), '');
+    assert.equal(H.observeControls({ dataDir: dir }).dbEncryptedAtRest, null);
+    writeFileSync(join(dir, 'chandra.db'), 'SQLite');
+    assert.equal(H.observeControls({ dataDir: dir }).dbEncryptedAtRest, null);
+    writeFileSync(join(dir, 'chandra.db'), Buffer.alloc(64, 0x7a));
+    assert.equal(H.observeControls({ dataDir: dir }).dbEncryptedAtRest, true, 'a full non-SQLite header reads as encrypted');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const ac = facts => H.hipaaMapping(facts).find(s => s.id === '164.312(a)(1)');
+  assert.equal(ac({ ...baseFacts, emergencyProcedure: false }).status, 'gap');
+  const better = ac({ ...baseFacts, emergencyProcedure: true, requireApiAuth: true });
+  assert.equal(better.status, 'partial');
+  assert.ok(!better.gaps.some(g => /emergency/i.test(g)));
 });

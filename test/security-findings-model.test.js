@@ -64,3 +64,12 @@ test('relative time and the Command Center card line', () => {
   assert.equal(cardSummary({ total: 0, byStatus: { open: 0 }, openBySeverity: {}, lastRun: { at: NOW } }), 'No open findings');
   assert.equal(cardSummary({ total: 5, byStatus: { open: 3 }, openBySeverity: { critical: 1, high: 2, medium: 0, low: 0 }, lastRun: { at: NOW } }), '3 open · 1 critical, 2 high');
 });
+
+test('review 2026-12-11: "Hidden by the scanner" is a filter a person can open, but not a status a person can pick', async () => {
+  const { FILTER_STATUS_ORDER } = await import('../client/src/panels/securityFindings.js');
+  assert.ok(FILTER_STATUS_ORDER.includes('suppressed'));
+  assert.ok(!STATUS_ORDER.includes('suppressed'));
+  assert.equal(statusMeta('suppressed').label, 'Hidden by the scanner');
+  assert.equal(saveCheck({ current: 'suppressed', next: 'suppressed', note: 'keep it hidden' }).ok, false);
+  assert.equal(saveCheck({ current: 'suppressed', next: 'open', note: '' }).ok, true, 'reopening needs no reason');
+});
