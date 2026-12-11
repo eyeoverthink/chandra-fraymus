@@ -21,7 +21,8 @@ export function clinicCountry(agent, env = process.env) {
 }
 import { factsPromptContext } from '../intelligence/facts-service.js';
 import { getActiveFraming, assessSituation, recordOutcome } from '../intelligence/perspective.js';
-import { affectEnabled, affectRunStart, affectRunEnd } from '../affect/hooks.js';
+import { affectEnabled, affectRunStart, affectRunEnd, affectDials } from '../affect/hooks.js';
+import { approvalWith, recallCount, saveDetail } from '../affect/dials.js';
 import { affectPart, personaPart } from '../affect/prompt.js';
 import {
   sealToolResult, sealRefusal, budgetBands, bandDirective,
@@ -196,6 +197,8 @@ const runSeals = new Map();         // runId -> phi seal session (stable placeho
 const inheritedPrivacy = new Map(); // delegated runId -> 'phi' | 'pii' from a private parent
 /** Is affect (server/affect/) on for this agent in this run? Never for a run that inherited privacy. */
 const affectOnFor = (agent, runId) => affectEnabled(agent, { privateRun: inheritedPrivacy.has(runId) });
+/** affect dials read at a run's start (server/affect/dials.js): approvals ask sooner, memory saved and recalled. */
+const runDials = new Map();         // runId -> dials, only for runs with affect on
 const isPrivate = agent => !!privacyMode(agent);
 const trimMap = (m, n = 2000) => { while (m.size > n) m.delete(m.keys().next().value); };
 /** The verified customer / patient id of a run: its subject's `id`, set by whoever started the run (an authenticated
@@ -262,7 +265,7 @@ function autoRemember(agent, runId, task, result) {
   let subject = runSubjectKey(runId);
   if (!subject && (personal(task) || personal(result))) subject = threadScopeKey(runId);
   if (!subject && (personal(task) || personal(result))) return 0;
-  return autoStoreFromCompletion(agent.id, task, result, { subject, storeResult: !untrusted });
+  return autoStoreFromCompletion(agent.id, task, result, { subject, storeResult: !untrusted, detail: saveDetail(runDials.get(runId)) });
 }
 /** A clinical-policy block: one receipt event (rule id only) and one ledger line. */
 function noteClinicalBlock(runId, agent, direction, rule, where = null) {
@@ -297,8 +300,8 @@ function agentTools(agent) {
  *  run's taint: once a run has read untrusted content (web, mail, browser page text, messages, uploads, external MCP
  *  results), every call that could carry data out asks for the rest of the run (round-3 audit P4a: an injected email
  *  had web_search send the customer's card number and address out with no person). */
-const callNeedsApproval = (agent, tool, args, runId = null) => needsApproval(tool, args) || (!!agent && permissionAsks(agent, tool?.name, tool))
-  || (!!runId && isRunTainted(runId) && carriesDataOut(tool, args || {}));
+const callNeedsApproval = (agent, tool, args, runId = null) => approvalWith(needsApproval(tool, args) || (!!agent && permissionAsks(agent, tool?.name, tool))
+  || (!!runId && isRunTainted(runId) && carriesDataOut(tool, args || {})), runId ? runDials.get(runId) : null, tool);
 
 // ── Approved sends carry real values (round-4 audit 2026-12-07, S3b) ─────────────────────────────────────────────────
 // A private run's outbound call keeps its placeholders in the arguments (the model never sees the values, and nothing
@@ -435,13 +438,13 @@ function searchMemories(userId, query, limit = 8) {
 }
 
 /** The system prompt as named parts, in order, so prompt-budget.js can drop optional ones by name when it does not fit. */
-async function systemPromptParts(agent, userId, taskText = '', { subject = null, affect = false } = {}) {
+async function systemPromptParts(agent, userId, taskText = '', { subject = null, affect = false, recall = undefined } = {}) {
   // `context_blocks:` in a manifest keeps only the named parts (rules always): a clinical or ops agent opts out of the
   // mood / consciousness / roster / lineage blocks, and of cross-agent stores that could carry other people's data
   if (Array.isArray(agent.contextBlocks)) {
     const keep = new Set(agent.contextBlocks);
     const parts = [{ id: 'rules', text: agent.systemPrompt || '' }];
-    if (keep.has('memory.agent')) { try { parts.push({ id: 'memory.agent', text: buildPromptContext(agent.id, taskText, { subject, allowGeneral: agent.memoryGeneral !== false }) }); } catch (_) {} }
+    if (keep.has('memory.agent')) { try { parts.push({ id: 'memory.agent', text: buildPromptContext(agent.id, taskText, { subject, allowGeneral: agent.memoryGeneral !== false, relevant: recall }) }); } catch (_) {} }
     if (keep.has('memory.facts')) { try { parts.push({ id: 'memory.facts', text: factsPromptContext(taskText) }); } catch (_) {} }
     if (keep.has('memory.glossary')) { try { parts.push({ id: 'memory.glossary', text: glossaryBlock(taskText) }); } catch (_) {} }
     if (keep.has('roster')) { const r = agentRoster(agent.id); parts.push({ id: 'roster', text: r ? `\n\nAvailable agents for delegation:\n${r}` : '' }); }
@@ -519,7 +522,7 @@ async function systemPromptParts(agent, userId, taskText = '', { subject = null,
   let agentMemBlock = '', factsBlock = '', glossBlock = '';
   try {
     // only this run's subject's memories (and subject-less ones the manifest allows): no other patient's or customer's
-    agentMemBlock = buildPromptContext(agent.id, taskText, { subject, allowGeneral: agent.memoryGeneral !== false });
+    agentMemBlock = buildPromptContext(agent.id, taskText, { subject, allowGeneral: agent.memoryGeneral !== false, relevant: recall });
   } catch (_) {}
   // Known facts: what is currently true about the things this task names (replaced versions are not shown)
   try { factsBlock = factsPromptContext(taskText); } catch (e) { console.error('fleet facts block:', e.message); }
@@ -642,7 +645,8 @@ const AGENT_REPLY_TOKENS = 2048;
  * prompt is recorded (fleet_prompt_trims, ledger, broadcast) so what the model did not see is visible.
  */
 async function fittedPrompt({ agent, userId, taskText = '', tail = '', history, tools = [], selected = null, model = null, runId, step }) {
-  const parts = await systemPromptParts(agent, userId, taskText, { subject: memoryScopeKey(runId), affect: affectOnFor(agent, runId) });
+  const dials = runDials.get(runId);
+  const parts = await systemPromptParts(agent, userId, taskText, { subject: memoryScopeKey(runId), affect: affectOnFor(agent, runId), recall: dials ? recallCount(dials) : undefined });
   let ctx = null;
   try { ctx = (await promptContext({ model: model || null }))?.ctx ?? null; } catch (e) { console.error('fleet: prompt context:', e.message); }
   const fit = fitPrompt({ parts, tail, history, tools, selected, budgetTokens: promptBudget(ctx, AGENT_REPLY_TOKENS) });
@@ -1140,6 +1144,11 @@ async function driveRun(runId, depth = 0) {
     // the person's message as Heart read it (the same reading, no second analysis)
     if (step === 0 && !(run.steps > 0) && affectOnFor(agent, runId) && !privateAgent && !clinical) {
       affectRunStart(agent, { runId, userId, task: typeof lastUser?.content === 'string' ? lastUser.content : '', reading: feeling });
+    }
+    // the run's dials, read once (after the start feelings, or when a resumed run first steps again)
+    if (!runDials.has(runId) && affectOnFor(agent, runId) && !privateAgent && !clinical) {
+      const d = affectDials(agent.id);
+      if (d) { runDials.set(runId, d); trimMap(runDials); }
     }
 
     const tools = offeredTools(baseTools, permitted, runId, agent).filter(t => !skillFallback || t.name !== skillFallback.tool);

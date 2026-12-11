@@ -6,7 +6,7 @@
 // Off by default. On per agent with `affect: on` in its manifest, or for every agent with CHANDRA_AFFECT=1; `affect: off`
 // always wins. Never for a private (pii/phi) or clinical agent, nor for a run that inherited privacy: a marker keeps the
 // task's words. An agent with `context_blocks:` gets it only when the list names `affect`.
-import { applyAffect, recallFeeling } from './store.js';
+import { applyAffect, recallFeeling, loadAffect } from './store.js';
 import { runOutcomeEvent, userMessageEvent, gutFeelingEvent } from './appraiser.js';
 
 /** Is affect on for this agent (and this run)? `privateRun`: the run inherited privacy from its parent. */
@@ -15,6 +15,11 @@ export function affectEnabled(agent, { privateRun = false, env = process.env } =
   if (agent.privacy === 'pii' || agent.privacy === 'phi' || agent.policy === 'clinical') return false;
   if (Array.isArray(agent.contextBlocks) && !agent.contextBlocks.includes('affect')) return false;
   return agent.affect === true || env.CHANDRA_AFFECT === '1';
+}
+
+/** The agent's behaviour dials now (engine.js DIAL_NAMES), read-only, or null when they cannot be read. */
+export function affectDials(agentId) {
+  try { return loadAffect(agentId).affect.dials(); } catch (e) { console.error(`affect dials (${agentId}):`, e.message); return null; }
 }
 
 /** A run's terminal status -> the appraiser's terms, or null when the run did not end in a way worth feeling. */
