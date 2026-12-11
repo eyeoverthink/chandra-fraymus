@@ -32,7 +32,7 @@ for (const col of ['tier TEXT', 'tier_reason TEXT', 'original_severity TEXT']) {
 // rows stored as 'suppressed' by the first review round are put back in the list, in the likely-safe tier
 db.exec(`UPDATE scan_findings SET tier = '${LIKELY_SAFE}', tier_reason = COALESCE(tier_reason, status_note), status = 'open' WHERE status = 'suppressed'`);
 // round 18: a second reviewer for burying a critical/high, and the skipped-file list of each run
-for (const col of ['review_state TEXT', 'confirmed_by TEXT', 'confirmed_via TEXT', 'confirmed_at INTEGER', 'confirm_note TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
+for (const col of ['review_state TEXT', 'confirmed_by TEXT', 'confirmed_via TEXT', 'confirmed_at INTEGER', 'confirm_note TEXT', 'sink_key TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
 for (const col of ['skipped_count INTEGER', 'skipped_list TEXT', 'skipped_by_reason TEXT', 'coverage TEXT']) { try { db.exec(`ALTER TABLE scan_runs ADD COLUMN ${col}`); } catch { /* already there */ } }
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
@@ -138,6 +138,7 @@ Object.assign(PLAIN, {
   'iac/unencrypted-storage': P('Cloud storage is created without encryption at rest.', 'A copied disk or backup can be read by whoever gets it.', 'Turn on encryption at rest for the storage.'),
   'iac/open-ingress': P('A firewall rule lets the whole internet connect.', 'Services meant to be private can be reached and attacked by anyone.', 'Limit the rule to the addresses that need it.'),
   'iac/privileged-container': P('A container is given full control of the computer it runs on.', 'If the app is broken into, the attacker controls the whole machine and every other container on it.', 'Remove privileged mode and run the container as a normal user.'),
+  'iac/host-path-mount': P('A container is given direct access to files on the machine it runs on.', 'If the app is broken into, the attacker can read or change the machine itself, or every other container on it.', 'Remove the host folder mount and use a storage volume or a secret instead.'),
   'iac/unpinned-image': P('A container is built from an image tagged "latest" or with no version.', 'A changed or compromised image can slip into the next build without anyone noticing.', 'Pin the image to an exact version or digest.'),
   'iac/actions-expression-injection': P('A build pipeline step pastes text from a pull request or issue straight into a command.', 'Anyone who opens a pull request can run commands in your pipeline and steal its secrets.', 'Have a developer pass the text through an environment variable instead of pasting it into the command.'),
   'iac/actions-untrusted-checkout': P('A privileged build pipeline runs code from an outside pull request.', 'Outside code can run with the pipeline\'s write access and secrets.', 'Run outside pull requests in a separate pipeline without secrets.'),
@@ -211,13 +212,13 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
       const snippet = safeSnippet(f.ruleId, f.snippet);
       const old = db.prepare('SELECT status FROM scan_findings WHERE fingerprint = ?').get(fp);
       if (!old) {
-        db.prepare(`INSERT INTO scan_findings (fingerprint, root, rule_id, severity, file, line, message, snippet, first_seen, last_seen, last_run_id, present, status, tier, tier_reason, original_severity)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', ?, ?, ?)`).run(fp, rootN, f.ruleId, f.severity || 'medium', f.file, f.line, String(f.message || '').slice(0, 500), snippet, at, at, id, tier, reason, orig);
+        db.prepare(`INSERT INTO scan_findings (fingerprint, root, rule_id, severity, file, line, message, snippet, first_seen, last_seen, last_run_id, present, status, tier, tier_reason, original_severity, sink_key)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', ?, ?, ?, ?)`).run(fp, rootN, f.ruleId, f.severity || 'medium', f.file, f.line, String(f.message || '').slice(0, 500), snippet, at, at, id, tier, reason, orig, f.sinkKey ?? null);
         event(fp, null, 'open', isLikely ? `found by scan ${id}; likely safe: ${reason}` : `found by scan ${id}`, 'scanner', null, at);
         continue;
       }
-      db.prepare('UPDATE scan_findings SET severity = ?, line = ?, message = ?, snippet = ?, last_seen = ?, last_run_id = ?, present = 1, tier = ?, tier_reason = ?, original_severity = ? WHERE fingerprint = ?')
-        .run(f.severity || 'medium', f.line, String(f.message || '').slice(0, 500), snippet, at, id, tier, reason, orig, fp);
+      db.prepare('UPDATE scan_findings SET severity = ?, line = ?, message = ?, snippet = ?, last_seen = ?, last_run_id = ?, present = 1, tier = ?, tier_reason = ?, original_severity = ?, sink_key = ? WHERE fingerprint = ?')
+        .run(f.severity || 'medium', f.line, String(f.message || '').slice(0, 500), snippet, at, id, tier, reason, orig, f.sinkKey ?? null, fp);
       if (old.status === 'fixed') {
         db.prepare("UPDATE scan_findings SET status = 'open', status_note = ?, status_by = 'scanner', status_via = NULL, status_at = ?, review_state = NULL WHERE fingerprint = ?").run(`still present in scan ${id}`, at, fp);
         event(fp, 'fixed', 'open', `marked fixed, but scan ${id} still finds it`, 'scanner', null, at);
@@ -225,12 +226,15 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
     }
     // only files this scan actually analysed can say a finding is gone (an exclude or a timeout is not "fixed")
     const scanned = Array.isArray(result.scannedFiles) ? new Set(result.scannedFiles) : null;
-    const rows = db.prepare('SELECT fingerprint, file, rule_id, line, status, review_state, tier FROM scan_findings WHERE root = ? AND present IN (1, 2)').all(rootN);
+    const rows = db.prepare('SELECT fingerprint, file, rule_id, line, status, review_state, tier, sink_key FROM scan_findings WHERE root = ? AND present IN (1, 2)').all(rootN);
     const mark = db.prepare('UPDATE scan_findings SET present = 0 WHERE fingerprint = ?');
     // round 19 (F1): a main-list finding that is gone only because the same rule now sees the line as sanitized (likely
     // safe, within 3 lines) did not vanish through a code fix the scanner can prove: it stays counted, "not present:
     // pending second review" (present = 2), until two different named admins close it
-    const twinOf = (r) => r.tier !== LIKELY_SAFE && items.find(f => f.tier === LIKELY_SAFE && f.ruleId === r.rule_id && f.file === r.file && Math.abs((f.line || 0) - r.line) <= 3);
+    // review r19: matched by the sink's identity (rule + file + sink call + request source), however far it moved;
+    // findings stored without a sink key (older scans, config/IaC rules) fall back to a 3-line window
+    const twinOf = (r) => r.tier !== LIKELY_SAFE && items.find(f => f.tier === LIKELY_SAFE && f.ruleId === r.rule_id && f.file === r.file
+      && (r.sink_key && f.sinkKey ? f.sinkKey === r.sink_key : Math.abs((f.line || 0) - r.line) <= 3));
     const pend = db.prepare('UPDATE scan_findings SET present = 2 WHERE fingerprint = ?');
     // a "fixed" claim waiting for evidence is settled by this rescan: it covered the file and no longer sees the finding
     const verify = db.prepare("UPDATE scan_findings SET review_state = 'rescan-verified' WHERE fingerprint = ? AND status = 'fixed' AND review_state = 'pending'");

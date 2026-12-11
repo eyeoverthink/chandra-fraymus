@@ -75,6 +75,8 @@ export const RULES = [
     'Restrict ingress to known address ranges or a load balancer.', ['iac']),
   R('iac/privileged-container', 'high', 'CWE-250', 'PrivilegedContainer', 'A container runs privileged, allows privilege escalation or shares host namespaces.',
     'Drop privileged mode, set allowPrivilegeEscalation: false, run as a non-root user.', ['iac']),
+  R('iac/host-path-mount', 'high', 'CWE-250', 'HostPathMount', 'A pod mounts a path of the node through hostPath ("/", the runtime socket, /etc ...).',
+    'Use a PersistentVolume or a ConfigMap/Secret instead of hostPath; never mount "/" or the container runtime socket.', ['iac']),
   R('iac/unpinned-image', 'low', 'CWE-1357', 'UnpinnedImage', 'A container image is :latest or has no tag.',
     'Pin images to a version tag, or better, a sha256 digest.', ['iac']),
   R('iac/actions-expression-injection', 'high', 'CWE-78', 'ActionsExpressionInjection', 'A GitHub Actions run: step expands attacker-controlled event text (PR title, issue body, branch name).',

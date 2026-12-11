@@ -9,6 +9,7 @@
 //  - not tracked: values that cross files, stored data read back from a database, object property flow, aliasing of
 //    `req` itself. Findings are leads for a person, not proof.
 import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepare, lineIndex, matching, splitArgs, statementEnd, enclosingBlockEnds, shannonEntropy } from './lexer.js';
@@ -62,6 +63,49 @@ function identityBody(params, body) {
   b = b.replace(/^\(|\)$/g, '').trim();
   return new RegExp(`^(?:${e}|String\\(\\s*${e}\\s*\\)|\`\\$\\{${e}\\}\`|${e}\\.toString\\(\\)|${e}\\.trim\\(\\)|${e}\\s*\\+\\s*(['"])\\1|(['"])\\2\\s*\\+\\s*${e}|${e}\\s*\\?\\?\\s*(['"])\\3|${e}\\s*\\|\\|\\s*(['"])\\4)$`).test(b);
 }
+// ---------- hand-written escapers, judged by behaviour (review r19) ----------
+const ESC_PROBE = `<a href="x" onx='y'>&;|$\`id\`(1)../\\`;
+// identifiers a pure string escaper may use; anything else (this, require, process, constructor, new, loops, globals)
+// means the body is not run at all
+const ESC_ALLOWED = new Set(['String', 'return', 'const', 'let', 'var', 'if', 'else', 'typeof', 'function', 'null', 'undefined', 'true', 'false',
+  'replace', 'replaceAll', 'split', 'join', 'map', 'toString', 'trim', 'toLowerCase', 'toUpperCase', 'slice', 'substring', 'length', 'charAt', 'charCodeAt',
+  'codePointAt', 'indexOf', 'includes', 'string', 'number', 'in', 'of', 'filter']);
+/** Module-level literal tables the body names (`const MAP = { '<': '&lt;' }`), as declaration text, or '' if any is not literal. */
+function tableDecls(code, flat, body) {
+  const out = [];
+  for (const id of new Set([...prepare(body).flat.matchAll(/(?<![\w$.])([A-Z_$][\w$]*)\s*\[/g)].map(m => m[1]))) {
+    if (!constTable(code, flat, id)) continue;
+    const d = new RegExp(`\\bconst\\s+${id.replace(/\$/g, '\\$')}\\s*=\\s*`).exec(flat);
+    if (d) out.push(code.slice(d.index, statementEnd(flat, d.index + d[0].length)).replace(/;?\s*$/, ';'));
+  }
+  return out.join('\n');
+}
+/** Run a candidate escaper on ESC_PROBE in an empty vm context (screened source, 50 ms). Returns { ctx, label } or null. */
+function probeEscaper(params, body, tables = '') {
+  const src = String(body);
+  if (src.length > 4000 || tables.length > 4000) return null;
+  const p = prepare(`${tables}\n${src}`);
+  if (/constructor|prototype|__proto__|__define|__lookup/.test(p.code)) return null;   // also inside string literals
+  const locals = new Set(String(params || '').split(',').map(x => x.trim().replace(/[=:].*$/s, '').replace(/^\(|\)$/g, '').trim()).filter(Boolean));
+  for (const m of p.flat.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g)) locals.add(m[1]);
+  for (const m of p.flat.matchAll(/\(([^()]*)\)\s*=>|([A-Za-z_$][\w$]*)\s*=>/g)) for (const x of (m[1] ?? m[2] ?? '').split(',')) locals.add(x.trim().replace(/[=:].*$/s, '').trim());
+  for (const m of p.flat.matchAll(/(?<![\w$.'"`])([A-Za-z_$][\w$]*)/g)) {
+    const id = m[1];
+    if (/^_+$/.test(id)) continue;                                   // masked string / regex text
+    if (!ESC_ALLOWED.has(id) && !locals.has(id)) return null;
+  }
+  if (/\b(?:while|for|do|new|this|import|eval|with|class|async|await|yield)\b/.test(p.flat)) return null;
+  const fn = /^\s*\{/.test(src) ? `(function(${[...String(params || '').split(',').map(x => x.trim()).filter(Boolean)].join(',')})${src})` : `(function(${String(params || '').replace(/^\(|\)$/g, '')}){return (${src});})`;
+  let got;
+  try { got = runInNewContext(`'use strict';\n${tables}\n${fn}(${JSON.stringify(ESC_PROBE)})`, Object.create(null), { timeout: 50, microtaskMode: 'afterEvaluate' }); } catch { return null; }
+  if (typeof got !== 'string') return null;
+  const htmlSafe = !/[<>"']/.test(got) && !/&(?!(?:#\d+|#x[0-9a-f]+|[a-z]+);)/i.test(got);
+  const plain = !/[<>"'&;|$`()\\/\s]/.test(got) && !got.includes('..');
+  if (plain) return { ctx: 'all', label: 'which (run on a probe) keeps only plain characters' };
+  if (htmlSafe) return { ctx: ['xss'], label: 'which (run on a probe) encodes all of & < > " \'' };
+  return null;
+}
+
 /**
  * Per file: name -> sanitizer family, resolving user-defined sanitize*() / escape*() through this file and the
  * cross-file definition index. Unknown or identity bodies return null (never a sanitizer).
@@ -95,9 +139,13 @@ function makeSanitizerClassifier(code, flat, model, relPath) {
           const k = knownSanitizer(cm[1]) || (SAN_NAMEISH.test(cm[1]) ? classify(cm[1], depth + 1) : null);
           if (k) { out = { ctx: k.ctx, label: `${name}(), which calls ${cm[1]}` }; break; }
         }
-        // hand-written escapers: an allow-list replace (`/[^a-z0-9_-]/g`) keeps only safe characters; an entity replace escapes HTML
-        if (!out && /\.replace\s*\(\s*\/\[\^[\w\s\\.-]*\]\+?\/g\w*\s*,\s*(['"`])\1\s*\)/.test(body)) out = { ctx: 'all', label: `${name}(), an allow-list replace that keeps only plain characters` };
-        else if (!out && /&(?:amp|lt|gt|quot|#0?39|#x27);/.test(body) && /\.replace\s*\(/.test(body)) out = { ctx: ['xss'], label: `${name}(), a hand-written HTML escaper` };
+        // review r19: a hand-written escaper is judged by what it DOES to a probe string (screened, then run in an
+        // empty context with a time limit); a body that cannot be run that way is unknown and ranks nothing
+        if (!out) {
+          const tables = local ? tableDecls(code, flat, body) : '';
+          const got = probeEscaper(d.params, body, tables);
+          if (got) out = { ctx: got.ctx, label: `${name}(), ${got.label}` };
+        }
       }
     } else {
       // no body in the scanned code (a package import, or not defined here): only a known library sanitizer counts
@@ -424,8 +472,21 @@ export function analyzeSource(relPath, text, opts = {}) {
     const line = li.lineOf(pos);
     const lineText = text.slice(li.starts[line - 1], li.starts[line] ?? text.length).replace(/\r?\n$/, '');
     // secret rules never carry the raw literal: the snippet is stored and served by the findings dashboard
-    return { ruleId, line, col: li.colOf(pos), message, snippet: SECRET_RULE_IDS.has(ruleId) ? redact(lineText.trim()) : lineText.trim().slice(0, 200), ...extra };
+    return { ruleId, line, col: li.colOf(pos), message, snippet: SECRET_RULE_IDS.has(ruleId) ? redact(lineText.trim()) : lineText.trim().slice(0, 200), sinkKey: sinkKeyAt(pos), ...extra };
   };
+  /**
+   * Review r19: the identity of a sink, independent of its line and of any wrapper around the value: the call (or
+   * assignment target) at the finding plus the request sources in its statement (or, without one, the plain
+   * identifiers it uses). A finding that vanishes while a finding with the same rule and sink key remains (ranked
+   * likely safe) stays "pending second review".
+   */
+  function sinkKeyAt(pos) {
+    const callee = (flat.slice(pos, pos + 120).match(/^(?:new\s+)?((?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*)/) || [])[1]?.replace(/\s+/g, '') || '';
+    const end = statementEnd(flat, pos); const seg = flat.slice(pos, Math.min(end, pos + 2000)); const segCode = code.slice(pos, pos + seg.length);
+    const srcs = [...new Set([...segCode.matchAll(new RegExp(`(?:${SOURCE_RE.source})(?:\\??\\.[A-Za-z_$][\\w$]*|\\[[^\\]\\n]{1,60}\\])*`, 'g'))].map(m => m[0].replace(/\s+/g, '')))].sort();
+    const ids = srcs.length ? srcs : [...new Set([...seg.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)(?![\w$]*\s*\()/g)].map(m => m[1]).filter(x => x !== callee.split('.')[0] && !/^_+$/.test(x)))].sort().slice(0, 12);
+    return `${callee}|${ids.join(',')}`;
+  }
   const push = (ruleId, pos, message, extra = {}) => { findings.push(make(ruleId, pos, message, extra)); };
   /** A finding the precision pass drops: kept in `suppressed` with the reason, so a person can still look. */
   const suppress = (ruleId, pos, message, reason, extra = {}) => { suppressed.push({ ...make(ruleId, pos, message, extra), suppressedBecause: reason }); };
@@ -1157,6 +1218,8 @@ export function analyzeConfig(relPath, text) {
     const name = m[1]; const val = (m[2] ?? m[3] ?? m[4] ?? '').trim();
     if (!SECRET_NAME.test(name) || /(?:^|[_.-])(?:path|file|dir|url|uri|header|name|label|type|field|env|id|length|expiry|ttl|enabled|required|min|max|ref|arn)$/i.test(name)) continue;
     if (val.length < 4 || PLACEHOLDER.test(val) || /^\$|^\{\{|^<|^%|^process\.env|^env\.|^var\.|^local\.|^data\.|^module\./i.test(val) || /^(?:true|false|null|yes|no|\d+)$/i.test(val)) continue;
+    // review r19: a package manifest maps package names ("jsonwebtoken", "passport-token") to version ranges, not secrets
+    if (/(?:^|\/)(?:package|package-lock|composer|bower)\.json$/i.test(relPath) && /^(?:[\^~<>=v\s]*\d+(?:\.(?:\d+|x|\*))*(?:[-+][\w.-]+)?(?:\s*(?:\|\||-|\s)\s*[\^~<>=v]*\d[\w.*+-]*)*|\*|x|latest|next|(?:workspace|npm|file|link|portal|patch|catalog|git(?:\+\w+)?|github|https?):.*)$/i.test(val)) continue;
     findings.push({ ruleId: 'config/hardcoded-credential', line: i + 1, col: 1, message: `Literal value assigned to "${name}".`, snippet: `${name}: ${val.length >= 10 ? val.slice(0, 2) + '***' : '***'}` });
   }
   const keys = [];

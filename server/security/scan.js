@@ -5,7 +5,7 @@ import { readdirSync, lstatSync, readFileSync, existsSync, openSync, readSync, c
 import { join, relative, sep, resolve, extname, basename, posix } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { analyzeSource } from './analyze.js';
-import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, POLY_LANG } from './analyze-more.js';
+import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, terraformOpenVars, POLY_LANG } from './analyze-more.js';
 import { buildAuthModel, gateBehaviour, credentialGate } from './auth-model.js';
 import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
@@ -312,13 +312,14 @@ export function scanRepo(root, opts = {}) {
   let analysed = 0; let failures = 0; let timedOut = false;
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
   const analysedFiles = [];
+  const tfOpenVars = terraformOpenVars(files.filter(f => f.config && f.text && /\.(?:tf|tfvars|hcl)$/i.test(f.rel)).map(f => [f.rel, f.text]));
   for (const f of files) {
     if (f.unreadable || f.noScript) continue;
     if (timedOut || Date.now() - started > budget) { timedOut = true; if (!f.secretsOnly) skipLater(f.rel, `time budget of ${budget} ms reached before this file was analysed`, 'time budget reached'); continue; }
     const text = (f.config || f.poly || f.template || f.secretsOnly) ? f.text : texts.get(f.rel);
     if (text === undefined) continue;
     try {
-      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget });
+      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget });
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
@@ -334,8 +335,9 @@ export function scanRepo(root, opts = {}) {
   if (opts.history !== false) {
     const cache = new Map();
     const currentText = (rel) => { if (cache.has(rel)) return cache.get(rel); let t = null; try { const p = join(abs, rel); if (existsSync(p) && lstatSync(p).size <= MAX_BYTES) t = readFileSync(p, 'utf8'); } catch { /* gone */ } cache.set(rel, t); return t; };
-    history = scanGitHistory(abs, { currentText, timeoutMs: Math.max(2_000, Math.min(20_000, budget - (Date.now() - started))) });
+    history = scanGitHistory(abs, { currentText, maxCommits: opts.historyMaxCommits ?? 1000, timeoutMs: Math.max(2_000, Math.min(20_000, budget - (Date.now() - started))) });
     if (history.note) notes.push(history.note);
+    for (const s of history.skipped || []) skipLater(s.file, s.reason, s.key);
     findings.push(...history.findings);
     for (const f of history.files) if (!scannedFiles.includes(f)) scannedFiles.push(f);
   }

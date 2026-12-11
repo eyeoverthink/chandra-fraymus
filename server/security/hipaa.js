@@ -224,6 +224,7 @@ export const RULE_TO_HIPAA = {
   'iac/unencrypted-storage': [['164.312(a)(1)', 'Encryption and decryption (storage not encrypted at rest)']],
   'iac/open-ingress': [['164.312(a)(1)', 'Access control (ingress open to 0.0.0.0/0)'], ['164.312(e)(1)', 'Transmission security']],
   'iac/privileged-container': [['164.312(a)(1)', 'Access control (container can take over the host)'], ['164.312(c)(1)', 'Integrity']],
+  'iac/host-path-mount': [['164.312(a)(1)', 'Access control (container reaches the node files)'], ['164.312(c)(1)', 'Integrity']],
   'iac/unpinned-image': [['164.312(c)(1)', 'Integrity (unpinned base image)']],
   'iac/actions-expression-injection': [['164.312(c)(1)', 'Integrity (build pipeline taken over)'], ['164.312(d)', 'Person or entity authentication (pipeline secrets exposed)']],
   'iac/actions-untrusted-checkout': [['164.312(c)(1)', 'Integrity (untrusted code in a privileged workflow)']],

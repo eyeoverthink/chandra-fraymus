@@ -9,6 +9,8 @@
 //  - Known-format secrets in any other text file, and in git history (bounded `git log -p`, offline).
 // Read-only, no network. Findings are leads, not proof.
 import { spawnSync } from 'node:child_process';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { analyzeConfig, knownKeys, redact, scanSecretsInText, LOCAL_HOST, PHI_WORDS } from './analyze.js';
 import { lineIndex } from './lexer.js';
 
@@ -29,7 +31,28 @@ function tlsConfig(lines, out) {
 }
 
 // ---------- IaC ----------
-function terraform(lines, out) {
+/**
+ * Review r19: Terraform variables whose default (or .tfvars value) is the whole internet, so `cidr_blocks =
+ * [var.admin_cidr]` inside an ingress rule is judged with the value it resolves to. texts: [[rel, text]].
+ */
+export function terraformOpenVars(texts) {
+  const open = new Set();
+  for (const [rel, text] of texts) {
+    if (/\.tfvars$/i.test(rel)) { for (const m of text.matchAll(/^\s*([A-Za-z_][\w-]*)\s*=\s*(.+)$/gm)) if (/"(?:0\.0\.0\.0\/0|::\/0)"/.test(m[2])) open.add(m[1]); continue; }
+    if (!/\.(?:tf|hcl)$/i.test(rel)) continue;
+    let cur = null, depth = 0;
+    for (const line of text.split('\n')) {
+      const v = line.match(/^\s*variable\s+"([^"]+)"\s*\{/); if (v) { cur = v[1]; depth = 0; }
+      if (cur) {
+        depth += (line.match(/\{/g) || []).length - (line.match(/\}/g) || []).length;
+        if (/^\s*default\s*=/.test(line) && /"(?:0\.0\.0\.0\/0|::\/0)"/.test(line)) open.add(cur);
+        if (depth <= 0 && !v) cur = null;
+      }
+    }
+  }
+  return open;
+}
+function terraform(lines, out, openVars = new Set()) {
   let block = []; // stack of block names
   lines.forEach((line, i) => {
     const t = line.replace(/#.*$/, '').replace(/\/\/.*$/, '');
@@ -38,7 +61,9 @@ function terraform(lines, out) {
     if (/\b(?:block_public_acls|block_public_policy|ignore_public_acls|restrict_public_buckets)\s*=\s*false\b/.test(t)) out.push(at('iac/public-storage', i + 1, 'A public-access block on a bucket is turned off.', { severity: 'medium' }));
     if (/\bpublicly_accessible\s*=\s*true\b/.test(t)) out.push(at('iac/public-database', i + 1, 'A database instance is publicly accessible from the internet (164.312(a)(1)).'));
     if (/\b(?:storage_encrypted|encrypted|encryption_enabled|kms_encrypted)\s*=\s*false\b/.test(t)) out.push(at('iac/unencrypted-storage', i + 1, 'Storage is created without encryption at rest (164.312(a)(2)(iv) encryption and decryption).'));
-    if (/(?:"0\.0\.0\.0\/0"|"::\/0")/.test(t) && (block.includes('ingress') || /ingress/.test(lines.slice(Math.max(0, i - 8), i + 1).join('\n')) && !/egress/.test(lines.slice(Math.max(0, i - 3), i + 1).join('\n')))) out.push(at('iac/open-ingress', i + 1, 'An ingress rule admits the whole internet (0.0.0.0/0): restrict it to known addresses (164.312(a)(1), (e)(1)).'));
+    const viaVar = [...t.matchAll(/\bvar\.([A-Za-z_][\w-]*)/g)].map(m => m[1]).find(n => openVars.has(n) && /(?:cidr|source_ranges|ip_range|prefix)/i.test(t));
+    if (viaVar && (block.includes('ingress') || /ingress/.test(lines.slice(Math.max(0, i - 8), i + 1).join('\n')) && !/egress/.test(lines.slice(Math.max(0, i - 3), i + 1).join('\n')))) out.push(at('iac/open-ingress', i + 1, `An ingress rule admits the whole internet through var.${viaVar}, whose value is 0.0.0.0/0: restrict it to known addresses (164.312(a)(1), (e)(1)).`));
+    else if (/(?:"0\.0\.0\.0\/0"|"::\/0")/.test(t) && (block.includes('ingress') || /ingress/.test(lines.slice(Math.max(0, i - 8), i + 1).join('\n')) && !/egress/.test(lines.slice(Math.max(0, i - 3), i + 1).join('\n')))) out.push(at('iac/open-ingress', i + 1, 'An ingress rule admits the whole internet (0.0.0.0/0): restrict it to known addresses (164.312(a)(1), (e)(1)).'));
     const closes = (t.match(/\}/g) || []).length - (t.match(/\{/g) || []).length + (open ? 1 : 0);
     for (let k = 0; k < closes; k++) block.pop();
   });
@@ -68,6 +93,11 @@ function containerYaml(lines, out, rel) {
     if (/^\s*(?:hostNetwork|hostPID|hostIPC)\s*:\s*true\b/.test(line)) out.push(at('iac/privileged-container', i + 1, 'A pod shares the host network or process namespace.', { severity: 'medium' }));
     const im = line.match(/^\s*(?:-\s*)?image\s*:\s*['"]?([^\s'"#]+)/);
     if (im && !im[1].includes('$') && !im[1].includes('@sha256:') && (/:latest$/i.test(im[1]) || !/:[^/]+$/.test(im[1]))) out.push(at('iac/unpinned-image', i + 1, `The image ${im[1]} is not pinned to a version (or is :latest).`));
+    // review r19: a hostPath volume mounts the node's own files; "/" or the container runtime socket is the whole node
+    if (/^\s*hostPath\s*:\s*$/.test(line)) for (let k = i + 1; k <= Math.min(lines.length - 1, i + 3); k++) {
+      const hp = lines[k].match(/^\s*path\s*:\s*['"]?([^\s'"#]+)/);
+      if (hp) { const crit = /^\/$|docker\.sock|containerd\.sock|crio\.sock|^\/(?:etc|proc|sys|root|boot|var\/run|run|var\/lib\/kubelet|home)\b/.test(hp[1]); out.push(at('iac/host-path-mount', k + 1, `A pod mounts the node's ${hp[1] === '/' ? 'whole file system ("/")' : `path ${hp[1]}`} through hostPath: a compromise of the container reaches the node.`, crit ? {} : { severity: 'medium' })); break; }
+    }
     // Kubernetes env shape: - name: DB_PASSWORD  /  value: "literal"
     const nm = line.match(/^\s*-\s*name\s*:\s*['"]?([A-Za-z_][\w.-]*)['"]?\s*$/);
     if (nm && /(?:secret|passw|token|api[_-]?key|private[_-]?key|credential)/i.test(nm[1])) {
@@ -87,7 +117,8 @@ function actions(lines, out) {
   const prt = lines.some(l => /\bpull_request_target\b/.test(l));
   lines.forEach((line, i) => {
     const ind = line.match(/^\s*/)[0].length;
-    const run = line.match(/^(\s*)(?:-\s*)?run\s*:\s*(.*)$/);
+    // run: (a shell) and script: (actions/github-script, JavaScript) both turn expanded event text into code
+    const run = line.match(/^(\s*)(?:-\s*)?(?:run|script)\s*:\s*(.*)$/);
     if (run) { inRun = i; runIndent = ind; if (ACTIONS_TAINT.test(run[2])) out.push(at('iac/actions-expression-injection', i + 1, 'A workflow step puts attacker-controlled event text (a PR title, an issue body, a branch name) straight into a shell command: anyone who opens a PR can run commands with the workflow\'s secrets. Pass it through an env variable instead.')); return; }
     if (inRun >= 0 && line.trim() && ind > runIndent) { if (ACTIONS_TAINT.test(line)) out.push(at('iac/actions-expression-injection', i + 1, 'Attacker-controlled event text inside a multi-line run: script (shell injection with the workflow\'s secrets).')); return; }
     if (line.trim() && ind <= runIndent) inRun = -1;
@@ -96,11 +127,11 @@ function actions(lines, out) {
 }
 
 /** Config / IaC file: secrets (analyzeConfig) + the IaC rules for its type + TLS facts. */
-export function analyzeConfigFile(rel, text) {
+export function analyzeConfigFile(rel, text, { tfOpenVars = new Set() } = {}) {
   const lines = text.split('\n');
   const base = rel.split('/').pop();
   const out = [];
-  if (/\.(?:tf|tfvars|hcl)$/i.test(base)) terraform(lines, out);
+  if (/\.(?:tf|tfvars|hcl)$/i.test(base)) terraform(lines, out, tfOpenVars);
   if (/^(?:Dockerfile|Containerfile)(?:\..+)?$|\.dockerfile$/i.test(base)) dockerfile(lines, out);
   if (/\.ya?ml$/i.test(base)) containerYaml(lines, out, rel);
   tlsConfig(lines, out);
@@ -196,6 +227,7 @@ export function analyzePoly(rel, text, lang) {
   const names = (s) => [...tainted].some(n => new RegExp(`(?<![\\w.])${n}(?![\\w])`).test(s));
   const isT = (s) => src.test(s) || names(s);
   const built = new Map(); // variable -> statement text, for SQL built in a variable and executed later
+  const constIds = new Set([...text.matchAll(/^([A-Za-z_]\w*)\s*=\s*(['"])[^'"\n{}]*\2\s*$/gm)].map(m => m[1]));
   for (let r = 0; r < 3; r++) for (const st of sts) { const m = st.text.match(assignRe); if (m && isT(m[2])) for (const n of m[1].split(',')) tainted.add(n.trim()); }
   for (const st of sts) { const m = st.text.match(assignRe); if (m && SQL_KW.test(m[2]) && stringBuilt(m[2], lang)) for (const n of m[1].split(',')) built.set(n.trim(), m[2]); }
   const sqlCall = lang === 'python' ? /\.(?:execute|executemany|executescript|raw|extra|read_sql|read_sql_query)\s*\(|\b(?:text|read_sql)\s*\(/g
@@ -211,6 +243,11 @@ export function analyzePoly(rel, text, lang) {
       const viaVar = /^\s*[A-Za-z_]\w*\s*$/.test(a0) ? built.get(a0.trim()) : null;
       const expr = viaVar ?? a0;
       if (!(stringBuilt(expr, lang) && SQL_KW.test(expr))) continue;
+      // review r19: an f-string that only interpolates module constants (`TABLE = 'patients'`) builds a fixed text
+      if (lang === 'python' && F_STR.test(expr)) {
+        const holes = [...expr.matchAll(/\{([^{}]+)\}/g)].map(h => h[1].replace(/[!:].*$/, '').trim());
+        if (holes.length && holes.every(h => constIds.has(h) && !tainted.has(h)) && !stringBuilt(expr.replace(F_STR, '""'), lang)) continue;
+      }
       const hot = isT(expr);
       out.push(at(`${p}/sql-injection`, st.line, hot ? 'Request input reaches a SQL string built by formatting or concatenation.' : 'A SQL string is built by formatting or concatenation; confirm every part is constant, or use bound parameters.', hot ? {} : { severity: 'medium' }));
       break;
@@ -286,47 +323,105 @@ export function analyzeSecretsOnly(rel, text) {
 }
 
 // ---------- git history ----------
+// Review r19 (CRITICAL): the scanned repository's own git config must never run. A repo can set diff textconv / diff
+// command / diff.external, core.fsmonitor, filter drivers, gpg.program with log.showSignature, a pager, hooks. So:
+//  - only plumbing that never formats a patch: rev-list, log --raw (blob ids, no diff text), cat-file --batch (raw
+//    object bytes, no filters, no textconv); added lines are computed here by comparing the old and new blob;
+//  - --no-textconv --no-ext-diff on every log, and -c overrides for every command that can name a program;
+//  - system and global config are replaced by an empty file the scanner ships; GIT_* variables from the caller are dropped.
+const GIT_SAFE_DIR = join(dirname(fileURLToPath(import.meta.url)), 'git-safe');
+const EMPTY_CFG = join(GIT_SAFE_DIR, 'empty.gitconfig');
+const EMPTY_HOOKS = join(GIT_SAFE_DIR, 'hooks');
+const SAFE_C = ['core.fsmonitor=false', `core.hooksPath=${EMPTY_HOOKS}`, 'diff.external=', 'core.pager=cat', 'pager.log=false', 'pager.show=false', 'core.sshCommand=',
+  'protocol.allow=never', 'credential.helper=', `core.attributesFile=${EMPTY_CFG}`, 'log.showSignature=false', 'gpg.program=false', 'gpg.ssh.program=false', 'gpg.x509.program=false',
+  'core.askPass=', 'core.alternateRefsCommand=', 'core.untrackedCache=false', 'core.quotepath=off', 'color.ui=never', 'log.decorate=false', 'diff.noprefix=false', 'core.splitIndex=false'];
+export function safeGit(root, args, { input, timeout = 10_000, maxBuffer = 8 * 1024 * 1024, encoding = 'utf8' } = {}) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) if (!/^(?:GIT_|SSH_ASKPASS$|GCM_)/i.test(k)) env[k] = v;
+  Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: EMPTY_CFG, GIT_ATTR_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat', PAGER: 'cat', GIT_ASKPASS: '', LC_ALL: 'C' });
+  const c = SAFE_C.flatMap(x => ['-c', x]);
+  return spawnSync('git', ['--no-pager', ...c, ...args], { cwd: root, input: input == null ? undefined : Buffer.from(input), encoding, timeout, maxBuffer, windowsHide: true, env });
+}
 /**
- * Known-format secrets in lines ADDED anywhere in the history of the repository that holds `root` (only paths under
- * root). Bounded: at most `maxCommits` commits, a time limit and an output cap; offline (`git log` reads the local
- * object store). A key still present in the working tree is left to the working-tree finding. Returns
- * { findings, ran, note, files }.
+ * Known-format secrets in lines ADDED in the history of the repository that holds `root` (paths under root only).
+ * Bounded by `maxCommits` (the most recent, all branches) and `maxBytes` of blob text; every bound that cuts
+ * something off is returned in `skipped` with exact counts. Offline: only the local object store is read.
+ * A key still present in the working tree is left to the working-tree finding. Returns { findings, ran, note, files, skipped }.
  */
 const HISTORY_PICKAXE = 'AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_|glpat-|xox[baprs]-|hooks\\.slack\\.com/services|[sr]k_live_|sk-ant-|sk-[A-Za-z0-9]{32}|AIza[0-9A-Za-z_-]{35}|SG\\.[A-Za-z0-9_-]{16}|npm_[A-Za-z0-9]{30}|pypi-AgE|PRIVATE KEY|eyJ[A-Za-z0-9_-]{10,}\\.eyJ';
+const HIST_BLOB_MAX = 1_500_000;
 export function scanGitHistory(root, { maxCommits = 1000, timeoutMs = 20_000, currentText = () => null, maxBytes = 64 * 1024 * 1024 } = {}) {
-  const git = (args, opts = {}) => spawnSync('git', ['-c', 'core.quotepath=off', '-c', 'color.ui=never', ...args], { cwd: root, encoding: 'utf8', timeout: opts.timeout ?? 10_000, maxBuffer: opts.maxBuffer ?? 1024 * 1024, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat', LC_ALL: 'C' } });
+  const none = (note = null) => ({ findings: [], ran: false, note, files: [], skipped: [] });
+  const t0 = Date.now(); const left = () => Math.max(1000, timeoutMs - (Date.now() - t0));
+  const fail = (what, r) => none(`git history: not read (${what}: ${r.error ? (r.error.code || r.error.message) : `git exit ${r.status}`})`);
   let top;
-  try { const r = git(['rev-parse', '--show-prefix']); if (r.status !== 0) return { findings: [], ran: false, note: null, files: [] }; top = r.stdout.trim(); } catch { return { findings: [], ran: false, note: null, files: [] }; }
+  try { const r = safeGit(root, ['rev-parse', '--show-prefix']); if (r.error || r.status !== 0) return none(); top = r.stdout.trim(); } catch { return none(); }
   const prefix = top.replace(/\\/g, '/');
-  // two steps, so a big repository stays fast: git's pickaxe (-G, POSIX extended regex) finds the commits whose diffs
-  // touch a known key shape, then only those commits are shown with their added lines
-  const t0 = Date.now();
-  const cand = git(['log', '--all', '--no-color', `--max-count=${maxCommits}`, '--format=%H', `-G${HISTORY_PICKAXE}`, '--', '.'], { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 });
-  if (cand.error || cand.status !== 0) return { findings: [], ran: false, note: `git history: not read (${cand.error ? (cand.error.code || cand.error.message) : `git exit ${cand.status}`}${cand.error?.code === 'ETIMEDOUT' ? `, over ${timeoutMs} ms` : ''})`, files: [] };
-  const shas = cand.stdout.split('\n').map(s => s.trim()).filter(s => /^[0-9a-f]{40}$/.test(s)).slice(0, 100);
-  if (!shas.length) return { findings: [], ran: true, note: `git history: the ${maxCommits} most recent commits on all branches hold no known-format secret`, files: [] };
-  const r = git(['show', '--no-color', '--no-ext-diff', '--no-renames', '--unified=0', '--format=commit %H %cs', ...shas, '--', '.'], { timeout: Math.max(1000, timeoutMs - (Date.now() - t0)), maxBuffer: maxBytes });
-  if (r.error || r.status !== 0) return { findings: [], ran: false, note: `git history: not read (${r.error ? (r.error.code || r.error.message) : `git exit ${r.status}`})`, files: [] };
-  const findings = []; const seen = new Set(); const files = new Set();
-  let commit = null, date = null, file = null, newLine = 0;
-  for (const line of r.stdout.split('\n')) {
+  const skipped = [];
+  // 1. the commits to search: the most recent maxCommits on all branches; the rest is named, with counts
+  const all = safeGit(root, ['rev-list', '--all', '--count'], { timeout: left() });
+  const total = Number(String(all.stdout || '').trim()) || 0;
+  if (!total) return { findings: [], ran: true, note: 'git history: no commits', files: [], skipped };
+  const list = safeGit(root, ['rev-list', '--all', `--max-count=${maxCommits}`], { timeout: left(), maxBuffer: 64 * 1024 * 1024 });
+  if (list.error || list.status !== 0) return fail('rev-list', list);
+  const revs = list.stdout.split('\n').map(s => s.trim()).filter(s => /^[0-9a-f]{40,64}$/.test(s));
+  if (total > revs.length) skipped.push({ file: '.git (history)', reason: `git history: only the ${revs.length} most recent of ${total} commits were searched for secrets; ${total - revs.length} older commits were not read (raise historyMaxCommits to read them)`, kind: 'history', key: 'history truncated' });
+  // 2. the ones whose changes touch a key shape (pickaxe without textconv: blob bytes only)
+  const cand = safeGit(root, ['log', '--stdin', '--no-walk=unsorted', '--no-textconv', '--no-ext-diff', '--no-color', '--no-renames', '--format=%H', `-G${HISTORY_PICKAXE}`, '--', '.'], { input: revs.join('\n') + '\n', timeout: left(), maxBuffer: 64 * 1024 * 1024 });
+  if (cand.error || cand.status !== 0) return fail('log -G', cand);
+  const shas = [...new Set(cand.stdout.split('\n').map(s => s.trim()).filter(s => /^[0-9a-f]{40,64}$/.test(s)))];
+  if (!shas.length) return { findings: [], ran: true, note: `git history: ${revs.length} of ${total} commits searched; no known-format secret in their changes`, files: [], skipped };
+  // 3. which blobs changed (raw: object ids only, no diff text)
+  const raw = safeGit(root, ['log', '--stdin', '--no-walk=unsorted', '--no-textconv', '--no-ext-diff', '--no-color', '--no-renames', '--raw', '--no-abbrev', '--format=commit %H %cs', '--', '.'], { input: shas.join('\n') + '\n', timeout: left(), maxBuffer: 64 * 1024 * 1024 });
+  if (raw.error || raw.status !== 0) return fail('log --raw', raw);
+  const changes = []; let commit = null, date = null;
+  for (const line of raw.stdout.split('\n')) {
     if (line.startsWith('commit ')) { const p = line.split(' '); commit = p[1]; date = p[2]; continue; }
-    if (line.startsWith('+++ ')) { const f = line.slice(4).replace(/^b\//, ''); file = f === '/dev/null' ? null : (prefix && f.startsWith(prefix) ? f.slice(prefix.length) : f); continue; }
-    if (line.startsWith('@@')) { const h = line.match(/\+(\d+)/); newLine = h ? Number(h[1]) : 0; continue; }
-    if (!file || !line.startsWith('+') || line.startsWith('+++')) { continue; }
-    const added = line.slice(1);
-    if (added.length <= 4000) for (const k of knownKeys(added)) {
-      const key = `${file}\u0000${k.value}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const now = currentText(file);
-      if (now && now.includes(k.value)) continue;                 // still in the working tree: that finding covers it
-      files.add(file);
-      findings.push({ ruleId: 'git/secret-in-history', line: newLine, col: k.index + 1, severity: 'high', file,
-        message: `In history: a ${k.label} was committed in ${commit.slice(0, 7)} (${date}) and is still in the git history, though it is no longer in the working tree. Rotate it: removing it from the code does not revoke it, and every clone holds it.`,
-        snippet: `${commit.slice(0, 7)} ${redact(added.trim())}` });
-    }
-    newLine++;
+    const m = line.match(/^:\d+ \d+ ([0-9a-f]+) ([0-9a-f]+) ([AMT])\d*\t(.+)$/); if (!m || !commit) continue;
+    const path = m[4]; if (prefix && !path.startsWith(prefix)) continue;
+    changes.push({ commit, date, old: /^0+$/.test(m[1]) ? null : m[1], neu: m[2], file: prefix ? path.slice(prefix.length) : path });
   }
-  return { findings, ran: true, note: `git history: ${maxCommits} most recent commits on all branches read for known-format secrets${findings.length ? `; ${findings.length} secret(s) found only in history` : ''}`, files: [...files] };
+  // 4. blob sizes, then the bytes (cat-file: no filters, no textconv); size and byte bounds are named
+  const ids = [...new Set(changes.flatMap(c => [c.neu, c.old]).filter(Boolean))];
+  const chk = safeGit(root, ['cat-file', '--batch-check'], { input: ids.join('\n') + '\n', timeout: left(), maxBuffer: 64 * 1024 * 1024 });
+  if (chk.error || chk.status !== 0) return fail('cat-file --batch-check', chk);
+  const size = new Map(); for (const l of chk.stdout.split('\n')) { const m = l.match(/^([0-9a-f]+) blob (\d+)$/); if (m) size.set(m[1], Number(m[2])); }
+  let budget = maxBytes; const want = []; let tooBig = 0, overBudget = 0;
+  for (const id of ids) { const n = size.get(id); if (n === undefined) continue; if (n > HIST_BLOB_MAX) { tooBig++; continue; } if (n > budget) { overBudget++; continue; } budget -= n; want.push(id); }
+  if (tooBig) skipped.push({ file: '.git (history)', reason: `git history: ${tooBig} changed file version(s) larger than 1.5 MB were not read`, kind: 'history', key: 'history truncated' });
+  if (overBudget) skipped.push({ file: '.git (history)', reason: `git history: ${overBudget} changed file version(s) were not read because the ${Math.round(maxBytes / 1048576)} MB history read limit was reached`, kind: 'history', key: 'history truncated' });
+  const blobs = new Map();
+  if (want.length) {
+    const cat = safeGit(root, ['cat-file', '--batch'], { input: want.join('\n') + '\n', timeout: left(), maxBuffer: maxBytes + want.length * 128 + 1024, encoding: 'buffer' });
+    if (cat.error || cat.status !== 0) return fail('cat-file --batch', cat);
+    const buf = cat.stdout; let i = 0;
+    while (i < buf.length) {
+      const nl = buf.indexOf(10, i); if (nl < 0) break;
+      const head = buf.subarray(i, nl).toString('latin1').match(/^([0-9a-f]+) (\w+) (\d+)$/); if (!head) break;
+      const n = Number(head[3]); const body = buf.subarray(nl + 1, nl + 1 + n); i = nl + 1 + n + 1;
+      if (head[2] === 'blob' && !body.includes(0)) blobs.set(head[1], body.toString('utf8'));
+    }
+  }
+  // 5. added lines (in the new version, not in the old one) through the known-format key patterns
+  const findings = []; const seen = new Set(); const files = new Set();
+  for (const c of changes) {
+    const now = blobs.get(c.neu); if (now === undefined) continue;
+    const before = c.old ? new Set((blobs.get(c.old) ?? '').split('\n')) : new Set();
+    now.split('\n').forEach((line, idx) => {
+      if (line.length > 4000 || before.has(line)) return;
+      for (const k of knownKeys(line)) {
+        const key = `${c.file}\u0000${k.value}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const cur = currentText(c.file);
+        if (cur && cur.includes(k.value)) continue;               // still in the working tree: that finding covers it
+        files.add(c.file);
+        findings.push({ ruleId: 'git/secret-in-history', line: idx + 1, col: k.index + 1, severity: 'high', file: c.file,
+          message: `In history: a ${k.label} was committed in ${c.commit.slice(0, 7)} (${c.date}) and is still in the git history, though it is no longer in the working tree. Rotate it: removing it from the code does not revoke it, and every clone holds it.`,
+          snippet: `${c.commit.slice(0, 7)} ${redact(line.trim())}` });
+      }
+    });
+  }
+  return { findings, ran: true, note: `git history: ${revs.length} of ${total} commits on all branches searched for known-format secrets${findings.length ? `; ${findings.length} secret(s) found only in history` : ''}`, files: [...files], skipped };
 }
