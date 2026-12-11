@@ -7,6 +7,8 @@
 //
 // Deterministic first: each vertical (hospitality, clinic, restaurant, professional, retail) has a starter whose copy
 // ships in English, French and Spanish, so a brief in those languages builds and passes the gate with no model at all.
+// Round 17: the hotel and clinic starters also ship in ar, ja, zh-Hans, zh-Hant, sw, pt, pt-BR, de, it, nl, vi, th, pl,
+// uk and hi (site-starter-i18n.js, looked up by the English text), so only the brief's own free text waits for a model.
 // A model (the model pool, when one answers: pass chat, or useModel: true) only does two things, both checked:
 //   1. fillCopy: rewrite the default-locale copy strings for this brand (same keys, length-bounded, no new facts);
 //      a rewritten string drops its other-language cells, so they are re-translated rather than left stale;
@@ -22,7 +24,8 @@ import { offlineMapArt, validGeo } from './site-map.js';
 import { artPhoto, artSettingFor, clinicSetting, detectSetting, initialsOf, OUTDOOR_SETTINGS, propertySetting } from './site-art.js';
 import { embeddingEvidence, localEmbedder, pickKind, scoreKinds } from './site-classify.js';
 import { emergencyText } from './emergency-numbers.js';
-import { LABELS_EXTRA } from './site-ui-strings.js';
+import { LABELS_EXTRA, pickLocale } from './site-ui-strings.js';
+import { CLINIC_COUNT, STARTER_I18N } from './site-starter-i18n.js';
 import { pickZipTable } from './zip-centroids.js';
 
 const hashSeed = s => { let h = 2166136261; for (const ch of String(s || '')) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0; return h; };
@@ -38,10 +41,16 @@ const T = (en, fr, es) => ({ en, fr, es });
 const fill = (s, vars) => String(s).replace(/\{(\w+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m));
 const clip = (s, n) => String(s ?? '').slice(0, n);
 
+/**
+ * A starter phrase's text in one locale: its own cell (full tag first, see localeChain), else the round-17 starter table
+ * (site-starter-i18n.js) or the round-11 label table, both keyed by the English text. undefined when none has it: a
+ * Traditional Chinese locale never takes the Simplified (zh) line, and nothing falls back to English.
+ */
+const starterCell = (p, c) => pickLocale(p, c) ?? (p?.en != null ? pickLocale(STARTER_I18N[p.en], c) ?? pickLocale(LABELS_EXTRA[p.en], c) : undefined);
 /** A starter phrase { en, fr, es } with {vars} filled, keeping only the site's locales (others are left missing). */
 function phrase(p, vars, codes) {
   const out = {};
-  for (const c of codes) { const base = c.split('-')[0]; const v = p[c] ?? p[base] ?? LABELS_EXTRA[p.en]?.[base]; if (v != null) out[c] = fill(v, vars); }
+  for (const c of codes) { const v = starterCell(p, c); if (v != null) out[c] = fill(v, vars); }
   return out;
 }
 /**
@@ -51,7 +60,7 @@ function phrase(p, vars, codes) {
 export function plural(forms, n, codes, vars = {}) {
   const out = {};
   for (const c of codes) {
-    const base = c.split('-')[0], f = forms[c] ?? forms[base];
+    const f = pickLocale(forms, c);
     if (!f) continue;
     let cat = 'other';
     try { cat = new Intl.PluralRules(c).select(n); } catch { /* unknown tag: other */ }
@@ -142,7 +151,8 @@ const regionName = (code, lang) => { try { return new Intl.DisplayNames([lang], 
 // ── starter copy (en / fr / es) ──────────────────────────────────────────────────────────────────────────────────────
 const PH = T('Placeholder image: {what}', 'Image provisoire : {what}', 'Imagen provisional: {what}');
 // a var may itself be per-locale ({ en, fr, es }, e.g. the scene a picture shows): each locale takes its own
-const alt = (what, vars, codes) => { const out0 = {}; for (const c of codes) { const v = Object.fromEntries(Object.entries(vars || {}).map(([k, x]) => [k, isObj(x) ? x[c] ?? x[c.split('-')[0]] : x])); Object.assign(out0, phrase(what, v, [c])); } const w = out0; const out = {}; for (const c of codes) if (w[c] != null) out[c] = fill(phrase(PH, {}, [c])[c] ?? '', { what: w[c] }); return out; };
+// (round 17: a per-locale var is looked up like a phrase; a locale where it is missing gets no alt, so it stays marked)
+const alt = (what, vars, codes) => { const out0 = {}; for (const c of codes) { const v = Object.fromEntries(Object.entries(vars || {}).map(([k, x]) => [k, isObj(x) ? starterCell(x, c) : x])); if (Object.values(v).some(x => x === undefined)) continue; Object.assign(out0, phrase(what, v, [c])); } const w = out0; const out = {}; for (const c of codes) if (w[c] != null) out[c] = fill(phrase(PH, {}, [c])[c] ?? '', { what: w[c] }); return out; };
 
 // what each setting's placeholder landscape shows (alt text matches the picture, not a stock sentence)
 const SCENE = {
@@ -248,6 +258,7 @@ const HOSP = {
     pool: T('Pool room', 'Chambre côté piscine', 'Habitación junto a la piscina'), alpine: T('Alpine room', 'Chambre alpine', 'Habitación alpina'),
     loft: T('Loft', 'Loft', 'Loft'), studio: T('Studio', 'Studio', 'Estudio'), villa: T('Villa', 'Villa', 'Villa'), cave: T('Cave suite', 'Suite troglodyte', 'Suite cueva'),
     tent: T('Tent', 'Tente', 'Tienda'), 'family-tent': T('Family tent', 'Tente familiale', 'Tienda familiar'), tatami: T('Tatami room', 'Chambre tatami', 'Habitación de tatami'),
+    'ocean-suite': T('Ocean suite', 'Suite océan', 'Suite océano'),
   },
   roomText: T('A room as described in the brief; add its beds, view and what makes it different.', 'Une chambre telle que décrite dans le brief ; précisez les lits, la vue et ce qui la distingue.', 'Una habitación tal como figura en el brief; añada las camas, las vistas y lo que la distingue.'),
   // round 6: one hotel is not "a few houses" (R6: Kyma, a single hotel, read "A few houses, one way of keeping them")
@@ -369,11 +380,11 @@ export function hotelKind(brief = {}, _setting = null) { return pickKind(brief, 
 
 // round 9: the emergency line in the page's own language, always: the bundled phrase, else "<Emergency>: <number>"
 // with the language's own word, else the number alone. Never an English sentence marked [EN] (R9: zh-SG and ms pages).
-export const EMERGENCY_LABEL = { en: 'Emergency', fr: 'Urgence', es: 'Emergencia', de: 'Notruf', it: 'Emergenza', pt: 'Emergência', nl: 'Noodgeval', da: 'Nødopkald', sv: 'Nödnummer', nb: 'Nødnummer', no: 'Nødnummer', fi: 'Hätänumero', is: 'Neyðarnúmer', pl: 'Numer alarmowy', cs: 'Tísňová linka', hu: 'Segélyhívó', ro: 'Urgențe', el: 'Έκτακτη ανάγκη', tr: 'Acil', ar: 'الطوارئ', he: 'חירום', fa: 'اورژانس', ru: 'Экстренный вызов', uk: 'Екстрений виклик', zh: '紧急电话', ja: '緊急通報', ko: '응급 전화', vi: 'Cấp cứu', th: 'เหตุฉุกเฉิน', ms: 'Kecemasan', id: 'Darurat', tl: 'Tawag pang-emergency', hi: 'आपातकाल', sw: 'Dharura', af: 'Noodgeval', ht: 'Ijans' };
+export const EMERGENCY_LABEL = { en: 'Emergency', fr: 'Urgence', es: 'Emergencia', de: 'Notruf', it: 'Emergenza', pt: 'Emergência', nl: 'Noodgeval', da: 'Nødopkald', sv: 'Nödnummer', nb: 'Nødnummer', no: 'Nødnummer', fi: 'Hätänumero', is: 'Neyðarnúmer', pl: 'Numer alarmowy', cs: 'Tísňová linka', hu: 'Segélyhívó', ro: 'Urgențe', el: 'Έκτακτη ανάγκη', tr: 'Acil', ar: 'الطوارئ', he: 'חירום', fa: 'اورژانس', ru: 'Экстренный вызов', uk: 'Екстрений виклик', zh: '紧急电话', 'zh-Hant': '緊急電話', ja: '緊急通報', ko: '응급 전화', vi: 'Cấp cứu', th: 'เหตุฉุกเฉิน', ms: 'Kecemasan', id: 'Darurat', tl: 'Tawag pang-emergency', hi: 'आपातकाल', sw: 'Dharura', af: 'Noodgeval', ht: 'Ijans' };
 export function emergencyLine(p, lang, number) {
-  const base = String(lang).split('-')[0], tpl = p[lang] ?? p[base];
+  const tpl = pickLocale(p, lang);
   if (tpl != null) return fill(tpl, { emergency: number });
-  const label = EMERGENCY_LABEL[base];
+  const label = pickLocale(EMERGENCY_LABEL, lang);
   return label ? `${label}: ${number}` : `☎ ${number}`;
 }
 // round 9: sample prices in the brief's currency. The R9 audit found "Rp 240 / Rp 480 per night" for Bali villas: the
@@ -402,7 +413,7 @@ const CLINIC = {
   heroAlt: T('a clinic building on a sunny street', 'un centre de santé dans une rue ensoleillée', 'un edificio de clínica en una calle soleada'),
   request: T('Request an appointment', 'Demander un rendez-vous', 'Pedir una cita'),
   // plural forms per locale (Intl.PluralRules categories): R6 found "Un equipo, 1 clínicas"
-  introTitle: { en: { one: 'One team, one clinic', other: 'One team, {n} clinics' }, fr: { one: 'Une équipe, un centre', other: 'Une équipe, {n} centres' }, es: { one: 'Un equipo, una clínica', other: 'Un equipo, {n} clínicas' } },
+  introTitle: { en: { one: 'One team, one clinic', other: 'One team, {n} clinics' }, fr: { one: 'Une équipe, un centre', other: 'Une équipe, {n} centres' }, es: { one: 'Un equipo, una clínica', other: 'Un equipo, {n} clínicas' }, ...CLINIC_COUNT },
   introText: T('Your record follows you between our clinics, so you can visit whichever is closest.', 'Votre dossier vous suit d’un centre à l’autre : allez dans celui qui est le plus proche.', 'Su expediente le acompaña entre nuestras clínicas, así que puede ir a la que le quede más cerca.'),
   introTextOne: T('Your record stays with the team that knows you, so each visit picks up where the last one left off.', 'Votre dossier reste auprès de l’équipe qui vous connaît : chaque visite reprend là où la précédente s’est arrêtée.', 'Su expediente se queda con el equipo que le conoce, así cada visita continúa donde terminó la anterior.'),
   findClinic: T('Find a clinic', 'Trouver un centre', 'Buscar una clínica'),
@@ -427,7 +438,7 @@ const CLINIC = {
   requestDesc: T('Ask {brand} for an appointment. We reply within one working day.', 'Demandez un rendez-vous à {brand}. Nous répondons sous un jour ouvré.', 'Pida una cita a {brand}. Respondemos en un día hábil.'),
   requestSec: T('Tell us how to reach you', 'Dites-nous comment vous joindre', 'Díganos cómo contactarle'),
   requestText: T('We will call or email you to agree a time.', 'Nous vous appellerons ou vous écrirons pour convenir d’un horaire.', 'Le llamaremos o escribiremos para acordar una hora.'),
-  notice: { de: 'Bitte nennen Sie keine Symptome, Diagnosen oder andere medizinische Angaben. Wir verwenden Ihre Angaben nur, um Ihren Besuch zu planen; unser Terminteam antwortet innerhalb eines Werktags. Im Notfall rufen Sie {emergency} an.', pt: 'Não inclua sintomas, diagnósticos ou outros dados médicos. Usamos o que envia apenas para marcar a sua consulta; a nossa equipa de marcações responde no prazo de um dia útil. Em caso de emergência, ligue {emergency}.', it: 'Non indichi sintomi, diagnosi o altri dati medici. Usiamo ciò che invia solo per organizzare la visita; il nostro team appuntamenti risponde entro un giorno lavorativo. In caso di emergenza, chiami il {emergency}.', nl: 'Vermeld geen klachten, diagnoses of andere medische gegevens. We gebruiken wat u stuurt alleen om uw bezoek te plannen; ons afsprakenteam reageert binnen één werkdag. Bel bij een noodgeval {emergency}.', ...T('Please do not include symptoms, diagnoses or other medical details. We use what you send only to arrange your visit, and our scheduling team replies within one working day. In an emergency, call {emergency}.', 'N’indiquez ni symptômes, ni diagnostic, ni autre information médicale. Nous utilisons ces informations uniquement pour organiser votre visite ; notre équipe répond sous un jour ouvré. En cas d’urgence, appelez le {emergency}.', 'No incluya síntomas, diagnósticos ni otros datos médicos. Usamos lo que envía solo para organizar su visita; nuestro equipo de citas responde en un día hábil. En caso de emergencia, llame al {emergency}.'), zh: '请勿填写症状、诊断或其他医疗信息。您提交的内容仅用于安排就诊；我们的预约团队会在一个工作日内回复。如遇紧急情况，请拨打 {emergency}。', ms: 'Jangan sertakan simptom, diagnosis atau butiran perubatan lain. Kami menggunakan maklumat yang anda hantar hanya untuk mengatur lawatan anda; pasukan temu janji kami akan membalas dalam satu hari bekerja. Jika ini kecemasan, hubungi {emergency}.', id: 'Jangan cantumkan gejala, diagnosis, atau informasi medis lainnya. Kami hanya menggunakan data yang Anda kirim untuk mengatur kunjungan Anda; tim janji temu kami akan membalas dalam satu hari kerja. Dalam keadaan darurat, hubungi {emergency}.', is: 'Vinsamlegast tilgreindu ekki einkenni, greiningar eða aðrar læknisfræðilegar upplýsingar. Við notum það sem þú sendir eingöngu til að skipuleggja heimsóknina; tímabókunarteymið okkar svarar innan eins virks dags. Í neyðartilvikum skaltu hringja í {emergency}.', ja: '症状、診断、その他の医療情報は記入しないでください。送信された内容は予約の調整にのみ使用し、予約担当が1営業日以内にご連絡します。緊急の場合は {emergency} に電話してください。', ko: '증상, 진단 또는 기타 의료 정보는 적지 마세요. 보내 주신 내용은 진료 일정을 잡는 데에만 사용하며, 예약 담당자가 영업일 기준 1일 이내에 답변드립니다. 응급 상황이면 {emergency}번으로 전화하세요.', ar: 'يُرجى عدم ذكر الأعراض أو التشخيصات أو أي معلومات طبية أخرى. نستخدم ما ترسله فقط لترتيب زيارتك، ويرد فريق المواعيد خلال يوم عمل واحد. في حالة الطوارئ، اتصل بالرقم {emergency}.', tr: 'Lütfen belirti, teşhis veya başka tıbbi bilgi yazmayın. Gönderdiklerinizi yalnızca ziyaretinizi planlamak için kullanırız; randevu ekibimiz bir iş günü içinde yanıt verir. Acil bir durumda {emergency} numarasını arayın.', sw: 'Tafadhali usiandike dalili, utambuzi au taarifa nyingine za kitabibu. Tunatumia unachotuma kupanga ziara yako tu; timu yetu ya miadi itajibu ndani ya siku moja ya kazi. Ikiwa ni dharura, piga simu {emergency}.', vi: 'Vui lòng không ghi triệu chứng, chẩn đoán hay thông tin y tế khác. Chúng tôi chỉ dùng thông tin bạn gửi để sắp xếp lịch khám; nhóm đặt lịch sẽ phản hồi trong vòng một ngày làm việc. Trong trường hợp khẩn cấp, hãy gọi {emergency}.', el: 'Μην αναφέρετε συμπτώματα, διαγνώσεις ή άλλα ιατρικά στοιχεία. Χρησιμοποιούμε όσα στέλνετε μόνο για να κανονίσουμε την επίσκεψή σας· η ομάδα ραντεβού απαντά μέσα σε μία εργάσιμη ημέρα. Σε περίπτωση έκτακτης ανάγκης, καλέστε το {emergency}.', da: 'Skriv ikke symptomer, diagnoser eller andre helbredsoplysninger. Vi bruger det, du sender, udelukkende til at planlægge dit besøg; vores booking svarer inden for én hverdag. Ring {emergency} ved en nødsituation.', af: 'Moet asseblief nie simptome, diagnoses of ander mediese besonderhede insluit nie. Ons gebruik wat jy stuur net om jou besoek te reël; ons afsprakespan antwoord binne een werksdag. Bel {emergency} in ’n noodgeval.', ht: 'Tanpri pa mete sentòm, dyagnostik oswa lòt enfòmasyon medikal. Nou itilize sa ou voye a sèlman pou n òganize vizit ou; ekip randevou nou an ap reponn nan yon jou travay. Si se yon ijans, rele {emergency}.',
+  notice: { de: 'Bitte nennen Sie keine Symptome, Diagnosen oder andere medizinische Angaben. Wir verwenden Ihre Angaben nur, um Ihren Besuch zu planen; unser Terminteam antwortet innerhalb eines Werktags. Im Notfall rufen Sie {emergency} an.', pt: 'Não inclua sintomas, diagnósticos ou outros dados médicos. Usamos o que envia apenas para marcar a sua consulta; a nossa equipa de marcações responde no prazo de um dia útil. Em caso de emergência, ligue {emergency}.', it: 'Non indichi sintomi, diagnosi o altri dati medici. Usiamo ciò che invia solo per organizzare la visita; il nostro team appuntamenti risponde entro un giorno lavorativo. In caso di emergenza, chiami il {emergency}.', nl: 'Vermeld geen klachten, diagnoses of andere medische gegevens. We gebruiken wat u stuurt alleen om uw bezoek te plannen; ons afsprakenteam reageert binnen één werkdag. Bel bij een noodgeval {emergency}.', ...T('Please do not include symptoms, diagnoses or other medical details. We use what you send only to arrange your visit, and our scheduling team replies within one working day. In an emergency, call {emergency}.', 'N’indiquez ni symptômes, ni diagnostic, ni autre information médicale. Nous utilisons ces informations uniquement pour organiser votre visite ; notre équipe répond sous un jour ouvré. En cas d’urgence, appelez le {emergency}.', 'No incluya síntomas, diagnósticos ni otros datos médicos. Usamos lo que envía solo para organizar su visita; nuestro equipo de citas responde en un día hábil. En caso de emergencia, llame al {emergency}.'), zh: '请勿填写症状、诊断或其他医疗信息。您提交的内容仅用于安排就诊；我们的预约团队会在一个工作日内回复。如遇紧急情况，请拨打 {emergency}。', 'zh-Hant': '請勿填寫症狀、診斷或其他醫療資訊。您送出的內容僅用於安排看診；我們的預約團隊會在一個工作天內回覆。如遇緊急情況，請撥打 {emergency}。', ms: 'Jangan sertakan simptom, diagnosis atau butiran perubatan lain. Kami menggunakan maklumat yang anda hantar hanya untuk mengatur lawatan anda; pasukan temu janji kami akan membalas dalam satu hari bekerja. Jika ini kecemasan, hubungi {emergency}.', id: 'Jangan cantumkan gejala, diagnosis, atau informasi medis lainnya. Kami hanya menggunakan data yang Anda kirim untuk mengatur kunjungan Anda; tim janji temu kami akan membalas dalam satu hari kerja. Dalam keadaan darurat, hubungi {emergency}.', is: 'Vinsamlegast tilgreindu ekki einkenni, greiningar eða aðrar læknisfræðilegar upplýsingar. Við notum það sem þú sendir eingöngu til að skipuleggja heimsóknina; tímabókunarteymið okkar svarar innan eins virks dags. Í neyðartilvikum skaltu hringja í {emergency}.', ja: '症状、診断、その他の医療情報は記入しないでください。送信された内容は予約の調整にのみ使用し、予約担当が1営業日以内にご連絡します。緊急の場合は {emergency} に電話してください。', ko: '증상, 진단 또는 기타 의료 정보는 적지 마세요. 보내 주신 내용은 진료 일정을 잡는 데에만 사용하며, 예약 담당자가 영업일 기준 1일 이내에 답변드립니다. 응급 상황이면 {emergency}번으로 전화하세요.', ar: 'يُرجى عدم ذكر الأعراض أو التشخيصات أو أي معلومات طبية أخرى. نستخدم ما ترسله فقط لترتيب زيارتك، ويرد فريق المواعيد خلال يوم عمل واحد. في حالة الطوارئ، اتصل بالرقم {emergency}.', tr: 'Lütfen belirti, teşhis veya başka tıbbi bilgi yazmayın. Gönderdiklerinizi yalnızca ziyaretinizi planlamak için kullanırız; randevu ekibimiz bir iş günü içinde yanıt verir. Acil bir durumda {emergency} numarasını arayın.', sw: 'Tafadhali usiandike dalili, utambuzi au taarifa nyingine za kitabibu. Tunatumia unachotuma kupanga ziara yako tu; timu yetu ya miadi itajibu ndani ya siku moja ya kazi. Ikiwa ni dharura, piga simu {emergency}.', vi: 'Vui lòng không ghi triệu chứng, chẩn đoán hay thông tin y tế khác. Chúng tôi chỉ dùng thông tin bạn gửi để sắp xếp lịch khám; nhóm đặt lịch sẽ phản hồi trong vòng một ngày làm việc. Trong trường hợp khẩn cấp, hãy gọi {emergency}.', el: 'Μην αναφέρετε συμπτώματα, διαγνώσεις ή άλλα ιατρικά στοιχεία. Χρησιμοποιούμε όσα στέλνετε μόνο για να κανονίσουμε την επίσκεψή σας· η ομάδα ραντεβού απαντά μέσα σε μία εργάσιμη ημέρα. Σε περίπτωση έκτακτης ανάγκης, καλέστε το {emergency}.', da: 'Skriv ikke symptomer, diagnoser eller andre helbredsoplysninger. Vi bruger det, du sender, udelukkende til at planlægge dit besøg; vores booking svarer inden for én hverdag. Ring {emergency} ved en nødsituation.', af: 'Moet asseblief nie simptome, diagnoses of ander mediese besonderhede insluit nie. Ons gebruik wat jy stuur net om jou besoek te reël; ons afsprakespan antwoord binne een werksdag. Bel {emergency} in ’n noodgeval.', ht: 'Tanpri pa mete sentòm, dyagnostik oswa lòt enfòmasyon medikal. Nou itilize sa ou voye a sèlman pou n òganize vizit ou; ekip randevou nou an ap reponn nan yon jou travay. Si se yon ijans, rele {emergency}.',
     // round 11: th, pl, uk, hi (to be read by a native speaker)
     th: 'โปรดอย่าระบุอาการ การวินิจฉัย หรือข้อมูลทางการแพทย์อื่น ๆ เราใช้ข้อมูลที่คุณส่งเพื่อจัดนัดหมายเท่านั้น และทีมนัดหมายของเราจะตอบกลับภายในหนึ่งวันทำการ หากเป็นเหตุฉุกเฉิน โทร {emergency}', pl: 'Nie podawaj objawów, diagnoz ani innych informacji medycznych. Dane, które wyślesz, wykorzystamy wyłącznie do zaplanowania wizyty; nasz zespół rejestracji odpowie w ciągu jednego dnia roboczego. W nagłym wypadku zadzwoń pod numer {emergency}.', uk: 'Не вказуйте симптоми, діагнози чи інші медичні дані. Ми використовуємо надіслане вами лише для планування візиту; наша команда запису відповість протягом одного робочого дня. У разі невідкладної ситуації телефонуйте за номером {emergency}.', hi: 'कृपया लक्षण, निदान या अन्य चिकित्सा जानकारी न लिखें। आप जो भेजते हैं उसका उपयोग हम केवल आपकी विज़िट तय करने के लिए करते हैं; हमारी अपॉइंटमेंट टीम एक कार्यदिवस के भीतर उत्तर देती है। आपात स्थिति में {emergency} पर कॉल करें।' },
   consent: T('I agree that {brand} may contact me about this request.', 'J’accepte que {brand} me contacte au sujet de cette demande.', 'Acepto que {brand} me contacte sobre esta solicitud.'),
@@ -443,7 +454,7 @@ const CLINIC = {
     // interface strings now has the line (zh, ms, id, is, ar, ko, el, da, af, ht; ms, id, is, ht, af to be read by a
     // native speaker); any other language gets the number with a localized "Emergency" label (EMERGENCY_LABEL) or the
     // number alone, never English (emergencyLine below).
-    zh: '如遇紧急情况，请拨打 {emergency}。', ms: 'Jika ini kecemasan, hubungi {emergency}.', id: 'Dalam keadaan darurat, hubungi {emergency}.', is: 'Í neyðartilvikum skaltu hringja í {emergency}.',
+    zh: '如遇紧急情况，请拨打 {emergency}。', 'zh-Hant': '如遇緊急情況，請撥打 {emergency}。', ms: 'Jika ini kecemasan, hubungi {emergency}.', id: 'Dalam keadaan darurat, hubungi {emergency}.', is: 'Í neyðartilvikum skaltu hringja í {emergency}.',
     ar: 'في حالة الطوارئ، اتصل بالرقم {emergency}.', ko: '응급 상황이면 {emergency}번으로 전화하세요.', el: 'Σε περίπτωση έκτακτης ανάγκης, καλέστε το {emergency}.', da: 'Ring {emergency} ved en nødsituation.', af: 'Bel {emergency} in ’n noodgeval.', ht: 'Si se yon ijans, rele {emergency}.',
     // round 11: th, pl, uk, hi (to be read by a native speaker; see the note in site-ui-strings.js)
     th: 'หากเป็นเหตุฉุกเฉิน โทร {emergency}', pl: 'W nagłym wypadku zadzwoń pod numer {emergency}.', uk: 'У разі невідкладної ситуації телефонуйте за номером {emergency}.', hi: 'आपात स्थिति में {emergency} पर कॉल करें।' },
@@ -474,6 +485,10 @@ const CLINIC = {
 };
 /** The clinic starter phrases (tests read the bundled footer line and request notice from it). */
 export const CLINIC_STARTER = CLINIC;
+// round 17: common spellings of the starter's service keys (R17: a brief's "vaccinations" was kept as literal text and
+// shown as "[PT-PT] vaccinations" on the English page); anything else is still named as the brief wrote it
+const SERVICE_ALIASES = { vaccination: 'vaccines', vaccinations: 'vaccines', immunizations: 'vaccines', immunisations: 'vaccines', pediatric: 'pediatrics', paediatrics: 'pediatrics', paediatric: 'pediatrics', women: 'womens', 'womens-health': 'womens', 'women’s-health': 'womens', "women's-health": 'womens', 'mental-health': 'behavioral', behavioural: 'behavioral', labs: 'lab', laboratory: 'lab', 'lab-tests': 'lab', dentistry: 'dental', 'family-medicine': 'family', 'primary-care': 'family', 'general-practice': 'family' };
+export const serviceKeyOf = k => { if (typeof k !== 'string') return k; const n = k.toLowerCase().trim().replace(/[\s_]+/g, '-'); return CLINIC.services[n] ? n : SERVICE_ALIASES[n] || k; };
 const HOURS = {
   weekdays: [{ days: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'], opens: '08:00', closes: '17:00' }],
   extended: [{ days: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'], opens: '07:00', closes: '19:00' }, { days: ['Saturday'], opens: '09:00', closes: '13:00' }],
@@ -575,7 +590,10 @@ const titleCase = s => String(s).replace(/[-_]+/g, ' ').trim().replace(/\s+/g, '
  * preview shows it with [EN] and publishing waits for a person (never "Classic room").
  */
 export function roomKind(type, setting) {
-  const k = String(type ?? 'classic').toLowerCase().trim().replace(/[\s_]+/g, '-') || 'classic';
+  let k = String(type ?? 'classic').toLowerCase().trim().replace(/[\s_]+/g, '-') || 'classic';
+  // round 17: "garden room" is the starter's garden room and "courtyard room" its courtyard room (R17: both were kept as
+  // untranslated English); only a stem whose own title ends in "room", so a "city room" never becomes "City suite"
+  { const stem = k.replace(/-room$/, ''), hit = stem !== k && ((stem !== 'seaSuite' && HOSP.rooms[stem]?.[0]) || HOSP.roomWords[stem]); if (hit && / room$/i.test(hit.en)) k = stem; }
   const coast = setting === 'coastal' || setting === 'aegean' || setting === 'shore';
   const builtIn = k === 'suite' && coast ? HOSP.rooms.seaSuite : HOSP.rooms[k] && k !== 'seaSuite' ? HOSP.rooms[k] : null;
   if (builtIn) return { known: true, title: P => P(builtIn[0]), text: P => P(builtIn[1]), subject: builtIn[2] };
@@ -710,7 +728,7 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const langList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(codes.map(c => { try { return new Intl.DisplayNames([l], { type: 'language' }).of(c); } catch { return c; } }));
     // no clinics in the brief: the one clinic is the brand at the contact address (never an invented name such as
     // "Main", R6); its hours and services are samples (placeholder) until a person confirms them
-    const clinicsIn = (brief.clinics || []).length ? brief.clinics : [{ invented: true, id: slug(city) || 'clinic', name: '', street: contact.address?.street || '100 Main Street', city: city || 'Springfield', region: contact.address?.region, postalCode: contact.address?.postalCode, country: contact.address?.country, services: ['family', 'vaccines'] }];
+    const clinicsIn = ((brief.clinics || []).length ? brief.clinics : [{ invented: true, id: slug(city) || 'clinic', name: '', street: contact.address?.street || '100 Main Street', city: city || 'Springfield', region: contact.address?.region, postalCode: contact.address?.postalCode, country: contact.address?.country, services: ['family', 'vaccines'] }]).map(c => (Array.isArray(c.services) ? { ...c, services: c.services.map(serviceKeyOf) } : c));
     const cities = [...new Set(clinicsIn.map(c => c.city).filter(Boolean))];
     const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(cities);
     const per = (p, vars) => Object.fromEntries(codes.map(l => [l, fill(P(p, vars)[l] ?? '', { cityList: cityList(l), langList: langList(l) })]).filter(([, v]) => v));
@@ -738,7 +756,7 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const providers = [];
     for (const [i, v] of (brief.providers || []).entries()) {
       const id = slug(v.id || v.name) || `provider-${i + 1}`;
-      const sp = v.specialty || 'family';
+      const sp = serviceKeyOf(v.specialty || 'family');
       providers.push({ id, name: v.name, ...(v.credentials ? { credentials: v.credentials } : {}), specialties: [CLINIC.services[sp] ? P(CLINIC.services[sp][0]) : briefText(sp, def, codes)], ...(CLINIC.services[sp]?.[1] ? { schemaSpecialties: [CLINIC.services[sp][1]] } : {}), languages: v.languages || [def.split('-')[0]], ...(v.clinic ? { clinic: slug(v.clinic) } : {}), ...(typeof v.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: v.acceptingNewPatients } : {}), bio: v.bio ? briefText(v.bio, def, codes) : P(CLINIC.bios[sp] || CLINIC.bios.family), ...(v.bio && v.specialty ? {} : { placeholder: [v.bio ? null : 'bio', v.specialty ? null : 'specialties'].filter(Boolean) }), image: await img(`provider-${id}`, 'avatar', look.setting, CLINIC.portraitAlt, { name: v.name }, { width: 960, height: 1200 }, { initials: initialsOf(v.name) }), cta: { label: P(CLINIC.withCta, { name: v.name }) } });
     }
     if (!providers.length) want.delete('providers');

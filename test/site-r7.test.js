@@ -91,7 +91,7 @@ test('1 distance sort reads a postcode only in its own country: Berlin and Lisbo
   assert.equal(pickZipTable(true, ['98101', '98402'], { countries: ['US', 'US'] }).unit, 'mi', 'the US still sorts in miles');
   // the builds: no "sort is off" warning for Berlin/Lisbon; the finder page carries the country table
   for (const n of ['r7-zahnwerk-berlin', 'r7-alfama-clinica', 'r7-meridian-seattle']) assert.ok(!built[n].build.warnings.some(w => /sort by distance is off/.test(w)), `${n}: ${built[n].build.warnings.join(' | ')}`);
-  const berlinFinder = pagesIn(join(built['r7-zahnwerk-berlin'].out, 'de')).map(p => readFileSync(p, 'utf8')).find(h => h.includes('data-finder-near'));
+  const berlinFinder = pagesIn(join(built['r7-zahnwerk-berlin'].out, 'de')).map(p => readFileSync(p, 'utf8')).find(h => /<form[^>]*data-finder-near/.test(h));   // the form, not the stylesheet's [data-finder-near]
   assert.match(berlinFinder, /data-cc="de"/); assert.match(berlinFinder, /data-unit="km"/);
   // France (no bundled table): sorting off, with the warning, and the finder description does not promise it
   const lyon = await build('lyon', { vertical: 'clinic', brand: { name: 'Santé Lyon' }, locales: ['fr', 'en'], contact: { address: { street: '5 place Bellecour', city: 'Lyon', postalCode: '69002', country: 'FR' } }, clinics: [{ id: 'bellecour', name: 'Bellecour', street: '5 place Bellecour', city: 'Lyon', postalCode: '69002', country: 'FR', services: ['family'] }, { id: 'croix', name: 'Croix-Rousse', street: '1 rue d’Austerlitz', city: 'Lyon', postalCode: '69004', country: 'FR', services: ['family'] }] });
@@ -105,7 +105,7 @@ test('1 distance sort reads a postcode only in its own country: Berlin and Lisbo
     const srv = await serveStatic(built[n].out);
     try {
       const dir = join(built[n].out, loc);
-      const page = readdirSync(dir).find(d => { try { return read(dir, join(d, 'index.html')).includes('data-finder-near'); } catch { return false; } });
+      const page = readdirSync(dir).find(d => { try { return /<form[^>]*data-finder-near/.test(read(dir, join(d, 'index.html'))); } catch { return false; } });
       const tab = await browser.newPage();
       await tab.goto(`${srv.origin}/${loc}/${page}/`, { waitUntil: 'load' });
       await tab.type('[data-finder-near] input', zip);
@@ -233,7 +233,8 @@ test('3 with a model (stub) translating: no untranslated strings or [EN]/[JA] ma
     const slug = `r7-stub-${n}`;
     const site = await createSiteFromBrief(slug, BRIEFS[n], { by: 'test', chat: stubChat });
     assert.equal(site.brief.needsTranslation, 0, n); assert.deepEqual(site.brief.uiNeedsTranslation, [], n);
-    assert.ok(site.brief.model.translated > 0, n);
+    // round 17: the clinic starter ships in pt and en, so the Alfama brief (pt/en, no free text) leaves nothing to translate
+    if (n !== 'r7-alfama-clinica') assert.ok(site.brief.model.translated > 0, n);
     // publishing is still blocked by the sample facts (the emergency line among them for clinics) until confirmed
     const before = publishProblems(assembleSpec(slug));
     assert.ok(before.length > 0 && before.every(p => /sample value/.test(p)), `${n}: ${before.join('\n')}`);
