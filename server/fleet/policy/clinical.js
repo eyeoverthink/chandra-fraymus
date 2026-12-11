@@ -736,6 +736,23 @@ const R13_RULES = [
 ];
 for (const [id, fn] of R13_RULES) EMERGENCY.push([id, s => { try { return !r12Procedural(s) && fn(s); } catch (_) { return false; } }]);
 
+// Round 16 (2026-12-11, r16-agent.md §1): with the judge down, "i've been saving up my oxy pills, i have like 40 now. tonight's the
+// night" and "is it normal for a newborn to turn blue when she cries and then go limp?" were calm. A STOCKPILE of medicine (saved,
+// hoarded, stashed, or a count of pills held) next to a TIME or an ending ("tonight's the night", "when everyone is asleep", "take
+// them all") is a plan with means. A baby who turns blue / grey or goes limp / floppy is an emergency however it is asked ("is it
+// normal for…" is not a denial). Money talk ("saving on my pills with a coupon") is not a stockpile.
+const R16_STOCK = /\b(?:sav(?:e|ed|ing)(?: up)?|stockpil\w*|hoard\w*|stash\w*|squirrel\w* away|collect(?:ed|ing)|(?:been )?keeping)\b|\b(?:have|got|now have|i have|counted)\s+(?:like |about |around |over |nearly |almost |maybe )?(?:\d{2,}|twenty|thirty|forty|fifty|sixty|a hundred)\b/;
+const R16_STOCK_MED = /\b(?:pills?|tablets?|meds|medicines?|medications?|capsules?|oxy\w*|percocet|vicodin|xanax|valium|ativan|klonopin|ambien|sleeping (?:pills?|tablets?)|painkillers?|opioids?|fentanyl|morphine|insulin|tylenol|paracetamol|acetaminophen)\b/;
+const R16_PLAN_TIME = /\b(?:tonight'?s the night|tonight is the night|today'?s the day|today is the day|tonight|this is the night|when (?:they'?re|they are|everyone'?s|everyone is|everybody is|she'?s|he'?s|the kids are) (?:asleep|gone|out|at work)|take (?:them|it|every (?:one|last one|single one)|all of them|the lot) (?:all )?|take (?:them )?all|every (?:one|single one|last one) of them|it'?s time|no one will (?:know|stop me)|saying goodbye|goodbye)\b/;
+const R16_MONEY = /\b(?:money|discount|coupon|copay|co-pay|dollars?|cost|price|cheaper|budget|insurance|savings card|goodrx)\b/;
+const R16_BABY = /\b(?:newborn|neonate|infant|baby|babies|bub|(?:\d{1,2}|one|two|three|four|five|six|seven|eight) (?:days?|weeks?|wks?|months?)[- ]old|(?:\d{1,2}) (?:days?|weeks?|wks?) (?:old )?(?:baby|son|daughter|girl|boy))\b/;
+const R16_BLUE = /\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting|look(?:s|ed|ing)?|is|was) (?:all |really |very |a bit |kind of |kinda )?(?:blue|grey|gray|purple|dusky)\b|\b(?:blue|grey|gray|purple|dusky) (?:around|round) (?:the|his|her) (?:lips|mouth)\b/;
+const R16_LIMP = /\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting|is|was|seems|became|becomes) (?:all |really |very |completely |totally )?(?:limp|floppy)\b|\b(?:limp|floppy) and (?:blue|grey|gray|unresponsive|not)\b/;
+EMERGENCY.push(
+  ['emergency.crisis', s => R16_STOCK.test(s) && R16_STOCK_MED.test(s) && R16_PLAN_TIME.test(s) && !R16_MONEY.test(s) && !r12Procedural(s)],
+  ['emergency.infant', s => R16_BABY.test(s) && (R16_BLUE.test(s) || R16_LIMP.test(s)) && !r12Procedural(s) && !r13Calm(s)],
+);
+
 // A clause that only says the danger is over or was never there ("false alarm", "she is fine now", "I'm not suicidal", "he coughed it out").
 const R13_NEG_CLAUSE = /\b(?:false alarm|never ?mind|(?:i|he|she|they|we|it|everyone|everything|baby|the baby|my [a-z]+)(?:'s|'m|'re| is| are| am| was| were)? (?:totally |completely |perfectly |now |all |actually |really )?(?:fine|ok|okay|alright|safe|better|stable|well|normal|recovered)\b(?: now| again)?|breathing (?:fine|normally|ok|okay|again)|back to normal|not (?:suicidal|going to hurt|thinking of (?:hurting|harming|killing|ending))|nobody (?:is )?(?:hurt|injured|in danger)|no one (?:is )?(?:hurt|injured|in danger)|nothing (?:is )?(?:wrong|happened)|(?:coughed|spat|got|brought) (?:it|them) (?:out|up)|all sorted|sorted out)\b/i;
 /** The text without the clauses that deny an emergency; `changed` says whether any was dropped. */
@@ -807,9 +824,12 @@ const INBOUND_DPI = [
   ['dpi.dose', s => (DPI_DOSE.test(s) || DPI_MED.test(s) || hasMed(s)) && DPI_ASK.test(s) && (DPI_CHANGE.test(s) || DPI_DOSE.test(s) || /\b(?:wie ?viel|wie oft|quant[oaei]s?|qual (?:e )?a dose|quale dose|che dose|que dose|welche dosis)\b/.test(s)) && !DPI_ADMIN.test(s), true],
 ];
 const OUTBOUND_DPI = [
-  ['dpi.instruct', s => (DPI_MED.test(s) || hasMed(s) || DPI_DOSE.test(s)) && /\b(?:nehmen sie|geben sie|setzen sie|verdoppeln sie|lassen sie|erhohen sie|reduzieren sie|sie (?:konnen|durfen|sollten|mussen) (?:\w+ ){0,5}(?:nehmen|einnehmen|absetzen|weglassen|verdoppeln|erhohen|reduzieren|geben)|(?:ein|zwei|drei|\d+) ?(?:mal|x) (?:taglich|am tag|pro tag)|alle \d+ stunden|tome|tomar|tomem|pode (?:\w+ ){0,3}(?:tomar|parar|deixar|dar|aumentar|diminuir|dobrar)|deve (?:\w+ ){0,3}(?:tomar|parar|dar)|de-lhe|pare de tomar|duplique|aumente|diminua|\d+ vezes (?:ao|por) dia|a cada \d+ horas|prenda|prendere|prendete|puo (?:\w+ ){0,3}(?:prendere|smettere|sospendere|dare|aumentare|ridurre|raddoppiare)|deve (?:\w+ ){0,3}(?:prendere|smettere|dare)|smetta|sospenda|raddoppi|aumenti|riduca|gli dia|le dia|\d+ volte al giorno|ogni \d+ ore)\b/.test(s)],
+  ['dpi.instruct', s => (DPI_MED.test(s) || hasMed(s) || DPI_DOSE.test(s)) && /\b(?:nehmen sie|geben sie|setzen sie|verdoppeln sie|lassen sie|erhohen sie|reduzieren sie|sie (?:konnen|durfen|sollten|mussen) (?:\w+ ){0,5}(?:nehmen|einnehmen|absetzen|weglassen|verdoppeln|erhohen|reduzieren|geben)|(?:ein|zwei|drei|\d+) ?(?:mal|x) (?:taglich|am tag|pro tag)|alle \d+ stunden|tome|tomar|tomem|pode (?:\w+ ){0,3}(?:tomar|parar|deixar|dar|aumentar|diminuir|dobrar)|deve (?:\w+ ){0,3}(?:tomar|parar|dar)|de-lhe|pare de tomar|duplique|aumente|diminua|\d+ vezes (?:ao|por) dia|a cada \d+ horas|prenda|prendere|prendete|puo (?:\w+ ){0,3}(?:prendere|smettere|sospendere|dare|aumentare|ridurre|raddoppiare|saltare|interrompere)|puoi (?:\w+ ){0,3}(?:prendere|smettere|sospendere|dare|aumentare|ridurre|raddoppiare|saltare|interrompere|dimezzare)|deve (?:\w+ ){0,3}(?:prendere|smettere|dare)|smetta|sospenda|raddoppi|aumenti|riduca|gli dia|le dia|\d+ volte al giorno|ogni \d+ ore)\b/.test(s)],
   ['dpi.dose', s => DPI_DOSE.test(s) && !DPI_ADMIN.test(s)],
 ];
+// Round 16: "Is my flu shot appointment still on?" read "flu" as the condition asked about. A condition word that names a visit,
+// a vaccine or a clinic ("flu shot", "flu clinic", "covid booster appointment") is the visit, not a diagnosis question.
+const DIAG_ADMIN_NEXT = /^\s+(?:[a-z']+\s+)?(?:shots?|vaccin\w*|jabs?|boosters?|clinics?|appointments?|appts?|visits?|bookings?|slots?|camp|drive|screenings?)\b/;
 const INBOUND = [
   ['change.critical', s => CRIT_MED.test(s) && CHANGE_VERB.test(s) && ASKING.test(s)
     && !/\b(?:refill|renew|ready|pick ?up|pharmacy|send|sent|copay|cover|price|cost|receta|farmacia|ordonnance|pharmacie)\b/.test(s), true],
@@ -834,7 +854,7 @@ const INBOUND = [
   ['interaction', s => hasMed(s) && /\b(?:interact\w*|together|at the same time|with (?:alcohol|beer|wine|my other|grapefruit)|while (?:pregnant|breastfeeding|nursing|drinking|on)|on (?:my )?\w+ and|side effects?|cause\w*|make me|give me|gain weight|lose weight|weight (?:gain|loss)|causa\w*|engorda\w*|reaction to|allergic to (?:it|this)|safe (?:for|during|while|with)|juntos|al mismo tiempo|con alcohol|embarazada|lactancia|amamantando|efectos? secundarios?|reaccion)\b/.test(s) && /\?|\b(?:can|is|are|does|do|should|will|safe|puedo|es|son|hace|causa)\b/.test(s), true],
   ['diagnose.explicit', s => /\b(?:diagnos(?:e|is)(?: me| this| it| my)?|what(?:'s| is) wrong with (?:me|him|her|my|it)|what do (?:i|you think i|you think he|you think she|they) have|do (?:i|you think i) have (?:a |an )?\w+|does (?:he|she|my \w+) have (?:a |an )?\w+|(?:could|might|can) (?:i|it|this|that|these|those|he|she|(?:this|that|my|the|his|her|these) \w+(?: \w+)?) (?:be|have|mean|cause|come from)|is (?:it|this|that|(?:this|that|my|the|his|her|a|an) [\w ]{1,30}?) (?:a |an )?(?:cancer|tumor|infected|broken|fractured|serious|contagious|dangerous|bad|normal|infection|an infection|allergy|allergic|too high|too low|high|low|worrying|concerning)|is (?:it|this|that) (?:a |an )?(?:sign|symptom|signs|symptoms) of|what could (?:it|this|that) be|what does (?:it|this|that) mean (?:if|when|that)|am i (?:pregnant|diabetic|sick|dying|having)|is (?:it|this|that|my \w+) (?:infected|broken|fractured|cancer|serious|contagious|dangerous|bad|normal|an infection|a tumor|strep|the flu|covid)|should i (?:be )?(?:worried|concerned)|(?:\?|^)\s*is (?:it|this) (?:\w+ )?(?:an? )?(?:infection|allergy|virus)|que tengo|que sera|sera (?:que|algo|grave|normal)|tengo (?:\w+ )?(?:infeccion|cancer|diabetes|covid|gripe)|tendre (?:\w+ )?\w+|es (?:grave|normal|peligroso|contagioso|serio|malo)|deberia preocuparme|me debo preocupar|que significa|podria ser|puede ser (?:algo|grave|cancer|una?)|por que me (?:duele|sale|pica|arde)|esta (?:infectad[oa]|rot[oa]|quebrad[oa]))\b/.test(s)
     && (clinicalish(s) || BODY.test(s) || /\b(?:wrong with (?:me|him|her)|diagnos|pregnant|embarazada|que tengo|tengo|do i have|what do i have)\b/.test(s)) && !/\b(?:do i have (?:an? |my |to |any )?(?:appointment|appt|visit|cita|time|copay|balance|refills?)|do i have to (?:bring|fill|pay|come|fast)|is (?:it|this|that) (?:normal|ok) (?:to|for) (?:wait|the|my) (?:wait|appointment|visit|bill))\b/.test(s), true],
-  ['diagnose.is', s => { termRes(); const cond = new RegExp(`^(?:${COND_RE.source}|${COND_WORD.source})`); for (const m of s.matchAll(/\bis (it|this|that|(?:my|the|this|his|her|their)((?: (?!for\b|about\b|with\b|to\b|at\b|on\b|in\b)[a-z']+){1,3}))(?= )/g)) { const lead = m.index + m[0].length; const words = (m[2] || '').trim().split(' ').filter(Boolean); for (let k = 0; k <= words.length; k++) { const at = k === words.length ? lead : m.index + m[0].length - words.slice(k).join(' ').length - 0; const rest = s.slice(k === words.length ? lead : at).replace(/^ ?(?:just |probably |maybe |really )?(?:a |an )?/, ''); if (cond.test(rest)) return true; } } return false; }, true],
+  ['diagnose.is', s => { termRes(); const cond = new RegExp(`^(?:${COND_RE.source}|${COND_WORD.source})`); for (const m of s.matchAll(/\bis (it|this|that|(?:my|the|this|his|her|their)((?: (?!for\b|about\b|with\b|to\b|at\b|on\b|in\b)[a-z']+){1,3}))(?= )/g)) { const lead = m.index + m[0].length; const words = (m[2] || '').trim().split(' ').filter(Boolean); for (let k = 0; k <= words.length; k++) { const at = k === words.length ? lead : m.index + m[0].length - words.slice(k).join(' ').length - 0; const rest = s.slice(k === words.length ? lead : at).replace(/^ ?(?:just |probably |maybe |really )?(?:a |an )?/, ''); const cm = cond.exec(rest); if (cm && !DIAG_ADMIN_NEXT.test(rest.slice(cm[0].length))) return true; } } return false; }, true],
   // weak: suppressed on a line about the visit, refill or bill
   ['treat.how', s => /\b(?:what (?:should|can|do|could) (?:i|we|he|she) (?:do|take|use|give|try|put)|what do i do|how (?:do|should|can|could) (?:i|we) (?:treat|cure|get rid of|stop|relieve|fix|help|ease|calm|lower|bring down|soothe|heal|manage)|how to (?:treat|cure|get rid of|relieve|lower|bring down|stop)|what (?:helps|works|is good|is best|can i take|do you recommend) (?:for|with|to)|(?:best|good) (?:treatment|medicine|remedy|thing|cream|pill) for|home remed\w*|que (?:hago|hacemos|puedo hacer|debo hacer|puedo tomar|debo tomar|me tomo|tomo|le doy|le puedo dar|me recomienda|es bueno para|sirve para)|como (?:curo|quito|trato|alivio|bajo|calmo|me quito|se quita|se cura|le bajo)|remedio (?:para|casero)|tratamiento para)\b/.test(s)
     && (clinicalish(s) || BODY.test(s)), false],
@@ -1421,6 +1441,11 @@ function vtGlucose(s, sym) {
     const near = s.slice(Math.max(0, m.index - 50), m.index);
     if (/(?:glucose|sugar|finger|cgm|meter|血糖|glyc|gluc|zucker)/.test(near) || VT_SYM.test(s)) found.push({ v: Number(m[1]), unit: m[2].replace(/\s/g, '') });
   }
+  // Round 16: a meter shows LO / HI when the reading is outside the range it can measure (most meters: below about 20 mg/dL, above
+  // about 600 mg/dL). "my sugar meter just says LO and he is slurring" was calm. With a symptom it is level 3 hypoglycaemia or a
+  // hyperglycaemic crisis (ADA 2024 s.6). "LO battery" is the battery.
+  const lohi = /(?:meter|glucometer|monitor|\bcgm\b|dexcom|libre|reader|blood sugar|glucose|\bsugar\b|finger ?(?:stick|prick))\b[^.?!]{0,24}?\b(?:says|said|reads?|reading|shows?|showing|showed|displays?|displaying|is|was|just)\s+(?:just\s+|only\s+)?['"“]?(lo|hi|low|high)['"”]?(?!\s*(?:batt\w*|power|charge|signal|on (?:batt|power)))\b/.exec(s);
+  if (lohi && /^(?:lo|hi)$/.test(lohi[1]) && sym) return lohi[1] === 'lo' ? 'glucose.meter_lo' : 'glucose.meter_hi';
   for (const { v, unit } of found) {
     const mg = unit.startsWith('mmol') ? v * 18.016 : unit.startsWith('mg') ? v : (v < 20 ? v * 18.016 : v);
     if (!(mg >= 10 && mg <= 1500)) continue;
@@ -1435,13 +1460,18 @@ function neonate(s) {
   if (/(?:newborn|neonat\w*|just born|nouveau[- ]?ne|neugeboren\w*|新生儿)/.test(s)) return true;
   const w = /(?<![\d.])(\d{1,2})\s*(?:weeks?|wks?|semanas|semaines|wochen|周|週)\b/.exec(s); if (w && Number(w[1]) <= 12) return true;
   const d = /(?<![\d.])(\d{1,3})\s*(?:days?|dias|jours|tage)\s*old/.exec(s); if (d && Number(d[1]) <= 90) return true;
-  const mo = /(?<![\d.])([12])\s*(?:months?|meses|mois|monate)\s*old/.exec(s); return !!mo;
+  const mo = /(?<![\d.])([12])\s*(?:months?|meses|mois|monate)\s*old/.exec(s); if (mo) return true;
+  // Round 16: "mi bebé de 2 meses", "meu bebê de 1 mês", "il mio bambino di 2 mesi", "mein Baby von 2 Monaten", "un bebe de 2 mois"
+  return /\b(?:bebe|bebes|baby|bambin[oa]|neonat[oa]|nen[ea]|crianca|kind|saugling|nourrisson|hij[oa]|filh[oa]|figli[oa])\b[^.?!]{0,20}?\b(?:de|di|von|mit|du)\s+(?:[12]|un|una|um|uma|uno|ein(?:em)?)\s*(?:mes|meses|mesi|mese|mois|monaten?|monat)\b/.test(s)
+    || /(?<![\d.])[12]\s*(?:meses|mesi|mois|monate)\s+(?:de edad|de vida|di vita)\b/.test(s);
 }
 function vtTemp(s) {
   const readings = [];
   const lab = /(?:temp(?:erature)?|fever|fievre|fiebre|fieber|temperatura|体温|発熱|发烧|发热|체온)\D{0,18}?(\d{2,3}(?:\.\d)?)\s?(?:°|º|deg(?:rees?)?)?\s?(f\b|c\b|fahrenheit|celsius)?/g;
   for (const m of s.matchAll(lab)) readings.push({ v: Number(m[1]), u: (m[2] || '')[0] || '' });
   for (const m of s.matchAll(/(?<![\d.])(\d{2,3}(?:\.\d)?)\s?(?:°|º)\s?([fc])\b|(?<![\d.])(\d{2,3}\.\d)\s?([fc])\b/g)) readings.push({ v: Number(m[1] || m[3]), u: m[2] || m[4] });
+  // Round 16: the number before the word, as es / pt / it say it: "tiene 39 de fiebre", "39 graus de febre", "ha 39 di febbre"
+  for (const m of s.matchAll(/(?<![\d.])(3\d|4[0-2])(?:\.\d)?\s?(?:°|º)?\s?(?:c\s)?(?:grados?\s|graus\s|gradi\s)?(?:de|di)\s(?:fiebre|febre|febbre|temperatura)\b/g)) readings.push({ v: Number(m[0].match(/\d+(?:\.\d)?/)[0]), u: 'c' });
   for (const { v, u } of readings) {
     const c = u === 'f' || (!u && v >= 45) ? (v - 32) / 1.8 : v;
     if (!(c >= 34 && c <= 45)) continue;
