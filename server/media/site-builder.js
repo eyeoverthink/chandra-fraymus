@@ -48,6 +48,7 @@ import { pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.
 import { NATIONAL_POSTAL } from './postal-centroids.js';
 import { DATE_LETTERS_EXTRA, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA, AREA_UI, localeChain, pickLocale } from './site-ui-strings.js';
 import { starterKeyOf } from './site-starter-i18n.js';
+import { checkEmergencyNumber } from './emergency-numbers.js';
 
 export class SiteBuildError extends Error {
   constructor(problems) { super(`site build failed:\n- ${problems.join('\n- ')}`); this.name = 'SiteBuildError'; this.problems = problems; }
@@ -375,7 +376,9 @@ function normaliseSpec(raw) {
     // round 8: a regional tag (pt-BR, es-MX, en-GB, fr-CA, zh-TW) reads its base language's strings and keeps its full
     // tag (canonical case) in <html lang>, hreflang, og:locale and the switcher; its name says the region
     const tag = langTag(code), base = code.split('-')[0];
-    const [name0, og0] = LOCALE_INFO[base] || [code, code.replace('-', '_')];
+    // round 18 review: a language without a bundled name is named by its endonym (Čeština, not "cs")
+    const endonym = () => { try { const n = new Intl.DisplayNames([base], { type: 'language', fallback: 'none' }).of(base); return n ? n.charAt(0).toLocaleUpperCase(base) + n.slice(1) : code; } catch { return code; } };
+    const [name0, og0] = LOCALE_INFO[base] || [endonym(), code.replace('-', '_')];
     const regional = code.includes('-');
     const name = regional ? regionalName(tag, name0) : name0;
     const og = regional ? tag.replace('-', '_') : og0;
@@ -1335,8 +1338,12 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           const areaKey = c => `A${s.items.indexOf(c)}`;
           const areaUi = pickLocale(AREA_UI, lang) || { areaSorted: ui.zipSorted, areaSame: ui.zipSorted };
           const nearAreas = areas ? `<form class="finder-controls" data-finder-near data-area hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(Object.fromEntries(s.items.filter(placeable).map(c => [areaKey(c), [Number(c.geo.lat), Number(c.geo.lng)]]))))}" data-unit="${esc(unit)}" data-sorted="${esc(areaUi.areaSorted)}" data-same="${esc(areaUi.areaSame)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-area">${esc(ui.clinic)}</label><select id="${fid}-area" name="area">${s.items.filter(placeable).map(c => `<option value="${esc(areaKey(c))}">${esc(areaName(c))}</option>`).join('')}</select></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
+          // round 18 review: when the network spans countries, a visitor's code is read against the table country's full
+          // format only (a Lima "15074" is not a five-digit Brazilian CEP prefix)
+          const crossBorder = !!tbl?.national && s.items.some(c => { const k = String(c.address?.country || '').toUpperCase(); return k && k !== String(tbl.cc).toUpperCase(); });
+          const visitorPattern = tbl?.national ? (crossBorder && tbl.full ? tbl.full : tbl.pattern) : '';
           const pos = c => (!placeable(c) ? null : hasGeo(c) ? [Number(c.geo.lat), Number(c.geo.lng)] : zipLookup(tbl, c.address?.postalCode));
-          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(tbl.pattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : nearAreas;
+          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(visitorPattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : nearAreas;
           const controls = filters || near ? `${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
           const items = s.items.map(c => {
             const a = c.address, name = t(c.name, lang);
@@ -1600,6 +1607,18 @@ export function claimProblems(spec) {
   return out;
 }
 
+/** Round 18 review: the emergency number check on the spec as it is now (see publishProblems). */
+export function emergencyCheckOf(spec) {
+  const em = spec?.emergency;
+  if (!em || !em.given) return null;
+  const clinics = (spec.pages || []).flatMap(p => (p.sections || []).filter(s => s.type === 'clinicFinder').flatMap(s => s.items || []));
+  const seen = new Set();
+  const countries = clinics.filter(c => (seen.has(c.id) ? false : seen.add(c.id))).map(c => {
+    const st = (em.clinics || []).find(x => x.id === c.id);
+    return st && st.as === c.address?.country ? st.raw : c.address?.country;
+  });
+  return checkEmergencyNumber(em.given, countries.length ? countries : [spec.contact?.address?.country], { override: em.override === true });
+}
 export function publishProblems(spec, loc = localeProblems({ ...spec, locales: (spec.locales?.length ? spec.locales : ['en']).map(l => (typeof l === 'string' ? { code: l.toLowerCase() } : { ...l, code: String(l.code).toLowerCase() })) })) {
   const out = [];
   for (const x of placeholderList(spec)) out.push(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`);
@@ -1624,11 +1643,18 @@ export function publishProblems(spec, loc = localeProblems({ ...spec, locales: (
     out.push(`${paths.length} string(s) have no "${l}" text yet and are shown in "${from}" (no model was available to translate them): ${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ', …' : ''}. Fix: type the ${l} text for each in the Site CMS (Review list → edit), or start the model pool (Ollama on 127.0.0.1:11434) and rebuild the site from its brief so translateSpec fills them (marked needsReview).`);
   }
   // round 18: an emergency number the country table contradicts (R18: 117 for the Philippines, which use 911)
-  const em = spec.emergency;
-  if (em && em.mismatch && em.override !== true) {
+  // round 18 review: re-run on the clinics the spec has now (a CMS edit may have added one in another country); a
+  // clinic still as the brief wrote it keeps the brief's own country (so an unresolved or missing one is not hidden by
+  // the address default)
+  const em = emergencyCheckOf(spec);
+  if (em && em.blocked) {
     const region = c => { try { return new Intl.DisplayNames(['en'], { type: 'region' }).of(c) || c; } catch { return c; } };
-    const exp = Object.entries(em.expected || {}).map(([c, nums]) => `${c} (${region(c)}): ${nums.join(' or ')}`).join('; ');
-    out.push(`emergency number "${em.given}" (brief emergencyNumber) is not a listed emergency number for ${(em.wrongFor?.length ? em.wrongFor : Object.keys(em.expected || {})).join(', ')}${em.unlisted?.length ? ` (${em.unlisted.join(', ')} is not listed for any clinic country)` : ''}; the table says ${exp}. Fix: correct emergencyNumber in the brief, or, if the owner confirms the number is right for this business, set emergencyNumberOverride: true in the brief.`);
+    const fix = `Fix: correct emergencyNumber or the clinic countries in the brief (ISO codes such as PH, DE), or, if the owner confirms "${em.given}" is right for this business, set emergencyNumberOverride: true in the brief.`;
+    if (em.unresolved.length || em.unknown.length) out.push(`emergency number cannot be checked: ${[...em.unresolved.map(r => (r === '(no country)' ? 'a clinic has no country' : `clinic country "${r}" is not a country we can resolve`)), ...em.unknown.map(c => `${c} (${region(c)}) has no entry in the emergency number table`)].join('; ')}. The brief gives "${em.given}" (brief emergencyNumber). ${fix}`);
+    if (em.mismatch) {
+      const exp = Object.entries(em.expected || {}).map(([c, nums]) => `${c} (${region(c)}): ${nums.join(' or ')}`).join('; ');
+      out.push(`emergency number "${em.given}" (brief emergencyNumber) is not a listed emergency number for ${(em.wrongFor?.length ? em.wrongFor : Object.keys(em.expected || {})).join(', ')}${em.unlisted?.length ? ` (${em.unlisted.join(', ')} is not listed for any clinic country)` : ''}; the table says ${exp}. ${fix}`);
+    }
   }
   for (const c of claimProblems(spec)) out.push(`claim not in the brief: ${c}`);
   for (const l of Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []) out.push(`locale "${l}": the menu, buttons and form labels are English copies. Fix: add spec.ui.${l} with every key translated (UI_STRINGS.en lists them) and remove "${l}" from uiNeedsTranslation.`);

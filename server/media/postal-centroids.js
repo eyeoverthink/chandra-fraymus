@@ -252,10 +252,10 @@ const parseKeys = s => Object.fromEntries(s.split(';').map(x => x.trim()).filter
 /** National postcode tables: country → { label, unit, pattern (what a valid code looks like), prefixes }. */
 export const NATIONAL_POSTAL = {
   DE: { label: 'Germany: Leitregionen, Berlin by 3-digit district (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parsePrefixes(DE) },
-  PT: { label: 'Portugal: CP4 districts in Lisbon and Porto, else 2-digit regions (approximate)', unit: 'km', pattern: '^\\d{4}(-?\\d{3})?$', prefixes: parsePrefixes(PT) },
+  PT: { label: 'Portugal: CP4 districts in Lisbon and Porto, else 2-digit regions (approximate)', unit: 'km', pattern: '^\\d{4}(-?\\d{3})?$', full: '^\\d{4}-?\\d{3}$', prefixes: parsePrefixes(PT) },
   // round 8: alpha tables are read by outward code, then by area letters (GB); the others by their digit prefix
-  GB: { label: 'United Kingdom: postcode areas, Manchester by district (approximate)', unit: 'km', pattern: '^[A-Z]{1,2}\\d[A-Z\\d]?(\\d[A-Z]{2})?$', prefixes: parseKeys(GB), alpha: true },
-  BR: { label: 'Brazil: CEP sub-regions by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}(-?\\d{3})?$', prefixes: parseKeys(BR) },
+  GB: { label: 'United Kingdom: postcode areas, Manchester by district (approximate)', unit: 'km', pattern: '^[A-Z]{1,2}\\d[A-Z\\d]?(\\d[A-Z]{2})?$', full: '^[A-Z]{1,2}\\d[A-Z\\d]?\\d[A-Z]{2}$', prefixes: parseKeys(GB), alpha: true },
+  BR: { label: 'Brazil: CEP sub-regions by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}(-?\\d{3})?$', full: '^\\d{5}-?\\d{3}$', prefixes: parseKeys(BR) },
   KR: { label: 'South Korea: postal zones by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parseKeys(KR) },
   // round 9: hand-built approximations (see the SG / CH note above)
   SG: { label: 'Singapore: postal sectors by first two digits, at their district centre (hand-built approximation)', unit: 'km', pattern: '^\\d{6}$', prefixes: parsePrefixes(SG) },

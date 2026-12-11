@@ -85,3 +85,67 @@ export function emergencyText(countries, lang = 'en', { given = null } = {}) {
   if (same) return { text: orList(nums[0][1], lang), known: true };
   return { text: nums.map(([c, n]) => `${orList(n, lang)} (${regionName(c, lang)})`).join('; '), known: true };
 }
+
+// ── round 18 review: a country as written in a brief or the CMS → ISO 3166-1 alpha-2 ─────────────────────────────────
+// The emergency check used to compare only exact ISO-2 codes, so "Philippines" or "PHL" skipped it (117 published).
+// Alpha-3 codes for every country in the table, written by hand; names in English and in the languages the site builder
+// writes (Intl.DisplayNames), accent- and case-folded; plus common English aliases.
+const ALPHA3 = { AUT: 'AT', BEL: 'BE', BGR: 'BG', HRV: 'HR', CYP: 'CY', CZE: 'CZ', DNK: 'DK', EST: 'EE', FIN: 'FI', FRA: 'FR', DEU: 'DE', GRC: 'GR', HUN: 'HU', IRL: 'IE', ITA: 'IT', LVA: 'LV', LTU: 'LT', LUX: 'LU', MLT: 'MT', NLD: 'NL', POL: 'PL', PRT: 'PT', ROU: 'RO', SVK: 'SK', SVN: 'SI', ESP: 'ES', SWE: 'SE', ISL: 'IS', LIE: 'LI', NOR: 'NO', CHE: 'CH', GBR: 'GB', TUR: 'TR', USA: 'US', CAN: 'CA', MEX: 'MX', BRA: 'BR', ARG: 'AR', CHL: 'CL', COL: 'CO', PER: 'PE', JPN: 'JP', KOR: 'KR', CHN: 'CN', HKG: 'HK', TWN: 'TW', SGP: 'SG', IND: 'IN', AUS: 'AU', NZL: 'NZ', KEN: 'KE', TZA: 'TZ', ZAF: 'ZA', NGA: 'NG', GHA: 'GH', MAR: 'MA', TUN: 'TN', EGY: 'EG', ARE: 'AE', SAU: 'SA', ISR: 'IL', RUS: 'RU', UKR: 'UA', BLR: 'BY', KAZ: 'KZ', GEO: 'GE', ARM: 'AM', ALB: 'AL', SRB: 'RS', BIH: 'BA', MNE: 'ME', MKD: 'MK', THA: 'TH', VNM: 'VN', IDN: 'ID', MYS: 'MY', PHL: 'PH', PAK: 'PK', BGD: 'BD', LKA: 'LK', NPL: 'NP', IRN: 'IR', IRQ: 'IQ', JOR: 'JO', LBN: 'LB', QAT: 'QA', KWT: 'KW', DZA: 'DZ', UGA: 'UG', ETH: 'ET', ECU: 'EC', VEN: 'VE', URY: 'UY', CRI: 'CR', PAN: 'PA', DOM: 'DO', GTM: 'GT', BOL: 'BO' };
+const ALIASES = { uk: 'GB', 'great britain': 'GB', britain: 'GB', england: 'GB', scotland: 'GB', wales: 'GB', 'northern ireland': 'GB', usa: 'US', 'u.s.': 'US', 'u.s.a.': 'US', america: 'US', 'united states of america': 'US', holland: 'NL', turkey: 'TR', turkiye: 'TR', korea: 'KR', 'south korea': 'KR', 'republic of korea': 'KR', czechia: 'CZ', 'czech republic': 'CZ', 'hong kong': 'HK', uae: 'AE', emirates: 'AE', russia: 'RU', vietnam: 'VN', 'viet nam': 'VN', persia: 'IR', macedonia: 'MK', 'north macedonia': 'MK', bosnia: 'BA', 'bosnia and herzegovina': 'BA' };
+const NAME_LOCALES = ['en', 'fr', 'es', 'de', 'it', 'pt', 'nl', 'da', 'sv', 'nb', 'fi', 'is', 'pl', 'cs', 'sk', 'hu', 'ro', 'bg', 'hr', 'sr', 'sl', 'el', 'tr', 'ru', 'uk', 'be', 'kk', 'ka', 'hy', 'sq', 'mk', 'ar', 'he', 'fa', 'ur', 'hi', 'bn', 'ne', 'si', 'th', 'vi', 'id', 'ms', 'fil', 'ja', 'ko', 'zh', 'zh-Hant', 'sw', 'am', 'af', 'zu', 'et', 'lv', 'lt', 'mt', 'ga'];
+const foldName = s => String(s ?? '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[’'`]/g, '').replace(/[.,()]/g, ' ').replace(/\s+/g, ' ').trim().replace(/^the /, '');
+let NAMES = null;
+const names = () => {
+  if (NAMES) return NAMES;
+  NAMES = new Map();
+  for (const l of NAME_LOCALES) {
+    let dn; try { dn = new Intl.DisplayNames([l], { type: 'region', fallback: 'none' }); } catch { continue; }
+    for (const c of Object.keys(EMERGENCY_NUMBERS)) {
+      if (c === 'UK') continue;
+      for (const style of ['long', 'short']) {
+        let n; try { n = (style === 'long' ? dn : new Intl.DisplayNames([l], { type: 'region', fallback: 'none', style: 'short' })).of(c); } catch { n = null; }
+        if (n && !NAMES.has(foldName(n))) NAMES.set(foldName(n), c);
+      }
+    }
+  }
+  for (const [k, v] of Object.entries(ALIASES)) if (v) NAMES.set(foldName(k), v);
+  return NAMES;
+};
+const isIso2 = c => { if (!/^[A-Z]{2}$/.test(c)) return false; if (EMERGENCY_NUMBERS[c]) return true; try { return !!new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' }).of(c); } catch { return false; } };
+/** A country as written ("PH", "phl", "Philippines", "Pilipinas", "UK") → ISO-2 ("PH", "GB"), or null when unknown. */
+export function countryCode(x) {
+  const raw = String(x ?? '').trim();
+  if (!raw) return null;
+  const up = raw.toUpperCase();
+  if (up === 'UK') return 'GB';
+  if (isIso2(up)) return up;
+  if (/^[A-Z]{3}$/.test(up) && ALPHA3[up]) return ALPHA3[up];
+  return names().get(foldName(raw)) || null;
+}
+
+/**
+ * Round 18: the brief's own emergencyNumber against the country table. R18: a Manila brief gave 117 (the Philippines use
+ * 911), unflagged. Review: a country written as a name or alpha-3 skipped the check. Every clinic country is normalised
+ * (countryCode); a number the table contradicts, a country that cannot be resolved (missing or unknown) and a country
+ * the table has no entry for all block publishing (publishProblems) unless the owner overrides (emergencyNumberOverride:
+ * true in the brief). Returns null when no number was given.
+ */
+export function checkEmergencyNumber(given, countries, { override = false } = {}) {
+  const text = given == null ? '' : String(given).trim();
+  if (!text) return null;
+  const tokens = [...new Set(text.match(/\d{2,6}/g) || [])];
+  const raws = (countries || []).length ? countries : [null];
+  const unresolved = [], unknown = [], codes = [];
+  for (const r of raws) {
+    const c = countryCode(r);
+    if (!c) { const label = r == null || !String(r).trim() ? '(no country)' : String(r).trim(); if (!unresolved.includes(label)) unresolved.push(label); continue; }
+    if (!emergencyNumbersFor(c)) { if (!unknown.includes(c)) unknown.push(c); continue; }
+    if (!codes.includes(c)) codes.push(c);
+  }
+  const expected = Object.fromEntries(codes.map(c => [c, emergencyNumbersFor(c)]));
+  const listed = new Set(Object.values(expected).flat());
+  const wrongFor = codes.filter(c => !tokens.some(t => expected[c].includes(t)));
+  const unlisted = codes.length ? tokens.filter(t => !listed.has(t)) : [];
+  const mismatch = wrongFor.length > 0 || unlisted.length > 0;
+  return { given: text, expected, mismatch, wrongFor, unlisted, unresolved, unknown, override: override === true, blocked: override !== true && (mismatch || unresolved.length > 0 || unknown.length > 0) };
+}

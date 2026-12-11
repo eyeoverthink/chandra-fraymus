@@ -72,11 +72,14 @@ function ensureSectionIds(page) {
 }
 
 /** Split a full site spec into the base spec + page and collection rows (replaces what the site had). */
-export function importSite(slug, spec, { baseDir, by = 'import' } = {}) {
+export function importSite(slug, spec, { baseDir, by = 'import', fromBrief = false } = {}) {
   slug = slugOf(slug);
   if (!slug) throw err('slug is required');
   if (!spec?.pages?.length) throw err('spec.pages is required');
   const base = JSON.parse(JSON.stringify(spec));
+  // round 18 review: the emergency-number record (with its owner override) and machineTranslationLater are the owner's
+  // word, given in a brief; a raw imported spec cannot bring its own (they would waive publish checks)
+  if (!fromBrief) { delete base.emergency; delete base.machineTranslationLater; }
   const pages = base.pages; delete base.pages;
   const coll = { clinics: [], providers: [], properties: [] };
   for (const p of pages) {
@@ -119,7 +122,7 @@ export async function createSiteFromBrief(slug, brief, { by = 'brief', chat = nu
   const { briefToSpec } = await import('../media/site-spec.js');
   const media = join(siteDir(slug), 'media');
   const { spec, report } = await briefToSpec(brief, { imageDir: media, chat, useModel, strictTranslations });
-  return { ...importSite(slug, spec, { baseDir: media, by }), brief: report };
+  return { ...importSite(slug, spec, { baseDir: media, by, fromBrief: true }), brief: report };
 }
 
 export function listSites() {

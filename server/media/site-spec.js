@@ -18,12 +18,13 @@
 // Without a model, a locale the starters do not cover stays missing and the build fails with the list of strings —
 // never an English fallback.
 import { join } from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildSite, uiTable, claimsIn, copyPrompt, eachLocalised, cellText, isUntranslated, missingUiStrings, placeholderList, runQualityGate, SiteBuildError, UI_STRINGS } from './site-builder.js';
 import { applyGeneratedPhotos, SITE_IMAGE_MODES, workerPainter } from './site-photos.js';
 import { offlineMapArt, validGeo } from './site-map.js';
 import { artPhoto, artSettingFor, clinicSetting, detectSetting, initialsOf, OUTDOOR_SETTINGS, propertySetting } from './site-art.js';
 import { embeddingEvidence, localEmbedder, pickKind, scoreKinds } from './site-classify.js';
-import { emergencyNumbersFor, emergencyText } from './emergency-numbers.js';
+import { checkEmergencyNumber, countryCode, emergencyText } from './emergency-numbers.js';
 import { LABELS_EXTRA, pickLocale } from './site-ui-strings.js';
 import { CLINIC_COUNT, STARTER_I18N } from './site-starter-i18n.js';
 import { pickZipTable } from './zip-centroids.js';
@@ -38,7 +39,14 @@ export const normaliseVertical = v => { const k = String(v || '').toLowerCase().
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const slug = s => String(s || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
 const T = (en, fr, es) => ({ en, fr, es });
-const fill = (s, vars) => String(s).replace(/\{(\w+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m));
+// round 18 review: a value may be an English starter line marked untranslated (see starterCell); filling one, or filling
+// one into a template, gives a marked line too, so English never reaches a non-English page unmarked
+const isMarked = x => isObj(x) && x.needsTranslation === true && typeof x.text === 'string';
+const fill = (s, vars) => {
+  let marked = isMarked(s);
+  const out = String(marked ? s.text : s).replace(/\{(\w+)\}/g, (m, k) => { const v = vars[k]; if (v == null) return m; if (isMarked(v)) { marked = true; return v.text; } return String(v); });
+  return marked ? { text: out, needsTranslation: true, from: 'en' } : out;
+};
 const clip = (s, n) => String(s ?? '').slice(0, n);
 
 /**
@@ -46,7 +54,18 @@ const clip = (s, n) => String(s ?? '').slice(0, n);
  * (site-starter-i18n.js) or the round-11 label table, both keyed by the English text. undefined when none has it: a
  * Traditional Chinese locale never takes the Simplified (zh) line, and nothing falls back to English.
  */
-const starterCell = (p, c) => pickLocale(p, c) ?? (p?.en != null ? pickLocale(STARTER_I18N[p.en], c) ?? pickLocale(LABELS_EXTRA[p.en], c) : undefined);
+const starterCell = (p, c) => pickLocale(p, c) ?? (p?.en != null ? pickLocale(STARTER_I18N[p.en], c) ?? pickLocale(LABELS_EXTRA[p.en], c) ?? englishFallback(p) : undefined);
+/**
+ * Round 18 review: on a site that serves no English (el / cs), a starter line with no text in a site locale used to be
+ * dropped, so no English source was left to translate from, nothing was flagged and the build failed on empty cells.
+ * While briefToSpec builds such a site (NO_ENGLISH), the line is the English text marked untranslated: the preview shows
+ * it as [EN], publishProblems names its starter key, and translateSpec translates it when a model answers. Sites that
+ * serve English keep the old path (translateSpec marks the missing cells from the English cell).
+ */
+const NO_ENGLISH = new AsyncLocalStorage();
+/** On a site with no English: every site locale still missing in obj gets en() as a marked English line. */
+const withEnglish = (obj, codes, en) => { if (NO_ENGLISH.getStore() !== true) return obj; for (const c of codes) if (obj[c] == null) obj[c] = { text: String(en()), needsTranslation: true, from: 'en' }; return obj; };
+const englishFallback = p => (NO_ENGLISH.getStore() === true && typeof p.en === 'string' ? { text: p.en, needsTranslation: true, from: 'en' } : undefined);
 /** A starter phrase { en, fr, es } with {vars} filled, keeping only the site's locales (others are left missing). */
 function phrase(p, vars, codes) {
   const out = {};
@@ -61,7 +80,7 @@ export function plural(forms, n, codes, vars = {}) {
   const out = {};
   for (const c of codes) {
     const f = pickLocale(forms, c);
-    if (!f) continue;
+    if (!f) { if (NO_ENGLISH.getStore() === true && forms.en) { const e = forms.en; out[c] = { text: fill((n === 1 ? e.one : null) ?? e.other, { ...vars, n }), needsTranslation: true, from: 'en' }; } continue; }
     let cat = 'other';
     try { cat = new Intl.PluralRules(c).select(n); } catch { /* unknown tag: other */ }
     const s = f[cat] ?? (n === 1 ? f.one : null) ?? f.other;
@@ -496,24 +515,9 @@ Object.assign(CLINIC.notice, {
   ru: 'Пожалуйста, не указывайте симптомы, диагнозы и другие медицинские сведения. Мы используем отправленное только для организации визита; наша команда записи ответит в течение одного рабочего дня. В экстренном случае звоните {emergency}.',
   fil: 'Huwag isama ang mga sintomas, diagnosis o iba pang detalyeng medikal. Ginagamit lang namin ang ipinadala mo para ayusin ang iyong pagbisita, at sumasagot ang aming scheduling team sa loob ng isang araw ng trabaho. Kung ito ay emergency, tumawag sa {emergency}.',
 });
-/**
- * Round 18: the brief's own emergencyNumber against the country table (emergency-numbers.js). R18: a Manila brief gave
- * 117 (the Philippines use 911) and every page printed it, unflagged. A number the table contradicts for a clinic's
- * country is a publish blocker (publishProblems) unless the brief carries emergencyNumberOverride: true, the owner's
- * explicit word that the number is right for this business. Countries the table does not know are not judged.
- * Returns null when the brief gave no number.
- */
-export function checkEmergencyNumber(given, countries, { override = false } = {}) {
-  const text = given == null ? '' : String(given).trim();
-  if (!text) return null;
-  const tokens = [...new Set(text.match(/\d{2,6}/g) || [])];
-  const known = Object.fromEntries([...new Set((countries || []).map(c => String(c || '').toUpperCase().trim()).filter(Boolean))].map(c => [c, emergencyNumbersFor(c)]).filter(([, n]) => n));
-  const listed = new Set(Object.values(known).flat());
-  const wrong = Object.entries(known).filter(([, nums]) => !tokens.some(t => nums.includes(t))).map(([c]) => c);
-  const unlisted = Object.keys(known).length ? tokens.filter(t => !listed.has(t)) : [];
-  const mismatch = wrong.length > 0 || unlisted.length > 0;
-  return { given: text, expected: known, mismatch, wrongFor: wrong, unlisted, override: override === true };
-}
+// Round 18: the emergency number check lives in emergency-numbers.js (shared with publishProblems, which re-runs it on
+// the current clinics at publish time); re-exported here for callers of the starter.
+export { checkEmergencyNumber };
 // round 17: common spellings of the starter's service keys (R17: a brief's "vaccinations" was kept as literal text and
 // shown as "[PT-PT] vaccinations" on the English page); anything else is still named as the brief wrote it
 const SERVICE_ALIASES = { vaccination: 'vaccines', vaccinations: 'vaccines', immunizations: 'vaccines', immunisations: 'vaccines', pediatric: 'pediatrics', paediatrics: 'pediatrics', paediatric: 'pediatrics', women: 'womens', 'womens-health': 'womens', 'women’s-health': 'womens', "women's-health": 'womens', 'mental-health': 'behavioral', behavioural: 'behavioral', labs: 'lab', laboratory: 'lab', 'lab-tests': 'lab', dentistry: 'dental', 'family-medicine': 'family', 'primary-care': 'family', 'general-practice': 'family' };
@@ -727,7 +731,7 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
       const kind = roomKind(r.type, h ? propSetting(h) : scene);
       const title = r.title ? briefText(r.title, def, codes) : kind.title(P, def, codes);
       const invented = !brief.rooms?.length;
-      rooms.push({ ...(invented ? { placeholder: true } : { placeholder: [r.text ? null : 'text', r.sleeps ? null : 'sleeps', r.sizeM2 ? null : 'sizeM2', r.price?.from ? null : 'price'].filter(Boolean) }), title, text: r.text ? briefText(r.text, def, codes) : kind.text(P), ...(h ? { property: h.id, meta: [h.name] } : {}), sleeps: r.sleeps || (r.type === 'suite' || r.type === 'city' ? 3 : 2), sizeM2: r.sizeM2 || (r.type === 'suite' || r.type === 'city' ? 45 : 24), price: { from: r.price?.from || samplePrice(220, r.price?.currency || brief.currency), currency: r.price?.currency || brief.currency || 'EUR' }, bookingCode: r.bookingCode || `${(h?.bookingCode || h?.id || 'R').toString().toUpperCase().slice(0, 6)}-${(r.type || 'room').toUpperCase()}-${i + 1}`, image: { ...(await shot(`room-${i + 1}`, kind.subject, h ? propSetting(h) : scene, { width: 1600, height: 1200 })), alt: Object.fromEntries(codes.filter(l => cellText(title[l] ?? title[def]) && !isUntranslated(title[l])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(HOSP.roomAlt)[l] ?? '', { room: cellText(title[l] ?? '').toLowerCase(), property: h?.name || name }) })])) } });
+      rooms.push({ ...(invented ? { placeholder: true } : { placeholder: [r.text ? null : 'text', r.sleeps ? null : 'sleeps', r.sizeM2 ? null : 'sizeM2', r.price?.from ? null : 'price'].filter(Boolean) }), title, text: r.text ? briefText(r.text, def, codes) : kind.text(P), ...(h ? { property: h.id, meta: [h.name] } : {}), sleeps: r.sleeps || (r.type === 'suite' || r.type === 'city' ? 3 : 2), sizeM2: r.sizeM2 || (r.type === 'suite' || r.type === 'city' ? 45 : 24), price: { from: r.price?.from || samplePrice(220, r.price?.currency || brief.currency), currency: r.price?.currency || brief.currency || 'EUR' }, bookingCode: r.bookingCode || `${(h?.bookingCode || h?.id || 'R').toString().toUpperCase().slice(0, 6)}-${(r.type || 'room').toUpperCase()}-${i + 1}`, image: { ...(await shot(`room-${i + 1}`, kind.subject, h ? propSetting(h) : scene, { width: 1600, height: 1200 })), alt: withEnglish(Object.fromEntries(codes.filter(l => cellText(title[l] ?? title[def]) && !isUntranslated(title[l])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(HOSP.roomAlt)[l] ?? '', { room: cellText(title[l] ?? '').toLowerCase(), property: h?.name || name }) })])), codes, () => fill(PH.en, { what: fill(HOSP.roomAlt.en, { room: cellText(Object.values(title)[0]).toLowerCase(), property: h?.name || name }) })) } });
       // round 10: room cards are painted too (the first two matter most; each room's own kind: bedroom, suite or garden)
       { const rs = h ? propSetting(h) : scene, cc = h?.country ? String(h.country).toUpperCase() : homeCountry; enqueue(rooms.at(-1).image, `room-${i + 1}`, kind.subject, artSettingFor(rs, cc), { priority: i < 2 ? 1 : 4, country: cc, cityName: h?.city || city }); }
     }
@@ -768,13 +772,16 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     // a Lisbon and a Berlin site). A group across countries names each country's number; an unknown country reads
     // "your local emergency number". Unless the brief gave the number, the line is a sample fact: publishing waits
     // until a person confirms it (footer placeholder 'note'; the request form's notice is a placeholder already).
-    const clinicCountry = c => String(c.country || contact.address?.country || '').toUpperCase() || null;
+    // round 18 review: a country written as a name or ISO alpha-3 ("Philippines", "PHL") is read as its ISO-2 code; one
+    // that cannot be resolved stays as written (upper-cased) so the emergency check can name it and block publishing
+    const rawCountry = c => (c.country || contact.address?.country || null);
+    const clinicCountry = c => { const r = rawCountry(c); return countryCode(r) || (String(r || '').trim().toUpperCase() || null); };
     const countries = clinicsIn.map(clinicCountry);
     const emergencyIn = l => emergencyText(countries.some(c => !c) ? [] : countries, l, { given: brief.emergencyNumber }).text;
     const withEmergency = p => Object.fromEntries(codes.map(l => [l, emergencyLine(p, l, emergencyIn(l))]));
     base.footer.note = withEmergency(CLINIC.footerNote);
     if (!brief.emergencyNumber) base.footer.placeholder = ['note'];
-    const emergencyCheck = checkEmergencyNumber(brief.emergencyNumber, countries, { override: brief.emergencyNumberOverride === true });
+    const emergencyCheck = checkEmergencyNumber(brief.emergencyNumber, clinicsIn.map(rawCountry), { override: brief.emergencyNumberOverride === true });
     if (emergencyCheck) base.emergency = emergencyCheck;
     // US clinics: en-US / es-US so dates read mm/dd/yyyy and dd/mm/aaaa the way the visitor's picker does
     base.locales = (brief.locales || ['en']).map(l => (typeof l === 'string' && (contact.address?.country || 'US') === 'US' && ['en', 'es'].includes(l) ? { code: l, og: `${l}_US` } : l));
@@ -785,6 +792,9 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
       const cname = `${name} ${c.name || ''}`.trim();
       clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await img(`clinic-${id}`, 'clinic', clinicSetting(c, look.setting), CLINIC.clinicAlt, { name: c.name || cname }, { width: 1600, height: 1200 }, { priority: 1 }), cta: { label: P(CLINIC.hereCta) } });
     }
+    // the country each clinic was given in the brief, so publishProblems can re-run the check on the current clinics
+    // (a CMS edit, a clinic added later) without mistaking the address default ('US') for a resolved country
+    if (base.emergency) base.emergency.clinics = clinics.map((c, i) => ({ id: c.id, raw: rawCountry(clinicsIn[i]), as: c.address.country }));
     const providers = [];
     for (const [i, v] of (brief.providers || []).entries()) {
       const id = slug(v.id || v.name) || `provider-${i + 1}`;
@@ -801,6 +811,11 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const heroText = svcKeys.length ? Object.fromEntries(codes.map(l => {
       const names = svcKeys.map(k => svcName(k, l)), tpl = P(CLINIC.heroTextSvc)[l];
       if (!tpl || names.some(x => !x)) return [l, null];
+      // round 18 review: a site with no English and no starter line for this language: the English sentence, marked
+      if (isMarked(tpl) || names.some(isMarked)) {
+        const en = svcKeys.map(k => (typeof k === 'string' && CLINIC.services[k] ? CLINIC.services[k][0].en : titleCase(cellText(typeof k === 'string' ? k : Object.values(k || {})[0]))));
+        return [l, { text: fill(CLINIC.heroTextSvc.en, { services: new Intl.ListFormat('en', { style: 'long', type: 'conjunction' }).format(en.map((x, i) => (i ? x.toLocaleLowerCase('en') : x))), langList: langList('en') }), needsTranslation: true, from: 'en' }];
+      }
       const list = new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(names.map((x, i) => (i && l.split('-')[0] !== 'de' ? x.toLocaleLowerCase(l) : x)));
       return [l, fill(tpl, { services: list, langList: langList(l) })];
     }).filter(([, v]) => v)) : null;
@@ -913,9 +928,10 @@ export async function translateSpec(spec, chat, { from, batch = 80, markMissing 
   const missing = new Map(codes.map(c => [c, []]));
   const isSrc = x => cellText(x) && !isUntranslated(x);
   eachLocalised(spec, new Set(codes), (v, path) => {
-    const srcLoc = isSrc(v[def]) ? def : isSrc(v.en) ? 'en' : Object.keys(v).find(k => isSrc(v[k]));
-    if (!srcLoc) return;
-    const src = cellText(v[srcLoc]);
+    let srcLoc = isSrc(v[def]) ? def : isSrc(v.en) ? 'en' : Object.keys(v).find(k => isSrc(v[k]));
+    let src = srcLoc ? cellText(v[srcLoc]) : null;
+    // round 18 review: a site with no English carries the starter's English as marked cells; translate from that
+    if (!srcLoc) { const k = Object.keys(v).find(x => isUntranslated(v[x])); if (!k) return; srcLoc = v[k].from || 'en'; src = v[k].text; }
     // a cell still holding another language (an earlier pass had no model) is translated like a missing one
     for (const c of codes) if (!cellText(v[c]).trim() || isUntranslated(v[c])) missing.get(c).push({ v, path, src, srcLoc });
   });
@@ -1044,7 +1060,8 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   // round 9: opt-in generated pictures (site-photos.js); 'art' (the default) keeps the drawn placeholders only
   const imageMode = SITE_IMAGE_MODES.includes(siteImages || brief.siteImages) ? (siteImages || brief.siteImages) : 'art';
   const photos = imageMode === 'generated' ? { mode: 'generated', queue: [] } : null;
-  const spec = await starter(vertical, { ...brief, locales }, { imageDir, codes, def, look, photos });
+  const noEnglish = !codes.some(c => String(c).toLowerCase().split('-')[0] === 'en');
+  const spec = await NO_ENGLISH.run(noEnglish, () => starter(vertical, { ...brief, locales }, { imageDir, codes, def, look, photos }));
   let imagesReport = { mode: imageMode };
   if (photos) {
     try { imagesReport = await applyGeneratedPhotos(photos.queue, { imageDir, max: Number(brief.maxSitePhotos) > 0 ? Math.min(40, Math.floor(Number(brief.maxSitePhotos))) : undefined, painter: photoPainter || workerPainter({ waitMs: photoWaitMs, outDir: join(imageDir, '..', 'painted') }) }); }
