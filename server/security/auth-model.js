@@ -191,9 +191,20 @@ export function definitionIndex(texts, { deadline = Infinity, late = null } = {}
 }
 
 const EXTS = ['', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '/index.js', '/index.ts', '/index.mjs'];
-function resolveModule(fromFile, spec, files) {
-  if (!/^\.{1,2}\//.test(spec)) return null;
-  const base = posix.normalize(posix.join(posix.dirname(fromFile), spec));
+function resolveModule(fromFile, spec, files, packages = null) {
+  let base;
+  if (/^\.{1,2}\//.test(spec)) base = posix.normalize(posix.join(posix.dirname(fromFile), spec));
+  else {
+    // round 19: a workspace package of a monorepo ('@clinic/shared', '@clinic/shared/src/x') is code in the scanned folder
+    const pkg = packages && [...packages.keys()].filter(n => spec === n || spec.startsWith(n + '/')).sort((a, b) => b.length - a.length)[0];
+    if (!pkg) return null;
+    const { dir, main } = packages.get(pkg);
+    if (spec === pkg) {
+      for (const cand of [main, 'src/index', 'index', 'lib/index'].filter(Boolean)) { const b = posix.normalize(posix.join(dir, cand)); for (const e of EXTS) if (files.has(b + e)) return b + e; const ne = b.replace(/\.[cm]?[jt]sx?$/, ''); for (const e of EXTS) if (files.has(ne + e)) return ne + e; }
+      return null;
+    }
+    base = posix.normalize(posix.join(dir, spec.slice(pkg.length + 1)));
+  }
   for (const e of EXTS) if (files.has(base + e)) return base + e;
   const noExt = base.replace(/\.[cm]?[jt]sx?$/, '');
   for (const e of EXTS) if (files.has(noExt + e)) return noExt + e;
@@ -201,9 +212,9 @@ function resolveModule(fromFile, spec, files) {
 }
 
 /** local name -> { file|null, pkg|null, name: exported name | 'default' | '*' } for one file. */
-function importsOf(file, text, files) {
+function importsOf(file, text, files, packages = null) {
   const out = new Map();
-  const add = (local, spec, name) => { const f = resolveModule(file, spec, files); out.set(local, { file: f, pkg: f ? null : spec, name }); };
+  const add = (local, spec, name) => { const f = resolveModule(file, spec, files, packages); out.set(local, { file: f, pkg: f ? null : spec, name }); };
   for (const m of text.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) add(m[1], m[2], '*');
   for (const m of text.matchAll(/\b(?:const|let|var)\s+\{([^}]*)\}\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
     for (const part of m[1].split(',')) { const [a, b] = part.split(':').map(s => s.trim()); if (a && IDENT.test(a)) add(b && IDENT.test(b) ? b : a, m[2], a); }
@@ -226,14 +237,14 @@ const FN_LITERAL = /^(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-
 /**
  * Build the model from the scanned texts (rel path -> text). Cheap enough for 700+ files: one regex pass per file.
  */
-export function buildAuthModel(texts, { deadline = Infinity } = {}) {
+export function buildAuthModel(texts, { deadline = Infinity, packages = null } = {}) {
   // review r18: the model has its own share of the scan's time budget; files it could not index are listed in
   // `incomplete` (their names fall back to name-only judgement) instead of the model running past the budget
   const late = new Set();
   const files = new Set(texts.keys());
   const defs = definitionIndex(texts, { deadline, late });
   const imports = new Map();
-  for (const [file, text] of texts) if (text.length <= 400_000) { if (Date.now() > deadline) { late.add(file); continue; } imports.set(file, importsOf(file, text, files)); }
+  for (const [file, text] of texts) if (text.length <= 400_000) { if (Date.now() > deadline) { late.add(file); continue; } imports.set(file, importsOf(file, text, files, packages)); }
   const cache = new Map();
 
   const defIn = (name, file) => (defs.get(name) || []).filter(d => d.file === file);

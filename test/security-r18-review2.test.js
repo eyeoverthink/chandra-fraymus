@@ -115,7 +115,9 @@ test('review: .ejs, .astro and .json files are named in skipped and SARIF; a UTF
   writeFileSync(join(root, 'junk.js'), Buffer.from(Array.from({ length: 400 }, (_, i) => (i * 37) % 256)));
   const r = scanRepo(root, { deps: false });
   const notif = r.sarif.runs[0].invocations[0].toolExecutionNotifications;
-  for (const f of ['views/page.ejs', 'src/Page.astro', 'data/config.json']) {
+  // round 19: .ejs templates and .json config are analysed now; .astro is still named as not analysed
+  for (const f of ['views/page.ejs', 'data/config.json']) assert.ok(r.scannedFiles.includes(f), `${f} analysed`);
+  for (const f of ['src/Page.astro']) {
     assert.ok(r.skipped.some(s => s.file === f), `${f} not named`);
     assert.ok(notif.some(n => n.locations?.[0]?.physicalLocation?.artifactLocation?.uri === f), `${f} not in SARIF`);
   }
@@ -146,7 +148,9 @@ test('review: hipaaForScan on a root that was never scanned says "not scanned", 
   for (const g of never.safeguards) assert.equal(g.status, 'not-scanned', g.id);
   const implicit = H.hipaaForScan({ root: 'C:/never/scanned', findings: [] });
   for (const g of implicit.safeguards) assert.equal(g.status, 'not-scanned', g.id);
-  const clean = H.hipaaForScan({ root: 'C:/clean', findings: [], scanned: true });
+  // round 19: "no findings" also needs the scan's coverage (here every code file was analysed); without it, never "no findings"
+  assert.ok(!H.hipaaForScan({ root: 'C:/clean', findings: [], scanned: true }).safeguards.some(g => g.status === 'no-findings'));
+  const clean = H.hipaaForScan({ root: 'C:/clean', findings: [], scanned: true, coverage: { byLanguage: { javascript: { lang: 'javascript', analysed: 3, skipped: 0, supported: true, code: true } }, codeAnalysed: 3, codeTotal: 3, ratio: 1 } });
   assert.ok(clean.safeguards.some(g => g.status === 'no-findings'));
 });
 

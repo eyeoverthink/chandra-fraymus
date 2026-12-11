@@ -2,9 +2,10 @@
 // Read-only: it opens files for reading, never writes, never executes scanned code, never makes a network call.
 // (The optional Semgrep wrapper runs only a semgrep binary that is already installed and only when asked.)
 import { readdirSync, lstatSync, readFileSync, existsSync, openSync, readSync, closeSync } from 'node:fs';
-import { join, relative, sep, resolve, extname, basename } from 'node:path';
+import { join, relative, sep, resolve, extname, basename, posix } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { analyzeSource, analyzeConfig } from './analyze.js';
+import { analyzeSource } from './analyze.js';
+import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, POLY_LANG } from './analyze-more.js';
 import { buildAuthModel, gateBehaviour, credentialGate } from './auth-model.js';
 import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
@@ -13,9 +14,38 @@ import { likelySafe, isLikelySafe } from './tier.js';
 
 export const SCANNER_VERSION = '1.3.0';
 const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
-const CONFIG_EXT = new Set(['.yml', '.yaml', '.env', '.properties', '.ini']);
+// round 19 (F3): IaC and config files are analysed for secrets, public exposure, privileged containers and TLS facts
+const CONFIG_EXT = new Set(['.yml', '.yaml', '.env', '.properties', '.ini', '.json', '.jsonc', '.json5', '.tf', '.tfvars', '.hcl', '.toml', '.cfg', '.conf', '.npmrc', '.pypirc', '.netrc', '.yarnrc']);
+const CONFIG_NAME = /^(?:Dockerfile|Containerfile)(?:\..+)?$|\.dockerfile$|^\.(?:npmrc|pypirc|netrc|yarnrc|env)(?:\..+)?$|^\.yarnrc\.yml$/i;
 // markup whose <script> blocks are scanned (the rest of the file is blanked, so lines stay where they are)
 const MARKUP_EXT = new Set(['.vue', '.html', '.htm', '.svelte']);
+const TEMPLATE_EXT = new Set(['.ejs', '.hbs', '.handlebars']);
+// languages this scanner has no rules for: named as "language unsupported" and counted against coverage
+const UNSUPPORTED_CODE = new Map([['.rb', 'ruby'], ['.php', 'php'], ['.cs', 'csharp'], ['.kt', 'kotlin'], ['.kts', 'kotlin'], ['.scala', 'scala'], ['.rs', 'rust'], ['.swift', 'swift'],
+  ['.c', 'c'], ['.h', 'c'], ['.cpp', 'cpp'], ['.cc', 'cpp'], ['.hpp', 'cpp'], ['.m', 'objective-c'], ['.pl', 'perl'], ['.pm', 'perl'], ['.lua', 'lua'], ['.ex', 'elixir'], ['.exs', 'elixir'],
+  ['.erb', 'ruby-template'], ['.pug', 'pug-template'], ['.jade', 'pug-template'], ['.twig', 'twig-template'], ['.jsp', 'java-template'], ['.cshtml', 'razor-template'], ['.groovy', 'groovy'], ['.dart', 'dart'], ['.clj', 'clojure'], ['.fs', 'fsharp'], ['.vb', 'vb']]);
+const BINARY_EXT = /\.(?:png|jpe?g|gif|webp|bmp|ico|icns|tiff?|psd|svgz|woff2?|ttf|otf|eot|pdf|zip|gz|tgz|bz2|xz|7z|rar|tar|jar|war|class|pyc|pyo|o|a|so|dll|dylib|exe|bin|wasm|mp3|mp4|m4a|wav|ogg|flac|webm|mov|avi|mkv|db|sqlite3?|dat|pak|onnx|gguf|safetensors|pt|ckpt|npy|npz|parquet|lockb)$/i;
+/** Language label of a file name (coverage by language, round 19). */
+export function languageOf(rel) {
+  const base = rel.split('/').pop(); const ext = extname(base).toLowerCase();
+  if (/^\.(?:js|mjs|cjs|jsx)$/.test(ext)) return 'javascript';
+  if (/^\.(?:ts|tsx|mts|cts)$/.test(ext)) return 'typescript';
+  if (MARKUP_EXT.has(ext)) return 'markup';
+  if (POLY_LANG[ext]) return POLY_LANG[ext];
+  if (TEMPLATE_EXT.has(ext)) return 'template';
+  if (UNSUPPORTED_CODE.has(ext)) return UNSUPPORTED_CODE.get(ext);
+  if (/\.(?:tf|tfvars|hcl)$/.test(ext)) return 'terraform';
+  if (/^(?:Dockerfile|Containerfile)/i.test(base) || ext === '.dockerfile') return 'dockerfile';
+  if (/\.ya?ml$/.test(ext)) return 'yaml';
+  if (/\.json5?c?$/.test(ext)) return 'json';
+  if (/^\.env/.test(base) || ext === '.env') return 'env';
+  if (CONFIG_EXT.has(ext) || CONFIG_NAME.test(base)) return 'config';
+  return null;
+}
+/** Languages whose files count as code in the coverage ratio. */
+export const CODE_LANGS = new Set(['javascript', 'typescript', 'markup', 'python', 'go', 'java', 'template', ...UNSUPPORTED_CODE.values()]);
+/** Languages this scanner has rules for (anything else in CODE_LANGS is "language unsupported"). */
+export const SUPPORTED_LANGS = new Set(['javascript', 'typescript', 'markup', 'python', 'go', 'java', 'template', 'terraform', 'dockerfile', 'yaml', 'json', 'env', 'config']);
 // Round 18 (auditor): folders and file types used to vanish with a bare count, and a first-party src/vendor/ was never
 // read. Now nothing the scanner sees disappears silently: every file it does not analyse is named in result.skipped
 // with the reason, in the notes, the summary, SARIF toolExecutionNotifications and the dashboard.
@@ -106,9 +136,11 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
   const excluded = makeExcluder(exclude);
   const out = []; const skipped = []; let overflow = 0; let stopped = false; // eslint-disable-line no-unused-vars
   const counts = { total: 0, byReason: {}, otherTypes: {}, symlinks: 0, tooLarge: 0, excluded: 0 };
+  // round 19: code skipped only by the test/build folder policy is held back; scanRepo analyses it when shipped code requires it
+  const held = [];
   const skip = (rel, reason, kind = 'file', key = reason) => {
     counts.total++; counts.byReason[key] = (counts.byReason[key] || 0) + 1;
-    if (skipped.length < MAX_SKIP_LIST) skipped.push({ file: rel.split(sep).join('/') + (kind === 'dir' ? '/' : ''), reason, kind });
+    if (skipped.length < MAX_SKIP_LIST) skipped.push({ file: rel.split(sep).join('/') + (kind === 'dir' ? '/' : ''), reason, kind, key });
     else overflow++;
   };
   const walk = (dir, inherited) => {
@@ -132,17 +164,21 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
       }
       if (!st.isFile()) continue;
       const ext = extname(e.name).toLowerCase();
-      const isEnv = /^\.env(?:\.|$)/.test(e.name);
-      let kind = null;
+      let kind = null; let lang = null;
+      const textSkip = (reason, key) => { if (!inherited && !excluded(rel) && st.size <= MAX_BYTES && !BINARY_EXT.test(e.name)) out.push({ full, rel: rel.split(sep).join('/'), secretsOnly: true }); skip(rel, inherited ? inherited.reason : reason, 'file', inherited ? inherited.key : key); };
       if (CODE_EXT.has(ext)) kind = 'code';
-      else if (CONFIG_EXT.has(ext) || isEnv) kind = 'config';
+      else if (CONFIG_EXT.has(ext) || CONFIG_NAME.test(e.name)) kind = 'config';
       else if (MARKUP_EXT.has(ext)) kind = 'markup';
+      else if (POLY_LANG[ext]) { kind = 'poly'; lang = POLY_LANG[ext]; }
+      else if (TEMPLATE_EXT.has(ext)) kind = 'template';
       else if (!ext) {
         const h = head(full);
         if (JS_SHEBANG.test(h)) kind = 'code';
-        else { skip(rel, h.startsWith('#!') ? `script for another interpreter (${h.split('\n')[0].slice(2, 60).trim()}): this scanner reads JavaScript and TypeScript` : 'extensionless file without a JavaScript shebang: not code this scanner reads', 'file', h.startsWith('#!') ? 'other-language script' : 'extensionless, not JavaScript'); continue; }
-      } else { counts.otherTypes[ext] = (counts.otherTypes[ext] || 0) + 1; skip(rel, `not a file type this scanner reads (${ext}): JavaScript, TypeScript, script blocks in markup and config files are read`, 'file', 'other file type'); continue; }
-      if (inherited) { skip(rel, inherited.reason, 'file', inherited.key); continue; }
+        else if (/^#!.*\bpython[\d.]*\b/.test(h)) { kind = 'poly'; lang = 'python'; }
+        else { textSkip(h.startsWith('#!') ? `script for another interpreter (${h.split('\n')[0].slice(2, 60).trim()}): language unsupported; known-format secrets were still checked` : 'extensionless file without a JavaScript or Python shebang: not code this scanner reads; known-format secrets were still checked', h.startsWith('#!') ? 'other-language script' : 'extensionless, not JavaScript'); continue; }
+      } else if (UNSUPPORTED_CODE.has(ext)) { counts.otherTypes[ext] = (counts.otherTypes[ext] || 0) + 1; textSkip(`language unsupported (${UNSUPPORTED_CODE.get(ext)}): this scanner has no rules for it, so its code is not analysed (it counts against coverage); known-format secrets were still checked`, 'language unsupported'); continue; }
+      else { counts.otherTypes[ext] = (counts.otherTypes[ext] || 0) + 1; textSkip(`not a file type this scanner reads (${ext}): JavaScript, TypeScript, Python, Go, Java, templates, markup scripts, IaC and config files are read${BINARY_EXT.test(e.name) ? '' : '; known-format secrets were still checked'}`, 'other file type'); continue; }
+      if (inherited) { if (kind === 'code' && (inherited.key === 'test folder' || inherited.key === 'build output')) held.push({ full, rel: rel.split(sep).join('/'), size: st.size }); skip(rel, inherited.reason, 'file', inherited.key); continue; }
       if (excluded(rel)) { counts.excluded++; skip(rel, 'excluded by the exclude list given to this scan', 'file', 'excluded by request'); continue; }
       if (kind === 'code' && !includeTests && isTestName(e.name)) { skip(rel, 'test file (*.test.* / *.spec.*): not shipped; pass includeTests to scan it', 'file', 'test file'); continue; }
       if (kind === 'code' && isDtsName(e.name)) { skip(rel, 'TypeScript declaration file (.d.ts): types only, no runtime code', 'file', 'type declarations'); continue; }
@@ -150,12 +186,14 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
       if (st.size > MAX_BYTES) { counts.tooLarge++; skip(rel, `larger than ${Math.round(MAX_BYTES / 1e6 * 10) / 10} MB: not read`, 'file', 'too large'); continue; }
       // review r18: past the file limit every remaining file is still named, one by one
       if (out.length >= maxFiles) { stopped = true; skip(rel, `file limit of ${maxFiles} reached: not analysed`, 'file', 'file limit reached'); continue; }
-      out.push({ full, rel: rel.split(sep).join('/'), config: kind === 'config', markup: kind === 'markup' });
+      out.push({ full, rel: rel.split(sep).join('/'), config: kind === 'config', markup: kind === 'markup', poly: kind === 'poly' ? lang : null, template: kind === 'template' });
     }
   };
   walk(root, null);
   counts.listed = skipped.length; counts.notListed = overflow;
-  return { files: out, skipped, stats: counts };
+  // secrets-only text files are capped too (a docs folder of 50k pages must not stall the scan)
+  let nText = 0; const files = out.filter(f => !f.secretsOnly || ++nText <= maxFiles);
+  return { files, skipped, stats: counts, held };
 }
 
 // ---------- precision pass at repo level (r11) ----------
@@ -218,15 +256,16 @@ export function scanRepo(root, opts = {}) {
   if (!lstatSync(abs).isDirectory()) throw new Error(`not a folder: ${abs}`);
   const budget = opts.timeBudgetMs ?? 120_000;
   const listed = listFiles(abs, opts);
-  const { files } = listed;
-  const skipped = [...listed.skipped];
+  const files = [...listed.files];
+  let skipped = [...listed.skipped];
   const skipStats = listed.stats;
-  const skipLater = (file, reason, key) => { skipStats.total++; skipStats.byReason[key] = (skipStats.byReason[key] || 0) + 1; if (skipped.length < MAX_SKIP_LIST) skipped.push({ file, reason, kind: 'file' }); else skipStats.notListed++; };
+  const skipLater = (file, reason, key) => { skipStats.total++; skipStats.byReason[key] = (skipStats.byReason[key] || 0) + 1; if (skipped.length < MAX_SKIP_LIST) skipped.push({ file, reason, kind: 'file', key }); else skipStats.notListed++; };
   const notes = [];
   const texts = new Map();
+  const read = (f) => { try { const r = readSource(f.full); if (r.error) { if (!f.secretsOnly) skipLater(f.rel, r.error, 'undecodable'); f.unreadable = true; return null; } return r.text; } catch (e) { if (!f.secretsOnly) skipLater(f.rel, `could not be read (${e.code || e.message})`, 'unreadable'); f.unreadable = true; return null; } };
   for (const f of files) {
-    if (f.config) { try { const r = readSource(f.full); if (r.error) { skipLater(f.rel, r.error, 'undecodable'); f.unreadable = true; } else f.text = r.text; } catch (e) { skipLater(f.rel, `could not be read (${e.code || e.message})`, 'unreadable'); f.unreadable = true; } continue; }
-    let text; try { const r = readSource(f.full); if (r.error) { skipLater(f.rel, r.error, 'undecodable'); f.unreadable = true; continue; } text = r.text; } catch (e) { skipLater(f.rel, `could not be read (${e.code || e.message})`, 'unreadable'); f.unreadable = true; continue; }
+    if (f.config || f.poly || f.template || f.secretsOnly) { const t = read(f); if (t !== null) f.text = t; continue; }
+    let text = read(f); if (text === null) continue;
     if (f.markup) {
       const sb = scriptBlocks(text);
       if (!sb.blocks) { skipLater(f.rel, 'markup file with no <script> block or inline handler: nothing to scan', 'markup without script'); f.noScript = true; continue; }
@@ -234,27 +273,71 @@ export function scanRepo(root, opts = {}) {
     }
     texts.set(f.rel, text);
   }
+  // round 19 (hide H1/H2): code under a test/ or build/ folder that shipped code require()s or imports is shipped code:
+  // it is analysed (and named in a note), not skipped. Followed transitively; an explicit exclude still wins.
+  if (listed.held.length) {
+    const heldMap = new Map(listed.held.map(h => [h.rel, h]));
+    const EX = ['', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '/index.js', '/index.ts', '/index.mjs'];
+    const resolveHeld = (from, spec) => { const base = posix.normalize(posix.join(posix.dirname(from), spec)); const ne = base.replace(/\.[cm]?[jt]sx?$/, ''); for (const b of [base, ne]) for (const e of EX) if (heldMap.has(b + e)) return b + e; return null; };
+    let queue = [...texts.keys()];
+    const promoted = [];
+    while (queue.length && heldMap.size) {
+      const next = [];
+      for (const rel of queue) {
+        for (const m of (texts.get(rel) || '').matchAll(/\brequire\s*\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)|\bimport\s+(?:[^'";]+?\s+from\s+)?['"](\.{1,2}\/[^'"]+)['"]|\bimport\s*\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)|\bexport\s+(?:\*|\{[^}]*\})\s+from\s+['"](\.{1,2}\/[^'"]+)['"]/g)) {
+          const h = resolveHeld(rel, m[1] || m[2] || m[3] || m[4]); if (!h) continue;
+          const held = heldMap.get(h); heldMap.delete(h);
+          if (held.size > MAX_BYTES) continue;
+          const f = { full: held.full, rel: h, promotedBy: rel };
+          const t = read(f); if (t === null) continue;
+          texts.set(h, t); files.push(f); next.push(h); promoted.push(`${h} (required by ${rel})`);
+          const i = skipped.findIndex(s => s.file === h);
+          if (i >= 0) { const k = skipped[i].key; skipped.splice(i, 1); skipStats.total--; if (k && skipStats.byReason[k]) skipStats.byReason[k]--; }
+        }
+      }
+      queue = next;
+    }
+    if (promoted.length) notes.push(`analysed although under a test or build folder, because shipped code requires it: ${promoted.slice(0, 8).join(', ')}${promoted.length > 8 ? ` and ${promoted.length - 8} more` : ''}`);
+  }
+  // round 19 (mono M6): workspace packages of a monorepo, so `import { x } from '@clinic/shared'` resolves to its source
+  const packages = new Map();
+  for (const f of files) {
+    if (!f.config || !/(?:^|\/)package\.json$/.test(f.rel) || !f.text) continue;
+    try { const j = JSON.parse(f.text); if (typeof j.name === 'string' && j.name) packages.set(j.name, { dir: posix.dirname(f.rel) === '.' ? '' : posix.dirname(f.rel), main: typeof j.main === 'string' ? j.main : typeof j.module === 'string' ? j.module : typeof j.exports === 'string' ? j.exports : (typeof j.exports?.['.'] === 'string' ? j.exports['.'] : null) }); } catch { /* not JSON */ }
+  }
   // repo-level auth model: which functions are gates (by what they do), which routers are mounted where, behind what
-  const authModel = buildAuthModel(texts, { deadline: started + Math.max(50, budget * 0.6) });
+  const authModel = buildAuthModel(texts, { deadline: started + Math.max(50, budget * 0.6), packages });
   if (authModel.incomplete.length) notes.push(`auth model: time budget share reached before indexing ${authModel.incomplete.length} file(s) (${authModel.incomplete.slice(0, 5).join(', ')}${authModel.incomplete.length > 5 ? ', …' : ''}); middleware defined there is judged by its name only`);
   const findings = [];
   let analysed = 0; let failures = 0; let timedOut = false;
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
+  const analysedFiles = [];
   for (const f of files) {
     if (f.unreadable || f.noScript) continue;
-    if (timedOut || Date.now() - started > budget) { timedOut = true; skipLater(f.rel, `time budget of ${budget} ms reached before this file was analysed`, 'time budget reached'); continue; }
-    const text = f.config ? f.text : texts.get(f.rel);
+    if (timedOut || Date.now() - started > budget) { timedOut = true; if (!f.secretsOnly) skipLater(f.rel, `time budget of ${budget} ms reached before this file was analysed`, 'time budget reached'); continue; }
+    const text = (f.config || f.poly || f.template || f.secretsOnly) ? f.text : texts.get(f.rel);
     if (text === undefined) continue;
     try {
-      const list = f.config ? analyzeConfig(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget });
-      const vendored = f.config ? null : vendoredReason(f.rel, text);
+      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget });
+      const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
-      analysed++; scannedFiles.push(f.rel);
+      scannedFiles.push(f.rel);
+      if (!f.secretsOnly) { analysed++; analysedFiles.push(f.rel); }
     } catch (e) {
       if (e.code === 'SCAN_BUDGET') { timedOut = true; skipLater(f.rel, `time budget of ${budget} ms reached while this file was analysed: not analysed`, 'time budget reached'); continue; }
-      failures++; notes.push(`${f.rel}: analysis failed (${e.message})`); skipLater(f.rel, `analysis failed (${e.message.slice(0, 120)})`, 'analysis failed');
+      failures++; notes.push(`${f.rel}: analysis failed (${e.message})`); if (!f.secretsOnly) skipLater(f.rel, `analysis failed (${e.message.slice(0, 120)})`, 'analysis failed');
     }
+  }
+  // round 19 (F4): git history, bounded and offline: a secret removed from the working tree but still committed stays a finding
+  let history = null;
+  if (opts.history !== false) {
+    const cache = new Map();
+    const currentText = (rel) => { if (cache.has(rel)) return cache.get(rel); let t = null; try { const p = join(abs, rel); if (existsSync(p) && lstatSync(p).size <= MAX_BYTES) t = readFileSync(p, 'utf8'); } catch { /* gone */ } cache.set(rel, t); return t; };
+    history = scanGitHistory(abs, { currentText, timeoutMs: Math.max(2_000, Math.min(20_000, budget - (Date.now() - started))) });
+    if (history.note) notes.push(history.note);
+    findings.push(...history.findings);
+    for (const f of history.files) if (!scannedFiles.includes(f)) scannedFiles.push(f);
   }
   // missing-auth: a handler defined in another scanned file that checks the caller itself is not a gap
   if (findings.some(f => f.ruleId === 'express/missing-auth')) {
@@ -298,14 +381,34 @@ export function scanRepo(root, opts = {}) {
   const other = Object.entries(skipStats.otherTypes || {}).sort((a, b) => b[1] - a[1]);
   if (other.length) notes.push(`files of other types are not code this scanner reads: ${other.slice(0, 10).map(([e, n]) => `${e} x${n}`).join(', ')}${other.length > 10 ? ', …' : ''}`);
   const filesSkipped = { ...skipStats, byReason: { ...skipStats.byReason } };
+  const coverage = coverageOf(analysedFiles, skipped);
+  if (coverage.codeTotal && coverage.codeAnalysed < coverage.codeTotal) notes.unshift(`coverage: ${coverage.codeAnalysed} of ${coverage.codeTotal} code files analysed (${Object.entries(coverage.byLanguage).filter(([, v]) => v.skipped && CODE_LANGS.has(v.lang)).map(([k, v]) => `${k}: ${v.skipped} not analysed${v.supported ? '' : ', language unsupported'}`).join('; ')}): a clean result covers only what was read`);
   const stats = { root: abs, filesScanned: analysed, likelySafe: likely, filesSkipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
   const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns, skipped });
-  return { findings, scannedFiles, skipped, counts, byRule, stats, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes) };
+  return { findings, scannedFiles, skipped, counts, byRule, stats, coverage, history: history ? { ran: history.ran, found: history.findings.length } : null, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes, coverage) };
 }
 
-export function summarize(findings, counts, byRule, stats, notes = []) {
+// skip reasons that are policy (not shipped, generated, excluded on purpose): they do not count against coverage
+const POLICY_KEYS = new Set(['test folder', 'build output', 'excluded by request', 'test file', 'type declarations', 'minified bundle', 'third-party or tool folder', 'symlink', 'markup without script']);
+/**
+ * Round 19 (F2): files analysed vs not analysed per language. `codeAnalysed / codeTotal` counts code files only (any
+ * language, supported or not); config and IaC files are listed per language too. A clean result is worth only as
+ * much as this ratio.
+ */
+export function coverageOf(analysedFiles, skipped) {
+  const byLanguage = {};
+  const bump = (lang, k) => { if (!lang) return; (byLanguage[lang] ||= { lang, analysed: 0, skipped: 0, supported: SUPPORTED_LANGS.has(lang), code: CODE_LANGS.has(lang) })[k]++; };
+  for (const rel of analysedFiles) bump(languageOf(rel), 'analysed');
+  for (const s of skipped || []) if (s.kind === 'file' && !POLICY_KEYS.has(s.key)) bump(languageOf(s.file), 'skipped');
+  let codeAnalysed = 0, codeTotal = 0;
+  for (const v of Object.values(byLanguage)) if (v.code) { codeAnalysed += v.analysed; codeTotal += v.analysed + v.skipped; }
+  return { byLanguage, codeAnalysed, codeTotal, ratio: codeTotal ? Math.round((codeAnalysed / codeTotal) * 1000) / 1000 : null };
+}
+
+export function summarize(findings, counts, byRule, stats, notes = [], coverage = null) {
   const lines = [];
   lines.push(`security.scan: ${findings.length} finding(s) in ${stats.filesScanned} file(s), ${stats.ms} ms${stats.likelySafe ? ` (${stats.likelySafe} of them likely safe, listed last)` : ''}`);
+  if (coverage?.codeTotal && coverage.codeAnalysed < coverage.codeTotal) lines.push(`coverage: ${coverage.codeAnalysed} of ${coverage.codeTotal} code files analysed; findings and "no findings" cover only those`);
   lines.push(SEVERITY_ORDER.map(s => `${s} ${counts[s]}`).join('  |  '));
   const top = Object.entries(byRule).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k} x${v}`);
   if (top.length) lines.push(`top rules: ${top.join(', ')}`);

@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, MIN_REASON } from './securityFindings.js';
+import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON } from './securityFindings.js';
 
 // Security findings dashboard (gauntlet r11 D6): what security.scan found, in plain words, with a status a person sets
 // (open / accepted risk / fixed / false positive), who set it, and the history. Changes are admin writes: they need
@@ -32,6 +32,7 @@ function Summary({ summary, onShowLikely }) {
       <div style={{ borderLeft: '1px solid #2a2740', paddingLeft: 16 }}>
         <div style={muted}>Accepted risk {summary.byStatus.accepted_risk} · Fixed {summary.byStatus.fixed} · False positive {summary.byStatus.false_positive}</div>
         <div style={muted}>Last scan {relTime(r.at)} of <code>{r.root}</code> · {r.files} files · {r.ms} ms · by {whoLabel(r.by, r.via)}</div>
+        {r.coverage?.codeTotal > 0 && r.coverage.codeAnalysed < r.coverage.codeTotal && <div style={{ fontSize: 12, color: '#fbbf24' }} data-testid="coverage-warning">{coverageLines(r.coverage)[0]}</div>}
         {summary.pendingReview > 0 && <div style={{ fontSize: 12, color: '#fbbf24' }} data-testid="pending-review">{summary.pendingReview} critical/high finding(s) someone asked to close are pending second review: still counted above until a different admin confirms.</div>}
         {r.skippedCount > 0 && (
           <details style={{ marginTop: 4 }} data-testid="skipped-files">
@@ -145,6 +146,11 @@ function HipaaTab({ root }) {
       </div>
       <div style={{ ...box, color: '#e0e0f0', fontSize: 13 }} data-testid="hipaa-target">This map describes: <b>{h.target?.label || 'this Chandra install'}</b></div>
       <div style={{ ...box, ...muted }}>{h.disclaimer} Observed {new Date(h.observedAt).toLocaleString()}.{h.target?.kind === 'chandra-install' ? ' The same map is signed into every evidence pack.' : ''}</div>
+      {h.target?.kind === 'scanned-app' && (
+        <div style={{ ...box, fontSize: 12, color: '#c4c4d8' }} data-testid="hipaa-coverage">
+          {coverageLines(h.coverage).map((l, i) => <div key={i}>{l}</div>)}
+        </div>
+      )}
       {h.safeguards.map(s => (
         <div key={s.id} style={box}>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>

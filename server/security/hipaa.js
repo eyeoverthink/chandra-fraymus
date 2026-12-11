@@ -215,8 +215,37 @@ export const RULE_TO_HIPAA = {
   'jwt/no-algorithm-pin': [['164.312(d)', 'Person or entity authentication']],
   'jwt/ignore-expiration': [['164.312(d)', 'Person or entity authentication'], ['164.312(a)(1)', 'Automatic logoff (tokens never expire)']],
   'deps/vulnerable-dependency': [['164.312(c)(1)', 'Integrity (a component with a published vulnerability)']],
+  // round 19: TLS facts read from code, config and IaC drive transmission security
+  'tls/verification-disabled': [['164.312(e)(1)', 'Transmission security: integrity controls and encryption (certificate checks off)']],
+  'tls/disabled': [['164.312(e)(1)', 'Transmission security: encryption (TLS turned off)']],
+  'tls/plaintext-http': [['164.312(e)(1)', 'Transmission security: encryption (plain http://)']],
+  'iac/public-storage': [['164.312(a)(1)', 'Access control (public bucket)']],
+  'iac/public-database': [['164.312(a)(1)', 'Access control (database open to the internet)'], ['164.312(e)(1)', 'Transmission security (exposed endpoint)']],
+  'iac/unencrypted-storage': [['164.312(a)(1)', 'Encryption and decryption (storage not encrypted at rest)']],
+  'iac/open-ingress': [['164.312(a)(1)', 'Access control (ingress open to 0.0.0.0/0)'], ['164.312(e)(1)', 'Transmission security']],
+  'iac/privileged-container': [['164.312(a)(1)', 'Access control (container can take over the host)'], ['164.312(c)(1)', 'Integrity']],
+  'iac/unpinned-image': [['164.312(c)(1)', 'Integrity (unpinned base image)']],
+  'iac/actions-expression-injection': [['164.312(c)(1)', 'Integrity (build pipeline taken over)'], ['164.312(d)', 'Person or entity authentication (pipeline secrets exposed)']],
+  'iac/actions-untrusted-checkout': [['164.312(c)(1)', 'Integrity (untrusted code in a privileged workflow)']],
+  'template/unescaped-output': [['164.312(c)(1)', 'Integrity (pages altered for the user)'], ['164.312(d)', 'Person or entity authentication (sessions stolen)']],
+  'git/secret-in-history': [['164.312(d)', 'Person or entity authentication (a leaked credential still valid until rotated)'], ['164.312(a)(1)', 'Encryption and decryption (keys in history)']],
 };
-export const HIPAA_SCAN_DISCLAIMER = 'A map of the scanned application\'s code findings onto 164.312. A pattern scanner can show where a safeguard is weak; it is not proof that any safeguard is met, not a compliance opinion, and it cannot see audit logging, TLS, backups or the administrative and physical safeguards.';
+/** Round 19: Python / Go / Java rules map like the JavaScript rule with the same suffix (py/sql-injection ~ js/sql-injection). */
+export function hipaaOfRule(ruleId) {
+  if (RULE_TO_HIPAA[ruleId]) return RULE_TO_HIPAA[ruleId];
+  const suffix = String(ruleId || '').split('/').pop();
+  if (suffix === 'unsafe-deserialization') return [['164.312(c)(1)', 'Integrity (the server itself is taken over)'], ['164.312(a)(1)', 'Access control']];
+  return RULE_TO_HIPAA[`js/${suffix}`] || [];
+}
+/** Which safeguards a language's rules can speak to (round 19 coverage: a safeguard backed by 0 analysed files is not assessed). */
+const ALL4 = ['164.312(a)(1)', '164.312(c)(1)', '164.312(d)', '164.312(e)(1)'];
+export const LANG_SAFEGUARDS = {
+  javascript: ALL4, typescript: ALL4, markup: ALL4, python: ALL4, go: ALL4, java: ALL4,
+  template: ['164.312(c)(1)', '164.312(d)'],
+  terraform: ALL4, dockerfile: ['164.312(a)(1)', '164.312(c)(1)', '164.312(d)'], yaml: ALL4, json: ['164.312(a)(1)', '164.312(d)', '164.312(e)(1)'],
+  env: ['164.312(a)(1)', '164.312(d)', '164.312(e)(1)'], config: ['164.312(a)(1)', '164.312(d)', '164.312(e)(1)'],
+};
+export const HIPAA_SCAN_DISCLAIMER = 'A map of the scanned application\'s code findings onto 164.312. A pattern scanner can show where a safeguard is weak; it is not proof that any safeguard is met, not a compliance opinion, and it covers only the files it analysed (see coverage). It reads TLS settings written in code, config and IaC, but cannot see a TLS proxy in front, audit logging, backups or the administrative and physical safeguards.';
 
 /**
  * The 164.312 table of a SCANNED app (not Chandra's own install): each standard lists the open findings that bear on
@@ -225,22 +254,37 @@ export const HIPAA_SCAN_DISCLAIMER = 'A map of the scanned application\'s code f
  * not-assessed (no scanner rule looks at it, e.g. audit controls). Never "met". Works on scanRepo() findings or on
  * stored findings (listScanFindings), whose fixed, gone and confirmed false-positive entries drop out.
  */
-export function hipaaForScan({ root, findings = [], now = Date.now(), scanned } = {}) {
+export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, coverage = null } = {}) {
   // review r18: a root with no scan on record is "not scanned", never "no findings" (absence of a scan is not evidence)
   const wasScanned = scanned ?? (findings || []).length > 0;
   const live = (findings || []).filter(x => x.present !== false && x.status !== 'fixed' && !(x.status === 'false_positive' && x.reviewState !== 'pending'));
+  // round 19 (F2): statuses follow coverage. "No scanner findings" needs files of a language with rules for the
+  // safeguard to have been analysed, and at least 90% of the code files read; otherwise it is "not assessed" (none
+  // read) or "partially assessed" (some read). A scan whose coverage was not recorded cannot claim "no findings".
+  const cov = coverage && typeof coverage === 'object' && coverage.byLanguage ? coverage : null;
+  const langs = cov ? Object.entries(cov.byLanguage) : [];
+  const skippedCode = langs.filter(([, v]) => v.code && v.skipped).map(([k, v]) => `${k} ${v.skipped}${v.supported ? '' : ' (language unsupported)'}`);
   const safeguards = HIPAA_STANDARDS.map(s => {
     const assessed = Object.values(RULE_TO_HIPAA).some(list => list.some(([id]) => id === s.id));
     const linked = [];
-    for (const x of live) for (const [id, spec] of RULE_TO_HIPAA[x.ruleId] || []) if (id === s.id) linked.push({ ruleId: x.ruleId, file: x.file, line: x.line, severity: x.severity, tier: x.tier || 'primary', status: x.status || 'open', reviewState: x.reviewState || null, spec });
+    for (const x of live) for (const [id, spec] of hipaaOfRule(x.ruleId)) if (id === s.id) linked.push({ ruleId: x.ruleId, file: x.file, line: x.line, severity: x.severity, tier: x.tier || 'primary', status: x.status || 'open', reviewState: x.reviewState || null, spec });
     const open = linked.filter(l => l.status === 'open' || l.reviewState === 'pending');
     const serious = open.filter(l => l.tier !== 'likely-safe' && (l.severity === 'critical' || l.severity === 'high'));
-    const status = !wasScanned ? 'not-scanned' : !assessed ? 'not-assessed' : serious.length ? 'gap' : linked.length ? 'partial' : 'no-findings';
-    const summary = !wasScanned ? 'This folder has no scan on record: scan it first. Nothing here is evidence either way.' : !assessed ? 'No scanner rule looks at this safeguard; it needs a person (logs, retention, review).'
-      : `${linked.length} finding(s) bear on it: ${serious.length} open critical/high in the main list, ${open.length - serious.length} other open, ${linked.length - open.length} accepted risk.`;
-    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, findings: linked.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
+    const backing = langs.filter(([k]) => (LANG_SAFEGUARDS[k] || []).includes(s.id)).reduce((n, [, v]) => n + v.analysed, 0);
+    const covered = cov ? { analysed: backing, codeAnalysed: cov.codeAnalysed, codeTotal: cov.codeTotal, skipped: skippedCode } : null;
+    const counts = `${linked.length} finding(s) bear on it: ${serious.length} open critical/high in the main list, ${open.length - serious.length} other open, ${linked.length - open.length} accepted risk.`;
+    let status, summary;
+    if (!wasScanned) { status = 'not-scanned'; summary = 'This folder has no scan on record: scan it first. Nothing here is evidence either way.'; }
+    else if (!assessed) { status = 'not-assessed'; summary = 'No scanner rule looks at this safeguard; it needs a person (logs, retention, review).'; }
+    else if (serious.length) { status = 'gap'; summary = counts; }
+    else if (!cov) { status = linked.length ? 'partial' : 'partially-assessed'; summary = `${linked.length ? counts + ' ' : ''}The scan's coverage was not recorded (an older scan): rescan before reading "no findings" into it.`; }
+    else if (!backing) { status = linked.length ? 'partial' : 'not-assessed'; summary = `${linked.length ? counts + ' ' : ''}No file of a language this scanner has rules for was analysed for this safeguard (${cov.codeAnalysed} of ${cov.codeTotal} code files analysed${skippedCode.length ? `; not analysed: ${skippedCode.join(', ')}` : ''}): nothing here is evidence either way.`; }
+    else if (linked.length) { status = 'partial'; summary = counts + (cov.ratio !== null && cov.ratio < 0.9 ? ` Only ${cov.codeAnalysed} of ${cov.codeTotal} code files were analysed.` : ''); }
+    else if (cov.ratio !== null && cov.ratio < 0.9) { status = 'partially-assessed'; summary = `No scanner findings in the ${cov.codeAnalysed} of ${cov.codeTotal} code files analysed (not analysed: ${skippedCode.join(', ')}): the rest was not looked at.`; }
+    else { status = 'no-findings'; summary = `No scanner findings in ${cov.codeTotal ? `the ${cov.codeAnalysed} of ${cov.codeTotal} code files` : `${backing} file(s)`} analysed: not proof the safeguard is met.`; }
+    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, coverage: covered, findings: linked.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
   });
-  return { spec: HIPAA_SPEC, disclaimer: HIPAA_SCAN_DISCLAIMER, observedAt: new Date(now).toISOString(), target: { kind: 'scanned-app', root: String(root || ''), label: `the scanned application at ${root} (its code findings), not this Chandra install` }, safeguards };
+  return { spec: HIPAA_SPEC, disclaimer: HIPAA_SCAN_DISCLAIMER, observedAt: new Date(now).toISOString(), target: { kind: 'scanned-app', root: String(root || ''), label: `the scanned application at ${root} (its code findings), not this Chandra install` }, coverage: cov, safeguards };
 }
 const SEV = { critical: 0, high: 1, medium: 2, low: 3 };
 

@@ -15,6 +15,9 @@ import { needsApproval } from '../server/fleet/tool-select.js';
 
 const ids = (src, opts) => analyzeSource('x.js', src, opts).map(f => f.ruleId);
 const has = (src, id, opts) => ids(src, opts).includes(id);
+// round 19 ruling: a sanitizer (Number, parseInt, escapers) only ranks a finding likely safe, it never removes it
+const hasPrimary = (src, id, opts) => analyzeSource('x.js', src, opts).some(f => f.ruleId === id && f.tier !== 'likely-safe');
+const likelySafeOf = (src, id) => analyzeSource('x.js', src).find(f => f.ruleId === id && f.tier === 'likely-safe');
 
 const CASES = [
   // [rule, vulnerable, safe twin]
@@ -90,6 +93,12 @@ const CASES = [
   ['js/weak-hash',
     "const d = crypto.createHash('md5').update(x).digest('hex');",
     "const d = crypto.createHash('sha256').update(x).digest('hex');"],
+  ['tls/verification-disabled',
+    "const agent = new https.Agent({ rejectUnauthorized: false });",
+    "const agent = new https.Agent({ rejectUnauthorized: true, ca: fs.readFileSync(CA) });"],
+  ['tls/plaintext-http',
+    "const r = await axios.get('http://lab-gateway.internal/results?mrn=' + mrn);",
+    "const r = await axios.get('https://lab-gateway.internal/results?mrn=' + mrn);"],
   ['js/prototype-pollution',
     "app.post('/p', auth, (req, res) => { const cfg = {}; cfg[req.body.section][req.body.key] = req.body.value; res.end(); });",
     "app.post('/p', auth, (req, res) => { const cfg = new Map(); cfg.set(String(req.body.key), String(req.body.value)); res.end(); });"],
@@ -113,19 +122,26 @@ const CASES = [
 test('each rule fires on its vulnerable fixture and stays quiet on the safe twin', () => {
   for (const [rule, vuln, safe] of CASES) {
     assert.ok(has(vuln, rule), `${rule} should fire on: ${vuln}\n got ${JSON.stringify(ids(vuln))}`);
-    assert.ok(!has(safe, rule), `${rule} should stay quiet on: ${safe}\n got ${JSON.stringify(ids(safe))}`);
+    // round 19 ruling: the safe twin stays out of the main list (a sanitizer may rank it likely safe, never hide it)
+    assert.ok(!hasPrimary(safe, rule), `${rule} should stay out of the main list on: ${safe}\n got ${JSON.stringify(ids(safe))}`);
   }
 });
 
 test('every code rule in the catalogue has a fixture pair', () => {
   const covered = new Set(CASES.map(c => c[0]));
-  const skip = new Set(['config/hardcoded-credential', 'deps/vulnerable-dependency']); // tested below
+  // config, deps, IaC, templates, git history and the Python/Go/Java rules are tested on their own (below, security-scan-r19)
+  const skip = new Set(['config/hardcoded-credential', 'deps/vulnerable-dependency', 'tls/disabled', ...RULES.map(r => r.id).filter(id => /^(?:iac|template|git|py|go|java)\//.test(id))]);
   for (const r of RULES) if (!skip.has(r.id)) assert.ok(covered.has(r.id), `${r.id} has no fixture pair`);
 });
 
 test('taint: sanitiser and numeric cast break the flow; stored data is not claimed', () => {
-  assert.ok(!has("app.get('/a', (req, res) => { const id = parseInt(req.params.id, 10); db.query(`SELECT * FROM t WHERE id = ${id}`); });", 'js/sql-injection'));
-  assert.ok(!has("app.get('/a', (req, res) => { const id = Number(req.params.id); col.find({ $where: 'this.p == ' + id }); });", 'js/nosql-injection'));
+  // round 19: a numeric cast ranks the finding likely safe, with its reason; it is not removed
+  const castSql = "app.get('/a', (req, res) => { const id = parseInt(req.params.id, 10); db.query(`SELECT * FROM t WHERE id = ${id}`); });";
+  assert.ok(!hasPrimary(castSql, 'js/sql-injection'));
+  assert.match(likelySafeOf(castSql, 'js/sql-injection').likelySafeBecause, /numeric|sanitiz/i);
+  const castWhere = "app.get('/a', (req, res) => { const id = Number(req.params.id); col.find({ $where: 'this.p == ' + id }); });";
+  assert.ok(!hasPrimary(castWhere, 'js/nosql-injection'));
+  assert.ok(likelySafeOf(castWhere, 'js/nosql-injection'));
   assert.ok(has("function h(req, res) { const a = req.query.a; const b = a; db.query(`SELECT ${b}`); }", 'js/sql-injection'));
   // an unrelated handler's variable of the same name must not carry taint
   const two = "app.get('/a', (req, res) => { const id = req.query.id; res.json({ id }); });\napp.get('/b', (req, res) => { const id = 5; db.query(`SELECT * FROM t WHERE id = ${id}`); });";

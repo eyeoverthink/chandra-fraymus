@@ -33,7 +33,7 @@ for (const col of ['tier TEXT', 'tier_reason TEXT', 'original_severity TEXT']) {
 db.exec(`UPDATE scan_findings SET tier = '${LIKELY_SAFE}', tier_reason = COALESCE(tier_reason, status_note), status = 'open' WHERE status = 'suppressed'`);
 // round 18: a second reviewer for burying a critical/high, and the skipped-file list of each run
 for (const col of ['review_state TEXT', 'confirmed_by TEXT', 'confirmed_via TEXT', 'confirmed_at INTEGER', 'confirm_note TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
-for (const col of ['skipped_count INTEGER', 'skipped_list TEXT', 'skipped_by_reason TEXT']) { try { db.exec(`ALTER TABLE scan_runs ADD COLUMN ${col}`); } catch { /* already there */ } }
+for (const col of ['skipped_count INTEGER', 'skipped_list TEXT', 'skipped_by_reason TEXT', 'coverage TEXT']) { try { db.exec(`ALTER TABLE scan_runs ADD COLUMN ${col}`); } catch { /* already there */ } }
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
   AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
@@ -63,9 +63,29 @@ const SERIOUS = new Set(['critical', 'high']);
  * (a one-person install where every token is 'local'), a critical/high stays pending and counted: that is intended.
  */
 const SHARED_IDS = new Set(['', 'local', 'local-operator', 'local operator', 'operator', 'unknown', 'anonymous', 'scanner', 'token', 'admin', 'pat', 'default', 'loopback', 'browser-page', 'browser-page-unpaired']);
+// Round 19 (F5): a confusable skeleton in the spirit of Unicode UTS #39, so 'аlice' (Cyrillic а), 'alicе' (Cyrillic е),
+// 'αlice' (Greek alpha) and 'al\u200Bice' (zero-width space) are all 'alice'. Default-ignorable characters are removed,
+// then the string is NFKC-normalised, case-folded, and Cyrillic / Greek / Latin look-alikes are folded to one Latin letter.
+const IGNORABLE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
+const CONFUSABLE = new Map(Object.entries({
+  // Cyrillic (lower case; upper case is folded first)
+  'а': 'a', 'в': 'b', 'с': 'c', 'ԁ': 'd', 'е': 'e', 'ё': 'e', 'һ': 'h', 'і': 'i', 'ї': 'i', 'ј': 'j', 'к': 'k', 'ӏ': 'l', 'м': 'm', 'н': 'h', 'о': 'o', 'р': 'p', 'ԛ': 'q', 'г': 'r', 'ѕ': 's', 'т': 't', 'ц': 'u', 'ѵ': 'v', 'ԝ': 'w', 'х': 'x', 'у': 'y', 'ү': 'y', 'з': '3', 'ь': 'b', 'п': 'n', 'л': 'n', 'и': 'u', 'ɡ': 'g',
+  // Greek
+  'α': 'a', 'β': 'b', 'ϲ': 'c', 'δ': 'd', 'ε': 'e', 'η': 'n', 'ι': 'i', 'ί': 'i', 'ϳ': 'j', 'κ': 'k', 'μ': 'u', 'ν': 'v', 'ο': 'o', 'ό': 'o', 'ρ': 'p', 'ς': 's', 'σ': 'o', 'τ': 't', 'υ': 'u', 'ύ': 'u', 'χ': 'x', 'γ': 'y', 'ω': 'w', 'ϱ': 'p', 'ϵ': 'e',
+  // Latin and symbols that read as Latin letters
+  'ı': 'i', 'ɩ': 'i', 'ſ': 'f', 'ℓ': 'l', 'ǀ': 'l', '|': 'l', '1': 'l', '0': 'o', 'ø': 'o', 'ð': 'd', 'ɑ': 'a', 'ɛ': 'e', 'ʋ': 'u', 'ʏ': 'y', 'ɢ': 'g', 'ʜ': 'h', 'ʟ': 'l', 'ɴ': 'n', 'ʀ': 'r', 'ᴀ': 'a', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e', 'ᴋ': 'k', 'ᴍ': 'm', 'ᴏ': 'o', 'ᴘ': 'p', 'ᴛ': 't', 'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ᴢ': 'z',
+}));
+/** The confusable skeleton of a name: what two different-looking-alike strings have in common. */
+export function nameSkeleton(by) {
+  let s = String(by ?? '').replace(IGNORABLE, '').normalize('NFKC').replace(IGNORABLE, '').toLowerCase();
+  s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');                         // accents: 'alicé' reads as 'alice'
+  s = [...s].map(ch => CONFUSABLE.get(ch) ?? ch).join('');
+  return s.replace(/rn/g, 'm').replace(/vv/g, 'w').replace(/cl/g, 'd').trim().replace(/[\s_-]+/g, ' ');
+}
+const SHARED_SKELETONS = new Set([...SHARED_IDS].map(nameSkeleton));
 export function canonicalPrincipal(by) {
-  const s = String(by ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
-  return SHARED_IDS.has(s) ? 'shared:local' : s;
+  const s = nameSkeleton(by);
+  return SHARED_SKELETONS.has(s) ? 'shared:local' : s;
 }
 export const isNamedPrincipal = (by) => !canonicalPrincipal(by).startsWith('shared:');
 
@@ -109,6 +129,27 @@ export const PLAIN = {
   'express/missing-auth': P('A web address that changes data can be used without logging in.', 'Anyone on the internet could make those changes, for example altering or deleting records.', 'Have a developer add the login check to this address, or confirm in writing that it is meant to be public.'),
   'deps/vulnerable-dependency': P('The project uses a version of an outside package with a published security problem.', 'Attackers know about published problems and look for sites still using the old version.', 'Update the package to the fixed version named in the finding, then re-run the tests.'),
 };
+Object.assign(PLAIN, {
+  'tls/verification-disabled': P('A connection is set up to skip checking the other side\'s security certificate.', 'Anyone on the network path can pretend to be the other side, then read or change the data, including patient records.', 'Have a developer turn certificate checks back on and, for a private server, add its certificate authority instead.'),
+  'tls/disabled': P('A database or service connection is configured with encryption turned off.', 'Records travel across the network in plain text where they can be read or changed.', 'Require encrypted (TLS) connections in the connection settings.'),
+  'tls/plaintext-http': P('The program talks to another server over plain http:// instead of https://.', 'Anyone on the network path can read or change what is sent, which matters most when it is patient data.', 'Switch the address to https:// and make sure the other server supports it.'),
+  'iac/public-storage': P('A cloud storage bucket is set to public.', 'Anyone on the internet can list and download what is stored there.', 'Make the bucket private and share single files with expiring links.'),
+  'iac/public-database': P('A cloud database is reachable from the whole internet.', 'Attackers can try passwords and known weaknesses against it directly.', 'Put the database on a private network only the application can reach.'),
+  'iac/unencrypted-storage': P('Cloud storage is created without encryption at rest.', 'A copied disk or backup can be read by whoever gets it.', 'Turn on encryption at rest for the storage.'),
+  'iac/open-ingress': P('A firewall rule lets the whole internet connect.', 'Services meant to be private can be reached and attacked by anyone.', 'Limit the rule to the addresses that need it.'),
+  'iac/privileged-container': P('A container is given full control of the computer it runs on.', 'If the app is broken into, the attacker controls the whole machine and every other container on it.', 'Remove privileged mode and run the container as a normal user.'),
+  'iac/unpinned-image': P('A container is built from an image tagged "latest" or with no version.', 'A changed or compromised image can slip into the next build without anyone noticing.', 'Pin the image to an exact version or digest.'),
+  'iac/actions-expression-injection': P('A build pipeline step pastes text from a pull request or issue straight into a command.', 'Anyone who opens a pull request can run commands in your pipeline and steal its secrets.', 'Have a developer pass the text through an environment variable instead of pasting it into the command.'),
+  'iac/actions-untrusted-checkout': P('A privileged build pipeline runs code from an outside pull request.', 'Outside code can run with the pipeline\'s write access and secrets.', 'Run outside pull requests in a separate pipeline without secrets.'),
+  'template/unescaped-output': P('A web page template prints a value as raw HTML.', 'If the value can contain markup from someone else, it can run scripts in other users\' browsers.', 'Use the template\'s escaping tag, or clean the HTML with a trusted sanitiser.'),
+  'git/secret-in-history': P('A password or key was removed from the code, but it is still stored in the project\'s history.', 'Anyone with a copy of the project can dig it out and use it.', 'Change (rotate) the secret now; removing it from the code does not stop it working.'),
+  'py/unsafe-deserialization': P('The program turns stored or received bytes back into live objects in an unsafe way.', 'A crafted file or message can make the server run any code.', 'Use a data-only format such as JSON, or a safe loader.'),
+});
+for (const p of ['go', 'java']) PLAIN[`${p}/unsafe-deserialization`] = PLAIN['py/unsafe-deserialization'];
+// Python / Go / Java rules mean the same as the JavaScript rule with the same suffix
+for (const p of ['py', 'go', 'java']) for (const k of ['sql-injection', 'command-injection', 'code-injection', 'unsafe-eval', 'weak-hash']) PLAIN[`${p}/${k}`] = PLAIN[`js/${k}`];
+/** Plain text of a rule; py/go/java rules share the JavaScript rule's text by suffix. */
+export const plainOf = (ruleId) => PLAIN[ruleId] || PLAIN[`js/${String(ruleId || '').split('/').pop()}`] || null;
 const GENERIC = P('The scanner flagged this line as a possible security weakness.', 'Depending on how the code is used, it could let someone do something they should not.', 'Ask a developer to review this line and record what they decide.');
 
 const now = () => Date.now();
@@ -127,12 +168,14 @@ function view(r) {
   const rule = RULE_BY_ID.get(r.rule_id);
   return {
     fingerprint: r.fingerprint, root: r.root, ruleId: r.rule_id, ruleName: rule?.name || r.rule_id, cwe: rule?.cwe || null, severity: r.severity,
-    file: r.file, line: r.line, message: r.message, snippet: safeSnippet(r.rule_id, r.snippet), tier: r.tier || 'primary', likelySafeBecause: r.tier === LIKELY_SAFE ? r.tier_reason : null, originalSeverity: r.original_severity || r.severity, help: rule?.help || null, plain: PLAIN[r.rule_id] || GENERIC,
+    file: r.file, line: r.line, message: r.message, snippet: safeSnippet(r.rule_id, r.snippet), tier: r.tier || 'primary', likelySafeBecause: r.tier === LIKELY_SAFE ? r.tier_reason : null, originalSeverity: r.original_severity || r.severity, help: rule?.help || null, plain: plainOf(r.rule_id) || GENERIC,
     firstSeen: r.first_seen, lastSeen: r.last_seen, lastRunId: r.last_run_id, present: !!r.present,
     status: r.status, statusNote: r.status_note, statusBy: r.status_by, statusVia: r.status_via, statusAt: r.status_at,
     reviewState: r.review_state || null, confirmedBy: r.confirmed_by || null, confirmedVia: r.confirmed_via || null, confirmedAt: r.confirmed_at || null, confirmNote: r.confirm_note || null,
     reviewLabel: r.review_state === 'pending' ? (r.status === 'fixed' ? `${PENDING_LABEL}: ${r.status_by || 'one admin'} says it is fixed; it stays in the open count until a rescan that covers ${r.file} no longer finds it, or a different named admin confirms` : `${PENDING_LABEL}: ${r.status_by || 'one admin'} asked for this; it stays in the open count until a different named admin confirms`) : r.review_state === 'rescan-verified' ? `a rescan that covered ${r.file} no longer finds it` : r.review_state === 'confirmed' ? `confirmed by ${r.confirmed_by} after ${r.status_by} asked` : '',
     counted: !!r.present && (r.status === 'open' || r.review_state === 'pending'),
+    gonePending: r.present === 2,
+    goneLabel: r.present === 2 ? 'not present in the last scan only because a sanitizer now ranks the line likely safe: it stays counted until two different named admins close it' : '',
   };
 }
 const event = (fp, from, to, note, by, via, at) => db.prepare('INSERT INTO scan_finding_events (fingerprint, from_status, to_status, note, by, via, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -153,8 +196,8 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
       JSON.stringify(likelyList.slice(0, 300).map(f => ({ ruleId: f.ruleId, file: f.file, line: f.line, because: f.likelySafeBecause }))),
       JSON.stringify((result.notes || []).slice(0, 20)), String(by).slice(0, 120), via);
     const skipped = Array.isArray(result.skipped) ? result.skipped : [];
-    db.prepare('UPDATE scan_runs SET skipped_count = ?, skipped_list = ?, skipped_by_reason = ? WHERE id = ?').run(result.stats?.filesSkipped?.total ?? skipped.length,
-      JSON.stringify(skipped.slice(0, 2000).map(x => ({ file: x.file, reason: x.reason }))), JSON.stringify(result.stats?.filesSkipped?.byReason || {}), id);
+    db.prepare('UPDATE scan_runs SET skipped_count = ?, skipped_list = ?, skipped_by_reason = ?, coverage = ? WHERE id = ?').run(result.stats?.filesSkipped?.total ?? skipped.length,
+      JSON.stringify(skipped.slice(0, 2000).map(x => ({ file: x.file, reason: x.reason }))), JSON.stringify(result.stats?.filesSkipped?.byReason || {}), result.coverage ? JSON.stringify(result.coverage) : null, id);
     const items = [...all].sort((a, b) => String(a.file).localeCompare(String(b.file)) || (a.line || 0) - (b.line || 0));
     const occ = new Map();
     for (const f of items) {
@@ -182,11 +225,22 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
     }
     // only files this scan actually analysed can say a finding is gone (an exclude or a timeout is not "fixed")
     const scanned = Array.isArray(result.scannedFiles) ? new Set(result.scannedFiles) : null;
-    const rows = db.prepare('SELECT fingerprint, file FROM scan_findings WHERE root = ? AND present = 1').all(rootN);
+    const rows = db.prepare('SELECT fingerprint, file, rule_id, line, status, review_state, tier FROM scan_findings WHERE root = ? AND present IN (1, 2)').all(rootN);
     const mark = db.prepare('UPDATE scan_findings SET present = 0 WHERE fingerprint = ?');
+    // round 19 (F1): a main-list finding that is gone only because the same rule now sees the line as sanitized (likely
+    // safe, within 3 lines) did not vanish through a code fix the scanner can prove: it stays counted, "not present:
+    // pending second review" (present = 2), until two different named admins close it
+    const twinOf = (r) => r.tier !== LIKELY_SAFE && items.find(f => f.tier === LIKELY_SAFE && f.ruleId === r.rule_id && f.file === r.file && Math.abs((f.line || 0) - r.line) <= 3);
+    const pend = db.prepare('UPDATE scan_findings SET present = 2 WHERE fingerprint = ?');
     // a "fixed" claim waiting for evidence is settled by this rescan: it covered the file and no longer sees the finding
     const verify = db.prepare("UPDATE scan_findings SET review_state = 'rescan-verified' WHERE fingerprint = ? AND status = 'fixed' AND review_state = 'pending'");
     for (const r of rows) if (!seen.has(r.fingerprint) && (!scanned || scanned.has(r.file))) {
+      const twin = (r.status === 'open' || r.review_state === 'pending') && twinOf(r);
+      if (twin) {
+        pend.run(r.fingerprint);
+        event(r.fingerprint, r.status, r.status, `not present in scan ${id}, but only because line ${twin.line} is now ranked likely safe (${String(twin.likelySafeBecause || '').slice(0, 160)}): it stays counted until two different named admins close it`, 'scanner', null, at);
+        continue;
+      }
       mark.run(r.fingerprint);
       if (verify.run(r.fingerprint).changes) event(r.fingerprint, 'fixed', 'fixed', `scan ${id} covered ${r.file} and no longer finds it: the fix is confirmed by evidence`, 'scanner', null, at);
     }
@@ -225,10 +279,11 @@ export function setFindingStatus(fp, { status, note = null } = {}, { by, via = n
   const s = String(status || '');
   if (!STATUS_IDS.includes(s)) throw err(`status must be one of ${STATUS_IDS.join(', ')}`);
   if (note != null && String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
-  const cur = db.prepare('SELECT status, severity, original_severity, review_state, status_by FROM scan_findings WHERE fingerprint = ?').get(String(fp));
+  const cur = db.prepare('SELECT status, severity, original_severity, review_state, status_by, present FROM scan_findings WHERE fingerprint = ?').get(String(fp));
   if (!cur) throw err('no such finding', 404);
   const n = note == null ? '' : String(note).trim();
-  const serious = SERIOUS.has(cur.severity) || SERIOUS.has(cur.original_severity);
+  // round 19: "not present only because a sanitizer was added" needs the two-admin path at any severity
+  const serious = SERIOUS.has(cur.severity) || SERIOUS.has(cur.original_severity) || cur.present === 2;
   // review r18: "fixed" on a critical/high also takes it out of the count, so it needs a reason and evidence too
   const reasonNeeded = NEEDS_REASON.has(s) || (s === 'fixed' && serious);
   const rp = reasonNeeded ? reasonProblem(n) : null;
@@ -263,13 +318,13 @@ export function findingsSummary({ root = null } = {}) {
   let openLikelySafe = 0, pendingReview = 0;
   for (const f of list) {
     if (byStatus[f.status] !== undefined) byStatus[f.status]++;
-    if (f.reviewState === 'pending' && f.present) pendingReview++;
+    if ((f.reviewState === 'pending' || (f.gonePending && f.counted)) && f.present) pendingReview++;
     if (f.counted) { if (f.tier === LIKELY_SAFE) openLikelySafe++; else openBySeverity[f.severity]++; }
   }
   const run = db.prepare(`SELECT * FROM scan_runs ${root ? 'WHERE root = ?' : ''} ORDER BY started_at DESC, rowid DESC LIMIT 1`).get(...(root ? [normRoot(root)] : []));
   const lastRun = run ? { id: run.id, root: run.root, at: run.started_at, ms: run.ms, scannerVersion: run.scanner_version, files: run.files, findings: run.findings,
     likelySafe: run.suppressed, likelySafeList: JSON.parse(run.suppressed_list || '[]'), notes: JSON.parse(run.notes || '[]'), by: run.run_by, via: run.run_via,
-    skippedCount: run.skipped_count ?? null, skipped: JSON.parse(run.skipped_list || '[]'), skippedByReason: JSON.parse(run.skipped_by_reason || '{}') } : null;
+    skippedCount: run.skipped_count ?? null, skipped: JSON.parse(run.skipped_list || '[]'), skippedByReason: JSON.parse(run.skipped_by_reason || '{}'), coverage: run.coverage ? JSON.parse(run.coverage) : null } : null;
   const roots = db.prepare('SELECT root, MAX(started_at) AS at FROM scan_runs GROUP BY root ORDER BY at DESC LIMIT 20').all().map(r => r.root);
   return { total: list.length, byStatus, openBySeverity, openLikelySafe, pendingReview, lastRun, roots };
 }

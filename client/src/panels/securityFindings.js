@@ -26,7 +26,16 @@ export const LIKELY_SAFE_META = { label: 'Likely safe', color: '#0ea5e9', help: 
 export const isLikelySafe = f => f?.tier === 'likely-safe';
 export const statusMeta = (s) => STATUS[s] || { label: String(s || 'Unknown'), color: '#6b7280', help: '' };
 
-const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Partial', color: '#f59e0b' }, gap: { label: 'Gap', color: '#dc2626' }, 'not-assessed': { label: 'Not assessed', color: '#6b7280' }, 'no-findings': { label: 'No scanner findings', color: '#0ea5e9' }, 'not-scanned': { label: 'Not scanned', color: '#6b7280' } };
+const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Partial', color: '#f59e0b' }, gap: { label: 'Gap', color: '#dc2626' }, 'not-assessed': { label: 'Not assessed', color: '#6b7280' }, 'partially-assessed': { label: 'Partially assessed', color: '#a3a3a3' }, 'no-findings': { label: 'No scanner findings', color: '#0ea5e9' }, 'not-scanned': { label: 'Not scanned', color: '#6b7280' } };
+
+/** Round 19: how much of the scanned code was read, per language (files analysed vs not analysed). */
+export function coverageLines(coverage) {
+  if (!coverage || !coverage.byLanguage) return ['Coverage of this scan was not recorded (an older scan): rescan before relying on "no findings".'];
+  const head = coverage.codeTotal ? `${coverage.codeAnalysed} of ${coverage.codeTotal} code files were analysed${coverage.codeAnalysed < coverage.codeTotal ? ': the files not analysed are not covered by the results' : ''}.` : 'No code files were found; only configuration was read.';
+  const rows = Object.entries(coverage.byLanguage).sort((a, b) => (b[1].analysed + b[1].skipped) - (a[1].analysed + a[1].skipped))
+    .map(([lang, v]) => `${lang}: ${v.analysed} analysed, ${v.skipped} not analysed${v.supported ? '' : ' (language unsupported)'}`);
+  return [head, ...rows];
+}
 export const hipaaStatusMeta = (s) => HIPAA[s] || { label: 'Unknown', color: '#6b7280' };
 
 export const needsReason = (status) => status === 'accepted_risk' || status === 'false_positive';
@@ -102,9 +111,12 @@ export function relTime(ts, now = Date.now()) {
 export function cardSummary(summary) {
   if (!summary || !summary.lastRun) return 'Not scanned yet';
   const open = summary.byStatus?.open || 0;
-  if (!open && !summary.pendingReview) return 'No open findings';
+  // round 19 (F2): a clean card says how much code it covers: "No open findings" over 0 of 3 files is not a clean bill
+  const cov = summary.lastRun.coverage;
+  const partial = cov && cov.codeTotal > 0 && cov.codeAnalysed < cov.codeTotal;
+  if (!open && !summary.pendingReview) return partial ? `No open findings in the ${cov.codeAnalysed} of ${cov.codeTotal} code files this scanner read` : 'No open findings';
   const parts = SEVERITY_ORDER.filter(s => summary.openBySeverity?.[s]).map(s => `${summary.openBySeverity[s]} ${s}`);
   const likely = summary.openLikelySafe ? ` (+${summary.openLikelySafe} likely safe)` : '';
   const pending = summary.pendingReview ? ` · ${summary.pendingReview} pending second review` : '';
-  return `${open} open${parts.length ? ' · ' + parts.join(', ') : ''}${likely}${pending}`;
+  return `${open} open${parts.length ? ' · ' + parts.join(', ') : ''}${likely}${pending}${partial ? ` · ${cov.codeAnalysed} of ${cov.codeTotal} code files read` : ''}`;
 }

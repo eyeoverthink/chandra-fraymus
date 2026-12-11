@@ -150,7 +150,7 @@ export function buildEvidencePack(engagementId, { now = Date.now(), scanRoot = n
     files: engagementFiles(e.id),
     hipaa: hipaaSection({ now }),
     // round 18: the scanned application's own 164.312 table, from its stored scan findings, labelled with its target
-    ...(scanRoot ? { hipaaApp: hipaaForScan({ root: scanRoot, findings: listScanFindings({ root: scanRoot }), now, scanned: !!findingsSummary({ root: scanRoot }).lastRun }) } : {}),
+    ...(scanRoot ? { hipaaApp: hipaaForScan({ root: scanRoot, findings: listScanFindings({ root: scanRoot }), now, scanned: !!findingsSummary({ root: scanRoot }).lastRun, coverage: findingsSummary({ root: scanRoot }).lastRun?.coverage ?? null }) } : {}),
   }));
 }
 

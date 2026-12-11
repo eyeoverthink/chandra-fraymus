@@ -20,7 +20,7 @@ export function likelySafe(f, reason) {
 export const isLikelySafe = f => f?.tier === LIKELY_SAFE;
 
 /** Secret rules never show the literal: any quoted value, of any length, and key=value pairs are masked. */
-export const SECRET_RULE_IDS = new Set(['js/hardcoded-secret', 'js/high-entropy-secret', 'config/hardcoded-credential', 'jwt/weak-secret']);
+export const SECRET_RULE_IDS = new Set(['js/hardcoded-secret', 'js/high-entropy-secret', 'config/hardcoded-credential', 'jwt/weak-secret', 'git/secret-in-history']);
 const keep = v => (v.length >= 10 && !v.includes('***') ? `${v.slice(0, 2)}***` : v.includes('***') ? v : '***');
 /** Mask a line of code or config. Handles quotes of any kind inside a literal (`'a"b'`), escapes and template text. */
 export function maskSecrets(line) {
