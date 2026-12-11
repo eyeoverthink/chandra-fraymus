@@ -5,12 +5,12 @@ import { readdirSync, lstatSync, readFileSync, existsSync } from 'node:fs';
 import { join, relative, sep, resolve, extname, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { analyzeSource, analyzeConfig, authMountPrefixes } from './analyze.js';
-import { prepare, matching } from './lexer.js';
+import { prepare, matching, statementEnd } from './lexer.js';
 import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
 import { RULE_BY_ID, SEVERITY_ORDER } from './rules.js';
 
-export const SCANNER_VERSION = '1.1.0';
+export const SCANNER_VERSION = '1.2.0';
 const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
 const CONFIG_EXT = new Set(['.yml', '.yaml', '.env', '.properties', '.ini']);
 const DEFAULT_EXCLUDE_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.nuxt', 'vendor', 'out', '.cache', '.turbo', '.claude', 'test', 'tests', '__tests__', 'spec', 'fixtures', '__fixtures__', 'cypress', 'e2e', '.venv', 'venv', '__pycache__']);
@@ -71,13 +71,28 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
 
 // ---------- precision pass at repo level (r11) ----------
 
-/** A vendored third-party file: under an assets/static/public/third_party folder, very long, with a licence banner. */
+/**
+ * A vendored third-party file: under an assets/static/public/third_party folder, very long, with a licence banner,
+ * AND named after a known published library whose name also appears in that banner. Review 2026-12-11 (held-out V12):
+ * the project's own big bundle (`storefront.js`, "Copyright Acme Corp") matched the old size + banner test, and its
+ * DOM XSS was dropped. A file name alone is easy to fake, so the banner must name the library too.
+ */
+const KNOWN_LIBS = ['three', 'jquery', 'lodash', 'underscore', 'd3', 'chart', 'moment', 'bootstrap', 'angular', 'react', 'react-dom', 'vue', 'backbone',
+  'socket.io', 'highlight', 'prism', 'codemirror', 'ace', 'tinymce', 'ckeditor', 'pdf', 'leaflet', 'mapbox-gl', 'popper', 'axios', 'handlebars',
+  'mustache', 'knockout', 'ember', 'zepto', 'raphael', 'fabric', 'pixi', 'babylon', 'phaser', 'swiper', 'select2', 'marked', 'showdown',
+  'dompurify', 'purify', 'crypto-js', 'forge', 'qrcode', 'hammer', 'gsap', 'anime', 'modernizr', 'core-js', 'zone', 'rxjs', 'jszip', 'papaparse',
+  'xlsx', 'quill', 'monaco', 'plotly', 'echarts', 'highcharts', 'cytoscape', 'tween', 'stats'];
 export function vendoredReason(rel, text) {
   if (!/(?:^|\/)(?:assets|static|public|third[_-]party|external|libs?\/vendor)\//i.test(rel)) return null;
+  const base = rel.split('/').pop().toLowerCase().replace(/(?:[.-]min)?(?:[.-]v?\d+(?:\.\d+)*)?(?:[.-]min)?\.m?js$/, '');
+  const lib = KNOWN_LIBS.find(l => base === l || base === `${l}js`);
+  if (!lib) return null;
   const lines = text.split('\n');
   if (lines.length < 2000) return null;
-  if (!/@license|@author|copyright|\(c\)\s*\d{4}/i.test(lines.slice(0, 30).join('\n'))) return null;
-  return `vendored third-party library (licence banner, ${lines.length} lines, under a static assets folder): check its upstream version with a dependency checker instead`;
+  const banner = lines.slice(0, 30).join('\n');
+  if (!/@license|@author|copyright|\(c\)\s*\d{4}/i.test(banner)) return null;
+  if (!new RegExp(`(?<![a-z])${lib.replace(/[.]/g, '\\.')}(?:\\.?js)?(?![a-z])`, 'i').test(banner)) return null;
+  return `vendored copy of the published library "${lib}" (its licence banner names it, ${lines.length} lines, under a static assets folder): check its upstream version with a dependency checker instead`;
 }
 
 const CRED_READ = /(?:cookies\??\.(?:token|session|sid|jwt|auth\w*)|headers\??\.authorization\b|headers\[['"]authorization['"]\]|req\.(?:user|principal)\b|req\.session\??\.user\b)/;
@@ -116,11 +131,43 @@ function handlerSelfChecks(lineText, defs) {
     const d = defs.get(n);
     if (!d || d.length !== 1) continue;                        // unknown or ambiguous name: no claim
     const { body, file } = d[0];
-    const cred = body.match(CRED_READ);
-    if (cred && REJECTS.test(body) && /\bif\s*\(/.test(body)) return `the route handler ${n} (${file}) reads the caller's credential (${cred[0]}) and rejects requests without one`;
+    const gate = credentialGate(body);
+    if (gate) return `the route handler ${n} (${file}) rejects callers without a credential: ${gate}`;
   }
   return null;
 }
+
+/**
+ * Review 2026-12-11 (held-out V7): reading req.user somewhere and rejecting something else somewhere is not a gate.
+ * The rejecting `if` must test the credential itself (or a variable assigned from it): `if (!user) reject`,
+ * `if (user == null) reject`, or `if (user) { ... } else { reject }`. Returns the test it found, or null.
+ */
+export function credentialGate(body) {
+  const { flat } = prepare(body);
+  const holders = [];
+  for (const m of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]+)/g)) if (CRED_READ.test(m[2])) holders.push(m[1]);
+  const credSrc = `(?:${CRED_READ.source}${holders.map(h => `|(?<![\\w$.])${h.replace(/\$/g, '\\$')}(?![\\w$])`).join('')})`;
+  const NEG = new RegExp(`!\\s*\\(?\\s*${credSrc}|${credSrc}[\\w$.?]*\\s*===?\\s*(?:null|undefined)\\b`);
+  const POS = new RegExp(`^\\s*${credSrc}[\\w$.?]*\\s*$`);
+  const branch = (from) => {
+    let s = from; while (/\s/.test(flat[s] || '')) s++;
+    const e = flat[s] === '{' ? matching(flat, s) : statementEnd(flat, s);
+    return { text: body.slice(s, e + 1), end: e < 0 ? body.length : e + 1 };
+  };
+  for (const m of flat.matchAll(/\bif\s*\(/g)) {
+    const open = m.index + m[0].length - 1; const close = matching(flat, open);
+    if (close < 0) continue;
+    const cond = body.slice(open + 1, close);
+    const then = branch(close + 1);
+    if (NEG.test(cond) && !/&&/.test(cond) && REJECTS_GATE.test(then.text)) return `if (${cond.trim().slice(0, 60)}) rejects`;
+    if (POS.test(cond)) {
+      const el = flat.slice(then.end).match(/^\s*else\b/);
+      if (el && REJECTS_GATE.test(branch(then.end + el[0].length).text)) return `if (${cond.trim().slice(0, 60)}) { ... } else rejects`;
+    }
+  }
+  return null;
+}
+const REJECTS_GATE = /(?:status\s*\(\s*40[13]\s*\)|sendStatus\s*\(\s*40[13]\s*\)|next\s*\(\s*new\s+\w*Error|next\s*\(\s*(?:createError|httpError)\s*\(\s*40[13]|throw\s+new\s+\w*Error)/;
 
 function semgrepAvailable() {
   try { const r = spawnSync('semgrep', ['--version'], { encoding: 'utf8', timeout: 15000, windowsHide: true }); return r.status === 0 ? r.stdout.trim() : null; } catch { return null; }
@@ -152,6 +199,7 @@ export function scanRepo(root, opts = {}) {
   const findings = [];
   const suppressed = [];
   let analysed = 0; let failures = 0; let timedOut = false;
+  const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
   for (const f of files) {
     if (Date.now() - started > budget) { timedOut = true; break; }
     let text = texts.get(f.rel);
@@ -161,7 +209,7 @@ export function scanRepo(root, opts = {}) {
       const vendored = f.config ? null : vendoredReason(f.rel, text);
       for (const x of list) (vendored ? suppressed : findings).push({ ...x, file: f.rel, ...(vendored ? { suppressedBecause: vendored } : {}) });
       for (const x of list.suppressed || []) suppressed.push({ ...x, file: f.rel });
-      analysed++;
+      analysed++; scannedFiles.push(f.rel);
     } catch (e) { failures++; notes.push(`${f.rel}: analysis failed (${e.message})`); }
   }
   // missing-auth: a handler defined in another scanned file that checks the caller itself is not a gap
@@ -181,6 +229,7 @@ export function scanRepo(root, opts = {}) {
   if (opts.deps !== false) {
     depsInfo = scanDependencies(abs);
     findings.push(...depsInfo.findings);
+    for (const d of depsInfo.findings) if (d.file && !scannedFiles.includes(d.file)) scannedFiles.push(d.file);
     if (depsInfo.skipped) notes.push(depsInfo.skipped);
   }
   const extraRuns = []; let semgrepInfo = null;
@@ -197,7 +246,7 @@ export function scanRepo(root, opts = {}) {
   suppressed.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
   const stats = { root: abs, filesScanned: analysed, suppressed: suppressed.length, filesSkipped: skipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
   const sarif = toSarif(opts.includeSuppressed ? [...findings, ...suppressed] : findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns });
-  return { findings, suppressed, counts, byRule, stats, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes) };
+  return { findings, suppressed, scannedFiles, counts, byRule, stats, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes) };
 }
 
 export function summarize(findings, counts, byRule, stats, notes = []) {

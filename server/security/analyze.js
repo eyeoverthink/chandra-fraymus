@@ -53,6 +53,7 @@ function stripSafe(flat, from, to) {
 //  - an allow-list ternary `['a','b'].includes(x) ? x : 'a'`: the result is a listed constant or the fallback;
 //  - content sniffers (`fileType.fromBuffer`): they return a type from the library's fixed table.
 // A finding that only the basic state reaches is not dropped silently: it goes to `suppressed` with this reason.
+export const SECRET_RULE_IDS = new Set(['js/hardcoded-secret', 'js/high-entropy-secret', 'config/hardcoded-credential', 'jwt/weak-secret']);
 export const CLEARED_REASON = 'the value at this sink comes from a server-side lookup, an allow-list or a content-type check, not straight from the request';
 const LOOKUP_RE = /(?<![\w$.])([A-Za-z_$][\w$]*)((?:\??\.[A-Za-z_$][\w$]*)*)\??\.(?:get|getItem|findByPk|findById|findOne|findUnique|findFirst)\s*\(/g;
 const SOURCEISH_ROOT = /^(?:req|request|ctx|event|location|document|window|URLSearchParams|params|query|body|headers|cookies|searchParams|formData|url|res|response)$/;
@@ -88,7 +89,9 @@ function stripAllowList(e, c) {
 
 // ---------- taint state for one file ----------
 
-function buildTaint(file, refined = false) {
+// `lookups: false` keeps the allow-list and sniffer refinements but not lookup clearing: for an HTML sink a value read
+// back from a store keyed by the request is stored data another user may have written (stored XSS), not a constant.
+function buildTaint(file, refined = false, { lookups = true } = {}) {
   const { flat, code, mask } = file;
   const entries = []; // { name, re, start, end }
   const seen = new Set();
@@ -101,7 +104,7 @@ function buildTaint(file, refined = false) {
   };
   const rootTainted = (root, pos) => entries.some(t => t.name === root && pos >= t.start && pos <= t.end);
   const stripReach = (e, exprStart, pos) => {
-    for (let guard = 0; guard < 30; guard++) {
+    for (let guard = 0; lookups && guard < 30; guard++) {
       LOOKUP_RE.lastIndex = 0; let m, hit = false;
       while ((m = LOOKUP_RE.exec(e))) {
         if (SOURCEISH_ROOT.test(m[1]) || SOURCEISH_CHAIN.test(m[2] || '') || rootTainted(m[1], pos)) continue;
@@ -244,7 +247,8 @@ export function analyzeSource(relPath, text, opts = {}) {
   const make = (ruleId, pos, message, extra) => {
     const line = li.lineOf(pos);
     const lineText = text.slice(li.starts[line - 1], li.starts[line] ?? text.length).replace(/\r?\n$/, '');
-    return { ruleId, line, col: li.colOf(pos), message, snippet: lineText.trim().slice(0, 200), ...extra };
+    // secret rules never carry the raw literal: the snippet is stored and served by the findings dashboard
+    return { ruleId, line, col: li.colOf(pos), message, snippet: SECRET_RULE_IDS.has(ruleId) ? redact(lineText.trim()) : lineText.trim().slice(0, 200), ...extra };
   };
   const push = (ruleId, pos, message, extra = {}) => { findings.push(make(ruleId, pos, message, extra)); };
   /** A finding the precision pass drops: kept in `suppressed` with the reason, so a person can still look. */
@@ -260,21 +264,67 @@ export function analyzeSource(relPath, text, opts = {}) {
   const cleared = (a, pos) => !tainted(a, pos) && basicTaint().taintedAt(a.start, a.end, pos);
   const anyCleared = (c, pos) => !anyTainted(c, pos) && c.args.some(a => basicTaint().taintedAt(a.start, a.end, pos));
   /** Report a taint sink: tainted -> finding; reached only without the refinements -> suppressed with the reason. */
+  // `unless` returns a reason string (suppress), { downgrade } (keep the finding at low severity, with why) or null.
   const sink = (isTainted, isCleared, ruleId, pos, message, extra = {}) => {
-    if (isTainted) { const why = extra.unless?.(); if (why) suppress(ruleId, pos, message, why, extra.props || {}); else push(ruleId, pos, message, extra.props || {}); return true; }
+    if (isTainted) {
+      const why = extra.unless?.();
+      if (typeof why === 'string') suppress(ruleId, pos, message, why, extra.props || {});
+      else if (why?.downgrade) push(ruleId, pos, `${message} ${why.downgrade}`, { ...(extra.props || {}), severity: 'low', downgradedBecause: why.downgrade });
+      else push(ruleId, pos, message, extra.props || {});
+      return true;
+    }
     if (isCleared) suppress(ruleId, pos, message, CLEARED_REASON, extra.props || {});
     return false;
   };
-  // A joined path whose result (or the path variable used by fs) is checked with startsWith(...) and a rejecting branch.
+  // HTML sinks: lookup results are stored data, so only the allow-list and sniffer refinements apply (held-out V9).
+  let xss = null;
+  const xssTainted = (a, pos) => (xss ||= buildTaint(file, true, { lookups: false })).taintedAt(a.start, a.end, pos);
+  const xssCleared = (a, pos) => !xssTainted(a, pos) && basicTaint().taintedAt(a.start, a.end, pos);
+  // Path containment (review 2026-12-11, held-out V2-V4): suppressed only when
+  //  - the checked variable holds a resolved path (declared from path.resolve / join / normalize, not raw input);
+  //  - the check runs BEFORE the sink: before the fs call, or, for the join itself, as the first use of the result;
+  //  - it rejects: `if (!p.startsWith(B) ...) return|throw|4xx` (no `&&`), or the sink sits inside `if (p.startsWith(B)) {}`;
+  //  - B ends in a separator (`BASE + path.sep`, `'/srv/x/'`, a constant that ends in one), or a path.relative check.
+  // A check that passes the first three but compares against a bare prefix keeps the finding at low severity:
+  // '/srv/public-secret' starts with '/srv/public'.
+  const SEP_END = /(?:\+\s*(?:path\.sep|sep|(['"`])[\\/]+\1)\s*$)|(?:[\\/]{1,2}(['"`])\s*$)/;
+  const constEndsInSep = (id) => { const d = code.match(new RegExp(`\\b(?:const|let|var)\\s+${id.replace(/\$/g, '\\$')}\\s*=\\s*(['"\`])([^'"\`$]*)\\1`)); return !!d && /[\\/]$/.test(d[2]); };
   const containedPath = (pos, a) => {
     let name = (flat.slice(Math.max(0, pos - 160), pos).match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?:await\s+)?$/) || [])[1];
     if (!name && a) { const t = code.slice(a.start, a.end).trim(); if (/^[A-Za-z_$][\w$]*$/.test(t)) name = t; }
     if (!name) return null;
-    const end = enclosingBlockEnds(flat, [pos]).get(pos) ?? flat.length;
-    const win = flat.slice(Math.max(0, pos - 2000), end);
-    const re = new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}\\.startsWith\\s*\\(`, 'g'); let m;
-    while ((m = re.exec(win))) if (/(?:return|throw|status\s*\(\s*4\d\d|sendStatus\s*\(\s*4\d\d|next\s*\()/.test(win.slice(m.index, m.index + 240))) return `the path "${name}" is checked with startsWith(...) to stay under its base directory before use`;
-    return null;
+    const esc = name.replace(/\$/g, '\\$');
+    const declRe = new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=;\\n]+)?=\\s*`, 'g'); let d, decl = null;
+    while ((d = declRe.exec(flat)) && d.index <= pos) decl = d;
+    if (!decl || !/^(?:await\s+)?path\.(?:resolve|join|normalize)\s*\(/.test(flat.slice(decl.index + decl[0].length, decl.index + decl[0].length + 40))) return null;
+    const declEnd = statementEnd(flat, decl.index + decl[0].length);
+    const joinMode = a === null;
+    const limit = joinMode ? (enclosingBlockEnds(flat, [pos]).get(pos) ?? flat.length) : pos;
+    if (joinMode) { // the check must be the first use of the joined path
+      const first = new RegExp(`(?<![\\w$.])${esc}(?![\\w$])`, 'g'); first.lastIndex = declEnd;
+      const u = first.exec(flat); if (!u || !/^\s*\.startsWith\s*\(/.test(flat.slice(u.index + name.length, u.index + name.length + 20))) return null;
+    }
+    const re = new RegExp(`(!\\s*)?(?<![\\w$.])${esc}\\.startsWith\\s*\\(`, 'g'); re.lastIndex = declEnd; let m, weak = null;
+    while ((m = re.exec(flat)) && m.index < limit) {
+      const open = m.index + m[0].length - 1; const close = matching(flat, open);
+      if (close < 0) continue;
+      const ifm = flat.slice(Math.max(0, m.index - 200), m.index).match(/\bif\s*\(([^;{}]*)$/);
+      if (!ifm) continue;
+      const ifOpen = m.index - ifm[0].length + ifm[0].indexOf('('); const ifClose = matching(flat, ifOpen);
+      if (ifClose < close) continue;
+      const cond = flat.slice(ifOpen + 1, ifClose);
+      let bs = ifClose + 1; while (/\s/.test(flat[bs] || '')) bs++;
+      const be = flat[bs] === '{' ? matching(flat, bs) : statementEnd(flat, bs);
+      const body = flat.slice(bs, be + 1);
+      const structured = m[1]
+        ? !/&&/.test(cond) && /\b(?:return|throw)\b|status\s*\(\s*4\d\d|sendStatus\s*\(\s*4\d\d|next\s*\(/.test(body) && (joinMode || be < pos)
+        : !/\|\|/.test(cond) && flat[bs] === '{' && bs < pos && pos < be;
+      if (!structured) continue;
+      const arg = code.slice(open + 1, close).trim();
+      if (SEP_END.test(arg) || (/^[A-Za-z_$][\w$]*$/.test(arg) && constEndsInSep(arg))) return `the path "${name}" is resolved and checked against its base directory plus a separator, with a rejecting branch, before use`;
+      weak = { downgrade: `(Kept at low severity: "${name}" is checked with startsWith(${arg.slice(0, 60)}) before use, but the base has no trailing separator, so a sibling folder with the same prefix still passes.)` };
+    }
+    return weak;
   };
   // eval text built only from literals, numbers, Math.* and constant tables declared in this file
   const constExpr = (src, pos, depth = 0) => {
@@ -407,7 +457,7 @@ export function analyzeSource(relPath, text, opts = {}) {
     const first = c.args[0]; if (!first) return;
     const ft = code.slice(first.start, first.end);
     if (/^\s*\{/.test(ft)) return;
-    sink(tainted(first, m.index), cleared(first, m.index), 'js/reflected-xss', m.index, 'Request input is written to the response body.', { unless: () =>
+    sink(xssTainted(first, m.index), xssCleared(first, m.index), 'js/reflected-xss', m.index, 'Request input is written to the response body.', { unless: () =>
       /\.digest\s*\(/.test(ft) ? 'the response is a hash digest of the input (hex or base64), which cannot carry markup'
         : /^\s*(?:await\s+)?(?:fs\.|fsp\.|promises\.)?readFile(?:Sync)?\s*\(/.test(ft) ? 'the response is the contents of a file, not the request string (the choice of file is reported as path traversal)' : null });
   });
@@ -482,7 +532,8 @@ export function analyzeSource(relPath, text, opts = {}) {
     }
     if (/^jws\./.test(m[0]) && isVerify) push('jwt/no-algorithm-pin', m.index, 'jws.verify reads the algorithm from the token header.');
     else if (isVerify && /^(?:jwt|jsonwebtoken)\./.test(m[0]) && !/algorithms/.test(code.slice(c.open, c.close))) {
-      if (/header\??\.alg\s*(?:!==?|===?)\s*_/.test(flat.slice(Math.max(0, m.index - 600), m.index))) suppress('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.', 'the token header algorithm is checked against a fixed value just before verify', { severity: 'low' });
+      // only a check that REJECTS other algorithms counts (held-out V10: `if (alg === 'HS256') warn()` rejects nothing)
+      if (/header\??\.alg\s*!==?\s*_+[^;{}]*?\)\s*\{?\s*(?:return|throw)\b/.test(flat.slice(Math.max(0, m.index - 600), m.index))) suppress('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.', 'tokens whose header algorithm is not the fixed one are rejected (return/throw) just before verify', { severity: 'low' });
       else push('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.', { severity: 'low' });
     }
   });
@@ -644,13 +695,20 @@ function findAuthGaps(file, li, findings, opts, suppressed = []) {
     if (pathLit) covered.push({ re: pathToRegex(pathLit[2].replace(/\/$/, '')), from: m.index, method: m[2] });
     else if (rest.some(a => STRICT_GATE.test(code.slice(a.start, a.end)))) { covered.push({ re: /.*/, from: m.index, method: 'use' }); anyGlobal = true; }
   }
-  // a path with a captcha check in one of its chains is a public form (anonymous by design, bot-gated)
-  const captchaPaths = new Set();
+  // A method + path with captcha-verifying MIDDLEWARE in one of its registrations is a public form (anonymous by
+  // design, bot-gated). Express runs every registration of the same method and path in order, so the gate covers
+  // the others. Review 2026-12-11 (held-out V5/V6): another method on the same path is not gated, and a handler body
+  // that merely reads req.body.captcha verifies nothing, so function literals and non-verifier names do not count.
+  const CAPTCHA_MW = /(?:verify|check|validate|require|ensure)\w*captcha|captcha\w*(?:verif|check|valid|guard|middleware|required)|recaptcha|hcaptcha|turnstile/i;
+  const FN_LIT = /^(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)/;
+  const captchaGated = new Set();
   ROUTE_RE.lastIndex = 0;
   while ((m = ROUTE_RE.exec(code))) {
     if (mask[m.index]) continue;
     const openIdx = m.index + m[0].indexOf('('); const close = matching(flat, openIdx);
-    if (close > 0 && /captcha/i.test(code.slice(openIdx, close))) captchaPaths.add(m[4]);
+    if (close < 0) continue;
+    const mws = splitArgs(flat, openIdx + 1, close).slice(1).map(a => code.slice(a.start, a.end).trim());
+    if (mws.some(t => CAPTCHA_MW.test(t) && !FN_LIT.test(t))) captchaGated.add(`${m[2]} ${m[4]}`);
   }
   ROUTE_RE.lastIndex = 0;
   while ((m = ROUTE_RE.exec(code))) {
@@ -673,7 +731,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = []) {
     if (/^(?:router|\w*Router|routes?)$/i.test(obj) && (anyGlobal || prefixes.length)) continue; // router mounted behind an auth middleware elsewhere
     const line = li.lineOf(m.index);
     const f = { ruleId: 'express/missing-auth', line, col: li.colOf(m.index), message: `${m[2].toUpperCase()} ${routePath || '(dynamic path)'} writes data and no authentication middleware is in its chain.`, snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200) };
-    if (captchaPaths.has(routePath)) suppressed.push({ ...f, suppressedBecause: `${routePath} is a public form: one of its route chains checks a captcha` });
+    if (captchaGated.has(`${m[2]} ${routePath}`)) suppressed.push({ ...f, suppressedBecause: `${m[2].toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path` });
     else findings.push(f);
   }
 }

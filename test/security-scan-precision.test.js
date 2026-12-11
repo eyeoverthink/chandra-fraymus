@@ -32,9 +32,9 @@ const PAIRS = [
     'js/path-traversal',
     "app.post('/img', auth, async (req, res) => { const url = req.body.url; const ext = ['jpg', 'png'].includes(url.split('.').pop()) ? url.split('.').pop() : 'jpg';\n fs.createWriteStream(`up/avatar.${ext}`); });",
     "app.post('/img', auth, async (req, res) => { const url = req.body.url; const ext = url.split('.').pop();\n fs.createWriteStream(`up/avatar.${ext}`); });"],
-  ['a joined path that is checked to stay under its base directory',
+  ['a resolved path checked against its base directory plus a separator, before use',
     'js/path-traversal',
-    "app.use('/files', (req, res, next) => {\n const p = path.resolve('files', req.path);\n if (!p.startsWith(path.resolve('files'))) return res.status(403).end();\n fs.readFile(p, 'utf8', (e, d) => res.json({ d }));\n});",
+    "app.use('/files', (req, res, next) => {\n const p = path.resolve('files', req.path);\n if (!p.startsWith(path.resolve('files') + path.sep)) return res.status(403).end();\n fs.readFile(p, 'utf8', (e, d) => res.json({ d }));\n});",
     "app.use('/files', (req, res, next) => {\n const p = path.resolve('files', req.path);\n fs.readFile(p, 'utf8', (e, d) => res.json({ d }));\n});"],
   ['Express route params are always strings: no operator injection in a filter',
     'js/nosql-injection',
@@ -109,12 +109,12 @@ test('scanRepo: a route whose chain has a captcha check is a public form', () =>
 });
 
 test('scanRepo: a vendored library file (licence banner, very long, under assets) is suppressed; app code is not', () => {
-  const lib = '/**\n * @license MIT\n * @author someone\n */\nvar LIB = {};\n' + 'LIB.x = function (a) { return a; };\n'.repeat(2100) + 'LIB.render = function (el, html) { el.innerHTML = html; };\n';
-  const root = repo({ 'src/assets/lib/widget.js': lib, 'src/app/view.js': 'function show(el, html) { el.innerHTML = html; }\n' });
+  const lib = '/*!\n * jQuery JavaScript Library v3.7.1\n * @license MIT\n * Copyright OpenJS Foundation and other contributors\n */\nvar LIB = {};\n' + 'LIB.x = function (a) { return a; };\n'.repeat(2100) + 'LIB.render = function (el, html) { el.innerHTML = html; };\n';
+  const root = repo({ 'src/assets/lib/jquery-3.7.1.js': lib, 'src/app/view.js': 'function show(el, html) { el.innerHTML = html; }\n' });
   try {
     const r = scanRepo(root, { deps: false });
     assert.deepEqual(r.findings.map(f => f.file), ['src/app/view.js']);
-    assert.ok(r.suppressed.some(f => f.file === 'src/assets/lib/widget.js' && /vendored/.test(f.suppressedBecause)));
+    assert.ok(r.suppressed.some(f => f.file === 'src/assets/lib/jquery-3.7.1.js' && /vendored/.test(f.suppressedBecause)));
     assert.deepEqual(validateSarif(r.sarif), []);
     assert.equal(r.sarif.runs[0].results.length, 1, 'suppressed findings are not in the default SARIF');
     const all = scanRepo(root, { deps: false, includeSuppressed: true });
