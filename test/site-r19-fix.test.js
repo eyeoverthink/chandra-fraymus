@@ -396,12 +396,13 @@ test('review, in a browser (80 clinics CH / PL / PT / FR): an ambiguous code kee
     };
     const nodist = await attr('data-nodist'), unknown = await attr('data-unknown');
     // ambiguous: 4 digits fit CH and PT (CP4), 5 digits fit PL (without the dash) and FR
-    for (const [code, names] of [['8001', /Schweiz.*Portugal|Portugal.*Schweiz/], ['4000', /Schweiz.*Portugal|Portugal.*Schweiz/], ['1201', /Schweiz.*Portugal|Portugal.*Schweiz/], ['75001', /Polen.*Frankreich|Frankreich.*Polen/], ['69001', /Polen.*Frankreich|Frankreich.*Polen/], ['31001', /Polen.*Frankreich|Frankreich.*Polen/]]) {
+    for (const [code, names] of [['8001', /Schweiz.*Portugal|Portugal.*Schweiz/], ['4000', /Schweiz.*Portugal|Portugal.*Schweiz/], ['1201', /Schweiz.*Portugal|Portugal.*Schweiz/], ['75001', /Polen/], ['69001', /Polen/], ['31001', /Polen/]]) {
       await submit(code);
       assert.deepEqual(await ids(), usual, `${code}: usual order`);
       const st = await status();
       assert.match(st, names, `${code}: ${st}`);
       assert.match(st, new RegExp(code), code);
+      assert.ok(!/Frankreich|F-|FR-/.test(st), `${code}: a country without a table is never named or suggested: ${st}`);
       assert.deepEqual((await rows()).map(r => r[2]).filter(Boolean), [], `${code}: no distances`);
     }
     // one country: only its clinics are ranked; every other clinic is last, "distance unknown"
@@ -443,4 +444,65 @@ test('review: "Confirm all" is all or nothing, and a whole-item group records co
   const items = assembleSpec('r19-star').pages.flatMap(p => p.sections).find(x => x.type === 'clinicFinder').items;
   assert.ok(items.every(it => it.confirmed === true && it.placeholder === undefined), JSON.stringify(items.map(it => [it.confirmed, it.placeholder])));
   assert.ok(!getSite('r19-star').review.some(r => r.kind === 'placeholder' && r.collection === 'clinics'));
+});
+
+// ── round 19 re-review (REVIEW2.md) ──────────────────────────────────────────────────────────────────────────────────
+async function finderTab(name, brief, fn) {
+  const { out } = await build(name, brief);
+  const file = pagesIn(join(out, 'de')).find(f => /<form[^>]*data-finder-near/.test(readFileSync(f, 'utf8')));
+  const srv = await serveStatic(out);
+  const browser = await puppeteer.launch({ headless: true, args: chromiumSandboxArgs() });
+  try {
+    const tab = await browser.newPage();
+    await tab.goto(srv.origin + webPath(out, file), { waitUntil: 'networkidle0' });
+    const api = {
+      ids: () => tab.$$eval('[data-clinic]', ls => ls.map(l => l.id.replace('clinic-', ''))),
+      rows: () => tab.$$eval('[data-clinic]', ls => ls.map(l => [l.id.replace('clinic-', ''), l.getAttribute('data-cc'), (l.querySelector('[data-dist]')?.textContent || '').trim()])),
+      status: () => tab.$eval('[data-finder-status]', x => x.textContent),
+      attr: a => tab.$eval('[data-finder-near]', (f, x) => f.getAttribute(x), a),
+      // typed into the box like a visitor (so maxlength applies)
+      type: async code => {
+        await tab.$eval('[data-finder-near] input', i => { i.value = ''; });
+        await tab.type('[data-finder-near] input', code);
+        await tab.$eval('[data-finder-status]', x => { x.textContent = ''; });
+        await tab.$eval('[data-finder-near]', f => f.requestSubmit());
+        await tab.waitForFunction(() => document.querySelector('[data-finder-status]').textContent.length > 0);
+      },
+    };
+    await fn(api, tab);
+  } finally { await browser.close(); await srv.close?.(); }
+}
+
+test('re-review: a code that fits only countries without a table shows the plain order with no suggestion; the echo is never cut short (PT-4000-322)', async () => {
+  await finderTab('alpen', RV, async (f) => {
+    const usual = await f.ids(), unknown = await f.attr('data-unknown');
+    await f.type('99999');      // PL out of range, FR has no table
+    assert.deepEqual(await f.ids(), usual);
+    assert.equal(await f.status(), unknown.replace('{zip}', '99999'));
+    await f.type('PT-4000-322');
+    assert.match(await f.status(), /PT-4000-322/, 'the full code is echoed');
+    await f.type('CH-0999');
+    assert.equal(await f.status(), unknown.replace('{zip}', 'CH-0999'));
+  });
+});
+
+test('re-review: with primaryCountry CH an ambiguous 8001 ranks Swiss clinics first and says so, with the Portuguese hint; 75001 (CH not possible) stays ambiguous', async () => {
+  await finderTab('alpen-ch', { ...RV, primaryCountry: 'CH' }, async (f) => {
+    const nodist = await f.attr('data-nodist');
+    for (const code of ['8001', '1201', '3011']) {
+      await f.type(code);
+      const r = await f.rows();
+      const ranked = r.filter(x => x[2] && x[2] !== nodist);
+      assert.ok(ranked.length > 0 && ranked.every(x => x[1] === 'ch'), `${code}: ${ranked.slice(0, 4)}`);
+      assert.equal(r.findIndex(x => x[1] !== 'ch'), r.filter(x => x[1] === 'ch').length, 'other countries after');
+      const st = await f.status();
+      assert.match(st, /Schweiz/, st); assert.match(st, new RegExp(code), st);
+      assert.match(st, /Portugal/, st); assert.match(st, new RegExp(`P-${code}`), st);
+    }
+    const usual = (await f.rows()).map(x => x[0]).sort();
+    await f.type('75001');
+    assert.match(await f.status(), /Polen/);
+    assert.ok((await f.rows()).every(x => !x[2]), '75001: no distances');
+    assert.deepEqual((await f.rows()).map(x => x[0]).sort(), usual);
+  });
 });
