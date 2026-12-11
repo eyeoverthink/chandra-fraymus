@@ -114,6 +114,9 @@ test('phone.save returns the receipt; a conflict comes back as a tool error, not
   assert.equal(big.json.error.code, -32602);
 });
 
+const addThread = (id, userId, agentId) => db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?,?,?,?,?,?)').run(id, userId, agentId, 't', Date.now(), Date.now());
+addThread('th-1', 'local', 'researcher');
+
 test('phone.ask: reply within 60 s returned; a longer run returns running and is NOT cancelled', async () => {
   const ledger = [];
   let cancelled = 0;
@@ -212,4 +215,63 @@ test('a verifier that throws is still a plain 401, and nothing leaks', async () 
   const r = await call(h, rpc('tools/list'));
   assert.equal(r.status, 401);
   assert.equal(r.body, '{"error":"unauthorized"}');
+});
+
+test('phone.ask returns only its own run\'s reply, never an earlier turn\'s (fix 1)', async () => {
+  const tid = randomUUID();
+  addThread(tid, 'local', 'concierge');
+  db.prepare("INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (?,?,?,?,?)").run(tid, 'older-run', 'assistant', 'EARLIER REPLY', Date.now());
+  const mkRun = (status, reply) => (userId, agentId, message, threadId) => {
+    const runId = randomUUID();
+    db.prepare('INSERT INTO runs (id, thread_id, user_id, status, created_at, updated_at) VALUES (?,?,?,?,?,?)').run(runId, threadId, userId, status, Date.now(), Date.now());
+    if (reply) db.prepare("INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (?,?,?,?,?)").run(threadId, runId, 'assistant', reply, Date.now());
+    return { runId, threadId };
+  };
+  const quiet = createPhoneMcpHandler({ deps: { startRun: mkRun('error', null), recordLedger: () => {}, waitMs: 50, pollMs: 10 } });
+  const r = resultOf(await call(quiet, toolCall('phone.ask', { message: 'hi', threadId: tid })));
+  assert.equal(r.status, 'error');
+  assert.equal(r.reply, '');
+  const talky = createPhoneMcpHandler({ deps: { startRun: mkRun('done', 'NEW REPLY'), recordLedger: () => {}, waitMs: 50, pollMs: 10 } });
+  const r2 = resultOf(await call(talky, toolCall('phone.ask', { message: 'hi', threadId: tid })));
+  assert.equal(r2.reply, 'NEW REPLY');
+  const cancelled = createPhoneMcpHandler({ deps: { startRun: mkRun('cancelled', null), recordLedger: () => {}, waitMs: 5000, pollMs: 10 } });
+  const t0 = Date.now();
+  const r3 = resultOf(await call(cancelled, toolCall('phone.ask', { message: 'hi', threadId: tid })));
+  assert.equal(r3.status, 'cancelled');
+  assert.ok(Date.now() - t0 < 1000);
+});
+
+test('phone.ask stops waiting when the run row is missing (status unknown)', async () => {
+  const h = createPhoneMcpHandler({ deps: {
+    startRun: () => ({ runId: randomUUID(), threadId: randomUUID() }), recordLedger: () => {}, waitMs: 5000, pollMs: 10,
+  } });
+  const t0 = Date.now();
+  const r = resultOf(await call(h, toolCall('phone.ask', { message: 'hi' })));
+  assert.equal(r.status, 'unknown');
+  assert.ok(Date.now() - t0 < 1000);
+});
+
+test('phone.ask only continues the caller\'s own threads, with the thread\'s agent (fix 2)', async () => {
+  const started = [];
+  const h = createPhoneMcpHandler({ deps: {
+    startRun: (userId, agentId, message, threadId) => { started.push({ userId, agentId, threadId }); return { runId: randomUUID(), threadId }; },
+    readRun: () => ({ status: 'done', reply: 'ok' }), recordLedger: () => {}, waitMs: 50, pollMs: 10,
+  } });
+  const unknown = await call(h, toolCall('phone.ask', { message: 'hi', threadId: 'no-such-thread' }));
+  assert.equal(unknown.json.result.isError, true);
+  assert.equal(unknown.json.result.content[0].text, 'Unknown thread');
+  const theirs = randomUUID();
+  addThread(theirs, 'someone-else', 'concierge');
+  const other = await call(h, toolCall('phone.ask', { message: 'hi', threadId: theirs }));
+  assert.equal(other.json.result.isError, true);
+  assert.equal(other.json.result.content[0].text, 'Unknown thread');
+  assert.equal(started.length, 0);
+  const mine = randomUUID();
+  addThread(mine, 'local', 'researcher');
+  const wrongAgent = await call(h, toolCall('phone.ask', { message: 'hi', threadId: mine, agentId: 'concierge' }));
+  assert.equal(wrongAgent.json.result.content[0].text, 'This thread belongs to another agent');
+  assert.equal(started.length, 0);
+  const ok = resultOf(await call(h, toolCall('phone.ask', { message: 'hi', threadId: mine })));
+  assert.equal(ok.status, 'done');
+  assert.deepEqual(started, [{ userId: 'local', agentId: 'researcher', threadId: mine }]);
 });

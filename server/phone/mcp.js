@@ -8,7 +8,8 @@ import { savePhoneItem, listPhoneSaves } from './inbox.js';
 const PROTOCOL_VERSION = '2025-03-26';
 const ASK_WAIT_MS = 60_000;
 const POLL_MS = 500;
-const TERMINAL = new Set(['done', 'incomplete', 'error', 'awaiting_approval']);
+// 'cancelled' and 'timeout' are terminal in the runtime too (runtime.js TERMINAL); 'unknown' means the run row is gone
+const TERMINAL = new Set(['done', 'incomplete', 'error', 'awaiting_approval', 'cancelled', 'timeout', 'unknown']);
 
 const str = (description, extra = {}) => ({ type: 'string', description, ...extra });
 
@@ -103,12 +104,19 @@ const sleep = (ms) => new Promise(r => { const t = setTimeout(r, ms); t.unref?.(
 // ── default dependencies (runtime and the tool registries are loaded only when first used) ─────────────────────────
 async function defaultStartRun(...a) { return (await import('../fleet/runtime.js')).startRun(...a); }
 
-function defaultReadRun(runId, threadId) {
+function defaultReadRun(runId) {
   const run = db.prepare('SELECT status FROM runs WHERE id = ?').get(runId);
   if (!run) return { status: 'unknown', reply: '' };
   if (!TERMINAL.has(run.status)) return { status: run.status, reply: '' };
-  const msg = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1").get(threadId);
+  // this run's own reply only (messages carry run_id), never an earlier turn's in the same thread
+  const msg = db.prepare(`SELECT content FROM messages WHERE run_id = ? AND role = 'assistant'
+    AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1`).get(runId);
   return { status: run.status, reply: msg?.content || '' };
+}
+
+/** The caller's own thread, or null. */
+function findOwnThread(threadId, userId) {
+  return db.prepare('SELECT agent_id FROM threads WHERE id = ? AND user_id = ?').get(threadId, userId || 'local') || null;
 }
 
 async function defaultListArtifacts(o) { return (await import('../hermes/free-tools.js')).listArtifacts(o); }
@@ -140,13 +148,20 @@ export function createPhoneMcpHandler({ verify = verifyPhoneToken, deps = {} } =
     'phone.save': (args, p) => savePhoneItem(p.tokenId, args),
     'phone.saves': (args, p) => ({ saves: listPhoneSaves({ tokenId: p.tokenId, limit: args.limit ?? 20 }) }),
     'phone.ask': async (args, p) => {
-      const agentId = args.agentId || 'concierge';
+      let agentId = args.agentId || 'concierge';
+      if (args.threadId) {
+        // startRun appends to any thread id it is given: only the caller's own threads, with their own agent
+        const thread = findOwnThread(args.threadId, p.userId);
+        if (!thread) throw new Error('Unknown thread');
+        if (args.agentId && args.agentId !== thread.agent_id) throw new Error('This thread belongs to another agent');
+        agentId = thread.agent_id;
+      }
       const { runId, threadId } = await d.startRun(p.userId, agentId, args.message, args.threadId || undefined, {});
       try { await d.recordLedger('phone.ask', { runId, tokenId: p.tokenId }, 'phone'); }
       catch (e) { console.error('[phone] ledger record failed:', e?.message); }
       const deadline = Date.now() + d.waitMs;
       for (;;) {
-        const run = (await d.readRun(runId, threadId)) || { status: 'unknown', reply: '' };
+        const run = (await d.readRun(runId, threadId)) || { status: 'unknown', reply: '' };   // a missing run row stops the wait
         if (TERMINAL.has(run.status)) return { runId, threadId, status: run.status, reply: run.reply || '' };
         if (Date.now() >= deadline) break;
         await sleep(Math.min(d.pollMs, Math.max(1, deadline - Date.now())));
