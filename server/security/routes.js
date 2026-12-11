@@ -3,9 +3,12 @@
 // Authorising or revoking an engagement is a person's act: with a token it needs the 'admin' scope (403 otherwise) and
 // the authoriser is the token's user; without one (the loopback operator) it is recorded as 'local-operator',
 // unauthenticated. Agents cannot create engagements: the tools read scope, record findings inside it and export packs.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { can } from '../mcp/auth.js';
+import { readFileSync, existsSync, statSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { can, adminActor } from '../mcp/auth.js';
+import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES } from './findings.js';
+import { hipaaSection } from './hipaa.js';
 import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
 import { addFinding, listFindings, linkRun, addEngagementFile, buildEvidencePack, exportEvidencePack, verifyEvidencePack, verifyEvidencePackDir, packDirFor, CRITERIA } from './evidence.js';
 import { buildRightsDossier, signRightsDossier, verifyRightsDossier } from '../media/rights-dossier.js';
@@ -15,10 +18,37 @@ const needAdmin = (req, res) => {
   if (req.principal && !can(req.principal, 'admin')) { res.status(403).json({ error: 'authorising a security scope needs a token with the "admin" scope' }); return false; }
   return true;
 };
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const listParam = v => (Array.isArray(v) ? v : String(v || '').split(',')).map(s => s.trim()).filter(Boolean).slice(0, 100);
 
 export function installSecurityRoutes(app) {
   // literal paths first: /api/security/engagements/:id would swallow them otherwise
+  // ── findings dashboard (r11 D6): scan findings with status, history and plain-language text. Writes are admin
+  //    (ADMIN_API_ROUTES in server/mcp/auth.js), so each leaves a chained signed admin_audit receipt naming who.
+  app.get('/api/security/findings', route((req, res) => {
+    const root = req.query.root ? String(req.query.root) : null;
+    res.json({ findings: listScanFindings({ root, status: req.query.status || null, severity: req.query.severity || null }), summary: findingsSummary({ root }), statuses: FINDING_STATUSES, defaultRoot: REPO_ROOT });
+  }));
+  app.post('/api/security/findings/scan', route(async (req, res) => {
+    const path = resolve(String(req.body?.path || REPO_ROOT));
+    if (!existsSync(path) || !statSync(path).isDirectory()) return res.status(400).json({ error: `not a folder on this computer: ${path}` });
+    const actor = adminActor(req);
+    const result = await scanInWorker(path, { exclude: Array.isArray(req.body?.exclude) ? req.body.exclude.map(String).slice(0, 50) : [] });
+    const run = recordScan(path, result, { by: actor.principal, via: actor.via });
+    res.locals.auditDetail = { scan: run.id, root: run.root, findings: run.findings, suppressed: run.suppressed };
+    res.status(201).json({ ...run, counts: result.counts, notes: result.notes });
+  }));
+  app.get('/api/security/findings/:fp', route((req, res) => {
+    const f = getScanFinding(req.params.fp);
+    return f ? res.json(f) : res.status(404).json({ error: 'no such finding' });
+  }));
+  app.post('/api/security/findings/:fp/status', route((req, res) => {
+    const actor = adminActor(req);
+    const f = setFindingStatus(req.params.fp, { status: req.body?.status, note: req.body?.note }, { by: actor.principal, via: actor.via });
+    res.locals.auditDetail = { fingerprint: f.fingerprint, rule: f.ruleId, file: f.file, line: f.line, from: f.previous, to: f.status };
+    res.json(f);
+  }));
+  app.get('/api/security/hipaa', route((req, res) => res.json(hipaaSection())));
   app.get('/api/security/criteria', route((req, res) => res.json({ criteria: Object.fromEntries(Object.entries(CRITERIA).map(([k, v]) => [k, v.name])) })));
   app.post('/api/security/evidence/verify', route((req, res) => {
     const { pack, receipt, deliverable } = req.body || {};

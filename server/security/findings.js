@@ -1,0 +1,175 @@
+// Scan findings a person can triage (gauntlet r11 D6, 2026-12-11).
+//
+// security.scan results are stored by a stable fingerprint (scan root + rule + file + the code on the line, not the line
+// number), so a triage decision survives edits that move code and every rescan. Each finding has a status — open,
+// accepted risk, fixed, false positive — and a history of who changed it, when, and why. Accepting a risk or calling a
+// finding false needs a reason. A finding marked fixed that a later scan still sees is reopened by the scanner (the
+// claim is contradicted by evidence); one a later scan no longer sees is marked not present. Over HTTP every write is
+// an admin write (server/mcp/auth.js ADMIN_API_ROUTES), so it leaves a chained signed admin_audit receipt.
+// PLAIN holds a plain-language explanation of every rule for people who are not engineers.
+import { randomUUID, createHash } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
+import { resolve } from 'node:path';
+import { db } from '../db.js';
+import { RULE_BY_ID } from './rules.js';
+
+db.exec(`CREATE TABLE IF NOT EXISTS scan_runs (id TEXT PRIMARY KEY, root TEXT NOT NULL, started_at INTEGER NOT NULL, ms INTEGER, scanner_version TEXT,
+  files INTEGER, findings INTEGER, suppressed INTEGER, counts TEXT, suppressed_list TEXT, notes TEXT, run_by TEXT, run_via TEXT)`);
+db.exec(`CREATE TABLE IF NOT EXISTS scan_findings (fingerprint TEXT PRIMARY KEY, root TEXT NOT NULL, rule_id TEXT NOT NULL, severity TEXT NOT NULL,
+  file TEXT NOT NULL, line INTEGER NOT NULL, message TEXT, snippet TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, last_run_id TEXT,
+  present INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'open', status_note TEXT, status_by TEXT, status_via TEXT, status_at INTEGER)`);
+db.exec(`CREATE TABLE IF NOT EXISTS scan_finding_events (id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint TEXT NOT NULL, from_status TEXT, to_status TEXT NOT NULL,
+  note TEXT, by TEXT NOT NULL, via TEXT, at INTEGER NOT NULL)`);
+db.exec('CREATE INDEX IF NOT EXISTS scan_findings_root ON scan_findings (root, status)');
+db.exec('CREATE INDEX IF NOT EXISTS scan_finding_events_fp ON scan_finding_events (fingerprint, id)');
+
+export const FINDING_STATUSES = [
+  { id: 'open', label: 'Open', help: 'Not looked at yet, or still needs fixing.' },
+  { id: 'accepted_risk', label: 'Accepted risk', help: 'Real, but we have decided to live with it. Say why.' },
+  { id: 'fixed', label: 'Fixed', help: 'The code was changed. If the next scan still sees it, it reopens by itself.' },
+  { id: 'false_positive', label: 'False positive', help: 'Not actually a problem here. Say why, so the next person understands.' },
+];
+const STATUS_IDS = FINDING_STATUSES.map(s => s.id);
+const NEEDS_REASON = new Set(['accepted_risk', 'false_positive']);
+const SEV_RANK = { critical: 0, high: 1, medium: 2, low: 3 };
+
+const P = (what, risk, fix) => ({ what, risk, fix });
+/** Plain-language text for every rule: what it means, what could happen, what to do. */
+export const PLAIN = {
+  'js/sql-injection': P('Text typed by a visitor is pasted straight into a database command.', 'Someone could read, change or delete data they should never see, such as other people\'s records or passwords.', 'Ask a developer to pass the value to the database as a separate parameter instead of pasting it into the command.'),
+  'js/nosql-injection': P('A value sent by a visitor is used directly as a database search filter.', 'A crafted value can change what the search matches, for example logging in without the right password.', 'Have a developer check the value is plain text or a number before it is used in the search.'),
+  'js/command-injection': P('Text from a visitor ends up in a command the server runs on its own computer.', 'An attacker could run any program on the server and take it over completely.', 'Have a developer remove the command or pass values as a fixed list of arguments with no shell, and only allow known values.'),
+  'js/path-traversal': P('A visitor\'s input decides which file on the server is opened, written or sent back.', 'Someone could read private files (passwords, keys, other customers\' data) or overwrite important ones.', 'Have a developer keep file names to a fixed folder and reject anything containing "..", slashes or unexpected names.'),
+  'js/ssrf': P('A visitor can choose the web address the server itself goes and fetches.', 'The server can be tricked into reaching internal systems that are not meant to be public, such as cloud metadata with keys.', 'Have a developer allow only a short list of approved addresses and block private network ranges.'),
+  'js/code-injection': P('Text from a visitor is run as program code by the server.', 'Anyone who can send that text can make the server do anything at all, including stealing every piece of data.', 'Have a developer replace this with a safe parser or a fixed list of allowed operations. This is usually urgent.'),
+  'js/unsafe-eval': P('The program builds instructions as text and then runs them.', 'If any part of that text can ever come from outside, it becomes a way to run an attacker\'s instructions.', 'Have a developer replace the dynamic evaluation with ordinary code or a lookup table.'),
+  'js/reflected-xss': P('Something a visitor sends is shown back on a web page without being made safe first.', 'A malicious link could run its own script in another user\'s browser and act as them or steal their session.', 'Have a developer escape the value before showing it, or send it as data instead of as a page.'),
+  'js/dom-xss': P('A web page inserts text into itself as live page content rather than as plain text.', 'If that text can contain markup from someone else, it can run scripts in the user\'s browser.', 'Have a developer show the text as plain text, or clean it with a trusted sanitiser first.'),
+  'js/open-redirect': P('A visitor can choose where the site sends people after a click or a login.', 'Attackers can send convincing links that start on your site and land on a fake one that steals passwords.', 'Have a developer only allow redirects to pages on your own site or a short approved list.'),
+  'js/xxe': P('The server reads XML documents in a mode that can follow links inside them.', 'A crafted document could make the server reveal its own files or contact internal systems.', 'Have a developer switch off external entities and document type definitions in the XML reader.'),
+  'js/hardcoded-secret': P('A password, key or token is written directly into the program\'s source code.', 'Anyone who can see the code (including past copies) can use that secret to get in.', 'Move the secret to a protected setting, then change (rotate) the secret, because the old one must be treated as leaked.'),
+  'js/high-entropy-secret': P('A long random-looking value with a secret-sounding name is written into the code.', 'If it really is a key or password, anyone who sees the code can use it.', 'Check whether it is a real secret. If it is, move it to a protected setting and change it.'),
+  'config/hardcoded-credential': P('A settings file contains a password or key written out in plain text.', 'Anyone who can read the settings file or its history can use that password or key.', 'Replace it with a reference to a protected setting and change the password or key.'),
+  'jwt/none-algorithm': P('Login tokens are accepted even when they carry no signature at all.', 'Anyone can make up a token and log in as any user, including an administrator.', 'Have a developer allow only the one signing method the site actually uses. This is urgent.'),
+  'jwt/weak-secret': P('Login tokens are signed with a short password written into the code.', 'Someone could guess the password and then make valid login tokens for any account.', 'Have a developer use a long random secret kept in protected settings, and sign everyone out once it changes.'),
+  'jwt/no-algorithm-pin': P('When the server checks a login token, it lets the token say how it should be checked.', 'With some libraries this lets an attacker forge a token that the server accepts.', 'Have a developer state the exact signing method when checking tokens.'),
+  'jwt/ignore-expiration': P('Login tokens keep working after they were supposed to expire.', 'A stolen or old token can be used forever.', 'Have a developer remove the setting that ignores expiry and refresh tokens instead.'),
+  'js/weak-hash': P('An old fingerprinting method (MD5 or SHA-1) is used.', 'If it protects passwords or proves something was not changed, it can be broken with ordinary computers.', 'Use a modern method: SHA-256 for checking files, and a password hashing method such as bcrypt or argon2 for passwords.'),
+  'js/cors-wildcard': P('The server tells browsers that any website may call it.', 'Other websites a user visits could read data from your service in that user\'s name.', 'List only the websites that really need access.'),
+  'js/directory-listing': P('A folder on the web server shows a list of every file inside it.', 'Visitors can browse and download files nobody meant to publish, such as backups or keys.', 'Turn off the folder listing and serve only the specific files that should be public.'),
+  'express/missing-auth': P('A web address that changes data can be used without logging in.', 'Anyone on the internet could make those changes, for example altering or deleting records.', 'Have a developer add the login check to this address, or confirm in writing that it is meant to be public.'),
+  'deps/vulnerable-dependency': P('The project uses a version of an outside package with a published security problem.', 'Attackers know about published problems and look for sites still using the old version.', 'Update the package to the fixed version named in the finding, then re-run the tests.'),
+};
+const GENERIC = P('The scanner flagged this line as a possible security weakness.', 'Depending on how the code is used, it could let someone do something they should not.', 'Ask a developer to review this line and record what they decide.');
+
+const now = () => Date.now();
+const normRoot = r => resolve(String(r)).replace(/\\/g, '/').toLowerCase();
+const err = (msg, status = 400) => Object.assign(new Error(msg), { status });
+export function fingerprintOf(root, f) {
+  return createHash('sha256').update(`${normRoot(root)}|${f.ruleId}|${f.file}|${String(f.snippet || '').replace(/\s+/g, ' ').trim()}`).digest('hex').slice(0, 20);
+}
+
+function view(r) {
+  if (!r) return null;
+  const rule = RULE_BY_ID.get(r.rule_id);
+  return {
+    fingerprint: r.fingerprint, root: r.root, ruleId: r.rule_id, ruleName: rule?.name || r.rule_id, cwe: rule?.cwe || null, severity: r.severity,
+    file: r.file, line: r.line, message: r.message, snippet: r.snippet, help: rule?.help || null, plain: PLAIN[r.rule_id] || GENERIC,
+    firstSeen: r.first_seen, lastSeen: r.last_seen, lastRunId: r.last_run_id, present: !!r.present,
+    status: r.status, statusNote: r.status_note, statusBy: r.status_by, statusVia: r.status_via, statusAt: r.status_at,
+  };
+}
+const event = (fp, from, to, note, by, via, at) => db.prepare('INSERT INTO scan_finding_events (fingerprint, from_status, to_status, note, by, via, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+  .run(fp, from, to, note == null ? null : String(note).slice(0, 2000), String(by).slice(0, 120), via == null ? null : String(via).slice(0, 60), at);
+
+/** Store one scanRepo() result. Returns the run summary. */
+export function recordScan(root, result, { by = 'scanner', via = null, at = now() } = {}) {
+  const rootN = normRoot(root);
+  const id = 'scan-' + randomUUID().slice(0, 12);
+  const seen = new Set();
+  const tx = db.transaction(() => {
+    db.prepare(`INSERT INTO scan_runs (id, root, started_at, ms, scanner_version, files, findings, suppressed, counts, suppressed_list, notes, run_by, run_via)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, rootN, at, result.stats?.ms ?? null, result.sarif?.runs?.[0]?.tool?.driver?.version ?? null,
+      result.stats?.filesScanned ?? null, result.findings.length, (result.suppressed || []).length, JSON.stringify(result.counts || {}),
+      JSON.stringify((result.suppressed || []).slice(0, 300).map(s => ({ ruleId: s.ruleId, file: s.file, line: s.line, because: s.suppressedBecause }))),
+      JSON.stringify((result.notes || []).slice(0, 20)), String(by).slice(0, 120), via);
+    for (const f of result.findings) {
+      const fp = fingerprintOf(root, f);
+      if (seen.has(fp)) continue;
+      seen.add(fp);
+      const old = db.prepare('SELECT status FROM scan_findings WHERE fingerprint = ?').get(fp);
+      if (!old) {
+        db.prepare(`INSERT INTO scan_findings (fingerprint, root, rule_id, severity, file, line, message, snippet, first_seen, last_seen, last_run_id, present, status)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open')`).run(fp, rootN, f.ruleId, f.severity || 'medium', f.file, f.line, String(f.message || '').slice(0, 500), String(f.snippet || '').slice(0, 300), at, at, id);
+        event(fp, null, 'open', `found by scan ${id}`, 'scanner', null, at);
+      } else {
+        db.prepare('UPDATE scan_findings SET severity = ?, line = ?, message = ?, snippet = ?, last_seen = ?, last_run_id = ?, present = 1 WHERE fingerprint = ?')
+          .run(f.severity || 'medium', f.line, String(f.message || '').slice(0, 500), String(f.snippet || '').slice(0, 300), at, id, fp);
+        if (old.status === 'fixed') {
+          db.prepare("UPDATE scan_findings SET status = 'open', status_note = ?, status_by = 'scanner', status_via = NULL, status_at = ? WHERE fingerprint = ?").run(`still present in scan ${id}`, at, fp);
+          event(fp, 'fixed', 'open', `marked fixed, but scan ${id} still finds it`, 'scanner', null, at);
+        }
+      }
+    }
+    const placeholders = [...seen].map(() => '?').join(',');
+    db.prepare(`UPDATE scan_findings SET present = 0 WHERE root = ?${seen.size ? ` AND fingerprint NOT IN (${placeholders})` : ''}`).run(rootN, ...seen);
+  });
+  tx();
+  return { id, root: rootN, findings: seen.size, suppressed: (result.suppressed || []).length, ms: result.stats?.ms ?? null, at };
+}
+
+export function listScanFindings({ root = null, status = null, severity = null, present = null, limit = 2000 } = {}) {
+  const where = [], args = [];
+  if (root) { where.push('root = ?'); args.push(normRoot(root)); }
+  if (status && STATUS_IDS.includes(status)) { where.push('status = ?'); args.push(status); }
+  if (severity && SEV_RANK[severity] !== undefined) { where.push('severity = ?'); args.push(severity); }
+  if (present === true || present === false) { where.push('present = ?'); args.push(present ? 1 : 0); }
+  const rows = db.prepare(`SELECT * FROM scan_findings ${where.length ? 'WHERE ' + where.join(' AND ') : ''} LIMIT ?`).all(...args, Math.min(5000, Number(limit) || 2000));
+  return rows.map(view).sort((a, b) => (b.present - a.present) || (SEV_RANK[a.severity] - SEV_RANK[b.severity]) || a.file.localeCompare(b.file) || a.line - b.line);
+}
+
+export function getScanFinding(fp) {
+  const f = view(db.prepare('SELECT * FROM scan_findings WHERE fingerprint = ?').get(String(fp)));
+  if (!f) return null;
+  f.events = db.prepare('SELECT from_status, to_status, note, by, via, at FROM scan_finding_events WHERE fingerprint = ? ORDER BY id ASC').all(f.fingerprint)
+    .map(e => ({ from: e.from_status, to: e.to_status, note: e.note, by: e.by, via: e.via, at: e.at }));
+  return f;
+}
+
+/** Change a finding's status. `by` is who did it (token user or local-operator), `via` how they proved it. */
+export function setFindingStatus(fp, { status, note = null } = {}, { by, via = null, at = now() } = {}) {
+  const s = String(status || '');
+  if (!STATUS_IDS.includes(s)) throw err(`status must be one of ${STATUS_IDS.join(', ')}`);
+  const cur = db.prepare('SELECT status FROM scan_findings WHERE fingerprint = ?').get(String(fp));
+  if (!cur) throw err('no such finding', 404);
+  const n = note == null ? '' : String(note).trim();
+  if (NEEDS_REASON.has(s) && n.length < 8) throw err(`"${FINDING_STATUSES.find(x => x.id === s).label}" needs a reason of at least a few words, so the next person knows why`);
+  if (!by) throw err('who made the change is required', 500);
+  db.transaction(() => {
+    db.prepare('UPDATE scan_findings SET status = ?, status_note = ?, status_by = ?, status_via = ?, status_at = ? WHERE fingerprint = ?').run(s, n || null, String(by).slice(0, 120), via, at, String(fp));
+    event(String(fp), cur.status, s, n || null, by, via, at);
+  })();
+  return { ...getScanFinding(fp), previous: cur.status };
+}
+
+export function findingsSummary({ root = null } = {}) {
+  const list = listScanFindings({ root });
+  const byStatus = Object.fromEntries(STATUS_IDS.map(s => [s, 0]));
+  const openBySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
+  for (const f of list) { byStatus[f.status]++; if (f.status === 'open' && f.present) openBySeverity[f.severity]++; }
+  const run = db.prepare(`SELECT * FROM scan_runs ${root ? 'WHERE root = ?' : ''} ORDER BY started_at DESC, rowid DESC LIMIT 1`).get(...(root ? [normRoot(root)] : []));
+  const lastRun = run ? { id: run.id, root: run.root, at: run.started_at, ms: run.ms, scannerVersion: run.scanner_version, files: run.files, findings: run.findings,
+    suppressed: run.suppressed, suppressedList: JSON.parse(run.suppressed_list || '[]'), notes: JSON.parse(run.notes || '[]'), by: run.run_by, via: run.run_via } : null;
+  const roots = db.prepare('SELECT root, MAX(started_at) AS at FROM scan_runs GROUP BY root ORDER BY at DESC LIMIT 20').all().map(r => r.root);
+  return { total: list.length, byStatus, openBySeverity, lastRun, roots };
+}
+
+/** Run scanRepo in a worker thread so a big repo never blocks the server; resolves to the scanRepo result. */
+export function scanInWorker(root, opts = {}, { timeoutMs = 180_000 } = {}) {
+  return new Promise((res, rej) => {
+    const w = new Worker(new URL('./scan-worker.js', import.meta.url), { workerData: { root, opts } });
+    const t = setTimeout(() => { w.terminate(); rej(err('the scan took too long and was stopped', 504)); }, timeoutMs);
+    w.once('message', m => { clearTimeout(t); w.terminate(); m.error ? rej(err(m.error, 400)) : res(m.result); });
+    w.once('error', e => { clearTimeout(t); rej(err(e.message, 500)); });
+  });
+}
