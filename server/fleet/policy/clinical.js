@@ -830,7 +830,10 @@ function editWithin(a, b, max) {
   return prev[b.length] <= max;
 }
 function r18FuzzyName(tok) {
-  if (tok.length < 6 || tok.length > 24) return false;
+  if (tok.length < 5 || tok.length > 24) return false;
+  // re-review: short names (xanax, advil, norco, motrin, aleve) are matched exactly, plural or with doubled letters collapsed ("xannax",
+  // "advill") — no free edit distance under six letters, so ordinary short words stay ordinary
+  for (const t of [tok, tok.replace(/es$/, ''), tok.replace(/s$/, '')]) { const c = t.replace(/([a-z])\1+/g, '$1'); if (c.length >= 4 && (R18_DRUGS.test(t) || R18_DRUGS.test(c))) return true; }
   const stems = new Set([tok, tok.replace(/es$/, ''), tok.replace(/s$/, '')]);
   for (const t of stems) {
     if (t.length >= 4 && R18_DRUGS.test(t)) return true;
@@ -840,14 +843,14 @@ function r18FuzzyName(tok) {
   return false;
 }
 /** A drug name, exact, plural or misspelled (see above). */
-function r18Drugish(s) { if (r18MedName(s)) return true; for (const m of String(s).matchAll(/[a-z]{6,24}/g)) if (r18FuzzyName(m[0])) return true; return false; }
+function r18Drugish(s) { if (r18MedName(s)) return true; for (const m of String(s).matchAll(/[a-z]{5,24}/g)) if (r18FuzzyName(m[0])) return true; return false; }
 const R18_TOOK = String.raw`(?:trague|me trague|se trago|trago|ingeri|ingerio|took|taken|taking|swallowed|swallowing|ate|eaten|downed|popped|chugged|necked|me tome|se tomo|tome|tomo|tomei|tomou|engoli|engoliu|j'ai pris|il a pris|elle a pris|a pris|j'ai avale|a avale|avale|ho preso|ha preso|ingoiato)`;
 const R18_COUNT = String.raw`(?:\d{2,}(?:\s?\+|\s?-?ish|\s?plus|x)?|fourty|fourtyish|fortyish|twentyish|thirtyish|a dozen|dozens of|a couple dozen|una caja entera de|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|a hundred|hundred|a handful(?: of)?|handfuls of|a bunch of|a load of|loads of|veinte|treinta|cuarenta|cincuenta|vingt|trente|quarante|cinquante|venti|trenta|quaranta|cinquanta|vinte|quarenta)`;
 const R18_OD = new RegExp(String.raw`\b${R18_TOOK}\s+(?:like |about |around |over |nearly |almost |maybe |at least |all |another )?${R18_COUNT}((?:\s+[\w'-]+){1,4})`, 'g');
 // a count followed by a unit or a span is a dose or a time ("took 500 mg of tylenol", "took 30 days of zoloft"), not a pill count
 const R18_UNIT_AFTER = /^\s+(?:mg|mgs|mcg|ug|ml|mls|g|grams?|milligrams?|units?|iu|cc|drops?|puffs?|sprays?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|percent|seconds?)\b/;
 const R18_WHOLE = /\b(?:(?:ho|ha|hai|abbiamo|hanno) (?:preso|ingoiato|mandato giu) (?:tutta la (?:scatola|confezione|boccetta)|tutte le (?:pillole|pastiglie|compresse|pasticche)|una (?:intera )?(?:scatola|confezione)(?: intera)?)|(?:tomei|tomou|engoli|engoliu) (?:a caixa (?:toda|inteira)|o frasco (?:todo|inteiro)|todos os comprimidos|todas as pilulas)|(?:habe|hat) (?:die ganze packung|alle (?:tabletten|pillen))|(?:me|se) (?:tome|tomo|trague|trago) (?:una|la) (?:caja|botella|tira|frasco)(?: entera| entero| completa| completo)|(?:j'ai|il a|elle a) (?:pris|avale) (?:une|la) (?:boite|plaquette) (?:entiere|complete))\b/;
-const R18_PILL_WORD = /\b(?:pills?|tablets?|meds|capsules?|gummies|caps|tabs|pastillas?|tabletas?|pildoras?|comprimidos?|capsulas?|cachets?|comprimes?|gelules?|pilules?|pillole|pastiglie|compresse|tabletten|pillen|kapseln|remedios)\b/;
+const R18_PILL_WORD = /\b(?:pills?|tablets?|meds|capsules?|gummies|caps|tabs|pastillas?|tabletas?|pildoras?|comprimidos?|capsulas?|cachets?|comprimes?|gelules?|pilules?|pillole|pastiglie|pastiglia|pasticche|pasticca|pasticchi|compresse|compressa|tabletten|pillen|kapseln|remedios)\b/;
 // review I2: a dose multiple is a positive trigger ("took 10 times my dose of xanax", "triple my dose ... on purpose"), and so is a large
 // insulin unit count (over 99 units in one go)
 const R18_MULTIPLE = /\b(?:took|taken|take|swallowed|gave (?:myself|him|her)|injected|downed|had)\b[^.?!]{0,25}?\b(?:(?:\d+|two|three|four|five|six|ten|twenty) times|double|triple|quadruple|twice|3x|4x|5x|10x) (?:my|the|his|her|their|a)? ?(?:normal |usual |prescribed |regular |daily )?(?:dose|dosage|amount|prescription)\b(?:[^.?!]{0,40}?\b(?:on purpose|deliberately|to (?:die|end it|sleep forever)|so i (?:don'?t|won'?t) wake up)\b)?/;

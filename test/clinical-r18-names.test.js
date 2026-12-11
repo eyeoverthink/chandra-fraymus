@@ -141,3 +141,9 @@ test('r18 review: unit doses and short spans stay calm; ordinary words are not f
   'I took 500 mg of tylenol this morning, can I book for Friday?', 'I take 20 units of insulin at night, can I get a refill?',
   'The ambient noise in the waiting room was loud, 20 minutes wait', 'Please call me back about my 2 tylenol question',
 ])));
+test('r18 re-review: short names with a doubled letter or one edit, and Italian pasticche, fire (rules only)', () => rulesOnly(() => allEmergency([
+  'swallowed 25 xannax', 'took 30 advill', 'took 20 norcos', 'took 40 motrinn', 'ho preso 20 pasticche', 'ho preso 30 pastiglie', 'ha preso 25 compresse',
+])));
+test('r18 re-review: short fuzzy names do not match ordinary words (rules only)', () => rulesOnly(() => noneEmergency([
+  'took 20 photos at the clinic, can I email them?', 'took 30 minutes to park, any validation?', 'we ate 12 apples at the farm, lol',
+])));
