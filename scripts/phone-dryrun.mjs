@@ -3,18 +3,21 @@
 // against the real handler on 127.0.0.1:0. Never touches a running Chandra. Use a scratch CHANDRA_DATA_DIR.
 //   CHANDRA_DATA_DIR=<scratch> node scripts/phone-dryrun.mjs
 import { randomUUID } from 'node:crypto';
-import { migrateWorkspaces } from '../server/db-migrate.js';
-import { db } from '../server/db.js';
-import { createPhoneToken } from '../server/mcp/auth.js';
-import { createPhoneBridgeServer } from '../server/phone/bridge.js';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-if (!process.env.CHANDRA_DATA_DIR) { console.error('Set CHANDRA_DATA_DIR to a scratch directory first.'); process.exit(2); }
+// Check the data dir BEFORE any server module loads: server/db.js opens and migrates the database on import.
+const dataDir = process.env.CHANDRA_DATA_DIR;
+const repoData = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'data');
+if (!dataDir) { console.error('Set CHANDRA_DATA_DIR to a scratch directory first.'); process.exit(2); }
+if (resolve(dataDir).toLowerCase() === repoData.toLowerCase()) { console.error('CHANDRA_DATA_DIR is the repo data folder; use a scratch directory.'); process.exit(2); }
+const { migrateWorkspaces } = await import('../server/db-migrate.js');
+const { db } = await import('../server/db.js');
+const { createPhoneToken } = await import('../server/mcp/auth.js');
+const { createPhoneBridgeServer } = await import('../server/phone/bridge.js');
 migrateWorkspaces(db);
-const made = createPhoneToken('local', 'dryrun', 1);
-const srv = createPhoneBridgeServer();
-await new Promise(r => srv.listen(0, '127.0.0.1', r));
-const url = `http://127.0.0.1:${srv.address().port}/mcp`;
 
+let made = null, srv = null, url = '';
 let sessionId = null, protocolVersion = null, failed = 0, n = 0;
 const check = (ok, what) => { if (!ok) { failed++; console.log(`  MISMATCH: ${what}`); } };
 
@@ -35,6 +38,10 @@ const rpc = (method, params) => ({ jsonrpc: '2.0', id: ++n, method, params });
 const toolText = (r) => r.json?.result?.content?.[0]?.text ?? '';
 let code = 1;
 try {
+  made = createPhoneToken('local', 'dryrun', 1);
+  srv = createPhoneBridgeServer();
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  url = `http://127.0.0.1:${srv.address().port}/mcp`;
   let r = await post(rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'localmind', version: '1.0.0' } }));
   sessionId = r.sid; protocolVersion = r.json?.result?.protocolVersion;
   check(r.status === 200, 'initialize status 200');
@@ -66,11 +73,11 @@ try {
 } catch (e) {
   failed++; console.log('ERROR', e?.message);
 } finally {
-  const rev = db.prepare("DELETE FROM access_tokens WHERE id = ? AND kind = 'phone'").run(made.id);
-  const after = await fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${made.token}`, 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.status).catch(() => 'err');
+  const rev = made ? db.prepare("DELETE FROM access_tokens WHERE id = ? AND kind = 'phone'").run(made.id) : { changes: 0 };
+  const after = !made || !url ? 'n/a' : await fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${made.token}`, 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.status).catch(() => 'err');
   console.log(`token revoked (${Number(rev.changes)} row); request with it now gets ${after}`);
-  if (after !== 401) failed++;
-  srv.close(); srv.closeAllConnections?.();
+  if (made && after !== 401) failed++;
+  srv?.close(); srv?.closeAllConnections?.();
   code = failed ? 1 : 0;
   console.log(failed ? `FAIL: ${failed} mismatch(es)` : 'PASS: LocalMind call order works');
 }
