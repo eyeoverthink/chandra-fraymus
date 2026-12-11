@@ -48,6 +48,8 @@ export const RULES = [
     'Use SHA-256 or better for integrity, and scrypt, argon2 or bcrypt for passwords.', ['crypto']),
   R('js/cors-wildcard', 'medium', 'CWE-942', 'CorsWildcard', 'CORS allows every origin.',
     'List the exact origins that may call the API; never combine a wildcard with credentials.', ['cors']),
+  R('js/cors-reflected-origin', 'high', 'CWE-942', 'CorsReflectedOrigin', 'The request Origin header is echoed back in Access-Control-Allow-Origin (worst with credentials).',
+    'Compare the Origin with an exact allow-list and echo only a listed value; never reflect it with Access-Control-Allow-Credentials: true.', ['cors']),
   R('js/directory-listing', 'medium', 'CWE-548', 'DirectoryListing', 'serveIndex exposes a directory listing.',
     'Serve files by exact name from a public folder only; remove directory indexes.', ['exposure']),
   R('express/missing-auth', 'high', 'CWE-306', 'MissingAuth', 'An Express route that writes data has no authentication middleware in its chain.',

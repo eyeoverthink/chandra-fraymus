@@ -3,7 +3,7 @@ import { RULES, RULE_BY_ID, SEVERITY_SCORE, SEVERITY_LEVEL } from './rules.js';
 
 export const SARIF_SCHEMA = 'https://json.schemastore.org/sarif-2.1.0.json';
 
-export function toSarif(findings, { root = '', version = '1.0.0', startedAt, endedAt, notes = [], extraRuns = [] } = {}) {
+export function toSarif(findings, { root = '', version = '1.0.0', startedAt, endedAt, notes = [], extraRuns = [], skipped = [] } = {}) {
   const ruleIndex = new Map(RULES.map((r, i) => [r.id, i]));
   const rules = RULES.map(r => ({
     id: r.id,
@@ -41,7 +41,9 @@ export function toSarif(findings, { root = '', version = '1.0.0', startedAt, end
     invocations: [{
       executionSuccessful: true,
       startTimeUtc: startedAt, endTimeUtc: endedAt,
-      toolExecutionNotifications: notes.map(n => ({ level: 'note', message: { text: n } })),
+      // round 18: every file the scan did not analyse is a notification of its own, with its location
+      toolExecutionNotifications: [...notes.map(n => ({ level: 'note', message: { text: n } })),
+        ...skipped.map(s => ({ level: 'note', descriptor: { id: 'chandra/not-scanned' }, message: { text: `not scanned: ${s.file} (${s.reason})` }, locations: [{ physicalLocation: { artifactLocation: { uri: s.file, uriBaseId: '%SRCROOT%' } } }] }))],
     }],
     results,
   };

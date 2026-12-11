@@ -31,6 +31,12 @@ db.exec('CREATE INDEX IF NOT EXISTS scan_finding_events_fp ON scan_finding_event
 for (const col of ['tier TEXT', 'tier_reason TEXT', 'original_severity TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
 // rows stored as 'suppressed' by the first review round are put back in the list, in the likely-safe tier
 db.exec(`UPDATE scan_findings SET tier = '${LIKELY_SAFE}', tier_reason = COALESCE(tier_reason, status_note), status = 'open' WHERE status = 'suppressed'`);
+// round 18: a second reviewer for burying a critical/high, and the skipped-file list of each run
+for (const col of ['review_state TEXT', 'confirmed_by TEXT', 'confirmed_via TEXT', 'confirmed_at INTEGER', 'confirm_note TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
+for (const col of ['skipped_count INTEGER', 'skipped_list TEXT', 'skipped_by_reason TEXT']) { try { db.exec(`ALTER TABLE scan_runs ADD COLUMN ${col}`); } catch { /* already there */ } }
+// a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
+db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
+  AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
 
 export const FINDING_STATUSES = [
   { id: 'open', label: 'Open', help: 'Not looked at yet, or still needs fixing.' },
@@ -40,7 +46,13 @@ export const FINDING_STATUSES = [
 ];
 const STATUS_IDS = FINDING_STATUSES.map(s => s.id);
 export const MAX_NOTE = 2000;
+// round 18: the auditor buried a critical with 'template is an internal enum value'-style reasons of 8 characters
+export const MIN_REASON = 20;
 const NEEDS_REASON = new Set(['accepted_risk', 'false_positive']);
+/** Statuses that take a finding out of the headline count: for a critical or high, a second, different admin must confirm. */
+const BURY = NEEDS_REASON;
+const SERIOUS = new Set(['critical', 'high']);
+export const PENDING_LABEL = 'pending second review';
 const SEV_RANK = { critical: 0, high: 1, medium: 2, low: 3 };
 
 const P = (what, risk, fix) => ({ what, risk, fix });
@@ -66,6 +78,7 @@ export const PLAIN = {
   'jwt/ignore-expiration': P('Login tokens keep working after they were supposed to expire.', 'A stolen or old token can be used forever.', 'Have a developer remove the setting that ignores expiry and refresh tokens instead.'),
   'js/weak-hash': P('An old fingerprinting method (MD5 or SHA-1) is used.', 'If it protects passwords or proves something was not changed, it can be broken with ordinary computers.', 'Use a modern method: SHA-256 for checking files, and a password hashing method such as bcrypt or argon2 for passwords.'),
   'js/cors-wildcard': P('The server tells browsers that any website may call it.', 'Other websites a user visits could read data from your service in that user\'s name.', 'List only the websites that really need access.'),
+  'js/cors-reflected-origin': P('The server tells browsers that whichever website is asking may call it, by repeating that website\'s own address back.', 'Any website a signed-in user visits could read their data from your service, as if it were your own site.', 'Have a developer compare the asking website with a short fixed list and only allow the ones on it.'),
   'js/directory-listing': P('A folder on the web server shows a list of every file inside it.', 'Visitors can browse and download files nobody meant to publish, such as backups or keys.', 'Turn off the folder listing and serve only the specific files that should be public.'),
   'express/missing-auth': P('A web address that changes data can be used without logging in.', 'Anyone on the internet could make those changes, for example altering or deleting records.', 'Have a developer add the login check to this address, or confirm in writing that it is meant to be public.'),
   'deps/vulnerable-dependency': P('The project uses a version of an outside package with a published security problem.', 'Attackers know about published problems and look for sites still using the old version.', 'Update the package to the fixed version named in the finding, then re-run the tests.'),
@@ -91,6 +104,9 @@ function view(r) {
     file: r.file, line: r.line, message: r.message, snippet: safeSnippet(r.rule_id, r.snippet), tier: r.tier || 'primary', likelySafeBecause: r.tier === LIKELY_SAFE ? r.tier_reason : null, originalSeverity: r.original_severity || r.severity, help: rule?.help || null, plain: PLAIN[r.rule_id] || GENERIC,
     firstSeen: r.first_seen, lastSeen: r.last_seen, lastRunId: r.last_run_id, present: !!r.present,
     status: r.status, statusNote: r.status_note, statusBy: r.status_by, statusVia: r.status_via, statusAt: r.status_at,
+    reviewState: r.review_state || null, confirmedBy: r.confirmed_by || null, confirmedVia: r.confirmed_via || null, confirmedAt: r.confirmed_at || null, confirmNote: r.confirm_note || null,
+    reviewLabel: r.review_state === 'pending' ? `${PENDING_LABEL}: ${r.status_by || 'one admin'} asked for this; it stays in the open count until a different admin confirms` : r.review_state === 'confirmed' ? `confirmed by ${r.confirmed_by} after ${r.status_by} asked` : '',
+    counted: !!r.present && (r.status === 'open' || r.review_state === 'pending'),
   };
 }
 const event = (fp, from, to, note, by, via, at) => db.prepare('INSERT INTO scan_finding_events (fingerprint, from_status, to_status, note, by, via, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -110,6 +126,9 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
       result.stats?.filesScanned ?? null, all.length, likelyList.length, JSON.stringify(result.counts || {}),
       JSON.stringify(likelyList.slice(0, 300).map(f => ({ ruleId: f.ruleId, file: f.file, line: f.line, because: f.likelySafeBecause }))),
       JSON.stringify((result.notes || []).slice(0, 20)), String(by).slice(0, 120), via);
+    const skipped = Array.isArray(result.skipped) ? result.skipped : [];
+    db.prepare('UPDATE scan_runs SET skipped_count = ?, skipped_list = ?, skipped_by_reason = ? WHERE id = ?').run(result.stats?.filesSkipped?.total ?? skipped.length,
+      JSON.stringify(skipped.slice(0, 2000).map(x => ({ file: x.file, reason: x.reason }))), JSON.stringify(result.stats?.filesSkipped?.byReason || {}), id);
     const items = [...all].sort((a, b) => String(a.file).localeCompare(String(b.file)) || (a.line || 0) - (b.line || 0));
     const occ = new Map();
     for (const f of items) {
@@ -164,19 +183,37 @@ export function getScanFinding(fp) {
   return f;
 }
 
-/** Change a finding's status. `by` is who did it (token user or local-operator), `via` how they proved it. */
+/**
+ * Change a finding's status. `by` is who did it (token user or local-operator), `via` how they proved it.
+ * Round 18: accepting the risk of, or calling false, a critical or high finding takes two different admins. The first
+ * request is recorded (status, reason, who) but the finding stays in the headline count, labelled "pending second
+ * review". The same status from a DIFFERENT admin confirms it; the same admin again is refused. The shared local
+ * identity (local-operator) is one person, so it cannot confirm its own request. Every step is an event.
+ */
 export function setFindingStatus(fp, { status, note = null } = {}, { by, via = null, at = now() } = {}) {
   const s = String(status || '');
   if (!STATUS_IDS.includes(s)) throw err(`status must be one of ${STATUS_IDS.join(', ')}`);
   if (note != null && String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
-  const cur = db.prepare('SELECT status FROM scan_findings WHERE fingerprint = ?').get(String(fp));
+  const cur = db.prepare('SELECT status, severity, original_severity, review_state, status_by FROM scan_findings WHERE fingerprint = ?').get(String(fp));
   if (!cur) throw err('no such finding', 404);
   const n = note == null ? '' : String(note).trim();
-  if (NEEDS_REASON.has(s) && n.length < 8) throw err(`"${FINDING_STATUSES.find(x => x.id === s).label}" needs a reason of at least a few words, so the next person knows why`);
+  if (NEEDS_REASON.has(s) && n.length < MIN_REASON) throw err(`"${FINDING_STATUSES.find(x => x.id === s).label}" needs a reason of at least ${MIN_REASON} characters, so the next person knows why`);
   if (!by) throw err('who made the change is required', 500);
+  const who = String(by).slice(0, 120);
+  const serious = SERIOUS.has(cur.severity) || SERIOUS.has(cur.original_severity);
+  const needsSecond = BURY.has(s) && serious;
   db.transaction(() => {
-    db.prepare('UPDATE scan_findings SET status = ?, status_note = ?, status_by = ?, status_via = ?, status_at = ? WHERE fingerprint = ?').run(s, n || null, String(by).slice(0, 120), via, at, String(fp));
-    event(String(fp), cur.status, s, n || null, by, via, at);
+    if (needsSecond && cur.status === s && cur.review_state === 'pending') {
+      if (who === cur.status_by) throw err(`a ${cur.original_severity || cur.severity} finding needs a second, different admin to confirm "${FINDING_STATUSES.find(x => x.id === s).label}"; ${who} asked for it already${who === 'local-operator' ? ' (the local operator is one shared identity: confirm with a named admin token)' : ''}`, 409);
+      db.prepare("UPDATE scan_findings SET review_state = 'confirmed', confirmed_by = ?, confirmed_via = ?, confirmed_at = ?, confirm_note = ? WHERE fingerprint = ?").run(who, via, at, n, String(fp));
+      event(String(fp), cur.status, s, `confirmed by a second reviewer (${who}): ${n}`, who, via, at);
+      return;
+    }
+    if (needsSecond && cur.status === s && cur.review_state === 'confirmed') { event(String(fp), cur.status, s, `note added: ${n}`, who, via, at); return; }
+    const review = needsSecond ? 'pending' : null;
+    db.prepare('UPDATE scan_findings SET status = ?, status_note = ?, status_by = ?, status_via = ?, status_at = ?, review_state = ?, confirmed_by = NULL, confirmed_via = NULL, confirmed_at = NULL, confirm_note = NULL WHERE fingerprint = ?')
+      .run(s, n || null, who, via, at, review, String(fp));
+    event(String(fp), cur.status, s, needsSecond ? `${n} (${PENDING_LABEL}: a different admin must confirm before it leaves the open count)` : (n || null), who, via, at);
   })();
   return { ...getScanFinding(fp), previous: cur.status };
 }
@@ -185,14 +222,20 @@ export function findingsSummary({ root = null } = {}) {
   const list = listScanFindings({ root });
   const byStatus = Object.fromEntries(STATUS_IDS.map(s => [s, 0]));
   // open findings by severity count the primary tier; likely-safe open findings are counted on their own, never dropped
+  // round 18: a critical/high someone asked to bury stays counted until a second admin confirms ("pending second review")
   const openBySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
-  let openLikelySafe = 0;
-  for (const f of list) { if (byStatus[f.status] !== undefined) byStatus[f.status]++; if (f.status === 'open' && f.present) { if (f.tier === LIKELY_SAFE) openLikelySafe++; else openBySeverity[f.severity]++; } }
+  let openLikelySafe = 0, pendingReview = 0;
+  for (const f of list) {
+    if (byStatus[f.status] !== undefined) byStatus[f.status]++;
+    if (f.reviewState === 'pending' && f.present) pendingReview++;
+    if (f.counted) { if (f.tier === LIKELY_SAFE) openLikelySafe++; else openBySeverity[f.severity]++; }
+  }
   const run = db.prepare(`SELECT * FROM scan_runs ${root ? 'WHERE root = ?' : ''} ORDER BY started_at DESC, rowid DESC LIMIT 1`).get(...(root ? [normRoot(root)] : []));
   const lastRun = run ? { id: run.id, root: run.root, at: run.started_at, ms: run.ms, scannerVersion: run.scanner_version, files: run.files, findings: run.findings,
-    likelySafe: run.suppressed, likelySafeList: JSON.parse(run.suppressed_list || '[]'), notes: JSON.parse(run.notes || '[]'), by: run.run_by, via: run.run_via } : null;
+    likelySafe: run.suppressed, likelySafeList: JSON.parse(run.suppressed_list || '[]'), notes: JSON.parse(run.notes || '[]'), by: run.run_by, via: run.run_via,
+    skippedCount: run.skipped_count ?? null, skipped: JSON.parse(run.skipped_list || '[]'), skippedByReason: JSON.parse(run.skipped_by_reason || '{}') } : null;
   const roots = db.prepare('SELECT root, MAX(started_at) AS at FROM scan_runs GROUP BY root ORDER BY at DESC LIMIT 20').all().map(r => r.root);
-  return { total: list.length, byStatus, openBySeverity, openLikelySafe, lastRun, roots };
+  return { total: list.length, byStatus, openBySeverity, openLikelySafe, pendingReview, lastRun, roots };
 }
 
 /** Run scanRepo in a worker thread so a big repo never blocks the server; resolves to the scanRepo result. */

@@ -1,11 +1,11 @@
 // security.scan: walk a folder, run the rules, return findings + SARIF 2.1.0 + a short human summary.
 // Read-only: it opens files for reading, never writes, never executes scanned code, never makes a network call.
 // (The optional Semgrep wrapper runs only a semgrep binary that is already installed and only when asked.)
-import { readdirSync, lstatSync, readFileSync, existsSync } from 'node:fs';
+import { readdirSync, lstatSync, readFileSync, existsSync, openSync, readSync, closeSync } from 'node:fs';
 import { join, relative, sep, resolve, extname, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { analyzeSource, analyzeConfig, authMountPrefixes } from './analyze.js';
-import { prepare, matching, statementEnd } from './lexer.js';
+import { analyzeSource, analyzeConfig } from './analyze.js';
+import { buildAuthModel, gateBehaviour, credentialGate } from './auth-model.js';
 import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
 import { RULE_BY_ID, SEVERITY_ORDER } from './rules.js';
@@ -14,8 +14,27 @@ import { likelySafe, isLikelySafe } from './tier.js';
 export const SCANNER_VERSION = '1.3.0';
 const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
 const CONFIG_EXT = new Set(['.yml', '.yaml', '.env', '.properties', '.ini']);
-const DEFAULT_EXCLUDE_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.nuxt', 'vendor', 'out', '.cache', '.turbo', '.claude', 'test', 'tests', '__tests__', 'spec', 'fixtures', '__fixtures__', 'cypress', 'e2e', '.venv', 'venv', '__pycache__']);
+// markup whose <script> blocks are scanned (the rest of the file is blanked, so lines stay where they are)
+const MARKUP_EXT = new Set(['.vue', '.html', '.htm', '.svelte']);
+// Round 18 (auditor): folders and file types used to vanish with a bare count, and a first-party src/vendor/ was never
+// read. Now nothing the scanner sees disappears silently: every file it does not analyse is named in result.skipped
+// with the reason, in the notes, the summary, SARIF toolExecutionNotifications and the dashboard.
+//  - third-party trees (node_modules and the like) are not walked; the folder itself is named;
+//  - test, build-output and user-excluded folders are walked and every code file in them is named;
+//  - vendor/ is scanned like any other folder (a real vendored library is ranked by vendoredReason, never dropped).
+const THIRD_PARTY_DIRS = new Map([
+  ['node_modules', 'third-party dependency tree (installed packages): not walked; the lock file is checked against the advisory snapshot instead'],
+  ['bower_components', 'third-party dependency tree (bower): not walked'], ['jspm_packages', 'third-party dependency tree (jspm): not walked'],
+  ['.pnpm-store', 'third-party dependency tree (pnpm store): not walked'], ['.yarn', 'third-party dependency tree (yarn cache): not walked'],
+  ['.venv', 'third-party dependency tree (Python virtualenv): not walked'], ['venv', 'third-party dependency tree (Python virtualenv): not walked'],
+  ['__pycache__', 'compiled Python cache: not walked'], ['.git', 'version-control data, not source: not walked'], ['.hg', 'version-control data, not source: not walked'],
+  ['.svn', 'version-control data, not source: not walked'], ['.claude', 'agent tool folder (settings and worktree copies of the repository): not walked'],
+]);
+const GENERATED_DIRS = new Set(['dist', 'build', 'out', 'coverage', '.next', '.nuxt', '.cache', '.turbo', '.output', '.svelte-kit']);
+const TEST_DIRS = new Set(['test', 'tests', '__tests__', 'spec', 'specs', 'fixtures', '__fixtures__', 'cypress', 'e2e', '__mocks__', 'playwright']);
 const MAX_BYTES = 1_500_000;
+const MAX_SKIP_LIST = 5000;
+const JS_SHEBANG = /^#!.*\b(?:node|nodejs|deno|bun|ts-node|tsx|zx)\b/;
 
 function globToRegex(g) {
   const s = g.replace(/\\/g, '/').replace(/[.+^${}()|[\]]/g, '\\$&').replace(/\*\*\/?/g, '\u0000').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\u0000/g, '(?:.*/)?');
@@ -33,41 +52,93 @@ function makeExcluder(patterns) {
   };
 }
 
-function isTestFile(name) { return /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(name) || /\.d\.ts$/.test(name) || /\.min\.[cm]?js$/.test(name); }
+const isTestName = (name) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(name);
+const isMinName = (name) => /[.-]min\.[cm]?js$/.test(name);
+const isDtsName = (name) => /\.d\.[cm]?ts$/.test(name);
 
-/** List scannable files under root (never follows symlinks or junctions). */
+/** First bytes of a file (for a shebang). */
+function head(full, n = 200) {
+  let fd; try { fd = openSync(full, 'r'); const b = Buffer.alloc(n); const k = readSync(fd, b, 0, n, 0); return b.subarray(0, k).toString('utf8'); } catch { return ''; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* closed */ } }
+}
+
+/**
+ * Blank everything in a .vue / .html / .svelte file except the JavaScript inside <script> blocks (and inline
+ * on*="..." handlers), keeping every newline, so findings land on the real line. Data blocks (JSON, templates) are blanked.
+ */
+export function scriptBlocks(text) {
+  const out = text.replace(/[^\n]/g, ' ').split('');
+  const keep = (from, to) => { for (let i = from; i < to; i++) out[i] = text[i]; };
+  const re = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi; let m; let blocks = 0;
+  while ((m = re.exec(text))) {
+    const type = (m[1].match(/\btype\s*=\s*["']?([^"'\s>]+)/i) || [])[1] || '';
+    if (type && !/^(?:module|text\/javascript|application\/javascript|text\/babel|text\/typescript|application\/typescript|jsx|ts)$/i.test(type)) continue;
+    if (/\bsrc\s*=/.test(m[1]) && !m[2].trim()) continue;
+    const s = m.index + m[0].indexOf('>') + 1;
+    keep(s, s + m[2].length); blocks++;
+  }
+  // inline handlers: <a onclick="..."> is code too; each one is closed with a semicolon so they stay separate statements
+  const ev = /\son[a-z]+\s*=\s*(["'])([^"'\n]*)\1/gi;
+  while ((m = ev.exec(text))) { const s = m.index + m[0].indexOf(m[1]) + 1; keep(s, s + m[2].length); if (s + m[2].length < out.length) out[s + m[2].length] = ';'; blocks++; }
+  return { text: out.join(''), blocks };
+}
+
+/**
+ * List the files under root (never follows symlinks or junctions). Returns { files, skipped, stats }: files to analyse,
+ * and every file or folder that is not analysed, named, with the reason.
+ */
 export function listFiles(root, { exclude = [], includeTests = false, maxFiles = 20000 } = {}) {
   const excluded = makeExcluder(exclude);
-  const out = []; const skipped = { symlinks: 0, tooLarge: 0, excluded: 0 };
-  const walk = (dir) => {
+  const out = []; const skipped = []; let overflow = 0; let stopped = false;
+  const counts = { total: 0, byReason: {}, otherTypes: {}, symlinks: 0, tooLarge: 0, excluded: 0 };
+  const skip = (rel, reason, kind = 'file', key = reason) => {
+    counts.total++; counts.byReason[key] = (counts.byReason[key] || 0) + 1;
+    if (skipped.length < MAX_SKIP_LIST) skipped.push({ file: rel.split(sep).join('/') + (kind === 'dir' ? '/' : ''), reason, kind });
+    else overflow++;
+  };
+  const walk = (dir, inherited) => {
     let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch (e) { if (dir !== root) skip(relative(root, dir), `folder could not be read (${e.code || e.message})`, 'dir', 'unreadable folder'); return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const e of entries) {
-      if (out.length >= maxFiles) return;
       const full = join(dir, e.name);
       const rel = relative(root, full);
+      if (out.length >= maxFiles) { if (!stopped) { stopped = true; skip(relative(root, dir) || '.', `file limit of ${maxFiles} reached: the rest of this folder and later folders were not walked`, 'dir', 'file limit reached'); } return; }
       let st;
-      try { st = lstatSync(full); } catch { continue; }
-      if (st.isSymbolicLink()) { skipped.symlinks++; continue; }
+      try { st = lstatSync(full); } catch (err) { skip(rel, `could not be read (${err.code || err.message})`, 'file', 'unreadable'); continue; }
+      if (st.isSymbolicLink()) { counts.symlinks++; skip(rel, 'symbolic link or junction: not followed (it may point outside the scanned folder)', 'file', 'symlink'); continue; }
       if (st.isDirectory()) {
-        if (!includeTests && DEFAULT_EXCLUDE_DIRS.has(e.name)) { skipped.excluded++; continue; }
-        if (includeTests && ['.git', 'node_modules', '.claude'].includes(e.name)) continue;
-        if (excluded(rel)) { skipped.excluded++; continue; }
-        walk(full);
-      } else if (st.isFile()) {
-        const ext = extname(e.name).toLowerCase();
-        const isEnv = /^\.env(?:\.|$)/.test(e.name);
-        if (!(CODE_EXT.has(ext) || CONFIG_EXT.has(ext) || isEnv)) continue;
-        if (!includeTests && isTestFile(e.name)) continue;
-        if (/\.d\.ts$|\.min\.[cm]?js$/.test(e.name)) continue;
-        if (excluded(rel)) { skipped.excluded++; continue; }
-        if (st.size > MAX_BYTES) { skipped.tooLarge++; continue; }
-        out.push({ full, rel: rel.split(sep).join('/'), config: CONFIG_EXT.has(ext) || isEnv });
+        if (THIRD_PARTY_DIRS.has(e.name)) { counts.excluded++; skip(rel, THIRD_PARTY_DIRS.get(e.name), 'dir', 'third-party or tool folder'); continue; }
+        let why = inherited;
+        if (!why && excluded(rel)) { counts.excluded++; why = { reason: 'excluded by the exclude list given to this scan', key: 'excluded by request' }; }
+        if (!why && !includeTests && TEST_DIRS.has(e.name)) why = { reason: `in a test folder (${e.name}/): test code is not shipped; pass includeTests to scan it`, key: 'test folder' };
+        if (!why && !includeTests && GENERATED_DIRS.has(e.name)) why = { reason: `in a build-output folder (${e.name}/): generated code; its source is what gets scanned`, key: 'build output' };
+        walk(full, why);
+        continue;
       }
+      if (!st.isFile()) continue;
+      const ext = extname(e.name).toLowerCase();
+      const isEnv = /^\.env(?:\.|$)/.test(e.name);
+      let kind = null;
+      if (CODE_EXT.has(ext)) kind = 'code';
+      else if (CONFIG_EXT.has(ext) || isEnv) kind = 'config';
+      else if (MARKUP_EXT.has(ext)) kind = 'markup';
+      else if (!ext) {
+        const h = head(full);
+        if (JS_SHEBANG.test(h)) kind = 'code';
+        else { skip(rel, h.startsWith('#!') ? `script for another interpreter (${h.split('\n')[0].slice(2, 60).trim()}): this scanner reads JavaScript and TypeScript` : 'extensionless file without a JavaScript shebang: not code this scanner reads', 'file', h.startsWith('#!') ? 'other-language script' : 'extensionless, not JavaScript'); continue; }
+      } else { counts.otherTypes[ext] = (counts.otherTypes[ext] || 0) + 1; continue; }
+      if (inherited) { skip(rel, inherited.reason, 'file', inherited.key); continue; }
+      if (excluded(rel)) { counts.excluded++; skip(rel, 'excluded by the exclude list given to this scan', 'file', 'excluded by request'); continue; }
+      if (kind === 'code' && !includeTests && isTestName(e.name)) { skip(rel, 'test file (*.test.* / *.spec.*): not shipped; pass includeTests to scan it', 'file', 'test file'); continue; }
+      if (kind === 'code' && isDtsName(e.name)) { skip(rel, 'TypeScript declaration file (.d.ts): types only, no runtime code', 'file', 'type declarations'); continue; }
+      if (kind === 'code' && isMinName(e.name)) { skip(rel, 'minified bundle (.min.js): one long line the scanner cannot read reliably; scan its readable source', 'file', 'minified bundle'); continue; }
+      if (st.size > MAX_BYTES) { counts.tooLarge++; skip(rel, `larger than ${Math.round(MAX_BYTES / 1e6 * 10) / 10} MB: not read`, 'file', 'too large'); continue; }
+      out.push({ full, rel: rel.split(sep).join('/'), config: kind === 'config', markup: kind === 'markup' });
     }
   };
-  walk(root);
-  return { files: out, skipped };
+  walk(root, null);
+  counts.listed = skipped.length; counts.notListed = overflow;
+  return { files: out, skipped, stats: counts };
 }
 
 // ---------- precision pass at repo level (r11) ----------
@@ -84,7 +155,7 @@ const KNOWN_LIBS = ['three', 'jquery', 'lodash', 'underscore', 'd3', 'chart', 'm
   'dompurify', 'purify', 'crypto-js', 'forge', 'qrcode', 'hammer', 'gsap', 'anime', 'modernizr', 'core-js', 'zone', 'rxjs', 'jszip', 'papaparse',
   'xlsx', 'quill', 'monaco', 'plotly', 'echarts', 'highcharts', 'cytoscape', 'tween', 'stats'];
 export function vendoredReason(rel, text) {
-  if (!/(?:^|\/)(?:assets|static|public|third[_-]party|external|libs?\/vendor)\//i.test(rel)) return null;
+  if (!/(?:^|\/)(?:assets|static|public|third[_-]party|external|vendor)\//i.test(rel)) return null;
   const base = rel.split('/').pop().toLowerCase().replace(/(?:[.-]min)?(?:[.-]v?\d+(?:\.\d+)*)?(?:[.-]min)?\.m?js$/, '');
   const lib = KNOWN_LIBS.find(l => base === l || base === `${l}js`);
   if (!lib) return null;
@@ -97,94 +168,21 @@ export function vendoredReason(rel, text) {
   return `vendored copy of the published library "${lib}" (its licence banner names it, ${lines.length} lines, under a static assets folder): check its upstream version with a dependency checker instead`;
 }
 
-const CRED_READ = /(?:cookies\??\.(?:token|session|sid|jwt|auth\w*)|headers\??\.authorization\b|headers\[['"]authorization['"]\]|req\.(?:user|principal)\b|req\.session\??\.user\b)/;
-const REJECTS = /(?:status\s*\(\s*40[13]\s*\)|sendStatus\s*\(\s*40[13]\s*\)|next\s*\(\s*new\s+\w*Error|throw\s+new\s+\w*Error)/;
-
-/** Functions defined in the scanned files: name -> [{ file, body }]. */
-function definitionIndex(texts) {
-  const defs = new Map();
-  const re = /(?:^|[\s;])(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(|(?:^|[\s;])export\s+const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=|(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=/g;
-  for (const [file, text] of texts) {
-    if (text.length > 400_000) continue;
-    let flat = null; let m;
-    re.lastIndex = 0;
-    while ((m = re.exec(text))) {
-      const name = m[1] || m[2] || m[3];
-      flat ||= prepare(text).flat;
-      if (flat[m.index + m[0].length - 1] === '_') continue;   // inside a string
-      const open = flat.indexOf('{', m.index + m[0].length);
-      if (open < 0) continue;
-      const close = matching(flat, open);
-      const body = text.slice(open, close < 0 ? Math.min(text.length, open + 20000) : close + 1);
-      if (!defs.has(name)) defs.set(name, []);
-      defs.get(name).push({ file, body });
-    }
-  }
-  return defs;
-}
-
-/** Why a missing-auth finding is a false positive: a handler named in the route, defined once in the scanned files,
- *  reads the caller's credential and has a branch that rejects (401/403, next(new Error), throw). */
-function handlerSelfChecks(lineText, defs) {
+/** Why a missing-auth finding is a false positive: a handler named in the route (resolved through the file's imports)
+ *  rejects callers without a verified credential (401/403, next(err), throw). */
+function handlerSelfChecks(lineText, model, fromFile) {
   const open = lineText.indexOf('(');
   if (open < 0) return null;
   const names = [...new Set([...lineText.slice(open + 1).matchAll(/(?<![\w$])(?:[A-Za-z_$][\w$]*\.)*([A-Za-z_$][\w$]*)\s*(?:\(|,|\)\s*;?\s*$)/g)].map(m => m[1]))];
   for (const n of names) {
-    const d = defs.get(n);
-    if (!d || d.length !== 1) continue;                        // unknown or ambiguous name: no claim
-    const { body, file } = d[0];
-    const gate = credentialGate(body);
-    if (gate) return `the route handler ${n} (${file}) rejects callers without a credential: ${gate}`;
+    const d = model.resolveName(n, fromFile);
+    if (!d || !d.body) continue;                               // unknown or ambiguous name: no claim
+    const gate = gateBehaviour(d.body);
+    if (gate) return `the route handler ${n} (${d.file}) rejects callers without a credential: ${gate}`;
   }
   return null;
 }
-
-/**
- * Review 2026-12-11 (held-out V7): reading req.user somewhere and rejecting something else somewhere is not a gate.
- * The rejecting `if` must test the credential itself (or a variable assigned from it): `if (!user) reject`,
- * `if (user == null) reject`, or `if (user) { ... } else { reject }`. Returns the test it found, or null.
- */
-export function credentialGate(body) {
-  const { flat } = prepare(body);
-  // second review (heldout2 V7): `const token = req.headers.authorization; if (!token) 401` checks that SOME header was
-  // sent, not who sent it. A holder counts only when the credential went through a call (verifyJwt(...),
-  // sessions.get(...)); a direct test counts only for values an upstream auth step sets (req.user, req.principal).
-  const holders = [];
-  for (const m of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]+)/g)) if (CRED_READ.test(m[2]) && /[\w$\])]\s*\(/.test(m[2])) holders.push(m[1]);
-  const credSrc = `(?:${VERIFIED_DIRECT.source}${holders.map(h => `|(?<![\\w$.])${h.replace(/\$/g, '\\$')}(?![\\w$])`).join('')})`;
-  const NEG = new RegExp(`!\\s*\\(?\\s*${credSrc}|${credSrc}[\\w$.?]*\\s*===?\\s*(?:null|undefined)\\b`);
-  const POS = new RegExp(`^\\s*${credSrc}[\\w$.?]*\\s*$`);
-  const branch = (from) => {
-    let s = from; while (/\s/.test(flat[s] || '')) s++;
-    const e = flat[s] === '{' ? matching(flat, s) : statementEnd(flat, s);
-    return { text: body.slice(s, e + 1), end: e < 0 ? body.length : e + 1 };
-  };
-  // heldout2 V8: a gate inside `if (req.headers.authorization) { ... }` is skipped when the header is absent
-  const enclosingOpen = (i) => { let d = 0; for (let k = i - 1; k >= 0; k--) { if (flat[k] === '}') d++; else if (flat[k] === '{') { if (d === 0) return k; d--; } } return -1; };
-  const conditional = (brace) => {
-    let k = brace - 1; while (k >= 0 && /\s/.test(flat[k])) k--;
-    if (/\belse$/.test(flat.slice(Math.max(0, k - 4), k + 1))) return true;
-    if (flat[k] !== ')') return false;
-    let d = 0; for (; k >= 0; k--) { if (flat[k] === ')') d++; else if (flat[k] === '(' && --d === 0) break; }
-    return /\b(?:if|for|while|switch|catch)\s*$/.test(flat.slice(Math.max(0, k - 12), k));
-  };
-  for (const m of flat.matchAll(/\bif\s*\(/g)) {
-    const open = m.index + m[0].length - 1; const close = matching(flat, open);
-    if (close < 0) continue;
-    for (let b = enclosingOpen(m.index); b > 0; b = enclosingOpen(b)) if (conditional(b)) { b = -1; m.nested = true; break; }
-    if (m.nested) continue;
-    const cond = body.slice(open + 1, close);
-    const then = branch(close + 1);
-    if (NEG.test(cond) && !/&&/.test(cond) && REJECTS_GATE.test(then.text)) return `if (${cond.trim().slice(0, 60)}) rejects`;
-    if (POS.test(cond)) {
-      const el = flat.slice(then.end).match(/^\s*else\b/);
-      if (el && REJECTS_GATE.test(branch(then.end + el[0].length).text)) return `if (${cond.trim().slice(0, 60)}) { ... } else rejects`;
-    }
-  }
-  return null;
-}
-const VERIFIED_DIRECT = /req\.(?:user|principal)\b|req\.session\??\.user\b/;
-const REJECTS_GATE = /(?:status\s*\(\s*40[13]\s*\)|sendStatus\s*\(\s*40[13]\s*\)|next\s*\(\s*new\s+\w*Error|next\s*\(\s*(?:createError|httpError)\s*\(\s*40[13]|throw\s+new\s+\w*Error)/;
+export { credentialGate };
 
 function semgrepAvailable() {
   try { const r = spawnSync('semgrep', ['--version'], { encoding: 'utf8', timeout: 15000, windowsHide: true }); return r.status === 0 ? r.stdout.trim() : null; } catch { return null; }
@@ -202,41 +200,49 @@ export function scanRepo(root, opts = {}) {
   if (!existsSync(abs)) throw new Error(`path not found: ${abs}`);
   if (!lstatSync(abs).isDirectory()) throw new Error(`not a folder: ${abs}`);
   const budget = opts.timeBudgetMs ?? 120_000;
-  const { files, skipped } = listFiles(abs, opts);
+  const listed = listFiles(abs, opts);
+  const { files } = listed;
+  const skipped = [...listed.skipped];
+  const skipStats = listed.stats;
+  const skipLater = (file, reason, key) => { skipStats.total++; skipStats.byReason[key] = (skipStats.byReason[key] || 0) + 1; if (skipped.length < MAX_SKIP_LIST) skipped.push({ file, reason, kind: 'file' }); else skipStats.notListed++; };
   const notes = [];
-  // pass 1: which path prefixes does the repo mount behind an auth middleware (so routes under them are not flagged one by one)?
-  const repoAuthPrefixes = new Set();
   const texts = new Map();
   for (const f of files) {
     if (f.config) continue;
-    let text; try { text = readFileSync(f.full, 'utf8'); } catch { continue; }
+    let text; try { text = readFileSync(f.full, 'utf8'); } catch (e) { skipLater(f.rel, `could not be read (${e.code || e.message})`, 'unreadable'); f.unreadable = true; continue; }
+    if (f.markup) {
+      const sb = scriptBlocks(text);
+      if (!sb.blocks) { skipLater(f.rel, 'markup file with no <script> block or inline handler: nothing to scan', 'markup without script'); f.noScript = true; continue; }
+      text = sb.text;
+    }
     texts.set(f.rel, text);
-    if (/\.use\s*\(/.test(text)) for (const pre of authMountPrefixes(text)) repoAuthPrefixes.add(pre);
   }
+  // repo-level auth model: which functions are gates (by what they do), which routers are mounted where, behind what
+  const authModel = buildAuthModel(texts);
   const findings = [];
   let analysed = 0; let failures = 0; let timedOut = false;
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
   for (const f of files) {
-    if (Date.now() - started > budget) { timedOut = true; break; }
+    if (f.unreadable || f.noScript) continue;
+    if (timedOut || Date.now() - started > budget) { timedOut = true; skipLater(f.rel, `time budget of ${budget} ms reached before this file was analysed`, 'time budget reached'); continue; }
     let text = texts.get(f.rel);
-    if (text === undefined) { try { text = readFileSync(f.full, 'utf8'); } catch { continue; } }
+    if (text === undefined) { try { text = readFileSync(f.full, 'utf8'); } catch (e) { skipLater(f.rel, `could not be read (${e.code || e.message})`, 'unreadable'); continue; } }
     try {
-      const list = f.config ? analyzeConfig(f.rel, text) : analyzeSource(f.rel, text, { repoAuthPrefixes: [...repoAuthPrefixes] });
+      const list = f.config ? analyzeConfig(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel });
       const vendored = f.config ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
       analysed++; scannedFiles.push(f.rel);
-    } catch (e) { failures++; notes.push(`${f.rel}: analysis failed (${e.message})`); }
+    } catch (e) { failures++; notes.push(`${f.rel}: analysis failed (${e.message})`); skipLater(f.rel, `analysis failed (${e.message.slice(0, 120)})`, 'analysis failed'); }
   }
   // missing-auth: a handler defined in another scanned file that checks the caller itself is not a gap
   if (findings.some(f => f.ruleId === 'express/missing-auth')) {
-    const defs = definitionIndex(texts);
     for (let i = findings.length - 1; i >= 0; i--) {
       const f = findings[i];
       if (f.ruleId !== 'express/missing-auth' || isLikelySafe(f)) continue;
       const src = texts.get(f.file); if (!src) continue;
       const lineText = src.split('\n')[f.line - 1] || '';
-      const why = handlerSelfChecks(lineText, defs);
+      const why = handlerSelfChecks(lineText, authModel, f.file);
       if (why) findings[i] = likelySafe(f, why);
     }
   }
@@ -260,9 +266,20 @@ export function scanRepo(root, opts = {}) {
   const counts = Object.fromEntries(SEVERITY_ORDER.map(s => [s, 0]));
   const byRule = {};
   for (const f of findings) { counts[f.severity]++; byRule[f.ruleId] = (byRule[f.ruleId] || 0) + 1; }
-  const stats = { root: abs, filesScanned: analysed, likelySafe: likely, filesSkipped: skipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
-  const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns });
-  return { findings, scannedFiles, counts, byRule, stats, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes) };
+  // nothing the scanner sees disappears silently: one note per reason with examples, every file named in `skipped`
+  if (skipStats.total) {
+    const byReason = new Map();
+    for (const s of skipped) { const k = s.reason; if (!byReason.has(k)) byReason.set(k, []); byReason.get(k).push(s.file); }
+    notes.unshift(`not scanned: ${skipStats.total} file(s) or folder(s), each named with its reason in the result's "skipped" list${skipStats.notListed ? ` (the first ${skipped.length} are listed; ${skipStats.notListed} more were counted but not named)` : ''}`);
+    let i = 1;
+    for (const [reason, list] of byReason) notes.splice(i++, 0, `not scanned (${reason}): ${list.slice(0, 6).join(', ')}${list.length > 6 ? ` and ${list.length - 6} more` : ''}`);
+  }
+  const other = Object.entries(skipStats.otherTypes || {}).sort((a, b) => b[1] - a[1]);
+  if (other.length) notes.push(`files of other types are not code this scanner reads: ${other.slice(0, 10).map(([e, n]) => `${e} x${n}`).join(', ')}${other.length > 10 ? ', …' : ''}`);
+  const filesSkipped = { ...skipStats, byReason: { ...skipStats.byReason } };
+  const stats = { root: abs, filesScanned: analysed, likelySafe: likely, filesSkipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
+  const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns, skipped });
+  return { findings, scannedFiles, skipped, counts, byRule, stats, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes) };
 }
 
 export function summarize(findings, counts, byRule, stats, notes = []) {
@@ -275,6 +292,8 @@ export function summarize(findings, counts, byRule, stats, notes = []) {
     const rows = findings.filter(f => f.severity === sev).slice(0, 5);
     for (const r of rows) lines.push(`  [${sev}] ${r.file}:${r.line} ${r.ruleId} - ${r.message}`);
   }
+  const sk = stats.filesSkipped;
+  if (sk?.total) lines.push(`not scanned: ${sk.total} (${Object.entries(sk.byReason || {}).map(([k, v]) => `${k} x${v}`).join(', ')}), each named in the result's skipped list`);
   for (const n of notes.slice(0, 5)) lines.push(`note: ${n}`);
   lines.push('Findings are leads from a pattern and taint-lite engine, not proof of exploitability.');
   return lines.join('\n');

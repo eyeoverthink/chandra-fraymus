@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepare, lineIndex, matching, splitArgs, statementEnd, enclosingBlockEnds, shannonEntropy } from './lexer.js';
 import { likelySafe, maskSecrets, SECRET_RULE_IDS } from './tier.js';
+import { buildAuthModel, gateBehaviour } from './auth-model.js';
 export { SECRET_RULE_IDS };
 
 // Sink names live in data (sinks.json), not in this file's source text.
@@ -23,7 +24,8 @@ const IDENT = '[A-Za-z_$][\\w$]*';
 const SOURCE_RE = new RegExp([
   '(?<![\\w$])(?:req|request)\\.(?:body|query|params|headers|cookies|signedCookies|files?|rawBody|url|originalUrl|baseUrl|hostname|path)(?![\\w$])',
   '(?<![\\w$])(?:req|request)\\.(?:get|header)\\s*\\(',
-  '(?<![\\w$])ctx\\.(?:request\\.)?(?:body|query|params|headers|cookies|url|path)(?![\\w$])',
+  '(?<![\\w$])ctx\\.(?:request\\.)?(?:body|query|querystring|params|headers|header|cookies|url|path|href|files?)(?![\\w$])',
+  '(?<![\\w$])ctx\\.(?:request\\.)?get\\s*\\(',
   '(?<![\\w$])event\\.(?:queryStringParameters|pathParameters|body|headers)(?![\\w$])',
   '(?<![\\w$])(?:window\\.|document\\.)?location\\.(?:search|hash|href|pathname)(?![\\w$])',
   '(?<![\\w$])document\\.(?:URL|referrer|cookie|documentURI)(?![\\w$])',
@@ -44,6 +46,13 @@ function stripSafe(flat, from, to) {
     const close = matching(s, open);
     if (close < 0) break;
     s = s.slice(0, m.index) + ' '.repeat(close + 1 - m.index) + s.slice(close + 1);
+  }
+  // `list.map(() => 'col = ?')` (round 18): the result depends on the list's length only, not on what it holds
+  const MAP_CONST = /\.map\s*\(\s*(?:\(\s*\)|_+|\(\s*_\w*\s*\))\s*=>\s*_+\s*\)/g; let mc;
+  while ((mc = MAP_CONST.exec(s))) {
+    let k = mc.index - 1;
+    for (let d = 0; k >= 0; k--) { const ch = s[k]; if (ch === ')' || ch === ']') d++; else if (ch === '(' || ch === '[') { if (d === 0) break; d--; } else if (d === 0 && !/[\w$.]/.test(ch)) break; }
+    s = s.slice(0, k + 1) + ' '.repeat(mc.index + mc[0].length - k - 1) + s.slice(mc.index + mc[0].length);
   }
   return s;
 }
@@ -197,6 +206,22 @@ function buildTaint(file, refined = false, { lookups = 'all' } = {}) {
     for (const nme of names) if (new RegExp(`^${IDENT}$`).test(nme)) reqScopes.push({ name: nme, start: m.index, end });
   }
   for (const r of reqScopes) add(r.name, r.start, r.end);
+
+  // NestJS parameter decorators (round 18): search(@Query('name') name: string) { ... } -> name is request input
+  const DECOR_RE = /@(?:Query|Param|Params|Body|Headers|UploadedFiles?|Cookies|Ip)\s*\(/g;
+  while ((m = DECOR_RE.exec(flat))) {
+    const dClose = matching(flat, m.index + m[0].length - 1);
+    if (dClose < 0) continue;
+    const after = flat.slice(dClose + 1).match(/^\s*(?:(?:public|private|protected|readonly)\s+)*([A-Za-z_$][\w$]*)/);
+    if (!after) continue;
+    let depth = 0, open = -1;
+    for (let k = m.index - 1; k >= 0; k--) { const ch = flat[k]; if (ch === ')') depth++; else if (ch === '(') { if (depth === 0) { open = k; break; } depth--; } }
+    if (open < 0) continue;
+    const close = matching(flat, open); if (close < 0) continue;
+    const bodyOpen = flat.indexOf('{', close); if (bodyOpen < 0) continue;
+    const bodyEnd = matching(flat, bodyOpen);
+    add(after[1], bodyOpen, bodyEnd < 0 ? flat.length : bodyEnd);
+  }
 
   // local functions, for argument -> parameter propagation
   const funcs = [];
@@ -377,6 +402,20 @@ export function analyzeSource(relPath, text, opts = {}) {
     for (let i = a.start; i < a.end; i++) if (flat[i] === '+' && !mask[i]) return /['"`]/.test(seg);
     return false;
   };
+  /** An identifier argument whose value this file builds by concatenation: `let sql = '...'; sql += x;` (round 18, T02). */
+  const builtVar = (a, pos) => {
+    const name = code.slice(a.start, a.end).trim();
+    if (!/^[A-Za-z_$][\w$]*$/.test(name)) return null;
+    const esc = name.replace(/\$/g, '\\$');
+    const re = new RegExp(`(?<![\\w$.])(?:(?:const|let|var)\\s+)?${esc}\\s*(\\+)?=(?![=>])`, 'g'); let w; let built = false; const parts = [];
+    while ((w = re.exec(flat)) && w.index < pos) {
+      if (mask[w.index]) continue;
+      const s0 = w.index + w[0].length; const e0 = statementEnd(flat, s0);
+      parts.push(code.slice(s0, e0));
+      if (w[1] || stringBuilt({ start: s0, end: e0 })) built = true;
+    }
+    return built ? parts.join(' ') : null;
+  };
   const isConstantArg = (a) => /^\s*(?:['"`][^$]*['"`]|\d+)\s*$/.test(code.slice(a.start, a.end)) && !/\$\{/.test(code.slice(a.start, a.end));
 
   const scan = (re, fn) => {
@@ -394,9 +433,10 @@ export function analyzeSource(relPath, text, opts = {}) {
     const first = c.args[0]; if (!first) return;
     const name = m[0].match(/(\w+|\$\w+)\s*\($/)[1];
     const generic = new Set(['all', 'get', 'run', 'exec', 'prepare']);
-    const text0 = code.slice(first.start, first.end);
+    const viaVar = stringBuilt(first) ? null : builtVar(first, m.index);
+    const text0 = viaVar ?? code.slice(first.start, first.end);
     if (generic.has(name) && !SQL_KW.test(text0)) return;
-    if (!stringBuilt(first)) return;
+    if (!stringBuilt(first) && viaVar === null) return;
     if (!SQL_KW.test(text0) && !/^(?:\w+\.)*(?:query|execute|raw)/.test(m[0])) return;
     sink(tainted(first, m.index), cleared(first, m.index), 'js/sql-injection', m.index, 'Request input reaches a SQL string built by interpolation or concatenation.');
   });
@@ -423,18 +463,31 @@ export function analyzeSource(relPath, text, opts = {}) {
       else push('js/nosql-injection', m.index, msg);
     }
   });
-  // command injection
-  scan(/(?<![\w$.])(?:(?:child_process|childProcess|cp)\.)?(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\(/g, (m, c) => {
-    const name = m[0].replace(/\s*\($/, '').split('.').pop();
-    const first = c.args[0]; if (!first) return;
-    const isShell = name === 'exec' || name === 'execSync' || /shell\s*:\s*true/.test(code.slice(c.open, c.close));
-    if (!/^(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)$/.test(name)) return;
-    if ((name === 'spawn' || name === 'spawnSync' || name === 'execFile' || name === 'execFileSync') && !isShell) {
-      return; // argument-array form without a shell
+  // command injection (round 18: inline require('child_process').exec, module aliases, renamed destructures)
+  {
+    const CP_NAMES = 'exec|execSync|spawn|spawnSync|execFile|execFileSync';
+    const aliases = new Set(['child_process', 'childProcess', 'cp']);
+    const renamed = new Map();
+    for (const a of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*['"](?:node:)?child_process['"]\s*\)/g)) aliases.add(a[1]);
+    for (const a of code.matchAll(/\bimport\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+['"](?:node:)?child_process['"]/g)) aliases.add(a[1]);
+    for (const a of code.matchAll(/\{([^}]*)\}\s*=\s*require\s*\(\s*['"](?:node:)?child_process['"]\s*\)|\bimport\s*\{([^}]*)\}\s*from\s*['"](?:node:)?child_process['"]/g)) {
+      for (const part of (a[1] ?? a[2]).split(',')) { const [orig, local] = part.split(/\s*(?::|\bas\b)\s*/).map(x => x.trim()); if (local && new RegExp(`^(?:${CP_NAMES})$`).test(orig) && /^[A-Za-z_$][\w$]*$/.test(local)) renamed.set(local, orig); }
     }
-    if (sink(tainted(first, m.index), cleared(first, m.index), 'js/command-injection', m.index, `Request input reaches ${name}() with a shell.`)) return;
-    if (isShell && stringBuilt(first)) push('js/command-injection', m.index, `${name}() runs a shell command built by interpolation; confirm every part is constant or allow-listed.`, { severity: 'medium' });
-  });
+    const esc = [...aliases].map(x => x.replace(/\$/g, '\\$')).join('|');
+    const cmdSink = (m, c, name) => {
+      const first = c.args[0]; if (!first) return;
+      const isShell = name === 'exec' || name === 'execSync' || /shell\s*:\s*true/.test(code.slice(c.open, c.close));
+      if ((name === 'spawn' || name === 'spawnSync' || name === 'execFile' || name === 'execFileSync') && !isShell) return; // argument-array form without a shell
+      if (sink(tainted(first, m.index), cleared(first, m.index), 'js/command-injection', m.index, `Request input reaches ${name}() with a shell.`)) return;
+      if (isShell && stringBuilt(first)) push('js/command-injection', m.index, `${name}() runs a shell command built by interpolation; confirm every part is constant or allow-listed.`, { severity: 'medium' });
+    };
+    scan(new RegExp(`(?<![\\w$.])(?:(?:${esc})\\.)?(?:${CP_NAMES})\\s*\\(`, 'g'), (m, c) => cmdSink(m, c, m[0].replace(/\s*\($/, '').split('.').pop()));
+    if (renamed.size) scan(new RegExp(`(?<![\\w$.])(?:${[...renamed.keys()].map(x => x.replace(/\$/g, '\\$')).join('|')})\\s*\\(`, 'g'), (m, c) => cmdSink(m, c, renamed.get(m[0].replace(/\s*\($/, ''))));
+    scan(new RegExp(`(?<![\\w$.])require\\s*\\(\\s*_+\\s*\\)\\s*\\.\\s*(?:${CP_NAMES})\\s*\\(`, 'g'), (m, c) => {
+      if (!/^require\s*\(\s*['"](?:node:)?child_process['"]/.test(code.slice(m.index, m.index + 40))) return;
+      cmdSink(m, c, m[0].replace(/\s*\($/, '').split('.').pop().trim());
+    });
+  }
   // path traversal
   scan(/(?<![\w$])(?:(?:fs|fsp|promises|fs\.promises)\.)(?:readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|readdir|readdirSync|unlink|unlinkSync|rm|rmSync|rmdir|stat|statSync|open|openSync|copyFile|copyFileSync|rename|renameSync|mkdir|mkdirSync)\s*\(/g, (m, c) => {
     if (c.args[0]) sink(pTainted(c.args[0], m.index), pCleared(c.args[0], m.index), 'js/path-traversal', m.index, 'Request input builds a file path used by fs.', { unless: () => containedPath(m.index, c.args[0]) });
@@ -484,8 +537,24 @@ export function analyzeSource(relPath, text, opts = {}) {
     if (/^\s*\{/.test(ft)) return;
     sink(tainted(first, m.index), cleared(first, m.index), 'js/reflected-xss', m.index, 'Request input is written to the response body.', { unless: () =>
       /\.digest\s*\(/.test(ft) ? 'the response is a hash digest of the input (hex or base64), which cannot carry markup'
-        : /^\s*(?:await\s+)?(?:fs\.|fsp\.|promises\.)?readFile(?:Sync)?\s*\(/.test(ft) ? 'the response is the contents of a file, not the request string (the choice of file is reported as path traversal)' : null });
+        : /^\s*(?:await\s+)?(?:fs\.|fsp\.|promises\.)?readFile(?:Sync)?\s*\(/.test(ft) ? 'the response is the contents of a file, not the request string (the choice of file is reported as path traversal)'
+        : NUMBERISH.test(ft) ? 'the response is a number (a length or count), which cannot carry markup' : null });
   });
+  // Koa (round 18, blind2 v06): a string assigned to ctx.body is served as text/html when it starts with "<"
+  { const re = /(?<![\w$.])ctx\.(?:response\.)?body\s*=(?![=>])\s*/g; let m;
+    while ((m = re.exec(flat))) {
+      if (mask[m.index]) continue;
+      const s0 = m.index + m[0].length; const e0 = statementEnd(flat, s0);
+      const a = { start: s0, end: e0 }; const t = code.slice(s0, e0).trim();
+      if (!t || /^[{[]/.test(t)) continue;                                   // an object or array is sent as JSON
+      const direct = /^(?:ctx\.(?:request\.)?(?:query|body|params|headers|header|querystring)\b[\w$.[\]'"]*|[A-Za-z_$][\w$]*(?:\.[\w$]+)*)$/.test(t);
+      if (!stringBuilt(a) && !direct) continue;                              // a function result (a DB row, a buffer) is not a reflected string
+      const fnStart = Math.max(0, flat.lastIndexOf('=>', m.index) - 200);
+      const typed = /ctx\.type\s*=\s*['"`](?:json|text|text\/plain|application\/json)['"`]/.test(code.slice(fnStart, m.index));
+      sink(tainted(a, m.index), cleared(a, m.index), 'js/reflected-xss', m.index, 'Request input is written to the response body (Koa ctx.body).', { unless: () =>
+        typed ? 'ctx.type is set to JSON or plain text before the body, so the browser does not render it as HTML' : NUMBERISH.test(t) ? 'the body is a number (a length or count), which cannot carry markup' : null });
+    }
+  }
   scan(/\bbypassSecurityTrust(?:Html|Script|Style|Url|ResourceUrl)\s*\(/g, (m, c) => {
     const a = c.args[0]; if (!a || isConstantArg(a)) return;
     push('js/dom-xss', m.index, 'Angular sanitisation is bypassed for a non-constant value.');
@@ -508,7 +577,7 @@ export function analyzeSource(relPath, text, opts = {}) {
     push('js/dom-xss', m.index, 'dangerouslySetInnerHTML with a non-constant value.');
   });
   // open redirect
-  scan(/(?<![\w$])res(?:ponse)?\.redirect\s*\(/g, (m, c) => {
+  scan(/(?<![\w$])(?:res(?:ponse)?|ctx|reply)\.redirect\s*\(/g, (m, c) => {
     const target = c.args[c.args.length - 1];
     if (target) sink(tainted(target, m.index), cleared(target, m.index), 'js/open-redirect', m.index, 'Request input chooses the redirect target.');
   });
@@ -525,20 +594,48 @@ export function analyzeSource(relPath, text, opts = {}) {
   // CORS
   scan(/(?<![\w$.])cors\s*\(/g, (m, c) => {
     const inner = code.slice(c.open + 1, c.close).trim();
-    if (inner === '' || /origin\s*:\s*(?:true|['"]\*['"])/.test(inner)) push('js/cors-wildcard', m.index, 'CORS allows any origin.');
+    if (inner === '' || /origin\s*:\s*(?:true|['"]\*['"])/.test(inner)) push('js/cors-wildcard', m.index, `CORS allows any origin${/credentials\s*:\s*true/.test(inner) && /origin\s*:\s*true/.test(inner) ? ', and reflects it with credentials allowed' : ''}.`, /credentials\s*:\s*true/.test(inner) && /origin\s*:\s*true/.test(inner) ? { severity: 'high' } : {});
   });
   { const re = /Access-Control-Allow-Origin['"]\s*,\s*['"]\*['"]/gi; let m;
     while ((m = re.exec(code))) push('js/cors-wildcard', m.index, 'Access-Control-Allow-Origin set to *.'); }
-  // weak hash
+  // reflected origin (round 18, T14): the request's own Origin echoed back, worst with credentials allowed
+  { const withCreds = /Access-Control-Allow-Credentials['"]\s*,\s*(?:true|['"]true['"])|credentials\s*:\s*true/i.test(code);
+    const ORIGIN_READ = /(?:headers\??\.origin\b|headers\[['"]origin['"]\]|\.get\s*\(\s*['"]origin['"]\s*\)|\.header\s*\(\s*['"]origin['"]\s*\))/i;
+    scan(/\.(?:setHeader|header|set|append)\s*\(/g, (m, c) => {
+      if (c.args.length < 2) return;
+      if (!/^\s*['"`]access-control-allow-origin['"`]\s*$/i.test(code.slice(c.args[0].start, c.args[0].end))) return;
+      const v = c.args[1]; const vt = code.slice(v.start, v.end).trim();
+      if (/^['"`][^'"`$]*['"`]$/.test(vt)) return;                          // a fixed origin (or '*', reported above)
+      if (!tainted(v, m.index) && !ORIGIN_READ.test(vt)) return;
+      const msg = `The request's own Origin header is echoed in Access-Control-Allow-Origin${withCreds ? ' with credentials allowed: any site can read this API as the signed-in user' : ''}.`;
+      const props = withCreds ? {} : { severity: 'medium' };
+      // an allow-list in front of the echo: the enclosing if tests the origin against a list or a fixed value
+      const cond = enclosingIfCondition(flat, code, m.index);
+      const listed = /\.(?:includes|has|indexOf|test)\s*\(|===/.test(vt) || (cond && /origin/i.test(cond) && /\.(?:includes|has|indexOf|test)\s*\(|===/.test(cond));
+      if (listed) suppress('js/cors-reflected-origin', m.index, msg, 'the origin is compared with a list or a fixed value before it is echoed', props);
+      else push('js/cors-reflected-origin', m.index, msg, props);
+    });
+    scan(/(?<![\w$.])cors\s*\(/g, (m, c) => {
+      const inner = code.slice(c.open + 1, c.close);
+      if (/origin\s*:\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>[^}]*cb\s*\(\s*null\s*,\s*true\s*\)|origin\s*:\s*function\s*\([^)]*\)\s*\{[^}]*\(\s*null\s*,\s*true\s*\)/.test(inner))
+        push('js/cors-reflected-origin', m.index, `CORS accepts every origin through a callback that always allows${withCreds ? ', with credentials' : ''}.`, withCreds ? {} : { severity: 'medium' });
+    });
+  }
+  // weak hash (round 18, T19): judged on its own line. The old 200-character window let an `etag` on the NEXT line demote
+  // an MD5 of a patient PIN to "file checksum". A secret, credential or PHI word on the line keeps it in the main list.
   scan(/(?<![\w$])createHash\s*\(/g, (m, c) => {
     const a = c.args[0]; if (!a) return;
     const v = code.slice(a.start, a.end).trim().replace(/^['"`]|['"`]$/g, '').toLowerCase();
-    if (v === 'md5' || v === 'sha1' || v === 'sha-1') {
-      const near = code.slice(Math.max(0, m.index - 200), c.close + 120).toLowerCase();
-      const pw = /passw|pwd|credential/.test(near);
-      if (!pw && /checksum|\.md5\b|etag|fingerprint|cache[-_ ]?key|dedup/.test(near)) suppress('js/weak-hash', m.index, `${v.toUpperCase()} is a weak hash.`, `${v.toUpperCase()} is used as a file checksum or cache key here, not to protect a secret`);
-      else push('js/weak-hash', m.index, `${v.toUpperCase()} is a weak hash.`, pw ? { severity: 'medium' } : {});
-    }
+    if (v !== 'md5' && v !== 'sha1' && v !== 'sha-1') return;
+    const line = li.lineOf(m.index);
+    const lineCode = code.slice(li.starts[line - 1], li.starts[line] ?? code.length);
+    const words = lineCode.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_$]/g, ' ').toLowerCase();
+    const secret = /\b(?:pins?|passcodes?|passw\w*|pwd|pw|pass|credentials?|secrets?|tokens?|otp|ssn|mrn|dob|patients?|phi|social|cvv|card|api ?key|private ?key|hmac|sign\w*|auth\w*)\b/.test(words);
+    const label = v.toUpperCase().replace('-', '');
+    // checksum context: this line, the file name (etag.js) or the enclosing function's name (etagOf); a secret word wins
+    const fnName = (flat.slice(Math.max(0, m.index - 400), m.index).match(/(?:function\s+([A-Za-z_$][\w$]*)|([A-Za-z_$][\w$]*)\s*[:=]\s*(?:async\s*)?(?:function\b|\([^()]*\)\s*=>))(?:(?!function\b|=>)[^])*$/) || []).slice(1).find(Boolean) || '';
+    if (!secret && /checksum|\.md5\b|etag|fingerprint|cache[-_ ]?key|dedup/i.test(`${lineCode} ${relPath.split('/').pop()} ${fnName}`)) suppress('js/weak-hash', m.index, `${label} is a weak hash.`, `${label} is used as a file checksum or cache key on this line, not to protect a secret`);
+    else push('js/weak-hash', m.index, secret ? `${label} hashes a secret, credential or patient value here; it is fast to brute-force (use bcrypt/scrypt/argon2 for secrets, SHA-256 or HMAC for integrity).` : `${label} is a weak hash.`, secret ? { severity: 'medium' } : {});
   });
   // JWT
   { const re = /algorithms?\s*:\s*\[?[^\]\n;]*['"]none['"]/gi; let m;
@@ -590,13 +687,38 @@ export function analyzeSource(relPath, text, opts = {}) {
   scanSecretsInText(relPath, text, li, findings, suppressed);
 
   // missing auth
-  if (!opts.skipAuth) findAuthGaps(file, li, findings, opts, suppressed);
+  if (!opts.skipAuth) findAuthGaps(file, li, findings, opts, suppressed, relPath);
 
   // second review ruling: nothing a filter judges safe is removed; it is listed after the rest, in the likely-safe tier
   const kept = dedupe(findings);
   const keptKeys = new Set(kept.map(f => `${f.ruleId}:${f.line}`));
   for (const f of dedupe(suppressed)) if (!keptKeys.has(`${f.ruleId}:${f.line}`)) kept.push(likelySafe(f, f.suppressedBecause));
   return kept;
+}
+
+const NUMBERISH = /(?:\.length|\.size|\.count)\s*(?:\+\s*(['"`])\1)?\s*$|^\s*String\s*\([^()]*(?:\([^()]*\))*[^()]*\.(?:length|size|count)\s*\)\s*$/;
+
+/** The value of `const id = 'literal'` in this file, or null. */
+function constString(code, id) {
+  const d = code.match(new RegExp(`\\bconst\\s+${id.replace(/\$/g, '\\$')}\\s*=\\s*(['"\`])([^'"\`$]*)\\1`));
+  return d ? d[2] : null;
+}
+
+/** The condition text of the nearest `if (...) {` block enclosing pos, or null. */
+function enclosingIfCondition(flat, code, pos) {
+  let d = 0;
+  for (let k = pos - 1; k >= 0; k--) {
+    if (flat[k] === '}') d++;
+    else if (flat[k] === '{') {
+      if (d > 0) { d--; continue; }
+      let j = k - 1; while (j >= 0 && /\s/.test(flat[j])) j--;
+      if (flat[j] !== ')') return null;
+      let p = 0, o = -1; for (let q = j; q >= 0; q--) { if (flat[q] === ')') p++; else if (flat[q] === '(' && --p === 0) { o = q; break; } }
+      if (o < 0 || !/\bif\s*$/.test(flat.slice(Math.max(0, o - 6), o))) return null;
+      return code.slice(o + 1, j);
+    }
+  }
+  return null;
 }
 
 function endOfProp(flat, from) {
@@ -693,23 +815,25 @@ export function analyzeConfig(relPath, text) {
 }
 
 // ---------- missing auth ----------
+// Round 18: decided by what the middleware does (server/security/auth-model.js), not by its name, and router mounts
+// are followed across files. Nothing is dropped silently: a route the precision checks think is covered by something
+// the scanner cannot fully see (a package middleware judged by name, a public-looking path, a handler that checks the
+// caller itself, an unseen mount when a global gate exists) is listed in the likely-safe tier with the reason.
 
-const AUTH_IDENT = /(?:auth|jwt|passport|session|requireAuth|isAuthorized|isAuthenticated|authenticate|verifyToken|requireApiAuth|requireScope|requireLocal|requireOperator|guard|protect|permission|isAdmin|isAccounting|appendUserId|denyAll|csrf|checkToken|ensureLoggedIn|bearer|apiKey|operator)/i;
-// A path-less app.use(mw) covers every later route only when mw is a real gate; a name like updateAuthenticatedUsers() just fills a map.
-const STRICT_GATE = /(?:(?<![A-Za-z])(?:require|ensure|verify|check|must|is)[A-Za-z]*(?:Auth|Login|Token|Scope|Operator|Admin|User)[A-Za-z]*|authenticate\b|passport|authorize\b|expressJwt|jwt\s*\(|bearer|denyAll|isAuthorized|requireApiAuth|requireScopedApiAuth)/;
 const PUBLIC_PATH = /(?:login|signin|sign-in|signup|sign-up|register|logout|reset|forgot|verify|callback|webhook|hook|oauth|token|health|ping|status|contact|subscribe|captcha|csrf|public|\.well-known|mcp|pair|ui\/session)/i;
 const ROUTE_RE = /(?<![\w$])(\w+)\.(post|put|patch|delete)\s*\(\s*(['"`])([^'"`]*)\3/g;
-const USE_RE = /(?<![\w$])(\w+)\.(use|all|get|post|put|patch|delete)\s*\(/g;
+const USE_RE = /(?<![\w$])(\w+)\.(use|all)\s*\(/g;
 
 function pathToRegex(p) {
   const esc = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/:[\w$]+/g, '[^/]+').replace(/\\\*/g, '.*').replace(/\*/g, '.*');
   return new RegExp(`^${esc}(?:/|$)`);
 }
 
-function findAuthGaps(file, li, findings, opts, suppressed = []) {
+function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file.js') {
   const { flat, code, mask } = file;
-  const covered = []; // { re, from }
-  let anyGlobal = false;
+  const model = opts.auth || buildAuthModel(new Map([[relPath, code]]));
+  const gate = (t) => model.gateOf(t, relPath);
+  const covered = []; // { re, from, why, byName }
   let m;
   USE_RE.lastIndex = 0;
   while ((m = USE_RE.exec(flat))) {
@@ -721,13 +845,13 @@ function findAuthGaps(file, li, findings, opts, suppressed = []) {
     if (!args.length) continue;
     const firstText = code.slice(args[0].start, args[0].end).trim();
     const pathLit = firstText.match(/^(['"`])([^'"`]*)\1$/);
-    const rest = pathLit ? args.slice(1) : args;
-    const hasAuth = rest.some(a => AUTH_IDENT.test(code.slice(a.start, a.end)));
-    if (!hasAuth) continue;
-    if (m[2] !== 'use' && !pathLit) continue;
-    if (m[2] !== 'use' && m[2] !== 'all' && !pathLit) continue;
-    if (pathLit) covered.push({ re: pathToRegex(pathLit[2].replace(/\/$/, '')), from: m.index, method: m[2] });
-    else if (rest.some(a => STRICT_GATE.test(code.slice(a.start, a.end)))) { covered.push({ re: /.*/, from: m.index, method: 'use' }); anyGlobal = true; }
+    const rest = (pathLit ? args.slice(1) : args).map(a => code.slice(a.start, a.end).trim());
+    const judged = rest.map(t => ({ t, ...gate(t) })).filter(j => j.gate);
+    if (!judged.length) continue;
+    const best = judged.find(j => j.known) || judged[0];
+    // a path-less use() covers every later route only when it is a real gate (by behaviour, or by a strict name for unseen code)
+    if (!pathLit && !best.known && !best.strictName) continue;
+    covered.push({ re: pathLit ? pathToRegex(pathLit[2].replace(/\/$/, '')) : /.*/, from: m.index, why: best.why, byName: !best.known });
   }
   // A method + path with captcha-verifying MIDDLEWARE in one of its registrations is a public form (anonymous by
   // design, bot-gated). Express runs every registration of the same method and path in order, so the gate covers
@@ -745,6 +869,10 @@ function findAuthGaps(file, li, findings, opts, suppressed = []) {
     const mws = splitArgs(flat, openIdx + 1, close).slice(1).map(a => code.slice(a.start, a.end).trim());
     if (mws.some(t => CAPTCHA_MW.test(t) && !FN_LIT.test(t))) captchaGated.add(`${m[2]} ${m[4]}`);
   }
+  const fileCov = model.coverage(relPath);
+  const globalGate = model.anyGlobalGate();
+  const prefixGates = model.prefixGates().filter(g => g.file !== relPath)
+    .concat((opts.repoAuthPrefixes || []).map(p => ({ prefix: p, file: 'another file', why: 'an authentication gate' })));
   ROUTE_RE.lastIndex = 0;
   while ((m = ROUTE_RE.exec(code))) {
     if (mask[m.index]) continue;
@@ -754,41 +882,42 @@ function findAuthGaps(file, li, findings, opts, suppressed = []) {
     const close = matching(flat, openIdx);
     if (close < 0) continue;
     const args = splitArgs(flat, openIdx + 1, close);
-    const routePath = (code.slice(args[0].start, args[0].end).match(/['"`]([^'"`]*)['"`]/) || [])[1] ?? '';
-    if (PUBLIC_PATH.test(routePath)) continue;
-    const handlerText = code.slice(args[1] ? args[1].start : close, close);
     if (!args[1]) continue;
-    if (args.slice(1).some(a => AUTH_IDENT.test(code.slice(a.start, a.end)))) continue;
-    if (/(?:req\.(?:principal|user|auth|session)|requireAuth|isAuthenticated|authenticated|status\(\s*40[13]\s*\)|verifyBearer|authorize\()/.test(handlerText)) continue;
-    if (covered.some(c => c.from < m.index && c.re.test(routePath.replace(/\/$/, '')))) continue;
-    const prefixes = opts.repoAuthPrefixes || [];
-    if (prefixes.some(pre => routePath === pre || routePath.startsWith(pre.endsWith('/') ? pre : pre + '/'))) continue; // behind a repo-wide auth mount
-    if (/^(?:router|\w*Router|routes?)$/i.test(obj) && (anyGlobal || prefixes.length)) continue; // router mounted behind an auth middleware elsewhere
+    // `${B}/:id` with `const B = '/api/x'` in this file is the path '/api/x/:id'
+    const routePath = ((code.slice(args[0].start, args[0].end).match(/['"`]([^'"`]*)['"`]/) || [])[1] ?? '').replace(/\$\{([A-Za-z_$][\w$]*)\}/g, (all, id) => constString(code, id) ?? all);
     const line = li.lineOf(m.index);
-    const f = { ruleId: 'express/missing-auth', line, col: li.colOf(m.index), message: `${m[2].toUpperCase()} ${routePath || '(dynamic path)'} writes data and no authentication middleware is in its chain.`, snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200) };
+    const isRouterObj = /^(?:router|\w*Router|routes?)$/i.test(obj) || fileCov.state !== 'unknown';
+    const full = isRouterObj && fileCov.prefixes?.length ? `${fileCov.prefixes[0]}${routePath}`.replace(/\/{2,}/g, '/') : routePath;
+    const base = { ruleId: 'express/missing-auth', line, col: li.colOf(m.index), snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200) };
+    const msg = (extra = '') => `${m[2].toUpperCase()} ${full || '(dynamic path)'} writes data and no authentication gate is in its chain.${extra}`;
+    const ls = (why, extra = '') => suppressed.push({ ...base, message: msg(extra), suppressedBecause: why });
+    // 1. a gate in the route's own chain (every argument but the final handler)
+    const mws = args.slice(1, -1).map(a => code.slice(a.start, a.end).trim());
+    const judged = mws.map(t => ({ t, ...gate(t) }));
+    const real = judged.find(j => j.gate && j.known);
+    if (real) continue;
+    const byName = judged.find(j => j.gate);
+    if (byName) continue;                                      // code not in the scanned folder: its name is all there is
+    const decoys = judged.filter(j => j.known && !j.gate && /auth|guard|protect|require|ensure|check|verify|session|token|login/i.test(j.t));
+    const decoyNote = decoys.length ? ` ${decoys.map(d => d.why).join('; ')}.` : '';
+    // 2. a gate registered earlier in this file that covers the path
+    const cov = covered.find(c => c.from < m.index && c.re.test(routePath.replace(/\/$/, '')));
+    if (cov) continue;
+    // 3. the router file's mounts, followed across files
+    if (fileCov.state === 'gated') continue;
+    // 4. a prefix gate registered in another file (app.use('/api', gate) and this route under /api)
+    const pg = prefixGates.find(g => (full === g.prefix || full.startsWith(g.prefix.replace(/\/$/, '') + '/')));
+    // the full path (with any mount prefixes) is under a prefix another file gates: covered however it is mounted
+    if (pg) continue;
+    const mountNote = fileCov.state === 'ungated' ? ` The router is ${fileCov.why}.` : '';
+    // 5. the precision checks: listed, never dropped
+    const handlerText = code.slice(args[args.length - 1].start, close);
+    const selfGate = FN_LIT.test(handlerText.trim()) ? gateBehaviour(handlerText) : null;
+    if (selfGate) { ls(`the handler checks the caller itself: ${selfGate}`); continue; }
+    if (PUBLIC_PATH.test(routePath)) { ls(`the path "${routePath}" looks public by its name (login, webhook, health, token, status ...): confirm it is meant to be anonymous`, decoyNote + mountNote); continue; }
+    if (captchaGated.has(`${m[2]} ${routePath}`) && !/:[A-Za-z_]/.test(routePath)) { ls(`${m[2].toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path`); continue; }
     // a captcha stops bots, not strangers: a write to ONE resource (`/:id/email`) is not a public form (heldout2 V5)
-    if (captchaGated.has(`${m[2]} ${routePath}`) && !/:[A-Za-z_]/.test(routePath)) suppressed.push({ ...f, suppressedBecause: `${m[2].toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path` });
-    else findings.push(f);
+    if (isRouterObj && fileCov.state === 'unknown' && globalGate && !globalGate.byName) { ls(`this router's mount was not found in the scanned files; ${globalGate.file} registers a gate for every later route: ${globalGate.why}`); continue; }
+    findings.push({ ...base, message: msg(decoyNote + mountNote) });
   }
-}
-
-/** Prefixes ('/api', '/') this file mounts behind an auth middleware via app.use(prefix, ...auth...). */
-export function authMountPrefixes(text) {
-  const { flat, code, mask } = prepare(text);
-  const re = /(?<![\w$])\w+\.use\s*\(/g; let m;
-  const out = [];
-  while ((m = re.exec(flat))) {
-    if (mask[m.index]) continue;
-    const open = m.index + m[0].length - 1; const close = matching(flat, open);
-    if (close < 0) continue;
-    const args = splitArgs(flat, open + 1, close);
-    if (!args.length) continue;
-    const t0 = code.slice(args[0].start, args[0].end).trim();
-    const lit = t0.match(/^(['"`])([^'"`]*)\1$/);
-    if (lit && !/^\/(?:api|rest|v\d+)?\/?$/.test(lit[2])) continue;
-    const rest = lit ? args.slice(1) : args;
-    const gate = lit ? AUTH_IDENT : STRICT_GATE;
-    if (rest.some(a => gate.test(code.slice(a.start, a.end)))) out.push(lit ? (lit[2] || '/') : '/');
-  }
-  return out;
 }
