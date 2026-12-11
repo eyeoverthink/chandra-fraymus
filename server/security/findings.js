@@ -32,7 +32,7 @@ for (const col of ['tier TEXT', 'tier_reason TEXT', 'original_severity TEXT']) {
 // rows stored as 'suppressed' by the first review round are put back in the list, in the likely-safe tier
 db.exec(`UPDATE scan_findings SET tier = '${LIKELY_SAFE}', tier_reason = COALESCE(tier_reason, status_note), status = 'open' WHERE status = 'suppressed'`);
 // round 18: a second reviewer for burying a critical/high, and the skipped-file list of each run
-for (const col of ['review_state TEXT', 'confirmed_by TEXT', 'confirmed_via TEXT', 'confirmed_at INTEGER', 'confirm_note TEXT', 'sink_key TEXT', 'sink_site TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
+for (const col of ['review_state TEXT', 'confirmed_by TEXT', 'confirmed_via TEXT', 'confirmed_at INTEGER', 'confirm_note TEXT', 'sink_key TEXT', 'sink_site TEXT', 'sink_shape TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
 for (const col of ['skipped_count INTEGER', 'skipped_list TEXT', 'skipped_by_reason TEXT', 'coverage TEXT']) { try { db.exec(`ALTER TABLE scan_runs ADD COLUMN ${col}`); } catch { /* already there */ } }
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
@@ -213,13 +213,13 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
       const snippet = safeSnippet(f.ruleId, f.snippet);
       const old = db.prepare('SELECT status FROM scan_findings WHERE fingerprint = ?').get(fp);
       if (!old) {
-        db.prepare(`INSERT INTO scan_findings (fingerprint, root, rule_id, severity, file, line, message, snippet, first_seen, last_seen, last_run_id, present, status, tier, tier_reason, original_severity, sink_key, sink_site)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', ?, ?, ?, ?, ?)`).run(fp, rootN, f.ruleId, f.severity || 'medium', f.file, f.line, String(f.message || '').slice(0, 500), snippet, at, at, id, tier, reason, orig, f.sinkKey ?? null, f.sinkSite ?? null);
+        db.prepare(`INSERT INTO scan_findings (fingerprint, root, rule_id, severity, file, line, message, snippet, first_seen, last_seen, last_run_id, present, status, tier, tier_reason, original_severity, sink_key, sink_site, sink_shape)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', ?, ?, ?, ?, ?, ?)`).run(fp, rootN, f.ruleId, f.severity || 'medium', f.file, f.line, String(f.message || '').slice(0, 500), snippet, at, at, id, tier, reason, orig, f.sinkKey ?? null, f.sinkSite ?? null, f.sinkShape ?? null);
         event(fp, null, 'open', isLikely ? `found by scan ${id}; likely safe: ${reason}` : `found by scan ${id}`, 'scanner', null, at);
         continue;
       }
-      db.prepare('UPDATE scan_findings SET severity = ?, line = ?, message = ?, snippet = ?, last_seen = ?, last_run_id = ?, present = 1, tier = ?, tier_reason = ?, original_severity = ?, sink_key = ?, sink_site = ? WHERE fingerprint = ?')
-        .run(f.severity || 'medium', f.line, String(f.message || '').slice(0, 500), snippet, at, id, tier, reason, orig, f.sinkKey ?? null, f.sinkSite ?? null, fp);
+      db.prepare('UPDATE scan_findings SET severity = ?, line = ?, message = ?, snippet = ?, last_seen = ?, last_run_id = ?, present = 1, tier = ?, tier_reason = ?, original_severity = ?, sink_key = ?, sink_site = ?, sink_shape = ? WHERE fingerprint = ?')
+        .run(f.severity || 'medium', f.line, String(f.message || '').slice(0, 500), snippet, at, id, tier, reason, orig, f.sinkKey ?? null, f.sinkSite ?? null, f.sinkShape ?? null, fp);
       if (old.status === 'fixed') {
         db.prepare("UPDATE scan_findings SET status = 'open', status_note = ?, status_by = 'scanner', status_via = NULL, status_at = ?, review_state = NULL WHERE fingerprint = ?").run(`still present in scan ${id}`, at, fp);
         event(fp, 'fixed', 'open', `marked fixed, but scan ${id} still finds it`, 'scanner', null, at);
@@ -227,7 +227,7 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
     }
     // only files this scan actually analysed can say a finding is gone (an exclude or a timeout is not "fixed")
     const scanned = Array.isArray(result.scannedFiles) ? new Set(result.scannedFiles) : null;
-    const rows = db.prepare('SELECT fingerprint, file, rule_id, line, status, review_state, tier, sink_key, sink_site FROM scan_findings WHERE root = ? AND present IN (1, 2)').all(rootN);
+    const rows = db.prepare('SELECT fingerprint, file, rule_id, line, status, review_state, tier, sink_key, sink_site, sink_shape FROM scan_findings WHERE root = ? AND present IN (1, 2)').all(rootN);
     const mark = db.prepare('UPDATE scan_findings SET present = 0 WHERE fingerprint = ?');
     // round 19 (F1): a main-list finding that is gone only because the same rule now sees the line as sanitized (likely
     // safe, within 3 lines) did not vanish through a code fix the scanner can prove: it stays counted, "not present:
@@ -238,10 +238,12 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
       && (r.sink_key && f.sinkKey ? f.sinkKey === r.sink_key : Math.abs((f.line || 0) - r.line) <= 3))
       // review r19 (2): or the same sink (rule, enclosing function, callee, occurrence) is still in the analysed file and
       // only the source spelling or a wrapper changed: nothing the scanner can show as a fix
+      || (r.tier !== LIKELY_SAFE && r.sink_shape && sinkSites.has(`${r.file}|${r.sink_shape}`) && !mainSites.has(`${r.file}|${r.sink_shape}`) && { line: r.line, likelySafeBecause: `the same sink call (${r.sink_shape.split('|')[2]}, same literal text) is still in the file, perhaps in a renamed function; only its input changed` })
       || (r.tier !== LIKELY_SAFE && r.sink_site && sinkSites.has(`${r.file}|${r.sink_site}`) && !mainSites.has(`${r.file}|${r.sink_site}`) && { line: r.line, likelySafeBecause: `the same sink (${r.sink_site.split('|').slice(1).join(' ')}) is still in the file; only its input changed` });
     const sinkSites = new Set(Array.isArray(result.sinkSites) ? result.sinkSites : []);
     // a main-list finding at the same sink in this scan supersedes the old one (its text changed): that one counts instead
-    const mainSites = new Set(items.filter(f => f.tier !== LIKELY_SAFE && f.sinkSite).map(f => `${f.file}|${f.sinkSite}`));
+    const mainSites = new Set(items.filter(f => f.tier !== LIKELY_SAFE).flatMap(f => [f.sinkSite, f.sinkShape].filter(Boolean).map(k => `${f.file}|${k}`)));
+
 
 
     const pend = db.prepare('UPDATE scan_findings SET present = 2 WHERE fingerprint = ?');

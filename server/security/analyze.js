@@ -24,6 +24,9 @@ const IDENT = '[A-Za-z_$][\\w$]*';
 const SOURCE_RE = new RegExp([
   '(?<![\\w$])(?:req|request)\\.(?:body|query|params|headers|cookies|signedCookies|files?|rawBody|url|originalUrl|baseUrl|hostname|path|payload)(?![\\w$])',
   '(?<![\\w$])(?:req|request)\\.(?:get|header|json|formData|text)\\s*\\(',
+  // review r19 (2b): bracket access with a literal key, req['query']['id'] / req["body"][k] (string text is masked to
+  // '_' in flat; in code the key is checked to be a request bag or any literal)
+  '(?<![\\w$.])(?:req|request|ctx)\\s*\\[\\s*(?:_{2,}|[\'"`](?:body|query|params|headers|cookies|files?)[\'"`])\\s*\\]',
   '(?<![\\w$])ctx\\.(?:request\\.)?(?:body|query|querystring|params|headers|header|cookies|url|path|href|files?)(?![\\w$])',
   '(?<![\\w$])ctx\\.(?:request\\.)?get\\s*\\(',
   '(?<![\\w$])event\\.(?:queryStringParameters|pathParameters|body|headers)(?![\\w$])',
@@ -1177,6 +1180,16 @@ export function analyzeSource(relPath, text, opts = {}) {
   const keptKeys = new Set(kept.map(f => `${f.ruleId}:${f.line}`));
   for (const f of dedupe(suppressed)) if (!keptKeys.has(`${f.ruleId}:${f.line}`)) kept.push(likelySafe(f, f.suppressedBecause));
   // sink sites: rule | enclosing function | callee # occurrence among that rule's sites in that function
+  // review r19 (2b): a second, function-independent key: rule + callee + the call's literal text (its "shape"), so the
+  // same sink moved into a renamed function is still recognised; with no literal text the key is broad, which errs
+  // on the side of keeping a finding pending
+  const shapeKey = new Map();
+  const argShapeAt = (pos) => {
+    const open = flat.indexOf('(', pos); if (open < 0 || open - pos > 160) return '';
+    const close = matching(flat, open); if (close < 0) return '';
+    const a0 = splitArgs(flat, open + 1, close)[0]; if (!a0) return '';
+    return [...code.slice(a0.start, a0.end).matchAll(/(['"`])((?:\\.|(?!\1)[^\\])*)\1/g)].map(x => x[2].replace(/\$\{[^}]*\}/g, '${}').replace(/\s+/g, ' ')).join('|').slice(0, 300);
+  };
   const seenSite = new Set(); const siteKey = new Map(); const count = new Map();
   for (const f of kept) if (f._pos != null) sitePos.push({ rule: f.ruleId, pos: f._pos });
   for (const s of sitePos.sort((a, b) => a.pos - b.pos)) {
@@ -1184,9 +1197,10 @@ export function analyzeSource(relPath, text, opts = {}) {
     const base = `${s.rule}|${fnLabelAt(s.pos)}|${calleeAt(s.pos)}`;
     const n = count.get(base) || 0; count.set(base, n + 1);
     siteKey.set(id, `${base}#${n}`);
+    shapeKey.set(id, `${s.rule}|~|${calleeAt(s.pos)}|${argShapeAt(s.pos)}`);
   }
-  for (const f of kept) { if (f._pos != null) f.sinkSite = siteKey.get(`${f.ruleId}@${f._pos}`); delete f._pos; }
-  Object.defineProperty(kept, 'sites', { value: [...new Set(siteKey.values())], enumerable: false });
+  for (const f of kept) { if (f._pos != null) { f.sinkSite = siteKey.get(`${f.ruleId}@${f._pos}`); f.sinkShape = shapeKey.get(`${f.ruleId}@${f._pos}`); } delete f._pos; }
+  Object.defineProperty(kept, 'sites', { value: [...new Set([...siteKey.values(), ...shapeKey.values()])], enumerable: false });
   Object.defineProperty(kept, 'skips', { value: secSkips, enumerable: false });
   return kept;
 }

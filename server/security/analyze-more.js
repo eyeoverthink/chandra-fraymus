@@ -256,7 +256,13 @@ export function analyzePoly(rel, text, lang) {
   const assignRe = lang === 'python' ? /^\s*([A-Za-z_][\w]*(?:\s*,\s*[A-Za-z_]\w*)*)\s*(?::[^=]+)?=(?!=)\s*([\s\S]+)$/ : lang === 'go' ? /^\s*(?:var\s+)?([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*(?:[\w.*[\]]+\s*)?:?=(?!=)\s*([\s\S]+)$/ : /^\s*(?:final\s+)?(?:[\w<>[\],.? ]+?\s+)?([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]+)$/;
   const names = (s) => [...tainted].some(n => new RegExp(`(?<![\\w.])${n}(?![\\w])`).test(s));
   const isT = (s) => src.test(s) || names(s);
+  // review r19 (2b): names assigned from a base-name call (filepath.Base, getFileName, FilenameUtils.getName, basename)
+  const baseNamed = new Set();
+  for (const st of sts) { const m = st.text.match(assignRe); if (m && /\b(?:filepath\.Base|path\.Base|FilenameUtils\.getName|os\.path\.basename|secure_filename)\s*\(|\.getFileName\s*\(\s*\)/.test(m[2])) for (const n of m[1].split(',')) baseNamed.add(n.trim()); }
+  const stripNames = (s, set) => [...set].reduce((acc, n) => acc.replace(new RegExp(`(?<![\\w.])${n}(?![\\w])`, 'g'), '""'), s);
+  const rank = (why) => ({ tier: 'likely-safe', likelySafeBecause: why, originalSeverity: 'high', severity: 'low' });
   const built = new Map(); // variable -> statement text, for SQL built in a variable and executed later
+
   const constIds = new Set([...text.matchAll(/^([A-Za-z_]\w*)\s*=\s*(['"])[^'"\n{}]*\2\s*$/gm)].map(m => m[1]));
   for (let r = 0; r < 3; r++) for (const st of sts) { const m = st.text.match(assignRe); if (m && isT(m[2])) for (const n of m[1].split(',')) tainted.add(n.trim()); }
   for (const st of sts) { const m = st.text.match(assignRe); if (m && SQL_KW.test(m[2]) && stringBuilt(m[2], lang)) for (const n of m[1].split(',')) built.set(n.trim(), m[2]); }
@@ -336,7 +342,15 @@ export function analyzePoly(rel, text, lang) {
       if (/\bInsecureSkipVerify\s*:\s*true\b/.test(t)) out.push(at('tls/verification-disabled', st.line, 'InsecureSkipVerify: true turns off TLS certificate checks (164.312(e)(1)).'));
       // review r19 (2): request input chooses a file (gin c.Param / c.Query, net/http FormValue ...) without filepath.Base
       const gp = t.match(/\b(?:os\.(?:Open|OpenFile|ReadFile|Create|Remove|RemoveAll|WriteFile)|ioutil\.(?:ReadFile|WriteFile)|http\.ServeFile|c\.(?:File|FileAttachment|SaveUploadedFile))\s*\(/);
-      if (gp) { const args = allArgs(t, gp.index + gp[0].length - 1).join(','); if (isT(args) && !/filepath\.Base\s*\(/.test(args) && !/strings\.HasPrefix\s*\(/.test(text)) out.push(at(`${p}/path-traversal`, st.line, 'Request input builds a file path (filepath.Join does not stop "../"): files outside the folder can be read or written.')); }
+      if (gp) {
+        const args = allArgs(t, gp.index + gp[0].length - 1).join(',');
+        if (isT(args)) {
+          // review r19 (2b): filepath.Base (in the call, or on the value earlier) or a HasPrefix check ranks it, never hides it
+          const why = /filepath\.Base\s*\(/.test(args) || (baseNamed.size && !isT(stripNames(args, baseNamed))) ? 'the name goes through filepath.Base first (only the last path element is kept)'
+            : /strings\.HasPrefix\s*\(/.test(text) ? 'a strings.HasPrefix check of a path appears in this file (confirm it guards this path)' : null;
+          out.push(at(`${p}/path-traversal`, st.line, 'Request input builds a file path (filepath.Join does not stop "../"): files outside the folder can be read or written.', why ? rank(why) : {}));
+        }
+      }
     } else {
       const ex = t.match(/\bRuntime\.getRuntime\(\)\.exec\s*\(|\bnew\s+ProcessBuilder\s*\(/);
       if (ex) { const a0 = firstArg(t, ex.index + ex[0].length - 1); if (!isLiteral(a0)) out.push(at(`${p}/command-injection`, st.line, isT(a0) ? 'Request input reaches Runtime.exec / ProcessBuilder.' : 'Runtime.exec / ProcessBuilder runs a command built from non-constant parts.', isT(a0) ? {} : { severity: 'medium' })); }
@@ -344,7 +358,15 @@ export function analyzePoly(rel, text, lang) {
       if (/\bMessageDigest\.getInstance\s*\(\s*"(?:MD5|SHA-?1)"/i.test(t)) out.push(weakHash(p, st.line, t));
       // review r19 (2): JAX-RS / Spring / servlet input chooses a file
       const jp = t.match(/\bnew\s+(?:File|FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile)\s*\(|\b(?:Paths\.get|Path\.of)\s*\(|\bFiles\.(?:readAllBytes|readString|readAllLines|newInputStream|newOutputStream|newBufferedReader|lines|write|writeString|delete|deleteIfExists|copy|move)\s*\(/);
-      if (jp) { const args = allArgs(t, jp.index + jp[0].length - 1).join(','); if (isT(args) && !/\.normalize\s*\(\s*\)\s*\.startsWith|getFileName\s*\(\s*\)|FilenameUtils\.getName/.test(text)) out.push(at(`${p}/path-traversal`, st.line, 'Request input builds a file path: "../" reaches files outside the intended folder.')); }
+      if (jp) {
+        const args = allArgs(t, jp.index + jp[0].length - 1).join(',');
+        if (isT(args)) {
+          // review r19 (2b): normalize() then a rejecting startsWith (same or separate lines), or a file-name-only call, ranks it
+          const why = /\.normalize\s*\(\s*\)/.test(text) && /if\s*\(\s*!\s*[\w.]+\.startsWith\s*\([^;{]*\)\s*\)\s*\{?\s*(?:throw|return)\b/.test(text) ? 'the path is normalized and checked with startsWith against the base folder, rejecting others'
+            : /getFileName\s*\(\s*\)|FilenameUtils\.getName/.test(args) || (baseNamed.size && !isT(stripNames(args, baseNamed))) ? 'only the file name is kept (getFileName / FilenameUtils.getName)' : null;
+          out.push(at(`${p}/path-traversal`, st.line, 'Request input builds a file path: "../" reaches files outside the intended folder.', why ? rank(why) : {}));
+        }
+      }
       if (/\bNoopHostnameVerifier\b|\bALLOW_ALL_HOSTNAME_VERIFIER\b|setHostnameVerifier\s*\(\s*\(\s*\w*\s*,\s*\w*\s*\)\s*->\s*true/.test(t)) out.push(at('tls/verification-disabled', st.line, 'TLS host name verification is turned off (164.312(e)(1)).'));
     }
   }

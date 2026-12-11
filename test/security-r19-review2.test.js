@@ -142,3 +142,36 @@ test('review2 minor: computed exec names and Reflect.apply on child_process', ()
   assert.ok(has(main(r), 'indirect.js', /command-injection/, 3));
   assert.ok(has(main(r), 'reflect.js', /command-injection/, 2));
 });
+
+// ── re-review of 9d9d43d ─────────────────────────────────────────────────────────────────────────────────────────
+test('review2b: bracket-access source plus the same sink moved into a renamed function stays counted', () => {
+  const V1 = "const db = require('./db');\nfunction getUser(req, res) {\n  db.query(\"SELECT * FROM u WHERE id = '\" + req.query.id + \"'\");\n}\nmodule.exports = { getUser };\n";
+  const V2 = "const db = require('./db');\nfunction listUser(req, res) {\n  db.query(\"SELECT * FROM u WHERE id = '\" + req['query']['id'] + \"'\");\n}\nmodule.exports = { listUser };\n";
+  const root = seed('rename-bracket', { 'app.js': V1, 'db.js': 'module.exports = { query() {} };\n' });
+  F.recordScan(root, scanRepo(root, { deps: false }), { by: 'scanner-test' });
+  assert.equal(F.findingsSummary({ root }).openBySeverity.high, 1);
+  writeFileSync(join(root, 'app.js'), V2);
+  const r2 = scanRepo(root, { deps: false });
+  assert.ok(has(main(r2), 'app.js', /sql-injection/, 3), 'req[\'query\'][\'id\'] is request input');
+  F.recordScan(root, r2, { by: 'scanner-test' });
+  assert.ok(F.findingsSummary({ root }).openBySeverity.high >= 1, 'still counted');
+  // the source the scanner cannot follow, in a renamed function: the same sink shape keeps the old finding pending
+  const V3 = V2.replace("req['query']['id']", 'opaque(req)').replace("const db = require('./db');", "const db = require('./db'); const { opaque } = require('pkg');");
+  const root3 = seed('rename-opaque', { 'app.js': V1, 'db.js': 'module.exports = { query() {} };\n' });
+  F.recordScan(root3, scanRepo(root3, { deps: false }), { by: 'scanner-test' });
+  writeFileSync(join(root3, 'app.js'), V3);
+  F.recordScan(root3, scanRepo(root3, { deps: false }), { by: 'scanner-test' });
+  assert.equal(F.findingsSummary({ root: root3 }).openBySeverity.high, 1, 'pending second review');
+  assert.ok(F.listScanFindings({ root: root3 }).some(f => f.gonePending));
+});
+test('review2b precision: fixed-URL table, filepath.Base earlier, Java normalize + startsWith on separate lines rank likely safe', () => {
+  const r = scanRepo(seed('precision2', {
+    'u.js': "const URLS = { lab: 'https://lab.example/api', rx: 'https://rx.example/api' };\napp.get('/p', async (req, res) => { res.json(await (await fetch(URLS[req.query.k])).json()); });\n",
+    'f.go': "package main\nimport (\"os\"; \"path/filepath\"; \"github.com/gin-gonic/gin\")\nfunc get(c *gin.Context) {\n  name := filepath.Base(c.Param(\"name\"))\n  f, _ := os.Open(filepath.Join(\"/srv/files\", name))\n  defer f.Close()\n}\n",
+    'R.java': "public class R {\n  public byte[] get(@PathParam(\"name\") String name) throws Exception {\n    Path p = Paths.get(\"/srv/files\").resolve(name).normalize();\n    if (!p.startsWith(Paths.get(\"/srv/files\"))) throw new SecurityException(\"bad\");\n    return Files.readAllBytes(p);\n  }\n}\n",
+  }), { deps: false, history: false });
+  for (const [file, re] of [['u.js', /ssrf/], ['f.go', /path-traversal/], ['R.java', /path-traversal/]]) {
+    const f = r.findings.find(x => x.file === file && re.test(x.ruleId));
+    assert.ok(f, `${file}: still listed`); assert.equal(f.tier, 'likely-safe', file);
+  }
+});
