@@ -817,6 +817,8 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     }
     // the country each clinic was given in the brief, so publishProblems can re-run the check on the current clinics
     // (a CMS edit, a clinic added later) without mistaking the address default ('US') for a resolved country
+    // round 19 re-review: the brief's declared home market (primaryCountry) breaks a finder tie between countries, openly
+    if (brief.primaryCountry && countryCode(brief.primaryCountry)) base.primaryCountry = countryCode(brief.primaryCountry);
     if (base.emergency) base.emergency.clinics = clinics.map((c, i) => ({ id: c.id, raw: rawCountry(clinicsIn[i]), as: c.address.country }));
     const providers = [];
     for (const [i, v] of (brief.providers || []).entries()) {

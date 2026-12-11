@@ -446,3 +446,40 @@ export const ZIP_AMBIGUOUS = {
   fil: 'Maaaring postcode ang {zip} sa {countries}. I-type muna ang mga titik ng bansa, halimbawa {example}.',
 };
 for (const [code, v] of Object.entries(ZIP_AMBIGUOUS)) { if (UI_EXTRA[code]) UI_EXTRA[code].zipAmbiguous = v; if (FORM_ERRORS[code]) FORM_ERRORS[code].zipAmbiguous = v; }
+
+// ── round 19 re-review: the home market (brief primaryCountry) breaks a tie between countries, and says so ──────────────
+// {country} is the home market, {others} an "or" list of the other countries the code fits, {example} the code with that
+// country's letters (e.g. "P-8001"). zipPrimaryOther is appended only when another country has a table.
+const ZIP_PRIMARY = {
+  en: ['Showing clinics in {country} for {zip}.', 'In {others}? Type {example}.'],
+  fr: ['Cabinets en {country} pour {zip}.', 'En {others} ? Tapez {example}.'],
+  es: ['Se muestran las clínicas de {country} para {zip}.', '¿En {others}? Escriba {example}.'],
+  de: ['Praxen in {country} für {zip}.', 'In {others}? Geben Sie {example} ein.'],
+  it: ['Studi in {country} per {zip}.', 'In {others}? Scriva {example}.'],
+  pt: ['A mostrar clínicas em {country} para {zip}.', 'Em {others}? Escreva {example}.'],
+  'pt-BR': ['Mostrando clínicas em {country} para {zip}.', 'Em {others}? Digite {example}.'],
+  nl: ['Praktijken in {country} voor {zip}.', 'In {others}? Typ {example}.'],
+  da: ['Viser klinikker i {country} for {zip}.', 'I {others}? Skriv {example}.'],
+  af: ['Klinieke in {country} vir {zip}.', 'In {others}? Tik {example}.'],
+  el: ['Ιατρεία σε {country} για τον κωδικό {zip}.', 'Σε {others}; Πληκτρολογήστε {example}.'],
+  ht: ['Klinik nan {country} pou {zip}.', 'Nan {others}? Tape {example}.'],
+  vi: ['Đang hiển thị phòng khám tại {country} cho {zip}.', 'Ở {others}? Hãy nhập {example}.'],
+  ko: ['{zip} 기준으로 {country}의 의원을 표시합니다.', '{others}에 계신가요? {example}을(를) 입력하세요.'],
+  ja: ['{zip} の {country} のクリニックを表示しています。', '{others} の場合は {example} と入力してください。'],
+  zh: ['正在显示 {country} 与 {zip} 对应的诊所。', '在{others}？请输入 {example}。'],
+  'zh-Hant': ['正在顯示 {country} 與 {zip} 對應的診所。', '在{others}？請輸入 {example}。'],
+  ar: ['تُعرض العيادات في {country} للرمز {zip}.', 'في {others}؟ اكتب {example}.'],
+  sw: ['Inaonyesha kliniki za {country} kwa {zip}.', 'Uko {others}? Andika {example}.'],
+  tr: ['{zip} için {country} klinikleri gösteriliyor.', '{others} mi? {example} yazın.'],
+  is: ['Sýni stofur í {country} fyrir {zip}.', 'Í {others}? Sláðu inn {example}.'],
+  ms: ['Memaparkan klinik di {country} untuk {zip}.', 'Di {others}? Taip {example}.'],
+  id: ['Menampilkan klinik di {country} untuk {zip}.', 'Di {others}? Ketik {example}.'],
+  th: ['แสดงคลินิกใน {country} สำหรับ {zip}', 'อยู่ที่ {others} ใช่ไหม พิมพ์ {example}'],
+  pl: ['Przychodnie w kraju {country} dla {zip}.', 'Jesteś w kraju {others}? Wpisz {example}.'],
+  uk: ['Показано клініки в {country} для {zip}.', 'У {others}? Введіть {example}.'],
+  hi: ['{zip} के लिए {country} के क्लिनिक दिखाए जा रहे हैं।', '{others} में हैं? {example} लिखें।'],
+  ka: ['ნაჩვენებია კლინიკები ქვეყანაში {country} კოდისთვის {zip}.', 'ხართ {others}? ჩაწერეთ {example}.'],
+  ru: ['Показаны клиники в {country} для {zip}.', 'В {others}? Введите {example}.'],
+  fil: ['Ipinapakita ang mga klinika sa {country} para sa {zip}.', 'Nasa {others}? I-type ang {example}.'],
+};
+for (const [code, [m, o]] of Object.entries(ZIP_PRIMARY)) for (const t of [UI_EXTRA[code], FORM_ERRORS[code]]) if (t) { t.zipPrimary = m; t.zipPrimaryOther = o; }
