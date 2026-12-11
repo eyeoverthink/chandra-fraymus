@@ -853,14 +853,14 @@ picture{display:contents}
 .field input:focus-visible,.field select:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
 .field [aria-invalid="true"]{border-color:#a3261b;border-width:2px}
 .err{color:#a3261b;font-weight:600;min-height:1.5em;margin:0}
-.field-err{color:#a3261b;font-weight:600;font-size:.85rem;margin:0}
+.field-err{display:block;color:#a3261b;font-weight:600;font-size:.85rem;margin:0}
 .err-summary{border:2px solid #a3261b;padding:1rem 1.25rem;background:var(--bg);color:var(--text)}.err-summary:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
-.err-summary h3{margin:0 0 .5rem;font:600 1rem/1.4 var(--body);color:#a3261b}.err-summary ul{margin:0;padding-inline-start:1.25rem;display:grid;gap:.25rem}.err-summary a{color:#a3261b;font-weight:600}
+.err-summary h3{margin:0 0 .5rem;font:600 1rem/1.4 var(--body);color:#a3261b}.err-summary ul{margin:0;padding-inline-start:1.25rem;display:grid;gap:.25rem}.err-summary a{color:#a3261b;font-weight:600;display:inline-flex;align-items:center;min-height:max(24px,1.5rem);min-width:24px}
 .bform .note{font-size:.85rem;color:var(--muted);margin:0}
 .cta-band{text-align:center;display:grid;justify-items:center;gap:1.5rem}.cta-band p{margin-inline:auto}
 [hidden]{display:none!important}
 /* WCAG 2.5.8: every stand-alone link is at least 24x24 CSS px itself (no reliance on the spacing exception) */
-.link,.crumbs a,.facts dd a,.stats dd a,.site-footer a,.notice a,.err-summary a,.langs a{display:inline-flex;align-items:center;min-height:max(24px,1.5rem);min-width:24px}
+.link,.crumbs a,.facts dd a,.stats dd a,.site-footer a,.notice a,.langs a{display:inline-flex;align-items:center;min-height:max(24px,1.5rem);min-width:24px}
 .facts dd a,.stats dd a{padding-block:.15rem}.dist{display:block;font-size:.9rem;color:var(--muted);margin-top:.25rem}.dist:empty{display:none}
 /* clinic finder, providers, request form */
 .finder-controls{display:grid;gap:1.25rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));max-width:40rem;margin-bottom:1rem}
@@ -1420,7 +1420,7 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             const hint = hintId ? `<p class="hint" id="${hintId}">${esc(def.kind === 'date' ? ui.dateHint : ui[def.hint])}</p>` : '';
             // round 19: the page script writes this field's error here, in the page language, and ties it to the control
             // with aria-describedby (R19: an empty submit only showed the browser's own bubble, in the browser's language)
-            const errSlot = `<p class="field-err" id="${id}-err" data-field-err hidden></p>`;
+            const errSlot = `<span class="field-err" id="${id}-err" data-field-err hidden></span>`;
             const desc = hintId ? ` aria-describedby="${hintId}"` : '';
             const opts = list => list.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('');
             let input;
@@ -1436,7 +1436,7 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           const group = (g, legend) => { const fs = fields.filter(f => REQUEST_FIELDS[f.name].group === g); return fs.length ? `<fieldset><legend>${esc(legend)}</legend>${fs.map(control).join('')}</fieldset>` : ''; };
           const privacyHref = s.privacy ? ctaHref({ booking: false, ...s.privacy }, lang, rel) : null;
           const notice = `<div class="notice" id="${fid}-notice"><h3>${esc(t(s.noticeTitle, lang) || ui.noticeTitle)}</h3>${paragraphs(t(s.notice, lang)).map(x => `<p>${esc(x)}</p>`).join('')}${privacyHref ? `<p><a class="link" href="${esc(privacyHref)}">${esc(t(s.privacy.label, lang) || ui.privacy)}</a></p>` : ''}</div>`;
-          const consent = s.consent ? `<div class="check"><input id="${fid}-consent" name="${esc(P.consent || 'consent')}" type="checkbox" value="yes" required><label for="${fid}-consent">${esc(t(s.consent, lang))}</label></div><p class="field-err" id="${fid}-consent-err" data-field-err hidden></p>` : '';
+          const consent = s.consent ? `<div class="check"><input id="${fid}-consent" name="${esc(P.consent || 'consent')}" type="checkbox" value="yes" required><label for="${fid}-consent">${esc(t(s.consent, lang))}</label></div><span class="field-err" id="${fid}-consent-err" data-field-err hidden></span>` : '';
           // round 19: the error summary at the top of the form (role=alert; the page script fills it, moves focus to it
           // and links each entry to its field). Without JavaScript the browser's own validation runs instead.
           const errBox = `<div class="err-summary" data-err-box role="alert" tabindex="-1" hidden><h3>${esc(ui.errSummary)}</h3><ul></ul></div>`;

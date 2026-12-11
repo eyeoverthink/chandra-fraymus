@@ -122,8 +122,8 @@ test('the request form markup: summary slot (role=alert), inline error slots, te
   assert.match(form, /data-err-field="필수 항목입니다\."/);
   assert.match(html, /<div class="err-summary" data-err-box role="alert" tabindex="-1" hidden><h3>다음 항목을 확인해 주세요:<\/h3>/);
   assert.match(html, /<input id="rq-[^"]+-phone" [^>]*type="tel"[^>]*pattern="/);
-  assert.match(html, /<p class="field-err" id="rq-[^"]+-name-err" data-field-err hidden><\/p>/);
-  assert.match(html, /<p class="field-err" id="rq-[^"]+-consent-err" data-field-err hidden><\/p>/);
+  assert.match(html, /<span class="field-err" id="rq-[^"]+-name-err" data-field-err hidden><\/span>/);
+  assert.match(html, /<span class="field-err" id="rq-[^"]+-consent-err" data-field-err hidden><\/span>/);
 });
 
 test('in a browser (Seoul, ko): an empty submit focuses a Korean error summary linking to each field, marks fields aria-invalid with Korean inline messages, and sends nothing; a valid request is sent once', async () => {
