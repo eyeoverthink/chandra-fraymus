@@ -235,6 +235,42 @@ Object.assign(UI_EXTRA, {
     request: '預約看診', finderFilter: '篩選診所', byService: '服務', byCity: '城市', allServices: '全部服務', allCities: '全部城市', finderCount: '顯示 {n} 家，共 {total} 家', finderNone: '沒有符合篩選條件的診所。請選擇「全部」查看所有診所。', hours: '營業時間', services: '服務項目', specialties: '專科', languages: '語言', clinic: '診所', acceptingNew: '接受新病患', yourDetails: '您的資料', yourVisit: '您的看診', fName: '姓名', fEmail: '電子郵件', fPhone: '電話號碼', fContactMethod: '您希望我們如何聯絡您？', contactPhone: '電話', contactEmail: '電子郵件', fClinic: '診所', anyClinic: '任何診所', fProvider: '醫護人員', anyProvider: '不指定', fVisitType: '看診類型', visitNew: '初診', visitReturning: '複診', fPreferredDate: '希望日期', fPreferredTime: '希望時段', timeAny: '任何時間', timeMorning: '上午', timeAfternoon: '下午', fReason: '看診原因（選填）', reasonHint: '只需填寫您願意分享的內容。', optional: '（選填）', noticeTitle: '送出前請注意', submitRequest: '送出申請', requestNote: '我們會與您聯絡確認時間。送出此表單並不代表預約成功。', privacy: '隱私權聲明',
     property: '飯店', chooseProperty: '選擇飯店', errProperty: '請選擇一家飯店。', zipLabel: '郵遞區號', zipSort: '依距離排序', zipSorted: '已依與 {zip} 的距離排序。距離為估計值。', zipSameArea: '已依與 {zip} 的距離排序。距離為估計值。 同一郵遞區內的診所無法區分，因此依名稱排列，郵遞區號完全相同的診所排在最前。', zipUnknown: '無法識別郵遞區號 {zip}。診所依預設順序顯示。', distanceAway: '約 {d}' },
 });
+// Brazilian Portuguese: only the keys whose European wording a Brazilian reader would not use (utente, contactos);
+// every other key reads pt through localeChain.
+Object.assign(UI_EXTRA, {
+  'pt-BR': { contact: 'Contato', acceptingNew: 'Aceita novos pacientes', visitNew: 'Paciente novo', visitReturning: 'Paciente de retorno', requestNote: 'Vamos entrar em contato para confirmar o horário. O envio deste formulário não agenda uma consulta.' },
+});
 Object.assign(SAMPLE_EXTRA, {
   'zh-Hant': { badge: '範例', note: '並非來自您的簡報，僅作範例：{list}。發布前請在 CMS 中編輯或確認每一項。', page: '預覽：此頁面有 {n} 處文字因尚無{lang}版本而以{from}顯示。發布前請在 CMS 中翻譯。', chrome: '預覽：在加入{lang}介面文字之前，選單、按鈕和表單以英文顯示。' },
 });
+
+// Round 17 review: the distance-sort status when the visitor picked a clinic area ({zip} is the area's name, not a code),
+// so it never speaks of postal codes or postal areas. A locale missing here (a custom spec.ui one) uses zipSorted.
+export const AREA_UI = {
+  en: { areaSorted: 'Sorted by distance from {zip}. Distances are approximate.', areaSame: 'Sorted by distance from {zip}. Distances are approximate. Clinics about the same distance away are listed by name.' },
+  fr: { areaSorted: 'Triés par distance depuis {zip}. Les distances sont approximatives.', areaSame: 'Triés par distance depuis {zip}. Les distances sont approximatives. Les centres à une distance à peu près égale sont classés par nom.' },
+  es: { areaSorted: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas.', areaSame: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas. Las clínicas a una distancia parecida se listan por nombre.' },
+  de: { areaSorted: 'Nach Entfernung von {zip} sortiert. Die Entfernungen sind ungefähr.', areaSame: 'Nach Entfernung von {zip} sortiert. Die Entfernungen sind ungefähr. Standorte in etwa gleicher Entfernung stehen nach Namen geordnet.' },
+  it: { areaSorted: 'Ordinati per distanza da {zip}. Le distanze sono approssimative.', areaSame: 'Ordinati per distanza da {zip}. Le distanze sono approssimative. Gli ambulatori a distanza simile sono elencati per nome.' },
+  pt: { areaSorted: 'Ordenadas por distância a partir de {zip}. As distâncias são aproximadas.', areaSame: 'Ordenadas por distância a partir de {zip}. As distâncias são aproximadas. As clínicas a uma distância semelhante aparecem por nome.' },
+  nl: { areaSorted: 'Gesorteerd op afstand vanaf {zip}. Afstanden zijn bij benadering.', areaSame: 'Gesorteerd op afstand vanaf {zip}. Afstanden zijn bij benadering. Locaties op ongeveer dezelfde afstand staan op naam.' },
+  da: { areaSorted: 'Sorteret efter afstand fra {zip}. Afstandene er omtrentlige.', areaSame: 'Sorteret efter afstand fra {zip}. Afstandene er omtrentlige. Klinikker i omtrent samme afstand står efter navn.' },
+  af: { areaSorted: 'Gesorteer volgens afstand vanaf {zip}. Afstande is benaderd.', areaSame: 'Gesorteer volgens afstand vanaf {zip}. Afstande is benaderd. Klinieke op omtrent dieselfde afstand word volgens naam gelys.' },
+  el: { areaSorted: 'Ταξινόμηση κατά απόσταση από {zip}. Οι αποστάσεις είναι κατά προσέγγιση.', areaSame: 'Ταξινόμηση κατά απόσταση από {zip}. Οι αποστάσεις είναι κατά προσέγγιση. Όσα απέχουν περίπου το ίδιο εμφανίζονται κατά όνομα.' },
+  ht: { areaSorted: 'Klase dapre distans depi {zip}. Distans yo apwoksimatif.', areaSame: 'Klase dapre distans depi {zip}. Distans yo apwoksimatif. Klinik ki prèske menm distans yo parèt dapre non.' },
+  vi: { areaSorted: 'Đã sắp xếp theo khoảng cách từ {zip}. Khoảng cách chỉ là ước tính.', areaSame: 'Đã sắp xếp theo khoảng cách từ {zip}. Khoảng cách chỉ là ước tính. Các phòng khám có khoảng cách gần như nhau được xếp theo tên.' },
+  ko: { areaSorted: '{zip}에서 가까운 순으로 정렬했습니다. 거리는 대략적인 값입니다.', areaSame: '{zip}에서 가까운 순으로 정렬했습니다. 거리는 대략적인 값입니다. 거리가 거의 같은 곳은 이름순으로 표시됩니다.' },
+  ja: { areaSorted: '{zip}からの距離順に並べ替えました。距離は概算です。', areaSame: '{zip}からの距離順に並べ替えました。距離は概算です。 ほぼ同じ距離のクリニックは名前順に表示しています。' },
+  zh: { areaSorted: '已按与 {zip} 的距离排序。距离为估算值。', areaSame: '已按与 {zip} 的距离排序。距离为估算值。 距离相近的诊所按名称排列。' },
+  'zh-Hant': { areaSorted: '已依與 {zip} 的距離排序。距離為估計值。', areaSame: '已依與 {zip} 的距離排序。距離為估計值。 距離相近的診所依名稱排列。' },
+  ar: { areaSorted: 'مرتّبة حسب المسافة من {zip}. المسافات تقريبية.', areaSame: 'مرتّبة حسب المسافة من {zip}. المسافات تقريبية. تُعرض العيادات المتقاربة في المسافة حسب الاسم.' },
+  sw: { areaSorted: 'Zimepangwa kwa umbali kutoka {zip}. Umbali ni wa kukadiria.', areaSame: 'Zimepangwa kwa umbali kutoka {zip}. Umbali ni wa kukadiria. Kliniki zilizo umbali karibu sawa zimepangwa kwa jina.' },
+  tr: { areaSorted: '{zip} konumuna uzaklığa göre sıralandı. Mesafeler yaklaşıktır.', areaSame: '{zip} konumuna uzaklığa göre sıralandı. Mesafeler yaklaşıktır. Yaklaşık aynı uzaklıktaki klinikler ada göre sıralanır.' },
+  is: { areaSorted: 'Raðað eftir fjarlægð frá {zip}. Fjarlægðir eru áætlaðar.', areaSame: 'Raðað eftir fjarlægð frá {zip}. Fjarlægðir eru áætlaðar. Stofur í svipaðri fjarlægð eru í stafrófsröð.' },
+  ms: { areaSorted: 'Disusun mengikut jarak dari {zip}. Jarak adalah anggaran.', areaSame: 'Disusun mengikut jarak dari {zip}. Jarak adalah anggaran. Klinik pada jarak yang hampir sama disenaraikan mengikut nama.' },
+  id: { areaSorted: 'Diurutkan menurut jarak dari {zip}. Jarak bersifat perkiraan.', areaSame: 'Diurutkan menurut jarak dari {zip}. Jarak bersifat perkiraan. Klinik dengan jarak yang hampir sama diurutkan menurut nama.' },
+  th: { areaSorted: 'เรียงตามระยะทางจาก {zip} ระยะทางเป็นค่าโดยประมาณ', areaSame: 'เรียงตามระยะทางจาก {zip} ระยะทางเป็นค่าโดยประมาณ คลินิกที่อยู่ห่างใกล้เคียงกันเรียงตามชื่อ' },
+  pl: { areaSorted: 'Posortowano według odległości od: {zip}. Odległości są przybliżone.', areaSame: 'Posortowano według odległości od: {zip}. Odległości są przybliżone. Placówki w podobnej odległości są wymienione według nazwy.' },
+  uk: { areaSorted: 'Відсортовано за відстанню від: {zip}. Відстані приблизні.', areaSame: 'Відсортовано за відстанню від: {zip}. Відстані приблизні. Клініки на приблизно однаковій відстані подано за назвою.' },
+  hi: { areaSorted: '{zip} से दूरी के अनुसार क्रमबद्ध। दूरियाँ अनुमानित हैं।', areaSame: '{zip} से दूरी के अनुसार क्रमबद्ध। दूरियाँ अनुमानित हैं। लगभग समान दूरी वाले क्लिनिक नाम से सूचीबद्ध हैं।' },
+};

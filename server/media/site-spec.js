@@ -18,7 +18,7 @@
 // Without a model, a locale the starters do not cover stays missing and the build fails with the list of strings —
 // never an English fallback.
 import { join } from 'node:path';
-import { buildSite, claimsIn, copyPrompt, eachLocalised, cellText, isUntranslated, missingUiStrings, placeholderList, runQualityGate, SiteBuildError, UI_STRINGS } from './site-builder.js';
+import { buildSite, uiTable, claimsIn, copyPrompt, eachLocalised, cellText, isUntranslated, missingUiStrings, placeholderList, runQualityGate, SiteBuildError, UI_STRINGS } from './site-builder.js';
 import { applyGeneratedPhotos, SITE_IMAGE_MODES, workerPainter } from './site-photos.js';
 import { offlineMapArt, validGeo } from './site-map.js';
 import { artPhoto, artSettingFor, clinicSetting, detectSetting, initialsOf, OUTDOOR_SETTINGS, propertySetting } from './site-art.js';
@@ -479,7 +479,7 @@ const CLINIC = {
     vaccines: T('Runs the vaccination clinic.', 'Responsable des vaccinations.', 'Responsable de vacunación.'),
   },
   faq: [
-    [T('Do I need to be a patient already?', 'Faut-il déjà être patient ?', '¿Necesito ser paciente ya?'), T('No. Choose “New patient” on the form and we will help you register.', 'Non. Choisissez « Nouveau patient » dans le formulaire et nous vous aiderons à vous inscrire.', 'No. Elija «Paciente nuevo» en el formulario y le ayudaremos a registrarse.')],
+    [T('Do I need to be a patient already?', 'Faut-il déjà être patient ?', '¿Necesito ser paciente ya?'), T('No. Choose “{visitNew}” on the form and we will help you register.', 'Non. Choisissez « {visitNew} » dans le formulaire et nous vous aiderons à vous inscrire.', 'No. Elija «{visitNew}» en el formulario y le ayudaremos a registrarse.')],
     [T('Which languages do you speak?', 'Quelles langues parlez-vous ?', '¿Qué idiomas hablan?'), T('Every clinic can see you in {langList}. Each clinician’s languages are on their profile.', 'Chaque centre vous reçoit en {langList}. Les langues de chaque praticien figurent sur sa fiche.', 'Todas las clínicas le atienden en {langList}. Los idiomas de cada profesional aparecen en su ficha.')],
   ],
 };
@@ -731,7 +731,8 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const clinicsIn = ((brief.clinics || []).length ? brief.clinics : [{ invented: true, id: slug(city) || 'clinic', name: '', street: contact.address?.street || '100 Main Street', city: city || 'Springfield', region: contact.address?.region, postalCode: contact.address?.postalCode, country: contact.address?.country, services: ['family', 'vaccines'] }]).map(c => (Array.isArray(c.services) ? { ...c, services: c.services.map(serviceKeyOf) } : c));
     const cities = [...new Set(clinicsIn.map(c => c.city).filter(Boolean))];
     const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(cities);
-    const per = (p, vars) => Object.fromEntries(codes.map(l => [l, fill(P(p, vars)[l] ?? '', { cityList: cityList(l), langList: langList(l) })]).filter(([, v]) => v));
+    const per = (p, vars) => Object.fromEntries(codes.map(l => [l, fill(P(p, vars)[l] ?? '', { cityList: cityList(l), langList: langList(l), visitNew: uiTable(l, brief.ui).visitNew || UI_STRINGS.en.visitNew })]).filter(([, v]) => v));
+    // (round 17: the FAQ names the request form's own "new patient" option, {visitNew}, exactly as the form shows it)
     Object.assign(base.brand, { schemaType: 'MedicalOrganization', subline: briefText(brief.brand?.subline, def, codes) || P(CLINIC.subline), tagline: tagline || per(CLINIC.tagline), description: per(CLINIC.description) });
     base.copy = { industry: 'healthcare', voice: 'plain, warm and reassuring' };
     // round 7: the emergency number comes from each clinic's own country (emergency-numbers.js; R7 found "call 911" on

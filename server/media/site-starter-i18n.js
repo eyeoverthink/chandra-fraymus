@@ -207,7 +207,7 @@ b.dermatology=Dermatologist for skin, hair and nail conditions in adults and chi
 b.lab=Runs the clinic laboratory.
 b.vaccines=Runs the vaccination clinic.
 q.q1=Do I need to be a patient already?
-q.a1=No. Choose “New patient” on the form and we will help you register.
+q.a1=No. Choose “{visitNew}” on the form and we will help you register.
 q.q2=Which languages do you speak?
 q.a2=Every clinic can see you in {langList}. Each clinician’s languages are on their profile.
 `;

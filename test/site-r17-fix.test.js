@@ -12,7 +12,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import os from 'node:os';
 import puppeteer from 'puppeteer';
-import { buildSite, missingUiStrings, serveStatic } from '../server/media/site-builder.js';
+import { buildSite, missingUiStrings, serveStatic, uiTable } from '../server/media/site-builder.js';
 import { briefToSpec, emergencyLine } from '../server/media/site-spec.js';
 import { localeChain, pickLocale } from '../server/media/site-ui-strings.js';
 import { STARTER_KEYS, STARTER_LINES } from '../server/media/site-starter-i18n.js';
@@ -206,4 +206,33 @@ test('in a browser: choosing Coyoacán lists Coyoacán first, then Roma Norte, t
     const dist = await tab.$$eval('[data-clinic] [data-dist]', ds => ds.map(d => d.textContent));
     assert.match(dist[1], /\d/, 'Roma Norte shows a distance');
   } finally { await browser.close(); await srv.close?.(); }
+});
+
+// ── review fixes ───────────────────────────────────────────────────────────────────────────────────────────────────
+test('the FAQ quotes the request form\'s own "new patient" option in every starter locale (uiTable(l).visitNew)', async () => {
+  const locales = ['en', 'fr', 'es', 'ar', 'ja', 'zh', 'zh-TW', 'sw', 'pt-PT', 'pt-BR', 'de', 'it', 'nl', 'vi', 'th', 'pl', 'uk', 'hi'];
+  const brief = { vertical: 'clinic', brand: { name: 'Polyglot Health' }, locales, emergencyNumber: '112', requestUrl: 'https://req.polyglot.example/', contact: { phone: '+1 000', address: addr('1 Main St', 'Springfield', '00000', 'US') }, clinics: [{ id: 'main', name: 'Main', street: '1 Main St', city: 'Springfield', postalCode: '00000', country: 'US', services: ['family'] }], providers: [{ name: 'Ada Example', specialty: 'family', clinic: 'main' }] };
+  const { spec } = await briefToSpec(brief, { imageDir: join(ROOT, 'poly', 'img') });
+  const faq = spec.pages.find(p => p.id === 'home').sections.find(s => s.type === 'faq').items[0];
+  for (const l of locales.map(x => x.toLowerCase())) {
+    const label = uiTable(l, spec.ui).visitNew;
+    assert.equal(typeof faq.a[l], 'string', `${l}: FAQ answer is translated`);
+    assert.ok(faq.a[l].includes(label), `${l}: "${faq.a[l]}" quotes the form's "${label}"`);
+    assert.ok(!/\{visitNew\}/.test(faq.a[l]), l);
+  }
+  assert.equal(uiTable('pt-br').visitNew, 'Paciente novo');
+  assert.equal(uiTable('pt-pt').visitNew, 'Novo utente');
+  const nav = spec.pages.find(p => p.id === 'providers').navLabel;
+  assert.equal(nav.ar, 'الفريق الطبي'); assert.equal(nav.de, 'Behandlungsteam'); assert.equal(nav.vi, 'Đội ngũ y tế'); assert.equal(nav.th, 'ทีมบุคลากรการแพทย์');
+});
+
+test('area mode: the status names an area, never a postal code or area; options are keyed by position', async () => {
+  const { out } = await build('mx');
+  for (const loc of ['es-mx', 'en']) {
+    const [, html] = clinicsPage(out, loc);
+    const form = html.match(/<form class="finder-controls" data-finder-near[^>]*>/)[0];
+    const attr = k => (form.match(new RegExp(`${k}="([^"]*)"`)) || [])[1];
+    for (const k of ['data-sorted', 'data-same']) assert.ok(!/postal|post code|ZIP|código/i.test(attr(k).replace('{zip}', '')), `${loc} ${k}: ${attr(k)}`);
+    assert.deepEqual([...html.matchAll(/<option value="(A\d+)"/g)].map(m => m[1]), ['A0', 'A1', 'A2']);
+  }
 });
