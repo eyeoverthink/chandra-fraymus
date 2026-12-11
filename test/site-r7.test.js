@@ -231,7 +231,9 @@ test('3 with a model (stub) translating: no untranslated strings or [EN]/[JA] ma
   const { confirmPlaceholder, createSiteFromBrief, getSite, assembleSpec } = await import('../server/site-cms/index.js');
   for (const n of ['r7-kinoya-ryokan', 'r7-mara-lodge', 'r7-zahnwerk-berlin', 'r7-alfama-clinica']) {
     const slug = `r7-stub-${n}`;
-    const site = await createSiteFromBrief(slug, BRIEFS[n], { by: 'test', chat: stubChat });
+    // round 19 review: a .example receiver is refused at publish (reserved name), so this publish test posts to .example.com
+    const pub = u => (u ? u.replace(/\.example(?=[/?#]|$)/, '.example.com') : u);
+    const site = await createSiteFromBrief(slug, { ...BRIEFS[n], ...(BRIEFS[n].bookingUrl ? { bookingUrl: pub(BRIEFS[n].bookingUrl) } : {}), ...(BRIEFS[n].requestUrl ? { requestUrl: pub(BRIEFS[n].requestUrl) } : {}) }, { by: 'test', chat: stubChat });
     assert.equal(site.brief.needsTranslation, 0, n); assert.deepEqual(site.brief.uiNeedsTranslation, [], n);
     // round 17: the clinic starter ships in pt and en, so the Alfama brief (pt/en, no free text) leaves nothing to translate;
     // round 18: the same for Zahnwerk (de/tr/en, no free text) now that the starter ships in tr

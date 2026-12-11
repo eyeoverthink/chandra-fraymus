@@ -81,12 +81,13 @@ export function publicUrlProblem(url, field = 'url') {
   if (u.username || u.password) return `${head}: it carries a user name or password (${u.host})`;
   const host = u.hostname.replace(/\.+$/, '').toLowerCase();
   const say = what => `${head}: the host ${u.hostname} is ${what}, so the form would send visitors' details to their own device or network instead of your receiver. Use the receiver's public https address.`;
+  const sayName = what => `${head}: the host ${u.hostname} is ${what}; it never reaches a public receiver, so visitors' requests would be lost. Use the receiver's public https address.`;
   if (host.startsWith('[')) { const w = v6words(host); if (!w) return say('not a valid IPv6 address'); const p = v6Problem(w); return p ? say(p) : null; }
   const n = v4num(host);
   if (n != null) { const p = v4Problem(n); return p ? say(p) : null; }
   if (/^[\d.]+$/.test(host) || /^0x/i.test(host)) return say('not a valid address');
   for (const [suffix, what] of PRIVATE_NAMES) if (host === suffix || host.endsWith(`.${suffix}`)) return say(`a ${what}`);
-  for (const [suffix, what] of RESERVED_NAMES) if (host === suffix || host.endsWith(`.${suffix}`)) return say(`a ${what}`);
+  for (const [suffix, what] of RESERVED_NAMES) if (host === suffix || host.endsWith(`.${suffix}`)) return sayName(`a ${what}`);
   for (const h of DNS_HELPERS) if (host === h || host.endsWith(`.${h}`)) return say(`a wildcard-DNS helper (${h}) that answers with a local or arbitrary address`);
   let uni = host; try { uni = domainToUnicode(host) || host; } catch { /* keep the ASCII form */ }
   const skeleton = [...uni.normalize('NFKC')].map(ch => CONFUSABLE[ch] || ch).join('');
