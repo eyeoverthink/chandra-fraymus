@@ -92,6 +92,7 @@ const NAV_GROUPS = [
     items: [
       { panel: 'memory', title: 'Memory Browser', icon: '💭', label: 'Memory' },
       { panel: 'integrity', title: 'System Integrity', icon: '🔒', label: 'Integrity' },
+      { panel: 'security-findings', title: 'Security Findings', icon: '🔐', label: 'Security Findings' },
       { panel: 'content-nexus', title: 'Content Nexus', icon: '📡', label: 'Content Nexus' },
       { panel: 'observability', title: 'Observability', icon: '🔍', label: 'Observability' },
       { panel: 'resilience', title: 'Resilience & Recovery', icon: '🛡', label: 'Resilience' },

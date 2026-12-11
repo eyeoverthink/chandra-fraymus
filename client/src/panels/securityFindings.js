@@ -1,0 +1,79 @@
+/**
+ * Screen logic of the security findings dashboard (gauntlet r11 D6): severity and status words a non-engineer can
+ * read, who changed a finding in plain words, when a status change can be saved, filtering and the card summary.
+ * Pure: no fetch, no React, so it is unit-tested (test/security-findings-model.test.js).
+ */
+
+const SEVERITY = {
+  critical: { label: 'Critical', color: '#dc2626', hint: 'Fix now: an attacker could take over or read everything.' },
+  high: { label: 'High', color: '#ea580c', hint: 'Fix soon: real damage is likely if someone finds it.' },
+  medium: { label: 'Medium', color: '#ca8a04', hint: 'Plan a fix: harmful in some situations.' },
+  low: { label: 'Low', color: '#64748b', hint: 'Worth tidying up: limited harm on its own.' },
+};
+export const SEVERITY_ORDER = ['critical', 'high', 'medium', 'low'];
+export const severityMeta = (s) => SEVERITY[s] || { label: 'Unknown', color: '#6b7280', hint: '' };
+
+const STATUS = {
+  open: { label: 'Open', color: '#f59e0b', help: 'Not looked at yet, or still needs fixing.' },
+  accepted_risk: { label: 'Accepted risk', color: '#a855f7', help: 'It is real, but we decided to live with it. Say why.' },
+  fixed: { label: 'Fixed', color: '#22c55e', help: 'The code was changed. If the next scan still finds it, it reopens by itself.' },
+  false_positive: { label: 'False positive', color: '#64748b', help: 'Not actually a problem here. Say why, so the next person understands.' },
+};
+export const STATUS_ORDER = ['open', 'accepted_risk', 'fixed', 'false_positive'];
+export const statusMeta = (s) => STATUS[s] || { label: String(s || 'Unknown'), color: '#6b7280', help: '' };
+
+const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Partial', color: '#f59e0b' }, gap: { label: 'Gap', color: '#dc2626' } };
+export const hipaaStatusMeta = (s) => HIPAA[s] || { label: 'Unknown', color: '#6b7280' };
+
+export const needsReason = (status) => status === 'accepted_risk' || status === 'false_positive';
+export const MIN_REASON = 8;
+
+/** Can this change be saved? { ok, why } — why is shown next to the disabled button. */
+export function saveCheck({ current, next, note }) {
+  if (!next) return { ok: false, why: 'Pick what this finding is.' };
+  if (next === current && !String(note || '').trim()) return { ok: false, why: 'Nothing changed yet.' };
+  if (needsReason(next) && String(note || '').trim().length < MIN_REASON) return { ok: false, why: `Write a short reason (why it is ${statusMeta(next).label.toLowerCase()}), so the next person understands.` };
+  return { ok: true, why: '' };
+}
+
+const rank = (s) => { const i = SEVERITY_ORDER.indexOf(s); return i < 0 ? 9 : i; };
+/** Filter ({ status: id|'all', severity: id|'all', query }) and sort: present first, then severity, file, line. */
+export function filterFindings(list, { status = 'open', severity = 'all', query = '' } = {}) {
+  const q = String(query || '').trim().toLowerCase();
+  return (list || [])
+    .filter(f => status === 'all' || f.status === status)
+    .filter(f => severity === 'all' || !severity || f.severity === severity)
+    .filter(f => !q || [f.file, f.ruleId, f.ruleName, f.message, f.plain?.what, f.snippet].some(x => String(x || '').toLowerCase().includes(q)))
+    .sort((a, b) => (Number(b.present !== false) - Number(a.present !== false)) || rank(a.severity) - rank(b.severity) || String(a.file).localeCompare(String(b.file)) || (a.line || 0) - (b.line || 0));
+}
+
+/** Who made a change, from the stored principal and how it was proved (server/mcp/auth.js adminActor). */
+export function whoLabel(by, via) {
+  if (!by) return 'unknown';
+  if (by === 'scanner') return 'the scanner';
+  if (by === 'local-operator') {
+    if (via === 'browser-page') return 'the owner, on Chandra\'s paired page';
+    if (via === 'browser-page-unpaired') return 'someone on this computer, on Chandra\'s page (pairing off)';
+    if (via === 'operator-secret') return 'the owner, with the local operator secret';
+    return 'a local process on this computer';
+  }
+  return via ? `${by} (token "${via}")` : by;
+}
+
+export function relTime(ts, now = Date.now()) {
+  if (!ts) return 'never';
+  const s = Math.max(0, Math.round((now - ts) / 1000));
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+
+/** The Command Center card's line. */
+export function cardSummary(summary) {
+  if (!summary || !summary.lastRun) return 'Not scanned yet';
+  const open = summary.byStatus?.open || 0;
+  if (!open) return 'No open findings';
+  const parts = SEVERITY_ORDER.filter(s => summary.openBySeverity?.[s]).map(s => `${summary.openBySeverity[s]} ${s}`);
+  return `${open} open${parts.length ? ' · ' + parts.join(', ') : ''}`;
+}
