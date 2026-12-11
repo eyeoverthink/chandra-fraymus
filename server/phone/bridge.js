@@ -10,7 +10,8 @@
  *     request is dropped unread (the MCP handler checks again);
  *   - bodies are counted as they arrive and refused with 413 past 15 MB, never buffered beyond the limit;
  *   - refusals (not_found, too_large, bad_json, unauthorized) are counted and recorded in the ledger as
- *     'phone.refused' with the reason and the remote address only — never a token or a body.
+ *     'phone.refused' with the reason and the remote address only — never a token or a body; one row per reason and
+ *     remote per minute, the rest of that minute counted into a summary row (createRefusalLog).
  * Plain node:http; the handler gets a tiny Express-style response (status/json/end).
  */
 import http from 'node:http';
@@ -107,10 +108,51 @@ function adaptResponse(res, onStatus) {
   return a;
 }
 
+/**
+ * Refusals coalesced like the main server's denied-write audit (receiptForAdminDeniedSummary in server/mcp/auth.js):
+ * the first refusal for a reason + remote address in a minute is one ledger row { reason, remote }; the rest of that
+ * minute are only counted, and written as one summary row { reason, remote, count, windowStart, windowEnd } when the
+ * minute is over (on the next refusal, the flush timer, or close). A full table counts into one row per reason with
+ * remote 'many', so a flood from many addresses cannot grow memory.
+ */
+export function createRefusalLog(record, { windowMs = 60_000, now = Date.now, maxKeys = 500 } = {}) {
+  const windows = new Map();
+  const write = (data) => Promise.resolve().then(() => record('phone.refused', data, 'phone'))
+    .catch(e => console.error('[phone-bridge] ledger record failed:', e?.message));
+  const close = (key, w, end) => {
+    windows.delete(key);
+    if (w.extra) write({ reason: w.reason, remote: w.remote, count: w.extra, windowStart: w.start, windowEnd: end });
+  };
+  function flush(all = false) {
+    const t = now();
+    for (const [key, w] of [...windows]) if (all || t - w.start >= windowMs) close(key, w, t);
+  }
+  function refused(reason, remote) {
+    const t = now();
+    let key = `${reason}|${remote}`;
+    let w = windows.get(key);
+    if (w && t - w.start < windowMs) { w.extra++; return; }
+    if (w) close(key, w, t);
+    if (windows.size >= maxKeys) flush();
+    if ([...windows.keys()].filter(k => !k.endsWith('|many')).length >= maxKeys) {
+      key = `${reason}|many`; remote = 'many';
+      w = windows.get(key);
+      if (w && t - w.start < windowMs) { w.extra++; return; }
+      if (w) close(key, w, t);
+    }
+    windows.set(key, { reason, remote, start: t, extra: 0 });
+    write({ reason, remote });
+  }
+  return { refused, flush };
+}
+
 /** The listener's request handler on a fresh http.Server (not listening). */
 export const BRIDGE_TIMEOUTS = { requestTimeout: 60_000, headersTimeout: 15_000, maxConnections: 16, timeout: 120_000 };
 
 export function createPhoneBridgeServer({ handler = createPhoneMcpHandler(), record = defaultRecord, verify = verifyPhoneToken } = {}) {
+  const refusals = createRefusalLog(record);
+  const flushTimer = setInterval(() => refusals.flush(), 60_000);
+  flushTimer.unref?.();
   const srv = http.createServer((req, res) => {
     stats.requests++;
     let refused = false;
@@ -118,9 +160,7 @@ export function createPhoneBridgeServer({ handler = createPhoneMcpHandler(), rec
       if (refused) return;
       refused = true;
       stats.refused++;
-      const remote = clip(req.socket?.remoteAddress, 64);
-      Promise.resolve().then(() => record('phone.refused', { reason, remote }, 'phone'))
-        .catch(e => console.error('[phone-bridge] ledger record failed:', e?.message));
+      refusals.refused(reason, clip(req.socket?.remoteAddress, 64));
     };
 
     const path = String(req.url || '').split('?')[0];
@@ -182,6 +222,8 @@ export function createPhoneBridgeServer({ handler = createPhoneMcpHandler(), rec
   srv.headersTimeout = BRIDGE_TIMEOUTS.headersTimeout;
   srv.maxConnections = BRIDGE_TIMEOUTS.maxConnections;
   srv.timeout = BRIDGE_TIMEOUTS.timeout;                 // idle socket
+  srv.flushRefusals = (all = false) => refusals.flush(all);
+  srv.on('close', () => { clearInterval(flushTimer); refusals.flush(true); });
   return srv;
 }
 

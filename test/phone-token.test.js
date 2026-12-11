@@ -52,3 +52,18 @@ test('a phone token shows in the access token list query', () => {
   const rows = db.prepare("SELECT id, kind FROM access_tokens WHERE user_id = ? AND (kind = 'pat' OR expires_at > ?)").all('local', Date.now());
   assert.equal(rows.find(r => r.id === id)?.kind, 'phone');
 });
+
+test('phone-token script: the Import JSON uses PHONE_BRIDGE_BIND when set (finding 11)', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const run = (bind) => {
+    const env = { ...process.env, PHONE_BRIDGE_PORT: '8798' };
+    if (bind == null) delete env.PHONE_BRIDGE_BIND; else env.PHONE_BRIDGE_BIND = bind;
+    const out = execFileSync(process.execPath, ['scripts/phone-token.mjs', '--name', `bind-test-${Date.now()}`, '--days', '1'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    return JSON.parse(out).mcpServers.chandra.url;
+  };
+  assert.equal(run('192.168.1.5'), 'http://192.168.1.5:8798/mcp');
+  assert.equal(run('fd12:3456::5'), 'http://[fd12:3456::5]:8798/mcp');
+  assert.equal(run('[fd12:3456::5]'), 'http://[fd12:3456::5]:8798/mcp');
+  // the script's tokens are removed again
+  db.prepare("DELETE FROM access_tokens WHERE kind = 'phone' AND name LIKE 'bind-test-%'").run();
+});

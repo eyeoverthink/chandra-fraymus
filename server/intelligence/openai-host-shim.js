@@ -103,7 +103,7 @@ const TOKEN = randomBytes(18).toString('base64url');
 const targets = new Map();   // name -> { upstream, path, keyenv }
 let server = null, port = 0, ready = null;
 
-const json = (res, status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+const json = (res, status, obj, extra = {}) => { res.writeHead(status, { 'Content-Type': 'application/json', ...extra }); res.end(JSON.stringify(obj)); };
 const readBody = req => new Promise((resolve, reject) => { const parts = []; req.on('data', d => parts.push(d)); req.on('end', () => resolve(Buffer.concat(parts).toString('utf8'))); req.on('error', reject); });
 
 async function handle(req, res) {
@@ -127,7 +127,12 @@ async function handle(req, res) {
     const body = JSON.parse((await readBody(req)) || '{}');
     const startedAt = Date.now();
     const r = await httpFetch(`${base}/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth }, body: JSON.stringify(toOpenAiChat(body)), signal: ac.signal });
-    if (!r.ok) { const text = await r.text().catch(() => ''); return json(res, r.status, { error: `upstream ${r.status}: ${text.slice(0, 200)}` }); }
+    if (!r.ok) {
+      const text = await r.text().catch(() => '');
+      // a busy machine's Retry-After goes back to the pool, which rests it that long (model-pool.js busyRestMs)
+      const retry = String(r.headers.get('retry-after') || '').replace(/[^\w ,:+-]/g, '').slice(0, 64);   // seconds or an HTTP date
+      return json(res, r.status, { error: `upstream ${r.status}: ${text.slice(0, 200)}` }, retry ? { 'Retry-After': retry } : {});
+    }
     if (body.stream === true) {
       res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
       for await (const l of sseToNdjson(r.body, { model: body.model, startedAt })) res.write(l);

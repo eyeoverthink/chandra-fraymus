@@ -14,7 +14,7 @@ const fake = http.createServer(async (req, res) => {
   if (req.url === '/v1/models') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ data: [{ id: 'gemma-4-e2b' }] })); }
   if (req.url === '/v1/chat/completions') {
     const j = JSON.parse(body);
-    if (j.messages?.[0]?.content === 'busy') { res.writeHead(429); return res.end('{"error":"model_busy"}'); }
+    if (j.messages?.[0]?.content === 'busy') { res.writeHead(429, { 'Retry-After': '7' }); return res.end('{"error":"model_busy"}'); }
     if (j.stream) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       const send = o => res.write(`data: ${JSON.stringify(o)}\n\n`);
@@ -107,6 +107,7 @@ test('through the translator: a streamed /api/chat becomes NDJSON with the tool 
 test('a busy phone (429) reaches the pool as an HTTP error, so the pool moves on', async () => {
   const r = await fetch(`${url()}/api/chat`, { method: 'POST', body: JSON.stringify({ model: 'gemma-4-e2b', stream: false, messages: [{ role: 'user', content: 'busy' }] }) });
   assert.equal(r.status, 429);
+  assert.equal(r.headers.get('retry-after'), '7', 'the Retry-After of the machine is passed on to the pool');
   await r.text();
 });
 

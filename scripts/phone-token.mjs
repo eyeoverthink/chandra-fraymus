@@ -31,8 +31,10 @@ if (args.includes('--list')) {
   const days = val('--days') === undefined ? 365 : Number(val('--days'));
   let made;
   try { made = createPhoneToken(USER, name, days); } catch (e) { console.error(e.message); process.exit(1); }
-  const host = tailnetAddress() || '<tailnet-ip>';
+  // the address the bridge listens on: PHONE_BRIDGE_BIND when set (as server/phone/bridge.js uses it), else the tailnet IP
+  const bind = String(process.env.PHONE_BRIDGE_BIND || '').replace(/^\[(.*)\]$/, '$1') || tailnetAddress();
+  const host = !bind ? '<tailnet-ip>' : bind.includes(':') ? `[${bind}]` : bind;
   console.log(JSON.stringify({ mcpServers: { chandra: { url: `http://${host}:${PORT}/mcp`, headers: { Authorization: `Bearer ${made.token}` } } } }, null, 2));
   console.error(`\nToken id ${made.id} for "${made.name}", expires ${when(made.expiresAt)}. Shown once; paste it into LocalMind now.`);
-  if (!tailnetAddress()) console.error('No tailnet address found on this machine: replace <tailnet-ip> yourself.');
+  if (!bind) console.error('No tailnet address found on this machine (and PHONE_BRIDGE_BIND is not set): replace <tailnet-ip> yourself.');
 }

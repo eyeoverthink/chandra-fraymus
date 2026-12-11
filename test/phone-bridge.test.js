@@ -8,7 +8,7 @@ import { migrateWorkspaces } from '../server/db-migrate.js';
 migrateWorkspaces(db);
 import { createPhoneToken } from '../server/mcp/auth.js';
 import { createPhoneMcpHandler } from '../server/phone/mcp.js';
-import { phoneBridgeConfig, createPhoneBridgeServer, getPhoneBridgeStatus, startPhoneBridge, stopPhoneBridge, BRIDGE_TIMEOUTS } from '../server/phone/bridge.js';
+import { phoneBridgeConfig, createPhoneBridgeServer, createRefusalLog, getPhoneBridgeStatus, startPhoneBridge, stopPhoneBridge, BRIDGE_TIMEOUTS } from '../server/phone/bridge.js';
 
 const TAIL = {
   tailscale: [{ family: 'IPv4', address: '100.101.102.103' }],
@@ -143,7 +143,8 @@ test('auth before body: no valid phone token is a 401 and the body is never read
   let reached = 0;
   const records = [];
   const handler = async (_req, res) => { reached++; res.status(200).json({}); };
-  const s = await listen(createPhoneBridgeServer({ handler, record: (k, d) => records.push(d.reason), verify: GOOD }));
+  const srv = createPhoneBridgeServer({ handler, record: (k, d) => records.push(d), verify: GOOD });
+  const s = await listen(srv);
   try {
     // no token + garbage body -> 401, not 400
     const g = await fetch(s.base + '/mcp', { method: 'POST', body: '{garbage' });
@@ -170,7 +171,14 @@ test('auth before body: no valid phone token is a 401 and the body is never read
     assert.ok(Date.now() - t0 < 2000, 'answered without waiting for the body');
     assert.equal(reached, 0);
     await new Promise(r => setTimeout(r, 20));
-    assert.deepEqual(records, ['unauthorized', 'unauthorized', 'unauthorized']);
+    // three refusals, same reason and remote, within a minute: one ledger row now, the rest counted into one summary
+    assert.deepEqual(records.map(d => d.reason), ['unauthorized']);
+    srv.flushRefusals(true);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(records.length, 2);
+    assert.equal(records[1].reason, 'unauthorized');
+    assert.equal(records[1].count, 2);
+    assert.match(records[1].remote, /127\.0\.0\.1/);
   } finally { await s.close(); }
 });
 
@@ -228,4 +236,31 @@ test('end to end: real phone token, real handler — initialize, initialized, to
     assert.equal(r2.duplicate, true);
     assert.equal(r2.id, id);
   } finally { await s.close(); }
+});
+
+test('refusal log: one row per reason + remote per minute, then a summary with the count (finding 7)', async () => {
+  const rows = [];
+  let t = 1_000_000;
+  const log = createRefusalLog((kind, data, source) => rows.push({ kind, data, source }), { windowMs: 60_000, now: () => t, maxKeys: 3 });
+  const settle = () => new Promise(r => setTimeout(r, 5));
+  for (let i = 0; i < 50; i++) log.refused('unauthorized', '100.1.1.1');
+  log.refused('not_found', '100.1.1.1');
+  log.refused('unauthorized', '100.2.2.2');
+  await settle();
+  assert.deepEqual(rows.map(r => [r.data.reason, r.data.remote]), [['unauthorized', '100.1.1.1'], ['not_found', '100.1.1.1'], ['unauthorized', '100.2.2.2']]);
+  assert.ok(rows.every(r => r.kind === 'phone.refused' && r.source === 'phone'));
+  t += 30_000; log.flush(); await settle();
+  assert.equal(rows.length, 3, 'nothing is summarised before its minute is over');
+  t += 31_000; log.refused('unauthorized', '100.1.1.1'); await settle();
+  // the old minute's 49 extra refusals are summarised, and a new minute starts with its own row
+  assert.deepEqual(rows[3].data, { reason: 'unauthorized', remote: '100.1.1.1', count: 49, windowStart: 1_000_000, windowEnd: t });
+  assert.deepEqual(rows[4].data, { reason: 'unauthorized', remote: '100.1.1.1' });
+  // windows with nothing extra end without a summary; a full table counts into one catch-all row
+  log.flush(true); await settle();
+  assert.equal(rows.length, 5);
+  for (const ip of ['10.0.0.1', '10.0.0.2', '10.0.0.3', '10.0.0.4', '10.0.0.5']) log.refused('bad_json', ip);
+  await settle();
+  assert.deepEqual(rows.slice(5).map(r => r.data.remote), ['10.0.0.1', '10.0.0.2', '10.0.0.3', 'many']);
+  log.flush(true); await settle();
+  assert.deepEqual(rows.at(-1).data, { reason: 'bad_json', remote: 'many', count: 1, windowStart: t, windowEnd: t });
 });
