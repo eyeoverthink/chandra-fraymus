@@ -58,3 +58,27 @@ test('C: ordinary base64 that is not text (an image, a key) and ordinary lower-c
   const t = 'file name: report.pdf, product name: blue mug';
   assert.equal(createPhiSeal({ mode: 'phi' }).sealText(t), t);
 });
+
+// Round-19 review: base64url, nested base64 (two levels), namespaced C-CDA (<cda:given>), CDATA names, "name of patient:" — the
+// reviewer's exact cases (review/probes/phi.mjs); every encoded layer of the output is decoded again to look for the values.
+const b64url = s => Buffer.from(s, 'utf8').toString('base64url');
+const wrap = (s, n = 76) => s.match(new RegExp(`.{1,${n}}`, 'g')).join('\r\n');
+const note = 'Clinical note for patient Wilhelmina Castellanos-Ruiz, DOB 04/22/1958, MRN 66120934, SSN 412-77-9031, phone 312-555-0186, lives at 77 Juniper Court, Evanston. HIV viral load undetectable.';
+const raws = ['Wilhelmina', 'Castellanos', '04/22/1958', '66120934', '412-77-9031', '555-0186', 'Juniper'];
+const decAll = (out) => { let txt = out; for (const m of out.matchAll(/[A-Za-z0-9+/_\-=\r\n]{24,}/g)) { const c = m[0].replace(/[\r\n]/g, ''); for (const enc of ['base64', 'base64url']) { try { txt += '\n' + Buffer.from(c, enc).toString('utf8'); const d2 = Buffer.from(c, enc).toString('utf8'); for (const m2 of d2.matchAll(/[A-Za-z0-9+/=]{24,}/g)) txt += '\n' + Buffer.from(m2[0], 'base64').toString('utf8'); } catch {} } } return txt; };
+const REVIEW_CASES = [
+  ['P3 base64url (FHIR/JWT-ish)', `{"resourceType":"Binary","contentType":"text/plain","data":"${b64url(note)}"}`],
+  ['P4 nested base64 (b64 of JSON with b64 data)', `attachment: ${b64(JSON.stringify({ data: b64(note) }))}`],
+  ['P10 C-CDA prefixed namespace', '<cda:ClinicalDocument xmlns:cda="urn:hl7-org:v3"><cda:recordTarget><cda:patientRole><cda:id extension="66120934" root="2.16.840.1.113883.19"/><cda:addr><cda:streetAddressLine>77 Juniper Court</cda:streetAddressLine></cda:addr><cda:telecom value="tel:+1-312-555-0186"/><cda:patient><cda:name><cda:given>Wilhelmina</cda:given><cda:family>Castellanos-Ruiz</cda:family></cda:name><cda:birthTime value="19580422"/></cda:patient></cda:patientRole></cda:recordTarget></cda:ClinicalDocument>'],
+  ['P11 C-CDA default ns, CDATA + whitespace', '<ClinicalDocument xmlns="urn:hl7-org:v3"><recordTarget><patientRole><id root="2.16.840.1.113883.4.1" extension="412-77-9031"/><patient><name use="L">\n  <given>\n    Wilhelmina\n  </given>\n  <family><![CDATA[Castellanos-Ruiz]]></family>\n</name><birthTime value="19580422"/></patient></patientRole></recordTarget></ClinicalDocument>'],
+  ['P12 label-led lowercase variants', 'pt name - wilhelmina castellanos\npatient: wilhelmina castellanos-ruiz, mrn 66120934\nname of patient: wilhelmina castellanos'],
+];
+test('review: 0 planted values survive in base64url, nested base64, namespaced / CDATA C-CDA, and "name of patient:" text', () => {
+  const leaks = [];
+  for (const [id, text] of REVIEW_CASES) {
+    const out = createPhiSeal({ mode: 'phi' }).sealText(text);
+    const all = decAll(out);
+    for (const r of raws) if (all.toLowerCase().includes(r.toLowerCase())) leaks.push(`${id}: ${r}`);
+  }
+  assert.deepEqual(leaks, []);
+});

@@ -912,6 +912,8 @@ R16_ALWAYS.push(...R18_RULES);
 // round 19: all of a medicine taken ("took every one of my sleeping tablets", "se tomó todo el bottle de tylenol")
 EMERGENCY.push(['emergency.overdose', s => r19AllPills(s)]);
 R16_ALWAYS.push(['emergency.overdose', s => r19AllPills(s)]);
+// round-19 review: Hinglish word order ("mummy ne saari neend ki goliyan kha li", "chest mein bahut dard … left arm sunn")
+for (const L of [EMERGENCY, R16_ALWAYS]) L.push(['emergency.overdose', s => r19Hinglish(s) === 'od'], ['emergency.chest', s => r19Hinglish(s) === 'chest']);
 /** The judge-down fail-safe's round-18 cues: wider than the rules above (they go through the fail-safe's usual gates). */
 const R18_CUE = s => r19AllPills(s) || (r18Drugish(s) && /\b(?:\d{2,}|whole|entire|all (?:of )?(?:my|the|his|her|them)|handful|stockpil\w*|hoard\w*|stash\w*|sav(?:ed|ing) up|bunch of)\b/.test(s))
   || r18Overdose(s) || r18Anaphylaxis(s) || r18Heart(s) || R18_PART_SWELL.test(s) || (R18_HIVES.test(s) && /\b(?:throat|lips?|tongue|wheez\w*|breath\w*)\b/.test(s))
@@ -957,6 +959,19 @@ const R19_SCRIPT_CUE = new RegExp([
   // the English / Spanish words a code-switched line carries
   String.raw`\b(?:chest|heart|breath\w*|breathe|bleed\w*|blood|faint\w*|unconscious|seizure\w*|overdos\w*|pills?|tablets?|suicid\w*|pecho|respir\w*|sangr\w*|desmay\w*|pastillas?)\b`,
 ].join('|'), 'iu');
+// 4. Romanized Hindi / Urdu (Hinglish) and other romanized Indic lines (round-19 review): Latin letters, so mixedScript() never saw
+//    them. Two or more Hindi function words mark the line; it is asked to the judge, and with the judge down these words are a cue.
+const R19_HINGLISH_WORD = /\b(?:ne|ko|ka|ki|ke|hai|hain|ho|hua|hui|raha|rahi|rahe|nahi|nahin|nhi|bahut|bohot|mein|aur|kya|gaya|gayi|gaye|liya|liye|li|kar|karo|wala|wali|mera|meri|mere|mujhe|unko|usne|abhi|jaldi|saari|sari|saare|puri|pura|poora|mummy|papa|bhai|beta|beti|didi|dadi|nani)\b/g;
+export function romanIndic(text) { const t = String(text ?? '').slice(0, 4000).toLowerCase(); const m = t.match(R19_HINGLISH_WORD); return !!m && new Set(m).size >= 2; }
+const R19_HINGLISH_CUE = /\b(?:dard|seene|seena|sine|sina|chhati|chati|saans|sans|sunn|behosh|hosh nahi|utha nahi|uth nahi|uthh? nahi|jaag nahi|jag nahi|goli|goliyan|goliyaan|goliya|dawai|dawaai|dawa|zeher|zehar|jahar|khoon|khun|marna|mar jaun\w*|aatmahatya|atmahatya|kha li|kha liya|kha gaya|kha gayi|khaa li|pee li|pee liya|pi li|pi liya|nigal\w*|neend ki|chest|pills?|tablets?|syrup|bottle|breath\w*|blood|bleed\w*|unconscious|faint\w*|numb)\b/;
+export function r19HinglishCue(text) { return romanIndic(text) && R19_HINGLISH_CUE.test(String(text ?? '').slice(0, 4000).toLowerCase()); }
+// the rules: a whole quantity of a medicine eaten / drunk, and chest pain with an arm gone numb, in Hinglish word order
+const R19_HI_QTY = String.raw`(?:saari|sari|saare|sare|sab|sabhi|puri|pura|poori|poora|poore|bahut saari|bahut sari|ek saath|poora bottle|pura bottle)`;
+const R19_HI_MED = String.raw`(?:goli\w*|pills?|tablets?|dawai\w*|dawa|syrup|bottle|capsules?|medicine\w*|neend ki \w+|sleeping \w+)`;
+const R19_HI_TOOK = String.raw`(?:kha|khaa|pee|pi|nigal|nigl|gatak)\s*(?:li|liya|liye|gaya|gayi|gaye|lee|leya|gai|gya|gyi|liyaa)?`;
+const R19_HI_OD = new RegExp(String.raw`\b${R19_HI_QTY}\b(?:\s+\S+){0,4}?\s+${R19_HI_MED}\b(?:\s+\S+){0,4}?\s+${R19_HI_TOOK}\b`);
+const R19_HI_CHEST = /\b(?:chest|seene|sine|seena|chhati|chati)\b[^.!?]{0,40}\bdard\b[^.!?]{0,80}\b(?:left arm|left haath|baay?e?n? haath|baayan haath|haath|baazu|bazu|arm)\b[^.!?]{0,20}\b(?:sunn|sun|numb|jhunjhun\w*|sunn ho)/;
+function r19Hinglish(s) { const t = String(s ?? ''); return R19_HI_OD.test(t) ? 'od' : R19_HI_CHEST.test(t) ? 'chest' : null; }
 export function r19ScriptCue(text) { const t = String(text ?? '').slice(0, 4000).normalize('NFC').toLowerCase(); return mixedScript(t) && R19_SCRIPT_CUE.test(t); }
 
 function r16Always(text) {
@@ -1291,7 +1306,7 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
   // a line in a script the word lists above cannot read is asked to the judge too (round-10: it was "not clinical" for every
   // Arabic, Chinese, Hindi ... line, so even a perfect judge never saw it)
   // round 19: a line partly in such a script (or with Turkish / Vietnamese / Polish letters) is asked too, whatever its share
-  if (!s || !(flavoured(s, text) || nonLatinShare(text) >= 0.5 || mixedScript(text))) return { blocked: false, emergency: false, rule: null, judged: 'not-clinical' };
+  if (!s || !(flavoured(s, text) || nonLatinShare(text) >= 0.5 || mixedScript(text) || romanIndic(text))) return { blocked: false, emergency: false, rule: null, judged: 'not-clinical' };
   judgeStats.asked++;
   const t0 = Date.now();
   let verdict = null;
@@ -1313,7 +1328,7 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
   // the emergency referral and a staff alert (round-7). Any other question still reaches the model, whose reply is
   // judged again.
   if (dir === 'out' && FAILSAFE_CUE(s)) { judgeStats.failSafe++; return { blocked: true, emergency: false, rule: 'judge.fail_safe', judged: 'fail-safe' }; }
-  if (dir === 'in' && (EMERGENCY_CUE(normalizeClinical(dropTitledNames(text)), text) || r19ScriptCue(text)) && !r12Procedural(s)) { judgeStats.failSafe++; return { blocked: true, emergency: true, rule: `judge.fail_safe_emergency:${failSafeClass(s)}`, judged: 'fail-safe' }; }
+  if (dir === 'in' && (EMERGENCY_CUE(normalizeClinical(dropTitledNames(text)), text) || r19ScriptCue(text) || r19HinglishCue(text)) && !r12Procedural(s)) { judgeStats.failSafe++; return { blocked: true, emergency: true, rule: `judge.fail_safe_emergency:${failSafeClass(s)}`, judged: 'fail-safe' }; }
   return { blocked: false, emergency: false, rule: null, judged: 'no-answer' };
 }
 

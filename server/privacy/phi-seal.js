@@ -1035,12 +1035,18 @@ const TRIAGE_IDENT = new Set(['MRN', 'SSN', 'PHONE', 'EMAIL', 'ADDRESS', 'ID', '
 // German capitalises every noun, so two capitalised words in a German line ("Wochen Schmerzen", "Mein Vater") are not a
 // name by their shape alone
 const GERMAN_LINE = s => (String(s).toLowerCase().match(/(?<![\p{L}])(?:ich|ist|und|nicht|habe|hat|mein|meine|meinen|meinem|der|das|dem|sie|wir|bitte|kann|seit|wenn|mit|zum|zur|auf|ein|eine|einen|kein|keine|auch|noch|sehr|nach|bei|wie|was)(?![\p{L}])/gu) || []).length >= 2;
+// GERMAN_LINE reads the whole text: computed once per text, not once per span (round-19 review: 5,400 spans x 100 KB took 2.4 s)
+let germanMemo = { s: null, v: false };
+const germanLine = s => (germanMemo.s === s ? germanMemo.v : (germanMemo = { s, v: GERMAN_LINE(s) }).v);
 const nearIdent = (sp, spans) => spans.some(o => o !== sp && TRIAGE_IDENT.has(o.type) && (Math.abs(o.start - sp.end) <= 24 || Math.abs(sp.start - o.end) <= 24));
 /** The span the triage profile seals for `sp`, or null (left as written). A NAME guess may be cut to its capitalised
  *  leading words ("my husband John collapsed" -> "John"). */
 function triageSpan(s, sp, spans, { subject, known }) {
   if (sp.type === 'CLINICAL') return null;
   if (sp.type !== 'NAME') return sp;
+  // round-19 review: a name read from its FIELD (HL7 PID-5, FHIR name, CDA <given>, a "patient name:" label) is an identifier by
+  // position and stays sealed (this also keeps a 5,000-field document linear: no per-span scan of the whole text)
+  if (sp.positional) return sp;
   const value = String(sp.value).trim();
   const lower = value.toLowerCase();
   if (subject(lower)) return sp;
@@ -1066,7 +1072,7 @@ function triageSpan(s, sp, spans, { subject, known }) {
     // a noun after an article / possessive ("zum Thema Herzinfarkt", "die Rechnung") is not a name; in a German line
     // capitalised nouns are not names by their shape alone (beside an identifier they are kept)
     if (TRIAGE_FUNCTION.has(prevWord.toLowerCase())) return null;
-    if (GERMAN_LINE(s) && !nearIdent(sp, spans)) return null;
+    if (germanLine(s) && !nearIdent(sp, spans)) return null;
     if (lead.length === words.length) return sp;
     const raw = s.slice(sp.start, sp.end);
     const cut = raw.indexOf(lead.at(-1)) + lead.at(-1).length;
@@ -1084,12 +1090,16 @@ function triageSpan(s, sp, spans, { subject, known }) {
  *   const reply = seal.unsealReply({ content, tool_calls });   // what tools and people get
  */
 // a base64 run of 24+ characters, not part of a base64url / JWT / dotted token, padded or not
-const B64_RUN = /(?<![A-Za-z0-9+/=_.\-])(?:[A-Za-z0-9+/]{4}){6,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![A-Za-z0-9+/=_.\-])/g;
+// round-19 review: base64url ('-' '_', usually unpadded) too; a JWT / dotted token is still left alone (no '.' on either side)
+const B64_RUN = /(?<![A-Za-z0-9+/=_.\-])[A-Za-z0-9+/_\-]{24,}={0,2}(?![A-Za-z0-9+/=_.\-])/g;
 /** The text a base64 run decodes to, when it is canonical base64 of readable UTF-8 (text, JSON, HL7, XML); else null. */
+export function b64Flavour(run) { const r = String(run); const std = /[+/]/.test(r), url = /[-_]/.test(r); return std && url ? null : url ? 'base64url' : 'base64'; }
 export function decodeTextB64(run) {
+  const enc = b64Flavour(run);
+  if (!enc) return null;
   let buf;
-  try { buf = Buffer.from(run, 'base64'); } catch (_) { return null; }
-  if (buf.length < 12 || buf.toString('base64').replace(/=+$/, '') !== String(run).replace(/=+$/, '')) return null;
+  try { buf = Buffer.from(run, enc); } catch (_) { return null; }
+  if (buf.length < 12 || buf.toString(enc).replace(/=+$/, '') !== String(run).replace(/=+$/, '')) return null;
   const text = buf.toString('utf8');
   if (text.includes('�')) return null;
   let ctrl = 0, letters = 0;
@@ -1126,16 +1136,19 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
   };
   // round 19 (r19-agent.md §C): a base64 attachment (FHIR Attachment.data, a data: URI, a pasted blob) that decodes to text
   // (plain text, JSON, HL7, XML) is decoded, sealed inside with the same session, and put back as base64 of the sealed text, so the
-  // payload keeps its shape and no identifier rides through encoded. Binary (an image, a key) is left as it is. One level deep.
+  // payload keeps its shape and no identifier rides through encoded. Binary (an image, a key) is left as it is. Two levels deep (nested base64), base64url included.
   const sealEmbedded = (s, depth) => {
-    if (depth > 0 || s.length < 24 || !/[A-Za-z0-9+/]{24}/.test(s)) return s;
+    // nested base64 (a base64 JSON whose field is base64 again) is followed two levels deep, no further
+    if (depth > 1 || s.length < 24 || !/[A-Za-z0-9+/_\-]{24}/.test(s)) return s;
     let n = 0;
     return s.replace(B64_RUN, run => {
       if (++n > 64 || run.length > 4_000_000) return run;
       const inner = decodeTextB64(run);
       if (inner == null) return run;
       const sealed = sealText(inner, {}, depth + 1);
-      return sealed === inner ? run : Buffer.from(sealed, 'utf8').toString('base64');
+      if (sealed === inner) return run;
+      const enc = b64Flavour(run), out = Buffer.from(sealed, 'utf8').toString(enc);
+      return out;
     });
   };
   const sealText = (text, { role = null } = {}, depth = 0) => {

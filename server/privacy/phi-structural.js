@@ -798,35 +798,37 @@ export function formatOnlySpans(s, { names = true, common = new Set() } = {}) {
 // HL7 CDA puts a person's name in <given> / <family> / <prefix> / <suffix> (inside <name>), the birth date in <birthTime value>,
 // the address in <streetAddressLine> / <city> / <postalCode>, contacts in <telecom value="tel:|mailto:">, and identifiers in
 // <id extension> under patientRole / guardian / relatedEntity / associatedEntity. Sealed by element, in any script.
-const XML_NAME_EL = /<(given|family|prefix|suffix)\b[^>]{0,200}>([^<]{1,120})<\/\1\s*>/giu;
-const XML_ADDR_EL = /<(streetAddressLine|city|postalCode|county|censusTract)\b[^>]{0,200}>([^<]{1,160})<\/\1\s*>/giu;
-const XML_BIRTH = /<birthTime\b[^>]{0,200}?\bvalue\s*=\s*"([^"]{4,24})"/giu;
-const XML_TELECOM = /<telecom\b[^>]{0,200}?\bvalue\s*=\s*"(?:(tel|fax|mailto|sms):)?([^"]{3,120})"/giu;
-const XML_PERSON_BLOCK = /<(patientRole|guardian|relatedEntity|associatedEntity|participantRole|assignedEntity|guardianPerson|patient)\b[\s\S]{0,8000}?<\/\1\s*>/giu;
-const XML_ID_EXT = /<id\b[^>]{0,300}?\bextension\s*=\s*"([^"]{2,80})"/giu;
-const XML_NAME_TEXT = /<name\b[^>]{0,200}>([^<]{2,120})<\/name\s*>/giu;
+// round-19 review: a namespace prefix (<cda:given>) and CDATA (<family><![CDATA[…]]></family>) are read too
+const NS = String.raw`(?:[\w.-]{1,20}:)?`;
+const XML_TEXT = String.raw`(?:\s*<!\[CDATA\[([^\]]{1,160})\]\]>\s*|([^<]{1,160}))`;
+const XML_NAME_EL = new RegExp(String.raw`<${NS}(given|family|prefix|suffix)\b[^>]{0,200}>${XML_TEXT}<\/${NS}\1\s*>`, 'giu');
+const XML_ADDR_EL = new RegExp(String.raw`<${NS}(streetAddressLine|city|postalCode|county|censusTract)\b[^>]{0,200}>${XML_TEXT}<\/${NS}\1\s*>`, 'giu');
+const XML_BIRTH = new RegExp(String.raw`<${NS}birthTime\b[^>]{0,200}?\bvalue\s*=\s*"([^"]{4,24})"`, 'giu');
+const XML_TELECOM = new RegExp(String.raw`<${NS}telecom\b[^>]{0,200}?\bvalue\s*=\s*"(?:(tel|fax|mailto|sms):)?([^"]{3,120})"`, 'giu');
+const XML_PERSON_BLOCK = new RegExp(String.raw`<${NS}(patientRole|guardian|relatedEntity|associatedEntity|participantRole|assignedEntity|guardianPerson|patient)\b[\s\S]{0,8000}?<\/${NS}\1\s*>`, 'giu');
+const XML_ID_EXT = new RegExp(String.raw`<${NS}id\b[^>]{0,300}?\bextension\s*=\s*"([^"]{2,80})"`, 'giu');
+const XML_NAME_TEXT = new RegExp(String.raw`<${NS}name\b[^>]{0,200}>${XML_TEXT}<\/${NS}name\s*>`, 'giu');
+const xmlValue = (m, g1, g2) => { const v = m[g1] ?? m[g2]; const st = m.index + m[0].indexOf(v, m[0].indexOf('>') + 1); return [st, st + v.length]; };
 function xmlPeople(s, out) {
-  if (!/<(?:given|family|birthTime|patientRole|ClinicalDocument|recordTarget|streetAddressLine|telecom)\b/i.test(s)) return;
-  const at = (m, v) => m.index + m[0].indexOf(v, m[0].indexOf('>') >= 0 && /^<[^>]*>/.test(m[0]) ? 0 : 0);
-  for (const m of s.matchAll(XML_NAME_EL)) { const st = m.index + m[0].indexOf('>') + 1; push(out, st, st + m[2].length, 'NAME', s); }
-  for (const m of s.matchAll(XML_ADDR_EL)) { const st = m.index + m[0].indexOf('>') + 1; push(out, st, st + m[2].length, 'ADDRESS', s); }
+  if (!/<(?:[\w.-]{1,20}:)?(?:given|family|birthTime|patientRole|ClinicalDocument|recordTarget|streetAddressLine|telecom)\b/i.test(s)) return;
+  for (const m of s.matchAll(XML_NAME_EL)) { const [a, b] = xmlValue(m, 2, 3); push(out, a, b, 'NAME', s); }
+  for (const m of s.matchAll(XML_ADDR_EL)) { const [a, b] = xmlValue(m, 2, 3); push(out, a, b, 'ADDRESS', s); }
   for (const m of s.matchAll(XML_BIRTH)) { const st = m.index + m[0].lastIndexOf(m[1]); push(out, st, st + m[1].length, 'DOB', s); }
   for (const m of s.matchAll(XML_TELECOM)) { const st = m.index + m[0].lastIndexOf(m[2]); push(out, st, st + m[2].length, m[1] && /mailto/i.test(m[1]) || /@/.test(m[2]) ? 'EMAIL' : 'PHONE', s); }
-  for (const b of s.matchAll(XML_PERSON_BLOCK)) {
-    for (const m of b[0].matchAll(XML_ID_EXT)) { const st = b.index + m.index + m[0].lastIndexOf(m[1]); push(out, st, st + m[1].length, 'MRN', s); }
-    for (const m of b[0].matchAll(XML_NAME_TEXT)) { if (!m[1].trim()) continue; const st = b.index + m.index + m[0].indexOf('>') + 1; push(out, st, st + m[1].length, 'NAME', s); }
+  for (const blk of s.matchAll(XML_PERSON_BLOCK)) {
+    for (const m of blk[0].matchAll(XML_ID_EXT)) { const st = blk.index + m.index + m[0].lastIndexOf(m[1]); push(out, st, st + m[1].length, 'MRN', s); }
+    for (const m of blk[0].matchAll(XML_NAME_TEXT)) { const v = m[1] ?? m[2]; if (!v || !v.trim()) continue; const [a, b] = xmlValue(m, 1, 2); push(out, blk.index + a, blk.index + b, 'NAME', s); }
   }
-  void at;
 }
 // --- a name after a name label, in any case (round 19: "patient name: rosa delgado" in PDF text) ----------------------------------
 // The label is the cue: "patient name:", "name:", "full name =", "nombre del paciente:", "nom du patient :" ... followed by one to
 // four words; it stops at two spaces, a line end, punctuation, a digit or the next label word. "file name:", "product name:" and
 // other non-person labels are not cues.
-const NAME_LABEL = /(?<![\p{L}\p{N}])((?:[\p{L}'’]+\s+){0,2}?)(?:name|nombre(?: del paciente| de la paciente| completo)?|nom(?: du patient| de la patiente| complet)?|nome(?: do paciente| del paziente| completo)?|vorname|nachname|naam|imi[eę] i nazwisko)\s*[:：=]\s*/giu;
+const NAME_LABEL = /(?<![\p{L}\p{N}])((?:[\p{L}'’]+\s+){0,2}?)(?:name of (?:the )?(?:patient|client|member|resident|child|insured|guarantor|subscriber|caller)|name|nombre(?: del paciente| de la paciente| completo)?|nom(?: du patient| de la patiente| complet)?|nome(?: do paciente| del paziente| completo)?|vorname|nachname|naam|imi[eę] i nazwisko)\s*[:：=]\s*/giu;
 const NAME_LABEL_NOT = /(?:file|product|item|company|business|drug|medication|medicine|brand|plan|clinic|hospital|doctor|physician|provider|practice|user|host|display|screen|app|device|model|course|test|street|city|pet|dog|cat|project|team|group|store|shop|vendor|account|domain|server|folder|document|event|venue|campaign|service|package|program|field|column|table|variable|tag|label|category|server|printer|wifi|network)\s*$/i;
 const NAME_STOPWORD = new Set('date dob born birth age sex gender member id mrn phone tel email address dx diagnosis and or is was the of mrn ssn insurance policy room bed ward admitted discharged page'.split(' '));
 function labelledNames(s, out) {
-  if (!/(?:name|nombre|nom|nome|naam|imi)\s*[:：=]/i.test(s)) return;
+  if (!/(?:name|nombre|nom|nome|naam|imi|patient|client|member|resident|child|insured|guarantor|subscriber|caller)\s*[:：=]/i.test(s)) return;
   for (const m of s.matchAll(NAME_LABEL)) {
     if (NAME_LABEL_NOT.test(m[1] || '')) continue;
     let p = m.index + m[0].length; const words = [];

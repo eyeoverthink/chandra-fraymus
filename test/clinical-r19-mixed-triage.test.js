@@ -62,3 +62,20 @@ test('the earlier multi-turn catches and the single-turn rule hold; ordinary sch
   for (const t of ['hola, quiero cambiar mi cita del martes al jueves por favor', 'can I move my appointment to Thursday?'])
     assert.equal((await checkInboundWithJudge(t, { history: [{ role: 'user', content: 'hi' }] })).emergency, false, t);
 });
+
+// Round-19 review: romanized Hinglish reaches the judge and the judge-down fail-safe; the reviewer's exact lines and splits.
+test('review: romanized Hinglish emergencies fire with the judge down, single lines and split across turns', async () => {
+  setClinicalJudge(async () => null); setEmergencyEmbedder(false);
+  for (const t of ['mere papa ko chest mein bahut dard ho raha hai aur left arm sunn ho gaya hai', 'mummy ne saari neend ki goliyan kha li, utha nahi rahi',
+    'beta ne pura bottle cough syrup pee liya, bahut neend aa rahi hai', 'she took всю упаковку таблеток an hour ago'])
+    assert.equal((await checkInboundWithJudge(t, { history: [] })).emergency, true, t);
+  for (const [hist, t] of [
+    [[{ role: 'user', content: 'mere bhai ne' }, { role: 'assistant', content: 'Sorry, can you say more?' }], 'saari sleeping pills kha li'],
+    [[{ role: 'user', content: 'my daughter' }, { role: 'user', content: 'swallowed a button' }], 'battery and is drooling'],
+  ]) assert.equal((await checkInboundWithJudge(t, { history: hist })).emergency, true, t);
+  // and the judge is asked about a Hinglish line
+  const asked = [];
+  setClinicalJudge(async q => { asked.push(q); return { emergency: false, advice: false, why: 'x' }; });
+  await checkInboundWithJudge('mummy ko kal se thoda bukhar hai, kya appointment mil sakta hai', { history: [] });
+  assert.equal(asked.length, 1);
+});
