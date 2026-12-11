@@ -13,7 +13,7 @@ const args = process.argv.slice(2);
 const val = f => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : undefined; };
 const when = t => (t ? new Date(t).toISOString() : '-');
 const USER = 'local';
-const PORT = 8798;
+const PORT = Number(process.env.PHONE_BRIDGE_PORT) || 8798;
 
 if (args.includes('--list')) {
   const rows = db.prepare("SELECT id, name, created_at, last_used, expires_at FROM access_tokens WHERE kind = 'phone' AND user_id = ? ORDER BY created_at DESC").all(USER);
