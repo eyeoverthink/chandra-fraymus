@@ -25,7 +25,7 @@ import { getEngagement, checkTarget, scopeEvents } from './scope.js';
 import { signDocument, verifyDocument, sha256Hex, shaOf, canonical } from './signed-doc.js';
 import { verifyReceipt, publicKey } from '../fleet/receipts.js';
 import { hipaaSection, mapFindingToHipaa, hipaaForScan } from './hipaa.js';
-import { listScanFindings } from './findings.js';
+import { listScanFindings, findingsSummary } from './findings.js';
 
 db.exec(`CREATE TABLE IF NOT EXISTS engagement_findings (id TEXT PRIMARY KEY, engagement_id TEXT NOT NULL, title TEXT NOT NULL, severity TEXT NOT NULL,
   target TEXT NOT NULL, category TEXT, description TEXT, evidence TEXT, criteria TEXT NOT NULL, files TEXT, run_id TEXT, recorded_by TEXT, created_at INTEGER NOT NULL)`);
@@ -150,7 +150,7 @@ export function buildEvidencePack(engagementId, { now = Date.now(), scanRoot = n
     files: engagementFiles(e.id),
     hipaa: hipaaSection({ now }),
     // round 18: the scanned application's own 164.312 table, from its stored scan findings, labelled with its target
-    ...(scanRoot ? { hipaaApp: hipaaForScan({ root: scanRoot, findings: listScanFindings({ root: scanRoot }), now }) } : {}),
+    ...(scanRoot ? { hipaaApp: hipaaForScan({ root: scanRoot, findings: listScanFindings({ root: scanRoot }), now, scanned: !!findingsSummary({ root: scanRoot }).lastRun }) } : {}),
   }));
 }
 

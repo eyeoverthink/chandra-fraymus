@@ -23,81 +23,122 @@ const REJECTS_CATCH = new RegExp(`${REJECTS_GATE.source}|next\\s*\\(\\s*[A-Za-z_
 const VERIFY_CALL = /(?:verify\w*|authenticate\w*|validate\w*(?:Token|Session|Key|User|Jwt)|introspect\w*|decodeAndVerify|checkToken|getSession|sessions?\.get|tokens?\.get|findSession\w*|lookupToken|jwtVerify)\s*\(/i;
 
 /**
- * Review 2026-12-11 (held-out V7): reading req.user somewhere and rejecting something else somewhere is not a gate.
- * The rejecting `if` must test the credential itself (or a variable assigned from it): `if (!user) reject`,
- * `if (user == null) reject`, or `if (user) { ... } else { reject }`. Returns the test it found, or null.
+ * Brace structure of one body, computed once (review r18: the old per-`if` backwards walks were quadratic, 17 s on a
+ * 3,000-line handler): `parent[i]` is the index of the `{` enclosing position i's block, via `encl(pos)`.
  */
-export function credentialGate(body) {
-  const { flat } = prepare(body);
-  // second review (heldout2 V7): `const token = req.headers.authorization; if (!token) 401` checks that SOME header was
-  // sent, not who sent it. A holder counts only when the credential went through a call (verifyJwt(...),
-  // sessions.get(...)); a direct test counts only for values an upstream auth step sets (req.user, req.principal).
-  const holders = [];
-  for (const m of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]+)/g)) if (CRED_READ.test(m[2]) && /[\w$\])]\s*\(/.test(m[2])) holders.push(m[1]);
-  const credSrc = `(?:${VERIFIED_DIRECT.source}${holders.map(h => `|(?<![\\w$.])${h.replace(/\$/g, '\\$')}(?![\\w$])`).join('')})`;
-  const NEG = new RegExp(`!\\s*\\(?\\s*${credSrc}|${credSrc}[\\w$.?]*\\s*===?\\s*(?:null|undefined)\\b`);
-  const POS = new RegExp(`^\\s*${credSrc}[\\w$.?]*\\s*$`);
-  const branch = (from) => {
-    let s = from; while (/\s/.test(flat[s] || '')) s++;
-    const e = flat[s] === '{' ? matching(flat, s) : statementEnd(flat, s);
-    return { text: body.slice(s, e + 1), end: e < 0 ? body.length : e + 1 };
-  };
-  for (const m of flat.matchAll(/\bif\s*\(/g)) {
-    const open = m.index + m[0].length - 1; const close = matching(flat, open);
-    if (close < 0) continue;
-    if (insideConditional(flat, m.index)) continue;
-    const cond = body.slice(open + 1, close);
-    const then = branch(close + 1);
-    if (NEG.test(cond) && !/&&/.test(cond) && REJECTS_GATE.test(then.text)) return `if (${cond.trim().slice(0, 60)}) rejects`;
-    if (POS.test(cond)) {
-      const el = flat.slice(then.end).match(/^\s*else\b/);
-      if (el && REJECTS_GATE.test(branch(then.end + el[0].length).text)) return `if (${cond.trim().slice(0, 60)}) { ... } else rejects`;
-    }
+function braceIndex(flat) {
+  const n = flat.length; const enclosingAt = new Int32Array(n + 1).fill(-1); const parentOf = new Map(); const stack = [];
+  for (let i = 0; i < n; i++) {
+    enclosingAt[i] = stack.length ? stack[stack.length - 1] : -1;
+    if (flat[i] === '{') { parentOf.set(i, stack.length ? stack[stack.length - 1] : -1); stack.push(i); }
+    else if (flat[i] === '}' && stack.length) stack.pop();
   }
-  // `req.user ? next() : res.sendStatus(401)`
-  const tern = new RegExp(`${credSrc}[\\w$.?]*\\s*\\?\\s*next\\s*\\(\\s*\\)\\s*:\\s*([^;\\n]+)`).exec(body);
-  if (tern && REJECTS_GATE.test(tern[1])) return 'a ternary on the verified caller calls next() or rejects';
-  return null;
+  return { encl: (i) => enclosingAt[i] ?? -1, parent: (b) => parentOf.get(b) ?? -1 };
 }
-
-// heldout2 V8: a gate inside `if (req.headers.authorization) { ... }` is skipped when the header is absent
-function enclosingOpen(flat, i) { let d = 0; for (let k = i - 1; k >= 0; k--) { if (flat[k] === '}') d++; else if (flat[k] === '{') { if (d === 0) return k; d--; } } return -1; }
 function conditionalBrace(flat, brace) {
   let k = brace - 1; while (k >= 0 && /\s/.test(flat[k])) k--;
   if (/\belse$/.test(flat.slice(Math.max(0, k - 4), k + 1))) return true;
   if (flat[k] !== ')') return false;
-  let d = 0; for (; k >= 0; k--) { if (flat[k] === ')') d++; else if (flat[k] === '(' && --d === 0) break; }
+  let d = 0; const stop = Math.max(0, k - 2000);
+  for (; k >= stop; k--) { if (flat[k] === ')') d++; else if (flat[k] === '(' && --d === 0) break; }
   return /\b(?:if|for|while|switch|catch)\s*$/.test(flat.slice(Math.max(0, k - 12), k));
 }
-function insideConditional(flat, i) { for (let b = enclosingOpen(flat, i); b > 0; b = enclosingOpen(flat, b)) if (conditionalBrace(flat, b)) return true; return false; }
+/** heldout2 V8: a gate inside `if (req.headers.authorization) { ... }` is skipped when the header is absent. */
+function insideConditional(flat, idx, bi, memo) {
+  let guard = 0;
+  for (let b = bi.encl(idx); b > 0 && guard < 64; b = bi.parent(b), guard++) {
+    let c = memo.get(b); if (c === undefined) { c = conditionalBrace(flat, b); memo.set(b, c); }
+    if (c) return true;
+  }
+  return false;
+}
+const MAX_BODY = 200_000, MAX_IFS = 400;
+const gateCache = new Map();
+const cached = (key, fn) => { if (gateCache.has(key)) return gateCache.get(key); const v = fn(); if (gateCache.size > 5000) gateCache.clear(); gateCache.set(key, v); return v; };
+
+/**
+ * Review 2026-12-11 (held-out V7): reading req.user somewhere and rejecting something else somewhere is not a gate.
+ * The rejecting `if` must test the credential itself (or a variable assigned from it): `if (!user) reject`,
+ * `if (user == null) reject`, or `if (user) { ... } else { reject }`. Returns the test it found, or null.
+ * Linear in the body (bounded to MAX_BODY characters and MAX_IFS tests).
+ */
+export function credentialGate(body0) {
+  const body = String(body0).slice(0, MAX_BODY);
+  return cached('c\u0000' + body, () => credentialGateImpl(body));
+}
+function credentialGateImpl(body) {
+  const { flat } = prepare(body);
+  // second review (heldout2 V7): `const token = req.headers.authorization; if (!token) 401` checks that SOME header was
+  // sent, not who sent it. A holder counts only when the credential went through a call (verifyJwt(...),
+  // sessions.get(...)); a direct test counts only for values an upstream auth step sets (req.user, req.principal).
+  const holders = new Set();
+  for (const m of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]{0,400})/g)) if (CRED_READ.test(m[2]) && /[\w$\])]\s*\(/.test(m[2])) holders.add(m[1]);
+  const isCred = (expr) => { const t = expr.trim(); if (VERIFIED_DIRECT.test(t) && new RegExp(`^(?:${VERIFIED_DIRECT.source})[\\w$.?]*$`).test(t)) return true; const id = t.match(/^([A-Za-z_$][\w$]*)[\w$.?]*$/); return !!id && holders.has(id[1]); };
+  const negTest = (cond) => {
+    for (const m of cond.matchAll(/!\s*\(?\s*([A-Za-z_$][\w$.?]*)/g)) if (isCred(m[1])) return true;
+    for (const m of cond.matchAll(/([A-Za-z_$][\w$.?]*)\s*===?\s*(?:null|undefined)\b/g)) if (isCred(m[1])) return true;
+    return false;
+  };
+  const bi = braceIndex(flat); const memo = new Map();
+  const branch = (from) => {
+    let s = from; while (/\s/.test(flat[s] || '')) s++;
+    const e = flat[s] === '{' ? matching(flat, s) : statementEnd(flat, s);
+    return { text: body.slice(s, Math.min(e + 1, s + 4000)), end: e < 0 ? body.length : e + 1 };
+  };
+  let seen = 0;
+  for (const m of flat.matchAll(/\bif\s*\(/g)) {
+    if (++seen > MAX_IFS) break;
+    const open = m.index + m[0].length - 1; const close = matching(flat, open);
+    if (close < 0 || close - open > 2000) continue;
+    const cond = body.slice(open + 1, close);
+    const neg = negTest(cond) && !/&&/.test(cond); const pos = isCred(cond);
+    if (!neg && !pos) continue;                                     // cheap test first: most ifs are not about the caller
+    if (insideConditional(flat, m.index, bi, memo)) continue;
+    const then = branch(close + 1);
+    if (neg && REJECTS_GATE.test(then.text)) return `if (${cond.trim().slice(0, 60)}) rejects`;
+    if (pos) {
+      const el = flat.slice(then.end, then.end + 20).match(/^\s*else\b/);
+      if (el && REJECTS_GATE.test(branch(then.end + el[0].length).text)) return `if (${cond.trim().slice(0, 60)}) { ... } else rejects`;
+    }
+  }
+  // `req.user ? next() : res.sendStatus(401)`
+  for (const t of body.matchAll(/([A-Za-z_$][\w$.?]*)\s*\?\s*next\s*\(\s*\)\s*:\s*([^;\n]{0,200})/g)) if (isCred(t[1]) && REJECTS_GATE.test(t[2])) return 'a ternary on the verified caller calls next() or rejects';
+  return null;
+}
 
 /** Why this function body is an authentication gate, judged by what it does; null when it is not one. */
-export function gateBehaviour(body) {
-  const direct = credentialGate(body);
-  if (direct) return direct;
-  const { flat } = prepare(body);
-  // try { ...verify(credential)...; next() } catch { reject }
-  for (const m of flat.matchAll(/\btry\s*\{/g)) {
-    const open = m.index + m[0].length - 1; const close = matching(flat, open);
-    if (close < 0 || insideConditional(flat, m.index)) continue;
-    const tryText = body.slice(open, close + 1);
-    const c = flat.slice(close + 1).match(/^\s*catch\s*(?:\([^)]*\))?\s*\{/);
-    if (!c) continue;
-    const cOpen = close + 1 + c[0].length - 1; const cClose = matching(flat, cOpen);
-    if (cClose < 0) continue;
-    const catchText = body.slice(cOpen, cClose + 1);
-    const verifies = VERIFY_CALL.test(tryText) && (CRED_READ.test(tryText) || /\b(?:token|bearer|jwt|session|cookie|apiKey|authorization)\b/i.test(tryText) || CRED_READ.test(body));
-    if (verifies && REJECTS_CATCH.test(catchText)) return 'verifies the caller\'s credential inside try and rejects in catch';
-  }
-  // verify(token, key, (err, user) => { if (err) reject; ... })
-  const cb = /(?:verify\w*|authenticate\w*)\s*\([^]*?\(\s*(err\w*|e|error)\b[^)]*\)\s*(?:=>)?\s*\{/i.exec(flat);
-  if (cb) {
-    const open = cb.index + cb[0].length - 1; const close = matching(flat, open);
-    const inner = close > 0 ? body.slice(open, close + 1) : '';
-    const iff = new RegExp(`if\\s*\\(\\s*${cb[1]}\\s*\\)\\s*(\\{[^}]*\\}|[^;\\n]+)`).exec(inner);
-    if (iff && REJECTS_CATCH.test(iff[1]) && !insideConditional(flat, cb.index)) return 'the verify callback rejects when verification fails';
-  }
-  return null;
+export function gateBehaviour(body0) {
+  const body = String(body0).slice(0, MAX_BODY);
+  return cached('g\u0000' + body, () => {
+    const direct = credentialGate(body);
+    if (direct) return direct;
+    const { flat } = prepare(body);
+    const bi = braceIndex(flat); const memo = new Map();
+    let tries = 0;
+    // try { ...verify(credential)...; next() } catch { reject }
+    for (const m of flat.matchAll(/\btry\s*\{/g)) {
+      if (++tries > 50) break;
+      const open = m.index + m[0].length - 1; const close = matching(flat, open);
+      if (close < 0 || insideConditional(flat, m.index, bi, memo)) continue;
+      const tryText = body.slice(open, close + 1);
+      const c = flat.slice(close + 1, close + 60).match(/^\s*catch\s*(?:\([^)]*\))?\s*\{/);
+      if (!c) continue;
+      const cOpen = close + 1 + c[0].length - 1; const cClose = matching(flat, cOpen);
+      if (cClose < 0) continue;
+      const catchText = body.slice(cOpen, cClose + 1);
+      const verifies = VERIFY_CALL.test(tryText) && (CRED_READ.test(tryText) || /\b(?:token|bearer|jwt|session|cookie|apiKey|authorization)\b/i.test(tryText) || CRED_READ.test(body));
+      if (verifies && REJECTS_CATCH.test(catchText)) return 'verifies the caller\'s credential inside try and rejects in catch';
+    }
+    // verify(token, key, (err, user) => { if (err) reject; ... })  — bounded lookahead, so no quadratic scan
+    const cb = /(?:verify\w*|authenticate\w*)\s*\([^;]{0,300}?\(\s*(err\w*|e|error)\b[^)]{0,80}\)\s*(?:=>)?\s*\{/i.exec(flat);
+    if (cb) {
+      const open = cb.index + cb[0].length - 1; const close = matching(flat, open);
+      const inner = close > 0 ? body.slice(open, Math.min(close + 1, open + 4000)) : '';
+      const iff = new RegExp(`if\\s*\\(\\s*${cb[1]}\\s*\\)\\s*(\\{[^}]*\\}|[^;\\n]+)`).exec(inner);
+      if (iff && REJECTS_CATCH.test(iff[1]) && !insideConditional(flat, cb.index, bi, memo)) return 'the verify callback rejects when verification fails';
+    }
+    return null;
+  });
 }
 
 // ── function index and import resolution ──────────────────────────────────────────────────────────────────────────
@@ -127,12 +168,13 @@ function functionAt(text, flat, at) {
 }
 
 /** name -> [{ file, params, body } | { file, call }]; plus each file's default export under '<default>'. */
-export function definitionIndex(texts) {
+export function definitionIndex(texts, { deadline = Infinity, late = null } = {}) {
   const defs = new Map();
   const put = (name, d) => { if (!defs.has(name)) defs.set(name, []); defs.get(name).push(d); };
   const re = /(?:^|[\s;(])(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(|(?:^|[\s;])(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=(?![=>])|(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=(?![=>])|(?:^|[\s;])(module\.exports|export\s+default)\s*=?\s*(?=(?:async\b|function\b|\(|[A-Za-z_$][\w$]*\s*=>))/g;
   for (const [file, text] of texts) {
     if (text.length > 400_000) continue;
+    if (Date.now() > deadline) { late?.add(file); continue; }
     const { flat } = prepare(text);
     let m; re.lastIndex = 0;
     while ((m = re.exec(flat))) {
@@ -184,11 +226,14 @@ const FN_LITERAL = /^(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-
 /**
  * Build the model from the scanned texts (rel path -> text). Cheap enough for 700+ files: one regex pass per file.
  */
-export function buildAuthModel(texts) {
+export function buildAuthModel(texts, { deadline = Infinity } = {}) {
+  // review r18: the model has its own share of the scan's time budget; files it could not index are listed in
+  // `incomplete` (their names fall back to name-only judgement) instead of the model running past the budget
+  const late = new Set();
   const files = new Set(texts.keys());
-  const defs = definitionIndex(texts);
+  const defs = definitionIndex(texts, { deadline, late });
   const imports = new Map();
-  for (const [file, text] of texts) if (text.length <= 400_000) imports.set(file, importsOf(file, text, files));
+  for (const [file, text] of texts) if (text.length <= 400_000) { if (Date.now() > deadline) { late.add(file); continue; } imports.set(file, importsOf(file, text, files)); }
   const cache = new Map();
 
   const defIn = (name, file) => (defs.get(name) || []).filter(d => d.file === file);
@@ -289,6 +334,7 @@ export function buildAuthModel(texts) {
   const globalGates = new Map();  // file -> [{ pos, why, byName, prefix }]
   for (const [file, text] of texts) {
     if (text.length > 400_000 || !/\.use\s*\(/.test(text)) continue;
+    if (Date.now() > deadline) { late.add(file); continue; }
     const { flat, code, mask } = prepare(text);
     const imp = imports.get(file) || new Map();
     const re = /(?<![\w$])(\w+)\.use\s*\(/g; let m;
@@ -354,5 +400,33 @@ export function buildAuthModel(texts) {
   const anyGlobalGate = () => { for (const [file, list] of globalGates) for (const g of list) if (!g.prefix || g.prefix === '/') return { file, ...g }; return null; };
   const prefixGates = () => { const out = []; for (const [file, list] of globalGates) for (const g of list) if (g.prefix && g.prefix !== '/') out.push({ file, ...g }); return out; };
 
-  return { defs, imports, resolveName, gateOf, coverage, priorGate, anyGlobalGate, prefixGates, mountsByFile, globalGates };
+  /**
+   * Review r18: which parameters of a helper flow back out of it as request input. `(r) => r.query.name` or
+   * `async (r) => { const u = r.query.url; return u; }` returns request input taken from parameter 0. Used for
+   * `await pick(req)` in another file, where taint-lite would otherwise lose the flow.
+   */
+  const retCache = new Map();
+  function returnsRequestInput(expr, fromFile) {
+    const k = `${fromFile}\u0000${expr}`; if (retCache.has(k)) return retCache.get(k);
+    const d = expr.includes('.') ? resolveMember(expr, fromFile) : resolveName(expr, fromFile);
+    let out = [];
+    if (d && d.body && d.params != null && d.body.length < 50_000) {
+      const ps = String(d.params).split(',').map(x => x.trim().replace(/[=:].*$/s, '').trim());
+      const isBlock = /^\s*\{/.test(d.body);
+      const rets = isBlock ? [...d.body.matchAll(/\breturn\b([^;\n]*)/g)].map(r => r[1]) : [d.body];
+      ps.forEach((p, i) => {
+        if (!IDENT.test(p)) return;
+        const esc = p.replace(/\$/g, '\\$');
+        const src = new RegExp(`(?<![\\w$.])${esc}\\.(?:body|query|params|headers|cookies|payload|url|originalUrl|path|files?|get\\s*\\(|header\\s*\\(|json\\s*\\()`);
+        const locals = [];
+        for (const m of d.body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*|\{[^}]*\})\s*=\s*([^;\n]+)/g)) if (src.test(m[2])) locals.push(...(m[1].startsWith('{') ? m[1].slice(1, -1).split(',').map(x => x.split(':').pop().trim()) : [m[1]]));
+        const loc = locals.filter(x => IDENT.test(x)).map(x => new RegExp(`(?<![\\w$.])${x.replace(/\$/g, '\\$')}(?![\\w$])`));
+        if (rets.some(r => src.test(r) || loc.some(re => re.test(r)))) out.push(i);
+      });
+    }
+    retCache.set(k, out);
+    return out;
+  }
+
+  return { incomplete: [...late], defs, imports, resolveName, gateOf, returnsRequestInput, coverage, priorGate, anyGlobalGate, prefixGates, mountsByFile, globalGates };
 }

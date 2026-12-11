@@ -57,7 +57,7 @@ function Detail({ fp, onChanged }) {
   const load = useCallback(() => api(`/api/security/findings/${fp}`).then(x => { setF(x); setNext(x.status); setNote(''); }).catch(e => setError(e.message)), [fp]);
   useEffect(() => { setSaved(null); setError(null); load(); }, [load]);
   if (!f) return <div style={{ ...box, ...muted }}>{error || 'Loading…'}</div>;
-  const check = saveCheck({ current: f.status, next, note });
+  const check = saveCheck({ current: f.status, next, note, severity: f.originalSeverity || f.severity });
   const likely = isLikelySafe(f);
   const save = async () => {
     setBusy(true); setError(null);

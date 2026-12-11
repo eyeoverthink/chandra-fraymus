@@ -50,6 +50,8 @@ export const RULES = [
     'List the exact origins that may call the API; never combine a wildcard with credentials.', ['cors']),
   R('js/cors-reflected-origin', 'high', 'CWE-942', 'CorsReflectedOrigin', 'The request Origin header is echoed back in Access-Control-Allow-Origin (worst with credentials).',
     'Compare the Origin with an exact allow-list and echo only a listed value; never reflect it with Access-Control-Allow-Credentials: true.', ['cors']),
+  R('js/prototype-pollution', 'high', 'CWE-1321', 'PrototypePollution', 'A request-chosen key writes into an object, or request data is deep-merged, without a __proto__/constructor guard.',
+    'Reject __proto__, constructor and prototype keys, use Map or Object.create(null) for user-keyed data, and use a merge that skips those keys.', ['injection']),
   R('js/directory-listing', 'medium', 'CWE-548', 'DirectoryListing', 'serveIndex exposes a directory listing.',
     'Serve files by exact name from a public folder only; remove directory indexes.', ['exposure']),
   R('express/missing-auth', 'high', 'CWE-306', 'MissingAuth', 'An Express route that writes data has no authentication middleware in its chain.',

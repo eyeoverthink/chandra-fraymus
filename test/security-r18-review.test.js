@@ -85,7 +85,8 @@ test('r18 burying: a critical false positive needs a second, different admin bef
 test('r18 burying: the dashboard model asks for 20 characters and shows the pending state', () => {
   assert.equal(MIN_REASON, 20);
   assert.equal(saveCheck({ current: 'open', next: 'false_positive', note: 'x'.repeat(19) }).ok, false);
-  assert.equal(saveCheck({ current: 'open', next: 'false_positive', note: 'x'.repeat(20) }).ok, true);
+  assert.equal(saveCheck({ current: 'open', next: 'false_positive', note: 'links come only from our own menu' }).ok, true);
+  assert.equal(saveCheck({ current: 'open', next: 'false_positive', note: 'x'.repeat(20) }).ok, false, 'padding is not a reason (review)');
   assert.match(reviewLabel({ status: 'false_positive', reviewState: 'pending', statusBy: 'alice' }), /pending second review/i);
   assert.equal(reviewLabel({ status: 'open' }), '');
   assert.match(cardSummary({ lastRun: { id: 'x' }, byStatus: { open: 1 }, openBySeverity: { critical: 2 }, pendingReview: 1 }), /1 pending second review/);

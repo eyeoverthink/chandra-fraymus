@@ -56,6 +56,22 @@ const isTestName = (name) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(name);
 const isMinName = (name) => /[.-]min\.[cm]?js$/.test(name);
 const isDtsName = (name) => /\.d\.[cm]?ts$/.test(name);
 
+/**
+ * Read a source file as text (review r18): UTF-8 (BOM stripped), UTF-16 LE/BE with a BOM decoded, anything else that
+ * is not text (NUL bytes, mostly replacement or control characters) reported as undecodable, never scanned blind.
+ */
+export function readSource(full) {
+  const buf = readFileSync(full);
+  let text;
+  if (buf[0] === 0xff && buf[1] === 0xfe) text = buf.subarray(2).toString('utf16le');
+  else if (buf[0] === 0xfe && buf[1] === 0xff) { const b = Buffer.from(buf.subarray(2)); b.swap16 && b.length % 2 === 0 ? b.swap16() : null; text = b.toString('utf16le'); }
+  else text = buf.toString('utf8').replace(/^\uFEFF/, '');
+  const sample = text.slice(0, 20000);
+  const bad = (sample.match(/[\u0000-\u0008\u000E-\u001F\uFFFD]/g) || []).length;
+  if (sample.includes('\u0000') || bad > Math.max(4, sample.length * 0.02)) return { error: 'undecodable: binary or an unknown text encoding (not UTF-8 or UTF-16 with a byte-order mark)' };
+  return { text };
+}
+
 /** First bytes of a file (for a shebang). */
 function head(full, n = 200) {
   let fd; try { fd = openSync(full, 'r'); const b = Buffer.alloc(n); const k = readSync(fd, b, 0, n, 0); return b.subarray(0, k).toString('utf8'); } catch { return ''; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* closed */ } }
@@ -88,7 +104,7 @@ export function scriptBlocks(text) {
  */
 export function listFiles(root, { exclude = [], includeTests = false, maxFiles = 20000 } = {}) {
   const excluded = makeExcluder(exclude);
-  const out = []; const skipped = []; let overflow = 0; let stopped = false;
+  const out = []; const skipped = []; let overflow = 0; let stopped = false; // eslint-disable-line no-unused-vars
   const counts = { total: 0, byReason: {}, otherTypes: {}, symlinks: 0, tooLarge: 0, excluded: 0 };
   const skip = (rel, reason, kind = 'file', key = reason) => {
     counts.total++; counts.byReason[key] = (counts.byReason[key] || 0) + 1;
@@ -102,7 +118,6 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
     for (const e of entries) {
       const full = join(dir, e.name);
       const rel = relative(root, full);
-      if (out.length >= maxFiles) { if (!stopped) { stopped = true; skip(relative(root, dir) || '.', `file limit of ${maxFiles} reached: the rest of this folder and later folders were not walked`, 'dir', 'file limit reached'); } return; }
       let st;
       try { st = lstatSync(full); } catch (err) { skip(rel, `could not be read (${err.code || err.message})`, 'file', 'unreadable'); continue; }
       if (st.isSymbolicLink()) { counts.symlinks++; skip(rel, 'symbolic link or junction: not followed (it may point outside the scanned folder)', 'file', 'symlink'); continue; }
@@ -126,13 +141,15 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
         const h = head(full);
         if (JS_SHEBANG.test(h)) kind = 'code';
         else { skip(rel, h.startsWith('#!') ? `script for another interpreter (${h.split('\n')[0].slice(2, 60).trim()}): this scanner reads JavaScript and TypeScript` : 'extensionless file without a JavaScript shebang: not code this scanner reads', 'file', h.startsWith('#!') ? 'other-language script' : 'extensionless, not JavaScript'); continue; }
-      } else { counts.otherTypes[ext] = (counts.otherTypes[ext] || 0) + 1; continue; }
+      } else { counts.otherTypes[ext] = (counts.otherTypes[ext] || 0) + 1; skip(rel, `not a file type this scanner reads (${ext}): JavaScript, TypeScript, script blocks in markup and config files are read`, 'file', 'other file type'); continue; }
       if (inherited) { skip(rel, inherited.reason, 'file', inherited.key); continue; }
       if (excluded(rel)) { counts.excluded++; skip(rel, 'excluded by the exclude list given to this scan', 'file', 'excluded by request'); continue; }
       if (kind === 'code' && !includeTests && isTestName(e.name)) { skip(rel, 'test file (*.test.* / *.spec.*): not shipped; pass includeTests to scan it', 'file', 'test file'); continue; }
       if (kind === 'code' && isDtsName(e.name)) { skip(rel, 'TypeScript declaration file (.d.ts): types only, no runtime code', 'file', 'type declarations'); continue; }
       if (kind === 'code' && isMinName(e.name)) { skip(rel, 'minified bundle (.min.js): one long line the scanner cannot read reliably; scan its readable source', 'file', 'minified bundle'); continue; }
       if (st.size > MAX_BYTES) { counts.tooLarge++; skip(rel, `larger than ${Math.round(MAX_BYTES / 1e6 * 10) / 10} MB: not read`, 'file', 'too large'); continue; }
+      // review r18: past the file limit every remaining file is still named, one by one
+      if (out.length >= maxFiles) { stopped = true; skip(rel, `file limit of ${maxFiles} reached: not analysed`, 'file', 'file limit reached'); continue; }
       out.push({ full, rel: rel.split(sep).join('/'), config: kind === 'config', markup: kind === 'markup' });
     }
   };
@@ -208,8 +225,8 @@ export function scanRepo(root, opts = {}) {
   const notes = [];
   const texts = new Map();
   for (const f of files) {
-    if (f.config) continue;
-    let text; try { text = readFileSync(f.full, 'utf8'); } catch (e) { skipLater(f.rel, `could not be read (${e.code || e.message})`, 'unreadable'); f.unreadable = true; continue; }
+    if (f.config) { try { const r = readSource(f.full); if (r.error) { skipLater(f.rel, r.error, 'undecodable'); f.unreadable = true; } else f.text = r.text; } catch (e) { skipLater(f.rel, `could not be read (${e.code || e.message})`, 'unreadable'); f.unreadable = true; } continue; }
+    let text; try { const r = readSource(f.full); if (r.error) { skipLater(f.rel, r.error, 'undecodable'); f.unreadable = true; continue; } text = r.text; } catch (e) { skipLater(f.rel, `could not be read (${e.code || e.message})`, 'unreadable'); f.unreadable = true; continue; }
     if (f.markup) {
       const sb = scriptBlocks(text);
       if (!sb.blocks) { skipLater(f.rel, 'markup file with no <script> block or inline handler: nothing to scan', 'markup without script'); f.noScript = true; continue; }
@@ -218,22 +235,26 @@ export function scanRepo(root, opts = {}) {
     texts.set(f.rel, text);
   }
   // repo-level auth model: which functions are gates (by what they do), which routers are mounted where, behind what
-  const authModel = buildAuthModel(texts);
+  const authModel = buildAuthModel(texts, { deadline: started + Math.max(50, budget * 0.6) });
+  if (authModel.incomplete.length) notes.push(`auth model: time budget share reached before indexing ${authModel.incomplete.length} file(s) (${authModel.incomplete.slice(0, 5).join(', ')}${authModel.incomplete.length > 5 ? ', …' : ''}); middleware defined there is judged by its name only`);
   const findings = [];
   let analysed = 0; let failures = 0; let timedOut = false;
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
   for (const f of files) {
     if (f.unreadable || f.noScript) continue;
     if (timedOut || Date.now() - started > budget) { timedOut = true; skipLater(f.rel, `time budget of ${budget} ms reached before this file was analysed`, 'time budget reached'); continue; }
-    let text = texts.get(f.rel);
-    if (text === undefined) { try { text = readFileSync(f.full, 'utf8'); } catch (e) { skipLater(f.rel, `could not be read (${e.code || e.message})`, 'unreadable'); continue; } }
+    const text = f.config ? f.text : texts.get(f.rel);
+    if (text === undefined) continue;
     try {
-      const list = f.config ? analyzeConfig(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel });
+      const list = f.config ? analyzeConfig(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget });
       const vendored = f.config ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
       analysed++; scannedFiles.push(f.rel);
-    } catch (e) { failures++; notes.push(`${f.rel}: analysis failed (${e.message})`); skipLater(f.rel, `analysis failed (${e.message.slice(0, 120)})`, 'analysis failed'); }
+    } catch (e) {
+      if (e.code === 'SCAN_BUDGET') { timedOut = true; skipLater(f.rel, `time budget of ${budget} ms reached while this file was analysed: not analysed`, 'time budget reached'); continue; }
+      failures++; notes.push(`${f.rel}: analysis failed (${e.message})`); skipLater(f.rel, `analysis failed (${e.message.slice(0, 120)})`, 'analysis failed');
+    }
   }
   // missing-auth: a handler defined in another scanned file that checks the caller itself is not a gap
   if (findings.some(f => f.ruleId === 'express/missing-auth')) {
@@ -299,18 +320,29 @@ export function summarize(findings, counts, byRule, stats, notes = []) {
   return lines.join('\n');
 }
 
+/**
+ * The rule configs the optional Semgrep run may use: existing LOCAL files or folders only. Registry ids (p/..., r/...,
+ * s/...), URLs and "auto" are dropped, so `semgrep: true` never fetches rules from the network (review r18).
+ */
+export function semgrepConfigs(opts = {}) {
+  return (opts.semgrepConfigs || []).map(String).filter(c => !/^(?:[prs]\/|https?:|auto$)/i.test(c) && existsSync(c));
+}
+
 function runSemgrep(root, opts, extraRuns, notes) {
+  const configs = semgrepConfigs(opts);
+  const dropped = (opts.semgrepConfigs || []).length - configs.length;
+  if (dropped) notes.push(`semgrep: ${dropped} config(s) that are not local rule files (registry ids, URLs, missing paths) were not used: rules are never downloaded`);
+  if (!configs.length) { notes.push('semgrep requested without local rule files (semgrepConfigs): skipped; registry packs are never fetched'); return { available: null, configs: [] }; }
   const ver = semgrepAvailable();
   if (!ver) { notes.push('semgrep requested but not installed: skipped'); return { available: false }; }
-  const configs = opts.semgrepConfigs?.length ? opts.semgrepConfigs : ['p/javascript', 'p/owasp-top-ten'];
-  const args = ['scan', '--sarif', '--quiet', '--metrics=off'];
+  const args = ['scan', '--sarif', '--quiet', '--metrics=off', '--disable-version-check'];
   for (const c of configs) args.push('--config', c);
   for (const e of opts.exclude || []) args.push('--exclude', e);
   args.push(root);
-  const r = spawnSync('semgrep', args, { encoding: 'utf8', timeout: 600_000, maxBuffer: 256 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONUTF8: '1' } });
+  const r = spawnSync('semgrep', args, { encoding: 'utf8', timeout: 600_000, maxBuffer: 256 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONUTF8: '1', SEMGREP_SEND_METRICS: 'off', SEMGREP_ENABLE_VERSION_CHECK: '0' } });
   try {
     const doc = JSON.parse(r.stdout);
     for (const run of doc.runs || []) extraRuns.push(run);
-    return { available: true, version: ver, status: r.status, results: (doc.runs || []).reduce((n, x) => n + (x.results?.length || 0), 0) };
+    return { available: true, version: ver, status: r.status, configs, results: (doc.runs || []).reduce((n, x) => n + (x.results?.length || 0), 0) };
   } catch { notes.push(`semgrep ran but produced no SARIF (exit ${r.status})`); return { available: true, version: ver, status: r.status, results: 0 }; }
 }

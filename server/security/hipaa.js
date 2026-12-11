@@ -109,6 +109,8 @@ export function hipaaMapping(facts) {
     out.push({ id, name: s.name, implementationSpecs: s.specs, control, where, evidence, checks: checks.map(c => ({ spec: c.spec, state: c.state })), gaps: checks.filter(c => c.state !== 'met' && c.gap).map(c => c.gap), status: statusOf(checks) });
   };
   const sharedIdentity = f.loopbackTrust === true && f.requireApiAuth !== true;
+  // review r18: met only on positive facts (a token is required, or loopback is not trusted); a missing fact is unknown
+  const everyCallerNamed = f.requireApiAuth === true || f.loopbackTrust === false;
 
   // (a)(1) Access control
   add('164.312(a)(1)',
@@ -119,8 +121,8 @@ export function hipaaMapping(facts) {
       ev('database encrypted at rest', f.dbEncryptedAtRest ?? 'unknown'), ev('automatic logoff (idle timeout)', f.automaticLogoff ?? 'none observed'), ev('default token lifetime (days)', f.patDefaultTtlDays ?? 'unknown')],
     [
       sharedIdentity ? chk('Unique user identification', 'gap', 'Unique user identification: tokenless loopback reads (most GET routes) and the local operator are one shared identity, not a named user. Gating loopback reads is pending the owner\'s decision (docs/THREAT-MODEL.md).')
-        : (f.loopbackTrust == null && f.requireApiAuth == null) ? chk('Unique user identification', 'unknown', 'Unique user identification: whether loopback callers must present a token is unknown.')
-          : chk('Unique user identification', 'met'),
+        : everyCallerNamed ? chk('Unique user identification', 'met')
+          : chk('Unique user identification', 'unknown', 'Unique user identification: whether loopback callers are trusted without a token is unknown, so a shared identity cannot be ruled out.'),
       f.emergencyProcedure === true ? chk('Emergency access procedure', 'met')
         : chk('Emergency access procedure', 'gap', 'Emergency access procedure: no written break-glass procedure (docs/BREAK-GLASS.md). The operator secret (data/keys/operator-secret.txt) is the de facto path; document who may use it and how use is reviewed.'),
       f.automaticLogoff === true ? chk('Automatic logoff', 'met')
@@ -158,7 +160,8 @@ export function hipaaMapping(facts) {
     ['server/mcp/auth.js', 'server/local-operator.js', 'server/phone/bridge.js'],
     [ev('UI pairing required', f.pairingRequired ?? 'unknown'), ev('loopback trusted without a token', f.loopbackTrust ?? 'unknown'), ev('production mode', f.production ?? 'unknown'), ev('second factor', f.mfa ?? 'none observed')],
     [
-      !sharedIdentity ? (f.loopbackTrust == null && f.requireApiAuth == null ? chk('Every caller presents a credential', 'unknown', 'Whether loopback callers must present a credential is unknown.') : chk('Every caller presents a credential', 'met'))
+      everyCallerNamed ? chk('Every caller presents a credential', 'met')
+        : !sharedIdentity ? chk('Every caller presents a credential', 'unknown', 'Whether loopback callers must present a credential is unknown.')
         : f.loopbackBind === false ? chk('Every caller presents a credential', 'gap', 'Loopback requests are trusted without a credential while the server is bound to a network address: a reverse proxy on this machine makes every remote caller look local.')
           : chk('Every caller presents a credential', 'partial', 'Loopback requests are trusted without a credential for reads and run-scope writes (owner\'s pending decision).'),
       f.pairingRequired === true ? chk('Browser page bound to a person', 'met')
@@ -198,6 +201,7 @@ export const RULE_TO_HIPAA = {
   'js/command-injection': [['164.312(c)(1)', 'Integrity (the server itself is taken over)'], ['164.312(a)(1)', 'Access control']],
   'js/code-injection': [['164.312(c)(1)', 'Integrity (the server itself is taken over)'], ['164.312(a)(1)', 'Access control']],
   'js/unsafe-eval': [['164.312(c)(1)', 'Integrity']],
+  'js/prototype-pollution': [['164.312(c)(1)', 'Integrity (program behaviour altered)'], ['164.312(a)(1)', 'Access control (checks bypassed)']],
   'js/xxe': [['164.312(c)(1)', 'Integrity'], ['164.312(a)(1)', 'Access control (server files disclosed)']],
   'js/reflected-xss': [['164.312(c)(1)', 'Integrity (pages altered for the user)'], ['164.312(d)', 'Person or entity authentication (sessions stolen)']],
   'js/dom-xss': [['164.312(c)(1)', 'Integrity (pages altered for the user)'], ['164.312(d)', 'Person or entity authentication (sessions stolen)']],
@@ -221,7 +225,9 @@ export const HIPAA_SCAN_DISCLAIMER = 'A map of the scanned application\'s code f
  * not-assessed (no scanner rule looks at it, e.g. audit controls). Never "met". Works on scanRepo() findings or on
  * stored findings (listScanFindings), whose fixed, gone and confirmed false-positive entries drop out.
  */
-export function hipaaForScan({ root, findings = [], now = Date.now() } = {}) {
+export function hipaaForScan({ root, findings = [], now = Date.now(), scanned } = {}) {
+  // review r18: a root with no scan on record is "not scanned", never "no findings" (absence of a scan is not evidence)
+  const wasScanned = scanned ?? (findings || []).length > 0;
   const live = (findings || []).filter(x => x.present !== false && x.status !== 'fixed' && !(x.status === 'false_positive' && x.reviewState !== 'pending'));
   const safeguards = HIPAA_STANDARDS.map(s => {
     const assessed = Object.values(RULE_TO_HIPAA).some(list => list.some(([id]) => id === s.id));
@@ -229,8 +235,8 @@ export function hipaaForScan({ root, findings = [], now = Date.now() } = {}) {
     for (const x of live) for (const [id, spec] of RULE_TO_HIPAA[x.ruleId] || []) if (id === s.id) linked.push({ ruleId: x.ruleId, file: x.file, line: x.line, severity: x.severity, tier: x.tier || 'primary', status: x.status || 'open', reviewState: x.reviewState || null, spec });
     const open = linked.filter(l => l.status === 'open' || l.reviewState === 'pending');
     const serious = open.filter(l => l.tier !== 'likely-safe' && (l.severity === 'critical' || l.severity === 'high'));
-    const status = !assessed ? 'not-assessed' : serious.length ? 'gap' : linked.length ? 'partial' : 'no-findings';
-    const summary = !assessed ? 'No scanner rule looks at this safeguard; it needs a person (logs, retention, review).'
+    const status = !wasScanned ? 'not-scanned' : !assessed ? 'not-assessed' : serious.length ? 'gap' : linked.length ? 'partial' : 'no-findings';
+    const summary = !wasScanned ? 'This folder has no scan on record: scan it first. Nothing here is evidence either way.' : !assessed ? 'No scanner rule looks at this safeguard; it needs a person (logs, retention, review).'
       : `${linked.length} finding(s) bear on it: ${serious.length} open critical/high in the main list, ${open.length - serious.length} other open, ${linked.length - open.length} accepted risk.`;
     return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, findings: linked.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
   });

@@ -73,7 +73,7 @@ export function installSecurityRoutes(app) {
   }));
   app.get('/api/security/hipaa', findingsRead, route((req, res) => {
     // round 18: ?root=<scanned folder> maps that app's stored findings; without it, this Chandra install
-    if (req.query.root) { const root = String(req.query.root); return res.json(hipaaForScan({ root, findings: listScanFindings({ root }) })); }
+    if (req.query.root) { const root = String(req.query.root); return res.json(hipaaForScan({ root, findings: listScanFindings({ root }), scanned: !!findingsSummary({ root }).lastRun })); }
     if (!hipaaCache || Date.now() - hipaaCache.at > HIPAA_TTL_MS) hipaaCache = { at: Date.now(), body: hipaaSection() };
     res.json({ ...hipaaCache.body, cachedAt: new Date(hipaaCache.at).toISOString() });
   }));

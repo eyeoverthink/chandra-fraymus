@@ -22,8 +22,8 @@ const SSRF_SINK_RE = new RegExp(`(?<![\\w$.])(?:${SINKS.ssrf.join('|')})\\s*\\(`
 
 const IDENT = '[A-Za-z_$][\\w$]*';
 const SOURCE_RE = new RegExp([
-  '(?<![\\w$])(?:req|request)\\.(?:body|query|params|headers|cookies|signedCookies|files?|rawBody|url|originalUrl|baseUrl|hostname|path)(?![\\w$])',
-  '(?<![\\w$])(?:req|request)\\.(?:get|header)\\s*\\(',
+  '(?<![\\w$])(?:req|request)\\.(?:body|query|params|headers|cookies|signedCookies|files?|rawBody|url|originalUrl|baseUrl|hostname|path|payload)(?![\\w$])',
+  '(?<![\\w$])(?:req|request)\\.(?:get|header|json|formData|text)\\s*\\(',
   '(?<![\\w$])ctx\\.(?:request\\.)?(?:body|query|querystring|params|headers|header|cookies|url|path|href|files?)(?![\\w$])',
   '(?<![\\w$])ctx\\.(?:request\\.)?get\\s*\\(',
   '(?<![\\w$])event\\.(?:queryStringParameters|pathParameters|body|headers)(?![\\w$])',
@@ -114,7 +114,10 @@ function stripAllowList(e, c) {
 // server names); 'const' clears only lookups on module-level constant tables (`const COLS = new Map([['a','b']])`).
 // A value read back from a database or repository is data someone wrote: second-order SQL injection and stored XSS
 // (second review, heldout2 V12/V13), so it is not cleared at any other sink.
-function buildTaint(file, refined = false, { lookups = 'all' } = {}) {
+/** Review r18: analysis stops at the scan's time budget; scanRepo names the file in `skipped` (reason: time budget). */
+export function budgetCheck(deadline) { if (deadline !== undefined && Date.now() > deadline) throw Object.assign(new Error('time budget reached'), { code: 'SCAN_BUDGET' }); }
+
+function buildTaint(file, refined = false, { lookups = 'all', deadline, helperSpans = [] } = {}) {
   const { flat, code, mask } = file;
   const entries = []; // { name, re, start, end }
   const seen = new Set();
@@ -143,12 +146,19 @@ function buildTaint(file, refined = false, { lookups = 'all' } = {}) {
       const close = matching(e, m.index + m[0].length - 1); if (close < 0) break;
       e = blank(e, m.index, close + 1);
     }
+    // `DEST[req.query.to]` with `const DEST = { home: '/', ... }`: a fixed lookup map holds the value (review r18)
+    if (lookups) for (const bm of [...e.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\[/g)].reverse()) {
+      if (rootTainted(bm[1], pos) || SOURCEISH_ROOT.test(bm[1]) || !constTable(code, flat, bm[1])) continue;
+      const close = matching(e, bm.index + bm[0].length - 1); if (close > 0) e = blank(e, bm.index, close + 1);
+    }
     return stripAllowList(e, code.slice(exprStart, exprStart + e.length));
   };
   const taintedAt = (exprStart, exprEnd, pos) => {
     let e = stripSafe(flat, exprStart, exprEnd);
     if (refined) e = stripReach(e, exprStart, pos);
     if (SOURCE_RE.test(e)) return true;
+    // a call to a helper (this file or another) that returns request input from the request object it is given
+    for (const sp of helperSpans) if (sp.start >= exprStart && sp.end <= exprEnd && e.slice(sp.start - exprStart, sp.end - exprStart).trim()) return true;
     for (const t of entries) {
       if (pos < t.start || pos > t.end) continue;
       t.re.lastIndex = 0;
@@ -185,6 +195,15 @@ function buildTaint(file, refined = false, { lookups = 'all' } = {}) {
     if (/^(?:if|for|while|return|typeof|in|of|new|else)$/.test(m[1])) continue;
     const [s, e] = exprOf(m.index + m[0].length);
     assigns.push({ names: [m[1]], pos: m.index, s, e });
+  }
+  // for (const k in obj) / for (const [k, v] of Object.entries(obj)): keys and values of request objects (review r18)
+  const forRe = /\bfor\s*\(\s*(?:const|let|var)\s+(\[[^\]]*\]|[A-Za-z_$][\w$]*)\s+(?:in|of)\s+/g;
+  while ((m = forRe.exec(flat))) {
+    if (mask[m.index]) continue;
+    const s0 = m.index + m[0].length; let d = 0, e0 = s0;
+    for (; e0 < flat.length; e0++) { const ch = flat[e0]; if (ch === '(') d++; else if (ch === ')') { if (d === 0) break; d--; } }
+    const names = m[1].startsWith('[') ? m[1].slice(1, -1).split(',').map(x => x.trim()).filter(x => /^[A-Za-z_$][\w$]*$/.test(x)) : [m[1]];
+    assigns.push({ names, pos: m.index, s: s0, e: e0 });
   }
   const ends = enclosingBlockEnds(flat, assigns.map(a => a.pos));
   for (const a of assigns) a.end = ends.get(a.pos) ?? flat.length;
@@ -246,6 +265,7 @@ function buildTaint(file, refined = false, { lookups = 'all' } = {}) {
   // fixpoint
   for (let round = 0; round < 6; round++) {
     let changed = false;
+    budgetCheck(deadline);
     for (const a of assigns) {
       if (!taintedAt(a.s, a.e, a.pos)) continue;
       for (const nme of a.names) if (add(nme, a.pos, a.end)) changed = true;
@@ -281,11 +301,25 @@ export function analyzeSource(relPath, text, opts = {}) {
   const { flat, code, mask } = file;
   const li = lineIndex(text);
   const suppressed = [];
-  const taint = buildTaint(file, true, { lookups: 'const' });
+  const deadline = opts.deadline;
+  budgetCheck(deadline);
+  const model = opts.auth || buildAuthModel(new Map([[relPath, text]]));
+  opts = { ...opts, auth: model };
+  // calls to helpers that return request input from the request object passed in: `await pick(req)` (review r18)
+  const helperSpans = [];
+  for (const hm of flat.matchAll(/(?<![\w$.])((?:[A-Za-z_$][\w$]*\.)?[A-Za-z_$][\w$]*)\s*\(/g)) {
+    if (mask[hm.index] || /^(?:if|for|while|switch|return|function|typeof|catch|require|import)$/.test(hm[1])) continue;
+    const idx = model.returnsRequestInput?.(hm[1], relPath);
+    if (!idx || !idx.length) continue;
+    const open = hm.index + hm[0].length - 1; const close = matching(flat, open); if (close < 0) continue;
+    const args = splitArgs(flat, open + 1, close);
+    if (idx.some(i => args[i] && /^(?:req|request|ctx|event)$/.test(code.slice(args[i].start, args[i].end).trim()))) helperSpans.push({ start: hm.index, end: close + 1 });
+  }
+  const taint = buildTaint(file, true, { lookups: 'const', deadline, helperSpans });
   let pathTaintState = null;
-  const pathTaint = () => (pathTaintState ||= buildTaint(file, true, { lookups: 'all' }));
+  const pathTaint = () => (pathTaintState ||= buildTaint(file, true, { lookups: 'all', deadline, helperSpans }));
   let basic = null;
-  const basicTaint = () => (basic ||= buildTaint(file, false));
+  const basicTaint = () => (basic ||= buildTaint(file, false, { deadline, helperSpans }));
   const make = (ruleId, pos, message, extra) => {
     const line = li.lineOf(pos);
     const lineText = text.slice(li.starts[line - 1], li.starts[line] ?? text.length).replace(/\r?\n$/, '');
@@ -334,13 +368,13 @@ export function analyzeSource(relPath, text, opts = {}) {
   const SEP_END = /(?:\+\s*(?:path\.sep|sep|(['"`])[\\/]+\1)\s*$)|(?:[^'"`\\/\s][\\/]{1,2}(['"`])\s*$)/;
   const constEndsInSep = (id) => { const d = code.match(new RegExp(`\\b(?:const|let|var)\\s+${id.replace(/\$/g, '\\$')}\\s*=\\s*(['"\`])([^'"\`$]*)\\1`)); return !!d && /[\\/]$/.test(d[2]); };
   const containedPath = (pos, a) => {
-    let name = (flat.slice(Math.max(0, pos - 160), pos).match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?:await\s+)?$/) || [])[1];
+    let name = (flat.slice(Math.max(0, pos - 160), pos).match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?:await\s+)?(?:(?:path\.)?(?:normalize|resolve)\s*\(\s*)*$/) || [])[1];
     if (!name && a) { const t = code.slice(a.start, a.end).trim(); if (/^[A-Za-z_$][\w$]*$/.test(t)) name = t; }
     if (!name) return null;
     const esc = name.replace(/\$/g, '\\$');
     const declRe = new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=;\\n]+)?=\\s*`, 'g'); let d, decl = null;
     while ((d = declRe.exec(flat)) && d.index <= pos) decl = d;
-    if (!decl || !/^(?:await\s+)?path\.(?:resolve|join|normalize)\s*\(/.test(flat.slice(decl.index + decl[0].length, decl.index + decl[0].length + 40))) return null;
+    if (!decl || !/^(?:await\s+)?(?:path\.)?(?:resolve|join|normalize)\s*\(/.test(flat.slice(decl.index + decl[0].length, decl.index + decl[0].length + 40))) return null;
     const declEnd = statementEnd(flat, decl.index + decl[0].length);
     const joinMode = a === null;
     const limit = joinMode ? (enclosingBlockEnds(flat, [pos]).get(pos) ?? flat.length) : pos;
@@ -416,12 +450,23 @@ export function analyzeSource(relPath, text, opts = {}) {
     }
     return built ? parts.join(' ') : null;
   };
+  /** Review r18: an allow-list check of the URL's host that rejects (return/throw) before the request, or an enclosing
+   *  `if (LIST.includes(u.hostname)) { ... }`. A check that only warns does not count. */
+  const urlAllowListed = (pos) => {
+    const before = code.slice(Math.max(0, pos - 1500), pos);
+    const reject = /if\s*\(\s*!\s*\(?\s*[\w$.]+\.(?:includes|has|test)\s*\(\s*[\w$.]*(?:host|hostname|origin|href|url)[\w$.]*\s*\)\s*\)?\s*\)\s*\{?\s*(?:return|throw)\b/i.test(before)
+      || /if\s*\(\s*[\w$.]*(?:host|hostname|origin)\s*!==\s*(['"`])[^'"`]+\1\s*\)\s*\{?\s*(?:return|throw)\b/i.test(before);
+    const cond = enclosingIfCondition(flat, code, pos);
+    if (reject || (cond && /(?:host|hostname|origin)/i.test(cond) && /\.(?:includes|has|test)\s*\(|===/.test(cond) && !/^\s*!/.test(cond))) return 'the URL\'s host is checked against an allow-list (or a fixed host) that rejects other hosts before the request';
+    return null;
+  };
   const isConstantArg = (a) => /^\s*(?:['"`][^$]*['"`]|\d+)\s*$/.test(code.slice(a.start, a.end)) && !/\$\{/.test(code.slice(a.start, a.end));
 
   const scan = (re, fn) => {
     re.lastIndex = 0; let m;
     while ((m = re.exec(flat))) {
       if (mask[m.index]) continue;
+      budgetCheck(deadline);
       const c = callArgs(m.index + m[0].length);
       if (!c) continue;
       fn(m, c);
@@ -446,9 +491,19 @@ export function analyzeSource(relPath, text, opts = {}) {
       if (mask[m.index] && !/\$where/.test(code.slice(m.index, m.index + 6))) continue;
       const end = statementEnd(flat, m.index + m[0].length);
       const a = { start: m.index + m[0].length, end: Math.min(end, endOfProp(flat, m.index + m[0].length)) };
-      if (stringBuilt(a) && tainted(a, m.index)) push('js/nosql-injection', m.index, 'Request input is spliced into a $where JavaScript string.');
+      if (tainted(a, m.index)) push('js/nosql-injection', m.index, stringBuilt(a) ? 'Request input is spliced into a $where JavaScript string.' : 'Request input is used as a $where clause: the database runs it as JavaScript.', { severity: 'critical' });
     }
   }
+  // $function / $accumulator run JavaScript on the server; mapReduce takes JavaScript functions (review r18)
+  { const re = /\$(?:function|accumulator)\s*:\s*\{/g; let m;
+    while ((m = re.exec(code))) {
+      const open = m.index + m[0].length - 1; const close = matching(flat, open); if (close < 0) continue;
+      if (tainted({ start: open, end: close + 1 }, m.index)) push('js/nosql-injection', m.index, 'Request input reaches a $function/$accumulator body: the database runs it as JavaScript.', { severity: 'critical' });
+    }
+  }
+  scan(/\.mapReduce\s*\(/g, (m, c) => {
+    if (c.args.some(a => tainted(a, m.index))) push('js/nosql-injection', m.index, 'Request input reaches mapReduce: the database runs its map/reduce functions as JavaScript.', { severity: 'critical' });
+  });
   // NoSQL operator injection: .find({ field: req.body.x })
   scan(/(?<![\w$])\w+\.(?:find|findOne|findOneAndUpdate|findOneAndDelete|update|updateOne|updateMany|deleteOne|deleteMany|remove|count|countDocuments)\s*\(/g, (m, c) => {
     const a = c.args[0]; if (!a) return;
@@ -504,7 +559,7 @@ export function analyzeSource(relPath, text, opts = {}) {
   // SSRF
   scan(SSRF_SINK_RE, (m, c) => {
     const first = c.args[0]; if (!first) return;
-    sink(tainted(first, m.index), cleared(first, m.index), 'js/ssrf', m.index, 'Request input chooses the target of a server-side HTTP request.');
+    sink(tainted(first, m.index), cleared(first, m.index), 'js/ssrf', m.index, 'Request input chooses the target of a server-side HTTP request.', { unless: () => urlAllowListed(m.index) });
   });
   // eval / Function / vm
   scan(/(?<![\w$.])(?:eval|(?:new\s+)?Function|vm\.(?:runInContext|runInNewContext|runInThisContext)|new\s+vm\.Script)\s*\(/g, (m, c) => {
@@ -576,6 +631,58 @@ export function analyzeSource(relPath, text, opts = {}) {
   scan(/dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:\s*/g, (m) => {
     push('js/dom-xss', m.index, 'dangerouslySetInnerHTML with a non-constant value.');
   });
+  // Hapi (review r18): h.response(string) and a handler that returns markup
+  scan(/(?<![\w$.])h\.response\s*\(/g, (m, c) => {
+    const first = c.args[0]; if (!first) return;
+    if (/^\s*[{[]/.test(code.slice(first.start, first.end))) return;
+    sink(tainted(first, m.index), cleared(first, m.index), 'js/reflected-xss', m.index, 'Request input is written to the response body (Hapi h.response).', { unless: () => NUMBERISH.test(code.slice(first.start, first.end)) ? 'the response is a number (a length or count), which cannot carry markup' : null });
+  });
+  for (const hm of flat.matchAll(/\(\s*request\s*,\s*h\s*\)\s*=>\s*\{/g)) {
+    const open = hm.index + hm[0].length - 1; const close = matching(flat, open); if (close < 0) continue;
+    for (const r of flat.slice(open, close).matchAll(/\breturn\s+/g)) {
+      const s0 = open + r.index + r[0].length; const e0 = statementEnd(flat, s0); const a = { start: s0, end: e0 };
+      if (/^\s*[{[]/.test(code.slice(s0, e0)) || !stringBuilt(a)) continue;
+      sink(tainted(a, s0), cleared(a, s0), 'js/reflected-xss', s0, 'Request input is returned as the response body of a Hapi handler (served as HTML).');
+    }
+  }
+  // prototype pollution (review r18): a user-controlled key in a nested assignment, a recursive copy of request
+  // objects, or a deep merge of request data, with no __proto__ / constructor guard (CWE-1321)
+  { const guardAt = (pos) => { const fnText = code.slice(Math.max(0, pos - 1500), pos + 300); return /__proto__|['"`]constructor['"`]|['"`]prototype['"`]|hasOwnProperty|Object\.hasOwn\b|Object\.create\s*\(\s*null\s*\)/.test(fnText); };
+    const fnNameAt = (pos) => (flat.slice(Math.max(0, pos - 1500), pos).match(/function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{(?:(?!\bfunction\b)[^])*$/) || [])[1];
+    const msg = 'A key chosen by the request is used to write into an object, so "__proto__" or "constructor" can change every object in the program.';
+    for (const am of flat.matchAll(/\]\s*=(?![=>])/g)) {
+      if (mask[am.index]) continue;
+      // walk back over the bracket groups: obj[k1][k2] = v
+      const keys = []; let k = am.index;
+      while (flat[k] === ']') { let d = 0, o = -1; for (let q = k; q >= 0; q--) { if (flat[q] === ']') d++; else if (flat[q] === '[' && --d === 0) { o = q; break; } } if (o < 0) break; keys.unshift({ start: o + 1, end: k }); k = o - 1; while (k >= 0 && /\s/.test(flat[k])) k--; }
+      if (!keys.length || !/[\w$)\]]/.test(flat[k] || '')) continue;
+      const valStart = am.index + am[0].length; const valEnd = statementEnd(flat, valStart); const val = { start: valStart, end: valEnd };
+      const keyTainted = tainted(keys[0], am.index);
+      if (!keyTainted) continue;
+      const fn = fnNameAt(am.index);
+      const recursive = fn && new RegExp(`(?<![\\w$.])${fn.replace(/\$/g, '\\$')}\\s*\\(`).test(code.slice(code.indexOf('{', code.lastIndexOf(fn, am.index)), am.index + 400));
+      const simpleVal = /^\s*[A-Za-z_$][\w$.]*(?:\[[^\]]+\])*\s*$/.test(code.slice(valStart, valEnd));
+      // one level (obj[k] = v) replaces only obj's own prototype: reported when the key IS request input, not a loop key
+      const directKey = SOURCE_RE.test(flat.slice(keys[0].start, keys[0].end));
+      if (!(keys.length >= 2 || recursive || (directKey && simpleVal && tainted(val, am.index)))) continue;
+      const props = keys.length >= 2 || recursive ? {} : { severity: 'medium' };
+      // an allow-list on the key right before the write: `if (OPTIONS.has(k)) opts[k] = v`
+      const keyText = code.slice(keys[0].start, keys[0].end).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const listed = new RegExp(`\\.(?:has|includes)\\s*\\(\\s*${keyText}\\s*\\)`).test(code.slice(Math.max(0, am.index - 300), am.index));
+      if (listed) suppress('js/prototype-pollution', am.index, msg, 'the key is checked against an allow-list (.has / .includes) right before the write', props);
+      else if (guardAt(am.index)) suppress('js/prototype-pollution', am.index, msg, 'the code compares keys with __proto__ / constructor / prototype (or checks own properties, or uses a null-prototype object) before writing', props);
+      else push('js/prototype-pollution', am.index, msg, props);
+    }
+    const local = new Set([...code.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>)/g)].map(x => x[1] || x[2]));
+    scan(/(?<![\w$.])(?:(?:_|lodash|Hoek|hoek|\$|jQuery)\.(?:merge|mergeWith|defaultsDeep|set|setWith|extend|applyToDefaults)|deepmerge|deepMerge|mergeDeep|merge|extend)\s*\(/g, (m, c) => {
+      const name = m[0].replace(/\s*\($/, '');
+      if (!name.includes('.') && local.has(name)) return;               // a merge defined here is judged by its body
+      if (/extend$/.test(name) && !/^\s*true\s*$/.test(code.slice(c.args[0]?.start ?? 0, c.args[0]?.end ?? 0))) return; // only a deep extend
+      if (!c.args.slice(1).some(a => tainted(a, m.index))) return;
+      if (guardAt(m.index)) suppress('js/prototype-pollution', m.index, `${name}() deep-merges request data into an object.`, 'the code checks for __proto__ / constructor before merging', {});
+      else push('js/prototype-pollution', m.index, `${name}() deep-merges request data into an object: a "__proto__" key changes every object in the program.`);
+    });
+  }
   // open redirect
   scan(/(?<![\w$])(?:res(?:ponse)?|ctx|reply)\.redirect\s*\(/g, (m, c) => {
     const target = c.args[c.args.length - 1];
@@ -663,7 +770,7 @@ export function analyzeSource(relPath, text, opts = {}) {
       const rej = /header\??\.alg\s*!==?\s*(['"`])([^'"`]+)\1\s*\)\s*\{?\s*(?:throw\b|return\s*(?:null|undefined|false|;|\}|res\.|ctx\.|next\s*\())/.exec(before);
       const pinnedHere = (rej && rej[2].toLowerCase() !== 'none') || /switch\s*\(\s*[\w$.?]*header\??\.alg\s*\)\s*\{[\s\S]*?default\s*:\s*throw\b/.test(before);
       if (pinnedHere) suppress('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.', 'tokens whose header algorithm is not the fixed one are rejected (return/throw) just before verify', { severity: 'low' });
-      else push('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.', { severity: 'low' });
+      else push('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.');
     }
   });
   scan(/(?<![\w$.])(?:expressJwt|expressjwt|jwt)\s*\(\s*(?=[({a-zA-Z])/g, (m, c) => {
@@ -870,14 +977,17 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     if (mws.some(t => CAPTCHA_MW.test(t) && !FN_LIT.test(t))) captchaGated.add(`${m[2]} ${m[4]}`);
   }
   const fileCov = model.coverage(relPath);
+  // review r18: a router under any name (const r = Router(); new Router(); express.Router()) or an app (express())
+  const routerVars = new Set([...code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+)?(?:(?:express|require\s*\(\s*['"](?:express|@koa\/router|koa-router)['"]\s*\))\s*\.\s*)?(?:Router\s*\(|express\s*\(\s*\))/g)].map(x => x[1]));
   const globalGate = model.anyGlobalGate();
   const prefixGates = model.prefixGates().filter(g => g.file !== relPath)
     .concat((opts.repoAuthPrefixes || []).map(p => ({ prefix: p, file: 'another file', why: 'an authentication gate' })));
   ROUTE_RE.lastIndex = 0;
   while ((m = ROUTE_RE.exec(code))) {
     if (mask[m.index]) continue;
+    budgetCheck(opts.deadline);
     const obj = m[1];
-    if (!/^(?:app|router|server|api|\w*Router|\w+App|route|routes|v\d)$/i.test(obj)) continue;
+    if (!routerVars.has(obj) && !/^(?:app|router|server|api|\w*Router|\w+App|route|routes|v\d)$/i.test(obj)) continue;
     const openIdx = m.index + m[0].indexOf('(');
     const close = matching(flat, openIdx);
     if (close < 0) continue;
@@ -886,7 +996,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // `${B}/:id` with `const B = '/api/x'` in this file is the path '/api/x/:id'
     const routePath = ((code.slice(args[0].start, args[0].end).match(/['"`]([^'"`]*)['"`]/) || [])[1] ?? '').replace(/\$\{([A-Za-z_$][\w$]*)\}/g, (all, id) => constString(code, id) ?? all);
     const line = li.lineOf(m.index);
-    const isRouterObj = /^(?:router|\w*Router|routes?)$/i.test(obj) || fileCov.state !== 'unknown';
+    const isRouterObj = routerVars.has(obj) || /^(?:router|\w*Router|routes?)$/i.test(obj) || fileCov.state !== 'unknown';
     const full = isRouterObj && fileCov.prefixes?.length ? `${fileCov.prefixes[0]}${routePath}`.replace(/\/{2,}/g, '/') : routePath;
     const base = { ruleId: 'express/missing-auth', line, col: li.colOf(m.index), snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200) };
     const msg = (extra = '') => `${m[2].toUpperCase()} ${full || '(dynamic path)'} writes data and no authentication gate is in its chain.${extra}`;

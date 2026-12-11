@@ -52,6 +52,31 @@ const NEEDS_REASON = new Set(['accepted_risk', 'false_positive']);
 /** Statuses that take a finding out of the headline count: for a critical or high, a second, different admin must confirm. */
 const BURY = NEEDS_REASON;
 const SERIOUS = new Set(['critical', 'high']);
+
+/**
+ * Review r18 (CRITICAL): every PAT is minted as user 'local' and the page acts as 'local-operator', so "a different
+ * admin" compared raw strings and one person could ask on the page and confirm with any token. Identities are now
+ * normalised (Unicode NFKC, trimmed, case-folded, inner spaces collapsed): 'Alice ' is 'alice'. Every shared or unnamed
+ * identity — the local operator (page, operator secret, loopback with or without pairing), default PATs ('local'),
+ * the env admin token without MCP_ADMIN_USER, 'unknown', 'anonymous' — is ONE principal, 'shared:local'. A second
+ * confirmation must come from a NAMED principal different from the one who asked. Where no second named admin exists
+ * (a one-person install where every token is 'local'), a critical/high stays pending and counted: that is intended.
+ */
+const SHARED_IDS = new Set(['', 'local', 'local-operator', 'local operator', 'operator', 'unknown', 'anonymous', 'scanner', 'token', 'admin', 'pat', 'default', 'loopback', 'browser-page', 'browser-page-unpaired']);
+export function canonicalPrincipal(by) {
+  const s = String(by ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+  return SHARED_IDS.has(s) ? 'shared:local' : s;
+}
+export const isNamedPrincipal = (by) => !canonicalPrincipal(by).startsWith('shared:');
+
+/** Review r18: a reason must carry words, not padding: >= MIN_REASON characters once spaces and runs of one character
+ *  are removed, and at least 8 different characters ('....................' and 'x x x x …' are refused). */
+export function reasonProblem(note) {
+  const t = String(note ?? '').normalize('NFKC');
+  const compact = t.replace(/\s+/g, '').replace(/(.)\1{2,}/gu, '$1');
+  const distinct = new Set(t.replace(/\s+/g, '').toLowerCase()).size;
+  return compact.length >= MIN_REASON && distinct >= 8 ? null : `needs a reason of at least ${MIN_REASON} real characters (spaces, padding and repeated characters do not count), so the next person knows why`;
+}
 export const PENDING_LABEL = 'pending second review';
 const SEV_RANK = { critical: 0, high: 1, medium: 2, low: 3 };
 
@@ -79,6 +104,7 @@ export const PLAIN = {
   'js/weak-hash': P('An old fingerprinting method (MD5 or SHA-1) is used.', 'If it protects passwords or proves something was not changed, it can be broken with ordinary computers.', 'Use a modern method: SHA-256 for checking files, and a password hashing method such as bcrypt or argon2 for passwords.'),
   'js/cors-wildcard': P('The server tells browsers that any website may call it.', 'Other websites a user visits could read data from your service in that user\'s name.', 'List only the websites that really need access.'),
   'js/cors-reflected-origin': P('The server tells browsers that whichever website is asking may call it, by repeating that website\'s own address back.', 'Any website a signed-in user visits could read their data from your service, as if it were your own site.', 'Have a developer compare the asking website with a short fixed list and only allow the ones on it.'),
+  'js/prototype-pollution': P('A name sent by a visitor is used to write into the program’s own data structures.', 'A crafted name can change how every part of the program behaves, which can bypass checks or crash the service.', 'Have a developer refuse special names such as __proto__ and constructor, or store visitor-named data in a Map.'),
   'js/directory-listing': P('A folder on the web server shows a list of every file inside it.', 'Visitors can browse and download files nobody meant to publish, such as backups or keys.', 'Turn off the folder listing and serve only the specific files that should be public.'),
   'express/missing-auth': P('A web address that changes data can be used without logging in.', 'Anyone on the internet could make those changes, for example altering or deleting records.', 'Have a developer add the login check to this address, or confirm in writing that it is meant to be public.'),
   'deps/vulnerable-dependency': P('The project uses a version of an outside package with a published security problem.', 'Attackers know about published problems and look for sites still using the old version.', 'Update the package to the fixed version named in the finding, then re-run the tests.'),
@@ -105,7 +131,7 @@ function view(r) {
     firstSeen: r.first_seen, lastSeen: r.last_seen, lastRunId: r.last_run_id, present: !!r.present,
     status: r.status, statusNote: r.status_note, statusBy: r.status_by, statusVia: r.status_via, statusAt: r.status_at,
     reviewState: r.review_state || null, confirmedBy: r.confirmed_by || null, confirmedVia: r.confirmed_via || null, confirmedAt: r.confirmed_at || null, confirmNote: r.confirm_note || null,
-    reviewLabel: r.review_state === 'pending' ? `${PENDING_LABEL}: ${r.status_by || 'one admin'} asked for this; it stays in the open count until a different admin confirms` : r.review_state === 'confirmed' ? `confirmed by ${r.confirmed_by} after ${r.status_by} asked` : '',
+    reviewLabel: r.review_state === 'pending' ? (r.status === 'fixed' ? `${PENDING_LABEL}: ${r.status_by || 'one admin'} says it is fixed; it stays in the open count until a rescan that covers ${r.file} no longer finds it, or a different named admin confirms` : `${PENDING_LABEL}: ${r.status_by || 'one admin'} asked for this; it stays in the open count until a different named admin confirms`) : r.review_state === 'rescan-verified' ? `a rescan that covered ${r.file} no longer finds it` : r.review_state === 'confirmed' ? `confirmed by ${r.confirmed_by} after ${r.status_by} asked` : '',
     counted: !!r.present && (r.status === 'open' || r.review_state === 'pending'),
   };
 }
@@ -150,7 +176,7 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
       db.prepare('UPDATE scan_findings SET severity = ?, line = ?, message = ?, snippet = ?, last_seen = ?, last_run_id = ?, present = 1, tier = ?, tier_reason = ?, original_severity = ? WHERE fingerprint = ?')
         .run(f.severity || 'medium', f.line, String(f.message || '').slice(0, 500), snippet, at, id, tier, reason, orig, fp);
       if (old.status === 'fixed') {
-        db.prepare("UPDATE scan_findings SET status = 'open', status_note = ?, status_by = 'scanner', status_via = NULL, status_at = ? WHERE fingerprint = ?").run(`still present in scan ${id}`, at, fp);
+        db.prepare("UPDATE scan_findings SET status = 'open', status_note = ?, status_by = 'scanner', status_via = NULL, status_at = ?, review_state = NULL WHERE fingerprint = ?").run(`still present in scan ${id}`, at, fp);
         event(fp, 'fixed', 'open', `marked fixed, but scan ${id} still finds it`, 'scanner', null, at);
       } // a person's other decisions (accepted risk, false positive, open) stand
     }
@@ -158,7 +184,12 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
     const scanned = Array.isArray(result.scannedFiles) ? new Set(result.scannedFiles) : null;
     const rows = db.prepare('SELECT fingerprint, file FROM scan_findings WHERE root = ? AND present = 1').all(rootN);
     const mark = db.prepare('UPDATE scan_findings SET present = 0 WHERE fingerprint = ?');
-    for (const r of rows) if (!seen.has(r.fingerprint) && (!scanned || scanned.has(r.file))) mark.run(r.fingerprint);
+    // a "fixed" claim waiting for evidence is settled by this rescan: it covered the file and no longer sees the finding
+    const verify = db.prepare("UPDATE scan_findings SET review_state = 'rescan-verified' WHERE fingerprint = ? AND status = 'fixed' AND review_state = 'pending'");
+    for (const r of rows) if (!seen.has(r.fingerprint) && (!scanned || scanned.has(r.file))) {
+      mark.run(r.fingerprint);
+      if (verify.run(r.fingerprint).changes) event(r.fingerprint, 'fixed', 'fixed', `scan ${id} covered ${r.file} and no longer finds it: the fix is confirmed by evidence`, 'scanner', null, at);
+    }
   });
   tx();
   return { id, root: rootN, findings: stored, likelySafe: likely, ms: result.stats?.ms ?? null, at };
@@ -197,14 +228,19 @@ export function setFindingStatus(fp, { status, note = null } = {}, { by, via = n
   const cur = db.prepare('SELECT status, severity, original_severity, review_state, status_by FROM scan_findings WHERE fingerprint = ?').get(String(fp));
   if (!cur) throw err('no such finding', 404);
   const n = note == null ? '' : String(note).trim();
-  if (NEEDS_REASON.has(s) && n.length < MIN_REASON) throw err(`"${FINDING_STATUSES.find(x => x.id === s).label}" needs a reason of at least ${MIN_REASON} characters, so the next person knows why`);
-  if (!by) throw err('who made the change is required', 500);
-  const who = String(by).slice(0, 120);
   const serious = SERIOUS.has(cur.severity) || SERIOUS.has(cur.original_severity);
-  const needsSecond = BURY.has(s) && serious;
+  // review r18: "fixed" on a critical/high also takes it out of the count, so it needs a reason and evidence too
+  const reasonNeeded = NEEDS_REASON.has(s) || (s === 'fixed' && serious);
+  const rp = reasonNeeded ? reasonProblem(n) : null;
+  if (rp) throw err(`"${FINDING_STATUSES.find(x => x.id === s).label}" ${rp}`);
+  if (!by) throw err('who made the change is required', 500);
+  const who = String(by).normalize('NFKC').trim().slice(0, 120);
+  const needsSecond = (BURY.has(s) || s === 'fixed') && serious;
   db.transaction(() => {
     if (needsSecond && cur.status === s && cur.review_state === 'pending') {
-      if (who === cur.status_by) throw err(`a ${cur.original_severity || cur.severity} finding needs a second, different admin to confirm "${FINDING_STATUSES.find(x => x.id === s).label}"; ${who} asked for it already${who === 'local-operator' ? ' (the local operator is one shared identity: confirm with a named admin token)' : ''}`, 409);
+      const label = FINDING_STATUSES.find(x => x.id === s).label;
+      if (!isNamedPrincipal(who)) throw err(`a ${cur.original_severity || cur.severity} finding needs a second, NAMED admin to confirm "${label}": "${who}" is the shared local identity (the page, the operator secret and default tokens are all one principal). It stays pending and counted until a different named admin confirms.`, 409);
+      if (canonicalPrincipal(who) === canonicalPrincipal(cur.status_by)) throw err(`a ${cur.original_severity || cur.severity} finding needs a second, different named admin to confirm "${label}"; ${who} asked for it already`, 409);
       db.prepare("UPDATE scan_findings SET review_state = 'confirmed', confirmed_by = ?, confirmed_via = ?, confirmed_at = ?, confirm_note = ? WHERE fingerprint = ?").run(who, via, at, n, String(fp));
       event(String(fp), cur.status, s, `confirmed by a second reviewer (${who}): ${n}`, who, via, at);
       return;
@@ -213,7 +249,7 @@ export function setFindingStatus(fp, { status, note = null } = {}, { by, via = n
     const review = needsSecond ? 'pending' : null;
     db.prepare('UPDATE scan_findings SET status = ?, status_note = ?, status_by = ?, status_via = ?, status_at = ?, review_state = ?, confirmed_by = NULL, confirmed_via = NULL, confirmed_at = NULL, confirm_note = NULL WHERE fingerprint = ?')
       .run(s, n || null, who, via, at, review, String(fp));
-    event(String(fp), cur.status, s, needsSecond ? `${n} (${PENDING_LABEL}: a different admin must confirm before it leaves the open count)` : (n || null), who, via, at);
+    event(String(fp), cur.status, s, needsSecond ? `${n} (${PENDING_LABEL}: ${s === 'fixed' ? 'a rescan that covers the file, or ' : ''}a different named admin must confirm before it leaves the open count)` : (n || null), who, via, at);
   })();
   return { ...getScanFinding(fp), previous: cur.status };
 }
