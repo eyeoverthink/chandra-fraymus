@@ -56,3 +56,9 @@ test('rejects empty and oversized queries', async () => {
   await assert.rejects(() => run({ query: '' }));
   await assert.rejects(() => run({ query: 'a'.repeat(501) }));
 });
+
+test('the fleet classifies phone.saves_search as an untrusted source and declared read-only (finding 10)', async () => {
+  const { isUntrustedSource, declaredReadOnly } = await import('../server/fleet/tool-select.js');
+  assert.equal(isUntrustedSource(tool()), true);
+  assert.equal(declaredReadOnly(tool()), true);
+});

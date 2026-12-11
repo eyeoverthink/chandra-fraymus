@@ -149,6 +149,10 @@ function scopeOf({ subject = null, allowGeneral = true } = {}) {
  *  in agent_memories but never written into the prompt's memory block. The affect prompt part says it in words. */
 export const PROMPT_HIDDEN_CATEGORIES = ['affect', 'somatic'];
 const HIDDEN_SQL = ` AND category NOT IN (${PROMPT_HIDDEN_CATEGORIES.map(c => `'${c}'`).join(', ')})`;
+/** Categories kept out of the "most recent" part of the block only (still shown when relevant to the task): a burst of
+ *  phone saves (server/phone/process.js pointers) must not push an agent's real memories out of its ten newest. */
+export const RECENT_HIDDEN_CATEGORIES = ['phone_save'];
+const RECENT_HIDDEN_SQL = ` AND category NOT IN (${RECENT_HIDDEN_CATEGORIES.map(c => `'${c}'`).join(', ')})`;
 
 function pickContext(agentId, taskText, override = contextOverride.get(agentId), scope = {}) {
   const task = String(taskText || '').trim(), mode = override?.mode || 'relevant', maxId = override?.maxId ?? null;
@@ -158,7 +162,7 @@ function pickContext(agentId, taskText, override = contextOverride.get(agentId),
   const want = Number.isInteger(scope.relevant) ? Math.max(2, Math.min(8, scope.relevant)) : 6;
   const relevant = task && mode === 'relevant' ? relevantMemories(agentId, task, { limit: 14 }).filter(m => visible(m) && !isTaskEcho(m, task)).slice(0, want) : [];
   const seen = new Set(relevant.map(m => m.id));
-  const newest = db.prepare(`SELECT * FROM agent_memories WHERE agent_id = ?${sc.sql}${HIDDEN_SQL}${maxId == null ? '' : ' AND id <= ?'} ORDER BY updated_at DESC LIMIT 10`).all(agentId, ...sc.args, ...(maxId == null ? [] : [maxId]));
+  const newest = db.prepare(`SELECT * FROM agent_memories WHERE agent_id = ?${sc.sql}${HIDDEN_SQL}${RECENT_HIDDEN_SQL}${maxId == null ? '' : ' AND id <= ?'} ORDER BY updated_at DESC LIMIT 10`).all(agentId, ...sc.args, ...(maxId == null ? [] : [maxId]));
   const recent = newest.filter(m => !seen.has(m.id)).slice(0, 10 - relevant.length);
   return { relevant, recent, mode };
 }

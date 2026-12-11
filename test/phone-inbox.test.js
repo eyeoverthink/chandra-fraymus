@@ -74,9 +74,9 @@ test('list, update, nextUnprocessed', () => {
   assert.equal(listPhoneSaves({ tokenId: 'tokX', limit: 1 }).length, 1);
   assert.equal(listPhoneSaves({ tokenId: 'nobody' }).length, 0);
   assert.ok(nextUnprocessed(100).some(r => r.id === a));
-  updatePhoneSave(a, { status: 'processed', notes: 'ok', title: 'T', fetchedText: 'page' });
+  updatePhoneSave(a, { status: 'processed', notes: 'ok', pageTitle: 'T', fetchedText: 'page' });
   const row = getPhoneSave(a);
-  assert.equal(row.status, 'processed'); assert.equal(row.fetched_text, 'page'); assert.equal(row.title, 'T');
+  assert.equal(row.status, 'processed'); assert.equal(row.fetched_text, 'page'); assert.equal(row.page_title, 'T'); assert.equal(row.title, null);
   assert.ok(!nextUnprocessed(100).some(r => r.id === a));
   assert.equal(code(() => updatePhoneSave(a, { status: 'bogus' })), 'phone_save_invalid');
   for (let i = 0; i < 3; i++) updatePhoneSave(b, { status: 'failed', notes: 'x' });

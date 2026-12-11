@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS phone_saves (
 CREATE INDEX IF NOT EXISTS idx_phone_saves_token ON phone_saves(token_id, received_at);
 CREATE INDEX IF NOT EXISTS idx_phone_saves_status ON phone_saves(status, received_at);
 `);
+// the fetched page's own title (untrusted) is kept apart from the phone's title; only phone.saves_search returns it
+if (!db.prepare('PRAGMA table_info(phone_saves)').all().some(c => c.name === 'page_title')) db.exec('ALTER TABLE phone_saves ADD COLUMN page_title TEXT');
 
 function fail(code, message) { const e = new Error(message); e.code = code; return e; }
 const invalid = (m) => fail('phone_save_invalid', m);
@@ -112,8 +114,10 @@ export function listPhoneSaves({ tokenId, limit = 20 } = {}) {
   const rows = tokenId
     ? db.prepare('SELECT * FROM phone_saves WHERE token_id = ? ORDER BY received_at DESC, rowid DESC LIMIT ?').all(tokenId, n)
     : db.prepare('SELECT * FROM phone_saves ORDER BY received_at DESC, rowid DESC LIMIT ?').all(n);
+  // the phone's own id/kind/url/title, plus how processing went. Never the page title or fetched text, and not the note:
+  // it may be model-written after reading the page, so it is returned only by the untrusted phone.saves_search.
   return rows.map(r => ({
-    id: r.id, kind: r.kind, url: r.url, title: r.title, note: r.note, status: r.status, notes: r.notes, receivedAt: r.received_at,
+    id: r.id, kind: r.kind, url: r.url, title: r.title, status: r.status, notes: r.notes, receivedAt: r.received_at,
   }));
 }
 
@@ -121,7 +125,7 @@ export function getPhoneSave(id) {
   return db.prepare('SELECT * FROM phone_saves WHERE id = ?').get(String(id || '').toLowerCase()) || null;
 }
 
-export function updatePhoneSave(id, { status, notes, title, fetchedText } = {}) {
+export function updatePhoneSave(id, { status, notes, pageTitle, fetchedText } = {}) {
   const row = getPhoneSave(id);
   if (!row) throw invalid('no such save');
   if (status !== undefined && !STATUSES.includes(status)) throw invalid('status must be received, processed or failed');
@@ -131,7 +135,7 @@ export function updatePhoneSave(id, { status, notes, title, fetchedText } = {}) 
     if (status === 'failed') sets.push('attempts = attempts + 1');
   }
   if (notes !== undefined) { sets.push('notes = ?'); args.push(clip(notes, 20000)); }
-  if (title !== undefined) { sets.push('title = ?'); args.push(clip(title, 300)); }
+  if (pageTitle !== undefined) { sets.push('page_title = ?'); args.push(clip(pageTitle, 300)); }
   if (fetchedText !== undefined) { sets.push('fetched_text = ?'); args.push(clip(fetchedText, 200000)); }
   if (sets.length) db.prepare(`UPDATE phone_saves SET ${sets.join(', ')} WHERE id = ?`).run(...args, row.id);
   return getPhoneSave(row.id);

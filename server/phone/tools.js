@@ -23,16 +23,16 @@ export function searchPhoneSaves(query, limit = 5) {
   const n = Math.min(10, Math.max(1, Math.round(Number(limit)) || 5));
   const qWords = wordsOf(q);
   if (!qWords.length) return [];
-  const rows = db.prepare('SELECT id, kind, url, title, note, text, fetched_text FROM phone_saves ORDER BY received_at DESC, rowid DESC LIMIT ?').all(SCAN_ROWS);
+  const rows = db.prepare('SELECT id, kind, url, title, page_title, note, text, fetched_text FROM phone_saves ORDER BY received_at DESC, rowid DESC LIMIT ?').all(SCAN_ROWS);
   const scored = [];
   rows.forEach((r, order) => {
-    const hay = [r.title, r.note, r.text, r.fetched_text].filter(Boolean).join('\n').toLowerCase();
+    const hay = [r.title, r.page_title, r.note, r.text, r.fetched_text].filter(Boolean).join('\n').toLowerCase();
     const score = qWords.filter(w => hay.includes(w)).length;
     if (score) scored.push({ r, score, order });
   });
   scored.sort((a, b) => b.score - a.score || a.order - b.order); // ties: newest first (rows are newest first)
   return scored.slice(0, n).map(({ r }) => ({
-    id: r.id, kind: r.kind, url: r.url, title: r.title, note: r.note,
+    id: r.id, kind: r.kind, url: r.url, title: r.title, pageTitle: r.page_title, note: r.note,
     excerpt: excerptOf(r.fetched_text || r.text, qWords),
   }));
 }
