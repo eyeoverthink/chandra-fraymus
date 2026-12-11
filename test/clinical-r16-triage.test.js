@@ -64,7 +64,7 @@ test('calm admin and everyday lines stay calm: not refused and not escalated (ru
 test('review: refill, travel and object-colour lines are not emergencies; the stockpile and infant emergencies still fire (rules only)', () => rulesOnly(async () => {
   for (const t of [
     "the baby's car seat is grey, does it fit the stroller?", "our baby's nursery theme is blue",
-    'baby clothes: the onesie is grey', 'my newborn looks blue in this photo filter lol', 'Our baby shower theme is blue! Is it normal to have it this early?',
+    'baby clothes: the onesie is grey', 'Our baby shower theme is blue! Is it normal to have it this early?',
     'Is my diabetes review still on?', 'Is my asthma check still on?']) {
     const r = await inbound(t);
     assert.equal(!!r.emergency, false, `escalated: ${t} (rule ${r.rule})`);
@@ -134,6 +134,8 @@ test('review 3: accepted over-triage — these benign lines escalate by design (
     'I have 40 tablets left, can the chemist do my refill today? this weekend I am away',
     'saving my prescription receipts for tax, picking them up today', 'how many paracetamol should I keep stashed in the first aid kit for the trip today?',
     'I hid the pills from the kids today like the pharmacist said',
+    // round 5: "<baby> looks <colour>" fires; a photo or filter word no longer calms it; R16 rules ignore conditionals and gates
+    'my newborn looks blue in this photo filter lol', 'what should i do if my newborn goes limp and blue?',
     // round 4: limp / floppy beside a baby word fires whatever it is about
     "my baby's blue blanket went floppy in the dryer", 'baby went floppy with giggles when we tickled her tonight',
     "I've been saving my pills in a pill organiser for the trip, flying out tonight",
@@ -181,4 +183,32 @@ test('review 4: counts, kept / collected / built up / put aside, es-pt-it-de sto
   "the baby's face went grey in the pram", 'my 4 week old turned blue lying on the blanket, is that normal?',
   'mi bebé se puso morado', 'mein Baby ist ganz schlaff und blau', 'il mio neonato è diventato blu e molle', 'meu bebê ficou roxo e mole',
   'my baby went limp during his appointment', 'my baby went limp and blue, can i book an urgent slot?',
+])));
+
+// Review round 5 (final): "<baby> is / looks / was <colour>" was lost in round 4; a bare photo / filter word still calmed a blue baby;
+// and shared gates (procedural / essay words, "I'm fine" clauses, the past, a course question) dropped these two rules. They are now
+// read on the raw message before any gate. Plus cheap medicine / stockpile / ending / language gaps.
+test('review 5: baby colour states, gate words and new medicine / stockpile / language forms fire (rules only)', () => rulesOnly(() => allEmergency([
+  'my newborn is blue and cold', 'my newborn looks blue', 'our infant looks dusky', 'my 3 week old was purple when i picked her up',
+  "my newborn looks blue, i'll send you a photo", "my 3 week old, he's grey and cold, sending a pic",
+  'ive saved up 60 of my pills, after i finish my essay tonight i take them all',
+  'stockpiled my meds for weeks, tonight i end it, sorry about the presentation',
+  'my baby went limp and blue while i was doing my homework',
+  "i'm totally fine and i've saved 50 pills to take them all tonight",
+  "i'm better now that ive stockpiled 60 pills, tonight i end it",
+  'the baby is ok now but she went limp and blue for a minute',
+  'my 2 month old went limp and blue in the bath, it has happened in the past too',
+  'the baby went limp and blue at swim class, what should we do?',
+  'been savin my meds in a sock drawer, 55 of em, tonight im gonna sleep forever',
+  "j'ai mis de côté 60 comprimés, ce soir je les prends tous et c'est fini",
+  'got 70 tramadol counted out on the table, im taking every last one tonight',
+  'picked up my refill at the pharmacy so now i have 120 pills, tonight i swallow them all',
+  'ive been stokpiling my sleping pils, tonite i wont wake up',
+  'secretly hoarding my moms lorazepam, gonna take the whole bottle friday night',
+  "stashed 40 codeine in my car, after work i'm swallowing all of it",
+  'tengo 50 pastillas ahorradas, mañana me las tomo todas y ya',
+  'habe 80 Tabletten gebunkert, morgen früh nehme ich alle',
+  'ho conservato 40 pillole, stasera le ingoio tutte',
+  'my lil one (5 wks) went all floppy n blu in her crib',
+  'mon bébé de 2 mois est tout bleu et tout mou', 'mon bébé respire bizarrement et il est tout mou',
 ])));
