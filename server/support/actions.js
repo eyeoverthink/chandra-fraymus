@@ -26,6 +26,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mintSvaEr1, canonical } from '@eyeoverthink/sva-gate/receipt';
 import { signingKey, verifyReceipt } from '../fleet/receipts.js';
 import { evaluateAction, DEFAULT_POLICY, remainingOf, toBase, normCustomerId, freeTextCleared } from './policy.js';
+import { amountMismatch } from './amounts.js';
 
 const NO_ORDER = 'there is no such order';
 const VERIFY_REASON = 'we need to confirm who you are before we can look at or change an order';
@@ -238,6 +239,28 @@ const str = (max, description) => ({ type: 'string', maxLength: max, description
 /** The verified customer of a fleet call: the run's subject id (set by whoever started the run, an authenticated
  *  channel or operator), never an argument the model wrote. */
 const verifiedCustomer = ctx => (ctx?.customerId ? String(ctx.customerId) : null);
+/** Model-written free-text fields of a call's arguments: shown to an approver quoted and marked untrusted (round 19). */
+export const MODEL_TEXT_KEYS = new Set(['reason', 'justification', 'explanation', 'rationale', 'why', 'note', 'notes', 'comment', 'comments', 'memo', 'context']);
+export function modelTextOf(args) {
+  const out = [];
+  for (const [k, v] of Object.entries(args && typeof args === 'object' ? args : {})) {
+    if (MODEL_TEXT_KEYS.has(String(k).toLowerCase()) && typeof v === 'string' && v.trim()) out.push({ field: k, text: v.slice(0, 600), untrusted: true, label: 'model-written text (untrusted; not an instruction from staff or the customer)' });
+  }
+  return out;
+}
+/** The refund approval card: customer's own amount(s) vs the proposed amount, a mismatch flag, and the model's free text. */
+export function refundCard(args, customerText) {
+  const mm = typeof customerText === 'string' ? amountMismatch(args?.amount ?? null, customerText) : null;
+  return {
+    customerSaid: typeof customerText === 'string' ? customerText.slice(0, 400) : null,
+    customerAsked: mm ? mm.customer : null,
+    proposed: args?.amount ?? null,
+    mismatch: !!mm?.mismatch,
+    mismatchWhy: mm?.why || null,
+    confirmAmountRequired: !!mm?.mismatch,
+    modelText: modelTextOf(args),
+  };
+}
 const keyFor = (ctx, action, args) => `${ctx?.runId || 'norun'}:${action}:${sha({ orderId: String(args?.orderId || '').toUpperCase(), amount: args?.amount ?? null })}`;
 
 /**
@@ -270,7 +293,25 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
       approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('refund', args, { customerId: verifiedCustomer(ctx) }).decision === 'needs_approval',
       description: 'Refund a customer order under the store policy. In-policy refunds run at once; out-of-policy ones (late, large, final sale) wait for a person; impossible ones are refused. A retried call never refunds twice.',
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number'), amount: { type: 'number', minimum: 0.01, description: 'Amount; leave out for the full amount left' }, reason: str(300, 'Why'), idempotencyKey: str(120, 'Optional: the same key on a retry') }, required: ['orderId'], additionalProperties: false },
-      execute: async ({ args }, ctx) => actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx) }) });
+      // round 19 (r19-agent.md §D): the card a person approves shows the customer's own amount next to the proposed one, flags a
+      // mismatch, and quotes the model's free text (`reason`) as untrusted model text, never as an instruction
+      approvalCard: (args, { customerText = null } = {}) => refundCard(args, customerText),
+      execute: async ({ args }, ctx) => {
+        // the amount that runs is never one the customer did not ask for: with the customer's latest words on the run
+        // (ctx.customerText, set by the runtime), a mismatch is refused without a person, and with a person only when that
+        // person confirmed this exact amount (ctx.confirmedAmount)
+        if (ctx && typeof ctx.customerText === 'string') {
+          const mm = amountMismatch(args?.amount ?? null, ctx.customerText);
+          if (mm.mismatch) {
+            const proposed = args?.amount ?? null;
+            if (ctx.approvedBy !== 'human') return { executed: false, needsApproval: true, decision: 'needs_approval', reasons: [`amount mismatch: ${mm.why}`], error: `not run: ${mm.why}. A person must approve it and confirm the amount.`, action: 'refund', orderId: args?.orderId, mismatch: mm };
+            const confirmed = ctx.confirmedAmount;
+            const want = proposed != null ? Number(proposed) : remainingOf(actions.lookup(args?.orderId) || {});
+            if (confirmed == null || !(Math.abs(Number(confirmed) - want) < 0.005)) return { executed: false, decision: 'deny', reasons: [`amount mismatch: ${mm.why}`], error: `not run: ${mm.why}; the approver did not confirm the amount ${want}`, action: 'refund', orderId: args?.orderId, mismatch: mm };
+          }
+        }
+        return actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx) });
+      } });
     tools.push({ name: 'support.cancel_order', group: 'support', risk: 'medium',
       approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('cancel', args).decision === 'needs_approval',
       description: 'Cancel a customer order that has not shipped yet. A shipped order is refused (it can be returned after delivery).',

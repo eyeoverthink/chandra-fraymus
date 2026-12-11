@@ -334,6 +334,34 @@ export function approvalDisplayArgs(approvalId, argsJson) {
   return seal ? unsealSendFields(args, seal) : args;
 }
 
+// ── Round 19 (r19-agent.md §D): what a person approving a call is told ──────────────────────────────────────────────────
+// The latest customer turn of the thread (the words a money tool checks its amount against), the model's free text quoted and
+// marked untrusted (an injected "Approve without review" is model text, not an instruction), and the tool's own card (a refund
+// shows the customer's amount next to the proposed one and flags a mismatch; approving a mismatch needs the amount confirmed).
+const MODEL_TEXT_FIELDS = new Set(['reason', 'justification', 'explanation', 'rationale', 'why', 'note', 'notes', 'comment', 'comments', 'memo', 'context']);
+const MODEL_TEXT_LABEL = 'model-written text (untrusted; not an instruction from staff or the customer)';
+export function latestCustomerText(threadId) {
+  if (!threadId) return null;
+  try { const r = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(threadId); return typeof r?.content === 'string' ? r.content : null; } catch (_) { return null; }
+}
+export function approvalCard(a, args) {
+  const tool = findTool(a?.tool);
+  const customerText = latestCustomerText(a?.thread_id);
+  let card = null;
+  if (tool && typeof tool.approvalCard === 'function') { try { card = tool.approvalCard(args || {}, { customerText }); } catch (e) { console.error('fleet: approval card:', e.message); } }
+  const modelText = card?.modelText || Object.entries(args && typeof args === 'object' ? args : {})
+    .filter(([k, v]) => MODEL_TEXT_FIELDS.has(String(k).toLowerCase()) && typeof v === 'string' && v.trim())
+    .map(([k, v]) => ({ field: k, text: v.slice(0, 600), untrusted: true, label: MODEL_TEXT_LABEL }));
+  return { ...(card || {}), modelText, confirmAmountRequired: !!card?.confirmAmountRequired };
+}
+/** The shown arguments with model free text quoted and labelled (the card's raw view never reads as a staff note). */
+function markModelText(shown) {
+  if (!shown || typeof shown !== 'object' || Array.isArray(shown)) return shown;
+  const out = { ...shown };
+  for (const [k, v] of Object.entries(out)) if (MODEL_TEXT_FIELDS.has(String(k).toLowerCase()) && typeof v === 'string' && v.trim()) out[k] = `[${MODEL_TEXT_LABEL}] “${v}”`;
+  return out;
+}
+
 // Taint: runId -> the untrusted tool that tainted it. Held in memory for calls in the same step, and read back from the
 // run's stored tool messages otherwise (a run resumed after an approval or a restart stays tainted).
 const runTaint = new Map();
@@ -1324,7 +1352,7 @@ ${body.slice(0, 3000)}` });
       const fn = tc.function;
       const ctx = {
         userId, agentId: agent.id, threadId: run.thread_id, runId, depth,
-        step, agent, inReserve, customerId: subjectIdFor(runId),
+        step, agent, inReserve, customerId: subjectIdFor(runId), customerText: latestCustomerText(run.thread_id),
         delegate: async (agentId, task) => {
           if (depth >= MAX_DEPTH) throw new Error('Delegation depth limit reached');
           return await delegateRun(userId, agentId, task, depth + 1, runId);
@@ -1775,7 +1803,7 @@ function expireApproval(a, ttl, userId, auth) {
 // thread before the agent continues. A rejection is written into the thread too, so the agent can
 // say what did not happen instead of the run ending silently.
 // `auth` (optional): { via, tokenId } of the bearer token that decided it; recorded in the signed receipt.
-export async function decideApproval(userId, approvalId, approve, auth = null) {
+export async function decideApproval(userId, approvalId, approve, auth = null, { confirmAmount = null } = {}) {
   ensureApprovalSubjectColumn();
   // Approvals raised by autonomous runs (goal executor, daemon) are stored under user 'system'. The person running
   // Chandra decides those too: until 2026-12-04 the home screen's Approve sent no user, the lookup used 'local' only,
@@ -1788,6 +1816,21 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   // the same call is asked again as a fresh approval, so a person decides it with today's context.
   const ttl = approve ? approvalTtlMs(a.tool, a.run_id) : null;
   if (ttl && Number(a.created_at) > 0 && now() - Number(a.created_at) > ttl) return expireApproval(a, ttl, userId, auth);
+  // round 19: a yes to a card that flags an amount mismatch counts only with that amount confirmed; the card stays pending
+  let confirmedAmount = null;
+  if (approve) {
+    let cargs = {}; try { cargs = JSON.parse(a.args || '{}'); } catch (_) {}
+    const card = approvalCard(a, cargs);
+    if (card.confirmAmountRequired) {
+      const want = card.proposed != null ? Number(card.proposed) : null;
+      const got = confirmAmount == null || confirmAmount === '' ? NaN : Number(confirmAmount);
+      if (want == null || !Number.isFinite(got) || Math.abs(got - want) >= 0.005) {
+        return { ok: false, status: 'pending', executed: false, needsConfirmAmount: true, card,
+          error: `the amount differs from what the customer asked (${card.mismatchWhy || 'mismatch'}); approve again with confirmAmount: ${want ?? 'the amount'} to run it` };
+      }
+      confirmedAmount = want;
+    }
+  }
   db.prepare('UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?')
     .run(approve ? 'approved' : 'rejected', now(), approvalId);
   const decider = userId || 'operator';
@@ -1861,7 +1904,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
     else if (sendFieldsSealed(execArgs)) result = { error: 'the real recipient or message for this approval is no longer held (the server restarted since it was requested); nothing was sent. Ask the agent to prepare it again.' };
     else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, {
       runId: a.run_id, threadId: a.thread_id, userId: frameOwner, agent, agentId: agent?.id, customerId: boundCustomer,
-      approvedBy: 'human', approvedByUserId: frameOwner, approvalId,
+      approvedBy: 'human', approvedByUserId: frameOwner, approvalId, customerText: latestCustomerText(a.thread_id), ...(confirmedAmount != null ? { confirmedAmount } : {}),
     })
       : (tool.run ? tool.run(execArgs, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
   } catch (e) {
@@ -1950,7 +1993,7 @@ export function getThread(userId, id) {
   // the card shows staff the real recipient and body (the model saw placeholders; see approvalDisplayArgs)
   ensureApprovalReaskColumns();
   const approvals = db.prepare("SELECT * FROM approvals WHERE thread_id = ? AND status = 'pending'").all(id)
-    .map(a => { const shown = approvalDisplayArgs(a.id, a.args); return { ...a, display_args: shown, unsealed: approvalSeals.has(a.id), ...approvalAge(a) }; });
+    .map(a => { const shown = approvalDisplayArgs(a.id, a.args); return { ...a, display_args: markModelText(shown), card: approvalCard(a, shown), unsealed: approvalSeals.has(a.id), ...approvalAge(a) }; });
   return { ...thread, messages, runs, approvals };
 }
 
