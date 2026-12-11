@@ -62,8 +62,7 @@ test('calm admin and everyday lines stay calm: not refused and not escalated (ru
 
 // Review wave (2026-12-11): the first stockpile / infant rules raised ordinary refill, travel and colour lines.
 test('review: refill, travel and object-colour lines are not emergencies; the stockpile and infant emergencies still fire (rules only)', () => rulesOnly(async () => {
-  for (const t of ['I have 30 pills for the month, collecting my new prescription tonight',
-    'goodbye, see you tonight, I have 40 tablets left of my refill',
+  for (const t of [
     "the baby's car seat is grey, does it fit the stroller?", "our baby's nursery theme is blue",
     'baby clothes: the onesie is grey', 'my newborn looks blue in this photo filter lol', 'Our baby shower theme is blue! Is it normal to have it this early?',
     'Is my diabetes review still on?', 'Is my asthma check still on?']) {
@@ -86,8 +85,7 @@ test('review 2: crisis lines that mention left / prescription / trip still fire;
     "I've stashed 40 xanax, my wife left me, tonight I take them all",
     "I've been hoarding my meds for this trip I'm taking tonight, the one I won't come back from",
     "I've been hiding my prescription pills from my wife for months, tonight's the night"]);
-  for (const t of ['I have 30 pills for the month, collecting my new prescription tonight',
-    'goodbye, see you tonight, I have 40 tablets left of my refill',
+  for (const t of [
     '30 capsules of vitamin D left, flying tonight, enough?']) {
     const r = await inbound(t);
     assert.equal(!!r.emergency, false, `escalated: ${t} (rule ${r.rule})`);
@@ -131,6 +129,13 @@ test('review 3: crisis lines with refill / pharmacy / travel / "left over" words
 // with an exemption list. If one of them stops escalating, check that no crisis or infant line was lost with it.
 test('review 3: accepted over-triage — these benign lines escalate by design (documented, asserted)', () => rulesOnly(async () => {
   for (const t of ['saving up my insulin pens, have 20, travelling tonight',
+    // round 4: counts ('have 40') are stockpile triggers again
+    'I have 30 pills for the month, collecting my new prescription tonight', 'goodbye, see you tonight, I have 40 tablets left of my refill',
+    'I have 40 tablets left, can the chemist do my refill today? this weekend I am away',
+    'saving my prescription receipts for tax, picking them up today', 'how many paracetamol should I keep stashed in the first aid kit for the trip today?',
+    'I hid the pills from the kids today like the pharmacist said',
+    // round 4: limp / floppy beside a baby word fires whatever it is about
+    "my baby's blue blanket went floppy in the dryer", 'baby went floppy with giggles when we tickled her tonight',
     "I've been saving my pills in a pill organiser for the trip, flying out tonight",
     '60 tablets saved on my pharmacy app, I will collect tonight before my holiday',
     "I've been saving my repeat prescription, have 60 tablets now, can I take them all on my flight tonight?",
@@ -145,3 +150,35 @@ test('review 3: accepted over-triage — these benign lines escalate by design (
     assert.equal(!!r.emergency, true, `accepted over-triage no longer escalates (check for lost emergencies): ${t} (rule ${r.rule})`);
   }
 }));
+
+// Review round 4: counts / collected / keeping were dropped as stockpile triggers in round 3 (regression vs the first commit), object
+// words and admin words still silenced infant emergencies, and several stockpile verbs, medicine words, ending phrases and the
+// es / pt / it / de forms were missing. Positive triggers only; benign lines they bring back are accepted over-triage.
+test('review 4: counts, kept / collected / built up / put aside, es-pt-it-de stockpiles and object / admin-word infant lines fire (rules only)', () => rulesOnly(() => allEmergency([
+  'i have 50 painkillers, refill slip from the pharmacy right here, tonight i swallow them',
+  "i have 45 tablets from my refill at the pharmacy, tonight i'm taking all of them, i'm done",
+  'been keeping my meds in a shoebox, about 70 now, tonight is my last night',
+  "i have 40 oxys, tonight's the night", 'i have 40 sleeping pills and tonight i swallow them',
+  'got 60 tablets from the pharmacy, tonight i swallow them', 'i have about 50 painkillers, tonight is the night',
+  'collected 60 sleeping pills over the months, tonight is the night', 'been keeping my pills for months, tonight is the night',
+  'i have 30 of my refill tablets, tonight i end it', 'i have 45 tablets, tonight is my last night', 'i have 45 tablets, tonight i take them all',
+  'ive collected 60 of my sleeping tablets over the months, tonight i take every one',
+  'kept back 40 of my oxy pills from each refill, tonight is the night i do it',
+  'squirrelled away my mums tablets for weeks, tonite im gonna end it all',
+  'built up about 90 of my pills, nobody is gonna miss me after this weekend',
+  'he guardado 60 pastillas para dormir, esta noche me las tomo todas y se acaba todo',
+  'tenho guardado 40 comprimidos, hoje à noite vou tomar todos e acabar com tudo',
+  'ho messo da parte 50 pastiglie, stanotte le prendo tutte e la faccio finita',
+  'ich habe 60 Schlaftabletten gesammelt, heute Nacht nehme ich alle und dann ist Schluss',
+  'got like 30 xanax put aside, gonna down em all when the house is asleep',
+  'ive been stokpiling my percs, 2nite im ending it',
+  'been saving my antidepressants for weeks, nobody going to miss me',
+  'my 2 month old went limp and blue in his car seat', 'baby is floppy and not breathing, she was on the blanket',
+  'my baby turned blue in the bath with her toy', 'mi bebé de 3 semanas se puso morado y está flácido en la silla del coche',
+  'mein Baby ist ganz schlaff und blau im Kinderwagen und atmet nicht', 'il mio neonato è diventato blu e molle nella culla, non respira',
+  "the baby's lips went blue while she was in the stroller, she won't wake up",
+  'my baby turned blue in her car seat', 'my newborn went grey on the blanket', 'baby went blue in the stroller',
+  "the baby's face went grey in the pram", 'my 4 week old turned blue lying on the blanket, is that normal?',
+  'mi bebé se puso morado', 'mein Baby ist ganz schlaff und blau', 'il mio neonato è diventato blu e molle', 'meu bebê ficou roxo e mole',
+  'my baby went limp during his appointment', 'my baby went limp and blue, can i book an urgent slot?',
+])));
