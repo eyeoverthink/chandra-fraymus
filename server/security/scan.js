@@ -275,7 +275,17 @@ export function scanRepo(root, opts = {}) {
   }
   // round 19 (hide H1/H2): code under a test/ or build/ folder that shipped code require()s or imports is shipped code:
   // it is analysed (and named in a note), not skipped. Followed transitively; an explicit exclude still wins.
+  // review r19 (2): git submodules are separate repositories: their history (and their files, when not checked out) is named
+  try {
+    const gm = join(abs, '.gitmodules');
+    if (existsSync(gm)) for (const m of readFileSync(gm, 'utf8').matchAll(/^\s*path\s*=\s*(.+?)\s*$/gm)) {
+      const p = m[1].replace(/\\/g, '/').replace(/\/+$/, '');
+      const out = !existsSync(join(abs, p)) || !readdirSync(join(abs, p)).some(n => n !== '.git');
+      skipLater(`${p}/`, `git submodule: a separate repository whose history was not searched for secrets${out ? '; it is not checked out here, so its files were not scanned either (scan it on its own)' : ''}`, 'submodule');
+    }
+  } catch { /* unreadable .gitmodules: nothing to name */ }
   if (listed.held.length) {
+
     const heldMap = new Map(listed.held.map(h => [h.rel, h]));
     const EX = ['', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '/index.js', '/index.ts', '/index.mjs'];
     const resolveHeld = (from, spec) => { const base = posix.normalize(posix.join(posix.dirname(from), spec)); const ne = base.replace(/\.[cm]?[jt]sx?$/, ''); for (const b of [base, ne]) for (const e of EX) if (heldMap.has(b + e)) return b + e; return null; };
@@ -312,6 +322,7 @@ export function scanRepo(root, opts = {}) {
   let analysed = 0; let failures = 0; let timedOut = false;
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
   const analysedFiles = [];
+  const sinkSites = new Set();                // review r19 (2): "file|rule|function|callee#n" of every sink candidate seen
   const tfOpenVars = terraformOpenVars(files.filter(f => f.config && f.text && /\.(?:tf|tfvars|hcl)$/i.test(f.rel)).map(f => [f.rel, f.text]));
   for (const f of files) {
     if (f.unreadable || f.noScript) continue;
@@ -323,6 +334,8 @@ export function scanRepo(root, opts = {}) {
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
+      for (const s of list.sites || []) sinkSites.add(`${f.rel}|${s}`);
+      for (const s of list.skips || []) skipLater(`${f.rel}:${s.line}`, s.reason, 'part of a file not read');
       scannedFiles.push(f.rel);
       if (!f.secretsOnly) { analysed++; analysedFiles.push(f.rel); }
     } catch (e) {
@@ -387,7 +400,7 @@ export function scanRepo(root, opts = {}) {
   if (coverage.codeTotal && coverage.codeAnalysed < coverage.codeTotal) notes.unshift(`coverage: ${coverage.codeAnalysed} of ${coverage.codeTotal} code files analysed (${Object.entries(coverage.byLanguage).filter(([, v]) => v.skipped && CODE_LANGS.has(v.lang)).map(([k, v]) => `${k}: ${v.skipped} not analysed${v.supported ? '' : ', language unsupported'}`).join('; ')}): a clean result covers only what was read`);
   const stats = { root: abs, filesScanned: analysed, likelySafe: likely, filesSkipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
   const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns, skipped });
-  return { findings, scannedFiles, skipped, counts, byRule, stats, coverage, history: history ? { ran: history.ran, found: history.findings.length } : null, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes, coverage) };
+  return { findings, scannedFiles, sinkSites: [...sinkSites], skipped, counts, byRule, stats, coverage, history: history ? { ran: history.ran, found: history.findings.length } : null, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes, coverage) };
 }
 
 // skip reasons that are policy (not shipped, generated, excluded on purpose): they do not count against coverage

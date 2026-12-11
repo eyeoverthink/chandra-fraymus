@@ -236,6 +236,8 @@ export function hipaaOfRule(ruleId) {
   if (RULE_TO_HIPAA[ruleId]) return RULE_TO_HIPAA[ruleId];
   const suffix = String(ruleId || '').split('/').pop();
   if (suffix === 'unsafe-deserialization') return [['164.312(c)(1)', 'Integrity (the server itself is taken over)'], ['164.312(a)(1)', 'Access control']];
+  if (suffix === 'missing-auth') return RULE_TO_HIPAA['express/missing-auth'];
+
   return RULE_TO_HIPAA[`js/${suffix}`] || [];
 }
 /** Which safeguards a language's rules can speak to (round 19 coverage: a safeguard backed by 0 analysed files is not assessed). */
@@ -271,7 +273,11 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
     for (const x of live) for (const [id, spec] of hipaaOfRule(x.ruleId)) if (id === s.id) linked.push({ ruleId: x.ruleId, file: x.file, line: x.line, severity: x.severity, tier: x.tier || 'primary', status: x.status || 'open', reviewState: x.reviewState || null, spec });
     const open = linked.filter(l => l.status === 'open' || l.reviewState === 'pending');
     const serious = open.filter(l => l.tier !== 'likely-safe' && (l.severity === 'critical' || l.severity === 'high'));
-    const backing = langs.filter(([k]) => (LANG_SAFEGUARDS[k] || []).includes(s.id)).reduce((n, [, v]) => n + v.analysed, 0);
+    // review r19 (2): with code present, only analysed CODE backs a safeguard (a YAML file alone does not assess access
+    // control or authentication); a config-only repository is backed by its config files
+    const codePresent = !!(cov && cov.codeTotal > 0);
+    const backing = langs.filter(([k, v]) => (LANG_SAFEGUARDS[k] || []).includes(s.id) && (!codePresent || v.code)).reduce((n, [, v]) => n + v.analysed, 0);
+
     const covered = cov ? { analysed: backing, codeAnalysed: cov.codeAnalysed, codeTotal: cov.codeTotal, skipped: skippedCode } : null;
     const counts = `${linked.length} finding(s) bear on it: ${serious.length} open critical/high in the main list, ${open.length - serious.length} other open, ${linked.length - open.length} accepted risk.`;
     let status, summary;

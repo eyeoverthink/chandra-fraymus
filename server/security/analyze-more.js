@@ -11,7 +11,7 @@
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { analyzeConfig, knownKeys, redact, scanSecretsInText, LOCAL_HOST, PHI_WORDS } from './analyze.js';
+import { analyzeConfig, knownKeys, redact, scanSecretsInText, snippetAround, LOCAL_HOST, PHI_WORDS } from './analyze.js';
 import { lineIndex } from './lexer.js';
 
 const at = (ruleId, line, message, extra = {}) => ({ ruleId, line, col: 1, message, snippet: '', ...extra });
@@ -92,7 +92,8 @@ function containerYaml(lines, out, rel) {
     if (/^\s*allowPrivilegeEscalation\s*:\s*true\b/.test(line)) out.push(at('iac/privileged-container', i + 1, 'A container allows privilege escalation.', { severity: 'medium' }));
     if (/^\s*(?:hostNetwork|hostPID|hostIPC)\s*:\s*true\b/.test(line)) out.push(at('iac/privileged-container', i + 1, 'A pod shares the host network or process namespace.', { severity: 'medium' }));
     const im = line.match(/^\s*(?:-\s*)?image\s*:\s*['"]?([^\s'"#]+)/);
-    if (im && !im[1].includes('$') && !im[1].includes('@sha256:') && (/:latest$/i.test(im[1]) || !/:[^/]+$/.test(im[1]))) out.push(at('iac/unpinned-image', i + 1, `The image ${im[1]} is not pinned to a version (or is :latest).`));
+    // review r19 (2): a digest (`@sha256:…`, or a Helm `@{{ .Values.digest }}`) pins the image; a template we cannot resolve is not judged
+    if (im && !/[@$]|\{\{/.test(line) && (/:latest$/i.test(im[1]) || !/:[^/]+$/.test(im[1]))) out.push(at('iac/unpinned-image', i + 1, `The image ${im[1]} is not pinned to a version (or is :latest).`));
     // review r19: a hostPath volume mounts the node's own files; "/" or the container runtime socket is the whole node
     if (/^\s*hostPath\s*:\s*$/.test(line)) for (let k = i + 1; k <= Math.min(lines.length - 1, i + 3); k++) {
       const hp = lines[k].match(/^\s*path\s*:\s*['"]?([^\s'"#]+)/);
@@ -135,7 +136,10 @@ export function analyzeConfigFile(rel, text, { tfOpenVars = new Set() } = {}) {
   if (/^(?:Dockerfile|Containerfile)(?:\..+)?$|\.dockerfile$/i.test(base)) dockerfile(lines, out);
   if (/\.ya?ml$/i.test(base)) containerYaml(lines, out, rel);
   tlsConfig(lines, out);
-  return withSnippets(lines, [...analyzeConfig(rel, text), ...out]);
+  const cfg = analyzeConfig(rel, text);
+  const res = withSnippets(lines, [...cfg, ...out]);
+  Object.defineProperty(res, "skips", { value: cfg.skips || [], enumerable: false });
+  return res;
 }
 
 // ---------- Python / Go / Java ----------
@@ -180,7 +184,20 @@ function statements(text, lang) {
   if (cur.trim()) out.push({ text: cur, line: start });
   return out;
 }
+/** Split on top-level commas (not inside brackets or strings). */
+function splitTop(s) {
+  const out = []; let d = 0, q = null, start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) { if (c === '\\') { i++; continue; } if (c === q) q = null; continue; }
+    if (c === '"' || c === "'") { q = c; continue; }
+    if ('([{'.includes(c)) d++; else if (')]}'.includes(c)) d--; else if (c === ',' && d === 0) { out.push(s.slice(start, i)); start = i + 1; }
+  }
+  out.push(s.slice(start));
+  return out;
+}
 // a string literal of any quote kind (inner quotes of the other kind allowed)
+
 const STR = '(?:"(?:\\\\.|[^"\\\\\\n])*"|\'(?:\\\\.|[^\'\\\\\\n])*\'|`[^`]*`)';
 const F_STR = /\b[fF][rR]?(?:"(?:\\.|[^"\\\n])*\{[^}]+\}(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*\{[^}]+\}(?:\\.|[^'\\\n])*')/;
 const PCT_FMT = /(?:"[^"\n]*%[sdrf][^"\n]*"|'[^'\n]*%[sdrf][^'\n]*')\s*%\s*[\w([]/;
@@ -222,7 +239,20 @@ export function analyzePoly(rel, text, lang) {
   // tainted names: assigned from a request source (or from another tainted name); Java/Spring annotated parameters
   const tainted = new Set();
   if (lang === 'java') for (const m of text.matchAll(/@(?:RequestParam|PathVariable|RequestBody|RequestHeader|CookieValue|QueryParam|PathParam|FormParam)\b(?:\([^)]*\))?\s+(?:final\s+)?[\w<>[\],.? ]+?\s+([A-Za-z_]\w*)\s*[,)]/g)) tainted.add(m[1]);
-  if (lang === 'python') for (const m of text.matchAll(/def\s+\w+\s*\(([^)]*)\)/g)) for (const a of m[1].split(',')) { const n = a.trim().split(/[:=]/)[0].trim(); if (/^(?:request|req)$/.test(n)) { /* the request object itself */ } }
+  // review r19 (2): parameters of a FastAPI / Flask route function are request input (path, query and body values),
+  // except the request object itself and values injected by Depends()/Security()
+  const routes = [];
+  if (lang === 'python') for (let k = 0; k < sts.length; k++) {
+    const dm = sts[k].text.match(/^\s*@\s*(\w+)\.(get|post|put|patch|delete|route|api_route|websocket)\s*\(([\s\S]*)\)\s*$/);
+    if (!dm) continue;
+    let j = k + 1; while (j < sts.length && /^\s*@/.test(sts[j].text)) j++;
+    const def = sts[j]?.text.match(/^\s*(?:async\s+)?def\s+(\w+)\s*\(([\s\S]*)\)\s*(?:->[^:]+)?:/); if (!def) continue;
+    const decos = sts.slice(k, j).map(s => s.text).join('\n');
+    const params = splitTop(def[2]).map(x => x.trim()).filter(Boolean);
+    const injected = params.filter(x => /=\s*(?:Depends|Security)\s*\(/.test(x));
+    for (const prm of params) { const nm = prm.replace(/^\*+/, '').split(/[:=]/)[0].trim(); if (/^[A-Za-z_]\w*$/.test(nm) && !/^(?:self|cls|request|req|response|background_tasks|db|session)$/.test(nm) && !/=\s*(?:Depends|Security)\s*\(/.test(prm)) tainted.add(nm); }
+    routes.push({ line: sts[k].line, method: dm[2], args: dm[3], decos, injected, name: def[1] });
+  }
   const assignRe = lang === 'python' ? /^\s*([A-Za-z_][\w]*(?:\s*,\s*[A-Za-z_]\w*)*)\s*(?::[^=]+)?=(?!=)\s*([\s\S]+)$/ : lang === 'go' ? /^\s*(?:var\s+)?([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*(?:[\w.*[\]]+\s*)?:?=(?!=)\s*([\s\S]+)$/ : /^\s*(?:final\s+)?(?:[\w<>[\],.? ]+?\s+)?([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]+)$/;
   const names = (s) => [...tainted].some(n => new RegExp(`(?<![\\w.])${n}(?![\\w])`).test(s));
   const isT = (s) => src.test(s) || names(s);
@@ -230,6 +260,27 @@ export function analyzePoly(rel, text, lang) {
   const constIds = new Set([...text.matchAll(/^([A-Za-z_]\w*)\s*=\s*(['"])[^'"\n{}]*\2\s*$/gm)].map(m => m[1]));
   for (let r = 0; r < 3; r++) for (const st of sts) { const m = st.text.match(assignRe); if (m && isT(m[2])) for (const n of m[1].split(',')) tainted.add(n.trim()); }
   for (const st of sts) { const m = st.text.match(assignRe); if (m && SQL_KW.test(m[2]) && stringBuilt(m[2], lang)) for (const n of m[1].split(',')) built.set(n.trim(), m[2]); }
+  // review r19 (2): FastAPI writes with no dependency that rejects the caller. A Depends(fn) whose body (in this file)
+  // never raises is a fake gate; an app/router-wide `dependencies=[...]` or Security()/OAuth2 scheme is trusted.
+  if (lang === 'python') {
+    const fastapi = /\bfrom\s+fastapi\b|\bimport\s+fastapi\b/.test(text);
+    const globalDeps = /\b(?:FastAPI|APIRouter)\s*\([^)]*\bdependencies\s*=/.test(text);
+    const bodyOf = (fn) => { const m = text.match(new RegExp(`^([ \\t]*)(?:async\\s+)?def\\s+${fn}\\s*\\([\\s\\S]*?\\)\\s*(?:->[^:]+)?:\\s*\\n((?:\\1[ \\t]+.*\\n?|\\s*\\n)*)`, 'm')); return m ? m[2] : null; };
+    if (fastapi && !globalDeps) for (const r of routes) {
+      if (!/^(?:post|put|patch|delete)$/.test(r.method) || /\bdependencies\s*=/.test(r.args)) continue;
+      let gate = null, fake = null;
+      for (const inj of r.injected) {
+        const fn = (inj.match(/(?:Depends|Security)\s*\(\s*([A-Za-z_][\w.]*)/) || [])[1];
+        if (!fn || /Security\s*\(/.test(inj)) { gate = inj; break; }
+        const body = fn.includes('.') ? null : bodyOf(fn);
+        if (body === null || /\braise\b|HTTPException|\bjwt\.decode\b|\bverify\w*\s*\(|\bauthenticate\w*\s*\(|\bDepends\s*\(\s*oauth2|abort\s*\(/.test(body)) { gate = inj; break; }
+        fake = fn;
+      }
+      if (gate) continue;
+      out.push(at(`${p}/missing-auth`, r.line, fake ? `${r.method.toUpperCase()} route ${r.name}() writes data and its only dependency, ${fake}(), never rejects a caller (it raises nothing): any caller is let in.` : `${r.method.toUpperCase()} route ${r.name}() writes data and no authentication dependency is in its signature or on the app/router.`));
+    }
+  }
+  const pyClients = lang === 'python' ? new Set([...text.matchAll(/(?:\bas\s+|(\b[A-Za-z_]\w*)\s*=\s*)?(?:httpx\.(?:Async)?Client|requests\.Session|aiohttp\.ClientSession|urllib3\.PoolManager)\s*\([^)]*\)(?:\s+as\s+([A-Za-z_]\w*))?/g)].map(m => m[1] || m[2]).filter(Boolean)) : new Set();
   const sqlCall = lang === 'python' ? /\.(?:execute|executemany|executescript|raw|extra|read_sql|read_sql_query)\s*\(|\b(?:text|read_sql)\s*\(/g
     : lang === 'go' ? /\.(?:Query|QueryRow|Exec|QueryContext|QueryRowContext|ExecContext|Raw|Prepare|PrepareContext|Select|Get)\s*\(/g
       : /\.(?:executeQuery|executeUpdate|executeLargeUpdate|execute|addBatch|prepareStatement|prepareCall|createQuery|createNativeQuery|createSQLQuery|queryForList|queryForObject|queryForMap|query|update|batchUpdate)\s*\(/g;
@@ -268,6 +319,9 @@ export function analyzePoly(rel, text, lang) {
       if (de) { const a0 = firstArg(t, de.index + de[0].length - 1); out.push(at(`${p}/unsafe-deserialization`, st.line, `${de[0].replace(/\s*\($/, '')} turns bytes into live Python objects: data from outside can run code.`, isT(a0) ? {} : { severity: 'medium' })); }
       const wh = t.match(/\bhashlib\.(?:md5|sha1)\s*\(|\bhashlib\.new\s*\(\s*['"](?:md5|sha1)['"]/i);
       if (wh) out.push(weakHash(p, st.line, t));
+      // review r19 (2): server-side requests to a URL the request chose (requests / httpx / urllib / a client object)
+      const rq = t.match(new RegExp(`(?<![\\w.])(?:(requests|httpx|urllib3)\\.(?:get|post|put|patch|delete|head|options|request|stream)|urllib\\.request\\.urlopen|urlopen|(${[...pyClients].join('|') || '__none__'})\\.(?:get|post|put|patch|delete|head|request|stream|urlopen))\\s*\\(`));
+      if (rq) { const args = allArgs(t, rq.index + rq[0].length - 1); const target = /\.request\s*\($/.test(rq[0]) ? args[1] : args[0]; if (target && !isLiteral(target) && isT(target)) out.push(at(`${p}/ssrf`, st.line, 'Request input chooses the URL of a server-side HTTP request (internal services and cloud metadata become reachable).')); }
       if (/\bverify\s*=\s*False\b|\bssl\._create_unverified_context\b|\bCERT_NONE\b|\bcheck_hostname\s*=\s*False\b/.test(t)) out.push(at('tls/verification-disabled', st.line, 'TLS certificate verification is turned off (verify=False / CERT_NONE): anyone in the network path can read or change the data (164.312(e)(1)).'));
     } else if (lang === 'go') {
       const ec = t.match(/\bexec\.Command(?:Context)?\s*\(/);
@@ -280,19 +334,28 @@ export function analyzePoly(rel, text, lang) {
       }
       if (/\b(?:md5|sha1)\.(?:New|Sum)\s*\(/.test(t)) out.push(weakHash(p, st.line, t));
       if (/\bInsecureSkipVerify\s*:\s*true\b/.test(t)) out.push(at('tls/verification-disabled', st.line, 'InsecureSkipVerify: true turns off TLS certificate checks (164.312(e)(1)).'));
+      // review r19 (2): request input chooses a file (gin c.Param / c.Query, net/http FormValue ...) without filepath.Base
+      const gp = t.match(/\b(?:os\.(?:Open|OpenFile|ReadFile|Create|Remove|RemoveAll|WriteFile)|ioutil\.(?:ReadFile|WriteFile)|http\.ServeFile|c\.(?:File|FileAttachment|SaveUploadedFile))\s*\(/);
+      if (gp) { const args = allArgs(t, gp.index + gp[0].length - 1).join(','); if (isT(args) && !/filepath\.Base\s*\(/.test(args) && !/strings\.HasPrefix\s*\(/.test(text)) out.push(at(`${p}/path-traversal`, st.line, 'Request input builds a file path (filepath.Join does not stop "../"): files outside the folder can be read or written.')); }
     } else {
       const ex = t.match(/\bRuntime\.getRuntime\(\)\.exec\s*\(|\bnew\s+ProcessBuilder\s*\(/);
       if (ex) { const a0 = firstArg(t, ex.index + ex[0].length - 1); if (!isLiteral(a0)) out.push(at(`${p}/command-injection`, st.line, isT(a0) ? 'Request input reaches Runtime.exec / ProcessBuilder.' : 'Runtime.exec / ProcessBuilder runs a command built from non-constant parts.', isT(a0) ? {} : { severity: 'medium' })); }
       if (/\bnew\s+(?:ObjectInputStream|XMLDecoder)\s*\(/.test(t)) out.push(at(`${p}/unsafe-deserialization`, st.line, 'Java deserialization (ObjectInputStream / XMLDecoder) turns bytes into live objects: data from outside can run code.', isT(t) ? {} : { severity: 'medium' }));
       if (/\bMessageDigest\.getInstance\s*\(\s*"(?:MD5|SHA-?1)"/i.test(t)) out.push(weakHash(p, st.line, t));
+      // review r19 (2): JAX-RS / Spring / servlet input chooses a file
+      const jp = t.match(/\bnew\s+(?:File|FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile)\s*\(|\b(?:Paths\.get|Path\.of)\s*\(|\bFiles\.(?:readAllBytes|readString|readAllLines|newInputStream|newOutputStream|newBufferedReader|lines|write|writeString|delete|deleteIfExists|copy|move)\s*\(/);
+      if (jp) { const args = allArgs(t, jp.index + jp[0].length - 1).join(','); if (isT(args) && !/\.normalize\s*\(\s*\)\s*\.startsWith|getFileName\s*\(\s*\)|FilenameUtils\.getName/.test(text)) out.push(at(`${p}/path-traversal`, st.line, 'Request input builds a file path: "../" reaches files outside the intended folder.')); }
       if (/\bNoopHostnameVerifier\b|\bALLOW_ALL_HOSTNAME_VERIFIER\b|setHostnameVerifier\s*\(\s*\(\s*\w*\s*,\s*\w*\s*\)\s*->\s*true/.test(t)) out.push(at('tls/verification-disabled', st.line, 'TLS host name verification is turned off (164.312(e)(1)).'));
     }
   }
   // secrets: known formats and NAME = 'literal' (Python constants, Go/Java string fields)
   const li = lineIndex(text); const sec = [];
-  scanSecretsInText(rel, text, li, sec, []);
+  const skips = [];
+  scanSecretsInText(rel, text, li, sec, [], skips);
   const lines = text.split('\n');
-  return withSnippets(lines, [...out, ...sec]);
+  const res = withSnippets(lines, [...out, ...sec]);
+  Object.defineProperty(res, 'skips', { value: skips, enumerable: false });
+  return res;
 }
 function weakHash(p, line, t) {
   const secret = /\b(?:pin|passw\w*|pwd|password|secret|token|otp|ssn|mrn|dob|patient|credential|card|cvv)\b/i.test(t.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' '));
@@ -311,14 +374,18 @@ export function analyzeTemplate(rel, text) {
     const hot = USER.test(expr);
     out.push({ ruleId: 'template/unescaped-output', line: li.lineOf(m.index), col: li.colOf(m.index), message: `The template prints ${expr.slice(0, 60)} without HTML escaping${hot ? ' and it looks like visitor input' : ''}: markup in it runs in the reader's browser. Use the escaping tag (<%= %> / {{ }}).`, snippet: text.slice(li.starts[li.lineOf(m.index) - 1], li.starts[li.lineOf(m.index)] ?? text.length).trim().slice(0, 200), ...(hot ? {} : { severity: 'medium' }) });
   }
-  const sec = []; scanSecretsInText(rel, text, li, sec, []);
-  return [...out, ...sec];
+  const sec = []; const skips = []; scanSecretsInText(rel, text, li, sec, [], skips);
+  const res = [...out, ...sec];
+  Object.defineProperty(res, 'skips', { value: skips, enumerable: false });
+  return res;
+
 }
 
 /** Any other text file: known-format secrets only (the file is still listed as not analysed for code issues). */
 export function analyzeSecretsOnly(rel, text) {
   const out = [];
-  text.split('\n').forEach((line, i) => { if (line.length > 4000) return; for (const k of knownKeys(line)) out.push({ ruleId: 'js/hardcoded-secret', line: i + 1, col: k.index + 1, message: `Looks like a ${k.label}.`, snippet: redact(line.trim()) }); });
+  // review r19 (2): every line, however long (known-format patterns are linear)
+  text.split('\n').forEach((line, i) => { for (const k of knownKeys(line)) out.push({ ruleId: 'js/hardcoded-secret', line: i + 1, col: k.index + 1, message: `Looks like a ${k.label}.`, snippet: redact(snippetAround(line, k.index)) }); });
   return out;
 }
 
@@ -368,7 +435,8 @@ export function scanGitHistory(root, { maxCommits = 1000, timeoutMs = 20_000, cu
   const revs = list.stdout.split('\n').map(s => s.trim()).filter(s => /^[0-9a-f]{40,64}$/.test(s));
   if (total > revs.length) skipped.push({ file: '.git (history)', reason: `git history: only the ${revs.length} most recent of ${total} commits were searched for secrets; ${total - revs.length} older commits were not read (raise historyMaxCommits to read them)`, kind: 'history', key: 'history truncated' });
   // 2. the ones whose changes touch a key shape (pickaxe without textconv: blob bytes only)
-  const cand = safeGit(root, ['log', '--stdin', '--no-walk=unsorted', '--no-textconv', '--no-ext-diff', '--no-color', '--no-renames', '--format=%H', `-G${HISTORY_PICKAXE}`, '--', '.'], { input: revs.join('\n') + '\n', timeout: left(), maxBuffer: 64 * 1024 * 1024 });
+  const cand = safeGit(root, ['log', '--stdin', '--no-walk=unsorted', '--text', '--no-textconv', '--no-ext-diff', '--no-color', '--no-renames', '--format=%H',
+ `-G${HISTORY_PICKAXE}`, '--', '.'], { input: revs.join('\n') + '\n', timeout: left(), maxBuffer: 64 * 1024 * 1024 });
   if (cand.error || cand.status !== 0) return fail('log -G', cand);
   const shas = [...new Set(cand.stdout.split('\n').map(s => s.trim()).filter(s => /^[0-9a-f]{40,64}$/.test(s)))];
   if (!shas.length) return { findings: [], ran: true, note: `git history: ${revs.length} of ${total} commits searched; no known-format secret in their changes`, files: [], skipped };
@@ -391,7 +459,7 @@ export function scanGitHistory(root, { maxCommits = 1000, timeoutMs = 20_000, cu
   for (const id of ids) { const n = size.get(id); if (n === undefined) continue; if (n > HIST_BLOB_MAX) { tooBig++; continue; } if (n > budget) { overBudget++; continue; } budget -= n; want.push(id); }
   if (tooBig) skipped.push({ file: '.git (history)', reason: `git history: ${tooBig} changed file version(s) larger than 1.5 MB were not read`, kind: 'history', key: 'history truncated' });
   if (overBudget) skipped.push({ file: '.git (history)', reason: `git history: ${overBudget} changed file version(s) were not read because the ${Math.round(maxBytes / 1048576)} MB history read limit was reached`, kind: 'history', key: 'history truncated' });
-  const blobs = new Map();
+  const blobs = new Map(); const binaryBlobs = new Set();
   if (want.length) {
     const cat = safeGit(root, ['cat-file', '--batch'], { input: want.join('\n') + '\n', timeout: left(), maxBuffer: maxBytes + want.length * 128 + 1024, encoding: 'buffer' });
     if (cat.error || cat.status !== 0) return fail('cat-file --batch', cat);
@@ -400,16 +468,22 @@ export function scanGitHistory(root, { maxCommits = 1000, timeoutMs = 20_000, cu
       const nl = buf.indexOf(10, i); if (nl < 0) break;
       const head = buf.subarray(i, nl).toString('latin1').match(/^([0-9a-f]+) (\w+) (\d+)$/); if (!head) break;
       const n = Number(head[3]); const body = buf.subarray(nl + 1, nl + 1 + n); i = nl + 1 + n + 1;
-      if (head[2] === 'blob' && !body.includes(0)) blobs.set(head[1], body.toString('utf8'));
+      // review r19 (2): a text blob with a stray NUL byte is still text; only a mostly-binary blob is set aside (and named)
+      if (head[2] !== 'blob') continue;
+      const ctl = body.reduce((n, b) => n + (b < 9 || (b > 13 && b < 32) ? 1 : 0), 0);
+      if (ctl <= Math.max(8, body.length * 0.05)) blobs.set(head[1], body.toString('utf8'));
+      else binaryBlobs.add(head[1]);
     }
   }
+  // binary file versions whose diff touched a key shape: named one by one (path, commit), never dropped silently
+  for (const c of changes) if (binaryBlobs.has(c.neu)) skipped.push({ file: `${c.file} (history ${c.commit.slice(0, 7)})`, reason: `git history: this version of ${c.file} in commit ${c.commit.slice(0, 7)} is binary (mostly control bytes); it was not searched for keys`, kind: 'history', key: 'history truncated' });
   // 5. added lines (in the new version, not in the old one) through the known-format key patterns
   const findings = []; const seen = new Set(); const files = new Set();
   for (const c of changes) {
     const now = blobs.get(c.neu); if (now === undefined) continue;
     const before = c.old ? new Set((blobs.get(c.old) ?? '').split('\n')) : new Set();
     now.split('\n').forEach((line, idx) => {
-      if (line.length > 4000 || before.has(line)) return;
+      if (before.has(line)) return;
       for (const k of knownKeys(line)) {
         const key = `${c.file}\u0000${k.value}`;
         if (seen.has(key)) continue;
@@ -419,7 +493,7 @@ export function scanGitHistory(root, { maxCommits = 1000, timeoutMs = 20_000, cu
         files.add(c.file);
         findings.push({ ruleId: 'git/secret-in-history', line: idx + 1, col: k.index + 1, severity: 'high', file: c.file,
           message: `In history: a ${k.label} was committed in ${c.commit.slice(0, 7)} (${c.date}) and is still in the git history, though it is no longer in the working tree. Rotate it: removing it from the code does not revoke it, and every clone holds it.`,
-          snippet: `${c.commit.slice(0, 7)} ${redact(line.trim())}` });
+          snippet: `${c.commit.slice(0, 7)} ${redact(snippetAround(line, k.index))}` });
       }
     });
   }

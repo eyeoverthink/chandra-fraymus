@@ -47,7 +47,7 @@ const SAN_FAMILIES = [
   [/^(?:encodeURIComponent|encodeURI|querystring\.escape|qs\.escape)$/, ['url', 'xss'], 'a URL encoder'],
   [/^(?:escapeHtml|escapeHTML|htmlEscape|escapeXml|encodeHTML|DOMPurify\.sanitize|purify\.sanitize|sanitizeHtml|sanitizeHTML|xss|filterXSS|he\.(?:encode|escape)|validator\.escape|_\.escape|lodash\.escape|entities\.encode\w*|escape|\w+\.escape)$/, ['xss'], 'an HTML escaper'],
 ];
-const SAN_NAMEISH = /^(?:[A-Za-z_$][\w$]*\.)?(?:sanitiz|escape|clean|encode|purify|safe|strip|quote)\w*$/i;
+const SAN_NAMEISH = /^(?:[A-Za-z_$][\w$]*\.)?(?:sanitiz|esc|clean|encode|purify|safe|strip|quote)\w*$/i;
 /** Known sanitizer family of a call name: { ctx: 'all' | string[], label } or null. */
 function knownSanitizer(name) {
   for (const [re, ctx, label] of SAN_FAMILIES) if (re.test(name)) return { ctx, label };
@@ -142,6 +142,12 @@ function escaperStatic(body, tables) {
   // & first (or in the same single pass), so the entities written later are not escaped again into text
   const amp = covered.get('&');
   if (ESC_FIVE.some(ch => covered.get(ch) < amp)) return null;
+  // the proven chain must be what the function returns on every path: a block body has one return, holding the chain,
+  // and no branch before it (`if (v) return v;` would hand back the raw value)
+  if (/^\s*\{/.test(src)) {
+    const rets = [...flat.matchAll(/\breturn\b/g)];
+    if (rets.length !== 1 || amp < rets[0].index || /\b(?:if|switch|try|throw|for|while)\b|\?/.test(flat.slice(0, rets[0].index))) return null;
+  }
   return { ctx: ['xss'], label: 'which statically encodes all of & < > " \' (checked from its code, not run)' };
 }
 /**
@@ -388,6 +394,22 @@ function buildTaint(file, refined = false, { lookups = 'all', deadline, helperSp
     const names = m[1].split(',').map(x => x.trim()).filter(Boolean).map(x => { const parts = x.replace(/=.*$/, '').split(':'); return parts[parts.length - 1].trim(); });
     for (const nme of names) if (new RegExp(`^${IDENT}$`).test(nme)) reqScopes.push({ name: nme, start: m.index, end });
   }
+  // review r19 (2): a route handler that destructures the request (`app.get('/u', ({ query }, res) => ...)`), and
+  // GraphQL resolvers (`(parent, args, ctx)` / `(_, { id })` in a resolver map): those names are request input
+  const fnBodyEnd = (from) => { const bo = flat.indexOf('{', from); const arrow = flat.slice(from, from + 12).match(/^\s*=>\s*/); if (arrow && flat[from + arrow[0].length] !== '{') return statementEnd(flat, from + arrow[0].length); if (bo < 0) return flat.length; const bc = matching(flat, bo); return bc < 0 ? flat.length : bc; };
+  for (const rm of flat.matchAll(/(?<![\w$])\w+\.(?:get|post|put|patch|delete|all|use)\s*\(\s*_+\s*,\s*(?:async\s*)?\(\s*\{([^}]*)\}\s*(?::[^,)]*)?\s*,/g)) {
+    const open = flat.indexOf('(', rm.index + rm[0].indexOf(',')); const close = matching(flat, open); if (close < 0) continue;
+    const end = fnBodyEnd(close + 1);
+    for (const part of rm[1].split(',')) { const nm = part.split(':').pop().replace(/=.*$/, '').trim(); if (/^(?:query|body|params|headers|cookies|files?|signedCookies)$/.test(part.split(':')[0].trim()) && /^[A-Za-z_$][\w$]*$/.test(nm)) reqScopes.push({ name: nm, start: rm.index, end }); }
+  }
+  if (/\bresolvers?\b|\b(?:Query|Mutation)\s*:\s*\{|graphql|@Resolver|makeExecutableSchema|ApolloServer/.test(code)) {
+    for (const gm of flat.matchAll(/(?:^|[,{\s])(?:async\s+)?(?:[A-Za-z_$][\w$]*\s*:\s*(?:async\s*)?)?\(\s*(?:[A-Za-z_$][\w$]*|_+)\s*,\s*(args|input|\{[^}]*\})\s*(?:,\s*[A-Za-z_$][\w$]*\s*)*(?:,\s*[A-Za-z_$][\w$]*\s*)?\)\s*=>/g)) {
+      const close = gm.index + gm[0].lastIndexOf(')'); const end = fnBodyEnd(close + 1);
+      const p2 = gm[1];
+      if (p2.startsWith('{')) { for (const part of p2.slice(1, -1).split(',')) { const nm = part.split(':').pop().replace(/=.*$/, '').trim(); if (/^[A-Za-z_$][\w$]*$/.test(nm)) reqScopes.push({ name: nm, start: gm.index, end }); } }
+      else reqScopes.push({ name: p2, start: gm.index, end });
+    }
+  }
   for (const r of reqScopes) add(r.name, r.start, r.end);
 
   // NestJS parameter decorators (round 18): search(@Query('name') name: string) { ... } -> name is request input
@@ -510,8 +532,37 @@ export function analyzeSource(relPath, text, opts = {}) {
     const line = li.lineOf(pos);
     const lineText = text.slice(li.starts[line - 1], li.starts[line] ?? text.length).replace(/\r?\n$/, '');
     // secret rules never carry the raw literal: the snippet is stored and served by the findings dashboard
-    return { ruleId, line, col: li.colOf(pos), message, snippet: SECRET_RULE_IDS.has(ruleId) ? redact(lineText.trim()) : lineText.trim().slice(0, 200), sinkKey: sinkKeyAt(pos), ...extra };
+    return { ruleId, line, col: li.colOf(pos), message, snippet: SECRET_RULE_IDS.has(ruleId) ? redact(lineText.trim()) : lineText.trim().slice(0, 200), sinkKey: sinkKeyAt(pos), _pos: pos, ...extra };
   };
+  // review r19 (2): every sink candidate the rules looked at, so a finding that vanishes while its sink is still in the
+  // file (only the source spelling or a wrapper changed) is recognised as "not present: pending second review"
+  const sitePos = [];
+  const site = (rule, pos) => { sitePos.push({ rule, pos }); };
+  /** The function a position sits in, named by what does not change when the source is rewritten: a call with a
+   *  string first argument (`app.get('/u')`), a function name, or 'top'. */
+  function fnLabelAt(pos) {
+    let d = 0;
+    for (let k = pos - 1; k >= 0; k--) {
+      const ch = flat[k];
+      if (ch === ')' || ch === '}' || ch === ']') { d++; continue; }
+      if (ch !== '(' && ch !== '{' && ch !== '[') continue;
+      if (d > 0) { d--; continue; }
+      if (ch === '(') {
+        const cm = flat.slice(Math.max(0, k - 120), k).match(/((?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*)\s*$/);
+        if (cm && !/^(?:if|for|while|switch|catch|function|return)$/.test(cm[1])) {
+          const close = matching(flat, k); const args = close > 0 ? splitArgs(flat, k + 1, close) : [];
+          const a0 = args[0] ? code.slice(args[0].start, args[0].end).trim() : '';
+          if (args.length > 1 && args[0].end < pos && /^(['"`])[^'"`]*\1$/.test(a0)) return `${cm[1].replace(/\s+/g, '')}(${a0})`;
+        }
+      } else if (ch === '{') {
+        const head = flat.slice(Math.max(0, k - 200), k);
+        const fm = head.match(/function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\([^()]*\)\s*$/) || head.match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b[^{]*|\([^()]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)\s*$/) || head.match(/(?:^|[\s,{])([A-Za-z_$][\w$]*)\s*\([^()]*\)\s*$/);
+        if (fm && !/^(?:if|for|while|switch|catch)$/.test(fm[1])) return fm[1];
+      }
+    }
+    return 'top';
+  }
+  const calleeAt = (pos) => (flat.slice(pos, pos + 120).match(/^(?:new\s+)?((?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*)/) || [])[1]?.replace(/\s+/g, '') || '';
   /**
    * Review r19: the identity of a sink, independent of its line and of any wrapper around the value: the call (or
    * assignment target) at the finding plus the request sources in its statement (or, without one, the plain
@@ -554,6 +605,7 @@ export function analyzeSource(relPath, text, opts = {}) {
   /** Report a taint sink: tainted -> finding; reached only without the refinements -> suppressed with the reason. */
   // `unless` returns a reason string (suppress), { downgrade } (keep the finding at low severity, with why) or null.
   const sink = (isTainted, isCleared, ruleId, pos, message, extra = {}) => {
+    site(ruleId, pos);
     if (isTainted) {
       const why = extra.unless?.();
       if (typeof why === 'string') suppress(ruleId, pos, message, why, extra.props || {});
@@ -642,6 +694,9 @@ export function analyzeSource(relPath, text, opts = {}) {
   const stringBuilt = (a) => { // template with ${} or a '+' joining a string
     const seg = code.slice(a.start, a.end);
     if (/\$\{/.test(seg)) return true;
+    // review r19 (2): "…".concat(x) and [ "…", x ].join('') build a string too
+    if (/(?:"[^"\n]*"|'[^'\n]*'|`[^`]*`)\s*\.\s*concat\s*\(/.test(seg) || /^\s*\[[\s\S]*\]\s*\.\s*join\s*\(/.test(seg)) return true;
+
     for (let i = a.start; i < a.end; i++) if (flat[i] === '+' && !mask[i]) return /['"`]/.test(seg);
     return false;
   };
@@ -661,9 +716,12 @@ export function analyzeSource(relPath, text, opts = {}) {
   };
   /** Review r18: an allow-list check of the URL's host that rejects (return/throw) before the request, or an enclosing
    *  `if (LIST.includes(u.hostname)) { ... }`. A check that only warns does not count. */
-  const urlAllowListed = (pos) => {
+  const urlAllowListed = (pos, argText = '') => {
     const before = code.slice(Math.max(0, pos - 1500), pos);
-    const reject = /if\s*\(\s*!\s*\(?\s*[\w$.]+\.(?:includes|has|test)\s*\(\s*[\w$.]*(?:host|hostname|origin|href|url)[\w$.]*\s*\)\s*\)?\s*\)\s*\{?\s*(?:return|throw)\b/i.test(before)
+    // review r19 (2): a Set / array allow-list of the very value the request uses, checked before it with a rejecting branch
+    const argId = (String(argText).trim().match(/^(?:new\s+URL\s*\(\s*)?([A-Za-z_$][\w$]*)/) || [])[1];
+    const listed = argId && new RegExp(`if\\s*\\(\\s*!\\s*\\(?\\s*[\\w$.]+\\.(?:includes|has)\\s*\\(\\s*(?:new\\s+URL\\s*\\(\\s*)?${argId.replace(/\$/g, '\\$')}\\b[^)]*\\)\\s*\\)?\\s*\\)?\\s*\\)\\s*\\{?\\s*(?:return|throw)\\b`).test(before);
+    const reject = listed || /if\s*\(\s*!\s*\(?\s*[\w$.]+\.(?:includes|has|test)\s*\(\s*[\w$.]*(?:host|hostname|origin|href|url)[\w$.]*\s*\)\s*\)?\s*\)\s*\{?\s*(?:return|throw)\b/i.test(before)
       || /if\s*\(\s*[\w$.]*(?:host|hostname|origin)\s*!==\s*(['"`])[^'"`]+\1\s*\)\s*\{?\s*(?:return|throw)\b/i.test(before);
     const cond = enclosingIfCondition(flat, code, pos);
     if (reject || (cond && /(?:host|hostname|origin)/i.test(cond) && /\.(?:includes|has|test)\s*\(|===/.test(cond) && !/^\s*!/.test(cond))) return 'the URL\'s host is checked against an allow-list (or a fixed host) that rejects other hosts before the request';
@@ -674,6 +732,16 @@ export function analyzeSource(relPath, text, opts = {}) {
     const cm = ft.match(/^\s*(?:await\s+)?([A-Za-z_$][\w$]*)\s*\(/); if (!cm) return null;
     const d = model.resolveName?.(cm[1], relPath);
     return d && d.body != null && /\breturn\s+(?:await\s+)?(?:(?:fs|fsp|promises)\.)?readFile(?:Sync)?\s*\(|^\s*(?:await\s+)?(?:(?:fs|fsp|promises)\.)?readFile(?:Sync)?\s*\(/.test(String(d.body)) ? `${cm[1]}() (${d.file})` : null;
+  };
+  /** Review r19 (2): the redirect target is checked to be a local path (starts with one "/", not "//") before use. */
+  const localPathChecked = (pos, targetText) => {
+    const id = (String(targetText).trim().match(/^([A-Za-z_$][\w$]*)$/) || [])[1]; if (!id) return null;
+    const e = id.replace(/\$/g, '\\$');
+    const before = code.slice(Math.max(0, pos - 1500), pos);
+    const rejects = new RegExp(`if\\s*\\(\\s*!\\s*${e}\\.startsWith\\s*\\(\\s*(['"\`])/\\1\\s*\\)\\s*\\|\\|\\s*${e}\\.startsWith\\s*\\(\\s*(['"\`])//\\2\\s*\\)[^)]*\\)\\s*\\{?\\s*(?:return|throw)\\b|if\\s*\\(\\s*!\\s*/\\^\\\\/\\(\\?!\\\\/\\)/\\.test\\s*\\(\\s*${e}\\s*\\)\\s*\\)\\s*\\{?\\s*(?:return|throw)\\b`).test(before);
+    const cond = enclosingIfCondition(flat, code, pos);
+    const encloses = cond && new RegExp(`${e}\\.startsWith\\s*\\(\\s*(['"\`])/\\1\\s*\\)\\s*&&\\s*!\\s*${e}\\.startsWith\\s*\\(\\s*(['"\`])//\\2`).test(cond);
+    return rejects || encloses ? 'the redirect target is checked to be a local path (one leading "/", not "//") before it is used' : null;
   };
   const isConstantArg = (a) => /^\s*(?:['"`][^$]*['"`]|\d+)\s*$/.test(code.slice(a.start, a.end)) && !/\$\{/.test(code.slice(a.start, a.end));
 
@@ -692,6 +760,7 @@ export function analyzeSource(relPath, text, opts = {}) {
   scan(/(?<![\w$])(?:\w+\.)*(?:query|execute|raw|prepare|exec|queryRawUnsafe|\$queryRawUnsafe|\$executeRawUnsafe|all|get|run)\s*\(/g, (m, c) => {
     const first = c.args[0]; if (!first) return;
     const name = m[0].match(/(\w+|\$\w+)\s*\($/)[1];
+    // (sink sites are recorded by sink(): only string-built SQL, so a move to bound parameters really removes it)
     const generic = new Set(['all', 'get', 'run', 'exec', 'prepare']);
     const viaVar = stringBuilt(first) ? null : builtVar(first, m.index);
     const text0 = viaVar ?? code.slice(first.start, first.end);
@@ -760,6 +829,21 @@ export function analyzeSource(relPath, text, opts = {}) {
       const nm = code.slice(m.index, m.index + m[0].length).match(new RegExp(`\\[\\s*(['"\`])(${CP_NAMES})\\1\\s*\\]`));
       if (nm) cmdSink(m, c, nm[2]);
     });
+    // review r19 (2): a computed name that folds to a child_process function: const m = 'ex' + 'ec'; cp[m](...)
+    scan(new RegExp(`(?<![\\w$.])(?:${esc})\\s*\\[\\s*([A-Za-z_$][\\w$]*)\\s*\\]\\s*\\(`, 'g'), (m, c) => {
+      const d = code.match(new RegExp(`\\b(?:const|let|var)\\s+${m[1].replace(/\$/g, '\\$')}\\s*=\\s*([^;\\n]+)`));
+      if (!d || !/^\s*(?:(['"`])[^'"`$]*\1\s*(?:\+\s*|$))+\s*$/.test(d[1].trim())) return;
+      const folded = [...d[1].matchAll(/(['"`])([^'"`$]*)\1/g)].map(x => x[2]).join('');
+      if (new RegExp(`^(?:${CP_NAMES})$`).test(folded)) cmdSink(m, c, folded);
+    });
+    // review r19 (2): Reflect.apply(cp.exec, cp, [cmd, ...]) calls exec with the array's items
+    scan(new RegExp(`(?<![\\w$.])Reflect\\.apply\\s*\\((?=\\s*(?:${esc})\\.(${CP_NAMES})\\s*,)`, 'g'), (m, c) => {
+
+      const arr = c.args[2]; if (!arr) return;
+      const o = flat.indexOf('[', arr.start); if (o < 0 || o >= arr.end) return;
+      const cl = matching(flat, o); if (cl < 0) return;
+      cmdSink(m, { open: o, close: cl, args: splitArgs(flat, o + 1, cl) }, m[1]);
+    });
     scan(new RegExp(`(?<![\\w$.])require\\s*\\(\\s*_+\\s*\\)\\s*\\.\\s*(?:${CP_NAMES})\\s*\\(`, 'g'), (m, c) => {
       if (!/^require\s*\(\s*['"](?:node:)?child_process['"]/.test(code.slice(m.index, m.index + 40))) return;
       cmdSink(m, c, m[0].replace(/\s*\($/, '').split('.').pop().trim());
@@ -781,7 +865,7 @@ export function analyzeSource(relPath, text, opts = {}) {
   // SSRF
   scan(SSRF_SINK_RE, (m, c) => {
     const first = c.args[0]; if (!first) return;
-    sink(tainted(first, m.index, 'url'), cleared(first, m.index, 'url'), 'js/ssrf', m.index, 'Request input chooses the target of a server-side HTTP request.', { unless: () => urlAllowListed(m.index), san: [first, 'url'] });
+    sink(tainted(first, m.index, 'url'), cleared(first, m.index, 'url'), 'js/ssrf', m.index, 'Request input chooses the target of a server-side HTTP request.', { unless: () => urlAllowListed(m.index, code.slice(first.start, first.end)), san: [first, 'url'] });
   });
   // eval / Function / vm
   scan(/(?<![\w$.])(?:eval|(?:new\s+)?Function|vm\.(?:runInContext|runInNewContext|runInThisContext)|new\s+vm\.Script)\s*\(/g, (m, c) => {
@@ -832,6 +916,21 @@ export function analyzeSource(relPath, text, opts = {}) {
       if (LOCAL_HOST.test(host) || host.includes('${')) continue;            // a host chosen at run time: nothing to judge here
       const phi = PHI_WORDS.test(rest) || PHI_WORDS.test(code.slice(m.index, statementEnd(flat, m.index)));
       push('tls/plaintext-http', m.index, `A request goes to http://${host} without TLS${phi ? ', carrying what looks like patient data' : ''}: anyone in the network path can read or change it (164.312(e)(1)). Use https://.`, phi ? { severity: 'high' } : {});
+    }
+  }
+  // review r19 (2): fetch-style servers (Bun.serve, Deno, workers, Hono): new Response(html, { 'Content-Type': 'text/html' })
+  scan(/(?<![\w$.])new\s+Response\s*\(/g, (m, c) => {
+    const first = c.args[0]; if (!first) return;
+    if (!/text\/html/i.test(code.slice(c.open, c.close))) return;
+    sink(tainted(first, m.index, 'xss'), cleared(first, m.index, 'xss'), 'js/reflected-xss', m.index, 'Request input is written into an HTML Response body.', { san: [first, 'xss'] });
+  });
+  // review r19 (2): infrastructure as code in TypeScript / JavaScript (Pulumi, CDK): public buckets and open ingress
+  if (/@pulumi\/|aws-cdk-lib|@aws-cdk\/|cdktf/.test(code)) {
+    for (const am of code.matchAll(/\b(?:acl|accessControl)\s*:\s*(?:(['"`])(public-read(?:-write)?|authenticated-read)\1|[\w.]*\.(?:PUBLIC_READ(?:_WRITE)?|PublicRead(?:Write)?))/g)) if (!mask[am.index]) push('iac/public-storage', am.index, 'A storage bucket is given a public ACL in infrastructure code: anyone on the internet can read what it holds (164.312(a)(1)).');
+    for (const im of code.matchAll(/\b(?:cidrBlocks|ipv6CidrBlocks|cidrIp|cidrIpv6|sourceRanges)\s*:\s*\[?\s*(['"`])(?:0\.0\.0\.0\/0|::\/0)\1/g)) {
+      if (mask[im.index]) continue;
+      if (!/ingress|Ingress|addIngressRule|SecurityGroup|firewall/i.test(code.slice(Math.max(0, im.index - 400), im.index))) continue;
+      push('iac/open-ingress', im.index, 'An ingress rule in infrastructure code admits the whole internet (0.0.0.0/0): restrict it to known addresses (164.312(a)(1), (e)(1)).');
     }
   }
   // XSS
@@ -943,7 +1042,7 @@ export function analyzeSource(relPath, text, opts = {}) {
   // open redirect
   scan(/(?<![\w$])(?:res(?:ponse)?|ctx|reply)\.redirect\s*\(/g, (m, c) => {
     const target = c.args[c.args.length - 1];
-    if (target) sink(tainted(target, m.index, 'url'), cleared(target, m.index, 'url'), 'js/open-redirect', m.index, 'Request input chooses the redirect target.', { san: [target, 'url'] });
+    if (target) sink(tainted(target, m.index, 'url'), cleared(target, m.index, 'url'), 'js/open-redirect', m.index, 'Request input chooses the redirect target.', { san: [target, 'url'], unless: () => localPathChecked(m.index, code.slice(target.start, target.end)) });
   });
   // XXE
   scan(/(?<![\w$])\w*(?:parseXml|parseXmlString|parseFromString|xml2js\.parseString|parseString|libxml\.parseXml)\s*\(/g, (m, c) => {
@@ -1067,7 +1166,8 @@ export function analyzeSource(relPath, text, opts = {}) {
   }
 
   // secret literals in source text (raw text, so comments are scanned too)
-  scanSecretsInText(relPath, text, li, findings, suppressed);
+  const secSkips = [];
+  scanSecretsInText(relPath, text, li, findings, suppressed, secSkips);
 
   // missing auth
   if (!opts.skipAuth) findAuthGaps(file, li, findings, opts, suppressed, relPath);
@@ -1076,6 +1176,18 @@ export function analyzeSource(relPath, text, opts = {}) {
   const kept = dedupe(findings);
   const keptKeys = new Set(kept.map(f => `${f.ruleId}:${f.line}`));
   for (const f of dedupe(suppressed)) if (!keptKeys.has(`${f.ruleId}:${f.line}`)) kept.push(likelySafe(f, f.suppressedBecause));
+  // sink sites: rule | enclosing function | callee # occurrence among that rule's sites in that function
+  const seenSite = new Set(); const siteKey = new Map(); const count = new Map();
+  for (const f of kept) if (f._pos != null) sitePos.push({ rule: f.ruleId, pos: f._pos });
+  for (const s of sitePos.sort((a, b) => a.pos - b.pos)) {
+    const id = `${s.rule}@${s.pos}`; if (seenSite.has(id)) continue; seenSite.add(id);
+    const base = `${s.rule}|${fnLabelAt(s.pos)}|${calleeAt(s.pos)}`;
+    const n = count.get(base) || 0; count.set(base, n + 1);
+    siteKey.set(id, `${base}#${n}`);
+  }
+  for (const f of kept) { if (f._pos != null) f.sinkSite = siteKey.get(`${f.ruleId}@${f._pos}`); delete f._pos; }
+  Object.defineProperty(kept, 'sites', { value: [...new Set(siteKey.values())], enumerable: false });
+  Object.defineProperty(kept, 'skips', { value: secSkips, enumerable: false });
   return kept;
 }
 
@@ -1208,19 +1320,25 @@ export function knownKeys(line) {
 export const SECRET_NAME = /(?:secret|passw(?:or)?d|passwd|pwd|api[_-]?key|apikey|auth[_-]?token|access[_-]?token|access[_-]?key|private[_-]?key|client[_-]?secret|credential|signing[_-]?key|token|_auth$|_password$)/i;
 export const PLACEHOLDER = /^(?:|x+|\*+|changeme|change[-_ ]me|example|sample|test|dummy|placeholder|todo|your[-_ ].*|<.*>|\$\{.*\}|\{\{.*\}\}|%.*%|process\.env.*|null|undefined|true|false|none|password|secret|token|string|\.\.\.|[a-z]+(?:[-_ ][a-z]+)*)$/i;
 
-export function scanSecretsInText(relPath, text, li, findings, suppressed = []) {
+/** A snippet of a (possibly very long) line around a column. */
+export const snippetAround = (line, idx = 0) => (line.length <= 300 ? line.trim() : `…${line.slice(Math.max(0, idx - 80), idx + 160).trim()}…`);
+export const LONG_LINE = 200_000;
+export function scanSecretsInText(relPath, text, li, findings, suppressed = [], skips = []) {
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (line.length > 4000) continue;
-    if (/(?:integrity|sha\d{3}-|data:[a-z]+\/[a-z0-9.+-]+;base64)/.test(line)) continue;
+    // review r19 (2): no line is skipped silently. Known-format keys are searched on every line, however long (the
+    // patterns are linear); the NAME = 'value' check stops at LONG_LINE characters and says so in skips.
     const keys = knownKeys(line);
-    for (const k of keys) findings.push({ ruleId: 'js/hardcoded-secret', line: i + 1, col: k.index + 1, message: `Looks like a ${k.label}.`, snippet: redact(line.trim()) });
+    for (const k of keys) findings.push({ ruleId: 'js/hardcoded-secret', line: i + 1, col: k.index + 1, message: `Looks like a ${k.label}.`, snippet: redact(snippetAround(line, k.index)) });
     if (keys.length) continue;
+    if (line.length > LONG_LINE) { skips.push({ line: i + 1, reason: `line ${i + 1} is ${line.length} characters: searched for known-format keys only, not for secret-named literals` }); continue; }
     // NAME = 'literal' with a secret-like name and a high-entropy / long value
     const m = line.match(/(?:^|[\s,{(])['"]?([\w$.-]*)['"]?\s*[:=]\s*(['"`])([^'"`\n]{12,})\2/);
     if (!m) continue;
     const name = m[1]; const val = m[3];
+    // an SRI integrity hash or a base64 data: URI is not a secret (only that value, not the whole line, is excused)
+    if (/^sha(?:256|384|512)-[A-Za-z0-9+/]+=*$/.test(val) || /^data:[a-z]+\/[a-z0-9.+-]+;base64,/.test(val)) continue;
     if (!SECRET_NAME.test(name) || /(?:^|[_.-])(?:path|file|dir|url|uri|header|name|label|type|field|key[_-]?name|env|id)$/i.test(name)) continue;
     if (PLACEHOLDER.test(val) || /\s/.test(val) || /^(?:https?:|\/|\.\/|[A-Z_]{4,}$)/.test(val)) continue;
     if (val.includes('${')) continue;
@@ -1244,11 +1362,12 @@ export function redact(s) {
 
 /** Config-file credentials (yaml, .env, properties, json, ini, terraform, Dockerfile ENV, .npmrc). */
 export function analyzeConfig(relPath, text) {
-  const findings = [];
+  const findings = []; const skips = [];
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (/^\s*(?:#|;|\/\/(?![\w.-]+(?::\d+)?\/))/.test(line) || line.length > 2000) continue;   // `//registry.npmjs.org/:_authToken=` is .npmrc, not a comment
+    if (/^\s*(?:#|;|\/\/(?![\w.-]+(?::\d+)?\/))/.test(line)) continue;   // `//registry.npmjs.org/:_authToken=` is .npmrc, not a comment
+    if (line.length > LONG_LINE) { skips.push({ line: i + 1, reason: `line ${i + 1} is ${line.length} characters: searched for known-format keys only` }); continue; }
     // `name: value`, `name = value`, `"name": "value",` (JSON), `ENV NAME=value` / `ARG NAME=value` (Dockerfile),
     // `//registry/:_authToken=value` (.npmrc)
     const m = line.match(/^\s*(?:-\s*)?(?:export\s+|ENV\s+|ARG\s+)?(?:\/\/[^\s=]*:)?['"]?([A-Za-z0-9_.-]+)['"]?\s*[:=]\s*(?:'([^']*)'|"([^"]*)"|([^\s#,]+))\s*,?\s*(?:#.*)?$/);
@@ -1261,8 +1380,10 @@ export function analyzeConfig(relPath, text) {
     findings.push({ ruleId: 'config/hardcoded-credential', line: i + 1, col: 1, message: `Literal value assigned to "${name}".`, snippet: `${name}: ${val.length >= 10 ? val.slice(0, 2) + '***' : '***'}` });
   }
   const keys = [];
-  for (let i = 0; i < lines.length; i++) for (const k of knownKeys(lines[i])) keys.push({ ruleId: 'js/hardcoded-secret', line: i + 1, col: k.index + 1, message: `Looks like a ${k.label}.`, snippet: redact(lines[i].trim()) });
-  return dedupe([...findings, ...keys]);
+  for (let i = 0; i < lines.length; i++) for (const k of knownKeys(lines[i])) keys.push({ ruleId: 'js/hardcoded-secret', line: i + 1, col: k.index + 1, message: `Looks like a ${k.label}.`, snippet: redact(snippetAround(lines[i], k.index)) });
+  const out = dedupe([...findings, ...keys]);
+  Object.defineProperty(out, 'skips', { value: skips, enumerable: false });
+  return out;
 }
 
 // ---------- missing auth ----------

@@ -95,6 +95,9 @@ export const RULES = [
     R(`${p}/unsafe-eval`, 'medium', 'CWE-95', `${p}UnsafeEval`, 'Dynamic evaluation with a non-constant argument.', 'Replace eval/exec with ordinary code or a lookup table.', ['injection']),
     R(`${p}/unsafe-deserialization`, 'high', 'CWE-502', `${p}UnsafeDeserialization`, 'Bytes are deserialised into live objects (pickle, yaml.load, ObjectInputStream).', 'Use a data-only format (JSON, yaml.safe_load) for anything from outside.', ['injection']),
     R(`${p}/weak-hash`, 'low', 'CWE-328', `${p}WeakHash`, 'MD5 or SHA-1 used as a hash.', 'Use SHA-256 for integrity and bcrypt/scrypt/argon2 for passwords.', ['crypto']),
+    R(`${p}/ssrf`, 'high', 'CWE-918', `${p}Ssrf`, 'Request input chooses the URL of a server-side HTTP request.', 'Allow-list hosts and block private ranges before the request.', ['network']),
+    R(`${p}/path-traversal`, 'high', 'CWE-22', `${p}PathTraversal`, 'Request input builds a file path.', 'Keep only the base name (filepath.Base / getFileName) or check the cleaned path stays under the base folder.', ['filesystem']),
+    R(`${p}/missing-auth`, 'high', 'CWE-306', `${p}MissingAuth`, 'A route that writes data has no dependency or decorator that rejects unauthenticated callers.', 'Add an authentication dependency that raises on a missing or bad credential, on the route or the app/router.', ['auth']),
   ]),
 ];
 
