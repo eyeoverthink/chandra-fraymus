@@ -106,7 +106,7 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
   function check(action, args, { customerId = null, freeTextOk = false } = {}) {
     const a = normArgs(action, args);
     const order = backend.getOrder(a.orderId);
-    const ev = evaluateAction(action, a, { order, policy, now: clock(), freeTextOk, history: action === 'refund' ? history(a.orderId, customerId || order?.customerId || null) : null });
+    const ev = evaluateAction(action, a, { order, policy, now: clock(), freeTextOk, history: (action === 'refund' || action === 'cancel') ? history(a.orderId, customerId || order?.customerId || null) : null });
     if (ev.decision === 'allow' && action !== 'lookup' && !autoAllowed(backend)) return { ...ev, decision: 'needs_approval', reasons: ['actions on the live store are approved by a person'] };
     return ev;
   }

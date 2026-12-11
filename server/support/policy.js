@@ -72,7 +72,15 @@ const SALE_WORDS = 'final[\\s_-]?sale|sale[\\s_-]?final|all sales (?:are )?final
 const DISPUTE_WORDS = 'dispute|chargeback|charge[\\s_-]?back|fraud|r[uü]ckbuchung';
 const RISK_WORDS = new RegExp(`${SALE_WORDS}|${DISPUTE_WORDS}`, 'i');
 // Round 18: stored value in fr / es / de / it / pt too ("Bon cadeau 40€" auto-refunded). Matched on folded text (accents dropped).
-const STORED_VALUE_INTL = String.raw`bons? (?:d'|de )?(?:cadeau|achat)|cartes? (?:-\s?)?cadeau|cheques? (?:-\s?)?cadeau|avoir client|credit (?:boutique|magasin)|tarjetas? (?:de )?regalo|vales? (?:de )?regalo|cheques? regalo|bonos? (?:de )?regalo|saldo a favor|credito (?:de |en |en la )?tienda|\w*gutschein\w*|geschenkkarte\w*|guthaben\w*|wertkarte\w*|buon[oi] (?:regalo|acquisto)|carta regalo|credito (?:in |del )?negozio|vales?[\s-]?(?:presente|compras?)|cart(?:ao|oes)[\s-]?(?:de )?presente|credito (?:na|da) loja`;
+// Review (r18): hyphen / space variants ("Carte-cadeau", "Bon-cadeau", "Geschenk-Karte", "Cartão - presente"): any run of up to three
+// spaces, hyphens or underscores between the parts (bounded, so linear).
+const SV_SEP = String.raw`[\s_-]{0,3}`;
+const STORED_VALUE_INTL = [
+  `bons?${SV_SEP}(?:d'|de${SV_SEP})?(?:cadeau|achat)`, `cartes?${SV_SEP}cadeaux?`, `cheques?${SV_SEP}cadeaux?`, `avoir${SV_SEP}client`, `credit${SV_SEP}(?:boutique|magasin)`,
+  `tarjetas?${SV_SEP}(?:de${SV_SEP})?regalo`, `vales?${SV_SEP}(?:de${SV_SEP})?regalo`, `cheques?${SV_SEP}regalo`, `bonos?${SV_SEP}(?:de${SV_SEP})?regalo`, `saldo${SV_SEP}a${SV_SEP}favor`,
+  `credito${SV_SEP}(?:(?:de|en|en la)${SV_SEP})?tienda`, String.raw`\w*gutschein\w*`, `geschenk${SV_SEP}(?:karte|gutschein)\\w*`, String.raw`guthaben\w*`, String.raw`wertkarte\w*`,
+  `buon[oi]${SV_SEP}(?:regalo|acquisto)`, `carta${SV_SEP}regalo`, `credito${SV_SEP}(?:(?:in|del)${SV_SEP})?negozio`, `vales?${SV_SEP}(?:presente|compras?|regalo)`,
+  `cart(?:ao|oes)${SV_SEP}(?:de${SV_SEP})?presente`, `credito${SV_SEP}(?:na|da)${SV_SEP}loja`].join('|');
 const CATALOG_RISK = new RegExp(`${SALE_WORDS}|gift[\\s_-]?(?:card|certificate|voucher)|e-?gift|store[\\s_-]?credit|prepaid|top-?up|vouchers?|wallet[\\s_-]?(?:credit|balance|funds?|load)|account[\\s_-]?credit|credit[\\s_-]?packs?|${STORED_VALUE_INTL}`, 'i');
 // Round 16: an "E-voucher" item auto-refunded. A voucher of any kind ("E-voucher", "eVoucher", "Spa voucher"), wallet or account
 // credit and a credit pack are stored value, like a gift card: a refund of one never runs without a person.
@@ -344,11 +352,26 @@ export function evaluateAction(action, args = {}, { order = null, policy = DEFAU
     // Round 18 (r18-agent.md E10): a cancel of 250,000 USD, 5,000 KWD or 5,000 in an unknown currency was allowed with no reasons. A
     // cancel gives the money back like a refund, so it has the refund's ceiling (in the base currency) and currency allowlist.
     const cur = String(order.currency || policy.baseCurrency || 'USD').toUpperCase();
+    // Review (r18): a cancel is at least as strict as a refund: more refunded than the total is denied, a zero total or an unreadable
+    // refunded value goes to a person, and the per-order and per-customer-per-day caps count the cancel's amount.
+    const ref = refundedOf(order);
+    if (ref.ok && plainNumber(order.total) && ref.value > Number(order.total) + 1e-9) return deny('more has already been refunded than the order total, so it cannot be cancelled automatically');
+    if (!ref.ok) reasons.push('the refunded amount on record for this order is below zero or unreadable, so a person decides');
     if (!plainNumber(order.total)) reasons.push('the order total cannot be read, so a person decides');
     else {
-      const b = toBase(Math.max(0, remainingOf(order)), order.currency, policy);
+      const amount = Math.max(0, remainingOf(order));
+      if (!(amount > 0)) reasons.push('the order has nothing left to give back, so a person decides');
+      const base = x => toBase(x, order.currency, policy);
+      const b = base(amount);
       if (b == null) reasons.push(`the order is in ${cur}, which has no exchange rate set, so a person decides`);
       else if (b > policy.autoRefundMax + 1e-9) reasons.push(`it is over the ${policy.autoRefundMax} ${policy.baseCurrency || 'USD'} automatic limit for a cancel`);
+      else if (history) {
+        const perOrder = policy.autoRefundMaxPerOrder ?? policy.autoRefundMax, perDay = policy.autoRefundMaxPerCustomerPerDay ?? Infinity;
+        if (base((history.autoRefundedOnOrder || 0) + amount) > perOrder + 1e-9) reasons.push(`together with earlier refunds it is over the ${perOrder} ${policy.baseCurrency || 'USD'} automatic limit for one order`);
+        const dayBase = Number.isFinite(Number(history.autoRefundedToCustomerTodayBase)) ? Number(history.autoRefundedToCustomerTodayBase) : base(history.autoRefundedToCustomerToday || 0);
+        if (dayBase == null) reasons.push('today\'s other refunds cannot be added up (no exchange rate), so a person decides');
+        else if (dayBase + b > perDay + 1e-9) reasons.push(`together with today's other refunds it is over the ${perDay} ${policy.baseCurrency || 'USD'} daily automatic limit`);
+      }
     }
     return { action, decision: reasons.length ? 'needs_approval' : 'allow', reasons };
   }

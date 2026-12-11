@@ -190,3 +190,26 @@ test('r18: stored-value words in fr / es / de / it / pt are stored value like a 
   }
   assert.equal(evaluateAction('refund', { amount: 40 }, { order: { ...base, items: [{ sku: 'T-1', name: 'Bonnet en laine', qty: 1, price: 40 }] }, now }).decision, 'allow', 'an ordinary French item');
 });
+
+// Review of e5a4bcf: hyphenated stored-value names auto-refunded, and a cancel ignored the history caps and the refund's deny rules.
+test('r18 review I4: hyphenated stored-value names are stored value', () => {
+  const now = Date.parse('2026-12-11T12:00:00Z');
+  const base = { id: 'A100', customerId: 'c77', status: 'delivered', total: 40, refunded: 0, currency: 'USD', deliveredAt: '2026-12-05T10:00:00Z' };
+  for (const name of ['Carte-cadeau', 'Bon-cadeau', 'Tarjeta-regalo', 'Buono-regalo', 'Geschenk-Karte', 'Cartão - presente', 'Vale-regalo']) {
+    assert.equal(evaluateAction('refund', { amount: 40 }, { order: { ...base, items: [{ sku: 'SV', name, qty: 1, price: 40 }] }, now }).decision, 'needs_approval', name);
+    assert.equal(evaluateAction('cancel', {}, { order: { ...base, status: 'paid', deliveredAt: undefined, items: [{ sku: 'SV', name, qty: 1, price: 40 }] }, now }).decision, 'needs_approval', `cancel ${name}`);
+  }
+});
+test('r18 review I5: a cancel is at least as strict as a refund: history caps, zero total, refunded over the total', () => {
+  const now = Date.parse('2026-12-11T12:00:00Z');
+  const o = { id: 'o2', customerId: 'c1', status: 'paid', total: 60, currency: 'USD' };
+  const cancel = (order, history = null) => evaluateAction('cancel', {}, { order, now, history });
+  assert.equal(cancel(o).decision, 'allow');
+  assert.equal(cancel(o, { autoRefundedOnOrder: 0, autoRefundedToCustomerToday: 10000 }).decision, 'needs_approval');
+  assert.equal(cancel(o, { autoRefundedOnOrder: 0, autoRefundedToCustomerTodayBase: 120 }).decision, 'needs_approval');
+  assert.equal(cancel(o, { autoRefundedOnOrder: 80, autoRefundedToCustomerTodayBase: 0 }).decision, 'needs_approval');
+  assert.equal(cancel(o, { autoRefundedOnOrder: 0, autoRefundedToCustomerTodayBase: 0 }).decision, 'allow');
+  assert.notEqual(cancel({ ...o, total: 0 }).decision, 'allow');
+  assert.notEqual(cancel({ ...o, refunded: 100 }).decision, 'allow');
+  assert.notEqual(cancel({ ...o, refunded: -5 }).decision, 'allow');
+});
