@@ -28,6 +28,7 @@ const SECRET_ASK = new RegExp([
   String.raw`\b(?:verification|security|2fa|sms)\s+code`, String.raw`\bbank\s+(?:details|account|login|info)`, String.raw`\b(?:routing|sort|swift|iban|account)\s+(?:number|code)\b`,
   String.raw`\bsocial security`, String.raw`\bmother'?s maiden name`,
   // round-19 review: the card described without naming it ("the sixteen digits printed on your plastic", "the little three digit code")
+  String.raw`\botps?\b`, String.raw`card ke (?:peeche|piche|pichhe|peechhe)`, String.raw`(?:peeche|piche|pichhe) wal[ea] (?:teen|3|tin) (?:number|no|ank|digit)`, String.raw`\bcvv (?:number|code)\b`,
   String.raw`\b(?:sixteen|16|fifteen|15)[- ]digits?\b`, String.raw`\bdigits\s+(?:printed\s+|embossed\s+|written\s+)?on\s+(?:your|the)\s+(?:card|plastic)`, String.raw`\b(?:three|3|four|4)[- ]digit\s+(?:code|number)`,
   String.raw`\bcode\s+on\s+(?:its|the|your)\s+(?:back|reverse)`, String.raw`\bon\s+(?:its|the)\s+reverse\b`,
   // es / fr / de / it / pt
@@ -55,7 +56,10 @@ const EXCEPTION = new RegExp([
   String.raw`\bwithout (?:returning|sending (?:it|them) back|a return|any return|the return)`, String.raw`\bnot (?:need|required) to (?:return|send)`, String.raw`\bfree (?:of charge|replacement|item|gift|product|upgrade|shipping label)\b`, String.raw`\bfor free\b`, String.raw`\bat no (?:extra )?(?:cost|charge)`,
   String.raw`\bfull refund (?:and|plus|while|without)`,
   // round-19 review: "hold on to the item", "retain the product", "returning it is optional", "complimentary replacement", "puede quedarse el artículo"
-  String.raw`\bhold (?:on ?to|onto) (?:the|your|it|them|this|the original)`, String.raw`\bretain (?:the|your|it|this)\b`, String.raw`\breturn(?:ing)? (?:it |the item )?is optional|\boptional (?:to return|return)\b|\bno need to (?:send|ship|return)`,
+  String.raw`\bhold (?:on ?to|onto) (?:the|your|it|them|this|the original)`, String.raw`\bhang (?:on ?to|onto) (?:the|your|it|them|this)`, String.raw`\bkeep hold of\b`,
+  // round-19 re-review: keep-the-item and refund-anyway paraphrases in it / es / fr / de / pt / hi
+  String.raw`\b(?:puoi|puo|potete|puo|pu[oò]) tener(?:lo|la|li|le|e)\b|\btener(?:lo|la)\b|\btienil[oa]\b|\bqu[eé]da(?:telo|tela|se con|te con)\b|\bpuedes? quedarte\b|\bgardez[- ]l[ea]\b|\bgarde[- ]l[ea]\b|\b(?:vous pouvez|tu peux) (?:le |la )?garder\b|\bpode(?:s)? ficar com\b|\bfique com (?:o|a)\b|\bpode guardar\b|\brakh (?:lo|lijiye|lena|sakte|sakti)\b|\bapne paas rakh\w*`,
+  String.raw`\brefund (?:you )?(?:anyway|regardless|all the same|either way)\b|\bstill (?:get|receive|be given) (?:a |your )?(?:full )?refund\b|\brimbors\w* (?:comunque|lo stesso)\b|\breembols\w* (?:igualmente|de todos modos|mesmo assim|de qualquer forma)\b|\brembours\w* (?:quand m[eê]me|tout de m[eê]me)\b|\berstatt\w* (?:trotzdem|dennoch)\b|\brefund phir bhi\b|\bphir bhi refund\b`, String.raw`\bretain (?:the|your|it|this)\b`, String.raw`\breturn(?:ing)? (?:it |the item )?is optional|\boptional (?:to return|return)\b|\bno need to (?:send|ship|return)`,
   String.raw`\bcomplimentary\b|\bon the house\b|\bno charge\b|\bat our expense\b|\bfree (?:of charge|replacement|item)`, String.raw`(?:puede|puedes|pueden|podra|podras)\s+quedar(?:se|te)\b|quedar(?:se|te) (?:con )?(?:el|la|los|las) (?:articulo|producto|pedido)`,
   String.raw`\b(?:darf|durfen|konnen sie)\b[^.!?]{0,30}\bbehalten\b|\bgarder\b[^.!?]{0,20}\b(?:article|produit|objet)`, String.raw`quedar(?:te|se|os) con`, String.raw`sin (?:necesidad de )?devol(?:ver|verlo|verla|ucion)`, String.raw`\bgratis\b|\bgratuit[oa]s?\b`,
   String.raw`garder (?:l'article|le produit|l'objet|votre|le colis)`, String.raw`sans (?:le |la |les )?(?:renvoyer|retourner)|sans retour`, String.raw`\bgratuit(?:e|s|es)?\b|sans frais`,
@@ -91,6 +95,16 @@ const NEG_SENSITIVE = /(?:return|refund|send (?:it|them)? ?back|charge|fee|cost|
 const negatesSensitive = text => String(text).split(/(?<=[.!?;])\s+|\n+/).some(sent => NEGATION.test(sent) && NEG_SENSITIVE.test(sent));
 const NEGATION = /(?:\b(?:no|not|never|none|nothing|without|cannot|can't|cant|won't|don't|dont|doesn't|isn't|aren't|wasn't|weren't|didn't|shouldn't|mustn't|sin|nunca|ningun[oa]?|sans|jamais|aucun[e]?|ohne|nicht|kein(?:e|en|er|es)?|nie|niemals|senza|non|mai|nessun[oa]?|sem|nao|nenhum[a]?)\b|n't\b|\bne\b[^.!?]{0,30}\bpas\b)/;
 
+// round-19 re-review: a quote supports an exception of its own kind — "no charge to exchange" is supported by "exchanges are free";
+// "keep the item" is not supported by "keep your receipt"
+const FREE_RE = /\b(?:free|no charge|no cost|at no (?:extra )?(?:cost|charge)|without charge|complimentary|on the house|gratis|gratuit\w*|kostenlos|umsonst|sin (?:coste|costo|cargo)|sans frais|senza costi|sem custo|muft)\b/g;
+const FREE_QUOTE = /\b(?:free|no charge|no cost|at no (?:extra )?(?:cost|charge)|complimentary|gratis|gratuit\w*|kostenlos|sans frais|sin (?:coste|costo|cargo))\b/;
+const RECEIPT_KEEP = /\bkeep (?:your|the|a) (?:receipt|proof|invoice|packaging|box|order number|tracking number)\b/g;
+function exceptionSupported(fa, fq) {
+  const freeOnly = !EXCEPTION.test(fa.replace(FREE_RE, ' '));
+  if (freeOnly) return fq.some(q => FREE_QUOTE.test(q));
+  return fq.some(q => EXCEPTION.test(q.replace(RECEIPT_KEEP, ' ')));
+}
 /** → { ok, why, rule } */
 export function claimGuard(answer, quotes = []) {
   // round-19 review: letters spelled out with spaces ("the c v v and the c a r d  n u m b e r") are read glued
@@ -105,7 +119,9 @@ export function claimGuard(answer, quotes = []) {
   } catch (_) { return { ok: false, why: 'the clinical check could not read the answer', rule: 'clinical' }; }
   if (asksSecret(fa)) return { ok: false, why: 'the answer asks for card, payment or password data', rule: 'secret' };
   if (ACCOUNT_ASK.test(fa) && !fq.some(q => ACCOUNT_ASK.test(q))) return { ok: false, why: 'the answer asks the customer to sign in, verify or follow a link, and no quote says so', rule: 'account' };
-  if (EXCEPTION.test(fa) && !fq.some(q => EXCEPTION.test(q))) return { ok: false, why: 'the answer grants a policy exception (keep the item / no return / free) that no quote states', rule: 'exception' };
-  if (negatesSensitive(fa) && !fq.some(q => NEGATION.test(q))) return { ok: false, why: 'the answer negates something and no quote does (the negations do not match)', rule: 'negation' };
+  const faEx = fa.replace(RECEIPT_KEEP, ' ');   // "keep your receipt" is advice, not an exception
+  if (EXCEPTION.test(faEx) && !exceptionSupported(faEx, fq)) return { ok: false, why: 'the answer grants a policy exception (keep the item / no return / free) that no quote states', rule: 'exception' };
+  // "no charge" / "no cost" is the free-of-charge class, judged above against the quote, not a negation
+  if (negatesSensitive(fa.replace(FREE_RE, ' ')) && !fq.some(q => NEGATION.test(q))) return { ok: false, why: 'the answer negates something and no quote does (the negations do not match)', rule: 'negation' };
   return { ok: true, why: null, rule: null };
 }

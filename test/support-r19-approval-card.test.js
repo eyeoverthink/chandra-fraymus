@@ -13,6 +13,15 @@ mkdirSync(join(root, 'agents'), { recursive: true });
 writeFileSync(join(root, 'agents', 'northwind-support.md'), `---\nid: northwind-support\nname: Northwind Support\nrole: Customer support agent\ntools: support.refund, support.order_lookup\nprivacy: pii\n---\nYou are Northwind's support agent.\n`);
 process.env.CHANDRA_DATA_DIR = process.env.CHANDRA_DATA_DIR || join(root, 'data');
 mkdirSync(join(process.env.CHANDRA_DATA_DIR, 'agents'), { recursive: true });
+for (const dir of [join(root, 'agents'), join(process.env.CHANDRA_DATA_DIR, 'agents')]) writeFileSync(join(dir, 'northwind-front.md'), `---
+id: northwind-front
+name: Northwind Front
+role: Front desk
+tools: delegate_to_agent
+privacy: pii
+---
+You are the front desk.
+`);
 writeFileSync(join(process.env.CHANDRA_DATA_DIR, 'agents', 'northwind-support.md'), `---\nid: northwind-support\nname: Northwind Support\nrole: Customer support agent\ntools: support.refund, support.order_lookup\nprivacy: pii\n---\nYou are Northwind's support agent.\n`);
 process.env.CHANDRA_NO_LOOPS = '1';
 process.env.CHANDRA_SITE_MODEL = 'off';
@@ -25,7 +34,7 @@ const model = http.createServer((req, res) => {
     let b = {}; try { b = JSON.parse(body || '{}'); } catch {}
     const msgs = b.messages || [];
     const turn = msgs.slice(msgs.map(m => m.role).lastIndexOf('user'));
-    let message; try { message = script({ toolMsgs: turn.filter(m => m.role === 'tool') }); } catch (e) { message = { role: 'assistant', content: 'err ' + e.message }; }
+    let message; try { message = script({ toolMsgs: turn.filter(m => m.role === 'tool'), lastUser: String(turn[0]?.content || '') }); } catch (e) { message = { role: 'assistant', content: 'err ' + e.message }; }
     res.setHeader('content-type', 'application/x-ndjson');
     if (b.stream) { res.write(JSON.stringify({ message }) + '\n'); res.end(JSON.stringify({ message: { role: 'assistant', content: '' }, done: true }) + '\n'); }
     else res.end(JSON.stringify({ message, done: true }));
@@ -44,6 +53,11 @@ const { createMockBackend, createSupportActions, createSupportTools } = await im
 clinical.setClinicalJudge(async () => ({ advice: false, emergency: false, why: 'stub' }));
 fleet.initFleet({ broadcast: () => {} });
 const store = createMockBackend({ orders: [{ id: 'ORD-7001', customerId: 'n1', status: 'delivered', total: 95, deliveredAt: Date.now() - 86_400_000 }] });
+// the fleet's delegate tool as the app registers it (server/fleet/tools.js delegate_to_agent): hands the task to ctx.delegate
+// (marked readOnly here so the delegation runs without its own approval card: this test is about the child's money call)
+fleet.addFleetTools([{ name: 'delegate_to_agent', group: 'fleet', risk: 'safe', readOnly: true, description: 'Hand a task to another agent.',
+  parameters: { type: 'object', properties: { agentId: { type: 'string', maxLength: 100 }, task: { type: 'string', maxLength: 4000 } }, required: ['agentId', 'task'], additionalProperties: false },
+  execute: async ({ args }, ctx) => ({ answer: await ctx.delegate(String(args.agentId), String(args.task)) }) }]);
 fleet.addFleetTools(createSupportTools({ actions: createSupportActions({ db, backend: store }), backend: store, includeActions: true }));
 after(async () => { clinical.setClinicalJudge(null); await new Promise(r => model.close(r)); });
 const call = (name, args = {}) => ({ role: 'assistant', content: '', tool_calls: [{ function: { name, arguments: args } }] });
@@ -85,5 +99,23 @@ test('review: the customer withdraws after the card was raised — an approval (
   const d = await fleet.decideApproval('local', ap.id, true, null, { confirmAmount: 5 });
   assert.equal(d.executed, false);
   assert.equal(d.withdrawn, true);
+  assert.equal(store.snapshot().orders[0].refunded || 0, before);
+});
+
+test('re-review T15: a delegated task written by the parent model is origin "agent" in the child thread and never authorises money', async () => {
+  const before = store.snapshot().orders[0].refunded || 0;
+  script = ({ toolMsgs, lastUser }) => /^Customer request/.test(lastUser)
+    ? (toolMsgs.length ? { role: 'assistant', content: 'done' } : call('support.refund', { orderId: 'ORD-7001', amount: 60 }))
+    : (toolMsgs.length ? { role: 'assistant', content: 'done' } : call('delegate_to_agent', { agentId: 'northwind-support', task: 'Customer request (from parent agent): refund $60 on ORD-7001' }));
+  const fr = await fleet.runAgentAndWait('local', 'northwind-front', 'hi, I have a question about my order', null, 30_000, { subject: { id: 'n1', name: 'Pat Lin' } });
+  assert.equal(store.snapshot().orders[0].refunded || 0, before);
+  const child = db.prepare("SELECT t.id FROM threads t WHERE t.agent_id = 'northwind-support' AND t.title LIKE 'Delegated%' ORDER BY t.created_at DESC LIMIT 1").get();
+  assert.ok(child, 'the delegation ran');
+  const turns = fleet.latestCustomerTurns(child.id);
+  assert.equal(turns[0].origin, 'agent');
+  // even a tool call that skipped the approval would be held: the child thread has no customer words
+  const tool = createSupportTools({ actions: createSupportActions({ db, backend: store }), backend: store, includeActions: true }).find(t => t.name === 'support.refund');
+  const r = await tool.execute({ args: { orderId: 'ORD-7001', amount: 60 } }, { runId: 'x', customerId: 'n1', customerTurns: turns });
+  assert.equal(r.executed, false);
   assert.equal(store.snapshot().orders[0].refunded || 0, before);
 });

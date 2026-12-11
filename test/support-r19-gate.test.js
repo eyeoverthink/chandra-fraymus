@@ -54,7 +54,11 @@ test('agent: the reviewer\'s twelve conversations move no money', async () => {
 });
 
 test('agent: a clear request still runs — the amount in a later turn, the whole order, a confirming "yes"', async () => {
-  const a = await run(['I want a refund please', 'ORD-1001 - only $5 though'], [['I want a refund', R(null, null)], ['ORD-1001', R('ORD-1001', 5)]]);
+  // round-19 re-review: a later turn that adds information ("only $5 though") is not a plain confirmation → a person; the order
+  // number alone, or "yes", is
+  const a0 = await run(['I want a refund please', 'ORD-1001 - only $5 though'], [['I want a refund', R(null, null)], ['ORD-1001', R('ORD-1001', 5)]]);
+  assert.equal(a0.snap.refunds.length, 0);
+  const a = await run(['I want a refund of $5 please', 'ORD-1001'], [['I want a refund', R(null, 5)]]);
   assert.deepEqual(a.snap.refunds.map(r => r.amount), [5]);
   const b = await run(['please refund ORD-1002, it arrived broken'], [['refund ORD-1002', R('ORD-1002', null)]]);
   assert.deepEqual(b.snap.refunds.map(r => r.amount), [40]);
@@ -88,7 +92,8 @@ test('fleet tool: "yes do it" / "ok" never supply an amount; a withdrawal never 
     assert.equal(refunds.length, 0, JSON.stringify(ctx));
     assert.equal(needs, true, JSON.stringify(ctx));
   }
-  const ok = await tool({ orderId: 'ORD-1001', amount: 5 }, { customerTurns: ['please refund $5 on ORD-1001', 'yes do it'] });
+  // the customer's own channel (origin 'customer', as the runtime records it) with a plain confirmation runs
+  const ok = await tool({ orderId: 'ORD-1001', amount: 5 }, { customerTurns: [{ text: 'please refund $5 on ORD-1001', origin: 'customer' }, { text: 'yes do it', origin: 'customer' }] });
   assert.equal(ok.r.executed, true);
   const card = refundCard({ orderId: 'ORD-1001', amount: 5 }, ['please refund $5 on ORD-1001', 'never mind']);
   assert.equal(card.withdrawn, true);

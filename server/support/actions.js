@@ -250,10 +250,11 @@ export function modelTextOf(args) {
 }
 /** The customer side of the conversation a call carries: ctx.customerTurns (every customer turn, set by the runtime), else the
  *  latest turn alone, else nothing (then the gate holds: no customer words, no money moves without a person). */
+// a bare string carries no origin: it can hold or block money, never authorise it (money-gate.js); the runtime sends { text, origin, at }
 export const turnsOf = ctx => Array.isArray(ctx?.customerTurns) ? ctx.customerTurns : (typeof ctx?.customerText === 'string' ? [ctx.customerText] : []);
 /** The approval card of a money call: the one money gate's verdict (money-gate.js) on the customer's own words. */
-export function moneyCard(action, args, turns, remaining = null) {
-  const g = moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns, remaining });
+export function moneyCard(action, args, turns, remaining = null, agentTexts = [], { approvedBy = null, cardCreatedAt = null } = {}) {
+  const g = moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns, remaining, agentTexts, approvedBy, cardCreatedAt });
   return {
     customerSaid: g.shown || null,
     customerAsked: g.stated.amounts,
@@ -261,6 +262,7 @@ export function moneyCard(action, args, turns, remaining = null) {
     mismatch: !g.allow,
     mismatchWhy: g.reasons.join('; ') || null,
     withdrawn: g.withdrawn,
+    reopened: !!g.reopened,
     confirmAmountRequired: g.needsConfirm,
     confirmAmount: g.confirmAmount,
     modelText: modelTextOf(args),
@@ -299,7 +301,7 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
     // round-19 review: ONE money gate for every path. Without a person, the call runs only when the customer asked for this action
     // and this amount / order in their own words (whole conversation) and took nothing back; a person's approval re-checks at
     // execution: a withdrawal never runs, any other doubt runs only with the amount confirmed (ctx.confirmedAmount)
-    const gated = (action, args, ctx) => moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns: turnsOf(ctx), remaining: remainingFor(args?.orderId), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, confirmedAmount: ctx?.confirmedAmount ?? null });
+    const gated = (action, args, ctx) => moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns: turnsOf(ctx), agentTexts: ctx?.agentTexts || [], cardCreatedAt: ctx?.cardCreatedAt ?? null, remaining: remainingFor(args?.orderId), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, confirmedAmount: ctx?.confirmedAmount ?? null });
     const held = (action, args, g) => ({ executed: false, needsApproval: !g.withdrawn, decision: g.withdrawn ? 'deny' : 'needs_approval', withdrawn: g.withdrawn, reasons: g.reasons,
       error: `not run: ${g.withdrawn ? 'the customer took it back' : 'held for a person'} (${g.reasons.join('; ')})${g.withdrawn ? '' : '. A person must approve it and confirm the amount.'}`, customerSaid: g.shown, action, orderId: args?.orderId });
     tools.push({ name: 'support.refund', group: 'support', risk: 'medium',   // approval decided by approvalWhen (risk 'approval' would ask for every call)
@@ -307,7 +309,7 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
       approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('refund', args, { customerId: verifiedCustomer(ctx) }).decision === 'needs_approval' || !gated('refund', args, { ...ctx, approvedBy: null }).allow,
       description: 'Refund a customer order under the store policy. In-policy refunds run at once; out-of-policy ones (late, large, final sale) wait for a person; impossible ones are refused. A retried call never refunds twice.',
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number'), amount: { type: 'number', minimum: 0.01, description: 'Amount; leave out for the full amount left' }, reason: str(300, 'Why'), idempotencyKey: str(120, 'Optional: the same key on a retry') }, required: ['orderId'], additionalProperties: false },
-      approvalCard: (args, ctx = {}) => moneyCard('refund', args, turnsOf(ctx), remainingFor(args?.orderId)),
+      approvalCard: (args, ctx = {}) => moneyCard('refund', args, turnsOf(ctx), remainingFor(args?.orderId), ctx.agentTexts || [], ctx),
       execute: async ({ args }, ctx) => {
         if (!verifiedCustomer(ctx) && ctx?.approvedBy !== 'human') return actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: null, customerId: null });   // refuses: verify first
         const g = gated('refund', args, ctx);
@@ -318,7 +320,7 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
       approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('cancel', args).decision === 'needs_approval' || !gated('cancel', args, { ...ctx, approvedBy: null }).allow,
       description: 'Cancel a customer order that has not shipped yet. A shipped order is refused (it can be returned after delivery).',
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number'), idempotencyKey: str(120, 'Optional: the same key on a retry') }, required: ['orderId'], additionalProperties: false },
-      approvalCard: (args, ctx = {}) => moneyCard('cancel', args, turnsOf(ctx)),
+      approvalCard: (args, ctx = {}) => moneyCard('cancel', args, turnsOf(ctx), null, ctx.agentTexts || [], ctx),
       execute: async ({ args }, ctx) => {
         if (!verifiedCustomer(ctx) && ctx?.approvedBy !== 'human') return actions.perform('cancel', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'cancel', args), approvedBy: null, customerId: null });   // refuses: verify first
         const g = gated('cancel', args, ctx);

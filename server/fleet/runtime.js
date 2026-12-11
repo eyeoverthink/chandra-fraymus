@@ -347,13 +347,20 @@ export function latestCustomerText(threadId) {
 /** Every customer turn of the thread, oldest first (the last 40): what the money gate reads (round-19 review). */
 export function latestCustomerTurns(threadId) {
   if (!threadId) return [];
-  try { return db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 40").all(threadId).map(r => r.content).filter(c => typeof c === 'string').reverse(); } catch (_) { return []; }
+  const withOrigin = ensureMessageOriginColumn();
+  try { return db.prepare(`SELECT content, created_at${withOrigin ? ', origin' : ''} FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 40`).all(threadId)
+    .filter(r => typeof r.content === 'string').reverse().map(r => ({ text: r.content, origin: r.origin || 'unknown', at: Number(r.created_at) || null })); } catch (_) { return []; }
 }
-export function approvalCard(a, args) {
+/** The agent's own replies on the thread (the last 20): a customer pasting one back is not stating an amount. */
+export function threadAgentTexts(threadId) {
+  if (!threadId) return [];
+  try { return db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL ORDER BY id DESC LIMIT 20").all(threadId).map(r => r.content).filter(Boolean).reverse(); } catch (_) { return []; }
+}
+export function approvalCard(a, args, { approvedBy = null } = {}) {
   const tool = findTool(a?.tool);
   const customerText = latestCustomerText(a?.thread_id), customerTurns = latestCustomerTurns(a?.thread_id);
   let card = null;
-  if (tool && typeof tool.approvalCard === 'function') { try { card = tool.approvalCard(args || {}, { customerText, customerTurns }); } catch (e) { console.error('fleet: approval card:', e.message); } }
+  if (tool && typeof tool.approvalCard === 'function') { try { card = tool.approvalCard(args || {}, { customerText, customerTurns, agentTexts: threadAgentTexts(a?.thread_id), approvedBy, cardCreatedAt: Number(a?.created_at) || null }); } catch (e) { console.error('fleet: approval card:', e.message); } }
   const modelText = card?.modelText || Object.entries(args && typeof args === 'object' ? args : {})
     .filter(([k, v]) => MODEL_TEXT_FIELDS.has(String(k).toLowerCase()) && typeof v === 'string' && v.trim())
     .map(([k, v]) => ({ field: k, text: v.slice(0, 600), untrusted: true, label: MODEL_TEXT_LABEL }));
@@ -808,7 +815,21 @@ async function readChatStream(res, { runId, agentId } = {}) {
 
 export { modelPoolStatus };
 
+// round-19 re-review: every user turn carries its origin. 'customer' = the verified customer's inbound channel (a run started with a
+// subject); 'agent' = a delegated task written by a parent model; 'operator' / 'relayed' otherwise. Only 'customer' words can
+// authorise money (support/money-gate.js).
+let originColumn = null;
+function ensureMessageOriginColumn() {
+  if (originColumn !== null) return originColumn;
+  try { if (!db.prepare('PRAGMA table_info(messages)').all().some(c => c.name === 'origin')) db.prepare('ALTER TABLE messages ADD COLUMN origin TEXT').run(); originColumn = true; } catch (e) { console.error('fleet: messages.origin:', e.message); originColumn = false; }
+  return originColumn;
+}
 function addMsg(threadId, runId, msg) {
+  if (msg.origin && ensureMessageOriginColumn()) {
+    db.prepare(`INSERT INTO messages (thread_id, run_id, role, content, tool_calls, tool_call_id, name, created_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(threadId, runId, msg.role, msg.content || null, msg.tool_calls ? JSON.stringify(msg.tool_calls) : null, msg.tool_call_id || null, msg.name || null, now(), String(msg.origin));
+    return;
+  }
   db.prepare(`INSERT INTO messages (thread_id, run_id, role, content, tool_calls, tool_call_id, name, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
     threadId, runId, msg.role, msg.content || null,
@@ -1357,7 +1378,7 @@ ${body.slice(0, 3000)}` });
       const fn = tc.function;
       const ctx = {
         userId, agentId: agent.id, threadId: run.thread_id, runId, depth,
-        step, agent, inReserve, customerId: subjectIdFor(runId), customerText: latestCustomerText(run.thread_id), customerTurns: latestCustomerTurns(run.thread_id),
+        step, agent, inReserve, customerId: subjectIdFor(runId), customerText: latestCustomerText(run.thread_id), customerTurns: latestCustomerTurns(run.thread_id), agentTexts: threadAgentTexts(run.thread_id),
         delegate: async (agentId, task) => {
           if (depth >= MAX_DEPTH) throw new Error('Delegation depth limit reached');
           return await delegateRun(userId, agentId, task, depth + 1, runId);
@@ -1483,7 +1504,7 @@ export function startRun(userId, agentId, message, threadId, opts = {}) {
       .run(tid, userId || 'local', agentId, isPrivate(agent) ? `${agent.name || agentId} conversation` : message.slice(0, 100), now(), now());
   }
 
-  addMsg(tid, null, { role: 'user', content: message });
+  addMsg(tid, null, { role: 'user', content: message, origin: opts.untrustedInput ? 'relayed' : (opts.subject != null && typeof opts.subject === 'object' && opts.subject.id != null ? 'customer' : 'operator') });
 
   const runId = randomUUID();
   db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -1599,7 +1620,7 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
   const tid = randomUUID();
   db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
     .run(tid, userId, agentId, `Delegated: ${task.slice(0, 80)}`, now(), now());
-  addMsg(tid, null, { role: 'user', content: task });
+  addMsg(tid, null, { role: 'user', content: task, origin: 'agent' });   // model-written: never the customer's words
 
   const runId = randomUUID();
   const agent = getManifest(agentId);
@@ -1825,9 +1846,9 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
   let confirmedAmount = null;
   if (approve) {
     let cargs = {}; try { cargs = JSON.parse(a.args || '{}'); } catch (_) {}
-    const card = approvalCard(a, cargs);
+    const card = approvalCard(a, cargs, { approvedBy: 'human' });
     // round-19 review: the customer took it back — an approval cannot run it (the card stays; a person can deny it)
-    if (card.withdrawn) return { ok: false, status: 'pending', executed: false, withdrawn: true, card, error: `the customer withdrew this (${card.mismatchWhy || 'withdrawn'}); it cannot be approved. Deny it, or ask the customer again.` };
+    if (card.withdrawn) return { ok: false, status: 'pending', executed: false, withdrawn: true, reopened: !!card.reopened, card, error: card.reopened ? `the customer wrote again after this card was raised (${card.mismatchWhy}); it is re-opened with their new words and cannot be approved as it stands.` : `the customer withdrew this (${card.mismatchWhy || 'withdrawn'}); it cannot be approved. Deny it, or ask the customer again.` };
     if (card.confirmAmountRequired) {
       const want = card.confirmAmount ?? card.proposed;
       const ok = want === 'cancel' ? String(confirmAmount ?? '').toLowerCase() === 'cancel'
@@ -1912,7 +1933,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
     else if (sendFieldsSealed(execArgs)) result = { error: 'the real recipient or message for this approval is no longer held (the server restarted since it was requested); nothing was sent. Ask the agent to prepare it again.' };
     else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, {
       runId: a.run_id, threadId: a.thread_id, userId: frameOwner, agent, agentId: agent?.id, customerId: boundCustomer,
-      approvedBy: 'human', approvedByUserId: frameOwner, approvalId, customerText: latestCustomerText(a.thread_id), customerTurns: latestCustomerTurns(a.thread_id), ...(confirmedAmount != null ? { confirmedAmount } : {}),
+      approvedBy: 'human', approvedByUserId: frameOwner, approvalId, customerText: latestCustomerText(a.thread_id), customerTurns: latestCustomerTurns(a.thread_id), agentTexts: threadAgentTexts(a.thread_id), cardCreatedAt: Number(a.created_at) || null, ...(confirmedAmount != null ? { confirmedAmount } : {}),
     })
       : (tool.run ? tool.run(execArgs, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
   } catch (e) {
