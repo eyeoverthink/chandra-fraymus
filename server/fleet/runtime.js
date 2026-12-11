@@ -21,6 +21,8 @@ export function clinicCountry(agent, env = process.env) {
 }
 import { factsPromptContext } from '../intelligence/facts-service.js';
 import { getActiveFraming, assessSituation, recordOutcome } from '../intelligence/perspective.js';
+import { affectEnabled, affectRunStart, affectRunEnd } from '../affect/hooks.js';
+import { affectPart, personaPart } from '../affect/prompt.js';
 import {
   sealToolResult, sealRefusal, budgetBands, bandDirective,
   salvageOnCrash, boundResult, checkPermission, permissionAsks, createRunEnvelope, recordStep,
@@ -192,6 +194,8 @@ const runSubjectName = new Map();   // runId -> the subject as given (name / { n
 const threadSubjectName = new Map();   // threadId -> the same, so a later run on the thread keeps sealing the name
 const runSeals = new Map();         // runId -> phi seal session (stable placeholders across the run's calls)
 const inheritedPrivacy = new Map(); // delegated runId -> 'phi' | 'pii' from a private parent
+/** Is affect (server/affect/) on for this agent in this run? Never for a run that inherited privacy. */
+const affectOnFor = (agent, runId) => affectEnabled(agent, { privateRun: inheritedPrivacy.has(runId) });
 const isPrivate = agent => !!privacyMode(agent);
 const trimMap = (m, n = 2000) => { while (m.size > n) m.delete(m.keys().next().value); };
 /** The verified customer / patient id of a run: its subject's `id`, set by whoever started the run (an authenticated
@@ -431,7 +435,7 @@ function searchMemories(userId, query, limit = 8) {
 }
 
 /** The system prompt as named parts, in order, so prompt-budget.js can drop optional ones by name when it does not fit. */
-async function systemPromptParts(agent, userId, taskText = '', { subject = null } = {}) {
+async function systemPromptParts(agent, userId, taskText = '', { subject = null, affect = false } = {}) {
   // `context_blocks:` in a manifest keeps only the named parts (rules always): a clinical or ops agent opts out of the
   // mood / consciousness / roster / lineage blocks, and of cross-agent stores that could carry other people's data
   if (Array.isArray(agent.contextBlocks)) {
@@ -441,6 +445,8 @@ async function systemPromptParts(agent, userId, taskText = '', { subject = null 
     if (keep.has('memory.facts')) { try { parts.push({ id: 'memory.facts', text: factsPromptContext(taskText) }); } catch (_) {} }
     if (keep.has('memory.glossary')) { try { parts.push({ id: 'memory.glossary', text: glossaryBlock(taskText) }); } catch (_) {} }
     if (keep.has('roster')) { const r = agentRoster(agent.id); parts.push({ id: 'roster', text: r ? `\n\nAvailable agents for delegation:\n${r}` : '' }); }
+    // affect (opt-in, server/affect/): only when on for this run, which for a context_blocks agent means it lists `affect`
+    if (affect) { parts.push(affectPart(agent.id)); if (keep.has('persona')) { const pp = personaPart(agent.id); if (pp) parts.push(pp); } }
     return parts.map(p => ({ id: p.id, text: String(p.text || '') }));
   }
   const memories = searchMemories(userId, agent.name + ' ' + (agent.role || ''), 5);
@@ -579,6 +585,9 @@ async function systemPromptParts(agent, userId, taskText = '', { subject = null 
     { id: 'memory.glossary', text: glossBlock }, { id: 'akashic', text: akashicBlock }, { id: 'perspective', text: perspectiveBlock },
     { id: 'consciousness', text: consciousnessBlock }, { id: 'selfModel', text: selfModelBlock }, { id: 'lineage', text: lineageBlock },
     { id: 'graph', text: graphBlock },
+    // affect (opt-in, server/affect/): the agent's own feeling, and the Cast person it is. Absent when off, so an agent
+    // without affect gets exactly the prompt it got before.
+    ...(affect ? [affectPart(agent.id), personaPart(agent.id)].filter(Boolean) : []),
   ].map(p => ({ id: p.id, text: String(p.text || '') }));
 }
 
@@ -633,7 +642,7 @@ const AGENT_REPLY_TOKENS = 2048;
  * prompt is recorded (fleet_prompt_trims, ledger, broadcast) so what the model did not see is visible.
  */
 async function fittedPrompt({ agent, userId, taskText = '', tail = '', history, tools = [], selected = null, model = null, runId, step }) {
-  const parts = await systemPromptParts(agent, userId, taskText, { subject: memoryScopeKey(runId) });
+  const parts = await systemPromptParts(agent, userId, taskText, { subject: memoryScopeKey(runId), affect: affectOnFor(agent, runId) });
   let ctx = null;
   try { ctx = (await promptContext({ model: model || null }))?.ctx ?? null; } catch (e) { console.error('fleet: prompt context:', e.message); }
   const fit = fitPrompt({ parts, tail, history, tools, selected, budgetTokens: promptBudget(ctx, AGENT_REPLY_TOKENS) });
@@ -772,6 +781,7 @@ function setRun(runId, updates) {
         try { ensureRunPrivacyColumns(); db.prepare('UPDATE runs SET redactions = ? WHERE id = ?').run(seal.size, runId); } catch (e) { console.error('fleet: run redactions:', e.message); }
         if (seal.size) noteRunEvent(runId, 'privacy.sealed', { redactions: seal.size, types: seal.counts(), mode: seal.mode }, agentId);
       }
+      affectAfterRun(runId); // its 'affect' event goes on this receipt
       receiptForRun(runId, { status: updates.status, reply, agentId });
     } catch (e) { console.error('fleet: run receipt:', e.message); }
     runSubjectName.delete(runId); inheritedPrivacy.delete(runId);
@@ -960,6 +970,21 @@ async function drive(runId, depth = 0) {
   const origin = runOrigin.get(runId) || `agent:${String(r?.model || 'concierge').split(':')[0]}`;
   return originStore.run({ origin, via: [], run: runId }, () => driveRun(runId, depth));
 }
+
+/** affect: a run reached a terminal status (setRun), so its agent feels how it went. Once per run, before the receipt. */
+const affectFelt = new Set();
+function affectAfterRun(runId) {
+  try {
+    if (affectFelt.has(runId)) return;
+    const run = db.prepare('SELECT model, user_id, thread_id, status, error FROM runs WHERE id = ?').get(runId);
+    if (!run) return;
+    const agent = getManifest(String(run.model || '').split(':')[0] || 'concierge');
+    if (!agent || !affectOnFor(agent, runId) || isPrivate(agent) || isClinical(agent)) return;
+    const task = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(run.thread_id)?.content;
+    affectFelt.add(runId); trimMap(affectFelt);
+    affectRunEnd(agent, { runId, userId: run.user_id || 'local', task: typeof task === 'string' ? task : '', status: run.status, error: run.error || '' });
+  } catch (e) { console.error(`fleet affect after run ${runId}:`, e.message); }
+}
 async function driveRun(runId, depth = 0) {
   const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(runId);
   if (!run || run.status !== 'running') return;
@@ -1098,18 +1123,23 @@ async function driveRun(runId, depth = 0) {
     }
 
     // Intelligence: feel the last user message before each LLM call
-    let emotionNote = '';
+    let emotionNote = '', feeling = null;
     const lastUser = [...hist].reverse().find(m => m.role === 'user');
     // (not for a private agent or one that opted out of the mood blocks: a heart reading is stored elsewhere)
     if (lastUser?.content && !privateAgent && !Array.isArray(agent.contextBlocks)) {
       try {
-        const feeling = heart.feel(lastUser.content);
+        feeling = heart.feel(lastUser.content);
         if (feeling.intensity > 0.1) {
           emotionNote = ` [User emotion: ${feeling.primary} (${Math.round(feeling.intensity * 100)}%), sentiment: ${feeling.sentiment > 0 ? 'positive' : feeling.sentiment < 0 ? 'negative' : 'neutral'}${feeling.sarcasm ? ', sarcasm detected' : ''}]`;
           ledger.record('fleet.feel', { agent: agent.id, primary: feeling.primary, intensity: feeling.intensity, step }, 'fleet');
           if (feeling.intensity > 0.3) memoryBridgeRef?.storeHeartReading(feeling).catch(() => {});
         }
       } catch (_) {}
+    }
+    // affect: before the first model call of a fresh run (not a resumed one), the agent's gut feeling about the task and
+    // the person's message as Heart read it (the same reading, no second analysis)
+    if (step === 0 && !(run.steps > 0) && affectOnFor(agent, runId) && !privateAgent && !clinical) {
+      affectRunStart(agent, { runId, userId, task: typeof lastUser?.content === 'string' ? lastUser.content : '', reading: feeling });
     }
 
     const tools = offeredTools(baseTools, permitted, runId, agent).filter(t => !skillFallback || t.name !== skillFallback.tool);

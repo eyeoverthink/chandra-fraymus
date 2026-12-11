@@ -108,6 +108,9 @@ export function parseManifest(text, fallbackId = '') {
   if (front.memory_general != null && front.memory_general !== '') out.memoryGeneralDeclared = true;
   // who wrote an override: `owner` (a person, through the agent editor), `daemon` (prompt evolution), `forge`
   if (front.written_by) out.writtenBy = String(front.written_by).trim().toLowerCase();
+  // affect: on | off — the agent's own feelings (server/affect/) in its prompt and receipts; unset follows CHANDRA_AFFECT
+  const affect = flag(front.affect, null);
+  if (affect !== null) out.affect = affect;
   return out;
 }
 
@@ -229,6 +232,7 @@ export function writeOverride(agent, { writtenBy = 'owner' } = {}) {
     agent.model ? `model: ${oneLine(agent.model)}` : '',
     `tools: ${oneLine(Array.isArray(agent.tools) ? agent.tools.join(', ') : agent.tools || '*')}`,
     ...safetyFrontLines(agent),
+    typeof agent.affect === 'boolean' ? `affect: ${agent.affect ? 'on' : 'off'}` : '',
     writtenBy ? `written_by: ${writtenBy}` : '',
   ].filter(Boolean).join('\n');
   const content = `---\n${front}\n---\n${agent.systemPrompt || ''}\n`;
