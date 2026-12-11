@@ -1,0 +1,215 @@
+// The phone MCP handler: the whole surface a phone token reaches. Exactly five tools, nothing from the main /mcp server.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { db } from '../server/db.js';
+import { migrateWorkspaces } from '../server/db-migrate.js';
+migrateWorkspaces(db);
+import { createToken, createPhoneToken } from '../server/mcp/auth.js';
+import { createPhoneMcpHandler } from '../server/phone/mcp.js';
+
+const phone = createPhoneToken('local', 'test-phone');
+const AUTH = `Bearer ${phone.token}`;
+
+function fakeRes() {
+  const res = { statusCode: 200, headers: {}, body: '' };
+  res.status = (c) => { res.statusCode = c; return res; };
+  res.setHeader = (k, v) => { res.headers[k.toLowerCase()] = v; return res; };
+  res.json = (o) => { res.headers['content-type'] = 'application/json'; res.body = JSON.stringify(o); return res; };
+  res.end = (b) => { if (b != null) res.body = String(b); return res; };
+  return res;
+}
+async function call(handler, body, auth = AUTH) {
+  const req = { method: 'POST', headers: auth == null ? {} : { authorization: auth } };
+  const res = fakeRes();
+  await handler(req, res, body);
+  return { status: res.statusCode, body: res.body, json: res.body ? JSON.parse(res.body) : null, headers: res.headers };
+}
+const rpc = (method, params, id = 1) => ({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) });
+const toolCall = (name, args, id = 1) => rpc('tools/call', { name, arguments: args }, id);
+const resultOf = (r) => JSON.parse(r.json.result.content[0].text);
+
+test('initialize, tools/list: exactly the five phone tools', async () => {
+  const h = createPhoneMcpHandler({ deps: {} });
+  const init = await call(h, rpc('initialize', { protocolVersion: '2025-03-26' }));
+  assert.equal(init.status, 200);
+  assert.equal(init.json.result.protocolVersion, '2025-03-26');
+  assert.deepEqual(init.json.result.serverInfo, { name: 'chandra-phone', version: '1.0.0' });
+  assert.deepEqual(init.json.result.capabilities, { tools: { listChanged: false } });
+  const list = await call(h, rpc('tools/list', null, 2));
+  const tools = list.json.result.tools;
+  assert.deepEqual(tools.map(t => t.name), ['phone.save', 'phone.saves', 'phone.ask', 'phone.approvals', 'phone.results']);
+  const by = Object.fromEntries(tools.map(t => [t.name, t]));
+  assert.equal(by['phone.save'].annotations.idempotentHint, true);
+  for (const n of ['phone.saves', 'phone.approvals', 'phone.results']) assert.equal(by[n].annotations.readOnlyHint, true);
+  assert.equal(by['phone.ask'].annotations, undefined);
+  for (const t of tools) { assert.equal(t.inputSchema.type, 'object'); assert.equal(t.inputSchema.additionalProperties, false); }
+  assert.deepEqual(by['phone.save'].inputSchema.properties.kind.enum, ['link', 'note', 'file']);
+  assert.deepEqual(by['phone.ask'].inputSchema.required, ['message']);
+});
+
+test('a main-server tool name is unknown here (Review Focus 4)', async () => {
+  const h = createPhoneMcpHandler({ deps: {} });
+  for (const name of ['call_tool', 'decide_approval', 'run_agent', '__proto__', 'constructor', 'toString']) {
+    const r = await call(h, toolCall(name, {}));
+    assert.equal(r.status, 200);
+    assert.equal(r.json.error.code, -32602, name);
+    assert.match(r.json.error.message, /^Unknown tool/);
+  }
+  const m = await call(h, rpc('resources/list'));
+  assert.equal(m.json.error.code, -32601);
+});
+
+test('notifications/initialized -> 202, empty body (Review Focus 5)', async () => {
+  const h = createPhoneMcpHandler({ deps: {} });
+  const r = await call(h, { jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(r.status, 202);
+  assert.equal(r.body, '');
+  const other = await call(h, { jsonrpc: '2.0', method: 'notifications/cancelled', params: {} });
+  assert.equal(other.status, 202);
+  assert.equal(other.body, '');
+});
+
+test('malformed JSON-RPC and batches are refused cleanly', async () => {
+  const h = createPhoneMcpHandler({ deps: {} });
+  const batch = await call(h, [rpc('initialize'), rpc('tools/list', null, 2)]);
+  assert.equal(batch.status, 400);
+  assert.equal(batch.json.error.code, -32600);
+  const bad = await call(h, { id: 1, method: 'initialize' });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.json.error.code, -32600);
+  const none = await call(h, undefined);
+  assert.equal(none.status, 400);
+});
+
+test('phone.save returns the receipt; a conflict comes back as a tool error, not a crash', async () => {
+  const h = createPhoneMcpHandler({ deps: {} });
+  const id = randomUUID();
+  const item = { id, kind: 'note', text: 'buy milk', title: 'todo' };
+  const r1 = await call(h, toolCall('phone.save', item));
+  const rec = resultOf(r1);
+  assert.equal(rec.id, id);
+  assert.equal(rec.status, 'received');
+  assert.equal(rec.duplicate, false);
+  const r2 = await call(h, toolCall('phone.save', item));
+  assert.equal(resultOf(r2).duplicate, true);
+  assert.equal(resultOf(r2).receivedAt, rec.receivedAt);
+  const r3 = await call(h, toolCall('phone.save', { ...item, text: 'buy eggs' }));
+  assert.equal(r3.json.result.isError, true);
+  assert.match(r3.json.result.content[0].text, /different content/);
+  assert.doesNotMatch(r3.json.result.content[0].text, /at .*\.js/);
+  const bad = await call(h, toolCall('phone.save', { id: 'nope', kind: 'note', text: 'x' }));
+  assert.equal(bad.json.result.isError, true);
+  const extra = await call(h, toolCall('phone.save', { ...item, id: randomUUID(), evil: 1 }));
+  assert.equal(extra.json.error.code, -32602);
+  // phone.saves lists this token's saves only
+  const other = createPhoneToken('local', 'other-phone');
+  await call(h, toolCall('phone.save', { id: randomUUID(), kind: 'note', text: 'other phone note' }), `Bearer ${other.token}`);
+  const mine = resultOf(await call(h, toolCall('phone.saves', {})));
+  assert.ok(mine.saves.some(s => s.id === id));
+  const theirs = resultOf(await call(h, toolCall('phone.saves', { limit: 50 }), `Bearer ${other.token}`));
+  assert.equal(theirs.saves.length, 1);
+  assert.ok(!theirs.saves.some(s => s.id === id));
+  const big = await call(h, toolCall('phone.saves', { limit: 51 }));
+  assert.equal(big.json.error.code, -32602);
+});
+
+test('phone.ask: reply within 60 s returned; a longer run returns running and is NOT cancelled', async () => {
+  const ledger = [];
+  let cancelled = 0;
+  const started = [];
+  const runs = new Map();
+  const deps = {
+    waitMs: 50, pollMs: 10,
+    startRun: (userId, agentId, message, threadId) => {
+      if (agentId === 'nobody') throw new Error('Unknown agent: nobody');
+      const r = { runId: randomUUID(), threadId: threadId || randomUUID() };
+      started.push({ userId, agentId, message, threadId });
+      runs.set(r.runId, message === 'quick' ? { status: 'done', reply: 'hello from concierge' } : { status: 'running', reply: '' });
+      return r;
+    },
+    readRun: (runId) => runs.get(runId),
+    cancelRun: () => { cancelled++; },
+    recordLedger: (kind, data, source) => ledger.push({ kind, data, source }),
+  };
+  const h = createPhoneMcpHandler({ deps });
+  const quick = resultOf(await call(h, toolCall('phone.ask', { message: 'quick' })));
+  assert.equal(quick.status, 'done');
+  assert.equal(quick.reply, 'hello from concierge');
+  assert.ok(quick.runId && quick.threadId);
+  assert.equal(started[0].agentId, 'concierge');
+  assert.equal(started[0].userId, 'local');
+  assert.deepEqual(ledger[0], { kind: 'phone.ask', data: { runId: quick.runId, tokenId: phone.id }, source: 'phone' });
+
+  const t0 = Date.now();
+  const slow = resultOf(await call(h, toolCall('phone.ask', { message: 'slow', agentId: 'researcher', threadId: 'th-1' })));
+  assert.ok(Date.now() - t0 < 2000);
+  assert.deepEqual(Object.keys(slow).sort(), ['runId', 'status', 'threadId']);
+  assert.equal(slow.status, 'running');
+  assert.equal(slow.threadId, 'th-1');
+  assert.equal(cancelled, 0);
+
+  const unknown = await call(h, toolCall('phone.ask', { message: 'hi', agentId: 'nobody' }));
+  assert.equal(unknown.json.result.isError, true);
+  assert.match(unknown.json.result.content[0].text, /Unknown agent/);
+  const empty = await call(h, toolCall('phone.ask', { message: '' }));
+  assert.equal(empty.json.error.code, -32602);
+  const long = await call(h, toolCall('phone.ask', { message: 'x'.repeat(8001) }));
+  assert.equal(long.json.error.code, -32602);
+  assert.equal(started.length, 2);   // neither bad message started a run
+});
+
+test('phone.approvals lists pending only, without raw args beyond tool name and a 200-char summary', async () => {
+  const runId = randomUUID();
+  const ins = db.prepare('INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)');
+  const big = JSON.stringify({ to: 'someone', body: 'y'.repeat(1000) });
+  ins.run('ap-pending', runId, 't', 'local', 'c1', 'email.send', big, 'pending', Date.now());
+  ins.run('ap-done', runId, 't', 'local', 'c2', 'shell.exec', '{}', 'approved', Date.now());
+  ins.run('ap-other-user', runId, 't', 'someone-else', 'c3', 'pay.send', '{}', 'pending', Date.now());
+  const h = createPhoneMcpHandler({ deps: {} });
+  const out = resultOf(await call(h, toolCall('phone.approvals', {})));
+  const ids = out.approvals.map(a => a.id);
+  assert.ok(ids.includes('ap-pending'));
+  assert.ok(!ids.includes('ap-done'));
+  assert.ok(!ids.includes('ap-other-user'));
+  const a = out.approvals.find(x => x.id === 'ap-pending');
+  assert.deepEqual(Object.keys(a).sort(), ['createdAt', 'id', 'runId', 'summary', 'tool']);
+  assert.equal(a.tool, 'email.send');
+  assert.equal(a.runId, runId);
+  assert.ok(a.summary.length <= 200);
+  assert.ok(big.startsWith(a.summary.replace(/…$/, '')));
+});
+
+test('phone.results maps artifacts to kind/title/status/createdAt only', async () => {
+  let asked;
+  const h = createPhoneMcpHandler({ deps: { listArtifacts: (o) => { asked = o; return { artifacts: [
+    { kind: 'site', id: 'x', title: 'My site', detail: 'web page', url: 'http://127.0.0.1/sites/x/', at: 5, download: '/api/x' },
+    { kind: 'site', id: 'y', title: 'Draft', ungated: true, at: 4 },
+  ] }; } } });
+  const out = resultOf(await call(h, toolCall('phone.results', {})));
+  assert.deepEqual(asked, { limit: 10 });
+  assert.deepEqual(out.results[0], { kind: 'site', title: 'My site', status: 'ready', createdAt: 5 });
+  assert.deepEqual(out.results[1], { kind: 'site', title: 'Draft', status: 'draft', createdAt: 4 });
+  const boom = createPhoneMcpHandler({ deps: { listArtifacts: () => { throw new Error('disk gone'); } } });
+  const r = await call(boom, toolCall('phone.results', {}));
+  assert.equal(r.json.result.isError, true);
+  assert.equal(r.json.result.content[0].text, 'disk gone');
+});
+
+test('no token / bad token / a normal PAT -> 401 {"error":"unauthorized"}', async () => {
+  const h = createPhoneMcpHandler({ deps: {} });
+  const pat = createToken('local', 'cli', ['admin'], 3600);
+  for (const auth of [null, '', 'Bearer nonsense', `Bearer ${pat.token}`, phone.token + 'x']) {
+    const r = await call(h, rpc('tools/list'), auth);
+    assert.equal(r.status, 401);
+    assert.equal(r.body, '{"error":"unauthorized"}');
+    assert.equal(r.headers['www-authenticate'], undefined);
+  }
+});
+
+test('a verifier that throws is still a plain 401, and nothing leaks', async () => {
+  const h = createPhoneMcpHandler({ verify: () => { throw new Error('db locked'); }, deps: {} });
+  const r = await call(h, rpc('tools/list'));
+  assert.equal(r.status, 401);
+  assert.equal(r.body, '{"error":"unauthorized"}');
+});
