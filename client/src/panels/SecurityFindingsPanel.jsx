@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, FILTER_STATUS_ORDER } from './securityFindings.js';
+import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe } from './securityFindings.js';
 
 // Security findings dashboard (gauntlet r11 D6): what security.scan found, in plain words, with a status a person sets
 // (open / accepted risk / fixed / false positive), who set it, and the history. Changes are admin writes: they need
@@ -20,7 +20,7 @@ async function api(path, opts = {}) {
   return body;
 }
 
-function Summary({ summary, onShowHidden }) {
+function Summary({ summary, onShowLikely }) {
   if (!summary?.lastRun) return <div style={{ ...box, ...muted }}>No scan yet. Pick a folder below and press <b>Scan this folder</b>.</div>;
   const r = summary.lastRun;
   return (
@@ -32,8 +32,8 @@ function Summary({ summary, onShowHidden }) {
       <div style={{ borderLeft: '1px solid #2a2740', paddingLeft: 16 }}>
         <div style={muted}>Accepted risk {summary.byStatus.accepted_risk} · Fixed {summary.byStatus.fixed} · False positive {summary.byStatus.false_positive}</div>
         <div style={muted}>Last scan {relTime(r.at)} of <code>{r.root}</code> · {r.files} files · {r.ms} ms · by {whoLabel(r.by, r.via)}</div>
-        {r.suppressed > 0 && (
-          <button style={{ ...btn(false), marginTop: 4 }} onClick={onShowHidden}>Show the {summary.byStatus.suppressed ?? r.suppressed} hidden by the scanner (you can reopen any of them)</button>
+        {summary.openLikelySafe > 0 && (
+          <button style={{ ...btn(false), marginTop: 4 }} onClick={onShowLikely}>{summary.openLikelySafe} more open finding(s) the scanner thinks are likely safe: listed last, at low severity, each with its reason</button>
         )}
       </div>
     </div>
@@ -51,7 +51,7 @@ function Detail({ fp, onChanged }) {
   useEffect(() => { setSaved(null); setError(null); load(); }, [load]);
   if (!f) return <div style={{ ...box, ...muted }}>{error || 'Loading…'}</div>;
   const check = saveCheck({ current: f.status, next, note });
-  const hidden = f.status === 'suppressed';
+  const likely = isLikelySafe(f);
   const save = async () => {
     setBusy(true); setError(null);
     try {
@@ -66,13 +66,13 @@ function Detail({ fp, onChanged }) {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }} data-testid="finding-detail">
       <div style={box}>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
-          <Badge meta={sev} /> <Badge meta={statusMeta(f.status)} /> {!f.present && <span style={muted}>(not found in the latest scan)</span>}
+          <Badge meta={sev} /> <Badge meta={statusMeta(f.status)} /> {likely && <Badge meta={LIKELY_SAFE_META} />} {!f.present && <span style={muted}>(not found in the latest scan)</span>}
         </div>
         <div style={{ fontSize: 15, fontWeight: 600, color: '#e0e0f0', marginBottom: 8 }}>{f.plain.what}</div>
         <div style={{ ...muted, marginBottom: 4 }}><b style={{ color: '#fca5a5' }}>What could happen:</b> {f.plain.risk}</div>
         <div style={{ ...muted, marginBottom: 4 }}><b style={{ color: '#86efac' }}>What to do:</b> {f.plain.fix}</div>
         <div style={{ ...muted, fontStyle: 'italic' }}>{sev.hint}</div>
-        {hidden && <div style={{ marginTop: 8, fontSize: 12, color: '#7dd3fc' }} data-testid="hidden-reason"><b>Hidden by the scanner because:</b> {f.suppressedBecause || f.statusNote}. If that is wrong here, reopen it below and say why.</div>}
+        {likely && <div style={{ marginTop: 8, fontSize: 12, color: '#7dd3fc' }} data-testid="likely-safe-reason"><b>Likely safe, the scanner thinks, because:</b> {f.likelySafeBecause}. It was {severityMeta(f.originalSeverity).label.toLowerCase()} before that check. Check this reason against the code before you decide.</div>}
       </div>
       <div style={box}>
         <div style={muted}>Where</div>
@@ -153,6 +153,7 @@ export default function SecurityFindingsPanel() {
   const [error, setError] = useState(null);
   const [status, setStatus] = useState('open');
   const [severity, setSeverity] = useState('all');
+  const [tier, setTier] = useState('all');
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(null);
   const [path, setPath] = useState('');
@@ -166,13 +167,13 @@ export default function SecurityFindingsPanel() {
     setScanning(true); setScanMsg(null);
     try {
       const r = await api('/api/security/findings/scan', { method: 'POST', body: JSON.stringify({ path }) });
-      setScanMsg(`Scanned: ${r.findings} finding(s), ${r.suppressed} hidden by the scanner (see the Hidden tab), ${r.ms} ms.`);
+      setScanMsg(`Scanned: ${r.findings} finding(s), ${r.likelySafe} of them likely safe (listed last), ${r.ms} ms.`);
       await load();
     } catch (e) { setScanMsg(`Scan failed: ${e.message}`); }
     setScanning(false);
   };
 
-  const list = filterFindings(data?.findings || [], { status, severity, query });
+  const list = filterFindings(data?.findings || [], { status, severity, query, tier });
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10, color: '#e0e0f0' }}>
       <div style={{ display: 'flex', gap: 6 }}>
@@ -183,7 +184,7 @@ export default function SecurityFindingsPanel() {
         <>
           <div style={{ ...muted }}>Security problems the scanner found in code, explained in plain words. Open one, decide what it is, and save: every change records who made it and leaves a signed receipt.</div>
           {error && <div style={{ ...box, color: '#fca5a5', fontSize: 12 }}>{error}</div>}
-          <Summary summary={data?.summary} onShowHidden={() => { setStatus('suppressed'); setSelected(null); }} />
+          <Summary summary={data?.summary} onShowLikely={() => { setStatus('open'); setTier('likely-safe'); setSelected(null); }} />
           <div style={{ ...box, display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
             <label htmlFor="scan-path" style={muted}>Folder</label>
             <input id="scan-path" value={path} onChange={e => setPath(e.target.value)} style={{ flex: 1, minWidth: 220, background: '#13111f', color: '#e0e0f0', border: '1px solid #2a2740', borderRadius: 6, padding: 6, fontSize: 12 }} />
@@ -191,11 +192,16 @@ export default function SecurityFindingsPanel() {
             {scanMsg && <span style={{ fontSize: 12, color: /failed/.test(scanMsg) ? '#fca5a5' : '#86efac' }}>{scanMsg}</span>}
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            {[...FILTER_STATUS_ORDER, 'all'].map(s => (
+            {[...STATUS_ORDER, 'all'].map(s => (
               <button key={s} style={btn(status === s)} onClick={() => setStatus(s)}>
                 {s === 'all' ? 'All' : statusMeta(s).label} ({s === 'all' ? (data?.findings || []).length : (data?.summary?.byStatus?.[s] ?? 0)})
               </button>
             ))}
+            <select aria-label="Tier" value={tier} onChange={e => setTier(e.target.value)} style={{ background: '#2a2740', color: '#e0e0f0', border: 'none', borderRadius: 6, padding: 6, fontSize: 12 }}>
+              <option value="all">All findings</option>
+              <option value="primary">Not likely safe</option>
+              <option value="likely-safe">Likely safe only</option>
+            </select>
             <select aria-label="Severity" value={severity} onChange={e => setSeverity(e.target.value)} style={{ background: '#2a2740', color: '#e0e0f0', border: 'none', borderRadius: 6, padding: 6, fontSize: 12 }}>
               <option value="all">Any severity</option>
               {SEVERITY_ORDER.map(s => <option key={s} value={s}>{severityMeta(s).label}</option>)}
@@ -209,11 +215,12 @@ export default function SecurityFindingsPanel() {
                 <button key={f.fingerprint} onClick={() => setSelected(f.fingerprint)} data-fingerprint={f.fingerprint}
                   style={{ ...box, padding: 10, textAlign: 'left', border: selected === f.fingerprint ? '1px solid #6366f1' : '1px solid transparent', cursor: 'pointer', color: '#e0e0f0', opacity: f.present ? 1 : 0.55 }}>
                   <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 4 }}>
-                    <Badge meta={severityMeta(f.severity)} small /> <Badge meta={statusMeta(f.status)} small />
+                    <Badge meta={severityMeta(f.severity)} small /> <Badge meta={statusMeta(f.status)} small /> {isLikelySafe(f) && <Badge meta={LIKELY_SAFE_META} small />}
                     <code style={{ fontSize: 11, color: '#c4b5fd' }}>{f.file}:{f.line}</code>
                   </div>
                   <div style={{ fontSize: 13 }}>{f.plain?.what}</div>
-                  {f.statusAt && f.status !== 'open' && <div style={{ ...muted, fontSize: 11, marginTop: 2 }}>{f.status === 'suppressed' ? `${statusMeta(f.status).label} ${relTime(f.statusAt)}` : `${statusMeta(f.status).label} by ${whoLabel(f.statusBy, f.statusVia)} ${relTime(f.statusAt)}`}</div>}
+                  {isLikelySafe(f) && <div style={{ fontSize: 11, marginTop: 2, color: '#7dd3fc' }}>Likely safe: {f.likelySafeBecause}</div>}
+                  {f.statusAt && f.status !== 'open' && <div style={{ ...muted, fontSize: 11, marginTop: 2 }}>{statusMeta(f.status).label} by {whoLabel(f.statusBy, f.statusVia)} {relTime(f.statusAt)}</div>}
                 </button>
               ))}
             </div>

@@ -123,8 +123,7 @@ test('HTTP: scanning is an admin write; a run-scope token is refused, an admin t
   assert.equal(run.findings, 2);
   const list = await (await call('GET', `/api/security/findings?root=${encodeURIComponent(root)}`, { token: runner })).json();
   assert.equal(list.findings.length, 2);
-  assert.deepEqual(list.statuses.map(s => s.id), ['open', 'accepted_risk', 'fixed', 'false_positive', 'suppressed']);
-  assert.equal(list.statuses.find(s => s.id === 'suppressed').scannerOnly, true);
+  assert.deepEqual(list.statuses.map(s => s.id), ['open', 'accepted_risk', 'fixed', 'false_positive']);
   assert.ok(list.findings.every(f => f.plain?.what));
   const bad = await call('POST', '/api/security/findings/scan', { token: admin, body: { path: join(SCRATCH, 'missing') } });
   assert.equal(bad.status, 400);
@@ -171,19 +170,31 @@ test('HTTP: the HIPAA map is served for the dashboard', async () => {
 });
 
 // ── review 2026-12-11 ────────────────────────────────────────────────────────────────────────────────────────────
-test('findings the precision pass hides are stored as "suppressed" with the reason; a person can reopen them, the scanner cannot override that', () => {
-  const root = seedRepo('hidden', { 'a.js': "function puzzle() { const a = Math.floor(Math.random() * 9); return eval(a.toString() + '+1'); }\nfunction run(x) { return eval(x); }\n" });
-  F.recordScan(root, scanRepo(root, { deps: false }), { by: 'tester' });
-  const hidden = F.listScanFindings({ root, status: 'suppressed' });
-  assert.equal(hidden.length, 1);
-  assert.equal(hidden[0].line, 1);
-  assert.match(hidden[0].suppressedBecause, /constant/);
-  assert.throws(() => F.setFindingStatus(hidden[0].fingerprint, { status: 'suppressed', note: 'hide it please' }, { by: 'v' }), /only the scanner/);
-  const reopened = F.setFindingStatus(hidden[0].fingerprint, { status: 'open', note: 'Math.random is fine but I want a person to look' }, { by: 'vaughn', via: 'token' });
-  assert.equal(reopened.status, 'open');
-  F.recordScan(root, scanRepo(root, { deps: false }), { by: 'tester' });
-  assert.equal(F.getScanFinding(hidden[0].fingerprint).status, 'open', 'a person\'s reopen survives the next scan');
-  assert.equal(F.findingsSummary({ root }).byStatus.suppressed, 0);
+test('second review: a finding the precision pass judges likely safe is stored OPEN, in the default list, last, with its reason', () => {
+  const root = seedRepo('likely', { 'a.js': "function puzzle() { const a = Math.floor(Math.random() * 9); return eval(a.toString() + '+1'); }\nfunction run(x) { return eval(x); }\n" });
+  const run = F.recordScan(root, scanRepo(root, { deps: false }), { by: 'tester' });
+  assert.equal(run.findings, 2);
+  assert.equal(run.likelySafe, 1);
+  const open = F.listScanFindings({ root, status: 'open' });
+  assert.equal(open.length, 2, 'both are in the default (open) list');
+  assert.equal(open[1].tier, 'likely-safe', 'the likely-safe one sorts last');
+  assert.equal(open[1].line, 1);
+  assert.match(open[1].likelySafeBecause, /constant/);
+  assert.equal(open[1].severity, 'low');
+  assert.ok(open[1].originalSeverity);
+  assert.equal(open[0].tier, 'primary');
+  const s = F.findingsSummary({ root });
+  assert.equal(s.byStatus.open, 2);
+  assert.equal(s.openLikelySafe, 1);
+  assert.throws(() => F.setFindingStatus(open[1].fingerprint, { status: 'suppressed', note: 'hide it please' }, { by: 'v' }), /status must be one of/);
+});
+
+test('rows stored as "suppressed" by the first review round are put back in the default list on load', () => {
+  db.prepare("INSERT OR REPLACE INTO scan_findings (fingerprint, root, rule_id, severity, file, line, message, snippet, first_seen, last_seen, present, status, status_note) VALUES ('legacy-suppressed-1', 'x', 'js/unsafe-eval', 'medium', 'a.js', 1, 'm', 's', 1, 1, 1, 'suppressed', 'old reason')").run();
+  db.exec("UPDATE scan_findings SET tier = 'likely-safe', tier_reason = COALESCE(tier_reason, status_note), status = 'open' WHERE status = 'suppressed'");
+  const f = F.getScanFinding('legacy-suppressed-1');
+  assert.equal(f.status, 'open');
+  assert.equal(f.likelySafeBecause, 'old reason');
 });
 
 test('identical code on two lines is two findings with their own decisions, not one', () => {
@@ -214,7 +225,8 @@ test('secret snippets are masked when stored and served', () => {
   for (const f of secrets) assert.doesNotMatch(f.snippet, /hunter2-super|abcdefghijklmnop/, f.snippet);
   const row = db.prepare('SELECT snippet FROM scan_findings WHERE fingerprint = ?').get(secrets[0].fingerprint);
   assert.doesNotMatch(row.snippet, /hunter2-super/, 'the stored row is masked too');
-  assert.equal(F.safeSnippet('js/hardcoded-secret', "password = 'abcdefgh'"), "password = 'ab***'");
+  assert.equal(F.safeSnippet('js/hardcoded-secret', "password = 'abcdefgh'"), "password = '***'", 'a short secret is masked whole');
+  assert.equal(F.safeSnippet('js/hardcoded-secret', "k = 'abcdefghijkl'"), "k = 'ab***'");
 });
 
 test('HTTP: findings and the HIPAA map are not served to a tokenless loopback caller; a token, or Chandra\'s page, may read', async () => {

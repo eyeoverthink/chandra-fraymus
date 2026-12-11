@@ -12,6 +12,8 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepare, lineIndex, matching, splitArgs, statementEnd, enclosingBlockEnds, shannonEntropy } from './lexer.js';
+import { likelySafe, maskSecrets, SECRET_RULE_IDS } from './tier.js';
+export { SECRET_RULE_IDS };
 
 // Sink names live in data (sinks.json), not in this file's source text.
 const SINKS = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'sinks.json'), 'utf8'));
@@ -53,13 +55,23 @@ function stripSafe(flat, from, to) {
 //  - an allow-list ternary `['a','b'].includes(x) ? x : 'a'`: the result is a listed constant or the fallback;
 //  - content sniffers (`fileType.fromBuffer`): they return a type from the library's fixed table.
 // A finding that only the basic state reaches is not dropped silently: it goes to `suppressed` with this reason.
-export const SECRET_RULE_IDS = new Set(['js/hardcoded-secret', 'js/high-entropy-secret', 'config/hardcoded-credential', 'jwt/weak-secret']);
+
 export const CLEARED_REASON = 'the value at this sink comes from a server-side lookup, an allow-list or a content-type check, not straight from the request';
 const LOOKUP_RE = /(?<![\w$.])([A-Za-z_$][\w$]*)((?:\??\.[A-Za-z_$][\w$]*)*)\??\.(?:get|getItem|findByPk|findById|findOne|findUnique|findFirst)\s*\(/g;
 const SOURCEISH_ROOT = /^(?:req|request|ctx|event|location|document|window|URLSearchParams|params|query|body|headers|cookies|searchParams|formData|url|res|response)$/;
 const SOURCEISH_CHAIN = /\.(?:headers|query|params|body|cookies|signedCookies|searchParams|request)\b/;
 const SNIFFER_RE = /(?<![\w$.])(?:fileType\.fromBuffer|fileType\.fromFile|fileType\.fromStream|FileType\.fromBuffer|fileTypeFromBuffer|fileTypeFromFile|fileTypeFromStream)\s*\(/g;
 const STR_LIT = /^(['"`])[^'"`$]*\1$/;
+
+/** A module-level `const NAME = new Map([...]) | new Set([...]) | { k: 'v' }` holding only literals. */
+function constTable(code, flat, name) {
+  const d = new RegExp(`\\bconst\\s+${name.replace(/\$/g, '\\$')}\\s*=\\s*`).exec(flat);
+  if (!d) return false;
+  const s = d.index + d[0].length; let rhs = code.slice(s, statementEnd(flat, s));
+  if (!/^\s*(?:Object\.freeze\s*\(\s*)?(?:new\s+(?:Map|Set)\s*\(|\{|\[)/.test(rhs)) return false;
+  rhs = rhs.replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, ' ').replace(/-?\d+(?:\.\d+)?/g, ' ').replace(/new\s+(?:Map|Set)|Object\.freeze/g, ' ').replace(/[A-Za-z_$][\w$]*\s*:/g, ' ');
+  return /^[\s[\](){},:;]*$/.test(rhs);
+}
 
 function blank(s, from, to) { return s.slice(0, from) + ' '.repeat(Math.max(0, to - from)) + s.slice(to); }
 
@@ -89,9 +101,11 @@ function stripAllowList(e, c) {
 
 // ---------- taint state for one file ----------
 
-// `lookups: false` keeps the allow-list and sniffer refinements but not lookup clearing: for an HTML sink a value read
-// back from a store keyed by the request is stored data another user may have written (stored XSS), not a constant.
-function buildTaint(file, refined = false, { lookups = true } = {}) {
+// `lookups`: 'all' clears any lookup on an untainted store (used only at path sinks, where the value picks a file the
+// server names); 'const' clears only lookups on module-level constant tables (`const COLS = new Map([['a','b']])`).
+// A value read back from a database or repository is data someone wrote: second-order SQL injection and stored XSS
+// (second review, heldout2 V12/V13), so it is not cleared at any other sink.
+function buildTaint(file, refined = false, { lookups = 'all' } = {}) {
   const { flat, code, mask } = file;
   const entries = []; // { name, re, start, end }
   const seen = new Set();
@@ -108,6 +122,7 @@ function buildTaint(file, refined = false, { lookups = true } = {}) {
       LOOKUP_RE.lastIndex = 0; let m, hit = false;
       while ((m = LOOKUP_RE.exec(e))) {
         if (SOURCEISH_ROOT.test(m[1]) || SOURCEISH_CHAIN.test(m[2] || '') || rootTainted(m[1], pos)) continue;
+        if (lookups === 'const' && (m[2] || !constTable(code, flat, m[1]))) continue;
         const close = matching(e, m.index + m[0].length - 1);
         if (close < 0) continue;
         e = blank(e, m.index, close + 1); hit = true; break;
@@ -241,7 +256,9 @@ export function analyzeSource(relPath, text, opts = {}) {
   const { flat, code, mask } = file;
   const li = lineIndex(text);
   const suppressed = [];
-  const taint = buildTaint(file, true);
+  const taint = buildTaint(file, true, { lookups: 'const' });
+  let pathTaintState = null;
+  const pathTaint = () => (pathTaintState ||= buildTaint(file, true, { lookups: 'all' }));
   let basic = null;
   const basicTaint = () => (basic ||= buildTaint(file, false));
   const make = (ruleId, pos, message, extra) => {
@@ -263,6 +280,11 @@ export function analyzeSource(relPath, text, opts = {}) {
   const anyTainted = (c, pos) => c.args.some(a => tainted(a, pos));
   const cleared = (a, pos) => !tainted(a, pos) && basicTaint().taintedAt(a.start, a.end, pos);
   const anyCleared = (c, pos) => !anyTainted(c, pos) && c.args.some(a => basicTaint().taintedAt(a.start, a.end, pos));
+  // path sinks: a lookup result (a user id, a stored name) picks a file under a folder the server names
+  const pTainted = (a, pos) => pathTaint().taintedAt(a.start, a.end, pos);
+  const pCleared = (a, pos) => !pTainted(a, pos) && basicTaint().taintedAt(a.start, a.end, pos);
+  const pAnyTainted = (c, pos) => c.args.some(a => pTainted(a, pos));
+  const pAnyCleared = (c, pos) => !pAnyTainted(c, pos) && c.args.some(a => basicTaint().taintedAt(a.start, a.end, pos));
   /** Report a taint sink: tainted -> finding; reached only without the refinements -> suppressed with the reason. */
   // `unless` returns a reason string (suppress), { downgrade } (keep the finding at low severity, with why) or null.
   const sink = (isTainted, isCleared, ruleId, pos, message, extra = {}) => {
@@ -276,10 +298,6 @@ export function analyzeSource(relPath, text, opts = {}) {
     if (isCleared) suppress(ruleId, pos, message, CLEARED_REASON, extra.props || {});
     return false;
   };
-  // HTML sinks: lookup results are stored data, so only the allow-list and sniffer refinements apply (held-out V9).
-  let xss = null;
-  const xssTainted = (a, pos) => (xss ||= buildTaint(file, true, { lookups: false })).taintedAt(a.start, a.end, pos);
-  const xssCleared = (a, pos) => !xssTainted(a, pos) && basicTaint().taintedAt(a.start, a.end, pos);
   // Path containment (review 2026-12-11, held-out V2-V4): suppressed only when
   //  - the checked variable holds a resolved path (declared from path.resolve / join / normalize, not raw input);
   //  - the check runs BEFORE the sink: before the fs call, or, for the join itself, as the first use of the result;
@@ -287,7 +305,8 @@ export function analyzeSource(relPath, text, opts = {}) {
   //  - B ends in a separator (`BASE + path.sep`, `'/srv/x/'`, a constant that ends in one), or a path.relative check.
   // A check that passes the first three but compares against a bare prefix keeps the finding at low severity:
   // '/srv/public-secret' starts with '/srv/public'.
-  const SEP_END = /(?:\+\s*(?:path\.sep|sep|(['"`])[\\/]+\1)\s*$)|(?:[\\/]{1,2}(['"`])\s*$)/;
+  // a literal must name a folder before its trailing separator: startsWith('/') is passed by every absolute path (heldout2 V1)
+  const SEP_END = /(?:\+\s*(?:path\.sep|sep|(['"`])[\\/]+\1)\s*$)|(?:[^'"`\\/\s][\\/]{1,2}(['"`])\s*$)/;
   const constEndsInSep = (id) => { const d = code.match(new RegExp(`\\b(?:const|let|var)\\s+${id.replace(/\$/g, '\\$')}\\s*=\\s*(['"\`])([^'"\`$]*)\\1`)); return !!d && /[\\/]$/.test(d[2]); };
   const containedPath = (pos, a) => {
     let name = (flat.slice(Math.max(0, pos - 160), pos).match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?:await\s+)?$/) || [])[1];
@@ -300,6 +319,10 @@ export function analyzeSource(relPath, text, opts = {}) {
     const declEnd = statementEnd(flat, decl.index + decl[0].length);
     const joinMode = a === null;
     const limit = joinMode ? (enclosingBlockEnds(flat, [pos]).get(pos) ?? flat.length) : pos;
+    // any later assignment (`p = decodeURIComponent(p)`) makes the checked value not the used one (heldout2 V2)
+    const reassigned = new RegExp(`(?<![\\w$.])${esc}\\s*(?:[-+*/%]?=)(?![=>])`, 'g'); reassigned.lastIndex = declEnd;
+    const ra = reassigned.exec(flat); if (ra && ra.index < limit) return null;
+    const sinkBlockEnd = enclosingBlockEnds(flat, [pos]).get(pos);
     if (joinMode) { // the check must be the first use of the joined path
       const first = new RegExp(`(?<![\\w$.])${esc}(?![\\w$])`, 'g'); first.lastIndex = declEnd;
       const u = first.exec(flat); if (!u || !/^\s*\.startsWith\s*\(/.test(flat.slice(u.index + name.length, u.index + name.length + 20))) return null;
@@ -312,6 +335,8 @@ export function analyzeSource(relPath, text, opts = {}) {
       if (!ifm) continue;
       const ifOpen = m.index - ifm[0].length + ifm[0].indexOf('('); const ifClose = matching(flat, ifOpen);
       if (ifClose < close) continue;
+      // the check must run on every path to the sink: not inside another `if` the caller can skip (heldout2 V3, Koa)
+      if (enclosingBlockEnds(flat, [ifOpen]).get(ifOpen) !== sinkBlockEnd) continue;
       const cond = flat.slice(ifOpen + 1, ifClose);
       let bs = ifClose + 1; while (/\s/.test(flat[bs] || '')) bs++;
       const be = flat[bs] === '{' ? matching(flat, bs) : statementEnd(flat, bs);
@@ -412,16 +437,16 @@ export function analyzeSource(relPath, text, opts = {}) {
   });
   // path traversal
   scan(/(?<![\w$])(?:(?:fs|fsp|promises|fs\.promises)\.)(?:readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|readdir|readdirSync|unlink|unlinkSync|rm|rmSync|rmdir|stat|statSync|open|openSync|copyFile|copyFileSync|rename|renameSync|mkdir|mkdirSync)\s*\(/g, (m, c) => {
-    if (c.args[0]) sink(tainted(c.args[0], m.index), cleared(c.args[0], m.index), 'js/path-traversal', m.index, 'Request input builds a file path used by fs.', { unless: () => containedPath(m.index, c.args[0]) });
+    if (c.args[0]) sink(pTainted(c.args[0], m.index), pCleared(c.args[0], m.index), 'js/path-traversal', m.index, 'Request input builds a file path used by fs.', { unless: () => containedPath(m.index, c.args[0]) });
   });
   scan(/(?<![\w$.])(?:readFile|readFileSync|createReadStream|createWriteStream|writeFile|writeFileSync)\s*\(/g, (m, c) => {
-    if (c.args[0]) sink(tainted(c.args[0], m.index), cleared(c.args[0], m.index), 'js/path-traversal', m.index, 'Request input builds a file path used by fs.', { unless: () => containedPath(m.index, c.args[0]) });
+    if (c.args[0]) sink(pTainted(c.args[0], m.index), pCleared(c.args[0], m.index), 'js/path-traversal', m.index, 'Request input builds a file path used by fs.', { unless: () => containedPath(m.index, c.args[0]) });
   });
   scan(/(?<![\w$])res(?:ponse)?\.(?:sendFile|sendfile|download)\s*\(/g, (m, c) => {
-    if (c.args[0]) sink(tainted(c.args[0], m.index), cleared(c.args[0], m.index), 'js/path-traversal', m.index, 'Request input chooses the file sent to the client.', { unless: () => containedPath(m.index, c.args[0]) });
+    if (c.args[0]) sink(pTainted(c.args[0], m.index), pCleared(c.args[0], m.index), 'js/path-traversal', m.index, 'Request input chooses the file sent to the client.', { unless: () => containedPath(m.index, c.args[0]) });
   });
   scan(/(?<![\w$])path\.(?:join|resolve)\s*\(/g, (m, c) => {
-    sink(anyTainted(c, m.index), anyCleared(c, m.index), 'js/path-traversal', m.index, 'Request input is joined into a path; check the result stays under a fixed base directory.', { props: { severity: 'medium' }, unless: () => containedPath(m.index, null) });
+    sink(pAnyTainted(c, m.index), pAnyCleared(c, m.index), 'js/path-traversal', m.index, 'Request input is joined into a path; check the result stays under a fixed base directory.', { props: { severity: 'medium' }, unless: () => containedPath(m.index, null) });
   });
   // SSRF
   scan(SSRF_SINK_RE, (m, c) => {
@@ -457,7 +482,7 @@ export function analyzeSource(relPath, text, opts = {}) {
     const first = c.args[0]; if (!first) return;
     const ft = code.slice(first.start, first.end);
     if (/^\s*\{/.test(ft)) return;
-    sink(xssTainted(first, m.index), xssCleared(first, m.index), 'js/reflected-xss', m.index, 'Request input is written to the response body.', { unless: () =>
+    sink(tainted(first, m.index), cleared(first, m.index), 'js/reflected-xss', m.index, 'Request input is written to the response body.', { unless: () =>
       /\.digest\s*\(/.test(ft) ? 'the response is a hash digest of the input (hex or base64), which cannot carry markup'
         : /^\s*(?:await\s+)?(?:fs\.|fsp\.|promises\.)?readFile(?:Sync)?\s*\(/.test(ft) ? 'the response is the contents of a file, not the request string (the choice of file is reported as path traversal)' : null });
   });
@@ -532,8 +557,15 @@ export function analyzeSource(relPath, text, opts = {}) {
     }
     if (/^jws\./.test(m[0]) && isVerify) push('jwt/no-algorithm-pin', m.index, 'jws.verify reads the algorithm from the token header.');
     else if (isVerify && /^(?:jwt|jsonwebtoken)\./.test(m[0]) && !/algorithms/.test(code.slice(c.open, c.close))) {
-      // only a check that REJECTS other algorithms counts (held-out V10: `if (alg === 'HS256') warn()` rejects nothing)
-      if (/header\??\.alg\s*!==?\s*_+[^;{}]*?\)\s*\{?\s*(?:return|throw)\b/.test(flat.slice(Math.max(0, m.index - 600), m.index))) suppress('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.', 'tokens whose header algorithm is not the fixed one are rejected (return/throw) just before verify', { severity: 'low' });
+      // only a check in THIS function that REJECTS other algorithms counts: `if (alg === 'HS256') warn()` rejects nothing
+      // (held-out V10), `if (alg !== 'none') return verify(...)` trusts unsigned tokens otherwise and a neighbouring
+      // function's check covers nothing (heldout2 V9/V10); a `switch (header.alg) { ... default: throw }` does pin it
+      const winStart = Math.max(0, m.index - 800); let fnAt = winStart;
+      for (const x of flat.slice(winStart, m.index).matchAll(/\bfunction\b[^{;]*\{|=>\s*\{/g)) fnAt = winStart + x.index;
+      const before = code.slice(fnAt, m.index);
+      const rej = /header\??\.alg\s*!==?\s*(['"`])([^'"`]+)\1\s*\)\s*\{?\s*(?:throw\b|return\s*(?:null|undefined|false|;|\}|res\.|ctx\.|next\s*\())/.exec(before);
+      const pinnedHere = (rej && rej[2].toLowerCase() !== 'none') || /switch\s*\(\s*[\w$.?]*header\??\.alg\s*\)\s*\{[\s\S]*?default\s*:\s*throw\b/.test(before);
+      if (pinnedHere) suppress('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.', 'tokens whose header algorithm is not the fixed one are rejected (return/throw) just before verify', { severity: 'low' });
       else push('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.', { severity: 'low' });
     }
   });
@@ -560,9 +592,10 @@ export function analyzeSource(relPath, text, opts = {}) {
   // missing auth
   if (!opts.skipAuth) findAuthGaps(file, li, findings, opts, suppressed);
 
+  // second review ruling: nothing a filter judges safe is removed; it is listed after the rest, in the likely-safe tier
   const kept = dedupe(findings);
   const keptKeys = new Set(kept.map(f => `${f.ruleId}:${f.line}`));
-  kept.suppressed = dedupe(suppressed).filter(f => !keptKeys.has(`${f.ruleId}:${f.line}`));
+  for (const f of dedupe(suppressed)) if (!keptKeys.has(`${f.ruleId}:${f.line}`)) kept.push(likelySafe(f, f.suppressedBecause));
   return kept;
 }
 
@@ -635,7 +668,8 @@ function scanSecretsInText(relPath, text, li, findings, suppressed = []) {
   }
 }
 
-function redact(s) { return s.replace(/(['"`])([^'"`]{6})[^'"`]{4,}([^'"`]{2})\1/g, '$1$2...$3$1').slice(0, 200); }
+// second review: the old redact left secrets under 12 characters, and literals with an inner quote, in clear
+function redact(s) { return maskSecrets(s).slice(0, 200); }
 
 /** Config-file credentials (yaml, .env, properties). */
 export function analyzeConfig(relPath, text) {
@@ -649,7 +683,7 @@ export function analyzeConfig(relPath, text) {
     const name = m[1]; const val = (m[2] ?? m[3] ?? m[4] ?? '').trim();
     if (!SECRET_NAME.test(name) || /(?:^|[_.-])(?:path|file|dir|url|uri|header|name|label|type|field|env|id|length|expiry|ttl|enabled|required|min|max)$/i.test(name)) continue;
     if (val.length < 4 || PLACEHOLDER.test(val) || /^\$|^\{\{|^<|^%|^process\.env|^env\./i.test(val) || /^(?:true|false|null|yes|no|\d+)$/i.test(val)) continue;
-    findings.push({ ruleId: 'config/hardcoded-credential', line: i + 1, col: 1, message: `Literal value assigned to "${name}".`, snippet: `${name}: ${val.slice(0, 3)}***` });
+    findings.push({ ruleId: 'config/hardcoded-credential', line: i + 1, col: 1, message: `Literal value assigned to "${name}".`, snippet: `${name}: ${val.length >= 10 ? val.slice(0, 2) + '***' : '***'}` });
   }
   const keys = [];
   for (const [re, label] of KEY_PREFIXES) {
@@ -699,7 +733,8 @@ function findAuthGaps(file, li, findings, opts, suppressed = []) {
   // design, bot-gated). Express runs every registration of the same method and path in order, so the gate covers
   // the others. Review 2026-12-11 (held-out V5/V6): another method on the same path is not gated, and a handler body
   // that merely reads req.body.captcha verifies nothing, so function literals and non-verifier names do not count.
-  const CAPTCHA_MW = /(?:verify|check|validate|require|ensure)\w*captcha|captcha\w*(?:verif|check|valid|guard|middleware|required)|recaptcha|hcaptcha|turnstile/i;
+  // a verifier verb is required: `recaptchaConfig` only sets a site key (heldout2 V6)
+  const CAPTCHA_MW = /(?:verify|check|validate|require|ensure)\w*captcha|captcha\w*(?:verif|check|valid|guard|required)/i;
   const FN_LIT = /^(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)/;
   const captchaGated = new Set();
   ROUTE_RE.lastIndex = 0;
@@ -731,7 +766,8 @@ function findAuthGaps(file, li, findings, opts, suppressed = []) {
     if (/^(?:router|\w*Router|routes?)$/i.test(obj) && (anyGlobal || prefixes.length)) continue; // router mounted behind an auth middleware elsewhere
     const line = li.lineOf(m.index);
     const f = { ruleId: 'express/missing-auth', line, col: li.colOf(m.index), message: `${m[2].toUpperCase()} ${routePath || '(dynamic path)'} writes data and no authentication middleware is in its chain.`, snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200) };
-    if (captchaGated.has(`${m[2]} ${routePath}`)) suppressed.push({ ...f, suppressedBecause: `${m[2].toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path` });
+    // a captcha stops bots, not strangers: a write to ONE resource (`/:id/email`) is not a public form (heldout2 V5)
+    if (captchaGated.has(`${m[2]} ${routePath}`) && !/:[A-Za-z_]/.test(routePath)) suppressed.push({ ...f, suppressedBecause: `${m[2].toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path` });
     else findings.push(f);
   }
 }

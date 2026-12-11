@@ -30,9 +30,9 @@ export function toSarif(findings, { root = '', version = '1.0.0', startedAt, end
         },
       }],
       partialFingerprints: { 'primaryLocationLineHash': fingerprint(f) },
-      properties: { severity: sev, 'security-severity': String(SEVERITY_SCORE[sev]), ...(f.properties || {}) },
-      // r11 precision pass: a suppressed finding (only with includeSuppressed) carries its reason as a SARIF suppression
-      ...(f.suppressedBecause ? { suppressions: [{ kind: 'external', status: 'accepted', justification: f.suppressedBecause }] } : {}),
+      // likely-safe tier: a SARIF note with the reason, never a `suppressions` entry (viewers hide suppressed results)
+      ...(f.tier === 'likely-safe' ? { level: 'note', rank: 10 } : {}),
+      properties: { severity: sev, 'security-severity': String(SEVERITY_SCORE[sev]), ...(f.tier ? { tier: f.tier, likelySafeBecause: f.likelySafeBecause, originalSeverity: f.originalSeverity } : {}), ...(f.downgradedBecause ? { downgradedBecause: f.downgradedBecause } : {}), ...(f.properties || {}) },
     };
   });
   const run = {

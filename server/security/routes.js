@@ -58,7 +58,7 @@ export function installSecurityRoutes(app) {
     const actor = adminActor(req);
     const result = await scanInWorker(path, { exclude: Array.isArray(req.body?.exclude) ? req.body.exclude.map(String).slice(0, 50) : [] });
     const run = recordScan(path, result, { by: actor.principal, via: actor.via });
-    res.locals.auditDetail = { scan: run.id, root: run.root, findings: run.findings, suppressed: run.suppressed };
+    res.locals.auditDetail = { scan: run.id, root: run.root, findings: run.findings, likelySafe: run.likelySafe };
     res.status(201).json({ ...run, counts: result.counts, notes: result.notes });
   }));
   app.get('/api/security/findings/:fp', findingsRead, route((req, res) => {

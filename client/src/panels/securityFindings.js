@@ -18,11 +18,12 @@ const STATUS = {
   accepted_risk: { label: 'Accepted risk', color: '#a855f7', help: 'It is real, but we decided to live with it. Say why.' },
   fixed: { label: 'Fixed', color: '#22c55e', help: 'The code was changed. If the next scan still finds it, it reopens by itself.' },
   false_positive: { label: 'False positive', color: '#64748b', help: 'Not actually a problem here. Say why, so the next person understands.' },
-  suppressed: { label: 'Hidden by the scanner', color: '#0ea5e9', help: 'The scanner judged this safe and says why. If you disagree, pick Open (or another status) and say why.' },
 };
-/** Statuses a person can pick. 'suppressed' is set only by the scanner, so it is a filter, not a choice. */
 export const STATUS_ORDER = ['open', 'accepted_risk', 'fixed', 'false_positive'];
-export const FILTER_STATUS_ORDER = [...STATUS_ORDER, 'suppressed'];
+
+/** Second review ruling: a filter never hides a finding. One it judges safe is listed last, with this badge and its reason. */
+export const LIKELY_SAFE_META = { label: 'Likely safe', color: '#0ea5e9', help: 'The scanner\'s precision check thinks this is probably not exploitable and says why. It is still listed so a person decides.' };
+export const isLikelySafe = f => f?.tier === 'likely-safe';
 export const statusMeta = (s) => STATUS[s] || { label: String(s || 'Unknown'), color: '#6b7280', help: '' };
 
 const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Partial', color: '#f59e0b' }, gap: { label: 'Gap', color: '#dc2626' } };
@@ -33,7 +34,7 @@ export const MIN_REASON = 8;
 
 /** Can this change be saved? { ok, why } — why is shown next to the disabled button. */
 export function saveCheck({ current, next, note }) {
-  if (!next || !STATUS_ORDER.includes(next)) return { ok: false, why: 'Pick what this finding is.' };
+  if (!next) return { ok: false, why: 'Pick what this finding is.' };
   if (next === current && !String(note || '').trim()) return { ok: false, why: 'Nothing changed yet.' };
   if (needsReason(next) && String(note || '').trim().length < MIN_REASON) return { ok: false, why: `Write a short reason (why it is ${statusMeta(next).label.toLowerCase()}), so the next person understands.` };
   return { ok: true, why: '' };
@@ -41,13 +42,14 @@ export function saveCheck({ current, next, note }) {
 
 const rank = (s) => { const i = SEVERITY_ORDER.indexOf(s); return i < 0 ? 9 : i; };
 /** Filter ({ status: id|'all', severity: id|'all', query }) and sort: present first, then severity, file, line. */
-export function filterFindings(list, { status = 'open', severity = 'all', query = '' } = {}) {
+export function filterFindings(list, { status = 'open', severity = 'all', query = '', tier = 'all' } = {}) {
   const q = String(query || '').trim().toLowerCase();
   return (list || [])
     .filter(f => status === 'all' || f.status === status)
     .filter(f => severity === 'all' || !severity || f.severity === severity)
+    .filter(f => tier === 'all' || (tier === 'likely-safe') === isLikelySafe(f))
     .filter(f => !q || [f.file, f.ruleId, f.ruleName, f.message, f.plain?.what, f.snippet].some(x => String(x || '').toLowerCase().includes(q)))
-    .sort((a, b) => (Number(b.present !== false) - Number(a.present !== false)) || rank(a.severity) - rank(b.severity) || String(a.file).localeCompare(String(b.file)) || (a.line || 0) - (b.line || 0));
+    .sort((a, b) => (Number(b.present !== false) - Number(a.present !== false)) || (Number(isLikelySafe(a)) - Number(isLikelySafe(b))) || rank(a.severity) - rank(b.severity) || String(a.file).localeCompare(String(b.file)) || (a.line || 0) - (b.line || 0));
 }
 
 /** Who made a change, from the stored principal and how it was proved (server/mcp/auth.js adminActor). */
@@ -78,5 +80,6 @@ export function cardSummary(summary) {
   const open = summary.byStatus?.open || 0;
   if (!open) return 'No open findings';
   const parts = SEVERITY_ORDER.filter(s => summary.openBySeverity?.[s]).map(s => `${summary.openBySeverity[s]} ${s}`);
-  return `${open} open${parts.length ? ' · ' + parts.join(', ') : ''}`;
+  const likely = summary.openLikelySafe ? ` (+${summary.openLikelySafe} likely safe)` : '';
+  return `${open} open${parts.length ? ' · ' + parts.join(', ') : ''}${likely}`;
 }

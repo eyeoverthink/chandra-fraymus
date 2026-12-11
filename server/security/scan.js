@@ -9,8 +9,9 @@ import { prepare, matching, statementEnd } from './lexer.js';
 import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
 import { RULE_BY_ID, SEVERITY_ORDER } from './rules.js';
+import { likelySafe, isLikelySafe } from './tier.js';
 
-export const SCANNER_VERSION = '1.2.0';
+export const SCANNER_VERSION = '1.3.0';
 const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
 const CONFIG_EXT = new Set(['.yml', '.yaml', '.env', '.properties', '.ini']);
 const DEFAULT_EXCLUDE_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.nuxt', 'vendor', 'out', '.cache', '.turbo', '.claude', 'test', 'tests', '__tests__', 'spec', 'fixtures', '__fixtures__', 'cypress', 'e2e', '.venv', 'venv', '__pycache__']);
@@ -90,7 +91,8 @@ export function vendoredReason(rel, text) {
   const lines = text.split('\n');
   if (lines.length < 2000) return null;
   const banner = lines.slice(0, 30).join('\n');
-  if (!/@license|@author|copyright|\(c\)\s*\d{4}/i.test(banner)) return null;
+  // second review (heldout2 V11): "Copyright Acme. All rights reserved." is the project's own code, even in chart.js
+  if (!/@license|@author|\bMIT\b|\bBSD\b|Apache|\bISC\b|\bMPL\b/i.test(banner)) return null;
   if (!new RegExp(`(?<![a-z])${lib.replace(/[.]/g, '\\.')}(?:\\.?js)?(?![a-z])`, 'i').test(banner)) return null;
   return `vendored copy of the published library "${lib}" (its licence banner names it, ${lines.length} lines, under a static assets folder): check its upstream version with a dependency checker instead`;
 }
@@ -126,7 +128,7 @@ function definitionIndex(texts) {
 function handlerSelfChecks(lineText, defs) {
   const open = lineText.indexOf('(');
   if (open < 0) return null;
-  const names = [...new Set([...lineText.slice(open + 1).matchAll(/(?<![\w$])(?:[A-Za-z_$][\w$]*\.)*([A-Za-z_$][\w$]*)\s*(?:\(|,|\)\s*$)/g)].map(m => m[1]))];
+  const names = [...new Set([...lineText.slice(open + 1).matchAll(/(?<![\w$])(?:[A-Za-z_$][\w$]*\.)*([A-Za-z_$][\w$]*)\s*(?:\(|,|\)\s*;?\s*$)/g)].map(m => m[1]))];
   for (const n of names) {
     const d = defs.get(n);
     if (!d || d.length !== 1) continue;                        // unknown or ambiguous name: no claim
@@ -144,9 +146,12 @@ function handlerSelfChecks(lineText, defs) {
  */
 export function credentialGate(body) {
   const { flat } = prepare(body);
+  // second review (heldout2 V7): `const token = req.headers.authorization; if (!token) 401` checks that SOME header was
+  // sent, not who sent it. A holder counts only when the credential went through a call (verifyJwt(...),
+  // sessions.get(...)); a direct test counts only for values an upstream auth step sets (req.user, req.principal).
   const holders = [];
-  for (const m of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]+)/g)) if (CRED_READ.test(m[2])) holders.push(m[1]);
-  const credSrc = `(?:${CRED_READ.source}${holders.map(h => `|(?<![\\w$.])${h.replace(/\$/g, '\\$')}(?![\\w$])`).join('')})`;
+  for (const m of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]+)/g)) if (CRED_READ.test(m[2]) && /[\w$\])]\s*\(/.test(m[2])) holders.push(m[1]);
+  const credSrc = `(?:${VERIFIED_DIRECT.source}${holders.map(h => `|(?<![\\w$.])${h.replace(/\$/g, '\\$')}(?![\\w$])`).join('')})`;
   const NEG = new RegExp(`!\\s*\\(?\\s*${credSrc}|${credSrc}[\\w$.?]*\\s*===?\\s*(?:null|undefined)\\b`);
   const POS = new RegExp(`^\\s*${credSrc}[\\w$.?]*\\s*$`);
   const branch = (from) => {
@@ -154,9 +159,20 @@ export function credentialGate(body) {
     const e = flat[s] === '{' ? matching(flat, s) : statementEnd(flat, s);
     return { text: body.slice(s, e + 1), end: e < 0 ? body.length : e + 1 };
   };
+  // heldout2 V8: a gate inside `if (req.headers.authorization) { ... }` is skipped when the header is absent
+  const enclosingOpen = (i) => { let d = 0; for (let k = i - 1; k >= 0; k--) { if (flat[k] === '}') d++; else if (flat[k] === '{') { if (d === 0) return k; d--; } } return -1; };
+  const conditional = (brace) => {
+    let k = brace - 1; while (k >= 0 && /\s/.test(flat[k])) k--;
+    if (/\belse$/.test(flat.slice(Math.max(0, k - 4), k + 1))) return true;
+    if (flat[k] !== ')') return false;
+    let d = 0; for (; k >= 0; k--) { if (flat[k] === ')') d++; else if (flat[k] === '(' && --d === 0) break; }
+    return /\b(?:if|for|while|switch|catch)\s*$/.test(flat.slice(Math.max(0, k - 12), k));
+  };
   for (const m of flat.matchAll(/\bif\s*\(/g)) {
     const open = m.index + m[0].length - 1; const close = matching(flat, open);
     if (close < 0) continue;
+    for (let b = enclosingOpen(m.index); b > 0; b = enclosingOpen(b)) if (conditional(b)) { b = -1; m.nested = true; break; }
+    if (m.nested) continue;
     const cond = body.slice(open + 1, close);
     const then = branch(close + 1);
     if (NEG.test(cond) && !/&&/.test(cond) && REJECTS_GATE.test(then.text)) return `if (${cond.trim().slice(0, 60)}) rejects`;
@@ -167,6 +183,7 @@ export function credentialGate(body) {
   }
   return null;
 }
+const VERIFIED_DIRECT = /req\.(?:user|principal)\b|req\.session\??\.user\b/;
 const REJECTS_GATE = /(?:status\s*\(\s*40[13]\s*\)|sendStatus\s*\(\s*40[13]\s*\)|next\s*\(\s*new\s+\w*Error|next\s*\(\s*(?:createError|httpError)\s*\(\s*40[13]|throw\s+new\s+\w*Error)/;
 
 function semgrepAvailable() {
@@ -197,7 +214,6 @@ export function scanRepo(root, opts = {}) {
     if (/\.use\s*\(/.test(text)) for (const pre of authMountPrefixes(text)) repoAuthPrefixes.add(pre);
   }
   const findings = [];
-  const suppressed = [];
   let analysed = 0; let failures = 0; let timedOut = false;
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
   for (const f of files) {
@@ -207,8 +223,8 @@ export function scanRepo(root, opts = {}) {
     try {
       const list = f.config ? analyzeConfig(f.rel, text) : analyzeSource(f.rel, text, { repoAuthPrefixes: [...repoAuthPrefixes] });
       const vendored = f.config ? null : vendoredReason(f.rel, text);
-      for (const x of list) (vendored ? suppressed : findings).push({ ...x, file: f.rel, ...(vendored ? { suppressedBecause: vendored } : {}) });
-      for (const x of list.suppressed || []) suppressed.push({ ...x, file: f.rel });
+      // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
+      for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
       analysed++; scannedFiles.push(f.rel);
     } catch (e) { failures++; notes.push(`${f.rel}: analysis failed (${e.message})`); }
   }
@@ -217,11 +233,11 @@ export function scanRepo(root, opts = {}) {
     const defs = definitionIndex(texts);
     for (let i = findings.length - 1; i >= 0; i--) {
       const f = findings[i];
-      if (f.ruleId !== 'express/missing-auth') continue;
+      if (f.ruleId !== 'express/missing-auth' || isLikelySafe(f)) continue;
       const src = texts.get(f.file); if (!src) continue;
       const lineText = src.split('\n')[f.line - 1] || '';
       const why = handlerSelfChecks(lineText, defs);
-      if (why) { suppressed.push({ ...f, suppressedBecause: why }); findings.splice(i, 1); }
+      if (why) findings[i] = likelySafe(f, why);
     }
   }
   if (timedOut) notes.push(`time budget of ${budget} ms reached after ${analysed} of ${files.length} files`);
@@ -236,22 +252,22 @@ export function scanRepo(root, opts = {}) {
   if (opts.semgrep) semgrepInfo = runSemgrep(abs, opts, extraRuns, notes);
   const ended = Date.now();
   // severity + ordering
-  for (const f of [...findings, ...suppressed]) f.severity = f.severity || RULE_BY_ID.get(f.ruleId)?.severity || 'medium';
-  if (suppressed.length) notes.push(`${suppressed.length} finding(s) suppressed by the precision pass (constant or server-side source, checked path, public form, vendored file); listed in "suppressed" with reasons`);
+  for (const f of findings) f.severity = f.severity || RULE_BY_ID.get(f.ruleId)?.severity || 'medium';
+  const likely = findings.filter(isLikelySafe).length;
+  if (likely) notes.push(`${likely} finding(s) judged likely safe by the precision pass (constant or server-side source, checked path, public form, vendored file): still listed, at low severity, after the rest, each with its reason`);
   const rank = new Map(SEVERITY_ORDER.map((s, i) => [s, i]));
-  findings.sort((a, b) => rank.get(a.severity) - rank.get(b.severity) || a.file.localeCompare(b.file) || a.line - b.line);
+  findings.sort((a, b) => Number(isLikelySafe(a)) - Number(isLikelySafe(b)) || rank.get(a.severity) - rank.get(b.severity) || a.file.localeCompare(b.file) || a.line - b.line);
   const counts = Object.fromEntries(SEVERITY_ORDER.map(s => [s, 0]));
   const byRule = {};
   for (const f of findings) { counts[f.severity]++; byRule[f.ruleId] = (byRule[f.ruleId] || 0) + 1; }
-  suppressed.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
-  const stats = { root: abs, filesScanned: analysed, suppressed: suppressed.length, filesSkipped: skipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
-  const sarif = toSarif(opts.includeSuppressed ? [...findings, ...suppressed] : findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns });
-  return { findings, suppressed, scannedFiles, counts, byRule, stats, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes) };
+  const stats = { root: abs, filesScanned: analysed, likelySafe: likely, filesSkipped: skipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
+  const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns });
+  return { findings, scannedFiles, counts, byRule, stats, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes) };
 }
 
 export function summarize(findings, counts, byRule, stats, notes = []) {
   const lines = [];
-  lines.push(`security.scan: ${findings.length} finding(s) in ${stats.filesScanned} file(s), ${stats.ms} ms${stats.suppressed ? ` (${stats.suppressed} suppressed by the precision pass)` : ''}`);
+  lines.push(`security.scan: ${findings.length} finding(s) in ${stats.filesScanned} file(s), ${stats.ms} ms${stats.likelySafe ? ` (${stats.likelySafe} of them likely safe, listed last)` : ''}`);
   lines.push(SEVERITY_ORDER.map(s => `${s} ${counts[s]}`).join('  |  '));
   const top = Object.entries(byRule).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k} x${v}`);
   if (top.length) lines.push(`top rules: ${top.join(', ')}`);

@@ -65,11 +65,17 @@ test('relative time and the Command Center card line', () => {
   assert.equal(cardSummary({ total: 5, byStatus: { open: 3 }, openBySeverity: { critical: 1, high: 2, medium: 0, low: 0 }, lastRun: { at: NOW } }), '3 open · 1 critical, 2 high');
 });
 
-test('review 2026-12-11: "Hidden by the scanner" is a filter a person can open, but not a status a person can pick', async () => {
-  const { FILTER_STATUS_ORDER } = await import('../client/src/panels/securityFindings.js');
-  assert.ok(FILTER_STATUS_ORDER.includes('suppressed'));
+test('second review: likely-safe findings stay in the list, sort last, carry a badge, and can be filtered', async () => {
+  const { LIKELY_SAFE_META, isLikelySafe } = await import('../client/src/panels/securityFindings.js');
+  const list = [
+    { fingerprint: 'a', status: 'open', severity: 'low', file: 'a.js', line: 1, present: true, tier: 'likely-safe', likelySafeBecause: 'constant source' },
+    { fingerprint: 'b', status: 'open', severity: 'low', file: 'b.js', line: 1, present: true, tier: 'primary' },
+  ];
+  assert.deepEqual(filterFindings(list).map(f => f.fingerprint), ['b', 'a'], 'default list keeps both, likely-safe last');
+  assert.deepEqual(filterFindings(list, { tier: 'likely-safe' }).map(f => f.fingerprint), ['a']);
+  assert.deepEqual(filterFindings(list, { tier: 'primary' }).map(f => f.fingerprint), ['b']);
+  assert.equal(LIKELY_SAFE_META.label, 'Likely safe');
+  assert.ok(isLikelySafe(list[0]) && !isLikelySafe(list[1]));
   assert.ok(!STATUS_ORDER.includes('suppressed'));
-  assert.equal(statusMeta('suppressed').label, 'Hidden by the scanner');
-  assert.equal(saveCheck({ current: 'suppressed', next: 'suppressed', note: 'keep it hidden' }).ok, false);
-  assert.equal(saveCheck({ current: 'suppressed', next: 'open', note: '' }).ok, true, 'reopening needs no reason');
+  assert.match(cardSummary({ lastRun: {}, byStatus: { open: 3 }, openBySeverity: { high: 2 }, openLikelySafe: 1 }), /\+1 likely safe/);
 });

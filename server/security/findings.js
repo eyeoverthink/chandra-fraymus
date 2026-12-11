@@ -5,8 +5,9 @@
 // accepted risk, fixed, false positive — and a history of who changed it, when, and why. Accepting a risk or calling a
 // finding false needs a reason. A finding marked fixed that a later scan still sees is reopened by the scanner (the
 // claim is contradicted by evidence); one a later scan no longer sees, in a file it analysed, is marked not present.
-// Findings the precision pass hides are stored too, with the scanner-only status 'suppressed' and the reason, so a
-// person can disagree and reopen them. Snippets of secret rules are masked before they are stored or served. Over HTTP every write is
+// Findings the precision pass judges likely safe are stored and listed like any other (second review ruling: a filter
+// may never hide a finding): they carry tier 'likely-safe', the filter's reason and the severity before it, and sort
+// after the rest. Snippets of secret rules are masked before they are stored or served. Over HTTP every write is
 // an admin write (server/mcp/auth.js ADMIN_API_ROUTES), so it leaves a chained signed admin_audit receipt.
 // PLAIN holds a plain-language explanation of every rule for people who are not engineers.
 import { randomUUID, createHash } from 'node:crypto';
@@ -14,6 +15,8 @@ import { Worker } from 'node:worker_threads';
 import { resolve } from 'node:path';
 import { db } from '../db.js';
 import { RULE_BY_ID } from './rules.js';
+import { safeSnippet, LIKELY_SAFE } from './tier.js';
+export { safeSnippet };
 
 db.exec(`CREATE TABLE IF NOT EXISTS scan_runs (id TEXT PRIMARY KEY, root TEXT NOT NULL, started_at INTEGER NOT NULL, ms INTEGER, scanner_version TEXT,
   files INTEGER, findings INTEGER, suppressed INTEGER, counts TEXT, suppressed_list TEXT, notes TEXT, run_by TEXT, run_via TEXT)`);
@@ -24,17 +27,18 @@ db.exec(`CREATE TABLE IF NOT EXISTS scan_finding_events (id INTEGER PRIMARY KEY 
   note TEXT, by TEXT NOT NULL, via TEXT, at INTEGER NOT NULL)`);
 db.exec('CREATE INDEX IF NOT EXISTS scan_findings_root ON scan_findings (root, status)');
 db.exec('CREATE INDEX IF NOT EXISTS scan_finding_events_fp ON scan_finding_events (fingerprint, id)');
+// tier columns (second review): scan_runs.suppressed / suppressed_list now hold the likely-safe count and list
+for (const col of ['tier TEXT', 'tier_reason TEXT', 'original_severity TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
+// rows stored as 'suppressed' by the first review round are put back in the list, in the likely-safe tier
+db.exec(`UPDATE scan_findings SET tier = '${LIKELY_SAFE}', tier_reason = COALESCE(tier_reason, status_note), status = 'open' WHERE status = 'suppressed'`);
 
 export const FINDING_STATUSES = [
   { id: 'open', label: 'Open', help: 'Not looked at yet, or still needs fixing.' },
   { id: 'accepted_risk', label: 'Accepted risk', help: 'Real, but we have decided to live with it. Say why.' },
   { id: 'fixed', label: 'Fixed', help: 'The code was changed. If the next scan still sees it, it reopens by itself.' },
   { id: 'false_positive', label: 'False positive', help: 'Not actually a problem here. Say why, so the next person understands.' },
-  { id: 'suppressed', label: 'Hidden by the scanner', help: 'The scanner\'s precision pass judged this safe and says why. If you disagree, reopen it.', scannerOnly: true },
 ];
 const STATUS_IDS = FINDING_STATUSES.map(s => s.id);
-// a person may set any status but 'suppressed', which only the scanner sets (its reason becomes the note)
-const PERSON_STATUS_IDS = FINDING_STATUSES.filter(s => !s.scannerOnly).map(s => s.id);
 export const MAX_NOTE = 2000;
 const NEEDS_REASON = new Set(['accepted_risk', 'false_positive']);
 const SEV_RANK = { critical: 0, high: 1, medium: 2, low: 3 };
@@ -79,21 +83,12 @@ const err = (msg, status = 400) => Object.assign(new Error(msg), { status });
 export function fingerprintOf(root, f, occurrence = 0) {
   return createHash('sha256').update(`${normRoot(root)}|${f.ruleId}|${f.file}|${String(f.snippet || '').replace(/\s+/g, ' ').trim()}${occurrence ? `|#${occurrence}` : ''}`).digest('hex').slice(0, 20);
 }
-/** Secret rules: every quoted literal and key=value keeps two characters (review 2026-12-11: snippets are stored and served). */
-const SECRET_RULES = new Set(['js/hardcoded-secret', 'js/high-entropy-secret', 'config/hardcoded-credential', 'jwt/weak-secret']);
-export function safeSnippet(ruleId, snippet) {
-  const s = String(snippet || '').slice(0, 300);
-  if (!SECRET_RULES.has(ruleId)) return s;
-  return s.replace(/(['"`])((?:\\.|(?!\1)[^\\])*)\1/g, (_, q, body) => `${q}${body.length > 2 && !body.includes('***') ? body.slice(0, 2) + '***' : body.includes('***') ? body : '***'}${q}`)
-    .replace(/((?:key|secret|token|password|passwd|pwd|credential)s?\s*[:=]\s*)(?!['"`])([^\s,;]{3,})/gi, (_, k, v) => `${k}${v.includes('***') ? v : v.slice(0, 2) + '***'}`);
-}
-
 function view(r) {
   if (!r) return null;
   const rule = RULE_BY_ID.get(r.rule_id);
   return {
     fingerprint: r.fingerprint, root: r.root, ruleId: r.rule_id, ruleName: rule?.name || r.rule_id, cwe: rule?.cwe || null, severity: r.severity,
-    file: r.file, line: r.line, message: r.message, snippet: safeSnippet(r.rule_id, r.snippet), suppressedBecause: r.status === 'suppressed' ? r.status_note : null, help: rule?.help || null, plain: PLAIN[r.rule_id] || GENERIC,
+    file: r.file, line: r.line, message: r.message, snippet: safeSnippet(r.rule_id, r.snippet), tier: r.tier || 'primary', likelySafeBecause: r.tier === LIKELY_SAFE ? r.tier_reason : null, originalSeverity: r.original_severity || r.severity, help: rule?.help || null, plain: PLAIN[r.rule_id] || GENERIC,
     firstSeen: r.first_seen, lastSeen: r.last_seen, lastRunId: r.last_run_id, present: !!r.present,
     status: r.status, statusNote: r.status_note, statusBy: r.status_by, statusVia: r.status_via, statusAt: r.status_at,
   };
@@ -106,50 +101,39 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
   const rootN = normRoot(root);
   const id = 'scan-' + randomUUID().slice(0, 12);
   const seen = new Set();
-  let reported = 0, hiddenCount = 0;
+  let stored = 0, likely = 0;
+  const all = result.findings || [];
+  const likelyList = all.filter(f => f.tier === LIKELY_SAFE);
   const tx = db.transaction(() => {
     db.prepare(`INSERT INTO scan_runs (id, root, started_at, ms, scanner_version, files, findings, suppressed, counts, suppressed_list, notes, run_by, run_via)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, rootN, at, result.stats?.ms ?? null, result.sarif?.runs?.[0]?.tool?.driver?.version ?? null,
-      result.stats?.filesScanned ?? null, result.findings.length, (result.suppressed || []).length, JSON.stringify(result.counts || {}),
-      JSON.stringify((result.suppressed || []).slice(0, 300).map(s => ({ ruleId: s.ruleId, file: s.file, line: s.line, because: s.suppressedBecause }))),
+      result.stats?.filesScanned ?? null, all.length, likelyList.length, JSON.stringify(result.counts || {}),
+      JSON.stringify(likelyList.slice(0, 300).map(f => ({ ruleId: f.ruleId, file: f.file, line: f.line, because: f.likelySafeBecause }))),
       JSON.stringify((result.notes || []).slice(0, 20)), String(by).slice(0, 120), via);
-    // Reported and suppressed findings are both stored (review 2026-12-11): a suppressed one gets the scanner-only
-    // status 'suppressed' with the precision pass's reason as its note, and a person can reopen it like any other.
-    const items = [...result.findings.map(f => ({ f, hidden: null })), ...(result.suppressed || []).map(f => ({ f, hidden: String(f.suppressedBecause || 'suppressed by the precision pass') }))]
-      .sort((a, b) => String(a.f.file).localeCompare(String(b.f.file)) || (a.f.line || 0) - (b.f.line || 0));
+    const items = [...all].sort((a, b) => String(a.file).localeCompare(String(b.file)) || (a.line || 0) - (b.line || 0));
     const occ = new Map();
-    const setStatus = (fp, from, to, note, eventNote) => {
-      db.prepare("UPDATE scan_findings SET status = ?, status_note = ?, status_by = 'scanner', status_via = NULL, status_at = ? WHERE fingerprint = ?").run(to, note, at, fp);
-      event(fp, from, to, eventNote, 'scanner', null, at);
-    };
-    for (const { f, hidden } of items) {
+    for (const f of items) {
       const base = fingerprintOf(root, f);
       const n = occ.get(base) || 0; occ.set(base, n + 1);
       const fp = n ? fingerprintOf(root, f, n) : base;
       if (seen.has(fp)) continue;
-      seen.add(fp);
-      if (hidden) hiddenCount++; else reported++;
+      seen.add(fp); stored++;
+      const isLikely = f.tier === LIKELY_SAFE; if (isLikely) likely++;
+      const tier = isLikely ? LIKELY_SAFE : null, reason = isLikely ? String(f.likelySafeBecause || '') : null, orig = f.originalSeverity || f.severity || 'medium';
       const snippet = safeSnippet(f.ruleId, f.snippet);
-      const old = db.prepare('SELECT status, status_by, status_note FROM scan_findings WHERE fingerprint = ?').get(fp);
+      const old = db.prepare('SELECT status FROM scan_findings WHERE fingerprint = ?').get(fp);
       if (!old) {
-        db.prepare(`INSERT INTO scan_findings (fingerprint, root, rule_id, severity, file, line, message, snippet, first_seen, last_seen, last_run_id, present, status, status_note, status_by, status_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`).run(fp, rootN, f.ruleId, f.severity || 'medium', f.file, f.line, String(f.message || '').slice(0, 500), snippet, at, at, id,
-          hidden ? 'suppressed' : 'open', hidden, hidden ? 'scanner' : null, hidden ? at : null);
-        event(fp, null, hidden ? 'suppressed' : 'open', hidden ? `found by scan ${id} and hidden by the precision pass: ${hidden}` : `found by scan ${id}`, 'scanner', null, at);
+        db.prepare(`INSERT INTO scan_findings (fingerprint, root, rule_id, severity, file, line, message, snippet, first_seen, last_seen, last_run_id, present, status, tier, tier_reason, original_severity)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', ?, ?, ?)`).run(fp, rootN, f.ruleId, f.severity || 'medium', f.file, f.line, String(f.message || '').slice(0, 500), snippet, at, at, id, tier, reason, orig);
+        event(fp, null, 'open', isLikely ? `found by scan ${id}; likely safe: ${reason}` : `found by scan ${id}`, 'scanner', null, at);
         continue;
       }
-      db.prepare('UPDATE scan_findings SET severity = ?, line = ?, message = ?, snippet = ?, last_seen = ?, last_run_id = ?, present = 1 WHERE fingerprint = ?')
-        .run(f.severity || 'medium', f.line, String(f.message || '').slice(0, 500), snippet, at, id, fp);
-      if (!hidden) {
-        if (old.status === 'fixed') setStatus(fp, 'fixed', 'open', `still present in scan ${id}`, `marked fixed, but scan ${id} still finds it`);
-        else if (old.status === 'suppressed') setStatus(fp, 'suppressed', 'open', `reported again by scan ${id}`, `scan ${id} no longer hides it`);
-      } else if (old.status === 'suppressed') {
-        if (old.status_note !== hidden) db.prepare('UPDATE scan_findings SET status_note = ? WHERE fingerprint = ?').run(hidden, fp);
-      } else if (old.status === 'fixed') {
-        setStatus(fp, 'fixed', 'suppressed', hidden, `marked fixed, but scan ${id} still finds the code (hidden by the precision pass: ${hidden})`);
-      } else if (old.status === 'open' && (old.status_by == null || old.status_by === 'scanner')) {
-        setStatus(fp, 'open', 'suppressed', hidden, `scan ${id} hides it: ${hidden}`);
-      } // a person's decision (accepted risk, false positive, or reopened by hand) stands
+      db.prepare('UPDATE scan_findings SET severity = ?, line = ?, message = ?, snippet = ?, last_seen = ?, last_run_id = ?, present = 1, tier = ?, tier_reason = ?, original_severity = ? WHERE fingerprint = ?')
+        .run(f.severity || 'medium', f.line, String(f.message || '').slice(0, 500), snippet, at, id, tier, reason, orig, fp);
+      if (old.status === 'fixed') {
+        db.prepare("UPDATE scan_findings SET status = 'open', status_note = ?, status_by = 'scanner', status_via = NULL, status_at = ? WHERE fingerprint = ?").run(`still present in scan ${id}`, at, fp);
+        event(fp, 'fixed', 'open', `marked fixed, but scan ${id} still finds it`, 'scanner', null, at);
+      } // a person's other decisions (accepted risk, false positive, open) stand
     }
     // only files this scan actually analysed can say a finding is gone (an exclude or a timeout is not "fixed")
     const scanned = Array.isArray(result.scannedFiles) ? new Set(result.scannedFiles) : null;
@@ -158,7 +142,7 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
     for (const r of rows) if (!seen.has(r.fingerprint) && (!scanned || scanned.has(r.file))) mark.run(r.fingerprint);
   });
   tx();
-  return { id, root: rootN, findings: reported, suppressed: hiddenCount, ms: result.stats?.ms ?? null, at };
+  return { id, root: rootN, findings: stored, likelySafe: likely, ms: result.stats?.ms ?? null, at };
 }
 
 export function listScanFindings({ root = null, status = null, severity = null, present = null, limit = 2000 } = {}) {
@@ -168,7 +152,8 @@ export function listScanFindings({ root = null, status = null, severity = null, 
   if (severity && SEV_RANK[severity] !== undefined) { where.push('severity = ?'); args.push(severity); }
   if (present === true || present === false) { where.push('present = ?'); args.push(present ? 1 : 0); }
   const rows = db.prepare(`SELECT * FROM scan_findings ${where.length ? 'WHERE ' + where.join(' AND ') : ''} LIMIT ?`).all(...args, Math.min(5000, Number(limit) || 2000));
-  return rows.map(view).sort((a, b) => (b.present - a.present) || (SEV_RANK[a.severity] - SEV_RANK[b.severity]) || a.file.localeCompare(b.file) || a.line - b.line);
+  const ls = f => Number(f.tier === LIKELY_SAFE);
+  return rows.map(view).sort((a, b) => (b.present - a.present) || ls(a) - ls(b) || (SEV_RANK[a.severity] - SEV_RANK[b.severity]) || a.file.localeCompare(b.file) || a.line - b.line);
 }
 
 export function getScanFinding(fp) {
@@ -182,7 +167,7 @@ export function getScanFinding(fp) {
 /** Change a finding's status. `by` is who did it (token user or local-operator), `via` how they proved it. */
 export function setFindingStatus(fp, { status, note = null } = {}, { by, via = null, at = now() } = {}) {
   const s = String(status || '');
-  if (!PERSON_STATUS_IDS.includes(s)) throw err(`status must be one of ${PERSON_STATUS_IDS.join(', ')}${s === 'suppressed' ? ' (only the scanner hides findings)' : ''}`);
+  if (!STATUS_IDS.includes(s)) throw err(`status must be one of ${STATUS_IDS.join(', ')}`);
   if (note != null && String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
   const cur = db.prepare('SELECT status FROM scan_findings WHERE fingerprint = ?').get(String(fp));
   if (!cur) throw err('no such finding', 404);
@@ -199,13 +184,15 @@ export function setFindingStatus(fp, { status, note = null } = {}, { by, via = n
 export function findingsSummary({ root = null } = {}) {
   const list = listScanFindings({ root });
   const byStatus = Object.fromEntries(STATUS_IDS.map(s => [s, 0]));
+  // open findings by severity count the primary tier; likely-safe open findings are counted on their own, never dropped
   const openBySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
-  for (const f of list) { byStatus[f.status]++; if (f.status === 'open' && f.present) openBySeverity[f.severity]++; }
+  let openLikelySafe = 0;
+  for (const f of list) { if (byStatus[f.status] !== undefined) byStatus[f.status]++; if (f.status === 'open' && f.present) { if (f.tier === LIKELY_SAFE) openLikelySafe++; else openBySeverity[f.severity]++; } }
   const run = db.prepare(`SELECT * FROM scan_runs ${root ? 'WHERE root = ?' : ''} ORDER BY started_at DESC, rowid DESC LIMIT 1`).get(...(root ? [normRoot(root)] : []));
   const lastRun = run ? { id: run.id, root: run.root, at: run.started_at, ms: run.ms, scannerVersion: run.scanner_version, files: run.files, findings: run.findings,
-    suppressed: run.suppressed, suppressedList: JSON.parse(run.suppressed_list || '[]'), notes: JSON.parse(run.notes || '[]'), by: run.run_by, via: run.run_via } : null;
+    likelySafe: run.suppressed, likelySafeList: JSON.parse(run.suppressed_list || '[]'), notes: JSON.parse(run.notes || '[]'), by: run.run_by, via: run.run_via } : null;
   const roots = db.prepare('SELECT root, MAX(started_at) AS at FROM scan_runs GROUP BY root ORDER BY at DESC LIMIT 20').all().map(r => r.root);
-  return { total: list.length, byStatus, openBySeverity, lastRun, roots };
+  return { total: list.length, byStatus, openBySeverity, openLikelySafe, lastRun, roots };
 }
 
 /** Run scanRepo in a worker thread so a big repo never blocks the server; resolves to the scanRepo result. */
