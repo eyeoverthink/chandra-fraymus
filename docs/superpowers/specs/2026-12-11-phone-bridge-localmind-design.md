@@ -121,7 +121,11 @@ A small change in LocalMind's MCP layer, written to be acceptable upstream (gene
   receipt; a 4xx (refused, e.g. bad token or wrong content for an id) stops retrying that item and shows the error.
   Order is kept per server.
 - An outbox screen lists queued items, lets Vaughn send now, or delete one.
-- Delivery is at-least-once; Chandra's idempotent `id` makes it exactly-once in effect.
+- Delivery is at-least-once; Chandra's idempotent `id` makes it exactly-once in effect. The outbox adds an `id` (a
+  UUID) to any queued `phone.save` that lacks one before it is first stored, so every resend carries the same id.
+  (Step 1 also accepts a `phone.save` with no `id`, deriving one from the token and the content, minus `captured_at`
+  and `source_app`; a present but malformed `id` is refused. It likewise infers a missing `kind`: file, else link when
+  a url is given, else note.)
 
 We build and install our own APK first; then offer the change to the LocalMind author as a pull request with tests,
 as was done for Project NOMAD (PR #1702).

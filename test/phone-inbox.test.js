@@ -83,3 +83,65 @@ test('list, update, nextUnprocessed', () => {
   assert.equal(getPhoneSave(b).attempts, 3);
   assert.ok(!nextUnprocessed(100).some(r => r.id === b));
 });
+
+// finding 5: the id is optional. Absent: derived from the token and the content, so a resend is the same save.
+const derivedId = (tokenId, { kind, url = null, title = null, note = null, text = null, fileBytes = null }) => {
+  const canon = JSON.stringify([kind, url, title, note, text, fileBytes ? crypto.createHash('sha256').update(fileBytes).digest('hex') : null]);
+  const b = crypto.createHash('sha256').update(`${tokenId}\n${canon}`).digest().subarray(0, 16);
+  b[6] = (b[6] & 0x0f) | 0x80; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = b.toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+};
+
+test('no id: a deterministic v8 UUID from token + content; a resend is the original receipt, not a conflict', () => {
+  const item = { kind: 'link', url: 'https://example.com/noid', note: 'n', captured_at: '2026-12-11T01:00:00Z', source_app: 'Safari' };
+  const a = savePhoneItem('tokN', item);
+  assert.match(a.id, /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(a.id, derivedId('tokN', { kind: 'link', url: item.url, note: 'n' }));
+  assert.equal(a.duplicate, false);
+  // captured_at and source_app are not part of the id: the outbox may resend with a new time
+  const b = savePhoneItem('tokN', { ...item, captured_at: '2026-12-11T09:00:00Z', source_app: 'Chrome' });
+  assert.equal(b.id, a.id);
+  assert.equal(b.duplicate, true);
+  assert.equal(b.receivedAt, a.receivedAt);
+  assert.equal(listPhoneSaves({ tokenId: 'tokN' }).filter(r => r.id === a.id).length, 1);
+  assert.notEqual(savePhoneItem('tokM', item).id, a.id, 'another phone, another id');
+  assert.notEqual(savePhoneItem('tokN', { ...item, note: 'other' }).id, a.id, 'other content, another id');
+  // a file's id covers its bytes
+  const f1 = savePhoneItem('tokN', { file: { name: 'a.txt', mime: 'text/plain', base64: Buffer.from('one').toString('base64') } });
+  assert.equal(f1.id, derivedId('tokN', { kind: 'file', fileBytes: Buffer.from('one') }));
+  assert.notEqual(savePhoneItem('tokN', { file: { name: 'a.txt', mime: 'text/plain', base64: Buffer.from('two').toString('base64') } }).id, f1.id);
+});
+
+test('a present but malformed id is refused, never replaced by a derived one', () => {
+  for (const id of ['nope', '', 123, '12345678-1234-1234-1234-1234567890ab'.replace(/-/g, ''), {}]) {
+    assert.equal(code(() => savePhoneItem('t1', { id, kind: 'note', text: 'x' })), 'phone_save_invalid', JSON.stringify(id));
+  }
+});
+
+test('kind inferred when absent: file -> file, url -> link (text folded into note), else note; url + file refused', () => {
+  const link = savePhoneItem('tokK', { url: 'https://example.com/k', note: 'mine', text: 'shared text' });
+  const lr = getPhoneSave(link.id);
+  assert.equal(lr.kind, 'link');
+  assert.equal(lr.note, 'mine\n\nshared text');
+  assert.equal(lr.text, null);
+  assert.equal(getPhoneSave(savePhoneItem('tokK', { url: 'https://example.com/k2', text: 'only text' }).id).note, 'only text');
+  assert.equal(getPhoneSave(savePhoneItem('tokK', { text: 'a plain note' }).id).kind, 'note');
+  assert.equal(getPhoneSave(savePhoneItem('tokK', { file: { name: 'x.md', mime: 'text/markdown', base64: Buffer.from('# x').toString('base64') } }).id).kind, 'file');
+  assert.equal(code(() => savePhoneItem('tokK', { url: 'https://example.com/both', file: { name: 'x.md', mime: 'text/markdown', base64: 'eA==' } })), 'phone_save_invalid');
+  assert.equal(code(() => savePhoneItem('tokK', {})), 'phone_save_invalid');
+  assert.equal(code(() => savePhoneItem('tokK', { kind: 'weird', text: 'x' })), 'phone_save_invalid');
+  // an explicit kind is kept as given (an explicit link ignores text, as before)
+  const ex = getPhoneSave(savePhoneItem('tokK', { kind: 'link', url: 'https://example.com/ex', text: 'dropped' }).id);
+  assert.equal(ex.note, null);
+});
+
+test('finding 8: MIME parameters are stripped before matching; SVG is not allowed', () => {
+  const b64 = Buffer.from('hello').toString('base64');
+  const t = savePhoneItem('tokMime', { kind: 'file', file: { name: 'a.txt', mime: 'text/plain; charset=utf-8', base64: b64 } });
+  assert.equal(getPhoneSave(t.id).file_mime, 'text/plain');
+  const p = savePhoneItem('tokMime', { kind: 'file', file: { name: 'a.png', mime: 'IMAGE/PNG ; x=y', base64: Buffer.from('png bytes').toString('base64') } });
+  assert.equal(getPhoneSave(p.id).file_mime, 'image/png');
+  assert.equal(code(() => savePhoneItem('tokMime', { kind: 'file', file: { name: 'a.svg', mime: 'image/svg+xml', base64: b64 } })), 'phone_save_invalid');
+  assert.equal(code(() => savePhoneItem('tokMime', { kind: 'file', file: { name: 'a.svg', mime: 'image/svg+xml; charset=utf-8', base64: b64 } })), 'phone_save_invalid');
+});

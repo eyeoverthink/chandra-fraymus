@@ -1,5 +1,6 @@
-// Phone inbox: what the phone app saves to Chandra. Saving is idempotent on the phone's UUID, because the
-// phone's offline outbox may resend the same save. Saved content is data only; nothing here is ever executed.
+// Phone inbox: what the phone app saves to Chandra. Saving is idempotent on the save id (the phone's UUID, or one derived
+// from the token and the content when the phone sends none), because the phone's offline outbox may resend the same
+// save. Saved content is data only; nothing here is ever executed.
 import crypto from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -37,15 +38,27 @@ const invalid = (m) => fail('phone_save_invalid', m);
 const clip = (v, n) => (v == null ? null : String(v).slice(0, n));
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
+const absent = (v) => v === undefined || v === null;
+
 function validate(item) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) throw invalid('item must be an object');
-  if (typeof item.id !== 'string' || !UUID_RE.test(item.id)) throw invalid('id must be a UUID');
-  const kind = item.kind;
+  // the id is optional (derived later from token + content); a present one must be a UUID, never silently replaced
+  if (!absent(item.id) && (typeof item.id !== 'string' || !UUID_RE.test(item.id))) throw invalid('id must be a UUID');
+  let kind = item.kind;
+  const inferred = absent(kind);
+  if (inferred) {
+    if (!absent(item.file) && !absent(item.url)) throw invalid('kind is needed when both url and file are given');
+    kind = !absent(item.file) ? 'file' : !absent(item.url) ? 'link' : 'note';
+  }
   if (!['link', 'note', 'file'].includes(kind)) throw invalid('kind must be link, note or file');
   const out = {
-    id: item.id.toLowerCase(), kind, url: null, title: clip(item.title, 300), note: clip(item.note, 20000),
+    id: absent(item.id) ? null : item.id.toLowerCase(), kind, url: null, title: clip(item.title, 300), note: clip(item.note, 20000),
     text: null, source_app: clip(item.source_app, 200), captured_at: clip(item.captured_at, 64), file: null,
   };
+  if (kind === 'link' && inferred && !absent(item.text) && String(item.text).trim()) {
+    // a shared page with text and no kind: the text is the phone's note about the link
+    out.note = clip(out.note ? `${out.note}\n\n${item.text}` : String(item.text), 20000);
+  }
   if (kind === 'link') {
     const url = clip(item.url, 2048);
     let u; try { u = new URL(url); } catch { throw invalid('link needs an http(s) url'); }
@@ -58,8 +71,8 @@ function validate(item) {
   } else {
     const f = item.file;
     if (!f || typeof f !== 'object') throw invalid('file needs { name, mime, base64 }');
-    const mime = String(f.mime || '').toLowerCase();
-    if (!MIME_OK.some(re => re.test(mime))) throw invalid('file type not allowed');
+    const mime = String(f.mime || '').toLowerCase().split(';')[0].trim();   // "text/plain; charset=utf-8" is text/plain
+    if (mime === 'image/svg+xml' || !MIME_OK.some(re => re.test(mime))) throw invalid('file type not allowed');
     if (typeof f.base64 !== 'string' || !f.base64) throw invalid('file needs base64 data');
     // reject on the encoded size first, so an oversized upload is never decoded
     if (f.base64.length > Math.ceil(MAX_FILE_BYTES / 3) * 4 + 4) throw invalid('file is over 10 MB');
@@ -82,15 +95,32 @@ function hashOf(v) {
   return sha256(JSON.stringify(canon));
 }
 
+/**
+ * The id of a save sent without one: a v8-format UUID from the first 16 bytes of sha256(token id + the content), so a
+ * resend of the same content from the same phone is the same save. captured_at and source_app are left out: a queued
+ * save resent later must still match.
+ */
+export function derivePhoneSaveId(tokenId, v) {
+  const canon = JSON.stringify([v.kind, v.url, v.title, v.note, v.text, v.file ? sha256(v.file.bytes) : null]);
+  const b = crypto.createHash('sha256').update(`${tokenId}\n${canon}`).digest().subarray(0, 16);
+  b[6] = (b[6] & 0x0f) | 0x80;   // version 8 (custom)
+  b[8] = (b[8] & 0x3f) | 0x80;   // RFC 9562 variant
+  const h = b.toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
 const receipt = (r, duplicate) => ({ id: r.id, receivedAt: r.received_at, status: r.status, duplicate });
 
 export function savePhoneItem(tokenId, item) {
   if (!tokenId || typeof tokenId !== 'string') throw invalid('token id required');
   const v = validate(item);
+  const derived = v.id === null;
+  if (derived) v.id = derivePhoneSaveId(tokenId, v);
   const hash = hashOf(v);
   const existing = db.prepare('SELECT * FROM phone_saves WHERE id = ?').get(v.id);
   if (existing) {
-    if (existing.content_hash === hash && existing.token_id === tokenId) return receipt(existing, true);
+    // a derived id already covers the content: the same phone resending it gets the original receipt
+    if (existing.token_id === tokenId && (derived || existing.content_hash === hash)) return receipt(existing, true);
     throw fail('phone_save_conflict', 'that id was already saved with different content');
   }
   let filePath = null, fileBytes = null, fileMime = null;

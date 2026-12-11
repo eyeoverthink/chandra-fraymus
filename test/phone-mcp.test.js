@@ -341,3 +341,20 @@ test('tool errors: known codes pass through, anything else is "Tool failed" (fin
     assert.equal((await call(noAgent, toolCall('phone.ask', { message: 'hi', agentId: 'nobody' }))).json.result.content[0].text, 'Unknown agent');
   } finally { console.error = quiet; }
 });
+
+test('phone.save without id or kind passes the schema; null optional arguments count as absent (finding 5)', async () => {
+  const h = createPhoneMcpHandler({ deps: {} });
+  const list = await call(h, rpc('tools/list'));
+  const save = list.json.result.tools.find(t => t.name === 'phone.save');
+  assert.equal(save.inputSchema.required, undefined);
+  assert.equal(save.annotations.idempotentHint, true);
+  const a = resultOf(await call(h, toolCall('phone.save', { url: 'https://example.com/schema-noid', title: null, note: null, id: null, kind: null })));
+  assert.match(a.id, /^[0-9a-f]{8}-[0-9a-f]{4}-8/);
+  assert.equal(a.duplicate, false);
+  const b = resultOf(await call(h, toolCall('phone.save', { url: 'https://example.com/schema-noid' })));
+  assert.equal(b.id, a.id);
+  assert.equal(b.duplicate, true);
+  const askNull = createPhoneMcpHandler({ deps: { startRun: () => ({ runId: randomUUID(), threadId: randomUUID() }), readRun: () => ({ status: 'done', reply: 'ok' }), recordLedger: () => {}, waitMs: 50, pollMs: 10 } });
+  assert.equal(resultOf(await call(askNull, toolCall('phone.ask', { message: 'hi', agentId: null, threadId: null }))).status, 'done');
+  assert.equal((await call(h, toolCall('phone.ask', { message: null }))).json.error.code, -32602, 'a null required argument is still missing');
+});

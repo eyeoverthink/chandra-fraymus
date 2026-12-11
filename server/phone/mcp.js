@@ -19,10 +19,10 @@ const TOOLS = [
     description: 'Save a link, note or file from the phone into Chandra\'s inbox. Idempotent on id: resending the same save returns the original receipt.',
     annotations: { idempotentHint: true },
     inputSchema: {
-      type: 'object', additionalProperties: false, required: ['id', 'kind'],
+      type: 'object', additionalProperties: false,
       properties: {
-        id: str('UUID chosen by the phone for this save'),
-        kind: str('What is saved', { enum: ['link', 'note', 'file'] }),
+        id: str('UUID chosen by the phone for this save; if left out, Chandra derives one from the content, so a resend is still the same save'),
+        kind: str('What is saved; if left out: file when a file is given, link when a url is given, else note', { enum: ['link', 'note', 'file'] }),
         url: str('http(s) link (kind=link)', { maxLength: 2048 }),
         title: str('Title', { maxLength: 300 }),
         note: str('Your own note about it', { maxLength: 20000 }),
@@ -83,7 +83,7 @@ function checkArgs(args, schema, path = 'arguments') {
   for (const k of Object.keys(args)) if (!Object.hasOwn(schema.properties, k)) return `Unknown argument "${k}"`;
   for (const [k, p] of Object.entries(schema.properties)) {
     const v = args[k];
-    if (v === undefined) continue;
+    if (v === undefined || v === null) continue;   // null is absent for an optional argument (required ones are checked above)
     if (p.type === 'string') {
       if (typeof v !== 'string') return `Argument "${k}" must be a string`;
       if (p.minLength != null && v.length < p.minLength) return `Argument "${k}" is too short`;

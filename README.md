@@ -297,7 +297,8 @@ An iPhone running LocalMind can save pages and ask Chandra things over the tailn
    and never stores the token.
 3. **Import it:** in LocalMind open MCP Tools and paste the JSON.
 4. **What the phone can do:** the token reaches exactly five tools: `phone.save` (a page, text or note, safe to resend
-   with the same id), `phone.saves` (your recent saves), `phone.ask` (ask an agent; it waits up to 60 s, then returns
+   with the same id; with no id, Chandra derives one from the content, so a resend of the same content is still one
+   save; `kind` is inferred when left out), `phone.saves` (your recent saves), `phone.ask` (ask an agent; it waits up to 60 s, then returns
    `{ runId, status: "running" }` and the run keeps going), `phone.approvals` (what is waiting for you) and
    `phone.results`. `phone.results` with a `runId` from `phone.ask` returns `{ runId, status, reply }` for that run (only
    runs this phone started); without one it lists recent finished work plus this phone's recent asks and their status.
