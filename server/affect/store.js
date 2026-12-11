@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { db } from '../db.js';
 import { storeMemory, recallMemories, subjectKey } from '../fleet/agent-memory.js';
 import { noteRunEvent } from '../fleet/receipts.js';
+import { publish } from '../fleet/bus.js';
 import { castToPersona } from '../cast/persona.js';
 import { createAffect, tagMarker, recallMarker } from './engine.js';
 import { paramsFromTraits } from './temperament.js';
@@ -104,6 +105,12 @@ export function applyAffect(agentId, events, { userId = null, runId = null, mark
   if (runId && applied.length) {
     noteRunEvent(runId, 'affect', { types: applied.map(a => a.type), before, after,
       triggerHash: list.length ? hash12(list.map(e => e.trigger ?? '').join('\n')) : null }, agentId);
+  }
+  // the fleet bus hears when the agent's dominant feeling changes (names and numbers only, never the trigger's words)
+  const fromName = before.dominant?.name ?? null, toName = after.dominant?.name ?? null;
+  if (applied.length && fromName !== toName) {
+    try { publish(agentId, 'affect.changed', { agentId, from: fromName, to: toName, intensity: after.dominant?.intensity ?? 0, valence: after.valence, arousal: after.arousal }); }
+    catch (e) { console.error('affect bus:', e.message); }
   }
   return { before, after, applied, dials: affect.dials() };
 }

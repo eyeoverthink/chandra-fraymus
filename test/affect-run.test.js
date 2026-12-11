@@ -76,7 +76,7 @@ test('affect on: the run end is felt, remembered with the task, and noted on the
 
 test('affect on, same task again: the remembered feeling is in the prompt, once', async () => {
   const { r, prompts } = await callsOf(() => fleet.runAgentAndWait('local', 'concierge', TASK, null, 60_000));
-  assert.equal(r.status, 'done');
+  assert.equal(r.status, 'done', db.prepare('SELECT error FROM runs WHERE id = ?').get(r.runId)?.error);
   assert.ok(prompts.length >= 1);
   const p = prompts[0];
   assert.equal(p.split(HEADER).length - 1, 1, `the affect part appears exactly once:\n${p.slice(-600)}`);

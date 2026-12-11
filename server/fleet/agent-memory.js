@@ -154,7 +154,9 @@ function pickContext(agentId, taskText, override = contextOverride.get(agentId),
   const task = String(taskText || '').trim(), mode = override?.mode || 'relevant', maxId = override?.maxId ?? null;
   const sc = scopeOf(scope);
   const visible = m => (maxId == null || m.id <= maxId) && sc.ok(m) && !PROMPT_HIDDEN_CATEGORIES.includes(m.category);
-  const relevant = task && mode === 'relevant' ? relevantMemories(agentId, task, { limit: 14 }).filter(m => visible(m) && !isTaskEcho(m, task)).slice(0, 6) : [];
+  // how many task-relevant memories: 6, or what the run asks for (2..8; an agent's curiosity moves it, server/affect/dials.js)
+  const want = Number.isInteger(scope.relevant) ? Math.max(2, Math.min(8, scope.relevant)) : 6;
+  const relevant = task && mode === 'relevant' ? relevantMemories(agentId, task, { limit: 14 }).filter(m => visible(m) && !isTaskEcho(m, task)).slice(0, want) : [];
   const seen = new Set(relevant.map(m => m.id));
   const newest = db.prepare(`SELECT * FROM agent_memories WHERE agent_id = ?${sc.sql}${HIDDEN_SQL}${maxId == null ? '' : ' AND id <= ?'} ORDER BY updated_at DESC LIMIT 10`).all(agentId, ...sc.args, ...(maxId == null ? [] : [maxId]));
   const recent = newest.filter(m => !seen.has(m.id)).slice(0, 10 - relevant.length);
@@ -187,15 +189,17 @@ export function buildPromptContext(agentId, taskText, scope = {}) {
  * Remember a finished run's task and reply, under the run's subject. `storeResult: false` keeps the reply out (it was
  * built from untrusted tool output: mail, the web). The caller skips this entirely for `memory: off` agents.
  */
-export function autoStoreFromCompletion(agentId, task, result, { subject = null, storeResult = true } = {}) {
+export function autoStoreFromCompletion(agentId, task, result, { subject = null, storeResult = true, detail = 'normal' } = {}) {
   if (!result || !task) return 0;
   let stored = 0;
+  // `detail: 'more'` (an agent that wants to save, server/affect/dials.js): twice the excerpt; storeResult still decides
+  const more = detail === 'more';
 
-  const taskSlice = String(task).slice(0, 200);
+  const taskSlice = String(task).slice(0, more ? 400 : 200);
   storeMemory(agentId, 'interaction', `task:${Date.now()}`, taskSlice, { confidence: 1.0, source: 'auto', subject });
   stored++;
 
-  const resultSlice = String(result).slice(0, 500);
+  const resultSlice = String(result).slice(0, more ? 1000 : 500);
   if (storeResult && resultSlice.length > 20) {
     storeMemory(agentId, 'outcome', `result:${Date.now()}`, resultSlice, { confidence: 0.8, source: 'auto', subject });
     stored++;
