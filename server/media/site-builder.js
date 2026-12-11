@@ -44,9 +44,10 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
-import { pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
+import { nationalTable, pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
+import { publicUrlProblem } from './public-url.js';
 import { NATIONAL_POSTAL } from './postal-centroids.js';
-import { DATE_LETTERS_EXTRA, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA, AREA_UI, localeChain, pickLocale } from './site-ui-strings.js';
+import { DATE_LETTERS_EXTRA, FORM_ERRORS, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA, AREA_UI, localeChain, pickLocale } from './site-ui-strings.js';
 import { starterKeyOf } from './site-starter-i18n.js';
 import { checkEmergencyNumber } from './emergency-numbers.js';
 
@@ -74,16 +75,31 @@ function finderPlan(s) {
     if (!explicit && cc(c) && (tbl.national ? cc(c) !== String(tbl.cc).toUpperCase() : !['US', 'CA'].includes(cc(c)))) return false;
     return !!zipLookup(tbl, c.address?.postalCode);
   };
-  const placed = tbl => items.filter(c => hasGeo(c) || inTable(tbl, c));
+  let placed = tbl => items.filter(c => hasGeo(c) || inTable(tbl, c));
   const pick = list => pickZipTable(s.nearby, list.map(c => c.address?.postalCode), { countries: list.map(c => c.address?.country) });
   const candidates = [pick(items)];
   if (!explicit && !candidates[0]) for (const country of new Set(items.map(cc).filter(Boolean))) candidates.push(pick(items.filter(c => cc(c) === country)));
   let tbl = null, best = -1;
   for (const t of candidates.filter(Boolean)) { const n = placed(t).length; if (n > best) { tbl = t; best = n; } }
+  // round 19: a network across countries also reads every other clinic country's own national table (R19: 50 German
+  // and 10 Austrian clinics; Austrians could not sort and the Austrian clinics had no distance). tbl.more holds them;
+  // each clinic is placed only by its own country's table, and a visitor's code by the table whose format it has
+  if (tbl?.national && !explicit) {
+    const more = [...new Set(items.map(cc).filter(Boolean))].filter(k => k !== String(tbl.cc).toUpperCase()).map(nationalTable).filter(Boolean);
+    if (more.length) tbl = { ...tbl, more };
+  }
+  const posIn = c => {
+    if (hasGeo(c)) return [Number(c.geo.lat), Number(c.geo.lng)];
+    if (!tbl) return null;
+    if (inTable(tbl, c)) return zipLookup(tbl, c.address?.postalCode);
+    const own = (tbl.more || []).find(t => String(t.cc).toUpperCase() === cc(c));
+    return own ? zipLookup(own, c.address?.postalCode) : null;
+  };
+  if (tbl?.more) { const p = items.filter(c => posIn(c)); placed = () => p; }
   const sortable = tbl ? placed(tbl) : items.filter(hasGeo);
   const areas = !tbl && sortable.length > 1;
   const on = !!s.nearby && (tbl ? sortable.length >= Math.min(2, items.length) && sortable.length > 0 : areas);
-  return { tbl: on || explicit ? tbl : null, areas: on && areas, on: on || !!explicit, sortable: new Set(sortable), uncovered: items.filter(c => !sortable.includes(c)) };
+  return { tbl: on || explicit ? tbl : null, areas: on && areas, on: on || !!explicit, sortable: new Set(sortable), uncovered: items.filter(c => !sortable.includes(c)), pos: posIn };
 }
 const slugify = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
@@ -272,6 +288,8 @@ const UI = {
 };
 // round 6: de, it, pt, nl, da, af, el, ht, vi, ko, ja, zh, ar (server/media/site-ui-strings.js)
 Object.assign(UI, UI_EXTRA);
+// round 19: the request form's error messages (site-ui-strings.js FORM_ERRORS) in en / fr / es too
+for (const c of ['en', 'fr', 'es']) Object.assign(UI[c], FORM_ERRORS[c]);
 Object.assign(SAMPLE_UI, SAMPLE_EXTRA);
 /** The interface-string keys a locale is missing (built-in table + spec.ui), so the build can refuse English fallbacks. */
 export function missingUiStrings(code, specUi = {}) {
@@ -363,6 +381,9 @@ function httpsProblem(url, what) {
     return null;
   } catch { return `${what} must be an absolute https:// URL`; }
 }
+// round 19: what a telephone field accepts, for the browser's own check (no JavaScript) and the page script's: digits in
+// any script (\p{N}: Devanagari, Arabic-Indic, full-width) with spaces and + ( ) - . /, 5 to 40 characters
+export const TEL_PATTERN = '[\\p{N}\\s\\+\\(\\)\\-\\.\\/]{5,40}';
 const fieldList = s => (Array.isArray(s.fields) && s.fields.length ? s.fields : ['name', 'phone', 'email', 'contactMethod', 'clinic', 'visitType', 'preferredDate', 'preferredTime'])
   .map(f => (typeof f === 'string' ? { name: f } : { ...f }));
 
@@ -832,11 +853,14 @@ picture{display:contents}
 .field input:focus-visible,.field select:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
 .field [aria-invalid="true"]{border-color:#a3261b;border-width:2px}
 .err{color:#a3261b;font-weight:600;min-height:1.5em;margin:0}
+.field-err{color:#a3261b;font-weight:600;font-size:.85rem;margin:0}
+.err-summary{border:2px solid #a3261b;padding:1rem 1.25rem;background:var(--bg);color:var(--text)}.err-summary:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.err-summary h3{margin:0 0 .5rem;font:600 1rem/1.4 var(--body);color:#a3261b}.err-summary ul{margin:0;padding-inline-start:1.25rem;display:grid;gap:.25rem}.err-summary a{color:#a3261b;font-weight:600}
 .bform .note{font-size:.85rem;color:var(--muted);margin:0}
 .cta-band{text-align:center;display:grid;justify-items:center;gap:1.5rem}.cta-band p{margin-inline:auto}
 [hidden]{display:none!important}
 /* WCAG 2.5.8: every stand-alone link is at least 24x24 CSS px itself (no reliance on the spacing exception) */
-.link,.crumbs a,.facts dd a,.stats dd a,.site-footer a,.notice a,.langs a{display:inline-flex;align-items:center;min-height:max(24px,1.5rem);min-width:24px}
+.link,.crumbs a,.facts dd a,.stats dd a,.site-footer a,.notice a,.err-summary a,.langs a{display:inline-flex;align-items:center;min-height:max(24px,1.5rem);min-width:24px}
 .facts dd a,.stats dd a{padding-block:.15rem}.dist{display:block;font-size:.9rem;color:var(--muted);margin-top:.25rem}.dist:empty{display:none}
 /* clinic finder, providers, request form */
 .finder-controls{display:grid;gap:1.25rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));max-width:40rem;margin-bottom:1rem}
@@ -906,8 +930,17 @@ f.addEventListener('submit',function(e){msg.textContent='';[a,b,pr].forEach(func
 if(pr&&!pr.value){bad=pr;t=f.getAttribute('data-err-property')}else if(!a.value){bad=a;t=f.getAttribute('data-err-required')}else if(!b.value){bad=b;t=f.getAttribute('data-err-required')}else if(b.value<=a.value){bad=b;t=f.getAttribute('data-err-dates')}
 if(bad){e.preventDefault();bad.setAttribute('aria-invalid','true');msg.textContent=t;bad.focus()}})});
 d.querySelectorAll('form[data-request] input[data-min-today]').forEach(function(x){x.min=iso(new Date())});
-d.querySelectorAll('form[data-request]').forEach(function(f){var t0=Date.now(),min=Number(f.getAttribute('data-min-ms'))||0,hp=f.querySelector('[data-hp]'),el=f.querySelector('[data-elapsed]'),held=false;
-f.addEventListener('submit',function(e){var ms=Date.now()-t0;if(el)el.value=String(ms);if(hp&&hp.value){e.preventDefault();return}if(held){e.preventDefault();return}if(ms<min){e.preventDefault();held=true;setTimeout(function(){if(el)el.value=String(Date.now()-t0);HTMLFormElement.prototype.submit.call(f)},min-ms)}})});
+d.querySelectorAll('form[data-request]').forEach(function(f){var t0=Date.now(),min=Number(f.getAttribute('data-min-ms'))||0,hp=f.querySelector('[data-hp]'),el=f.querySelector('[data-elapsed]'),held=false,box=f.querySelector('[data-err-box]');
+if(box){f.noValidate=true;var A=function(k){return f.getAttribute(k)||''};
+var msgOf=function(x){var v=x.validity;if(v.valueMissing)return A(x.type==='checkbox'?'data-err-consent':'data-err-field');if(x.type==='tel'&&x.value&&(v.patternMismatch||(x.value.match(/\\p{N}/gu)||[]).length<5))return A('data-err-phone');if(v.typeMismatch&&x.type==='email')return A('data-err-email');if(v.rangeUnderflow&&x.type==='date')return A('data-err-date');return v.valid?'':A('data-err-field')};
+var slot=function(x){return d.getElementById(x.id+'-err')};
+var desc=function(x,on){var ids=(x.getAttribute('aria-describedby')||'').split(/\\s+/).filter(function(i){return i&&i!==x.id+'-err'});if(on)ids.push(x.id+'-err');if(ids.length)x.setAttribute('aria-describedby',ids.join(' '));else x.removeAttribute('aria-describedby')};
+var mark=function(x,m){x.setAttribute('aria-invalid','true');var s=slot(x);if(s){s.textContent=m;s.hidden=false;desc(x,true)}};
+var clear=function(x){x.removeAttribute('aria-invalid');var s=slot(x);if(s){s.textContent='';s.hidden=true;desc(x,false)}};
+var fields=function(){return[].filter.call(f.elements,function(x){return x.id&&x.name&&x.willValidate&&x.type!=='hidden'&&!x.hasAttribute('data-hp')})};
+var check=function(){var bad=[];fields().forEach(function(x){var m=msgOf(x);if(m){mark(x,m);bad.push([x,m])}else clear(x)});return bad};
+var fix=function(e){var x=e.target;if(x&&x.getAttribute&&x.getAttribute('aria-invalid')==='true'&&!msgOf(x))clear(x)};f.addEventListener('input',fix);f.addEventListener('change',fix)}
+f.addEventListener('submit',function(e){if(box&&!held){var bad=check(),ul=box.querySelector('ul');ul.textContent='';if(bad.length){e.preventDefault();bad.forEach(function(p){var li=d.createElement('li'),a=d.createElement('a'),lb=f.querySelector('label[for="'+p[0].id+'"]');a.href='#'+p[0].id;a.textContent=(lb?lb.textContent.trim()+': ':'')+p[1];a.addEventListener('click',function(ev){ev.preventDefault();p[0].focus()});li.appendChild(a);ul.appendChild(li)});box.hidden=false;box.focus();return}box.hidden=true}var ms=Date.now()-t0;if(el)el.value=String(ms);if(hp&&hp.value){e.preventDefault();return}if(held){e.preventDefault();return}if(ms<min){e.preventDefault();held=true;setTimeout(function(){if(el)el.value=String(Date.now()-t0);HTMLFormElement.prototype.submit.call(f)},min-ms)}})});
 var q=new URLSearchParams(location.search);d.querySelectorAll('form select[data-prefill]').forEach(function(s){var v=q.get(s.getAttribute('data-prefill'));if(v&&s.querySelector('option[value="'+v.replace(/[^a-z0-9-]/g,'')+'"]'))s.value=v.replace(/[^a-z0-9-]/g,'')});
 d.querySelectorAll('[data-finder]').forEach(function(f){var c=f.querySelector('[data-finder-controls]'),st=f.querySelector('[data-finder-status]'),items=[].slice.call(f.querySelectorAll('[data-clinic]'));if(!c)return;c.hidden=false;
 var sv=c.querySelector('[data-filter-service]'),ct=c.querySelector('[data-filter-city]');
@@ -915,8 +948,8 @@ var run=function(){var s=sv?sv.value:'',k=ct?ct.value:'',n=0;items.forEach(funct
 st.textContent=n?c.getAttribute('data-count').replace('{n}',n).replace('{total}',items.length):c.getAttribute('data-none')};
 c.addEventListener('change',run);c.addEventListener('submit',function(e){e.preventDefault();run()})});
 d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km',orig=[].slice.call(list.querySelectorAll('[data-clinic]'));n.hidden=false;
-n.addEventListener('submit',function(e){e.preventDefault();var inp=n.querySelector('input,select'),raw=(inp.value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);if(inp.tagName==='SELECT'&&inp.selectedIndex>=0)safe=inp.options[inp.selectedIndex].textContent;
-if(cc){if(new RegExp(n.getAttribute('data-pat')).test(raw)){if(n.getAttribute('data-alpha')){var ow=raw.length>4?raw.slice(0,-3):raw;c=z[ow]||z[ow.replace(/\\d.*$/,'')]||null}else for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=z[dg.slice(0,i)]||null}}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
+n.addEventListener('submit',function(e){e.preventDefault();var inp=n.querySelector('input,select'),raw=(inp.value||'').normalize('NFKC').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);if(inp.tagName==='SELECT'&&inp.selectedIndex>=0)safe=inp.options[inp.selectedIndex].textContent;
+if(cc){var pre=/^([A-Z]{1,3})-(?=\\d)/.exec(raw),tabs=[{cc:cc,pat:n.getAttribute('data-pat'),veh:n.getAttribute('data-veh'),lo:n.getAttribute('data-lo'),hi:n.getAttribute('data-hi'),alpha:n.getAttribute('data-alpha'),zips:z}].concat(JSON.parse(n.getAttribute('data-more')||'[]'));if(pre){tabs=tabs.filter(function(t){return t.veh===pre[1]||String(t.cc).toUpperCase()===pre[1]});raw=raw.slice(pre[0].length)}k=raw;for(var ti=0;ti<tabs.length&&!c;ti++){var tb=tabs[ti],tz=tb.zips;if(!new RegExp(tb.pat).test(raw))continue;if(tb.lo&&/^\\d+$/.test(raw)&&raw.length===tb.lo.length&&(raw<tb.lo||raw>tb.hi))continue;if(tb.alpha){var ow=raw.length>4?raw.slice(0,-3):raw;c=tz[ow]||tz[ow.replace(/\\d.*$/,'')]||null}else for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=tz[dg.slice(0,i)]||null}}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
 if(!c){orig.forEach(function(li){list.appendChild(li);var o=li.querySelector('[data-dist]');if(o)o.textContent=''});st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
 var R=u==='mi'?3958.8:6371,rad=Math.PI/180,fmt=new Intl.NumberFormat(d.documentElement.lang,{style:'unit',unit:u==='mi'?'mile':'kilometer',maximumFractionDigits:1});
 var nm=function(li){var t=li.querySelector('h3');return t?t.textContent:''},ex=function(li){return(li.getAttribute('data-postal')||'')===k},tie=false;
@@ -1342,8 +1375,11 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           // format only (a Lima "15074" is not a five-digit Brazilian CEP prefix)
           const crossBorder = !!tbl?.national && s.items.some(c => { const k = String(c.address?.country || '').toUpperCase(); return k && k !== String(tbl.cc).toUpperCase(); });
           const visitorPattern = tbl?.national ? (crossBorder && tbl.full ? tbl.full : tbl.pattern) : '';
-          const pos = c => (!placeable(c) ? null : hasGeo(c) ? [Number(c.geo.lat), Number(c.geo.lng)] : zipLookup(tbl, c.address?.postalCode));
-          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(visitorPattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : nearAreas;
+          const pos = c => (!placeable(c) ? null : plan.pos(c));
+          // round 19: the other clinic countries' tables (finderPlan tbl.more), each read in its own format and range
+          const moreTables = tbl?.more?.length ? tbl.more.map(m => ({ cc: m.cc, pat: m.full || m.pattern, ...(m.veh ? { veh: m.veh } : {}), ...(m.lo ? { lo: m.lo, hi: m.hi } : {}), ...(m.alpha ? { alpha: 1 } : {}), zips: m.zips })) : null;
+          const nearExtra = tbl?.national ? `${tbl.veh ? ` data-veh="${esc(tbl.veh)}"` : ''}${tbl.lo ? ` data-lo="${esc(tbl.lo)}" data-hi="${esc(tbl.hi)}"` : ''}${moreTables ? ` data-more="${esc(JSON.stringify(moreTables))}"` : ''}` : '';
+          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(visitorPattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}${nearExtra}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha || moreTables?.some(m => m.alpha) ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : nearAreas;
           const controls = filters || near ? `${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
           const items = s.items.map(c => {
             const a = c.address, name = t(c.name, lang);
@@ -1382,21 +1418,29 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             const label = `${ui[def.label]}${!isReq(f) && !def.medical && !['select', 'clinic', 'provider'].includes(def.kind) ? ` ${ui.optional}` : ''}`;
             const hintId = def.kind === 'date' ? `${id}-hint` : def.hint ? `${id}-hint` : null;
             const hint = hintId ? `<p class="hint" id="${hintId}">${esc(def.kind === 'date' ? ui.dateHint : ui[def.hint])}</p>` : '';
+            // round 19: the page script writes this field's error here, in the page language, and ties it to the control
+            // with aria-describedby (R19: an empty submit only showed the browser's own bubble, in the browser's language)
+            const errSlot = `<p class="field-err" id="${id}-err" data-field-err hidden></p>`;
             const desc = hintId ? ` aria-describedby="${hintId}"` : '';
             const opts = list => list.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('');
             let input;
-            if (['text', 'email', 'tel'].includes(def.kind)) input = `<input id="${id}" name="${nm}" type="${def.kind}" autocomplete="${def.autocomplete}" maxlength="${def.maxlength}"${req}${desc}>`;
+            // round 19: a telephone number is digits in any script plus spaces and + ( ) - . / (R19: "abc" was accepted)
+            if (['text', 'email', 'tel'].includes(def.kind)) input = `<input id="${id}" name="${nm}" type="${def.kind}" autocomplete="${def.autocomplete}" maxlength="${def.maxlength}"${def.kind === 'tel' ? ` pattern="${esc(TEL_PATTERN)}"` : ''}${req}${desc}>`;
             else if (def.kind === 'date') input = `<input id="${id}" name="${nm}" type="date" data-min-today${req}${desc}>`;
             else if (def.kind === 'select') input = `<select id="${id}" name="${nm}"${req}>${opts(def.options.map(([v, k]) => [v, ui[k]]))}</select>`;
             else if (def.kind === 'clinic') input = `<select id="${id}" name="${nm}" data-prefill="clinic"${req}><option value="">${esc(ui.anyClinic)}</option>${opts(allClinics.map(c => [c.id, t(c.name, lang)]))}</select>`;
             else if (def.kind === 'provider') input = `<select id="${id}" name="${nm}" data-prefill="provider"${req}><option value="">${esc(ui.anyProvider)}</option>${opts(allProviders.map(v => [v.id, t(v.name, lang)]))}</select>`;
             else input = `<textarea id="${id}" name="${nm}" rows="4" maxlength="${def.maxlength}"${req}${desc}></textarea>`;
-            return `<div class="field${def.kind === 'textarea' ? ' field--wide' : ''}"><label for="${id}">${esc(label)}</label>${input}${hint}</div>`;
+            return `<div class="field${def.kind === 'textarea' ? ' field--wide' : ''}"><label for="${id}">${esc(label)}</label>${input}${hint}${errSlot}</div>`;
           };
           const group = (g, legend) => { const fs = fields.filter(f => REQUEST_FIELDS[f.name].group === g); return fs.length ? `<fieldset><legend>${esc(legend)}</legend>${fs.map(control).join('')}</fieldset>` : ''; };
           const privacyHref = s.privacy ? ctaHref({ booking: false, ...s.privacy }, lang, rel) : null;
           const notice = `<div class="notice" id="${fid}-notice"><h3>${esc(t(s.noticeTitle, lang) || ui.noticeTitle)}</h3>${paragraphs(t(s.notice, lang)).map(x => `<p>${esc(x)}</p>`).join('')}${privacyHref ? `<p><a class="link" href="${esc(privacyHref)}">${esc(t(s.privacy.label, lang) || ui.privacy)}</a></p>` : ''}</div>`;
-          const consent = s.consent ? `<div class="check"><input id="${fid}-consent" name="${esc(P.consent || 'consent')}" type="checkbox" value="yes" required><label for="${fid}-consent">${esc(t(s.consent, lang))}</label></div>` : '';
+          const consent = s.consent ? `<div class="check"><input id="${fid}-consent" name="${esc(P.consent || 'consent')}" type="checkbox" value="yes" required><label for="${fid}-consent">${esc(t(s.consent, lang))}</label></div><p class="field-err" id="${fid}-consent-err" data-field-err hidden></p>` : '';
+          // round 19: the error summary at the top of the form (role=alert; the page script fills it, moves focus to it
+          // and links each entry to its field). Without JavaScript the browser's own validation runs instead.
+          const errBox = `<div class="err-summary" data-err-box role="alert" tabindex="-1" hidden><h3>${esc(ui.errSummary)}</h3><ul></ul></div>`;
+          const errAttrs = ` data-err-field="${esc(ui.errFieldRequired)}" data-err-email="${esc(ui.errEmail)}" data-err-phone="${esc(ui.errPhone)}" data-err-consent="${esc(ui.errConsent)}" data-err-date="${esc(ui.errDateMin)}"`;
           const hidden = Object.entries(s.hidden || {}).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('') + `<input type="hidden" name="${esc(P.lang || 'lang')}" value="${esc(lang)}">`;
           // bot friction, client side only (see formSecurity): a honeypot people never see or reach, and the time the
           // form was open in ms (site.js fills it and holds a submit made faster than data-min-ms until that much time has
@@ -1404,8 +1448,8 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           const trap = `<div class="hp" aria-hidden="true"><label for="${fid}-hp">Website</label><input id="${fid}-hp" name="${esc(P.honeypot || 'website')}" type="text" tabindex="-1" autocomplete="off" data-hp></div><input type="hidden" name="${esc(P.elapsed || 'form_ms')}" value="" data-elapsed>`;
           const contactDl = `<dl class="stats" style="border:0;padding:0;margin-top:2rem">${contact.phone ? `<div><dt>${esc(ui.phone)}</dt><dd style="font-size:1.3rem"><a href="tel:${esc(contact.phone.replace(/\s+/g, ''))}">${esc(contact.phone)}</a></dd></div>` : ''}${contact.email ? `<div><dt>${esc(ui.email)}</dt><dd style="font-size:1.3rem"><a href="mailto:${esc(contact.email)}">${esc(contact.email)}</a></dd></div>` : ''}</dl>`;
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap booking"><div>${headBlock()}${contactDl}</div>
-<form class="bform" data-request data-min-ms="${formMinMs(s)}" action="${esc(s.action)}" method="post" accept-charset="utf-8" aria-labelledby="${hid}">
-${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent}${hidden}${trap}
+<form class="bform" data-request data-min-ms="${formMinMs(s)}" action="${esc(s.action)}" method="post" accept-charset="utf-8" aria-labelledby="${hid}"${errAttrs}>
+${errBox}${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent}${hidden}${trap}
 <button class="btn" type="submit" aria-describedby="${fid}-notice">${esc(t(s.submitLabel, lang) || ui.submitRequest)}</button><p class="note">${esc(t(s.note, lang) || ui.requestNote)}</p></form></div></section>`;
         }
         case 'teaser': {
@@ -1621,7 +1665,11 @@ export function emergencyCheckOf(spec) {
 }
 export function publishProblems(spec, loc = localeProblems({ ...spec, locales: (spec.locales?.length ? spec.locales : ['en']).map(l => (typeof l === 'string' ? { code: l.toLowerCase() } : { ...l, code: String(l.code).toLowerCase() })) })) {
   const out = [];
-  for (const x of placeholderList(spec)) out.push(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`);
+  // round 19: the same sample field on many items of one list (R19: opening hours on each of 60 clinics gave 66
+  // near-identical lines) is one line per field, naming every item; the Review list confirms them together
+  const { groups, single } = groupPlaceholders(placeholderList(spec));
+  for (const x of single) out.push(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`);
+  for (const g of groups) out.push(`${g.list}: ${FIELD_LABEL[g.field] || g.field} is a sample value the brief did not give on ${g.items.length} items (${g.items.map(x => x.label || x.path).join(', ')}). Fix: edit them in the Site CMS, or press "Confirm all" on that line of the Review list if the sample is true for every one of them.`);
   // round 18: a served locale whose STARTER copy (site-starter-i18n.js) is still English is named with the exact count
   // and every starter key (R18: a Turkish clinic previewed 149 [EN] runs). The brief can opt into publishing them in the
   // source language until the model pool translates them (machineTranslationLater: true); the brief's own text is
@@ -1657,7 +1705,35 @@ export function publishProblems(spec, loc = localeProblems({ ...spec, locales: (
     }
   }
   for (const c of claimProblems(spec)) out.push(`claim not in the brief: ${c}`);
+  // round 19: a form on a public site posts only to a public https receiver (R19: https://127.0.0.1:8787/api/admin
+  // published cleanly, so every visitor's browser would have sent patient details to its own loopback)
+  for (const x of formTargets(spec)) { const why = publicUrlProblem(x.url, x.field); if (why) out.push(`${why} (${x.where})`); }
   for (const l of Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []) out.push(`locale "${l}": the menu, buttons and form labels are English copies. Fix: add spec.ui.${l} with every key translated (UI_STRINGS.en lists them) and remove "${l}" from uiNeedsTranslation.`);
+  return out;
+}
+
+/**
+ * Round 19: placeholder entries grouped by list and field. An item of a list (path ending in [n]) whose field is a sample
+ * on at least PLACEHOLDER_GROUP_MIN items of the same list joins that field's group; what is left is listed per item.
+ * Returns { groups: [{ list, field, items: [{ path, label }] }], single: [{ path, fields, label }] }.
+ */
+export const PLACEHOLDER_GROUP_MIN = 3;
+export function groupPlaceholders(list) {
+  const listOf = path => { const m = /^(.*)\[\d+\]$/.exec(path); return m ? m[1] : null; };
+  const by = new Map();
+  for (const x of list) { const l = listOf(x.path); if (l == null) continue; for (const f of x.fields) { const k = `${l}|${f}`; if (!by.has(k)) by.set(k, []); by.get(k).push(x); } }
+  const grouped = new Set([...by].filter(([, xs]) => xs.length >= PLACEHOLDER_GROUP_MIN).map(([k]) => k));
+  const groups = [...grouped].map(k => { const [l, field] = k.split('|'); return { list: l, field, items: by.get(k).map(x => ({ path: x.path, label: x.label })) }; });
+  const single = list.map(x => ({ ...x, fields: x.fields.filter(f => !grouped.has(`${listOf(x.path)}|${f}`)) })).filter(x => x.fields.length);
+  return { groups, single };
+}
+
+/** Every URL a form on the site sends visitors' input to: [{ field (the brief's name for it), where, url }]. */
+export function formTargets(spec) {
+  const out = [];
+  const pages = spec.pages || [];
+  if (spec.booking?.engineUrl != null && pages.some(p => (p.sections || []).some(s => s.type === 'booking'))) out.push({ field: 'bookingUrl', where: 'booking.engineUrl, the booking form', url: spec.booking.engineUrl });
+  for (const p of pages) for (const s of p.sections || []) if (s.type === 'requestForm') out.push({ field: 'requestUrl', where: `page ${p.id}, section ${s.id || s.type}: the appointment request form`, url: s.action });
   return out;
 }
 

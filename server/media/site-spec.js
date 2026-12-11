@@ -24,8 +24,8 @@ import { applyGeneratedPhotos, SITE_IMAGE_MODES, workerPainter } from './site-ph
 import { offlineMapArt, validGeo } from './site-map.js';
 import { artPhoto, artSettingFor, clinicSetting, detectSetting, initialsOf, OUTDOOR_SETTINGS, propertySetting } from './site-art.js';
 import { embeddingEvidence, localEmbedder, pickKind, scoreKinds } from './site-classify.js';
-import { checkEmergencyNumber, countryCode, emergencyText } from './emergency-numbers.js';
-import { LABELS_EXTRA, pickLocale } from './site-ui-strings.js';
+import { checkEmergencyNumber, countryCode, emergencyNumbersFor, emergencyText } from './emergency-numbers.js';
+import { koParticles, LABELS_EXTRA, pickLocale } from './site-ui-strings.js';
 import { CLINIC_COUNT, STARTER_I18N } from './site-starter-i18n.js';
 import { pickZipTable } from './zip-centroids.js';
 
@@ -44,7 +44,9 @@ const T = (en, fr, es) => ({ en, fr, es });
 const isMarked = x => isObj(x) && x.needsTranslation === true && typeof x.text === 'string';
 const fill = (s, vars) => {
   let marked = isMarked(s);
-  const out = String(marked ? s.text : s).replace(/\{(\w+)\}/g, (m, k) => { const v = vars[k]; if (v == null) return m; if (isMarked(v)) { marked = true; return v.text; } return String(v); });
+  let out = String(marked ? s.text : s).replace(/\{(\w+)\}/g, (m, k) => { const v = vars[k]; if (v == null) return m; if (isMarked(v)) { marked = true; return v.text; } return String(v); });
+  // round 19: a Korean particle written as a pair after a placeholder ("{brand}이(가)") follows the filled-in word
+  if (/[가-힣]\)|\(으\)/u.test(out)) out = koParticles(out);
   return marked ? { text: out, needsTranslation: true, from: 'en' } : out;
 };
 const clip = (s, n) => String(s ?? '').slice(0, n);
@@ -642,6 +644,7 @@ export function roomKind(type, setting) {
 }
 
 // ── the starter for one vertical ────────────────────────────────────────────────────────────────────────────────────
+const CLINIC_ART_SOLO = 12, CLINIC_ART_POOL = 6;
 async function starter(vertical, brief, { imageDir, codes, def, look: givenLook = null, photos = null }) {
   const name = clip(brief.brand?.name || brief.name, 80);
   const contact = brief.contact || {};
@@ -777,7 +780,14 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const rawCountry = c => (c.country || contact.address?.country || null);
     const clinicCountry = c => { const r = rawCountry(c); return countryCode(r) || (String(r || '').trim().toUpperCase() || null); };
     const countries = clinicsIn.map(clinicCountry);
-    const emergencyIn = l => emergencyText(countries.some(c => !c) ? [] : countries, l, { given: brief.emergencyNumber }).text;
+    // round 19: a network across countries names each country's number from the table, even when the brief gave one
+    // that the table accepts for all of them (R19: 50 German and 10 Austrian clinics showed only 112; Austria's 144,
+    // listed first for AT, never appeared). A single country keeps the brief's own number; a number the table refuses
+    // (the publish check blocks it) is shown as given in the preview.
+    const distinct = [...new Set(countries.filter(Boolean))];
+    const tableWins = !!brief.emergencyNumber && brief.emergencyNumberOverride !== true && distinct.length > 1 && !countries.some(c => !c) && distinct.every(c => emergencyNumbersFor(c))
+      && !checkEmergencyNumber(brief.emergencyNumber, clinicsIn.map(rawCountry)).blocked;
+    const emergencyIn = l => emergencyText(countries.some(c => !c) ? [] : countries, l, { given: tableWins ? null : brief.emergencyNumber }).text;
     const withEmergency = p => Object.fromEntries(codes.map(l => [l, emergencyLine(p, l, emergencyIn(l))]));
     base.footer.note = withEmergency(CLINIC.footerNote);
     if (!brief.emergencyNumber) base.footer.placeholder = ['note'];
@@ -787,10 +797,23 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     base.locales = (brief.locales || ['en']).map(l => (typeof l === 'string' && (contact.address?.country || 'US') === 'US' && ['en', 'es'].includes(l) ? { code: l, og: `${l}_US` } : l));
     const svc = k => CLINIC.services[k] || [briefText(k, def, codes), null];
     const clinics = [];
+    // round 19: a large network (R19: 60 clinics took 96–126 s and 4.8 MB, nearly all of it 60 separate placeholder
+    // drawings, each resized to five widths) draws CLINIC_ART_POOL pictures per setting and reuses them, each with the
+    // clinic's own alt text. They are placeholder art either way (the review list asks for real photos); a network of up
+    // to CLINIC_ART_SOLO clinics still gets one drawing each. With painted photos (siteImages 'generated') nothing is shared.
+    const artPool = clinicsIn.length > CLINIC_ART_SOLO && photos?.mode !== 'generated' ? new Map() : null;
+    const clinicImage = async (c, id, cname) => {
+      const setting = clinicSetting(c, look.setting);
+      const list = artPool ? (artPool.get(setting) || artPool.set(setting, []).get(setting)) : null;
+      if (list && list.length >= CLINIC_ART_POOL) { const b = list[(list.used = (list.used || 0) + 1) % CLINIC_ART_POOL]; return { src: b.src, alt: alt(CLINIC.clinicAlt, { brand: name, city, name: c.name || cname }, codes), art: b.art }; }
+      const im = await img(`clinic-${id}`, 'clinic', setting, CLINIC.clinicAlt, { name: c.name || cname }, { width: 1600, height: 1200 }, { priority: 1 });
+      if (list) list.push(im);
+      return im;
+    };
     for (const [i, c] of clinicsIn.entries()) {
       const id = slug(c.id || c.name) || `clinic-${i + 1}`;
       const cname = `${name} ${c.name || ''}`.trim();
-      clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await img(`clinic-${id}`, 'clinic', clinicSetting(c, look.setting), CLINIC.clinicAlt, { name: c.name || cname }, { width: 1600, height: 1200 }, { priority: 1 }), cta: { label: P(CLINIC.hereCta) } });
+      clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await clinicImage(c, id, cname), cta: { label: P(CLINIC.hereCta) } });
     }
     // the country each clinic was given in the brief, so publishProblems can re-run the check on the current clinics
     // (a CMS edit, a clinic added later) without mistaking the address default ('US') for a resolved country

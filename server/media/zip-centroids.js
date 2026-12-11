@@ -43,6 +43,12 @@ export const ZIP_TABLES = {
 /** Normalised lookup key for a postal code: upper case, no spaces; US ZIP+4 → the 5-digit ZIP. */
 export const postalKey = s => { const k = String(s ?? '').toUpperCase().replace(/\s+/g, ''); return /^\d{5}-?\d{4}$/.test(k) ? k.slice(0, 5) : k; };
 
+/** One country's national table in the shape the finder uses (null when none is bundled). */
+export function nationalTable(country) {
+  const cc = String(country || '').toUpperCase().trim(), t = NATIONAL_POSTAL[cc];
+  if (!t) return null;
+  return { id: `${cc.toLowerCase()}-postal`, label: t.label, unit: t.unit, cc: cc.toLowerCase(), pattern: t.pattern, ...(t.full ? { full: t.full } : {}), ...(t.lo ? { lo: t.lo, hi: t.hi } : {}), ...(t.veh ? { veh: t.veh } : {}), zips: t.prefixes, national: true, ...(t.alpha ? { alpha: true } : {}) };
+}
 /** The table a clinic finder uses: explicit id, or (nearby: true) the table holding most of the clinics' codes. */
 export function pickZipTable(nearby, postalCodes = [], { geos = [], countries = [] } = {}) {
   if (!nearby) return null;
@@ -54,7 +60,7 @@ export function pickZipTable(nearby, postalCodes = [], { geos = [], countries = 
   if (cs.some(c => c !== 'US' && c !== 'CA')) {
     if (cs.length !== 1 || !NATIONAL_POSTAL[cs[0]]) return null;
     const t = NATIONAL_POSTAL[cs[0]];
-    return { id: `${cs[0].toLowerCase()}-postal`, label: t.label, unit: t.unit, cc: cs[0].toLowerCase(), pattern: t.pattern, ...(t.full ? { full: t.full } : {}), zips: t.prefixes, national: true, ...(t.alpha ? { alpha: true } : {}) };
+    return nationalTable(cs[0]);
   }
   let best = null, hits = 0;
   for (const [id, t] of Object.entries(ZIP_TABLES)) {

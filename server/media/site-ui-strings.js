@@ -313,3 +313,84 @@ const DISTANCE_UNKNOWN = {
   de: 'Entfernung unbekannt', it: 'Distanza non disponibile', pt: 'Distância desconhecida', nl: 'Afstand onbekend', da: 'Afstand ukendt', af: 'Afstand onbekend', el: 'Άγνωστη απόσταση', ht: 'Distans pa konnen', vi: 'Không rõ khoảng cách', ko: '거리 정보 없음', ja: '距離不明', zh: '距离未知', 'zh-Hant': '距離未知', ar: 'المسافة غير معروفة', sw: 'Umbali haujulikani', tr: 'Mesafe bilinmiyor', is: 'Fjarlægð óþekkt', ms: 'Jarak tidak diketahui', id: 'Jarak tidak diketahui', th: 'ไม่ทราบระยะทาง', pl: 'Odległość nieznana', uk: 'Відстань невідома', hi: 'दूरी अज्ञात', ka: 'მანძილი უცნობია', ru: 'Расстояние неизвестно', fil: 'Hindi alam ang layo',
 };
 for (const [code, text] of Object.entries(DISTANCE_UNKNOWN)) if (UI_EXTRA[code]) UI_EXTRA[code].distanceUnknown = text;
+
+// ── round 19: Korean particles after a placeholder ───────────────────────────────────────────────────────────────────
+// A Korean particle depends on the word before it: 이/가, 은/는, 을/를, 과/와 follow whether the last syllable ends in a
+// consonant (batchim), and (으)로 takes 으 after any batchim except ㄹ. R19: "Meridian 의원가 … 동의합니다" (the consent
+// label) and "Meridian 의원는", because the starter lines hard-coded 가/는 after {brand}. Korean lines write the
+// conventional pair after a placeholder ("{brand}이(가)", "{brand}은(는)", "{langList}(으)로"), and koParticles picks
+// the right one once the value is filled in. A Latin or digit ending is read the way Korean says it (Meridian → 메리디안,
+// 3 → 삼); an ending it cannot read keeps the written pair, which is itself correct Korean.
+const KO_PAIRS = { '이(가)': ['이', '가'], '가(이)': ['이', '가'], '은(는)': ['은', '는'], '는(은)': ['은', '는'], '을(를)': ['을', '를'], '를(을)': ['을', '를'], '과(와)': ['과', '와'], '와(과)': ['과', '와'], '(으)로': ['으로', '로'], '으로(로)': ['으로', '로'], '이나(나)': ['이나', '나'], '(이)나': ['이나', '나'], '아(야)': ['아', '야'] };
+const KO_PAIR_RE = /([^\s])(이\(가\)|가\(이\)|은\(는\)|는\(은\)|을\(를\)|를\(을\)|과\(와\)|와\(과\)|\(으\)로|으로\(로\)|이나\(나\)|\(이\)나|아\(야\))/gu;
+const KO_DIGIT = { 0: 'ㅇ', 1: 'ㄹ', 2: '', 3: 'ㅁ', 4: '', 5: '', 6: 'ㄱ', 7: 'ㄹ', 8: 'ㄹ', 9: '' };
+const JONG = ['', 'ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
+/** The final consonant (batchim) of the last readable character of s: '' (none), 'ㄹ', 'ㄴ', …, or null (unreadable). */
+export function koFinal(s) {
+  const m = /([가-힣]|[A-Za-z]+|\d)[^가-힣A-Za-z\d]*$/u.exec(String(s ?? '').normalize('NFC'));
+  if (!m) return null;
+  const x = m[1];
+  if (/^[가-힣]$/.test(x)) return JONG[(x.charCodeAt(0) - 0xac00) % 28];
+  if (/^\d$/.test(x)) return KO_DIGIT[x];
+  // a Latin word as Korean transcribes its ending: -l → ㄹ (호텔), -m / -n / -ng → ㅁ ㄴ ㅇ, a hard -c / -k / -ck → ㄱ
+  // (클리닉); any other ending takes a vowel in transcription (Aurelia, Praxisnetz → 츠, Smith → 스)
+  const w = x.toLowerCase();
+  if (/(?:ll|l)$/.test(w)) return 'ㄹ';
+  if (/ng$/.test(w)) return 'ㅇ';
+  if (/m$/.test(w)) return 'ㅁ';
+  if (/n$/.test(w)) return 'ㄴ';
+  if (/(?:ck|[^aeiou]c|k)$/.test(w) || /ic$/.test(w)) return 'ㄱ';
+  return '';
+}
+/** Resolve "이(가)", "은(는)", "을(를)", "과(와)", "(으)로" written after a word into the particle that word takes. */
+export function koParticles(text) {
+  return String(text).replace(KO_PAIR_RE, (all, prev, pair, at, whole) => {
+    const before = whole.slice(0, at + prev.length);
+    const fin = koFinal(before);
+    if (fin == null) return all;
+    const [withBatchim, without] = KO_PAIRS[pair];
+    const has = pair.includes('로') ? fin !== '' && fin !== 'ㄹ' : fin !== '';
+    return prev + (has ? withBatchim : without);
+  });
+}
+
+// ── round 19: the appointment request form's own error messages ──────────────────────────────────────────────────────
+// R19: an empty submit on the Seoul request form showed only the browser's bubble ("Please fill out this field.", in
+// the browser's language), with no aria-invalid and no summary. The page script now writes these, in the page language:
+// errSummary heads the role=alert summary; the others are the per-field messages (tied with aria-describedby).
+// UNCERTAIN, have a native speaker read before a client launch: as for the other round-17/18 tables (sw, th, hi, uk, ka,
+// fil least certain).
+const E = (errSummary, errFieldRequired, errEmail, errPhone, errConsent, errDateMin) => ({ errSummary, errFieldRequired, errEmail, errPhone, errConsent, errDateMin });
+export const FORM_ERRORS = {
+  en: E('Please check these fields:', 'This field is required.', 'Enter an email address like name@example.com.', 'Enter a phone number in digits (spaces, +, ( ) and - are fine).', 'Tick this box to send your request.', 'Choose today or a later date.'),
+  fr: E('Veuillez vérifier ces champs :', 'Ce champ est obligatoire.', 'Saisissez une adresse e-mail du type nom@exemple.fr.', 'Saisissez un numéro de téléphone en chiffres (espaces, +, ( ) et - acceptés).', 'Cochez cette case pour envoyer votre demande.', 'Choisissez la date d’aujourd’hui ou une date ultérieure.'),
+  es: E('Revise estos campos:', 'Este campo es obligatorio.', 'Escriba un correo electrónico como nombre@ejemplo.com.', 'Escriba un número de teléfono con cifras (se admiten espacios, +, ( ) y -).', 'Marque esta casilla para enviar su solicitud.', 'Elija la fecha de hoy o una posterior.'),
+  de: E('Bitte prüfen Sie diese Felder:', 'Dieses Feld ist ein Pflichtfeld.', 'Geben Sie eine E-Mail-Adresse wie name@beispiel.de ein.', 'Geben Sie eine Telefonnummer in Ziffern ein (Leerzeichen, +, ( ) und - sind erlaubt).', 'Setzen Sie dieses Häkchen, um Ihre Anfrage zu senden.', 'Wählen Sie heute oder ein späteres Datum.'),
+  it: E('Controlli questi campi:', 'Questo campo è obbligatorio.', 'Inserisca un indirizzo email come nome@esempio.it.', 'Inserisca un numero di telefono in cifre (sono ammessi spazi, +, ( ) e -).', 'Selezioni questa casella per inviare la richiesta.', 'Scelga la data di oggi o una successiva.'),
+  pt: E('Verifique estes campos:', 'Este campo é obrigatório.', 'Introduza um endereço de email como nome@exemplo.pt.', 'Introduza um número de telefone em algarismos (espaços, +, ( ) e - são aceites).', 'Assinale esta caixa para enviar o seu pedido.', 'Escolha a data de hoje ou uma posterior.'),
+  'pt-BR': E('Verifique estes campos:', 'Este campo é obrigatório.', 'Digite um e-mail como nome@exemplo.com.br.', 'Digite um número de telefone com dígitos (espaços, +, ( ) e - são aceitos).', 'Marque esta caixa para enviar sua solicitação.', 'Escolha a data de hoje ou uma posterior.'),
+  nl: E('Controleer deze velden:', 'Dit veld is verplicht.', 'Vul een e-mailadres in zoals naam@voorbeeld.nl.', 'Vul een telefoonnummer in cijfers in (spaties, +, ( ) en - mogen).', 'Vink dit vakje aan om uw aanvraag te versturen.', 'Kies vandaag of een latere datum.'),
+  da: E('Tjek disse felter:', 'Dette felt skal udfyldes.', 'Skriv en e-mailadresse som navn@eksempel.dk.', 'Skriv et telefonnummer med cifre (mellemrum, +, ( ) og - er tilladt).', 'Sæt kryds i feltet for at sende din forespørgsel.', 'Vælg dags dato eller en senere dato.'),
+  af: E('Gaan asseblief hierdie velde na:', 'Hierdie veld is verpligtend.', 'Tik ’n e-posadres soos naam@voorbeeld.co.za.', 'Tik ’n telefoonnommer in syfers (spasies, +, ( ) en - is reg).', 'Merk hierdie blokkie om jou versoek te stuur.', 'Kies vandag of ’n latere datum.'),
+  el: E('Ελέγξτε αυτά τα πεδία:', 'Αυτό το πεδίο είναι υποχρεωτικό.', 'Πληκτρολογήστε ένα email όπως name@example.gr.', 'Πληκτρολογήστε έναν αριθμό τηλεφώνου με ψηφία (επιτρέπονται κενά, +, ( ) και -).', 'Επιλέξτε αυτό το πλαίσιο για να στείλετε το αίτημά σας.', 'Επιλέξτε τη σημερινή ή μεταγενέστερη ημερομηνία.'),
+  ht: E('Tanpri verifye chan sa yo:', 'Chan sa a obligatwa.', 'Tape yon adrès imèl tankou non@egzanp.com.', 'Tape yon nimewo telefòn ak chif (espas, +, ( ) ak - bon).', 'Make bwat sa a pou voye demann ou.', 'Chwazi jodi a oswa yon dat apre.'),
+  vi: E('Vui lòng kiểm tra các trường sau:', 'Trường này là bắt buộc.', 'Nhập địa chỉ email, ví dụ ten@vidu.vn.', 'Nhập số điện thoại bằng chữ số (có thể dùng dấu cách, +, ( ) và -).', 'Đánh dấu ô này để gửi yêu cầu của bạn.', 'Chọn ngày hôm nay hoặc một ngày sau đó.'),
+  ko: E('다음 항목을 확인해 주세요:', '필수 항목입니다.', 'name@example.com 형식의 이메일 주소를 입력하세요.', '전화번호를 숫자로 입력하세요(공백, +, ( ), -는 사용할 수 있습니다).', '요청을 보내려면 이 확인란을 선택하세요.', '오늘 또는 이후 날짜를 선택하세요.'),
+  ja: E('次の項目をご確認ください：', 'この項目は必須です。', 'name@example.jp のようなメールアドレスを入力してください。', '電話番号を数字で入力してください（スペース、+、( )、- は使えます）。', 'リクエストを送信するには、このチェックボックスをオンにしてください。', '今日以降の日付を選んでください。'),
+  zh: E('请检查以下字段：', '此项为必填项。', '请输入电子邮件地址，例如 name@example.com。', '请用数字输入电话号码（可使用空格、+、( ) 和 -）。', '请勾选此框以提交您的请求。', '请选择今天或之后的日期。'),
+  'zh-Hant': E('請檢查以下欄位：', '此欄位為必填。', '請輸入電子郵件地址，例如 name@example.com。', '請以數字輸入電話號碼（可使用空格、+、( ) 和 -）。', '請勾選此方塊以送出您的請求。', '請選擇今天或之後的日期。'),
+  ar: E('يرجى مراجعة هذه الحقول:', 'هذا الحقل مطلوب.', 'أدخل بريدًا إلكترونيًا مثل name@example.com.', 'أدخل رقم هاتف بالأرقام (يمكن استخدام المسافات و+ و( ) و-).', 'حدّد هذا المربع لإرسال طلبك.', 'اختر تاريخ اليوم أو تاريخًا لاحقًا.'),
+  sw: E('Tafadhali kagua sehemu hizi:', 'Sehemu hii inahitajika.', 'Andika anwani ya barua pepe kama jina@mfano.com.', 'Andika namba ya simu kwa tarakimu (nafasi, +, ( ) na - zinakubalika).', 'Weka alama kwenye kisanduku hiki ili kutuma ombi lako.', 'Chagua leo au tarehe ya baadaye.'),
+  tr: E('Lütfen şu alanları kontrol edin:', 'Bu alan zorunludur.', 'ad@ornek.com gibi bir e-posta adresi girin.', 'Telefon numarasını rakamla girin (boşluk, +, ( ) ve - kullanılabilir).', 'Talebinizi göndermek için bu kutuyu işaretleyin.', 'Bugünü veya daha sonraki bir tarihi seçin.'),
+  is: E('Vinsamlegast athugaðu þessa reiti:', 'Þessi reitur er nauðsynlegur.', 'Sláðu inn netfang, t.d. nafn@daemi.is.', 'Sláðu inn símanúmer með tölustöfum (bil, +, ( ) og - eru leyfð).', 'Hakaðu í þennan reit til að senda beiðnina.', 'Veldu daginn í dag eða síðari dagsetningu.'),
+  ms: E('Sila semak medan berikut:', 'Medan ini wajib diisi.', 'Masukkan alamat e-mel seperti nama@contoh.com.', 'Masukkan nombor telefon dalam digit (ruang, +, ( ) dan - dibenarkan).', 'Tandakan kotak ini untuk menghantar permintaan anda.', 'Pilih tarikh hari ini atau tarikh kemudian.'),
+  id: E('Periksa kolom berikut:', 'Kolom ini wajib diisi.', 'Masukkan alamat email seperti nama@contoh.com.', 'Masukkan nomor telepon dengan angka (spasi, +, ( ) dan - boleh dipakai).', 'Centang kotak ini untuk mengirim permintaan Anda.', 'Pilih tanggal hari ini atau setelahnya.'),
+  th: E('โปรดตรวจสอบช่องต่อไปนี้:', 'ช่องนี้จำเป็นต้องกรอก', 'กรอกอีเมล เช่น name@example.com', 'กรอกหมายเลขโทรศัพท์เป็นตัวเลข (ใช้ช่องว่าง + ( ) และ - ได้)', 'ทำเครื่องหมายในช่องนี้เพื่อส่งคำขอของคุณ', 'เลือกวันนี้หรือวันหลังจากนี้'),
+  pl: E('Sprawdź te pola:', 'To pole jest wymagane.', 'Wpisz adres e-mail, np. imie@przyklad.pl.', 'Wpisz numer telefonu cyframi (dozwolone spacje, +, ( ) i -).', 'Zaznacz to pole, aby wysłać zgłoszenie.', 'Wybierz dzisiejszą lub późniejszą datę.'),
+  uk: E('Перевірте ці поля:', 'Це поле обов’язкове.', 'Введіть адресу електронної пошти, наприклад name@example.com.', 'Введіть номер телефону цифрами (можна використовувати пробіли, +, ( ) і -).', 'Позначте це поле, щоб надіслати запит.', 'Виберіть сьогоднішню або пізнішу дату.'),
+  hi: E('कृपया ये फ़ील्ड जाँचें:', 'यह फ़ील्ड ज़रूरी है।', 'name@example.com जैसा ईमेल पता लिखें।', 'फ़ोन नंबर अंकों में लिखें (स्पेस, +, ( ) और - चल सकते हैं)।', 'अपना अनुरोध भेजने के लिए यह बॉक्स चुनें।', 'आज की या बाद की तारीख चुनें।'),
+  ka: E('გთხოვთ, შეამოწმოთ ეს ველები:', 'ეს ველი სავალდებულოა.', 'შეიყვანეთ ელფოსტა, მაგალითად name@example.com.', 'შეიყვანეთ ტელეფონის ნომერი ციფრებით (შეიძლება ჰარი, +, ( ) და -).', 'მონიშნეთ ეს ველი მოთხოვნის გასაგზავნად.', 'აირჩიეთ დღევანდელი ან უფრო გვიანდელი თარიღი.'),
+  ru: E('Проверьте эти поля:', 'Это поле обязательно.', 'Введите адрес электронной почты, например name@example.com.', 'Введите номер телефона цифрами (можно использовать пробелы, +, ( ) и -).', 'Отметьте это поле, чтобы отправить запрос.', 'Выберите сегодняшнюю или более позднюю дату.'),
+  fil: E('Pakisuri ang mga field na ito:', 'Kailangan ang field na ito.', 'Maglagay ng email address gaya ng pangalan@halimbawa.com.', 'Ilagay ang numero ng telepono gamit ang mga digit (puwede ang espasyo, +, ( ) at -).', 'Lagyan ng tsek ang kahong ito para maipadala ang iyong kahilingan.', 'Pumili ng petsa ngayon o mas huli pa.'),
+};
+for (const [code, v] of Object.entries(FORM_ERRORS)) if (UI_EXTRA[code]) Object.assign(UI_EXTRA[code], v);

@@ -246,29 +246,54 @@ const PL = `00:52.230,21.010;01:52.250,20.960;02:52.200,21.000;03:52.270,21.040;
 70:53.430,14.550;71:53.430,14.550;72:53.550,14.570;73:53.340,15.050;74:53.250,14.490;75:54.190,16.170;76:54.460,17.030;77:54.460,17.030;78:53.900,16.700;79:53.150,16.740;
 80:54.350,18.650;81:54.520,18.540;82:54.160,19.400;83:54.090,18.780;84:54.600,18.240;85:53.120,18.010;86:53.410,18.460;87:53.010,18.600;88:52.800,18.260;89:53.700,17.560;
 90:51.760,19.460;91:51.760,19.460;92:51.760,19.460;93:51.760,19.460;94:51.760,19.460;95:51.860,19.410;96:51.960,20.150;97:51.410,19.700;98:51.600,18.730;99:52.230,19.360`;
+// ── round 19 (2026-12-11): Austria ─────────────────────────────────────────────────────────────────────────────────
+// The R19 audit built a 50 + 10 clinic network across Germany and Austria: Austrian visitors could not sort (1010 Wien
+// was "unknown"), because no Austrian table shipped. Same kind of hand-built approximation as the others: one point
+// per 2-digit Postleitzahl region (the first digit is the Austrian Post routing region: 1 Wien, 2–3 Niederösterreich,
+// 4 Oberösterreich, 5 Salzburg, 6 Tirol / Vorarlberg, 7 Burgenland, 8 Steiermark, 9 Kärnten / Osttirol), at that
+// region's main town, and inside Vienna one point per Bezirk (1010 = 1st district … 1230 = 23rd, by its first three
+// digits), rounded to 0.01° (Vienna districts to 0.001°). SOURCE AND LICENCE: compiled by hand on 2026-12-11 from the
+// public coordinates of each town and district (facts, not copyrightable), following Österreichische Post's published
+// routing regions; no dataset copied. UNCERTAIN: the exact town chosen for a few rural 2-digit regions (26, 28, 32, 36,
+// 53, 58, 98); clinics that need exact order give geo { lat, lng }.
+const AT = `101:48.208,16.373;102:48.218,16.400;103:48.198,16.395;104:48.192,16.371;105:48.186,16.355;106:48.195,16.350;107:48.202,16.349;108:48.211,16.347;109:48.225,16.358;
+110:48.162,16.383;111:48.168,16.430;112:48.175,16.330;113:48.180,16.270;114:48.205,16.270;115:48.193,16.326;116:48.213,16.310;117:48.225,16.300;118:48.232,16.325;119:48.255,16.335;
+120:48.238,16.375;121:48.270,16.405;122:48.235,16.480;123:48.140,16.290;130:48.110,16.570;140:48.234,16.417;10-14:48.21,16.37;
+20:48.38,16.21;21:48.34,16.33;22:48.34,16.72;23:48.10,16.38;24:48.02,16.78;25:48.01,16.23;26:47.72,16.08;27:47.81,16.24;28:47.55,16.10;
+30:48.20,15.95;31:48.20,15.63;32:48.03,15.62;33:48.12,14.87;34:48.31,16.13;35:48.41,15.60;36:48.30,15.30;37:48.66,15.66;38:48.60,15.17;39:48.70,15.00;
+40:48.31,14.29;41:48.45,14.20;42:48.51,14.50;43:48.23,14.63;44:48.04,14.42;45:47.91,14.12;46:48.16,14.03;47:48.24,13.83;48:47.92,13.80;49:48.21,13.49;
+50:47.80,13.04;51:48.03,13.05;52:48.26,13.04;53:47.80,13.35;54:47.68,13.10;55:47.35,13.20;56:47.17,13.10;57:47.32,12.80;58:47.13,13.81;
+60:47.27,11.39;61:47.28,11.51;62:47.35,11.71;63:47.58,12.17;64:47.24,10.74;65:47.14,10.57;66:47.49,10.72;67:47.15,9.82;68:47.33,9.67;69:47.50,9.75;
+70:47.85,16.52;71:47.95,16.84;72:47.74,16.40;73:47.50,16.50;74:47.29,16.21;75:47.06,16.32;
+80:47.07,15.44;81:47.22,15.62;82:47.28,15.97;83:46.95,15.89;84:46.78,15.54;85:46.82,15.22;86:47.41,15.27;87:47.38,15.09;88:47.17,14.66;89:47.57,14.24;
+90:46.62,14.31;91:46.66,14.63;92:46.62,14.04;93:46.77,14.36;94:46.84,14.84;95:46.61,13.85;96:46.63,13.37;97:46.80,13.50;98:46.85,13.20;99:46.83,12.77`;
 // keys are the area or outward code itself (letters and digits), not a numeric range
 const parseKeys = s => Object.fromEntries(s.split(';').map(x => x.trim()).filter(Boolean).map(e => { const [k, ll] = e.split(':'); return [k, ll.split(',').map(Number)]; }));
 
 /** National postcode tables: country → { label, unit, pattern (what a valid code looks like), prefixes }. */
 export const NATIONAL_POSTAL = {
-  DE: { label: 'Germany: Leitregionen, Berlin by 3-digit district (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parsePrefixes(DE) },
-  PT: { label: 'Portugal: CP4 districts in Lisbon and Porto, else 2-digit regions (approximate)', unit: 'km', pattern: '^\\d{4}(-?\\d{3})?$', full: '^\\d{4}-?\\d{3}$', prefixes: parsePrefixes(PT) },
+  // round 19: lo / hi bound the codes in use (a visitor's 99999 or 00000 is refused as unknown, not placed in Erfurt);
+  // veh is the country letter people write before a code ("D-10117", "A-1010")
+  DE: { label: 'Germany: Leitregionen, Berlin by 3-digit district (approximate)', unit: 'km', pattern: '^\\d{5}$', lo: '01001', hi: '99998', veh: 'D', prefixes: parsePrefixes(DE) },
+  AT: { label: 'Austria: Postleitzahl regions by first two digits, Vienna by district (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', lo: '1010', hi: '9992', veh: 'A', prefixes: parsePrefixes(AT) },
+  PT: { veh: 'P', label: 'Portugal: CP4 districts in Lisbon and Porto, else 2-digit regions (approximate)', unit: 'km', pattern: '^\\d{4}(-?\\d{3})?$', full: '^\\d{4}-?\\d{3}$', prefixes: parsePrefixes(PT) },
   // round 8: alpha tables are read by outward code, then by area letters (GB); the others by their digit prefix
   GB: { label: 'United Kingdom: postcode areas, Manchester by district (approximate)', unit: 'km', pattern: '^[A-Z]{1,2}\\d[A-Z\\d]?(\\d[A-Z]{2})?$', full: '^[A-Z]{1,2}\\d[A-Z\\d]?\\d[A-Z]{2}$', prefixes: parseKeys(GB), alpha: true },
   BR: { label: 'Brazil: CEP sub-regions by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}(-?\\d{3})?$', full: '^\\d{5}-?\\d{3}$', prefixes: parseKeys(BR) },
   KR: { label: 'South Korea: postal zones by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parseKeys(KR) },
   // round 9: hand-built approximations (see the SG / CH note above)
   SG: { label: 'Singapore: postal sectors by first two digits, at their district centre (hand-built approximation)', unit: 'km', pattern: '^\\d{6}$', prefixes: parsePrefixes(SG) },
-  CH: { label: 'Switzerland: PLZ areas by first two digits, at their main town (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', prefixes: parsePrefixes(CH) },
+  CH: { veh: 'CH', label: 'Switzerland: PLZ areas by first two digits, at their main town (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', prefixes: parsePrefixes(CH) },
   // round 11: hand-built approximations (see the TH / PL note above)
   TH: { label: 'Thailand: postcodes, Bangkok by district and other areas by province (hand-built approximation)', unit: 'km', pattern: '^\\d{5}$', prefixes: parsePrefixes(TH) },
-  PL: { label: 'Poland: postal codes, Kraków by district and other areas by first two digits (hand-built approximation)', unit: 'km', pattern: '^\\d{2}-?\\d{3}$', prefixes: parsePrefixes(PL) },
+  PL: { veh: 'PL', label: 'Poland: postal codes, Kraków by district and other areas by first two digits (hand-built approximation)', unit: 'km', pattern: '^\\d{2}-?\\d{3}$', prefixes: parsePrefixes(PL) },
 };
 /** A postcode's point in a national table: its longest known prefix, or null (also null when the code is not that country's format). */
 export function nationalLookup(country, code) {
   const t = NATIONAL_POSTAL[String(country || '').toUpperCase()];
   const k = String(code ?? '').toUpperCase().replace(/\s+/g, '');
   if (!t || !new RegExp(t.pattern).test(k)) return null;
+  if (t.lo && /^\d+$/.test(k) && k.length === t.lo.length && (k < t.lo || k > t.hi)) return null;
   if (t.alpha) { const out = k.length > 4 ? k.slice(0, -3) : k; return t.prefixes[out] || t.prefixes[out.replace(/\d.*$/, '')] || null; }
   const digits = k.replace(/\D/g, '');
   for (let n = digits.length; n > 0; n--) if (t.prefixes[digits.slice(0, n)]) return t.prefixes[digits.slice(0, n)];
