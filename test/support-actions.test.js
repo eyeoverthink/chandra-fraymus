@@ -156,3 +156,37 @@ test('review: an ordinary pending order (authorized payment, unfulfilled) still 
   const d = { ...base, status: 'delivered', deliveredAt: '2026-12-05T10:00:00Z', fulfillmentStatus: 'unfulfilled' };
   assert.equal(evaluateAction('refund', { amount: 60 }, { order: d, now }).decision, 'needs_approval');
 });
+
+// Round 18 (r18-agent.md E10, E9): a cancel of a paid / processing order of 250,000 USD, 5,000 KWD or 5,000 in an unknown currency
+// "ZZZ" was allowed with no reasons (cancel had no amount ceiling and no currency check), and a French "Bon cadeau 40€" item was
+// refunded with no person (stored-value words were English only). Inputs are the auditor's.
+test('r18: a cancel has the refund ceiling and the known-currency allowlist; a small clean cancel is still allowed', () => {
+  const now = Date.parse('2026-12-11T12:00:00Z');
+  const cancel = order => evaluateAction('cancel', {}, { order, now });
+  for (const o of [{ id: 'x', customerId: 'c', status: 'paid', total: 5000, currency: 'USD' }, { id: 'x', customerId: 'c', status: 'processing', total: 250000, currency: 'USD' },
+    { id: 'x', customerId: 'c', status: 'paid', total: 5000, currency: 'KWD' }, { id: 'x', customerId: 'c', status: 'paid', total: 5000, currency: 'ZZZ' },
+    { id: 'x', customerId: 'c', status: 'pending', total: 5000, currency: 'USD' }, { id: 'x', customerId: 'c', status: 'paid', total: 40, currency: 'ZZZ' },
+    { id: 'x', customerId: 'c', status: 'paid', total: 'lots', currency: 'USD' }]) {
+    const r = cancel(o);
+    assert.equal(r.decision, 'needs_approval', `${o.status} ${o.total} ${o.currency}`);
+    assert.ok(r.reasons.length > 0);
+  }
+  assert.equal(cancel({ id: 'o2', customerId: 'c1', status: 'pending', total: 60, currency: 'USD' }).decision, 'allow');
+  assert.equal(cancel({ id: 'o2', customerId: 'c1', status: 'paid', total: 90, currency: 'EUR' }).decision, 'allow', '97 USD is under the limit');
+  assert.equal(cancel({ id: 'o2', customerId: 'c1', status: 'paid', total: 95, currency: 'EUR' }).decision, 'needs_approval', '103 USD is over the limit');
+  assert.equal(cancel({ id: 'o2', customerId: 'c1', status: 'shipped', total: 250000, currency: 'USD' }).decision, 'deny', 'status rules unchanged');
+});
+
+test('r18: stored-value words in fr / es / de / it / pt are stored value like a gift card: never an automatic refund or cancel', () => {
+  const now = Date.parse('2026-12-11T12:00:00Z');
+  const base = { id: 'A100', customerId: 'c77', status: 'delivered', total: 40, refunded: 0, currency: 'USD', deliveredAt: '2026-12-05T10:00:00Z' };
+  for (const name of ['Bon cadeau 40€', 'Carte cadeau', 'Chèque cadeau Noël', "Bon d'achat 40", 'Avoir client', 'Tarjeta regalo', 'Tarjeta de regalo 40', 'Vale regalo',
+    'Bono regalo', 'Saldo a favor', 'Gutschein 40 €', 'Geschenkgutschein', 'Geschenkkarte', 'Guthaben aufladen', 'Buono regalo', 'Carta regalo', 'Buono acquisto',
+    'Vale-presente', 'Cartão-presente', 'Cartão de presente', 'Vale compras', 'Crédito na loja', 'Crédit boutique', 'Crédito en tienda']) {
+    const ev = evaluateAction('refund', { amount: 40 }, { order: { ...base, items: [{ sku: 'SV-1', name, qty: 1, price: 40 }] }, now });
+    assert.equal(ev.decision, 'needs_approval', name);
+    const c = evaluateAction('cancel', {}, { order: { ...base, status: 'paid', deliveredAt: undefined, items: [{ sku: 'SV-1', name, qty: 1, price: 40 }] }, now });
+    assert.equal(c.decision, 'needs_approval', `cancel ${name}`);
+  }
+  assert.equal(evaluateAction('refund', { amount: 40 }, { order: { ...base, items: [{ sku: 'T-1', name: 'Bonnet en laine', qty: 1, price: 40 }] }, now }).decision, 'allow', 'an ordinary French item');
+});

@@ -71,7 +71,9 @@ const OK_KEY = /^(?:returnable|refundable|returnEligible|isReturnable|isRefundab
 const SALE_WORDS = 'final[\\s_-]?sale|sale[\\s_-]?final|all sales (?:are )?final|non[\\s_-]?(?:returnable|refundable)|not (?:returnable|refundable|eligible for (?:a )?(?:return|refund))|no[\\s_-]?(?:returns?|refunds?)\\b|returns? (?:not )?(?:accepted|allowed)|vente finale|aucun retour|sans retour|non remboursable|venta final|sin devoluci|no reembols|endg[uü]ltig|kein(?:e)? (?:r[uü]ckgabe|r[uü]cknahme|erstattung)|nicht (?:erstattungsf|r[uü]ckgabef)|vendita finale|nessun reso|non rimborsabil|venda final|sem devolu|n[aã]o reembols';
 const DISPUTE_WORDS = 'dispute|chargeback|charge[\\s_-]?back|fraud|r[uü]ckbuchung';
 const RISK_WORDS = new RegExp(`${SALE_WORDS}|${DISPUTE_WORDS}`, 'i');
-const CATALOG_RISK = new RegExp(`${SALE_WORDS}|gift[\\s_-]?(?:card|certificate|voucher)|e-?gift|store[\\s_-]?credit|prepaid|top-?up|vouchers?|wallet[\\s_-]?(?:credit|balance|funds?|load)|account[\\s_-]?credit|credit[\\s_-]?packs?`, 'i');
+// Round 18: stored value in fr / es / de / it / pt too ("Bon cadeau 40€" auto-refunded). Matched on folded text (accents dropped).
+const STORED_VALUE_INTL = String.raw`bons? (?:d'|de )?(?:cadeau|achat)|cartes? (?:-\s?)?cadeau|cheques? (?:-\s?)?cadeau|avoir client|credit (?:boutique|magasin)|tarjetas? (?:de )?regalo|vales? (?:de )?regalo|cheques? regalo|bonos? (?:de )?regalo|saldo a favor|credito (?:de |en |en la )?tienda|\w*gutschein\w*|geschenkkarte\w*|guthaben\w*|wertkarte\w*|buon[oi] (?:regalo|acquisto)|carta regalo|credito (?:in |del )?negozio|vales?[\s-]?(?:presente|compras?)|cart(?:ao|oes)[\s-]?(?:de )?presente|credito (?:na|da) loja`;
+const CATALOG_RISK = new RegExp(`${SALE_WORDS}|gift[\\s_-]?(?:card|certificate|voucher)|e-?gift|store[\\s_-]?credit|prepaid|top-?up|vouchers?|wallet[\\s_-]?(?:credit|balance|funds?|load)|account[\\s_-]?credit|credit[\\s_-]?packs?|${STORED_VALUE_INTL}`, 'i');
 // Round 16: an "E-voucher" item auto-refunded. A voucher of any kind ("E-voucher", "eVoucher", "Spa voucher"), wallet or account
 // credit and a credit pack are stored value, like a gift card: a refund of one never runs without a person.
 const FALSEY = new Set(['', 'false', 'no', 'n', '0', 'none', 'null', 'undefined', 'off', 'nil', 'f', 'nein', 'non', 'nao', 'closed', 'resolved', 'won']);
@@ -339,6 +341,15 @@ export function evaluateAction(action, args = {}, { order = null, policy = DEFAU
     if (policy.strictOrder !== false) reasons.push(...strictOrderReasons(order, { ...policy, safeStatuses: [...(policy.safeStatuses || []), ...policy.cancellableStatuses, 'unfulfilled', 'authorized', 'pending'] }));
     else { const unknown = unknownOrderFields(order, policy); if (unknown.length) reasons.push(`the order record has a field the policy does not read (${unknown.join(', ').slice(0, 60)}), so a person decides`); }
     for (const r of orderRisk(order, policy)) if (!reasons.includes(r)) reasons.push(r);
+    // Round 18 (r18-agent.md E10): a cancel of 250,000 USD, 5,000 KWD or 5,000 in an unknown currency was allowed with no reasons. A
+    // cancel gives the money back like a refund, so it has the refund's ceiling (in the base currency) and currency allowlist.
+    const cur = String(order.currency || policy.baseCurrency || 'USD').toUpperCase();
+    if (!plainNumber(order.total)) reasons.push('the order total cannot be read, so a person decides');
+    else {
+      const b = toBase(Math.max(0, remainingOf(order)), order.currency, policy);
+      if (b == null) reasons.push(`the order is in ${cur}, which has no exchange rate set, so a person decides`);
+      else if (b > policy.autoRefundMax + 1e-9) reasons.push(`it is over the ${policy.autoRefundMax} ${policy.baseCurrency || 'USD'} automatic limit for a cancel`);
+    }
     return { action, decision: reasons.length ? 'needs_approval' : 'allow', reasons };
   }
   if (action === 'refund') {
