@@ -54,6 +54,8 @@ export class SiteBuildError extends Error {
 
 // ── small helpers ─────────────────────────────────────────────────────────────────────────────────────────────────
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+/** A clinic (or any item) with usable coordinates: geo { lat, lng } numeric and on the globe. */
+const hasGeo = c => { const la = Number(c?.geo?.lat), lo = Number(c?.geo?.lng); return c?.geo != null && Number.isFinite(la) && Number.isFinite(lo) && Math.abs(la) <= 90 && Math.abs(lo) <= 180; };
 const slugify = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const paragraphs = v => (Array.isArray(v) ? v : String(v || '').split(/\n\s*\n/)).map(s => String(s).trim()).filter(Boolean);
@@ -392,12 +394,18 @@ function normaliseSpec(raw) {
           const explicit = isObj(s.nearby) && s.nearby.table;
           if (explicit && !ZIP_TABLES[s.nearby.table]) problems.push(`${where}: nearby.table ${JSON.stringify(s.nearby.table)} is not a bundled postal-code table (have: ${Object.keys(ZIP_TABLES).join(', ')})`);
           const tbl = pickZipTable(s.nearby, (s.items || []).map(c => c.address?.postalCode), { countries: (s.items || []).map(c => c.address?.country) });
-          // no table at all: name the clinics whose own code no bundled table knows (the ones that keep the others from sorting)
-          const uncovered = tbl ? (s.items || []).filter(c => !c.geo && !zipLookup(tbl, c.address?.postalCode)) : (u => (u.length ? u : s.items || []))((s.items || []).filter(c => !c.geo && !pickZipTable(true, [c.address?.postalCode], { countries: [c.address?.country] })));
+          // no table at all: name the clinics whose own code no bundled table knows (the ones that keep the others from
+          // sorting). Round 17: only clinics without geo can be named — a clinic with geo { lat, lng } needs no table (R17:
+          // three Mexico City clinics, all with geo, were all named and told to "give each clinic geo"). When every clinic
+          // has geo, the finder sorts by distance from a clinic area the visitor picks (the area form in render), no warning.
+          const noGeo = (s.items || []).filter(c => !hasGeo(c));
+          const uncovered = tbl ? noGeo.filter(c => !zipLookup(tbl, c.address?.postalCode)) : (u => (u.length ? u : noGeo))(noGeo.filter(c => !pickZipTable(true, [c.address?.postalCode], { countries: [c.address?.country] })));
           if (explicit) {
             if (tbl) for (const c of uncovered) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
+          } else if (!tbl && !noGeo.length) {
+            // every clinic carries its own coordinates: keep nearby (the area picker)
           } else if (!tbl || uncovered.length) {
-            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${uncovered.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ')} (bundled: every US ZIP code and Canadian postal code at area level, national tables for ${Object.keys(NATIONAL_POSTAL).join(', ')}, plus ${Object.keys(ZIP_TABLES).join(', ')}). Give each clinic geo { lat, lng }, or add a table to server/media/zip-centroids.js.`);
+            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${uncovered.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ')} (bundled: every US ZIP code and Canadian postal code at area level, national tables for ${Object.keys(NATIONAL_POSTAL).join(', ')}, plus ${Object.keys(ZIP_TABLES).join(', ')}). Give ${uncovered.length === 1 ? 'that clinic' : 'each of these clinics'} geo { lat, lng } (with geo on every clinic the finder sorts by distance from a clinic area the visitor picks), or add a table to server/media/zip-centroids.js.`);
             delete s.nearby;
           }
         }
@@ -871,7 +879,7 @@ var run=function(){var s=sv?sv.value:'',k=ct?ct.value:'',n=0;items.forEach(funct
 st.textContent=n?c.getAttribute('data-count').replace('{n}',n).replace('{total}',items.length):c.getAttribute('data-none')};
 c.addEventListener('change',run);c.addEventListener('submit',function(e){e.preventDefault();run()})});
 d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km';n.hidden=false;
-n.addEventListener('submit',function(e){e.preventDefault();var raw=(n.querySelector('input').value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);
+n.addEventListener('submit',function(e){e.preventDefault();var inp=n.querySelector('input,select'),raw=(inp.value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);if(inp.tagName==='SELECT'&&inp.selectedIndex>=0)safe=inp.options[inp.selectedIndex].textContent;
 if(cc){if(new RegExp(n.getAttribute('data-pat')).test(raw)){if(n.getAttribute('data-alpha')){var ow=raw.length>4?raw.slice(0,-3):raw;c=z[ow]||z[ow.replace(/\\d.*$/,'')]||null}else for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=z[dg.slice(0,i)]||null}}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
 if(!c){st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
 var R=u==='mi'?3958.8:6371,rad=Math.PI/180,fmt=new Intl.NumberFormat(d.documentElement.lang,{style:'unit',unit:u==='mi'?'mile':'kilometer',maximumFractionDigits:1});
@@ -1279,9 +1287,17 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           // sort by distance from a ZIP/postal code: a bundled centroid table (server/media/zip-centroids.js), computed
           // in the page, never sent anywhere. JS only, like the filter; clinics carry their own coordinates.
           const tbl = s.nearby ? pickZipTable(s.nearby, s.items.map(c => c.address?.postalCode), { countries: s.items.map(c => c.address?.country) }) : null;
-          const unit = (isObj(s.nearby) && s.nearby.unit) || tbl?.unit || 'km';
+          // round 17: no postal table, but every clinic has geo (Mexico City): the visitor picks a clinic area and the
+          // list sorts by distance from it, computed in the page from the clinics' own coordinates
+          const areas = !tbl && !!s.nearby && s.items.length > 1 && s.items.every(hasGeo);
+          const unit = (isObj(s.nearby) && s.nearby.unit) || tbl?.unit || (areas && s.items.every(c => ['US', 'GB'].includes(String(c.address?.country || '').toUpperCase())) ? 'mi' : 'km');
+          const brandName0 = t(brand.name, lang);
+          const areaName = c => { const nm = t(c.name, lang); return nm.startsWith(`${brandName0} `) && nm.length > brandName0.length + 1 ? nm.slice(brandName0.length + 1) : nm; };
+          const areaKey = c => String(c.id).toUpperCase().replace(/[^A-Z0-9-]/g, '');
+          const nearAttrs = `data-unit="${esc(unit)}" data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"`;
+          const nearAreas = areas ? `<form class="finder-controls" data-finder-near data-area hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(Object.fromEntries(s.items.map(c => [areaKey(c), [Number(c.geo.lat), Number(c.geo.lng)]]))))}" ${nearAttrs}><div class="field"><label for="${fid}-area">${esc(ui.clinic)}</label><select id="${fid}-area" name="area">${s.items.map(c => `<option value="${esc(areaKey(c))}">${esc(areaName(c))}</option>`).join('')}</select></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
           const pos = c => c.geo ? [Number(c.geo.lat), Number(c.geo.lng)] : zipLookup(tbl, c.address?.postalCode);
-          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(tbl.pattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
+          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(tbl.pattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : nearAreas;
           const controls = filters || near ? `${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
           const items = s.items.map(c => {
             const a = c.address, name = t(c.name, lang);
@@ -1290,8 +1306,8 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             const facts = [hours && [ui.hours, hours], c.phone && [ui.phone, `<a href="tel:${esc(c.phone.replace(/\s+/g, ''))}">${esc(c.phone)}</a>`], svc && [ui.services, svc]].filter(Boolean);
             const dir = c.geo ? `https://www.google.com/maps/dir/?api=1&destination=${c.geo.lat},${c.geo.lng}` : null;
             const img = c.image ? imgTag(c.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : '';
-            const ll = tbl ? pos(c) : null;
-            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic data-city="${esc(slugify(t(a.city, spec.defaultLocale)))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}${ll && a.postalCode ? ` data-postal="${esc(postalKey(a.postalCode))}"` : ''}>${img}<div class="clinic__body"><h3>${esc(name)}</h3>${tbl ? '<span class="dist" data-dist></span>' : ''}<address>${addressLines(a, t, lang, { withCountry: false, country: a.country || 'US' }).map(esc).join('<br>')}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
+            const ll = tbl || areas ? pos(c) : null;
+            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic data-city="${esc(slugify(t(a.city, spec.defaultLocale)))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}${ll && a.postalCode ? ` data-postal="${esc(postalKey(a.postalCode))}"` : ''}>${img}<div class="clinic__body"><h3>${esc(name)}</h3>${tbl || areas ? '<span class="dist" data-dist></span>' : ''}<address>${addressLines(a, t, lang, { withCountry: false, country: a.country || 'US' }).map(esc).join('<br>')}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
           }).join('');
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<div class="finder" data-finder>${controls}<ul class="clinics">${items}</ul></div></div></section>`;
         }
