@@ -46,9 +46,49 @@ function stripSafe(flat, from, to) {
   return s;
 }
 
+// ---------- reachability refinements (r11 precision pass) ----------
+// The refined taint state also treats these as breaking the flow from the request:
+//  - a lookup on an untainted store keyed by request input (`sessions.get(req.cookies.token)`, `User.findByPk(id)`):
+//    the attacker picks the key, the server holds the value;
+//  - an allow-list ternary `['a','b'].includes(x) ? x : 'a'`: the result is a listed constant or the fallback;
+//  - content sniffers (`fileType.fromBuffer`): they return a type from the library's fixed table.
+// A finding that only the basic state reaches is not dropped silently: it goes to `suppressed` with this reason.
+export const CLEARED_REASON = 'the value at this sink comes from a server-side lookup, an allow-list or a content-type check, not straight from the request';
+const LOOKUP_RE = /(?<![\w$.])([A-Za-z_$][\w$]*)((?:\??\.[A-Za-z_$][\w$]*)*)\??\.(?:get|getItem|findByPk|findById|findOne|findUnique|findFirst)\s*\(/g;
+const SOURCEISH_ROOT = /^(?:req|request|ctx|event|location|document|window|URLSearchParams|params|query|body|headers|cookies|searchParams|formData|url|res|response)$/;
+const SOURCEISH_CHAIN = /\.(?:headers|query|params|body|cookies|signedCookies|searchParams|request)\b/;
+const SNIFFER_RE = /(?<![\w$.])(?:fileType\.fromBuffer|fileType\.fromFile|fileType\.fromStream|FileType\.fromBuffer|fileTypeFromBuffer|fileTypeFromFile|fileTypeFromStream)\s*\(/g;
+const STR_LIT = /^(['"`])[^'"`$]*\1$/;
+
+function blank(s, from, to) { return s.slice(0, from) + ' '.repeat(Math.max(0, to - from)) + s.slice(to); }
+
+/** Blank allow-list ternaries in `e` (flat text) using the matching `c` (same span of code text, strings intact). */
+function stripAllowList(e, c) {
+  const re = /\[\s*(?:(['"`])[^'"`]*\1\s*,?\s*)+\]\s*\.includes\s*\(/g; let m;
+  while ((m = re.exec(c))) {
+    const open = m.index + m[0].length - 1; const close = matching(e, open);
+    if (close < 0) continue;
+    const q = c.slice(close + 1).match(/^\s*\?/); if (!q) continue;
+    const after = close + 1 + q[0].length; let depth = 0, colon = -1;
+    for (let i = after; i < e.length; i++) {
+      const ch = e[i];
+      if ('([{'.includes(ch)) depth++; else if (')]}'.includes(ch)) { if (depth === 0) break; depth--; }
+      else if (ch === ':' && depth === 0) { colon = i; break; }
+    }
+    if (colon < 0) continue;
+    const norm = x => x.replace(/\s+/g, '');
+    const arg = c.slice(open + 1, close), cons = c.slice(after, colon);
+    let altEnd = colon + 1; depth = 0;
+    for (; altEnd < e.length; altEnd++) { const ch = e[altEnd]; if ('([{'.includes(ch)) depth++; else if (')]}'.includes(ch)) { if (depth === 0) break; depth--; } else if ((ch === ',' || ch === ';') && depth === 0) break; }
+    const alt = c.slice(colon + 1, altEnd).trim();
+    if (norm(cons) === norm(arg) && STR_LIT.test(alt)) e = blank(e, m.index, altEnd);
+  }
+  return e;
+}
+
 // ---------- taint state for one file ----------
 
-function buildTaint(file) {
+function buildTaint(file, refined = false) {
   const { flat, code, mask } = file;
   const entries = []; // { name, re, start, end }
   const seen = new Set();
@@ -59,8 +99,28 @@ function buildTaint(file) {
     entries.push({ name, start, end, re: new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`, 'g') });
     return true;
   };
+  const rootTainted = (root, pos) => entries.some(t => t.name === root && pos >= t.start && pos <= t.end);
+  const stripReach = (e, exprStart, pos) => {
+    for (let guard = 0; guard < 30; guard++) {
+      LOOKUP_RE.lastIndex = 0; let m, hit = false;
+      while ((m = LOOKUP_RE.exec(e))) {
+        if (SOURCEISH_ROOT.test(m[1]) || SOURCEISH_CHAIN.test(m[2] || '') || rootTainted(m[1], pos)) continue;
+        const close = matching(e, m.index + m[0].length - 1);
+        if (close < 0) continue;
+        e = blank(e, m.index, close + 1); hit = true; break;
+      }
+      if (!hit) break;
+    }
+    for (let guard = 0; guard < 10; guard++) {
+      SNIFFER_RE.lastIndex = 0; const m = SNIFFER_RE.exec(e); if (!m) break;
+      const close = matching(e, m.index + m[0].length - 1); if (close < 0) break;
+      e = blank(e, m.index, close + 1);
+    }
+    return stripAllowList(e, code.slice(exprStart, exprStart + e.length));
+  };
   const taintedAt = (exprStart, exprEnd, pos) => {
-    const e = stripSafe(flat, exprStart, exprEnd);
+    let e = stripSafe(flat, exprStart, exprEnd);
+    if (refined) e = stripReach(e, exprStart, pos);
     if (SOURCE_RE.test(e)) return true;
     for (const t of entries) {
       if (pos < t.start || pos > t.end) continue;
@@ -177,12 +237,18 @@ export function analyzeSource(relPath, text, opts = {}) {
   const file = prepare(text);
   const { flat, code, mask } = file;
   const li = lineIndex(text);
-  const taint = buildTaint(file);
-  const push = (ruleId, pos, message, extra = {}) => {
+  const suppressed = [];
+  const taint = buildTaint(file, true);
+  let basic = null;
+  const basicTaint = () => (basic ||= buildTaint(file, false));
+  const make = (ruleId, pos, message, extra) => {
     const line = li.lineOf(pos);
     const lineText = text.slice(li.starts[line - 1], li.starts[line] ?? text.length).replace(/\r?\n$/, '');
-    findings.push({ ruleId, line, col: li.colOf(pos), message, snippet: lineText.trim().slice(0, 200), ...extra });
+    return { ruleId, line, col: li.colOf(pos), message, snippet: lineText.trim().slice(0, 200), ...extra };
   };
+  const push = (ruleId, pos, message, extra = {}) => { findings.push(make(ruleId, pos, message, extra)); };
+  /** A finding the precision pass drops: kept in `suppressed` with the reason, so a person can still look. */
+  const suppress = (ruleId, pos, message, reason, extra = {}) => { suppressed.push({ ...make(ruleId, pos, message, extra), suppressedBecause: reason }); };
   const callArgs = (matchEnd) => { // matchEnd = index just past '('
     const open = matchEnd - 1;
     const close = matching(flat, open);
@@ -191,6 +257,45 @@ export function analyzeSource(relPath, text, opts = {}) {
   };
   const tainted = (a, pos) => taint.taintedAt(a.start, a.end, pos);
   const anyTainted = (c, pos) => c.args.some(a => tainted(a, pos));
+  const cleared = (a, pos) => !tainted(a, pos) && basicTaint().taintedAt(a.start, a.end, pos);
+  const anyCleared = (c, pos) => !anyTainted(c, pos) && c.args.some(a => basicTaint().taintedAt(a.start, a.end, pos));
+  /** Report a taint sink: tainted -> finding; reached only without the refinements -> suppressed with the reason. */
+  const sink = (isTainted, isCleared, ruleId, pos, message, extra = {}) => {
+    if (isTainted) { const why = extra.unless?.(); if (why) suppress(ruleId, pos, message, why, extra.props || {}); else push(ruleId, pos, message, extra.props || {}); return true; }
+    if (isCleared) suppress(ruleId, pos, message, CLEARED_REASON, extra.props || {});
+    return false;
+  };
+  // A joined path whose result (or the path variable used by fs) is checked with startsWith(...) and a rejecting branch.
+  const containedPath = (pos, a) => {
+    let name = (flat.slice(Math.max(0, pos - 160), pos).match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?:await\s+)?$/) || [])[1];
+    if (!name && a) { const t = code.slice(a.start, a.end).trim(); if (/^[A-Za-z_$][\w$]*$/.test(t)) name = t; }
+    if (!name) return null;
+    const end = enclosingBlockEnds(flat, [pos]).get(pos) ?? flat.length;
+    const win = flat.slice(Math.max(0, pos - 2000), end);
+    const re = new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}\\.startsWith\\s*\\(`, 'g'); let m;
+    while ((m = re.exec(win))) if (/(?:return|throw|status\s*\(\s*4\d\d|sendStatus\s*\(\s*4\d\d|next\s*\()/.test(win.slice(m.index, m.index + 240))) return `the path "${name}" is checked with startsWith(...) to stay under its base directory before use`;
+    return null;
+  };
+  // eval text built only from literals, numbers, Math.* and constant tables declared in this file
+  const constExpr = (src, pos, depth = 0) => {
+    if (depth > 4 || /\$\{/.test(src)) return false;
+    let t = src.replace(/(['"`])(?:\\.|(?!\1)[^\\\n])*\1/g, ' 0 ');
+    t = t.replace(/\bMath\.(?:floor|ceil|round|random|abs|min|max|trunc|pow|sign)\b/g, ' ').replace(/\.(?:toString|toFixed|join|length|trim)\b/g, ' ').replace(/(?<![\w$.])(?:String|Number|parseInt|parseFloat)\b/g, ' ');
+    if (/[^\w$\s+\-*/%().,[\]?:<>=!&|]/.test(t)) return false;
+    const names = new Set([...t.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)/g)].map(x => x[1]).filter(x => !/^(?:true|false|null|undefined)$/.test(x)));
+    for (const id of names) {
+      const esc = id.replace(/\$/g, '\\$');
+      const re = new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=;\\n]+)?=(?![=>])`, 'g'); let m, decl = null;
+      while ((m = re.exec(flat)) && m.index < pos) decl = m;
+      if (!decl) return false;
+      const writes = [...flat.matchAll(new RegExp(`(?<![\\w$.])${esc}\\s*(?:[-+*/%]?=)(?![=>])`, 'g'))];
+      if (writes.some(w => !/\b(?:const|let|var)\s+$/.test(flat.slice(Math.max(0, w.index - 8), w.index)))) return false;
+      const s = decl.index + decl[0].length; const rhs = code.slice(s, statementEnd(flat, s)).replace(/;\s*$/, '');
+      if (/^\s*\[/.test(rhs)) { if (!/^\s*\[\s*(?:(?:(['"`])[^'"`$]*\1|-?\d+(?:\.\d+)?)\s*,?\s*)*\]\s*$/.test(rhs)) return false; continue; }
+      if (!constExpr(rhs, decl.index, depth + 1)) return false;
+    }
+    return true;
+  };
   const stringBuilt = (a) => { // template with ${} or a '+' joining a string
     const seg = code.slice(a.start, a.end);
     if (/\$\{/.test(seg)) return true;
@@ -218,7 +323,7 @@ export function analyzeSource(relPath, text, opts = {}) {
     if (generic.has(name) && !SQL_KW.test(text0)) return;
     if (!stringBuilt(first)) return;
     if (!SQL_KW.test(text0) && !/^(?:\w+\.)*(?:query|execute|raw)/.test(m[0])) return;
-    if (tainted(first, m.index)) push('js/sql-injection', m.index, 'Request input reaches a SQL string built by interpolation or concatenation.');
+    sink(tainted(first, m.index), cleared(first, m.index), 'js/sql-injection', m.index, 'Request input reaches a SQL string built by interpolation or concatenation.');
   });
   // NoSQL $where
   { const re = /\$where\s*:\s*/g; let m;
@@ -236,7 +341,11 @@ export function analyzeSource(relPath, text, opts = {}) {
     if (!t.startsWith('{')) return;
     if (/\bwhere\s*:/.test(t)) return; // sequelize-style
     if (/^\{[^{}]*:\s*(?:req|request)\.(?:body|query|params)\.[\w$.]+\s*[,}]/.test(t) || /^\{[^{}]*:\s*(?:req|request)\.(?:body|query)\s*[,}]/.test(t)) {
-      push('js/nosql-injection', m.index, 'A request value is used directly as a query filter; an object such as {"$ne":null} would change the query.');
+      const msg = 'A request value is used directly as a query filter; an object such as {"$ne":null} would change the query.';
+      const onlyParams = !/:\s*(?:req|request)\.(?:body|query)\b/.test(t);
+      if (onlyParams) suppress('js/nosql-injection', m.index, msg, 'Express route parameters (req.params) are always strings, so they cannot carry a query operator object');
+      else if (c.args.length < 2 && /\.(?:update|updateOne|updateMany|findOneAndUpdate)\s*\($/.test(m[0])) suppress('js/nosql-injection', m.index, msg, 'a one-argument update() sets values on a loaded record (an ORM instance update); it is not a query filter');
+      else push('js/nosql-injection', m.index, msg);
     }
   });
   // command injection
@@ -248,42 +357,59 @@ export function analyzeSource(relPath, text, opts = {}) {
     if ((name === 'spawn' || name === 'spawnSync' || name === 'execFile' || name === 'execFileSync') && !isShell) {
       return; // argument-array form without a shell
     }
-    if (tainted(first, m.index)) push('js/command-injection', m.index, `Request input reaches ${name}() with a shell.`);
-    else if (isShell && stringBuilt(first)) push('js/command-injection', m.index, `${name}() runs a shell command built by interpolation; confirm every part is constant or allow-listed.`, { severity: 'medium' });
+    if (sink(tainted(first, m.index), cleared(first, m.index), 'js/command-injection', m.index, `Request input reaches ${name}() with a shell.`)) return;
+    if (isShell && stringBuilt(first)) push('js/command-injection', m.index, `${name}() runs a shell command built by interpolation; confirm every part is constant or allow-listed.`, { severity: 'medium' });
   });
   // path traversal
   scan(/(?<![\w$])(?:(?:fs|fsp|promises|fs\.promises)\.)(?:readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|readdir|readdirSync|unlink|unlinkSync|rm|rmSync|rmdir|stat|statSync|open|openSync|copyFile|copyFileSync|rename|renameSync|mkdir|mkdirSync)\s*\(/g, (m, c) => {
-    if (c.args[0] && tainted(c.args[0], m.index)) push('js/path-traversal', m.index, 'Request input builds a file path used by fs.');
+    if (c.args[0]) sink(tainted(c.args[0], m.index), cleared(c.args[0], m.index), 'js/path-traversal', m.index, 'Request input builds a file path used by fs.', { unless: () => containedPath(m.index, c.args[0]) });
   });
   scan(/(?<![\w$.])(?:readFile|readFileSync|createReadStream|createWriteStream|writeFile|writeFileSync)\s*\(/g, (m, c) => {
-    if (c.args[0] && tainted(c.args[0], m.index)) push('js/path-traversal', m.index, 'Request input builds a file path used by fs.');
+    if (c.args[0]) sink(tainted(c.args[0], m.index), cleared(c.args[0], m.index), 'js/path-traversal', m.index, 'Request input builds a file path used by fs.', { unless: () => containedPath(m.index, c.args[0]) });
   });
   scan(/(?<![\w$])res(?:ponse)?\.(?:sendFile|sendfile|download)\s*\(/g, (m, c) => {
-    if (c.args[0] && tainted(c.args[0], m.index)) push('js/path-traversal', m.index, 'Request input chooses the file sent to the client.');
+    if (c.args[0]) sink(tainted(c.args[0], m.index), cleared(c.args[0], m.index), 'js/path-traversal', m.index, 'Request input chooses the file sent to the client.', { unless: () => containedPath(m.index, c.args[0]) });
   });
   scan(/(?<![\w$])path\.(?:join|resolve)\s*\(/g, (m, c) => {
-    if (anyTainted(c, m.index)) push('js/path-traversal', m.index, 'Request input is joined into a path; check the result stays under a fixed base directory.', { severity: 'medium' });
+    sink(anyTainted(c, m.index), anyCleared(c, m.index), 'js/path-traversal', m.index, 'Request input is joined into a path; check the result stays under a fixed base directory.', { props: { severity: 'medium' }, unless: () => containedPath(m.index, null) });
   });
   // SSRF
   scan(SSRF_SINK_RE, (m, c) => {
     const first = c.args[0]; if (!first) return;
-    if (tainted(first, m.index)) push('js/ssrf', m.index, 'Request input chooses the target of a server-side HTTP request.');
+    sink(tainted(first, m.index), cleared(first, m.index), 'js/ssrf', m.index, 'Request input chooses the target of a server-side HTTP request.');
   });
   // eval / Function / vm
   scan(/(?<![\w$.])(?:eval|(?:new\s+)?Function|vm\.(?:runInContext|runInNewContext|runInThisContext)|new\s+vm\.Script)\s*\(/g, (m, c) => {
     if (c.args.length === 0) return;
     const isFn = /Function/.test(m[0]);
-    if (anyTainted(c, m.index)) { push('js/code-injection', m.index, 'Request input is evaluated as code.'); return; }
+    // only the first argument of eval / vm.run* / new vm.Script is code; every argument of Function is
+    const codeArgs = isFn ? c.args : c.args.slice(0, 1);
+    const ci = 'Request input is evaluated as code.';
+    if (sink(codeArgs.some(a => tainted(a, m.index)), codeArgs.some(a => cleared(a, m.index)), 'js/code-injection', m.index, ci)) return;
+    if (!isFn && c.args.slice(1).some(a => tainted(a, m.index))) {
+      // the context data is still code when the constant code hands it to an evaluator: 'safeEval(input)', 'eval(x)'
+      const code0 = code.slice(c.args[0].start, c.args[0].end);
+      if (/(?:eval|Eval|Function|exec|compile|runIn\w*|require|import)\s*\(/.test(code0) || !isConstantArg(c.args[0])) { push('js/code-injection', m.index, ci); return; }
+      suppress('js/code-injection', m.index, ci, 'only the first argument is evaluated as code; it is a constant that does not evaluate the request value passed in the context object');
+    }
     const last = c.args[c.args.length - 1];
     const constArgs = c.args.every(a => isConstantArg(a));
     if (isFn && constArgs) return;
     if (/vm\./.test(m[0]) && c.args.slice(0, 1).every(a => isConstantArg(a))) return;
-    if (!constArgs || (!isFn && !isConstantArg(c.args[0]))) push('js/unsafe-eval', m.index, 'Dynamic evaluation with a non-constant argument.');
+    if (!constArgs || (!isFn && !isConstantArg(c.args[0]))) {
+      const ue = 'Dynamic evaluation with a non-constant argument.';
+      if (!isFn && constExpr(code.slice(c.args[0].start, c.args[0].end), m.index)) suppress('js/unsafe-eval', m.index, ue, 'the evaluated text is built only from literals, numbers, Math.* and constant tables in this file (a constant source)');
+      else push('js/unsafe-eval', m.index, ue);
+    }
   });
   // XSS
   scan(/(?<![\w$])res(?:ponse)?\.(?:send|write|end)\s*\(/g, (m, c) => {
     const first = c.args[0]; if (!first) return;
-    if (tainted(first, m.index) && !/^\s*\{/.test(code.slice(first.start, first.end))) push('js/reflected-xss', m.index, 'Request input is written to the response body.');
+    const ft = code.slice(first.start, first.end);
+    if (/^\s*\{/.test(ft)) return;
+    sink(tainted(first, m.index), cleared(first, m.index), 'js/reflected-xss', m.index, 'Request input is written to the response body.', { unless: () =>
+      /\.digest\s*\(/.test(ft) ? 'the response is a hash digest of the input (hex or base64), which cannot carry markup'
+        : /^\s*(?:await\s+)?(?:fs\.|fsp\.|promises\.)?readFile(?:Sync)?\s*\(/.test(ft) ? 'the response is the contents of a file, not the request string (the choice of file is reported as path traversal)' : null });
   });
   scan(/\bbypassSecurityTrust(?:Html|Script|Style|Url|ResourceUrl)\s*\(/g, (m, c) => {
     const a = c.args[0]; if (!a || isConstantArg(a)) return;
@@ -309,7 +435,7 @@ export function analyzeSource(relPath, text, opts = {}) {
   // open redirect
   scan(/(?<![\w$])res(?:ponse)?\.redirect\s*\(/g, (m, c) => {
     const target = c.args[c.args.length - 1];
-    if (target && tainted(target, m.index)) push('js/open-redirect', m.index, 'Request input chooses the redirect target.');
+    if (target) sink(tainted(target, m.index), cleared(target, m.index), 'js/open-redirect', m.index, 'Request input chooses the redirect target.');
   });
   // XXE
   scan(/(?<![\w$])\w*(?:parseXml|parseXmlString|parseFromString|xml2js\.parseString|parseString|libxml\.parseXml)\s*\(/g, (m, c) => {
@@ -334,7 +460,9 @@ export function analyzeSource(relPath, text, opts = {}) {
     const v = code.slice(a.start, a.end).trim().replace(/^['"`]|['"`]$/g, '').toLowerCase();
     if (v === 'md5' || v === 'sha1' || v === 'sha-1') {
       const near = code.slice(Math.max(0, m.index - 200), c.close + 120).toLowerCase();
-      push('js/weak-hash', m.index, `${v.toUpperCase()} is a weak hash.`, /passw|pwd|credential/.test(near) ? { severity: 'medium' } : {});
+      const pw = /passw|pwd|credential/.test(near);
+      if (!pw && /checksum|\.md5\b|etag|fingerprint|cache[-_ ]?key|dedup/.test(near)) suppress('js/weak-hash', m.index, `${v.toUpperCase()} is a weak hash.`, `${v.toUpperCase()} is used as a file checksum or cache key here, not to protect a secret`);
+      else push('js/weak-hash', m.index, `${v.toUpperCase()} is a weak hash.`, pw ? { severity: 'medium' } : {});
     }
   });
   // JWT
@@ -354,7 +482,8 @@ export function analyzeSource(relPath, text, opts = {}) {
     }
     if (/^jws\./.test(m[0]) && isVerify) push('jwt/no-algorithm-pin', m.index, 'jws.verify reads the algorithm from the token header.');
     else if (isVerify && /^(?:jwt|jsonwebtoken)\./.test(m[0]) && !/algorithms/.test(code.slice(c.open, c.close))) {
-      push('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.', { severity: 'low' });
+      if (/header\??\.alg\s*(?:!==?|===?)\s*_/.test(flat.slice(Math.max(0, m.index - 600), m.index))) suppress('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.', 'the token header algorithm is checked against a fixed value just before verify', { severity: 'low' });
+      else push('jwt/no-algorithm-pin', m.index, 'jwt.verify without an algorithms list.', { severity: 'low' });
     }
   });
   scan(/(?<![\w$.])(?:expressJwt|expressjwt|jwt)\s*\(\s*(?=[({a-zA-Z])/g, (m, c) => {
@@ -375,12 +504,15 @@ export function analyzeSource(relPath, text, opts = {}) {
   });
 
   // secret literals in source text (raw text, so comments are scanned too)
-  scanSecretsInText(relPath, text, li, findings);
+  scanSecretsInText(relPath, text, li, findings, suppressed);
 
   // missing auth
-  if (!opts.skipAuth) findAuthGaps(file, li, findings, opts);
+  if (!opts.skipAuth) findAuthGaps(file, li, findings, opts, suppressed);
 
-  return dedupe(findings);
+  const kept = dedupe(findings);
+  const keptKeys = new Set(kept.map(f => `${f.ruleId}:${f.line}`));
+  kept.suppressed = dedupe(suppressed).filter(f => !keptKeys.has(`${f.ruleId}:${f.line}`));
+  return kept;
 }
 
 function endOfProp(flat, from) {
@@ -418,7 +550,7 @@ const KEY_PREFIXES = [
 const SECRET_NAME = /(?:secret|passw(?:or)?d|passwd|pwd|api[_-]?key|apikey|auth[_-]?token|access[_-]?token|private[_-]?key|client[_-]?secret|credential|signing[_-]?key|token)/i;
 const PLACEHOLDER = /^(?:|x+|\*+|changeme|change[-_ ]me|example|sample|test|dummy|placeholder|todo|your[-_ ].*|<.*>|\$\{.*\}|\{\{.*\}\}|%.*%|process\.env.*|null|undefined|true|false|none|password|secret|token|string|\.\.\.|[a-z]+(?:[-_ ][a-z]+)*)$/i;
 
-function scanSecretsInText(relPath, text, li, findings) {
+function scanSecretsInText(relPath, text, li, findings, suppressed = []) {
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -444,6 +576,10 @@ function scanSecretsInText(relPath, text, li, findings) {
     if (val.includes('${')) continue;
     const ent = shannonEntropy(val);
     const cls = /^[A-Fa-f0-9]+$/.test(val) ? 3.0 : 3.6;
+    if (val.length >= 16 && ent >= cls && /^0x[0-9a-fA-F]{40}$/.test(val)) {
+      suppressed.push({ ruleId: 'js/high-entropy-secret', line: i + 1, col: (m.index || 0) + 1, message: `High-entropy literal assigned to "${name}".`, snippet: redact(line.trim()), suppressedBecause: 'a 20-byte 0x… value is a public blockchain (EVM) address, not a secret' });
+      continue;
+    }
     if (val.length >= 16 && ent >= cls) findings.push({ ruleId: 'js/high-entropy-secret', line: i + 1, col: (m.index || 0) + 1, message: `High-entropy literal (${ent.toFixed(1)} bits/char) assigned to "${name}".`, snippet: redact(line.trim()) });
   }
 }
@@ -485,7 +621,7 @@ function pathToRegex(p) {
   return new RegExp(`^${esc}(?:/|$)`);
 }
 
-function findAuthGaps(file, li, findings, opts) {
+function findAuthGaps(file, li, findings, opts, suppressed = []) {
   const { flat, code, mask } = file;
   const covered = []; // { re, from }
   let anyGlobal = false;
@@ -508,6 +644,14 @@ function findAuthGaps(file, li, findings, opts) {
     if (pathLit) covered.push({ re: pathToRegex(pathLit[2].replace(/\/$/, '')), from: m.index, method: m[2] });
     else if (rest.some(a => STRICT_GATE.test(code.slice(a.start, a.end)))) { covered.push({ re: /.*/, from: m.index, method: 'use' }); anyGlobal = true; }
   }
+  // a path with a captcha check in one of its chains is a public form (anonymous by design, bot-gated)
+  const captchaPaths = new Set();
+  ROUTE_RE.lastIndex = 0;
+  while ((m = ROUTE_RE.exec(code))) {
+    if (mask[m.index]) continue;
+    const openIdx = m.index + m[0].indexOf('('); const close = matching(flat, openIdx);
+    if (close > 0 && /captcha/i.test(code.slice(openIdx, close))) captchaPaths.add(m[4]);
+  }
   ROUTE_RE.lastIndex = 0;
   while ((m = ROUTE_RE.exec(code))) {
     if (mask[m.index]) continue;
@@ -528,7 +672,9 @@ function findAuthGaps(file, li, findings, opts) {
     if (prefixes.some(pre => routePath === pre || routePath.startsWith(pre.endsWith('/') ? pre : pre + '/'))) continue; // behind a repo-wide auth mount
     if (/^(?:router|\w*Router|routes?)$/i.test(obj) && (anyGlobal || prefixes.length)) continue; // router mounted behind an auth middleware elsewhere
     const line = li.lineOf(m.index);
-    findings.push({ ruleId: 'express/missing-auth', line, col: li.colOf(m.index), message: `${m[2].toUpperCase()} ${routePath || '(dynamic path)'} writes data and no authentication middleware is in its chain.`, snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200) });
+    const f = { ruleId: 'express/missing-auth', line, col: li.colOf(m.index), message: `${m[2].toUpperCase()} ${routePath || '(dynamic path)'} writes data and no authentication middleware is in its chain.`, snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200) };
+    if (captchaPaths.has(routePath)) suppressed.push({ ...f, suppressedBecause: `${routePath} is a public form: one of its route chains checks a captcha` });
+    else findings.push(f);
   }
 }
 

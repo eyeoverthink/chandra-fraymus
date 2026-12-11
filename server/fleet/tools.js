@@ -667,6 +667,8 @@ export function createFleetTools({ workflowStore }) {
           notes: r.notes,
           findings: r.findings.slice(0, 200).map(f => ({ severity: f.severity, rule: f.ruleId, file: f.file, line: f.line, message: f.message })),
           truncated: r.findings.length > 200,
+          // r11 precision pass: dropped findings stay visible with the reason they were dropped
+          suppressed: r.suppressed.slice(0, 100).map(f => ({ rule: f.ruleId, file: f.file, line: f.line, because: f.suppressedBecause })),
           ...(args.sarif === true ? { sarif: r.sarif } : {}),
         };
       },

@@ -5,11 +5,12 @@ import { readdirSync, lstatSync, readFileSync, existsSync } from 'node:fs';
 import { join, relative, sep, resolve, extname, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { analyzeSource, analyzeConfig, authMountPrefixes } from './analyze.js';
+import { prepare, matching } from './lexer.js';
 import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
 import { RULE_BY_ID, SEVERITY_ORDER } from './rules.js';
 
-export const SCANNER_VERSION = '1.0.0';
+export const SCANNER_VERSION = '1.1.0';
 const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
 const CONFIG_EXT = new Set(['.yml', '.yaml', '.env', '.properties', '.ini']);
 const DEFAULT_EXCLUDE_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.nuxt', 'vendor', 'out', '.cache', '.turbo', '.claude', 'test', 'tests', '__tests__', 'spec', 'fixtures', '__fixtures__', 'cypress', 'e2e', '.venv', 'venv', '__pycache__']);
@@ -68,6 +69,59 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
   return { files: out, skipped };
 }
 
+// ---------- precision pass at repo level (r11) ----------
+
+/** A vendored third-party file: under an assets/static/public/third_party folder, very long, with a licence banner. */
+export function vendoredReason(rel, text) {
+  if (!/(?:^|\/)(?:assets|static|public|third[_-]party|external|libs?\/vendor)\//i.test(rel)) return null;
+  const lines = text.split('\n');
+  if (lines.length < 2000) return null;
+  if (!/@license|@author|copyright|\(c\)\s*\d{4}/i.test(lines.slice(0, 30).join('\n'))) return null;
+  return `vendored third-party library (licence banner, ${lines.length} lines, under a static assets folder): check its upstream version with a dependency checker instead`;
+}
+
+const CRED_READ = /(?:cookies\??\.(?:token|session|sid|jwt|auth\w*)|headers\??\.authorization\b|headers\[['"]authorization['"]\]|req\.(?:user|principal)\b|req\.session\??\.user\b)/;
+const REJECTS = /(?:status\s*\(\s*40[13]\s*\)|sendStatus\s*\(\s*40[13]\s*\)|next\s*\(\s*new\s+\w*Error|throw\s+new\s+\w*Error)/;
+
+/** Functions defined in the scanned files: name -> [{ file, body }]. */
+function definitionIndex(texts) {
+  const defs = new Map();
+  const re = /(?:^|[\s;])(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(|(?:^|[\s;])export\s+const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=|(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=/g;
+  for (const [file, text] of texts) {
+    if (text.length > 400_000) continue;
+    let flat = null; let m;
+    re.lastIndex = 0;
+    while ((m = re.exec(text))) {
+      const name = m[1] || m[2] || m[3];
+      flat ||= prepare(text).flat;
+      if (flat[m.index + m[0].length - 1] === '_') continue;   // inside a string
+      const open = flat.indexOf('{', m.index + m[0].length);
+      if (open < 0) continue;
+      const close = matching(flat, open);
+      const body = text.slice(open, close < 0 ? Math.min(text.length, open + 20000) : close + 1);
+      if (!defs.has(name)) defs.set(name, []);
+      defs.get(name).push({ file, body });
+    }
+  }
+  return defs;
+}
+
+/** Why a missing-auth finding is a false positive: a handler named in the route, defined once in the scanned files,
+ *  reads the caller's credential and has a branch that rejects (401/403, next(new Error), throw). */
+function handlerSelfChecks(lineText, defs) {
+  const open = lineText.indexOf('(');
+  if (open < 0) return null;
+  const names = [...new Set([...lineText.slice(open + 1).matchAll(/(?<![\w$])(?:[A-Za-z_$][\w$]*\.)*([A-Za-z_$][\w$]*)\s*(?:\(|,|\)\s*$)/g)].map(m => m[1]))];
+  for (const n of names) {
+    const d = defs.get(n);
+    if (!d || d.length !== 1) continue;                        // unknown or ambiguous name: no claim
+    const { body, file } = d[0];
+    const cred = body.match(CRED_READ);
+    if (cred && REJECTS.test(body) && /\bif\s*\(/.test(body)) return `the route handler ${n} (${file}) reads the caller's credential (${cred[0]}) and rejects requests without one`;
+  }
+  return null;
+}
+
 function semgrepAvailable() {
   try { const r = spawnSync('semgrep', ['--version'], { encoding: 'utf8', timeout: 15000, windowsHide: true }); return r.status === 0 ? r.stdout.trim() : null; } catch { return null; }
 }
@@ -96,6 +150,7 @@ export function scanRepo(root, opts = {}) {
     if (/\.use\s*\(/.test(text)) for (const pre of authMountPrefixes(text)) repoAuthPrefixes.add(pre);
   }
   const findings = [];
+  const suppressed = [];
   let analysed = 0; let failures = 0; let timedOut = false;
   for (const f of files) {
     if (Date.now() - started > budget) { timedOut = true; break; }
@@ -103,9 +158,23 @@ export function scanRepo(root, opts = {}) {
     if (text === undefined) { try { text = readFileSync(f.full, 'utf8'); } catch { continue; } }
     try {
       const list = f.config ? analyzeConfig(f.rel, text) : analyzeSource(f.rel, text, { repoAuthPrefixes: [...repoAuthPrefixes] });
-      for (const x of list) findings.push({ ...x, file: f.rel });
+      const vendored = f.config ? null : vendoredReason(f.rel, text);
+      for (const x of list) (vendored ? suppressed : findings).push({ ...x, file: f.rel, ...(vendored ? { suppressedBecause: vendored } : {}) });
+      for (const x of list.suppressed || []) suppressed.push({ ...x, file: f.rel });
       analysed++;
     } catch (e) { failures++; notes.push(`${f.rel}: analysis failed (${e.message})`); }
+  }
+  // missing-auth: a handler defined in another scanned file that checks the caller itself is not a gap
+  if (findings.some(f => f.ruleId === 'express/missing-auth')) {
+    const defs = definitionIndex(texts);
+    for (let i = findings.length - 1; i >= 0; i--) {
+      const f = findings[i];
+      if (f.ruleId !== 'express/missing-auth') continue;
+      const src = texts.get(f.file); if (!src) continue;
+      const lineText = src.split('\n')[f.line - 1] || '';
+      const why = handlerSelfChecks(lineText, defs);
+      if (why) { suppressed.push({ ...f, suppressedBecause: why }); findings.splice(i, 1); }
+    }
   }
   if (timedOut) notes.push(`time budget of ${budget} ms reached after ${analysed} of ${files.length} files`);
   let depsInfo = { findings: [], skipped: 'dependency check off' };
@@ -118,20 +187,22 @@ export function scanRepo(root, opts = {}) {
   if (opts.semgrep) semgrepInfo = runSemgrep(abs, opts, extraRuns, notes);
   const ended = Date.now();
   // severity + ordering
-  for (const f of findings) f.severity = f.severity || RULE_BY_ID.get(f.ruleId)?.severity || 'medium';
+  for (const f of [...findings, ...suppressed]) f.severity = f.severity || RULE_BY_ID.get(f.ruleId)?.severity || 'medium';
+  if (suppressed.length) notes.push(`${suppressed.length} finding(s) suppressed by the precision pass (constant or server-side source, checked path, public form, vendored file); listed in "suppressed" with reasons`);
   const rank = new Map(SEVERITY_ORDER.map((s, i) => [s, i]));
   findings.sort((a, b) => rank.get(a.severity) - rank.get(b.severity) || a.file.localeCompare(b.file) || a.line - b.line);
   const counts = Object.fromEntries(SEVERITY_ORDER.map(s => [s, 0]));
   const byRule = {};
   for (const f of findings) { counts[f.severity]++; byRule[f.ruleId] = (byRule[f.ruleId] || 0) + 1; }
-  const stats = { root: abs, filesScanned: analysed, filesSkipped: skipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
-  const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns });
-  return { findings, counts, byRule, stats, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes) };
+  suppressed.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  const stats = { root: abs, filesScanned: analysed, suppressed: suppressed.length, filesSkipped: skipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
+  const sarif = toSarif(opts.includeSuppressed ? [...findings, ...suppressed] : findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns });
+  return { findings, suppressed, counts, byRule, stats, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes) };
 }
 
 export function summarize(findings, counts, byRule, stats, notes = []) {
   const lines = [];
-  lines.push(`security.scan: ${findings.length} finding(s) in ${stats.filesScanned} file(s), ${stats.ms} ms`);
+  lines.push(`security.scan: ${findings.length} finding(s) in ${stats.filesScanned} file(s), ${stats.ms} ms${stats.suppressed ? ` (${stats.suppressed} suppressed by the precision pass)` : ''}`);
   lines.push(SEVERITY_ORDER.map(s => `${s} ${counts[s]}`).join('  |  '));
   const top = Object.entries(byRule).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k} x${v}`);
   if (top.length) lines.push(`top rules: ${top.join(', ')}`);

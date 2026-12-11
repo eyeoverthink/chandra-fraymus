@@ -31,6 +31,8 @@ export function toSarif(findings, { root = '', version = '1.0.0', startedAt, end
       }],
       partialFingerprints: { 'primaryLocationLineHash': fingerprint(f) },
       properties: { severity: sev, 'security-severity': String(SEVERITY_SCORE[sev]), ...(f.properties || {}) },
+      // r11 precision pass: a suppressed finding (only with includeSuppressed) carries its reason as a SARIF suppression
+      ...(f.suppressedBecause ? { suppressions: [{ kind: 'external', status: 'accepted', justification: f.suppressedBecause }] } : {}),
     };
   });
   const run = {

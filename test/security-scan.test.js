@@ -43,7 +43,7 @@ const CASES = [
     "app.post('/calc', (req, res) => { const out = eval(req.body.expr); res.json({ out }); });",
     "app.post('/calc', (req, res) => { const out = JSON.parse(req.body.expr); res.json({ out }); });"],
   ['js/code-injection',
-    "const run = ({ body }: Request, res) => { const sandbox = { code: body.code }; vm.runInContext('code', sandbox); };",
+    "const run = ({ body }: Request, res) => { const sandbox = { code: body.code }; vm.runInContext('safeEval(code)', sandbox); };",
     "const run = ({ body }: Request, res) => { vm.runInContext('1 + 1', {}); };"],
   ['js/unsafe-eval',
     "function f(expression) { return eval(expression); }",
