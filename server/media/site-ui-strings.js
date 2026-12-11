@@ -327,19 +327,33 @@ const KO_DIGIT = { 0: 'ㅇ', 1: 'ㄹ', 2: '', 3: 'ㅁ', 4: '', 5: '', 6: 'ㄱ', 
 const JONG = ['', 'ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
 /** The final consonant (batchim) of the last readable character of s: '' (none), 'ㄹ', 'ㄴ', …, or null (unreadable). */
 export function koFinal(s) {
-  const m = /([가-힣]|[A-Za-z]+|\d)[^가-힣A-Za-z\d]*$/u.exec(String(s ?? '').normalize('NFC'));
+  // the last letter or digit run; a Han, Kana, Arabic, Cyrillic … ending is not read (null keeps the written pair)
+  const m = /([\p{L}\p{M}]+|\d+)[^\p{L}\p{M}\d]*$/u.exec(String(s ?? '').normalize('NFC'));
   if (!m) return null;
   const x = m[1];
-  if (/^[가-힣]$/.test(x)) return JONG[(x.charCodeAt(0) - 0xac00) % 28];
-  if (/^\d$/.test(x)) return KO_DIGIT[x];
-  // a Latin word as Korean transcribes its ending: -l → ㄹ (호텔), -m / -n / -ng → ㅁ ㄴ ㅇ, a hard -c / -k / -ck → ㄱ
-  // (클리닉); any other ending takes a vowel in transcription (Aurelia, Praxisnetz → 츠, Smith → 스)
-  const w = x.toLowerCase();
-  if (/(?:ll|l)$/.test(w)) return 'ㄹ';
-  if (/ng$/.test(w)) return 'ㅇ';
-  if (/m$/.test(w)) return 'ㅁ';
-  if (/n$/.test(w)) return 'ㄴ';
-  if (/(?:ck|[^aeiou]c|k)$/.test(w) || /ic$/.test(w)) return 'ㄱ';
+  if (/^\d+$/.test(x)) {
+    // a number as Korean reads it: 3 → 삼, 10 → 십, 100 → 백, 1000 → 천, 0 → 영
+    if (/^0+$/.test(x)) return 'ㅇ';
+    const zeros = x.length - x.replace(/0+$/, '').length;
+    return zeros === 0 ? KO_DIGIT[x.at(-1)] : zeros === 1 ? 'ㅂ' : zeros === 2 ? 'ㄱ' : 'ㄴ';
+  }
+  const last = x.at(-1);
+  if (/[가-힣]/.test(last)) return JONG[(last.charCodeAt(0) - 0xac00) % 28];
+  const w = x.normalize('NFD').replace(/\p{M}/gu, '');
+  if (!/^[A-Za-z]+$/.test(w)) return null;
+  // an acronym is read letter by letter: only L (엘), M (엠), N (엔) and R (알) end in a consonant
+  if (w.length <= 5 && w === w.toUpperCase() && w.length > 1) return { L: 'ㄹ', R: 'ㄹ', M: 'ㅁ', N: 'ㄴ' }[w.at(-1)] || '';
+  // an English word as Korean writes its final sound: -l → ㄹ (호텔, 몰), -m / -n / -ng → ㅁ ㄴ ㅇ, -p / -b → ㅂ (그룹,
+  // 랩), -k / -ck / -c → ㄱ (클리닉, 파크), -t / -d after one short vowel → ㅅ (넷, 랫); -r after a vowel is silent
+  // (센터), and -s, -x, -z, -ch, -sh, -th, -f, -v, -g, -t after a long vowel or consonant take a vowel (스, 츠, 치, 트)
+  const v = w.toLowerCase();
+  if (/le?$/.test(v)) return 'ㄹ';
+  if (/ng$/.test(v)) return 'ㅇ';
+  if (/m$/.test(v)) return 'ㅁ';
+  if (/n$/.test(v)) return 'ㄴ';
+  if (/(?:p|b)$/.test(v) && !/(?:mb|ph)$/.test(v)) return 'ㅂ';
+  if (/(?:ck|k|c)$/.test(v) && !/(?:ch|sc)$/.test(v)) return 'ㄱ';
+  if (/(?:^|[^aeiou])[aeiou][td]$/.test(v)) return 'ㅅ';
   return '';
 }
 /** Resolve "이(가)", "은(는)", "을(를)", "과(와)", "(으)로" written after a word into the particle that word takes. */
@@ -394,3 +408,41 @@ export const FORM_ERRORS = {
   fil: E('Pakisuri ang mga field na ito:', 'Kailangan ang field na ito.', 'Maglagay ng email address gaya ng pangalan@halimbawa.com.', 'Ilagay ang numero ng telepono gamit ang mga digit (puwede ang espasyo, +, ( ) at -).', 'Lagyan ng tsek ang kahong ito para maipadala ang iyong kahilingan.', 'Pumili ng petsa ngayon o mas huli pa.'),
 };
 for (const [code, v] of Object.entries(FORM_ERRORS)) if (UI_EXTRA[code]) Object.assign(UI_EXTRA[code], v);
+
+// ── round 19 review: a visitor code that fits more than one country of the network ───────────────────────────────────
+// The finder never picks a country silently (R19 review: "75001" in a CH / PL / PT / FR network was read as Polish,
+// "4000" as Basel for a Porto visitor). It keeps the usual order and says which countries the code could belong to, with
+// an example of the code written with its country letters ({example}, e.g. "P-4000"). {countries} is an "or" list.
+export const ZIP_AMBIGUOUS = {
+  en: '{zip} could be a postcode in {countries}. Type the country letters first, for example {example}.',
+  fr: '{zip} peut être un code postal de : {countries}. Tapez d’abord les lettres du pays, par exemple {example}.',
+  es: '{zip} puede ser un código postal de {countries}. Escriba primero las letras del país, por ejemplo {example}.',
+  de: '{zip} kann eine Postleitzahl in {countries} sein. Geben Sie zuerst das Länderkennzeichen ein, zum Beispiel {example}.',
+  it: '{zip} può essere un codice postale di {countries}. Scriva prima la sigla del paese, per esempio {example}.',
+  pt: '{zip} pode ser um código postal de {countries}. Escreva primeiro as letras do país, por exemplo {example}.',
+  'pt-BR': '{zip} pode ser um código postal de {countries}. Digite primeiro as letras do país, por exemplo {example}.',
+  nl: '{zip} kan een postcode zijn in {countries}. Typ eerst de landcode, bijvoorbeeld {example}.',
+  da: '{zip} kan være et postnummer i {countries}. Skriv landebogstaverne først, for eksempel {example}.',
+  af: '{zip} kan ’n poskode in {countries} wees. Tik eers die landletters, byvoorbeeld {example}.',
+  el: 'Ο κωδικός {zip} μπορεί να ανήκει σε: {countries}. Πληκτρολογήστε πρώτα τα γράμματα της χώρας, π.χ. {example}.',
+  ht: '{zip} ka yon kòd postal nan {countries}. Tape lèt peyi a anvan, pa egzanp {example}.',
+  vi: '{zip} có thể là mã bưu chính của {countries}. Hãy nhập ký hiệu quốc gia trước, ví dụ {example}.',
+  ko: '{zip}은(는) {countries}의 우편번호일 수 있습니다. 국가 기호를 앞에 붙여 입력하세요. 예: {example}',
+  ja: '{zip} は {countries} の郵便番号の可能性があります。国の記号を先に入力してください（例：{example}）。',
+  zh: '{zip} 可能是 {countries} 的邮政编码。请先输入国家代码，例如 {example}。',
+  'zh-Hant': '{zip} 可能是 {countries} 的郵遞區號。請先輸入國家代碼，例如 {example}。',
+  ar: 'قد يكون {zip} رمزًا بريديًا في {countries}. اكتب رمز البلد أولًا، مثل {example}.',
+  sw: '{zip} inaweza kuwa msimbo wa posta wa {countries}. Andika kwanza herufi za nchi, kwa mfano {example}.',
+  tr: '{zip}, {countries} posta kodu olabilir. Önce ülke harflerini yazın, örneğin {example}.',
+  is: '{zip} gæti verið póstnúmer í {countries}. Sláðu fyrst inn landsstafina, t.d. {example}.',
+  ms: '{zip} mungkin poskod di {countries}. Taip huruf negara dahulu, contohnya {example}.',
+  id: '{zip} bisa jadi kode pos di {countries}. Ketik huruf negaranya dulu, misalnya {example}.',
+  th: '{zip} อาจเป็นรหัสไปรษณีย์ของ {countries} โปรดพิมพ์อักษรประเทศนำหน้า เช่น {example}',
+  pl: '{zip} może być kodem pocztowym w kraju: {countries}. Wpisz najpierw litery kraju, np. {example}.',
+  uk: '{zip} може бути поштовим індексом у {countries}. Спершу введіть літери країни, наприклад {example}.',
+  hi: '{zip} {countries} का पिन/पोस्टकोड हो सकता है। पहले देश के अक्षर लिखें, जैसे {example}।',
+  ka: '{zip} შეიძლება იყოს საფოსტო კოდი ქვეყანაში: {countries}. ჯერ ჩაწერეთ ქვეყნის ასოები, მაგალითად {example}.',
+  ru: '{zip} может быть почтовым индексом в {countries}. Сначала введите буквы страны, например {example}.',
+  fil: 'Maaaring postcode ang {zip} sa {countries}. I-type muna ang mga titik ng bansa, halimbawa {example}.',
+};
+for (const [code, v] of Object.entries(ZIP_AMBIGUOUS)) { if (UI_EXTRA[code]) UI_EXTRA[code].zipAmbiguous = v; if (FORM_ERRORS[code]) FORM_ERRORS[code].zipAmbiguous = v; }

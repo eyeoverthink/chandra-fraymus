@@ -180,7 +180,9 @@ function reviewList(slug) {
 const REVIEW_GROUP_MIN = 3;
 function groupReview(out) {
   const listOf = path => { const m = /^(.*)\[\d+\]$/.exec(path || ''); return m ? m[1] : null; };
-  const keyOf = (r, f) => (r.collection === 'site' ? (listOf(r.path) == null ? null : `site|${listOf(r.path)}|${f}`) : `${r.collection}|${r.path || ''}|${f}`);
+  // a list item (path ending in [n]) groups with its siblings in the same document; a whole collection item (path '')
+  // groups with the other items of its collection (clinics, providers)
+  const keyOf = (r, f) => (listOf(r.path) != null ? `${r.collection}|${r.id}|${listOf(r.path)}|${f}` : r.collection === 'site' ? null : `${r.collection}||${r.path || ''}|${f}`);
   const by = new Map();
   for (const r of out) if (r.kind === 'placeholder') for (const f of r.fields) { const k = keyOf(r, f); if (k == null) continue; if (!by.has(k)) by.set(k, []); by.get(k).push(r); }
   const big = [...by].filter(([, rs]) => rs.length >= REVIEW_GROUP_MIN);
@@ -195,7 +197,7 @@ function groupReview(out) {
   for (const [k, rs] of big) {
     const field = k.slice(k.lastIndexOf('|') + 1);
     const items = rs.map(r => ({ collection: r.collection, id: r.id, path: r.path, label: r.label }));
-    kept.push({ collection: rs[0].collection, id: null, path: rs[0].collection === 'site' ? listOf(rs[0].path) : rs[0].path, kind: 'placeholder', group: true, field, fields: [field], items, label: `${items.length} items: ${items.map(x => x.label || x.id).join(', ')}` });
+    kept.push({ collection: rs[0].collection, id: listOf(rs[0].path) != null ? rs[0].id : null, path: listOf(rs[0].path) ?? rs[0].path, kind: 'placeholder', group: true, field, fields: [field], items, label: `${items.length} items: ${items.map(x => x.label || x.id).join(', ')}` });
   }
   out.splice(0, out.length, ...kept);
   return out;
@@ -243,7 +245,8 @@ export function confirmPlaceholder(slug, { collection, id, path = '', field = nu
   if (Array.isArray(many)) {
     if (!many.length || many.length > 500) throw err('items must list 1 to 500 { collection, id, path } entries');
     if (!field) throw err('a grouped confirm names the field (e.g. "hours")');
-    const done = many.map(x => confirmPlaceholder(slug, { collection: x?.collection, id: x?.id, path: x?.path || '', field }, { by }).confirmed);
+    // all or nothing (round 19 review): one item that cannot be confirmed rolls every other back
+    const done = db.transaction(() => many.map(x => confirmPlaceholder(slug, { collection: x?.collection, id: x?.id, path: x?.path || '', field }, { by }).confirmed))();
     return { confirmed: done, field, by: String(by || 'local').slice(0, 120) };
   }
   const r = siteRow(slug);
@@ -255,6 +258,7 @@ export function confirmPlaceholder(slug, { collection, id, path = '', field = nu
     // round 8: what a person confirmed is remembered (node.confirmed), so a confirmed sample's claims (a spa, a
     // service) count as the business's own and claimProblems no longer refuses them
     const was = node.placeholder;
+    if (field === '*') field = null;
     if (field && Array.isArray(node.placeholder)) { node.placeholder = node.placeholder.filter(f => f !== field); if (!node.placeholder.length) delete node.placeholder; }
     else delete node.placeholder;
     const fields = field ? [field] : was === true ? true : Array.isArray(was) ? was : true;

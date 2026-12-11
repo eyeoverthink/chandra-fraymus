@@ -1,3 +1,4 @@
+import { domainToUnicode } from 'node:url';
 // Round 19 (2026-12-11): a form on a public site may only post to a public https host.
 //
 // The R19 audit published a clinic site whose request form posted to https://127.0.0.1:8787/api/admin: every visitor's
@@ -45,6 +46,8 @@ function v6Problem(w) {
   // IPv4-mapped ::ffff:a.b.c.d, IPv4-compatible ::a.b.c.d, IPv4-translated ::ffff:0:a.b.c.d
   if (w.slice(0, 5).every(x => x === 0) && (w[5] === 0xffff || w[5] === 0)) { const p = v4Problem(embedded(6, 7)); return p ? `${p}, as an IPv4 address inside IPv6` : null; }
   if (w.slice(0, 4).every(x => x === 0) && w[4] === 0xffff && w[5] === 0) { const p = v4Problem(embedded(6, 7)); return p ? `${p}, as an IPv4 address inside IPv6` : null; }
+  // round 19 review: the local-use NAT64 prefix 64:ff9b:1::/48 (RFC 8215) only exists inside an operator's network
+  if (w[0] === 0x64 && w[1] === 0xff9b && w[2] === 1) return 'local-use NAT64 (64:ff9b:1::/48)';
   if (w[0] === 0x64 && w[1] === 0xff9b && w.slice(2, 6).every(x => x === 0)) { const p = v4Problem(embedded(6, 7)); return p ? `${p}, through NAT64` : null; }
   if (w[0] === 0x2002) { const p = v4Problem(embedded(1, 2)); return p ? `${p}, through 6to4` : null; }
   if ((w[0] & 0xfe00) === 0xfc00) return 'unique local (fc00::/7, private)';
@@ -55,6 +58,13 @@ function v6Problem(w) {
   if (w[0] === 0x0100 && w.slice(1, 4).every(x => x === 0)) return 'discard-only (100::/64)';
   return null;
 }
+// round 19 review: special-use and reserved names (RFC 2606, 6761, 6762, 7686, 8375, 9476, ICANN .internal): none of
+// them reaches a public receiver; and the wildcard-DNS helpers that answer with whatever address the name spells
+// (127.0.0.1.nip.io, *.localtest.me → 127.0.0.1), which a public form must never post to
+const RESERVED_NAMES = [['test', 'reserved test name (.test)'], ['example', 'reserved documentation name (.example)'], ['invalid', 'reserved name that never resolves (.invalid)'], ['onion', 'Tor-only name (.onion)'], ['alt', 'non-DNS name (.alt)'], ['arpa', 'infrastructure name (.arpa)']];
+const DNS_HELPERS = ['nip.io', 'sslip.io', 'xip.io', 'localtest.me', 'lvh.me', 'vcap.me', 'lacolhost.com'];
+// letters that look like Latin ones (Cyrillic, Greek), so an IDN spelling of localhost is caught too
+const CONFUSABLE = { '\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p', '\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u0456': 'i', '\u0458': 'j', '\u0455': 's', '\u04bb': 'h', '\u03bf': 'o', '\u03b1': 'a', '\u03b9': 'i', '\u03ba': 'k', '\u03bd': 'v', '\u03c4': 't', '\u217c': 'l', '\u04cf': 'l' };
 const PRIVATE_NAMES = [['localhost', 'loopback name'], ['local', 'mDNS name (.local, never on the public internet)'], ['internal', 'internal name (.internal)'], ['intranet', 'internal name'], ['lan', 'local network name (.lan)'], ['home.arpa', 'home network name (.home.arpa)'], ['corp', 'internal name (.corp)'], ['localdomain', 'loopback name']];
 
 /**
@@ -69,13 +79,18 @@ export function publicUrlProblem(url, field = 'url') {
   let u; try { u = new URL(raw); } catch { return `${head} (${JSON.stringify(raw.slice(0, 120))} is not an absolute URL)`; }
   if (u.protocol !== 'https:') return `${head}: ${u.protocol} is refused (${u.protocol === 'http:' ? 'visitors’ data would travel unencrypted' : 'a form can only post to an https:// receiver'})`;
   if (u.username || u.password) return `${head}: it carries a user name or password (${u.host})`;
-  const host = u.hostname.replace(/\.$/, '').toLowerCase();
+  const host = u.hostname.replace(/\.+$/, '').toLowerCase();
   const say = what => `${head}: the host ${u.hostname} is ${what}, so the form would send visitors' details to their own device or network instead of your receiver. Use the receiver's public https address.`;
   if (host.startsWith('[')) { const w = v6words(host); if (!w) return say('not a valid IPv6 address'); const p = v6Problem(w); return p ? say(p) : null; }
   const n = v4num(host);
   if (n != null) { const p = v4Problem(n); return p ? say(p) : null; }
   if (/^[\d.]+$/.test(host) || /^0x/i.test(host)) return say('not a valid address');
   for (const [suffix, what] of PRIVATE_NAMES) if (host === suffix || host.endsWith(`.${suffix}`)) return say(`a ${what}`);
+  for (const [suffix, what] of RESERVED_NAMES) if (host === suffix || host.endsWith(`.${suffix}`)) return say(`a ${what}`);
+  for (const h of DNS_HELPERS) if (host === h || host.endsWith(`.${h}`)) return say(`a wildcard-DNS helper (${h}) that answers with a local or arbitrary address`);
+  let uni = host; try { uni = domainToUnicode(host) || host; } catch { /* keep the ASCII form */ }
+  const skeleton = [...uni.normalize('NFKC')].map(ch => CONFUSABLE[ch] || ch).join('');
+  if (skeleton.split('.').some(l => l === 'localhost')) return say('a look-alike spelling of localhost');
   if (!host.includes('.')) return say('a single-label name that only resolves on a local network');
   return null;
 }

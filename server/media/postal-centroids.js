@@ -276,24 +276,47 @@ export const NATIONAL_POSTAL = {
   // veh is the country letter people write before a code ("D-10117", "A-1010")
   DE: { label: 'Germany: Leitregionen, Berlin by 3-digit district (approximate)', unit: 'km', pattern: '^\\d{5}$', lo: '01001', hi: '99998', veh: 'D', prefixes: parsePrefixes(DE) },
   AT: { label: 'Austria: Postleitzahl regions by first two digits, Vienna by district (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', lo: '1010', hi: '9992', veh: 'A', prefixes: parsePrefixes(AT) },
-  PT: { veh: 'P', label: 'Portugal: CP4 districts in Lisbon and Porto, else 2-digit regions (approximate)', unit: 'km', pattern: '^\\d{4}(-?\\d{3})?$', full: '^\\d{4}-?\\d{3}$', prefixes: parsePrefixes(PT) },
+  PT: { veh: 'P', lo: '1000001', hi: '9980999', label: 'Portugal: CP4 districts in Lisbon and Porto, else 2-digit regions (approximate)', unit: 'km', pattern: '^\\d{4}(-?\\d{3})?$', full: '^\\d{4}-?\\d{3}$', prefixes: parsePrefixes(PT) },
   // round 8: alpha tables are read by outward code, then by area letters (GB); the others by their digit prefix
-  GB: { label: 'United Kingdom: postcode areas, Manchester by district (approximate)', unit: 'km', pattern: '^[A-Z]{1,2}\\d[A-Z\\d]?(\\d[A-Z]{2})?$', full: '^[A-Z]{1,2}\\d[A-Z\\d]?\\d[A-Z]{2}$', prefixes: parseKeys(GB), alpha: true },
-  BR: { label: 'Brazil: CEP sub-regions by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}(-?\\d{3})?$', full: '^\\d{5}-?\\d{3}$', prefixes: parseKeys(BR) },
-  KR: { label: 'South Korea: postal zones by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parseKeys(KR) },
+  GB: { veh: 'GB', label: 'United Kingdom: postcode areas, Manchester by district (approximate)', unit: 'km', pattern: '^[A-Z]{1,2}\\d[A-Z\\d]?(\\d[A-Z]{2})?$', full: '^[A-Z]{1,2}\\d[A-Z\\d]?\\d[A-Z]{2}$', prefixes: parseKeys(GB), alpha: true },
+  BR: { veh: 'BR', lo: '01000000', hi: '99999999', label: 'Brazil: CEP sub-regions by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}(-?\\d{3})?$', full: '^\\d{5}-?\\d{3}$', prefixes: parseKeys(BR) },
+  KR: { veh: 'ROK', lo: '01000', hi: '63644', label: 'South Korea: postal zones by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parseKeys(KR) },
   // round 9: hand-built approximations (see the SG / CH note above)
-  SG: { label: 'Singapore: postal sectors by first two digits, at their district centre (hand-built approximation)', unit: 'km', pattern: '^\\d{6}$', prefixes: parsePrefixes(SG) },
-  CH: { veh: 'CH', label: 'Switzerland: PLZ areas by first two digits, at their main town (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', prefixes: parsePrefixes(CH) },
+  SG: { veh: 'SGP', lo: '010000', hi: '829999', label: 'Singapore: postal sectors by first two digits, at their district centre (hand-built approximation)', unit: 'km', pattern: '^\\d{6}$', prefixes: parsePrefixes(SG) },
+  CH: { veh: 'CH', lo: '1000', hi: '9658', label: 'Switzerland: PLZ areas by first two digits, at their main town (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', prefixes: parsePrefixes(CH) },
   // round 11: hand-built approximations (see the TH / PL note above)
-  TH: { label: 'Thailand: postcodes, Bangkok by district and other areas by province (hand-built approximation)', unit: 'km', pattern: '^\\d{5}$', prefixes: parsePrefixes(TH) },
-  PL: { veh: 'PL', label: 'Poland: postal codes, Kraków by district and other areas by first two digits (hand-built approximation)', unit: 'km', pattern: '^\\d{2}-?\\d{3}$', prefixes: parsePrefixes(PL) },
+  TH: { veh: 'T', lo: '10000', hi: '96220', label: 'Thailand: postcodes, Bangkok by district and other areas by province (hand-built approximation)', unit: 'km', pattern: '^\\d{5}$', prefixes: parsePrefixes(TH) },
+  PL: { veh: 'PL', lo: '00001', hi: '99440', label: 'Poland: postal codes, Kraków by district and other areas by first two digits (hand-built approximation)', unit: 'km', pattern: '^\\d{2}-?\\d{3}$', prefixes: parsePrefixes(PL) },
+};
+/**
+ * Round 19 review: whether a code is inside the table's range of codes in use (lo / hi, digits only; a short form such as
+ * a Portuguese CP4 "4000" is compared with the same number of leading digits). PL "00-000" / "99-999", PT "9999-999",
+ * CH "0999", DE "99999" are refused. Tables without lo / hi (GB) accept any code of their pattern.
+ */
+export function inRange(t, code) {
+  if (!t?.lo) return true;
+  const d = String(code ?? '').replace(/\D/g, '');
+  if (!d || d.length > t.lo.length) return false;
+  return d >= t.lo.slice(0, d.length) && d <= t.hi.slice(0, d.length);
+}
+// Round 19 review: postcode formats (after spaces are removed) and the country letters written before a code, for clinic
+// countries with no bundled table. The finder uses them only to notice that a visitor's code could belong to more than
+// one country of the network (R19 review: "75001" in a CH / PL / PT / FR network was read as Polish); it never places a
+// clinic with them. A country missing here cannot make a code ambiguous.
+export const POSTAL_FORMATS = {
+  FR: ['^\\d{5}$', 'F'], ES: ['^\\d{5}$', 'E'], IT: ['^\\d{5}$', 'I'], NL: ['^\\d{4}[A-Z]{2}$', 'NL'], BE: ['^\\d{4}$', 'B'], LU: ['^(L-)?\\d{4}$', 'L'], DK: ['^\\d{4}$', 'DK'],
+  NO: ['^\\d{4}$', 'N'], SE: ['^\\d{5}$', 'S'], FI: ['^\\d{5}$', 'FIN'], CZ: ['^\\d{5}$', 'CZ'], SK: ['^\\d{5}$', 'SK'], HU: ['^\\d{4}$', 'H'], SI: ['^\\d{4}$', 'SLO'],
+  HR: ['^\\d{5}$', 'HR'], GR: ['^\\d{5}$', 'GR'], LI: ['^\\d{4}$', 'FL'], UA: ['^\\d{5}$', 'UA'], TR: ['^\\d{5}$', 'TR'], RO: ['^\\d{6}$', 'RO'], BG: ['^\\d{4}$', 'BG'],
+  US: ['^\\d{5}(-?\\d{4})?$', 'USA'], MX: ['^\\d{5}$', 'MEX'], IN: ['^\\d{6}$', 'IND'], JP: ['^\\d{3}-?\\d{4}$', 'J'], PE: ['^\\d{5}$', 'PE'], AR: ['^[A-Z]?\\d{4}([A-Z]{3})?$', 'RA'],
+  AU: ['^\\d{4}$', 'AUS'], NZ: ['^\\d{4}$', 'NZ'], ZA: ['^\\d{4}$', 'ZA'], IL: ['^\\d{7}$', 'IL'], CN: ['^\\d{6}$', 'CN'], TW: ['^\\d{3}(\\d{2,3})?$', 'RC'], VN: ['^\\d{6}$', 'VN'],
+  ID: ['^\\d{5}$', 'RI'], MY: ['^\\d{5}$', 'MAL'], PH: ['^\\d{4}$', 'RP'], IS: ['^\\d{3}$', 'IS'], EE: ['^\\d{5}$', 'EST'], LV: ['^(LV-)?\\d{4}$', 'LV'], LT: ['^(LT-)?\\d{5}$', 'LT'],
 };
 /** A postcode's point in a national table: its longest known prefix, or null (also null when the code is not that country's format). */
 export function nationalLookup(country, code) {
   const t = NATIONAL_POSTAL[String(country || '').toUpperCase()];
   const k = String(code ?? '').toUpperCase().replace(/\s+/g, '');
   if (!t || !new RegExp(t.pattern).test(k)) return null;
-  if (t.lo && /^\d+$/.test(k) && k.length === t.lo.length && (k < t.lo || k > t.hi)) return null;
+  if (!inRange(t, k)) return null;
   if (t.alpha) { const out = k.length > 4 ? k.slice(0, -3) : k; return t.prefixes[out] || t.prefixes[out.replace(/\d.*$/, '')] || null; }
   const digits = k.replace(/\D/g, '');
   for (let n = digits.length; n > 0; n--) if (t.prefixes[digits.slice(0, n)]) return t.prefixes[digits.slice(0, n)];
