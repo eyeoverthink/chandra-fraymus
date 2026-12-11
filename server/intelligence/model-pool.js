@@ -102,6 +102,8 @@ export function pinnedWaitMs(env = process.env, timeoutMs = 180_000) {
   if (raw !== undefined && raw !== '' && Number.isFinite(v) && v >= 0) return Math.min(v, 30 * 60_000);
   return Math.min(30 * 60_000, Math.max(120_000, Number(timeoutMs) || 0));
 }
+// HTTP 429 from a machine that serves one generation at a time (a phone running LocalMind's Local API): it is busy, not broken
+const isBusy429 = e => /^Ollama 429[: ]/.test(String(e?.message ?? ''));
 const isNotFound = e => /model ["']?[^"'\s]*["']? not found|not found, try pulling/i.test(String(e?.message ?? ''));
 
 const parsed = parseHosts(process.env.MODEL_HOSTS, { fallbackRemote: process.env.FLEET_REMOTE_MODEL });
@@ -441,6 +443,12 @@ export async function runOnPool({ model = null, priority = 'goal', label = 'mode
         if (!s.modelsAt) s.modelsAt = now();
         s.checkedAt = 0; ctxCache.clear();
         tried.push({ name: h.name, why: `${c.model} is not installed there` });
+        continue;
+      }
+      // 429: the machine answered, it is just occupied. Go to the next machine; do not rest it or count a failure.
+      if (!h.local && isBusy429(e)) {
+        stats.busyNotDown = (stats.busyNotDown || 0) + 1;
+        tried.push({ name: h.name, why: 'busy (HTTP 429)' });
         continue;
       }
       // a timeout on a machine that still answers, with the model not resident there, is a model loading, not a dead
