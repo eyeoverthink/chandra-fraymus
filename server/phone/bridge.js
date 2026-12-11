@@ -3,14 +3,20 @@
  * listener, modelled on the NOMAD bridge (server/media/nomad-bridge.js):
  *   - bound ONLY to this PC's tailnet address (100.64.0.0/10) or PHONE_BRIDGE_BIND if that is private; never 0.0.0.0
  *     or ::; port PHONE_BRIDGE_PORT (default 8798); off unless PHONE_BRIDGE=1;
+ *   - the bind must be an IP literal: 100.64.0.0/10, RFC 1918, loopback or IPv6 ULA (fc00::/7), never an unspecified
+ *     address in any spelling, and (loopback aside) an address this machine actually has;
  *   - serves only POST /mcp (query string ignored); every other path or method gets a bare 404;
+ *   - the phone token is checked on the headers before any body is read: no valid phone token is a 401 and the
+ *     request is dropped unread (the MCP handler checks again);
  *   - bodies are counted as they arrive and refused with 413 past 15 MB, never buffered beyond the limit;
  *   - refusals (not_found, too_large, bad_json, unauthorized) are counted and recorded in the ledger as
  *     'phone.refused' with the reason and the remote address only — never a token or a body.
  * Plain node:http; the handler gets a tiny Express-style response (status/json/end).
  */
 import http from 'node:http';
-import { classifyHost } from '../fraymus-os/registry.js';
+import net from 'node:net';
+import os from 'node:os';
+import { verifyPhoneToken } from '../mcp/auth.js';
 import { tailnetAddress } from '../media/nomad-bridge.js';
 import { createPhoneMcpHandler } from './mcp.js';
 import { startPhoneProcessor, stopPhoneProcessor } from './process.js';
@@ -19,15 +25,59 @@ export const MAX_BODY_BYTES = 15 * 1024 * 1024;
 const DEFAULT_PORT = 8798;
 const clip = (s, n) => String(s ?? '').slice(0, n);
 
-export function phoneBridgeConfig(env = process.env, { ifaces } = {}) {
+/** An IP literal as { v, bytes }, or null (hostnames, zone ids and anything else are not IP literals). */
+export function ipBytes(addr) {
+  let a = String(addr ?? '');   // no trimming: the exact string is what listen() would get
+  if (a.startsWith('[') && a.endsWith(']')) a = a.slice(1, -1);
+  if (!a || a.includes('%')) return null;
+  const v = net.isIP(a);
+  if (v === 4) return { v: 4, bytes: a.split('.').map(Number) };
+  if (v !== 6) return null;
+  let h;
+  try { h = new URL(`http://[${a}]`).hostname.slice(1, -1); } catch { return null; }   // normalises; mapped v4 becomes hex
+  const halves = h.split('::');
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length > 1 && halves[1] ? halves[1].split(':') : [];
+  const groups = [...left, ...Array(halves.length > 1 ? 8 - left.length - right.length : 0).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const bytes = [];
+  for (const g of groups) { const n = parseInt(g, 16); bytes.push(n >> 8, n & 0xff); }
+  return { v: 6, bytes };
+}
+
+const sameIp = (x, y) => x.v === y.v && x.bytes.every((b, i) => b === y.bytes[i]);
+
+/** Why this bind is refused, or null when it is a private IP literal this machine has. */
+export function bindProblem(bind, ifaces = os.networkInterfaces()) {
+  const ip = ipBytes(bind);
+  const no = (why) => `refusing to listen on ${bind}: ${why}`;
+  if (!ip) return no('not an IP address (a private or tailnet IP literal is required)');
+  const b = ip.bytes;
+  const zero = (from, to) => b.slice(from, to).every(x => x === 0);
+  if (zero(0, b.length) || (ip.v === 6 && zero(0, 10) && b[10] === 0xff && b[11] === 0xff && zero(12, 16))) return no('unspecified address (every interface)');
+  const loopback = ip.v === 4 ? b[0] === 127 : (zero(0, 15) && b[15] === 1);
+  const priv = ip.v === 4
+    ? (b[0] === 100 && b[1] >= 64 && b[1] <= 127) || b[0] === 10 || (b[0] === 172 && b[1] >= 16 && b[1] <= 31) || (b[0] === 192 && b[1] === 168)
+    : (b[0] & 0xfe) === 0xfc;
+  if (!loopback && !priv) return no('only a tailnet, private (RFC 1918 / ULA) or loopback address');
+  if (loopback) return null;
+  for (const list of Object.values(ifaces || {})) for (const a of list || []) {
+    const mine = ipBytes(a.address);
+    if (mine && sameIp(mine, ip)) return null;
+  }
+  return no('this machine has no such address');
+}
+
+export function phoneBridgeConfig(env = process.env, { ifaces = os.networkInterfaces() } = {}) {
   const problems = [];
   const port = Number(env.PHONE_BRIDGE_PORT) || DEFAULT_PORT;
   const bind = env.PHONE_BRIDGE_BIND || tailnetAddress(ifaces);
   if (env.PHONE_BRIDGE !== '1') problems.push('PHONE_BRIDGE is not 1');
   if (!bind) problems.push('no tailnet address on this machine (set PHONE_BRIDGE_BIND)');
-  else if (bind === '0.0.0.0' || bind === '::' || !['private', 'local'].includes(classifyHost(bind))) problems.push(`refusing to listen on ${bind}: only a private or tailnet address`);
+  else { const p = bindProblem(bind, ifaces); if (p) problems.push(p); }
   if (!Number.isInteger(port) || port < 1 || port > 65535) problems.push(`PHONE_BRIDGE_PORT ${clip(env.PHONE_BRIDGE_PORT, 20)} is not a port`);
-  return { on: problems.length === 0, bind: bind || null, port, problems };
+  const ip = bind ? ipBytes(bind) : null;
+  return { on: problems.length === 0, bind: ip && bind.startsWith('[') ? bind.slice(1, -1) : (bind || null), port, problems };
 }
 
 const stats = { requests: 0, refused: 0, startedAt: null, lastError: null };
@@ -42,11 +92,13 @@ function adaptResponse(res, onStatus) {
     status(c) { code = c; onStatus(c); return a; },
     setHeader(k, v) { res.setHeader(k, v); return a; },
     json(obj) {
+      if (res.writableEnded) return a;   // a second answer is ignored
       if (!res.headersSent) res.writeHead(code, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(obj));
       return a;
     },
     end(b) {
+      if (res.writableEnded) return a;
       if (!res.headersSent) res.writeHead(code);
       res.end(b);
       return a;
@@ -56,8 +108,10 @@ function adaptResponse(res, onStatus) {
 }
 
 /** The listener's request handler on a fresh http.Server (not listening). */
-export function createPhoneBridgeServer({ handler = createPhoneMcpHandler(), record = defaultRecord } = {}) {
-  return http.createServer((req, res) => {
+export const BRIDGE_TIMEOUTS = { requestTimeout: 60_000, headersTimeout: 15_000, maxConnections: 16, timeout: 120_000 };
+
+export function createPhoneBridgeServer({ handler = createPhoneMcpHandler(), record = defaultRecord, verify = verifyPhoneToken } = {}) {
+  const srv = http.createServer((req, res) => {
     stats.requests++;
     let refused = false;
     const refuse = (reason) => {
@@ -72,8 +126,18 @@ export function createPhoneBridgeServer({ handler = createPhoneMcpHandler(), rec
     const path = String(req.url || '').split('?')[0];
     if (req.method !== 'POST' || path !== '/mcp') {
       refuse('not_found');
-      req.resume();
-      res.writeHead(404).end();
+      res.writeHead(404, { Connection: 'close' });
+      res.end(() => req.destroy());   // the body (if any) is never read
+      return;
+    }
+
+    // the phone token is checked on the headers, before a single body byte is read
+    let principal = null;
+    try { principal = verify(req.headers.authorization); } catch { principal = null; }
+    if (!principal || !principal.tokenId) {
+      refuse('unauthorized');
+      res.writeHead(401, { 'Content-Type': 'application/json', Connection: 'close' });
+      res.end(JSON.stringify({ error: 'unauthorized' }), () => req.destroy());
       return;
     }
 
@@ -114,6 +178,11 @@ export function createPhoneBridgeServer({ handler = createPhoneMcpHandler(), rec
       if (!res.writableEnded) res.end();
     });
   });
+  srv.requestTimeout = BRIDGE_TIMEOUTS.requestTimeout;   // the whole request must arrive within 60 s
+  srv.headersTimeout = BRIDGE_TIMEOUTS.headersTimeout;
+  srv.maxConnections = BRIDGE_TIMEOUTS.maxConnections;
+  srv.timeout = BRIDGE_TIMEOUTS.timeout;                 // idle socket
+  return srv;
 }
 
 export function startPhoneBridge(env = process.env) {

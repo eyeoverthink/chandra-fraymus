@@ -8,9 +8,15 @@ import { migrateWorkspaces } from '../server/db-migrate.js';
 migrateWorkspaces(db);
 import { createPhoneToken } from '../server/mcp/auth.js';
 import { createPhoneMcpHandler } from '../server/phone/mcp.js';
-import { phoneBridgeConfig, createPhoneBridgeServer, getPhoneBridgeStatus, startPhoneBridge, stopPhoneBridge } from '../server/phone/bridge.js';
+import { phoneBridgeConfig, createPhoneBridgeServer, getPhoneBridgeStatus, startPhoneBridge, stopPhoneBridge, BRIDGE_TIMEOUTS } from '../server/phone/bridge.js';
 
-const TAIL = { tailscale: [{ family: 'IPv4', address: '100.101.102.103' }], lo: [{ family: 'IPv4', address: '127.0.0.1' }] };
+const TAIL = {
+  tailscale: [{ family: 'IPv4', address: '100.101.102.103' }],
+  eth: [{ family: 'IPv4', address: '192.168.1.5' }, { family: 'IPv6', address: 'fd12:3456::5' }],
+  lo: [{ family: 'IPv4', address: '127.0.0.1' }, { family: 'IPv6', address: '::1' }],
+};
+const ALLOW = () => ({ tokenId: 'test-token', userId: 'local' });
+const GOOD = (h) => (h === 'Bearer good' ? ALLOW() : null);
 const NONE = { lo: [{ family: 'IPv4', address: '127.0.0.1' }] };
 
 async function listen(server) {
@@ -31,7 +37,16 @@ test('config: off by default; refuses 0.0.0.0, :: and public binds; default port
   assert.equal(phoneBridgeConfig({ PHONE_BRIDGE: '1', PHONE_BRIDGE_PORT: '9001' }, { ifaces: TAIL }).port, 9001);
   assert.equal(phoneBridgeConfig({ PHONE_BRIDGE: '1', PHONE_BRIDGE_BIND: '192.168.1.5' }, { ifaces: TAIL }).on, true);
 
-  for (const bind of ['0.0.0.0', '::', '8.8.8.8', '1.1.1.1']) {
+  // private IP literals this machine has, and loopback
+  for (const bind of ['192.168.1.5', 'fd12:3456::5', '[fd12:3456::5]', '127.0.0.1', '::1', '[::1]']) {
+    const c = phoneBridgeConfig({ PHONE_BRIDGE: '1', PHONE_BRIDGE_BIND: bind }, { ifaces: TAIL });
+    assert.equal(c.on, true, `${bind}: ${c.problems}`);
+  }
+  assert.equal(phoneBridgeConfig({ PHONE_BRIDGE: '1', PHONE_BRIDGE_BIND: '[::1]' }, { ifaces: TAIL }).bind, '::1');
+  // unspecified in every spelling, hostnames, public, link-local, zone ids, and private addresses this machine lacks
+  for (const bind of ['0.0.0.0', '::', '::0', '0::0', '[::]', '0:0:0:0:0:0:0:0', '::ffff:0.0.0.0', '[::ffff:0:0]',
+    '8.8.8.8', '1.1.1.1', '2001:4860:4860::8888', 'fe80::1', 'fe80::1%eth0', '::ffff:192.168.1.5', '169.254.1.1',
+    'chandra.local', 'fraymus-home.lan', 'fraymus-home', 'localhost', '10.0.0.9', '192.168.1.6', 'fd12:3456::6', '100.64.0.1']) {
     const c = phoneBridgeConfig({ PHONE_BRIDGE: '1', PHONE_BRIDGE_BIND: bind }, { ifaces: TAIL });
     assert.equal(c.on, false, bind);
     assert.ok(c.problems.some(p => p.includes(bind)), bind);
@@ -44,7 +59,7 @@ test('config: off by default; refuses 0.0.0.0, :: and public binds; default port
 test('only POST /mcp; anything else is a bare 404 with no body', async () => {
   let reached = 0;
   const handler = async (_req, res) => { reached++; res.status(200).json({ ok: true }); };
-  const s = await listen(createPhoneBridgeServer({ handler, record: () => {} }));
+  const s = await listen(createPhoneBridgeServer({ handler, record: () => {}, verify: ALLOW }));
   try {
     for (const [method, path] of [['GET', '/mcp'], ['POST', '/api/fleet/approvals/x'], ['GET', '/'], ['POST', '/mcp/'], ['PUT', '/mcp']]) {
       const r = await fetch(s.base + path, { method, ...(method !== 'GET' ? { body: '{}' } : {}) });
@@ -63,7 +78,7 @@ test('only POST /mcp; anything else is a bare 404 with no body', async () => {
 test('bodies over 15 MB are refused with 413 before parsing', async () => {
   let reached = 0;
   const handler = async (_req, res) => { reached++; res.status(200).json({}); };
-  const s = await listen(createPhoneBridgeServer({ handler, record: () => {} }));
+  const s = await listen(createPhoneBridgeServer({ handler, record: () => {}, verify: ALLOW }));
   try {
     const big = Buffer.alloc(15 * 1024 * 1024 + 10, 0x61);
     let status;
@@ -98,7 +113,7 @@ test('refusals are counted and recorded (ledger "phone.refused" with reason and 
     return res.status(200).json({ ok: true });
   };
   const before = getPhoneBridgeStatus().refused;
-  const s = await listen(createPhoneBridgeServer({ handler, record }));
+  const s = await listen(createPhoneBridgeServer({ handler, record, verify: GOOD }));
   try {
     const r404 = await fetch(s.base + '/nope');
     assert.equal(r404.status, 404);
@@ -108,7 +123,7 @@ test('refusals are counted and recorded (ledger "phone.refused" with reason and 
     const r400 = await fetch(s.base + '/mcp', { method: 'POST', body: '{not json', headers: { authorization: 'Bearer good' } });
     assert.equal(r400.status, 400);
     assert.deepEqual(await r400.json(), { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-    try { await fetch(s.base + '/mcp', { method: 'POST', body: Buffer.alloc(15 * 1024 * 1024 + 1) }); } catch { /* reset is fine */ }
+    try { await fetch(s.base + '/mcp', { method: 'POST', body: Buffer.alloc(15 * 1024 * 1024 + 1), headers: { authorization: 'Bearer good' } }); } catch { /* reset is fine */ }
     const fine = await fetch(s.base + '/mcp', { method: 'POST', body: '{}', headers: { authorization: 'Bearer good' } });
     assert.equal(fine.status, 200);
     await new Promise(r => setTimeout(r, 50));
@@ -122,6 +137,62 @@ test('refusals are counted and recorded (ledger "phone.refused" with reason and 
   }
   assert.ok(!JSON.stringify(records).includes('secret-token-value'));
   assert.equal(getPhoneBridgeStatus().refused - before, 4);
+});
+
+test('auth before body: no valid phone token is a 401 and the body is never read or parsed', async () => {
+  let reached = 0;
+  const records = [];
+  const handler = async (_req, res) => { reached++; res.status(200).json({}); };
+  const s = await listen(createPhoneBridgeServer({ handler, record: (k, d) => records.push(d.reason), verify: GOOD }));
+  try {
+    // no token + garbage body -> 401, not 400
+    const g = await fetch(s.base + '/mcp', { method: 'POST', body: '{garbage' });
+    assert.equal(g.status, 401);
+    assert.deepEqual(await g.json(), { error: 'unauthorized' });
+    // wrong token + garbage -> 401
+    const w = await fetch(s.base + '/mcp', { method: 'POST', body: '{garbage', headers: { authorization: 'Bearer wrong' } });
+    assert.equal(w.status, 401);
+    // no token + a declared 20 MB body: answered 401 after a few bytes, the socket closes, the rest is never sent
+    const t0 = Date.now();
+    const out = await new Promise((resolve) => {
+      const req = http.request(s.base + '/mcp', { method: 'POST', headers: { 'content-length': String(20 * 1024 * 1024) } }, (res) => {
+        let text = '';
+        res.on('data', c => { text += c; });
+        res.on('end', () => resolve({ status: res.statusCode, text, connection: res.headers.connection }));
+        res.on('error', () => resolve({ status: res.statusCode, text, connection: res.headers.connection }));
+      });
+      req.on('error', () => {});   // the server closes the socket on our unsent body
+      req.write(Buffer.alloc(1024, 0x61));   // only 1 KB of the declared 20 MB
+    });
+    assert.equal(out.status, 401);
+    assert.deepEqual(JSON.parse(out.text), { error: 'unauthorized' });
+    assert.equal(out.connection, 'close');
+    assert.ok(Date.now() - t0 < 2000, 'answered without waiting for the body');
+    assert.equal(reached, 0);
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(records, ['unauthorized', 'unauthorized', 'unauthorized']);
+  } finally { await s.close(); }
+});
+
+test('a handler answering twice does not crash; the listener keeps serving', async () => {
+  const handler = async (_req, res) => { res.status(200).json({ first: true }); res.status(500).json({ second: true }); res.end('x'); };
+  const s = await listen(createPhoneBridgeServer({ handler, record: () => {}, verify: ALLOW }));
+  try {
+    for (let i = 0; i < 2; i++) {
+      const r = await fetch(s.base + '/mcp', { method: 'POST', body: '{}' });
+      assert.equal(r.status, 200);
+      assert.deepEqual(await r.json(), { first: true });
+    }
+  } finally { await s.close(); }
+});
+
+test('timeouts and connection cap are set on the listener', () => {
+  const srv = createPhoneBridgeServer({ handler: async () => {}, record: () => {}, verify: ALLOW });
+  assert.deepEqual(BRIDGE_TIMEOUTS, { requestTimeout: 60_000, headersTimeout: 15_000, maxConnections: 16, timeout: 120_000 });
+  assert.equal(srv.requestTimeout, 60_000);
+  assert.equal(srv.headersTimeout, 15_000);
+  assert.equal(srv.maxConnections, 16);
+  assert.equal(srv.timeout, 120_000);
 });
 
 test('start/stop are idempotent and off unless PHONE_BRIDGE=1', () => {
