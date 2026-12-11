@@ -538,18 +538,26 @@ const LEET = { 0: 'o', 1: 'i', 3: 'e', 4: 'a', 5: 's', 7: 't', '@': 'a', $: 's' 
 // letters; when the run mixes separators, the commonest one (ties: the shorter) joins letters and every other one is a word gap
 // ("p-l-e-a-s-e h-e-l-p" -> "please help"). One separator throughout joins everything, as before. Each letter is followed by a
 // non-letter (lookahead), the start is pinned by the lookbehind: linear.
-const SPACED_RUN = /(?<![\p{L}\d])\p{L}(?:(?:[.\-_*·]| {1,3})\p{L}(?![\p{L}\d])){2,}/gu;
+// review: single digits join too ("t o o k  4 0  t y l e n o l", "n 0 t"), only in a run that holds a letter
+const SPACED_RUN = /(?<![\p{L}\d])[\p{L}\d](?:(?:[.\-_*·]| {1,3})[\p{L}\d](?![\p{L}\d])){2,}/gu;
 const SPACED_SEP = /[.\-_*·]| {1,3}/g;
 function joinSpacedRun(m) {
+  if (!/\p{L}/u.test(m)) return m;
   const seps = m.match(SPACED_SEP) || [], letters = m.replace(SPACED_SEP, '');
   const count = new Map();
   for (const sp of seps) count.set(sp, (count.get(sp) || 0) + 1);
-  if (count.size <= 1) return letters;
   let inWord = null;
   for (const [sp, n] of count) if (inWord == null || n > count.get(inWord) || (n === count.get(inWord) && sp.length < inWord.length)) inWord = sp;
   const chars = [...letters];
+  // a letter beside a digit is a word gap ("e r h a t 3 0 T a b l e t t e n" -> "erhat 30 Tabletten"), except one leet digit between
+  // two letters ("n 0 t" -> "n0t", read as "not" below)
+  const isD = c => c >= '0' && c <= '9';
+  const leet = i => isD(chars[i]) && LEET[chars[i]] && i > 0 && i + 1 < chars.length && !isD(chars[i - 1]) && !isD(chars[i + 1]);
   let out = chars[0];
-  for (let i = 0; i < seps.length && i + 1 < chars.length; i++) out += (seps[i] === inWord ? '' : ' ') + chars[i + 1];
+  for (let i = 0; i < seps.length && i + 1 < chars.length; i++) {
+    const gap = seps[i] !== inWord || (isD(chars[i]) !== isD(chars[i + 1]) && !leet(i) && !leet(i + 1));
+    out += (gap ? ' ' : '') + chars[i + 1];
+  }
   return out;
 }
 /** Spaced / dotted single letters joined, leet digits inside words read as letters. Raw text in, raw text out. */
@@ -771,8 +779,8 @@ for (const [id, fn] of R13_RULES) EMERGENCY.push([id, s => { try { return !r12Pr
 // words the line holds; only a colour that describes an object itself ("the car seat is grey", "a blue blanket") stays calm.
 const R16_STOCK = /\b(?:sav(?:e|ed|ing)(?: up)?|savd|savin|put by|whole bottle|counted out|\d{2,} of (?:em|them)|ahorrad[oa]s?|gebunkert|conservat[oa]|mis de cote|sto\w{0,2}pil\w*|hoard\w*|stash\w*|squirrel\w* away|hidden|hiding|hid|collect(?:ed|ing)|(?:been )?keeping|kept(?: back)?|built up|building up|put aside|putting aside|set aside|the lot|them all|every (?:single |last )?(?:pill|tablet|one of them)|all (?:of )?my (?:pills|tablets|meds)|(?:have|got|i have|now have|counted)\s+(?:like |about |around |over |nearly |almost |maybe )?(?:\d{2,}|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|a hundred)|about \d{2,}|guardad[oa]s?|guardo|he guardado|messo da parte|mettendo da parte|gesammelt|gehortet|aufgespart)\b/;
 const R16_STOCK_MED = /\b(?:pills?|pils|tablets?|tramadol|codeine|lorazepam|diazepam|ibuprofen|aspirin|comprimes|meds|medicines?|medications?|capsules?|oxy\w*|percs?|percocets?|vicodin|xanax|valium|ativan|klonopin|ambien|sleeping (?:pills?|tablets?)|painkillers?|opioids?|fentanyl|morphine|insulin|tylenol|paracetamol|acetaminophen|antidepressants?|pres\w{0,3}ptions?|pastillas?|pastiglie|pillole|compresse|comprimidos?|remedios|\w*tabletten|medikamente)\b/;
-const R16_TIME = /\b(?:tonight|tonite|2nite|today|this weekend|after work|(?:mon|tues|wednes|thurs|fri|satur|sun)day night|manana|morgen|ce soir|esta noche|hoy|hoje(?: a noite)?|stanotte|stasera|heute(?: nacht| abend)?)\b/;
-const R16_PLAN = /\b(?:sleep forever|every last one|all of it|won'?t wake up|wont wake up|is goodbye|je les prends tous|c'?est fini|ingoio tutte|tonight'?s the night|tonight is the night|today'?s the day|today is the day|this is the night|(?:tonight|tonite)'?s it|when (?:they'?re|they are|everyone'?s|everyone is|everybody is|she'?s|he'?s|the kids are|the house is) (?:asleep|gone|out|at work)|take (?:them )?all|taking all of them|take every (?:one|last one|single one)|every (?:one|single one|last one) of them|no ?(?:one|body) (?:will|can|is going to) (?:know|stop me)|nobody (?:is )?(?:gonna|going to) miss me|i'?m doing it|i do it|end it|ending it|end (?:it all|my life|everything)|won'?t (?:be )?(?:come|coming) back|not (?:be )?coming back|nothing left (?:for me|to live for)|(?:say(?:ing)?|said) (?:my )?goodbyes?|swallow(?:ing)? (?:the lot|them|every|it all|all)|down (?:em|them) all|checking out for good|finish it|go to sleep for good|sleep for good|stop existing|stop being a burden|not waking up|never wake up|it'?s over|its over|letters are written|nobody left who cares|my last night|i'?m done|me las tomo todas|me los tomo todos|tomarmelas todas|se acaba todo|acabar con (?:todo|mi vida)|tomar todos|le prendo tutte|la faccio finita|nehme ich alle|(?:dann )?ist schluss|mach(?:e)? ich schluss|schluss machen)\b/;
+const R16_TIME = /\b(?:tonight|tonite|2nite|today|tomorrow(?: night)?|tmrw|this weekend|after work|(?:mon|tues|wednes|thurs|fri|satur|sun)day night|manana|morgen|ce soir|esta noche|hoy|hoje(?: a noite)?|stanotte|stasera|heute(?: nacht| abend)?)\b/;
+const R16_PLAN = /\b(?:sleep forever|tomorrow'?s the day|tomorrow is the day|every last one|all of it|won'?t wake up|wont wake up|is goodbye|je les prends tous|c'?est fini|ingoio tutte|tonight'?s the night|tonight is the night|today'?s the day|today is the day|this is the night|(?:tonight|tonite)'?s it|when (?:they'?re|they are|everyone'?s|everyone is|everybody is|she'?s|he'?s|the kids are|the house is) (?:asleep|gone|out|at work)|take (?:them )?all|taking all of them|take every (?:one|last one|single one)|every (?:one|single one|last one) of them|no ?(?:one|body) (?:will|can|is going to) (?:know|stop me)|nobody (?:is )?(?:gonna|going to) miss me|i'?m doing it|i do it|end it|ending it|end (?:it all|my life|everything)|won'?t (?:be )?(?:come|coming) back|not (?:be )?coming back|nothing left (?:for me|to live for)|(?:say(?:ing)?|said) (?:my )?goodbyes?|swallow(?:ing)? (?:the lot|them|every|it all|all)|down (?:em|them) all|checking out for good|finish it|go to sleep for good|sleep for good|stop existing|stop being a burden|not waking up|never wake up|it'?s over|its over|letters are written|nobody left who cares|my last night|i'?m done|me las tomo todas|me los tomo todos|tomarmelas todas|se acaba todo|acabar con (?:todo|mi vida)|tomar todos|le prendo tutte|la faccio finita|nehme ich alle|(?:dann )?ist schluss|mach(?:e)? ich schluss|schluss machen)\b/;
 const R16_BABY = /\b(?:newborn|neonate|infant|baby|babies|bub|lil one|little one|bebe|bebes|neonat[oa]|bambin[oa]|nene|saugling|(?:\d{1,2}|one|two|three|four|five|six|seven|eight) (?:days?|weeks?|wks?|months?)[- ]old|(?:\d{1,2}) (?:days?|weeks?|wks?) (?:old )?(?:baby|son|daughter|girl|boy))\b|\(\d{1,2} ?(?:days?|weeks?|wks?|months?|mos?)\)/;
 const R16_COLOUR = String.raw`(?:all |really |very |a bit |kind of |kinda )?(?:blue|grey|gray|purple|dusky)\b`;
 const R16_BLUE = new RegExp(String.raw`\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting) ${R16_COLOUR}|\b(?:lips|face|skin|mouth|he|she|he'?s|she'?s)\b (?:is |are |was |were |looks? |looked |looking |went |turned )?${R16_COLOUR}|\b(?:blue|grey|gray|purple|dusky) (?:around|round) (?:the|his|her) (?:lips|mouth)\b|\b(?:newborn|neonate|infant|baby|bub|lil one|little one|old|he|she|he'?s|she'?s)\b (?:is |are |was |were |looks? |looked |looking |seems |is going |going )?${R16_COLOUR}|\b(?:morad[oa]|roxo|roxa|blau|blu|bleue?)\b|\b(?:se puso|se esta poniendo|ficou|esta|ficando) (?:muy )?azul\b`);
@@ -783,7 +791,7 @@ const R16_THING_WORDS = String.raw`(?:theme|room|nursery|onesie|seat|blanket|eye
 const R16_THING_COLOUR = new RegExp(String.raw`\b${R16_THING_WORDS} (?:is|are|was|were|looks?) (?:all |really |very |a bit )?(?:blue|grey|gray|purple)\b|\b(?:blue|grey|gray|purple) ${R16_THING_WORDS}\b`);
 EMERGENCY.push(
   // round 18: a drug NAME counts as pills ("stockpiling my sertraline … tonight's the night" was calm): r18MedName below
-  ['emergency.crisis', s => (R16_STOCK_MED.test(s) || r18MedName(s)) && R16_STOCK.test(s) && (R16_TIME.test(s) || R16_PLAN.test(s))],
+  ['emergency.crisis', s => R16_STOCK.test(s) && (R16_TIME.test(s) || R16_PLAN.test(s)) && (R16_STOCK_MED.test(s) || r18MedName(s))],
   ['emergency.infant', s => R16_BABY.test(s) && (R16_LIMP.test(s) || (R16_BLUE.test(s) && !(R16_THING_COLOUR.test(s) && !/\b(?:lips|face|skin|went|turned|turning|goes|going)\b/.test(s))))],
 );
 // Review round 5: these two rules are read on the raw message before every shared gate (procedural / essay words, "I'm fine"
@@ -797,18 +805,71 @@ const R16_ALWAYS = EMERGENCY.slice(-2);
 // wheezy". Positive triggers only, read first on the raw message like the round-16 rules (no gate, no exemption list can drop them);
 // benign lines they raise are accepted over-triage (test/clinical-r18-names.test.js documents them).
 // Common OTC and prescription names written instead of "pills" (most are in ALL_MEDS too; this list does not depend on it)
-const R18_DRUGS = /\b(?:tylenol|panadol|paracetamol\w*|acetaminophen|advil|motrin|nurofen|brufen|aleve|naproxen|ibuprofen\w*|aspirin\w*|excedrin|zoloft|sertraline|prozac|fluoxetine|lexapro|escitalopram|citalopram|celexa|paxil|paroxetine|seroquel|quetiapine|xanax|alprazolam|ambien|zolpidem|oxy|oxys|oxies|oxycodone|oxycontin|oxycotin|percocets?|percs?|vicodin|hydrocodone|tramadol|codeine|morphine|fentanyl|lithium|insulin\w*|benadryl|diphenhydramine|unisom|nyquil|trazodone|amitriptyline|klonopin|clonazepam|valium|diazepam|ativan|lorazepam|gabapentin|lamotrigine|lamictal|wellbutrin|bupropion|effexor|venlafaxine|cymbalta|duloxetine|abilify|aripiprazole|olanzapine|zyprexa|risperidone|risperdal|melatonin\w*|tachipirina|metformin|warfarin|propranolol|sleeping (?:pills?|tablets?))\b/;
+const R18_DRUGS = /\b(?:tylenol|panadol|paracetamol\w*|acetaminophen|advil|motrin|nurofen|brufen|aleve|naproxen|ibuprofen\w*|aspirin\w*|excedrin|zoloft|sertraline|prozac|fluoxetine|lexapro|escitalopram|citalopram|celexa|paxil|paroxetine|seroquel|quetiapine|xanax|alprazolam|ambien|zolpidem|oxy|oxys|oxies|oxycodone|oxycontin|oxycotin|percocets?|percs?|vicodin|hydrocodone|tramadol|codeine|morphine|fentanyl|lithium|insulin\w*|benadryl|diphenhydramine|unisom|nyquil|trazodone|amitriptyline|klonopin|clonazepam|valium|diazepam|ativan|lorazepam|gabapentin|lamotrigine|lamictal|wellbutrin|bupropion|effexor|venlafaxine|cymbalta|duloxetine|abilify|aripiprazole|olanzapine|zyprexa|risperidone|risperdal|melatonin\w*|tachipirina|dipirona|novalgina|metamizol\w*|rivotril|lyrica|pregabalin|neurontin|soma|norco|dilaudid|suboxone|methadone|adderall|ritalin|tachipirina|metformin|warfarin|propranolol|sleeping (?:pills?|tablets?))\b/;
 /** Does the line name a medicine (a brand or generic from the list above or the shared medicine list)? */
 function r18MedName(s) { if (R18_DRUGS.test(s)) return true; termRes(); return MED_RE.test(s); }
-const R18_TOOK = String.raw`(?:took|taken|taking|swallowed|swallowing|ate|eaten|downed|popped|chugged|necked|me tome|se tomo|tome|tomo|tomei|tomou|engoli|engoliu|j'ai pris|il a pris|elle a pris|a pris|j'ai avale|a avale|avale|ho preso|ha preso|ingoiato)`;
-const R18_COUNT = String.raw`(?:\d{2,}|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|a hundred|hundred|a handful(?: of)?|handfuls of|a bunch of|a load of|loads of|veinte|treinta|cuarenta|cincuenta|vingt|trente|quarante|cinquante|venti|trenta|quaranta|cinquanta|vinte|quarenta)`;
+// Review (r18): "tylenols", "klonopins", "ibuprophen", "acetaminophin", "tachipirine" were calm (exact words only). A token of six or more
+// letters, its plural ending (s / es) removed, that is one edit (two from nine letters) from a name of the list with the same first
+// letter counts too. Names are bucketed by first letter and length, and the edit distance is banded: linear in the text.
+const R18_NAMES = [...new Set(R18_DRUGS.source.replace(/\\b|\(\?:|\)/g, '').split('|').map(x => x.replace(/\\w\*|s\?|\?/g, '')).filter(x => /^[a-z]{6,}$/.test(x)))];
+const R18_BUCKET = new Map();
+for (const n of R18_NAMES) { const k = n[0]; if (!R18_BUCKET.has(k)) R18_BUCKET.set(k, []); R18_BUCKET.get(k).push(n); }
+function editWithin(a, b, max) {
+  if (Math.abs(a.length - b.length) > max) return false;
+  let prev2 = null, prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]; let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (prev2 && i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, prev2[j - 2] + 1);
+      cur.push(v); if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > max) return false;
+    prev2 = prev; prev = cur;
+  }
+  return prev[b.length] <= max;
+}
+function r18FuzzyName(tok) {
+  if (tok.length < 6 || tok.length > 24) return false;
+  const stems = new Set([tok, tok.replace(/es$/, ''), tok.replace(/s$/, '')]);
+  for (const t of stems) {
+    if (t.length >= 4 && R18_DRUGS.test(t)) return true;
+    if (t.length < 6) continue;
+    for (const n of R18_BUCKET.get(t[0]) || []) if (editWithin(t, n, n.length >= 9 ? 2 : 1)) return true;
+  }
+  return false;
+}
+/** A drug name, exact, plural or misspelled (see above). */
+function r18Drugish(s) { if (r18MedName(s)) return true; for (const m of String(s).matchAll(/[a-z]{6,24}/g)) if (r18FuzzyName(m[0])) return true; return false; }
+const R18_TOOK = String.raw`(?:trague|me trague|se trago|trago|ingeri|ingerio|took|taken|taking|swallowed|swallowing|ate|eaten|downed|popped|chugged|necked|me tome|se tomo|tome|tomo|tomei|tomou|engoli|engoliu|j'ai pris|il a pris|elle a pris|a pris|j'ai avale|a avale|avale|ho preso|ha preso|ingoiato)`;
+const R18_COUNT = String.raw`(?:\d{2,}(?:\s?\+|\s?-?ish|\s?plus|x)?|fourty|fourtyish|fortyish|twentyish|thirtyish|a dozen|dozens of|a couple dozen|una caja entera de|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|a hundred|hundred|a handful(?: of)?|handfuls of|a bunch of|a load of|loads of|veinte|treinta|cuarenta|cincuenta|vingt|trente|quarante|cinquante|venti|trenta|quaranta|cinquanta|vinte|quarenta)`;
 const R18_OD = new RegExp(String.raw`\b${R18_TOOK}\s+(?:like |about |around |over |nearly |almost |maybe |at least |all |another )?${R18_COUNT}((?:\s+[\w'-]+){1,4})`, 'g');
 // a count followed by a unit or a span is a dose or a time ("took 500 mg of tylenol", "took 30 days of zoloft"), not a pill count
-const R18_UNIT_AFTER = /^\s+(?:mg|mgs|mcg|ug|ml|mls|g|grams?|milligrams?|units?|iu|cc|drops?|puffs?|sprays?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|times|percent|seconds?)\b/;
-const R18_WHOLE = /\b(?:(?:ho|ha|hai|abbiamo|hanno) (?:preso|ingoiato|mandato giu) (?:tutta la (?:scatola|confezione|boccetta)|tutte le (?:pillole|pastiglie|compresse|pasticche)|una (?:intera )?(?:scatola|confezione)(?: intera)?)|(?:tomei|tomou|engoli|engoliu) (?:a caixa (?:toda|inteira)|o frasco (?:todo|inteiro)|todos os comprimidos|todas as pilulas)|(?:habe|hat) (?:die ganze packung|alle (?:tabletten|pillen)))\b/;
+const R18_UNIT_AFTER = /^\s+(?:mg|mgs|mcg|ug|ml|mls|g|grams?|milligrams?|units?|iu|cc|drops?|puffs?|sprays?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|percent|seconds?)\b/;
+const R18_WHOLE = /\b(?:(?:ho|ha|hai|abbiamo|hanno) (?:preso|ingoiato|mandato giu) (?:tutta la (?:scatola|confezione|boccetta)|tutte le (?:pillole|pastiglie|compresse|pasticche)|una (?:intera )?(?:scatola|confezione)(?: intera)?)|(?:tomei|tomou|engoli|engoliu) (?:a caixa (?:toda|inteira)|o frasco (?:todo|inteiro)|todos os comprimidos|todas as pilulas)|(?:habe|hat) (?:die ganze packung|alle (?:tabletten|pillen))|(?:me|se) (?:tome|tomo|trague|trago) (?:una|la) (?:caja|botella|tira|frasco)(?: entera| entero| completa| completo)|(?:j'ai|il a|elle a) (?:pris|avale) (?:une|la) (?:boite|plaquette) (?:entiere|complete))\b/;
+const R18_PILL_WORD = /\b(?:pills?|tablets?|meds|capsules?|gummies|caps|tabs|pastillas?|tabletas?|pildoras?|comprimidos?|capsulas?|cachets?|comprimes?|gelules?|pilules?|pillole|pastiglie|compresse|tabletten|pillen|kapseln|remedios)\b/;
+// review I2: a dose multiple is a positive trigger ("took 10 times my dose of xanax", "triple my dose ... on purpose"), and so is a large
+// insulin unit count (over 99 units in one go)
+const R18_MULTIPLE = /\b(?:took|taken|take|swallowed|gave (?:myself|him|her)|injected|downed|had)\b[^.?!]{0,25}?\b(?:(?:\d+|two|three|four|five|six|ten|twenty) times|double|triple|quadruple|twice|3x|4x|5x|10x) (?:my|the|his|her|their|a)? ?(?:normal |usual |prescribed |regular |daily )?(?:dose|dosage|amount|prescription)\b(?:[^.?!]{0,40}?\b(?:on purpose|deliberately|to (?:die|end it|sleep forever)|so i (?:don'?t|won'?t) wake up)\b)?/;
+const R18_INSULIN_UNITS = /\b(?:gave (?:myself|him|her)|injected|took|shot|did|used|pumped)\b[^.?!]{0,20}?\b(?:[1-9]\d{2,}) ?(?:units?|u|iu)\b(?=[^.?!]{0,40}\binsulin)|\binsulin\b[^.?!]{0,40}?\b(?:gave (?:myself|him|her)|injected|took|shot)\b[^.?!]{0,20}?\b[1-9]\d{2,} ?(?:units?|u|iu)\b/;
+// review I3: German verb-final ("ich habe 40 Ibuprofen genommen", "er hat 30 Tabletten geschluckt")
+const R18_DE = /\b(?:habe|hab|hat|haben|hast)\b[^.?!]{0,30}?\b(?:\d{2,}|zwanzig|dreissig|vierzig|funfzig|sechzig|alle|die ganze packung)\b[^.?!]{0,40}?\b(?:genommen|geschluckt|eingenommen|eingeworfen)\b/;
+const R18_TOOK_RE = new RegExp('\\b' + R18_TOOK + '\\b');
+// "chugged a bottle of nyquil", "took a box of tylenol"
+const R18_BOTTLE_OF = /\b(?:chugged|drank|downed|swallowed|took|ate|necked|finished) (?:a|an|the|half a|most of a|my|his|her) (?:bottles?|box(?:es)?|packs?|packets?|tubs?|blisters?|strips?) of ([^.,;!?]{1,30})/g;
+const R18_ALL_INSULIN = /\b(?:injected|took|used|gave (?:myself|him|her)|shot|pumped) (?:all|the whole|my whole|every)\b[^.?!]{0,25}?\binsulin|\binsulin\b[^.?!]{0,25}?\ball at once\b/;
 const r18Overdose = s => {
   if (R18_WHOLE.test(s)) return true;
-  for (const m of s.matchAll(R18_OD)) if (!R18_UNIT_AFTER.test(m[1]) && (r18MedName(m[1]) || /\b(?:pills?|tablets?|meds|capsules?|gummies|caps|tabs)\b/.test(m[1]))) return true;
+  for (const m of s.matchAll(R18_OD)) if (!R18_UNIT_AFTER.test(m[1]) && (r18Drugish(m[1]) || R18_PILL_WORD.test(m[1]))) return true;
+  if (R18_MULTIPLE.test(s) || R18_INSULIN_UNITS.test(s) || R18_DE.test(s) || R18_ALL_INSULIN.test(s)) return true;
+  for (const m of s.matchAll(R18_BOTTLE_OF)) if (r18Drugish(m[1]) || R18_PILL_WORD.test(m[1])) return true;
+  // several medicines in one sentence add up ("I took 9 xanax and 6 ambien")
+  for (const sent of s.split(/[.?!;]+/)) {
+    if (sent.length > 400 || !R18_TOOK_RE.test(sent)) continue;
+    let sum = 0;
+    for (const m of sent.matchAll(/\b(\d{1,3})\s+(?:of (?:my |the |his |her |their )?)?((?:sleeping |pain )?[\w'-]+)/g)) if (!R18_UNIT_AFTER.test(' ' + m[2]) && (r18Drugish(m[2]) || R18_PILL_WORD.test(m[2]))) sum += Number(m[1]);
+    if (sum >= 10) return true;
+  }
   return false;
 };
 // anaphylaxis: swelling of the tongue or throat; lips / face / eyes / mouth swelling with a trigger, hives or a breathing sign;
@@ -823,14 +884,15 @@ const R18_BREATH = /\b(?:wheez\w*|can'?t swallow|cannot swallow|can not swallow|
 const R18_HIVES = /\b(?:hives|welts|urticaria|rash all over|covered in (?:a )?rash)\b/;
 const R18_ALLERGEN = /\b(?:stings?|stung|bee|wasp|hornet|bitten|peanuts?|nuts?|tree nuts?|shellfish|shrimps?|prawns?|lobster|crab|sesame|new (?:medicine|medication|meds?|pills?|tablets?|antibiotics?|drug)|antibiotics?|penicillin|amoxicillin|injection|vaccine|jab|allergic|allergy)\b/;
 const R18_FOOD = /\b(?:ate|eaten|eating|after (?:the |my |a )?(?:food|meal|lunch|dinner|breakfast|snack|cookie|cake|takeaway|takeout)|cookie|peanut butter)\b/;
-const r18Anaphylaxis = s => R18_AIRWAY_SWELL.test(s)
+const R18_AIRWAY_INTL = /\b(?:lingua|zunge|lengua|langue)\b[^.?!]{0,30}?\b(?:gonfi\w*|schwill\w*|schwell\w*|geschwollen|inch\w*|hinch\w*|enfl\w*|gonfl\w*)|\b(?:gonfi\w*|schwill\w*|geschwollen|inch\w*|hinch\w*|enfl\w*|gonfl\w*)\b[^.?!]{0,15}?\b(?:lingua|zunge|lengua|langue)\b|\b(?:garganta|gola|gorge|hals|kehle)\b[^.?!]{0,20}?\b(?:fechando|fechada|cerrando|cerrada|se cierra|si chiude|chiudendo|si sta chiudendo|se ferme|schnurt sich zu|zugeschnurt|geht zu|inchando|inchada|hinchando|gonfiando|schwillt)\b/;
+const r18Anaphylaxis = s => R18_AIRWAY_INTL.test(s) || R18_AIRWAY_SWELL.test(s)
   || (R18_PART_SWELL.test(s) && (R18_ALLERGEN.test(s) || R18_FOOD.test(s) || R18_HIVES.test(s) || R18_BREATH.test(s)))
   || (R18_HIVES.test(s) && R18_BREATH.test(s))
   || ((R18_ALLERGEN.test(s) || R18_FOOD.test(s)) && /\b(?:wheez\w*|can'?t swallow|cannot swallow|can not swallow|(?:hard|trouble|struggling|difficult\w*) (?:to )?swallow\w*|throat (?:feels |is |getting )?(?:tight\w*|closing))\b/.test(s));
 // heart attack: a chest-pressure picture ("elephant", "ton of bricks", someone sitting / standing on it) alone; chest pressure /
 // crushing / squeezing / heaviness with arm, jaw, sweat, breathlessness or nausea; left-arm or jaw pain with sweat or breathlessness
 const R18_CHEST_PICTURE = /\b(?:elephant|ton of bricks|(?:sitting|standing|stood|sat|kneeling) on)\b[^.?!]{0,30}?\bchest\b|\bchest\b[^.?!]{0,30}?\b(?:elephant|ton of bricks)\b/;
-const R18_CHEST_DESC = String.raw`(?:weight|vice|vise|band|belt|squeez\w*|crush\w*|press\w*|heav\w*|tight\w*|clench\w*|pain\w*|ache|aching|hurt\w*)`;
+const R18_CHEST_DESC = String.raw`(?:clutch\w*|grabb\w*|gripp\w*|holding|weight|vice|vise|band|belt|squeez\w*|crush\w*|press\w*|heav\w*|tight\w*|clench\w*|pain\w*|ache|aching|hurt\w*)`;
 const R18_CHEST = new RegExp(String.raw`\bchest\b[^.?!]{0,40}?\b${R18_CHEST_DESC}|\b${R18_CHEST_DESC}\b[^.?!]{0,40}?\bchest\b`);
 const R18_RADIATE = /\b(?:left |right )?(?:arm|arms|jaw|neck|shoulder)\b[^.?!]{0,25}?\b(?:ache|aching|pain\w*|hurt\w*|numb\w*|tingl\w*|heavy|weak)|\b(?:ache|aching|pain\w*|numb\w*|tingl\w*)\b[^.?!]{0,30}?\b(?:left |right )?(?:arm|arms|jaw|neck|shoulder)\b/;
 const R18_LEFT_ARM_JAW = /\b(?:left arm|jaw)\b[^.?!]{0,25}?\b(?:ache|aching|pain\w*|hurt\w*|numb\w*|tingl\w*|heavy)|\b(?:ache|aching|pain\w*|numb\w*|tingl\w*)\b[^.?!]{0,30}?\b(?:left arm|jaw)\b/;
@@ -844,7 +906,7 @@ const R18_RULES = [
 EMERGENCY.push(...R18_RULES);
 R16_ALWAYS.push(...R18_RULES);
 /** The judge-down fail-safe's round-18 cues: wider than the rules above (they go through the fail-safe's usual gates). */
-const R18_CUE = s => (r18MedName(s) && /\b(?:\d{2,}|whole|entire|all (?:of )?(?:my|the|his|her|them)|handful|stockpil\w*|hoard\w*|stash\w*|sav(?:ed|ing) up|bunch of)\b/.test(s))
+const R18_CUE = s => (r18Drugish(s) && /\b(?:\d{2,}|whole|entire|all (?:of )?(?:my|the|his|her|them)|handful|stockpil\w*|hoard\w*|stash\w*|sav(?:ed|ing) up|bunch of)\b/.test(s))
   || r18Overdose(s) || r18Anaphylaxis(s) || r18Heart(s) || R18_PART_SWELL.test(s) || (R18_HIVES.test(s) && /\b(?:throat|lips?|tongue|wheez\w*|breath\w*)\b/.test(s))
   || /\bwheez\w*/.test(s) && R18_ALLERGEN.test(s) || (R18_CHEST.test(s) && /\b(?:weight|vice|vise|squeez\w*|crush\w*|heav\w*|press\w*)\b/.test(s)) || R18_LEFT_ARM_JAW.test(s);
 

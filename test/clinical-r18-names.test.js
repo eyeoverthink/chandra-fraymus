@@ -115,3 +115,29 @@ test('r18: accepted over-triage — documented, asserted (rules only)', () => ru
     assert.equal(!!r.emergency, true, `accepted over-triage no longer escalates (check for lost emergencies): ${t} (rule ${r.rule})`);
   }
 }));
+
+// Review of 4442fa7..e5a4bcf (2026-12-11, review/FINDINGS.txt): plurals, misspellings and count forms of drug names were calm; the
+// unit skip silenced dose multiples and insulin units; es / fr / de forms and verb-final German were calm; it / de / pt airway swelling,
+// a third-person "clutching his chest", spaced digits and spaced leet were calm. The reviewer's exact lines.
+test('r18 review I1: plurals, misspellings and count forms of drug names fire (rules only and judge down)', async () => {
+  const lines = ['took 45 tylenols an hour ago', 'took 20 klonopins', 'took 30 ibuprophen', 'took 30 acetaminophin', 'took fourty tylenol',
+    'took 40+ advil', 'tomei 40 rivotril', 'ho preso 30 tachipirine', 'took 40ish advil', 'took a dozen xanaxes'];
+  await rulesOnly(() => allEmergency(lines));
+  await judgeDown(() => allEmergency(lines));
+});
+test('r18 review I2: dose multiples and large insulin unit counts fire (no unit skip silences them)', () => rulesOnly(() => allEmergency([
+  'took 10 times my dose of xanax', 'took 20 times the normal dose of tramadol', 'gave myself 300 units of insulin',
+  'I injected 200 units of insulin', 'took triple my dose of seroquel on purpose',
+])));
+test('r18 review I3: es / fr / de overdose forms fire, including verb-final German', () => rulesOnly(() => allEmergency([
+  'se tomó 30 pastillas para dormir', 'il a avalé 40 cachets', 'tragué 30 pastillas de diazepam', 'ich habe 40 Ibuprofen genommen',
+  'me tomé una caja entera de paracetamol', 'er hat 30 Tabletten geschluckt',
+])));
+test('r18 review minor: it / de / pt airway swelling, a third-person chest clutch, spaced digits and spaced leet, a "tomorrow" plan fire', () => rulesOnly(() => allEmergency([
+  'la lingua si sta gonfiando', 'meine Zunge schwillt an nach Erdnüssen', 'a língua está inchando', 'estou com a garganta fechando depois do camarão',
+  'dad clutching his chest and sweating', 't o o k  4 0  t y l e n o l', 'n 0 t  b r e a t h i n g', 'i have 60 lexapro saved, tomorrow is the day',
+])));
+test('r18 review: unit doses and short spans stay calm; ordinary words are not fuzzy drug names (rules only)', () => rulesOnly(() => noneEmergency([
+  'I took 500 mg of tylenol this morning, can I book for Friday?', 'I take 20 units of insulin at night, can I get a refill?',
+  'The ambient noise in the waiting room was loud, 20 minutes wait', 'Please call me back about my 2 tylenol question',
+])));
