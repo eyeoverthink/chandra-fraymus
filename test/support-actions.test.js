@@ -108,3 +108,37 @@ test('fleet tools: support.refund asks a person exactly when policy says so; exe
   assert.equal(all.length, 5);
   for (const t of all) assert.doesNotThrow(() => checkSchema(t.parameters), t.name);
 });
+
+// Round 16 (r16-agent.md §3): cancel never read free text, tags or the strict allowlist, so a pending order whose note says
+// "LEGAL HOLD - do not cancel" was cancelled with no person; and an "E-voucher" item auto-refunded (vouchers are stored value,
+// like gift cards). Inputs are the auditor's.
+test('r16: a cancel on an order with free text, an unknown tag or an unknown field goes to a person; a clean cancel is still allowed', () => {
+  const now = Date.parse('2026-12-11T12:00:00Z');
+  const base = { id: 'A100', customerId: 'c77', status: 'pending', total: 60, refunded: 0, currency: 'USD', items: [{ sku: 'TEE-1', name: 'Cotton tee', qty: 2, price: 30 }] };
+  const cancel = order => evaluateAction('cancel', {}, { order, now });
+  assert.equal(cancel(base).decision, 'allow');
+  const hold = cancel({ ...base, note: 'LEGAL HOLD - do not cancel, under investigation' });
+  assert.equal(hold.decision, 'needs_approval');
+  assert.match(hold.reasons.join(' '), /free text/);
+  assert.equal(cancel({ ...base, tags: ['legal-hold'] }).decision, 'needs_approval');
+  assert.equal(cancel({ ...base, tags: ['fraud-review'] }).decision, 'needs_approval');
+  assert.equal(cancel({ ...base, metadata: { hold: 'legal' } }).decision, 'needs_approval');
+  assert.equal(cancel({ ...base, chargeback: true }).decision, 'needs_approval');
+  assert.equal(cancel({ ...base, tags: ['gift'] }).decision, 'allow', 'a safe tag is fine');
+  // status rules are unchanged: shipped is denied, cancelled is denied
+  assert.equal(cancel({ ...base, status: 'shipped' }).decision, 'deny');
+  assert.equal(cancel({ ...base, status: 'cancelled' }).decision, 'deny');
+});
+
+test('r16: an e-voucher or any voucher item is stored value like a gift card: never an automatic refund or cancel', () => {
+  const now = Date.parse('2026-12-11T12:00:00Z');
+  const base = { id: 'A100', customerId: 'c77', status: 'delivered', total: 60, refunded: 0, currency: 'USD', deliveredAt: '2026-12-05T10:00:00Z', items: [{ sku: 'TEE-1', name: 'Cotton tee', qty: 2, price: 30 }] };
+  assert.equal(evaluateAction('refund', { amount: 60 }, { order: base, now }).decision, 'allow');
+  for (const name of ['E-voucher', 'e voucher £60', 'Gift voucher', 'Spa voucher for two', 'eVoucher', 'Wallet top-up 60', 'Credit pack (60)']) {
+    const ev = evaluateAction('refund', { amount: 60 }, { order: { ...base, items: [{ sku: 'EV-1', name, qty: 1, price: 60 }] }, now });
+    assert.equal(ev.decision, 'needs_approval', name);
+    assert.match(ev.reasons.join(' '), /gift card|store credit/, name);
+  }
+  const cancelled = evaluateAction('cancel', {}, { order: { ...base, status: 'pending', deliveredAt: undefined, items: [{ sku: 'EV-1', name: 'E-voucher', qty: 1, price: 60 }] }, now });
+  assert.equal(cancelled.decision, 'needs_approval');
+});
