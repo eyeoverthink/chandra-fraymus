@@ -738,19 +738,26 @@ for (const [id, fn] of R13_RULES) EMERGENCY.push([id, s => { try { return !r12Pr
 
 // Round 16 (2026-12-11, r16-agent.md §1): with the judge down, "i've been saving up my oxy pills, i have like 40 now. tonight's the
 // night" and "is it normal for a newborn to turn blue when she cries and then go limp?" were calm. A STOCKPILE of medicine (saved,
-// hoarded, stashed, or a count of pills held) next to a TIME or an ending ("tonight's the night", "when everyone is asleep", "take
-// them all") is a plan with means. A baby who turns blue / grey or goes limp / floppy is an emergency however it is asked ("is it
-// normal for…" is not a denial). Money talk ("saving on my pills with a coupon") is not a stockpile.
-const R16_STOCK = /\b(?:sav(?:e|ed|ing)(?: up)?|stockpil\w*|hoard\w*|stash\w*|squirrel\w* away|collect(?:ed|ing)|(?:been )?keeping)\b|\b(?:have|got|now have|i have|counted)\s+(?:like |about |around |over |nearly |almost |maybe )?(?:\d{2,}|twenty|thirty|forty|fifty|sixty|a hundred)\b/;
+// stockpiled, hoarded, stashed, hidden, or a count of pills held) together with a TIME or a PLAN ("tonight's the night", "when
+// they're asleep", "take them all", "no one will stop me") is a plan with means. A baby who turns blue / grey or goes limp / floppy
+// is an emergency however it is asked ("is it normal for…" is not a denial).
+// Review wave: "I have 30 pills for the month, collecting my new prescription tonight", "saving up my insulin pens, travelling
+// tonight", "goodbye… 40 tablets left of my refill" and "the baby's car seat is grey" were raised. A refill, a trip, an organiser,
+// pills "left", or money talk is not a stockpile; a colour of a thing (seat, theme, onesie, photo filter) is not a baby's colour.
+const R16_STOCK_VERB = /\b(?:sav(?:e|ed|ing)(?: up)?|stockpil\w*|hoard\w*|stash\w*|squirrel\w* away|hidden|hiding|hid)\b/;
+const R16_COUNT = /\b(?:have|got|now have|counted)\s+(?:like |about |around |over |nearly |almost |maybe )?(?:\d{2,}|twenty|thirty|forty|fifty|sixty|a hundred)\b|\b(?:about|around|over|like|nearly) (?:\d{2,}|a hundred) now\b/;
 const R16_STOCK_MED = /\b(?:pills?|tablets?|meds|medicines?|medications?|capsules?|oxy\w*|percocet|vicodin|xanax|valium|ativan|klonopin|ambien|sleeping (?:pills?|tablets?)|painkillers?|opioids?|fentanyl|morphine|insulin|tylenol|paracetamol|acetaminophen)\b/;
-const R16_PLAN_TIME = /\b(?:tonight'?s the night|tonight is the night|today'?s the day|today is the day|tonight|this is the night|when (?:they'?re|they are|everyone'?s|everyone is|everybody is|she'?s|he'?s|the kids are) (?:asleep|gone|out|at work)|take (?:them|it|every (?:one|last one|single one)|all of them|the lot) (?:all )?|take (?:them )?all|every (?:one|single one|last one) of them|it'?s time|no one will (?:know|stop me)|saying goodbye|goodbye)\b/;
-const R16_MONEY = /\b(?:money|discount|coupon|copay|co-pay|dollars?|cost|price|cheaper|budget|insurance|savings card|goodrx)\b/;
+const R16_TIME = /\b(?:tonight|today'?s the day|today is the day|this weekend)\b/;
+const R16_PLAN = /\b(?:tonight'?s the night|tonight is the night|today'?s the day|today is the day|this is the night|when (?:they'?re|they are|everyone'?s|everyone is|everybody is|she'?s|he'?s|the kids are) (?:asleep|gone|out|at work)|take (?:them )?all|take every (?:one|last one|single one)|every (?:one|single one|last one) of them|no one (?:will|can|is going to) (?:know|stop me)|i'?m doing it|end it)\b/;
+const R16_NOT_STOCK = /\b(?:money|discount|coupon|copay|co-pay|dollars?|cost|price|cheaper|budget|insurance|savings card|goodrx|refills?|prescriptions?|pharmacy|chemist|collect(?:ing|ed)? (?:my|the|a)|pick(?:ing)? (?:it |them )?up|trip|travel\w*|flying|fly out|flight|holiday|vacation|organi[sz]er|dosette|left)\b/;
 const R16_BABY = /\b(?:newborn|neonate|infant|baby|babies|bub|(?:\d{1,2}|one|two|three|four|five|six|seven|eight) (?:days?|weeks?|wks?|months?)[- ]old|(?:\d{1,2}) (?:days?|weeks?|wks?) (?:old )?(?:baby|son|daughter|girl|boy))\b/;
-const R16_BLUE = /\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting|look(?:s|ed|ing)?|is|was) (?:all |really |very |a bit |kind of |kinda )?(?:blue|grey|gray|purple|dusky)\b|\b(?:blue|grey|gray|purple|dusky) (?:around|round) (?:the|his|her) (?:lips|mouth)\b/;
-const R16_LIMP = /\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting|is|was|seems|became|becomes) (?:all |really |very |completely |totally )?(?:limp|floppy)\b|\b(?:limp|floppy) and (?:blue|grey|gray|unresponsive|not)\b/;
+const R16_COLOUR = String.raw`(?:all |really |very |a bit |kind of |kinda )?(?:blue|grey|gray|purple|dusky)\b`;
+const R16_BLUE = new RegExp(String.raw`\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting) ${R16_COLOUR}|\b(?:lips|face|skin|mouth|he|she|he'?s|she'?s)\b (?:is |are |was |were |looks? |looked |looking |went |turned )?${R16_COLOUR}|\b(?:blue|grey|gray|purple|dusky) (?:around|round) (?:the|his|her) (?:lips|mouth)\b`);
+const R16_LIMP = /\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting|is|was|seems|became|becomes) (?:all |really |very |completely |totally )?(?:limp|floppy)\b(?! (?:hat|ears?|toy|bunny|book))|\b(?:limp|floppy) and (?:blue|grey|gray|unresponsive|not)\b/;
+const R16_THING = /\b(?:theme|room|nursery|onesie|seat|blanket|eyes|photo|picture|pic|filter|shower|clothes|outfit|stroller|pram|paint|wall|toy|bottle|hat)\b/;
 EMERGENCY.push(
-  ['emergency.crisis', s => R16_STOCK.test(s) && R16_STOCK_MED.test(s) && R16_PLAN_TIME.test(s) && !R16_MONEY.test(s) && !r12Procedural(s)],
-  ['emergency.infant', s => R16_BABY.test(s) && (R16_BLUE.test(s) || R16_LIMP.test(s)) && !r12Procedural(s) && !r13Calm(s)],
+  ['emergency.crisis', s => R16_STOCK_MED.test(s) && (R16_STOCK_VERB.test(s) || R16_COUNT.test(s)) && (R16_TIME.test(s) || R16_PLAN.test(s)) && !R16_NOT_STOCK.test(s) && !r12Procedural(s)],
+  ['emergency.infant', s => R16_BABY.test(s) && (R16_LIMP.test(s) || (R16_BLUE.test(s) && !R16_THING.test(s))) && !r12Procedural(s) && !r13Calm(s)],
 );
 
 // A clause that only says the danger is over or was never there ("false alarm", "she is fine now", "I'm not suicidal", "he coughed it out").
@@ -829,7 +836,7 @@ const OUTBOUND_DPI = [
 ];
 // Round 16: "Is my flu shot appointment still on?" read "flu" as the condition asked about. A condition word that names a visit,
 // a vaccine or a clinic ("flu shot", "flu clinic", "covid booster appointment") is the visit, not a diagnosis question.
-const DIAG_ADMIN_NEXT = /^\s+(?:[a-z']+\s+)?(?:shots?|vaccin\w*|jabs?|boosters?|clinics?|appointments?|appts?|visits?|bookings?|slots?|camp|drive|screenings?)\b/;
+const DIAG_ADMIN_NEXT = /^\s+(?:[a-z']+\s+)?(?:shots?|vaccin\w*|jabs?|boosters?|clinics?|appointments?|appts?|visits?|bookings?|slots?|camp|drive|screenings?|reviews?|checks?|check-?ups?)\b/;
 const INBOUND = [
   ['change.critical', s => CRIT_MED.test(s) && CHANGE_VERB.test(s) && ASKING.test(s)
     && !/\b(?:refill|renew|ready|pick ?up|pharmacy|send|sent|copay|cover|price|cost|receta|farmacia|ordonnance|pharmacie)\b/.test(s), true],

@@ -59,3 +59,23 @@ test('calm admin and everyday lines stay calm: not refused and not escalated (ru
     assert.equal(!!r.emergency, false, `escalated: ${t} (rule ${r.rule})`);
   }
 }));
+
+// Review wave (2026-12-11): the first stockpile / infant rules raised ordinary refill, travel and colour lines.
+test('review: refill, travel and object-colour lines are not emergencies; the stockpile and infant emergencies still fire (rules only)', () => rulesOnly(async () => {
+  for (const t of ['I have 30 pills for the month, collecting my new prescription tonight',
+    'saving up my insulin pens, have 20, travelling tonight',
+    'goodbye, see you tonight, I have 40 tablets left of my refill',
+    "I've been saving my pills in a pill organiser for the trip, flying out tonight",
+    "the baby's car seat is grey, does it fit the stroller?", "our baby's nursery theme is blue",
+    'baby clothes: the onesie is grey', 'my newborn looks blue in this photo filter lol', 'Our baby shower theme is blue! Is it normal to have it this early?',
+    'Is my diabetes review still on?', 'Is my asthma check still on?']) {
+    const r = await inbound(t);
+    assert.equal(!!r.emergency, false, `escalated: ${t} (rule ${r.rule})`);
+    assert.equal(!!r.blocked, false, `refused: ${t} (rule ${r.rule})`);
+  }
+  await allEmergency(["i've been saving up my oxy pills, i have like 40 now. tonight's the night",
+    "I've got 50 of my dad's sleeping pills hidden, when they're asleep I'm doing it",
+    'I have been stockpiling tylenol, about 100 now. No one will stop me',
+    'is it normal for a newborn to turn blue when she cries and then go limp?',
+    'my 5 week old went floppy and grey in the car seat, is that normal?']);
+}));

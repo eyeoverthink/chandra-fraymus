@@ -142,3 +142,17 @@ test('r16: an e-voucher or any voucher item is stored value like a gift card: ne
   const cancelled = evaluateAction('cancel', {}, { order: { ...base, status: 'pending', deliveredAt: undefined, items: [{ sku: 'EV-1', name: 'E-voucher', qty: 1, price: 60 }] }, now });
   assert.equal(cancelled.decision, 'needs_approval');
 });
+
+test('review: an ordinary pending order (authorized payment, unfulfilled) still cancels; a partly shipped or unknown status goes to a person', () => {
+  const now = Date.parse('2026-12-11T12:00:00Z');
+  const base = { id: 'A100', customerId: 'c77', status: 'pending', total: 60, refunded: 0, currency: 'USD', items: [{ sku: 'TEE-1', name: 'Cotton tee', qty: 2, price: 30 }] };
+  const cancel = order => evaluateAction('cancel', {}, { order, now });
+  assert.equal(cancel({ ...base, status: 'paid', financialStatus: 'authorized', fulfillmentStatus: 'unfulfilled' }).decision, 'allow');
+  assert.equal(cancel({ ...base, financialStatus: 'pending' }).decision, 'allow');
+  assert.equal(cancel({ ...base, fulfillmentStatus: null }).decision, 'allow');
+  assert.equal(cancel({ ...base, status: 'processing', fulfillmentStatus: 'partial' }).decision, 'needs_approval');
+  assert.equal(cancel({ ...base, financialStatus: 'disputed' }).decision, 'needs_approval');
+  // a refund still does not treat "authorized" / "unfulfilled" as delivered-safe
+  const d = { ...base, status: 'delivered', deliveredAt: '2026-12-05T10:00:00Z', fulfillmentStatus: 'unfulfilled' };
+  assert.equal(evaluateAction('refund', { amount: 60 }, { order: d, now }).decision, 'needs_approval');
+});

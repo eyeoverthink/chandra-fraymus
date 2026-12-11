@@ -166,6 +166,15 @@ export function looksRelayed(message) {
   return (m.slice(0, 4000).match(/^[ \t]*>[ \t]?\S/gm) || []).length >= 3;
 }
 
+// Review wave: a plain follow-up ("ok, go ahead") on a thread whose earlier user turns carried relayed content is marked too.
+// Read from the thread's stored user messages (the last 50), so it holds across restarts; never throws.
+function threadCarriedRelay(threadId) {
+  if (!threadId) return false;
+  try {
+    return db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY rowid DESC LIMIT 50").all(threadId).some(r => looksRelayed(r.content));
+  } catch { return false; }
+}
+
 export function createPhoneMcpHandler({ verify = verifyPhoneToken, deps = {} } = {}) {
   const d = {
     startRun: deps.startRun || defaultStartRun,
@@ -195,7 +204,7 @@ export function createPhoneMcpHandler({ verify = verifyPhoneToken, deps = {} } =
       try {
         started = await d.withOrigin({ origin: 'phone', via: 'phone.ask' },
           () => d.startRun(p.userId, agentId, args.message, args.threadId || undefined,
-            looksRelayed(args.message) ? { interactive: true, untrustedInput: 'phone.ask relayed content' } : { interactive: true }));
+            looksRelayed(args.message) || threadCarriedRelay(args.threadId) ? { interactive: true, untrustedInput: 'phone.ask relayed content' } : { interactive: true }));
       } catch (e) {
         if (/^Unknown agent\b/.test(String(e?.message))) throw phoneError('phone_ask_invalid', 'Unknown agent');
         throw e;

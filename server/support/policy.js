@@ -333,8 +333,10 @@ export function evaluateAction(action, args = {}, { order = null, policy = DEFAU
     // fields the policy does not read, stored-value items (strictOrderReasons), and flags or risk words anywhere (orderRisk).
     // The owner's free-text judge is not consulted for a cancel: free text on a cancel always goes to a person.
     const reasons = [];
-    // the statuses a cancel accepts (pending, processing ...) are known-safe here, as delivered is for a refund
-    if (policy.strictOrder !== false) reasons.push(...strictOrderReasons(order, { ...policy, safeStatuses: [...(policy.safeStatuses || []), ...policy.cancellableStatuses] }));
+    // the statuses a cancel accepts (pending, processing ...) are known-safe here, as delivered is for a refund; so are the payment
+    // and fulfilment states of an ordinary order not yet shipped (review wave: a Shopify-style "authorized" / "unfulfilled" order
+    // went to a person). "partial" (some items shipped) is not on this list.
+    if (policy.strictOrder !== false) reasons.push(...strictOrderReasons(order, { ...policy, safeStatuses: [...(policy.safeStatuses || []), ...policy.cancellableStatuses, 'unfulfilled', 'authorized', 'pending'] }));
     else { const unknown = unknownOrderFields(order, policy); if (unknown.length) reasons.push(`the order record has a field the policy does not read (${unknown.join(', ').slice(0, 60)}), so a person decides`); }
     for (const r of orderRisk(order, policy)) if (!reasons.includes(r)) reasons.push(r);
     return { action, decision: reasons.length ? 'needs_approval' : 'allow', reasons };
