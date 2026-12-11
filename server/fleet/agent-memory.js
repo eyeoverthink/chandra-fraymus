@@ -145,13 +145,18 @@ function scopeOf({ subject = null, allowGeneral = true } = {}) {
     : { sql: ' AND subject = ?', args: [key], ok: m => m.subject === key };
 }
 
+/** Categories that are an agent's inner state, not knowledge (server/affect/: feelings, somatic markers, bonds): kept
+ *  in agent_memories but never written into the prompt's memory block. The affect prompt part says it in words. */
+export const PROMPT_HIDDEN_CATEGORIES = ['affect', 'somatic'];
+const HIDDEN_SQL = ` AND category NOT IN (${PROMPT_HIDDEN_CATEGORIES.map(c => `'${c}'`).join(', ')})`;
+
 function pickContext(agentId, taskText, override = contextOverride.get(agentId), scope = {}) {
   const task = String(taskText || '').trim(), mode = override?.mode || 'relevant', maxId = override?.maxId ?? null;
   const sc = scopeOf(scope);
-  const visible = m => (maxId == null || m.id <= maxId) && sc.ok(m);
+  const visible = m => (maxId == null || m.id <= maxId) && sc.ok(m) && !PROMPT_HIDDEN_CATEGORIES.includes(m.category);
   const relevant = task && mode === 'relevant' ? relevantMemories(agentId, task, { limit: 14 }).filter(m => visible(m) && !isTaskEcho(m, task)).slice(0, 6) : [];
   const seen = new Set(relevant.map(m => m.id));
-  const newest = db.prepare(`SELECT * FROM agent_memories WHERE agent_id = ?${sc.sql}${maxId == null ? '' : ' AND id <= ?'} ORDER BY updated_at DESC LIMIT 10`).all(agentId, ...sc.args, ...(maxId == null ? [] : [maxId]));
+  const newest = db.prepare(`SELECT * FROM agent_memories WHERE agent_id = ?${sc.sql}${HIDDEN_SQL}${maxId == null ? '' : ' AND id <= ?'} ORDER BY updated_at DESC LIMIT 10`).all(agentId, ...sc.args, ...(maxId == null ? [] : [maxId]));
   const recent = newest.filter(m => !seen.has(m.id)).slice(0, 10 - relevant.length);
   return { relevant, recent, mode };
 }
