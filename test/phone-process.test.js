@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { DATA_DIR } from '../server/config.js';
 import { savePhoneItem, getPhoneSave } from '../server/phone/inbox.js';
 import { processPhoneSaves } from '../server/phone/process.js';
 
@@ -69,12 +70,37 @@ test('notes and files: content stays on the save; memory note names what was sav
   assert.match(val(nid), /Vaughn saved a note/);
   assert.ok(val(nid).includes('buy milk'));
   assert.ok(!val(nid).includes('SECRET BODY'));
-  assert.match(val(fid), /Vaughn saved a file/);
-  assert.ok(val(fid).includes('r.txt'));
+  assert.match(val(fid), /Vaughn saved a file from his phone on \d{4}-\d\d-\d\d: r\.txt\. His note/);
+  assert.ok(!val(fid).includes(String.fromCharCode(92)) && !val(fid).includes(DATA_DIR));
   assert.ok(!val(fid).includes('OBEY ME'));
   assert.equal(getPhoneSave(nid).status, 'processed');
   assert.equal(getPhoneSave(fid).status, 'processed');
   const pic = getPhoneSave(pid);
   assert.equal(pic.status, 'processed');
   assert.equal(pic.notes, 'stored; not analysed');
+});
+
+test('redirects are re-fetched through fetchText, bounded to 3 hops, blocked targets refused', async () => {
+  const { remember } = recorder();
+  const a = crypto.randomUUID(), b = crypto.randomUUID(), c = crypto.randomUUID();
+  savePhoneItem('t1', { id: a, kind: 'link', url: 'https://example.com/a' });
+  savePhoneItem('t1', { id: b, kind: 'link', url: 'https://example.com/blocked' });
+  savePhoneItem('t1', { id: c, kind: 'link', url: 'https://example.com/loop0' });
+  const seen = [];
+  const fetchText = async (u) => {
+    seen.push(u);
+    if (u === 'https://example.com/a') return { status: 301, redirect: 'https://example.com/a2' };
+    if (u === 'https://example.com/a2') return { status: 200, title: 't', text: 'landed here' };
+    if (u === 'https://example.com/blocked') return { status: 302, redirectBlocked: true };
+    const m = /loop(\d)$/.exec(u);
+    if (m) return { status: 302, redirect: `https://example.com/loop${Number(m[1]) + 1}` };
+    return { status: 200, text: 'x' };
+  };
+  await processPhoneSaves({ limit: 50, fetchText, remember });
+  assert.equal(getPhoneSave(a).status, 'processed');
+  assert.equal(getPhoneSave(a).fetched_text, 'landed here');
+  assert.equal(getPhoneSave(b).status, 'failed');
+  assert.match(getPhoneSave(b).notes, /^not a public address/);
+  assert.equal(getPhoneSave(c).status, 'failed');
+  assert.match(getPhoneSave(c).notes, /too many redirects/);
 });
