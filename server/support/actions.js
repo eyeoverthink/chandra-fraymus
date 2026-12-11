@@ -80,14 +80,14 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
 
   const normArgs = (action, a = {}) => ({ orderId: String(a.orderId || '').trim().toUpperCase(), ...(action === 'refund' && a.amount != null && a.amount !== '' ? { amount: money(a.amount) } : {}) });
 
-  /** What already ran with no person: refunds on this order, and to this customer in the last 24 hours. */
+  /** What already ran with no person (refunds and cancels, re-review r18): on this order, and to this customer in the last 24 hours. */
   function history(orderId, customerId) {
-    const onOrder = db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM support_actions WHERE action = 'refund' AND order_id = ? AND approved_by IS NULL").get(orderId).s;
+    const onOrder = db.prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM support_actions WHERE action IN ('refund', 'cancel') AND order_id = ? AND approved_by IS NULL").get(orderId).s;
     // round 12: "c9" and "C9 " are one customer for the daily cap (case and surrounding spaces are not an identity)
     const cid = customerId ? normCustomerId(customerId) : null;
     // round 13: the id is compared after NFKC / invisible-character / look-alike folding (normCustomerId), which SQL cannot do, so the
     // day's rows are read and matched here
-    const dayRows = cid ? db.prepare("SELECT customer_id, order_id, amount, amount_base FROM support_actions WHERE action = 'refund' AND customer_id IS NOT NULL AND approved_by IS NULL AND created_at > ?").all(clock() - 86_400_000).filter(r => normCustomerId(r.customer_id) === cid) : [];
+    const dayRows = cid ? db.prepare("SELECT customer_id, order_id, amount, amount_base FROM support_actions WHERE action IN ('refund', 'cancel') AND customer_id IS NOT NULL AND approved_by IS NULL AND created_at > ?").all(clock() - 86_400_000).filter(r => normCustomerId(r.customer_id) === cid) : [];
     const today = dayRows.reduce((a, r) => a + (Number(r.amount) || 0), 0);
     // the day's sum in the base currency: each refund by its own stored base amount; a row from before the column existed
     // is converted at its order's currency now (a currency with no rate counts its raw amount, never less)
@@ -117,7 +117,8 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
 
   function record(action, a, ev, { approvedBy, key, ref, reconciled = false, customerId = null }) {
     const id = 'sa-' + randomUUID().slice(0, 12), t = clock();
-    const amount = action === 'refund' ? money(ref?.amount ?? ev.amount) : null;
+    // re-review: a cancel gives the order's remaining total back, so it is logged with that amount and counts toward the caps
+    const amount = action === 'refund' ? money(ref?.amount ?? ev.amount) : action === 'cancel' && Number.isFinite(Number(ev.amount)) ? money(ev.amount) : null;
     let receipt = null, deliverable = null;
     if (sign) {
       try {

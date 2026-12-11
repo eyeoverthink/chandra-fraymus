@@ -213,3 +213,28 @@ test('r18 review I5: a cancel is at least as strict as a refund: history caps, z
   assert.notEqual(cancel({ ...o, refunded: 100 }).decision, 'allow');
   assert.notEqual(cancel({ ...o, refunded: -5 }).decision, 'allow');
 });
+
+// Re-review of 05b0e6e: the action log's caps summed refunds only, so five 90 USD auto-cancels for one customer all ran (refunds stopped
+// after one). Cancels and refunds now count together on the order and in the customer's day; hyphen / apostrophe forms of stored value.
+test('r18 re-review I5: auto-cancels count toward the per-customer daily cap with refunds (end to end)', async () => {
+  const five = [1, 2, 3, 4, 5].map(i => ({ id: `ORD-C${i}`, customerId: 'c9', total: 90, currency: 'USD', status: 'pending' }));
+  const backend = createMockBackend({ orders: five });
+  const actions = createSupportActions({ db: new Database(':memory:'), backend, clock: () => NOW });
+  const results = [];
+  for (const o of five) results.push(await actions.perform('cancel', { orderId: o.id }, { idempotencyKey: `c-${o.id}`, customerId: 'c9' }));
+  assert.equal(results[0].executed, true, 'the first cancel runs');
+  for (const r of results.slice(1)) { assert.equal(r.executed, false, 'later cancels wait for a person'); assert.equal(r.needsApproval, true); }
+  // and a refund after one auto-cancel of 90 is held too (90 + 90 > 150 a day)
+  const b2 = createMockBackend({ orders: [{ id: 'ORD-X1', customerId: 'c8', total: 90, currency: 'USD', status: 'pending' }, { id: 'ORD-X2', customerId: 'c8', total: 90, currency: 'USD', status: 'delivered', deliveredAt: NOW - DAY }] });
+  const a2 = createSupportActions({ db: new Database(':memory:'), backend: b2, clock: () => NOW });
+  assert.equal((await a2.perform('cancel', { orderId: 'ORD-X1' }, { idempotencyKey: 'x1', customerId: 'c8' })).executed, true);
+  const held = await a2.perform('refund', { orderId: 'ORD-X2', amount: 90 }, { idempotencyKey: 'x2', customerId: 'c8' });
+  assert.equal(held.executed, false); assert.equal(held.needsApproval, true);
+});
+test('r18 re-review I4: curly apostrophes, Unicode hyphens and runs of separators in stored-value names', () => {
+  const now = Date.parse('2026-12-11T12:00:00Z');
+  const base = { id: 'A100', customerId: 'c77', status: 'delivered', total: 40, refunded: 0, currency: 'USD', deliveredAt: '2026-12-05T10:00:00Z' };
+  for (const name of ['Bon d’achat', 'Bon dʼachat', 'Buono\u2011regalo', 'Carte  -  cadeau', 'Tarjeta\u2014regalo', 'Geschenk\u2212Karte', 'Carte \u2013 cadeau']) {
+    assert.equal(evaluateAction('refund', { amount: 40 }, { order: { ...base, items: [{ sku: 'SV', name, qty: 1, price: 40 }] }, now }).decision, 'needs_approval', name);
+  }
+});

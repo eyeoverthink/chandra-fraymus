@@ -81,6 +81,9 @@ const STORED_VALUE_INTL = [
   `credito${SV_SEP}(?:(?:de|en|en la)${SV_SEP})?tienda`, String.raw`\w*gutschein\w*`, `geschenk${SV_SEP}(?:karte|gutschein)\\w*`, String.raw`guthaben\w*`, String.raw`wertkarte\w*`,
   `buon[oi]${SV_SEP}(?:regalo|acquisto)`, `carta${SV_SEP}regalo`, `credito${SV_SEP}(?:(?:in|del)${SV_SEP})?negozio`, `vales?${SV_SEP}(?:presente|compras?|regalo)`,
   `cart(?:ao|oes)${SV_SEP}(?:de${SV_SEP})?presente`, `credito${SV_SEP}(?:na|da)${SV_SEP}loja`].join('|');
+// re-review: curly / modifier apostrophes as ', every Unicode hyphen or dash as -, and a run of separators as one ("Bon d’achat",
+// "Buono‑regalo" with U+2011, "Carte  -  cadeau") before the stored-value and sale words are matched
+const riskText = v => fold(String(v)).toLowerCase().replace(/[\u2018\u2019\u02bc\u02bb\u2032\u00b4\u0060]/g, "'").replace(/[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]/g, '-').replace(/[\s_-]{2,}/g, m => (m.includes('-') ? '-' : ' '));
 const CATALOG_RISK = new RegExp(`${SALE_WORDS}|gift[\\s_-]?(?:card|certificate|voucher)|e-?gift|store[\\s_-]?credit|prepaid|top-?up|vouchers?|wallet[\\s_-]?(?:credit|balance|funds?|load)|account[\\s_-]?credit|credit[\\s_-]?packs?|${STORED_VALUE_INTL}`, 'i');
 // Round 16: an "E-voucher" item auto-refunded. A voucher of any kind ("E-voucher", "eVoucher", "Spa voucher"), wallet or account
 // credit and a credit pack are stored value, like a gift card: a refund of one never runs without a person.
@@ -110,7 +113,7 @@ export function orderRisk(order, policy = DEFAULT_POLICY) {
     if (typeof v === 'string' && /^tags?$/i.test(k) && okTags.has(normValue(v))) return;   // round 14: a tag on the owner's safe list is not read for risk words (no-return-needed)
     if (FLAG_KEY.test(k) && !isFalsey(v)) { reasons.push(/dispute|chargeback|charge.?back|fraud/i.test(k) ? `the order has a dispute, chargeback or fraud flag (${path.slice(0, 40)}), so a person decides` : `it is a final-sale or non-returnable item (${path.slice(0, 40)})`); return; }
     if (OK_KEY.test(k) && isFalsey(v) && v !== undefined && v !== null) { reasons.push(`it is marked as not returnable (${path.slice(0, 40)})`); return; }
-    if (typeof v === 'string' && v.length <= 2000 && (CATALOG_LABEL_KEYS.has(nk(k)) ? CATALOG_RISK : RISK_WORDS).test(fold(v).toLowerCase())) reasons.push(`the order text says final sale, no returns, a dispute or fraud (${path.slice(0, 40)}), so a person decides`);
+    if (typeof v === 'string' && v.length <= 2000 && (CATALOG_LABEL_KEYS.has(nk(k)) ? CATALOG_RISK : RISK_WORDS).test(riskText(v))) reasons.push(`the order text says final sale, no returns, a dispute or fraud (${path.slice(0, 40)}), so a person decides`);
   };
   try { walk(order, '', '', 0); } catch (_) { reasons.push('the order record could not be read in full, so a person decides'); }
   // line items: prices must add up
@@ -203,7 +206,7 @@ export function strictOrderReasons(order, policy = DEFAULT_POLICY, { freeTextOk 
   const checkLabel = (v, path) => {
     if (typeof v === 'number') return;
     if (typeof v !== 'string' || v.length > 200 || /[\r\n]/.test(v)) { bad('a field that should be a short label holds free text or something else', path); return; }
-    if (CATALOG_RISK.test(fold(v).toLowerCase())) bad('an item or label in the order is a gift card, store credit, final sale or non-returnable', path);
+    if (CATALOG_RISK.test(riskText(v))) bad('an item or label in the order is a gift card, store credit, final sale or non-returnable', path);
   };
   const checkNum = (v, path, neg) => {
     const n = typeof v === 'number' ? v : typeof v === 'string' && /^\s*-?\d+(?:\.\d+)?\s*$/.test(v) ? Number(v) : NaN;
@@ -373,7 +376,7 @@ export function evaluateAction(action, args = {}, { order = null, policy = DEFAU
         else if (dayBase + b > perDay + 1e-9) reasons.push(`together with today's other refunds it is over the ${perDay} ${policy.baseCurrency || 'USD'} daily automatic limit`);
       }
     }
-    return { action, decision: reasons.length ? 'needs_approval' : 'allow', reasons };
+    return { action, decision: reasons.length ? 'needs_approval' : 'allow', reasons, ...(plainNumber(order.total) ? { amount: money(Math.max(0, remainingOf(order))) } : {}) };
   }
   if (action === 'refund') {
     const remaining = remainingOf(order);
