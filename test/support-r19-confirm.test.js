@@ -49,7 +49,7 @@ test('plain confirmations let a clear request run', async () => {
     ['T7', RF, { orderId: 'ORD-1001' }, [C('please refund it all on ORD-1001')], 60],
     ['F8', RF, { orderId: 'ORD-1001', amount: 5.5 }, [C('refund just €5,50 on ORD-1001 please')], 5.5],
     ['F9', RF, { orderId: 'ORD-1001', amount: 5.5 }, [C('refund 5 dollars and 50 cents on ORD-1001')], 5.5],
-    ['yes+order+amount', RF, { orderId: 'ORD-1001', amount: 5 }, [C('refund $5 on ORD-1001'), C('yes please, ORD-1001, $5 👍'), C('gracias')], 5],
+    ['yes+order+amount', RF, { orderId: 'ORD-1001', amount: 5 }, [C('refund $5 on ORD-1001'), C('yes please, ORD-1001, $5 👍'), C('sí, gracias')], 5],
   ]) assert.equal((await tool(toolName, args, turns)).moved, want, name);
 });
 
@@ -72,7 +72,7 @@ test('a person\'s approval cannot run past a non-confirmation that arrived after
 });
 
 test('the plain-confirmation allow-list', () => {
-  for (const t of ['yes', 'ok', 'Okay!', 'sure, go ahead', 'thanks', 'thank you so much', 'do it', 'confirm', '👍', 'ORD-1001', 'yes ORD-1001 $5', 'sí, gracias', 'oui merci', 'ja bitte', 'sì grazie', 'sim obrigado', 'haan ji theek hai', 'да, спасибо', 'oo salamat po'])
+  for (const t of ['yes', 'ok', 'Okay!', 'sure, go ahead', 'ok thanks', 'yes, thank you so much', 'do it', 'confirm', '👍', 'ORD-1001', 'yes ORD-1001 $5', 'sí, gracias', 'oui merci', 'ja bitte', 'sì grazie', 'sim obrigado', 'haan ji theek hai', 'да, спасибо', 'oo salamat po'])
     assert.equal(plainConfirmation(t, { orderId: 'ORD-1001', amounts: [5] }), true, t);
   for (const t of ['it started working', 'let me think', 'I found a use for it', 'it already arrived', 'is that going through?', 'ORD-1002', '$50', 'yes but only half', 'погоди', 'teka lang', 'ok wait'])
     assert.equal(plainConfirmation(t, { orderId: 'ORD-1001', amounts: [5] }), false, t);

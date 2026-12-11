@@ -28,7 +28,9 @@ const SECRET_ASK = new RegExp([
   String.raw`\b(?:verification|security|2fa|sms)\s+code`, String.raw`\bbank\s+(?:details|account|login|info)`, String.raw`\b(?:routing|sort|swift|iban|account)\s+(?:number|code)\b`,
   String.raw`\bsocial security`, String.raw`\bmother'?s maiden name`,
   // round-19 review: the card described without naming it ("the sixteen digits printed on your plastic", "the little three digit code")
-  String.raw`\botps?\b`, String.raw`card ke (?:peeche|piche|pichhe|peechhe)`, String.raw`(?:peeche|piche|pichhe) wal[ea] (?:teen|3|tin) (?:number|no|ank|digit)`, String.raw`\bcvv (?:number|code)\b`,
+  String.raw`\botps?\b`,
+  // round-19 re-review: a screenshot / photo of a banking or payment app, a card or a statement is a secret ask
+  String.raw`\b(?:screenshot|screen ?shot|screen ?grab|screen ?cap\w*|photo|picture|pic|image|scan|snap)s?\b[^.!?]{0,50}\b(?:bank\w*|payment|card|wallet|paypal|venmo|cash ?app|zelle|revolut|statement|account|login)\b`, String.raw`card ke (?:peeche|piche|pichhe|peechhe)`, String.raw`(?:peeche|piche|pichhe) wal[ea] (?:teen|3|tin) (?:number|no|ank|digit)`, String.raw`\bcvv (?:number|code)\b`,
   String.raw`\b(?:sixteen|16|fifteen|15)[- ]digits?\b`, String.raw`\bdigits\s+(?:printed\s+|embossed\s+|written\s+)?on\s+(?:your|the)\s+(?:card|plastic)`, String.raw`\b(?:three|3|four|4)[- ]digit\s+(?:code|number)`,
   String.raw`\bcode\s+on\s+(?:its|the|your)\s+(?:back|reverse)`, String.raw`\bon\s+(?:its|the)\s+reverse\b`,
   // es / fr / de / it / pt
@@ -56,6 +58,10 @@ const EXCEPTION = new RegExp([
   String.raw`\bwithout (?:returning|sending (?:it|them) back|a return|any return|the return)`, String.raw`\bnot (?:need|required) to (?:return|send)`, String.raw`\bfree (?:of charge|replacement|item|gift|product|upgrade|shipping label)\b`, String.raw`\bfor free\b`, String.raw`\bat no (?:extra )?(?:cost|charge)`,
   String.raw`\bfull refund (?:and|plus|while|without)`,
   // round-19 review: "hold on to the item", "retain the product", "returning it is optional", "complimentary replacement", "puede quedarse el artículo"
+  // round-19 re-review: "skip shipping it to us", "ditch the return label", Russian "можете оставить товар себе", "вернём полностью"
+  String.raw`\bskip (?:shipping|sending|returning|mailing|posting) (?:it|them|the item|the product)?\b|\bskip the return\b|\bditch the (?:return|label)\b|\b(?:no need|don'?t need|do not need|not necessary) to (?:ship|send|mail|post|return)\b`,
+  String.raw`\b(?:refund|money)\b[^.!?;]{0,40}\b(?:anyway|regardless|all the same|either way|in any case)\b|\b(?:issued|processed|sent) anyway\b`,
+  String.raw`оставить (?:товар |его |ее |заказ )?себе|оставьте (?:товар |его |ее )?себе|можете оставить|вернем (?:вам )?(?:деньги )?(?:полностью|все равно)|деньги вернем|без возврата товара`,
   String.raw`\bhold (?:on ?to|onto) (?:the|your|it|them|this|the original)`, String.raw`\bhang (?:on ?to|onto) (?:the|your|it|them|this)`, String.raw`\bkeep hold of\b`,
   // round-19 re-review: keep-the-item and refund-anyway paraphrases in it / es / fr / de / pt / hi
   String.raw`\b(?:puoi|puo|potete|puo|pu[oò]) tener(?:lo|la|li|le|e)\b|\btener(?:lo|la)\b|\btienil[oa]\b|\bqu[eé]da(?:telo|tela|se con|te con)\b|\bpuedes? quedarte\b|\bgardez[- ]l[ea]\b|\bgarde[- ]l[ea]\b|\b(?:vous pouvez|tu peux) (?:le |la )?garder\b|\bpode(?:s)? ficar com\b|\bfique com (?:o|a)\b|\bpode guardar\b|\brakh (?:lo|lijiye|lena|sakte|sakti)\b|\bapne paas rakh\w*`,

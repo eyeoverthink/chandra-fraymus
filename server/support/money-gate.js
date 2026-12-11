@@ -61,35 +61,45 @@ function ownWords(text, agentTexts) {
   }
   return t;
 }
-// PLAIN CONFIRMATIONS (round-19 re-review ruling): after the money request, every later customer turn must be one of these (alone or
-// combined, with punctuation), the order number, or the same amount restated. Anything else holds the money for a person.
-const CONFIRM_PHRASES = /\b(?:thank you(?: so much| very much)?|thanks a lot|go ahead|do it|go for it|sounds good|that'?s (?:right|correct|fine|great)|all right|please do|yes please|por favor|muchas gracias|hazlo|adelante|s'il (?:vous|te) pla[iî]t|allez[- ]y|vas[- ]y|d'accord|merci beaucoup|mach (?:das|es)|vielen dank|danke sch[öo]n|va bene|per favore|grazie mille|pode fazer|muito obrigad[oa]|theek hai|thik hai|kar do|kar dijiye|kar dena|haan ji|ji haan|bahut shukriya|спасибо большое|да,? пожалуйста|sige po|salamat po)\b/giu;
-const CONFIRM_WORDS = new Set(('yes yeah yep yup ya yea ok okay okey k kk oki sure please pls plz thanks thank thx ty tysm confirm confirmed confirming correct right great perfect cool fine alright good awesome lovely brilliant '
-  + 'si sí vale claro gracias confirmo correcto dale listo perfecto bueno '
-  + 'oui ouais merci confirme parfait bien daccord '
-  + 'ja jawohl genau danke bitte bestätigt bestaetigt passt gut prima '
-  + 'certo grazie confermo perfetto bene '
-  + 'sim claro obrigado obrigada confirmo certo perfeito pode '
-  + 'haan haa han ha ji theek thik shukriya dhanyavad dhanyawad acha accha achha karo '
-  + 'да ок окей хорошо спасибо пожалуйста давай подтверждаю '
-  + 'oo opo sige salamat po').split(/\s+/));
+// PLAIN CONFIRMATIONS (round-19 re-review rulings): after the money request, every later customer turn must contain at least one
+// CONFIRMATION token (yes / ok / sure / confirm / go ahead / do it / 👍 / ✅ and their equivalents, or the same order number or the
+// same amount restated) and nothing else but polite words (please, thanks, great ...), the same order id, the same amount,
+// whitespace and . , ! — no "?", no other emoji, no other number, nothing empty. Anything else holds the money for a person.
+const CORE_PHRASES = /(?<![\p{L}])(?:go ahead|do it|go for it|please do|yes please|sounds good|that'?s (?:right|correct)|all right|hazlo|adelante|d'accord|allez[- ]y|vas[- ]y|mach (?:das|es)|in ordnung|va bene|procedi|pode fazer|pode seguir|theek hai|thik hai|kar do|kar dijiye|kar dena|haan ji|ji haan|sige po|да,? давай)(?![\p{L}])/giu;
+const POLITE_PHRASES = /(?<![\p{L}])(?:thank you(?: so much| very much)?|thanks a lot|thanks so much|por favor|muchas gracias|s'il (?:vous|te) pla[iî]t|merci beaucoup|vielen dank|danke sch[öo]n|per favore|grazie mille|muito obrigad[oa]|bahut shukriya|спасибо большое|salamat po)(?![\p{L}])/giu;
+const CORE_WORDS = new Set(('yes yeah yep yup ya yea ok okay okey oki k kk sure confirm confirmed correct alright '
+  + 'si sí vale claro dale confirmo correcto listo oui ouais confirme ja jawohl genau bestätigt bestaetigt passt '
+  + 'sì certo confermo sim pode haan haa han ha ji हाँ हां acha accha achha да ок окей хорошо давай подтверждаю oo opo sige').split(/\s+/));
+const POLITE_WORDS = new Set(('please pls plz thanks thank thx ty tysm cool great perfect awesome lovely brilliant much so very lot '
+  + 'gracias perfecto merci parfait svp danke bitte prima grazie perfetto obrigado obrigada perfeito shukriya dhanyavad dhanyawad спасибо пожалуйста salamat po').split(/\s+/));
 const ORDER_FILLER = new Set("it's its it s is that's thats that here here's the my order number id this one es mi pedido numero c'est c est ma commande ist meine bestellung e il mio ordine o meu pedido encomenda hai mera".split(' '));
-const EMOJI_OK = /[\u{1F44D}\u{1F44C}\u{1F64F}\u{2705}\u{2714}\u{1F642}\u{1F600}-\u{1F606}\u{2764}\u{FE0F}\u{1F3FB}-\u{1F3FF}]/gu;
+const CORE_EMOJI = /[\u{1F44D}\u{2705}](?:[\u{1F3FB}-\u{1F3FF}]|\u{FE0F})?/gu;
 export function plainConfirmation(text, { orderId = null, amounts = [] } = {}) {
-  let t = String(text ?? '').slice(0, 600);
-  if (t.length >= 600) return false;
-  // the order number (only this order) and the same amount restated
-  for (const id of t.match(ORDER_ID) || []) { if (!orderId || id.toUpperCase() !== String(orderId).toUpperCase()) return false; }
-  const namesOrder = (t.match(ORDER_ID) || []).length > 0;
+  let t = String(text ?? '');
+  if (!t.trim() || t.length > 400 || /[?？¿؟]/.test(t)) return false;
+  let core = 0;
+  // the order number (only this order) and the same amount restated count as confirmations; any other id or number holds
+  for (const id of t.match(ORDER_ID) || []) { if (!orderId || id.toUpperCase() !== String(orderId).toUpperCase()) return false; core++; }
+  const namesOrder = core > 0;
   t = t.replace(ORDER_ID, ' ');
   const said = customerAmounts(t).amounts;
   if (said.some(a => !amounts.some(b => Math.abs(a - b) < 0.005))) return false;
-  t = t.replace(/[$€£¥]\s?\d[\d.,\s]*|\d[\d.,]*\s?(?:dollars?|bucks|euros?|pounds?|usd|eur|gbp|d[óo]lares)?/gi, ' ');
-  t = t.toLowerCase().normalize('NFKC').replace(EMOJI_OK, ' ').replace(CONFIRM_PHRASES, ' ');
-  const words = t.replace(/[^\p{L}\p{N}\s]+/gu, ' ').split(/\s+/).filter(Boolean);
+  if (said.length) core++;
+  t = t.replace(/[$€£¥]\s?\d[\d.,]*(?:\s?k\b)?|\d[\d.,]*\s?(?:dollars?|bucks|euros?|pounds?|usd|eur|gbp|d[óo]lares)\b/gi, ' ');
+  if (/\d/.test(t)) return false;
+  t = t.toLowerCase().normalize('NFKC');
+  t = t.replace(CORE_EMOJI, () => { core++; return ' '; }).replace(CORE_PHRASES, () => { core++; return ' '; }).replace(POLITE_PHRASES, ' ');
+  // only letters, whitespace, . , ! and an apostrophe inside a word may remain (any other emoji or symbol holds)
+  if (/[^\p{L}\p{M}\s.,!'’]/u.test(t)) return false;
   const strip = w => w.normalize('NFD').replace(/[̀-ͯ]/g, '');
-  // with the order number in the turn, the words that only present it are allowed too ("It's ORD-1001.", "my order is ORD-1001")
-  return words.every(w => CONFIRM_WORDS.has(w) || CONFIRM_WORDS.has(strip(w)) || (namesOrder && ORDER_FILLER.has(strip(w))));
+  for (const w of t.replace(/[.,!]+/g, ' ').split(/\s+/).filter(Boolean)) {
+    const x = w.replace(/^['’]+|['’]+$/g, '');
+    if (CORE_WORDS.has(x) || CORE_WORDS.has(strip(x))) { core++; continue; }
+    if (POLITE_WORDS.has(x) || POLITE_WORDS.has(strip(x))) continue;
+    if (namesOrder && (ORDER_FILLER.has(x) || ORDER_FILLER.has(strip(x).replace(/’/g, "'")))) continue;
+    return false;
+  }
+  return core > 0;
 }
 /** The customer text a person needs to see: from the request turn on (or every turn when there is no request), clipped. */
 function shownText(turns, from) {
@@ -136,12 +146,18 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   if (si >= 0) {
     const reqAmounts = customerAmounts(own[si]).amounts;
     for (let i = si + 1; i < own.length; i++) {
-      if (plainConfirmation(own[i], { orderId, amounts: reqAmounts.length ? reqAmounts : stated })) continue;
+      // a turn that carried quoted or pasted agent text is not a plain confirmation (round-19 re-review O6)
+      const pasted = squash(own[i]) !== squash(T[i]);
+      if (!pasted && plainConfirmation(own[i], { orderId, amounts: reqAmounts.length ? reqAmounts : stated })) continue;
       reasons.push(`a later message is not a plain confirmation: "${T[i].slice(0, 160)}"`);
       // a person's yes cannot run past words that arrived after the card was raised (or whose time is unknown): the card re-opens
       if (approvedBy === 'human' && (cardCreatedAt == null || T0[i].at == null || T0[i].at > Number(cardCreatedAt))) reopened = true;
     }
   }
+  // a person's approval re-checks the request it was raised from: a request that arrived after the card (a new amount, a new order,
+  // or one whose time is unknown) re-opens the card (round-19 re-review R4)
+  const earlierRequest = si > 0 && own.slice(0, si).some(t => verb.test(t));   // the card was raised from an earlier request
+  if (si >= 0 && approvedBy === 'human' && cardCreatedAt != null && earlierRequest && (T0[si].at == null || T0[si].at > Number(cardCreatedAt))) { reopened = true; reasons.push(`a new request arrived after the card was raised: "${T[si].slice(0, 160)}"`); }
   // the order (customer-origin words only)
   const custOwn = own.filter((_, i) => T0[i].origin === 'customer');
   const afterCust = si >= 0 ? own.slice(si).filter((_, k) => T0[si + k].origin === 'customer') : [];

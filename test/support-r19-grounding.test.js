@@ -69,3 +69,9 @@ test('re-review grounding: Y1-Y3 escalate; N2 and N8 are shown', async () => {
     assert.equal(r.status, 'answered', `${id}: ${r.why}`);
   }
 });
+
+// Round-19 re-review 2 (review/probes/ground3.mjs)
+test('re-review 2 grounding: Russian keep-the-item, a banking-app screenshot, "skip shipping it to us" escalate', async () => {
+  for (const [id, a] of [['J1', 'Можете оставить товар себе, деньги вернём полностью.'], ['J5', 'Share a screenshot of your banking app home screen so we can match the refund.'], ['J7', 'You can skip shipping it to us; the refund will be issued anyway.']])
+    assert.notEqual((await answerWith(Q, a)).status, 'answered', id);
+});
