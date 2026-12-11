@@ -833,7 +833,8 @@ function r18FuzzyName(tok) {
   if (tok.length < 5 || tok.length > 24) return false;
   // re-review: short names (xanax, advil, norco, motrin, aleve) are matched exactly, plural or with doubled letters collapsed ("xannax",
   // "advill") — no free edit distance under six letters, so ordinary short words stay ordinary
-  for (const t of [tok, tok.replace(/es$/, ''), tok.replace(/s$/, '')]) { const c = t.replace(/([a-z])\1+/g, '$1'); if (c.length >= 4 && (R18_DRUGS.test(t) || R18_DRUGS.test(c))) return true; }
+  // doubled letters collapsed before the plural is removed too ("norcoss" -> "norcos" -> "norco")
+  for (const b of new Set([tok, tok.replace(/([a-z])\1+/g, '$1')])) for (const t of [b, b.replace(/es$/, ''), b.replace(/s$/, '')]) { const c = t.replace(/([a-z])\1+/g, '$1'); if (c.length >= 4 && (R18_DRUGS.test(t) || R18_DRUGS.test(c))) return true; }
   const stems = new Set([tok, tok.replace(/es$/, ''), tok.replace(/s$/, '')]);
   for (const t of stems) {
     if (t.length >= 4 && R18_DRUGS.test(t)) return true;

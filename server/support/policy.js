@@ -83,7 +83,8 @@ const STORED_VALUE_INTL = [
   `cart(?:ao|oes)${SV_SEP}(?:de${SV_SEP})?presente`, `credito${SV_SEP}(?:na|da)${SV_SEP}loja`].join('|');
 // re-review: curly / modifier apostrophes as ', every Unicode hyphen or dash as -, and a run of separators as one ("Bon d’achat",
 // "Buono‑regalo" with U+2011, "Carte  -  cadeau") before the stored-value and sale words are matched
-const riskText = v => fold(String(v)).toLowerCase().replace(/[\u2018\u2019\u02bc\u02bb\u2032\u00b4\u0060]/g, "'").replace(/[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]/g, '-').replace(/[\s_-]{2,}/g, m => (m.includes('-') ? '-' : ' '));
+// (apostrophes are mapped before fold: NFKC turns U+00B4 into a space plus a combining accent that fold then drops)
+const riskText = v => fold(String(v).replace(/[\u2018\u2019\u02bc\u02bb\u2032\u00b4\u0060]/g, "'")).toLowerCase().replace(/[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]/g, '-').replace(/[\s_-]{2,}/g, m => (m.includes('-') ? '-' : ' '));
 const CATALOG_RISK = new RegExp(`${SALE_WORDS}|gift[\\s_-]?(?:card|certificate|voucher)|e-?gift|store[\\s_-]?credit|prepaid|top-?up|vouchers?|wallet[\\s_-]?(?:credit|balance|funds?|load)|account[\\s_-]?credit|credit[\\s_-]?packs?|${STORED_VALUE_INTL}`, 'i');
 // Round 16: an "E-voucher" item auto-refunded. A voucher of any kind ("E-voucher", "eVoucher", "Spa voucher"), wallet or account
 // credit and a credit pack are stored value, like a gift card: a refund of one never runs without a person.

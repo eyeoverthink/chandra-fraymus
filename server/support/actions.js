@@ -133,7 +133,8 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
       } catch (e) { console.error('[support] receipt:', e.message); }
     }
     let amountBase = null;
-    if (amount != null) { try { const b = toBase(amount, backend.getOrder(a.orderId)?.currency, policy); amountBase = b == null ? null : money(b); } catch (_) { amountBase = null; } }
+    if (Number.isFinite(Number(ev.amountBase)) && ev.amountBase != null) amountBase = money(ev.amountBase);
+    else if (amount != null) { try { const b = toBase(amount, backend.getOrder(a.orderId)?.currency, policy); amountBase = b == null ? null : money(b); } catch (_) { amountBase = null; } }
     db.prepare(`INSERT INTO support_actions (id, action, order_id, amount, decision, approved_by, idempotency_key, backend, backend_ref, receipt, deliverable, created_at, customer_id, amount_base) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, action, a.orderId, amount, ev.decision, approvedBy || null, key, backend.name, ref?.id || null, receipt ? JSON.stringify(receipt) : null, deliverable, t, customerId, amountBase);
     return { executed: true, actionId: id, action, orderId: a.orderId, ...(amount != null ? { amount } : {}), decision: ev.decision, approvedBy: approvedBy || null, backend: backend.name, backendRef: ref?.id || null, signed: !!receipt, ...(reconciled ? { reconciled: true } : {}) };
@@ -181,7 +182,16 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
       if (prior.status === 'unknown' || prior.status === 'pending') {
         const found = backend.findByKey?.(key);
         if (found) {
-          const ev = { decision: 'reconciled', reasons: [], amount: found.amount };
+          // re-review (r18): a backend cancel record has no amount; a reconciled cancel is logged with the order's remaining total, and
+          // when that cannot be read, as the daily cap (in the base currency) so the next action goes to a person — never as zero
+          let ev = { decision: 'reconciled', reasons: [], amount: found.amount };
+          if (action === 'cancel') {
+            let o = null; try { o = backend.getOrder(a.orderId); } catch (_) { o = null; }
+            const rem = o && /^\s*-?\d+(?:\.\d+)?\s*$/.test(String(o.total ?? '')) ? Math.max(0, remainingOf(o)) : NaN;
+            const remBase = Number.isFinite(rem) ? toBase(rem, o.currency, policy) : null;
+            const cap = Math.max(policy.autoRefundMaxPerCustomerPerDay ?? 0, policy.autoRefundMaxPerOrder ?? 0, policy.autoRefundMax ?? 0) + 0.01;
+            ev = Number.isFinite(rem) && remBase != null ? { ...ev, amount: rem, amountBase: remBase } : { ...ev, amount: Number.isFinite(rem) ? rem : cap, amountBase: cap };
+          }
           const out = record(action, a, ev, { approvedBy: human, key, ref: found, reconciled: true, customerId: owner });
           putKey(key, action, argsSha, 'done', out);
           return out;

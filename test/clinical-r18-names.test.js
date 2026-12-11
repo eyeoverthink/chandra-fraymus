@@ -147,3 +147,4 @@ test('r18 re-review: short names with a doubled letter or one edit, and Italian 
 test('r18 re-review: short fuzzy names do not match ordinary words (rules only)', () => rulesOnly(() => noneEmergency([
   'took 20 photos at the clinic, can I email them?', 'took 30 minutes to park, any validation?', 'we ate 12 apples at the farm, lol',
 ])));
+test('r18 re-review 2: "popped 20 norcoss" (doubled final s) fires (rules only)', () => rulesOnly(() => allEmergency(['popped 20 norcoss', 'took 20 xanaxx'])));

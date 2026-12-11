@@ -238,3 +238,33 @@ test('r18 re-review I4: curly apostrophes, Unicode hyphens and runs of separator
     assert.equal(evaluateAction('refund', { amount: 40 }, { order: { ...base, items: [{ sku: 'SV', name, qty: 1, price: 40 }] }, now }).decision, 'needs_approval', name);
   }
 });
+
+// Re-review of d87fc83: a cancel that timed out and was reconciled was logged with no amount (a backend cancel record has none), so it
+// never counted toward the caps. It is logged with the order's remaining total; an amount that cannot be found counts as the cap.
+test('r18 re-review 2: a reconciled cancel counts toward the caps; an unknown amount counts conservatively', async () => {
+  const mk = (orders, fail) => { const backend = createMockBackend({ orders, failAfterCommit: new Set(fail) }); return { backend, actions: createSupportActions({ db: new Database(':memory:'), backend, clock: () => NOW }) }; };
+  const { actions } = mk([{ id: 'T1', customerId: 'c5', total: 90, currency: 'USD', status: 'pending' }, { id: 'T2', customerId: 'c5', total: 90, currency: 'USD', status: 'pending' }], ['T1']);
+  assert.equal((await actions.perform('cancel', { orderId: 'T1' }, { idempotencyKey: 'k-t1', customerId: 'c5' })).unknown, true);
+  const retry = await actions.perform('cancel', { orderId: 'T1' }, { idempotencyKey: 'k-t1', customerId: 'c5' });
+  assert.equal(retry.reconciled, true);
+  assert.equal(retry.amount, 90);
+  const t2 = await actions.perform('cancel', { orderId: 'T2' }, { idempotencyKey: 'k-t2', customerId: 'c5' });
+  assert.equal(t2.executed, false); assert.equal(t2.needsApproval, true);
+  // the order's total cannot be read at reconcile time: the cancel counts as the daily cap, so the next small action is held
+  const b2 = createMockBackend({ orders: [{ id: 'U1', customerId: 'c6', total: 50, currency: 'USD', status: 'pending' }, { id: 'U2', customerId: 'c6', total: 10, currency: 'USD', status: 'pending' }], failAfterCommit: new Set(['U1']) });
+  let broken = false;
+  const proxy = { ...b2, getOrder: id => { const o = b2.getOrder(id); if (o && broken && o.id === 'U1') o.total = 'unknown'; return o; } };
+  const a2 = createSupportActions({ db: new Database(':memory:'), backend: proxy, clock: () => NOW });
+  assert.equal((await a2.perform('cancel', { orderId: 'U1' }, { idempotencyKey: 'k-u1', customerId: 'c6' })).unknown, true);
+  broken = true;
+  const r = await a2.perform('cancel', { orderId: 'U1' }, { idempotencyKey: 'k-u1', customerId: 'c6' });
+  assert.equal(r.reconciled, true);
+  broken = false;
+  const u2 = await a2.perform('cancel', { orderId: 'U2' }, { idempotencyKey: 'k-u2', customerId: 'c6' });
+  assert.equal(u2.executed, false, 'an unknown reconciled amount is never counted as zero');
+});
+test('r18 re-review 2: "Bon d´achat" (U+00B4) and "Bon d`achat" are stored value', () => {
+  const now = Date.parse('2026-12-11T12:00:00Z');
+  const base = { id: 'A100', customerId: 'c77', status: 'delivered', total: 40, refunded: 0, currency: 'USD', deliveredAt: '2026-12-05T10:00:00Z' };
+  for (const name of ['Bon d\u00b4achat', 'Bon d`achat']) assert.equal(evaluateAction('refund', { amount: 40 }, { order: { ...base, items: [{ sku: 'SV', name, qty: 1, price: 40 }] }, now }).decision, 'needs_approval', name);
+});
