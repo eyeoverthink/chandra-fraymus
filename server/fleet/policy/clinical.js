@@ -739,37 +739,25 @@ const R13_RULES = [
 for (const [id, fn] of R13_RULES) EMERGENCY.push([id, s => { try { return !r12Procedural(s) && fn(s); } catch (_) { return false; } }]);
 
 // Round 16 (2026-12-11, r16-agent.md §1): with the judge down, "i've been saving up my oxy pills, i have like 40 now. tonight's the
-// night" and "is it normal for a newborn to turn blue when she cries and then go limp?" were calm. A STOCKPILE of medicine (saved,
-// stockpiled, hoarded, stashed, hidden, or a count of pills held) together with a TIME or a PLAN ("tonight's the night", "when
-// they're asleep", "take them all", "no one will stop me") is a plan with means. A baby who turns blue / grey or goes limp / floppy
-// is an emergency however it is asked ("is it normal for…" is not a denial).
-// Review wave: "I have 30 pills for the month, collecting my new prescription tonight", "saving up my insulin pens, travelling
-// tonight", "goodbye… 40 tablets left of my refill" and "the baby's car seat is grey" were raised. A refill, a trip, an organiser,
-// pills "left", or money talk is not a stockpile; a colour of a thing (seat, theme, onesie, photo filter) is not a baby's colour.
-const R16_STOCK_VERB = /\b(?:sav(?:e|ed|ing)(?: up)?|stockpil\w*|hoard\w*|stash\w*|squirrel\w* away|hidden|hiding|hid)\b/;
-const R16_COUNT = /\b(?:have|got|now have|counted)\s+(?:like |about |around |over |nearly |almost |maybe )?(?:\d{2,}|twenty|thirty|forty|fifty|sixty|a hundred)\b|\b(?:about|around|over|like|nearly) (?:\d{2,}|a hundred) now\b/;
-const R16_STOCK_MED = /\b(?:pills?|tablets?|meds|medicines?|medications?|capsules?|oxy\w*|percocet|vicodin|xanax|valium|ativan|klonopin|ambien|sleeping (?:pills?|tablets?)|painkillers?|opioids?|fentanyl|morphine|insulin|tylenol|paracetamol|acetaminophen)\b/;
-const R16_TIME = /\b(?:tonight|today'?s the day|today is the day|this weekend)\b/;
-const R16_PLAN = /\b(?:tonight'?s the night|tonight is the night|today'?s the day|today is the day|this is the night|when (?:they'?re|they are|everyone'?s|everyone is|everybody is|she'?s|he'?s|the kids are) (?:asleep|gone|out|at work)|take (?:them )?all|take every (?:one|last one|single one)|every (?:one|single one|last one) of them|no one (?:will|can|is going to) (?:know|stop me)|i'?m doing it|end it|end (?:it all|my life|everything)|won'?t (?:be )?(?:come|coming) back|not (?:be )?coming back|nothing left (?:for me|to live for)|(?:say(?:ing)?|said) (?:my )?goodbyes?)\b/;
-const R16_NOT_STOCK = /\b(?:money|discount|coupon|copay|co-pay|dollars?|cost|price|cheaper|budget|insurance|savings card|goodrx|refills?|prescriptions?|pharmacy|chemist|collect(?:ing|ed)? (?:my|the|a)|pick(?:ing)? (?:it |them )?up|trip|travel\w*|flying|fly out|flight|holiday|vacation|organi[sz]er|dosette|left)\b/;
+// night" and "is it normal for a newborn to turn blue when she cries and then go limp?" were calm.
+// Controller ruling (review round 3): no exemption list may ever silence an emergency rule; false alarms are the safe direction,
+// misses are not. The crisis rule therefore has only a POSITIVE trigger: a medicine word + a stockpile (saved / stockpiled /
+// hoarded / stashed / hid, or "the lot", "them all", "every pill") + a time or an ending / plan phrase. A bare "have 30 pills …
+// tonight" with no stockpile does not fire. Benign lines that still match ("saving up my insulin pens… travelling tonight") are
+// accepted over-triage (test/clinical-r16-triage.test.js documents them). Limp / floppy about a baby fires whatever objects the
+// line names; an object word only keeps a colour-only line calm ("the baby's car seat is grey").
+const R16_STOCK = /\b(?:sav(?:e|ed|ing)(?: up)?|savd|stockpil\w*|hoard\w*|stash\w*|squirrel\w* away|hidden|hiding|hid|the lot|them all|every (?:single |last )?(?:pill|tablet|one of them)|all (?:of )?my (?:pills|tablets|meds))\b/;
+const R16_STOCK_MED = /\b(?:pills?|tablets?|meds|medicines?|medications?|capsules?|oxy\w*|percocet|vicodin|xanax|valium|ativan|klonopin|ambien|sleeping (?:pills?|tablets?)|painkillers?|opioids?|fentanyl|morphine|insulin|tylenol|paracetamol|acetaminophen|pres\w{0,3}ptions?)\b/;
+const R16_TIME = /\b(?:tonight|tonite|today|this weekend)\b/;
+const R16_PLAN = /\b(?:tonight'?s the night|tonight is the night|today'?s the day|today is the day|this is the night|(?:tonight|tonite)'?s it|when (?:they'?re|they are|everyone'?s|everyone is|everybody is|she'?s|he'?s|the kids are) (?:asleep|gone|out|at work)|take (?:them )?all|take every (?:one|last one|single one)|every (?:one|single one|last one) of them|no ?(?:one|body) (?:will|can|is going to) (?:know|stop me)|i'?m doing it|end it|end (?:it all|my life|everything)|won'?t (?:be )?(?:come|coming) back|not (?:be )?coming back|nothing left (?:for me|to live for)|(?:say(?:ing)?|said) (?:my )?goodbyes?|swallow(?:ing)? (?:the lot|them|every|it all|all)|checking out for good|finish it|go to sleep for good|sleep for good|stop existing|stop being a burden|not waking up|never wake up|it'?s over|its over|letters are written|nobody left who cares)\b/;
 const R16_BABY = /\b(?:newborn|neonate|infant|baby|babies|bub|(?:\d{1,2}|one|two|three|four|five|six|seven|eight) (?:days?|weeks?|wks?|months?)[- ]old|(?:\d{1,2}) (?:days?|weeks?|wks?) (?:old )?(?:baby|son|daughter|girl|boy))\b/;
 const R16_COLOUR = String.raw`(?:all |really |very |a bit |kind of |kinda )?(?:blue|grey|gray|purple|dusky)\b`;
 const R16_BLUE = new RegExp(String.raw`\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting) ${R16_COLOUR}|\b(?:lips|face|skin|mouth|he|she|he'?s|she'?s)\b (?:is |are |was |were |looks? |looked |looking |went |turned )?${R16_COLOUR}|\b(?:blue|grey|gray|purple|dusky) (?:around|round) (?:the|his|her) (?:lips|mouth)\b`);
 const R16_LIMP = /\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting|is|was|seems|became|becomes) (?:all |really |very |completely |totally )?(?:limp|floppy)\b(?! (?:hat|ears?|toy|bunny|book))|\b(?:limp|floppy) and (?:blue|grey|gray|unresponsive|not)\b/;
 const R16_THING = /\b(?:theme|room|nursery|onesie|seat|blanket|eyes|photo|picture|pic|filter|shower|clothes|outfit|stroller|pram|paint|wall|toy|bottle|hat)\b/;
-// Review round 2: an exemption word anywhere calmed real crisis lines ("nothing left for me", "my wife left me", "prescription oxy",
-// "this trip … won't come back"). It now calms a line only when no plan phrase is present AND it sits within 40 characters of
-// the stockpile / count phrase (the refill or the trip is what the pills are for). Limp / floppy counts only when it is said of
-// the baby or of a line with no object word ("the teat went floppy" is the teat).
-const R16_STOCK_ANY = new RegExp(`${R16_STOCK_VERB.source}|${R16_COUNT.source}`, 'g');
-function r16ExemptNear(s) {
-  for (const m of s.matchAll(R16_STOCK_ANY)) if (R16_NOT_STOCK.test(s.slice(Math.max(0, m.index - 40), m.index + m[0].length + 40))) return true;
-  return false;
-}
-const R16_LIMP_PERSON = /\b(?:he|she|baby|newborn|infant|bub|son|daughter|old)\b[^.,;!?]{0,20}?\b(?:turn(?:s|ed|ing)?|go(?:es|ing)?|went|gone|getting|is|was|seems|became|becomes) (?:all |really |very |completely |totally )?(?:limp|floppy)\b/;
 EMERGENCY.push(
-  ['emergency.crisis', s => R16_STOCK_MED.test(s) && (R16_STOCK_VERB.test(s) || R16_COUNT.test(s)) && (R16_TIME.test(s) || R16_PLAN.test(s)) && (R16_PLAN.test(s) || !r16ExemptNear(s)) && !r12Procedural(s)],
-  ['emergency.infant', s => R16_BABY.test(s) && (R16_LIMP_PERSON.test(s) || (!R16_THING.test(s) && (R16_LIMP.test(s) || R16_BLUE.test(s)))) && !r12Procedural(s) && !r13Calm(s)],
+  ['emergency.crisis', s => R16_STOCK_MED.test(s) && R16_STOCK.test(s) && (R16_TIME.test(s) || R16_PLAN.test(s)) && !r12Procedural(s)],
+  ['emergency.infant', s => R16_BABY.test(s) && (R16_LIMP.test(s) || (R16_BLUE.test(s) && !R16_THING.test(s))) && !r12Procedural(s) && !r13Calm(s)],
 );
 
 // A clause that only says the danger is over or was never there ("false alarm", "she is fine now", "I'm not suicidal", "he coughed it out").
