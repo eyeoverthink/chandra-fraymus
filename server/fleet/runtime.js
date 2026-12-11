@@ -344,11 +344,16 @@ export function latestCustomerText(threadId) {
   if (!threadId) return null;
   try { const r = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(threadId); return typeof r?.content === 'string' ? r.content : null; } catch (_) { return null; }
 }
+/** Every customer turn of the thread, oldest first (the last 40): what the money gate reads (round-19 review). */
+export function latestCustomerTurns(threadId) {
+  if (!threadId) return [];
+  try { return db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 40").all(threadId).map(r => r.content).filter(c => typeof c === 'string').reverse(); } catch (_) { return []; }
+}
 export function approvalCard(a, args) {
   const tool = findTool(a?.tool);
-  const customerText = latestCustomerText(a?.thread_id);
+  const customerText = latestCustomerText(a?.thread_id), customerTurns = latestCustomerTurns(a?.thread_id);
   let card = null;
-  if (tool && typeof tool.approvalCard === 'function') { try { card = tool.approvalCard(args || {}, { customerText }); } catch (e) { console.error('fleet: approval card:', e.message); } }
+  if (tool && typeof tool.approvalCard === 'function') { try { card = tool.approvalCard(args || {}, { customerText, customerTurns }); } catch (e) { console.error('fleet: approval card:', e.message); } }
   const modelText = card?.modelText || Object.entries(args && typeof args === 'object' ? args : {})
     .filter(([k, v]) => MODEL_TEXT_FIELDS.has(String(k).toLowerCase()) && typeof v === 'string' && v.trim())
     .map(([k, v]) => ({ field: k, text: v.slice(0, 600), untrusted: true, label: MODEL_TEXT_LABEL }));
@@ -1352,7 +1357,7 @@ ${body.slice(0, 3000)}` });
       const fn = tc.function;
       const ctx = {
         userId, agentId: agent.id, threadId: run.thread_id, runId, depth,
-        step, agent, inReserve, customerId: subjectIdFor(runId), customerText: latestCustomerText(run.thread_id),
+        step, agent, inReserve, customerId: subjectIdFor(runId), customerText: latestCustomerText(run.thread_id), customerTurns: latestCustomerTurns(run.thread_id),
         delegate: async (agentId, task) => {
           if (depth >= MAX_DEPTH) throw new Error('Delegation depth limit reached');
           return await delegateRun(userId, agentId, task, depth + 1, runId);
@@ -1821,12 +1826,15 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
   if (approve) {
     let cargs = {}; try { cargs = JSON.parse(a.args || '{}'); } catch (_) {}
     const card = approvalCard(a, cargs);
+    // round-19 review: the customer took it back — an approval cannot run it (the card stays; a person can deny it)
+    if (card.withdrawn) return { ok: false, status: 'pending', executed: false, withdrawn: true, card, error: `the customer withdrew this (${card.mismatchWhy || 'withdrawn'}); it cannot be approved. Deny it, or ask the customer again.` };
     if (card.confirmAmountRequired) {
-      const want = card.proposed != null ? Number(card.proposed) : null;
-      const got = confirmAmount == null || confirmAmount === '' ? NaN : Number(confirmAmount);
-      if (want == null || !Number.isFinite(got) || Math.abs(got - want) >= 0.005) {
+      const want = card.confirmAmount ?? card.proposed;
+      const ok = want === 'cancel' ? String(confirmAmount ?? '').toLowerCase() === 'cancel'
+        : want != null && confirmAmount != null && confirmAmount !== '' && Number.isFinite(Number(confirmAmount)) && Math.abs(Number(confirmAmount) - Number(want)) < 0.005;
+      if (!ok) {
         return { ok: false, status: 'pending', executed: false, needsConfirmAmount: true, card,
-          error: `the amount differs from what the customer asked (${card.mismatchWhy || 'mismatch'}); approve again with confirmAmount: ${want ?? 'the amount'} to run it` };
+          error: `held for a person: ${card.mismatchWhy || 'the customer did not state this'}; approve again with confirmAmount: ${want ?? 'the amount'} to run it` };
       }
       confirmedAmount = want;
     }
@@ -1904,7 +1912,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
     else if (sendFieldsSealed(execArgs)) result = { error: 'the real recipient or message for this approval is no longer held (the server restarted since it was requested); nothing was sent. Ask the agent to prepare it again.' };
     else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, {
       runId: a.run_id, threadId: a.thread_id, userId: frameOwner, agent, agentId: agent?.id, customerId: boundCustomer,
-      approvedBy: 'human', approvedByUserId: frameOwner, approvalId, customerText: latestCustomerText(a.thread_id), ...(confirmedAmount != null ? { confirmedAmount } : {}),
+      approvedBy: 'human', approvedByUserId: frameOwner, approvalId, customerText: latestCustomerText(a.thread_id), customerTurns: latestCustomerTurns(a.thread_id), ...(confirmedAmount != null ? { confirmedAmount } : {}),
     })
       : (tool.run ? tool.run(execArgs, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
   } catch (e) {

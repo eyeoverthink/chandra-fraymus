@@ -14,7 +14,19 @@
 import { ORDER_RE } from './customer-context.js';
 
 const CUR_WORD = String.raw`(?:dollars?|bucks|euros?|pounds?|quid|usd|eur|gbp|cad|aud|nzd|chf|kwd|yen|jpy|dólares|dolares|dolar|dólar|pesos?|libras?|francs?|francos?|reais|real|dollari|sterline|sterlina|euro|kronor|kroner|złotych|zloty)`;
-const DIGIT_MONEY = new RegExp(String.raw`(?:[$€£¥]\s?(\d+(?:[.,]\d{1,2})?))|(?:(\d+(?:[.,]\d{1,2})?)\s?${CUR_WORD}\b)|(?:\b(?:usd|eur|gbp|cad|aud|chf)\s?(\d+(?:[.,]\d{1,2})?))`, 'gi');
+// a number as people write money: 5, 5.50, 5,50, 1,000, 1.000,00, 1 000; with a k suffix 5k = 5000 (round-19 review)
+const NUM = String.raw`\d{1,3}(?:[,.  ]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?`;
+const DIGIT_MONEY = new RegExp(String.raw`(?:[$€£¥]\s?(${NUM})(\s?k\b)?)|(?:(${NUM})(\s?k)?\s?${CUR_WORD}\b)|(?:\b(?:usd|eur|gbp|cad|aud|chf)\s?(${NUM})(\s?k\b)?)|(?:(?<![\w.,$€£¥])(\d+(?:[.,]\d{1,2})?)\s?k\b)|(?:(?<![\w.,])(${NUM})\s?[€£¥$](?!\d))`, 'gi');
+const CENTS_AFTER = /^\s*(?:and\s+|y\s+|et\s+|und\s+|e\s+)?(\d{1,2})\s*(?:cents?|c\b|centavos?|c[ée]ntimos?|centimes?|centesimi|cent)\b/i;
+/** "1,000" → 1000, "1.000,00" → 1000, "5,50" → 5.5, "1 000" → 1000. */
+export function moneyNumber(raw) {
+  let t = String(raw).replace(/[  ]/g, ' ').trim();
+  const dec = /[.,](\d{1,2})$/.exec(t);
+  let frac = '';
+  if (dec && !/[.,]\d{3}$/.test(t)) { frac = dec[1]; t = t.slice(0, dec.index); }
+  const whole = t.replace(/[.,\s]/g, '');
+  return Number(whole + (frac ? '.' + frac : ''));
+}
 
 // number words, six languages (the ones the agent replies in); compound forms ("twenty five", "veinticinco") read as one value
 const UNITS = {
@@ -49,7 +61,14 @@ function wordValue(phrase) {
 export function customerAmounts(text) {
   const t = String(text ?? '').slice(0, 4000).replace(new RegExp(ORDER_RE.source, 'gi'), ' ');
   const amounts = [];
-  for (const m of t.matchAll(DIGIT_MONEY)) amounts.push(Number(String(m[1] || m[2] || m[3]).replace(',', '.')));
+  for (const m of t.matchAll(DIGIT_MONEY)) {
+    const raw = m[1] ?? m[3] ?? m[5] ?? m[7] ?? m[8];
+    const k = !!(m[2] || m[4] || m[6] || m[7]);
+    let v = moneyNumber(raw) * (k ? 1000 : 1);
+    const cents = CENTS_AFTER.exec(t.slice(m.index + m[0].length, m.index + m[0].length + 30));
+    if (cents && !k && Number.isInteger(v)) v = v + Number(cents[1]) / 100;
+    if (Number.isFinite(v)) amounts.push(Math.round(v * 100) / 100);
+  }
   let words = false;
   for (const m of t.matchAll(WORD_MONEY)) {
     words = true;

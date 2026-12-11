@@ -192,17 +192,17 @@ test('review I1: an approved refund stays bound to the run\'s verified customer 
   const refunded = id => store.snapshot().orders.find(o => o.id === id).refunded;
   // c1's own order: runs, bound to c1 (from the approval row)
   const own = await refundRun({ orderId: 'ORD-1001', amount: 20 });
-  await fleet.decideApproval('local', own.ap.id, true);
+  await fleet.decideApproval('local', own.ap.id, true, null, { confirmAmount: 20 });   // round-19 review: no amount in the customer's words → the person confirms it
   assert.equal(refunded('ORD-1001'), 20);
   assert.equal(db.prepare('SELECT customer_id FROM support_actions ORDER BY created_at DESC LIMIT 1').get().customer_id, 'c1');
   // c2's order asked for in c1's conversation: refused even though a person approved it
   const cross = await refundRun({ orderId: 'ORD-2002', amount: 10 });
-  await fleet.decideApproval('local', cross.ap.id, true);
+  await fleet.decideApproval('local', cross.ap.id, true, null, { confirmAmount: 10 });
   assert.equal(refunded('ORD-2002'), 0, 'a person\'s yes refunded another customer\'s order');
   // an approval whose subject is not held at all (an older row, nothing in memory): fail closed
   const lost = await refundRun({ orderId: 'ORD-1001', amount: 10 });
   db.prepare('UPDATE approvals SET subject_id = NULL WHERE id = ?').run(lost.ap.id);
-  const out = await fleet.decideApproval('local', lost.ap.id, true);
+  const out = await fleet.decideApproval('local', lost.ap.id, true, null, { confirmAmount: 10 });
   assert.match(String(out.error || ''), /no longer held/);
   assert.equal(refunded('ORD-1001'), 20);
 });

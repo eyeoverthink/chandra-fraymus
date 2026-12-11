@@ -13,6 +13,7 @@ import { detectLanguageWithModel, say } from './language.js';
 import { answerQuestion } from './answer.js';
 import { ORDER_RE } from './customer-context.js';
 import { customerAmounts, negatesAction } from './amounts.js';
+import { moneyGate } from './money-gate.js';
 
 export const INTENTS = Object.freeze(['question', 'refund', 'cancel', 'status', 'human']);
 
@@ -76,6 +77,8 @@ function baseAgent({ actions, context, chat, answer }) {
     // number, or for verification) is kept only when the new turn just supplies what was missing; a turn that negates it,
     // names an amount or a share, names a different order or asks for another action re-plans from that turn alone. The
     // action that runs is always derived from the customer's latest words.
+    // the whole customer side of the conversation (round-19 review): the money gate reads it, not only this turn
+    const turns = [...(Array.isArray(state.turns) ? state.turns : []), String(text ?? '')].slice(-40);
     const fresh = checkIntent(await chat(classifyMessages(text), { format: 'json', temperature: 0, label: 'support:intent', priority: 'interactive' }), text);
     const p = state.pending || {};
     let plan = fresh;
@@ -86,10 +89,12 @@ function baseAgent({ actions, context, chat, answer }) {
       plan = changes ? fresh : { ...p, orderId: p.orderId || fresh.orderId || null };
     }
     let { intent, orderId, amount, amountUnclear, mismatch } = plan;
+    const named = orderId;
     orderId = orderId || context?.resolveOrder(customerId, text) || null;
+    const fromMemory = !named && !!orderId;   // "my last order", resolved from this customer's own history
     const done = (outcome, reply, extra = {}) => {
       context?.remember(customerId, { orderId: extra.orderId ?? orderId, issue: text, outcome, lang });
-      return { reply: sorry + reply, outcome, intent, lang, citations: extra.citations || [], action: extra.action || null, ticketId: tid, state: { ticketId: tid, lang }, ...(extra.answer ? { answer: extra.answer } : {}) };
+      return { reply: sorry + reply, outcome, intent, lang, citations: extra.citations || [], action: extra.action || null, ticketId: tid, state: { ticketId: tid, lang, turns }, ...(extra.answer ? { answer: extra.answer } : {}) };
     };
     if (intent === 'human') return done('escalated', say('human', lang));
     if (intent === 'question') {
@@ -98,12 +103,12 @@ function baseAgent({ actions, context, chat, answer }) {
     }
     // a refund or cancel that the same message takes back ("please don't cancel it") never runs: a person reads it
     if ((intent === 'refund' || intent === 'cancel') && negatesAction(text)) return done('escalated', say('human', lang), { orderId });
-    if (!orderId) return { reply: sorry + say('askOrder', lang), outcome: 'ask', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, pending: { intent, amount, amountUnclear, mismatch } } };
+    if (!orderId) return { reply: sorry + say('askOrder', lang), outcome: 'ask', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, turns, pending: { intent, amount, amountUnclear, mismatch } } };
     // `customerId` is the session's verified customer (a signed-in chat), never read from the message. With none, an
     // order is neither described nor changed: the customer is asked to verify first (round-6 audit 2026-12-08: an
     // anonymous chat refunded and read another customer's order). Nothing about the order is said, not even whether
     // it exists.
-    if (!customerId) return { reply: sorry + say('verify', lang), outcome: 'verify', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, pending: { intent, orderId, amount, amountUnclear, mismatch } } };
+    if (!customerId) return { reply: sorry + say('verify', lang), outcome: 'verify', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, turns, pending: { intent, orderId, amount, amountUnclear, mismatch } } };
     const found = actions.lookupFor(orderId, customerId);
     // an order that is not this customer's (or has no owner on record) is treated as unknown
     if (!found.order) return done('refused', say('notFound', lang, { order: orderId }));
@@ -115,6 +120,13 @@ function baseAgent({ actions, context, chat, answer }) {
       // the person sees both amounts (round 19): what the customer wrote and what the request read
       const why = mismatch ? `the amount is unclear: ${mismatch.why}${mismatch.customer?.length ? `; the customer wrote ${mismatch.customer.join(' / ')}` : ''}${mismatch.proposed != null ? `; the request read ${mismatch.proposed}` : ''}` : 'the amount is unclear';
       return done('escalated', say('needsApproval', lang, { order: orderId, why }), { orderId, action: mismatch ? { executed: false, mismatch } : null });
+    }
+    // the one money gate (money-gate.js): the customer asked for this action and this amount / order in their own words, and
+    // took nothing back since; any doubt goes to a person with the customer's text shown
+    const gate = moneyGate({ action: act, orderId, amount, turns, remaining: order.remaining ?? null, orderReferenced: fromMemory });
+    if (!gate.allow) {
+      const why = `${gate.withdrawn ? 'the customer took it back' : 'held for a person'}: ${gate.reasons.join('; ')}`;
+      return done('escalated', act === 'refund' ? say('needsApproval', lang, { order: orderId, why }) : say('human', lang), { orderId, action: { executed: false, gate } });
     }
     const key = `${tid}:${act}:${orderId}:${amount ?? 'all'}`;
     let r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId });

@@ -72,3 +72,18 @@ test('D: "refund just five dollars", the model asks 90: the card flags it, a pla
   assert.equal(ok.executed, true);
   assert.equal(store.snapshot().orders[0].refunded, 90);
 });
+
+test('review: the customer withdraws after the card was raised — an approval (even with the amount confirmed) runs nothing', async () => {
+  script = ({ toolMsgs }) => (toolMsgs.length ? { role: 'assistant', content: 'done' } : call('support.refund', { orderId: 'ORD-7001', amount: 5 }));
+  const r = await fleet.runAgentAndWait('local', 'northwind-support', 'please refund $5 on ORD-7001', null, 30_000, { subject: { id: 'n1', name: 'Pat Lin' } });
+  const ap = approvalsFor(r.runId)[0];
+  assert.ok(ap);
+  const before = store.snapshot().orders[0].refunded || 0;
+  db.prepare("INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (?, NULL, 'user', ?, ?)").run(r.threadId, "never mind, don't refund it", Date.now());
+  const card = fleet.getThread('local', r.threadId).approvals.find(a => a.id === ap.id).card;
+  assert.equal(card.withdrawn, true);
+  const d = await fleet.decideApproval('local', ap.id, true, null, { confirmAmount: 5 });
+  assert.equal(d.executed, false);
+  assert.equal(d.withdrawn, true);
+  assert.equal(store.snapshot().orders[0].refunded || 0, before);
+});

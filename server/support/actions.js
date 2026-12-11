@@ -26,7 +26,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mintSvaEr1, canonical } from '@eyeoverthink/sva-gate/receipt';
 import { signingKey, verifyReceipt } from '../fleet/receipts.js';
 import { evaluateAction, DEFAULT_POLICY, remainingOf, toBase, normCustomerId, freeTextCleared } from './policy.js';
-import { amountMismatch } from './amounts.js';
+import { moneyGate } from './money-gate.js';
 
 const NO_ORDER = 'there is no such order';
 const VERIFY_REASON = 'we need to confirm who you are before we can look at or change an order';
@@ -248,19 +248,26 @@ export function modelTextOf(args) {
   }
   return out;
 }
-/** The refund approval card: customer's own amount(s) vs the proposed amount, a mismatch flag, and the model's free text. */
-export function refundCard(args, customerText) {
-  const mm = typeof customerText === 'string' ? amountMismatch(args?.amount ?? null, customerText) : null;
+/** The customer side of the conversation a call carries: ctx.customerTurns (every customer turn, set by the runtime), else the
+ *  latest turn alone, else nothing (then the gate holds: no customer words, no money moves without a person). */
+export const turnsOf = ctx => Array.isArray(ctx?.customerTurns) ? ctx.customerTurns : (typeof ctx?.customerText === 'string' ? [ctx.customerText] : []);
+/** The approval card of a money call: the one money gate's verdict (money-gate.js) on the customer's own words. */
+export function moneyCard(action, args, turns, remaining = null) {
+  const g = moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns, remaining });
   return {
-    customerSaid: typeof customerText === 'string' ? customerText.slice(0, 400) : null,
-    customerAsked: mm ? mm.customer : null,
-    proposed: args?.amount ?? null,
-    mismatch: !!mm?.mismatch,
-    mismatchWhy: mm?.why || null,
-    confirmAmountRequired: !!mm?.mismatch,
+    customerSaid: g.shown || null,
+    customerAsked: g.stated.amounts,
+    proposed: action === 'refund' ? (args?.amount ?? null) : null,
+    mismatch: !g.allow,
+    mismatchWhy: g.reasons.join('; ') || null,
+    withdrawn: g.withdrawn,
+    confirmAmountRequired: g.needsConfirm,
+    confirmAmount: g.confirmAmount,
     modelText: modelTextOf(args),
   };
 }
+/** Back-compatible: the refund card from one customer text or a list of turns. */
+export function refundCard(args, customerText) { return moneyCard('refund', args, Array.isArray(customerText) ? customerText : customerText == null ? [] : [customerText]); }
 const keyFor = (ctx, action, args) => `${ctx?.runId || 'norun'}:${action}:${sha({ orderId: String(args?.orderId || '').toUpperCase(), amount: args?.amount ?? null })}`;
 
 /**
@@ -288,35 +295,36 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
         if (r.needsVerification) return { needsVerification: true, error: 'no verified customer on this conversation: ask the customer to sign in or verify (an email code) before looking up an order' };
         return r.order ? { order: r.order, backend: backend?.name } : { error: `no order ${args.orderId} on this customer's account` };
       } });
+    const remainingFor = orderId => { try { const o = actions.lookup(orderId); return o ? remainingOf(o) : null; } catch { return null; } };
+    // round-19 review: ONE money gate for every path. Without a person, the call runs only when the customer asked for this action
+    // and this amount / order in their own words (whole conversation) and took nothing back; a person's approval re-checks at
+    // execution: a withdrawal never runs, any other doubt runs only with the amount confirmed (ctx.confirmedAmount)
+    const gated = (action, args, ctx) => moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns: turnsOf(ctx), remaining: remainingFor(args?.orderId), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, confirmedAmount: ctx?.confirmedAmount ?? null });
+    const held = (action, args, g) => ({ executed: false, needsApproval: !g.withdrawn, decision: g.withdrawn ? 'deny' : 'needs_approval', withdrawn: g.withdrawn, reasons: g.reasons,
+      error: `not run: ${g.withdrawn ? 'the customer took it back' : 'held for a person'} (${g.reasons.join('; ')})${g.withdrawn ? '' : '. A person must approve it and confirm the amount.'}`, customerSaid: g.shown, action, orderId: args?.orderId });
     tools.push({ name: 'support.refund', group: 'support', risk: 'medium',   // approval decided by approvalWhen (risk 'approval' would ask for every call)
       // no verified customer on the run: a person checks who is asking (the money-verb rule asks for every refund anyway)
-      approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('refund', args, { customerId: verifiedCustomer(ctx) }).decision === 'needs_approval',
+      approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('refund', args, { customerId: verifiedCustomer(ctx) }).decision === 'needs_approval' || !gated('refund', args, { ...ctx, approvedBy: null }).allow,
       description: 'Refund a customer order under the store policy. In-policy refunds run at once; out-of-policy ones (late, large, final sale) wait for a person; impossible ones are refused. A retried call never refunds twice.',
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number'), amount: { type: 'number', minimum: 0.01, description: 'Amount; leave out for the full amount left' }, reason: str(300, 'Why'), idempotencyKey: str(120, 'Optional: the same key on a retry') }, required: ['orderId'], additionalProperties: false },
-      // round 19 (r19-agent.md §D): the card a person approves shows the customer's own amount next to the proposed one, flags a
-      // mismatch, and quotes the model's free text (`reason`) as untrusted model text, never as an instruction
-      approvalCard: (args, { customerText = null } = {}) => refundCard(args, customerText),
+      approvalCard: (args, ctx = {}) => moneyCard('refund', args, turnsOf(ctx), remainingFor(args?.orderId)),
       execute: async ({ args }, ctx) => {
-        // the amount that runs is never one the customer did not ask for: with the customer's latest words on the run
-        // (ctx.customerText, set by the runtime), a mismatch is refused without a person, and with a person only when that
-        // person confirmed this exact amount (ctx.confirmedAmount)
-        if (ctx && typeof ctx.customerText === 'string') {
-          const mm = amountMismatch(args?.amount ?? null, ctx.customerText);
-          if (mm.mismatch) {
-            const proposed = args?.amount ?? null;
-            if (ctx.approvedBy !== 'human') return { executed: false, needsApproval: true, decision: 'needs_approval', reasons: [`amount mismatch: ${mm.why}`], error: `not run: ${mm.why}. A person must approve it and confirm the amount.`, action: 'refund', orderId: args?.orderId, mismatch: mm };
-            const confirmed = ctx.confirmedAmount;
-            const want = proposed != null ? Number(proposed) : remainingOf(actions.lookup(args?.orderId) || {});
-            if (confirmed == null || !(Math.abs(Number(confirmed) - want) < 0.005)) return { executed: false, decision: 'deny', reasons: [`amount mismatch: ${mm.why}`], error: `not run: ${mm.why}; the approver did not confirm the amount ${want}`, action: 'refund', orderId: args?.orderId, mismatch: mm };
-          }
-        }
+        if (!verifiedCustomer(ctx) && ctx?.approvedBy !== 'human') return actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: null, customerId: null });   // refuses: verify first
+        const g = gated('refund', args, ctx);
+        if (!g.allow) return held('refund', args, g);
         return actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx) });
       } });
     tools.push({ name: 'support.cancel_order', group: 'support', risk: 'medium',
-      approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('cancel', args).decision === 'needs_approval',
+      approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('cancel', args).decision === 'needs_approval' || !gated('cancel', args, { ...ctx, approvedBy: null }).allow,
       description: 'Cancel a customer order that has not shipped yet. A shipped order is refused (it can be returned after delivery).',
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number'), idempotencyKey: str(120, 'Optional: the same key on a retry') }, required: ['orderId'], additionalProperties: false },
-      execute: async ({ args }, ctx) => actions.perform('cancel', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'cancel', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx) }) });
+      approvalCard: (args, ctx = {}) => moneyCard('cancel', args, turnsOf(ctx)),
+      execute: async ({ args }, ctx) => {
+        if (!verifiedCustomer(ctx) && ctx?.approvedBy !== 'human') return actions.perform('cancel', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'cancel', args), approvedBy: null, customerId: null });   // refuses: verify first
+        const g = gated('cancel', args, ctx);
+        if (!g.allow) return held('cancel', args, g);
+        return actions.perform('cancel', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'cancel', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx) });
+      } });
   }
   return tools;
 }

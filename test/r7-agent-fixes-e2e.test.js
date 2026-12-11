@@ -150,7 +150,8 @@ test('P4b: money approvals live 72 h (4 days: expired, nothing refunded; 2 days:
   assert.equal((await fleet.decideApproval('local', old.id, true)).status, 'expired');
   assert.equal(refunded(), 0);
   const recent = await refundRun(); backdate(recent.id, 2 * 24 * H);
-  const ok = await fleet.decideApproval('local', recent.id, true);
+  // round-19 review: the customer named no order, so the person confirms the amount (the one money gate)
+  const ok = await fleet.decideApproval('local', recent.id, true, null, { confirmAmount: 10 });
   assert.notEqual(ok.status, 'expired'); assert.equal(refunded(), 10);
   assert.equal(fleet.approvalTtlMs('sms.send'), 24 * H);
   assert.equal(fleet.approvalTtlMs('support.refund'), 72 * H);

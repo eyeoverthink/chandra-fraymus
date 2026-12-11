@@ -66,7 +66,7 @@ export default function FleetPanel({ wsEvent }) {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       // round 19: an amount mismatch is not approved until the amount is typed in; the card stays open
-      if (data.needsConfirmAmount) throw new Error(data.error || 'type the amount to confirm it');
+      if (data.needsConfirmAmount || data.withdrawn || data.ok === false) throw new Error(data.error || 'type the amount to confirm it');
       setConfirmApproval(null);
       if (activeThread) await openThreadKeep(activeThread);
     } catch (e) { setError(`Could not record the decision: ${e.message}`); }
@@ -279,10 +279,12 @@ export default function FleetPanel({ wsEvent }) {
                         <div style={{ color: '#fbbf24' }}>Asked again: the first request was made {a.original_age_hours} h ago and its approval expired. Check the details are still right.</div>
                       )}
                       <pre style={{ margin: '4px 0', maxHeight: 100, overflow: 'auto', background: '#0a0a14', padding: 6, borderRadius: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{String(args || '(no arguments)').slice(0, 1500)}</pre>
-                      {a.card && (a.card.customerAsked || a.card.mismatch) && (
+                      {a.card && (a.card.customerSaid || a.card.mismatch) && (
                         <div style={{ margin: '4px 0', color: a.card.mismatch ? '#f87171' : '#aaa' }}>
                           Customer asked: <b>{a.card.customerAsked && a.card.customerAsked.length ? a.card.customerAsked.join(' / ') : '(no amount)'}</b> · proposed: <b>{a.card.proposed ?? 'the whole order'}</b>
-                          {a.card.mismatch && <div><b>Amount mismatch</b>: {a.card.mismatchWhy}. Approving needs the amount typed in.</div>}
+                          {a.card.withdrawn && <div><b>The customer withdrew this</b>: it cannot be approved. {a.card.mismatchWhy}</div>}
+                          {!a.card.withdrawn && a.card.mismatch && <div><b>Held</b>: {a.card.mismatchWhy}. Approving needs the amount typed in.</div>}
+                          {a.card.customerSaid && <div style={{ color: '#888' }}>Customer wrote: “{String(a.card.customerSaid).slice(0, 400)}”</div>}
                         </div>
                       )}
                       {a.card && Array.isArray(a.card.modelText) && a.card.modelText.map((m, i) => (
@@ -301,7 +303,7 @@ export default function FleetPanel({ wsEvent }) {
                             ? <>Run <b>{a.tool}</b> with the arguments above? It will really execute.</>
                             : <>Decline <b>{a.tool}</b>? The agent is told it was declined.</>}
                           {confirmApproval.approve && a.card?.confirmAmountRequired && (
-                            <div style={{ marginTop: 6 }}>Type the amount to confirm: <input value={confirmApproval.confirmAmount ?? ''} onChange={e => setConfirmApproval({ ...confirmApproval, confirmAmount: e.target.value })} style={{ width: 80, background: '#0a0a14', color: '#fff', border: '1px solid #f59e0b50', borderRadius: 4, fontSize: 11 }} /></div>
+                            <div style={{ marginTop: 6 }}>Type {a.card.confirmAmount === 'cancel' ? '“cancel”' : `the amount (${a.card.confirmAmount ?? '?'})`} to confirm: <input value={confirmApproval.confirmAmount ?? ''} onChange={e => setConfirmApproval({ ...confirmApproval, confirmAmount: e.target.value })} style={{ width: 80, background: '#0a0a14', color: '#fff', border: '1px solid #f59e0b50', borderRadius: 4, fontSize: 11 }} /></div>
                           )}
                           <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                             <button disabled={deciding} onClick={decide} style={{ background: confirmApproval.approve ? '#22c55e' : '#ef4444', border: 'none', borderRadius: 6, padding: '4px 12px', color: '#fff', fontSize: 11, cursor: 'pointer' }}>{deciding ? 'Working...' : (confirmApproval.approve ? 'Yes, approve' : 'Yes, deny')}</button>

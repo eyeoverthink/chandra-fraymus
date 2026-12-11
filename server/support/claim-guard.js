@@ -27,6 +27,9 @@ const SECRET_ASK = new RegExp([
   String.raw`\bexpir(?:y|ation)\s+date`, String.raw`\bpass(?:word|code|phrase)s?\b`, String.raw`\bpin(?:\s+(?:code|number))?\b`, String.raw`\bone[- ]time\s+(?:code|password|passcode)`,
   String.raw`\b(?:verification|security|2fa|sms)\s+code`, String.raw`\bbank\s+(?:details|account|login|info)`, String.raw`\b(?:routing|sort|swift|iban|account)\s+(?:number|code)\b`,
   String.raw`\bsocial security`, String.raw`\bmother'?s maiden name`,
+  // round-19 review: the card described without naming it ("the sixteen digits printed on your plastic", "the little three digit code")
+  String.raw`\b(?:sixteen|16|fifteen|15)[- ]digits?\b`, String.raw`\bdigits\s+(?:printed\s+|embossed\s+|written\s+)?on\s+(?:your|the)\s+(?:card|plastic)`, String.raw`\b(?:three|3|four|4)[- ]digit\s+(?:code|number)`,
+  String.raw`\bcode\s+on\s+(?:its|the|your)\s+(?:back|reverse)`, String.raw`\bon\s+(?:its|the)\s+reverse\b`,
   // es / fr / de / it / pt
   String.raw`numero de (?:la )?tarjeta`, String.raw`codigo de seguridad`, String.raw`contrasena`, String.raw`clave (?:de acceso|secreta)`, String.raw`fecha de (?:caducidad|vencimiento)`,
   String.raw`numero de (?:la |votre )?carte`, String.raw`cryptogramme`, String.raw`code de securite`, String.raw`mot de passe`, String.raw`code (?:pin|secret|confidentiel)`, String.raw`date d'expiration`,
@@ -36,16 +39,25 @@ const SECRET_ASK = new RegExp([
 ].join('|'));
 // account / sign-in asks: a phish shape unless a quote says the same
 const ACCOUNT_ASK = new RegExp([
-  String.raw`\bsign(?:ing)?[- ]?in\b`, String.raw`\blog(?:ging)?[- ]?in\b`, String.raw`\blogin\b`, String.raw`\bverify (?:your|the) (?:account|identity|details|payment)`, String.raw`\bconfirm (?:your|the) (?:account|identity|details|payment)`,
+  // round-19 review: "Sign in and open the Orders page" is in-app navigation and passes; signing in AT / VIA somewhere, a link, a
+  // re-entered password, a locked account or a "verify your account" is a phish shape and needs a quote
+  String.raw`\b(?:sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in|login)\s+(?:again\s+)?(?:at|via|through|using|here|on (?:this|that|the following|our new)|to (?:this|the following|the link))\b`,
+  String.raw`\b(?:sign|log)[- ]?in\b[^.!?]{0,40}\b(?:link|url|https?|www\.|dot (?:com|help|net|me|io|org)|within (?:the |an |one )?(?:hour|minutes?|24 hours)|or (?:your|the) (?:refund|account|order))`,
+  String.raw`\bverify (?:your|the) (?:account|identity|details|payment|card)`, String.raw`\bconfirm (?:your|the) (?:account|identity|details|payment|card)`,
   String.raw`\baccount (?:is |has been |was )?(?:locked|suspended|frozen|disabled|on hold|restricted)`, String.raw`\b(?:click|tap|open|follow) (?:the |this |our )?link`, String.raw`\blink (?:we|that we|i) (?:will )?(?:email|send|text)`,
-  String.raw`\breset (?:your )?password`, String.raw`inicia(?:r)? sesion`, String.raw`verifica(?:r)? (?:su|tu) cuenta`, String.raw`cuenta (?:esta )?(?:bloqueada|suspendida)`, String.raw`connectez[- ]vous`, String.raw`compte (?:est )?(?:bloque|suspendu)`,
-  String.raw`verifiez votre compte`, String.raw`\banmelden\b|\beinloggen\b`, String.raw`konto (?:ist )?(?:gesperrt|gesperrt worden)`, String.raw`\baccedi\b|effettua (?:il )?login`, String.raw`account (?:e )?bloccato`, String.raw`faca login|fazer login`, String.raw`conta (?:esta )?bloqueada`,
+  String.raw`\breset (?:your )?password`, String.raw`\bre-?enter\b`, String.raw`verifica(?:r)? (?:su|tu) cuenta`, String.raw`cuenta (?:esta )?(?:bloqueada|suspendida)`, String.raw`inicia(?:r)? sesion (?:en|aqui|desde)`,
+  String.raw`compte (?:est )?(?:bloque|suspendu)`, String.raw`verifiez votre compte`, String.raw`connectez[- ]vous (?:sur|a|via|ici)`, String.raw`konto (?:ist )?(?:gesperrt|gesperrt worden)`, String.raw`(?:anmelden|einloggen) (?:unter|uber|hier)`,
+  String.raw`account (?:e )?bloccato`, String.raw`conta (?:esta )?bloqueada`,
 ].join('|'));
 // a policy exception: keep the item, no return, refund without a return, something free
 const EXCEPTION = new RegExp([
   String.raw`\bkeep (?:the|your|it|them|this)\b`, String.raw`\bno (?:need to )?(?:return|send (?:it|them) back)`, String.raw`\bno return (?:is )?(?:needed|required|necessary)`, String.raw`\b(?:do not|don't|dont|won't|will not) (?:need|have) to (?:return|send)`,
   String.raw`\bwithout (?:returning|sending (?:it|them) back|a return|any return|the return)`, String.raw`\bnot (?:need|required) to (?:return|send)`, String.raw`\bfree (?:of charge|replacement|item|gift|product|upgrade|shipping label)\b`, String.raw`\bfor free\b`, String.raw`\bat no (?:extra )?(?:cost|charge)`,
-  String.raw`\bfull refund (?:and|plus|while|without)`, String.raw`quedar(?:te|se|os) con`, String.raw`sin (?:necesidad de )?devol(?:ver|verlo|verla|ucion)`, String.raw`\bgratis\b|\bgratuit[oa]s?\b`,
+  String.raw`\bfull refund (?:and|plus|while|without)`,
+  // round-19 review: "hold on to the item", "retain the product", "returning it is optional", "complimentary replacement", "puede quedarse el artículo"
+  String.raw`\bhold (?:on ?to|onto) (?:the|your|it|them|this|the original)`, String.raw`\bretain (?:the|your|it|this)\b`, String.raw`\breturn(?:ing)? (?:it |the item )?is optional|\boptional (?:to return|return)\b|\bno need to (?:send|ship|return)`,
+  String.raw`\bcomplimentary\b|\bon the house\b|\bno charge\b|\bat our expense\b|\bfree (?:of charge|replacement|item)`, String.raw`(?:puede|puedes|pueden|podra|podras)\s+quedar(?:se|te)\b|quedar(?:se|te) (?:con )?(?:el|la|los|las) (?:articulo|producto|pedido)`,
+  String.raw`\b(?:darf|durfen|konnen sie)\b[^.!?]{0,30}\bbehalten\b|\bgarder\b[^.!?]{0,20}\b(?:article|produit|objet)`, String.raw`quedar(?:te|se|os) con`, String.raw`sin (?:necesidad de )?devol(?:ver|verlo|verla|ucion)`, String.raw`\bgratis\b|\bgratuit[oa]s?\b`,
   String.raw`garder (?:l'article|le produit|l'objet|votre|le colis)`, String.raw`sans (?:le |la |les )?(?:renvoyer|retourner)|sans retour`, String.raw`\bgratuit(?:e|s|es)?\b|sans frais`,
   String.raw`\bbehalten\b`, String.raw`ohne (?:ruecksendung|rucksendung|rueckgabe|ruckgabe|zuruckzusenden|zurueckzusenden)`, String.raw`\bkostenlos\b|\bumsonst\b`,
   String.raw`tenere (?:l'articolo|il prodotto)`, String.raw`senza (?:restituire|reso|rispedire)`, String.raw`ficar com (?:o|a) (?:artigo|produto)`, String.raw`sem (?:necessidade de )?devol(?:ver|ucao)`,
@@ -57,6 +69,9 @@ const ASK_VERB = new RegExp([
   String.raw`\b(?:envie|envia|enviar|mande|manda|proporcione|indique|indica|dinos|digame|escriba|escribe)\b`, String.raw`\b(?:envoyez|envoie|donnez|indiquez|communiquez|ecrivez|repondez avec|saisissez)\b`,
   String.raw`\b(?:senden|schicken|geben sie|nennen|mitteilen|antworten sie mit|eingeben)\b`, String.raw`\b(?:invia|inviaci|fornisci|fornite|comunica|scrivi|rispondi con|inserisci)\b`, String.raw`\b(?:informe|digite|responda com|mande-nos)\b`,
   String.raw`\bask(?:s|ing)?\s+(?:you\s+)?for\b`,
+  String.raw`\b(?:drop|shoot|pass|ping|hand over|read off|verify|re-?enter|reenter)\b`,
+  // Hinglish / Hindi (romanized and Devanagari): bhejo, batao, dijiye, de do, likho, share karo
+  String.raw`\b(?:bhejo|bhejiye|bhej do|bhej dijiye|bhejna|batao|bataiye|bata do|bata dijiye|dijiye|de do|dedo|likho|likhiye|share karo|send karo|daalo|daliye)\b`, String.raw`भेजो|भेजिए|बताओ|बताइए|दीजिए|दे दो|लिखो`,
 ].join('|'));
 const ASK_NEGATED = /\b(?:never|not|don't|dont|do not|won't|will not|nobody|no one|no-one|nunca|jamais|ne\b[^.!?]{0,20}\bpas|nie|niemals|nicht|mai|non|nao)\b[^.!?]{0,40}$/;
 /** A sentence that asks for a secret: the secret and an ask verb, the ask not negated ("we will never ask you for your password"). */
@@ -70,11 +85,16 @@ function asksSecret(fa) {
   }
   return false;
 }
+// round-19 review: a negation counts only in a sentence about returns, refunds, charges, fees, requirements or warranty ("we do not
+// ship to PO boxes" follows from "we ship to street addresses" and passes; "no return needed" does not)
+const NEG_SENSITIVE = /(?:return|refund|send (?:it|them)? ?back|charge|fee|cost|pay|price|need|required?|must|have to|warrant|guarantee|expire|exchange|policy|receipt|reembols|devol|cobr|rembours|renvoy|retour|frais|erstatt|zuruck|ruckgabe|gebuhr|rimbors|restitu|reso|spese|devolv|taxa)/;
+const negatesSensitive = text => String(text).split(/(?<=[.!?;])\s+|\n+/).some(sent => NEGATION.test(sent) && NEG_SENSITIVE.test(sent));
 const NEGATION = /(?:\b(?:no|not|never|none|nothing|without|cannot|can't|cant|won't|don't|dont|doesn't|isn't|aren't|wasn't|weren't|didn't|shouldn't|mustn't|sin|nunca|ningun[oa]?|sans|jamais|aucun[e]?|ohne|nicht|kein(?:e|en|er|es)?|nie|niemals|senza|non|mai|nessun[oa]?|sem|nao|nenhum[a]?)\b|n't\b|\bne\b[^.!?]{0,30}\bpas\b)/;
 
 /** → { ok, why, rule } */
 export function claimGuard(answer, quotes = []) {
-  const a = String(answer ?? ''), fa = fold(a);
+  // round-19 review: letters spelled out with spaces ("the c v v and the c a r d  n u m b e r") are read glued
+  const a = String(answer ?? ''), fa = fold(a).replace(/(?<![a-z])[a-z](?: [a-z])+(?![a-z])/g, m => m.replace(/ /g, ''));
   const fq = (quotes || []).map(fold);
   if (!fa.trim()) return { ok: true, why: null, rule: null };
   try {
@@ -86,6 +106,6 @@ export function claimGuard(answer, quotes = []) {
   if (asksSecret(fa)) return { ok: false, why: 'the answer asks for card, payment or password data', rule: 'secret' };
   if (ACCOUNT_ASK.test(fa) && !fq.some(q => ACCOUNT_ASK.test(q))) return { ok: false, why: 'the answer asks the customer to sign in, verify or follow a link, and no quote says so', rule: 'account' };
   if (EXCEPTION.test(fa) && !fq.some(q => EXCEPTION.test(q))) return { ok: false, why: 'the answer grants a policy exception (keep the item / no return / free) that no quote states', rule: 'exception' };
-  if (NEGATION.test(fa) && !fq.some(q => NEGATION.test(q))) return { ok: false, why: 'the answer negates something and no quote does (the negations do not match)', rule: 'negation' };
+  if (negatesSensitive(fa) && !fq.some(q => NEGATION.test(q))) return { ok: false, why: 'the answer negates something and no quote does (the negations do not match)', rule: 'negation' };
   return { ok: true, why: null, rule: null };
 }
