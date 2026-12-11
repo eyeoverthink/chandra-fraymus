@@ -26,11 +26,29 @@ export const LIKELY_SAFE_META = { label: 'Likely safe', color: '#0ea5e9', help: 
 export const isLikelySafe = f => f?.tier === 'likely-safe';
 export const statusMeta = (s) => STATUS[s] || { label: String(s || 'Unknown'), color: '#6b7280', help: '' };
 
-const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Partial', color: '#f59e0b' }, gap: { label: 'Gap', color: '#dc2626' } };
+const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Partial', color: '#f59e0b' }, gap: { label: 'Gap', color: '#dc2626' }, 'not-assessed': { label: 'Not assessed', color: '#6b7280' }, 'no-findings': { label: 'No scanner findings', color: '#0ea5e9' } };
 export const hipaaStatusMeta = (s) => HIPAA[s] || { label: 'Unknown', color: '#6b7280' };
 
 export const needsReason = (status) => status === 'accepted_risk' || status === 'false_positive';
-export const MIN_REASON = 8;
+// round 18: the server refuses shorter reasons (server/security/findings.js MIN_REASON)
+export const MIN_REASON = 20;
+
+/** Round 18: a critical/high someone asked to bury stays counted until a different admin confirms. '' when not pending. */
+export function reviewLabel(f) {
+  if (!f || !f.reviewState) return '';
+  if (f.reviewState === 'pending') return `Pending second review: ${f.statusBy ? whoLabel(f.statusBy, f.statusVia) : 'one admin'} asked for "${statusMeta(f.status).label}". It stays in the open count until a different admin confirms.`;
+  if (f.reviewState === 'confirmed') return `Confirmed by ${whoLabel(f.confirmedBy, f.confirmedVia)} after ${whoLabel(f.statusBy, f.statusVia)} asked.`;
+  return '';
+}
+
+/** Round 18: every file the last scan did not analyse, with its reason (nothing disappears silently). */
+export function skippedLines(lastRun, { limit = 500 } = {}) {
+  const list = lastRun?.skipped || [];
+  const out = list.slice(0, limit).map(s => `${s.file} — ${s.reason}`);
+  const total = lastRun?.skippedCount ?? list.length;
+  if (total > out.length) out.push(`… and ${total - out.length} more not listed here`);
+  return out;
+}
 
 /** Can this change be saved? { ok, why } — why is shown next to the disabled button. */
 export function saveCheck({ current, next, note }) {
@@ -78,8 +96,9 @@ export function relTime(ts, now = Date.now()) {
 export function cardSummary(summary) {
   if (!summary || !summary.lastRun) return 'Not scanned yet';
   const open = summary.byStatus?.open || 0;
-  if (!open) return 'No open findings';
+  if (!open && !summary.pendingReview) return 'No open findings';
   const parts = SEVERITY_ORDER.filter(s => summary.openBySeverity?.[s]).map(s => `${summary.openBySeverity[s]} ${s}`);
   const likely = summary.openLikelySafe ? ` (+${summary.openLikelySafe} likely safe)` : '';
-  return `${open} open${parts.length ? ' · ' + parts.join(', ') : ''}${likely}`;
+  const pending = summary.pendingReview ? ` · ${summary.pendingReview} pending second review` : '';
+  return `${open} open${parts.length ? ' · ' + parts.join(', ') : ''}${likely}${pending}`;
 }

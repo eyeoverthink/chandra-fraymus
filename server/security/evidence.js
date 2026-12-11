@@ -24,7 +24,8 @@ import { DATA_DIR } from '../config.js';
 import { getEngagement, checkTarget, scopeEvents } from './scope.js';
 import { signDocument, verifyDocument, sha256Hex, shaOf, canonical } from './signed-doc.js';
 import { verifyReceipt, publicKey } from '../fleet/receipts.js';
-import { hipaaSection, mapFindingToHipaa } from './hipaa.js';
+import { hipaaSection, mapFindingToHipaa, hipaaForScan } from './hipaa.js';
+import { listScanFindings } from './findings.js';
 
 db.exec(`CREATE TABLE IF NOT EXISTS engagement_findings (id TEXT PRIMARY KEY, engagement_id TEXT NOT NULL, title TEXT NOT NULL, severity TEXT NOT NULL,
   target TEXT NOT NULL, category TEXT, description TEXT, evidence TEXT, criteria TEXT NOT NULL, files TEXT, run_id TEXT, recorded_by TEXT, created_at INTEGER NOT NULL)`);
@@ -128,11 +129,12 @@ export function packEntries(pack) {
     ...pack.receipts.map(r => ({ kind: 'tool.receipt', data: { receiptId: r.id, sha256: shaOf(r.receipt), deliverableSha256: sha256Hex(String(r.deliverable)) } })),
     ...pack.files.map(f => ({ kind: 'file', data: { name: f.name, sha256: f.sha256, bytes: f.bytes } })),
     ...(pack.hipaa?.safeguards || []).map(h => ({ kind: 'hipaa.safeguard', data: { id: h.id, status: h.status, sha256: shaOf(h) } })),
+    ...(pack.hipaaApp?.safeguards || []).map(h => ({ kind: 'hipaa.app.safeguard', data: { id: h.id, status: h.status, sha256: shaOf(h) } })),
   ];
 }
 
 /** Build the pack body (not signed, not written). */
-export function buildEvidencePack(engagementId, { now = Date.now() } = {}) {
+export function buildEvidencePack(engagementId, { now = Date.now(), scanRoot = null } = {}) {
   const e = getEngagement(engagementId, { full: true });
   if (!e) throw err('no such engagement', 404);
   const findings = listFindings(e.id);
@@ -147,12 +149,14 @@ export function buildEvidencePack(engagementId, { now = Date.now() } = {}) {
     scope: { allowed: events.filter(x => x.allowed).length, refused: events.filter(x => !x.allowed).length, refusedTargets: events.filter(x => !x.allowed).slice(-50) },
     files: engagementFiles(e.id),
     hipaa: hipaaSection({ now }),
+    // round 18: the scanned application's own 164.312 table, from its stored scan findings, labelled with its target
+    ...(scanRoot ? { hipaaApp: hipaaForScan({ root: scanRoot, findings: listScanFindings({ root: scanRoot }), now }) } : {}),
   }));
 }
 
 /** Build, sign and write the pack folder. Returns { dir, id, verification }. */
-export function exportEvidencePack(engagementId, { now = Date.now() } = {}) {
-  const pack = buildEvidencePack(engagementId, { now });
+export function exportEvidencePack(engagementId, { now = Date.now(), scanRoot = null } = {}) {
+  const pack = buildEvidencePack(engagementId, { now, scanRoot });
   const id = `${pack.engagement.id}-${new Date(now).toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 4)}`;
   const signed = signDocument({ spec: PACK_SPEC, id, body: pack, entries: packEntries(pack), signedAt: pack.builtAt });
   const dir = join(ENGAGEMENTS_DIR, pack.engagement.id, 'packs', id);

@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe } from './securityFindings.js';
+import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, MIN_REASON } from './securityFindings.js';
 
 // Security findings dashboard (gauntlet r11 D6): what security.scan found, in plain words, with a status a person sets
 // (open / accepted risk / fixed / false positive), who set it, and the history. Changes are admin writes: they need
@@ -32,6 +32,13 @@ function Summary({ summary, onShowLikely }) {
       <div style={{ borderLeft: '1px solid #2a2740', paddingLeft: 16 }}>
         <div style={muted}>Accepted risk {summary.byStatus.accepted_risk} · Fixed {summary.byStatus.fixed} · False positive {summary.byStatus.false_positive}</div>
         <div style={muted}>Last scan {relTime(r.at)} of <code>{r.root}</code> · {r.files} files · {r.ms} ms · by {whoLabel(r.by, r.via)}</div>
+        {summary.pendingReview > 0 && <div style={{ fontSize: 12, color: '#fbbf24' }} data-testid="pending-review">{summary.pendingReview} critical/high finding(s) someone asked to close are pending second review: still counted above until a different admin confirms.</div>}
+        {r.skippedCount > 0 && (
+          <details style={{ marginTop: 4 }} data-testid="skipped-files">
+            <summary style={{ ...muted, cursor: 'pointer' }}>{r.skippedCount} file(s) or folder(s) were not scanned: {Object.entries(r.skippedByReason || {}).map(([k, v]) => `${k} ${v}`).join(' · ')}</summary>
+            <ul style={{ margin: '4px 0 0 18px', padding: 0, maxHeight: 220, overflow: 'auto' }}>{skippedLines(r).map((l, i) => <li key={i} style={{ fontSize: 11, color: '#c4c4d8' }}>{l}</li>)}</ul>
+          </details>
+        )}
         {summary.openLikelySafe > 0 && (
           <button style={{ ...btn(false), marginTop: 4 }} onClick={onShowLikely}>{summary.openLikelySafe} more open finding(s) the scanner thinks are likely safe: listed last, at low severity, each with its reason</button>
         )}
@@ -89,6 +96,7 @@ function Detail({ fp, onChanged }) {
           Status: <b style={{ color: statusMeta(f.status).color }}>{statusMeta(f.status).label}</b>
           {f.statusAt ? <> — set by {whoLabel(f.statusBy, f.statusVia)} {relTime(f.statusAt)}{f.statusNote ? <>: “{f.statusNote}”</> : null}</> : null}
         </div>
+        {reviewLabel(f) && <div style={{ fontSize: 12, color: f.reviewState === 'pending' ? '#fbbf24' : '#86efac', marginBottom: 6 }} data-testid="review-state">{reviewLabel(f)}</div>}
         <div style={{ ...muted, marginBottom: 6 }}>What is this finding?</div>
         <div role="radiogroup" aria-label="Finding status" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
           {STATUS_ORDER.map(s => (
@@ -100,7 +108,7 @@ function Detail({ fp, onChanged }) {
           ))}
         </div>
         <label style={{ display: 'block', ...muted, margin: '8px 0 4px' }} htmlFor="finding-note">
-          Reason {needsReason(next) ? '(required)' : '(optional)'}
+          Reason {needsReason(next) ? `(required, at least ${MIN_REASON} characters${['critical', 'high'].includes(f.originalSeverity || f.severity) ? '; a second, different admin must confirm before it leaves the open count' : ''})` : '(optional)'}
         </label>
         <textarea id="finding-note" value={note} onChange={e => setNote(e.target.value)} rows={2} placeholder="e.g. this page is internal only; the value comes from our own list"
           style={{ width: '100%', boxSizing: 'border-box', background: '#13111f', color: '#e0e0f0', border: '1px solid #2a2740', borderRadius: 6, padding: 6, fontSize: 12 }} />
@@ -123,24 +131,32 @@ function Detail({ fp, onChanged }) {
   );
 }
 
-function HipaaTab() {
+function HipaaTab({ root }) {
   const [h, setH] = useState(null);
   const [error, setError] = useState(null);
-  useEffect(() => { api('/api/security/hipaa').then(setH).catch(e => setError(e.message)); }, []);
+  const [which, setWhich] = useState('install');
+  useEffect(() => { setH(null); api(which === 'app' && root ? `/api/security/hipaa?root=${encodeURIComponent(root)}` : '/api/security/hipaa').then(setH).catch(e => setError(e.message)); }, [which, root]);
   if (!h) return <div style={{ ...box, ...muted }}>{error || 'Loading…'}</div>;
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      <div style={{ ...box, ...muted }}>{h.disclaimer} Observed {new Date(h.observedAt).toLocaleString()}. The same map is signed into every evidence pack.</div>
+      <div style={{ display: 'flex', gap: 6 }}>
+        <button style={btn(which === 'install')} onClick={() => setWhich('install')}>This Chandra install</button>
+        <button style={btn(which === 'app')} disabled={!root} onClick={() => setWhich('app')}>The scanned app{root ? `: ${root}` : ' (scan a folder first)'}</button>
+      </div>
+      <div style={{ ...box, color: '#e0e0f0', fontSize: 13 }} data-testid="hipaa-target">This map describes: <b>{h.target?.label || 'this Chandra install'}</b></div>
+      <div style={{ ...box, ...muted }}>{h.disclaimer} Observed {new Date(h.observedAt).toLocaleString()}.{h.target?.kind === 'chandra-install' ? ' The same map is signed into every evidence pack.' : ''}</div>
       {h.safeguards.map(s => (
         <div key={s.id} style={box}>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
             <Badge meta={hipaaStatusMeta(s.status)} /> <b style={{ color: '#e0e0f0' }}>{s.id} {s.name}</b>
             <span style={muted}>{s.implementationSpecs.map(x => `${x.name} (${x.kind})`).join(' · ')}</span>
           </div>
-          <div style={{ fontSize: 12, color: '#c4c4d8', marginBottom: 6 }}>{s.control}</div>
-          <div style={{ ...muted, marginBottom: 4 }}>Evidence on this computer: {s.evidence.map(e => `${e.what}: ${String(e.observed)}`).join(' · ')}</div>
-          <div style={{ ...muted, marginBottom: 4 }}>Where: {s.where.map(w => <code key={w} style={{ marginRight: 6 }}>{w}</code>)}</div>
-          {s.gaps.length > 0 && <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.gaps.map((g, i) => <li key={i} style={{ fontSize: 12, color: '#fca5a5' }}>{g}</li>)}</ul>}
+          {s.control && <div style={{ fontSize: 12, color: '#c4c4d8', marginBottom: 6 }}>{s.control}</div>}
+          {s.evidence && <div style={{ ...muted, marginBottom: 4 }}>Evidence on this computer: {s.evidence.map(e => `${e.what}: ${String(e.observed)}`).join(' · ')}</div>}
+          {s.where && <div style={{ ...muted, marginBottom: 4 }}>Where: {s.where.map(w => <code key={w} style={{ marginRight: 6 }}>{w}</code>)}</div>}
+          {s.findings && <div style={{ ...muted, marginBottom: 4 }}>{s.summary}</div>}
+          {s.findings?.length > 0 && <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.findings.slice(0, 50).map((x, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{x.file}:{x.line}</code> {x.ruleId} ({x.severity}{x.tier === 'likely-safe' ? ', likely safe' : ''}{x.status && x.status !== 'open' ? `, ${statusMeta(x.status).label.toLowerCase()}` : ''})</li>)}</ul>}
+          {s.gaps?.length > 0 && <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.gaps.map((g, i) => <li key={i} style={{ fontSize: 12, color: '#fca5a5' }}>{g}</li>)}</ul>}
         </div>
       ))}
     </div>
@@ -180,7 +196,7 @@ export default function SecurityFindingsPanel() {
         <button style={btn(tab === 'findings')} onClick={() => setTab('findings')}>Findings</button>
         <button style={btn(tab === 'hipaa')} onClick={() => setTab('hipaa')}>HIPAA 164.312 map</button>
       </div>
-      {tab === 'hipaa' ? <HipaaTab /> : (
+      {tab === 'hipaa' ? <HipaaTab root={data?.summary?.lastRun?.root || null} /> : (
         <>
           <div style={{ ...muted }}>Security problems the scanner found in code, explained in plain words. Open one, decide what it is, and save: every change records who made it and leaves a signed receipt.</div>
           {error && <div style={{ ...box, color: '#fca5a5', fontSize: 12 }}>{error}</div>}

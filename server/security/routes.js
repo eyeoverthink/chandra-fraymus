@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { can, adminActor, pageVia } from '../mcp/auth.js';
 import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
 import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES } from './findings.js';
-import { hipaaSection } from './hipaa.js';
+import { hipaaSection, hipaaForScan } from './hipaa.js';
 import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
 import { addFinding, listFindings, linkRun, addEngagementFile, buildEvidencePack, exportEvidencePack, verifyEvidencePack, verifyEvidencePackDir, packDirFor, CRITERIA } from './evidence.js';
 import { buildRightsDossier, signRightsDossier, verifyRightsDossier } from '../media/rights-dossier.js';
@@ -68,10 +68,12 @@ export function installSecurityRoutes(app) {
   app.post('/api/security/findings/:fp/status', route((req, res) => {
     const actor = adminActor(req);
     const f = setFindingStatus(req.params.fp, { status: req.body?.status, note: req.body?.note }, { by: actor.principal, via: actor.via });
-    res.locals.auditDetail = { fingerprint: f.fingerprint, rule: f.ruleId, file: f.file, line: f.line, from: f.previous, to: f.status };
+    res.locals.auditDetail = { fingerprint: f.fingerprint, rule: f.ruleId, file: f.file, line: f.line, from: f.previous, to: f.status, review: f.reviewState };
     res.json(f);
   }));
   app.get('/api/security/hipaa', findingsRead, route((req, res) => {
+    // round 18: ?root=<scanned folder> maps that app's stored findings; without it, this Chandra install
+    if (req.query.root) { const root = String(req.query.root); return res.json(hipaaForScan({ root, findings: listScanFindings({ root }) })); }
     if (!hipaaCache || Date.now() - hipaaCache.at > HIPAA_TTL_MS) hipaaCache = { at: Date.now(), body: hipaaSection() };
     res.json({ ...hipaaCache.body, cachedAt: new Date(hipaaCache.at).toISOString() });
   }));
@@ -111,7 +113,7 @@ export function installSecurityRoutes(app) {
     res.status(201).json(addEngagementFile(req.params.id, { name, data: Buffer.from(dataBase64, 'base64') }));
   }));
   app.get('/api/security/engagements/:id/evidence-pack/preview', route((req, res) => res.json(buildEvidencePack(req.params.id))));
-  app.post('/api/security/engagements/:id/evidence-pack', route((req, res) => res.status(201).json(exportEvidencePack(req.params.id))));
+  app.post('/api/security/engagements/:id/evidence-pack', route((req, res) => res.status(201).json(exportEvidencePack(req.params.id, { scanRoot: req.body?.scanRoot ? String(req.body.scanRoot) : null }))));
   app.get('/api/security/engagements/:id/evidence-pack/:packId', route(async (req, res) => {
     const dir = packDirFor(req.params.id, req.params.packId);
     if (!dir) return res.status(404).json({ error: 'no such pack' });
@@ -173,9 +175,9 @@ export function createSecurityTools() {
     {
       name: 'security.evidence_pack', group: 'security', risk: 'safe',
       description: 'Export the signed evidence pack of an engagement: findings mapped to SOC 2 criteria, the tool receipts of linked runs, the hash of every evidence file, signed with Chandra\'s receipt key and checkable offline with npx @eyeoverthink/ai-receipt. Written to Chandra\'s data folder only.',
-      parameters: { type: 'object', properties: { id: { type: 'string', description: 'engagement id' } }, required: ['id'] },
+      parameters: { type: 'object', properties: { id: { type: 'string', description: 'engagement id' }, scanRoot: { type: 'string', description: 'optional: a folder scanned into the findings store; its findings are mapped to HIPAA 164.312 in the pack (hipaaApp)' } }, required: ['id'] },
       execute: async ({ args = {} } = {}) => {
-        try { const r = exportEvidencePack(String(args.id || '')); return { id: r.id, folder: r.dir, findings: r.findings, receipts: r.receipts, files: r.files, verified: r.verification.ok }; }
+        try { const r = exportEvidencePack(String(args.id || ''), { scanRoot: args.scanRoot ? String(args.scanRoot) : null }); return { id: r.id, folder: r.dir, findings: r.findings, receipts: r.receipts, files: r.files, verified: r.verification.ok }; }
         catch (e) { return { error: e.message }; }
       },
     },
