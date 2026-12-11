@@ -1,6 +1,7 @@
 // phone.* fleet tools. Saved page text and notes come from outside, so the search tool is `untrusted: true`
 // (it taints the run, like support.kb_search) and `readOnly: true` (runs without approval).
 import { db } from '../db.js';
+import './inbox.js'; // creates the phone_saves table
 
 const SCAN_ROWS = 2000;      // newest saves scanned per search
 const EXCERPT = 1500;

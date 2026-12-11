@@ -43,6 +43,15 @@ test('ranks by matching words, ties newest first; limit capped at 10; excerpt cl
   assert.equal((await run({ query: 'plover', limit: 1 })).results.length, 1);
 });
 
+test('equal scores: newest first', async () => {
+  const o = crypto.randomUUID(), n = crypto.randomUUID();
+  savePhoneItem('t', { id: o, kind: 'note', text: 'tiebreakerword' });
+  await new Promise(r => setTimeout(r, 15));
+  savePhoneItem('t', { id: n, kind: 'note', text: 'tiebreakerword' });
+  const ids = (await run({ query: 'tiebreakerword' })).results.map(x => x.id);
+  assert.deepEqual(ids, [n, o]);
+});
+
 test('rejects empty and oversized queries', async () => {
   await assert.rejects(() => run({ query: '' }));
   await assert.rejects(() => run({ query: 'a'.repeat(501) }));
