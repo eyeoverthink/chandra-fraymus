@@ -10,7 +10,9 @@
 // after the rest. Snippets of secret rules are masked before they are stored or served. Over HTTP every write is
 // an admin write (server/mcp/auth.js ADMIN_API_ROUTES), so it leaves a chained signed admin_audit receipt.
 // PLAIN holds a plain-language explanation of every rule for people who are not engineers.
-import { randomUUID, createHash } from 'node:crypto';
+import { randomUUID, createHash, sign as cryptoSign } from 'node:crypto';
+import { signingKey } from '../fleet/receipts.js';
+import { APPROVALS_SPEC, canonicalJson, findingKey } from './approvals-file.js';
 import { Worker } from 'node:worker_threads';
 import { resolve } from 'node:path';
 import { db } from '../db.js';
@@ -625,4 +627,36 @@ export async function scanInWorker(root, opts = {}, { timeoutMs = 180_000, heapM
     r.notes = [`the scan needed more than ${heapMb} MB of heap and was run again with ${SCAN_HEAP_RETRY_MB} MB`, ...(r.notes || [])];
     return r;
   }
+}
+
+// ── round 27 (ruling 3): a signed approvals file for CI ─────────────────────────────────────────────────────────────
+/**
+ * The decisions on record for a scanned folder, as one body signed with Chandra's Ed25519 identity key: public entries
+ * approved by two different people (with the route code hash they were given for), and accepted risks and false
+ * positives that stand (a critical or high one only once a second person confirmed it), each with its code hash and
+ * signer names. The CLI's --approvals applies only entries whose code hash still matches. Signed: who exported it, when.
+ */
+export function exportApprovals(root, { by = 'local-operator', at = now() } = {}) {
+  const run = lastRunRow(root);
+  if (!run) throw err('this folder has not been scanned: scan it first', 404);
+  const cov = run.coverage ? JSON.parse(run.coverage) : null;
+  const entries = [];
+  const approvals = publicEntryApprovals(root, cov);
+  for (const d of cov?.publicEntries || []) {
+    const signers = approvals.get(d.id) || [];
+    if (new Set(signers.map(canonicalPrincipal)).size >= 2 && d.bind) entries.push({ kind: 'public-entry', declId: d.id, method: d.method, path: d.path, codeHash: d.bind, signers });
+  }
+  for (const r of db.prepare("SELECT rule_id, file, line, snippet, severity, original_severity, status, status_by, confirmed_by, review_state, bind_hash, present FROM scan_findings WHERE root = ? AND status IN ('accepted_risk', 'false_positive')").all(normRoot(root))) {
+    if (r.review_state === 'pending') continue;                          // a serious one still waits for its second person
+    const needsTwo = SERIOUS.has(r.severity) || SERIOUS.has(r.original_severity) || r.present === 2;
+    if (needsTwo && r.review_state !== 'confirmed') continue;
+    const key = findingKey({ ruleId: r.rule_id, file: r.file, snippet: r.snippet });
+    entries.push({ kind: r.status === 'accepted_risk' ? 'accepted-risk' : 'false-positive', ruleId: r.rule_id, file: r.file, line: r.line, key, codeHash: r.bind_hash || key, needsTwo, signers: [r.status_by, ...(r.confirmed_by ? [r.confirmed_by] : [])] });
+  }
+  const conf = inventoryConfirmation(root);
+  if (conf && cov?.codeHash && conf.codeHash === cov.codeHash) entries.push({ kind: 'inventory-confirmation', codeHash: conf.codeHash, signers: [conf.by] });
+  const body = { spec: APPROVALS_SPEC, root: normRoot(root), scanId: run.id, exportedBy: String(by).slice(0, 120), exportedAt: new Date(at).toISOString(), entries };
+  const kp = signingKey();
+  const signature = cryptoSign(null, Buffer.from(canonicalJson(body)), kp.privateKey).toString('hex');
+  return { body, signature, publicKeyHex: kp.publicKeyHex, alg: 'Ed25519', verify: `node scripts/security-scan.mjs <folder> --approvals <this file> --approvals-key ${kp.publicKeyHex}` };
 }

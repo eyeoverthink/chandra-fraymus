@@ -8,7 +8,7 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { can, adminActor, pageVia } from '../mcp/auth.js';
 import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
-import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, inventoryPage, confirmInventory, hipaaAppFor, servedCoverage, approvePublicEntry } from './findings.js';
+import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, inventoryPage, confirmInventory, hipaaAppFor, servedCoverage, approvePublicEntry, exportApprovals } from './findings.js';
 import { hipaaSection } from './hipaa.js';
 import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
 import { addFinding, listFindings, linkRun, addEngagementFile, buildEvidencePack, exportEvidencePack, verifyEvidencePack, verifyEvidencePackDir, packDirFor, CRITERIA } from './evidence.js';
@@ -91,6 +91,14 @@ export function installSecurityRoutes(app) {
     const d = approvePublicEntry(String(req.body.root), { id: String(req.body.id), note: req.body?.note }, { by: actor.principal, via: actor.via, mintChain: actor.mintChain || [] });
     res.locals.auditDetail = { action: 'public-entry.approve', root: String(req.body.root), entry: d.id, method: d.method, path: d.path, approvedBy: d.approvedBy, approved: d.approved };
     res.status(201).json(d);
+  }));
+  // round 27 (ruling 3): the signed approvals file CI reads with --approvals (an admin write: it leaves a receipt)
+  app.post('/api/security/findings/approvals/export', route((req, res) => {
+    if (!req.body?.root) return res.status(400).json({ error: 'send { root }' });
+    const actor = adminActor(req);
+    const doc = exportApprovals(String(req.body.root), { by: actor.principal });
+    res.locals.auditDetail = { action: 'approvals.export', root: doc.body.root, scan: doc.body.scanId, entries: doc.body.entries.length };
+    res.status(201).json(doc);
   }));
   app.get('/api/security/findings/:fp', findingsRead, route((req, res) => {
     const f = getScanFinding(req.params.fp);
