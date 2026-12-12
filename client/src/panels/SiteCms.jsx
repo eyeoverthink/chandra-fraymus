@@ -235,7 +235,7 @@ function ImagesTab({ site, slug, reload, run, setMsg }) {
 // Round 21: every line carries the control that fixes it (r.action from the server): Confirm, "Type it" (the text right
 // here), or a button that opens the Site settings control (emergency number, form address, translations). No line
 // points at something the CMS cannot do.
-const KIND_LABEL = { photos: 'Add real photos', placeholder: 'Sample fact', translate: 'Not translated', ui: 'Interface in English', review: 'Machine translation', native: 'Native review', language: 'Language', emergency: 'Emergency number', formUrl: 'Form address', claim: 'Claim', bidi: 'Hidden character', siteUrl: 'Site address' };
+const KIND_LABEL = { photos: 'Add real photos', placeholder: 'Sample fact', translate: 'Not translated', ui: 'Interface in English', review: 'Machine translation', native: 'Native review', language: 'Language', emergency: 'Emergency number', formUrl: 'Form address', claim: 'Claim', bidi: 'Hidden character', siteUrl: 'Site address', placeholderHost: 'Example address' };
 const langName = code => { try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code; } catch { return code; } };
 function TypeIt({ r, slug, run, reload, setMsg }) {
   const [open, setOpen] = useState(false);
@@ -265,6 +265,8 @@ function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos, onOpen }
     if (a.type === 'claim') return <button style={S.btn} onClick={() => claim(r)} title="This is true for your business">Confirm</button>;
     if (a.type === 'images') return onPhotos ? <button style={S.btn} onClick={onPhotos}>{a.label}</button> : null;
     if (a.type === 'text') return <TypeIt r={r} slug={slug} run={run} reload={reload} setMsg={setMsg} />;
+    // round 22: the booking address line also offers to take the booking form off the site
+    if (a.remove?.type === 'removeBooking') return <span style={{ display: 'flex', gap: 4 }}><button style={S.btn} onClick={() => onOpen?.(a)}>{a.label}</button><button style={S.btn} onClick={() => run('booking', async () => { await api('POST', `/api/sites/cms/${slug}/settings/remove-booking`); await reload(); setMsg({ ok: true, text: 'The booking form is off the site. Rebuild the preview to see it.' }); })}>{a.remove.label}</button></span>;
     return <button style={S.btn} onClick={() => onOpen?.(a)}>{a.label}</button>;
   };
   return (

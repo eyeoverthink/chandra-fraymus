@@ -26,7 +26,7 @@ import { DATA_DIR } from '../config.js';
 import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, eachLocalised, emergencyCheckOf, englishForNowOf, FIELD_LABELS, formTargets, hiddenLocalesOf, isUntranslated, ownerProblems, placeholderImages, runQualityGate, SECTION_TYPES, UI_STRINGS, uiTable } from '../media/site-builder.js';
 import { BUILDER_WRITTEN_LOCALES } from '../media/site-ui-strings.js';
 import { bidiControlIn, bidiFields, bidiMessage, codePointOf } from '../media/bidi.js';
-import { publicUrlPlain, publicUrlProblem, siteUrlNormal, siteUrlPlain } from '../media/public-url.js';
+import { isPlaceholderHost, placeholderHostsIn, publicUrlPlain, publicUrlProblem, siteUrlNormal, siteUrlPlain } from '../media/public-url.js';
 import { foldDigits } from '../media/digits.js';
 import { parseCsv, parseXliff, toCsv, toXliff, TranslationFileError } from './translations.js';
 import { withSitesSandbox } from '../sites-sandbox.js';
@@ -119,10 +119,10 @@ export function importSite(slug, spec, { baseDir, by = 'import', fromBrief = fal
 }
 
 /** A starter clinic site (English + Spanish, placeholder images) stored as CMS collections. */
-export async function createClinicSite(slug, { name, city, region, requestUrl, baseUrl } = {}) {
+export async function createClinicSite(slug, { name, city, region, requestUrl, baseUrl, email } = {}) {
   slug = slugOf(slug);
   const media = join(siteDir(slug), 'media');
-  const spec = await defaultClinicSpec({ name: name || slug, city, region, requestUrl, baseUrl, imageDir: media });
+  const spec = await defaultClinicSpec({ name: name || slug, city, region, requestUrl, baseUrl, ...(email ? { email } : {}), imageDir: media });
   return importSite(slug, spec, { baseDir: media, by: 'starter' });
 }
 
@@ -198,6 +198,12 @@ function reviewList(slug) {
   if (emp.length) out.push({ collection: 'site', id: slug, path: 'emergency', kind: 'emergency', given: emp[0].given, reasons: emp.map(p => p.reason), canConfirm: emp.every(p => p.reason === 'unchecked' || p.reason === 'mismatch' || p.reason === 'uncertain'), message: emp.map(p => p.message).join(' ') });
   for (const p of problems.filter(x => x.kind === 'siteUrl')) out.push({ collection: 'site', id: slug, path: 'baseUrl', kind: 'siteUrl', url: p.url, message: p.message });
   for (const p of problems.filter(x => x.kind === 'formUrl')) out.push({ collection: 'site', id: slug, path: p.field, kind: 'formUrl', field: p.field, url: p.url, message: p.message });
+  // round 22 ruling: a placeholder host anywhere else (an email, a link in a text) is a line with the text control at the
+  // place it is written; a booking address left behind by a removed booking form points at the booking controls
+  for (const p of problems.filter(x => x.kind === 'placeholderHost')) {
+    if (p.field === 'bookingUrl') { out.push({ collection: 'site', id: slug, path: 'bookingUrl', kind: 'formUrl', field: 'bookingUrl', url: p.host, message: p.message }); continue; }
+    for (const at of hostPlaces(slug, p.host)) out.push({ ...at, kind: 'placeholderHost', host: p.host, message: p.message });
+  }
   for (const p of problems.filter(x => x.kind === 'claim')) out.push({ collection: 'site', id: slug, path: p.path, kind: 'claim', key: p.key, message: p.message });
   for (const c of COLLECTIONS) for (const it of items(slug, c)) for (const f of bidiFields(it.data)) out.push({ collection: c, id: it.id, path: f.path, kind: 'bidi', message: bidiMessage(f) });
   for (const f of bidiFields(base)) out.push({ collection: 'site', id: slug, path: f.path, kind: 'bidi', message: bidiMessage(f, /^brand\.name/.test(f.path) ? 'business name' : null) });
@@ -221,6 +227,20 @@ function reviewList(slug) {
   return out;
 }
 
+/** Round 22 ruling: where each CMS document writes host as a web or email address: [{ collection, id, path }]. */
+function hostPlaces(slug, host) {
+  const out = [];
+  const walk = (v, path, where) => {
+    if (typeof v === 'string') { if (placeholderHostsIn(v).includes(host)) out.push({ ...where, path }); return; }
+    if (Array.isArray(v)) return v.forEach((x, i) => walk(x, `${path}[${i}]`, where));
+    if (!isObj(v)) return;
+    for (const [k, x] of Object.entries(v)) if (!['ui', 'baseUrl', 'siteUrlSet', 'englishForNow', 'uiTranslatedKeys'].includes(k)) walk(x, path ? `${path}.${k}` : k, where);
+  };
+  for (const c of COLLECTIONS) for (const it of items(slug, c)) walk(it.data, '', { collection: c, id: it.id });
+  walk(JSON.parse(siteRow(slug).spec), '', { collection: 'site', id: slug });
+  return out.filter(x => !/(^|\.)(engineUrl|action)$/.test(x.path));
+}
+
 /** Round 21: the control for one publish refusal (ownerProblems entry), the same as its Review list line's. */
 export function problemAction(p) {
   const kind = p.kind === 'translate' ? 'language' : p.kind;
@@ -241,7 +261,8 @@ export function reviewAction(r) {
     case 'bidi': return { type: 'text', label: 'Retype it' };
     case 'ui': case 'language': return { type: 'translations', locale: r.locale || /\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)$/.exec(r.path || '')?.[1] || null, label: r.englishForNow ? 'Open Translations' : 'Translate or publish in English' };
     case 'emergency': return { type: 'emergency', label: 'Open Emergency number' };
-    case 'formUrl': return { type: 'formUrl', field: r.field, label: r.field === 'bookingUrl' ? 'Change the booking address' : 'Change the request form address' };
+    case 'formUrl': return { type: 'formUrl', field: r.field, label: r.field === 'bookingUrl' ? 'Change the booking address' : 'Change the request form address', ...(r.field === 'bookingUrl' ? { remove: { type: 'removeBooking', label: 'Remove the booking form' } } : {}) };
+    case 'placeholderHost': return r.field === 'bookingUrl' ? { type: 'formUrl', field: 'bookingUrl', label: 'Change the booking address', remove: { type: 'removeBooking', label: 'Remove the booking form' } } : { type: 'text', label: 'Retype it' };
     case 'claim': return { type: 'claim', key: r.key, label: 'Confirm' };
     case 'siteUrl': return { type: 'siteUrl', label: 'Set the site address' };
     default: return null;
@@ -526,6 +547,25 @@ export function setSiteUrl(slug, { url } = {}, { by = 'local' } = {}) {
   return { url: normal, by: String(by).slice(0, 120) };
 }
 
+/**
+ * Round 22 ruling: take the booking form off the site (every booking section, and the booking address with it), the
+ * other way out when the owner has no booking engine yet. Recorded with who and when.
+ */
+export function removeBooking(slug, { by = 'local' } = {}) {
+  const r = siteRow(slug);
+  let removed = 0;
+  db.transaction(() => {
+    for (const row of items(r.slug, 'pages')) {
+      const keep = (row.data.sections || []).filter(s => s.type !== 'booking');
+      if (keep.length !== (row.data.sections || []).length) { removed += row.data.sections.length - keep.length; row.data.sections = keep; writeItem(r, 'pages', row.id, row.data, by); }
+    }
+    const base = JSON.parse(siteRow(r.slug).spec);
+    if (base.booking?.engineUrl) { delete base.booking.engineUrl; saveBase(r, base); }
+    recordOwner(r, 'booking', `removed ${removed} booking section(s)`, by);
+  })();
+  return { removed, by: String(by).slice(0, 120) };
+}
+
 /** A claim the site makes that the brief did not (a spa, a service): the owner confirms it is true for the business. */
 export function confirmClaim(slug, { key } = {}, { by = 'local' } = {}) {
   const r = siteRow(slug);
@@ -540,7 +580,7 @@ export function confirmClaim(slug, { key } = {}, { by = 'local' } = {}) {
 // ── round 21: one text, anywhere (the Review list's "Type it"), and translation files ────────────────────────────────
 // Keys of fields that hold words a visitor reads; anything else (addresses of forms, image files, ids, settings) is
 // not a text field. A localized cell ({ en, fr }) is text wherever it is.
-const TEXT_KEYS = new Set(['name', 'title', 'text', 'body', 'tagline', 'subline', 'description', 'street', 'city', 'region', 'caption', 'quote', 'q', 'a', 'label', 'note', 'notice', 'bio', 'credentials', 'eyebrow', 'navLabel', 'consent', 'submitLabel', 'metaTitle', 'source', 'alt', 'slug', 'hoursText', 'specialty', 'bed', 'unit']);
+const TEXT_KEYS = new Set(['email', 'name', 'title', 'text', 'body', 'tagline', 'subline', 'description', 'street', 'city', 'region', 'caption', 'quote', 'q', 'a', 'label', 'note', 'notice', 'bio', 'credentials', 'eyebrow', 'navLabel', 'consent', 'submitLabel', 'metaTitle', 'source', 'alt', 'slug', 'hoursText', 'specialty', 'bed', 'unit']);
 // round 22: fields people type numbers into (R22: "۱۱۵" was refused as "not digits" and "not 115"); whatever digits are
 // typed (Persian, Arabic-Indic, Devanagari, Bengali, Thai, fullwidth…) are saved as ASCII digits before any check
 const DIGIT_FIELDS = new Set(['phone', 'fax', 'postalCode', 'postcode', 'zip', 'hours', 'hoursText', 'opens', 'closes', 'price', 'from', 'sizeM2', 'sleeps', 'number']);
@@ -606,6 +646,12 @@ export function setText(slug, { collection, id, path, value } = {}, { by = 'staf
   const bad = textProblem(v);
   if (bad) throw err(bad, 400, `${path}: refused`);
   if (!v) throw err('Type the text first (it cannot be empty).', 400, `${path}: empty`);
+  // round 22 ruling: an email address is a real one (no reserved or placeholder name: it would reach nobody)
+  if (key === 'email') {
+    const dom = /^[^\s@<>"]+@([^\s@<>"]+\.[^\s@<>"]+)$/.exec(v)?.[1];
+    if (!dom) throw err('Type a complete email address, like the one people should write to.', 400, `${path}: not an email address`);
+    if (isPlaceholderHost(dom)) throw err(`${dom} is a name used only in examples and tests; email sent there reaches nobody. Type your real email address.`, 400, `${path}: placeholder email domain`);
+  }
   parent[key] = v;
   doc.save(doc.data, by);
   return { collection, id, path, value: v };
@@ -1154,6 +1200,9 @@ export async function publish(slug, { gate = { lighthouse: true }, requestedBy =
   let build, gateResult;
   try {
     build = await buildSite(assembleSpec(r.slug), { outDir, baseDir: r.base_dir, allowPath: confine(r.base_dir), publish: true });
+    // round 22 ruling: the built files themselves carry no reserved or placeholder host (the last check before the gate)
+    const left = builtPlaceholderHosts(outDir);
+    if (left.length) { const e = err(`Publish blocked: the built site still contains ${left.slice(0, 3).map(x => x.host).join(', ')}, a name used only in examples and tests. Replace it in the Review list before publishing.`, 409, left.slice(0, 20).map(x => `${x.file}: ${x.host}`)); e.messages = [e.message]; e.actions = [{ type: 'none', label: '' }]; throw e; }
     gateResult = await runQualityGate(outDir, { lighthouse: gate?.lighthouse !== false });
     if (!gateResult.ok) { const e = err(`quality gate failed: ${gateResult.failures.slice(0, 5).join('; ')}`, 422); e.gate = gateResult; throw e; }
   } catch (e) { rmSync(outDir, { recursive: true, force: true }); throw e; }
@@ -1161,6 +1210,14 @@ export async function publish(slug, { gate = { lighthouse: true }, requestedBy =
   const deploy = requestDeploy({ siteDir: outDir, target: target || { adapter: 'folder', path: join(SITES_ROOT, r.slug), zip: false }, requestedBy, note: `CMS publish of ${r.slug}`, meta: { cmsSite: r.slug, pages: build.pages.length, needsReview: build.translations?.needsReview || 0 }, gate: gateResult });
   pruneReleases(r.slug);
   return { deploy, build: { pages: build.pages.length, ms: build.ms, warnings: build.warnings }, gate: deploy.meta.gate };
+}
+
+/** Round 22 ruling: [{ file, host }] for every built text file that writes a placeholder host as an address. */
+function builtPlaceholderHosts(dir) {
+  const out = [];
+  const walk = d => { for (const f of readdirSync(d)) { const p = join(d, f); if (statSync(p).isDirectory()) walk(p); else if (/\.(html|xml|txt|json|js|css|webmanifest)$/i.test(f)) for (const host of placeholderHostsIn(readFileSync(p, 'utf8'))) out.push({ file: relative(dir, p), host }); } };
+  walk(dir);
+  return out;
 }
 
 /** Keep every release a pending request points at, the 20 newest that were ever live, and the 5 newest of the rest. */
@@ -1238,9 +1295,9 @@ export function installSiteCmsRoutes(app) {
   // ADMIN SCOPE (server/mcp/auth.js ADMIN_API_ROUTES): import (POST /api/sites/cms), item and section DELETE,
   // publish/approve/reject, release rollback and share links. Section edits, uploads and previews are 'run'.
   app.post('/api/sites/cms', route(async (req, res) => {
-    const { slug, spec, starter, brief, name, city, region, requestUrl, baseUrl } = req.body || {};
+    const { slug, spec, starter, brief, name, city, region, requestUrl, baseUrl, email } = req.body || {};
     if (!slugOf(slug)) return res.status(400).json({ error: 'slug is required' });
-    if (starter === 'clinic') return res.status(201).json(await createClinicSite(slug, { name, city, region, requestUrl, baseUrl }));
+    if (starter === 'clinic') return res.status(201).json(await createClinicSite(slug, { name, city, region, requestUrl, baseUrl, email }));
     if (brief) return res.status(201).json(await createSiteFromBrief(slug, brief, { by: who(req), useModel: req.body?.useModel === false ? false : req.body?.useModel === true ? true : 'auto' }));
     if (!spec) return res.status(400).json({ error: 'send { slug, spec }, { slug, brief } or { slug, starter: "clinic", name, city }' });
     res.status(201).json(importSite(slug, spec, { by: who(req) }));   // images must be under data/site-cms/<slug>/media
@@ -1252,6 +1309,7 @@ export function installSiteCmsRoutes(app) {
   // ADMIN scope (r5 R5-3): it clears the publish gate. Only collection/id/path/field are read from the body.
   // round 21: owner controls (ADMIN scope: they clear publish checks) and text / translation files ('run', like edits)
   app.post('/api/sites/cms/:slug/settings/emergency', route(async (req, res) => res.json(await setEmergencyNumber(req.params.slug, { number: req.body?.number, confirm: req.body?.confirm === true }, { by: who(req) }))));
+  app.post('/api/sites/cms/:slug/settings/remove-booking', route((req, res) => res.json(removeBooking(req.params.slug, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/settings/site-url', route((req, res) => res.json(setSiteUrl(req.params.slug, { url: req.body?.url }, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/settings/form-url', route((req, res) => res.json(setFormUrl(req.params.slug, { field: req.body?.field, url: req.body?.url }, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/settings/english-for-now', route((req, res) => res.json(setEnglishForNow(req.params.slug, { locale: req.body?.locale, on: req.body?.on !== false }, { by: who(req) }))));

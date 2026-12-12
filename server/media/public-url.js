@@ -61,7 +61,9 @@ function v6Problem(w) {
 // round 19 review: special-use and reserved names (RFC 2606, 6761, 6762, 7686, 8375, 9476, ICANN .internal): none of
 // them reaches a public receiver; and the wildcard-DNS helpers that answer with whatever address the name spells
 // (127.0.0.1.nip.io, *.localtest.me → 127.0.0.1), which a public form must never post to
-const RESERVED_NAMES = [['test', 'reserved test name (.test)'], ['example', 'reserved documentation name (.example)'], ['invalid', 'reserved name that never resolves (.invalid)'], ['onion', 'Tor-only name (.onion)'], ['alt', 'non-DNS name (.alt)'], ['arpa', 'infrastructure name (.arpa)']];
+// round 22 ruling: example.com, example.net and example.org are documentation names too (RFC 2606 section 3); no form
+// receiver, link or address there may ship
+const RESERVED_NAMES = [['example.com', 'reserved documentation name (example.com)'], ['example.net', 'reserved documentation name (example.net)'], ['example.org', 'reserved documentation name (example.org)'], ['test', 'reserved test name (.test)'], ['example', 'reserved documentation name (.example)'], ['invalid', 'reserved name that never resolves (.invalid)'], ['onion', 'Tor-only name (.onion)'], ['alt', 'non-DNS name (.alt)'], ['arpa', 'infrastructure name (.arpa)']];
 const DNS_HELPERS = ['nip.io', 'sslip.io', 'xip.io', 'localtest.me', 'lvh.me', 'vcap.me', 'lacolhost.com'];
 // letters that look like Latin ones (Cyrillic, Greek), so an IDN spelling of localhost is caught too
 const CONFUSABLE = { '\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p', '\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u0456': 'i', '\u0458': 'j', '\u0455': 's', '\u04bb': 'h', '\u03bf': 'o', '\u03b1': 'a', '\u03b9': 'i', '\u03ba': 'k', '\u03bd': 'v', '\u03c4': 't', '\u217c': 'l', '\u04cf': 'l' };
@@ -173,4 +175,25 @@ export function siteUrlNormal(url) {
   if (siteUrlProblem(url)) return null;
   const u = new URL(String(url).trim());
   return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}`;
+}
+
+/** Round 22 ruling: whether host is a reserved, local or placeholder name that must never ship in a built site. */
+export function isPlaceholderHost(host) {
+  const h = String(host || '').replace(/\.+$/, '').toLowerCase();
+  if (!h) return false;
+  const tail = (suffix) => h === suffix || h.endsWith(`.${suffix}`);
+  if (RESERVED_NAMES.some(([x]) => tail(x)) || PRIVATE_NAMES.some(([x]) => tail(x)) || DNS_HELPERS.some(tail)) return true;
+  return h.split('.').some(l => PLACEHOLDER_LABELS.has(l));
+}
+/**
+ * Round 22 ruling: the placeholder hosts written in text as a web address (//host) or an email address (@host), in the
+ * order they appear, each once. Words like "re.test(" or "v1.example" without // or @ are not addresses.
+ */
+export function placeholderHostsIn(text) {
+  const out = [];
+  for (const m of String(text ?? '').matchAll(/(?:\/\/|@)((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62})(?![a-z0-9.-]*[a-z0-9])/gi)) {
+    const h = m[1].toLowerCase();
+    if (isPlaceholderHost(h) && !out.includes(h)) out.push(h);
+  }
+  return out;
 }

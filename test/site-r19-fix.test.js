@@ -76,7 +76,7 @@ const PRIVATE = [
   'http://appointments.example.com/', 'javascript:alert(1)', 'mailto:x@example.com', 'ftp://files.example.com/', 'https://user:pw@appointments.example.com/',
   'https://appointments.meridian-in.example/new?x="><svg onload=alert(1)>',
 ];
-const PUBLIC = ['https://appointments.meridian-in.com/new', 'https://scheduling.example.com/request', 'https://8.8.8.8/', 'https://100.128.0.1/', 'https://172.32.0.1/', 'https://[2606:4700:4700::1111]/', 'https://book.aurelia-sudurland.is/?ref=a&b=c'];
+const PUBLIC = ['https://appointments.meridian-in.com/new', 'https://scheduling.harbor-health-demo.com/request', 'https://8.8.8.8/', 'https://100.128.0.1/', 'https://172.32.0.1/', 'https://[2606:4700:4700::1111]/', 'https://book.aurelia-sudurland.is/?ref=a&b=c'];
 
 test('publicUrlProblem refuses every loopback / private / link-local / CGNAT / local-only host and non-https scheme, naming the field', async () => {
   const { publicUrlProblem } = await import('../server/media/public-url.js');
@@ -103,7 +103,7 @@ test('a clinic whose requestUrl is loopback previews but is refused at publish w
   assert.ok(publishProblems(edited).some(p => /^requestUrl .*intake\.internal/.test(p)));
   const real = clone((await build('seoul')).spec);
   for (const p of real.pages) for (const s of p.sections) if (s.type === 'requestForm') s.action = 'https://yeyak.meridian-kr.com/';
-  assert.ok(!publishProblems(real).some(p => /public https/.test(p)), 'a real public receiver is fine');
+  assert.ok(!publishProblems(real).some(p => /^(requestUrl|bookingUrl) .*public https/.test(p)), 'a real public receiver is fine');
 });
 
 // ── 2. accessible form errors ───────────────────────────────────────────────────────────────────────────────────────
@@ -337,7 +337,7 @@ const REVIEW_BAD = ['https://localhost../', 'https://localhost.:443/', 'https://
   'https://svc.alt/', 'https://nas.home.arpa/', 'https://router.lan/', 'https://x.local/', 'https://x.internal/', 'https://[64:ff9b:1::a00:1]/', 'https://[64:ff9b::7f00:1]/', 'https://127.0.0.1.nip.io/', 'https://10-0-0-1.sslip.io/',
   'https://localtest.me/', 'https://app.localtest.me/', 'https://lvh.me/', 'https://xn--lcalhost-nbh.com/', 'https://ⓛocalhost/', 'https://%6c%6fcalhost/', 'https://[::127.0.0.1]/', 'https://[2002:7f00:1::]/', 'https://[0::1]/',
   'https://[::ffff:0:7f00:1]/', 'https://[100::1]/', 'https://255.255.255.255/', 'https://0.0.0.0./', 'https://１２７.０.０.１/', 'https://good.com@127.0.0.1/'];
-const REVIEW_GOOD = ['https://example.com/', 'https://bücher.de/termin?x=1&y=2', 'https://xn--bcher-kva.de:8443/a/b?q=1#f', 'https://booking.clinic.ch:444/path?a=b', 'https://100.63.255.255/', 'https://100.128.0.0/', 'https://[2606:4700::1111]/', 'https://8.8.8.8/', 'https://[fe00::1]/', 'https://例え.jp/予約', 'https://scheduling.example.com/request'];
+const REVIEW_GOOD = ['https://harbor-health-demo.com/', 'https://bücher.de/termin?x=1&y=2', 'https://xn--bcher-kva.de:8443/a/b?q=1#f', 'https://booking.clinic.ch:444/path?a=b', 'https://100.63.255.255/', 'https://100.128.0.0/', 'https://[2606:4700::1111]/', 'https://8.8.8.8/', 'https://[fe00::1]/', 'https://例え.jp/予約', 'https://scheduling.harbor-health-demo.com/request'];
 test('review: reserved / special-use names, all trailing dots, local-use NAT64, wildcard-DNS helpers and look-alike localhost are refused with the field name', async () => {
   const { publicUrlProblem } = await import('../server/media/public-url.js');
   for (const u of REVIEW_BAD) { const p = publicUrlProblem(u, 'bookingUrl'); assert.ok(p && p.startsWith('bookingUrl must be a public https:// URL'), `${u}: ${p}`); }

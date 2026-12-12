@@ -12,7 +12,7 @@ import { apiScopeFor } from '../server/mcp/auth.js';
 const SLUG = 'cms-harbor';
 let server, base, FIRST_RELEASE;
 before(async () => {
-  await createClinicSite(SLUG, { name: 'Harbor Health', city: 'Port Alder', region: 'OR', requestUrl: 'https://scheduling.harbor.example.com/request', baseUrl: 'https://www.harbor-health-clinics.com' });   // round 22: a reserved site address blocks publishing
+  await createClinicSite(SLUG, { name: 'Harbor Health', city: 'Port Alder', region: 'OR', requestUrl: 'https://scheduling.harbor-demo.com/request', baseUrl: 'https://www.harbor-health-clinics.com', email: 'appointments@harbor-health-clinics.com' });   // round 22: a reserved site address blocks publishing
   const app = express(); app.use(express.json({ limit: '6mb' }));
   app.use((req, _res, next) => { if (req.headers['x-test-principal']) req.principal = { name: req.headers['x-test-principal'] }; next(); });
   installSiteCmsRoutes(app);
@@ -210,7 +210,7 @@ test('rollback: an earlier release goes back live only after approval, with its 
 });
 
 test('hotel group from a brief: properties are a collection; editing one shows in the booking picker', async () => {
-  const brief = { vertical: 'hospitality', brand: { name: 'Aurelia' }, locales: ['en', 'fr'], bookingUrl: 'https://reservations.aurelia.example.com/a', contact: { address: { street: 'Via del Mare 12', city: 'Positano', country: 'IT' } }, properties: [{ id: 'positano', name: 'Aurelia Positano', city: 'Positano', country: 'IT' }, { id: 'paris', name: 'Aurelia Paris', city: 'Paris', country: 'FR' }] };
+  const brief = { vertical: 'hospitality', brand: { name: 'Aurelia' }, locales: ['en', 'fr'], bookingUrl: 'https://reservations.aurelia-demo.com/a', contact: { address: { street: 'Via del Mare 12', city: 'Positano', country: 'IT' } }, properties: [{ id: 'positano', name: 'Aurelia Positano', city: 'Positano', country: 'IT' }, { id: 'paris', name: 'Aurelia Paris', city: 'Paris', country: 'FR' }] };
   const r = await call('POST', '/api/sites/cms', { slug: 'cms-aurelia', brief });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   assert.equal(r.body.collections.properties.length, 2); assert.equal(r.body.brief.vertical, 'hospitality');

@@ -111,6 +111,8 @@ async function fixWithPanelControls(name) {
       else if (a === 'siteUrl') cms.setSiteUrl(slug, { url: REAL[name].site }, { by: 'owner' });
       else if (a === 'emergency' && r.canConfirm) await cms.setEmergencyNumber(slug, { number: r.given, confirm: true }, { by: 'owner' });
       else if (a === 'claim') cms.confirmClaim(slug, { key: r.key || r.action.key }, { by: 'owner' });
+      // round 22 ruling: an example email address is retyped as the business's real one
+      else if (a === 'text' && r.kind === 'placeholderHost') cms.setText(slug, { collection: r.collection, id: r.id, path: r.path, value: `info@${new URL(REAL[name].site).hostname.replace(/^www\./, '')}` }, { by: 'owner' });
     }
   }
 }
@@ -123,7 +125,7 @@ test('the booking note and every other text the Review list offers can be typed 
   const note = units.find(u => u.key === 'site/booking.note');
   assert.ok(note, 'the booking note is exported');
   assert.equal(cms.setText(slug, { collection: 'site', id: slug, path: note.path, value: 'Þú heldur áfram á bókunarsíðuna okkar.' }, { by: 'owner' }).value, 'Þú heldur áfram á bókunarsíðuna okkar.');
-  for (const r of cms.getSite(slug).review.filter(x => x.action?.type === 'text')) cms.setText(slug, { collection: r.collection, id: r.id, path: r.path, value: 'IS texti' }, { by: 'owner' });
+  for (const r of cms.getSite(slug).review.filter(x => x.action?.type === 'text')) cms.setText(slug, { collection: r.collection, id: r.id, path: r.path, value: r.kind === 'placeholderHost' ? 'dvol@aurelia.is' : 'IS texti' }, { by: 'owner' });
   // the classification is the exporter's: every exported key is writable, nothing else (a form address is not text)
   for (const u of cms.translationUnits(slug, 'is').filter(x => !x.ui)) cms.setText(slug, { collection: u.collection, id: u.id, path: u.path, value: u.current || `IS ${u.english}` }, { by: 'owner' });
   assert.throws(() => cms.setText(slug, { collection: 'site', id: slug, path: 'booking.engineUrl', value: 'https://evil.example.org/' }), e => e.status === 400 && /not a text/.test(e.message));
@@ -377,4 +379,47 @@ test('native digits in every CMS number field are saved as ASCII digits', async 
   const it = done.page.sections.find(s => s.id === sec.id).items[0];
   assert.equal(it.price.from, 45000);
   assert.equal(it.sleeps, 2);
+});
+
+// ── round 22 follow-up: no placeholder host ships ──────────────────────────────────────────────────────────────────
+test('no placeholder host anywhere: a hotel without a booking address, an example email or link block publishing, each with its control', async () => {
+  const { placeholderHostsIn } = await import('../server/media/public-url.js');
+  assert.deepEqual(placeholderHostsIn('Write to a@b.example.com or see https://shop.example.org/x, //cdn.foo.test/a.png, mailto:x@hotel.example; not /re/.test(s) or v1.example'), ['b.example.com', 'shop.example.org', 'cdn.foo.test', 'hotel.example']);
+  assert.deepEqual(placeholderHostsIn('https://www.aurelia.is/ and info@aurelia.is'), []);
+  const slug = `r22-noph-${Date.now()}`;
+  const brief = { ...clone(BRIEFS.iceland), siteUrl: 'https://aurelia.is' };
+  delete brief.bookingUrl;
+  await cms.createSiteFromBrief(slug, brief, { by: 'owner', useModel: false });
+  const probs = ownerProblems(cms.assembleSpec(slug));
+  const book = probs.find(p => p.kind === 'formUrl' && p.field === 'bookingUrl');
+  assert.ok(book, 'booking.example.com blocks publishing');
+  assert.doesNotMatch(book.message, DEV_WORDS, book.message);
+  const line = cms.getSite(slug).review.find(r => r.kind === 'formUrl' && r.field === 'bookingUrl');
+  assert.equal(line.action.type, 'formUrl');
+  assert.equal(line.action.remove?.type, 'removeBooking', 'a second button removes the booking form');
+  const mail = probs.find(p => p.kind === 'placeholderHost' && /aurelia-island\.example/.test(p.message));
+  assert.ok(mail, JSON.stringify(probs.map(p => p.kind)));
+  assert.doesNotMatch(mail.message, DEV_WORDS, mail.message);
+  const mline = cms.getSite(slug).review.find(r => r.kind === 'placeholderHost');
+  assert.equal(mline.action.type, 'text');
+  assert.throws(() => cms.setFormUrl(slug, { field: 'bookingUrl', url: 'https://booking.example.com/x' }), e => e.status === 400);
+  await assert.rejects(cms.publish(slug, { gate: { lighthouse: false } }), e => e.status === 409 && e.actions.some(a => a.type === 'formUrl') && e.actions.some(a => a.type === 'text'));
+  // the controls clear both
+  cms.setFormUrl(slug, { field: 'bookingUrl', url: 'https://book.aurelia.is/' }, { by: 'owner' });
+  assert.throws(() => cms.setText(slug, { collection: mline.collection, id: mline.id, path: mline.path, value: 'not an email' }), e => e.status === 400);
+  assert.throws(() => cms.setText(slug, { collection: mline.collection, id: mline.id, path: mline.path, value: 'info@aurelia.example' }), e => e.status === 400);
+  cms.setText(slug, { collection: mline.collection, id: mline.id, path: mline.path, value: 'dvol@aurelia.is' }, { by: 'owner' });
+  assert.ok(!ownerProblems(cms.assembleSpec(slug)).some(p => p.kind === 'placeholderHost' || p.kind === 'formUrl'), JSON.stringify(ownerProblems(cms.assembleSpec(slug)).filter(p => /Host|formUrl/.test(p.kind))));
+  // a link typed into page text is caught too, and Type it fixes it
+  const home = cms.translationUnits(slug, 'is').find(u => u.collection === 'pages' && /text\.is$/.test(u.path));
+  cms.setText(slug, { collection: home.collection, id: home.id, path: home.path, value: 'Sjá https://shop.example.org/tilbod' }, { by: 'owner' });
+  const link = ownerProblems(cms.assembleSpec(slug)).find(p => p.kind === 'placeholderHost');
+  assert.ok(link && /shop\.example\.org/.test(link.message));
+  // removing the booking section is the other way out for the booking address
+  const slug2 = `r22-noph2-${Date.now()}`;
+  await cms.createSiteFromBrief(slug2, brief, { by: 'owner', useModel: false });
+  assert.ok(cms.removeBooking(slug2, { by: 'owner' }).removed >= 1);
+  const left = ownerProblems(cms.assembleSpec(slug2));
+  assert.ok(!left.some(p => p.kind === 'formUrl' || /booking\.example\.com/.test(p.message)), JSON.stringify(left.map(p => p.message)));
+  assert.doesNotMatch(JSON.stringify(cms.assembleSpec(slug2)), /booking\.example\.com/);
 });
