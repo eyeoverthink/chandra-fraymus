@@ -500,6 +500,20 @@ export function wholeOrderTemplate(text) {
   return m && m.kind === 'whole' ? { lang: m.lang } : null;
 }
 
+const BARE = String.raw`(\d{1,6}(?:[.,]\d{1,2})?)`;
+const END = String.raw`\s*(?:please|pls|then|thanks|thank you)?\s*[.!?]*\s*$`;
+const IMPLICIT_CHANGE = [
+  new RegExp(String.raw`(?:^|[\s,.!])(?:make|change|set|put|lower|raise|drop|bump) (?:it|that|this|the refund|the amount)(?: to| down to| up to)?\s+${BARE}${END}`, 'i'),
+  new RegExp(String.raw`(?:^|[\s,.!])(?:actually|instead|rather|how about|what about|can you do|could you do|let'?s (?:do|say)|just do|only)\s+${BARE}${END}`, 'i'),
+  new RegExp(String.raw`(?:^|[\s,.!])${BARE}\s+(?:instead|is fine|would be fine|is ok(?:ay)?|works|is enough|will do)${END}`, 'i'),
+];
+/** The amount of a short amount-change turn written with a bare number ("actually make it 150"), or null. One number only. */
+export function implicitChangeAmount(text) {
+  const t = String(text ?? '').trim();
+  if (!t || t.length > 100 || (t.match(/\d+(?:[.,]\d+)?/g) || []).length !== 1) return null;
+  for (const re of IMPLICIT_CHANGE) { const m = t.match(re); if (m) { const v = Number(m[1].replace(',', '.')); return Number.isFinite(v) && v > 0 ? Math.round(v * 100) / 100 : null; } }
+  return null;
+}
 /** See the module comment. `unclear`: the labels of every unclear shape in the text (round 20). */
 export function customerAmounts(text) {
   const t = foldDigits(String(text ?? '').slice(0, 4000)).replace(new RegExp(ORDER_RE.source, 'gi'), ' ');
@@ -521,6 +535,10 @@ export function customerAmounts(text) {
   }
   // an item or a fee named next to one plain amount is the reason for that amount ("$5, one item was missing"); with no amount
   // it is a request for part of the order
+  // round 27 (ruling 3): an amount change written with a bare number ("actually make it 150", "150 instead", "sorry, 90 is fine") is
+  // that amount: the agent and the money gate read the same words the same way (until then the card stayed at the old amount and the
+  // customer got a help-article miss)
+  if (!amounts.length && !words) { const v = implicitChangeAmount(t); if (v != null) amounts.push(v); }
   const uniq = [...new Set(amounts)];
   const unclearOut = uniq.length ? unclear.filter(u => u !== PART_LABEL) : unclear;
   return { amounts: uniq, partial: PARTIAL.test(t), words, negated: NEGATION.test(stripReasons(t)), unclear: unclearOut };
