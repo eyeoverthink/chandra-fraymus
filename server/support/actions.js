@@ -25,7 +25,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mintSvaEr1, canonical } from '@eyeoverthink/sva-gate/receipt';
 import { signingKey, verifyReceipt } from '../fleet/receipts.js';
-import { evaluateAction, DEFAULT_POLICY, remainingOf, toBase, normCustomerId, freeTextCleared } from './policy.js';
+import { evaluateAction, DEFAULT_POLICY, remainingOf, toBase, normCustomerId, freeTextCleared, policyFacts } from './policy.js';
 import { moneyGate } from './money-gate.js';
 
 const NO_ORDER = 'there is no such order';
@@ -267,7 +267,16 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
     return db.prepare("SELECT amount, created_at AS at, approved_by AS approvedBy FROM support_actions WHERE action = 'refund' AND UPPER(TRIM(order_id)) = ? ORDER BY created_at")
       .all(String(orderId).trim().toUpperCase()).filter(r => Number(r.amount) > 0);
   }
-  return { check, perform, verify, list, lookup, lookupFor, history, refundsInThread, refundsOnOrder, policy, backend };
+  /** Round 21 follow-up (gap C): the policy facts for a staff card, from the store and the policy only (null when unreadable). */
+  function facts(orderId, customerId = null, { action = 'refund', amount = null } = {}) {
+    try {
+      const order = backend.getOrder(orderId);
+      if (!order) return null;
+      const cid = customerId || order.customerId || null;
+      return policyFacts(order, { policy, now: clock(), history: history(String(orderId).trim().toUpperCase(), cid), decision: check(action, { orderId, ...(amount != null ? { amount } : {}) }, { customerId: cid }) });
+    } catch (e) { console.error('[support] policy facts:', e.message); return null; }
+  }
+  return { check, perform, verify, list, lookup, lookupFor, history, refundsInThread, refundsOnOrder, facts, policy, backend };
 }
 
 const str = (max, description) => ({ type: 'string', maxLength: max, description });
@@ -291,7 +300,7 @@ export const turnsOf = ctx => Array.isArray(ctx?.customerTurns) ? ctx.customerTu
  *  Round 20 (ruling 4): the customer's turns are a structured list (each turn separate, with origin and time; the newest always
  *  kept), and every amount shows its currency next to the order's currency. */
 const fix2 = n => (Number.isFinite(Number(n)) ? Number(n).toFixed(2) : '?');
-export function moneyCard(action, args, turns, remaining = null, agentTexts = [], { approvedBy = null, cardCreatedAt = null, orderCurrency = null, priorRefunds = [] } = {}) {
+export function moneyCard(action, args, turns, remaining = null, agentTexts = [], { approvedBy = null, cardCreatedAt = null, orderCurrency = null, priorRefunds = [], policyFacts: facts = null } = {}) {
   const g = moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns, remaining, agentTexts, approvedBy, cardCreatedAt, orderCurrency, priorRefunds });
   const cur = g.currency?.order || null, curShown = cur || 'USD (assumed: no currency on the order)';
   const named = g.currency?.stated?.length ? g.currency.stated.join(' / ') : `${cur || 'USD'} (no currency named; the order's)`;
@@ -319,6 +328,8 @@ export function moneyCard(action, args, turns, remaining = null, agentTexts = []
     confirmAmountRequired: g.needsConfirm,
     confirmAmount: g.confirmAmount,
     modelText: modelTextOf(args),
+    // round 21 follow-up (gap C): window, totals, caps with the room left and the order's status, from the store and policy
+    policyFacts: facts,
   };
 }
 /** Back-compatible: the refund card from one customer text or a list of turns. */
@@ -368,7 +379,7 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
       approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('refund', args, { customerId: verifiedCustomer(ctx) }).decision === 'needs_approval' || !gated('refund', args, { ...ctx, approvedBy: null }).allow,
       description: 'Refund a customer order under the store policy. In-policy refunds run at once; out-of-policy ones (late, large, final sale) wait for a person; impossible ones are refused. A retried call never refunds twice.',
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number'), amount: { type: 'number', minimum: 0.01, description: 'Amount; leave out for the full amount left' }, reason: str(300, 'Why'), idempotencyKey: str(120, 'Optional: the same key on a retry') }, required: ['orderId'], additionalProperties: false },
-      approvalCard: (args, ctx = {}) => moneyCard('refund', args, turnsOf(ctx), remainingFor(args?.orderId), ctx.agentTexts || [], { ...ctx, orderCurrency: currencyFor(args?.orderId), priorRefunds: priorFor(args?.orderId, ctx) }),
+      approvalCard: (args, ctx = {}) => moneyCard('refund', args, turnsOf(ctx), remainingFor(args?.orderId), ctx.agentTexts || [], { ...ctx, orderCurrency: currencyFor(args?.orderId), priorRefunds: priorFor(args?.orderId, ctx), policyFacts: actions.facts?.(args?.orderId, verifiedCustomer(ctx), { amount: args?.amount ?? null }) ?? null }),
       execute: async ({ args }, ctx) => {
         if (!verifiedCustomer(ctx) && ctx?.approvedBy !== 'human') return actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: null, customerId: null });   // refuses: verify first
         const seen = priorFor(args?.orderId, ctx);
@@ -383,7 +394,7 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
       approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('cancel', args).decision === 'needs_approval' || !gated('cancel', args, { ...ctx, approvedBy: null }).allow,
       description: 'Cancel a customer order that has not shipped yet. A shipped order is refused (it can be returned after delivery).',
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number'), idempotencyKey: str(120, 'Optional: the same key on a retry') }, required: ['orderId'], additionalProperties: false },
-      approvalCard: (args, ctx = {}) => moneyCard('cancel', args, turnsOf(ctx), null, ctx.agentTexts || [], { ...ctx, orderCurrency: currencyFor(args?.orderId) }),
+      approvalCard: (args, ctx = {}) => moneyCard('cancel', args, turnsOf(ctx), null, ctx.agentTexts || [], { ...ctx, orderCurrency: currencyFor(args?.orderId), policyFacts: actions.facts?.(args?.orderId, verifiedCustomer(ctx), { action: 'cancel' }) ?? null }),
       execute: async ({ args }, ctx) => {
         if (!verifiedCustomer(ctx) && ctx?.approvedBy !== 'human') return actions.perform('cancel', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'cancel', args), approvedBy: null, customerId: null });   // refuses: verify first
         const g = gated('cancel', args, ctx);

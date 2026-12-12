@@ -201,6 +201,19 @@ function baseAgent({ actions, context, chat, answer }) {
       }
     }
 
+    // ── round 21 follow-up (gap T3): several held requests from one message ──
+    if (p.kind === 'heldMany' && Array.isArray(p.cards) && p.cards.length) {
+      const ids = p.cards.map(c => c.orderId), list = ids.join(', ');
+      if (isWithdrawal(text) || BARE_NO.test(text)) {
+        const cards = p.cards.map(c => ({ ...c, status: 'withdrawn', withdrawnAt: Date.now() }));
+        return finish('withdrawn', say('cardWithdrawnMany', lang, { orders: list }), { intent: p.intent || 'refund', orderId: ids[0], action: { executed: false, cards, staffNote: `withdrawn by the customer: "${String(text).slice(0, 160)}"` } });
+      }
+      if (greetingOnly(text) || plainConfirmation(text, {})) return finish('escalated', say('stillWaitingMany', lang, { orders: list }), { intent: p.intent || 'refund', orderId: ids[0], action: { executed: false, cards: p.cards }, pending: p });
+    }
+    // ── round 21 follow-up (gap T3): one message that names several orders is answered for each order, never only the first ──
+    const namedIds = [...new Set((foldDigits(String(text ?? '')).match(new RegExp(ORDER_RE.source, 'gi')) || []).map(x => x.toUpperCase()))];
+    if (namedIds.length >= 2 && customerId && ['refund', 'cancel', 'status'].includes(fresh.intent)) return multiOrder(namedIds, fresh.intent);
+
     // ── the ordinary path: plan from this turn (an order number asked for earlier fills in) ──
     let plan = fresh;
     if (p.intent && !p.kind) {
@@ -214,6 +227,25 @@ function baseAgent({ actions, context, chat, answer }) {
     if (p.kind === 'held' && p.card && !r.state.pending) r.state.pending = p;
     return r;
 
+    /** Several orders in one message (gap T3): a status line for each, or a held card for each refund / cancel (a person decides
+     *  each one; nothing runs on its own). Orders that are not this customer's are named once, as not found. */
+    function multiOrder(ids, intent) {
+      const owned = [], missing = [];
+      for (const id of ids.slice(0, 10)) { const o = actions.lookupFor(id, customerId).order; if (o) owned.push([id, o]); else missing.push(id); }
+      const nf = missing.length ? ' ' + say('notFoundMany', lang, { orders: missing.join(', ') }) : '';
+      if (intent === 'status') return finish('status', owned.map(([id, o]) => say('status', lang, { order: id, status: o.status })).join(' ') + nf, { intent, orderId: owned[0]?.[0] || null });
+      if (!owned.length) return finish('refused', nf.trim(), { intent });
+      // the amount the customer put right before each order ("$10 on ORD-2001"), for the staff card only: a person decides
+      const per = new Map();
+      for (const m of foldDigits(String(text)).matchAll(new RegExp(String.raw`([$€£]\s?(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s?(?:dollars?|usd|euros?|eur|pounds?))\s+(?:on|for|from)\s+(?:(?:my|the)\s+)?(?:order\s+)?(${ORDER_RE.source})`, 'gi'))) {
+        const id = m[4].toUpperCase(); if (!per.has(id)) per.set(id, Number(String(m[2] ?? m[3]).replace(',', '.')));
+      }
+      const cards = owned.map(([id, o]) => ({ id: newCardId(), status: 'pending', action: intent, orderId: id, amount: intent === 'refund' ? (per.get(id) ?? null) : null, currency: cur(o), at: Date.now(),
+        policyFacts: actions.facts?.(id, customerId, { action: intent, amount: intent === 'refund' ? (per.get(id) ?? null) : null }) ?? null }));
+      const list = cards.map(c => c.orderId).join(', ');
+      const staffNote = `one message names ${ids.length} orders (${ids.join(', ')}): each is held for a person on its own card; the customer wrote "${String(text).slice(0, 200)}"`;
+      return finish('escalated', say(intent === 'cancel' ? 'heldManyCancel' : 'heldMany', lang, { orders: list }) + nf, { intent, orderId: cards[0].orderId, action: { executed: false, cards, staffNote }, pending: { kind: 'heldMany', intent, cards } });
+    }
     /** Ask again after a clear change while a question is pending: a new question about this turn. */
     function reask(order, orderId, ch, prev) {
       const rem = Number(order.remaining ?? order.total);
@@ -240,7 +272,7 @@ function baseAgent({ actions, context, chat, answer }) {
     }
     /** Hold a refund for a person, with an approval card kept in the ticket's state (ruling 2). */
     function hold(orderId, order, amount, staffNote, extra = {}) {
-      const card = { id: newCardId(), status: 'pending', orderId, amount: amount ?? null, currency: cur(order), at: Date.now() };
+      const card = { id: newCardId(), status: 'pending', orderId, amount: amount ?? null, currency: cur(order), at: Date.now(), policyFacts: actions.facts?.(orderId, customerId, { amount: amount ?? null }) ?? null };
       return finish('escalated', say('needsApproval', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote, card, ...extra }, pending: { kind: 'held', card } });
     }
 

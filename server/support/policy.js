@@ -331,6 +331,38 @@ export function refundedOf(order) {
   if (!Number.isFinite(n) || n < 0) return { value: 0, ok: false };
   return { value: n, ok: true };
 }
+/**
+ * Round 21 follow-up (audit gap C): the policy facts a person needs to decide a held refund, read only from the store's order
+ * record, the policy and the store's own history (never from model text). history: actions.history(...) (sums of what ran with
+ * no person). decision: evaluateAction's verdict for the amount on the card, when the caller has one.
+ */
+export function policyFacts(order, { policy = DEFAULT_POLICY, now = Date.now(), history = null, decision = null } = {}) {
+  if (!order) return null;
+  const cur = String(order.currency || policy.baseCurrency || 'USD').toUpperCase(), baseCur = policy.baseCurrency || 'USD';
+  const delivered = order.deliveredAt ? readDelivered(order.deliveredAt) : null;
+  const days = delivered == null || Number.isNaN(delivered) ? null : Math.floor((now - delivered) / DAY);
+  const win = policy.refundWindowDays;
+  const perOrder = policy.autoRefundMaxPerOrder ?? policy.autoRefundMax, perDay = policy.autoRefundMaxPerCustomerPerDay ?? null;
+  const usedOrder = history ? money(toBase(history.autoRefundedOnOrder || 0, cur, policy) ?? history.autoRefundedOnOrder ?? 0) : null;
+  const usedDay = history ? money(history.autoRefundedToCustomerTodayBase ?? 0) : null;
+  const cap = (c, used) => ({ cap: c, used, left: used == null || c == null ? null : money(Math.max(0, c - used)), currency: baseCur });
+  return {
+    source: 'the store order record, the store policy and the refunds already recorded (never model text)',
+    orderStatus: order.status ?? null,
+    deliveredAt: order.deliveredAt ?? null,
+    refundWindowDays: win,
+    daysSinceDelivery: days,
+    insideWindow: days == null ? null : days <= win,
+    daysLeftInWindow: days == null ? null : Math.max(0, win - days),
+    orderTotal: plainNumber(order.total) ? Number(order.total) : null,
+    alreadyRefunded: refundedOf(order).value,
+    remaining: remainingOf(order),
+    currency: cur,
+    finalSale: !!(order.finalSale && !isFalsey(order.finalSale)),
+    caps: { perRefund: { cap: policy.autoRefundMax, currency: baseCur }, perOrder: cap(perOrder, usedOrder), perCustomerPerDay: cap(perDay, usedDay) },
+    ...(decision ? { policyAllows: decision.decision === 'allow', policyDecision: decision.decision, policyReasons: decision.reasons || [] } : {}),
+  };
+}
 export function remainingOf(order) { return money((Number(order?.total) || 0) - refundedOf(order).value); }
 
 /** Decide an action. Pure: { action, decision: 'allow'|'needs_approval'|'deny', reasons: string[], amount?, remaining? }.
