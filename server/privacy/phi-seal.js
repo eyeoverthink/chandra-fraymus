@@ -863,6 +863,115 @@ export function detectPhi(text, opts = {}) {
   }
   return mergeSpans(spans).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }));
 }
+// ── Round 20 (r20-agent.md §E, controller ruling 6): OCR, voice, Rx-label and image-metadata shapes (phi mode) ──────────────
+// A spaced OCR email ("j.smith @ gmail . com"), an Rx label (the Rx number, a "LAST, FIRST M" name in capitals, drug + dose, the
+// prescriber), a lower-case name after "pt:" followed by an age or id, a surname spelled letter by letter, an OCR phone with letters
+// for digits ("(S55) 2l2-9876"), and image metadata pasted as text (an exiftool dump, XMP properties). phi mode only.
+const R20_EMAIL = /(?<![\p{L}\p{N}._%+-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}\s*(?:@|\(at\)|\[at\])\s*[A-Za-z0-9-]{1,63}(?:\s*(?:\.|\(dot\)|\[dot\])\s*[A-Za-z]{2,24}){1,3}(?![\p{L}\p{N}])/gu;
+const R20_RX_NUM = /(?<![\p{L}])(?:rx|r\/x|prescription|script)\s*(?:#|no\.?|nr\.?|number|num\.?)\s*[:.]?\s*([A-Za-z]{0,3}\d[\d-]{3,14}\d)(?![\p{N}])/giu;
+const R20_RX_CTX = /(?<![\p{L}])(?:rx\s*(?:#|no\.?|number|:)|r\/x|qty|quantity|refills?|sig\s*:|disp(?:ense[d]?)?\s*[:#]|prescriber|pharmacy|pharmacist|\bndc\b)/iu;
+const R20_CAPS_NAME = /(?<![\p{L}\p{N}])(\p{Lu}[\p{Lu}'’-]{1,30}),\s*(\p{Lu}[\p{Lu}'’-]{1,30})(?:\s+\p{Lu}\.?(?![\p{L}]))?/gu;
+const R20_PRESCRIBER = /(?<![\p{L}])(?:[Dd][Rr]\.?|[Dd]octor|[Pp]rescriber\s*:?|[Pp]rescribed\s+by\s*:?|MD\s*:)\s+((?:\p{Lu}\.\s?){0,3}\p{Lu}[\p{L}'’-]+(?:\s+\p{Lu}[\p{L}'’-]+)?)/gu;
+const R20_DRUG_DOSE = /(?<![\p{L}])\p{L}[\p{L}-]{2,30}\s+\d+(?:\.\d+)?\s?(?:mg|mcg|µg|g|ml|units?|iu|meq|%)(?:\s?(?:tab(?:let)?s?|cap(?:sule)?s?|er|xr|sr|dr|odt))?(?![\p{L}])/giu;
+const R20_PT_NAME = /(?<![\p{L}])(?:[Pp][Tt]|[Pp]atient|[Pp][Tt]\.?\s+[Nn]ame|[Pp]atient\s+[Nn]ame|[Nn]ame|[Nn]ombre|[Pp]aciente|[Cc]lient|[Cc]aller)\s*:\s*(\p{Ll}[\p{L}'’-]+(?:\s+\p{L}[\p{L}'’-]+){0,2})(?=\s*(?:,|;|\(|\s-\s)\s*(?:\d|dob\b|d\.o\.b|mrn\b|age[ds]?\b|y\/?o\b|years?\b|yrs?\b|male\b|female\b))/gu;
+const R20_SPELLED_CUE = /(?<![\p{L}])(?:last\s+name|surname|first\s+name|family\s+name|name|spelled|spelt|spelling)\s*(?:is|was|:|-)?\s*(?:it'?s\s+|that'?s\s+)?(\p{L}(?:[ .-]{1,2}\p{L}){2,})(?![\p{L}\p{N}])/giu;
+const R20_SPELLED_RUN = /(?<![\p{L}\p{N}])\p{L}(?:[ .-]\p{L}){4,}(?![\p{L}\p{N}])/gu;
+const R20_OCR_PHONE = /(?<![\p{L}\p{N}])\(?[\dOoIlSB]{3}\)?[ .-]?[\dOoIlSB]{3}[ .-][\dOoIlSB]{4}(?![\p{L}\p{N}])/gu;
+const R20_META_MARK = /(?:\bexif|\bxmp\b|x:xmpmeta|rdf:RDF|\bgps\s?(?:latitude|longitude|position|altitude)|\bserial\s?number\b|\bexiftool\b|\bcamera\s?(?:model|make)|\bIFD\d?\b|\btEXt\b|\biTXt\b)/i;
+const R20_META_LINE = /(?<![\p{L}])(artist|author|creator|by-?line|copyright(?:\s+notice)?|owner(?:\s+name)?|camera\s+owner(?:\s+name)?|xp\s?(?:author|comment|subject|title|keywords)|image\s?description|description|user\s?comment|comment|caption(?:-abstract)?|headline|keywords|(?:body\s+|camera\s+|internal\s+|lens\s+)?serial\s?(?:number|no\.?)|gps\s?(?:latitude|longitude|position|altitude|coordinates|date\s?stamp|time\s?stamp|dest\p{L}*)|location|city|sub-?location|province-?state|country|credit)\s*[:=]\s*([^\n\r]{1,300})/giu;
+const R20_XMP_ATTR = /\b(?:dc|exif|exifEX|aux|tiff|photoshop|xmp|Iptc4xmpCore|xmpRights)\s*:\s*(creator|description|title|subject|rights|GPS\w+|SerialNumber|BodySerialNumber|LensSerialNumber|OwnerName|CameraOwnerName|Artist|Copyright|ImageDescription|UserComment|Credit|City|State|Country|Location|Headline|CaptionWriter)\s*=\s*"([^"]{1,300})"/g;
+const R20_XMP_ELEM = /<((?:dc|exif|exifEX|aux|tiff|photoshop|Iptc4xmpCore|xmpRights):(?:creator|description|title|subject|rights|GPS\w+|SerialNumber|BodySerialNumber|LensSerialNumber|OwnerName|CameraOwnerName|Artist|Copyright|ImageDescription|UserComment|Credit|City|State|Country|Location|Headline))\b[^>]{0,200}>([\s\S]{1,2000}?)<\/\1>/g;
+const r20MetaType = label => /artist|author|creator|by-?line|owner|copyright|credit|caption\s?writer/i.test(label) ? 'NAME' : /gps|location|city|state|country/i.test(label) ? 'ADDRESS' : 'META';
+function r20Spans(s, mode) {
+  if (mode !== 'phi') return [];
+  const out = [];
+  const push = (start, end, type, extra = {}) => { if (end > start) out.push({ start, end, type, value: s.slice(start, end), ...extra }); };
+  const group = (m, i, type, extra) => { const v = m[i]; if (!v) return; const st = m.index + m[0].lastIndexOf(v); push(st, st + v.length, type, extra); };
+  if (/@|\(at\)|\[at\]/.test(s)) for (const m of s.matchAll(R20_EMAIL)) if (/\s|\(|\[/.test(m[0])) push(m.index, m.index + m[0].length, 'EMAIL');
+  const rx = R20_RX_CTX.test(s);
+  for (const m of s.matchAll(R20_RX_NUM)) group(m, 1, 'MRN');
+  if (rx) {
+    for (const m of s.matchAll(R20_CAPS_NAME)) push(m.index, m.index + m[0].length, 'NAME', { positional: true });
+    for (const m of s.matchAll(R20_PRESCRIBER)) group(m, 1, 'NAME', { positional: true });
+    for (const m of s.matchAll(R20_DRUG_DOSE)) push(m.index, m.index + m[0].length, 'CLINICAL');
+  }
+  for (const m of s.matchAll(R20_PT_NAME)) {
+    const words = m[1].split(/\s+/);
+    if (words.some(w => COMMON.has(w.toLowerCase()) || FUNCTION_WORDS.has(w.toLowerCase()))) continue;
+    group(m, 1, 'NAME', { positional: true });
+  }
+  for (const m of s.matchAll(R20_SPELLED_CUE)) group(m, 1, 'NAME', { positional: true });
+  // a spelled run of 5-25 single letters with at least 3 different letters (not padding like "x x x x")
+  for (const m of s.matchAll(R20_SPELLED_RUN)) { const ls = m[0].replace(/[ .-]/g, ''); if (ls.length <= 25 && new Set(ls.toLowerCase()).size >= 3) push(m.index, m.index + m[0].length, 'NAME', { positional: true }); }
+  if (/[OoIlSB]/.test(s)) for (const m of s.matchAll(R20_OCR_PHONE)) {
+    const v = m[0], digits = (v.match(/\d/g) || []).length;
+    if (digits >= 6 && /[OoIlSB]/.test(v) && (/^\(/.test(v) || PHONE_WORD.test(s.slice(Math.max(0, m.index - LABEL_WINDOW), m.index)))) push(m.index, m.index + v.length, 'PHONE');
+  }
+  if (R20_META_MARK.test(s)) {
+    for (const m of s.matchAll(R20_META_LINE)) { const v = m[2].trim(); if (v.length < 2) continue; const st = m.index + m[0].length - m[2].length + (m[2].length - m[2].trimStart().length); push(st, st + v.length, r20MetaType(m[1]), r20MetaType(m[1]) === 'NAME' ? { positional: true } : {}); }
+    for (const m of s.matchAll(R20_XMP_ATTR)) group(m, 2, r20MetaType(m[1]), r20MetaType(m[1]) === 'NAME' ? { positional: true } : {});
+    for (const m of s.matchAll(R20_XMP_ELEM)) {
+      // the text inside the property (rdf:li items), not the tags
+      const inner = m[2], base = m.index + m[0].indexOf('>') + 1;
+      for (const t of inner.matchAll(/>([^<>]{1,600})</g)) { if (t[1].trim()) { const st = base + t.index + 1 + (t[1].length - t[1].trimStart().length); push(st, st + t[1].trim().length, r20MetaType(m[1]), r20MetaType(m[1]) === 'NAME' ? { positional: true } : {}); } }
+      if (!/[<>]/.test(inner) && inner.trim()) { const st = base + (inner.length - inner.trimStart().length); push(st, st + inner.trim().length, r20MetaType(m[1])); }
+    }
+  }
+  return out;
+}
+
+// Image metadata inside a base64 image (round 20, phi mode): PNG tEXt / zTXt / iTXt / eXIf / tIME chunks, JPEG APP1 (EXIF, XMP),
+// APP3-APP15 (except APP14) and COM segments, and WebP EXIF / XMP chunks are dropped; the picture data is kept. A chunk or segment
+// that cannot be read ends the walk and the rest is dropped (an unreadable tail is never passed through).
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_META = new Set(['tEXt', 'zTXt', 'iTXt', 'eXIf', 'tIME']);
+// an unreadable tail is kept only when it holds no readable text (a truncated chunk of pixel data); a tail with words is dropped
+const keepTail = (keep, tail) => { if (!/[A-Za-z][A-Za-z .,:\/'-]{5,}/.test(tail.toString('latin1'))) keep.push(tail); };
+export function stripImageMetadata(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 8) return null;
+  if (buf.subarray(0, 8).equals(PNG_SIG)) {
+    const keep = [PNG_SIG]; let pos = 8;
+    while (pos + 12 <= buf.length) {
+      const len = buf.readUInt32BE(pos), type = buf.toString('latin1', pos + 4, pos + 8);
+      if (!/^[A-Za-z]{4}$/.test(type) || pos + 12 + len > buf.length) { keepTail(keep, buf.subarray(pos)); break; }
+      if (!PNG_META.has(type)) keep.push(buf.subarray(pos, pos + 12 + len));
+      pos += 12 + len;
+      if (type === 'IEND') break;
+    }
+    return Buffer.concat(keep);
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    const keep = [buf.subarray(0, 2)]; let pos = 2;
+    while (pos + 2 <= buf.length) {
+      if (buf[pos] !== 0xff) { keepTail(keep, buf.subarray(pos)); break; }
+      const marker = buf[pos + 1];
+      if (marker === 0xd9) { keep.push(buf.subarray(pos, pos + 2)); break; }
+      if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01 || marker === 0xff) { keep.push(buf.subarray(pos, pos + 2)); pos += 2; continue; }
+      if (pos + 4 > buf.length) break;
+      const len = buf.readUInt16BE(pos + 2);
+      if (len < 2 || pos + 2 + len > buf.length) { keepTail(keep, buf.subarray(pos)); break; }
+      const drop = marker === 0xe1 || marker === 0xfe || (marker >= 0xe3 && marker <= 0xef && marker !== 0xee);
+      if (marker === 0xda) { keep.push(buf.subarray(pos)); break; }   // the scan: the rest is picture data
+      if (!drop) keep.push(buf.subarray(pos, pos + 2 + len));
+      pos += 2 + len;
+    }
+    return Buffer.concat(keep);
+  }
+  if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') {
+    const keep = []; let pos = 12;
+    while (pos + 8 <= buf.length) {
+      const type = buf.toString('latin1', pos, pos + 4), len = buf.readUInt32LE(pos + 4), padded = len + (len & 1);
+      if (!/^[A-Za-z0-9 ]{4}$/.test(type) || pos + 8 + len > buf.length) break;
+      if (type !== 'EXIF' && type !== 'XMP ') keep.push(buf.subarray(pos, Math.min(buf.length, pos + 8 + padded)));
+      pos += 8 + padded;
+    }
+    const body = Buffer.concat(keep), head = Buffer.from('RIFF0000WEBP', 'latin1');
+    head.writeUInt32LE(body.length + 4, 4);
+    return Buffer.concat([head, body]);
+  }
+  return null;
+}
+
 function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true, skipMembrane = null, skipFormats = false } = {}) {
   const orig = String(text ?? '');
   // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
@@ -892,6 +1001,8 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   // round-8: order / ticket / tracking numbers are not PHI (ORD-48213, "ticket A12345678", UPS 1Z…): a generic id,
   // member-id or bare-number guess there is dropped unless a health label is near
   for (let i = spans.length - 1; i >= 0; i--) if (notPhiId(s, spans[i])) spans.splice(i, 1);
+  // round 20: OCR / voice / Rx-label / image-metadata shapes (phi mode), after the order-number filter (a device "serial" is PHI here)
+  try { spans.push(...r20Spans(s, mode)); } catch (_) { /* a fault here never stops the seal */ }
   // names written in any case after an introduction or a relation word
   for (const m of s.matchAll(INTRO_ANY)) {
     const lead = m[1].toLowerCase();
@@ -1144,7 +1255,15 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
     return s.replace(B64_RUN, run => {
       if (++n > 64 || run.length > 4_000_000) return run;
       const inner = decodeTextB64(run);
-      if (inner == null) return run;
+      if (inner == null) {
+        // round 20 (phi mode): an image payload keeps its picture data but loses its metadata (author, GPS, serial, comments)
+        if (mode !== 'phi') return run;
+        const enc = b64Flavour(run); if (!enc) return run;
+        let buf; try { buf = Buffer.from(run, enc); } catch (_) { return run; }
+        if (buf.toString(enc).replace(/=+$/, '') !== run.replace(/=+$/, '')) return run;
+        const stripped = stripImageMetadata(buf);
+        return stripped && !stripped.equals(buf) ? stripped.toString(enc) : run;
+      }
       const sealed = sealText(inner, {}, depth + 1);
       if (sealed === inner) return run;
       const enc = b64Flavour(run), out = Buffer.from(sealed, 'utf8').toString(enc);
