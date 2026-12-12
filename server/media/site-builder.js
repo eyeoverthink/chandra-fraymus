@@ -47,6 +47,7 @@ import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
 import { nationalTable, pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
 import { placeholderHostsIn, publicUrlPlain, publicUrlProblem, siteUrlPlain, siteUrlProblem } from './public-url.js';
 import { searchNorm } from './digits.js';
+import { knownTownNames, namesOf } from './city-names.js';
 import { NATIONAL_POSTAL, POSTAL_FORMATS } from './postal-centroids.js';
 import { BUILDER_WRITTEN_LOCALES, DATE_LETTERS_EXTRA, FORM_ERRORS, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, SEARCH_UI, UI_EXTRA, AREA_UI, localeChain, pickLocale } from './site-ui-strings.js';
 import { starterKeyOf } from './site-starter-i18n.js';
@@ -148,7 +149,7 @@ export function placeholderList(spec) {
     if (Array.isArray(node)) return node.forEach((v, i) => walk(v, `${path}[${i}]`));
     if (!isObj(node)) return;
     const f = node.placeholder === true ? ['*'] : Array.isArray(node.placeholder) ? node.placeholder.filter(x => typeof x === 'string') : [];
-    if (f.length) out.push({ path: path || '(site)', fields: f, label: String(label(node)).slice(0, 80) });
+    if (f.length) out.push({ path: path || '(site)', fields: f, label: String(label(node)).slice(0, 80), ...(typeof node.reviewNote === 'string' ? { note: node.reviewNote } : {}) });
     for (const [k, v] of Object.entries(node)) if (k !== 'placeholder' && !PLACEHOLDER_SKIP.has(k) && v && typeof v === 'object') walk(v, path ? `${path}.${k}` : k);
   };
   walk(spec, '');
@@ -1075,7 +1076,8 @@ function render(spec, ctx) {
   };
   const untranslatedOn = (p, lang) => { const n = []; eachLocalised(p, new Set([lang]), v => { if (isUntranslated(v[lang])) n.push(v[lang].from); }); return n; };
   const uiUntranslated = new Set(Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []);
-  const pagePath = (p, lang) => `${lang}/${p.home ? '' : pageSlug(p, lang) + '/'}`;   // relative to the site root
+  // relative to the site root; round 23: a location page sits under the page that lists it (find-a-clinic/<place>/)
+  const pagePath = (p, lang) => (p.parent ? `${lang}/${pageSlug(byId[p.parent], lang)}/${p.slug}/` : `${lang}/${p.home ? '' : pageSlug(p, lang) + '/'}`);
   const abs = path => `${spec.baseUrl}/${encPath(path)}`;
   // round 22: the email example in the request form's error message names the site's own domain once it has a real
   // address (the built site never says example.com)
@@ -1093,7 +1095,8 @@ function render(spec, ctx) {
   const teaserItems = s => teaserSource(spec, s.of);
   const isHotel = !brand.schemaType || /hotel|resort|lodging|inn|motel|hostel|bedandbreakfast/i.test(brand.schemaType);
   const orgId = `${spec.baseUrl}/#${isHotel ? 'hotel' : 'org'}`;
-  const postal = a => a && { '@type': 'PostalAddress', streetAddress: a.street, addressLocality: a.city, postalCode: a.postalCode, addressRegion: a.region, addressCountry: a.country };
+  // round 23: a town named per language (address.city { bn, en }) is written in the page's language
+  const postal = (a, lang = spec.defaultLocale) => a && { '@type': 'PostalAddress', streetAddress: a.street, addressLocality: t(a.city, lang) || undefined, postalCode: a.postalCode, addressRegion: a.region, addressCountry: a.country };
   // weekday names and times come from Intl, so no day or clock word needs a translation table
   const dayName = (d, lang) => new Intl.DateTimeFormat(lang, { weekday: 'short', timeZone: 'UTC' }).format(new Date(Date.UTC(2024, 0, 1 + DAYS.indexOf(d))));
   const clock = (hm, lang) => { const [h, m] = hm.split(':').map(Number); return new Intl.DateTimeFormat(lang, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }).format(new Date(Date.UTC(2024, 0, 1, h, m))); };
@@ -1104,6 +1107,20 @@ function render(spec, ctx) {
   };
   const langName = (code, lang) => { try { const n = new Intl.DisplayNames([lang], { type: 'language' }).of(code); return n ? n[0].toLocaleUpperCase(lang) + n.slice(1) : code; } catch { return code; } };
   const serviceKey = (sv) => slugify(typeof sv === 'string' ? sv : cellText(sv?.[spec.defaultLocale] ?? Object.values(sv || {})[0] ?? ''));
+  // round 23: a town's filter key is its default-language name as a slug, else another language's name (a Bengali
+  // default locale has no Latin slug: every town collided on ""), else a short hash of the folded name
+  const townKey = a => slugify(t(a?.city, spec.defaultLocale)) || namesOf(a?.city).map(x => slugify(cellText(x))).find(Boolean)
+    || `t${[...searchNorm(t(a?.city, spec.defaultLocale))].reduce((h, ch) => (Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0), 2166136261).toString(36)}`;
+  // round 23: a location page's meta description, built from its facts (no sentence to translate): name, address,
+  // opening hours, phone
+  const hoursLine = (c, lang) => (c.hours || []).map(h => `${daysLabel(h.days, lang)} ${clock(h.opens, lang)}–${clock(h.closes, lang)}`).join(', ');
+  // the country written out in the page's language (an address gives the code: NG → Nigeria, Najeriya)
+  const placeAddress = (a = {}, lang) => { if (a.countryName || !a.country) return a; try { return { ...a, countryName: new Intl.DisplayNames([lang], { type: 'region' }).of(String(a.country).toUpperCase()) }; } catch { return a; } };
+  const placeDescription = (it, lang) => {
+    const parts = [`${t(it.name, lang)}: ${addressLines(placeAddress(it.address, lang), t, lang).join(', ')}`, hoursLine(it, lang), it.phone || spec.contact?.phone || ''].filter(Boolean);
+    const s = parts.join(' · ');
+    return s.length <= 160 ? s : `${s.slice(0, 157).replace(/\s+\S*$/, '')}…`;
+  };
 
   // a page knows its depth; every link is relative so the folder works under any sub-path (e.g. /sites/<slug>/)
   const linker = fromPath => target => {
@@ -1144,6 +1161,38 @@ function render(spec, ctx) {
       pages.push({ page: p, lang, path, depth: path.split('/').filter(Boolean).length, html: null });
     }
   }
+  // ---- round 23: a page for every location (R23: 160 Nigerian clinics shared one finder page; Webflow and Wix give each
+  // location its own page from a CMS template). One page per clinic or hotel and language, under the page that lists it:
+  // name, address, opening hours, phone, the emergency line, a map link, the request (or booking) form with that place
+  // chosen, and MedicalClinic / Hotel JSON-LD. Derived at build time from the finder and properties sections (nothing to
+  // keep in step in the CMS); the slug is the place's name in the default language (the brand dropped), the same in
+  // every language so hreflang pairs them. They share one stylesheet file instead of each carrying it inline.
+  const locPages = [], locOf = new Map();
+  {
+    const brandSlug = slugify(t(brand.name, spec.defaultLocale)), used = new Set();
+    const slugFor = it => {
+      let s = slugify(cellText(isObj(it.name) ? (it.name[spec.defaultLocale] ?? Object.values(it.name)[0]) : it.name));
+      if (brandSlug && s.startsWith(`${brandSlug}-`)) s = s.slice(brandSlug.length + 1);
+      s = s || slugify(it.id) || 'place';
+      if (used.has(s)) s = `${s}-${slugify(it.id)}`;
+      for (let k = 2; used.has(s); k++) s = `${s.replace(/-\d+$/, '')}-${k}`;
+      used.add(s);
+      return s;
+    };
+    const add = (parent, it, kind) => {
+      const form = kind === 'clinic' ? (bookingSec?.type === 'requestForm' ? { ...bookingSec, preset: { clinic: it.id } } : null)
+        : (bookingSec?.type === 'booking' ? { ...bookingSec, preset: { property: propertyKey(it), id: it.id } } : null);
+      const lp = { id: `loc-${kind}-${it.id}`, derived: kind, parent: parent.id, slug: slugFor(it), title: it.name, nav: false, item: it, sections: [{ type: 'hero', id: 'top', title: it.name }, { type: 'place', id: 'place', kind, item: it }, ...(form ? [form] : [])] };
+      locPages.push(lp); locOf.set(`${kind}:${it.id}`, lp); byId[lp.id] = lp;
+    };
+    for (const pg of spec.pages) for (const s of pg.sections) {
+      if (s.type === 'clinicFinder') for (const c of s.items) add(pg, c, 'clinic');
+      if (s.type === 'properties') for (const h of s.items) add(pg, h, 'property');
+    }
+  }
+  const locPath = (kind, id, lang) => { const lp = locOf.get(`${kind}:${id}`); return lp ? pagePath(lp, lang) : null; };
+  const locEntries = [];
+  for (const loc of spec.locales) for (const p of locPages) { const path = pagePath(p, loc.code); locEntries.push({ page: p, lang: loc.code, path, depth: path.split('/').filter(Boolean).length, html: null }); }
   // R10 audit (websites): a locale whose copy is mostly another language's text (no model translated it) must not pass as
   // that locale's page: its pages declare the source language, say which locale they stand in for, carry no hreflang for
   // the locale, and the site root (x-default) is the source-language page when the default locale is such a fallback
@@ -1171,9 +1220,12 @@ function render(spec, ctx) {
     const loc = spec.locales.find(l => l.code === lang);
     const title = t(p.title, lang);
     const brandName = t(brand.name, lang);
-    const docTitle = p.home ? `${brandName} — ${t(p.metaTitle || brand.tagline || title, lang)}` : `${t(p.metaTitle || title, lang)} — ${brandName}`;
+    const placeCity = p.derived ? t(p.item.address?.city, lang) : '';
+    const docTitle = p.home ? `${brandName} — ${t(p.metaTitle || brand.tagline || title, lang)}`
+      : p.derived && title.includes(brandName) ? [title, placeCity].filter(Boolean).filter((x, i, a) => i === 0 || !a[0].includes(x)).join(', ')
+        : `${t(p.metaTitle || title, lang)} — ${brandName}`;
     const firstText = p.sections.map(s => t(s.text, lang)).find(Boolean) || t(brand.tagline, lang);
-    const description = t(p.description, lang) || String(firstText).slice(0, 155);
+    const description = p.derived ? placeDescription(p.item, lang) : t(p.description, lang) || String(firstText).slice(0, 155);
     const canonical = abs(entry.path);
     const hero = p.sections[0];
     // share image: this page's hero, else the brand's og image, else the home page's hero
@@ -1204,13 +1256,14 @@ function render(spec, ctx) {
     };
     const roomsSec = p.sections.find(s => s.type === 'cards' && s.schema === 'rooms');
     if (roomsSec) hotel.containsPlace = roomsSec.items.map(r => ({ '@type': r.schemaType || 'HotelRoom', name: t(r.title, lang), description: t(r.text, lang), ...(r.sleeps ? { occupancy: { '@type': 'QuantitativeValue', maxValue: r.sleeps } } : {}), ...(r.sizeM2 ? { floorSize: { '@type': 'QuantitativeValue', value: r.sizeM2, unitCode: 'MTK' } } : {}), ...(r.bed ? { bed: t(r.bed, lang) } : {}) }));
+    // a location page names the organisation by @id only (parentOrganization); the full object is on the other pages
     if (p.home || p.schema === 'hotel' || roomsSec || p.sections.some(s => s.type === 'location' || s.type === 'clinicFinder')) ld.push(hotel);
     if (p.home) ld.push({ '@context': 'https://schema.org', '@type': 'WebSite', name: brandName, url: hotelUrl, inLanguage: lang });
     const faqSecs = p.sections.filter(s => s.type === 'faq');
     if (faqSecs.length) ld.push({ '@context': 'https://schema.org', '@type': 'FAQPage', inLanguage: lang, mainEntity: faqSecs.flatMap(s => s.items).map(q => ({ '@type': 'Question', name: t(q.q, lang), acceptedAnswer: { '@type': 'Answer', text: paragraphs(t(q.a, lang)).join(' ') } })) });
     const clinicLd = c => ({
       '@context': 'https://schema.org', '@type': c.schemaType || 'MedicalClinic', '@id': `${spec.baseUrl}/#clinic-${c.id}`, name: t(c.name, lang),
-      url: `${abs(pagePath(clinicPage, lang))}#clinic-${c.id}`, parentOrganization: { '@id': orgId }, address: postal(c.address),
+      url: locPath('clinic', c.id, lang) ? abs(locPath('clinic', c.id, lang)) : `${abs(pagePath(clinicPage, lang))}#clinic-${c.id}`, parentOrganization: { '@id': orgId }, address: postal(c.address, lang),
       ...(c.phone ? { telephone: c.phone } : {}), ...(c.email ? { email: c.email } : {}),
       ...(c.geo ? { geo: { '@type': 'GeoCoordinates', latitude: c.geo.lat, longitude: c.geo.lng } } : {}),
       ...(c.hours?.length ? { openingHoursSpecification: c.hours.map(h => ({ '@type': 'OpeningHoursSpecification', dayOfWeek: h.days, opens: h.opens, closes: h.closes })) } : {}),
@@ -1219,13 +1272,14 @@ function render(spec, ctx) {
       ...(c.image ? { image: abs((images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.find(x => x.w >= 800) || images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.at(-1)).path) } : {}),
     });
     for (const s of p.sections.filter(x => x.type === 'clinicFinder')) for (const c of s.items) ld.push(clinicLd(c));
+    for (const s of p.sections.filter(x => x.type === 'place' && x.kind === 'clinic')) ld.push(clinicLd(s.item));
     // a hotel group: the brand is the organisation, each property a Hotel that names it as parentOrganization
     if (p.sections.some(x => x.type === 'properties') && !ld.includes(hotel)) ld.push(hotel);
-    for (const s of p.sections.filter(x => x.type === 'properties')) for (const h of s.items) {
+    for (const s of p.sections.filter(x => x.type === 'properties' || (x.type === 'place' && x.kind === 'property'))) for (const h of (s.type === 'place' ? [s.item] : s.items)) {
       const im = h.image && images.get(typeof h.image === 'string' ? h.image : h.image.src);
       ld.push({
         '@context': 'https://schema.org', '@type': h.schemaType || 'Hotel', '@id': `${spec.baseUrl}/#property-${h.id}`, name: t(h.name, lang),
-        url: `${canonical}#property-${h.id}`, parentOrganization: { '@id': orgId }, ...(h.text ? { description: paragraphs(t(h.text, lang)).join(' ') } : {}),
+        url: locPath('property', h.id, lang) ? abs(locPath('property', h.id, lang)) : `${canonical}#property-${h.id}`, parentOrganization: { '@id': orgId }, ...(h.text ? { description: paragraphs(t(h.text, lang)).join(' ') } : {}),
         ...(h.address ? { address: postal({ ...h.address, city: t(h.address.city, lang) }) } : {}), ...(h.phone ? { telephone: h.phone } : {}),
         ...(h.geo ? { geo: { '@type': 'GeoCoordinates', latitude: h.geo.lat, longitude: h.geo.lng } } : {}),
         ...(h.stars ? { starRating: { '@type': 'Rating', ratingValue: String(h.stars) } } : {}),
@@ -1242,10 +1296,11 @@ function render(spec, ctx) {
         ...(v.schemaSpecialties?.length ? { medicalSpecialty: v.schemaSpecialties } : {}),
         ...(v.languages?.length ? { knowsLanguage: v.languages } : {}),
         ...(typeof v.acceptingNewPatients === 'boolean' ? { isAcceptingNewPatients: v.acceptingNewPatients } : {}),
-        ...(c ? { address: postal(c.address), ...(c.phone ? { telephone: c.phone } : {}), memberOf: { '@id': `${spec.baseUrl}/#clinic-${c.id}` } } : { memberOf: { '@id': orgId } }),
+        ...(c ? { address: postal(c.address, lang),...(c.phone ? { telephone: c.phone } : {}), memberOf: { '@id': `${spec.baseUrl}/#clinic-${c.id}` } } : { memberOf: { '@id': orgId } }),
       });
     }
-    if (!p.home) ld.push({ '@context': 'https://schema.org', '@type': 'BreadcrumbList', itemListElement: [{ '@type': 'ListItem', position: 1, name: ui.home, item: hotelUrl }, { '@type': 'ListItem', position: 2, name: title, item: canonical }] });
+    const parentPage = p.parent ? byId[p.parent] : null;
+    if (!p.home) ld.push({ '@context': 'https://schema.org', '@type': 'BreadcrumbList', itemListElement: [{ '@type': 'ListItem', position: 1, name: ui.home, item: hotelUrl }, ...(parentPage ? [{ '@type': 'ListItem', position: 2, name: t(parentPage.navLabel || parentPage.title, lang), item: abs(pagePath(parentPage, lang)) }] : []), { '@type': 'ListItem', position: parentPage ? 3 : 2, name: title, item: canonical }] });
 
     // ---- head
     const head = [
@@ -1276,7 +1331,8 @@ function render(spec, ctx) {
         head.push(pre(im.avif, 'image/avif', mob?.avif ? '(min-width: 48rem)' : null));
       } else if (im.variants.length > 1) head.push(`<link rel="preload" as="image" href="${esc(rel((im.variants.find(x => x.w >= 800) || im.variants.at(-1)).path))}" imagesrcset="${esc(im.variants.map(x => `${rel(x.path)} ${x.w}w`).join(', '))}" imagesizes="100vw" fetchpriority="high">`);
     }
-    head.push(`<script>${JS_FLAG}</script>`, `<style>${ctx.css}</style>`, ...ld.map(jsonLd));
+    // round 23: location pages (hundreds on a large network) share the stylesheet file; the other pages keep it inline
+    head.push(`<script>${JS_FLAG}</script>`, p.derived && ctx.cssHref ? `<link rel="stylesheet" href="${esc(rel(ctx.cssHref))}">` : `<style>${ctx.css}</style>`, ...ld.map(jsonLd));
 
     // ---- header
     const navItems = navPages.map(x => `<li><a href="${esc(rel(pagePath(x, lang)))}"${x === p ? ' aria-current="page"' : ''}>${esc(t(x.navLabel || x.title, lang))}</a></li>`).join('');
@@ -1304,7 +1360,7 @@ function render(spec, ctx) {
       switch (s.type) {
         case 'hero': {
           const variant = s.image ? (p.home ? 'hero--full' : 'hero--page') : 'hero--plain';
-          const crumbs = p.home ? '' : `<nav class="crumbs" aria-label="${esc(ui.breadcrumb)}"><ol><li><a href="${esc(rel(pagePath(spec.pages[0], lang)))}">${esc(ui.home)}</a></li><li aria-current="page">${esc(title)}</li></ol></nav>`;
+          const crumbs = p.home ? '' : `<nav class="crumbs" aria-label="${esc(ui.breadcrumb)}"><ol><li><a href="${esc(rel(pagePath(spec.pages[0], lang)))}">${esc(ui.home)}</a></li>${parentPage ? `<li><a href="${esc(rel(pagePath(parentPage, lang)))}">${esc(t(parentPage.navLabel || parentPage.title, lang))}</a></li>` : ''}<li aria-current="page">${esc(title)}</li></ol></nav>`;
           const img = s.image ? imgTag(s.image, lang, { eager: true, cls: 'hero__img' }).html(rel) + '<div class="hero__scrim"></div>' : '';
           const cta = s.cta ? ctaLink(s.cta, 'btn btn--light') : '';
           return `<section class="hero ${variant}" id="${s.id}" aria-labelledby="${hid}">${img}<div class="wrap hero__inner">${crumbs}${s.eyebrow ? `<p class="eyebrow">${esc(t(s.eyebrow, lang))}</p>` : ''}<h1 id="${hid}">${esc(t(s.title || p.title, lang))}</h1>${s.text ? `<p class="lede">${esc(t(s.text, lang))}</p>` : ''}${cta}</div></section>`;
@@ -1331,7 +1387,7 @@ function render(spec, ctx) {
               ? `<a class="link" href="${esc(rel(pagePath(bookingPage, lang)) + `?property=${encodeURIComponent(propertyKey(h))}#${bookingSec.id}`)}">${esc(t(h.cta?.label, lang) || ui.book)}<span class="sr"> (${esc(name)})</span></a>`
               : h.cta ? ctaLink(h.cta) : '';
             const where = [t(a.city, lang), t(a.countryName || a.country, lang)].filter(Boolean).join(', ');
-            return `<li class="card" id="property-${esc(h.id)}">${h.image ? imgTag(h.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : ''}<h3>${esc(name)}</h3>${where ? `<ul class="meta"><li>${esc(where)}</li></ul>` : ''}${paragraphs(t(h.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}${book}</li>`;
+            return `<li class="card" id="property-${esc(h.id)}">${h.image ? imgTag(h.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : ''}<h3>${locPath('property', h.id, lang) ? `<a href="${esc(rel(locPath('property', h.id, lang)))}">${esc(name)}</a>` : esc(name)}</h3>${where ? `<ul class="meta"><li>${esc(where)}</li></ul>` : ''}${paragraphs(t(h.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}${book}</li>`;
           }).join('');
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<ul class="cards">${items}</ul></div></section>`;
         }
@@ -1367,10 +1423,12 @@ function render(spec, ctx) {
         case 'booking': {
           const b = spec.booking, P = b.params, fid = `bk-${s.id}`;
           const opts = (n, min, sel) => Array.from({ length: n - min + 1 }, (_, i) => i + min).map(i => `<option value="${i}"${i === sel ? ' selected' : ''}>${i}</option>`).join('');
-          const roomTypes = spec.pages.flatMap(pg => pg.sections).filter(x => x.type === 'cards' && x.schema === 'rooms').flatMap(x => x.items).filter(r => r.bookingCode);
+          // round 23: on a hotel's own page the form books that hotel (chosen) and offers its rooms only
+          const only = s.preset?.property ? allProperties.find(h => propertyKey(h) === s.preset.property) : null;
+          const roomTypes = spec.pages.flatMap(pg => pg.sections).filter(x => x.type === 'cards' && x.schema === 'rooms').flatMap(x => x.items).filter(r => r.bookingCode && (!only || !r.property || r.property === only.id));
           // a hotel group: the guest picks the property first (required; ?property=<code> preselects it), and the room
           // list is grouped by property so a room is never offered without its hotel
-          const propSel = allProperties.length ? `<div class="field field--wide"><label for="${fid}-pr">${esc(ui.property)}</label><select id="${fid}-pr" name="${esc(P.property)}" required data-property data-prefill="property"><option value="">${esc(ui.chooseProperty)}</option>${allProperties.map(h => `<option value="${esc(propertyKey(h))}">${esc(t(h.name, lang))}${h.address?.city ? ` — ${esc(t(h.address.city, lang))}` : ''}</option>`).join('')}</select></div>` : '';
+          const propSel = allProperties.length ? `<div class="field field--wide"><label for="${fid}-pr">${esc(ui.property)}</label><select id="${fid}-pr" name="${esc(P.property)}" required data-property data-prefill="property">${only ? '' : `<option value="">${esc(ui.chooseProperty)}</option>`}${(only ? [only] : allProperties).map(h => `<option value="${esc(propertyKey(h))}"${only ? ' selected' : ''}>${esc(t(h.name, lang))}${h.address?.city ? ` — ${esc(t(h.address.city, lang))}` : ''}</option>`).join('')}</select></div>` : '';
           const roomOpts = rs => rs.map(r => `<option value="${esc(r.bookingCode)}">${esc(t(r.title, lang))}</option>`).join('');
           const grouped = allProperties.length && roomTypes.some(r => r.property)
             ? allProperties.map(h => { const rs = roomTypes.filter(r => r.property === h.id); return rs.length ? `<optgroup label="${esc(t(h.name, lang))}">${roomOpts(rs)}</optgroup>` : ''; }).join('') + roomOpts(roomTypes.filter(r => !r.property))
@@ -1394,11 +1452,26 @@ function render(spec, ctx) {
 ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
 <button class="btn" type="submit">${esc(ui.search)}</button><p class="note">${esc(t(b.note, lang) || ui.bookingNote)}</p></form></div></section>`;
         }
+        case 'place': {
+          // round 23: one clinic or hotel on its own page: address, hours, phone, services, the emergency line, map links
+          const it = s.item, a = it.address || {}, name = t(it.name, lang), clinic = s.kind === 'clinic';
+          const hours = it.hours?.length ? `<ul class="hours">${it.hours.map(h => `<li>${esc(daysLabel(h.days, lang))} ${esc(clock(h.opens, lang))}–${esc(clock(h.closes, lang))}</li>`).join('')}</ul>` : it.hoursText ? esc(t(it.hoursText, lang)) : '';
+          const phone = it.phone || contact.phone;
+          const svc = (it.services || []).length ? `<ul class="tags">${it.services.map(sv => `<li>${esc(t(sv, lang))}</li>`).join('')}</ul>` : '';
+          const facts = [hours && [ui.hours, hours], phone && [ui.phone, `<a href="tel:${esc(phone.replace(/\s+/g, ''))}">${esc(phone)}</a>`], it.email && [ui.email, `<a href="mailto:${esc(it.email)}">${esc(it.email)}</a>`], svc && [ui.services, svc]].filter(Boolean);
+          const lines = addressLines(placeAddress(a, lang), t, lang, { country: a.country });
+          const links = mapLinks({ geo: validGeo(it.geo), query: [name, ...lines].join(', ') });
+          const actions = `<div class="actions">${links.open ? `<a class="link" href="${esc(links.open)}" rel="noopener">${esc(ui.openMap)}<span class="sr"> (${esc(name)}, OpenStreetMap)</span></a>` : ''}${links.directions ? `<a class="link" href="${esc(links.directions)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${parentPage ? `<a class="link" href="${esc(rel(pagePath(parentPage, lang)))}">${esc(t(parentPage.navLabel || parentPage.title, lang))}</a>` : ''}</div>`;
+          // the emergency line the site prints in its footer ("If this is an emergency, call 112."), at the top of the facts
+          const em = clinic && spec.footer?.note ? `<div class="notice" role="note"><p><strong>${esc(t(spec.footer.note, lang))}</strong></p></div>` : '';
+          const text = paragraphs(t(it.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('');
+          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}" data-${clinic ? 'clinic' : 'property'}-page="${esc(it.id)}"><div class="wrap loc"><div><div class="head"><h2 id="${hid}">${esc(ui.address)}</h2></div><address>${lines.map(esc).join('<br>')}</address>${text}${actions}</div><div>${em}${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}</div></div></section>`;
+        }
         case 'clinicFinder': {
           const services = new Map(), cities = new Map(), fid = `cf-${s.id}`;
           for (const c of s.items) {
             for (const sv of c.services || []) services.set(serviceKey(sv), t(sv, lang));
-            cities.set(slugify(t(c.address.city, spec.defaultLocale)), t(c.address.city, lang));
+            cities.set(townKey(c.address), t(c.address.city, lang));
           }
           const sel = (id, label, all, map, attr) => `<div class="field"><label for="${fid}-${id}">${esc(label)}</label><select id="${fid}-${id}" ${attr}><option value="">${esc(all)}</option>${[...map].sort((x, y) => x[1].localeCompare(y[1], lang)).map(([k, v]) => `<option value="${esc(k)}">${esc(v)}</option>`).join('')}</select></div>`;
           const filters = (services.size > 1 ? sel('svc', ui.byService, ui.allServices, services, 'data-filter-service') : '') + (cities.size > 1 ? sel('city', ui.byCity, ui.allCities, cities, 'data-filter-city') : '');
@@ -1456,7 +1529,9 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           // (anchors to every clinic); with JavaScript it lists the matching clinics, best first, and says how many in
           // the live region. A ?q= in the address runs the search when the page opens.
           const allText = v => (v == null ? [] : typeof v === 'string' ? [v] : isObj(v) ? ('text' in v ? [cellText(v)] : Object.values(v).map(cellText)) : []);
-          const searchKeys = c => [...new Set([c.address?.city, c.address?.region, c.address?.district, c.address?.neighbourhood, c.address?.neighborhood, c.name].flatMap(allText).map(searchNorm).filter(Boolean))].join('|');
+          // round 23: the clinic's other names (aliases: old names, common spellings) and the well-known names of its town
+          // and district (city-names.js: ঢাকা for Dhaka, Chittagong for Chattogram) are searched too, never shown
+          const searchKeys = c => { const own = [c.address?.city, c.address?.region, c.address?.district, c.address?.neighbourhood, c.address?.neighborhood, c.name].flatMap(allText); const towns = [c.address?.city, c.address?.district].flatMap(allText); return [...new Set([...own, ...(Array.isArray(c.aliases) ? c.aliases : []), ...knownTownNames(towns)].map(searchNorm).filter(Boolean))].join('|'); };
           const pcKey = c => searchNorm(c.address?.postalCode || '').replace(/ /g, '');
           const searchForm = `<form class="finder-controls" data-finder-search role="search" aria-label="${esc(ui.searchLabel)}" action="#${fid}-places" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.searchNone)}"><div class="field"><label for="${fid}-q">${esc(ui.searchLabel)}</label><input id="${fid}-q" name="q" type="search" autocomplete="off" spellcheck="false" maxlength="60"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.finderFilter)}</button></div></form>`;
           const controls = `${searchForm}${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>`;
@@ -1472,7 +1547,7 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
               towns.get(town).push(c);
             }
             const cmp = (x, y) => x[0].localeCompare(y[0], lang);
-            const townList = towns => `<ul>${[...towns].sort(cmp).map(([town, cs]) => `<li><span class="finder-town">${esc(town || ui.clinic)}</span>: ${cs.map(c => `<a href="#clinic-${esc(c.id)}">${esc(areaName(c))}${c.address?.postalCode && !areaName(c).includes(c.address.postalCode) ? ` (${esc(c.address.postalCode)})` : ''}</a>`).join(', ')}</li>`).join('')}</ul>`;
+            const townList = towns => `<ul>${[...towns].sort(cmp).map(([town, cs]) => `<li><span class="finder-town">${esc(town || ui.clinic)}</span>: ${cs.map(c => `<a href="${esc(locPath('clinic', c.id, lang) ? rel(locPath('clinic', c.id, lang)) : `#clinic-${c.id}`)}">${esc(areaName(c))}${c.address?.postalCode && !areaName(c).includes(c.address.postalCode) ? ` (${esc(c.address.postalCode)})` : ''}</a>`).join(', ')}</li>`).join('')}</ul>`;
             const body = byRegion ? `<ul>${[...regions].sort(cmp).map(([rg, towns]) => `<li><span class="finder-region">${esc(rg || ui.clinic)}</span>${townList(towns)}</li>`).join('')}</ul>` : townList(regions.get(''));
             return `<nav class="finder-places" id="${fid}-places" aria-labelledby="${fid}-places-h"><h3 id="${fid}-places-h">${esc(ui.placesTitle)}</h3>${body}</nav>`;
           })();
@@ -1484,7 +1559,7 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             const dir = c.geo ? `https://www.google.com/maps/dir/?api=1&destination=${c.geo.lat},${c.geo.lng}` : null;
             const img = c.image ? imgTag(c.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : '';
             const ll = tbl || areas ? pos(c) : null;
-            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic${tbl?.national ? ` data-cc="${esc(String(a.country || '').toLowerCase())}"` : ''} data-city="${esc(slugify(t(a.city, spec.defaultLocale)))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}${ll && a.postalCode ? ` data-postal="${esc(postalKey(a.postalCode))}"` : ''} data-q="${esc(searchKeys(c))}"${pcKey(c) ? ` data-pc="${esc(pcKey(c))}"` : ''}>${img}<div class="clinic__body"><h3>${esc(name)}</h3>${tbl || areas ? '<span class="dist" data-dist></span>' : ''}<address>${addressLines(a, t, lang, { withCountry: false, country: a.country || 'US' }).map(esc).join('<br>')}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
+            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic${tbl?.national ? ` data-cc="${esc(String(a.country || '').toLowerCase())}"` : ''} data-city="${esc(townKey(a))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}${ll && a.postalCode ? ` data-postal="${esc(postalKey(a.postalCode))}"` : ''} data-q="${esc(searchKeys(c))}"${pcKey(c) ? ` data-pc="${esc(pcKey(c))}"` : ''}>${img}<div class="clinic__body"><h3>${locPath('clinic', c.id, lang) ? `<a href="${esc(rel(locPath('clinic', c.id, lang)))}">${esc(name)}</a>` : esc(name)}</h3>${tbl || areas ? '<span class="dist" data-dist></span>' : ''}<address>${addressLines(a, t, lang, { withCountry: false, country: a.country || 'US' }).map(esc).join('<br>')}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
           }).join('');
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<div class="finder" data-finder>${controls}<ul class="clinics">${items}</ul>${placesIndex}</div></div></section>`;
         }
@@ -1523,6 +1598,8 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             if (['text', 'email', 'tel'].includes(def.kind)) input = `<input id="${id}" name="${nm}" type="${def.kind}" autocomplete="${def.autocomplete}" maxlength="${def.maxlength}"${def.kind === 'tel' ? ` pattern="${esc(TEL_PATTERN)}"` : ''}${req}${desc}>`;
             else if (def.kind === 'date') input = `<input id="${id}" name="${nm}" type="date" data-min-today${req}${desc}>`;
             else if (def.kind === 'select') input = `<select id="${id}" name="${nm}"${req}>${opts(def.options.map(([v, k]) => [v, ui[k]]))}</select>`;
+            // round 23: on a clinic's own page the form asks for that clinic only (chosen, not a list of 160)
+            else if (def.kind === 'clinic' && s.preset?.clinic) { const c = allClinics.find(x => x.id === s.preset.clinic); input = `<select id="${id}" name="${nm}" data-prefill="clinic"${req}><option value="${esc(c.id)}" selected>${esc(t(c.name, lang))}</option></select>`; }
             else if (def.kind === 'clinic') input = `<select id="${id}" name="${nm}" data-prefill="clinic"${req}><option value="">${esc(ui.anyClinic)}</option>${opts(allClinics.map(c => [c.id, t(c.name, lang)]))}</select>`;
             else if (def.kind === 'provider') input = `<select id="${id}" name="${nm}" data-prefill="provider"${req}><option value="">${esc(ui.anyProvider)}</option>${opts(allProviders.map(v => [v.id, t(v.name, lang)]))}</select>`;
             else input = `<textarea id="${id}" name="${nm}" rows="4" maxlength="${def.maxlength}"${req}${desc}></textarea>`;
@@ -1607,7 +1684,7 @@ ${(spec.social || []).length ? `<div><h2>${esc(ui.follow)}</h2><ul>${spec.social
 </div><div class="fine"><p>© ${new Date().getFullYear()} ${esc(t(spec.footer?.legalName || brand.name, lang))}. ${esc(ui.rights)}</p>${spec.footer?.note ? `<p>${esc(t(spec.footer.note, lang))}</p>` : ''}</div></div></footer>`;
 
     return langParts(`<!doctype html>
-<html lang="${loc.tag || lang}" dir="${loc.dir}">
+<html lang="${loc.tag || lang}" dir="${loc.dir}"${p.derived ? ` data-location="${p.derived}"` : ''}>
 <head>
 ${head.join('\n')}
 </head>
@@ -1622,6 +1699,7 @@ ${footer}
   };
 
   for (const e of pages) e.html = renderPage(e);
+  for (const e of locEntries) e.html = renderPage(e);
   const root = { ...rootOf, path: '', depth: 0, html: renderPage(rootOf, { isRoot: true }) };
 
   // ---- 404 (served at any depth by hosts, so links are root-absolute under basePath)
@@ -1636,7 +1714,7 @@ ${footer}
   // ---- sitemap with hreflang alternates
   const today = new Date().toISOString().slice(0, 10);
   const urls = [];
-  for (const p of spec.pages) for (const l of shownLocales) urls.push(`<url><loc>${esc(abs(pagePath(p, l.code)))}</loc><lastmod>${today}</lastmod>${shownLocales.map(o => `<xhtml:link rel="alternate" hreflang="${o.tag || o.code}" href="${esc(abs(pagePath(p, o.code)))}"/>`).join('')}<xhtml:link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, effectiveDefault)))}"/></url>`);
+  for (const p of [...spec.pages, ...locPages]) for (const l of shownLocales) urls.push(`<url><loc>${esc(abs(pagePath(p, l.code)))}</loc><lastmod>${today}</lastmod>${shownLocales.map(o => `<xhtml:link rel="alternate" hreflang="${o.tag || o.code}" href="${esc(abs(pagePath(p, o.code)))}"/>`).join('')}<xhtml:link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, effectiveDefault)))}"/></url>`);
   const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${urls.join('\n')}\n</urlset>\n`;
   const robots = spec.noindex ? `User-agent: *\nDisallow: /\n` : `User-agent: *\nAllow: /\n\nSitemap: ${spec.baseUrl}/sitemap.xml\n`;
 
@@ -1660,7 +1738,7 @@ ${footer}
     }
   }
   const redirects = aliases.map(a => `/${encPath(a.path)} /${encPath(a.to)} 301`).join('\n');
-  return { pages, root, notFound, sitemap, robots, pagePath, aliases, redirects };
+  return { pages, locationPages: locEntries, root, notFound, sitemap, robots, pagePath, aliases, redirects };
 }
 
 function faviconSvg(name, palette) {
@@ -1738,7 +1816,7 @@ export const CLAIMS = {
   'svc:lab': /\b(lab tests?|laboratory|analyses|analisis clinicos)\b/u,
   'svc:vaccines': /\b(vaccinations?|vaccines?|vacunas?)\b/u,
 };
-const CLAIM_SKIP = new Set(['englishForNow', 'mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social', 'emergency', 'machineTranslationLater']);
+const CLAIM_SKIP = new Set(['aliases', 'reviewNote', 'englishForNow', 'mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social', 'emergency', 'machineTranslationLater']);
 const foldClaim = t => String(t).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[’]/g, "'");
 /** The claim keys a piece of text makes. */
 export function claimsIn(text) {
@@ -1825,10 +1903,10 @@ function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.loca
   const allWords = fs => (fs.length === 1 && fs[0] === '*');
   for (const x of single) add(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`,
     allWords(x.fields) ? `${x.label ? `"${x.label}": all the details are samples` : 'All the details here are samples'} we filled in. Change them, or press Confirm in the Review list if they are true for your business.`
-      : `${x.label ? `"${x.label}": the ` : 'The '}${fieldWords(x.fields)} ${x.fields.length > 1 ? 'are samples' : 'is a sample'} we filled in. Change ${x.fields.length > 1 ? 'them' : 'it'}, or press Confirm in the Review list if ${x.fields.length > 1 ? 'they are' : 'it is'} true for your business.`,
+      : `${x.label ? `"${x.label}": the ` : 'The '}${fieldWords(x.fields)} ${x.fields.length > 1 ? 'are samples' : 'is a sample'} we filled in.${REVIEW_NOTES[x.note] ? ` ${REVIEW_NOTES[x.note]}` : ''} Change ${x.fields.length > 1 ? 'them' : 'it'}, or press Confirm in the Review list if ${x.fields.length > 1 ? 'they are' : 'it is'} true for your business.`,
     { kind: 'placeholder', path: x.path, fields: x.fields });
-  for (const g of groups) add(`${g.list}: ${FIELD_LABEL[g.field] || g.field} is a sample value the brief did not give on ${g.items.length} items (${g.items.map(x => x.label || x.path).join(', ')}). Fix: edit them in the Site CMS, or press "Confirm all" on that line of the Review list if the sample is true for every one of them.`,
-    `The ${fieldWords([g.field])} of ${g.items.length} items (${quoteList(g.items.map(x => x.label || 'an item'))}) are samples we filled in. Change them, or press "Confirm all" in the Review list if they are true for every one of them.`,
+  for (const g of groups) add(`${g.list || 'several pages'}: ${FIELD_LABEL[g.field] || g.field} is a sample value the brief did not give on ${g.items.length} items (${g.items.map(x => x.label || x.path).join(', ')}). Fix: edit them in the Site CMS, or press "Confirm all" on that line of the Review list if the sample is true for every one of them.`,
+    `${groupedSampleWords(g.field, g.items.length).replace(/ we filled in\.$/, '')} (${quoteList(g.items.map(x => x.label || 'an item'))}) we filled in. Change them, or press "Confirm all" in the Review list if they are true for every one of them.`,
     { kind: 'placeholder', group: true, list: g.list, field: g.field });
   // round 18: a served locale whose STARTER copy (site-starter-i18n.js) is still English is named with the exact count
   // and every starter key (R18: a Turkish clinic previewed 149 [EN] runs). The brief can opt into publishing them in the
@@ -1950,7 +2028,30 @@ export function groupPlaceholders(list) {
   const grouped = new Set([...by].filter(([, xs]) => xs.length >= PLACEHOLDER_GROUP_MIN).map(([k]) => k));
   const groups = [...grouped].map(k => { const [l, field] = k.split('|'); return { list: l, field, items: by.get(k).map(x => ({ path: x.path, label: x.label })) }; });
   const single = list.map(x => ({ ...x, fields: x.fields.filter(f => !grouped.has(`${listOf(x.path)}|${f}`)) })).filter(x => x.fields.length);
-  return { groups, single };
+  // round 23: what is left, grouped by field across lists and pages (three page descriptions are one line); an entry
+  // with a review note (the privacy text) stays on its own so its advice is read
+  const cross = crossGroupPlaceholders(single.filter(x => !x.note));
+  if (!cross.groups.length) return { groups, single };
+  const taken = new Map();
+  for (const g of cross.groups) for (const x of g.items) { if (!taken.has(x)) taken.set(x, new Set()); taken.get(x).add(g.field); }
+  return {
+    groups: [...groups, ...cross.groups.map(g => ({ list: null, field: g.field, items: g.items.map(x => ({ path: x.path, label: x.label })) }))],
+    single: single.map(x => (taken.has(x) ? { ...x, fields: x.fields.filter(f => !taken.get(x).has(f)) } : x)).filter(x => x.fields.length),
+  };
+}
+/** Round 23: entries ({ fields }) sharing a field on at least PLACEHOLDER_GROUP_MIN of them → { groups: [{ field, items }] }. */
+export function crossGroupPlaceholders(entries) {
+  const by = new Map();
+  for (const x of entries) for (const f of x.fields || []) { if (!by.has(f)) by.set(f, []); by.get(f).push(x); }
+  return { groups: [...by].filter(([, xs]) => xs.length >= PLACEHOLDER_GROUP_MIN).map(([field, items]) => ({ field, items })) };
+}
+/** Round 23: advice a Review line adds for one sample (spec reviewNote), never shown on a page. */
+export const REVIEW_NOTES = { privacy: 'This text is a starting point: have it reviewed against your own obligations before the site goes live.' };
+/** Round 23: "160 items have sample opening hours we filled in." (R23: "The all details of 8 items", "The description of 4 items … are"). */
+export function groupedSampleWords(field, n) {
+  if (field === '*') return `All the details of ${n} items are samples we filled in.`;
+  const w = (FIELD_LABEL[field] || field).replace(/ \(.*\)$/, '');
+  return `${n} items have ${/[^s]s$/.test(w) ? '' : 'a '}sample ${w} we filled in.`;
 }
 
 /**
@@ -2067,7 +2168,9 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   const { images, notes } = await processImages(spec, refs, { baseDir, outDir, allowPath, sharp });
   const hdr = measureHeader(spec);
   const css = themeCss(palette, scrim, spec.fonts, hdr.collapseAt, hdr.stackBelowPx);
-  const r = render(spec, { images, palette, scrim, css, csp: security.meta, collapseAt: hdr.collapseAt, plainUntranslated: publish && spec.machineTranslationLater === true });
+  // round 23: the shared stylesheet of the location pages, named by its content (cached as immutable under /assets/)
+  const cssHref = `assets/site-${sha8(css)}.css`;
+  const r = render(spec, { images, palette, scrim, css, cssHref, csp: security.meta, collapseAt: hdr.collapseAt, plainUntranslated: publish && spec.machineTranslationLater === true });
 
   const written = [];
   const put = (rel, content) => { const f = join(outDir, rel); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, content); written.push(rel.split(sep).join('/')); };
@@ -2075,6 +2178,8 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   // footer read "0000 000 4 971+")
   const rtlPage = code => RTL.has(String(code || '').split('-')[0]);
   for (const e of r.pages) put(join(e.path, 'index.html'), rtlPage(e.lang) ? bidiIsolate(e.html) : e.html);
+  for (const e of r.locationPages) put(join(e.path, 'index.html'), rtlPage(e.lang) ? bidiIsolate(e.html) : e.html);
+  if (r.locationPages.length) put(cssHref, css);
   put('index.html', rtlPage(spec.defaultLocale) ? bidiIsolate(r.root.html) : r.root.html);
   for (const a of r.aliases) put(join(a.path, 'index.html'), a.html);
   if (r.redirects) put('_redirects', `${r.redirects}\n`);
@@ -2092,7 +2197,7 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
 
   const imageBytes = [...images.values()].reduce((s, im) => s + im.variants.reduce((a, v) => a + v.bytes, 0), 0);
   const report = {
-    ok: true, ms: Date.now() - t0, outDir, pages: r.pages.map(e => ({ id: e.page.id, lang: e.lang, path: e.path || './' })),
+    ok: true, ms: Date.now() - t0, outDir, pages: r.pages.map(e => ({ id: e.page.id, lang: e.lang, path: e.path || './' })), locationPages: r.locationPages.length,
     locales: spec.locales.map(l => l.code), files: written.length + images.size, images: images.size, imageBytes,
     contrast: { adjustments, report: contrastReport, heroScrim: scrim }, notes, warnings, sharp: !!sharp,
     translations: { needsReview: loc.needsReview.length, paths: loc.needsReview.slice(0, 500), needsTranslation: loc.untranslated.length, untranslated: loc.untranslated.slice(0, 500), uiNeedsTranslation: spec.uiNeedsTranslation || [] },
@@ -2354,10 +2459,33 @@ export function medianScores(runs) {
   return Object.fromEntries(keys.map(k => { const v = runs.map(r => r[k]).filter(x => typeof x === 'number').sort((a, b) => a - b); return [k, v[Math.floor((v.length - 1) / 2)]]; }));
 }
 
-function sitePages(dir) {
-  // round 20 review: an old-slug redirect page (data-alias) is not a page of the site; it only forwards to one
-  return listHtml(dir).filter(f => basename(f) !== '404.html' && !/^<!doctype html>\s*<html[^>]*\sdata-alias[\s>]/i.test(readFileSync(f, 'utf8').slice(0, 400))).map(f => '/' + relative(dir, f).split(sep).join('/').replace(/index\.html$/, ''));
+/**
+ * The pages the quality gate checks: every page of the site, except old-slug redirect pages (data-alias) and, round 23,
+ * all but a sample of the location pages (data-location): they are one template filled with each place's facts, so
+ * LOCATION_SAMPLE per language stand for the rest (R23: 480 Nigerian location pages would add an hour of axe and
+ * Lighthouse runs). Returns { pages, location (the sampled ones), locationTotal }.
+ */
+export const LOCATION_SAMPLE = 2;
+export function gatePages(dir) {
+  const pages = [], location = [], per = new Map();
+  let locationTotal = 0;
+  for (const f of listHtml(dir)) {
+    if (basename(f) === '404.html') continue;
+    const head = readFileSync(f, 'utf8').slice(0, 400);
+    // round 20 review: an old-slug redirect page (data-alias) is not a page of the site; it only forwards to one
+    if (/^<!doctype html>\s*<html[^>]*\sdata-alias[\s>]/i.test(head)) continue;
+    const url = '/' + relative(dir, f).split(sep).join('/').replace(/index\.html$/, '');
+    if (/^<!doctype html>\s*<html[^>]*\sdata-location[\s=>]/i.test(head)) {
+      locationTotal++;
+      const lang = url.split('/')[1], n = per.get(lang) || 0;
+      if (n >= LOCATION_SAMPLE) continue;
+      per.set(lang, n + 1); location.push(url);
+    }
+    pages.push(url);
+  }
+  return { pages, location, locationTotal };
 }
+function sitePages(dir) { return gatePages(dir).pages; }
 
 async function launchBrowser() {
   const puppeteer = (await import('puppeteer')).default;
@@ -2449,9 +2577,10 @@ export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: ru
       return to ? posix.normalize(posix.join(p, to)) : p;
     } catch { return p; }
   };
-  const all = pages ? [...new Set(pages.map(unalias))] : sitePages(outDir);
+  const gp = pages ? null : gatePages(outDir);
+  const all = pages ? [...new Set(pages.map(unalias))] : gp.pages;
   const srv = await serveStatic(outDir, { rewriteFrom: baseUrl });
-  const result = { ok: false, origin: srv.origin, rewrittenFrom: baseUrl || null, thresholds, pages: all, axe: null, noJs: null, lighthouse: null, failures: [], at: new Date().toISOString() };
+  const result = { ok: false, origin: srv.origin, rewrittenFrom: baseUrl || null, thresholds, pages: all, ...(gp?.locationTotal ? { locationPages: { total: gp.locationTotal, checked: gp.location } } : {}), axe: null, noJs: null, lighthouse: null, failures: [], at: new Date().toISOString() };
   // round 8: every claim on the site comes from the brief or is a marked sample (claimProblems; site.json holds the spec)
   try { const built = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec; result.claims = claimProblems(built); for (const c of result.claims) result.failures.push(`claim not in the brief: ${c}`); } catch { result.claims = null; }
   let browser;

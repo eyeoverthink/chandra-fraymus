@@ -31,6 +31,7 @@ import { pickZipTable } from './zip-centroids.js';
 import { bidiFields, bidiMessage } from './bidi.js';
 import { siteUrlNormal, siteUrlPlain, siteUrlProblem } from './public-url.js';
 import { foldDigits } from './digits.js';
+import { aliasProblems, placeNameProblems, placeNames } from './city-names.js';
 
 const hashSeed = s => { let h = 2166136261; for (const ch of String(s || '')) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0; return h; };
 
@@ -496,7 +497,7 @@ const CLINIC = {
   privacySlug: T('privacy', 'confidentialite', 'privacidad'),
   privacyDesc: T('How {brand} uses what you send through this website.', 'Comment {brand} utilise ce que vous envoyez via ce site.', 'Cómo usa {brand} lo que envía a través de esta web.'),
   privacySec: T('What we collect and why', 'Ce que nous recueillons et pourquoi', 'Qué recogemos y por qué'),
-  privacyBody: T('The appointment form collects your name, how to reach you and when you would like to come. We use it only to arrange your visit and delete requests that did not lead to a visit after 90 days.\n\nThis page is a starting point. Have it reviewed against your own obligations before the site goes live.', 'Le formulaire de rendez-vous recueille votre nom, vos coordonnées et vos disponibilités. Nous les utilisons uniquement pour organiser votre visite et supprimons après 90 jours les demandes qui n’ont pas abouti.\n\nCette page est un point de départ. Faites-la relire au regard de vos propres obligations avant la mise en ligne.', 'El formulario de citas recoge su nombre, cómo contactarle y cuándo desea venir. Lo usamos solo para organizar su visita y borramos a los 90 días las solicitudes que no terminaron en cita.\n\nEsta página es un punto de partida. Haga que la revisen según sus propias obligaciones antes de publicar la web.'),
+  privacyBody: T('The appointment form collects your name, how to reach you and when you would like to come. We use it only to arrange your visit and delete requests that did not lead to a visit after 90 days.','Le formulaire de rendez-vous recueille votre nom, vos coordonnées et vos disponibilités. Nous les utilisons uniquement pour organiser votre visite et supprimons après 90 jours les demandes qui n’ont pas abouti.','El formulario de citas recoge su nombre, cómo contactarle y cuándo desea venir. Lo usamos solo para organizar su visita y borramos a los 90 días las solicitudes que no terminaron en cita.'),
   // round 7: the emergency line in more languages, so a visitor reads the right number in their own language without
   // a model (de, pt, it, nl written with confidence; ja, tr, sw, vi should be read by a native speaker)
   footerNote: { ...T('If this is an emergency, call {emergency}.', 'En cas d’urgence, appelez le {emergency}.', 'Si es una emergencia, llame al {emergency}.'), de: 'Im Notfall rufen Sie {emergency} an.', pt: 'Em caso de emergência, ligue {emergency}.', it: 'In caso di emergenza, chiami il {emergency}.', nl: 'Bel bij een noodgeval {emergency}.', ja: '緊急の場合は {emergency} に電話してください。', tr: 'Acil bir durumda {emergency} numarasını arayın.', sw: 'Ikiwa ni dharura, piga simu {emergency}.', vi: 'Trong trường hợp khẩn cấp, hãy gọi {emergency}.',
@@ -733,7 +734,8 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const props = (brief.properties || []).map((h, i) => ({ id: slug(h.id || h.name) || `hotel-${i + 1}`, ...h }));
     const group = props.length > 1;
     const cities = props.length ? [...new Set(props.map(h => h.city).filter(Boolean))] : [city].filter(Boolean);
-    const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(cities);
+    // round 23: each language lists the towns by the names given for it (cityNames), else by the one name
+    const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(props.length ? [...new Set(props.map(h => h.cityNames?.[l] || h.city).filter(Boolean))] : cities);
     const perLocale = (p, f) => Object.fromEntries(Object.entries(P(p)).map(([l, s]) => [l, f(s, l)]));
     // one hotel or a group: the copy says which (H = the group's phrase, or the single hotel's when there is one)
     const kind = hotelKind(brief, look.setting), KC = kind ? KINDS[kind] : {};
@@ -749,7 +751,7 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const propItems = [];
     for (const h of props) {
       const ps = propSetting(h);
-      propItems.push({ id: h.id, name: h.name, bookingCode: h.bookingCode || h.id.toUpperCase().slice(0, 12), address: { street: h.street, city: h.city, postalCode: h.postalCode, country: h.country, countryName: Object.fromEntries(codes.map(l => [l, regionName(h.country || 'IT', l)])) }, ...(h.phone ? { phone: h.phone } : {}), ...(h.stars ? { stars: h.stars } : {}), text: briefText(h.text, def, codes) || P(HOSP.propertyText, { city: h.city, rooms: h.rooms || 20 }), ...(h.text ? {} : { placeholder: ['text'] }), image: await img(`hotel-${h.id}`, 'exterior', ps, HOSP.propertyAlt, { city: h.city, scene: SCENE[ps] }, { width: 1600, height: 1200 }, { priority: 2, ...(h.country ? { country: String(h.country).toUpperCase() } : {}) }), cta: { label: P(HOSP.bookHere) } });
+      propItems.push({ id: h.id, name: h.name, bookingCode: h.bookingCode || h.id.toUpperCase().slice(0, 12), ...(h.aliases?.length ? { aliases: h.aliases } : {}), address: { street: h.street, city: h.cityNames || h.city, ...(h.district ? { district: h.districtNames || h.district } : {}), postalCode: h.postalCode, country: h.country, countryName: Object.fromEntries(codes.map(l => [l, regionName(h.country || 'IT', l)])) }, ...(h.phone ? { phone: h.phone } : {}), ...(h.stars ? { stars: h.stars } : {}), text: briefText(h.text, def, codes) || P(HOSP.propertyText, { city: h.city, rooms: h.rooms || 20 }), ...(h.text ? {} : { placeholder: ['text'] }), image: await img(`hotel-${h.id}`, 'exterior', ps, HOSP.propertyAlt, { city: h.city, scene: SCENE[ps] }, { width: 1600, height: 1200 }, { priority: 2, ...(h.country ? { country: String(h.country).toUpperCase() } : {}) }), cta: { label: P(HOSP.bookHere) } });
     }
     const propSec = props.length ? { type: 'properties', title: P(HOSP.hotelsTitle), text: P(HOSP.hotelsText), placeholder: ['text'], tone: 'surface', items: propItems } : null;
     page('home', { title: name, description: perLocale(!group && noCity ? H('homeDescNoCity') : H('homeDesc'), (s, l) => fill(s, { cities: cityList(l) })), sections: [
@@ -799,8 +801,7 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     // no clinics in the brief: the one clinic is the brand at the contact address (never an invented name such as
     // "Main", R6); its hours and services are samples (placeholder) until a person confirms them
     const clinicsIn = ((brief.clinics || []).length ? brief.clinics : [{ invented: true, id: slug(city) || 'clinic', name: '', street: contact.address?.street || '100 Main Street', city: city || 'Springfield', region: contact.address?.region, postalCode: contact.address?.postalCode, country: contact.address?.country, services: ['family', 'vaccines'] }]).map(c => (Array.isArray(c.services) ? { ...c, services: c.services.map(serviceKeyOf) } : c));
-    const cities = [...new Set(clinicsIn.map(c => c.city).filter(Boolean))];
-    const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(cities);
+    const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format([...new Set(clinicsIn.map(c => c.cityNames?.[l] || c.city).filter(Boolean))]);
     const per = (p, vars) => Object.fromEntries(codes.map(l => [l, fill(P(p, vars)[l] ?? '', { cityList: cityList(l), langList: langList(l), visitNew: uiTable(l, brief.ui).visitNew || UI_STRINGS.en.visitNew })]).filter(([, v]) => v));
     // (round 17: the FAQ names the request form's own "new patient" option, {visitNew}, exactly as the form shows it)
     Object.assign(base.brand, { schemaType: 'MedicalOrganization', subline: briefText(brief.brand?.subline, def, codes) || P(CLINIC.subline), tagline: tagline || per(CLINIC.tagline), description: per(CLINIC.description) });
@@ -851,7 +852,7 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
       const brandFirst = String(name).trim().split(/\s+/)[0] || '';
       const carriesBrand = n => { const low = String(n).toLocaleLowerCase(); return !!n && (low.includes(String(name).toLocaleLowerCase()) || (brandFirst.length >= 3 && (low === brandFirst.toLocaleLowerCase() || low.startsWith(`${brandFirst.toLocaleLowerCase()} `)))); };
       const cname = carriesBrand(c.name) ? String(c.name).trim() : `${name} ${c.name || ''}`.trim();
-      clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await clinicImage(c, id, cname), cta: { label: P(CLINIC.hereCta) } });
+      clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.cityNames || c.city, ...(c.district ? { district: c.districtNames || c.district } : {}), region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, ...(c.aliases?.length ? { aliases: c.aliases } : {}), phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await clinicImage(c, id, cname), cta: { label: P(CLINIC.hereCta) } });
     }
     // the country each clinic was given in the brief, so publishProblems can re-run the check on the current clinics
     // (a CMS edit, a clinic added later) without mistaking the address default ('US') for a resolved country
@@ -896,7 +897,10 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     page('clinics', { title: P(CLINIC.findClinic), navLabel: P(T('Clinics', 'Centres', 'Clínicas')), slug: P(CLINIC.findSlug), description: P(findDesc), sections: [{ type: 'hero', title: P(CLINIC.findClinic) }, { type: 'clinicFinder', title: P(CLINIC.ourClinics), nearby: brief.zipSort === false || brief.nearby === false ? undefined : (brief.zipTable ? { table: brief.zipTable } : true), items: clinics }] });
     page('providers', { title: P(CLINIC.clinicians), navLabel: P(T('Clinicians', 'Praticiens', 'Profesionales')), slug: P(CLINIC.cliniciansSlug), description: P(CLINIC.cliniciansDesc), sections: [{ type: 'hero', title: P(CLINIC.clinicians) }, { type: 'providers', title: P(CLINIC.team), items: providers }] });
     page('request', { title: P(CLINIC.request), nav: false, slug: P(CLINIC.requestSlug), description: P(CLINIC.requestDesc), placeholder: ['description'], sections: [{ type: 'hero', title: P(CLINIC.request) }, { type: 'requestForm', title: P(CLINIC.requestSec), text: P(CLINIC.requestText), action: brief.requestUrl || 'https://scheduling.example.com/request', fields: ['name', 'phone', 'email', 'contactMethod', 'clinic', ...(providers.length ? ['provider'] : []), 'visitType', 'preferredDate', 'preferredTime'], notice: withEmergency(CLINIC.notice), placeholder: ['notice'], consent: P(CLINIC.consent), privacy: { page: 'privacy', label: P(CLINIC.privacyTitle) } }] });
-    page('privacy', { title: P(CLINIC.privacyTitle), slug: P(CLINIC.privacySlug), nav: false, description: P(CLINIC.privacyDesc), sections: [{ type: 'hero', title: P(CLINIC.privacyTitle) }, { type: 'intro', title: P(CLINIC.privacySec), body: P(CLINIC.privacyBody), placeholder: ['body'] }] });
+    page('privacy', { title: P(CLINIC.privacyTitle), slug: P(CLINIC.privacySlug), nav: false, description: P(CLINIC.privacyDesc), sections: [{ type: 'hero', title: P(CLINIC.privacyTitle) }, { type: 'intro', title: P(CLINIC.privacySec), body: P(CLINIC.privacyBody), placeholder: ['body'], reviewNote: 'privacy' }] });
+    // round 23: "this page is a starting point, have it reviewed before the site goes live" was the privacy text's second
+    // paragraph, and it went live once the owner pressed Confirm (R23: on /bn/, /yo/ and /ha/ privacy pages of every
+    // release). It is the Review line's advice now (reviewNote, never rendered), and it goes with the line on Confirm.
     // a clinic site with no clinics page lists them nowhere: keep the finder whenever providers name clinics
     if (!want.has('clinics') && providers.some(v => v.clinic)) for (const v of providers) delete v.clinic;
   }
@@ -1071,6 +1075,17 @@ export function plainBriefProblem(x) {
   const site = /^siteUrl (".*?"): siteUrl/.exec(t);
   if (site) { let u = ''; try { u = JSON.parse(site[1]); } catch { /* keep empty */ } return `The site address cannot be used: ${siteUrlPlain(u) || 'it is not a public secure (https) web address'}. Enter the address your site will live at (it starts with https://), or leave it empty and set it later in Site settings.`; }
   if (/hidden character/.test(t)) return t;
+  // round 23: a town or district per language, or other names, that cannot be read (R23: a raw TypeError)
+  const place = /^(clinics|properties)\[\d+\] (".*?"): (city|district|aliases) \((\w+)\)/.exec(t);
+  if (place) {
+    let who = ''; try { who = JSON.parse(place[2]); } catch { /* keep empty */ }
+    const of = `the ${place[1] === 'clinics' ? 'clinic' : 'hotel'} "${who}"`;
+    if (place[3] === 'aliases') return `The other names of ${of} must be a list of names (at most 20, each up to 80 characters), for example Chittagong for Chattogram.`;
+    const what = place[3] === 'city' ? 'town' : 'district';
+    if (place[4] === 'tooLong') return `The ${what} of ${of} is too long: 80 characters at most.`;
+    if (place[4] === 'empty') return `The ${what} of ${of} has an empty name. Type the name, or leave that language out.`;
+    return `The ${what} of ${of} must be written as one name, or as one name for each language of the site (for example Dhaka in English and ঢাকা in Bangla).`;
+  }
   return 'Some details for the site are missing or not valid. Ask your web team to check them.';
 }
 export function briefProblems(brief) {
@@ -1090,7 +1105,31 @@ export function briefProblems(brief) {
   // round 22: the site's public address from the brief wizard (siteUrl); the older baseUrl key is passed through and
   // publishing waits while it is a reserved or placeholder name
   if (brief.siteUrl != null && String(brief.siteUrl).trim() && siteUrlProblem(brief.siteUrl)) p.push(`siteUrl ${JSON.stringify(String(brief.siteUrl).slice(0, 200))}: ${siteUrlProblem(brief.siteUrl)}`);
+  // round 23: a clinic's or hotel's town and district are a name or { <language>: name }, its other names (aliases) a
+  // list of names (R23: city: { bn, en } crashed briefToSpec with "Iterable yielded #<Object> which is not a string")
+  for (const list of ['clinics', 'properties']) if (Array.isArray(brief[list])) brief[list].forEach((c, i) => {
+    if (!isObj(c)) return;
+    const nm = typeof c.name === 'string' ? c.name : isObj(c.name) ? Object.values(c.name).find(x => typeof x === 'string') : null;
+    const who = JSON.stringify(String(nm || c.id || `${list === 'clinics' ? 'clinic' : 'hotel'} ${i + 1}`).slice(0, 80));
+    for (const f of ['city', 'district']) for (const why of placeNameProblems(c[f])) p.push(`${list}[${i}] ${who}: ${f} (${why}) must be a name or { <language>: name } with names up to 80 characters`);
+    for (const why of aliasProblems(c.aliases)) p.push(`${list}[${i}] ${who}: aliases (${why}) must be a list of up to 20 names of up to 80 characters`);
+  });
   return p;
+}
+
+/**
+ * Round 23: a clinic's or hotel's town and district per site language. The starter keeps writing its sentences with the
+ * default-language name (city: string); the per-language names travel as cityNames / districtNames (null when every
+ * language has the same name), names given for languages the site does not have join the other names (aliases).
+ */
+function placeNamesInBrief(brief, codes, def) {
+  const one = c => {
+    if (!isObj(c)) return c;
+    const city = placeNames(c.city, codes, def), district = placeNames(c.district, codes, def);
+    const aliases = [...new Set([...(c.aliases || []), ...city.extra, ...district.extra].map(x => String(x).trim()).filter(Boolean))];
+    return { ...c, city: city.text, ...(city.names ? { cityNames: city.names } : {}), ...(c.district != null ? { district: district.text } : {}), ...(district.names ? { districtNames: district.names } : {}), ...(aliases.length ? { aliases } : { aliases: undefined }) };
+  };
+  return { ...brief, ...(Array.isArray(brief.clinics) ? { clinics: brief.clinics.map(one) } : {}), ...(Array.isArray(brief.properties) ? { properties: brief.properties.map(one) } : {}) };
 }
 
 /**
@@ -1139,6 +1178,7 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   const locales = (brief.locales?.length ? brief.locales : ['en']).map(l => (typeof l === 'string' ? l.toLowerCase() : { ...l, code: String(l.code).toLowerCase() }));
   const codes = locales.map(l => String(typeof l === 'string' ? l : l.code).toLowerCase());
   const def = String(brief.defaultLocale || codes[0]).toLowerCase();
+  brief = placeNamesInBrief(brief, codes, def);
   // round 6: the model runs by default when one answers (useModel 'auto'); with none, strings stay marked [EN] and
   // publishing waits for a person. 'auto' only probes when the site has a locale the starters cannot write.
   let auto = false;

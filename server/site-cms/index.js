@@ -23,11 +23,12 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, r
 import { extname, join, relative, resolve, isAbsolute } from 'node:path';
 import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
-import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, eachLocalised, emergencyCheckOf, englishForNowOf, FIELD_LABELS, formTargets, hiddenLocalesOf, isUntranslated, ownerProblems, placeholderImages, runQualityGate, SECTION_TYPES, UI_STRINGS, uiTable } from '../media/site-builder.js';
+import { buildSite, cellText, crossGroupPlaceholders, DEFAULT_SECTION_ID, defaultClinicSpec, eachLocalised, emergencyCheckOf, englishForNowOf, FIELD_LABELS, formTargets, groupedSampleWords, hiddenLocalesOf, isUntranslated, ownerProblems, placeholderImages, REVIEW_NOTES, runQualityGate, SECTION_TYPES, UI_STRINGS, uiTable } from '../media/site-builder.js';
 import { BUILDER_WRITTEN_LOCALES } from '../media/site-ui-strings.js';
 import { bidiControlIn, bidiFields, bidiMessage, codePointOf } from '../media/bidi.js';
 import { isPlaceholderHost, placeholderHostsIn, publicUrlPlain, publicUrlProblem, siteUrlNormal, siteUrlPlain } from '../media/public-url.js';
 import { foldDigits } from '../media/digits.js';
+import { aliasProblems, ALIASES_MAX, PLACE_NAME_MAX, placeNameProblems } from '../media/city-names.js';
 import { parseCsv, parseXliff, toCsv, toXliff, TranslationFileError } from './translations.js';
 import { withSitesSandbox } from '../sites-sandbox.js';
 import { validateImage } from '../image-validation.js';
@@ -172,7 +173,7 @@ function reviewList(slug) {
     if (typeof node.text === 'string' && node.needsTranslation === true) return out.push({ ...where, path, kind: 'translate', from: node.from || null, text: node.text.slice(0, 300) });
     if (typeof node.text === 'string' && node.needsReview === true) return out.push({ ...where, path, kind: 'review' });
     const f = placeholderFields(node);
-    if (f.length) out.push({ ...where, path, kind: 'placeholder', fields: f, label: first(node.title) || first(node.name) || first(node.q) || node.id || '' });
+    if (f.length) out.push({ ...where, path, kind: 'placeholder', fields: f, label: first(node.title) || first(node.name) || first(node.q) || node.id || '', ...(typeof node.reviewNote === 'string' ? { note: node.reviewNote } : {}) });
     for (const [k, v] of Object.entries(node)) if (k !== 'ui' && v && typeof v === 'object') walk(v, path ? `${path}.${k}` : k, where);
   };
   for (const c of COLLECTIONS) for (const it of items(slug, c)) walk(it.data, '', { collection: c, id: it.id });
@@ -219,6 +220,21 @@ function reviewList(slug) {
     out.push({ collection: 'site', id: slug, path: `language.${l}`, kind: 'language', locale: l, englishForNow: true, blocking: false,
       message: `${langEn(l)} is published in English for now (your choice${rec.by ? `, recorded by ${rec.by}` : ''}${rec.at ? ` on ${new Date(rec.at).toISOString().slice(0, 10)}` : ''}). Those pages stay out of the language menu until every text is translated.` });
   }
+  // round 23: a language with many texts still to translate is one line, not one per text (R23: Nigeria's first list
+  // had 1,379 lines, 681 starter phrases × 2 languages). The language line (translation file, or "Publish in English
+  // for now") carries how many and a sample of them, each with its place, so one can still be typed in the editor.
+  const lineLocale = r => String(r.locale || /\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)$/.exec(r.path || '')?.[1] || '').toLowerCase();
+  const toFold = new Map();
+  for (const r of out) if (r.kind === 'translate') { const l = lineLocale(r); if (!toFold.has(l)) toFold.set(l, []); toFold.get(l).push(r); }
+  const folded = new Set();
+  for (const [l, rs] of toFold) {
+    const line = rs.length > TRANSLATE_LINES_MAX && out.find(r => r.kind === 'language' && String(r.locale).toLowerCase() === l);
+    if (!line) continue;
+    line.texts = rs.slice(0, 50).map(r => ({ collection: r.collection, id: r.id, path: r.path, text: r.text, from: r.from }));
+    line.textCount = rs.length;
+    folded.add(l);
+  }
+  if (folded.size) out.splice(0, out.length, ...out.filter(r => !((r.kind === 'translate' || r.kind === 'ui') && folded.has(lineLocale(r)))));
   // photos first: while the site still shows generated placeholder art, "add real photos" heads the list (it changes
   // the look more than anything else on it); it names where the placeholders are. Not a publish blocker.
   const pics = placeholderImages(spec);
@@ -283,9 +299,10 @@ function reviewMessage(r) {
     case 'photos': return `${r.label}.`;
     case 'placeholder': {
       const fields = andEn((r.fields || []).map(fieldEn));
-      if (r.group) return `The ${fields} of ${r.items.length} items are samples we filled in. Change them, or press "Confirm all ${r.items.length}" if they are true for every one of them.`;
+      // round 23 (R23: "The all details of 8 items …", "The description of 4 items … are"): the count is the subject
+      if (r.group) return `${groupedSampleWords(r.field, r.items.length)} Change them, or press "Confirm all ${r.items.length}" if they are true for every one of them.`;
       const many = (r.fields || []).length > 1 || r.fields?.[0] === '*';
-      return `${r.label ? `"${String(r.label).slice(0, 80)}": the ` : 'The '}${fields} ${many ? 'are samples' : 'is a sample'} we filled in. Change ${many ? 'them' : 'it'}, or press Confirm if ${many ? 'they are' : 'it is'} true for your business.`;
+      return `${r.label ? `"${String(r.label).slice(0, 80)}": the ` : 'The '}${fields} ${many ? 'are samples' : 'is a sample'} we filled in.${REVIEW_NOTES[r.note] ? ` ${REVIEW_NOTES[r.note]}` : ''} Change ${many ? 'them' : 'it'}, or press Confirm if ${many ? 'they are' : 'it is'} true for your business.`;
     }
     case 'translate': return `Not yet in ${lang}: "${String(r.text || '').slice(0, 80)}" is shown in ${r.from ? langEn(r.from) : 'another language'} for now. Type the ${lang} text in the editor.`;
     case 'ui': return `The ${lang} pages still have their menu, buttons and form labels in English. Add the ${lang} wording for them.`;
@@ -301,6 +318,8 @@ function reviewMessage(r) {
  * Items in a collection group by collection and path; the base spec's list items by their list.
  */
 const REVIEW_GROUP_MIN = 3;
+// round 23: past this many untranslated texts in one language, the Review list shows them as that language's one line
+const TRANSLATE_LINES_MAX = 12;
 function groupReview(out) {
   const listOf = path => { const m = /^(.*)\[\d+\]$/.exec(path || ''); return m ? m[1] : null; };
   // a list item (path ending in [n]) groups with its siblings in the same document; a whole collection item (path '')
@@ -309,7 +328,7 @@ function groupReview(out) {
   const by = new Map();
   for (const r of out) if (r.kind === 'placeholder') for (const f of r.fields) { const k = keyOf(r, f); if (k == null) continue; if (!by.has(k)) by.set(k, []); by.get(k).push(r); }
   const big = [...by].filter(([, rs]) => rs.length >= REVIEW_GROUP_MIN);
-  if (!big.length) return out;
+  if (!big.length) return crossGroup(out);
   const taken = new Set(big.map(([k]) => k));
   const kept = [];
   for (const r of out) {
@@ -321,6 +340,33 @@ function groupReview(out) {
     const field = k.slice(k.lastIndexOf('|') + 1);
     const items = rs.map(r => ({ collection: r.collection, id: r.id, path: r.path, label: r.label }));
     kept.push({ collection: rs[0].collection, id: listOf(rs[0].path) != null ? rs[0].id : null, path: listOf(rs[0].path) ?? rs[0].path, kind: 'placeholder', group: true, field, fields: [field], items, label: `${items.length} items: ${items.map(x => x.label || x.id).join(', ')}` });
+  }
+  out.splice(0, out.length, ...kept);
+  crossGroup(out);
+  return out;
+}
+
+/**
+ * Round 23: the same sample field left on items of different pages and collections (three page descriptions, say)
+ * becomes one "Confirm all" line too, the way publishing groups them (crossGroupPlaceholders). A line with a review
+ * note (the privacy text's "have it reviewed") stays on its own, so its advice is read.
+ */
+function crossGroup(out) {
+  const singles = out.filter(r => r.kind === 'placeholder' && !r.group && !r.note);
+  const { groups } = crossGroupPlaceholders(singles.map((r, i) => ({ i, fields: r.fields })));
+  if (!groups.length) return out;
+  const drop = new Map();
+  for (const g of groups) for (const x of g.items) { if (!drop.has(x.i)) drop.set(x.i, new Set()); drop.get(x.i).add(g.field); }
+  const kept = [];
+  for (const r of out) {
+    const i = singles.indexOf(r);
+    if (i < 0 || !drop.has(i)) { kept.push(r); continue; }
+    const rest = r.fields.filter(f => !drop.get(i).has(f));
+    if (rest.length) kept.push({ ...r, fields: rest });
+  }
+  for (const g of groups) {
+    const items = g.items.map(x => ({ collection: singles[x.i].collection, id: singles[x.i].id, path: singles[x.i].path, label: singles[x.i].label }));
+    kept.push({ collection: null, id: null, path: null, kind: 'placeholder', group: true, cross: true, field: g.field, fields: [g.field], items, label: `${items.length} items: ${items.map(x => x.label || x.id).join(', ')}` });
   }
   out.splice(0, out.length, ...kept);
   return out;
@@ -861,6 +907,16 @@ function validateItem(collection, data) {
     if (!first(data.name)) p.push('a clinic needs a name');
     if (!data.address?.street || !data.address?.city) p.push('a clinic needs a street address and a city');
   }
+  // round 23: the town and district are a name, or one name per language; other names are a list of names
+  if (collection === 'clinics' || collection === 'properties') {
+    const what = collection === 'clinics' ? 'clinic' : 'hotel';
+    for (const [f, word] of [['city', 'town'], ['district', 'district']]) {
+      const why = placeNameProblems(data.address?.[f]);
+      if (why.includes('tooLong')) p.push(`the ${what}'s ${word} is too long (80 characters at most)`);
+      else if (why.length) p.push(`the ${what}'s ${word} must be a name, or one name for each language of the site`);
+    }
+    if (aliasProblems(data.aliases).length) p.push(`the ${what}'s other names must be a list of names (at most ${ALIASES_MAX}, each up to ${PLACE_NAME_MAX} characters)`);
+  }
   if ((collection === 'providers' || collection === 'properties') && !first(data.name)) p.push(`a ${collection === 'providers' ? 'provider' : 'property'} needs a name`);
   if (collection === 'pages') {
     if (!first(data.title)) p.push('a page needs a title');
@@ -873,6 +929,27 @@ function validateItem(collection, data) {
   return p;
 }
 
+/**
+ * Round 23: a town or district typed for one language only keeps the name it had in the other languages (the clinic
+ * editor has one City field per site language); one name for every language is stored as a plain name. Other names
+ * are trimmed, emptied ones dropped.
+ */
+function settlePlaceNames(data, was, codes) {
+  const out = { ...data, address: data.address ? { ...data.address } : data.address };
+  for (const f of ['city', 'district']) {
+    const v = out.address?.[f];
+    if (!v || typeof v !== 'object') continue;
+    const old = was?.address?.[f];
+    const given = Object.fromEntries(Object.entries(v).map(([k, x]) => [k.toLowerCase(), String(x).trim()]).filter(([, x]) => x));
+    const fallback = typeof old === 'string' ? old : null;
+    const full = Object.fromEntries(codes.map(l => [l, given[l] || (old && typeof old === 'object' ? cellText(old[l]) : '') || fallback || Object.values(given)[0]]));
+    for (const [k, x] of Object.entries(given)) if (!codes.includes(k)) full[k] = x;   // a language the site may add later
+    out.address[f] = new Set(Object.values(full)).size === 1 && Object.keys(full).every(k => codes.includes(k)) ? Object.values(full)[0] : full;
+  }
+  if (Array.isArray(out.aliases)) { const a = [...new Set(out.aliases.map(x => String(x).trim()).filter(Boolean))]; if (a.length) out.aliases = a; else delete out.aliases; }
+  return out;
+}
+
 /** Create or replace one item. The id in the URL wins over data.id. */
 export function saveItem(slug, collection, id, data, { by = 'staff', position = null } = {}) {
   const r = siteRow(slug);
@@ -882,10 +959,11 @@ export function saveItem(slug, collection, id, data, { by = 'staff', position = 
   data = foldNumberFields(data);   // round 22: phone, postcode, hours and prices in ASCII digits
   const problems = validateItem(collection, data);
   if (problems.length) throw err(problems.join('; '));
+  const existing = db.prepare('SELECT position, data FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, id);
+  if (collection === 'clinics' || collection === 'properties') data = settlePlaceNames(data, existing ? JSON.parse(existing.data) : null, localesOf(r));
   const row = { ...data, id };
   if (collection === 'pages') ensureSectionIds(row);
   const t = Date.now();
-  const existing = db.prepare('SELECT position, data FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, id);
   if (existing) settlePlaceholders(JSON.parse(existing.data), row);
   const pos = position ?? existing?.position ?? ((db.prepare('SELECT MAX(position) m FROM site_cms_items WHERE site = ? AND collection = ?').get(r.slug, collection)?.m ?? -1) + 1);
   db.prepare(`INSERT INTO site_cms_items (site, collection, id, data, position, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?)
