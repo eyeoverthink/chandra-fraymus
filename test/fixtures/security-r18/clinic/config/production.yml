@@ -1,0 +1,6 @@
+database:
+  host: db.internal
+  user: kestrel
+  password: Tr1ageR00m!2026
+smtp:
+  password: ${SMTP_PASSWORD}

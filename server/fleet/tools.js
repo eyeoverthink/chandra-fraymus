@@ -665,7 +665,8 @@ export function createFleetTools({ workflowStore }) {
           byRule: r.byRule,
           stats: r.stats,
           notes: r.notes,
-          findings: r.findings.slice(0, 200).map(f => ({ severity: f.severity, rule: f.ruleId, file: f.file, line: f.line, message: f.message })),
+          // likely-safe findings are listed (last), with the reason and the severity before the precision pass
+          findings: r.findings.slice(0, 200).map(f => ({ severity: f.severity, rule: f.ruleId, file: f.file, line: f.line, message: f.message, ...(f.tier ? { tier: f.tier, likelySafeBecause: f.likelySafeBecause, originalSeverity: f.originalSeverity } : {}) })),
           truncated: r.findings.length > 200,
           ...(args.sarif === true ? { sarif: r.sarif } : {}),
         };
