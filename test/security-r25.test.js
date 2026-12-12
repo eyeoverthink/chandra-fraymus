@@ -30,6 +30,10 @@ import { hipaaForScan } from '../server/security/hipaa.js';
 import * as F from '../server/security/findings.js';
 import { installSecurityRoutes } from '../server/security/routes.js';
 import * as M from '../client/src/panels/securityFindings.js';
+// round 29 (ruling 1): a Google sign-off counts only for an account the owner bound to a named person
+const prevSigners29 = process.env.GOOGLE_OIDC_SIGNERS;
+process.env.GOOGLE_OIDC_SIGNERS = 'g-ann=Bound Person g-ann';
+after(() => { if (prevSigners29 === undefined) delete process.env.GOOGLE_OIDC_SIGNERS; else process.env.GOOGLE_OIDC_SIGNERS = prevSigners29; });
 
 const PARENT = process.env.CHANDRA_DATA_DIR || tmpdir();
 mkdirSync(PARENT, { recursive: true });
