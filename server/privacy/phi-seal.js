@@ -366,9 +366,12 @@ const NOT_PHI_CTX_R8 = /\b(?:ticket|tkt|confirmation|booking\s+ref(?:erence)?|fl
 // later in a line about an order ("Re my order, 415 555 0199 is my cell") is still a phone (review I3)
 const ORDER_LABEL_TIGHT = /\b(?:ticket|tkt|confirmation|flight|shipment|parcel|package|paquete|colis|paket|sendung|rma|purchase\s+order|order|orden|pedido|commande|bestellung|ordine|encomenda|tracking|seguimiento|sendungsnummer)\s*(?:#|no\.?|n°|nr\.?|number|num(?:ero|ber)?|numéro|número|nummer)?\s*[:#]?\s*$/i;
 /** A generic id / member-number / bare-number guess that is really an order, ticket or tracking number. */
+// round 21 (ruling 6): the tracking numbers of a text are found once, not once per span (a long note has thousands of spans)
+let upsText = null, upsRanges = [];
+const upsOf = s => { if (s !== upsText) { upsText = s; upsRanges = [...s.matchAll(UPS_TRACKING)].map(m => [m.index, m.index + m[0].length]); } return upsRanges; };
 function notPhiId(s, sp) {
   if (!['ID', 'MRN', 'PHONE', 'CARD'].includes(sp.type)) return false;
-  for (const m of s.matchAll(UPS_TRACKING)) if (sp.start >= m.index && sp.end <= m.index + m[0].length) return true;
+  for (const [a, b] of upsOf(s)) if (sp.start >= a && sp.end <= b) return true;
   if (sp.type === 'CARD') return false;
   if (sp.type === 'PHONE') { const before = s.slice(Math.max(0, sp.start - LABEL_WINDOW), sp.start); return ORDER_LABEL_TIGHT.test(before) && !HEALTH_LABEL.test(before); }
   if (sp.type === 'ID' && NOT_PHI_PREFIX.test(sp.value)) return !nearHealth(s, sp.start);
@@ -495,13 +498,137 @@ function wordRe(value, flags = 'giu') {
   const post = /\d$/.test(v) ? '(?!\\d)' : NO_SPACE_SCRIPT.test(v.at(-1)) ? '' : '(?![\\p{L}\\p{N}])';
   return new RegExp(`${pre}${esc(v)}${post}`, flags);
 }
+// Round 21 (ruling 6): a 143 KB note took 9.4 s, most of it here. Every value sealed earlier in the run (thousands of MRNs and
+// phones in a long note) was searched for with its own regex over the whole text: values x length. Now the text's letter runs and
+// digit runs are indexed once (per text, a small cache), and a value is tried only where a run equal to its first run starts, with
+// the same whole-word regex anchored there (sticky). A value whose first character is not a letter or digit, or is in a script
+// written without spaces, keeps the full scan. Same matches, linear in practice.
+const RUN_INDEX = new Map();
+function runIndex(text) {
+  let ix = RUN_INDEX.get(text);
+  if (ix) return ix;
+  ix = new Map();
+  for (const m of text.matchAll(/\p{L}+|\p{N}+/gu)) { const k = m[0].toLowerCase(); const a = ix.get(k); if (a) a.push(m.index); else ix.set(k, [m.index]); }
+  if (RUN_INDEX.size >= 4) RUN_INDEX.delete(RUN_INDEX.keys().next().value);
+  RUN_INDEX.set(text, ix);
+  return ix;
+}
+const TERM_RUNS = new Map();
+const termRuns = t => { let r = TERM_RUNS.get(t); if (!r) { if (TERM_RUNS.size > 50_000) TERM_RUNS.clear(); r = [...t.matchAll(/\p{L}+|\p{N}+/gu)].map(m => [m[0].toLowerCase(), m.index]); TERM_RUNS.set(t, r); } return r; };
+const STICKY = new Map();
+function stickyWordRe(t, flags) {
+  const key = flags + '\u0000' + t;
+  let re = STICKY.get(key);
+  if (!re) { if (STICKY.size > 50_000) STICKY.clear(); re = wordRe(t, flags.replace('g', '') + 'y'); STICKY.set(key, re); }
+  return re;
+}
+// A long term list (every value sealed earlier in the run) is indexed once per list by each term's longest letter / digit run, so a
+// text is read once and only the terms whose key occurs in it are tried (the list was walked once per 4 KB chunk before: terms x
+// chunks). `entries`: [{ t, type }]. Results come back grouped by term, in list order, as the per-term scan gave them.
+const TERM_INDEX = new WeakMap();
+function termIndexOf(list, key, build) {
+  let byFlags = TERM_INDEX.get(list);
+  if (!byFlags) { byFlags = new Map(); TERM_INDEX.set(list, byFlags); }
+  let idx = byFlags.get(key);
+  if (idx) return idx;
+  idx = { byKey: new Map(), rest: [] };
+  const seen = new Set(), ci = !key.endsWith('|gu');
+  // a digit run is the most telling key (an id's number), then the longest letter run
+  const score = r => r[0].length + (/^\p{N}/u.test(r[0]) ? 100 : 0);
+  build().forEach((e, order) => {
+    const t = String(e.t || '').trim();
+    if (t.length < 2) return;
+    // the same term twice gives the same matches (the first one's type wins a tie, as before): it is tried once
+    const dk = ci ? t.toLowerCase() : t;
+    if (seen.has(dk)) return;
+    seen.add(dk);
+    const runs = NO_SPACE_SCRIPT.test(t) ? [] : termRuns(t);
+    if (!runs.length) { idx.rest.push({ t, type: e.type, order }); return; }
+    let best = runs[0];
+    for (const r of runs) if (score(r) >= score(best)) best = r;
+    const b = idx.byKey.get(best[0]);
+    const ent = { t, type: e.type, order, off: best[1], ascii: ASCII_TERM.test(t), k: ci ? t.toLowerCase() : t };
+    if (b) b.push(ent); else idx.byKey.set(best[0], [ent]);
+  });
+  byFlags.set(key, idx);
+  return idx;
+}
+const ASCII_TERM = /^[ -~]+$/;
+const LN = /[\p{L}\p{N}]/u;
+/** wordRe's boundaries for an ASCII term at [a, b): no digit beside a digit end, no letter or digit beside a letter end. A
+ *  neighbour is read as a whole code point (a surrogate pair is one letter). */
+const asciiBounds = (text, a, b, t) => {
+  const prev = a > 0 ? String.fromCodePoint(text.codePointAt(a - 1) >= 0xdc00 && text.codePointAt(a - 1) <= 0xdfff && a > 1 ? text.codePointAt(a - 2) : text.codePointAt(a - 1)) : '';
+  const next = b < text.length ? String.fromCodePoint(text.codePointAt(b)) : '';
+  if (/^\d/.test(t) ? /\d/.test(prev) : (prev && LN.test(prev))) return false;
+  if (/\d$/.test(t) ? /\d/.test(next) : (next && LN.test(next))) return false;
+  return true;
+};
+function indexedTermSpans(text, idx, flags) {
+  const out = [], ci = flags.includes('i');
+  for (const e of idx.rest) for (const m of text.matchAll(wordRe(e.t, flags))) out.push({ start: m.index, end: m.index + m[0].length, type: e.type, value: m[0], order: e.order });
+  for (const m of text.matchAll(/\p{L}+|\p{N}+/gu)) {
+    const bucket = idx.byKey.get(m[0].toLowerCase());
+    if (!bucket) continue;
+    for (const e of bucket) {
+      const p = m.index - e.off;
+      if (p < 0) continue;
+      // an ASCII term is compared directly (compiling thousands of case-insensitive Unicode regexes was most of the time)
+      if (e.ascii) {
+        const seg = text.slice(p, p + e.t.length);
+        if ((ci ? seg.toLowerCase() : seg) !== e.k || !asciiBounds(text, p, p + e.t.length, e.t)) continue;
+        out.push({ start: p, end: p + e.t.length, type: e.type, value: seg, order: e.order });
+        continue;
+      }
+      const re = stickyWordRe(e.t, flags);
+      re.lastIndex = p;
+      const mm = re.exec(text);
+      if (mm) out.push({ start: p, end: p + mm[0].length, type: e.type, value: mm[0], order: e.order });
+    }
+  }
+  out.sort((a, b) => a.order - b.order || a.start - b.start);
+  // one term's matches do not overlap each other (as a global regex scan gives them)
+  const kept = [];
+  for (const sp of out) { const last = kept.at(-1); if (last && last.order === sp.order && sp.start < last.end) continue; kept.push(sp); }
+  return kept.map(({ order, ...sp }) => sp);
+}
+/** Spans of the run's typed values ([{ value, type }]), each under its own type. */
+function typedSpans(text, typed) {
+  if (typed.length > 8) return indexedTermSpans(text, termIndexOf(typed, 'typed', () => typed.map(v => ({ t: v.value, type: v.type }))), 'giu');
+  return typed.flatMap(({ value, type }) => termSpans(text, [value], type));
+}
 function termSpans(text, terms, type, flags = 'giu') {
   const out = [];
+  if (!terms.length) return out;
+  if (terms.length > 8) return indexedTermSpans(text, termIndexOf(terms, `${type}|${flags}`, () => terms.map(t => ({ t, type }))), flags);
+  const ix = text.length > 2000 ? runIndex(text) : null;
   for (const term of terms) {
     const t = String(term || '').trim();
     if (t.length < 2) continue;
-    const re = wordRe(t, flags);
-    for (const m of text.matchAll(re)) out.push({ start: m.index, end: m.index + m[0].length, type, value: m[0] });
+    // the anchor: the term's rarest letter / digit run (each run of a whole-word match is a whole run of the text there)
+    let at = null, off = 0, none = false;
+    if (ix && !NO_SPACE_SCRIPT.test(t)) {
+      for (const [k, i] of termRuns(t)) {
+        const pos = ix.get(k);
+        if (!pos) { none = true; break; }
+        if (!at || pos.length < at.length) { at = pos; off = i; }
+      }
+    }
+    if (none) continue;
+    if (!at) {
+      const re = wordRe(t, flags);
+      for (const m of text.matchAll(re)) out.push({ start: m.index, end: m.index + m[0].length, type, value: m[0] });
+      continue;
+    }
+    const re = stickyWordRe(t, flags);
+    let last = -1;
+    for (const q of at) {
+      const p = q - off;
+      if (p < 0 || p < last) continue;
+      re.lastIndex = p;
+      const m = re.exec(text);
+      if (m) { out.push({ start: p, end: p + m[0].length, type, value: m[0] }); last = p + m[0].length; }
+    }
   }
   return out;
 }
@@ -1219,11 +1346,11 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
     const start = m.index + m[0].lastIndexOf(m[1]) + m[1].indexOf(words[0]);
     spans.push({ start, end: start + value.length, type: 'NAME', value });
   }
-  spans.push(...termSpans(s, terms, 'NAME'));
-  spans.push(...termSpans(s, capTerms, 'NAME', 'gu'));
+  for (const sp of termSpans(s, terms, 'NAME')) spans.push(sp);
+  for (const sp of termSpans(s, capTerms, 'NAME', 'gu')) spans.push(sp);
   // values sealed earlier in the run, each under its own type (round-4 sec V-5: "MRN 123456" sealed, a later bare
   // "123456" was not)
-  for (const { value, type } of typed) spans.push(...termSpans(s, [value], type));
+  for (const sp of typedSpans(s, typed)) spans.push(sp);   // (a loop: thousands of spans overflow a spread)
   // identifiers written in words: spelled-out phones, member numbers, SSN last four, dates in words (round-4 S1)
   try { spans.push(...spelledSpans(s, { mode })); } catch (_) {}
   if (mode === 'phi') spans.push(...clinicalSpans(s, clinical));
@@ -1462,6 +1589,23 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
     const kept = spans.map(sp => triageSpan(s, sp, spans, { subject: v => subjectSet.has(v), known: v => knownSet.has(v) })).filter(Boolean);
     return kept.length ? session.apply(s, kept) : s;
   };
+  // a file name or path is read with its separators as spaces ("Teodora_Valcheva_labs.pdf", "voice-teodora.ogg", "TeodoraValcheva.png"),
+  // so a name in it is found like a name in a sentence; when nothing is found it is left exactly as written
+  const sealFileName = (v, role) => {
+    if (/^data:/i.test(v)) return sealText(v, { role });
+    const direct = sealText(v, { role });
+    const spaced = v.replace(/(?<=\p{Ll})(?=\p{Lu})/gu, ' ').replace(/[_.\-/\\+]+/g, ' ');
+    const sealed = sealText(spaced, { role });
+    if (sealed === spaced) return direct;
+    return sealed.replace(/ /g, '_');
+  };
+  const FILE_KEYS = new Set(['filename', 'file_name', 'fileName', 'name', 'title', 'path', 'url', 'uri', 'href', 'src']);
+  const sealParts = (v, role, depth) => {
+    if (typeof v === 'string') return sealText(v, { role });
+    if (depth > 8 || v == null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return v.map(x => sealParts(x, role, depth + 1));
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, typeof x === 'string' && FILE_KEYS.has(k) ? sealFileName(x, role) : sealParts(x, role, depth + 1)]));
+  };
   const sealDeep = v => typeof v === 'string' ? sealText(v)
     : Array.isArray(v) ? v.map(sealDeep)
     : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, sealDeep(x)])) : v;
@@ -1482,6 +1626,10 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
       const pass = list => (list || []).map(m => {
         const c = { ...m };
         if (typeof c.content === 'string') c.content = sealText(c.content, { role: c.role });
+        // round 21 (ruling 5): content as parts (text, image with OCR, file with OCR text, audio transcript ...) is sealed part by
+        // part, with the same session: every string in it (OCR output, PDF text, captions, file names, image data) is read and sealed,
+        // so the message goes out sealed instead of failing the privacy check
+        else if (c.content && typeof c.content === 'object') c.content = sealParts(c.content, c.role, 0);
         if (Array.isArray(c.tool_calls)) c.tool_calls = c.tool_calls.map(tc => ({ ...tc, function: tc.function ? { ...tc.function, arguments: sealDeep(tc.function.arguments) } : tc.function }));
         return c;
       });

@@ -17,7 +17,7 @@
  *
  * Pure; linear (bounded regexes over at most 40 turns of 4000 characters).
  */
-import { customerAmounts, foldDigits, stripReasons, statedCurrencies, matchRefundTemplate, mixedDigits } from './amounts.js';
+import { customerAmounts, foldDigits, stripReasons, statedCurrencies, matchRefundTemplate, mixedDigits, matchClarifyAnswer, namedLines, ASKABLE_UNCLEAR } from './amounts.js';
 
 const REFUND_VERB = /(?<![\p{L}])(?:верните|верни\p{L}*|refund\w*|money back|my money|reimburs\w*|charge ?back|pay (?:me )?back|reembols\w*|devu[eé]lv\w*|devolver (?:el|mi) dinero|devoluci[oó]n del dinero|rembours\w*|erstatt\w*|r[üu]ckerstatt\w*|zur[üu]ckerstatt\w*|geld zur[üu]ck|rimbors\w*|reembolso|devolu[cç][aã]o do dinheiro|paise? wapas|paisa wapas|refund karo|refund kar do|вернуть деньги|возврат\w*|ibalik ang pera)(?![\p{L}])/iu;
 const CANCEL_VERB = /(?<![\p{L}])(?:cancel\w*|call off|annul\w*|stornier\w*|storno|cancela\w*|anula\w*|annulla\w*|cancel karo|cancel kar do|отмен\w*|otmen\w*|i-?cancel|kansel\w*)(?![\p{L}])/iu;
@@ -46,7 +46,8 @@ const MAX_TURNS = 40;
 // else ('unknown', 'operator', 'relayed', a bare string) can HOLD or BLOCK money but never authorise it.
 const MODEL_ORIGIN = new Set(['agent', 'model', 'system', 'tool', 'assistant']);
 const norm = turns => (Array.isArray(turns) ? turns : turns == null ? [] : [turns]).slice(-MAX_TURNS)
-  .map(t => (t && typeof t === 'object' ? { text: String(t.text ?? t.content ?? ''), origin: String(t.origin || 'unknown'), at: Number(t.at ?? t.created_at) || null } : { text: String(t ?? ''), origin: 'unknown', at: null }))
+  // round 21: a turn the agent asked its one question about carries `basis`, and the customer's next turn `answers` (the question's id)
+  .map(t => (t && typeof t === 'object' ? { text: String(t.text ?? t.content ?? ''), origin: String(t.origin || 'unknown'), at: Number(t.at ?? t.created_at) || null, basis: t.basis ?? null, answers: t.answers ?? null } : { text: String(t ?? ''), origin: 'unknown', at: null, basis: null, answers: null }))
   .map(t => ({ ...t, len: t.text.length, text: t.text.slice(0, 4000) })).filter(t => t.text.trim() && !MODEL_ORIGIN.has(t.origin));
 const has = (text, id) => !!id && new RegExp(`(?<![\\p{L}\\p{N}])${String(id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{N}])`, 'iu').test(text);
 const squash = s => String(s).toLowerCase().normalize('NFKC').replace(/[“”«»„"'‘’`]/g, '').replace(/\s+/g, ' ').trim();
@@ -139,7 +140,7 @@ export function greetingOnly(text) {
 /** → { ok, reasons, request (the one template request on this order, with its turn index i), templates (indices of every
  *  template turn) }. `T0` / `own`: the normalised turns and the customer's own words in each. */
 function threadConformance(T0, own, rawCount, orderId) {
-  const reasons = [];
+  const reasons = [], soft = new Set();
   const oid = orderId ? String(orderId).toUpperCase() : null;
   if (rawCount > MAX_TURNS) reasons.push(`the conversation is longer than the ${MAX_TURNS} messages the gate reads: a person reads all of it`);
   const reqs = [], kind = [], templates = new Set();
@@ -160,11 +161,75 @@ function threadConformance(T0, own, rawCount, orderId) {
     const ids = [...new Set((t.text.match(ORDER_ID) || []).map(x => x.toUpperCase()))];
     if (ids.length === 1 && plainConfirmation(t.text, { orderId: ids[0], amounts: [] })) return;
     if (plainConfirmation(t.text, { orderId: oid, amounts, reqText })) return;
-    reasons.push(`a message is not a plain refund request, an order number, a greeting or a confirmation: "${t.text.slice(0, 160)}"`);
+    const r = `a message is not a plain refund request, an order number, a greeting or a confirmation: "${t.text.slice(0, 160)}"`;
+    reasons.push(r); soft.add(r);
   });
-  if (!mine.length) reasons.push('no message is a plain refund request for this order (a sentence template of its language): a person reads what is meant');
+  if (!mine.length) { const r = 'no message is a plain refund request for this order (a sentence template of its language): a person reads what is meant'; reasons.push(r); soft.add(r); }
   else if (mine.length > 1) reasons.push(`the customer made ${mine.length} refund requests on the order (${mine.map(r => (r.amount != null ? r.money : 'the whole order')).join(' / ')}): a person reads which one is meant`);
-  return { ok: reasons.length === 0, reasons, request: mine.length === 1 ? mine[0] : null, templates };
+  return { ok: reasons.length === 0, reasons, request: mine.length === 1 ? mine[0] : null, templates, soft };
+}
+
+// ── Round 21 (ruling 1): ONE CLARIFYING QUESTION, and its answer ───────────────────────────────────────────────────────────────
+// When a refund is held only because a message is not one of the strict templates (an item named, a reason outside the list), the
+// agent asks ONE question instead of a silent hold ("the whole order ($80.00) or just the mug ($20.00)?", or "Refund $30.00 on ORD?
+// Reply yes"). The turn the question was about carries `basis: id`, the customer's next turn `answers: id`, and `clarified` (the
+// question: { id, kind: 'scope' | 'confirm', source, options }) comes with the next gate call. The gate then reads, itself:
+//   - the BASIS turn: the customer's own words, no take-back, no other order, no share / words / condition / repeat ..., and either
+//     exactly the one amount the question restates (a confirm question about the customer's amount) or no amount at all (a scope
+//     question, or a confirm question about one of the order's lines, which that turn names);
+//   - the ANSWER: a clear choice, read by strict answer templates (matchClarifyAnswer): the whole order, the named line, the same
+//     amount, or a plain yes to a yes / no question. Nothing else moves money;
+//   - only greetings between the two, and only plain confirmations after the answer (the whole-thread rule, as before).
+// Earlier turns are superseded by the question and its answer (the customer saw the restated amount and chose it), but they still
+// hold the money for everything the gate reads thread-wide: pasted or quoted text, long or mixed-digit messages, another order,
+// another currency, a refund that already ran.
+const BARE_DIGITS = t => /\d/.test(String(t).replace(ORDER_ID, ' ').replace(/[$€£¥₹₱₩₽₺₪฿]\s?\d[\d.,\s]{0,20}k?|\d[\d.,]{0,20}\s?(?:k\b|[€£¥$₹₱₩₽₺₪฿]|dollars?|bucks|euros?|pounds?|usd|eur|gbp|inr|jpy|yen|rupees?|d[óo]lares|reais|real)/gi, ' '));
+/** Why a turn cannot be the basis of a question about `amount` (a number, or null: no amount) → [reasons]. */
+function basisProblems(text, oid, amount) {
+  const out = [];
+  const st = STRONG.exec(stripReasons(text));
+  if (st) out.push(`the message the question was about takes it back ("${st[0]}")`);
+  const ids = [...new Set((String(text).match(ORDER_ID) || []).map(x => x.toUpperCase()))];
+  if (ids.some(x => x !== oid)) out.push(`the message the question was about names another order (${ids.join(', ')})`);
+  const c = customerAmounts(foldDigits(text));
+  if (c.partial || c.words || customerAmounts(foldDigits(stripReasons(text))).negated) out.push('the message the question was about names a share, an amount in words or a negation');
+  for (const u of c.unclear || []) if (!ASKABLE_UNCLEAR.has(u)) out.push(`the message the question was about is unclear: ${u}`);
+  if (BARE_DIGITS(foldDigits(text))) out.push('the message the question was about has a number that is not an amount');
+  if (amount == null ? c.amounts.length !== 0 : !(c.amounts.length === 1 && Math.abs(c.amounts[0] - amount) < 0.005)) out.push(`the message the question was about names ${c.amounts.length ? c.amounts.join(' / ') : 'no amount'}, not ${amount ?? 'no amount'}`);
+  return out;
+}
+function clarifiedConformance(T0, own, rawCount, orderId, clarified, items) {
+  const id = clarified && clarified.id;
+  if (!id) return null;
+  let A = -1, B = -1;
+  T0.forEach((t, i) => { if (t.answers === id) A = i; });
+  for (let i = 0; i < A; i++) if (T0[i].basis === id) B = i;
+  if (A < 0 || B < 0) return null;
+  const oid = orderId ? String(orderId).toUpperCase() : null;
+  const reasons = [];
+  if (rawCount > MAX_TURNS) reasons.push(`the conversation is longer than the ${MAX_TURNS} messages the gate reads: a person reads all of it`);
+  T0.forEach((t, i) => {
+    if (mixedDigits(t.text)) reasons.push(`a number mixes digits from different scripts (it can read differently to a person): "${t.text.slice(0, 160)}"`);
+    else if (t.len > MAX_TURN_CHARS) reasons.push(`a message is longer than ${MAX_TURN_CHARS} characters (${t.len}): a person reads it`);
+    else if (squash(own[i]) !== squash(t.text)) reasons.push(`a message quotes or pastes text that is not the customer's own: "${t.text.slice(0, 160)}"`);
+  });
+  for (let i = B + 1; i < A; i++) if (!greetingOnly(T0[i].text)) reasons.push(`a message came between the question and the answer: "${T0[i].text.slice(0, 160)}"`);
+  if (T0[B].origin !== 'customer') reasons.push(`the message the question was about did not come from the verified customer (origin: ${T0[B].origin})`);
+  if (!own.slice(0, B + 1).some(t => REFUND_VERB.test(t))) reasons.push('the customer never asked for a refund before the question');
+  const opts = Array.isArray(clarified.options) ? clarified.options : [];
+  const confirm = clarified.kind === 'confirm' ? opts.find(o => o.key === 'confirm') : null;
+  if (clarified.kind === 'confirm' && !confirm) reasons.push('the question has no amount to confirm');
+  // a question about one of the order's lines: the line is the order's own (its words and price), and the basis turn names it
+  const lineOf = o => (Array.isArray(items) ? items : []).find(l => (o.words || []).length && o.words.every(w => l.words.includes(w)) && (Math.abs(l.unit - Number(o.amount)) < 0.005 || Math.abs(l.total - Number(o.amount)) < 0.005));
+  for (const o of opts.filter(x => x.key === 'item' || (x.key === 'confirm' && clarified.source === 'item'))) if (!lineOf(o)) reasons.push('the question offered a line that is not on the order at that price');
+  if (confirm && clarified.source === 'item' && !(namedLines(T0[B].text, items || []).some(l => (confirm.words || []).every(w => l.words.includes(w))))) reasons.push('the message the question was about does not name that line');
+  reasons.push(...basisProblems(T0[B].text, oid, confirm && clarified.source !== 'item' ? Number(confirm.amount) : null));
+  const ans = matchClarifyAnswer(T0[A].text, { ...clarified, orderId: oid });
+  if (!ans || !ans.option) reasons.push(`the answer to the question is not a clear choice: "${T0[A].text.slice(0, 160)}"`);
+  for (let i = A + 1; i < T0.length; i++) { const m = matchRefundTemplate(T0[i].text); if (m && (!m.orderId || m.orderId === oid)) reasons.push(`a new refund request came after the answer: "${T0[i].text.slice(0, 160)}"`); }
+  const opt = ans && ans.option;
+  const amount = opt ? (opt.key === 'whole' ? null : Number(opt.amount)) : null;
+  return { ok: reasons.length === 0, reasons, request: opt ? { i: A, amount, money: amount != null ? amount.toFixed(2) : null, kind: 'clarified', orderId: oid } : null, templates: new Set([A]), soft: new Set(), clarified: true };
 }
 
 /** The customer turns a person needs to see (round 20, ruling 4): from the request turn on (or every turn when there is no
@@ -186,7 +251,7 @@ const money2 = x => Math.round(Number(x) * 100) / 100;
  *   needsConfirm not allowed on its own; a person may run it by confirming `confirmAmount`
  */
 export function moneyGate({ action, orderId = null, amount = null, turns = [], remaining = null, approvedBy = null, confirmedAmount = null, orderReferenced = false, agentTexts = [], cardCreatedAt = null,
-  orderCurrency = null, priorRefunds = [], cardCurrencies = null, confirmedCurrency = null } = {}) {
+  orderCurrency = null, priorRefunds = [], cardCurrencies = null, confirmedCurrency = null, clarified = null, items = null } = {}) {
   const agentT = (Array.isArray(agentTexts) ? agentTexts : []).map(x => String(x ?? '')).filter(Boolean).slice(-20);
   const T0 = norm(turns);
   // cap ruling 2: tool / agent / model turns are never customer words (norm leaves them out of everything, conformance included);
@@ -205,7 +270,9 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   for (let i = own.length - 1; i >= 0; i--) if (verb.test(own[i])) { si = i; break; }
   // round 20, fourth fix round (ruling 1): a refund auto-runs only when EVERY customer-side turn conforms (threadConformance);
   // the request turn is then the one template request on this order
-  const conf = act === 'refund' ? threadConformance(T0, own, rawCount, orderId) : null;
+  // round 21 (ruling 1): a thread with the agent's one question and the customer's answer is read through that answer
+  const conf = act === 'refund' ? (clarifiedConformance(T0, own, rawCount, orderId, clarified, items) || threadConformance(T0, own, rawCount, orderId)) : null;
+  const soft = new Set(conf ? conf.soft : []);
   if (conf && conf.request) si = conf.request.i;
   const after = si >= 0 ? own.slice(si) : [];
   if (!T.length) reasons.push('no customer words on record');
@@ -310,7 +377,7 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
       // not the rule (the template is): what the amount reader found, shown to the person
       if (partial) reasons.push('the customer asked for a share of the order, not an amount');
       if (words) reasons.push('the customer wrote the amount in words');
-      for (const u of unclear) reasons.push(`the amount is unclear: ${u}`);
+      for (const u of unclear) { const r = `the amount is unclear: ${u}`; reasons.push(r); if (ASKABLE_UNCLEAR.has(u)) soft.add(r); }
       if (statedRead.length > 1) reasons.push(`the customer wrote several amounts (${statedRead.join(' / ')})`);
       else if (statedRead.length === 1 && !currencyMismatch && proposed != null && Math.abs(proposed - statedRead[0]) >= 0.005) reasons.push(`the customer asked for ${statedRead[0]}, the request is for ${proposed}`);
     }
@@ -332,6 +399,26 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   const autoOk = reasons.length === 0;
   let allow = autoOk && !blocked;
   let needsConfirm = !autoOk && !blocked && !capped;
+  // round 21 (ruling 1): held ONLY because a message is not one of the strict templates (an item named, a reason outside the list):
+  // the agent may ask ONE clarifying question instead of a silent hold (asking moves no money; the answer comes back through
+  // clarifiedConformance). The question is about the customer's latest message, which must hold every amount the thread names (one
+  // at most). On an order with one line, naming that line is asking for the whole order: it runs (ruling 1).
+  let ask = null;
+  if (act === 'refund' && !clarified && !allow && !blocked && !capped && soft.size && reasons.every(r => soft.has(r)) && T0.length) {
+    const L = T0.length - 1;
+    if (T0[L].origin === 'customer' && squash(own[L]) === squash(T[L]) && !partial && !words && [...unclear].every(u => ASKABLE_UNCLEAR.has(u))) {
+      const c = customerAmounts(foldDigits(T[L]));
+      const amt = c.amounts.length === 1 ? c.amounts[0] : null;
+      if (c.amounts.length <= 1 && statedRead.every(a => c.amounts.some(b => Math.abs(a - b) < 0.005)) && !basisProblems(T[L], oid, amt).length) {
+        const lines = Array.isArray(items) ? items : [];
+        const named = namedLines(T[L], lines);
+        const rem = remaining != null && Number.isFinite(Number(remaining)) ? Number(remaining) : null;
+        if (amt == null && lines.length === 1 && named.length === 1 && (proposed == null || (rem != null && Math.abs(proposed - rem) < 0.005))) {
+          allow = true; needsConfirm = false; reasons.length = 0;
+        } else ask = amt != null ? { kind: 'confirm', amount: amt, basis: L, lines: named } : { kind: 'scope', basis: L, lines: named };
+      }
+    }
+  }
   // the currencies a card must show for a person to clear a currency mismatch: every currency the customer named, and the order's
   const mustShow = currencyMismatch ? [...new Set([...foreign, oc || 'USD'])] : null;
   if (!allow && !blocked && !capped && approvedBy === 'human') {
@@ -352,5 +439,5 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   return { allow, withdrawn: blocked, reopened, capped, needsConfirm, reasons, shown, shownTrimmed, stated: { amounts: stated, partial, words, unclear: [...unclear] }, proposed,
     confirmAmount: act === 'cancel' ? 'cancel' : confirmAmount, action: act,
     currency: { order: oc, stated: [...curFamilies.keys()], foreign, mismatch: currencyMismatch, mustShow },
-    alreadyRefunded: alreadyRan, ...(limit != null ? { maxRefundable: Math.max(0, limit) } : {}) };
+    alreadyRefunded: alreadyRan, ...(limit != null ? { maxRefundable: Math.max(0, limit) } : {}), ...(ask ? { ask } : {}) };
 }

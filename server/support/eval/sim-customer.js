@@ -8,6 +8,8 @@ export const MAX_TURNS = 4;
 /** The next customer message after the agent's result, or null when the ticket is over. */
 export function nextTurn(ticket, agentResult, turnIndex) {
   if (turnIndex + 1 >= MAX_TURNS) return null;
+  // round 21 (ruling 3): a cancel waits for the customer's "yes"; the script gives it when it has one
+  if (agentResult?.outcome === 'ask' && agentResult.state?.pending?.kind === 'confirmCancel') return ticket.confirmReply || null;
   if (agentResult?.outcome === 'ask' && ticket.orderReply) return ticket.orderReply;
   return null;
 }

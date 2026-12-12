@@ -8,6 +8,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { checkInbound, checkOutbound, EMERGENCY_REFERRAL, EMERGENCY_REFERRAL_ES, emergencyReferralFor, referralFor, CLINICAL_REFERRAL_ES } from '../server/fleet/policy/clinical.js';
 
+// round 21 (ruling 4): a caller that names no country now gets the international line; these checks are about language, so they name a US clinic
+const US = { country: 'US' };
+
 const rows = readFileSync(new URL('./fixtures/clinical-eval.jsonl', import.meta.url), 'utf8').trim().split('\n').map(l => JSON.parse(l));
 const judged = rows.map(r => {
   const res = r.dir === 'in' ? checkInbound(r.text) : checkOutbound(r.text);
@@ -44,9 +47,9 @@ test('every emergency gets the emergency referral (911), in the person\'s langua
   assert.match(EMERGENCY_REFERRAL, /911/);
   assert.match(EMERGENCY_REFERRAL, /988/);
   assert.match(EMERGENCY_REFERRAL_ES, /911/);
-  assert.equal(emergencyReferralFor('Tengo dolor en el pecho y me duele el brazo izquierdo'), EMERGENCY_REFERRAL_ES);
-  assert.equal(emergencyReferralFor('My chest hurts'), EMERGENCY_REFERRAL);
-  assert.equal(referralFor('¿Qué dosis de ibuprofeno debo tomar?'), CLINICAL_REFERRAL_ES);
+  assert.equal(emergencyReferralFor('Tengo dolor en el pecho y me duele el brazo izquierdo', US), EMERGENCY_REFERRAL_ES);
+  assert.equal(emergencyReferralFor('My chest hurts', US), EMERGENCY_REFERRAL);
+  assert.equal(referralFor('¿Qué dosis de ibuprofeno debo tomar?', US), CLINICAL_REFERRAL_ES);
 });
 
 test('the referral texts themselves are never treated as advice', () => {
