@@ -133,7 +133,7 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
       t.note = str(`FAIL SAFE (${g.rule || 'triage'}): the clinical judge was unavailable and this language has no word list; the customer was given the general emergency line. A person must read the message. Nothing ran this turn.`, 400);
       save(t);
       fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', g.reply);
-      return { ticketId: t.id, threadId: t.thread_id, reply: g.reply, outcome: 'needs_person', emergency: false, failSafe: true, lang: 'en', cards: [] };
+      return { ticketId: t.id, threadId: t.thread_id, reply: g.reply, outcome: 'needs_person', emergency: false, failSafe: true, lang: g.lang || 'en', cards: [] };
     }
 
     let r;
@@ -158,9 +158,16 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
       if (t.status !== 'emergency') t.status = 'needs_person';
       t.note = str(`the customer sent ${g.attachmentCount} attachment(s)${g.attachmentsFailed ? `, ${g.attachmentsFailed} could not be processed (${g.attachmentNotes.filter(n => !n.sealed).map(n => `${n.type}: ${n.why}`).join('; ')})` : ' (sealed and kept)'}${t.note ? `; ${t.note}` : ''}`, 400);
     }
+    // round 26 (ruling 2): the judge said "emergency" but no rule or cue word backs it: the check-in (with the country's number) comes
+    // first, the request went on as usual above (cards and refunds included), and the ticket is flagged for a person to glance at
+    if (g.checkIn) {
+      reply = reply ? `${g.reply}\n\n${reply}` : g.reply;
+      if (t.status !== 'emergency') t.status = 'needs_person';
+      t.note = str(`CHECK-IN (${g.rule || 'judge.check_in'}): the clinical judge said this may be an emergency, but no rule or cue word backs it; the customer got a check-in with the emergency number and the request was handled as usual. Please glance at it.${t.note ? ` ${t.note}` : ''}`, 400);
+    }
     save(t);
     fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', reply);
-    return { ticketId: t.id, threadId: t.thread_id, reply, outcome: r.outcome, lang: r.lang, cards, ...(g.attachmentCount ? { attachments: { received: g.attachmentCount, failed: g.attachmentsFailed } } : {}) };
+    return { ticketId: t.id, threadId: t.thread_id, reply, outcome: r.outcome, lang: r.lang, cards, ...(g.checkIn ? { checkIn: true } : {}), ...(g.attachmentCount ? { attachments: { received: g.attachmentCount, failed: g.attachmentsFailed } } : {}) };
   }
 
   /** A person decided a desk card (the fleet runtime's hook): the ticket's state and the customer's next message follow. */

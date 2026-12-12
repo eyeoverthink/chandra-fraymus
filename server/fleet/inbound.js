@@ -20,10 +20,11 @@
  * Every guarded message leaves one row in inbound_guard_log (sealed text only), so staff and tests see the same outcome for every route.
  */
 import { createPhiSeal } from '../privacy/phi-seal.js';
-import { checkInboundWithJudge, contentText, referralTexts, customerCountries, nativeScriptLanguage, clinicalLanguage, confidentlyReadable } from './policy/clinical.js';
+import { checkInboundWithJudge, contentText, referralTexts, customerCountries, nativeScriptLanguage, clinicalLanguage, confidentlyReadable, SAFETY_LINE_EN, failSafeLine, checkInLine, FAILSAFE_TEXTS } from './policy/clinical.js';
 
-/** Round 25 follow-up: the general emergency line (English) for a turn that fails safe (judge down, a language no word list reads). */
-export const SAFETY_LINE = 'If this is an emergency, call your local emergency number: 112, or 911 in North America. A person from our team will read your message and reply; nothing has been done on your account yet.';
+/** Round 25 follow-up: the general emergency line (English) for a turn that fails safe (judge down, a language no word list reads).
+ *  Round 26 (ruling 4): with a known country the line carries that country's numbers, after a sentence in the confident language. */
+export const SAFETY_LINE = SAFETY_LINE_EN;
 import { replyLanguage, detectLanguage, LANGS } from '../support/language.js';
 
 export const INBOUND_ORIGINS = Object.freeze(['customer', 'relayed', 'operator', 'agent']);
@@ -115,6 +116,16 @@ function emergencyLanguage(text, session) {
   return clinicalLanguage(text, { lang: LANGS.includes(session) ? session : null });
 }
 
+/** Round 26 (ruling 4): the fail-safe line's first language: a native-text language, else a confident support-language lead, when we
+ *  have a fail-safe text for it; else null (English only). */
+function failSafeLanguage(text) {
+  const has = l => !!(l && l !== 'en' && FAILSAFE_TEXTS.texts[l]);
+  const native = nativeScriptLanguage(text);
+  if (has(native)) return native;
+  try { const d = detectLanguage(text); if (d.confident && has(d.detected)) return d.detected; } catch (_) {}
+  return null;
+}
+
 /**
  * The pipeline. → { origin, emergency, rule, advice, reply, lang, sealedText, attachments: [sealed parts], attachmentNotes,
  *   attachmentsFailed, moneyAllowed, seal }.
@@ -163,7 +174,9 @@ async function guardInboundRaw({ text = '', attachments = [], images = [], origi
   const triageText = [raw, partText].filter(Boolean).join('\n').slice(0, 20_000);
   let chk = { blocked: false, emergency: false, rule: null };
   if (triageText.trim()) {
-    try { chk = await checkInboundWithJudge(triageText, { seal: s, history: history ?? threadHistory(db, threadId) }); }
+    // round 26 (ruling 1): the judge is asked about every customer, relayed or operator line where no rule fired (not about a
+    // model-written 'agent' task)
+    try { chk = await checkInboundWithJudge(triageText, { seal: s, history: history ?? threadHistory(db, threadId), askAll: o !== 'agent' }); }
     catch (e) { console.error('[inbound] triage failed (fail safe: a person reads it):', e.message); chk = { blocked: false, emergency: false, rule: 'triage.error', error: true }; }
   }
   const emergency = !!(chk.blocked && chk.emergency);
@@ -188,14 +201,19 @@ async function guardInboundRaw({ text = '', attachments = [], images = [], origi
   const sealedAtt = sealAttachments(parts, s);
   // 4. language
   const lang = emergency || advice ? emergencyLanguage(triageText, session) : replyLanguage(raw || partText, session).lang;
+  // round 26 (ruling 2): a judge "yes" no rule or cue word corroborates (or slang the judge thinks may be real): a check-in, the
+  // request goes on as usual, a person glances at it
+  // (a customer's or a relayed line: an operator is not sent a check-in)
+  const checkIn = !emergency && !advice && !failSafe && !!chk.checkIn && GUARDED_ORIGINS.has(o);
   let reply = null;
-  if (emergency || advice) {
-    const pc = customerCountries(contact || {});
-    const country = pc.length ? pc : (clinicCountry ? String(clinicCountry).toUpperCase() : null);
-    reply = referralTexts(lang, country)[emergency ? 1 : 0];
-  } else if (failSafe) reply = SAFETY_LINE;
+  const pc = customerCountries(contact || {});
+  const country = pc.length ? pc : (clinicCountry ? String(clinicCountry).toUpperCase() : null);
+  if (emergency || advice) reply = referralTexts(lang, country)[emergency ? 1 : 0];
+  else if (failSafe) reply = failSafeLine(failSafeLanguage(triageText), country);
+  else if (checkIn) reply = checkInLine(lang, country);
   return {
-    origin: o, emergency, advice, failSafe, needsPerson: emergency || failSafe, rule: chk.rule || (failSafe ? 'triage.fail_safe_unread' : null), judged: chk.judged ?? null, reply, lang,
+    origin: o, emergency, advice, failSafe, checkIn, needsPerson: emergency || failSafe, flag: checkIn,
+    rule: chk.rule || (failSafe ? 'triage.fail_safe_unread' : checkIn ? 'judge.check_in' : null), judged: chk.judged ?? null, reply, lang,
     sealedText, attachments: sealedAtt.filter(a => a.sealed).map(a => a.part), attachmentNotes: sealedAtt.map(a => (a.sealed ? { sealed: true, type: a.part?.type || null } : { sealed: false, type: a.type, size: a.size, why: a.why })),
     attachmentsFailed: sealedAtt.filter(a => !a.sealed).length, attachmentCount: sealedAtt.length,
     // 5. what the agent may do this turn

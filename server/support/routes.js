@@ -88,7 +88,14 @@ export function installSupportRoutes(app, deps = {}) {
     const g = await guardInbound({ text: q, origin: 'customer', db: s.db, clinicCountry: process.env.CHANDRA_CLINIC_COUNTRY || null });
     recordInboundGuard(s.db, { route: 'support.answer' }, g);
     if (g.emergency) return res.json({ status: 'emergency', emergency: true, reply: g.reply, lang: g.lang, citations: [] });
-    res.json(await s.answer(g.sealedText, { customerId: req.body?.customerId ? str(req.body.customerId, 120) : null }));
+    // round 26 (ruling 4): the judge-down fail-safe, as on the desk, the fleet and MCP: the safety line, a person reads it, nothing
+    // is answered or remembered this turn
+    if (g.failSafe) return res.json({ status: 'needs_person', emergency: false, failSafe: true, reply: g.reply, lang: g.lang, citations: [] });
+    const out = await s.answer(g.sealedText, { customerId: req.body?.customerId ? str(req.body.customerId, 120) : null });
+    // round 26 (ruling 2): a judge "yes" with nothing to corroborate it: the check-in first, then the answer as usual (the guard log
+    // row carries rule judge.check_in for a person to glance at)
+    if (g.checkIn) return res.json({ ...out, reply: [g.reply, out?.reply].filter(Boolean).join('\n\n'), checkIn: true, flagged: true });
+    res.json(out);
   }));
   // round 22 (ruling 1): the desk on a verified customer channel. Same /api auth as POST /api/fleet/runs (a write needs the `run`
   // scope; unauthenticated loopback only in dev): the authenticated channel names the customer it verified (`customer.id`), exactly
