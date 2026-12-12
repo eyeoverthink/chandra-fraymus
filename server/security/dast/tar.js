@@ -5,7 +5,8 @@
 // .env.example / .sample / .template), private keys, .npmrc / .netrc / .pypirc, .ssh / .aws / .docker / .gnupg
 // folders, and every symbolic link (a link could point anywhere on the host). Entries are sorted, owned by root, mode
 // 0644 / 0755 and dated 0, so the sha256 of the stream (`treeHash`) depends only on paths and contents.
-import { readdirSync, lstatSync, createReadStream } from 'node:fs';
+import { createReadStream } from 'node:fs';
+import { readdir, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -21,16 +22,16 @@ export function skipped(name, isDir) {
   return isEnvFile(name) || SECRET_FILE.test(name);
 }
 
-/** Walk `root`: { files: [{ rel, abs, size }], dirs: [rel], left: { secrets, links } } sorted. Throws past the caps. */
-export function listTree(root) {
+/** Walk `root` (async: a big node_modules never blocks the server): { files, dirs, left, bytes }, sorted. Throws past the caps. */
+export async function listTree(root) {
   const files = [], dirs = [], left = { secrets: 0, links: 0, other: 0 };
   let bytes = 0;
-  const walk = (abs, rel) => {
-    for (const name of readdirSync(abs).sort()) {
+  const walk = async (abs, rel) => {
+    for (const name of (await readdir(abs)).sort()) {
       const a = join(abs, name), r = rel ? `${rel}/${name}` : name;
-      let st; try { st = lstatSync(a); } catch { left.other++; continue; }
+      let st; try { st = await lstat(a); } catch { left.other++; continue; }
       if (st.isSymbolicLink()) { left.links++; continue; }
-      if (st.isDirectory()) { if (skipped(name, true)) { left.secrets++; continue; } dirs.push(r); walk(a, r); continue; }
+      if (st.isDirectory()) { if (skipped(name, true)) { left.secrets++; continue; } dirs.push(r); await walk(a, r); continue; }
       if (!st.isFile()) { left.other++; continue; }
       if (skipped(name, false)) { left.secrets++; continue; }
       files.push({ rel: r, abs: a, size: st.size });
@@ -39,7 +40,7 @@ export function listTree(root) {
       if (bytes > MAX_BYTES) throw Object.assign(new Error('the repo is larger than 2 GiB: too large to copy into the sandbox'), { status: 413 });
     }
   };
-  walk(root, '');
+  await walk(root, '');
   return { files, dirs, left, bytes };
 }
 

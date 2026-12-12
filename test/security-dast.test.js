@@ -243,7 +243,7 @@ test('tar: secrets, .git and symlinks are left out; long paths survive; the stre
   const root = seed({ 'server.js': 'console.log(1)', '.env': 'SECRET=1', '.env.local': 'S=2', '.env.example': 'S=', 'id_rsa': 'k', 'cert.pem': 'p', '.npmrc': '//r/:_authToken=x',
     '.git/config': '[core]', '.ssh/known_hosts': 'h', [deep]: 'module.exports = 1', 'src/a.js': 'a' });
   let linked = false; try { symlinkSync(join(root, 'server.js'), join(root, 'link.js')); linked = true; } catch { /* no symlink rights on this machine */ }
-  const tree = listTree(root);
+  const tree = await listTree(root);
   const collect = async () => { const parts = []; for await (const c of tarStream(tree)) parts.push(Buffer.from(c)); return Buffer.concat(parts); };
   const a = await collect(), b = await collect();
   assert.ok(a.equals(b), 'deterministic');

@@ -102,8 +102,9 @@ export function analyseResponse(raw) {
   out.bytes = Number.isInteger(raw.bytes) ? raw.bytes : body.length;
   out.sha256 = createHash('sha256').update(body).digest('hex');
   if (raw.truncated) out.truncated = true;
+  // only an answer that let the caller in can hand out data; a refusal's body is hashed but not read for PHI
   let types = [];
-  try { types = [...new Set(detectPhi(body.toString('utf8'), { mode: 'phi' }).map(sp => sp.type).filter(t => t !== 'DATE' && t !== 'CLINICAL'))].sort(); } catch { types = []; }
+  if (out.status >= 200 && out.status < 400 && body.length) try { types = [...new Set(detectPhi(body.toString('utf8'), { mode: 'phi' }).map(sp => sp.type).filter(t => t !== 'DATE' && t !== 'CLINICAL'))].sort(); } catch { types = []; }
   out.phi = types;
   return out;
 }

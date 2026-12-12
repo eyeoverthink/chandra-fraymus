@@ -186,11 +186,11 @@ export function createDastDockerRunner({ image, dockerPath = DEFAULT_DOCKER_PATH
       if (!h.available) throw failure('dast_unavailable', h.reason);
       audit.engineId = h.engineId;
       audit.stage = 'copy';
-      const tree = listTree(repoDir);
+      const tree = await listTree(repoDir);
       created = true;                                          // from here on, cleanup is mandatory
       await command(['volume', 'create', '--label', `${DAST_LABEL}=${id}`, volume], remain(15_000));
       await command(['create', '--name', helper, '--label', `${DAST_LABEL}=${id}`, '--pull', 'never', '--network', 'none',
-        '--mount', `type=volume,src=${volume},dst=/app`, '--entrypoint', '/usr/bin/env', image, 'true'], remain(15_000));
+        '--mount', `type=volume,src=${volume},dst=/app,volume-nocopy`, '--entrypoint', '/usr/bin/env', image, 'true'], remain(15_000));
       const cp = await spawnPipe(['cp', '-', `${helper}:/app`], { feed: (stdin) => pipeTar(tree, stdin), timeoutMs: remain() });
       if (cp.code !== 0 || cp.feedError || cp.timedOut) throw failure('dast_copy_failed', `copying the repo into the sandbox volume failed (${cp.timedOut ? 'timeout' : String(cp.feedError?.message || cp.stderr || `exit ${cp.code}`).slice(0, 160)})`);
       audit.treeHash = cp.fed; audit.copied = { files: tree.files.length, bytes: tree.bytes, leftOut: tree.left };

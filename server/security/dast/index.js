@@ -83,7 +83,10 @@ export async function runDynamic(root, { reason, scanId = null, codeHash = null 
       throw err(`the dynamic run failed and was cleaned up${a.cleanup && !a.cleanup.confirmed ? ' (cleanup NOT confirmed: the sandbox is disabled until an operator removes the leftovers and Chandra restarts)' : ''}: ${failed.message}`, failed.code === 'dast_unavailable' ? 503 : 502, { run: getDynamicRun(id) });
     }
     const parsed = parseProbeOutput(out.stdout);
-    const answers = Object.fromEntries(Object.entries(parsed.answers).map(([k, v]) => [k, analyseResponse(v)]));   // bodies dropped here
+    // bodies dropped here; the PHI check is the slow part, so the loop yields to the server every few answers
+    const answers = {};
+    let i = 0;
+    for (const [k, v] of Object.entries(parsed.answers)) { answers[k] = analyseResponse(v); if (++i % 16 === 0) await new Promise(res => setImmediate(res)); }
     const runFailed = out.termination === 'app-exited' ? `the app exited (code ${out.exitCode ?? '?'}) before it could be probed`
       : !parsed.ready ? `the app did not answer on port ${config.port} within ${DAST_LIMITS.readyMs / 1000} s` : out.termination !== 'exit' ? `the run ended early (${out.termination})` : null;
     const verdicts = judge(plan, answers, { runFailed });

@@ -124,6 +124,7 @@ export function readDynamicConfig(root) {
     }
   }
   const fixtures = [];
+  let fixtureBytes = 0;
   if (d.fixtures != null) {
     if (!Array.isArray(d.fixtures)) throw err('dynamic.fixtures must be a list of files in the repo');
     for (const f of d.fixtures.slice(0, 50)) {
@@ -133,6 +134,8 @@ export function readDynamicConfig(root) {
       if (!back || back.startsWith('..') || isAbsolute(back)) throw err(`dynamic.fixtures: ${rel.slice(0, 80)} is outside the repo`);
       if (!existsSync(p) || !statSync(p).isFile()) throw err(`dynamic.fixtures: ${rel.slice(0, 80)} is not a file`);
       if (statSync(p).size > 32 * 1024 * 1024) throw err(`dynamic.fixtures: ${rel.slice(0, 80)} is larger than 32 MiB`);
+      fixtureBytes += statSync(p).size;
+      if (fixtureBytes > 64 * 1024 * 1024) throw err('dynamic.fixtures: more than 64 MiB of fixture files in all');
       fixtures.push(back.replace(/\\/g, '/'));
     }
   }
