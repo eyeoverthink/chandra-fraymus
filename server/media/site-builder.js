@@ -1137,7 +1137,9 @@ function render(spec, ctx) {
     const im = images.get(src);
     const v = im.variants;
     const mid = v.find(x => x.w >= 800) || v.at(-1);
-    const alt = img.decorative ? '' : t(img.alt, lang);
+    // round 24: drawn placeholder art (image.art) is decoration, not a picture of the business: alt="" so no screen
+    // reader announces "Placeholder image: …" on a live page (R24: every hero said so, in every language)
+    const alt = img.decorative || isPlaceholderArt(img) ? '' : t(img.alt, lang);
     const mob = isObj(img) && typeof img.mobile === 'string' ? images.get(img.mobile) : null;
     if (im.avif || mob) {
       // round 9: generated photos. Sources in order: the phone crop (portrait, below 48rem) as AVIF then WebP, then the
@@ -1233,8 +1235,9 @@ function render(spec, ctx) {
     const description = p.derived ? placeDescription(p.item, lang) : t(p.description, lang) || String(firstText).slice(0, 155);
     const canonical = abs(entry.path);
     const hero = p.sections[0];
-    // share image: this page's hero, else the brand's og image, else the home page's hero
-    const ogImg = hero.image || brand.ogImage || spec.pages[0].sections[0].image;
+    // share image: this page's hero, else the brand's og image, else the home page's hero. Round 24: never placeholder
+    // art (a link preview of a drawing, captioned "Placeholder image"); with only placeholders there is no share image
+    const ogImg = [hero.image, brand.ogImage, spec.pages[0].sections[0].image].find(x => x && !isPlaceholderArt(x)) || null;
     const ogSrc = ogImg && images.get(typeof ogImg === 'string' ? ogImg : ogImg.src);
     const ogAlt = ogImg ? t(ogImg.alt, lang) : '';
     const fb = fallbackLang.get(lang);
@@ -1274,14 +1277,15 @@ function render(spec, ctx) {
       ...(c.hours?.length ? { openingHoursSpecification: c.hours.map(h => ({ '@type': 'OpeningHoursSpecification', dayOfWeek: h.days, opens: h.opens, closes: h.closes })) } : {}),
       ...(c.schemaSpecialties?.length ? { medicalSpecialty: c.schemaSpecialties } : {}),
       ...(typeof c.acceptingNewPatients === 'boolean' ? { isAcceptingNewPatients: c.acceptingNewPatients } : {}),
-      ...(c.image ? { image: abs((images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.find(x => x.w >= 800) || images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.at(-1)).path) } : {}),
+      ...(c.image && !isPlaceholderArt(c.image) ? { image: abs((images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.find(x => x.w >= 800) || images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.at(-1)).path) } : {}),
     });
     for (const s of p.sections.filter(x => x.type === 'clinicFinder')) for (const c of s.items) ld.push(clinicLd(c));
     for (const s of p.sections.filter(x => x.type === 'place' && x.kind === 'clinic')) ld.push(clinicLd(s.item));
     // a hotel group: the brand is the organisation, each property a Hotel that names it as parentOrganization
     if (p.sections.some(x => x.type === 'properties') && !ld.includes(hotel)) ld.push(hotel);
     for (const s of p.sections.filter(x => x.type === 'properties' || (x.type === 'place' && x.kind === 'property'))) for (const h of (s.type === 'place' ? [s.item] : s.items)) {
-      const im = h.image && images.get(typeof h.image === 'string' ? h.image : h.image.src);
+      // round 24: structured data names a real photo only (placeholder art is not a picture of the hotel)
+      const im = h.image && !isPlaceholderArt(h.image) && images.get(typeof h.image === 'string' ? h.image : h.image.src);
       ld.push({
         '@context': 'https://schema.org', '@type': h.schemaType || 'Hotel', '@id': `${spec.baseUrl}/#property-${h.id}`, name: t(h.name, lang),
         url: locPath('property', h.id, lang) ? abs(locPath('property', h.id, lang)) : `${canonical}#property-${h.id}`, parentOrganization: { '@id': orgId }, ...(h.text ? { description: paragraphs(t(h.text, lang)).join(' ') } : {}),
@@ -1293,7 +1297,7 @@ function render(spec, ctx) {
     }
     for (const s of p.sections.filter(x => x.type === 'providers')) for (const v of s.items) {
       const c = allClinics.find(x => x.id === [].concat(v.clinic || v.clinics || [])[0]);
-      const im = v.image && images.get(typeof v.image === 'string' ? v.image : v.image.src);
+      const im = v.image && !isPlaceholderArt(v.image) && images.get(typeof v.image === 'string' ? v.image : v.image.src);
       ld.push({
         '@context': 'https://schema.org', '@type': 'Physician', '@id': `${spec.baseUrl}/#provider-${v.id}`, name: t(v.name, lang),
         url: `${canonical}#provider-${v.id}`, ...(v.bio ? { description: paragraphs(t(v.bio, lang)).join(' ') } : {}),
@@ -2099,6 +2103,8 @@ export function formTargets(spec) {
   return out;
 }
 
+/** Round 24: a picture that is drawn placeholder art (a starter's image.art), shown as decoration only. */
+export const isPlaceholderArt = img => isObj(img) && typeof img.art === 'string' && img.art.length > 0;
 /** Images that are still generated placeholder art (image.art set by a starter) versus real photos. */
 export function placeholderImages(spec) {
   const refs = collectImages({ ...spec, pages: spec.pages || [] }).filter(x => x.img && typeof x.img === 'object' && x.img.src);
@@ -2359,13 +2365,25 @@ export async function placeholderPhoto(file, kind, { width = 2400, height = 1600
 }
 
 // ── a complete default spec from a few facts (no model) ─────────────────────────────────────────────────────────────
+// Round 24: the starter specs' drawings are placeholder art like a brief's (image.art): decorative on the page (alt=""),
+// never the share image, and counted by the Review list's "no real photos yet" line.
+function markStarterArt(spec) {
+  const walk = v => {
+    if (Array.isArray(v)) return v.forEach(walk);
+    if (!isObj(v)) return;
+    if (typeof v.src === 'string' && v.alt && !v.art && /\.(jpe?g|png|webp)$/i.test(v.src)) v.art = `starter:${v.src}`;
+    for (const x of Object.values(v)) if (x && typeof x === 'object') walk(x);
+  };
+  walk(spec);
+  return spec;
+}
 export async function defaultHotelSpec({ name, city = '', tagline, bookingUrl = 'https://booking.example.com/availability', baseUrl = 'https://www.example.com', imageDir }) {
   if (!imageDir) throw new Error('imageDir is required (placeholder photos are written there)');
   // brief-aware art (site-art.js): a house by the sea, each picture with its own seed
   const shot = async (n, subject, seed) => (await artPhoto(join(imageDir, `${n}.jpg`), { subject, setting: 'coastal', season: 'summer', seed }), `${n}.jpg`);
   const img = { hero: await shot('hero', 'hero', 3), room: await shot('room', 'room', 5), suite: await shot('suite', 'suite', 9), dining: await shot('dining', 'dining', 11), spa: await shot('spa', 'spa', 13) };
   const alt = (en) => ({ en });
-  return {
+  return markStarterArt({
     brand: { name, tagline: tagline || `A quiet house by the sea${city ? ' in ' + city : ''}.`, subline: city, description: `${name} is a small hotel${city ? ' in ' + city : ''}.` },
     locales: ['en'], baseUrl, booking: { engineUrl: bookingUrl },
     contact: { address: { city } },
@@ -2378,7 +2396,7 @@ export async function defaultHotelSpec({ name, city = '', tagline, bookingUrl = 
         { type: 'gallery', title: 'The house', items: [{ image: { src: img.dining, alt: alt('Placeholder image: a candle-lit dining room') } }, { image: { src: img.spa, alt: alt('Placeholder image: an indoor pool in pale stone') } }] }] },
       { id: 'book', title: 'Book', description: `Check availability and book your stay at ${name}.`, sections: [{ type: 'hero', title: 'Book your stay' }, { type: 'booking', title: 'Choose your dates' }] },
     ],
-  };
+  });
 }
 
 // A clinic group's starter: English + Spanish, two clinics, two providers, a POST request form with a notice and no
@@ -2393,7 +2411,7 @@ export async function defaultClinicSpec({ name, city = 'Springfield', region = '
   const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
   const notice = L('Please do not include symptoms, diagnoses or other medical details. We use what you send only to arrange your visit, and our scheduling team replies within one working day. In an emergency, call 911.',
     'No incluya síntomas, diagnósticos ni otros datos médicos. Usamos lo que envía solo para organizar su visita; nuestro equipo de citas responde en un día hábil. En caso de emergencia, llame al 911.');
-  return {
+  return markStarterArt({
     brand: { name, schemaType: 'MedicalOrganization', subline: L('Family clinics', 'Clínicas familiares'), tagline: L(`Care close to home in ${city}.`, `Atención cerca de casa en ${city}.`), description: L(`${name} runs family clinics in ${city}.`, `${name} tiene clínicas familiares en ${city}.`) },
     copy: { industry: 'healthcare', voice: 'plain, warm and reassuring' },
     locales: [{ code: 'en', og: 'en_US' }, { code: 'es', og: 'es_US' }], baseUrl,
@@ -2417,7 +2435,7 @@ export async function defaultClinicSpec({ name, city = 'Springfield', region = '
         { type: 'hero', title: L('Request an appointment', 'Pedir una cita') },
         { type: 'requestForm', title: L('Tell us how to reach you', 'Díganos cómo contactarle'), action: requestUrl, fields: ['name', 'phone', 'email', 'contactMethod', 'clinic', 'provider', 'visitType', 'preferredDate', 'preferredTime'], notice }] },
     ],
-  };
+  });
 }
 
 // ── quality gate ────────────────────────────────────────────────────────────────────────────────────────────────────

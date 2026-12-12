@@ -133,9 +133,10 @@ test('machine translations show up for review; saving the text marks it reviewed
   const home = getSite(SLUG).collections.pages.find(p => p.id === 'home').data;
   home.sections.find(s => s.id === 'intro').text.es = { text: 'Su expediente le sigue.', needsReview: true };
   saveItem(SLUG, 'pages', 'home', home, { by: 'translator' });
-  assert.deepEqual(getSite(SLUG).review.map(x => `${x.collection}/${x.id}:${x.path}`), ['pages/home:sections[1].text.es']);
+  // round 24: the starter's drawings are placeholder art, so a non-blocking "no real photos yet" line leads the list
+  assert.deepEqual(getSite(SLUG).review.filter(x => x.kind !== 'photos').map(x => `${x.collection}/${x.id}:${x.path}`), ['pages/home:sections[1].text.es']);
   updateSection(SLUG, 'home', 'intro', { 'text.es': 'Su expediente le acompaña entre nuestras clínicas.' }, { by: 'dana' });
-  assert.equal(getSite(SLUG).review.length, 0);
+  assert.equal(getSite(SLUG).review.filter(x => x.kind !== 'photos').length, 0);
 });
 
 test('images: type, size and alt text are checked; an upload lands in the media folder and can be used in a section', async () => {

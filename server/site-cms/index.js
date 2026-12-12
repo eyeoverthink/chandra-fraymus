@@ -238,9 +238,24 @@ function reviewList(slug) {
   // photos first: while the site still shows generated placeholder art, "add real photos" heads the list (it changes
   // the look more than anything else on it); it names where the placeholders are. Not a publish blocker.
   const pics = placeholderImages(spec);
-  if (pics.placeholders) { const label = pics.onlyPlaceholders ? `Add real photos: all ${pics.placeholders} pictures are placeholder art` : `Add real photos: ${pics.placeholders} of ${pics.total} pictures are still placeholder art`; out.unshift({ collection: 'site', id: slug, path: 'images', kind: 'photos', placeholders: pics.placeholders, real: pics.real, onlyPlaceholders: pics.onlyPlaceholders, where: pics.where.slice(0, 20), label, message: `${label}. Upload them in the Images tab and pick them for each section.` }); }
+  if (pics.placeholders) { const n = photosNotice(pics); out.unshift({ collection: 'site', id: slug, path: 'images', kind: 'photos', blocking: false, placeholders: pics.placeholders, real: pics.real, onlyPlaceholders: pics.onlyPlaceholders, where: pics.where.slice(0, 20), label: n.label, message: n.message }); }
   for (const r of out) r.action = reviewAction(r);
   return out;
+}
+
+/**
+ * Round 24: what the owner reads about the pictures (the Review line, and the publish result). Placeholder art is
+ * decoration on a live page (alt="", no link-preview picture), so publishing with it is allowed, knowingly: the line
+ * says plainly that the site has no real photos yet. null when every picture is a real photo.
+ */
+export function photosNotice(pics) {
+  if (!pics?.placeholders) return null;
+  if (pics.onlyPlaceholders) {
+    const label = `Your site has no real photos yet: all ${pics.placeholders} pictures are drawn placeholder art`;
+    return { onlyPlaceholders: true, placeholders: pics.placeholders, label, message: `${label}. You can publish it like this: the drawings stay as decoration, screen readers skip them and shared links show no picture. Or upload your own photos in the Images tab first and pick them for each section.` };
+  }
+  const label = `Add real photos: ${pics.placeholders} of ${pics.total} pictures are still placeholder art`;
+  return { onlyPlaceholders: false, placeholders: pics.placeholders, label, message: `${label}. Upload them in the Images tab and pick them for each section. Until then those drawings stay as decoration (screen readers skip them).` };
 }
 
 /** Round 22 ruling: where each CMS document writes host as a web or email address: [{ collection, id, path }]. */
@@ -1287,7 +1302,9 @@ export async function publish(slug, { gate = { lighthouse: true }, requestedBy =
   writeFileSync(`${outDir}.gate.json`, JSON.stringify(gateResult, null, 1));   // beside the release, not inside it (it is not a site file)
   const deploy = requestDeploy({ siteDir: outDir, target: target || { adapter: 'folder', path: join(SITES_ROOT, r.slug), zip: false }, requestedBy, note: `CMS publish of ${r.slug}`, meta: { cmsSite: r.slug, pages: build.pages.length, needsReview: build.translations?.needsReview || 0 }, gate: gateResult });
   pruneReleases(r.slug);
-  return { deploy, build: { pages: build.pages.length, ms: build.ms, warnings: build.warnings }, gate: deploy.meta.gate };
+  // round 24: publishing with placeholder art is allowed, and the result says so in the owner's words
+  const photos = photosNotice(placeholderImages(assembleSpec(r.slug)));
+  return { deploy, build: { pages: build.pages.length, ms: build.ms, warnings: build.warnings }, gate: deploy.meta.gate, ...(photos ? { photos } : {}) };
 }
 
 /** Round 22 ruling: [{ file, host }] for every built text file that writes a placeholder host as an address. */
