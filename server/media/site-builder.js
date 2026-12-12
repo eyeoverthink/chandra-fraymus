@@ -2276,7 +2276,15 @@ export const OVERFLOW_WIDTHS = [375, 1280];
 export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, overflow: runOverflow = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {}, retryPauseMs = 15_000 } = {}) {
   outDir = resolve(outDir);
   if (!baseUrl) { try { baseUrl = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec?.baseUrl?.replace(/\/+$/, ''); } catch { /* no site.json */ } }
-  const all = pages || sitePages(outDir);
+  // round 20 review: a page named by its old slug (a redirect page, data-alias) is checked as the page it forwards to
+  const unalias = p => {
+    try {
+      const html = readFileSync(join(outDir, decodeURIComponent(p), 'index.html'), 'utf8').slice(0, 1200);
+      const to = /\sdata-alias[\s>]/.test(html) && /http-equiv="refresh" content="0; url=([^"]+)"/.exec(html)?.[1];
+      return to ? posix.normalize(posix.join(p, to)) : p;
+    } catch { return p; }
+  };
+  const all = pages ? [...new Set(pages.map(unalias))] : sitePages(outDir);
   const srv = await serveStatic(outDir, { rewriteFrom: baseUrl });
   const result = { ok: false, origin: srv.origin, rewrittenFrom: baseUrl || null, thresholds, pages: all, axe: null, noJs: null, lighthouse: null, failures: [], at: new Date().toISOString() };
   // round 8: every claim on the site comes from the brief or is a marked sample (claimProblems; site.json holds the spec)
