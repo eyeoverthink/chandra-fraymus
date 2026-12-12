@@ -90,7 +90,7 @@ test('Hebrew and Arabic pages have no horizontal scroll at 375 and 1280 px (requ
     const srv = await serveStatic(out);
     try {
       for (const lang of ['he', 'ar', 'en']) {
-        const pages = files(join(out, lang)).filter(f => f.endsWith('index.html')).map(f => '/' + f.slice(out.length + 1).split(/[\\/]/).join('/').replace(/index\.html$/, ''));
+        const pages = files(join(out, lang)).filter(f => f.endsWith('index.html') && !/data-alias/.test(readFileSync(f, 'utf8').slice(0, 400))).map(f => '/' + f.slice(out.length + 1).split(/[\\/]/).join('/').replace(/index\.html$/, ''));
         assert.ok(pages.length >= 4);
         for (const width of [375, 1280]) for (const p of pages) {
           const tab = await browser.newPage();

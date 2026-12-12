@@ -11,8 +11,9 @@
 //
 // Locale keys follow localeChain() in site-ui-strings.js: zh-TW / zh-HK / zh-Hant read zh-Hant, never zh (Simplified);
 // pt-BR reads its own lines first, then pt (European Portuguese); every other regional tag reads its base language.
-// Slugs: Latin-script languages get their own ASCII slug; other scripts keep the English slug (the builder's slugify
-// keeps ASCII only, so a native-script slug would become the page id anyway).
+// Slugs: Latin-script languages get their own ASCII slug; he, ar, ta and hi (round 20 review) get native-script slugs,
+// percent-encoded in links, with the old English slug kept as a redirect (site-builder.js NATIVE_SLUG_LOCALES); the other
+// scripts keep the English slug.
 //
 // UNCERTAIN, have a native speaker read before a client launch: all of sw, th, hi and uk; the ar plural forms; vi room
 // names; ja keigo level on the clinic pages. The others follow each language's usual web conventions (de Sie, nl u,

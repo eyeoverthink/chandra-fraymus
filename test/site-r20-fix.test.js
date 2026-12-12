@@ -141,7 +141,7 @@ test('Israel brief (he, ar, ru, en) with the model off: 0 untranslated strings, 
   const home = readFileSync(join(out, 'he', 'index.html'), 'utf8');
   assert.match(home, /<html[^>]*lang="he"[^>]*dir="rtl"|<html[^>]*dir="rtl"[^>]*lang="he"/);
   assert.doesNotMatch(home, /\[EN\]/);
-  const req = readFileSync(join(out, 'he', 'request-an-appointment', 'index.html'), 'utf8');
+  const req = readFileSync(join(out, 'he', 'בקשת-תור', 'index.html'), 'utf8');   // round 20 review: native-script slug
   assert.ok(req.includes(UI_STRINGS.he.errSummary), 'the he error summary is Hebrew');
   assert.ok(!req.includes('Please check these fields'), 'no English error text on the he page');
 });
@@ -270,7 +270,7 @@ test('finder in the browser: PIN, native digits, Chandigarh, Israel and South Af
     assert.ok(r.status.includes('999999'), r.status);
     assert.equal(await tab.$$eval('[data-clinic]', ls => ls.map(l => l.id).join()), usual, 'an out-of-range code keeps the usual order');
     assert.ok(!(await tab.$$eval('[data-clinic] h3', hs => hs.some(h => /India Meridian/.test(h.textContent)))));
-    const he = await open(il, '/he/find-a-clinic/');
+    const he = await open(il, `/he/${encodeURIComponent('מציאת-מרפאה')}/`);
     assert.ok(await he.$('[data-finder-near] input'), 'the he finder has a postcode input');
     r = await sortBy(he, '3463401');
     assert.match(r.first[0], /Haifa/, JSON.stringify(r));

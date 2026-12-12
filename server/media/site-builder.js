@@ -102,6 +102,13 @@ function finderPlan(s) {
   const on = !!s.nearby && (tbl ? sortable.length >= Math.min(2, items.length) && sortable.length > 0 : areas);
   return { tbl: on || explicit ? tbl : null, areas: on && areas, on: on || !!explicit, sortable: new Set(sortable), uncovered: items.filter(c => !sortable.includes(c)), pos: posIn };
 }
+// round 20 review: Hebrew, Arabic, Tamil and Hindi pages get slugs in their own script (/he/מציאת-מרפאה/), written to disk
+// as is and percent-encoded in every link (encPath); the English slugs those pages had before stay as redirect pages
+export const NATIVE_SLUG_LOCALES = ['he', 'ar', 'ta', 'hi'];
+const slugifyNative = s => String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/, '');
+const encPath = p => String(p).split('/').map(x => (x === '' || x === '.' || x === '..' ? x : encodeURIComponent(x))).join('/');
+// the English slug each starter page had in these locales before round 20 (kept working as a redirect)
+const OLD_SLUGS = { contact: 'contact', rooms: 'rooms', experiences: 'experiences', book: 'book', clinics: 'find-a-clinic', providers: 'our-clinicians', request: 'request-an-appointment', privacy: 'privacy' };
 const slugify = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const paragraphs = v => (Array.isArray(v) ? v : String(v || '').split(/\n\s*\n/)).map(s => String(s).trim()).filter(Boolean);
@@ -1029,7 +1036,8 @@ function render(spec, ctx) {
     return { ...ui, dateHint: String(ui.dateHint).replace('{format}', dateFormatHint(dateTagOf(l || { code }), spec.ui?.[code]?.dateLetters)) };
   };
   const tRaw = makeT(spec, { raw: true });
-  const pageSlug = (p, lang) => p.home ? '' : slugify(tRaw(p.slug || p.id, lang)) || p.id;
+  const nativeSlug = lang => NATIVE_SLUG_LOCALES.includes(String(lang).split('-')[0].toLowerCase());
+  const pageSlug = (p, lang) => p.home ? '' : (nativeSlug(lang) && /[^\u0000-\u007f]/.test(tRaw(p.slug || p.id, lang)) ? slugifyNative(tRaw(p.slug || p.id, lang)) : slugify(tRaw(p.slug || p.id, lang))) || p.id;
   // preview markers: placeholder facts per section, untranslated strings per page (a publish build has none of either)
   // a locale with no preview-note table reads them in English, marked as English (langMark)
   const sampleUi = lang => pickLocale(SAMPLE_UI, lang) || Object.fromEntries(Object.entries(SAMPLE_UI.en).map(([k, v]) => [k, langMark('en', v)]));
@@ -1043,7 +1051,7 @@ function render(spec, ctx) {
   const untranslatedOn = (p, lang) => { const n = []; eachLocalised(p, new Set([lang]), v => { if (isUntranslated(v[lang])) n.push(v[lang].from); }); return n; };
   const uiUntranslated = new Set(Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []);
   const pagePath = (p, lang) => `${lang}/${p.home ? '' : pageSlug(p, lang) + '/'}`;   // relative to the site root
-  const abs = path => `${spec.baseUrl}/${path}`;
+  const abs = path => `${spec.baseUrl}/${encPath(path)}`;
   const byId = Object.fromEntries(spec.pages.map(p => [p.id, p]));
   const isBookingSec = s => s.type === 'booking' || s.type === 'requestForm';
   const bookingPage = spec.pages.find(p => p.sections.some(isBookingSec));
@@ -1071,7 +1079,7 @@ function render(spec, ctx) {
   // a page knows its depth; every link is relative so the folder works under any sub-path (e.g. /sites/<slug>/)
   const linker = fromPath => target => {
     const r = posix.relative('/' + fromPath, '/' + target);
-    return r ? r + (target.endsWith('/') ? '/' : '') : './';
+    return r ? encPath(r) + (target.endsWith('/') ? '/' : '') : './';
   };
   const imgTag = (img, lang, { sizes = '100vw', eager = false, cls = '' } = {}) => {
     const src = typeof img === 'string' ? img : img.src;
@@ -1568,7 +1576,27 @@ ${footer}
   const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${urls.join('\n')}\n</urlset>\n`;
   const robots = spec.noindex ? `User-agent: *\nDisallow: /\n` : `User-agent: *\nAllow: /\n\nSitemap: ${spec.baseUrl}/sitemap.xml\n`;
 
-  return { pages, root, notFound, sitemap, robots, pagePath };
+  // round 20 review: the old English slug of a native-script page answers with a redirect (a page for static hosts, and a
+  // _redirects line for hosts that read one); never listed in the sitemap
+  const aliases = [];
+  const taken = new Set(pages.map(e => e.path));
+  for (const l of spec.locales) {
+    if (!nativeSlug(l.code)) continue;
+    for (const p of spec.pages) {
+      const old = OLD_SLUGS[p.id];
+      if (!old || p.home) continue;
+      const to = pagePath(p, l.code), from = `${l.code}/${old}/`;
+      if (from === to || taken.has(from)) continue;
+      taken.add(from);
+      const title = t(p.title, l.code), dir = RTL.has(l.code.split('-')[0]) ? 'rtl' : 'ltr';
+      const href = `../${encPath(pageSlug(p, l.code))}/`;
+      aliases.push({ path: from, to, html: `<!doctype html>
+<html lang="${esc(l.tag || l.code)}" dir="${dir}" data-alias><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex"><link rel="canonical" href="${esc(abs(to))}"><meta http-equiv="refresh" content="0; url=${esc(href)}"></head><body><main><h1><a href="${esc(href)}">${esc(title)}</a></h1></main></body></html>
+` });
+    }
+  }
+  const redirects = aliases.map(a => `/${encPath(a.path)} /${encPath(a.to)} 301`).join('\n');
+  return { pages, root, notFound, sitemap, robots, pagePath, aliases, redirects };
 }
 
 function faviconSvg(name, palette) {
@@ -1886,6 +1914,8 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   const rtlPage = code => RTL.has(String(code || '').split('-')[0]);
   for (const e of r.pages) put(join(e.path, 'index.html'), rtlPage(e.lang) ? bidiIsolate(e.html) : e.html);
   put('index.html', rtlPage(spec.defaultLocale) ? bidiIsolate(r.root.html) : r.root.html);
+  for (const a of r.aliases) put(join(a.path, 'index.html'), a.html);
+  if (r.redirects) put('_redirects', `${r.redirects}\n`);
   put('404.html', r.notFound);
   put('sitemap.xml', r.sitemap);
   put('robots.txt', r.robots);
@@ -2160,7 +2190,8 @@ export function medianScores(runs) {
 }
 
 function sitePages(dir) {
-  return listHtml(dir).filter(f => basename(f) !== '404.html').map(f => '/' + relative(dir, f).split(sep).join('/').replace(/index\.html$/, ''));
+  // round 20 review: an old-slug redirect page (data-alias) is not a page of the site; it only forwards to one
+  return listHtml(dir).filter(f => basename(f) !== '404.html' && !/^<!doctype html>\s*<html[^>]*\sdata-alias[\s>]/i.test(readFileSync(f, 'utf8').slice(0, 400))).map(f => '/' + relative(dir, f).split(sep).join('/').replace(/index\.html$/, ''));
 }
 
 async function launchBrowser() {
