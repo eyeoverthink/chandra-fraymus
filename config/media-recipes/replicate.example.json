@@ -1,0 +1,18 @@
+{
+  "_note": "Example only: replace <owner>/<model> and the input fields with the model's own. Copy to replicate.json (git-ignored) and set REPLICATE_API_TOKEN in .env (keyEnv).",
+  "t2v": {
+    "request": {
+      "url": "https://api.replicate.com/v1/models/<owner>/<model>/predictions",
+      "headers": { "Authorization": "Bearer {{key}}" },
+      "body": { "input": { "prompt": "{{prompt}}", "duration": "{{seconds}}" } }
+    },
+    "response": {
+      "type": "poll", "idPath": "id",
+      "pollUrl": "https://api.replicate.com/v1/predictions/{{id}}",
+      "intervalMs": 5000,
+      "doneWhen": { "path": "status", "equals": "succeeded" },
+      "failWhen": { "path": "status", "equals": "failed" }, "errorPath": "error",
+      "resultPath": "output"
+    }
+  }
+}

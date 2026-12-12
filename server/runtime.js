@@ -226,6 +226,9 @@ import { installContentNexusRoutes } from './intelligence/content-nexus-routes.j
 import { installNUDPRoutes } from './fraymus/protocol/nudp-routes.js';
 import { installBridgeRoutes } from './fraymus/protocol/bridge-routes.js';
 import { installImageRoutes } from './media/image-routes.js';
+import { installMediaProviderRoutes } from './media/providers/routes.js';
+import { installInpaintRoutes } from './media/inpaint.js';
+import { installTimelineRoutes } from './media/timeline-routes.js';
 import { installVideoRoutes } from './media/video-routes.js';
 import { installTTSRoutes } from './media/tts-routes.js';
 import { installSTTRoutes } from './media/stt-routes.js';
@@ -510,6 +513,9 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installNUDPRoutes(app);
   installBridgeRoutes(app);
   installImageRoutes(app);
+  installMediaProviderRoutes(app);
+  installInpaintRoutes(app);
+  installTimelineRoutes(app);
   installVideoRoutes(app);
   installTTSRoutes(app);
   installSTTRoutes(app);

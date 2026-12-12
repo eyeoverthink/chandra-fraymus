@@ -1,0 +1,31 @@
+{
+  "_note": "Example only: check the model name and fields against Google's current Gemini API docs before use. Copy to gemini-veo.json (git-ignored) and set GEMINI_API_KEY in .env.",
+  "t2v": {
+    "request": {
+      "url": "https://generativelanguage.googleapis.com/v1beta/models/veo-3.0-generate-preview:predictLongRunning",
+      "headers": { "x-goog-api-key": "{{key}}" },
+      "body": { "instances": [{ "prompt": "{{prompt}}" }], "parameters": { "durationSeconds": "{{seconds}}" } }
+    },
+    "response": {
+      "type": "poll", "idPath": "name",
+      "pollUrl": "https://generativelanguage.googleapis.com/v1beta/{{id}}",
+      "intervalMs": 10000, "timeoutMs": 900000,
+      "doneWhen": { "path": "done", "equals": true },
+      "resultPath": "response.generateVideoResponse.generatedSamples[0].video.uri"
+    }
+  },
+  "i2v": {
+    "request": {
+      "url": "https://generativelanguage.googleapis.com/v1beta/models/veo-3.0-generate-preview:predictLongRunning",
+      "headers": { "x-goog-api-key": "{{key}}" },
+      "body": { "instances": [{ "prompt": "{{prompt}}", "image": { "bytesBase64Encoded": "{{image_b64}}", "mimeType": "{{image_mime}}" } }] }
+    },
+    "response": {
+      "type": "poll", "idPath": "name",
+      "pollUrl": "https://generativelanguage.googleapis.com/v1beta/{{id}}",
+      "intervalMs": 10000, "timeoutMs": 900000,
+      "doneWhen": { "path": "done", "equals": true },
+      "resultPath": "response.generateVideoResponse.generatedSamples[0].video.uri"
+    }
+  }
+}
