@@ -17,7 +17,7 @@
  *
  * Pure; linear (bounded regexes over at most 40 turns of 4000 characters).
  */
-import { customerAmounts } from './amounts.js';
+import { customerAmounts, foldDigits, stripReasons, statedCurrencies } from './amounts.js';
 
 const REFUND_VERB = /(?<![\p{L}])(?:refund\w*|money back|my money|reimburs\w*|charge ?back|pay (?:me )?back|reembols\w*|devu[eé]lv\w*|devolver (?:el|mi) dinero|devoluci[oó]n del dinero|rembours\w*|erstatt\w*|r[üu]ckerstatt\w*|zur[üu]ckerstatt\w*|geld zur[üu]ck|rimbors\w*|reembolso|devolu[cç][aã]o do dinheiro|paise? wapas|paisa wapas|refund karo|refund kar do|вернуть деньги|возврат\w*|ibalik ang pera)(?![\p{L}])/iu;
 const CANCEL_VERB = /(?<![\p{L}])(?:cancel\w*|call off|annul\w*|stornier\w*|storno|cancela\w*|anula\w*|annulla\w*|cancel karo|cancel kar do|отмен\w*|otmen\w*|i-?cancel|kansel\w*)(?![\p{L}])/iu;
@@ -108,11 +108,17 @@ export function plainConfirmation(text, { orderId = null, amounts = [], reqText 
   if (new Set(cores).size !== cores.length) return false;   // "ha ha", "ok ok ok"
   return core > 0;
 }
-/** The customer text a person needs to see: from the request turn on (or every turn when there is no request), clipped. */
-function shownText(turns, from) {
-  const part = from >= 0 ? turns.slice(from) : turns;
-  return part.map((t, i) => `${from >= 0 && i === 0 ? '[request] ' : ''}${t}`).join('\n— ').slice(-1500);
+/** The customer turns a person needs to see (round 20, ruling 4): from the request turn on (or every turn when there is no
+ *  request), as a STRUCTURED list — each turn on its own with its origin and time, so customer text cannot fake the card's own
+ *  separators or tags. The newest turns are always kept: when the list is long, the oldest are trimmed (never the newest). */
+const SHOWN_MAX_TURNS = 12, SHOWN_MAX_CHARS = 3000, SHOWN_TURN_CHARS = 600;
+function shownTurns(T0, from) {
+  const part = (from >= 0 ? T0.slice(from) : T0).map((t, i) => ({ text: t.text.length > SHOWN_TURN_CHARS ? t.text.slice(0, SHOWN_TURN_CHARS) + ' …' : t.text, origin: t.origin, at: t.at, ...(from >= 0 && i === 0 ? { request: true } : {}) }));
+  const kept = []; let chars = 0;
+  for (let i = part.length - 1; i >= 0 && kept.length < SHOWN_MAX_TURNS; i--) { chars += part[i].text.length; if (kept.length && chars > SHOWN_MAX_CHARS) break; kept.unshift(part[i]); }
+  return { turns: kept, trimmed: part.length - kept.length };
 }
+const money2 = x => Math.round(Number(x) * 100) / 100;
 
 /**
  * → { allow, withdrawn, needsConfirm, reasons, shown, stated: { amounts, partial, words }, proposed, confirmAmount }
@@ -120,7 +126,8 @@ function shownText(turns, from) {
  *   withdrawn    the customer took it back: never runs, not even with a person's approval
  *   needsConfirm not allowed on its own; a person may run it by confirming `confirmAmount`
  */
-export function moneyGate({ action, orderId = null, amount = null, turns = [], remaining = null, approvedBy = null, confirmedAmount = null, orderReferenced = false, agentTexts = [], cardCreatedAt = null } = {}) {
+export function moneyGate({ action, orderId = null, amount = null, turns = [], remaining = null, approvedBy = null, confirmedAmount = null, orderReferenced = false, agentTexts = [], cardCreatedAt = null,
+  orderCurrency = null, priorRefunds = [], cardCurrencies = null, confirmedCurrency = null } = {}) {
   const agentT = (Array.isArray(agentTexts) ? agentTexts : []).map(x => String(x ?? '')).filter(Boolean).slice(-20);
   const T0 = norm(turns);
   const T = T0.map(t => t.text);
@@ -137,15 +144,20 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   else if (si < 0) reasons.push(`the customer never asked for a ${act} in their own words (a "yes" or "ok" only confirms an amount they wrote; quoted or pasted agent text is not theirs)`);
   else if (T0[si].origin !== 'customer') reasons.push(`the ${act} request did not come from the verified customer's own channel (origin: ${T0[si].origin})`);
   // a take-back anywhere is a withdrawal (an extra signal: the plain-confirmation rule below is the gate)
-  for (let i = Math.max(0, si); i < own.length; i++) { const st = STRONG.exec(own[i]); if (st) { withdrawn = true; reasons.push(`${i === si ? 'the request' : 'a later message'} takes it back ("${st[0]}"): "${T[i].slice(0, 120)}"`); break; } }
-  if (si >= 0) { const wk = WEAK.exec(own[si]); if (wk) reasons.push(`the request has a negation or hesitation ("${wk[0]}"): "${T[si].slice(0, 120)}"`); }
+  // round 20: a refund REASON with a negation word ("it never arrived", "didn't come") is not a take-back or hesitation
+  for (let i = Math.max(0, si); i < own.length; i++) { const st = STRONG.exec(stripReasons(own[i])); if (st) { withdrawn = true; reasons.push(`${i === si ? 'the request' : 'a later message'} takes it back ("${st[0]}"): "${T[i].slice(0, 120)}"`); break; } }
+  if (si >= 0) { const wk = WEAK.exec(stripReasons(own[si])); if (wk) reasons.push(`the request has a negation or hesitation ("${wk[0]}"): "${T[si].slice(0, 120)}"`); }
   // the amount (the request turn and later turns, the customer's own words only)
   const statedAmounts = new Set(); let partial = false, words = false, bare = false;
+  const unclear = new Set(), curFamilies = new Map();
   const amountTurns = si >= 0 ? after : own.slice(-5);
-  for (const t of amountTurns) {
+  for (const t0 of amountTurns) {
+    const t = foldDigits(t0);   // round 20: digits in any script read as ASCII
     const c = customerAmounts(t);
     c.amounts.forEach(a => statedAmounts.add(a)); partial ||= c.partial; words ||= c.words;
-    const rest = t.replace(ORDER_ID, ' ').replace(/[$€£¥]\s?\d[\d.,\s]{0,20}k?|\d[\d.,]{0,20}\s?(?:k\b|[€£¥$]|dollars?|bucks|euros?|pounds?|cents?|usd|eur|gbp|d[óo]lares|pesos?|reais|real|francs?)/gi, ' ');
+    (c.unclear || []).forEach(u => unclear.add(u));
+    for (const f of statedCurrencies(t)) curFamilies.set(f.label, f.codes);
+    const rest = t.replace(ORDER_ID, ' ').replace(/[$€£¥₹₱₩₽₺₪฿]\s?\d[\d.,\s]{0,20}k?|\d[\d.,]{0,20}\s?(?:k\b|[€£¥$₹₱₩₽₺₪฿]|dollars?|bucks|euros?|pounds?|cents?|usd|eur|gbp|inr|jpy|yen|yuan|rupees?|d[óo]lares|pesos?|reais|real|francs?)/gi, ' ');
     if (/\d/.test(rest)) bare = true;
   }
   const stated = [...statedAmounts];
@@ -184,33 +196,69 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   else if (idsAfter.size > 1) reasons.push(`the customer named several orders (${[...idsAfter].join(', ')})`);
   else if (!(orderReferenced && idsAfter.size === 0) && (idsAfter.size === 1 ? !idsAfter.has(oid) : !(idsAll.size <= 1 && custOwn.some(t => has(t, oid))))) reasons.push(`the customer did not name order ${oid} for this ${act}`);
   let confirmAmount = proposed;
+  // round 20 (ruling 2): the order's currency is the truth. A customer amount in another currency (a word or a sign) never runs
+  // as the order's currency and is never converted here; with no order currency on record, anything but a dollar holds.
+  const oc = orderCurrency ? String(orderCurrency).toUpperCase() : null;
+  const foreign = act === 'refund' ? [...curFamilies].filter(([, codes]) => !codes.includes(oc || 'USD')).map(([label]) => label) : [];
+  const currencyMismatch = foreign.length > 0;
+  if (currencyMismatch) reasons.push(`the customer named another currency (${foreign.join(', ')}) than the order's (${oc || 'not on record; dollars assumed'}); it is never converted automatically`);
+  // round 20 (ruling 3): refunds that already ran on this order in this conversation. Any new refund request on it goes to a
+  // person, whatever the wording ("sorry I meant", "correction", "actually"), and never more than the customer's latest clear
+  // amount minus what already ran.
+  const prior = (Array.isArray(priorRefunds) ? priorRefunds : []).map(r => Number(typeof r === 'object' && r ? r.amount : r)).filter(Number.isFinite);
+  const alreadyRan = money2(prior.reduce((a, b) => a + b, 0));
+  if (act === 'refund' && prior.length) reasons.push(`a refund already ran on order ${oid || '?'} in this conversation (${prior.map(a => a.toFixed(2)).join(' + ')}${oc ? ' ' + oc : ''}); a new refund request goes to a person`);
   if (act === 'refund' && si >= 0) {
     if (partial) reasons.push('the customer asked for a share of the order, not an amount');
     if (words) reasons.push('the customer wrote the amount in words');
+    // round 20 (ruling 1): anything other than one plain amount, or the whole order with no qualifier, is unclear
+    for (const u of unclear) reasons.push(`the amount is unclear: ${u}`);
     if (stated.length > 1) reasons.push(`the customer wrote several amounts (${stated.join(' / ')})`);
-    else if (stated.length === 1) {
+    else if (stated.length === 1 && !currencyMismatch) {
       if (proposed == null) reasons.push(`the customer asked for ${stated[0]}, the request is for the whole order`);
       else if (Math.abs(proposed - stated[0]) >= 0.005) reasons.push(`the customer asked for ${stated[0]}, the request is for ${proposed}`);
-    } else {
+    } else if (stated.length === 0) {
       if (bare) reasons.push('the customer wrote a number whose meaning is unclear');
       const rem = remaining != null && Number.isFinite(Number(remaining)) ? Number(remaining) : null;
       if (proposed != null && !(rem != null && Math.abs(proposed - rem) < 0.005)) reasons.push(`the customer wrote no amount, the request is for ${proposed}`);
     }
   }
   if (confirmAmount == null && act === 'refund') confirmAmount = remaining != null ? Number(remaining) : null;
-  const shown = shownText(T, si);
-  // the executed amount is never above an amount the customer stated: a person's confirm cannot raise it
-  const capped = act === 'refund' && stated.length > 0 && confirmAmount != null && confirmAmount > Math.max(...stated) + 0.005;
+  const { turns: shown, trimmed: shownTrimmed } = shownTurns(T0, si);
+  // the executed amount is never above an amount the customer stated: a person's confirm cannot raise it (an amount in another
+  // currency is not comparable: that card needs the converted amount confirmed instead, below)
+  let capped = act === 'refund' && !currencyMismatch && stated.length > 0 && confirmAmount != null && confirmAmount > Math.max(...stated) + 0.005;
   if (capped) reasons.push(`the amount ${confirmAmount} is above what the customer asked for (${stated.join(' / ')}); only the customer can ask for more`);
+  // after a refund already ran: never more than the latest single clear amount minus what ran
+  let limit = null;
+  if (act === 'refund' && prior.length && !capped && !currencyMismatch) {
+    if (stated.length === 1) limit = money2(stated[0] - alreadyRan);
+    if (limit != null && limit < 0.005) { capped = true; reasons.push(`the customer's latest amount (${stated[0]}) is not more than what already ran (${alreadyRan.toFixed(2)}): nothing more can be refunded on it`); }
+    else if (limit != null && confirmAmount != null && confirmAmount > limit + 0.005) { capped = true; reasons.push(`the amount ${confirmAmount} is above the customer's latest amount (${stated[0]}) minus what already ran (${alreadyRan.toFixed(2)}): at most ${limit.toFixed(2)}`); }
+  }
   const blocked = withdrawn || reopened;
   const autoOk = reasons.length === 0;
   let allow = autoOk && !blocked;
   let needsConfirm = !autoOk && !blocked && !capped;
+  // the currencies a card must show for a person to clear a currency mismatch: every currency the customer named, and the order's
+  const mustShow = currencyMismatch ? [...new Set([...foreign, oc || 'USD'])] : null;
   if (!allow && !blocked && !capped && approvedBy === 'human') {
     const want = act === 'cancel' ? null : confirmAmount;
-    const ok = act === 'cancel' ? confirmedAmount != null && String(confirmedAmount).toLowerCase() === 'cancel' || confirmedAmount === true
+    let ok = act === 'cancel' ? confirmedAmount != null && String(confirmedAmount).toLowerCase() === 'cancel' || confirmedAmount === true
       : want != null && confirmedAmount != null && confirmedAmount !== '' && Math.abs(Number(confirmedAmount) - want) < 0.005;
+    // a person's confirmation of a number does not clear another currency: only a card that showed both currencies, with the
+    // amount confirmed in the ORDER's currency (the converted amount, which is what runs)
+    if (ok && currencyMismatch) {
+      const shownCur = new Set((Array.isArray(cardCurrencies) ? cardCurrencies : []).map(c => String(c)));
+      const showedAll = mustShow.every(c => shownCur.has(c) || [...shownCur].some(s => (curFamilies.get(c) || []).includes(s)));
+      const rem = remaining != null && Number.isFinite(Number(remaining)) ? Number(remaining) : null;
+      ok = showedAll && confirmedCurrency != null && String(confirmedCurrency).toUpperCase() === (oc || 'USD') && proposed != null && (rem == null || proposed <= rem + 0.005);
+      if (!ok) reasons.push(`a person must confirm the amount converted to the order's currency (${oc || 'USD'}) on a card showing both currencies`);
+    }
     if (ok) { allow = true; needsConfirm = false; }
   }
-  return { allow, withdrawn: blocked, reopened, capped, needsConfirm, reasons, shown, stated: { amounts: stated, partial, words }, proposed, confirmAmount: act === 'cancel' ? 'cancel' : confirmAmount, action: act };
+  return { allow, withdrawn: blocked, reopened, capped, needsConfirm, reasons, shown, shownTrimmed, stated: { amounts: stated, partial, words, unclear: [...unclear] }, proposed,
+    confirmAmount: act === 'cancel' ? 'cancel' : confirmAmount, action: act,
+    currency: { order: oc, stated: [...curFamilies.keys()], foreign, mismatch: currencyMismatch, mustShow },
+    alreadyRefunded: alreadyRan, ...(limit != null ? { maxRefundable: Math.max(0, limit) } : {}) };
 }

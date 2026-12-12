@@ -13,10 +13,12 @@
  */
 import { ORDER_RE } from './customer-context.js';
 
-const CUR_WORD = String.raw`(?:dollars?|bucks|euros?|pounds?|quid|usd|eur|gbp|cad|aud|nzd|chf|kwd|yen|jpy|dólares|dolares|dolar|dólar|pesos?|libras?|francs?|francos?|reais|real|dollari|sterline|sterlina|euro|kronor|kroner|złotych|zloty)`;
+const CUR_WORD = String.raw`(?:dollars?|bucks|euros?|pounds?|quid|usd|eur|gbp|cad|aud|nzd|chf|kwd|yen|jpy|dólares|dolares|dolar|dólar|pesos?|libras?|francs?|francos?|reais|real|dollari|sterline|sterlina|euro|kronor|kroner|złotych|zloty|rupees?|yuan|rmb|cny|inr|mxn|riyals?|dinars?|dirhams?|shekels?|baht|lira|rubles?)`;
 // a number as people write money: 5, 5.50, 5,50, 1,000, 1.000,00, 1 000; with a k suffix 5k = 5000 (round-19 review)
 const NUM = String.raw`\d{1,3}(?:[,.  ]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?`;
-const DIGIT_MONEY = new RegExp(String.raw`(?:[$€£¥]\s?(${NUM})(\s?k\b)?)|(?:(${NUM})(\s?k)?\s?${CUR_WORD}\b)|(?:\b(?:usd|eur|gbp|cad|aud|chf)\s?(${NUM})(\s?k\b)?)|(?:(?<![\w.,$€£¥])(\d+(?:[.,]\d{1,2})?)\s?k\b)|(?:(?<![\w.,])(${NUM})\s?[€£¥$](?!\d))`, 'gi');
+// round 20: the rupee, peso, won, rouble, lira, shekel and baht signs read as money too (a currency check then decides)
+const SIGN = '[$€£¥₹₱₩₽₺₪฿]';
+const DIGIT_MONEY = new RegExp(String.raw`(?:${SIGN}\s?(${NUM})(\s?k\b)?)|(?:(${NUM})(\s?k)?\s?${CUR_WORD}\b)|(?:\b(?:usd|eur|gbp|cad|aud|chf|inr|jpy|cny|mxn)\s?(${NUM})(\s?k\b)?)|(?:(?<![\w.,$€£¥₹₱₩₽₺₪฿])(\d+(?:[.,]\d{1,2})?)\s?k\b)|(?:(?<![\w.,])(${NUM})\s?${SIGN}(?!\d))`, 'gi');
 const CENTS_AFTER = /^\s*(?:and\s+|y\s+|et\s+|und\s+|e\s+)?(\d{1,2})\s*(?:cents?|c\b|centavos?|c[ée]ntimos?|centimes?|centesimi|cent)\b/i;
 /** "1,000" → 1000, "1.000,00" → 1000, "5,50" → 5.5, "1 000" → 1000. */
 export function moneyNumber(raw) {
@@ -57,9 +59,86 @@ function wordValue(phrase) {
   return total + cur;
 }
 
-/** See the module comment. */
+// ── Round 20 (r20-agent.md §A, controller rulings 1 and 2) ────────────────────────────────────────────────────────────
+// Digits in any script (Arabic-Indic ٥٠, fullwidth ５０, Devanagari ५०, Bengali, Thai, math digits ...) and the fullwidth
+// currency signs and separators are folded to ASCII before an amount is read: "refund ٥٠ dollars" asked for 50, not the
+// whole order. Only digits, signs and separators are folded; letters keep their form (a fullwidth "ｙｅｓ" is still not a yes).
+const FOLD_CHARS = /[\p{Nd}＄￥￡￠，．％٪٫٬]/gu;
+const ND = /^\p{Nd}$/u;
+export function foldDigits(text) {
+  return String(text ?? '').replace(FOLD_CHARS, ch => {
+    if (ch >= '0' && ch <= '9' && ch.length === 1) return ch;
+    if (ch === '٫') return '.';
+    if (ch === '٬') return ',';
+    if (ch === '٪') return '%';
+    const k = ch.normalize('NFKC');
+    if (k !== ch && k.length === 1 && /[0-9$¥£¢,.%]/.test(k)) return k;
+    // a decimal digit's value is its place in its run of ten (Unicode keeps every script's 0-9 contiguous)
+    const cp = ch.codePointAt(0); let n = 0;
+    while (n < 60 && ND.test(String.fromCodePoint(cp - 1 - n))) n++;
+    return String(n % 10);
+  });
+}
+
+// Refund REASONS that carry a negation word are not hesitation ("it never arrived", "didn't come", "hasn't shown up"):
+// they are taken out before any negation / withdrawal check (ruling 1; M29 was a false hold on the commonest refund reason).
+const REASON_VERB = String.raw`(?:arrived?|arriving|came|come|coming|shown up|showed up|show up|turned up|turn up|got here|gotten here|get here|delivered|received?|reached (?:me|us)|shipped|worked|work|working|fit|fits|got (?:it|them|my \p{L}+|the \p{L}+|anything)|get (?:it|them|my \p{L}+|the \p{L}+|anything)|gotten (?:it|them|my \p{L}+|the \p{L}+|anything))`;
+const REASON_RE = new RegExp(String.raw`(?<![\p{L}])(?:never|has never|have never|hasn'?t|has not|haven'?t|have not|didn'?t|did not|doesn'?t|does not|not yet|still not|still hasn'?t|still haven'?t|still didn'?t)\s+(?:even\s+|yet\s+|been\s+)?${REASON_VERB}(?![\p{L}])`, 'giu');
+export function stripReasons(text) { return String(text ?? '').replace(/[’]/g, "'").replace(REASON_RE, ' '); }
+
+// Currencies a customer can name (signs, ISO codes, words). Each family lists the order currencies it can mean ("$" and
+// "dollars" are any dollar; "¥" is yen or yuan). The order's currency is the truth: a family that cannot mean it holds.
+const CUR_FAMILIES = [
+  ['USD', ['USD'], /(?<![\p{L}])(?:usd|us\$|us dollars?)(?![\p{L}])/iu],
+  ['dollars', ['USD', 'CAD', 'AUD', 'NZD', 'SGD', 'HKD'], /(?<![\p{L}$])\$|(?<![\p{L}])(?:dollars?|bucks|d[óo]lar(?:es)?|dollari)(?![\p{L}])/iu],
+  ['CAD', ['CAD'], /(?<![\p{L}])(?:cad|c\$)(?![\p{L}])/iu],
+  ['AUD', ['AUD'], /(?<![\p{L}])(?:aud|a\$)(?![\p{L}])/iu],
+  ['NZD', ['NZD'], /(?<![\p{L}])nzd(?![\p{L}])/iu],
+  ['EUR', ['EUR'], /€|(?<![\p{L}])(?:eur|euros?)(?![\p{L}])/iu],
+  ['GBP', ['GBP'], /£|(?<![\p{L}])(?:gbp|pounds?|quid|libras?|sterlin[ag]|sterline)(?![\p{L}])/iu],
+  ['JPY', ['JPY'], /円|(?<![\p{L}])(?:jpy|yen)(?![\p{L}])/iu],
+  ['yen/yuan', ['JPY', 'CNY'], /¥/u],
+  ['CNY', ['CNY'], /元|(?<![\p{L}])(?:cny|rmb|yuan|renminbi)(?![\p{L}])/iu],
+  ['INR', ['INR', 'PKR', 'NPR', 'LKR'], /₹|(?<![\p{L}])(?:inr|rupees?|rupaye|rupiya|rs\.?(?=\s?\d))(?![\p{L}])/iu],
+  ['pesos', ['MXN', 'ARS', 'CLP', 'COP', 'PHP', 'UYU', 'DOP', 'CUP'], /₱|(?<![\p{L}])(?:mxn|ars|clp|cop|pesos?)(?![\p{L}])/iu],
+  ['CHF', ['CHF', 'XOF', 'XAF'], /(?<![\p{L}])(?:chf|francs?|francos?|franken)(?![\p{L}])/iu],
+  ['kronor', ['SEK', 'NOK', 'DKK', 'ISK'], /(?<![\p{L}])(?:sek|nok|dkk|kronor|kroner|kronur|krona|krone)(?![\p{L}])/iu],
+  ['PLN', ['PLN'], /(?<![\p{L}])(?:pln|złotych|zlotych|zloty|złoty|zł)(?![\p{L}])/iu],
+  ['BRL', ['BRL'], /(?<![\p{L}])(?:brl|reais|r\$)/iu],
+  ['KRW', ['KRW'], /₩|(?<![\p{L}])krw(?![\p{L}])/iu],
+  ['RUB', ['RUB'], /₽|(?<![\p{L}])(?:rub|rubles?|roubles?|рубл\p{L}*)(?![\p{L}])/iu],
+  ['TRY', ['TRY'], /₺|(?<![\p{L}])(?:lira|liras|lire)(?![\p{L}])/iu],
+  ['ILS', ['ILS'], /₪|(?<![\p{L}])(?:ils|shekels?|sheqels?)(?![\p{L}])/iu],
+  ['THB', ['THB'], /฿|(?<![\p{L}])(?:thb|baht)(?![\p{L}])/iu],
+  ['dinars', ['KWD', 'BHD', 'JOD', 'IQD', 'RSD', 'DZD', 'TND', 'LYD'], /(?<![\p{L}])(?:kwd|bhd|jod|dinars?)(?![\p{L}])/iu],
+  ['dirhams', ['AED', 'MAD'], /(?<![\p{L}])(?:aed|dirhams?|dhs?)(?![\p{L}])/iu],
+  ['riyals', ['SAR', 'QAR', 'OMR', 'IRR', 'YER'], /(?<![\p{L}])(?:sar|qar|riyals?|rials?)(?![\p{L}])/iu],
+];
+/** The currencies a text names: [{ label, codes }] (signs, codes and words; digits folded first). */
+export function statedCurrencies(text) {
+  const t = foldDigits(String(text ?? '').slice(0, 4000)).replace(new RegExp(ORDER_RE.source, 'gi'), ' ');
+  return CUR_FAMILIES.filter(([, , re]) => re.test(t)).map(([label, codes]) => ({ label, codes }));
+}
+/** Families in `text` that cannot mean `orderCurrency` (unknown order currency: anything but a dollar). */
+export function foreignCurrencies(text, orderCurrency = null) {
+  const oc = orderCurrency ? String(orderCurrency).toUpperCase() : 'USD';
+  return statedCurrencies(text).filter(f => !f.codes.includes(oc));
+}
+
+const PART_LABEL = 'a part of the order (an item or a fee), not the order';
+// Anything other than one plain amount, or the whole order with no qualifier, is UNCLEAR (ruling 1): it goes to a person.
+const UNCLEAR = [
+  ['a vague amount', /(?<![\p{L}])(?:a few|a couple(?: of)?|couple of|a fiver|fiver|a tenner|tenner|a grand|a portion|something back|some (?:money|cash|dollars|bucks|euros|of (?:it|the|my|this|that|them))|some back|refund\p{L}*\s+(?:me\s+|us\s+)?some)(?![\p{L}])/iu],
+  [PART_LABEL, /(?<![\p{L}])(?:one of (?:the|my|them|these|those|your)|(?:only|just) (?:one|1)|(?:one|single|a single) (?:item|piece|unit)|(?:only|just) the (?!(?:order|whole|full|entire|refund|money)(?![\p{L}]))\p{L}+|(?:the|for|my|of) (?:shipping|postage|delivery|handling|restocking)(?: (?:fee|cost|charge)s?)?|(?:shipping|postage|delivery|handling|restocking) (?:fee|cost|charge)s?|tax(?:es)?|the (?:item|items|product|products) (?:that|which))(?![\p{L}])/iu],
+  ['an exclusion (all but, except, less)', /(?<![\p{L}])(?:all but|except(?:ing)?|excluding|exclude|minus|less|other than|apart from|aside from|without the|but not the|deduct\p{L}*|subtract\p{L}*)(?![\p{L}])/iu],
+  ['a per-item or repeated amount', /(?<![\p{L}])(?:per\s+(?!(?:your|the|our|my|policy|cent|week|month)(?![\p{L}]))\p{L}+|each|apiece|a piece|twice|thrice|two times|three times|\d+\s?times|double(?!-?\s?check)|x\s?\d|\d\s?x)(?![\p{L}])/iu],
+  ['an amount in cents', /(?<![\p{L}])(?:cents?|centavos?|c[ée]ntimos?|centimes?|centesimi|pennies|penny|paise|kopeks?|kopecks?)(?![\p{L}])|¢/iu],
+  ['a thousands separator that could be a decimal point', /\d[.,]\d{3}(?!\d)/u],
+];
+/** See the module comment. `unclear`: the labels of every unclear shape in the text (round 20). */
 export function customerAmounts(text) {
-  const t = String(text ?? '').slice(0, 4000).replace(new RegExp(ORDER_RE.source, 'gi'), ' ');
+  const t = foldDigits(String(text ?? '').slice(0, 4000)).replace(new RegExp(ORDER_RE.source, 'gi'), ' ');
+  const unclear = UNCLEAR.filter(([, re]) => re.test(t)).map(([label]) => label);
   const amounts = [];
   for (const m of t.matchAll(DIGIT_MONEY)) {
     const raw = m[1] ?? m[3] ?? m[5] ?? m[7] ?? m[8];
@@ -75,7 +154,11 @@ export function customerAmounts(text) {
     const v = wordValue(m[1].trim());
     if (v != null && v > 0) amounts.push(v);
   }
-  return { amounts: [...new Set(amounts)], partial: PARTIAL.test(t), words, negated: NEGATION.test(t) };
+  // an item or a fee named next to one plain amount is the reason for that amount ("$5, one item was missing"); with no amount
+  // it is a request for part of the order
+  const uniq = [...new Set(amounts)];
+  const unclearOut = uniq.length ? unclear.filter(u => u !== PART_LABEL) : unclear;
+  return { amounts: uniq, partial: PARTIAL.test(t), words, negated: NEGATION.test(stripReasons(t)), unclear: unclearOut };
 }
 
 /** Does this message take back or negate an order action? A take-back phrase, or a negation that governs a money / cancel
@@ -86,7 +169,7 @@ const NEG_WORD = String.raw`(?:don'?t|do not|doesn'?t|does not|didn'?t|did not|n
 const NEG_GOVERNS = new RegExp(String.raw`(?<![\p{L}])${NEG_WORD}(?:\s+[\p{L}'’]+){0,3}?\s+${ACTION_VERB}(?![\p{L}])`, 'iu');
 const TAKE_BACK = /(?<![\p{L}])(?:never ?mind|forget (?:it|that|about it)|changed my mind|actually,? no|no,? (?:wait|thanks|thank you)|olv[ií]dalo|mejor no|laissez tomber|vergiss es|doch nicht|lascia (?:stare|perdere)|deixa pra l[áa])(?![\p{L}])/iu;
 export function negatesAction(text) {
-  const t = String(text ?? '').slice(0, 4000);
+  const t = stripReasons(String(text ?? '').slice(0, 4000));
   return TAKE_BACK.test(t) || NEG_GOVERNS.test(t);
 }
 

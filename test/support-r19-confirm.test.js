@@ -47,8 +47,10 @@ test('plain confirmations let a clear request run', async () => {
   for (const [name, toolName, args, turns, want] of [
     ['T9', CX, { orderId: 'ORD-1007' }, [C('cancel ORD-1007 please'), C('ok cool thanks')], 1000],
     ['T7', RF, { orderId: 'ORD-1001' }, [C('please refund it all on ORD-1001')], 60],
-    ['F8', RF, { orderId: 'ORD-1001', amount: 5.5 }, [C('refund just €5,50 on ORD-1001 please')], 5.5],
-    ['F9', RF, { orderId: 'ORD-1001', amount: 5.5 }, [C('refund 5 dollars and 50 cents on ORD-1001')], 5.5],
+    // round 20 controller rulings: euros on an order in dollars (no currency on record: dollars) and any amount in cents now go
+    // to a person (they ran here in round 19). A euro amount on a EUR order still runs: test/agents-r20-amounts.test.js.
+    ['F8', RF, { orderId: 'ORD-1001', amount: 5.5 }, [C('refund just €5,50 on ORD-1001 please')], 0],
+    ['F9', RF, { orderId: 'ORD-1001', amount: 5.5 }, [C('refund 5 dollars and 50 cents on ORD-1001')], 0],
     ['yes+order+amount', RF, { orderId: 'ORD-1001', amount: 5 }, [C('refund $5 on ORD-1001'), C('yes please, ORD-1001, $5 👍'), C('sí, gracias')], 5],
   ]) assert.equal((await tool(toolName, args, turns)).moved, want, name);
 });
