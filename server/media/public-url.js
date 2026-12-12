@@ -6,7 +6,7 @@ import { domainToUnicode } from 'node:url';
 // visitor's own network). publicUrlProblem refuses, with the field's name, any URL that is not https or whose host is
 // loopback, private (RFC 1918, ULA), link-local, CGNAT (100.64/10), unspecified, multicast, broadcast, documentation or
 // benchmark space, or a name that never resolves on the public internet (localhost, *.localhost, *.local, *.internal,
-// *.lan, *.home.arpa, a single label). IPv4 written in decimal, hex, octal or short form is read the way browsers read
+// *.lan, *.home.arpa, *.home (round 20: a never-delegated name-collision TLD, like .corp), a single label). IPv4 written in decimal, hex, octal or short form is read the way browsers read
 // it (the WHATWG URL parser turns https://2130706433/ and https://0x7f.1/ into 127.0.0.1), and IPv6 forms that embed an
 // IPv4 address (::ffff:a.b.c.d mapped, ::a.b.c.d compatible, 64:ff9b::/96 NAT64, 2002::/16 6to4) are judged by that
 // address. A name is not resolved here (no network); DNS that points a public name at a private address is the
@@ -65,7 +65,7 @@ const RESERVED_NAMES = [['test', 'reserved test name (.test)'], ['example', 'res
 const DNS_HELPERS = ['nip.io', 'sslip.io', 'xip.io', 'localtest.me', 'lvh.me', 'vcap.me', 'lacolhost.com'];
 // letters that look like Latin ones (Cyrillic, Greek), so an IDN spelling of localhost is caught too
 const CONFUSABLE = { '\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p', '\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u0456': 'i', '\u0458': 'j', '\u0455': 's', '\u04bb': 'h', '\u03bf': 'o', '\u03b1': 'a', '\u03b9': 'i', '\u03ba': 'k', '\u03bd': 'v', '\u03c4': 't', '\u217c': 'l', '\u04cf': 'l' };
-const PRIVATE_NAMES = [['localhost', 'loopback name'], ['local', 'mDNS name (.local, never on the public internet)'], ['internal', 'internal name (.internal)'], ['intranet', 'internal name'], ['lan', 'local network name (.lan)'], ['home.arpa', 'home network name (.home.arpa)'], ['corp', 'internal name (.corp)'], ['localdomain', 'loopback name']];
+const PRIVATE_NAMES = [['localhost', 'loopback name'], ['local', 'mDNS name (.local, never on the public internet)'], ['internal', 'internal name (.internal)'], ['intranet', 'internal name'], ['lan', 'local network name (.lan)'], ['home.arpa', 'home network name (.home.arpa)'], ['corp', 'internal name (.corp)'], ['localdomain', 'loopback name'], ['home', 'home network name (.home, never delegated on the public internet)']];
 
 /**
  * Why this URL cannot receive a public form, or null when it can: the field name leads the message

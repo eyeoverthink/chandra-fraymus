@@ -17,7 +17,7 @@
 // its header for the source, licence and the Census / StatCan upgrade path). nearby: true picks a metro table here when
 // it covers every clinic, else that area table; a clinic outside the US and Canada still turns distance sort off with
 // a warning (never a failure).
-import { areaOf, areasNear, NATIONAL_POSTAL, nationalLookup } from './postal-centroids.js';
+import { areaOf, areasNear, foldDigits, NATIONAL_POSTAL, nationalLookup } from './postal-centroids.js';
 export const ZIP_TABLES = {
   'us-az-phoenix': {
     label: 'Phoenix metro, Arizona (approximate ZIP centroids)', unit: 'mi',
@@ -41,7 +41,7 @@ export const ZIP_TABLES = {
 };
 
 /** Normalised lookup key for a postal code: upper case, no spaces; US ZIP+4 → the 5-digit ZIP. */
-export const postalKey = s => { const k = String(s ?? '').toUpperCase().replace(/\s+/g, ''); return /^\d{5}-?\d{4}$/.test(k) ? k.slice(0, 5) : k; };
+export const postalKey = s => { const k = foldDigits(s).toUpperCase().replace(/\s+/g, ''); return /^\d{5}-?\d{4}$/.test(k) ? k.slice(0, 5) : k; };
 
 /** One country's national table in the shape the finder uses (null when none is bundled). */
 export function nationalTable(country) {

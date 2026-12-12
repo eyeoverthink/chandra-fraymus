@@ -28,6 +28,7 @@ import { checkEmergencyNumber, countryCode, emergencyNumbersFor, emergencyText }
 import { koParticles, LABELS_EXTRA, pickLocale } from './site-ui-strings.js';
 import { CLINIC_COUNT, STARTER_I18N } from './site-starter-i18n.js';
 import { pickZipTable } from './zip-centroids.js';
+import { bidiFields, bidiMessage } from './bidi.js';
 
 const hashSeed = s => { let h = 2166136261; for (const ch of String(s || '')) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0; return h; };
 
@@ -517,6 +518,15 @@ Object.assign(CLINIC.notice, {
   ru: 'Пожалуйста, не указывайте симптомы, диагнозы и другие медицинские сведения. Мы используем отправленное только для организации визита; наша команда записи ответит в течение одного рабочего дня. В экстренном случае звоните {emergency}.',
   fil: 'Huwag isama ang mga sintomas, diagnosis o iba pang detalyeng medikal. Ginagamit lang namin ang ipinadala mo para ayusin ang iyong pagbisita, at sumasagot ang aming scheduling team sa loob ng isang araw ng trabaho. Kung ito ay emergency, tumawag sa {emergency}.',
 });
+// round 20: the emergency lines in Hebrew, Tamil and isiZulu (af had them; written by the builder, native review
+// recommended for all four)
+Object.assign(CLINIC.footerNote, { he: 'במקרה חירום, יש להתקשר ל־{emergency}.', ta: 'அவசர நிலையில் {emergency} என்ற எண்ணை அழைக்கவும்.', zu: 'Uma kuyisimo esiphuthumayo, shayela {emergency}.' });
+Object.assign(CLINIC.notice, {
+  he: 'נא לא לכתוב תסמינים, אבחנות או פרטים רפואיים אחרים. אנחנו משתמשים במה שנשלח רק כדי לתאם את הביקור, וצוות התורים שלנו עונה בתוך יום עבודה אחד. במקרה חירום, יש להתקשר ל־{emergency}.',
+  ta: 'அறிகுறிகள், நோயறிதல்கள் அல்லது பிற மருத்துவ விவரங்களைச் சேர்க்க வேண்டாம். நீங்கள் அனுப்புவதை உங்கள் வருகையை ஏற்பாடு செய்ய மட்டுமே பயன்படுத்துகிறோம்; எங்கள் சந்திப்புக் குழு ஒரு வேலை நாளுக்குள் பதிலளிக்கும். அவசர நிலையில் {emergency} என்ற எண்ணை அழைக்கவும்.',
+  zu: 'Sicela ungafaki izimpawu, ukuxilongwa noma eminye imininingwane yezempilo. Lokho okuthumelayo sikusebenzisela kuphela ukuhlela ukuvakasha kwakho, futhi ithimba lethu lokubhuka liphendula phakathi kosuku olulodwa lokusebenza. Uma kuyisimo esiphuthumayo, shayela {emergency}.',
+});
+Object.assign(EMERGENCY_LABEL, { ta: 'அவசர உதவி', zu: 'Isimo esiphuthumayo' });
 // Round 18: the emergency number check lives in emergency-numbers.js (shared with publishProblems, which re-runs it on
 // the current clinics at publish time); re-exported here for callers of the starter.
 export { checkEmergencyNumber };
@@ -812,7 +822,11 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     };
     for (const [i, c] of clinicsIn.entries()) {
       const id = slug(c.id || c.name) || `clinic-${i + 1}`;
-      const cname = `${name} ${c.name || ''}`.trim();
+      // round 20: the brand is put before the clinic name only when the name does not carry it already (R20: "Meridian
+      // Health India Meridian Mumbai 1"); a name that contains the whole brand, or starts with its first word, is kept
+      const brandFirst = String(name).trim().split(/\s+/)[0] || '';
+      const carriesBrand = n => { const low = String(n).toLocaleLowerCase(); return !!n && (low.includes(String(name).toLocaleLowerCase()) || (brandFirst.length >= 3 && (low === brandFirst.toLocaleLowerCase() || low.startsWith(`${brandFirst.toLocaleLowerCase()} `)))); };
+      const cname = carriesBrand(c.name) ? String(c.name).trim() : `${name} ${c.name || ''}`.trim();
       clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await clinicImage(c, id, cname), cta: { label: P(CLINIC.hereCta) } });
     }
     // the country each clinic was given in the brief, so publishProblems can re-run the check on the current clinics
@@ -1027,6 +1041,9 @@ export function briefProblems(brief) {
   const v = normaliseVertical(brief.vertical || brief.industry);
   if (v && Array.isArray(brief.pages)) { const bad = brief.pages.filter(x => !VERTICAL_PAGES[v].includes(x)); if (bad.length) p.push(`pages ${bad.join(', ')} are not ${v} pages (have: ${VERTICAL_PAGES[v].join(', ')})`); }
   for (const k of ['bookingUrl', 'requestUrl', 'reservationsUrl']) if (brief[k] != null) { try { if (new URL(brief[k]).protocol !== 'https:') p.push(`${k} must be https`); } catch { p.push(`${k} must be an absolute https URL`); } }
+  // round 20: a bidirectional control character in a name or title (R20: U+202E in the brand reversed the text on
+  // every page, <title> included); the message is the owner's sentence (it is also SiteBuildError.messages)
+  for (const f of bidiFields(brief)) p.push(bidiMessage(f, /^(brand\.name|name)$/.test(f.path) ? 'business name' : null));
   return p;
 }
 
@@ -1054,7 +1071,8 @@ export function briefClaims(brief = {}, vertical = normaliseVertical(brief.verti
 
 export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'auto', translate = true, strictTranslations = false, probe = modelAvailable, chatFactory = poolChatFn, embed = 'auto', siteImages = null, photoPainter = null, photoWaitMs = undefined, mapSource = null } = {}) {
   const problems = briefProblems(brief);
-  if (problems.length) throw new SiteBuildError(problems.map(x => `brief: ${x}`));
+  // round 20: messages are the same problems without the developer prefix, for a person (the Site CMS shows those)
+  if (problems.length) throw Object.assign(new SiteBuildError(problems.map(x => `brief: ${x}`)), { messages: problems });
   if (!imageDir) throw new Error('imageDir is required (placeholder photos are written there)');
   const vertical = normaliseVertical(brief.vertical || brief.industry);
   // round 8: locale codes are compared in lower case everywhere (pt-BR and pt-br are one locale; R8 found "no text for

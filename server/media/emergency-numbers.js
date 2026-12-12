@@ -68,6 +68,8 @@ const UNKNOWN = {
   // round 9
   zh: '当地的急救电话', 'zh-Hant': '當地的緊急電話', ms: 'nombor kecemasan tempatan', id: 'nomor darurat setempat', is: 'neyðarnúmerið á þínu svæði', ko: '지역 응급 번호', ar: 'رقم الطوارئ المحلي', el: 'τον τοπικό αριθμό έκτακτης ανάγκης', da: 'det lokale alarmnummer', af: 'die plaaslike noodnommer', ht: 'nimewo ijans lokal la', vi: 'số khẩn cấp tại địa phương',
 };
+// round 20 (written by the builder; native review recommended)
+Object.assign(UNKNOWN, { he: 'מספר החירום המקומי', ta: 'உள்ளூர் அவசர எண்', zu: 'inombolo yezimo eziphuthumayo yendawo yakini', af: 'jou plaaslike noodnommer' });
 const regionName = (code, lang) => { try { return new Intl.DisplayNames([lang], { type: 'region' }).of(String(code).toUpperCase()) || code; } catch { return code; } };
 const orList = (items, lang) => { try { return new Intl.ListFormat(lang, { style: 'long', type: 'disjunction' }).format(items); } catch { return items.join(' / '); } };
 
@@ -133,6 +135,12 @@ export function countryCode(x) {
 export function checkEmergencyNumber(given, countries, { override = false } = {}) {
   const text = given == null ? '' : String(given).trim();
   if (!text) return null;
+  // round 20: the number is printed as the one to call, so each number must be plain ASCII digits with an optional
+  // leading + (R20: "*101" passed as 101 and the page said "call *101"). Words between numbers ("or", a country name in
+  // brackets) are fine; a number with *, #, a dash, a letter or another script's digits is refused, and an owner
+  // override does not lift it (it is never a diallable emergency number as written)
+  const parts = text.replace(/\([^()\d]*\)/g, ' ').split(/[\s,;/]+/).filter(Boolean);
+  const badFormat = /[*#]/.test(text) || parts.some(x => /[\p{N}+]/u.test(x) && !/^\+?[0-9]+\.?$/.test(x));
   const tokens = [...new Set(text.match(/\d{2,6}/g) || [])];
   const raws = (countries || []).length ? countries : [null];
   const unresolved = [], unknown = [], codes = [];
@@ -147,5 +155,5 @@ export function checkEmergencyNumber(given, countries, { override = false } = {}
   const wrongFor = codes.filter(c => !tokens.some(t => expected[c].includes(t)));
   const unlisted = codes.length ? tokens.filter(t => !listed.has(t)) : [];
   const mismatch = wrongFor.length > 0 || unlisted.length > 0;
-  return { given: text, expected, mismatch, wrongFor, unlisted, unresolved, unknown, override: override === true, blocked: override !== true && (mismatch || unresolved.length > 0 || unknown.length > 0) };
+  return { given: text, expected, mismatch, wrongFor, unlisted, unresolved, unknown, badFormat, override: override === true, blocked: badFormat || (override !== true && (mismatch || unresolved.length > 0 || unknown.length > 0)) };
 }
