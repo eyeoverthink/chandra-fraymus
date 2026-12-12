@@ -41,6 +41,8 @@ import { installDeliverRoutes } from './media/deliverables.js';
 import { installMakeChainRoutes } from './media/make-chains-service.js';
 import { installWorldRoutes } from './media/world-builder.js';
 import { installTakeRoutes } from './media/take-render.js';
+import { installMenderExportRoutes } from './media/mender-export.js';
+import { SITES_DIR } from './media/page-builder.js';
 import { installFigureRoutes } from './media/figures.js';
 import { installEmailRoutes } from './email/routes.js';
 import { installEvalRoutes } from './evals/routes.js';
@@ -563,6 +565,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installEmailRoutes(app);        // email: read/search over IMAP, local drafts, send over SMTP (an app password)
   installEvalRoutes(app); installSupportRoutes(app); // eval harness (server/evals) + support agent: KB, cited answers, policy actions (server/support)
   installFigureRoutes(app);       // characters placed in city pages (figures.js); before worlds: /api/worlds/:id would swallow /api/worlds/place-character
+  installMenderExportRoutes(app, { sitesDir: SITES_DIR });
   installTakeRoutes(app);          // camera takes in a city: replayed as colour, clay and depth reference videos (take-render.js); before worlds: /api/worlds/:id would swallow /api/worlds/takes
   installWorldRoutes(app);         // walkable worlds: a place or a picture as a page you can walk through (world-builder.js)
   installGameRoutes(app);          // platform games: words or a picture as a winnable, played-through game page (game-builder.js)

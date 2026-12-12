@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import CreationPanel from './CreationPanel.jsx';
 import PackageReview from './PackageReview.jsx';
+import MenderExport from './MenderExport.jsx';
 import { reviewableJobs } from './packageReview.js';
 import { buildMakerBody, musicOptions, voiceOptions, brandKitImages } from './creationStudio.js';
 
@@ -277,6 +278,7 @@ export default function CreationStudio() {
         <button data-launch onClick={launch} disabled={launching} style={{ marginTop: 12, width: '100%', border: 'none', borderRadius: 8, padding: '10px 0', fontWeight: 600, fontSize: 14, color: '#fff', cursor: launching ? 'wait' : 'pointer', opacity: launching ? 0.7 : 1, background: 'linear-gradient(135deg, #7c3aed, #a78bfa)' }}>{launching ? 'Starting…' : '▶ Make it'}</button>
       </div>
 
+      <MenderExport />
       <h3 style={{ fontSize: 14, color: '#bbb', margin: '18px 0 8px' }}>Review &amp; approve a package</h3>
       <p style={{ fontSize: 12, color: '#777', margin: '0 0 8px' }}>Commercials and song releases make a package: every shape, its numbers and captions. Approve signs it; the zip holds every file.</p>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>

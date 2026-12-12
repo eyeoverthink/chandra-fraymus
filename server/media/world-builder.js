@@ -38,6 +38,7 @@ import { placeGeographically, realElevation, heightsFromElevation, ontoLand, rea
 import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-ground.js';
 import { findAddress, findPlace, parseStreetAddress } from './map-tools.js';
 import { cityData } from './city-data.js';
+import { sealCitySnapshot, writeCitySnapshot } from './mender-export.js';
 import { tuneForCity } from './traffic-tuner-service.js';
 import { machineFacts, machineLayout, machineWeather, machineScript, machineActive, townStructures, itemScript, machineEvents, townDelta, buildingDetail, worksStructures, worksDetail } from './machine-city.js';
 import { readArtifact } from '../hermes/free-tools.js';
@@ -425,7 +426,7 @@ export async function walkCheck(url, { landmarks = 0 } = {}) {
 // ── a street address as a city you walk through (page-kit/city.js) ───────────────────────────────────
 
 const CITY_KIT = join(dirname(fileURLToPath(import.meta.url)), 'page-kit', 'city.js');
-export function cityPage(spec, { credit = '', live = 'weather.js', liveEveryMs = 600000, signals = true, beacons = false, town = false, card = null } = {}) {
+export function cityPage(spec, { credit = '', live = 'weather.js', liveEveryMs = 600000, signals = true, beacons = false, town = false, card = null, geometryHash = null } = {}) {
   const kit = readFileSync(CITY_KIT, 'utf8');
   if (/<\/script/i.test(kit)) throw new Error('city.js must not contain a closing script tag');
   const data = JSON.stringify(spec.city).replace(/</g, '\\u003c');
@@ -455,7 +456,7 @@ html,body{margin:0;height:100%;background:#a9c3dc;color:#eef2f8;font:15px/1.45 s
 <div id="dock"><div id="sig"></div><div id="wx"></div><div class="help">W/S walk · A/D step · drag to look · Shift run · F fly · E/Q up/down</div></div>
 <div id="near"></div><div id="mode">walking</div><div class="credit">${esc(credit)}</div>
 <script>${kit}</script>
-<script>ChandraCity.mount(document.getElementById('city'), ${data});
+<script>ChandraCity.mount(document.getElementById('city'), ${data}, ${JSON.stringify(geometryHash)});
 // live weather: weather.js beside this page, re-read every 10 minutes (the page may load scripts from its own address)
 window.__chandraWeather = function (w) { ChandraCity.setWeather(w); };${beacons ? '\nwindow.__chandraMachine = function (m) { ChandraCity.setBeacons(m); };' : ''}${town ? '\nwindow.__chandraTown = function (t) { ChandraCity.setStructures(t); };\nwindow.__chandraEvents = function (e) { ChandraCity.setCouriers(e); };\nwindow.__chandraWorks = function (w) { ChandraCity.setWorks(w); };' : ''}
 (function load() { var s = document.createElement('script'); s.src = '${live}?t=' + Date.now() + (window.__chandraTownLast ? '&after=' + encodeURIComponent(window.__chandraTownLast) : ''); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(load, ${Number(liveEveryMs) || 600000}); })();
@@ -463,6 +464,24 @@ ${signals ? `// traffic lights: the plan Chandra tuned for this place in the sim
 window.__chandraSignals = function (p) { ChandraCity.setSignals(p); };
 (function loadSig() { var s = document.createElement('script'); s.src = 'signals.js?t=' + Date.now(); s.onload = s.onerror = function () { s.remove(); }; document.head.appendChild(s); setTimeout(loadSig, 600000); })();` : ''}</script>
 </body></html>`;
+}
+
+/** Keep walking until a collision is observed, or the bounded probe expires. */
+export async function probeCityWall({ aim, read, press, wait, maxAttempts = 10 }) {
+  const targetDistance = await aim();
+  const before = await read();
+  let hit = before;
+  for (let i = 0; targetDistance != null && i < maxAttempts && hit.blocked <= before.blocked; i++) {
+    await press();
+    await wait(6300);
+    hit = await read();
+  }
+  const walls = hit.blocked > before.blocked;
+  const distanceMoved = Math.hypot(hit.x - before.x, hit.z - before.z);
+  const problem = walls ? null : targetDistance == null
+    ? 'no suitable building wall was found for the collision check'
+    : `could not verify a wall collision after running ${distanceMoved.toFixed(1)} m toward a wall initially ${targetDistance.toFixed(1)} m away`;
+  return { hit, walls, targetDistance, distanceMoved, problem };
 }
 
 /** Open a city page, check it draws, walk into the street, and check you cannot walk through a building. */
@@ -498,14 +517,14 @@ export async function cityWalkCheck(url, { minBuildings = 20 } = {}) {
     const down = await page.evaluate(() => window.__chandraCity.state());
     if (down.mode !== 'walk' || Math.abs(down.y - down.ground - 1.7) > 0.05) problems.push('pressing F again did not land');
     // a building stops you: walk at the address building from the start until something blocks
-    await page.evaluate(() => window.__chandraCity.faceNearestBuilding());
-    await new Promise(r => setTimeout(r, 200));
-    const b0 = (await page.evaluate(() => window.__chandraCity.state())).blocked;
-    await page.evaluate(() => { window.__chandraCity.press('KeyW', 6000); window.__chandraCity.press('ShiftLeft', 6000); });
-    await new Promise(r => setTimeout(r, 6300));
-    const hit = await page.evaluate(() => window.__chandraCity.state());
-    const walls = hit.blocked > b0;
-    if (!walls) problems.push('running at the nearest building for 6 s never met a wall: buildings can be walked through');
+    const probe = await probeCityWall({
+      aim: () => page.evaluate(() => window.__chandraCity.faceNearestBuilding()),
+      read: () => page.evaluate(() => window.__chandraCity.state()),
+      press: () => page.evaluate(() => { window.__chandraCity.press('KeyW', 6000); window.__chandraCity.press('ShiftLeft', 6000); }),
+      wait: ms => new Promise(r => setTimeout(r, ms)),
+    });
+    const { hit, walls } = probe;
+    if (probe.problem) problems.push(probe.problem);
     // traffic: cars and people exist where there are streets, and they move
     if (hit.cars && !(hit.carTravel > before.carTravel)) problems.push(`${hit.cars} cars never moved`);
     if (hit.people && !(hit.walkTravel > before.walkTravel)) problems.push(`${hit.people} people never moved`);
@@ -601,7 +620,10 @@ async function cityPageJob(id, t0, request, spec, fixes, facts, city, label) {
     const slug = slugFor(spec.name, id.slice(6));
     dir = join(SITES_DIR, slug);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'index.html'), cityPage(spec, { credit: 'Buildings, streets and places: Protomaps © OpenStreetMap contributors (NOMAD offline map)' }), 'utf8');
+    const geometryHash = writeCitySnapshot(dir, city);
+    const html = cityPage(spec, { credit: 'Buildings, streets and places: Protomaps © OpenStreetMap contributors (NOMAD offline map)', geometryHash });
+    writeFileSync(join(dir, 'index.html'), html, 'utf8');
+    sealCitySnapshot(dir, html);
     const url = `http://127.0.0.1:${PORT}/sites/${slug}/`;
     setW(id, { stage: 'opening it in a browser' });
     const seen = await verifyPage(url, { motionExpected: false });
