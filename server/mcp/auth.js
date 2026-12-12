@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { IS_LOOPBACK_BIND, LOCAL_ORIGINS, PRODUCTION } from '../config.js';
 import { db } from '../db.js';
 import { isLoopbackRemote } from '../local-http.js';
+import { IGNORABLE, nameSkeleton, isNamedPrincipal } from '../security/principal.js';
 import { receiptForAdminWrite, receiptForAdminDenied, receiptForAdminDeniedSummary } from '../fleet/receipts.js';
 import { OPERATOR_HEADER, INTERNAL_HEADER, operatorSecretMatches, internalSecretMatches, uiCookieMatches, uiHeaderMatches, pathKeyMatches, sandboxedRunsActive, uiPairingRequired } from '../local-operator.js';
 
@@ -607,43 +608,79 @@ export function installOAuthRoutes(app) {
   });
 }
 
+/**
+ * Round 26 (ruling 1): the people tokens are minted for. Every token used to carry the user 'local', so two NAMED
+ * admins (the two-admin rules of the findings store) could not exist on a stock install. An admin now names the person
+ * a token or OAuth client is for; the name becomes its user id. A name is refused when it is a shared identity ('local',
+ * 'admin', ...: 400) or when its confusable skeleton (server/security/principal.js: case folded, capital I with l, 0 with
+ * O, 1 with l, rn with m, look-alike letters) matches an existing person spelled differently (409). The same exact name
+ * again gets another token for that person. Tokens minted without a name stay 'local', as before.
+ */
+export function knownPeople() {
+  const out = new Set();
+  for (const t of ['access_tokens', 'oauth_clients']) for (const r of db.prepare(`SELECT DISTINCT user_id FROM ${t}`).all()) if (r.user_id && isNamedPrincipal(r.user_id)) out.add(r.user_id);
+  if (process.env.MCP_ADMIN_USER && isNamedPrincipal(process.env.MCP_ADMIN_USER)) out.add(process.env.MCP_ADMIN_USER);
+  return [...out];
+}
+export function personProblem(person) {
+  if (person === undefined || person === null || person === '') return null;
+  if (typeof person !== 'string') return { status: 400, error: 'person must be a name (text)' };
+  const exact = person.replace(IGNORABLE, '').normalize('NFKC').trim();
+  if (exact.length < 2 || exact.length > 80 || /[\u0000-\u001f\u007f]/.test(exact)) return { status: 400, error: 'person must be a name of 2 to 80 characters' };
+  if (!isNamedPrincipal(exact)) return { status: 400, error: `"${exact.slice(0, 40)}" is a shared identity, not a person: name the person this token is for` };
+  const sk = nameSkeleton(exact);
+  const people = knownPeople();
+  if (people.some(p => p.normalize('NFKC').trim() === exact)) return null;   // this exact person already has tokens
+  const clash = people.find(p => p.normalize('NFKC').trim() !== exact && nameSkeleton(p) === sk);
+  if (clash) return { status: 409, error: `"${exact.slice(0, 40)}" reads the same as the existing person "${clash.slice(0, 40)}" (same letters once case and look-alike characters are folded): use that exact name for the same person, or a clearly different name for someone else` };
+  return null;
+}
+const personOf = (b) => (b && typeof b.person === 'string' && b.person.trim() ? b.person.replace(IGNORABLE, '').normalize('NFKC').trim() : null);
+
 export function installAccessRoutes(app) {
-  const uid = () => 'local';
   const adminGate = requireApiAuth({ requiredScope: 'admin' });
+  const person = (uid) => (uid && isNamedPrincipal(uid) ? uid : null);
 
   app.get('/api/access', adminGate, (_req, res) => res.json({
-    tokens: db.prepare("SELECT id, name, kind, scopes, expires_at, created_at, last_used FROM access_tokens WHERE user_id = ? AND (kind = 'pat' OR expires_at > ?) ORDER BY created_at DESC").all(uid(), now()),
-    clients: db.prepare('SELECT client_id, name, scopes, created_at FROM oauth_clients WHERE user_id = ? ORDER BY created_at DESC').all(uid()),
+    tokens: db.prepare("SELECT id, user_id, name, kind, scopes, expires_at, created_at, last_used FROM access_tokens WHERE (kind = 'pat' OR expires_at > ?) ORDER BY created_at DESC").all(now())
+      .map(({ user_id: u, ...t }) => ({ ...t, person: person(u) })),
+    clients: db.prepare('SELECT client_id, user_id, name, scopes, created_at FROM oauth_clients ORDER BY created_at DESC').all().map(({ user_id: u, ...c }) => ({ ...c, person: person(u) })),
     envAdminToken: !!(process.env.MCP_ADMIN_TOKEN || process.env.CHANDRA_API_TOKEN),
   }));
 
   app.post('/api/access/tokens', adminGate, (req, res) => {
     try {
       const b = req.body || {};
-      const made = createToken(uid(), b.name, b.scopes, patTtlSeconds(b.ttlDays));
-      res.locals.auditDetail = { action: 'token.create', id: made.id, name: String(b.name || 'token').slice(0, 60), scopes: cleanScopes(b.scopes) };   // never the token
-      res.json(made);
+      const bad = personProblem(b.person);
+      if (bad) return res.status(bad.status).json({ error: bad.error });
+      const who = personOf(b);
+      const made = createToken(who || 'local', b.name, b.scopes, patTtlSeconds(b.ttlDays));
+      res.locals.auditDetail = { action: 'token.create', id: made.id, name: String(b.name || 'token').slice(0, 60), scopes: cleanScopes(b.scopes), person: who };   // never the token
+      res.json({ ...made, person: who });
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 
   app.post('/api/access/clients', adminGate, (req, res) => {
     try {
       const b = req.body || {};
-      const made = createClient(uid(), b.name, b.scopes);
-      res.locals.auditDetail = { action: 'client.create', clientId: made.clientId, name: String(b.name || 'client').slice(0, 60), scopes: cleanScopes(b.scopes) };   // never the secret
-      res.json(made);
+      const bad = personProblem(b.person);
+      if (bad) return res.status(bad.status).json({ error: bad.error });
+      const who = personOf(b);
+      const made = createClient(who || 'local', b.name, b.scopes);
+      res.locals.auditDetail = { action: 'client.create', clientId: made.clientId, name: String(b.name || 'client').slice(0, 60), scopes: cleanScopes(b.scopes), person: who };   // never the secret
+      res.json({ ...made, person: who });
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 
   app.delete('/api/access/tokens/:id', adminGate, (req, res) => {
     res.locals.auditDetail = { action: 'token.revoke', id: String(req.params.id).slice(0, 80) };
-    res.json({ ok: Number(db.prepare('DELETE FROM access_tokens WHERE id = ? AND user_id = ?').run(req.params.id, uid()).changes) > 0 });
+    res.json({ ok: Number(db.prepare("DELETE FROM access_tokens WHERE id = ?").run(req.params.id).changes) > 0 });
   });
 
   app.delete('/api/access/clients/:id', adminGate, (req, res) => {
     const id = req.params.id;
     res.locals.auditDetail = { action: 'client.revoke', clientId: String(id).slice(0, 80) };
-    const r = db.prepare('DELETE FROM oauth_clients WHERE client_id = ? AND user_id = ?').run(id, uid());
+    const r = db.prepare('DELETE FROM oauth_clients WHERE client_id = ?').run(id);
     if (Number(r.changes)) db.prepare('DELETE FROM access_tokens WHERE client_id = ?').run(id);
     res.json({ ok: Number(r.changes) > 0 });
   });

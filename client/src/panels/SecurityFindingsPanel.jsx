@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META, confirmBody, publicDataLine, partialScanLine, loadInventory, canConfirm, inventoryLoadLine, INVENTORY_PAGE_SIZE, declarationLine } from './securityFindings.js';
+import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META, confirmBody, publicDataLine, partialScanLine, loadInventory, canConfirm, inventoryLoadLine, INVENTORY_PAGE_SIZE, declarationLine, entryLabel } from './securityFindings.js';
 
 // Security findings dashboard (gauntlet r11 D6): what security.scan found, in plain words, with a status a person sets
 // (open / accepted risk / fixed / false positive), who set it, and the history. Changes are admin writes: they need
@@ -172,7 +172,7 @@ function InventoryBlock({ s, root, onConfirmed }) {
       {groups.map(g => (
         <details key={g.id} open={g.id === 'gap' || g.id === 'unknown' || g.id === 'unmodelled'}>
           <summary style={{ fontSize: 12, color: g.color, cursor: 'pointer' }}>{g.label} ({g.entries.length}): {g.help}</summary>
-          <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{g.entries.map((e, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{e.file}:{e.line}</code> {e.kind}{e.method ? ` ${e.method}` : ''}{e.path ? ` ${e.path}` : ''}: {e.why}{e.declared ? <em style={{ color: '#7dd3fc' }}> (declared public by design: {e.declared.reason}; see the declarations above)</em> : null}</li>)}</ul>
+          <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{g.entries.map((e, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{e.file}:{e.line}</code> {entryLabel(e)}: {e.why}{e.declared ? <em style={{ color: '#7dd3fc' }}> (declared public by design: {e.declared.reason}; see the declarations above)</em> : null}</li>)}</ul>
         </details>
       ))}
       {s.id === '164.312(a)(1)' && groups.length > 0 && !s.confirmation?.valid && !partial && (

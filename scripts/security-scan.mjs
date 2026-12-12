@@ -27,12 +27,13 @@ try {
   const problems = validateSarif(r.sarif);
   if (problems.length) { console.error('SARIF self-check failed:\n' + problems.slice(0, 5).join('\n')); process.exit(3); }
   if (out) writeFileSync(out, JSON.stringify(r.sarif, null, 2));
-  if (json) console.log(JSON.stringify({ counts: r.counts, byRule: r.byRule, stats: r.stats, notes: r.notes }, null, 2));
+  if (json) console.log(JSON.stringify({ counts: r.counts, entryCounts: r.entryCounts, byRule: r.byRule, stats: r.stats, notes: r.notes }, null, 2));
   else console.log(r.summary);
   if (out) console.log(`SARIF 2.1.0 written to ${out}`);
   const order = ['critical', 'high', 'medium', 'low'];
   if (failOn && order.includes(failOn)) {
-    const bad = order.slice(0, order.indexOf(failOn) + 1).reduce((n, s) => n + r.counts[s], 0);
+    // round 26 (ruling 3): entry points that are not cleared (gap, authz-unknown, unknown, unmodelled) count too
+    const bad = order.slice(0, order.indexOf(failOn) + 1).reduce((n, s) => n + r.counts[s] + (r.entryCounts?.[s] || 0), 0);
     if (bad > 0) process.exit(1);
   }
 } catch (e) { console.error(`security-scan: ${e.message}`); process.exit(2); }
