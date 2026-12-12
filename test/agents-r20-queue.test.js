@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os';
 const root = mkdtempSync(join(tmpdir(), 'r20-queue-'));
 mkdirSync(join(root, 'agents'), { recursive: true });
 writeFileSync(join(root, 'agents', 'northwind-support.md'), `---\nid: northwind-support\nname: Northwind Support\nrole: Customer support agent\ntools: support.refund, support.order_lookup\nprivacy: pii\n---\nYou are Northwind's support agent.\n`);
-process.env.CHANDRA_DATA_DIR = process.env.CHANDRA_DATA_DIR || join(root, 'data');
+// its own data folder (inside the run's data folder when one is set): the pending-approval counts must not see other test files' rows
+process.env.CHANDRA_DATA_DIR = join(process.env.CHANDRA_DATA_DIR || root, 'r20-queue-' + process.pid);
 mkdirSync(join(process.env.CHANDRA_DATA_DIR, 'agents'), { recursive: true });
 for (const dir of [join(root, 'agents'), join(process.env.CHANDRA_DATA_DIR, 'agents')]) writeFileSync(join(dir, 'northwind-front.md'), `---
 id: northwind-front
