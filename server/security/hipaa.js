@@ -17,6 +17,7 @@ import { uiPairingRequired } from '../local-operator.js';
 import { verifyChain, signingKeyInfo } from '../fleet/receipts.js';
 import { DEFAULT_PAT_TTL_DAYS } from '../mcp/auth.js';
 import { isAdvisory } from './tier.js';
+import { annotateEntries, rowDynamic, rowNote } from './dast/evidence.js';   // DAST hook (2026-12-12)
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const HIPAA_SPEC = 'HIPAA Security Rule, 45 CFR 164.312 (technical safeguards)';
@@ -244,6 +245,8 @@ export const RULE_TO_HIPAA = {
   'tls/weak-protocol': [['164.312(e)(1)', 'Transmission security: encryption (TLS 1.0/1.1 allowed)']],
   'template/unescaped-output': [['164.312(c)(1)', 'Integrity (pages altered for the user)'], ['164.312(d)', 'Person or entity authentication (sessions stolen)']],
   'git/secret-in-history': [['164.312(d)', 'Person or entity authentication (a leaked credential still valid until rotated)'], ['164.312(a)(1)', 'Encryption and decryption (keys in history)']],
+  // DAST hook (2026-12-12): an entry a dynamic probe got into without valid credentials
+  'dast/verified-open': [['164.312(a)(1)', 'Access control (a dynamic probe got in without valid credentials)'], ['164.312(d)', 'Person or entity authentication (a stranger was not refused)']],
 };
 /** Round 19: Python / Go / Java rules map like the JavaScript rule with the same suffix (py/sql-injection ~ js/sql-injection). */
 export function hipaaOfRule(ruleId) {
@@ -273,7 +276,7 @@ export const HIPAA_SCAN_DISCLAIMER = 'A map of the scanned application\'s code f
  * not-assessed (no scanner rule looks at it, e.g. audit controls). Never "met". Works on scanRepo() findings or on
  * stored findings (listScanFindings), whose fixed, gone and confirmed false-positive entries drop out.
  */
-export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, coverage = null, confirmation = null, scanId = null, approvedEntries = null } = {}) {
+export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, coverage = null, confirmation = null, scanId = null, approvedEntries = null, dynamic = null } = {}) {
   // review r18: a root with no scan on record is "not scanned", never "no findings" (absence of a scan is not evidence)
   const wasScanned = scanned ?? (findings || []).length > 0;
   // round 25 (ruling 3): an entry declared public by design in .chandra-security.json counts as public only once two
@@ -285,6 +288,8 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
   const approvedAt = new Set((rawEntries || []).filter(declaredOk).map(e => `${e.file}:${e.line}`));
   const live = (findings || []).filter(x => x.present !== false && x.status !== 'fixed' && !(x.status === 'false_positive' && x.reviewState !== 'pending'))
     .filter(x => !(x.ruleId === 'express/missing-auth' && approvedAt.has(`${x.file}:${x.line}`)));
+  // DAST hook (2026-12-12): a dynamic run that still counts adds a high finding for every verified-open entry
+  if (dynamic?.valid && Array.isArray(dynamic.findings)) live.push(...dynamic.findings);
   // round 19 (F2): statuses follow coverage. "No scanner findings" needs files of a language with rules for the
   // safeguard to have been analysed, and at least 90% of the code files read; otherwise it is "not assessed" (none
   // read) or "partially assessed" (some read). A scan whose coverage was not recorded cannot claim "no findings".
@@ -375,6 +380,8 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
       inventory = cov?.auth?.entries || null;
       // round 25 (ruling 3): approved declarations read public (with who approved), unapproved ones keep their state
       if (inventory && inventory.some(e => e.declared)) inventory = inventory.map(e => (e.declared ? { ...e, declared: { ...e.declared, approvedBy: approvals.get(e.declared.id) || [], approved: declaredOk(e) }, ...(declaredOk(e) ? { state: 'public', why: `declared public by design in .chandra-security.json (${e.declared.reason}), approved by ${(approvals.get(e.declared.id) || []).slice(0, 2).join(' and ')}; the scanner found: ${e.why}` } : {}) } : e));
+      // DAST hook (2026-12-12): each entry's dynamic verdict; a verified-open entry reads as a gap whatever the static state
+      inventory = annotateEntries(inventory, dynamic, { override: true });
       const entryCount = Number.isFinite(cov?.auth?.entryCount) ? cov.auth.entryCount : (inventory ? inventory.length : 0);
       const states = inventory && inventory.some(e => e.declared) ? inventory.reduce((m, e) => { m[e.state] = (m[e.state] || 0) + 1; return m; }, {})
         : cov?.auth?.stateCounts || (inventory || []).reduce((m, e) => { m[e.state] = (m[e.state] || 0) + 1; return m; }, {});
@@ -414,6 +421,7 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
         }
       }
       if (confirmation && !hashOk && status !== 'inventory-needs-confirmation' && staleNote) summary = `${summary}${staleNote}`;
+      if (dynamic && wasScanned) summary = `${summary}${rowNote(dynamic, status)}`;   // DAST hook (2026-12-12)
     }
     // round 21b (ruling 1): every row says what was not analysed by policy (excluded, skipped), and why
     const notAnalysed = cov?.notAnalysed || [];
@@ -422,7 +430,8 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
       summary = `${summary} Not analysed by policy (each listed with its reason): ${notAnalysed.slice(0, 6).map(part).join('; ')}${notAnalysed.length > 6 ? '; ...' : ''}.`;
     }
     const scanCtx = (s.id === '164.312(a)(1)' || s.id === '164.312(d)') ? { scanId, codeHash: cov?.codeHash ?? null, optionsHash: cov?.optionsHash ?? null, publicData: cov?.publicData ?? null, partialScan: ps } : {};
-    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, inventory, ...scanCtx, ...(confirmationOut ? { confirmation: confirmationOut } : {}), notAnalysed, coverage: covered, likelySafeShown: structural.length, advisoriesShown: advisories.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
+    const dyn = (s.id === '164.312(a)(1)' || s.id === '164.312(d)') && dynamic ? { dynamic: rowDynamic(dynamic) } : {};   // DAST hook (2026-12-12)
+    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, inventory, ...scanCtx, ...dyn, ...(confirmationOut ? { confirmation: confirmationOut } : {}), notAnalysed, coverage: covered, likelySafeShown: structural.length, advisoriesShown: advisories.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
   });
   return { spec: HIPAA_SPEC, disclaimer: HIPAA_SCAN_DISCLAIMER, observedAt: new Date(now).toISOString(), target: { kind: 'scanned-app', root: String(root || ''), label: `the scanned application at ${root} (its code findings), not this Chandra install` }, coverage: servedCoverageOf(cov), safeguards };
 }

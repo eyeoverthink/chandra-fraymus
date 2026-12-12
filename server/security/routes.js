@@ -13,6 +13,10 @@ import { hipaaSection } from './hipaa.js';
 import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
 import { addFinding, listFindings, linkRun, addEngagementFile, buildEvidencePack, exportEvidencePack, verifyEvidencePack, verifyEvidencePackDir, packDirFor, CRITERIA } from './evidence.js';
 import { buildRightsDossier, signRightsDossier, verifyRightsDossier } from '../media/rights-dossier.js';
+// DAST hook (2026-12-12): sandboxed dynamic verification, the owner's explicit choice per run
+import { runDynamic } from './dast/index.js';
+import { dynamicBrief } from './dast/store.js';
+import { annotateEntries } from './dast/evidence.js';
 
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
 const needAdmin = (req, res) => {
@@ -44,7 +48,7 @@ let hipaaCache = null; // { at, body }: verifyChain walks the whole receipt chai
 const HIPAA_TTL_MS = 60_000;
 const listParam = v => (Array.isArray(v) ? v : String(v || '').split(',')).map(s => s.trim()).filter(Boolean).slice(0, 100);
 
-export function installSecurityRoutes(app) {
+export function installSecurityRoutes(app, { dast = {} } = {}) {
   // literal paths first: /api/security/engagements/:id would swallow them otherwise
   // ── findings dashboard (r11 D6): scan findings with status, history and plain-language text. Writes are admin
   //    (ADMIN_API_ROUTES in server/mcp/auth.js), so each leaves a chained signed admin_audit receipt naming who.
@@ -52,7 +56,8 @@ export function installSecurityRoutes(app) {
     const root = req.query.root ? String(req.query.root) : null;
     const summary = findingsSummary({ root });
     if (summary?.lastRun) summary.lastRun = { ...summary.lastRun, coverage: servedCoverage(summary.lastRun.coverage) };   // round 24: never the inventory hash
-    res.json({ findings: listScanFindings({ root, status: req.query.status || null, severity: req.query.severity || null }), summary, statuses: FINDING_STATUSES, defaultRoot: REPO_ROOT });
+    const dynRoot = root || summary?.lastRun?.root || null;   // DAST hook (2026-12-12): the current dynamic run, if any
+    res.json({ findings: listScanFindings({ root, status: req.query.status || null, severity: req.query.severity || null }), summary, statuses: FINDING_STATUSES, defaultRoot: REPO_ROOT, dynamic: dynRoot ? dynamicBrief(dynRoot) : null });
   }));
   app.post('/api/security/findings/scan', route(async (req, res) => {
     const path = resolve(String(req.body?.path || REPO_ROOT));
@@ -71,7 +76,35 @@ export function installSecurityRoutes(app) {
   // (the same identity a confirm is made by), and a confirm needs that principal to have fetched every entry
   app.get('/api/security/findings/inventory', findingsRead, route((req, res) => {
     if (!req.query.root) return res.status(400).json({ error: 'send ?root=<scanned folder>[&page=1&pageSize=500]' });
-    res.json(inventoryPage(String(req.query.root), { page: req.query.page ?? 1, pageSize: req.query.pageSize ?? undefined }, { by: adminActor(req).principal }));
+    const page = inventoryPage(String(req.query.root), { page: req.query.page ?? 1, pageSize: req.query.pageSize ?? undefined }, { by: adminActor(req).principal });
+    // DAST hook (2026-12-12): each entry's dynamic verdict beside its scanned state (the state itself is left as scanned)
+    const brief = dynamicBrief(String(req.query.root));
+    res.json(brief ? { ...page, inventory: annotateEntries(page.inventory, brief), dynamic: { runId: brief.runId, valid: brief.valid, reset: brief.reset, counts: brief.counts, allVerified: brief.allVerified } } : page);
+  }));
+  // ── DAST (2026-12-12): sandboxed dynamic verification. Running a client's code is the owner's explicit choice each
+  //    time: a Bearer token with the admin scope (never a tokenless caller, not even the page or the operator secret),
+  //    a reason, and the scan the person viewed ({ root, reason, scanId, codeHash }). An admin write (ADMIN_API_ROUTES),
+  //    so it leaves a signed admin_audit receipt naming the repo, code hash, image id and fixture hash.
+  app.get('/api/security/findings/dynamic', findingsRead, route((req, res) => {
+    if (!req.query.root) return res.status(400).json({ error: 'send ?root=<scanned folder>' });
+    res.json(dynamicBrief(String(req.query.root)) || { runId: null, valid: false, reset: null, findings: [], verdicts: [] });
+  }));
+  app.post('/api/security/findings/dynamic', route(async (req, res) => {
+    const audit = { action: 'dynamic.run', root: req.body?.root ? String(req.body.root).slice(0, 400) : null, reason: req.body?.reason ? String(req.body.reason).slice(0, 300) : null };
+    res.locals.auditDetail = audit;
+    if (!req.principal) return res.status(401).json({ error: 'Running the app for dynamic probes needs a Bearer token with the admin scope: it runs the client’s code, so it is never started by a caller without a token (not the page, not the operator secret).' });
+    if (!can(req.principal, 'admin')) return res.status(403).json({ error: 'Running the app for dynamic probes needs a token with the "admin" scope' });
+    if (!req.body?.root) return res.status(400).json({ error: 'send { root, reason, scanId, codeHash }' });
+    const actor = adminActor(req);
+    try {
+      const run = await runDynamic(resolve(String(req.body.root)), { reason: req.body?.reason, scanId: req.body?.scanId ?? null, codeHash: req.body?.codeHash ?? null },
+        { by: actor.principal, via: actor.via, audit, ...(dast.runner !== undefined ? { runner: dast.runner } : {}), ...(dast.codeHashNow ? { codeHashNow: dast.codeHashNow } : {}) });
+      res.status(201).json(run);
+    } catch (e) {
+      audit.error = String(e.message || e).slice(0, 300);
+      if (e.status) return res.status(e.status).json({ error: e.message, ...(e.run ? { run: e.run } : {}) });
+      throw e;
+    }
   }));
   // round 21b (ruling 2): the body names the scan and code hash the person viewed ({ root, note, scanId, codeHash }); a
   // newer scan is a 409 "the inventory changed since you viewed it". The shared local identity is refused (403) unless

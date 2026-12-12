@@ -20,6 +20,7 @@ import { RULE_BY_ID } from './rules.js';
 import { safeSnippet, LIKELY_SAFE, isAdvisory } from './tier.js';
 import { hipaaForScan } from './hipaa.js';
 import { inventoryHashOf } from './scan.js';
+import { dynamicBrief } from './dast/store.js';   // DAST hook (2026-12-12): dynamic evidence in the HIPAA rows
 export { safeSnippet };
 
 db.exec(`CREATE TABLE IF NOT EXISTS scan_runs (id TEXT PRIMARY KEY, root TEXT NOT NULL, started_at INTEGER NOT NULL, ms INTEGER, scanner_version TEXT,
@@ -602,7 +603,7 @@ export function confirmInventory(root, { note = null, scanId = null, codeHash = 
 export function hipaaAppFor(root, { now: at = now() } = {}) {
   const last = findingsSummary({ root }).lastRun;
   const scanId = lastRunRow(root)?.id ?? null;
-  return { ...hipaaForScan({ root, findings: listScanFindings({ root }), now: at, scanned: !!last, coverage: last?.coverage ?? null, confirmation: inventoryConfirmation(root), scanId, approvedEntries: publicEntryApprovals(root) }), scanId };
+  return { ...hipaaForScan({ root, findings: listScanFindings({ root }), now: at, scanned: !!last, coverage: last?.coverage ?? null, confirmation: inventoryConfirmation(root), scanId, approvedEntries: publicEntryApprovals(root), dynamic: dynamicBrief(root) }), scanId };
 }
 
 /** Run scanRepo in a worker thread so a big repo never blocks the server; resolves to the scanRepo result. */
