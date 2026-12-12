@@ -933,6 +933,11 @@ picture{display:contents}
 .price .sample-badge,.tlabel .sample-badge{margin:0 0 0 .5rem;vertical-align:middle}
 /* request-form honeypot: off-screen and aria-hidden (people and screen readers never meet it; bots that fill every field do) */
 .hp{position:absolute!important;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+/* round 24: reflow at 320 CSS px (WCAG 1.4.10). A word longer than the line (a Tamil, Khmer or Malayalam heading, a
+   long email address) breaks inside itself instead of pushing the page sideways, and grid and flex children may shrink
+   below their longest word. The block is marked so a test can take it out and show what the gate would have missed. */
+/*r24-reflow*/body{overflow-wrap:anywhere}h1,h2,h3,h4,summary,legend{hyphens:auto}
+.head>*,.intro>*,.intro .body,.loc>*,.loc dl>*,.booking>*,.bform>*,.bform fieldset>*,.field>*,.cards>li,.card>*,.clinics>li,.clinic>*,.providers>li,.provider>*,.amen>li,.quotes>li,.gallery>li,.stats>div,.tpeople>li,.tperson>*,.finder-controls>*,.facts>*,.cta-band>*,.hero__inner>*,.faq summary,.check>*,.actions>*,.crumbs li,.tags li,.site-footer .fine>*{min-width:0}/*/r24-reflow*/
 /* progressive enhancement: content is always visible (no opacity 0, no visibility hidden, so a full-page capture, a
    print or a no-scroll reader sees every section); with JS, sections below the fold rise a few pixels as they enter */
 .js .pre.in{animation:rise .9s cubic-bezier(.2,.7,.2,1) both}
@@ -2564,9 +2569,13 @@ export async function checkLayout(outDir, { pages, widths = LAYOUT_WIDTHS, baseU
 
 // options: lighthouse (true), axe (true), layout (true: header/footer overlap at LAYOUT_WIDTHS), pages (all),
 // lighthousePages (all), thresholds, baseUrl (from site.json)
-/** Round 20 review: the widths at which the gate checks that no page scrolls sideways. */
-export const OVERFLOW_WIDTHS = [375, 1280];
-export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, overflow: runOverflow = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {}, retryPauseMs = 15_000 } = {}) {
+/**
+ * Round 20 review: the widths at which the gate checks that no page scrolls sideways. Round 24: 320 CSS px too, the
+ * reflow width of WCAG 1.4.10 (R24: a Tamil request heading made every Tamil page 351 px wide at 320 px; the gate
+ * measured 375 and 1280 only and reported no overflow).
+ */
+export const OVERFLOW_WIDTHS = [320, 375, 1280];
+export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, overflow: runOverflow = true, overflowWidths = OVERFLOW_WIDTHS, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {}, retryPauseMs = 15_000 } = {}) {
   outDir = resolve(outDir);
   if (!baseUrl) { try { baseUrl = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec?.baseUrl?.replace(/\/+$/, ''); } catch { /* no site.json */ } }
   // round 20 review: a page named by its old slug (a redirect page, data-alias) is checked as the page it forwards to
@@ -2638,7 +2647,7 @@ export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: ru
     if (runOverflow) {
       const list = [];
       let checked = 0;
-      for (const width of OVERFLOW_WIDTHS) {
+      for (const width of overflowWidths) {
         const tab = await browser.newPage();
         await tab.setViewport({ width, height: 900, deviceScaleFactor: 1 });
         for (const p of all) {
@@ -2649,7 +2658,7 @@ export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: ru
         }
         await tab.close();
       }
-      result.overflow = { widths: OVERFLOW_WIDTHS, pages: all.length, checked, maxExcess: list.reduce((n, r) => Math.max(n, r.sw - r.cw), 0), list };
+      result.overflow = { widths: [...overflowWidths], pages: all.length, checked, maxExcess: list.reduce((n, r) => Math.max(n, r.sw - r.cw), 0), list };
       for (const r of list) result.failures.push(`horizontal scroll at ${r.width} px on ${r.page} (${r.dir}): scrollWidth ${r.sw} > clientWidth ${r.cw}`);
       log(`overflow: ${list.length} page/width pair(s) scroll sideways (${checked} checked)`);
     }

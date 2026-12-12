@@ -109,7 +109,7 @@ test('the quality gate measures horizontal overflow at 375 and 1280 px and block
   const { out } = await build('galil');
   const ok = await runQualityGate(out, { lighthouse: false, axe: false, layout: false });
   assert.ok(ok.overflow, 'the gate reports overflow');
-  assert.deepEqual(ok.overflow.widths, [375, 1280]);
+  assert.deepEqual(ok.overflow.widths, [320, 375, 1280]);   // round 24: 320 px reflow (WCAG 1.4.10) too
   assert.equal(ok.overflow.list.length, 0, JSON.stringify(ok.overflow.list));
   assert.ok(ok.overflow.pages >= 10);
   // a page that scrolls sideways in RTL fails the gate
