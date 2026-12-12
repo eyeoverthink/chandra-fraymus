@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META, confirmBody, publicDataLine, partialScanLine, loadInventory, canConfirm, inventoryLoadLine, INVENTORY_PAGE_SIZE } from './securityFindings.js';
+import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META, confirmBody, publicDataLine, partialScanLine, loadInventory, canConfirm, inventoryLoadLine, INVENTORY_PAGE_SIZE, declarationLine } from './securityFindings.js';
 
 // Security findings dashboard (gauntlet r11 D6): what security.scan found, in plain words, with a status a person sets
 // (open / accepted risk / fixed / false positive), who set it, and the history. Changes are admin writes: they need
@@ -168,10 +168,11 @@ function InventoryBlock({ s, root, onConfirmed }) {
       <div style={{ fontSize: 12, color: s.confirmation?.valid ? '#86efac' : '#fbbf24', marginBottom: 4 }} data-testid="inventory-confirmation">{confirmationLine(s.confirmation)}</div>
       {partial && <div style={{ fontSize: 12, color: '#fbbf24', marginBottom: 4 }} data-testid="inventory-partial">{partial}</div>}
       <div style={{ fontSize: 12, color: '#c4c4d8', marginBottom: 4 }} data-testid="inventory-public-data">{publicDataLine(s.publicData)}</div>
+      {s.id === '164.312(a)(1)' && <Declarations list={view?.meta?.publicEntries || []} root={root} onApproved={onConfirmed} />}
       {groups.map(g => (
         <details key={g.id} open={g.id === 'gap' || g.id === 'unknown' || g.id === 'unmodelled'}>
           <summary style={{ fontSize: 12, color: g.color, cursor: 'pointer' }}>{g.label} ({g.entries.length}): {g.help}</summary>
-          <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{g.entries.map((e, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{e.file}:{e.line}</code> {e.kind}{e.method ? ` ${e.method}` : ''}{e.path ? ` ${e.path}` : ''}: {e.why}</li>)}</ul>
+          <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{g.entries.map((e, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{e.file}:{e.line}</code> {e.kind}{e.method ? ` ${e.method}` : ''}{e.path ? ` ${e.path}` : ''}: {e.why}{e.declared ? <em style={{ color: '#7dd3fc' }}> (declared public by design: {e.declared.reason}; see the declarations above)</em> : null}</li>)}</ul>
         </details>
       ))}
       {s.id === '164.312(a)(1)' && groups.length > 0 && !s.confirmation?.valid && !partial && (
@@ -183,6 +184,34 @@ function InventoryBlock({ s, root, onConfirmed }) {
           {msg && <span style={{ fontSize: 12, marginLeft: 8, color: msg.ok ? '#86efac' : '#fca5a5' }}>{msg.text}</span>}
         </div>
       )}
+    </div>
+  );
+}
+
+// Round 25 (ruling 3): entries the scan root declares public by design (.chandra-security.json publicEntries). Each
+// counts as public only once two different named admins approved it here (an admin write with a receipt).
+function Declarations({ list, root, onApproved }) {
+  const [notes, setNotes] = useState({});
+  const [msg, setMsg] = useState(null);
+  if (!list.length) return null;
+  const approve = async (d) => {
+    setMsg(null);
+    try { await api('/api/security/findings/public-entries/approve', { method: 'POST', body: JSON.stringify({ root, id: d.id, note: notes[d.id] || '' }) }); setMsg({ ok: true, text: `Approval recorded for ${d.method} ${d.path}.` }); onApproved?.(); }
+    catch (e) { setMsg({ ok: false, text: e.message }); }
+  };
+  return (
+    <div style={{ fontSize: 12, color: '#c4c4d8', marginBottom: 4 }} data-testid="inventory-declarations">
+      {list.map(d => (
+        <div key={d.id} style={{ marginBottom: 4 }}>
+          <div style={{ color: d.approved ? '#7dd3fc' : '#fbbf24' }}>{declarationLine(d)}</div>
+          {!d.approved && <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
+            <input aria-label={`why ${d.method} ${d.path} may be public`} value={notes[d.id] || ''} onChange={e => setNotes({ ...notes, [d.id]: e.target.value })} placeholder="what you checked (at least 20 characters)"
+              style={{ flex: 1, background: '#13111f', color: '#e0e0f0', border: '1px solid #2a2740', borderRadius: 6, padding: 4, fontSize: 12 }} />
+            <button onClick={() => approve(d)} disabled={!reasonOk(notes[d.id] || '')} style={{ ...btn(reasonOk(notes[d.id] || ''), '#0284c7'), opacity: reasonOk(notes[d.id] || '') ? 1 : 0.5 }}>Approve as public</button>
+          </div>}
+        </div>
+      ))}
+      {msg && <span style={{ color: msg.ok ? '#86efac' : '#fca5a5' }}>{msg.text}</span>}
     </div>
   );
 }

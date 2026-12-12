@@ -5,11 +5,11 @@ import { readdirSync, lstatSync, readFileSync, existsSync, openSync, readSync, c
 import { join, relative, sep, resolve, extname, basename, posix } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { analyzeSource } from './analyze.js';
+import { analyzeSource, csrfContext } from './analyze.js';
 import { parseSimpleYaml } from './analyze-more.js';
 import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, terraformOpenVars, terraformVarValues, POLY_LANG, gitIgnoredPaths } from './analyze-more.js';
 import { UNMODELLED_FW } from './analyze.js';
-import { buildAuthModel, gateBehaviour, credentialGate, resolveModule } from './auth-model.js';
+import { buildAuthModel, gateBehaviour, credentialGate, resolveModule, gateBypass } from './auth-model.js';
 import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
 import { RULE_BY_ID, SEVERITY_ORDER } from './rules.js';
@@ -18,7 +18,7 @@ import { own } from './lexer.js';
 /** Round 21b (memory): a shallow copy whose string fields no longer reference the text they were cut from. */
 const detach = (o) => { if (!o || typeof o !== 'object') return o; for (const k of Object.keys(o)) if (typeof o[k] === 'string') o[k] = own(o[k]); return o; };
 
-export const SCANNER_VERSION = '1.5.0';
+export const SCANNER_VERSION = '1.6.0';
 const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
 // round 19 (F3): IaC and config files are analysed for secrets, public exposure, privileged containers and TLS facts
 const CONFIG_EXT = new Set(['.yml', '.yaml', '.env', '.properties', '.ini', '.json', '.jsonc', '.json5', '.tf', '.tfvars', '.hcl', '.bicep', '.toml', '.cfg', '.conf', '.npmrc', '.pypirc', '.netrc', '.yarnrc']);
@@ -247,7 +247,8 @@ function handlerSelfChecks(lineText, model, fromFile) {
     const d = model.resolveName(n, fromFile);
     if (!d || !d.body) continue;                               // unknown or ambiguous name: no claim
     const gate = gateBehaviour(d.body);
-    if (gate) return `the route handler ${n} (${d.file}) rejects callers without a credential: ${gate}`;
+    // round 25 (ruling 2): a check with a bypass before it (a dev / env / header / path bypass) does not always run
+    if (gate && !gateBypass(d.body)) return `the route handler ${n} (${d.file}) rejects callers without a credential: ${gate}`;
   }
   return null;
 }
@@ -404,6 +405,11 @@ export function scanRepo(root, opts = {}) {
   const publicData = readPublicData(abs);
   if (publicData.error) notes.push(`.chandra-security.json: ${publicData.error}; no table is treated as public data`);
   const publicSet = new Set(publicData.tables);
+  // round 25 (ruling 3): entries the owner declares public by design (they count only after two admins approve them)
+  const publicEntries = readPublicEntries(abs);
+  for (const e of publicEntries.errors) notes.push(`.chandra-security.json publicEntries: ${e}`);
+  // round 25 (ruling 3): cookie sessions and CSRF protection, repo-wide (the CSRF rule judges each write against them)
+  const csrf = csrfContext(texts);
   const findings = [];
   let analysed = 0; let failures = 0; let timedOut = false;
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
@@ -425,7 +431,7 @@ export function scanRepo(root, opts = {}) {
     if (text === undefined) continue;
     const lens = [authEntries.length, authUnknown.length, authUnmodelled.length, sinkUnresolved.length];
     try {
-      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues, tfVarValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries, handlerExports, publicData: publicSet });
+      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues, tfVarValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries, handlerExports, publicData: publicSet, csrf });
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       // round 21b (memory): every string kept past this file is detached from the file's text (see own() in lexer.js)
@@ -525,6 +531,7 @@ export function scanRepo(root, opts = {}) {
   }
   // round 21: the state counts come from the WHOLE inventory. Round 23 (ruling 3): so does the stored list: every entry
   // is kept and served (paged), because a confirmation covers exactly the entries the person was shown
+  applyPublicEntries(authEntries, publicEntries.entries, notes);
   const stateCounts = {}; for (const e of authEntries) stateCounts[e.state] = (stateCounts[e.state] || 0) + 1;
   coverage.auth = { endpoints: authStats.endpoints, unknownCount: authUnknown.length, unknown: authUnknown.slice(0, 200), unresolvedMounts: (authModel.graph?.unresolved || []).slice(0, 50), unmodelled: authUnmodelled.slice(0, 200), unmodelledCount: authUnmodelled.length, frameworks, entries: authEntries, entryCount: authEntries.length, stateCounts };
   // round 21 (ruling 1): the code hash an inventory confirmation is tied to, with the scanner version (a new scanner may
@@ -537,7 +544,8 @@ export function scanRepo(root, opts = {}) {
   coverage.inventoryHash = inventoryHashOf(authEntries);
   coverage.inventoryHashPrefix = INVENTORY_HASH_PREFIX;
   coverage.options = scanOptionsOf(opts);
-  coverage.optionsHash = optionsHashOf(coverage.options, publicData.tables);
+  coverage.optionsHash = optionsHashOf(coverage.options, publicData.tables, publicEntries.entries.map(d => d.id));
+  coverage.publicEntries = publicEntries.entries.map(d => ({ ...d, matched: authEntries.filter(e => e.declared?.id === d.id).length }));
   coverage.publicData = { file: PUBLIC_DATA_FILE, tables: publicData.tables, found: publicData.found, ...(publicData.error ? { error: publicData.error } : {}) };
   coverage.partialScan = partialScanReasons(opts, { timedOut, fileLimit: skipStats.byReason?.['file limit reached'] || 0, budget });
   coverage.hashedFiles = listed.all.length;
@@ -593,6 +601,7 @@ export function readPublicData(abs) {
   try {
     const j = JSON.parse(readFileSync(p, 'utf8'));
     const list = j && Array.isArray(j.publicData) ? j.publicData : null;
+    if (!list && j && Array.isArray(j.publicEntries)) return { found: true, tables: [] };
     if (!list) return { found: true, tables: [], error: 'has no "publicData" list' };
     const tables = [...new Set(list.filter(x => typeof x === 'string' && /^[\w.$-]{1,80}$/.test(x.trim())).map(x => x.trim().split('.').pop().toLowerCase()))].sort();
     return { found: true, tables, ...(tables.length < list.length ? { error: 'some publicData entries are not table names and were ignored' } : {}) };
@@ -616,9 +625,54 @@ export function scanOptionsOf(opts = {}) {
   return { exclude: [...new Set((opts.exclude || []).map(String))].sort(), includeTests: !!opts.includeTests, timeBudgetMs: opts.timeBudgetMs ?? 120_000, maxFiles: opts.maxFiles ?? 20000,
     semgrep: !!opts.semgrep, deps: opts.deps !== false, history: opts.history !== false };
 }
-export function optionsHashOf(options, publicTables = []) {
-  return createHash('sha256').update(JSON.stringify({ v: SCANNER_VERSION, options, publicData: [...publicTables].sort() })).digest('hex');
+export function optionsHashOf(options, publicTables = [], publicEntryIds = []) {
+  return createHash('sha256').update(JSON.stringify({ v: SCANNER_VERSION, options, publicData: [...publicTables].sort(), ...(publicEntryIds.length ? { publicEntries: [...publicEntryIds].sort() } : {}) })).digest('hex');
 }
+
+// ── round 25 (ruling 3): public-by-design declarations ──────────────────────────────────────────────────────────────
+const DECL_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'ALL']);
+/** The id of a declaration: it changes when its method, path or reason changes (an approval is for that exact text). */
+export const publicEntryId = (d) => createHash('sha256').update(`chandra-public-entry/1\n${d.method}\n${d.path}\n${d.reason}`).digest('hex').slice(0, 24);
+/**
+ * `.chandra-security.json` {"publicEntries": [{"method", "path", "reason"}]}: entries the owner states are public by
+ * design (a password-reset request, a sign-up form). Each needs a method, a path starting with "/" and a reason of at
+ * least 20 characters. A declaration changes nothing by itself: it takes effect only after two different named admins
+ * approve it (findings.js approvePublicEntry), and the inventory shows it either way.
+ */
+export function readPublicEntries(abs) {
+  const p = join(abs, PUBLIC_DATA_FILE);
+  if (!existsSync(p)) return { entries: [], errors: [] };
+  let j; try { j = JSON.parse(readFileSync(p, 'utf8')); } catch { return { entries: [], errors: [] }; }
+  if (!j || j.publicEntries == null) return { entries: [], errors: [] };
+  if (!Array.isArray(j.publicEntries)) return { entries: [], errors: ['is not a list; no entry is declared public'] };
+  const entries = []; const errors = [];
+  for (const [i, x] of j.publicEntries.slice(0, 200).entries()) {
+    const method = String(x?.method || '').trim().toUpperCase();
+    const path = String(x?.path || '').trim();
+    const reason = String(x?.reason || '').normalize('NFKC').trim().slice(0, 500);
+    if (!DECL_METHODS.has(method) || !/^\/[^\s]{0,300}$/.test(path)) { errors.push(`entry ${i + 1} needs a method (GET, POST, ...) and a path starting with "/": ignored`); continue; }
+    if (reason.replace(/\s+/g, '').length < 20) { errors.push(`${method} ${path} needs a reason of at least 20 characters: ignored`); continue; }
+    const d = { method, path, reason };
+    entries.push({ ...d, id: publicEntryId(d) });
+  }
+  return { entries, errors };
+}
+const declPath = (p) => String(p || '').replace(/\/+$/, '').toLowerCase() || '/';
+/**
+ * Mark the inventory entries a declaration names (same method, same path). Only an entry that is a gap or unknown for
+ * want of authentication can be declared public: a role, tenant, identity or whole-body-write problem is not about who
+ * may call it, and a declaration does not cover it. Declarations that name nothing (or nothing they can cover) are noted.
+ */
+export function applyPublicEntries(entries, decls, notes = []) {
+  for (const d of decls) {
+    const named = entries.filter(e => e.kind === 'route' && (e.method === d.method || d.method === 'ALL') && declPath(e.path) === declPath(d.path));
+    if (!named.length) { notes.push(`.chandra-security.json declares ${d.method} ${d.path} public, but no such entry point was found in this scan: the declaration has no effect`); continue; }
+    const ok = named.filter(e => !e.issue && (e.state === 'gap' || e.state === 'unknown'));
+    for (const e of ok) e.declared = { id: d.id, reason: d.reason };
+    if (ok.length < named.length) notes.push(`.chandra-security.json declares ${d.method} ${d.path} public, but ${named.length - ok.length} matching entr${named.length - ok.length === 1 ? 'y has' : 'ies have'} a problem a declaration does not cover (it is already gated or public, or it has a role, tenant, identity or whole-body-write problem)`);
+  }
+}
+
 /** Why this scan looked at less than the whole application (an exclude list, a budget or file limit reached). */
 export function partialScanReasons(opts = {}, { timedOut = false, fileLimit = 0, budget = 120_000 } = {}) {
   const out = [];

@@ -48,6 +48,9 @@ for (const col of ['inventory_hash TEXT', 'options_hash TEXT']) { try { db.exec(
 // round 24 (ruling 2): which entries of which scan each principal was served ([start_idx, end_idx) of the stored list)
 db.exec(`CREATE TABLE IF NOT EXISTS scan_inventory_fetches (root TEXT NOT NULL, scan_id TEXT NOT NULL, principal TEXT NOT NULL, start_idx INTEGER NOT NULL, end_idx INTEGER NOT NULL,
   at INTEGER NOT NULL, PRIMARY KEY (root, scan_id, principal, start_idx, end_idx))`);
+// round 25 (ruling 3): approvals of entries declared public by design (two different named admins make one count)
+db.exec(`CREATE TABLE IF NOT EXISTS scan_public_entry_approvals (root TEXT NOT NULL, entry_id TEXT NOT NULL, by TEXT NOT NULL, by_canon TEXT NOT NULL, via TEXT,
+  note TEXT, at INTEGER NOT NULL, PRIMARY KEY (root, entry_id, by_canon))`);
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
   AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
@@ -102,6 +105,16 @@ export function canonicalPrincipal(by) {
   return SHARED_SKELETONS.has(s) ? 'shared:local' : s;
 }
 export const isNamedPrincipal = (by) => !canonicalPrincipal(by).startsWith('shared:');
+/**
+ * Round 25 (ruling 4): whose inventory fetches these are. Two names count as the same person only when their confusable
+ * skeleton AND their exact form (NFKC, trimmed, case kept) agree, so a look-alike ('dr.l' + Cyrillic e + 'e') or an
+ * upper-case 'DR.LEE' has fetches of its own and never adds to dr.lee's. Every shared identity stays one principal.
+ */
+export function fetchPrincipal(by) {
+  const canon = canonicalPrincipal(by);
+  if (canon.startsWith('shared:')) return canon;
+  return `${canon}\u0000${String(by ?? '').replace(IGNORABLE, '').normalize('NFKC').trim()}`;
+}
 
 /** Review r18: a reason must carry words, not padding: >= MIN_REASON characters once spaces and runs of one character
  *  are removed, and at least 8 different characters ('....................' and 'x x x x …' are refused). */
@@ -165,6 +178,12 @@ Object.assign(PLAIN, {
   'tls/weak-protocol': P('A service still accepts old, retired encryption versions (TLS 1.0 or 1.1).', 'Old versions have known weaknesses, so data in transit is less well protected.', 'Require TLS 1.2 or newer.'),
   'template/unescaped-output': P('A web page template prints a value as raw HTML.', 'If the value can contain markup from someone else, it can run scripts in other users\' browsers.', 'Use the template\'s escaping tag, or clean the HTML with a trusted sanitiser.'),
   'git/secret-in-history': P('A password or key was removed from the code, but it is still stored in the project\'s history.', 'Anyone with a copy of the project can dig it out and use it.', 'Change (rotate) the secret now; removing it from the code does not stop it working.'),
+  // round 25
+  'express/tenant-from-request': P('A signed-in user can say which clinic’s records they want, and the server believes them.', 'Any staff member of one clinic can read or change another clinic’s patient records.', 'Have a developer take the clinic from the signed-in user, never from the address or form.'),
+  'express/csrf': P('A page that changes data trusts the login cookie alone.', 'Another website can make a signed-in user’s browser change data without the user knowing.', 'Have a developer add a CSRF token check or set the login cookie to SameSite=strict.'),
+  'js/unsafe-upload': P('File uploads accept any file, of any size, or keep the name the uploader chose, or land in a public folder.', 'Someone could upload a web page or script that is then served to other users, overwrite files, or fill the disk.', 'Have a developer store uploads outside the public folder under a random name, with a type list and a size limit.'),
+  'js/weak-random': P('A secret code (a reset, invite or session token) is made with a predictable random number.', 'Someone could guess the code and take over the account it was meant for.', 'Have a developer use the system’s secure random generator (crypto.randomBytes).'),
+  'js/insecure-secret-compare': P('A key sent by a caller is compared with the server’s key in a weak way.', 'If the server’s key is not set, callers who send nothing may get in; a careless compare can also leak the key bit by bit.', 'Have a developer refuse to start without the key and compare keys with a constant-time function.'),
   'py/unsafe-deserialization': P('The program turns stored or received bytes back into live objects in an unsafe way.', 'A crafted file or message can make the server run any code.', 'Use a data-only format such as JSON, or a safe loader.'),
 });
 for (const p of ['go', 'java']) PLAIN[`${p}/unsafe-deserialization`] = PLAIN['py/unsafe-deserialization'];
@@ -401,7 +420,45 @@ export function scanInventory(root) {
   const cov = run?.coverage ? JSON.parse(run.coverage) : null;
   return { root: normRoot(root), scanId: run?.id ?? null, scannedAt: run?.started_at ?? null, codeHash: cov?.codeHash ?? null, inventoryHash: cov?.inventoryHash ?? null, inventoryHashPrefix: cov?.inventoryHashPrefix ?? null, optionsHash: cov?.optionsHash ?? null,
     options: cov?.options ?? null, partialScan: cov?.partialScan ?? [], publicData: cov?.publicData ?? null, entryCount: cov?.auth?.entryCount ?? null, stateCounts: cov?.auth?.stateCounts ?? null,
-    inventory: cov?.auth?.entries ?? null, signals: cov?.surface?.signals ?? [], confirmation: inventoryConfirmation(root) };
+    inventory: cov?.auth?.entries ?? null, signals: cov?.surface?.signals ?? [], confirmation: inventoryConfirmation(root), publicEntries: publicEntriesOf(root, cov) };
+}
+
+// ── round 25 (ruling 3): entries declared public by design, approved by two different named admins ─────────────────
+/** id -> [names that approved it], one name per canonical principal. */
+export function publicEntryApprovals(root) {
+  const out = new Map();
+  for (const r of db.prepare('SELECT entry_id, by FROM scan_public_entry_approvals WHERE root = ? ORDER BY at, rowid').all(normRoot(root))) {
+    if (!out.has(r.entry_id)) out.set(r.entry_id, []);
+    out.get(r.entry_id).push(r.by);
+  }
+  return out;
+}
+/** The declarations of the last scan with who approved each and whether it counts (two different named admins). */
+export function publicEntriesOf(root, cov = null) {
+  const c = cov || (() => { const run = lastRunRow(root); return run?.coverage ? JSON.parse(run.coverage) : null; })();
+  const ap = publicEntryApprovals(root);
+  return (c?.publicEntries || []).map(d => ({ ...d, approvedBy: ap.get(d.id) || [], approved: (ap.get(d.id) || []).length >= 2 }));
+}
+/**
+ * An admin approves an entry the scan root declares public by design (.chandra-security.json publicEntries). It counts
+ * only when two different NAMED admins approved the same declaration (the two-admin rule of a buried critical): the
+ * shared local identity is refused (403), the same person again, by any spelling, is refused (409), and a reason of at
+ * least 20 real characters is required (400). The declaration must be in the last scan (404 otherwise).
+ */
+export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at = now() } = {}) {
+  const rp = reasonProblem(note);
+  if (rp) throw err(`approving a public entry ${rp}`);
+  if (String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
+  if (!by) throw err('who approved is required', 500);
+  if (!isNamedPrincipal(by)) throw err(`approving a public entry needs a NAMED admin: "${String(by).slice(0, 60)}" is the shared local identity (the page, the operator secret and default tokens are all one principal)`, 403);
+  const decl = publicEntriesOf(root).find(d => d.id === String(id || ''));
+  if (!decl) throw err('the last scan of this folder has no such public-entry declaration: rescan after editing .chandra-security.json', 404);
+  const canon = canonicalPrincipal(by);
+  const prior = db.prepare('SELECT by FROM scan_public_entry_approvals WHERE root = ? AND entry_id = ? AND by_canon = ?').get(normRoot(root), decl.id, canon);
+  if (prior) throw err(`${String(by).slice(0, 60)} (the same person as ${prior.by}) already approved ${decl.method} ${decl.path}: a second, different named admin must approve it`, 409);
+  const who = String(by).normalize('NFKC').trim().slice(0, 120);
+  db.prepare('INSERT INTO scan_public_entry_approvals (root, entry_id, by, by_canon, via, note, at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(normRoot(root), decl.id, who, canon, via == null ? null : String(via).slice(0, 60), String(note).trim(), at);
+  return publicEntriesOf(root).find(d => d.id === decl.id);
 }
 
 /** Round 23 (ruling 3): at most this many entries a page; every entry is served across the pages. */
@@ -424,7 +481,7 @@ const recordFetch = db.prepare('INSERT OR IGNORE INTO scan_inventory_fetches (ro
 /** Round 24 (ruling 2): how many distinct entries of scan `scanId` the principal was served. */
 export function entriesFetched(root, scanId, by) {
   if (!scanId || !by) return 0;
-  const rows = db.prepare('SELECT start_idx AS s, end_idx AS e FROM scan_inventory_fetches WHERE root = ? AND scan_id = ? AND principal = ? ORDER BY start_idx, end_idx').all(normRoot(root), String(scanId), canonicalPrincipal(by));
+  const rows = db.prepare('SELECT start_idx AS s, end_idx AS e FROM scan_inventory_fetches WHERE root = ? AND scan_id = ? AND principal = ? ORDER BY start_idx, end_idx').all(normRoot(root), String(scanId), fetchPrincipal(by));
   let covered = 0, reach = 0;
   for (const r of rows) { if (r.e <= reach) continue; covered += r.e - Math.max(r.s, reach); reach = r.e; }
   return covered;
@@ -442,7 +499,7 @@ export function inventoryPage(root, { page = 1, pageSize = INVENTORY_MAX_PAGE } 
   const pages = Math.max(1, Math.ceil(total / size));
   const p = Math.max(1, Math.floor(Number(page)) || 1);
   const start = Math.min(total, (p - 1) * size), end = Math.min(total, p * size);
-  if (by && all.scanId && end > start) recordFetch.run(all.root, all.scanId, canonicalPrincipal(by), start, end, at);
+  if (by && all.scanId && end > start) recordFetch.run(all.root, all.scanId, fetchPrincipal(by), start, end, at);
   return { ...all, confirmation: servedConfirmation(all.confirmation), inventory: list ? list.slice(start, end) : null, page: p, pageSize: size, pages, total,
     ...(by ? { fetchedByYou: entriesFetched(root, all.scanId, by) } : {}) };
 }
@@ -503,7 +560,7 @@ export function confirmInventory(root, { note = null, scanId = null, codeHash = 
 export function hipaaAppFor(root, { now: at = now() } = {}) {
   const last = findingsSummary({ root }).lastRun;
   const scanId = lastRunRow(root)?.id ?? null;
-  return { ...hipaaForScan({ root, findings: listScanFindings({ root }), now: at, scanned: !!last, coverage: last?.coverage ?? null, confirmation: inventoryConfirmation(root), scanId }), scanId };
+  return { ...hipaaForScan({ root, findings: listScanFindings({ root }), now: at, scanned: !!last, coverage: last?.coverage ?? null, confirmation: inventoryConfirmation(root), scanId, approvedEntries: publicEntryApprovals(root) }), scanId };
 }
 
 /** Run scanRepo in a worker thread so a big repo never blocks the server; resolves to the scanRepo result. */
