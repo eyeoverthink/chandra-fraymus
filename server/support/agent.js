@@ -300,7 +300,10 @@ function baseAgent({ actions, context, chat, answer }) {
       const card = p.card, orderId = card.orderId;
       const order = orderFor(orderId);
       if (order && (!fresh.orderId || fresh.orderId === orderId)) {
-        if (isWithdrawal(text)) {
+        // round 24: "no wait, $20 is fine" changes the amount; only an explicit take-back ("cancel that", "I don't want a refund") withdraws
+        const amountChange = readChange(text, { orderId, lines: orderLines(order) })?.amount != null && !WITHDRAW.test(String(text)) && /^\s*(?:no|nope|nah|wait|sorry|non|nein|não|nao)\b/iu.test(String(text))
+          && !/(?<![\p{L}])(?:don'?t|do not|not|never|no longer|cancel|withdraw|stop|ya no|pas|nicht|kein\w*)(?![\p{L}])/iu.test(String(text));
+        if (isWithdrawal(text) && !amountChange) {
           const c2 = { ...card, status: 'withdrawn', withdrawnAt: Date.now() };
           return finish('withdrawn', sayT('cardWithdrawn', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, card: c2, staffNote: `withdrawn by the customer: "${String(text).slice(0, 160)}"` } });
         }

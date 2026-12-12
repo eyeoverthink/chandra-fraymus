@@ -11,6 +11,7 @@ const orders = [
   { id: 'ORD-5007', customerId: 'k7', total: 120, currency: 'USD', ...dl },
   { id: 'ORD-5010', customerId: 'k10', total: 120, currency: 'USD', ...dl },
   { id: 'ORD-8103', customerId: 'c103', total: 80, currency: 'USD', ...dl },
+  { id: 'ORD-8104', customerId: 'c104', total: 80, currency: 'USD', ...dl },
   { id: 'ORD-8107', customerId: 'c107', total: 80, currency: 'USD', ...dl },
 ];
 const h = await startHarness('r24follow', { orders });
@@ -74,4 +75,12 @@ test('r24 follow-up: "actually make that $50 not $30" after a $30 refund ran bec
   assert.equal(last.cards?.length, 1, JSON.stringify(last));
   assert.equal(last.cards[0].amount, 50);
   assert.equal(refundedOn('ORD-8103'), 30, 'nothing more ran on its own');
+});
+
+test('r24 follow-up: "no wait, $20 is fine" changes a held card; "no, I don\'t want $20" never does', async () => {
+  const r = await conv('c104', ['refund $30 on ORD-8104', 'actually make that $50 not $30', 'no wait, $20 is fine', "no, I don't want $20"]);
+  assert.equal(r[2].cards?.[0]?.amount, 20, JSON.stringify(r[2]));
+  assert.equal(r[2].cards[0].status, 'changed_by_customer');
+  assert.notEqual(r[3].cards?.[0]?.amount === 20 && r[3].cards[0].status === 'changed_by_customer' && r[3].outcome === 'escalated' && /updated/.test(r[3].reply), true, `not read as a change: ${r[3].reply}`);
+  assert.equal(refundedOn('ORD-8104'), 30);
 });
