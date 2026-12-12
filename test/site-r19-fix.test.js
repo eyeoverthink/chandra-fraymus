@@ -329,7 +329,7 @@ test('the Site CMS review list shows one "Confirm all" line per sample field acr
   const res = confirmPlaceholder('r19-group', { field: 'hours', items: groups[0].items }, { by: 'test' });
   assert.equal(res.confirmed.length, 3);
   assert.ok(!getSite('r19-group').review.some(r => r.kind === 'placeholder' && r.fields.includes('hours')));
-  assert.throws(() => confirmPlaceholder('r19-group', { items: groups[0].items }), /names the field/);
+  assert.throws(() => confirmPlaceholder('r19-group', { items: groups[0].items }), e => /names the field/.test(e.detail));   // round 20 review: developer wording lives in detail
 });
 
 // ── round 19 review (F:/Claude-Work/sites-r19-fix/review) ────────────────────────────────────────────────────────────
@@ -432,7 +432,7 @@ test('review: "Confirm all" is all or nothing, and a whole-item group records co
   const hours = getSite('r19-tx').review.find(r => r.kind === 'placeholder' && r.group && r.field === 'hours');
   // a bad item in the middle: nothing is confirmed
   const bad = [...hours.items.slice(0, 1), { collection: 'clinics', id: 'no-such-clinic', path: '' }, ...hours.items.slice(1)];
-  assert.throws(() => confirmPlaceholder('r19-tx', { field: 'hours', items: bad }), /no clinics item/);
+  assert.throws(() => confirmPlaceholder('r19-tx', { field: 'hours', items: bad }), e => /no clinics item/.test(e.detail));   // round 20 review: developer wording lives in detail
   assert.equal(getSite('r19-tx').review.find(r => r.group && r.field === 'hours')?.items.length, hours.items.length, 'no clinic was confirmed');
   // whole-item samples on three clinics: one "*" group; confirming it records confirmed: true
   const s2 = clone(spec);
