@@ -1957,7 +1957,7 @@ const WHOLE_BODY_RE = wholeBodyRe(BODY_SRC);
 /** Round 25 (ruling 3): does the app recognise callers by a cookie session, with what SameSite, and does it check CSRF tokens? */
 export function csrfContext(texts) {
   const rank = { none: 3, unset: 2, lax: 1, strict: 0 };
-  let session = null, protectedBy = null;
+  let session = null, protectedBy = null, parser = null, credCookie = false;
   const LIB = /(?:csurf|csrf-csrf|csrf-sync|tiny-csrf|lusca|@dr\.pogodin\/csurf|csrf)/.source;
   const PROT = new RegExp(String.raw`require\s*\(\s*['"]${LIB}['"]\s*\)|from\s+['"]${LIB}['"]|\bcsrfToken\s*\(|['"]x-(?:csrf|xsrf)-token['"]|\b(?:req|request)\s*\.\s*body\s*\.\s*_csrf\b|\bdoubleCsrf\s*\(|\bcsrfSync\s*\(`, 'i');
   for (const [rel, t] of texts) {
@@ -1966,6 +1966,12 @@ export function csrfContext(texts) {
     const sites = [];
     if (/require\s*\(\s*['"](?:express-session|cookie-session)['"]|from\s+['"](?:express-session|cookie-session)['"]/.test(t)) for (const m of t.matchAll(/(?<![\w$.])(?:session|expressSession|cookieSession)\s*\(\s*\{/g)) sites.push(m.index);
     for (const m of t.matchAll(/\bres\s*\.\s*cookie\s*\(\s*['"`][\w.-]*(?:session|sid|token|auth|jwt)[\w.-]*['"`]/gi)) sites.push(m.index);
+    // round 27 (ruling 4): cookie-parser with a gate that reads a credential cookie is a cookie session too
+    if (!parser && /require\s*\(\s*['"]cookie-parser['"]|from\s+['"]cookie-parser['"]/.test(t)) {
+      const pm = /(?<![\w$.])cookieParser\s*\(|require\s*\(\s*['"]cookie-parser['"]\s*\)\s*\(/.exec(t);
+      if (pm) parser = `${rel}:${t.slice(0, pm.index).split('\n').length}`;
+    }
+    if (!credCookie && /\b(?:req|request)\s*\.\s*(?:signedCookies\b|cookies\s*(?:\.\s*|\[\s*['"`])[\w-]*(?:session|sid|token|auth|jwt|login|user))/i.test(t)) credCookie = true;
     for (const at of sites) {
       const win = t.slice(at, at + 600);
       const ss = win.match(/\bsameSite\s*:\s*(?:(['"`])(\w+)\1|(true|false)\b)/i);
@@ -1975,6 +1981,7 @@ export function csrfContext(texts) {
       if (!session || rank[v] > rank[session.sameSite]) session = { sameSite: v, where: `${rel}:${line}` };
     }
   }
+  if (!session && parser && credCookie) session = { sameSite: 'unset', where: parser };
   return session ? { session: true, sameSite: session.sameSite, where: session.where, protected: !!protectedBy } : null;
 }
 
