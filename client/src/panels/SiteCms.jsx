@@ -237,7 +237,7 @@ function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos }) {
   // photos first: the server puts "add real photos" at the top while placeholder art remains; keep it there
   const review = [...raw.filter(r => r.kind === 'photos'), ...raw.filter(r => r.kind !== 'photos')];
   if (!review.length) return null;
-  const confirm = r => run('confirm', async () => { await api('POST', `/api/sites/cms/${slug}/review/confirm`, { collection: r.collection, id: r.id, path: r.path }); await reload(); setMsg({ ok: true, text: `Confirmed: ${r.label || r.path || r.id}. Rebuild the preview to see it.` }); });
+  const confirm = r => run('confirm', async () => { await api('POST', `/api/sites/cms/${slug}/review/confirm`, r.group ? { field: r.field, items: r.items.map(x => ({ collection: x.collection, id: x.id, path: x.path })) } : { collection: r.collection, id: r.id, path: r.path }); await reload(); setMsg({ ok: true, text: `Confirmed: ${r.label || r.path || r.id}. Rebuild the preview to see it.` }); });
   return (
     <details style={{ marginTop: 10 }} open={review.some(r => r.kind && r.kind !== 'review')}>
       <summary style={{ fontSize: 12, cursor: 'pointer', color: '#bbb' }}>Review list ({review.length})</summary>
@@ -251,7 +251,7 @@ function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos }) {
               {r.kind === 'translate' && <> · shown in {r.from}: “{r.text.slice(0, 80)}”</>}
               {r.kind === 'ui' && <> · add translated interface strings for {r.locale}</>}
             </span>
-            {r.kind === 'placeholder' && <button style={S.btn} onClick={() => confirm(r)} title="The sample is true for this business">Confirm</button>}
+            {r.kind === 'placeholder' && <button style={S.btn} onClick={() => confirm(r)} title={r.group ? `The sample ${r.field} is true for all ${r.items.length} items` : 'The sample is true for this business'}>{r.group ? `Confirm all ${r.items.length}` : 'Confirm'}</button>}
             {r.kind === 'photos' && onPhotos && <button style={S.btn} onClick={onPhotos}>Open Images</button>}
           </li>))}
       </ul>

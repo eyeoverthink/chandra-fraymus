@@ -73,7 +73,7 @@ test('site_build wraps into CMS preview and does not land live /sites; invent-fa
       brand: { name: 'Gate Hotels', tagline: 'A test property.' },
       city: 'Nice',
       locales: ['en'],
-      bookingUrl: 'https://book.gate.example/availability',
+      bookingUrl: 'https://book.gate.example.com/availability',
       contact: { phone: '+33 4 00 00 00 00', email: 'stay@gate.example', address: { street: '1 Rue Test', city: 'Nice', postalCode: '06000', country: 'FR' } },
     },
   });
@@ -92,7 +92,7 @@ test('site_build wraps into CMS preview and does not land live /sites; invent-fa
       brand: { name: 'Gate Hotels', tagline: 'A test property.' },
       city: 'Nice',
       locales: ['en'],
-      bookingUrl: 'https://book.gate.example/availability',
+      bookingUrl: 'https://book.gate.example.com/availability',
       contact: { phone: '+33 4 00 00 00 00', email: 'stay@gate.example', address: { street: '1 Rue Test', city: 'Nice', postalCode: '06000', country: 'FR' } },
     },
   });
@@ -106,7 +106,7 @@ test('site_build wraps into CMS preview and does not land live /sites; invent-fa
       brand: { name: 'Gate Hotels', tagline: 'A test property.' },
       city: 'Nice',
       locales: ['en'],
-      bookingUrl: 'https://book.gate.example/availability',
+      bookingUrl: 'https://book.gate.example.com/availability',
       contact: { phone: '+33 4 00 00 00 00', email: 'stay@gate.example', address: { street: '1 Rue Test', city: 'Nice', postalCode: '06000', country: 'FR' } },
     },
     publish: true,
@@ -123,7 +123,7 @@ test('site_build publish:true opens a pending deploy after invent-fact clearance
   rmSync(join(SITES_DIR, slug), { recursive: true, force: true });
   await createClinicSite(slug, {
     name: 'Clear Clinic', city: 'Portland', region: 'OR',
-    requestUrl: 'https://intake.clear.example/request', baseUrl: 'https://www.clear.example',
+    requestUrl: 'https://intake.clear.example.com/request', baseUrl: 'https://www.clear.example',
   });
   for (const r of getSite(slug).review.filter(x => x.kind === 'placeholder')) confirmPlaceholder(slug, r, { by: 'gate-test' });
   assert.deepEqual(publishProblems(assembleSpec(slug)), []);
