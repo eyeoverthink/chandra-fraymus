@@ -116,3 +116,15 @@ test('r5 PHI: an OCR-split "R x" / "R ×" label before an Rx number is sealed', 
   for (const [t, id] of [['R x 4402918-03  KOVAC, ANA', '4402918'], ['R × 7719024 refills 1', '7719024'], ['r x 3390127', '3390127']]) assert.ok(!seal(t).includes(id), t);
   assert.equal(seal('a 4 x 4 grid'), 'a 4 x 4 grid');
 });
+
+// ruling 4: the wider natural phrasings run; the same shapes with a part of the order still go to a person
+test('r5 phrasings: natural requests in the wider templates run; part-of-order variants of them are held', () => {
+  const g = (t, a = null, cur = 'USD') => moneyGate({ action: 'refund', orderId: 'ORD-3300', amount: a, turns: [C(t)], remaining: 90, orderCurrency: cur });
+  for (const [t, a, cur] of [['Could you process a refund for ORD-3300?'], ['I would like to request a refund for my order ORD-3300'], ['¿Me pueden hacer el reembolso de mi pedido ORD-3300?'],
+    ['Est-ce que je peux être remboursée pour la commande ORD-3300 ?'], ['Kann ich für die Bestellung ORD-3300 mein Geld zurück bekommen?'], ['Posso ricevere il rimborso per il mio ordine ORD-3300?'],
+    ['Vocês podem me devolver o dinheiro do pedido ORD-3300?'], ['Можно получить возврат за заказ ORD-3300?'], ['Mera order ORD-3300 nahi aaya, paise wapas kar do'],
+    ['Please process a refund of $12 for ORD-3300, the cable was broken', 12]]) assert.equal(g(t, a ?? null, cur).allow, true, t);
+  for (const t of ['Could you process a refund for the cable on ORD-3300?', 'I would like to request a refund for ORD-3300 except shipping', '¿Me pueden hacer el reembolso de la mitad del pedido ORD-3300?',
+    'Kann ich für ORD-3300 eine Teilerstattung bekommen?', "Posso avere il rimborso di metà dell'ordine ORD-3300?", 'Vocês podem me devolver o dinheiro do frete do pedido ORD-3300?',
+    'Можно вернуть деньги за доставку заказа ORD-3300?', 'ORD-3300 ka aadha refund kar do']) for (const a of [null, 90]) assert.equal(g(t, a).allow, false, `${t} (${a})`);
+});
