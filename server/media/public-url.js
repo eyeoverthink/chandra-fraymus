@@ -129,3 +129,48 @@ export function publicUrlProblem(url, field = 'url') {
   if (!host.includes('.')) return say('a single-label name that only resolves on a local network');
   return null;
 }
+
+// ── round 22: the site's own public address (canonical, hreflang, sitemap.xml, robots.txt, og:url) ─────────────────
+// R22: every deploy told search engines the site lived at https://www.example.com, and the CMS had no control for it.
+// The address passes the same checks as a form receiver (public https host, no reserved, private or look-alike name),
+// is not a placeholder name people type into templates (yourdomain.com, mysite.net), and has no ?query or #part.
+const DOC_DOMAINS = ['example.com', 'example.net', 'example.org'];
+const PLACEHOLDER_LABELS = new Set(['yourdomain', 'your-domain', 'yoursite', 'your-site', 'yourwebsite', 'your-website', 'mydomain', 'my-domain', 'mysite', 'my-site', 'yourbusiness', 'your-business', 'yourcompany', 'your-company', 'domainname', 'sitename', 'placeholder']);
+/** Why url cannot be the site's public address (developer words), or null. */
+export function siteUrlProblem(url) {
+  const raw = String(url ?? '').trim();
+  if (!raw) return 'siteUrl is not set';
+  const why = publicUrlProblem(raw, 'siteUrl');
+  if (why) return why;
+  const u = new URL(raw);
+  if (u.search || u.hash || raw.includes('?') || raw.includes('#')) return `siteUrl must be the address of the site itself, without a ?query or #fragment (${JSON.stringify(raw.slice(0, 120))})`;
+  const host = u.hostname.replace(/\.+$/, '').toLowerCase();
+  // example.com, example.net and example.org are documentation names (RFC 2606 section 3): a site never lives there.
+  // (Form receivers keep the round-19 rule, which lets them through.)
+  if (DOC_DOMAINS.some(d => host === d || host.endsWith(`.${d}`))) return `siteUrl: the host ${host} is a reserved documentation name (${DOC_DOMAINS.find(d => host === d || host.endsWith(`.${d}`))}), a placeholder name, not a real address`;
+  if (host.split('.').some(l => PLACEHOLDER_LABELS.has(l))) return `siteUrl: the host ${host} is a placeholder name used in templates, not a real address`;
+  return null;
+}
+/** The same in the site owner's words: why this cannot be the site's address (null when it can). */
+export function siteUrlPlain(url) {
+  const raw = String(url ?? '').trim();
+  const why = siteUrlProblem(raw);
+  if (!why) return null;
+  let host = ''; try { host = new URL(raw).hostname; } catch { /* not a URL */ }
+  if (/is not set|\(it is empty\)/.test(why)) return 'no address is given yet';
+  if (/is not an absolute URL|contains a space, quote/.test(why)) return 'that is not a complete web address (it starts with https:// and then your site’s name, with no spaces)';
+  if (/http: is refused/.test(why)) return 'it starts with http:, but the site is served securely, so its address starts with https://';
+  if (/: [a-z0-9+.-]+: is refused/i.test(why)) return 'a website address starts with https://';
+  if (/user name or password/.test(why)) return 'it contains a user name or password; give only the site’s address';
+  if (/without a \?query/.test(why)) return 'give only the address of the site itself, without a ? or # part';
+  if (/never reaches a public receiver|placeholder name/.test(why)) return `${host || 'that name'} is a name used only in examples, templates and tests, not your site's real address`;
+  if (/mixes letters from different alphabets/.test(why)) return `${host} mixes letters from different alphabets, a common way to imitate another address`;
+  if (/their own device or network|single-label/.test(why)) return `${host || 'that address'} is a private or local network name that nobody else can open`;
+  return 'it is not a public secure (https) web address';
+}
+/** A valid site address as the builder writes it: https://host[/path], no trailing slash (null when it is not valid). */
+export function siteUrlNormal(url) {
+  if (siteUrlProblem(url)) return null;
+  const u = new URL(String(url).trim());
+  return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}`;
+}
