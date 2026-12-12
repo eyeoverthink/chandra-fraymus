@@ -2517,7 +2517,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     let d = defOf(expr);
     if (d && d.call && d.body == null) { const c = defOf(d.call); d = c && c.body != null ? c : null; }     // const h = makeHandler(...)
     if (!d || d.pkg || d.body == null) return { body: t, resolved: false, why: `its handler ${expr} could not be resolved to code in the scanned folder${d?.pkg ? ` (it comes from the package ${d.pkg})` : ''}, so whether it touches patient data cannot be told` };
-    return { body: d.body, resolved: true, file: d.file };
+    return { body: d.body, resolved: true, file: d.file, start: d.start };
   };
   const NOT_HELPER = /^(?:if|for|while|switch|catch|function|return|await|typeof|require|next|Number|String|Boolean|parseInt|parseFloat|(?:res|req|ctx|c|console|JSON|Object|Array|Math|Promise|Date|URL|path|fs)\.[\w$]+)$/;
   const phiCache = new Map();
@@ -2944,7 +2944,9 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const line = li.lineOf(r.pos);
     // round 20 (fifth pass, REVIEW4 ruling 1): every route is an entry in the network-surface inventory
     // round 25: `issue` names a problem that is not about who may call the entry (a declaration cannot cover it)
-    const entry = (state, why, issue = null) => entryPoint(r.pos, 'route', state, why, { method: method.toUpperCase(), path: full, ...(issue ? { issue } : {}), bind: bindOf() });
+    // round 28 (ruling 3): the lines of the registration (an inline handler) and of the resolved handler, so a finding
+    // inside either is bound to this route's code hash, not to its own line
+    const entry = (state, why, issue = null) => entryPoint(r.pos, 'route', state, why, { method: method.toUpperCase(), path: full, ...(issue ? { issue } : {}), bind: bindOf(), span: [li.lineOf(r.pos), li.lineOf(Math.max(r.pos, close - 1))], ...(hr.resolved && hr.file && Number.isFinite(hr.start) ? { hspan: { file: hr.file, start: hr.start, len: String(hr.body).length } } : {}) });
     const mws = r.mws.map(a => code.slice(a.start, a.end).trim());
     // round 26 (ruling 2): what a person's approval of this entry is bound to: its resolved handler (and the helpers it
     // calls), its middleware chain (each middleware's resolved body) and the gates on its path. A rescan where this
