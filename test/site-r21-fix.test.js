@@ -84,7 +84,7 @@ const BRIEFS = {
 };
 
 // The owner path: only what the Site CMS panel calls. Each review line's action names the control.
-function fixWithPanelControls(slug, { englishFor = [], requestUrl = null } = {}) {
+async function fixWithPanelControls(slug, { englishFor = [], requestUrl = null } = {}) {
   const s = cms.getSite(slug);
   for (const r of s.review) {
     if (r.action?.type !== 'confirm') continue;
@@ -93,6 +93,8 @@ function fixWithPanelControls(slug, { englishFor = [], requestUrl = null } = {})
   }
   for (const r of s.review.filter(x => x.action?.type === 'formUrl')) cms.setFormUrl(slug, { field: r.action.field, url: requestUrl }, { by: 'owner' });
   for (const l of englishFor) cms.setEnglishForNow(slug, { locale: l, on: true }, { by: 'owner' });
+  // round 21 review: an emergency number from an uncertain table entry (ET, MN) is confirmed with the emergency control
+  for (const r of s.review.filter(x => x.action?.type === 'emergency' && x.canConfirm)) await cms.setEmergencyNumber(slug, { number: r.given, confirm: true }, { by: 'owner' });
 }
 
 // ── 3. finder and locale correctness ────────────────────────────────────────────────────────────────────────────────
@@ -104,7 +106,9 @@ test('country names in om, mn, am and hy, and native names, resolve (the emergen
   for (const [name, c] of [['Монгол Улс', 'MN'], ['Монгол', 'MN'], ['Հայաստան', 'AM'], ['Ityoophiyaa', 'ET'], ['ኢትዮጵያ', 'ET'], ['Mongoliyaa', 'MN'], ['Kanaadaa', 'CA']]) assert.equal(countryCode(name), c, name);
   const em = checkEmergencyNumber('103', ['Монгол Улс']);
   assert.deepEqual(em.unresolved, []);
-  assert.equal(em.blocked, false, 'Mongolia uses 103 for an ambulance');
+  assert.deepEqual(em.unknown, []);
+  assert.equal(em.mismatch, false, 'Mongolia uses 103 for an ambulance');
+  assert.deepEqual(em.uncertain, ['MN'], 'its table entry is uncertain, so the owner confirms it');
 });
 
 test('a postcode box opens a full keyboard when any clinic country has letters; numeric only when all are digits', () => {
@@ -221,7 +225,7 @@ test('Ethiopia through the CMS only: Amharic exported, filled and imported (CSV)
   assert.equal(loc.untranslated.length, 0);
   assert.ok(!(spec.uiNeedsTranslation || []).includes('am'), 'the Amharic interface is complete');
   // the rest with the panel's controls, then publish: a pending deploy
-  fixWithPanelControls(slug, { requestUrl: 'https://kettero.meridian.et/request' });
+  await fixWithPanelControls(slug, { requestUrl: 'https://kettero.meridian.et/request' });
   assert.deepEqual(ownerProblems(cms.assembleSpec(slug)).map(p => p.message), []);
   const pub = await cms.publish(slug, { gate: { lighthouse: false }, requestedBy: 'owner' });
   assert.equal(pub.deploy.status, 'pending');
@@ -252,7 +256,7 @@ test('Mongolia through the CMS only: every refusal has a control; English for no
     assert.ok(e.actions.every(a => a.type && a.type !== 'none'));
     return true;
   });
-  fixWithPanelControls(slug, { englishFor: ['mn'], requestUrl: 'https://tsag.meridian.mn/request' });
+  await fixWithPanelControls(slug, { englishFor: ['mn'], requestUrl: 'https://tsag.meridian.mn/request' });
   assert.deepEqual(ownerProblems(cms.assembleSpec(slug)).map(p => p.message), []);
   const after = cms.getSite(slug);
   assert.deepEqual(after.settings.hiddenLocales, ['mn']);
@@ -285,8 +289,8 @@ test('emergency number: the CMS confirms or changes it (recorded like a brief), 
   assert.ok(cms.getSite(slug).confirmations.some(c => c.path === 'emergency' && /105 confirmed/.test(c.field) && c.by === 'owner'));
   assert.equal(cms.assembleSpec(slug).emergency.override, true);
   // changing it rewrites the footer and the request form notice in every language
-  const changed = await cms.setEmergencyNumber(slug, { number: '103' }, { by: 'owner' });
-  assert.equal(changed.emergency.blocked, false, 'the table has 103 for Mongolia');
+  const changed = await cms.setEmergencyNumber(slug, { number: '103', confirm: true }, { by: 'owner' });
+  assert.equal(changed.emergency.blocked, false, 'the table has 103 for Mongolia (uncertain, so confirmed)');
   const spec = cms.assembleSpec(slug);
   assert.match(String(spec.footer.note.en), /call 103\./);
   const notice = spec.pages.flatMap(p => p.sections).find(x => x.type === 'requestForm').notice;
@@ -325,4 +329,29 @@ test('the Site CMS panel: an emergency field in the brief wizard, a button on ev
   for (const route of ['settings/emergency', 'settings/form-url', 'settings/english-for-now', 'review/claim', '/text', 'translations/']) assert.ok(src.includes(route), route);
   assert.match(src, /r\.action/, 'review lines render their action');
   assert.ok(existsSync(new URL('../server/site-cms/translations.js', import.meta.url)));
+});
+
+// ── review: "uncertain" is data in the emergency table, and an uncertain number waits for the owner ──────────────────
+test('an emergency number from an uncertain table entry blocks publishing until the owner confirms it in the CMS', async () => {
+  const en = await import('../server/media/emergency-numbers.js');
+  assert.equal(typeof en.emergencyConfidence, 'function');
+  assert.equal(en.emergencyConfidence('MN'), 'uncertain');
+  assert.equal(en.emergencyConfidence('DE'), 'confirmed');
+  for (const c of Object.keys(en.EMERGENCY_NUMBERS)) assert.ok(['confirmed', 'uncertain'].includes(en.emergencyConfidence(c)), c);
+  const chk = checkEmergencyNumber('103', ['MN']);
+  assert.deepEqual(chk.uncertain, ['MN']);
+  assert.equal(chk.blocked, true);
+  assert.equal(checkEmergencyNumber('103', ['MN'], { override: true }).blocked, false);
+  const slug = 'r21-unc-' + Date.now();
+  await cms.createSiteFromBrief(slug, clone(BRIEFS.mongolia), { by: 'owner', useModel: false });
+  const msg = "We're not certain of the emergency number for Mongolia (103). Please confirm it or enter the correct one.";
+  const p = ownerProblems(cms.assembleSpec(slug)).filter(x => x.kind === 'emergency');
+  assert.deepEqual(p.map(x => x.message), [msg]);
+  const line = cms.getSite(slug).review.find(r => r.kind === 'emergency');
+  assert.ok(line && line.canConfirm && line.action.type === 'emergency');
+  // changing the number without confirming leaves it waiting; confirming records the owner's word and lifts it
+  assert.equal((await cms.setEmergencyNumber(slug, { number: '103' }, { by: 'owner' })).emergency.blocked, true);
+  assert.equal((await cms.setEmergencyNumber(slug, { number: '103', confirm: true }, { by: 'owner' })).emergency.blocked, false);
+  assert.ok(cms.getSite(slug).confirmations.some(c => c.path === 'emergency' && /103 confirmed/.test(c.field) && c.by === 'owner'));
+  assert.ok(!ownerProblems(cms.assembleSpec(slug)).some(x => x.kind === 'emergency'));
 });

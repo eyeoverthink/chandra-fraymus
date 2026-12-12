@@ -1840,6 +1840,13 @@ function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.loca
         `The emergency number "${em.given}" does not match the number we have for ${listEn(Object.entries(em.expected || {}).map(([c, nums]) => `${region(c)} (${listEn(nums, 'disjunction')})`))}. Correct it under Emergency number, or confirm there that "${em.given}" is right for your business.`,
         { kind: 'emergency', reason: 'mismatch', given: em.given });
     }
+    // round 21 review: the number matches a table entry whose source is not confirmed (emergencyConfidence 'uncertain')
+    if (em.uncertain?.length && !em.badFormat && !em.wrongCountryCode?.length) {
+      const which = listEn(em.uncertain.map(c => `${region(c)} (${listEn(em.expected?.[c] || [], 'disjunction')})`));
+      add(`emergency number "${em.given}" matches the table for ${em.uncertain.join(', ')}, whose entry is marked uncertain (emergency-numbers.js UNCERTAIN_EMERGENCY). Fix: the owner confirms it in the Site CMS emergency control (recorded as their word), or enters the correct number.`,
+        `We're not certain of the emergency number for ${which}. Please confirm it or enter the correct one.`,
+        { kind: 'emergency', reason: 'uncertain', given: em.given });
+    }
   }
   // round 21: a claim carries its key, so "Confirm" in the Review list records it as the owner's word (claims.allowed)
   for (const c of claimProblems(spec)) {
