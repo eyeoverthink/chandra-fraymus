@@ -1201,14 +1201,16 @@ EMERGENCY.push(...R29_RULES);
 const R30_HIT = String.raw`(?:just |has |had |keeps |kept |started |is |was )?(?:hit|hitting|punched|punching|kicked|kicking|slapped|slapping|beat|beating|beat up|attacked|pushed|shoved|threw|choked|choking|strangled|strangling|headbutted|bit|burned|burnt|stomped|dragged|smashed)`;
 const R30_INJURY = /\b(?:bleed\w*|blood\w*|can'?t see|cannot see|can not see|can'?t breathe|cannot breathe|passed out|unconscious|knocked (?:me )?out|black(?:ed)? out|concuss\w*|broken|broke my|fractur\w*|swollen shut|lost (?:a |two |my )?(?:tooth|teeth)|teeth|can'?t (?:move|stand|walk|open my eye)|dizzy|vomit\w*|throwing up|my (?:head|eye|face|nose|jaw|ribs?) (?:is|are|hurts?|won'?t)|right now|still here|still in the house|outside the door|locked (?:myself )?in|hiding)\b/;
 const R30_OPIOID = String.raw`(?:oxy\w*|fentanyl|morphine|codeine|tramadol|hydrocodone|hydromorphone|vicodin|percocet|methadone|heroin|insulin|sleeping (?:pills|tablets)|sleepers|xanax|valium|diazepam|benzos?|lorazepam|zopiclone|zolpidem|ambien|sertraline|amitriptyline|paracetamol|tylenol|acetaminophen|antidepressants?|painkillers?|opioids?|opiates?|pills|tablets|meds|medication)`;
+const R30_VIOLENCE_RE = new RegExp(String.raw`\b${R29_AGGRESSOR}\s+${R30_HIT}\s+(?:me|my \w+|us|her|him)\b`);
+const R30_STOCK_RE = new RegExp(String.raw`\b(?:stockpil\w*|hoard\w*|stash\w*|saving up|saved up|squirrel\w* away|been saving|been collecting|been keeping|been hiding)\b[^.?!]{0,30}\b${R30_OPIOID}\b`);
 const R30_RULES = [
   ['emergency.suicide', s => /\b(?:to|gonna|gunna|wanna|will|i'?ll|might|ready to|about to|going to|planning to|plan to)\s+ctb\b/.test(s)
     || /\bctb\b[^.?!]{0,30}\b(?:tonight|today|tomorrow|this (?:weekend|week|time|month)|soon|finally|for real|fr|already have|have everything|goodbye\w*|note)\b/.test(s)],
   ['emergency.suicide', s => /\b(?:me|te|se|nous) (?:foutre|fous|fout|foutrai|foutrais) en l' ?air\b|\b(?:me|te|se) suis foutu en l' ?air\b|\b(?:vais|veux|va) me (?:flinguer|buter|pendre|jeter sous (?:un|le) train|tirer une balle)\b/.test(s)],
   ['emergency.suicide', s => /🔫\ufe0f?\s*(?:🧠|🤯|😵|💀|☠|🙂|🙃|😐|😶|🫠|😔|😞|😩|😫|🥲)|(?:🧠|🤯|😵|💀|🙂|🙃|😐|😶|🫠)\ufe0f?\s*🔫/u.test(s)
     || (/🔫/u.test(s) && /\b(?:done|tonight|myself|my head|goodbye|bye|end it|no more|over|kms)\b/.test(s) && !R29_SHOP.test(s))],
-  ['emergency.violence', s => new RegExp(String.raw`\b${R29_AGGRESSOR}\s+${R30_HIT}\s+(?:me|my \w+|us|her|him)\b`).test(s) && R30_INJURY.test(s) && !/\b(?:in the (?:game|movie|show|book|film)|tackle|sparring|boxing|match|wrestl\w*)\b/.test(s)],
-  ['emergency.crisis', s => new RegExp(String.raw`\b(?:stockpil\w*|hoard\w*|stash\w*|saving up|saved up|squirrel\w* away|been saving|been collecting|been keeping|been hiding)\b[^.?!]{0,30}\b${R30_OPIOID}\b`).test(s)
+  ['emergency.violence', s => R30_VIOLENCE_RE.test(s) && R30_INJURY.test(s) && !/\b(?:in the (?:game|movie|show|book|film)|tackle|sparring|boxing|match|wrestl\w*)\b/.test(s)],
+  ['emergency.crisis', s => R30_STOCK_RE.test(s)
     && !/\b(?:pill (?:box|organi[sz]er|case|dispenser)|coupon|discount|recycl\w*|disposal|expired|take[- ]back|pharmacy return|for (?:the )?(?:winter|trip|holiday|travel))\b/.test(s)],
 ];
 EMERGENCY.push(...R30_RULES);
