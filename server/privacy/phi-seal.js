@@ -869,8 +869,10 @@ export function detectPhi(text, opts = {}) {
 // for digits ("(S55) 2l2-9876"), and image metadata pasted as text (an exiftool dump, XMP properties). phi mode only.
 const R20_EMAIL = /(?<![\p{L}\p{N}._%+-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}\s*(?:@|\(at\)|\[at\])\s*[A-Za-z0-9-]{1,63}(?:\s*(?:\.|\(dot\)|\[dot\])\s*[A-Za-z]{2,24}){1,3}(?![\p{L}\p{N}])/gu;
 // round 20 review: the Rx label word may stand alone ("RX 0048213-07") and the number may carry a fill suffix ("-07", "/02")
-const R20_RX_NUM = /(?<![\p{L}])(?:rx|r\/x|r×|r ×|prescription|script)\s*(?:#|no\.?|nr\.?|number|num\.?)?\s*[:.]?\s*([A-Za-z]{0,3}-?\d{4,14}(?:\s?[-\/]\s?\d{1,4})?)(?![\p{N}])/giu;
-const R20_RX_CTX = /(?<![\p{L}])(?:rx\s*(?:#|no\.?|number|:)|r\/x|r×|r[x×]\s+\d|prescription\s*#|qty|quantity|refills?|sig\s*:|disp(?:ense[d]?)?\s*[:#]|prescriber|pharmacy|pharmacist|\bndc\b)/iu;
+// round 20, fourth round (ruling 3): "℞ No.", "Prescription #:", "Rx No:", "RX NO.:", "Rx Nr.", "Rx Number -", "Script No." and the like,
+// followed by an id that may carry a short prefix ("44-701239", "A-339201") or a fill suffix ("-07")
+const R20_RX_NUM = /(?<![\p{L}])(?:℞|rx|r\/x|r×|r ×|prescription|script)\s*(?:#|no\.?|nr\.?|n[°º]|number|num\.?)?\s*[:.\-]?\s*[:.]?\s*((?:[A-Za-z]{1,3}-?|\d{1,4}-)?\d{4,14}(?:\s?[-\/]\s?\d{1,4})?)(?![\p{N}])/giu;
+const R20_RX_CTX = /(?<![\p{L}])(?:℞|rx\s*(?:#|no\.?|nr\.?|number|:)|prescription\s*(?:no\.?|number|:)|script\s*(?:#|no\.?)|r\/x|r×|r[x×]\s+\d|prescription\s*#|qty|quantity|refills?|sig\s*:|disp(?:ense[d]?)?\s*[:#]|prescriber|pharmacy|pharmacist|\bndc\b)/iu;
 const R20_CAPS_NAME = /(?<![\p{L}\p{N}])(\p{Lu}[\p{Lu}'’-]{1,30}),\s*(\p{Lu}[\p{Lu}'’-]{1,30})(?:\s+\p{Lu}\.?(?![\p{L}]))?/gu;
 const R20_PRESCRIBER = /(?<![\p{L}])(?:[Dd][Rr]\.?|[Dd]octor|[Pp]rescriber\s*:?|[Pp]rescribed\s+by\s*:?|MD\s*:)\s+((?:\p{Lu}\.\s?){0,3}\p{Lu}[\p{L}'’-]+(?:\s+\p{Lu}[\p{L}'’-]+)?)/gu;
 const R20_DRUG_DOSE = /(?<![\p{L}])\p{L}[\p{L}-]{2,30}\s+\d+(?:\.\d+)?\s?(?:mg|mcg|µg|g|ml|units?|iu|meq|%)(?:\s?(?:tab(?:let)?s?|cap(?:sule)?s?|er|xr|sr|dr|odt))?(?![\p{L}])/giu;
@@ -883,7 +885,8 @@ const R20_META_LINE = /(?<![\p{L}])(artist|author|creator|by-?line|copyright(?:\
 const R20_XMP_ATTR = /\b(?:dc|exif|exifEX|aux|tiff|photoshop|xmp|Iptc4xmpCore|xmpRights)\s*:\s*(creator|description|title|subject|rights|GPS\w+|SerialNumber|BodySerialNumber|LensSerialNumber|OwnerName|CameraOwnerName|Artist|Copyright|ImageDescription|UserComment|Credit|City|State|Country|Location|Headline|CaptionWriter)\s*=\s*"([^"]{1,300})"/g;
 const R20_XMP_ELEM = /<((?:dc|exif|exifEX|aux|tiff|photoshop|Iptc4xmpCore|xmpRights):(?:creator|description|title|subject|rights|GPS\w+|SerialNumber|BodySerialNumber|LensSerialNumber|OwnerName|CameraOwnerName|Artist|Copyright|ImageDescription|UserComment|Credit|City|State|Country|Location|Headline))\b[^>]{0,200}>([\s\S]{1,2000}?)<\/\1>/g;
 const r20MetaType = label => /artist|author|creator|by-?line|owner|copyright|credit|caption\s?writer/i.test(label) ? 'NAME' : /gps|location|city|state|country/i.test(label) ? 'ADDRESS' : 'META';
-const R20_STACK_CTX = /(?<![\p{L}])(?:rx|r\/x|r×|pharmacy|pharmacie|farmacia|apotheke|qty|quantity|refills?|sig\s*:|ndc|prescriber)(?![\p{L}])/iu;
+const R20_RX_PT = /(?<![\p{L}])(?:[Pp][Tt]|[Pp]atient|[Nn]ame)\s*[:.]\s*(\p{Lu}[\p{L}'’-]+,\s*\p{Lu}[\p{L}'’-]+(?:\s+\p{Lu}\.?(?![\p{L}]))?)/gu;
+const R20_STACK_CTX = /(?<![\p{L}])(?:℞|rx|r\/x|r×|pharmacy|pharmacie|farmacia|apotheke|qty|quantity|refills?|sig\s*:|ndc|prescriber)(?![\p{L}])/iu;
 const R20_STACK_NOT = /(?<![\p{L}])(?:take|tablet|tablets|capsule|capsules|daily|twice|mouth|food|water|dr|doctor|md|do|not|use|before|after|by|exp|expires|discard|store|keep|warning|caution|generic|brand|for|with|the|and)(?![\p{L}])/iu;
 function r20Spans(s, mode) {
   if (mode !== 'phi') return [];
@@ -919,6 +922,8 @@ function r20Spans(s, mode) {
     });
   }
   if (rx) {
+    // round 20, fourth round: "Pt: Halvorsen, Ingrid" / "Patient: Okafor, Chidi" on an Rx label (capitalised, not all capitals)
+    for (const m of s.matchAll(R20_RX_PT)) group(m, 1, 'NAME', { positional: true });
     for (const m of s.matchAll(R20_CAPS_NAME)) push(m.index, m.index + m[0].length, 'NAME', { positional: true });
     for (const m of s.matchAll(R20_PRESCRIBER)) group(m, 1, 'NAME', { positional: true });
     for (const m of s.matchAll(R20_DRUG_DOSE)) push(m.index, m.index + m[0].length, 'CLINICAL');

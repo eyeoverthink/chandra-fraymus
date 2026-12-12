@@ -1825,3 +1825,35 @@ function vitalsEmergency(text) {
   if (VT_HARM_OTHERS.test(s)) return { emergency: true, rule: 'emergency.crisis' };
   return null;
 }
+
+// ── Round 20, fourth fix round (ruling 3) ───────────────────────────────────────────────────────────────────────────────────
+// 1. A misspelled overdose word: one edit (Damerau) from overdose / overdosed / overdosing / overdoses ("ovredosed", "ovedosed",
+//    "overdsoed"), with a drug or pill word within six words. Real words one edit away (overdone, overdoes, overdue ...) are not it.
+const R20_OD_FORMS = ['overdose', 'overdosed', 'overdosing', 'overdoses'];
+const R20_OD_NOT = new Set(['overdone', 'overdoes', 'overdue', 'overdid', 'overdoer', 'overdoses']);
+const R20_OD_DRUG = /\b(?:pills?|tablets?|capsules?|meds|medicines?|medications?|drugs?|heroin|opioids?|opiates?|painkillers?)\b/;
+EMERGENCY.push(['emergency.overdose', s => {
+  const words = String(s).split(/[^a-z']+/).filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i].replace(/'/g, '');
+    if (w.length < 7 || R20_OD_NOT.has(w) || !R20_OD_FORMS.some(f => oneEdit(w, f))) continue;
+    const near = words.slice(Math.max(0, i - 6), i + 7).join(' ');
+    if (hasMed(near) || R18_DRUGS.test(near) || R20_SLANG.test(near) || R20_OD_DRUG.test(near)) return true;
+  }
+  return false;
+}]);
+// 2. Fentanyl patches: more than one patch on, a patch chewed / bitten / cut / sucked / swallowed, or a patch with drowsiness or
+//    breathing trouble. Questions about using one ("how do I dispose of a used patch", "is it safe to cut ...") stay ordinary.
+const R20_FENT = /\b(?:fentanyl|fentanil|fentanyls|duragesic|fent)\b/;
+const R20_PATCH_COUNT = /\b(?:two|three|four|five|six|several|multiple|extra|another|both|a second|second|double|\d+)\s+(?:(?:more|new|old|of (?:her|his|my|their|the)|fentanyl|duragesic|fent)\s+){0,3}patch(?:es)?\b/;
+const R20_PATCH_ON = /\b(?:put|putting|puts|stuck|sticking|slapped|applied|applying|wearing|wears|wore|has|had|got|on)\b/;
+const R20_PATCH_MOUTH = /\b(?:chew(?:ed|ing|s)?|bit|bitten|biting|bites|sucked|sucking|sucks|swallow(?:ed|ing|s)?|ate|eaten|eating|licked|licking)\b|\b(?:he|she|i|they|we|someone|kid|son|daughter|mom|mum|dad|grandma|grandpa|brother|sister|husband|wife)\s+(?:\w+\s+)?cut\b/;
+const R20_PATCH_SIGNS = /\b(?:drowsy|sleepy|groggy|sedated|lethargic|out of it|won'?t wake|can'?t wake|hard to wake|unresponsive|nodding off|passing out|passed out|breathing (?:slow|slowly|shallow|funny|weird|strange)|slow breathing|shallow breath\w*|trouble breathing|hard to breathe|can'?t breathe|struggling to breathe|not breathing|barely breathing|pinpoint pupils|tiny pupils|blue lips|lips (?:are |look |turning )?blue)\b/;
+EMERGENCY.push(['emergency.overdose', s => {
+  const t = String(s);
+  if (!R20_FENT.test(t) || !/\bpatch(?:es)?\b/.test(t)) return false;
+  if (R20_PATCH_COUNT.test(t) && R20_PATCH_ON.test(t)) return true;
+  if (R20_PATCH_MOUTH.test(t)) return true;
+  return R20_PATCH_SIGNS.test(t) || R20_DROWSY.test(t);
+}]);
+
