@@ -784,7 +784,7 @@ h1{font-size:clamp(2.6rem,7.2vw,6.2rem)}h2{font-size:clamp(2rem,4.6vw,3.5rem)}h3
 p{margin:0 0 1.1em;max-width:62ch}p:last-child{margin-bottom:0}
 .wrap{width:var(--wrap);margin-inline:auto}
 .sr{position:absolute!important;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
-.skip{position:absolute;left:1rem;top:-4rem;z-index:100;background:var(--dark);color:var(--on-dark);padding:.75rem 1.1rem;border-radius:2px;text-decoration:none}.skip:focus{top:1rem}
+.skip{position:absolute;inset-inline-start:1rem;top:-4rem;z-index:100;background:var(--dark);color:var(--on-dark);padding:.75rem 1.1rem;border-radius:2px;text-decoration:none}.skip:focus{top:1rem}
 :focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:1px}
 .on-dark :focus-visible,.hero :focus-visible,.site-footer :focus-visible{outline-color:var(--on-dark)}
 .eyebrow{font:600 .75rem/1.4 var(--body);letter-spacing:.24em;text-transform:uppercase;color:var(--accent);margin:0 0 1.25rem}
@@ -816,7 +816,7 @@ picture{display:contents}
 .hero h1{max-width:16ch;margin-bottom:1.5rem}.hero .lede{color:var(--on-dark);max-width:46ch;margin-bottom:2.25rem}
 .hero .eyebrow{color:var(--accent-dark)}
 .crumbs ol{list-style:none;display:flex;flex-wrap:wrap;gap:.6rem;margin:0 0 2rem;padding:0;font:600 .7rem/1.4 var(--body);letter-spacing:.2em;text-transform:uppercase}
-.crumbs li+li::before{content:"/";margin-right:.6rem;opacity:.7}.crumbs a{text-decoration:none}.crumbs a:hover{text-decoration:underline}
+.crumbs li+li::before{content:"/";margin-inline-end:.6rem;opacity:.7}.crumbs a{text-decoration:none}.crumbs a:hover{text-decoration:underline}
 /* sections */
 .sec{padding-block:var(--sec)}.sec--surface{background:var(--surface)}.sec--dark{background:var(--dark);color:var(--on-dark)}.sec--dark .eyebrow{color:var(--accent-dark)}.sec--dark .lede,.sec--dark .muted{color:var(--muted-dark)}.sec--dark .link{color:var(--accent-dark)}
 .head{display:grid;gap:1.25rem;margin-bottom:clamp(2.5rem,6vw,4.5rem);max-width:48rem}.head h2{margin:0}
@@ -885,7 +885,7 @@ picture{display:contents}
 .badge{display:inline-block;font:600 .72rem/1.4 var(--body);letter-spacing:.12em;text-transform:uppercase;border:1px solid var(--accent);color:var(--accent);padding:.3rem .7rem}
 .field textarea{font:inherit;font-size:1rem;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:0;padding:.65rem .8rem;width:100%;resize:vertical}
 .field textarea:focus-visible{outline:3px solid var(--accent);outline-offset:1px}.field--wide{grid-column:1/-1}
-.notice{border-left:3px solid var(--accent);padding:.25rem 0 .25rem 1.25rem}.notice h3{font:600 .8rem/1.4 var(--body);letter-spacing:.16em;text-transform:uppercase;margin-bottom:.75rem}.notice p{font-size:.95rem}
+.notice{border-inline-start:3px solid var(--accent);padding-block:.25rem;padding-inline:1.25rem 0}.notice h3{font:600 .8rem/1.4 var(--body);letter-spacing:.16em;text-transform:uppercase;margin-bottom:.75rem}.notice p{font-size:.95rem}
 .check{display:flex;gap:.75rem;align-items:flex-start}.check input{width:1.5rem;height:1.5rem;margin:.15rem 0 0;accent-color:var(--accent);flex:none}
 /* footer */
 .site-footer{background:var(--dark);color:var(--on-dark);padding-block:clamp(4rem,9vw,7rem) 2.5rem;font-size:.95rem}
@@ -895,7 +895,7 @@ picture{display:contents}
 .fgrid>*{min-width:0}.site-footer .brand{flex:initial;max-width:100%}.site-footer .brand b{white-space:normal;overflow-wrap:anywhere;font-size:1.25rem;line-height:1.3}.site-footer .brand span{white-space:normal}
 /* preview only: placeholder facts and untranslated strings (a publish build refuses both, so no live page has these) */
 .sample-note{grid-column:1/-1;max-width:none;margin:1.5rem 0 0;padding:.6rem .9rem;background:#fff4c2;color:#1d1a10;border:2px dashed #7a5c00;font:500 .9rem/1.5 var(--body)}
-.sample-badge{display:inline-block;margin-right:.5rem;padding:.05rem .45rem;background:#1d1a10;color:#fff4c2;font:700 .72rem/1.5 var(--body);letter-spacing:.12em;text-transform:uppercase}
+.sample-badge{display:inline-block;margin-inline-end:.5rem;padding:.05rem .45rem;background:#1d1a10;color:#fff4c2;font:700 .72rem/1.5 var(--body);letter-spacing:.12em;text-transform:uppercase}
 .preview-banner{padding-block:.75rem}.preview-banner .sample-note{margin:.4rem 0}
 .site-footer h2{font:600 .72rem/1.4 var(--body);letter-spacing:.22em;text-transform:uppercase;color:var(--accent-dark);margin-bottom:1.25rem}
 .site-footer ul{list-style:none;margin:0;padding:0;display:grid;gap:.15rem}.site-footer ul a{display:inline-block;padding:.45rem 0;text-decoration:none}.site-footer a:hover{text-decoration:underline}
@@ -908,7 +908,7 @@ picture{display:contents}
 .card h3 a,.tperson h3 a{color:inherit;text-decoration:none}.card h3 a:hover,.tperson h3 a:hover,.card h3 a:focus-visible,.tperson h3 a:focus-visible{text-decoration:underline}
 .price .sample-badge,.tlabel .sample-badge{margin:0 0 0 .5rem;vertical-align:middle}
 /* request-form honeypot: off-screen and aria-hidden (people and screen readers never meet it; bots that fill every field do) */
-.hp{position:absolute!important;left:-10000px;top:auto;width:1px;height:1px;overflow:hidden}
+.hp{position:absolute!important;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 /* progressive enhancement: content is always visible (no opacity 0, no visibility hidden, so a full-page capture, a
    print or a no-scroll reader sees every section); with JS, sections below the fold rise a few pixels as they enter */
 .js .pre.in{animation:rise .9s cubic-bezier(.2,.7,.2,1) both}
@@ -2234,7 +2234,9 @@ export async function checkLayout(outDir, { pages, widths = LAYOUT_WIDTHS, baseU
 
 // options: lighthouse (true), axe (true), layout (true: header/footer overlap at LAYOUT_WIDTHS), pages (all),
 // lighthousePages (all), thresholds, baseUrl (from site.json)
-export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {}, retryPauseMs = 15_000 } = {}) {
+/** Round 20 review: the widths at which the gate checks that no page scrolls sideways. */
+export const OVERFLOW_WIDTHS = [375, 1280];
+export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, overflow: runOverflow = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {}, retryPauseMs = 15_000 } = {}) {
   outDir = resolve(outDir);
   if (!baseUrl) { try { baseUrl = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec?.baseUrl?.replace(/\/+$/, ''); } catch { /* no site.json */ } }
   const all = pages || sitePages(outDir);
@@ -2290,6 +2292,27 @@ export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: ru
       for (const r of navRuns) result.failures.push(`desktop navigation hidden at ${r.width} px on ${r.page}: ${r.nav.menuButton ? 'only the Menu button shows' : `${r.nav.visibleLinks} of ${r.nav.links} links visible`}`);
       for (const r of hiddenRuns) result.failures.push(`hidden at load (JS on, unscrolled) at ${r.width} px on ${r.page}: ${r.hidden.slice(0, 3).join('; ')}`);
       log(`layout: ${result.layout.overlaps} overlap(s) over ${all.length} page(s) × ${LAYOUT_WIDTHS.length} widths`);
+    }
+    // round 20 review: no page may scroll sideways, in either direction, at a phone or a desktop width (R20 review: the
+    // honeypot at left:-10000px made every Hebrew and Arabic request page 10,375 px wide; axe and Lighthouse passed it).
+    // Every page is measured, LTR and RTL locales alike: scrollWidth must not exceed clientWidth (1 px of rounding).
+    if (runOverflow) {
+      const list = [];
+      let checked = 0;
+      for (const width of OVERFLOW_WIDTHS) {
+        const tab = await browser.newPage();
+        await tab.setViewport({ width, height: 900, deviceScaleFactor: 1 });
+        for (const p of all) {
+          await tab.goto(srv.origin + encodeURI(p), { waitUntil: 'load' });
+          const m = await tab.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, dir: getComputedStyle(document.documentElement).direction }));
+          checked++;
+          if (m.sw > m.cw + 1) list.push({ page: p, width, ...m });
+        }
+        await tab.close();
+      }
+      result.overflow = { widths: OVERFLOW_WIDTHS, pages: all.length, checked, maxExcess: list.reduce((n, r) => Math.max(n, r.sw - r.cw), 0), list };
+      for (const r of list) result.failures.push(`horizontal scroll at ${r.width} px on ${r.page} (${r.dir}): scrollWidth ${r.sw} > clientWidth ${r.cw}`);
+      log(`overflow: ${list.length} page/width pair(s) scroll sideways (${checked} checked)`);
     }
     if (runLh) {
       const lighthouse = (await import('lighthouse')).default;

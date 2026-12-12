@@ -75,7 +75,7 @@ async function withBrowser(t, fn) {
 // ── 1. no horizontal scroll in RTL ─────────────────────────────────────────────────────────────────────────────────
 test('the built CSS uses logical properties only (no left/right offsets, margins, paddings, borders or text-align)', async () => {
   const { out } = await build('galil');
-  const css = files(out).filter(f => f.endsWith('.css')).map(f => readFileSync(f, 'utf8')).join('\n');
+  const css = [...readFileSync(join(out, 'he', 'index.html'), 'utf8').matchAll(/<style>([\s\S]*?)<\/style>/g)].map(m => m[1]).join('\n') + files(out).filter(f => f.endsWith('.css')).map(f => readFileSync(f, 'utf8')).join('\n');
   assert.ok(css.length > 1000, 'found the stylesheet');
   assert.doesNotMatch(css, /-10000px/);
   const physical = css.match(/(?:^|[;{\s])(?:left|right|margin-left|margin-right|padding-left|padding-right|border-left|border-right)\s*:[^;}]*/g) || [];
@@ -116,7 +116,7 @@ test('the quality gate measures horizontal overflow at 375 and 1280 px and block
   const bad = join(ROOT, 'galil-bad');
   for (const f of files(out)) { const to = join(bad, f.slice(out.length)); (await import('node:fs')).mkdirSync(join(to, '..'), { recursive: true }); copyFileSync(f, to); }
   const home = join(bad, 'he', 'index.html');
-  writeFileSync(home, readFileSync(home, 'utf8').replace('</body>', '<div style="position:absolute;top:0;inset-inline-start:-4000px;width:20px;height:20px"></div></body>'));
+  writeFileSync(home, readFileSync(home, 'utf8').replace('</body>', '<div style="position:absolute;top:0;left:-4000px;width:20px;height:20px"></div></body>'));
   const g = await runQualityGate(bad, { lighthouse: false, axe: false, layout: false });
   assert.equal(g.ok, false);
   assert.ok(g.failures.some(f => /horizontal scroll/.test(f) && /\/he\//.test(f)), g.failures.join('\n'));
