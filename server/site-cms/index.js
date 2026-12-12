@@ -26,7 +26,8 @@ import { DATA_DIR } from '../config.js';
 import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, eachLocalised, emergencyCheckOf, englishForNowOf, FIELD_LABELS, formTargets, hiddenLocalesOf, isUntranslated, ownerProblems, placeholderImages, runQualityGate, SECTION_TYPES, UI_STRINGS, uiTable } from '../media/site-builder.js';
 import { BUILDER_WRITTEN_LOCALES } from '../media/site-ui-strings.js';
 import { bidiControlIn, bidiFields, bidiMessage, codePointOf } from '../media/bidi.js';
-import { publicUrlPlain, publicUrlProblem } from '../media/public-url.js';
+import { publicUrlPlain, publicUrlProblem, siteUrlNormal, siteUrlPlain } from '../media/public-url.js';
+import { foldDigits } from '../media/digits.js';
 import { parseCsv, parseXliff, toCsv, toXliff, TranslationFileError } from './translations.js';
 import { withSitesSandbox } from '../sites-sandbox.js';
 import { validateImage } from '../image-validation.js';
@@ -89,6 +90,7 @@ export function importSite(slug, spec, { baseDir, by = 'import', fromBrief = fal
   // round 21: so is "publish in English for now" (englishForNow), which only the CMS control records
   if (!fromBrief) { delete base.emergency; delete base.machineTranslationLater; delete base.nativeReviewConfirmed; delete base.englishForNow; }
   else delete base.englishForNow;
+  delete base.siteUrlSet;   // round 22: who set the address is recorded only by the CMS control
   const pages = base.pages; delete base.pages;
   const coll = { clinics: [], providers: [], properties: [] };
   for (const p of pages) {
@@ -194,6 +196,7 @@ function reviewList(slug) {
   for (const r of out) if ((r.kind === 'translate' || r.kind === 'ui') && englishNow.has(String(r.locale || /\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)$/.exec(r.path || '')?.[1] || '').toLowerCase())) r.blocking = false;
   const emp = problems.filter(p => p.kind === 'emergency');
   if (emp.length) out.push({ collection: 'site', id: slug, path: 'emergency', kind: 'emergency', given: emp[0].given, reasons: emp.map(p => p.reason), canConfirm: emp.every(p => p.reason === 'unchecked' || p.reason === 'mismatch' || p.reason === 'uncertain'), message: emp.map(p => p.message).join(' ') });
+  for (const p of problems.filter(x => x.kind === 'siteUrl')) out.push({ collection: 'site', id: slug, path: 'baseUrl', kind: 'siteUrl', url: p.url, message: p.message });
   for (const p of problems.filter(x => x.kind === 'formUrl')) out.push({ collection: 'site', id: slug, path: p.field, kind: 'formUrl', field: p.field, url: p.url, message: p.message });
   for (const p of problems.filter(x => x.kind === 'claim')) out.push({ collection: 'site', id: slug, path: p.path, kind: 'claim', key: p.key, message: p.message });
   for (const c of COLLECTIONS) for (const it of items(slug, c)) for (const f of bidiFields(it.data)) out.push({ collection: c, id: it.id, path: f.path, kind: 'bidi', message: bidiMessage(f) });
@@ -227,7 +230,7 @@ export function problemAction(p) {
 /**
  * Round 21: the control that fixes a review line or a publish refusal (the Site CMS panel puts a button beside each):
  *   images · confirm · text (type it here) · translations (export / import, publish in English for now) · emergency ·
- *   formUrl · claim
+ *   formUrl · claim · siteUrl (round 22: the site's public address)
  */
 export function reviewAction(r) {
   switch (r.kind) {
@@ -240,6 +243,7 @@ export function reviewAction(r) {
     case 'emergency': return { type: 'emergency', label: 'Open Emergency number' };
     case 'formUrl': return { type: 'formUrl', field: r.field, label: r.field === 'bookingUrl' ? 'Change the booking address' : 'Change the request form address' };
     case 'claim': return { type: 'claim', key: r.key, label: 'Confirm' };
+    case 'siteUrl': return { type: 'siteUrl', label: 'Set the site address' };
     default: return null;
   }
 }
@@ -413,7 +417,8 @@ export async function setEmergencyNumber(slug, { number, confirm = false } = {},
   const r = siteRow(slug);
   const base = JSON.parse(r.spec), spec = assembleSpec(r.slug);
   if (!base.emergency && !hasClinics(spec)) throw err('This site has no emergency line to set.', 400, 'no clinic finder or request form on this site');
-  const text = String(number ?? '').trim();
+  // round 22: "۱۱۵" (Persian digits, as on Iranian signs) is 115
+  const text = foldDigits(String(number ?? '').trim());
   if (!text) throw err('Type the emergency number visitors should call, for example 112.', 400, 'number is required');
   if (text.length > 60) throw err('Type only the emergency number (at most 60 characters).', 400, 'number longer than 60 characters');
   const prev = base.emergency || null;
@@ -503,6 +508,24 @@ export function setEnglishForNow(slug, { locale, on = true } = {}, { by = 'local
   return { locale: l, on: !!on, hidden: hiddenLocalesOf(spec).has(l), by: String(by).slice(0, 120) };
 }
 
+/**
+ * Round 22: the site's public address (R22: every deploy said https://www.example.com in canonical, hreflang,
+ * sitemap.xml and robots.txt, and nothing in the CMS could change it). The same checks as a form receiver (public https
+ * host; no reserved, private or look-alike name) plus no placeholder name and no ?query or #part. Saved as
+ * https://host[/path], recorded with who and when; the builder writes every absolute URL from it.
+ */
+export function setSiteUrl(slug, { url } = {}, { by = 'local' } = {}) {
+  const r = siteRow(slug);
+  const u = String(url ?? '').trim();
+  const normal = siteUrlNormal(u);
+  if (!normal) throw err(`That cannot be your site's address: ${siteUrlPlain(u)}. Enter the public address your site will live at, the one people type to reach it (it starts with https://).`, 400, `siteUrl refused: ${u.slice(0, 120)}`);
+  const base = JSON.parse(r.spec);
+  base.baseUrl = normal;
+  base.siteUrlSet = { by: String(by).slice(0, 120), at: Date.now() };
+  db.transaction(() => { saveBase(r, base); recordOwner(r, 'siteUrl', normal.slice(0, 120), by); })();
+  return { url: normal, by: String(by).slice(0, 120) };
+}
+
 /** A claim the site makes that the brief did not (a spa, a service): the owner confirms it is true for the business. */
 export function confirmClaim(slug, { key } = {}, { by = 'local' } = {}) {
   const r = siteRow(slug);
@@ -518,9 +541,28 @@ export function confirmClaim(slug, { key } = {}, { by = 'local' } = {}) {
 // Keys of fields that hold words a visitor reads; anything else (addresses of forms, image files, ids, settings) is
 // not a text field. A localized cell ({ en, fr }) is text wherever it is.
 const TEXT_KEYS = new Set(['name', 'title', 'text', 'body', 'tagline', 'subline', 'description', 'street', 'city', 'region', 'caption', 'quote', 'q', 'a', 'label', 'note', 'notice', 'bio', 'credentials', 'eyebrow', 'navLabel', 'consent', 'submitLabel', 'metaTitle', 'source', 'alt', 'slug', 'hoursText', 'specialty', 'bed', 'unit']);
+// round 22: fields people type numbers into (R22: "۱۱۵" was refused as "not digits" and "not 115"); whatever digits are
+// typed (Persian, Arabic-Indic, Devanagari, Bengali, Thai, fullwidth…) are saved as ASCII digits before any check
+const DIGIT_FIELDS = new Set(['phone', 'fax', 'postalCode', 'postcode', 'zip', 'hours', 'hoursText', 'opens', 'closes', 'price', 'from', 'sizeM2', 'sleeps', 'number']);
+/** Round 22: a copy of data with the digits in its number fields (DIGIT_FIELDS, at any depth) written as ASCII digits. */
+function foldNumberFields(data, inField = false) {
+  if (typeof data === 'string') return inField ? foldDigits(data) : data;
+  if (Array.isArray(data)) return data.map(v => foldNumberFields(v, inField));
+  if (!isObj(data)) return data;
+  return Object.fromEntries(Object.entries(data).map(([k, v]) => [k, foldNumberFields(v, inField || DIGIT_FIELDS.has(k))]));
+}
 const NOT_TEXT = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'claims', 'emergency', 'englishForNow', 'uiTranslatedKeys', 'mapArt', 'action', 'engineUrl', 'url', 'href', 'src', 'id', 'booking', 'baseUrl', 'basePath', 'locales', 'defaultLocale', 'schemaType', 'social', 'images']);
 const segsOf = path => String(path || '').replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
 const LOCALE_SEG = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i;
+// round 22: one list of the localised texts a person may write, used by the translation file (export and import) and by
+// "Type it" alike (R22: the export held site/booking.note, which the import's own NOT_TEXT check then refused: every
+// hotel's translation file was accepted by the preview and refused by apply). It is the builder's walk over localised
+// cells (eachLocalised: configuration subtrees left out), minus cells under a link, an id or a setting.
+const NOT_TEXT_CELL = new Set(['action', 'engineUrl', 'url', 'href', 'src', 'id', 'baseUrl', 'basePath', 'schemaType', 'uiTranslatedKeys']);
+function eachTextCell(data, codes, fn) {
+  eachLocalised(data, codes instanceof Set ? codes : new Set(codes), (v, path) => { if (!segsOf(path).some(s => NOT_TEXT_CELL.has(s))) fn(v, path); });
+}
+const textCellPaths = (data, codes) => { const out = new Set(); eachTextCell(data, codes, (v, p) => out.add(segsOf(p).join('.'))); return out; };
 function docOf(r, collection, id) {
   if (collection === 'site') return { data: JSON.parse(r.spec), save: (data, by) => saveBase(r, data) };
   if (!COLLECTIONS.includes(collection)) throw err('That kind of item cannot be edited here.', 400, `collection must be site or one of ${COLLECTIONS.join(', ')}`);
@@ -529,15 +571,17 @@ function docOf(r, collection, id) {
   return { data: JSON.parse(row.data), save: (data, by) => writeItem(r, collection, row.id, data, by) };
 }
 /** Where a text goes: the parent object and key, or a plain refusal. locales: the site's locales. */
-function textSlot(data, path, locales) {
+function textSlot(data, path, locales, cells = null) {
   const seg = segsOf(path);
-  if (!seg.length || seg.some(s => NOT_TEXT.has(s))) throw err('That is not a text on the site.', 400, `${path}: not a text field`);
+  if (!seg.length) throw err('That is not a text on the site.', 400, `${path}: not a text field`);
   const last = seg.at(-1), parent = seg.slice(0, -1).reduce((n, k) => (n == null ? n : n[k]), data);
   if (!parent || typeof parent !== 'object') throw err('That text is not on the site (any more).', 404, `${path}: no such field`);
-  if (LOCALE_SEG.test(last) && !Array.isArray(parent) && Object.keys(parent).length && Object.keys(parent).every(k => LOCALE_SEG.test(k))) {
+  // a language's cell of a localised text: exactly the cells the translation file exports (eachTextCell)
+  if (LOCALE_SEG.test(last) && !Array.isArray(parent) && (cells || textCellPaths(data, locales)).has(seg.slice(0, -1).join('.'))) {
     if (!locales.includes(last.toLowerCase())) throw err(`${langEn(last)} is not one of this site's languages.`, 400, `${path}: ${last} is not one of ${locales.join(', ')}`);
     return { parent, key: last };
   }
+  if (seg.some(s => NOT_TEXT.has(s))) throw err('That is not a text on the site.', 400, `${path}: not a text field`);
   if (TEXT_KEYS.has(last) && typeof parent[last] === 'string') return { parent, key: last };
   throw err('That is not a text on the site.', 400, `${path}: not a text field (a localized cell or a plain text field)`);
 }
@@ -556,7 +600,9 @@ export function setText(slug, { collection, id, path, value } = {}, { by = 'staf
   const r = siteRow(slug);
   const doc = docOf(r, collection, id);
   const { parent, key } = textSlot(doc.data, path, localesOf(r));
-  const v = typeof value === 'string' ? value.trim() : value;
+  let v = typeof value === 'string' ? value.trim() : value;
+  // round 22: opening hours are written with ASCII digits, whatever digits were typed
+  if (typeof v === 'string' && segsOf(path).some(s => DIGIT_FIELDS.has(s))) v = foldDigits(v);
   const bad = textProblem(v);
   if (bad) throw err(bad, 400, `${path}: refused`);
   if (!v) throw err('Type the text first (it cannot be empty).', 400, `${path}: empty`);
@@ -607,7 +653,7 @@ export function translationUnits(slug, locale) {
     return own || cellText(Object.values(v)[0]);
   };
   for (const d of docs) {
-    eachLocalised(d.data, new Set(codes), (v, path) => {
+    eachTextCell(d.data, codes, (v, path) => {
       const cell = v[l];
       const current = cell == null || isUntranslated(cell) ? '' : cellText(cell);
       const key = d.collection === 'site' ? `site/${path}` : `${d.collection}/${d.id}/${path}`;
@@ -643,10 +689,12 @@ export function exportTranslations(slug, locale, { format = 'csv' } = {}) {
 
 /**
  * Read a filled translation file back. apply: false (the default) only previews: { changes: [{ key, context, before,
- * after }], unchanged, skipped }; apply: true writes them. The whole file is refused, with a plain message, when it is
- * not a translation file, is for another language, names a key this site does not have (or one twice), or holds text
- * that is too long, has hidden direction characters, or drops an interface {placeholder}. A translation keeps the
- * sample marks of the fact it translates; a locale whose interface is complete leaves uiNeedsTranslation.
+ * after }], unchanged, skipped, refused: [{ line, key, message }] }; apply: true writes the changes. The whole file is
+ * refused, with a plain message, when it is not a translation file or is for another language. Round 22: a line that
+ * names a key this site does not have (or one a second time), holds text that is too long or has hidden direction
+ * characters, or drops an interface {placeholder} is listed in refused with its reason, and the other lines still
+ * apply; a file with nothing usable is refused, naming each line. A translation keeps the sample marks of the fact it
+ * translates; a locale whose interface is complete leaves uiNeedsTranslation.
  */
 export function importTranslations(slug, locale, { format = 'csv', content = '', apply = false } = {}, { by = 'staff' } = {}) {
   const r = siteRow(slug);
@@ -658,46 +706,55 @@ export function importTranslations(slug, locale, { format = 'csv', content = '',
   catch (e) { if (e instanceof TranslationFileError) throw err(e.message, 400, 'translation file refused'); throw e; }
   if (!rows) throw err('Choose CSV or XLIFF as the file type.', 400, 'format must be csv or xliff');
   const byKey = new Map(units.map(u => [u.key, u]));
-  const unknown = rows.filter(x => !byKey.has(x.key));
-  const quote = xs => `${xs.slice(0, 5).map(x => `"${String(x.key || '(empty)').slice(0, 80)}" (line ${x.line})`).join(', ')}${xs.length > 5 ? ` and ${xs.length - 5} more` : ''}`;
-  if (unknown.length) throw err(`${unknown.length === 1 ? 'One line names a text' : `${unknown.length} lines name texts`} this site does not have: ${quote(unknown)}. Do not change the key column; export a fresh file from this site and fill that one.`, 400, `unknown keys: ${unknown.slice(0, 20).map(x => x.key).join(', ')}`);
-  const seen = new Map(), dup = [];
-  for (const x of rows) { if (seen.has(x.key)) dup.push(x); else seen.set(x.key, x); }
-  if (dup.length) throw err(`${dup.length === 1 ? 'A text appears' : `${dup.length} texts appear`} twice in the file: ${quote(dup)}. Keep one line for each text.`, 400, `duplicate keys: ${dup.slice(0, 20).map(x => x.key).join(', ')}`);
-  const bad = [];
+  // round 22: every line is judged on its own (R22: one refused key, unnamed, refused a whole hotel file). A line that
+  // cannot be used is listed with its line number, key and the reason; the others are previewed and applied. The checks
+  // are the ones apply makes (the slot is the exporter's own list, eachTextCell), so apply never refuses what the
+  // preview accepted. Only a file with nothing usable in it is refused, and that refusal names every line.
+  const locales = localesOf(r);
+  const docs = new Map(), cellsOf = new Map();
+  const doc = (collection, id) => { const k = `${collection}/${id}`; if (!docs.has(k)) docs.set(k, docOf(r, collection, id)); return docs.get(k); };
+  const cells = (collection, id) => { const k = `${collection}/${id}`; if (!cellsOf.has(k)) cellsOf.set(k, textCellPaths(doc(collection, id).data, locales)); return cellsOf.get(k); };
+  const keyIn = x => `"${String(x.key || '(empty)').slice(0, 80)}"`;
+  const refused = [];
+  const refuse = (x, message) => refused.push({ line: x.line, key: String(x.key || '').slice(0, 200), message: `Line ${x.line} (${keyIn(x)}): ${message}` });
+  const seen = new Set(), changes = [], skipped = [], same = [], uiFilled = [];
   for (const x of rows) {
-    const t = x.text.trim();
-    if (!t) continue;
-    const p = textProblem(t, `Line ${x.line} ("${x.key.slice(0, 60)}")`);
-    if (p) bad.push(p);
     const u = byKey.get(x.key);
-    if (u.ui && placeholdersOf(u.english).join() !== placeholdersOf(t).join()) bad.push(`Line ${x.line} ("${x.key}") must keep ${placeholdersOf(u.english).join(' ') || 'no {placeholders}'} exactly as in the English (they are filled in on the page).`);
-  }
-  if (bad.length) throw err(`The file was not imported: ${bad.slice(0, 5).join(' ')}${bad.length > 5 ? ` And ${bad.length - 5} more.` : ''}`, 400, `${bad.length} line(s) refused`);
-  const changes = [], skipped = [], same = [];
-  for (const x of rows) {
-    const u = byKey.get(x.key), t = x.text.trim();
+    if (!u) { refuse(x, 'this site does not have this text. Do not change the key column; export a fresh file from this site and fill that one.'); continue; }
+    if (seen.has(x.key)) { refuse(x, 'this text appears twice in the file; only its first line is used. Keep one line for each text.'); continue; }
+    seen.add(x.key);
+    if (x.problem) { refuse(x, x.problem); continue; }
+    const t = x.text.trim();
     if (!t) { skipped.push(x.key); continue; }
+    const p = textProblem(t, 'The text');
+    if (p) { refuse(x, p); continue; }
+    if (u.ui && placeholdersOf(u.english).join() !== placeholdersOf(t).join()) { refuse(x, `it must keep ${placeholdersOf(u.english).join(' ') || 'no {placeholders}'} exactly as in the English (they are filled in on the page).`); continue; }
+    if (!u.ui) { try { textSlot(doc(u.collection, u.id).data, u.path, locales, cells(u.collection, u.id)); } catch (e) { refuse(x, e.message); continue; } }
+    if (u.ui) uiFilled.push(u.ui);
     if (t === u.current) { same.push(x.key); continue; }
     changes.push({ key: x.key, context: u.context, before: u.current, after: t, u });
   }
-  const preview = { locale: l, format: String(format).toLowerCase(), rows: rows.length, changes: changes.slice(0, 500).map(({ u, ...c }) => c), changed: changes.length, unchanged: same.length, skipped: skipped.length, missingAfter: units.filter(u => !u.current).length - changes.filter(c => !c.before).length, applied: false };
+  const listed = xs => `${xs.slice(0, 10).map(x => x.message).join(' ')}${xs.length > 10 ? ` And ${xs.length - 10} more lines.` : ''}`;
+  if (refused.length && !changes.length) {
+    const e = err(`The file was not imported: ${refused.length === 1 ? 'its line' : `${refused.length} of its lines`} could not be used, and no other line changes anything. ${listed(refused)}`, 400, `${refused.length} line(s) refused: ${refused.slice(0, 20).map(x => `${x.line} ${x.key}`).join(', ')}`);
+    e.refused = refused; e.messages = refused.map(x => x.message);
+    throw e;
+  }
+  const preview = { locale: l, format: String(format).toLowerCase(), rows: rows.length, changes: changes.slice(0, 500).map(({ u, ...c }) => c), changed: changes.length, unchanged: same.length, skipped: skipped.length, refused, refusedMessage: refused.length ? `${refused.length} line${refused.length > 1 ? 's' : ''} will not be imported: ${listed(refused)}` : null, missingAfter: units.filter(u => !u.current).length - changes.filter(c => !c.before).length, applied: false };
   if (!apply || !changes.length) return preview;
   db.transaction(() => {
-    const docs = new Map();
-    const doc = (collection, id) => { const k = `${collection}/${id}`; if (!docs.has(k)) docs.set(k, docOf(r, collection, id)); return docs.get(k); };
     const uiDone = [];
     for (const c of changes) {
       if (c.u.ui) { uiDone.push([c.u.ui, c.after]); continue; }
       const d = doc(c.u.collection, c.u.id);
-      const { parent, key } = textSlot(d.data, c.u.path, localesOf(r));
+      const { parent, key } = textSlot(d.data, c.u.path, locales, cells(c.u.collection, c.u.id));
       parent[key] = c.after;
     }
-    if (uiDone.length || rows.some(x => byKey.get(x.key).ui && x.text.trim())) {
+    if (uiFilled.length) {
       const site = doc('site', r.slug).data;
       site.ui = { ...(site.ui || {}), [l]: { ...(site.ui?.[l] || {}) } };
       for (const [k, v] of uiDone) site.ui[l][k] = v;
-      const doneKeys = new Set([...(Array.isArray(site.uiTranslatedKeys?.[l]) ? site.uiTranslatedKeys[l] : []), ...rows.filter(x => byKey.get(x.key).ui && x.text.trim()).map(x => byKey.get(x.key).ui)]);
+      const doneKeys = new Set([...(Array.isArray(site.uiTranslatedKeys?.[l]) ? site.uiTranslatedKeys[l] : []), ...uiFilled]);
       site.uiTranslatedKeys = { ...(isObj(site.uiTranslatedKeys) ? site.uiTranslatedKeys : {}), [l]: [...doneKeys] };
       if (Array.isArray(site.uiNeedsTranslation) && site.uiNeedsTranslation.map(x => String(x).toLowerCase()).includes(l)) {
         const have = uiTable(l, site.ui);
@@ -708,7 +765,7 @@ export function importTranslations(slug, locale, { format = 'csv', content = '',
       }
     }
     for (const d of docs.values()) d.save(d.data, by);
-    recordOwner(r, `translations.${l}`, `${changes.length} imported`, by);
+    recordOwner(r, `translations.${l}`, `${changes.length} imported${refused.length ? `, ${refused.length} line(s) refused` : ''}`, by);
   })();
   return { ...preview, applied: true, missingAfter: translationUnits(r.slug, l).filter(u => !u.current).length };
 }
@@ -735,6 +792,8 @@ export function siteSettings(slug) {
     requestUrl: forms.find(x => x.field === 'requestUrl')?.url ?? null,
     bookingUrl: forms.find(x => x.field === 'bookingUrl')?.url ?? null,
     englishForNow: base.englishForNow || {},
+    // round 22: the site's public address; set is false while it is missing, reserved or a placeholder
+    siteUrl: { url: base.baseUrl || null, set: !!siteUrlNormal(base.baseUrl || ''), message: siteUrlNormal(base.baseUrl || '') ? null : siteUrlPlain(base.baseUrl || ''), by: base.siteUrlSet?.by || null, at: base.siteUrlSet?.at || null },
     hiddenLocales: [...hiddenLocalesOf(spec)],
     languages: localesOf(r).map(l => ({ code: l, name: langEn(l) })),
   };
@@ -774,6 +833,7 @@ export function saveItem(slug, collection, id, data, { by = 'staff', position = 
   if (!COLLECTIONS.includes(collection)) throw err('That kind of item cannot be edited here.', 400, `collection must be one of ${COLLECTIONS.join(', ')}`);
   id = idOf(id || data?.id || first(data?.name) || first(data?.title));
   if (!id) throw err('Give the item a name.', 400, 'an id is required');
+  data = foldNumberFields(data);   // round 22: phone, postcode, hours and prices in ASCII digits
   const problems = validateItem(collection, data);
   if (problems.length) throw err(problems.join('; '));
   const row = { ...data, id };
@@ -861,7 +921,7 @@ export function updateSection(slug, pageId, sectionId, set, { by = 'staff' } = {
     else if (rest.length === 3 && rest[0] === 'cta' && rest[1] === 'label' && spec.cta) { node.cta = node.cta || {}; setLocale(node.cta, 'label', rest[2], value); }
     else if (rest.length === 3 && rest[0] === 'image' && rest[1] === 'alt' && spec.image && node.image) setLocale(node.image, 'alt', rest[2], value);
     else if (spec.numbers?.includes(key)) {
-      const n = Number(value);
+      const n = Number(typeof value === 'string' ? foldDigits(value).trim() : value);   // round 22: "٤٥٠٠٠" is 45000
       if (!Number.isFinite(n) || n < 0 || n > 1e7) throw err('Enter a number of 0 or more.', 400, `${path}: must be a number ≥ 0`);
       if (key === 'price.from') node.price = { ...(node.price || {}), from: n }; else node[key] = n;
     } else if (key === 'image' && spec.image) {
@@ -1192,6 +1252,7 @@ export function installSiteCmsRoutes(app) {
   // ADMIN scope (r5 R5-3): it clears the publish gate. Only collection/id/path/field are read from the body.
   // round 21: owner controls (ADMIN scope: they clear publish checks) and text / translation files ('run', like edits)
   app.post('/api/sites/cms/:slug/settings/emergency', route(async (req, res) => res.json(await setEmergencyNumber(req.params.slug, { number: req.body?.number, confirm: req.body?.confirm === true }, { by: who(req) }))));
+  app.post('/api/sites/cms/:slug/settings/site-url', route((req, res) => res.json(setSiteUrl(req.params.slug, { url: req.body?.url }, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/settings/form-url', route((req, res) => res.json(setFormUrl(req.params.slug, { field: req.body?.field, url: req.body?.url }, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/settings/english-for-now', route((req, res) => res.json(setEnglishForNow(req.params.slug, { locale: req.body?.locale, on: req.body?.on !== false }, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/review/claim', route((req, res) => res.json(confirmClaim(req.params.slug, { key: req.body?.key }, { by: who(req) }))));

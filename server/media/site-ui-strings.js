@@ -531,3 +531,45 @@ Object.assign(AREA_UI, {
 });
 Object.assign(DATE_LETTERS_EXTRA, { he: ['יי', 'חח', 'שששש'], ta: ['நாள்', 'மாதம்', 'ஆண்டு'], zu: ['dd', 'mm', 'yyyy'] });
 Object.assign(LOCALE_INFO_EXTRA, { he: ['עברית', 'he_IL'], ta: ['தமிழ்', 'ta_IN'], zu: ['isiZulu', 'zu_ZA'] });
+
+// ── round 22: the finder's search box ───────────────────────────────────────────────────────────────────────────────
+// R22: outside the US and Canada the finder had no place to type a town or postcode (a select of 120 clinics in the
+// Netherlands). searchLabel labels the box, searchNone is the live status when nothing matches ({q} is what the visitor
+// typed), placesTitle heads the town index that also serves visitors without JavaScript. Written by the builder like
+// the tables above; native review recommended (the UNCERTAIN notes above apply here too).
+const S3 = (searchLabel, searchNone, placesTitle) => ({ searchLabel, searchNone, placesTitle });
+export const SEARCH_UI = {
+  en: S3('Town, district or postcode', 'No clinic matches “{q}”. Check the spelling or choose a town from the list.', 'Clinics by town'),
+  fr: S3('Ville, quartier ou code postal', 'Aucun centre ne correspond à « {q} ». Vérifiez l’orthographe ou choisissez une ville dans la liste.', 'Centres par ville'),
+  es: S3('Ciudad, barrio o código postal', 'Ninguna clínica coincide con «{q}». Revise la ortografía o elija una ciudad de la lista.', 'Clínicas por ciudad'),
+  de: S3('Ort, Stadtteil oder Postleitzahl', 'Kein Standort passt zu „{q}“. Prüfen Sie die Schreibweise oder wählen Sie einen Ort aus der Liste.', 'Standorte nach Ort'),
+  it: S3('Città, quartiere o CAP', 'Nessun ambulatorio corrisponde a «{q}». Controlli l’ortografia o scelga una città dall’elenco.', 'Ambulatori per città'),
+  pt: S3('Localidade, bairro ou código postal', 'Nenhuma clínica corresponde a «{q}». Verifique a ortografia ou escolha uma localidade da lista.', 'Clínicas por localidade'),
+  'pt-BR': S3('Cidade, bairro ou CEP', 'Nenhuma clínica corresponde a “{q}”. Confira a grafia ou escolha uma cidade da lista.', 'Clínicas por cidade'),
+  nl: S3('Plaats, wijk of postcode', 'Geen locatie past bij ‘{q}’. Controleer de spelling of kies een plaats uit de lijst.', 'Locaties per plaats'),
+  da: S3('By, bydel eller postnummer', 'Ingen klinik passer til »{q}«. Tjek stavningen, eller vælg en by på listen.', 'Klinikker efter by'),
+  af: S3('Dorp, voorstad of poskode', 'Geen kliniek pas by “{q}” nie. Kontroleer die spelling of kies ’n dorp uit die lys.', 'Klinieke volgens dorp'),
+  el: S3('Πόλη, περιοχή ή ταχυδρομικός κώδικας', 'Κανένα ιατρείο δεν αντιστοιχεί σε «{q}». Ελέγξτε την ορθογραφία ή επιλέξτε πόλη από τη λίστα.', 'Ιατρεία ανά πόλη'),
+  ht: S3('Vil, katye oswa kòd postal', 'Pa gen klinik ki koresponn ak “{q}”. Verifye òtograf la oswa chwazi yon vil nan lis la.', 'Klinik pa vil'),
+  vi: S3('Thành phố, quận hoặc mã bưu chính', 'Không có phòng khám nào khớp với “{q}”. Hãy kiểm tra chính tả hoặc chọn một thành phố trong danh sách.', 'Phòng khám theo thành phố'),
+  ko: S3('도시, 지역 또는 우편번호', '“{q}”에 맞는 의원이 없습니다. 철자를 확인하거나 목록에서 도시를 선택하세요.', '도시별 의원'),
+  ja: S3('市区町村、地区または郵便番号', '「{q}」に一致するクリニックはありません。つづりを確認するか、一覧から市区町村を選んでください。', '市区町村別のクリニック'),
+  zh: S3('城市、区或邮政编码', '没有与“{q}”匹配的诊所。请检查拼写，或从列表中选择城市。', '按城市查看诊所'),
+  'zh-Hant': S3('城市、區或郵遞區號', '沒有符合「{q}」的診所。請檢查拼字，或從清單中選擇城市。', '依城市查看診所'),
+  ar: S3('المدينة أو الحي أو الرمز البريدي', 'لا توجد عيادة تطابق «{q}». تحقّق من الإملاء أو اختر مدينة من القائمة.', 'العيادات حسب المدينة'),
+  sw: S3('Mji, mtaa au msimbo wa posta', 'Hakuna kliniki inayolingana na “{q}”. Angalia tahajia au chagua mji kutoka kwenye orodha.', 'Kliniki kwa mji'),
+  tr: S3('Şehir, semt veya posta kodu', '“{q}” ile eşleşen klinik yok. Yazımı kontrol edin veya listeden bir şehir seçin.', 'Şehre göre klinikler'),
+  is: S3('Bær, hverfi eða póstnúmer', 'Engin stofa passar við „{q}“. Athugaðu stafsetninguna eða veldu bæ af listanum.', 'Stofur eftir bæjum'),
+  ms: S3('Bandar, kawasan atau poskod', 'Tiada klinik yang sepadan dengan “{q}”. Semak ejaan atau pilih bandar daripada senarai.', 'Klinik mengikut bandar'),
+  id: S3('Kota, kecamatan, atau kode pos', 'Tidak ada klinik yang cocok dengan “{q}”. Periksa ejaannya atau pilih kota dari daftar.', 'Klinik menurut kota'),
+  th: S3('เมือง เขต หรือรหัสไปรษณีย์', 'ไม่พบคลินิกที่ตรงกับ “{q}” โปรดตรวจสอบการสะกด หรือเลือกเมืองจากรายการ', 'คลินิกตามเมือง'),
+  pl: S3('Miejscowość, dzielnica lub kod pocztowy', 'Żadna placówka nie pasuje do „{q}”. Sprawdź pisownię lub wybierz miejscowość z listy.', 'Placówki według miejscowości'),
+  uk: S3('Місто, район або поштовий індекс', 'Жодна клініка не відповідає «{q}». Перевірте написання або виберіть місто зі списку.', 'Клініки за містами'),
+  hi: S3('शहर, इलाका या पिन कोड', '“{q}” से कोई क्लिनिक मेल नहीं खाता। वर्तनी जाँचें या सूची से कोई शहर चुनें।', 'शहर के अनुसार क्लिनिक'),
+  ka: S3('ქალაქი, უბანი ან საფოსტო ინდექსი', '„{q}“-ს არცერთი კლინიკა არ შეესაბამება. შეამოწმეთ მართლწერა ან აირჩიეთ ქალაქი სიიდან.', 'კლინიკები ქალაქების მიხედვით'),
+  ru: S3('Город, район или почтовый индекс', 'Ни одна клиника не соответствует «{q}». Проверьте написание или выберите город из списка.', 'Клиники по городам'),
+  fil: S3('Lungsod, distrito o postal code', 'Walang klinikang tumutugma sa “{q}”. Suriin ang baybay o pumili ng lungsod mula sa listahan.', 'Mga klinika ayon sa lungsod'),
+  he: S3('עיר, שכונה או מיקוד', 'אין מרפאה שמתאימה ל־„{q}”. יש לבדוק את האיות או לבחור עיר מהרשימה.', 'מרפאות לפי עיר'),
+  ta: S3('நகரம், பகுதி அல்லது PIN குறியீடு', '“{q}” உடன் பொருந்தும் கிளினிக் எதுவும் இல்லை. எழுத்துப்பிழையைச் சரிபார்க்கவும் அல்லது பட்டியலிலிருந்து ஒரு நகரத்தைத் தேர்ந்தெடுக்கவும்.', 'நகர வாரியாகக் கிளினிக்குகள்'),
+  zu: S3('Idolobha, isifunda noma ikhodi yeposi', 'Awukho umtholampilo ohambisana no-“{q}”. Hlola ukupela noma ukhethe idolobha ohlwini.', 'Imitholampilo ngedolobha'),
+};

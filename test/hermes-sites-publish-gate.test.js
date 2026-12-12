@@ -123,7 +123,7 @@ test('site_build publish:true opens a pending deploy after invent-fact clearance
   rmSync(join(SITES_DIR, slug), { recursive: true, force: true });
   await createClinicSite(slug, {
     name: 'Clear Clinic', city: 'Portland', region: 'OR',
-    requestUrl: 'https://intake.clear.example.com/request', baseUrl: 'https://www.clear.example',
+    requestUrl: 'https://intake.clear.example.com/request', baseUrl: 'https://www.clear-health-clinics.com',   // round 22: a reserved site address blocks publishing
   });
   for (const r of getSite(slug).review.filter(x => x.kind === 'placeholder')) confirmPlaceholder(slug, r, { by: 'gate-test' });
   assert.deepEqual(publishProblems(assembleSpec(slug)), []);

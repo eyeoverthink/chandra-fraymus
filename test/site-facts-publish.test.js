@@ -65,7 +65,7 @@ test('1 invented facts: marked placeholder, listed in the build report, shown as
 
 test('1 CMS: review list shows sample facts; publish refuses (409); an edit or a confirm clears each; then nothing blocks', async () => {
   const slug = 'facts-meridian';
-  await createSiteFromBrief(slug, MERIDIAN, { by: 'test' });
+  await createSiteFromBrief(slug, { ...MERIDIAN, siteUrl: 'https://www.meridian-health-clinics.com' }, { by: 'test' });   // round 22: the site address is set
   const review = getSite(slug).review;
   const ph = review.filter(r => r.kind === 'placeholder');
   assert.ok(ph.some(r => r.collection === 'clinics' && r.fields.includes('hours')), JSON.stringify(ph));
