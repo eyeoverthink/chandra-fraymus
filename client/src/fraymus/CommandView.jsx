@@ -6,6 +6,7 @@ import BrainGraph from './BrainGraph.jsx';
 import { api, formatBytes } from './api.js';
 import LibraryPanel from './LibraryPanel.jsx';
 import ModelViewer from './ModelViewer.jsx';
+import PolicyFacts from '../panels/PolicyFacts.jsx';
 
 const FALLBACK_PROMPTS = [
   { id: 'health', label: 'System health', text: 'How is the system holding up?' },
@@ -509,6 +510,8 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
                     {a.card.alreadyRefundedText && <div><b>Already refunded</b>: {a.card.alreadyRefundedText}</div>}
                     {a.card.withdrawn && <div><b>The customer withdrew this</b>: it cannot be approved. {a.card.mismatchWhy}</div>}
                     {!a.card.withdrawn && a.card.mismatch && <div><b>Held</b>: {a.card.mismatchWhy}</div>}
+                    {a.card.amountFromStaff && <div><b>{a.card.amountState === 'foreign' ? 'Another currency' : 'Amount unclear'}</b>: nothing runs until you type the amount{a.card.confirmCurrency ? ` in ${a.card.confirmCurrency}` : ''}; it is never read as the whole order.</div>}
+                    {a.card.policyFacts && <PolicyFacts facts={a.card.policyFacts} />}
                     {Array.isArray(a.card.customerTurns) && a.card.customerTurns.length > 0 && (
                       <ol className="muted card-turns">
                         {a.card.customerTurnsTrimmed > 0 && <li>({a.card.customerTurnsTrimmed} older turns not shown)</li>}
@@ -516,7 +519,7 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
                       </ol>
                     )}
                     {a.card.confirmAmountRequired && (
-                      <label>Type {a.card.confirmAmount === 'cancel' ? '“cancel”' : `the amount (${a.card.confirmAmount ?? '?'} ${a.card.confirmCurrency || a.card.orderCurrency || ''})`} to confirm: <input value={confirmAmounts[a.id] ?? ''} onChange={e => setConfirmAmounts(prev => ({ ...prev, [a.id]: e.target.value }))} style={{ width: 80 }} /></label>
+                      <label>Type {a.card.confirmAmount === 'cancel' ? '“cancel”' : a.card.amountFromStaff ? `the amount to refund (${a.card.confirmCurrency || a.card.orderCurrency || ''})` : `the amount (${a.card.confirmAmount ?? '?'} ${a.card.confirmCurrency || a.card.orderCurrency || ''})`} to confirm: <input value={confirmAmounts[a.id] ?? ''} onChange={e => setConfirmAmounts(prev => ({ ...prev, [a.id]: e.target.value }))} style={{ width: 80 }} /></label>
                     )}
                     {a.card.currencyConfirmRequired && (
                       <label> Type the order currency ({a.card.confirmCurrency}): <input value={confirmCurrencies[a.id] ?? ''} onChange={e => setConfirmCurrencies(prev => ({ ...prev, [a.id]: e.target.value }))} style={{ width: 60 }} /></label>
