@@ -259,6 +259,14 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
   }
 
   // ── 4. queries ──
+  /** Round 24 follow-up: the path from the app root, through the first mount of known path above `key` (a gate found
+   *  on the way decides the state, never the path: the person confirming must see the real path). */
+  function fullOf(key, path, seen = new Set()) {
+    if (seen.has(key)) return path;
+    seen = new Set(seen); seen.add(key);
+    const e = (edgesByChild.get(key) || []).find(x => x.pathKnown && !x.unknown);
+    return e ? fullOf(e.parent, joinPath(e.prefix, path), seen) : path;
+  }
   /** How the endpoint at `pos` on router `key` with path `path` (relative to that router) is reached. */
   function status(key, path, pos, seen = new Set()) {
     if (seen.has(key)) return { state: 'unknown', why: 'the mounts form a cycle', full: path };
@@ -266,7 +274,7 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
     const node = nodes.get(key);
     if (!node) return { state: 'orphan', why: null, full: path };
     const own = node.gates.find(g => g.pos < pos && (g.prefix === null ? false : covers(g.prefix, path)));
-    if (own) return { state: 'gated', why: `${node.name}.use(${own.why}) at ${own.file}:${own.line}`, byName: own.byName, full: path };
+    if (own) return { state: 'gated', why: `${node.name}.use(${own.why}) at ${own.file}:${own.line}`, byName: own.byName, full: fullOf(key, path) };
     if (node.gates.some(g => g.pos < pos && g.prefix === null)) return { state: 'unknown', why: `${node.name} has a gate under a computed path`, full: path };
     const cg = (node.condGates || []).find(g => g.pos < pos && (g.prefix === null || covers(g.prefix, path)));
     if (cg) return { state: 'unknown', why: `the gate ${cg.why} is applied only under a condition (${cg.cond}) at ${cg.file}:${cg.line}`, full: path };
@@ -275,7 +283,7 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
     const res = ins.map(e => {
       if (e.unknown) return { state: 'unknown', why: e.unknown, full: path };
       if (e.condGate) return { state: 'unknown', why: `the gate ${e.condGate.why} on the mount at ${e.file}:${e.line} is applied only under a condition (${e.condGate.cond})`, full: path };
-      if (e.gate) return { state: 'gated', why: `mounted at ${e.prefix || '/'} in ${e.file}:${e.line} behind ${e.gate.why}`, byName: !e.gate.known, full: joinPath(e.prefix, path) };
+      if (e.gate) return { state: 'gated', why: `mounted at ${e.prefix || '/'} in ${e.file}:${e.line} behind ${e.gate.why}`, byName: !e.gate.known, full: fullOf(e.parent, joinPath(e.prefix, path)) };
       const pn = nodes.get(e.parent);
       if (!e.pathKnown) {
         if (pn && pn.gates.some(g => g.pos < e.pos && g.prefix && g.prefix !== '/')) return { state: 'unknown', why: `mounted under a computed path at ${e.file}:${e.line}, below a path-scoped gate`, full: path };
