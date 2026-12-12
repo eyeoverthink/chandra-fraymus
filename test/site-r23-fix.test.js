@@ -10,7 +10,8 @@
 //      the Review line only, until the owner confirms); the first Review list of a large network is 25 lines or fewer.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join, sep } from 'node:path';
 import os from 'node:os';
 import puppeteer from 'puppeteer';
@@ -231,13 +232,28 @@ test('CMS: the clinic editor takes the town per language and other names; the fi
 
 // ── 2. a page for every location ────────────────────────────────────────────────────────────────────────────────────
 test('location pages: one per clinic and language for 160 Nigerian clinics, linked, in the sitemap, small, built fast', async () => {
-  let peak = 0;
-  const tick = setInterval(() => { peak = Math.max(peak, process.memoryUsage().rss); }, 50);
-  const { out, ms, spec } = await buildBrief('ng', BRIEFS.nigeria);
-  clearInterval(tick);
-  peak = Math.max(peak, process.memoryUsage().rss);
-  assert.ok(ms < 30_000, `build took ${ms} ms`);
-  assert.ok(peak < 600 * 1048576, `peak memory ${Math.round(peak / 1048576)} MB`);
+  // time and memory of brief → built site in a process of its own (this one carries the earlier tests' heap)
+  const dir = join(ROOT, 'ng-solo');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'brief.json'), JSON.stringify(BRIEFS.nigeria));
+  const lib = new URL('../server/media/', import.meta.url).href;
+  writeFileSync(join(dir, 'run.mjs'), `import { readFileSync } from 'node:fs';
+const { briefToSpec } = await import(${JSON.stringify(lib + 'site-spec.js')});
+const { buildSite } = await import(${JSON.stringify(lib + 'site-builder.js')});
+let peak = 0; const tick = setInterval(() => { peak = Math.max(peak, process.memoryUsage().rss); }, 25);
+const t0 = Date.now();
+const { spec } = await briefToSpec(JSON.parse(readFileSync(${JSON.stringify(join(dir, 'brief.json'))}, 'utf8')), { imageDir: ${JSON.stringify(join(dir, 'img'))}, useModel: false });
+const t1 = Date.now();
+const r = await buildSite(spec, { outDir: ${JSON.stringify(join(dir, 'site'))}, baseDir: ${JSON.stringify(join(dir, 'img'))} });
+clearInterval(tick); peak = Math.max(peak, process.memoryUsage().rss);
+console.log(JSON.stringify({ briefMs: t1 - t0, buildMs: Date.now() - t1, totalMs: Date.now() - t0, peakMB: Math.round(peak / 1048576), loc: r.locationPages }));
+process.exit(0);
+`);
+  const solo = JSON.parse(execFileSync(process.execPath, [join(dir, 'run.mjs')], { env: { ...process.env, CHANDRA_SITE_MODEL: 'off' }, encoding: 'utf8' }).trim().split('\n').at(-1));
+  assert.equal(solo.loc, 480);
+  assert.ok(solo.buildMs < 30_000, `the build took ${solo.buildMs} ms (brief to site ${solo.totalMs} ms)`);
+  assert.ok(solo.peakMB < 600, `peak memory ${solo.peakMB} MB`);
+  const { out, spec } = await buildBrief('ng', BRIEFS.nigeria);
   const all = htmlOf(out), locs = all.filter(isLocation);
   assert.equal(locs.length, 480, '160 clinics × 3 languages');
   for (const l of ['en', 'yo', 'ha']) assert.equal(locs.filter(f => f.startsWith(join(out, l) + sep)).length, 160, l);

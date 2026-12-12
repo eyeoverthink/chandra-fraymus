@@ -1256,7 +1256,8 @@ function render(spec, ctx) {
     };
     const roomsSec = p.sections.find(s => s.type === 'cards' && s.schema === 'rooms');
     if (roomsSec) hotel.containsPlace = roomsSec.items.map(r => ({ '@type': r.schemaType || 'HotelRoom', name: t(r.title, lang), description: t(r.text, lang), ...(r.sleeps ? { occupancy: { '@type': 'QuantitativeValue', maxValue: r.sleeps } } : {}), ...(r.sizeM2 ? { floorSize: { '@type': 'QuantitativeValue', value: r.sizeM2, unitCode: 'MTK' } } : {}), ...(r.bed ? { bed: t(r.bed, lang) } : {}) }));
-    if (p.home || p.schema === 'hotel' || roomsSec || p.derived || p.sections.some(s => s.type === 'location' || s.type === 'clinicFinder')) ld.push(hotel);
+    // a location page names the organisation by @id only (parentOrganization); the full object is on the other pages
+    if (p.home || p.schema === 'hotel' || roomsSec || p.sections.some(s => s.type === 'location' || s.type === 'clinicFinder')) ld.push(hotel);
     if (p.home) ld.push({ '@context': 'https://schema.org', '@type': 'WebSite', name: brandName, url: hotelUrl, inLanguage: lang });
     const faqSecs = p.sections.filter(s => s.type === 'faq');
     if (faqSecs.length) ld.push({ '@context': 'https://schema.org', '@type': 'FAQPage', inLanguage: lang, mainEntity: faqSecs.flatMap(s => s.items).map(q => ({ '@type': 'Question', name: t(q.q, lang), acceptedAnswer: { '@type': 'Answer', text: paragraphs(t(q.a, lang)).join(' ') } })) });

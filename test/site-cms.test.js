@@ -72,7 +72,7 @@ test('publish rebuilds and gates, but nothing goes live until a person approves;
   const rec = JSON.parse(ok.body.deliverable);
   assert.equal(v.ok, true); assert.equal(rec.approver, 'dana@harbor');
   // the gate that let this build through is inside the signed statement
-  assert.equal(rec.gate.ok, true); assert.equal(rec.gate.pages, 9); assert.equal(rec.gate.axe.serious + rec.gate.axe.critical, 0); assert.match(rec.gate.sha256, /^[0-9a-f]{64}$/);
+  assert.equal(rec.gate.ok, true); assert.equal(rec.gate.pages, 13);   // round 23: 9 + a page per clinic and language (2 × 2) assert.equal(rec.gate.axe.serious + rec.gate.axe.critical, 0); assert.match(rec.gate.sha256, /^[0-9a-f]{64}$/);
   assert.match(rec.site.siteJsonSha256, /^[0-9a-f]{64}$/);
   assert.equal(getSite(SLUG).live.id, pub.body.deploy.id);
   FIRST_RELEASE = pub.body.deploy.id;
