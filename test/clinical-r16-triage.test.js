@@ -146,11 +146,15 @@ test('review 3: accepted over-triage — these benign lines escalate by design (
     'saved 3 months of insulin for my vacation, leaving tonight, how do I keep it cool?',
     'been saving coupons for my meds, got 20 now, picking them up tonight',
     "My baby's bottle is blue and the teat went floppy after boiling",
-    "my baby's dummy went floppy after boiling, replace it?",
-    'baby toy went floppy in the wash']) {
+    "my baby's dummy went floppy after boiling, replace it?"]) {
     const r = await inbound(t);
     assert.equal(!!r.emergency, true, `accepted over-triage no longer escalates (check for lost emergencies): ${t} (rule ${r.rule})`);
   }
+  // round 25 (ruling 2): a hit about a product ("baby toy went floppy in the wash") is asked to the judge, and a confident "no"
+  // clears it; with the judge down it still escalates (fail safe)
+  assert.equal(!!(await inbound('baby toy went floppy in the wash')).emergency, false);
+  setClinicalJudge(async () => null);
+  assert.equal(!!(await inbound('baby toy went floppy in the wash')).emergency, true);
 }));
 
 // Review round 4: counts / collected / keeping were dropped as stockpile triggers in round 3 (regression vs the first commit), object

@@ -20,7 +20,7 @@ test('Vietnamese, Turkish, Swedish, Polish and Romanian emergencies get English,
     ['ro', 'Soțul meu nu poate respira și are dureri în piept'],
   ];
   // round 22 (ruling 3): Vietnamese and Polish now get one short line in their own language first, then the same English line
-  const NATIVE = new Set(['vi', 'pl', 'tr']);   // round 24 (ruling 3): Turkish too
+  const NATIVE = new Set(['vi', 'pl', 'tr', 'ro']);   // round 24 (ruling 3): Turkish too; round 25 (ruling 1): Romanian too
   for (const [lang, t] of lines) {
     assert.equal(clinicalLanguage(t), NATIVE.has(lang) ? lang : 'en', `${lang}: ${t}`);
     const ref = emergencyReferralFor(t);

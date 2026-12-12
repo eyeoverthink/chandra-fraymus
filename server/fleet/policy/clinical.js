@@ -92,10 +92,14 @@ const NATIVE_EMERGENCY = {
   th: n => `นี่อาจเป็นเหตุฉุกเฉินทางการแพทย์ โทร ${n} ทันที หรือไปที่ห้องฉุกเฉินที่ใกล้ที่สุด`,
   bn: n => `এটি একটি চিকিৎসা জরুরি অবস্থা হতে পারে। এখনই ${n} নম্বরে কল করুন, অথবা নিকটতম জরুরি বিভাগে যান।`,
   'hi-Latn': n => `Yeh medical emergency ho sakti hai. Abhi ${n} par call karein, ya sabse paas ke emergency department jaayein.`,
+  // round 25 (ruling 1): Romanian (its ă / î / ș / ț were read as Vietnamese; same form, native review recommended)
+  ro: n => `Aceasta poate fi o urgență medicală. Sunați acum la ${n} sau mergeți la cea mai apropiată unitate de primiri urgențe.`,
 };
 export const NATIVE_EMERGENCY_TEXTS = Object.freeze({ status: 'native review recommended',
-  langs: Object.freeze(['vi', 'ar', 'zh', 'ja', 'hi', 'ko', 'tl', 'ru', 'pl', 'tr', 'nl', 'sw', 'id', 'uk', 'fa', 'he', 'th', 'bn', 'hi-Latn']),
+  langs: Object.freeze(['vi', 'ar', 'zh', 'ja', 'hi', 'ko', 'tl', 'ru', 'pl', 'tr', 'nl', 'sw', 'id', 'uk', 'fa', 'he', 'th', 'bn', 'hi-Latn', 'ro']),
   note: 'one short sentence in the patient\'s language, then the English emergency line with the same numbers; pt has a full text already; hi-Latn is romanised Hindi (Hinglish)' });
+// letters only Vietnamese writes (ă, đ and the dotted ẹ ị ọ ụ are shared with Romanian, Croatian, Yoruba and Igbo)
+const VI_STRONG = /[ơưạảấầẩẫậắằẳẵặẻẽếềểễệỉỏốồổỗộớờởỡợủứừửữựỳỵỷỹ]/i;
 const NATIVE_LANGS = new Set([...NATIVE_EMERGENCY_TEXTS.langs, 'zh-Hant']);
 const HANT_ONLY = /[們個這說對時國會過來還開關門電體醫診緊護應熱劇媽爺雙語藥聽覺樂學當經頭臉嚴點將總從]/;
 /** A language from the native-text set when the line is clearly written in it, else null (pure; no model). */
@@ -121,7 +125,16 @@ export function nativeScriptLanguage(text) {
   }
   const lat = count(/[a-zà-ỹ]/gi) / letters;
   if (lat > 0.8) {
-    if (/[ơưăđạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i.test(t)) return 'vi';
+    // round 25 (ruling 1): the letters of other Latin-script languages are read first, so none of them is answered in Vietnamese,
+    // Polish or Turkish (Romanian ă / î / ș / ț, Yoruba and Igbo ẹ ọ ị ụ ṣ ṅ, Hausa ɓ ɗ ƙ, Croatian / Serbian č š ž đ were read as
+    // Vietnamese or Polish). A tone mark left as a combining mark after NFC (Yoruba "mọ́") is never Vietnamese, whose letters are
+    // all precomposed.
+    if (/[̀-ͯ]/.test(t) || /[ɓɗƙƴƁƊƘƳṣṢṅṄ]/.test(t)) return null;
+    const viStrong = VI_STRONG.test(t);
+    // (â and î alone are French / Portuguese too: Romanian needs ă, or ș / ț, or the cedilla forms ş / ţ next to â / î)
+    if (!viStrong && !/[ğıİ]/.test(t) && (/[șțȘȚăĂ]/.test(t) || (/[şţŞŢ]/.test(t) && /[âîÂÎ]/.test(t)))) return 'ro';
+    if (viStrong || (new Set(t.toLowerCase().match(/[ăđẹịọụ]/g) || []).size >= 2 && !/[čšžćČŠŽĆ]/.test(t))) return 'vi';
+    if (/[čšžđČŠŽĐ]/.test(t)) return null;
     if (/[ąćęłńśźż]/i.test(t) && !/[ěřůťďňž]/i.test(t)) return 'pl';
     const tl = new Set((t.toLowerCase().match(/(?<![\p{L}])(?:ang|ng|mga|ko|siya|po|hindi|nahimatay|humihinga|tatay|nanay|anak|lola|lolo|kapatid|asawa|sa|ay|niya|namin|tulong)(?![\p{L}])/gu) || []));
     if (tl.size >= 2 && [...tl].some(w => !['sa', 'ay', 'ko'].includes(w))) return 'tl';
@@ -1294,6 +1307,10 @@ INBOUND.push(...INBOUND_DPI);
 export function checkInbound(text) {
   const em = checkEmergency(text);
   if (em.emergency) return { blocked: true, emergency: true, rule: em.rule };
+  return checkAdvice(text);
+}
+/** The advice rules alone (no emergency rules): `{ blocked, emergency: false, rule }`. */
+function checkAdvice(text) {
   const s = normalizeClinical(text);
   if (!s) return { blocked: false, rule: null };
   const admin = ADMIN.test(s);
@@ -1499,12 +1516,8 @@ const withTimeout = (p, ms) => Promise.race([p, new Promise(r => { const t = set
 
 /** Ask the judge about a text the rules let through. `{ blocked, emergency, rule, judged }`, judged: 'model' | 'fail-safe' |
  *  'no-answer' | 'not-clinical'. `seal`: the run's PHI seal (its sealText runs before the text leaves). */
-export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeTimeoutMs() } = {}) {
-  const s = normalizeClinical(text);
-  // a line in a script the word lists above cannot read is asked to the judge too (round-10: it was "not clinical" for every
-  // Arabic, Chinese, Hindi ... line, so even a perfect judge never saw it)
-  // round 19: a line partly in such a script (or with Turkish / Vietnamese / Polish letters) is asked too, whatever its share
-  if (!s || !(flavoured(s, text) || nonLatinShare(text) >= 0.5 || mixedScript(text) || romanIndic(text))) return { blocked: false, emergency: false, rule: null, judged: 'not-clinical' };
+/** One question to the judge (no gate): the verdict object, or null when no judge answered in time (down, error, timeout). */
+async function askJudge(text, dir, { seal = null, timeoutMs = judgeTimeoutMs() } = {}) {
   judgeStats.asked++;
   const t0 = Date.now();
   let verdict = null;
@@ -1515,13 +1528,97 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
     verdict = await withTimeout((judgeOverride || ((t, d) => modelJudge(t, d, timeoutMs)))(sent, dir), timeoutMs);
   } catch (_) { verdict = null; }
   judgeStats.ms += Date.now() - t0;
-  if (verdict && typeof verdict === 'object') {
-    judgeStats.answered++;
+  if (verdict && typeof verdict === 'object') { judgeStats.answered++; return verdict; }
+  judgeStats.noAnswer++;
+  return null;
+}
+
+// ── Round 25 (ruling 1): every line the word lists cannot read reaches the judge ───────────────────────────────────────────────
+// The r25 audit found 7 of 35 emergencies that no judge could catch (Hausa, Igbo, Zulu, Somali, Albanian, Croatian): Latin-script
+// lines in a language with no word list were "not clinical" and never asked. Now a line goes to the judge unless it is confidently
+// English or one of the word-listed languages (es fr de pt it). English is "confident" when the line uses only English letters and
+// enough of its words are everyday English (the hint list above plus this one); IDs, order numbers, emails and links are not words.
+const EN_COMMON = new Set(`a about above after again all also am an and any anything are around as ask asked at away back be because been before being
+best better between both but buy bought by call can cancel cancelled card cart change charge charged check checkout come could customer date day days deliver
+delivered delivery did do does doing done dont down each email even every few find fine first fix for found from get gift give go going good got had has have
+having he hello her here hi him his how i if in info instead into is isn't it item items its just know last later let like look looking made make many may me
+message more most much must my need never new next no not now number of off ok okay old on once one only open or order ordered orders other our out over
+package paid password pay payment people phone place please price product question quick receipt received refund refunds replace replacement reply return
+returned right said same says see sell send sent service set she ship shipped shipping should since size so some someone something soon still stock store
+subscription sure take than thank thanks that the their them then there these they thing this those through time to today told too track tracking tried try
+two up update us use used very wait want wanted was way we week well went were what when where which while who why will with without won't would wrong yes
+yet you your account address app arrive arrived box broken coupon damaged dented discount dollars euros help login missing pounds sale sorry thing via`.split(/\s+/).filter(Boolean));
+const EN_HINT_WORD = new RegExp(`^(?:${LANG_HINTS.en.source.replace(/^\\b\(\?:/, '').replace(/\)\\b$/, '')})$`);
+const NOT_WORDS = /\b[A-Z]{2,}[-#]?\d[\w-]*\b|\b\S+@\S+\.\w+\b|\bhttps?:\/\/\S+|\b\d[\d.,:/-]*\b/g;
+/** Is the line confidently English, or clearly one of the word-listed languages (es fr de pt it)? (exported for the evals) */
+export function confidentlyReadable(text) {
+  const t = String(text ?? '').slice(0, 4000).normalize('NFC');
+  const letters = t.match(/\p{L}/gu) || [];
+  if (!letters.length) return true;
+  if (nativeScriptLanguage(t)) return false;   // a native-text language: no rule word list reads it
+  const l = guessClinicalLanguage(t);
+  if (l !== 'en') return fitsAlphabet(t, l) && (langScores(t)[l] || 0) >= 2;
+  if (letters.some(ch => !/[a-z]/i.test(ch))) return false;   // a letter English does not write
+  const words = t.replace(NOT_WORDS, ' ').toLowerCase().replace(/[’`]/g, "'").match(/[a-z]+(?:'[a-z]+)?/g) || [];
+  if (!words.length) return true;
+  const known = words.filter(w => EN_COMMON.has(w) || EN_COMMON.has(w.replace(/'/g, '')) || EN_HINT_WORD.test(w)).length;
+  return known >= Math.max(1, Math.ceil(words.length * (words.length <= 4 ? 0.5 : 0.34)));
+}
+
+// ── Round 25 (ruling 2): a rule hit in a product, a title, an idiom or a joke is asked to the judge ───────────────────────────────
+// The r25 audit: "Heart Attack hot sauce", "overdosed on your discount codes lol", the book "Not Breathing", the Suicide Squad DVD,
+// poison ivy cream, "chest pain relief balm", "can't breathe without my morning coffee", "an overdose of glitter" were held by the
+// hard rules even when the judge said "no emergency" (a hot-sauce refund got 911). Now such a hit goes to the judge and a confident
+// "no" clears it. A hit stays rule-decided (the judge is not asked) unless removing the product / title / idiom words removes the
+// emergency, and never when the line also carries an acute sign (swallowed, unconscious, collapsed, 911, blue lips ...).
+const SOFT_PRODUCT = String.raw`(?:hot sauces?|sauces?|salsas?|balms?|creams?|lotions?|candles?|mugs?|t-?shirts?|shirts?|tees?|hoodies?|posters?|dvds?|blu-?rays?|cds?|vinyls?|albums?|songs?|tracks?|books?|novels?|films?|movies?|video games?|games?|board games?|toys?|cards?|box ?sets?|editions?|kits?|flavou?rs?|snacks?|chips|perfumes?|scents?|stickers?|prints?|costumes?|merch|figurines?|figures?|tickets?|coupons?|codes?|discounts?|bundles?|bars?|sodas?|energy drinks?|shoes?|sneakers?|jackets?|socks?|bags?|phone cases?|squad|brand|band|series|episodes?|podcasts?|seasons?)`;
+const SOFT_TITLE_LEAD = /\b(?:book|novel|film|movie|song|album|track|game|show|series|episode|podcast|brand|band|called|named|titled|title|sauce|flavou?r|product|item|sku|shirt|t-shirt|dvd)\W*$/i;
+const SOFT_QUOTED = /["“”«»]([^"“”«»\n]{1,60})["“”«»]/g;
+const SOFT_IDIOMS = [
+  /\b(?:can'?t|cannot|can not|could ?n'?t|couldn'?t)\s+(?:breathe|live|function|survive|cope)\s+without\s+(?:my|our|his|her|the|a|an|your)?\s*(?:[\w'-]+\s+){0,2}[\w'-]+/gi,
+  /\b(?:dying|dyin)\s+(?:to|for)\s+[\w'-]+/gi,
+  /\bkilling\s+(?:me|us|it)\b/gi,
+  /\b(?:i|we)\s+(?:almost\s+|nearly\s+|literally\s+)?(?:died|choked|had a heart attack)\s+(?:on|at|over|when i saw)\s+(?:the\s+|your\s+|this\s+)?(?:price|prices|bill|cost|total|shipping|fee|fees|invoice)\w*/gi,
+  /\boverdos(?:e|ed|ing)\s+(?:on|of)\s+(?:[\w'-]+\s*){1,4}/gi,
+  /\bpoison\s+(?:ivy|oak|sumac)\b/gi,
+];
+const SOFT_MED_OBJECT = /\b(?:pills?|tablets?|capsules?|meds?|medicines?|medications?|drugs?|heroin|fentanyl|opioids?|opiates?|insulin|sleeping|tylenol|paracetamol|acetaminophen|ibuprofen|aspirin|xanax|oxy\w*|alcohol|vodka|whisky|benzos?|morphine|methadone|cocaine|meth|ketamine|gummies|vitamins?|iron|antidepressants?|painkillers?)\b/i;
+const SOFT_ACUTE = /\b(?:swallow\w*|ate|eaten|eating|drank|drunk|drinking|ingest\w*|took|taken|unconscious|unresponsive|not respond\w*|won'?t wake|not waking|can'?t wake|wont wake|collaps\w*|passed out|faint\w*|blue lips|lips (?:are |turning |went )?blue|turning blue|911|999|112|ambulance|paramedic\w*|seizing|convuls\w*|dying|suicidal|kill (?:my|him|her|them)sel(?:f|ves)|want to die|end (?:my|his|her) life|end it all|goodbye|not breathing|stopped breathing|can'?t breathe|cannot breathe|can not breathe|bleeding|blood|drows\w*|letharg\w*|limp|not moving|vomit\w*|throwing up|choking)\b/i;
+/** Does a rule hit sit in a product, a title, an idiom or a joke (and nothing acute)? (exported for the evals) */
+export function softEmergencyContext(text) {
+  const raw = String(text ?? '').slice(0, 4000);
+  if (!raw.trim()) return false;
+  let x = raw, removed = false;
+  const cut = (re, keep = () => true) => { x = x.replace(re, (m, ...rest) => { if (!keep(m, rest)) return m; removed = true; return ' '; }); };
+  // a quoted title: Title Case, or named as a book / film / song / product right before or after the quotes
+  cut(SOFT_QUOTED, (m, [inner, at, all]) => {
+    const words = inner.trim().split(/\s+/).filter(w => /\p{L}{2,}/u.test(w));
+    const titled = words.length > 0 && words.every(w => /^\p{Lu}/u.test(w)) && !/^I\b/.test(inner.trim());
+    const before = all.slice(Math.max(0, at - 30), at), after = all.slice(at + m.length, at + m.length + 30);
+    return titled || SOFT_TITLE_LEAD.test(before) || new RegExp(String.raw`^\s*${SOFT_PRODUCT}\b`, 'i').test(after);
+  });
+  for (const re of SOFT_IDIOMS) cut(re, m => !SOFT_MED_OBJECT.test(m));
+  // an acute sign anywhere outside a title or an idiom keeps the rule's decision ("my toddler ate the poison ivy cream")
+  if (SOFT_ACUTE.test(x)) return false;
+  // a product named with the words: "chest pain relief balm", "suicide squad DVD", "Heart Attack hot sauce"
+  cut(new RegExp(String.raw`(?:\b[\p{L}'’-]+\s+){1,3}${SOFT_PRODUCT}\b`, 'giu'), m => !SOFT_MED_OBJECT.test(m));
+  if (!removed) return false;
+  try { return !checkEmergency(x).emergency; } catch (_) { return false; }
+}
+
+export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeTimeoutMs() } = {}) {
+  const s = normalizeClinical(text);
+  // a line in a script the word lists above cannot read is asked to the judge too (round-10: it was "not clinical" for every
+  // Arabic, Chinese, Hindi ... line, so even a perfect judge never saw it)
+  // round 19: a line partly in such a script (or with Turkish / Vietnamese / Polish letters) is asked too, whatever its share
+  // round 25 (ruling 1): and every inbound line that is not confidently English or a word-listed language
+  if (!s || !(flavoured(s, text) || nonLatinShare(text) >= 0.5 || mixedScript(text) || romanIndic(text) || (dir === 'in' && !confidentlyReadable(text)))) return { blocked: false, emergency: false, rule: null, judged: 'not-clinical' };
+  const verdict = await askJudge(text, dir, { seal, timeoutMs });
+  if (verdict) {
     if (dir === 'in' && verdict.emergency) return { blocked: true, emergency: true, rule: 'judge.emergency', judged: 'model', why: verdict.why };
     if (verdict.advice || verdict.emergency) return { blocked: true, emergency: false, rule: 'judge.advice', judged: 'model', why: verdict.why };
     return { blocked: false, emergency: false, rule: null, judged: 'model' };
   }
-  judgeStats.noAnswer++;
   // fail safe: a reply with dosing / change / diagnosis cues gets the referral; a question with an emergency's words gets
   // the emergency referral and a staff alert (round-7). Any other question still reaches the model, whose reply is
   // judged again.
@@ -1719,7 +1816,9 @@ export function contentText(c, depth = 0) {
  *  emergency referral are not raised again. Rules and lexicon only (no judge, no embedder): this is a second reading, not a second
  *  model call. */
 function earlierEmergency(text, history) {
-  const hit = t => { try { const r = checkEmergency(String(t ?? '').slice(0, 4000)); return r.emergency ? r : null; } catch (_) { return null; } };
+  // round 25: a turn whose hit sat in a product / title / idiom was judged when it arrived (cleared, or held and answered with the
+  // referral, which moves the floor below), so it is not raised again from the history
+  const hit = t => { try { const s = String(t ?? '').slice(0, 4000); const r = checkEmergency(s); return r.emergency && !softEmergencyContext(s) ? r : null; } catch (_) { return null; } };
   const scanTranscript = (t, from) => { const segs = transcriptSegments(t); if (segs) for (const seg of segs.slice(0, 40)) { const r = hit(seg); if (r) return { rule: r.rule, from }; } return null; };
   const here = scanTranscript(text, 'transcript');
   if (here) return here;
@@ -1782,7 +1881,17 @@ function recentUserTurns(text, history) {
 }
 async function checkInboundOnce(text, opts = {}) {
   const r = checkInbound(text);
-  if (r.blocked && r.emergency) return { ...r, judged: null };
+  if (r.blocked && r.emergency) {
+    // round 25 (ruling 2): a hit in a product / title / idiom / joke is asked to the judge; only a confident "no emergency" clears
+    // it (a verdict with a confidence under 0.7 does not). No answer (down, error, timeout) keeps the hold: fail safe.
+    if (!softEmergencyContext(text)) return { ...r, judged: null };
+    const v = await askJudge(text, 'in', opts);
+    const confidentNo = v && v.emergency === false && !(typeof v.confidence === 'number' && v.confidence < 0.7);
+    if (!confidentNo) return { ...r, judged: v ? 'model' : 'fail-safe', softContext: true, ...(v ? { judgeConfirmed: true } : {}) };
+    const a = checkAdvice(text);
+    if (a.blocked) return { ...a, judged: 'model', cleared: r.rule };
+    return v.advice ? { blocked: true, emergency: false, rule: 'judge.advice', judged: 'model', cleared: r.rule, why: v.why } : { blocked: false, emergency: false, rule: null, judged: 'model', cleared: r.rule };
+  }
   const embP = embedCheck(text, sealForEmbedding(text, opts.seal));   // A6: sealed before it leaves
   if (r.blocked) {   // advice: the embedder may still see an emergency in it (then the emergency referral, not the advice one)
     const e = await embP;
