@@ -146,6 +146,51 @@ async function runWorkflow(text, p) {
     return comfyuiFetchImage(image.filename, image.subfolder || '');
 }
 
+/** Is ComfyUI answering at COMFYUI_URL? */
+export async function comfyReachable() { return !!(await comfyAlive()); }
+
+/** The SDXL checkpoint the studio renders with (STUDIO_SDXL_CHECKPOINT). */
+export function studioCheckpoint() { return CHECKPOINT; }
+
+export { comfyFree };
+
+/**
+ * Run any ComfyUI graph and bring back the first output image's bytes. `uploads` ({ name: Buffer }) go to ComfyUI's
+ * input folder first. Call only while holding the GPU lease named `owner`: the lease is heartbeated while it polls.
+ */
+export async function runComfyGraph(graph, { uploads = {}, owner = OWNER, timeoutMs = RENDER_TIMEOUT_MS, onProgress = () => {}, signal } = {}) {
+  await ensureComfy();
+  for (const [name, buf] of Object.entries(uploads)) {
+    const form = new FormData();
+    form.append('image', new Blob([buf], { type: 'image/png' }), name);
+    form.append('overwrite', 'true');
+    const up = await fetch(`${COMFY_URL}/upload/image`, { method: 'POST', body: form, signal: AbortSignal.timeout(60_000) });
+    if (!up.ok) throw new Error(`ComfyUI refused the upload: HTTP ${up.status}`);
+  }
+  const res = await fetch(`${COMFY_URL}/prompt`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: graph }), signal: AbortSignal.timeout(60_000) });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || !body.prompt_id) throw new Error(`ComfyUI refused the workflow: ${clip(JSON.stringify(body.error || body.node_errors || body), 300)}`);
+  onProgress('queued', 0.05);
+  const started = now();
+  const deadline = started + timeoutMs;
+  while (now() < deadline) {
+    if (signal?.aborted) throw new Error('cancelled');
+    await new Promise(r => setTimeout(r, 2000));
+    heartbeatGpuLease(owner, timeoutMs + 240_000);
+    const h = await fetch(`${COMFY_URL}/history/${body.prompt_id}`, { signal: AbortSignal.timeout(10_000) }).then(r => r.json()).catch(() => ({}));
+    const entry = h[body.prompt_id];
+    if (!entry) { onProgress('rendering', Math.min(0.9, 0.1 + (now() - started) / 120_000)); if (!child && !(await comfyAlive())) throw new Error('ComfyUI stopped during the render'); continue; }
+    if (entry.status?.status_str === 'error') throw new Error(`ComfyUI render failed: ${clip(JSON.stringify(entry.status.messages?.slice(-1)), 300)}`);
+    const image = Object.values(entry.outputs || {}).flatMap(o => o.images || [])[0];
+    if (!image) continue;
+    const v = await fetch(`${COMFY_URL}/view?filename=${encodeURIComponent(image.filename)}&subfolder=${encodeURIComponent(image.subfolder || '')}&type=output`, { signal: AbortSignal.timeout(30_000) });
+    if (!v.ok) throw new Error(`ComfyUI fetch error: HTTP ${v.status}`);
+    onProgress('saving', 0.95);
+    return Buffer.from(await v.arrayBuffer());
+  }
+  throw new Error(`no image after ${Math.round(timeoutMs / 1000)} s`);
+}
+
 /**
  * Render one still with SDXL. Resolves { jobId, url, path, width, height, seconds, seed, vram }.
  * Throws with code 'gpu_unavailable' when another job holds the card.
