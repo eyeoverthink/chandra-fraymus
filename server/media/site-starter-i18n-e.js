@@ -170,8 +170,7 @@ k.privacyTitle=კონფიდენციალურობის შეტ�
 k.privacySlug=privacy
 k.privacyDesc=როგორ იყენებს {brand} ამ ვებსაიტით გამოგზავნილ ინფორმაციას.
 k.privacySec=რას ვაგროვებთ და რატომ
-k.privacyBody=ვიზიტის ფორმა აგროვებს თქვენს სახელს, საკონტაქტო ინფორმაციას და სასურველ დროს. მას მხოლოდ ვიზიტის მოსაწყობად ვიყენებთ, ხოლო მოთხოვნებს, რომლებიც ვიზიტით არ დასრულდა, 90 დღის შემდეგ ვშლით.\n\nეს გვერდი მხოლოდ საწყისი წერტილია. საიტის გაშვებამდე გადაამოწმებინეთ თქვენი ვალდებულებების მიხედვით.
-v.family=საოჯახო მედიცინა
+k.privacyBody=ვიზიტის ფორმა აგროვებს თქვენს სახელს, საკონტაქტო ინფორმაციას და სასურველ დროს. მას მხოლოდ ვიზიტის მოსაწყობად ვიყენებთ, ხოლო მოთხოვნებს, რომლებიც ვიზიტით არ დასრულდა, 90 დღის შემდეგ ვშლით.v.family=საოჯახო მედიცინა
 v.pediatrics=პედიატრია
 v.womens=ქალთა ჯანმრთელობა
 v.behavioral=ფსიქიკური ჯანმრთელობა
@@ -360,8 +359,7 @@ k.privacyTitle=Уведомление о конфиденциальности
 k.privacySlug=privacy
 k.privacyDesc=Как {brand} использует то, что вы отправляете через этот сайт.
 k.privacySec=Что мы собираем и зачем
-k.privacyBody=Форма записи собирает ваше имя, контакты и желаемое время визита. Мы используем эти данные только для организации визита, а запросы, не завершившиеся визитом, удаляем через 90 дней.\n\nЭта страница — лишь отправная точка. Перед запуском сайта попросите проверить её с учётом ваших собственных обязательств.
-v.family=Семейная медицина
+k.privacyBody=Форма записи собирает ваше имя, контакты и желаемое время визита. Мы используем эти данные только для организации визита, а запросы, не завершившиеся визитом, удаляем через 90 дней.v.family=Семейная медицина
 v.pediatrics=Педиатрия
 v.womens=Женское здоровье
 v.behavioral=Психическое здоровье
@@ -550,8 +548,7 @@ k.privacyTitle=Abiso sa privacy
 k.privacySlug=privacy
 k.privacyDesc=Paano ginagamit ng {brand} ang ipinapadala mo sa website na ito.
 k.privacySec=Ano ang kinokolekta namin at bakit
-k.privacyBody=Kinokolekta ng appointment form ang iyong pangalan, kung paano ka maaabot at kung kailan mo gustong pumunta. Ginagamit lang namin ito para ayusin ang iyong pagbisita at binubura ang mga kahilingang hindi nauwi sa pagbisita pagkalipas ng 90 araw.\n\nPanimulang punto lamang ang pahinang ito. Ipasuri ito ayon sa sarili mong mga obligasyon bago ilunsad ang site.
-v.family=Family medicine
+k.privacyBody=Kinokolekta ng appointment form ang iyong pangalan, kung paano ka maaabot at kung kailan mo gustong pumunta. Ginagamit lang namin ito para ayusin ang iyong pagbisita at binubura ang mga kahilingang hindi nauwi sa pagbisita pagkalipas ng 90 araw.v.family=Family medicine
 v.pediatrics=Pediatrics
 v.womens=Kalusugan ng kababaihan
 v.behavioral=Kalusugang pangkaisipan

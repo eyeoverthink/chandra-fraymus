@@ -168,8 +168,7 @@ k.privacyTitle=Thông báo về quyền riêng tư
 k.privacySlug=quyen-rieng-tu
 k.privacyDesc=Cách {brand} sử dụng thông tin bạn gửi qua trang web này.
 k.privacySec=Chúng tôi thu thập gì và vì sao
-k.privacyBody=Biểu mẫu đặt hẹn thu thập tên của bạn, cách liên hệ và thời gian bạn muốn đến. Chúng tôi chỉ dùng thông tin này để sắp xếp lịch khám và xóa các yêu cầu không dẫn đến lần khám nào sau 90 ngày.\n\nTrang này chỉ là điểm khởi đầu. Hãy nhờ rà soát theo các nghĩa vụ của chính bạn trước khi trang web hoạt động.
-v.family=Y học gia đình
+k.privacyBody=Biểu mẫu đặt hẹn thu thập tên của bạn, cách liên hệ và thời gian bạn muốn đến. Chúng tôi chỉ dùng thông tin này để sắp xếp lịch khám và xóa các yêu cầu không dẫn đến lần khám nào sau 90 ngày.v.family=Y học gia đình
 v.pediatrics=Nhi khoa
 v.womens=Sức khỏe phụ nữ
 v.behavioral=Sức khỏe tâm thần
@@ -358,8 +357,7 @@ k.privacyTitle=ประกาศความเป็นส่วนตัว
 k.privacySlug=privacy
 k.privacyDesc={brand} ใช้ข้อมูลที่คุณส่งผ่านเว็บไซต์นี้อย่างไร
 k.privacySec=ข้อมูลที่เราเก็บและเหตุผล
-k.privacyBody=แบบฟอร์มนัดหมายเก็บชื่อของคุณ ช่องทางติดต่อ และเวลาที่คุณต้องการมา เราใช้ข้อมูลนี้เพื่อจัดนัดหมายเท่านั้น และจะลบคำขอที่ไม่ได้นำไปสู่การนัดหมายหลังจาก 90 วัน\n\nหน้านี้เป็นเพียงจุดเริ่มต้น โปรดให้ผู้เชี่ยวชาญตรวจสอบตามหน้าที่ตามกฎหมายของคุณก่อนเปิดเว็บไซต์
-v.family=เวชศาสตร์ครอบครัว
+k.privacyBody=แบบฟอร์มนัดหมายเก็บชื่อของคุณ ช่องทางติดต่อ และเวลาที่คุณต้องการมา เราใช้ข้อมูลนี้เพื่อจัดนัดหมายเท่านั้น และจะลบคำขอที่ไม่ได้นำไปสู่การนัดหมายหลังจาก 90 วันv.family=เวชศาสตร์ครอบครัว
 v.pediatrics=กุมารเวชศาสตร์
 v.womens=สุขภาพสตรี
 v.behavioral=สุขภาพจิตและพฤติกรรม
@@ -548,8 +546,7 @@ k.privacyTitle=Informacja o prywatności
 k.privacySlug=prywatnosc
 k.privacyDesc=Jak {brand} wykorzystuje dane wysłane przez tę stronę.
 k.privacySec=Co zbieramy i dlaczego
-k.privacyBody=Formularz wizyty zbiera Twoje imię i nazwisko, dane kontaktowe i preferowany termin. Wykorzystujemy je wyłącznie do umówienia wizyty, a zapytania, które nie zakończyły się wizytą, usuwamy po 90 dniach.\n\nTa strona to punkt wyjścia. Przed uruchomieniem witryny zleć jej sprawdzenie pod kątem własnych obowiązków.
-v.family=Medycyna rodzinna
+k.privacyBody=Formularz wizyty zbiera Twoje imię i nazwisko, dane kontaktowe i preferowany termin. Wykorzystujemy je wyłącznie do umówienia wizyty, a zapytania, które nie zakończyły się wizytą, usuwamy po 90 dniach.v.family=Medycyna rodzinna
 v.pediatrics=Pediatria
 v.womens=Zdrowie kobiet
 v.behavioral=Zdrowie psychiczne
@@ -738,8 +735,7 @@ k.privacyTitle=Повідомлення про конфіденційність
 k.privacySlug=privacy
 k.privacyDesc=Як {brand} використовує те, що ви надсилаєте через цей сайт.
 k.privacySec=Що ми збираємо і навіщо
-k.privacyBody=Форма запису збирає ваше ім’я, контакти та бажаний час візиту. Ми використовуємо ці дані лише для організації візиту, а запити, які не завершилися візитом, видаляємо через 90 днів.\n\nЦя сторінка — лише відправна точка. Перед запуском сайту попросіть перевірити її з огляду на ваші власні обов’язки.
-v.family=Сімейна медицина
+k.privacyBody=Форма запису збирає ваше ім’я, контакти та бажаний час візиту. Ми використовуємо ці дані лише для організації візиту, а запити, які не завершилися візитом, видаляємо через 90 днів.v.family=Сімейна медицина
 v.pediatrics=Педіатрія
 v.womens=Жіноче здоров’я
 v.behavioral=Психічне здоров’я
@@ -928,8 +924,7 @@ k.privacyTitle=गोपनीयता सूचना
 k.privacySlug=गोपनीयता
 k.privacyDesc={brand} इस वेबसाइट से भेजी गई जानकारी का उपयोग कैसे करता है।
 k.privacySec=हम क्या एकत्र करते हैं और क्यों
-k.privacyBody=अपॉइंटमेंट फ़ॉर्म आपका नाम, आपसे संपर्क का तरीका और आप कब आना चाहेंगे, यह जानकारी लेता है। हम इसका उपयोग केवल आपकी विज़िट तय करने के लिए करते हैं और जिन अनुरोधों से विज़िट नहीं हुई, उन्हें 90 दिनों के बाद हटा देते हैं।\n\nयह पृष्ठ एक शुरुआत भर है। साइट लाइव होने से पहले इसे अपनी कानूनी ज़िम्मेदारियों के अनुसार जँचवा लें।
-v.family=पारिवारिक चिकित्सा
+k.privacyBody=अपॉइंटमेंट फ़ॉर्म आपका नाम, आपसे संपर्क का तरीका और आप कब आना चाहेंगे, यह जानकारी लेता है। हम इसका उपयोग केवल आपकी विज़िट तय करने के लिए करते हैं और जिन अनुरोधों से विज़िट नहीं हुई, उन्हें 90 दिनों के बाद हटा देते हैं।v.family=पारिवारिक चिकित्सा
 v.pediatrics=बाल रोग
 v.womens=महिला स्वास्थ्य
 v.behavioral=मानसिक स्वास्थ्य

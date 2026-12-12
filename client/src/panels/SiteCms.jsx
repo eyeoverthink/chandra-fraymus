@@ -285,6 +285,9 @@ function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos, onOpen }
             {/* round 20: the owner reads the server's plain sentence; where it lives (collection, path) is only a tooltip */}
             <span style={{ flex: 1 }} title={r.kind === 'photos' ? undefined : [r.collection, r.id, r.path].filter(Boolean).join(' / ')}>
               {r.message || (r.kind === 'photos' ? <>{r.label}. Upload them in the Images tab (alt text in every language) and pick them in each section.</> : r.label || r.kind)}
+              {/* round 23: a language's untranslated texts are one line; the first ones can still be typed one by one */}
+              {r.texts?.length > 0 && <details style={{ marginTop: 4 }}><summary style={{ cursor: 'pointer', color: '#999' }}>Show {r.texts.length < (r.textCount || 0) ? `the first ${r.texts.length} of ${r.textCount}` : `all ${r.texts.length}`} texts</summary>
+                <ul style={{ listStyle: 'none', padding: 0, margin: '4px 0 0' }}>{r.texts.map(x => <li key={`${x.collection}/${x.id}/${x.path}`} style={{ display: 'flex', gap: 6, alignItems: 'center', padding: '2px 0' }}><span style={{ flex: 1 }}>“{String(x.text || '').slice(0, 80)}”</span><TypeIt r={{ ...x, action: { label: 'Type it' } }} slug={slug} run={run} reload={reload} setMsg={setMsg} /></li>)}</ul></details>}
             </span>
             {button(r)}
           </li>))}

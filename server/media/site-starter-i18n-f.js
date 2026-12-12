@@ -174,8 +174,7 @@ k.privacyTitle=הודעת פרטיות
 k.privacySlug=פרטיות
 k.privacyDesc=איך {brand} משתמשת במה שנשלח דרך האתר הזה.
 k.privacySec=מה אנחנו אוספים ולמה
-k.privacyBody=טופס התורים אוסף את שמכם, את דרכי יצירת הקשר ואת המועד שנוח לכם. אנחנו משתמשים בו רק כדי לתאם את הביקור, ומוחקים אחרי 90 יום בקשות שלא הובילו לביקור.\n\nהעמוד הזה הוא נקודת התחלה. יש לבדוק אותו מול החובות שלכם לפני שהאתר עולה לאוויר.
-v.family=רפואת משפחה
+k.privacyBody=טופס התורים אוסף את שמכם, את דרכי יצירת הקשר ואת המועד שנוח לכם. אנחנו משתמשים בו רק כדי לתאם את הביקור, ומוחקים אחרי 90 יום בקשות שלא הובילו לביקור.v.family=רפואת משפחה
 v.pediatrics=רפואת ילדים
 v.womens=בריאות האישה
 v.behavioral=בריאות הנפש
@@ -364,8 +363,7 @@ k.privacyTitle=தனியுரிமை அறிவிப்பு
 k.privacySlug=தனியுரிமை
 k.privacyDesc=இந்த இணையதளம் வழியாக நீங்கள் அனுப்புவதை {brand} எப்படிப் பயன்படுத்துகிறது.
 k.privacySec=நாங்கள் சேகரிப்பதும் அதற்கான காரணமும்
-k.privacyBody=சந்திப்புப் படிவம் உங்கள் பெயர், உங்களைத் தொடர்புகொள்ளும் வழி, நீங்கள் வர விரும்பும் நேரம் ஆகியவற்றைச் சேகரிக்கிறது. உங்கள் வருகையை ஏற்பாடு செய்ய மட்டுமே இதைப் பயன்படுத்துகிறோம்; வருகையாக மாறாத கோரிக்கைகளை 90 நாட்களுக்குப் பின் நீக்குகிறோம்.\n\nஇந்தப் பக்கம் ஒரு தொடக்கம் மட்டுமே. தளம் வெளியாகும் முன் உங்கள் சொந்தக் கடமைகளுக்கு ஏற்ப இதைச் சரிபார்த்துக்கொள்ளுங்கள்.
-v.family=குடும்ப மருத்துவம்
+k.privacyBody=சந்திப்புப் படிவம் உங்கள் பெயர், உங்களைத் தொடர்புகொள்ளும் வழி, நீங்கள் வர விரும்பும் நேரம் ஆகியவற்றைச் சேகரிக்கிறது. உங்கள் வருகையை ஏற்பாடு செய்ய மட்டுமே இதைப் பயன்படுத்துகிறோம்; வருகையாக மாறாத கோரிக்கைகளை 90 நாட்களுக்குப் பின் நீக்குகிறோம்.v.family=குடும்ப மருத்துவம்
 v.pediatrics=குழந்தை மருத்துவம்
 v.womens=மகளிர் நலம்
 v.behavioral=மன நலம்
@@ -554,8 +552,7 @@ k.privacyTitle=Isaziso sobumfihlo
 k.privacySlug=ubumfihlo
 k.privacyDesc=Indlela i-{brand} esebenzisa ngayo lokho okuthumela ngale websayithi.
 k.privacySec=Lokho esikuqoqayo nokuthi kungani
-k.privacyBody=Ifomu lokucela isikhathi liqoqa igama lakho, indlela yokuxhumana nawe nesikhathi ongathanda ukufika ngaso. Sikusebenzisa kuphela ukuhlela ukuvakasha kwakho, futhi sisusa izicelo ezingaholelanga ekuvakasheni ngemuva kwezinsuku ezingu-90.\n\nLeli khasi liyisiqalo. Lihlolwe ngokuya ngezibopho zakho ngaphambi kokuba isayithi lisebenze.
-v.family=Ezempilo zomndeni
+k.privacyBody=Ifomu lokucela isikhathi liqoqa igama lakho, indlela yokuxhumana nawe nesikhathi ongathanda ukufika ngaso. Sikusebenzisa kuphela ukuhlela ukuvakasha kwakho, futhi sisusa izicelo ezingaholelanga ekuvakasheni ngemuva kwezinsuku ezingu-90.v.family=Ezempilo zomndeni
 v.pediatrics=Ezempilo zezingane
 v.womens=Impilo yabesifazane
 v.behavioral=Impilo yengqondo
@@ -744,8 +741,7 @@ k.privacyTitle=Privaatheidskennisgewing
 k.privacySlug=privaatheid
 k.privacyDesc=Hoe {brand} gebruik wat jy deur hierdie webwerf stuur.
 k.privacySec=Wat ons insamel en waarom
-k.privacyBody=Die afspraakvorm vra jou naam, hoe om jou te bereik en wanneer jy graag wil kom. Ons gebruik dit net om jou besoek te reël en vee versoeke wat nie tot ’n besoek gelei het nie ná 90 dae uit.\n\nHierdie bladsy is ’n beginpunt. Laat dit nagaan teen jou eie verpligtinge voordat die webwerf regstreeks gaan.
-v.family=Gesinsgeneeskunde
+k.privacyBody=Die afspraakvorm vra jou naam, hoe om jou te bereik en wanneer jy graag wil kom. Ons gebruik dit net om jou besoek te reël en vee versoeke wat nie tot ’n besoek gelei het nie ná 90 dae uit.v.family=Gesinsgeneeskunde
 v.pediatrics=Pediatrie
 v.womens=Vrouegesondheid
 v.behavioral=Geestesgesondheid
