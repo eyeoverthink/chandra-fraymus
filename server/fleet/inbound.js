@@ -123,7 +123,32 @@ function emergencyLanguage(text, session) {
  *   clinicCountry              the clinic / store's country (ISO-2) when the person's is not known
  *   clinical                   the agent is a clinical one: a request for medical advice gets the advice referral too
  */
-export async function guardInbound({ text = '', attachments = [], images = [], origin = 'customer', db = null, threadId = null, seal = null, contact = {}, clinicCountry = null, clinical = false, history = null } = {}) {
+// Round 24 (ruling 1): the guard lives at the lowest layer. The runtime's one user-message writer (runtime.js addMsg) and startRun
+// itself refuse a user line unless it carries a result made HERE (a WeakSet of the objects guardInbound returned), so no caller can
+// store a customer's words, or start a run on them, without the pipeline. GUARD_FAILED is the one fixed stand-in (no customer text)
+// the desk stores when the guard itself threw.
+const GUARD_RESULTS = new WeakSet();
+/** Is `g` an outcome guardInbound produced (or the fixed GUARD_FAILED note)? */
+export const isGuardResult = g => g != null && typeof g === 'object' && GUARD_RESULTS.has(g);
+export const GUARD_FAILED = Object.freeze({ origin: 'customer', emergency: false, advice: false, rule: 'guard.error', reply: null, lang: 'en', moneyAllowed: false,
+  sealedText: '[a message the inbound guard could not process; it was not stored]', attachments: [], attachmentNotes: [], attachmentsFailed: 0, attachmentCount: 0, seal: null });
+GUARD_RESULTS.add(GUARD_FAILED);
+/** The text stored for a guarded user line: the sealed words, then the sealed attachments' text, then a note of any that failed. */
+export function storedText(g, contentText0 = contentText) {
+  if (!isGuardResult(g)) throw new Error('storedText needs a guardInbound result');
+  return [g.sealedText, ...(g.attachments?.length ? [`[${g.attachmentCount} attachment(s), sealed]`, contentText0(g.attachments)] : []),
+    ...(g.attachmentsFailed ? [`[${g.attachmentsFailed} attachment(s) could not be processed and were not kept]`] : [])].filter(Boolean).join('\n') || `[${g.attachmentCount || 0} attachment(s)]`;
+}
+/** Customer text sealed with the inbound PHI seal (names, dates, ids, diagnoses, lab values), for stores outside a conversation
+ *  (support_tickets): a fresh seal, so nothing links two tickets. */
+export const sealCustomerText = text => createInboundSeal().sealText(String(text ?? ''));
+
+export async function guardInbound(args = {}) {
+  const g = await guardInboundRaw(args);
+  GUARD_RESULTS.add(g);
+  return g;
+}
+async function guardInboundRaw({ text = '', attachments = [], images = [], origin = 'customer', db = null, threadId = null, seal = null, contact = {}, clinicCountry = null, clinical = false, history = null } = {}) {
   // 1. origin
   const o = tagOrigin(origin);
   const raw = String(text ?? '');

@@ -53,10 +53,11 @@ test('r24 code scan: every write to a table holding customer text is in a guarde
     for (const m of text.matchAll(re)) {
       const fn = enclosing(text, m.index);
       const line = text.slice(0, m.index).split('\n').length;
-      // an UPDATE that touches no text column (updated_at only) holds no customer text
+      // an UPDATE that sets only bookkeeping columns (times, an outcome code) holds no customer text
       if (/^UPDATE/i.test(m[0])) {
-        const stmt = text.slice(m.index, m.index + 200);
-        if (/SET\s+updated_at\s*=\s*\?\s+WHERE/i.test(stmt)) continue;
+        const set = text.slice(m.index, m.index + 300).match(/\bSET\s+([\s\S]*?)\s+WHERE\b/i)?.[1] || '';
+        const cols = set.split(',').map(x => x.trim().split(/\s*=/)[0].toLowerCase());
+        if (cols.length && cols.every(c => ['updated_at', 'settled_at', 'outcome'].includes(c))) continue;
       }
       found.push({ f, line, fn, table: m[1].toLowerCase(), ok: !!ALLOWED_WRITERS[f]?.[fn] });
     }

@@ -23,7 +23,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { say, LANGS } from './language.js';
-import { guardInbound, recordInboundGuard, createInboundSeal } from '../fleet/inbound.js';
+import { guardInbound, recordInboundGuard, createInboundSeal, GUARD_FAILED } from '../fleet/inbound.js';
 
 const now = () => Date.now();
 const str = (v, max) => String(v ?? '').slice(0, max);
@@ -110,11 +110,11 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
     try { g = await guardInbound({ text: body, attachments, images, origin, db, threadId: t.thread_id, seal: sealOf(t.thread_id), contact, clinicCountry: clinicCountry || process.env.CHANDRA_CLINIC_COUNTRY || null }); }
     catch (e) {
       console.error('[desk] the inbound guard failed, handed to a person:', e.message);
-      fleet.addDeskMessage(t.thread_id, t.run_id, 'user', '[a message the inbound guard could not process; it was not stored]', 'customer');
+      fleet.addDeskUserMessage(t.thread_id, t.run_id, GUARD_FAILED);
       return handoff(t, `the inbound guard failed on this message (${str(e.message, 200)}); nothing ran and the text was not stored`, lang0);
     }
     recordInboundGuard(db, { route: 'desk', threadId: t.thread_id, runId: t.run_id }, g);
-    fleet.addDeskMessage(t.thread_id, t.run_id, 'user', g.sealedText || `[${g.attachmentCount} attachment(s)]`, g.origin);
+    fleet.addDeskUserMessage(t.thread_id, t.run_id, g);
     if (LANGS.includes(g.lang) && !g.emergency) t.state = { ...(t.state || {}), lang: g.lang };
 
     // ruling 2: an emergency turn gets the emergency reply, the ticket is flagged and handed to a person, nothing else runs

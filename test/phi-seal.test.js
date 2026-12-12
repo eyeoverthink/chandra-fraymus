@@ -125,7 +125,9 @@ test("a second patient's thread holds none of the first patient's identifiers (s
   assert.ok(db.prepare("SELECT COUNT(*) n FROM agent_memories WHERE agent_id = 'frontdesk' AND subject IS NOT NULL").get().n >= 1);
   const again = await fleet.runAgentAndWait('local', 'frontdesk', 'Do you remember my follow-up request?', null, 30_000, { subject: PHI.name });
   assert.equal(again.status, 'done');
-  assert.ok(calls.at(-1).raw.includes(PHI.name), 'the same patient still sees their own memory');
+  // round 24 (ruling 1): a run about a subject is a customer's line on every agent, so it is stored (and remembered) sealed; the same
+  // patient still sees their own memory, with its placeholders
+  assert.match(calls.at(-1).raw, /diagnosed|is noted/, 'the same patient still sees their own memory');
 
   const b = await fleet.runAgentAndWait('local', 'frontdesk', 'Hello, I am Bob Otherpatient and want to know your clinic hours.', null, 30_000, { subject: 'Bob Otherpatient' });
   assert.equal(b.status, 'done');

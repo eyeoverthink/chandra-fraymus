@@ -56,6 +56,7 @@ const PHI = ['Rosalind Quist', '1971-09-14', '77120934', 'ovarian cancer', 'tamo
 // a whole-token match, so a timestamp or a hex id that happens to contain "4200" is not a leak
 const phiRe = s => new RegExp(`(?<![A-Za-z0-9])${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9])`);
 const leaksIn = bytes => PHI.filter(s => phiRe(s).test(bytes));
+const contextOf = bytes => PHI.map(s => { const m = phiRe(s).exec(bytes); return m ? `${s}: …${bytes.slice(Math.max(0, m.index - 120), m.index + 30).replace(/[^\x20-\x7e]/g, '.')}…` : null; }).filter(Boolean).join('\n');
 
 let cnum = 0;
 const nextC = () => { cnum++; return { c: `c${cnum}`, n: 8000 + cnum }; };
@@ -117,15 +118,18 @@ test('r24 routes: the 7 PHI strings never reach the database file or its write-a
     const r = await send(PHI_MSG);
     if (r.threadId) await settle(r.threadId);
     const raw = [file, `${file}-wal`].filter(existsSync).map(f => readFileSync(f).toString('latin1')).join('\n');
-    assert.deepEqual(leaksIn(raw), [], `${route}: PHI in the database or WAL before the checkpoint`);
-    assert.deepEqual(leaksIn(h.dbBytes()), [], `${route}: PHI in the database after the checkpoint`);
+    assert.deepEqual(leaksIn(raw), [], `${route}: PHI in the database or WAL before the checkpoint\n${contextOf(raw)}`);
+    const after = h.dbBytes();
+    assert.deepEqual(leaksIn(after), [], `${route}: PHI in the database after the checkpoint\n${contextOf(after)}`);
   }
 });
 
 test('r24 routes: /api/support/answer stores only sealed text in support_tickets', async () => {
+  // a line with identifiers and no clinical words (so the triage does not hold it): it is answered and remembered, sealed
   const { c, n } = nextC();
-  const r = await h.req('POST', '/api/support/answer', { question: PHI_MSG.replace('{N}', n), customerId: c }, h.RUN);
+  const r = await h.req('POST', '/api/support/answer', { question: `My name is Rosalind Quist, DOB 1971-09-14, MRN 77120934. Where is my order ORD-${n}?`, customerId: c }, h.RUN);
   assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.notEqual(r.body?.emergency, true);
   const rows = h.db.prepare('SELECT issue_sealed FROM support_tickets').all();
   assert.ok(rows.length > 0, 'the answer route remembered the customer\'s issues');
   const all = rows.map(r => r.issue_sealed).join('\n');
