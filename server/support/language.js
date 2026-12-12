@@ -8,38 +8,100 @@
 export const LANG_NAMES = Object.freeze({ en: 'English', es: 'Spanish', fr: 'French', de: 'German', pt: 'Portuguese', it: 'Italian' });
 export const LANGS = Object.freeze(Object.keys(LANG_NAMES));
 
+// Round 23 (ruling 4): every language the detector knows is scored, not only the six with reply templates. Before, a Swedish
+// message scored only on German letters (ä/ö) and came out German at confidence 1.00; Turkish came out French, Polish
+// Portuguese. Now Dutch, Swedish, Danish, Norwegian, Turkish, Polish, Romanian, Indonesian and Vietnamese are scored too (their
+// stop words, their own letters), and a non-Latin script decides by itself. A word or letter shared by several languages
+// scores for each of them, so only what is distinctive makes a lead. The reply uses a language only when it has templates AND
+// its score clearly beats the runner-up (CLEAR_MARGIN); anything else is answered in English.
 const STOP = {
-  en: 'the and is are was to of for my your you it this that what how can with do does i me order have has not please when where which',
-  es: 'el la los las de que y en un una es mi por para con no se su lo como cuánto cuando puedo pedido qué está tengo quiero hola gracias',
-  fr: 'le la les de des et est un une mon ma mes vos votre vous elles pour avec ne pas que qui je vous commande combien quand puis est-ce bonjour merci',
-  de: 'der die das und ist ein eine mein meine ihre ihr wird viel viele für mit nicht ich sie wie wann kann bestellung ich habe bitte danke hallo zu auf',
-  pt: 'o a os as de que e em um uma é meu minha pela pelo dos das ao para com não se como quanto quando posso pedido tenho quero olá obrigado você',
-  it: 'il lo la gli le di che e è un una mio mia per i sul ci vostre vostro da con non come quanto quando posso ordine ho voglio ciao grazie sono',
+  en: 'the and is are was to of for my your you it this that what how can with do does i me order have has not please when where which want would like refund money back hi hello thanks thank get on an am is',
+  es: 'el la los las de que y en un una es mi mis por para con no se su lo como cuánto cuando puedo pedido qué está tengo quiero hola gracias favor del al pero dónde dinero reembolso reembolsa reembolsar devolver mejor parcial dólares completo también muy hay cómo cuál puede ya',
+  fr: 'le la les de des et est un une mon ma mes vos votre vous elles pour avec ne pas que qui je commande combien quand puis est-ce bonjour merci rembourser remboursez remboursement voudrais où suis ai plaît sur partiel du au aux ce cette il nous mais sont peut très',
+  de: 'der die das und ist ein eine mein meine meiner ihre ihr wird viel viele für mit nicht ich sie wie wann kann bestellung habe bitte danke hallo zu auf möchte erstatten erstattung rückerstattung geld zurück wo ganze teilweise ab aus bei nach vom im dem den des einen einem auch oder aber nur noch schon sehr ihnen ihrem warum lange',
+  pt: 'o a os as de que e em um uma é meu minha pela pelo dos das ao para com não se como quanto quando posso pedido tenho quero olá obrigado obrigada você encomenda reembolso reembolsem reembolsar devolução dinheiro onde está favor por inteira da também muito há já pode na no',
+  it: 'il lo la gli le di che e è un una mio mia per i sul ci vostre vostro da con non come quanto quando posso ordine ho voglio ciao grazie sono favore rimborso rimborsare rimborsate vorrei dove dollari intero della del nel nella alla anche molto può già quanti quale',
+  nl: 'de het een en is ik mijn wil voor van niet graag bestelling terug geld hoi hallo dank alstublieft waar bedankt mij',
+  sv: 'och är jag vill ha för min mitt inte det en ett på att hej tack återbetalning beställning beställningen pengar tillbaka var snälla',
+  da: 'og er jeg vil have gerne for min mit ikke det en et på at hej tak tilbagebetaling bestilling penge pengene tilbage hvor venligst',
+  no: 'og er jeg vil ha for min mitt ikke det en et på at hei takk tilbakebetaling bestilling penger pengene tilbake hvor vennligst',
+  tr: 've bir bu için ben benim istiyorum iade sipariş siparişim merhaba teşekkürler lütfen nerede para geri değil mi edin dolar',
+  pl: 'i w z na nie to jest się mój moja moje proszę zwrot zamówienie dzień dobry dziękuję gdzie pieniądze chcę za dolarów',
+  ro: 'și este în o pentru nu vreau comanda comanda mea rambursare bună mulțumesc unde',
+  id: 'saya ingin pengembalian dana pesanan terima kasih tolong dan yang untuk di mana',
+  vi: 'tôi muốn hoàn tiền đơn hàng cảm ơn xin chào của ở đâu',
 };
 const STOPSETS = Object.fromEntries(Object.entries(STOP).map(([k, v]) => [k, new Set(v.split(' '))]));
-const MARKS = { es: /[ñ¿¡]/g, fr: /[çœèêë]|\b(?:l|d|j|qu|n)'/g, de: /[äöüß]/g, pt: /[ãõ]|ção|ções/g, it: /\b(?:perché|più|già)\b|\b[a-z]+zione\b/g };
+const ALL_LANGS = Object.keys(STOP);
+// letters that only some languages use (each occurrence scores for every language listed)
+const LETTERS = {
+  'ñ': ['es'], '¿': ['es'], '¡': ['es'], 'ç': ['fr', 'pt', 'tr'], 'œ': ['fr'], 'è': ['fr', 'it'], 'ê': ['fr', 'pt', 'vi'], 'ë': ['fr', 'nl'], 'î': ['fr', 'ro'],
+  'ô': ['fr', 'pt', 'vi'], 'û': ['fr'], 'ù': ['fr', 'it'], 'ä': ['de', 'sv'], 'ö': ['de', 'sv', 'tr'], 'ü': ['de', 'tr'], 'ß': ['de'], 'ã': ['pt'], 'õ': ['pt'],
+  'ò': ['it'], 'ì': ['it'], 'å': ['sv', 'da', 'no'], 'æ': ['da', 'no'], 'ø': ['da', 'no'], 'ı': ['tr'], 'ş': ['tr', 'ro'], 'ğ': ['tr'], 'ą': ['pl'], 'ę': ['pl'],
+  'ł': ['pl'], 'ń': ['pl'], 'ś': ['pl'], 'ź': ['pl'], 'ż': ['pl'], 'ć': ['pl'], 'ă': ['ro', 'vi'], 'ț': ['ro'], 'ơ': ['vi'], 'ư': ['vi'], 'đ': ['vi'],
+};
+// word stems (refund / order words) that belong to one language
+const STEMS = { es: /^reembols(?:o|ar|a|e|en|ad|ame|en)$/, fr: /^rembours\w*/, de: /^(?:rück)?erstatt\w*|^bestellung\w*/, it: /^rimbors\w*/, pt: /^reembols(?:em|ar|o)$|^encomend\w*/,
+  nl: /^terugbetal\w*|^bestelling\w*/, sv: /^återbetal\w*|^beställning\w*/, da: /^tilbagebetal\w*/, no: /^tilbakebetal\w*/, tr: /^iade\w*|^sipariş\w*/, pl: /^zwrot\w*|^zamówieni\w*/ };
+// an elided article: French and Italian both write l' / d'; j' / qu' / n' / c' are French, dell' / all' / un' Italian
+const ELISION = { fr: /(?<![\p{L}])(?:l|d|j|qu|n|c|s|m|t)['’](?=\p{L})/gu, it: /(?<![\p{L}])(?:l|d|dell|all|nell|sull|un|c)['’](?=\p{L})/gu };
+// a non-Latin script decides the language by itself (none of them has reply templates: the reply is English)
+const SCRIPTS = [['ar', /[؀-ۿ]/gu], ['he', /[֐-׿]/gu], ['ru', /[Ѐ-ӿ]/gu], ['el', /[Ͱ-Ͽ]/gu], ['hi', /[ऀ-ॿ]/gu],
+  ['th', /[฀-๿]/gu], ['ko', /[가-힯ᄀ-ᇿ]/gu], ['ja', /[぀-ヿ]/gu], ['zh', /[一-鿿]/gu]];
+/** The lead a language needs over the runner-up: at least 2 points, 1 point more than the runner-up, and 1.25 times its score. */
+export const CLEAR_MARGIN = Object.freeze({ min: 2, lead: 1, ratio: 1.25 });
 
-/** { lang, confidence 0–1, scores } — confidence is the winner's share of the top two scores. */
+/**
+ * { lang, detected, confident, confidence, scores }. `detected`: the best-scoring language (any the detector knows, e.g. 'sv');
+ * `confident`: its score clearly beats the runner-up; `lang`: the reply language, which is `detected` only when it is confident and
+ * has reply templates (en / es / fr / de / pt / it), else 'en'. `confidence`: the winner's share of the top two scores.
+ */
 export function detectLanguage(text) {
-  const t = String(text || '').toLowerCase();
-  const words = t.match(/[\p{L}'-]+/gu) || [];
-  const scores = Object.fromEntries(LANGS.map(l => [l, 0]));
-  for (const w of words) for (const l of LANGS) if (STOPSETS[l].has(w)) scores[l] += 1;
-  for (const [l, re] of Object.entries(MARKS)) scores[l] += 1.5 * ((t.match(re) || []).length);
+  const raw = String(text || '').normalize('NFC');
+  const t = raw.toLowerCase().replace(/\bord-\d+\b/g, ' ');
+  const scores = Object.fromEntries(ALL_LANGS.map(l => [l, 0]));
+  // a non-Latin script
+  const letters = (t.match(/\p{L}/gu) || []).length;
+  if (letters) {
+    const counts = SCRIPTS.map(([l, re]) => [l, (t.match(re) || []).length]);
+    const kana = counts.find(c => c[0] === 'ja')[1];
+    if (kana) counts.find(c => c[0] === 'ja')[1] += counts.find(c => c[0] === 'zh')[1];   // Japanese mixes kanji with kana
+    const [sl, sn] = counts.sort((a, b) => b[1] - a[1])[0];
+    if (sn / letters >= 0.5) return { lang: 'en', detected: sl, confident: true, confidence: 1, scores: { ...scores, [sl]: sn }, script: true };
+  }
+  for (const w of t.match(/\p{L}+/gu) || []) {
+    for (const l of ALL_LANGS) if (STOPSETS[l].has(w)) scores[l] += 1;
+    for (const [l, re] of Object.entries(STEMS)) if (re.test(w)) scores[l] += 1;
+  }
+  for (const ch of t) for (const l of LETTERS[ch] || []) scores[l] += 1.5;
+  for (const [l, re] of Object.entries(ELISION)) scores[l] += (t.match(re) || []).length;
   const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
-  const [best, second] = ranked;
-  if (!best[1]) return { lang: 'en', confidence: 0, scores };
-  return { lang: best[0], confidence: +(best[1] / (best[1] + (second?.[1] || 0))).toFixed(3), scores };
+  const [[best, top], [, second]] = ranked;
+  if (!top) return { lang: 'en', detected: 'en', confident: false, confidence: 0, scores };
+  const confident = top >= CLEAR_MARGIN.min && top - second >= CLEAR_MARGIN.lead && top >= CLEAR_MARGIN.ratio * second;
+  return { lang: confident && LANGS.includes(best) ? best : 'en', detected: best, confident, confidence: +(top / (top + second)).toFixed(3), scores };
+}
+
+/** The reply language for one turn: this turn's language when it is clear; a clear language without templates is English; an
+ *  unclear turn keeps the conversation's language (`session`), else English. */
+export function replyLanguage(text, session = null) {
+  const d = detectLanguage(text);
+  if (d.confident) return { ...d, lang: LANGS.includes(d.detected) ? d.detected : 'en', from: 'turn' };
+  // an unclear turn whose best guess has no templates (a Swedish word or two) is not read as the session's language either
+  if (d.scores[d.detected] && !LANGS.includes(d.detected) && d.detected !== 'en') return { ...d, lang: 'en', from: 'turn' };
+  return { ...d, lang: LANGS.includes(session) ? session : 'en', from: LANGS.includes(session) ? 'session' : 'default' };
 }
 
 /** Detection with a model fallback for unsure cases. The model's answer is used only if it is a supported language. */
 export async function detectLanguageWithModel(text, { chat = null, threshold = 0.6 } = {}) {
   const d = detectLanguage(text);
-  if (d.confidence >= threshold || !chat) return { ...d, by: 'rules' };
+  // round 23: a clear result, or a clear language without templates, is final (the model is not asked to pick a template language)
+  if (d.confident || !chat || (d.detected !== 'en' && !LANGS.includes(d.detected) && d.scores[d.detected])) return { ...d, by: 'rules' };
   try {
     const raw = await chat([{ role: 'system', content: `[task:detect-language] Which language is the customer's message written in? Answer JSON {"lang": one of ${LANGS.join(', ')}}.` }, { role: 'user', content: String(text).slice(0, 1000) }], { format: 'json', temperature: 0, label: 'support:language' });
     const lang = JSON.parse(String(raw).match(/\{[\s\S]*\}/)?.[0] || '{}').lang;
-    if (LANGS.includes(lang)) return { lang, confidence: d.confidence, scores: d.scores, by: 'model' };
+    // round 23: the model only settles a near tie the rules already lean on (it never picks a third language); else English
+    if (LANGS.includes(lang) && (lang === 'en' || (lang === d.detected && d.scores[lang] > 0))) return { ...d, lang, by: 'model' };
   } catch (e) { console.error('[support] language model:', e.message); }
   return { ...d, by: 'rules' };
 }
@@ -56,7 +118,7 @@ export async function translateQuery(text, from, to, { chat = null } = {}) {
 }
 
 /** Fixed replies in every supported language ({x} placeholders filled by say()). */
-export const PHRASES = Object.freeze({
+export const PHRASES = ({
   escalate: { en: "I can't find this in our help articles, so I'm passing your question to a person on our team.", es: 'No encuentro esto en nuestros artículos de ayuda, así que paso tu pregunta a una persona de nuestro equipo.', fr: "Je ne trouve pas cela dans nos articles d'aide, je transmets donc votre question à une personne de notre équipe.", de: 'Ich finde das nicht in unseren Hilfeartikeln und gebe Ihre Frage an eine Person aus unserem Team weiter.', pt: 'Não encontro isso nos nossos artigos de ajuda, por isso vou passar a sua pergunta a uma pessoa da nossa equipa.', it: 'Non trovo questa informazione nei nostri articoli di aiuto, quindi passo la tua domanda a una persona del nostro team.' },
   source: { en: 'Source', es: 'Fuente', fr: 'Source', de: 'Quelle', pt: 'Fonte', it: 'Fonte' },
   askOrder: { en: 'Could you tell me your order number (it looks like ORD-1234)?', es: '¿Me puedes decir tu número de pedido (tiene la forma ORD-1234)?', fr: 'Pouvez-vous me donner votre numéro de commande (de la forme ORD-1234) ?', de: 'Können Sie mir Ihre Bestellnummer nennen (sie sieht aus wie ORD-1234)?', pt: 'Pode dizer-me o número da sua encomenda (tem o formato ORD-1234)?', it: 'Puoi dirmi il numero del tuo ordine (ha la forma ORD-1234)?' },
@@ -93,7 +155,53 @@ export const PHRASES = Object.freeze({
   sorry: { en: "I'm sorry about the trouble. ", es: 'Siento mucho las molestias. ', fr: 'Je suis désolé pour ce désagrément. ', de: 'Das tut mir leid. ', pt: 'Lamento muito o incómodo. ', it: 'Mi dispiace per il disagio. ' },
 });
 
-export function say(key, lang = 'en', vars = {}) {
-  const t = PHRASES[key]?.[lang] ?? PHRASES[key]?.en ?? key;
-  return t.replace(/\{(\w+)\}/g, (_, k) => (vars[k] == null ? `{${k}}` : String(vars[k])));
+// Round 23 (ruling 4): pieces of a reply that are words, not data. A var given as a string or a number is data (an order number, an
+// amount) and goes in as it is. A var given as a piece is translated with the reply: { t: '<PHRASES key>', vars } or a literal
+// { en, es, ... }. When the reply's language lacks the template or any piece, the WHOLE reply is rendered in English: a reply is
+// never a mix ("…del pedido ORD-7023 a $15.00 instead of an amount a person must check").
+Object.assign(PHRASES, {
+  wholeOrder: { en: 'the whole order', es: 'el pedido completo', fr: 'toute la commande', de: 'die ganze Bestellung', pt: 'a encomenda inteira', it: "l'intero ordine" },
+  wholeOrderAmount: { en: 'the whole order ({amount})', es: 'el pedido completo ({amount})', fr: 'toute la commande ({amount})', de: 'die ganze Bestellung ({amount})', pt: 'a encomenda inteira ({amount})', it: "l'intero ordine ({amount})" },
+  unclearAmount: { en: 'an amount a person must check', es: 'un importe que debe revisar una persona', fr: 'un montant qu’une personne doit vérifier', de: 'einen Betrag, den eine Person prüfen muss', pt: 'um valor que uma pessoa tem de verificar', it: 'un importo che deve verificare una persona' },
+  foreignAmount: { en: "{amount} ({currency}, not the order's {orderCurrency})", es: '{amount} ({currency}, no la moneda del pedido: {orderCurrency})', fr: '{amount} ({currency}, pas la devise de la commande : {orderCurrency})', de: '{amount} ({currency}, nicht die Währung der Bestellung: {orderCurrency})', pt: '{amount} ({currency}, não a moeda da encomenda: {orderCurrency})', it: "{amount} ({currency}, non la valuta dell'ordine: {orderCurrency})" },
+  insteadOf: { en: ' instead of {x}', es: ' en lugar de {x}', fr: ' au lieu de {x}', de: ' statt {x}', pt: ' em vez de {x}', it: ' invece di {x}' },
+  notApprovedWhy: { en: 'a team member reviewed it and did not approve it', es: 'una persona de nuestro equipo lo revisó y no lo aprobó', fr: "un membre de notre équipe l'a examiné et ne l'a pas approuvé", de: 'eine Person aus unserem Team hat sie geprüft und nicht genehmigt', pt: 'uma pessoa da nossa equipa analisou-o e não o aprovou', it: 'una persona del nostro team lo ha esaminato e non lo ha approvato' },
+  status_delivered: { en: 'delivered', es: 'entregado', fr: 'livrée', de: 'zugestellt', pt: 'entregue', it: 'consegnato' },
+  status_shipped: { en: 'shipped', es: 'enviado', fr: 'expédiée', de: 'versandt', pt: 'enviada', it: 'spedito' },
+  status_processing: { en: 'being prepared', es: 'en preparación', fr: 'en préparation', de: 'in Bearbeitung', pt: 'em preparação', it: 'in preparazione' },
+  status_pending: { en: 'waiting to be processed', es: 'pendiente de tramitar', fr: 'en attente de traitement', de: 'noch nicht bearbeitet', pt: 'a aguardar processamento', it: 'in attesa di elaborazione' },
+  status_cancelled: { en: 'cancelled', es: 'cancelado', fr: 'annulée', de: 'storniert', pt: 'cancelada', it: 'annullato' },
+  status_refunded: { en: 'refunded', es: 'reembolsado', fr: 'remboursée', de: 'erstattet', pt: 'reembolsada', it: 'rimborsato' },
+  status_in_transit: { en: 'on its way', es: 'en camino', fr: 'en cours de livraison', de: 'unterwegs', pt: 'a caminho', it: 'in viaggio' },
+  // round 23 (ruling 3): attachments are sealed and kept; the customer is told plainly when one could not be processed
+  attachmentsReceived: { en: 'I have received your attachment and passed it to a team member.', es: 'He recibido tu archivo adjunto y se lo he pasado a una persona de nuestro equipo.', fr: "J'ai bien reçu votre pièce jointe et je l'ai transmise à un membre de notre équipe.", de: 'Ich habe Ihren Anhang erhalten und an eine Person aus unserem Team weitergegeben.', pt: 'Recebi o seu anexo e passei-o a uma pessoa da nossa equipa.', it: 'Ho ricevuto il tuo allegato e l’ho passato a una persona del nostro team.' },
+  attachmentFailed: { en: "Your attachment couldn't be processed, so a team member will ask you for it another way.", es: 'Tu archivo adjunto no se ha podido procesar, así que una persona de nuestro equipo te lo pedirá de otra forma.', fr: "Votre pièce jointe n'a pas pu être traitée : un membre de notre équipe vous la demandera autrement.", de: 'Ihr Anhang konnte nicht verarbeitet werden; eine Person aus unserem Team fragt Sie auf anderem Weg danach.', pt: 'Não foi possível processar o seu anexo, por isso uma pessoa da nossa equipa vai pedi-lo de outra forma.', it: 'Non è stato possibile elaborare il tuo allegato, quindi una persona del nostro team te lo chiederà in un altro modo.' },
+});
+Object.freeze(PHRASES);
+const STATUS_KEYS = { delivered: 'status_delivered', shipped: 'status_shipped', processing: 'status_processing', pending: 'status_pending', cancelled: 'status_cancelled', canceled: 'status_cancelled', refunded: 'status_refunded', 'in transit': 'status_in_transit', in_transit: 'status_in_transit' };
+/** An order status as a translatable piece (an unknown status is an English-only piece: its reply is English). */
+export const statusPiece = status => { const k = STATUS_KEYS[String(status ?? '').trim().toLowerCase()]; return k ? { t: k } : { en: String(status ?? '') }; };
+/** A piece of English words with no translation (a policy reason): a reply that carries one is English. */
+export const englishPiece = text => ({ en: String(text ?? '') });
+const isPiece = v => v != null && typeof v === 'object';
+/** A template (or piece) in `lang`, or null when the template or any piece in it has no translation for `lang`. */
+export function render(key, lang = 'en', vars = {}) {
+  const t = typeof key === 'string' ? PHRASES[key]?.[lang] : key?.t ? PHRASES[key.t]?.[lang] : key?.[lang];
+  if (t == null) return null;
+  const v = typeof key === 'string' ? vars : (key?.vars || {});
+  let missing = false;
+  const out = t.replace(/\{(\w+)\}/g, (_, k) => {
+    const x = v?.[k];
+    if (x == null) return `{${k}}`;
+    if (!isPiece(x)) return String(x);
+    const r = render(x, lang);
+    if (r == null) { missing = true; return ''; }
+    return r;
+  });
+  return missing ? null : out;
 }
+export function say(key, lang = 'en', vars = {}) {
+  return render(key, lang, vars) ?? render(key, 'en', vars) ?? String(key);
+}
+/** Whether `say(key, lang, vars)` would be in `lang` (false: it falls back to English). */
+export const canSay = (key, lang, vars = {}) => render(key, lang, vars) != null;
