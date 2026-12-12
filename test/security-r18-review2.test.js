@@ -27,6 +27,8 @@ function seed(name, files) {
   return root;
 }
 const REASON = 'the template comes from our own fixed list of report names';
+// round 28: a second person counts only when independent of the first's administrator lineage (a Google sign-in)
+const viaGoogle = (fp, status, sub) => ({ google: { sub, email: `${sub}@clinic.example` }, googleNonce: F.issueSignoffNonce(F.statusBinding(fp, status)).nonce });
 const CRIT = "app.post('/r', auth, (req, res) => { require('child_process').exec('wkhtmltopdf ' + req.body.template); });\n";
 const primary = (list) => list.filter(f => f.tier !== 'likely-safe');
 const rules = (src, file = 'a.js') => primary(analyzeSource(file, src)).map(f => f.ruleId);
@@ -55,13 +57,15 @@ test('review: identities are normalised (trim, case, NFKC); a shared identity ca
   assert.throws(() => F.setFindingStatus(c.fp, { status: 'false_positive', note: REASON }, { by: 'alice' }), /different|named/i);
   assert.throws(() => F.setFindingStatus(c.fp, { status: 'false_positive', note: REASON }, { by: '\uFF41\uFF4C\uFF49\uFF43\uFF45' }), /different|named/i, 'fullwidth alice is alice');
   assert.throws(() => F.setFindingStatus(c.fp, { status: 'false_positive', note: REASON }, { by: 'local' }), /named/i, 'a shared identity cannot confirm a named request');
-  const ok = F.setFindingStatus(c.fp, { status: 'false_positive', note: 'checked the router: only REPORTS names reach it' }, { by: 'bob' });
+  const ok = F.setFindingStatus(c.fp, { status: 'false_positive', note: 'checked the router: only REPORTS names reach it' }, { by: 'bob', ...viaGoogle(c.fp, 'false_positive', 'g-bob') });
+  // round 28: a local second admin is the same administrator lineage: recorded, still counted
+  { const c2 = critical('norm1b'); F.setFindingStatus(c2.fp, { status: 'false_positive', note: REASON }, { by: 'alice' }); assert.equal(F.setFindingStatus(c2.fp, { status: 'false_positive', note: REASON }, { by: 'bob' }).reviewState, 'one-lineage'); assert.equal(F.findingsSummary({ root: c2.root }).openBySeverity.critical, 1); }
   assert.equal(ok.reviewState, 'confirmed');
   assert.equal(F.findingsSummary({ root: c.root }).openBySeverity.critical, 0);
   // the page asks, a named admin confirms
   c = critical('norm2');
   F.setFindingStatus(c.fp, { status: 'false_positive', note: REASON }, { by: 'local-operator' });
-  assert.equal(F.setFindingStatus(c.fp, { status: 'false_positive', note: REASON }, { by: 'bob' }).reviewState, 'confirmed');
+  assert.equal(F.setFindingStatus(c.fp, { status: 'false_positive', note: REASON }, { by: 'bob', ...viaGoogle(c.fp, 'false_positive', 'g-bob2') }).reviewState, 'confirmed');
 });
 
 // ── "fixed" needs evidence ───────────────────────────────────────────────────────────────────────────────────────
