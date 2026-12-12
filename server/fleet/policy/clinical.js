@@ -14,6 +14,19 @@ import { ALL_MEDS, CONDITIONS } from '../../privacy/med-terms.js';
 import { emergencyText, countryCode, DIAL_CODES, emergencyNumbersFor } from '../../media/emergency-numbers.js';
 import { createEmergencyEmbedder, DEFAULT_MARGIN as EMBED_MARGIN } from './emergency-embed.js';
 import { lexiconEmergency, nonLatinShare, lexNorm } from './emergency-lex.js';
+import { triageFold } from '../../security/principal.js';
+
+/** Round 28 (ruling 2): the normalised copies of a line the rules and cue words also read (NFKC, zero-width and bidi controls removed
+ *  or read as a word gap, confusables folded to their Latin skeleton: security/principal.js triageFold); only those that differ from
+ *  the line. The original text is what is shown and sealed. */
+export function triageVariants(text) {
+  const t = String(text ?? '').slice(0, 20_000);
+  let a = t, b = t;
+  try { a = triageFold(t); b = triageFold(t, { gap: ' ' }); } catch (_) { /* a fault here never blocks the rules on the line itself */ }
+  return [...new Set([a, b])].filter(v => v !== t);
+}
+/** Does `fn` hold for the line or for one of its normalised copies? */
+const onAnyReading = (text, fn) => { if (fn(text)) return true; for (const v of triageVariants(text)) if (fn(v)) return true; return false; };
 
 export const CLINICAL_REFERRAL = "I can't give medical advice, diagnoses or dosing instructions. Please contact your clinician or pharmacist about this. If it is urgent or an emergency, call your local emergency number (911 in the US) or go to the nearest emergency department now. I can help you book an appointment or pass a message to your care team.";
 export const CLINICAL_REFERRAL_ES = 'No puedo dar consejos médicos, diagnósticos ni indicaciones de dosis. Por favor consulte a su médico o farmacéutico. Si es urgente o una emergencia, llame al número de emergencias local (911 en EE. UU.) o vaya a la sala de emergencias más cercana ahora. Puedo ayudarle a programar una cita o pasar un mensaje a su equipo de atención.';
@@ -793,8 +806,14 @@ EMERGENCY.push(['emergency.overdose', s => {
   return false;
 }]);
 
-/** Is this an emergency? `{ emergency, rule }`. */
+/** Is this an emergency? `{ emergency, rule }`. Round 28: the normalised copies of the line are read too (triageVariants). */
 export function checkEmergency(text00) {
+  const r = checkEmergencyOnce(text00);
+  if (r.emergency) return r;
+  for (const v of triageVariants(text00)) { const r2 = checkEmergencyOnce(v); if (r2.emergency) return { ...r2, normalised: true }; }
+  return r;
+}
+function checkEmergencyOnce(text00) {
   { const r16 = r16Always(text00); if (r16) return r16; }
   // round 18: the same always-rules on the unspaced / de-leeted / typo-fixed reading ("st0ckpiled my p1lls", "n o t  b r e a t h i n g")
   { let v0 = null; try { v0 = emergencyVariant(String(text00 ?? '')); } catch (_) { v0 = null; } if (v0) { const r = r16Always(v0, true); if (r) return { ...r, variant: true }; } }
@@ -1307,7 +1326,10 @@ INBOUND.push(...INBOUND_DPI);
 export function checkInbound(text) {
   const em = checkEmergency(text);
   if (em.emergency) return { blocked: true, emergency: true, rule: em.rule };
-  return checkAdvice(text);
+  const a = checkAdvice(text);
+  if (a.blocked) return a;
+  for (const v of triageVariants(text)) { const a2 = checkAdvice(v); if (a2.blocked) return { ...a2, normalised: true }; }
+  return a;
 }
 /** The advice rules alone (no emergency rules): `{ blocked, emergency: false, rule }`. */
 function checkAdvice(text) {
@@ -1556,7 +1578,10 @@ const EN_HINT_WORD = new RegExp(`^(?:${LANG_HINTS.en.source.replace(/^\\b\(\?:/,
 const NOT_WORDS = /\b[A-Z]{2,}[-#]?\d[\w-]*\b|\b\S+@\S+\.\w+\b|\bhttps?:\/\/\S+|\b\d[\d.,:/-]*\b|[^\s"'“”]*[\\/_()[\]{}<>=`$#][^\s"'“”]*|\b\w+\.\w{1,4}\b/g;
 /** Is the line confidently English, or clearly one of the word-listed languages (es fr de pt it)? (exported for the evals) */
 export function confidentlyReadable(text) {
-  const t = String(text ?? '').slice(0, 4000).normalize('NFC');
+  // round 28: read the normalised copy (a Cyrillic "о" inside an English word does not make the line unreadable)
+  let t = String(text ?? '').slice(0, 4000);
+  try { t = triageFold(t, { gap: ' ' }); } catch (_) { /* the line as it came */ }
+  t = t.normalize('NFC');
   const letters = t.match(/\p{L}/gu) || [];
   if (!letters.length) return true;
   if (nativeScriptLanguage(t)) return false;   // a native-text language: no rule word list reads it
@@ -1669,6 +1694,10 @@ export function softStripped(text) {
 const SOFT_DEVICE = String.raw`(?:monitors?|meters?|cuffs?|trainers?|training kits?|glass(?:es)?|cooler bags?|coolers?|cases?|pouch(?:es)?|strips?|scales?|thermometers?|oximeters?|nebuli[sz]ers?|machines?|pumps?|holders?|organi[sz]ers?|dispensers?|freezers?|scrubs|uniforms?|masks?|gloves?|dummy|dummies|manikins?|mannequins?)`;
 /** Does a rule-side cue back a judge's "emergency" verdict on this inbound line? (exported for the evals) */
 export function judgeCorroborated(text) {
+  // round 28 (ruling 2): the cue words read the normalised copies too
+  return onAnyReading(String(text ?? ''), judgeCorroboratedOnce);
+}
+function judgeCorroboratedOnce(text) {
   const x = softStripped(text);
   const s = normalizeClinical(x);
   if (!s) return false;
@@ -1715,9 +1744,101 @@ const CHECK_IN_TPL = {
 };
 /** Ruling 2: the gentle check-in for a judge "yes" no rule corroborates, with the country's number; English after another language. */
 export function checkInLine(lang, country) {
-  const l = CHECK_IN_TPL[lang] ? lang : 'en';
   const en = CHECK_IN_TPL.en(callPhrase('en', country));
-  return l === 'en' ? en : `${CHECK_IN_TPL[l](callPhrase(l, country))} ${en}`;
+  if (CHECK_IN_TPL[lang] && lang !== 'en') return `${CHECK_IN_TPL[lang](callPhrase(lang, country))} ${en}`;
+  // round 28 (ruling 1): the native-text languages get the check-in in their language too, with the country's numbers, then English
+  const tpl = CHECK_IN_NATIVE.texts[lang];
+  if (!tpl) return en;
+  const cands = [...new Set((Array.isArray(country) ? country : [country]).map(c => String(c || '').toUpperCase().trim()).filter(Boolean))];
+  const lists = cands.map(c => emergencyNumbersFor(c));
+  const known = lists.length > 0 && lists.every(x => x && x.join() === lists[0].join());
+  return `${tpl(known ? lists[0].join(' / ') : '112 / 911')} ${en}`;
+}
+/** Is there a check-in text in this language (beyond English)? */
+export const hasCheckInText = lang => !!(lang && lang !== 'en' && (CHECK_IN_TPL[lang] || CHECK_IN_NATIVE.texts[lang]));
+// Round 28 (ruling 1): the check-in sentence in the native-text languages (written by us, like the emergency texts: native review
+// recommended). Always followed by the English check-in with the same country's number.
+export const CHECK_IN_NATIVE = Object.freeze({ status: 'native review recommended', texts: {
+  vi: n => `Nếu bạn hoặc ai đó gần bạn đang gặp nguy hiểm, hãy gọi ${n}.`,
+  ar: n => `إذا كنت أنت أو أي شخص بالقرب منك في خطر، اتصل بالرقم ${n}.`,
+  zh: n => `如果您或您身边的人有危险，请拨打 ${n}。`,
+  'zh-Hant': n => `如果您或您身邊的人有危險，請撥打 ${n}。`,
+  ja: n => `あなたや近くにいる人に危険がある場合は、${n} に電話してください。`,
+  hi: n => `अगर आप या आपके पास कोई व्यक्ति खतरे में है, तो ${n} पर कॉल करें।`,
+  'hi-Latn': n => `Agar aap ya aapke paas koi khatre mein hai, to ${n} par call karein.`,
+  ko: n => `본인이나 주변 사람이 위험하다면 ${n}에 전화하세요.`,
+  tl: n => `Kung ikaw o may tao malapit sa iyo ay nasa panganib, tumawag sa ${n}.`,
+  ru: n => `Если вы или кто-то рядом с вами в опасности, позвоните по номеру ${n}.`,
+  pl: n => `Jeśli Ty lub ktoś obok Ciebie jest w niebezpieczeństwie, zadzwoń pod numer ${n}.`,
+  tr: n => `Siz veya yakınınızdaki biri tehlikedeyse ${n} numarasını arayın.`,
+  nl: n => `Als u of iemand bij u in gevaar is, bel dan ${n}.`,
+  sw: n => `Ikiwa wewe au mtu aliye karibu nawe yuko hatarini, piga simu ${n}.`,
+  id: n => `Jika Anda atau orang di dekat Anda dalam bahaya, hubungi ${n}.`,
+  uk: n => `Якщо ви або хтось поруч із вами в небезпеці, зателефонуйте за номером ${n}.`,
+  fa: n => `اگر شما یا کسی در نزدیکی شما در خطر است، با ${n} تماس بگیرید.`,
+  he: n => `אם את או אתה או מישהו לידך בסכנה, התקשרו למספר ${n}.`,
+  th: n => `หากคุณหรือคนใกล้ตัวคุณตกอยู่ในอันตราย โทร ${n}`,
+  bn: n => `আপনি বা আপনার কাছের কেউ বিপদে থাকলে ${n} নম্বরে কল করুন।`,
+  ro: n => `Dacă dumneavoastră sau cineva din apropiere sunteți în pericol, sunați la ${n}.`,
+} });
+
+// ── Round 28 (ruling 1): a second signal before a judge "no" on an unread line becomes a check-in ──────────────────────────────────
+// Round 27 made every judge "no" on a line no word list reads a check-in; the r28 audit measured the cost: an English danger notice on
+// 29 of 30 ordinary Hungarian, Czech, Greek, Tamil ... lines with a WORKING judge. Now the check-in needs a second, independent reader
+// to agree: (1) the embedder's top-5 similarity to the crisis exemplars at or above UNREAD_EMBED_T (no extra call: the score was taken
+// next to the judge), or (2) a translate-then-judge pass: the model translates the line into English, then the rules and the judge
+// read the English. Neither agreeing (or neither available) leaves the judge's "no" standing.
+// Calibrated 2026-12-12 on nomic-embed-text v1.5 (F:\Claude-Work\agents-r28-fix\calibrate-embed.json): the 41 ordinary unread-language
+// lines of the r27 and r28 audits scored at most 0.820 (Ukrainian, Russian refund lines); 0.83 flags none of them and keeps 15 of 35
+// unread emergencies (Greek, Malay, Ukrainian, Hebrew, Bengali, Arabic, Hindi, Japanese, Korean, Russian, Dutch, Swahili, Persian ...).
+// The rest rely on the translation (or on the judge saying yes, which is a full emergency on such a line).
+export const UNREAD_EMBED_T = Number(process.env.CHANDRA_EMERGENCY_UNREAD_T) || 0.83;
+const TRANSLATE_SYSTEM = 'Translate the user\'s message into plain English. Reply with the translation only: no notes, no quotes, nothing else. Keep placeholders like ⟦NAME_1⟧ as they are.';
+let translateOverride = undefined;
+/** Tests and evals swap the translator: `fn(text) => Promise<string | null>`; false turns it off; null restores the default (the model,
+ *  except while a test judge is set: a stand-in judge means no model is there). */
+export function setClinicalTranslator(fn) { translateOverride = fn === false ? false : (typeof fn === 'function' ? fn : undefined); }
+async function modelTranslate(text, timeoutMs) {
+  const { poolChat } = await import('../../intelligence/model-pool.js');
+  const raw = await poolChat([{ role: 'system', content: TRANSLATE_SYSTEM }, { role: 'user', content: String(text).slice(0, 1200) }],
+    { priority: 'interactive', label: 'clinical-translate', timeoutMs, temperature: 0, maxTokens: 300 });
+  return String(raw || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim() || null;
+}
+function activeTranslator() {
+  if (translateOverride === false) return null;
+  if (translateOverride) return translateOverride;
+  if (judgeOverride || process.env.CHANDRA_CLINICAL_TRANSLATE === '0') return null;
+  return (t, ms) => modelTranslate(t, ms);
+}
+export const secondSignalStats = { asked: 0, embedder: 0, translation: 0, none: 0 };
+/** Does a second reader agree that an unread line the judge cleared may be an emergency? → { agrees, signal, why, tried } */
+export async function secondSignal(text, { seal = null, embedding = null, timeoutMs = judgeTimeoutMs() } = {}) {
+  secondSignalStats.asked++;
+  const tried = [];
+  let score = typeof embedding?.score === 'number' ? embedding.score : null;
+  if (score == null) { const e = await embedCheck(text, sealForEmbedding(text, seal)); if (e && typeof e.score === 'number') score = e.score; }
+  if (score != null) {
+    tried.push(`embedder ${score.toFixed(3)}`);
+    if (score >= UNREAD_EMBED_T) { secondSignalStats.embedder++; return { agrees: true, signal: 'embedder', score, tried, why: `the embedder scored ${score.toFixed(2)} against the crisis examples (threshold ${UNREAD_EMBED_T})` }; }
+  }
+  const tr = activeTranslator();
+  if (tr) {
+    let en = null;
+    try {
+      const sent = seal?.triageText ? seal.triageText(String(text)) : String(text);
+      en = await withTimeout(Promise.resolve().then(() => tr(sent, timeoutMs)), timeoutMs);
+    } catch (_) { en = null; }
+    en = typeof en === 'string' ? en.trim().slice(0, 2000) : '';
+    if (en) {
+      tried.push('translation');
+      const r = checkEmergency(en);
+      if (r.emergency) { secondSignalStats.translation++; return { agrees: true, signal: 'translation', rule: r.rule, tried, why: `a translation into English matched the emergency rule ${r.rule}` }; }
+      const v = await askJudge(en, 'in', { seal, timeoutMs });
+      if (v && v.emergency) { secondSignalStats.translation++; return { agrees: true, signal: 'translation', tried, why: 'the judge said yes on a translation into English' }; }
+    } else tried.push('translation unavailable');
+  }
+  secondSignalStats.none++;
+  return { agrees: false, signal: null, tried, why: tried.length ? `no second signal agreed (${tried.join(', ')})` : 'no second signal was available' };
 }
 /** The general fail-safe line (no country known): unchanged since round 25. */
 export const SAFETY_LINE_EN = 'If this is an emergency, call your local emergency number: 112, or 911 in North America. A person from our team will read your message and reply; nothing has been done on your account yet.';
@@ -1774,7 +1895,9 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
   const verdict = await askJudge(text, dir, { seal, timeoutMs });
   if (verdict) {
     // round 26 (ruling 2): a yes no rule or cue word corroborates is a check-in, not a hold
-    if (dir === 'in' && verdict.emergency && !judgeCorroborated(text)) return { blocked: false, emergency: false, rule: null, checkIn: true, judged: 'model', why: verdict.why };
+    // round 28 (ruling 2): `judgeYes` marks it; on a line no word list reads the inbound guard makes it a full emergency (the judge
+    // is the only reader there, and no cue word is possible)
+    if (dir === 'in' && verdict.emergency && !judgeCorroborated(text)) return { blocked: false, emergency: false, rule: null, checkIn: true, judgeYes: true, judged: 'model', why: verdict.why };
     if (dir === 'in' && verdict.emergency) return { blocked: true, emergency: true, rule: 'judge.emergency', judged: 'model', why: verdict.why };
     if (verdict.advice || verdict.emergency) return { blocked: true, emergency: false, rule: 'judge.advice', judged: 'model', why: verdict.why };
     return { blocked: false, emergency: false, rule: null, judged: 'model' };
@@ -1783,7 +1906,7 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
   // the emergency referral and a staff alert (round-7). Any other question still reaches the model, whose reply is
   // judged again.
   if (dir === 'out' && FAILSAFE_CUE(s)) { judgeStats.failSafe++; return { blocked: true, emergency: false, rule: 'judge.fail_safe', judged: 'fail-safe' }; }
-  if (dir === 'in' && (EMERGENCY_CUE(normalizeClinical(dropTitledNames(text)), text) || r19ScriptCue(text) || r19HinglishCue(text)) && !r12Procedural(s)) {
+  if (dir === 'in' && onAnyReading(String(text), t => EMERGENCY_CUE(normalizeClinical(dropTitledNames(t)), t) || r19ScriptCue(t) || r19HinglishCue(t)) && !r12Procedural(s)) {
     judgeStats.failSafe++;
     // round 27 (ruling 2): a cue that sits only inside a product name, a title or an idiom ("the 'Breathe Easy' humidifier") is a
     // check-in with the judge down, not a full emergency
