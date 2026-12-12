@@ -177,19 +177,20 @@ const UNCLEAR = [
 // never removes another word: "refund the broken item" is not a template.
 const tpl = (core, reason) => new RegExp(`^(?:(?:${reason}) )?(?:${core})(?: (?:${reason}))?$`, 'u');
 const A = 'zamountz';   // the amount slot (the customer's amount token is replaced by it; a turn already holding it is no template)
-const EN_SUBJ = String.raw`(?:(?:it|ord|they|the order|my order|this order|the package|my package|the parcel|my parcel|the delivery) )`;
+// cap ruling 1: the subject of a whole-order reason is the order (it, the order, the package), never items ("they", "the item")
+const EN_SUBJ = String.raw`(?:(?:it|ord|the order|my order|this order|the package|my package|the parcel|my parcel|the delivery) )`;
 // the order as English names it: "ord", "my order", "the whole order ord", "my last order" (resolved from the customer's history)
 const EN_ORDER = String.raw`(?:(?:my|the|this) )?(?:(?:whole|entire|last|latest|previous|most recent) )?(?:(?:order|purchase)(?: ord)?|ord)`;
 const EN_AMT_ORDER = String.raw`(?:on|for|from) (?:(?:my|the|this) )?(?:order )?ord`;
 const REASONS = {
-  en: String.raw`(?:(?:because|as|since|cause) )?${EN_SUBJ}?(?:never (?:arrived|came|showed up|turned up|got here)|(?:has|have)nt (?:arrived|come|shown up)|(?:has|have) not arrived|(?:didnt|did not) (?:arrive|come|work|fit)|(?:doesnt|does not) (?:work|fit)|(?:arrived|came) (?:damaged|broken|late)|(?:was|is|were|are) (?:damaged|broken|late|faulty|defective)|(?:was|is) the wrong (?:item|order|size)|i (?:didnt|did not|dont|do not) want it|i never (?:got|received) it)`,
-  es: String.raw`(?:(?:porque|ya que|pues) )?(?:(?:el pedido|mi pedido|el paquete) )?(?:nunca (?:me )?(?:llego|ha llegado)|no (?:me )?(?:llego|ha llegado)|todavia no (?:me )?ha llegado|(?:llego|vino) (?:danado|danada|roto|rota|tarde)|esta (?:danado|danada|roto|rota)|no funciona|(?:era|es) el articulo equivocado)`,
+  en: String.raw`(?:(?:because|as|since|cause) )?${EN_SUBJ}?(?:never (?:arrived|came|showed up|turned up|got here)|(?:has|have)nt (?:arrived|come|shown up)|(?:has|have) not arrived|(?:didnt|did not) (?:arrive|come|work|fit)|(?:doesnt|does not) (?:work|fit)|(?:arrived|came) (?:damaged|broken|late)|(?:was|is|were|are) (?:damaged|broken|late|faulty|defective)|(?:was|is) the wrong order|i (?:didnt|did not|dont|do not) want it|i never (?:got|received) it)`,
+  es: String.raw`(?:(?:porque|ya que|pues) )?(?:(?:el pedido|mi pedido|el paquete) )?(?:nunca (?:me )?(?:llego|ha llegado)|no (?:me )?(?:llego|ha llegado)|todavia no (?:me )?ha llegado|(?:llego|vino) (?:danado|danada|roto|rota|tarde)|esta (?:danado|danada|roto|rota)|no funciona|(?:era|es) el pedido equivocado)`,
   fr: String.raw`(?:(?:car|parce que|parce quelle|parce quil) )?(?:(?:elle|il|la commande|le colis) )?(?:nest jamais arrivee?|jamais arrivee?|nest pas arrivee?|est arrivee? (?:endommagee?|cassee?|en retard)|arrivee? (?:endommagee?|cassee?|en retard)|ne fonctionne pas|je ne lai jamais recue?)`,
   de: String.raw`(?:(?:(?:weil|da) )?(?:(?:sie|die bestellung|das paket|es) )?(?:kam (?:beschadigt|kaputt|zu spat) an|ist (?:nie|nicht) angekommen|nie angekommen|ist (?:beschadigt|kaputt|defekt)(?: angekommen)?|funktioniert nicht|beschadigt|kaputt)|(?:weil|da) (?:sie|die bestellung|das paket|es) (?:nie|nicht|beschadigt|kaputt|zu spat) angekommen ist|(?:weil|da) (?:sie|die bestellung|das paket|es) (?:kaputt|beschadigt|defekt) ist|(?:weil|da) (?:sie|die bestellung|das paket|es) nicht funktioniert)`,
   it: String.raw`(?:(?:perche|poiche) )?(?:(?:e|lordine e|il pacco e|lordine|il pacco) )?(?:arrivat[oa] (?:danneggiat[oa]|rott[oa]|in ritardo)|non e mai arrivat[oa]|mai arrivat[oa]|non e arrivat[oa]|non funziona)`,
   pt: String.raw`(?:(?:porque|pois) )?(?:(?:o pedido|a encomenda) )?(?:chegou (?:danificad[oa]|quebrad[oa]|atrasad[oa])|nunca chegou|nao chegou|ainda nao chegou|nao funciona)`,
-  ru: String.raw`(?:(?:потому что|так как) )?(?:(?:он|она|оно|товар|заказ|посылка) )?(?:сломан|сломана|повреждён|поврежден|повреждена|(?:так и )?не (?:пришёл|пришел|пришла|пришло|дошёл|дошел|дошла|дошло)|пришёл сломанным|пришел сломанным|не работает)`,
-  hi: String.raw`(?:kyunki )?(?:(?:order|saman|item|parcel) )?(?:(?:abhi tak |kabhi )?nahi (?:aaya|aya|mila)|kharab (?:aaya|aya|hai|nikla)|toota (?:hua )?(?:aaya|aya|hai)|late (?:aaya|aya)|kaam nahi karta)`,
+  ru: String.raw`(?:(?:потому что|так как) )?(?:(?:он|она|оно|заказ|посылка) )?(?:сломан|сломана|повреждён|поврежден|повреждена|(?:так и )?не (?:пришёл|пришел|пришла|пришло|дошёл|дошел|дошла|дошло)|пришёл сломанным|пришел сломанным|не работает)`,
+  hi: String.raw`(?:kyunki )?(?:(?:order|parcel) )?(?:(?:abhi tak |kabhi )?nahi (?:aaya|aya|mila)|kharab (?:aaya|aya|hai|nikla)|toota (?:hua )?(?:aaya|aya|hai)|late (?:aaya|aya)|kaam nahi karta)`,
 };
 const WHOLE_CORES = {
   en: [String.raw`(?:(?:can|could|would|will) you |(?:i would like|id like|i want|i need)(?: you)? to |(?:i )?(?:want|need) you to )?(?:issue |process )?refund(?: me)?(?: (?:it all|all of it|everything))?(?: (?:for|on))?(?: ${EN_ORDER})?(?: in full)?`,
@@ -255,8 +256,8 @@ const SUBJ_ORD = {
   de: String.raw`(?:(?:die|meine) )?bestellung ord|(?:(?:das|mein) )?paket ord|ord`,
   it: String.raw`(?:lordine|il mio ordine|il pacco|ordine) ord(?: e)?|ord(?: e)?`,
   pt: String.raw`(?:(?:o|meu|o meu) )?pedido ord|(?:(?:a|minha|a minha) )?encomenda ord|ord`,
-  ru: String.raw`(?:(?:мой|моя) )?(?:заказ|посылка|товар) ord|ord`,
-  hi: String.raw`(?:(?:mera|meri) )?(?:(?:order|parcel|saman) )?ord`,
+  ru: String.raw`(?:(?:мой|моя) )?(?:заказ|посылка) ord|ord`,
+  hi: String.raw`(?:(?:mera|meri) )?(?:(?:order|parcel) )?ord`,
 };
 const REASON_EXTRA = {
   en: String.raw`still (?:hasnt|has not|havent|have not) (?:arrived|come)|(?:hasnt|has not|havent|have not) (?:arrived|come) yet|(?:came|arrived) (?:late|damaged|broken)`,

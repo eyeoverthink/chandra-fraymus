@@ -189,6 +189,10 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   orderCurrency = null, priorRefunds = [], cardCurrencies = null, confirmedCurrency = null } = {}) {
   const agentT = (Array.isArray(agentTexts) ? agentTexts : []).map(x => String(x ?? '')).filter(Boolean).slice(-20);
   const T0 = norm(turns);
+  // cap ruling 2: tool / agent / model turns are never customer words (norm leaves them out of everything, conformance included);
+  // the amounts they mention are kept only to compare: such an amount is never the refund amount
+  const modelAmounts = (Array.isArray(turns) ? turns : []).filter(t => t && typeof t === 'object' && MODEL_ORIGIN.has(String(t.origin || '')))
+    .flatMap(t => customerAmounts(foldDigits(String(t.text ?? t.content ?? '').slice(0, 4000))).amounts);
   const rawCount = Array.isArray(turns) ? turns.length : turns == null ? 0 : 1;
   const T = T0.map(t => t.text);
   const own = T0.map(t => ownWords(t.text, agentT));
@@ -287,6 +291,10 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   // round 20, fourth fix round (ruling 1): the refund rule is whole-thread template conformance; there is no modifier word list.
   if (act === 'refund') {
     for (const r of conf.reasons) reasons.push(r);
+    // cap ruling 2: an amount only in a tool / agent turn that differs from the customer's (or the customer asked for the whole order)
+    const custAmt = conf.ok ? conf.request.amount : null;
+    const odd = modelAmounts.filter(a => custAmt == null || Math.abs(a - custAmt) >= 0.005);
+    if (odd.length) reasons.push(`a tool or agent message names ${[...new Set(odd)].join(' / ')}, which is not the customer's amount (${custAmt ?? 'the whole order'}): only the customer's own words set the amount`);
     if (conf.ok) {
       const req = conf.request;
       if (req.amount != null) {

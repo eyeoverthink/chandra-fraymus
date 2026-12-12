@@ -30,7 +30,7 @@ test('r20 whole order: a request that names anything besides the whole order nev
 
 const WHOLE = [
   'refund ORD-1001', 'please refund ORD-1001, it never arrived', 'full refund for ORD-1001 please, it arrived damaged',
-  "I'd like a refund for order ORD-1001.", 'Can I get my money back for ORD-1001?', 'refund the whole order ORD-1001, it was the wrong item',
+  "I'd like a refund for order ORD-1001.", 'Can I get my money back for ORD-1001?', 'refund the whole order ORD-1001, it was the wrong order' /* cap ruling 1 */,
   'refund ORD-1001, it came late', 'hi, could you refund ORD-1001? it arrived broken. thanks!', 'it does not work, refund ORD-1001',
   "refund ORD-1001, it didn't fit", 'refund ORD-1001 I did not want it', 'reembolso completo del pedido ORD-1001 por favor, llegó dañado',
   'remboursez la commande ORD-1001 s’il vous plaît, arrivée cassée', 'bitte erstatten Sie die ganze Bestellung ORD-1001, sie kam beschädigt an', 'ORD-1001 ka refund kar do please',

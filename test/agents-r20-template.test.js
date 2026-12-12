@@ -27,7 +27,7 @@ test('r20 template: anything outside a whole-order sentence template goes to a p
 
 const PLAIN = [
   'refund ORD-1001', 'please refund ORD-1001', 'refund my whole order ORD-1001', 'I want a full refund for ORD-1001', 'I want a refund for ORD-1001 because it never arrived',
-  'refund ORD-1001, it arrived damaged', 'refund ORD-1001 since it was the wrong item', 'hi, can you refund ORD-1001? it came late. thanks',
+  'refund ORD-1001, it arrived damaged', 'refund ORD-1001 since it was the wrong order' /* cap ruling 1: an item reason is held */, 'hi, can you refund ORD-1001? it came late. thanks',
   'quiero un reembolso del pedido ORD-1001, llegó dañado', 'reembolsen el pedido ORD-1001 por favor', 'je voudrais un remboursement pour la commande ORD-1001',
   "remboursez la commande ORD-1001 s'il vous plaît", 'bitte erstatten Sie die Bestellung ORD-1001', 'ich möchte eine Rückerstattung für die Bestellung ORD-1001',
   "vorrei il rimborso dell'ordine ORD-1001, è arrivato danneggiato", "rimborsatemi l'ordine ORD-1001", 'quero o reembolso do pedido ORD-1001', 'reembolsem o pedido ORD-1001 por favor',
