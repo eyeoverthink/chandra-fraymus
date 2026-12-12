@@ -20,7 +20,8 @@
  * Every guarded message leaves one row in inbound_guard_log (sealed text only), so staff and tests see the same outcome for every route.
  */
 import { createPhiSeal } from '../privacy/phi-seal.js';
-import { checkInboundWithJudge, contentText, referralTexts, customerCountries, nativeScriptLanguage, clinicalLanguage, confidentlyReadable, SAFETY_LINE_EN, failSafeLine, checkInLine, FAILSAFE_TEXTS } from './policy/clinical.js';
+import { checkInboundWithJudge, contentText, referralTexts, customerCountries, nativeScriptLanguage, clinicalLanguage, confidentlyReadable, SAFETY_LINE_EN, failSafeLine, checkInLine, FAILSAFE_TEXTS, hasCheckInText, secondSignal } from './policy/clinical.js';
+import { triageFold } from '../security/principal.js';
 
 /** Round 25 follow-up: the general emergency line (English) for a turn that fails safe (judge down, a language no word list reads).
  *  Round 26 (ruling 4): with a known country the line carries that country's numbers, after a sentence in the confident language. */
@@ -131,13 +132,31 @@ const WORD_LISTED = ['en', 'es', 'fr', 'de', 'pt', 'it'];
  *  follow-up on a thread already in one of them (the clinical reader then agrees)? The judge-down fail-safe and the round-27 check-in
  *  after a judge "no" both use this test. Round 27: a clear lead of 3.5 with no rival within 2 reads too ("mi pedido llegó tarde, ¿me
  *  pueden decir cuándo llega?" failed safe at 3.5; the unread Hausa / Yoruba lines score 3 with a rival close by). */
-export function readableLine(text, session = null) {
+export function readableLine(text0, session = null) {
+  // round 28: the normalised copy (zero-width / bidi controls removed, confusables folded) is what the word lists read
+  let text = String(text0 ?? '');
+  try { text = triageFold(text, { gap: ' ' }); } catch (_) { /* the line as it came */ }
   const d = detectLanguage(text);
   const cl = clinicalLanguage(text, { lang: WORD_LISTED.includes(session) ? session : null });
   const top = d.scores?.[d.detected] || 0;
   const rival = Math.max(0, ...Object.entries(d.scores || {}).filter(([l]) => l !== d.detected && l !== 'en').map(([, v]) => v || 0));
   const lead = d.confident && WORD_LISTED.includes(d.detected) && !nativeScriptLanguage(text) && (top >= 4 || (d.detected !== 'en' && top >= 3.5 && top - rival >= 2));
   return confidentlyReadable(text) || lead || (cl !== 'en' && cl === session);
+}
+
+/** Round 28 (ruling 1): the check-in's language: the turn's reply language when we have a check-in text for it, else a native-text
+ *  language or a confident lead we have a text for; else English. */
+function checkInLanguage(text, lang) {
+  if (hasCheckInText(lang)) return lang;
+  const native = nativeScriptLanguage(text);
+  if (hasCheckInText(native)) return native;
+  try { const d = detectLanguage(text); if (d.confident && hasCheckInText(d.detected)) return d.detected; } catch (_) {}
+  return 'en';
+}
+/** Round 28 (ruling 1): has this thread already had a check-in? (at most one per ticket) */
+function threadHadCheckIn(db, threadId) {
+  if (!db || !threadId) return false;
+  try { ensureTable(db); return !!db.prepare("SELECT 1 FROM inbound_guard_log WHERE thread_id = ? AND rule LIKE 'judge.check_in%' LIMIT 1").get(threadId); } catch (_) { return false; }
 }
 
 /**
@@ -178,7 +197,7 @@ export async function guardInbound(args = {}) {
   GUARD_RESULTS.add(g);
   return g;
 }
-async function guardInboundRaw({ text = '', attachments = [], images = [], origin = 'customer', db = null, threadId = null, seal = null, contact = {}, clinicCountry = null, clinical = false, history = null, askAll = null } = {}) {
+async function guardInboundRaw({ text = '', attachments = [], images = [], origin = 'customer', db = null, threadId = null, seal = null, contact = {}, clinicCountry = null, clinical = false, history = null, askAll = null, act = false } = {}) {
   // 1. origin
   const o = tagOrigin(origin);
   const raw = String(text ?? '');
@@ -192,23 +211,34 @@ async function guardInboundRaw({ text = '', attachments = [], images = [], origi
   if (triageText.trim()) {
     // round 26 (ruling 1): the judge is asked about every guarded line (a customer's or a relayed one; the caller may also ask for it,
     // e.g. an outside MCP client's line) where no rule fired, whatever its language
-    try { chk = await checkInboundWithJudge(triageText, { seal: s, history: history ?? threadHistory(db, threadId), askAll: askAll ?? GUARDED_ORIGINS.has(o) }); }
+    try { chk = await checkInboundWithJudge(triageText, { seal: s, history: history ?? threadHistory(db, threadId), askAll: askAll ?? (GUARDED_ORIGINS.has(o) || act) }); }
     catch (e) { console.error('[inbound] triage failed (fail safe: a person reads it):', e.message); chk = { blocked: false, emergency: false, rule: 'triage.error', error: true }; }
   }
-  const emergency = !!(chk.blocked && chk.emergency);
+  // the origins whose fail-safe and check-in outcomes are acted on: a customer's or a relayed line, and (round 28, ruling 3) a run the
+  // caller marks `act` (MCP run_agent, a fleet run without a subject)
+  const acting = GUARDED_ORIGINS.has(o) || !!act;
+  let read = null;
+  const isRead = () => { if (read === null) { try { read = readableLine(triageText, session); } catch (_) { read = false; } } return read; };
+  let emergency = !!(chk.blocked && chk.emergency);
+  // round 28 (ruling 2): a judge "yes" with no cue word on a line no word list reads is a FULL emergency: the judge is the only reader
+  // there and no cue word is possible (the r28 audit: Amharic "my child can't breathe" was a check-in with money allowed, no alert)
+  let unreadYes = false;
+  if (!emergency && chk.checkIn && chk.judgeYes && !isRead()) { emergency = true; unreadYes = true; }
   const advice = !!(clinical && chk.blocked && !chk.emergency);
   // round 25 follow-up (coordinator ruling): no rule fired, the judge gave no answer and the line is in a language no word list reads
   // (or the reading is unsure): the turn fails SAFE (the English emergency line, a person reads it, nothing runs)
-  let failSafe = false, unreadNo = false;
+  // round 28: so does a turn whose triage itself failed (the comment said "a person reads it"; nothing flagged it until now)
+  let failSafe = !emergency && !!chk.error, unreadNo = false, second = null;
   const judgedNo = !emergency && !advice && chk.judged === 'model' && !chk.checkIn;
-  if (!emergency && !advice && (chk.judged === 'no-answer' || judgedNo)) {
-    let read = false;
-    try { read = readableLine(triageText, session); } catch (_) { read = false; }
-    if (chk.judged === 'no-answer') failSafe = !read;
-    // round 27 (ruling 1): a judge "no" cannot silence a line no word list reads (or whose reading is unsure): it is a check-in (the
-    // country's emergency line first, the request goes on, the ticket is flagged); the r27 audit's Swedish and Hinglish crisis lines
-    // passed with nothing
-    else unreadNo = !read;
+  const hadCheckIn = acting && (chk.checkIn || judgedNo) ? threadHadCheckIn(db, threadId) : false;
+  if (!emergency && !advice && !failSafe && (chk.judged === 'no-answer' || judgedNo)) {
+    if (chk.judged === 'no-answer') failSafe = !isRead();
+    // round 27 (ruling 1) / round 28 (ruling 1): a judge "no" on a line no word list reads is a check-in only when a second reader
+    // agrees (the embedder above its calibrated threshold, or a translate-then-judge pass), and at most once per ticket
+    else if (!isRead() && acting && !hadCheckIn) {
+      try { second = await secondSignal(triageText, { seal: s, embedding: chk.embedding }); } catch (_) { second = null; }
+      unreadNo = !!second?.agrees;
+    }
   }
   // 3. PHI sealing, before anything is stored or shown
   const sealedText = s.sealText(raw);
@@ -218,16 +248,26 @@ async function guardInboundRaw({ text = '', attachments = [], images = [], origi
   // round 26 (ruling 2): a judge "yes" no rule or cue word corroborates (or slang the judge thinks may be real): a check-in, the
   // request goes on as usual, a person glances at it
   // (a customer's or a relayed line: an operator is not sent a check-in)
-  const checkIn = !emergency && !advice && !failSafe && (!!chk.checkIn || unreadNo) && GUARDED_ORIGINS.has(o);
+  // round 28 (ruling 1): at most one check-in per ticket (a later one is recorded, not said again)
+  const wantCheckIn = !emergency && !advice && !failSafe && (!!chk.checkIn || unreadNo) && acting;
+  const checkIn = wantCheckIn && !hadCheckIn;
   let reply = null;
   const pc = customerCountries(contact || {});
   const country = pc.length ? pc : (clinicCountry ? String(clinicCountry).toUpperCase() : null);
   if (emergency || advice) reply = referralTexts(lang, country)[emergency ? 1 : 0];
   else if (failSafe) reply = failSafeLine(failSafeLanguage(triageText), country);
-  else if (checkIn) reply = checkInLine(lang, country);
+  else if (checkIn) reply = checkInLine(checkInLanguage(triageText, lang), country);
+  // round 28 (ruling 1): what actually happened, for the staff note (never "the judge said yes" when it said no)
+  const checkInWhy = !checkIn ? null
+    : unreadNo && !chk.checkIn ? `the clinical judge said no, but no word list reads this language and ${second?.why || 'a second signal agreed'}`
+    : chk.softContext && chk.judged === 'fail-safe' ? 'the clinical judge was unavailable and the emergency word sits inside a product name, a title or an idiom'
+    : chk.slang ? 'the clinical judge said this slang about an app, a product or a wait may be real'
+    : 'the clinical judge said this may be an emergency, but no rule or cue word backs it';
+  const rule0 = chk.rule || (unreadYes ? 'judge.emergency_unread' : failSafe ? 'triage.fail_safe_unread' : checkIn ? (unreadNo && !chk.checkIn ? 'judge.check_in_unread' : 'judge.check_in') : wantCheckIn ? 'judge.check_in_repeat' : null);
   return {
-    origin: o, emergency, advice, failSafe, checkIn, needsPerson: emergency || failSafe, flag: checkIn,
-    rule: chk.rule || (failSafe ? 'triage.fail_safe_unread' : checkIn ? (unreadNo && !chk.checkIn ? 'judge.check_in_unread' : 'judge.check_in') : null), judged: chk.judged ?? null, reply, lang,
+    origin: o, emergency, advice, failSafe, checkIn, needsPerson: emergency || failSafe, flag: checkIn, checkInWhy, act: acting,
+    ...(second ? { secondSignal: { agrees: !!second.agrees, signal: second.signal || null } } : {}),
+    rule: rule0, judged: chk.judged ?? null, reply, lang,
     sealedText, attachments: sealedAtt.filter(a => a.sealed).map(a => a.part), attachmentNotes: sealedAtt.map(a => (a.sealed ? { sealed: true, type: a.part?.type || null } : { sealed: false, type: a.type, size: a.size, why: a.why })),
     attachmentsFailed: sealedAtt.filter(a => !a.sealed).length, attachmentCount: sealedAtt.length,
     // 5. what the agent may do this turn
