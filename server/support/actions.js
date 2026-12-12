@@ -115,7 +115,13 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
     return ev;
   }
 
+  // round 20, fifth round (REVIEW4 ruling 1): a refund in flight carries its order and amount, so another process sees it
+  for (const [col, type] of [['order_id', 'TEXT'], ['amount', 'REAL']]) if (!db.prepare('PRAGMA table_info(support_idempotency)').all().some(c => c.name === col)) db.exec(`ALTER TABLE support_idempotency ADD COLUMN ${col} ${type}`);
   const getKey = k => db.prepare('SELECT * FROM support_idempotency WHERE key = ?').get(k);
+  const markInFlight = (k, orderId, amount) => db.prepare('UPDATE support_idempotency SET order_id = ?, amount = ? WHERE key = ?').run(String(orderId || '').trim().toUpperCase(), amount == null ? null : Number(amount), k);
+  /** Refunds on this order that another call has started and not finished (status pending / unknown): [{ amount, inFlight }]. */
+  const inFlight = (orderId, key) => db.prepare("SELECT amount FROM support_idempotency WHERE action = 'refund' AND order_id = ? AND key <> ? AND status IN ('pending', 'unknown')")
+    .all(String(orderId || '').trim().toUpperCase(), key).map(r => ({ amount: Number(r.amount) > 0 ? Number(r.amount) : 0.01, inFlight: true }));
   const putKey = (k, action, argsSha, status, result = null) => db.prepare(`INSERT INTO support_idempotency (key, action, args_sha, status, result, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET status = excluded.status, result = excluded.result, updated_at = excluded.updated_at`).run(k, action, argsSha, status, result ? JSON.stringify(result) : null, clock(), clock());
 
@@ -168,7 +174,7 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
    * `customerId`: the verified customer of the session (never the model's or the message's word for it).
    */
   function perform(action, args, opts = {}) { return serial(() => performNow(action, args, opts)); }
-  async function performNow(action, args, { idempotencyKey = null, approvedBy = null, customerId = null, threadRef = null } = {}) {
+  async function performNow(action, args, { idempotencyKey = null, approvedBy = null, customerId = null, threadRef = null, regate = null, seenPrior = null } = {}) {
     if (!['refund', 'cancel'].includes(action)) return { executed: false, error: `unknown action ${action}` };
     const a = normArgs(action, args), argsSha = sha({ action, ...a });
     const key = String(idempotencyKey || `auto:${argsSha}`).slice(0, 200);
@@ -208,7 +214,21 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
     if (own.needsApproval && ev.decision === 'allow') ev = { ...ev, decision: 'needs_approval', reasons: [own.needsApproval] };
     if (ev.decision === 'deny') { const out = { executed: false, decision: 'deny', reasons: ev.reasons, action, orderId: a.orderId }; putKey(key, action, argsSha, 'denied', out); return out; }
     if (ev.decision === 'needs_approval' && !human) return { executed: false, needsApproval: true, decision: 'needs_approval', reasons: ev.reasons, action, orderId: a.orderId, ...(ev.amount != null ? { amount: ev.amount } : {}) };
-    putKey(key, action, argsSha, 'pending');
+    // round 20, fifth round (REVIEW4 ruling 1): THE ORDER'S LOCK. Calls run one at a time here (serial), and the claim below is one
+    // IMMEDIATE SQLite transaction (the database write lock, so another process waits too). Inside it the refunds already run AND
+    // the ones in flight on this order are read again, the money gate is re-run with them (regate), and only then is this call
+    // marked in flight. A refund that waited behind another sees it and goes to a person; nothing is stored for it, so a person can
+    // still approve it later.
+    if (action === 'refund') {
+      const stop = db.transaction(() => {
+        const fresh = [...refundsOnOrder(a.orderId), ...inFlight(a.orderId, key)];
+        if (Array.isArray(seenPrior) && fresh.length > seenPrior.length) return { reasons: [`another refund on order ${a.orderId} ran or started while this one waited (${fresh.map(r => Number(r.amount).toFixed(2)).join(' + ')}): a person checks it`] };
+        if (typeof regate === 'function') { const g = regate(fresh); if (!g || !g.allow) return { reasons: g?.reasons?.length ? g.reasons : ['the money gate did not clear it inside the order lock'], withdrawn: !!g?.withdrawn }; }
+        putKey(key, action, argsSha, 'pending'); markInFlight(key, a.orderId, ev.amount);
+        return null;
+      }).immediate();
+      if (stop) return { executed: false, needsApproval: !stop.withdrawn, decision: stop.withdrawn ? 'deny' : 'needs_approval', withdrawn: !!stop.withdrawn, regated: true, reasons: stop.reasons, action, orderId: a.orderId };
+    } else putKey(key, action, argsSha, 'pending');
     let ref;
     try { ref = action === 'refund' ? await backend.refund(a.orderId, ev.amount, { idempotencyKey: key }) : await backend.cancel(a.orderId, { idempotencyKey: key }); }
     catch (e) { putKey(key, action, argsSha, 'unknown'); return { executed: false, unknown: true, error: `the store did not confirm (${e.message}); retry with the same key to reconcile`, action, orderId: a.orderId }; }
@@ -339,8 +359,8 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
     // round-19 review: ONE money gate for every path. Without a person, the call runs only when the customer asked for this action
     // and this amount / order in their own words (whole conversation) and took nothing back; a person's approval re-checks at
     // execution: a withdrawal never runs, any other doubt runs only with the amount confirmed (ctx.confirmedAmount)
-    const gated = (action, args, ctx) => moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns: turnsOf(ctx), agentTexts: ctx?.agentTexts || [], cardCreatedAt: ctx?.cardCreatedAt ?? null, remaining: remainingFor(args?.orderId), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, confirmedAmount: ctx?.confirmedAmount ?? null,
-      orderCurrency: currencyFor(args?.orderId), priorRefunds: action === 'refund' ? priorFor(args?.orderId, ctx) : [], cardCurrencies: ctx?.cardCurrencies ?? null, confirmedCurrency: ctx?.confirmedCurrency ?? null });
+    const gated = (action, args, ctx, prior = undefined) => moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns: turnsOf(ctx), agentTexts: ctx?.agentTexts || [], cardCreatedAt: ctx?.cardCreatedAt ?? null, remaining: remainingFor(args?.orderId), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, confirmedAmount: ctx?.confirmedAmount ?? null,
+      orderCurrency: currencyFor(args?.orderId), priorRefunds: action === 'refund' ? (prior ?? priorFor(args?.orderId, ctx)) : [], cardCurrencies: ctx?.cardCurrencies ?? null, confirmedCurrency: ctx?.confirmedCurrency ?? null });
     const held = (action, args, g) => ({ executed: false, needsApproval: !g.withdrawn, decision: g.withdrawn ? 'deny' : 'needs_approval', withdrawn: g.withdrawn, reasons: g.reasons,
       error: `not run: ${g.reopened ? 'the customer wrote again after the card was raised' : g.withdrawn ? 'the customer took it back' : 'held for a person'} (${g.reasons.join('; ')})${g.withdrawn ? '' : '. A person must approve it and confirm the amount.'}`, customerTurns: g.shown, action, orderId: args?.orderId });
     tools.push({ name: 'support.refund', group: 'support', risk: 'medium',   // approval decided by approvalWhen (risk 'approval' would ask for every call)
@@ -351,9 +371,13 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
       approvalCard: (args, ctx = {}) => moneyCard('refund', args, turnsOf(ctx), remainingFor(args?.orderId), ctx.agentTexts || [], { ...ctx, orderCurrency: currencyFor(args?.orderId), priorRefunds: priorFor(args?.orderId, ctx) }),
       execute: async ({ args }, ctx) => {
         if (!verifiedCustomer(ctx) && ctx?.approvedBy !== 'human') return actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: null, customerId: null });   // refuses: verify first
-        const g = gated('refund', args, ctx);
+        const seen = priorFor(args?.orderId, ctx);
+        const g = gated('refund', args, ctx, seen);
         if (!g.allow) return held('refund', args, g);
-        return actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx), threadRef: threadOf(ctx) });
+        // round 20, fifth round: the gate runs again inside the order's lock with the refunds read there (regate)
+        const r = await actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx), threadRef: threadOf(ctx),
+          seenPrior: seen, regate: prior => gated('refund', args, ctx, prior) });
+        return r.regated ? { ...r, error: `not run: held for a person (${r.reasons.join('; ')}). A person must approve it and confirm the amount.` } : r;
       } });
     tools.push({ name: 'support.cancel_order', group: 'support', risk: 'medium',
       approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('cancel', args).decision === 'needs_approval' || !gated('cancel', args, { ...ctx, approvedBy: null }).allow,
