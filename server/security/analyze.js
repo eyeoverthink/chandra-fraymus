@@ -1343,6 +1343,7 @@ export function analyzeSource(relPath, text, opts = {}) {
   // round 26 (ruling 3): a literal built from pieces is still a literal. Concatenation ('a' + 'b'), template literals
   // whose ${...} parts fold, numbers and names this file declares as such (a short const chain) fold to one string.
   const declRhs = (name) => { for (const d of code.matchAll(new RegExp(String.raw`\b(?:const|let|var)\s+${name.replace(/\$/g, '\\$')}\s*(?::[^=;\n]+)?=\s*([^;\n]+)`, 'g'))) { if (!mask[d.index]) return { rhs: d[1], at: d.index }; } return null; };
+  let foldPieces = 0;                                              // top-level '+' joins and folded ${...} parts seen
   const foldConst = (expr0, depth = 0) => {
     const expr = String(expr0).trim().replace(/^\((.*)\)$/s, '$1').trim();
     if (!expr || depth > 4 || expr.length > 600) return null;
@@ -1352,7 +1353,7 @@ export function analyzeSource(relPath, text, opts = {}) {
       if (q) { if (c === '\\') { i++; continue; } if (q === '`' && c === '$' && expr[i + 1] === '{') { d++; i++; continue; } if (c === '}' && d && q === '`') { d--; continue; } if (c === q && !d) q = null; continue; }
       if (c === '"' || c === "'" || c === '`') { q = c; continue; }
       if (c === '(' || c === '[' || c === '{') d++; else if (c === ')' || c === ']' || c === '}') d--;
-      else if (c === '+' && d === 0) { parts.push(expr.slice(s, i)); s = i + 1; }
+      else if (c === '+' && d === 0) { parts.push(expr.slice(s, i)); s = i + 1; foldPieces++; }
     }
     parts.push(expr.slice(s));
     let out = '';
@@ -1365,7 +1366,7 @@ export function analyzeSource(relPath, text, opts = {}) {
         for (let k = rest.indexOf('${'); k >= 0; k = rest.indexOf('${')) {
           let e = k + 2, dd = 1; for (; e < rest.length && dd; e++) { if (rest[e] === '{') dd++; else if (rest[e] === '}') dd--; }
           const inner = foldConst(rest.slice(k + 2, e - 1), depth + 1); if (inner == null) return null;
-          t += rest.slice(0, k) + inner; rest = rest.slice(e);
+          t += rest.slice(0, k) + inner; rest = rest.slice(e); foldPieces++;
         }
         out += t + rest;
       } else if (/^\d+(?:\.\d+)?$/.test(p)) out += p;
@@ -1393,7 +1394,8 @@ export function analyzeSource(relPath, text, opts = {}) {
   // value, or a value that itself reads as a key ('...-signing-key-...', '...secret...') with digits or high entropy
   for (const d of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]+)/g)) {
     if (mask[d.index] || !/\+|`[^`]*\$\{/.test(d[2])) continue;
-    const v = foldConst(d[2]); if (!v || v.length < 16 || /\s/.test(v) || PLACEHOLDER.test(v) || /^(?:https?:|\/|\.\/)/.test(v)) continue;
+    foldPieces = 0;
+    const v = foldConst(d[2]); if (!v || !foldPieces || v.length < 16 || /\s/.test(v) || PLACEHOLDER.test(v) || /^(?:https?:|\/|\.\/)/.test(v)) continue;
     const ent = shannonEntropy(v);
     const named = SECRET_NAME.test(d[1]) && !/(?:^|[_.-])(?:path|file|dir|url|uri|header|name|label|type|field|key[_-]?name|env|id)$/i.test(d[1]);
     if (named && ent >= (/^[A-Fa-f0-9]+$/.test(v) ? 3.0 : 3.6)) { push('js/high-entropy-secret', d.index, `High-entropy literal (${ent.toFixed(1)} bits/char) built from pieces and assigned to "${d[1]}".`); continue; }
@@ -2592,7 +2594,15 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
       for (const m of bflat.matchAll(/\b(?:res|ctx|reply|response)\s*\.\s*[A-Za-z_$]/g)) target = m.index;
       const after = (c) => (target > c.end ? target : bflat.length - 1);
       selfGated = checks.find(c => (c.throws ? throwGates(body, bflat, c.pos, after(c)) : boolGates(body, bflat, c.pos, c.end, after(c)))) || null;
-      if (!selfGated) ignored = checks[0];
+      // a check whose result is the answer (`res.json({ ok: await bcrypt.compare(...) })`, or a name holding it that the
+      // answer sends) is a yes/no endpoint, not an ignored check
+      const answers = (c) => {
+        const st = exprContext(bflat, c.pos).start, en = statementEnd(bflat, c.pos);
+        const stmt = bflat.slice(st, en + 1);
+        if (/\b(?:res|ctx|reply|response)\s*\.|\breturn\b/.test(stmt)) return true;
+        return assignedNames(stmt).some(nm => [...bflat.slice(en).matchAll(new RegExp(String.raw`[^;{}]*(?<![\w$.])${nm.replace(/\$/g, '\\$')}(?![\w$])[^;{}]*`, 'g'))].some(x => /\b(?:res|ctx|reply|response)\s*\.\s*(?:json|send|end|body|write|render)\b|\breturn\b/.test(x[0]) && !/\bif\s*\(/.test(x[0])));
+      };
+      if (!selfGated && !checks.some(answers)) ignored = checks[0];
     }
     const readsData = !issue && !!ignored && (dataReads(text, constOf).touches || PHI_DATA.test(text));
     const v = { issue, verify: gating || selfGated || verify, unawaited, ungated: !!(issue && verify && !gating), selfGated,
