@@ -88,7 +88,7 @@ export function installSecurityRoutes(app) {
   app.post('/api/security/findings/public-entries/approve', route((req, res) => {
     if (!req.body?.root || !req.body?.id) return res.status(400).json({ error: 'send { root, id, note }' });
     const actor = adminActor(req);
-    const d = approvePublicEntry(String(req.body.root), { id: String(req.body.id), note: req.body?.note }, { by: actor.principal, via: actor.via });
+    const d = approvePublicEntry(String(req.body.root), { id: String(req.body.id), note: req.body?.note }, { by: actor.principal, via: actor.via, mintChain: actor.mintChain || [] });
     res.locals.auditDetail = { action: 'public-entry.approve', root: String(req.body.root), entry: d.id, method: d.method, path: d.path, approvedBy: d.approvedBy, approved: d.approved };
     res.status(201).json(d);
   }));
@@ -98,7 +98,7 @@ export function installSecurityRoutes(app) {
   }));
   app.post('/api/security/findings/:fp/status', route((req, res) => {
     const actor = adminActor(req);
-    const f = setFindingStatus(req.params.fp, { status: req.body?.status, note: req.body?.note }, { by: actor.principal, via: actor.via });
+    const f = setFindingStatus(req.params.fp, { status: req.body?.status, note: req.body?.note }, { by: actor.principal, via: actor.via, mintChain: actor.mintChain || [] });
     res.locals.auditDetail = { fingerprint: f.fingerprint, rule: f.ruleId, file: f.file, line: f.line, from: f.previous, to: f.status, review: f.reviewState };
     res.json(f);
   }));

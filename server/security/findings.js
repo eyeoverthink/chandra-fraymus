@@ -58,7 +58,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS scan_public_entry_approval_resets (root TEXT
   note TEXT, at INTEGER NOT NULL, bind TEXT, reset_at INTEGER NOT NULL, reset_scan TEXT, reset_why TEXT NOT NULL)`);
 // round 26 (ruling 2): a person's triage of a route finding is bound to that route's code too (bind_hash: the entry's
 // hash in the last scan; status_bind: the hash when the person decided)
-for (const col of ['bind_hash TEXT', 'status_bind TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
+for (const col of ['bind_hash TEXT', 'status_bind TEXT', 'status_minted TEXT', 'confirmed_minted TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
+try { db.exec('ALTER TABLE scan_public_entry_approvals ADD COLUMN minted_chain TEXT'); } catch { /* already there */ }
 export const ROUTE_CHANGED = 'the route changed since approval';
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
@@ -79,7 +80,10 @@ const NEEDS_REASON = new Set(['accepted_risk', 'false_positive']);
 const BURY = NEEDS_REASON;
 const SERIOUS = new Set(['critical', 'high']);
 
-import { IGNORABLE, nameSkeleton, canonicalPrincipal, isNamedPrincipal } from './principal.js';
+import { IGNORABLE, nameSkeleton, canonicalPrincipal, isNamedPrincipal, signOffConflict } from './principal.js';
+// round 27 (ruling 1): the minting chain of the token each sign-off was made with (JSON list of user ids)
+const chainText = (c) => (Array.isArray(c) && c.length ? JSON.stringify(c.slice(0, 16).map(x => String(x).slice(0, 120))) : null);
+const chainOf = (j) => { try { const a = JSON.parse(j || '[]'); return Array.isArray(a) ? a.map(String) : []; } catch { return []; } };
 export { nameSkeleton, canonicalPrincipal, isNamedPrincipal };
 /**
  * Round 25 (ruling 4): whose inventory fetches these are. Two names count as the same person only when their confusable
@@ -333,11 +337,11 @@ export function getScanFinding(fp) {
  * review". The same status from a DIFFERENT admin confirms it; the same admin again is refused. The shared local
  * identity (local-operator) is one person, so it cannot confirm its own request. Every step is an event.
  */
-export function setFindingStatus(fp, { status, note = null } = {}, { by, via = null, at = now() } = {}) {
+export function setFindingStatus(fp, { status, note = null } = {}, { by, via = null, at = now(), mintChain = [] } = {}) {
   const s = String(status || '');
   if (!STATUS_IDS.includes(s)) throw err(`status must be one of ${STATUS_IDS.join(', ')}`);
   if (note != null && String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
-  const cur = db.prepare('SELECT status, severity, original_severity, review_state, status_by, present, bind_hash FROM scan_findings WHERE fingerprint = ?').get(String(fp));
+  const cur = db.prepare('SELECT status, severity, original_severity, review_state, status_by, present, bind_hash, status_minted FROM scan_findings WHERE fingerprint = ?').get(String(fp));
   if (!cur) throw err('no such finding', 404);
   const n = note == null ? '' : String(note).trim();
   // round 19: "not present only because a sanitizer was added" needs the two-admin path at any severity
@@ -354,14 +358,17 @@ export function setFindingStatus(fp, { status, note = null } = {}, { by, via = n
       const label = FINDING_STATUSES.find(x => x.id === s).label;
       if (!isNamedPrincipal(who)) throw err(`a ${cur.original_severity || cur.severity} finding needs a second, NAMED admin to confirm "${label}": "${who}" is the shared local identity (the page, the operator secret and default tokens are all one principal). It stays pending and counted until a different named admin confirms.`, 409);
       if (canonicalPrincipal(who) === canonicalPrincipal(cur.status_by)) throw err(`a ${cur.original_severity || cur.severity} finding needs a second, different named admin to confirm "${label}"; ${who} asked for it already`, 409);
+      // round 27 (ruling 1): and an independent one: not a person whose token the first minted, nor the reverse
+      const why = signOffConflict(cur.status_by, chainOf(cur.status_minted), who, mintChain);
+      if (why) throw err(`a ${cur.original_severity || cur.severity} finding needs a second, independent named admin to confirm "${label}": ${why}`, 409);
       db.prepare("UPDATE scan_findings SET review_state = 'confirmed', confirmed_by = ?, confirmed_via = ?, confirmed_at = ?, confirm_note = ? WHERE fingerprint = ?").run(who, via, at, n, String(fp));
       event(String(fp), cur.status, s, `confirmed by a second reviewer (${who}): ${n}`, who, via, at);
       return;
     }
     if (needsSecond && cur.status === s && cur.review_state === 'confirmed') { event(String(fp), cur.status, s, `note added: ${n}`, who, via, at); return; }
     const review = needsSecond ? 'pending' : null;
-    db.prepare('UPDATE scan_findings SET status = ?, status_note = ?, status_by = ?, status_via = ?, status_at = ?, review_state = ?, confirmed_by = NULL, confirmed_via = NULL, confirmed_at = NULL, confirm_note = NULL, status_bind = ? WHERE fingerprint = ?')
-      .run(s, n || null, who, via, at, review, cur.bind_hash ?? null, String(fp));
+    db.prepare('UPDATE scan_findings SET status = ?, status_note = ?, status_by = ?, status_via = ?, status_at = ?, review_state = ?, confirmed_by = NULL, confirmed_via = NULL, confirmed_at = NULL, confirm_note = NULL, status_bind = ?, status_minted = ? WHERE fingerprint = ?')
+      .run(s, n || null, who, via, at, review, cur.bind_hash ?? null, chainText(mintChain), String(fp));
     event(String(fp), cur.status, s, needsSecond ? `${n} (${PENDING_LABEL}: ${s === 'fixed' ? 'a rescan that covers the file, or ' : ''}a different named admin must confirm before it leaves the open count)` : (n || null), who, via, at);
   })();
   return { ...getScanFinding(fp), previous: cur.status };
@@ -471,7 +478,7 @@ function resetStaleApprovals(rootN, cov, scanId, at) {
  * refused (409), and a reason of at least 20 real characters is required (400). The declaration must be in the last
  * scan (404 otherwise). Round 26 (ruling 2): the approval is for the code the last scan saw (its `bind`).
  */
-export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at = now() } = {}) {
+export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at = now(), mintChain = [] } = {}) {
   const rp = reasonProblem(note);
   if (rp) throw err(`approving a public entry ${rp}`);
   if (String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
@@ -481,10 +488,16 @@ export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at
   if (!decl) throw err('the last scan of this folder has no such public-entry declaration: rescan after editing .chandra-security.json', 404);
   if (!decl.bind) throw err(`${decl.method} ${decl.path} is declared public, but the last scan found no entry point it covers: there is nothing to approve`, 409);
   const canon = canonicalPrincipal(by);
-  const prior = db.prepare('SELECT by FROM scan_public_entry_approvals WHERE root = ? AND entry_id = ?').all(normRoot(root), decl.id).find(r => canonicalPrincipal(r.by) === canon);
+  const priors = db.prepare('SELECT by, minted_chain FROM scan_public_entry_approvals WHERE root = ? AND entry_id = ?').all(normRoot(root), decl.id);
+  const prior = priors.find(r => canonicalPrincipal(r.by) === canon);
   if (prior) throw err(`${String(by).slice(0, 60)} (the same person as ${prior.by}) already approved ${decl.method} ${decl.path}: a second, different named admin must approve it`, 409);
+  // round 27 (ruling 1): nor someone whose token the first approver minted, or who minted the first approver's
+  for (const r of priors) {
+    const why = signOffConflict(r.by, chainOf(r.minted_chain), by, mintChain);
+    if (why) throw err(`${decl.method} ${decl.path} needs a second, independent named admin: ${why}`, 409);
+  }
   const who = String(by).normalize('NFKC').trim().slice(0, 120);
-  db.prepare('INSERT INTO scan_public_entry_approvals (root, entry_id, by, by_canon, via, note, at, bind) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(normRoot(root), decl.id, who, canon, via == null ? null : String(via).slice(0, 60), String(note).trim(), at, decl.bind);
+  db.prepare('INSERT INTO scan_public_entry_approvals (root, entry_id, by, by_canon, via, note, at, bind, minted_chain) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(normRoot(root), decl.id, who, canon, via == null ? null : String(via).slice(0, 60), String(note).trim(), at, decl.bind, chainText(mintChain));
   return publicEntriesOf(root).find(d => d.id === decl.id);
 }
 
