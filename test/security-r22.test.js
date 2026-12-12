@@ -165,6 +165,48 @@ test('path words never decide: an ungated POST /webhook and POST /token that ver
   assert.notEqual(entryAt(r, 'GET', '/healthz')?.state, 'public', JSON.stringify(inv(r)));
 });
 
+// ── Refinement: sign-up of a NEW account and logout of the caller's own session are public by design ─────────────
+const ACCT = L("const express = require('express');", "const bcrypt = require('bcrypt');", "const db = require('../db');", 'const router = express.Router();',
+  "router.post('/signup', async (req, res) => {",
+  "  const hash = await bcrypt.hash(String(req.body.password || ''), 12);",
+  "  const { rows } = await db.query('INSERT INTO users (email, password_hash, role) VALUES ($1, $2, $3) RETURNING id', [String(req.body.email || ''), hash, 'member']);",
+  '  res.status(201).json({ id: rows[0].id });',
+  '});',
+  "router.post('/logout', async (req, res) => {",
+  "  const sid = String(req.cookies?.sid || '');",
+  "  await db.query('DELETE FROM sessions WHERE token = $1', [sid]);",
+  "  res.clearCookie('sid');",
+  '  res.sendStatus(204);',
+  '});',
+  "router.post('/register/:id', async (req, res) => {",
+  "  await db.query('UPDATE users SET password_hash = $1 WHERE id = $2', [await bcrypt.hash(String(req.body.password), 12), req.params.id]);",
+  '  res.sendStatus(204);',
+  '});',
+  "router.post('/register', async (req, res) => {",
+  "  const hash = await bcrypt.hash(String(req.body.password || ''), 12);",
+  "  await db.query('INSERT INTO users (email, password_hash, role) VALUES ($1, $2, $3)', [String(req.body.email || ''), hash, req.body.role]);",
+  '  res.sendStatus(201);',
+  '});',
+  "router.post('/logout-all', async (req, res) => {",
+  "  await db.query('DELETE FROM sessions WHERE user_id = $1', [req.body.userId]);",
+  "  res.clearCookie('sid');",
+  '  res.sendStatus(204);',
+  '});',
+  'module.exports = router;');
+
+test('sign-up that hashes a body password into a NEW account, and logout that ends only the caller\'s session, are public; register to a request id, a role from the body, or a logout of another account are gaps', () => {
+  const root = seed({ ...CLINIC, 'src/routes/account.js': ACCT, 'src/app.js': clinicApp("app.use('/account', require('./routes/account'));") });
+  const r = scanRepo(root, OPTS);
+  const st = (p) => entryAt(r, 'POST', p)?.state;
+  assert.equal(st('/account/signup'), 'public', JSON.stringify(inv(r)));
+  assert.match(entryAt(r, 'POST', '/account/signup').why, /new account/i);
+  assert.equal(st('/account/logout'), 'public', JSON.stringify(inv(r)));
+  assert.match(entryAt(r, 'POST', '/account/logout').why, /own session/i);
+  assert.equal(st('/account/register/:id'), 'gap', 'a register that writes an id from the request');
+  assert.equal(st('/account/register'), 'gap', 'a register that sets the role from the body');
+  assert.equal(st('/account/logout-all'), 'gap', 'a logout that ends another account\'s sessions');
+});
+
 // ── Ruling 3: data sensitivity is deny-by-default ──────────────────────────────────────────────────────────────────
 const CLIENTS = L("const express = require('express');", "const db = require('../db');", 'const router = express.Router();',
   "router.get('/search', async (req, res) => { const { rows } = await db.query('SELECT id, full_name, session_notes FROM clients WHERE full_name ILIKE $1', ['%' + String(req.query.q || '') + '%']); res.json(rows); });",
