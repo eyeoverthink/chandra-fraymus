@@ -60,10 +60,21 @@ export function confirmationLine(c, now = Date.now()) {
 /**
  * Round 21b (ruling 2): the confirm request names the scan and code hash the panel displayed, so a newer scan that
  * landed while the person was reading is refused (409 "the inventory changed since you viewed it") instead of being
- * confirmed unseen.
+ * confirmed unseen. Round 22 (ruling 2): it also names the inventory and options hashes the panel displayed.
  */
 export function confirmBody(root, note, s) {
-  return { root, note, scanId: s?.scanId ?? null, codeHash: s?.codeHash ?? null };
+  return { root, note, scanId: s?.scanId ?? null, codeHash: s?.codeHash ?? null, inventoryHash: s?.inventoryHash ?? null, optionsHash: s?.optionsHash ?? null };
+}
+/** Round 22 (ruling 3): the public-data allow-list this scan used (checked in as .chandra-security.json; no defaults). */
+export function publicDataLine(pd) {
+  if (!pd || !pd.found) return 'Public data: none declared. Every table an anonymous read touches is listed as unknown until it is declared public in .chandra-security.json {"publicData": [...]} at the scan root.';
+  const list = (pd.tables || []).length ? pd.tables.join(', ') : 'none';
+  return `Public data declared in ${pd.file || '.chandra-security.json'}: ${list}. Anonymous reads of these tables are public; any other table is unknown.${pd.error ? ` (${pd.error})` : ''}`;
+}
+/** Round 22 (ruling 2): why a scan cannot be confirmed (an exclude list, a budget or file limit reached); '' when it can. */
+export function partialScanLine(ps) {
+  if (!Array.isArray(ps) || !ps.length) return '';
+  return `This scan did not look at the whole application (${ps.map(x => x.why).join('; ')}). It cannot be confirmed: rescan without exclusions.`;
 }
 /** Advisory items are information only: listed, never lowering a status (round 21 ruling 5). */
 export const ADVISORY_META = { label: 'Advisory', color: '#64748b', help: 'Hardening advice, shown for information. It does not lower a HIPAA status.' };
