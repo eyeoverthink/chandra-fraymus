@@ -345,7 +345,10 @@ test('the privacy text carries no builder note in any language; the note is on i
   for (const [l, v] of Object.entries(CLINIC_STARTER.privacyBody)) assert.doesNotMatch(v, NOTE, l);
   for (const [l, v] of Object.entries(CLINIC_STARTER.privacyBody)) assert.ok(!String(v).includes('\n\n'), `${l}: one paragraph, the note is gone`);
   assert.doesNotMatch(STARTER_KEYS.get('k.privacyBody'), NOTE);
-  for (const [l, lines] of Object.entries(STARTER_LINES)) if (lines.get('k.privacyBody')) assert.ok(!lines.get('k.privacyBody').includes('\n\n'), `${l}: the privacy text is one paragraph`);
+  for (const [l, lines] of Object.entries(STARTER_LINES)) if (lines.get('k.privacyBody')) {
+    assert.ok(!lines.get('k.privacyBody').includes('\n\n'), `${l}: the privacy text is one paragraph`);
+    assert.doesNotMatch(lines.get('k.privacyBody'), /\bv\.\w+=/, `${l}: the next line was not joined to it`);
+  }
   const slug = 'r23-bd-note-' + Date.now();
   await cms.createSiteFromBrief(slug, clone(BRIEFS.bangladesh), { by: 'owner', useModel: false });
   const line = cms.getSite(slug).review.find(r => r.kind === 'placeholder' && /What we collect and why/.test(r.message || ''));

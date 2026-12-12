@@ -169,7 +169,8 @@ k.privacyTitle=Gizlilik bildirimi
 k.privacySlug=gizlilik
 k.privacyDesc={brand}, bu web sitesi üzerinden gönderdiklerinizi nasıl kullanır.
 k.privacySec=Ne topluyoruz ve neden
-k.privacyBody=Randevu formu adınızı, size nasıl ulaşılacağını ve ne zaman gelmek istediğinizi toplar. Bunları yalnızca ziyaretinizi ayarlamak için kullanır, ziyaretle sonuçlanmayan talepleri 90 gün sonra sileriz.v.family=Aile hekimliği
+k.privacyBody=Randevu formu adınızı, size nasıl ulaşılacağını ve ne zaman gelmek istediğinizi toplar. Bunları yalnızca ziyaretinizi ayarlamak için kullanır, ziyaretle sonuçlanmayan talepleri 90 gün sonra sileriz.
+v.family=Aile hekimliği
 v.pediatrics=Çocuk sağlığı
 v.womens=Kadın sağlığı
 v.behavioral=Ruh sağlığı
@@ -358,7 +359,8 @@ k.privacyTitle=Pemberitahuan privasi
 k.privacySlug=privasi
 k.privacyDesc=Bagaimana {brand} menggunakan data yang Anda kirim melalui situs web ini.
 k.privacySec=Apa yang kami kumpulkan dan mengapa
-k.privacyBody=Formulir janji temu mengumpulkan nama Anda, cara menghubungi Anda, dan kapan Anda ingin datang. Kami menggunakannya hanya untuk mengatur kunjungan Anda dan menghapus permintaan yang tidak berlanjut ke kunjungan setelah 90 hari.v.family=Kedokteran keluarga
+k.privacyBody=Formulir janji temu mengumpulkan nama Anda, cara menghubungi Anda, dan kapan Anda ingin datang. Kami menggunakannya hanya untuk mengatur kunjungan Anda dan menghapus permintaan yang tidak berlanjut ke kunjungan setelah 90 hari.
+v.family=Kedokteran keluarga
 v.pediatrics=Kesehatan anak
 v.womens=Kesehatan wanita
 v.behavioral=Kesehatan jiwa
@@ -547,7 +549,8 @@ k.privacyTitle=개인정보 처리 안내
 k.privacySlug=privacy
 k.privacyDesc={brand}이(가) 이 웹사이트를 통해 보내 주신 정보를 사용하는 방법.
 k.privacySec=수집하는 정보와 그 이유
-k.privacyBody=예약 양식은 이름, 연락 방법, 방문 희망 시기를 수집합니다. 이 정보는 방문 일정을 잡는 데에만 사용하며, 방문으로 이어지지 않은 요청은 90일 후 삭제합니다.v.family=가정의학
+k.privacyBody=예약 양식은 이름, 연락 방법, 방문 희망 시기를 수집합니다. 이 정보는 방문 일정을 잡는 데에만 사용하며, 방문으로 이어지지 않은 요청은 90일 후 삭제합니다.
+v.family=가정의학
 v.pediatrics=소아청소년과
 v.womens=여성 건강
 v.behavioral=정신 건강

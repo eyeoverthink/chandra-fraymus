@@ -168,7 +168,8 @@ k.privacyTitle=Taarifa ya faragha
 k.privacySlug=faragha
 k.privacyDesc=Jinsi {brand} inavyotumia unachotuma kupitia tovuti hii.
 k.privacySec=Tunachokusanya na kwa nini
-k.privacyBody=Fomu ya miadi inakusanya jina lako, jinsi ya kukufikia na lini ungependa kuja. Tunaitumia tu kupanga ziara yako na tunafuta maombi ambayo hayakusababisha ziara baada ya siku 90.v.family=Tiba ya familia
+k.privacyBody=Fomu ya miadi inakusanya jina lako, jinsi ya kukufikia na lini ungependa kuja. Tunaitumia tu kupanga ziara yako na tunafuta maombi ambayo hayakusababisha ziara baada ya siku 90.
+v.family=Tiba ya familia
 v.pediatrics=Magonjwa ya watoto
 v.womens=Afya ya wanawake
 v.behavioral=Afya ya akili
@@ -357,7 +358,8 @@ k.privacyTitle=Aviso de privacidade
 k.privacySlug=privacidade
 k.privacyDesc=Como a {brand} usa o que envia através deste site.
 k.privacySec=O que recolhemos e porquê
-k.privacyBody=O formulário de marcação recolhe o seu nome, a forma de o contactar e quando gostaria de vir. Usamos estes dados apenas para organizar a sua consulta e apagamos ao fim de 90 dias os pedidos que não resultaram numa consulta.v.family=Medicina familiar
+k.privacyBody=O formulário de marcação recolhe o seu nome, a forma de o contactar e quando gostaria de vir. Usamos estes dados apenas para organizar a sua consulta e apagamos ao fim de 90 dias os pedidos que não resultaram numa consulta.
+v.family=Medicina familiar
 v.pediatrics=Pediatria
 v.womens=Saúde da mulher
 v.behavioral=Saúde mental
@@ -458,7 +460,8 @@ k.requestText=Vamos ligar ou enviar um e-mail para combinar um horário.
 k.consent=Concordo que a {brand} entre em contato comigo sobre esta solicitação.
 k.privacyDesc=Como a {brand} usa o que você envia por este site.
 k.privacySec=O que coletamos e por quê
-k.privacyBody=O formulário de agendamento coleta seu nome, como entrar em contato com você e quando você gostaria de vir. Usamos esses dados apenas para organizar sua consulta e apagamos após 90 dias as solicitações que não resultaram em consulta.v.dental=Odontologia
+k.privacyBody=O formulário de agendamento coleta seu nome, como entrar em contato com você e quando você gostaria de vir. Usamos esses dados apenas para organizar sua consulta e apagamos após 90 dias as solicitações que não resultaram em consulta.
+v.dental=Odontologia
 b.dental=Odontologia geral para crianças e adultos.
 b.womens=Saúde da mulher da adolescência à menopausa, incluindo o pré-natal.
 b.family=Médico de família que atende pacientes de todas as idades, com interesse especial em prevenção.
@@ -637,7 +640,8 @@ k.privacyTitle=Datenschutzhinweis
 k.privacySlug=datenschutz
 k.privacyDesc=Wie {brand} verwendet, was Sie über diese Website senden.
 k.privacySec=Was wir erheben und warum
-k.privacyBody=Das Terminformular erfasst Ihren Namen, wie wir Sie erreichen und wann Sie kommen möchten. Wir verwenden diese Angaben nur, um Ihren Besuch zu planen, und löschen Anfragen, aus denen kein Besuch wurde, nach 90 Tagen.v.family=Allgemeinmedizin
+k.privacyBody=Das Terminformular erfasst Ihren Namen, wie wir Sie erreichen und wann Sie kommen möchten. Wir verwenden diese Angaben nur, um Ihren Besuch zu planen, und löschen Anfragen, aus denen kein Besuch wurde, nach 90 Tagen.
+v.family=Allgemeinmedizin
 v.pediatrics=Kinderheilkunde
 v.womens=Frauengesundheit
 v.behavioral=Psychische Gesundheit
@@ -826,7 +830,8 @@ k.privacyTitle=Informativa sulla privacy
 k.privacySlug=privacy
 k.privacyDesc=Come {brand} usa ciò che invia tramite questo sito.
 k.privacySec=Cosa raccogliamo e perché
-k.privacyBody=Il modulo di prenotazione raccoglie il suo nome, come contattarla e quando vorrebbe venire. Usiamo questi dati solo per organizzare la visita e cancelliamo dopo 90 giorni le richieste che non si sono tradotte in una visita.v.family=Medicina generale
+k.privacyBody=Il modulo di prenotazione raccoglie il suo nome, come contattarla e quando vorrebbe venire. Usiamo questi dati solo per organizzare la visita e cancelliamo dopo 90 giorni le richieste che non si sono tradotte in una visita.
+v.family=Medicina generale
 v.pediatrics=Pediatria
 v.womens=Salute della donna
 v.behavioral=Salute mentale
@@ -1015,7 +1020,8 @@ k.privacyTitle=Privacyverklaring
 k.privacySlug=privacy
 k.privacyDesc=Hoe {brand} gebruikt wat u via deze website stuurt.
 k.privacySec=Wat we verzamelen en waarom
-k.privacyBody=Het afsprakenformulier vraagt uw naam, hoe we u kunnen bereiken en wanneer u wilt komen. We gebruiken dit alleen om uw bezoek te plannen en verwijderen aanvragen die na 90 dagen niet tot een bezoek hebben geleid.v.family=Huisartsenzorg
+k.privacyBody=Het afsprakenformulier vraagt uw naam, hoe we u kunnen bereiken en wanneer u wilt komen. We gebruiken dit alleen om uw bezoek te plannen en verwijderen aanvragen die na 90 dagen niet tot een bezoek hebben geleid.
+v.family=Huisartsenzorg
 v.pediatrics=Kindergeneeskunde
 v.womens=Vrouwengezondheid
 v.behavioral=Geestelijke gezondheid
