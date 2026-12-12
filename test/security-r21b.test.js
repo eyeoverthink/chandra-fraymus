@@ -28,6 +28,8 @@ import { scanRepo } from '../server/security/scan.js';
 import { hipaaForScan } from '../server/security/hipaa.js';
 import * as F from '../server/security/findings.js';
 import { installSecurityRoutes } from '../server/security/routes.js';
+import { prepare } from '../server/security/lexer.js';
+import { identSet } from '../server/security/analyze.js';
 
 const PARENT = process.env.CHANDRA_DATA_DIR || tmpdir();
 mkdirSync(PARENT, { recursive: true });
@@ -278,4 +280,33 @@ test('handlers in their own files decide their routes: a self-checking one is ga
   assert.equal(at('/export')?.state, 'gap', JSON.stringify(inv(r)));
   assert.equal(at('/roster')?.state, 'gated', JSON.stringify(inv(r)));
   assert.deepEqual(inv(r).filter(x => x.state === 'unmodelled' || (x.kind === 'serverless')), [], JSON.stringify(inv(r)));
+});
+
+// ── Ruling 4: speed without changing results ───────────────────────────────────────────────────────────────────────
+// [input, code, flat, mask] recorded from the pre-21b prepare(), which built the strings one character at a time
+const PREPARE_CASES = [["","","",""],["/","/","/","0"],["`","`","_","1"],["`${","`${","_${","100"],["\"abc","\"abc","____","1111"],["'a\\","'a\\","___","111"],["/* x","    ","    ","0000"],["// y","    ","    ","0000"],["a = /x\\","a = /x\\","a = /x\\","0000000"],["a = /x\\\ny/","a = /x\\\ny/","a = ___\n__","0000111111"],["return /a/g.test(b)","return /a/g.test(b)","return ____.test(b)","0000000111100000000"],["x = `a${b}c${`d${e}`}`","x = `a${b}c${`d${e}`}`","x = __${b}_${__${e}_}_","0000110000100110000101"],["if (a) /re/.test(x)","if (a) /re/.test(x)","if (a) /re/.test(x)","0000000000000000000"],["a / b / c","a / b / c","a / b / c","000000000"],["`\\`","`\\`","___","111"],["\"\\\n\"","\"\\\n\"","__\n_","1111"],["typeof/x/","typeof/x/","typeof___","000000111"],["é = /é/","é = /é/","é = ___","0000111"],["return`x`/y/","return`x`/y/","return______","000000111111"],["0/a/","0/a/","0/a/","0000"],["{ /a/ }","{ /a/ }","{ ___ }","0011100"],["x = 1 /* c */ / 2 / 3","x = 1         / 2 / 3","x = 1         / 2 / 3","000000000000000000000"],["const s = 'it''s'; // done\nf(/[/]/)","const s = 'it''s';        \nf(/[/]/)","const s = _______;        \nf(_____)","00000000001111111000000000000111110"],["a?.b ? next() : res.status(401)","a?.b ? next() : res.status(401)","a?.b ? next() : res.status(401)","0000000000000000000000000000000"],["x = \"a\" + `b${ {c: 1}.c }` + /d/i.source","x = \"a\" + `b${ {c: 1}.c }` + /d/i.source","x = ___ + __${ {c: 1}.c }_ + ____.source","0000111000110000000000000100011110000000"]];
+test('prepare() gives exactly what the old per-character version gave', () => {
+  for (const [input, code, flat, mask] of PREPARE_CASES) {
+    const r = prepare(input);
+    assert.equal(r.code, code, JSON.stringify(input));
+    assert.equal(r.flat, flat, JSON.stringify(input));
+    assert.equal([...r.mask].join(''), mask, JSON.stringify(input));
+  }
+});
+
+test('identSet(s).has(n) is the old per-name regex test', () => {
+  const samples = ['a.b + c', 'x1 = y$ - _z', 'obj.id ? id : 0', '$$ + a$b', '1abc + abc', 'fn(req.query.q, q2)', 'a .b', '{ id: id }'];
+  const names = ['a', 'b', 'c', 'x1', 'y$', '_z', 'id', 'obj', '$$', 'a$b', 'abc', 'q', 'q2', 'req', 'query', 'fn'];
+  for (const s of samples) for (const n of names) {
+    const old = new RegExp(`(?<![\\w$.])${n.replace(/\$/g, '\\$')}(?![\\w$])`).test(s);
+    assert.equal(identSet(s).has(n), old, `${n} in ${s}`);
+  }
+});
+
+test('the dashboard worker (capped heap) gives the same result as a direct scan', async () => {
+  const root = seed({ ...BASE, 'app.js': wardApp("require('./vendor/report.min.js')(app);"), 'vendor/report.min.js': `module.exports = function (app) { ${dumpRoute('app', '/reports/all', 'patients')} };\n` });
+  const direct = scanRepo(root, OPTS);
+  const viaWorker = await F.scanInWorker(root, OPTS);
+  const key = (r) => JSON.stringify({ f: r.findings.map(x => [x.ruleId, x.file, x.line, x.tier || null]), e: r.coverage.auth.entries, h: r.coverage.codeHash, c: [r.coverage.codeAnalysed, r.coverage.codeTotal] });
+  assert.equal(key(viaWorker), key(direct));
 });
