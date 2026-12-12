@@ -303,8 +303,11 @@ test('HIPAA 164.312(a)(1) names the uncleared authz-unknown entries, whatever el
   const row = hip.safeguards.find(s => s.id === '164.312(a)(1)');
   assert.match(row.summary, /3 authz-unknown/, row.summary);
   for (const p of ['GET /labs/{lid}', 'DELETE /appointments/{aid}', 'GET /patients/{pid}/chart']) assert.ok(row.summary.includes(p), row.summary);
-  assert.doesNotMatch(row.summary, /0 open critical\/high/);
   assert.notEqual(row.status, 'no-gaps-found');
+  // with no findings at all, the row still names them (the count of findings alone would read "0 open critical/high")
+  const bare = hipaaForScan({ root, findings: [], scanned: true, coverage: r.coverage }).safeguards.find(s => s.id === '164.312(a)(1)');
+  for (const p of ['GET /labs/{lid}', 'DELETE /appointments/{aid}', 'GET /patients/{pid}/chart']) assert.ok(bare.summary.includes(p), bare.summary);
+  assert.doesNotMatch(bare.summary, /0 open critical\/high in the main list\.(?! \(plus)/);
 });
 
 // ── HTTP: one admin cannot clear the high signing key ──

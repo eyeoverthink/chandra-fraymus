@@ -1816,8 +1816,26 @@ export const PLACEHOLDER = /^(?:|x+|\*+|changeme|change[-_ ]me|example|sample|te
 /** A snippet of a (possibly very long) line around a column. */
 export const snippetAround = (line, idx = 0) => (line.length <= 300 ? line.trim() : `…${line.slice(Math.max(0, idx - 80), idx + 160).trim()}…`);
 export const LONG_LINE = 200_000;
+// round 30 (ruling 3): a literal used as the key of a JWT or HMAC signature is a signing key whatever it is called:
+// anyone with the code can mint tokens or signatures, so it is a high hardcoded secret (two signers to clear)
+const SIGNING_USE = [
+  /\bjwt\s*\.\s*(?:sign|verify|encode|decode)\s*\(\s*(?:[^,()]|\([^()]*\))*,\s*(?:key\s*=\s*)?([A-Za-z_$][\w$.]*)/g,
+  /\bhmac\s*\.\s*(?:new|HMAC)\s*\(\s*(?:key\s*=\s*)?([A-Za-z_$][\w$.]*)/g,
+  /\bcreateHmac\s*\(\s*[^,()]+,\s*([A-Za-z_$][\w$.]*)/g,
+  /\b(?:jwt|expressjwt|expressJwt)\s*\(\s*\{[^}]*\bsecret\s*:\s*([A-Za-z_$][\w$.]*)/g,
+  /\bnew\s+TextEncoder\s*\(\s*\)\s*\.\s*encode\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)/g,
+];
+const SIGNING_NAME = /^(?:jwt_?(?:secret|key|signing_?key)\w*|\w*signing_?(?:key|secret)\w*|hmac_?\w*(?:key|secret)\w*|\w*token_?secret)$/i;
+const lastSeg = (n) => String(n || '').split('.').pop();
+function signingNames(text) {
+  const out = new Set();
+  if (!/jwt|hmac|Hmac|TextEncoder/.test(text)) return out;
+  for (const re of SIGNING_USE) for (const m of text.matchAll(re)) out.add(lastSeg(m[1]));
+  return out;
+}
 export function scanSecretsInText(relPath, text, li, findings, suppressed = [], skips = []) {
   const lines = text.split('\n');
+  const signers = signingNames(text);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     // review r19 (2): no line is skipped silently. Known-format keys are searched on every line, however long (the
@@ -1832,7 +1850,8 @@ export function scanSecretsInText(relPath, text, li, findings, suppressed = [], 
     const name = m[1]; const val = m[3];
     // an SRI integrity hash or a base64 data: URI is not a secret (only that value, not the whole line, is excused)
     if (/^sha(?:256|384|512)-[A-Za-z0-9+/]+=*$/.test(val) || /^data:[a-z]+\/[a-z0-9.+-]+;base64,/.test(val)) continue;
-    if (!SECRET_NAME.test(name) || /(?:^|[_.-])(?:path|file|dir|url|uri|header|name|label|type|field|key[_-]?name|env|id)$/i.test(name)) continue;
+    const signing = !!name && (signers.has(lastSeg(name)) || SIGNING_NAME.test(lastSeg(name)));
+    if (!signing && (!SECRET_NAME.test(name) || /(?:^|[_.-])(?:path|file|dir|url|uri|header|name|label|type|field|key[_-]?name|env|id)$/i.test(name))) continue;
     if (PLACEHOLDER.test(val) || /\s/.test(val) || /^(?:https?:|\/|\.\/|[A-Z_]{4,}$)/.test(val)) continue;
     if (val.includes('${')) continue;
     const ent = shannonEntropy(val);
@@ -1841,6 +1860,7 @@ export function scanSecretsInText(relPath, text, li, findings, suppressed = [], 
       suppressed.push({ ruleId: 'js/high-entropy-secret', line: i + 1, col: (m.index || 0) + 1, message: `High-entropy literal assigned to "${name}".`, snippet: redact(line.trim()), suppressedBecause: 'a 20-byte 0x… value is a public blockchain (EVM) address, not a secret' });
       continue;
     }
+    if (signing && val.length >= 16 && ent >= cls) { findings.push({ ruleId: 'js/hardcoded-secret', line: i + 1, col: (m.index || 0) + 1, message: `A JWT / HMAC signing key ("${lastSeg(name)}") is a string literal in the code: anyone with the code can mint valid tokens or signatures. Read it from the environment (no literal fallback) and rotate it.`, snippet: redact(line.trim().split(val).join(`${val.slice(0, 3)}***`)) }); continue; }
     if (val.length >= 16 && ent >= cls) findings.push({ ruleId: 'js/high-entropy-secret', line: i + 1, col: (m.index || 0) + 1, message: `High-entropy literal (${ent.toFixed(1)} bits/char) assigned to "${name}".`, snippet: redact(line.trim()) });
   }
 }
