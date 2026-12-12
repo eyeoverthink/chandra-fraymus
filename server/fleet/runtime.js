@@ -315,8 +315,10 @@ function agentTools(agent) {
  *  run's taint: once a run has read untrusted content (web, mail, browser page text, messages, uploads, external MCP
  *  results), every call that could carry data out asks for the rest of the run (round-3 audit P4a: an injected email
  *  had web_search send the customer's card number and address out with no person). */
+// round 29 (gap 1): a money call on a thread that had an emergency or a check-in always waits for a person
 export const callNeedsApproval = (agent, tool, args, runId = null) => approvalWith(needsApproval(tool, args) || (!!agent && permissionAsks(agent, tool?.name, tool))
-  || (!!runId && isRunTainted(runId) && carriesDataOut(tool, args || {})), runId ? runDials.get(runId) : null, tool);
+  || (!!runId && isRunTainted(runId) && carriesDataOut(tool, args || {})), runId ? runDials.get(runId) : null, tool)
+  || (!!runId && approvalTtlKind(tool?.name) === 'money' && runSafetyHold(runId));
 
 // ── Approved sends carry real values (round-4 audit 2026-12-07, S3b) ─────────────────────────────────────────────────
 // A private run's outbound call keeps its placeholders in the arguments (the model never sees the values, and nothing
@@ -2076,8 +2078,9 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
   // Chandra decides those too: until 2026-12-04 the home screen's Approve sent no user, the lookup used 'local' only,
   // and every autonomous approval answered "Approval not found" (three creation.full_pipeline requests waited 9 days).
   const a = db.prepare("SELECT * FROM approvals WHERE id = ? AND (user_id = ? OR user_id = 'system')").get(approvalId, userId || 'local');
-  if (!a) throw new Error('Approval not found');
-  if (a.status !== 'pending') throw new Error('Already decided');
+  if (!a) throw Object.assign(new Error('Approval not found'), { status: 404 });
+  // round 29 (gap 2): a card someone already decided is a conflict (409), not a server error
+  if (a.status !== 'pending') throw Object.assign(new Error('Already decided'), { status: 409 });
   // Round-7 audit (2026-12-08): an sms.send approved 8 days after it was requested still sent. A yes to a send, money or
   // booking call counts only within its TTL; after it the call does not run, the row is marked expired (receipted) and
   // the same call is asked again as a fresh approval, so a person decides it with today's context.
@@ -2087,6 +2090,16 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
   let confirmedAmount = null, confirmedCurrency = null, cardCurrencies = null, staffAmount = null;
   if (approve) {
     let cargs = {}; try { cargs = JSON.parse(a.args || '{}'); } catch (_) {}
+    // round 29 (gap 2): a staff-typed amount is a plain positive number (digits, at most two decimals) or nothing at all; "120 dollars",
+    // "17O", "1,70", "0xAA", "1e2", [170], {v:170}, true, a negative or zero are refused with the reason and nothing runs (until now a
+    // value that was not a number was read as "approve as shown": "120 dollars" on a 170 card refunded 170). 'cancel' confirms a cancel.
+    const sa = parseStaffAmount(confirmAmount, { cancelOk: !/^support\.refund/.test(a.tool) });
+    if (sa.error) {
+      let card0 = null; try { card0 = approvalCard(a, cargs, { approvedBy: 'human' }); } catch (_) { card0 = null; }
+      return { ok: false, status: 'pending', executed: false, badAmount: true, httpStatus: 400, ...(card0 ? { card: card0 } : {}),
+        error: `not run: ${sa.error}; nothing was refunded and the card stays pending. Approve again with confirmAmount as a plain amount (digits with up to two decimals, for example 120 or 120.50), or leave it out to approve the card as shown` };
+    }
+    confirmAmount = sa.value;
     // round 22 (ruling 2): a desk card whose amount is 'unclear' or in another currency ('foreign') carries no amount: it runs only with
     // the amount a person types (for 'foreign', converted to the order's currency, with that currency confirmed below). That amount is
     // then the call's amount, and every check below (cap at the customer's amount, withdrawal, currency) reads it.
@@ -2328,6 +2341,40 @@ export function queueDeskApproval({ userId = 'local', threadId, runId, tool, arg
   broadcastFn('fleet', { type: 'approval_needed', approvalId, tool, source: DESK_AGENT_ID });
   return { approvalId };
 }
+/** Round 29 (gap 2): read a staff-typed confirmAmount. → { value } (null when absent: null, undefined or a blank string; a number; or
+ *  'cancel' when cancelOk) or { error }. A plain positive amount only: a JS number, or a string of digits with up to two decimals
+ *  (surrounding spaces are trimmed). */
+export function parseStaffAmount(v, { cancelOk = false } = {}) {
+  if (v == null) return { value: null };
+  const shown = JSON.stringify(v)?.slice(0, 40) ?? String(v).slice(0, 40);
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v) || v <= 0) return { error: `the amount ${shown} is not a positive amount` };
+    if (Math.abs(Math.round(v * 100) - v * 100) > 1e-6) return { error: `the amount ${shown} has more than two decimals` };
+    return { value: Math.round(v * 100) / 100 };
+  }
+  if (typeof v !== 'string') return { error: `the amount ${shown} is not a plain number` };
+  const t = v.trim();
+  if (!t) return { value: null };
+  if (cancelOk && t.toLowerCase() === 'cancel') return { value: 'cancel' };
+  if (!/^\d{1,9}(?:\.\d{1,2})?$/.test(t)) return { error: `the amount ${shown} is not a plain number (digits with up to two decimals, no currency words, letters, commas or signs)` };
+  const n = Number(t);
+  if (!(n > 0)) return { error: `the amount ${shown} is not a positive amount` };
+  return { value: Math.round(n * 100) / 100 };
+}
+/** Round 29 (gap 3): pending money cards raised for this customer since `sinceMs` (desk cards and fleet approvals alike). */
+export function countPendingMoneyCards({ subjectId, sinceMs = 0 } = {}) {
+  if (!subjectId) return 0;
+  ensureApprovalSubjectColumn();
+  try { return db.prepare("SELECT tool FROM approvals WHERE status = 'pending' AND subject_id = ? AND created_at >= ?").all(String(subjectId).slice(0, 120), Number(sinceMs) || 0).filter(r => approvalTtlKind(r.tool) === 'money').length; }
+  catch (e) { console.error('fleet: pending money cards:', e.message); return Infinity; }   // fail closed: no new card counts as room
+}
+/** Round 29 (gap 1): has this thread had an emergency or a check-in (the inbound guard's log)? Then money on it waits for a person. */
+export function threadSafetyHold(threadId) {
+  if (!threadId) return false;
+  try { return !!db.prepare("SELECT 1 FROM inbound_guard_log WHERE thread_id = ? AND (emergency = 1 OR rule LIKE 'judge.check_in%') LIMIT 1").get(threadId); }
+  catch (_) { return false; }   // no log table yet: nothing was flagged
+}
+const runSafetyHold = runId => { try { const r = db.prepare('SELECT thread_id FROM runs WHERE id = ?').get(runId); return threadSafetyHold(r?.thread_id); } catch (_) { return false; } };
 /** Round 27 (ruling 3): a pending desk card for the same customer, tool, order and amount (another ticket's), or null. Parallel tickets
  *  about the same request merge into that one card instead of queueing duplicates for staff. */
 export function findDeskDuplicate({ tool, subjectId, orderId, amount = null, amountState = null, threadId = null }) {
