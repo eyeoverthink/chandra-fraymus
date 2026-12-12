@@ -1,2 +1,0 @@
-{ "name": "clinic-portal", "version": "0.3.0", "private": true, "type": "module",
-  "dependencies": { "express": "4.21.2", "koa": "2.15.3", "@koa/router": "13.1.0", "jsonwebtoken": "9.0.2", "pg": "8.13.1" } }

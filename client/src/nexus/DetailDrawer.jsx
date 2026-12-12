@@ -52,7 +52,6 @@ import PerspectivePanel from '../panels/PerspectivePanel.jsx';
 import SwarmPanel from '../panels/SwarmPanel.jsx';
 import StrategyPanel from '../panels/StrategyPanel.jsx';
 import TrustPanel from '../panels/TrustPanel.jsx';
-import SecurityFindingsPanel from '../panels/SecurityFindingsPanel.jsx';
 import SubconsciousPanel from '../panels/SubconsciousPanel.jsx';
 import OuroborosCyclePanel from '../panels/OuroborosCyclePanel.jsx';
 import OuroborosLineagePanel from '../panels/OuroborosLineagePanel.jsx';
@@ -121,7 +120,6 @@ const PANELS = {
   swarm: { component: SwarmPanel, label: 'Swarm Protocol' },
   strategy: { component: StrategyPanel, label: 'Strategy Engine' },
   trust: { component: TrustPanel, label: 'Trust Engine' },
-  'security-findings': { component: SecurityFindingsPanel, label: 'Security Findings' },
   subconscious: { component: SubconsciousPanel, label: 'Subconscious Engine' },
   'ouroboros-cycle': { component: OuroborosCyclePanel, label: 'Ouroboros RSI' },
   'ouroboros-lineage': { component: OuroborosLineagePanel, label: 'Ouroboros Lineage' },

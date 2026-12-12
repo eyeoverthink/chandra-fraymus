@@ -12,9 +12,6 @@
 // Criteria are mapped by rule from the finding's words (CC6.1, CC6.6, CC7.1, CC7.2, CC8.1) and each mapping says which
 // word decided; an explicit list is accepted only with known ids. This is a working map, not an auditor's opinion —
 // an auditor review is Round 3 (PLAN.md R3-07).
-// HIPAA (r11 D6): pack.hipaa maps each 45 CFR 164.312 safeguard to the Chandra control, the evidence observed at build
-// time and an honest status with gaps (server/security/hipaa.js); each safeguard is one signed entry, and each finding
-// carries the safeguards its words map to.
 // Tool receipts come from server/fleet/receipts.js (read only); a run is linked by a finding's runId or by hand.
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, statSync } from 'node:fs';
@@ -24,8 +21,6 @@ import { DATA_DIR } from '../config.js';
 import { getEngagement, checkTarget, scopeEvents } from './scope.js';
 import { signDocument, verifyDocument, sha256Hex, shaOf, canonical } from './signed-doc.js';
 import { verifyReceipt, publicKey } from '../fleet/receipts.js';
-import { hipaaSection, mapFindingToHipaa, hipaaForScan } from './hipaa.js';
-import { listScanFindings, findingsSummary } from './findings.js';
 
 db.exec(`CREATE TABLE IF NOT EXISTS engagement_findings (id TEXT PRIMARY KEY, engagement_id TEXT NOT NULL, title TEXT NOT NULL, severity TEXT NOT NULL,
   target TEXT NOT NULL, category TEXT, description TEXT, evidence TEXT, criteria TEXT NOT NULL, files TEXT, run_id TEXT, recorded_by TEXT, created_at INTEGER NOT NULL)`);
@@ -89,7 +84,6 @@ export function listFindings(engagementId) {
   return db.prepare('SELECT * FROM engagement_findings WHERE engagement_id = ? ORDER BY created_at ASC, rowid ASC').all(String(engagementId)).map(r => ({
     id: r.id, title: r.title, severity: r.severity, target: r.target, category: r.category, description: r.description, evidence: r.evidence,
     criteria: JSON.parse(r.criteria), files: JSON.parse(r.files || '[]'), runId: r.run_id, recordedBy: r.recorded_by, createdAt: r.created_at,
-    hipaa: mapFindingToHipaa({ title: r.title, category: r.category || '', description: r.description || '' }),
   }));
 }
 
@@ -128,13 +122,11 @@ export function packEntries(pack) {
     ...pack.findings.map(f => ({ kind: 'finding', data: { findingId: f.id, sha256: shaOf(f) } })),
     ...pack.receipts.map(r => ({ kind: 'tool.receipt', data: { receiptId: r.id, sha256: shaOf(r.receipt), deliverableSha256: sha256Hex(String(r.deliverable)) } })),
     ...pack.files.map(f => ({ kind: 'file', data: { name: f.name, sha256: f.sha256, bytes: f.bytes } })),
-    ...(pack.hipaa?.safeguards || []).map(h => ({ kind: 'hipaa.safeguard', data: { id: h.id, status: h.status, sha256: shaOf(h) } })),
-    ...(pack.hipaaApp?.safeguards || []).map(h => ({ kind: 'hipaa.app.safeguard', data: { id: h.id, status: h.status, sha256: shaOf(h) } })),
   ];
 }
 
 /** Build the pack body (not signed, not written). */
-export function buildEvidencePack(engagementId, { now = Date.now(), scanRoot = null } = {}) {
+export function buildEvidencePack(engagementId, { now = Date.now() } = {}) {
   const e = getEngagement(engagementId, { full: true });
   if (!e) throw err('no such engagement', 404);
   const findings = listFindings(e.id);
@@ -148,15 +140,12 @@ export function buildEvidencePack(engagementId, { now = Date.now(), scanRoot = n
     receipts: engagementReceipts(e.id),
     scope: { allowed: events.filter(x => x.allowed).length, refused: events.filter(x => !x.allowed).length, refusedTargets: events.filter(x => !x.allowed).slice(-50) },
     files: engagementFiles(e.id),
-    hipaa: hipaaSection({ now }),
-    // round 18: the scanned application's own 164.312 table, from its stored scan findings, labelled with its target
-    ...(scanRoot ? { hipaaApp: hipaaForScan({ root: scanRoot, findings: listScanFindings({ root: scanRoot }), now, scanned: !!findingsSummary({ root: scanRoot }).lastRun, coverage: findingsSummary({ root: scanRoot }).lastRun?.coverage ?? null }) } : {}),
   }));
 }
 
 /** Build, sign and write the pack folder. Returns { dir, id, verification }. */
-export function exportEvidencePack(engagementId, { now = Date.now(), scanRoot = null } = {}) {
-  const pack = buildEvidencePack(engagementId, { now, scanRoot });
+export function exportEvidencePack(engagementId, { now = Date.now() } = {}) {
+  const pack = buildEvidencePack(engagementId, { now });
   const id = `${pack.engagement.id}-${new Date(now).toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 4)}`;
   const signed = signDocument({ spec: PACK_SPEC, id, body: pack, entries: packEntries(pack), signedAt: pack.builtAt });
   const dir = join(ENGAGEMENTS_DIR, pack.engagement.id, 'packs', id);
@@ -179,12 +168,9 @@ const verifyText = key => `# Checking this evidence pack offline
 3. Each file in files/ must have the sha256 listed for it in pack.json ("files"), and each finding, file and tool
    receipt in pack.json is one signed entry in receipt.json (entry data = its sha256).
 4. Each tool receipt inside pack.json ("receipts") verifies on its own the same way (save receipt and deliverable).
-5. HIPAA 45 CFR 164.312: pack.json "hipaa" maps each technical safeguard to the Chandra control, the evidence observed
-   when the pack was built ("facts") and a status (met / partial / gap) with the gaps named. Each safeguard is one signed
-   entry (kind hipaa.safeguard, data = id, status and sha256 of the safeguard), so a gap cannot be edited into "met".
 
 What this proves: Chandra's process signed exactly this pack. It does not prove the findings are correct or complete,
-and the criteria and HIPAA mappings are working maps, not an auditor's opinion.
+and the criteria mapping is a working map, not an auditor's opinion.
 `;
 
 /** Check a pack folder: signature, body, entries, every file, every embedded receipt, the authorisation. */

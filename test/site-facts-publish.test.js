@@ -17,13 +17,13 @@ const clone = o => JSON.parse(JSON.stringify(o));
 const read = (dir, p) => readFileSync(join(dir, p), 'utf8');
 
 const MERIDIAN = {
-  vertical: 'healthcare', brand: { name: 'Meridian Health' }, locales: ['en', 'es'], baseUrl: 'https://www.meridian.example', requestUrl: 'https://intake.meridian.example.com/request',
+  vertical: 'healthcare', brand: { name: 'Meridian Health' }, locales: ['en', 'es'], baseUrl: 'https://www.meridian.example', requestUrl: 'https://intake.meridian.example/request',
   contact: { phone: '+1 503 555 0140', email: 'care@meridian.example', address: { street: '400 SW Main St', city: 'Portland', region: 'OR', postalCode: '97204', country: 'US' } },
   clinics: [{ id: 'downtown', name: 'Downtown', street: '400 SW Main St', city: 'Portland', region: 'OR', postalCode: '97204', services: ['family', 'lab'] }, { id: 'gresham', name: 'Gresham', street: '25 NE Division St', city: 'Gresham', region: 'OR', postalCode: '97030', services: ['pediatrics'] }],
   providers: [{ name: 'Dr. Ana Ruiz', credentials: 'MD', specialty: 'family', languages: ['en', 'es'], clinic: 'downtown' }],
 };
 const AURELIA_EN_ONLY = {
-  vertical: 'hotel', brand: { name: 'Aurelia Hotels', tagline: 'Three houses on the Mediterranean, kept like homes.' }, locales: ['en', 'fr', 'es'], baseUrl: 'https://www.aurelia.example', currency: 'EUR', bookingUrl: 'https://book.aurelia.example.com/availability',
+  vertical: 'hotel', brand: { name: 'Aurelia Hotels', tagline: 'Three houses on the Mediterranean, kept like homes.' }, locales: ['en', 'fr', 'es'], baseUrl: 'https://www.aurelia.example', currency: 'EUR', bookingUrl: 'https://book.aurelia.example/availability',
   contact: { phone: '+33 4 93 00 00 00', email: 'stay@aurelia.example', address: { street: '12 Promenade du Soleil', city: 'Nice', postalCode: '06000', country: 'FR' } },
   properties: [{ id: 'nice', name: 'Aurelia Nice', city: 'Nice', country: 'FR' }, { id: 'amalfi', name: 'Aurelia Amalfi', city: 'Amalfi', country: 'IT' }],
 };

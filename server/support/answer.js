@@ -10,7 +10,6 @@
  */
 import { fold, SECRETS, ASKS, CARD_DIGITS, unapprovedContacts } from './scan-words.js';
 import { outboundGate } from './outbound-gate.js';
-import { claimGuard } from './claim-guard.js';
 import { parseStructuredClaims } from '../media/epistemic-grounder.js';
 import { LANG_NAMES, say, translateQuery } from './language.js';
 
@@ -115,10 +114,6 @@ export async function answerQuestion({ question, kb, chat, lang = 'en', kbLang =
   // what the answer says must stay inside what a help-centre answer may say (secrets, contacts, action claims)
   const safe = answerSafety(c.answer, c.citations.map(x => x.quote), { allowedContacts: kb.allowedContacts || [] });
   if (!safe.ok) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: c.dropped, unsupportedNumbers: [], why: safe.why, ...base };
-  // round 19: a real quote does not carry the answer line under it — clinical advice, secret or sign-in asks, a policy exception
-  // or a negation the quotes do not state are not shown (claim-guard.js)
-  const claim = claimGuard(c.answer, c.citations.map(x => x.quote));
-  if (!claim.ok) return { status: 'escalate', reply: say('escalate', lang), answer: null, citations: [], dropped: c.dropped, unsupportedNumbers: [], why: claim.why, gate: claim.rule, ...base };
   // round 12: the outbound gate reads everything the customer will see (the answer and the quotes under it) and does not care
   // how an article was worded or encoded: no secret asked for, no contact or link off the owner's list, no refund rule that
   // contradicts policy.js, no one named who the owner did not list

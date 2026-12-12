@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
 import CommandBar from './CommandBar.jsx';
-import { cardSummary } from '../panels/securityFindings.js';
 
 const WIDGETS = [
   { id: 'system', label: 'System Health', icon: '◈', color: '#22c55e', panel: 'dashboard' },
@@ -44,7 +43,6 @@ const WIDGETS = [
   { id: 'swarm', label: 'Swarm', icon: '🐝', color: '#f59e0b', panel: 'swarm' },
   { id: 'strategy', label: 'Strategy', icon: '🧭', color: '#0d9488', panel: 'strategy' },
   { id: 'trust', label: 'Trust', icon: '🛡', color: '#dc2626', panel: 'trust' },
-  { id: 'security', label: 'Security Findings', icon: '🔐', color: '#e11d48', panel: 'security-findings' },
   { id: 'subconscious', label: 'Subconscious', icon: '🧠', color: '#7c3aed', panel: 'subconscious' },
   { id: 'ouroboros-cycle', label: 'Ouroboros', icon: '🐍', color: '#059669', panel: 'ouroboros-cycle' },
   { id: 'ouroboros-lineage', label: 'Lineage', icon: '🧬', color: '#10b981', panel: 'ouroboros-lineage' },
@@ -178,7 +176,6 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
     fetch('/api/intelligence/reflections?limit=1').then(r => r.json()).then(d => setData(p => ({ ...p, reflectionData: d }))).catch(() => {});
     fetch('/api/streaming/artifacts').then(r => r.json()).then(d => setData(p => ({ ...p, streamingData: d.artifacts || d || [] }))).catch(() => {});
     fetch('/api/integrity/status').then(r => r.json()).then(d => setData(p => ({ ...p, integrityData: d }))).catch(() => {});
-    fetch('/api/security/findings?status=open').then(r => r.json()).then(d => setData(p => ({ ...p, securityFindings: d.summary || null }))).catch(() => {});
   };
 
   useEffect(() => {
@@ -251,7 +248,6 @@ export default function CommandCenter({ health, wsEvent, onOpenDrawer, onNavigat
       case 'strategy': return data.strategyData?.strategy || 'nominal';
       case 'trust': return data.integrityData?.tracked != null ? `${data.integrityData.tracked} files` : 'Integrity Engine';
       case 'subconscious': return data.narrativeData?.running ? 'Narrating' : (data.daemonStatus?.running ? 'Dreaming' : 'Dormant');
-      case 'security': return cardSummary(data.securityFindings);
       case 'settings': return 'Configure';
       default: return '—';
     }

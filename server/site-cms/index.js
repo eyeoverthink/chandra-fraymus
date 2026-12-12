@@ -72,14 +72,11 @@ function ensureSectionIds(page) {
 }
 
 /** Split a full site spec into the base spec + page and collection rows (replaces what the site had). */
-export function importSite(slug, spec, { baseDir, by = 'import', fromBrief = false } = {}) {
+export function importSite(slug, spec, { baseDir, by = 'import' } = {}) {
   slug = slugOf(slug);
   if (!slug) throw err('slug is required');
   if (!spec?.pages?.length) throw err('spec.pages is required');
   const base = JSON.parse(JSON.stringify(spec));
-  // round 18 review: the emergency-number record (with its owner override) and machineTranslationLater are the owner's
-  // word, given in a brief; a raw imported spec cannot bring its own (they would waive publish checks)
-  if (!fromBrief) { delete base.emergency; delete base.machineTranslationLater; }
   const pages = base.pages; delete base.pages;
   const coll = { clinics: [], providers: [], properties: [] };
   for (const p of pages) {
@@ -122,7 +119,7 @@ export async function createSiteFromBrief(slug, brief, { by = 'brief', chat = nu
   const { briefToSpec } = await import('../media/site-spec.js');
   const media = join(siteDir(slug), 'media');
   const { spec, report } = await briefToSpec(brief, { imageDir: media, chat, useModel, strictTranslations });
-  return { ...importSite(slug, spec, { baseDir: media, by, fromBrief: true }), brief: report };
+  return { ...importSite(slug, spec, { baseDir: media, by }), brief: report };
 }
 
 export function listSites() {
@@ -163,43 +160,10 @@ function reviewList(slug) {
   const base = JSON.parse(siteRow(slug).spec);
   walk(base, '', { collection: 'site', id: slug });
   for (const l of base.uiNeedsTranslation || []) out.push({ collection: 'site', id: slug, path: `ui.${l}`, kind: 'ui', locale: l });
-  groupReview(out);
   // photos first: while the site still shows generated placeholder art, "add real photos" heads the list (it changes
   // the look more than anything else on it); it names where the placeholders are. Not a publish blocker.
   const pics = placeholderImages(assembleSpec(slug));
   if (pics.placeholders) out.unshift({ collection: 'site', id: slug, path: 'images', kind: 'photos', placeholders: pics.placeholders, real: pics.real, onlyPlaceholders: pics.onlyPlaceholders, where: pics.where.slice(0, 20), label: pics.onlyPlaceholders ? `Add real photos: all ${pics.placeholders} pictures are placeholder art` : `Add real photos: ${pics.placeholders} of ${pics.total} pictures are still placeholder art` });
-  return out;
-}
-
-/**
- * Round 19: the same sample field on many items (R19: opening hours on each of 60 clinics gave 66 near-identical review
- * lines) becomes one line per field naming every item: { kind: 'placeholder', group: true, field, fields: [field],
- * items: [{ collection, id, path, label }] }. "Confirm all" sends them back (confirmPlaceholder with items + field).
- * Items in a collection group by collection and path; the base spec's list items by their list.
- */
-const REVIEW_GROUP_MIN = 3;
-function groupReview(out) {
-  const listOf = path => { const m = /^(.*)\[\d+\]$/.exec(path || ''); return m ? m[1] : null; };
-  // a list item (path ending in [n]) groups with its siblings in the same document; a whole collection item (path '')
-  // groups with the other items of its collection (clinics, providers)
-  const keyOf = (r, f) => (listOf(r.path) != null ? `${r.collection}|${r.id}|${listOf(r.path)}|${f}` : r.collection === 'site' ? null : `${r.collection}||${r.path || ''}|${f}`);
-  const by = new Map();
-  for (const r of out) if (r.kind === 'placeholder') for (const f of r.fields) { const k = keyOf(r, f); if (k == null) continue; if (!by.has(k)) by.set(k, []); by.get(k).push(r); }
-  const big = [...by].filter(([, rs]) => rs.length >= REVIEW_GROUP_MIN);
-  if (!big.length) return out;
-  const taken = new Set(big.map(([k]) => k));
-  const kept = [];
-  for (const r of out) {
-    if (r.kind !== 'placeholder') { kept.push(r); continue; }
-    const rest = r.fields.filter(f => !taken.has(keyOf(r, f)));
-    if (rest.length) kept.push({ ...r, fields: rest });
-  }
-  for (const [k, rs] of big) {
-    const field = k.slice(k.lastIndexOf('|') + 1);
-    const items = rs.map(r => ({ collection: r.collection, id: r.id, path: r.path, label: r.label }));
-    kept.push({ collection: rs[0].collection, id: listOf(rs[0].path) != null ? rs[0].id : null, path: listOf(rs[0].path) ?? rs[0].path, kind: 'placeholder', group: true, field, fields: [field], items, label: `${items.length} items: ${items.map(x => x.label || x.id).join(', ')}` });
-  }
-  out.splice(0, out.length, ...kept);
   return out;
 }
 
@@ -240,15 +204,7 @@ export function listConfirmations(slug, limit = 200) {
  * Admin scope over HTTP; `by` is the authenticated principal or 'local' (the route never reads a name from the body).
  * Every confirm, site-level ones included, is recorded in site_cms_confirmations.
  */
-export function confirmPlaceholder(slug, { collection, id, path = '', field = null, items: many = null } = {}, { by = 'local' } = {}) {
-  // round 19: "Confirm all" on a grouped review line confirms one field on every listed item (each recorded on its own)
-  if (Array.isArray(many)) {
-    if (!many.length || many.length > 500) throw err('items must list 1 to 500 { collection, id, path } entries');
-    if (!field) throw err('a grouped confirm names the field (e.g. "hours")');
-    // all or nothing (round 19 review): one item that cannot be confirmed rolls every other back
-    const done = db.transaction(() => many.map(x => confirmPlaceholder(slug, { collection: x?.collection, id: x?.id, path: x?.path || '', field }, { by }).confirmed))();
-    return { confirmed: done, field, by: String(by || 'local').slice(0, 120) };
-  }
+export function confirmPlaceholder(slug, { collection, id, path = '', field = null } = {}, { by = 'local' } = {}) {
   const r = siteRow(slug);
   by = String(by || 'local').slice(0, 120);
   const record = item => db.prepare('INSERT INTO site_cms_confirmations (site, collection, item, path, field, confirmed_by, confirmed_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -258,7 +214,6 @@ export function confirmPlaceholder(slug, { collection, id, path = '', field = nu
     // round 8: what a person confirmed is remembered (node.confirmed), so a confirmed sample's claims (a spa, a
     // service) count as the business's own and claimProblems no longer refuses them
     const was = node.placeholder;
-    if (field === '*') field = null;
     if (field && Array.isArray(node.placeholder)) { node.placeholder = node.placeholder.filter(f => f !== field); if (!node.placeholder.length) delete node.placeholder; }
     else delete node.placeholder;
     const fields = field ? [field] : was === true ? true : Array.isArray(was) ? was : true;
@@ -738,8 +693,8 @@ export function installSiteCmsRoutes(app) {
   // a person confirms a sample fact from the review list (registered before the generic /:collection/:id routes).
   // ADMIN scope (r5 R5-3): it clears the publish gate. Only collection/id/path/field are read from the body.
   app.post('/api/sites/cms/:slug/review/confirm', route((req, res) => {
-    const { collection, id, path, field, items: many } = req.body || {};
-    res.json(confirmPlaceholder(req.params.slug, { collection, id, path, field, items: Array.isArray(many) ? many.map(x => ({ collection: x?.collection, id: x?.id, path: x?.path })) : null }, { by: who(req) }));
+    const { collection, id, path, field } = req.body || {};
+    res.json(confirmPlaceholder(req.params.slug, { collection, id, path, field }, { by: who(req) }));
   }));
   // pages and sections (registered before the generic /:collection/:id routes)
   app.patch('/api/sites/cms/:slug/pages/:page/sections/:sid', route((req, res) => res.json(updateSection(req.params.slug, req.params.page, req.params.sid, req.body?.set, { by: who(req) }))));

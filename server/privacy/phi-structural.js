@@ -460,11 +460,11 @@ const HL7_TYPES = {
   IN2: { CX: [1, 2], POS: [] },
   PV1: { CX: [19, 50], POS: [] },
 };
-function hl7Components(s, a, b, kind, out, comp = '^', rep = '~') {
-  // field text s[a,b): repeats (MSH-2 2nd char, default ~), components (MSH-2 1st char, default ^)
+function hl7Components(s, a, b, kind, out) {
+  // field text s[a,b): repeats ~, components ^, subcomponents &
   let ra = a;
-  const seg = (x, y, f) => { for (let i = x; i <= y; i++) if (i === y || s[i] === comp) { f(x, i); x = i + 1; } };
-  const reps = []; for (let i = a; i <= b; i++) if (i === b || s[i] === rep) { reps.push([ra, i]); ra = i + 1; }
+  const seg = (x, y, f) => { for (let i = x; i <= y; i++) if (i === y || s[i] === '^') { f(x, i); x = i + 1; } };
+  const reps = []; for (let i = a; i <= b; i++) if (i === b || s[i] === '~') { reps.push([ra, i]); ra = i + 1; }
   for (const [x, y] of reps) {
     let k = 0;
     const comps = []; seg(x, y, (p, q) => comps.push([p, q]));
@@ -482,26 +482,10 @@ function hl7Components(s, a, b, kind, out, comp = '^', rep = '~') {
     }
   }
 }
-// Round 19 (r19-agent.md §C): the field separator is whatever character follows "MSH" (MSH-1, any character: '|' by convention,
-// '#' in the audit's message) and the encoding characters are the next ones (MSH-2: component, repetition, escape, subcomponent).
-// Each message is read with its own separators; text with no MSH is read with the defaults.
-const HL7_SEG_NAMES = 'PID|PD1|NK1|GT1|IN1|IN2|PV1|PV2|MSH|EVN|ORC|OBR|OBX|DG1|SCH|AIG|AIL|NTE';
 function hl7(s, out) {
-  const seps = new Map();
-  if (s.includes('|')) seps.set('|', { comp: '^', rep: '~' });
-  for (const m of s.matchAll(/(?<![\p{L}\p{N}])MSH([^\p{L}\p{N}\s])([^\p{L}\p{N}\s])([^\p{L}\p{N}\s])?/gu)) {
-    if (seps.size >= 8) break;
-    const f = m[1]; if (m[2] === f) continue;
-    seps.set(f, { comp: m[2], rep: m[3] && m[3] !== f ? m[3] : '~' });
-  }
-  for (const [f, { comp, rep }] of seps) hl7With(s, out, f, comp, rep);
-}
-function hl7With(s, out, F, comp, rep) {
-  if (!s.includes(F)) return;
-  const esc = F.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&');
-  const segRe = new RegExp(`(?<![\\p{L}\\p{N}])(${HL7_SEG_NAMES})${esc}`, 'gu');
+  if (!s.includes('|')) return;
   const starts = [];
-  for (const m of s.matchAll(segRe)) starts.push({ i: m.index, name: m[1] });
+  for (const m of s.matchAll(HL7_SEG)) starts.push({ i: m.index, name: m[1] });
   if (!starts.length) return;
   for (let n = 0; n < starts.length; n++) {
     const { i, name } = starts[n];
@@ -514,12 +498,12 @@ function hl7With(s, out, F, comp, rep) {
     // fields
     let fa = i + name.length + 1, num = 1;
     for (let k = fa; k <= end; k++) {
-      if (k === end || s[k] === F) {
+      if (k === end || s[k] === '|') {
         if (k > fa) {
           const kindOf = Object.keys(spec).find(t => ['CX', 'XPN', 'XAD', 'XTN', 'TS'].includes(t) && spec[t].includes(num));
-          if (kindOf) hl7Components(s, fa, k, kindOf, out, comp, rep);
-          else if (spec.ALL && !(spec.SAFE || []).includes(num)) hl7Components(s, fa, k, 'RAW', out, comp, rep);
-          else if (spec.POS && spec.POS.includes(num)) hl7Components(s, fa, k, 'RAW', out, comp, rep);
+          if (kindOf) hl7Components(s, fa, k, kindOf, out);
+          else if (spec.ALL && !(spec.SAFE || []).includes(num)) hl7Components(s, fa, k, 'RAW', out);
+          else if (spec.POS && spec.POS.includes(num)) hl7Components(s, fa, k, 'RAW', out);
         }
         fa = k + 1; num++;
       }
@@ -794,63 +778,10 @@ export function formatOnlySpans(s, { names = true, common = new Set() } = {}) {
   try { formatSpans(s, g, out, { names, common }); } catch (_) { /* never stops the seal */ }
   return out;
 }
-// --- C-CDA / XML (round 19) ----------------------------------------------------------------------------------------------------
-// HL7 CDA puts a person's name in <given> / <family> / <prefix> / <suffix> (inside <name>), the birth date in <birthTime value>,
-// the address in <streetAddressLine> / <city> / <postalCode>, contacts in <telecom value="tel:|mailto:">, and identifiers in
-// <id extension> under patientRole / guardian / relatedEntity / associatedEntity. Sealed by element, in any script.
-// round-19 review: a namespace prefix (<cda:given>) and CDATA (<family><![CDATA[…]]></family>) are read too
-const NS = String.raw`(?:[\w.-]{1,20}:)?`;
-const XML_TEXT = String.raw`(?:\s*<!\[CDATA\[([^\]]{1,160})\]\]>\s*|([^<]{1,160}))`;
-const XML_NAME_EL = new RegExp(String.raw`<${NS}(given|family|prefix|suffix)\b[^>]{0,200}>${XML_TEXT}<\/${NS}\1\s*>`, 'giu');
-const XML_ADDR_EL = new RegExp(String.raw`<${NS}(streetAddressLine|city|postalCode|county|censusTract)\b[^>]{0,200}>${XML_TEXT}<\/${NS}\1\s*>`, 'giu');
-const XML_BIRTH = new RegExp(String.raw`<${NS}birthTime\b[^>]{0,200}?\bvalue\s*=\s*"([^"]{4,24})"`, 'giu');
-const XML_TELECOM = new RegExp(String.raw`<${NS}telecom\b[^>]{0,200}?\bvalue\s*=\s*"(?:(tel|fax|mailto|sms):)?([^"]{3,120})"`, 'giu');
-const XML_PERSON_BLOCK = new RegExp(String.raw`<${NS}(patientRole|guardian|relatedEntity|associatedEntity|participantRole|assignedEntity|guardianPerson|patient)\b[\s\S]{0,8000}?<\/${NS}\1\s*>`, 'giu');
-const XML_ID_EXT = new RegExp(String.raw`<${NS}id\b[^>]{0,300}?\bextension\s*=\s*"([^"]{2,80})"`, 'giu');
-const XML_NAME_TEXT = new RegExp(String.raw`<${NS}name\b[^>]{0,200}>${XML_TEXT}<\/${NS}name\s*>`, 'giu');
-const xmlValue = (m, g1, g2) => { const v = m[g1] ?? m[g2]; const st = m.index + m[0].indexOf(v, m[0].indexOf('>') + 1); return [st, st + v.length]; };
-function xmlPeople(s, out) {
-  if (!/<(?:[\w.-]{1,20}:)?(?:given|family|birthTime|patientRole|ClinicalDocument|recordTarget|streetAddressLine|telecom)\b/i.test(s)) return;
-  for (const m of s.matchAll(XML_NAME_EL)) { const [a, b] = xmlValue(m, 2, 3); push(out, a, b, 'NAME', s); }
-  for (const m of s.matchAll(XML_ADDR_EL)) { const [a, b] = xmlValue(m, 2, 3); push(out, a, b, 'ADDRESS', s); }
-  for (const m of s.matchAll(XML_BIRTH)) { const st = m.index + m[0].lastIndexOf(m[1]); push(out, st, st + m[1].length, 'DOB', s); }
-  for (const m of s.matchAll(XML_TELECOM)) { const st = m.index + m[0].lastIndexOf(m[2]); push(out, st, st + m[2].length, m[1] && /mailto/i.test(m[1]) || /@/.test(m[2]) ? 'EMAIL' : 'PHONE', s); }
-  for (const blk of s.matchAll(XML_PERSON_BLOCK)) {
-    for (const m of blk[0].matchAll(XML_ID_EXT)) { const st = blk.index + m.index + m[0].lastIndexOf(m[1]); push(out, st, st + m[1].length, 'MRN', s); }
-    for (const m of blk[0].matchAll(XML_NAME_TEXT)) { const v = m[1] ?? m[2]; if (!v || !v.trim()) continue; const [a, b] = xmlValue(m, 1, 2); push(out, blk.index + a, blk.index + b, 'NAME', s); }
-  }
-}
-// --- a name after a name label, in any case (round 19: "patient name: rosa delgado" in PDF text) ----------------------------------
-// The label is the cue: "patient name:", "name:", "full name =", "nombre del paciente:", "nom du patient :" ... followed by one to
-// four words; it stops at two spaces, a line end, punctuation, a digit or the next label word. "file name:", "product name:" and
-// other non-person labels are not cues.
-const NAME_LABEL = /(?<![\p{L}\p{N}])((?:[\p{L}'’]+\s+){0,2}?)(?:name of (?:the )?(?:patient|client|member|resident|child|insured|guarantor|subscriber|caller)|name|nombre(?: del paciente| de la paciente| completo)?|nom(?: du patient| de la patiente| complet)?|nome(?: do paciente| del paziente| completo)?|vorname|nachname|naam|imi[eę] i nazwisko)\s*[:：=]\s*/giu;
-const NAME_LABEL_NOT = /(?:file|product|item|company|business|drug|medication|medicine|brand|plan|clinic|hospital|doctor|physician|provider|practice|user|host|display|screen|app|device|model|course|test|street|city|pet|dog|cat|project|team|group|store|shop|vendor|account|domain|server|folder|document|event|venue|campaign|service|package|program|field|column|table|variable|tag|label|category|server|printer|wifi|network)\s*$/i;
-const NAME_STOPWORD = new Set('date dob born birth age sex gender member id mrn phone tel email address dx diagnosis and or is was the of mrn ssn insurance policy room bed ward admitted discharged page'.split(' '));
-function labelledNames(s, out) {
-  if (!/(?:name|nombre|nom|nome|naam|imi|patient|client|member|resident|child|insured|guarantor|subscriber|caller)\s*[:：=]/i.test(s)) return;
-  for (const m of s.matchAll(NAME_LABEL)) {
-    if (NAME_LABEL_NOT.test(m[1] || '')) continue;
-    let p = m.index + m[0].length; const words = [];
-    while (words.length < 4 && p < s.length) {
-      const wm = /^[\p{L}][\p{L}'’-]{0,30}/u.exec(s.slice(p, p + 34));
-      if (!wm || NAME_STOPWORD.has(wm[0].toLowerCase())) break;
-      words.push([p, p + wm[0].length]); p += wm[0].length;
-      if (s[p] === ' ' && /[\p{L}]/u.test(s[p + 1] || '')) { p++; continue; }
-      if (s[p] === ',' && s[p + 1] === ' ' && /[\p{L}]/u.test(s[p + 2] || '') && words.length === 1) { p += 2; continue; }
-      break;
-    }
-    if (!words.length) continue;
-    if (words.length === 1 && /\.(?:pdf|docx?|txt|png|jpe?g)$/i.test(s.slice(words[0][0], words[0][1] + 5))) continue;
-    push(out, words[0][0], words.at(-1)[1], 'NAME', s);
-  }
-}
 function formatSpans(s, g, out, { names = true, common = new Set() } = {}) {
   const found = [];
   hl7(s, found);
   fhir(s, found);
-  xmlPeople(s, found);
-  labelledNames(s, found);
   tables(s, g, found);
   urlsAndFiles(s, g, found, common);
   agesAndDevices(s, g, found);

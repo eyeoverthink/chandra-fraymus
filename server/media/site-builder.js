@@ -44,12 +44,9 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
-import { nationalTable, pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
-import { publicUrlProblem } from './public-url.js';
-import { NATIONAL_POSTAL, POSTAL_FORMATS } from './postal-centroids.js';
-import { DATE_LETTERS_EXTRA, FORM_ERRORS, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA, AREA_UI, localeChain, pickLocale } from './site-ui-strings.js';
-import { starterKeyOf } from './site-starter-i18n.js';
-import { checkEmergencyNumber } from './emergency-numbers.js';
+import { pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
+import { NATIONAL_POSTAL } from './postal-centroids.js';
+import { DATE_LETTERS_EXTRA, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA } from './site-ui-strings.js';
 
 export class SiteBuildError extends Error {
   constructor(problems) { super(`site build failed:\n- ${problems.join('\n- ')}`); this.name = 'SiteBuildError'; this.problems = problems; }
@@ -57,50 +54,6 @@ export class SiteBuildError extends Error {
 
 // ── small helpers ─────────────────────────────────────────────────────────────────────────────────────────────────
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-/** A clinic (or any item) with usable coordinates: geo { lat, lng } numeric and on the globe. */
-const hasGeo = c => { const la = Number(c?.geo?.lat), lo = Number(c?.geo?.lng); return c?.geo != null && Number.isFinite(la) && Number.isFinite(lo) && Math.abs(la) <= 90 && Math.abs(lo) <= 180; };
-/**
- * Round 18: how a clinic finder sorts by distance. The postal table (the automatic choice over all clinics, else a
- * national table for the country with the most placeable clinics) that places the most clinics wins; a clinic is placed
- * by its own geo, else by its postcode in that table, read only in the table's own country (a Lviv 79000 is never looked
- * up as a Polish code). tbl null with two or more geo clinics: the area picker. on: at least two clinics can be placed
- * (one, on a one-clinic site). Returns { tbl, areas, on, sortable: Set, uncovered: [] }.
- */
-function finderPlan(s) {
-  const items = s.items || [];
-  const explicit = isObj(s.nearby) && s.nearby.table;
-  const cc = c => String(c.address?.country || '').toUpperCase().trim();
-  const inTable = (tbl, c) => {
-    if (!tbl) return false;
-    if (!explicit && cc(c) && (tbl.national ? cc(c) !== String(tbl.cc).toUpperCase() : !['US', 'CA'].includes(cc(c)))) return false;
-    return !!zipLookup(tbl, c.address?.postalCode);
-  };
-  let placed = tbl => items.filter(c => hasGeo(c) || inTable(tbl, c));
-  const pick = list => pickZipTable(s.nearby, list.map(c => c.address?.postalCode), { countries: list.map(c => c.address?.country) });
-  const candidates = [pick(items)];
-  if (!explicit && !candidates[0]) for (const country of new Set(items.map(cc).filter(Boolean))) candidates.push(pick(items.filter(c => cc(c) === country)));
-  let tbl = null, best = -1;
-  for (const t of candidates.filter(Boolean)) { const n = placed(t).length; if (n > best) { tbl = t; best = n; } }
-  // round 19: a network across countries also reads every other clinic country's own national table (R19: 50 German
-  // and 10 Austrian clinics; Austrians could not sort and the Austrian clinics had no distance). tbl.more holds them;
-  // each clinic is placed only by its own country's table, and a visitor's code by the table whose format it has
-  if (tbl?.national && !explicit) {
-    const more = [...new Set(items.map(cc).filter(Boolean))].filter(k => k !== String(tbl.cc).toUpperCase()).map(nationalTable).filter(Boolean);
-    if (more.length) tbl = { ...tbl, more };
-  }
-  const posIn = c => {
-    if (hasGeo(c)) return [Number(c.geo.lat), Number(c.geo.lng)];
-    if (!tbl) return null;
-    if (inTable(tbl, c)) return zipLookup(tbl, c.address?.postalCode);
-    const own = (tbl.more || []).find(t => String(t.cc).toUpperCase() === cc(c));
-    return own ? zipLookup(own, c.address?.postalCode) : null;
-  };
-  if (tbl?.more) { const p = items.filter(c => posIn(c)); placed = () => p; }
-  const sortable = tbl ? placed(tbl) : items.filter(hasGeo);
-  const areas = !tbl && sortable.length > 1;
-  const on = !!s.nearby && (tbl ? sortable.length >= Math.min(2, items.length) && sortable.length > 0 : areas);
-  return { tbl: on || explicit ? tbl : null, areas: on && areas, on: on || !!explicit, sortable: new Set(sortable), uncovered: items.filter(c => !sortable.includes(c)), pos: posIn };
-}
 const slugify = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const paragraphs = v => (Array.isArray(v) ? v : String(v || '').split(/\n\s*\n/)).map(s => String(s).trim()).filter(Boolean);
@@ -122,7 +75,7 @@ export const isUntranslated = x => isObj(x) && x.needsTranslation === true && ty
 // size, opening hours, a policy, a service list, a bio) marks the object holding it: placeholder: ['price', 'hours'].
 // The preview shows a visible "sample" note on that section, the build report lists them, the CMS review list shows
 // them, and a publish build (buildSite { publish: true }) refuses until each is edited or confirmed by a person.
-const PLACEHOLDER_SKIP = new Set(['ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'claims', 'emergency']);
+const PLACEHOLDER_SKIP = new Set(['ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'claims']);
 /** Every object in the spec that still carries placeholder facts: [{ path, fields, label }]. */
 export function placeholderList(spec) {
   const out = [];
@@ -150,7 +103,7 @@ export function isLocalised(v, codes) {
   return keys.length > 0 && keys.every(k => LOC_KEY.test(k)) && keys.some(k => codes.has(k.toLowerCase())) && Object.values(v).every(isCell);
 }
 // subtrees that hold configuration, not copy
-const NOT_COPY = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations', 'claims', 'mapArt', 'emergency']);
+const NOT_COPY = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations', 'claims', 'mapArt']);
 /** Visit every localised value in a spec: fn(value, path). */
 export function eachLocalised(spec, codes, fn) {
   const walk = (node, path) => {
@@ -172,7 +125,7 @@ export function localeProblems(spec, { strictTranslations = false } = {}) {
   eachLocalised(spec, codes, (v, path) => {
     for (const c of codes) {
       if (!cellText(v[c]).trim()) out.push(`${path}: no text for "${c}" (a page never falls back to another language)`);
-      else if (isUntranslated(v[c])) untranslated.push({ path: `${path}.${c}`, locale: c, from: v[c].from || null, text: v[c].text });
+      else if (isUntranslated(v[c])) untranslated.push({ path: `${path}.${c}`, locale: c, from: v[c].from || null });
       else if (isObj(v[c]) && v[c].needsReview) review.push(`${path}.${c}`);
     }
   });
@@ -278,32 +231,22 @@ export function enforcePalette(input = {}, { strict = false } = {}) {
 const UI = {
   en: { skip: 'Skip to content', menu: 'Menu', mainNav: 'Main', langNav: 'Language', footerNav: 'Footer', breadcrumb: 'Breadcrumb', home: 'Home', book: 'Book a stay', arrival: 'Arrival', departure: 'Departure', adults: 'Adults', children: 'Children', rooms: 'Rooms', roomType: 'Room or suite', anyRoom: 'Any room or suite', promo: 'Promo code (optional)', search: 'Check availability', guests: 'Guests', stay: 'Your stay', errDates: 'Your departure date must be after your arrival date.', errRequired: 'Please choose an arrival and a departure date.', bookingNote: 'You will continue to our secure reservations partner to choose a rate and confirm. No payment is taken on this page.', from: 'From', perNight: 'per night', directions: 'Get directions', openMap: 'Open the map', notFound: 'Page not found', notFoundText: 'The page you were looking for has moved or no longer exists.', backHome: 'Return to the home page', address: 'Address', contact: 'Contact', follow: 'Follow us', rights: 'All rights reserved.', phone: 'Telephone', email: 'Email', dateHint: 'Format: {format}', sleeps: 'Sleeps', size: 'Size',
     request: 'Request an appointment', finderFilter: 'Filter clinics', byService: 'Service', byCity: 'City', allServices: 'All services', allCities: 'All cities', finderCount: '{n} of {total} clinics shown', finderNone: 'No clinic matches these filters. Choose “All” to see every clinic.', hours: 'Opening hours', services: 'Services', specialties: 'Specialties', languages: 'Languages', clinic: 'Clinic', acceptingNew: 'Accepting new patients', yourDetails: 'Your details', yourVisit: 'Your visit', fName: 'Full name', fEmail: 'Email', fPhone: 'Phone number', fContactMethod: 'How should we contact you?', contactPhone: 'Phone call', contactEmail: 'Email', fClinic: 'Clinic', anyClinic: 'Any clinic', fProvider: 'Clinician', anyProvider: 'No preference', fVisitType: 'Visit type', visitNew: 'New patient', visitReturning: 'Returning patient', fPreferredDate: 'Preferred date', fPreferredTime: 'Preferred time of day', timeAny: 'Any time', timeMorning: 'Morning', timeAfternoon: 'Afternoon', fReason: 'Reason for the visit (optional)', reasonHint: 'Share only what you are comfortable sharing.', optional: '(optional)', noticeTitle: 'Before you send', submitRequest: 'Send request', requestNote: 'We will contact you to confirm a time. Sending this form does not book an appointment.', privacy: 'Privacy notice',
-    property: 'Hotel', chooseProperty: 'Choose a hotel', errProperty: 'Please choose a hotel.', zipLabel: 'ZIP or postal code', zipSort: 'Sort by distance', zipSorted: 'Sorted by distance from {zip}. Distances are approximate.', zipSameArea: 'Sorted by distance from {zip}. Clinics in the same postal area cannot be told apart, so they are listed by name, any clinic with exactly this code first. Distances are approximate.', zipUnknown: 'We do not know the code {zip}. The clinics are shown in the usual order.', distanceAway: 'About {d} away', distanceUnknown: 'Distance unknown' },
+    property: 'Hotel', chooseProperty: 'Choose a hotel', errProperty: 'Please choose a hotel.', zipLabel: 'ZIP or postal code', zipSort: 'Sort by distance', zipSorted: 'Sorted by distance from {zip}. Distances are approximate.', zipSameArea: 'Sorted by distance from {zip}. Clinics in the same postal area cannot be told apart, so they are listed by name, any clinic with exactly this code first. Distances are approximate.', zipUnknown: 'We do not know the code {zip}. The clinics are shown in the usual order.', distanceAway: 'About {d} away' },
   fr: { skip: 'Aller au contenu', menu: 'Menu', mainNav: 'Principale', langNav: 'Langue', footerNav: 'Pied de page', breadcrumb: "Fil d'Ariane", home: 'Accueil', book: 'Réserver', arrival: 'Arrivée', departure: 'Départ', adults: 'Adultes', children: 'Enfants', rooms: 'Chambres', roomType: 'Chambre ou suite', anyRoom: 'Toutes les chambres et suites', promo: 'Code promotionnel (facultatif)', search: 'Voir les disponibilités', guests: 'Voyageurs', stay: 'Votre séjour', errDates: "La date de départ doit être postérieure à la date d'arrivée.", errRequired: "Veuillez choisir une date d'arrivée et une date de départ.", bookingNote: 'Vous serez redirigé vers notre partenaire de réservation sécurisé pour choisir un tarif et confirmer. Aucun paiement n’est demandé sur cette page.', from: 'À partir de', perNight: 'par nuit', directions: "Obtenir l'itinéraire", openMap: 'Ouvrir la carte', notFound: 'Page introuvable', notFoundText: "La page que vous cherchez a été déplacée ou n'existe plus.", backHome: "Retour à l'accueil", address: 'Adresse', contact: 'Contact', follow: 'Nous suivre', rights: 'Tous droits réservés.', phone: 'Téléphone', email: 'Courriel', dateHint: 'Format : {format}', sleeps: 'Capacité', size: 'Surface',
     request: 'Demander un rendez-vous', finderFilter: 'Filtrer les centres', byService: 'Service', byCity: 'Ville', allServices: 'Tous les services', allCities: 'Toutes les villes', finderCount: '{n} centre(s) affiché(s) sur {total}', finderNone: 'Aucun centre ne correspond à ces filtres. Choisissez « Tous » pour tout afficher.', hours: "Heures d'ouverture", services: 'Services', specialties: 'Spécialités', languages: 'Langues', clinic: 'Centre', acceptingNew: 'Accepte de nouveaux patients', yourDetails: 'Vos coordonnées', yourVisit: 'Votre consultation', fName: 'Nom complet', fEmail: 'Courriel', fPhone: 'Numéro de téléphone', fContactMethod: 'Comment souhaitez-vous être contacté ?', contactPhone: 'Appel téléphonique', contactEmail: 'Courriel', fClinic: 'Centre', anyClinic: "N'importe quel centre", fProvider: 'Praticien', anyProvider: 'Sans préférence', fVisitType: 'Type de consultation', visitNew: 'Nouveau patient', visitReturning: 'Patient déjà suivi', fPreferredDate: 'Date souhaitée', fPreferredTime: 'Moment de la journée', timeAny: "N'importe quand", timeMorning: 'Matin', timeAfternoon: 'Après-midi', fReason: 'Motif de la consultation (facultatif)', reasonHint: 'Ne partagez que ce que vous souhaitez partager.', optional: '(facultatif)', noticeTitle: 'Avant d’envoyer', submitRequest: 'Envoyer la demande', requestNote: 'Nous vous contacterons pour confirmer un horaire. Ce formulaire ne réserve pas de rendez-vous.', privacy: 'Politique de confidentialité',
-    property: 'Hôtel', chooseProperty: 'Choisissez un hôtel', errProperty: 'Veuillez choisir un hôtel.', zipLabel: 'Code postal', zipSort: 'Trier par distance', zipSorted: 'Triés par distance depuis {zip}. Les distances sont approximatives.', zipSameArea: 'Triés par distance depuis {zip}. Les distances sont approximatives. Les centres d’une même zone postale ne peuvent pas être départagés : ils sont classés par nom, celui qui a exactement ce code en premier.', zipUnknown: 'Nous ne connaissons pas le code {zip}. Les centres sont affichés dans l’ordre habituel.', distanceAway: 'À environ {d}', distanceUnknown: 'Distance inconnue' },
+    property: 'Hôtel', chooseProperty: 'Choisissez un hôtel', errProperty: 'Veuillez choisir un hôtel.', zipLabel: 'Code postal', zipSort: 'Trier par distance', zipSorted: 'Triés par distance depuis {zip}. Les distances sont approximatives.', zipSameArea: 'Triés par distance depuis {zip}. Les distances sont approximatives. Les centres d’une même zone postale ne peuvent pas être départagés : ils sont classés par nom, celui qui a exactement ce code en premier.', zipUnknown: 'Nous ne connaissons pas le code {zip}. Les centres sont affichés dans l’ordre habituel.', distanceAway: 'À environ {d}' },
   es: { skip: 'Saltar al contenido', menu: 'Menú', mainNav: 'Principal', langNav: 'Idioma', footerNav: 'Pie de página', breadcrumb: 'Ruta de navegación', home: 'Inicio', book: 'Reservar', arrival: 'Llegada', departure: 'Salida', adults: 'Adultos', children: 'Niños', rooms: 'Habitaciones', roomType: 'Habitación o suite', anyRoom: 'Cualquier habitación o suite', promo: 'Código promocional (opcional)', search: 'Ver disponibilidad', guests: 'Huéspedes', stay: 'Su estancia', errDates: 'La fecha de salida debe ser posterior a la de llegada.', errRequired: 'Elija una fecha de llegada y una de salida.', bookingNote: 'Continuará en la página segura de nuestro socio de reservas para elegir una tarifa y confirmar. En esta página no se cobra nada.', from: 'Desde', perNight: 'por noche', directions: 'Cómo llegar', openMap: 'Abrir el mapa', notFound: 'Página no encontrada', notFoundText: 'La página que busca se ha movido o ya no existe.', backHome: 'Volver a la página de inicio', address: 'Dirección', contact: 'Contacto', follow: 'Síganos', rights: 'Todos los derechos reservados.', phone: 'Teléfono', email: 'Correo electrónico', dateHint: 'Formato: {format}', sleeps: 'Capacidad', size: 'Superficie',
     request: 'Pedir una cita', finderFilter: 'Filtrar clínicas', byService: 'Servicio', byCity: 'Ciudad', allServices: 'Todos los servicios', allCities: 'Todas las ciudades', finderCount: 'Se muestran {n} de {total} clínicas', finderNone: 'Ninguna clínica coincide con estos filtros. Elija «Todos» para verlas todas.', hours: 'Horario', services: 'Servicios', specialties: 'Especialidades', languages: 'Idiomas', clinic: 'Clínica', acceptingNew: 'Acepta pacientes nuevos', yourDetails: 'Sus datos', yourVisit: 'Su consulta', fName: 'Nombre completo', fEmail: 'Correo electrónico', fPhone: 'Número de teléfono', fContactMethod: '¿Cómo prefiere que le contactemos?', contactPhone: 'Llamada telefónica', contactEmail: 'Correo electrónico', fClinic: 'Clínica', anyClinic: 'Cualquier clínica', fProvider: 'Profesional', anyProvider: 'Sin preferencia', fVisitType: 'Tipo de consulta', visitNew: 'Paciente nuevo', visitReturning: 'Paciente actual', fPreferredDate: 'Fecha preferida', fPreferredTime: 'Momento del día', timeAny: 'Cualquier hora', timeMorning: 'Mañana', timeAfternoon: 'Tarde', fReason: 'Motivo de la consulta (opcional)', reasonHint: 'Comparta solo lo que desee compartir.', optional: '(opcional)', noticeTitle: 'Antes de enviar', submitRequest: 'Enviar solicitud', requestNote: 'Le contactaremos para confirmar la hora. Enviar este formulario no reserva una cita.', privacy: 'Aviso de privacidad',
-    property: 'Hotel', chooseProperty: 'Elija un hotel', errProperty: 'Elija un hotel.', zipLabel: 'Código postal', zipSort: 'Ordenar por distancia', zipSorted: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas.', zipSameArea: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas. Las clínicas de la misma zona postal no se pueden distinguir: se listan por nombre, primero la que tiene exactamente este código.', zipUnknown: 'No conocemos el código {zip}. Las clínicas se muestran en el orden habitual.', distanceAway: 'A unos {d}', distanceUnknown: 'Distancia desconocida' },
+    property: 'Hotel', chooseProperty: 'Elija un hotel', errProperty: 'Elija un hotel.', zipLabel: 'Código postal', zipSort: 'Ordenar por distancia', zipSorted: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas.', zipSameArea: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas. Las clínicas de la misma zona postal no se pueden distinguir: se listan por nombre, primero la que tiene exactamente este código.', zipUnknown: 'No conocemos el código {zip}. Las clínicas se muestran en el orden habitual.', distanceAway: 'A unos {d}' },
 };
 // round 6: de, it, pt, nl, da, af, el, ht, vi, ko, ja, zh, ar (server/media/site-ui-strings.js)
 Object.assign(UI, UI_EXTRA);
-// round 19: the request form's error messages (site-ui-strings.js FORM_ERRORS) in en / fr / es too
-for (const c of ['en', 'fr', 'es']) Object.assign(UI[c], FORM_ERRORS[c]);
 Object.assign(SAMPLE_UI, SAMPLE_EXTRA);
 /** The interface-string keys a locale is missing (built-in table + spec.ui), so the build can refuse English fallbacks. */
 export function missingUiStrings(code, specUi = {}) {
-  const have = uiTable(code, specUi);
+  const base = String(code).split('-')[0];
+  const have = { ...(UI[base] || {}), ...(specUi?.[base] || {}), ...(specUi?.[code] || {}) };
   return Object.keys(UI.en).filter(k => typeof have[k] !== 'string');
-}
-/**
- * A locale's interface strings: built-in tables and spec.ui merged along localeChain (round 17: the full tag first, so
- * zh-TW reads the Traditional table and never the Simplified one; pt-BR reads pt-BR, then pt). No English filled in.
- */
-export function uiTable(code, specUi = {}) {
-  const out = {};
-  for (const k of localeChain(code).reverse()) Object.assign(out, UI[k] || {}, specUi?.[k] || {});
-  return out;
 }
 export const UI_LOCALES = Object.keys(UI);
 /** Built-in English interface strings (tests use them to prove a non-English page carries none). */
@@ -381,9 +324,6 @@ function httpsProblem(url, what) {
     return null;
   } catch { return `${what} must be an absolute https:// URL`; }
 }
-// round 19: what a telephone field accepts, for the browser's own check (no JavaScript) and the page script's: digits in
-// any script (\p{N}: Devanagari, Arabic-Indic, full-width) with spaces and + ( ) - . /, 5 to 40 characters
-export const TEL_PATTERN = '[\\p{N}\\s\\+\\(\\)\\-\\.\\/]{5,40}';
 const fieldList = s => (Array.isArray(s.fields) && s.fields.length ? s.fields : ['name', 'phone', 'email', 'contactMethod', 'clinic', 'visitType', 'preferredDate', 'preferredTime'])
   .map(f => (typeof f === 'string' ? { name: f } : { ...f }));
 
@@ -397,9 +337,7 @@ function normaliseSpec(raw) {
     // round 8: a regional tag (pt-BR, es-MX, en-GB, fr-CA, zh-TW) reads its base language's strings and keeps its full
     // tag (canonical case) in <html lang>, hreflang, og:locale and the switcher; its name says the region
     const tag = langTag(code), base = code.split('-')[0];
-    // round 18 review: a language without a bundled name is named by its endonym (Čeština, not "cs")
-    const endonym = () => { try { const n = new Intl.DisplayNames([base], { type: 'language', fallback: 'none' }).of(base); return n ? n.charAt(0).toLocaleUpperCase(base) + n.slice(1) : code; } catch { return code; } };
-    const [name0, og0] = LOCALE_INFO[base] || [endonym(), code.replace('-', '_')];
+    const [name0, og0] = LOCALE_INFO[base] || [code, code.replace('-', '_')];
     const regional = code.includes('-');
     const name = regional ? regionalName(tag, name0) : name0;
     const og = regional ? tag.replace('-', '_') : og0;
@@ -445,25 +383,14 @@ function normaliseSpec(raw) {
           // for how to add a region.
           const explicit = isObj(s.nearby) && s.nearby.table;
           if (explicit && !ZIP_TABLES[s.nearby.table]) problems.push(`${where}: nearby.table ${JSON.stringify(s.nearby.table)} is not a bundled postal-code table (have: ${Object.keys(ZIP_TABLES).join(', ')})`);
-          // Round 17: a clinic with geo { lat, lng } needs no table; with geo on every clinic the finder sorts by distance
-          // from a clinic area the visitor picks. Round 18: a clinic that neither a table nor its own coordinates place is
-          // listed after the sortable ones, marked "distance unknown", instead of switching distance sort off for the
-          // whole network (R18: one clinic in Lviv, or one in Ankara without geo, did that). Sorting is off only when
-          // fewer than two clinics can be placed.
-          const plan = finderPlan(s);
-          const uncovered = plan.uncovered;
-          const named = list => list.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ');
-          const bundled = `bundled: every US ZIP code and Canadian postal code at area level, national tables for ${Object.keys(NATIONAL_POSTAL).join(', ')}, plus ${Object.keys(ZIP_TABLES).join(', ')}`;
+          const tbl = pickZipTable(s.nearby, (s.items || []).map(c => c.address?.postalCode), { countries: (s.items || []).map(c => c.address?.country) });
+          // no table at all: name the clinics whose own code no bundled table knows (the ones that keep the others from sorting)
+          const uncovered = tbl ? (s.items || []).filter(c => !c.geo && !zipLookup(tbl, c.address?.postalCode)) : (u => (u.length ? u : s.items || []))((s.items || []).filter(c => !c.geo && !pickZipTable(true, [c.address?.postalCode], { countries: [c.address?.country] })));
           if (explicit) {
-            if (plan.tbl) for (const c of uncovered) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${plan.tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
-          } else if (!plan.on) {
-            // name the clinics whose own code no bundled table knows (the ones that keep the others from sorting)
-            const own = uncovered.filter(c => !pickZipTable(true, [c.address?.postalCode], { countries: [c.address?.country] }));
-            if (own.length) uncovered.splice(0, uncovered.length, ...own);
-            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${named(uncovered)} (${bundled}). Give ${uncovered.length === 1 ? 'that clinic' : 'each of these clinics'} geo { lat, lng } (with geo on every clinic the finder sorts by distance from a clinic area the visitor picks), or add a table to server/media/zip-centroids.js.`);
+            if (tbl) for (const c of uncovered) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
+          } else if (!tbl || uncovered.length) {
+            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${uncovered.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ')} (bundled: every US ZIP code and Canadian postal code at area level, national tables for ${Object.keys(NATIONAL_POSTAL).join(', ')}, plus ${Object.keys(ZIP_TABLES).join(', ')}). Give each clinic geo { lat, lng }, or add a table to server/media/zip-centroids.js.`);
             delete s.nearby;
-          } else if (uncovered.length) {
-            warnings.push(`${where}: sort by distance covers ${plan.sortable.size} of ${(s.items || []).length} clinics; ${named(uncovered)} ${uncovered.length === 1 ? 'is' : 'are'} listed after the others, marked "distance unknown": no bundled postal-code table covers ${uncovered.length === 1 ? 'it' : 'them'} and ${uncovered.length === 1 ? 'it has' : 'they have'} no geo (${bundled}). Give ${uncovered.length === 1 ? 'that clinic' : 'each of these clinics'} geo { lat, lng } to sort ${uncovered.length === 1 ? 'it' : 'them'} too.`);
           }
         }
       }
@@ -564,7 +491,7 @@ export function addressLines(a = {}, tt = v => cellText(v), lang = 'en', { withC
 }
 
 // pick a localised value: "text" | { en: "…", fr: "…" }
-function makeT(spec, { raw = false, plain = false } = {}) {
+function makeT(spec, { raw = false } = {}) {
   return (v, lang) => {
     if (v == null) return '';
     if (typeof v === 'string' || typeof v === 'number') return String(v);
@@ -573,7 +500,7 @@ function makeT(spec, { raw = false, plain = false } = {}) {
     // reader sees exactly which strings are waiting; a publish build refuses such cells.
     // Round 6: the fallback text is also marked with its own language (langMark → <span lang="en" dir="ltr"> in the
     // page, WCAG 3.1.2), so an Arabic preview keeps English punctuation in order and screen readers switch voice.
-    if (isObj(v)) { const c = v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? ''; return isUntranslated(c) && !raw ? langMark(c.from || 'en', plain ? c.text : `[${String(c.from || '?').toUpperCase()}] ${c.text}`) : cellText(c); }
+    if (isObj(v)) { const c = v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? ''; return isUntranslated(c) && !raw ? langMark(c.from || 'en', `[${String(c.from || '?').toUpperCase()}] ${c.text}`) : cellText(c); }
     return String(v);
   };
 }
@@ -853,9 +780,6 @@ picture{display:contents}
 .field input:focus-visible,.field select:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
 .field [aria-invalid="true"]{border-color:#a3261b;border-width:2px}
 .err{color:#a3261b;font-weight:600;min-height:1.5em;margin:0}
-.field-err{display:block;color:#a3261b;font-weight:600;font-size:.85rem;margin:0}
-.err-summary{border:2px solid #a3261b;padding:1rem 1.25rem;background:var(--bg);color:var(--text)}.err-summary:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
-.err-summary h3{margin:0 0 .5rem;font:600 1rem/1.4 var(--body);color:#a3261b}.err-summary ul{margin:0;padding-inline-start:1.25rem;display:grid;gap:.25rem}.err-summary a{color:#a3261b;font-weight:600;display:inline-flex;align-items:center;min-height:max(24px,1.5rem);min-width:24px}
 .bform .note{font-size:.85rem;color:var(--muted);margin:0}
 .cta-band{text-align:center;display:grid;justify-items:center;gap:1.5rem}.cta-band p{margin-inline:auto}
 [hidden]{display:none!important}
@@ -930,33 +854,24 @@ f.addEventListener('submit',function(e){msg.textContent='';[a,b,pr].forEach(func
 if(pr&&!pr.value){bad=pr;t=f.getAttribute('data-err-property')}else if(!a.value){bad=a;t=f.getAttribute('data-err-required')}else if(!b.value){bad=b;t=f.getAttribute('data-err-required')}else if(b.value<=a.value){bad=b;t=f.getAttribute('data-err-dates')}
 if(bad){e.preventDefault();bad.setAttribute('aria-invalid','true');msg.textContent=t;bad.focus()}})});
 d.querySelectorAll('form[data-request] input[data-min-today]').forEach(function(x){x.min=iso(new Date())});
-d.querySelectorAll('form[data-request]').forEach(function(f){var t0=Date.now(),min=Number(f.getAttribute('data-min-ms'))||0,hp=f.querySelector('[data-hp]'),el=f.querySelector('[data-elapsed]'),held=false,box=f.querySelector('[data-err-box]');
-if(box){f.noValidate=true;var A=function(k){return f.getAttribute(k)||''};
-var msgOf=function(x){var v=x.validity;if(v.valueMissing)return A(x.type==='checkbox'?'data-err-consent':'data-err-field');if(x.type==='tel'&&x.value&&(v.patternMismatch||(x.value.match(/\\p{N}/gu)||[]).length<5))return A('data-err-phone');if(v.typeMismatch&&x.type==='email')return A('data-err-email');if(v.rangeUnderflow&&x.type==='date')return A('data-err-date');return v.valid?'':A('data-err-field')};
-var slot=function(x){return d.getElementById(x.id+'-err')};
-var desc=function(x,on){var ids=(x.getAttribute('aria-describedby')||'').split(/\\s+/).filter(function(i){return i&&i!==x.id+'-err'});if(on)ids.push(x.id+'-err');if(ids.length)x.setAttribute('aria-describedby',ids.join(' '));else x.removeAttribute('aria-describedby')};
-var mark=function(x,m){x.setAttribute('aria-invalid','true');var s=slot(x);if(s){s.textContent=m;s.hidden=false;desc(x,true)}};
-var clear=function(x){x.removeAttribute('aria-invalid');var s=slot(x);if(s){s.textContent='';s.hidden=true;desc(x,false)}};
-var fields=function(){return[].filter.call(f.elements,function(x){return x.id&&x.name&&x.willValidate&&x.type!=='hidden'&&!x.hasAttribute('data-hp')})};
-var check=function(){var bad=[];fields().forEach(function(x){var m=msgOf(x);if(m){mark(x,m);bad.push([x,m])}else clear(x)});return bad};
-var fix=function(e){var x=e.target;if(x&&x.getAttribute&&x.getAttribute('aria-invalid')==='true'&&!msgOf(x))clear(x)};f.addEventListener('input',fix);f.addEventListener('change',fix)}
-f.addEventListener('submit',function(e){if(box&&!held){var bad=check(),ul=box.querySelector('ul');ul.textContent='';if(bad.length){e.preventDefault();bad.forEach(function(p){var li=d.createElement('li'),a=d.createElement('a'),lb=f.querySelector('label[for="'+p[0].id+'"]');a.href='#'+p[0].id;a.textContent=(lb?lb.textContent.trim()+': ':'')+p[1];a.addEventListener('click',function(ev){ev.preventDefault();p[0].focus()});li.appendChild(a);ul.appendChild(li)});box.hidden=false;box.focus();return}box.hidden=true}var ms=Date.now()-t0;if(el)el.value=String(ms);if(hp&&hp.value){e.preventDefault();return}if(held){e.preventDefault();return}if(ms<min){e.preventDefault();held=true;setTimeout(function(){if(el)el.value=String(Date.now()-t0);HTMLFormElement.prototype.submit.call(f)},min-ms)}})});
+d.querySelectorAll('form[data-request]').forEach(function(f){var t0=Date.now(),min=Number(f.getAttribute('data-min-ms'))||0,hp=f.querySelector('[data-hp]'),el=f.querySelector('[data-elapsed]'),held=false;
+f.addEventListener('submit',function(e){var ms=Date.now()-t0;if(el)el.value=String(ms);if(hp&&hp.value){e.preventDefault();return}if(held){e.preventDefault();return}if(ms<min){e.preventDefault();held=true;setTimeout(function(){if(el)el.value=String(Date.now()-t0);HTMLFormElement.prototype.submit.call(f)},min-ms)}})});
 var q=new URLSearchParams(location.search);d.querySelectorAll('form select[data-prefill]').forEach(function(s){var v=q.get(s.getAttribute('data-prefill'));if(v&&s.querySelector('option[value="'+v.replace(/[^a-z0-9-]/g,'')+'"]'))s.value=v.replace(/[^a-z0-9-]/g,'')});
 d.querySelectorAll('[data-finder]').forEach(function(f){var c=f.querySelector('[data-finder-controls]'),st=f.querySelector('[data-finder-status]'),items=[].slice.call(f.querySelectorAll('[data-clinic]'));if(!c)return;c.hidden=false;
 var sv=c.querySelector('[data-filter-service]'),ct=c.querySelector('[data-filter-city]');
 var run=function(){var s=sv?sv.value:'',k=ct?ct.value:'',n=0;items.forEach(function(li){var ok=(!s||(' '+li.getAttribute('data-services')+' ').indexOf(' '+s+' ')>=0)&&(!k||li.getAttribute('data-city')===k);li.hidden=!ok;if(ok)n++});
 st.textContent=n?c.getAttribute('data-count').replace('{n}',n).replace('{total}',items.length):c.getAttribute('data-none')};
 c.addEventListener('change',run);c.addEventListener('submit',function(e){e.preventDefault();run()})});
-d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km',orig=[].slice.call(list.querySelectorAll('[data-clinic]'));n.hidden=false;
-n.addEventListener('submit',function(e){e.preventDefault();var inp=n.querySelector('input,select'),raw=(inp.value||'').normalize('NFKC').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,only=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,16),note='';if(inp.tagName==='SELECT'&&inp.selectedIndex>=0)safe=inp.options[inp.selectedIndex].textContent;
-if(cc){var pre=/^([A-Z]{1,3})-(?=\\d)/.exec(raw),cands=[{cc:cc,fit:n.getAttribute('data-fit')||n.getAttribute('data-pat'),veh:n.getAttribute('data-veh'),lo:n.getAttribute('data-lo'),hi:n.getAttribute('data-hi'),alpha:n.getAttribute('data-alpha'),zips:z,name:n.getAttribute('data-name')}].concat(JSON.parse(n.getAttribute('data-more')||'[]'),JSON.parse(n.getAttribute('data-formats')||'[]'));if(pre){cands=cands.filter(function(t){return t.veh===pre[1]||String(t.cc).toUpperCase()===pre[1]});raw=raw.slice(pre[0].length)}k=raw;var fits=cands.filter(function(t){if(!t.fit||!new RegExp(t.fit).test(raw))return false;if(t.lo){var g=raw.replace(/\\D/g,'');if(!g||g.length>t.lo.length||g<t.lo.slice(0,g.length)||g>t.hi.slice(0,g.length))return false}return true});var withT=fits.filter(function(t){return t.zips}),pc=n.getAttribute('data-primary'),nm=function(t){return t.name||String(t.cc).toUpperCase()},ex=function(t){return(t.veh||String(t.cc).toUpperCase())+'-'+raw},lf=function(ts){var a=ts.map(nm);try{return new Intl.ListFormat(d.documentElement.lang,{type:'disjunction'}).format(a)}catch(x){return a.join(' / ')}};if(fits.length>1){var pt=pc?withT.filter(function(t){return String(t.cc).toLowerCase()===pc})[0]:null;if(pt){var oth=withT.filter(function(t){return t!==pt});note=(n.getAttribute('data-primary-msg')||'').replace('{country}',nm(pt)).replace('{zip}',safe)+(oth.length?' '+(n.getAttribute('data-primary-other')||'').replace('{others}',lf(oth)).replace('{example}',ex(oth[0])):'');fits=[pt]}else if(withT.length){orig.forEach(function(li){list.appendChild(li);var o=li.querySelector('[data-dist]');if(o)o.textContent=''});st.textContent=(n.getAttribute('data-ambiguous')||'').replace('{zip}',safe).replace('{countries}',lf(withT)).replace('{example}',ex(withT[0]));return}else fits=[]}var tb=fits[0];if(tb&&tb.zips){only=String(tb.cc).toLowerCase();var tz=tb.zips;if(tb.alpha){var ow=raw.length>4?raw.slice(0,-3):raw;c=tz[ow]||tz[ow.replace(/\\d.*$/,'')]||null}else for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=tz[dg.slice(0,i)]||null}}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
-if(!c){orig.forEach(function(li){list.appendChild(li);var o=li.querySelector('[data-dist]');if(o)o.textContent=''});st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
+d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km';n.hidden=false;
+n.addEventListener('submit',function(e){e.preventDefault();var raw=(n.querySelector('input').value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);
+if(cc){if(new RegExp(n.getAttribute('data-pat')).test(raw)){if(n.getAttribute('data-alpha')){var ow=raw.length>4?raw.slice(0,-3):raw;c=z[ow]||z[ow.replace(/\\d.*$/,'')]||null}else for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=z[dg.slice(0,i)]||null}}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
+if(!c){st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
 var R=u==='mi'?3958.8:6371,rad=Math.PI/180,fmt=new Intl.NumberFormat(d.documentElement.lang,{style:'unit',unit:u==='mi'?'mile':'kilometer',maximumFractionDigits:1});
 var nm=function(li){var t=li.querySelector('h3');return t?t.textContent:''},ex=function(li){return(li.getAttribute('data-postal')||'')===k},tie=false;
-var ds=[].slice.call(list.querySelectorAll('[data-clinic]')).map(function(li){var la=parseFloat(li.getAttribute('data-lat')),lo=parseFloat(li.getAttribute('data-lng'));if(isNaN(la)||isNaN(lo)||(only&&li.getAttribute('data-cc')!==only))return[Infinity,li];var x=Math.sin((la-c[0])*rad/2),y=Math.sin((lo-c[1])*rad/2),h=x*x+Math.cos(la*rad)*Math.cos(c[0]*rad)*y*y;return[2*R*Math.asin(Math.sqrt(h)),li]});
+var ds=[].slice.call(list.querySelectorAll('[data-clinic]')).map(function(li){var la=parseFloat(li.getAttribute('data-lat')),lo=parseFloat(li.getAttribute('data-lng'));if(isNaN(la)||isNaN(lo))return[Infinity,li];var x=Math.sin((la-c[0])*rad/2),y=Math.sin((lo-c[1])*rad/2),h=x*x+Math.cos(la*rad)*Math.cos(c[0]*rad)*y*y;return[2*R*Math.asin(Math.sqrt(h)),li]});
 ds.forEach(function(p){p[2]=isFinite(p[0])&&ds.some(function(q){return q!==p&&Math.abs(q[0]-p[0])<0.05});if(p[2])tie=true});
-ds.sort(function(p,q){if(Math.abs(p[0]-q[0])>=0.05)return p[0]-q[0];if(ex(p[1])!==ex(q[1]))return ex(p[1])?-1:1;return nm(p[1]).localeCompare(nm(q[1]),d.documentElement.lang)}).forEach(function(p){list.appendChild(p[1]);var o=p[1].querySelector('[data-dist]');if(o)o.textContent=!isFinite(p[0])?(n.getAttribute('data-nodist')||''):p[2]?'':n.getAttribute('data-away').replace('{d}',fmt.format(p[0]))});
-st.textContent=note||n.getAttribute(tie?'data-same':'data-sorted').replace('{zip}',safe)})});
+ds.sort(function(p,q){if(Math.abs(p[0]-q[0])>=0.05)return p[0]-q[0];if(ex(p[1])!==ex(q[1]))return ex(p[1])?-1:1;return nm(p[1]).localeCompare(nm(q[1]),d.documentElement.lang)}).forEach(function(p){list.appendChild(p[1]);var o=p[1].querySelector('[data-dist]');if(o)o.textContent=isFinite(p[0])&&!p[2]?n.getAttribute('data-away').replace('{d}',fmt.format(p[0])):''});
+st.textContent=n.getAttribute(tie?'data-same':'data-sorted').replace('{zip}',safe)})});
 if('IntersectionObserver' in window&&!matchMedia('(prefers-reduced-motion: reduce)').matches){var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{rootMargin:'0px 0px -8% 0px'});
 d.querySelectorAll('[data-reveal]').forEach(function(el){if(el.getBoundingClientRect().top>innerHeight*1.05){el.classList.add('pre');io.observe(el)}})}
 })();
@@ -995,7 +910,8 @@ export function measureHeader(spec) {
   const bs = spec.pages.flatMap(p => p.sections).find(isB);
   const perLocale = {}, navOnly = {};
   for (const l of spec.locales) {
-    const ui = { ...UI.en, ...uiTable(l.code, spec.ui) };
+    const base = l.code.split('-')[0];
+    const ui = { ...UI.en, ...(UI[base] || {}), ...(spec.ui?.[base] || {}), ...(spec.ui?.[l.code] || {}) };
     const up = s => String(s).toLocaleUpperCase(l.code);
     const row = { nav: navPages.map(x => up(t(x.navLabel || x.title, l.code))), langs: spec.locales.length > 1 ? spec.locales.map(langCode) : [], cta: bs ? up(bs.type === 'requestForm' ? ui.request : ui.book) : '' };
     perLocale[l.code] = headerWidth({ brand: up(t(spec.brand.name, l.code)), subline: spec.brand.subline ? up(t(spec.brand.subline, l.code)) : '', ...row });
@@ -1012,13 +928,11 @@ export function measureHeader(spec) {
 }
 
 function render(spec, ctx) {
-  // round 18: a publish build of a brief that opted into machine translation later shows its remaining starter lines in
-  // the source language, marked with that language (lang="en"), without the preview's "[EN]" prefix or banner
-  const t = makeT(spec, { plain: !!ctx.plainUntranslated });
+  const t = makeT(spec);
   const { images, palette, scrim } = ctx;
   const brand = spec.brand;
   const L = code => {
-    const ui = { ...UI.en, ...uiTable(code, spec.ui) };
+    const ui = { ...UI.en, ...(UI[code.split('-')[0]] || {}), ...((spec.ui || {})[code.split('-')[0]] || {}), ...((spec.ui || {})[code] || {}) };
     const l = spec.locales.find(x => x.code === code);
     // interface strings still English copies (uiNeedsTranslation, preview only): marked as English text
     if (uiUntranslated.has(code)) for (const k of Object.keys(ui)) if (typeof ui[k] === 'string' && ui[k] === UI.en[k] && !/\{/.test(ui[k])) ui[k] = langMark('en', ui[k]);
@@ -1028,7 +942,7 @@ function render(spec, ctx) {
   const pageSlug = (p, lang) => p.home ? '' : slugify(tRaw(p.slug || p.id, lang)) || p.id;
   // preview markers: placeholder facts per section, untranslated strings per page (a publish build has none of either)
   // a locale with no preview-note table reads them in English, marked as English (langMark)
-  const sampleUi = lang => pickLocale(SAMPLE_UI, lang) || Object.fromEntries(Object.entries(SAMPLE_UI.en).map(([k, v]) => [k, langMark('en', v)]));
+  const sampleUi = lang => SAMPLE_UI[lang.split('-')[0]] || Object.fromEntries(Object.entries(SAMPLE_UI.en).map(([k, v]) => [k, langMark('en', v)]));
   const langLabel = (code, lang) => { try { return new Intl.DisplayNames([lang], { type: 'language' }).of(code) || code; } catch { return code; } };
   const sampleNote = (s, lang) => {
     const list = placeholderList(s).map(x => `${x.label ? `${x.label}: ` : ''}${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')}`);
@@ -1357,36 +1271,10 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           // the filter only appears with JavaScript (it is a progressive enhancement); without it the full list shows
           // sort by distance from a ZIP/postal code: a bundled centroid table (server/media/zip-centroids.js), computed
           // in the page, never sent anywhere. JS only, like the filter; clinics carry their own coordinates.
-          // round 17: no postal table, but the clinics have geo (Mexico City): the visitor picks a clinic area and the list
-          // sorts by distance from it, computed in the page from the clinics' own coordinates. Round 18: finderPlan places
-          // what it can; a clinic it cannot place is listed last, marked "distance unknown" (data-nodist)
-          const plan = s.nearby ? finderPlan(s) : null;
-          const tbl = plan?.on ? plan.tbl : null;
-          const areas = !!plan?.areas;
-          const placeable = c => !!plan?.sortable.has(c);
-          const unit = (isObj(s.nearby) && s.nearby.unit) || tbl?.unit || (areas && s.items.every(c => ['US', 'GB'].includes(String(c.address?.country || '').toUpperCase())) ? 'mi' : 'km');
-          const brandName0 = t(brand.name, lang);
-          const areaName = c => { const nm = t(c.name, lang); return nm.startsWith(`${brandName0} `) && nm.length > brandName0.length + 1 ? nm.slice(brandName0.length + 1) : nm; };
-          // keys by position (clinic ids differ only in case after the page script upper-cases the value)
-          const areaKey = c => `A${s.items.indexOf(c)}`;
-          const areaUi = pickLocale(AREA_UI, lang) || { areaSorted: ui.zipSorted, areaSame: ui.zipSorted };
-          const nearAreas = areas ? `<form class="finder-controls" data-finder-near data-area hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(Object.fromEntries(s.items.filter(placeable).map(c => [areaKey(c), [Number(c.geo.lat), Number(c.geo.lng)]]))))}" data-unit="${esc(unit)}" data-sorted="${esc(areaUi.areaSorted)}" data-same="${esc(areaUi.areaSame)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-area">${esc(ui.clinic)}</label><select id="${fid}-area" name="area">${s.items.filter(placeable).map(c => `<option value="${esc(areaKey(c))}">${esc(areaName(c))}</option>`).join('')}</select></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
-          // round 18 review: when the network spans countries, a visitor's code is read against the table country's full
-          // format only (a Lima "15074" is not a five-digit Brazilian CEP prefix)
-          const crossBorder = !!tbl?.national && s.items.some(c => { const k = String(c.address?.country || '').toUpperCase(); return k && k !== String(tbl.cc).toUpperCase(); });
-          const visitorPattern = tbl?.national ? (crossBorder && tbl.full ? tbl.full : tbl.pattern) : '';
-          const pos = c => (!placeable(c) ? null : plan.pos(c));
-          // round 19: the other clinic countries' tables (finderPlan tbl.more), each read in its own format and range
-          const regionIn = cc => { try { return new Intl.DisplayNames([lang], { type: 'region' }).of(String(cc).toUpperCase()) || String(cc).toUpperCase(); } catch { return String(cc).toUpperCase(); } };
-          const moreTables = tbl?.more?.length ? tbl.more.map(m => ({ cc: m.cc, fit: m.pattern, name: regionIn(m.cc), ...(m.veh ? { veh: m.veh } : {}), ...(m.lo ? { lo: m.lo, hi: m.hi } : {}), ...(m.alpha ? { alpha: 1 } : {}), zips: m.zips })) : null;
-          // round 19 review: the formats of clinic countries with no table (FR, ES, …), so a visitor code that fits two of the
-          // network's countries is named as ambiguous instead of being read in one of them
-          const tableCcs = new Set([tbl?.cc, ...(tbl?.more || []).map(m => m.cc)].filter(Boolean).map(x => String(x).toUpperCase()));
-          const formats = tbl?.national ? [...new Set(s.items.map(c => String(c.address?.country || '').toUpperCase()).filter(k => k && !tableCcs.has(k) && POSTAL_FORMATS[k]))].map(k => ({ cc: k.toLowerCase(), fit: POSTAL_FORMATS[k][0], veh: POSTAL_FORMATS[k][1], name: regionIn(k) })) : [];
-          const primary = String(spec.primaryCountry || '').toLowerCase();
-          const primaryAttr = primary && tableCcs.has(primary.toUpperCase()) ? ` data-primary="${esc(primary)}" data-primary-msg="${esc(ui.zipPrimary)}" data-primary-other="${esc(ui.zipPrimaryOther)}"` : '';
-          const nearExtra = tbl?.national ? `${primaryAttr} data-fit="${esc(tbl.pattern)}" data-name="${esc(regionIn(tbl.cc))}" data-ambiguous="${esc(ui.zipAmbiguous)}"${formats.length ? ` data-formats="${esc(JSON.stringify(formats))}"` : ''}${tbl.veh ? ` data-veh="${esc(tbl.veh)}"` : ''}${tbl.lo ? ` data-lo="${esc(tbl.lo)}" data-hi="${esc(tbl.hi)}"` : ''}${moreTables ? ` data-more="${esc(JSON.stringify(moreTables))}"` : ''}` : '';
-          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(visitorPattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}${nearExtra}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha || moreTables?.some(m => m.alpha) ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="16" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : nearAreas;
+          const tbl = s.nearby ? pickZipTable(s.nearby, s.items.map(c => c.address?.postalCode), { countries: s.items.map(c => c.address?.country) }) : null;
+          const unit = (isObj(s.nearby) && s.nearby.unit) || tbl?.unit || 'km';
+          const pos = c => c.geo ? [Number(c.geo.lat), Number(c.geo.lng)] : zipLookup(tbl, c.address?.postalCode);
+          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(tbl.pattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
           const controls = filters || near ? `${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
           const items = s.items.map(c => {
             const a = c.address, name = t(c.name, lang);
@@ -1395,8 +1283,8 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             const facts = [hours && [ui.hours, hours], c.phone && [ui.phone, `<a href="tel:${esc(c.phone.replace(/\s+/g, ''))}">${esc(c.phone)}</a>`], svc && [ui.services, svc]].filter(Boolean);
             const dir = c.geo ? `https://www.google.com/maps/dir/?api=1&destination=${c.geo.lat},${c.geo.lng}` : null;
             const img = c.image ? imgTag(c.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : '';
-            const ll = tbl || areas ? pos(c) : null;
-            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic${tbl?.national ? ` data-cc="${esc(String(a.country || '').toLowerCase())}"` : ''} data-city="${esc(slugify(t(a.city, spec.defaultLocale)))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}${ll && a.postalCode ? ` data-postal="${esc(postalKey(a.postalCode))}"` : ''}>${img}<div class="clinic__body"><h3>${esc(name)}</h3>${tbl || areas ? '<span class="dist" data-dist></span>' : ''}<address>${addressLines(a, t, lang, { withCountry: false, country: a.country || 'US' }).map(esc).join('<br>')}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
+            const ll = tbl ? pos(c) : null;
+            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic data-city="${esc(slugify(t(a.city, spec.defaultLocale)))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}${ll && a.postalCode ? ` data-postal="${esc(postalKey(a.postalCode))}"` : ''}>${img}<div class="clinic__body"><h3>${esc(name)}</h3>${tbl ? '<span class="dist" data-dist></span>' : ''}<address>${addressLines(a, t, lang, { withCountry: false, country: a.country || 'US' }).map(esc).join('<br>')}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
           }).join('');
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<div class="finder" data-finder>${controls}<ul class="clinics">${items}</ul></div></div></section>`;
         }
@@ -1425,29 +1313,21 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             const label = `${ui[def.label]}${!isReq(f) && !def.medical && !['select', 'clinic', 'provider'].includes(def.kind) ? ` ${ui.optional}` : ''}`;
             const hintId = def.kind === 'date' ? `${id}-hint` : def.hint ? `${id}-hint` : null;
             const hint = hintId ? `<p class="hint" id="${hintId}">${esc(def.kind === 'date' ? ui.dateHint : ui[def.hint])}</p>` : '';
-            // round 19: the page script writes this field's error here, in the page language, and ties it to the control
-            // with aria-describedby (R19: an empty submit only showed the browser's own bubble, in the browser's language)
-            const errSlot = `<span class="field-err" id="${id}-err" data-field-err hidden></span>`;
             const desc = hintId ? ` aria-describedby="${hintId}"` : '';
             const opts = list => list.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('');
             let input;
-            // round 19: a telephone number is digits in any script plus spaces and + ( ) - . / (R19: "abc" was accepted)
-            if (['text', 'email', 'tel'].includes(def.kind)) input = `<input id="${id}" name="${nm}" type="${def.kind}" autocomplete="${def.autocomplete}" maxlength="${def.maxlength}"${def.kind === 'tel' ? ` pattern="${esc(TEL_PATTERN)}"` : ''}${req}${desc}>`;
+            if (['text', 'email', 'tel'].includes(def.kind)) input = `<input id="${id}" name="${nm}" type="${def.kind}" autocomplete="${def.autocomplete}" maxlength="${def.maxlength}"${req}${desc}>`;
             else if (def.kind === 'date') input = `<input id="${id}" name="${nm}" type="date" data-min-today${req}${desc}>`;
             else if (def.kind === 'select') input = `<select id="${id}" name="${nm}"${req}>${opts(def.options.map(([v, k]) => [v, ui[k]]))}</select>`;
             else if (def.kind === 'clinic') input = `<select id="${id}" name="${nm}" data-prefill="clinic"${req}><option value="">${esc(ui.anyClinic)}</option>${opts(allClinics.map(c => [c.id, t(c.name, lang)]))}</select>`;
             else if (def.kind === 'provider') input = `<select id="${id}" name="${nm}" data-prefill="provider"${req}><option value="">${esc(ui.anyProvider)}</option>${opts(allProviders.map(v => [v.id, t(v.name, lang)]))}</select>`;
             else input = `<textarea id="${id}" name="${nm}" rows="4" maxlength="${def.maxlength}"${req}${desc}></textarea>`;
-            return `<div class="field${def.kind === 'textarea' ? ' field--wide' : ''}"><label for="${id}">${esc(label)}</label>${input}${hint}${errSlot}</div>`;
+            return `<div class="field${def.kind === 'textarea' ? ' field--wide' : ''}"><label for="${id}">${esc(label)}</label>${input}${hint}</div>`;
           };
           const group = (g, legend) => { const fs = fields.filter(f => REQUEST_FIELDS[f.name].group === g); return fs.length ? `<fieldset><legend>${esc(legend)}</legend>${fs.map(control).join('')}</fieldset>` : ''; };
           const privacyHref = s.privacy ? ctaHref({ booking: false, ...s.privacy }, lang, rel) : null;
           const notice = `<div class="notice" id="${fid}-notice"><h3>${esc(t(s.noticeTitle, lang) || ui.noticeTitle)}</h3>${paragraphs(t(s.notice, lang)).map(x => `<p>${esc(x)}</p>`).join('')}${privacyHref ? `<p><a class="link" href="${esc(privacyHref)}">${esc(t(s.privacy.label, lang) || ui.privacy)}</a></p>` : ''}</div>`;
-          const consent = s.consent ? `<div class="check"><input id="${fid}-consent" name="${esc(P.consent || 'consent')}" type="checkbox" value="yes" required><label for="${fid}-consent">${esc(t(s.consent, lang))}</label></div><span class="field-err" id="${fid}-consent-err" data-field-err hidden></span>` : '';
-          // round 19: the error summary at the top of the form (role=alert; the page script fills it, moves focus to it
-          // and links each entry to its field). Without JavaScript the browser's own validation runs instead.
-          const errBox = `<div class="err-summary" data-err-box role="alert" tabindex="-1" hidden><h3>${esc(ui.errSummary)}</h3><ul></ul></div>`;
-          const errAttrs = ` data-err-field="${esc(ui.errFieldRequired)}" data-err-email="${esc(ui.errEmail)}" data-err-phone="${esc(ui.errPhone)}" data-err-consent="${esc(ui.errConsent)}" data-err-date="${esc(ui.errDateMin)}"`;
+          const consent = s.consent ? `<div class="check"><input id="${fid}-consent" name="${esc(P.consent || 'consent')}" type="checkbox" value="yes" required><label for="${fid}-consent">${esc(t(s.consent, lang))}</label></div>` : '';
           const hidden = Object.entries(s.hidden || {}).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('') + `<input type="hidden" name="${esc(P.lang || 'lang')}" value="${esc(lang)}">`;
           // bot friction, client side only (see formSecurity): a honeypot people never see or reach, and the time the
           // form was open in ms (site.js fills it and holds a submit made faster than data-min-ms until that much time has
@@ -1455,8 +1335,8 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           const trap = `<div class="hp" aria-hidden="true"><label for="${fid}-hp">Website</label><input id="${fid}-hp" name="${esc(P.honeypot || 'website')}" type="text" tabindex="-1" autocomplete="off" data-hp></div><input type="hidden" name="${esc(P.elapsed || 'form_ms')}" value="" data-elapsed>`;
           const contactDl = `<dl class="stats" style="border:0;padding:0;margin-top:2rem">${contact.phone ? `<div><dt>${esc(ui.phone)}</dt><dd style="font-size:1.3rem"><a href="tel:${esc(contact.phone.replace(/\s+/g, ''))}">${esc(contact.phone)}</a></dd></div>` : ''}${contact.email ? `<div><dt>${esc(ui.email)}</dt><dd style="font-size:1.3rem"><a href="mailto:${esc(contact.email)}">${esc(contact.email)}</a></dd></div>` : ''}</dl>`;
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap booking"><div>${headBlock()}${contactDl}</div>
-<form class="bform" data-request data-min-ms="${formMinMs(s)}" action="${esc(s.action)}" method="post" accept-charset="utf-8" aria-labelledby="${hid}"${errAttrs}>
-${errBox}${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent}${hidden}${trap}
+<form class="bform" data-request data-min-ms="${formMinMs(s)}" action="${esc(s.action)}" method="post" accept-charset="utf-8" aria-labelledby="${hid}">
+${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent}${hidden}${trap}
 <button class="btn" type="submit" aria-describedby="${fid}-notice">${esc(t(s.submitLabel, lang) || ui.submitRequest)}</button><p class="note">${esc(t(s.note, lang) || ui.requestNote)}</p></form></div></section>`;
         }
         case 'teaser': {
@@ -1499,7 +1379,7 @@ ${errBox}${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}
     const shownSample = (it, of) => { const f = it.placeholder === true ? ['*'] : Array.isArray(it.placeholder) ? it.placeholder : []; return SHOWN[of].filter(x => f.includes(x) || f.includes('*')); };
     const noteSource = s => (s.type !== 'teaser' ? s : { items: teaserItems(s).slice(0, s.limit || 3).map(it => ({ title: it.title || it.name, placeholder: shownSample(it, s.of) })).filter(x => x.placeholder.length) });
     const withSample = (s, i) => { const html = sectionHtml(s, i), note = sampleNote(noteSource(s), lang); if (!note) return html; const k = html.lastIndexOf('</div></section>'); return k < 0 ? html : html.slice(0, k) + note + html.slice(k); };
-    const untr = ctx.plainUntranslated ? [] : untranslatedOn(p, lang), su = sampleUi(lang);
+    const untr = untranslatedOn(p, lang), su = sampleUi(lang);
     const banner = [
       ...(untr.length ? [su.page.replace('{n}', untr.length).replace('{from}', langLabel(untr[0] || spec.defaultLocale, lang)).replace('{lang}', langLabel(lang, lang))] : []),
       ...(uiUntranslated.has(lang) ? [su.chrome.replace('{lang}', langLabel(lang, lang))] : []),
@@ -1630,7 +1510,7 @@ export const CLAIMS = {
   'svc:lab': /\b(lab tests?|laboratory|analyses|analisis clinicos)\b/u,
   'svc:vaccines': /\b(vaccinations?|vaccines?|vacunas?)\b/u,
 };
-const CLAIM_SKIP = new Set(['mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social', 'emergency', 'machineTranslationLater']);
+const CLAIM_SKIP = new Set(['mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social']);
 const foldClaim = t => String(t).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[’]/g, "'");
 /** The claim keys a piece of text makes. */
 export function claimsIn(text) {
@@ -1658,89 +1538,17 @@ export function claimProblems(spec) {
   return out;
 }
 
-/** Round 18 review: the emergency number check on the spec as it is now (see publishProblems). */
-export function emergencyCheckOf(spec) {
-  const em = spec?.emergency;
-  if (!em || !em.given) return null;
-  const clinics = (spec.pages || []).flatMap(p => (p.sections || []).filter(s => s.type === 'clinicFinder').flatMap(s => s.items || []));
-  const seen = new Set();
-  const countries = clinics.filter(c => (seen.has(c.id) ? false : seen.add(c.id))).map(c => {
-    const st = (em.clinics || []).find(x => x.id === c.id);
-    return st && st.as === c.address?.country ? st.raw : c.address?.country;
-  });
-  return checkEmergencyNumber(em.given, countries.length ? countries : [spec.contact?.address?.country], { override: em.override === true });
-}
 export function publishProblems(spec, loc = localeProblems({ ...spec, locales: (spec.locales?.length ? spec.locales : ['en']).map(l => (typeof l === 'string' ? { code: l.toLowerCase() } : { ...l, code: String(l.code).toLowerCase() })) })) {
   const out = [];
-  // round 19: the same sample field on many items of one list (R19: opening hours on each of 60 clinics gave 66
-  // near-identical lines) is one line per field, naming every item; the Review list confirms them together
-  const { groups, single } = groupPlaceholders(placeholderList(spec));
-  for (const x of single) out.push(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`);
-  for (const g of groups) out.push(`${g.list}: ${FIELD_LABEL[g.field] || g.field} is a sample value the brief did not give on ${g.items.length} items (${g.items.map(x => x.label || x.path).join(', ')}). Fix: edit them in the Site CMS, or press "Confirm all" on that line of the Review list if the sample is true for every one of them.`);
-  // round 18: a served locale whose STARTER copy (site-starter-i18n.js) is still English is named with the exact count
-  // and every starter key (R18: a Turkish clinic previewed 149 [EN] runs). The brief can opt into publishing them in the
-  // source language until the model pool translates them (machineTranslationLater: true); the brief's own text is
-  // never waived.
-  const later = spec.machineTranslationLater === true;
-  const starterBy = new Map(), byLoc = new Map();
-  for (const u of loc.untranslated) {
-    const key = starterKeyOf(u.text);
-    if (key) { if (!starterBy.has(u.locale)) starterBy.set(u.locale, []); starterBy.get(u.locale).push(key); continue; }
-    const k = `${u.locale}|${u.from || '?'}`; if (!byLoc.has(k)) byLoc.set(k, []); byLoc.get(k).push(u.path);
-  }
-  if (!later) for (const [l, keys] of starterBy) {
-    const n = new Map(); for (const k of keys) n.set(k, (n.get(k) || 0) + 1);
-    const list = [...n].sort((a, b) => a[0].localeCompare(b[0])).map(([k, c]) => (c > 1 ? `${k} ×${c}` : k));
-    out.push(`locale "${l}": ${keys.length} untranslated starter string(s) are still English on the "${l}" pages (no "${l}" starter copy). Starter keys (${n.size}): ${list.join(', ')}. Fix: add "${l}" lines for these keys to server/media/site-starter-i18n-*.js, or type the ${l} text for each in the Site CMS, or start the model pool and rebuild; or set machineTranslationLater: true in the brief to publish them in English until they are translated.`);
-  }
+  for (const x of placeholderList(spec)) out.push(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`);
+  const byLoc = new Map();
+  for (const u of loc.untranslated) { const k = `${u.locale}|${u.from || '?'}`; if (!byLoc.has(k)) byLoc.set(k, []); byLoc.get(k).push(u.path); }
   for (const [k, paths] of byLoc) {
     const [l, from] = k.split('|');
     out.push(`${paths.length} string(s) have no "${l}" text yet and are shown in "${from}" (no model was available to translate them): ${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ', …' : ''}. Fix: type the ${l} text for each in the Site CMS (Review list → edit), or start the model pool (Ollama on 127.0.0.1:11434) and rebuild the site from its brief so translateSpec fills them (marked needsReview).`);
   }
-  // round 18: an emergency number the country table contradicts (R18: 117 for the Philippines, which use 911)
-  // round 18 review: re-run on the clinics the spec has now (a CMS edit may have added one in another country); a
-  // clinic still as the brief wrote it keeps the brief's own country (so an unresolved or missing one is not hidden by
-  // the address default)
-  const em = emergencyCheckOf(spec);
-  if (em && em.blocked) {
-    const region = c => { try { return new Intl.DisplayNames(['en'], { type: 'region' }).of(c) || c; } catch { return c; } };
-    const fix = `Fix: correct emergencyNumber or the clinic countries in the brief (ISO codes such as PH, DE), or, if the owner confirms "${em.given}" is right for this business, set emergencyNumberOverride: true in the brief.`;
-    if (em.unresolved.length || em.unknown.length) out.push(`emergency number cannot be checked: ${[...em.unresolved.map(r => (r === '(no country)' ? 'a clinic has no country' : `clinic country "${r}" is not a country we can resolve`)), ...em.unknown.map(c => `${c} (${region(c)}) has no entry in the emergency number table`)].join('; ')}. The brief gives "${em.given}" (brief emergencyNumber). ${fix}`);
-    if (em.mismatch) {
-      const exp = Object.entries(em.expected || {}).map(([c, nums]) => `${c} (${region(c)}): ${nums.join(' or ')}`).join('; ');
-      out.push(`emergency number "${em.given}" (brief emergencyNumber) is not a listed emergency number for ${(em.wrongFor?.length ? em.wrongFor : Object.keys(em.expected || {})).join(', ')}${em.unlisted?.length ? ` (${em.unlisted.join(', ')} is not listed for any clinic country)` : ''}; the table says ${exp}. ${fix}`);
-    }
-  }
   for (const c of claimProblems(spec)) out.push(`claim not in the brief: ${c}`);
-  // round 19: a form on a public site posts only to a public https receiver (R19: https://127.0.0.1:8787/api/admin
-  // published cleanly, so every visitor's browser would have sent patient details to its own loopback)
-  for (const x of formTargets(spec)) { const why = publicUrlProblem(x.url, x.field); if (why) out.push(`${why} (${x.where})`); }
   for (const l of Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []) out.push(`locale "${l}": the menu, buttons and form labels are English copies. Fix: add spec.ui.${l} with every key translated (UI_STRINGS.en lists them) and remove "${l}" from uiNeedsTranslation.`);
-  return out;
-}
-
-/**
- * Round 19: placeholder entries grouped by list and field. An item of a list (path ending in [n]) whose field is a sample
- * on at least PLACEHOLDER_GROUP_MIN items of the same list joins that field's group; what is left is listed per item.
- * Returns { groups: [{ list, field, items: [{ path, label }] }], single: [{ path, fields, label }] }.
- */
-export const PLACEHOLDER_GROUP_MIN = 3;
-export function groupPlaceholders(list) {
-  const listOf = path => { const m = /^(.*)\[\d+\]$/.exec(path); return m ? m[1] : null; };
-  const by = new Map();
-  for (const x of list) { const l = listOf(x.path); if (l == null) continue; for (const f of x.fields) { const k = `${l}|${f}`; if (!by.has(k)) by.set(k, []); by.get(k).push(x); } }
-  const grouped = new Set([...by].filter(([, xs]) => xs.length >= PLACEHOLDER_GROUP_MIN).map(([k]) => k));
-  const groups = [...grouped].map(k => { const [l, field] = k.split('|'); return { list: l, field, items: by.get(k).map(x => ({ path: x.path, label: x.label })) }; });
-  const single = list.map(x => ({ ...x, fields: x.fields.filter(f => !grouped.has(`${listOf(x.path)}|${f}`)) })).filter(x => x.fields.length);
-  return { groups, single };
-}
-
-/** Every URL a form on the site sends visitors' input to: [{ field (the brief's name for it), where, url }]. */
-export function formTargets(spec) {
-  const out = [];
-  const pages = spec.pages || [];
-  if (spec.booking?.engineUrl != null && pages.some(p => (p.sections || []).some(s => s.type === 'booking'))) out.push({ field: 'bookingUrl', where: 'booking.engineUrl, the booking form', url: spec.booking.engineUrl });
-  for (const p of pages) for (const s of p.sections || []) if (s.type === 'requestForm') out.push({ field: 'requestUrl', where: `page ${p.id}, section ${s.id || s.type}: the appointment request form`, url: s.action });
   return out;
 }
 
@@ -1818,7 +1626,7 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   const { images, notes } = await processImages(spec, refs, { baseDir, outDir, allowPath, sharp });
   const hdr = measureHeader(spec);
   const css = themeCss(palette, scrim, spec.fonts, hdr.collapseAt, hdr.stackBelowPx);
-  const r = render(spec, { images, palette, scrim, css, csp: security.meta, collapseAt: hdr.collapseAt, plainUntranslated: publish && spec.machineTranslationLater === true });
+  const r = render(spec, { images, palette, scrim, css, csp: security.meta, collapseAt: hdr.collapseAt });
 
   const written = [];
   const put = (rel, content) => { const f = join(outDir, rel); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, content); written.push(rel.split(sep).join('/')); };

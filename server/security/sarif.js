@@ -3,7 +3,7 @@ import { RULES, RULE_BY_ID, SEVERITY_SCORE, SEVERITY_LEVEL } from './rules.js';
 
 export const SARIF_SCHEMA = 'https://json.schemastore.org/sarif-2.1.0.json';
 
-export function toSarif(findings, { root = '', version = '1.0.0', startedAt, endedAt, notes = [], extraRuns = [], skipped = [] } = {}) {
+export function toSarif(findings, { root = '', version = '1.0.0', startedAt, endedAt, notes = [], extraRuns = [] } = {}) {
   const ruleIndex = new Map(RULES.map((r, i) => [r.id, i]));
   const rules = RULES.map(r => ({
     id: r.id,
@@ -30,9 +30,7 @@ export function toSarif(findings, { root = '', version = '1.0.0', startedAt, end
         },
       }],
       partialFingerprints: { 'primaryLocationLineHash': fingerprint(f) },
-      // likely-safe tier: a SARIF note with the reason, never a `suppressions` entry (viewers hide suppressed results)
-      ...(f.tier === 'likely-safe' ? { level: 'note', rank: 10 } : {}),
-      properties: { severity: sev, 'security-severity': String(SEVERITY_SCORE[sev]), ...(f.tier ? { tier: f.tier, likelySafeBecause: f.likelySafeBecause, originalSeverity: f.originalSeverity } : {}), ...(f.downgradedBecause ? { downgradedBecause: f.downgradedBecause } : {}), ...(f.properties || {}) },
+      properties: { severity: sev, 'security-severity': String(SEVERITY_SCORE[sev]), ...(f.properties || {}) },
     };
   });
   const run = {
@@ -41,9 +39,7 @@ export function toSarif(findings, { root = '', version = '1.0.0', startedAt, end
     invocations: [{
       executionSuccessful: true,
       startTimeUtc: startedAt, endTimeUtc: endedAt,
-      // round 18: every file the scan did not analyse is a notification of its own, with its location
-      toolExecutionNotifications: [...notes.map(n => ({ level: 'note', message: { text: n } })),
-        ...skipped.map(s => ({ level: 'note', descriptor: { id: 'chandra/not-scanned' }, message: { text: `not scanned: ${s.file} (${s.reason})` }, locations: [{ physicalLocation: { artifactLocation: { uri: s.file, uriBaseId: '%SRCROOT%' } } }] }))],
+      toolExecutionNotifications: notes.map(n => ({ level: 'note', message: { text: n } })),
     }],
     results,
   };

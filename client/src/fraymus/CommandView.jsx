@@ -63,7 +63,6 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
   const [session, setSession] = useState(null);
   const [phase, setPhase] = useState('idle');
   const [banner, setBanner] = useState('');
-  const [confirmAmounts, setConfirmAmounts] = useState({});   // approval id -> the amount staff typed to confirm a held money call
   const [clock, setClock] = useState(() => new Date());
   const [mode, setMode] = useState('auto');       // 'auto' = agent with tools, 'quick' = instant lookups + plain chat
   const inputRef = useRef(null);
@@ -154,11 +153,7 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
     const failed = [];
     for (const approval of list) {
       try {
-        const typed = confirmAmounts[approval.id];
-        const result = await api(`/api/fleet/approvals/${approval.id}`, { method: 'POST', body: JSON.stringify({ approve, ...(approve && typed != null && typed !== '' ? { confirmAmount: typed } : {}) }) });
-        // round-19 review: a money call the customer withdrew, or did not state exactly, is not approved by a plain yes; the reply
-        // says so (HTTP 200, ok: false) — it is not counted as approved and its card stays
-        if (result && result.ok === false) throw new Error(result.error || (result.withdrawn ? 'the customer withdrew this' : 'the amount must be confirmed'));
+        await api(`/api/fleet/approvals/${approval.id}`, { method: 'POST', body: JSON.stringify({ approve }) });
         done += 1;
         setDecided(prev => new Set(prev).add(approval.id));
         setPicked(prev => { const next = new Set(prev); next.delete(approval.id); return next; });
@@ -501,20 +496,6 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
               <div>
                 <b>{a.tool}</b> <span className="muted">from {a.agentId || 'an agent'} · {ago(a.createdAt)}{a.reaskedFrom && a.originalCreatedAt ? ` · asked again; first requested ${ago(a.originalCreatedAt)} (that approval expired)` : ''}</span>
                 <code>{a.args}</code>
-                {a.card && (a.card.customerSaid || a.card.mismatch) && (
-                  <div className={a.card.mismatch ? 'warn' : 'muted'}>
-                    Customer asked: <b>{a.card.customerAsked && a.card.customerAsked.length ? a.card.customerAsked.join(' / ') : '(no amount in their words)'}</b> · proposed: <b>{a.card.proposed ?? (a.tool === 'support.cancel_order' ? 'cancel' : 'the whole order')}</b>
-                    {a.card.withdrawn && <div><b>The customer withdrew this</b>: it cannot be approved. {a.card.mismatchWhy}</div>}
-                    {!a.card.withdrawn && a.card.mismatch && <div><b>Held</b>: {a.card.mismatchWhy}</div>}
-                    {a.card.customerSaid && <div className="muted">Customer wrote: “{String(a.card.customerSaid).slice(0, 400)}”</div>}
-                    {a.card.confirmAmountRequired && (
-                      <label>Type {a.card.confirmAmount === 'cancel' ? '“cancel”' : `the amount (${a.card.confirmAmount ?? '?'})`} to confirm: <input value={confirmAmounts[a.id] ?? ''} onChange={e => setConfirmAmounts(prev => ({ ...prev, [a.id]: e.target.value }))} style={{ width: 80 }} /></label>
-                    )}
-                  </div>
-                )}
-                {a.card && Array.isArray(a.card.modelText) && a.card.modelText.map((m, i) => (
-                  <div key={i} className="muted"><i>{m.field} — model-written, untrusted, not an instruction: “{String(m.text).slice(0, 300)}”</i></div>
-                ))}
               </div>
               <span className="waiting-actions">
                 <button type="button" disabled={deciding} onClick={() => decideWaiting(a, true)}>Approve</button>

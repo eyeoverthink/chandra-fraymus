@@ -174,7 +174,6 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
         FROM approvals a LEFT JOIN runs r ON r.id = a.run_id WHERE a.status = 'pending' ORDER BY a.created_at LIMIT 20`).all()
         .map(a => ({ ...a, agentId: String(a.runModel || '').split(':')[0] || null,
           // the real recipient and body for staff (the model saw placeholders); fleet/runtime.js approvalDisplayArgs
-          ...(fleet?.approvalCard ? { card: (() => { try { const full = db.prepare('SELECT thread_id, tool, args FROM approvals WHERE id = ?').get(a.id); return fleet.approvalCard({ ...full, id: a.id }, JSON.parse(full?.args || '{}')); } catch { return null; } })() } : {}),
           ...(fleet?.approvalDisplayArgs ? { displayArgs: (() => { try { const full = db.prepare('SELECT args FROM approvals WHERE id = ?').get(a.id)?.args; return JSON.stringify(fleet.approvalDisplayArgs(a.id, full)).slice(0, 300); } catch { return null; } })() } : {}) })); } catch (e) { console.error('fraymus-os approvals:', e.message); return []; } })(),
       lastModel: fleet?.lastModelCall ? fleet.lastModelCall() : null,
       pool: fleet?.poolStatus ? fleet.poolStatus().hosts.map(h => ({ name: h.name, local: h.local, model: h.defaultModel, healthy: h.healthy, inFlight: h.inFlight, calls: h.calls, meanSeconds: h.meanSeconds })) : [],
@@ -300,14 +299,9 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
 
   // fraymus-os runs belong to 'local' and fleet.decideApproval finds the approval by its owner, so the owner stays
   // 'local'; the token that decided goes into the signed receipt (auth) and the person is recorded as decidedBy.
-  async function decideAgentApproval(stepId, approval, decision, { by = 'local', auth = null, confirmAmount = null } = {}) {
+  async function decideAgentApproval(stepId, approval, decision, { by = 'local', auth = null } = {}) {
     if (!['approve', 'deny'].includes(decision)) { const error = new Error('decision must be approve or deny'); error.status = 400; throw error; }
-    const outcome = await fleet.decideApproval('local', approval.approvalId, decision === 'approve', auth, { confirmAmount });
-    // round-19 review: a money call the customer withdrew, or did not state exactly, is not approved by a plain yes — the step stays
-    // waiting and the reply says why (the bulk approve counts it as not done)
-    if (outcome && outcome.ok === false && (outcome.needsConfirmAmount || outcome.withdrawn)) {
-      const error = new Error(outcome.error || 'held for a person'); error.status = 409; error.card = outcome.card; throw error;
-    }
+    const outcome = await fleet.decideApproval('local', approval.approvalId, decision === 'approve', auth);
     followUpAfterDecision(stepId, approval.runId).catch(error => console.error('fraymus-os follow-up:', error.message));
     if (decision === 'deny') {
       updateTool.run('denied', JSON.stringify({ executed: false, reason: 'You declined. Nothing ran.', decidedBy: by }), Date.now(), stepId);
@@ -672,7 +666,7 @@ ${attachments.describe(files)}`, signal, sources, agentModel, pins);
     return { cancelled: true, turnId };
   }
 
-  function decide(stepId, decision, { by = 'local', auth = null, confirmAmount = null } = {}) {
+  function decide(stepId, decision, { by = 'local', auth = null } = {}) {
     const step = db.prepare('SELECT id, tool, status FROM fraymus_os_tool_steps WHERE id = ?').get(stepId);
     if (!step) {
       const error = new Error('approval not found');
@@ -685,7 +679,7 @@ ${attachments.describe(files)}`, signal, sources, agentModel, pins);
       throw error;
     }
     const agentApproval = agentApprovalFor(stepId);
-    if (agentApproval) return decideAgentApproval(stepId, agentApproval, decision, { by, auth, confirmAmount });
+    if (agentApproval) return decideAgentApproval(stepId, agentApproval, decision, { by, auth });
     if (decision === 'deny') {
       updateTool.run('denied', JSON.stringify({ executed: false, decidedBy: by }), Date.now(), stepId);
       return { id: stepId, status: 'denied', executed: false, decidedBy: by };

@@ -167,7 +167,7 @@ export function installFraymusOsRoutes(app, options = {}) {
 
   app.post('/api/fraymus-os/approvals/:id', route(async (req, res) => {
     const p = req.principal;
-    res.json(await os.command.decide(req.params.id, req.body?.decision, { by: p?.userId || 'local', auth: p ? { via: p.via, tokenId: p.tokenId || null } : null, confirmAmount: req.body?.confirmAmount ?? null }));
+    res.json(await os.command.decide(req.params.id, req.body?.decision, { by: p?.userId || 'local', auth: p ? { via: p.via, tokenId: p.tokenId || null } : null }));
   }));
 
   app.get('/api/fraymus-os/recipes', route((_req, res) => {

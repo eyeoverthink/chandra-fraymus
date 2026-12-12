@@ -69,8 +69,7 @@ test('brief facts kept: a "courtyard" room is a courtyard room (never "Classic r
   const rooms = sectionsOf(built['zahra-riads'].spec, 'rooms').find(s => s.schema === 'rooms').items;
   assert.equal(rooms.length, 1);
   assert.equal(rooms[0].title.en, 'Courtyard room'); assert.equal(rooms[0].title.fr, 'Chambre côté patio');
-  // round 17: the starter's courtyard room ships in Arabic (site-starter-i18n.js); unknown words are still marked (below)
-  assert.equal(rooms[0].title.ar, 'غرفة مطلة على الفناء');
+  assert.equal(rooms[0].title.ar.needsTranslation, true, 'Arabic waits for a translation, marked');
   const html = read(built['zahra-riads'].out, 'en/rooms/index.html');
   assert.match(html, /Courtyard room/); assert.doesNotMatch(html, /Classic room/);
   const odd = roomKind('rooftop-hammam', 'medina');
@@ -138,8 +137,7 @@ test('languages: 15 bundled interface tables; Arabic pages are lang="ar" dir="rt
   assert.doesNotMatch(ar, />Skip to content<|>Menu</);
   // every [EN] fallback run sits in a span that says it is English, left-to-right (WCAG 3.1.2; bidi punctuation)
   const body = ar.slice(ar.indexOf('<body'));
-  // (round 17: the starter copy is Arabic now, so only the brief's own English text is left to mark)
-  assert.ok((body.match(/<span lang="en" dir="ltr">\[EN\]/g) || []).length > 0);
+  assert.ok((body.match(/<span lang="en" dir="ltr">\[EN\]/g) || []).length > 5);
   assert.equal(body.replace(/<span lang="en" dir="ltr">\[EN\]/g, '').match(/>\s*\[EN\]/g), null, 'every [EN] text run in the page is wrapped (attributes cannot be)');
   assert.doesNotMatch(ar, /[\uE000-\uE002]/, 'no marker characters leak');
   assert.match(read(built['kyma-santorini'].out, 'el/index.html'), /<html lang="el" dir="ltr">[\s\S]*Μενού/);

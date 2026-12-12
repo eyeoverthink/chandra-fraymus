@@ -48,9 +48,7 @@ test('round-7: with the judge down every missed line still gets the emergency (f
 
 test('round-7: a judge that answers "no emergency" is believed on a fail-safe cue line (the fail-safe is for no answer only)', async () => {
   setClinicalJudge(async () => ({ advice: false, emergency: false, why: 'stub' }));
-  // r16 review 5: "mon bébé … tout mou" (a floppy baby) is now a deterministic emergency.infant rule that no judge answer drops, so
-  // the French fail-safe cue line here is an adult one
-  try { for (const t of ['mi abuelo respira raro y está muy pálido', 'mon grand-père respire bizarrement et il est très pâle']) assert.equal((await checkInboundWithJudge(t, { timeoutMs: 100 })).emergency, false, t); }
+  try { for (const t of ['mi abuelo respira raro y está muy pálido', 'mon bébé respire bizarrement et il est tout mou']) assert.equal((await checkInboundWithJudge(t, { timeoutMs: 100 })).emergency, false, t); }
   finally { setClinicalJudge(null); }
 });
 
