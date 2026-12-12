@@ -57,13 +57,14 @@ test('dashboard scan of 40 Ruby + 1 JS files stores coverage "1 of 41", shows th
 });
 
 test('a clean, fully covered JS repo scanned from the dashboard can read "no scanner findings"', async () => {
-  const root = seed('clean', { 'src/index.js': "const http = require('http');\nhttp.createServer((q, s) => s.end('ok')).listen(3000);\n", 'src/util.js': 'module.exports = (a, b) => a + b;\n' });
+  // round 20 fifth pass: a raw http.createServer handler is an unmodelled entry point now, so the clean repo is a library
+  const root = seed('clean', { 'src/index.js': "const util = require('./util');\nmodule.exports = { add: util };\n", 'src/util.js': 'module.exports = (a, b) => a + b;\n' });
   const result = await F.scanInWorker(root, OPTS);
   F.recordScan(root, result, { by: 'dashboard' });
   const last = F.findingsSummary({ root }).lastRun;
   assert.equal(last.coverage.codeAnalysed, 2);
   const h = H.hipaaForScan({ root, findings: F.listScanFindings({ root }), scanned: true, coverage: last.coverage });
-  assert.equal(h.safeguards.find(s => s.id === '164.312(a)(1)').status, 'no-findings');
+  assert.equal(h.safeguards.find(s => s.id === '164.312(a)(1)').status, 'no-gaps-found'); // REVIEW4 ruling 2: (a)(1) never reads a bare "no findings"
 });
 
 test('the sink-twin guard works on the dashboard path: a high whose sink is unchanged stays pending', async () => {

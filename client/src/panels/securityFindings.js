@@ -26,7 +26,7 @@ export const LIKELY_SAFE_META = { label: 'Likely safe', color: '#0ea5e9', help: 
 export const isLikelySafe = f => f?.tier === 'likely-safe';
 export const statusMeta = (s) => STATUS[s] || { label: String(s || 'Unknown'), color: '#6b7280', help: '' };
 
-const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Partial', color: '#f59e0b' }, gap: { label: 'Gap', color: '#dc2626' }, 'not-assessed': { label: 'Not assessed', color: '#6b7280' }, 'partially-assessed': { label: 'Partially assessed', color: '#a3a3a3' }, 'no-findings': { label: 'No scanner findings', color: '#0ea5e9' }, 'not-scanned': { label: 'Not scanned', color: '#6b7280' } };
+const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Partial', color: '#f59e0b' }, gap: { label: 'Gap', color: '#dc2626' }, 'not-assessed': { label: 'Not assessed', color: '#6b7280' }, 'partially-assessed': { label: 'Partially assessed', color: '#a3a3a3' }, 'no-findings': { label: 'No scanner findings', color: '#0ea5e9' }, 'no-gaps-found': { label: 'No gaps found (modelled entry points)', color: '#0ea5e9' }, 'not-scanned': { label: 'Not scanned', color: '#6b7280' } };
 
 /** Round 19: how much of the scanned code was read, per language (files analysed vs not analysed). */
 export function coverageLines(coverage) {

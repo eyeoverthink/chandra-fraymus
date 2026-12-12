@@ -318,12 +318,34 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
       const note = `${um} route registration(s) or framework(s) are not modelled by this scanner, so access control there was not assessed (${ex}).`;
       if (status === 'no-findings') { status = 'partially-assessed'; summary = note; } else summary = `${summary} ${note}`;
     }
+    // round 20 (fifth pass, REVIEW4 ruling 5): an exposure field from a Helm value that could not be resolved
+    const iu = (cov?.iacUnresolved || []).length;
+    if (iu && (s.id === '164.312(a)(1)' || s.id === '164.312(e)(1)') && wasScanned) {
+      const note = `${iu} exposure setting(s) come from Helm values the scanner could not resolve, so they were not assessed (${cov.iacUnresolved.slice(0, 3).map(u => `${u.file}:${u.line}: ${u.why}`).join('; ')}).`;
+      if (status === 'no-findings') { status = 'partially-assessed'; summary = note; } else summary = `${summary} ${note}`;
+    }
     const su = cov?.injection?.unresolvedCount || 0;
     if (su && s.id === '164.312(c)(1)' && wasScanned) {
       const note = `${su} call(s) into a module with a database sink could not be followed to it, so injection there was not assessed (${(cov.injection.unresolved || []).slice(0, 3).map(u => `${u.file}:${u.line} ${u.callee}(): ${u.why}`).join('; ')}).`;
       if (status === 'no-findings') { status = 'partially-assessed'; summary = note; } else summary = `${summary} ${note}`;
     }
-    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, coverage: covered, likelySafeShown: structural.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
+    // round 20 (fifth pass, REVIEW4 ruling 2): static analysis cannot prove there is no unauthenticated route, so access
+    // control and authentication never read a bare "no findings". Their best status is "no gaps found in N modelled entry
+    // points (0 unmodelled)", and the network-surface inventory is attached; without an inventory they are partial
+    let inventory;
+    if (s.id === '164.312(a)(1)' || s.id === '164.312(d)') {
+      inventory = cov?.auth?.entries || null;
+      if (status === 'no-findings') {
+        if (!inventory) { status = 'partially-assessed'; summary = 'The scan recorded no inventory of entry points (an older scan): rescan before reading this as clean.'; }
+        else {
+          const modelled = inventory.filter(e => e.state !== 'unmodelled' && e.state !== 'unknown');
+          const pub = modelled.filter(e => e.state === 'public').length;
+          status = 'no-gaps-found';
+          summary = `No gaps found in ${modelled.length} modelled entry point${modelled.length === 1 ? '' : 's'} (0 unmodelled)${pub ? `; ${pub} public by design, each with its reason` : ''}${structural.length ? `; ${structural.length} likely-safe shown` : ''}. Static analysis cannot prove there is no unauthenticated route, so check the inventory.`;
+        }
+      }
+    }
+    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, inventory, coverage: covered, likelySafeShown: structural.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
   });
   return { spec: HIPAA_SPEC, disclaimer: HIPAA_SCAN_DISCLAIMER, observedAt: new Date(now).toISOString(), target: { kind: 'scanned-app', root: String(root || ''), label: `the scanned application at ${root} (its code findings), not this Chandra install` }, coverage: cov, safeguards };
 }

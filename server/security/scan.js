@@ -5,6 +5,7 @@ import { readdirSync, lstatSync, readFileSync, existsSync, openSync, readSync, c
 import { join, relative, sep, resolve, extname, basename, posix } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { analyzeSource } from './analyze.js';
+import { parseSimpleYaml } from './analyze-more.js';
 import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, terraformOpenVars, POLY_LANG } from './analyze-more.js';
 import { UNMODELLED_FW } from './analyze.js';
 import { buildAuthModel, gateBehaviour, credentialGate } from './auth-model.js';
@@ -380,8 +381,11 @@ export function scanRepo(root, opts = {}) {
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
   const analysedFiles = [];
   // round 20 (second pass, ruling 1): endpoints reached through a mount the scanner could not resolve: "auth unknown"
-  const authUnknown = []; const authStats = { endpoints: 0 }; const authUnmodelled = []; const sinkUnresolved = [];
+  const authUnknown = []; const authStats = { endpoints: 0 }; const authUnmodelled = []; const sinkUnresolved = []; const authEntries = []; const iacUnresolved = [];
   const sinkSites = new Set();                // review r19 (2): "file|rule|function|callee#n" of every sink candidate seen
+  // round 20 (fifth pass, REVIEW4 ruling 5): Helm charts: values.yaml next to Chart.yaml, used to render templates/*.yaml
+  const helmValues = new Map();
+  for (const f of files) { if (!f.config || !f.text || !/(?:^|\/)values\.ya?ml$/i.test(f.rel)) continue; const dir = posix.dirname(f.rel) === '.' ? '' : posix.dirname(f.rel); if (files.some(g => g.rel === (dir ? dir + '/' : '') + 'Chart.yaml')) helmValues.set(dir, parseSimpleYaml(f.text)); }
   const tfOpenVars = terraformOpenVars(files.filter(f => f.config && f.text && /\.(?:tf|tfvars|hcl)$/i.test(f.rel)).map(f => [f.rel, f.text]));
   for (const f of files) {
     if (f.unreadable || f.noScript) continue;
@@ -389,11 +393,12 @@ export function scanRepo(root, opts = {}) {
     const text = (f.config || f.poly || f.template || f.secretsOnly) ? f.text : texts.get(f.rel);
     if (text === undefined) continue;
     try {
-      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps });
+      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries });
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
       for (const s of list.sites || []) sinkSites.add(`${f.rel}|${s}`);
+      for (const u of list.iacUnresolved || []) iacUnresolved.push({ file: f.rel, ...u });
       for (const s of list.skips || []) skipLater(`${f.rel}:${s.line}`, s.reason, 'part of a file not read');
       scannedFiles.push(f.rel);
       if (!f.secretsOnly) { analysed++; analysedFiles.push(f.rel); }
@@ -462,7 +467,8 @@ export function scanRepo(root, opts = {}) {
     if (!f.config || !f.text || !/(?:^|\/)package\.json$/.test(f.rel)) continue;
     try { const j = JSON.parse(f.text); for (const dep of UNMODELLED_FW) if (['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].some(k => j[k] && typeof j[k] === 'object' && dep in j[k])) frameworks.push({ file: f.rel, name: dep, why: `${dep} is a dependency: this scanner has no model of its routes, so access control there is not assessed` }); } catch { /* not JSON */ }
   }
-  coverage.auth = { endpoints: authStats.endpoints, unknownCount: authUnknown.length, unknown: authUnknown.slice(0, 200), unresolvedMounts: (authModel.graph?.unresolved || []).slice(0, 50), unmodelled: authUnmodelled.slice(0, 200), unmodelledCount: authUnmodelled.length, frameworks };
+  coverage.auth = { endpoints: authStats.endpoints, unknownCount: authUnknown.length, unknown: authUnknown.slice(0, 200), unresolvedMounts: (authModel.graph?.unresolved || []).slice(0, 50), unmodelled: authUnmodelled.slice(0, 200), unmodelledCount: authUnmodelled.length, frameworks, entries: authEntries.slice(0, 1000), entryCount: authEntries.length };
+  coverage.iacUnresolved = iacUnresolved.slice(0, 200);
   coverage.injection = { unresolved: sinkUnresolved.slice(0, 200), unresolvedCount: sinkUnresolved.length };
   if (authUnmodelled.length || frameworks.length) notes.unshift(`routes not modelled: ${authUnmodelled.length} route registration(s) and ${frameworks.length} framework dependenc(ies) this scanner has no model for (${[...authUnmodelled.slice(0, 3).map(u => `${u.file}:${u.line}: ${u.why}`), ...frameworks.slice(0, 2).map(x => `${x.file}: ${x.name}`)].join('; ')}): access control there is not assessed`);
   if (sinkUnresolved.length) notes.unshift(`sink calls not followed: ${sinkUnresolved.length} call(s) into a module with a database sink could not be followed to it (${sinkUnresolved.slice(0, 3).map(u => `${u.file}:${u.line} ${u.callee}()`).join('; ')}): injection there is not assessed`);

@@ -163,6 +163,12 @@ function HipaaTab({ root }) {
           {s.findings && <div style={{ ...muted, marginBottom: 4 }}>{s.summary}</div>}
           {s.findings?.length > 0 && <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.findings.slice(0, 50).map((x, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{x.file}:{x.line}</code> {x.ruleId} ({x.severity}{x.tier === 'likely-safe' ? ', likely safe' : ''}{x.status && x.status !== 'open' ? `, ${statusMeta(x.status).label.toLowerCase()}` : ''})</li>)}</ul>}
           {s.gaps?.length > 0 && <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.gaps.map((g, i) => <li key={i} style={{ fontSize: 12, color: '#fca5a5' }}>{g}</li>)}</ul>}
+          {Array.isArray(s.inventory) && (
+            <details style={{ marginTop: 6 }} data-testid="entry-inventory">
+              <summary style={{ fontSize: 12, color: '#c4c4d8', cursor: 'pointer' }}>Entry points the scan found ({s.inventory.length})</summary>
+              <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.inventory.slice(0, 300).map((e, i) => <li key={i} style={{ fontSize: 12, color: e.state === 'gap' ? '#fca5a5' : e.state === 'unmodelled' || e.state === 'unknown' ? '#fbbf24' : '#c4c4d8' }}><code>{e.file}:{e.line}</code> {e.kind}{e.method ? ` ${e.method}` : ''}{e.path ? ` ${e.path}` : ''}: {e.state} ({e.why})</li>)}</ul>
+            </details>
+          )}
         </div>
       ))}
     </div>

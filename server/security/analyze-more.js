@@ -403,9 +403,47 @@ function actions(lines, out) {
   });
 }
 
+// ---------- Helm (round 20, fifth pass, REVIEW4 ruling 5) ----------
+/** A small YAML reader for values.yaml: nested maps of scalars by indentation (lists and anchors are ignored). */
+export function parseSimpleYaml(text) {
+  const root = {}; const stack = [{ indent: -1, obj: root }];
+  for (const raw of String(text).split('\n')) {
+    const line = raw.replace(/\r$/, '');
+    if (!line.trim() || /^\s*#/.test(line) || /^\s*-\s/.test(line) || /^---/.test(line)) continue;
+    const m = line.match(/^(\s*)([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:\s*(.*?)\s*(?:\s#.*)?$/);
+    if (!m) continue;
+    const indent = m[1].length; const key = m[2].replace(/^["']|["']$/g, ''); const val = m[3];
+    while (stack.length > 1 && stack[stack.length - 1].indent >= indent) stack.pop();
+    const parent = stack[stack.length - 1].obj;
+    if (val === '' || val === '|' || val === '>') { parent[key] = {}; stack.push({ indent, obj: parent[key] }); }
+    else parent[key] = val.replace(/^["']|["']$/g, '');
+  }
+  return root;
+}
+const EXPOSURE_KEY = /^\s*-?\s*(type|hostNetwork|hostPID|hostIPC|privileged|allowPrivilegeEscalation|runAsUser|runAsNonRoot|loadBalancerSourceRanges)\s*:/;
+/** Render `{{ .Values.x }}`, `{{ .Values.x | default y }}` and `{{ default y .Values.x }}` in a chart template line by line. */
+function renderHelm(lines, values) {
+  const lookup = (path) => { let v = values; for (const p of path.split('.')) { if (v == null || typeof v !== 'object' || !(p in v)) return undefined; v = v[p]; } return typeof v === 'object' ? undefined : v; };
+  const unq = (x) => (x == null ? x : String(x).replace(/^["']|["']$/g, ''));
+  const unresolved = [];
+  const out = lines.map((line, i) => {
+    let bad = false;
+    const r = line.replace(/\{\{-?\s*(?:default\s+("[^"]*"|'[^']*'|[\w.-]+)\s+\.Values\.([\w.]+)|\.Values\.([\w.]+)(?:\s*\|\s*default\s+("[^"]*"|'[^']*'|[\w.-]+))?(?:\s*\|\s*quote)?)\s*-?\}\}/g, (all, d1, p1, p2, d2) => {
+      const v = lookup(p1 || p2); const d = unq(d1 ?? d2);
+      if (v !== undefined) return v; if (d !== undefined) return d;
+      bad = true; return all;
+    });
+    if ((bad || /\{\{[^}]*\.Values\./.test(r)) && EXPOSURE_KEY.test(r)) unresolved.push({ line: i + 1, why: `${r.trim().slice(0, 80)}: the Helm value could not be resolved from values.yaml` });
+    return r;
+  });
+  return { lines: out, unresolved };
+}
 /** Config / IaC file: secrets (analyzeConfig) + the IaC rules for its type + TLS facts. */
-export function analyzeConfigFile(rel, text, { tfOpenVars = new Set() } = {}) {
-  const lines = text.split('\n').map(l => l.replace(/\r$/, ''));  // round 20: CRLF files read like LF ones
+export function analyzeConfigFile(rel, text, { tfOpenVars = new Set(), helmValues = null } = {}) {
+  let lines = text.split('\n').map(l => l.replace(/\r$/, ''));  // round 20: CRLF files read like LF ones
+  // round 20 (fifth pass): a chart template is rendered with its values.yaml before the Kubernetes rules read it
+  let iacUnresolved = [];
+  if (helmValues && /\.ya?ml$/i.test(rel)) for (const [dir, values] of helmValues) if (rel.startsWith(dir ? `${dir}/templates/` : 'templates/')) { const r = renderHelm(lines, values); lines = r.lines; iacUnresolved = r.unresolved; break; }
   const base = rel.split('/').pop();
   const out = [];
   if (/\.(?:tf|tfvars|hcl)$/i.test(base)) terraform(lines, out, tfOpenVars, rel);
@@ -416,6 +454,7 @@ export function analyzeConfigFile(rel, text, { tfOpenVars = new Set() } = {}) {
   const cfg = analyzeConfig(rel, text);
   const res = withSnippets(lines, [...cfg, ...out]);
   Object.defineProperty(res, "skips", { value: cfg.skips || [], enumerable: false });
+  Object.defineProperty(res, 'iacUnresolved', { value: iacUnresolved, enumerable: false });
   return res;
 }
 
