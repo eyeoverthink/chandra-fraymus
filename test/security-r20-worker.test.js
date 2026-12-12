@@ -64,7 +64,10 @@ test('a clean, fully covered JS repo scanned from the dashboard can read "no sca
   const last = F.findingsSummary({ root }).lastRun;
   assert.equal(last.coverage.codeAnalysed, 2);
   const h = H.hipaaForScan({ root, findings: F.listScanFindings({ root }), scanned: true, coverage: last.coverage });
-  assert.equal(h.safeguards.find(s => s.id === '164.312(a)(1)').status, 'no-gaps-found'); // REVIEW4 ruling 2: (a)(1) never reads a bare "no findings"
+  // round 21 (ruling 2): a library with 0 entry points is never good news for access control; integrity still reads clean
+  assert.equal(h.safeguards.find(s => s.id === '164.312(a)(1)').status, 'partially-assessed');
+  assert.match(h.safeguards.find(s => s.id === '164.312(a)(1)').summary, /0 entry points/);
+  assert.equal(h.safeguards.find(s => s.id === '164.312(c)(1)').status, 'no-findings');
 });
 
 test('the sink-twin guard works on the dashboard path: a high whose sink is unchanged stays pending', async () => {

@@ -33,3 +33,12 @@ export function maskSecrets(line) {
   return s.slice(0, 300);
 }
 export const safeSnippet = (ruleId, snippet) => (SECRET_RULE_IDS.has(ruleId) ? maskSecrets(snippet) : String(snippet || '').slice(0, 300));
+
+/**
+ * Round 21 (ruling 5): advisory-severity items are information only. They stay listed (with their tier and reason), but
+ * they never lower a HIPAA safeguard's status: a JWT verify without an algorithms list (jsonwebtoken 9 refuses "none"
+ * and key confusion by default) and a container image without a pinned version are hardening advice, not a hole.
+ * jws.verify, which really does read the algorithm from the token header, is not an advisory.
+ */
+export const ADVISORY_RULES = new Set(['jwt/no-algorithm-pin', 'iac/unpinned-image']);
+export const isAdvisory = f => !!f && (f.tier === 'advisory' || (ADVISORY_RULES.has(f.ruleId) && !/^jws\.verify/.test(String(f.message || ''))));

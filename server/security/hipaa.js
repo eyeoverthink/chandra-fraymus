@@ -16,6 +16,7 @@ import { db } from '../db.js';
 import { uiPairingRequired } from '../local-operator.js';
 import { verifyChain, signingKeyInfo } from '../fleet/receipts.js';
 import { DEFAULT_PAT_TTL_DAYS } from '../mcp/auth.js';
+import { isAdvisory } from './tier.js';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const HIPAA_SPEC = 'HIPAA Security Rule, 45 CFR 164.312 (technical safeguards)';
@@ -261,10 +262,12 @@ export const HIPAA_SCAN_DISCLAIMER = 'A map of the scanned application\'s code f
  * The 164.312 table of a SCANNED app (not Chandra's own install): each standard lists the open findings that bear on
  * it. Status: gap (an open critical/high in the main list), partial (open lower findings, likely-safe ones, accepted
  * risks or requests pending second review), no-findings (the scanner has rules for it and found nothing: not proof),
+ * for access control and authentication inventory-needs-confirmation (round 21: no gaps in the entry points found, but
+ * only a person can say the list is complete) or no-gaps-found (an admin confirmed the inventory of this exact code),
  * not-assessed (no scanner rule looks at it, e.g. audit controls). Never "met". Works on scanRepo() findings or on
  * stored findings (listScanFindings), whose fixed, gone and confirmed false-positive entries drop out.
  */
-export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, coverage = null } = {}) {
+export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, coverage = null, confirmation = null } = {}) {
   // review r18: a root with no scan on record is "not scanned", never "no findings" (absence of a scan is not evidence)
   const wasScanned = scanned ?? (findings || []).length > 0;
   const live = (findings || []).filter(x => x.present !== false && x.status !== 'fixed' && !(x.status === 'false_positive' && x.reviewState !== 'pending'));
@@ -277,12 +280,14 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
   const safeguards = HIPAA_STANDARDS.map(s => {
     const assessed = Object.values(RULE_TO_HIPAA).some(list => list.some(([id]) => id === s.id));
     let linked = [];
-    for (const x of live) for (const [id, spec] of hipaaOfRule(x.ruleId)) if (id === s.id) linked.push({ ruleId: x.ruleId, file: x.file, line: x.line, severity: x.severity, tier: x.tier || 'primary', status: x.status || 'open', reviewState: x.reviewState || null, spec, because: x.likelySafeBecause || null });
+    for (const x of live) for (const [id, spec] of hipaaOfRule(x.ruleId)) if (id === s.id) linked.push({ ruleId: x.ruleId, file: x.file, line: x.line, severity: x.severity, tier: x.tier || 'primary', status: x.status || 'open', reviewState: x.reviewState || null, spec, because: x.likelySafeBecause || null, advisory: isAdvisory(x) });
     // round 20 (coordinator ruling): likely-safe items behind a STRUCTURAL sanitizer (an allow-list with a constant fallback,
     // the driver's own escape / format with placeholders, an inline numeric cast) stay visible but do not lower the status
     const structural = linked.filter(l => l.tier === 'likely-safe' && /\[structural sanitizer/.test(l.because || ''));
+    // round 21 (ruling 5): advisory-severity items are information only: shown, never lowering the status
+    const advisories = linked.filter(l => l.advisory && !structural.includes(l));
     const all = linked;
-    linked = linked.filter(l => !structural.includes(l));
+    linked = linked.filter(l => !structural.includes(l) && !advisories.includes(l));
     const open = linked.filter(l => l.status === 'open' || l.reviewState === 'pending');
     const serious = open.filter(l => l.tier !== 'likely-safe' && (l.severity === 'critical' || l.severity === 'high'));
     // review r19 (2): with code present, only analysed CODE backs a safeguard (a YAML file alone does not assess access
@@ -332,20 +337,46 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
     // round 20 (fifth pass, REVIEW4 ruling 2): static analysis cannot prove there is no unauthenticated route, so access
     // control and authentication never read a bare "no findings". Their best status is "no gaps found in N modelled entry
     // points (0 unmodelled)", and the network-surface inventory is attached; without an inventory they are partial
-    let inventory;
+    // round 21 (ruling 1, structural): a static scanner cannot prove its inventory is complete either, so the best
+    // AUTOMATIC status of (a)(1) and (d) is "inventory needs confirmation". Only an admin's confirmation of this exact
+    // code (same code hash) makes it "no gaps found in the confirmed inventory"; a gap, unknown or unmodelled entry
+    // overrides the confirmation. Ruling 2: zero entry points is never good news.
+    let inventory, confirmationOut;
     if (s.id === '164.312(a)(1)' || s.id === '164.312(d)') {
       inventory = cov?.auth?.entries || null;
-      if (status === 'no-findings') {
+      const entryCount = Number.isFinite(cov?.auth?.entryCount) ? cov.auth.entryCount : (inventory ? inventory.length : 0);
+      const states = cov?.auth?.stateCounts || (inventory || []).reduce((m, e) => { m[e.state] = (m[e.state] || 0) + 1; return m; }, {});
+      const signals = cov?.surface?.signals || [];
+      const ep = (k) => `${k} entry point${k === 1 ? '' : 's'}`;
+      const hashOk = !!(confirmation && !confirmation.reset && cov?.codeHash && confirmation.codeHash === cov.codeHash);
+      if (confirmation) confirmationOut = { by: confirmation.by, via: confirmation.via ?? null, at: confirmation.at, note: confirmation.note ?? null, codeHash: confirmation.codeHash, entryCount: confirmation.entryCount, scanId: confirmation.scanId ?? null, reset: confirmation.reset || null, valid: hashOk };
+      const when = (t) => { try { return new Date(t).toISOString(); } catch { return String(t); } };
+      const staleNote = confirmation && !hashOk ? ` An earlier confirmation by ${confirmation.by} (${when(confirmation.at)}) was reset: ${confirmation.reset?.why || 'it was given for different code (another code hash)'}, so the inventory must be confirmed again.` : '';
+      if (wasScanned && cov && inventory && entryCount === 0) {
+        const sig = signals.slice(0, 4).map(x => `${x.file}: ${x.why}`).join('; ');
+        if (status === 'no-findings' || status === 'partially-assessed') {
+          if (signals.length) { status = 'partial'; summary = `0 entry points were found, but the code has server signals (${sig}${signals.length > 4 ? '; ...' : ''}): this scanner did not recognise how the application receives requests, so access control was not assessed.`; }
+          else { status = 'partially-assessed'; summary = '0 entry points were found and no server signal either. If this code serves requests, the scanner did not recognise how; nothing here is evidence that access control holds.'; }
+        } else summary = `${summary} 0 entry points were found${signals.length ? ` although the code has server signals (${sig})` : ''}.`;
+      } else if (status === 'no-findings') {
         if (!inventory) { status = 'partially-assessed'; summary = 'The scan recorded no inventory of entry points (an older scan): rescan before reading this as clean.'; }
-        else {
-          const modelled = inventory.filter(e => e.state !== 'unmodelled' && e.state !== 'unknown');
-          const pub = modelled.filter(e => e.state === 'public').length;
-          status = 'no-gaps-found';
-          summary = `No gaps found in ${modelled.length} modelled entry point${modelled.length === 1 ? '' : 's'} (0 unmodelled)${pub ? `; ${pub} public by design, each with its reason` : ''}${structural.length ? `; ${structural.length} likely-safe shown` : ''}. Static analysis cannot prove there is no unauthenticated route, so check the inventory.`;
+        else if (states.gap || states.unknown || states.unmodelled) {
+          status = states.gap ? 'partial' : 'partially-assessed';
+          summary = `The inventory still holds ${[states.gap ? `${states.gap} gap(s) whose findings were triaged` : '', states.unknown ? `${states.unknown} unknown` : '', states.unmodelled ? `${states.unmodelled} unmodelled` : ''].filter(Boolean).join(', ')} of ${ep(entryCount)}, so it cannot read as clean${confirmation ? ', whatever was confirmed' : ''}.`;
+        } else {
+          const parts = [states.gated ? `${states.gated} gated` : '', states.public ? `${states.public} public by design (each with its reason)` : '', states.modelled ? `${states.modelled} listener(s) of a modelled app` : ''].filter(Boolean).join(', ');
+          if (hashOk) {
+            status = 'no-gaps-found';
+            summary = `No gaps found in the confirmed inventory (${ep(entryCount)})${parts ? `: ${parts}` : ''}. ${confirmation.by} confirmed on ${when(confirmation.at)} that this inventory is complete, for this exact code (hash ${String(cov.codeHash).slice(0, 12)}).${structural.length ? ` ${structural.length} likely-safe shown.` : ''}${advisories.length ? ` ${advisories.length} advisory item(s) shown for information.` : ''}`;
+          } else {
+            status = 'inventory-needs-confirmation';
+            summary = `No gaps found in the ${ep(entryCount)} this scan found${parts ? ` (${parts})` : ''}. A static scanner cannot prove this list is complete: an admin must check the inventory and confirm it before this control can read "no gaps found".${staleNote}${structural.length ? ` ${structural.length} likely-safe shown.` : ''}${advisories.length ? ` ${advisories.length} advisory item(s) shown for information.` : ''}`;
+          }
         }
       }
+      if (confirmation && !hashOk && status !== 'inventory-needs-confirmation' && staleNote) summary = `${summary}${staleNote}`;
     }
-    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, inventory, coverage: covered, likelySafeShown: structural.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
+    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, inventory, ...(confirmationOut ? { confirmation: confirmationOut } : {}), coverage: covered, likelySafeShown: structural.length, advisoriesShown: advisories.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
   });
   return { spec: HIPAA_SPEC, disclaimer: HIPAA_SCAN_DISCLAIMER, observedAt: new Date(now).toISOString(), target: { kind: 'scanned-app', root: String(root || ''), label: `the scanned application at ${root} (its code findings), not this Chandra install` }, coverage: cov, safeguards };
 }

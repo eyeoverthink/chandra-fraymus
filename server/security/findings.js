@@ -15,7 +15,8 @@ import { Worker } from 'node:worker_threads';
 import { resolve } from 'node:path';
 import { db } from '../db.js';
 import { RULE_BY_ID } from './rules.js';
-import { safeSnippet, LIKELY_SAFE } from './tier.js';
+import { safeSnippet, LIKELY_SAFE, isAdvisory } from './tier.js';
+import { hipaaForScan } from './hipaa.js';
 export { safeSnippet };
 
 db.exec(`CREATE TABLE IF NOT EXISTS scan_runs (id TEXT PRIMARY KEY, root TEXT NOT NULL, started_at INTEGER NOT NULL, ms INTEGER, scanner_version TEXT,
@@ -34,6 +35,11 @@ db.exec(`UPDATE scan_findings SET tier = '${LIKELY_SAFE}', tier_reason = COALESC
 // round 18: a second reviewer for burying a critical/high, and the skipped-file list of each run
 for (const col of ['review_state TEXT', 'confirmed_by TEXT', 'confirmed_via TEXT', 'confirmed_at INTEGER', 'confirm_note TEXT', 'sink_key TEXT', 'sink_site TEXT', 'sink_shape TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
 for (const col of ['skipped_count INTEGER', 'skipped_list TEXT', 'skipped_by_reason TEXT', 'coverage TEXT']) { try { db.exec(`ALTER TABLE scan_runs ADD COLUMN ${col}`); } catch { /* already there */ } }
+// round 21 (ruling 1): an admin confirms that a scan's inventory of entry points is complete, for that scan's code hash.
+// A later scan with a different code hash resets the confirmation (reset_at / reset_scan), and a reset one never revives.
+db.exec(`CREATE TABLE IF NOT EXISTS scan_inventory_confirmations (id TEXT PRIMARY KEY, root TEXT NOT NULL, scan_id TEXT NOT NULL, code_hash TEXT NOT NULL,
+  entry_count INTEGER NOT NULL, note TEXT, by TEXT NOT NULL, via TEXT, at INTEGER NOT NULL, reset_at INTEGER, reset_scan TEXT, reset_why TEXT)`);
+db.exec('CREATE INDEX IF NOT EXISTS scan_inventory_confirmations_root ON scan_inventory_confirmations (root, at)');
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
   AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
@@ -177,7 +183,7 @@ function view(r) {
   const rule = RULE_BY_ID.get(r.rule_id);
   return {
     fingerprint: r.fingerprint, root: r.root, ruleId: r.rule_id, ruleName: rule?.name || r.rule_id, cwe: rule?.cwe || null, severity: r.severity,
-    file: r.file, line: r.line, message: r.message, snippet: safeSnippet(r.rule_id, r.snippet), tier: r.tier || 'primary', likelySafeBecause: r.tier === LIKELY_SAFE ? r.tier_reason : null, originalSeverity: r.original_severity || r.severity, help: rule?.help || null, plain: plainOf(r.rule_id) || GENERIC,
+    file: r.file, line: r.line, message: r.message, snippet: safeSnippet(r.rule_id, r.snippet), tier: r.tier || 'primary', advisory: isAdvisory({ ruleId: r.rule_id, message: r.message, tier: r.tier }), likelySafeBecause: r.tier === LIKELY_SAFE ? r.tier_reason : null, originalSeverity: r.original_severity || r.severity, help: rule?.help || null, plain: plainOf(r.rule_id) || GENERIC,
     firstSeen: r.first_seen, lastSeen: r.last_seen, lastRunId: r.last_run_id, present: !!r.present,
     status: r.status, statusNote: r.status_note, statusBy: r.status_by, statusVia: r.status_via, statusAt: r.status_at,
     reviewState: r.review_state || null, confirmedBy: r.confirmed_by || null, confirmedVia: r.confirmed_via || null, confirmedAt: r.confirmed_at || null, confirmNote: r.confirm_note || null,
@@ -266,6 +272,14 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
       mark.run(r.fingerprint);
       if (verify.run(r.fingerprint).changes) event(r.fingerprint, 'fixed', 'fixed', `scan ${id} covered ${r.file} and no longer finds it: the fix is confirmed by evidence`, 'scanner', null, at);
     }
+    // round 21 (ruling 1): a scan of different code resets the inventory confirmation (a scan without a code hash, from
+    // an older scanner, cannot show the code is the same, so it resets it too)
+    const hash = result.coverage?.codeHash || null;
+    for (const c of db.prepare('SELECT id, code_hash FROM scan_inventory_confirmations WHERE root = ? AND reset_at IS NULL').all(rootN)) {
+      if (hash && c.code_hash === hash) continue;
+      db.prepare('UPDATE scan_inventory_confirmations SET reset_at = ?, reset_scan = ?, reset_why = ? WHERE id = ?').run(at, id,
+        hash ? `scan ${id} saw different code (hash ${hash.slice(0, 12)} instead of ${c.code_hash.slice(0, 12)})` : `scan ${id} recorded no code hash, so it cannot show the code is unchanged`, c.id);
+    }
   });
   tx();
   return { id, root: rootN, findings: stored, likelySafe: likely, ms: result.stats?.ms ?? null, at };
@@ -349,6 +363,54 @@ export function findingsSummary({ root = null } = {}) {
     skippedCount: run.skipped_count ?? null, skipped: JSON.parse(run.skipped_list || '[]'), skippedByReason: JSON.parse(run.skipped_by_reason || '{}'), coverage: run.coverage ? JSON.parse(run.coverage) : null } : null;
   const roots = db.prepare('SELECT root, MAX(started_at) AS at FROM scan_runs GROUP BY root ORDER BY at DESC LIMIT 20').all().map(r => r.root);
   return { total: list.length, byStatus, openBySeverity, openLikelySafe, pendingReview, lastRun, roots };
+}
+
+// ── round 21 (ruling 1): a person confirms the inventory of entry points ─────────────────────────────────────────────
+const lastRunRow = (root) => db.prepare('SELECT id, coverage, started_at FROM scan_runs WHERE root = ? ORDER BY started_at DESC, rowid DESC LIMIT 1').get(normRoot(root));
+const confView = (c) => (c ? { id: c.id, root: c.root, scanId: c.scan_id, codeHash: c.code_hash, entryCount: c.entry_count, note: c.note, by: c.by, via: c.via, at: c.at,
+  reset: c.reset_at ? { at: c.reset_at, scanId: c.reset_scan, why: c.reset_why } : null } : null);
+
+/** The newest inventory confirmation of a scanned folder (with `reset` set when a later scan saw different code), or null. */
+export function inventoryConfirmation(root) {
+  return confView(db.prepare('SELECT * FROM scan_inventory_confirmations WHERE root = ? ORDER BY at DESC, rowid DESC LIMIT 1').get(normRoot(root)));
+}
+
+/** The inventory of the last scan of a folder, its code hash and the confirmation on record. */
+export function scanInventory(root) {
+  const run = lastRunRow(root);
+  const cov = run?.coverage ? JSON.parse(run.coverage) : null;
+  return { root: normRoot(root), scanId: run?.id ?? null, scannedAt: run?.started_at ?? null, codeHash: cov?.codeHash ?? null, entryCount: cov?.auth?.entryCount ?? null, stateCounts: cov?.auth?.stateCounts ?? null,
+    inventory: cov?.auth?.entries ?? null, signals: cov?.surface?.signals ?? [], confirmation: inventoryConfirmation(root) };
+}
+
+/**
+ * An admin states that the last scan's inventory of entry points is complete. It is tied to that scan's code hash: a
+ * later scan of different code resets it. Needs a reason (what was checked); an empty inventory, or a scan from before
+ * code hashes were recorded, cannot be confirmed. Over HTTP this is an admin write, so it leaves a signed admin_audit
+ * receipt that carries the code hash and names who confirmed.
+ */
+export function confirmInventory(root, { note = null } = {}, { by, via = null, at = now() } = {}) {
+  const rp = reasonProblem(note);
+  if (rp) throw err(`confirming the inventory ${rp}`);
+  if (String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
+  if (!by) throw err('who confirmed is required', 500);
+  const run = lastRunRow(root);
+  if (!run) throw err('this folder has no scan on record: scan it first', 404);
+  const cov = run.coverage ? JSON.parse(run.coverage) : null;
+  if (!cov?.codeHash || !cov?.auth) throw err('the last scan recorded no code hash or inventory (an older scan): rescan before confirming', 409);
+  const entryCount = Number(cov.auth.entryCount ?? (cov.auth.entries || []).length) || 0;
+  if (!entryCount) throw err('the last scan found 0 entry points: there is no inventory to confirm. If the application serves requests, the scanner did not recognise how.', 409);
+  const id = 'inv-' + randomUUID().slice(0, 12);
+  const who = String(by).normalize('NFKC').trim().slice(0, 120);
+  db.prepare('INSERT INTO scan_inventory_confirmations (id, root, scan_id, code_hash, entry_count, note, by, via, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(id, normRoot(root), run.id, cov.codeHash, entryCount, String(note).trim(), who, via == null ? null : String(via).slice(0, 60), at);
+  return { ...inventoryConfirmation(root), sharedIdentity: !isNamedPrincipal(who) };
+}
+
+/** The scanned app's 164.312 table from the store: findings, the last run's coverage and the inventory confirmation. */
+export function hipaaAppFor(root, { now: at = now() } = {}) {
+  const last = findingsSummary({ root }).lastRun;
+  return hipaaForScan({ root, findings: listScanFindings({ root }), now: at, scanned: !!last, coverage: last?.coverage ?? null, confirmation: inventoryConfirmation(root) });
 }
 
 /** Run scanRepo in a worker thread so a big repo never blocks the server; resolves to the scanRepo result. */

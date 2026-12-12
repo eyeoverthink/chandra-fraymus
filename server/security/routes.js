@@ -8,8 +8,8 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { can, adminActor, pageVia } from '../mcp/auth.js';
 import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
-import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES } from './findings.js';
-import { hipaaSection, hipaaForScan } from './hipaa.js';
+import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, scanInventory, confirmInventory, hipaaAppFor } from './findings.js';
+import { hipaaSection } from './hipaa.js';
 import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
 import { addFinding, listFindings, linkRun, addEngagementFile, buildEvidencePack, exportEvidencePack, verifyEvidencePack, verifyEvidencePackDir, packDirFor, CRITERIA } from './evidence.js';
 import { buildRightsDossier, signRightsDossier, verifyRightsDossier } from '../media/rights-dossier.js';
@@ -61,6 +61,20 @@ export function installSecurityRoutes(app) {
     res.locals.auditDetail = { scan: run.id, root: run.root, findings: run.findings, likelySafe: run.likelySafe };
     res.status(201).json({ ...run, counts: result.counts, notes: result.notes });
   }));
+  // round 21 (ruling 1): the inventory of entry points of the last scan, and an admin's confirmation that it is complete.
+  // Literal paths, before /:fp. The POST is an admin write (ADMIN_API_ROUTES), so it leaves a signed admin_audit receipt
+  // naming who confirmed, with the scan's code hash in its detail.
+  app.get('/api/security/findings/inventory', findingsRead, route((req, res) => {
+    if (!req.query.root) return res.status(400).json({ error: 'send ?root=<scanned folder>' });
+    res.json(scanInventory(String(req.query.root)));
+  }));
+  app.post('/api/security/findings/inventory/confirm', route((req, res) => {
+    if (!req.body?.root) return res.status(400).json({ error: 'send { root, note }' });
+    const actor = adminActor(req);
+    const c = confirmInventory(String(req.body.root), { note: req.body?.note }, { by: actor.principal, via: actor.via });
+    res.locals.auditDetail = { action: 'inventory.confirm', root: c.root, scan: c.scanId, codeHash: c.codeHash, entryCount: c.entryCount, confirmation: c.id };
+    res.status(201).json(c);
+  }));
   app.get('/api/security/findings/:fp', findingsRead, route((req, res) => {
     const f = getScanFinding(req.params.fp);
     return f ? res.json(f) : res.status(404).json({ error: 'no such finding' });
@@ -73,7 +87,7 @@ export function installSecurityRoutes(app) {
   }));
   app.get('/api/security/hipaa', findingsRead, route((req, res) => {
     // round 18: ?root=<scanned folder> maps that app's stored findings; without it, this Chandra install
-    if (req.query.root) { const root = String(req.query.root); const last = findingsSummary({ root }).lastRun; return res.json(hipaaForScan({ root, findings: listScanFindings({ root }), scanned: !!last, coverage: last?.coverage ?? null })); }
+    if (req.query.root) return res.json(hipaaAppFor(String(req.query.root)));   // round 21: with the inventory confirmation
     if (!hipaaCache || Date.now() - hipaaCache.at > HIPAA_TTL_MS) hipaaCache = { at: Date.now(), body: hipaaSection() };
     res.json({ ...hipaaCache.body, cachedAt: new Date(hipaaCache.at).toISOString() });
   }));

@@ -4,9 +4,10 @@
 import { readdirSync, lstatSync, readFileSync, existsSync, openSync, readSync, closeSync } from 'node:fs';
 import { join, relative, sep, resolve, extname, basename, posix } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { analyzeSource } from './analyze.js';
 import { parseSimpleYaml } from './analyze-more.js';
-import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, terraformOpenVars, POLY_LANG } from './analyze-more.js';
+import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, terraformOpenVars, terraformVarValues, POLY_LANG } from './analyze-more.js';
 import { UNMODELLED_FW } from './analyze.js';
 import { buildAuthModel, gateBehaviour, credentialGate } from './auth-model.js';
 import { scanDependencies } from './deps.js';
@@ -386,14 +387,16 @@ export function scanRepo(root, opts = {}) {
   // round 20 (fifth pass, REVIEW4 ruling 5): Helm charts: values.yaml next to Chart.yaml, used to render templates/*.yaml
   const helmValues = new Map();
   for (const f of files) { if (!f.config || !f.text || !/(?:^|\/)values\.ya?ml$/i.test(f.rel)) continue; const dir = posix.dirname(f.rel) === '.' ? '' : posix.dirname(f.rel); if (files.some(g => g.rel === (dir ? dir + '/' : '') + 'Chart.yaml')) helmValues.set(dir, parseSimpleYaml(f.text)); }
-  const tfOpenVars = terraformOpenVars(files.filter(f => f.config && f.text && /\.(?:tf|tfvars|hcl)$/i.test(f.rel)).map(f => [f.rel, f.text]));
+  const tfTexts = files.filter(f => f.config && f.text && /\.(?:tf|tfvars|hcl)$/i.test(f.rel)).map(f => [f.rel, f.text]);
+  const tfOpenVars = terraformOpenVars(tfTexts);
+  const tfVarValues = terraformVarValues(tfTexts);     // round 21: literal values of variables and locals
   for (const f of files) {
     if (f.unreadable || f.noScript) continue;
     if (timedOut || Date.now() - started > budget) { timedOut = true; if (!f.secretsOnly) skipLater(f.rel, `time budget of ${budget} ms reached before this file was analysed`, 'time budget reached'); continue; }
     const text = (f.config || f.poly || f.template || f.secretsOnly) ? f.text : texts.get(f.rel);
     if (text === undefined) continue;
     try {
-      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries });
+      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues, tfVarValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries });
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
@@ -467,7 +470,14 @@ export function scanRepo(root, opts = {}) {
     if (!f.config || !f.text || !/(?:^|\/)package\.json$/.test(f.rel)) continue;
     try { const j = JSON.parse(f.text); for (const dep of UNMODELLED_FW) if (['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].some(k => j[k] && typeof j[k] === 'object' && dep in j[k])) frameworks.push({ file: f.rel, name: dep, why: `${dep} is a dependency: this scanner has no model of its routes, so access control there is not assessed` }); } catch { /* not JSON */ }
   }
-  coverage.auth = { endpoints: authStats.endpoints, unknownCount: authUnknown.length, unknown: authUnknown.slice(0, 200), unresolvedMounts: (authModel.graph?.unresolved || []).slice(0, 50), unmodelled: authUnmodelled.slice(0, 200), unmodelledCount: authUnmodelled.length, frameworks, entries: authEntries.slice(0, 1000), entryCount: authEntries.length };
+  // round 21: the state counts come from the WHOLE inventory (the stored list is cut at 1,000 entries)
+  const stateCounts = {}; for (const e of authEntries) stateCounts[e.state] = (stateCounts[e.state] || 0) + 1;
+  coverage.auth = { endpoints: authStats.endpoints, unknownCount: authUnknown.length, unknown: authUnknown.slice(0, 200), unresolvedMounts: (authModel.graph?.unresolved || []).slice(0, 50), unmodelled: authUnmodelled.slice(0, 200), unmodelledCount: authUnmodelled.length, frameworks, entries: authEntries.slice(0, 1000), entryCount: authEntries.length, stateCounts };
+  // round 21 (ruling 1): the code hash an inventory confirmation is tied to: every analysed file's path and content, and
+  // the scanner version (a new scanner may find a different inventory). Ruling 2: server signals, so an empty inventory
+  // of code that clearly serves requests is never read as clean.
+  coverage.codeHash = codeHashOf(analysedFiles, (rel) => texts.get(rel) ?? files.find(f => f.rel === rel)?.text ?? '');
+  coverage.surface = { signals: serverSignals(files, texts) };
   coverage.iacUnresolved = iacUnresolved.slice(0, 200);
   coverage.injection = { unresolved: sinkUnresolved.slice(0, 200), unresolvedCount: sinkUnresolved.length };
   if (authUnmodelled.length || frameworks.length) notes.unshift(`routes not modelled: ${authUnmodelled.length} route registration(s) and ${frameworks.length} framework dependenc(ies) this scanner has no model for (${[...authUnmodelled.slice(0, 3).map(u => `${u.file}:${u.line}: ${u.why}`), ...frameworks.slice(0, 2).map(x => `${x.file}: ${x.name}`)].join('; ')}): access control there is not assessed`);
@@ -477,6 +487,40 @@ export function scanRepo(root, opts = {}) {
   const stats = { root: abs, filesScanned: analysed, likelySafe: likely, filesSkipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
   const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns, skipped });
   return { findings, scannedFiles, sinkSites: [...sinkSites], skipped, counts, byRule, stats, coverage, history: history ? { ran: history.ran, found: history.findings.length } : null, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes, coverage) };
+}
+
+/** Round 21: SHA-256 over the scanner version and every analysed file (path and content), in path order. */
+export function codeHashOf(rels, textOf) {
+  const h = createHash('sha256').update(`chandra-security-scan ${SCANNER_VERSION}\n`);
+  for (const rel of [...new Set(rels)].sort()) h.update(`${rel}\u0000${createHash('sha256').update(String(textOf(rel) ?? '')).digest('hex')}\n`);
+  return h.digest('hex');
+}
+
+// Round 21 (ruling 2): signs that the code receives network requests. With 0 entry points in the inventory they make
+// (a)(1) and (d) "partial": the scanner did not recognise how the application is reached.
+const SERVER_DEPS = ['express', 'koa', 'fastify', 'hono', 'next', '@vercel/node', '@hapi/hapi', 'hapi', 'restify', 'polka', 'connect', 'micro', '@nestjs/core', '@nestjs/platform-express', 'h3', 'elysia', 'sirv', 'serve-static', 'koa-static', 'serverless-http', '@netlify/functions', '@azure/functions', 'firebase-functions', '@sveltejs/kit', 'nuxt', '@remix-run/node', 'astro', 'socket.io', 'ws', '@apollo/server', 'apollo-server', 'graphql-yoga', 'uWebSockets.js', 'http-server', 'feathers', '@feathersjs/feathers', 'sails', 'loopback', '@loopback/rest', 'adonis', '@adonisjs/core'];
+const SIGNAL_CODE = [
+  [/(?:require\s*\(\s*|\bfrom\s+|\bimport\s+)['"](?:node:)?(https?|http2|net|tls|dgram)['"]/, (m) => `imports node:${m[1]}`],
+  [/\bcreate(?:Secure)?Server\s*\(/, () => 'calls createServer('],
+  [/\bnew\s+(?:[A-Za-z_$][\w$]*\s*\.\s*)?Server\s*\(/, () => 'constructs a Server'],
+  [/\.\s*listen\s*\(/, () => 'calls listen('],
+  [/\bexport\s+default\s+(?:async\s+)?(?:function\b|\()/, (m, rel) => (/(?:^|\/)(?:api|functions)\//.test(rel) ? 'exports a default function under api/ or functions/' : null)],
+];
+const SIGNAL_POLY = /^\s*(?:from\s+(?:flask|fastapi|django|starlette|aiohttp|tornado|sanic|bottle|falcon)\b|import\s+(?:flask|fastapi|django|aiohttp|tornado)\b)|"net\/http"|"github\.com\/(?:gin-gonic\/gin|labstack\/echo|gofiber\/fiber|go-chi\/chi|gorilla\/mux)|@(?:RestController|Controller|GetMapping|PostMapping|RequestMapping|Path)\b|extends\s+HttpServlet\b/m;
+export function serverSignals(files, texts) {
+  const out = []; const add = (file, why) => { if (out.length < 50 && !out.some(x => x.file === file && x.why === why)) out.push({ file, why }); };
+  for (const f of files) {
+    const base = f.rel.split('/').pop();
+    if (/^(?:vercel\.json|netlify\.toml|serverless\.ya?ml|now\.json|app\.yaml|fly\.toml|render\.yaml|Procfile)$/i.test(base)) add(f.rel, `${base} (a deployment config for a web service)`);
+    if (f.config && /^(?:Dockerfile|Containerfile)(?:\..+)?$|\.dockerfile$/i.test(base) && /^\s*EXPOSE\s+\S/im.test(f.text || '')) add(f.rel, 'Dockerfile EXPOSE (the container serves a port)');
+    if (f.config && /(?:^|\/)package\.json$/.test(f.rel) && f.text) {
+      try { const j = JSON.parse(f.text); for (const k of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) for (const dep of SERVER_DEPS) if (j[k] && typeof j[k] === 'object' && dep in j[k]) add(f.rel, `depends on ${dep}`); } catch { /* not JSON */ }
+    }
+    if (f.poly && f.text && SIGNAL_POLY.test(f.text)) add(f.rel, `${f.poly} web framework or server import`);
+    const t = texts.get(f.rel);
+    if (t && t.length <= 400_000) for (const [re, why] of SIGNAL_CODE) { const m = re.exec(t); if (m) { const w = why(m, f.rel); if (w) add(f.rel, w); } }
+  }
+  return out;
 }
 
 // skip reasons that are policy (not shipped, generated, excluded on purpose): they do not count against coverage

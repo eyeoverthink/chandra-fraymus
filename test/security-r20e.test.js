@@ -84,8 +84,10 @@ test('a well-built Express API with /auth/login and /healthz reaches "no gaps fo
   assert.ok(!inv.some(e => e.state === 'unmodelled' || e.state === 'unknown'));
   const h = hip(root, r);
   for (const id of ['164.312(a)(1)', '164.312(d)']) {
-    assert.equal(h[id].status, 'no-gaps-found', `${id}: ${h[id].summary}`);
-    assert.match(h[id].summary, /no gaps found in \d+ modelled entry points? \(0 unmodelled\)/i);
+    // round 21 (ruling 1): the best AUTOMATIC status; "no gaps found" needs an admin's confirmation of the inventory
+    assert.equal(h[id].status, 'inventory-needs-confirmation', `${id}: ${h[id].summary}`);
+    assert.match(h[id].summary, /no gaps found in the \d+ entry points? this scan found/i);
+    assert.match(h[id].summary, /confirm/);
     assert.ok(Array.isArray(h[id].inventory) && h[id].inventory.length === inv.length, 'the inventory is one click away');
     assert.equal(h[id].findings.length, 0);
   }
