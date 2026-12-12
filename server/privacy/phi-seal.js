@@ -487,8 +487,24 @@ function clinicalSpans(text, extra = []) {
   }
   const out = [];
   for (const m of text.matchAll(clinicalRe)) out.push({ start: m.index, end: m.index + m[0].length, type: 'CLINICAL', value: m[0] });
-  return extra.length ? [...out, ...termSpans(text, extra, 'CLINICAL')] : out;
+  const all = extra.length ? [...out, ...termSpans(text, extra, 'CLINICAL')] : out;
+  // round 24 (r24 audit: "stage 3 ovarian ⟦CLINICAL_1⟧ … ⟦CLINICAL_4⟧ is 4200" kept the organ and the lab value in clear): the
+  // body site written just before a diagnosis is part of it ("ovarian cancer", "breast cancer"), and the value written just after a
+  // lab analyte from the caller's list ("viral load is 4200", "HbA1c 9.1%") is sealed with it
+  const labs = new Set(extra.map(t => String(t).toLowerCase()));
+  const more = [];
+  for (const sp of all) {
+    const pre = text.slice(Math.max(0, sp.start - 24), sp.start).match(ORGAN_BEFORE);
+    if (pre) { sp.start -= pre[0].length; sp.value = text.slice(sp.start, sp.end); }
+    if (labs.has(String(sp.value).toLowerCase())) {
+      const post = text.slice(sp.end, sp.end + 48).match(LAB_AFTER);
+      if (post) { const st = sp.end + post[1].length; more.push({ start: st, end: st + post[2].length, type: 'CLINICAL', value: post[2] }); }
+    }
+  }
+  return more.length ? [...all, ...more] : all;
 }
+const ORGAN_BEFORE = /(?<![\p{L}\p{N}])(?:ovarian|breast|lung|prostate|colon|colorectal|rectal|pancreatic|skin|cervical|bladder|kidney|renal|liver|hepatic|brain|thyroid|stomach|gastric|bone|uterine|endometrial|testicular|oral|throat|esophageal|oesophageal|bowel|spinal|metastatic)[ \t]+$/iu;
+const LAB_AFTER = /^([ \t]*(?:(?:is|was|of|at|level|levels|count|result|reading|=|:)[ \t]*){0,2})(\d+(?:[.,]\d+)?(?:[ \t]*(?:%|mg\/dl|mmol\/l|copies\/ml|copies|cells\/mm3|ng\/ml|u\/l|iu\/l))?)(?![\p{L}\p{N}])/iu;
 
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** A literal value as a whole word: a value that starts / ends with a digit only needs no digit beside it there
