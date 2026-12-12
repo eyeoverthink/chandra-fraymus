@@ -24,7 +24,7 @@ const { fontStack, buildSite } = await import('../server/media/site-builder.js')
 
 const SLUG = 'r3-clinic';
 const PAYLOAD = 'x}</style><script src="/sites/evil/p.js"></script><style>';
-await createClinicSite(SLUG, { name: 'Harbor Health', city: 'Port Alder', region: 'OR', requestUrl: 'https://scheduling.harbor.example/request', baseUrl: 'https://www.harbor.example' });
+await createClinicSite(SLUG, { name: 'Harbor Health', city: 'Port Alder', region: 'OR', requestUrl: 'https://scheduling.harbor.example.com/request', baseUrl: 'https://www.harbor.example.com' });
 const goodSpec = assembleSpec(SLUG);
 const baseDir = getSite(SLUG).baseDir;
 
