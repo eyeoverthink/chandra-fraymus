@@ -111,6 +111,8 @@ async function fixWithPanelControls(name) {
       else if (a === 'siteUrl') cms.setSiteUrl(slug, { url: REAL[name].site }, { by: 'owner' });
       else if (a === 'emergency' && r.canConfirm) await cms.setEmergencyNumber(slug, { number: r.given, confirm: true }, { by: 'owner' });
       else if (a === 'claim') cms.confirmClaim(slug, { key: r.key || r.action.key }, { by: 'owner' });
+      // round 22 ruling: an example email address is retyped as the business's real one
+      else if (a === 'text' && r.kind === 'placeholderHost') cms.setText(slug, { collection: r.collection, id: r.id, path: r.path, value: `info@${new URL(REAL[name].site).hostname.replace(/^www\./, '')}` }, { by: 'owner' });
     }
   }
 }
@@ -123,7 +125,7 @@ test('the booking note and every other text the Review list offers can be typed 
   const note = units.find(u => u.key === 'site/booking.note');
   assert.ok(note, 'the booking note is exported');
   assert.equal(cms.setText(slug, { collection: 'site', id: slug, path: note.path, value: 'Þú heldur áfram á bókunarsíðuna okkar.' }, { by: 'owner' }).value, 'Þú heldur áfram á bókunarsíðuna okkar.');
-  for (const r of cms.getSite(slug).review.filter(x => x.action?.type === 'text')) cms.setText(slug, { collection: r.collection, id: r.id, path: r.path, value: 'IS texti' }, { by: 'owner' });
+  for (const r of cms.getSite(slug).review.filter(x => x.action?.type === 'text')) cms.setText(slug, { collection: r.collection, id: r.id, path: r.path, value: r.kind === 'placeholderHost' ? 'dvol@aurelia.is' : 'IS texti' }, { by: 'owner' });
   // the classification is the exporter's: every exported key is writable, nothing else (a form address is not text)
   for (const u of cms.translationUnits(slug, 'is').filter(x => !x.ui)) cms.setText(slug, { collection: u.collection, id: u.id, path: u.path, value: u.current || `IS ${u.english}` }, { by: 'owner' });
   assert.throws(() => cms.setText(slug, { collection: 'site', id: slug, path: 'booking.engineUrl', value: 'https://evil.example.org/' }), e => e.status === 400 && /not a text/.test(e.message));
