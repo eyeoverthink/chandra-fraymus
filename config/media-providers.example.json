@@ -1,0 +1,12 @@
+[
+  { "id": "local-sdxl", "type": "local", "capabilities": ["inpaint"] },
+  { "id": "home-worker", "type": "worker", "worker": "fraymus-home" },
+  { "id": "hf-flux-fill", "type": "hf", "mode": "inference", "capabilities": ["inpaint"],
+    "endpoint": "https://api-inference.huggingface.co/models/<owner>/<model>", "keyEnv": "HF_TOKEN" },
+  { "id": "hf-space-video", "type": "hf", "mode": "space", "fn": "generate", "capabilities": ["t2v"],
+    "endpoint": "https://<owner>-<space>.hf.space/gradio_api", "keyEnv": "HF_TOKEN" },
+  { "id": "gemini-video", "type": "http", "capabilities": ["t2v", "i2v"],
+    "keyEnv": "GEMINI_API_KEY", "recipe": "gemini-veo.json" },
+  { "id": "my-mcp-video", "type": "mcp", "server": "fraymus-os",
+    "tools": { "t2v": "make_video" }, "fileArg": "base64" }
+]
