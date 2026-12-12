@@ -397,6 +397,7 @@ export function latestCustomerText(threadId) {
   try { const r = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(threadId); return typeof r?.content === 'string' ? r.content : null; } catch (_) { return null; }
 }
 /** Every customer turn of the thread, oldest first (the last 40): what the money gate reads (round-19 review). */
+// round 20, fourth round (ruling 1): 41 rows, one past the money gate's 40-turn window, so a longer thread is seen as longer (held)
 export function latestCustomerTurns(threadId) {
   if (!threadId) return [];
   const withOrigin = ensureMessageOriginColumn();

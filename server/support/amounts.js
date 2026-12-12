@@ -222,15 +222,27 @@ const AMOUNT_CORES = {
     String.raw`ord (?:ke |ka )?${A} wapas (?:karo|kar do|kijiye|chahiye)`],
 };
 const TEMPLATES = Object.fromEntries(Object.keys(REASONS).map(l => [l, tpl(WHOLE_CORES[l].join('|'), REASONS[l])]));
-const AMOUNT_TEMPLATES = Object.fromEntries(Object.keys(REASONS).map(l => [l, tpl(AMOUNT_CORES[l].join('|'), REASONS[l])]));
+// reasons that name a part of the order ("one item was missing") explain a stated AMOUNT; they are never a whole-order reason
+const AMOUNT_REASONS = {
+  en: String.raw`(?:(?:because|as|since|cause) )?(?:(?:one|an|a) (?:item|part|piece) (?:was|is) missing|(?:something|part of it|part of the order) (?:was|is) missing|(?:one|an|a) (?:item|part|piece) (?:was|is|arrived|came) (?:damaged|broken))`,
+  es: String.raw`(?:(?:porque|ya que) )?(?:falta(?:ba)? un (?:articulo|producto)|(?:llego|vino) un (?:articulo|producto) (?:danado|roto))`,
+  fr: String.raw`(?:(?:car|parce que|parce quil) )?(?:il manqu(?:e|ait) un article|un article (?:manque|manquait|est arrive casse))`,
+  de: String.raw`(?:(?:weil|da) )?(?:ein artikel (?:fehlt|fehlte|kam kaputt an))`,
+  it: String.raw`(?:(?:perche|poiche) )?(?:manca(?:va)? un articolo|un articolo (?:e arrivato rotto|mancava|manca))`,
+  pt: String.raw`(?:(?:porque|pois) )?(?:falt(?:ou|a|ava) um (?:item|produto)|um (?:item|produto) chegou (?:quebrado|danificado))`,
+  ru: String.raw`(?:(?:потому что|так как) )?(?:не хватает (?:одного )?товара|один товар (?:сломан|не пришёл|не пришел))`,
+  hi: String.raw`(?:kyunki )?(?:ek item (?:nahi aaya|kharab (?:aaya|hai)|missing (?:hai|tha)))`,
+};
+// "just" / "only" right before the amount restates it ("refund just $5 on ord"); it changes nothing, so the slot allows it
+const ONLY = String.raw`(?:(?:just|only|solo|solamente|seulement|nur|apenas|so|только|sirf) )?`;
+const AMOUNT_TEMPLATES = Object.fromEntries(Object.keys(REASONS).map(l => [l, tpl(AMOUNT_CORES[l].join('|').split(A).join(ONLY + A), `${REASONS[l]}|${AMOUNT_REASONS[l]}`)]));
 // greetings, polite words and ONE closed complaint opener, removed before matching (whole tokens only)
 const POLITE_RE = new RegExp(String.raw`(?<![\p{L}])(?:please|pls|plz|kindly|thanks|thank you|thx|hi|hello|hey|dear team|good (?:morning|afternoon|evening)|this is (?:ridiculous|unacceptable|outrageous|terrible)|por favor|gracias|hola|buenos dias|buenas tardes|esto es inaceptable|sil vous plait|s il vous plait|svp|merci|bonjour|cest inadmissible|bitte|danke|hallo|guten tag|das ist unverschamt|per favore|grazie|ciao|buongiorno|obrigad[oa]|ola|bom dia|пожалуйста|спасибо|здравствуйте|namaste|ji)(?![\p{L}])`, 'giu');
-// the amount token: a sign or a currency word with a plain number (no thousands separator: "1.500" is never read), or one bare
-// number in the amount slot. Russian, Hindi and the other languages' currency words count.
+// the amount token: a sign, an ISO code or a currency word with a plain number (no thousands separator: "1.500" is never read).
+// Russian, Hindi and the other languages' currency words count. A bare number is not an amount (round 9: its meaning is unclear).
 const T_NUM = String.raw`\d{1,7}(?:[.,]\d{2})?(?![.,]?\d)`;
 const T_CUR = String.raw`(?:dollars?|bucks|usd|eur|euros?|gbp|pounds?|cad|aud|jpy|yen|inr|rupees?|rupaye|d[óo]lares|d[óo]lar|reais|доллар(?:ов|а|ы)?|евро|рубл(?:ей|я|ь))`;
 const T_MONEY = new RegExp(String.raw`(?<![\p{L}\p{N}.,])(?:([$€£¥₹₽])\s?(${T_NUM})|(${T_NUM})\s?([$€£¥₹₽])|(${T_NUM})\s?(${T_CUR})(?![\p{L}])|(usd|eur|gbp|cad|aud|inr|jpy)\s?(${T_NUM}))`, 'giu');
-const T_BARE = new RegExp(String.raw`(?<![\p{L}\p{N}.,])(${T_NUM})(?![\p{L}])`, 'gu');
 /**
  * The one refund template a customer turn matches, or null (round 20, fourth fix round, ruling 1). Shared by the amount and the
  * whole-order paths, the chat agent and the money gate.
@@ -253,10 +265,8 @@ export function matchRefundTemplate(text) {
     const m = money[0]; written = m[0];
     amount = moneyNumber(m[2] ?? m[3] ?? m[5] ?? m[8]);
     t = t.slice(0, m.index) + ` ${A} ` + t.slice(m.index + m[0].length);
-  } else {
-    const bare = [...t.matchAll(T_BARE)];
-    if (bare.length === 1) { written = bare[0][0]; amount = moneyNumber(bare[0][1]); t = t.slice(0, bare[0].index) + ` ${A} ` + t.slice(bare[0].index + bare[0][0].length); }
   }
+  // a bare number with no sign or currency word ("refund 99 on ORD") is not an amount here: the digit stays and fails every template
   if (amount != null && !(Number.isFinite(amount) && amount > 0)) return null;
   t = t.normalize('NFD').replace(/(?<=[a-z])[̀-ͯ]+/g, '').normalize('NFC').replace(/[’‘'`´]/g, '');
   // a digit, symbol or emoji left anywhere is never part of a template (only letters, spaces and . , ! ? ; : - ¿ ¡ may be there)

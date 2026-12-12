@@ -84,6 +84,10 @@ test('r20 thread: conforming threads run (greetings, order-only turns, confirmat
   held(['refund $20 on ORD-1001'], null);
   held(['refund $20 on ORD-1001'], 25);
   held(['refund 20 € on ORD-1001'], 20);   // another currency than the order's
+  held(['refund 20 on ORD-1001'], 20);     // a bare number is not an amount (round 9)
+  // a reason naming a part of the order explains a stated amount, never a whole-order refund
+  runs(['Please refund $40 on order ORD-1001, one item was missing.'], 40);
+  held(['Please refund order ORD-1001, one item was missing.']);
 });
 
 const NEG_REASONS = [
