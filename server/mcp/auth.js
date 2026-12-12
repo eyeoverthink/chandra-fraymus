@@ -530,6 +530,9 @@ export const ADMIN_API_ROUTES = [
   // red-team r5 R5-3 (2026-12-07): a signed package approval and confirming an invented fact (it clears the publish gate)
   /^\/api\/studio\/create\/[^/]+\/approve\/?$/i,
   /^\/api\/sites\/cms\/[^/]+\/review\/confirm\/?$/i,
+  // round 21: the owner controls that clear publish checks (emergency number, form addresses, English for now, claims)
+  /^\/api\/sites\/cms\/[^/]+\/settings(\/|$)/i,
+  /^\/api\/sites\/cms\/[^/]+\/review\/claim\/?$/i,
   // red-team r5 R5-4: plasmid backup/verify read files and return their size and SHA-256
   /^\/api\/integrity\/plasmid\/(backup|auto-backup|verify)\/?$/i,
   // Model Forge (2026-12-07): minting a forge receipt signs a claim with Chandra's receipt key and joins the chain
