@@ -429,11 +429,25 @@ export function hipaaAppFor(root, { now: at = now() } = {}) {
 }
 
 /** Run scanRepo in a worker thread so a big repo never blocks the server; resolves to the scanRepo result. */
-export function scanInWorker(root, opts = {}, { timeoutMs = 180_000 } = {}) {
+// Round 21b (ruling 4, memory): the worker's heap is capped, so V8 collects garbage before the process grows past it
+// (uncapped, the same 5,124-file scan peaked anywhere from 670 MB to 980 MB of RSS with a live set under 320 MB). A
+// repository whose live set does not fit is scanned again once with a larger cap, and the result says so in a note.
+export const SCAN_HEAP_MB = 384;
+export const SCAN_HEAP_RETRY_MB = 2048;
+function scanOnce(root, opts, timeoutMs, heapMb) {
   return new Promise((res, rej) => {
-    const w = new Worker(new URL('./scan-worker.js', import.meta.url), { workerData: { root, opts } });
+    const w = new Worker(new URL('./scan-worker.js', import.meta.url), { workerData: { root, opts }, resourceLimits: { maxOldGenerationSizeMb: heapMb } });
     const t = setTimeout(() => { w.terminate(); rej(err('the scan took too long and was stopped', 504)); }, timeoutMs);
     w.once('message', m => { clearTimeout(t); w.terminate(); m.error ? rej(err(m.error, 400)) : res(m.result); });
-    w.once('error', e => { clearTimeout(t); rej(err(e.message, 500)); });
+    w.once('error', e => { clearTimeout(t); rej(Object.assign(err(e.message, 500), { oom: e.code === 'ERR_WORKER_OUT_OF_MEMORY' })); });
   });
+}
+export async function scanInWorker(root, opts = {}, { timeoutMs = 180_000, heapMb = SCAN_HEAP_MB } = {}) {
+  try { return await scanOnce(root, opts, timeoutMs, heapMb); }
+  catch (e) {
+    if (!e.oom || heapMb >= SCAN_HEAP_RETRY_MB) throw e;
+    const r = await scanOnce(root, opts, timeoutMs, SCAN_HEAP_RETRY_MB);
+    r.notes = [`the scan needed more than ${heapMb} MB of heap and was run again with ${SCAN_HEAP_RETRY_MB} MB`, ...(r.notes || [])];
+    return r;
+  }
 }

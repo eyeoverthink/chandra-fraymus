@@ -14,6 +14,9 @@ import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
 import { RULE_BY_ID, SEVERITY_ORDER } from './rules.js';
 import { likelySafe, isLikelySafe } from './tier.js';
+import { own } from './lexer.js';
+/** Round 21b (memory): a shallow copy whose string fields no longer reference the text they were cut from. */
+const detach = (o) => { if (!o || typeof o !== 'object') return o; for (const k of Object.keys(o)) if (typeof o[k] === 'string') o[k] = own(o[k]); return o; };
 
 export const SCANNER_VERSION = '1.3.0';
 const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
@@ -416,13 +419,16 @@ export function scanRepo(root, opts = {}) {
     if (timedOut || Date.now() - started > budget) { timedOut = true; if (!f.secretsOnly) { skipLater(f.rel, `time budget of ${budget} ms reached before this file was analysed`, 'time budget reached'); f.notAnalysed = `the time budget of ${budget} ms was reached first`; } continue; }
     const text = (f.config || f.poly || f.template || f.secretsOnly) ? f.text : texts.get(f.rel);
     if (text === undefined) continue;
+    const lens = [authEntries.length, authUnknown.length, authUnmodelled.length, sinkUnresolved.length];
     try {
       const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues, tfVarValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries, handlerExports });
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
-      for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
-      for (const s of list.sites || []) sinkSites.add(`${f.rel}|${s}`);
-      for (const u of list.iacUnresolved || []) iacUnresolved.push({ file: f.rel, ...u });
+      // round 21b (memory): every string kept past this file is detached from the file's text (see own() in lexer.js)
+      for (const x of list) findings.push(detach(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel }));
+      for (const s of list.sites || []) sinkSites.add(own(`${f.rel}|${s}`));
+      for (const u of list.iacUnresolved || []) iacUnresolved.push(detach({ file: f.rel, ...u }));
+      [authEntries, authUnknown, authUnmodelled, sinkUnresolved].forEach((arr, k) => { for (let j = lens[k]; j < arr.length; j++) arr[j] = detach(arr[j]); });
       for (const s of list.skips || []) skipLater(`${f.rel}:${s.line}`, s.reason, 'part of a file not read');
       scannedFiles.push(f.rel);
       if (!f.secretsOnly) { analysed++; analysedFiles.push(f.rel); }
