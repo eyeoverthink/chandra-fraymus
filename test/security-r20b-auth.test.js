@@ -169,5 +169,5 @@ test('a fully resolved, fully gated app can still read "no scanner findings" for
   const { root, r, ma } = scan({ 'app.js': L("const express = require('express');", "const requireAuth = require('./auth');", "const app = express();", "const r = express.Router();", "r.get('/patients/:id', (req, res) => res.json({}));", "app.use('/api', requireAuth, r);") });
   assert.deepEqual(ma, []);
   assert.equal(r.coverage.auth.unknown.length, 0);
-  assert.equal(hipaaForScan({ root, findings: r.findings, scanned: true, coverage: r.coverage }).safeguards.find(s => s.id === '164.312(a)(1)').status, 'no-gaps-found'); // REVIEW4 ruling 2: (a)(1) never reads a bare "no findings"
+  assert.equal(hipaaForScan({ root, findings: r.findings, scanned: true, coverage: r.coverage }).safeguards.find(s => s.id === '164.312(a)(1)').status, 'inventory-needs-confirmation'); // round 21 ruling 1: the best automatic status; a person confirms the inventory
 });

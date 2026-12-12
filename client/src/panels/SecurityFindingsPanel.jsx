@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON } from './securityFindings.js';
+import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META } from './securityFindings.js';
 
 // Security findings dashboard (gauntlet r11 D6): what security.scan found, in plain words, with a status a person sets
 // (open / accepted risk / fixed / false positive), who set it, and the history. Changes are admin writes: they need
@@ -132,11 +132,48 @@ function Detail({ fp, onChanged }) {
   );
 }
 
+// Round 21 (ruling 1): the inventory of entry points by state, and an admin's confirmation that it is complete. The
+// confirmation is tied to the scan's code hash: a scan of changed code resets it. It is an admin write with a receipt.
+function InventoryBlock({ s, root, onConfirmed }) {
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const groups = inventoryGroups(s.inventory);
+  const confirm = async () => {
+    setBusy(true); setMsg(null);
+    try { await api('/api/security/findings/inventory/confirm', { method: 'POST', body: JSON.stringify({ root, note }) }); setNote(''); setMsg({ ok: true, text: 'Confirmed. A signed receipt records who confirmed it and the code it was for.' }); onConfirmed?.(); }
+    catch (e) { setMsg({ ok: false, text: e.message }); }
+    setBusy(false);
+  };
+  return (
+    <div style={{ marginTop: 6 }} data-testid="entry-inventory">
+      <div style={{ fontSize: 12, color: '#c4c4d8', marginBottom: 4 }}>Entry points the scan found: {groups.map(g => <span key={g.id} style={{ color: g.color, marginRight: 8 }}>{g.label} {g.entries.length}</span>)}{groups.length === 0 && <b style={{ color: '#fbbf24' }}>none. That is not good news: if this application serves requests, the scanner did not recognise how.</b>}</div>
+      <div style={{ fontSize: 12, color: s.confirmation?.valid ? '#86efac' : '#fbbf24', marginBottom: 4 }} data-testid="inventory-confirmation">{confirmationLine(s.confirmation)}</div>
+      {groups.map(g => (
+        <details key={g.id} open={g.id === 'gap' || g.id === 'unknown' || g.id === 'unmodelled'}>
+          <summary style={{ fontSize: 12, color: g.color, cursor: 'pointer' }}>{g.label} ({g.entries.length}): {g.help}</summary>
+          <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{g.entries.slice(0, 300).map((e, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{e.file}:{e.line}</code> {e.kind}{e.method ? ` ${e.method}` : ''}{e.path ? ` ${e.path}` : ''}: {e.why}</li>)}</ul>
+        </details>
+      ))}
+      {s.id === '164.312(a)(1)' && groups.length > 0 && !s.confirmation?.valid && (
+        <div style={{ marginTop: 6 }}>
+          <label htmlFor="inventory-note" style={{ ...muted, display: 'block', marginBottom: 4 }}>Confirm this inventory is complete (admin; at least {MIN_REASON} characters on what you checked)</label>
+          <textarea id="inventory-note" value={note} onChange={e => setNote(e.target.value)} rows={2} placeholder="e.g. compared every route with the gateway config and the deployed functions"
+            style={{ width: '100%', boxSizing: 'border-box', background: '#13111f', color: '#e0e0f0', border: '1px solid #2a2740', borderRadius: 6, padding: 6, fontSize: 12 }} />
+          <button onClick={confirm} disabled={busy || !reasonOk(note)} style={{ ...btn(!busy && reasonOk(note), '#16a34a'), opacity: !busy && reasonOk(note) ? 1 : 0.5, marginTop: 4 }}>{busy ? 'Confirming…' : 'Confirm the inventory is complete'}</button>
+          {msg && <span style={{ fontSize: 12, marginLeft: 8, color: msg.ok ? '#86efac' : '#fca5a5' }}>{msg.text}</span>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function HipaaTab({ root }) {
   const [h, setH] = useState(null);
   const [error, setError] = useState(null);
   const [which, setWhich] = useState('install');
-  useEffect(() => { setH(null); api(which === 'app' && root ? `/api/security/hipaa?root=${encodeURIComponent(root)}` : '/api/security/hipaa').then(setH).catch(e => setError(e.message)); }, [which, root]);
+  const [tick, setTick] = useState(0);
+  useEffect(() => { setH(null); api(which === 'app' && root ? `/api/security/hipaa?root=${encodeURIComponent(root)}` : '/api/security/hipaa').then(setH).catch(e => setError(e.message)); }, [which, root, tick]);
   if (!h) return <div style={{ ...box, ...muted }}>{error || 'Loading…'}</div>;
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -161,14 +198,9 @@ function HipaaTab({ root }) {
           {s.evidence && <div style={{ ...muted, marginBottom: 4 }}>Evidence on this computer: {s.evidence.map(e => `${e.what}: ${String(e.observed)}`).join(' · ')}</div>}
           {s.where && <div style={{ ...muted, marginBottom: 4 }}>Where: {s.where.map(w => <code key={w} style={{ marginRight: 6 }}>{w}</code>)}</div>}
           {s.findings && <div style={{ ...muted, marginBottom: 4 }}>{s.summary}</div>}
-          {s.findings?.length > 0 && <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.findings.slice(0, 50).map((x, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{x.file}:{x.line}</code> {x.ruleId} ({x.severity}{x.tier === 'likely-safe' ? ', likely safe' : ''}{x.status && x.status !== 'open' ? `, ${statusMeta(x.status).label.toLowerCase()}` : ''})</li>)}</ul>}
+          {s.findings?.length > 0 && <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.findings.slice(0, 50).map((x, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{x.file}:{x.line}</code> {x.ruleId} ({x.severity}{x.tier === 'likely-safe' ? ', likely safe' : ''}{x.advisory ? `, ${ADVISORY_META.label.toLowerCase()}: information only` : ''}{x.status && x.status !== 'open' ? `, ${statusMeta(x.status).label.toLowerCase()}` : ''})</li>)}</ul>}
           {s.gaps?.length > 0 && <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.gaps.map((g, i) => <li key={i} style={{ fontSize: 12, color: '#fca5a5' }}>{g}</li>)}</ul>}
-          {Array.isArray(s.inventory) && (
-            <details style={{ marginTop: 6 }} data-testid="entry-inventory">
-              <summary style={{ fontSize: 12, color: '#c4c4d8', cursor: 'pointer' }}>Entry points the scan found ({s.inventory.length})</summary>
-              <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.inventory.slice(0, 300).map((e, i) => <li key={i} style={{ fontSize: 12, color: e.state === 'gap' ? '#fca5a5' : e.state === 'unmodelled' || e.state === 'unknown' ? '#fbbf24' : '#c4c4d8' }}><code>{e.file}:{e.line}</code> {e.kind}{e.method ? ` ${e.method}` : ''}{e.path ? ` ${e.path}` : ''}: {e.state} ({e.why})</li>)}</ul>
-            </details>
-          )}
+          {Array.isArray(s.inventory) && <InventoryBlock s={s} root={root} onConfirmed={() => setTick(t => t + 1)} />}
         </div>
       ))}
     </div>
@@ -243,7 +275,7 @@ export default function SecurityFindingsPanel() {
                 <button key={f.fingerprint} onClick={() => setSelected(f.fingerprint)} data-fingerprint={f.fingerprint}
                   style={{ ...box, padding: 10, textAlign: 'left', border: selected === f.fingerprint ? '1px solid #6366f1' : '1px solid transparent', cursor: 'pointer', color: '#e0e0f0', opacity: f.present ? 1 : 0.55 }}>
                   <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 4 }}>
-                    <Badge meta={severityMeta(f.severity)} small /> <Badge meta={statusMeta(f.status)} small /> {isLikelySafe(f) && <Badge meta={LIKELY_SAFE_META} small />}
+                    <Badge meta={severityMeta(f.severity)} small /> <Badge meta={statusMeta(f.status)} small /> {isLikelySafe(f) && <Badge meta={LIKELY_SAFE_META} small />} {f.advisory && <Badge meta={ADVISORY_META} small />}
                     <code style={{ fontSize: 11, color: '#c4b5fd' }}>{f.file}:{f.line}</code>
                   </div>
                   <div style={{ fontSize: 13 }}>{f.plain?.what}</div>

@@ -26,7 +26,39 @@ export const LIKELY_SAFE_META = { label: 'Likely safe', color: '#0ea5e9', help: 
 export const isLikelySafe = f => f?.tier === 'likely-safe';
 export const statusMeta = (s) => STATUS[s] || { label: String(s || 'Unknown'), color: '#6b7280', help: '' };
 
-const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Partial', color: '#f59e0b' }, gap: { label: 'Gap', color: '#dc2626' }, 'not-assessed': { label: 'Not assessed', color: '#6b7280' }, 'partially-assessed': { label: 'Partially assessed', color: '#a3a3a3' }, 'no-findings': { label: 'No scanner findings', color: '#0ea5e9' }, 'no-gaps-found': { label: 'No gaps found (modelled entry points)', color: '#0ea5e9' }, 'not-scanned': { label: 'Not scanned', color: '#6b7280' } };
+const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Partial', color: '#f59e0b' }, gap: { label: 'Gap', color: '#dc2626' }, 'not-assessed': { label: 'Not assessed', color: '#6b7280' }, 'partially-assessed': { label: 'Partially assessed', color: '#a3a3a3' }, 'no-findings': { label: 'No scanner findings', color: '#0ea5e9' }, 'inventory-needs-confirmation': { label: 'Inventory needs confirmation', color: '#f59e0b' }, 'no-gaps-found': { label: 'No gaps found (confirmed inventory)', color: '#0ea5e9' }, 'not-scanned': { label: 'Not scanned', color: '#6b7280' } };
+
+/**
+ * Round 21 (ruling 1): the entry-point inventory, grouped by state. A static scanner cannot prove the list is complete,
+ * so a person checks it and confirms; any gap, unknown or unmodelled entry keeps the control from reading clean.
+ */
+export const INVENTORY_STATES = [
+  { id: 'gap', label: 'Gap', color: '#dc2626', help: 'Reaches protected data with no gate on its path.' },
+  { id: 'unknown', label: 'Unknown', color: '#f59e0b', help: 'The scanner could not tell (a mount it could not resolve, or a handler it could not read).' },
+  { id: 'unmodelled', label: 'Unmodelled', color: '#f59e0b', help: 'A way in the scanner recognises but has no model for.' },
+  { id: 'gated', label: 'Gated', color: '#22c55e', help: 'An authentication gate is on its path.' },
+  { id: 'public', label: 'Public by design', color: '#0ea5e9', help: 'Ungated, and its resolved handler touches no patient data; each has its reason.' },
+  { id: 'modelled', label: 'Listener of a modelled app', color: '#a3a3a3', help: 'Where a modelled app listens; its routes are listed separately.' },
+];
+export const inventoryStateMeta = (s) => INVENTORY_STATES.find(x => x.id === s) || { id: s, label: String(s || 'unknown'), color: '#6b7280', help: '' };
+/** Entries by state, in the order above, each { ...meta, entries }; only states that occur. */
+export function inventoryGroups(inventory) {
+  const by = new Map();
+  for (const e of inventory || []) { if (!by.has(e.state)) by.set(e.state, []); by.get(e.state).push(e); }
+  const known = INVENTORY_STATES.filter(s => by.has(s.id)).map(s => ({ ...s, entries: by.get(s.id) }));
+  const other = [...by.keys()].filter(k => !INVENTORY_STATES.some(s => s.id === k)).map(k => ({ ...inventoryStateMeta(k), entries: by.get(k) }));
+  return [...known, ...other];
+}
+/** The confirmation line under the inventory: who confirmed and when, or why it no longer counts. */
+export function confirmationLine(c, now = Date.now()) {
+  if (!c) return 'Nobody has confirmed this inventory yet. Check every entry point against how the application is deployed, then confirm it.';
+  const who = whoLabel(c.by, c.via);
+  if (c.reset) return `Confirmed by ${who} ${relTime(c.at, now)}, then reset ${relTime(c.reset.at, now)}: ${c.reset.why}. Confirm the new inventory.`;
+  if (c.valid === false) return `Confirmed by ${who} ${relTime(c.at, now)} for different code: confirm this scan's inventory.`;
+  return `Confirmed complete by ${who} ${relTime(c.at, now)} (${c.entryCount} entry points, code ${String(c.codeHash || '').slice(0, 12)})${c.note ? `: "${c.note}"` : ''}.`;
+}
+/** Advisory items are information only: listed, never lowering a status (round 21 ruling 5). */
+export const ADVISORY_META = { label: 'Advisory', color: '#64748b', help: 'Hardening advice, shown for information. It does not lower a HIPAA status.' };
 
 /** Round 19: how much of the scanned code was read, per language (files analysed vs not analysed). */
 export function coverageLines(coverage) {

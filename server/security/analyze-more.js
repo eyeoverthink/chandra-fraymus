@@ -73,6 +73,48 @@ export function terraformOpenVars(texts) {
   }
   return open;
 }
+/**
+ * Round 21 (ruling 5): literal values of Terraform variables (defaults, every .tfvars value) and locals, so an exposure
+ * field written as `publicly_accessible = var.db_public` is judged with what it resolves to. Keys: "<dir>|var.x",
+ * "<dir>|local.x", and "*|var.x" (a list: one entry per .tfvars file that sets it). Values: { value, source }.
+ */
+const TF_LIT = String.raw`"[^"]*"|true|false|-?\d+(?:\.\d+)?`;
+export function terraformVarValues(texts) {
+  const vals = new Map();
+  const put = (k, v) => { if (k.startsWith('*|')) { if (!vals.has(k)) vals.set(k, []); vals.get(k).push(v); } else vals.set(k, v); };
+  const unq = (v) => v.replace(/^"|"$/g, '');
+  for (const [rel, text] of texts) {
+    const dir = tfDir(rel);
+    if (/\.tfvars$/i.test(rel)) { for (const m of text.matchAll(new RegExp(`^\\s*([A-Za-z_][\\w-]*)\\s*=\\s*(${TF_LIT})\\s*(?:#.*)?\\r?$`, 'gm'))) put(`*|var.${m[1]}`, { value: unq(m[2]), source: rel }); continue; }
+    if (!/\.(?:tf|hcl)$/i.test(rel)) continue;
+    let cur = null, kind = null, depth = 0;
+    for (const raw of text.split('\n')) {
+      const line = tfStrip(raw);
+      if (cur === null) {
+        const v = line.match(/^\s*variable\s+"([^"]+)"\s*\{/);
+        const l = !v && /^\s*locals\s*\{/.test(line);
+        if (v || l) { cur = v ? v[1] : ''; kind = v ? 'var' : 'local'; depth = 0; }
+      }
+      if (cur !== null) {
+        if (kind === 'var') { const d = line.match(new RegExp(`\\bdefault\\s*=\\s*(${TF_LIT})\\s*(?:$|[}#,])`)); if (d) put(`${dir}|var.${cur}`, { value: unq(d[1]), source: `${rel} (default)` }); }
+        else for (const m of line.matchAll(new RegExp(`(?:^|[{\\s,])([A-Za-z_][\\w-]*)\\s*=\\s*(${TF_LIT})(?=\\s*(?:$|[,}#]))`, 'g'))) put(`${dir}|local.${m[1]}`, { value: unq(m[2]), source: `${rel} (locals)` });
+        depth += (line.match(/\{/g) || []).length - (line.match(/\}/g) || []).length;
+        if (depth <= 0) cur = null;
+      }
+    }
+  }
+  return vals;
+}
+/** Candidate values of var.x / local.x seen from `dir`: .tfvars values win over the default; [] when unresolved. */
+function tfCandidates(ref, vals, dir) {
+  const [kind, name] = ref.split('.');
+  if (kind === 'var') { const tv = vals.get(`*|var.${name}`); if (tv && tv.length) return tv; const d = vals.get(`${dir}|var.${name}`); return d ? [d] : []; }
+  const l = vals.get(`${dir}|local.${name}`); return l ? [l] : [];
+}
+// exposure fields and the value that exposes: true for "public" switches, false for "encrypted / https only" switches
+const TF_EXPOSE = { publicly_accessible: 'true', allow_nested_items_to_be_public: 'true', allow_blob_public_access: 'true', public_network_access_enabled: 'true',
+  storage_encrypted: 'false', encrypted: 'false', encryption_enabled: 'false', kms_encrypted: 'false', block_public_acls: 'false', block_public_policy: 'false', ignore_public_acls: 'false', restrict_public_buckets: 'false',
+  enable_https_traffic_only: 'false', https_traffic_only_enabled: 'false', ssl_enforcement_enabled: 'false', require_ssl: 'false', acl: /^(?:public-read|public-read-write|authenticated-read)$/, container_access_type: /^(?:blob|container)$/ };
 /** var.x / local.x references in `t` whose value is the whole internet (in this module, or any .tfvars). */
 function openRef(t, openVars, dir) {
   for (const m of t.matchAll(/\b(var|local)\.([A-Za-z_][\w-]*)/g)) {
@@ -128,19 +170,33 @@ function onlyWebPorts(list) {
 }
 const listItems = (v) => [...String(v || '').matchAll(/"([^"]*)"|(-?\d+)/g)].map(m => m[1] ?? m[2]);
 
-function terraform(lines, out, openVars = new Set(), rel = 'main.tf') {
+function terraform(lines, out, openVars = new Set(), rel = 'main.tf', varValues = null) {
   const dir = tfDir(rel);
+  // round 21 (ruling 5): an exposure field set from a variable or local is judged with its resolved value, and the
+  // finding says what it resolved to; one that cannot be resolved is listed as unresolved, never silently passed
+  const subst = new Map(); const unresolved = [];
+  lines.forEach((line, i) => {
+    const m = tfStrip(line).match(/^(\s*)([A-Za-z_][\w-]*)(\s*=\s*)((?:var|local)\.[A-Za-z_][\w-]*)\s*$/);
+    if (!m || !(m[2] in TF_EXPOSE)) return;
+    const want = TF_EXPOSE[m[2]]; const exposes = (v) => (want instanceof RegExp ? want.test(v) : v === want);
+    const cands = varValues ? tfCandidates(m[4], varValues, dir) : [];
+    if (!cands.length) { unresolved.push({ line: i + 1, why: `${m[2]} = ${m[4]}: unresolved (no default, .tfvars or locals value the scanner can read), so this exposure setting was not assessed` }); return; }
+    const pick = cands.find(c => exposes(c.value)) || cands[0];
+    const lit = /^(?:true|false|-?\d+(?:\.\d+)?)$/.test(pick.value) ? pick.value : `"${pick.value}"`;
+    subst.set(i, { text: `${m[1]}${m[2]}${m[3]}${lit}`, note: ` (${m[4]} resolves to ${pick.value}, from ${pick.source})` });
+  });
+  out.tfUnresolved = unresolved;
   const blocks = tfBlocks(lines);
   const innermost = new Array(lines.length).fill(null);
   for (const b of blocks) for (let i = b.start; i <= b.end; i++) if (!innermost[i] || innermost[i].start <= b.start) innermost[i] = b;
   const chainAt = (i) => { const c = []; for (let b = innermost[i]; b; b = b.parent) c.push(b); return c; };
   const resourceOf = (b) => { while (b && b.parent) b = b.parent; return b && b.name === 'resource' ? b : null; };
   const flagged = new Set();
-  const flag = (ruleId, line, message, extra = {}) => { const k = `${ruleId}:${line}`; if (flagged.has(k)) return; flagged.add(k); out.push(at(ruleId, line + 1, message, extra)); };
+  const flag = (ruleId, line, message, extra = {}) => { const k = `${ruleId}:${line}`; if (flagged.has(k)) return; flagged.add(k); out.push(at(ruleId, line + 1, subst.has(line) ? `${message}${subst.get(line).note}` : message, extra)); };
   // ports an ingress line opens: from_port/to_port of its block or resource; null when not written
   const awsPorts = (b) => { for (let x = b; x; x = x.parent) { const a = tfAttrs(lines, blocks, x); if (a.from_port || a.to_port) { const f = unq(a.from_port?.value), t = unq(a.to_port?.value ?? a.from_port?.value); return /^\d+$/.test(f) && /^\d+$/.test(t) ? [`${f}-${t}`] : ['*']; } } return null; };
   lines.forEach((line, i) => {
-    const t = tfStrip(line);
+    const t = subst.has(i) ? subst.get(i).text : tfStrip(line);
     const chain = chainAt(i); const names = chain.map(b => b.name); const res = resourceOf(innermost[i]); const rtype = res?.labels[0] || '';
     if (/\bacl\s*=\s*"(?:public-read|public-read-write|authenticated-read)"/.test(t)) flag('iac/public-storage', i, 'A storage bucket is given a public ACL: anyone on the internet can list or read what it holds (164.312(a)(1)).');
     if (/\b(?:block_public_acls|block_public_policy|ignore_public_acls|restrict_public_buckets)\s*=\s*false\b/.test(t)) flag('iac/public-storage', i, 'A public-access block on a bucket is turned off.', { severity: 'medium' });
@@ -439,14 +495,14 @@ function renderHelm(lines, values) {
   return { lines: out, unresolved };
 }
 /** Config / IaC file: secrets (analyzeConfig) + the IaC rules for its type + TLS facts. */
-export function analyzeConfigFile(rel, text, { tfOpenVars = new Set(), helmValues = null } = {}) {
+export function analyzeConfigFile(rel, text, { tfOpenVars = new Set(), helmValues = null, tfVarValues = null } = {}) {
   let lines = text.split('\n').map(l => l.replace(/\r$/, ''));  // round 20: CRLF files read like LF ones
   // round 20 (fifth pass): a chart template is rendered with its values.yaml before the Kubernetes rules read it
   let iacUnresolved = [];
   if (helmValues && /\.ya?ml$/i.test(rel)) for (const [dir, values] of helmValues) if (rel.startsWith(dir ? `${dir}/templates/` : 'templates/')) { const r = renderHelm(lines, values); lines = r.lines; iacUnresolved = r.unresolved; break; }
   const base = rel.split('/').pop();
   const out = [];
-  if (/\.(?:tf|tfvars|hcl)$/i.test(base)) terraform(lines, out, tfOpenVars, rel);
+  if (/\.(?:tf|tfvars|hcl)$/i.test(base)) { terraform(lines, out, tfOpenVars, rel, tfVarValues); iacUnresolved = [...iacUnresolved, ...(out.tfUnresolved || [])]; }
   if (/^(?:Dockerfile|Containerfile)(?:\..+)?$|\.dockerfile$/i.test(base)) dockerfile(lines, out);
   if (/\.ya?ml$/i.test(base)) containerYaml(lines, out, rel);
   if (/\.bicep$/i.test(base) || isArmTemplate(rel, text)) azureTemplate(text.replace(/\r\n/g, '\n'), out);
