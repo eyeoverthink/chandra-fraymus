@@ -264,6 +264,19 @@ export function packageEntries(j) {
   return out;
 }
 
+/** JSON with comments and trailing commas (tsconfig.json) to plain JSON; strings are kept as they are. */
+export function stripJsonComments(text) {
+  let out = ''; let i = 0; const t = String(text);
+  while (i < t.length) {
+    const ch = t[i];
+    if (ch === '"') { let j = i + 1; while (j < t.length && t[j] !== '"') { if (t[j] === '\\') j++; j++; } out += t.slice(i, j + 1); i = j + 1; continue; }
+    if (ch === '/' && t[i + 1] === '/') { while (i < t.length && t[i] !== '\n') i++; continue; }
+    if (ch === '/' && t[i + 1] === '*') { const e = t.indexOf('*/', i + 2); i = e < 0 ? t.length : e + 2; continue; }
+    out += ch; i++;
+  }
+  return out.replace(/,(\s*[}\]])/g, '$1');
+}
+
 function semgrepAvailable() {
   try { const r = spawnSync('semgrep', ['--version'], { encoding: 'utf8', timeout: 15000, windowsHide: true }); return r.status === 0 ? r.stdout.trim() : null; } catch { return null; }
 }
@@ -340,6 +353,25 @@ export function scanRepo(root, opts = {}) {
     if (!f.config || !/(?:^|\/)package\.json$/.test(f.rel) || !f.text) continue;
     try { const j = JSON.parse(f.text); if (typeof j.name === 'string' && j.name) packages.set(j.name, { dir: posix.dirname(f.rel) === '.' ? '' : posix.dirname(f.rel), main: typeof j.main === 'string' ? j.main : typeof j.module === 'string' ? j.module : typeof j.exports === 'string' ? j.exports : (typeof j.exports?.['.'] === 'string' ? j.exports['.'] : null), mains: packageEntries(j) }); } catch { /* not JSON */ }
   }
+  // round 20 (fourth pass): TypeScript path aliases (tsconfig / jsconfig compilerOptions.paths, JSON with comments) are
+  // workspace entries too, so `import { x } from '@app/db'` resolves to its source; and the declared dependencies, so an
+  // import that is neither a scanned file nor a dependency is reported, not ignored
+  const declaredDeps = new Set();
+  for (const f of files) {
+    if (!f.config || !f.text) continue;
+    if (/(?:^|\/)package\.json$/.test(f.rel)) { try { const j = JSON.parse(f.text); for (const k of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) if (j[k] && typeof j[k] === 'object') for (const n of Object.keys(j[k])) declaredDeps.add(n); if (typeof j.name === 'string') declaredDeps.add(j.name); } catch { /* not JSON */ } continue; }
+    if (!/(?:^|\/)[jt]sconfig(?:\.[\w-]+)?\.json$/.test(f.rel)) continue;
+    let j = null;
+    try { j = JSON.parse(stripJsonComments(f.text)); } catch { continue; }
+    const co = j?.compilerOptions; if (!co || typeof co.paths !== 'object' || !co.paths) continue;
+    const dir = posix.dirname(f.rel) === '.' ? '' : posix.dirname(f.rel);
+    const base = posix.normalize(posix.join(dir, typeof co.baseUrl === 'string' ? co.baseUrl : '.')).replace(/^\.$/, '');
+    for (const [alias, targets] of Object.entries(co.paths)) {
+      const t = Array.isArray(targets) ? targets.find(x => typeof x === 'string') : null; if (!t) continue;
+      if (alias.endsWith('/*') && t.endsWith('/*')) { const name = alias.slice(0, -2); if (!packages.has(name)) packages.set(name, { dir: posix.normalize(posix.join(base, t.slice(0, -2))).replace(/^\.$/, ''), main: null, mains: [] }); declaredDeps.add(name); }
+      else if (!alias.includes('*')) { const full = posix.normalize(posix.join(base, t)); if (!packages.has(alias)) packages.set(alias, { dir: posix.dirname(full) === '.' ? '' : posix.dirname(full), main: posix.basename(full), mains: [posix.basename(full)] }); declaredDeps.add(alias); }
+    }
+  }
   // repo-level auth model: which functions are gates (by what they do), which routers are mounted where, behind what
   const authModel = buildAuthModel(texts, { deadline: started + Math.max(50, budget * 0.6), packages });
   if (authModel.incomplete.length) notes.push(`auth model: time budget share reached before indexing ${authModel.incomplete.length} file(s) (${authModel.incomplete.slice(0, 5).join(', ')}${authModel.incomplete.length > 5 ? ', …' : ''}); middleware defined there is judged by its name only`);
@@ -357,7 +389,7 @@ export function scanRepo(root, opts = {}) {
     const text = (f.config || f.poly || f.template || f.secretsOnly) ? f.text : texts.get(f.rel);
     if (text === undefined) continue;
     try {
-      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved });
+      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps });
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
@@ -428,7 +460,7 @@ export function scanRepo(root, opts = {}) {
   const frameworks = [];
   for (const f of files) {
     if (!f.config || !f.text || !/(?:^|\/)package\.json$/.test(f.rel)) continue;
-    try { const j = JSON.parse(f.text); for (const dep of UNMODELLED_FW) if ((j.dependencies && dep in j.dependencies) || (j.peerDependencies && dep in j.peerDependencies)) frameworks.push({ file: f.rel, name: dep, why: `${dep} is a dependency: this scanner has no model of its routes, so access control there is not assessed` }); } catch { /* not JSON */ }
+    try { const j = JSON.parse(f.text); for (const dep of UNMODELLED_FW) if (['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].some(k => j[k] && typeof j[k] === 'object' && dep in j[k])) frameworks.push({ file: f.rel, name: dep, why: `${dep} is a dependency: this scanner has no model of its routes, so access control there is not assessed` }); } catch { /* not JSON */ }
   }
   coverage.auth = { endpoints: authStats.endpoints, unknownCount: authUnknown.length, unknown: authUnknown.slice(0, 200), unresolvedMounts: (authModel.graph?.unresolved || []).slice(0, 50), unmodelled: authUnmodelled.slice(0, 200), unmodelledCount: authUnmodelled.length, frameworks };
   coverage.injection = { unresolved: sinkUnresolved.slice(0, 200), unresolvedCount: sinkUnresolved.length };

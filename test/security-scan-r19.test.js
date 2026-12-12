@@ -59,9 +59,12 @@ test('r19 F1: a sanitizer that fits the sink ranks the finding likely safe with 
     'num.js': "app.get('/n', (req, res) => db.query('SELECT * FROM t WHERE id = ' + Number(req.query.id)));",
     'own.js': "function sanitizeName(s) { return validator.escape(String(s)); }\napp.get('/o', (req, res) => res.send('<b>' + sanitizeName(req.query.n) + '</b>'));",
   };
-  const want = { 'xss.js': /reflected-xss/, 'num.js': /sql-injection/, 'own.js': /reflected-xss/ };
+  // round 20 fourth pass (REVIEW3 ruling 4): an inline numeric cast in the SQL leaves a number at the sink, so num.js is
+  // fully clean now (no likely-safe entry that would drop HIPAA (c)(1) to "partial"); the other sanitizers stay listed
+  const want = { 'xss.js': /reflected-xss/, 'own.js': /reflected-xss/ };
   const files = Object.fromEntries(Object.entries(cases).map(([f, t]) => [f, SAN_HEAD + t + '\nmodule.exports = app;\n']));
   const r = scanRepo(seed('san-fit', files), { deps: false });
+  assert.ok(!r.findings.some(x => x.file === 'num.js' && /sql-injection/.test(x.ruleId)), 'num.js: an inline Number() is clean');
   for (const [file, re] of Object.entries(want)) {
     const f = r.findings.find(x => x.file === file && re.test(x.ruleId));
     assert.ok(f, `${file}: still listed`);

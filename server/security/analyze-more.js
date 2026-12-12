@@ -203,19 +203,15 @@ function terraform(lines, out, openVars = new Set(), rel = 'main.tf') {
       if (unq(a.start_ip_address?.value) === '0.0.0.0' && unq(a.end_ip_address?.value) === '255.255.255.255') flag('iac/public-database', a.end_ip_address.line, 'An Azure database firewall rule allows 0.0.0.0 to 255.255.255.255: the database accepts connections from the whole internet (164.312(a)(1)).');
     }
   }
-  // round 20 (third pass): an Azure database server with public network access enabled AND a firewall rule that
-  // opens it to every address (the rule names the server through server_id / server_name / parent)
-  const wideFor = new Set();
+  // round 20 (fourth pass, REVIEW3 ruling 3): public network access on an Azure database server or storage account is a
+  // finding on its own (the firewall rule that may also be open is judged separately)
   for (const b of blocks) {
-    if (b.name !== 'resource' || !/^azurerm_\w*firewall_rule$/.test(b.labels[0] || '')) continue;
+    const rt = b.name === 'resource' ? b.labels[0] || '' : '';
+    const db = /^azurerm_(?:postgresql|mysql|mariadb|mssql|sql)_(?:flexible_)?server$|^azurerm_cosmosdb_account$|^azurerm_redis_cache$/.test(rt);
+    const st = rt === 'azurerm_storage_account';
+    if (!db && !st) continue;
     const a = tfAttrs(lines, blocks, b);
-    if (unq(a.start_ip_address?.value) !== '0.0.0.0' || unq(a.end_ip_address?.value) !== '255.255.255.255') continue;
-    for (const k of ['server_id', 'server_name', 'sql_server_name']) for (const m of String(a[k]?.value || '').matchAll(/\b(azurerm_\w+)\.([A-Za-z_][\w-]*)/g)) wideFor.add(`${m[1]}.${m[2]}`);
-  }
-  for (const b of blocks) {
-    if (b.name !== 'resource' || !/^azurerm_(?:postgresql|mysql|mariadb|mssql|sql)_(?:flexible_)?server$/.test(b.labels[0] || '')) continue;
-    const a = tfAttrs(lines, blocks, b);
-    if (/^true$/.test(unq(a.public_network_access_enabled?.value)) && wideFor.has(`${b.labels[0]}.${b.labels[1]}`)) flag('iac/public-database', a.public_network_access_enabled.line, `The database server ${b.labels[1]} has public network access enabled and a firewall rule that admits every address: it is reachable from the whole internet (164.312(a)(1), (e)(1)).`);
+    if (/^true$/.test(unq(a.public_network_access_enabled?.value))) flag(db ? 'iac/public-database' : 'iac/public-network-access', a.public_network_access_enabled.line, `${db ? 'The database server' : 'The storage account'} ${b.labels[1]} has public network access enabled: it accepts connections from the internet (restricted only by its firewall rules); turn it off and use a private endpoint (164.312(a)(1), (e)(1)).`);
   }
 }
 // ---------- Azure templates: Bicep and ARM JSON (round 20, second pass, ruling 2) ----------
@@ -247,13 +243,21 @@ function azureTemplate(text, out) {
   const KV = /['"]?([A-Za-z_$][\w$]*)['"]?\s*:\s*('[^'\n]*'|"[^"\n]*"|\[[^\]]*\]|[^\s,}\]]+)/g;
   // round 20 (third pass): an open firewall rule in this template makes `publicNetworkAccess: 'Enabled'` on a
   // database server a finding (one without the other admits no one from the internet)
-  const wideRule = /['"]?startIpAddress['"]?\s*:\s*['"]0\.0\.0\.0['"][\s\S]{0,200}?['"]?endIpAddress['"]?\s*:\s*['"]255\.255\.255\.255['"]/.test(text);
+  const wideRuleUnused = /['"]?startIpAddress['"]?\s*:\s*['"]0\.0\.0\.0['"][\s\S]{0,200}?['"]?endIpAddress['"]?\s*:\s*['"]255\.255\.255\.255['"]/.test(text);
   const dbServer = /(?:DBforPostgreSQL|DBforMySQL|DBforMariaDB|Microsoft\.Sql)\//i.test(text);
   lines.forEach((raw, i) => {
     // a decorator (`@description('... allowBlobPublicAccess: true ...')`) is documentation, never configuration
     if (/^\s*@\w+\s*\(/.test(raw)) return;
     const t = raw.replace(/(^|\s)\/\/.*$/, '$1');
-    if (wideRule && dbServer && /['"]?publicNetworkAccess['"]?\s*:\s*['"]Enabled['"]/.test(t)) out.push(at('iac/public-database', i + 1, 'A database server has public network access enabled and a firewall rule in this template admits every address: it is reachable from the whole internet (164.312(a)(1), (e)(1)).'));
+    if (/['"]?publicNetworkAccess['"]?\s*:\s*['"]Enabled['"]/.test(t)) {
+      // the resource the line belongs to: the last `resource x 'Type@...'` (Bicep) or `"type": "..."` (ARM) above it
+      const above = lines.slice(0, i + 1).join('\n');
+      const types = [...above.matchAll(/\bresource\s+\w+\s+'([^'@]+)@|"type"\s*:\s*"([^"]+)"/g)];
+      const rtype = types.length ? (types[types.length - 1][1] || types[types.length - 1][2]) : '';
+      const db = /^Microsoft\.(?:DBforPostgreSQL|DBforMySQL|DBforMariaDB)\/(?:flexibleServers|servers)$|^Microsoft\.Sql\/servers$|^Microsoft\.DocumentDB\/databaseAccounts$|^Microsoft\.Cache\/redis$/i.test(rtype);
+      const st = /^Microsoft\.Storage\/storageAccounts$/i.test(rtype);
+      if (db || st) out.push(at(db ? 'iac/public-database' : 'iac/public-network-access', i + 1, `${rtype} has public network access enabled: it accepts connections from the internet (restricted only by its firewall rules); disable it and use a private endpoint (164.312(a)(1), (e)(1)).`));
+    }
     if (/['"]?(?:allowBlobPublicAccess|allowNestedItemsToBePublic)['"]?\s*:\s*true\b/.test(t)) out.push(at('iac/public-storage', i + 1, 'An Azure storage account allows anonymous public access to its blobs: anyone with the URL can read what it holds (164.312(a)(1)).'));
     if (/['"]?publicAccess['"]?\s*:\s*['"](?:Blob|Container)['"]/.test(t)) out.push(at('iac/public-storage', i + 1, 'An Azure blob container is public (publicAccess Blob/Container): its files can be read without credentials (164.312(a)(1)).'));
     if (/['"]?(?:minimumTlsVersion|minimalTlsVersion|minTlsVersion)['"]?\s*:\s*['"](?:TLS1_[01]|1\.[01]|TLSv1(?:\.[01]|_[01])?)['"]/i.test(t)) out.push(at('tls/weak-protocol', i + 1, 'The minimum TLS version is 1.0 or 1.1, which are retired: require TLS 1.2 or later (164.312(e)(1)).'));
@@ -335,11 +339,11 @@ function containerYaml(lines, out, rel) {
   for (const [a, b] of docs) {
     const doc = lines.slice(a, b);
     const kind = (doc.map(l => l.match(/^kind\s*:\s*['"]?(\w+)/)).find(Boolean) || [])[1] || '';
-    const name = (() => { const mi = doc.findIndex(l => /^metadata\s*:/.test(l)); if (mi < 0) return ''; for (let k = mi + 1; k < doc.length && /^\s/.test(doc[k]); k++) { const n = doc[k].match(/^\s{1,4}name\s*:\s*['"]?([^\s'"#]+)/); if (n) return n[1]; } return ''; })();
+    const name = (() => { const fm = doc.join('\n').match(/^metadata\s*:\s*\{[^}]*\bname\s*:\s*['"]?([\w.-]+)/m); if (fm) return fm[1]; const mi = doc.findIndex(l => /^metadata\s*:/.test(l)); if (mi < 0) return ''; for (let k = mi + 1; k < doc.length && /^\s/.test(doc[k]); k++) { const n = doc[k].match(/^\s{1,4}name\s*:\s*['"]?([^\s'"#]+)/); if (n) return n[1]; } return ''; })();
     if (kind === 'Service') {
-      const ti = doc.findIndex(l => /^\s*type\s*:\s*['"]?(?:LoadBalancer|NodePort)\b/.test(l));
+      const ti = doc.findIndex(l => /(?:^\s*|[{,]\s*)type\s*:\s*['"]?(?:LoadBalancer|NodePort)\b/.test(l));
       if (ti >= 0 && !doc.some(l => /^\s*loadBalancerSourceRanges\s*:/.test(l))) {
-        const ports = doc.flatMap(l => [...l.matchAll(/^\s*-?\s*(?:port|targetPort|containerPort)\s*:\s*(\d+)/g)].map(m => +m[1]));
+        const ports = doc.flatMap(l => [...l.matchAll(/(?:^\s*-?\s*|[{,]\s*)(?:port|targetPort|containerPort)\s*:\s*(\d+)/g)].map(m => +m[1]));
         const labels = doc.filter(l => /^\s+(?:app|name|component|app\.kubernetes\.io\/\w+)\s*:/.test(l)).join(' ');
         const dataPort = ports.find(p => DATA_PORTS.has(p));
         const why = dataPort ? `a database or admin port (${dataPort})` : DATA_NAME.test(name) || DATA_NAME.test(labels) ? `a data store (${name})` : PHI_WORDS.test(name) || PHI_WORDS.test(labels) ? `what looks like a patient-data service (${name})` : null;
@@ -348,9 +352,12 @@ function containerYaml(lines, out, rel) {
     }
     if (WORKLOAD_KINDS.test(kind)) {
       const ci = doc.findIndex(l => /^\s*(?:containers|initContainers)\s*:/.test(l));
-      const rootUser = doc.findIndex(l => /^\s*runAsUser\s*:\s*['"]?0['"]?\s*(?:#.*)?$/.test(l));
-      if (rootUser >= 0) out.push(at('iac/root-container', a + rootUser + 1, 'A container is set to run as user 0 (root): a compromise of the app is root in the container and a short step from the node.', { severity: 'medium' }));
-      else if (ci >= 0 && !doc.some(l => /^\s*runAsNonRoot\s*:\s*true\b/.test(l)) && !doc.some(l => /^\s*runAsUser\s*:\s*['"]?[1-9]\d*/.test(l))) out.push(at('iac/root-container', a + ci + 1, `The ${kind} sets neither runAsNonRoot: true nor a non-zero runAsUser: its containers run as the image default, usually root.`, { severity: 'low' }));
+      const rootUser = doc.findIndex(l => /(?:^\s*|[{,]\s*)runAsUser\s*:\s*['"]?0['"]?\s*(?:[,}#].*)?$/.test(l));
+      // REVIEW3 precision: runAsNonRoot: true (pod or container level, block or flow style) means the kubelet refuses root
+      const nonRoot = doc.some(l => /\brunAsNonRoot\s*:\s*true\b/.test(l));
+      if (nonRoot) { /* no root finding */ }
+      else if (rootUser >= 0) out.push(at('iac/root-container', a + rootUser + 1, 'A container is set to run as user 0 (root): a compromise of the app is root in the container and a short step from the node.', { severity: 'medium' }));
+      else if (ci >= 0 && !doc.some(l => /\brunAsUser\s*:\s*['"]?[1-9]\d*/.test(l))) out.push(at('iac/root-container', a + ci + 1, `The ${kind} sets neither runAsNonRoot: true nor a non-zero runAsUser: its containers run as the image default, usually root.`, { severity: 'low' }));
     }
   }
   lines.forEach((line, i) => {
@@ -362,6 +369,8 @@ function containerYaml(lines, out, rel) {
     // review r19 (2): a digest (`@sha256:…`, or a Helm `@{{ .Values.digest }}`) pins the image; a template we cannot resolve is not judged
     if (im && !/[@$]|\{\{/.test(line) && (/:latest$/i.test(im[1]) || !/:[^/]+$/.test(im[1]))) out.push(at('iac/unpinned-image', i + 1, `The image ${im[1]} is not pinned to a version (or is :latest).`));
     // review r19: a hostPath volume mounts the node's own files; "/" or the container runtime socket is the whole node
+    const fhp = line.match(/\bhostPath\s*:\s*\{[^}]*\bpath\s*:\s*['"]?([^\s,'"}#]+)/);
+    if (fhp) { const crit = /^\/$|docker\.sock|containerd\.sock|crio\.sock|^\/(?:etc|proc|sys|root|boot|var\/run|run|var\/lib\/kubelet|home)\b/.test(fhp[1]); out.push(at('iac/host-path-mount', i + 1, `A pod mounts the node's ${fhp[1] === '/' ? 'whole file system ("/")' : `path ${fhp[1]}`} through hostPath: a compromise of the container reaches the node.`, crit ? {} : { severity: 'medium' })); }
     if (/^\s*hostPath\s*:\s*$/.test(line)) for (let k = i + 1; k <= Math.min(lines.length - 1, i + 3); k++) {
       const hp = lines[k].match(/^\s*path\s*:\s*['"]?([^\s'"#]+)/);
       if (hp) { const crit = /^\/$|docker\.sock|containerd\.sock|crio\.sock|^\/(?:etc|proc|sys|root|boot|var\/run|run|var\/lib\/kubelet|home)\b/.test(hp[1]); out.push(at('iac/host-path-mount', k + 1, `A pod mounts the node's ${hp[1] === '/' ? 'whole file system ("/")' : `path ${hp[1]}`} through hostPath: a compromise of the container reaches the node.`, crit ? {} : { severity: 'medium' })); break; }

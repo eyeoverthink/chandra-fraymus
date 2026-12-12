@@ -210,7 +210,8 @@ test('a Bicep @description string is never a finding; Postgres flexible server p
     '}') }), OPTS);
   const t = main(tf, /^iac\//);
   assert.ok(t.some(f => f.line === 3 && f.ruleId === 'iac/public-database'), JSON.stringify(t.map(f => `${f.line}:${f.ruleId}`)));
-  assert.ok(!t.some(f => f.line === 11), 'public access with no open firewall rule admits no one');
+  // REVIEW3 ruling 3 (fourth pass): public network access on a database server is a finding on its own
+  assert.ok(t.some(f => f.line === 11 && f.ruleId === 'iac/public-database'), 'public network access alone is a finding');
 });
 
 // ── the invariant over every r20/r20b/r20c fixture ──

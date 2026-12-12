@@ -84,6 +84,8 @@ export const RULES = [
     'Set a non-root USER in the final image stage, and runAsNonRoot: true with a non-zero runAsUser in the pod securityContext.', ['iac']),
   R('iac/exposed-service', 'high', 'CWE-284', 'ExposedService', 'A Kubernetes Service of type LoadBalancer or NodePort exposes a database, admin port or patient-data service outside the cluster.',
     'Use a ClusterIP Service and reach it from inside the cluster, or restrict loadBalancerSourceRanges to known addresses.', ['iac']),
+  R('iac/public-network-access', 'high', 'CWE-284', 'PublicNetworkAccess', 'An Azure storage account (or other data service) has public network access enabled.',
+    'Disable public network access and reach the service through a private endpoint.', ['iac']),
   R('iac/remote-script', 'high', 'CWE-494', 'RemoteScriptPipedToShell', 'An image build pipes a downloaded script into a shell (curl | sh).',
     'Download the script, verify its checksum or signature, then run it; better, install from a pinned package.', ['iac']),
   R('iac/remote-add', 'medium', 'CWE-494', 'RemoteAddWithoutChecksum', 'A Dockerfile ADD fetches a URL at build time without a checksum.',

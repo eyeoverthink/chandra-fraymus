@@ -198,6 +198,15 @@ function numericBody(params, body0) {
 
 function makeSanitizerClassifier(code, flat, model, relPath) {
   const cache = new Map();
+  const driverMemo = new Map();
+  const driverVar = (v) => {
+    if (driverMemo.has(v)) return driverMemo.get(v);
+    const e = v.replace(/\$/g, '\\$');
+    const r = /^(?:mysql2?|SqlString|sqlstring)$/.test(v) && new RegExp('\\b' + e + '\\s*=\\s*require\\s*\\(\\s*[\'"](?:mysql2?|sqlstring)(?:/promise)?[\'"]|import\\s+(?:\\*\\s+as\\s+)?' + e + '\\s+from\\s+[\'"](?:mysql2?|sqlstring)').test(code)
+      || new RegExp('\\b' + e + '\\s*=\\s*(?:await\\s+)?[A-Za-z_$][\\w$]*\\s*\\.\\s*(?:createPool|createConnection|createPoolCluster)\\s*\\(').test(code);
+    driverMemo.set(v, !!r);
+    return !!r;
+  };
   // functions defined in this file (one pass), so the numeric-wrapper check below only looks up names that exist here
   // round 20 (second pass): local definitions are indexed in one pass (a regex per name was 10% of a monorepo scan)
   let localMap = null;
@@ -223,6 +232,9 @@ function makeSanitizerClassifier(code, flat, model, relPath) {
   const classify = (name, depth = 0) => {
     if (cache.has(name)) return cache.get(name);
     cache.set(name, null);
+    // round 20 (fourth pass): `my.escape(x)` / `conn.escapeId(x)` / `mysql.format(sql, values)` on a mysql driver or pool
+    const dm = name.match(/^([A-Za-z_$][\w$]*)\.(escape|escapeId|format)$/);
+    if (dm && driverVar(dm[1])) { const out = { ctx: ['sql'], label: `${name}(), the database driver's own escaping` }; cache.set(name, out); return out; }
     // only known sanitizers and sanitizer-named functions are looked up (a plain helper never neutralises anything),
     // except a numeric wrapper: a function (here or in another package) whose every return is a number
     if (!knownSanitizer(name) && !SAN_NAMEISH.test(name)) {
@@ -319,9 +331,11 @@ function constTable(code, flat, name) {
 function blank(s, from, to) { return s.slice(0, from) + ' '.repeat(Math.max(0, to - from)) + s.slice(to); }
 
 /** Blank allow-list ternaries in `e` (flat text) using the matching `c` (same span of code text, strings intact). */
-function stripAllowList(e, c) {
-  const re = /\[\s*(?:(['"`])[^'"`]*\1\s*,?\s*)+\]\s*\.includes\s*\(/g; let m;
+function stripAllowList(e, c, isTable = null) {
+  // round 20 (fourth pass): also `COLS.has(x) ? x : 'name'` / `ALLOWED.includes(x) ? x : 'asc'` over a constant table
+  const re = /(?:\[\s*(?:(['"`])[^'"`]*\1\s*,?\s*)+\]|(?<![\w$.])([A-Za-z_$][\w$]*))\s*\.(?:includes|has)\s*\(/g; let m;
   while ((m = re.exec(c))) {
+    if (m[2] && !(isTable && isTable(m[2]))) continue;
     const open = m.index + m[0].length - 1; const close = matching(e, open);
     if (close < 0) continue;
     const q = c.slice(close + 1).match(/^\s*\?/); if (!q) continue;
@@ -385,7 +399,7 @@ function buildTaint(file, refined = false, { lookups = 'all', deadline, helperSp
       if (rootTainted(bm[1], pos) || SOURCEISH_ROOT.test(bm[1]) || !constTable(code, flat, bm[1])) continue;
       const close = matching(e, bm.index + bm[0].length - 1); if (close > 0) e = blank(e, bm.index, close + 1);
     }
-    return stripAllowList(e, code.slice(exprStart, exprStart + e.length));
+    return stripAllowList(e, code.slice(exprStart, exprStart + e.length), (n) => constTable(code, flat, n));
   };
   const taintedAt = (exprStart, exprEnd, pos) => {
     let e = stripSafe(flat, exprStart, exprEnd, strips);
@@ -591,7 +605,7 @@ export function analyzeSource(relPath, text, opts = {}) {
   const sanitizerWhy = (a, ctx) => {
     const seg = flat.slice(a.start, a.end); const names = [];
     for (const m of seg.matchAll(CALL_NAME_RE)) if (stripsIn(ctx)(m[1])) names.push(classify(m[1]).label);
-    const label = names[0] || 'a sanitizer applied earlier to this value';
+    const label = (names[0] || 'a sanitizer applied earlier to this value') + (names.length && names.every(n => /driver's own escaping|numeric cast/.test(n)) ? ' [structural sanitizer]' : '');
     return `the request value passes through ${label}, which protects this kind of sink (${ctx === 'url' ? 'a URL' : ctx === 'xss' ? 'HTML output' : ctx === 'sql' ? 'a SQL string' : ctx === 'cmd' ? 'a shell command' : ctx === 'path' ? 'a file path' : 'any sink'}): ranked likely safe, not removed; check the sanitizer is applied on every path`;
   };
   const make = (ruleId, pos, message, extra) => {
@@ -661,10 +675,19 @@ export function analyzeSource(relPath, text, opts = {}) {
   const pAnyTainted = (c, pos) => c.args.some(a => pTainted(a, pos));
   const pAnyCleared = (c, pos) => !pAnyTainted(c, pos) && c.args.some(a => state('basic', 'path').taintedAt(a.start, a.end, pos));
   /** Sanitized: neither the context state nor its unrefined twin sees the flow, the raw state does -> likely-safe reason. */
+  // an allow-list ternary with a constant fallback in the argument (`COLS.has(x) ? x : 'name'`, `['a','b'].includes(x) ? x : 'a'`)
+  const allowListArg = (a) => { if (!a || Array.isArray(a)) return false; const t = code.slice(a.start, a.end); const m = t.match(/(?:\[\s*(?:(['"`])[^'"`]*\1\s*,?\s*)+\]|(?<![\w$.])([A-Za-z_$][\w$]*))\s*\.(?:includes|has)\s*\([^()]*\)\s*\?\s*[^:?]+:\s*(['"`])[^'"`]*\3/); return !!m && (!m[2] || constTable(code, flat, m[2])); };
   const sanitized = (args, pos, ctx) => {
     for (const a of [].concat(args).filter(Boolean)) {
       if (state(ctx === 'path' ? 'path' : 'const', ctx).taintedAt(a.start, a.end, pos) || state('basic', ctx).taintedAt(a.start, a.end, pos)) continue;
-      if (state('const', 'raw').taintedAt(a.start, a.end, pos)) return sanitizerWhy(a, ctx);
+      if (state('const', 'raw').taintedAt(a.start, a.end, pos)) {
+        // round 20 (fourth pass): when every sanitizer in the argument itself is a numeric cast (Number(x),
+        // parseInt(x, 10), +x, a numeric wrapper), the value at the sink is a number: clean, nothing to list
+        const seg = flat.slice(a.start, a.end); const names = [...seg.matchAll(CALL_NAME_RE)].map(m => m[1]).filter(n => stripsIn(ctx)(n));
+        const numeric = names.length ? names.every(n => /numeric cast/.test(classify(n)?.label || '')) : UNARY_NUM.test(seg);
+        if (numeric && (names.length || UNARY_NUM.test(seg))) return { clean: true };
+        return sanitizerWhy(a, ctx);
+      }
     }
     return null;
   };
@@ -679,8 +702,9 @@ export function analyzeSource(relPath, text, opts = {}) {
       else push(ruleId, pos, message, extra.props || {});
       return true;
     }
-    if (isCleared) { suppress(ruleId, pos, message, CLEARED_REASON, extra.props || {}); return false; }
+    if (isCleared) { suppress(ruleId, pos, message, extra.san && allowListArg(extra.san[0]) ? `${CLEARED_REASON} [structural sanitizer: an allow-list check with a constant fallback]` : CLEARED_REASON, extra.props || {}); return false; }
     const why = extra.san ? sanitized(extra.san[0], pos, extra.san[1]) : null;
+    if (why && why.clean) return false;
     if (why) { suppress(ruleId, pos, message, why, extra.props || {}); return true; }
     return false;
   };
@@ -822,18 +846,70 @@ export function analyzeSource(relPath, text, opts = {}) {
     }
   };
 
+  // round 20 (fourth pass): helpers for the broad SQL-likeness check
+  const notedLines = new Set();
+  const sqlNote = (pos, callee, why) => { const line = li.lineOf(pos); if (!opts.sinkUnresolved || notedLines.has(line)) return; notedLines.add(line); opts.sinkUnresolved.push({ file: relPath, line, callee, why }); };
+  const constRhs = (id) => { const d = new RegExp('\\b(?:const|let|var)\\s+' + id.replace(/\$/g, '\\$') + '\\s*(?::[^=;\\n]+)?=\\s*').exec(flat); return d && !mask[d.index] ? code.slice(d.index + d[0].length, statementEnd(flat, d.index + d[0].length)).trim() : null; };
+  const PLACEHOLDER_JOIN = /^[\w$.]+\s*\.\s*map\s*\(\s*\(?\s*[\w$]*\s*(?:,\s*[\w$]+\s*)?\)?\s*=>\s*(['"`])[^'"`$]*\1\s*\)\s*\.\s*join\s*\(\s*(['"`])[^'"`]*\2\s*\)$/;
+  const constSql = (t0, depth = 0) => {
+    const t = String(t0).trim().replace(/;$/, '').trim();
+    if (!t || depth > 3) return false;
+    if (/^(['"])(?:\\.|(?!\1)[^\\])*\1$/s.test(t)) return true;
+    if (/^[A-Za-z_$][\w$.]*\s*`[\s\S]*`$/.test(t)) return true;                       // a tagged template (sql`...`) binds its values
+    if (/^`[\s\S]*`$/.test(t)) return [...t.matchAll(/\$\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g)].every(x => constSql(x[1], depth + 1) || numericExpr(x[1], new Set()));
+    if (numericExpr(t, new Set()) || PLACEHOLDER_JOIN.test(t)) return true;
+    if (/^[A-Za-z_$][\w$]*$/.test(t)) { if (constString(code, t) != null) return true; const r = constRhs(t); return r != null && constSql(r, depth + 1); }
+    const mm = t.match(/^([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)$/); if (mm && constMember(code, flat, mm[1], mm[2]) != null) return true;
+    if (t.startsWith('(') && matching(t, 0) === t.length - 1) return constSql(t.slice(1, -1), depth + 1);
+    const { flat: tf } = prepare(t); const parts = []; let d = 0, from = 0;
+    for (let i = 0; i < tf.length; i++) { const ch = tf[i]; if ('([{'.includes(ch)) d++; else if (')]}'.includes(ch)) d--; else if (ch === '+' && d === 0) { parts.push(t.slice(from, i)); from = i + 1; } }
+    if (!parts.length) return false;
+    parts.push(t.slice(from));
+    return parts.every(p => constSql(p, depth + 1));
+  };
+  /** `x` is a parameter of the function the call sits in: its callers hand the SQL in, and they are judged there. */
+  const passthroughParam = (t, pos) => {
+    if (!/^[A-Za-z_$][\w$]*$/.test(t)) return false;
+    const before = flat.slice(Math.max(0, pos - 4000), pos);
+    let lastParams = null;
+    for (const fm of before.matchAll(/function\s*\*?\s*[\w$]*\s*\(([^()]*)\)|\(([^()]*)\)\s*(?::[^=]+)?=>|([A-Za-z_$][\w$]*)\s*=>/g)) lastParams = fm[1] ?? fm[2] ?? fm[3];
+    return lastParams != null && lastParams.split(',').map(x => x.trim().replace(/^\.\.\./, '').replace(/[:=?].*$/s, '').trim()).includes(t);
+  };
   // SQL
-  scan(/(?<![\w$])(?:\w+\.)*(?:query|execute|raw|prepare|exec|queryRawUnsafe|\$queryRawUnsafe|\$executeRawUnsafe|all|get|run)\s*\(/g, (m, c) => {
+  // round 20 (fourth pass, REVIEW3 ruling 2): broad SQL-likeness. Every SQL-like call (query / raw / execute and the
+  // knex *Raw builders on any receiver; exec / run / all / get / prepare on a database-looking receiver) is judged:
+  // a finding when request input is proven to reach it, nothing when its text is a proven constant, sanitized or a
+  // parameter handed in by callers (those are judged at the call sites); anything else is noted as "not followed",
+  // so HIPAA (c)(1) reads partially assessed instead of "no findings"
+  const DB_RECV = /^(?:db|database|sql|sqlite\w*|conn|connection|pool|knex|sequelize|prisma|stmt|statement|tx|trx|pg|mysql\w*|my|\w*[Dd]b|\w*DB|\w*Pool|\w*Conn(?:ection)?)$/;
+  const NOT_DB = /^(?:document|window|navigator|chrome|browser|req|request|ctx|router|\$|jQuery|this|location|history|el|element|node|cursor|regex|re|pattern|cmd|command|shell|child|proc|process|task|job|worker|queue)$/;
+  scan(/(?<![\w$])((?:[\w$]+\s*\.\s*)*)(query|execute|raw|prepare|exec|queryRawUnsafe|\$queryRawUnsafe|\$executeRawUnsafe|all|get|run|whereRaw|orWhereRaw|havingRaw|orderByRaw|joinRaw|fromRaw|groupByRaw)\s*\(/g, (m, c) => {
     const first = c.args[0]; if (!first) return;
-    const name = m[0].match(/(\w+|\$\w+)\s*\($/)[1];
+    const name = m[2];
+    const recv = (m[1] || '').replace(/\s+/g, '').replace(/\.$/, '');
+    const last = recv.split('.').pop() || '';
     // (sink sites are recorded by sink(): only string-built SQL, so a move to bound parameters really removes it)
     const generic = new Set(['all', 'get', 'run', 'exec', 'prepare']);
     const viaVar = stringBuilt(first) ? null : builtVar(first, m.index);
     const text0 = viaVar ?? code.slice(first.start, first.end);
-    if (generic.has(name) && !SQL_KW.test(text0)) return;
-    if (!stringBuilt(first) && viaVar === null) return;
-    if (!SQL_KW.test(text0) && !/^(?:\w+\.)*(?:query|execute|raw)/.test(m[0])) return;
-    sink(tainted(first, m.index, 'sql'), cleared(first, m.index, 'sql'), 'js/sql-injection', m.index, 'Request input reaches a SQL string built by interpolation or concatenation.', { san: [first, 'sql'] });
+    const strong = /Raw$|Unsafe$|^(?:query|execute|raw)$/.test(name);
+    const relevant = (generic.has(name) ? SQL_KW.test(text0) || DB_RECV.test(last) : true) && !(recv && NOT_DB.test(last));
+    if (!relevant) return;
+    const firstText = code.slice(first.start, first.end).trim();
+    if (firstText.startsWith('{') && !/\b(?:text|sql)\s*:/.test(firstText)) return;   // a GraphQL / API options object, not SQL text
+    if (stringBuilt(first) || viaVar !== null) {
+      if (!SQL_KW.test(text0) && !strong) return;
+      const isT = tainted(first, m.index, 'sql'); const isC = cleared(first, m.index, 'sql');
+      const hit = sink(isT, isC, 'js/sql-injection', m.index, 'Request input reaches a SQL string built by interpolation or concatenation.', { san: [first, 'sql'] });
+      if (!hit && !isC && !constSql(firstText) && !(viaVar !== null && constSql(viaVar))) sqlNote(m.index, `${recv ? recv + '.' : ''}${name}`, 'the SQL text is built from values the scanner could not prove constant or sanitized');
+      return;
+    }
+    if (!recv && !strong) return;
+    if (!recv && !/^(?:query|execute)$/.test(name)) return;
+    // not built here: a request value straight in is a finding; a constant or a caller's parameter is fine
+    if (tainted(first, m.index, 'sql')) { sink(true, false, 'js/sql-injection', m.index, 'Request input is used as the SQL text of this call.', { san: [first, 'sql'] }); return; }
+    if (constSql(firstText) || cleared(first, m.index, 'sql') || passthroughParam(firstText, m.index) || (!strong && !DB_RECV.test(last))) return;
+    sqlNote(m.index, `${recv ? recv + '.' : ''}${name}`, `its SQL text (${firstText.slice(0, 40)}) is not a constant the scanner can prove, and its origin was not followed`);
   });
   // NoSQL $where
   { const re = /\$where\s*:\s*/g; let m;
@@ -843,7 +919,7 @@ export function analyzeSource(relPath, text, opts = {}) {
       const a = { start: m.index + m[0].length, end: Math.min(end, endOfProp(flat, m.index + m[0].length)) };
       const wmsg = stringBuilt(a) ? 'Request input is spliced into a $where JavaScript string.' : 'Request input is used as a $where clause: the database runs it as JavaScript.';
       if (tainted(a, m.index, 'code')) push('js/nosql-injection', m.index, wmsg, { severity: 'critical' });
-      else { const why = sanitized(a, m.index, 'code'); if (why) suppress('js/nosql-injection', m.index, wmsg, why, { severity: 'critical' }); }
+      else { const why = sanitized(a, m.index, 'code'); if (why && !why.clean) suppress('js/nosql-injection', m.index, wmsg, why, { severity: 'critical' }); }
     }
   }
   // $function / $accumulator run JavaScript on the server; mapReduce takes JavaScript functions (review r18)
@@ -1231,13 +1307,22 @@ export function analyzeSource(relPath, text, opts = {}) {
     const d = parts.length === 2 ? model.resolveMember?.(nm, relPath) : model.resolveName?.(nm, relPath);
     const imp = model.imports?.get(relPath)?.get(parts[0]);
     if (!d || d.body == null || !d.file) {
-      // an import from a scanned module that holds a database sink, called with request input, that cannot be followed
-      // a driver or model method called directly (`pool.query`, `User.findOne`) is a sink the local rules already judge
-      if (imp?.file && model.sinkModule?.(imp.file) && opts.sinkUnresolved && !(parts.length === 2 && /^(?:query|execute|raw|queryRawUnsafe|\$queryRawUnsafe|\$executeRawUnsafe|prepare|exec|run|all|get|each|find\w*|update\w*|delete\w*|insert\w*|count\w*|aggregate|where|create|save|remove|destroy)$/.test(parts[1]))) {
-        const open = cm.index + cm[0].length - 1; const close = matching(flat, open);
-        if (close > 0 && splitArgs(flat, open + 1, close).some(a => tainted(a, cm.index, 'sql'))) opts.sinkUnresolved.push({ file: relPath, line: li.lineOf(cm.index), callee: nm, why: `${imp.file} holds a database sink, but ${nm} could not be followed to a function there` });
-      }
+      // round 20 (fourth pass): an import from a scanned module that holds a database sink, called with request input,
+      // that cannot be followed; only the driver's own SQL methods are exempt (the SQL-likeness check judges them)
+      const open = cm.index + cm[0].length - 1; const close = matching(flat, open);
+      const taintedArg = close > 0 && opts.sinkUnresolved && splitArgs(flat, open + 1, close).some(a => tainted(a, cm.index, 'sql'));
+      if (taintedArg && imp?.file && model.sinkModule?.(imp.file) && !(parts.length === 2 && /^(?:query|execute|raw|queryRawUnsafe|\$queryRawUnsafe|\$executeRawUnsafe|prepare|exec|run|all|get|each)$/.test(parts[1]))) sqlNote(cm.index, nm, `${imp.file} holds a database sink, but ${nm} could not be followed to a function there`);
+      // an import that resolves to nothing: not a declared dependency, not a built-in (an unread path alias, a missing file)
+      else if (taintedArg && imp && !imp.file && imp.pkg && opts.declaredDeps && !opts.declaredDeps.has(pkgName(imp.pkg)) && !NODE_BUILTIN.has(imp.pkg.replace(/^node:/, '').split('/')[0])) sqlNote(cm.index, nm, `${imp.pkg} is neither a scanned file nor a declared dependency (a path alias the scanner could not read?), so ${nm} could not be followed`);
       continue;
+    }
+    // a SQL builder (here or in another module) whose result is the SQL text of a sink call: `pool.query(byName(n))`
+    if (/(?:query|execute|raw|exec|run|all|get|prepare|\$queryRawUnsafe|\$executeRawUnsafe|Raw)\s*\(\s*$/.test(flat.slice(Math.max(0, cm.index - 60), cm.index))) {
+      const bi = sqlBuilderParams(d);
+      if (bi.length) {
+        const open = cm.index + cm[0].length - 1; const close = matching(flat, open);
+        if (close > 0) { const args = splitArgs(flat, open + 1, close); for (const i of bi) { const a = args[i]; if (!a) continue; sink(tainted(a, cm.index, 'sql'), cleared(a, cm.index, 'sql'), 'js/sql-injection', cm.index, `Request input is passed to ${nm}()${d.file !== relPath ? ` (${d.file})` : ''}, which builds SQL text from it, and that text is executed here.`, { san: [a, 'sql'] }); } }
+      }
     }
     if (d.file === relPath) continue;
     const sinksOf = paramSinks(d, model); if (!sinksOf.length) continue;
@@ -1250,6 +1335,27 @@ export function analyzeSource(relPath, text, opts = {}) {
       const isC = sk.kind === 'path' ? pCleared(a, cm.index) : cleared(a, cm.index, sk.kind);
       sink(isT, isC, rule, cm.index, `Request input is passed to ${nm}() (${d.file}), which hands it to ${sk.sink}() there without a containment or escaping check.`, { san: [a, sk.kind] });
     }
+  }
+
+  // round 20 (fourth pass): SQL-looking template literals anywhere, event-emitter and callback-registry hops
+  for (const tm of code.matchAll(/(?<![\w$.`])`((?:\\.|\$\{(?:[^{}`]|\{[^{}]*\})*\}|[^`\\$]|\$(?!\{))*)`/g)) {
+    const body = tm[1];
+    if (!/\$\{/.test(body) || !/\b(?:SELECT\s[\s\S]*?\bFROM|INSERT\s+INTO|UPDATE\s+[\w."`]+\s+SET|DELETE\s+FROM)\b/i.test(body)) continue;
+    if (constSql('`' + body + '`')) continue;
+    const line = li.lineOf(tm.index);
+    if (notedLines.has(line) || findings.some(f => f.line === line && /sql-injection/.test(f.ruleId))) continue;
+    sqlNote(tm.index, 'SQL text', 'SQL text is built here with an interpolation the scanner could not prove constant or sanitized, and where it is executed was not followed');
+  }
+  for (const em of flat.matchAll(/(?<![\w$])([A-Za-z_$][\w$.]*)\s*\.\s*(?:emit|publish|dispatch|send)\s*\(/g)) {
+    if (mask[em.index] || /^(?:res|response|reply|socket|ws|io|process|window|self)$/.test(em[1])) continue;
+    const open = em.index + em[0].length - 1; const close = matching(flat, open); if (close < 0) continue;
+    const args = splitArgs(flat, open + 1, close);
+    if (args.slice(1).some(a => tainted(a, em.index, 'sql'))) sqlNote(em.index, `${em[1]}.emit`, 'request input is handed to an event or message the scanner cannot follow to its handler');
+  }
+  for (const cm of flat.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\[[^\]]+\]\s*\(/g)) {
+    if (mask[cm.index]) continue;
+    const open = cm.index + cm[0].length - 1; const close = matching(flat, open); if (close < 0) continue;
+    if (splitArgs(flat, open + 1, close).some(a => tainted(a, cm.index, 'sql'))) sqlNote(cm.index, `${cm[1]}[...]`, 'request input is handed to a function chosen at run time (a callback registry) that the scanner cannot follow');
   }
 
   // secret literals in source text (raw text, so comments are scanned too)
@@ -1374,6 +1480,31 @@ export function paramSinks(d, model = null, depth = 0) {
 
 const NUMBERISH = /(?:\.length|\.size|\.count)\s*(?:\+\s*(['"`])\1)?\s*$|^\s*String\s*\([^()]*(?:\([^()]*\))*[^()]*\.(?:length|size|count)\s*\)\s*$/;
 
+const NODE_BUILTIN = new Set(['assert', 'buffer', 'child_process', 'cluster', 'crypto', 'dgram', 'dns', 'events', 'fs', 'http', 'http2', 'https', 'net', 'os', 'path', 'perf_hooks', 'process', 'querystring', 'readline', 'stream', 'string_decoder', 'timers', 'tls', 'url', 'util', 'v8', 'vm', 'worker_threads', 'zlib', 'module', 'async_hooks', 'inspector', 'test']);
+const pkgName = (spec) => (spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0]);
+/** Round 20 (fourth pass): parameters of a function whose return value is SQL text built from them (a SQL builder). */
+function sqlBuilderParams(d) {
+  if (!d || d.body == null || d.params == null || String(d.body).length > 20_000) return [];
+  const body = String(d.body);
+  const rets = /^\s*\{/.test(body) ? [...body.matchAll(/\breturn\b([\s\S]*?)(?:;|\n\s*\})/g)].map(r => r[1]) : [body];
+  const params = String(d.params).split(',').map(x => x.trim().replace(/^\.\.\./, '').replace(/[:=?].*$/s, '').trim());
+  const out = [];
+  params.forEach((p, i) => {
+    if (!/^[A-Za-z_$][\w$]*$/.test(p)) return;
+    const use = new RegExp('(?<![\\w$.])' + p.replace(/\$/g, '\\$') + '(?![\\w$])');
+    if (rets.some(r => SQL_KW.test(r) && /\$\{|\+/.test(r) && use.test(r))) out.push(i);
+  });
+  return out;
+}
+/** Round 20 (fourth pass): the value of `OBJ.key` for `const OBJ = { key: 'literal', ... }` in this file, or null. */
+function constMember(code, flat, obj, key) {
+  const esc = (x) => x.replace(/\$/g, '\\$');
+  const d = new RegExp('\\b(?:const|let|var)\\s+' + esc(obj) + '\\s*=\\s*(?:Object\\.freeze\\s*\\(\\s*)?\\{').exec(flat);
+  if (!d) return null;
+  const open = d.index + d[0].length - 1; const close = matching(flat, open); if (close < 0) return null;
+  const m = code.slice(open, close + 1).match(new RegExp('(?:^|[\\s,{])[\'"]?' + esc(key) + '[\'"]?\\s*:\\s*([\'"`])([^\'"`$]*)\\1'));
+  return m ? m[2] : null;
+}
 /** The value of `const id = 'literal'` in this file, or null. */
 function constString(code, id) {
   const d = code.match(new RegExp(`\\bconst\\s+${id.replace(/\$/g, '\\$')}\\s*=\\s*(['"\`])([^'"\`$]*)\\1`));
@@ -1522,8 +1653,8 @@ const ROUTE_ANY_RE = /(?<![\w$])(\w+)\.(post|put|patch|delete|get)\s*\(\s*(['"`]
 const PHI_ROUTE = /(?:^|[/_-])(?:patients?|records?|ehr|emr|phi|medical|diagnos[ei]s|prescriptions?|medications?|lab-?results?|insurance|claims?|encounters?|clinical|immunizations?|allerg(?:y|ies)|vitals|mrn|ssn|health-?records?|appointments?|visits?)(?=$|[/_.-])/i;
 // round 20 (second pass): a handler that reads patient tables or models serves protected records whatever its path
 // round 20 (third pass): web frameworks this scanner has no route / hook model for, and route-like registrations
-export const UNMODELLED_FW = ['fastify', '@nestjs/common', '@nestjs/core', '@hapi/hapi', 'hapi', 'restify', '@feathersjs/feathers', '@feathersjs/express', 'h3', 'elysia', '@adonisjs/core', 'sails', '@loopback/rest', 'micro', 'next'];
-const UNMODELLED_FW_RE = /(?:require\s*\(\s*|\bfrom\s+|\bimport\s+)['"](fastify|@nestjs\/(?:common|core)|@hapi\/hapi|hapi|restify|@feathersjs\/feathers|h3|elysia|@adonisjs\/core|sails|@loopback\/rest)['"]/;
+export const UNMODELLED_FW = ['fastify', '@nestjs/common', '@nestjs/core', '@hapi/hapi', 'hapi', 'restify', '@feathersjs/feathers', '@feathersjs/express', 'h3', 'elysia', '@adonisjs/core', 'sails', '@loopback/rest', 'micro', 'next', 'routing-controllers', 'tsoa', '@trpc/server', '@sveltejs/kit', '@remix-run/node', '@remix-run/server-runtime', '@remix-run/react', '@react-router/node', 'nuxt', 'astro'];
+const UNMODELLED_FW_RE = /(?:require\s*\(\s*|\bfrom\s+|\bimport\s+)['"](fastify|@nestjs\/(?:common|core)|@hapi\/hapi|hapi|restify|@feathersjs\/feathers|h3|elysia|@adonisjs\/core|sails|@loopback\/rest|routing-controllers|tsoa)['"]/;
 const ROUTE_LIKE_RE = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*(get|post|put|patch|delete|del|all)\s*\(\s*(['"`])(\/[^'"`]*)\3\s*,/g;
 const PHI_DATA = /\b(?:FROM|JOIN)\s+["'`]?(?:\w+\.)?(?:patients?|appointments?|visits?|encounters?|medical_records?|records|diagnos[ei]s|prescriptions?|medications?|lab_?results?|claims?|charts?|clinical_notes?)\b|\b(?:Patient|Appointment|Encounter|MedicalRecord|Prescription|Diagnosis|LabResult|Visit)s?\s*\.\s*(?:find\w*|get\w*|query|all|where)\s*\(|\bprisma\s*\.\s*(?:patient|appointment|encounter|medicalRecord|prescription|diagnosis|labResult|visit)\b/;
 const USE_RE = /(?<![\w$])(\w+)\.(use|all)\s*\(/g;
@@ -1561,29 +1692,42 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   // round 20 (second pass, REVIEW.md ruling 1): which objects are routers comes from the repo's router graph
   const routeObj = (obj) => (graph && graph.isNode(relPath, obj)) || routerVars.has(obj) || ROUTE_OBJ_NAME.test(obj);
   const unmodelled = (pos, why) => { if (opts.authUnmodelled) opts.authUnmodelled.push({ file: relPath, line: li.lineOf(pos), why }); };
-  // round 20 (third pass, REVIEW2 ruling 1): "no findings" is earned. A file that uses a web framework this scanner
-  // has no model for (Fastify, NestJS, hapi ...) reports every route-like registration as unmodelled, never as safe
-  // a route-like call: the last argument is a function (a handler), not a config object
-  const routeLike = (rm) => { const open = rm.index + rm[0].lastIndexOf('('); const close = matching(flat, open); if (close < 0) return false; const a = splitArgs(flat, open + 1, close); return a.length >= 2 && FN_LIT.test(code.slice(a[a.length - 1].start, a[a.length - 1].end).trim()); };
+  const argsAt = (open) => { const close = matching(flat, open); return close < 0 ? null : { close, args: splitArgs(flat, open + 1, close) }; };
+  const txt = (a) => code.slice(a.start, a.end).trim();
+  // round 20 (fourth pass, REVIEW3 ruling 1): detection is broad, modelling is narrow. File-system routes, decorator
+  // routes and RPC procedures have no model here: each is reported as unmodelled with its line, never treated as absent
+  if (/(?:^|\/)pages\/api\//.test(relPath)) unmodelled(Math.max(0, code.search(/\bexport\s+default\b/)), 'a Next.js API route (pages/api): file-system routes are not modelled');
+  if (/(?:^|\/)app\/(?:[^/]+\/)*route\.[cm]?[jt]sx?$/.test(relPath) || /(?:^|\/)\+server\.[jt]s$/.test(relPath)) for (const em of code.matchAll(/\bexport\s+(?:async\s+)?(?:function\s+|const\s+)(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|fallback)\b/g)) unmodelled(em.index, `an exported ${em[1]} handler in a file-system route (${/\+server/.test(relPath) ? 'SvelteKit' : 'Next.js app router'}): not modelled`);
+  if (/(?:^|\/)routes\//.test(relPath)) for (const em of code.matchAll(/\bexport\s+(?:async\s+)?(?:function\s+|const\s+)(loader|action)\b/g)) unmodelled(em.index, `a Remix / React Router ${em[1]} export: not modelled`);
+  for (const dm of code.matchAll(/@(Get|Post|Put|Patch|Delete|All|Head|Options|Controller|JsonController|Route)\s*\(/g)) if (!mask[dm.index]) unmodelled(dm.index, `@${dm[1]}() decorator route (NestJS / routing-controllers / tsoa): not modelled`);
+  if (/['"]@trpc\/server['"]|\b(?:public|protected)Procedure\b/.test(code)) for (const pm of code.matchAll(/\b(?:\w*[Pp]rocedure)\b[\s\S]{0,300}?\.\s*(query|mutation|subscription)\s*\(/g)) unmodelled(pm.index, `a tRPC ${pm[1]} procedure: not modelled`);
+  // a file that uses a web framework this scanner has no model for: every route-like registration is unmodelled
   const fw = UNMODELLED_FW_RE.exec(code);
   if (fw && !mask[fw.index + 1]) {
     unmodelled(fw.index, `${fw[1]} is imported here: this scanner has no model of its routes or hooks, so access control is not assessed`);
-    for (const rm of code.matchAll(ROUTE_LIKE_RE)) if (!mask[rm.index] && routeLike(rm)) unmodelled(rm.index, `${rm[1]}.${rm[2]}('${rm[4]}') is a ${fw[1]} route: not modelled`);
-    for (const dm of code.matchAll(/@(?:Get|Post|Put|Patch|Delete|All)\s*\(/g)) if (!mask[dm.index]) unmodelled(dm.index, `${dm[0].slice(0, -1)} decorator route: not modelled`);
+    for (const rm of code.matchAll(ROUTE_LIKE_RE)) if (!mask[rm.index]) unmodelled(rm.index, `${rm[1]}.${rm[2]}('${rm[4]}') is a ${fw[1]} route: not modelled`);
     return;
   }
-  // every endpoint: `obj.method('path', ...mw, handler)` and Express route chains `obj.route('path').get(...).post(...)`
-  const routes = [];
-  ROUTE_ANY_RE.lastIndex = 0;
-  while ((m = ROUTE_ANY_RE.exec(code))) {
-    if (mask[m.index]) continue;
-    const openIdx = m.index + m[0].indexOf('('); const close = matching(flat, openIdx); if (close < 0) continue;
-    const args = splitArgs(flat, openIdx + 1, close); if (!args[1]) continue;
-    const routePath = ((code.slice(args[0].start, args[0].end).match(/['"`]([^'"`]*)['"`]/) || [])[1] ?? '').replace(/\$\{([A-Za-z_$][\w$]*)\}/g, (all, id) => constString(code, id) ?? all);
-    routes.push({ obj: m[1], method: m[2], pos: m.index, routePath, mws: args.slice(1, -1), handler: args[args.length - 1], close });
+  // every endpoint the Express/Koa/Hono model covers: `obj.method('path' | CONST, ...mw, handler)`, `obj['delete'](...)`,
+  // and route chains `obj.route('path').get(...).post(...)`
+  const routes = []; const modelled = new Set();
+  const pathOf = (a) => {
+    const t = txt(a); const s = t.match(/^(['"`])([^'"`]*)\1$/);
+    if (s) return s[2].replace(/\$\{([A-Za-z_$][\w$]*)\}/g, (all, id) => constString(code, id) ?? all);
+    if (/^[A-Za-z_$][\w$]*$/.test(t)) return constString(code, t);
+    const mm = t.match(/^([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)$/); return mm ? constMember(code, flat, mm[1], mm[2]) : null;
+  };
+  for (const rm of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?:\.\s*(get|post|put|patch|delete)|\[\s*(['"])(get|post|put|patch|delete|all)\3\s*\])\s*\(/g)) {
+    if (mask[rm.index] || !routeObj(rm[1])) continue;
+    const g = argsAt(rm.index + rm[0].length - 1); if (!g || !g.args[1]) continue;
+    const routePath = pathOf(g.args[0]); if (routePath == null) continue;
+    modelled.add(rm.index);
+    const method = rm[2] || (rm[4] === 'all' ? 'post' : rm[4]);
+    routes.push({ obj: rm[1], method, pos: rm.index, routePath, mws: g.args.slice(1, -1), handler: g.args[g.args.length - 1], close: g.close });
   }
   for (const rc of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*route\s*\(\s*(['"`])([^'"`]*)\2\s*\)/g)) {
     if (mask[rc.index]) continue;
+    if (routeObj(rc[1])) modelled.add(rc.index);
     let k = rc.index + rc[0].length;
     for (let guard = 0; guard < 12; guard++) {
       const cm = flat.slice(k, k + 40).match(/^\s*\.\s*(get|post|put|patch|delete|all)\s*\(/);
@@ -1594,8 +1738,40 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
       k = close + 1;
     }
   }
-  // a route-like registration on a receiver no model covers (`svc.get('/x', (req, res) => ...)`): unmodelled
-  for (const rm of code.matchAll(ROUTE_LIKE_RE)) if (!mask[rm.index] && !routeObj(rm[1]) && routeLike(rm)) unmodelled(rm.index, `${rm[1]}.${rm[2]}('${rm[4]}', handler) looks like a route, but ${rm[1]} is not an app or router this scanner models`);
+  // broad route-likeness: anything that looks like a route registration and was not modelled above is unmodelled
+  const CLIENT = /^(?:axios|got|ky|superagent|needle|fetch|https?|request|supertest|agent|\$http|client|\w+Client|instance|cache|\w*[Cc]ache|map|\w*Map|headers|params|searchParams|url|storage|localStorage|sessionStorage|redis|store|config|conf|settings|env|process|window|document|this)$/;
+  const PATHISH = { test: (t) => /path|route|url|uri|endpoint/i.test(t) || /^[A-Z][A-Z0-9_]+(?:\.[A-Za-z_$][\w$]*)*$/.test(t) };
+  const HANDLERISH = /handler|controller|action|^(?:get|list|show|create|add|update|edit|delete|remove|find|fetch|read|write|save|upsert)[A-Z_]/;
+  const routeLikeArgs = (args, method, recvKnown) => {
+    if (!args.length) return false;
+    const first = txt(args[0]);
+    const strPath = /^(['"`])\//.test(first);
+    const idPath = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[[^\]]+\])*$/.test(first);
+    if (!strPath && !idPath) return false;
+    if (method === 'route') return strPath || PATHISH.test(first);
+    if (args.length < 2) return false;
+    const last = txt(args[args.length - 1]);
+    const fnLast = FN_LIT.test(last); const idLast = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(last) && !/^(?:opts|options|config|cfg|params|headers|query|body|data|init|settings|undefined|null|true|false)$/i.test(last);
+    if (!fnLast && !idLast) return false;
+    if (strPath) return true;
+    return recvKnown || fnLast || PATHISH.test(first) || HANDLERISH.test(last.split('.').pop());
+  };
+  for (const rm of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*(get|post|put|patch|delete|del|all|head|options|route|use)\s*\(/g)) {
+    if (mask[rm.index] || modelled.has(rm.index) || CLIENT.test(rm[1])) continue;
+    const known = routeObj(rm[1]);
+    if (rm[2] === 'use' && (known || (graph && graph.isNode(relPath, rm[1])))) continue;       // mounts and gates: the router graph
+    const g = argsAt(rm.index + rm[0].length - 1); if (!g) continue;
+    if (rm[2] === 'use' && !(g.args.length >= 2 && /^(['"`])\//.test(txt(g.args[0])))) continue;
+    if (!routeLikeArgs(g.args, rm[2], known)) continue;
+    unmodelled(rm.index, known ? `${rm[1]}.${rm[2]}(${txt(g.args[0]).slice(0, 40)}, ...) has a path the scanner could not resolve to a constant` : `${rm[1]}.${rm[2]}(${txt(g.args[0]).slice(0, 40)}, ...) looks like a route, but ${rm[1]} is not an app or router this scanner models`);
+  }
+  // computed members: `target[method](path, handler)`, `app[r.method](r.path, r.h)` (helpers, route tables)
+  for (const cm of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*\[([^\]'"`]+)\]\s*\(/g)) {
+    if (mask[cm.index] || modelled.has(cm.index)) continue;
+    const g = argsAt(cm.index + cm[0].length - 1); if (!g || g.args.length < 2) continue;
+    if (!routeLikeArgs(g.args, 'get', routeObj(cm[1].split('.')[0])) && !/method|verb/i.test(cm[2])) continue;
+    unmodelled(cm.index, `${cm[1]}[${cm[2].trim().slice(0, 30)}](...) registers a route with a computed method: not modelled`);
+  }
   // objects that put a gate in the chain of at least one of their routes: an ungated read of one record (`/:id`)
   // next to them is a gap too
   const objGatesSome = new Set();

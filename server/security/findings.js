@@ -145,6 +145,7 @@ Object.assign(PLAIN, {
   // round 20
   'iac/root-container': P('A container runs as the all-powerful "root" user.', 'If the app is broken into, the attacker has full control inside the container and is a short step from the machine under it.', 'Run the container as a normal, non-root user.'),
   'iac/exposed-service': P('A database or patient-data service is opened to the outside of the cluster.', 'Anyone who can reach the address can try to log in or attack it directly.', 'Keep the service internal to the cluster, or limit who may connect.'),
+  'iac/public-network-access': P('A cloud storage service is open to connections from the whole internet.', 'Anyone can try to reach the stored data directly; only its firewall rules stand in the way.', 'Turn off public network access and connect through a private network.'),
   'iac/remote-script': P('Building the app downloads a script from the internet and runs it unchecked.', 'Whoever controls that web address can put any code into the app.', 'Download the script, check it against a known fingerprint, then run it.'),
   'iac/remote-add': P('Building the app downloads a file from the internet without checking it.', 'A changed or tampered download can end up inside the app unnoticed.', 'Check the download against a known fingerprint (checksum).'),
   'tls/weak-protocol': P('A service still accepts old, retired encryption versions (TLS 1.0 or 1.1).', 'Old versions have known weaknesses, so data in transit is less well protected.', 'Require TLS 1.2 or newer.'),

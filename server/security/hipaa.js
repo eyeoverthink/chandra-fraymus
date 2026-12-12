@@ -231,6 +231,7 @@ export const RULE_TO_HIPAA = {
   // round 20: IaC breadth
   'iac/root-container': [['164.312(a)(1)', 'Access control (container runs as root)'], ['164.312(c)(1)', 'Integrity']],
   'iac/exposed-service': [['164.312(a)(1)', 'Access control (database or PHI service exposed outside the cluster)'], ['164.312(e)(1)', 'Transmission security (exposed endpoint)']],
+  'iac/public-network-access': [['164.312(a)(1)', 'Access control (data service reachable from the internet)'], ['164.312(e)(1)', 'Transmission security (exposed endpoint)']],
   'iac/remote-script': [['164.312(c)(1)', 'Integrity (unverified code run at build time)']],
   'iac/remote-add': [['164.312(c)(1)', 'Integrity (unverified download in the image)']],
   'tls/weak-protocol': [['164.312(e)(1)', 'Transmission security: encryption (TLS 1.0/1.1 allowed)']],
@@ -275,8 +276,13 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
   const skippedCode = langs.filter(([, v]) => v.code && v.skipped).map(([k, v]) => `${k} ${v.skipped}${v.supported ? '' : ' (language unsupported)'}`);
   const safeguards = HIPAA_STANDARDS.map(s => {
     const assessed = Object.values(RULE_TO_HIPAA).some(list => list.some(([id]) => id === s.id));
-    const linked = [];
-    for (const x of live) for (const [id, spec] of hipaaOfRule(x.ruleId)) if (id === s.id) linked.push({ ruleId: x.ruleId, file: x.file, line: x.line, severity: x.severity, tier: x.tier || 'primary', status: x.status || 'open', reviewState: x.reviewState || null, spec });
+    let linked = [];
+    for (const x of live) for (const [id, spec] of hipaaOfRule(x.ruleId)) if (id === s.id) linked.push({ ruleId: x.ruleId, file: x.file, line: x.line, severity: x.severity, tier: x.tier || 'primary', status: x.status || 'open', reviewState: x.reviewState || null, spec, because: x.likelySafeBecause || null });
+    // round 20 (coordinator ruling): likely-safe items behind a STRUCTURAL sanitizer (an allow-list with a constant fallback,
+    // the driver's own escape / format with placeholders, an inline numeric cast) stay visible but do not lower the status
+    const structural = linked.filter(l => l.tier === 'likely-safe' && /\[structural sanitizer/.test(l.because || ''));
+    const all = linked;
+    linked = linked.filter(l => !structural.includes(l));
     const open = linked.filter(l => l.status === 'open' || l.reviewState === 'pending');
     const serious = open.filter(l => l.tier !== 'likely-safe' && (l.severity === 'critical' || l.severity === 'high'));
     // review r19 (2): with code present, only analysed CODE backs a safeguard (a YAML file alone does not assess access
@@ -294,7 +300,7 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
     else if (!backing) { status = linked.length ? 'partial' : 'not-assessed'; summary = `${linked.length ? counts + ' ' : ''}No file of a language this scanner has rules for was analysed for this safeguard (${cov.codeAnalysed} of ${cov.codeTotal} code files analysed${skippedCode.length ? `; not analysed: ${skippedCode.join(', ')}` : ''}): nothing here is evidence either way.`; }
     else if (linked.length) { status = 'partial'; summary = counts + (cov.ratio !== null && cov.ratio < 0.9 ? ` Only ${cov.codeAnalysed} of ${cov.codeTotal} code files were analysed.` : ''); }
     else if (cov.ratio !== null && cov.ratio < 0.9) { status = 'partially-assessed'; summary = `No scanner findings in the ${cov.codeAnalysed} of ${cov.codeTotal} code files analysed (not analysed: ${skippedCode.join(', ')}): the rest was not looked at.`; }
-    else { status = 'no-findings'; summary = `No scanner findings in ${cov.codeTotal ? `the ${cov.codeAnalysed} of ${cov.codeTotal} code files` : `${backing} file(s)`} analysed: not proof the safeguard is met.`; }
+    else { status = 'no-findings'; summary = `No scanner findings${structural.length ? ` (${structural.length} likely-safe shown: each is behind an allow-list, the driver's own escaping or a numeric cast)` : ''} in ${cov.codeTotal ? `the ${cov.codeAnalysed} of ${cov.codeTotal} code files` : `${backing} file(s)`} analysed: not proof the safeguard is met.`; }
     // round 20 (second pass, ruling 1): endpoints reached through a mount the scanner could not resolve are "auth
     // unknown". Access control and authentication there are not assessed, so those safeguards never read "no findings"
     const au = cov?.auth?.unknownCount || 0;
@@ -317,7 +323,7 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
       const note = `${su} call(s) into a module with a database sink could not be followed to it, so injection there was not assessed (${(cov.injection.unresolved || []).slice(0, 3).map(u => `${u.file}:${u.line} ${u.callee}(): ${u.why}`).join('; ')}).`;
       if (status === 'no-findings') { status = 'partially-assessed'; summary = note; } else summary = `${summary} ${note}`;
     }
-    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, coverage: covered, findings: linked.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
+    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, coverage: covered, likelySafeShown: structural.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
   });
   return { spec: HIPAA_SPEC, disclaimer: HIPAA_SCAN_DISCLAIMER, observedAt: new Date(now).toISOString(), target: { kind: 'scanned-app', root: String(root || ''), label: `the scanned application at ${root} (its code findings), not this Chandra install` }, coverage: cov, safeguards };
 }
