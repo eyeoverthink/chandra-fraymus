@@ -100,3 +100,38 @@ export function signOffConflict(first, firstChain, second, secondChain) {
   if (named(firstChain).includes(b)) return `the token ${String(first).slice(0, 60)} signed with was minted by ${String(second).slice(0, 60)} (directly or through a person ${String(second).slice(0, 60)} created), so the first sign-off may be ${String(second).slice(0, 60)}'s own`;
   return null;
 }
+
+// ── round 28 (ruling 1): honest independence ────────────────────────────────────────────────────────────────────────
+/** What two sign-offs of one administrator lineage are called, everywhere they are shown. */
+export const ONE_LINEAGE = 'same administrator lineage — not independently verified';
+/**
+ * The lineage a sign-off comes from. On one install every named person was created through some admin lineage, and the
+ * creator saw the redeem link, so local people can never be shown to be independent of each other: a local sign-off's
+ * lineage is every named person in its minting chain (the signer and each minter above them) plus the boot token, which
+ * every local chain starts at (a chain that is empty, holds a shared identity, or was cut at its length limit is
+ * counted as starting there too). A Google sign-off (server/security/google-oidc.js) is its verified Google `sub`, and
+ * nothing else: independent of every local lineage and of every other sub.
+ * `signer` is { by, chain, google: { sub, email } | null }. Returns a Set of lineage keys.
+ */
+export const MINT_CHAIN_LIMIT = 16;
+export function lineageKeys({ by, chain = [], google = null } = {}) {
+  if (google && google.sub) return new Set([`google:${String(google.sub)}`]);
+  const out = new Set(['root:boot-token']);
+  for (const x of [by, ...(Array.isArray(chain) ? chain : [])]) { const c = canonicalPrincipal(x); if (!c.startsWith('shared:')) out.add(`person:${c}`); }
+  return out;
+}
+/**
+ * Why two sign-offs are not independent (one lineage), or null when they are. Same-person and direct-chain conflicts are
+ * decided first by signOffConflict (409); this answers whether two different people count as two.
+ */
+export function sameLineage(a, b) {
+  const ka = lineageKeys(a), kb = lineageKeys(b);
+  if (a?.google?.sub && b?.google?.sub) return String(a.google.sub) === String(b.google.sub) ? `both signed in with the same Google account (${String(a.google.email || a.google.sub).slice(0, 80)})` : null;
+  if (a?.google?.sub || b?.google?.sub) return null;
+  const shared = [...ka].filter(k => kb.has(k) && k.startsWith('person:')).map(k => k.slice(7));
+  if (shared.length) {
+    const name = [a?.by, ...(a?.chain || []), b?.by, ...(b?.chain || [])].find(x => x != null && canonicalPrincipal(x) === shared[0]) ?? shared[0];
+    return `${ONE_LINEAGE}: both tokens descend from ${String(name).slice(0, 60)}`;
+  }
+  return `${ONE_LINEAGE}: both tokens start at this install's boot token, so one administrator could have made both people`;
+}

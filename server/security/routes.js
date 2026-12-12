@@ -8,7 +8,8 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { can, adminActor, pageVia } from '../mcp/auth.js';
 import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
-import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, inventoryPage, confirmInventory, hipaaAppFor, servedCoverage, approvePublicEntry, exportApprovals } from './findings.js';
+import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, inventoryPage, confirmInventory, hipaaAppFor, servedCoverage, approvePublicEntry, exportApprovals, issueSignoffNonce, statusBinding, publicEntryBinding } from './findings.js';
+import { googleOidcConfig, googleJwks, verifyGoogleIdToken, googleSignerName } from './google-oidc.js';
 import { hipaaSection } from './hipaa.js';
 import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
 import { addFinding, listFindings, linkRun, addEngagementFile, buildEvidencePack, exportEvidencePack, verifyEvidencePack, verifyEvidencePackDir, packDirFor, CRITERIA } from './evidence.js';
@@ -40,6 +41,23 @@ const findingsRead = (req, res, next) => {
   if (why) return res.status(403).json({ error: `Security findings need a Bearer token, the local operator secret, or Chandra's own page (${why}).` });
   next();
 };
+/**
+ * Round 28 (ruling 1): a sign-off that carries { googleIdToken, googleNonce } is made by the verified Google account,
+ * not by the token that carried the request (server/security/google-oidc.js). Returns null without one; a token that
+ * does not verify is a 401. The nonce itself is spent with the sign-off (findings.js), so a replay is refused there.
+ */
+async function googleSignerOf(req) {
+  const b = req.body || {};
+  if (b.googleIdToken == null && b.googleNonce == null) return null;
+  const cfg = googleOidcConfig();
+  if (!cfg.available) throw Object.assign(new Error(cfg.why), { status: 409 });
+  let jwks;
+  try { jwks = await googleJwks(); } catch (e) { throw Object.assign(new Error(`Google's signing keys could not be read (${e.message}): try again`), { status: 503 }); }
+  const v = verifyGoogleIdToken(String(b.googleIdToken || ''), { clientId: cfg.clientId, nonce: String(b.googleNonce || ''), jwks, allowedDomains: cfg.allowedDomains, allowedEmails: cfg.allowedEmails });
+  if (!v.ok) throw Object.assign(new Error(`Google sign-off refused: ${v.why}`), { status: 401 });
+  return { ...v.claims, nonce: String(b.googleNonce) };
+}
+const signerArgs = (actor, g) => (g ? { by: googleSignerName(g), via: 'google', mintChain: [], google: { sub: g.sub, email: g.email, name: g.name }, googleNonce: g.nonce } : { by: actor.principal, via: actor.via, mintChain: actor.mintChain || [] });
 let hipaaCache = null; // { at, body }: verifyChain walks the whole receipt chain, so the read is cached for a minute
 const HIPAA_TTL_MS = 60_000;
 const listParam = v => (Array.isArray(v) ? v : String(v || '').split(',')).map(s => s.trim()).filter(Boolean).slice(0, 100);
@@ -85,11 +103,29 @@ export function installSecurityRoutes(app) {
   }));
   // round 25 (ruling 3): an admin approves an entry the scan root declares public by design ({ root, id, note }). It
   // counts once two different named admins approved it; an admin write (ADMIN_API_ROUTES), so it leaves a receipt.
-  app.post('/api/security/findings/public-entries/approve', route((req, res) => {
+  // round 28 (ruling 1): Google sign-in for independent sign-offs: whether it is set up, and a nonce for one sign-off
+  app.get('/api/security/findings/google/config', findingsRead, route((req, res) => {
+    const c = googleOidcConfig();
+    res.json({ available: c.available, clientId: c.clientId, why: c.why, issuers: c.issuers || [], restrictedTo: { domains: c.allowedDomains, emails: c.allowedEmails.length } });
+  }));
+  app.post('/api/security/findings/google/nonce', route((req, res) => {
+    const c = googleOidcConfig();
+    if (!c.available) return res.status(409).json({ error: c.why });
+    const b = req.body || {};
+    let binding;
+    if (b.kind === 'status' && b.fingerprint && b.status) binding = statusBinding(String(b.fingerprint), String(b.status));
+    else if (b.kind === 'public-entry' && b.root && b.id) binding = publicEntryBinding(String(b.root), String(b.id));
+    else return res.status(400).json({ error: "send { kind: 'status', fingerprint, status } or { kind: 'public-entry', root, id }" });
+    const out = issueSignoffNonce(binding, { by: adminActor(req).principal });
+    res.locals.auditDetail = { action: 'google.nonce', kind: b.kind, ...(b.fingerprint ? { fingerprint: String(b.fingerprint) } : { root: String(b.root), entry: String(b.id) }) };   // never the nonce
+    res.status(201).json({ ...out, clientId: c.clientId });
+  }));
+  app.post('/api/security/findings/public-entries/approve', route(async (req, res) => {
     if (!req.body?.root || !req.body?.id) return res.status(400).json({ error: 'send { root, id, note }' });
     const actor = adminActor(req);
-    const d = approvePublicEntry(String(req.body.root), { id: String(req.body.id), note: req.body?.note }, { by: actor.principal, via: actor.via, mintChain: actor.mintChain || [] });
-    res.locals.auditDetail = { action: 'public-entry.approve', root: String(req.body.root), entry: d.id, method: d.method, path: d.path, approvedBy: d.approvedBy, approved: d.approved };
+    const g = await googleSignerOf(req);
+    const d = approvePublicEntry(String(req.body.root), { id: String(req.body.id), note: req.body?.note }, signerArgs(actor, g));
+    res.locals.auditDetail = { action: 'public-entry.approve', root: String(req.body.root), entry: d.id, method: d.method, path: d.path, approvedBy: d.approvedBy, approved: d.approved, ...(d.oneLineage ? { lineage: d.lineageWhy } : {}), ...(g ? { google: { sub: g.sub, email: g.email } } : {}) };
     res.status(201).json(d);
   }));
   // round 27 (ruling 3): the signed approvals file CI reads with --approvals (an admin write: it leaves a receipt)
@@ -104,10 +140,11 @@ export function installSecurityRoutes(app) {
     const f = getScanFinding(req.params.fp);
     return f ? res.json(f) : res.status(404).json({ error: 'no such finding' });
   }));
-  app.post('/api/security/findings/:fp/status', route((req, res) => {
+  app.post('/api/security/findings/:fp/status', route(async (req, res) => {
     const actor = adminActor(req);
-    const f = setFindingStatus(req.params.fp, { status: req.body?.status, note: req.body?.note }, { by: actor.principal, via: actor.via, mintChain: actor.mintChain || [] });
-    res.locals.auditDetail = { fingerprint: f.fingerprint, rule: f.ruleId, file: f.file, line: f.line, from: f.previous, to: f.status, review: f.reviewState };
+    const g = await googleSignerOf(req);
+    const f = setFindingStatus(req.params.fp, { status: req.body?.status, note: req.body?.note }, signerArgs(actor, g));
+    res.locals.auditDetail = { fingerprint: f.fingerprint, rule: f.ruleId, file: f.file, line: f.line, from: f.previous, to: f.status, review: f.reviewState, ...(f.reviewState === 'one-lineage' ? { lineage: f.lineageWhy } : {}), ...(g ? { google: { sub: g.sub, email: g.email }, carriedBy: actor.principal } : {}) };
     res.json(f);
   }));
   app.get('/api/security/hipaa', findingsRead, route((req, res) => {
