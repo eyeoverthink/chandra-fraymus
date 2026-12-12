@@ -207,7 +207,11 @@ function makeSanitizerClassifier(code, flat, model, relPath) {
     driverMemo.set(v, !!r);
     return !!r;
   };
+  // round 21b (speed): this regex ran over the whole file for every name classified; the file has no driver import at
+  // all in almost every case, which a plain substring test settles
+  const mayImportDriver = /mysql|sqlstring/.test(code);
   const driverImport = (n) => {
+    if (!mayImportDriver) return false;
     for (const m of code.matchAll(/\b(?:const|let|var)\s+\{([^}]*)\}\s*=\s*require\s*\(\s*['"](?:mysql2?|sqlstring)(?:\/promise)?['"]\s*\)|\bimport\s+\{([^}]*)\}\s+from\s+['"](?:mysql2?|sqlstring)(?:\/promise)?['"]/g)) {
       for (const part of (m[1] || m[2]).split(',')) {
         const [a, b] = part.split(/\s*(?::|\bas\b)\s*/).map(x => x.trim());
@@ -286,6 +290,17 @@ function makeSanitizerClassifier(code, flat, model, relPath) {
   return classify;
 }
 const CALL_NAME_RE = /(?<![\w$.])((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*\(/g;
+/**
+ * Round 21b (speed): the identifiers of s that are not a property (not after '.') and not inside a longer word: the
+ * names `new RegExp('(?<![\\w$.])' + name + '(?![\\w$])')` would find, so "is n used in s" is identSet(s).has(n).
+ */
+const IDENT_TOKEN_RE = /(?<![\w$.])[A-Za-z_$][\w$]*/g;
+const WS_CHAR = /\s/;
+export function identSet(s) {
+  const out = new Set();
+  for (const m of String(s).matchAll(IDENT_TOKEN_RE)) out.add(m[0]);
+  return out;
+}
 
 /** Blank the sanitizer calls `strips(name)` accepts in flat[from, to). strips === null blanks nothing (the raw state). */
 // a unary plus in operand position: `= +x`, `(+x`, `, +x`, `return +x` (never the binary `a + b`)
@@ -330,7 +345,17 @@ const SNIFFER_RE = /(?<![\w$.])(?:fileType\.fromBuffer|fileType\.fromFile|fileTy
 const STR_LIT = /^(['"`])[^'"`$]*\1$/;
 
 /** A module-level `const NAME = new Map([...]) | new Set([...]) | { k: 'v' }` holding only literals. */
+// round 21b (speed): memoised for the file being analysed (one regex over the whole file per name and call was 4.6 s of
+// a 15 s scan of popular libraries)
+let ctFlat = null; const ctMemo = new Map();
 function constTable(code, flat, name) {
+  if (flat !== ctFlat) { ctFlat = flat; ctMemo.clear(); }
+  if (ctMemo.has(name)) return ctMemo.get(name);
+  const v = constTableImpl(code, flat, name);
+  ctMemo.set(name, v);
+  return v;
+}
+function constTableImpl(code, flat, name) {
   const d = new RegExp(`\\bconst\\s+${name.replace(/\$/g, '\\$')}\\s*=\\s*`).exec(flat);
   if (!d) return false;
   const s = d.index + d[0].length; let rhs = code.slice(s, statementEnd(flat, s));
@@ -377,63 +402,16 @@ function stripAllowList(e, c, isTable = null, isConst = null) {
 /** Review r18: analysis stops at the scan's time budget; scanRepo names the file in `skipped` (reason: time budget). */
 export function budgetCheck(deadline) { if (deadline !== undefined && Date.now() > deadline) throw Object.assign(new Error('time budget reached'), { code: 'SCAN_BUDGET' }); }
 
-function buildTaint(file, refined = false, { lookups = 'all', deadline, helperSpans = [], strips = null } = {}) {
+/**
+ * Round 21b (speed, same result): the part of a taint state that does not depend on the state (the candidate
+ * assignments, the request-input names seeded from parameters and decorators, the local functions and their call
+ * sites). It was rebuilt for every state of a file (3 to 6 per file); it is now built once per prepared file.
+ */
+const taintStructures = new WeakMap();
+function taintStructure(file) {
+  if (taintStructures.has(file)) return taintStructures.get(file);
   const { flat, code, mask } = file;
-  const entries = []; // { name, re, start, end }
-  const seen = new Set();
-  const add = (name, start, end) => {
-    const k = `${name}@${start}`;
-    if (seen.has(k)) return false;
-    seen.add(k);
-    entries.push({ name, start, end, re: new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`, 'g') });
-    return true;
-  };
-  const rootTainted = (root, pos) => entries.some(t => t.name === root && pos >= t.start && pos <= t.end);
-  const stripReach = (e, exprStart, pos) => {
-    for (let guard = 0; lookups && guard < 30; guard++) {
-      LOOKUP_RE.lastIndex = 0; let m, hit = false;
-      while ((m = LOOKUP_RE.exec(e))) {
-        if (SOURCEISH_ROOT.test(m[1]) || SOURCEISH_CHAIN.test(m[2] || '') || rootTainted(m[1], pos)) continue;
-        if (lookups === 'const' && (m[2] || !constTable(code, flat, m[1]))) continue;
-        const close = matching(e, m.index + m[0].length - 1);
-        if (close < 0) continue;
-        e = blank(e, m.index, close + 1); hit = true; break;
-      }
-      if (!hit) break;
-    }
-    for (let guard = 0; guard < 10; guard++) {
-      SNIFFER_RE.lastIndex = 0; const m = SNIFFER_RE.exec(e); if (!m) break;
-      const close = matching(e, m.index + m[0].length - 1); if (close < 0) break;
-      e = blank(e, m.index, close + 1);
-    }
-    // `DEST[req.query.to]` with `const DEST = { home: '/', ... }`: a fixed lookup map holds the value (review r18)
-    if (lookups) for (const bm of [...e.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\[/g)].reverse()) {
-      if (rootTainted(bm[1], pos) || SOURCEISH_ROOT.test(bm[1]) || !constTable(code, flat, bm[1])) continue;
-      const close = matching(e, bm.index + bm[0].length - 1); if (close > 0) e = blank(e, bm.index, close + 1);
-    }
-    return stripAllowList(e, code.slice(exprStart, exprStart + e.length), (n) => constTable(code, flat, n), (n) => constString(code, n) != null);
-  };
-  const taintedAt = (exprStart, exprEnd, pos) => {
-    let e = stripSafe(flat, exprStart, exprEnd, strips);
-    if (refined) e = stripReach(e, exprStart, pos);
-    if (SOURCE_RE.test(e)) return true;
-    // a call to a helper (this file or another) that returns request input from the request object it is given
-    for (const sp of helperSpans) if (sp.start >= exprStart && sp.end <= exprEnd && e.slice(sp.start - exprStart, sp.end - exprStart).trim()) return true;
-    for (const t of entries) {
-      if (pos < t.start || pos > t.end) continue;
-      t.re.lastIndex = 0;
-      let m;
-      while ((m = t.re.exec(e))) {
-        // `{ id: 5 }` is an object key, not a use
-        const after = e.slice(m.index + t.name.length).match(/^\s*:(?!:)/);
-        const before = e.slice(0, m.index).match(/[{,]\s*$/);
-        if (after && before) continue;
-        return true;
-      }
-    }
-    return false;
-  };
-
+  const seeds = [];
   // candidate assignments
   const assigns = [];
   const declRe = new RegExp(`\\b(?:const|let|var)\\s+(${IDENT})\\s*(?::\\s*[^=;\\n(]+?)?\\s*=(?![=>])`, 'g');
@@ -500,7 +478,7 @@ function buildTaint(file, refined = false, { lookups = 'all', deadline, helperSp
       else reqScopes.push({ name: p2, start: gm.index, end });
     }
   }
-  for (const r of reqScopes) add(r.name, r.start, r.end);
+  for (const r of reqScopes) seeds.push([r.name, r.start, r.end]);
 
   // NestJS parameter decorators (round 18): search(@Query('name') name: string) { ... } -> name is request input
   const DECOR_RE = /@(?:Query|Param|Params|Body|Headers|UploadedFiles?|Cookies|Ip)\s*\(/g;
@@ -515,7 +493,7 @@ function buildTaint(file, refined = false, { lookups = 'all', deadline, helperSp
     const close = matching(flat, open); if (close < 0) continue;
     const bodyOpen = flat.indexOf('{', close); if (bodyOpen < 0) continue;
     const bodyEnd = matching(flat, bodyOpen);
-    add(after[1], bodyOpen, bodyEnd < 0 ? flat.length : bodyEnd);
+    seeds.push([after[1], bodyOpen, bodyEnd < 0 ? flat.length : bodyEnd]);
   }
 
   // local functions, for argument -> parameter propagation
@@ -538,28 +516,117 @@ function buildTaint(file, refined = false, { lookups = 'all', deadline, helperSp
     }
   }
 
+  // call sites of the local functions, for argument -> parameter propagation
+  const IDENT_ONLY = new RegExp(`^${IDENT}$`);
+  const sites = [];
+  for (const f of funcs) {
+    const callRe = new RegExp(`(?<![\\w$.])${f.name.replace(/\$/g, '\\$')}\\s*\\(`, 'g');
+    while ((m = callRe.exec(flat))) {
+      if (mask[m.index]) continue;
+      const open = m.index + m[0].length - 1;
+      const close = matching(flat, open);
+      if (close < 0) continue;
+      const at = m.index;
+      splitArgs(flat, open + 1, close).forEach((ar, i) => { if (f.params[i] && IDENT_ONLY.test(f.params[i])) sites.push({ f, i, ar, at }); });
+    }
+  }
+  const out = { assigns, seeds, funcs, sites };
+  taintStructures.set(file, out);
+  return out;
+}
+
+function buildTaint(file, refined = false, { lookups = 'all', deadline, helperSpans = [], strips = null } = {}) {
+  const { flat, code, mask } = file;
+  const entries = []; // { name, start, end }
+  // round 21b (speed): entries by name, so a use is found by reading the expression's identifiers once (identSet's
+  // rule, the same as the old per-entry regex) instead of running one regex per tainted name over it
+  const byName = new Map();
+  const seen = new Set();
+  const add = (name, start, end) => {
+    const k = `${name}@${start}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    const t = { name, start, end };
+    entries.push(t);
+    if (!byName.has(name)) byName.set(name, []);
+    byName.get(name).push(t);
+    return true;
+  };
+  const inScope = (name, pos) => { const list = byName.get(name); return !!list && list.some(t => pos >= t.start && pos <= t.end); };
+  const rootTainted = (root, pos) => inScope(root, pos);
+  const stripReach = (e, exprStart, pos) => {
+    for (let guard = 0; lookups && guard < 30; guard++) {
+      LOOKUP_RE.lastIndex = 0; let m, hit = false;
+      while ((m = LOOKUP_RE.exec(e))) {
+        if (SOURCEISH_ROOT.test(m[1]) || SOURCEISH_CHAIN.test(m[2] || '') || rootTainted(m[1], pos)) continue;
+        if (lookups === 'const' && (m[2] || !constTable(code, flat, m[1]))) continue;
+        const close = matching(e, m.index + m[0].length - 1);
+        if (close < 0) continue;
+        e = blank(e, m.index, close + 1); hit = true; break;
+      }
+      if (!hit) break;
+    }
+    for (let guard = 0; guard < 10; guard++) {
+      SNIFFER_RE.lastIndex = 0; const m = SNIFFER_RE.exec(e); if (!m) break;
+      const close = matching(e, m.index + m[0].length - 1); if (close < 0) break;
+      e = blank(e, m.index, close + 1);
+    }
+    // `DEST[req.query.to]` with `const DEST = { home: '/', ... }`: a fixed lookup map holds the value (review r18)
+    if (lookups) for (const bm of [...e.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\[/g)].reverse()) {
+      if (rootTainted(bm[1], pos) || SOURCEISH_ROOT.test(bm[1]) || !constTable(code, flat, bm[1])) continue;
+      const close = matching(e, bm.index + bm[0].length - 1); if (close > 0) e = blank(e, bm.index, close + 1);
+    }
+    return stripAllowList(e, code.slice(exprStart, exprStart + e.length), (n) => constTable(code, flat, n), (n) => constString(code, n) != null);
+  };
+  const taintedAt = (exprStart, exprEnd, pos) => {
+    let e = stripSafe(flat, exprStart, exprEnd, strips);
+    if (refined) e = stripReach(e, exprStart, pos);
+    if (SOURCE_RE.test(e)) return true;
+    // a call to a helper (this file or another) that returns request input from the request object it is given
+    for (const sp of helperSpans) if (sp.start >= exprStart && sp.end <= exprEnd && e.slice(sp.start - exprStart, sp.end - exprStart).trim()) return true;
+    if (!entries.length) return false;
+    for (const m of e.matchAll(IDENT_TOKEN_RE)) {
+      if (!inScope(m[0], pos)) continue;
+      // `{ id: 5 }` is an object key, not a use
+      let a = m.index + m[0].length; while (a < e.length && WS_CHAR.test(e[a])) a++;
+      const after = e[a] === ':' && e[a + 1] !== ':';
+      let b = m.index - 1; while (b >= 0 && WS_CHAR.test(e[b])) b--;
+      const before = b >= 0 && (e[b] === '{' || e[b] === ',');
+      if (after && before) continue;
+      return true;
+    }
+    return false;
+  };
+
+  const struct = taintStructure(file);
   // fixpoint
+  // round 21b (speed, same result): taintedAt depends only on the entries (plus fixed facts), and every stripping step
+  // blanks text, so an expression can only turn tainted through a new entry whose name occurs in its raw text. Each
+  // expression is therefore re-checked only when such an entry was added since its last check, and never again once
+  // all its names are tainted. Call sites of local functions are found once, not once per round.
+  const fresh = (item) => {
+    if (item.done) return false;
+    if (item.checked === undefined) return true;
+    for (let k = item.checked; k < entries.length; k++) if (item.text.includes(entries[k].name)) return true;
+    item.checked = entries.length;
+    return false;
+  };
+  const check = (item, s, e, pos) => { item.text ??= flat.slice(s, e); item.checked = entries.length; return taintedAt(s, e, pos); };
+  const assigns = struct.assigns.map(x => ({ ...x }));
+  const sites = struct.sites.map(x => ({ ...x }));
+  for (const [nme, st0, en0] of struct.seeds) add(nme, st0, en0);
   for (let round = 0; round < 6; round++) {
     let changed = false;
     budgetCheck(deadline);
     for (const a of assigns) {
-      if (!taintedAt(a.s, a.e, a.pos)) continue;
+      if (!fresh(a) || !check(a, a.s, a.e, a.pos)) continue;
       for (const nme of a.names) if (add(nme, a.pos, a.end)) changed = true;
+      a.done = true;
     }
-    for (const f of funcs) {
-      const callRe = new RegExp(`(?<![\\w$.])${f.name.replace(/\$/g, '\\$')}\\s*\\(`, 'g');
-      while ((m = callRe.exec(flat))) {
-        if (mask[m.index] || m.index >= f.bodyStart - 0 && m.index <= f.bodyEnd && false) continue;
-        const open = m.index + m[0].length - 1;
-        const close = matching(flat, open);
-        if (close < 0) continue;
-        const args = splitArgs(flat, open + 1, close);
-        args.forEach((ar, i) => {
-          if (f.params[i] && new RegExp(`^${IDENT}$`).test(f.params[i]) && taintedAt(ar.start, ar.end, m.index)) {
-            if (add(f.params[i], f.bodyStart, f.bodyEnd)) changed = true;
-          }
-        });
-      }
+    for (const st of sites) {
+      if (!fresh(st) || !check(st, st.ar.start, st.ar.end, st.at)) continue;
+      if (add(st.f.params[st.i], st.f.bodyStart, st.f.bodyEnd)) changed = true;
+      st.done = true;
     }
     if (!changed) break;
   }
@@ -1442,12 +1509,16 @@ export function paramSinks(d, model = null, depth = 0) {
   const body = String(d.body); const { flat, code } = prepare(body);
   const params = String(d.params).split(',').map(x => x.trim().replace(/^\.\.\./, '').replace(/[=:?].*$/s, '').trim());
   const out = [];
+  // round 21b (speed): the declarations and the cross-module calls are read once per body, not once per parameter, and
+  // "is name n used in s" is a lookup in the set of identifiers of s (the same test as the old per-name regex)
+  let decls = null, calls = null;
   params.forEach((p, i) => {
     if (!/^[A-Za-z_$][\w$]*$/.test(p)) return;
     const names = [p];
     // a local built from the parameter carries it, unless it is a hash / digest / fresh id of it (a name the server makes)
-    for (let r = 0; r < 2; r++) for (const m of flat.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=([^;\n]+)/g)) if (!names.includes(m[1]) && !/digest\s*\(|createHash|\b(?:sha\w*|hash\w*|md5)\s*\(|randomUUID|randomBytes|Date\.now/i.test(m[2]) && names.some(n => new RegExp(`(?<![\\w$.])${n.replace(/\$/g, '\\$')}(?![\\w$])`).test(m[2]))) names.push(m[1]);
-    const used = (seg) => names.some(n => new RegExp(`(?<![\\w$.])${n.replace(/\$/g, '\\$')}(?![\\w$])`).test(seg));
+    decls ??= [...flat.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=([^;\n]+)/g)].map(m => ({ name: m[1], hashed: /digest\s*\(|createHash|\b(?:sha\w*|hash\w*|md5)\s*\(|randomUUID|randomBytes|Date\.now/i.test(m[2]), ids: identSet(m[2]) }));
+    for (let r = 0; r < 2; r++) for (const dcl of decls) if (!names.includes(dcl.name) && !dcl.hashed && names.some(n => dcl.ids.has(n))) names.push(dcl.name);
+    const used = (seg) => { const ids = identSet(seg); return names.some(n => ids.has(n)); };
     for (const [kind, re] of PARAM_SINKS) {
       re.lastIndex = 0; let m;
       while ((m = re.exec(flat))) {
@@ -1479,13 +1550,19 @@ export function paramSinks(d, model = null, depth = 0) {
       }
     }
     // calls in the body to a function in another module that sinks one of its parameters: the parameter flows on
-    if (model && depth < 3) for (const cm of flat.matchAll(CALL_NAME_RE)) {
-      const nm = cm[1]; const ps = nm.split('.'); if (ps.length > 2 || /^(?:if|for|while|switch|return|function|typeof|catch|require|import)$/.test(nm)) continue;
-      const callee = ps.length === 2 ? model.resolveMember?.(nm, d.file) : model.resolveName?.(nm, d.file);
-      if (!callee || callee.body == null || callee === d || (callee.file === d.file && callee.at === d.at)) continue;
-      const inner = paramSinks(callee, model, depth + 1); if (!inner.length) continue;
-      const close = matching(flat, cm.index + cm[0].length - 1); if (close < 0) continue;
-      const cargs = splitArgs(flat, cm.index + cm[0].length, close);
+    // (computed at the first parameter that gets here, as before, so a cycle of helpers resolves in the same order)
+    if (model && depth < 3 && !calls) {
+      calls = [];
+      for (const cm of flat.matchAll(CALL_NAME_RE)) {
+        const nm = cm[1]; const ps = nm.split('.'); if (ps.length > 2 || /^(?:if|for|while|switch|return|function|typeof|catch|require|import)$/.test(nm)) continue;
+        const callee = ps.length === 2 ? model.resolveMember?.(nm, d.file) : model.resolveName?.(nm, d.file);
+        if (!callee || callee.body == null || callee === d || (callee.file === d.file && callee.at === d.at)) continue;
+        const inner = paramSinks(callee, model, depth + 1); if (!inner.length) continue;
+        const close = matching(flat, cm.index + cm[0].length - 1); if (close < 0) continue;
+        calls.push({ nm, inner, cargs: splitArgs(flat, cm.index + cm[0].length, close) });
+      }
+    }
+    if (model && depth < 3) for (const { nm, inner, cargs } of calls) {
       for (const sk of inner) {
         const a = cargs[sk.index]; if (!a) continue;
         const at = flat.slice(a.start, a.end);
@@ -1527,7 +1604,15 @@ function constMember(code, flat, obj, key) {
   return m ? m[2] : null;
 }
 /** The value of `const id = 'literal'` in this file, or null. */
+let csCode = null; const csMemo = new Map();
 function constString(code, id) {
+  if (code !== csCode) { csCode = code; csMemo.clear(); }
+  if (csMemo.has(id)) return csMemo.get(id);
+  const v = constStringImpl(code, id);
+  csMemo.set(id, v);
+  return v;
+}
+function constStringImpl(code, id) {
   const d = code.match(new RegExp(`\\bconst\\s+${id.replace(/\$/g, '\\$')}\\s*=\\s*(['"\`])([^'"\`$]*)\\1`));
   return d ? d[2] : null;
 }
