@@ -133,7 +133,7 @@ test('a credential check AFTER the token is issued does not count', () => {
   assert.equal(entryAt(r, 'POST', '/auth/login')?.state, 'gap', JSON.stringify(inv(r)));
 });
 
-test('a password reset that verifies a reset token before writing is public; one named "reset" that verifies nothing is a gap', () => {
+test('a password reset that verifies a reset token before writing is clean (gated by that token); one named "reset" that verifies nothing is a gap', () => {
   const RESET = L("const express = require('express');", "const bcrypt = require('bcrypt');", "const jwt = require('jsonwebtoken');", "const db = require('../db');",
     'const router = express.Router();',
     "router.post('/reset-password', async (req, res) => {",
@@ -149,7 +149,8 @@ test('a password reset that verifies a reset token before writing is public; one
     'module.exports = router;');
   const root = seed({ ...CLINIC, 'src/routes/reset.js': RESET, 'src/app.js': clinicApp("app.use('/auth', require('./routes/reset'));") });
   const r = scanRepo(root, OPTS);
-  assert.equal(entryAt(r, 'POST', '/auth/reset-password')?.state, 'public', JSON.stringify(inv(r)));
+  assert.ok(['public', 'gated'].includes(entryAt(r, 'POST', '/auth/reset-password')?.state), JSON.stringify(inv(r)));
+  assert.ok(!main(r).some(f => f.file === 'src/routes/reset.js' && f.line === 6), 'no finding on the verified reset');
   assert.equal(entryAt(r, 'POST', '/auth/reset')?.state, 'gap', JSON.stringify(inv(r)));
 });
 
@@ -328,6 +329,13 @@ test('the audit T4 shape: a route added to a git-ignored file that shipped code 
   F.recordScan(root, r2);
   assert.ok(F.inventoryConfirmation(root).reset);
   assert.equal(F.hipaaAppFor(root).safeguards[0].status, 'inventory-needs-confirmation');
+});
+
+test('panel logic: the public-data list and a partial scan are shown in words', () => {
+  assert.match(M.publicDataLine(null), /none declared/);
+  assert.match(M.publicDataLine({ found: true, file: '.chandra-security.json', tables: ['services', 'opening_hours'] }), /services, opening_hours/);
+  assert.equal(M.partialScanLine([]), '');
+  assert.match(M.partialScanLine([{ key: 'exclude list', why: 'the scan was given the exclude list "tools"' }]), /tools.*cannot be confirmed/);
 });
 
 // ── Keep: clean realistic apps of my own still reach "inventory needs confirmation" ───────────────────────────────

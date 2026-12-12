@@ -64,7 +64,8 @@ const CHARTS = L("const express = require('express');", "const db = require('../
 const wardApp = (...extra) => L("const express = require('express');", "const { requireStaff } = require('./gate');", "const charts = require('./routes/charts');",
   'const app = express();', 'app.use(express.json());',
   "app.get('/healthz', (req, res) => res.json({ ok: true }));",
-  "app.post('/signin', async (req, res) => { res.json({ token: require('jsonwebtoken').sign({ sub: String(req.body.user || '') }, process.env.WARD_KEY, { algorithm: 'HS256', expiresIn: '10m' }) }); });",
+  // round 22 (ruling 1): a sign-in is public only when it verifies a credential before it signs (was: any req.body.user)
+  "app.post('/signin', async (req, res) => { const q = await require('./db').query('SELECT id, hash FROM staff WHERE email = $1', [String(req.body.email || '')]); if (!q.rows[0] || !(await require('bcrypt').compare(String(req.body.password || ''), q.rows[0].hash))) return res.status(401).end(); res.json({ token: require('jsonwebtoken').sign({ sub: q.rows[0].id }, process.env.WARD_KEY, { algorithm: 'HS256', expiresIn: '10m' }) }); });",
   "app.use('/api', requireStaff, charts);", ...extra, 'app.listen(8080);');
 const BASE = { 'package.json': PKG, 'db.js': DB, 'gate.js': GATE, 'routes/charts.js': CHARTS };
 const dumpRoute = (obj, path, table) => `${obj}.get('${path}', async (req, res) => { const q = await require('../db').query('SELECT * FROM ${table}'); res.json(q.rows); });`;
@@ -89,7 +90,8 @@ async function newestAudit(afterId) {
   return null;
 }
 const GOOD_NOTE = 'compared every entry point with the ingress rules and the deploy manifest';
-const bound = (root) => { const s = F.scanInventory(root); return { scanId: s.scanId, codeHash: s.codeHash }; };
+// round 22 (ruling 2): a confirmation binds to the inventory and options hashes too
+const bound = (root) => { const s = F.scanInventory(root); return { scanId: s.scanId, codeHash: s.codeHash, inventoryHash: s.inventoryHash, optionsHash: s.optionsHash }; };
 
 // ── Ruling 1: skipped files never hide code ──────────────────────────────────────────────────────────────────────
 test('a .min.js that shipped code requires is analysed: its unauthenticated patient dump is in the inventory and the controls are not clean', () => {
@@ -237,7 +239,7 @@ test('HTTP: the confirm POST needs {scanId, codeHash}; the page identity is refu
   const op = await call('POST', '/api/security/findings/inventory/confirm', { headers: { [OPERATOR_HEADER]: operatorSecret() }, body: { root, note: GOOD_NOTE, scanId: row.scanId, codeHash: row.codeHash } });
   assert.equal(op.status, 403, await op.clone().text());
   const prev = listReceipts({ kind: 'admin_audit', limit: 1 })[0]?.id ?? null;
-  const ok = await call('POST', '/api/security/findings/inventory/confirm', { token: admin, body: { root, note: GOOD_NOTE, scanId: row.scanId, codeHash: row.codeHash } });
+  const ok = await call('POST', '/api/security/findings/inventory/confirm', { token: admin, body: { root, note: GOOD_NOTE, scanId: row.scanId, codeHash: row.codeHash, inventoryHash: row.inventoryHash, optionsHash: row.optionsHash } });
   assert.equal(ok.status, 201, await ok.clone().text());
   const rc = await newestAudit(prev);
   const text = JSON.stringify(rc.receipt) + String(rc.deliverable);
@@ -247,7 +249,7 @@ test('HTTP: the confirm POST needs {scanId, codeHash}; the page identity is refu
 test('panel logic: the confirm request carries the scanId and codeHash the panel displayed', async () => {
   const M = await import('../client/src/panels/securityFindings.js');
   assert.deepEqual(M.confirmBody('/srv/ward', 'checked it all against the gateway', { scanId: 'scan-1', codeHash: 'ab'.repeat(32) }),
-    { root: '/srv/ward', note: 'checked it all against the gateway', scanId: 'scan-1', codeHash: 'ab'.repeat(32) });
+    { root: '/srv/ward', note: 'checked it all against the gateway', scanId: 'scan-1', codeHash: 'ab'.repeat(32), inventoryHash: null, optionsHash: null });
 });
 
 // ── Ruling 3: a handler in its own file is part of its route ────────────────────────────────────────────────────────
@@ -256,7 +258,7 @@ test('module.exports = function signin(req, res) used by app.post(\'/signin\', s
     'signin.js': L("const jwt = require('jsonwebtoken');", "const db = require('./db');",
       'module.exports = async function signin(req, res) {',
       "  const q = await db.query('SELECT id, hash FROM staff WHERE email = $1', [String(req.body.email || '')]);",
-      "  if (!q.rows[0]) return res.status(401).end();",
+      "  if (!q.rows[0] || !(await require('bcrypt').compare(String(req.body.password || ''), q.rows[0].hash))) return res.status(401).end();",
       "  res.json({ token: jwt.sign({ sub: q.rows[0].id }, process.env.WARD_KEY, { algorithm: 'HS256', expiresIn: '10m' }) });",
       '};') });
   const r = scanRepo(root, OPTS);
