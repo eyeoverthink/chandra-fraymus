@@ -1790,6 +1790,20 @@ const VERIFY_CRED_RE = /(?:\b(?:bcrypt|bcryptjs|argon2|scrypt\w*|pbkdf2\w*)|\bre
 const REJECT_RE = /\bstatus\s*\(\s*4\d\d|\bsendStatus\s*\(\s*4\d\d|\bwriteHead\s*\(\s*4\d\d|\bcode\s*\(\s*4\d\d|,\s*4\d\d\s*\)|\bthrow\b|\bctx\s*\.\s*throw\s*\(|\bctx\s*\.\s*status\s*=\s*4\d\d|\bnext\s*\(\s*(?:new\s+)?\w*(?:Error|err)\b/;
 // A data-store write (SQL or a query builder / ORM call)
 const WRITE_RE = /\b(?:insert\s+into|update\s+["`[]?\w+["`\]]?\s+set|delete\s+from|upsert\s+into|replace\s+into)\b|\.\s*(?:insert\w*|update\w*|upsert|delete\w*|destroy|create\w*|save|remove|findOneAndUpdate|findByIdAndUpdate|bulkWrite)\s*\(/i;
+// Round 22 (refinement): sign-up of a NEW account and logout of the caller's OWN session are public by design.
+const HASH_PW_RE = /\b(?:bcrypt|bcryptjs|argon2|@node-rs\/(?:bcrypt|argon2))\s*\.\s*hash(?:Sync)?\s*\(|\brequire\s*\(\s*['"](?:bcrypt|bcryptjs|argon2)['"]\s*\)\s*\.\s*hash(?:Sync)?\s*\(|(?<![\w$])(?:crypto\s*\.\s*)?(?:scrypt|scryptSync|pbkdf2|pbkdf2Sync)\s*\(/;
+const BODY_PASSWORD_RE = /(?:\b(?:req|request|ctx\.request)\s*\.\s*body|\bbody|\bpayload|\binput)\s*\??\.\s*password\b|\{[^{}]{0,200}\bpassword\b[^{}]{0,200}\}\s*=\s*(?:await\s+)?(?:req\s*\.\s*body|request\s*\.\s*body|ctx\s*\.\s*request\s*\.\s*body|readJson\s*\(|c\s*\.\s*req\s*\.\s*json\s*\(|body\b)/;
+// an existing account named by the request: a path parameter, or an id field of the body
+const REQUEST_ID_RE = /\b(?:req|request|ctx|c\.req)\s*\.\s*params\b|\bparams\s*\.\s*[\w$]+|\bc\s*\.\s*req\s*\.\s*param\s*\(|(?:\b(?:req|request)\s*\.\s*body|\bbody|\bpayload|\binput)\s*\??\.\s*(?:id|userId|user_id|uid|accountId|account_id|staffId|staff_id)\b/;
+// a privilege set from the body (body.role, a destructured { role } / { isAdmin } from the body)
+const BODY_PRIV_RE = /(?:\b(?:req|request|ctx\.request)\s*\.\s*body|\bbody|\bpayload|\binput)\s*\??\.\s*(?:role|roles|isAdmin|is_admin|admin|permissions|scopes|isStaff|superuser)\b|\{[^{}]{0,200}\b(?:role|roles|isAdmin|is_admin|admin|permissions|scopes|superuser)\b[^{}]{0,200}\}\s*=\s*(?:await\s+)?(?:req\s*\.\s*body|request\s*\.\s*body|ctx\s*\.\s*request\s*\.\s*body|readJson\s*\(|c\s*\.\s*req\s*\.\s*json\s*\(|body\b)/;
+const UPDATE_WRITE_RE = /\bupdate\s+["`[]?\w+["`\]]?\s+set\b|\.\s*(?:update\w*|upsert|findOneAndUpdate|findByIdAndUpdate|save)\s*\(/i;
+const INSERT_WRITE_RE = /\binsert\s+into\b|\.\s*(?:insert\w*|create\w*)\s*\(/i;
+// ending a session: destroy it, log out, clear or expire the cookie, revoke the presented token
+const END_SESSION_RE = /\.\s*session\s*\.\s*destroy\s*\(|\breq\s*\.\s*session\s*=\s*null\b|\breq\s*\.\s*(?:logout|logOut)\s*\(|\bclearCookie\s*\(|\bdeleteCookie\s*\(|\bcookies\s*\.\s*delete\s*\(|Max-Age=0\b|\bmaxAge\s*:\s*0\b|\bexpires\s*:\s*new\s+Date\s*\(\s*0\s*\)|\bdelete\s+from\s+["`[]?\w*(?:session|token)\w*["`\]]?/i;
+// the caller's own credential: its cookie, bearer header or session
+const CALLER_CRED_RE = /\bcookies\b|\bheaders\s*\??\.\s*(?:cookie|authorization)\b|\bheaders\s*\[\s*['"](?:cookie|authorization)['"]\s*\]|\bgetCookie\s*\(|\breq\s*\.\s*session\b|\.\s*header\s*\(\s*['"](?:cookie|authorization)['"]/i;
+const SESSION_TABLE = /session|token/i;
 // Reading credentials is never public, whatever the table is called
 const CRED_COL = /\b(?:password\w*|passwd\w*|pass_hash|pwd\w*|api_?key\w*|secret\w*|totp_\w*|mfa_\w*|otp_secret\w*|reset_token\w*|refresh_token\w*|session_token\w*|access_token\w*|private_key\w*)\b/i;
 const NOT_MODEL = new Set(['Object', 'Array', 'Promise', 'Math', 'JSON', 'Date', 'Number', 'String', 'Boolean', 'Reflect', 'Intl', 'Buffer', 'Map', 'Set', 'WeakMap', 'URL', 'Symbol', 'RegExp', 'Error', 'BigInt', 'Atomics', 'Proxy', 'React', 'Vue']);
@@ -1968,6 +1982,24 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const v = { issue, verify, verifiedFirst: !!(verify && (issue ? rejects && verify.pos < issue.pos : (rejects || !writes))) };
     flowCache.set(body, v);
     return v;
+  };
+  // round 22 (refinement): a sign-up that creates a NEW account (it hashes a password from the body, inserts, takes no
+  // account id from the request, updates nothing and sets no privilege from the body), or a logout that only ends the
+  // caller's own session (destroy, clear the cookie, revoke the token it presented; no other table, no request id)
+  const accountFlow = (body0) => {
+    const body = String(body0 || ''); const text = expanded(body);
+    if (/\bjwt\s*\.\s*sign\s*\(|\bnew\s+SignJWT\b|\breq\s*\.\s*(?:login|logIn)\s*\(/.test(text) && !BODY_PASSWORD_RE.test(body)) return null;
+    if (REQUEST_ID_RE.test(body) || BODY_PRIV_RE.test(text)) return null;
+    if (BODY_PASSWORD_RE.test(body) && HASH_PW_RE.test(text) && INSERT_WRITE_RE.test(text) && !UPDATE_WRITE_RE.test(text)) {
+      return 'a sign-up that creates a new account: it hashes the password it was sent and inserts a new row, takes no existing account id from the request and sets no role or admin flag from the body';
+    }
+    if (END_SESSION_RE.test(text) && !INSERT_WRITE_RE.test(text) && !UPDATE_WRITE_RE.test(text) && !/\bjwt\s*\.\s*sign\s*\(|\bnew\s+SignJWT\b|\breq\s*\.\s*(?:login|logIn)\s*\(|\bcreateSession\w*\s*\(/.test(text)) {
+      const dr = dataReads(text, constOf);
+      if (dr.unnamed.length || dr.tables.some(t => !SESSION_TABLE.test(t))) return null;
+      if (dr.tables.length && !CALLER_CRED_RE.test(text)) return null;
+      return `a logout that ends only the caller's own session${dr.tables.length ? ` (it revokes the token the caller presented in ${dr.tables.join(', ')})` : ''} and reads or writes no other account's data`;
+    }
+    return null;
   };
   // a constant string the file defines (`const LIST_SQL = 'SELECT ...'`), for a query passed by name
   const constOf = (name) => { const m = code.match(new RegExp(`\\b(?:const|let|var)\\s+${name.replace(/\$/g, '\\$')}\\s*=\\s*('(?:\\\\.|[^'\\\\\\n])*'|"(?:\\\\.|[^"\\\\\\n])*"|\`[^\`]*\`)`)); return m ? m[1].slice(1, -1) : null; };
@@ -2318,6 +2350,8 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // one that checks the caller and issues nothing is gated by that check
     if (selfGate && !(af?.issue && af.verifiedFirst)) { entry('gated', `${selfWho} checks the caller itself: ${selfGate}`); ls(`${selfWho} checks the caller itself: ${selfGate}`); continue; }
     if (af?.verifiedFirst) { entry('public', `a real sign-in, sign-up or OAuth callback: its handler verifies a credential (${af.verify.what})${af.issue ? ` before it issues a session or token (${af.issue.what})` : ''}, and refuses the caller otherwise`); continue; }
+    const acct = !isRead && hr.resolved ? accountFlow(hr.body) : null;
+    if (acct) { entry('public', acct); continue; }
     if (af?.issue) { entry('gap', `it issues a session or token (${af.issue.what}) with no credential check before it${af.verify ? ` (${af.verify.what} comes after, or nothing refuses the caller when it fails)` : ''}: anyone can obtain one for any account`); findings.push({ ...base, message: `${method.toUpperCase()} ${full} issues a session or token (${af.issue.what}) and verifies no credential before it: anyone can sign in as any account.${decoyNote}${mountNote}` }); continue; }
     // round 22 (ruling 1): a captcha stops bots, not strangers: the form stays a gap in the inventory; the finding is
     // ranked likely safe for review order only
