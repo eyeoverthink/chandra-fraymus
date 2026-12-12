@@ -99,7 +99,29 @@ export function plural(forms, n, codes, vars = {}) {
 function briefText(v, def, codes = [def]) {
   if (v == null || v === '') return null;
   if (isObj(v)) return { ...v };
+  // round 21: text written in a language the site does not list (R21: an English tagline on an ar/fr/hy hotel site was
+  // taken as the French text and shown on /fr/ unflagged) is that language's text in every locale, marked untranslated:
+  // the owner's review list says "not translated", the page marks it lang="en", and publishing waits for a translation
+  const foreign = foreignLang(String(v), codes);
+  if (foreign) return Object.fromEntries(codes.map(c => [c, { text: String(v), needsTranslation: true, from: foreign }]));
   return { [detectLang(String(v), codes, def)]: String(v) };
+}
+/**
+ * Round 21: the language a Latin-script string is clearly written in when that language is not one of the site's
+ * locales (codes), else null. Clear: at least two function words or trade words of that language, and more than twice
+ * as many as the best of the site's own languages scores (plus one).
+ */
+export function foreignLang(text, codes = []) {
+  const s = String(text || '');
+  const latin = (s.match(/[A-Za-zÀ-ɏ]/g) || []).length;
+  if (latin < 6 || latin < s.replace(/[\s\p{P}\p{N}]/gu, '').length * 0.8) return null;
+  const bases = new Set(codes.map(c => String(c).toLowerCase().split('-')[0]));
+  const words = s.toLowerCase().match(/\p{L}+/gu) || [];
+  const score = l => words.filter(w => FW[l]?.has(w)).length;
+  const own = Math.max(0, ...[...bases].map(score));
+  let best = null, top = 0;
+  for (const l of Object.keys(FUNCTION_WORDS)) { if (bases.has(l)) continue; const n = score(l); if (n > top) { top = n; best = l; } }
+  return best && top >= 2 && top >= own * 2 + 1 ? best : null;
 }
 
 // ── which of the site's languages a piece of brief text is written in (round 7) ─────────────────────────────────────

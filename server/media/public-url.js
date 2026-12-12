@@ -72,6 +72,25 @@ const PRIVATE_NAMES = [['localhost', 'loopback name'], ['local', 'mDNS name (.lo
 const SCRIPTS = ['Latin', 'Cyrillic', 'Greek', 'Armenian', 'Hebrew', 'Arabic', 'Devanagari', 'Bengali', 'Tamil', 'Thai', 'Georgian', 'Han', 'Hiragana', 'Katakana', 'Hangul'].map(n => [n, new RegExp(`\\p{Script=${n}}`, 'u')]);
 const MIX_OK = [['Latin', 'Han', 'Hiragana', 'Katakana'], ['Latin', 'Han', 'Hangul']];
 /**
+ * Round 21: the same check in the site owner's words (R21: a receiver on .example was called "not a public secure (https)
+ * web address", which it is; the real reason, a reserved name, was only in the developer line). Null when the URL is fine.
+ */
+export function publicUrlPlain(url) {
+  const why = publicUrlProblem(url, 'url');
+  if (!why) return null;
+  let host = ''; try { host = new URL(String(url)).hostname; } catch { /* not a URL */ }
+  if (/\(it is empty\)/.test(why)) return 'no address is given yet';
+  if (/is not an absolute URL|contains a space, quote/.test(why)) return 'that is not a complete web address (it should start with https:// and name the receiving service, with no spaces)';
+  if (/http: is refused/.test(why)) return 'it starts with http:, so what visitors send would travel unencrypted; use the address that starts with https://';
+  if (/: [a-z0-9+.-]+: is refused/i.test(why)) return 'a form can only send to an address that starts with https://';
+  if (/user name or password/.test(why)) return 'it contains a user name or password; use the plain https address of the receiving service';
+  if (/never reaches a public receiver/.test(why)) { const tld = (/\((\.[a-z]+)\)/.exec(why) || [])[1]; return `${host || 'that name'} is a reserved name${tld ? ` (${tld})` : ''} used only in examples and tests; it never reaches anyone, so visitors' requests would be lost`; }
+  if (/mixes letters from different alphabets/.test(why)) return `${host} mixes letters from different alphabets, a common way to imitate another address`;
+  if (/their own device or network/.test(why)) return `${host || 'that address'} is a private or local network address, so visitors' details would go to their own device or network instead of to you`;
+  return 'it is not a public secure (https) web address';
+}
+
+/**
  * Why this URL cannot receive a public form, or null when it can: the field name leads the message
  * ("requestUrl must be a public https URL: … is loopback"). field defaults to "url".
  */

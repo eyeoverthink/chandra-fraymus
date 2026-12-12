@@ -45,7 +45,7 @@ import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve,
 import { gzipSync } from 'node:zlib';
 import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
 import { nationalTable, pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
-import { publicUrlProblem } from './public-url.js';
+import { publicUrlPlain, publicUrlProblem } from './public-url.js';
 import { NATIONAL_POSTAL, POSTAL_FORMATS } from './postal-centroids.js';
 import { BUILDER_WRITTEN_LOCALES, DATE_LETTERS_EXTRA, FORM_ERRORS, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA, AREA_UI, localeChain, pickLocale } from './site-ui-strings.js';
 import { starterKeyOf } from './site-starter-i18n.js';
@@ -67,6 +67,14 @@ const hasGeo = c => { const la = Number(c?.geo?.lat), lo = Number(c?.geo?.lng); 
  * up as a Polish code). tbl null with two or more geo clinics: the area picker. on: at least two clinics can be placed
  * (one, on a one-clinic site). Returns { tbl, areas, on, sortable: Set, uncovered: [] }.
  */
+// Round 21: countries whose postcodes contain letters (R21: the Canadian box opened a digits keypad for "H2X 1Y4").
+// The postcode box is inputmode="text" when any clinic country is one of these, any clinic's code has a letter, or a
+// table the finder reads is alphanumeric; "numeric" only when every code is digits.
+export const ALPHA_POSTCODE_COUNTRIES = new Set(['CA', 'GB', 'UK', 'IE', 'NL', 'MT', 'AR', 'BN', 'SZ', 'SO', 'JM', 'GG', 'JE', 'IM', 'FK', 'GI', 'SH', 'PN', 'TC', 'KY', 'VG', 'BM', 'LC']);
+export function postcodeHasLetters(items = [], tbl = null, more = null) {
+  if (tbl?.alpha || (more || []).some(m => m.alpha)) return true;
+  return items.some(c => ALPHA_POSTCODE_COUNTRIES.has(String(c.address?.country || '').toUpperCase().trim()) || /\p{L}/u.test(String(c.address?.postalCode || '')));
+}
 function finderPlan(s) {
   const items = s.items || [];
   const explicit = isObj(s.nearby) && s.nearby.table;
@@ -130,7 +138,7 @@ export const isUntranslated = x => isObj(x) && x.needsTranslation === true && ty
 // size, opening hours, a policy, a service list, a bio) marks the object holding it: placeholder: ['price', 'hours'].
 // The preview shows a visible "sample" note on that section, the build report lists them, the CMS review list shows
 // them, and a publish build (buildSite { publish: true }) refuses until each is edited or confirmed by a person.
-const PLACEHOLDER_SKIP = new Set(['ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'claims', 'emergency']);
+const PLACEHOLDER_SKIP = new Set(['englishForNow', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'claims', 'emergency']);
 /** Every object in the spec that still carries placeholder facts: [{ path, fields, label }]. */
 export function placeholderList(spec) {
   const out = [];
@@ -160,7 +168,7 @@ export function isLocalised(v, codes) {
   return keys.length > 0 && keys.every(k => LOC_KEY.test(k)) && keys.some(k => codes.has(k.toLowerCase())) && Object.values(v).every(isCell);
 }
 // subtrees that hold configuration, not copy
-const NOT_COPY = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations', 'claims', 'mapArt', 'emergency']);
+const NOT_COPY = new Set(['englishForNow', 'ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations', 'claims', 'mapArt', 'emergency']);
 /** Visit every localised value in a spec: fn(value, path). */
 export function eachLocalised(spec, codes, fn) {
   const walk = (node, path) => {
@@ -583,7 +591,10 @@ function makeT(spec, { raw = false, plain = false } = {}) {
     // reader sees exactly which strings are waiting; a publish build refuses such cells.
     // Round 6: the fallback text is also marked with its own language (langMark → <span lang="en" dir="ltr"> in the
     // page, WCAG 3.1.2), so an Arabic preview keeps English punctuation in order and screen readers switch voice.
-    if (isObj(v)) { const c = v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? ''; return isUntranslated(c) && !raw ? langMark(c.from || 'en', plain ? c.text : `[${String(c.from || '?').toUpperCase()}] ${c.text}`) : cellText(c); }
+    // Round 21: never a "[EN]" marker in built output (R21: a screen reader read "[EN] I agree that…" aloud on /am/ and
+    // /mn/). The fallback is the source text itself, marked with its language (lang="en"); the preview banner and the
+    // owner's review list say which strings are waiting. `plain` is kept for callers; it no longer changes anything.
+    if (isObj(v)) { const c = v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? ''; return isUntranslated(c) && !raw ? langMark(c.from || 'en', c.text) : cellText(c); }
     return String(v);
   };
 }
@@ -1125,7 +1136,13 @@ function render(spec, ctx) {
     const from = froms.size === 1 ? [...froms][0] : '';
     if (total && un / total >= 0.5 && from && from !== l.code && spec.locales.some(x => x.code === from)) fallbackLang.set(l.code, from);
   }
-  const effectiveDefault = fallbackLang.get(spec.defaultLocale) || spec.defaultLocale;
+  let effectiveDefault = fallbackLang.get(spec.defaultLocale) || spec.defaultLocale;
+  // round 21: a locale published in English for now is built but not linked: the switcher, hreflang, the sitemap and
+  // the site root leave it out until its text is translated (hiddenLocalesOf)
+  const hidden = hiddenLocalesOf(spec);
+  const isHidden = code => hidden.has(String(code).toLowerCase());
+  const shownLocales = spec.locales.filter(l => !isHidden(l.code));
+  if (isHidden(effectiveDefault)) effectiveDefault = shownLocales[0].code;
   // the site root is the default-locale home (the source-language home when the default is a fallback), canonical to /<that>/
   const rootOf = pages.find(x => x.page.home && x.lang === effectiveDefault);
 
@@ -1146,7 +1163,8 @@ function render(spec, ctx) {
     const ogSrc = ogImg && images.get(typeof ogImg === 'string' ? ogImg : ogImg.src);
     const ogAlt = ogImg ? t(ogImg.alt, lang) : '';
     const fb = fallbackLang.get(lang);
-    const alternates = spec.locales.map(l => ({ lang: l.tag || l.code, href: abs(pagePath(p, l.code)) }));
+    const linkLocales = spec.locales.filter(l => !isHidden(l.code) || l.code === lang);
+    const alternates = linkLocales.map(l => ({ lang: l.tag || l.code, href: abs(pagePath(p, l.code)) }));
     const navPages = spec.pages.filter(x => x.nav !== false);
     const contact = spec.contact || {};
     const sameAs = (spec.social || []).map(s => s.url);
@@ -1225,7 +1243,7 @@ function render(spec, ctx) {
       `<meta property="og:type" content="website">`, `<meta property="og:site_name" content="${esc(brandName)}">`,
       `<meta property="og:title" content="${esc(p.home ? brandName : title)}">`, `<meta property="og:description" content="${esc(description)}">`,
       `<meta property="og:url" content="${esc(canonical)}">`, `<meta property="og:locale" content="${esc(loc.og)}">`,
-      ...spec.locales.filter(l => l.code !== lang).map(l => `<meta property="og:locale:alternate" content="${esc(l.og)}">`),
+      ...linkLocales.filter(l => l.code !== lang).map(l => `<meta property="og:locale:alternate" content="${esc(l.og)}">`),
       ...(ogSrc ? [`<meta property="og:image" content="${esc(abs(ogSrc.og))}">`, '<meta property="og:image:width" content="1200">', '<meta property="og:image:height" content="630">', `<meta property="og:image:alt" content="${esc(ogAlt)}">`] : []),
       `<meta name="twitter:card" content="${ogSrc ? 'summary_large_image' : 'summary'}">`, `<meta name="twitter:title" content="${esc(p.home ? brandName : title)}">`, `<meta name="twitter:description" content="${esc(description)}">`,
       ...(ogSrc ? [`<meta name="twitter:image" content="${esc(abs(ogSrc.og))}">`, `<meta name="twitter:image:alt" content="${esc(ogAlt)}">`] : []),
@@ -1245,7 +1263,7 @@ function render(spec, ctx) {
     // ---- header
     const navItems = navPages.map(x => `<li><a href="${esc(rel(pagePath(x, lang)))}"${x === p ? ' aria-current="page"' : ''}>${esc(t(x.navLabel || x.title, lang))}</a></li>`).join('');
     // compact language switcher: the visible code starts the accessible name (2.5.3 label in name), the full name follows
-    const langItems = spec.locales.length > 1 ? `<nav class="langs" aria-label="${esc(ui.langNav)}"><ul>${spec.locales.map(l => `<li><a href="${esc(rel(pagePath(p, l.code)))}" hreflang="${l.tag || l.code}" lang="${l.tag || l.code}"${l.code === lang ? ' aria-current="true"' : ''}>${esc(langCode(l))}<span class="sr"> ${esc(l.name)}</span></a></li>`).join('')}</ul></nav>` : '';
+    const langItems = linkLocales.length > 1 ? `<nav class="langs" aria-label="${esc(ui.langNav)}"><ul>${linkLocales.map(l => `<li><a href="${esc(rel(pagePath(p, l.code)))}" hreflang="${l.tag || l.code}" lang="${l.tag || l.code}"${l.code === lang ? ' aria-current="true"' : ''}>${esc(langCode(l))}<span class="sr"> ${esc(l.name)}</span></a></li>`).join('')}</ul></nav>` : '';
     const bookHref = bookingPage ? rel(pagePath(bookingPage, lang)) + '#' + bookingSec.id : null;
     const header = `<a class="skip" href="#main">${esc(ui.skip)}</a>
 <header class="site-header" data-collapse-at="${ctx.collapseAt || 0}"><div class="wrap bar"><a class="brand" href="${esc(rel(pagePath(spec.pages[0], lang)))}"><b>${esc(brandName)}</b>${brand.subline ? `<span>${esc(t(brand.subline, lang))}</span>` : ''}</a>
@@ -1410,7 +1428,7 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           const primary = String(spec.primaryCountry || '').toLowerCase();
           const primaryAttr = primary && tableCcs.has(primary.toUpperCase()) ? ` data-primary="${esc(primary)}" data-primary-msg="${esc(ui.zipPrimary)}" data-primary-other="${esc(ui.zipPrimaryOther)}"` : '';
           const nearExtra = tbl?.national ? `${primaryAttr} data-fit="${esc(tbl.pattern)}" data-name="${esc(regionIn(tbl.cc))}" data-ambiguous="${esc(ui.zipAmbiguous)}"${formats.length ? ` data-formats="${esc(JSON.stringify(formats))}"` : ''}${tbl.veh ? ` data-veh="${esc(tbl.veh)}"` : ''}${tbl.lo ? ` data-lo="${esc(tbl.lo)}" data-hi="${esc(tbl.hi)}"` : ''}${moreTables ? ` data-more="${esc(JSON.stringify(moreTables))}"` : ''}` : '';
-          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(visitorPattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}${nearExtra}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha || moreTables?.some(m => m.alpha) ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="16" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : nearAreas;
+          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(visitorPattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}${nearExtra}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${postcodeHasLetters(s.items, tbl, moreTables) ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="16" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : nearAreas;
           const controls = filters || near ? `${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
           const items = s.items.map(c => {
             const a = c.address, name = t(c.name, lang);
@@ -1562,7 +1580,7 @@ ${footer}
 
   // ---- 404 (served at any depth by hosts, so links are root-absolute under basePath)
   const base = (spec.basePath || '/').replace(/\/?$/, '/');
-  const nf = spec.locales.map(l => ({ l, ui: L(l.code) }));
+  const nf = shownLocales.map(l => ({ l, ui: L(l.code) }));
   const notFound = `<!doctype html>
 <html lang="${langTag(effectiveDefault)}" dir="${spec.locales.find(l => l.code === effectiveDefault)?.dir || 'ltr'}">
 <head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${esc(ctx.csp)}"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(nf[0].ui.notFound)} — ${esc(t(brand.name, spec.defaultLocale))}</title><meta name="robots" content="noindex"><meta name="description" content="${esc(nf[0].ui.notFoundText)}"><style>${ctx.css}</style></head>
@@ -1572,7 +1590,7 @@ ${footer}
   // ---- sitemap with hreflang alternates
   const today = new Date().toISOString().slice(0, 10);
   const urls = [];
-  for (const p of spec.pages) for (const l of spec.locales) urls.push(`<url><loc>${esc(abs(pagePath(p, l.code)))}</loc><lastmod>${today}</lastmod>${spec.locales.map(o => `<xhtml:link rel="alternate" hreflang="${o.tag || o.code}" href="${esc(abs(pagePath(p, o.code)))}"/>`).join('')}<xhtml:link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, effectiveDefault)))}"/></url>`);
+  for (const p of spec.pages) for (const l of shownLocales) urls.push(`<url><loc>${esc(abs(pagePath(p, l.code)))}</loc><lastmod>${today}</lastmod>${shownLocales.map(o => `<xhtml:link rel="alternate" hreflang="${o.tag || o.code}" href="${esc(abs(pagePath(p, o.code)))}"/>`).join('')}<xhtml:link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, effectiveDefault)))}"/></url>`);
   const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${urls.join('\n')}\n</urlset>\n`;
   const robots = spec.noindex ? `User-agent: *\nDisallow: /\n` : `User-agent: *\nAllow: /\n\nSitemap: ${spec.baseUrl}/sitemap.xml\n`;
 
@@ -1674,7 +1692,7 @@ export const CLAIMS = {
   'svc:lab': /\b(lab tests?|laboratory|analyses|analisis clinicos)\b/u,
   'svc:vaccines': /\b(vaccinations?|vaccines?|vacunas?)\b/u,
 };
-const CLAIM_SKIP = new Set(['mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social', 'emergency', 'machineTranslationLater']);
+const CLAIM_SKIP = new Set(['englishForNow', 'mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social', 'emergency', 'machineTranslationLater']);
 const foldClaim = t => String(t).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[’]/g, "'");
 /** The claim keys a piece of text makes. */
 export function claimsIn(text) {
@@ -1714,6 +1732,28 @@ export function emergencyCheckOf(spec) {
   });
   return checkEmergencyNumber(em.given, countries.length ? countries : [spec.contact?.address?.country], { override: em.override === true });
 }
+/**
+ * Round 21: the locales the owner chose to publish in English for now (Site CMS "Publish in English for now", recorded
+ * with who and when in spec.englishForNow = { <code>: { by, at } }). Their untranslated text does not block publishing.
+ */
+export function englishForNowOf(spec) {
+  const e = spec?.englishForNow;
+  return new Set((isObj(e) ? Object.keys(e) : Array.isArray(e) ? e : []).map(x => String(x).toLowerCase()));
+}
+/**
+ * Round 21: the English-for-now locales that still have English text in them (untranslated strings or an English
+ * interface). Their pages are built, but no other page links to them: the language switcher, hreflang, the sitemap and
+ * the site root leave them out until they are translated. Never every locale.
+ */
+export function hiddenLocalesOf(spec) {
+  const now = englishForNowOf(spec);
+  if (!now.size) return new Set();
+  const codes = (spec.locales || []).map(l => String(typeof l === 'string' ? l : l.code).toLowerCase());
+  const open = new Set(Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation.map(x => String(x).toLowerCase()) : []);
+  eachLocalised(spec, new Set(codes), v => { for (const c of codes) if (now.has(c) && isUntranslated(v[c])) open.add(c); });
+  const hidden = new Set(codes.filter(c => now.has(c) && open.has(c)));
+  return hidden.size >= codes.length ? new Set() : hidden;
+}
 export function publishProblems(spec, loc) { return publishIssues(spec, loc).map(x => x.detail); }
 /**
  * Round 20: the same problems for the site owner. Each is { message, detail }: message is the plain sentence the Site CMS
@@ -1727,15 +1767,23 @@ const listEn = (xs, type = 'conjunction') => { try { return new Intl.ListFormat(
 const quoteList = (xs, n = 4) => `${xs.slice(0, n).map(x => `"${x}"`).join(', ')}${xs.length > n ? ` and ${xs.length - n} more` : ''}`;
 function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.locales?.length ? spec.locales : ['en']).map(l => (typeof l === 'string' ? { code: l.toLowerCase() } : { ...l, code: String(l.code).toLowerCase() })) })) {
   const out = [];
-  const add = (detail, message) => out.push({ message, detail });
+  // round 21: each problem says what kind it is (kind, plus the locale, field, key or path it is about), so the Site CMS
+  // can put a button beside it that opens the control which fixes it (R21: three refusals pointed at no control at all)
+  const add = (detail, message, extra = {}) => out.push({ message, detail, ...extra });
+  const englishNow = englishForNowOf(spec);
   // round 19: the same sample field on many items of one list (R19: opening hours on each of 60 clinics gave 66
   // near-identical lines) is one line per field, naming every item; the Review list confirms them together
   const { groups, single } = groupPlaceholders(placeholderList(spec));
   const fieldWords = fs => listEn(fs.map(f => (FIELD_LABEL[f] || f).replace(/ \(.*\)$/, '')));
+  // round 21 (R21: "the all details is a sample"): "all details" reads "all the details are samples"
+  const allWords = fs => (fs.length === 1 && fs[0] === '*');
   for (const x of single) add(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`,
-    `${x.label ? `"${x.label}": the ` : 'The '}${fieldWords(x.fields)} ${x.fields.length > 1 ? 'are samples' : 'is a sample'} we filled in. Change ${x.fields.length > 1 ? 'them' : 'it'}, or press Confirm in the Review list if ${x.fields.length > 1 ? 'they are' : 'it is'} true for your business.`);
+    allWords(x.fields) ? `${x.label ? `"${x.label}": all the details are samples` : 'All the details here are samples'} we filled in. Change them, or press Confirm in the Review list if they are true for your business.`
+      : `${x.label ? `"${x.label}": the ` : 'The '}${fieldWords(x.fields)} ${x.fields.length > 1 ? 'are samples' : 'is a sample'} we filled in. Change ${x.fields.length > 1 ? 'them' : 'it'}, or press Confirm in the Review list if ${x.fields.length > 1 ? 'they are' : 'it is'} true for your business.`,
+    { kind: 'placeholder', path: x.path, fields: x.fields });
   for (const g of groups) add(`${g.list}: ${FIELD_LABEL[g.field] || g.field} is a sample value the brief did not give on ${g.items.length} items (${g.items.map(x => x.label || x.path).join(', ')}). Fix: edit them in the Site CMS, or press "Confirm all" on that line of the Review list if the sample is true for every one of them.`,
-    `The ${fieldWords([g.field])} of ${g.items.length} items (${quoteList(g.items.map(x => x.label || 'an item'))}) are samples we filled in. Change them, or press "Confirm all" in the Review list if they are true for every one of them.`);
+    `The ${fieldWords([g.field])} of ${g.items.length} items (${quoteList(g.items.map(x => x.label || 'an item'))}) are samples we filled in. Change them, or press "Confirm all" in the Review list if they are true for every one of them.`,
+    { kind: 'placeholder', group: true, list: g.list, field: g.field });
   // round 18: a served locale whose STARTER copy (site-starter-i18n.js) is still English is named with the exact count
   // and every starter key (R18: a Turkish clinic previewed 149 [EN] runs). The brief can opt into publishing them in the
   // source language until the model pool translates them (machineTranslationLater: true); the brief's own text is
@@ -1747,16 +1795,22 @@ function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.loca
     if (key) { if (!starterBy.has(u.locale)) starterBy.set(u.locale, []); starterBy.get(u.locale).push(key); continue; }
     const k = `${u.locale}|${u.from || '?'}`; if (!byLoc.has(k)) byLoc.set(k, []); byLoc.get(k).push(u.path);
   }
+  // round 21: a locale the owner chose to publish in English for now (Site CMS, recorded as their word) waits for no
+  // translation: its pages go live with the English text marked lang="en", hidden from the language switcher
   if (!later) for (const [l, keys] of starterBy) {
+    if (englishNow.has(l)) continue;
     const n = new Map(); for (const k of keys) n.set(k, (n.get(k) || 0) + 1);
     const list = [...n].sort((a, b) => a[0].localeCompare(b[0])).map(([k, c]) => (c > 1 ? `${k} ×${c}` : k));
     add(`locale "${l}": ${keys.length} untranslated starter string(s) are still English on the "${l}" pages (no "${l}" starter copy). Starter keys (${n.size}): ${list.join(', ')}. Fix: add "${l}" lines for these keys to server/media/site-starter-i18n-*.js, or type the ${l} text for each in the Site CMS, or start the model pool and rebuild; or set machineTranslationLater: true in the brief to publish them in English until they are translated.`,
-      `The ${langNameEn(l)} pages still show ${keys.length} English phrase${keys.length > 1 ? 's' : ''} from our starter text. Type the ${langNameEn(l)} wording for each in the editor, or ask us to publish ${keys.length > 1 ? 'them' : 'it'} in English until ${keys.length > 1 ? 'they are' : 'it is'} translated.`);
+      `The ${langNameEn(l)} pages still show ${keys.length} English phrase${keys.length > 1 ? 's' : ''} from our starter text. Type the ${langNameEn(l)} wording in the editor or fill them all at once with a translation file, or choose "Publish in English for now" for ${langNameEn(l)}.`,
+      { kind: 'translate', locale: l, starter: true, count: keys.length });
   }
   for (const [k, paths] of byLoc) {
     const [l, from] = k.split('|');
+    if (englishNow.has(l)) continue;
     add(`${paths.length} string(s) have no "${l}" text yet and are shown in "${from}" (no model was available to translate them): ${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ', …' : ''}. Fix: type the ${l} text for each in the Site CMS (Review list → edit), or start the model pool (Ollama on 127.0.0.1:11434) and rebuild the site from its brief so translateSpec fills them (marked needsReview).`,
-      `${paths.length} text${paths.length > 1 ? 's have' : ' has'} no ${langNameEn(l)} version yet and ${paths.length > 1 ? 'are' : 'is'} shown in ${from && from !== '?' ? langNameEn(from) : 'another language'}. Type the ${langNameEn(l)} text for ${paths.length > 1 ? 'each' : 'it'} in the editor (${paths.length > 1 ? 'each one is' : 'it is'} in the Review list).`);
+      `${paths.length} text${paths.length > 1 ? 's have' : ' has'} no ${langNameEn(l)} version yet and ${paths.length > 1 ? 'are' : 'is'} shown in ${from && from !== '?' ? langNameEn(from) : 'another language'}. Type the ${langNameEn(l)} text for ${paths.length > 1 ? 'each' : 'it'} in the Review list or with a translation file, or choose "Publish in English for now" for ${langNameEn(l)}.`,
+      { kind: 'translate', locale: l, count: paths.length, paths: paths.slice(0, 50) });
   }
   // round 18: an emergency number the country table contradicts (R18: 117 for the Philippines, which use 911)
   // round 18 review: re-run on the clinics the spec has now (a CMS edit may have added one in another country); a
@@ -1768,32 +1822,43 @@ function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.loca
     const fix = `Fix: correct emergencyNumber or the clinic countries in the brief (ISO codes such as PH, DE), or, if the owner confirms "${em.given}" is right for this business, set emergencyNumberOverride: true in the brief.`;
     // round 20: a number that is not plain digits (R20: "*101" would have been printed as the number to call)
     if (em.badFormat) add(`emergency number "${em.given}" (brief emergencyNumber) must be written in plain digits, with an optional leading + (for example 101); "*", "#", dashes, letters and other scripts' digits are refused because the site prints it as the number to call. Fix: correct emergencyNumber in the brief (an override does not lift this).`,
-      `The emergency number "${em.given}" must be written in digits only (a + in front is fine), for example ${Object.values(em.expected || {})[0]?.[0] || '112'}. Visitors are told to call exactly what is written. Correct it in the editor.`);
+      `The emergency number "${em.given}" must be written in digits only (a + in front is fine), for example ${Object.values(em.expected || {})[0]?.[0] || '112'}. Visitors are told to call exactly what is written. Correct it under Emergency number.`,
+      { kind: 'emergency', reason: 'badFormat', given: em.given });
     // round 20 review: a country code that is not a clinic country's ("+44 999" on a South African site)
     if (em.wrongCountryCode?.length) {
       const own = Object.entries(em.dialCodes || {}).map(([c, d]) => `${region(c)} (+${d})`);
       add(`emergency number "${em.given}" (brief emergencyNumber) starts with the country code ${em.wrongCountryCode.join(', ')}, which is not the calling code of ${Object.keys(em.dialCodes || {}).join(', ') || 'the clinic countries'}${own.length ? ` (${own.join(', ')})` : ''}. Fix: write the local number, or use the clinic country's code (an override does not lift this).`,
-        `The emergency number "${em.given}" starts with the country code ${em.wrongCountryCode.join(', ')}, which is not the code for ${own.length ? listEn(own) : 'the country of your clinics'}. Write the number as people dial it there (for example ${Object.values(em.expected || {})[0]?.[0] || '112'}), or use the right country code. Correct it in the editor.`);
+        `The emergency number "${em.given}" starts with the country code ${em.wrongCountryCode.join(', ')}, which is not the code for ${own.length ? listEn(own) : 'the country of your clinics'}. Write the number as people dial it there (for example ${Object.values(em.expected || {})[0]?.[0] || '112'}), or use the right country code. Correct it under Emergency number.`,
+        { kind: 'emergency', reason: 'wrongCountryCode', given: em.given });
     }
     if (em.unresolved.length || em.unknown.length) add(`emergency number cannot be checked: ${[...em.unresolved.map(r => (r === '(no country)' ? 'a clinic has no country' : `clinic country "${r}" is not a country we can resolve`)), ...em.unknown.map(c => `${c} (${region(c)}) has no entry in the emergency number table`)].join('; ')}. The brief gives "${em.given}" (brief emergencyNumber). ${fix}`,
-      `We cannot check the emergency number "${em.given}": ${listEn([...em.unresolved.map(r => (r === '(no country)' ? 'a clinic has no country' : `we do not recognise the country "${r}"`)), ...em.unknown.map(c => `we have no emergency number on file for ${region(c)}`)])}. Give each clinic its country, or confirm that "${em.given}" is right for your business.`);
+      `We cannot check the emergency number "${em.given}": ${listEn([...em.unresolved.map(r => (r === '(no country)' ? 'a clinic has no country' : `we do not recognise the country "${r}"`)), ...em.unknown.map(c => `we have no emergency number on file for ${region(c)}`)])}. Give each clinic its country, or confirm under Emergency number that "${em.given}" is right for your business.`,
+      { kind: 'emergency', reason: 'unchecked', given: em.given });
     if (em.mismatch) {
       const exp = Object.entries(em.expected || {}).map(([c, nums]) => `${c} (${region(c)}): ${nums.join(' or ')}`).join('; ');
       add(`emergency number "${em.given}" (brief emergencyNumber) is not a listed emergency number for ${(em.wrongFor?.length ? em.wrongFor : Object.keys(em.expected || {})).join(', ')}${em.unlisted?.length ? ` (${em.unlisted.join(', ')} is not listed for any clinic country)` : ''}; the table says ${exp}. ${fix}`,
-        `The emergency number "${em.given}" does not match the number we have for ${listEn(Object.entries(em.expected || {}).map(([c, nums]) => `${region(c)} (${listEn(nums, 'disjunction')})`))}. Correct it, or confirm that "${em.given}" is right for your business.`);
+        `The emergency number "${em.given}" does not match the number we have for ${listEn(Object.entries(em.expected || {}).map(([c, nums]) => `${region(c)} (${listEn(nums, 'disjunction')})`))}. Correct it under Emergency number, or confirm there that "${em.given}" is right for your business.`,
+        { kind: 'emergency', reason: 'mismatch', given: em.given });
     }
   }
-  for (const c of claimProblems(spec)) { const said = /says "([^"]*)"/.exec(c)?.[1]; add(`claim not in the brief: ${c}`, `The site says "${said || 'something'}", which you did not tell us. Remove it, or confirm it is true for your business.`); }
+  // round 21: a claim carries its key, so "Confirm" in the Review list records it as the owner's word (claims.allowed)
+  for (const c of claimProblems(spec)) {
+    const said = /says "([^"]*)"/.exec(c)?.[1], key = /says "[^"]*" \(([^)]*)\)/.exec(c)?.[1]?.replace(/^service: /, 'svc:');
+    add(`claim not in the brief: ${c}`, `The site says "${said || 'something'}", which you did not tell us. Remove it, or press Confirm in the Review list if it is true for your business.`, { kind: 'claim', key: key || null, path: c.slice(0, c.indexOf(': says ')) });
+  }
   // round 19: a form on a public site posts only to a public https receiver (R19: https://127.0.0.1:8787/api/admin
   // published cleanly, so every visitor's browser would have sent patient details to its own loopback)
   for (const x of formTargets(spec)) {
     const why = publicUrlProblem(x.url, x.field);
-    if (why) add(`${why} (${x.where})`, `The ${x.field === 'bookingUrl' ? 'booking form' : 'appointment request form'} sends visitors' details to ${JSON.stringify(String(x.url ?? '').slice(0, 120))}, which is not a public secure (https) web address, so what visitors send would be lost or go to the wrong place. Enter the public https address of the service that receives them.`);
+    // round 21: the owner reads the real reason (R21: an https address on .example was called "not https")
+    if (why) add(`${why} (${x.where})`, `The ${x.field === 'bookingUrl' ? 'booking form' : 'appointment request form'} sends visitors' details to ${JSON.stringify(String(x.url ?? '').slice(0, 120))}, but ${publicUrlPlain(x.url) || 'that is not a public secure (https) web address'}. Enter the public https address of the service that receives them under ${x.field === 'bookingUrl' ? 'Booking address' : 'Request form address'}.`,
+      { kind: 'formUrl', field: x.field, url: String(x.url ?? '').slice(0, 300) });
   }
-  for (const l of Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []) add(`locale "${l}": the menu, buttons and form labels are English copies. Fix: add spec.ui.${l} with every key translated (UI_STRINGS.en lists them) and remove "${l}" from uiNeedsTranslation.`,
-    `The ${langNameEn(l)} pages still have their menu, buttons and form labels in English. Add the ${langNameEn(l)} wording for them before publishing.`);
+  for (const l of Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []) if (!englishNow.has(l)) add(`locale "${l}": the menu, buttons and form labels are English copies. Fix: add spec.ui.${l} with every key translated (UI_STRINGS.en lists them) and remove "${l}" from uiNeedsTranslation.`,
+    `The ${langNameEn(l)} pages still have their menu, buttons and form labels in English. Add the ${langNameEn(l)} wording for them (a translation file fills them all at once), or choose "Publish in English for now" for ${langNameEn(l)}.`,
+    { kind: 'ui', locale: l });
   // round 20: a bidirectional control character in a name or title (a CMS edit or an imported spec; briefs are refused)
-  for (const f of bidiFields(spec)) add(`${f.path}: the ${f.key} contains the bidirectional control character ${f.ch}, which reverses or re-orders the text after it on every page (<title> included). Fix: retype it in the Site CMS without that character.`, bidiMessage(f, /^brand\.name/.test(f.path) ? 'business name' : null));
+  for (const f of bidiFields(spec)) add(`${f.path}: the ${f.key} contains the bidirectional control character ${f.ch}, which reverses or re-orders the text after it on every page (<title> included). Fix: retype it in the Site CMS without that character.`, bidiMessage(f, /^brand\.name/.test(f.path) ? 'business name' : null), { kind: 'bidi', path: f.path, key: f.key });
   // round 20: the four languages whose interface and starter text the builder wrote (site-ui-strings.js
   // BUILDER_WRITTEN_LOCALES) go live only after the owner confirms a native speaker has read them
   const confirmed = new Set((Array.isArray(spec.nativeReviewConfirmed) ? spec.nativeReviewConfirmed : []).map(x => String(x).toLowerCase()));
@@ -1801,7 +1866,8 @@ function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.loca
     const base = l.split('-')[0];
     if (!BUILDER_WRITTEN_LOCALES.includes(base) || confirmed.has(l) || confirmed.has(base)) continue;
     add(`locale "${l}": the ${base} interface and starter text were written by the builder; native review recommended. Fix: have a native ${langNameEn(base)} speaker read the ${l} pages, then confirm it in the Site CMS Review list (or set nativeReviewConfirmed: ["${base}"] in the brief).`,
-      `The ${langNameEn(base)} wording on your site was written by our site builder, not by a native speaker. Ask a native speaker of ${langNameEn(base)} to read those pages, then press Confirm in the Review list.`);
+      `The ${langNameEn(base)} wording on your site was written by our site builder, not by a native speaker. Ask a native speaker of ${langNameEn(base)} to read those pages, then press Confirm in the Review list.`,
+      { kind: 'native', locale: base });
   }
   return out;
 }
