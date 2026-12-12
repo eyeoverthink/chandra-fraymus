@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { prepare, lineIndex, matching, splitArgs, statementEnd, enclosingBlockEnds, shannonEntropy } from './lexer.js';
 import { likelySafe, maskSecrets, SECRET_RULE_IDS } from './tier.js';
 import { buildAuthModel, gateBehaviour } from './auth-model.js';
+import { ROUTE_OBJ_NAME } from './router-graph.js';
 export { SECRET_RULE_IDS };
 
 // Sink names live in data (sinks.json), not in this file's source text.
@@ -157,13 +158,63 @@ function escaperStatic(body, tables) {
  * Per file: name -> sanitizer family, resolving user-defined sanitize*() / escape*() through this file and the
  * cross-file definition index. Unknown or identity bodies return null (never a sanitizer).
  */
+// ---------- numeric wrappers (round 20, second pass, ruling 3) ----------
+// A function whose every return is a number (a numeric cast of anything, +x, x | 0, a literal, or a value checked with
+// Number.isInteger / isFinite / typeof === 'number' before it is returned) hands a number to the sink, whatever the
+// request sent: it is a sanitizer for SQL (and any string context), also when it lives in another package.
+const NUM_CAST = /^(?:Number|parseInt|parseFloat|Number\.parseInt|Number\.parseFloat|Math\.(?:trunc|floor|ceil|round|abs|min|max))$/;
+const numericCache = new Map();
+function numericExpr(e0, nums, depth = 0) {
+  let e = String(e0).trim().replace(/;\s*$/, '').trim();
+  if (depth > 4 || !e) return false;
+  if (e.startsWith('(') && matching(e, 0) === e.length - 1) return numericExpr(e.slice(1, -1), nums, depth + 1);
+  if (nums.has(e) || /^-?\d+(?:\.\d+)?$/.test(e)) return true;
+  if (/^\+\s*[A-Za-z_$][\w$.]*$/.test(e) || /^~~\s*[A-Za-z_$][\w$.]*$/.test(e) || /^[A-Za-z_$][\w$.]*\s*\|\s*0$/.test(e)) return true;
+  const c = e.match(/^((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*\(/);
+  if (c && NUM_CAST.test(c[1])) { const open = c[0].length - 1; return matching(e, open) === e.length - 1; }
+  return false;
+}
+function numericBody(params, body0) {
+  const p = String(params || '').split(',')[0].replace(/[=:].*$/s, '').trim().replace(/^\(|\)$/g, '').trim();
+  const body = String(body0 || '').trim();
+  if (!/^[A-Za-z_$][\w$]*$/.test(p) || body.length > 3000) return false;
+  const key = `${p}\u0000${body}`;
+  if (numericCache.has(key)) return numericCache.get(key);
+  let out = false;
+  if (!body.startsWith('{')) out = numericExpr(body, new Set());
+  else {
+    const { flat, code } = prepare(body);
+    const nums = new Set();
+    for (const m of flat.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=([^;\n]+)/g)) if (numericExpr(code.slice(m.index + m[0].length - m[2].length, m.index + m[0].length), nums)) nums.add(m[1]);
+    // `if (!Number.isInteger(v)) throw ...` / `if (typeof v !== 'number') throw ...`: v is a number afterwards
+    for (const m of code.matchAll(/\bif\s*\(\s*(?:!\s*Number\.(?:isInteger|isFinite|isSafeInteger)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)|typeof\s+([A-Za-z_$][\w$]*)\s*!==?\s*['"]number['"]|Number\.isNaN\s*\(\s*([A-Za-z_$][\w$]*)\s*\))\s*\)\s*(?:\{\s*)?throw\b/g)) nums.add(m[1] || m[2] || m[3]);
+    const rets = [...flat.matchAll(/\breturn\b/g)].map(r => code.slice(r.index + 6, statementEnd(flat, r.index + 6)));
+    out = rets.length > 0 && rets.every(r => numericExpr(r, nums));
+  }
+  if (numericCache.size > 5000) numericCache.clear();
+  numericCache.set(key, out);
+  return out;
+}
+
 function makeSanitizerClassifier(code, flat, model, relPath) {
   const cache = new Map();
+  // functions defined in this file (one pass), so the numeric-wrapper check below only looks up names that exist here
+  // round 20 (second pass): local definitions are indexed in one pass (a regex per name was 10% of a monorepo scan)
+  let localMap = null;
+  const localIndex = () => {
+    if (localMap) return localMap;
+    localMap = new Map();
+    for (const m of flat.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\s*\(([^)]*)\)|\(([^)]*)\)\s*=>|([A-Za-z_$][\w$]*)\s*=>)\s*/g)) {
+      const nm = m[1] || m[3];
+      if (!localMap.has(nm) || m[1]) localMap.set(nm, m);
+    }
+    return localMap;
+  };
+  const localFns = { has: (n) => localIndex().has(n) };
   const localDef = (name) => {
-    const esc = name.replace(/\$/g, '\\$');
-    const m = new RegExp(`\\bfunction\\s+${esc}\\s*\\(([^)]*)\\)\\s*\\{`).exec(flat) || new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*=\\s*(?:async\\s*)?(?:function\\s*\\(([^)]*)\\)|\\(([^)]*)\\)\\s*=>|([A-Za-z_$][\\w$]*)\\s*=>)\\s*`).exec(flat);
+    const m = localIndex().get(name);
     if (!m) return null;
-    const params = m[1] ?? m[2] ?? m[3] ?? '';
+    const params = m[2] ?? m[4] ?? m[5] ?? m[6] ?? '';
     const s = m.index + m[0].length;
     const bodyStart = flat[s - 1] === '{' ? s - 1 : flat[s] === '{' ? s : s;
     if (flat[bodyStart] === '{') { const c = matching(flat, bodyStart); return { params, body: code.slice(bodyStart, c < 0 ? flat.length : c + 1) }; }
@@ -172,8 +223,15 @@ function makeSanitizerClassifier(code, flat, model, relPath) {
   const classify = (name, depth = 0) => {
     if (cache.has(name)) return cache.get(name);
     cache.set(name, null);
-    // only known sanitizers and sanitizer-named functions are looked up (a plain helper never neutralises anything)
-    if (!knownSanitizer(name) && !SAN_NAMEISH.test(name)) return null;
+    // only known sanitizers and sanitizer-named functions are looked up (a plain helper never neutralises anything),
+    // except a numeric wrapper: a function (here or in another package) whose every return is a number
+    if (!knownSanitizer(name) && !SAN_NAMEISH.test(name)) {
+      if (name.includes('.') || /^(?:require|String|Boolean|JSON|Object|Array|Promise|Symbol|Date|Error|RegExp|Map|Set)$/.test(name)) return null;
+      const d = localFns.has(name) ? localDef(name) : (depth < 3 && model?.resolveName ? model.resolveName(name, relPath) : null);
+      const num = d && d.body != null && d.params != null && numericBody(d.params, d.body) ? { ctx: 'all', label: `${name}()${d.file && d.file !== relPath ? ` (${d.file})` : ''}, which returns a number on every path (a numeric cast)` } : null;
+      cache.set(name, num);
+      return num;
+    }
     let out = null;
     const local = !name.includes('.') ? localDef(name) : null;
     const d = local || (depth < 3 && model?.resolveName && !name.includes('.') ? model.resolveName(name, relPath) : null);
@@ -207,8 +265,11 @@ function makeSanitizerClassifier(code, flat, model, relPath) {
 const CALL_NAME_RE = /(?<![\w$.])((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*\(/g;
 
 /** Blank the sanitizer calls `strips(name)` accepts in flat[from, to). strips === null blanks nothing (the raw state). */
+// a unary plus in operand position: `= +x`, `(+x`, `, +x`, `return +x` (never the binary `a + b`)
+const UNARY_NUM = { test: (flat) => { for (let i = flat.indexOf('+'); i >= 0; i = flat.indexOf('+', i + 1)) { if (flat[i + 1] === '+' || flat[i - 1] === '+' || flat[i + 1] === '=') continue; let k = i + 1; while (flat[k] === ' ' || flat[k] === '\t') k++; if (!/[A-Za-z_$]/.test(flat[k] || '')) continue; let j = i - 1; while (j >= 0 && /\s/.test(flat[j])) j--; if (j < 0 || '=(,:?!&|'.includes(flat[j]) || (flat[j] === '+' && j < i - 1 && flat[j - 1] !== '+') || /\breturn$/.test(flat.slice(Math.max(0, j - 6), j + 1))) return true; } return false; } };
 function stripSafe(flat, from, to, strips) {
   let s = flat.slice(from, to);
+  if (strips && strips.unary) s = s.replace(/(^\s*|[=(,:?!&|]\s*|(?<!\+)\+\s+|\breturn\s+)\+\s*([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\[[^\]]*\])*)/g, (all, pre) => pre + ' '.repeat(all.length - pre.length));
   if (strips && (!strips.names || strips.names.some(n => s.includes(n)))) for (let guard = 0; guard < 20; guard++) {
     CALL_NAME_RE.lastIndex = 0; let m, hit = false;
     while ((m = CALL_NAME_RE.exec(s))) {
@@ -511,14 +572,16 @@ export function analyzeSource(relPath, text, opts = {}) {
   const callNames = new Set([...flat.matchAll(CALL_NAME_RE)].map(x => x[1]));
   const stripsIn = (ctx) => (name) => { const f = classify(name); return !!f && (f.ctx === 'all' || f.ctx.includes(ctx)); };
   const keys = new Map();
-  const namesFor = (ctx) => { if (!keys.has(ctx)) keys.set(ctx, ctx === 'raw' ? [] : [...callNames].filter(stripsIn(ctx)).sort()); return keys.get(ctx); };
+  // round 20 (second pass): unary plus (`const id = +req.query.id`) is a numeric cast too; '+' marks it in the strip set
+  const hasUnary = UNARY_NUM.test(flat);
+  const namesFor = (ctx) => { if (!keys.has(ctx)) keys.set(ctx, ctx === 'raw' ? [] : [...[...callNames].filter(stripsIn(ctx)).sort(), ...(hasUnary ? ['+'] : [])]); return keys.get(ctx); };
   const states = new Map();
   const state = (kind, ctx = 'generic') => {
     const names = namesFor(ctx);
     const k = `${kind}|${names.join(',')}`;
     if (!states.has(k)) {
       // no sanitizer of this context in the file: nothing to strip (the common case, and the cheap one)
-      const strips = names.length ? Object.assign(stripsIn(ctx), { names: names.map(n => n.split('.').pop()) }) : null;
+      const strips = names.length ? Object.assign(stripsIn(ctx), { names: names.map(n => n.split('.').pop()), unary: names.includes('+') }) : null;
       states.set(k, buildTaint(file, kind !== 'basic', { lookups: kind === 'path' ? 'all' : 'const', deadline, helperSpans, strips }));
     }
     return states.get(k);
@@ -912,6 +975,10 @@ export function analyzeSource(relPath, text, opts = {}) {
       push('tls/verification-disabled', m.index, /NODE_TLS/.test(m[0]) ? 'NODE_TLS_REJECT_UNAUTHORIZED=0 turns off certificate checks for every TLS connection this process makes: data in transit can be read or changed by anyone in the network path (164.312(e)(1)).' : 'TLS certificate verification is turned off for this connection: anyone in the network path can read or change the data (164.312(e)(1)).');
     }
   }
+  // round 20: a TLS context that accepts retired protocol versions (minVersion TLSv1 / TLSv1.1, SSLv3 / TLSv1 methods)
+  { const re = /\b(?:minVersion\s*:\s*(['"`])TLSv1(?:\.1)?\1|secureProtocol\s*:\s*(['"`])(?:SSLv2|SSLv3|TLSv1|TLSv1_1)_(?:client_|server_)?method\2)/g; let m;
+    while ((m = re.exec(code))) { if (!mask[m.index]) push('tls/weak-protocol', m.index, 'This TLS setting accepts TLS 1.0/1.1 (or SSL), which are retired and have known weaknesses: require TLS 1.2 or later (164.312(e)(1)).'); }
+  }
   { const re = new RegExp(`(?<![\\w$.])(?:${SINKS.ssrf.join('|')})\\s*\\(\\s*(['"\`])http://([^'"\`/\\s:?#]+)([^'"\`]*)|\\b(?:baseURL|baseUrl|url|uri|endpoint|href|target)\\s*:\\s*(['"\`])http://([^'"\`/\\s:?#]+)([^'"\`]*)`, 'g'); let m;
     while ((m = re.exec(code))) {
       if (mask[m.index]) continue;
@@ -1134,6 +1201,8 @@ export function analyzeSource(relPath, text, opts = {}) {
   });
   scan(/(?<![\w$.])(?:expressJwt|expressjwt|jwt)\s*\(\s*(?=[({a-zA-Z])/g, (m, c) => {
     if (/^jwt\s*\(/.test(m[0]) && !/secret/.test(code.slice(c.open, c.close))) return;
+    // round 20 (third pass): Hono's jwt() from hono/jwt verifies with one fixed algorithm (HS256 unless `alg` is set)
+    if (/^jwt\s*\(/.test(m[0]) && /['"]hono\/jwt['"]/.test(code)) return;
     if (!/algorithms/.test(code.slice(c.open, c.close))) push('jwt/no-algorithm-pin', m.index, 'express-jwt middleware without an algorithms list.');
   });
   // hard-coded secrets in calls
@@ -1151,12 +1220,27 @@ export function analyzeSource(relPath, text, opts = {}) {
 
   // round 19 (mono M6): request input passed to a function in ANOTHER scanned file (a workspace package, a helper module)
   // that hands it to a path / SQL / shell sink there; reported at the call, naming the file that holds the sink
+  // round 20 (third pass, REVIEW2 ruling 1): member calls into another module (`db.runRaw(x)` after
+  // `const db = require('@ws/db')`) are followed like plain names, through re-exports and further packages; a call into
+  // a module with a database sink that cannot be followed is reported (HIPAA (c)(1) then reads partially assessed)
   for (const cm of flat.matchAll(CALL_NAME_RE)) {
     const nm = cm[1];
-    if (mask[cm.index] || nm.includes('.') || /^(?:if|for|while|switch|return|function|typeof|catch|require|import|super|await)$/.test(nm)) continue;
-    const d = model.resolveName?.(nm, relPath);
-    if (!d || d.body == null || !d.file || d.file === relPath) continue;
-    const sinksOf = paramSinks(d); if (!sinksOf.length) continue;
+    if (mask[cm.index] || /^(?:if|for|while|switch|return|function|typeof|catch|require|import|super|await)$/.test(nm)) continue;
+    const parts = nm.split('.');
+    if (parts.length > 2) continue;
+    const d = parts.length === 2 ? model.resolveMember?.(nm, relPath) : model.resolveName?.(nm, relPath);
+    const imp = model.imports?.get(relPath)?.get(parts[0]);
+    if (!d || d.body == null || !d.file) {
+      // an import from a scanned module that holds a database sink, called with request input, that cannot be followed
+      // a driver or model method called directly (`pool.query`, `User.findOne`) is a sink the local rules already judge
+      if (imp?.file && model.sinkModule?.(imp.file) && opts.sinkUnresolved && !(parts.length === 2 && /^(?:query|execute|raw|queryRawUnsafe|\$queryRawUnsafe|\$executeRawUnsafe|prepare|exec|run|all|get|each|find\w*|update\w*|delete\w*|insert\w*|count\w*|aggregate|where|create|save|remove|destroy)$/.test(parts[1]))) {
+        const open = cm.index + cm[0].length - 1; const close = matching(flat, open);
+        if (close > 0 && splitArgs(flat, open + 1, close).some(a => tainted(a, cm.index, 'sql'))) opts.sinkUnresolved.push({ file: relPath, line: li.lineOf(cm.index), callee: nm, why: `${imp.file} holds a database sink, but ${nm} could not be followed to a function there` });
+      }
+      continue;
+    }
+    if (d.file === relPath) continue;
+    const sinksOf = paramSinks(d, model); if (!sinksOf.length) continue;
     const open = cm.index + cm[0].length - 1; const close = matching(flat, open); if (close < 0) continue;
     const args = splitArgs(flat, open + 1, close);
     for (const sk of sinksOf) {
@@ -1219,10 +1303,15 @@ const PARAM_SINKS = [
   ['cmd', /(?<![\w$.])(?:(?:child_process|childProcess|cp)\.)?(?:exec|execSync)\s*\(/g],
 ];
 const paramSinkCache = new Map();
-export function paramSinks(d) {
+const paramSinkByModel = new WeakMap();
+export function paramSinks(d, model = null, depth = 0) {
   if (!d || d.body == null || d.params == null || String(d.body).length > 50_000) return [];
-  const key = `${d.file}\u0000${d.at}\u0000${String(d.body).length}`;
-  if (paramSinkCache.has(key)) return paramSinkCache.get(key);
+  const key = `${d.file}\u0000${d.at}\u0000${String(d.body).length}\u0000${depth}`;
+  // round 20 (third pass): with a model, sinks are also followed through calls to other modules (a repository
+  // function in one package calling db.runRaw in another); those results depend on the repo, so they are cached per model
+  const cacheOf = model ? (paramSinkByModel.get(model) || (paramSinkByModel.set(model, new Map()), paramSinkByModel.get(model))) : paramSinkCache;
+  if (cacheOf.has(key)) return cacheOf.get(key);
+  cacheOf.set(key, []);
   const body = String(d.body); const { flat, code } = prepare(body);
   const params = String(d.params).split(',').map(x => x.trim().replace(/^\.\.\./, '').replace(/[=:?].*$/s, '').trim());
   const out = [];
@@ -1253,13 +1342,33 @@ export function paramSinks(d) {
         // the body checks the path or the name: containment, basename, an allow-list or a pattern test of the parameter
         if (kind === 'path' && (/\.startsWith\s*\(|path\.relative\s*\(|basename\s*\(|\b(?:isSafe|safe|isValid|valid|assert|check|ensure)\w*\s*\(/i.test(flat)
           || names.some(n => new RegExp(`\\.test\\s*\\(\\s*(?:String\\s*\\(\\s*)?${n.replace(/\$/g, '\\$')}\\b|\\.(?:includes|has)\\s*\\(\\s*${n.replace(/\$/g, '\\$')}\\s*\\)`).test(code)))) continue;
-        if (kind === 'sql' && !/\$\{|\+/.test(list[0] ? code.slice(list[0].start, list[0].end) : '')) continue;   // parameterised: no string building
+        // parameterised: no string building. Round 20 (r20-sec finding 3): a pass-through wrapper (`runQuery(sql) {
+        // return pool.query(sql) }`) hands the WHOLE query text to the driver: the caller's argument is the SQL, so
+        // the call site is judged (string built from request input there is the injection)
+        const sqlArg = list[0] ? code.slice(list[0].start, list[0].end).trim() : '';
+        if (kind === 'sql' && !/\$\{|\+/.test(sqlArg) && !names.includes(sqlArg)) continue;
         out.push({ index: i, kind, sink: m[0].replace(/\s*\($/, '') });
         break;
       }
     }
+    // calls in the body to a function in another module that sinks one of its parameters: the parameter flows on
+    if (model && depth < 3) for (const cm of flat.matchAll(CALL_NAME_RE)) {
+      const nm = cm[1]; const ps = nm.split('.'); if (ps.length > 2 || /^(?:if|for|while|switch|return|function|typeof|catch|require|import)$/.test(nm)) continue;
+      const callee = ps.length === 2 ? model.resolveMember?.(nm, d.file) : model.resolveName?.(nm, d.file);
+      if (!callee || callee.body == null || callee === d || (callee.file === d.file && callee.at === d.at)) continue;
+      const inner = paramSinks(callee, model, depth + 1); if (!inner.length) continue;
+      const close = matching(flat, cm.index + cm[0].length - 1); if (close < 0) continue;
+      const cargs = splitArgs(flat, cm.index + cm[0].length, close);
+      for (const sk of inner) {
+        const a = cargs[sk.index]; if (!a) continue;
+        const at = flat.slice(a.start, a.end);
+        if (!used(at)) continue;
+        if (out.some(o => o.index === i && o.kind === sk.kind)) continue;
+        out.push({ index: i, kind: sk.kind, sink: `${nm} -> ${sk.sink}` });
+      }
+    }
   });
-  paramSinkCache.set(key, out);
+  cacheOf.set(key, out);
   return out;
 }
 
@@ -1408,6 +1517,15 @@ export function analyzeConfig(relPath, text) {
 
 const PUBLIC_PATH = /(?:login|signin|sign-in|signup|sign-up|register|logout|reset|forgot|verify|callback|webhook|hook|oauth|token|health|ping|status|contact|subscribe|captcha|csrf|public|\.well-known|mcp|pair|ui\/session)/i;
 const ROUTE_RE = /(?<![\w$])(\w+)\.(post|put|patch|delete)\s*\(\s*(['"`])([^'"`]*)\3/g;
+// round 20 (r20-sec finding 2): reads of protected health records are access-control gaps too (164.312(a)(1))
+const ROUTE_ANY_RE = /(?<![\w$])(\w+)\.(post|put|patch|delete|get)\s*\(\s*(['"`])([^'"`]*)\3/g;
+const PHI_ROUTE = /(?:^|[/_-])(?:patients?|records?|ehr|emr|phi|medical|diagnos[ei]s|prescriptions?|medications?|lab-?results?|insurance|claims?|encounters?|clinical|immunizations?|allerg(?:y|ies)|vitals|mrn|ssn|health-?records?|appointments?|visits?)(?=$|[/_.-])/i;
+// round 20 (second pass): a handler that reads patient tables or models serves protected records whatever its path
+// round 20 (third pass): web frameworks this scanner has no route / hook model for, and route-like registrations
+export const UNMODELLED_FW = ['fastify', '@nestjs/common', '@nestjs/core', '@hapi/hapi', 'hapi', 'restify', '@feathersjs/feathers', '@feathersjs/express', 'h3', 'elysia', '@adonisjs/core', 'sails', '@loopback/rest', 'micro', 'next'];
+const UNMODELLED_FW_RE = /(?:require\s*\(\s*|\bfrom\s+|\bimport\s+)['"](fastify|@nestjs\/(?:common|core)|@hapi\/hapi|hapi|restify|@feathersjs\/feathers|h3|elysia|@adonisjs\/core|sails|@loopback\/rest)['"]/;
+const ROUTE_LIKE_RE = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*(get|post|put|patch|delete|del|all)\s*\(\s*(['"`])(\/[^'"`]*)\3\s*,/g;
+const PHI_DATA = /\b(?:FROM|JOIN)\s+["'`]?(?:\w+\.)?(?:patients?|appointments?|visits?|encounters?|medical_records?|records|diagnos[ei]s|prescriptions?|medications?|lab_?results?|claims?|charts?|clinical_notes?)\b|\b(?:Patient|Appointment|Encounter|MedicalRecord|Prescription|Diagnosis|LabResult|Visit)s?\s*\.\s*(?:find\w*|get\w*|query|all|where)\s*\(|\bprisma\s*\.\s*(?:patient|appointment|encounter|medicalRecord|prescription|diagnosis|labResult|visit)\b/;
 const USE_RE = /(?<![\w$])(\w+)\.(use|all)\s*\(/g;
 
 function pathToRegex(p) {
@@ -1418,27 +1536,11 @@ function pathToRegex(p) {
 function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file.js') {
   const { flat, code, mask } = file;
   const model = opts.auth || buildAuthModel(new Map([[relPath, code]]));
+  const graph = model.graph || null;
   const gate = (t) => model.gateOf(t, relPath);
-  const covered = []; // { re, from, why, byName }
+  // review r18: a router under any name (const r = Router(); new Router(); express.Router()) or an app (express())
+  const routerVars = new Set([...code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?:new\s+)?(?:(?:express|require\s*\(\s*['"](?:express|@koa\/router|koa-router)['"]\s*\))\s*\.\s*)?(?:Router\s*\(|express\s*\(\s*\))/g)].map(x => x[1]));
   let m;
-  USE_RE.lastIndex = 0;
-  while ((m = USE_RE.exec(flat))) {
-    if (mask[m.index]) continue;
-    const open = m.index + m[0].length - 1;
-    const close = matching(flat, open);
-    if (close < 0) continue;
-    const args = splitArgs(flat, open + 1, close);
-    if (!args.length) continue;
-    const firstText = code.slice(args[0].start, args[0].end).trim();
-    const pathLit = firstText.match(/^(['"`])([^'"`]*)\1$/);
-    const rest = (pathLit ? args.slice(1) : args).map(a => code.slice(a.start, a.end).trim());
-    const judged = rest.map(t => ({ t, ...gate(t) })).filter(j => j.gate);
-    if (!judged.length) continue;
-    const best = judged.find(j => j.known) || judged[0];
-    // a path-less use() covers every later route only when it is a real gate (by behaviour, or by a strict name for unseen code)
-    if (!pathLit && !best.known && !best.strictName) continue;
-    covered.push({ re: pathLit ? pathToRegex(pathLit[2].replace(/\/$/, '')) : /.*/, from: m.index, why: best.why, byName: !best.known });
-  }
   // A method + path with captcha-verifying MIDDLEWARE in one of its registrations is a public form (anonymous by
   // design, bot-gated). Express runs every registration of the same method and path in order, so the gate covers
   // the others. Review 2026-12-11 (held-out V5/V6): another method on the same path is not gated, and a handler body
@@ -1455,58 +1557,90 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const mws = splitArgs(flat, openIdx + 1, close).slice(1).map(a => code.slice(a.start, a.end).trim());
     if (mws.some(t => CAPTCHA_MW.test(t) && !FN_LIT.test(t))) captchaGated.add(`${m[2]} ${m[4]}`);
   }
-  const fileCov = model.coverage(relPath);
-  // review r18: a router under any name (const r = Router(); new Router(); express.Router()) or an app (express())
-  const routerVars = new Set([...code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+)?(?:(?:express|require\s*\(\s*['"](?:express|@koa\/router|koa-router)['"]\s*\))\s*\.\s*)?(?:Router\s*\(|express\s*\(\s*\))/g)].map(x => x[1]));
-  const globalGate = model.anyGlobalGate();
-  const prefixGates = model.prefixGates().filter(g => g.file !== relPath)
-    .concat((opts.repoAuthPrefixes || []).map(p => ({ prefix: p, file: 'another file', why: 'an authentication gate' })));
-  ROUTE_RE.lastIndex = 0;
-  while ((m = ROUTE_RE.exec(code))) {
+  const prefixGates = (opts.repoAuthPrefixes || []).map(p => ({ prefix: p, file: 'another file', why: 'an authentication gate' }));
+  // round 20 (second pass, REVIEW.md ruling 1): which objects are routers comes from the repo's router graph
+  const routeObj = (obj) => (graph && graph.isNode(relPath, obj)) || routerVars.has(obj) || ROUTE_OBJ_NAME.test(obj);
+  const unmodelled = (pos, why) => { if (opts.authUnmodelled) opts.authUnmodelled.push({ file: relPath, line: li.lineOf(pos), why }); };
+  // round 20 (third pass, REVIEW2 ruling 1): "no findings" is earned. A file that uses a web framework this scanner
+  // has no model for (Fastify, NestJS, hapi ...) reports every route-like registration as unmodelled, never as safe
+  // a route-like call: the last argument is a function (a handler), not a config object
+  const routeLike = (rm) => { const open = rm.index + rm[0].lastIndexOf('('); const close = matching(flat, open); if (close < 0) return false; const a = splitArgs(flat, open + 1, close); return a.length >= 2 && FN_LIT.test(code.slice(a[a.length - 1].start, a[a.length - 1].end).trim()); };
+  const fw = UNMODELLED_FW_RE.exec(code);
+  if (fw && !mask[fw.index + 1]) {
+    unmodelled(fw.index, `${fw[1]} is imported here: this scanner has no model of its routes or hooks, so access control is not assessed`);
+    for (const rm of code.matchAll(ROUTE_LIKE_RE)) if (!mask[rm.index] && routeLike(rm)) unmodelled(rm.index, `${rm[1]}.${rm[2]}('${rm[4]}') is a ${fw[1]} route: not modelled`);
+    for (const dm of code.matchAll(/@(?:Get|Post|Put|Patch|Delete|All)\s*\(/g)) if (!mask[dm.index]) unmodelled(dm.index, `${dm[0].slice(0, -1)} decorator route: not modelled`);
+    return;
+  }
+  // every endpoint: `obj.method('path', ...mw, handler)` and Express route chains `obj.route('path').get(...).post(...)`
+  const routes = [];
+  ROUTE_ANY_RE.lastIndex = 0;
+  while ((m = ROUTE_ANY_RE.exec(code))) {
     if (mask[m.index]) continue;
-    budgetCheck(opts.deadline);
-    const obj = m[1];
-    if (!routerVars.has(obj) && !/^(?:app|router|server|api|\w*Router|\w+App|route|routes|v\d)$/i.test(obj)) continue;
-    const openIdx = m.index + m[0].indexOf('(');
-    const close = matching(flat, openIdx);
-    if (close < 0) continue;
-    const args = splitArgs(flat, openIdx + 1, close);
-    if (!args[1]) continue;
-    // `${B}/:id` with `const B = '/api/x'` in this file is the path '/api/x/:id'
+    const openIdx = m.index + m[0].indexOf('('); const close = matching(flat, openIdx); if (close < 0) continue;
+    const args = splitArgs(flat, openIdx + 1, close); if (!args[1]) continue;
     const routePath = ((code.slice(args[0].start, args[0].end).match(/['"`]([^'"`]*)['"`]/) || [])[1] ?? '').replace(/\$\{([A-Za-z_$][\w$]*)\}/g, (all, id) => constString(code, id) ?? all);
-    const line = li.lineOf(m.index);
-    const isRouterObj = routerVars.has(obj) || /^(?:router|\w*Router|routes?)$/i.test(obj) || fileCov.state !== 'unknown';
-    const full = isRouterObj && fileCov.prefixes?.length ? `${fileCov.prefixes[0]}${routePath}`.replace(/\/{2,}/g, '/') : routePath;
-    const base = { ruleId: 'express/missing-auth', line, col: li.colOf(m.index), snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200) };
-    const msg = (extra = '') => `${m[2].toUpperCase()} ${full || '(dynamic path)'} writes data and no authentication gate is in its chain.${extra}`;
+    routes.push({ obj: m[1], method: m[2], pos: m.index, routePath, mws: args.slice(1, -1), handler: args[args.length - 1], close });
+  }
+  for (const rc of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*route\s*\(\s*(['"`])([^'"`]*)\2\s*\)/g)) {
+    if (mask[rc.index]) continue;
+    let k = rc.index + rc[0].length;
+    for (let guard = 0; guard < 12; guard++) {
+      const cm = flat.slice(k, k + 40).match(/^\s*\.\s*(get|post|put|patch|delete|all)\s*\(/);
+      if (!cm) break;
+      const open = k + cm[0].length - 1; const close = matching(flat, open); if (close < 0) break;
+      const args = splitArgs(flat, open + 1, close);
+      if (args.length) routes.push({ obj: rc[1], method: cm[1] === 'all' ? 'post' : cm[1], pos: k + cm[0].indexOf('.'), routePath: rc[3], mws: args.slice(0, -1), handler: args[args.length - 1], close });
+      k = close + 1;
+    }
+  }
+  // a route-like registration on a receiver no model covers (`svc.get('/x', (req, res) => ...)`): unmodelled
+  for (const rm of code.matchAll(ROUTE_LIKE_RE)) if (!mask[rm.index] && !routeObj(rm[1]) && routeLike(rm)) unmodelled(rm.index, `${rm[1]}.${rm[2]}('${rm[4]}', handler) looks like a route, but ${rm[1]} is not an app or router this scanner models`);
+  // objects that put a gate in the chain of at least one of their routes: an ungated read of one record (`/:id`)
+  // next to them is a gap too
+  const objGatesSome = new Set();
+  for (const r of routes) if (!objGatesSome.has(r.obj) && r.mws.some(a => gate(code.slice(a.start, a.end).trim()).gate)) objGatesSome.add(r.obj);
+  for (const r of routes) {
+    budgetCheck(opts.deadline);
+    const { obj, routePath, close } = r;
+    const method = r.method;
+    const isRead = method === 'get';
+    if (!routeObj(obj)) continue;
+    // how this endpoint is reached from the app root: gated | ungated | unknown | orphan (its mount was not found)
+    const st = graph ? graph.routeStatus(relPath, obj, routePath, r.pos) : { state: 'orphan', full: routePath };
+    const full = st.full || routePath;
+    const handlerText = code.slice(r.handler.start, close);
+    // a read is a gap only when it serves protected records: a patient-data path or query, or one record (`/:id`)
+    // next to routes or routers that need a login. Public pages, assets and listings stay out (no new noise).
+    if (isRead && !(PHI_ROUTE.test(full) || PHI_DATA.test(handlerText) || (/:[A-Za-z_$]/.test(routePath) && (objGatesSome.has(obj) || (graph && graph.siblingGated(relPath, obj)))))) continue;
+    if (opts.authStats) opts.authStats.endpoints++;
+    const line = li.lineOf(r.pos);
+    const base = { ruleId: 'express/missing-auth', line, col: li.colOf(r.pos), snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200) };
+    const msg = (extra = '') => `${method.toUpperCase()} ${full || '(dynamic path)'} ${isRead ? 'reads protected records' : 'writes data'} and no authentication gate is on its path from the app.${extra}`;
     const ls = (why, extra = '') => suppressed.push({ ...base, message: msg(extra), suppressedBecause: why });
     // 1. a gate in the route's own chain (every argument but the final handler)
-    const mws = args.slice(1, -1).map(a => code.slice(a.start, a.end).trim());
+    const mws = r.mws.map(a => code.slice(a.start, a.end).trim());
     const judged = mws.map(t => ({ t, ...gate(t) }));
-    const real = judged.find(j => j.gate && j.known);
-    if (real) continue;
-    const byName = judged.find(j => j.gate);
-    if (byName) continue;                                      // code not in the scanned folder: its name is all there is
+    if (judged.some(j => j.gate)) continue;                    // by behaviour, or by name for code not in the scanned folder
     const decoys = judged.filter(j => j.known && !j.gate && /auth|guard|protect|require|ensure|check|verify|session|token|login/i.test(j.t));
     const decoyNote = decoys.length ? ` ${decoys.map(d => d.why).join('; ')}.` : '';
-    // 2. a gate registered earlier in this file that covers the path
-    const cov = covered.find(c => c.from < m.index && c.re.test(routePath.replace(/\/$/, '')));
-    if (cov) continue;
-    // 3. the router file's mounts, followed across files
-    if (fileCov.state === 'gated') continue;
-    // 4. a prefix gate registered in another file (app.use('/api', gate) and this route under /api)
-    const pg = prefixGates.find(g => (full === g.prefix || full.startsWith(g.prefix.replace(/\/$/, '') + '/')));
-    // the full path (with any mount prefixes) is under a prefix another file gates: covered however it is mounted
-    if (pg) continue;
-    const mountNote = fileCov.state === 'ungated' ? ` The router is ${fileCov.why}.` : '';
-    // 5. the precision checks: listed, never dropped
-    const handlerText = code.slice(args[args.length - 1].start, close);
+    // 2. a gate on its own path from the app root: its router before it, the mount, or a parent before the mount
+    if (st.state === 'gated') continue;
+    if (prefixGates.some(g => full === g.prefix || full.startsWith(g.prefix.replace(/\/$/, '') + '/'))) continue;
+    // 3. a mount the scanner could not resolve, or a conditional gate: "auth unknown" (HIPAA reads it as not assessed)
+    const unknown = (why) => { if (opts.authUnknown) opts.authUnknown.push({ file: relPath, line, method: method.toUpperCase(), path: full, why }); };
+    if (st.state === 'unknown') { unknown(st.why); continue; }
+    // a read on a router whose mount is nowhere in the scanned code: whether a gate sits above it cannot be told
+    if (isRead && st.state === 'orphan' && graph) { unknown('its router is not mounted anywhere in the scanned files, so whether a gate sits above it cannot be told'); continue; }
+    if (st.state === 'orphan' && graph && graph.unresolved.length) { const u = graph.unresolved[0]; unknown(`its mount was not found, and ${graph.unresolved.length} mount site(s) could not be resolved (${u.why} at ${u.file}:${u.line})`); continue; }
+    const mountNote = st.state === 'ungated' ? ` It is ${st.mount || st.why}.` : '';
+    // 4. the precision checks: listed, never dropped
     const selfGate = FN_LIT.test(handlerText.trim()) ? gateBehaviour(handlerText) : null;
     if (selfGate) { ls(`the handler checks the caller itself: ${selfGate}`); continue; }
     if (PUBLIC_PATH.test(routePath)) { ls(`the path "${routePath}" looks public by its name (login, webhook, health, token, status ...): confirm it is meant to be anonymous`, decoyNote + mountNote); continue; }
-    if (captchaGated.has(`${m[2]} ${routePath}`) && !/:[A-Za-z_]/.test(routePath)) { ls(`${m[2].toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path`); continue; }
+    if (!isRead && captchaGated.has(`${method} ${routePath}`) && !/:[A-Za-z_]/.test(routePath)) { ls(`${method.toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path`); continue; }
     // a captcha stops bots, not strangers: a write to ONE resource (`/:id/email`) is not a public form (heldout2 V5)
-    if (isRouterObj && fileCov.state === 'unknown' && globalGate && !globalGate.byName) { ls(`this router's mount was not found in the scanned files; ${globalGate.file} registers a gate for every later route: ${globalGate.why}`); continue; }
+    if (st.state === 'orphan' && graph && graph.appGate && !graph.appGate.byName) { ls(`this router's mount was not found in the scanned files; ${graph.appGate.file} registers a gate on the app for every later route: ${graph.appGate.why}`); continue; }
     findings.push({ ...base, message: msg(decoyNote + mountNote) });
   }
 }

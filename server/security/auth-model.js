@@ -14,6 +14,7 @@
 //    imported file, through nested router.use(...) mounts, plus path-less gates registered earlier in the same file.
 import { prepare, matching, splitArgs, statementEnd } from './lexer.js';
 import { posix } from 'node:path';
+import { buildRouterGraph } from './router-graph.js';
 
 const IDENT = /^[A-Za-z_$][\w$]*$/;
 export const CRED_READ = /(?:cookies\??\.(?:token|session|sid|jwt|auth\w*)|cookies\[['"](?:token|session|sid|jwt|auth\w*)['"]\]|headers\??\.authorization\b|headers\[['"]authorization['"]\]|headers\[['"]x-api-key['"]\]|\.get\s*\(\s*['"](?:authorization|x-api-key)['"]\s*\)|\.header\s*\(\s*['"](?:authorization|x-api-key)['"]\s*\)|req\.(?:user|principal)\b|req\.session\??\.user\b|ctx\.state\.user\b|request\.user\b)/i;
@@ -79,6 +80,15 @@ function credentialGateImpl(body) {
     for (const m of cond.matchAll(/([A-Za-z_$][\w$.?]*)\s*===?\s*(?:null|undefined)\b/g)) if (isCred(m[1])) return true;
     return false;
   };
+  // round 20 (third pass): a credential compared with a server-held secret (`req.headers['x-api-key'] !==
+  // process.env.KEY`) is a check of WHO is calling; a presence test (`!req.headers['x-api-key']`) is not
+  const SECRET_REF = /^(?:process\.env(?:\.[A-Za-z_]\w*|\[\s*['"][^'"]+['"]\s*\])|(?:config|settings|cfg|env)\.[\w.]+|[A-Z][A-Z0-9_]{2,})$/;
+  const compares = (cond, op) => {
+    const mm = String(cond).trim().match(op === 'ne' ? /^([^!=<>]+?)\s*!==?\s*([^!=<>]+?)$/ : /^([^!=<>]+?)\s*===?\s*([^!=<>]+?)$/);
+    if (!mm) return false;
+    const [a, b] = [mm[1].trim(), mm[2].trim()];
+    return (CRED_READ.test(a) && SECRET_REF.test(b)) || (CRED_READ.test(b) && SECRET_REF.test(a));
+  };
   const bi = braceIndex(flat); const memo = new Map();
   const branch = (from) => {
     let s = from; while (/\s/.test(flat[s] || '')) s++;
@@ -91,7 +101,7 @@ function credentialGateImpl(body) {
     const open = m.index + m[0].length - 1; const close = matching(flat, open);
     if (close < 0 || close - open > 2000) continue;
     const cond = body.slice(open + 1, close);
-    const neg = negTest(cond) && !/&&/.test(cond); const pos = isCred(cond);
+    const neg = (negTest(cond) || compares(cond, 'ne')) && !/&&/.test(cond); const pos = isCred(cond) || compares(cond, 'eq');
     if (!neg && !pos) continue;                                     // cheap test first: most ifs are not about the caller
     if (insideConditional(flat, m.index, bi, memo)) continue;
     const then = branch(close + 1);
@@ -103,6 +113,8 @@ function credentialGateImpl(body) {
   }
   // `req.user ? next() : res.sendStatus(401)`
   for (const t of body.matchAll(/([A-Za-z_$][\w$.?]*)\s*\?\s*next\s*\(\s*\)\s*:\s*([^;\n]{0,200})/g)) if (isCred(t[1]) && REJECTS_GATE.test(t[2])) return 'a ternary on the verified caller calls next() or rejects';
+  // `req.get('x-api-key') === process.env.KEY ? next() : res.status(401)`
+  for (const t of body.matchAll(/\(?\s*([^?;\n()]{1,160}(?:\([^()]*\))?[^?;\n()]{0,80}?)\s*\)?\s*\?\s*next\s*\(\s*\)\s*:\s*([^;\n]{0,200})/g)) if (compares(t[1], 'eq') && REJECTS_GATE.test(t[2])) return 'compares the caller\'s key with a server-held secret, then calls next() or rejects';
   return null;
 }
 
@@ -191,16 +203,16 @@ export function definitionIndex(texts, { deadline = Infinity, late = null } = {}
 }
 
 const EXTS = ['', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '/index.js', '/index.ts', '/index.mjs'];
-function resolveModule(fromFile, spec, files, packages = null) {
+export function resolveModule(fromFile, spec, files, packages = null) {
   let base;
   if (/^\.{1,2}\//.test(spec)) base = posix.normalize(posix.join(posix.dirname(fromFile), spec));
   else {
     // round 19: a workspace package of a monorepo ('@clinic/shared', '@clinic/shared/src/x') is code in the scanned folder
     const pkg = packages && [...packages.keys()].filter(n => spec === n || spec.startsWith(n + '/')).sort((a, b) => b.length - a.length)[0];
     if (!pkg) return null;
-    const { dir, main } = packages.get(pkg);
+    const { dir, main, mains } = packages.get(pkg);
     if (spec === pkg) {
-      for (const cand of [main, 'src/index', 'index', 'lib/index'].filter(Boolean)) { const b = posix.normalize(posix.join(dir, cand)); for (const e of EXTS) if (files.has(b + e)) return b + e; const ne = b.replace(/\.[cm]?[jt]sx?$/, ''); for (const e of EXTS) if (files.has(ne + e)) return ne + e; }
+      for (const cand of [...(mains || []), main, 'src/index', 'index', 'lib/index'].filter(Boolean)) { const b = posix.normalize(posix.join(dir, cand)); for (const e of EXTS) if (files.has(b + e)) return b + e; const ne = b.replace(/\.[cm]?[jt]sx?$/, ''); for (const e of EXTS) if (files.has(ne + e)) return ne + e; }
       return null;
     }
     base = posix.normalize(posix.join(dir, spec.slice(pkg.length + 1)));
@@ -226,6 +238,16 @@ function importsOf(file, text, files, packages = null) {
     const named = clause.match(/\{([^}]*)\}/);
     if (named) for (const part of named[1].split(',')) { const [a, b] = part.split(/\s+as\s+/).map(s => s.trim()); if (a && IDENT.test(a)) add(b && IDENT.test(b) ? b : a, m[2], a); }
   }
+  // round 20 (r20-sec finding 3): a barrel re-exports names: `export { a, b as c } from './x'` binds c here to x's b,
+  // and `export * from './y'` makes every name of y visible here (followed in resolveName)
+  for (const m of text.matchAll(/\bexport\s+(?:type\s+)?\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/g)) {
+    for (const part of m[1].split(',')) { const [a, b] = part.split(/\s+as\s+/).map(s => s.trim()); if (a && IDENT.test(a) && !out.has(b && IDENT.test(b) ? b : a)) add(b && IDENT.test(b) ? b : a, m[2], a); }
+  }
+  const stars = [];
+  for (const m of text.matchAll(/\bexport\s+\*\s+from\s*['"]([^'"]+)['"]/g)) { const f = resolveModule(file, m[1], files, packages); if (f) stars.push(f); }
+  // round 20 (third pass): CommonJS re-exports: `module.exports = require('./impl')`, `module.exports = { ...require('./a') }`
+  for (const m of text.matchAll(/\bmodule\.exports\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)|\.\.\.\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) { const f = resolveModule(file, m[1] || m[2], files, packages); if (f) stars.push(f); }
+  if (stars.length) Object.defineProperty(out, 'stars', { value: stars, enumerable: false });
   return out;
 }
 
@@ -251,16 +273,27 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
   /** The definition a name refers to from `fromFile`, or null. */
   function resolveName(name, fromFile, depth = 0) {
     if (depth > 4) return null;
-    const local = defIn(name, fromFile);
+    // round 20 (second pass): `const run = require('x')` is an import, not a local definition of run
+    const local = defIn(name, fromFile).filter(d => d.call !== 'require');
     if (local.length) return local[local.length - 1];
     const imp = imports.get(fromFile)?.get(name);
     if (imp) {
       if (!imp.file) return { pkg: imp.pkg };
       if (imp.name === 'default') return defIn('<default>', imp.file)[0] || null;
-      if (imp.name === '*') return null;
+      // round 20 (second pass, ruling 3): `const run = require('@ws/runner')` with `module.exports = function run()`:
+      // calling the whole module calls its default export (CommonJS workspaces resolve like the ESM case)
+      if (imp.name === '*') return defIn('<default>', imp.file)[0] || null;
       const there = defIn(imp.name, imp.file);
       if (there.length) return there[there.length - 1];
       return resolveName(imp.name, imp.file, depth + 1);
+    }
+    // round 20: `export * from './x'` in a barrel: the name may live in any star-exported file
+    for (const sf of imports.get(fromFile)?.stars || []) {
+      if (sf === fromFile) continue;
+      const there = defIn(name, sf);
+      if (there.length) return there[there.length - 1];
+      const deeper = (imports.get(sf)?.has(name) || imports.get(sf)?.stars) ? resolveName(name, sf, depth + 1) : null;
+      if (deeper && !deeper.pkg) return deeper;
     }
     const all = defs.get(name) || [];
     return all.length === 1 ? all[0] : null;
@@ -306,8 +339,25 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
     const imp = imports.get(fromFile)?.get(parts[0]);
     if (!imp) return null;
     if (!imp.file) return { pkg: imp.pkg };
-    const there = defIn(parts[parts.length - 1], imp.file);
-    return there.length ? there[there.length - 1] : null;
+    const last = parts[parts.length - 1];
+    const there = defIn(last, imp.file).filter(d => d.call !== 'require');
+    if (there.length) return there[there.length - 1];
+    // round 20 (third pass): follow the module's own imports and re-exports (`module.exports = require('./impl')`,
+    // `module.exports = { runRaw: impl.runRaw }` is left unresolved and reported, never guessed)
+    const via = imports.get(imp.file)?.get(last);
+    if (via?.file || imports.get(imp.file)?.stars) { const r = resolveName(last, imp.file, 1); if (r && !r.pkg && r.file !== fromFile) return r; }
+    return null;
+  }
+  /** Round 20 (third pass): a scanned module that holds a database sink (a query/execute/raw call or a driver import). */
+  const sinkMemo = new Map();
+  function sinkModule(file, depth = 0) {
+    if (sinkMemo.has(file)) return sinkMemo.get(file);
+    sinkMemo.set(file, false);
+    const t = texts.get(file) || '';
+    let v = /(?<![\w$])(?:\w+\.)*(?:query|execute|raw|queryRawUnsafe|\$queryRawUnsafe|\$executeRawUnsafe)\s*\(/.test(t) || /require\s*\(\s*['"](?:pg|mysql2?|sqlite3|better-sqlite3|knex|sequelize|mssql|oracledb|tedious|mongodb|mongoose)['"]|from\s+['"](?:pg|mysql2?|sqlite3|better-sqlite3|knex|sequelize|mssql|oracledb|tedious|mongodb|mongoose|@prisma\/client)['"]/.test(t);
+    if (!v && depth < 3) for (const sf of imports.get(file)?.stars || []) if (sinkModule(sf, depth + 1)) { v = true; break; }
+    sinkMemo.set(file, v);
+    return v;
   }
 
   /**
@@ -340,76 +390,7 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
     return res;
   }
 
-  // ── mounts: app.use(prefix?, ...mw, router) ──
-  const mountsByFile = new Map(); // router file -> [{ from, line, prefix, gated, why, byName, pos }]
-  const globalGates = new Map();  // file -> [{ pos, why, byName, prefix }]
-  for (const [file, text] of texts) {
-    if (text.length > 400_000 || !/\.use\s*\(/.test(text)) continue;
-    if (Date.now() > deadline) { late.add(file); continue; }
-    const { flat, code, mask } = prepare(text);
-    const imp = imports.get(file) || new Map();
-    const re = /(?<![\w$])(\w+)\.use\s*\(/g; let m;
-    while ((m = re.exec(flat))) {
-      if (mask[m.index]) continue;
-      const open = m.index + m[0].length - 1; const close = matching(flat, open);
-      if (close < 0) continue;
-      const args = splitArgs(flat, open + 1, close);
-      if (!args.length) continue;
-      const t0 = code.slice(args[0].start, args[0].end).trim();
-      const lit = t0.match(/^(['"`])([^'"`]*)\1$/);
-      const prefix = lit ? lit[2] : '';
-      const rest = (lit ? args.slice(1) : args).map(a => code.slice(a.start, a.end).trim());
-      const routers = [], mws = [];
-      for (const a of rest) {
-        const req = a.match(/^require\s*\(\s*['"]([^'"]+)['"]\s*\)$/);
-        const target = req ? resolveModule(file, req[1], files) : (IDENT.test(a) && imp.get(a)?.file && (imp.get(a).name === 'default' || imp.get(a).name === '*') ? imp.get(a).file : null);
-        if (target) routers.push(target); else mws.push(a);
-      }
-      const judged = mws.map(a => ({ a, ...gateOf(a, file) }));
-      const g = judged.find(j => j.gate && j.known) || judged.find(j => j.gate);
-      const line = text.slice(0, m.index).split('\n').length;
-      if (!routers.length) {
-        if (g) { if (!globalGates.has(file)) globalGates.set(file, []); globalGates.get(file).push({ pos: m.index, prefix, why: g.why, byName: !g.known, strictName: g.strictName }); }
-        continue;
-      }
-      for (const r of routers) {
-        if (!mountsByFile.has(r)) mountsByFile.set(r, []);
-        mountsByFile.get(r).push({ from: file, line, pos: m.index, prefix, gated: !!g, byName: g ? !g.known : false, why: g ? g.why : (judged.length ? judged.map(j => j.why).filter(Boolean).join('; ') : null) });
-      }
-    }
-  }
-  /** A gate registered in `file` before `pos` that covers `path` (path-less, or a prefix of it). */
-  function priorGate(file, pos, path = '') {
-    const list = globalGates.get(file) || [];
-    const norm = p => String(p || '').replace(/\/$/, '');
-    return list.find(g => g.pos < pos && (!g.prefix || g.prefix === '/' || norm(path) === norm(g.prefix) || norm(path).startsWith(norm(g.prefix) + '/'))) || null;
-  }
-  /**
-   * How a router file is reached: { state: 'gated' | 'ungated' | 'unknown', why, byName, prefixes }.
-   * 'gated' only when EVERY mount found is behind a gate (in the mount, earlier in the mounting file, or upstream).
-   */
-  function coverage(file, seen = new Set()) {
-    if (seen.has(file)) return { state: 'unknown', why: 'mount cycle', prefixes: [] };
-    seen.add(file);
-    const ms = mountsByFile.get(file) || [];
-    if (!ms.length) return { state: 'unknown', why: null, prefixes: [] };
-    const parts = []; let byName = false; const prefixes = [];
-    for (const mt of ms) {
-      const up = mountsByFile.has(mt.from) ? coverage(mt.from, new Set(seen)) : null;
-      const prior = priorGate(mt.from, mt.pos, mt.prefix);
-      const upPrefix = up?.prefixes?.length ? up.prefixes : [''];
-      for (const p of upPrefix) prefixes.push(`${p}${mt.prefix}`.replace(/\/{2,}/g, '/'));
-      if (mt.gated) { parts.push({ ok: true, why: `mounted at ${mt.prefix || '/'} in ${mt.from}:${mt.line} behind ${mt.why}` }); byName ||= mt.byName; continue; }
-      if (prior) { parts.push({ ok: true, why: `mounted at ${mt.prefix || '/'} in ${mt.from}:${mt.line} after a gate registered earlier there: ${prior.why}` }); byName ||= prior.byName; continue; }
-      if (up?.state === 'gated') { parts.push({ ok: true, why: `mounted at ${mt.prefix || '/'} in ${mt.from}:${mt.line}, which is itself ${up.why}` }); byName ||= up.byName; continue; }
-      parts.push({ ok: false, why: `mounted at ${mt.prefix || '/'} in ${mt.from}:${mt.line} with no gate in front${mt.why ? ` (${mt.why})` : ''}` });
-    }
-    const bad = parts.filter(p => !p.ok);
-    if (bad.length) return { state: 'ungated', why: bad.map(p => p.why).join('; '), prefixes };
-    return { state: 'gated', why: parts.map(p => p.why).join('; '), byName, prefixes };
-  }
-  const anyGlobalGate = () => { for (const [file, list] of globalGates) for (const g of list) if (!g.prefix || g.prefix === '/') return { file, ...g }; return null; };
-  const prefixGates = () => { const out = []; for (const [file, list] of globalGates) for (const g of list) if (g.prefix && g.prefix !== '/') out.push({ file, ...g }); return out; };
+  // round 20, second pass (REVIEW.md ruling 1): mounts and gates live in one repo-wide router graph (router-graph.js)
 
   /**
    * Review r18: which parameters of a helper flow back out of it as request input. `(r) => r.query.name` or
@@ -439,5 +420,6 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
     return out;
   }
 
-  return { incomplete: [...late], defs, imports, resolveName, gateOf, returnsRequestInput, coverage, priorGate, anyGlobalGate, prefixGates, mountsByFile, globalGates };
+  const graph = buildRouterGraph({ texts, imports, files, packages, resolveModule, gateOf, deadline, late });
+  return { incomplete: [...late], defs, imports, resolveName, resolveMember, sinkModule, gateOf, returnsRequestInput, graph };
 }

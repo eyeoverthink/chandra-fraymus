@@ -1,0 +1,15 @@
+on:
+  issues:
+    types: [opened]
+  pull_request_target:
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }} # V-GH-CHECKOUT
+      - run: echo "${{ github.event.issue.title }}" # V-GH-INJECT
+      - run: echo "$TITLE" # C-GH-ENV
+        env:
+          TITLE: ${{ github.event.issue.title }}

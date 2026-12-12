@@ -1,0 +1,17 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          image: registry.example.com/web@sha256:9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b # C-K-PINNED
+          securityContext:
+            privileged: false # C-K-NOPRIV
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          env:
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: db, key: password } } # C-K-SECRETREF

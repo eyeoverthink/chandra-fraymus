@@ -228,6 +228,12 @@ export const RULE_TO_HIPAA = {
   'iac/unpinned-image': [['164.312(c)(1)', 'Integrity (unpinned base image)']],
   'iac/actions-expression-injection': [['164.312(c)(1)', 'Integrity (build pipeline taken over)'], ['164.312(d)', 'Person or entity authentication (pipeline secrets exposed)']],
   'iac/actions-untrusted-checkout': [['164.312(c)(1)', 'Integrity (untrusted code in a privileged workflow)']],
+  // round 20: IaC breadth
+  'iac/root-container': [['164.312(a)(1)', 'Access control (container runs as root)'], ['164.312(c)(1)', 'Integrity']],
+  'iac/exposed-service': [['164.312(a)(1)', 'Access control (database or PHI service exposed outside the cluster)'], ['164.312(e)(1)', 'Transmission security (exposed endpoint)']],
+  'iac/remote-script': [['164.312(c)(1)', 'Integrity (unverified code run at build time)']],
+  'iac/remote-add': [['164.312(c)(1)', 'Integrity (unverified download in the image)']],
+  'tls/weak-protocol': [['164.312(e)(1)', 'Transmission security: encryption (TLS 1.0/1.1 allowed)']],
   'template/unescaped-output': [['164.312(c)(1)', 'Integrity (pages altered for the user)'], ['164.312(d)', 'Person or entity authentication (sessions stolen)']],
   'git/secret-in-history': [['164.312(d)', 'Person or entity authentication (a leaked credential still valid until rotated)'], ['164.312(a)(1)', 'Encryption and decryption (keys in history)']],
 };
@@ -245,7 +251,7 @@ const ALL4 = ['164.312(a)(1)', '164.312(c)(1)', '164.312(d)', '164.312(e)(1)'];
 export const LANG_SAFEGUARDS = {
   javascript: ALL4, typescript: ALL4, markup: ALL4, python: ALL4, go: ALL4, java: ALL4,
   template: ['164.312(c)(1)', '164.312(d)'],
-  terraform: ALL4, dockerfile: ['164.312(a)(1)', '164.312(c)(1)', '164.312(d)'], yaml: ALL4, json: ['164.312(a)(1)', '164.312(d)', '164.312(e)(1)'],
+  terraform: ALL4, bicep: ALL4, dockerfile: ['164.312(a)(1)', '164.312(c)(1)', '164.312(d)'], yaml: ALL4, json: ['164.312(a)(1)', '164.312(d)', '164.312(e)(1)'],
   env: ['164.312(a)(1)', '164.312(d)', '164.312(e)(1)'], config: ['164.312(a)(1)', '164.312(d)', '164.312(e)(1)'],
 };
 export const HIPAA_SCAN_DISCLAIMER = 'A map of the scanned application\'s code findings onto 164.312. A pattern scanner can show where a safeguard is weak; it is not proof that any safeguard is met, not a compliance opinion, and it covers only the files it analysed (see coverage). It reads TLS settings written in code, config and IaC, but cannot see a TLS proxy in front, audit logging, backups or the administrative and physical safeguards.';
@@ -289,6 +295,28 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
     else if (linked.length) { status = 'partial'; summary = counts + (cov.ratio !== null && cov.ratio < 0.9 ? ` Only ${cov.codeAnalysed} of ${cov.codeTotal} code files were analysed.` : ''); }
     else if (cov.ratio !== null && cov.ratio < 0.9) { status = 'partially-assessed'; summary = `No scanner findings in the ${cov.codeAnalysed} of ${cov.codeTotal} code files analysed (not analysed: ${skippedCode.join(', ')}): the rest was not looked at.`; }
     else { status = 'no-findings'; summary = `No scanner findings in ${cov.codeTotal ? `the ${cov.codeAnalysed} of ${cov.codeTotal} code files` : `${backing} file(s)`} analysed: not proof the safeguard is met.`; }
+    // round 20 (second pass, ruling 1): endpoints reached through a mount the scanner could not resolve are "auth
+    // unknown". Access control and authentication there are not assessed, so those safeguards never read "no findings"
+    const au = cov?.auth?.unknownCount || 0;
+    if (au && (s.id === '164.312(a)(1)' || s.id === '164.312(d)') && wasScanned) {
+      const ex = (cov.auth.unknown || []).slice(0, 3).map(u => `${u.method} ${u.path} (${u.file}:${u.line}): ${u.why}`).join('; ');
+      const note = `${au} endpoint(s) are auth unknown: they are reached through a mount the scanner could not resolve, so authentication and access control there were not assessed (${ex}${au > 3 ? '; ...' : ''}).`;
+      if (status === 'no-findings') { status = 'partially-assessed'; summary = note; }
+      else summary = `${summary} ${note}`;
+    }
+    // round 20 (third pass, REVIEW2 ruling 1): "no findings" is earned per control. (a)(1)/(d) need every route
+    // registration modelled; (c)(1) needs every call into a database-sink module followed to its sink
+    const um = (cov?.auth?.unmodelledCount || 0) + (cov?.auth?.frameworks?.length || 0);
+    if (um && (s.id === '164.312(a)(1)' || s.id === '164.312(d)') && wasScanned) {
+      const ex = [...(cov.auth.unmodelled || []).slice(0, 3).map(u => `${u.file}:${u.line}: ${u.why}`), ...(cov.auth.frameworks || []).slice(0, 2).map(f => `${f.file}: ${f.name}`)].join('; ');
+      const note = `${um} route registration(s) or framework(s) are not modelled by this scanner, so access control there was not assessed (${ex}).`;
+      if (status === 'no-findings') { status = 'partially-assessed'; summary = note; } else summary = `${summary} ${note}`;
+    }
+    const su = cov?.injection?.unresolvedCount || 0;
+    if (su && s.id === '164.312(c)(1)' && wasScanned) {
+      const note = `${su} call(s) into a module with a database sink could not be followed to it, so injection there was not assessed (${(cov.injection.unresolved || []).slice(0, 3).map(u => `${u.file}:${u.line} ${u.callee}(): ${u.why}`).join('; ')}).`;
+      if (status === 'no-findings') { status = 'partially-assessed'; summary = note; } else summary = `${summary} ${note}`;
+    }
     return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, coverage: covered, findings: linked.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
   });
   return { spec: HIPAA_SPEC, disclaimer: HIPAA_SCAN_DISCLAIMER, observedAt: new Date(now).toISOString(), target: { kind: 'scanned-app', root: String(root || ''), label: `the scanned application at ${root} (its code findings), not this Chandra install` }, coverage: cov, safeguards };

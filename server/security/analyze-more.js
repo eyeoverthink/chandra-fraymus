@@ -31,52 +31,286 @@ function tlsConfig(lines, out) {
 }
 
 // ---------- IaC ----------
+const WORLD = /"(?:0\.0\.0\.0\/0|::\/0)"/;
+const tfDir = (rel) => (String(rel || '').includes('/') ? String(rel).slice(0, String(rel).lastIndexOf('/')) : '');
+const tfStrip = (line) => line.replace(/(^|\s)(?:#|\/\/).*$/, '$1');
 /**
- * Review r19: Terraform variables whose default (or .tfvars value) is the whole internet, so `cidr_blocks =
- * [var.admin_cidr]` inside an ingress rule is judged with the value it resolves to. texts: [[rel, text]].
+ * Review r19 / round 20 (r20-sec finding 4): Terraform variables and locals whose value is the whole internet, so
+ * `cidr_blocks = [var.admin_cidr]` or `source_ranges = local.anywhere` is judged with the value it resolves to.
+ * Resolved within the module (the folder): entries are "<dir>|var.<name>" and "<dir>|local.<name>"; a .tfvars value
+ * applies to every module ("*|var.<name>"). Block or one-line `variable "x" { default = ... }`, string or list
+ * defaults (a list may span lines), and `locals { ... }` blocks. texts: [[rel, text]].
  */
 export function terraformOpenVars(texts) {
   const open = new Set();
   for (const [rel, text] of texts) {
-    if (/\.tfvars$/i.test(rel)) { for (const m of text.matchAll(/^\s*([A-Za-z_][\w-]*)\s*=\s*(.+)$/gm)) if (/"(?:0\.0\.0\.0\/0|::\/0)"/.test(m[2])) open.add(m[1]); continue; }
+    const dir = tfDir(rel);
+    if (/\.tfvars$/i.test(rel)) { for (const m of text.matchAll(/^\s*([A-Za-z_][\w-]*)\s*=\s*(.+)$/gm)) if (WORLD.test(m[2])) open.add(`*|var.${m[1]}`); continue; }
     if (!/\.(?:tf|hcl)$/i.test(rel)) continue;
-    let cur = null, depth = 0;
-    for (const line of text.split('\n')) {
-      const v = line.match(/^\s*variable\s+"([^"]+)"\s*\{/); if (v) { cur = v[1]; depth = 0; }
-      if (cur) {
+    let cur = null, kind = null, depth = 0, listOf = null;
+    for (const raw of text.split('\n')) {
+      const line = tfStrip(raw);
+      if (cur === null) {
+        const v = line.match(/^\s*variable\s+"([^"]+)"\s*\{/);
+        const l = !v && /^\s*locals\s*\{/.test(line);
+        if (v || l) { cur = v ? v[1] : ''; kind = v ? 'var' : 'local'; depth = 0; listOf = null; }
+      }
+      if (cur !== null) {
+        if (listOf) { if (WORLD.test(line)) open.add(listOf); if (/\]/.test(line)) listOf = null; }
+        if (kind === 'var') {
+          const d = line.search(/\bdefault\s*=/);
+          if (d >= 0) { const rest = line.slice(d); if (WORLD.test(rest)) open.add(`${dir}|var.${cur}`); else if (/=\s*\[[^\]]*$/.test(rest)) listOf = `${dir}|var.${cur}`; }
+        } else {
+          for (const m of line.matchAll(/(?:^|[{\s,])([A-Za-z_][\w-]*)\s*=\s*(\[[^\]]*\]?|"[^"]*")/g)) {
+            if (WORLD.test(m[2])) open.add(`${dir}|local.${m[1]}`);
+            else if (m[2].startsWith('[') && !m[2].endsWith(']')) listOf = `${dir}|local.${m[1]}`;
+          }
+        }
         depth += (line.match(/\{/g) || []).length - (line.match(/\}/g) || []).length;
-        if (/^\s*default\s*=/.test(line) && /"(?:0\.0\.0\.0\/0|::\/0)"/.test(line)) open.add(cur);
-        if (depth <= 0 && !v) cur = null;
+        if (depth <= 0) cur = null;
       }
     }
   }
   return open;
 }
-function terraform(lines, out, openVars = new Set()) {
-  let block = []; // stack of block names
-  lines.forEach((line, i) => {
-    const t = line.replace(/#.*$/, '').replace(/\/\/.*$/, '');
-    const open = t.match(/^\s*([A-Za-z_][\w-]*)(?:\s+"[^"]*")*\s*(?:=\s*)?\{\s*$/); if (open) block.push(open[1]);
-    if (/\bacl\s*=\s*"(?:public-read|public-read-write|authenticated-read)"/.test(t)) out.push(at('iac/public-storage', i + 1, 'A storage bucket is given a public ACL: anyone on the internet can list or read what it holds (164.312(a)(1)).'));
-    if (/\b(?:block_public_acls|block_public_policy|ignore_public_acls|restrict_public_buckets)\s*=\s*false\b/.test(t)) out.push(at('iac/public-storage', i + 1, 'A public-access block on a bucket is turned off.', { severity: 'medium' }));
-    if (/\bpublicly_accessible\s*=\s*true\b/.test(t)) out.push(at('iac/public-database', i + 1, 'A database instance is publicly accessible from the internet (164.312(a)(1)).'));
-    if (/\b(?:storage_encrypted|encrypted|encryption_enabled|kms_encrypted)\s*=\s*false\b/.test(t)) out.push(at('iac/unencrypted-storage', i + 1, 'Storage is created without encryption at rest (164.312(a)(2)(iv) encryption and decryption).'));
-    const viaVar = [...t.matchAll(/\bvar\.([A-Za-z_][\w-]*)/g)].map(m => m[1]).find(n => openVars.has(n) && /(?:cidr|source_ranges|ip_range|prefix)/i.test(t));
-    if (viaVar && (block.includes('ingress') || /ingress/.test(lines.slice(Math.max(0, i - 8), i + 1).join('\n')) && !/egress/.test(lines.slice(Math.max(0, i - 3), i + 1).join('\n')))) out.push(at('iac/open-ingress', i + 1, `An ingress rule admits the whole internet through var.${viaVar}, whose value is 0.0.0.0/0: restrict it to known addresses (164.312(a)(1), (e)(1)).`));
-    else if (/(?:"0\.0\.0\.0\/0"|"::\/0")/.test(t) && (block.includes('ingress') || /ingress/.test(lines.slice(Math.max(0, i - 8), i + 1).join('\n')) && !/egress/.test(lines.slice(Math.max(0, i - 3), i + 1).join('\n')))) out.push(at('iac/open-ingress', i + 1, 'An ingress rule admits the whole internet (0.0.0.0/0): restrict it to known addresses (164.312(a)(1), (e)(1)).'));
-    const closes = (t.match(/\}/g) || []).length - (t.match(/\{/g) || []).length + (open ? 1 : 0);
-    for (let k = 0; k < closes; k++) block.pop();
-  });
+/** var.x / local.x references in `t` whose value is the whole internet (in this module, or any .tfvars). */
+function openRef(t, openVars, dir) {
+  for (const m of t.matchAll(/\b(var|local)\.([A-Za-z_][\w-]*)/g)) {
+    const k = `${m[1]}.${m[2]}`;
+    if (openVars.has(`${dir}|${k}`) || (m[1] === 'var' && openVars.has(`*|${k}`)) || (m[1] === 'var' && openVars.has(m[2]))) return k;
+  }
+  return null;
 }
-function dockerfile(lines, out) {
-  const stages = new Set();
+/** Every block of a Terraform file: { name, labels, start, end, parent }. Strings (and their ${} braces) are skipped. */
+function tfBlocks(lines) {
+  const blocks = []; const stack = [];
+  lines.forEach((raw, i) => {
+    const t = tfStrip(raw); let from = 0;
+    for (let k = 0; k < t.length; k++) {
+      const ch = t[k];
+      if (ch === '"') { k++; while (k < t.length && t[k] !== '"') { if (t[k] === '\\') k++; k++; } continue; }
+      if (ch === '{') {
+        const head = t.slice(from, k).replace(/=\s*$/, '').trim();
+        const hm = head.match(/([A-Za-z_][\w-]*)((?:\s+"[^"]*")*)\s*$/);
+        const b = { name: hm ? hm[1] : '', labels: hm ? [...hm[2].matchAll(/"([^"]*)"/g)].map(x => x[1]) : [], start: i, end: lines.length - 1, parent: stack[stack.length - 1] || null };
+        blocks.push(b); stack.push(b); from = k + 1;
+      } else if (ch === '}') { const b = stack.pop(); if (b) b.end = i; from = k + 1; }
+    }
+  });
+  return blocks;
+}
+/** Attributes written directly in block b (not in its child blocks): name -> { value, line }. */
+function tfAttrs(lines, blocks, b) {
+  const out = {};
+  const kids = blocks.filter(c => c.parent === b);
+  for (let i = b.start; i <= b.end; i++) {
+    const inKid = kids.some(c => i > c.start && i < c.end) || kids.some(c => c.start === i && c.end === i && i !== b.start);
+    if (inKid) continue;
+    let t = tfStrip(lines[i]);
+    if (i === b.start) t = t.slice(t.indexOf('{') + 1);
+    for (const k of kids) if (k.start === i && k.end > i) t = t.slice(0, t.indexOf('{', t.indexOf(k.name)));
+    for (const m of t.matchAll(/([A-Za-z_][\w-]*)\s*=\s*("[^"]*"|\[[^\]]*\]?|[^\s}]+)/g)) if (!(m[1] in out)) out[m[1]] = { value: m[2], line: i };
+  }
+  return out;
+}
+const WEB_PORTS = new Set([80, 443]);
+const unq = (v) => String(v || '').replace(/^"|"$/g, '');
+/** True when every port named (numbers, "a-b" ranges) is a public web port; '*', 'all', -1 or nothing named is false. */
+function onlyWebPorts(list) {
+  if (!list.length) return false;
+  for (const p0 of list) {
+    const p = unq(p0).trim();
+    const r = p.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (r) { const a = +r[1], b = +r[2]; for (let x = a; x <= b; x++) if (!WEB_PORTS.has(x)) return false; continue; }
+    if (!/^\d+$/.test(p) || !WEB_PORTS.has(+p)) return false;
+  }
+  return true;
+}
+const listItems = (v) => [...String(v || '').matchAll(/"([^"]*)"|(-?\d+)/g)].map(m => m[1] ?? m[2]);
+
+function terraform(lines, out, openVars = new Set(), rel = 'main.tf') {
+  const dir = tfDir(rel);
+  const blocks = tfBlocks(lines);
+  const innermost = new Array(lines.length).fill(null);
+  for (const b of blocks) for (let i = b.start; i <= b.end; i++) if (!innermost[i] || innermost[i].start <= b.start) innermost[i] = b;
+  const chainAt = (i) => { const c = []; for (let b = innermost[i]; b; b = b.parent) c.push(b); return c; };
+  const resourceOf = (b) => { while (b && b.parent) b = b.parent; return b && b.name === 'resource' ? b : null; };
+  const flagged = new Set();
+  const flag = (ruleId, line, message, extra = {}) => { const k = `${ruleId}:${line}`; if (flagged.has(k)) return; flagged.add(k); out.push(at(ruleId, line + 1, message, extra)); };
+  // ports an ingress line opens: from_port/to_port of its block or resource; null when not written
+  const awsPorts = (b) => { for (let x = b; x; x = x.parent) { const a = tfAttrs(lines, blocks, x); if (a.from_port || a.to_port) { const f = unq(a.from_port?.value), t = unq(a.to_port?.value ?? a.from_port?.value); return /^\d+$/.test(f) && /^\d+$/.test(t) ? [`${f}-${t}`] : ['*']; } } return null; };
   lines.forEach((line, i) => {
+    const t = tfStrip(line);
+    const chain = chainAt(i); const names = chain.map(b => b.name); const res = resourceOf(innermost[i]); const rtype = res?.labels[0] || '';
+    if (/\bacl\s*=\s*"(?:public-read|public-read-write|authenticated-read)"/.test(t)) flag('iac/public-storage', i, 'A storage bucket is given a public ACL: anyone on the internet can list or read what it holds (164.312(a)(1)).');
+    if (/\b(?:block_public_acls|block_public_policy|ignore_public_acls|restrict_public_buckets)\s*=\s*false\b/.test(t)) flag('iac/public-storage', i, 'A public-access block on a bucket is turned off.', { severity: 'medium' });
+    if (/\bpublicly_accessible\s*=\s*true\b/.test(t)) flag('iac/public-database', i, 'A database instance is publicly accessible from the internet (164.312(a)(1)).');
+    if (/\b(?:storage_encrypted|encrypted|encryption_enabled|kms_encrypted)\s*=\s*false\b/.test(t)) flag('iac/unencrypted-storage', i, 'Storage is created without encryption at rest (164.312(a)(2)(iv) encryption and decryption).');
+    // Azure storage: anonymous blob access
+    if (/\b(?:allow_nested_items_to_be_public|allow_blob_public_access)\s*=\s*true\b/.test(t)) flag('iac/public-storage', i, 'An Azure storage account allows anonymous public access to its blobs: anyone with the URL can read what it holds (164.312(a)(1)).');
+    if (/\bcontainer_access_type\s*=\s*"(?:blob|container)"/.test(t)) flag('iac/public-storage', i, 'An Azure storage container is public (container_access_type blob/container): its files can be read without credentials (164.312(a)(1)).');
+    // GCP storage: allUsers / allAuthenticatedUsers (any Google account) on a bucket or object
+    if (/^google_storage_/.test(rtype) && /"(?:[A-Z]+:)?(?:allUsers|allAuthenticatedUsers)"/.test(t)) flag('iac/public-storage', i, 'A Cloud Storage bucket or object is granted to allUsers / allAuthenticatedUsers: anyone (or any Google account) can read it (164.312(a)(1)).');
+    // TLS: old minimum versions and plain-text allowed
+    if (/\b(?:min_tls_version|minimum_tls_version|ssl_minimal_tls_version_enforced|tls_min_version|min_tls|minimal_tls_version)\s*=\s*"?(?:TLS1_[01]|TLS_?1_?[01]|TLSv1(?:\.[01]|_[01])?|1\.[01]|tls1\.?[01])(?=["\s]|$)/i.test(t)) flag('tls/weak-protocol', i, 'The minimum TLS version is 1.0 or 1.1, which have known weaknesses and are retired: require TLS 1.2 or later (164.312(e)(1)).');
+    if (/\b(?:enable_https_traffic_only|https_traffic_only_enabled|ssl_enforcement_enabled|require_ssl)\s*=\s*false\b|\bssl_mode\s*=\s*"ALLOW_UNENCRYPTED_AND_ENCRYPTED"/.test(t)) flag('tls/disabled', i, 'The service accepts unencrypted connections (HTTPS-only / SSL enforcement turned off): records can cross the network in plain text (164.312(e)(1)).', { severity: 'medium' });
+    // Cloud SQL authorized network open to the world
+    if (names.includes('authorized_networks') && /\bvalue\s*=/.test(t) && (WORLD.test(t) || openRef(t, openVars, dir))) flag('iac/public-database', i, 'A Cloud SQL instance authorizes 0.0.0.0/0: the database accepts connections from the whole internet (164.312(a)(1), (e)(1)).');
+    // AWS-style ingress (security group ingress blocks, ingress rule resources)
+    const ingressCtx = names.includes('ingress') || /ingress/i.test(rtype) || (res && /^aws_security_group_rule$/.test(rtype) && /"ingress"/.test(tfAttrs(lines, blocks, res).type?.value || ''))
+      || (!res && /ingress/.test(lines.slice(Math.max(0, i - 8), i + 1).join('\n')) && !/egress/.test(lines.slice(Math.max(0, i - 3), i + 1).join('\n')));
+    if (ingressCtx && (WORLD.test(t) || /[\w-]*(?:cidr|source_ranges|ip_range|prefix|source)[\w-]*\s*=/i.test(t))) {
+      const viaVar = !WORLD.test(t) ? openRef(t, openVars, dir) : null;
+      if (WORLD.test(t) || viaVar) {
+        const ports = awsPorts(innermost[i]);
+        if (!(ports && onlyWebPorts(ports))) flag('iac/open-ingress', i, viaVar ? `An ingress rule admits the whole internet through ${viaVar}, whose value is 0.0.0.0/0: restrict it to known addresses (164.312(a)(1), (e)(1)).` : 'An ingress rule admits the whole internet (0.0.0.0/0): restrict it to known addresses (164.312(a)(1), (e)(1)).');
+      }
+    }
+  });
+  // block-level rules
+  for (const b of blocks) {
+    const rtype = b.name === 'resource' ? b.labels[0] || '' : '';
+    // GCP firewall: source_ranges 0.0.0.0/0 with any allowed port beyond the public web ports
+    if (rtype === 'google_compute_firewall') {
+      const a = tfAttrs(lines, blocks, b);
+      const src = a.source_ranges;
+      if (!src || /"EGRESS"/.test(a.direction?.value || '') || /^true$/.test(unq(a.disabled?.value))) continue;
+      const viaVar = !WORLD.test(src.value) ? openRef(src.value, openVars, dir) : null;
+      if (!WORLD.test(src.value) && !viaVar) continue;
+      const allows = blocks.filter(c => c.parent === b && c.name === 'allow');
+      if (!allows.length) continue;                                  // deny rules only
+      const ports = [];
+      let all = false;
+      for (const al of allows) { const aa = tfAttrs(lines, blocks, al); if (!aa.ports || /"all"/.test(aa.protocol?.value || '')) all = true; else ports.push(...listItems(aa.ports.value)); }
+      if (!all && onlyWebPorts(ports)) continue;
+      flag('iac/open-ingress', src.line, `A GCP firewall rule admits the whole internet${viaVar ? ` (through ${viaVar})` : ' (0.0.0.0/0)'} on ${all ? 'every port' : `port(s) ${ports.join(', ')}`}: restrict source_ranges to known addresses (164.312(a)(1), (e)(1)).`);
+    }
+    // Azure NSG rule (inline security_rule or a rule resource): inbound allow from anywhere on a non-web port
+    if (b.name === 'security_rule' || rtype === 'azurerm_network_security_rule') {
+      const a = tfAttrs(lines, blocks, b);
+      if (!/inbound/i.test(a.direction?.value || '') || !/allow/i.test(a.access?.value || '')) continue;
+      const srcA = a.source_address_prefix || a.source_address_prefixes;
+      if (!srcA) continue;
+      const anyWhere = /"(?:\*|0\.0\.0\.0\/0|::\/0|Internet|Any)"/i.test(srcA.value) || openRef(srcA.value, openVars, dir);
+      if (!anyWhere) continue;
+      const ports = [...listItems(a.destination_port_range?.value), ...listItems(a.destination_port_ranges?.value)];
+      if (onlyWebPorts(ports)) continue;
+      flag('iac/open-ingress', srcA.line, `An Azure network security rule allows inbound traffic from anywhere on ${ports.length ? `port(s) ${ports.join(', ')}` : 'every port'}: restrict the source to known addresses (164.312(a)(1), (e)(1)).`);
+    }
+    // Azure firewall rule spanning the whole IPv4 space (SQL, PostgreSQL, MySQL, Redis ...)
+    if (/^azurerm_\w*firewall_rule$/.test(rtype)) {
+      const a = tfAttrs(lines, blocks, b);
+      if (unq(a.start_ip_address?.value) === '0.0.0.0' && unq(a.end_ip_address?.value) === '255.255.255.255') flag('iac/public-database', a.end_ip_address.line, 'An Azure database firewall rule allows 0.0.0.0 to 255.255.255.255: the database accepts connections from the whole internet (164.312(a)(1)).');
+    }
+  }
+  // round 20 (third pass): an Azure database server with public network access enabled AND a firewall rule that
+  // opens it to every address (the rule names the server through server_id / server_name / parent)
+  const wideFor = new Set();
+  for (const b of blocks) {
+    if (b.name !== 'resource' || !/^azurerm_\w*firewall_rule$/.test(b.labels[0] || '')) continue;
+    const a = tfAttrs(lines, blocks, b);
+    if (unq(a.start_ip_address?.value) !== '0.0.0.0' || unq(a.end_ip_address?.value) !== '255.255.255.255') continue;
+    for (const k of ['server_id', 'server_name', 'sql_server_name']) for (const m of String(a[k]?.value || '').matchAll(/\b(azurerm_\w+)\.([A-Za-z_][\w-]*)/g)) wideFor.add(`${m[1]}.${m[2]}`);
+  }
+  for (const b of blocks) {
+    if (b.name !== 'resource' || !/^azurerm_(?:postgresql|mysql|mariadb|mssql|sql)_(?:flexible_)?server$/.test(b.labels[0] || '')) continue;
+    const a = tfAttrs(lines, blocks, b);
+    if (/^true$/.test(unq(a.public_network_access_enabled?.value)) && wideFor.has(`${b.labels[0]}.${b.labels[1]}`)) flag('iac/public-database', a.public_network_access_enabled.line, `The database server ${b.labels[1]} has public network access enabled and a firewall rule that admits every address: it is reachable from the whole internet (164.312(a)(1), (e)(1)).`);
+  }
+}
+// ---------- Azure templates: Bicep and ARM JSON (round 20, second pass, ruling 2) ----------
+// The Azure rules written for Terraform, applied to `.bicep` files and ARM templates (a .json whose $schema is a
+// deploymentTemplate, or azuredeploy*.json). Objects are found by braces (strings in ' or " and // comments skipped);
+// a rule that needs several properties (an NSG rule, a firewall range) reads the properties written directly in one
+// object, arrays included.
+export function isArmTemplate(rel, text) {
+  const base = String(rel).split('/').pop();
+  if (!/\.json$/i.test(base) || /\.parameters\.json$/i.test(base)) return false;
+  return /"\$schema"\s*:\s*"[^"]*deploymentTemplate\.json/i.test(text.slice(0, 4000)) || /^azuredeploy[\w.-]*\.json$/i.test(base);
+}
+function azureObjects(text) {
+  const objs = []; const stack = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"') { const q = ch; i++; while (i < text.length && text[i] !== q && text[i] !== '\n') { if (text[i] === '\\') i++; i++; } continue; }
+    if (ch === '/' && text[i + 1] === '/') { while (i < text.length && text[i] !== '\n') i++; continue; }
+    if (ch === '/' && text[i + 1] === '*') { const e = text.indexOf('*/', i + 2); i = e < 0 ? text.length : e + 1; continue; }
+    if (ch === '{') { const o = { start: i, end: text.length, parent: stack[stack.length - 1] || null }; objs.push(o); stack.push(o); }
+    else if (ch === '}') { const o = stack.pop(); if (o) o.end = i; }
+  }
+  return objs;
+}
+function azureTemplate(text, out) {
+  const lines = text.split('\n');
+  const starts = [0]; for (let i = 0; i < text.length; i++) if (text[i] === '\n') starts.push(i + 1);
+  const lineAt = (off) => { let lo = 0, hi = starts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= off) lo = mid; else hi = mid - 1; } return lo + 1; };
+  const KV = /['"]?([A-Za-z_$][\w$]*)['"]?\s*:\s*('[^'\n]*'|"[^"\n]*"|\[[^\]]*\]|[^\s,}\]]+)/g;
+  // round 20 (third pass): an open firewall rule in this template makes `publicNetworkAccess: 'Enabled'` on a
+  // database server a finding (one without the other admits no one from the internet)
+  const wideRule = /['"]?startIpAddress['"]?\s*:\s*['"]0\.0\.0\.0['"][\s\S]{0,200}?['"]?endIpAddress['"]?\s*:\s*['"]255\.255\.255\.255['"]/.test(text);
+  const dbServer = /(?:DBforPostgreSQL|DBforMySQL|DBforMariaDB|Microsoft\.Sql)\//i.test(text);
+  lines.forEach((raw, i) => {
+    // a decorator (`@description('... allowBlobPublicAccess: true ...')`) is documentation, never configuration
+    if (/^\s*@\w+\s*\(/.test(raw)) return;
+    const t = raw.replace(/(^|\s)\/\/.*$/, '$1');
+    if (wideRule && dbServer && /['"]?publicNetworkAccess['"]?\s*:\s*['"]Enabled['"]/.test(t)) out.push(at('iac/public-database', i + 1, 'A database server has public network access enabled and a firewall rule in this template admits every address: it is reachable from the whole internet (164.312(a)(1), (e)(1)).'));
+    if (/['"]?(?:allowBlobPublicAccess|allowNestedItemsToBePublic)['"]?\s*:\s*true\b/.test(t)) out.push(at('iac/public-storage', i + 1, 'An Azure storage account allows anonymous public access to its blobs: anyone with the URL can read what it holds (164.312(a)(1)).'));
+    if (/['"]?publicAccess['"]?\s*:\s*['"](?:Blob|Container)['"]/.test(t)) out.push(at('iac/public-storage', i + 1, 'An Azure blob container is public (publicAccess Blob/Container): its files can be read without credentials (164.312(a)(1)).'));
+    if (/['"]?(?:minimumTlsVersion|minimalTlsVersion|minTlsVersion)['"]?\s*:\s*['"](?:TLS1_[01]|1\.[01]|TLSv1(?:\.[01]|_[01])?)['"]/i.test(t)) out.push(at('tls/weak-protocol', i + 1, 'The minimum TLS version is 1.0 or 1.1, which are retired: require TLS 1.2 or later (164.312(e)(1)).'));
+    if (/['"]?(?:supportsHttpsTrafficOnly|httpsOnly)['"]?\s*:\s*false\b|['"]?sslEnforcement['"]?\s*:\s*['"]Disabled['"]/.test(t)) out.push(at('tls/disabled', i + 1, 'The service accepts unencrypted connections (HTTPS-only / SSL enforcement turned off): records can cross the network in plain text (164.312(e)(1)).', { severity: 'medium' }));
+  });
+  const objs = azureObjects(text);
+  for (const o of objs) {
+    // the properties written directly in this object (child objects blanked)
+    let own = text.slice(o.start + 1, o.end);
+    for (const c of objs) if (c.parent === o) own = own.slice(0, c.start - o.start - 1) + ' '.repeat(c.end - c.start + 1) + own.slice(c.end - o.start);
+    const a = {};
+    for (const m of own.matchAll(KV)) if (!(m[1] in a)) a[m[1]] = { value: m[2], line: lineAt(o.start + 1 + m.index) };
+    const v = (k) => String(a[k]?.value || '').replace(/^['"]|['"]$/g, '');
+    if (a.direction && a.access && /^inbound$/i.test(v('direction')) && /^allow$/i.test(v('access'))) {
+      const src = a.sourceAddressPrefix || a.sourceAddressPrefixes;
+      if (src && /['"](?:\*|0\.0\.0\.0\/0|::\/0|Internet|Any)['"]/i.test(src.value)) {
+        const ports = [...listItems(a.destinationPortRange?.value), ...listItems(a.destinationPortRanges?.value)];
+        if (!onlyWebPorts(ports)) out.push(at('iac/open-ingress', src.line, `An Azure network security rule allows inbound traffic from anywhere on ${ports.length ? `port(s) ${ports.join(', ')}` : 'every port'}: restrict the source to known addresses (164.312(a)(1), (e)(1)).`));
+      }
+    }
+    if (v('startIpAddress') === '0.0.0.0' && v('endIpAddress') === '255.255.255.255') out.push(at('iac/public-database', a.endIpAddress.line, 'An Azure database firewall rule allows 0.0.0.0 to 255.255.255.255: the database accepts connections from the whole internet (164.312(a)(1)).'));
+  }
+}
+const ROOT_USER = /^(?:root|0)(?::(?:root|0))?$/i;
+function dockerfile(lines, out) {
+  const stages = new Map();                    // alias -> user at the end of that stage
+  let user = null, userLine = -1, fromLine = -1, fromImg = '', alias = null;
+  const endStage = () => { if (alias) stages.set(alias, { user, userLine }); };
+  // logical instructions: a trailing backslash continues the instruction on the next line
+  let instr = null;
+  const flush = () => {
+    if (!instr) return;
+    const { text, starts } = instr; instr = null;
+    const lineOf = (idx) => { let k = 0; while (k + 1 < starts.length && starts[k + 1].at <= idx) k++; return starts[k].line; };
+    if (/^\s*RUN\b/i.test(text)) {
+      const pipe = /\b(?:curl|wget)\b[^|;&\n]*?\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:env\s+\S+\s+)*(?:ba|z|da|k|a)?sh\b|\b(?:curl|wget)\b[^|;&\n]*?\|\s*(?:sudo\s+)?(?:python\d?|perl|node|ruby)\b|\b(?:ba|z|da)?sh\s+(?:-\w+\s+)*["']?\$\(\s*(?:curl|wget)\b|\b(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b/i.exec(text);
+      if (pipe) out.push(at('iac/remote-script', lineOf(pipe.index + pipe[0].search(/\||\$\(|<\(/)) + 1, 'The image build pipes a script downloaded from the internet straight into a shell: whoever controls that URL (or the network path) runs code in the image. Download it, check its checksum or signature, then run it.'));
+    }
+    const add = text.match(/^\s*ADD\s+((?:--\S+\s+)*)["[]?\s*"?((?:https?|ftp):\/\/\S+|git@\S+)/i);
+    if (add && !/--checksum=/.test(add[1])) out.push(at('iac/remote-add', starts[0].line + 1, `ADD fetches ${add[2].replace(/["\],]+$/, '').slice(0, 80)} at build time with no checksum: a changed or tampered download goes into the image unnoticed. Use ADD --checksum=sha256:... or RUN curl with a checksum check.`, { severity: 'medium' }));
+  };
+  lines.forEach((raw, i) => {
+    const line = raw.replace(/\r$/, '');
+    if (instr) { instr.starts.push({ at: instr.text.length + 1, line: i }); instr.text += '\n' + line; }
+    else if (!/^\s*#/.test(line) && line.trim()) instr = { text: line, starts: [{ at: 0, line: i }] };
+    if (instr && !/\\\s*$/.test(line)) flush();
     const f = line.match(/^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?/i);
     if (f) {
+      endStage();
       const img = f[1];
-      if (f[2]) stages.add(f[2].toLowerCase());
+      const from = stages.get(img.toLowerCase());
+      user = from ? from.user : null; userLine = from ? from.userLine : -1; fromLine = i; fromImg = img; alias = f[2] ? f[2].toLowerCase() : null;
+      if (f[2]) stages.set(f[2].toLowerCase(), { user, userLine });
       if (!/^scratch$/i.test(img) && !stages.has(img.toLowerCase()) && !img.includes('@sha256:') && !img.includes('$') && (/:latest$/i.test(img) || !/:[^/]+$/.test(img))) out.push(at('iac/unpinned-image', i + 1, `The base image ${img} is not pinned to a version (or is :latest): builds can silently pick up a different, possibly compromised image.`));
     }
+    const u = line.match(/^\s*USER\s+([^\s#]+)/i);
+    if (u) { user = u[1]; userLine = i; }
     // ENV A=1 B=2 / ENV KEY value: secret names with literal values (analyzeConfig handles one pair per line)
     const env = line.match(/^\s*(?:ENV|ARG)\s+(.+)$/i);
     if (env && /=/.test(env[1])) for (const pair of env[1].matchAll(/([A-Za-z_][\w]*)=("[^"]*"|'[^']*'|\S+)/g)) {
@@ -84,8 +318,41 @@ function dockerfile(lines, out) {
       if (/(?:secret|passw|token|api[_-]?key|private[_-]?key|credential)/i.test(pair[1]) && v.length >= 6 && !/^\$/.test(v) && !knownKeys(v).length) out.push(at('config/hardcoded-credential', i + 1, `The image bakes in a literal value for "${pair[1]}": everyone who can pull the image can read it.`, { snippet: `${pair[1]}=${v.slice(0, 2)}***` }));
     }
   });
+  flush();
+  // the final stage's user is who the container runs as
+  if (fromLine < 0) return;
+  if (user && ROOT_USER.test(user)) out.push(at('iac/root-container', userLine + 1, `The image's final user is ${user}: the container runs as root, so a compromise of the app is root inside the container (and closer to the host). Add a non-root USER.`, { severity: 'medium' }));
+  else if (!user && !/^scratch$/i.test(fromImg) && !/(?:^|[/:@-])nonroot\b|distroless\/[^:]*:(?:[\w.-]*-)?nonroot/i.test(fromImg)) out.push(at('iac/root-container', fromLine + 1, `The final stage (${fromImg}) never sets USER, so the container runs as the image default, usually root. Add a non-root USER.`, { severity: 'low' }));
 }
+const WORKLOAD_KINDS = /^(?:Pod|Deployment|StatefulSet|DaemonSet|ReplicaSet|ReplicationController|Job|CronJob)$/;
+const DATA_PORTS = new Set([22, 23, 1433, 1521, 2375, 2376, 3306, 3389, 5432, 5984, 6379, 7000, 7001, 8086, 9042, 9200, 9300, 11211, 15672, 27017, 27018, 28015, 50000]);
+const DATA_NAME = /(?:postgres|pgsql|mysql|maria|mongo|redis|elastic|opensearch|cassandra|mssql|sqlserver|oracle|couch|memcache|rabbit|kafka|zookeeper|etcd|(?:^|[-_])db(?:$|[-_])|database)/i;
 function containerYaml(lines, out, rel) {
+  // round 20: multi-document files are judged one document at a time (a Service and a Deployment in one file)
+  const docs = []; let s = 0;
+  lines.forEach((l, i) => { if (/^---\s*$/.test(l)) { docs.push([s, i]); s = i + 1; } });
+  docs.push([s, lines.length]);
+  for (const [a, b] of docs) {
+    const doc = lines.slice(a, b);
+    const kind = (doc.map(l => l.match(/^kind\s*:\s*['"]?(\w+)/)).find(Boolean) || [])[1] || '';
+    const name = (() => { const mi = doc.findIndex(l => /^metadata\s*:/.test(l)); if (mi < 0) return ''; for (let k = mi + 1; k < doc.length && /^\s/.test(doc[k]); k++) { const n = doc[k].match(/^\s{1,4}name\s*:\s*['"]?([^\s'"#]+)/); if (n) return n[1]; } return ''; })();
+    if (kind === 'Service') {
+      const ti = doc.findIndex(l => /^\s*type\s*:\s*['"]?(?:LoadBalancer|NodePort)\b/.test(l));
+      if (ti >= 0 && !doc.some(l => /^\s*loadBalancerSourceRanges\s*:/.test(l))) {
+        const ports = doc.flatMap(l => [...l.matchAll(/^\s*-?\s*(?:port|targetPort|containerPort)\s*:\s*(\d+)/g)].map(m => +m[1]));
+        const labels = doc.filter(l => /^\s+(?:app|name|component|app\.kubernetes\.io\/\w+)\s*:/.test(l)).join(' ');
+        const dataPort = ports.find(p => DATA_PORTS.has(p));
+        const why = dataPort ? `a database or admin port (${dataPort})` : DATA_NAME.test(name) || DATA_NAME.test(labels) ? `a data store (${name})` : PHI_WORDS.test(name) || PHI_WORDS.test(labels) ? `what looks like a patient-data service (${name})` : null;
+        if (why) out.push(at('iac/exposed-service', a + ti + 1, `A Kubernetes Service of type ${doc[ti].match(/LoadBalancer|NodePort/)[0]} exposes ${why} outside the cluster with no loadBalancerSourceRanges: anyone who can reach the node or load balancer can connect (164.312(a)(1), (e)(1)).`));
+      }
+    }
+    if (WORKLOAD_KINDS.test(kind)) {
+      const ci = doc.findIndex(l => /^\s*(?:containers|initContainers)\s*:/.test(l));
+      const rootUser = doc.findIndex(l => /^\s*runAsUser\s*:\s*['"]?0['"]?\s*(?:#.*)?$/.test(l));
+      if (rootUser >= 0) out.push(at('iac/root-container', a + rootUser + 1, 'A container is set to run as user 0 (root): a compromise of the app is root in the container and a short step from the node.', { severity: 'medium' }));
+      else if (ci >= 0 && !doc.some(l => /^\s*runAsNonRoot\s*:\s*true\b/.test(l)) && !doc.some(l => /^\s*runAsUser\s*:\s*['"]?[1-9]\d*/.test(l))) out.push(at('iac/root-container', a + ci + 1, `The ${kind} sets neither runAsNonRoot: true nor a non-zero runAsUser: its containers run as the image default, usually root.`, { severity: 'low' }));
+    }
+  }
   lines.forEach((line, i) => {
     if (/^\s*#/.test(line)) return;
     if (/^\s*privileged\s*:\s*true\b/.test(line)) out.push(at('iac/privileged-container', i + 1, 'A container runs privileged: it has full access to the host, so a compromise of the app is a compromise of the machine.'));
@@ -129,12 +396,13 @@ function actions(lines, out) {
 
 /** Config / IaC file: secrets (analyzeConfig) + the IaC rules for its type + TLS facts. */
 export function analyzeConfigFile(rel, text, { tfOpenVars = new Set() } = {}) {
-  const lines = text.split('\n');
+  const lines = text.split('\n').map(l => l.replace(/\r$/, ''));  // round 20: CRLF files read like LF ones
   const base = rel.split('/').pop();
   const out = [];
-  if (/\.(?:tf|tfvars|hcl)$/i.test(base)) terraform(lines, out, tfOpenVars);
+  if (/\.(?:tf|tfvars|hcl)$/i.test(base)) terraform(lines, out, tfOpenVars, rel);
   if (/^(?:Dockerfile|Containerfile)(?:\..+)?$|\.dockerfile$/i.test(base)) dockerfile(lines, out);
   if (/\.ya?ml$/i.test(base)) containerYaml(lines, out, rel);
+  if (/\.bicep$/i.test(base) || isArmTemplate(rel, text)) azureTemplate(text.replace(/\r\n/g, '\n'), out);
   tlsConfig(lines, out);
   const cfg = analyzeConfig(rel, text);
   const res = withSnippets(lines, [...cfg, ...out]);

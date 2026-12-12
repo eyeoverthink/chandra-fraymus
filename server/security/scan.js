@@ -6,6 +6,7 @@ import { join, relative, sep, resolve, extname, basename, posix } from 'node:pat
 import { spawnSync } from 'node:child_process';
 import { analyzeSource } from './analyze.js';
 import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, terraformOpenVars, POLY_LANG } from './analyze-more.js';
+import { UNMODELLED_FW } from './analyze.js';
 import { buildAuthModel, gateBehaviour, credentialGate } from './auth-model.js';
 import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
@@ -15,7 +16,7 @@ import { likelySafe, isLikelySafe } from './tier.js';
 export const SCANNER_VERSION = '1.3.0';
 const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
 // round 19 (F3): IaC and config files are analysed for secrets, public exposure, privileged containers and TLS facts
-const CONFIG_EXT = new Set(['.yml', '.yaml', '.env', '.properties', '.ini', '.json', '.jsonc', '.json5', '.tf', '.tfvars', '.hcl', '.toml', '.cfg', '.conf', '.npmrc', '.pypirc', '.netrc', '.yarnrc']);
+const CONFIG_EXT = new Set(['.yml', '.yaml', '.env', '.properties', '.ini', '.json', '.jsonc', '.json5', '.tf', '.tfvars', '.hcl', '.bicep', '.toml', '.cfg', '.conf', '.npmrc', '.pypirc', '.netrc', '.yarnrc']);
 const CONFIG_NAME = /^(?:Dockerfile|Containerfile)(?:\..+)?$|\.dockerfile$|^\.(?:npmrc|pypirc|netrc|yarnrc|env)(?:\..+)?$|^\.yarnrc\.yml$/i;
 // markup whose <script> blocks are scanned (the rest of the file is blanked, so lines stay where they are)
 const MARKUP_EXT = new Set(['.vue', '.html', '.htm', '.svelte']);
@@ -35,6 +36,7 @@ export function languageOf(rel) {
   if (TEMPLATE_EXT.has(ext)) return 'template';
   if (UNSUPPORTED_CODE.has(ext)) return UNSUPPORTED_CODE.get(ext);
   if (/\.(?:tf|tfvars|hcl)$/.test(ext)) return 'terraform';
+  if (ext === '.bicep') return 'bicep';
   if (/^(?:Dockerfile|Containerfile)/i.test(base) || ext === '.dockerfile') return 'dockerfile';
   if (/\.ya?ml$/.test(ext)) return 'yaml';
   if (/\.json5?c?$/.test(ext)) return 'json';
@@ -45,7 +47,7 @@ export function languageOf(rel) {
 /** Languages whose files count as code in the coverage ratio. */
 export const CODE_LANGS = new Set(['javascript', 'typescript', 'markup', 'python', 'go', 'java', 'template', ...UNSUPPORTED_CODE.values()]);
 /** Languages this scanner has rules for (anything else in CODE_LANGS is "language unsupported"). */
-export const SUPPORTED_LANGS = new Set(['javascript', 'typescript', 'markup', 'python', 'go', 'java', 'template', 'terraform', 'dockerfile', 'yaml', 'json', 'env', 'config']);
+export const SUPPORTED_LANGS = new Set(['javascript', 'typescript', 'markup', 'python', 'go', 'java', 'template', 'terraform', 'bicep', 'dockerfile', 'yaml', 'json', 'env', 'config']);
 // Round 18 (auditor): folders and file types used to vanish with a bare count, and a first-party src/vendor/ was never
 // read. Now nothing the scanner sees disappears silently: every file it does not analyse is named in result.skipped
 // with the reason, in the notes, the summary, SARIF toolExecutionNotifications and the dashboard.
@@ -239,6 +241,29 @@ function handlerSelfChecks(lineText, model, fromFile) {
 }
 export { credentialGate };
 
+/**
+ * Round 20 (r20-sec finding 3): every entry file a workspace package names, source first: `source`, conditional
+ * `exports` ('.' -> { source | import | development | default | require | node | types }, nested), `module`, `main`.
+ * The first one that is a scanned file wins in resolveModule, so a `dist/` entry that is not scanned falls through to
+ * its source.
+ */
+export function packageEntries(j) {
+  const out = [];
+  const push = (v) => { if (typeof v === 'string' && v && !/\.d\.[cm]?ts$/.test(v) && !out.includes(v)) out.push(v); };
+  const cond = (e, depth = 0) => {
+    if (depth > 4 || e == null) return;
+    if (typeof e === 'string') return push(e);
+    if (Array.isArray(e)) { for (const x of e) cond(x, depth + 1); return; }
+    if (typeof e === 'object') for (const k of ['source', 'development', 'import', 'module', 'default', 'require', 'node']) if (k in e) cond(e[k], depth + 1);
+  };
+  push(j.source);
+  const ex = j.exports;
+  if (ex && typeof ex === 'object' && !Array.isArray(ex) && Object.keys(ex).some(k => k.startsWith('.'))) cond(ex['.']);
+  else cond(ex);
+  push(j.module); push(j.main);
+  return out;
+}
+
 function semgrepAvailable() {
   try { const r = spawnSync('semgrep', ['--version'], { encoding: 'utf8', timeout: 15000, windowsHide: true }); return r.status === 0 ? r.stdout.trim() : null; } catch { return null; }
 }
@@ -313,7 +338,7 @@ export function scanRepo(root, opts = {}) {
   const packages = new Map();
   for (const f of files) {
     if (!f.config || !/(?:^|\/)package\.json$/.test(f.rel) || !f.text) continue;
-    try { const j = JSON.parse(f.text); if (typeof j.name === 'string' && j.name) packages.set(j.name, { dir: posix.dirname(f.rel) === '.' ? '' : posix.dirname(f.rel), main: typeof j.main === 'string' ? j.main : typeof j.module === 'string' ? j.module : typeof j.exports === 'string' ? j.exports : (typeof j.exports?.['.'] === 'string' ? j.exports['.'] : null) }); } catch { /* not JSON */ }
+    try { const j = JSON.parse(f.text); if (typeof j.name === 'string' && j.name) packages.set(j.name, { dir: posix.dirname(f.rel) === '.' ? '' : posix.dirname(f.rel), main: typeof j.main === 'string' ? j.main : typeof j.module === 'string' ? j.module : typeof j.exports === 'string' ? j.exports : (typeof j.exports?.['.'] === 'string' ? j.exports['.'] : null), mains: packageEntries(j) }); } catch { /* not JSON */ }
   }
   // repo-level auth model: which functions are gates (by what they do), which routers are mounted where, behind what
   const authModel = buildAuthModel(texts, { deadline: started + Math.max(50, budget * 0.6), packages });
@@ -322,6 +347,8 @@ export function scanRepo(root, opts = {}) {
   let analysed = 0; let failures = 0; let timedOut = false;
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
   const analysedFiles = [];
+  // round 20 (second pass, ruling 1): endpoints reached through a mount the scanner could not resolve: "auth unknown"
+  const authUnknown = []; const authStats = { endpoints: 0 }; const authUnmodelled = []; const sinkUnresolved = [];
   const sinkSites = new Set();                // review r19 (2): "file|rule|function|callee#n" of every sink candidate seen
   const tfOpenVars = terraformOpenVars(files.filter(f => f.config && f.text && /\.(?:tf|tfvars|hcl)$/i.test(f.rel)).map(f => [f.rel, f.text]));
   for (const f of files) {
@@ -330,7 +357,7 @@ export function scanRepo(root, opts = {}) {
     const text = (f.config || f.poly || f.template || f.secretsOnly) ? f.text : texts.get(f.rel);
     if (text === undefined) continue;
     try {
-      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget });
+      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved });
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
@@ -397,6 +424,17 @@ export function scanRepo(root, opts = {}) {
   if (other.length) notes.push(`files of other types are not code this scanner reads: ${other.slice(0, 10).map(([e, n]) => `${e} x${n}`).join(', ')}${other.length > 10 ? ', …' : ''}`);
   const filesSkipped = { ...skipStats, byReason: { ...skipStats.byReason } };
   const coverage = coverageOf(analysedFiles, skipped);
+  // round 20 (third pass): web frameworks in package.json dependencies that this scanner has no model for
+  const frameworks = [];
+  for (const f of files) {
+    if (!f.config || !f.text || !/(?:^|\/)package\.json$/.test(f.rel)) continue;
+    try { const j = JSON.parse(f.text); for (const dep of UNMODELLED_FW) if ((j.dependencies && dep in j.dependencies) || (j.peerDependencies && dep in j.peerDependencies)) frameworks.push({ file: f.rel, name: dep, why: `${dep} is a dependency: this scanner has no model of its routes, so access control there is not assessed` }); } catch { /* not JSON */ }
+  }
+  coverage.auth = { endpoints: authStats.endpoints, unknownCount: authUnknown.length, unknown: authUnknown.slice(0, 200), unresolvedMounts: (authModel.graph?.unresolved || []).slice(0, 50), unmodelled: authUnmodelled.slice(0, 200), unmodelledCount: authUnmodelled.length, frameworks };
+  coverage.injection = { unresolved: sinkUnresolved.slice(0, 200), unresolvedCount: sinkUnresolved.length };
+  if (authUnmodelled.length || frameworks.length) notes.unshift(`routes not modelled: ${authUnmodelled.length} route registration(s) and ${frameworks.length} framework dependenc(ies) this scanner has no model for (${[...authUnmodelled.slice(0, 3).map(u => `${u.file}:${u.line}: ${u.why}`), ...frameworks.slice(0, 2).map(x => `${x.file}: ${x.name}`)].join('; ')}): access control there is not assessed`);
+  if (sinkUnresolved.length) notes.unshift(`sink calls not followed: ${sinkUnresolved.length} call(s) into a module with a database sink could not be followed to it (${sinkUnresolved.slice(0, 3).map(u => `${u.file}:${u.line} ${u.callee}()`).join('; ')}): injection there is not assessed`);
+  if (authUnknown.length) notes.unshift(`auth unknown: ${authUnknown.length} endpoint(s) are reached through a mount the scanner could not resolve (${authUnknown.slice(0, 3).map(u => `${u.method} ${u.path} at ${u.file}:${u.line}: ${u.why}`).join('; ')}${authUnknown.length > 3 ? '; ...' : ''}): access control there is not assessed`);
   if (coverage.codeTotal && coverage.codeAnalysed < coverage.codeTotal) notes.unshift(`coverage: ${coverage.codeAnalysed} of ${coverage.codeTotal} code files analysed (${Object.entries(coverage.byLanguage).filter(([, v]) => v.skipped && CODE_LANGS.has(v.lang)).map(([k, v]) => `${k}: ${v.skipped} not analysed${v.supported ? '' : ', language unsupported'}`).join('; ')}): a clean result covers only what was read`);
   const stats = { root: abs, filesScanned: analysed, likelySafe: likely, filesSkipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
   const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns, skipped });

@@ -1,0 +1,25 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      hostNetwork: true # V-K-HOSTNET
+      containers:
+        - name: api
+          image: registry.example.com/api:latest # V-K-LATEST
+          securityContext:
+            privileged: true # V-K-PRIV
+            allowPrivilegeEscalation: true # V-K-ESC
+            runAsUser: 0 # V-K-ROOT
+          env:
+            - name: DB_PASSWORD
+              value: "Clinic-Prod-Passw0rd-2026" # V-K-SECRET
+          volumeMounts:
+            - name: host
+              mountPath: /host
+      volumes:
+        - name: host
+          hostPath:
+            path: / # V-K-HOSTPATH
