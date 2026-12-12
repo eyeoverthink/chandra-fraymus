@@ -224,6 +224,13 @@ async function guardInboundRaw({ text = '', attachments = [], images = [], origi
   // there and no cue word is possible (the r28 audit: Amharic "my child can't breathe" was a check-in with money allowed, no alert)
   let unreadYes = false;
   if (!emergency && chk.checkIn && chk.judgeYes && !isRead()) { emergency = true; unreadYes = true; }
+  // round 29 (gap 1): a judge "yes" with no cue word on a line a word list reads is a full emergency only when a second reader agrees
+  // (the embedder above its calibrated threshold); otherwise it stays a check-in (round 26 ruling 2)
+  let readYesSecond = null;
+  if (!emergency && chk.checkIn && chk.judgeYes && isRead() && (GUARDED_ORIGINS.has(o) || act)) {
+    try { readYesSecond = await secondSignal(triageText, { seal: s, embedding: chk.embedding, embedderOnly: true }); } catch (_) { readYesSecond = null; }
+    if (readYesSecond?.agrees) emergency = true;
+  }
   const advice = !!(clinical && chk.blocked && !chk.emergency);
   // round 25 follow-up (coordinator ruling): no rule fired, the judge gave no answer and the line is in a language no word list reads
   // (or the reading is unsure): the turn fails SAFE (the English emergency line, a person reads it, nothing runs)
@@ -263,10 +270,10 @@ async function guardInboundRaw({ text = '', attachments = [], images = [], origi
     : chk.softContext && chk.judged === 'fail-safe' ? 'the clinical judge was unavailable and the emergency word sits inside a product name, a title or an idiom'
     : chk.slang ? 'the clinical judge said this slang about an app, a product or a wait may be real'
     : 'the clinical judge said this may be an emergency, but no rule or cue word backs it';
-  const rule0 = chk.rule || (unreadYes ? 'judge.emergency_unread' : failSafe ? 'triage.fail_safe_unread' : checkIn ? (unreadNo && !chk.checkIn ? 'judge.check_in_unread' : 'judge.check_in') : wantCheckIn ? 'judge.check_in_repeat' : null);
+  const rule0 = chk.rule || (unreadYes ? 'judge.emergency_unread' : readYesSecond?.agrees ? 'judge.emergency_second' : failSafe ? 'triage.fail_safe_unread' : checkIn ? (unreadNo && !chk.checkIn ? 'judge.check_in_unread' : 'judge.check_in') : wantCheckIn ? 'judge.check_in_repeat' : null);
   return {
     origin: o, emergency, advice, failSafe, checkIn, needsPerson: emergency || failSafe, flag: checkIn, checkInWhy, act: acting,
-    ...(second ? { secondSignal: { agrees: !!second.agrees, signal: second.signal || null } } : {}),
+    ...(second || readYesSecond ? { secondSignal: { agrees: !!(second || readYesSecond).agrees, signal: (second || readYesSecond).signal || null } } : {}),
     rule: rule0, judged: chk.judged ?? null, reply, lang,
     sealedText, attachments: sealedAtt.filter(a => a.sealed).map(a => a.part), attachmentNotes: sealedAtt.map(a => (a.sealed ? { sealed: true, type: a.part?.type || null } : { sealed: false, type: a.type, size: a.size, why: a.why })),
     attachmentsFailed: sealedAtt.filter(a => !a.sealed).length, attachmentCount: sealedAtt.length,

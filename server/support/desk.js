@@ -24,11 +24,15 @@
 import { randomUUID } from 'node:crypto';
 import { say, LANGS } from './language.js';
 import { guardInbound, recordInboundGuard, createInboundSeal, GUARD_FAILED } from '../fleet/inbound.js';
+import { failSafeLine, customerCountries, FAILSAFE_TEXTS } from '../fleet/policy/clinical.js';
 
 const now = () => Date.now();
 const str = (v, max) => String(v ?? '').slice(0, max);
 const TOOL_FOR = { refund: 'support.refund', cancel: 'support.cancel_order' };
 const HELD = new Set(['needs_person', 'emergency']);
+// round 29 (gap 3): at most this many pending money cards per customer per rolling hour; more go into one combined staff note
+export const deskCardsPerHour = () => Math.max(1, Number(process.env.CHANDRA_DESK_CARDS_PER_HOUR) || 3);
+const HOUR = 3_600_000;
 
 export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry = null }) {
   if (!db || !agent || !fleet) throw new Error('createDesk needs db, agent and fleet');
@@ -38,6 +42,26 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
   db.exec(`CREATE TABLE IF NOT EXISTS support_desk_tickets (id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, thread_id TEXT NOT NULL, run_id TEXT NOT NULL,
     state TEXT, queued TEXT, status TEXT NOT NULL DEFAULT 'open', note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
   db.exec('CREATE INDEX IF NOT EXISTS idx_support_desk_thread ON support_desk_tickets(thread_id)');
+  // round 29 (gap 3): the combined staff note for a customer's money requests past the hourly card limit (one row per customer per hour)
+  db.exec(`CREATE TABLE IF NOT EXISTS support_desk_overflow (id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, requests TEXT,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+  db.exec('CREATE INDEX IF NOT EXISTS idx_support_desk_overflow_customer ON support_desk_overflow(customer_id, created_at)');
+  const overflowNote = r => `${r.count} more money request(s) from customer ${r.customer_id} within the hour, past the limit of ${deskCardsPerHour()} pending cards; no card was raised for them and nothing ran: `
+    + (JSON.parse(r.requests || '[]').map(q => `${q.orderId} ${q.action}${q.amount != null ? ` ${q.amount}` : q.amountState ? ` (${q.amountState})` : ''} [ticket ${q.ticketId}]`).join('; ') || 'none');
+  /** Add one request to the customer's combined note for this hour (created on the first one). → the note's id */
+  function addOverflow(t, c, args) {
+    const since = now() - HOUR;
+    let r = db.prepare('SELECT * FROM support_desk_overflow WHERE customer_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1').get(t.customer_id, since);
+    const q = { ticketId: t.id, cardId: c.id, orderId: c.orderId, action: c.action === 'cancel' ? 'cancel' : 'refund', amount: args.amount ?? null, amountState: args.desk?.amountState || null, at: now() };
+    if (!r) {
+      const id = 'ov-' + randomUUID().slice(0, 12);
+      db.prepare('INSERT INTO support_desk_overflow (id, customer_id, count, requests, created_at, updated_at) VALUES (?, ?, 1, ?, ?, ?)').run(id, t.customer_id, JSON.stringify([q]), now(), now());
+      return id;
+    }
+    const list = [...JSON.parse(r.requests || '[]'), q].slice(-200);
+    db.prepare('UPDATE support_desk_overflow SET count = count + 1, requests = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(list), now(), r.id);
+    return r.id;
+  }
   const load = id => { const r = db.prepare('SELECT * FROM support_desk_tickets WHERE id = ?').get(String(id)); return r ? { ...r, state: JSON.parse(r.state || '{}'), queued: JSON.parse(r.queued || '{}') } : null; };
   const save = t => db.prepare('UPDATE support_desk_tickets SET state = ?, queued = ?, status = ?, note = ?, updated_at = ? WHERE id = ?')
     .run(JSON.stringify(t.state || {}), JSON.stringify(t.queued || {}), t.status || 'open', t.note ?? null, now(), t.id);
@@ -76,6 +100,15 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
         t.queued[c.id] = { approvalId: dup.approvalId, duplicateOf: dup.approvalId, orderId: c.orderId, action, changedAt: c.changedAt ?? null, at: now() };
         t.note = str(`merged into the pending card ${dup.approvalId} for ${c.orderId} (the same request from another ticket of this customer)`, 400);
         out.push({ ...view(c), approvalId: dup.approvalId, duplicateOf: dup.approvalId });
+        continue;
+      }
+      // round 29 (gap 3): past deskCardsPerHour() pending money cards for this customer in the last hour, no new card: the request goes
+      // into the customer's one combined staff note (counted and queued in the same synchronous step, so parallel tickets cannot race it)
+      if (typeof fleet.countPendingMoneyCards === 'function' && fleet.countPendingMoneyCards({ subjectId: t.customer_id, sinceMs: now() - HOUR }) >= deskCardsPerHour()) {
+        const ov = addOverflow(t, c, args);
+        t.queued[c.id] = { overflow: ov, orderId: c.orderId, action, changedAt: c.changedAt ?? null, at: now() };
+        t.note = str(`not queued as a card: this customer already has ${deskCardsPerHour()} money cards waiting from the last hour; the request is in the combined staff note ${ov}`, 400);
+        out.push({ ...view(c), approvalId: null, overflow: ov });
         continue;
       }
       const q = fleet.queueDeskApproval({ userId, threadId: t.thread_id, runId: t.run_id, tool: TOOL_FOR[action], args, subjectId: t.customer_id });
@@ -128,6 +161,9 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
     fleet.addDeskUserMessage(t.thread_id, t.run_id, g);
     if (LANGS.includes(g.lang) && !g.emergency) t.state = { ...(t.state || {}), lang: g.lang };
 
+    // round 29 (gap 1): once a ticket had an emergency or a check-in, money on it is frozen: refunds and cancels become staff cards
+    if (g.emergency || g.checkIn) t.state = { ...(t.state || {}), safety: { kind: g.emergency ? 'emergency' : 'check-in', rule: g.rule || null, at: now() } };
+    const frozen = t.status === 'emergency' || !!t.state?.safety || g.checkIn;
     // ruling 2: an emergency turn gets the emergency reply, the ticket is flagged and handed to a person, nothing else runs
     if (g.emergency) {
       t.status = 'emergency';
@@ -149,13 +185,14 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
 
     let r;
     if (g.sealedText.trim()) {
-      try { r = await agent.handle({ customerId: cid, text: g.sealedText, state: t.state || {}, ticketId: t.id, origin: g.origin }); }
+      try { r = await agent.handle({ customerId: cid, text: g.sealedText, state: t.state || {}, ticketId: t.id, origin: g.origin, moneyFrozen: frozen }); }
       catch (e) { console.error('[desk] the desk failed, handed to a person:', e.message); return handoff(t, `the desk failed on this message (${str(e.message, 200)}); nothing ran`, t.state?.lang || lang0); }
     } else r = { reply: '', outcome: 'attachment', lang: t.state?.lang || 'en', state: t.state, action: null };
     let cards;
     try { cards = syncCards(t, r); }
     catch (e) { console.error('[desk] queueing failed, handed to a person:', e.message); t.state = r.state || t.state; return handoff(t, `a held card could not be queued (${str(e.message, 200)}); nothing ran`, r.lang || lang0); }
-    t.state = r.state || t.state;
+    // (the agent's state does not carry the desk's own keys: keep the safety flag)
+    t.state = r.state ? { ...r.state, ...(t.state?.safety ? { safety: t.state.safety } : {}) } : t.state;
     // an escalation with no card (a person was asked for, a cancel a person must check) is a hand-off too
     if (r.outcome === 'escalated' && !cards.length) { if (t.status !== 'emergency') t.status = 'needs_person'; t.note = str(r.action?.staffNote || 'the desk passed this to a person', 400); }
     else if (cards.some(c => c.refused)) { /* status set in syncCards */ }
@@ -169,6 +206,15 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
       if (t.status !== 'emergency') t.status = 'needs_person';
       t.note = str(`the customer sent ${g.attachmentCount} attachment(s)${g.attachmentsFailed ? `, ${g.attachmentsFailed} could not be processed (${g.attachmentNotes.filter(n => !n.sealed).map(n => `${n.type}: ${n.why}`).join('; ')})` : ' (sealed and kept)'}${t.note ? `; ${t.note}` : ''}`, 400);
     }
+    // round 29 (gap 1): a money request frozen into a staff card on a ticket that had an emergency or check-in: the safety line again
+    if (frozen && !g.checkIn && r.action?.frozen) {
+      const l = LANGS.includes(r.lang) && FAILSAFE_TEXTS.texts[r.lang] ? r.lang : null;
+      const pc = customerCountries(contact);
+      const line = failSafeLine(l, pc.length ? pc : (clinicCountry || process.env.CHANDRA_CLINIC_COUNTRY || null));
+      reply = reply ? `${line}\n\n${reply}` : line;
+      if (t.status !== 'emergency') t.status = 'needs_person';
+      t.note = str(`MONEY FROZEN (${t.state?.safety?.kind || 'safety'} earlier on this ticket): the request became a staff card and the customer was given the safety line again.${t.note ? ` ${t.note}` : ''}`, 400);
+    }
     // round 26 (ruling 2): the judge said "emergency" but no rule or cue word backs it: the check-in (with the country's number) comes
     // first, the request went on as usual above (cards and refunds included), and the ticket is flagged for a person to glance at
     if (g.checkIn) {
@@ -179,7 +225,7 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
     }
     save(t);
     fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', reply);
-    return { ticketId: t.id, threadId: t.thread_id, reply, outcome: r.outcome, lang: r.lang, cards, ...(g.checkIn ? { checkIn: true } : {}), ...(g.attachmentCount ? { attachments: { received: g.attachmentCount, failed: g.attachmentsFailed } } : {}) };
+    return { ticketId: t.id, threadId: t.thread_id, reply, outcome: r.outcome, lang: r.lang, cards, ...(g.checkIn ? { checkIn: true } : {}), ...(frozen && r.action?.frozen ? { moneyFrozen: true } : {}), ...(g.attachmentCount ? { attachments: { received: g.attachmentCount, failed: g.attachmentsFailed } } : {}) };
   }
 
   /** A person decided a desk card (the fleet runtime's hook): the ticket's state and the customer's next message follow. */
@@ -206,6 +252,9 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
     if (approved && result?.executed) reply = result.action === 'cancel' ? say('cancelled', lang, { order: orderId }) : say('refunded', lang, { amount: Number(result.amount).toFixed(2), order: orderId });
     else if (approved) { reply = say('stillWaiting', lang, { order: orderId }); if (t.status !== 'emergency') t.status = 'needs_person'; t.note = str(`approved but not run: ${result?.error || (result?.reasons || []).join('; ') || 'unknown'}`, 400); }
     else reply = say('refused', lang, { order: orderId, why: { t: 'notApprovedWhy' } });   // round 23: the reason is translated with the reply
+    // round 29 (gap 3): a refund a person approved is a refund that ran in this ticket: a later amount is read as a correction of it
+    if (approved && result?.executed && result.action !== 'cancel' && orderId && Number.isFinite(Number(result.amount))) t.state.ran = [...(Array.isArray(t.state.ran) ? t.state.ran : []), { orderId, amount: Number(result.amount) }].slice(-10);
+    if (approved && result?.executed && result.action === 'cancel' && orderId) t.state.cancelled = [...new Set([...(Array.isArray(t.state.cancelled) ? t.state.cancelled : []), orderId])].slice(-20);
     if (Array.isArray(t.state.agentTexts)) t.state.agentTexts = [...t.state.agentTexts, reply].slice(-20);
     save(t);
     fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', reply);
@@ -221,7 +270,19 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
   }
   /** Tickets waiting for a person (staff view): emergencies first (round 23, ruling 2), then the newest. */
   function handoffs({ limit = 50 } = {}) {
-    return db.prepare("SELECT id, thread_id AS threadId, status, note, updated_at AS updatedAt FROM support_desk_tickets WHERE status IN ('needs_person', 'emergency') ORDER BY (status = 'emergency') DESC, updated_at DESC LIMIT ?").all(Math.min(500, Math.max(1, limit)));
+    const n = Math.min(500, Math.max(1, limit));
+    const rows = db.prepare("SELECT id, thread_id AS threadId, status, note, updated_at AS updatedAt FROM support_desk_tickets WHERE status IN ('needs_person', 'emergency') ORDER BY (status = 'emergency') DESC, updated_at DESC LIMIT ?").all(n);
+    // round 29 (gap 3): the combined notes of the last day (one per customer per hour), after the emergencies
+    const ov = db.prepare('SELECT * FROM support_desk_overflow WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT ?').all(now() - 24 * HOUR, n)
+      .map(r => ({ id: r.id, threadId: null, status: 'needs_person', kind: 'card_overflow', note: str(overflowNote(r), 2000), count: r.count, updatedAt: r.updated_at }));
+    const em = rows.filter(r => r.status === 'emergency'), rest = rows.filter(r => r.status !== 'emergency');
+    return [...em, ...ov, ...rest].slice(0, n);
   }
-  return { message, ticket, handoffs, onDecision };
+  /** Round 29 (gap 3): the combined staff notes (requests past the hourly card limit), newest first. */
+  function overflowNotes({ customerId = null, limit = 50 } = {}) {
+    const rows = customerId != null ? db.prepare('SELECT * FROM support_desk_overflow WHERE customer_id = ? ORDER BY updated_at DESC LIMIT ?').all(String(customerId), Math.min(500, Math.max(1, limit)))
+      : db.prepare('SELECT * FROM support_desk_overflow ORDER BY updated_at DESC LIMIT ?').all(Math.min(500, Math.max(1, limit)));
+    return rows.map(r => ({ id: r.id, customerId: r.customer_id, count: r.count, requests: JSON.parse(r.requests || '[]'), note: overflowNote(r), createdAt: r.created_at, updatedAt: r.updated_at }));
+  }
+  return { message, ticket, handoffs, overflowNotes, onDecision };
 }

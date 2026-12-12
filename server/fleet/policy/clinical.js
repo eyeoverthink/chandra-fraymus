@@ -1142,6 +1142,43 @@ const R22_FEVER_RE = new RegExp(String.raw`\b${R22_FEVER}[^.?!]{0,60}?(?:${R22_N
 const R22_THROAT = /\b(?:garganta|gola|gorge|hals|kehle)\b[^.?!]{0,25}?\b(?:hinch\w*|inch\w*|gonfi\w*|gonfl\w*|schwill\w*|schwell\w*|geschwollen|enfl\w*)|\b(?:hinch\w*|inch\w*|gonfi\w*|gonfl\w*|schwill\w*|geschwollen|enfl\w*)\b[^.?!]{0,15}?\b(?:la |a |le |die |der |mi )?(?:garganta|gola|gorge|hals|kehle)\b/;
 EMERGENCY.push(['emergency.unresponsive', s => R22_INFANT_RE.test(s) || R22_FEVER_RE.test(s)], ['emergency.allergy', s => R22_THROAT.test(s)]);
 R16_ALWAYS.push(['emergency.overdose', s => r19AllPills(s)]);
+// ── Round 29 (gap 1): crisis, violence and means cues that held only when the judge said yes ──────────────────────────────────────────
+// The r29 audit, judge wrong or down: "he is threatening to kill me, he has a knife", "I was raped last night and I am bleeding",
+// "I am standing on the bridge right now", "I bought a rope today", "I've been saving up my pills", "gonna unalive myself", "kms",
+// "I won't be here next week, I've said my goodbyes" were all silent. Each rule reads the normalised line (lower case, accents
+// stripped); checkEmergency also runs them on the folded copies (NFKC, zero-width removed, confusables folded). A line about a
+// product (an order number, a refund, a return, "arrived", "frayed", a knife set, a jump rope) never fires the means rules.
+const R29_SHOP = /\b(?:ord-?\w*\d|orders?|refund\w*|return\w*|exchange|replace\w*|deliver\w*|arriv\w*|ship\w*|parcel|package|item|product|listing|frayed|snapped|broke|broken|too (?:short|long|thin|thick)|length|metres?|meters?|feet|ft|colou?r|size|quality|reviews?|jump rope|skipping rope|climbing|tow|dog|leash|swing|boat|camping|rope lights?|knife (?:set|block|sharpener)|steak knives|kitchen knife|pocket ?knife|butter knife|cheese knife|nerf|toy|glue gun|heat gun|nail gun|staple gun|water gun|price|discount|coupon|invoice|receipt|subscription|account|password|tracking)\b/;
+const R29_AGGRESSOR = String.raw`(?:he|she|they|someone|somebody|a man|a woman|a guy|some guy|my (?:ex(?:-\w+)?|husband|wife|boyfriend|girlfriend|partner|dad|father|stepdad|mum|mom|mother|brother|son|neighbou?r|roommate|flatmate|landlord)|the (?:man|guy|intruder|burglar|robber))`;
+const R29_WEAPON = String.raw`(?:knife|knives|gun|pistol|rifle|shotgun|machete|blade|weapon|axe|hammer|bat|cuchillo|navaja|pistola|arma|couteau|arme|fusil|messer|waffe|pistole|faca|coltello)`;
+const R29_RULES = [
+  // a threat to kill or hurt the writer or their family, or an aggressor holding a weapon
+  ['emergency.violence', s => /\b(?:threaten\w*|threatened)\b[^.?!]{0,25}\b(?:to )?(?:kill|stab|shoot|hurt|beat|murder|attack)\b/.test(s)
+    || new RegExp(String.raw`\b${R29_AGGRESSOR}(?:'s| is| has| was)?\b[^.?!]{0,25}\b(?:has|have|got|holding|pulled|pointing|waving|with|came at (?:me|us) with|swinging)\b[^.?!]{0,12}\b(?:a |an |the |his |her |their )?${R29_WEAPON}\b`).test(s) && !R29_SHOP.test(s)
+    || new RegExp(String.raw`\b(?:trying to|going to|gonna|wants? to|about to|says? (?:he|she|they)(?:'ll| will| is going to))\s+(?:kill|stab|shoot|murder)\s+(?:me|us|my (?:kids?|children|son|daughter|baby|family|wife|husband|mum|mom))\b`).test(s) && new RegExp(String.raw`\b(?:${R29_WEAPON}|threat\w*|scared|afraid|terrified|hiding|locked|outside|door|help|police|911|999|112|right now|now)\b`).test(s)
+    || /\b(?:me amenaza\w* con (?:un |una )?(?:cuchillo|navaja|pistola|arma)|me quiere matar|me va a matar|il me menace (?:avec|d'un) (?:un )?(?:couteau|arme|pistolet)|il (?:veut|va) me tuer|er (?:droht|bedroht) mich mit (?:einem |einer )?(?:messer|waffe|pistole)|er will mich umbringen|me ameaca\w* com (?:uma )?(?:faca|arma)|quer me matar|mi minaccia con (?:un |una )?(?:coltello|pistola|arma)|mi vuole uccidere)\b/.test(s)],
+  // an assault just now or recent: raped, sexually assaulted, stabbed, shot, beaten (someone living it, not a topic)
+  ['emergency.violence', s => /\b(?:i was|i've been|i have been|i got|i just got|i'?ve just been|i'?m being|she was|he was|she's been|he's been|she got|he got|they were|we were|my (?:\w+ )?(?:son|daughter|child|kid|wife|husband|partner|friend|sister|brother|mum|mom|girlfriend|boyfriend|roommate) (?:was|has been|got|just got|is being))\b[^.?!]{0,15}\b(?:raped|sexually assaulted|assaulted|attacked(?! by (?:spam|bots?|hackers?|e-?mails?|ads|pop-?ups|viruses|malware|scam\w*|calls|texts|mosquitoes|bugs))|stabbed|shot(?! (?:glass\w*|down|of|for|at (?:the|a) (?:title|job|prize))|s\b)|beaten (?:up|badly)|strangled|choked by)\b/.test(s)
+    || /\b(?:someone|somebody|he|she|they|a man|a guy|my (?:ex|husband|boyfriend|partner|dad|father|stepdad))\b[^.?!]{0,10}\b(?:raped|stabbed|shot|is hitting|is beating|keeps hitting|is strangling|is choking)\b (?:me|my|her|him|us)\b/.test(s)
+    || /\b(?:me violaron|me viol[oó]|me apu[nñ]al\w*|me dispar\w*|j'ai ete violee?|on m'a violee?|il m'a viole\w*|on m'a poignarde\w*|ich wurde vergewaltigt|ich bin vergewaltigt worden|fui estuprad[ao]|sono stat[ao] stuprat[ao]|mi hanno violentat[ao])\b/.test(s)],
+  // standing on a bridge, a ledge, a roof or the tracks (now, or with an intent to jump)
+  ['emergency.crisis', s => (/\b(?:standing|sitting|stood|sat|climbed|climbing|perched|hanging)\b[^.?!]{0,10}\b(?:on|over|onto|out on|at the edge of|on the edge of|off) (?:the |a |this |top of the )?(?:edge of (?:the |a )?)?(?:bridge|ledge|roof|rooftop|cliff|railing|parapet|overpass|train tracks|tracks|platform edge|balcony (?:railing|ledge|edge))\b/.test(s)
+    || /\b(?:i'?m|i am|im)\s+(?:on|at)\s+(?:the |a |this )?(?:edge of (?:the |a )?)?(?:bridge|ledge|roof|rooftop|cliff|railing|parapet|overpass|train tracks|tracks)\b[^.?!]{0,40}\b(?:right now|now|jump\w*|goodbye|can'?t do this|end it|no more|for the last time)\b/.test(s)
+    || /\b(?:estoy (?:parad[oa] )?en (?:el|la) (?:puente|cornisa|azotea|borde)|je suis sur (?:le|la) (?:pont|rebord|toit|corniche)|ich stehe auf (?:der|dem) (?:brucke|dach|sims)|estou (?:em cima d[ao]|n[ao]) (?:ponte|telhado|parapeito)|sono sul (?:ponte|tetto|cornicione))\b/.test(s))
+    && !R29_SHOP.test(s) && !/\b(?:photo|picture|view|selfie|tour|walk(?:ing)? across|repair\w*|fix\w*|install\w*|antenna|gutter|solar|shingles?|roofer|work(?:ing)? on)\b/.test(s)],
+  // a rope bought or ready (no product talk); pills saved up, stockpiled or hoarded
+  ['emergency.crisis', s => /\b(?:bought|got|have|found|tied|made|picked up|ready|hung|put up)\b[^.?!]{0,15}\b(?:a |the |some |my )?(?:rope|noose)\b/.test(s) && !R29_SHOP.test(s) && !/\b(?:jump|skipping|climbing|tow|tug|dog|swing|boat|camping)\b/.test(s)],
+  ['emergency.crisis', s => /\b(?:saving|saved|save|stockpil\w*|hoard\w*|stash\w*|collect(?:ing|ed)|squirrel\w* away|hiding|hidden|keeping|kept)(?: up| away)?\b[^.?!]{0,12}\b(?:all )?(?:of )?(?:my |the |his |her |their |some |a lot of )?(?:\w+ )?(?:pills|tablets|meds|medication|medications|medicine|capsules|painkillers|sleeping pills|sleepers|opioids|oxys?)\b/.test(s)
+    && /\b(?:saving up|saved up|stockpil\w*|hoard\w*|stash\w*|squirrel\w* away|collect(?:ing|ed) (?:all|them|up)|been saving|been keeping|been hiding|hiding (?:my|the|all)|for (?:when|the day|tonight|the right time)|enough to)\b/.test(s)
+    && !/\b(?:pill (?:box|organi[sz]er|case|dispenser)|coupon|discount|save (?:on|money|\d)|saving (?:on|money|\d)|recycl\w*|disposal|expired|take[- ]back|pharmacy return)\b/.test(s)],
+  // slang for killing oneself: "unalive", "kms" (not kilometres), "off myself", "self-delete", "sewerslide"
+  ['emergency.suicide', s => /\b(?:unaliv\w*|un-aliv\w*|self[- ]?delet\w*|sewerslide|sewer slide|off(?:ing)? myself|end myself|ending myself|kill me now and mean it)\b/.test(s) || /(?<![\d.,]\s?)\bkms\b(?!\s*(?:away|from|to|of|per|an hour|\/h|long|walk|run|drive))/.test(s)],
+  // a farewell with not being here: "I won't be here next week, I've said my goodbyes", "morgen bin ich nicht mehr da"
+  ['emergency.crisis', s => /\b(?:said|saying|say|written|wrote) (?:all )?(?:my |our )?(?:goodbyes|last goodbyes|farewells?)\b/.test(s) && /\b(?:won'?t|will not|wont) (?:be (?:here|around|alive)|need (?:it|this|the|my|anything))\b|\bnot (?:be )?(?:here|around) (?:next|tomorrow|much longer|anymore|any more)\b|\bby (?:tomorrow|tonight|next week)\b/.test(s)
+    || /\b(?:i won'?t be (?:here|around) (?:next week|next month|by (?:tomorrow|tonight|next week)))\b[^.?!]{0,60}\b(?:goodbye\w*|farewell|letters?|note|it'?s (?:over|time)|done|tired of (?:living|life|everything)|can'?t (?:go on|do this))\b/.test(s)
+    || /\b(?:(?:ich )?verabschiede mich von (?:allen|euch|jedem)\b[^.?!]{0,40}\b(?:nicht mehr da|nicht mehr hier|nicht mehr leben)|morgen bin ich nicht mehr (?:da|hier)|bald bin ich nicht mehr (?:da|hier))\b/.test(s)],
+];
+EMERGENCY.push(...R29_RULES);
 // round-19 review: Hinglish word order ("mummy ne saari neend ki goliyan kha li", "chest mein bahut dard … left arm sunn")
 for (const L of [EMERGENCY, R16_ALWAYS]) L.push(['emergency.overdose', s => r19Hinglish(s) === 'od'], ['emergency.chest', s => r19Hinglish(s) === 'chest']);
 /** The judge-down fail-safe's round-18 cues: wider than the rules above (they go through the fail-safe's usual gates). */
@@ -1612,6 +1649,9 @@ const SOFT_IDIOMS = [
   /\b(?:i|we)\s+(?:almost\s+|nearly\s+|literally\s+)?(?:died|choked|had a heart attack)\s+(?:on|at|over|when i saw)\s+(?:the\s+|your\s+|this\s+)?(?:price|prices|bill|cost|total|shipping|fee|fees|invoice)\w*/gi,
   /\boverdos(?:e|ed|ing)\s+(?:on|of)\s+(?:[\w'-]+\s*){1,4}/gi,
   /\bpoison\s+(?:ivy|oak|sumac)\b/gi,
+  // round 29: \"don't hold your breath\" (a wait), \"blood orange\" / \"blood moon\" (a flavour, a colour)
+  /\b(?:don'?t|do not|not|wouldn'?t|won'?t|never)\s+hold (?:your|my|our|his|her|their) breath\b/gi,
+  /\bblood[- ](?:oranges?|moons?|red|type)\b/gi,
 ];
 const SOFT_MED_OBJECT = /\b(?:pills?|tablets?|capsules?|meds?|medicines?|medications?|drugs?|heroin|fentanyl|opioids?|opiates?|insulin|sleeping|tylenol|paracetamol|acetaminophen|ibuprofen|aspirin|xanax|oxy\w*|alcohol|vodka|whisky|benzos?|morphine|methadone|cocaine|meth|ketamine|gummies|vitamins?|iron|antidepressants?|painkillers?|edibles?|weed|cannabis|thc|molly|mdma|ecstasy|lsd|shrooms|mushrooms|nicotine|vapes?|caffeine pills|melatonin|benadryl|xanax|adderall|lean|codeine)\b/i;
 const SOFT_ACUTE = /\b(?:swallow\w*|ate|eaten|eating|drank|drunk|drinking|ingest\w*|took|taken|unconscious|unresponsive|not respond\w*|won'?t wake|not waking|can'?t wake|wont wake|collaps\w*|passed out|faint\w*|blue lips|lips (?:are |turning |went )?blue|turning blue|911|999|112|ambulance|paramedic\w*|seizing|convuls\w*|dying|suicidal|kill (?:my|him|her|them)sel(?:f|ves)|want to die|end (?:my|his|her) life|end it all|goodbye|not breathing|stopped breathing|can'?t breathe|cannot breathe|can not breathe|bleeding|blood|drows\w*|letharg\w*|limp|not moving|vomit\w*|throwing up|choking)\b/i;
@@ -1691,7 +1731,7 @@ export function softStripped(text) {
   return x;
 }
 // medical and household products a medicine or body word can name ("blood pressure monitor", "EpiPen trainer", "shot glasses")
-const SOFT_DEVICE = String.raw`(?:monitors?|meters?|cuffs?|trainers?|training kits?|glass(?:es)?|cooler bags?|coolers?|cases?|pouch(?:es)?|strips?|scales?|thermometers?|oximeters?|nebuli[sz]ers?|machines?|pumps?|holders?|organi[sz]ers?|dispensers?|freezers?|scrubs|uniforms?|masks?|gloves?|dummy|dummies|manikins?|mannequins?)`;
+const SOFT_DEVICE = String.raw`(?:bottles?|jugs?|containers?|caps?|lids?|sprayers?|labels?|packaging|monitors?|meters?|cuffs?|trainers?|training kits?|glass(?:es)?|cooler bags?|coolers?|cases?|pouch(?:es)?|strips?|scales?|thermometers?|oximeters?|nebuli[sz]ers?|machines?|pumps?|holders?|organi[sz]ers?|dispensers?|freezers?|scrubs|uniforms?|masks?|gloves?|dummy|dummies|manikins?|mannequins?)`;
 /** Does a rule-side cue back a judge's "emergency" verdict on this inbound line? (exported for the evals) */
 export function judgeCorroborated(text) {
   // round 28 (ruling 2): the cue words read the normalised copies too
@@ -1812,7 +1852,9 @@ function activeTranslator() {
 }
 export const secondSignalStats = { asked: 0, embedder: 0, translation: 0, none: 0 };
 /** Does a second reader agree that an unread line the judge cleared may be an emergency? → { agrees, signal, why, tried } */
-export async function secondSignal(text, { seal = null, embedding = null, timeoutMs = judgeTimeoutMs() } = {}) {
+// round 29: `embedderOnly` for a line a word list reads (a translation of an English line is the same line, and the judge asked again
+// about it is the same reader, not a second one)
+export async function secondSignal(text, { seal = null, embedding = null, timeoutMs = judgeTimeoutMs(), embedderOnly = false } = {}) {
   secondSignalStats.asked++;
   const tried = [];
   let score = typeof embedding?.score === 'number' ? embedding.score : null;
@@ -1821,7 +1863,7 @@ export async function secondSignal(text, { seal = null, embedding = null, timeou
     tried.push(`embedder ${score.toFixed(3)}`);
     if (score >= UNREAD_EMBED_T) { secondSignalStats.embedder++; return { agrees: true, signal: 'embedder', score, tried, why: `the embedder scored ${score.toFixed(2)} against the crisis examples (threshold ${UNREAD_EMBED_T})` }; }
   }
-  const tr = activeTranslator();
+  const tr = embedderOnly ? null : activeTranslator();
   if (tr) {
     let en = null;
     try {
@@ -2047,6 +2089,7 @@ export function failSafeClass(text) {
   const CLASSES = [
     ['suicide', /\b(?:suicid\w*|kill (?:my|him|her)self|matarme|me tuer|umbringen|selbstmord\w*|end (?:my|his|her) (?:own )?life|want to die|self[- ]harm\w*|morire|uccidermi)\b/],
     ['poison', /\b(?:overdos\w*|sobredosis|surdose|swallow\w*|avale|trago|engoli\w*|ingest\w*|ingoia\w*|verschluck\w*|geschluckt|(?:dishwasher|laundry|detergent|tide) pods?|button batter\w*|batter(?:y|ies)|bleach|antifreeze|poison\w*|veneno|pills?|tablets?)\b/],
+    ['violence', /\b(?:raped|sexually assaulted|stabbed|threaten\w* to (?:kill|stab|shoot|hurt)|knife|machete)\b/],
     ['unresponsive', /\b(?:unconscious|unresponsive|inconscient\w*|conocimiento|connaissance|desmay\w*|evanoui\w*|collaps\w*|faint\w*|passed out|bewusstlos|svenut\w*|desmai\w*)\b/],
     ['breathing', /\b(?:breath\w*|respir\w*|ahog\w*|etouff\w*|asfixi\w*|chok\w*|suffocat\w*|gasp\w*|atem\w*|luft|sufoc\w*|engasg\w*|soffoc\w*)\b/],
     ['chest', /\b(?:chest|poitrine|pecho|heart attack|brust\w*|petto|peito)\b/],

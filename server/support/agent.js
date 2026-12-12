@@ -203,7 +203,9 @@ function baseAgent({ actions, context, chat, answer }) {
    * state, ticketId }.
    *   outcome: answered | escalated | refunded | cancelled | refused | status | ask | verify | withdrawn
    */
-  async function handle({ customerId, text, state = {}, ticketId = null, origin = 'customer' }) {
+  // round 29 (gap 1): `moneyFrozen` (the ticket had an emergency or a check-in): no refund or cancel runs on its own; each becomes a
+  // staff card, whatever the money gate and the store policy would allow
+  async function handle({ customerId, text, state = {}, ticketId = null, origin = 'customer', moneyFrozen = false }) {
     const tid = ticketId || state.ticketId || 'tk-' + randomUUID().slice(0, 10);
     const lang = state.lang || (await detectLanguageWithModel(text, { chat })).lang;
     // round 23 (ruling 4): each fixed piece of this turn's reply is kept with its English twin; when any piece has no translation in
@@ -241,8 +243,19 @@ function baseAgent({ actions, context, chat, answer }) {
       const ranNow = outcome === 'refunded' && action?.executed && orderId ? [...ran, { orderId, amount: Number(action.amount) }].slice(-10) : ran;
       // round 24 (ruling 3): the last action on an order, so a follow-up ("yes", "can I cancel it?") is read against it
       const lastNow = orderId ? { intent, orderId, outcome } : (state.last || null);
-      const st = { ticketId: tid, lang, turns, agentTexts: [...agentTexts, r].slice(-20), cancelled: cancelledAdd ? [...new Set([...cancelled, cancelledAdd])] : cancelled, ...(ranNow.length ? { ran: ranNow } : {}), ...(pending ? { pending } : {}), ...(lastNow ? { last: lastNow } : {}) };
+      const knownNow = knownAfter(orderId);
+      const st = { ticketId: tid, lang, turns, agentTexts: [...agentTexts, r].slice(-20), cancelled: cancelledAdd ? [...new Set([...cancelled, cancelledAdd])] : cancelled, ...(ranNow.length ? { ran: ranNow } : {}), ...(pending ? { pending } : {}), ...(lastNow ? { last: lastNow } : {}), ...(knownNow ? { known: knownNow } : {}) };
       return { reply: r, outcome, intent, lang: replyLang, citations, action, ticketId: tid, state: st, ...(ans ? { answer: ans } : {}) };
+    };
+    // round 29 (gap 3): the order number and the amount the customer already gave in this ticket ("my order ORD-1 came damaged" /
+    // "please refund forty dollars"), so the desk does not ask for them again; an order named now, or an amount stated now, replaces them
+    const known0 = state.known && typeof state.known === 'object' ? state.known : null;
+    const knownAfter = (orderId = null) => {
+      const oid = (orderId || fresh.orderId || known0?.orderId || null);
+      if (!oid) return null;
+      const sameOrder = known0?.orderId && String(known0.orderId).toUpperCase() === String(oid).toUpperCase();
+      const amt = fresh.amount != null && !fresh.amountUnclear ? { amount: Number(fresh.amount), at: Date.now() } : sameOrder && known0?.amount != null ? { amount: known0.amount, at: known0.amountAt || null } : null;
+      return { orderId: String(oid).toUpperCase(), ...(amt ? { amount: amt.amount, amountAt: amt.at } : {}) };
     };
     const orderFor = id => (id && customerId ? actions.lookupFor(id, customerId).order || null : null);
     const cur = o => o?.currency || actions.policy?.baseCurrency || 'USD';
@@ -419,7 +432,7 @@ function baseAgent({ actions, context, chat, answer }) {
         policyFacts: actions.facts?.(id, customerId, { action: intent, amount: f.amount }) ?? null }; });
       const list = cards.map(c => c.orderId).join(', ');
       const staffNote = `one message names ${ids.length} orders (${ids.join(', ')}): each is held for a person on its own card; the customer wrote "${String(text).slice(0, 200)}"`;
-      return finish('escalated', sayT(intent === 'cancel' ? 'heldManyCancel' : 'heldMany', lang, { orders: list }) + nf, { intent, orderId: cards[0].orderId, action: { executed: false, cards, staffNote }, pending: { kind: 'heldMany', intent, cards } });
+      return finish('escalated', sayT(intent === 'cancel' ? 'heldManyCancel' : 'heldMany', lang, { orders: list }) + nf, { intent, orderId: cards[0].orderId, action: { executed: false, cards, staffNote, ...(moneyFrozen ? { frozen: true } : {}) }, pending: { kind: 'heldMany', intent, cards } });
     }
     /** Ask again after a clear change while a question is pending: a new question about this turn. */
     function reask(order, orderId, ch, prev) {
@@ -452,14 +465,20 @@ function baseAgent({ actions, context, chat, answer }) {
       // round 22 (ruling 2): stated / whole / unclear / foreign, from the amount and the customer's own words
       const f = cardAmountFields({ amount: amount ?? null, order, texts: custTexts(), wholeOk });
       const card = { id: newCardId(), status: 'pending', orderId, ...f, currency: cur(order), at: Date.now(), policyFacts: actions.facts?.(orderId, customerId, { amount: f.amount }) ?? null };
-      return finish('escalated', sayT('needsApproval', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote, card, ...extra }, pending: { kind: 'held', card } });
+      return finish('escalated', sayT('needsApproval', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote, card, ...extra, ...(moneyFrozen ? { frozen: true } : {}) }, pending: { kind: 'held', card } });
     }
 
     async function act({ intent, orderId: named0 = null, amount = null, amountUnclear = false, mismatch = null, clarified = null, confirmedCancel = false, correction = false, fromContext = false }) {
       const named = named0;
       let orderId = named || context?.resolveOrder(customerId, text) || null;
+      // round 29 (gap 3): the order the customer named earlier in this ticket
+      if (!orderId && known0?.orderId && ['refund', 'cancel', 'status'].includes(intent)) orderId = known0.orderId;
       // "my last order", resolved from this customer's own history; round 24: or the order this ticket just discussed ("sie", "it")
       const fromMemory = (!named && !!orderId) || (fromContext && !!orderId);
+      // round 29 (gap 3): the amount the customer stated earlier in this ticket for this order, when this turn names none and does not
+      // ask for the whole order (the money gate still reads the whole conversation and holds any doubt)
+      if (intent === 'refund' && amount == null && !amountUnclear && !clarified && !correction && known0?.amount != null && orderId
+        && String(known0.orderId).toUpperCase() === String(orderId).toUpperCase() && !amountish(text) && !asksWhole(text)) amount = Number(known0.amount);
       if (intent === 'human') return finish('escalated', sayT('human', lang), { intent });
       if (intent === 'question') {
         const a = await answer(text, { lang });
@@ -502,6 +521,7 @@ function baseAgent({ actions, context, chat, answer }) {
       if (!gate.allow) {
         // ruling 1: held only because a message is not a strict template: ONE clarifying question instead of a silent hold, when
         // the store's policy would allow the refund (a refund it would refuse or send to a person is not asked about)
+        // (round 29: also on a ticket whose money is frozen: a question runs nothing, and the answer then becomes a staff card)
         if (actName === 'refund' && gate.ask) {
           const askAmount = gate.ask.kind === 'confirm' ? gate.ask.amount : null;
           const pol = actions.check('refund', { orderId, ...(askAmount != null ? { amount: askAmount } : {}) }, { customerId });
@@ -520,6 +540,15 @@ function baseAgent({ actions, context, chat, answer }) {
         const why = `${gate.withdrawn ? 'the customer took it back' : 'held for a person'}: ${gate.reasons.join('; ')}`;
         if (actName === 'refund') return hold(orderId, order, gate.stated?.amounts?.length === 1 ? gate.stated.amounts[0] : amount, why, { gate });
         return finish('escalated', sayT('human', lang), { intent, orderId, action: { executed: false, staffNote: why, gate } });
+      }
+      // round 29 (gap 1): money is frozen on this ticket (an emergency or a check-in earlier): a person decides, nothing runs on its own
+      if (moneyFrozen) {
+        const why = `money is frozen on this ticket after a safety concern (an emergency or a check-in earlier in it): a person decides this ${actName}${ranText}`;
+        if (actName === 'refund') return hold(orderId, order, amount, why, { frozen: true }, { wholeOk: amount == null });
+        const pol = actions.check('cancel', { orderId }, { customerId });
+        if (pol.decision === 'deny') return finish('refused', sayT('refused', lang, { order: orderId, why: englishPiece((pol.reasons || ['it could not be done']).join('; ')) }), { intent, orderId, action: { executed: false, ...pol } });
+        const card = { id: newCardId(), status: 'pending', action: 'cancel', orderId, amount: null, amountState: 'cancel', currency: cur(order), at: Date.now(), customerWrote: custTexts().slice(-3).map(t => t.slice(0, 200)), policyFacts: actions.facts?.(orderId, customerId, { action: 'cancel' }) ?? null };
+        return finish('escalated', sayT('needsApproval', lang, { order: orderId }), { intent, orderId, action: { executed: false, staffNote: why, cards: [card], frozen: true }, pending: { kind: 'heldMany', intent: 'cancel', cards: [card] } });
       }
       // ruling 3: a cancel needs a confirmation turn (the store's policy is read first: a cancel it refuses is refused now)
       if (actName === 'cancel' && !confirmedCancel) {
