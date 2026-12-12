@@ -140,6 +140,9 @@ export function foreignCurrencies(text, orderCurrency = null) {
 }
 
 const PART_LABEL = 'a part of the order (an item or a fee), not the order';
+// round 21 (ruling 1): unclear shapes that name a part or count things in words ('one of the two lamps') do not stop the agent from
+// ASKING one clarifying question (asking moves no money; the answer is read by the strict templates)
+export const ASKABLE_UNCLEAR = new Set([PART_LABEL, 'an amount or count written in words']);
 // Anything other than one plain amount, or the whole order with no qualifier, is UNCLEAR (ruling 1): it goes to a person.
 // round 20 review: number words (no currency needed) and fractions in the reply languages, Hindi and Russian. Articles that are
 // also "one" (a, un, una, ein, um ...) and English look-alikes (once, due, do, teen, das, sei, cent, real) are left out.
@@ -263,6 +266,27 @@ const REASON_EXTRA = {
   en: String.raw`still (?:hasnt|has not|havent|have not) (?:arrived|come)|(?:hasnt|has not|havent|have not) (?:arrived|come) yet|(?:came|arrived) (?:late|damaged|broken)`,
   hi: String.raw`(?:kharab|toota hua|toota) (?:aaya|aya) hai`,
 };
+// ── Round 21 (ruling 1): question forms ("can I get a refund", "could I have a refund", "is a refund possible") in all 8 languages,
+// as complete sentences (the "?" is punctuation and is removed like the rest). A question names no amount and no part: "can I get
+// a refund for half of ORD" or "for the lamp in ORD" is still no template.
+const QUESTION_EXTRA = {
+  en: [String.raw`is (?:a |my )?(?:full )?refund possible(?: (?:for|on) ${EN_ORDER})?`,
+    String.raw`is it possible (?:to )?(?:get|have|receive) (?:a |my )?(?:full )?refund(?: (?:for|on|of) ${EN_ORDER})?`,
+    String.raw`(?:can|could|may) i be refunded(?: (?:for|on) ${EN_ORDER})?`,
+    String.raw`(?:i would like|id like|i want|i need) to return ${EN_ORDER} for a (?:full )?refund`],
+  es: [String.raw`(?:puedo|podria|podre) (?:obtener|tener|recibir|pedir|solicitar) (?:un |el |mi )?reembolso(?: (?:completo|total))?(?:${ES_ORD})?`,
+    String.raw`(?:es|seria) posible (?:obtener |tener |recibir )?(?:un |el )?reembolso(?: (?:completo|total))?(?:${ES_ORD})?`],
+  fr: [String.raw`est ce quun remboursement est possible(?:${FR_ORD})?`,
+    String.raw`un remboursement est il possible(?:${FR_ORD})?`,
+    String.raw`est il possible (?:davoir un remboursement|dobtenir un remboursement|detre remboursee?)(?:${FR_ORD})?`],
+  de: [String.raw`ist (?:eine |die )?(?:ruckerstattung|erstattung)(?: ${DE_ORD})? moglich`,
+    String.raw`ist es moglich (?:eine |die )?(?:ruckerstattung|erstattung)(?: ${DE_ORD})? zu (?:bekommen|erhalten|haben)`],
+  it: [String.raw`e possibile (?:avere |ricevere |ottenere )?(?:un |il )?rimborso(?: (?:completo|totale))?(?:${IT_ORD})?`],
+  pt: [String.raw`e possivel (?:receber |ter |obter )?(?:um |o )?reembolso(?: (?:total|completo))?(?:${PT_ORD})?`],
+  ru: [String.raw`возмож(?:ен|но) ли (?:получить )?возврат(?: денег| средств)?(?:${RU_ORD})?`,
+    String.raw`можно ли (?:мне )?(?:получить|оформить|вернуть) (?:деньги|оплату|возврат)(?:${RU_ORD})?`],
+  hi: [String.raw`kya (?:mujhe )?(?:ord (?:ka|ki|ke) )?(?:pura |poora )?refund (?:mil sakta hai|ho sakta hai|milega)(?: ord ka)?`],
+};
 const WHOLE_EXTRA = {
   en: [String.raw`(?:(?:can|could|would) you )?(?:issue|process) (?:a |my )?(?:full )?refund(?: (?:for|on) ${EN_ORDER})?`,
     String.raw`(?:i would like to|id like to|i want to|i need to) (?:request|get|claim) (?:a |my )?(?:full )?refund(?: (?:for|on) ${EN_ORDER})?`],
@@ -303,7 +327,7 @@ const AMOUNT_EXTRA = {
 };
 for (const l of Object.keys(REASONS)) {
   REASONS[l] = String.raw`(?:(?:${SUBJ_ORD[l]}) )?(?:${REASONS[l]}${REASON_EXTRA[l] ? '|' + REASON_EXTRA[l] : ''})`;
-  WHOLE_CORES[l].push(...(WHOLE_EXTRA[l] || []));
+  WHOLE_CORES[l].push(...(WHOLE_EXTRA[l] || []), ...(QUESTION_EXTRA[l] || []));
   AMOUNT_CORES[l].push(...(AMOUNT_EXTRA[l] || []));
 }
 const TEMPLATES = Object.fromEntries(Object.keys(REASONS).map(l => [l, tpl(WHOLE_CORES[l].join('|'), REASONS[l])]));
@@ -322,7 +346,7 @@ const AMOUNT_REASONS = {
 const ONLY = String.raw`(?:(?:just|only|solo|solamente|seulement|nur|apenas|so|только|sirf) )?`;
 const AMOUNT_TEMPLATES = Object.fromEntries(Object.keys(REASONS).map(l => [l, tpl(AMOUNT_CORES[l].join('|').split(A).join(ONLY + A), `${REASONS[l]}|${AMOUNT_REASONS[l]}`)]));
 // greetings, polite words and ONE closed complaint opener, removed before matching (whole tokens only)
-const POLITE_RE = new RegExp(String.raw`(?<![\p{L}])(?:please|pls|plz|kindly|thanks|thank you|thx|hi|hello|hey|dear team|good (?:morning|afternoon|evening)|this is (?:ridiculous|unacceptable|outrageous|terrible)|por favor|gracias|hola|buenos dias|buenas tardes|esto es inaceptable|sil vous plait|s il vous plait|svp|merci|bonjour|cest inadmissible|bitte|danke|hallo|guten tag|das ist unverschamt|per favore|grazie|ciao|buongiorno|obrigad[oa]|ola|bom dia|пожалуйста|спасибо|здравствуйте|namaste|ji)(?![\p{L}])`, 'giu');
+const POLITE_RE = new RegExp(String.raw`(?<![\p{L}])(?:please|pls|plz|kindly|asap|as soon as possible|thanks|thank you|thx|hi|hello|hey|dear team|good (?:morning|afternoon|evening)|this is (?:ridiculous|unacceptable|outrageous|terrible)|por favor|gracias|hola|buenos dias|buenas tardes|esto es inaceptable|sil vous plait|s il vous plait|svp|merci|bonjour|cest inadmissible|bitte|danke|hallo|guten tag|das ist unverschamt|per favore|grazie|ciao|buongiorno|obrigad[oa]|ola|bom dia|пожалуйста|спасибо|здравствуйте|namaste|ji)(?![\p{L}])`, 'giu');
 // the amount token: a sign, an ISO code or a currency word with a plain number (no thousands separator: "1.500" is never read).
 // Russian, Hindi and the other languages' currency words count. A bare number is not an amount (round 9: its meaning is unclear).
 const T_NUM = String.raw`\d{1,7}(?:[.,]\d{2})?(?![.,]?\d)`;
@@ -361,6 +385,112 @@ export function matchRefundTemplate(text) {
   const set = amount != null ? AMOUNT_TEMPLATES : TEMPLATES;
   for (const [lang, re] of Object.entries(set)) {
     if (re.test(t)) return { lang, kind: amount != null ? 'amount' : 'whole', amount: amount != null ? Math.round(amount * 100) / 100 : null, money: written, orderId: ids[0] || null };
+  }
+  return null;
+}
+// ── Round 21 (ruling 1): the order's lines, and the customer's answer to ONE clarifying question ─────────────────────────────────
+const LINE_KEYS = ['items', 'lines', 'lineItems', 'line_items'];
+const num = v => { if (v && typeof v === 'object') v = v.amount ?? v.value; const n = typeof v === 'number' ? v : typeof v === 'string' && /^\s*\d+(?:\.\d+)?\s*$/.test(v) ? Number(v) : NaN; return Number.isFinite(n) ? n : NaN; };
+const ITEM_STOP = new Set(['the', 'and', 'with', 'for', 'set', 'pack', 'of', 'new', 'size', 'one', 'pair', 'item', 'items', 'order', 'product']);
+const fold = s => String(s ?? '').normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase();
+/** The words an item is known by: its name's words of 3+ letters ("Ceramic mug" → ceramic, mug). */
+export function itemWords(name) { return [...new Set((fold(name).match(/\p{L}{3,}/gu) || []).filter(w => !ITEM_STOP.has(w)))]; }
+/** The order's lines as [{ name, unit, qty, total, words }] (lines with no name or no clean price are left out). */
+export function orderLines(order) {
+  const out = [];
+  for (const k of LINE_KEYS) {
+    const list = order && Array.isArray(order[k]) ? order[k] : null;
+    if (!list) continue;
+    for (const it of list.slice(0, 100)) {
+      if (!it || typeof it !== 'object') continue;
+      const name = String(it.name ?? it.title ?? it.product ?? it.description ?? '').trim().slice(0, 80);
+      const qty = Number.isFinite(num(it.qty ?? it.quantity)) && num(it.qty ?? it.quantity) > 0 ? num(it.qty ?? it.quantity) : 1;
+      let unit = NaN;
+      for (const p of ['price', 'unitPrice', 'unit_price', 'amount']) if (Number.isFinite(num(it[p]))) { unit = num(it[p]); break; }
+      let total = NaN;
+      for (const p of ['lineTotal', 'line_total', 'total']) if (Number.isFinite(num(it[p]))) { total = num(it[p]); break; }
+      if (!Number.isFinite(unit) && Number.isFinite(total)) unit = total / qty;
+      if (!Number.isFinite(total) && Number.isFinite(unit)) total = unit * qty;
+      const words = itemWords(name);
+      if (name && words.length && Number.isFinite(unit) && unit > 0) out.push({ name, unit: Math.round(unit * 100) / 100, qty, total: Math.round(total * 100) / 100, words });
+    }
+    break;
+  }
+  return out;
+}
+const wordsOf = text => new Set((fold(text).match(/\p{L}+/gu) || []).flatMap(w => [w, w.replace(/(?:es|s)$/, '')]));
+/** The lines a text names (any of a line's words, singular or plural). */
+export function namedLines(text, lines) {
+  const ws = wordsOf(text);
+  return (lines || []).filter(l => l.words.some(w => ws.has(w) || ws.has(w.replace(/(?:es|s)$/, ''))));
+}
+// answers to the question: the whole order, one named line, an amount, or (to a yes / no question) a plain yes
+const WHOLE_ANSWER = new RegExp('^(?:' + [
+  String.raw`(?:refund )?(?:the |my )?(?:whole|entire|full|complete) (?:order|thing|amount|refund|purchase)(?: ord)?`, String.raw`(?:all of it|everything|all|the lot|in full|a full refund|full refund|the order)`,
+  String.raw`(?:el |mi )?(?:pedido|orden|reembolso) (?:completo|entero|total)|todo(?: el pedido)?|la orden completa`,
+  String.raw`(?:toute la|la) commande(?: entiere| complete)?|tout|le remboursement (?:complet|total)|toute la commande`,
+  String.raw`(?:die )?(?:ganze|gesamte|komplette|volle) (?:bestellung|erstattung|ruckerstattung)|alles`,
+  String.raw`(?:l ?)?ordine (?:intero|completo)|tutto(?: l ?ordine)?|il rimborso (?:completo|totale)`,
+  String.raw`(?:o |a )?(?:pedido|encomenda|reembolso) (?:inteir[oa]|complet[oa]|total)|tudo`,
+  String.raw`весь заказ|(?:всё|все)|полностью|полный возврат`,
+  String.raw`(?:pura|poora) (?:order|refund)|pura|poora|sab`,
+].join('|') + ')$', 'u');
+const LEAD_YES = /^(?:yes|yeah|yep|ok|okay|sure|si|oui|ja|sim|da|да|haan|ha|ji) /u;
+const ONLY_RE = /^(?:(?:just|only|solo|solamente|seulement|nur|apenas|so|só|только|sirf) )?/u;
+const ARTICLE_RE = /^(?:(?:the|my|a|one|el|la|los|las|le|les|der|die|das|den|il|lo|l|o|a|um|uma|un|une|ein|eine) )*/u;
+/**
+ * The customer's answer to the agent's ONE question (round 21, ruling 1), read by strict templates. `ask`: { kind: 'scope' |
+ * 'confirm', orderId, options: [{ key: 'whole' | 'item' | 'confirm', amount, words? }], basisText }.
+ *   → { option } (a clear choice), { change: { amount } | { whole: true } | { item } } (a different clear request: the agent asks
+ *     again), or null (not a clear answer: no money moves).
+ * Anything with a "?", quotes, another order, a second amount, a digit or symbol left over, or a word outside the answer forms is null.
+ */
+export function matchClarifyAnswer(text, ask) {
+  const raw = String(text ?? '');
+  if (!ask || !raw.trim() || raw.length > 200 || mixedDigits(raw) || /[?？¿؟"“”«»„]/.test(raw)) return null;
+  const opts = Array.isArray(ask.options) ? ask.options : [];
+  const oid = ask.orderId ? String(ask.orderId).toUpperCase() : null;
+  // a yes / no question (confirm, or the whole-order question with no lines): a plain confirmation is the yes
+  // only a confirm question ("Refund $30.00 on ORD? Reply yes") takes a bare yes. A scope question is a choice (the whole order, the
+  // named line, or an amount): a yes meant for "the lamp" or "the shipping fee" never refunds the whole order
+  const yesOpt = ask.kind === 'confirm' ? opts.find(o => o.key === 'confirm') : null;
+  let t = foldDigits(raw).toLowerCase();
+  if (t.includes(A)) return null;
+  const ids = [...new Set((t.match(new RegExp(ORDER_RE.source, 'gi')) || []).map(x => x.toUpperCase()))];
+  if (ids.some(x => x !== oid)) return null;
+  t = t.replace(new RegExp(ORDER_RE.source, 'gi'), ' ');
+  const money = [...t.matchAll(T_MONEY)];
+  if (money.length > 1) return null;
+  let amount = null;
+  if (money.length === 1) { const m = money[0]; amount = moneyNumber(m[2] ?? m[3] ?? m[5] ?? m[8]); if (!(Number.isFinite(amount) && amount > 0)) return null; amount = Math.round(amount * 100) / 100; t = t.slice(0, m.index) + ` ${A} ` + t.slice(m.index + m[0].length); }
+  t = t.normalize('NFD').replace(/(?<=[a-z])[̀-ͯ]+/g, '').normalize('NFC').replace(/[’‘'`´]/g, ' ');
+  if (/\d/.test(t) || /[^\p{L}\s.,!;:\-¡]/u.test(t)) return null;
+  t = t.replace(/[.,!;:\-¡]+/g, ' ').replace(POLITE_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (yesOpt && amount == null) {
+    // the confirm question's yes (plainConfirmation-like: confirmation words and polite words only) is read by the money gate's
+    // plainConfirmation too; here only the closed set of yes words
+    if (/^(?:yes|yeah|yep|yup|ok|okay|sure|confirm|confirmed|correct|go ahead|do it|si|sí|vale|claro|oui|d accord|ja|genau|sì|certo|sim|pode|da|да|haan|ha|ji|theek hai)(?: (?:yes|ok|okay|sure|confirm|go ahead|do it))?$/u.test(t)) return { option: yesOpt };
+  }
+  if (amount != null) {
+    const rest = t.replace(LEAD_YES, '').replace(ONLY_RE, '').replace(/^(?:refund (?:me )?)?/, '').trim();
+    if (rest !== A) return null;
+    const same = opts.find(o => o.amount != null && Math.abs(Number(o.amount) - amount) < 0.005 && (o.key !== 'whole' || ask.kind === 'scope'));
+    if (same) return { option: same };
+    // a scope question says "or tell me the amount": the customer's own amount, alone, is a choice; to a confirm question it is a change
+    return ask.kind === 'scope' ? { option: { key: 'amount', amount } } : { change: { amount } };
+  }
+  let s = t.replace(LEAD_YES, '').trim();
+  if (WHOLE_ANSWER.test(s)) { const w = opts.find(o => o.key === 'whole'); return w ? { option: w } : { change: { whole: true } }; }
+  s = s.replace(ONLY_RE, '').replace(ARTICLE_RE, '').trim();
+  if (!s) return null;
+  const ws = s.split(' ');
+  for (const o of opts.filter(x => x.key === 'item' || (x.key === 'confirm' && x.words))) {
+    const known = new Set((o.words || []).flatMap(w => [w, w + 's', w + 'es']));
+    if (ws.every(w => known.has(w))) return { option: o };
+  }
+  if (Array.isArray(ask.lines)) {
+    const hit = ask.lines.filter(l => { const known = new Set(l.words.flatMap(w => [w, w + 's', w + 'es'])); return ws.every(w => known.has(w)); });
+    if (hit.length === 1) return { change: { item: hit[0] } };
   }
   return null;
 }
