@@ -1,12 +1,14 @@
 // Round 23 test harness: the support desk and the fleet routes on one in-process Express app (the real /api auth), a fresh
 // CHANDRA_DATA_DIR, the mock store and a stand-in model. Imported by test/agents-r23-*.test.js (not a test file itself).
-import { mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export async function startHarness(name, { orders = [], chat: chatIn = null } = {}) {
   const base = process.env.CHANDRA_DATA_DIR || join(process.cwd(), 'data-test-r23');
   process.env.CHANDRA_DATA_DIR = join(base, `r23-${name}-${process.pid}`);
   mkdirSync(join(process.env.CHANDRA_DATA_DIR, 'agents'), { recursive: true });
+  // a plain store agent for the fleet route (not private, not clinical): only the inbound pipeline guards its customer's lines
+  writeFileSync(join(process.env.CHANDRA_DATA_DIR, 'agents', 'r23-store.md'), '---\nid: r23-store\nname: R23 Store\nrole: Customer support agent\ntools: support.order_lookup\nprivacy: none\n---\nYou are a store support agent.\n');
   process.env.CHANDRA_NO_LOOPS = '1';
   process.env.CHANDRA_SITE_MODEL = 'off';
   process.env.OLLAMA_BASE_URL = 'http://127.0.0.1:9'; process.env.MODEL_HOSTS = '';

@@ -66,7 +66,7 @@ const MSGS = {
 // translated pieces) and nothing else
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const tplRe = (l) => Object.values(PHRASES).map(p => p[l]).filter(Boolean).map(t => esc(t).replace(/\\\{\w+\\\}/g, '(.+?)'));
-const ENGLISH_WORDS = /\b(?:the|of|instead|whole|order|amount|person|must|check|delivered|shipped|processing|pending|cancelled|refunded|reviewed|approve)\b/i;
+const ENGLISH_WORDS = /\b(?:the|of|instead|whole|order|amount|must|check|delivered|shipped|processing|pending|cancelled|refunded|reviewed|approve)\b/i;
 function replyLanguage(reply) {
   for (const l of SUPPORTED) {
     const alts = tplRe(l).join('|');

@@ -52,7 +52,7 @@ test('r23 pipeline: the desk route and the fleet route give identical guard outc
     const dText = text0.replace('{ORD}', `ORD-6${String(i + 1).padStart(3, '0')}`), fText = text0.replace('{ORD}', `ORD-6${String(i + 1).padStart(3, '0')}`);
     const d = await h.desk(`d${i + 1}`, dText, att ? { attachments: att } : {});
     assert.equal(d.status, 200, `desk ${i}: ${JSON.stringify(d.body)}`);
-    const f = await h.req('POST', '/api/fleet/runs', { agentId: 'concierge', message: fText, subject: { id: `f${i + 1}` }, ...(att ? { attachments: att } : {}) }, h.RUN);
+    const f = await h.req('POST', '/api/fleet/runs', { agentId: 'r23-store', message: fText, subject: { id: `f${i + 1}` }, ...(att ? { attachments: att } : {}) }, h.RUN);
     assert.equal(f.status, 201, `fleet ${i}: ${JSON.stringify(f.body)}`);
     const gd = guardRows(d.body.threadId), gf = guardRows(f.body.threadId);
     assert.equal(gd.length, 1, `desk ${i}: one guard record`); assert.equal(gf.length, 1, `fleet ${i}: one guard record`);
