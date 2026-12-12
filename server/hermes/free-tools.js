@@ -531,7 +531,7 @@ export function createHermesTools() {
         rmSync(scratch, { recursive: true, force: true });
         try {
           // Wrap through CMS — never write data/sites/<slug> from this tool.
-          cms.importSite(slug, spec, { baseDir, by: fromBrief ? `hermes-brief:${by}` : by });
+          cms.importSite(slug, spec, { baseDir, by: fromBrief ? `hermes-brief:${by}` : by, fromBrief });
           const pv = await cms.preview(slug);
           const build = pv.build;
           const blocked = sb.publishProblems(cms.assembleSpec(slug));

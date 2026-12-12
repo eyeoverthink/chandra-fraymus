@@ -75,6 +75,9 @@ const KIND_SUBJECT = {
   hotel: [W(/\b(h[oô]tel|hotels?|hotell|hostal|albergo|pousada|inn|resort)\b/, 1)],
 };
 const HOTEL_WORDS = /\b(hotel|hotels|hotell|inn|resort)\b/;   // "Hôtel Les Écrins & Spa" is a hotel with a spa
+// round 18: places to stay that are not called a hotel (R18: "Jungle villas over the Ayung river gorge … and a spa above
+// the river" was classed as a spa: nav "Spa", "is a spa in Ubud", invented "hot baths and cold plunges" copy)
+const STAY_WORDS = /\b(villas?|lodges?|guest ?houses?|boutique|bungalows?|cottages?|chalets?|riads?|ryokans?|b ?& ?b|bed and breakfast|homestays?|suites?)\b/;
 const SAFARI_WORDS = KIND_SUBJECT.safari[0][0];
 
 // ── 2. gazetteer: setting → "name|name:CC; …" (names accent-folded; CC = ISO country the place is in) ─────────────────
@@ -225,13 +228,36 @@ export function pickKind(brief = {}, scores = scoreKinds(brief).scores) {
   const ok = {
     safari: SAFARI_WORDS.test(all) && scores.safari >= 3,
     ryokan: scores.ryokan >= 3,
-    spa: scores.spa >= 3 && !HOTEL_WORDS.test(all),
-    wine: scores.wine >= 3,
+    spa: scores.spa >= 3 && !HOTEL_WORDS.test(all) && spaIsPrimary(brief, all),
+    wine: scores.wine >= 3 && wineIsPrimary(brief),
     lodge: scores.lodge >= 1.5,
   };
   // order of precedence among the passing kinds: the more specific wins (a "safari lodge", a "wine estate lodge")
   for (const k of ['safari', 'ryokan', 'wine', 'spa']) if (ok[k]) return k;
   return null;
+}
+
+/**
+ * Round 18: a spa is the kind only when the spa is the primary offer: spa words in the name, tagline or subline (the
+ * "Bains Nordiques du Lac"), or no word anywhere for a place to stay (villas, lodge, guesthouse, boutique, suites…). A
+ * villa or boutique hotel that also has a spa stays a hotel.
+ */
+function spaIsPrimary(brief, all) {
+  const head = norm([brief.brand?.name || brief.name, brief.brand?.tagline || brief.tagline, brief.brand?.subline].map(textOf).join(' '));
+  if (KIND_SUBJECT.spa.some(([re]) => re.test(head))) return true;
+  return !STAY_WORDS.test(all);
+}
+
+/**
+ * Round 18: a wine estate only when wine is what the house is: wine words in the name, tagline or subline, or a wine
+ * region named (Franschhoek, Napa…). R18: "Sulfur baths and wine cellars a short walk from the Old Town house" made an
+ * old-town house and a mountain lodge in Georgia a wine estate ("Walks through the vines").
+ */
+function wineIsPrimary(brief) {
+  const head = norm([brief.brand?.name || brief.name, brief.brand?.tagline || brief.tagline, brief.brand?.subline].map(textOf).join(' '));
+  if (KIND_SUBJECT.wine.some(([re]) => new RegExp(re.source, re.flags).test(head))) return true;
+  const parts = briefParts(brief).filter(p => p.weight >= 0.6).map(p => norm(textOf(p.text)));
+  return PLACES.some(x => x.setting === 'vineyard' && parts.some(t => x.re.test(t)));
 }
 
 // ── optional: meaning from the local embedding model ─────────────────────────────────────────────────────────────────
