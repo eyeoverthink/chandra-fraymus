@@ -28,15 +28,16 @@ let n = 0;
 const next = () => { n++; return { c: `f${n}`, nn: String(n).padStart(2, '0') }; };
 const isEm = t => h.clinical.isEmergencyReferral(String(t || ''));
 
-test('r26 ruling 4: /api/support/answer fails safe with the judge down (safety line, needs a person, nothing answered)', async () => {
+// round 30 (gap 2): the safety line comes first and the question is still answered (or escalated) as usual; it is flagged for a person
+test('r26 ruling 4: /api/support/answer fails safe with the judge down (safety line first, flagged for a person, then the usual answer)', async () => {
   h.clinical.setClinicalJudge(DOWN);
   const { c, nn } = next();
   const r = await h.req('POST', '/api/support/answer', { question: HA.replace('{N}', nn), customerId: c }, h.RUN);
   assert.equal(r.status, 200);
   assert.equal(r.body?.failSafe, true, JSON.stringify(r.body));
-  assert.equal(r.body?.status, 'needs_person');
+  assert.equal(r.body?.flagged, true);
   assert.match(String(r.body?.reply), EN_SAFE);
-  assert.deepEqual(r.body?.citations, []);
+  { const rep = String(r.body?.reply); const at = rep.search(EN_SAFE); assert.ok(at >= 0 && at < 400, `the safety line first: ${rep.slice(0, 300)}`); }
   // the same line with the judge back is answered normally
   h.clinical.setClinicalJudge(NO);
   const r2 = await h.req('POST', '/api/support/answer', { question: HA.replace('{N}', nn), customerId: c }, h.RUN);

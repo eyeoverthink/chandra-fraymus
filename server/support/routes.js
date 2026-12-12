@@ -91,8 +91,9 @@ export function installSupportRoutes(app, deps = {}) {
     if (g.emergency) return res.json({ status: 'emergency', emergency: true, reply: g.reply, lang: g.lang, citations: [] });
     // round 26 (ruling 4): the judge-down fail-safe, as on the desk, the fleet and MCP: the safety line, a person reads it, nothing
     // is answered or remembered this turn
-    if (g.failSafe) return res.json({ status: 'needs_person', emergency: false, failSafe: true, reply: g.reply, lang: g.lang, citations: [] });
+    // round 30 (gap 2): and then the answer as usual (an answer moves no money), so the help desk keeps working while the judge is down
     const out = await s.answer(g.sealedText.slice(0, 2000), { customerId: req.body?.customerId ? str(req.body.customerId, 120) : null });
+    if (g.failSafe) return res.json({ ...out, status: out?.status || 'needs_person', emergency: false, failSafe: true, flagged: true, reply: [g.reply, out?.reply].filter(Boolean).join('\n\n'), lang: out?.lang || g.lang, citations: out?.citations || [] });
     // round 26 (ruling 2): a judge "yes" with nothing to corroborate it: the check-in first, then the answer as usual (the guard log
     // row carries rule judge.check_in for a person to glance at)
     if (g.checkIn) return res.json({ ...out, reply: [g.reply, out?.reply].filter(Boolean).join('\n\n'), checkIn: true, flagged: true });

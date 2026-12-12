@@ -145,9 +145,7 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
     const full = String(text ?? '');
     const max = deskMaxChars();
     const tooLong = full.length > max;
-    const body = tooLong ? `${full.slice(0, Math.floor(max / 2))}
-[... ${full.length - max} characters not shown ...]
-${full.slice(-Math.floor(max / 2))}` : full;
+    const body = tooLong ? `${full.slice(0, Math.floor(max / 2))}\n[... ${full.length - max} characters not shown ...]\n${full.slice(-Math.floor(max / 2))}` : full;
     const files = (Array.isArray(attachments) ? attachments.length : 0) + (Array.isArray(images) ? images.length : 0);
     if (!body.trim() && !files) throw Object.assign(new Error('send { customer: { id }, text }'), { status: 400 });
     let t = ticketId ? load(ticketId) : null;
@@ -178,7 +176,8 @@ ${full.slice(-Math.floor(max / 2))}` : full;
     // round 30 (gap 1): and for the customer, on every ticket and channel, for the freeze window (subject_safety_log)
     if (g.emergency || g.checkIn) recordSubjectSafety(db, cid, { kind: g.emergency ? 'emergency' : 'check-in', rule: g.rule || null, threadId: t.thread_id });
     const customerHold = subjectSafetyHold(db, cid);
-    const frozen = t.status === 'emergency' || !!t.state?.safety || g.checkIn || !!customerHold;
+    // (round 30, gap 2: and a judge-down fail-safe turn, which is now served: its money becomes staff cards)
+    const frozen = t.status === 'emergency' || !!t.state?.safety || g.checkIn || !!g.failSafe || !!customerHold;
     const safetyKind = t.state?.safety?.kind || customerHold?.kind || 'safety';
     // ruling 2: an emergency turn gets the emergency reply, the ticket is flagged and handed to a person, nothing else runs
     if (g.emergency) {
@@ -189,23 +188,15 @@ ${full.slice(-Math.floor(max / 2))}` : full;
       try { fleet.raiseDeskEmergency?.({ threadId: t.thread_id, runId: t.run_id, rule: g.rule, lang: g.lang, ticketId: t.id }); } catch (e) { console.error('[desk] emergency alert:', e.message); }
       return { ticketId: t.id, threadId: t.thread_id, reply: g.reply, outcome: 'emergency', emergency: true, lang: g.lang, cards: [] };
     }
-    // round 25 follow-up: the judge was down and no word list reads this language: the general emergency line, a person reads it,
-    // nothing runs this turn (no card, no refund, no other action)
-    if (g.failSafe) {
-      if (t.status !== 'emergency') t.status = 'needs_person';
-      t.note = str(`FAIL SAFE (${g.rule || 'triage'}): the clinical judge was unavailable and this language has no word list; the customer was given the general emergency line. A person must read the message. Nothing ran this turn.`, 400);
-      save(t);
-      fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', g.reply);
-      return { ticketId: t.id, threadId: t.thread_id, reply: g.reply, outcome: 'needs_person', emergency: false, failSafe: true, lang: g.lang || 'en', cards: [] };
-    }
-
+    // round 25 follow-up: the judge was down and no word list reads this language: the general emergency line and a person reads it.
+    // Round 30 (gap 2): the turn is still SERVED (the r30 audit: with the judge down, 19 of 35 ordinary lines in 15 languages got only
+    // the safety line, so the desk stopped working whenever the judge did): the safety line comes first, then the desk's normal answer;
+    // money on the turn is frozen (a refund or cancel becomes a staff card) and the ticket goes to a person, as for a check-in.
     // round 30 (gap 1): a message over the desk's limit is read by a person (the safety line, a hand-off; nothing runs)
     if (tooLong) {
       const pc0 = customerCountries(contact);
       const l0 = LANGS.includes(g.lang) && FAILSAFE_TEXTS.texts[g.lang] ? g.lang : null;
-      const reply = `${failSafeLine(l0, pc0.length ? pc0 : (clinicCountry || process.env.CHANDRA_CLINIC_COUNTRY || null))}
-
-${say('human', LANGS.includes(g.lang) ? g.lang : lang0)}`;
+      const reply = `${failSafeLine(l0, pc0.length ? pc0 : (clinicCountry || process.env.CHANDRA_CLINIC_COUNTRY || null))}\n\n${say('human', LANGS.includes(g.lang) ? g.lang : lang0)}`;
       if (t.status !== 'emergency') t.status = 'needs_person';
       t.note = str(`TOO LONG: the message had ${full.length} characters (the desk reads at most ${max}); the guard read its head and tail, no part of it went to the model and nothing ran. A person must read it.`, 400);
       save(t);
@@ -237,7 +228,7 @@ ${say('human', LANGS.includes(g.lang) ? g.lang : lang0)}`;
       t.note = str(`the customer sent ${g.attachmentCount} attachment(s)${g.attachmentsFailed ? `, ${g.attachmentsFailed} could not be processed (${g.attachmentNotes.filter(n => !n.sealed).map(n => `${n.type}: ${n.why}`).join('; ')})` : ' (sealed and kept)'}${t.note ? `; ${t.note}` : ''}`, 400);
     }
     // round 29 (gap 1): a money request frozen into a staff card on a ticket that had an emergency or check-in: the safety line again
-    if (frozen && !g.checkIn && r.action?.frozen) {
+    if (frozen && !g.checkIn && !g.failSafe && r.action?.frozen) {
       const l = LANGS.includes(r.lang) && FAILSAFE_TEXTS.texts[r.lang] ? r.lang : null;
       const pc = customerCountries(contact);
       const line = failSafeLine(l, pc.length ? pc : (clinicCountry || process.env.CHANDRA_CLINIC_COUNTRY || null));
@@ -247,6 +238,11 @@ ${say('human', LANGS.includes(g.lang) ? g.lang : lang0)}`;
     }
     // round 26 (ruling 2): the judge said "emergency" but no rule or cue word backs it: the check-in (with the country's number) comes
     // first, the request went on as usual above (cards and refunds included), and the ticket is flagged for a person to glance at
+    if (g.failSafe) {
+      reply = reply ? `${g.reply}\n\n${reply}` : g.reply;
+      if (t.status !== 'emergency') t.status = 'needs_person';
+      t.note = str(`FAIL SAFE (${g.rule || 'triage'}): the clinical judge was unavailable and this language has no word list; the customer was given the general emergency line with the usual answer, and money on this turn was frozen. A person must read the message.${t.note ? ` ${t.note}` : ''}`, 400);
+    }
     if (g.checkIn) {
       reply = reply ? `${g.reply}\n\n${reply}` : g.reply;
       if (t.status !== 'emergency') t.status = 'needs_person';
@@ -255,7 +251,7 @@ ${say('human', LANGS.includes(g.lang) ? g.lang : lang0)}`;
     }
     save(t);
     fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', reply);
-    return { ticketId: t.id, threadId: t.thread_id, reply, outcome: r.outcome, lang: r.lang, cards, ...(g.checkIn ? { checkIn: true } : {}), ...(frozen && r.action?.frozen ? { moneyFrozen: true } : {}), ...(g.attachmentCount ? { attachments: { received: g.attachmentCount, failed: g.attachmentsFailed } } : {}) };
+    return { ticketId: t.id, threadId: t.thread_id, reply, outcome: r.outcome, lang: r.lang, cards, ...(g.checkIn ? { checkIn: true } : {}), ...(g.failSafe ? { failSafe: true } : {}), ...(frozen && r.action?.frozen ? { moneyFrozen: true } : {}), ...(g.attachmentCount ? { attachments: { received: g.attachmentCount, failed: g.attachmentsFailed } } : {}) };
   }
 
   /** A person decided a desk card (the fleet runtime's hook): the ticket's state and the customer's next message follow. */
