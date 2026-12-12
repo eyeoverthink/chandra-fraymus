@@ -88,9 +88,9 @@ export async function listProviders(capability, { fresh = false } = {}) {
   ensureLoaded();
   const rows = [];
   for (const i of instances) {
+    const s = await statusOf(i, { fresh });   // first: some adapters (worker) learn their capabilities from the status read
     const capabilities = capsOf(i);
     if (capability && !capabilities.includes(capability)) continue;
-    const s = await statusOf(i, { fresh });
     rows.push({ id: i.id, type: i.type, capabilities, ready: s.ready, why: s.why });
   }
   return [...rows.filter(r => r.ready), ...rows.filter(r => !r.ready)];
