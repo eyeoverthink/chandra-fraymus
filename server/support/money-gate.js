@@ -17,7 +17,7 @@
  *
  * Pure; linear (bounded regexes over at most 40 turns of 4000 characters).
  */
-import { customerAmounts, foldDigits, stripReasons, statedCurrencies, matchRefundTemplate } from './amounts.js';
+import { customerAmounts, foldDigits, stripReasons, statedCurrencies, matchRefundTemplate, mixedDigits } from './amounts.js';
 
 const REFUND_VERB = /(?<![\p{L}])(?:верните|верни\p{L}*|refund\w*|money back|my money|reimburs\w*|charge ?back|pay (?:me )?back|reembols\w*|devu[eé]lv\w*|devolver (?:el|mi) dinero|devoluci[oó]n del dinero|rembours\w*|erstatt\w*|r[üu]ckerstatt\w*|zur[üu]ckerstatt\w*|geld zur[üu]ck|rimbors\w*|reembolso|devolu[cç][aã]o do dinheiro|paise? wapas|paisa wapas|refund karo|refund kar do|вернуть деньги|возврат\w*|ibalik ang pera)(?![\p{L}])/iu;
 const CANCEL_VERB = /(?<![\p{L}])(?:cancel\w*|call off|annul\w*|stornier\w*|storno|cancela\w*|anula\w*|annulla\w*|cancel karo|cancel kar do|отмен\w*|otmen\w*|i-?cancel|kansel\w*)(?![\p{L}])/iu;
@@ -25,9 +25,11 @@ const CANCEL_VERB = /(?<![\p{L}])(?:cancel\w*|call off|annul\w*|stornier\w*|stor
 // take-back phrases and negations that govern the action, many languages — a withdrawal wherever it is
 const ACT = String.raw`(?:refund\w*|cancel\w*|annul\w*|stornier\w*|cancela\w*|anula\w*|annulla\w*|rembours\w*|reembols\w*|erstatt\w*|rimbors\w*|money back)`;
 const STRONG = new RegExp(String.raw`(?<![\p{L}])(?:` + [
+  // round 20, fifth round: Hindi puts the negation AFTER the verb ("refund mat karo", "refund nahi chahiye", below); "nahi" before a
+  // refund verb is a reason ("nahi aaya, refund karo"), so it is no longer a take-back
   String.raw`never ?mind|nevermind|forget (?:it|that|about it)|scratch that|hold off|hold on|put (?:it|that) on hold|skip (?:it|that|the (?:refund|cancel\w*)|cancel\w*|refund\w*)|changed my mind|change of mind|on second thought`,
   String.raw`keep (?:it|them)\b|i(?:'ll| will| am going to|'m going to|'d rather| want to| wanna) keep|let me keep|rather not|no longer (?:want|need)|not anymore|actually,? no|no,? wait|stop (?:the|that|it)`,
-  String.raw`(?:don'?t|do not|never|please don'?t|nahi|nahin|pas|nicht|n[ãa]o)\s+(?:\S+\s+){0,3}?${ACT}`,
+  String.raw`(?:don'?t|do not|never|please don'?t|pas|nicht|n[ãa]o)\s+(?:\S+\s+){0,3}?${ACT}`,
   String.raw`(?:no|not|na|mat)\s+${ACT}`,
   String.raw`${ACT}\s+(?:\S+\s+){0,2}?(?:mat karo|mat kijiye|mat kar|mat|nahi karna|na karo|nahi chahiye|rehne do|chhodo|ruko)`,
   String.raw`no lo hagas|no lo cancel\w*|mejor no|todav[ií]a no|olv[ií]dalo|d[ée]jalo|n'annulez pas|annulez pas|ne (?:l')?annulez pas|ne remboursez pas|laissez tomber|lass es|lass das|doch nicht|vergiss es|lascia (?:stare|perdere)|n[ãa]o fa[çc]a|esquece|deixa pra l[áa]`,
@@ -142,6 +144,7 @@ function threadConformance(T0, own, rawCount, orderId) {
   if (rawCount > MAX_TURNS) reasons.push(`the conversation is longer than the ${MAX_TURNS} messages the gate reads: a person reads all of it`);
   const reqs = [], kind = [], templates = new Set();
   T0.forEach((t, i) => {
+    if (mixedDigits(t.text)) { kind[i] = 'digits'; reasons.push(`a number mixes digits from different scripts (it can read differently to a person): "${t.text.slice(0, 160)}"`); return; }
     if (t.len > MAX_TURN_CHARS) { kind[i] = 'long'; reasons.push(`a message is longer than ${MAX_TURN_CHARS} characters (${t.len}): a person reads it`); return; }
     if (squash(own[i]) !== squash(t.text)) { kind[i] = 'pasted'; reasons.push(`a message quotes or pastes text that is not the customer's own: "${t.text.slice(0, 160)}"`); return; }
     const m = matchRefundTemplate(t.text);

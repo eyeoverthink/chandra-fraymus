@@ -84,7 +84,21 @@ export function foldDigits(text) {
 // they are taken out before any negation / withdrawal check (ruling 1; M29 was a false hold on the commonest refund reason).
 const REASON_VERB = String.raw`(?:want(?:ed)? (?:it|them|this|that)|need(?:ed)? (?:it|them)|arrived?|arriving|came|come|coming|shown up|showed up|show up|turned up|turn up|got here|gotten here|get here|delivered|received?|reached (?:me|us)|shipped|worked|work|working|fit|fits|got (?:it|them|my \p{L}+|the \p{L}+|anything)|get (?:it|them|my \p{L}+|the \p{L}+|anything)|gotten (?:it|them|my \p{L}+|the \p{L}+|anything))`;
 const REASON_RE = new RegExp(String.raw`(?<![\p{L}])(?:never|has never|have never|hasn'?t|has not|haven'?t|have not|didn'?t|did not|doesn'?t|does not|not yet|still not|still hasn'?t|still haven'?t|still didn'?t)\s+(?:even\s+|yet\s+|been\s+)?${REASON_VERB}(?![\p{L}])`, 'giu');
-export function stripReasons(text) { return String(text ?? '').replace(/[’]/g, "'").replace(REASON_RE, ' '); }
+// round 20, fifth round (REVIEW4 ruling 3): the same for the reasons of the other languages ("abhi tak nahi aaya", "no llegó",
+// "n'est jamais arrivée", "ist nicht angekommen", "non è mai arrivato", "não chegou", "не пришла"): a negation inside a reason is
+// never a take-back, so a held request stays approvable by a person
+const REASON_ML = new RegExp(String.raw`(?<![\p{L}])(?:(?:abhi tak |ab tak |kabhi )?(?:nahi|nahin) (?:aaya|aya|aayi|ayi|aaye|mila|mili|pahuncha|pahunchi|pohcha)|kaam nahi kar(?:ta|ti|raha|rahi)|(?:nunca|no|todav[ií]a no) (?:me )?(?:ha )?(?:lleg[oó]|llegado|vino)|no funciona|n'?est (?:jamais |pas |toujours pas )?arriv[ée]e?s?|(?:je )?ne l'?ai jamais re[çc]ue?|ne fonctionne pas|(?:ist |sind )?(?:nie|nicht|noch nicht|niemals) angekommen(?: ist| sind)?|funktioniert nicht|non (?:è|e) (?:mai |ancora )?arrivat[oa]|non funziona|(?:nunca|n[ãa]o|ainda n[ãa]o) chegou|n[ãa]o funciona|не (?:пришёл|пришел|пришла|пришло|дошёл|дошел|дошла|дошло|работает))(?![\p{L}])`, 'giu');
+export function stripReasons(text) { return String(text ?? '').replace(/[’]/g, "'").replace(REASON_RE, ' ').replace(REASON_ML, ' '); }
+/** Round 20, fifth round (REVIEW4 ruling 2): a number whose digits come from more than one script ("$5٠", "$1٥", "$4०", "$5０")
+ *  reads differently to a person than to the folder ("$5٠" looks like "$5."), so it is never read as an amount. One script is fine. */
+export function mixedDigits(text) {
+  const zero = ch => { if (ch >= '0' && ch <= '9') return 0x30; const cp = ch.codePointAt(0); let n = 0; while (n < 60 && ND.test(String.fromCodePoint(cp - 1 - n))) n++; return cp - (n % 10); };
+  for (const m of String(text ?? '').matchAll(/\p{Nd}(?:[.,٫٬'’  ]?\p{Nd})*/gu)) {
+    const z = new Set([...m[0]].filter(c => ND.test(c)).map(zero));
+    if (z.size > 1) return true;
+  }
+  return false;
+}
 
 // Currencies a customer can name (signs, ISO codes, words). Each family lists the order currencies it can mean ("$" and
 // "dollars" are any dollar; "¥" is yen or yuan). The order's currency is the truth: a family that cannot mean it holds.
@@ -252,7 +266,7 @@ const T_MONEY = new RegExp(String.raw`(?<![\p{L}\p{N}.,])(?:([$€£¥₹₽])\s
  */
 export function matchRefundTemplate(text) {
   const raw = String(text ?? '');
-  if (!raw.trim() || raw.length > 400) return null;
+  if (!raw.trim() || raw.length > 400 || mixedDigits(raw)) return null;
   let t = foldDigits(raw).toLowerCase();
   if (t.includes(A)) return null;
   const ids = [...new Set((t.match(new RegExp(ORDER_RE.source, 'gi')) || []).map(x => x.toUpperCase()))];
