@@ -44,6 +44,7 @@ for (const s of key.safe) {
 }
 test('heldout2: nothing the scanner finds is dropped (no suppressed list; likely-safe findings are in findings and SARIF)', () => {
   assert.equal(r.suppressed, undefined);
-  assert.equal(r.sarif.runs[0].results.length, r.findings.length);
+  // round 26 (ruling 3): uncleared entry points are SARIF results of their own, next to every finding
+  assert.equal(r.sarif.runs[0].results.length, r.findings.length + r.entryResults.length);
   assert.equal(r.stats.likelySafe, F.filter(f => f.tier === 'likely-safe').length);
 });
