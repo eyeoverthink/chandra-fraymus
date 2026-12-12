@@ -280,6 +280,10 @@ function baseAgent({ actions, context, chat, answer }) {
         const ch = readChange(text, { orderId, lines: orderLines(order) });
         if (ch) {
           const amount = ch.amount != null ? ch.amount : ch.item ? lineChoice(ch.item).amount : null;
+          // round 23: the same amount the card already holds is no change ("$15 instead of $15"): the card waits as it is
+          if (amount != null && card.amount != null && (card.amountState || 'stated') === 'stated' && Math.abs(Number(card.amount) - amount) < 0.005 && !foreignCurrencyOf(text, cur(order))) {
+            return finish('escalated', sayT('stillWaiting', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, card, staffNote: 'the customer repeated the amount the card already holds' }, pending: { kind: 'held', card } });
+          }
           // round 22 (ruling 2): "$40" on a EUR order is never shown or stored as €40: both currencies on the card, no amount until staff convert it
           const fc = ch.amount != null ? foreignCurrencyOf(text, cur(order)) : null;
           const fields = fc ? { amount: null, amountState: 'foreign', customerAmount: ch.amount, customerCurrency: fc } : { amount, amountState: amount != null ? 'stated' : 'whole' };
