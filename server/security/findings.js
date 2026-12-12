@@ -395,9 +395,25 @@ export function inventoryConfirmation(root) {
 export function scanInventory(root) {
   const run = lastRunRow(root);
   const cov = run?.coverage ? JSON.parse(run.coverage) : null;
-  return { root: normRoot(root), scanId: run?.id ?? null, scannedAt: run?.started_at ?? null, codeHash: cov?.codeHash ?? null, inventoryHash: cov?.inventoryHash ?? null, optionsHash: cov?.optionsHash ?? null,
+  return { root: normRoot(root), scanId: run?.id ?? null, scannedAt: run?.started_at ?? null, codeHash: cov?.codeHash ?? null, inventoryHash: cov?.inventoryHash ?? null, inventoryHashPrefix: cov?.inventoryHashPrefix ?? null, optionsHash: cov?.optionsHash ?? null,
     options: cov?.options ?? null, partialScan: cov?.partialScan ?? [], publicData: cov?.publicData ?? null, entryCount: cov?.auth?.entryCount ?? null, stateCounts: cov?.auth?.stateCounts ?? null,
     inventory: cov?.auth?.entries ?? null, signals: cov?.surface?.signals ?? [], confirmation: inventoryConfirmation(root) };
+}
+
+/** Round 23 (ruling 3): at most this many entries a page; every entry is served across the pages. */
+export const INVENTORY_MAX_PAGE = 500;
+/**
+ * Round 23 (ruling 3): one page of the last scan's inventory, with the total, the page count and the inventory hash
+ * (and the prefix of its canonical form), so a client can fetch every page and hash exactly what it received.
+ */
+export function inventoryPage(root, { page = 1, pageSize = INVENTORY_MAX_PAGE } = {}) {
+  const all = scanInventory(root);
+  const size = Math.max(1, Math.min(INVENTORY_MAX_PAGE, Math.floor(Number(pageSize)) || INVENTORY_MAX_PAGE));
+  const list = Array.isArray(all.inventory) ? all.inventory : null;
+  const total = list ? list.length : 0;
+  const pages = Math.max(1, Math.ceil(total / size));
+  const p = Math.max(1, Math.floor(Number(page)) || 1);
+  return { ...all, inventory: list ? list.slice((p - 1) * size, p * size) : null, page: p, pageSize: size, pages, total };
 }
 
 /** Round 21b (ruling 2): the install declares one operator, so the shared local identity may confirm (and says so). */
@@ -430,7 +446,11 @@ export function confirmInventory(root, { note = null, scanId = null, codeHash = 
   const partial = Array.isArray(cov.partialScan) ? cov.partialScan : [];
   if (partial.length) throw err(`this scan cannot be confirmed: it did not look at the whole application (${partial.map(x => x.why).join('; ')}). Rescan without exclusions and confirm that scan.`, 409);
   if (!cov.inventoryHash || !cov.optionsHash) throw err('the last scan recorded no inventory or options hash (an older scan): rescan before confirming', 409);
-  // round 22 (ruling 2): ...and to the inventory and scan options it showed
+  // round 22 (ruling 2): ...and to the inventory and scan options it showed. Round 23 (ruling 3): the inventory hash is
+  // the one the panel computed over the entries it received, so a match proves the person was served every entry
+  if (String(scanId ?? '') === run.id && String(codeHash ?? '') === cov.codeHash && String(optionsHash ?? '') === cov.optionsHash && String(inventoryHash ?? '') !== cov.inventoryHash) {
+    throw err(`the inventory hash sent (${inventoryHash ? String(inventoryHash).slice(0, 12) : 'none'}) is not the hash of every entry of scan ${run.id} (${entryCount} entries, inventory hash ${cov.inventoryHash.slice(0, 12)}): load every page of the inventory, check every entry, and confirm again`, 409);
+  }
   if (String(scanId ?? '') !== run.id || String(codeHash ?? '') !== cov.codeHash || String(inventoryHash ?? '') !== cov.inventoryHash || String(optionsHash ?? '') !== cov.optionsHash) {
     throw err(`${INVENTORY_CHANGED}: ${scanId ? `you viewed scan ${String(scanId).slice(0, 40)}${codeHash ? ` (code hash ${String(codeHash).slice(0, 12)})` : ''}` : 'the request named no scan id and code hash'}${scanId && (String(inventoryHash ?? '') !== cov.inventoryHash || String(optionsHash ?? '') !== cov.optionsHash) ? ' with another (or no) inventory or options hash' : ''}, but the latest scan of this folder is ${run.id} (code hash ${cov.codeHash.slice(0, 12)}). Reload the inventory, check it, and confirm again.`, 409);
   }
