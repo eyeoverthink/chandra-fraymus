@@ -233,13 +233,19 @@ const VULN = L("const express = require('express');", "const bcrypt = require('b
   "  res.clearCookie('sid');",
   '  res.sendStatus(204);',
   '});',
+  "app.post('/api/logout6', (req, res) => {",
+  "  const token = String(req.headers.cookie || '').split('sid=')[1];",
+  "  if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);",
+  "  res.clearCookie('sid');",
+  '  res.sendStatus(204);',
+  '});',
   'app.listen(3000);');
 
 test('clinic-vuln: V1 login, V2 body-spreading sign-up and V3 any-user logout are gaps; the correct twins stay public', () => {
   const r = scanRepo(seed({ 'package.json': '{"name":"v","dependencies":{"express":"4.19.2","bcrypt":"5.1.1","jsonwebtoken":"9.0.2","pg":"8.11.0","knex":"3.1.0"}}', 'server.js': VULN }), OPTS);
   const st = (p) => entryAt(r, 'POST', p)?.state;
   for (const p of ['/api/login', '/api/signup', '/api/signup3', '/api/signup4', '/api/logout', '/api/logout4/:sid', '/api/logout5']) assert.equal(st(p), 'gap', `${p}: ${JSON.stringify(entryAt(r, 'POST', p))}`);
-  for (const p of ['/api/login2', '/api/signup2', '/api/logout2', '/api/logout3']) assert.equal(st(p), 'public', `${p}: ${JSON.stringify(entryAt(r, 'POST', p))}`);
+  for (const p of ['/api/login2', '/api/signup2', '/api/logout2', '/api/logout3', '/api/logout6']) assert.equal(st(p), 'public', `${p}: ${JSON.stringify(entryAt(r, 'POST', p))}`);
 });
 
 // ── Ruling 3: confirmation covers exactly what the person saw ──────────────────────────────────────────────────────

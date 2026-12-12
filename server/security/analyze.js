@@ -1959,6 +1959,7 @@ function exprContext(flat, p) {
       if (j >= lo && !CONT_END.includes(flat[j]) && !'.?:+-,)]&|'.includes(flat[k] || '')) start = i + 1;
     }
   }
+  while (start < p && /\s/.test(flat[start])) start++;
   return { start, cond: null };
 }
 /** Extent of `if (<cond>) THEN [else ELSE]` from the condition's `(`. */
@@ -2095,9 +2096,10 @@ function throwGates(body, flat, pos, target) {
 function sessionDeletesKeyedByCaller(text) {
   const { flat } = prepare(text);
   for (const m of text.matchAll(/\bdelete\s+from\s+["`[]?\w*(?:session|token)\w*/gi)) {
-    const end = statementEnd(flat, m.index);
-    if (CALLER_CRED_RE.test(text.slice(m.index, end))) continue;
-    const names = [...flat.slice(m.index, end).matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)/g)].map(x => x[1]).filter(x => !/^_+$/.test(x));
+    // the whole statement holding the SQL: db.prepare('DELETE ...').run(token) keys it in a later call
+    const start = exprContext(flat, m.index).start, end = statementEnd(flat, start);
+    if (CALLER_CRED_RE.test(text.slice(start, end))) continue;
+    const names = [...flat.slice(start, end).matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)/g)].map(x => x[1]).filter(x => !/^_+$/.test(x));
     const fromCaller = names.some(nm => new RegExp(String.raw`\b(?:const|let|var)\s+${nm.replace(/\$/g, '\\$')}\s*=[^;\n]*(?:${CALLER_CRED_RE.source})`, 'i').test(text));
     if (!fromCaller) return false;
   }
