@@ -132,14 +132,16 @@ export function parseXliff(input, { trgLang } = {}) {
   for (const m of text.matchAll(/<unit\b([^>]*)>([\s\S]*?)<\/unit>/g)) {
     const a = attrsOf(m[1]), line = lineOf(text, m.index);
     const key = String(a.name ?? a.id ?? '').trim();
-    let target = '';
+    let target = '', problem = null;
+    // round 22: a problem inside one unit (markup, a bad character reference) refuses that unit only, named by its line
+    // and key (importTranslations lists it and still applies the others)
     for (const seg of m[2].matchAll(/<segment\b[^>]*>([\s\S]*?)<\/segment>/g)) {
       const t = /<target\b[^>]*?(?:\/>|>([\s\S]*?)<\/target>)/.exec(seg[1]);
       if (!t || t[1] == null) continue;
-      if (/</.test(t[1])) fail(`Line ${lineOf(text, m.index)}: the target of "${key}" contains markup (inline codes). Type plain text only.`);
-      target += decode(t[1]);
+      if (/</.test(t[1])) { problem = 'the target contains markup (inline codes). Type plain text only.'; break; }
+      try { target += decode(t[1]); } catch (e) { if (!(e instanceof TranslationFileError)) throw e; problem = e.message.replace(/^The file /, 'the target ').replace(/ Save it again from your translation tool\.$/, ''); break; }
     }
-    out.push({ line, key, text: target });
+    out.push(problem ? { line, key, text: '', problem } : { line, key, text: target });
   }
   return out;
 }
