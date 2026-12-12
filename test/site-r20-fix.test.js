@@ -220,12 +220,16 @@ test('a finder without a postal table lists every clinic in its picker, grouped 
   const dir = join(ROOT, 'ng');
   const { spec } = await briefToSpec(b, { imageDir: join(dir, 'img'), useModel: false });
   await buildSite(clone(spec), { outDir: join(dir, 'site'), baseDir: join(dir, 'img') });
-  const html = readFileSync(join(dir, 'site', 'find-a-clinic', 'index.html'), 'utf8');
+  const html = readFileSync(join(dir, 'site', 'en', 'find-a-clinic', 'index.html'), 'utf8');
   const form = /<form[^>]*data-finder-near[^>]*>[\s\S]*?<\/form>/.exec(html)?.[0] || '';
   assert.equal((form.match(/<option /g) || []).length, 120, 'every clinic in the picker');
   assert.ok((form.match(/<optgroup /g) || []).length >= 10, 'grouped by city');
   assert.equal((html.match(/data-clinic[\s>]/g) || []).length, 120);
-  assert.equal((html.match(/data-lat="/g) || []).length, 120, 'every clinic placed (a clinic without geo at its city centre)');
+  // a clinic without geo is placed at the centre of its city's clinics with geo; one whose city has none is still in the
+  // picker, marked so that choosing it brings it to the top (it is never left out)
+  const lat = (html.match(/data-lat="/g) || []).length, only = (form.match(/data-only="/g) || []).length;
+  assert.ok(lat > 60, `more than the 60 clinics with geo are placed (${lat})`);
+  assert.equal(lat + only, 120);
 });
 
 test('finder in the browser: PIN, native digits, Chandigarh, Israel and South Africa codes, out-of-range refused', async t => {

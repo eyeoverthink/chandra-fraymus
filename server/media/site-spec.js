@@ -812,7 +812,11 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     };
     for (const [i, c] of clinicsIn.entries()) {
       const id = slug(c.id || c.name) || `clinic-${i + 1}`;
-      const cname = `${name} ${c.name || ''}`.trim();
+      // round 20: the brand is put before the clinic name only when the name does not carry it already (R20: "Meridian
+      // Health India Meridian Mumbai 1"); a name that contains the whole brand, or starts with its first word, is kept
+      const brandFirst = String(name).trim().split(/\s+/)[0] || '';
+      const carriesBrand = n => { const low = String(n).toLocaleLowerCase(); return !!n && (low.includes(String(name).toLocaleLowerCase()) || (brandFirst.length >= 3 && (low === brandFirst.toLocaleLowerCase() || low.startsWith(`${brandFirst.toLocaleLowerCase()} `)))); };
+      const cname = carriesBrand(c.name) ? String(c.name).trim() : `${name} ${c.name || ''}`.trim();
       clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await clinicImage(c, id, cname), cta: { label: P(CLINIC.hereCta) } });
     }
     // the country each clinic was given in the brief, so publishProblems can re-run the check on the current clinics

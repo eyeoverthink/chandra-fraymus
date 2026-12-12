@@ -88,15 +88,21 @@ function finderPlan(s) {
     const more = [...new Set(items.map(cc).filter(Boolean))].filter(k => k !== String(tbl.cc).toUpperCase()).map(nationalTable).filter(Boolean);
     if (more.length) tbl = { ...tbl, more };
   }
+  // round 20: a clinic with neither geo nor a postcode the table knows is placed at the centre of the clinics with geo in
+  // the same city and country (R20: 60 of 120 India clinics had geo, so the picker listed 60 and Madurai never appeared)
+  const cityOf = c => { const v = c.address?.city; return `${cc(c)}|${String(isObj(v) ? Object.values(v)[0] ?? '' : v ?? '').trim().toLowerCase()}`; };
+  const cityGeo = new Map();
+  for (const c of items) if (hasGeo(c)) { const k = cityOf(c), g = cityGeo.get(k) || [0, 0, 0]; cityGeo.set(k, [g[0] + Number(c.geo.lat), g[1] + Number(c.geo.lng), g[2] + 1]); }
+  const cityPos = c => { const g = cityGeo.get(cityOf(c)); return g ? [Math.round(g[0] / g[2] * 1e4) / 1e4, Math.round(g[1] / g[2] * 1e4) / 1e4] : null; };
   const posIn = c => {
     if (hasGeo(c)) return [Number(c.geo.lat), Number(c.geo.lng)];
-    if (!tbl) return null;
+    if (!tbl) return cityPos(c);
     if (inTable(tbl, c)) return zipLookup(tbl, c.address?.postalCode);
     const own = (tbl.more || []).find(t => String(t.cc).toUpperCase() === cc(c));
-    return own ? zipLookup(own, c.address?.postalCode) : null;
+    return (own ? zipLookup(own, c.address?.postalCode) : null) || cityPos(c);
   };
   if (tbl?.more) { const p = items.filter(c => posIn(c)); placed = () => p; }
-  const sortable = tbl ? placed(tbl) : items.filter(hasGeo);
+  const sortable = tbl ? [...new Set([...placed(tbl), ...items.filter(c => posIn(c))])].filter(c => items.includes(c)).sort((a, b) => items.indexOf(a) - items.indexOf(b)) : items.filter(c => posIn(c));
   const areas = !tbl && sortable.length > 1;
   const on = !!s.nearby && (tbl ? sortable.length >= Math.min(2, items.length) && sortable.length > 0 : areas);
   return { tbl: on || explicit ? tbl : null, areas: on && areas, on: on || !!explicit, sortable: new Set(sortable), uncovered: items.filter(c => !sortable.includes(c)), pos: posIn };
@@ -948,7 +954,8 @@ var run=function(){var s=sv?sv.value:'',k=ct?ct.value:'',n=0;items.forEach(funct
 st.textContent=n?c.getAttribute('data-count').replace('{n}',n).replace('{total}',items.length):c.getAttribute('data-none')};
 c.addEventListener('change',run);c.addEventListener('submit',function(e){e.preventDefault();run()})});
 d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km',orig=[].slice.call(list.querySelectorAll('[data-clinic]'));n.hidden=false;
-n.addEventListener('submit',function(e){e.preventDefault();var inp=n.querySelector('input,select'),raw=(inp.value||'').normalize('NFKC').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,only=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,16),note='';if(inp.tagName==='SELECT'&&inp.selectedIndex>=0)safe=inp.options[inp.selectedIndex].textContent;
+var Z=[1632,1776,1984,2406,2534,2662,2790,2918,3046,3174,3302,3430,3558,3664,3792,3872,4160,4240,6112,6160,65296],fold=function(s){return s.replace(/\\p{Nd}/gu,function(ch){var c=ch.charCodeAt(0);for(var i=0;i<Z.length;i++)if(c>=Z[i]&&c<=Z[i]+9)return String(c-Z[i]);return ch})};
+n.addEventListener('submit',function(e){e.preventDefault();var inp=n.querySelector('input,select'),raw=fold((inp.value||'').normalize('NFKC')).toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,only=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,16),note='';if(inp.tagName==='SELECT'&&inp.selectedIndex>=0){safe=inp.options[inp.selectedIndex].textContent;var one=inp.options[inp.selectedIndex].getAttribute('data-only');if(one){var li1=d.getElementById('clinic-'+one);orig.forEach(function(li){list.appendChild(li);var o=li.querySelector('[data-dist]');if(o)o.textContent=''});if(li1){list.insertBefore(li1,list.firstChild);var o1=li1.querySelector('[data-dist]');if(o1)o1.textContent=n.getAttribute('data-nodist')||''}st.textContent=safe+': '+(n.getAttribute('data-nodist')||'');return}}
 if(cc){var pre=/^([A-Z]{1,3})-(?=\\d)/.exec(raw),cands=[{cc:cc,fit:n.getAttribute('data-fit')||n.getAttribute('data-pat'),veh:n.getAttribute('data-veh'),lo:n.getAttribute('data-lo'),hi:n.getAttribute('data-hi'),alpha:n.getAttribute('data-alpha'),zips:z,name:n.getAttribute('data-name')}].concat(JSON.parse(n.getAttribute('data-more')||'[]'),JSON.parse(n.getAttribute('data-formats')||'[]'));if(pre){cands=cands.filter(function(t){return t.veh===pre[1]||String(t.cc).toUpperCase()===pre[1]});raw=raw.slice(pre[0].length)}k=raw;var fits=cands.filter(function(t){if(!t.fit||!new RegExp(t.fit).test(raw))return false;if(t.lo){var g=raw.replace(/\\D/g,'');if(!g||g.length>t.lo.length||g<t.lo.slice(0,g.length)||g>t.hi.slice(0,g.length))return false}return true});var withT=fits.filter(function(t){return t.zips}),pc=n.getAttribute('data-primary'),nm=function(t){return t.name||String(t.cc).toUpperCase()},ex=function(t){return(t.veh||String(t.cc).toUpperCase())+'-'+raw},lf=function(ts){var a=ts.map(nm);try{return new Intl.ListFormat(d.documentElement.lang,{type:'disjunction'}).format(a)}catch(x){return a.join(' / ')}};if(fits.length>1){var pt=pc?withT.filter(function(t){return String(t.cc).toLowerCase()===pc})[0]:null;if(pt){var oth=withT.filter(function(t){return t!==pt});note=(n.getAttribute('data-primary-msg')||'').replace('{country}',nm(pt)).replace('{zip}',safe)+(oth.length?' '+(n.getAttribute('data-primary-other')||'').replace('{others}',lf(oth)).replace('{example}',ex(oth[0])):'');fits=[pt]}else if(withT.length){orig.forEach(function(li){list.appendChild(li);var o=li.querySelector('[data-dist]');if(o)o.textContent=''});st.textContent=(n.getAttribute('data-ambiguous')||'').replace('{zip}',safe).replace('{countries}',lf(withT)).replace('{example}',ex(withT[0]));return}else fits=[]}var tb=fits[0];if(tb&&tb.zips){only=String(tb.cc).toLowerCase();var tz=tb.zips;if(tb.alpha){var ow=raw.length>4?raw.slice(0,-3):raw;c=tz[ow]||tz[ow.replace(/\\d.*$/,'')]||null}else for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=tz[dg.slice(0,i)]||null}}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
 if(!c){orig.forEach(function(li){list.appendChild(li);var o=li.querySelector('[data-dist]');if(o)o.textContent=''});st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
 var R=u==='mi'?3958.8:6371,rad=Math.PI/180,fmt=new Intl.NumberFormat(d.documentElement.lang,{style:'unit',unit:u==='mi'?'mile':'kilometer',maximumFractionDigits:1});
@@ -1370,7 +1377,19 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           // keys by position (clinic ids differ only in case after the page script upper-cases the value)
           const areaKey = c => `A${s.items.indexOf(c)}`;
           const areaUi = pickLocale(AREA_UI, lang) || { areaSorted: ui.zipSorted, areaSame: ui.zipSorted };
-          const nearAreas = areas ? `<form class="finder-controls" data-finder-near data-area hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(Object.fromEntries(s.items.filter(placeable).map(c => [areaKey(c), [Number(c.geo.lat), Number(c.geo.lng)]]))))}" data-unit="${esc(unit)}" data-sorted="${esc(areaUi.areaSorted)}" data-same="${esc(areaUi.areaSame)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-area">${esc(ui.clinic)}</label><select id="${fid}-area" name="area">${s.items.filter(placeable).map(c => `<option value="${esc(areaKey(c))}">${esc(areaName(c))}</option>`).join('')}</select></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
+          // round 20: every placeable clinic is in the picker (no cap); a long list is grouped by city (optgroup), so all
+          // of them stay reachable from the keyboard and a screen reader announces the city
+          // a clinic that cannot be placed (no geo, no clinic with geo in its city) is still listed: choosing it brings it
+          // to the top of the list, marked "distance unknown" (data-only), instead of being left out of the picker
+          const areaOptions = () => {
+            const opts = s.items;
+            const opt = c => (placeable(c) ? `<option value="${esc(areaKey(c))}">${esc(areaName(c))}</option>` : `<option value="U${s.items.indexOf(c)}" data-only="${esc(c.id)}">${esc(areaName(c))}</option>`);
+            if (opts.length <= 12) return opts.map(opt).join('');
+            const by = new Map();
+            for (const c of opts) { const city = t(c.address?.city, lang) || ''; if (!by.has(city)) by.set(city, []); by.get(city).push(c); }
+            return [...by].sort((x, y) => x[0].localeCompare(y[0], lang)).map(([city, cs]) => `<optgroup label="${esc(city || ui.clinic)}">${cs.map(opt).join('')}</optgroup>`).join('');
+          };
+          const nearAreas = areas ? `<form class="finder-controls" data-finder-near data-area hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(Object.fromEntries(s.items.filter(placeable).map(c => [areaKey(c), plan.pos(c)]))))}" data-unit="${esc(unit)}" data-sorted="${esc(areaUi.areaSorted)}" data-same="${esc(areaUi.areaSame)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-area">${esc(ui.clinic)}</label><select id="${fid}-area" name="area">${areaOptions()}</select></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
           // round 18 review: when the network spans countries, a visitor's code is read against the table country's full
           // format only (a Lima "15074" is not a five-digit Brazilian CEP prefix)
           const crossBorder = !!tbl?.national && s.items.some(c => { const k = String(c.address?.country || '').toUpperCase(); return k && k !== String(tbl.cc).toUpperCase(); });
