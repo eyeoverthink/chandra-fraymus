@@ -1741,6 +1741,12 @@ function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.loca
     // round 20: a number that is not plain digits (R20: "*101" would have been printed as the number to call)
     if (em.badFormat) add(`emergency number "${em.given}" (brief emergencyNumber) must be written in plain digits, with an optional leading + (for example 101); "*", "#", dashes, letters and other scripts' digits are refused because the site prints it as the number to call. Fix: correct emergencyNumber in the brief (an override does not lift this).`,
       `The emergency number "${em.given}" must be written in digits only (a + in front is fine), for example ${Object.values(em.expected || {})[0]?.[0] || '112'}. Visitors are told to call exactly what is written. Correct it in the editor.`);
+    // round 20 review: a country code that is not a clinic country's ("+44 999" on a South African site)
+    if (em.wrongCountryCode?.length) {
+      const own = Object.entries(em.dialCodes || {}).map(([c, d]) => `${region(c)} (+${d})`);
+      add(`emergency number "${em.given}" (brief emergencyNumber) starts with the country code ${em.wrongCountryCode.join(', ')}, which is not the calling code of ${Object.keys(em.dialCodes || {}).join(', ') || 'the clinic countries'}${own.length ? ` (${own.join(', ')})` : ''}. Fix: write the local number, or use the clinic country's code (an override does not lift this).`,
+        `The emergency number "${em.given}" starts with the country code ${em.wrongCountryCode.join(', ')}, which is not the code for ${own.length ? listEn(own) : 'the country of your clinics'}. Write the number as people dial it there (for example ${Object.values(em.expected || {})[0]?.[0] || '112'}), or use the right country code. Correct it in the editor.`);
+    }
     if (em.unresolved.length || em.unknown.length) add(`emergency number cannot be checked: ${[...em.unresolved.map(r => (r === '(no country)' ? 'a clinic has no country' : `clinic country "${r}" is not a country we can resolve`)), ...em.unknown.map(c => `${c} (${region(c)}) has no entry in the emergency number table`)].join('; ')}. The brief gives "${em.given}" (brief emergencyNumber). ${fix}`,
       `We cannot check the emergency number "${em.given}": ${listEn([...em.unresolved.map(r => (r === '(no country)' ? 'a clinic has no country' : `we do not recognise the country "${r}"`)), ...em.unknown.map(c => `we have no emergency number on file for ${region(c)}`)])}. Give each clinic its country, or confirm that "${em.given}" is right for your business.`);
     if (em.mismatch) {
