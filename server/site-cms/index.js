@@ -195,13 +195,13 @@ function reviewMessage(r) {
     case 'photos': return `${r.label}.`;
     case 'placeholder': {
       const fields = andEn((r.fields || []).map(fieldEn));
-      if (r.group) return `The ${fields} of ${r.items.length} items is a sample we filled in. Change them, or press "Confirm all ${r.items.length}" if it is true for every one of them.`;
+      if (r.group) return `The ${fields} of ${r.items.length} items are samples we filled in. Change them, or press "Confirm all ${r.items.length}" if they are true for every one of them.`;
       const many = (r.fields || []).length > 1 || r.fields?.[0] === '*';
       return `${r.label ? `"${String(r.label).slice(0, 80)}": the ` : 'The '}${fields} ${many ? 'are samples' : 'is a sample'} we filled in. Change ${many ? 'them' : 'it'}, or press Confirm if ${many ? 'they are' : 'it is'} true for your business.`;
     }
     case 'translate': return `Not yet in ${lang}: "${String(r.text || '').slice(0, 80)}" is shown in ${r.from ? langEn(r.from) : 'another language'} for now. Type the ${lang} text in the editor.`;
     case 'ui': return `The ${lang} pages still have their menu, buttons and form labels in English. Add the ${lang} wording for them.`;
-    case 'native': return `The ${lang} wording was written by our site builder, not by a native speaker (native review recommended). Press Confirm once a ${lang} speaker has read the ${lang} pages.`;
+    case 'native': return `The ${lang} wording was written by our site builder, not by a native speaker (native review recommended). Press Confirm once a native speaker of ${lang} has read those pages.`;
     default: return `This ${lang} text was translated by machine. Check it, then save it to mark it reviewed.`;
   }
 }

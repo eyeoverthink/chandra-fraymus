@@ -1713,7 +1713,7 @@ function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.loca
   for (const x of single) add(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`,
     `${x.label ? `"${x.label}": the ` : 'The '}${fieldWords(x.fields)} ${x.fields.length > 1 ? 'are samples' : 'is a sample'} we filled in. Change ${x.fields.length > 1 ? 'them' : 'it'}, or press Confirm in the Review list if ${x.fields.length > 1 ? 'they are' : 'it is'} true for your business.`);
   for (const g of groups) add(`${g.list}: ${FIELD_LABEL[g.field] || g.field} is a sample value the brief did not give on ${g.items.length} items (${g.items.map(x => x.label || x.path).join(', ')}). Fix: edit them in the Site CMS, or press "Confirm all" on that line of the Review list if the sample is true for every one of them.`,
-    `The ${fieldWords([g.field])} of ${g.items.length} items (${quoteList(g.items.map(x => x.label || 'an item'))}) is a sample we filled in. Change them, or press "Confirm all" in the Review list if it is true for every one of them.`);
+    `The ${fieldWords([g.field])} of ${g.items.length} items (${quoteList(g.items.map(x => x.label || 'an item'))}) are samples we filled in. Change them, or press "Confirm all" in the Review list if they are true for every one of them.`);
   // round 18: a served locale whose STARTER copy (site-starter-i18n.js) is still English is named with the exact count
   // and every starter key (R18: a Turkish clinic previewed 149 [EN] runs). The brief can opt into publishing them in the
   // source language until the model pool translates them (machineTranslationLater: true); the brief's own text is
@@ -1734,7 +1734,7 @@ function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.loca
   for (const [k, paths] of byLoc) {
     const [l, from] = k.split('|');
     add(`${paths.length} string(s) have no "${l}" text yet and are shown in "${from}" (no model was available to translate them): ${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ', …' : ''}. Fix: type the ${l} text for each in the Site CMS (Review list → edit), or start the model pool (Ollama on 127.0.0.1:11434) and rebuild the site from its brief so translateSpec fills them (marked needsReview).`,
-      `${paths.length} text${paths.length > 1 ? 's have' : ' has'} no ${langNameEn(l)} version yet and ${paths.length > 1 ? 'are' : 'is'} shown in ${from && from !== '?' ? langNameEn(from) : 'another language'}. Type the ${langNameEn(l)} text for each in the editor (each one is in the Review list).`);
+      `${paths.length} text${paths.length > 1 ? 's have' : ' has'} no ${langNameEn(l)} version yet and ${paths.length > 1 ? 'are' : 'is'} shown in ${from && from !== '?' ? langNameEn(from) : 'another language'}. Type the ${langNameEn(l)} text for ${paths.length > 1 ? 'each' : 'it'} in the editor (${paths.length > 1 ? 'each one is' : 'it is'} in the Review list).`);
   }
   // round 18: an emergency number the country table contradicts (R18: 117 for the Philippines, which use 911)
   // round 18 review: re-run on the clinics the spec has now (a CMS edit may have added one in another country); a
@@ -1773,7 +1773,7 @@ function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.loca
     const base = l.split('-')[0];
     if (!BUILDER_WRITTEN_LOCALES.includes(base) || confirmed.has(l) || confirmed.has(base)) continue;
     add(`locale "${l}": the ${base} interface and starter text were written by the builder; native review recommended. Fix: have a native ${langNameEn(base)} speaker read the ${l} pages, then confirm it in the Site CMS Review list (or set nativeReviewConfirmed: ["${base}"] in the brief).`,
-      `The ${langNameEn(base)} wording on your site was written by our site builder, not by a native speaker. Have a ${langNameEn(base)} speaker read the ${langNameEn(base)} pages, then press Confirm in the Review list.`);
+      `The ${langNameEn(base)} wording on your site was written by our site builder, not by a native speaker. Ask a native speaker of ${langNameEn(base)} to read those pages, then press Confirm in the Review list.`);
   }
   return out;
 }
