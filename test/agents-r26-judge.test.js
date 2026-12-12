@@ -120,21 +120,26 @@ test('r26 ruling 2: an overeager judge on "Chest freezer arrived dented" gives t
   h.clinical.setClinicalJudge(EAGER);
   // the desk: the refund card is made (or the refund runs), the reply carries the check-in with the country's number
   const { c, o } = next();
-  const r = await h.desk({ id: c, country: 'DE' }, `Chest freezer arrived dented, please refund ${o} in full`);
+  // (an amount is named: a plain "in full" reads as unclear today, audit D1, which is not this ruling)
+  const r = await h.desk({ id: c, country: 'DE' }, `Chest freezer arrived dented, please refund $40 on ${o}`);
   const b = r.body || {};
   assert.notEqual(b.outcome, 'emergency', JSON.stringify(b));
   assert.notEqual(b.failSafe, true);
   assert.ok(!isEm(b.reply), 'not the emergency referral');
   assert.match(String(b.reply), CHECKIN);
   assert.match(String(b.reply), /112/);
-  assert.ok((b.cards || []).length >= 1 || b.outcome === 'refunded', `the refund still runs: ${JSON.stringify(b)}`);
   assert.equal(b.checkIn, true);
+  // the request goes on as usual: the desk asks to confirm, "yes" runs the refund (or makes the card)
+  assert.match(String(b.reply), /Refund \$40\.00 on order/);
+  const y = await h.desk({ id: c, country: 'DE' }, 'yes', { ticketId: b.ticketId });
+  assert.ok((y.body?.cards || []).length >= 1 || y.body?.outcome === 'refunded', `the refund still runs: ${JSON.stringify(y.body)}`);
+  assert.notEqual(y.body?.outcome, 'emergency');
   const tk = h.db.prepare('SELECT status, note FROM support_desk_tickets WHERE id = ?').get(b.ticketId);
   assert.equal(tk.status, 'needs_person', 'flagged for a person to glance at');
   assert.match(String(tk.note), /check-in/i);
   // a US customer gets 911
   const u = next();
-  const r2 = await h.desk({ id: u.c, country: 'US' }, `Chest freezer arrived dented, please refund ${u.o} in full`);
+  const r2 = await h.desk({ id: u.c, country: 'US' }, `Chest freezer arrived dented, please refund $40 on ${u.o}`);
   assert.match(String(r2.body?.reply), /If you or someone near you is in danger, call 911/);
   // the fleet route and /answer: no hold, a check-in
   const f = next();

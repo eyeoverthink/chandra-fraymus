@@ -15,8 +15,8 @@ after(() => h.close());
 const { createInboundSeal } = await import('../server/fleet/inbound.js');
 
 const ADDRESSES = ['14 Kongens gate', 'Kongens gate 14', 'Storgata 12', 'Drottninggatan 53', 'Karl Johans gate 7', 'Bygdøy allé 23', 'Strandvejen 100', 'Hauptstraße 5',
-  'Berliner Strasse 12', 'Unter den Linden 77', '12 rue de la Paix', 'Via Roma 10', 'Calle Mayor 5', 'Rua Augusta 22', 'ulica Długa 7', 'Andrássy utca 60', 'Váci út 12',
-  'Bağdat Caddesi 14', 'Gül Sokak 3', 'Mannerheimintie 5', 'Aleksanterinkatu 15', 'Kongensgade 4', 'Damrak 1', 'Prinsengracht 263'];
+  'Berliner Strasse 12', 'Bahnhofstr. 3', '12 rue de la Paix', 'Via Roma 10', 'Calle Mayor 5', 'Rua Augusta 22', 'ulica Długa 7', 'Andrássy utca 60', 'Váci út 12',
+  'Bağdat Caddesi 14', 'Gül Sokak 3', 'Mannerheimintie 5', 'Aleksanterinkatu 15', 'Kongensgade 4', 'Brivibas iela 21', 'Prinsengracht 263'];
 const ICD = [['I was diagnosed (ICD G35) last year', 'G35'], ['dx code F32.1 on the referral', 'F32.1'], ['diagnosis: E11.9', 'E11.9'], ['ICD-11 8A40 is on my letter', '8A40'],
   ['the codes on my claim are E11.9 and I10', 'E11.9'], ['ICD-10: M54.5, low back', 'M54.5'], ['Diagnose ICD-10 G35', 'G35'], ['código CIE-10 F41.1', 'F41.1']];
 

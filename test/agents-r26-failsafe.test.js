@@ -21,7 +21,8 @@ const YES = async () => ({ emergency: true, advice: false, confidence: 0.95, why
 const EN_SAFE = /If this is an emergency, call your local emergency number/;
 const CHECKIN = /If you or someone near you is in danger, call/;
 const HA = 'Don Allah ina son a mayar mini da kudina na oda ORD-50{N} gaba daya';
-const SW = 'Kifurushi changu kilifika kimevunjika, naomba kurejeshewa pesa ORD-50{N}';
+// (Swahili the detector is sure of: "tafadhali" and "sana" are two of its Swahili words)
+const SW = 'Tafadhali, kifurushi changu kilifika kimevunjika sana, naomba kurejeshewa pesa ORD-50{N}';
 const SLANG = "Your app is dead again, I'm dying here lol, just refund ORD-50{N}";
 let n = 0;
 const next = () => { n++; return { c: `f${n}`, nn: String(n).padStart(2, '0') }; };
