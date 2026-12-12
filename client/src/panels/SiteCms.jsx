@@ -235,7 +235,7 @@ function ImagesTab({ site, slug, reload, run, setMsg }) {
 // Round 21: every line carries the control that fixes it (r.action from the server): Confirm, "Type it" (the text right
 // here), or a button that opens the Site settings control (emergency number, form address, translations). No line
 // points at something the CMS cannot do.
-const KIND_LABEL = { photos: 'Add real photos', placeholder: 'Sample fact', translate: 'Not translated', ui: 'Interface in English', review: 'Machine translation', native: 'Native review', language: 'Language', emergency: 'Emergency number', formUrl: 'Form address', claim: 'Claim', bidi: 'Hidden character' };
+const KIND_LABEL = { photos: 'Add real photos', placeholder: 'Sample fact', translate: 'Not translated', ui: 'Interface in English', review: 'Machine translation', native: 'Native review', language: 'Language', emergency: 'Emergency number', formUrl: 'Form address', claim: 'Claim', bidi: 'Hidden character', siteUrl: 'Site address' };
 const langName = code => { try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code; } catch { return code; } };
 function TypeIt({ r, slug, run, reload, setMsg }) {
   const [open, setOpen] = useState(false);
@@ -295,12 +295,15 @@ function SiteSettings({ site, slug, run, reload, setMsg, focus, open, setOpen })
   const [num, setNum] = useState(st.emergency?.given || '');
   const [sure, setSure] = useState(false);
   const [urls, setUrls] = useState({ requestUrl: st.requestUrl || '', bookingUrl: st.bookingUrl || '' });
+  // round 22: the site's public address (search engines and shared links use it); a placeholder name blocks publishing
+  const [siteUrl, setSiteUrl] = useState(st.siteUrl?.set ? st.siteUrl.url : '');
   const [tLang, setTLang] = useState(focus?.locale || site.locales.find(l => l !== 'en') || site.locales[0]);
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState(null);
-  useEffect(() => { setNum(st.emergency?.given || ''); setUrls({ requestUrl: st.requestUrl || '', bookingUrl: st.bookingUrl || '' }); }, [slug, st.emergency?.given, st.requestUrl, st.bookingUrl]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (focus?.locale) setTLang(focus.locale); const el = focus && document.getElementById(focus.type === 'emergency' ? 'set-emergency' : focus.type === 'formUrl' ? `set-${focus.field}` : 'set-tlang'); if (el) { el.scrollIntoView({ block: 'center' }); el.focus(); } }, [focus]);
+  useEffect(() => { setNum(st.emergency?.given || ''); setUrls({ requestUrl: st.requestUrl || '', bookingUrl: st.bookingUrl || '' }); setSiteUrl(st.siteUrl?.set ? st.siteUrl.url : ''); }, [slug, st.emergency?.given, st.requestUrl, st.bookingUrl, st.siteUrl?.url]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (focus?.locale) setTLang(focus.locale); const el = focus && document.getElementById(focus.type === 'emergency' ? 'set-emergency' : focus.type === 'formUrl' ? `set-${focus.field}` : focus.type === 'siteUrl' ? 'set-siteUrl' : 'set-tlang'); if (el) { el.scrollIntoView({ block: 'center' }); el.focus(); } }, [focus]);
   const saveNumber = () => run('emergency', async () => { const r = await api('POST', `/api/sites/cms/${slug}/settings/emergency`, { number: num, confirm: sure }); await reload(); setSure(false); setMsg({ ok: !r.emergency.blocked, text: r.emergency.blocked ? r.messages.join(' ') : `Emergency number saved${r.emergency.override ? ' and confirmed as right for your business' : ''}. Rebuild the preview to see it.` }); });
+  const saveSiteUrl = () => run('siteurl', async () => { const r = await api('POST', `/api/sites/cms/${slug}/settings/site-url`, { url: siteUrl }); await reload(); setMsg({ ok: true, text: `Site address saved: ${r.url}. Search engines and shared links will use it once you publish.` }); });
   const saveUrl = field => run('url', async () => { await api('POST', `/api/sites/cms/${slug}/settings/form-url`, { field, url: urls[field] }); await reload(); setMsg({ ok: true, text: 'Address saved.' }); });
   const englishNow = (code, on) => run('english', async () => { await api('POST', `/api/sites/cms/${slug}/settings/english-for-now`, { locale: code, on }); await reload(); setMsg({ ok: true, text: on ? `${langName(code)} will be published in English for now, out of the language menu until it is translated.` : `${langName(code)} waits for its translation again before publishing.` }); });
   const doImport = apply => run('import', async () => {
@@ -309,13 +312,16 @@ function SiteSettings({ site, slug, run, reload, setMsg, focus, open, setOpen })
     const format = /\.(xlf|xliff)$/i.test(file.name) ? 'xliff' : 'csv';
     const r = await api('POST', `/api/sites/cms/${slug}/translations/${tLang}/import`, { format, content, apply });
     setPreview(apply ? null : r);
-    if (apply) { setFile(null); await reload(); setMsg({ ok: true, text: `${r.changed} ${langName(tLang)} text(s) imported; ${r.missingAfter} still to translate.` }); }
+    if (apply) { setFile(null); await reload(); setMsg({ ok: !r.refused?.length, text: `${r.changed} ${langName(tLang)} text(s) imported; ${r.missingAfter} still to translate.${r.refused?.length ? ` ${r.refusedMessage}` : ''}` }); }
   });
   const exportHref = fmt => `/api/sites/cms/${encodeURIComponent(slug)}/translations/${encodeURIComponent(tLang)}/export?format=${fmt}`;
   return (
     <details style={{ marginTop: 10 }} open={open} onToggle={e => setOpen(e.currentTarget.open)}>
       <summary style={{ fontSize: 12, cursor: 'pointer', color: '#bbb' }}>Site settings and translations</summary>
       <div style={{ ...S.card, marginTop: 8 }}>
+        <div style={S.sub}>Site address</div>
+        <Field id="set-siteUrl" label="Your site's public web address (https://…)" value={siteUrl} onChange={setSiteUrl} hint={st.siteUrl?.set ? `Search engines and shared links use ${st.siteUrl.url}.` : `Not set yet: ${st.siteUrl?.message || 'no address is given yet'}. Publishing waits until it is set.`} />
+        <button style={{ ...S.btnPrimary, marginTop: 6 }} disabled={!siteUrl.trim()} onClick={saveSiteUrl}>Save site address</button>
         {st.emergency && <>
           <div style={S.sub}>Emergency number</div>
           <Field id="set-emergency" label="The number visitors are told to call in an emergency" value={num} onChange={setNum} hint={st.emergency.override ? `Confirmed as right for your business${st.emergency.confirmedBy ? ` by ${st.emergency.confirmedBy}` : ''}.` : 'Digits only (a + in front is fine). It is printed on every page.'} />
@@ -346,8 +352,10 @@ function SiteSettings({ site, slug, run, reload, setMsg, focus, open, setOpen })
           {preview && preview.changed > 0 && <button style={S.btnPrimary} onClick={() => doImport(true)}>Import {preview.changed} change(s)</button>}
         </div>
         {preview && <div role="status" style={{ fontSize: 11, marginTop: 6 }}>
-          {preview.changed} change(s), {preview.unchanged} unchanged, {preview.skipped} left empty.
+          {preview.changed} change(s), {preview.unchanged} unchanged, {preview.skipped} left empty{preview.refused?.length ? `, ${preview.refused.length} line(s) that will not be imported` : ''}.
           <ul style={{ maxHeight: 160, overflow: 'auto', paddingLeft: 18 }}>{preview.changes.slice(0, 50).map(c => <li key={c.key}>{c.context}: <s>{c.before || '(empty)'}</s> → {c.after}</li>)}</ul>
+          {/* round 22: each line that cannot be used, with its line number and why; the other lines still import */}
+          {preview.refused?.length > 0 && <ul style={{ maxHeight: 160, overflow: 'auto', paddingLeft: 18, color: '#f99' }}>{preview.refused.slice(0, 50).map(x => <li key={`${x.line}-${x.key}`}>{x.message}</li>)}</ul>}
         </div>}
         <div style={{ ...S.row, marginTop: 8 }}>
           {site.locales.filter(l => l !== 'en').map(l => {
@@ -371,7 +379,7 @@ const PHOTO_MAX = 4 * 1024 * 1024;
 const LOCATION_HINT = { hospitality: 'One hotel per line: Name | City | Country code (e.g. Aurelia Nice | Nice | FR)', clinic: 'One clinic per line: Name | Street | City | State/region | Postal code | Country code (optional)', restaurant: '', professional: '', retail: '' };
 function BriefWizard({ busy, run, onCreated }) {
   const [step, setStep] = useState(0);
-  const [b, setB] = useState({ slug: '', vertical: 'hospitality', name: '', locales: 'en', tagline: '', phone: '', email: '', street: '', city: '', region: '', postalCode: '', country: '', url: '', locations: '', emergency: '', emergencySure: false });
+  const [b, setB] = useState({ slug: '', vertical: 'hospitality', name: '', locales: 'en', tagline: '', phone: '', email: '', street: '', city: '', region: '', postalCode: '', country: '', url: '', siteUrl: '', locations: '', emergency: '', emergencySure: false });
   const [photos, setPhotos] = useState({});
   const set = (k, v) => setB({ ...b, [k]: v });
   const brief = () => {
@@ -382,6 +390,8 @@ function BriefWizard({ busy, run, onCreated }) {
     out.contact = { ...(b.phone.trim() ? { phone: b.phone.trim() } : {}), ...(b.email.trim() ? { email: b.email.trim() } : {}), ...(Object.keys(address).length ? { address } : {}) };
     const urlKey = { hospitality: 'bookingUrl', clinic: 'requestUrl', restaurant: 'reservationsUrl' }[b.vertical];
     if (urlKey && b.url.trim()) out[urlKey] = b.url.trim();
+    // round 22: the site's own public address (canonical links, sitemap); empty: set it later in Site settings
+    if (b.siteUrl.trim()) out.siteUrl = b.siteUrl.trim();
     // round 21: the emergency number visitors are told to call (clinics), and the owner's word that it is right
     if (b.vertical === 'clinic' && b.emergency.trim()) { out.emergencyNumber = b.emergency.trim(); if (b.emergencySure) out.emergencyNumberOverride = true; }
     const rows = b.locations.split('\n').map(l => l.split('|').map(x => x.trim())).filter(r => r[0]);
@@ -418,6 +428,7 @@ function BriefWizard({ busy, run, onCreated }) {
       <label htmlFor="bw-vertical" style={S.label}>Kind of business</label>
       <select id="bw-vertical" style={S.input} value={b.vertical} onChange={e => set('vertical', e.target.value)}>{VERTICAL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></>,
     <>{[['phone', 'Phone'], ['email', 'Email'], ['street', 'Street'], ['city', 'City'], ['region', 'State / region (US: two letters)'], ['postalCode', 'Postal code'], ['country', 'Country code (US, FR, GB…)']].map(([k, l]) => <Field key={k} id={`bw-${k}`} label={l} value={b[k]} onChange={v => set(k, v)} />)}
+      <Field id="bw-siteUrl" label="Your website address (https://…, optional)" value={b.siteUrl} onChange={v => set('siteUrl', v)} hint="The address people will type to reach the site. Leave it empty if you do not know it yet; publishing waits until it is set in Site settings." />
       {urlLabel && <Field id="bw-url" label={urlLabel} value={b.url} onChange={v => set('url', v)} />}
       {b.vertical === 'clinic' && <>
         <Field id="bw-emergency" label="Emergency number (what visitors should call, e.g. 112)" value={b.emergency} onChange={v => set('emergency', v)} hint="Leave it empty to use the number we have for your clinics' country; you confirm it before publishing." />
@@ -529,7 +540,7 @@ export default function SiteCms() {
         </details>
       </section>
 
-      {msg && <div role="status" style={S.msg(msg.ok)}>{msg.text}{msg.items && <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>{msg.items.map((x, i) => <li key={i} style={{ marginBottom: 4 }}>{x.message}{' '}{x.action && ['translations', 'emergency', 'formUrl', 'images'].includes(x.action.type) ? <button style={S.btnSm} onClick={() => openControl(x.action)}>{x.action.label}</button> : x.action && x.action.type !== 'none' ? <span style={{ color: '#bbb' }}>(its button is in the Review list)</span> : null}</li>)}</ul>}</div>}
+      {msg && <div role="status" style={S.msg(msg.ok)}>{msg.text}{msg.items && <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>{msg.items.map((x, i) => <li key={i} style={{ marginBottom: 4 }}>{x.message}{' '}{x.action && ['translations', 'emergency', 'formUrl', 'siteUrl', 'images'].includes(x.action.type) ? <button style={S.btnSm} onClick={() => openControl(x.action)}>{x.action.label}</button> : x.action && x.action.type !== 'none' ? <span style={{ color: '#bbb' }}>(its button is in the Review list)</span> : null}</li>)}</ul>}</div>}
 
       {site && <section style={S.section} aria-labelledby="cms-content">
         <h2 id="cms-content" style={S.title}>Content</h2>
