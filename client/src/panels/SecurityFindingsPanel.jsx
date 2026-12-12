@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META } from './securityFindings.js';
+import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META, confirmBody } from './securityFindings.js';
 
 // Security findings dashboard (gauntlet r11 D6): what security.scan found, in plain words, with a status a person sets
 // (open / accepted risk / fixed / false positive), who set it, and the history. Changes are admin writes: they need
@@ -141,7 +141,7 @@ function InventoryBlock({ s, root, onConfirmed }) {
   const groups = inventoryGroups(s.inventory);
   const confirm = async () => {
     setBusy(true); setMsg(null);
-    try { await api('/api/security/findings/inventory/confirm', { method: 'POST', body: JSON.stringify({ root, note }) }); setNote(''); setMsg({ ok: true, text: 'Confirmed. A signed receipt records who confirmed it and the code it was for.' }); onConfirmed?.(); }
+    try { await api('/api/security/findings/inventory/confirm', { method: 'POST', body: JSON.stringify(confirmBody(root, note, s)) }); setNote(''); setMsg({ ok: true, text: 'Confirmed. A signed receipt records who confirmed it and the code it was for.' }); onConfirmed?.(); }
     catch (e) { setMsg({ ok: false, text: e.message }); }
     setBusy(false);
   };
@@ -157,7 +157,7 @@ function InventoryBlock({ s, root, onConfirmed }) {
       ))}
       {s.id === '164.312(a)(1)' && groups.length > 0 && !s.confirmation?.valid && (
         <div style={{ marginTop: 6 }}>
-          <label htmlFor="inventory-note" style={{ ...muted, display: 'block', marginBottom: 4 }}>Confirm this inventory is complete (admin; at least {MIN_REASON} characters on what you checked)</label>
+          <label htmlFor="inventory-note" style={{ ...muted, display: 'block', marginBottom: 4 }}>Confirm this inventory is complete (a named admin; at least {MIN_REASON} characters on what you checked). You are confirming scan <code>{s.scanId || '?'}</code>, code <code>{String(s.codeHash || '').slice(0, 12)}</code>: if a newer scan lands first, the confirmation is refused and you check the new list.</label>
           <textarea id="inventory-note" value={note} onChange={e => setNote(e.target.value)} rows={2} placeholder="e.g. compared every route with the gateway config and the deployed functions"
             style={{ width: '100%', boxSizing: 'border-box', background: '#13111f', color: '#e0e0f0', border: '1px solid #2a2740', borderRadius: 6, padding: 6, fontSize: 12 }} />
           <button onClick={confirm} disabled={busy || !reasonOk(note)} style={{ ...btn(!busy && reasonOk(note), '#16a34a'), opacity: !busy && reasonOk(note) ? 1 : 0.5, marginTop: 4 }}>{busy ? 'Confirming…' : 'Confirm the inventory is complete'}</button>

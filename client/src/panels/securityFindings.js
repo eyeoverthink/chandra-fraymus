@@ -55,7 +55,15 @@ export function confirmationLine(c, now = Date.now()) {
   const who = whoLabel(c.by, c.via);
   if (c.reset) return `Confirmed by ${who} ${relTime(c.at, now)}, then reset ${relTime(c.reset.at, now)}: ${c.reset.why}. Confirm the new inventory.`;
   if (c.valid === false) return `Confirmed by ${who} ${relTime(c.at, now)} for different code: confirm this scan's inventory.`;
-  return `Confirmed complete by ${who} ${relTime(c.at, now)} (${c.entryCount} entry points, code ${String(c.codeHash || '').slice(0, 12)})${c.note ? `: "${c.note}"` : ''}.`;
+  return `Confirmed complete by ${who} ${relTime(c.at, now)}${c.singleOperator ? ' (confirmed on a single-operator install)' : ''} (${c.entryCount} entry points, code ${String(c.codeHash || '').slice(0, 12)})${c.note ? `: "${c.note}"` : ''}.`;
+}
+/**
+ * Round 21b (ruling 2): the confirm request names the scan and code hash the panel displayed, so a newer scan that
+ * landed while the person was reading is refused (409 "the inventory changed since you viewed it") instead of being
+ * confirmed unseen.
+ */
+export function confirmBody(root, note, s) {
+  return { root, note, scanId: s?.scanId ?? null, codeHash: s?.codeHash ?? null };
 }
 /** Advisory items are information only: listed, never lowering a status (round 21 ruling 5). */
 export const ADVISORY_META = { label: 'Advisory', color: '#64748b', help: 'Hardening advice, shown for information. It does not lower a HIPAA status.' };
