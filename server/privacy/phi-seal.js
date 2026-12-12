@@ -948,126 +948,149 @@ function r20Spans(s, mode) {
   return out;
 }
 
-// Image metadata inside a base64 image (round 20, phi mode): PNG tEXt / zTXt / iTXt / eXIf / tIME chunks, JPEG APP1 (EXIF, XMP),
-// APP3-APP15 (except APP14) and COM segments, and WebP EXIF / XMP chunks are dropped; the picture data is kept. A chunk or segment
-// that cannot be read ends the walk and the rest is dropped (an unreadable tail is never passed through).
+// Image metadata inside a base64 image (round 20, fourth fix round, ruling 2; phi mode): an image is REBUILT from the parts known
+// to be picture data, never cleaned by deleting the parts known to be bad. Anything not on a keep-list is dropped, and nothing after
+// the image's end marker survives.
+//   PNG   IHDR (first), PLTE, tRNS, IDAT, IEND, plus gAMA / sRGB / cHRM for colour; nothing after IEND (an IEND is added if missing)
+//   JPEG  SOI, DQT, DHT, SOFn, DRI, SOS with its entropy-coded data (RSTn and stuffed bytes inside it), EOI; every APPn and COM is
+//         dropped, and nothing after EOI
+//   GIF   header, screen descriptor, colour tables, image descriptors with their data, a well-formed graphic control extension and
+//         the plain NETSCAPE2.0 loop block; every other extension (comments, plain text, XMP) and anything after the trailer is dropped
+//   WebP  VP8, VP8L, VP8X (its ICC / EXIF / XMP flags cleared), ALPH, ANIM, ANMF
+//   TIFF, HEIC / HEIF / AVIF (any ISO-BMFF ftyp) and an image that cannot be read: not rebuilt here, so removed in phi mode
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const PNG_META = new Set(['tEXt', 'zTXt', 'iTXt', 'eXIf', 'tIME']);
-// an unreadable tail is kept only when it holds no readable text (a truncated chunk of pixel data); a tail with words is dropped
-const keepTail = (keep, tail) => { if (!/[A-Za-z][A-Za-z .,:\/'-]{5,}/.test(tail.toString('latin1'))) keep.push(tail); };
-// Round 20 follow-up: TIFF (metadata tags zeroed in place, so every offset stays valid), GIF (comment, plain-text and XMP
-// application extensions dropped) and HEIC / AVIF (ISO-BMFF with metadata items: no safe pure-JS strip, so refused in phi mode).
-const TIFF_TYPE_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4, 16: 8, 17: 8, 18: 8 };
-// DocumentName, ImageDescription, Make, Model, Software, DateTime, Artist, HostComputer, PageName, XMP, IPTC, Photoshop, Copyright,
-// ExifIFD and GPS IFD (whose entries are zeroed too), ImageUniqueID, CameraOwnerName, BodySerialNumber, LensSerialNumber,
-// XPTitle/Comment/Author/Keywords/Subject
-const TIFF_META_TAGS = new Set([269, 270, 271, 272, 285, 305, 306, 315, 316, 700, 33432, 33723, 34377, 37510, 42016, 42032, 42033, 42037, 40091, 40092, 40093, 40094, 40095]);
-const TIFF_SUB_IFDS = new Set([34665, 34853, 40965]);
-function stripTiff(src) {
-  const buf = Buffer.from(src);
-  const le = buf.toString('latin1', 0, 2) === 'II';
-  const u16 = o => (le ? buf.readUInt16LE(o) : buf.readUInt16BE(o)), u32 = o => (le ? buf.readUInt32LE(o) : buf.readUInt32BE(o));
-  const seen = new Set();
-  const zeroValue = (at) => {
-    const type = u16(at + 2), count = u32(at + 4), size = (TIFF_TYPE_SIZE[type] || 1) * count;
-    if (size <= 4) buf.fill(0, at + 8, at + 12);
-    else { const off = u32(at + 8); if (off + size <= buf.length) buf.fill(0, off, off + size); }
-  };
-  const walk = (off, depth, zeroAll) => {
-    for (let n = 0; off > 0 && off + 2 <= buf.length && n < 64 && !seen.has(off); n++) {
-      seen.add(off);
-      const count = u16(off);
-      if (off + 2 + count * 12 + 4 > buf.length) return false;
-      for (let i = 0; i < count; i++) {
-        const at = off + 2 + i * 12, tag = u16(at);
-        if (TIFF_SUB_IFDS.has(tag) && depth < 3) { const sub = u32(at + 8); if (sub + 2 <= buf.length) walk(sub, depth + 1, true); continue; }
-        if (zeroAll || TIFF_META_TAGS.has(tag)) zeroValue(at);
-      }
-      off = u32(off + 2 + count * 12);
-    }
-    return true;
-  };
-  return walk(u32(4), 0, false) ? buf : null;
+const PNG_KEEP = new Set(['IHDR', 'PLTE', 'tRNS', 'IDAT', 'IEND', 'gAMA', 'sRGB', 'cHRM']);
+const PNG_IEND = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+function rebuildPng(buf) {
+  const keep = [PNG_SIG]; let pos = 8, ihdr = false, end = false, idat = false;
+  while (pos + 12 <= buf.length) {
+    const len = buf.readUInt32BE(pos), type = buf.toString('latin1', pos + 4, pos + 8);
+    if (!/^[A-Za-z]{4}$/.test(type) || pos + 12 + len > buf.length) break;
+    if (pos === 8 && (type !== 'IHDR' || len !== 13)) return null;
+    if (type === 'IHDR') ihdr = true;
+    if (type === 'IDAT') idat = true;
+    if (PNG_KEEP.has(type)) keep.push(buf.subarray(pos, pos + 12 + len));
+    pos += 12 + len;
+    if (type === 'IEND') { end = true; break; }
+  }
+  if (!ihdr || !idat) return null;
+  if (!end) keep.push(PNG_IEND);
+  return Buffer.concat(keep);
 }
-function stripGif(buf) {
+const JPEG_KEEP = m => m === 0xdb || m === 0xc4 || m === 0xdd || (m >= 0xc0 && m <= 0xcf && m !== 0xc8 && m !== 0xcc);
+const JPEG_SOF = m => m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc;
+function rebuildJpeg(buf) {
+  const keep = [Buffer.from([0xff, 0xd8])]; let pos = 2, sof = false, sos = false;
+  while (pos + 1 < buf.length) {
+    if (buf[pos] !== 0xff) break;   // not a marker where one must be: the rest is not read
+    const m = buf[pos + 1];
+    if (m === 0xff) { pos++; continue; }   // fill byte
+    if (m === 0xd9) break;                  // EOI: nothing after it is kept
+    if ((m >= 0xd0 && m <= 0xd7) || m === 0x01 || m === 0xd8) { pos += 2; continue; }   // stray RSTn / TEM / SOI outside a scan
+    if (pos + 4 > buf.length) break;
+    const len = buf.readUInt16BE(pos + 2);
+    if (len < 2 || pos + 2 + len > buf.length) break;
+    if (m === 0xda) {
+      // the scan header, then entropy-coded data up to the next marker that is not a stuffed 0x00, a RSTn or a fill byte
+      let p = pos + 2 + len;
+      while (p + 1 < buf.length && !(buf[p] === 0xff && buf[p + 1] !== 0x00 && buf[p + 1] !== 0xff && !(buf[p + 1] >= 0xd0 && buf[p + 1] <= 0xd7))) p++;
+      if (p + 1 >= buf.length) p = buf.length;
+      keep.push(buf.subarray(pos, p)); sos = true; pos = p; continue;
+    }
+    if (JPEG_KEEP(m)) { keep.push(buf.subarray(pos, pos + 2 + len)); if (JPEG_SOF(m)) sof = true; }
+    pos += 2 + len;
+  }
+  if (!sof || !sos) return null;
+  keep.push(Buffer.from([0xff, 0xd9]));
+  return Buffer.concat(keep);
+}
+function rebuildGif(buf) {
+  if (buf.length < 13) return null;
   let pos = 13;
   const flags = buf[10];
   if (flags & 0x80) pos += 3 * (1 << ((flags & 7) + 1));
-  const keep = [buf.subarray(0, pos)];
+  if (pos > buf.length) return null;
+  const keep = [buf.subarray(0, pos)]; let image = false;
   const subBlocksEnd = p => { while (p < buf.length && buf[p] !== 0) p += buf[p] + 1; return p < buf.length ? p + 1 : -1; };
   while (pos < buf.length) {
     const b = buf[pos];
-    if (b === 0x3b) { keep.push(buf.subarray(pos, pos + 1)); break; }
+    if (b === 0x3b) break;
     if (b === 0x21) {
       const label = buf[pos + 1];
       const end = subBlocksEnd(pos + 2);
-      if (end < 0) { keepTail(keep, buf.subarray(pos)); break; }
-      const app = label === 0xff ? buf.toString('latin1', pos + 3, pos + 3 + Math.min(11, buf[pos + 2] || 0)) : '';
-      const drop = label === 0xfe || label === 0x01 || (label === 0xff && !/^(?:NETSCAPE2\.0|ANIMEXTS1\.0)$/.test(app));
-      if (!drop) keep.push(buf.subarray(pos, end));
+      if (end < 0) break;
+      // kept: a graphic control extension of its fixed shape, and the plain NETSCAPE2.0 loop block (3-byte sub-block)
+      if (label === 0xf9 && buf[pos + 2] === 4 && end === pos + 8) keep.push(buf.subarray(pos, end));
+      else if (label === 0xff && buf[pos + 2] === 11 && buf.toString('latin1', pos + 3, pos + 14) === 'NETSCAPE2.0' && buf[pos + 14] === 3 && buf[pos + 15] === 1 && end === pos + 19) keep.push(buf.subarray(pos, end));
       pos = end; continue;
     }
     if (b === 0x2c) {
+      if (pos + 10 > buf.length) break;
       let p = pos + 10;
       const f = buf[pos + 9];
       if (f & 0x80) p += 3 * (1 << ((f & 7) + 1));
       const end = subBlocksEnd(p + 1);
-      if (end < 0) { keepTail(keep, buf.subarray(pos)); break; }
-      keep.push(buf.subarray(pos, end)); pos = end; continue;
+      if (end < 0) break;
+      keep.push(buf.subarray(pos, end)); image = true; pos = end; continue;
     }
-    keepTail(keep, buf.subarray(pos)); break;
+    break;   // anything else is not read
   }
+  if (!image) return null;
+  keep.push(Buffer.from([0x3b]));
   return Buffer.concat(keep);
 }
-
-export function stripImageMetadata(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 8) return null;
-  // REVIEW2: any ISO-BMFF image (an ftyp box, whatever its major brand: heic, mif1, iso8, avif ...) is treated as HEIF
-  if (buf.length >= 12 && buf.toString('latin1', 4, 8) === 'ftyp') return { refused: 'HEIC / HEIF image' };
-  if (buf.length >= 16 && ((buf.toString('latin1', 0, 2) === 'II' && buf.readUInt16LE(2) === 42) || (buf.toString('latin1', 0, 2) === 'MM' && buf.readUInt16BE(2) === 42))) return stripTiff(buf) || { refused: 'unreadable TIFF image' };
-  if (/^GIF8[79]a$/.test(buf.toString('latin1', 0, 6)) && buf.length >= 13) return stripGif(buf);
-  if (buf.subarray(0, 8).equals(PNG_SIG)) {
-    const keep = [PNG_SIG]; let pos = 8;
-    while (pos + 12 <= buf.length) {
-      const len = buf.readUInt32BE(pos), type = buf.toString('latin1', pos + 4, pos + 8);
-      if (!/^[A-Za-z]{4}$/.test(type) || pos + 12 + len > buf.length) { keepTail(keep, buf.subarray(pos)); break; }
-      if (!PNG_META.has(type)) keep.push(buf.subarray(pos, pos + 12 + len));
-      pos += 12 + len;
-      if (type === 'IEND') break;
+const WEBP_KEEP = new Set(['VP8 ', 'VP8L', 'VP8X', 'ALPH', 'ANIM', 'ANMF']);
+function rebuildWebp(buf) {
+  const keep = []; let pos = 12, picture = false;
+  while (pos + 8 <= buf.length) {
+    const type = buf.toString('latin1', pos, pos + 4), len = buf.readUInt32LE(pos + 4), padded = len + (len & 1);
+    if (!/^[A-Za-z0-9 ]{4}$/.test(type) || pos + 8 + len > buf.length) break;
+    if (WEBP_KEEP.has(type)) {
+      const c = Buffer.from(buf.subarray(pos, Math.min(buf.length, pos + 8 + padded)));
+      if (type === 'VP8X' && c.length > 8) c[8] &= ~0x2c;   // ICC profile, EXIF and XMP flags off (those chunks are dropped)
+      if (type === 'VP8 ' || type === 'VP8L' || type === 'ANMF') picture = true;
+      keep.push(c);
     }
-    return Buffer.concat(keep);
+    pos += 8 + padded;
   }
-  if (buf[0] === 0xff && buf[1] === 0xd8) {
-    const keep = [buf.subarray(0, 2)]; let pos = 2;
-    while (pos + 2 <= buf.length) {
-      if (buf[pos] !== 0xff) { keepTail(keep, buf.subarray(pos)); break; }
-      const marker = buf[pos + 1];
-      if (marker === 0xd9) { keep.push(buf.subarray(pos, pos + 2)); break; }
-      if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01 || marker === 0xff) { keep.push(buf.subarray(pos, pos + 2)); pos += 2; continue; }
-      if (pos + 4 > buf.length) break;
-      const len = buf.readUInt16BE(pos + 2);
-      if (len < 2 || pos + 2 + len > buf.length) { keepTail(keep, buf.subarray(pos)); break; }
-      const drop = marker === 0xe1 || marker === 0xfe || (marker >= 0xe3 && marker <= 0xef && marker !== 0xee);
-      if (marker === 0xda) { keep.push(buf.subarray(pos)); break; }   // the scan: the rest is picture data
-      if (!drop) keep.push(buf.subarray(pos, pos + 2 + len));
-      pos += 2 + len;
-    }
-    return Buffer.concat(keep);
-  }
-  if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') {
-    const keep = []; let pos = 12;
-    while (pos + 8 <= buf.length) {
-      const type = buf.toString('latin1', pos, pos + 4), len = buf.readUInt32LE(pos + 4), padded = len + (len & 1);
-      if (!/^[A-Za-z0-9 ]{4}$/.test(type) || pos + 8 + len > buf.length) break;
-      if (type !== 'EXIF' && type !== 'XMP ') keep.push(buf.subarray(pos, Math.min(buf.length, pos + 8 + padded)));
-      pos += 8 + padded;
-    }
-    const body = Buffer.concat(keep), head = Buffer.from('RIFF0000WEBP', 'latin1');
-    head.writeUInt32LE(body.length + 4, 4);
-    return Buffer.concat([head, body]);
-  }
+  if (!picture) return null;
+  const body = Buffer.concat(keep), head = Buffer.from('RIFF0000WEBP', 'latin1');
+  head.writeUInt32LE(body.length + 4, 4);
+  return Buffer.concat([head, body]);
+}
+/** The kind of image a buffer starts with, or null. */
+function imageKind(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return null;
+  if (buf.length >= 12 && buf.toString('latin1', 4, 8) === 'ftyp') return 'heif';
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIG)) return 'png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpeg';
+  if (/^GIF8[79]a$/.test(buf.toString('latin1', 0, 6))) return 'gif';
+  if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'webp';
+  const bo = buf.toString('latin1', 0, 2);
+  if ((bo === 'II' && buf.readUInt16LE(2) === 42) || (bo === 'MM' && buf.readUInt16BE(2) === 42)) return 'tiff';
   return null;
 }
+const KIND_LABEL = { heif: 'HEIC / HEIF image', tiff: 'TIFF image', png: 'PNG image', jpeg: 'JPEG image', gif: 'GIF image', webp: 'WebP image' };
+/** Rebuild an image from its known-good parts (phi mode): a Buffer, { refused } (removed), or null (not an image). */
+export function stripImageMetadata(buf) {
+  const kind = imageKind(buf);
+  if (!kind) return null;
+  const rebuilt = kind === 'png' ? rebuildPng(buf) : kind === 'jpeg' ? rebuildJpeg(buf) : kind === 'gif' ? rebuildGif(buf) : kind === 'webp' ? rebuildWebp(buf) : null;
+  if (rebuilt) return rebuilt;
+  return { refused: kind === 'heif' || kind === 'tiff' ? KIND_LABEL[kind] : `unreadable ${KIND_LABEL[kind]}` };
+}
+/** base64 or base64url, normalised before decoding: whitespace removed, the URL-safe alphabet mapped, missing padding added; a
+ *  last character with spare bits set decodes like the canonical one. → { buf, flavour } or null (not base64). */
+export function decodeB64Loose(run) {
+  let r = String(run ?? '').replace(/\s+/g, '');
+  const url = /[-_]/.test(r), std = /[+/]/.test(r);
+  if (url && std) return null;
+  r = r.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+  if (!r || !/^[A-Za-z0-9+/]+$/.test(r) || r.length % 4 === 1) return null;
+  r += '='.repeat((4 - (r.length % 4)) % 4);
+  return { buf: Buffer.from(r, 'base64'), flavour: url ? 'base64url' : 'base64' };
+}
+const imageRemoved = what => `[image removed: ${what} (author, GPS, serial and other metadata) cannot be rebuilt safely here; send it as JPEG or PNG]`;
 
 function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true, skipMembrane = null, skipFormats = false } = {}) {
   const orig = String(text ?? '');
@@ -1303,12 +1326,10 @@ const B64_RUN = /(?<![A-Za-z0-9+/=_.\-])[A-Za-z0-9+/_\-]{24,}={0,2}(?![A-Za-z0-9
 /** The text a base64 run decodes to, when it is canonical base64 of readable UTF-8 (text, JSON, HL7, XML); else null. */
 export function b64Flavour(run) { const r = String(run); const std = /[+/]/.test(r), url = /[-_]/.test(r); return std && url ? null : url ? 'base64url' : 'base64'; }
 export function decodeTextB64(run) {
-  const enc = b64Flavour(run);
-  if (!enc) return null;
-  let buf;
-  try { buf = Buffer.from(run, enc); } catch (_) { return null; }
-  if (buf.length < 12 || buf.toString(enc).replace(/=+$/, '') !== String(run).replace(/=+$/, '')) return null;
-  const text = buf.toString('utf8');
+  // round 20, fourth round (ruling 2): normalised before decoding (a non-canonical last character, missing padding, base64url)
+  const d = decodeB64Loose(run);
+  if (!d || d.buf.length < 12) return null;
+  const text = d.buf.toString('utf8');
   if (text.includes('�')) return null;
   let ctrl = 0, letters = 0;
   for (const ch of text) { const c = ch.codePointAt(0); if (c < 32 && c !== 9 && c !== 10 && c !== 13) ctrl++; else if (/\p{L}/u.test(ch)) letters++; }
@@ -1347,7 +1368,18 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
   // payload keeps its shape and no identifier rides through encoded. Binary (an image, a key) is left as it is. Two levels deep (nested base64), base64url included.
   const sealEmbedded = (s0, depth) => {
     // REVIEW2: a line-wrapped (MIME, 76-column) base64 image data URL is joined first, so the image is recognised and stripped
-    const s = depth === 0 && /data:image\//i.test(s0) ? s0.replace(/(data:image\/[\w.+-]+;base64,)([A-Za-z0-9+/=]+(?:[ \t]*\r?\n[ \t]*[A-Za-z0-9+/=]+)+)/g, (m, p, b) => p + b.replace(/\s+/g, '')) : s0;
+    let s = depth === 0 && /data:image\//i.test(s0) ? s0.replace(/(data:image\/[\w.+-]+;base64,)([A-Za-z0-9+/=]+(?:[ \t]*\r?\n[ \t]*[A-Za-z0-9+/=]+)+)/g, (m, p, b) => p + b.replace(/\s+/g, '')) : s0;
+    // round 20, fourth round (ruling 2): in phi mode every data:image URL is rebuilt from its known-good parts (base64 normalised
+    // first) or removed; an SVG is text and is read below like any base64 text, unless it does not decode (then it is removed too)
+    if (depth === 0 && mode === 'phi' && /data:image\//i.test(s)) {
+      s = s.replace(/data:image\/([\w.+-]+)((?:;[\w.+-]+=[^;,\s]*)*);base64,([A-Za-z0-9+/=_-]*)/gi, (m, sub, params, b) => {
+        if (/^svg/i.test(sub)) return decodeTextB64(b) != null ? m : imageRemoved('an SVG image that cannot be read');
+        const d = decodeB64Loose(b);
+        const r = d && d.buf.length ? stripImageMetadata(d.buf) : null;
+        if (Buffer.isBuffer(r)) return 'data:image/' + sub + params + ';base64,' + r.toString('base64');
+        return imageRemoved(r && r.refused ? r.refused : 'an image that cannot be read (' + sub + ')');
+      });
+    }
     // nested base64 (a base64 JSON whose field is base64 again) is followed two levels deep, no further
     if (depth > 1 || s.length < 24 || !/[A-Za-z0-9+/_\-]{24}/.test(s)) return s;
     let n = 0;
@@ -1357,13 +1389,11 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
       if (inner == null) {
         // round 20 (phi mode): an image payload keeps its picture data but loses its metadata (author, GPS, serial, comments)
         if (mode !== 'phi') return run;
-        const enc = b64Flavour(run); if (!enc) return run;
-        let buf; try { buf = Buffer.from(run, enc); } catch (_) { return run; }
-        if (buf.toString(enc).replace(/=+$/, '') !== run.replace(/=+$/, '')) return run;
-        const stripped = stripImageMetadata(buf);
-        // an image whose metadata cannot be stripped safely (HEIC / HEIF, an unreadable TIFF) is not kept in phi mode
-        if (stripped && stripped.refused) return `[image removed: ${stripped.refused} metadata (author, GPS, serial) cannot be stripped safely here; send it as JPEG or PNG]`;
-        return Buffer.isBuffer(stripped) && !stripped.equals(buf) ? stripped.toString(enc) : run;
+        // round 20, fourth round (ruling 2): normalised, then rebuilt from known-good parts; one that cannot be rebuilt is removed
+        const d = decodeB64Loose(run); if (!d) return run;
+        const stripped = stripImageMetadata(d.buf);
+        if (stripped && stripped.refused) return imageRemoved(stripped.refused);
+        return Buffer.isBuffer(stripped) && !stripped.equals(d.buf) ? stripped.toString(d.flavour) : run;
       }
       const sealed = sealText(inner, {}, depth + 1);
       if (sealed === inner) return run;

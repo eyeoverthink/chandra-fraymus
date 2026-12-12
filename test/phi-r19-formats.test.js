@@ -54,7 +54,12 @@ test('C: the decoded attachment is sealed inside and still decodes; the identifi
 
 test('C: ordinary base64 that is not text (an image, a key) and ordinary lower-case "name:" fields that are not people are left alone', () => {
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 1, 0, 0, 0, 1, 0, 8, 6, 0, 0, 0]).toString('base64');
-  assert.ok(createPhiSeal({ mode: 'phi' }).sealText(`img ${png}`).includes(png));
+  // round 20, fourth round (ruling 2): in phi mode an image that cannot be rebuilt (this PNG stops inside its header) is removed;
+  // pii mode leaves it, and binary that is not an image (a key) is left alone in both modes
+  assert.ok(createPhiSeal({ mode: 'pii' }).sealText(`img ${png}`).includes(png));
+  assert.ok(!createPhiSeal({ mode: 'phi' }).sealText(`img ${png}`).includes(png));
+  const key = Buffer.from(Array.from({ length: 48 }, (_, i) => (i * 37 + 11) & 255)).toString('base64');
+  assert.ok(createPhiSeal({ mode: 'phi' }).sealText(`key ${key}`).includes(key));
   const t = 'file name: report.pdf, product name: blue mug';
   assert.equal(createPhiSeal({ mode: 'phi' }).sealText(t), t);
 });

@@ -40,10 +40,12 @@ const realJpeg = () => Buffer.concat([Buffer.from([0xff, 0xd8]),
   seg(0xe1, Buffer.from('http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><dc:creator>Maria Gonzalez</dc:creator></x:xmpmeta>', 'latin1')),
   seg(0xfe, Buffer.from('Patient MRN 004512367', 'latin1')),
   seg(0xdb, Buffer.alloc(65, 1)),
+  seg(0xc0, Buffer.from([8, 0, 1, 0, 1, 1, 1, 0x11, 0])),   // round 4: a frame header, so the JPEG can be rebuilt
   Buffer.from([0xff, 0xda, 0x00, 0x08, 1, 1, 0, 0, 0x3f, 0, 0x12, 0x34, 0xff, 0xd9])]);
 
 test('r20 PHI: image metadata is stripped from well-formed PNG and JPEG payloads; the picture data stays', () => {
-  for (const [kind, buf, keep] of [['png', realPng(), ['IHDR', 'IDAT', 'IEND']], ['jpeg', realJpeg(), ['JFIF']]]) {
+  // round 4 (ruling 2): a JPEG is rebuilt from SOI, DQT, DHT, SOFn, SOS and EOI only, so APP0 (JFIF) is dropped too
+  for (const [kind, buf, keep] of [['png', realPng(), ['IHDR', 'IDAT', 'IEND']], ['jpeg', realJpeg(), ['\xff\xdb', '\xff\xc0', '\xff\xda']]]) {
     const b64 = buf.toString('base64');
     const s = seal(`scan: data:image/${kind};base64,${b64}`);
     const out = Buffer.from(s.match(/base64,([A-Za-z0-9+/=]+)/)?.[1] || '', 'base64');
@@ -102,10 +104,9 @@ function gifWithMeta() {
 }
 test('r20 PHI follow-up: TIFF and GIF metadata are stripped, the picture structure stays; HEIC is refused in phi mode', () => {
   const tiff = seal(`scan data:image/tiff;base64,${tiffWithMeta().toString('base64')}`);
-  const t = Buffer.from(tiff.match(/base64,([A-Za-z0-9+/=]+)/)?.[1] || '', 'base64');
-  for (const secret of ['Okafor', 'Gonzalez', '004512367', 'Helsinki']) assert.ok(!t.toString('latin1').includes(secret), `tiff: ${secret}`);
-  assert.equal(t.toString('latin1', 0, 2), 'II'); assert.equal(t.readUInt16LE(2), 42); assert.equal(t.readUInt16LE(8), 4, 'the IFD is kept');
-  assert.equal(t.readUInt16LE(10), 256); assert.equal(t.readUInt32LE(18), 1, 'ImageWidth kept');
+  // round 4 (ruling 2): a TIFF is not rebuilt here, so phi mode removes it (it was zeroed in place before)
+  for (const secret of ['Okafor', 'Gonzalez', '004512367', 'Helsinki']) assert.ok(!tiff.includes(secret), `tiff: ${secret}`);
+  assert.ok(!tiff.includes(tiffWithMeta().toString('base64')) && /image removed: TIFF/i.test(tiff), 'tiff removed');
   const gif = seal(`anim data:image/gif;base64,${gifWithMeta().toString('base64')}`);
   const g = Buffer.from(gif.match(/base64,([A-Za-z0-9+/=]+)/)?.[1] || '', 'base64').toString('latin1');
   for (const secret of ['Gonzalez', 'Okafor', 'XMP DataXMP']) assert.ok(!g.includes(secret), `gif: ${secret}`);
