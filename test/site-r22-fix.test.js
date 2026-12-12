@@ -179,6 +179,13 @@ test('a file with bad lines names each line and why; the valid lines still apply
   assert.equal(ap.changed, 1);
   assert.equal(ap.refused.length, 3);
   assert.equal(cms.translationUnits(slug, 'sq').find(u => u.key === good.key).current, 'Mirë se vini');
+  // XLIFF: one unit with markup in its target is refused by its line and key; the next unit still applies
+  let n = 0;
+  const xl = cms.exportTranslations(slug, 'sq', { format: 'xliff' }).content.replace(/<source>([\s\S]*?)<\/source>(\s*)<target><\/target>/g, (m, src, sp) => { n++; return `<source>${src}</source>${sp}<target>${n === 1 ? 'SQ &lt;b&gt;x&lt;/b&gt; <b>bold</b>' : n === 2 ? 'SQ e mirë' : ''}</target>`; });
+  const xp = cms.importTranslations(slug, 'sq', { format: 'xliff', content: xl });
+  assert.equal(xp.refused.length, 1, JSON.stringify(xp.refused));
+  assert.match(xp.refused[0].message, /^Line \d+ \(".+"\): the target contains markup/);
+  assert.equal(xp.changed, 1);
   // a file with only bad lines is refused, naming every one of them
   assert.throws(() => cms.importTranslations(slug, 'sq', { format: 'csv', content: csvOf(rows.slice(1, 3)) }), e => e.status === 400 && /line 2/i.test(e.message) && /line 3/i.test(e.message) && /finderCount/.test(e.message) && /pages\/nope\/title/.test(e.message));
 });

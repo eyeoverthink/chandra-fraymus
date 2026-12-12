@@ -93,6 +93,8 @@ async function fixWithPanelControls(slug, { englishFor = [], requestUrl = null }
   }
   for (const r of s.review.filter(x => x.action?.type === 'formUrl')) cms.setFormUrl(slug, { field: r.action.field, url: requestUrl }, { by: 'owner' });
   for (const l of englishFor) cms.setEnglishForNow(slug, { locale: l, on: true }, { by: 'owner' });
+  // round 22: an unset site address (www.example.com) blocks publishing; the owner sets it in Site settings
+  for (const r of s.review.filter(x => x.action?.type === 'siteUrl')) cms.setSiteUrl(slug, { url: `https://www.${new URL(requestUrl || 'https://meridian-clinics.com').hostname.split('.').slice(-2).join('.')}` }, { by: 'owner' });
   // round 21 review: an emergency number from an uncertain table entry (ET, MN) is confirmed with the emergency control
   for (const r of s.review.filter(x => x.action?.type === 'emergency' && x.canConfirm)) await cms.setEmergencyNumber(slug, { number: r.given, confirm: true }, { by: 'owner' });
 }

@@ -12,7 +12,7 @@ import { apiScopeFor } from '../server/mcp/auth.js';
 const SLUG = 'cms-harbor';
 let server, base, FIRST_RELEASE;
 before(async () => {
-  await createClinicSite(SLUG, { name: 'Harbor Health', city: 'Port Alder', region: 'OR', requestUrl: 'https://scheduling.harbor.example.com/request', baseUrl: 'https://www.harbor.example' });
+  await createClinicSite(SLUG, { name: 'Harbor Health', city: 'Port Alder', region: 'OR', requestUrl: 'https://scheduling.harbor.example.com/request', baseUrl: 'https://www.harbor-health-clinics.com' });   // round 22: a reserved site address blocks publishing
   const app = express(); app.use(express.json({ limit: '6mb' }));
   app.use((req, _res, next) => { if (req.headers['x-test-principal']) req.principal = { name: req.headers['x-test-principal'] }; next(); });
   installSiteCmsRoutes(app);

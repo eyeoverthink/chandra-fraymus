@@ -233,7 +233,8 @@ test('3 with a model (stub) translating: no untranslated strings or [EN]/[JA] ma
     const slug = `r7-stub-${n}`;
     // round 19 review: a .example receiver is refused at publish (reserved name), so this publish test posts to .example.com
     const pub = u => (u ? u.replace(/\.example(?=[/?#]|$)/, '.example.com') : u);
-    const site = await createSiteFromBrief(slug, { ...BRIEFS[n], ...(BRIEFS[n].bookingUrl ? { bookingUrl: pub(BRIEFS[n].bookingUrl) } : {}), ...(BRIEFS[n].requestUrl ? { requestUrl: pub(BRIEFS[n].requestUrl) } : {}) }, { by: 'test', chat: stubChat });
+    // round 22: an unset site address (www.example.com) blocks publishing, so the brief gives one
+    const site = await createSiteFromBrief(slug, { ...BRIEFS[n], siteUrl: `https://www.${n}.com`, ...(BRIEFS[n].bookingUrl ? { bookingUrl: pub(BRIEFS[n].bookingUrl) } : {}), ...(BRIEFS[n].requestUrl ? { requestUrl: pub(BRIEFS[n].requestUrl) } : {}) }, { by: 'test', chat: stubChat });
     assert.equal(site.brief.needsTranslation, 0, n); assert.deepEqual(site.brief.uiNeedsTranslation, [], n);
     // round 17: the clinic starter ships in pt and en, so the Alfama brief (pt/en, no free text) leaves nothing to translate;
     // round 18: the same for Zahnwerk (de/tr/en, no free text) now that the starter ships in tr
