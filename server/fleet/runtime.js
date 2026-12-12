@@ -223,6 +223,15 @@ function ensureApprovalSubjectColumn() {
     if (cols.length) approvalSubjectCol = true;
   } catch (e) { console.error('fleet: approvals subject column:', e.message); }
 }
+/** What the subject record (set by whoever started the run, or the thread's earlier run) says about where the patient is:
+ *  { customerCountry, phone, address } for the emergency reply's country lookup. Empty when nothing is on record. */
+function patientContact(runId, threadId) {
+  const sub = (runId && runSubjectName.get(runId)) || (threadId && threadSubjectName.get(threadId)) || null;
+  if (!sub || typeof sub !== 'object') return {};
+  const pick = (...ks) => { for (const k of ks) if (sub[k] != null && sub[k] !== '') return sub[k]; return null; };
+  const out = { customerCountry: pick('country', 'countryCode', 'country_code'), phone: pick('phone', 'mobile', 'tel', 'phoneNumber'), address: pick('address', 'shippingAddress', 'homeAddress') };
+  return Object.fromEntries(Object.entries(out).filter(([, v]) => v != null));
+}
 /** Tests: forget a run's in-memory subject, as a restart or the run's end does. */
 export function forgetRunSubject(runId) { runSubjectName.delete(runId); }
 /** The conversation's language for fixed replies: the subject's `lang`, else what the person's lines on the thread say. */
@@ -1175,7 +1184,9 @@ async function driveRun(runId, depth = 0) {
   const sessionLang = clinical ? sessionLanguage(runId, run.thread_id) : null;
   // round-8: the referral's emergency numbers come from the clinic's country (manifest `country:` or
   // CHANDRA_CLINIC_COUNTRY); null (unknown) gives "your local emergency number", never a guessed 911
-  const replyLang = { lang: sessionLang, country: clinical ? clinicCountry(agent) : undefined };
+  // round 21 follow-up: the patient's own country (the subject record's country, phone or address, the run's or the thread's)
+  // decides the emergency numbers before the clinic's (clinical.js customerCountries); never text the model wrote
+  const replyLang = { lang: sessionLang, country: clinical ? clinicCountry(agent) : undefined, ...(clinical ? patientContact(runId, run.thread_id) : {}) };
   if (clinical) warmEmergencyEmbedder();
   if (clinical && !(run.steps > 0) && lastUserMsg?.content) {
     // rules first; a local model judge when they are silent on a clinical-flavoured line (policy/clinical.js), sealed text only
