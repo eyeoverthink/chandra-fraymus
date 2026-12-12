@@ -22,7 +22,9 @@ export const GUARDED_WRITERS = {
     openDeskThread: 'runs.subject holds the desk customer\'s subject key' } },
   approvals: { 'server/fleet/runtime.js': {
     executeTool: SEALED_MODEL,
-    queueDeskApproval: 'a desk card: store facts (order, amounts, policy) and the customer turns as the guard sealed them' } },
+    queueDeskApproval: 'a desk card: store facts (order, amounts, policy) and the customer turns as the guard sealed them',
+    // round 27 (ruling 3): a merged duplicate adds only { ticketId, cardId, at } (ids and a time) to a desk card's args
+    noteDeskDuplicate: 'a desk card\'s duplicate note: ticket and card ids and a time, never the customer\'s words' } },
   support_tickets: { 'server/support/customer-context.js': { remember: { reason: 'the issue text is sealed by sealCustomerText (the inbound PHI seal) before the insert', requires: /sealCustomerText\(|issue_sealed/ } } },
   support_desk_tickets: { 'server/support/desk.js': { save: 'a staff note built from fixed phrases, rule ids, card ids and counts, never the customer\'s words' } },
   inbound_guard_log: { 'server/fleet/inbound.js': { recordInboundGuard: 'the guard log holds the sealed text only (written by the guard itself)' } },

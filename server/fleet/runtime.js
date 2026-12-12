@@ -2119,6 +2119,27 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
       }
       confirmedCurrency = want; cardCurrencies = Array.isArray(card.cardCurrencies) ? card.cardCurrencies : null;
     }
+    // round 27 (ruling 3): a refund amount a person typed (or the card's own amount) above what is allowed is refused BEFORE anything
+    // runs: the card stays pending with the reason (until then a typed 500 on a $400 card was marked approved, the gate denied it inside
+    // the tool, the route still said executed: true, and the correct 400 then got "Already decided")
+    if (/^support\.refund/.test(a.tool)) {
+      const typed = confirmAmount != null && confirmAmount !== '' && Number.isFinite(Number(confirmAmount)) ? Math.round(Number(confirmAmount) * 100) / 100 : null;
+      const cardAmount = staffAmount == null && cargs.amount != null && cargs.amount !== '' && Number.isFinite(Number(cargs.amount)) ? Number(cargs.amount) : null;
+      const fmt = v => Number(v).toFixed(2);
+      let why = null;
+      if (typed != null && cardAmount != null && Math.abs(typed - cardAmount) >= 0.005) why = `the card is for ${fmt(cardAmount)}; a different amount (${fmt(typed)}) cannot be approved on it. Only the customer can change the amount; deny it, or approve it as shown`;
+      const amt = typed ?? staffAmount ?? cardAmount;
+      if (!why && amt != null) {
+        const limits = [];
+        if (card.remainingRefundable != null && Number.isFinite(Number(card.remainingRefundable))) limits.push([Number(card.remainingRefundable), 'what is left to refund on the order']);
+        if (card.maxRefundable != null && Number.isFinite(Number(card.maxRefundable))) limits.push([Number(card.maxRefundable), "the customer's amount minus what already ran"]);
+        const asked = (Array.isArray(card.customerAsked) ? card.customerAsked : []).map(Number).filter(Number.isFinite);
+        if (asked.length && !card.currencyConfirmRequired && card.amountState !== 'foreign') limits.push([Math.max(...asked), 'what the customer asked for']);
+        const over = limits.filter(([lim]) => amt > lim + 0.005).sort((x, y) => x[0] - y[0])[0];
+        if (over) why = `the amount ${fmt(amt)} is more than ${over[1]} (${fmt(over[0])}); nothing ran and the card stays pending. Approve again with an allowed amount, or deny it`;
+      }
+      if (why) return { ok: false, status: 'pending', executed: false, overAllowed: true, card, error: `held for a person: ${why}` };
+    }
   }
   db.prepare('UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?')
     .run(approve ? 'approved' : 'rejected', now(), approvalId);
@@ -2236,7 +2257,9 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
   ledger.record('fleet.approved_tool_executed', { tool: a.tool, runId: a.run_id, approvalId, ok: !result?.error }, 'fleet');
   addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify(sealed).slice(0, 8000) });
   resumeAfterDecision(a, 'approval', { approved: true, result });
-  return { ok: true, status: 'approved', executed: true, error: result?.error || null, result: sealed.result };
+  // round 27 (ruling 3): `executed` says what the tool did: a call that reports it did not run (a money gate's deny) is never "executed"
+  const ran = !(result && typeof result === 'object' && (result.executed === false || result.evidence?.executed === false));
+  return { ok: true, status: 'approved', executed: ran, error: result?.error || (ran ? null : (result?.reasons || []).join('; ') || 'the tool did not run'), result: sealed.result };
 }
 
 // ── Round 22 (ruling 1): the support desk's held cards in the SAME approval queue ───────────────────────────────────────────────
@@ -2298,6 +2321,32 @@ export function queueDeskApproval({ userId = 'local', threadId, runId, tool, arg
   setRun(runId, { status: 'awaiting_approval' });
   broadcastFn('fleet', { type: 'approval_needed', approvalId, tool, source: DESK_AGENT_ID });
   return { approvalId };
+}
+/** Round 27 (ruling 3): a pending desk card for the same customer, tool, order and amount (another ticket's), or null. Parallel tickets
+ *  about the same request merge into that one card instead of queueing duplicates for staff. */
+export function findDeskDuplicate({ tool, subjectId, orderId, amount = null, amountState = null, threadId = null }) {
+  if (!subjectId || !orderId) return null;
+  ensureApprovalSubjectColumn();
+  const same = (x, y) => (x == null || x === '' ? null : Number(x)) === (y == null || y === '' ? null : Number(y));
+  for (const r of db.prepare("SELECT id, thread_id, args FROM approvals WHERE status = 'pending' AND tool = ? AND subject_id = ? ORDER BY created_at").all(tool, String(subjectId).slice(0, 120))) {
+    if (threadId && r.thread_id === threadId) continue;
+    let args = {}; try { args = JSON.parse(r.args || '{}'); } catch (_) { continue; }
+    if (!args?.desk || String(args.orderId || '').toUpperCase() !== String(orderId).toUpperCase()) continue;
+    if (!same(args.amount, amount) || String(args.desk.amountState || '') !== String(amountState || '')) continue;
+    return { approvalId: r.id, threadId: r.thread_id };
+  }
+  return null;
+}
+/** Note a merged duplicate on the card it joined (args.desk.duplicates: { ticketId, cardId, at }; at most 50 kept). */
+export function noteDeskDuplicate(approvalId, dup) {
+  const r = db.prepare("SELECT args FROM approvals WHERE id = ? AND status = 'pending'").get(approvalId);
+  if (!r) return false;
+  let args = {}; try { args = JSON.parse(r.args || '{}'); } catch (_) { return false; }
+  const list = Array.isArray(args.desk?.duplicates) ? args.desk.duplicates : [];
+  args = { ...args, desk: { ...(args.desk || {}), duplicates: [...list, { ticketId: String(dup.ticketId || ''), cardId: String(dup.cardId || ''), at: now() }].slice(-50) } };
+  db.prepare("UPDATE approvals SET args = ? WHERE id = ? AND status = 'pending'").run(JSON.stringify(args), approvalId);
+  try { ledger.record('fleet.approval_duplicate_merged', { approvalId, ticketId: dup.ticketId || null, source: DESK_AGENT_ID }, 'fleet'); } catch (_) {}
+  return true;
 }
 /** Round 23 (ruling 2): an emergency on a desk ticket raises the same durable staff alert (row + signed receipt) and broadcast as a
  *  clinical agent's emergency. */
