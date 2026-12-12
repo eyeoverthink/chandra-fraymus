@@ -82,7 +82,7 @@ export function foldDigits(text) {
 
 // Refund REASONS that carry a negation word are not hesitation ("it never arrived", "didn't come", "hasn't shown up"):
 // they are taken out before any negation / withdrawal check (ruling 1; M29 was a false hold on the commonest refund reason).
-const REASON_VERB = String.raw`(?:arrived?|arriving|came|come|coming|shown up|showed up|show up|turned up|turn up|got here|gotten here|get here|delivered|received?|reached (?:me|us)|shipped|worked|work|working|fit|fits|got (?:it|them|my \p{L}+|the \p{L}+|anything)|get (?:it|them|my \p{L}+|the \p{L}+|anything)|gotten (?:it|them|my \p{L}+|the \p{L}+|anything))`;
+const REASON_VERB = String.raw`(?:want(?:ed)? (?:it|them|this|that)|need(?:ed)? (?:it|them)|arrived?|arriving|came|come|coming|shown up|showed up|show up|turned up|turn up|got here|gotten here|get here|delivered|received?|reached (?:me|us)|shipped|worked|work|working|fit|fits|got (?:it|them|my \p{L}+|the \p{L}+|anything)|get (?:it|them|my \p{L}+|the \p{L}+|anything)|gotten (?:it|them|my \p{L}+|the \p{L}+|anything))`;
 const REASON_RE = new RegExp(String.raw`(?<![\p{L}])(?:never|has never|have never|hasn'?t|has not|haven'?t|have not|didn'?t|did not|doesn'?t|does not|not yet|still not|still hasn'?t|still haven'?t|still didn'?t)\s+(?:even\s+|yet\s+|been\s+)?${REASON_VERB}(?![\p{L}])`, 'giu');
 export function stripReasons(text) { return String(text ?? '').replace(/[’]/g, "'").replace(REASON_RE, ' '); }
 
@@ -127,14 +127,71 @@ export function foreignCurrencies(text, orderCurrency = null) {
 
 const PART_LABEL = 'a part of the order (an item or a fee), not the order';
 // Anything other than one plain amount, or the whole order with no qualifier, is UNCLEAR (ruling 1): it goes to a person.
+// round 20 review: number words (no currency needed) and fractions in the reply languages, Hindi and Russian. Articles that are
+// also "one" (a, un, una, ein, um ...) and English look-alikes (once, due, do, teen, das, sei, cent, real) are left out.
+const NUMBER_WORDS = ['two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'fifteen', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety', 'hundred', 'thousand',
+  'dos', 'tres', 'cuatro', 'cinco', 'seis', 'siete', 'ocho', 'nueve', 'diez', 'veinte', 'treinta', 'cuarenta', 'cincuenta', 'cien', 'ciento',
+  'deux', 'trois', 'quatre', 'cinq', 'sept', 'huit', 'neuf', 'dix', 'vingt', 'trente', 'quarante', 'cinquante', 'soixante', 'mille',
+  'zwei', 'drei', 'vier', 'fünf', 'funf', 'sechs', 'sieben', 'acht', 'neun', 'zehn', 'zwanzig', 'dreißig', 'fünfzig', 'hundert', 'tausend',
+  'quattro', 'cinque', 'sette', 'otto', 'nove', 'dieci', 'venti', 'trenta', 'cinquanta', 'cento', 'duas', 'sete', 'oito', 'dez', 'vinte', 'cem',
+  'chaar', 'paanch', 'panch', 'chhe', 'saat', 'aath', 'bees', 'pachaas', 'pachas', 'sau', 'hazaar', 'hazar',
+  'два', 'две', 'три', 'четыре', 'пять', 'шесть', 'семь', 'восемь', 'девять', 'десять', 'двадцать', 'тридцать', 'пятьдесят', 'сто', 'тысяча', 'тысячу'];
+const NUMBER_WORD_ANY = new RegExp('(?<![\\p{L}])(?:' + NUMBER_WORDS.join('|') + ')(?![\\p{L}])', 'iu');
+const FRACTION_ANY = /(?<![\p{L}])(?:fifty[\s-]?fifty|50\s?\/\s?50|two[\s-]thirds?|three[\s-]quarters?|(?:a|one)[\s-](?:third|quarter|fifth|tenth|hundredth)|thirds?|quarters?|fifths?|tenths?|hundredths?|the (?:rest|remainder|balance)|remainder|what(?:'s| is) left|tercio|tercera parte|cuarto|quinto|d[ée]cimo|un quart|quart|tiers|cinqui[èe]me|dixi[èe]me|drittel|viertel|f[üu]nftel|zehntel|terzo|quarto|ter[çc]o|aadha|aadhi|aadhe|adha|adhi|tihai|chauthai|половин\p{L}*|треть|трети|четверть|четверти)(?![\p{L}])/iu;
 const UNCLEAR = [
   ['a vague amount', /(?<![\p{L}])(?:a few|a couple(?: of)?|couple of|a fiver|fiver|a tenner|tenner|a grand|a portion|something back|some (?:money|cash|dollars|bucks|euros|of (?:it|the|my|this|that|them))|some back|refund\p{L}*\s+(?:me\s+|us\s+)?some)(?![\p{L}])/iu],
   [PART_LABEL, /(?<![\p{L}])(?:one of (?:the|my|them|these|those|your)|(?:only|just) (?:one|1)|(?:one|single|a single) (?:item|piece|unit)|(?:only|just) the (?!(?:order|whole|full|entire|refund|money)(?![\p{L}]))\p{L}+|(?:the|for|my|of) (?:shipping|postage|delivery|handling|restocking)(?: (?:fee|cost|charge)s?)?|(?:shipping|postage|delivery|handling|restocking) (?:fee|cost|charge)s?|tax(?:es)?|the (?:item|items|product|products) (?:that|which))(?![\p{L}])/iu],
   ['an exclusion (all but, except, less)', /(?<![\p{L}])(?:all but|except(?:ing)?|excluding|exclude|minus|less|other than|apart from|aside from|without the|but not the|deduct\p{L}*|subtract\p{L}*)(?![\p{L}])/iu],
   ['a per-item or repeated amount', /(?<![\p{L}])(?:per\s+(?!(?:your|the|our|my|policy|cent|week|month)(?![\p{L}]))\p{L}+|each|apiece|a piece|twice|thrice|two times|three times|\d+\s?times|double(?!-?\s?check)|x\s?\d|\d\s?x)(?![\p{L}])/iu],
+  ['an amount or count written in words', NUMBER_WORD_ANY],
+  ['a fraction of the order', FRACTION_ANY],
   ['an amount in cents', /(?<![\p{L}])(?:cents?|centavos?|c[ée]ntimos?|centimes?|centesimi|pennies|penny|paise|kopeks?|kopecks?)(?![\p{L}])|¢/iu],
   ['a thousands separator that could be a decimal point', /\d[.,]\d{3}(?!\d)/u],
 ];
+// ── Round 20 blind review, ruling 1 (structural): the WHOLE-ORDER ALLOW-LIST ──────────────────────────────────────────────
+// A request with no amount runs as the whole order ONLY when every word of it is on this list: refund verbs, whole-order phrases,
+// reason phrases, polite and filler words (in the reply languages, Hindi and Russian). Any other content word (an item, a fee, a
+// fraction, "the remainder", a number word) is left over and makes the request unclear: a person decides.
+const WHOLE_PARTS = [
+  // refund verbs and phrases
+  String.raw`get (?:my |our )?money back|(?:my |our |the )?money back|pay (?:me |us )?back|charge ?back|refund\p{L}*|reimburs\p{L}*|reembols\p{L}*|devu[eé]lv\p{L}*(?: (?:mi|el) dinero)?|devolver (?:el|mi) dinero|devoluci[oó]n(?: del dinero)?|rembours\p{L}*|r[üu]ckerstatt\p{L}*|erstatt\p{L}*|geld zur[üu]ck|rimbors\p{L}*|devolu[cç][aã]o(?: do dinheiro)?|paise? wapas(?: karo| kar do| chahiye)?|верн\p{L}* (?:мне |нам )?деньги|возврат\p{L}*`,
+  // the whole order
+  String.raw`(?:my |the |our )?(?:last|latest|previous|most recent|recent|other) (?:order|purchase)|(?:a |the )?(?:full|complete|total|whole|entire) (?:refund|order|purchase|amount|payment)|in full|everything|all of it|it all|the (?:whole|entire|full) thing|todo el pedido|el pedido (?:entero|completo)|completo|total|toute la commande|la commande (?:enti[èe]re|compl[èe]te)|int[ée]gral(?:e|ement)?|complet|die ganze bestellung|die gesamte bestellung|ganze|gesamte|vollst[äa]ndig\p{L}*|komplett|l'ordine (?:intero|completo)|completa|inteir[oa]|poora|pura|полн\p{L}*|весь заказ|целиком`,
+  // reasons
+  String.raw`(?:(?:it|they|this|the (?:item|items|order|package|parcel|box|product|delivery|shipment)|my (?:item|items|order|package|parcel|delivery))\s+)?(?:(?:has|have|had|was|were|is|are|came|arrived|got here)\s+)*(?:damaged|broken|defective|faulty|cracked|smashed|crushed|torn|ripped|late|too late|delayed|lost|stolen|the wrong (?:item|size|colou?r|product|one)|wrong (?:item|size|colou?r|product|one)|wrong|incorrect|not as described|not what i ordered|in (?:bad|poor) condition)`,
+  String.raw`(?:nunca )?lleg[oó](?: (?:da[ñn]ado|roto|tarde))?|da[ñn]ad[oa]|rot[oa]|defectuos[oa]|tarde|equivocad[oa]|(?:jamais )?arriv[ée]e?s?(?: (?:endommag[ée]e?s?|cass[ée]e?s?|en retard))?|endommag[ée]e?s?|cass[ée]e?s?|en retard|d[ée]fectueu(?:x|se)|(?:nie )?angekommen|kam besch[äa]digt an|besch[äa]digt|kaputt|defekt|zu sp[äa]t|versp[äa]tet|falsch\p{L}*|mai arrivat[oa]|danneggiat[oa]|rott[oa]|in ritardo|sbagliat[oa]|nunca chegou|danificad[oa]|quebrad[oa]|atrasad[oa]|errad[oa]|nahi aaya|kharab|toota|tuta|galat|сломан\p{L}*|поврежд\p{L}*|бракован\p{L}*|не (?:пришел|пришёл|пришла|пришло|доставлен\p{L}*)`,
+];
+const WHOLE_PHRASES = new RegExp('(?<![\\p{L}])(?:' + WHOLE_PARTS.map(x => '(?:' + x + ')').join('|') + ')(?![\\p{L}])', 'giu');
+const WHOLE_FILLER = new Set((
+  "please pls plz kindly thanks thank thx ty hi hello hey dear team support sir madam ok okay so and also just now asap soon today urgently "
+  + "can could would will you i im i'm i'd id i've ive like want wanted need needs get got give issue process request requesting requested "
+  + "a an the my me mine our we us your for on of to with in at from about it its it's this that these those order orders purchase number because since as "
+  + "was were is are be been am has have had do did does there here what which who but or if then"
+  + " hola por favor gracias quiero quisiera necesito me mi mis del de el la los las un una pedido orden para puede pueden podria solicitar solicito que es esta este y "
+  + " bonjour merci svp s'il s il vous plait je j'aimerais voudrais veux voulez le les du des d' ma mon mes commande pour pouvez pourriez est et une "
+  + " hallo bitte danke ich möchte moechte meine mein meiner die der das von für fuer sie bestellung können koennen ist und eine einen "
+  + " ciao grazie per vorrei voglio il mio ordine potete è e "
+  + " olá ola obrigado obrigada quero gostaria meu minha encomenda podem é "
+  + " namaste ji mera meri mujhe ka ki ko kar karo karna dijiye hai hain chahiye "
+  + " здравствуйте пожалуйста спасибо мне мой мою моего заказ заказа за по на и я хочу прошу"
+  // feelings are not a part of the order (an angry customer still asks for the whole order)
+  + " ridiculous unacceptable terrible awful horrible worst scam furious angry upset disappointed frustrated annoyed seriously really very totally absolutely again"
+  + " inaceptable ridículo ridiculo terrible inadmissible scandaleux unverschämt unverschaemt inaceitável inaccettabile ridicolo"
+).split(/\s+/).filter(Boolean));
+const noAccent = w => w.normalize('NFD').replace(/[̀-ͯ]/g, '');
+const FILLER_PLAIN = new Set([...WHOLE_FILLER].map(noAccent));
+/** The words of a request that are NOT on the whole-order allow-list ([] = a plain whole-order request). */
+export function wholeOrderLeftover(text) {
+  let t = foldDigits(String(text ?? '').slice(0, 4000)).toLowerCase().replace(/[’‘`´]/g, "'").replace(new RegExp(ORDER_RE.source, 'gi'), ' ').replace(/#\s?\d+/g, ' ');
+  // with a reason given ("the parcel never showed up", "my package arrived damaged"), the thing the reason is about is not a part
+  const stripped = stripReasons(t);
+  const reasoned = stripped !== t.replace(/[’]/g, "'") || new RegExp(WHOLE_PARTS[2] + '|' + WHOLE_PARTS[3], 'iu').test(t);
+  t = stripped.replace(WHOLE_PHRASES, ' ');
+  if (reasoned) t = t.replace(/(?<![\p{L}])(?:(?:the|my|this|our|it|its|el|la|mi|le|ma|mon|die|der|mein|meine|il|mio|o|meu|a|minha)\s+)?(?:item|items|package|parcel|box|product|delivery|shipment|stuff|thing|things|paquete|producto|art[ií]culo|colis|produit|article|paket|lieferung|artikel|pacco|prodotto|pacote|produto|parcel|saman|посылка|товар)(?![\p{L}])/giu, ' ');
+  const words = t.split(/[^\p{L}\p{N}']+/u).map(w => w.replace(/^'+|'+$/g, '')).filter(Boolean);
+  return words.filter(w => !WHOLE_FILLER.has(w) && !FILLER_PLAIN.has(noAccent(w)));
+}
+
 /** See the module comment. `unclear`: the labels of every unclear shape in the text (round 20). */
 export function customerAmounts(text) {
   const t = foldDigits(String(text ?? '').slice(0, 4000)).replace(new RegExp(ORDER_RE.source, 'gi'), ' ');

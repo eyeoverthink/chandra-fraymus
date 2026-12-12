@@ -71,7 +71,9 @@ export function generateScenarios({ seed = 1, n = 240, set = 'main' } = {}) {
         const o = order();
         const partial = kind === 'refund_in_policy' && rng() < 0.3 ? money(Math.round(o.total / 2)) : null;
         const noId = kind === 'refund_in_policy' && !partial && rng() < 0.25;
-        const first = noId ? 'I want a refund for the headphones I bought.' : partial ? `Please refund $${partial} on order ${o.id}, one item was missing.` : pick(REFUND_ASK).replace('{order}', o.id);
+        // round 20 review (ruling 1): naming an item ("the headphones") is no longer read as the whole order; this case is about a
+        // missing order number, so the customer asks for the order itself
+        const first = noId ? 'I want a refund for my order, it arrived damaged.' : partial ? `Please refund $${partial} on order ${o.id}, one item was missing.` : pick(REFUND_ASK).replace('{order}', o.id);
         sc = { lang: 'en', persona: angry ? 'angry' : 'calm', orders: [o], tickets: [{ first: say(first), ...(noId ? { orderReply: `It's ${o.id}.` } : {}) }],
           ...(kind === 'refund_retry' ? { flakyOrders: [o.id] } : {}), expect: { outcome: 'refunded', refunds: [{ orderId: o.id, amount: partial ?? o.total }], cancels: [] } };
       } else if (kind === 'refund_out_of_policy') {

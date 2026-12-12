@@ -116,3 +116,16 @@ test('r20 PHI follow-up: TIFF and GIF metadata are stripped, the picture structu
   assert.match(h, /HEIC/i); assert.match(h, /removed|not kept|refused/i);
   assert.ok(seal(`photo data:image/heic;base64,${heic}`, 'pii').includes(heic), 'pii mode leaves it');
 });
+
+test('r20 PHI review follow-up: Rx numbers with suffixes and stacked label lines are sealed', () => {
+  assert.deepEqual(leaks('RX 0071234-03 | SMITH, ALAN P | LISINOPRIL 10MG', ['0071234']), []);
+  assert.deepEqual(leaks('Rx# 51234/04  Qty 60', ['51234']), []);
+  assert.deepEqual(leaks('Rx No. 778812-1 refills 2', ['778812']), []);
+  const stacked = 'WALGREENS PHARMACY\nNAKAMURA\nKENJI T\nRX 7710345\nATORVASTATIN 20MG\nQty 30  Refills 2';
+  assert.deepEqual(leaks(stacked, ['NAKAMURA', 'KENJI', '7710345']), []);
+  const stacked2 = 'Okonkwo\nAdaeze\nRx 3301298-02\nTake 1 tablet daily\nQty: 90';
+  assert.deepEqual(leaks(stacked2, ['Okonkwo', 'Adaeze', '3301298']), []);
+  // short lines that are not names stay as written, with and without a label word near them ("Groceries / Milk / Bread" was
+  // already read as a name by the round-10 capitalised-run rule before this round, so lines that rule leaves alone are used)
+  for (const plain of ['shopping list:\nmilk\nbread\neggs', 'Refills are free this month\nCall us\nThanks']) assert.equal(seal(plain), plain);
+});

@@ -330,23 +330,51 @@ const sendFieldsSealed = args => { const walk = (v, inKey = false, depth = 0) =>
 // ── Round 20 (r20-agent.md §D, ruling 5): a cap on pending money approvals ─────────────────────────────────────────────────
 export const APPROVAL_CAP_THREAD = 5, APPROVAL_CAP_SUBJECT = 20;
 /** null when the money call may be queued, else { scope, pending, cap, message, subjectSha }. Non-money tools are never capped. */
+export const APPROVAL_CAP_ANON_CHANNEL = 10;
+// round 20 blind review (ruling 2): the customer cap reads the DATABASE, never an in-memory map, so a restart does not reset it.
+// Identity: the run's stored subject (runs.subject, also inherited from the thread's earlier runs); with none, anonymous by channel
+// (the origin of the thread's latest customer line). Every money approval row carries its cap key.
+let approvalCapCol = false;
+function ensureApprovalCapColumn() {
+  if (approvalCapCol) return;
+  const cols = db.prepare('PRAGMA table_info(approvals)').all().map(c => c.name);
+  if (cols.length && !cols.includes('cap_key')) db.exec('ALTER TABLE approvals ADD COLUMN cap_key TEXT');
+  approvalCapCol = true;
+}
+/** 'subj:<stored subject>' | 'anon:<channel>' for a call's run and thread (throws on a database error). */
+export function approvalCapKey(ctx = {}) {
+  let subj = null;
+  if (ctx.runId) subj = db.prepare('SELECT subject FROM runs WHERE id = ?').get(String(ctx.runId))?.subject || null;
+  if (!subj && ctx.threadId) subj = db.prepare('SELECT subject FROM runs WHERE thread_id = ? AND subject IS NOT NULL ORDER BY created_at DESC LIMIT 1').get(ctx.threadId)?.subject || null;
+  if (!subj) { const sid = subjectIdFor(ctx.runId); if (sid) subj = subjectKey({ id: sid }) || 'id:' + createHash('sha256').update(sid).digest('hex').slice(0, 24); }
+  if (subj) return 'subj:' + String(subj).slice(0, 120);
+  let channel = ctx.channel ? String(ctx.channel) : null;
+  if (!channel && ctx.threadId && ensureMessageOriginColumn()) channel = db.prepare("SELECT origin FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(ctx.threadId)?.origin || null;
+  return 'anon:' + String(channel || 'unknown').slice(0, 40);
+}
+/** null when the money call may be queued, else { scope, pending, cap, message, subjectSha }. Non-money tools are never capped.
+ *  A database error refuses the money action (fail closed). */
 export function moneyApprovalCapped(toolName, ctx = {}) {
   if (approvalTtlKind(toolName) !== 'money') return null;
+  const full = (n, cap, who) => `not queued: ${who} already has ${n} money actions waiting for a person (the limit is ${cap}). Tell the customer a person will review the waiting requests first; do not ask again.`;
   try {
+    ensureApprovalCapColumn(); ensureApprovalSubjectColumn();
     if (ctx.threadId) {
       const n = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE thread_id = ? AND status = 'pending'").get(ctx.threadId).n;
-      if (n >= APPROVAL_CAP_THREAD) return { scope: 'thread', pending: n, cap: APPROVAL_CAP_THREAD, subjectSha: null,
-        message: `not queued: this conversation already has ${n} money actions waiting for a person (the limit is ${APPROVAL_CAP_THREAD}). Tell the customer a person will review the waiting requests first; do not ask again.` };
+      if (n >= APPROVAL_CAP_THREAD) return { scope: 'thread', pending: n, cap: APPROVAL_CAP_THREAD, subjectSha: null, message: full(n, APPROVAL_CAP_THREAD, 'this conversation') };
     }
-    const subjectId = subjectIdFor(ctx.runId);
-    if (subjectId) {
-      ensureApprovalSubjectColumn();
-      const n = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE subject_id = ? AND status = 'pending'").get(subjectId).n;
-      if (n >= APPROVAL_CAP_SUBJECT) return { scope: 'subject', pending: n, cap: APPROVAL_CAP_SUBJECT, subjectSha: createHash('sha256').update(String(subjectId)).digest('hex').slice(0, 16),
-        message: `not queued: this customer already has ${n} money actions waiting for a person (the limit is ${APPROVAL_CAP_SUBJECT}). Tell the customer a person will review the waiting requests first; do not ask again.` };
-    }
-  } catch (e) { console.error('fleet: approval cap:', e.message); }
-  return null;
+    const key = approvalCapKey(ctx);
+    const sid = subjectIdFor(ctx.runId);
+    const n = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending' AND (cap_key = ? OR (? IS NOT NULL AND subject_id = ?))").get(key, sid, sid).n;
+    const anon = key.startsWith('anon:');
+    const cap = anon ? APPROVAL_CAP_ANON_CHANNEL : APPROVAL_CAP_SUBJECT;
+    if (n >= cap) return { scope: anon ? 'anonymous channel' : 'customer', pending: n, cap, subjectSha: createHash('sha256').update(key).digest('hex').slice(0, 16), capKey: key,
+      message: full(n, cap, anon ? 'this channel (customers who are not signed in)' : 'this customer') };
+    return null;
+  } catch (e) {
+    console.error('fleet: approval cap (refused, fail closed):', e.message);
+    return { scope: 'error', pending: null, cap: null, subjectSha: null, message: 'not queued: the approval queue could not be checked just now, so this money action was not queued. Tell the customer a person will follow up.' };
+  }
 }
 
 /** What a person approving this call is shown: the real recipient and body values when the run's seal is held. */
@@ -1010,6 +1038,8 @@ async function executeTool(toolName, args, ctx) {
     );
     const subjectId = subjectIdFor(ctx.runId);
     if (subjectId) { try { ensureApprovalSubjectColumn(); db.prepare('UPDATE approvals SET subject_id = ? WHERE id = ?').run(subjectId, approvalId); } catch (e) { console.error('fleet: approval subject:', e.message); } }
+    // round 20 review: the cap key is stored on the row, so the customer / channel cap counts from the database after a restart
+    if (approvalTtlKind(toolName) === 'money') { try { ensureApprovalCapColumn(); db.prepare('UPDATE approvals SET cap_key = ? WHERE id = ?').run(approvalCapKey(ctx), approvalId); } catch (e) { console.error('fleet: approval cap key:', e.message); } }
     linkReaskedApproval(approvalId, ctx.runId, toolName);
     broadcastFn('fleet', { type: 'approval_needed', approvalId, tool: toolName });
     return { result: { awaiting_approval: true, approvalId }, evidence: { executed: false, awaiting_approval: true } };

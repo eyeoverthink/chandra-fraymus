@@ -609,6 +609,10 @@ const SUSPECT_HAD = /\b(?:i think|i believe|i guess|i'?m afraid|maybe|probably|m
 const isPast = s0 => { const s = String(s0).replace(SUSPECT_HAD, ' '); return PAST.test(s) || PAST_FR_ES.test(s) || PAST_DE_PT_IT.test(s) || PAST_LONG_AGO.test(s); };
 const NOW_WORDS = /\b(?:now|right now|currently|today|tonight|this morning|just|ahora|ahorita|en este momento|hoy|maintenant|en ce moment|aujourd'hui|ce soir|ce matin)\b/;
 
+// round 20 blind review (ruling 4): a whole strip / pack / blister / sheet of tablets emptied, finished or taken ("he emptied the
+// entire strip of his heart tablets"). A medicine word must close the phrase: "finished the whole pack of gum" stays ordinary.
+EMERGENCY.push(['emergency.overdose', /\b(?:emptied|finished|took|taken|swallowed|downed|ate|eaten|gone through|went through|necked|polished off)\s+(?:a|an|the|his|her|my|their|our)\s+(?:(?:whole|entire|full)\s+)?(?:strips?|packs?|packets?|blisters?(?: packs?)?|sheets?|cards?|foils?|boxe?s?|bottles?)\s+of\s+(?:(?:his|her|my|their|the|our)\s+)?(?:[a-z'-]+\s+){0,3}?(?:tablets?|pills?|capsules?|caplets?|meds|medicines?|medications?|painkillers?|pain killers?)\b/]);
+
 /** Is this an emergency? `{ emergency, rule }`. */
 export function checkEmergency(text00) {
   { const r16 = r16Always(text00); if (r16) return r16; }

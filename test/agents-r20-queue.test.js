@@ -90,7 +90,7 @@ test('r20 queue: 20 pending money approvals for one customer subject refuse a 21
   script = ({ toolMsgs }) => (toolMsgs.length ? { role: 'assistant', content: 'done' } : call('support.refund', { orderId: 'ORD-7002', amount: 90 }));
   const r = await fleet.runAgentAndWait('local', 'northwind-support', 'Please refund just five dollars on ORD-7002', null, 30_000, { subject: { id: 'n2', name: 'Sam Roe' } });
   assert.equal(pending('thread_id = ?').get(r.threadId).n, 0, 'not queued');
-  assert.ok(ledger.recent(200).some(e => e.kind === 'fleet.approval_queue_refused' && e.data?.scope === 'subject'), 'audit entry');
+  assert.ok(ledger.recent(200).some(e => e.kind === 'fleet.approval_queue_refused' && e.data?.scope === 'customer'), 'audit entry');
   assert.equal(fleet.moneyApprovalCapped('support.order_lookup', { threadId: r.threadId, runId: r.runId }), null, 'not a money tool');
 });
 
@@ -114,4 +114,25 @@ test('r20 currency: a staff yes on a yen card runs only with the converted amoun
   const ok = await fleet.decideApproval('local', ap.id, true, null, { confirmAmount: 0.33, confirmCurrency: 'USD' });
   assert.equal(ok.executed, true, JSON.stringify(ok).slice(0, 400));
   assert.deepEqual(store.snapshot().refunds.filter(x => x.orderId === 'ORD-7003').map(x => x.amount), [0.33]);
+});
+
+test('r20 queue (review): the customer cap reads the database, survives a restart, caps anonymous channels and fails closed', async () => {
+  // a subject's pending cards counted after a "restart" (the in-memory subject is forgotten): the run's stored subject decides
+  script = ({ toolMsgs }) => (toolMsgs.length ? { role: 'assistant', content: 'done' } : call('support.order_lookup', { orderId: 'ORD-7004' }));
+  const r = await fleet.runAgentAndWait('local', 'northwind-support', 'where is ORD-7004', null, 30_000, { subject: { id: 'n4', name: 'Lee Park' } });
+  fleet.forgetRunSubject(r.runId);
+  const key = fleet.approvalCapKey({ runId: r.runId, threadId: r.threadId });
+  assert.match(key, /^subj:/, 'the stored subject is the identity after a restart');
+  for (let i = 0; i < 20; i++) db.prepare("INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at, cap_key) VALUES (?, 'fake-run', ?, 'local', ?, 'support.refund', '{}', 'pending', ?, ?)").run('cap-' + i, 'th-n4-' + i, 'cap-' + i, Date.now(), key);
+  const capped = fleet.moneyApprovalCapped('support.refund', { runId: r.runId, threadId: r.threadId });
+  assert.ok(capped && capped.scope === 'customer', JSON.stringify(capped));
+  // anonymous customers: 10 pending per channel, across threads
+  for (let i = 0; i < 10; i++) db.prepare("INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at, cap_key) VALUES (?, 'fake-run', ?, 'local', ?, 'support.refund', '{}', 'pending', ?, 'anon:customer')").run('anon-' + i, 'th-anon-' + i, 'anon-' + i, Date.now());
+  const anonKey = fleet.approvalCapKey({ runId: 'no-such-run', threadId: 'th-anon-new' });
+  assert.match(anonKey, /^anon:/);
+  const anon = fleet.moneyApprovalCapped('support.refund', { runId: 'no-such-run', threadId: 'th-anon-new', channel: 'customer' });
+  assert.ok(anon && anon.scope === 'anonymous channel', JSON.stringify(anon));
+  // a database error refuses the money action
+  const broken = fleet.moneyApprovalCapped('support.refund', { runId: r.runId, threadId: { not: 'a string' } });
+  assert.ok(broken && broken.scope === 'error', JSON.stringify(broken));
 });

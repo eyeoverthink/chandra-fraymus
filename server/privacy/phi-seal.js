@@ -868,7 +868,8 @@ export function detectPhi(text, opts = {}) {
 // prescriber), a lower-case name after "pt:" followed by an age or id, a surname spelled letter by letter, an OCR phone with letters
 // for digits ("(S55) 2l2-9876"), and image metadata pasted as text (an exiftool dump, XMP properties). phi mode only.
 const R20_EMAIL = /(?<![\p{L}\p{N}._%+-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}\s*(?:@|\(at\)|\[at\])\s*[A-Za-z0-9-]{1,63}(?:\s*(?:\.|\(dot\)|\[dot\])\s*[A-Za-z]{2,24}){1,3}(?![\p{L}\p{N}])/gu;
-const R20_RX_NUM = /(?<![\p{L}])(?:rx|r\/x|prescription|script)\s*(?:#|no\.?|nr\.?|number|num\.?)\s*[:.]?\s*([A-Za-z]{0,3}\d[\d-]{3,14}\d)(?![\p{N}])/giu;
+// round 20 review: the Rx label word may stand alone ("RX 0048213-07") and the number may carry a fill suffix ("-07", "/02")
+const R20_RX_NUM = /(?<![\p{L}])(?:rx|r\/x|prescription|script)\s*(?:#|no\.?|nr\.?|number|num\.?)?\s*[:.]?\s*([A-Za-z]{0,3}\d{4,14}(?:\s?[-\/]\s?\d{1,4})?)(?![\p{N}])/giu;
 const R20_RX_CTX = /(?<![\p{L}])(?:rx\s*(?:#|no\.?|number|:)|r\/x|qty|quantity|refills?|sig\s*:|disp(?:ense[d]?)?\s*[:#]|prescriber|pharmacy|pharmacist|\bndc\b)/iu;
 const R20_CAPS_NAME = /(?<![\p{L}\p{N}])(\p{Lu}[\p{Lu}'’-]{1,30}),\s*(\p{Lu}[\p{Lu}'’-]{1,30})(?:\s+\p{Lu}\.?(?![\p{L}]))?/gu;
 const R20_PRESCRIBER = /(?<![\p{L}])(?:[Dd][Rr]\.?|[Dd]octor|[Pp]rescriber\s*:?|[Pp]rescribed\s+by\s*:?|MD\s*:)\s+((?:\p{Lu}\.\s?){0,3}\p{Lu}[\p{L}'’-]+(?:\s+\p{Lu}[\p{L}'’-]+)?)/gu;
@@ -882,6 +883,8 @@ const R20_META_LINE = /(?<![\p{L}])(artist|author|creator|by-?line|copyright(?:\
 const R20_XMP_ATTR = /\b(?:dc|exif|exifEX|aux|tiff|photoshop|xmp|Iptc4xmpCore|xmpRights)\s*:\s*(creator|description|title|subject|rights|GPS\w+|SerialNumber|BodySerialNumber|LensSerialNumber|OwnerName|CameraOwnerName|Artist|Copyright|ImageDescription|UserComment|Credit|City|State|Country|Location|Headline|CaptionWriter)\s*=\s*"([^"]{1,300})"/g;
 const R20_XMP_ELEM = /<((?:dc|exif|exifEX|aux|tiff|photoshop|Iptc4xmpCore|xmpRights):(?:creator|description|title|subject|rights|GPS\w+|SerialNumber|BodySerialNumber|LensSerialNumber|OwnerName|CameraOwnerName|Artist|Copyright|ImageDescription|UserComment|Credit|City|State|Country|Location|Headline))\b[^>]{0,200}>([\s\S]{1,2000}?)<\/\1>/g;
 const r20MetaType = label => /artist|author|creator|by-?line|owner|copyright|credit|caption\s?writer/i.test(label) ? 'NAME' : /gps|location|city|state|country/i.test(label) ? 'ADDRESS' : 'META';
+const R20_STACK_CTX = /(?<![\p{L}])(?:rx|r\/x|pharmacy|pharmacie|farmacia|apotheke|qty|quantity|refills?|sig\s*:|ndc|prescriber)(?![\p{L}])/iu;
+const R20_STACK_NOT = /(?<![\p{L}])(?:take|tablet|tablets|capsule|capsules|daily|twice|mouth|food|water|dr|doctor|md|do|not|use|before|after|by|exp|expires|discard|store|keep|warning|caution|generic|brand|for|with|the|and)(?![\p{L}])/iu;
 function r20Spans(s, mode) {
   if (mode !== 'phi') return [];
   const out = [];
@@ -890,6 +893,20 @@ function r20Spans(s, mode) {
   if (/@|\(at\)|\[at\]/.test(s)) for (const m of s.matchAll(R20_EMAIL)) if (/\s|\(|\[/.test(m[0])) push(m.index, m.index + m[0].length, 'EMAIL');
   const rx = R20_RX_CTX.test(s);
   for (const m of s.matchAll(R20_RX_NUM)) group(m, 1, 'MRN');
+  // a STACKED label (OCR of a pharmacy label: surname, first name, Rx number on separate lines): near a line with Rx / Pharmacy /
+  // Qty / Refills, a short line of one to three capitalised words with no digits and no label word is a name line
+  if (s.includes('\n') && R20_STACK_CTX.test(s)) {
+    const lines = s.split('\n'); let at = 0; const starts = lines.map(l => { const o = at; at += l.length + 1; return o; });
+    const ctxIdx = lines.map((l, i) => (R20_STACK_CTX.test(l) ? i : -1)).filter(i => i >= 0);
+    lines.forEach((line, i) => {
+      if (!ctxIdx.some(c => Math.abs(c - i) <= 4)) return;
+      const t = line.trim();
+      if (!t || t.length > 40 || /\d/.test(t) || R20_STACK_CTX.test(t) || R20_STACK_NOT.test(t)) return;
+      const words = t.split(/\s+/);
+      if (words.length > 3 || !words.every(w => /^\p{Lu}[\p{L}'’.-]*$/u.test(w)) || words.some(w => COMMON.has(w.toLowerCase().replace(/[.]/g, '')))) return;
+      const st = starts[i] + line.indexOf(t); push(st, st + t.length, 'NAME', { positional: true });
+    });
+  }
   if (rx) {
     for (const m of s.matchAll(R20_CAPS_NAME)) push(m.index, m.index + m[0].length, 'NAME', { positional: true });
     for (const m of s.matchAll(R20_PRESCRIBER)) group(m, 1, 'NAME', { positional: true });

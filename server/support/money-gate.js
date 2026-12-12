@@ -17,7 +17,7 @@
  *
  * Pure; linear (bounded regexes over at most 40 turns of 4000 characters).
  */
-import { customerAmounts, foldDigits, stripReasons, statedCurrencies } from './amounts.js';
+import { customerAmounts, foldDigits, stripReasons, statedCurrencies, wholeOrderLeftover } from './amounts.js';
 
 const REFUND_VERB = /(?<![\p{L}])(?:refund\w*|money back|my money|reimburs\w*|charge ?back|pay (?:me )?back|reembols\w*|devu[eé]lv\w*|devolver (?:el|mi) dinero|devoluci[oó]n del dinero|rembours\w*|erstatt\w*|r[üu]ckerstatt\w*|zur[üu]ckerstatt\w*|geld zur[üu]ck|rimbors\w*|reembolso|devolu[cç][aã]o do dinheiro|paise? wapas|paisa wapas|refund karo|refund kar do|вернуть деньги|возврат\w*|ibalik ang pera)(?![\p{L}])/iu;
 const CANCEL_VERB = /(?<![\p{L}])(?:cancel\w*|call off|annul\w*|stornier\w*|storno|cancela\w*|anula\w*|annulla\w*|cancel karo|cancel kar do|отмен\w*|otmen\w*|i-?cancel|kansel\w*)(?![\p{L}])/iu;
@@ -50,6 +50,13 @@ const has = (text, id) => !!id && new RegExp(`(?<![\\p{L}\\p{N}])${String(id).re
 const squash = s => String(s).toLowerCase().normalize('NFKC').replace(/[“”«»„"'‘’`]/g, '').replace(/\s+/g, ' ').trim();
 /** The customer's own words in a turn: quoted spans and anything that repeats a prior agent message are not theirs (round-19
  *  re-review: "You wrote: 'I will refund 60 dollars for ORD-1001'. ok" does not state an amount). */
+/** The spans a turn puts in quotes (round 20 review: read for amounts, never dropped). */
+function quotedSpans(text) {
+  const out = [];
+  for (const m of String(text).matchAll(/["“«„]([^"“”«»„\n]{1,600})["”»“]/g)) out.push(m[1]);
+  for (const m of String(text).matchAll(/(?<=^|[\s:(\[])['‘]([^'‘’\n]{1,600})['’](?=$|[\s.,;:!?)\]])/g)) out.push(m[1]);
+  return out;
+}
 function ownWords(text, agentTexts) {
   let t = String(text).replace(/["“«„][^"“”«»„\n]{2,600}["”»“]/g, ' ').replace(/(?<=^|[\s:(\[])['‘][^'‘’\n]{2,600}['’](?=$|[\s.,;:!?)\]])/g, ' ');
   if (agentTexts.length) {
@@ -151,6 +158,15 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   const statedAmounts = new Set(); let partial = false, words = false, bare = false;
   const unclear = new Set(), curFamilies = new Map();
   const amountTurns = si >= 0 ? after : own.slice(-5);
+  // round 20 review (ruling 1): quoted text is read, never dropped, for amounts: an amount the customer wrote inside quotes
+  // ("for \"$5\"", 'just $5') counts as an amount they wrote, and the request goes to a person (it may be pasted text)
+  if (si >= 0) for (let i = si; i < T0.length; i++) {
+    if (T0[i].origin !== 'customer' && i !== si) continue;
+    const q = quotedSpans(T[i]).join(' ');
+    if (!q) continue;
+    const c = customerAmounts(foldDigits(q));
+    if (c.amounts.length || c.words || c.partial || (c.unclear || []).length) { c.amounts.forEach(a => statedAmounts.add(a)); unclear.add('an amount written inside quotes'); }
+  }
   for (const t0 of amountTurns) {
     const t = foldDigits(t0);   // round 20: digits in any script read as ASCII
     const c = customerAmounts(t);
@@ -213,6 +229,12 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
     if (words) reasons.push('the customer wrote the amount in words');
     // round 20 (ruling 1): anything other than one plain amount, or the whole order with no qualifier, is unclear
     for (const u of unclear) reasons.push(`the amount is unclear: ${u}`);
+    // round 20 review (ruling 1, structural): with no amount, the whole order runs ONLY for a request that reads as a whole-order
+    // request from the allow-list (amounts.js wholeOrderLeftover); any other word left over is unclear
+    if (stated.length === 0) {
+      const left = wholeOrderLeftover(own[si] + ' ' + quotedSpans(T[si]).join(' '));
+      if (left.length) reasons.push(`the request is not a plain whole-order request (it also says "${left.slice(0, 6).join(' ')}")`);
+    }
     if (stated.length > 1) reasons.push(`the customer wrote several amounts (${stated.join(' / ')})`);
     else if (stated.length === 1 && !currencyMismatch) {
       if (proposed == null) reasons.push(`the customer asked for ${stated[0]}, the request is for the whole order`);

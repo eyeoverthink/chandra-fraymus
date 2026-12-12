@@ -20,3 +20,12 @@ test('r20 triage: the same words with no medicine stay non-emergencies', () => {
     assert.equal(checkEmergency(t).emergency, false, t);
   }
 });
+
+test('r20 triage: emptied / finished / took the entire strip, pack, blister or sheet of tablets is an overdose', () => {
+  for (const t of ['she emptied the whole blister of her sleeping tablets', 'he finished the entire pack of his blood pressure pills', 'my mum took the whole sheet of her pain tablets',
+    'he emptied an entire strip of my migraine pills', 'she finished the whole strip of her anxiety tablets an hour ago']) {
+    const r = checkEmergency(t); assert.equal(r.emergency, true, t); assert.equal(r.rule, 'emergency.overdose', `${t}: ${r.rule}`);
+  }
+  for (const t of ['I finished the whole pack of gum', 'she emptied the entire sheet of stickers', 'we finished the whole strip of bacon', 'please refill the blister pack of his tablets'])
+    assert.equal(checkEmergency(t).emergency, false, t);
+});
