@@ -56,6 +56,21 @@ export const EMERGENCY_NUMBERS = {
   EC: ['911'], VE: ['171'], UY: ['911'], CR: ['911'], PA: ['911'], DO: ['911'], GT: ['128'], BO: ['118'],
 };
 
+// Round 20 review: numbers a brief may give that the starter does not print. ZA 10111 is the national emergency (SAPS)
+// line, which also dispatches help; the starter keeps printing the ambulance numbers 10177 and 112.
+export const ALSO_ACCEPTED = { ZA: ['10111'] };
+// Round 20 review: international calling codes (ITU-T E.164) for every country in the table, so "+27 10111" is read as
+// 10111 dialled in South Africa and "+44 999" on a South African site is refused (another country's code).
+export const DIAL_CODES = {
+  AT: '43', BE: '32', BG: '359', HR: '385', CY: '357', CZ: '420', DK: '45', EE: '372', FI: '358', FR: '33', DE: '49', GR: '30', HU: '36', IE: '353', IT: '39',
+  LV: '371', LT: '370', LU: '352', MT: '356', NL: '31', PL: '48', PT: '351', RO: '40', SK: '421', SI: '386', ES: '34', SE: '46', IS: '354', LI: '423', NO: '47',
+  CH: '41', GB: '44', UK: '44', TR: '90', US: '1', CA: '1', MX: '52', BR: '55', AR: '54', CL: '56', CO: '57', PE: '51', JP: '81', KR: '82', CN: '86', HK: '852',
+  TW: '886', SG: '65', IN: '91', AU: '61', NZ: '64', KE: '254', TZ: '255', ZA: '27', NG: '234', GH: '233', MA: '212', TN: '216', EG: '20', AE: '971', SA: '966',
+  IL: '972', RU: '7', UA: '380', BY: '375', KZ: '7', GE: '995', AM: '374', AL: '355', RS: '381', BA: '387', ME: '382', MK: '389', TH: '66', VN: '84', ID: '62',
+  MY: '60', PH: '63', PK: '92', BD: '880', LK: '94', NP: '977', IR: '98', IQ: '964', JO: '962', LB: '961', QA: '974', KW: '965', DZ: '213', UG: '256', ET: '251',
+  EC: '593', VE: '58', UY: '598', CR: '506', PA: '507', DO: '1', GT: '502', BO: '591',
+};
+
 /** The numbers for one country, or null when the table does not know it. */
 export function emergencyNumbersFor(country) {
   const c = String(country || '').toUpperCase().trim();
@@ -139,9 +154,6 @@ export function checkEmergencyNumber(given, countries, { override = false } = {}
   // leading + (R20: "*101" passed as 101 and the page said "call *101"). Words between numbers ("or", a country name in
   // brackets) are fine; a number with *, #, a dash, a letter or another script's digits is refused, and an owner
   // override does not lift it (it is never a diallable emergency number as written)
-  const parts = text.replace(/\([^()\d]*\)/g, ' ').split(/[\s,;/]+/).filter(Boolean);
-  const badFormat = /[*#]/.test(text) || parts.some(x => /[\p{N}+]/u.test(x) && !/^\+?[0-9]+\.?$/.test(x));
-  const tokens = [...new Set(text.match(/\d{2,6}/g) || [])];
   const raws = (countries || []).length ? countries : [null];
   const unresolved = [], unknown = [], codes = [];
   for (const r of raws) {
@@ -150,10 +162,27 @@ export function checkEmergencyNumber(given, countries, { override = false } = {}
     if (!emergencyNumbersFor(c)) { if (!unknown.includes(c)) unknown.push(c); continue; }
     if (!codes.includes(c)) codes.push(c);
   }
+  // round 20 review: "+<country code> <number>" is read as the number dialled in that country when the code is a clinic
+  // country's ("+27 10111" → 10111 for ZA); any other country code is refused (wrongCountryCode). Lists ("X or Y",
+  // "X / Y", "X, Y") are read number by number.
+  const dials = [...new Set(codes.map(c => DIAL_CODES[c]).filter(Boolean))].sort((a, b) => b.length - a.length);
+  const wrongCountryCode = [];
+  const local = text.replace(/\+\s*(\d[\d\s-]*\d|\d)/g, (m, digits) => {
+    const d = digits.replace(/[\s-]/g, '');
+    const dc = dials.find(x => d.startsWith(x) && d.length > x.length);
+    if (dc) return ` ${d.slice(dc.length)} `;
+    const shown = `+${digits.trim().split(/[\s-]+/)[0]}`;
+    if (!wrongCountryCode.includes(shown)) wrongCountryCode.push(shown);
+    return ' ';
+  });
+  const parts = local.replace(/\([^()\d]*\)/g, ' ').split(/[\s,;/]+/).filter(Boolean);
+  const badFormat = /[*#]/.test(text) || parts.some(x => /[\p{N}+]/u.test(x) && !/^[0-9]+\.?$/.test(x));
+  const tokens = [...new Set(local.match(/\d{2,6}/g) || [])];
   const expected = Object.fromEntries(codes.map(c => [c, emergencyNumbersFor(c)]));
-  const listed = new Set(Object.values(expected).flat());
-  const wrongFor = codes.filter(c => !tokens.some(t => expected[c].includes(t)));
+  const accepted = c => [...expected[c], ...(ALSO_ACCEPTED[c] || [])];
+  const listed = new Set(codes.flatMap(accepted));
+  const wrongFor = codes.filter(c => !tokens.some(t => accepted(c).includes(t)));
   const unlisted = codes.length ? tokens.filter(t => !listed.has(t)) : [];
   const mismatch = wrongFor.length > 0 || unlisted.length > 0;
-  return { given: text, expected, mismatch, wrongFor, unlisted, unresolved, unknown, badFormat, override: override === true, blocked: badFormat || (override !== true && (mismatch || unresolved.length > 0 || unknown.length > 0)) };
+  return { given: text, expected, mismatch, wrongFor, unlisted, unresolved, unknown, badFormat, wrongCountryCode, dialCodes: Object.fromEntries(codes.map(c => [c, DIAL_CODES[c]]).filter(([, d]) => d)), override: override === true, blocked: badFormat || wrongCountryCode.length > 0 || (override !== true && (mismatch || unresolved.length > 0 || unknown.length > 0)) };
 }

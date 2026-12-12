@@ -102,6 +102,13 @@ function finderPlan(s) {
   const on = !!s.nearby && (tbl ? sortable.length >= Math.min(2, items.length) && sortable.length > 0 : areas);
   return { tbl: on || explicit ? tbl : null, areas: on && areas, on: on || !!explicit, sortable: new Set(sortable), uncovered: items.filter(c => !sortable.includes(c)), pos: posIn };
 }
+// round 20 review: Hebrew, Arabic, Tamil and Hindi pages get slugs in their own script (/he/מציאת-מרפאה/), written to disk
+// as is and percent-encoded in every link (encPath); the English slugs those pages had before stay as redirect pages
+export const NATIVE_SLUG_LOCALES = ['he', 'ar', 'ta', 'hi'];
+const slugifyNative = s => String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/, '');
+const encPath = p => String(p).split('/').map(x => (x === '' || x === '.' || x === '..' ? x : encodeURIComponent(x))).join('/');
+// the English slug each starter page had in these locales before round 20 (kept working as a redirect)
+const OLD_SLUGS = { contact: 'contact', rooms: 'rooms', experiences: 'experiences', book: 'book', clinics: 'find-a-clinic', providers: 'our-clinicians', request: 'request-an-appointment', privacy: 'privacy' };
 const slugify = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const paragraphs = v => (Array.isArray(v) ? v : String(v || '').split(/\n\s*\n/)).map(s => String(s).trim()).filter(Boolean);
@@ -784,7 +791,7 @@ h1{font-size:clamp(2.6rem,7.2vw,6.2rem)}h2{font-size:clamp(2rem,4.6vw,3.5rem)}h3
 p{margin:0 0 1.1em;max-width:62ch}p:last-child{margin-bottom:0}
 .wrap{width:var(--wrap);margin-inline:auto}
 .sr{position:absolute!important;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
-.skip{position:absolute;left:1rem;top:-4rem;z-index:100;background:var(--dark);color:var(--on-dark);padding:.75rem 1.1rem;border-radius:2px;text-decoration:none}.skip:focus{top:1rem}
+.skip{position:absolute;inset-inline-start:1rem;top:-4rem;z-index:100;background:var(--dark);color:var(--on-dark);padding:.75rem 1.1rem;border-radius:2px;text-decoration:none}.skip:focus{top:1rem}
 :focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:1px}
 .on-dark :focus-visible,.hero :focus-visible,.site-footer :focus-visible{outline-color:var(--on-dark)}
 .eyebrow{font:600 .75rem/1.4 var(--body);letter-spacing:.24em;text-transform:uppercase;color:var(--accent);margin:0 0 1.25rem}
@@ -816,7 +823,7 @@ picture{display:contents}
 .hero h1{max-width:16ch;margin-bottom:1.5rem}.hero .lede{color:var(--on-dark);max-width:46ch;margin-bottom:2.25rem}
 .hero .eyebrow{color:var(--accent-dark)}
 .crumbs ol{list-style:none;display:flex;flex-wrap:wrap;gap:.6rem;margin:0 0 2rem;padding:0;font:600 .7rem/1.4 var(--body);letter-spacing:.2em;text-transform:uppercase}
-.crumbs li+li::before{content:"/";margin-right:.6rem;opacity:.7}.crumbs a{text-decoration:none}.crumbs a:hover{text-decoration:underline}
+.crumbs li+li::before{content:"/";margin-inline-end:.6rem;opacity:.7}.crumbs a{text-decoration:none}.crumbs a:hover{text-decoration:underline}
 /* sections */
 .sec{padding-block:var(--sec)}.sec--surface{background:var(--surface)}.sec--dark{background:var(--dark);color:var(--on-dark)}.sec--dark .eyebrow{color:var(--accent-dark)}.sec--dark .lede,.sec--dark .muted{color:var(--muted-dark)}.sec--dark .link{color:var(--accent-dark)}
 .head{display:grid;gap:1.25rem;margin-bottom:clamp(2.5rem,6vw,4.5rem);max-width:48rem}.head h2{margin:0}
@@ -885,7 +892,7 @@ picture{display:contents}
 .badge{display:inline-block;font:600 .72rem/1.4 var(--body);letter-spacing:.12em;text-transform:uppercase;border:1px solid var(--accent);color:var(--accent);padding:.3rem .7rem}
 .field textarea{font:inherit;font-size:1rem;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:0;padding:.65rem .8rem;width:100%;resize:vertical}
 .field textarea:focus-visible{outline:3px solid var(--accent);outline-offset:1px}.field--wide{grid-column:1/-1}
-.notice{border-left:3px solid var(--accent);padding:.25rem 0 .25rem 1.25rem}.notice h3{font:600 .8rem/1.4 var(--body);letter-spacing:.16em;text-transform:uppercase;margin-bottom:.75rem}.notice p{font-size:.95rem}
+.notice{border-inline-start:3px solid var(--accent);padding-block:.25rem;padding-inline:1.25rem 0}.notice h3{font:600 .8rem/1.4 var(--body);letter-spacing:.16em;text-transform:uppercase;margin-bottom:.75rem}.notice p{font-size:.95rem}
 .check{display:flex;gap:.75rem;align-items:flex-start}.check input{width:1.5rem;height:1.5rem;margin:.15rem 0 0;accent-color:var(--accent);flex:none}
 /* footer */
 .site-footer{background:var(--dark);color:var(--on-dark);padding-block:clamp(4rem,9vw,7rem) 2.5rem;font-size:.95rem}
@@ -895,7 +902,7 @@ picture{display:contents}
 .fgrid>*{min-width:0}.site-footer .brand{flex:initial;max-width:100%}.site-footer .brand b{white-space:normal;overflow-wrap:anywhere;font-size:1.25rem;line-height:1.3}.site-footer .brand span{white-space:normal}
 /* preview only: placeholder facts and untranslated strings (a publish build refuses both, so no live page has these) */
 .sample-note{grid-column:1/-1;max-width:none;margin:1.5rem 0 0;padding:.6rem .9rem;background:#fff4c2;color:#1d1a10;border:2px dashed #7a5c00;font:500 .9rem/1.5 var(--body)}
-.sample-badge{display:inline-block;margin-right:.5rem;padding:.05rem .45rem;background:#1d1a10;color:#fff4c2;font:700 .72rem/1.5 var(--body);letter-spacing:.12em;text-transform:uppercase}
+.sample-badge{display:inline-block;margin-inline-end:.5rem;padding:.05rem .45rem;background:#1d1a10;color:#fff4c2;font:700 .72rem/1.5 var(--body);letter-spacing:.12em;text-transform:uppercase}
 .preview-banner{padding-block:.75rem}.preview-banner .sample-note{margin:.4rem 0}
 .site-footer h2{font:600 .72rem/1.4 var(--body);letter-spacing:.22em;text-transform:uppercase;color:var(--accent-dark);margin-bottom:1.25rem}
 .site-footer ul{list-style:none;margin:0;padding:0;display:grid;gap:.15rem}.site-footer ul a{display:inline-block;padding:.45rem 0;text-decoration:none}.site-footer a:hover{text-decoration:underline}
@@ -908,7 +915,7 @@ picture{display:contents}
 .card h3 a,.tperson h3 a{color:inherit;text-decoration:none}.card h3 a:hover,.tperson h3 a:hover,.card h3 a:focus-visible,.tperson h3 a:focus-visible{text-decoration:underline}
 .price .sample-badge,.tlabel .sample-badge{margin:0 0 0 .5rem;vertical-align:middle}
 /* request-form honeypot: off-screen and aria-hidden (people and screen readers never meet it; bots that fill every field do) */
-.hp{position:absolute!important;left:-10000px;top:auto;width:1px;height:1px;overflow:hidden}
+.hp{position:absolute!important;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 /* progressive enhancement: content is always visible (no opacity 0, no visibility hidden, so a full-page capture, a
    print or a no-scroll reader sees every section); with JS, sections below the fold rise a few pixels as they enter */
 .js .pre.in{animation:rise .9s cubic-bezier(.2,.7,.2,1) both}
@@ -1029,7 +1036,8 @@ function render(spec, ctx) {
     return { ...ui, dateHint: String(ui.dateHint).replace('{format}', dateFormatHint(dateTagOf(l || { code }), spec.ui?.[code]?.dateLetters)) };
   };
   const tRaw = makeT(spec, { raw: true });
-  const pageSlug = (p, lang) => p.home ? '' : slugify(tRaw(p.slug || p.id, lang)) || p.id;
+  const nativeSlug = lang => NATIVE_SLUG_LOCALES.includes(String(lang).split('-')[0].toLowerCase());
+  const pageSlug = (p, lang) => p.home ? '' : (nativeSlug(lang) && /[^\u0000-\u007f]/.test(tRaw(p.slug || p.id, lang)) ? slugifyNative(tRaw(p.slug || p.id, lang)) : slugify(tRaw(p.slug || p.id, lang))) || p.id;
   // preview markers: placeholder facts per section, untranslated strings per page (a publish build has none of either)
   // a locale with no preview-note table reads them in English, marked as English (langMark)
   const sampleUi = lang => pickLocale(SAMPLE_UI, lang) || Object.fromEntries(Object.entries(SAMPLE_UI.en).map(([k, v]) => [k, langMark('en', v)]));
@@ -1043,7 +1051,7 @@ function render(spec, ctx) {
   const untranslatedOn = (p, lang) => { const n = []; eachLocalised(p, new Set([lang]), v => { if (isUntranslated(v[lang])) n.push(v[lang].from); }); return n; };
   const uiUntranslated = new Set(Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []);
   const pagePath = (p, lang) => `${lang}/${p.home ? '' : pageSlug(p, lang) + '/'}`;   // relative to the site root
-  const abs = path => `${spec.baseUrl}/${path}`;
+  const abs = path => `${spec.baseUrl}/${encPath(path)}`;
   const byId = Object.fromEntries(spec.pages.map(p => [p.id, p]));
   const isBookingSec = s => s.type === 'booking' || s.type === 'requestForm';
   const bookingPage = spec.pages.find(p => p.sections.some(isBookingSec));
@@ -1071,7 +1079,7 @@ function render(spec, ctx) {
   // a page knows its depth; every link is relative so the folder works under any sub-path (e.g. /sites/<slug>/)
   const linker = fromPath => target => {
     const r = posix.relative('/' + fromPath, '/' + target);
-    return r ? r + (target.endsWith('/') ? '/' : '') : './';
+    return r ? encPath(r) + (target.endsWith('/') ? '/' : '') : './';
   };
   const imgTag = (img, lang, { sizes = '100vw', eager = false, cls = '' } = {}) => {
     const src = typeof img === 'string' ? img : img.src;
@@ -1568,7 +1576,27 @@ ${footer}
   const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${urls.join('\n')}\n</urlset>\n`;
   const robots = spec.noindex ? `User-agent: *\nDisallow: /\n` : `User-agent: *\nAllow: /\n\nSitemap: ${spec.baseUrl}/sitemap.xml\n`;
 
-  return { pages, root, notFound, sitemap, robots, pagePath };
+  // round 20 review: the old English slug of a native-script page answers with a redirect (a page for static hosts, and a
+  // _redirects line for hosts that read one); never listed in the sitemap
+  const aliases = [];
+  const taken = new Set(pages.map(e => e.path));
+  for (const l of spec.locales) {
+    if (!nativeSlug(l.code)) continue;
+    for (const p of spec.pages) {
+      const old = OLD_SLUGS[p.id];
+      if (!old || p.home) continue;
+      const to = pagePath(p, l.code), from = `${l.code}/${old}/`;
+      if (from === to || taken.has(from)) continue;
+      taken.add(from);
+      const title = t(p.title, l.code), dir = RTL.has(l.code.split('-')[0]) ? 'rtl' : 'ltr';
+      const href = `../${encPath(pageSlug(p, l.code))}/`;
+      aliases.push({ path: from, to, html: `<!doctype html>
+<html lang="${esc(l.tag || l.code)}" dir="${dir}" data-alias><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex"><link rel="canonical" href="${esc(abs(to))}"><meta http-equiv="refresh" content="0; url=${esc(href)}"></head><body><main><h1><a href="${esc(href)}">${esc(title)}</a></h1></main></body></html>
+` });
+    }
+  }
+  const redirects = aliases.map(a => `/${encPath(a.path)} /${encPath(a.to)} 301`).join('\n');
+  return { pages, root, notFound, sitemap, robots, pagePath, aliases, redirects };
 }
 
 function faviconSvg(name, palette) {
@@ -1741,6 +1769,12 @@ function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.loca
     // round 20: a number that is not plain digits (R20: "*101" would have been printed as the number to call)
     if (em.badFormat) add(`emergency number "${em.given}" (brief emergencyNumber) must be written in plain digits, with an optional leading + (for example 101); "*", "#", dashes, letters and other scripts' digits are refused because the site prints it as the number to call. Fix: correct emergencyNumber in the brief (an override does not lift this).`,
       `The emergency number "${em.given}" must be written in digits only (a + in front is fine), for example ${Object.values(em.expected || {})[0]?.[0] || '112'}. Visitors are told to call exactly what is written. Correct it in the editor.`);
+    // round 20 review: a country code that is not a clinic country's ("+44 999" on a South African site)
+    if (em.wrongCountryCode?.length) {
+      const own = Object.entries(em.dialCodes || {}).map(([c, d]) => `${region(c)} (+${d})`);
+      add(`emergency number "${em.given}" (brief emergencyNumber) starts with the country code ${em.wrongCountryCode.join(', ')}, which is not the calling code of ${Object.keys(em.dialCodes || {}).join(', ') || 'the clinic countries'}${own.length ? ` (${own.join(', ')})` : ''}. Fix: write the local number, or use the clinic country's code (an override does not lift this).`,
+        `The emergency number "${em.given}" starts with the country code ${em.wrongCountryCode.join(', ')}, which is not the code for ${own.length ? listEn(own) : 'the country of your clinics'}. Write the number as people dial it there (for example ${Object.values(em.expected || {})[0]?.[0] || '112'}), or use the right country code. Correct it in the editor.`);
+    }
     if (em.unresolved.length || em.unknown.length) add(`emergency number cannot be checked: ${[...em.unresolved.map(r => (r === '(no country)' ? 'a clinic has no country' : `clinic country "${r}" is not a country we can resolve`)), ...em.unknown.map(c => `${c} (${region(c)}) has no entry in the emergency number table`)].join('; ')}. The brief gives "${em.given}" (brief emergencyNumber). ${fix}`,
       `We cannot check the emergency number "${em.given}": ${listEn([...em.unresolved.map(r => (r === '(no country)' ? 'a clinic has no country' : `we do not recognise the country "${r}"`)), ...em.unknown.map(c => `we have no emergency number on file for ${region(c)}`)])}. Give each clinic its country, or confirm that "${em.given}" is right for your business.`);
     if (em.mismatch) {
@@ -1880,6 +1914,8 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   const rtlPage = code => RTL.has(String(code || '').split('-')[0]);
   for (const e of r.pages) put(join(e.path, 'index.html'), rtlPage(e.lang) ? bidiIsolate(e.html) : e.html);
   put('index.html', rtlPage(spec.defaultLocale) ? bidiIsolate(r.root.html) : r.root.html);
+  for (const a of r.aliases) put(join(a.path, 'index.html'), a.html);
+  if (r.redirects) put('_redirects', `${r.redirects}\n`);
   put('404.html', r.notFound);
   put('sitemap.xml', r.sitemap);
   put('robots.txt', r.robots);
@@ -2154,7 +2190,8 @@ export function medianScores(runs) {
 }
 
 function sitePages(dir) {
-  return listHtml(dir).filter(f => basename(f) !== '404.html').map(f => '/' + relative(dir, f).split(sep).join('/').replace(/index\.html$/, ''));
+  // round 20 review: an old-slug redirect page (data-alias) is not a page of the site; it only forwards to one
+  return listHtml(dir).filter(f => basename(f) !== '404.html' && !/^<!doctype html>\s*<html[^>]*\sdata-alias[\s>]/i.test(readFileSync(f, 'utf8').slice(0, 400))).map(f => '/' + relative(dir, f).split(sep).join('/').replace(/index\.html$/, ''));
 }
 
 async function launchBrowser() {
@@ -2234,10 +2271,20 @@ export async function checkLayout(outDir, { pages, widths = LAYOUT_WIDTHS, baseU
 
 // options: lighthouse (true), axe (true), layout (true: header/footer overlap at LAYOUT_WIDTHS), pages (all),
 // lighthousePages (all), thresholds, baseUrl (from site.json)
-export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {}, retryPauseMs = 15_000 } = {}) {
+/** Round 20 review: the widths at which the gate checks that no page scrolls sideways. */
+export const OVERFLOW_WIDTHS = [375, 1280];
+export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, overflow: runOverflow = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {}, retryPauseMs = 15_000 } = {}) {
   outDir = resolve(outDir);
   if (!baseUrl) { try { baseUrl = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec?.baseUrl?.replace(/\/+$/, ''); } catch { /* no site.json */ } }
-  const all = pages || sitePages(outDir);
+  // round 20 review: a page named by its old slug (a redirect page, data-alias) is checked as the page it forwards to
+  const unalias = p => {
+    try {
+      const html = readFileSync(join(outDir, decodeURIComponent(p), 'index.html'), 'utf8').slice(0, 1200);
+      const to = /\sdata-alias[\s>]/.test(html) && /http-equiv="refresh" content="0; url=([^"]+)"/.exec(html)?.[1];
+      return to ? posix.normalize(posix.join(p, to)) : p;
+    } catch { return p; }
+  };
+  const all = pages ? [...new Set(pages.map(unalias))] : sitePages(outDir);
   const srv = await serveStatic(outDir, { rewriteFrom: baseUrl });
   const result = { ok: false, origin: srv.origin, rewrittenFrom: baseUrl || null, thresholds, pages: all, axe: null, noJs: null, lighthouse: null, failures: [], at: new Date().toISOString() };
   // round 8: every claim on the site comes from the brief or is a marked sample (claimProblems; site.json holds the spec)
@@ -2290,6 +2337,27 @@ export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: ru
       for (const r of navRuns) result.failures.push(`desktop navigation hidden at ${r.width} px on ${r.page}: ${r.nav.menuButton ? 'only the Menu button shows' : `${r.nav.visibleLinks} of ${r.nav.links} links visible`}`);
       for (const r of hiddenRuns) result.failures.push(`hidden at load (JS on, unscrolled) at ${r.width} px on ${r.page}: ${r.hidden.slice(0, 3).join('; ')}`);
       log(`layout: ${result.layout.overlaps} overlap(s) over ${all.length} page(s) × ${LAYOUT_WIDTHS.length} widths`);
+    }
+    // round 20 review: no page may scroll sideways, in either direction, at a phone or a desktop width (R20 review: the
+    // honeypot at left:-10000px made every Hebrew and Arabic request page 10,375 px wide; axe and Lighthouse passed it).
+    // Every page is measured, LTR and RTL locales alike: scrollWidth must not exceed clientWidth (1 px of rounding).
+    if (runOverflow) {
+      const list = [];
+      let checked = 0;
+      for (const width of OVERFLOW_WIDTHS) {
+        const tab = await browser.newPage();
+        await tab.setViewport({ width, height: 900, deviceScaleFactor: 1 });
+        for (const p of all) {
+          await tab.goto(srv.origin + encodeURI(p), { waitUntil: 'load' });
+          const m = await tab.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, dir: getComputedStyle(document.documentElement).direction }));
+          checked++;
+          if (m.sw > m.cw + 1) list.push({ page: p, width, ...m });
+        }
+        await tab.close();
+      }
+      result.overflow = { widths: OVERFLOW_WIDTHS, pages: all.length, checked, maxExcess: list.reduce((n, r) => Math.max(n, r.sw - r.cw), 0), list };
+      for (const r of list) result.failures.push(`horizontal scroll at ${r.width} px on ${r.page} (${r.dir}): scrollWidth ${r.sw} > clientWidth ${r.cw}`);
+      log(`overflow: ${list.length} page/width pair(s) scroll sideways (${checked} checked)`);
     }
     if (runLh) {
       const lighthouse = (await import('lighthouse')).default;

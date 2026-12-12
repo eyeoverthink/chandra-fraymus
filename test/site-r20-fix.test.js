@@ -141,7 +141,7 @@ test('Israel brief (he, ar, ru, en) with the model off: 0 untranslated strings, 
   const home = readFileSync(join(out, 'he', 'index.html'), 'utf8');
   assert.match(home, /<html[^>]*lang="he"[^>]*dir="rtl"|<html[^>]*dir="rtl"[^>]*lang="he"/);
   assert.doesNotMatch(home, /\[EN\]/);
-  const req = readFileSync(join(out, 'he', 'request-an-appointment', 'index.html'), 'utf8');
+  const req = readFileSync(join(out, 'he', 'בקשת-תור', 'index.html'), 'utf8');   // round 20 review: native-script slug
   assert.ok(req.includes(UI_STRINGS.he.errSummary), 'the he error summary is Hebrew');
   assert.ok(!req.includes('Please check these fields'), 'no English error text on the he page');
 });
@@ -270,7 +270,7 @@ test('finder in the browser: PIN, native digits, Chandigarh, Israel and South Af
     assert.ok(r.status.includes('999999'), r.status);
     assert.equal(await tab.$$eval('[data-clinic]', ls => ls.map(l => l.id).join()), usual, 'an out-of-range code keeps the usual order');
     assert.ok(!(await tab.$$eval('[data-clinic] h3', hs => hs.some(h => /India Meridian/.test(h.textContent)))));
-    const he = await open(il, '/he/find-a-clinic/');
+    const he = await open(il, `/he/${encodeURIComponent('מציאת-מרפאה')}/`);
     assert.ok(await he.$('[data-finder-near] input'), 'the he finder has a postcode input');
     r = await sortBy(he, '3463401');
     assert.match(r.first[0], /Haifa/, JSON.stringify(r));
@@ -328,7 +328,7 @@ test('the CMS review list and the publish refusal show the owner plain words; th
     assert.doesNotMatch(e.message, DEV_WORDS, e.message);
     assert.ok(Array.isArray(e.messages) && e.messages.length > 0);
     for (const m of e.messages) assert.doesNotMatch(m, DEV_WORDS, m);
-    assert.ok(Array.isArray(e.details) && e.details.length === e.messages.length);
+    assert.ok(Array.isArray(e.detail) && e.detail.length === e.messages.length);
     return true;
   });
 });
@@ -381,7 +381,7 @@ test('an emergency number must be plain digits (optional leading +) and match th
   assert.equal(checkEmergencyNumber('*101', ['IL'], { override: true }).blocked, true, 'an override does not make *101 diallable');
   for (const n of ['#101', '101#', '1-0-1', '101a', '١٠١']) assert.equal(checkEmergencyNumber(n, ['IL']).blocked, true, n);
   assert.equal(checkEmergencyNumber('101', ['IL']).blocked, false);
-  assert.equal(checkEmergencyNumber('+101', ['IL']).blocked, false);
+  assert.equal(checkEmergencyNumber('+972 101', ['IL']).blocked, false);
   assert.equal(checkEmergencyNumber('112 or 108', ['IN']).blocked, false);
   assert.equal(checkEmergencyNumber('192 (Brasil) / 106 (Peru)', ['BR', 'PE']).blocked, false);
   assert.equal(checkEmergencyNumber('100', ['IL']).blocked, true);

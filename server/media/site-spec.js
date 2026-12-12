@@ -1030,6 +1030,23 @@ export async function translateUi(code, have = {}, chat, industry = 'business') 
 
 // ── brief → spec ────────────────────────────────────────────────────────────────────────────────────────────────────
 /** Validate a brief; returns a list of problems (empty when it can be turned into a spec). */
+/**
+ * Round 20 review: a brief problem as the site owner reads it (no field names such as brand.name, no "brief"); the
+ * developer line stays in SiteBuildError.problems.
+ */
+export function plainBriefProblem(x) {
+  const t = String(x);
+  if (/^vertical must be one of/.test(t)) return `Choose what kind of business this is (${VERTICALS.join(', ')}).`;
+  if (/^brand\.name is required/.test(t)) return 'Give the business a name.';
+  if (/^locales must be/.test(t)) return 'Choose at least one language for the site.';
+  if (/^pages /.test(t)) return 'Choose the pages of the site from the list for this kind of business.';
+  if (/^siteImages must be/.test(t)) return 'Choose how the site gets its pictures.';
+  const url = /^(bookingUrl|requestUrl|reservationsUrl) must be/.exec(t);
+  if (url) return `The ${url[1] === 'requestUrl' ? 'appointment request' : url[1] === 'bookingUrl' ? 'booking' : 'reservations'} address must be a full secure web address starting with https://.`;
+  if (/^a brief must be an object/.test(t)) return 'No details were given for the site.';
+  if (/hidden character/.test(t)) return t;
+  return 'Some details for the site are missing or not valid. Ask your web team to check them.';
+}
 export function briefProblems(brief) {
   const p = [];
   if (!brief || typeof brief !== 'object') return ['a brief must be an object'];
@@ -1072,7 +1089,7 @@ export function briefClaims(brief = {}, vertical = normaliseVertical(brief.verti
 export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'auto', translate = true, strictTranslations = false, probe = modelAvailable, chatFactory = poolChatFn, embed = 'auto', siteImages = null, photoPainter = null, photoWaitMs = undefined, mapSource = null } = {}) {
   const problems = briefProblems(brief);
   // round 20: messages are the same problems without the developer prefix, for a person (the Site CMS shows those)
-  if (problems.length) throw Object.assign(new SiteBuildError(problems.map(x => `brief: ${x}`)), { messages: problems });
+  if (problems.length) throw Object.assign(new SiteBuildError(problems.map(x => `brief: ${x}`)), { messages: problems.map(plainBriefProblem) });
   if (!imageDir) throw new Error('imageDir is required (placeholder photos are written there)');
   const vertical = normaliseVertical(brief.vertical || brief.industry);
   // round 8: locale codes are compared in lower case everywhere (pt-BR and pt-br are one locale; R8 found "no text for

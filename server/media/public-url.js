@@ -67,6 +67,10 @@ const DNS_HELPERS = ['nip.io', 'sslip.io', 'xip.io', 'localtest.me', 'lvh.me', '
 const CONFUSABLE = { '\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p', '\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u0456': 'i', '\u0458': 'j', '\u0455': 's', '\u04bb': 'h', '\u03bf': 'o', '\u03b1': 'a', '\u03b9': 'i', '\u03ba': 'k', '\u03bd': 'v', '\u03c4': 't', '\u217c': 'l', '\u04cf': 'l' };
 const PRIVATE_NAMES = [['localhost', 'loopback name'], ['local', 'mDNS name (.local, never on the public internet)'], ['internal', 'internal name (.internal)'], ['intranet', 'internal name'], ['lan', 'local network name (.lan)'], ['home.arpa', 'home network name (.home.arpa)'], ['corp', 'internal name (.corp)'], ['localdomain', 'loopback name'], ['home', 'home network name (.home, never delegated on the public internet)']];
 
+// round 20 review: the alphabets a host label may use together (Japanese and Korean names mix Han with kana or Hangul,
+// and Latin letters; anything else mixed in one label is refused)
+const SCRIPTS = ['Latin', 'Cyrillic', 'Greek', 'Armenian', 'Hebrew', 'Arabic', 'Devanagari', 'Bengali', 'Tamil', 'Thai', 'Georgian', 'Han', 'Hiragana', 'Katakana', 'Hangul'].map(n => [n, new RegExp(`\\p{Script=${n}}`, 'u')]);
+const MIX_OK = [['Latin', 'Han', 'Hiragana', 'Katakana'], ['Latin', 'Han', 'Hangul']];
 /**
  * Why this URL cannot receive a public form, or null when it can: the field name leads the message
  * ("requestUrl must be a public https URL: … is loopback"). field defaults to "url".
@@ -92,6 +96,17 @@ export function publicUrlProblem(url, field = 'url') {
   let uni = host; try { uni = domainToUnicode(host) || host; } catch { /* keep the ASCII form */ }
   const skeleton = [...uni.normalize('NFKC')].map(ch => CONFUSABLE[ch] || ch).join('');
   if (skeleton.split('.').some(l => l === 'localhost')) return say('a look-alike spelling of localhost');
+  // round 20 review: a private or reserved name spelled with look-alike letters (forms.l0430n, with a Cyrillic a), and a
+  // label that mixes alphabets (p0430ypal.com) — the usual way to imitate another address
+  const skel = skeleton.toLowerCase();
+  if (skel !== host) {
+    for (const [suffix, what] of PRIVATE_NAMES) if (skel === suffix || skel.endsWith(`.${suffix}`)) return say(`a look-alike spelling of a ${what}`);
+    for (const [suffix, what] of RESERVED_NAMES) if (skel === suffix || skel.endsWith(`.${suffix}`)) return sayName(`a look-alike spelling of a ${what}`);
+  }
+  for (const label of uni.normalize('NFKC').split('.')) {
+    const scripts = SCRIPTS.filter(([, re]) => re.test(label)).map(([name]) => name);
+    if (scripts.length > 1 && !MIX_OK.some(ok => scripts.every(x => ok.includes(x)))) return `${head}: the host ${u.hostname} mixes letters from different alphabets (${scripts.join(' and ')}) in one part of its name, a common way to imitate another address. Use the receiver's real public https address.`;
+  }
   if (!host.includes('.')) return say('a single-label name that only resolves on a local network');
   return null;
 }

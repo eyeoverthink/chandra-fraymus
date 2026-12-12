@@ -153,5 +153,5 @@ test('4 no model: the preview builds with untranslated strings marked [EN]; only
   assert.equal(getSite(slug).review.filter(r => r.kind === 'translate').length, tr.length - 1);
   const pv = await preview(slug);
   assert.ok(pv.build.translations.needsTranslation > 0);
-  await assert.rejects(publish(slug, { gate: { lighthouse: false } }), e => e.status === 409 && e.problems.some(p => /no "es" text yet/.test(p)));
+  await assert.rejects(publish(slug, { gate: { lighthouse: false } }), e => e.status === 409 && e.detail.some(p => /no "es" text yet/.test(p)) && e.problems.some(p => /no Spanish version yet/.test(p)));
 });

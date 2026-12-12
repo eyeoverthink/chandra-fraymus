@@ -189,7 +189,7 @@ test('photos first: the review list leads with "add real photos"; a wizard uploa
   const alt = { en: 'The Lech house in snow', fr: 'La maison de Lech sous la neige' };
   await assert.rejects(uploadImage(slug, { name: 'lech.png', mime: 'image/png', data: png, alt, attach: 'castle:1' }), /attach must be/);
   await assert.rejects(uploadImage(slug, { name: 'lech.png', mime: 'image/png', data: png, alt: { en: 'only English' }, attach: 'property#1' }), /alt text is missing for fr/);
-  await assert.rejects(uploadImage(slug, { name: 'x.gif', mime: 'image/gif', data: png, alt, attach: 'hero' }), /mime must be/);
+  await assert.rejects(uploadImage(slug, { name: 'x.gif', mime: 'image/gif', data: png, alt, attach: 'hero' }), e => /mime must be/.test(e.detail));   // round 20 review: developer wording lives in detail
   const up = await uploadImage(slug, { name: 'lech.png', mime: 'image/png', data: png, alt, attach: 'property#1' });
   assert.deepEqual({ collection: up.attached.collection, id: up.attached.id }, { collection: 'properties', id: 'lech' });
   const lech = getSite(slug).collections.properties.find(p => p.id === 'lech').data;

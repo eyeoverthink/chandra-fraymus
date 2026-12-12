@@ -101,10 +101,11 @@ test('pages: edit a section text per locale, add, reorder and remove sections fr
   assert.equal(r.status, 200, JSON.stringify(r.body));
   for (const [set, re] of [[{ 'action': 'https://evil.example' }, /not an editable field/], [{ 'title.de': 'x' }, /de is not one of this site's locales/], [{ 'title.en': 42 }, /text must be a string/]]) {
     const bad = await call('PATCH', `/api/sites/cms/${SLUG}/pages/home/sections/intro`, { set });
-    assert.equal(bad.status, 400); assert.match(bad.body.error, re);
+    assert.equal(bad.status, 400); assert.match(`${bad.body.error} ${bad.body.detail || ''}`, re);   // round 20 review: developer wording lives in detail
   }
   const src = await call('PATCH', `/api/sites/cms/${SLUG}/pages/clinics/sections/clinics`, { set: { 'items[0].name.en': 'x' } });
-  assert.match(src.body.error, /lists the clinics collection: edit it in the clinics tab/);
+  assert.match(src.body.detail, /lists the clinics collection: edit it in the clinics tab/);   // round 20 review: developer wording lives in detail
+  assert.match(src.body.error, /edited in the clinics tab/);
   r = await call('POST', `/api/sites/cms/${SLUG}/pages/home/sections`, { type: 'faq', after: 'top', data: { title: { en: 'Questions', es: 'Preguntas' }, items: [{ q: { en: 'Do you take walk-ins?', es: '¿Atienden sin cita?' }, a: { en: 'Yes, mornings.', es: 'Sí, por la mañana.' } }] } });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   assert.deepEqual(r.body.page.sections.map(s => s.id), ['top', 'faq', 'intro']);
