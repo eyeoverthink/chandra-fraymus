@@ -20,3 +20,6 @@ scripts/h2h/runs/
 config/media-providers.json
 config/media-recipes/*
 !config/media-recipes/*.example.json
+
+# vendored data shipped with the code (Unicode confusables for name skeletons)
+!server/security/data/
