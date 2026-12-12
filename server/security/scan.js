@@ -18,7 +18,7 @@ import { own } from './lexer.js';
 /** Round 21b (memory): a shallow copy whose string fields no longer reference the text they were cut from. */
 const detach = (o) => { if (!o || typeof o !== 'object') return o; for (const k of Object.keys(o)) if (typeof o[k] === 'string') o[k] = own(o[k]); return o; };
 
-export const SCANNER_VERSION = '1.4.0';
+export const SCANNER_VERSION = '1.5.0';
 const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
 // round 19 (F3): IaC and config files are analysed for secrets, public exposure, privileged containers and TLS facts
 const CONFIG_EXT = new Set(['.yml', '.yaml', '.env', '.properties', '.ini', '.json', '.jsonc', '.json5', '.tf', '.tfvars', '.hcl', '.bicep', '.toml', '.cfg', '.conf', '.npmrc', '.pypirc', '.netrc', '.yarnrc']);
@@ -457,6 +457,7 @@ export function scanRepo(root, opts = {}) {
     for (let i = findings.length - 1; i >= 0; i--) {
       const f = findings[i];
       if (f.ruleId !== 'express/missing-auth' || isLikelySafe(f)) continue;
+      if (f.massAssignment) continue;                     // round 24 (ruling 3): a gate does not stop a whole-body write
       const src = texts.get(f.file); if (!src) continue;
       const lineText = src.split('\n')[f.line - 1] || '';
       const why = handlerSelfChecks(lineText, authModel, f.file);
