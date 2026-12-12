@@ -28,6 +28,7 @@ import { checkEmergencyNumber, countryCode, emergencyNumbersFor, emergencyText }
 import { koParticles, LABELS_EXTRA, pickLocale } from './site-ui-strings.js';
 import { CLINIC_COUNT, STARTER_I18N } from './site-starter-i18n.js';
 import { pickZipTable } from './zip-centroids.js';
+import { bidiFields, bidiMessage } from './bidi.js';
 
 const hashSeed = s => { let h = 2166136261; for (const ch of String(s || '')) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0; return h; };
 
@@ -1031,6 +1032,9 @@ export function briefProblems(brief) {
   const v = normaliseVertical(brief.vertical || brief.industry);
   if (v && Array.isArray(brief.pages)) { const bad = brief.pages.filter(x => !VERTICAL_PAGES[v].includes(x)); if (bad.length) p.push(`pages ${bad.join(', ')} are not ${v} pages (have: ${VERTICAL_PAGES[v].join(', ')})`); }
   for (const k of ['bookingUrl', 'requestUrl', 'reservationsUrl']) if (brief[k] != null) { try { if (new URL(brief[k]).protocol !== 'https:') p.push(`${k} must be https`); } catch { p.push(`${k} must be an absolute https URL`); } }
+  // round 20: a bidirectional control character in a name or title (R20: U+202E in the brand reversed the text on
+  // every page, <title> included); the message is the owner's sentence (it is also SiteBuildError.messages)
+  for (const f of bidiFields(brief)) p.push(bidiMessage(f, /^(brand\.name|name)$/.test(f.path) ? 'business name' : null));
   return p;
 }
 
@@ -1058,7 +1062,8 @@ export function briefClaims(brief = {}, vertical = normaliseVertical(brief.verti
 
 export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'auto', translate = true, strictTranslations = false, probe = modelAvailable, chatFactory = poolChatFn, embed = 'auto', siteImages = null, photoPainter = null, photoWaitMs = undefined, mapSource = null } = {}) {
   const problems = briefProblems(brief);
-  if (problems.length) throw new SiteBuildError(problems.map(x => `brief: ${x}`));
+  // round 20: messages are the same problems without the developer prefix, for a person (the Site CMS shows those)
+  if (problems.length) throw Object.assign(new SiteBuildError(problems.map(x => `brief: ${x}`)), { messages: problems });
   if (!imageDir) throw new Error('imageDir is required (placeholder photos are written there)');
   const vertical = normaliseVertical(brief.vertical || brief.industry);
   // round 8: locale codes are compared in lower case everywhere (pt-BR and pt-br are one locale; R8 found "no text for

@@ -133,6 +133,12 @@ export function countryCode(x) {
 export function checkEmergencyNumber(given, countries, { override = false } = {}) {
   const text = given == null ? '' : String(given).trim();
   if (!text) return null;
+  // round 20: the number is printed as the one to call, so each number must be plain ASCII digits with an optional
+  // leading + (R20: "*101" passed as 101 and the page said "call *101"). Words between numbers ("or", a country name in
+  // brackets) are fine; a number with *, #, a dash, a letter or another script's digits is refused, and an owner
+  // override does not lift it (it is never a diallable emergency number as written)
+  const parts = text.replace(/\([^()\d]*\)/g, ' ').split(/[\s,;/]+/).filter(Boolean);
+  const badFormat = /[*#]/.test(text) || parts.some(x => /[\p{N}+]/u.test(x) && !/^\+?[0-9]+\.?$/.test(x));
   const tokens = [...new Set(text.match(/\d{2,6}/g) || [])];
   const raws = (countries || []).length ? countries : [null];
   const unresolved = [], unknown = [], codes = [];
@@ -147,5 +153,5 @@ export function checkEmergencyNumber(given, countries, { override = false } = {}
   const wrongFor = codes.filter(c => !tokens.some(t => expected[c].includes(t)));
   const unlisted = codes.length ? tokens.filter(t => !listed.has(t)) : [];
   const mismatch = wrongFor.length > 0 || unlisted.length > 0;
-  return { given: text, expected, mismatch, wrongFor, unlisted, unresolved, unknown, override: override === true, blocked: override !== true && (mismatch || unresolved.length > 0 || unknown.length > 0) };
+  return { given: text, expected, mismatch, wrongFor, unlisted, unresolved, unknown, badFormat, override: override === true, blocked: badFormat || (override !== true && (mismatch || unresolved.length > 0 || unknown.length > 0)) };
 }
