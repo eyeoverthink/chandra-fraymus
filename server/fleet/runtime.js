@@ -279,7 +279,8 @@ export function autoRemember(agent, runId, task, result) {
   let subject = runSubjectKey(runId);
   if (!subject && (personal(task) || personal(result))) subject = threadScopeKey(runId);
   if (!subject && (personal(task) || personal(result))) return 0;
-  return autoStoreFromCompletion(agent.id, task, result, { subject, storeResult: !untrusted, detail: saveDetail(runDials.get(runId)) });
+  // round 23: a private run's memories are written sealed
+  return autoStoreFromCompletion(agent.id, sealRunText(runId, task), sealRunText(runId, result), { subject, storeResult: !untrusted, detail: saveDetail(runDials.get(runId)) });
 }
 /** A clinical-policy block: one receipt event (rule id only) and one ledger line. */
 function noteClinicalBlock(runId, agent, direction, rule, where = null) {
@@ -900,10 +901,20 @@ function ensureMessageOriginColumn() {
 // The fixed clinical referrals carry no patient data (only helpline numbers) and are stored as written.
 const deepWith = (fn, v, d = 0) => typeof v === 'string' ? fn(v) : d > 10 || v == null || typeof v !== 'object' ? v
   : Array.isArray(v) ? v.map(x => deepWith(fn, x, d + 1)) : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deepWith(fn, x, d + 1)]));
+// Round 23, last follow-up: tool results too (role 'tool': a JSON result is sealed value by value, so it stays valid JSON), and the
+// run record's error text and the run's memories (sealRunText). Receipts and harness evidence hold hashes only.
+const runSealOf = runId => (runId ? (runSeals.get(runId) || readSeals.get(runId) || null) : null);
+/** `text` sealed with a private run's seal (unchanged for other runs). */
+export function sealRunText(runId, text) {
+  const s = runSealOf(runId);
+  return s && typeof text === 'string' && text ? s.sealText(text) : text;
+}
+const sealJsonText = (s, t) => { try { return JSON.stringify(deepWith(x => s.sealText(x), JSON.parse(t))); } catch { return s.sealText(t); } };
 function sealForStore(runId, msg) {
-  if (!runId || msg.role !== 'assistant') return msg;
-  const s = runSeals.get(runId);
+  if (!runId || (msg.role !== 'assistant' && msg.role !== 'tool')) return msg;
+  const s = runSealOf(runId);
   if (!s) return msg;
+  if (msg.role === 'tool') return typeof msg.content === 'string' ? { ...msg, content: sealJsonText(s, msg.content) } : msg;
   const fixed = typeof msg.content === 'string' && (isEmergencyReferral(msg.content) || isClinicalReferral(msg.content));
   return { ...msg, ...(typeof msg.content === 'string' && !fixed ? { content: s.sealText(msg.content) } : {}), ...(msg.tool_calls ? { tool_calls: deepWith(t => s.sealText(t), msg.tool_calls) } : {}) };
 }
@@ -928,7 +939,9 @@ function addMsg(threadId, runId, msg0) {
 }
 
 const TERMINAL = new Set(['done', 'incomplete', 'error', 'cancelled', 'timeout']);
-function setRun(runId, updates) {
+function setRun(runId, updates0) {
+  // round 23: a private run's error text (a tool error can quote its result) is stored sealed
+  const updates = typeof updates0.error === 'string' ? { ...updates0, error: sealRunText(runId, updates0.error) } : updates0;
   const fields = Object.entries(updates).map(([k]) => `${k} = ?`).join(', ');
   db.prepare(`UPDATE runs SET ${fields}, updated_at = ? WHERE id = ?`)
     .run(...Object.values(updates), now(), runId);
@@ -1472,8 +1485,8 @@ ${body.slice(0, 3000)}` });
       if (toolError) {
         setRun(runId, { status: 'incomplete', error: `tool error not recovered: ${toolError}`.slice(0, 500) });
         broadcastFn('fleet', { type: 'done', runId, status: 'incomplete', error: toolError, harness: { steps: envelope.steps.length, evidence: true } });
-        ledger.record('fleet.tool_error_unrecovered', { agent: agent.id, runId, step, error: toolError.slice(0, 300) }, 'fleet');
-        if (depth === 0) try { recordOutcome({ success: false, summary: `${agent.id} replied after a tool error it did not recover from: ${toolError.slice(0, 200)}` }); } catch (_) {}
+        ledger.record('fleet.tool_error_unrecovered', { agent: agent.id, runId, step, error: sealRunText(runId, toolError.slice(0, 300)) }, 'fleet');
+        if (depth === 0) try { recordOutcome({ success: false, summary: sealRunText(runId, `${agent.id} replied after a tool error it did not recover from: ${toolError.slice(0, 200)}`) }); } catch (_) {}
         return;
       }
       setRun(runId, { status: 'done' });
@@ -2267,7 +2280,7 @@ export function getThread(userId, id) {
   if (!thread) return null;
   // round 23 follow-up: a private run's reply is stored sealed; this read (behind the findings read gate) restores it in memory only
   const messages = db.prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY id').all(id)
-    .map(m => { const tc = m.tool_calls ? JSON.parse(m.tool_calls) : undefined; return m.role === 'assistant' && m.run_id && (runSeals.has(m.run_id) || readSeals.has(m.run_id))
+    .map(m => { const tc = m.tool_calls ? JSON.parse(m.tool_calls) : undefined; return (m.role === 'assistant' || m.role === 'tool') && m.run_id && (runSeals.has(m.run_id) || readSeals.has(m.run_id))
       ? { ...m, content: unsealRunText(m.run_id, m.content), tool_calls: tc && deepWith(t => unsealRunText(m.run_id, t), tc) } : { ...m, tool_calls: tc }; });
   const runs = db.prepare('SELECT * FROM runs WHERE thread_id = ? ORDER BY created_at').all(id).map(r => ({ ...r, modelsUsed: modelCallsForRun(r.id) }));
   // the card shows staff the real recipient and body (the model saw placeholders; see approvalDisplayArgs)
