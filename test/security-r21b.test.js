@@ -208,7 +208,7 @@ test('the shared local identity cannot confirm, unless the install is single-ope
   const root = seed({ ...BASE, 'app.js': wardApp() });
   F.recordScan(root, scanRepo(root, OPTS));
   for (const by of ['local-operator', 'local', 'browser-page-unpaired']) {
-    assert.throws(() => F.confirmInventory(root, { note: GOOD_NOTE, ...bound(root) }, { by, via: 'browser-page-unpaired' }), e => e.status === 403 && /named/.test(e.message), by);
+    assert.throws(() => F.confirmInventory(root, { note: GOOD_NOTE, ...bound(root) }, { by, via: 'browser-page-unpaired' }), e => e.status === 403 && /named/i.test(e.message), by);
   }
   assert.equal(F.hipaaAppFor(root).safeguards[0].status, 'inventory-needs-confirmation');
   const prev = process.env.CHANDRA_SINGLE_OPERATOR;

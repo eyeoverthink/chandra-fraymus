@@ -1729,7 +1729,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   // round 20 (second pass, REVIEW.md ruling 1): which objects are routers comes from the repo's router graph
   const routeObj = (obj) => (graph && graph.isNode(relPath, obj)) || routerVars.has(obj) || ROUTE_OBJ_NAME.test(obj);
   const entryPoint = (pos, kind, state, why, extra = {}) => { if (opts.authEntries) opts.authEntries.push({ file: relPath, line: li.lineOf(pos), kind, state, why, ...extra }); };
-  const unmodelled = (pos, why, kind = 'route') => { entryPoint(pos, kind, 'unmodelled', why); if (opts.authUnmodelled) opts.authUnmodelled.push({ file: relPath, line: li.lineOf(pos), why }); };
+  const unmodelled = (pos, why, kind = 'route', extra = {}) => { entryPoint(pos, kind, 'unmodelled', why, extra); if (opts.authUnmodelled) opts.authUnmodelled.push({ file: relPath, line: li.lineOf(pos), why }); };
   const argsAt = (open) => { const close = matching(flat, open); return close < 0 ? null : { close, args: splitArgs(flat, open + 1, close) }; };
   const txt = (a) => code.slice(a.start, a.end).trim();
   const lineSnippet = (line) => code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200);
@@ -1842,7 +1842,9 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
         const u = kind === 'graphql' ? useAround(sm.index) : null;
         if (u && (u.gates.length || u.status?.state === 'gated')) { entryPoint(sm.index, kind, 'gated', u.gates[0]?.why || u.status.why, { path: u.path }); continue; }
       }
-      unmodelled(sm.index, why, kind);
+      // round 21b (ruling 3): which export this is, so a handler a known route uses (in another file) is dropped from
+      // the inventory as a separate entry: it is part of that route (scanRepo removes it once every file is read)
+      unmodelled(sm.index, why, kind, kind === 'serverless' ? { exportName: /handler/.test(sm[0]) ? 'handler' : 'default' } : {});
     }
   }
   // raw Node servers: http.createServer(handler) with a function literal (or nothing) is a handler no model covers;
@@ -2043,6 +2045,10 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const handlerText = code.slice(r.handler.start, close);
     // round 21 (ruling 3): the handler's RESOLVED body (and the helpers it calls) decides whether it touches patient data
     const hr = resolveHandler(code.slice(r.handler.start, r.handler.end));
+    // round 21b (ruling 3): a handler defined in another file is part of this route: record which export it is
+    if (hr.resolved && hr.file && hr.file !== relPath && opts.handlerExports) {
+      for (const name of ['<default>', 'handler']) if ((model.defs?.get(name) || []).some(d => d.file === hr.file && d.body === hr.body)) opts.handlerExports.add(`${hr.file}|${name === '<default>' ? 'default' : 'handler'}`);
+    }
     const line = li.lineOf(r.pos);
     // round 20 (fifth pass, REVIEW4 ruling 1): every route is an entry in the network-surface inventory
     const entry = (state, why) => entryPoint(r.pos, 'route', state, why, { method: method.toUpperCase(), path: full });
@@ -2084,8 +2090,10 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     if (PUBLIC_BY_DESIGN.test(routePath) && !touchesPhi && !hr.resolved) { unknown(`"${routePath}" looks like a sign-in / health endpoint, but ${hr.why}`); continue; }
     if (PUBLIC_BY_DESIGN.test(routePath) && !touchesPhi) { entry('public', `"${routePath}" is a sign-in / sign-up / health / OAuth endpoint and its resolved handler touches no patient data: public by design`); continue; }
     // 5. the precision checks: listed, never dropped
-    const selfGate = FN_LIT.test(handlerText.trim()) ? gateBehaviour(handlerText) : null;
-    if (selfGate) { entry('gated', `the handler checks the caller itself: ${selfGate}`); ls(`the handler checks the caller itself: ${selfGate}`); continue; }
+    // round 21b (ruling 3): the RESOLVED handler body decides, wherever it is defined (a function literal is its own body)
+    const selfGate = FN_LIT.test(handlerText.trim()) ? gateBehaviour(handlerText) : hr.resolved ? gateBehaviour(hr.body) : null;
+    const selfWho = hr.file && hr.file !== relPath ? `the route handler ${code.slice(r.handler.start, r.handler.end).trim().slice(0, 40)} (${hr.file})` : 'the handler';
+    if (selfGate) { entry('gated', `${selfWho} checks the caller itself: ${selfGate}`); ls(`${selfWho} checks the caller itself: ${selfGate}`); continue; }
     if (PUBLIC_PATH.test(routePath) && !touchesPhi) { if (hr.resolved) entry('public', `the path "${routePath}" looks public by its name`); else { entry('unknown', `the path "${routePath}" looks public by its name, but ${hr.why}`); if (opts.authUnknown) opts.authUnknown.push({ file: relPath, line, method: method.toUpperCase(), path: full, why: hr.why }); } ls(`the path "${routePath}" looks public by its name (login, webhook, health, token, status ...): confirm it is meant to be anonymous`, decoyNote + mountNote); continue; }
     if (!isRead && captchaGated.has(`${method} ${routePath}`) && !/:[A-Za-z_]/.test(routePath)) { entry('public', 'a public form behind a captcha'); ls(`${method.toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path`); continue; }
     // a captcha stops bots, not strangers: a write to ONE resource (`/:id/email`) is not a public form (heldout2 V5)
