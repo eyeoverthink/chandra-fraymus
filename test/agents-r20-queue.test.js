@@ -127,12 +127,21 @@ test('r20 queue (review): the customer cap reads the database, survives a restar
   const capped = fleet.moneyApprovalCapped('support.refund', { runId: r.runId, threadId: r.threadId });
   assert.ok(capped && capped.scope === 'customer', JSON.stringify(capped));
   // anonymous customers: 10 pending per channel, across threads
-  for (let i = 0; i < 10; i++) db.prepare("INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at, cap_key) VALUES (?, 'fake-run', ?, 'local', ?, 'support.refund', '{}', 'pending', ?, 'anon:customer')").run('anon-' + i, 'th-anon-' + i, 'anon-' + i, Date.now());
+  for (let i = 0; i < 10; i++) db.prepare("INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at, cap_key) VALUES (?, 'fake-run', ?, 'local', ?, 'support.refund', '{}', 'pending', ?, 'anon')").run('anon-' + i, 'th-anon-' + i, 'anon-' + i, Date.now());
   const anonKey = fleet.approvalCapKey({ runId: 'no-such-run', threadId: 'th-anon-new' });
-  assert.match(anonKey, /^anon:/);
+  assert.equal(anonKey, 'anon');
   const anon = fleet.moneyApprovalCapped('support.refund', { runId: 'no-such-run', threadId: 'th-anon-new', channel: 'customer' });
   assert.ok(anon && anon.scope === 'anonymous channel', JSON.stringify(anon));
   // a database error refuses the money action
   const broken = fleet.moneyApprovalCapped('support.refund', { runId: r.runId, threadId: { not: 'a string' } });
   assert.ok(broken && broken.scope === 'error', JSON.stringify(broken));
+});
+
+test('r20 queue (review 2): one anonymous bucket per channel whatever the origin of the last line', () => {
+  db.prepare("DELETE FROM approvals WHERE cap_key LIKE 'anon%'").run();
+  for (let i = 0; i < 10; i++) db.prepare("INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at, cap_key) VALUES (?, 'fake-run', ?, 'local', ?, 'support.refund', '{}', 'pending', ?, ?)").run('anon2-' + i, 'th-anon2-' + i, 'anon2-' + i, Date.now(), fleet.approvalCapKey({ runId: null, threadId: null }));
+  for (const ctx of [{ runId: 'none', threadId: 'th-x1' }, { runId: null, threadId: null }, { runId: 'none', threadId: 'th-x2', channel: 'Relayed ' }]) {
+    const c = fleet.moneyApprovalCapped('support.refund', ctx);
+    assert.ok(c && c.scope === 'anonymous channel', JSON.stringify(ctx) + ' ' + JSON.stringify(c));
+  }
 });

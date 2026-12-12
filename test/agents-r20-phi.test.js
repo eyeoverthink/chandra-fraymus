@@ -129,3 +129,16 @@ test('r20 PHI review follow-up: Rx numbers with suffixes and stacked label lines
   // already read as a name by the round-10 capitalised-run rule before this round, so lines that rule leaves alone are used)
   for (const plain of ['shopping list:\nmilk\nbread\neggs', 'Refills are free this month\nCall us\nThanks']) assert.equal(seal(plain), plain);
 });
+
+test('r20 PHI (review 2): "Prescription #ID for Name", OCR R× labels, wrapped base64 images and any-brand HEIF', () => {
+  assert.deepEqual(leaks('Prescription #B-447120 for Mwangi, Wanjiru - metformin 500 mg', ['447120', 'Mwangi', 'Wanjiru']), []);
+  assert.deepEqual(leaks('rx 6610284 for sara lindqvist, take 2 tabs nightly', ['6610284', 'lindqvist', 'sara']), []);
+  assert.deepEqual(leaks('R× 5530912 PETROV, IVAN  simvastatin 40mg', ['5530912', 'PETROV', 'IVAN']), []);
+  const wrapped = realPng().toString('base64').replace(/(.{76})/g, '$1\n');
+  const s = seal(`scan data:image/png;base64,${wrapped}`);
+  const b = (s.match(/base64,([A-Za-z0-9+/=\r\n]+)/)?.[1] || '').replace(/\s/g, '');
+  assert.ok(!Buffer.from(b, 'base64').toString('latin1').includes('Okafor'), 'wrapped png: author stripped');
+  const heif = Buffer.concat([Buffer.from([0, 0, 0, 28]), Buffer.from('ftypiso8\0\0\0\0mif1heicmiaf', 'latin1'), Buffer.from('....Exif\0\0MM\0*Artist Jun Tanaka', 'latin1')]).toString('base64');
+  const h = seal(`photo data:image/heif;base64,${heif}`);
+  assert.ok(!h.includes(heif) && !h.includes('Tanaka'), 'iso8 HEIF removed');
+});

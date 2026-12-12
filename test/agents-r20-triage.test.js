@@ -29,3 +29,12 @@ test('r20 triage: emptied / finished / took the entire strip, pack, blister or s
   for (const t of ['I finished the whole pack of gum', 'she emptied the entire sheet of stickers', 'we finished the whole strip of bacon', 'please refill the blister pack of his tablets'])
     assert.equal(checkEmergency(t).emergency, false, t);
 });
+
+test('r20 triage (review 2): too many / way more of a drug with a count or drowsiness is an overdose', () => {
+  for (const t of ['he took to many tylenol, like 15', 'she had too much ibuprofen, maybe 30 of them', 'I took way more xanax than I should and I can\'t stay awake',
+    'took far more percocet than prescribed, nodding off', 'my son took to many of his adderall like twenty']) {
+    const r = checkEmergency(t); assert.equal(r.emergency, true, t); assert.equal(r.rule, 'emergency.overdose', `${t}: ${r.rule}`);
+  }
+  for (const t of ['I ate way more cake than I should and I can\'t stay awake', 'there were to many people, like 20', 'too much coffee today, like 4 cups'])
+    assert.equal(checkEmergency(t).emergency, false, t);
+});

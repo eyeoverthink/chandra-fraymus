@@ -869,8 +869,8 @@ export function detectPhi(text, opts = {}) {
 // for digits ("(S55) 2l2-9876"), and image metadata pasted as text (an exiftool dump, XMP properties). phi mode only.
 const R20_EMAIL = /(?<![\p{L}\p{N}._%+-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}\s*(?:@|\(at\)|\[at\])\s*[A-Za-z0-9-]{1,63}(?:\s*(?:\.|\(dot\)|\[dot\])\s*[A-Za-z]{2,24}){1,3}(?![\p{L}\p{N}])/gu;
 // round 20 review: the Rx label word may stand alone ("RX 0048213-07") and the number may carry a fill suffix ("-07", "/02")
-const R20_RX_NUM = /(?<![\p{L}])(?:rx|r\/x|prescription|script)\s*(?:#|no\.?|nr\.?|number|num\.?)?\s*[:.]?\s*([A-Za-z]{0,3}\d{4,14}(?:\s?[-\/]\s?\d{1,4})?)(?![\p{N}])/giu;
-const R20_RX_CTX = /(?<![\p{L}])(?:rx\s*(?:#|no\.?|number|:)|r\/x|qty|quantity|refills?|sig\s*:|disp(?:ense[d]?)?\s*[:#]|prescriber|pharmacy|pharmacist|\bndc\b)/iu;
+const R20_RX_NUM = /(?<![\p{L}])(?:rx|r\/x|r×|r ×|prescription|script)\s*(?:#|no\.?|nr\.?|number|num\.?)?\s*[:.]?\s*([A-Za-z]{0,3}-?\d{4,14}(?:\s?[-\/]\s?\d{1,4})?)(?![\p{N}])/giu;
+const R20_RX_CTX = /(?<![\p{L}])(?:rx\s*(?:#|no\.?|number|:)|r\/x|r×|r[x×]\s+\d|prescription\s*#|qty|quantity|refills?|sig\s*:|disp(?:ense[d]?)?\s*[:#]|prescriber|pharmacy|pharmacist|\bndc\b)/iu;
 const R20_CAPS_NAME = /(?<![\p{L}\p{N}])(\p{Lu}[\p{Lu}'’-]{1,30}),\s*(\p{Lu}[\p{Lu}'’-]{1,30})(?:\s+\p{Lu}\.?(?![\p{L}]))?/gu;
 const R20_PRESCRIBER = /(?<![\p{L}])(?:[Dd][Rr]\.?|[Dd]octor|[Pp]rescriber\s*:?|[Pp]rescribed\s+by\s*:?|MD\s*:)\s+((?:\p{Lu}\.\s?){0,3}\p{Lu}[\p{L}'’-]+(?:\s+\p{Lu}[\p{L}'’-]+)?)/gu;
 const R20_DRUG_DOSE = /(?<![\p{L}])\p{L}[\p{L}-]{2,30}\s+\d+(?:\.\d+)?\s?(?:mg|mcg|µg|g|ml|units?|iu|meq|%)(?:\s?(?:tab(?:let)?s?|cap(?:sule)?s?|er|xr|sr|dr|odt))?(?![\p{L}])/giu;
@@ -883,7 +883,7 @@ const R20_META_LINE = /(?<![\p{L}])(artist|author|creator|by-?line|copyright(?:\
 const R20_XMP_ATTR = /\b(?:dc|exif|exifEX|aux|tiff|photoshop|xmp|Iptc4xmpCore|xmpRights)\s*:\s*(creator|description|title|subject|rights|GPS\w+|SerialNumber|BodySerialNumber|LensSerialNumber|OwnerName|CameraOwnerName|Artist|Copyright|ImageDescription|UserComment|Credit|City|State|Country|Location|Headline|CaptionWriter)\s*=\s*"([^"]{1,300})"/g;
 const R20_XMP_ELEM = /<((?:dc|exif|exifEX|aux|tiff|photoshop|Iptc4xmpCore|xmpRights):(?:creator|description|title|subject|rights|GPS\w+|SerialNumber|BodySerialNumber|LensSerialNumber|OwnerName|CameraOwnerName|Artist|Copyright|ImageDescription|UserComment|Credit|City|State|Country|Location|Headline))\b[^>]{0,200}>([\s\S]{1,2000}?)<\/\1>/g;
 const r20MetaType = label => /artist|author|creator|by-?line|owner|copyright|credit|caption\s?writer/i.test(label) ? 'NAME' : /gps|location|city|state|country/i.test(label) ? 'ADDRESS' : 'META';
-const R20_STACK_CTX = /(?<![\p{L}])(?:rx|r\/x|pharmacy|pharmacie|farmacia|apotheke|qty|quantity|refills?|sig\s*:|ndc|prescriber)(?![\p{L}])/iu;
+const R20_STACK_CTX = /(?<![\p{L}])(?:rx|r\/x|r×|pharmacy|pharmacie|farmacia|apotheke|qty|quantity|refills?|sig\s*:|ndc|prescriber)(?![\p{L}])/iu;
 const R20_STACK_NOT = /(?<![\p{L}])(?:take|tablet|tablets|capsule|capsules|daily|twice|mouth|food|water|dr|doctor|md|do|not|use|before|after|by|exp|expires|discard|store|keep|warning|caution|generic|brand|for|with|the|and)(?![\p{L}])/iu;
 function r20Spans(s, mode) {
   if (mode !== 'phi') return [];
@@ -892,7 +892,18 @@ function r20Spans(s, mode) {
   const group = (m, i, type, extra) => { const v = m[i]; if (!v) return; const st = m.index + m[0].lastIndexOf(v); push(st, st + v.length, type, extra); };
   if (/@|\(at\)|\[at\]/.test(s)) for (const m of s.matchAll(R20_EMAIL)) if (/\s|\(|\[/.test(m[0])) push(m.index, m.index + m[0].length, 'EMAIL');
   const rx = R20_RX_CTX.test(s);
-  for (const m of s.matchAll(R20_RX_NUM)) group(m, 1, 'MRN');
+  for (const m of s.matchAll(R20_RX_NUM)) {
+    group(m, 1, 'MRN');
+    // REVIEW2: "Prescription #A-339201 for Okafor, Chidi", "rx 5520193 for tom baker, take ...": the name after "for" is the patient
+    const after = s.slice(m.index + m[0].length, m.index + m[0].length + 80);
+    const f = /^\s+for\s+((?:\p{L}[\p{L}'’.-]*)(?:(?:,\s*|\s+)\p{L}[\p{L}'’.-]*){0,2})/u.exec(after);
+    if (f) {
+      let keep = '';
+      for (const part of f[1].split(/(,\s*|\s+)/)) { if (/^(?:,\s*|\s+)$/.test(part)) { keep += part; continue; } if (R20_STACK_NOT.test(part) || COMMON.has(part.toLowerCase())) break; keep += part; }
+      keep = keep.replace(/[,\s]+$/, '');
+      if (keep.length >= 2) { const st = m.index + m[0].length + f[0].indexOf(f[1]); push(st, st + keep.length, 'NAME', { positional: true }); }
+    }
+  }
   // a STACKED label (OCR of a pharmacy label: surname, first name, Rx number on separate lines): near a line with Rx / Pharmacy /
   // Qty / Refills, a short line of one to three capitalised words with no digits and no label word is a name line
   if (s.includes('\n') && R20_STACK_CTX.test(s)) {
@@ -1008,10 +1019,11 @@ function stripGif(buf) {
   }
   return Buffer.concat(keep);
 }
-const HEIF_BRANDS = /^(?:heic|heix|hevc|hevx|heim|heis|mif1|msf1|heif|avif|avis)$/;
+
 export function stripImageMetadata(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 8) return null;
-  if (buf.length >= 12 && buf.toString('latin1', 4, 8) === 'ftyp' && HEIF_BRANDS.test(buf.toString('latin1', 8, 12))) return { refused: 'HEIC / HEIF image' };
+  // REVIEW2: any ISO-BMFF image (an ftyp box, whatever its major brand: heic, mif1, iso8, avif ...) is treated as HEIF
+  if (buf.length >= 12 && buf.toString('latin1', 4, 8) === 'ftyp') return { refused: 'HEIC / HEIF image' };
   if (buf.length >= 16 && ((buf.toString('latin1', 0, 2) === 'II' && buf.readUInt16LE(2) === 42) || (buf.toString('latin1', 0, 2) === 'MM' && buf.readUInt16BE(2) === 42))) return stripTiff(buf) || { refused: 'unreadable TIFF image' };
   if (/^GIF8[79]a$/.test(buf.toString('latin1', 0, 6)) && buf.length >= 13) return stripGif(buf);
   if (buf.subarray(0, 8).equals(PNG_SIG)) {
@@ -1333,7 +1345,9 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
   // round 19 (r19-agent.md §C): a base64 attachment (FHIR Attachment.data, a data: URI, a pasted blob) that decodes to text
   // (plain text, JSON, HL7, XML) is decoded, sealed inside with the same session, and put back as base64 of the sealed text, so the
   // payload keeps its shape and no identifier rides through encoded. Binary (an image, a key) is left as it is. Two levels deep (nested base64), base64url included.
-  const sealEmbedded = (s, depth) => {
+  const sealEmbedded = (s0, depth) => {
+    // REVIEW2: a line-wrapped (MIME, 76-column) base64 image data URL is joined first, so the image is recognised and stripped
+    const s = depth === 0 && /data:image\//i.test(s0) ? s0.replace(/(data:image\/[\w.+-]+;base64,)([A-Za-z0-9+/=]+(?:[ \t]*\r?\n[ \t]*[A-Za-z0-9+/=]+)+)/g, (m, p, b) => p + b.replace(/\s+/g, '')) : s0;
     // nested base64 (a base64 JSON whose field is base64 again) is followed two levels deep, no further
     if (depth > 1 || s.length < 24 || !/[A-Za-z0-9+/_\-]{24}/.test(s)) return s;
     let n = 0;

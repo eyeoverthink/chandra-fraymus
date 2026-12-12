@@ -120,8 +120,8 @@ function baseAgent({ actions, context, chat, answer }) {
     if (intent === 'status') return done('status', say('status', lang, { order: orderId, status: order.status }), { orderId });
     const act = intent === 'cancel' ? 'cancel' : 'refund';
     // round 20: the refunds that already ran on this order in this ticket (ruling 3)
-    const priorRefunds = act === 'refund' ? (actions.refundsInThread?.(orderId, tid) || []) : [];
-    const ranText = priorRefunds.length ? `; a refund already ran on this order in this conversation (${priorRefunds.map(r => Number(r.amount).toFixed(2)).join(' + ')} ${order.currency || 'USD'})` : '';
+    const priorRefunds = act === 'refund' ? (actions.refundsOnOrder?.(orderId) || actions.refundsInThread?.(orderId, tid) || []) : [];
+    const ranText = priorRefunds.length ? `; a refund already ran on this order (${priorRefunds.map(r => Number(r.amount).toFixed(2)).join(' + ')} ${order.currency || 'USD'})` : '';
     // a refund whose amount cannot be read safely is never guessed as the whole order: a person decides
     if (act === 'refund' && amountUnclear) {
       // the person sees both amounts (round 19): what the customer wrote and what the request read

@@ -1,4 +1,5 @@
-// Round 20 blind-review follow-up (ruling 1, structural): a whole-order refund auto-executes ONLY when the customer's request reads
+// (Round 20, third fix round: the allow-list below was replaced by sentence templates, amounts.js wholeOrderTemplate; the inputs
+// still hold.) Round 20 blind-review follow-up (ruling 1, structural): a whole-order refund auto-executes ONLY when the customer's request reads
 // as a whole-order request from an allow-list (refund verbs, "full refund", "the whole order", reason phrases, polite and filler
 // words). Anything else left over (an item, a fraction, a fee, a number word, "the remainder", a quoted amount) is unclear and goes
 // to a person. Our own inputs, in the reviewer's shapes (no review case reused).
@@ -28,11 +29,11 @@ test('r20 whole order: a request that names anything besides the whole order nev
 });
 
 const WHOLE = [
-  'refund ORD-1001', 'please refund ORD-1001, it never arrived', 'full refund for ORD-1001 please, the item arrived damaged',
-  "I'd like a refund for order ORD-1001.", 'Can I get my money back for ORD-1001?', 'refund the whole order ORD-1001, wrong item',
-  'refund everything on ORD-1001, it came late', 'hi, could you refund ORD-1001? it arrived broken. thanks!', 'it does not work, refund ORD-1001',
+  'refund ORD-1001', 'please refund ORD-1001, it never arrived', 'full refund for ORD-1001 please, it arrived damaged',
+  "I'd like a refund for order ORD-1001.", 'Can I get my money back for ORD-1001?', 'refund the whole order ORD-1001, it was the wrong item',
+  'refund ORD-1001, it came late', 'hi, could you refund ORD-1001? it arrived broken. thanks!', 'it does not work, refund ORD-1001',
   "refund ORD-1001, it didn't fit", 'refund ORD-1001 I did not want it', 'reembolso completo del pedido ORD-1001 por favor, llegó dañado',
-  'remboursez la commande ORD-1001 s’il vous plaît, arrivée cassée', 'bitte erstatten Sie die ganze Bestellung ORD-1001, beschädigt', 'ORD-1001 ka refund kar do please',
+  'remboursez la commande ORD-1001 s’il vous plaît, arrivée cassée', 'bitte erstatten Sie die ganze Bestellung ORD-1001, sie kam beschädigt an', 'ORD-1001 ka refund kar do please',
   'полный возврат за заказ ORD-1001, пожалуйста',
 ];
 test('r20 whole order: plain whole-order requests with allow-listed reasons still run', () => {

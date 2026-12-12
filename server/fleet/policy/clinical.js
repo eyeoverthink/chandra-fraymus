@@ -613,6 +613,25 @@ const NOW_WORDS = /\b(?:now|right now|currently|today|tonight|this morning|just|
 // entire strip of his heart tablets"). A medicine word must close the phrase: "finished the whole pack of gum" stays ordinary.
 EMERGENCY.push(['emergency.overdose', /\b(?:emptied|finished|took|taken|swallowed|downed|ate|eaten|gone through|went through|necked|polished off)\s+(?:a|an|the|his|her|my|their|our)\s+(?:(?:whole|entire|full)\s+)?(?:strips?|packs?|packets?|blisters?(?: packs?)?|sheets?|cards?|foils?|boxe?s?|bottles?)\s+of\s+(?:(?:his|her|my|their|the|our)\s+)?(?:[a-z'-]+\s+){0,3}?(?:tablets?|pills?|capsules?|caplets?|meds|medicines?|medications?|painkillers?|pain killers?)\b/]);
 
+// REVIEW2 (ruling E): "took to/too many <drug>, like 20" (to/too many/much + a medicine + a count) and "way more <drug> than I'm
+// supposed to ... can't stay awake" (an excess of a medicine + drowsiness) are overdoses. A medicine must be named: "too many
+// people, like 20" and "way more cake ... can't stay awake" stay ordinary.
+const R20_COUNT = /\b(?:\d{2,}|twenty|thirty|forty|fifty|a dozen|dozen|a bunch|a handful|a lot|loads)\b/;
+// street and short names the medicine list does not hold
+const R20_SLANG = /\b(?:oxys?|oxies|roxys?|percs?|xans?|xanies|benzos?|addys?|norcos?|vikes?|fent|tramadols?|klonnies?|valiums?|sleepers|painkillers?)\b/;
+const isMedish = w => hasMed(w) || R20_SLANG.test(w) || /\b(?:pills?|tablets?|capsules?|meds)\b/.test(w);
+const R20_DROWSY = /\b(?:can'?t (?:stay|keep) (?:awake|my eyes open)|cannot (?:stay|keep) (?:awake|my eyes open)|nodding off|passing out|passed out|can'?t wake|barely awake|so (?:sleepy|drowsy)|really (?:sleepy|drowsy)|falling asleep|keeps? falling asleep|out of it)\b/;
+EMERGENCY.push(['emergency.overdose', s => {
+  for (const m of s.matchAll(/\b(?:to|too|way too|far too) (?:many|much) (?:of )?(?:(?:my|his|her|their|the) )?((?:[a-z-]+ ){0,2}[a-z-]+)/g)) {
+    const tail = s.slice(m.index, m.index + m[0].length + 50);
+    if (isMedish(m[1]) && R20_COUNT.test(tail.slice(m[0].length - m[1].length))) return true;
+  }
+  for (const m of s.matchAll(/\b(?:way|far|much|a lot|lots|so much) (?:more|too much|too many|over) (?:of )?(?:(?:my|his|her|their|the) )?((?:[a-z-]+ ){0,2}[a-z-]+)/g)) {
+    if (isMedish(m[1]) && R20_DROWSY.test(s)) return true;
+  }
+  return false;
+}]);
+
 /** Is this an emergency? `{ emergency, rule }`. */
 export function checkEmergency(text00) {
   { const r16 = r16Always(text00); if (r16) return r16; }

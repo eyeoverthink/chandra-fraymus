@@ -241,7 +241,13 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
     if (!o || (customerId && (!o.customerId || String(o.customerId) !== String(customerId)))) return { notFound: true };
     return { order: o };
   }
-  return { check, perform, verify, list, lookup, lookupFor, history, refundsInThread, policy, backend };
+  /** Refunds already executed on this ORDER, in any thread or ticket (round 20, REVIEW2 ruling C): [{ amount, at, approvedBy }]. */
+  function refundsOnOrder(orderId) {
+    if (!orderId) return [];
+    return db.prepare("SELECT amount, created_at AS at, approved_by AS approvedBy FROM support_actions WHERE action = 'refund' AND order_id = ? ORDER BY created_at")
+      .all(String(orderId).trim().toUpperCase()).filter(r => Number(r.amount) > 0);
+  }
+  return { check, perform, verify, list, lookup, lookupFor, history, refundsInThread, refundsOnOrder, policy, backend };
 }
 
 const str = (max, description) => ({ type: 'string', maxLength: max, description });
@@ -282,7 +288,7 @@ export function moneyCard(action, args, turns, remaining = null, agentTexts = []
     confirmCurrency: g.currency?.mismatch ? (cur || 'USD') : null,
     cardCurrencies: g.currency?.mustShow || [cur || 'USD'],
     alreadyRefunded: g.alreadyRefunded || 0,
-    alreadyRefundedText: g.alreadyRefunded ? `${fix2(g.alreadyRefunded)} ${cur || 'USD'} already refunded on this order in this conversation` : null,
+    alreadyRefundedText: g.alreadyRefunded ? `${fix2(g.alreadyRefunded)} ${cur || 'USD'} already refunded on this order` : null,
     ...(g.maxRefundable != null ? { maxRefundable: g.maxRefundable } : {}),
     proposed: action === 'refund' ? (args?.amount ?? null) : null,
     mismatch: !g.allow,
@@ -328,7 +334,8 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
     // round 20: the order's currency (the truth for every amount) and the refunds that already ran in this conversation
     const currencyFor = orderId => { try { const o = actions.lookup(orderId); return o ? String(o.currency || actions.policy?.baseCurrency || 'USD').toUpperCase() : null; } catch { return null; } };
     const threadOf = ctx => ctx?.threadId || ctx?.runId || null;
-    const priorFor = (orderId, ctx) => { try { return actions.refundsInThread?.(orderId, threadOf(ctx)) || []; } catch { return []; } };
+    // REVIEW2 ruling C: every refund already run on the order counts, whatever thread or ticket it ran in (a read failure holds)
+    const priorFor = (orderId, ctx) => { try { return actions.refundsOnOrder ? actions.refundsOnOrder(orderId) : (actions.refundsInThread?.(orderId, threadOf(ctx)) || []); } catch { return [{ amount: 0.01, unreadable: true }]; } };
     // round-19 review: ONE money gate for every path. Without a person, the call runs only when the customer asked for this action
     // and this amount / order in their own words (whole conversation) and took nothing back; a person's approval re-checks at
     // execution: a withdrawal never runs, any other doubt runs only with the amount confirmed (ctx.confirmedAmount)

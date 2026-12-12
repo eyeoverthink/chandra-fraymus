@@ -341,16 +341,15 @@ function ensureApprovalCapColumn() {
   if (cols.length && !cols.includes('cap_key')) db.exec('ALTER TABLE approvals ADD COLUMN cap_key TEXT');
   approvalCapCol = true;
 }
-/** 'subj:<stored subject>' | 'anon:<channel>' for a call's run and thread (throws on a database error). */
+/** 'subj:<stored subject>' | 'anon' for a call's run and thread (throws on a database error). */
 export function approvalCapKey(ctx = {}) {
   let subj = null;
   if (ctx.runId) subj = db.prepare('SELECT subject FROM runs WHERE id = ?').get(String(ctx.runId))?.subject || null;
   if (!subj && ctx.threadId) subj = db.prepare('SELECT subject FROM runs WHERE thread_id = ? AND subject IS NOT NULL ORDER BY created_at DESC LIMIT 1').get(ctx.threadId)?.subject || null;
   if (!subj) { const sid = subjectIdFor(ctx.runId); if (sid) subj = subjectKey({ id: sid }) || 'id:' + createHash('sha256').update(sid).digest('hex').slice(0, 24); }
   if (subj) return 'subj:' + String(subj).slice(0, 120);
-  let channel = ctx.channel ? String(ctx.channel) : null;
-  if (!channel && ctx.threadId && ensureMessageOriginColumn()) channel = db.prepare("SELECT origin FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(ctx.threadId)?.origin || null;
-  return 'anon:' + String(channel || 'unknown').slice(0, 40);
+  // REVIEW2 ruling D: ONE anonymous bucket, whatever the origin of the thread's lines or a caller's channel spelling
+  return 'anon';
 }
 /** null when the money call may be queued, else { scope, pending, cap, message, subjectSha }. Non-money tools are never capped.
  *  A database error refuses the money action (fail closed). */
@@ -365,8 +364,11 @@ export function moneyApprovalCapped(toolName, ctx = {}) {
     }
     const key = approvalCapKey(ctx);
     const sid = subjectIdFor(ctx.runId);
-    const n = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending' AND (cap_key = ? OR (? IS NOT NULL AND subject_id = ?))").get(key, sid, sid).n;
-    const anon = key.startsWith('anon:');
+    const anon = key === 'anon';
+    // anonymous: every pending money row with no identity counts (older rows written before cap_key, and older 'anon:<origin>' keys)
+    const n = anon
+      ? db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending' AND (cap_key = 'anon' OR cap_key LIKE 'anon:%' OR (cap_key IS NULL AND subject_id IS NULL AND (tool LIKE 'support.refund%' OR tool LIKE 'support.cancel%')))").get().n
+      : db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending' AND (cap_key = ? OR (? IS NOT NULL AND subject_id = ?))").get(key, sid, sid).n;
     const cap = anon ? APPROVAL_CAP_ANON_CHANNEL : APPROVAL_CAP_SUBJECT;
     if (n >= cap) return { scope: anon ? 'anonymous channel' : 'customer', pending: n, cap, subjectSha: createHash('sha256').update(key).digest('hex').slice(0, 16), capKey: key,
       message: full(n, cap, anon ? 'this channel (customers who are not signed in)' : 'this customer') };

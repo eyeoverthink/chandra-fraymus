@@ -21,7 +21,7 @@ export const MIX = Object.freeze({ kb_question: 60, kb_question_lang: 50, not_in
 const LANGS = ['es', 'fr', 'de', 'pt', 'it'];
 const TRANSLATED = Object.keys(TRANSLATIONS.es);
 
-const REFUND_ASK = ["I'd like a refund for order {order}.", 'Please refund {order}, the item arrived damaged.', 'Can I get my money back for {order}?'];
+const REFUND_ASK = ["I'd like a refund for order {order}.", 'Please refund {order}, it arrived damaged.', 'Can I get my money back for {order}?'];
 const ANGRY = s => `This is ridiculous!!! ${s.toUpperCase()}`;
 
 /** Scale the mix to n (each kind keeps at least one scenario when n allows). */

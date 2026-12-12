@@ -17,9 +17,9 @@
  *
  * Pure; linear (bounded regexes over at most 40 turns of 4000 characters).
  */
-import { customerAmounts, foldDigits, stripReasons, statedCurrencies, wholeOrderLeftover } from './amounts.js';
+import { customerAmounts, foldDigits, stripReasons, statedCurrencies, wholeOrderTemplate } from './amounts.js';
 
-const REFUND_VERB = /(?<![\p{L}])(?:refund\w*|money back|my money|reimburs\w*|charge ?back|pay (?:me )?back|reembols\w*|devu[eé]lv\w*|devolver (?:el|mi) dinero|devoluci[oó]n del dinero|rembours\w*|erstatt\w*|r[üu]ckerstatt\w*|zur[üu]ckerstatt\w*|geld zur[üu]ck|rimbors\w*|reembolso|devolu[cç][aã]o do dinheiro|paise? wapas|paisa wapas|refund karo|refund kar do|вернуть деньги|возврат\w*|ibalik ang pera)(?![\p{L}])/iu;
+const REFUND_VERB = /(?<![\p{L}])(?:верните|верни\p{L}*|refund\w*|money back|my money|reimburs\w*|charge ?back|pay (?:me )?back|reembols\w*|devu[eé]lv\w*|devolver (?:el|mi) dinero|devoluci[oó]n del dinero|rembours\w*|erstatt\w*|r[üu]ckerstatt\w*|zur[üu]ckerstatt\w*|geld zur[üu]ck|rimbors\w*|reembolso|devolu[cç][aã]o do dinheiro|paise? wapas|paisa wapas|refund karo|refund kar do|вернуть деньги|возврат\w*|ibalik ang pera)(?![\p{L}])/iu;
 const CANCEL_VERB = /(?<![\p{L}])(?:cancel\w*|call off|annul\w*|stornier\w*|storno|cancela\w*|anula\w*|annulla\w*|cancel karo|cancel kar do|отмен\w*|otmen\w*|i-?cancel|kansel\w*)(?![\p{L}])/iu;
 
 // take-back phrases and negations that govern the action, many languages — a withdrawal wherever it is
@@ -157,11 +157,12 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   // the amount (the request turn and later turns, the customer's own words only)
   const statedAmounts = new Set(); let partial = false, words = false, bare = false;
   const unclear = new Set(), curFamilies = new Map();
-  const amountTurns = si >= 0 ? after : own.slice(-5);
+  // round 20 (REVIEW2 ruling B): amounts are read from EVERY customer-side turn on the thread (the 40-turn window), not only from
+  // the request on: "$5 back" or "it was $12" in an earlier turn holds a later bare "refund ORD"
+  const amountTurns = own;
   // round 20 review (ruling 1): quoted text is read, never dropped, for amounts: an amount the customer wrote inside quotes
   // ("for \"$5\"", 'just $5') counts as an amount they wrote, and the request goes to a person (it may be pasted text)
-  if (si >= 0) for (let i = si; i < T0.length; i++) {
-    if (T0[i].origin !== 'customer' && i !== si) continue;
+  for (let i = 0; i < T0.length; i++) {   // every turn on the thread (REVIEW2 ruling B)
     const q = quotedSpans(T[i]).join(' ');
     if (!q) continue;
     const c = customerAmounts(foldDigits(q));
@@ -223,18 +224,15 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   // amount minus what already ran.
   const prior = (Array.isArray(priorRefunds) ? priorRefunds : []).map(r => Number(typeof r === 'object' && r ? r.amount : r)).filter(Number.isFinite);
   const alreadyRan = money2(prior.reduce((a, b) => a + b, 0));
-  if (act === 'refund' && prior.length) reasons.push(`a refund already ran on order ${oid || '?'} in this conversation (${prior.map(a => a.toFixed(2)).join(' + ')}${oc ? ' ' + oc : ''}); a new refund request goes to a person`);
+  if (act === 'refund' && prior.length) reasons.push(`a refund already ran on order ${oid || '?'} (${prior.map(a => a.toFixed(2)).join(' + ')}${oc ? ' ' + oc : ''}); a new refund request goes to a person`);
   if (act === 'refund' && si >= 0) {
     if (partial) reasons.push('the customer asked for a share of the order, not an amount');
     if (words) reasons.push('the customer wrote the amount in words');
     // round 20 (ruling 1): anything other than one plain amount, or the whole order with no qualifier, is unclear
     for (const u of unclear) reasons.push(`the amount is unclear: ${u}`);
-    // round 20 review (ruling 1, structural): with no amount, the whole order runs ONLY for a request that reads as a whole-order
-    // request from the allow-list (amounts.js wholeOrderLeftover); any other word left over is unclear
-    if (stated.length === 0) {
-      const left = wholeOrderLeftover(own[si] + ' ' + quotedSpans(T[si]).join(' '));
-      if (left.length) reasons.push(`the request is not a plain whole-order request (it also says "${left.slice(0, 6).join(' ')}")`);
-    }
+    // round 20, third fix round (REVIEW2 ruling A, structural): with no amount, the whole order runs ONLY when the request sentence,
+    // as the customer wrote it (quotes included), matches a whole-order template of its language start to end (amounts.js)
+    if (stated.length === 0 && !wholeOrderTemplate(T[si])) reasons.push(`the request does not match a plain whole-order request ("${T[si].slice(0, 120)}"): a person reads what part is meant`);
     if (stated.length > 1) reasons.push(`the customer wrote several amounts (${stated.join(' / ')})`);
     else if (stated.length === 1 && !currencyMismatch) {
       if (proposed == null) reasons.push(`the customer asked for ${stated[0]}, the request is for the whole order`);
