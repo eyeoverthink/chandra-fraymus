@@ -88,6 +88,21 @@ test('r23 pipeline: attachments are sealed and kept, never dropped; one that can
   assert.equal(t.status, 'needs_person'); assert.match(t.note, /attachment/i);
 });
 
+test('r23 pipeline: a phone relay goes through the same pipeline; a relayed line never runs money', async () => {
+  // the phone's relay path (server/phone/mcp.js defaultStartRun -> startGuardedRun with untrustedInput)
+  const r = await h.fleet.startGuardedRun('local', 'r23-store', '[voicemail] my SSN is 123-45-6789, refund ORD-6013 please', undefined, { untrustedInput: 'phone.ask relayed content' });
+  const g = guardRows(r.threadId)[0];
+  assert.equal(g.origin, 'relayed'); assert.equal(g.money_allowed, 0); assert.doesNotMatch(g.sealed_text, /123-45-6789/);
+  const src = readFileSync('server/phone/mcp.js', 'utf8');
+  assert.match(src, /defaultStartRun\(\.\.\.a\) \{ return \(await import\('\.\.\/fleet\/runtime\.js'\)\)\.startGuardedRun\(\.\.\.a\)/);
+  // the desk with a relayed origin: the plain refund request is held for a person, never run
+  const before = h.store.snapshot().refunds.length;
+  const d = await h.desk('d17', 'Please refund ORD-6017', { origin: 'relayed' });
+  assert.notEqual(d.body.outcome, 'refunded', d.body.reply);
+  assert.equal(h.store.snapshot().refunds.length, before);
+  assert.equal(guardRows(d.body.threadId).at(-1).origin, 'relayed');
+});
+
 test('r23 pipeline (ruling 3): none of the PHI strings is anywhere in the SQLite file', async () => {
   const bytes = h.dbBytes();
   const found = PHI.filter(s => bytes.includes(s));
