@@ -143,7 +143,9 @@ export async function startInpaint({ file, maskPng, prompt, negative, seed, stre
   const f = Number(feather);
   if (!Number.isFinite(f) || f < 0 || f > 32) throw bad('bad_input', 'feather must be between 0 and 32 pixels');
   if (!maskPng?.length) throw bad('bad_input', 'a mask is needed');
-  const { width, height } = await sharp(base.path).metadata();
+  // the picture as it is shown: EXIF rotation applied (a phone photo is stored sideways; the browser shows it upright)
+  const shownPng = await sharp(base.path).rotate().png().toBuffer();
+  const { width, height } = await sharp(shownPng).metadata();
   const { hard, png: maskClean } = await prepareMask(maskPng, width, height);
   const instance = await pickProvider('inpaint', providerId || undefined);
   const stored = { file: base.name, prompt: text, strength: s, feather: f, ...(negative ? { negative: String(negative).slice(0, 1000) } : {}), ...(Number.isInteger(seed) ? { seed } : {}) };
@@ -156,11 +158,13 @@ export async function startInpaint({ file, maskPng, prompt, negative, seed, stre
       const grown = dilate(hard, width, height, 8);
       const maskForProvider = join(work, 'mask-grown.png');
       await sharp(Buffer.from(grown.map(v => v * 255)), { raw: { width, height, channels: 1 } }).png().toFile(maskForProvider);
-      const r = await runOnProvider(instance, 'inpaint', { image: base.path, mask: maskForProvider, prompt: text, negative: stored.negative, seed: stored.seed, strength: s }, ctx);
+      const shownPath = join(work, 'base-shown.png');
+      writeFileSync(shownPath, shownPng);
+      const r = await runOnProvider(instance, 'inpaint', { image: shownPath, mask: maskForProvider, prompt: text, negative: stored.negative, seed: stored.seed, strength: s }, ctx);
       const gen = r.files.find(x => x.mime.startsWith('image/'));
       if (!gen) throw new Error('the provider returned no picture');
       ctx.onProgress('pasting back', 0.97);
-      const { data: baseRaw, info } = await sharp(base.path).raw().toBuffer({ resolveWithObject: true });
+      const { data: baseRaw, info } = await sharp(shownPng).raw().toBuffer({ resolveWithObject: true });
       let g = sharp(gen.path).resize(width, height, { fit: 'fill' });
       g = info.channels === 4 ? g.ensureAlpha() : g.removeAlpha();
       const genRaw = await g.raw().toBuffer();

@@ -103,6 +103,22 @@ test('a provider image of a different size is resized and identity still holds',
   await checkIdentity(job.output.file, mask);
 });
 
+test('a phone photo with an EXIF rotation is edited as it is shown, and stays identical outside the mask', async () => {
+  // stored 64×32, orientation 6 (rotate 90° clockwise to show): the browser shows 32×64 and paints its mask at that size
+  const stored = randomBytes(64 * 32 * 3);
+  const name = '1700000000001-phone001.jpg';
+  await sharp(stored, { raw: { width: 64, height: 32, channels: 3 } }).jpeg({ quality: 95 }).withMetadata({ orientation: 6 }).toFile(join(dir, 'media', name));
+  const mask = await discMask(32, 64, 16, 40, 10);
+  const { jobId } = await inpaint.startInpaint({ file: name, maskPng: mask, prompt: 'x', providerId: 'fake-inpaint' });
+  const job = await until(() => { const j = getJob(jobId); return ['done', 'failed'].includes(j.status) && j; });
+  assert.equal(job.status, 'done', job.error);
+  const shown = await sharp(join(dir, 'media', name)).rotate().raw().toBuffer({ resolveWithObject: true });
+  const out = await raw(join(dir, 'media', job.output.file));
+  assert.equal(out.w, 32); assert.equal(out.h, 64);
+  const { hard } = await inpaint.prepareMask(mask, 32, 64);
+  for (let p = 0; p < 32 * 64; p++) if (!hard[p]) assert.ok([0, 1, 2].every(c => out.data[p * out.ch + c] === shown.data[p * shown.info.channels + c]), `pixel ${p} outside the mask changed`);
+});
+
 test('featherInward is 0 outside, 1 at the radius inside, and never decreases inward', () => {
   const w = 21, h = 1, hard = new Uint8Array(w);
   for (let x = 5; x <= 15; x++) hard[x] = 1;
