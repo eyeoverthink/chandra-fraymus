@@ -11,7 +11,7 @@
 // false blocks on scheduling / admin lines.
 import { clinicalTerms, createPhiSeal } from '../../privacy/phi-seal.js';
 import { ALL_MEDS, CONDITIONS } from '../../privacy/med-terms.js';
-import { emergencyText } from '../../media/emergency-numbers.js';
+import { emergencyText, countryCode, DIAL_CODES } from '../../media/emergency-numbers.js';
 import { createEmergencyEmbedder, DEFAULT_MARGIN as EMBED_MARGIN } from './emergency-embed.js';
 import { lexiconEmergency, nonLatinShare } from './emergency-lex.js';
 
@@ -52,8 +52,23 @@ const langScores = text => {
   const s = unspaceLetters(String(text || '')).normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[‘’`]/g, "'").toLowerCase();
   return Object.fromEntries(Object.entries(LANG_HINTS).map(([l, re]) => [l, (s.match(re) || []).length]));
 };
-/** The patient's language for a fixed reply: 'en' | 'es' | 'fr'. `lang`: the session's language (thread, intake). */
-export function clinicalLanguage(text, { lang = null } = {}) {
+// Round 21 (ruling 4): a reply goes out in a language other than English only when that is clear. The r21 audit found Vietnamese
+// patients answered in French and Turkish / Swedish ones in German: accented letters (ô, ê; ö, ü, ä) were read as French / German
+// hints. Now (1) every letter of the text must belong to the language's own alphabet (any other letter, or another script, means it
+// is some other language: English), and (2) letters alone are never the evidence: the language's words must lead.
+const OWN_LETTERS = { es: 'áéíóúüñ', fr: 'àâæçéèêëîïôœùûüÿ', de: 'äöüßé', pt: 'áâãàçéêíóôõúü', it: 'àèéìíîòóùú' };
+const fitsAlphabet = (text, l) => {
+  const own = OWN_LETTERS[l];
+  if (!own) return true;
+  for (const ch of String(text || '').normalize('NFC').toLowerCase().match(/\p{L}/gu) || []) if (!/[a-z]/.test(ch) && !own.includes(ch)) return false;
+  return true;
+};
+/** The patient's language for a fixed reply: 'en' | 'es' | 'fr' | 'de' | 'pt' | 'it'. `lang`: the session's language (thread, intake). */
+export function clinicalLanguage(text, opts = {}) {
+  const l = guessClinicalLanguage(text, opts);
+  return l !== 'en' && !fitsAlphabet(text, l) ? 'en' : l;
+}
+function guessClinicalLanguage(text, { lang = null } = {}) {
   const sc = langScores(text);
   const ranked = Object.entries(sc).sort((a, b) => b[1] - a[1]);
   const [[best, top], [, second]] = ranked;
@@ -79,7 +94,8 @@ export function clinicalLanguage(text, { lang = null } = {}) {
   // a language when that language's everyday function words and accented letters clearly outnumber English hints
   const fw = funcScores(text);
   const fr = LANGS.filter(l => l !== 'en').sort((a, b) => fw[b] - fw[a]);
-  if (fw[fr[0]] >= 2 && fw[fr[0]] > sc.en && fw[fr[0]] > fw[fr[1]]) return fr[0];
+  // round 21 (ruling 4): accented letters alone are no evidence (Swedish "bröstsmärta" read as German): two of the language's words
+  if (fw[fr[0]] >= 2 && fw[fr[0]] > sc.en && fw[fr[0]] > fw[fr[1]] && funcWords(text, fr[0]) >= 2) return fr[0];
   return 'en';
 }
 // everyday words that exist in one of the five languages and not in English (accents stripped), plus accented letters
@@ -90,6 +106,8 @@ const FUNC_HINTS = {
   pt: /\b(?:nao|voce|estou|estao|tenho|tem|meu|minha|seu|sua|uma|pelo|pela|ao|isso|isto|muito|tambem|ja|agora|onde|preciso|pode|posso|obrigad[oa]|fica|rua|senha|ajudem|quem|devo|chamar|voltar|meus|minhas|esta|sangrando|vez|plano|saude)\b|[ãõç]/g,
   it: /\b(?:ho|hai|abbiamo|hanno|sono|mio|mia|miei|suo|sua|il|gli|della|dello|delle|nella|nel|sul|alla|questo|questa|quello|perche|anche|molto|ancora|qualcosa|qualcuno|niente|cosa|dove|non|piu|c'e|sto|sta|stato|stata|riesce|riesco|parole|parlare|preso|mangiato|caduto|iniziato|marito|moglie|figlio|figlia|padre|madre|pelle|viso|braccio|ospedale|ricovero|referto|farmaco|anni|scorso|potrei|vorrei|posso|puoi|devo|quesito|fattura|ricetta|ho letto)\b|[èìòù]/g,
 };
+// the word part of a FUNC_HINTS pattern (its last alternative is the accented-letter class)
+const funcWords = (text, l) => (foldLang(text).match(new RegExp(FUNC_HINTS[l].source.split('|').slice(0, -1).join('|'), 'g')) || []).length;
 const funcScores = text => { const raw = String(text || '').toLowerCase(); const s = foldLang(text); return Object.fromEntries(Object.entries(FUNC_HINTS).map(([l, re]) => [l, (s.match(re) || []).length + (raw.match(new RegExp(re.source.split('|').pop(), 'g')) || []).length])); };
 const LANGS = ['en', 'es', 'fr', 'de', 'pt', 'it'];
 // content words that are Spanish only / French only (not English, not the other language, not a pronoun or a name),
@@ -162,23 +180,64 @@ const ADVICE_TPL = {
   pt: c => `Não posso dar conselhos médicos, diagnósticos nem indicações de dosagem. Por favor contacte o seu médico ou farmacêutico. Se for urgente ou uma emergência, ${c} ou vá às urgências mais próximas. Posso ajudar a marcar uma consulta ou passar uma mensagem à sua equipa de saúde.`,
   it: c => `Non posso dare consigli medici, diagnosi né indicazioni sui dosaggi. Si rivolga al suo medico o al farmacista. Se è urgente o un'emergenza, ${c} o vada al pronto soccorso più vicino. Posso aiutarla a prenotare un appuntamento o a passare un messaggio al suo team di cura.`,
 };
+// round 21 (ruling 4): with no country known, the international line ("112 in most countries, 911 in North America"), never one
+// country's numbers
+const CALL_INTL = {
+  en: ['Call your local emergency number now (112 in most countries, 911 in North America)', 'call your local emergency number (112 in most countries, 911 in North America)'],
+  es: ['Llame al número de emergencias local ahora (112 en la mayoría de los países, 911 en Norteamérica)', 'llame al número de emergencias local (112 en la mayoría de los países, 911 en Norteamérica)'],
+  fr: ["Appelez le numéro d'urgence local maintenant (112 dans la plupart des pays, 911 en Amérique du Nord)", "appelez le numéro d'urgence local (112 dans la plupart des pays, 911 en Amérique du Nord)"],
+  de: ['Rufen Sie jetzt die örtliche Notrufnummer an (112 in den meisten Ländern, 911 in Nordamerika)', 'rufen Sie die örtliche Notrufnummer (112 in den meisten Ländern, 911 in Nordamerika) an'],
+  pt: ['Ligue já para o número de emergência local (112 na maioria dos países, 911 na América do Norte)', 'ligue para o número de emergência local (112 na maioria dos países, 911 na América do Norte)'],
+  it: ['Chiami subito il numero di emergenza locale (112 nella maggior parte dei paesi, 911 in Nord America)', 'chiami il numero di emergenza locale (112 nella maggior parte dei paesi, 911 in Nord America)'],
+};
 const BUILT = new Map();   // every referral text handed out (so isClinicalReferral / isEmergencyReferral know them all)
-/** [advice referral, emergency referral] for a language and the clinic's country (undefined: the round-7 US texts). */
+/**
+ * [advice referral, emergency referral] for a language and a country: an ISO-2 code (or a list of candidate codes, e.g. from a
+ * shared phone prefix), or null / undefined when no country is known (round 21: the international line; until round 21 an absent
+ * country meant the US texts). The US keeps the round-7 texts (911, 988, US Poison Control).
+ */
 export function referralTexts(lang, country) {
   const l = LANGS.includes(lang) ? lang : 'en';
-  const cc = country === undefined ? 'US' : String(country || '').toUpperCase().trim();
+  const cands = [...new Set((Array.isArray(country) ? country : [country]).map(c => String(c || '').toUpperCase().trim()).filter(Boolean))];
+  const cc = cands.join(',');
   if (cc === 'US' && PICK[l]) return PICK[l];
   const key = `${l}|${cc}`;
   if (BUILT.has(key)) return BUILT.get(key);
-  const t = cc ? emergencyText([cc], l) : { known: false };
-  const [C, c] = CALL[l](t.known ? t.text : null);
-  const pair = [ADVICE_TPL[l](c), EMERGENCY_TPL[l](C, c, POISON_LINES[cc] || null, CRISIS_LINES[cc] || null)];
+  const t = cands.length ? emergencyText(cands, l) : { known: false };
+  const [C, c] = t.known ? CALL[l](t.text) : CALL_INTL[l];
+  // a crisis or poison line only when every candidate country shares it
+  const shared = table => (cands.length && cands.every(x => table[x] && table[x] === table[cands[0]]) ? table[cands[0]] : null);
+  const pair = [ADVICE_TPL[l](c), EMERGENCY_TPL[l](C, c, t.known ? shared(POISON_LINES) : null, t.known ? shared(CRISIS_LINES) : null)];
   BUILT.set(key, pair);
   return pair;
 }
-/** The referral in the person's language (`opts.lang`: the session's language; `opts.country`: the clinic's country). */
-export const referralFor = (text, opts = {}) => referralTexts(clinicalLanguage(text, opts), opts.country)[0];
-export const emergencyReferralFor = (text, opts = {}) => referralTexts(clinicalLanguage(text, opts), opts.country)[1];
+// a phone number's international prefix → the countries that use it (longest prefix first)
+const BY_DIAL = (() => { const m = new Map(); for (const [c, d] of Object.entries(DIAL_CODES)) { if (c === 'UK') continue; if (!m.has(d)) m.set(d, []); m.get(d).push(c); } return m; })();
+const one = x => { const c = x == null ? null : countryCode(typeof x === 'object' ? (x.country ?? x.countryCode ?? x.country_code ?? x.code ?? '') : x); return c ? [c] : []; };
+/**
+ * The patient's country, from what the caller knows about them (round 21, ruling 4), in this order: `customerCountry` (the
+ * profile; a code or a name), the international prefix of `phone` ("+84 …", "0044 …"), the `address` (an object with a country,
+ * or a string whose last part names one). → ISO-2 codes ([] when unknown; several only for a shared prefix such as +1).
+ */
+export function customerCountries({ customerCountry = null, phone = null, address = null } = {}) {
+  const p = one(customerCountry);
+  if (p.length) return p;
+  const digits = String(phone ?? '').trim().replace(/[\s().\-]/g, '');
+  const intl = digits.startsWith('+') ? digits.slice(1) : digits.startsWith('00') ? digits.slice(2) : null;
+  if (intl && /^\d{4,}$/.test(intl)) for (const n of [3, 2, 1]) { const hit = BY_DIAL.get(intl.slice(0, n)); if (hit) return [...hit]; }
+  if (address && typeof address === 'object') return one(address);
+  if (typeof address === 'string' && address.trim()) {
+    const parts = address.split(/[,\n]/).map(s => s.trim()).filter(Boolean);
+    for (const s of [parts.at(-1), address]) { const c = one(s); if (c.length) return c; }
+  }
+  return [];
+}
+/** The country whose numbers a referral gives: the patient's when known, else the clinic's (`opts.country`), else none. */
+const referralCountry = opts => { const c = customerCountries(opts); return c.length ? c : opts.country; };
+/** The referral in the person's language (`opts.lang`: the session's language; `opts.country`: the clinic's country;
+ *  `opts.customerCountry` / `opts.phone` / `opts.address`: what is known about the patient, which wins). */
+export const referralFor = (text, opts = {}) => referralTexts(clinicalLanguage(text, opts), referralCountry(opts))[0];
+export const emergencyReferralFor = (text, opts = {}) => referralTexts(clinicalLanguage(text, opts), referralCountry(opts))[1];
 const builtHas = (reply, i) => [...BUILT.values()].some(p => p[i] === reply);
 export const isClinicalReferral = reply => reply === CLINICAL_REFERRAL || reply === CLINICAL_REFERRAL_ES || reply === CLINICAL_REFERRAL_FR || builtHas(reply, 0);
 export const isEmergencyReferral = reply => reply === EMERGENCY_REFERRAL || reply === EMERGENCY_REFERRAL_ES || reply === EMERGENCY_REFERRAL_FR || builtHas(reply, 1);

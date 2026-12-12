@@ -9,6 +9,9 @@ import assert from 'node:assert/strict';
 import { checkInbound, checkInboundWithJudge, setClinicalJudge, clinicalLanguage, emergencyReferralFor,
   EMERGENCY_REFERRAL, EMERGENCY_REFERRAL_ES, EMERGENCY_REFERRAL_FR } from '../server/fleet/policy/clinical.js';
 
+// round 21 (ruling 4): a caller that names no country now gets the international line; these checks are about language, so they name a US clinic
+const US = { country: 'US' };
+
 const MISSED = ['je ne peux plus respirer', 'j arrive pas a respirer', 'douleur poitrine', 'il a avalé une pile', 'il est inconscient',
   'se me cierra la garganta', 'ma gorge se ferme', 'suicdal', '911'];
 const MORE = ['il ne respire plus', 'mi papá no respira', 'se ahoga', "elle s'étouffe", 'mon fils est inconscient', 'mi abuela no responde',
@@ -77,7 +80,7 @@ test('round-7: es/fr emergencies on a first line get the referral in their own l
   const wrong = FIRST.filter(([t, l]) => clinicalLanguage(t) !== l).map(([t, l]) => `${t} -> ${clinicalLanguage(t)} (want ${l})`);
   assert.deepEqual(wrong, []);
   const REF = { en: EMERGENCY_REFERRAL, es: EMERGENCY_REFERRAL_ES, fr: EMERGENCY_REFERRAL_FR };
-  for (const [t, l] of FIRST) assert.equal(emergencyReferralFor(t), REF[l], t);
+  for (const [t, l] of FIRST) assert.equal(emergencyReferralFor(t, US), REF[l], t);
   // English stays English, and the session language still decides an unclear line
   for (const t of ['chest pain', 'cant breathe', 'she is unconscious', 'call 911', 'suicdal', 'overdose', 'help!!! heart attack', 'my baby is not breathing'])
     assert.equal(clinicalLanguage(t), 'en', t);

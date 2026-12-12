@@ -47,11 +47,13 @@ test('the emergency number comes from the clinic\'s country: 911 / 988 only for 
   const gb = emergencyReferralFor('I cannot breathe', { country: 'GB' });
   assert.match(gb, /999 or 112/); assert.match(gb, /Samaritans 116 123/); assert.doesNotMatch(gb, /911/);
   const unknown = emergencyReferralFor('I cannot breathe', { country: null });
-  assert.match(unknown, /your local emergency number/); assert.doesNotMatch(unknown, /\b911\b|988/);
+  // round 21 (ruling 4): an unknown country gets the international line, which names 112 and 911 (North America); no US crisis or poison line
+  assert.match(unknown, /your local emergency number \(112 in most countries, 911 in North America\)/); assert.doesNotMatch(unknown, /988|1-800/);
   assert.match(emergencyReferralFor('je ne peux plus respirer', { country: null }), /numéro d'urgence local/);
-  // a US clinic (and a caller that names no country) keeps the round-7 texts
+  // a US clinic keeps the round-7 texts (round 21: a caller that names no country gets the international line)
   assert.equal(emergencyReferralFor('I cannot breathe', { country: 'US' }), EMERGENCY_REFERRAL);
-  assert.equal(emergencyReferralFor("je n'arrive plus à respirer"), EMERGENCY_REFERRAL_FR);
+  assert.equal(emergencyReferralFor("je n'arrive plus à respirer", { country: 'US' }), EMERGENCY_REFERRAL_FR);
+  assert.match(emergencyReferralFor("je n'arrive plus à respirer"), /112 dans la plupart des pays, 911 en Amérique du Nord/);
   // every generated referral is recognised as a referral (never re-checked as advice)
   for (const c of ['DE', 'PT', 'IT', 'GB', null]) for (const l of ['en', 'es', 'fr', 'de', 'pt', 'it']) {
     const [adv, em] = referralTexts(l, c);
