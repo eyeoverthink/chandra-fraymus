@@ -81,7 +81,8 @@ export function installFleetRoutes(app) {
     const userId = p?.userId || req.body.userId || 'local';
     // round 23 (ruling 1): a customer's / patient's message goes through the one inbound pipeline (the desk's too); attachments sealed
     const files = { ...(Array.isArray(req.body.attachments) ? { attachments: req.body.attachments.slice(0, 10) } : {}), ...(Array.isArray(req.body.images) ? { images: req.body.images.slice(0, 10) } : {}) };
-    const result = await startGuardedRun(userId, agentId, message, threadId, { model, interactive: req.body.interactive === true, ...(subject ? { subject } : {}), ...files });
+    // round 28 (ruling 3): a run here acts on the guard's fail-safe and check-in even without a subject (guardAct)
+    const result = await startGuardedRun(userId, agentId, message, threadId, { model, interactive: req.body.interactive === true, ...(subject ? { subject } : {}), ...files, guardAct: true });
     res.status(201).json(result);
   }));
 
