@@ -174,7 +174,8 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
     if (g.checkIn) {
       reply = reply ? `${g.reply}\n\n${reply}` : g.reply;
       if (t.status !== 'emergency') t.status = 'needs_person';
-      t.note = str(`CHECK-IN (${g.rule || 'judge.check_in'}): the clinical judge said this may be an emergency, but no rule or cue word backs it; the customer got a check-in with the emergency number and the request was handled as usual. Please glance at it.${t.note ? ` ${t.note}` : ''}`, 400);
+      // round 28 (ruling 1): the note says what actually happened (the guard's checkInWhy)
+      t.note = str(`CHECK-IN (${g.rule || 'judge.check_in'}): ${g.checkInWhy || 'the clinical judge said this may be an emergency, but no rule or cue word backs it'}; the customer got a check-in with the emergency number and the request was handled as usual. Please glance at it.${t.note ? ` ${t.note}` : ''}`, 400);
     }
     save(t);
     fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', reply);

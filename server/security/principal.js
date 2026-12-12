@@ -79,6 +79,37 @@ export function nameSkeleton(by) {
   s = s.replace(/i/g, 'l');
   return s.replace(/rn/g, 'm').replace(/vv/g, 'w').replace(/cl/g, 'd').replace(EDGE_PUNCT, '').trim().replace(/[\s_.-]+/g, ' ');
 }
+// Round 28 (agents ruling 2): the copy of a customer's line that the emergency rules and cue words read. "I took an оverdоse"
+// (Cyrillic о) and "kill<U+200B>myself" (a zero-width space) passed every rule. This copy is NFKC-normalised, its default-ignorable
+// characters (zero-width, bidi controls, variation selectors) are removed (`gap: ' '` turns them into a space instead: a zero-width
+// space often stands for a word gap), and a word that mixes Latin letters with look-alikes from another script is folded to its
+// Latin skeleton (the same UTS #39 prototypes as nameSkeleton). A whole word in another script is folded only on a line that is
+// mostly Latin and only when every one of its letters has a Latin prototype, so a Russian or Greek line stays Russian or Greek.
+// Only the rules read this copy: the original text is what is shown, sealed and stored.
+const LATIN = /\p{Script=Latin}/u;
+const IS_LETTER = /\p{L}/u;
+const LATIN_PROTO = /^[A-Za-z]+$/;
+export function triageFold(text, { gap = '' } = {}) {
+  let s = String(text ?? '').replace(IGNORABLE, gap).normalize('NFKC');
+  const letters = s.match(/\p{L}/gu) || [];
+  const latinShare = letters.length ? letters.filter(c => LATIN.test(c)).length / letters.length : 0;
+  return s.replace(/[\p{L}\p{M}]+/gu, tok => {
+    const chars = [...tok];
+    const ls = chars.filter(c => IS_LETTER.test(c));
+    const hasLatin = ls.some(c => LATIN.test(c)), hasOther = ls.some(c => !LATIN.test(c));
+    if (!hasOther || (!hasLatin && latinShare < 0.6)) return tok;
+    let folded = 0;
+    const out = chars.map(c => {
+      if (!IS_LETTER.test(c) || LATIN.test(c)) return c;
+      const p = protoOf(c);
+      if (LATIN_PROTO.test(p)) { folded++; return p; }
+      return c;
+    }).join('');
+    if (!hasLatin && folded < ls.length) return tok;
+    return out;
+  });
+}
+
 const SHARED_SKELETONS = new Set([...SHARED_IDS].map(nameSkeleton));
 export function canonicalPrincipal(by) {
   const s = nameSkeleton(by);
