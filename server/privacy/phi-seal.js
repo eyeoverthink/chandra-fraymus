@@ -407,7 +407,8 @@ el la los las un una unos unas y o pero con sin de del al en por para que qué c
 hola buenos buenas días dias tardes noches gracias favor quiero quisiera necesito puedo puede mi mis su sus tu tus yo él ella usted nosotros también tambien muy más mas
 cita citas hoy mañana manana ayer semana lunes martes miércoles jueves viernes sábado domingo enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre
 llamo llama llamando escribo escribiendo paciente doctor doctora médico medico enfermera clínica clinica seguro receta farmacia
-portal login logout account accounts services service intake registration billing records record form forms online support help desk`.split(/\s+/).filter(Boolean));
+portal login logout account accounts services service intake registration billing records record form forms online support help desk
+uh um umm er erm ah hmm yeah yep oh`.split(/\s+/).filter(Boolean));
 // common words that are also given names: accepted as a name where the context says it is one
 const NAME_LEAD = new Set('patient patients paciente paziente patiënt patientin doctor dr nurse client customer member caller guest resident mr mrs ms miss mx sr sra srta señor señora signor signora sig herr frau mme madame monsieur dear hi hello hey welcome thanks attn'.split(' '));
 const NAME_LIKE_COMMON = new Set('april june may august summer autumn dawn grace faith hope joy mercy rose rosa will bill mark pat sue rob jack frank lily daisy ruby pearl sky river angel dolores luz paz rocio sol'.split(' '));
@@ -416,7 +417,7 @@ const isNameWord = w => { const x = String(w || '').toLowerCase().replace(/[.,;:
 // "this is maria elena gonzalez", "me llamo ana ruiz", "my name is bob" — lower case or not. Two or more name words, or
 // one after an explicit "my name is" / "me llamo" / "mi nombre es".
 // "it's" needs its apostrophe: the possessive "its" ("its data type") sealed ordinary words as a NAME until 2026-12-08
-const INTRO_ANY = /(?<![\p{L}])(my\s+name\s+is|my\s+name['’]s|i\s*['’]?\s*m|i\s+am|this\s+is|it['’]s|me\s+llamo|mi\s+nombre\s+es|soy|habla|le\s+habla)\s+((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,3})/giu;
+const INTRO_ANY = /(?<![\p{L}])(my\s+name\s+is|my\s+name['’]s|i\s*['’]?\s*m|i\s+am|this\s+is|it['’]s|me\s+llamo|mi\s+nombre\s+es|soy|habla|le\s+habla)\s+(?:(?:uh|um|umm|erm|er|ah)[\s,]+)*((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,3})/giu;
 // "my wife Aiko", "my son john", "mi hija Sofía" — a relative's name after the relation word
 const RELATION = 'wife|husband|spouse|partner|son|daughter|child|kid|baby|mother|mom|mum|mama|father|dad|papa|brother|sister|grandmother|grandma|grandfather|grandpa|grandson|granddaughter|aunt|uncle|cousin|niece|nephew|fiancée?|girlfriend|boyfriend|stepson|stepdaughter|stepmom|stepdad|caregiver|esposa|esposo|marido|mujer|pareja|hijo|hija|bebé|madre|mamá|padre|papá|hermano|hermana|abuela|abuelo|nieto|nieta|tía|tío|tia|tio|primo|prima|sobrino|sobrina|novia|novio';
 const RELATIVE = new RegExp(String.raw`(?<![\p{L}])(?:my|our|mi|mis|nuestr[oa])\s+(?:${RELATION})(?:\s*,\s*|\s+)(?:(?:is\s+)?(?:named|called)\s+|se\s+llama\s+|llamad[oa]\s+)?((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,2})`, 'giu');
@@ -1261,6 +1262,121 @@ export function decodeB64Loose(run) {
 }
 const imageRemoved = what => `[image removed: ${what} (author, GPS, serial and other metadata) cannot be rebuilt safely here; send it as JPEG or PNG]`;
 
+// ── Round 22 (r22-agent.md section D, controller ruling 4): four shapes that leaked behind a "clean" audit ─────────────────────
+// 1. a national mobile number written without its country code, by the country's own grouping (ES/PL "612 345 678", "699 12 34 56";
+//    UK "07700 900123"; DE "0151 23456789"; IT "333 123 4567"; NL "06-12345678"; PT "912 345 678"; AU "0412 345 678"; IN "98765 43210";
+//    BR "(11) 91234-5678"). Separators are required (a bare 9-digit run may be an order or invoice number), and an order label right
+//    before it still drops it (notPhiId).
+// 2. a lower-case name in a voice transcript after a greeting or filler and "its" ("uh hi yeah its kwame mensah"); "its" alone stays
+//    the possessive.
+// 3. an email written in words ("priya.ramanathan at outlook dot com", "dmitri dot volkov at gmail dot com") and a messaging handle
+//    after DM / text / follow / insta ... ("DM priya_r_88", "@priya_r_88").
+// 4. an OCR "SURNAME, Given M" line next to an account / MRN / DOB label, and the account number after its label.
+const R22_MOBILE = new RegExp(String.raw`(?<![\p{L}\p{N}+#/.:,-])(?:` + [
+  String.raw`[67]\d{2}(?:[ .-]\d{3}[ .-]\d{3}|[ .-]\d{2}[ .-]\d{2}[ .-]\d{2})`,      // ES (6xx / 7xx), PL shares the 3-3-3 shape
+  String.raw`[4-8]\d{2}[ -]\d{3}[ -]\d{3}`,                                          // PL
+  String.raw`07\d{3}[ .-]?\d{6}|07\d{3}[ .-]\d{3}[ .-]\d{3}`,                        // UK
+  String.raw`01[5-7]\d{1,2}[ /.-]?\d{7,8}`,                                         // DE
+  String.raw`3\d{2}[ .-]\d{3}[ .-]?\d{3,4}|3\d{2}[ .-]\d{6,7}`,                      // IT
+  String.raw`06[ -]?\d{8}|06[ -]\d{2}[ -]\d{2}[ -]\d{2}[ -]\d{2}`,                   // NL
+  String.raw`9[1236]\d[ .-]\d{3}[ .-]\d{3}`,                                        // PT
+  String.raw`04\d{2}[ .-]?\d{3}[ .-]?\d{3}`,                                        // AU
+  String.raw`[6-9]\d{4}[ -]\d{5}`,                                                  // IN
+  String.raw`\(\d{2}\)\s?9\d{4}[ -]\d{4}`,                                          // BR
+].join('|') + String.raw`)(?![\p{L}\p{N}]|[.,:/-]\d)`, 'gu');
+const R22_TIMEISH = /^\d{1,2}[.:]\d{2}$/;
+const R22_VOICE_ITS = /(?<![\p{L}])(?:hi|hello|hey|yeah|yes|so|ok|okay|uh|um|umm|erm|oh|morning|evening)[\s,.]+(?:(?:uh|um|umm|erm|er|yeah|hi|hello|hey|so|oh)[\s,.]+)*its\s+((?:[\p{L}][\p{L}'’-]*)(?:\s+[\p{L}][\p{L}'’-]*){0,3})/giu;
+const R22_TLD = '(?:com|net|org|edu|gov|io|co|uk|de|fr|es|it|nl|ca|au|in|me|info|biz|us|br|mx|ie|ch|at|be|se|no|dk|fi|pl|pt|jp|cn|ru|ph|vn|ng|za|ke)';
+const R22_SPELLED_EMAIL = new RegExp(String.raw`(?<![\p{L}\p{N}._%+-])[a-z0-9][a-z0-9._%+-]{0,63}(?:\s+dot\s+[a-z0-9_-]{1,63}){0,3}\s+(?:at|\[at\]|\(at\)|\{at\})\s+[a-z0-9-]{1,63}(?:(?:\s+dot\s+|\s*\[dot\]\s*|\s*\(dot\)\s*|\.)[a-z0-9-]{1,63}){0,2}?(?:\s+dot\s+|\s*\[dot\]\s*|\s*\(dot\)\s*|\.)${R22_TLD}(?![\p{L}\p{N}])`, 'giu');
+const R22_HANDLE_AFTER = /(?<![\p{L}])(?:dm|pm|message|msg|text|follow|add|ig|insta(?:gram)?|twitter|tiktok|snap(?:chat)?|telegram|discord|signal|skype|threads|handle|username|user ?name)(?:\s+me)?(?:\s+(?:at|on))?\s*[:\s]\s*@?([a-z0-9][a-z0-9._]{2,29})(?![\p{L}\p{N}@])/giu;
+const R22_AT_HANDLE = /(?<![\p{L}\p{N}._%+-])@([A-Za-z0-9_][A-Za-z0-9_.]{2,29})(?![\p{L}\p{N}@]|\.[A-Za-z]{2,})/gu;
+const R22_ACCOUNT = /(?<![\p{L}])(?:acct|account|acc|a\/c|konto|cuenta|compte|conto)\.?\s*(?:no\.?|nr\.?|number|num\.?|#|n[ºo°]\.?)?\s*[:#]?\s*(\d[\d \-/.]{3,22}\d)(?![\p{N}])/giu;
+const R22_OCR_SURNAME = /^[ \t]*(\p{Lu}{2,}(?:[-'’ ]\p{Lu}{2,}){0,2}),[ \t]*(\p{Lu}\p{Ll}+(?:[- ]\p{Lu}\p{Ll}+)?(?:[ \t]+\p{Lu}\.?)?)[ \t]*$/gmu;
+const R22_ID_LABEL = /(?<![\p{L}])(?:acct|account|acc|a\/c|mrn|mr#|dob|d\.o\.b|date of birth|born|patient|pt|id|ssn|nhs|insurance|member|policy|chart|record|case|visit|admit\w*|discharge\w*|lab report|konto|cuenta|compte|fecha de nacimiento|geburtsdatum)(?![\p{L}])/iu;
+function r22Spans(s, mode) {
+  const out = [];
+  for (const m of s.matchAll(R22_MOBILE)) {
+    if (R22_TIMEISH.test(m[0])) continue;
+    const d = m[0].replace(/\D/g, '');
+    if (d.length < 9 || d.length > 12) continue;
+    out.push({ start: m.index, end: m.index + m[0].length, type: 'PHONE', value: m[0] });
+  }
+  for (const m of s.matchAll(R22_VOICE_ITS)) {
+    const words = leadingNames(m[1]).filter(w => !/^(?:uh|um|umm|erm|er|ah|hmm|yeah|yep|oh)$/i.test(w));
+    if (words.length < 2) continue;
+    const value = words.join(' ');
+    const start = m.index + m[0].length - m[1].length + m[1].indexOf(words[0]);
+    if (s.slice(start, start + value.length) === value) out.push({ start, end: start + value.length, type: 'NAME', value });
+  }
+  for (const m of s.matchAll(R22_SPELLED_EMAIL)) out.push({ start: m.index, end: m.index + m[0].length, type: 'EMAIL', value: m[0] });
+  for (const m of s.matchAll(R22_HANDLE_AFTER)) {
+    const h = m[1];
+    if (!/[\d_.]/.test(h) || /^\d+$/.test(h) || /\.$/.test(h)) continue;   // "DM me about" is not a handle; a handle has a digit, _ or .
+    const start = m.index + m[0].length - h.length;
+    out.push({ start, end: start + h.length, type: 'HANDLE', value: h });
+  }
+  for (const m of s.matchAll(R22_AT_HANDLE)) out.push({ start: m.index, end: m.index + m[0].length, type: 'HANDLE', value: m[0] });
+  for (const m of s.matchAll(R22_ACCOUNT)) {
+    if (m[1].replace(/\D/g, '').length < 5) continue;
+    const start = m.index + m[0].length - m[1].length;
+    out.push({ start, end: start + m[1].length, type: 'ID', value: m[1] });
+  }
+  for (const m of s.matchAll(R22_OCR_SURNAME)) {
+    const lineStart = s.lastIndexOf('\n', m.index) + 1;
+    let before = lineStart, after = m.index + m[0].length;
+    for (let k = 0; k < 3 && before > 0; k++) before = s.lastIndexOf('\n', before - 2) + 1;
+    for (let k = 0; k < 3 && after < s.length; k++) { const n = s.indexOf('\n', after + 1); after = n < 0 ? s.length : n; }
+    if (!R22_ID_LABEL.test(s.slice(before, lineStart) + '\n' + s.slice(m.index + m[0].length, after))) continue;
+    const value = m[0].trim();
+    const start = s.indexOf(value, m.index);
+    out.push({ start, end: start + value.length, type: 'NAME', value });
+  }
+  return out;
+}
+/** Round 22 (ruling 4): the PHI a text still holds, read by the same detectors (placeholders and the seal's own note left out). */
+const PLACEHOLDER_SPAN = /⟦[A-Z][A-Z_]*_\d+⟧/g;
+/** PHI spans the detectors still find in one (sealed) text. Placeholders stay in place (a cue followed by a placeholder is not
+ *  followed by a name); a span touching a placeholder is the seal's own. */
+function residualIn(t, { mode = 'pii', names = true } = {}) {
+  if (!t || !t.trim()) return [];
+  if (!t.includes('⟦')) return detectPhi(t, { mode, names }).filter(sp => resealable(t, sp));
+  // each placeholder is read as ONE symbol: no digit or letter inside it starts a match, the text gets shorter (fast), and a cue before
+  // it is not followed by a word. Spans are mapped back to the sealed text; one that covers a placeholder is the seal's own.
+  const marks = [];   // [position in the short text, extra length]
+  let v = '', last = 0;
+  for (const m of t.matchAll(PLACEHOLDER_SPAN)) { v += t.slice(last, m.index); marks.push([v.length, m[0].length - 1]); v += '§'; last = m.index + m[0].length; }
+  v += t.slice(last);
+  const cum = []; { let a = 0; for (const [, x] of marks) { a += x; cum.push(a); } }
+  const before = pos => { let lo = 0, hi = marks.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (marks[mid][0] < pos) lo = mid + 1; else hi = mid; } return lo; };
+  const out = [];
+  for (const sp of detectPhi(v, { mode, names })) {
+    const a = before(sp.start), b = before(sp.end);
+    if (b > a || !resealable(v, sp)) continue;   // a placeholder inside the span
+    const start = sp.start + (a ? cum[a - 1] : 0), end = sp.end + (b ? cum[b - 1] : 0);
+    out.push({ ...sp, start, end, value: t.slice(start, end) });
+  }
+  return out;
+}
+function residualSpans(payload, { mode = 'pii' } = {}) {
+  const found = [];
+  const scan = (text, names) => {
+    const t = String(text ?? '').split(MEMBRANE_NOTE).join(' ');
+    for (const sp of residualIn(t, { mode, names })) found.push(sp);
+  };
+  const walk = (v, names, depth) => {
+    if (depth > 10 || v == null) return;
+    if (typeof v === 'string') return scan(v, names);
+    if (Array.isArray(v)) { for (const x of v) walk(x, names, depth + 1); return; }
+    if (typeof v === 'object') for (const x of Object.values(v)) walk(x, names, depth + 1);
+  };
+  if (typeof payload === 'string') scan(payload, true);
+  else if (Array.isArray(payload) && payload.every(m => m && typeof m === 'object' && 'role' in m)) {
+    // a message list, read the way sealMessages reads it: the system prompt makes no new name guesses
+    for (const m of payload) { walk(m.content, m.role !== 'system', 0); if (Array.isArray(m.tool_calls)) walk(m.tool_calls.map(tc => tc?.function?.arguments), true, 0); }
+  } else walk(payload, true, 0);
+  return found;
+}
+
 function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true, skipMembrane = null, skipFormats = false } = {}) {
   const orig = String(text ?? '');
   // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
@@ -1287,6 +1403,8 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   try { spans.push(...r16Spans(s, mode, spans)); } catch (_) { /* a fault here never stops the seal */ }
   // round 12: structural rules (labelled identifiers of any shape, birth dates in any script, names after a cue, diagnoses in 30 languages)
   try { spans.push(...structuralSpans(s, { mode, names, common: COMMON, formats: !skipFormats })); } catch (_) { /* a fault here never stops the seal */ }
+  // round 22: national mobiles, voice-transcript names, spelled emails and handles, OCR surname / account lines (before the order filter)
+  try { spans.push(...r22Spans(s, mode)); } catch (_) { /* a fault here never stops the seal */ }
   // round-8: order / ticket / tracking numbers are not PHI (ORD-48213, "ticket A12345678", UPS 1Z…): a generic id,
   // member-id or bare-number guess there is dropped unless a health label is near
   for (let i = spans.length - 1; i >= 0; i--) if (notPhiId(s, spans[i])) spans.splice(i, 1);
@@ -1575,8 +1693,33 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
     if (!s) return s;
     s = sealEmbedded(s, depth);
     const { spans } = spansFor(s, { role });
-    return spans.length ? session.apply(s, spans) : s;
+    if (!spans.length) return s;
+    const out = session.apply(s, spans);
+    // round 22 (ruling 4): the sealed text is read again; a value that only shows once its neighbour is a placeholder (a number after
+    // a sealed address key) is sealed too, so the check that re-scans the output (audit) finds nothing the seal left behind.
+    // sealMessages defers this to one pass over its final output (its own passes re-seal the same messages several times).
+    return deferResidual ? out : resealResidual(out, role !== 'system');
   };
+  let deferResidual = false;
+  // the seal's note goes into the system message once anything was sealed
+  const withNote = list => {
+    const out = [...list];
+    if (session.size && !out.some(m => m.role === 'system' && typeof m.content === 'string' && m.content.endsWith(MEMBRANE_NOTE))) {
+      const i = out.findIndex(m => m.role === 'system');
+      if (i >= 0) out[i] = { ...out[i], content: `${out[i].content}\n\n${MEMBRANE_NOTE}` };
+      else out.unshift({ role: 'system', content: MEMBRANE_NOTE });
+    }
+    return out;
+  };
+  const resealResidual = (text, names) => {
+    let out = text;
+    for (let i = 0; i < 2; i++) { const rest = residualIn(out, { mode, names }); if (!rest.length) break; out = session.apply(out, rest); }
+    return out;
+  };
+  const resealDeep = (v, names, depth = 0) => typeof v === 'string' ? (v.includes('⟦') ? resealResidual(v, names) : v)
+    : depth > 10 || v == null || typeof v !== 'object' ? v
+    : Array.isArray(v) ? v.map(x => resealDeep(x, names, depth + 1))
+    : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resealDeep(x, names, depth + 1)]));
   // A6 (2026-12-08): the triage profile (see triageSpan). Same detection and the same placeholders as sealText; only
   // the guesses that are not identifiers are left as written, and they are not added to the run's sealed values.
   const subjectSet = new Set([...plainNames.terms, ...capNames.terms, ...terms].map(t => String(t).toLowerCase()));
@@ -1635,14 +1778,34 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
       });
       // a value first found in a later message (a tool result naming "MRN 1234567") is sealed in the earlier ones too;
       // passes repeat until no new value turns up (a second pass can itself find one, e.g. a sealed name's part)
-      let before = session.size;
-      let out = pass(messages);
-      for (let i = 0; i < 4 && session.size !== before; i++) { before = session.size; out = pass(messages); }
-      if (session.size) {
-        const i = out.findIndex(m => m.role === 'system');
-        if (i >= 0) out[i] = { ...out[i], content: `${out[i].content}\n\n${MEMBRANE_NOTE}` };
-        else out.unshift({ role: 'system', content: MEMBRANE_NOTE });
-      }
+      // round 22: the residual re-read (see sealText) is not run per pass here: the check (audit) re-reads the output once, and a
+      // caller whose check finds only residual values calls repairResidual (the fleet runtime does), so the usual cost is unchanged
+      let out;
+      deferResidual = true;
+      try {
+        let before = session.size;
+        out = pass(messages);
+        for (let i = 0; i < 4 && session.size !== before; i++) { before = session.size; out = pass(messages); }
+      } finally { deferResidual = false; }
+      return withNote(out);
+    },
+    /**
+     * Round 22 (ruling 4): seal what the check's re-read still finds in sealMessages' output (a value that only shows once its
+     * neighbour is a placeholder, e.g. a number after a sealed address key). New values are sealed in every message: the passes run
+     * again with them known. Returns the repaired output; the caller checks it again (audit).
+     */
+    repairResidual(messages, outgoing) {
+      const fix = list => list.map(m => (m.role === 'system' && m.content === MEMBRANE_NOTE ? m : { ...m, content: resealDeep(m.content, m.role !== 'system'),
+        ...(Array.isArray(m.tool_calls) ? { tool_calls: m.tool_calls.map(tc => ({ ...tc, function: tc.function ? { ...tc.function, arguments: resealDeep(tc.function.arguments, true) } : tc.function })) } : {}) }));
+      const sized = session.size;
+      let out = fix(outgoing);
+      if (session.size !== sized) out = fix(this.sealMessages(messages));
+      return out;
+    },
+    /** Sealed messages that also pass the re-read: sealMessages, then repairResidual only when the check finds residual values. */
+    sealMessagesChecked(messages) {
+      let out = this.sealMessages(messages);
+      if (this.audit(out).residual) out = this.repairResidual(messages, out);
       return out;
     },
     /**
@@ -1660,7 +1823,12 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
         const d = value.replace(/\D/g, '');
         if (d.length >= 7 && new RegExp(`(?<!\\d)${d}(?!\\d)`).test(squeezed)) leaks.push(type);
       }
-      return { clean: leaks.length === 0, leaks };
+      const known = leaks.length;
+      // round 22 (ruling 4): the check also re-reads its own input with every detector: anything that still looks like PHI (a value
+      // this session never sealed, or text that was never sealed at all) fails the check, so unsealed input is never "clean"
+      try { for (const sp of residualSpans(payload, { mode })) leaks.push(sp.type); }
+      catch (e) { leaks.push('UNCHECKED'); console.error('[phi-seal] audit re-scan:', e.message); }
+      return { clean: leaks.length === 0, leaks, ...(leaks.length > known ? { residual: leaks.length - known } : {}) };
     },
     unsealText: t => session.unseal(t),
     /** The reply with real values back. `keepSealed(toolName)`: calls whose arguments keep their placeholders (a call

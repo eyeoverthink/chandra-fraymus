@@ -375,6 +375,24 @@ rule('arl', 'suicide', 'urid an amout|urid an amut|aqtul nafsi|antahir|inti7ar|i
 // "tu tu" read on the unfolded text (tone marks kept): tự tử (suicide), not từ từ (slowly)
 const VI_SUICIDE_RAW = /(?:^|[^\p{L}])(?:tự tử|tự sát|tự vẫn)(?![\p{L}])/u;
 
+// ── Round 22 (ruling 3): throat / tongue swelling and anaphylaxis written the way people write it, Amharic, and a child who swallowed
+// someone else's tablets in Polish ("połknął tabletki babci, cały opakowanie") ────────────────────────────────────────────────────
+rule('sv', 'allergy', 'svullnad i halsen|svullen i halsen|svullnar i halsen|halsen (?:har )?svullnat|tungan (?:svullnar|har svullnat|ar svullen)|svullen tunga|anafylaxi|anafylaktisk');
+rule('sv', 'allergy', 'bistick|getingstick|stucken av|stungen av|jordnot|notter|skaldjur|ny medicin', 'andas|andning|svullna|svullnad|svullen');
+rule('sv', 'breathing', 'kan knappt andas|svart att andas|har svart att andas|far knappt luft');
+rule('pl', 'allergy', 'gardlo (?:mi |jej |mu |jemu |sie )?(?:puchnie|spuchlo|zamyka)|spuchniete gardlo|obrzek (?:gardla|krtani|jezyka|twarzy)|(?:jezyk|usta|wargi) (?:mi |jej |mu )?(?:puchnie|puchna|spuchl\\w*)');
+rule('pl', 'poison', '(?:syn|synek|corka|coreczka|dziecko|maluch|wnuk|wnuczka|niemowle)', 'polknal|polknela|polknelo|zjadl|zjadla|zjadlo|wypil|wypila', 'tabletk|leki|lekow|proszk|kapsulk|pigulk');
+rule('pl', 'poison', 'polknal|polknela|polknelo|zjadl|zjadla|zazyl|zazyla', 'tabletk|leki|lekow|proszk', 'cal\\w* opakowani|cale opakowanie|caly listek|wszystkie');
+rule('tr', 'allergy', 'bogaz\\w* (?:sisiyor|sisti|kapaniyor|daraliyor)|dil\\w* (?:sisiyor|sisti)|dudak\\w* (?:sisiyor|sisti)');
+rule('id', 'allergy', 'tenggorokan (?:saya |nya |anak saya )?(?:bengkak|menyempit|tertutup)|lidah (?:saya |nya )?bengkak|bengkak di tenggorokan');
+rule('am', 'unresponsive', 'ራሱን ስቶ|ራሷን ስታ|ራሱን ሳተ|ራሷን ሳተች|ራሱን አያውቅም|ራሷን አታውቅም|ራሱን የሳተ|ራሷን የሳተች|አይነቃም|አትነቃም|አይነቃነቅም');
+rule('am', 'breathing', 'አይተነፍስም|አትተነፍስም|መተንፈስ (?:አልቻለም|አልቻለችም|አቃተው|አቃታት|አልቻልኩም|አቃተኝ)|ትንፋሽ (?:አጠረው|አጠራት|አጠረኝ|የለውም|የላትም)');
+rule('am', 'chest', 'የደረት (?:ህመም|ሕመም)|ደረቱን (?:ያመዋል|ይዞ)|ደረቷን (?:ያማታል|ይዛ)|ደረቴን ያመኛል');
+rule('am', 'suicide', 'ራሴን (?:ማጥፋት|ላጠፋ|እገድላለሁ|ልገድል)|መሞት እፈልጋለሁ|መኖር አልፈልግም|ራሱን (?:ሊያጠፋ|ሊገድል)|ራሷን (?:ልታጠፋ|ልትገድል)');
+rule('am', 'bleeding', 'ብዙ ደም|ደም (?:አይቆምም|እየፈሰሰ|አልቆመም)');
+rule('am', 'seizure', 'የሚጥል|እየተንዘፈዘፈ|እየተንቀጠቀጠ');
+rule('am', 'call', 'አምቡላንስ');
+
 // ── vetoes (one union over the languages; a clause is read in whatever language it is in) ────────────────────────────
 const U = (...xs) => new RegExp(xs.join('|'));
 const PAST = U('years? ago|last year|previous|jaar geleden|vorig jaar|jahren|letztes jahr|vor \\d+ jahr', '以前|曾经|去年|前年|\\d+年前|[一二三四五六七八九十两]年前|年前|上次|之前|病史|既往', '前に|昔|去年|年前|ヶ月前|か月前|以前|既往|過去に|前回', '년 ?전|작년|예전|과거|이전에|지난해|병력',

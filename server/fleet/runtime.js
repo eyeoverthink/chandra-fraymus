@@ -798,7 +798,10 @@ async function chat(messages, tools, model, { runId, agentId, agent = null } = {
   let outgoing = messages, sealedCount = null;
   if (seal) {
     outgoing = seal.sealMessages(messages);
-    const left = seal.audit(outgoing);
+    let left = seal.audit(outgoing);
+    // round 22 (ruling 4): the check re-reads the sealed prompt with every detector; when all it finds is a value that showed only once
+    // its neighbour became a placeholder, that value is sealed too and the prompt checked again (anything else still stops the call)
+    if (!left.clean && left.residual === left.leaks.length && typeof seal.repairResidual === 'function') { outgoing = seal.repairResidual(messages, outgoing); left = seal.audit(outgoing); }
     if (!left.clean) {
       const err = new Error(`privacy seal: ${left.leaks.length} sensitive value(s) would have reached the model (${[...new Set(left.leaks)].join(', ')}); the call was not sent`);
       recordModelCall({ runId, agentId, host: null, model: model || null, ms: 0, ok: false, error: err.message, sealed: seal.size });
@@ -1903,8 +1906,7 @@ function expireApproval(a, ttl, userId, auth) {
     evidence: { executed: false, approval_expired: true } }) });
   try { ledger.record('fleet.approval_expired', { tool: a.tool, runId: a.run_id, approvalId: a.id, ageH, ttlH }, 'fleet'); } catch (_) {}
   broadcastFn('fleet', { type: 'approval_expired', approvalId: a.id, tool: a.tool, runId: a.run_id });
-  setRun(a.run_id, { status: 'running' });
-  drive(a.run_id).catch(e => console.error('fleet: drive after expiry failed:', e.message));
+  resumeAfterDecision(a, 'expiry');
   return { ok: false, status: 'expired', executed: false, expired: true, redriven: true, error };
 }
 
@@ -1929,9 +1931,22 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
   const ttl = approve ? approvalTtlMs(a.tool, a.run_id) : null;
   if (ttl && Number(a.created_at) > 0 && now() - Number(a.created_at) > ttl) return expireApproval(a, ttl, userId, auth);
   // round 19: a yes to a card that flags an amount mismatch counts only with that amount confirmed; the card stays pending
-  let confirmedAmount = null, confirmedCurrency = null, cardCurrencies = null;
+  let confirmedAmount = null, confirmedCurrency = null, cardCurrencies = null, staffAmount = null;
   if (approve) {
     let cargs = {}; try { cargs = JSON.parse(a.args || '{}'); } catch (_) {}
+    // round 22 (ruling 2): a desk card whose amount is 'unclear' or in another currency ('foreign') carries no amount: it runs only with
+    // the amount a person types (for 'foreign', converted to the order's currency, with that currency confirmed below). That amount is
+    // then the call's amount, and every check below (cap at the customer's amount, withdrawal, currency) reads it.
+    if (/^support\.refund/.test(a.tool) && cargs?.desk && ['unclear', 'foreign'].includes(cargs.desk.amountState) && (cargs.amount == null || cargs.amount === '')) {
+      const n = Number(confirmAmount);
+      if (confirmAmount == null || confirmAmount === '' || !Number.isFinite(n) || n <= 0) {
+        const card0 = approvalCard(a, cargs, { approvedBy: 'human' });
+        return { ok: false, status: 'pending', executed: false, needsConfirmAmount: true, ...(card0.currencyConfirmRequired ? { needsConfirmCurrency: !confirmCurrency } : {}), card: card0,
+          error: `held for a person: the customer's amount is ${cargs.desk.amountState === 'foreign' ? `in ${cargs.desk.customerCurrency || 'another currency'}, not the order's` : 'unclear'}; approve again with confirmAmount: the amount to refund${card0.confirmCurrency ? ` in ${card0.confirmCurrency}, and confirmCurrency: ${card0.confirmCurrency}` : ''}` };
+      }
+      staffAmount = Math.round(n * 100) / 100;
+      cargs = { ...cargs, amount: staffAmount };
+    }
     const card = approvalCard(a, cargs, { approvedBy: 'human' });
     // round-19 review: the customer took it back — an approval cannot run it (the card stays; a person can deny it)
     // round-19 final review: an amount above what the customer asked for cannot be approved — only the customer can ask for more
@@ -1967,8 +1982,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
     receiptForApproval({ approvalId, runId: a.run_id, tool: a.tool, args: (() => { try { return JSON.parse(a.args || '{}'); } catch { return {}; } })(), decision: 'rejected', decidedBy: decider, decidedVia, requestedAt: a.created_at });
     noteToolCall(a.run_id, { tool: a.tool, args: (() => { try { return JSON.parse(a.args || '{}'); } catch { return {}; } })(), refused: 'a person declined it', approvalId, approvedBy: decider });
     addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify({ result: { rejected: true, reason: 'A person declined this action. It did not run.' }, evidence: { executed: false } }) });
-    setRun(a.run_id, { status: 'running' });
-    drive(a.run_id).catch(e => console.error('fleet: drive after rejection failed:', e.message));
+    resumeAfterDecision(a, 'rejection', { approved: false });
     return { ok: true, status: 'rejected', executed: false };
   }
   const tool = toolRegistry.find(t => t.name === a.tool);
@@ -1976,6 +1990,8 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
   const agent = getManifest(run?.model?.split(':')[0] || 'concierge') || null;
   let args = {};
   try { args = JSON.parse(a.args || '{}'); } catch (e) { console.error('fleet: approval args unreadable:', e.message); }
+  // round 22: the amount a person typed on an unclear / other-currency desk card is the call's amount (and what the receipt records)
+  if (staffAmount != null) args = { ...args, amount: staffAmount };
   // the approved values go out: recipients and body unsealed at execution only (never into the thread or the model);
   // `args` (sealed) is what the thread, the receipts' hashes and the ledger keep
   const heldSeal = approvalSeals.get(approvalId);
@@ -2006,8 +2022,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
       role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool,
       content: JSON.stringify(sealed).slice(0, 8000),
     });
-    setRun(a.run_id, { status: 'running' });
-    drive(a.run_id).catch(e => console.error('fleet: drive after frame refusal failed:', e.message));
+    resumeAfterDecision(a, 'frame refusal');
     return {
       ok: true,
       status: 'approved',
@@ -2054,8 +2069,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
     });
     ledger.record('fleet.approved_tool_refused_frame', { tool: a.tool, runId: a.run_id, approvalId, code: result.agency_frame?.code }, 'fleet');
     addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify(sealed).slice(0, 8000) });
-    setRun(a.run_id, { status: 'running' });
-    drive(a.run_id).catch(e => console.error('fleet: drive after frame refusal failed:', e.message));
+    resumeAfterDecision(a, 'frame refusal');
     return {
       ok: true,
       status: 'approved',
@@ -2074,9 +2088,70 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
   sealed.evidence.receipt = receiptForApproval({ approvalId, runId: a.run_id, tool: a.tool, args, decision: 'approved', result, ms: now() - t0, decidedBy: decider, decidedVia, agentId: agent?.id, requestedAt: a.created_at });
   ledger.record('fleet.approved_tool_executed', { tool: a.tool, runId: a.run_id, approvalId, ok: !result?.error }, 'fleet');
   addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify(sealed).slice(0, 8000) });
-  setRun(a.run_id, { status: 'running' });
-  drive(a.run_id).catch(e => console.error('fleet: drive after approval failed:', e.message));
+  resumeAfterDecision(a, 'approval', { approved: true, result });
   return { ok: true, status: 'approved', executed: true, error: result?.error || null, result: sealed.result };
+}
+
+// ── Round 22 (ruling 1): the support desk's held cards in the SAME approval queue ───────────────────────────────────────────────
+// The desk (server/support/desk.js) answers a verified customer channel itself (no model run loop). Each ticket has one fleet thread
+// (agent_id 'support-desk', owned by the operator so it shows in the fleet panel) and one desk run (model 'support-desk:desk'). The
+// customer's turns go into the thread as origin 'customer' (what the money gate reads at approval time), the desk's replies as
+// 'assistant'. A held card is queued here through the same cap as a fleet call (moneyApprovalCapped: 5 per conversation, 20 per
+// customer, 10 anonymous) with the customer's id on the row; staff decide it with decideApproval (POST /api/fleet/approvals/:id).
+// After a decision a desk run is never driven by a model: the desk's hook is told instead, and the run rests.
+export const DESK_AGENT_ID = 'support-desk';
+const isDeskRun = runId => { try { return String(db.prepare('SELECT model FROM runs WHERE id = ?').get(runId)?.model || '').startsWith(DESK_AGENT_ID + ':'); } catch { return false; } };
+let deskDecisionHook = null;
+/** The desk's listener for decisions on its cards: fn({ approval, approved, result, kind }). */
+export function setDeskDecisionHook(fn) { deskDecisionHook = typeof fn === 'function' ? fn : null; }
+/** After a person's decision (or an expiry): a fleet run is driven again; a desk run rests and the desk is told. */
+function resumeAfterDecision(a, kind, { approved = false, result = null } = {}) {
+  if (isDeskRun(a.run_id)) {
+    try { const left = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE run_id = ? AND status = 'pending'").get(a.run_id).n; setRun(a.run_id, { status: left ? 'awaiting_approval' : 'done' }); } catch (_) {}
+    try { deskDecisionHook?.({ approval: a, approved, result, kind }); } catch (e) { console.error('fleet: desk decision hook:', e.message); }
+    return;
+  }
+  setRun(a.run_id, { status: 'running' });
+  drive(a.run_id).catch(e => console.error(`fleet: drive after ${kind} failed:`, e.message));
+}
+/** A ticket's thread and desk run. `subject`: { id } of the verified customer (stored as the run's subject: the cap key). */
+export function openDeskThread({ userId = 'local', title = 'Support desk ticket', subject = null } = {}) {
+  const tid = randomUUID(), runId = randomUUID(), t = now();
+  db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(tid, userId || 'local', DESK_AGENT_ID, String(title).slice(0, 100), t, t);
+  db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(runId, tid, userId || 'local', 'done', `${DESK_AGENT_ID}:desk`, t, t);
+  ensureRunPrivacyColumns();
+  const sKey = subjectKey(subject);
+  if (sKey) db.prepare('UPDATE runs SET subject = ? WHERE id = ?').run(sKey, runId);
+  if (subject != null) { runSubjectName.set(runId, subject); threadSubjectName.set(tid, subject); trimMap(runSubjectName); trimMap(threadSubjectName); }
+  return { threadId: tid, runId };
+}
+/** A line on a desk thread: the customer's (origin 'customer') or the desk's reply (role 'assistant'). */
+export function addDeskMessage(threadId, runId, role, content, origin = null) {
+  addMsg(threadId, runId, { role, content: String(content ?? ''), ...(origin ? { origin } : {}) });
+  try { db.prepare('UPDATE threads SET updated_at = ? WHERE id = ?').run(now(), threadId); } catch (_) {}
+}
+/** Queue a desk card as an approval: { approvalId } | { refused, scope, message } (cap reached, or the queue could not be read). */
+export function queueDeskApproval({ userId = 'local', threadId, runId, tool, args, subjectId = null }) {
+  const ctx = { threadId, runId };
+  const capped = moneyApprovalCapped(tool, ctx);
+  if (capped) {
+    try { ledger.record('fleet.approval_queue_refused', { tool, runId, threadId, subjectSha: capped.subjectSha, scope: capped.scope, pending: capped.pending, cap: capped.cap, source: DESK_AGENT_ID }, 'fleet'); } catch (_) {}
+    return { refused: true, scope: capped.scope, message: capped.message };
+  }
+  const approvalId = randomUUID();
+  db.prepare(`INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
+    .run(approvalId, runId, threadId, userId || 'local', approvalId, tool, JSON.stringify(args ?? {}), now());
+  if (subjectId) { ensureApprovalSubjectColumn(); db.prepare('UPDATE approvals SET subject_id = ? WHERE id = ?').run(String(subjectId).slice(0, 120), approvalId); }
+  if (approvalTtlKind(tool) === 'money') { ensureApprovalCapColumn(); db.prepare('UPDATE approvals SET cap_key = ? WHERE id = ?').run(approvalCapKey(ctx), approvalId); }
+  setRun(runId, { status: 'awaiting_approval' });
+  broadcastFn('fleet', { type: 'approval_needed', approvalId, tool, source: DESK_AGENT_ID });
+  return { approvalId };
+}
+/** Withdraw a desk card's pending approval (the customer withdrew or changed it): it can no longer be approved. */
+export function withdrawDeskApproval(approvalId, reason = 'withdrawn by the customer') {
+  const r = db.prepare("UPDATE approvals SET status = 'cancelled', decided_at = ? WHERE id = ? AND status = 'pending'").run(now(), approvalId);
+  if (r.changes) { try { ledger.record('fleet.approval_withdrawn', { approvalId, reason: String(reason).slice(0, 120), source: DESK_AGENT_ID }, 'fleet'); } catch (_) {} }
+  return r.changes > 0;
 }
 
 export function listAgents(userId) {

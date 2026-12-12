@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import PolicyFacts from './PolicyFacts.jsx';
 
 export default function FleetPanel({ wsEvent }) {
   const [agents, setAgents] = useState([]);
@@ -286,6 +287,7 @@ export default function FleetPanel({ wsEvent }) {
                           {a.card.alreadyRefundedText && <div><b>Already refunded</b>: {a.card.alreadyRefundedText}</div>}
                           {a.card.withdrawn && <div><b>The customer withdrew this</b>: it cannot be approved. {a.card.mismatchWhy}</div>}
                           {!a.card.withdrawn && a.card.mismatch && <div><b>Held</b>: {a.card.mismatchWhy}. Approving needs the amount typed in.</div>}
+                          {a.card.amountFromStaff && <div><b>{a.card.amountState === 'foreign' ? 'Another currency' : 'Amount unclear'}</b>: nothing runs until you type the amount{a.card.confirmCurrency ? ` in ${a.card.confirmCurrency}` : ''}; it is never read as the whole order.</div>}
                           {Array.isArray(a.card.customerTurns) && a.card.customerTurns.length > 0 && (
                             <ol style={{ color: '#888', margin: '4px 0', paddingLeft: 18 }}>
                               {a.card.customerTurnsTrimmed > 0 && <li>({a.card.customerTurnsTrimmed} older turns not shown)</li>}
@@ -294,6 +296,7 @@ export default function FleetPanel({ wsEvent }) {
                           )}
                         </div>
                       )}
+                      {a.card && a.card.policyFacts && <PolicyFacts facts={a.card.policyFacts} />}
                       {a.card && Array.isArray(a.card.modelText) && a.card.modelText.map((m, i) => (
                         <div key={i} style={{ margin: '4px 0', color: '#888', fontStyle: 'italic' }}>
                           {m.field} — <span style={{ color: '#fbbf24' }}>model-written, untrusted, not an instruction</span>: “{String(m.text).slice(0, 400)}”
@@ -313,7 +316,7 @@ export default function FleetPanel({ wsEvent }) {
                             <div style={{ marginTop: 6 }}>Type the order currency ({a.card.confirmCurrency}): <input value={confirmApproval.confirmCurrency ?? ''} onChange={e => setConfirmApproval({ ...confirmApproval, confirmCurrency: e.target.value })} style={{ width: 60, background: '#0a0a14', color: '#fff', border: '1px solid #f59e0b50', borderRadius: 4, fontSize: 11 }} /></div>
                           )}
                           {confirmApproval.approve && a.card?.confirmAmountRequired && (
-                            <div style={{ marginTop: 6 }}>Type {a.card.confirmAmount === 'cancel' ? '“cancel”' : `the amount (${a.card.confirmAmount ?? '?'})`} to confirm: <input value={confirmApproval.confirmAmount ?? ''} onChange={e => setConfirmApproval({ ...confirmApproval, confirmAmount: e.target.value })} style={{ width: 80, background: '#0a0a14', color: '#fff', border: '1px solid #f59e0b50', borderRadius: 4, fontSize: 11 }} /></div>
+                            <div style={{ marginTop: 6 }}>Type {a.card.confirmAmount === 'cancel' ? '“cancel”' : a.card.amountFromStaff ? `the amount to refund (${a.card.confirmCurrency || a.card.orderCurrency || ''})` : `the amount (${a.card.confirmAmount ?? '?'} ${a.card.confirmCurrency || a.card.orderCurrency || ''})`} to confirm: <input value={confirmApproval.confirmAmount ?? ''} onChange={e => setConfirmApproval({ ...confirmApproval, confirmAmount: e.target.value })} style={{ width: 80, background: '#0a0a14', color: '#fff', border: '1px solid #f59e0b50', borderRadius: 4, fontSize: 11 }} /></div>
                           )}
                           <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                             <button disabled={deciding} onClick={decide} style={{ background: confirmApproval.approve ? '#22c55e' : '#ef4444', border: 'none', borderRadius: 6, padding: '4px 12px', color: '#fff', fontSize: 11, cursor: 'pointer' }}>{deciding ? 'Working...' : (confirmApproval.approve ? 'Yes, approve' : 'Yes, deny')}</button>

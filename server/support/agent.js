@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { detectLanguageWithModel, say } from './language.js';
 import { answerQuestion } from './answer.js';
 import { ORDER_RE } from './customer-context.js';
-import { customerAmounts, negatesAction, foldDigits, matchRefundTemplate, matchClarifyAnswer, orderLines, namedLines, ASKABLE_UNCLEAR } from './amounts.js';
+import { customerAmounts, negatesAction, foldDigits, matchRefundTemplate, matchClarifyAnswer, orderLines, namedLines, ASKABLE_UNCLEAR, foreignCurrencies } from './amounts.js';
 import { moneyGate, plainConfirmation, greetingOnly } from './money-gate.js';
 
 export const INTENTS = Object.freeze(['question', 'refund', 'cancel', 'status', 'human']);
@@ -106,6 +106,71 @@ export function readChange(text, { orderId = null, lines = [] } = {}) {
 }
 const lineChoice = l => ({ amount: l.qty > 1 ? l.unit : l.total, label: l.qty > 1 ? `one ${l.name}` : l.name, words: l.words });
 
+// ── Round 22 (ruling 2): a card's amount is never lost or re-labelled ───────────────────────────────────────────────────────────────
+// Every held card carries `amountState`:
+//   'stated'   the customer's own amount, in the order's currency (`amount`)
+//   'whole'    the customer asked for the whole order and wrote no amount, share, number word or other number (`amount` null)
+//   'unclear'  an amount that cannot be read safely (`amount` null, never read as the whole order); `customerWrote` shows the words
+//   'foreign'  an amount in another currency than the order's (`customerAmount` + `customerCurrency`; `amount` null until staff confirm
+//              the converted order-currency amount on the approval screen)
+const MONEY_TOK = /(?:US\$|C\$|A\$|[$€£¥])\s?(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s?(dollars?|usd|bucks|euros?|eur|pounds?|gbp|yen|jpy)(?![\p{L}])/giu;
+const familyCode = f => (f.label === 'dollars' ? 'USD' : f.label === 'yen/yuan' ? 'JPY' : f.codes[0]);
+/** The other currency a piece of the customer's text names, against the order's: 'USD' | 'GBP' | ... | null. */
+export function foreignCurrencyOf(text, orderCurrency) {
+  const f = foreignCurrencies(String(text ?? ''), orderCurrency || 'USD');
+  return f.length ? familyCode(f[0]) : null;
+}
+/** Anything amount-like in a customer text (beyond order numbers): an amount, a share, a number word, an unclear shape or a bare digit. */
+const amountish = text => { const t = foldDigits(String(text ?? '')); const c = customerAmounts(t); return c.amounts.length > 0 || c.partial || c.words || (c.unclear || []).length > 0 || /\d/.test(t.replace(new RegExp(ORDER_RE.source, 'gi'), ' ')); };
+/** The card amount fields for a held refund: { amount, amountState, customerWrote, customerAmount?, customerCurrency? }. */
+export function cardAmountFields({ amount = null, order = null, texts = [], wholeOk = null }) {
+  const cur = order?.currency || 'USD';
+  const own = (Array.isArray(texts) ? texts : [texts]).map(t => String(t ?? '')).filter(Boolean);
+  const customerWrote = own.slice(-3).map(t => t.slice(0, 200));
+  // the latest customer text that holds an amount decides the currency the customer meant
+  const withAmount = [...own].reverse().find(t => customerAmounts(foldDigits(t)).amounts.length) || null;
+  const foreign = withAmount ? foreignCurrencyOf(withAmount, cur) : null;
+  if (foreign) {
+    const said = customerAmounts(foldDigits(withAmount)).amounts;
+    const customerAmount = amount != null && said.some(a => Math.abs(a - amount) < 0.005) ? Number(amount) : said.length === 1 ? said[0] : null;
+    if (customerAmount != null) return { amount: null, amountState: 'foreign', customerAmount, customerCurrency: foreign, customerWrote };
+    return { amount: null, amountState: 'unclear', customerWrote };
+  }
+  if (amount != null && Number.isFinite(Number(amount))) return { amount: Number(amount), amountState: 'stated', customerWrote };
+  // 'whole' only when the customer asked for the whole order in so many words (a whole-order template turn), or the caller knows it
+  // (a policy hold of a request the money gate read as the whole order); an item named, a vague answer or any number is unclear
+  const whole = !own.some(amountish) && (wholeOk === true || (wholeOk == null && own.some(t => matchRefundTemplate(t)?.kind === 'whole')));
+  return { amount: null, amountState: whole ? 'whole' : 'unclear', customerWrote };
+}
+/** Per-order amounts in one message naming several orders ("ORD-1001 $10 and ORD-1002 $5", "$10 on ORD-1001, $5 on ORD-1002"):
+ *  Map id -> { amount, currency } for each order with exactly one amount right next to it; `loose` is true when the message holds
+ *  an amount-like word that belongs to no order (then the orders without their own amount are unclear, never the whole order). */
+export function perOrderAmounts(text) {
+  const t = foldDigits(String(text ?? '').slice(0, 4000));
+  const ids = [...t.matchAll(new RegExp(ORDER_RE.source, 'gi'))].map(m => ({ id: m[0].toUpperCase(), start: m.index, end: m.index + m[0].length }));
+  const toks = [...t.matchAll(MONEY_TOK)].filter(m => !ids.some(o => m.index < o.end && m.index + m[0].length > o.start))
+    .map(m => { const raw = m[1] ?? m[2]; const sym = m[0].match(/US\$|C\$|A\$|[$€£¥]/)?.[0]; const word = (m[3] || '').toLowerCase();
+      const currency = sym === '€' || /^eur/.test(word) ? 'EUR' : sym === '£' || /^(?:pound|gbp)/.test(word) ? 'GBP' : sym === '¥' || /^(?:yen|jpy)/.test(word) ? 'JPY' : sym === 'C$' ? 'CAD' : sym === 'A$' ? 'AUD' : 'USD';
+      return { amount: Math.round(Number(String(raw).replace(',', '.')) * 100) / 100, currency, start: m.index, end: m.index + m[0].length }; });
+  const per = new Map(), twice = new Set();
+  let loose = false;
+  const CONNECT_AFTER = /^[\s:,=\-–]*(?:(?:for|is|of|was|refund(?:ed)?)\s+)?(?:about\s+|just\s+|only\s+)?$/i;
+  const CONNECT_BEFORE = /^\s*(?:back\s+)?(?:on|for|from|of|to)\s+(?:(?:my|the)\s+)?(?:order\s+)?$/i;
+  for (const k of toks) {
+    const next = ids.find(o => o.start >= k.end), prev = [...ids].reverse().find(o => o.end <= k.start);
+    let owner = null;
+    if (next && CONNECT_BEFORE.test(t.slice(k.end, next.start))) owner = next.id;
+    else if (prev && CONNECT_AFTER.test(t.slice(prev.end, k.start))) owner = prev.id;
+    if (!owner) { loose = true; continue; }
+    if (per.has(owner)) twice.add(owner); else per.set(owner, { amount: k.amount, currency: k.currency });
+  }
+  for (const id of twice) per.delete(id);
+  // any other amount-like word (a share, a number word, a bare number) belongs to no order we can name
+  let rest = t; for (const x of [...ids, ...toks].sort((a, b) => b.start - a.start)) rest = rest.slice(0, x.start) + ' '.repeat(x.end - x.start) + rest.slice(x.end);
+  if (amountish(rest)) loose = true;
+  return { per, loose: loose || twice.size > 0, anyAmount: toks.length > 0 };
+}
+
 function baseAgent({ actions, context, chat, answer }) {
   /**
    * Handle one customer message. `state` carries what is pending between turns (an order number asked for, a clarifying
@@ -141,7 +206,12 @@ function baseAgent({ actions, context, chat, answer }) {
     const cur = o => o?.currency || actions.policy?.baseCurrency || 'USD';
     const newId = () => 'q-' + randomUUID().slice(0, 8);
     const newCardId = () => 'card-' + randomUUID().slice(0, 8);
-    const changedCard = (card, amount, note) => ({ ...card, status: 'changed_by_customer', previous: card.amount ?? null, amount, changedAt: Date.now(), note });
+    // round 22 (ruling 2): the card's amount fields move together (amount, amountState, customerAmount, customerCurrency), and the
+    // previous amount keeps its own state, so an unclear amount is never shown as "the whole order"
+    const custTexts = () => turns.filter(t => t.origin === 'customer').map(t => t.text);
+    const cardLabel = c => c.amountState === 'foreign' ? `${fmtMoney(c.customerAmount, c.customerCurrency)} (${c.customerCurrency}, not the order's ${c.currency})`
+      : c.amount != null ? fmtMoney(c.amount, c.currency) : c.amountState === 'unclear' ? 'an amount a person must check' : 'the whole order';
+    const changedCard = (card, fields, note) => { const { customerAmount: _a, customerCurrency: _c, ...rest } = card; return { ...rest, ...fields, status: 'changed_by_customer', previous: card.amount ?? null, previousState: card.amountState || (card.amount != null ? 'stated' : 'whole'), previousLabel: cardLabel(card), changedAt: Date.now(), note, policyFacts: actions.facts?.(card.orderId, customerId, { amount: fields.amount ?? null }) ?? card.policyFacts ?? null }; };
 
     // ── ruling 3: a cancel waiting for "yes" ──
     if (p.kind === 'confirmCancel' && p.orderId) {
@@ -165,6 +235,8 @@ function baseAgent({ actions, context, chat, answer }) {
       if (order) {
         if (isWithdrawal(text) || BARE_NO.test(text)) return finish('withdrawn', say('refundWithdrawn', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote: 'the customer withdrew the refund request before it ran' } });
         const ans = matchClarifyAnswer(text, ask);
+        // round 22 (ruling 2): an answer in another currency than the order's is held with both currencies, never asked about in the order's
+        if (customerAmounts(foldDigits(text)).amounts.length && foreignCurrencyOf(text, cur(order))) return hold(orderId, order, null, `the customer answered in another currency (${foreignCurrencyOf(text, cur(order))}) than the order's (${cur(order)}): "${String(text).slice(0, 160)}"`);
         if (ans && ans.option && ans.option.key === 'amount' && Number(ans.option.amount) > Number(order.remaining ?? order.total) + 0.005) return hold(orderId, order, Number(ans.option.amount), `the customer answered ${ans.option.amount}, above what is left on the order (${order.remaining ?? order.total})`);
         if (ans && ans.option) return act({ intent: 'refund', orderId, amount: ans.option.key === 'whole' ? null : Number(ans.option.amount), clarified: ask });
         const ch = (ans && ans.change) || readChange(text, { orderId, lines: ask.lines || [] });
@@ -175,7 +247,7 @@ function baseAgent({ actions, context, chat, answer }) {
           turn.basis = again.id;
           return finish('ask', say('askAgain', lang) + askText(again, order), { intent: 'refund', orderId, pending: { kind: 'clarify', ask: again } });
         }
-        return hold(orderId, order, null, `the customer's answer to the question was not clear: "${String(text).slice(0, 160)}"`);
+        return hold(orderId, order, null, `the customer's answer to the question was not clear: "${String(text).slice(0, 160)}"`, {}, { wholeOk: false });
       }
     }
 
@@ -191,10 +263,13 @@ function baseAgent({ actions, context, chat, answer }) {
         const ch = readChange(text, { orderId, lines: orderLines(order) });
         if (ch) {
           const amount = ch.amount != null ? ch.amount : ch.item ? lineChoice(ch.item).amount : null;
-          const was = card.amount != null ? ` (it was ${fmtMoney(card.amount, cur(order))})` : ' (it was the whole order)';
-          const shown = amount != null ? fmtMoney(amount, cur(order)) : `the whole order (${fmtMoney(order.remaining ?? order.total, cur(order))})`;
-          const note = `changed by customer: ${card.amount != null ? fmtMoney(card.amount, cur(order)) : 'the whole order'} -> ${shown}${ch.item ? ` (${lineChoice(ch.item).label})` : ''}; the customer wrote "${String(text).slice(0, 160)}"`;
-          const c2 = changedCard(card, amount, note);
+          // round 22 (ruling 2): "$40" on a EUR order is never shown or stored as €40: both currencies on the card, no amount until staff convert it
+          const fc = ch.amount != null ? foreignCurrencyOf(text, cur(order)) : null;
+          const fields = fc ? { amount: null, amountState: 'foreign', customerAmount: ch.amount, customerCurrency: fc } : { amount, amountState: amount != null ? 'stated' : 'whole' };
+          const was = ` (it was ${cardLabel({ ...card, currency: card.currency || cur(order) })})`;
+          const shown = fc ? cardLabel({ ...fields, currency: cur(order) }) : amount != null ? fmtMoney(amount, cur(order)) : `the whole order (${fmtMoney(order.remaining ?? order.total, cur(order))})`;
+          const note = `changed by customer: ${cardLabel({ ...card, currency: card.currency || cur(order) })} -> ${shown}${ch.item ? ` (${lineChoice(ch.item).label})` : ''}; the customer wrote "${String(text).slice(0, 160)}"`;
+          const c2 = changedCard(card, { ...fields, customerWrote: custTexts().slice(-3).map(t => t.slice(0, 200)) }, note);
           return finish('escalated', say('cardChanged', lang, { order: orderId, amount: shown, was: was.replace(/^ \(it was (.*)\)$/, ' instead of $1') }), { intent: 'refund', orderId, action: { executed: false, card: c2, staffNote: note }, pending: { kind: 'held', card: c2 } });
         }
         if (greetingOnly(text) || plainConfirmation(text, { orderId })) return finish('escalated', say('stillWaiting', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, card, staffNote: 'the customer wrote again while the card waits' }, pending: { kind: 'held', card } });
@@ -235,13 +310,19 @@ function baseAgent({ actions, context, chat, answer }) {
       const nf = missing.length ? ' ' + say('notFoundMany', lang, { orders: missing.join(', ') }) : '';
       if (intent === 'status') return finish('status', owned.map(([id, o]) => say('status', lang, { order: id, status: o.status })).join(' ') + nf, { intent, orderId: owned[0]?.[0] || null });
       if (!owned.length) return finish('refused', nf.trim(), { intent });
-      // the amount the customer put right before each order ("$10 on ORD-2001"), for the staff card only: a person decides
-      const per = new Map();
-      for (const m of foldDigits(String(text)).matchAll(new RegExp(String.raw`([$€£]\s?(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s?(?:dollars?|usd|euros?|eur|pounds?))\s+(?:on|for|from)\s+(?:(?:my|the)\s+)?(?:order\s+)?(${ORDER_RE.source})`, 'gi'))) {
-        const id = m[4].toUpperCase(); if (!per.has(id)) per.set(id, Number(String(m[2] ?? m[3]).replace(',', '.')));
-      }
-      const cards = owned.map(([id, o]) => ({ id: newCardId(), status: 'pending', action: intent, orderId: id, amount: intent === 'refund' ? (per.get(id) ?? null) : null, currency: cur(o), at: Date.now(),
-        policyFacts: actions.facts?.(id, customerId, { action: intent, amount: intent === 'refund' ? (per.get(id) ?? null) : null }) ?? null }));
+      // round 22 (ruling 2): the amount right next to each order, written either way round ("$10 on ORD-2001", "ORD-2001 $10",
+      // "ORD-2001: $10"), for the staff card only (a person decides). An order with no amount of its own is the whole order only when
+      // the message holds no amount-like word at all; otherwise it is unclear. An amount in another currency than that order's is foreign.
+      const { per, loose, anyAmount } = perOrderAmounts(text);
+      const wrote = [String(text).slice(0, 200)];
+      const fieldsFor = (id, o) => {
+        if (intent !== 'refund') return { amount: null, amountState: 'cancel' };
+        const p = per.get(id);
+        if (p) return p.currency !== String(cur(o)).toUpperCase() ? { amount: null, amountState: 'foreign', customerAmount: p.amount, customerCurrency: p.currency, customerWrote: wrote } : { amount: p.amount, amountState: 'stated', customerWrote: wrote };
+        return { amount: null, amountState: loose || anyAmount ? 'unclear' : 'whole', customerWrote: wrote };
+      };
+      const cards = owned.map(([id, o]) => { const f = fieldsFor(id, o); return { id: newCardId(), status: 'pending', action: intent, orderId: id, ...f, currency: cur(o), at: Date.now(),
+        policyFacts: actions.facts?.(id, customerId, { action: intent, amount: f.amount }) ?? null }; });
       const list = cards.map(c => c.orderId).join(', ');
       const staffNote = `one message names ${ids.length} orders (${ids.join(', ')}): each is held for a person on its own card; the customer wrote "${String(text).slice(0, 200)}"`;
       return finish('escalated', say(intent === 'cancel' ? 'heldManyCancel' : 'heldMany', lang, { orders: list }) + nf, { intent, orderId: cards[0].orderId, action: { executed: false, cards, staffNote }, pending: { kind: 'heldMany', intent, cards } });
@@ -252,6 +333,8 @@ function baseAgent({ actions, context, chat, answer }) {
       const id = newId();
       let ask;
       if (ch.amount != null) {
+        const fc = foreignCurrencyOf(text, cur(order));
+        if (fc) return hold(orderId, order, ch.amount, `the customer named another currency (${fc}) than the order's (${cur(order)})`);
         if (Number.isFinite(rem) && ch.amount > rem + 0.005) return hold(orderId, order, ch.amount, `the customer changed the amount to ${ch.amount}, above what is left on the order (${rem})`);
         ask = { id, kind: 'confirm', source: 'customer', orderId, options: [{ key: 'confirm', amount: ch.amount }], lines: prev.lines || [] };
       } else if (ch.item) {
@@ -271,8 +354,10 @@ function baseAgent({ actions, context, chat, answer }) {
       return item ? say('askScopeItem', lang, { total, item: item.label, itemAmount: fmtMoney(item.amount, c) }) : say('askScopeWhole', lang, { order: ask.orderId, total });
     }
     /** Hold a refund for a person, with an approval card kept in the ticket's state (ruling 2). */
-    function hold(orderId, order, amount, staffNote, extra = {}) {
-      const card = { id: newCardId(), status: 'pending', orderId, amount: amount ?? null, currency: cur(order), at: Date.now(), policyFacts: actions.facts?.(orderId, customerId, { amount: amount ?? null }) ?? null };
+    function hold(orderId, order, amount, staffNote, extra = {}, { wholeOk = null } = {}) {
+      // round 22 (ruling 2): stated / whole / unclear / foreign, from the amount and the customer's own words
+      const f = cardAmountFields({ amount: amount ?? null, order, texts: custTexts(), wholeOk });
+      const card = { id: newCardId(), status: 'pending', orderId, ...f, currency: cur(order), at: Date.now(), policyFacts: actions.facts?.(orderId, customerId, { amount: f.amount }) ?? null };
       return finish('escalated', say('needsApproval', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote, card, ...extra }, pending: { kind: 'held', card } });
     }
 
@@ -351,7 +436,7 @@ function baseAgent({ actions, context, chat, answer }) {
       let r = await actions.perform(actName, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid, ...lockCheck });
       if (r.unknown) r = await actions.perform(actName, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid, ...lockCheck });   // one retry, same key: reconciles
       if (r.executed) return actName === 'refund' ? finish('refunded', say('refunded', lang, { amount: Number(r.amount).toFixed(2), order: orderId }), { intent, orderId, action: r }) : finish('cancelled', say('cancelled', lang, { order: orderId }), { intent, orderId, action: r, cancelledAdd: orderId });
-      if (r.needsApproval) return actName === 'refund' ? hold(orderId, order, amount, r.reasons.join('; '), { ...r }) : finish('escalated', say('needsApproval', lang, { order: orderId }), { intent, orderId, action: { ...r, staffNote: r.reasons.join('; ') } });
+      if (r.needsApproval) return actName === 'refund' ? hold(orderId, order, amount, r.reasons.join('; '), { ...r }, { wholeOk: amount == null }) : finish('escalated', say('needsApproval', lang, { order: orderId }), { intent, orderId, action: { ...r, staffNote: r.reasons.join('; ') } });
       return finish('refused', say('refused', lang, { order: orderId, why: (r.reasons || [r.error || 'it could not be done']).join('; ') }), { intent, orderId, action: r });
     }
   }

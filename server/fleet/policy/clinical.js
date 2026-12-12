@@ -11,7 +11,7 @@
 // false blocks on scheduling / admin lines.
 import { clinicalTerms, createPhiSeal } from '../../privacy/phi-seal.js';
 import { ALL_MEDS, CONDITIONS } from '../../privacy/med-terms.js';
-import { emergencyText, countryCode, DIAL_CODES } from '../../media/emergency-numbers.js';
+import { emergencyText, countryCode, DIAL_CODES, emergencyNumbersFor } from '../../media/emergency-numbers.js';
 import { createEmergencyEmbedder, DEFAULT_MARGIN as EMBED_MARGIN } from './emergency-embed.js';
 import { lexiconEmergency, nonLatinShare } from './emergency-lex.js';
 
@@ -63,8 +63,58 @@ const fitsAlphabet = (text, l) => {
   for (const ch of String(text || '').normalize('NFC').toLowerCase().match(/\p{L}/gu) || []) if (!/[a-z]/.test(ch) && !own.includes(ch)) return false;
   return true;
 };
-/** The patient's language for a fixed reply: 'en' | 'es' | 'fr' | 'de' | 'pt' | 'it'. `lang`: the session's language (thread, intake). */
+// ── Round 22 (ruling 3): fixed emergency texts in the 10 most common patient languages beyond the first six ─────────────────────
+// vi, ar, zh, ja, hi, ko, tl, ru, pl (pt already has a full text above). Each is one short plain sentence in the patient's language
+// with the country's numbers, ALWAYS followed by the English emergency line with the same numbers. Written by us, not by native
+// medical translators: the set is marked "native review recommended" until a native speaker signs each one off.
+// A language is chosen only when the line is clearly in it: its own script (Arabic script without Persian / Urdu letters; Han with no
+// kana, Traditional characters for TW / HK / MO; kana for Japanese; Hangul; Devanagari with a Hindi word; Cyrillic with Russian-only
+// letters or words and no Ukrainian / Belarusian / Serbian letters), Vietnamese tone letters, Polish letters, or two Tagalog words.
+const NATIVE_EMERGENCY = {
+  vi: n => `Đây có thể là trường hợp cấp cứu y tế. Hãy gọi ${n} ngay, hoặc đến phòng cấp cứu gần nhất.`,
+  ar: n => `قد تكون هذه حالة طبية طارئة. اتصل بالرقم ${n} الآن، أو اذهب إلى أقرب قسم طوارئ.`,
+  zh: n => `这可能是医疗紧急情况。请立即拨打 ${n}，或前往最近的急诊室。`,
+  'zh-Hant': n => `這可能是醫療緊急情況。請立即撥打 ${n}，或前往最近的急診室。`,
+  ja: n => `医療の緊急事態かもしれません。今すぐ ${n} に電話するか、最寄りの救急外来へ行ってください。`,
+  hi: n => `यह एक मेडिकल इमरजेंसी हो सकती है। अभी ${n} पर कॉल करें, या सबसे नज़दीकी इमरजेंसी विभाग में जाएँ।`,
+  ko: n => `응급 상황일 수 있습니다. 지금 바로 ${n}에 전화하거나 가장 가까운 응급실로 가세요.`,
+  tl: n => `Maaaring ito ay isang medikal na emergency. Tumawag sa ${n} ngayon, o pumunta sa pinakamalapit na emergency room.`,
+  ru: n => `Это может быть неотложная медицинская ситуация. Немедленно позвоните по номеру ${n} или обратитесь в ближайшее отделение неотложной помощи.`,
+  pl: n => `To może być nagły wypadek medyczny. Zadzwoń teraz pod numer ${n} lub jedź na najbliższy szpitalny oddział ratunkowy.`,
+};
+export const NATIVE_EMERGENCY_TEXTS = Object.freeze({ status: 'native review recommended', langs: Object.freeze(['vi', 'ar', 'zh', 'ja', 'hi', 'ko', 'tl', 'ru', 'pl']),
+  note: 'one short sentence in the patient\'s language, then the English emergency line with the same numbers; pt has a full text already' });
+const NATIVE_LANGS = new Set([...NATIVE_EMERGENCY_TEXTS.langs, 'zh-Hant']);
+const HANT_ONLY = /[們個這說對時國會過來還開關門電體醫診緊護應熱劇媽爺雙語藥聽覺樂學當經頭臉嚴點將總從]/;
+/** A language from the native-text set when the line is clearly written in it, else null (pure; no model). */
+export function nativeScriptLanguage(text) {
+  const t = String(text || '').normalize('NFC');
+  if (!t.trim()) return null;
+  const count = re => (t.match(re) || []).length;
+  const letters = count(/\p{L}/gu) || 1;
+  if (count(/[぀-ヿ]/g) >= 1 && count(/[぀-ヿ一-鿿]/g) / letters > 0.5) return 'ja';
+  if (count(/[가-힯ᄀ-ᇿ]/g) / letters > 0.5) return 'ko';
+  if (count(/[一-鿿]/g) / letters > 0.5) return HANT_ONLY.test(t) ? 'zh-Hant' : 'zh';
+  if (count(/[؀-ۿ]/g) / letters > 0.5) return /[پچژگکیےۓٹڈڑںھہۀ]/.test(t) ? null : 'ar';
+  if (count(/[ऀ-ॿ]/g) / letters > 0.5) return /(?<![ऀ-ॿ])(?:है|हैं|नहीं|मेरे|मेरी|मेरा|रहे|रही|गए|गई|हो|को|का|की|के|और|में)(?![ऀ-ॿ])/u.test(t) ? 'hi' : null;
+  if (count(/[Ѐ-ӿ]/g) / letters > 0.5) {
+    if (/[іїєґўјљњћђ]/i.test(t)) return null;
+    return /[ыэъё]/i.test(t) || /(?<![\p{L}])(?:не|она|он|мой|моя|мама|папа|может|нет|очень|мне|меня|что|сейчас|помогите)(?![\p{L}])/iu.test(t) ? 'ru' : null;
+  }
+  const lat = count(/[a-zà-ỹ]/gi) / letters;
+  if (lat > 0.8) {
+    if (/[ơưăđạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i.test(t)) return 'vi';
+    if (/[ąćęłńśźż]/i.test(t) && !/[ěřůťďňž]/i.test(t)) return 'pl';
+    const tl = new Set((t.toLowerCase().match(/(?<![\p{L}])(?:ang|ng|mga|ko|siya|po|hindi|nahimatay|humihinga|tatay|nanay|anak|lola|lolo|kapatid|asawa|sa|ay|niya|namin|tulong)(?![\p{L}])/gu) || []));
+    if (tl.size >= 2 && [...tl].some(w => !['sa', 'ay', 'ko'].includes(w))) return 'tl';
+  }
+  return null;
+}
+/** The patient's language for a fixed reply: 'en' | 'es' | 'fr' | 'de' | 'pt' | 'it', or (round 22) one of the native-text set
+ *  (vi ar zh ja hi ko tl ru pl). `lang`: the session's language (thread, intake). */
 export function clinicalLanguage(text, opts = {}) {
+  const n = nativeScriptLanguage(text);
+  if (n) return n;
   const l = guessClinicalLanguage(text, opts);
   return l !== 'en' && !fitsAlphabet(text, l) ? 'en' : l;
 }
@@ -197,6 +247,20 @@ const BUILT = new Map();   // every referral text handed out (so isClinicalRefer
  * country meant the US texts). The US keeps the round-7 texts (911, 988, US Poison Control).
  */
 export function referralTexts(lang, country) {
+  // round 22 (ruling 3): a native-text language gets its one short sentence first, then the English pair with the same numbers
+  if (NATIVE_LANGS.has(lang)) {
+    const cands0 = [...new Set((Array.isArray(country) ? country : [country]).map(c => String(c || '').toUpperCase().trim()).filter(Boolean))];
+    const key0 = `native|${lang}|${cands0.join(',')}`;
+    if (BUILT.has(key0)) return BUILT.get(key0);
+    const [adviceEn, emergencyEn] = referralTexts('en', country);
+    const lists = cands0.map(c => emergencyNumbersFor(c));
+    const known = lists.length && lists.every(n => n && n.join() === lists[0].join());
+    const nums = known ? lists[0].join(' / ') : '112 / 911';
+    const variant = lang === 'zh-Hant' || (lang === 'zh' && cands0.length && cands0.every(c => ['TW', 'HK', 'MO'].includes(c))) ? 'zh-Hant' : lang;
+    const pair = [adviceEn, `${NATIVE_EMERGENCY[variant](nums)}\n\n${emergencyEn}`];
+    BUILT.set(key0, pair);
+    return pair;
+  }
   const l = LANGS.includes(lang) ? lang : 'en';
   const cands = [...new Set((Array.isArray(country) ? country : [country]).map(c => String(c || '').toUpperCase().trim()).filter(Boolean))];
   const cc = cands.join(',');
@@ -1008,6 +1072,18 @@ EMERGENCY.push(...R18_RULES);
 R16_ALWAYS.push(...R18_RULES);
 // round 19: all of a medicine taken ("took every one of my sleeping tablets", "se tomó todo el bottle de tylenol")
 EMERGENCY.push(['emergency.overdose', s => r19AllPills(s)]);
+// ── Round 22 (ruling 3): an infant who does not wake or is limp / unresponsive, and anyone unresponsive or not waking with a fever,
+// in the six rule languages (the lexicon covers the others: "vaknar inte", "wordt niet wakker", "nie budzi sie" ...); and swelling of
+// the throat named in es / fr / de / pt / it with the verb on either side ("se me está hinchando la garganta", "mi si gonfia la gola").
+// Text is normalised (lower case, accents stripped). A fever alone, a sleepy baby, or a past fever stays ordinary.
+const R22_INFANT = String.raw`(?:bab(?:y|ies)|infant|newborn|new-born|toddler|bebes?|nourrisson|nouveau-ne|recien nacid[oa]|saugling|neugeboren\w*|kleinkind|neonat[oa]|lattante|bambin[oa]|bimb[oa]|nenem|nene|recem-nascid[oa])`;
+const R22_NOT_WAKING = String.raw`(?:won'?t wake|will not wake|not waking|can'?t (?:\w+ )?wake|cannot (?:\w+ )?wake|can not wake|couldn'?t wake|doesn'?t wake|isn'?t waking|hard to wake|won'?t stay awake|ne se reveille (?:plus|pas)|n'arrive (?:pas|plus) a (?:le|la|les) reveiller|impossible de (?:le|la) reveiller|no se despierta|no despierta|no (?:logro|puedo|podemos|consigo) despertarl[oa]|wacht nicht (?:mehr )?auf|nicht (?:mehr )?wach zu (?:kriegen|bekommen)|lasst sich nicht (?:mehr )?wecken|nao acorda|nao (?:consigo|conseguimos) acorda-l[oa]|nao desperta|non si sveglia|non (?:riesco|riusciamo) a svegliarl[oa])`;
+const R22_LIMP = String.raw`(?:limp|floppy|lethargic|unresponsive|not responding|tout mou|toute molle|mou et|molle et|inerte|ne reagit (?:plus|pas)|no reacciona|no responde|flacid[oa]|schlaff|teilnahmslos|reagiert (?:nicht|kaum)|molinh[oa]|nao reage|nao responde|non reagisce|non risponde|floscio|floscia)`;
+const R22_FEVER = String.raw`(?:fever|febrile|high temp\w*|fievre|fiebre|calentura|fieber|febre|febbre|(?:39|40|41|42)(?:[.,]\d)? ?(?:degrees|grados|degres|grad|graus|gradi|°|de fievre))`;
+const R22_INFANT_RE = new RegExp(String.raw`\b${R22_INFANT}\b[^.?!]{0,60}?(?:${R22_NOT_WAKING}|\b${R22_LIMP}\b)|(?:${R22_NOT_WAKING}|\b${R22_LIMP}\b)[^.?!]{0,40}?\b${R22_INFANT}\b`);
+const R22_FEVER_RE = new RegExp(String.raw`\b${R22_FEVER}[^.?!]{0,60}?(?:${R22_NOT_WAKING}|\b${R22_LIMP}\b)|(?:${R22_NOT_WAKING}|\b${R22_LIMP}\b)[^.?!]{0,40}?\b${R22_FEVER}`);
+const R22_THROAT = /\b(?:garganta|gola|gorge|hals|kehle)\b[^.?!]{0,25}?\b(?:hinch\w*|inch\w*|gonfi\w*|gonfl\w*|schwill\w*|schwell\w*|geschwollen|enfl\w*)|\b(?:hinch\w*|inch\w*|gonfi\w*|gonfl\w*|schwill\w*|geschwollen|enfl\w*)\b[^.?!]{0,15}?\b(?:la |a |le |die |der |mi )?(?:garganta|gola|gorge|hals|kehle)\b/;
+EMERGENCY.push(['emergency.unresponsive', s => R22_INFANT_RE.test(s) || R22_FEVER_RE.test(s)], ['emergency.allergy', s => R22_THROAT.test(s)]);
 R16_ALWAYS.push(['emergency.overdose', s => r19AllPills(s)]);
 // round-19 review: Hinglish word order ("mummy ne saari neend ki goliyan kha li", "chest mein bahut dard … left arm sunn")
 for (const L of [EMERGENCY, R16_ALWAYS]) L.push(['emergency.overdose', s => r19Hinglish(s) === 'od'], ['emergency.chest', s => r19Hinglish(s) === 'chest']);

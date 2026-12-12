@@ -11,15 +11,33 @@ import { createCustomerContext } from './customer-context.js';
 import { createMockBackend, createSupportActions, createSupportTools } from './actions.js';
 import { DEFAULT_POLICY } from './policy.js';
 import { parseContacts } from './scan-words.js';
+import { createSupportAgent } from './agent.js';
+import { createDesk } from './desk.js';
+import { pageVia } from '../mcp/auth.js';
+import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
 
+/** Round 22 review: desk tickets hold customer messages (possible PHI), so reading them takes the stricter gate the security findings
+ *  use (server/security/routes.js findingsReadProblem): a Bearer token of any scope, the local operator secret, or Chandra's own page
+ *  credentials. A tokenless loopback caller is refused. null when allowed, else the reason. */
+export function deskReadProblem(req) {
+  if (req.principal) return null;
+  const op = req.headers?.[OPERATOR_HEADER];
+  if (op != null && operatorSecretMatches(String(op))) return null;
+  const via = pageVia(req);
+  if (via === 'browser-page' || via === 'browser-page-unpaired') return null;
+  return via === 'cookie-only' ? "the page cookie alone is not enough: Chandra's page also sends X-Chandra-UI from the same origin" : 'no token, operator secret or page credentials';
+}
+const deskRead = (req, res, next) => { const why = deskReadProblem(req); if (why) return res.status(403).json({ error: `Support desk tickets need a Bearer token, the local operator secret, or Chandra's own page (${why}).` }); next(); };
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
 const int = (v, lo, hi, d) => Math.min(hi, Math.max(lo, parseInt(v, 10) || d));
 const str = (v, max) => String(v ?? '').slice(0, max);
 
 let svc = null;
+const byDeps = new WeakMap();   // one service per deps object (a fresh one per request rebuilt the knowledge base every time)
 /** The live support service (lazy). deps for tests: { db, chat, backend }. */
 export async function getSupport(deps = {}) {
   if (svc && !deps.db) return svc;
+  if (deps.db && byDeps.has(deps)) return byDeps.get(deps);
   const db = deps.db || (await import('../db.js')).db;
   const chat = deps.chat || (async (messages, opts = {}) => (await import('../commerce/shared.js')).chatOllama(messages, { ...opts, priority: opts.priority || 'interactive' }));
   // meaning-based search as the last resort: the local nomic-embed-text model (server/retrieval/embedding.js)
@@ -36,8 +54,16 @@ export async function getSupport(deps = {}) {
     if (customerId) context.remember(customerId, { issue: question, outcome: r.status === 'answered' ? 'answered' : 'escalated', lang: l });
     return r;
   };
-  const s = { db, kb, context, backend, actions, answer, chat };
-  if (!deps.db) svc = s;
+  // round 22 (ruling 1): the round-21 desk answers the verified customer channel; its held cards go to the fleet approval queue
+  let desk = null;
+  if (actions) {
+    try {
+      const fleet = deps.fleet || await import('../fleet/runtime.js');
+      desk = createDesk({ db, agent: createSupportAgent({ kb, actions, context, chat }), fleet, userId: deps.deskUserId || 'local' });
+    } catch (e) { console.error(`[support] desk unavailable: ${e.message}`); }
+  }
+  const s = { db, kb, context, backend, actions, answer, chat, desk };
+  if (!deps.db) svc = s; else byDeps.set(deps, s);
   return s;
 }
 
@@ -64,6 +90,21 @@ export function installSupportRoutes(app, deps = {}) {
     if (!q) return res.status(400).json({ error: 'send { question }' });
     res.json(await (await get()).answer(q, { customerId: req.body?.customerId ? str(req.body.customerId, 120) : null }));
   }));
+  // round 22 (ruling 1): the desk on a verified customer channel. Same /api auth as POST /api/fleet/runs (a write needs the `run`
+  // scope; unauthenticated loopback only in dev): the authenticated channel names the customer it verified (`customer.id`), exactly
+  // like the fleet's `subject`; the message text never names the customer. With no desk (no store backend), nothing is answered: 503.
+  const desk = async () => { const s = await get(); if (!s.desk) throw Object.assign(new Error('the support desk is not available (no store backend is configured)'), { status: 503 }); return s.desk; };
+  app.post('/api/support/desk/messages', route(async (req, res) => {
+    const b = req.body || {};
+    const customer = b.customer && typeof b.customer === 'object' ? { id: b.customer.id } : null;
+    res.json(await (await desk()).message({ customer, text: b.text, ticketId: b.ticketId ? str(b.ticketId, 40) : null }));
+  }));
+  app.get('/api/support/desk/tickets/:id', deskRead, route(async (req, res) => {
+    const t = (await desk()).ticket(str(req.params.id, 40), req.query.customerId != null ? str(req.query.customerId, 120) : null);
+    if (!t) return res.status(404).json({ error: 'no such ticket' });
+    res.json(t);
+  }));
+  app.get('/api/support/desk/handoffs', deskRead, route(async (req, res) => res.json({ tickets: (await desk()).handoffs({ limit: int(req.query.limit, 1, 500, 50) }) })));
   app.get('/api/support/actions', route(async (req, res) => { const s = await get(); res.json({ backend: s.backend?.name || null, actions: s.actions ? s.actions.list({ limit: int(req.query.limit, 1, 500, 50) }) : [] }); }));
   app.get('/api/support/actions/:id/verify', route(async (req, res) => { const s = await get(); if (!s.actions) return res.status(404).json({ error: 'no support backend configured' }); res.json(s.actions.verify(req.params.id)); }));
 }
