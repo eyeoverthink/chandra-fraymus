@@ -41,7 +41,7 @@ async function runSpace(i, capability, input, ctx) {
     const { event_id: eventId } = await start.json();
     if (!eventId) throw new Error('the Space did not return an event id');
     ctx.onProgress?.('generating', 0.2);
-    const ev = await fetch(`${base}/call/${fn}/${encodeURIComponent(eventId)}`, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: ctx.signal ?? AbortSignal.timeout(1_800_000) });
+    const ev = await fetch(`${base}/call/${fn}/${encodeURIComponent(eventId)}`, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(i.timeoutMs ?? 1_800_000)].filter(Boolean)) });
     if (!ev.ok) throw new Error(`the Space's result stream answered HTTP ${ev.status}`);
     const text = await ev.text();
     let event = null, data = null;

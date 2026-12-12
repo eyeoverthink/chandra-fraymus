@@ -121,6 +121,40 @@ test('hf inference mode posts inputs with the token and saves the image', async 
   assert.equal(r.files[0].mime, 'image/png');
 });
 
+test('a same-origin result that redirects to another origin does not carry the key header there', async () => {
+  const seenAtB = [];
+  const b = express().get('/file.mp4', (req, res) => { seenAtB.push(req.headers); res.type('video/mp4').send(mp4); }).listen(0, '127.0.0.1');
+  await new Promise(r => b.once('listening', r));
+  const bUrl = `http://127.0.0.1:${b.address().port}`;
+  app.post('/json-redir', (_q, res) => res.json({ url: `${base()}/redir` }));
+  app.get('/redir', (_q, res) => res.redirect(302, `${bUrl}/file.mp4`));
+  try {
+    const recipe = { request: { url: `${base()}/json-redir`, headers: { 'x-goog-api-key': '{{key}}' }, body: {} }, response: { type: 'json', resultPath: 'url' } };
+    const r = await runRecipe(recipe, { key: 'sk-test-1' }, { outDir, kind: 'video', onProgress: () => {} });
+    assert.equal(r.files[0].mime, 'video/mp4');
+    assert.equal(seenAtB.length, 1);
+    assert.equal(seenAtB[0]['x-goog-api-key'], undefined);
+  } finally { b.close(); }
+});
+
+test('each redirect hop is checked, and a public provider may not send Chandra to the private network', async () => {
+  app.get('/to-ftp', (_q, res) => res.redirect(302, 'ftp://10.0.0.9/x'));
+  await assert.rejects(downloadCapped(`${base()}/to-ftp`, { kind: 'video', outDir }), e => e.code === 'bad_url');
+  assert.throws(() => assertProviderUrl('https://10.0.0.5/v1', { allowPrivate: false }), e => e.code === 'bad_url');
+  assert.throws(() => assertProviderUrl('http://127.0.0.1:8787/api', { allowPrivate: false }), e => e.code === 'bad_url');
+  assert.doesNotThrow(() => assertProviderUrl('https://cdn.example.com/x', { allowPrivate: false }));
+  await assert.rejects(downloadCapped(`${base()}/file.mp4`, { kind: 'video', outDir, allowPrivate: false }), e => e.code === 'bad_url');
+});
+
+test('a Space whose result never completes times out instead of holding a slot', async () => {
+  app.post('/gradio_api/call/hang', (_q, res) => res.json({ event_id: 'h1' }));
+  app.get('/gradio_api/call/hang/h1', (_q, res) => { res.type('text/event-stream'); res.write('event: generating\ndata: null\n\n'); /* never ends */ });
+  const inst = { id: 'hf3', type: 'hf', mode: 'space', fn: 'hang', capabilities: ['t2v'], endpoint: `${base()}/gradio_api`, timeoutMs: 300 };
+  const t0 = Date.now();
+  await assert.rejects(hf.run(inst, 't2v', { prompt: 'x', seconds: 2 }, ctx()));
+  assert.ok(Date.now() - t0 < 5000);
+});
+
 test('hf space mode reads the SSE complete event and downloads the file', async () => {
   const inst = { id: 'hf2', type: 'hf', mode: 'space', fn: 'gen', capabilities: ['t2v'], endpoint: `${base()}/gradio_api`, data: ['{{prompt}}', '{{seconds}}'] };
   const r = await hf.run(inst, 't2v', { prompt: 'a dog', seconds: 3 }, ctx());

@@ -11,7 +11,7 @@
  * Vars: key, prompt, negative, seconds, seed, width, height, image_b64, mask_b64, image_mime, text, voice, id.
  * Every error leaving here is redacted (no key, no URL).
  */
-import { assertProviderUrl, downloadCapped, saveMedia, sniffMime } from './fetch-safe.js';
+import { assertProviderUrl, downloadCapped, saveMedia, sniffMime, isPrivateUrl } from './fetch-safe.js';
 import { redact } from './secrets.js';
 
 const VAR_RE = /\{\{\s*([a-z_][a-z0-9_]*)\s*\}\}/gi;
@@ -64,7 +64,7 @@ export async function saveResult(value, { kind, outDir, headers, requestUrl, fet
   if (typeof value !== 'string' || !value) throw new Error('the provider\'s answer held no result');
   if (/^https?:\/\//i.test(value)) {
     const sameOrigin = (() => { try { return new URL(value).origin === new URL(requestUrl).origin; } catch { return false; } })();
-    return downloadCapped(value, { kind, outDir, headers: sameOrigin ? headers : {}, fetchImpl, signal });
+    return downloadCapped(value, { kind, outDir, headers: sameOrigin ? headers : {}, fetchImpl, signal, allowPrivate: isPrivateUrl(requestUrl) });
   }
   const m = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(value);
   const buf = Buffer.from(m ? m[3] : value, 'base64');

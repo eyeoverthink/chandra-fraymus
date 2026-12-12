@@ -23,13 +23,23 @@ function privateHost(h) {
   return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
 }
 
-export function assertProviderUrl(url) {
+/**
+ * Check a provider URL. https anywhere, or http on this machine / the private network. With allowPrivate false
+ * (a result URL handed back by a provider that is itself public) private and loopback hosts are refused whatever the
+ * protocol, so a remote provider cannot point Chandra at itself or the LAN.
+ */
+export function assertProviderUrl(url, { allowPrivate = true } = {}) {
   let u;
   try { u = new URL(String(url)); } catch { throw Object.assign(new Error('provider url is not a url'), { code: 'bad_url' }); }
+  const priv = privateHost(u.hostname);
+  if (!allowPrivate && priv) throw Object.assign(new Error('a provider result may not point at this machine or the private network'), { code: 'bad_url' });
   if (u.protocol === 'https:') return u;
-  if (u.protocol === 'http:' && privateHost(u.hostname)) return u;
+  if (u.protocol === 'http:' && priv) return u;
   throw Object.assign(new Error('provider urls must be https, or http on this machine or the private network'), { code: 'bad_url' });
 }
+
+/** Is this URL on this machine or the private network? */
+export function isPrivateUrl(url) { try { return privateHost(new URL(String(url)).hostname); } catch { return false; } }
 
 /** Recognise a media file from its first bytes (many APIs answer application/octet-stream). */
 export function sniffMime(buf) {
@@ -72,13 +82,28 @@ async function readCapped(res, cap) {
   return Buffer.concat(chunks);
 }
 
-/** Download (or read a Response) into outDir with the kind's cap and type check. */
-export async function downloadCapped(source, { kind, outDir, headers = {}, fetchImpl = fetch, signal } = {}) {
-  let res = source;
-  if (typeof source === 'string') {
-    assertProviderUrl(source);
-    res = await fetchImpl(source, { headers, signal: signal ?? AbortSignal.timeout(300_000), redirect: 'follow' });
+/**
+ * Fetch a URL following at most 5 redirects by hand: every hop is checked with assertProviderUrl, and the caller's
+ * headers (which may carry a key) are sent only while the origin stays the one first asked.
+ */
+export async function fetchChecked(url, { headers = {}, allowPrivate = true, fetchImpl = fetch, signal } = {}) {
+  let u = assertProviderUrl(url, { allowPrivate });
+  const origin = u.origin;
+  for (let hop = 0; hop <= 5; hop++) {
+    const res = await fetchImpl(u.href, { headers: u.origin === origin ? headers : {}, signal: signal ?? AbortSignal.timeout(300_000), redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+      try { await res.body?.cancel(); } catch {}
+      u = assertProviderUrl(new URL(res.headers.get('location'), u).href, { allowPrivate });
+      continue;
+    }
+    return res;
   }
+  throw Object.assign(new Error('the provider file redirected too many times'), { code: 'bad_url' });
+}
+
+/** Download (or read a Response) into outDir with the kind's cap and type check. */
+export async function downloadCapped(source, { kind, outDir, headers = {}, fetchImpl = fetch, signal, allowPrivate = true } = {}) {
+  const res = typeof source === 'string' ? await fetchChecked(source, { headers, allowPrivate, fetchImpl, signal }) : source;
   if (!res.ok) throw new Error(`the provider's file could not be fetched (HTTP ${res.status})`);
   const declared = res.headers.get('content-type') || '';
   const d = declared.split(';')[0].trim().toLowerCase();
