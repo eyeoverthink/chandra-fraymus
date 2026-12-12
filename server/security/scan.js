@@ -1,15 +1,15 @@
 // security.scan: walk a folder, run the rules, return findings + SARIF 2.1.0 + a short human summary.
 // Read-only: it opens files for reading, never writes, never executes scanned code, never makes a network call.
 // (The optional Semgrep wrapper runs only a semgrep binary that is already installed and only when asked.)
-import { readdirSync, lstatSync, readFileSync, existsSync, openSync, readSync, closeSync } from 'node:fs';
+import { readdirSync, lstatSync, readFileSync, existsSync, openSync, readSync, closeSync, readlinkSync } from 'node:fs';
 import { join, relative, sep, resolve, extname, basename, posix } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { analyzeSource } from './analyze.js';
 import { parseSimpleYaml } from './analyze-more.js';
-import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, terraformOpenVars, terraformVarValues, POLY_LANG } from './analyze-more.js';
+import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, terraformOpenVars, terraformVarValues, POLY_LANG, gitIgnoredPaths } from './analyze-more.js';
 import { UNMODELLED_FW } from './analyze.js';
-import { buildAuthModel, gateBehaviour, credentialGate } from './auth-model.js';
+import { buildAuthModel, gateBehaviour, credentialGate, resolveModule } from './auth-model.js';
 import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
 import { RULE_BY_ID, SEVERITY_ORDER } from './rules.js';
@@ -96,14 +96,15 @@ const isDtsName = (name) => /\.d\.[cm]?ts$/.test(name);
  */
 export function readSource(full) {
   const buf = readFileSync(full);
+  const sha = createHash('sha256').update(buf).digest('hex');   // round 21b: the code hash covers the bytes on disk
   let text;
   if (buf[0] === 0xff && buf[1] === 0xfe) text = buf.subarray(2).toString('utf16le');
   else if (buf[0] === 0xfe && buf[1] === 0xff) { const b = Buffer.from(buf.subarray(2)); b.swap16 && b.length % 2 === 0 ? b.swap16() : null; text = b.toString('utf16le'); }
   else text = buf.toString('utf8').replace(/^\uFEFF/, '');
   const sample = text.slice(0, 20000);
   const bad = (sample.match(/[\u0000-\u0008\u000E-\u001F\uFFFD]/g) || []).length;
-  if (sample.includes('\u0000') || bad > Math.max(4, sample.length * 0.02)) return { error: 'undecodable: binary or an unknown text encoding (not UTF-8 or UTF-16 with a byte-order mark)' };
-  return { text };
+  if (sample.includes('\u0000') || bad > Math.max(4, sample.length * 0.02)) return { error: 'undecodable: binary or an unknown text encoding (not UTF-8 or UTF-16 with a byte-order mark)', sha };
+  return { text, sha };
 }
 
 /** First bytes of a file (for a shebang). */
@@ -141,7 +142,12 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
   const out = []; const skipped = []; let overflow = 0; let stopped = false; // eslint-disable-line no-unused-vars
   const counts = { total: 0, byReason: {}, otherTypes: {}, symlinks: 0, tooLarge: 0, excluded: 0 };
   // round 19: code skipped only by the test/build folder policy is held back; scanRepo analyses it when shipped code requires it
+  // round 21b (ruling 1): every code file skipped by a POLICY (test or build folder, an exclude, a *.test/*.spec or
+  // *.min.js name, the size limit) is held back the same way: shipped code that requires it gets it analysed
   const held = [];
+  // round 21b (ruling 1): every file walked (skipped or not), for the code hash an inventory confirmation is tied to
+  const all = [];
+  const hold = (full, rel, size, key, reason) => held.push({ full, rel: rel.split(sep).join('/'), size, key, reason });
   const skip = (rel, reason, kind = 'file', key = reason) => {
     counts.total++; counts.byReason[key] = (counts.byReason[key] || 0) + 1;
     if (skipped.length < MAX_SKIP_LIST) skipped.push({ file: rel.split(sep).join('/') + (kind === 'dir' ? '/' : ''), reason, kind, key });
@@ -156,7 +162,7 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
       const rel = relative(root, full);
       let st;
       try { st = lstatSync(full); } catch (err) { skip(rel, `could not be read (${err.code || err.message})`, 'file', 'unreadable'); continue; }
-      if (st.isSymbolicLink()) { counts.symlinks++; skip(rel, 'symbolic link or junction: not followed (it may point outside the scanned folder)', 'file', 'symlink'); continue; }
+      if (st.isSymbolicLink()) { all.push({ full, rel: rel.split(sep).join('/'), link: true }); counts.symlinks++; skip(rel, 'symbolic link or junction: not followed (it may point outside the scanned folder)', 'file', 'symlink'); continue; }
       if (st.isDirectory()) {
         if (THIRD_PARTY_DIRS.has(e.name)) { counts.excluded++; skip(rel, THIRD_PARTY_DIRS.get(e.name), 'dir', 'third-party or tool folder'); continue; }
         let why = inherited;
@@ -167,6 +173,7 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
         continue;
       }
       if (!st.isFile()) continue;
+      all.push({ full, rel: rel.split(sep).join('/'), size: st.size, mtimeMs: st.mtimeMs });
       const ext = extname(e.name).toLowerCase();
       let kind = null; let lang = null;
       const textSkip = (reason, key) => { if (!inherited && !excluded(rel) && st.size <= MAX_BYTES && !BINARY_EXT.test(e.name)) out.push({ full, rel: rel.split(sep).join('/'), secretsOnly: true }); skip(rel, inherited ? inherited.reason : reason, 'file', inherited ? inherited.key : key); };
@@ -182,12 +189,12 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
         else { textSkip(h.startsWith('#!') ? `script for another interpreter (${h.split('\n')[0].slice(2, 60).trim()}): language unsupported; known-format secrets were still checked` : 'extensionless file without a JavaScript or Python shebang: not code this scanner reads; known-format secrets were still checked', h.startsWith('#!') ? 'other-language script' : 'extensionless, not JavaScript'); continue; }
       } else if (UNSUPPORTED_CODE.has(ext)) { counts.otherTypes[ext] = (counts.otherTypes[ext] || 0) + 1; textSkip(`language unsupported (${UNSUPPORTED_CODE.get(ext)}): this scanner has no rules for it, so its code is not analysed (it counts against coverage); known-format secrets were still checked`, 'language unsupported'); continue; }
       else { counts.otherTypes[ext] = (counts.otherTypes[ext] || 0) + 1; textSkip(`not a file type this scanner reads (${ext}): JavaScript, TypeScript, Python, Go, Java, templates, markup scripts, IaC and config files are read${BINARY_EXT.test(e.name) ? '' : '; known-format secrets were still checked'}`, 'other file type'); continue; }
-      if (inherited) { if (kind === 'code' && (inherited.key === 'test folder' || inherited.key === 'build output')) held.push({ full, rel: rel.split(sep).join('/'), size: st.size }); skip(rel, inherited.reason, 'file', inherited.key); continue; }
-      if (excluded(rel)) { counts.excluded++; skip(rel, 'excluded by the exclude list given to this scan', 'file', 'excluded by request'); continue; }
-      if (kind === 'code' && !includeTests && isTestName(e.name)) { skip(rel, 'test file (*.test.* / *.spec.*): not shipped; pass includeTests to scan it', 'file', 'test file'); continue; }
+      if (inherited) { if (kind === 'code' && (inherited.key === 'test folder' || inherited.key === 'build output' || inherited.key === 'excluded by request')) hold(full, rel, st.size, inherited.key, inherited.reason); skip(rel, inherited.reason, 'file', inherited.key); continue; }
+      if (excluded(rel)) { const why = 'excluded by the exclude list given to this scan'; if (kind === 'code') hold(full, rel, st.size, 'excluded by request', why); counts.excluded++; skip(rel, why, 'file', 'excluded by request'); continue; }
+      if (kind === 'code' && !includeTests && isTestName(e.name)) { const why = 'test file (*.test.* / *.spec.*): not shipped; pass includeTests to scan it'; hold(full, rel, st.size, 'test file', why); skip(rel, why, 'file', 'test file'); continue; }
       if (kind === 'code' && isDtsName(e.name)) { skip(rel, 'TypeScript declaration file (.d.ts): types only, no runtime code', 'file', 'type declarations'); continue; }
-      if (kind === 'code' && isMinName(e.name)) { skip(rel, 'minified bundle (.min.js): one long line the scanner cannot read reliably; scan its readable source', 'file', 'minified bundle'); continue; }
-      if (st.size > MAX_BYTES) { counts.tooLarge++; skip(rel, `larger than ${Math.round(MAX_BYTES / 1e6 * 10) / 10} MB: not read`, 'file', 'too large'); continue; }
+      if (kind === 'code' && isMinName(e.name)) { const why = 'minified bundle (.min.js): one long line the scanner cannot read reliably; scan its readable source'; hold(full, rel, st.size, 'minified bundle', why); skip(rel, why, 'file', 'minified bundle'); continue; }
+      if (st.size > MAX_BYTES) { if (kind === 'code') hold(full, rel, st.size, 'too large', 'too large'); counts.tooLarge++; skip(rel, `larger than ${Math.round(MAX_BYTES / 1e6 * 10) / 10} MB: not read`, 'file', 'too large'); continue; }
       // review r18: past the file limit every remaining file is still named, one by one
       if (out.length >= maxFiles) { stopped = true; skip(rel, `file limit of ${maxFiles} reached: not analysed`, 'file', 'file limit reached'); continue; }
       out.push({ full, rel: rel.split(sep).join('/'), config: kind === 'config', markup: kind === 'markup', poly: kind === 'poly' ? lang : null, template: kind === 'template' });
@@ -197,7 +204,7 @@ export function listFiles(root, { exclude = [], includeTests = false, maxFiles =
   counts.listed = skipped.length; counts.notListed = overflow;
   // secrets-only text files are capped too (a docs folder of 50k pages must not stall the scan)
   let nText = 0; const files = out.filter(f => !f.secretsOnly || ++nText <= maxFiles);
-  return { files, skipped, stats: counts, held };
+  return { files, skipped, stats: counts, held, all };
 }
 
 // ---------- precision pass at repo level (r11) ----------
@@ -302,7 +309,8 @@ export function scanRepo(root, opts = {}) {
   const skipLater = (file, reason, key) => { skipStats.total++; skipStats.byReason[key] = (skipStats.byReason[key] || 0) + 1; if (skipped.length < MAX_SKIP_LIST) skipped.push({ file, reason, kind: 'file', key }); else skipStats.notListed++; };
   const notes = [];
   const texts = new Map();
-  const read = (f) => { try { const r = readSource(f.full); if (r.error) { if (!f.secretsOnly) skipLater(f.rel, r.error, 'undecodable'); f.unreadable = true; return null; } return r.text; } catch (e) { if (!f.secretsOnly) skipLater(f.rel, `could not be read (${e.code || e.message})`, 'unreadable'); f.unreadable = true; return null; } };
+  const shas = new Map();   // rel -> sha256 of the bytes read (the code hash reuses them instead of reading twice)
+  const read = (f) => { try { const r = readSource(f.full); if (r.sha) shas.set(f.rel, r.sha); if (r.error) { if (!f.secretsOnly) skipLater(f.rel, r.error, 'undecodable'); f.unreadable = true; f.notAnalysed = r.error; return null; } return r.text; } catch (e) { if (!f.secretsOnly) skipLater(f.rel, `could not be read (${e.code || e.message})`, 'unreadable'); f.unreadable = true; f.notAnalysed = `could not be read (${e.code || e.message})`; return null; } };
   for (const f of files) {
     if (f.config || f.poly || f.template || f.secretsOnly) { const t = read(f); if (t !== null) f.text = t; continue; }
     let text = read(f); if (text === null) continue;
@@ -313,8 +321,6 @@ export function scanRepo(root, opts = {}) {
     }
     texts.set(f.rel, text);
   }
-  // round 19 (hide H1/H2): code under a test/ or build/ folder that shipped code require()s or imports is shipped code:
-  // it is analysed (and named in a note), not skipped. Followed transitively; an explicit exclude still wins.
   // review r19 (2): git submodules are separate repositories: their history (and their files, when not checked out) is named
   try {
     const gm = join(abs, '.gitmodules');
@@ -324,31 +330,6 @@ export function scanRepo(root, opts = {}) {
       skipLater(`${p}/`, `git submodule: a separate repository whose history was not searched for secrets${out ? '; it is not checked out here, so its files were not scanned either (scan it on its own)' : ''}`, 'submodule');
     }
   } catch { /* unreadable .gitmodules: nothing to name */ }
-  if (listed.held.length) {
-
-    const heldMap = new Map(listed.held.map(h => [h.rel, h]));
-    const EX = ['', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '/index.js', '/index.ts', '/index.mjs'];
-    const resolveHeld = (from, spec) => { const base = posix.normalize(posix.join(posix.dirname(from), spec)); const ne = base.replace(/\.[cm]?[jt]sx?$/, ''); for (const b of [base, ne]) for (const e of EX) if (heldMap.has(b + e)) return b + e; return null; };
-    let queue = [...texts.keys()];
-    const promoted = [];
-    while (queue.length && heldMap.size) {
-      const next = [];
-      for (const rel of queue) {
-        for (const m of (texts.get(rel) || '').matchAll(/\brequire\s*\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)|\bimport\s+(?:[^'";]+?\s+from\s+)?['"](\.{1,2}\/[^'"]+)['"]|\bimport\s*\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)|\bexport\s+(?:\*|\{[^}]*\})\s+from\s+['"](\.{1,2}\/[^'"]+)['"]/g)) {
-          const h = resolveHeld(rel, m[1] || m[2] || m[3] || m[4]); if (!h) continue;
-          const held = heldMap.get(h); heldMap.delete(h);
-          if (held.size > MAX_BYTES) continue;
-          const f = { full: held.full, rel: h, promotedBy: rel };
-          const t = read(f); if (t === null) continue;
-          texts.set(h, t); files.push(f); next.push(h); promoted.push(`${h} (required by ${rel})`);
-          const i = skipped.findIndex(s => s.file === h);
-          if (i >= 0) { const k = skipped[i].key; skipped.splice(i, 1); skipStats.total--; if (k && skipStats.byReason[k]) skipStats.byReason[k]--; }
-        }
-      }
-      queue = next;
-    }
-    if (promoted.length) notes.push(`analysed although under a test or build folder, because shipped code requires it: ${promoted.slice(0, 8).join(', ')}${promoted.length > 8 ? ` and ${promoted.length - 8} more` : ''}`);
-  }
   // round 19 (mono M6): workspace packages of a monorepo, so `import { x } from '@clinic/shared'` resolves to its source
   const packages = new Map();
   for (const f of files) {
@@ -374,6 +355,45 @@ export function scanRepo(root, opts = {}) {
       else if (!alias.includes('*')) { const full = posix.normalize(posix.join(base, t)); if (!packages.has(alias)) packages.set(alias, { dir: posix.dirname(full) === '.' ? '' : posix.dirname(full), main: posix.basename(full), mains: [posix.basename(full)] }); declaredDeps.add(alias); }
     }
   }
+  // round 21b (ruling 1): skipped files never hide code. Any code file held back by a policy (test or build folder, the
+  // exclude list, a *.test / *.spec or *.min.js name, the size limit) that shipped code require()s or imports, by a
+  // relative path, a workspace package or a path alias, is analysed and named in a note, whatever its name or folder.
+  // Followed transitively. One that still cannot be analysed (too large, binary) is an "unknown" inventory entry and
+  // counts against coverage, so the controls it could affect never read clean.
+  const requiredUnanalysed = []; const promotedInfo = [];
+  const requiredBy = new Map();   // code file -> the first shipped file that requires it (for files that end up not analysed)
+  {
+    const heldMap = new Map(listed.held.map(h => [h.rel, h]));
+    const known = new Set([...texts.keys(), ...heldMap.keys(), ...files.filter(f => f.unreadable && !f.secretsOnly && !f.config).map(f => f.rel)]);
+    const resolveHeld = (from, spec) => { const t = resolveModule(from, spec, known, packages); if (t && t !== from && !requiredBy.has(t)) requiredBy.set(t, from); return t && heldMap.has(t) ? t : null; };
+    const SPEC_RE = /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)|\bimport\s+(?:[^'";]+?\s+from\s+)?['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)|\bexport\s+(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s+from\s+['"]([^'"]+)['"]/g;
+    const dropSkip = (rel) => { const i = skipped.findIndex(s => s.file === rel); if (i >= 0) { const k = skipped[i].key; skipped.splice(i, 1); skipStats.total--; if (k && skipStats.byReason[k]) skipStats.byReason[k]--; } };
+    let queue = [...texts.keys()];
+    while (queue.length) {
+      const next = [];
+      for (const rel of queue) {
+        const src = texts.get(rel) || '';
+        if (!/\b(?:require|import|export)\b/.test(src)) continue;
+        for (const m of src.matchAll(SPEC_RE)) {
+          const spec = m[1] || m[2] || m[3] || m[4];
+          if (!spec || (!spec.startsWith('.') && !packages.size)) continue;
+          const h = resolveHeld(rel, spec); if (!h) continue;
+          const held = heldMap.get(h); heldMap.delete(h);
+          dropSkip(h);
+          const unanalysable = (why) => { requiredUnanalysed.push({ file: h, by: rel, why, policy: held.key }); skipLater(h, `required by ${rel}, but could not be analysed (${why}): what it registers or does is not assessed`, 'required but not analysed'); };
+          if (held.size > MAX_BYTES) { unanalysable(`larger than ${Math.round(MAX_BYTES / 1e6 * 10) / 10} MB`); continue; }
+          let r; try { r = readSource(held.full); } catch (e) { unanalysable(`could not be read: ${e.code || e.message}`); continue; }
+          if (r.sha) shas.set(h, r.sha);
+          if (r.error) { unanalysable(r.error); continue; }
+          files.push({ full: held.full, rel: h, promotedBy: rel });
+          texts.set(h, r.text); next.push(h); known.add(h);
+          promotedInfo.push({ file: h, by: rel, policy: held.key });
+        }
+      }
+      queue = next;
+    }
+    if (promotedInfo.length) notes.push(`analysed although skipped by policy (test or build folder, exclude list, test or minified name), because shipped code requires it: ${promotedInfo.slice(0, 8).map(p => `${p.file} (${p.policy}; required by ${p.by})`).join(', ')}${promotedInfo.length > 8 ? ` and ${promotedInfo.length - 8} more` : ''}`);
+  }
   // repo-level auth model: which functions are gates (by what they do), which routers are mounted where, behind what
   const authModel = buildAuthModel(texts, { deadline: started + Math.max(50, budget * 0.6), packages });
   if (authModel.incomplete.length) notes.push(`auth model: time budget share reached before indexing ${authModel.incomplete.length} file(s) (${authModel.incomplete.slice(0, 5).join(', ')}${authModel.incomplete.length > 5 ? ', …' : ''}); middleware defined there is judged by its name only`);
@@ -382,6 +402,7 @@ export function scanRepo(root, opts = {}) {
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
   const analysedFiles = [];
   // round 20 (second pass, ruling 1): endpoints reached through a mount the scanner could not resolve: "auth unknown"
+  const handlerExports = new Set();   // round 21b: "file|default" / "file|handler" exports used as a route's handler
   const authUnknown = []; const authStats = { endpoints: 0 }; const authUnmodelled = []; const sinkUnresolved = []; const authEntries = []; const iacUnresolved = [];
   const sinkSites = new Set();                // review r19 (2): "file|rule|function|callee#n" of every sink candidate seen
   // round 20 (fifth pass, REVIEW4 ruling 5): Helm charts: values.yaml next to Chart.yaml, used to render templates/*.yaml
@@ -392,11 +413,11 @@ export function scanRepo(root, opts = {}) {
   const tfVarValues = terraformVarValues(tfTexts);     // round 21: literal values of variables and locals
   for (const f of files) {
     if (f.unreadable || f.noScript) continue;
-    if (timedOut || Date.now() - started > budget) { timedOut = true; if (!f.secretsOnly) skipLater(f.rel, `time budget of ${budget} ms reached before this file was analysed`, 'time budget reached'); continue; }
+    if (timedOut || Date.now() - started > budget) { timedOut = true; if (!f.secretsOnly) { skipLater(f.rel, `time budget of ${budget} ms reached before this file was analysed`, 'time budget reached'); f.notAnalysed = `the time budget of ${budget} ms was reached first`; } continue; }
     const text = (f.config || f.poly || f.template || f.secretsOnly) ? f.text : texts.get(f.rel);
     if (text === undefined) continue;
     try {
-      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues, tfVarValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries });
+      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues, tfVarValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries, handlerExports });
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       for (const x of list) findings.push(vendored ? likelySafe({ ...x, file: f.rel }, vendored) : { ...x, file: f.rel });
@@ -406,8 +427,8 @@ export function scanRepo(root, opts = {}) {
       scannedFiles.push(f.rel);
       if (!f.secretsOnly) { analysed++; analysedFiles.push(f.rel); }
     } catch (e) {
-      if (e.code === 'SCAN_BUDGET') { timedOut = true; skipLater(f.rel, `time budget of ${budget} ms reached while this file was analysed: not analysed`, 'time budget reached'); continue; }
-      failures++; notes.push(`${f.rel}: analysis failed (${e.message})`); if (!f.secretsOnly) skipLater(f.rel, `analysis failed (${e.message.slice(0, 120)})`, 'analysis failed');
+      if (e.code === 'SCAN_BUDGET') { timedOut = true; skipLater(f.rel, `time budget of ${budget} ms reached while this file was analysed: not analysed`, 'time budget reached'); f.notAnalysed = `the time budget of ${budget} ms ran out while it was analysed`; continue; }
+      failures++; notes.push(`${f.rel}: analysis failed (${e.message})`); if (!f.secretsOnly) { skipLater(f.rel, `analysis failed (${e.message.slice(0, 120)})`, 'analysis failed'); f.notAnalysed = `analysis failed: ${e.message.slice(0, 80)}`; }
     }
   }
   // round 19 (F4): git history, bounded and offline: a secret removed from the working tree but still committed stays a finding
@@ -433,6 +454,11 @@ export function scanRepo(root, opts = {}) {
     }
   }
   if (timedOut) notes.push(`time budget of ${budget} ms reached after ${analysed} of ${files.length} files`);
+  // round 21b (ruling 1): code that shipped code requires but that was not analysed (undecodable, unreadable, the time
+  // budget, a failure) is an "unknown" entry too, like a required file held back by policy that could not be read
+  const ruSeen = new Set(requiredUnanalysed.map(u => u.file));
+  for (const f of files) if (f.notAnalysed && !f.secretsOnly && !f.config && !f.poly && !f.template && requiredBy.has(f.rel) && !ruSeen.has(f.rel)) requiredUnanalysed.push({ file: f.rel, by: requiredBy.get(f.rel), why: f.notAnalysed, policy: null });
+  if (requiredUnanalysed.length) notes.push(`required by shipped code but not analysed: ${requiredUnanalysed.slice(0, 8).map(p => `${p.file} (${p.why}; required by ${p.by})`).join(', ')}${requiredUnanalysed.length > 8 ? ` and ${requiredUnanalysed.length - 8} more` : ''}: each is an "unknown" entry, and the controls it could affect are partially assessed`);
   let depsInfo = { findings: [], skipped: 'dependency check off' };
   if (opts.deps !== false) {
     depsInfo = scanDependencies(abs);
@@ -470,13 +496,35 @@ export function scanRepo(root, opts = {}) {
     if (!f.config || !f.text || !/(?:^|\/)package\.json$/.test(f.rel)) continue;
     try { const j = JSON.parse(f.text); for (const dep of UNMODELLED_FW) if (['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].some(k => j[k] && typeof j[k] === 'object' && dep in j[k])) frameworks.push({ file: f.rel, name: dep, why: `${dep} is a dependency: this scanner has no model of its routes, so access control there is not assessed` }); } catch { /* not JSON */ }
   }
+  // round 21b (ruling 3): a handler in its own file that a known route uses is part of that route (judged there from
+  // its body), never a separate "unmodelled serverless export" entry
+  if (handlerExports.size) {
+    for (let i = authEntries.length - 1; i >= 0; i--) {
+      const e = authEntries[i];
+      if (!(e.state === 'unmodelled' && e.kind === 'serverless' && e.exportName && handlerExports.has(`${e.file}|${e.exportName}`))) continue;
+      authEntries.splice(i, 1);
+      const j = authUnmodelled.findIndex(u => u.file === e.file && u.line === e.line && u.why === e.why); if (j >= 0) authUnmodelled.splice(j, 1);
+    }
+  }
+  // round 21b (ruling 1): a file shipped code requires that could not be analysed is an "unknown" entry
+  for (const u of requiredUnanalysed) {
+    const why = `${u.by} requires ${u.file}, which could not be analysed (${u.why}): the routes or handlers it may register are not assessed`;
+    authEntries.push({ file: u.file, line: 1, kind: 'module', state: 'unknown', why });
+    authUnknown.push({ file: u.file, line: 1, method: 'ALL', path: '(anything it registers)', why });
+  }
   // round 21: the state counts come from the WHOLE inventory (the stored list is cut at 1,000 entries)
   const stateCounts = {}; for (const e of authEntries) stateCounts[e.state] = (stateCounts[e.state] || 0) + 1;
   coverage.auth = { endpoints: authStats.endpoints, unknownCount: authUnknown.length, unknown: authUnknown.slice(0, 200), unresolvedMounts: (authModel.graph?.unresolved || []).slice(0, 50), unmodelled: authUnmodelled.slice(0, 200), unmodelledCount: authUnmodelled.length, frameworks, entries: authEntries.slice(0, 1000), entryCount: authEntries.length, stateCounts };
-  // round 21 (ruling 1): the code hash an inventory confirmation is tied to: every analysed file's path and content, and
-  // the scanner version (a new scanner may find a different inventory). Ruling 2: server signals, so an empty inventory
-  // of code that clearly serves requests is never read as clean.
-  coverage.codeHash = codeHashOf(analysedFiles, (rel) => texts.get(rel) ?? files.find(f => f.rel === rel)?.text ?? '');
+  // round 21 (ruling 1): the code hash an inventory confirmation is tied to, with the scanner version (a new scanner may
+  // find a different inventory). Round 21b: it covers EVERY file in the scan root that is not git-ignored or in a
+  // dependency / tool tree, skipped and excluded ones included, so an edit to any of them resets a confirmation.
+  // Ruling 2: server signals, so an empty inventory of code that clearly serves requests is never read as clean.
+  coverage.codeHash = repoCodeHash(abs, listed.all, shas);
+  coverage.hashedFiles = listed.all.length;
+  // round 21b (ruling 1): what was not analysed by policy, and why (the HIPAA rows show it), and what shipped code
+  // requires but could not be analysed
+  coverage.notAnalysed = notAnalysedSummary(skipped, skipStats, opts.exclude || [], promotedInfo);
+  coverage.requiredUnanalysed = requiredUnanalysed.slice(0, 200);
   coverage.surface = { signals: serverSignals(files, texts) };
   coverage.iacUnresolved = iacUnresolved.slice(0, 200);
   coverage.injection = { unresolved: sinkUnresolved.slice(0, 200), unresolvedCount: sinkUnresolved.length };
@@ -487,6 +535,48 @@ export function scanRepo(root, opts = {}) {
   const stats = { root: abs, filesScanned: analysed, likelySafe: likely, filesSkipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
   const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns, skipped });
   return { findings, scannedFiles, sinkSites: [...sinkSites], skipped, counts, byRule, stats, coverage, history: history ? { ran: history.ran, found: history.findings.length } : null, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes, coverage) };
+}
+
+const HASH_FULL_MAX = 32 * 1024 * 1024;
+/**
+ * Round 21b (ruling 1): SHA-256 over the scanner version and every listed file (path and content hash), in path order,
+ * minus the git-ignored ones. Content hashes already computed while reading are reused; a file over 32 MB is hashed by
+ * its size, modification time and first and last MB. A symbolic link is hashed by its target.
+ */
+export function repoCodeHash(abs, all, shas = new Map()) {
+  const ignored = gitIgnoredPaths(abs, all.map(f => f.rel));
+  const h = createHash('sha256').update(`chandra-security-scan ${SCANNER_VERSION}\n`);
+  for (const f of [...all].sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))) {
+    if (ignored.has(f.rel)) continue;
+    let d = shas.get(f.rel);
+    if (!d) {
+      try {
+        if (f.link) d = 'link:' + readlinkSync(f.full);
+        else if (f.size > HASH_FULL_MAX) {
+          const fd = openSync(f.full, 'r'); const MB = 1 << 20; const a = Buffer.alloc(MB), b = Buffer.alloc(MB);
+          try { readSync(fd, a, 0, MB, 0); readSync(fd, b, 0, MB, Math.max(0, f.size - MB)); } finally { closeSync(fd); }
+          d = createHash('sha256').update(`${f.size}:${f.mtimeMs}:`).update(a).update(b).digest('hex');
+        } else d = createHash('sha256').update(readFileSync(f.full)).digest('hex');
+      } catch (e) { d = `unreadable:${e.code || e.message}`; }
+    }
+    h.update(`${f.rel}\u0000${d}\n`);
+  }
+  return h.digest('hex');
+}
+
+/** Round 21b: policy skips grouped by reason (code files and folders), for the HIPAA rows: what and why. */
+export function notAnalysedSummary(skipped, skipStats, exclude = [], promoted = []) {
+  const groups = new Map();
+  for (const s of skipped) {
+    if (!POLICY_KEYS.has(s.key) && s.key !== 'required but not analysed') continue;
+    if (s.kind === 'file' && !CODE_LANGS.has(languageOf(s.file)) && s.key !== 'excluded by request') continue;
+    if (!groups.has(s.key)) groups.set(s.key, { key: s.key, reason: s.reason, count: 0, examples: [] });
+    const g = groups.get(s.key); g.count++; if (g.examples.length < 5) g.examples.push(s.file);
+  }
+  for (const g of groups.values()) if (skipStats?.byReason?.[g.key] > g.count && g.key !== 'required but not analysed') g.counted = skipStats.byReason[g.key];
+  const out = [...groups.values()];
+  if (exclude.length) out.unshift({ key: 'exclude list', reason: `this scan was given the exclude list ${exclude.map(x => JSON.stringify(String(x))).join(', ')}${promoted.some(p => p.policy === 'excluded by request') ? `; analysed anyway because shipped code requires them: ${promoted.filter(p => p.policy === 'excluded by request').slice(0, 5).map(p => p.file).join(', ')}` : ''}`, count: exclude.length, examples: exclude.slice(0, 5).map(String) });
+  return out.slice(0, 30);
 }
 
 /** Round 21: SHA-256 over the scanner version and every analysed file (path and content), in path order. */
