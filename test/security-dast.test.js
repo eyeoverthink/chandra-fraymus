@@ -147,6 +147,9 @@ test('verdicts: refused, open (with the proving probe), inconclusive; bodies are
   assert.equal(v(list, 2).verdict, 'verified-open');
   assert.match(v(list, 2).why, /declared public, but/);
   assert.equal(classify('no-credentials', { status: 422 }), 'unclear');
+  list = runPlan(INV, CFG, (p) => p.path === '/health' ? answer(200) : answer(403));
+  assert.equal(v(list, 3).verdict, 'inconclusive', 'everything refused, the test user too: not proof the check works');
+  assert.match(v(list, 3).why, /so was the test user's own request/);
   list = runPlan(INV, CFG, (p) => p.kind === 'baseline' ? answer(200) : answer(401));
   assert.equal(v(list, 2).verdict, 'verified-refused', 'a route the scan thought public that refuses strangers reads refused');
 });

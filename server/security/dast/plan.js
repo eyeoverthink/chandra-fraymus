@@ -161,6 +161,9 @@ export function judge(plan, answers, { runFailed = null } = {}) {
         : `${PROOF[p.kind]} got ${p.status}, which neither refuses nor admits`;
       return { ...out, verdict: 'inconclusive', why, probes };
     }
+    // a refusal shows the access check works only if the right credentials get past it: when the test user's own
+    // request is refused too, every request may be refused for another reason (a host check, a broken fixture token)
+    if (base?.reads === 'refused') return { ...out, verdict: 'inconclusive', why: `every stranger probe was refused, but so was the test user's own request (${base.status}): check the test user's token in the dynamic section`, probes };
     return { ...out, verdict: 'verified-refused', why: `refused all ${stranger.length} stranger probe(s) (${stranger.map(p => `${p.kind} ${p.status}`).join(', ')})`, probes };
   });
 }
