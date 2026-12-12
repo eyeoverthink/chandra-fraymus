@@ -126,14 +126,16 @@ async function defaultStartRun(...a) { return (await import('../fleet/runtime.js
 // the card ledger's origin (server/intelligence/card-ledger.js, as server/runtime.js uses it for API requests)
 async function defaultWithOrigin(o, fn) { return (await import('../intelligence/card-ledger.js')).withOrigin(o, fn); }
 
-function defaultReadRun(runId) {
+export async function defaultReadRun(runId) {
   const run = db.prepare('SELECT status FROM runs WHERE id = ?').get(runId);
   if (!run) return { status: 'unknown', reply: '' };
   if (!TERMINAL.has(run.status)) return { status: run.status, reply: '' };
   // this run's own reply only (messages carry run_id), never an earlier turn's in the same thread
   const msg = db.prepare(`SELECT content FROM messages WHERE run_id = ? AND role = 'assistant'
     AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1`).get(runId);
-  return { status: run.status, reply: msg?.content || '' };
+  // round 23 follow-up: a private run's reply is stored sealed; the person on their own channel gets it restored (in memory only)
+  const { unsealRunText } = await import('../fleet/runtime.js');
+  return { status: run.status, reply: unsealRunText(runId, msg?.content || '') };
 }
 
 /** The caller's own thread, or null. */

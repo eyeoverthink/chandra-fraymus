@@ -13,7 +13,7 @@ import { sanitizeOllamaContent, sanitizeDeep } from '../fraymus/intelligence/oll
 import { setMemoryBridgeRef } from './tools.js';
 import { buildPromptContext, autoStoreFromCompletion, subjectKey } from './agent-memory.js';
 import { createPhiSeal, privacyMode, detectPhi } from '../privacy/phi-seal.js';
-import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor, clinicalLanguage, warmEmergencyEmbedder, contentText } from './policy/clinical.js';
+import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor, clinicalLanguage, warmEmergencyEmbedder, contentText, isEmergencyReferral, isClinicalReferral } from './policy/clinical.js';
 import { guardInbound, recordInboundGuard, createInboundSeal, GUARDED_ORIGINS } from './inbound.js';
 /** The clinic's country (ISO alpha-2) for a clinical agent's referrals: its manifest `country:`, else CHANDRA_CLINIC_COUNTRY, else null. */
 export function clinicCountry(agent, env = process.env) {
@@ -197,6 +197,7 @@ function ensureRunPrivacyColumns() {
 const runSubjectName = new Map();   // runId -> the subject as given (name / { name, aliases }), in memory only
 const threadSubjectName = new Map();   // threadId -> the same, so a later run on the thread keeps sealing the name
 const runSeals = new Map();         // runId -> phi seal session (stable placeholders across the run's calls)
+const readSeals = new Map();       // runId -> the seal of a finished private run (memory only): its stored reply is restored at read time
 const runGuards = new Map();        // runId -> the inbound pipeline's outcome for the run's first message (round 23; no raw text)
 const inheritedPrivacy = new Map(); // delegated runId -> 'phi' | 'pii' from a private parent
 /** Is affect (server/affect/) on for this agent in this run? Never for a run that inherited privacy. */
@@ -893,7 +894,26 @@ function ensureMessageOriginColumn() {
   try { if (!db.prepare('PRAGMA table_info(messages)').all().some(c => c.name === 'origin')) db.prepare('ALTER TABLE messages ADD COLUMN origin TEXT').run(); originColumn = true; } catch (e) { console.error('fleet: messages.origin:', e.message); originColumn = false; }
   return originColumn;
 }
-function addMsg(threadId, runId, msg) {
+// Round 23 follow-up (controller ruling): on a private agent the agent's reply is stored SEALED. The model's reply is unsealed for the
+// run's tools and for people, but the row written here keeps the run seal's placeholders (content and tool-call arguments); the real
+// values come back only at read time (unsealRunText: the gated thread read, the reply handed to the customer), never written back.
+// The fixed clinical referrals carry no patient data (only helpline numbers) and are stored as written.
+const deepWith = (fn, v, d = 0) => typeof v === 'string' ? fn(v) : d > 10 || v == null || typeof v !== 'object' ? v
+  : Array.isArray(v) ? v.map(x => deepWith(fn, x, d + 1)) : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deepWith(fn, x, d + 1)]));
+function sealForStore(runId, msg) {
+  if (!runId || msg.role !== 'assistant') return msg;
+  const s = runSeals.get(runId);
+  if (!s) return msg;
+  const fixed = typeof msg.content === 'string' && (isEmergencyReferral(msg.content) || isClinicalReferral(msg.content));
+  return { ...msg, ...(typeof msg.content === 'string' && !fixed ? { content: s.sealText(msg.content) } : {}), ...(msg.tool_calls ? { tool_calls: deepWith(t => s.sealText(t), msg.tool_calls) } : {}) };
+}
+/** A stored line of a run with its placeholders restored, in memory only (null-safe; unchanged when the run's seal is gone). */
+export function unsealRunText(runId, text) {
+  const s = runId ? (runSeals.get(runId) || readSeals.get(runId)) : null;
+  return s && typeof text === 'string' && text.includes('⟦') ? s.unsealText(text) : text;
+}
+function addMsg(threadId, runId, msg0) {
+  const msg = sealForStore(runId, msg0);
   if (msg.origin && ensureMessageOriginColumn()) {
     db.prepare(`INSERT INTO messages (thread_id, run_id, role, content, tool_calls, tool_call_id, name, created_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(threadId, runId, msg.role, msg.content || null, msg.tool_calls ? JSON.stringify(msg.tool_calls) : null, msg.tool_call_id || null, msg.name || null, now(), String(msg.origin));
@@ -921,6 +941,7 @@ function setRun(runId, updates) {
       const seal = runSeals.get(runId);
       if (seal) {
         runSeals.delete(runId);
+        readSeals.set(runId, seal); trimMap(readSeals, 2000);   // round 23: kept (memory only) so authorised reads can restore its sealed reply
         try { ensureRunPrivacyColumns(); db.prepare('UPDATE runs SET redactions = ? WHERE id = ?').run(seal.size, runId); } catch (e) { console.error('fleet: run redactions:', e.message); }
         if (seal.size) noteRunEvent(runId, 'privacy.sealed', { redactions: seal.size, types: seal.counts(), mode: seal.mode }, agentId);
       }
@@ -1804,7 +1825,8 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
     return `[${agentId} stopped: it wanted to use ${pending?.tool || 'a tool'}, which needs a person's approval, and a delegated task cannot wait for one. If that step is really needed, call the tool yourself so the person sees the request.]`;
   }
 
-  const lastMsg = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
+  const lastMsg0 = db.prepare("SELECT run_id, content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
+  const lastMsg = lastMsg0 && { content: unsealRunText(lastMsg0.run_id, lastMsg0.content) };   // round 23: a private child's reply is stored sealed
   if (status === 'incomplete') {
     const why = db.prepare('SELECT error FROM runs WHERE id = ?').get(runId)?.error || '';
     const what = /^tool error not recovered/.test(why) ? `stopped after a tool failed (${why.replace(/^tool error not recovered: /, '').slice(0, 200)})` : 'ran out of steps before finishing';
@@ -1821,16 +1843,16 @@ export async function runAgentAndWait(userId, agentId, message, threadId, timeou
   while (Date.now() < deadline) {
     const run = db.prepare('SELECT status FROM runs WHERE id = ?').get(runId);
     if (!run || run.status === 'done' || run.status === 'incomplete' || run.status === 'error' || run.status === 'awaiting_approval') {
-      const msgs = db.prepare("SELECT role, content FROM messages WHERE thread_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1").all(tid);
-      return { runId, threadId: tid, status: run?.status || 'unknown', lastReply: msgs[0]?.content || '' };
+      const msgs = db.prepare("SELECT role, run_id, content FROM messages WHERE thread_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1").all(tid);
+      return { runId, threadId: tid, status: run?.status || 'unknown', lastReply: unsealRunText(msgs[0]?.run_id, msgs[0]?.content) || '' };
     }
     await new Promise(r => setTimeout(r, 500));
   }
   // The caller has stopped waiting: stop the run too. Left going it kept the model busy for nobody (a swarm's three timed-
   // out agents, a goal the executor already requeued) — the same orphan as the 2026-12-05 delegation storm.
   cancelRun(runId, `stopped: the caller waited ${Math.round(timeoutMs / 1000)} s`);
-  const partial = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
-  return { runId, threadId: tid, status: 'timeout', lastReply: partial?.content || '' };
+  const partial = db.prepare("SELECT run_id, content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
+  return { runId, threadId: tid, status: 'timeout', lastReply: unsealRunText(partial?.run_id, partial?.content) || '' };
 }
 
 // ── Approval expiry (round-7 audit 2026-12-08) ──────────────────────────────────────────────────────────────────────────
@@ -2243,8 +2265,10 @@ export function listThreads(userId) {
 export function getThread(userId, id) {
   const thread = db.prepare('SELECT * FROM threads WHERE id = ? AND user_id = ?').get(id, userId || 'local');
   if (!thread) return null;
+  // round 23 follow-up: a private run's reply is stored sealed; this read (behind the findings read gate) restores it in memory only
   const messages = db.prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY id').all(id)
-    .map(m => ({ ...m, tool_calls: m.tool_calls ? JSON.parse(m.tool_calls) : undefined }));
+    .map(m => { const tc = m.tool_calls ? JSON.parse(m.tool_calls) : undefined; return m.role === 'assistant' && m.run_id && (runSeals.has(m.run_id) || readSeals.has(m.run_id))
+      ? { ...m, content: unsealRunText(m.run_id, m.content), tool_calls: tc && deepWith(t => unsealRunText(m.run_id, t), tc) } : { ...m, tool_calls: tc }; });
   const runs = db.prepare('SELECT * FROM runs WHERE thread_id = ? ORDER BY created_at').all(id).map(r => ({ ...r, modelsUsed: modelCallsForRun(r.id) }));
   // the card shows staff the real recipient and body (the model saw placeholders; see approvalDisplayArgs)
   ensureApprovalReaskColumns();
