@@ -23,6 +23,8 @@ import { factsPromptContext } from '../intelligence/facts-service.js';
 import { getActiveFraming, assessSituation, recordOutcome } from '../intelligence/perspective.js';
 import { affectEnabled, affectRunStart, affectRunEnd, affectDials } from '../affect/hooks.js';
 import { approvalWith, recallCount, saveDetail } from '../affect/dials.js';
+import { runQuality } from '../affect/sense.js';
+import { deterministicSignals } from '../intelligence/outcome-scorer.js';
 import { affectPart, personaPart } from '../affect/prompt.js';
 import {
   sealToolResult, sealRefusal, budgetBands, bandDirective,
@@ -1120,8 +1122,16 @@ function affectAfterRun(runId) {
     const agent = getManifest(String(run.model || '').split(':')[0] || 'concierge');
     if (!agent || !affectOnFor(agent, runId) || isPrivate(agent) || isClinical(agent)) return;
     const task = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(run.thread_id)?.content;
+    // how good the reply looks, without a model (outcome-scorer.js signals, read through sense.js runQuality)
+    let quality = null;
+    if (run.status === 'done') {
+      try {
+        const reply = db.prepare("SELECT content FROM messages WHERE run_id = ? AND role = 'assistant' AND content IS NOT NULL ORDER BY id DESC LIMIT 1").get(runId)?.content || '';
+        quality = runQuality(deterministicSignals({ threadId: run.thread_id, reply }));
+      } catch (e) { console.error(`fleet affect quality ${runId}:`, e.message); }
+    }
     affectFelt.add(runId); trimMap(affectFelt);
-    affectRunEnd(agent, { runId, userId: run.user_id || 'local', task: typeof task === 'string' ? task : '', status: run.status, error: run.error || '' });
+    affectRunEnd(agent, { runId, userId: run.user_id || 'local', task: typeof task === 'string' ? task : '', status: run.status, error: run.error || '', quality });
   } catch (e) { console.error(`fleet affect after run ${runId}:`, e.message); }
 }
 async function driveRun(runId, depth = 0) {
@@ -1278,7 +1288,7 @@ async function driveRun(runId, depth = 0) {
     // affect: before the first model call of a fresh run (not a resumed one), the agent's gut feeling about the task and
     // the person's message as Heart read it (the same reading, no second analysis)
     if (step === 0 && !(run.steps > 0) && affectOnFor(agent, runId) && !privateAgent && !clinical) {
-      affectRunStart(agent, { runId, userId, task: typeof lastUser?.content === 'string' ? lastUser.content : '', reading: feeling });
+      await affectRunStart(agent, { runId, userId, task: typeof lastUser?.content === 'string' ? lastUser.content : '', reading: feeling });
     }
     // the run's dials, read once (after the start feelings, or when a resumed run first steps again)
     if (!runDials.has(runId) && affectOnFor(agent, runId) && !privateAgent && !clinical) {
