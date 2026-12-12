@@ -8,9 +8,10 @@
 // entry for code that changed counts again, and says so. No database, no network: this module is safe in CI.
 import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { safeSnippet } from './tier.js';
-import { canonicalPrincipal } from './principal.js';
+import { canonicalPrincipal, ONE_LINEAGE } from './principal.js';
 
 export const APPROVALS_SPEC = 'chandra-approvals/1';
+export { ONE_LINEAGE };
 /** Canonical JSON: sorted object keys, no spaces. */
 export function canonicalJson(v) {
   if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
@@ -48,6 +49,8 @@ export function applyApprovals(result, body, severityOrder = ['critical', 'high'
     const d = decls.find(x => x.id === a.declId) || decls.find(x => x.method === a.method && x.path === a.path);
     if (!d) { notes.push(`approval of ${a.method} ${a.path}: no such declaration in this scan; not applied`); continue; }
     if (!twoPeople(a.signers)) { notes.push(`approval of ${a.method} ${a.path}: fewer than two different people signed it; not applied`); continue; }
+    // round 28 (ruling 1): two signers of one administrator lineage are one sign-off
+    if (a.independent !== true) { notes.push(`approval of ${a.method} ${a.path} by ${(a.signers || []).join(' and ')}: ${a.lineage || ONE_LINEAGE}; not applied`); continue; }
     if (!d.bind || d.bind !== a.codeHash) { changed++; notes.push(`approval of ${a.method} ${a.path} by ${(a.signers || []).join(' and ')}: code changed since approval (route code hash ${String(d.bind).slice(0, 12)}, approved ${String(a.codeHash).slice(0, 12)}); it counts again`); continue; }
     for (const e of entries) if (e.declared?.id === d.id) clearedAt.add(`${e.file}:${e.line}`);
     applied++;
@@ -60,9 +63,10 @@ export function applyApprovals(result, body, severityOrder = ['critical', 'high'
     if (clearedAt.has(`${f.file}:${f.line}`) && /missing-auth$/.test(f.ruleId)) return false;
     const a = decided.get(findingKey(f));
     if (!a) return true;
-    const now = bindAt.get(`${f.file}:${f.line}`) ?? findingKey(f);
+    const now = f.bind ?? bindAt.get(`${f.file}:${f.line}`) ?? findingKey(f);
     if (a.codeHash !== now) { if (!used.has(a.key)) { changed++; notes.push(`${a.kind} on ${f.ruleId} at ${f.file}:${f.line} by ${(a.signers || []).join(' and ')}: code changed since the decision; it counts again`); } used.add(a.key); return true; }
     if (a.needsTwo && !twoPeople(a.signers)) return true;
+    if (a.needsTwo && a.independent !== true) { if (!used.has(a.key)) notes.push(`${a.kind} on ${f.ruleId} at ${f.file}:${f.line} by ${(a.signers || []).join(' and ')}: ${a.lineage || ONE_LINEAGE}; not applied, it still counts`); used.add(a.key); return true; }
     if (!used.has(a.key)) applied++;
     used.add(a.key);
     return false;

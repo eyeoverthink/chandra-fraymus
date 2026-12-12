@@ -10,12 +10,14 @@ import { parseSimpleYaml } from './analyze-more.js';
 import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, terraformOpenVars, terraformVarValues, POLY_LANG, gitIgnoredPaths } from './analyze-more.js';
 import { UNMODELLED_FW } from './analyze.js';
 import { pythonRoutes } from './py-routes.js';
+import { buildPyIndex } from './py-model.js';
 import { buildAuthModel, gateBehaviour, credentialGate, resolveModule, gateBypass } from './auth-model.js';
 import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
 import { RULE_BY_ID, SEVERITY_ORDER } from './rules.js';
 import { likelySafe, isLikelySafe } from './tier.js';
 import { own } from './lexer.js';
+import { repoIdentity } from './repo-id.js';
 /** Round 21b (memory): a shallow copy whose string fields no longer reference the text they were cut from. */
 const detach = (o) => { if (!o || typeof o !== 'object') return o; for (const k of Object.keys(o)) if (typeof o[k] === 'string') o[k] = own(o[k]); return o; };
 
@@ -412,6 +414,7 @@ export function scanRepo(root, opts = {}) {
   // round 25 (ruling 3): cookie sessions and CSRF protection, repo-wide (the CSRF rule judges each write against them)
   const csrf = csrfContext(texts);
   const findings = [];
+  let pyIndex = null;
   let analysed = 0; let failures = 0; let timedOut = false;
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
   const analysedFiles = [];
@@ -434,7 +437,13 @@ export function scanRepo(root, opts = {}) {
     try {
       const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues, tfVarValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries, handlerExports, publicData: publicSet, csrf });
       // round 27 (ruling 2): Python web routes (Flask, FastAPI, Django) are entries of the inventory
-      if (f.poly === 'python' && !f.secretsOnly) list.push(...pythonRoutes(f.rel, text, { authEntries, authUnmodelled, existing: list }));
+      // round 28 (ruling 2): their gates are judged across the repository's Python modules
+      if (f.poly === 'python' && !f.secretsOnly) {
+        if (!pyIndex) pyIndex = buildPyIndex(files.filter(x => x.poly === 'python' && !x.secretsOnly && typeof x.text === 'string').map(x => [x.rel, x.text]));
+        const py = pythonRoutes(f.rel, text, { authEntries, authUnmodelled, existing: list, index: pyIndex });
+        for (let k = list.length - 1; k >= 0; k--) if (/\/missing-auth$/.test(list[k].ruleId) && py.clearLines.has(list[k].line)) list.splice(k, 1);
+        list.push(...py);
+      }
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       // round 21b (memory): every string kept past this file is detached from the file's text (see own() in lexer.js)
@@ -565,10 +574,81 @@ export function scanRepo(root, opts = {}) {
   if (sinkUnresolved.length) notes.unshift(`sink calls not followed: ${sinkUnresolved.length} call(s) into a module with a database sink could not be followed to it (${sinkUnresolved.slice(0, 3).map(u => `${u.file}:${u.line} ${u.callee}()`).join('; ')}): injection there is not assessed`);
   if (authUnknown.length) notes.unshift(`auth unknown: ${authUnknown.length} endpoint(s) are reached through a mount the scanner could not resolve (${authUnknown.slice(0, 3).map(u => `${u.method} ${u.path} at ${u.file}:${u.line}: ${u.why}`).join('; ')}${authUnknown.length > 3 ? '; ...' : ''}): access control there is not assessed`);
   if (coverage.codeTotal && coverage.codeAnalysed < coverage.codeTotal) notes.unshift(`coverage: ${coverage.codeAnalysed} of ${coverage.codeTotal} code files analysed (${Object.entries(coverage.byLanguage).filter(([, v]) => v.skipped && CODE_LANGS.has(v.lang)).map(([k, v]) => `${k}: ${v.skipped} not analysed${v.supported ? '' : ', language unsupported'}`).join('; ')}): a clean result covers only what was read`);
+  // round 28 (ruling 3): every finding is bound to the code of its enclosing route (handler, helpers, middleware), else
+  // its enclosing function, else its file: a decision on it holds only while that code is unchanged
+  attachBinds(findings, authEntries, (rel) => texts.get(rel) ?? files.find(x => x.rel === rel)?.text ?? null, authModel.defs);
+  coverage.repo = repoIdentity(abs);
   const stats = { root: abs, filesScanned: analysed, likelySafe: likely, filesSkipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
   const { entryResults, entryCounts } = entryResultsOf(authEntries, findings);
   const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns, skipped, entries: entryResults });
   return { findings, scannedFiles, sinkSites: [...sinkSites], skipped, counts, entryCounts, entryResults, byRule, stats, coverage, history: history ? { ran: history.ran, found: history.findings.length } : null, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes, coverage, entryResults) };
+}
+
+/** Round 28: line starts of a text, and the line (1-based) of a character offset. */
+function lineStartsOf(text) { const a = [0]; for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) a.push(i + 1); return a; }
+function lineAt(starts, off) { let lo = 0, hi = starts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= off) lo = mid; else hi = mid - 1; } return lo + 1; }
+const bindHash = (...parts) => createHash('sha256').update(parts.join('\u0000')).digest('hex').slice(0, 24);
+/** Round 28: the `def` (Python) whose indented block holds `line`, innermost first: { start, end, text } or null. */
+function pyEnclosing(lines, line) {
+  const ind = (l) => l.match(/^[ \t]*/)[0].length;
+  const own = lines[line - 1] ?? '';
+  let limit = own.trim() ? ind(own) : Infinity;
+  for (let i = line - 1; i >= 0; i--) {
+    const l = lines[i];
+    if (!l || !l.trim()) continue;
+    const m = /^([ \t]*)(?:async\s+)?def\s+\w+\s*\(/.exec(l);
+    if (m && (i === line - 1 || m[1].length < limit)) {
+      let k = i; while (k > 0 && /^\s*@/.test(lines[k - 1])) k--;
+      let j = i + 1; while (j < lines.length && (lines[j].trim() === '' || ind(lines[j]) > m[1].length || /^[ \t]*[)\]]/.test(lines[j]))) j++;
+      if (j >= line) return { start: k + 1, end: j, text: lines.slice(k, j).join('\n') };
+    }
+    if (ind(l) < limit) limit = ind(l);
+    if (limit === 0 && !m) return null;
+  }
+  return null;
+}
+/**
+ * Round 28 (ruling 3): set `bind` on every finding: the code hash of the route entry at its line or whose registration
+ * (inline handler) or resolved handler holds it; else of the innermost function around it; else of its whole file.
+ * A finding with no readable file (git history, dependencies) keeps no bind and is matched by its line text.
+ */
+function attachBinds(findings, entries, textOf, defs) {
+  const ranges = new Map();          // file -> [{ s, e, bind }]
+  const add = (file, s, e, bind) => { if (!file || !bind || !(s <= e)) return; if (!ranges.has(file)) ranges.set(file, []); ranges.get(file).push({ s, e, bind }); };
+  const startsCache = new Map();
+  const startsOf = (file) => { if (!startsCache.has(file)) { const t = textOf(file); startsCache.set(file, t == null ? null : lineStartsOf(t)); } return startsCache.get(file); };
+  const at = new Map();
+  for (const e of entries) {
+    if (!e.bind) continue;
+    at.set(`${e.file}:${e.line}`, e.bind);
+    if (Array.isArray(e.span)) add(e.file, e.span[0], e.span[1], e.bind);
+    if (e.hspan && e.hspan.file) { const st = startsOf(e.hspan.file); if (st) add(e.hspan.file, lineAt(st, e.hspan.start), lineAt(st, e.hspan.start + Math.max(0, e.hspan.len - 1)), e.bind); }
+    delete e.hspan;
+  }
+  let fnByFile = null;
+  const fnsOf = (file) => {
+    if (!fnByFile) { fnByFile = new Map(); for (const list of (defs?.values?.() || [])) for (const d of list) if (d.file && d.body != null && Number.isFinite(d.start)) { if (!fnByFile.has(d.file)) fnByFile.set(d.file, []); fnByFile.get(d.file).push(d); } }
+    return fnByFile.get(file) || [];
+  };
+  const pyLines = new Map();
+  for (const f of findings) {
+    if (f.bind || !f.file || !f.line) continue;
+    const direct = at.get(`${f.file}:${f.line}`);
+    if (direct) { f.bind = direct; continue; }
+    const inside = (ranges.get(f.file) || []).filter(r => r.s <= f.line && f.line <= r.e).sort((a, b) => (a.e - a.s) - (b.e - b.s))[0];
+    if (inside) { f.bind = inside.bind; continue; }
+    const text = textOf(f.file);
+    if (text == null) continue;
+    if (/\.py$/i.test(f.file)) {
+      if (!pyLines.has(f.file)) pyLines.set(f.file, text.split('\n'));
+      const d = pyEnclosing(pyLines.get(f.file), f.line);
+      f.bind = d ? bindHash('chandra-fn-bind/1', f.file, d.text) : bindHash('chandra-file-bind/1', f.file, text);
+      continue;
+    }
+    const st = startsOf(f.file);
+    const fn = st && fnsOf(f.file).map(d => ({ d, s: lineAt(st, d.start), e: lineAt(st, d.start + Math.max(0, d.body.length - 1)) })).filter(x => x.s <= f.line && f.line <= x.e).sort((a, b) => (a.e - a.s) - (b.e - b.s))[0];
+    f.bind = fn ? bindHash('chandra-fn-bind/1', f.file, fn.d.body) : bindHash('chandra-file-bind/1', f.file, text);
+  }
 }
 
 const HASH_FULL_MAX = 32 * 1024 * 1024;

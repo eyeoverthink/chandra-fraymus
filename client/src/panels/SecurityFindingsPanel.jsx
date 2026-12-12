@@ -1,5 +1,5 @@
-import { useState, useEffect, useCallback } from 'react';
-import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META, confirmBody, publicDataLine, partialScanLine, loadInventory, canConfirm, inventoryLoadLine, INVENTORY_PAGE_SIZE, declarationLine, entryLabel } from './securityFindings.js';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META, confirmBody, publicDataLine, partialScanLine, loadInventory, canConfirm, inventoryLoadLine, INVENTORY_PAGE_SIZE, declarationLine, entryLabel, googleSignInLine, googleSignOffBody, GSI_SCRIPT } from './securityFindings.js';
 
 // Security findings dashboard (gauntlet r11 D6): what security.scan found, in plain words, with a status a person sets
 // (open / accepted risk / fixed / false positive), who set it, and the history. Changes are admin writes: they need
@@ -20,6 +20,44 @@ async function api(path, opts = {}) {
   return body;
 }
 
+// Round 28 (ruling 1): an independent sign-off through Google. Google Identity Services is loaded only by this panel,
+// only when a person presses the button (the app shell CSP allows https://accounts.google.com/gsi/ for this). The
+// server issues a single-use nonce for exactly this sign-off; Google's ID token carries it back; the server verifies
+// both before the sign-off counts as that Google account's.
+let gsiLoading = null;
+function loadGsi() {
+  if (window.google?.accounts?.id) return Promise.resolve(window.google);
+  if (!gsiLoading) gsiLoading = new Promise((resolve, reject) => { const el = document.createElement('script'); el.src = GSI_SCRIPT; el.async = true; el.onload = () => resolve(window.google); el.onerror = () => { gsiLoading = null; reject(new Error('Google sign-in could not be loaded')); }; document.head.appendChild(el); });
+  return gsiLoading;
+}
+function GoogleSignOff({ nonceBody, path, body, disabled, onDone }) {
+  const [cfg, setCfg] = useState(null);
+  const [msg, setMsg] = useState(null);
+  const slot = useRef(null);
+  useEffect(() => { api('/api/security/findings/google/config').then(setCfg).catch(() => setCfg({ available: false })); }, []);
+  const start = async () => {
+    setMsg(null);
+    try {
+      const { nonce, clientId } = await api('/api/security/findings/google/nonce', { method: 'POST', body: JSON.stringify(nonceBody) });
+      const g = await loadGsi();
+      g.accounts.id.initialize({ client_id: clientId, nonce, auto_select: false, callback: async (resp) => {
+        try { await api(path, { method: 'POST', body: JSON.stringify(googleSignOffBody(body, resp.credential, nonce)) }); setMsg({ ok: true, text: 'Signed with your Google account. A signed receipt records the Google account.' }); onDone?.(); }
+        catch (e) { setMsg({ ok: false, text: e.message }); }
+      } });
+      if (slot.current) { slot.current.innerHTML = ''; g.accounts.id.renderButton(slot.current, { type: 'standard', text: 'signin_with', size: 'small' }); }
+      g.accounts.id.prompt();
+    } catch (e) { setMsg({ ok: false, text: e.message }); }
+  };
+  return (
+    <div style={{ marginTop: 6 }} data-testid="google-signoff">
+      <div style={{ ...muted, marginBottom: 4 }}>{googleSignInLine(cfg)}</div>
+      {cfg?.available && <button onClick={start} disabled={disabled} style={{ ...btn(!disabled, '#4285f4'), opacity: disabled ? 0.5 : 1 }}>Sign in with Google to approve</button>}
+      <div ref={slot} style={{ marginTop: 4 }} />
+      {msg && <span style={{ fontSize: 12, color: msg.ok ? '#86efac' : '#fca5a5' }}>{msg.text}</span>}
+    </div>
+  );
+}
+
 function Summary({ summary, onShowLikely }) {
   if (!summary?.lastRun) return <div style={{ ...box, ...muted }}>No scan yet. Pick a folder below and press <b>Scan this folder</b>.</div>;
   const r = summary.lastRun;
@@ -33,7 +71,7 @@ function Summary({ summary, onShowLikely }) {
         <div style={muted}>Accepted risk {summary.byStatus.accepted_risk} · Fixed {summary.byStatus.fixed} · False positive {summary.byStatus.false_positive}</div>
         <div style={muted}>Last scan {relTime(r.at)} of <code>{r.root}</code> · {r.files} files · {r.ms} ms · by {whoLabel(r.by, r.via)}</div>
         {r.coverage?.codeTotal > 0 && r.coverage.codeAnalysed < r.coverage.codeTotal && <div style={{ fontSize: 12, color: '#fbbf24' }} data-testid="coverage-warning">{coverageLines(r.coverage)[0]}</div>}
-        {summary.pendingReview > 0 && <div style={{ fontSize: 12, color: '#fbbf24' }} data-testid="pending-review">{summary.pendingReview} critical/high finding(s) someone asked to close are pending second review: still counted above until a different admin confirms.</div>}
+        {summary.pendingReview > 0 && <div style={{ fontSize: 12, color: '#fbbf24' }} data-testid="pending-review">{summary.pendingReview} critical/high finding(s) someone asked to close are pending second review or signed by one administrator lineage (not independently verified): still counted above until someone independent confirms.</div>}
         {r.skippedCount > 0 && (
           <details style={{ marginTop: 4 }} data-testid="skipped-files">
             <summary style={{ ...muted, cursor: 'pointer' }}>{r.skippedCount} file(s) or folder(s) were not scanned: {Object.entries(r.skippedByReason || {}).map(([k, v]) => `${k} ${v}`).join(' · ')}</summary>
@@ -119,6 +157,8 @@ function Detail({ fp, onChanged }) {
           {saved && <span style={{ fontSize: 12, color: '#86efac' }}>{saved}</span>}
           {error && <span style={{ fontSize: 12, color: '#fca5a5' }}>{error}</span>}
         </div>
+        {['critical', 'high'].includes(f.originalSeverity || f.severity) && ['accepted_risk', 'false_positive', 'fixed'].includes(next) && check.ok &&
+          <GoogleSignOff nonceBody={{ kind: 'status', fingerprint: fp, status: next }} path={`/api/security/findings/${fp}/status`} body={{ status: next, note }} disabled={busy} onDone={() => { load(); onChanged?.(); }} />}
       </div>
       <div style={box}>
         <div style={{ ...muted, marginBottom: 4 }}>History</div>
@@ -209,6 +249,7 @@ function Declarations({ list, root, onApproved }) {
               style={{ flex: 1, background: '#13111f', color: '#e0e0f0', border: '1px solid #2a2740', borderRadius: 6, padding: 4, fontSize: 12 }} />
             <button onClick={() => approve(d)} disabled={!reasonOk(notes[d.id] || '')} style={{ ...btn(reasonOk(notes[d.id] || ''), '#0284c7'), opacity: reasonOk(notes[d.id] || '') ? 1 : 0.5 }}>Approve as public</button>
           </div>}
+          {!d.approved && reasonOk(notes[d.id] || '') && <GoogleSignOff nonceBody={{ kind: 'public-entry', root, id: d.id }} path="/api/security/findings/public-entries/approve" body={{ root, id: d.id, note: notes[d.id] || '' }} onDone={onApproved} />}
         </div>
       ))}
       {msg && <span style={{ color: msg.ok ? '#86efac' : '#fca5a5' }}>{msg.text}</span>}

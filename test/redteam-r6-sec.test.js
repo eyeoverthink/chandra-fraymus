@@ -358,9 +358,10 @@ test('M-3: the app shell carries a strict Content-Security-Policy', async () => 
   assert.doesNotMatch(csp, /script-src[^;]*'unsafe-(inline|eval)'/, 'no inline or eval script');
   assert.doesNotMatch(csp, /(^|;)\s*default-src[^;]*\*/, 'no wildcard default');
   // r6 review M-d: the Ollama connect-src comes from OLLAMA_URL
-  assert.match(appShellCsp('http://127.0.0.1:11434'), /connect-src 'self' http:\/\/127\.0\.0\.1:11434 http:\/\/localhost:11434;/);
-  assert.match(appShellCsp('http://10.0.0.5:11500/'), /connect-src 'self' http:\/\/10\.0\.0\.5:11500;/);
-  assert.match(appShellCsp('not a url'), /connect-src 'self';/);
+  // r28: plus Google Identity Services' own path (the security panel's "Sign in with Google to approve"), nothing else
+  assert.match(appShellCsp('http://127.0.0.1:11434'), /connect-src 'self' http:\/\/127\.0\.0\.1:11434 http:\/\/localhost:11434 https:\/\/accounts\.google\.com\/gsi\/;/);
+  assert.match(appShellCsp('http://10.0.0.5:11500/'), /connect-src 'self' http:\/\/10\.0\.0\.5:11500 https:\/\/accounts\.google\.com\/gsi\/;/);
+  assert.match(appShellCsp('not a url'), /connect-src 'self' https:\/\/accounts\.google\.com\/gsi\/;/);
   assert.equal(APP_SHELL_CSP, appShellCsp(OLLAMA_URL));
   const prod = express();
   installStatic(prod, { production: true, partnerDist: DIST, vendoredDist: DIST, distDir: DIST });

@@ -10,7 +10,7 @@
 // after the rest. Snippets of secret rules are masked before they are stored or served. Over HTTP every write is
 // an admin write (server/mcp/auth.js ADMIN_API_ROUTES), so it leaves a chained signed admin_audit receipt.
 // PLAIN holds a plain-language explanation of every rule for people who are not engineers.
-import { randomUUID, createHash, sign as cryptoSign } from 'node:crypto';
+import { randomUUID, randomBytes, createHash, sign as cryptoSign } from 'node:crypto';
 import { signingKey } from '../fleet/receipts.js';
 import { APPROVALS_SPEC, canonicalJson, findingKey } from './approvals-file.js';
 import { Worker } from 'node:worker_threads';
@@ -63,6 +63,14 @@ db.exec(`CREATE TABLE IF NOT EXISTS scan_public_entry_approval_resets (root TEXT
 for (const col of ['bind_hash TEXT', 'status_bind TEXT', 'status_minted TEXT', 'confirmed_minted TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
 try { db.exec('ALTER TABLE scan_public_entry_approvals ADD COLUMN minted_chain TEXT'); } catch { /* already there */ }
 export const ROUTE_CHANGED = 'the route changed since approval';
+// round 28 (ruling 1): the Google account of a sign-off ({ sub, email, name }), the reason two sign-offs are one lineage,
+// and the nonces the panel is issued for Google sign-ins (single use, bound to one sign-off)
+for (const col of ['status_google TEXT', 'confirmed_google TEXT', 'lineage_why TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
+try { db.exec('ALTER TABLE scan_public_entry_approvals ADD COLUMN google TEXT'); } catch { /* already there */ }
+db.exec(`CREATE TABLE IF NOT EXISTS scan_signoff_nonces (nonce_hash TEXT PRIMARY KEY, binding TEXT NOT NULL, by TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER)`);
+// every confirmation made before this rule was two local people: one administrator lineage, so it no longer takes a
+// critical or high out of the count (it stays listed, labelled, until someone independent confirms)
+db.exec(`UPDATE scan_findings SET review_state = 'one-lineage', lineage_why = COALESCE(lineage_why, 'confirmed before round 28 by two people of this install: ${ONE_LINEAGE}') WHERE review_state = 'confirmed' AND confirmed_google IS NULL AND status_google IS NULL`);
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
   AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
@@ -82,7 +90,7 @@ const NEEDS_REASON = new Set(['accepted_risk', 'false_positive']);
 const BURY = NEEDS_REASON;
 const SERIOUS = new Set(['critical', 'high']);
 
-import { IGNORABLE, nameSkeleton, canonicalPrincipal, isNamedPrincipal, signOffConflict } from './principal.js';
+import { IGNORABLE, nameSkeleton, canonicalPrincipal, isNamedPrincipal, signOffConflict, sameLineage, ONE_LINEAGE } from './principal.js';
 // round 27 (ruling 1): the minting chain of the token each sign-off was made with (JSON list of user ids)
 const chainText = (c) => (Array.isArray(c) && c.length ? JSON.stringify(c.slice(0, 16).map(x => String(x).slice(0, 120))) : null);
 const chainOf = (j) => { try { const a = JSON.parse(j || '[]'); return Array.isArray(a) ? a.map(String) : []; } catch { return []; } };
@@ -196,12 +204,17 @@ function view(r) {
     firstSeen: r.first_seen, lastSeen: r.last_seen, lastRunId: r.last_run_id, present: !!r.present,
     status: r.status, statusNote: r.status_note, statusBy: r.status_by, statusVia: r.status_via, statusAt: r.status_at,
     reviewState: r.review_state || null, confirmedBy: r.confirmed_by || null, confirmedVia: r.confirmed_via || null, confirmedAt: r.confirmed_at || null, confirmNote: r.confirm_note || null,
-    reviewLabel: r.review_state === 'pending' ? (r.status === 'fixed' ? `${PENDING_LABEL}: ${r.status_by || 'one admin'} says it is fixed; it stays in the open count until a rescan that covers ${r.file} no longer finds it, or a different named admin confirms` : `${PENDING_LABEL}: ${r.status_by || 'one admin'} asked for this; it stays in the open count until a different named admin confirms`) : r.review_state === 'rescan-verified' ? `a rescan that covered ${r.file} no longer finds it` : r.review_state === 'confirmed' ? `confirmed by ${r.confirmed_by} after ${r.status_by} asked` : '',
-    counted: !!r.present && (r.status === 'open' || r.review_state === 'pending'),
+    statusGoogle: jsonOf(r.status_google), confirmedGoogle: jsonOf(r.confirmed_google),
+    independent: r.review_state === 'confirmed' ? true : r.review_state === 'one-lineage' ? false : null,
+    lineageLabel: r.review_state === 'one-lineage' ? ONE_LINEAGE : null, lineageWhy: r.review_state === 'one-lineage' ? (r.lineage_why || ONE_LINEAGE) : null,
+    reviewLabel: r.review_state === 'one-lineage' ? `${ONE_LINEAGE}: ${r.status_by || 'one admin'} and ${r.confirmed_by || 'a second admin'} signed it, but ${String(r.lineage_why || '').replace(`${ONE_LINEAGE}: `, '') || 'they are one administrator lineage'}. It stays in the open count until someone independent of that lineage (a Google-verified signer) confirms` : r.review_state === 'pending' ? (r.status === 'fixed' ? `${PENDING_LABEL}: ${r.status_by || 'one admin'} says it is fixed; it stays in the open count until a rescan that covers ${r.file} no longer finds it, or a different named admin confirms` : `${PENDING_LABEL}: ${r.status_by || 'one admin'} asked for this; it stays in the open count until a different named admin confirms`) : r.review_state === 'rescan-verified' ? `a rescan that covered ${r.file} no longer finds it` : r.review_state === 'confirmed' ? `confirmed by ${r.confirmed_by} after ${r.status_by} asked` : '',
+    counted: !!r.present && (r.status === 'open' || r.review_state === 'pending' || r.review_state === 'one-lineage'),
     gonePending: r.present === 2,
     goneLabel: r.present === 2 ? 'not present in the last scan only because a sanitizer now ranks the line likely safe: it stays counted until two different named admins close it' : '',
   };
 }
+const jsonOf = (t) => { if (!t) return null; try { return JSON.parse(t); } catch { return null; } };
+const googleText = (g) => (g && g.sub ? JSON.stringify({ sub: String(g.sub).slice(0, 255), email: g.email ? String(g.email).slice(0, 200) : null, name: g.name ? String(g.name).slice(0, 80) : null }) : null);
 const event = (fp, from, to, note, by, via, at) => db.prepare('INSERT INTO scan_finding_events (fingerprint, from_status, to_status, note, by, via, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
   .run(fp, from, to, note == null ? null : String(note).slice(0, MAX_NOTE), String(by).slice(0, 120), via == null ? null : String(via).slice(0, 60), at);
 
@@ -236,7 +249,7 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
       const tier = isLikely ? LIKELY_SAFE : null, reason = isLikely ? String(f.likelySafeBecause || '') : null, orig = f.originalSeverity || f.severity || 'medium';
       const snippet = safeSnippet(f.ruleId, f.snippet);
       const old = db.prepare('SELECT status, status_bind FROM scan_findings WHERE fingerprint = ?').get(fp);
-      const bind = bindAt.get(`${f.file}:${f.line}`) ?? null;
+      const bind = f.bind ?? bindAt.get(`${f.file}:${f.line}`) ?? null;   // round 28: the enclosing route / function / file
       if (!old) {
         db.prepare(`INSERT INTO scan_findings (fingerprint, root, rule_id, severity, file, line, message, snippet, first_seen, last_seen, last_run_id, present, status, tier, tier_reason, original_severity, sink_key, sink_site, sink_shape)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', ?, ?, ?, ?, ?, ?)`).run(fp, rootN, f.ruleId, f.severity || 'medium', f.file, f.line, String(f.message || '').slice(0, 500), snippet, at, at, id, tier, reason, orig, f.sinkKey ?? null, f.sinkSite ?? null, f.sinkShape ?? null);
@@ -339,11 +352,11 @@ export function getScanFinding(fp) {
  * review". The same status from a DIFFERENT admin confirms it; the same admin again is refused. The shared local
  * identity (local-operator) is one person, so it cannot confirm its own request. Every step is an event.
  */
-export function setFindingStatus(fp, { status, note = null } = {}, { by, via = null, at = now(), mintChain = [] } = {}) {
+export function setFindingStatus(fp, { status, note = null } = {}, { by, via = null, at = now(), mintChain = [], google = null, googleNonce = null } = {}) {
   const s = String(status || '');
   if (!STATUS_IDS.includes(s)) throw err(`status must be one of ${STATUS_IDS.join(', ')}`);
   if (note != null && String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
-  const cur = db.prepare('SELECT status, severity, original_severity, review_state, status_by, present, bind_hash, status_minted FROM scan_findings WHERE fingerprint = ?').get(String(fp));
+  const cur = db.prepare('SELECT status, severity, original_severity, review_state, status_by, present, bind_hash, status_minted, status_google, confirmed_by, confirmed_minted, confirmed_google FROM scan_findings WHERE fingerprint = ?').get(String(fp));
   if (!cur) throw err('no such finding', 404);
   const n = note == null ? '' : String(note).trim();
   // round 19: "not present only because a sanitizer was added" needs the two-admin path at any severity
@@ -356,24 +369,61 @@ export function setFindingStatus(fp, { status, note = null } = {}, { by, via = n
   const who = String(by).normalize('NFKC').trim().slice(0, 120);
   const needsSecond = (BURY.has(s) || s === 'fixed') && serious;
   db.transaction(() => {
-    if (needsSecond && cur.status === s && cur.review_state === 'pending') {
+    // round 28 (ruling 1): a Google sign-off spends the nonce the panel was issued for exactly this sign-off
+    if (google) consumeSignoffNonce(googleNonce, statusBinding(fp, s), at);
+    if (needsSecond && cur.status === s && (cur.review_state === 'pending' || cur.review_state === 'one-lineage')) {
       const label = FINDING_STATUSES.find(x => x.id === s).label;
-      if (!isNamedPrincipal(who)) throw err(`a ${cur.original_severity || cur.severity} finding needs a second, NAMED admin to confirm "${label}": "${who}" is the shared local identity (the page, the operator secret and default tokens are all one principal). It stays pending and counted until a different named admin confirms.`, 409);
-      if (canonicalPrincipal(who) === canonicalPrincipal(cur.status_by)) throw err(`a ${cur.original_severity || cur.severity} finding needs a second, different named admin to confirm "${label}"; ${who} asked for it already`, 409);
-      // round 27 (ruling 1): and an independent one: not a person whose token the first minted, nor the reverse
-      const why = signOffConflict(cur.status_by, chainOf(cur.status_minted), who, mintChain);
-      if (why) throw err(`a ${cur.original_severity || cur.severity} finding needs a second, independent named admin to confirm "${label}": ${why}`, 409);
-      db.prepare("UPDATE scan_findings SET review_state = 'confirmed', confirmed_by = ?, confirmed_via = ?, confirmed_at = ?, confirm_note = ? WHERE fingerprint = ?").run(who, via, at, n, String(fp));
-      event(String(fp), cur.status, s, `confirmed by a second reviewer (${who}): ${n}`, who, via, at);
+      const sev = cur.original_severity || cur.severity;
+      if (!isNamedPrincipal(who)) throw err(`a ${sev} finding needs a second, NAMED admin to confirm "${label}": "${who}" is the shared local identity (the page, the operator secret and default tokens are all one principal). It stays pending and counted until a different named admin confirms.`, 409);
+      const first = { by: cur.status_by, chain: chainOf(cur.status_minted), google: jsonOf(cur.status_google) };
+      const second = cur.review_state === 'one-lineage' ? { by: cur.confirmed_by, chain: chainOf(cur.confirmed_minted), google: jsonOf(cur.confirmed_google) } : null;
+      const me = { by: who, chain: mintChain, google };
+      for (const other of [first, second].filter(Boolean)) {
+        if (other.google?.sub && google?.sub && String(other.google.sub) === String(google.sub)) throw err(`a ${sev} finding needs a second, independent person to confirm "${label}": this Google account (${google.email || google.sub}) already signed it`, 409);
+        if (canonicalPrincipal(who) === canonicalPrincipal(other.by)) throw err(`a ${sev} finding needs a second, different named admin to confirm "${label}"; ${who} signed it already`, 409);
+        // round 27 (ruling 1): and not a person whose token the other minted, nor the reverse
+        const why = !other.google && !google ? signOffConflict(other.by, other.chain, who, mintChain) : null;
+        if (why) throw err(`a ${sev} finding needs a second, independent named admin to confirm "${label}": ${why}`, 409);
+      }
+      // round 28 (ruling 1): two people of one administrator lineage are ONE sign-off: recorded, labelled, still counted
+      const lin = sameLineage(first, me);
+      if (lin && cur.review_state === 'one-lineage') { event(String(fp), cur.status, s, `note added by ${who} (${lin}; it still counts): ${n}`, who, via, at); return; }
+      db.prepare('UPDATE scan_findings SET review_state = ?, confirmed_by = ?, confirmed_via = ?, confirmed_at = ?, confirm_note = ?, confirmed_minted = ?, confirmed_google = ?, lineage_why = ? WHERE fingerprint = ?')
+        .run(lin ? 'one-lineage' : 'confirmed', who, via, at, n, chainText(mintChain), googleText(google), lin, String(fp));
+      event(String(fp), cur.status, s, lin ? `second sign-off by ${who}, but ${lin}: it is one sign-off, so the finding stays in the open count until someone independent confirms: ${n}` : `confirmed by a second, independent reviewer (${who}${google ? `, Google account ${google.email || google.sub}` : ''}): ${n}`, who, via, at);
       return;
     }
     if (needsSecond && cur.status === s && cur.review_state === 'confirmed') { event(String(fp), cur.status, s, `note added: ${n}`, who, via, at); return; }
     const review = needsSecond ? 'pending' : null;
-    db.prepare('UPDATE scan_findings SET status = ?, status_note = ?, status_by = ?, status_via = ?, status_at = ?, review_state = ?, confirmed_by = NULL, confirmed_via = NULL, confirmed_at = NULL, confirm_note = NULL, status_bind = ?, status_minted = ? WHERE fingerprint = ?')
-      .run(s, n || null, who, via, at, review, cur.bind_hash ?? null, chainText(mintChain), String(fp));
-    event(String(fp), cur.status, s, needsSecond ? `${n} (${PENDING_LABEL}: ${s === 'fixed' ? 'a rescan that covers the file, or ' : ''}a different named admin must confirm before it leaves the open count)` : (n || null), who, via, at);
+    db.prepare('UPDATE scan_findings SET status = ?, status_note = ?, status_by = ?, status_via = ?, status_at = ?, review_state = ?, confirmed_by = NULL, confirmed_via = NULL, confirmed_at = NULL, confirm_note = NULL, confirmed_minted = NULL, confirmed_google = NULL, lineage_why = NULL, status_bind = ?, status_minted = ?, status_google = ? WHERE fingerprint = ?')
+      .run(s, n || null, who, via, at, review, cur.bind_hash ?? null, chainText(mintChain), googleText(google), String(fp));
+    event(String(fp), cur.status, s, needsSecond ? `${n} (${PENDING_LABEL}: ${s === 'fixed' ? 'a rescan that covers the file, or ' : ''}a second, independent person must confirm before it leaves the open count)` : (n || null), who, via, at);
   })();
   return { ...getScanFinding(fp), previous: cur.status };
+}
+
+// ── round 28 (ruling 1): nonces for Google sign-ins ─────────────────────────────────────────────────────────────────
+export const NONCE_TTL_MS = 10 * 60_000;
+const sha256 = (x) => createHash('sha256').update(String(x)).digest('hex');
+/** What a nonce is for: one status on one finding, or one public-entry declaration of one scanned folder. */
+export const statusBinding = (fp, status) => `status|${String(fp)}|${String(status)}`;
+export const publicEntryBinding = (root, id) => `public-entry|${normRoot(root)}|${String(id)}`;
+/** Issue a single-use nonce for a Google sign-in bound to `binding` (valid 10 minutes). */
+export function issueSignoffNonce(binding, { by = null, at = now() } = {}) {
+  const nonce = randomBytes(24).toString('base64url');
+  db.prepare('DELETE FROM scan_signoff_nonces WHERE expires_at < ?').run(at - 86_400_000);
+  db.prepare('INSERT INTO scan_signoff_nonces (nonce_hash, binding, by, created_at, expires_at) VALUES (?, ?, ?, ?, ?)').run(sha256(nonce), String(binding), by == null ? null : String(by).slice(0, 120), at, at + NONCE_TTL_MS);
+  return { nonce, expiresAt: new Date(at + NONCE_TTL_MS).toISOString() };
+}
+/** Spend a nonce for `binding`; 401 when it is unknown, spent, expired or was issued for another sign-off. */
+export function consumeSignoffNonce(nonce, binding, at = now()) {
+  const row = nonce ? db.prepare('SELECT binding, expires_at, used_at FROM scan_signoff_nonces WHERE nonce_hash = ?').get(sha256(nonce)) : null;
+  const bad = (why) => err(`Google sign-off refused: ${why}. Sign in with Google again from the panel.`, 401);
+  if (!row) throw bad('the sign-in nonce is unknown');
+  if (row.used_at) throw bad('the sign-in nonce was already used (a replayed sign-in)');
+  if (row.expires_at < at) throw bad('the sign-in nonce has expired');
+  if (row.binding !== String(binding)) throw bad('the sign-in nonce was issued for a different sign-off');
+  db.prepare('UPDATE scan_signoff_nonces SET used_at = ? WHERE nonce_hash = ? AND used_at IS NULL').run(at, sha256(nonce));
 }
 
 export function findingsSummary({ root = null } = {}) {
@@ -385,7 +435,7 @@ export function findingsSummary({ root = null } = {}) {
   let openLikelySafe = 0, pendingReview = 0;
   for (const f of list) {
     if (byStatus[f.status] !== undefined) byStatus[f.status]++;
-    if ((f.reviewState === 'pending' || (f.gonePending && f.counted)) && f.present) pendingReview++;
+    if ((f.reviewState === 'pending' || f.reviewState === 'one-lineage' || (f.gonePending && f.counted)) && f.present) pendingReview++;
     if (f.counted) { if (f.tier === LIKELY_SAFE) openLikelySafe++; else openBySeverity[f.severity]++; }
   }
   const run = db.prepare(`SELECT * FROM scan_runs ${root ? 'WHERE root = ?' : ''} ORDER BY started_at DESC, rowid DESC LIMIT 1`).get(...(root ? [normRoot(root)] : []));
@@ -427,15 +477,24 @@ const lastCoverage = (root) => { const run = lastRunRow(root); return run?.cover
  * id -> [names that approved it], one name per canonical principal. Round 26 (ruling 2): only approvals given for the
  * code the last scan saw count (the declaration's `bind`, the hash of its entries' resolved handlers and middleware
  * chains); a rescan of different code moves the others to the reset history (recordScan).
+ * Round 28 (ruling 1): with `{ detail: true }`, id -> { by, signers, independent, why, google }: `independent` when some
+ * two of the approvers are of different lineages (principal.js sameLineage), else `why` says they are one lineage.
  */
-export function publicEntryApprovals(root, cov = undefined) {
+export function publicEntryApprovals(root, cov = undefined, { detail = false } = {}) {
   const c = cov === undefined ? lastCoverage(root) : cov;
   const binds = new Map((c?.publicEntries || []).map(d => [d.id, d.bind ?? null]));
-  const out = new Map();
-  for (const r of db.prepare('SELECT entry_id, by, bind FROM scan_public_entry_approvals WHERE root = ? ORDER BY at, rowid').all(normRoot(root))) {
+  const rows = new Map();
+  for (const r of db.prepare('SELECT entry_id, by, bind, minted_chain, google FROM scan_public_entry_approvals WHERE root = ? ORDER BY at, rowid').all(normRoot(root))) {
     if (!binds.has(r.entry_id) || (r.bind ?? null) !== binds.get(r.entry_id)) continue;
-    if (!out.has(r.entry_id)) out.set(r.entry_id, []);
-    out.get(r.entry_id).push(r.by);
+    if (!rows.has(r.entry_id)) rows.set(r.entry_id, []);
+    rows.get(r.entry_id).push({ by: r.by, chain: chainOf(r.minted_chain), google: jsonOf(r.google) });
+  }
+  const out = new Map();
+  for (const [id, list] of rows) {
+    if (!detail) { out.set(id, list.map(x => x.by)); continue; }
+    let independent = false, why = null;
+    for (let i = 0; i < list.length && !independent; i++) for (let j = i + 1; j < list.length && !independent; j++) { const w = sameLineage(list[i], list[j]); if (!w) independent = true; else why = why || w; }
+    out.set(id, { by: list.map(x => x.by), signers: list, independent, why: independent ? null : why, google: list.filter(x => x.google?.sub).map(x => ({ sub: x.google.sub, email: x.google.email ?? null })) });
   }
   return out;
 }
@@ -447,12 +506,15 @@ function lastReset(root, id) {
 /** The declarations of the last scan with who approved each and whether it counts (two different named admins). */
 export function publicEntriesOf(root, cov = null) {
   const c = cov || lastCoverage(root);
-  const ap = publicEntryApprovals(root, c);
+  const ap = publicEntryApprovals(root, c, { detail: true });
   return (c?.publicEntries || []).map(d => {
-    const by = ap.get(d.id) || [];
-    const approved = by.length >= 2;
-    const reset = approved ? null : lastReset(root, d.id);
-    return { ...d, approvedBy: by, approved, ...(reset ? { reset, resetWhy: reset.why } : {}) };
+    const a = ap.get(d.id);
+    const by = a?.by || [];
+    // round 28 (ruling 1): it counts only when two of its approvers are independent (different lineages)
+    const approved = by.length >= 2 && !!a.independent;
+    const oneLineage = by.length >= 2 && !a.independent;
+    const reset = by.length >= 2 ? null : lastReset(root, d.id);
+    return { ...d, approvedBy: by, approved, oneLineage, ...(oneLineage ? { lineageLabel: ONE_LINEAGE, lineageWhy: a.why } : {}), google: a?.google || [], ...(reset ? { reset, resetWhy: reset.why } : {}) };
   });
 }
 /**
@@ -480,7 +542,7 @@ function resetStaleApprovals(rootN, cov, scanId, at) {
  * refused (409), and a reason of at least 20 real characters is required (400). The declaration must be in the last
  * scan (404 otherwise). Round 26 (ruling 2): the approval is for the code the last scan saw (its `bind`).
  */
-export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at = now(), mintChain = [] } = {}) {
+export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at = now(), mintChain = [], google = null, googleNonce = null } = {}) {
   const rp = reasonProblem(note);
   if (rp) throw err(`approving a public entry ${rp}`);
   if (String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
@@ -490,16 +552,21 @@ export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at
   if (!decl) throw err('the last scan of this folder has no such public-entry declaration: rescan after editing .chandra-security.json', 404);
   if (!decl.bind) throw err(`${decl.method} ${decl.path} is declared public, but the last scan found no entry point it covers: there is nothing to approve`, 409);
   const canon = canonicalPrincipal(by);
-  const priors = db.prepare('SELECT by, minted_chain FROM scan_public_entry_approvals WHERE root = ? AND entry_id = ?').all(normRoot(root), decl.id);
+  const priors = db.prepare('SELECT by, minted_chain, google FROM scan_public_entry_approvals WHERE root = ? AND entry_id = ?').all(normRoot(root), decl.id);
+  // round 28 (ruling 1): one Google account approves once
+  for (const r of priors) { const g = jsonOf(r.google); if (google?.sub && g?.sub && String(g.sub) === String(google.sub)) throw err(`this Google account (${google.email || google.sub}) already approved ${decl.method} ${decl.path}: a second, independent person must approve it`, 409); }
   const prior = priors.find(r => canonicalPrincipal(r.by) === canon);
   if (prior) throw err(`${String(by).slice(0, 60)} (the same person as ${prior.by}) already approved ${decl.method} ${decl.path}: a second, different named admin must approve it`, 409);
   // round 27 (ruling 1): nor someone whose token the first approver minted, or who minted the first approver's
   for (const r of priors) {
-    const why = signOffConflict(r.by, chainOf(r.minted_chain), by, mintChain);
+    const why = !google && !jsonOf(r.google) ? signOffConflict(r.by, chainOf(r.minted_chain), by, mintChain) : null;
     if (why) throw err(`${decl.method} ${decl.path} needs a second, independent named admin: ${why}`, 409);
   }
   const who = String(by).normalize('NFKC').trim().slice(0, 120);
-  db.prepare('INSERT INTO scan_public_entry_approvals (root, entry_id, by, by_canon, via, note, at, bind, minted_chain) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(normRoot(root), decl.id, who, canon, via == null ? null : String(via).slice(0, 60), String(note).trim(), at, decl.bind, chainText(mintChain));
+  db.transaction(() => {
+    if (google) consumeSignoffNonce(googleNonce, publicEntryBinding(root, decl.id), at);
+    db.prepare('INSERT INTO scan_public_entry_approvals (root, entry_id, by, by_canon, via, note, at, bind, minted_chain, google) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(normRoot(root), decl.id, who, canon, via == null ? null : String(via).slice(0, 60), String(note).trim(), at, decl.bind, chainText(mintChain), googleText(google));
+  })();
   return publicEntriesOf(root).find(d => d.id === decl.id);
 }
 
@@ -598,11 +665,17 @@ export function confirmInventory(root, { note = null, scanId = null, codeHash = 
   return { ...servedConfirmation(inventoryConfirmation(root)), sharedIdentity: single, ...(single ? { status: 'confirmed on a single-operator install' } : {}) };
 }
 
+/** Round 28 (ruling 1): id -> names, only for declarations two independent people approved. */
+function independentApprovals(root) {
+  const out = new Map();
+  for (const [id, a] of publicEntryApprovals(root, undefined, { detail: true })) if (a.independent) out.set(id, a.by);
+  return out;
+}
 /** The scanned app's 164.312 table from the store: findings, the last run's coverage and the inventory confirmation. */
 export function hipaaAppFor(root, { now: at = now() } = {}) {
   const last = findingsSummary({ root }).lastRun;
   const scanId = lastRunRow(root)?.id ?? null;
-  return { ...hipaaForScan({ root, findings: listScanFindings({ root }), now: at, scanned: !!last, coverage: last?.coverage ?? null, confirmation: inventoryConfirmation(root), scanId, approvedEntries: publicEntryApprovals(root) }), scanId };
+  return { ...hipaaForScan({ root, findings: listScanFindings({ root }), now: at, scanned: !!last, coverage: last?.coverage ?? null, confirmation: inventoryConfirmation(root), scanId, approvedEntries: independentApprovals(root), declarations: publicEntriesOf(root) }), scanId };
 }
 
 /** Run scanRepo in a worker thread so a big repo never blocks the server; resolves to the scanRepo result. */
@@ -641,21 +714,27 @@ export function exportApprovals(root, { by = 'local-operator', at = now() } = {}
   if (!run) throw err('this folder has not been scanned: scan it first', 404);
   const cov = run.coverage ? JSON.parse(run.coverage) : null;
   const entries = [];
-  const approvals = publicEntryApprovals(root, cov);
+  // round 28 (ruling 1): every two-person entry says whether its signers are independent; one of a single administrator
+  // lineage is exported (so CI can say why) but marked independent: false, and CI clears nothing on it
+  const approvals = publicEntryApprovals(root, cov, { detail: true });
   for (const d of cov?.publicEntries || []) {
-    const signers = approvals.get(d.id) || [];
-    if (new Set(signers.map(canonicalPrincipal)).size >= 2 && d.bind) entries.push({ kind: 'public-entry', declId: d.id, method: d.method, path: d.path, codeHash: d.bind, signers });
+    const a = approvals.get(d.id);
+    const signers = a?.by || [];
+    if (new Set(signers.map(canonicalPrincipal)).size >= 2 && d.bind) entries.push({ kind: 'public-entry', declId: d.id, method: d.method, path: d.path, codeHash: d.bind, signers, independent: !!a.independent, ...(a.independent ? {} : { lineage: a.why || ONE_LINEAGE }), ...(a.google.length ? { google: a.google } : {}) });
   }
-  for (const r of db.prepare("SELECT rule_id, file, line, snippet, severity, original_severity, status, status_by, confirmed_by, review_state, bind_hash, present FROM scan_findings WHERE root = ? AND status IN ('accepted_risk', 'false_positive')").all(normRoot(root))) {
+  for (const r of db.prepare("SELECT rule_id, file, line, snippet, severity, original_severity, status, status_by, confirmed_by, review_state, bind_hash, present, status_google, confirmed_google, lineage_why FROM scan_findings WHERE root = ? AND status IN ('accepted_risk', 'false_positive')").all(normRoot(root))) {
     if (r.review_state === 'pending') continue;                          // a serious one still waits for its second person
     const needsTwo = SERIOUS.has(r.severity) || SERIOUS.has(r.original_severity) || r.present === 2;
-    if (needsTwo && r.review_state !== 'confirmed') continue;
+    if (needsTwo && r.review_state !== 'confirmed' && r.review_state !== 'one-lineage') continue;
     const key = findingKey({ ruleId: r.rule_id, file: r.file, snippet: r.snippet });
-    entries.push({ kind: r.status === 'accepted_risk' ? 'accepted-risk' : 'false-positive', ruleId: r.rule_id, file: r.file, line: r.line, key, codeHash: r.bind_hash || key, needsTwo, signers: [r.status_by, ...(r.confirmed_by ? [r.confirmed_by] : [])] });
+    const google = [jsonOf(r.status_google), jsonOf(r.confirmed_google)].filter(g => g?.sub).map(g => ({ sub: g.sub, email: g.email ?? null }));
+    const independent = needsTwo ? r.review_state === 'confirmed' : null;
+    entries.push({ kind: r.status === 'accepted_risk' ? 'accepted-risk' : 'false-positive', ruleId: r.rule_id, file: r.file, line: r.line, key, codeHash: r.bind_hash || key, needsTwo, independent, ...(independent === false ? { lineage: r.lineage_why || ONE_LINEAGE } : {}), signers: [r.status_by, ...(r.confirmed_by ? [r.confirmed_by] : [])], ...(google.length ? { google } : {}) });
   }
   const conf = inventoryConfirmation(root);
   if (conf && cov?.codeHash && conf.codeHash === cov.codeHash) entries.push({ kind: 'inventory-confirmation', codeHash: conf.codeHash, signers: [conf.by] });
-  const body = { spec: APPROVALS_SPEC, root: normRoot(root), scanId: run.id, exportedBy: String(by).slice(0, 120), exportedAt: new Date(at).toISOString(), entries };
+  // round 28 (ruling 3): the repository the decisions were made for; the CLI refuses the file for any other
+  const body = { spec: APPROVALS_SPEC, root: normRoot(root), repo: cov?.repo ?? null, scanId: run.id, exportedBy: String(by).slice(0, 120), exportedAt: new Date(at).toISOString(), entries };
   const kp = signingKey();
   const signature = cryptoSign(null, Buffer.from(canonicalJson(body)), kp.privateKey).toString('hex');
   return { body, signature, publicKeyHex: kp.publicKeyHex, alg: 'Ed25519', verify: `node scripts/security-scan.mjs <folder> --approvals <this file> --approvals-key ${kp.publicKeyHex}` };

@@ -348,6 +348,11 @@ test('clinic-clean: a declared public entry shows in the inventory and needs two
   assert.equal(short.status, 400);
   const r2 = await approveAs(kim, { root, id, note: 'read the route: no account data is returned, rate limited at the proxy' });
   assert.equal(r2.status, 201, await r2.clone().text());
+  // round 28: two people of this install are one administrator lineage: not yet approved
+  assert.equal((await r2.json()).approved, false);
+  assert.equal(a1Of(root).status, 'gap', 'one lineage is one approval');
+  // a Google-verified person is independent of the install's lineage
+  F.approvePublicEntry(root, { id, note: 'read the route: no account data is returned, rate limited at the proxy' }, { by: 'Ann Reviewer (ann@clinic.example)', via: 'google', google: { sub: 'g-ann', email: 'ann@clinic.example' }, googleNonce: F.issueSignoffNonce(F.publicEntryBinding(root, id)).nonce });
   const h = a1Of(root);
   assert.equal(h.status, 'inventory-needs-confirmation', h.summary);
   assert.match(h.summary, /declared/i);

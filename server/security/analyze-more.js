@@ -747,9 +747,30 @@ export function analyzePoly(rel, text, lang) {
   const skips = [];
   scanSecretsInText(rel, text, li, sec, [], skips);
   const lines = text.split('\n');
+  if (lang === 'python') sec.push(...pythonSecretKeys(lines, new Set(sec.map(f => f.line))));
   const res = withSnippets(lines, [...out, ...sec]);
   Object.defineProperty(res, 'skips', { value: skips, enumerable: false });
   return res;
+}
+/**
+ * Round 28 (ruling 2): a Flask / Django signing key written into the code: app.config['SECRET_KEY'] = '...',
+ * app.secret_key = '...', SECRET_KEY = '...' (module or config class), config.update(SECRET_KEY='...') and an
+ * environment lookup with a literal fallback. Anyone with the code can forge session cookies with it.
+ */
+const PY_LIT = /^[rRuUbB]{0,2}(['"])((?:\\.|(?!\1).)+)\1/;
+const PY_FALLBACK = /^os\.(?:environ\.get|getenv)\s*\(\s*['"][^'"]+['"]\s*,\s*([rRuUbB]{0,2}(['"])(?:\\.|(?!\2).)+\2)\s*\)/;
+function pythonSecretKeys(lines, have) {
+  const out = [];
+  lines.forEach((line, i) => {
+    if (have.has(i + 1) || /^\s*#/.test(line)) return;
+    const m = line.match(/(?:\[\s*['"]SECRET_KEY['"]\s*\]|\.secret_key|\bSECRET_KEY)\s*(?::\s*str\s*)?=(?!=)\s*/);
+    if (!m) return;
+    const rest = line.slice(m.index + m[0].length);
+    const lit = PY_LIT.exec(rest) || (() => { const f = PY_FALLBACK.exec(rest); return f ? PY_LIT.exec(f[1]) : null; })();
+    if (!lit || !lit[2]) return;
+    out.push({ ruleId: 'js/hardcoded-secret', line: i + 1, col: m.index + 1, message: 'The Flask / Django SECRET_KEY (the session signing key) is a string literal in the code: anyone with the code can forge session cookies and sign-ins. Read it from the environment with no literal fallback, and rotate it.', snippet: redact(snippetAround(line, m.index)) });
+  });
+  return out;
 }
 function weakHash(p, line, t) {
   const secret = /\b(?:pin|passw\w*|pwd|password|secret|token|otp|ssn|mrn|dob|patient|credential|card|cvv)\b/i.test(t.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' '));

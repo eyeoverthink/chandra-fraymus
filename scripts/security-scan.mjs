@@ -5,6 +5,8 @@
 // against --approvals-key, else CHANDRA_APPROVALS_KEY, else the public key of the local Chandra install
 // (<CHANDRA_DATA_DIR or ./data>/keys/receipt-signing-key.json). A bad signature or another key exits 2. Only entries
 // whose route or finding code hash still matches are applied; changed ones count again and are named.
+// Round 28: the file is refused (exit 2) for another repository (git remote + root commit + folder, else the folder
+// path); a decision two people of one administrator lineage signed is not applied; 0 files analysed exits 2.
 // Read-only. Writes only the SARIF file you name with --out.
 import { writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
@@ -12,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { verifyApprovals, applyApprovals } from '../server/security/approvals-file.js';
 import { scanRepo } from '../server/security/scan.js';
 import { validateSarif } from '../server/security/sarif.js';
+import { repoMismatch } from '../server/security/repo-id.js';
 
 const args = process.argv.slice(2);
 const opt = { exclude: [] };
@@ -52,7 +55,12 @@ try {
   if (json) console.log(JSON.stringify({ counts: r.counts, entryCounts: r.entryCounts, byRule: r.byRule, stats: r.stats, notes: r.notes }, null, 2));
   else console.log(r.summary);
   if (out) console.log(`SARIF 2.1.0 written to ${out}`);
+  // round 28 (ruling 3): a scan that analysed no file is no evidence of anything, whatever --fail-on says
+  if (!r.stats?.filesScanned) { console.error(`security-scan: nothing was scanned: 0 files analysed under ${root} (an empty or wrong folder, or no file of a language this scanner reads)`); process.exit(2); }
   if (approvals) {
+    // round 28 (ruling 3): an approvals file applies only to the repository it was exported for
+    const why = repoMismatch(approvals.repo, r.coverage?.repo);
+    if (why) { console.error(`security-scan: approvals file refused: ${why}`); process.exit(2); }
     const a = applyApprovals(r, approvals);
     Object.assign(r, { counts: a.counts, entryCounts: a.entryCounts });
     console.log(`approvals applied: ${a.applied} (signed by ${approvals.exportedBy}, ${approvals.exportedAt}); code changed since approval: ${a.changed}`);

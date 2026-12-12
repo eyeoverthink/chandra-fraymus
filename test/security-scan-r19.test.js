@@ -94,7 +94,9 @@ test('r19 F1 store: a wrong-context wrapper keeps the SQLi counted; a sanitizer 
   F.setFindingStatus(g.fingerprint, { status: 'fixed', note: 'the id is cast with Number() before it reaches the query' }, { by: 'alice' });
   assert.equal(F.findingsSummary({ root }).openBySeverity.high, high0, 'one admin is not enough');
   F.setFindingStatus(g.fingerprint, { status: 'fixed', note: 'reviewed: Number() makes the value numeric, no quotes possible' }, { by: 'bob' });
-  assert.equal(F.findingsSummary({ root }).openBySeverity.high, high0 - 1, 'a different named admin confirms');
+  assert.equal(F.findingsSummary({ root }).openBySeverity.high, high0, 'round 28: a second admin of this install is the same administrator lineage');
+  F.setFindingStatus(g.fingerprint, { status: 'fixed', note: 'reviewed: Number() makes the value numeric, no quotes possible' }, { by: 'carol', google: { sub: 'g-carol', email: 'carol@clinic.example' }, googleNonce: F.issueSignoffNonce(F.statusBinding(g.fingerprint, 'fixed')).nonce });
+  assert.equal(F.findingsSummary({ root }).openBySeverity.high, high0 - 1, 'an independent (Google-verified) person confirms');
 });
 
 // ── F2: coverage-honest HIPAA map and headline ──────────────────────────────────────────────────────────────────────
