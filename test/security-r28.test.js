@@ -237,6 +237,23 @@ test('two Google-verified signers (different subs) are independent: the accepted
   assert.match(c.stdout, /approvals applied: 2/, c.stdout + c.stderr);
 });
 
+test('a Google signer first and a local admin second are independent; a one-lineage pair is confirmed by a later Google signer', async () => {
+  const root = clinic();
+  await scanHttp(root);
+  const all = await findingsOf(root);
+  const ssrf = all.find(f => f.ruleId === 'js/ssrf'), sqli = all.find(f => f.ruleId === 'js/sql-injection');
+  const dana = await mintOk('Dana Ortiz 28c'); const sam = await mintOk('Sam Patel 28c');
+  assert.equal((await googleStatus(ssrf.fingerprint, 'accepted_risk', RISK, { sub: 'g-first', email: 'first@clinic.example' })).status, 200);
+  const r = await status(dana, ssrf.fingerprint, 'accepted_risk', RISK2);
+  assert.equal((await r.json()).reviewState, 'confirmed');
+  assert.equal((await status(dana, sqli.fingerprint, 'accepted_risk', RISK)).status, 200);
+  assert.equal((await (await status(sam, sqli.fingerprint, 'accepted_risk', RISK2)).json()).reviewState, 'one-lineage');
+  const g = await googleStatus(sqli.fingerprint, 'accepted_risk', RISK2, { sub: 'g-third', email: 'third@clinic.example' });
+  const gj = await g.json();
+  assert.equal(gj.reviewState, 'confirmed', JSON.stringify(gj));
+  assert.equal(gj.counted, false);
+});
+
 test('Google sign-offs refuse the same sub twice, a wrong aud, an expired token, an unverified email, a bad signature, alg none and a replayed nonce', async () => {
   const root = clinic();
   await scanHttp(root);

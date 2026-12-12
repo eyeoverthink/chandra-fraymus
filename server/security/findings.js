@@ -70,7 +70,7 @@ try { db.exec('ALTER TABLE scan_public_entry_approvals ADD COLUMN google TEXT');
 db.exec(`CREATE TABLE IF NOT EXISTS scan_signoff_nonces (nonce_hash TEXT PRIMARY KEY, binding TEXT NOT NULL, by TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER)`);
 // every confirmation made before this rule was two local people: one administrator lineage, so it no longer takes a
 // critical or high out of the count (it stays listed, labelled, until someone independent confirms)
-db.exec(`UPDATE scan_findings SET review_state = 'one-lineage', lineage_why = COALESCE(lineage_why, 'confirmed before round 28 by two people of this install: ${ONE_LINEAGE}') WHERE review_state = 'confirmed' AND confirmed_google IS NULL`);
+db.exec(`UPDATE scan_findings SET review_state = 'one-lineage', lineage_why = COALESCE(lineage_why, 'confirmed before round 28 by two people of this install: ${ONE_LINEAGE}') WHERE review_state = 'confirmed' AND confirmed_google IS NULL AND status_google IS NULL`);
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
   AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
